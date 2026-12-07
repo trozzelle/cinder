@@ -27,14 +27,16 @@ fail() {
 echo "=== test_cinder_install.sh ==="
 
 # 1. ./install.sh --dry-run (default)
-echo "  [1/8] testing ./install.sh --dry-run (default)"
+echo "  [1/9] testing ./install.sh --dry-run (default)"
 dry_default="$(bash "$ROOT/install.sh" --dry-run)"
 grep -q "TinyGPU.app" <<<"$dry_default" || fail "default dry-run missing TinyGPU.app"
 grep -q "llvm@22" <<<"$dry_default" || fail "default dry-run missing llvm@22"
 grep -q "install-prefix.sh" <<<"$dry_default" || fail "default dry-run missing install-prefix.sh"
+grep -q "Pinned SHA-256: 0c47285e2232643210555cf30ce08289b9e55da261c300e0c82e8448a359a21f" <<<"$dry_default" ||
+  fail "default dry-run missing pinned TinyGPU.zip SHA-256"
 
 # 2. ./install.sh --dry-run --extra radv,llama-vulkan
-echo "  [2/8] testing ./install.sh --dry-run --extra radv,llama-vulkan"
+echo "  [2/9] testing ./install.sh --dry-run --extra radv,llama-vulkan"
 dry_extra="$(bash "$ROOT/install.sh" --dry-run --extra radv,llama-vulkan)"
 grep -q "radv" <<<"$dry_extra" || fail "extra dry-run missing radv"
 grep -q "llama-vulkan" <<<"$dry_extra" || fail "extra dry-run missing llama-vulkan"
@@ -42,7 +44,7 @@ grep -q "meson" <<<"$dry_extra" || fail "extra dry-run missing meson"
 grep -q "shaderc" <<<"$dry_extra" || fail "extra dry-run missing shaderc"
 
 # 3. Build fast offline core artifacts needed for staging check
-echo "  [3/8] building cli, cinder-stat, and libcinder_metal.dylib"
+echo "  [3/9] building cli, cinder-stat, and libcinder_metal.dylib"
 make -C "$ROOT" -s cli cinder-stat metal
 
 # The metallibs are optional (built only when the toolchain supports them); make sure
@@ -63,7 +65,7 @@ fi
 # 4. Stage into temp prefix + temp bin-dir using --stage-existing --no-hip
 TMP_PREFIX="$TMP_ROOT/prefix"
 TMP_BIN="$TMP_ROOT/bin"
-echo "  [4/8] staging into temp prefix via scripts/install-prefix.sh --stage-existing"
+echo "  [4/9] staging into temp prefix via scripts/install-prefix.sh --stage-existing"
 bash "$ROOT/scripts/install-prefix.sh" \
   --prefix "$TMP_PREFIX" \
   --bin-dir "$TMP_BIN" \
@@ -131,7 +133,7 @@ for invoke in "$SHIM_PATH" "$TMP_ROOT/shim_links/hipcc" "$TMP_ROOT/shim_links/hi
 done
 
 # 5. Invoke staged binary directly and via symlink from /tmp
-echo "  [5/8] invoking staged cinder and symlink from /tmp"
+echo "  [5/9] invoking staged cinder and symlink from /tmp"
 ver_out="$(cd /tmp && "$TMP_PREFIX/bin/cinder" --version)"
 grep -q "0.1.0-test" <<<"$ver_out" || fail "cinder --version output unexpected: $ver_out"
 
@@ -149,7 +151,7 @@ PYEOF
 # 6. Verify release archive generation (--dist-dir --stage-existing)
 TMP_DIST="$TMP_ROOT/dist"
 TMP_EXTRACT="$TMP_ROOT/extract"
-echo "  [6/8] verifying --dist-dir release archive + SHA256SUMS"
+echo "  [6/9] verifying --dist-dir release archive + SHA256SUMS"
 bash "$ROOT/scripts/install-prefix.sh" \
   --dist-dir "$TMP_DIST" \
   --version "0.1.0-test" \
@@ -184,7 +186,7 @@ dist_ver_json="$(cd /tmp && "$EXTRACTED_ROOT/bin/cinder" version --json)"
 grep -q '"layout":"installed"' <<<"$dist_ver_json" || fail "extracted archive cinder version --json failed: $dist_ver_json"
 
 # 7. Verify scripts/fetch-mac-linuxgpu.sh against a temporary local git repo
-echo "  [7/8] testing scripts/fetch-mac-linuxgpu.sh (fresh clone, idempotent re-run, pin mismatch)"
+echo "  [7/9] testing scripts/fetch-mac-linuxgpu.sh (fresh clone, idempotent re-run, pin mismatch)"
 MOCK_UPSTREAM="$TMP_ROOT/mock_mlg_upstream"
 MOCK_MLG_DEST="$TMP_ROOT/mock_mlg_dest"
 mkdir -p "$MOCK_UPSTREAM"
@@ -216,7 +218,7 @@ if MLG_URL="file://$MOCK_UPSTREAM" MLG_COMMIT="$OTHER_SHA" MLG_DIR="$MOCK_MLG_DE
 fi
 
 # 8. Verify scripts/render-homebrew-formula.sh (valid render, placeholder check, ruby -c, negative inputs)
-echo "  [8/8] testing scripts/render-homebrew-formula.sh"
+echo "  [8/9] testing scripts/render-homebrew-formula.sh"
 DIST_SHA256="$(awk '{print $1}' "${ARCHIVE}.sha256")"
 DIST_SHA256_UPPER="$(printf '%s' "$DIST_SHA256" | tr '[:lower:]' '[:upper:]')"
 RENDERED_FORMULA="$TMP_ROOT/Formula/cinder.rb"
@@ -291,5 +293,53 @@ if bash "$ROOT/scripts/render-homebrew-formula.sh" \
     --version "0.1.0" --sha256 "$DIST_SHA256" --template "$BAD_TEMPLATE" >/dev/null 2>&1; then
   fail "render-homebrew-formula should reject template with unreplaced placeholders"
 fi
+
+# 9. Supply-chain pinning and SHA-256 tamper rejection (offline)
+echo "  [9/9] testing supply-chain pins and SHA-256 tamper rejection"
+for script in \
+  "$ROOT/install.sh" \
+  "$ROOT/scripts/fetch-rocm-sysroot.sh" \
+  "$ROOT/scripts/build-loom-serve.sh" \
+  "$ROOT/scripts/build-radv.sh"; do
+  bash -n "$script" || fail "syntax error in $script"
+done
+
+FAKE_ROCM_APT="$TMP_ROOT/fake-rocm-apt"
+mkdir -p "$FAKE_ROCM_APT/h/hip-dev" "$FAKE_ROCM_APT/r/rocm-device-libs"
+printf 'tampered hip-dev payload\n' > "$FAKE_ROCM_APT/h/hip-dev/hip-dev_7.0.51831.70000-38~24.04_amd64.deb"
+printf 'tampered rocm-device-libs payload\n' > "$FAKE_ROCM_APT/r/rocm-device-libs/rocm-device-libs_1.0.0.70000-38~24.04_amd64.deb"
+TAMPER_SYSROOT="$TMP_ROOT/tamper-rocm-sysroot"
+if tamper_out="$(CINDER_ROCM_SYSROOT="$TAMPER_SYSROOT" ROCM_APT_BASE="file://$FAKE_ROCM_APT" \
+    bash "$ROOT/scripts/fetch-rocm-sysroot.sh" 2>&1)"; then
+  fail "fetch-rocm-sysroot.sh should reject tampered .deb payload"
+fi
+grep -q "SHA-256 mismatch" <<<"$tamper_out" || fail "expected SHA-256 mismatch message, got: $tamper_out"
+[[ ! -e "$TAMPER_SYSROOT" ]] || fail "fetch-rocm-sysroot.sh must not create sysroot on SHA-256 mismatch"
+
+FAKE_TINYGPU_ZIP="$TMP_ROOT/fake-TinyGPU.zip"
+printf 'tampered TinyGPU.zip payload\n' > "$FAKE_TINYGPU_ZIP"
+TINYGPU_TMP_SANDBOX="$TMP_ROOT/tinygpu-tmp"
+mkdir -p "$TINYGPU_TMP_SANDBOX"
+TAMPER_TINYGPU_APP="$TMP_ROOT/TamperTinyGPU.app"
+if tiny_out="$(TMPDIR="$TINYGPU_TMP_SANDBOX" \
+    CINDER_TINYGPU_APP="$TAMPER_TINYGPU_APP" \
+    CINDER_TINYGPU_ZIP_URL="file://$FAKE_TINYGPU_ZIP" \
+    bash "$ROOT/install.sh" --no-hip --no-symlink --prefix "$TMP_ROOT/tiny-prefix" 2>&1)"; then
+  fail "install.sh should reject tampered TinyGPU.zip payload"
+fi
+grep -q "TinyGPU.zip SHA-256 mismatch" <<<"$tiny_out" || fail "expected TinyGPU.zip SHA-256 mismatch, got: $tiny_out"
+[[ ! -e "$TAMPER_TINYGPU_APP" ]] || fail "install.sh must not install TinyGPU.app on SHA-256 mismatch"
+[[ -z "$(ls -A "$TINYGPU_TMP_SANDBOX")" ]] || fail "install.sh leaked temp dir on TinyGPU.zip SHA-256 mismatch"
+
+grep -q 'PNPM_VERSION="10\.30\.3"' "$ROOT/scripts/build-loom-serve.sh" ||
+  fail "build-loom-serve.sh must pin exact pnpm version"
+grep -q '"Mako==\$MAKO_VERSION"' "$ROOT/scripts/build-radv.sh" ||
+  fail "build-radv.sh must pin exact Mako version"
+grep -q -- '--no-deps' "$ROOT/scripts/build-radv.sh" ||
+  fail "build-radv.sh must pass --no-deps for pinned Python closure"
+grep -q 'find_python310' "$ROOT/scripts/build-radv.sh" ||
+  fail "build-radv.sh must select Python >= 3.10 for pinned generators"
+grep -q 'venv_matches_pins' "$ROOT/scripts/build-radv.sh" ||
+  fail "build-radv.sh must verify cached venv package versions"
 
 echo "=== ALL test_cinder_install.sh PASSED ==="
