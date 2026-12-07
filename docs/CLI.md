@@ -50,6 +50,37 @@ cinder infer /path/to/model-with-mtp.gguf --mode speculative --draft-mode mtp \
 - **Matrix-core & prefill kernel paths (`--matmul-path <auto|scalar|wmma|mpp>`):** `auto` routes by shape across Scalar, Metal 3.1 `simdgroup_matrix`, Metal 4 `mpp::tensor_ops::matmul2d`, and R9700 `gfx1201` Wave32 WMMA, with tiled paged FlashAttention (single-sequence prefill `>= 16` tokens) and 2-stage Chunked WY Gated DeltaNet prefill (`>= 32` tokens). `--matmul-path scalar` forces scalar attention and step-by-step DeltaNet recurrence without allocating Chunked DeltaNet scratch.
 - **Daemon fail-fast:** `single-metal` and `single-cpu` run without `cinderd`. Any HIP or hybrid dual-GPU mode checks `cinderd` first and fails fast with remediation instructions if the daemon is not running.
 
+
+### Profiling, Tracing & Benchmarking (`infer`)
+
+All profiling and capture options are strictly opt-in (zero hot-path overhead when off) and do not change generated token outputs:
+
+```sh
+# Print stage breakdown (embed / layers / lm_head / D2H / sample / handoff) and backend GPU counters
+cinder infer /path/to/model.gguf --mode single-metal --prompt "Explain Thunderbolt 5." --profile
+
+# Include 6-bucket inside-layer GPU op timing (Metal stage-boundary counters; HIP eager events)
+cinder infer /path/to/model.gguf --mode single-metal --prompt "Explain Thunderbolt 5." --profile-ops
+
+# Export machine-readable schema_version 1 JSON and Chrome/Perfetto Trace Event JSON (open in ui.perfetto.dev)
+cinder infer /path/to/model.gguf --mode layer-split --prompt "Hello" \
+  --profile-json before.json --trace timeline.json
+
+# Benchmark continuous batching (add --bench-batch-cold to salt per-slot prompts for cold prefill)
+cinder infer /path/to/model.gguf --mode single-metal --raw --prompt "Hello" --bench-batch 4 --bench-batch-cold --profile-json batch4.json
+
+# Capture a single Metal prefill or decode step into an Xcode .gputrace bundle
+MTL_CAPTURE_ENABLED=1 cinder infer /path/to/model.gguf --mode single-metal --prompt "Hello" \
+  --metal-capture /tmp/step0.gputrace --metal-capture-step 0
+
+# Compare two profile JSONs or benchmark suites with per-stage deltas and regression gating
+python3 scripts/diff-perf-report.py before.json after.json --fail-regression-pct 5.0
+```
+
+- `--metal-capture <path.gputrace>` and `--metal-capture-step <prefill|N>` are CLI-only (`cinder-infer`) and rejected by `cinder-serve`.
+- Synthetic zero-download matrix: `make build/bench_engine_e2e && ./build/bench_engine_e2e --backend metal|hip|both --out baseline.json`.
+- Real-checkpoint matrix: `python3 scripts/bench-cinder-models.py --model /path/to/model.gguf --mode single-metal,layer-split --out baseline.json`.
+
 ## Multi-Device GPU Scheduling (`cinder gpu`)
 
 Coordinate Apple Silicon Metal and AMD R9700 workloads across terminals, scripts, and parallel worktrees without a separate scheduler daemon (state lives under `~/.cache/cinder/gpu`, overridable via `$CINDER_GPU_STATE_DIR`):

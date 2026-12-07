@@ -89,6 +89,7 @@ void print_usage(const char *prog)
 		"  --metal-capture <path>      Capture a single step to .gputrace (requires MTL_CAPTURE_ENABLED=1)\n"
 		"  --metal-capture-step <S>    Target capture step: 'prefill' or 0-indexed decode step (default: 0)\n"
 		"  --bench-batch <B>           Submit B identical prompt copies via continuous batching (default: 1)\n"
+		"  --bench-batch-cold          Salt per-slot prompts under --bench-batch to force cold prefill\n"
 		"  --help / -h                 Show this help message\n",
 		prog ? prog : "cinder-infer");
 }
@@ -128,6 +129,7 @@ int main(int argc, char **argv)
 	std::string scope_model;
 	bool        disable_lookup = false;
 	uint32_t    bench_batch    = 1u;
+	bool        bench_batch_cold = false;
 
 	auto require_arg = [&](int &i, const char *flag) -> const char * {
 		if (i + 1 >= argc) {
@@ -209,6 +211,8 @@ int main(int argc, char **argv)
 					     kMaxBatchSlots);
 				return 2;
 			}
+		} else if (arg == "--bench-batch-cold") {
+			bench_batch_cold = true;
 		} else {
 			std::fprintf(stderr, "Error: unknown argument '%s'\n", arg.c_str());
 			print_usage(argv[0]);
@@ -321,14 +325,52 @@ int main(int argc, char **argv)
 		double max_prefill_ms = 0.0;
 		uint32_t total_prompt = 0u;
 		uint32_t total_gen    = 0u;
-		for (uint32_t b = 0u; b < bench_batch; b++) {
+		std::vector<int32_t> cold_tok0;
+		if (bench_batch_cold) {
+			const int32_t vocab_sz = static_cast<int32_t>(cfg.vocab_size);
+			if (vocab_sz <= 0) {
+				rc  = -EINVAL;
+				err = "cannot salt --bench-batch-cold prompts with empty vocab";
+			} else {
+				cold_tok0.reserve(bench_batch);
+				cold_tok0.push_back(req.prompt_ids[0]);
+				for (uint32_t b = 1u; b < bench_batch; b++) {
+					int32_t cand = cold_tok0.back();
+					bool found = false;
+					for (int32_t tries = 0; tries < vocab_sz; tries++) {
+						cand = (cand + 1) % vocab_sz;
+						if (tok.is_eos(cand) || cand == tok.bos_id())
+							continue;
+						if (std::find(cold_tok0.begin(), cold_tok0.end(), cand) != cold_tok0.end())
+							continue;
+						cold_tok0.push_back(cand);
+						found = true;
+						break;
+					}
+					if (!found) {
+						rc  = -EINVAL;
+						err = "vocab too small to assign distinct --bench-batch-cold slot prefixes";
+						break;
+					}
+				}
+			}
+		}
+		for (uint32_t b = 0u; rc == 0 && b < bench_batch; b++) {
 			BatchSubmitItem item{};
 			item.req = req;
+			if (bench_batch_cold)
+				item.req.prompt_ids[0] = cold_tok0[b];
 			item.on_done = [&](int slot_rc, const RunStats &st, const std::string &slot_err) {
 				completed++;
 				if (slot_rc != 0 && first_err_rc == 0) {
 					first_err_rc = slot_rc;
 					first_err    = slot_err;
+				} else if (bench_batch_cold &&
+					   (st.prefix_cache_hit || st.cached_prompt_tokens > 0u) &&
+					   first_err_rc == 0) {
+					first_err_rc = -EIO;
+					first_err    = "unexpected prefix cache hit under --bench-batch-cold (" +
+						       std::to_string(st.cached_prompt_tokens) + " cached tokens)";
 				}
 				max_prefill_ms     = std::max(max_prefill_ms, st.prefill_ms);
 				total_prompt      += st.prompt_tokens;
