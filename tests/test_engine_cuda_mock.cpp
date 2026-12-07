@@ -724,6 +724,28 @@ void test_fp8_wmma_f16_fallback(const std::string &mock_path,
 		CHECK(!has_launch_named(st, "moe_grouped_down_fp8_wmma_fp8"));
 	}
 	CHECK(get_state()->active_allocs == 0);
+
+	/* Transport / OOM errors on optional *_wmma_fp8 must fail fast, NOT silently fall back. */
+	for (int err_code : {-EIO, -ENOMEM, -EPIPE}) {
+		reset_state();
+		mock_cuda_state *st = get_state();
+		std::snprintf(st->fail_get_fn_name, sizeof(st->fail_get_fn_name), "%s", "matmul_fp8_wmma_fp8");
+		st->fail_get_fn_err = err_code;
+		CHECK(create_cuda_backend(mock_path, elf_cubin.path) == nullptr);
+		CHECK(st->active_allocs == 0);
+		CHECK(create_inkling2_cuda_backend(mock_path, elf_cubin.path) == nullptr);
+		CHECK(st->active_allocs == 0);
+	}
+
+	/* Missing required kernels ("rmsnorm" / quant kernels) must fail fast too. */
+	for (const char *req_name : {"rmsnorm", "matmul_fp8_wmma_f16"}) {
+		reset_state();
+		mock_cuda_state *st = get_state();
+		std::snprintf(st->fail_get_fn_name, sizeof(st->fail_get_fn_name), "%s", req_name);
+		st->fail_get_fn_err = -ENOENT;
+		CHECK(create_cuda_backend(mock_path, elf_cubin.path) == nullptr);
+		CHECK(st->active_allocs == 0);
+	}
 }
 
 void run_tests(const std::string &mock_path)
@@ -739,7 +761,9 @@ void run_tests(const std::string &mock_path)
 	test_scheduler_single_cuda_and_graphs(mock_path, get_state, reset_state);
 	test_fp8_wmma_f16_fallback(mock_path, get_state, reset_state);
 
-	std::printf("[PASS] test_engine_cuda_mock: all CUDA backend, scheduler, graph, FP8 f16 fallback, and dual-GPU rejection checks passed\n");
+	if (g_failures == 0) {
+		std::printf("[PASS] test_engine_cuda_mock: all CUDA backend, scheduler, graph, FP8 f16 fallback, and dual-GPU rejection checks passed\n");
+	}
 }
 
 } /* namespace */

@@ -1489,7 +1489,7 @@ hipFunction_t fp8_grouped_down_fn(const Fp8HipState &st, uint32_t scale_layout, 
 }
 
 int fp8_hip_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn,
-			   const HipQuantDeviceOps * /*dev_ops*/)
+			   const HipQuantDeviceOps *dev_ops)
 {
 	auto &st = *static_cast<Fp8HipState *>(state);
 	struct Spec {
@@ -1511,7 +1511,10 @@ int fp8_hip_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn,
 		{"moe_grouped_down_fp8_wmma_f16",           &Fp8HipState::fn_moe_dn_wmma_f16, false},
 	};
 	for (const auto &sp : kSpecs) {
-		int rc = get_fn(loader_ctx, sp.name, st.*(sp.slot));
+		const HipQuantGetFn lookup =
+			(sp.optional && dev_ops && dev_ops->get_optional_fn) ? dev_ops->get_optional_fn : get_fn;
+		void *ctx = (sp.optional && dev_ops && dev_ops->get_optional_fn) ? dev_ops->ctx : loader_ctx;
+		int rc = lookup(ctx, sp.name, st.*(sp.slot));
 		if (rc != 0) {
 			if (sp.optional && rc == -ENOTSUP) {
 				st.*(sp.slot) = nullptr;

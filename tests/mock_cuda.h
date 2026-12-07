@@ -34,6 +34,8 @@ struct mock_cuda_state {
 	unsigned long long total_vram_bytes;
 	int                device_name_empty;
 	int                omit_fp8_wmma_fp8;
+	char               fail_get_fn_name[MOCK_CUDA_LAUNCH_NAME_MAX];
+	int                fail_get_fn_err;
 	int                fail_module_load;
 
 	int fail_capture;

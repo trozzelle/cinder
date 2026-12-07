@@ -2236,15 +2236,25 @@ private:
 		graph_cache_.invalidate_all();
 	}
 
-	int get_kernel(const char *name, hipFunction_t &out)
+	static bool is_cuda_symbol_missing(hipError_t hrc, hipFunction_t fn)
+	{
+		if (hrc == kHipSuccess && !fn)
+			return true;
+		return hrc == -ENOENT || hrc == -EINVAL || hrc == -ENOTSUP || hrc == -EOPNOTSUPP ||
+		       hrc == 1 || hrc == 500;
+	}
+
+	int get_kernel(const char *name, hipFunction_t &out, bool optional = false)
 	{
 		const hipError_t hrc = api_.hipModuleGetFunction(&out, module_, name);
 		if (hrc != kHipSuccess || !out) {
 			out = nullptr;
-			if (spec_.kind == BackendKind::Cuda)
+			if (optional && spec_.kind == BackendKind::Cuda && is_cuda_symbol_missing(hrc, out))
 				return -ENOTSUP;
 			std::fprintf(stderr, "%s: %s('%s') failed: %d (%s)\n",
 				     spec_.tag, spec_.sym_module_get_function, name, hrc, err_name(api_, hrc));
+			if (hrc < 0 && hrc != -ENOTSUP)
+				return hrc;
 			return -EINVAL;
 		}
 		return 0;
@@ -2252,7 +2262,12 @@ private:
 
 	static int get_kernel_thunk(void *ctx, const char *name, hipFunction_t &out)
 	{
-		return static_cast<Inkling2HipBackend *>(ctx)->get_kernel(name, out);
+		return static_cast<Inkling2HipBackend *>(ctx)->get_kernel(name, out, false);
+	}
+
+	static int get_optional_kernel_thunk(void *ctx, const char *name, hipFunction_t &out)
+	{
+		return static_cast<Inkling2HipBackend *>(ctx)->get_kernel(name, out, true);
 	}
 
 	static int launch_kernel_thunk(void *ctx,
@@ -2297,15 +2312,13 @@ private:
 		if (extra_ops_ && quant_registry_.register_ops(*extra_ops_, extra_state_) != 0)
 			return -EINVAL;
 		HipQuantDeviceOps dev_ops{};
-		dev_ops.ctx          = this;
-		dev_ops.alloc_upload = &Inkling2HipBackend::alloc_upload_thunk;
-		dev_ops.free_dev     = &Inkling2HipBackend::free_dev_thunk;
+		dev_ops.ctx             = this;
+		dev_ops.alloc_upload    = &Inkling2HipBackend::alloc_upload_thunk;
+		dev_ops.free_dev        = &Inkling2HipBackend::free_dev_thunk;
+		dev_ops.get_optional_fn = &Inkling2HipBackend::get_optional_kernel_thunk;
 		const int qrc = quant_registry_.load_functions(this, &Inkling2HipBackend::get_kernel_thunk, &dev_ops);
-		if (qrc != 0) {
-			if (spec_.kind == BackendKind::Cuda)
-				std::fprintf(stderr, "%s: required quant kernel lookup failed (%d)\n", spec_.tag, qrc);
-			return -EINVAL;
-		}
+		if (qrc != 0)
+			return qrc;
 
 		struct KernelSpec {
 			const char *name;
@@ -2336,13 +2349,8 @@ private:
 		};
 		for (const auto &spec : kSpecs) {
 			const int krc = get_kernel(spec.name, this->*(spec.slot));
-			if (krc != 0) {
-				if (spec_.kind == BackendKind::Cuda) {
-					std::fprintf(stderr, "%s: %s('%s') failed (%d)\n",
-						     spec_.tag, spec_.sym_module_get_function, spec.name, krc);
-				}
-				return -EINVAL;
-			}
+			if (krc != 0)
+				return krc;
 		}
 		return 0;
 	}

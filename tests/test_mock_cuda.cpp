@@ -199,7 +199,11 @@ MOCK_CUDA_EXPORT int cinder_cuda_mem_get_info(size_t *free_bytes, size_t *total_
 
 MOCK_CUDA_EXPORT const char *cinder_cuda_get_error_name(int err)
 {
-	return err == 0 ? "cudaSuccess" : "cudaErrorMock";
+	if (err == 0)
+		return "cudaSuccess";
+	if (err < 0)
+		return std::strerror(-err);
+	return "cudaErrorMock";
 }
 
 MOCK_CUDA_EXPORT int cinder_cuda_malloc(void **ptr, size_t size)
@@ -330,6 +334,11 @@ MOCK_CUDA_EXPORT int cinder_cuda_module_get_function(void **fn, void *module, co
 	if (!fn || !name)
 		return 1;
 	g_st.get_fn_calls++;
+	if (g_st.fail_get_fn_name[0] != '\0' &&
+	    std::strcmp(name, g_st.fail_get_fn_name) == 0) {
+		*fn = nullptr;
+		return g_st.fail_get_fn_err != 0 ? g_st.fail_get_fn_err : -EIO;
+	}
 	if (should_omit_fp8_wmma_fp8(name)) {
 		*fn = nullptr;
 		return 1;
