@@ -224,10 +224,8 @@ inline void build_filtered_probs(const float *logits,
 		probs[cand[i].second] = cand[i].first * inv_norm;
 }
 
-inline int32_t sample_from_probs(const std::vector<float> &probs, std::mt19937_64 &rng)
+inline int32_t sample_from_probs_u(const std::vector<float> &probs, float u)
 {
-	std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-	float u = dist(rng);
 	float cum = 0.0f;
 	int32_t last_nonzero = 0;
 	for (size_t i = 0; i < probs.size(); i++) {
@@ -241,11 +239,17 @@ inline int32_t sample_from_probs(const std::vector<float> &probs, std::mt19937_6
 	return last_nonzero;
 }
 
-inline int32_t sample_token(const float *logits,
-			    uint32_t vocab_size,
-			    const EngineOptions &opts,
-			    std::mt19937_64 &rng,
-			    std::vector<float> *out_probs = nullptr)
+inline int32_t sample_from_probs(const std::vector<float> &probs, std::mt19937_64 &rng)
+{
+	std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+	return sample_from_probs_u(probs, dist(rng));
+}
+
+inline int32_t sample_token_u(const float *logits,
+			      uint32_t vocab_size,
+			      const EngineOptions &opts,
+			      float u,
+			      std::vector<float> *out_probs = nullptr)
 {
 	if (!logits || vocab_size == 0u) {
 		if (out_probs)
@@ -265,7 +269,143 @@ inline int32_t sample_token(const float *logits,
 	std::vector<float> local_probs;
 	std::vector<float> &p = out_probs ? *out_probs : local_probs;
 	build_filtered_probs(logits, vocab_size, opts.temperature, opts.top_k, opts.top_p, p);
-	return sample_from_probs(p, rng);
+	return sample_from_probs_u(p, u);
+}
+
+inline int32_t sample_token(const float *logits,
+			    uint32_t vocab_size,
+			    const EngineOptions &opts,
+			    std::mt19937_64 &rng,
+			    std::vector<float> *out_probs = nullptr)
+{
+	if (!is_stochastic_temperature(opts.temperature))
+		return sample_token_u(logits, vocab_size, opts, 0.0f, out_probs);
+	std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+	return sample_token_u(logits, vocab_size, opts, dist(rng), out_probs);
+}
+
+/*
+ * CPU reference oracle mirroring the exact 2-stage on-device GPU sampler contract:
+ *   - Greedy (temperature <= 0 or non-finite): exact argmax_token() (NaN skipped, lowest ID wins ties).
+ *   - Stochastic (temperature >= kGpuSampleMinTemp, 1 <= top_k <= kGpuSampleMaxTopK):
+ *     computes global max and exp-sum over finite logits, keeps top-K highest logits (lowest ID on ties),
+ *     applies top_p cutoff against pre-top-k softmax mass, renormalizes over surviving candidates, sorts
+ *     by ascending token ID, and samples via uniform `spec.u`.
+ */
+inline int32_t gpu_sample_reference(const float *logits,
+				    uint32_t vocab_size,
+				    const GpuSampleSpec &spec)
+{
+	if (!logits || vocab_size == 0u)
+		return 0;
+	if (gpu_sample_spec_is_greedy(spec))
+		return argmax_token(logits, vocab_size);
+
+	const uint32_t k_cap = std::min(vocab_size, std::max<uint32_t>(1u, std::min(spec.top_k, kGpuSampleMaxTopK)));
+	float max_val = -std::numeric_limits<float>::infinity();
+	bool has_finite = false;
+	uint32_t pos_inf_count = 0u;
+	for (uint32_t i = 0u; i < vocab_size; i++) {
+		const float v = logits[i];
+		if (std::isinf(v) && v > 0.0f) {
+			pos_inf_count++;
+			continue;
+		}
+		if (!std::isfinite(v))
+			continue;
+		if (!has_finite || v > max_val) {
+			max_val = v;
+			has_finite = true;
+		}
+	}
+	if (pos_inf_count == 0u && !has_finite)
+		return argmax_token(logits, vocab_size);
+
+	std::vector<std::pair<float, uint32_t>> top;
+	top.reserve(k_cap + 1u);
+	double sum_exp = 0.0;
+	const double temp_d = static_cast<double>(spec.temperature);
+	const double max_d  = static_cast<double>(max_val);
+
+	auto better = [](const std::pair<float, uint32_t> &a, const std::pair<float, uint32_t> &b) {
+		if (a.first != b.first)
+			return a.first > b.first;
+		return a.second < b.second;
+	};
+
+	for (uint32_t i = 0u; i < vocab_size; i++) {
+		const float v = logits[i];
+		float weight = 0.0f;
+		if (pos_inf_count > 0u) {
+			weight = (std::isinf(v) && v > 0.0f) ? 1.0f : 0.0f;
+		} else if (std::isfinite(v)) {
+			const double e = std::exp((static_cast<double>(v) - max_d) / temp_d);
+			if (std::isfinite(e) && e > 0.0)
+				weight = static_cast<float>(e);
+		}
+		sum_exp += static_cast<double>(weight);
+
+		if (weight > 0.0f || top.size() < k_cap) {
+			const std::pair<float, uint32_t> entry{weight, i};
+			if (top.size() < k_cap) {
+				top.push_back(entry);
+				size_t pos = top.size() - 1u;
+				while (pos > 0u && better(top[pos], top[pos - 1u])) {
+					std::swap(top[pos], top[pos - 1u]);
+					pos--;
+				}
+			} else if (better(entry, top.back())) {
+				top.back() = entry;
+				size_t pos = top.size() - 1u;
+				while (pos > 0u && better(top[pos], top[pos - 1u])) {
+					std::swap(top[pos], top[pos - 1u]);
+					pos--;
+				}
+			}
+		}
+	}
+
+	if (!(sum_exp > 0.0) || !std::isfinite(sum_exp) || top.empty())
+		return argmax_token(logits, vocab_size);
+
+	const float inv_sum = static_cast<float>(1.0 / sum_exp);
+	for (auto &c : top)
+		c.first *= inv_sum;
+
+	size_t keep = top.size();
+	if (std::isfinite(spec.top_p) && spec.top_p > 0.0f && spec.top_p < 1.0f && keep > 1u) {
+		float cum = 0.0f;
+		size_t new_keep = 0u;
+		for (size_t i = 0u; i < keep; i++) {
+			cum += top[i].first;
+			new_keep = i + 1u;
+			if (cum >= spec.top_p)
+				break;
+		}
+		keep = std::max<size_t>(1u, new_keep);
+	}
+	top.resize(keep);
+
+	double norm_sum = 0.0;
+	for (const auto &c : top)
+		norm_sum += static_cast<double>(c.first);
+	if (!(norm_sum > 0.0) || !std::isfinite(norm_sum))
+		return static_cast<int32_t>(top[0].second);
+
+	std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second < b.second; });
+	const float inv_norm = static_cast<float>(1.0 / norm_sum);
+	float cum = 0.0f;
+	int32_t last_nonzero = static_cast<int32_t>(top[0].second);
+	for (const auto &c : top) {
+		const float p = c.first * inv_norm;
+		if (p > 0.0f) {
+			last_nonzero = static_cast<int32_t>(c.second);
+			cum += p;
+			if (spec.u < cum)
+				return static_cast<int32_t>(c.second);
+		}
+	}
+	return last_nonzero;
 }
 
 /*

@@ -514,6 +514,10 @@ $(ASAN_DIR)/test_engine_perf_profiler: $(ASAN_OBJ_DIR)/test_cpp_test_engine_perf
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_perf_profiler.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
 
+$(ASAN_DIR)/test_engine_ring1_contracts: $(ASAN_OBJ_DIR)/test_cpp_test_engine_ring1_contracts.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_hip_graph_cache.o $(METAL_DYLIB)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_ring1_contracts.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_hip_graph_cache.o -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_engine_kv_pool: $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_pool.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(METAL_DYLIB)
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_pool.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
@@ -662,6 +666,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_moe_grouping \
 	$(ASAN_DIR)/test_engine_prefill_math \
 	$(ASAN_DIR)/test_engine_perf_profiler \
+	$(ASAN_DIR)/test_engine_ring1_contracts \
 	$(ASAN_DIR)/test_engine_kv_pool \
 	$(ASAN_DIR)/test_mock_hip.dylib \
 	$(ASAN_DIR)/test_engine_hip_mock \
@@ -719,6 +724,7 @@ test-asan-cpu: check-format-seams $(ASAN_TEST_BINS)
 	./$(ASAN_DIR)/test_engine_moe_grouping
 	./$(ASAN_DIR)/test_engine_prefill_math
 	./$(ASAN_DIR)/test_engine_perf_profiler
+	./$(ASAN_DIR)/test_engine_ring1_contracts
 	./$(ASAN_DIR)/test_engine_kv_pool --cpu-only
 	./$(ASAN_DIR)/test_engine_hip_mock ./$(ASAN_DIR)/test_mock_hip.dylib
 	./$(ASAN_DIR)/test_engine_inkling2_hip_mock ./$(ASAN_DIR)/test_mock_hip.dylib
@@ -1703,8 +1709,9 @@ build/bench_engine_e2e: tests/bench_engine_e2e.cpp $(ENGINE_CORE_OBJS) $(METAL_D
 bench-e2e: build/bench_engine_e2e
 	./build/bench_engine_e2e --self-test
 
-test-perf-profiler: $(ASAN_DIR)/test_engine_perf_profiler $(ASAN_DIR)/test_engine_perf_metal build/bench_engine_e2e
+test-perf-profiler: $(ASAN_DIR)/test_engine_perf_profiler $(ASAN_DIR)/test_engine_ring1_contracts $(ASAN_DIR)/test_engine_perf_metal build/bench_engine_e2e
 	./$(ASAN_DIR)/test_engine_perf_profiler
+	./$(ASAN_DIR)/test_engine_ring1_contracts
 	./$(ASAN_DIR)/test_engine_perf_metal
 	python3 tests/test_diff_perf_report.py
 	./build/bench_engine_e2e --self-test
