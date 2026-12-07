@@ -100,6 +100,8 @@ The server listens on localhost without authentication by default. For LAN acces
 
 In Metal-only mode (`--mode single-metal`), Cinder talks directly to Metal and does not need `cinderd` or `TinyGPU.app`. With an AMD R9700 attached over Thunderbolt 5, `cinderd` runs upstream Linux `amdgpu` and `amdkfd` in userspace and shares `16 KiB`-aligned `MAP_SHARED` DART slabs directly with Metal (`MTLBuffer`) without host staging copies.
 
+> **Current eGPU compatibility:** Metal-only inference works on any Apple Silicon Mac. Today, eGPU and heterogeneous dual-GPU inference (both split execution across combined memory and disaggregated prefill/decode or speculative decoding) is supported only with an **AMD Radeon AI PRO R9700 (`gfx1201`)** paired with an Apple Silicon Mac. Broader AMD RDNA GPU support and, eventually, NVIDIA CUDA card support are planned.
+
 ```sh
 cinder doctor     # Verify SIP, TinyGPU.app, R9700 PCIe/TB5, cinderd, and install prefix
 cinder daemon     # Run cinderd in foreground (or `cinder service install` for login startup)
