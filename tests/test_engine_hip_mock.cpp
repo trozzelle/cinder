@@ -25,6 +25,7 @@
 #include "json.h"
 #include "mock_hip.h"
 #include "model_store.h"
+#include "perf_profiler.h"
 #include "quant_exl3.h"
 #include "quant_format.h"
 #include "quant_fp4.h"
@@ -7904,6 +7905,175 @@ void test_hip_graph_decode(const std::string &mock_lib_path,
 	CHECK_EQ(s->active_allocs, 0);
 }
 
+/* Prefill of a 3-token prompt plus `n_decode` single-token decode steps through one slot; false on the first failing call. */
+bool run_profiled_steps(GraphDecodeFixture &fx, ComputeBackend &hip, uint32_t n_decode)
+{
+	const int32_t      prompt[3] = {1, 2, 3};
+	std::vector<float> logits(fx.cfg.vocab_size, 0.0f);
+	if (hip.embed_tokens(prompt, 3u) != 0 ||
+	    hip.run_layer_range_slot(0u, fx.cfg.n_layers, 0u, 0u, 3u) != 0 ||
+	    hip.final_norm_and_lm_head(3u, true, logits.data()) != 0)
+		return false;
+	for (uint32_t i = 0u; i < n_decode; i++) {
+		if (fx.decode(hip, 0u, 3u + i) != 0)
+			return false;
+	}
+	return true;
+}
+
+double json_number(const JsonValue &root, const char *section, const char *key)
+{
+	const JsonValue *sec = root.find(section);
+	const JsonValue *val = sec ? sec->find(key) : nullptr;
+	return val ? val->as_double(-1.0) : -1.0;
+}
+
+/*
+ * Level 1 HIP profiling must not change what the backend runs: the decode graph is still captured once and replayed,
+ * and no timing event is ever recorded into a capture.
+ */
+void test_hip_profiler_graph_preserving(const std::string &mock_lib_path,
+					const std::string &hsaco_path,
+					mock_hip_state *(*get_state)(),
+					void (*reset_state)())
+{
+	GraphDecodeFixture fx;
+	fx.lib   = mock_lib_path;
+	fx.hsaco = hsaco_path;
+	CHECK(fx.open());
+	mock_hip_state *s = get_state();
+
+	ScopedGraphEnv on(nullptr);
+	reset_state();
+	PerfProfiler prof(false);
+	{
+		auto hip = fx.backend(768u, 2u);
+		CHECK(hip != nullptr);
+		hip->set_perf_profiler(&prof);
+		CHECK(s->timed_event_create_count >= 2);
+		CHECK(run_profiled_steps(fx, *hip, 4u));
+		CHECK_EQ(s->capture_active, 0);
+		CHECK_EQ(s->captures, 1);
+		CHECK_EQ(s->event_record_inside_capture_count, 0);
+		CHECK_EQ(s->illegal_capture_ops, 0);
+		CHECK(s->event_elapsed_calls > 0);
+
+		const JsonValue j = prof.to_json();
+		const JsonValue *h = j.find("hip");
+		CHECK(h != nullptr);
+		if (!h)
+			return;
+		CHECK(h->find("active")->as_bool());
+		CHECK(h->find("gpu_timing_available")->as_bool());
+		CHECK_EQ(h->find("graph_captures")->as_int(), 1);
+		CHECK_EQ(h->find("graph_replays")->as_int(), 3);
+		CHECK_EQ(h->find("eager_steps")->as_int(), 1); /* the 3-token prefill chunk */
+		CHECK(h->find("gpu_active_ms")->as_double() > 0.0);
+		CHECK(h->find("d2h_bytes")->as_int() > 0);
+		CHECK(h->find("h2d_bytes")->as_int() > 0);
+		CHECK(h->find("sync_calls")->as_int() > 0);
+		CHECK(h->find("kernel_launches")->as_int() > 0);
+		CHECK(json_number(j, "stages_decode", "d2h_logits_ms") > 0.0);
+		CHECK(json_number(j, "op_buckets_decode", "attn_qkv_proj_ms") == 0.0); /* ops are off at level 1 */
+		const JsonValue *run = j.find("run");
+		CHECK(run && !run->find("hip_graph_disabled_for_op_profiling")->as_bool());
+	}
+	CHECK_EQ(s->active_allocs, 0);
+}
+
+/* --profile-ops brackets every op bucket, so decode runs eagerly instead of replaying a graph. */
+void test_hip_profiler_op_buckets(const std::string &mock_lib_path,
+				  const std::string &hsaco_path,
+				  mock_hip_state *(*get_state)(),
+				  void (*reset_state)())
+{
+	GraphDecodeFixture fx;
+	fx.lib   = mock_lib_path;
+	fx.hsaco = hsaco_path;
+	CHECK(fx.open());
+	mock_hip_state *s = get_state();
+
+	ScopedGraphEnv on(nullptr);
+	reset_state();
+	PerfProfiler prof(true);
+	{
+		auto hip = fx.backend(768u, 2u);
+		CHECK(hip != nullptr);
+		hip->set_perf_profiler(&prof);
+		CHECK(run_profiled_steps(fx, *hip, 2u));
+		CHECK_EQ(s->capture_begin_calls, 0);
+		CHECK_EQ(s->captures, 0);
+		CHECK_EQ(s->graph_launches, 0);
+
+		const JsonValue j = prof.to_json();
+		const JsonValue *h = j.find("hip");
+		CHECK(h != nullptr);
+		if (!h)
+			return;
+		CHECK(h->find("gpu_timing_available")->as_bool());
+		CHECK_EQ(h->find("graph_captures")->as_int(), 0);
+		CHECK_EQ(h->find("graph_replays")->as_int(), 0);
+		CHECK(h->find("eager_steps")->as_int() >= 2);
+		const JsonValue *run = j.find("run");
+		CHECK(run && run->find("hip_graph_disabled_for_op_profiling")->as_bool());
+		CHECK(json_number(j, "op_buckets_decode", "attn_qkv_proj_ms") > 0.0);
+		CHECK(json_number(j, "op_buckets_decode", "attn_core_ms") > 0.0);
+		CHECK(json_number(j, "op_buckets_decode", "attn_out_proj_ms") > 0.0);
+		CHECK(json_number(j, "op_buckets_decode", "ffn_mlp_or_experts_ms") > 0.0);
+		CHECK(json_number(j, "op_buckets_decode", "layer_glue_ms") > 0.0);
+		CHECK(json_number(j, "op_buckets_prefill", "attn_qkv_proj_ms") > 0.0);
+		/* The dense checkpoint has no router. */
+		CHECK(json_number(j, "op_buckets_decode", "ffn_router_ms") == 0.0);
+		/* Stage spans (not the nested op spans) feed the GPU-active total. */
+		CHECK(h->find("gpu_active_ms")->as_double() > 0.0);
+	}
+	CHECK_EQ(s->active_allocs, 0);
+}
+
+/* A failing hipEventElapsedTime turns GPU timing off for the run without failing a single step. */
+void test_hip_profiler_timing_degrades(const std::string &mock_lib_path,
+				       const std::string &hsaco_path,
+				       mock_hip_state *(*get_state)(),
+				       void (*reset_state)())
+{
+	GraphDecodeFixture fx;
+	fx.lib   = mock_lib_path;
+	fx.hsaco = hsaco_path;
+	CHECK(fx.open());
+	mock_hip_state *s = get_state();
+
+	ScopedGraphEnv on(nullptr);
+	reset_state();
+	PerfProfiler prof(false);
+	{
+		auto hip = fx.backend(768u, 2u);
+		CHECK(hip != nullptr);
+		hip->set_perf_profiler(&prof);
+		s->fail_event_elapsed = 1;
+		CHECK(run_profiled_steps(fx, *hip, 3u)); /* every step still returns 0 */
+		CHECK_EQ(s->event_elapsed_calls, 1);      /* the first failure disables timing: no later query */
+		const int records = s->event_record_count;
+
+		const JsonValue j = prof.to_json();
+		const JsonValue *h = j.find("hip");
+		CHECK(h != nullptr);
+		if (!h)
+			return;
+		CHECK(h->find("active")->as_bool());
+		CHECK(!h->find("gpu_timing_available")->as_bool());
+		CHECK(h->find("gpu_active_ms")->as_double() == 0.0);
+		/* Counters that need no GPU timing keep working. */
+		CHECK_EQ(h->find("graph_captures")->as_int(), 1);
+		CHECK_EQ(h->find("graph_replays")->as_int(), 2);
+		CHECK(h->find("d2h_bytes")->as_int() > 0);
+
+		/* With timing off a step records only its own sync event: no span events. */
+		CHECK(fx.decode(*hip, 0u, 6u) == 0);
+		CHECK_EQ(s->event_record_count - records, 1);
+	}
+	CHECK_EQ(s->active_allocs, 0);
+}
+
 /* The attention split count is baked into the recorded grid, so a step with another count records its own graph. */
 void test_hip_graph_split_k_shapes(const std::string &mock_lib_path,
 				   const std::string &hsaco_path,
@@ -11363,6 +11533,9 @@ void run_tests(const std::string &mock_lib_path)
 	test_hip_graph_api_and_env(mock_lib_path);
 	test_hip_graph_cache(mock_lib_path, get_state, reset_state);
 	test_hip_graph_decode(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+	test_hip_profiler_graph_preserving(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+	test_hip_profiler_op_buckets(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+	test_hip_profiler_timing_degrades(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_graph_split_k_shapes(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_graph_invalidation(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_graph_eager_fallback(mock_lib_path, elf_hsaco.path, get_state, reset_state);
