@@ -121,11 +121,23 @@ def test_disjoint_suites_fail_gate() -> None:
         assert "no matching cases" in res.stdout
 
 
+def test_duplicate_case_names_rejected() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        b = Path(td) / "before.json"
+        a = Path(td) / "after.json"
+        case = {"name": "dup", **make_run("single-metal", "d", 100.0, 10.0, 1.0)}
+        b.write_text(json.dumps({"schema_version": 1, "suite": "s", "cases": [case, case]}), encoding="utf-8")
+        a.write_text(json.dumps({"schema_version": 1, "suite": "s", "cases": [case]}), encoding="utf-8")
+        res = run_diff(str(b), str(a))
+        assert res.returncode == 2
+        assert "duplicate case name" in res.stderr
+
 def main() -> int:
     test_single_run_improvement_and_stage_driver()
     test_suite_matching_and_regression_gate()
     test_invalid_schema_rejected()
     test_disjoint_suites_fail_gate()
+    test_duplicate_case_names_rejected()
     print("[PASS] test_diff_perf_report")
     return 0
 

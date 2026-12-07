@@ -328,6 +328,8 @@ struct BatchRuntimeStatus {
 	uint32_t prefilling_slots = 0u;
 	uint32_t pending_slots    = 0u; /* queued in batcher pending_ + preempted_ */
 	bool     spec_mode_active = false;
+	double   last_step_prefill_ms = 0.0;
+	double   last_step_decode_ms  = 0.0;
 };
 
 struct KvPoolRuntimeStats {

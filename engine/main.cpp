@@ -296,6 +296,7 @@ int main(int argc, char **argv)
 
 	RunStats stats;
 	bool printed_any = false;
+	uint32_t batch_decode_tokens = 0u;
 	if (bench_batch <= 1u) {
 		rc = engine.generate(
 			req, stats,
@@ -312,18 +313,14 @@ int main(int argc, char **argv)
 			std::fputc('\n', stdout);
 		std::fflush(stdout);
 	} else {
-		const auto t_wall0 = std::chrono::steady_clock::now();
-		auto t_prefill_end = t_wall0;
-		auto t_decode_start = t_wall0;
-		bool prefill_ended = false;
-		bool decode_started = false;
+		double batch_prefill_ms = 0.0;
+		double batch_decode_ms  = 0.0;
 		uint32_t completed = 0u;
 		int first_err_rc = 0;
 		std::string first_err;
 		double max_prefill_ms = 0.0;
 		uint32_t total_prompt = 0u;
 		uint32_t total_gen    = 0u;
-		uint32_t total_decode_toks = 0u;
 		for (uint32_t b = 0u; b < bench_batch; b++) {
 			BatchSubmitItem item{};
 			item.req = req;
@@ -337,7 +334,7 @@ int main(int argc, char **argv)
 				total_prompt      += st.prompt_tokens;
 				total_gen         += st.generated_tokens;
 				if (st.generated_tokens > 1u)
-					total_decode_toks += (st.generated_tokens - 1u);
+					batch_decode_tokens += (st.generated_tokens - 1u);
 				stats.handoff_total_us           += st.handoff_total_us;
 				stats.handoff_count              += st.handoff_count;
 				stats.expert_split_active_layers += st.expert_split_active_layers;
@@ -354,16 +351,9 @@ int main(int argc, char **argv)
 			std::string step_err;
 			while (completed < bench_batch) {
 				bool more = engine.step_batch(&step_err, /*has_external_waiters=*/false);
-				const auto now = std::chrono::steady_clock::now();
 				const BatchRuntimeStatus bs = engine.batch_status();
-				if (!decode_started && bs.decoding_slots > 0u) {
-					decode_started = true;
-					t_decode_start = now;
-				}
-				if (!prefill_ended && bs.prefilling_slots == 0u && bs.pending_slots == 0u) {
-					prefill_ended = true;
-					t_prefill_end = now;
-				}
+				batch_prefill_ms += bs.last_step_prefill_ms;
+				batch_decode_ms  += bs.last_step_decode_ms;
 				if (!more && completed < bench_batch) {
 					rc  = -EIO;
 					err = !step_err.empty() ? step_err : "batch did not complete";
@@ -371,14 +361,6 @@ int main(int argc, char **argv)
 				}
 			}
 		}
-		const auto t_wall1 = std::chrono::steady_clock::now();
-		const double wall_ms = std::chrono::duration<double, std::milli>(t_wall1 - t_wall0).count();
-		const double batch_prefill_ms = prefill_ended
-			? std::chrono::duration<double, std::milli>(t_prefill_end - t_wall0).count()
-			: wall_ms;
-		const double batch_decode_ms = (total_decode_toks > 0u && decode_started)
-			? std::chrono::duration<double, std::milli>(t_wall1 - t_decode_start).count()
-			: 0.0;
 		if (rc == 0 && first_err_rc != 0) {
 			rc  = first_err_rc;
 			err = first_err;
@@ -391,7 +373,7 @@ int main(int argc, char **argv)
 			engine.perf_profiler_mut()->set_throughput(
 				batch_prefill_ms, batch_decode_ms, max_prefill_ms,
 				total_prompt, total_gen,
-				static_cast<int32_t>(total_decode_toks));
+				static_cast<int32_t>(batch_decode_tokens));
 		}
 	}
 	if (rc != 0) {
@@ -410,7 +392,11 @@ int main(int argc, char **argv)
 		stats.prompt_tokens,
 		stats.generated_tokens,
 		stats.prefill_tok_s(),
-		stats.decode_tok_s(),
+		(bench_batch <= 1u)
+			? stats.decode_tok_s()
+			: ((batch_decode_tokens > 0u && stats.decode_ms > 0.0)
+				? (static_cast<double>(batch_decode_tokens) * 1e3 / stats.decode_ms)
+				: 0.0),
 		stats.mean_handoff_us(),
 		stats.state_transfer_ms,
 		stats.spec_accept_rate(),

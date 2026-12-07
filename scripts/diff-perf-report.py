@@ -36,6 +36,8 @@ def load_cases(path: Path) -> tuple[dict[str, dict[str, Any]], bool]:
             if not isinstance(item, dict):
                 raise ValueError(f"'{path}': cases[{idx}] must be an object")
             name = str(item.get("name") or f"case_{idx}")
+            if name in out:
+                raise ValueError(f"'{path}': duplicate case name {name!r}")
             out[name] = item
         return out, True
 

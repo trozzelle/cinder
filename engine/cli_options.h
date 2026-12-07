@@ -397,7 +397,6 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			std::fprintf(stderr, "Error: --profile-json requires a non-empty path\n");
 			return -1;
 		}
-		opts.profile           = true;
 		opts.profile_json_path = v;
 		return 1;
 	}
@@ -407,7 +406,6 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			std::fprintf(stderr, "Error: --trace requires a non-empty path\n");
 			return -1;
 		}
-		opts.profile         = true;
 		opts.trace_json_path = v;
 		return 1;
 	}

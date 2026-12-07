@@ -574,7 +574,8 @@ int prefill_chunks_slot0(ComputeBackend *backend,
 			 const std::atomic<bool> *cancel_flag,
 			 const std::atomic<bool> &global_cancel,
 			 const scope::ScopePlan *scope_plan = nullptr,
-			 scope::ScopeStepCapture *scope_cap = nullptr)
+			 scope::ScopeStepCapture *scope_cap = nullptr,
+			 PerfProfiler *prof = nullptr)
 {
 	const uint32_t chunk = std::max<uint32_t>(1u, chunk_cap);
 	uint32_t pos = start_pos;
@@ -590,16 +591,30 @@ int prefill_chunks_slot0(ComputeBackend *backend,
 		ScopedBackendScope scope_guard(bind_scope ? backend : nullptr,
 					       scope_plan,
 					       is_last ? scope_cap : nullptr);
+		const uint64_t c_t0 = prof ? prof->now_ns() : 0u;
 		const bool skip_ple = (scope_plan != nullptr && scope_plan->disable_lookup);
 		int rc = (cfg.has_ple() && !skip_ple)
 				 ? backend->set_ple_tokens_slot(0u, prompt_ids.data() + pos, pos, n)
 				 : 0;
-		if (rc == 0)
+		if (rc == 0) {
+			PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "embed",
+				     PerfPhase::Prefill, PerfStage::Embed, n, 1u);
 			rc = backend->embed_tokens(prompt_ids.data() + pos, n);
-		if (rc == 0)
+		}
+		if (rc == 0) {
+			PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "layers",
+				     PerfPhase::Prefill, PerfStage::Layers, n, 1u,
+				     layer_start, layer_end);
 			rc = backend->run_layer_range_slot(layer_start, layer_end, 0u, pos, n);
+		}
 		if (rc != 0)
 			return rc;
+		if (prof) {
+			const uint64_t c_dur = prof->now_ns() - c_t0;
+			prof->record_span(PerfLane::CpuScheduler, "sched", "prefill_chunk",
+					  c_t0, c_dur, n, 1u, 0u, kPerfFlagPrefill, 0u);
+			prof->record_step_duration(PerfPhase::Prefill, c_dur);
+		}
 		pos += n;
 		last_n = n;
 	}
@@ -640,6 +655,8 @@ struct DualGpuEngine::ExecState {
 	std::atomic<uint32_t> pending_slots_{0u};
 	std::atomic<bool>     spec_mode_active_{false};
 	std::atomic<uint64_t> kv_preemptions_total_{0u};
+	std::atomic<uint64_t> last_step_prefill_ns_{0u};
+	std::atomic<uint64_t> last_step_decode_ns_{0u};
 
 	/* Reusable scratch buffers for batched decode & speculative verify */
 	std::vector<float>              batch_logits_;
@@ -961,6 +978,8 @@ BatchRuntimeStatus DualGpuEngine::ExecState::status() const
 	st.prefilling_slots = prefilling_slots_.load(std::memory_order_relaxed);
 	st.pending_slots    = pending_slots_.load(std::memory_order_relaxed);
 	st.spec_mode_active = spec_mode_active_.load(std::memory_order_relaxed);
+	st.last_step_prefill_ms = static_cast<double>(last_step_prefill_ns_.load(std::memory_order_relaxed)) * 1e-6;
+	st.last_step_decode_ms  = static_cast<double>(last_step_decode_ns_.load(std::memory_order_relaxed)) * 1e-6;
 	return st;
 }
 
@@ -2656,19 +2675,21 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 					}
 				}
 			}
-			if (prof && prod_rc == 0) {
+			{
+				PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "lm_head",
+					     PerfPhase::Prefill, PerfStage::LmHead, prompt_len, 1u);
+				rc = eng_.primary_->final_norm_and_lm_head(prompt_len, true, batch_logits_.data());
+				if (rc == 0)
+					rc = eng_.primary_->sync();
+			}
+			if (rc != 0) {
+				prod_rc = rc;
+				failed.store(true, std::memory_order_release);
+			} else if (prof) {
 				const uint64_t pd_dur = prof->now_ns() - pd_t0;
 				prof->record_span(PerfLane::CpuScheduler, "sched", "prefill_chunk",
 						  pd_t0, pd_dur, prompt_len, 1u, 0u, kPerfFlagPrefill, 0u);
 				prof->record_step_duration(PerfPhase::Prefill, pd_dur);
-			}
-
-			rc = eng_.primary_->final_norm_and_lm_head(prompt_len, true, batch_logits_.data());
-			if (rc == 0)
-				rc = eng_.primary_->sync();
-			if (rc != 0) {
-				prod_rc = rc;
-				failed.store(true, std::memory_order_release);
 			}
 		});
 
@@ -2747,11 +2768,12 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 			set_err(err, "prefill-decode primary bind_thread failed");
 			return rc;
 		}
+		PerfProfiler *prof = eng_.profiler_.get();
 		uint32_t last_n = 0u;
 		rc = prefill_chunks_slot0(eng_.primary_.get(), eng_.cfg_, chunk, prompt_ids,
 					  0u, prompt_len, 0u, eng_.cfg_.n_layers, last_n,
 					  slot.item.req.cancel_flag, cancel_all_flag_,
-					  scope_plan, scope_cap);
+					  scope_plan, scope_cap, prof);
 		if (rc == -ECANCELED || is_cancelled_any(slot.item.req)) {
 			cancelled_out = true;
 			return 0;
@@ -2760,14 +2782,17 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 			set_err(err, "prefill-decode chunked prefill failed (" + std::to_string(rc) + ")");
 			return rc;
 		}
-		rc = eng_.primary_->final_norm_and_lm_head(last_n, true, batch_logits_.data());
-		if (rc == 0)
-			rc = eng_.primary_->sync();
+		{
+			PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "lm_head",
+				     PerfPhase::Prefill, PerfStage::LmHead, last_n, 1u);
+			rc = eng_.primary_->final_norm_and_lm_head(last_n, true, batch_logits_.data());
+			if (rc == 0)
+				rc = eng_.primary_->sync();
+		}
 		if (rc != 0) {
 			set_err(err, "prefill-decode lm_head failed (" + std::to_string(rc) + ")");
 			return rc;
 		}
-
 		std::atomic<bool> failed{false};
 		int prod_rc = 0;
 		int cons_rc = 0;
@@ -2796,6 +2821,7 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 					failed.store(true, std::memory_order_release);
 					return;
 				}
+				const uint64_t h_t0 = prof ? prof->now_ns() : 0u;
 				trc = eng_.primary_->export_layer_state(jobs[j].layer, jobs[j].pos_start,
 									jobs[j].n_tokens, eng_.shared_,
 									rslot.byte_offset);
@@ -2804,6 +2830,14 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 				if (trc == 0)
 					trc = cinder_metal_ring_publish(eng_.ring_, rslot.slot_index,
 									jobs[j].bytes, dir, j);
+				if (prof && trc == 0) {
+					const uint64_t h_dur = prof->now_ns() - h_t0;
+					prof->record_span(PerfLane::FabricRing, "fabric", "prefill_decode_transfer",
+							  h_t0, h_dur, jobs[j].n_tokens, 1u,
+							  jobs[j].layer, dir, jobs[j].bytes);
+					prof->add_stage_ns(PerfPhase::Prefill, PerfStage::Handoff, h_dur);
+					prof->record_handoff(h_dur, jobs[j].bytes);
+				}
 				if (trc != 0) {
 					prod_rc = trc;
 					failed.store(true, std::memory_order_release);
@@ -4156,6 +4190,9 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 
 bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_waiters)
 {
+	last_step_prefill_ns_.store(0u, std::memory_order_relaxed);
+	last_step_decode_ns_.store(0u, std::memory_order_relaxed);
+
 	/* 1. Cancel sweep */
 	sweep_cancelled();
 
@@ -4171,7 +4208,11 @@ bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_wai
 	if (is_solo_spec_ready(has_external_waiters, /*require_decoding=*/true)) {
 		spec_mode_active_.store(true, std::memory_order_relaxed);
 		std::string step_err;
+		const auto t_dec0 = SteadyClock::now();
 		int rc = run_speculative_round_slot0(*slots_[0], &step_err);
+		const uint64_t dec_ns = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::nanoseconds>(SteadyClock::now() - t_dec0).count());
+		last_step_decode_ns_.store(dec_ns, std::memory_order_relaxed);
 		if (rc != 0) {
 			set_err(err, step_err);
 			finish_slot(0u, rc, step_err);
@@ -4199,7 +4240,11 @@ bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_wai
 				transition_slot0_from_spec(*slots_[0]);
 			}
 			std::string step_err;
+			const auto t_pf0 = SteadyClock::now();
 			int rc = run_prefill_chunk(*slots_[s], has_external_waiters, &step_err);
+			const uint64_t pf_ns = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::nanoseconds>(SteadyClock::now() - t_pf0).count());
+			last_step_prefill_ns_.store(pf_ns, std::memory_order_relaxed);
 			if (rc != 0) {
 				set_err(err, step_err);
 				finish_slot(s, rc, step_err);
@@ -4224,7 +4269,11 @@ bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_wai
 				transition_slot0_from_spec(*slots_[0]);
 			spec_mode_active_.store(false, std::memory_order_relaxed);
 			std::string step_err;
+			const auto t_dec0 = SteadyClock::now();
 			int rc = run_decode_batch(dec_slots, &step_err);
+			const uint64_t dec_ns = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::nanoseconds>(SteadyClock::now() - t_dec0).count());
+			last_step_decode_ns_.store(dec_ns, std::memory_order_relaxed);
 			if (rc != 0) {
 				set_err(err, step_err);
 				for (uint32_t sid : dec_slots)
