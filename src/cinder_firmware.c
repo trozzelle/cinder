@@ -200,11 +200,57 @@ static bool current_exe_dir(char *out, size_t out_sz)
 #endif
 }
 
-int cinder_firmware_resolve_dir(const char *override_dir,
-				const char *env_dir,
-				const char *exe_dir,
-				char *out_dir,
-				size_t out_dir_sz)
+/* Accept <root> containing nvidia/<...>.bin, or <root>/nvidia itself (normalizing back to <root>). */
+static int normalize_nvidia_candidate_dir(const char *cand, char *out_dir, size_t out_dir_sz)
+{
+	if (!cand || !cand[0])
+		return -ENOENT;
+	size_t clen = stripped_len(cand);
+	char direct[PATH_MAX];
+	if (clen >= sizeof(direct))
+		return -ENAMETOOLONG;
+	memcpy(direct, cand, clen);
+	direct[clen] = '\0';
+
+	char nested[PATH_MAX];
+	if (join_path(nested, sizeof(nested), direct, clen, "nvidia") &&
+	    dir_has_bin_files(nested)) {
+		if (clen + 1u > out_dir_sz)
+			return -ENAMETOOLONG;
+		memcpy(out_dir, direct, clen + 1u);
+		return 0;
+	}
+
+	static const char k_nvidia[] = "/nvidia";
+	if (has_suffix(direct, k_nvidia) && dir_has_bin_files(direct)) {
+		size_t plen = clen - strlen(k_nvidia);
+		if (plen == 0u) {
+			if (out_dir_sz < 2u)
+				return -ENAMETOOLONG;
+			out_dir[0] = '/';
+			out_dir[1] = '\0';
+			return 0;
+		}
+		if (plen + 1u > out_dir_sz)
+			return -ENAMETOOLONG;
+		memcpy(out_dir, direct, plen);
+		out_dir[plen] = '\0';
+		return 0;
+	}
+
+	return -ENOENT;
+}
+
+typedef int (*normalize_dir_fn)(const char *cand, char *out_dir, size_t out_dir_sz);
+
+static int resolve_firmware_dir_common(const char *override_dir,
+				       const char *env_dir,
+				       const char *exe_dir,
+				       const char *installed_rel,
+				       const char *intree_rel,
+				       normalize_dir_fn normalize_fn,
+				       char *out_dir,
+				       size_t out_dir_sz)
 {
 	if (!out_dir || out_dir_sz == 0u)
 		return -EINVAL;
@@ -212,11 +258,11 @@ int cinder_firmware_resolve_dir(const char *override_dir,
 
 	/* 1. Explicit CLI override (fail fast if set and invalid) */
 	if (override_dir && override_dir[0])
-		return normalize_candidate_dir(override_dir, out_dir, out_dir_sz);
+		return normalize_fn(override_dir, out_dir, out_dir_sz);
 
 	/* 2. Explicit environment override (fail fast if set and invalid) */
 	if (env_dir && env_dir[0])
-		return normalize_candidate_dir(env_dir, out_dir, out_dir_sz);
+		return normalize_fn(env_dir, out_dir, out_dir_sz);
 
 	/* 3. Executable-relative candidates (no CWD probes) */
 	char exe_buf[PATH_MAX];
@@ -236,47 +282,42 @@ int cinder_firmware_resolve_dir(const char *override_dir,
 
 	char cand[PATH_MAX];
 
-	/* Installed: <prefix>/libexec/cinder -> <prefix>/share/cinder/firmware/amdgpu */
+	/* Installed: <prefix>/libexec/cinder -> <prefix>/<installed_rel> */
 	static const char k_libexec[] = "/libexec/cinder";
 	if (has_suffix(clean_ed, k_libexec)) {
 		size_t plen = elen - strlen(k_libexec);
-		if (plen == 0u) {
-			/* "/libexec/cinder" -> "/" */
-			if (join_path(cand, sizeof(cand), "/", 1u, "share/cinder/firmware/amdgpu") &&
-			    normalize_candidate_dir(cand, out_dir, out_dir_sz) == 0)
-				return 0;
-		} else if (join_path(cand, sizeof(cand), clean_ed, plen, "share/cinder/firmware/amdgpu") &&
-			   normalize_candidate_dir(cand, out_dir, out_dir_sz) == 0) {
+		const char *base = (plen == 0u) ? "/" : clean_ed;
+		size_t blen = (plen == 0u) ? 1u : plen;
+		if (join_path(cand, sizeof(cand), base, blen, installed_rel) &&
+		    normalize_fn(cand, out_dir, out_dir_sz) == 0)
 			return 0;
-		}
 		return -ENOENT;
 	}
 
-	/* Installed bin: <prefix>/bin -> <prefix>/share/cinder/firmware/amdgpu */
+	/* Installed bin: <prefix>/bin -> <prefix>/<installed_rel> */
 	static const char k_bin[] = "/bin";
 	if (has_suffix(clean_ed, k_bin)) {
 		size_t plen = elen - strlen(k_bin);
 		const char *base = (plen == 0u) ? "/" : clean_ed;
 		size_t blen = (plen == 0u) ? 1u : plen;
-		if (join_path(cand, sizeof(cand), base, blen, "share/cinder/firmware/amdgpu") &&
-		    normalize_candidate_dir(cand, out_dir, out_dir_sz) == 0)
+		if (join_path(cand, sizeof(cand), base, blen, installed_rel) &&
+		    normalize_fn(cand, out_dir, out_dir_sz) == 0)
 			return 0;
 		return -ENOENT;
 	}
 
-	/* In-tree build: <repo>/build -> <repo>/third_party/mac_linuxgpu/build/firmware/amdgpu */
+	/* In-tree build: <repo>/build -> <repo>/<intree_rel> */
 	static const char k_build[] = "/build";
 	if (has_suffix(clean_ed, k_build)) {
 		size_t rlen = elen - strlen(k_build);
 		if (rlen > 0u &&
-		    join_path(cand, sizeof(cand), clean_ed, rlen,
-			      "third_party/mac_linuxgpu/build/firmware/amdgpu") &&
-		    normalize_candidate_dir(cand, out_dir, out_dir_sz) == 0)
+		    join_path(cand, sizeof(cand), clean_ed, rlen, intree_rel) &&
+		    normalize_fn(cand, out_dir, out_dir_sz) == 0)
 			return 0;
 		return -ENOENT;
 	}
 
-	/* In-tree subdir: <repo>/build/<subdir> -> <repo>/third_party/mac_linuxgpu/build/firmware/amdgpu */
+	/* In-tree subdir: <repo>/build/<subdir> -> <repo>/<intree_rel> */
 	const char *last_slash = strrchr(clean_ed, '/');
 	if (last_slash && last_slash > clean_ed) {
 		size_t parent_len = (size_t)(last_slash - clean_ed);
@@ -285,14 +326,39 @@ int cinder_firmware_resolve_dir(const char *override_dir,
 		    memcmp(clean_ed + parent_len - kblen, k_build, kblen) == 0) {
 			size_t rlen = parent_len - kblen;
 			if (rlen > 0u &&
-			    join_path(cand, sizeof(cand), clean_ed, rlen,
-				      "third_party/mac_linuxgpu/build/firmware/amdgpu") &&
-			    normalize_candidate_dir(cand, out_dir, out_dir_sz) == 0)
+			    join_path(cand, sizeof(cand), clean_ed, rlen, intree_rel) &&
+			    normalize_fn(cand, out_dir, out_dir_sz) == 0)
 				return 0;
 		}
 	}
 
 	return -ENOENT;
+}
+
+int cinder_firmware_resolve_dir(const char *override_dir,
+				const char *env_dir,
+				const char *exe_dir,
+				char *out_dir,
+				size_t out_dir_sz)
+{
+	return resolve_firmware_dir_common(override_dir, env_dir, exe_dir,
+					   "share/cinder/firmware/amdgpu",
+					   "third_party/mac_linuxgpu/build/firmware/amdgpu",
+					   normalize_candidate_dir,
+					   out_dir, out_dir_sz);
+}
+
+int cinder_nvidia_firmware_resolve_dir(const char *override_dir,
+				       const char *env_dir,
+				       const char *exe_dir,
+				       char *out_dir,
+				       size_t out_dir_sz)
+{
+	return resolve_firmware_dir_common(override_dir, env_dir, exe_dir,
+					   "share/cinder/firmware",
+					   "third_party/macuda/cuda-shim/libtinynv/third_party/firmware",
+					   normalize_nvidia_candidate_dir,
+					   out_dir, out_dir_sz);
 }
 
 static int load_one_file(int dir_fd,

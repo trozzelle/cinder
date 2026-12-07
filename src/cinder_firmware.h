@@ -79,6 +79,29 @@ int cinder_firmware_load_default(const char *override_dir,
 				 cinder_fw_adopt_fn adopt_fn,
 				 struct cinder_firmware_load_stats *stats_out);
 
+/*
+ * Resolve the external NVIDIA GSP firmware root directory (the parent
+ * directory passed to libtinynv's TINYNV_FW_DIR, such that
+ * <root>/nvidia/<chip>/gsp/<file>.bin exists):
+ *   1. override_dir (if non-empty): accepts <root> containing nvidia/ with
+ *      at least one regular .bin file, OR <root>/nvidia itself (normalizing
+ *      back to <root>). Fails fast (-ENOENT) if explicitly set and invalid.
+ *   2. env_dir ($CINDER_NVIDIA_FIRMWARE_DIR, if override_dir is NULL/empty):
+ *      same rule; fails fast if explicitly set and invalid.
+ *   3. exe_dir-relative defaults (never probes CWD):
+ *        - <prefix>/libexec/cinder -> <prefix>/share/cinder/firmware
+ *        - <prefix>/bin            -> <prefix>/share/cinder/firmware
+ *        - <repo>/build            -> <repo>/third_party/macuda/cuda-shim/libtinynv/third_party/firmware
+ *        - <repo>/build/<subdir>   -> <repo>/third_party/macuda/cuda-shim/libtinynv/third_party/firmware
+ *
+ * Returns 0 on success or negative errno (-EINVAL, -ENOENT, -ENAMETOOLONG).
+ */
+int cinder_nvidia_firmware_resolve_dir(const char *override_dir,
+				       const char *env_dir,
+				       const char *exe_dir,
+				       char *out_dir,
+				       size_t out_dir_sz);
+
 #ifdef __cplusplus
 }
 #endif

@@ -275,6 +275,81 @@ static void test_load_filtering_and_errors(const char *root)
 	printf("  [PASS] firmware loading, filtering, symlink rejection & error handling\n");
 }
 
+static void test_nvidia_firmware_resolve_dir(const char *root)
+{
+	char fw_root[PATH_MAX], nv_sub[PATH_MAX], gsp_dir[PATH_MAX], gsp_bin[PATH_MAX];
+	snprintf(fw_root, sizeof(fw_root), "%s/nv_fwroot", root);
+	snprintf(nv_sub, sizeof(nv_sub), "%s/nvidia", fw_root);
+	snprintf(gsp_dir, sizeof(gsp_dir), "%s/nvidia/ga102/gsp", fw_root);
+	snprintf(gsp_bin, sizeof(gsp_bin), "%s/gsp-570.144.bin", gsp_dir);
+	mkdir_p(gsp_dir);
+	write_file_bytes(gsp_bin, "0123456789abcdef0123", 20u);
+
+	char out[PATH_MAX];
+	/* Invalid output buffer */
+	assert(cinder_nvidia_firmware_resolve_dir(fw_root, NULL, NULL, NULL, 16u) == -EINVAL);
+	assert(cinder_nvidia_firmware_resolve_dir(fw_root, NULL, NULL, out, 0u) == -EINVAL);
+
+	/* 1. Direct root override */
+	assert(cinder_nvidia_firmware_resolve_dir(fw_root, NULL, NULL, out, sizeof(out)) == 0);
+	assert(strcmp(out, fw_root) == 0);
+
+	/* 2. Passing <root>/nvidia normalizes back to <root> */
+	assert(cinder_nvidia_firmware_resolve_dir(nv_sub, NULL, NULL, out, sizeof(out)) == 0);
+	assert(strcmp(out, fw_root) == 0);
+
+	/* 3. Explicit invalid override fails fast even when env_dir is valid */
+	char bogus[PATH_MAX];
+	snprintf(bogus, sizeof(bogus), "%s/nv_missing", root);
+	assert(cinder_nvidia_firmware_resolve_dir(bogus, fw_root, NULL, out, sizeof(out)) == -ENOENT);
+
+	/* 4. env_dir resolution and fail-fast */
+	assert(cinder_nvidia_firmware_resolve_dir(NULL, fw_root, NULL, out, sizeof(out)) == 0);
+	assert(strcmp(out, fw_root) == 0);
+	assert(cinder_nvidia_firmware_resolve_dir(NULL, bogus, NULL, out, sizeof(out)) == -ENOENT);
+
+	/* 5. Installed layout: <prefix>/libexec/cinder and <prefix>/bin -> <prefix>/share/cinder/firmware */
+	char inst_libexec[PATH_MAX], inst_bin_dir[PATH_MAX], inst_fw[PATH_MAX], inst_gsp[PATH_MAX], inst_file[PATH_MAX];
+	snprintf(inst_libexec, sizeof(inst_libexec), "%s/nv_prefix/libexec/cinder", root);
+	snprintf(inst_bin_dir, sizeof(inst_bin_dir), "%s/nv_prefix/bin", root);
+	snprintf(inst_fw, sizeof(inst_fw), "%s/nv_prefix/share/cinder/firmware", root);
+	snprintf(inst_gsp, sizeof(inst_gsp), "%s/nvidia/ga102/gsp", inst_fw);
+	snprintf(inst_file, sizeof(inst_file), "%s/gsp-570.144.bin", inst_gsp);
+	mkdir_p(inst_libexec);
+	mkdir_p(inst_bin_dir);
+	mkdir_p(inst_gsp);
+	write_file_bytes(inst_file, "0123456789abcdef0123", 20u);
+	assert(cinder_nvidia_firmware_resolve_dir(NULL, NULL, inst_libexec, out, sizeof(out)) == 0);
+	assert(strcmp(out, inst_fw) == 0);
+	assert(cinder_nvidia_firmware_resolve_dir(NULL, NULL, inst_bin_dir, out, sizeof(out)) == 0);
+	assert(strcmp(out, inst_fw) == 0);
+
+	/* 6. In-tree layout: <repo>/build and <repo>/build/asan -> third_party/macuda/.../firmware */
+	char repo_build[PATH_MAX], repo_sub[PATH_MAX], repo_fw[PATH_MAX], repo_gsp[PATH_MAX], repo_file[PATH_MAX];
+	snprintf(repo_build, sizeof(repo_build), "%s/nv_repo/build", root);
+	snprintf(repo_sub, sizeof(repo_sub), "%s/nv_repo/build/asan", root);
+	snprintf(repo_fw, sizeof(repo_fw),
+		 "%s/nv_repo/third_party/macuda/cuda-shim/libtinynv/third_party/firmware", root);
+	snprintf(repo_gsp, sizeof(repo_gsp), "%s/nvidia/ga102/gsp", repo_fw);
+	snprintf(repo_file, sizeof(repo_file), "%s/gsp-570.144.bin", repo_gsp);
+	mkdir_p(repo_sub);
+	mkdir_p(repo_gsp);
+	write_file_bytes(repo_file, "0123456789abcdef0123", 20u);
+	assert(cinder_nvidia_firmware_resolve_dir(NULL, NULL, repo_build, out, sizeof(out)) == 0);
+	assert(strcmp(out, repo_fw) == 0);
+	assert(cinder_nvidia_firmware_resolve_dir(NULL, NULL, repo_sub, out, sizeof(out)) == 0);
+	assert(strcmp(out, repo_fw) == 0);
+
+	/* 7. Empty nvidia dir rejected */
+	char empty_root[PATH_MAX], empty_nv[PATH_MAX];
+	snprintf(empty_root, sizeof(empty_root), "%s/nv_empty", root);
+	snprintf(empty_nv, sizeof(empty_nv), "%s/nvidia/ga102/gsp", empty_root);
+	mkdir_p(empty_nv);
+	assert(cinder_nvidia_firmware_resolve_dir(empty_root, NULL, NULL, out, sizeof(out)) == -ENOENT);
+
+	printf("  [PASS] NVIDIA GSP firmware root resolution & fail-fast handling\n");
+}
+
 int main(void)
 {
 	const char *tmp = getenv("TMPDIR");
@@ -291,6 +366,7 @@ int main(void)
 	printf("=== test_cinder_firmware ===\n");
 	test_resolve_layouts(root);
 	test_load_filtering_and_errors(root);
+	test_nvidia_firmware_resolve_dir(root);
 	rm_rf(root);
 	printf("=== ALL test_cinder_firmware PASSED ===\n");
 	return 0;
