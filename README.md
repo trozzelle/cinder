@@ -19,7 +19,23 @@ Requires an Apple Silicon Mac running **macOS 15.0+** with **SIP enabled**.
 
 ### Install
 
-**Prebuilt release** (macOS `arm64`, [GitHub Releases](https://github.com/trozzelle/cinder/releases)):
+**Install prebuilt release** (macOS `arm64`, [GitHub Releases](https://github.com/trozzelle/cinder/releases)):
+
+```sh
+curl -fsSL https://github.com/trozzelle/cinder/releases/latest/download/install.sh | sh
+```
+
+Downloads the latest `arm64` archive, verifies `SHA256SUMS`, installs into `~/.local/cinder`, and symlinks `~/.local/bin/cinder` (add `~/.local/bin` to `PATH` if needed; pass `sh -s -- --prefix /path --version 0.1.0` to customize or `sh -s -- --dry-run` to preview).
+
+**Homebrew:**
+
+```sh
+curl -fSLO "https://github.com/trozzelle/cinder/releases/latest/download/cinder.rb"
+brew install --formula ./cinder.rb
+```
+
+<details>
+<summary>Manual tarball install &amp; checksum verification</summary>
 
 ```sh
 VERSION="0.1.0"
@@ -32,12 +48,7 @@ tar -xzf "cinder-${VERSION}-macos-arm64.tar.gz" --strip-components=1 -C ~/.local
 ln -sf ~/.local/cinder/bin/cinder ~/.local/bin/cinder
 ```
 
-**Homebrew:**
-
-```sh
-curl -fSLO "https://github.com/trozzelle/cinder/releases/download/v0.1.0/cinder.rb"
-brew install --formula ./cinder.rb
-```
+</details>
 
 <details>
 <summary>Build from source (<code>./install.sh</code>)</summary>
@@ -52,22 +63,22 @@ brew install --formula ./cinder.rb
 
 </details>
 
-> Release archives are ad-hoc signed rather than notarized with a Developer ID certificate. Downloading with `curl` or Homebrew avoids macOS quarantine; if you download via a browser, clear quarantine with `xattr -dr com.apple.quarantine ~/.local/cinder`. Metal-only inference works immediately; R9700 eGPU modes require unmodified Apple-signed `TinyGPU.app` in `/Applications/TinyGPU.app` (verified by `cinder doctor`).
+> Installing via `install.sh` (`curl`) or Homebrew avoids macOS browser quarantine; if you download an ad-hoc signed release tarball through a browser, clear quarantine with `xattr -dr com.apple.quarantine ~/.local/cinder`. Metal-only inference works immediately. For Thunderbolt 5 AMD R9700 eGPU modes, install unmodified Apple-signed `TinyGPU.app` with `cinder runtime install tinygpu` and verify with `cinder doctor`.
 
-### Pull, chat, or serve
+### Chat or serve
 
 ```sh
-# Pull an MLX, GGUF, FP8, FP4, or EXL3 checkpoint from Hugging Face
-cinder pull mlx-community/Qwen3-8B-4bit
-# Or pull a specific GGUF quant from a repository:
-# cinder pull owner/model-gguf --file Q4_K_M
-
-# Chat in the terminal (starts a temporary local server and stops it on exit)
+# Chat in the terminal (auto-pulls the model on first run and manages a local server)
 cinder chat mlx-community/Qwen3-8B-4bit
 
-# Or run a persistent HTTP server on http://127.0.0.1:18080
+# Or run a specific GGUF quant on demand:
+# cinder chat owner/model-gguf:Q4_K_M
+
+# Start a persistent HTTP server on http://127.0.0.1:18080
 cinder serve mlx-community/Qwen3-8B-4bit
 ```
+
+`cinder chat`, `cinder serve`, and `cinder infer` automatically download uncached Hugging Face checkpoints (`owner/repo[@rev][:quant]`) into `~/.cache/cinder/models` across MLX, GGUF, FP8, FP4, `compressed-tensors`, and EXL3 formats. Use `cinder pull` and `cinder models` to manage the cache explicitly, or opt out of auto-pull with `--no-pull` or `CINDER_NO_AUTO_PULL=1`.
 
 ## Use the API
 
@@ -103,9 +114,10 @@ In Metal-only mode (`--mode single-metal`), Cinder talks directly to Metal and d
 > **Current eGPU compatibility:** Metal-only inference works on any Apple Silicon Mac. Today, eGPU and heterogeneous dual-GPU inference (both split execution across combined memory and disaggregated prefill/decode or speculative decoding) is supported only with an **AMD Radeon AI PRO R9700 (`gfx1201`)** paired with an Apple Silicon Mac. Broader AMD RDNA GPU support and, eventually, NVIDIA CUDA card support are planned.
 
 ```sh
-cinder doctor     # Verify SIP, TinyGPU.app, R9700 PCIe/TB5, cinderd, and install prefix
-cinder daemon     # Run cinderd in foreground (or `cinder service install` for login startup)
-cinder status     # Live temps, power cap, fan RPM, clocks, VRAM/GTT, and active clients
+cinder runtime install tinygpu  # Download & verify Apple-signed TinyGPU.app (SHA-256 + TeamIdentifier)
+cinder doctor                   # Verify SIP, TinyGPU.app, R9700 PCIe/TB5, cinderd, and install prefix
+cinder daemon                   # Run cinderd in foreground (or `cinder service install` for login startup)
+cinder status                   # Live temps, power cap, fan RPM, clocks, VRAM/GTT, and active clients
 ```
 
 Choose single-GPU or dual-GPU execution with `--mode`:
