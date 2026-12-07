@@ -53,6 +53,7 @@ struct ServerOptions {
 	ReasoningFormat reasoning_format        = ReasoningFormat::Auto;
 	bool            default_enable_thinking = true;
 	std::string     scope_dir;
+	std::string     cors_origin; /* empty = loopback browser origins only; "*" or comma-separated http(s) origins */
 };
 
 class CinderServer {
@@ -148,6 +149,9 @@ private:
 	};
 
 	ServerOptions            opts_;
+	bool                     bound_loopback_ = true;
+	bool                     cors_wildcard_  = false;
+	std::vector<std::string> cors_allowed_origins_;
 	std::string              model_alias_;
 	int                      listen_fd_   = -1;
 	int                      wake_pipe_[2] = {-1, -1};

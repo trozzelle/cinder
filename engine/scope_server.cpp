@@ -95,25 +95,53 @@ bool write_all_fd(int fd, const char *data, size_t len)
 	return true;
 }
 
+thread_local std::string g_scope_reply_origin;
+
+struct ScopedScopeReplyOrigin {
+	std::string prev;
+	explicit ScopedScopeReplyOrigin(std::string next) : prev(std::move(g_scope_reply_origin))
+	{
+		g_scope_reply_origin = std::move(next);
+	}
+	~ScopedScopeReplyOrigin() { g_scope_reply_origin = std::move(prev); }
+	ScopedScopeReplyOrigin(const ScopedScopeReplyOrigin &)            = delete;
+	ScopedScopeReplyOrigin &operator=(const ScopedScopeReplyOrigin &) = delete;
+};
+
+void send_scope_response(int                fd,
+                         int                status,
+                         const char        *reason,
+                         const char        *content_type,
+                         const std::string &body,
+                         bool               is_preflight = false)
+{
+	std::string hdr = "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\n";
+	if (content_type && content_type[0] != '\0') {
+		hdr += "Content-Type: ";
+		hdr += content_type;
+		hdr += "\r\n";
+	}
+	hdr += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+	if (!g_scope_reply_origin.empty() &&
+	    g_scope_reply_origin.find('\r') == std::string::npos &&
+	    g_scope_reply_origin.find('\n') == std::string::npos) {
+		hdr += "Access-Control-Allow-Origin: " + g_scope_reply_origin + "\r\n";
+		hdr += "Vary: Origin\r\n";
+		if (is_preflight) {
+			hdr += "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n";
+			hdr += "Access-Control-Allow-Headers: Content-Type, X-Scope-Trace, X-Scope-Trace-Client, "
+			       "X-Scope-Steer, X-Scope-Edit\r\n";
+		}
+	}
+	hdr += "Connection: close\r\n\r\n";
+	(void)write_all_fd(fd, hdr.data(), hdr.size());
+	if (!body.empty())
+		(void)write_all_fd(fd, body.data(), body.size());
+}
+
 void send_json_response(int fd, int status, const char *reason, const std::string &body)
 {
-	char hdr[512];
-	int  n = std::snprintf(hdr,
-                           sizeof(hdr),
-                           "HTTP/1.1 %d %s\r\n"
-                           "Content-Type: application/json\r\n"
-                           "Content-Length: %zu\r\n"
-                           "Connection: close\r\n"
-                           "Access-Control-Allow-Origin: *\r\n"
-                           "\r\n",
-                           status,
-                           reason,
-                           body.size());
-	if (n > 0) {
-		(void)write_all_fd(fd, hdr, static_cast<size_t>(n));
-		if (!body.empty())
-			(void)write_all_fd(fd, body.data(), body.size());
-	}
+	send_scope_response(fd, status, reason, "application/json", body, false);
 }
 
 std::string make_detail_json(const std::string &detail)
@@ -377,6 +405,134 @@ bool is_loopback_peer(int fd)
 	if (::getpeername(fd, reinterpret_cast<struct sockaddr *>(&ss), &slen) != 0)
 		return false;
 	return is_loopback_peer_addr(reinterpret_cast<const struct sockaddr *>(&ss), slen);
+}
+
+static bool has_ctl_or_ws(std::string_view sv)
+{
+	for (unsigned char c : sv) {
+		if (c <= 0x20u || c >= 0x7Fu)
+			return true;
+	}
+	return false;
+}
+
+static bool is_valid_port_str(std::string_view port_sv)
+{
+	if (port_sv.empty() || port_sv.size() > 5u)
+		return false;
+	uint32_t port = 0u;
+	for (unsigned char c : port_sv) {
+		if (c < '0' || c > '9')
+			return false;
+		port = port * 10u + static_cast<uint32_t>(c - '0');
+	}
+	return port >= 1u && port <= 65535u;
+}
+
+bool is_loopback_host_header(std::string_view host)
+{
+	if (host.empty() || has_ctl_or_ws(host))
+		return false;
+	if (host.find('@') != std::string_view::npos ||
+	    host.find('/') != std::string_view::npos ||
+	    host.find('?') != std::string_view::npos ||
+	    host.find('#') != std::string_view::npos)
+		return false;
+
+	if (host.front() == '[') {
+		const size_t rb = host.find(']');
+		if (rb == std::string_view::npos || rb <= 1u)
+			return false;
+		const std::string ip6(host.substr(1u, rb - 1u));
+		if (rb + 1u < host.size()) {
+			if (host[rb + 1u] != ':' || !is_valid_port_str(host.substr(rb + 2u)))
+				return false;
+		}
+		struct in6_addr addr6 {};
+		if (::inet_pton(AF_INET6, ip6.c_str(), &addr6) != 1)
+			return false;
+		if (IN6_IS_ADDR_LOOPBACK(&addr6))
+			return true;
+		if (IN6_IS_ADDR_V4MAPPED(&addr6)) {
+			uint32_t v4 = 0u;
+			std::memcpy(&v4, &addr6.s6_addr[12], sizeof(v4));
+			return (ntohl(v4) >> 24) == 127u;
+		}
+		return false;
+	}
+
+	std::string_view hpart = host;
+	const size_t     colon = host.find(':');
+	if (colon != std::string_view::npos) {
+		if (host.find(':', colon + 1u) != std::string_view::npos)
+			return false;
+		hpart = host.substr(0u, colon);
+		if (!is_valid_port_str(host.substr(colon + 1u)))
+			return false;
+	}
+	if (hpart.empty())
+		return false;
+
+	const std::string hlower = to_lower_ascii(hpart);
+	if (hlower == "localhost")
+		return true;
+
+	struct in_addr addr4 {};
+	if (::inet_pton(AF_INET, hlower.c_str(), &addr4) == 1)
+		return (ntohl(addr4.s_addr) >> 24) == 127u;
+	return false;
+}
+
+bool is_loopback_origin(std::string_view origin)
+{
+	if (origin.empty() || has_ctl_or_ws(origin))
+		return false;
+	const size_t sep = origin.find("://");
+	if (sep == std::string_view::npos)
+		return false;
+	const std::string scheme = to_lower_ascii(origin.substr(0u, sep));
+	if (scheme != "http" && scheme != "https")
+		return false;
+	const std::string_view authority = origin.substr(sep + 3u);
+	return is_loopback_host_header(authority);
+}
+
+bool is_cross_site_fetch(const std::unordered_map<std::string, std::string> &headers)
+{
+	auto it = headers.find("sec-fetch-site");
+	if (it == headers.end())
+		return false;
+	return to_lower_ascii(it->second) == "cross-site";
+}
+
+bool validate_scope_request_headers(const std::unordered_map<std::string, std::string> &headers,
+                                    std::string *err_out,
+                                    std::string *allowed_origin_out)
+{
+	if (allowed_origin_out)
+		allowed_origin_out->clear();
+	if (auto hit = headers.find("host"); hit != headers.end()) {
+		if (!is_loopback_host_header(hit->second)) {
+			if (err_out)
+				*err_out = "scope API requires a loopback Host header";
+			return false;
+		}
+	}
+	if (is_cross_site_fetch(headers)) {
+		if (err_out)
+			*err_out = "scope API rejects cross-site browser requests";
+		return false;
+	}
+	if (auto oit = headers.find("origin"); oit != headers.end()) {
+		if (!is_loopback_origin(oit->second)) {
+			if (err_out)
+				*err_out = "scope API rejects non-loopback Origin";
+			return false;
+		}
+		if (allowed_origin_out)
+			*allowed_origin_out = oit->second;
+	}
+	return true;
 }
 
 ScopeRequestHeaders parse_scope_headers(const std::unordered_map<std::string, std::string> &headers)
@@ -831,10 +987,24 @@ void ScopeServer::handle_http(int                        fd,
                               const std::string         &query,
                               const std::string         &body,
                               const ScopeStatusSnapshot &snap,
-                              std::atomic<bool>         &stop_requested)
+                              std::atomic<bool>         &stop_requested,
+                              const std::unordered_map<std::string, std::string> &headers)
 {
+	ScopedScopeReplyOrigin cors_guard("");
 	if (!is_loopback_peer(fd)) {
 		send_json_response(fd, 403, "Forbidden", make_detail_json("scope API is loopback-only"));
+		return;
+	}
+	std::string hdr_err;
+	std::string allowed_origin;
+	if (!validate_scope_request_headers(headers, &hdr_err, &allowed_origin)) {
+		send_json_response(fd, 403, "Forbidden", make_detail_json(hdr_err));
+		return;
+	}
+	g_scope_reply_origin = allowed_origin;
+
+	if (method == "OPTIONS") {
+		send_scope_response(fd, 204, "No Content", "text/plain", "", true);
 		return;
 	}
 
@@ -900,7 +1070,7 @@ void ScopeServer::handle_http(int                        fd,
 			send_json_response(fd, 503, "Service Unavailable", make_detail_json("too many live scope subscribers"));
 			return;
 		}
-		hub_.serve_sse_loop(sub_id, stop_requested);
+		hub_.serve_sse_loop(sub_id, stop_requested, allowed_origin);
 		return;
 	}
 
@@ -2703,9 +2873,11 @@ ScopeServer::RequestHookGuard ScopeServer::attach_request_hooks(
 	};
 
 	ScopeRequestHeaders hdrs = parse_scope_headers(headers);
-	if (!peer_is_loopback) {
+	std::string         scope_hdr_err;
+	const bool          headers_ok = validate_scope_request_headers(headers, &scope_hdr_err);
+	if (!peer_is_loopback || !headers_ok) {
 		if ((hdrs.has_steer && !hdrs.steer.empty()) || (hdrs.has_edit && !hdrs.edit.empty()))
-			return fail_hook(403, "scope steering is loopback-only");
+			return fail_hook(403, !peer_is_loopback ? "scope steering is loopback-only" : scope_hdr_err);
 		return RequestHookGuard{};
 	}
 

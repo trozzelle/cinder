@@ -6779,16 +6779,34 @@ void test_serve_anthropic_grammar(const fs::path &q3_dir, const fs::path &q35_di
 		}
 		const std::string get = http_request(port, "GET /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n");
 		CHECK(get.rfind("HTTP/1.1 405 ", 0u) == 0u, "GET /v1/messages is a 405");
-		/* Browser clients preflight the Anthropic headers. */
-		const std::string pre = http_request(port, "OPTIONS /v1/messages HTTP/1.1\r\nHost: localhost\r\nOrigin: http://x\r\n"
+		/* Local browser clients preflight the Anthropic headers; external origins are rejected by default. */
+		const std::string pre = http_request(port, "OPTIONS /v1/messages HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\n"
 							    "Access-Control-Request-Method: POST\r\n"
 							    "Access-Control-Request-Headers: x-api-key, anthropic-version\r\n\r\n");
 		std::string pre_lower = pre;
 		for (char &ch : pre_lower)
 			ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-		CHECK(pre.rfind("HTTP/1.1 204 ", 0u) == 0u && pre_lower.find("x-api-key") != std::string::npos &&
+		CHECK(pre.rfind("HTTP/1.1 204 ", 0u) == 0u &&
+			      pre.find("Access-Control-Allow-Origin: http://localhost:3000\r\n") != std::string::npos &&
+			      pre.find("Vary: Origin\r\n") != std::string::npos &&
+			      pre_lower.find("x-api-key") != std::string::npos &&
 			      pre_lower.find("anthropic-version") != std::string::npos,
-		      "CORS preflight allows x-api-key and anthropic-version: " + pre);
+		      "CORS preflight allows loopback origin + x-api-key and anthropic-version: " + pre);
+		const std::string pre_bad = http_request(port, "OPTIONS /v1/messages HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\n"
+								"Access-Control-Request-Method: POST\r\n"
+								"Access-Control-Request-Headers: x-api-key, anthropic-version\r\n\r\n");
+		CHECK(pre_bad.rfind("HTTP/1.1 403 ", 0u) == 0u &&
+			      pre_bad.find("Access-Control-Allow-Origin") == std::string::npos,
+		      "CORS preflight rejects external origin by default: " + pre_bad);
+		const std::string post_bad = http_request(port, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\n"
+								 "Content-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}");
+		CHECK(post_bad.rfind("HTTP/1.1 403 ", 0u) == 0u &&
+			      post_bad.find("Access-Control-Allow-Origin") == std::string::npos,
+		      "Cross-origin POST rejected without preflight: " + post_bad);
+		const std::string rebind_get = http_request(port, "GET /v1/models HTTP/1.1\r\nHost: rebind.evil.example:18080\r\n\r\n");
+		CHECK(rebind_get.rfind("HTTP/1.1 403 ", 0u) == 0u &&
+			      rebind_get.find("Access-Control-Allow-Origin") == std::string::npos,
+		      "DNS-rebinding Host header rejected on loopback listener: " + rebind_get);
 		srv.stop();
 	}
 	/* Qwen XML family: a forced call is parsed into typed input. */
@@ -8042,11 +8060,82 @@ int main(int argc, char **argv)
 	test_serve_adapters_limits(q35_dir);
 	test_serve_adapters_http_framing(q35_dir);
 	test_serve_adapters_backpressure_and_disconnect(q3_json_dir);
+	/* Explicit --cors-origin policy: allowlist, wildcard, invalid rejection, and /scope isolation */
+	[&]() {
+		ServerOptions bad_opts = constrained_server_opts(q35_dir, "cors-bad");
+		bad_opts.cors_origin   = "not-a-valid-origin";
+		CinderServer bad_srv;
+		std::string  berr;
+		CHECK(bad_srv.start(bad_opts, &berr) == -EINVAL, "invalid --cors-origin rejected");
+
+		ServerOptions list_opts = constrained_server_opts(q35_dir, "cors-list");
+		list_opts.cors_origin   = "https://ui.example.com, https://alt.example:8443";
+		CinderServer srv;
+		std::string  err;
+		CHECK(srv.start(list_opts, &err) == 0 && srv.wait_ready(15000u, &err) == 0, err);
+		const uint16_t port = srv.bound_port();
+
+		const std::string opt_ok = http_request(port,
+			"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: https://ui.example.com\r\n\r\n");
+		CHECK(opt_ok.rfind("HTTP/1.1 204 ", 0u) == 0u &&
+			      opt_ok.find("Access-Control-Allow-Origin: https://ui.example.com\r\n") != std::string::npos &&
+			      opt_ok.find("Vary: Origin\r\n") != std::string::npos &&
+			      opt_ok.find("X-Scope-Steer") == std::string::npos,
+		      "explicit allowlist reflects allowed origin without X-Scope-* headers: " + opt_ok);
+
+		const std::string opt_deny = http_request(port,
+			"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: https://other.example.com\r\n\r\n");
+		CHECK(opt_deny.rfind("HTTP/1.1 403 ", 0u) == 0u &&
+			      opt_deny.find("Access-Control-Allow-Origin") == std::string::npos,
+		      "explicit allowlist rejects unlisted origin: " + opt_deny);
+
+		const std::string scope_deny = http_request(port,
+			"GET /scope/api/status HTTP/1.1\r\nHost: localhost\r\nOrigin: https://ui.example.com\r\n\r\n");
+		CHECK(scope_deny.rfind("HTTP/1.1 403 ", 0u) == 0u &&
+			      scope_deny.find("Access-Control-Allow-Origin") == std::string::npos,
+		      "/scope/api/* never inherits --cors-origin allowlist: " + scope_deny);
+
+		const std::string scope_opt_deny = http_request(port,
+			"OPTIONS /scope/api/status HTTP/1.1\r\nHost: localhost\r\nOrigin: https://ui.example.com\r\n\r\n");
+		CHECK(scope_opt_deny.rfind("HTTP/1.1 403 ", 0u) == 0u &&
+			      scope_opt_deny.find("Access-Control-Allow-Origin") == std::string::npos,
+		      "OPTIONS /scope/api/* never inherits --cors-origin allowlist: " + scope_opt_deny);
+
+		srv.stop();
+
+		ServerOptions wild_opts = constrained_server_opts(q35_dir, "cors-wild");
+		wild_opts.cors_origin   = "*";
+		CinderServer wsrv;
+		CHECK(wsrv.start(wild_opts, &err) == 0 && wsrv.wait_ready(15000u, &err) == 0, err);
+		const uint16_t wport = wsrv.bound_port();
+
+		const std::string wmodels = http_request(wport,
+			"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nOrigin: https://anywhere.example\r\n\r\n");
+		CHECK(wmodels.rfind("HTTP/1.1 200 ", 0u) == 0u &&
+			      wmodels.find("Access-Control-Allow-Origin: *\r\n") != std::string::npos,
+		      "explicit --cors-origin '*' enables wildcard on /v1/*: " + wmodels);
+
+		const std::string wscope = http_request(wport,
+			"GET /scope/api/status HTTP/1.1\r\nHost: localhost\r\nOrigin: https://anywhere.example\r\n\r\n");
+		CHECK(wscope.rfind("HTTP/1.1 403 ", 0u) == 0u &&
+			      wscope.find("Access-Control-Allow-Origin") == std::string::npos,
+		      "/scope/api/* stays blocked even with --cors-origin '*': " + wscope);
+
+		const std::string steer_body = R"({"messages":[{"role":"user","content":"hi"}]})";
+		const std::string wsteer = http_request(wport,
+			"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: https://anywhere.example\r\n"
+			"X-Scope-Steer: foo@1/0\r\nContent-Type: application/json\r\nContent-Length: " +
+			std::to_string(steer_body.size()) + "\r\n\r\n" + steer_body);
+		CHECK(wsteer.rfind("HTTP/1.1 403 ", 0u) == 0u,
+		      "X-Scope-Steer blocked for non-loopback Origin even with --cors-origin '*': " + wsteer);
+
+		wsrv.stop();
+		std::printf("[PASS] serve_cors_origin_and_scope_isolation\n");
+	}();
 	if (!cpu_only) {
 		test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/false);
 		test_serve_single_slot_kv_pool_cap_and_cleanup(q35_dir, /*cpu_only=*/false);
 	}
-
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_serve: %d FAILURES\n", g_fails);
 		return 1;
