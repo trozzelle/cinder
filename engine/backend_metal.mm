@@ -898,11 +898,20 @@ public:
 			{
 				const NSUInteger max_tg_mem = [device_ maxThreadgroupMemoryLength];
 				if (has_any_full_ && !cfg_.uses_mla()) {
-					const size_t attn_dyn = align16(4u * static_cast<size_t>(cfg_.head_dim) * sizeof(float));
+					const uint32_t gqa_ratio = (cfg_.n_kv_heads > 0u) ? (cfg_.n_heads / cfg_.n_kv_heads) : 1u;
+					const uint32_t g_tile    = (cfg_.head_dim <= 128u) ? 4u : 2u;
+					const size_t   gqa_mul   = (gqa_ratio > 1u && cfg_.head_dim <= 256u &&
+								    (cfg_.head_dim & 3u) == 0u &&
+								    (cfg_.n_heads % std::max<uint32_t>(1u, cfg_.n_kv_heads)) == 0u)
+									   ? std::min(g_tile, gqa_ratio)
+									   : 1u;
+					const size_t attn_dyn = align16(gqa_mul * 4u * static_cast<size_t>(cfg_.head_dim) * sizeof(float));
 					size_t attn_static = std::max({
 						static_cast<size_t>([pso_gqa_attn_ staticThreadgroupMemoryLength]),
 						static_cast<size_t>([pso_gqa_paged_ staticThreadgroupMemoryLength]),
 						static_cast<size_t>([pso_gqa_paged_splitk_ staticThreadgroupMemoryLength]),
+						static_cast<size_t>([pso_gqa_paged_gqa_ staticThreadgroupMemoryLength]),
+						static_cast<size_t>([pso_gqa_paged_gqa_splitk_ staticThreadgroupMemoryLength]),
 					});
 					if (has_any_qsa_ && pso_gqa_attn_sparse_ != nil) {
 						attn_static = std::max(
@@ -3448,6 +3457,8 @@ private:
 			{"kv_cache_write_paged",             &MetalBackend::pso_kv_write_paged_},
 			{"gqa_attention_paged",              &MetalBackend::pso_gqa_paged_},
 			{"gqa_attention_paged_splitk",       &MetalBackend::pso_gqa_paged_splitk_},
+			{"gqa_attention_paged_gqa",          &MetalBackend::pso_gqa_paged_gqa_},
+			{"gqa_attention_paged_gqa_splitk",   &MetalBackend::pso_gqa_paged_gqa_splitk_},
 			{"gqa_splitk_reduce",                &MetalBackend::pso_gqa_splitk_reduce_},
 			{"gqa_attention_paged_flash_d64",    &MetalBackend::pso_gqa_paged_flash_d64_},
 			{"gqa_attention_paged_flash_d128",   &MetalBackend::pso_gqa_paged_flash_d128_},
@@ -6566,17 +6577,17 @@ private:
 		return 0;
 	}
 
-	uint32_t choose_split_k(uint32_t max_seq, uint32_t n_heads, uint32_t n_items) const
+	uint32_t choose_split_k(uint32_t max_seq, uint32_t grid_x, uint32_t n_items) const
 	{
-		if (max_seq < kSplitKMinSeq || n_heads == 0u || n_items == 0u)
+		if (max_seq < kSplitKMinSeq || grid_x == 0u || n_items == 0u)
 			return 1u;
 		if (splitk_o_buf_ == nil || splitk_ml_buf_ == nil || n_items > splitk_cap_items_)
 			return 1u;
-		const uint64_t wg = static_cast<uint64_t>(n_heads) * n_items;
+		const uint64_t wg = static_cast<uint64_t>(grid_x) * n_items;
 		if (wg >= kMetalTargetWg)
 			return 1u;
 		const uint32_t want   = static_cast<uint32_t>((kMetalTargetWg + wg - 1u) / wg);
-		const uint32_t by_seq = max_seq / 256u;
+		const uint32_t by_seq = max_seq / 64u;
 		const uint32_t raw    = std::min(want, by_seq);
 		return std::clamp(raw, 2u, kMaxSplitK);
 	}
@@ -6639,7 +6650,14 @@ private:
 		} else {
 			max_seq = spec.pos + n_items;
 		}
-		const uint32_t n_splits = choose_split_k(max_seq, nh, n_items);
+		const uint32_t gqa_ratio = (nkvh > 0u) ? (nh / nkvh) : 1u;
+		const bool use_gqa_grouped =
+			(gqa_ratio > 1u && hd <= 256u && (hd & 3u) == 0u && nkvh > 0u && (nh % nkvh) == 0u);
+		const uint32_t g_tile    = (hd <= 128u) ? 4u : 2u;
+		const uint32_t grid_x    = use_gqa_grouped
+					   ? (nkvh * ((gqa_ratio + g_tile - 1u) / g_tile))
+					   : nh;
+		const uint32_t n_splits  = choose_split_k(max_seq, grid_x, n_items);
 
 		AttnPagedParams ap{};
 		ap.n_items             = n_items;
@@ -6659,7 +6677,9 @@ private:
 		ap.scale               = 1.0f / std::sqrtf(static_cast<float>(hd));
 		ap.pad                 = 0u;
 
-		const size_t tg_bytes = align16(4u * static_cast<size_t>(hd) * sizeof(float));
+		const uint32_t g_count_max = use_gqa_grouped ? std::min(g_tile, gqa_ratio) : 1u;
+		const size_t tg_bytes = align16(
+			static_cast<size_t>(g_count_max) * 4u * static_cast<size_t>(hd) * sizeof(float));
 
 		/* Tiled paged FlashAttention (tensor-core MMA) for single-sequence prefill. Static
 		 * threadgroup memory only: no setThreadgroupMemoryLength. */
@@ -6682,7 +6702,7 @@ private:
 		}
 
 		if (n_splits <= 1u) {
-			[enc setComputePipelineState:pso_gqa_paged_];
+			[enc setComputePipelineState:(use_gqa_grouped ? pso_gqa_paged_gqa_ : pso_gqa_paged_)];
 			[enc setBuffer:q_active offset:q_off atIndex:0];
 			[enc setBuffer:st.k_pool offset:0 atIndex:1];
 			[enc setBuffer:st.v_pool offset:0 atIndex:2];
@@ -6699,13 +6719,13 @@ private:
 			}
 			[enc setBytes:&ap length:sizeof(ap) atIndex:8];
 			[enc setThreadgroupMemoryLength:static_cast<NSUInteger>(tg_bytes) atIndex:0];
-			[enc dispatchThreadgroups:MTLSizeMake(nh, n_items, 1u)
+			[enc dispatchThreadgroups:MTLSizeMake(grid_x, n_items, 1u)
 			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 			return;
 		}
 
 		/* Pass 1: Split-K FlashDecoding partial softmax */
-		[enc setComputePipelineState:pso_gqa_paged_splitk_];
+		[enc setComputePipelineState:(use_gqa_grouped ? pso_gqa_paged_gqa_splitk_ : pso_gqa_paged_splitk_)];
 		[enc setBuffer:q_active offset:q_off atIndex:0];
 		[enc setBuffer:st.k_pool offset:0 atIndex:1];
 		[enc setBuffer:st.v_pool offset:0 atIndex:2];
@@ -6721,7 +6741,7 @@ private:
 		[enc setBuffer:splitk_ml_buf_ offset:0 atIndex:7];
 		[enc setBytes:&ap length:sizeof(ap) atIndex:8];
 		[enc setThreadgroupMemoryLength:static_cast<NSUInteger>(tg_bytes) atIndex:0];
-		[enc dispatchThreadgroups:MTLSizeMake(nh, n_items, n_splits)
+		[enc dispatchThreadgroups:MTLSizeMake(grid_x, n_items, n_splits)
 		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 
 		/* Pass 2: Log-sum-exp reduction across splits + optional sigmoid(gate) */
@@ -7069,7 +7089,7 @@ private:
 		encode_matmul(enc, attn_out_buf_, n_tokens, lw.attn_output, lw.attn_output_bias, proj_buf_);
 	}
 
-	void encode_linear_attention_impl(id<MTLComputeCommandEncoder> enc,
+	void encode_linear_attention_impl(id<MTLComputeCommandEncoder> &enc,
 					  const MetalLayerWeights &lw,
 					  MetalLayerState &st,
 					  const SlotBatchSpec &spec) const
@@ -7086,6 +7106,7 @@ private:
 		encode_matmul(enc, x_norm_buf_, n_tokens, lw.attn_gate, nil, lin_z_buf_);
 		encode_matmul(enc, x_norm_buf_, n_tokens, lw.ssm_alpha, nil, lin_a_buf_);
 		encode_matmul(enc, x_norm_buf_, n_tokens, lw.ssm_beta,  nil, lin_b_buf_);
+		perf_mark(enc, PerfOpBucket::AttnCore);
 
 		{
 			Conv1dParams cp{};
@@ -7197,7 +7218,8 @@ private:
 			dp.hist_slot_offset = rec_hist ? ssm_hist_off : 0u;
 			dp.v_head_interleaved = cfg_.ssm_v_head_interleaved ? 1u : 0u;
 
-			[enc setComputePipelineState:(batched ? pso_deltanet_batched_ : pso_deltanet_)];
+			id<MTLComputePipelineState> dn_pso = batched ? pso_deltanet_batched_ : pso_deltanet_;
+			[enc setComputePipelineState:dn_pso];
 			[enc setBuffer:lin_qkv_conv_buf_ offset:0 atIndex:0];
 			[enc setBuffer:lin_z_buf_ offset:0 atIndex:1];
 			[enc setBuffer:lin_a_buf_ offset:0 atIndex:2];
@@ -7217,13 +7239,17 @@ private:
 				(2u * static_cast<size_t>(cfg_.ssm_key_dim) +
 				 static_cast<size_t>(cfg_.ssm_val_dim)) * sizeof(float));
 			[enc setThreadgroupMemoryLength:static_cast<NSUInteger>(tg_bytes) atIndex:0];
+			const NSUInteger max_tg = std::max<NSUInteger>(1u, [dn_pso maxTotalThreadsPerThreadgroup]);
+			const bool use_dn_reg_tile = (cfg_.ssm_key_dim <= 128u && cfg_.ssm_val_dim <= 128u);
+			const NSUInteger dn_tg_x = (use_dn_reg_tile && max_tg >= 512u) ? 512u : 128u;
 			[enc dispatchThreadgroups:MTLSizeMake(cfg_.ssm_val_heads, batched ? n_tokens : 1u, 1u)
-			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+			    threadsPerThreadgroup:MTLSizeMake(dn_tg_x, 1u, 1u)];
 		}
 
 		if (rec_hist && (st.hist_conv != nil || st.hist_s != nil))
 			st.hist_ssm_cursor += n_tokens;
 
+		perf_mark(enc, PerfOpBucket::AttnOutProj);
 		encode_matmul(enc, lin_y_buf_, n_tokens, lw.ssm_out, nil, proj_buf_);
 	}
 
@@ -7443,8 +7469,9 @@ private:
 				       n_tokens, cfg_.d_model, cfg_.rms_eps);
 		}
 
-		perf_mark(enc, (lw.kind == LayerKind::FullAttention && !lw.kda.present && !lw.dsa.present &&
-				!lw.mla.present) ? PerfOpBucket::AttnQkvProj : PerfOpBucket::AttnCore);
+		perf_mark(enc, (!lw.kda.present && !lw.dsa.present && !lw.mla.present)
+				       ? PerfOpBucket::AttnQkvProj
+				       : PerfOpBucket::AttnCore);
 		if (lw.kda.present)
 			encode_kda_attention_impl(enc, lw, st, spec);
 		else if (lw.dsa.present)
@@ -9620,6 +9647,8 @@ private:
 	id<MTLComputePipelineState> pso_kv_write_paged_     = nil;
 	id<MTLComputePipelineState> pso_gqa_paged_          = nil;
 	id<MTLComputePipelineState> pso_gqa_paged_splitk_   = nil;
+	id<MTLComputePipelineState> pso_gqa_paged_gqa_        = nil;
+	id<MTLComputePipelineState> pso_gqa_paged_gqa_splitk_ = nil;
 	id<MTLComputePipelineState> pso_gqa_splitk_reduce_  = nil;
 
 	/* Stage 1B tiled paged FlashAttention + Chunked WY DeltaNet prefill pipelines */
@@ -9664,8 +9693,8 @@ private:
 
 	/* Stage 2b.4 paged KV pool & Split-K FlashDecoding state */
 	static constexpr uint32_t kMaxSplitK     = 32u;
-	static constexpr uint32_t kSplitKMinSeq  = 512u;
-	static constexpr uint32_t kMetalTargetWg = 160u;
+	static constexpr uint32_t kSplitKMinSeq  = 128u;
+	static constexpr uint32_t kMetalTargetWg = 256u;
 
 	/* DeepSeek MLA: absorbed-attention items per chunk, decompressed K / V scratch ceiling */
 	static constexpr uint32_t kMlaAbsorbChunk    = 32u;
