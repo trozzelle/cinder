@@ -482,7 +482,7 @@ void test_doctor_portability_and_layout_hints()
 		auto checks = run_doctor_checks(installed, "/tmp/cinderd.sock", none);
 		assert(checks[2].status == CheckStatus::Warn);
 
-		/* NVIDIA RTX 3090 (10de:2204) is recognized as supported hardware. */
+		/* NVIDIA RTX 3090 (10de:2204) is recognized and prefix respects probes.file_exists. */
 		DoctorProbes nv;
 		nv.is_arm64     = []() { return true; };
 		nv.file_exists  = [](const std::string &) { return true; };
@@ -491,6 +491,23 @@ void test_doctor_portability_and_layout_hints()
 		auto nv_checks = run_doctor_checks(installed, "/tmp/cinderd.sock", nv);
 		assert(nv_checks[2].name == "egpu_hardware" && nv_checks[2].status == CheckStatus::Pass);
 		assert(nv_checks[2].detail.find("RTX 3090") != std::string::npos);
+		assert(nv_checks[4].name == "prefix" && nv_checks[4].status == CheckStatus::Pass);
+
+		/* Missing CUDA assets under NVIDIA layout trigger a prefix warning with accurate hints. */
+		DoctorProbes nv_miss = nv;
+		nv_miss.file_exists = [](const std::string &p) {
+			return p.find("firmware") == std::string::npos &&
+			       p.find("libcinder_cuda.dylib") == std::string::npos &&
+			       p.find(".cubin") == std::string::npos;
+		};
+		auto nv_miss_inst = run_doctor_checks(installed, "/tmp/cinderd.sock", nv_miss);
+		assert(nv_miss_inst[4].name == "prefix" && nv_miss_inst[4].status == CheckStatus::Warn);
+		assert(nv_miss_inst[4].detail.find("NVIDIA GSP firmware") != std::string::npos);
+		assert(nv_miss_inst[4].detail.find("libcinder_cuda.dylib") != std::string::npos);
+		assert(nv_miss_inst[4].detail.find("cuda_sm*_ops.cubin") != std::string::npos);
+		auto nv_miss_tree = run_doctor_checks(intree, "/tmp/cinderd.sock", nv_miss);
+		assert(nv_miss_tree[4].name == "prefix" && nv_miss_tree[4].status == CheckStatus::Warn);
+		assert(nv_miss_tree[4].fix.find("make cinderd-cuda cuda-client") != std::string::npos);
 
 		/* (a) Bridge ports / HDMI audio are skipped; the last pci1002 token (primary id) wins
 		 * over the subsystem id that precedes it. */

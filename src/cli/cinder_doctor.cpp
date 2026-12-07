@@ -490,12 +490,32 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 					   ? "Reinstall Cinder (reinstall the package or re-extract the release archive)"
 					   : "Run ./install.sh (or 'make all' in a source checkout)";
 		} else if (check_nvidia) {
+			const char *fw_env = std::getenv("CINDER_NVIDIA_FIRMWARE_DIR");
+			if (!fw_env || fw_env[0] == '\0')
+				fw_env = std::getenv("CINDER_FIRMWARE_DIR");
+			const char *fw_exe_dir =
+				(paths.mode == LayoutMode::Installed && !paths.libexec_dir.empty())
+					? paths.libexec_dir.c_str()
+					: paths.bin_dir.c_str();
 			char nv_fw_dir[1024];
-			const bool has_nv_fw =
-				cinder_nvidia_firmware_resolve_dir(nullptr,
-								   std::getenv("CINDER_NVIDIA_FIRMWARE_DIR"),
-								   paths.bin_dir.c_str(),
-								   nv_fw_dir, sizeof(nv_fw_dir)) == 0;
+			bool has_nv_fw = false;
+			if (cinder_nvidia_firmware_resolve_dir(nullptr, fw_env, fw_exe_dir, nv_fw_dir, sizeof(nv_fw_dir)) == 0) {
+				has_nv_fw = probes.file_exists &&
+					    probes.file_exists(nv_fw_dir) &&
+					    probes.file_exists(std::string(nv_fw_dir) + "/nvidia");
+			} else if (probes.file_exists) {
+				if (fw_env && fw_env[0] != '\0') {
+					has_nv_fw = probes.file_exists(fw_env) &&
+						    probes.file_exists(std::string(fw_env) + "/nvidia");
+				} else if (paths.mode == LayoutMode::Installed) {
+					has_nv_fw = probes.file_exists(paths.share_dir + "/firmware/nvidia");
+				} else {
+					static constexpr const char kInTreeFwRel[] =
+						"/third_party/macuda/cuda-shim/libtinynv/third_party/firmware/nvidia";
+					has_nv_fw = (!paths.root.empty() && probes.file_exists(paths.root + kInTreeFwRel)) ||
+						    probes.file_exists(paths.bin_dir + "/.." + kInTreeFwRel);
+				}
+			}
 			std::string cuda_lib;
 			if (const char *env = std::getenv("CINDER_CUDA_LIB"); env && env[0] != '\0') {
 				cuda_lib = env;
@@ -536,7 +556,7 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 				c.fix = (paths.mode == LayoutMode::Installed)
 						? "Install NVIDIA GSP firmware and CUDA runtime/cubin under " + paths.root +
 							  " (or set CINDER_NVIDIA_FIRMWARE_DIR / CINDER_CUDA_LIB / CINDER_CUBIN)"
-						: "Run './scripts/fetch-macuda.sh', 'make cuda', and 'make engine-cubin' to enable NVIDIA CUDA acceleration";
+						: "Run './scripts/fetch-macuda.sh', 'make cinderd-cuda cuda-client', and 'make engine-cubin' to enable NVIDIA CUDA acceleration";
 			} else {
 				c.status = CheckStatus::Pass;
 				c.detail = std::string(paths.mode == LayoutMode::Installed ? "Installed prefix " : "In-tree build ") +
