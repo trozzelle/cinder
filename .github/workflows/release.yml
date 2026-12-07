@@ -222,7 +222,7 @@ jobs:
 
           make test-cinder-install
 
-      - name: Render Homebrew formula
+      - name: Render Homebrew formula and binary installer
         id: formula
         env:
           VERSION: ${{ steps.meta.outputs.version }}
@@ -236,6 +236,17 @@ jobs:
             --template packaging/homebrew/cinder.rb.in \
             --repo "$GITHUB_REPO" \
             --output dist/cinder.rb
+          sed \
+            -e "s|@VERSION@|${VERSION}|g" \
+            -e "s|@GITHUB_REPO@|${GITHUB_REPO}|g" \
+            scripts/install-release.sh > dist/install.sh
+          chmod 755 dist/install.sh
+          sh -n dist/install.sh
+          if grep -qE '@[A-Z0-9_]+@' dist/install.sh; then
+            echo "error: unreplaced placeholder in dist/install.sh" >&2
+            exit 1
+          fi
+          (cd dist && shasum -a 256 cinder.rb install.sh >> SHA256SUMS && shasum -a 256 -c SHA256SUMS)
           echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
 
       - name: Upload release artifacts
@@ -247,6 +258,7 @@ jobs:
             dist/cinder-${{ steps.meta.outputs.version }}-macos-arm64.tar.gz.sha256
             dist/SHA256SUMS
             dist/cinder.rb
+            dist/install.sh
           if-no-files-found: error
 
   verify-macos-15:
@@ -315,6 +327,11 @@ jobs:
           EXTRACTED="$PWD/verify/cinder-${VERSION}-macos-arm64"
           (cd /tmp && "$EXTRACTED/bin/cinder" --version | grep -qF "$VERSION")
           (cd /tmp && "$EXTRACTED/bin/cinder" gpu --help | grep -qF "Usage: cinder gpu")
+          INST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/cinder-rel-inst.XXXXXX")"
+          trap 'rm -rf "$INST_TMP"' EXIT
+          CINDER_RELEASE_BASE_URL="file://$PWD/dist" \
+            sh dist/install.sh --prefix "$INST_TMP/prefix" --bin-dir "$INST_TMP/bin"
+          (cd /tmp && "$INST_TMP/bin/cinder" --version | grep -qF "$VERSION")
           LIBS=("$EXTRACTED/lib/libcinder_metal.dylib")
           if [[ "$INCLUDE_HIP" == "true" ]]; then
             LIBS+=("$EXTRACTED/lib/libamdhip64.dylib" "$EXTRACTED/lib/libamdhip64.7.dylib")
@@ -322,7 +339,6 @@ jobs:
           for lib in "${LIBS[@]}"; do
             python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)' "$lib"
           done
-
       - name: Load metal_ops.metallib when a Metal device is available
         run: |
           set -euo pipefail
@@ -375,6 +391,7 @@ jobs:
             "dist/cinder-${VERSION}-macos-arm64.tar.gz.sha256"
             "dist/SHA256SUMS"
             "dist/cinder.rb"
+            "dist/install.sh"
           )
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
