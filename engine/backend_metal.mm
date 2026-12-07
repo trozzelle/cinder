@@ -39,6 +39,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <limits>
@@ -87,6 +88,7 @@ struct CbMeta {
 struct CbTsRange {
 	uint32_t base  = 0u;
 	uint32_t count = 0u;
+	uint32_t encoders = 0u; /* compute encoders opened by perf_mark (sampled or unsampled) */
 };
 
 struct PendingCb {
@@ -730,10 +732,21 @@ public:
 			return -ENOTSUP;
 		}
 		capture_end_step();
-		capture_path_       = path;
-		capture_step_       = step;
-		capture_decode_idx_ = 0u;
-		capture_done_       = false;
+		/* A stale trace at the destination would make startCapture fail; a trace is a directory bundle. */
+		std::error_code ec;
+		std::filesystem::remove_all(path, ec);
+		if (ec) {
+			std::fprintf(stderr, "MetalBackend: cannot remove existing GPU trace at '%s': %s\n",
+				     path.c_str(), ec.message().c_str());
+			return -EIO;
+		}
+		capture_path_          = path;
+		capture_step_          = step;
+		capture_decode_idx_    = 0u;
+		capture_seen_step_     = false;
+		capture_embed_pending_ = false;
+		capture_layer_cursor_  = 0u;
+		capture_done_          = false;
 		return 0;
 	}
 
@@ -1285,7 +1298,7 @@ public:
 		int rc = ensure_scratch(n_tokens);
 		if (rc != 0)
 			return rc;
-		capture_begin_step(n_tokens);
+		capture_embed_begin(n_tokens);
 
 		const size_t ids_bytes = static_cast<size_t>(n_tokens) * sizeof(int32_t);
 		const bool use_inline_bytes = (ids_bytes <= 4096u);
@@ -1409,8 +1422,7 @@ public:
 		const bool batched      = spec.is_batched();
 		const bool want_capture = scope_active_for_step(spec.n_tokens, batched);
 		PackedSteerMap packed_steer;
-		if (!has_embed_)
-			capture_begin_step(batched ? 0u : spec.n_tokens);
+		capture_layers_begin(layer_start, layer_end, spec.n_tokens, batched);
 		if (!want_capture) {
 			int rc = prepare_steer_staging(layer_start, layer_end, spec, packed_steer);
 			if (rc != 0)
@@ -1420,10 +1432,15 @@ public:
 				if (cb == nil)
 					return -ENOMEM;
 
-				id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-				if (enc == nil)
-					return -ENOMEM;
+				id<MTLComputeCommandEncoder> enc = nil;
+				uint32_t encoders = 0u;
 				ts_begin_cb(cb);
+				if (ts_cb_state_ != 1u) { /* sampled command buffers get their first encoder from perf_mark */
+					enc = [cb computeCommandEncoder];
+					if (enc == nil)
+						return -ENOMEM;
+					encoders = 1u;
+				}
 
 				for (uint32_t l = layer_start; l < layer_end; l++) {
 					const size_t idx = l - layer_start_;
@@ -1436,12 +1453,11 @@ public:
 				[enc endEncoding];
 				[cb commit];
 				track_cb(cb, CbMeta{"layers", spec.n_tokens, batched ? spec.n_tokens : 1u,
-						    layer_start, layer_end, 1u + ts.count / 2u,
+						    layer_start, layer_end, encoders + ts.encoders,
 						    !batched && spec.n_tokens > 1u,
 						    ts.base, ts.count});
 			}
-			if (!has_head_)
-				capture_end_step();
+			capture_layers_done(layer_end);
 
 			h_nextn_tokens_ = 0u;
 			return 0;
@@ -1555,6 +1571,7 @@ public:
 						     spec.n_tokens, batched);
 		}
 
+		capture_layers_done(layer_end);
 		h_nextn_tokens_ = 0u;
 		return 0;
 	}
@@ -1572,6 +1589,8 @@ public:
 
 		const uint32_t first_t    = last_token_only ? (n_tokens - 1u) : 0u;
 		const uint32_t out_tokens = last_token_only ? 1u : n_tokens;
+		const bool     is_prefill = last_token_only && n_tokens > 1u;
+		const uint32_t batch_sz   = last_token_only ? 1u : n_tokens;
 		const uint64_t x_off64    = static_cast<uint64_t>(first_t) * cfg_.residual_dim();
 		if (x_off64 > std::numeric_limits<uint32_t>::max())
 			return -EINVAL;
@@ -1611,13 +1630,13 @@ public:
 			encode_matmul(enc, x_norm_buf_, out_tokens, lm_head_, nil, logits_buf_);
 
 			[enc endEncoding];
-			rc = commit_and_wait(cb, CbMeta{"lm_head", n_tokens, 1u, 0u, 0u, 1u, n_tokens > 1u});
+			rc = commit_and_wait(cb, CbMeta{"lm_head", n_tokens, batch_sz, 0u, 0u, 1u, is_prefill});
 			if (rc == 0) {
 				const uint64_t cp_t0 = (profiler_ != nullptr) ? profiler_->now_ns() : 0u;
 				std::memcpy(logits_out, [logits_buf_ contents], logits_bytes);
 				if (profiler_ != nullptr) {
 					profiler_->add_metal_logits_memcpy(logits_bytes);
-					profiler_->add_stage_ns(n_tokens > 1u ? PerfPhase::Prefill : PerfPhase::Decode,
+					profiler_->add_stage_ns(is_prefill ? PerfPhase::Prefill : PerfPhase::Decode,
 								PerfStage::D2hLogits, profiler_->now_ns() - cp_t0);
 				}
 				h_nextn_first_t_ = first_t;
@@ -1990,6 +2009,7 @@ public:
 			return -EINVAL;
 		if (states_.size() != layers_.size() || scratch_tokens_ < n_tokens || hidden_buf_ == nil)
 			return -EINVAL;
+		capture_layers_begin(layer, layer + 1u, n_tokens, spec.is_batched());
 
 		struct cinder_metal_buf_info info;
 		int rc = cinder_metal_buf_get_info(shared, &info);
@@ -2325,6 +2345,7 @@ public:
 		split_pre_hidden_.clear();
 		split_pos_ = 0u;
 		split_batch_items_.clear();
+		capture_layers_done(layer + 1u);
 		h_nextn_tokens_ = 0u;
 		return 0;
 	}
@@ -2344,6 +2365,7 @@ public:
 		const auto &lw = layers_[layer - layer_start_];
 		if (!lw.is_moe)
 			return -EINVAL;
+		capture_layers_begin(layer, layer + 1u, n_tokens, false);
 
 		struct cinder_metal_buf_info info;
 		int rc = cinder_metal_buf_get_info(shared, &info);
@@ -2452,6 +2474,8 @@ public:
 
 			rc = commit_and_wait(cb);
 		}
+		if (rc == 0)
+			capture_layers_done(layer + 1u);
 		return rc;
 	}
 
@@ -5322,7 +5346,8 @@ private:
 	 */
 	void ts_begin_cb(id<MTLCommandBuffer> cb)
 	{
-		ts_cb_state_ = 0u;
+		ts_cb_state_        = 0u;
+		ts_encoders_opened_ = 0u;
 		if (ts_sample_buf_ == nil)
 			return;
 		prune_completed_cbs();
@@ -5355,8 +5380,11 @@ private:
 		if (enc == nil) { /* pool exhausted: finish this command buffer unsampled */
 			ts_cb_state_ = 2u;
 			enc = [ts_cb_ computeCommandEncoder];
+			if (enc != nil)
+				ts_encoders_opened_++;
 			return;
 		}
+		ts_encoders_opened_++;
 		ts_tags_[ts_cursor_] = tag;
 		ts_cursor_ += 2u;
 		ts_last_tag_ = tag;
@@ -5366,11 +5394,11 @@ private:
 	CbTsRange ts_end_cb()
 	{
 		CbTsRange r;
-		if (ts_cb_state_ == 1u && ts_cursor_ > ts_cb_base_) {
+		r.encoders = ts_encoders_opened_;
+		/* Slots written before a pool exhaustion (state 2) are complete encoder pairs and stay resolvable. */
+		if ((ts_cb_state_ == 1u || ts_cb_state_ == 2u) && ts_cursor_ > ts_cb_base_) {
 			r.base  = ts_cb_base_;
 			r.count = ts_cursor_ - ts_cb_base_;
-		} else if (ts_cb_state_ == 2u) {
-			ts_cursor_ = ts_cb_base_;
 		}
 		ts_cb_state_ = 0u;
 		ts_cb_       = nil;
@@ -5381,17 +5409,88 @@ private:
 	/* Programmatic GPU trace capture                                     */
 	/* ------------------------------------------------------------------ */
 
-	void capture_begin_step(uint32_t n_tokens)
+	/*
+	 * A step is one forward pass of this backend. --metal-capture-step -1 traces the first step (the first
+	 * prefill chunk only: the trace closes once that step's layers are encoded); N >= 0 traces the Nth decode
+	 * step (a single-token step after the first, or a batched step) through its logits. The first step seen
+	 * is the prefill. Backends that embed know a step starts at embed_tokens; a multi-token embed is either a
+	 * later prefill chunk or a batched decode step, resolved at the first layer call (capture_embed_pending_).
+	 * Backends without an embed stage detect a step start from the layer index restarting.
+	 */
+	void capture_embed_begin(uint32_t n_tokens)
 	{
-		if (capture_path_.empty() || capture_active_ || capture_done_)
+		if (capture_path_.empty() || capture_done_)
 			return;
-		bool start = (capture_step_ < 0);
-		if (!start && n_tokens == 1u) {
-			start = (capture_decode_idx_ == static_cast<uint32_t>(capture_step_));
-			capture_decode_idx_++;
+		if (capture_active_) { /* a new step begins before the traced one was closed */
+			if (capture_step_ < 0)
+				capture_end_step();
+			return;
 		}
-		if (!start)
+		capture_embed_pending_ = false;
+		const bool first = !capture_seen_step_;
+		capture_seen_step_ = true;
+		if (capture_step_ < 0) {
+			if (first)
+				capture_start_trace();
 			return;
+		}
+		if (first)
+			return;
+		if (n_tokens == 1u)
+			capture_count_decode_step();
+		else
+			capture_embed_pending_ = true;
+	}
+
+	void capture_layers_begin(uint32_t layer_start, uint32_t layer_end, uint32_t n_tokens, bool batched)
+	{
+		if (capture_path_.empty() || capture_done_)
+			return;
+		if (has_embed_) {
+			if (capture_embed_pending_) {
+				capture_embed_pending_ = false;
+				if (batched && !capture_active_)
+					capture_count_decode_step();
+			}
+			return;
+		}
+		const bool first    = !capture_seen_step_;
+		const bool new_step = first || layer_start < capture_layer_cursor_;
+		capture_layer_cursor_ = layer_end;
+		if (!new_step)
+			return;
+		if (capture_active_) {
+			if (capture_step_ < 0)
+				capture_end_step();
+			return;
+		}
+		capture_seen_step_ = true;
+		if (capture_step_ < 0) {
+			if (first)
+				capture_start_trace();
+			return;
+		}
+		if (batched || (!first && n_tokens == 1u))
+			capture_count_decode_step();
+	}
+
+	/* The layers up to layer_end are encoded: close a first-prefill-chunk trace, or a headless decode trace. */
+	void capture_layers_done(uint32_t layer_end)
+	{
+		if (!capture_active_ || layer_end < layer_end_)
+			return;
+		if (capture_step_ < 0 || !has_head_)
+			capture_end_step();
+	}
+
+	void capture_count_decode_step()
+	{
+		if (capture_decode_idx_++ == static_cast<uint32_t>(capture_step_))
+			capture_start_trace();
+	}
+
+	void capture_start_trace()
+	{
 		(void)sync(); /* the trace starts on an idle queue */
 		@autoreleasepool {
 			MTLCaptureDescriptor *desc = [[MTLCaptureDescriptor alloc] init];
@@ -7154,8 +7253,10 @@ private:
 				    MetalLayerState &st,
 				    const SlotBatchSpec &spec) const
 	{
-		if (lw.has_ple)
+		if (lw.has_ple) {
+			perf_mark(enc, PerfOpBucket::LayerGlue);
 			encode_ple_block_impl(enc, lw, st, spec);
+		}
 		encode_attention_sublayer_impl(enc, lw, st, spec);
 		encode_ffn_sublayer_impl(enc, lw, spec.n_tokens);
 	}
@@ -8818,6 +8919,7 @@ private:
 	mutable uint32_t                  ts_cursor_     = 0u;
 	mutable uint32_t                  ts_cb_base_    = 0u;
 	mutable uint8_t                   ts_cb_state_   = 0u;
+	mutable uint32_t                  ts_encoders_opened_ = 0u; /* compute encoders perf_mark opened for the current command buffer */
 	mutable uint8_t                   ts_last_tag_   = kTsTagEnd;
 	mutable id<MTLCommandBuffer>      ts_cb_         = nil; /* borrowed: the command buffer being encoded */
 
@@ -8827,6 +8929,9 @@ private:
 	uint32_t                          capture_decode_idx_ = 0u;
 	bool                              capture_active_     = false;
 	bool                              capture_done_       = false;
+	bool                              capture_seen_step_     = false;
+	bool                              capture_embed_pending_ = false;
+	uint32_t                          capture_layer_cursor_  = 0u;
 	mutable bool                      pending_error_ = false;
 	id<MTLBuffer>                     dummy_buf_     = nil;
 

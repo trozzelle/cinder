@@ -223,6 +223,25 @@ void test_capture_configuration()
 		CHECK(rc == -ENOTSUP, "capture without MTL_CAPTURE_ENABLED=1 must be -ENOTSUP");
 	else
 		CHECK(rc == 0 || rc == -ENOTSUP, "capture configuration must succeed or be -ENOTSUP");
+
+	/* A stale trace bundle at the destination: removed on a supported configuration, untouched when rejected. */
+	namespace fs = std::filesystem;
+	const fs::path stale = fs::temp_directory_path() /
+			       ("cinder_perf_stale_" + std::to_string(::getpid()) + ".gputrace");
+	fs::remove_all(stale);
+	fs::create_directories(stale / "inner");
+	{
+		std::FILE *f = std::fopen((stale / "inner" / "stale_marker").c_str(), "wb");
+		CHECK(f != nullptr, "could not create stale trace marker");
+		std::fclose(f);
+	}
+	const int stale_rc = be->configure_metal_capture(stale.string(), -1);
+	if (stale_rc == 0)
+		CHECK(!fs::exists(stale), "configure_metal_capture must remove a pre-existing .gputrace");
+	else
+		CHECK(stale_rc == -ENOTSUP && fs::exists(stale / "inner" / "stale_marker"),
+		      "a rejected capture request must leave the existing path untouched");
+	fs::remove_all(stale);
 }
 
 /* Needs MTL_CAPTURE_ENABLED=1 in the environment; otherwise the capture request is rejected up front. */
@@ -241,10 +260,17 @@ void test_capture_end_to_end(const std::string &model)
 				       ("cinder_perf_e2e_" + std::to_string(::getpid()) + "_" +
 					std::to_string(step + 1) + ".gputrace");
 		fs::remove_all(trace);
+		fs::create_directories(trace); /* stale trace from an earlier run must not block the capture */
+		{
+			std::FILE *f = std::fopen((trace / "stale_marker").c_str(), "wb");
+			CHECK(f != nullptr, "could not create stale trace marker");
+			std::fclose(f);
+		}
 		RunResult captured;
 		run_engine(model, false, false, captured, trace.string(), step);
 		CHECK(captured.ids == plain.ids, "GPU capture must not change generated tokens");
 		CHECK(fs::exists(trace), "capture step " + std::to_string(step) + " must write a .gputrace document");
+		CHECK(!fs::exists(trace / "stale_marker"), "a pre-existing trace must be replaced, not reused");
 		fs::remove_all(trace);
 	}
 }
