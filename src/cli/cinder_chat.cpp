@@ -790,6 +790,8 @@ void print_chat_usage()
 		"  --tool-choice <mode>       auto | required | none | <function name> (requires --tools)\n"
 		"  --stats                    Print prefill/decode tok/s and token counts after each reply (stderr)\n"
 		"  --startup-timeout <sec>    Max seconds to wait for managed cinder-serve /health (default: 120)\n"
+		"  --no-pull                  Do not auto-pull an uncached owner/repo[@rev][:quant] model\n"
+		"                             (also: CINDER_NO_AUTO_PULL=1)\n"
 		"  -h, --help                 Show this help\n"
 		"\n"
 		"Interactive Commands:\n"
@@ -1038,6 +1040,8 @@ int parse_chat_args(const std::vector<std::string> &args, ChatOptions &out, std:
 			out.show_thinking = true;
 		} else if (a == "--no-thinking") {
 			out.no_thinking = true;
+		} else if (a == "--no-pull") {
+			out.no_pull = true;
 		} else if (!a.empty() && a[0] == '-') {
 			err = "unknown option: " + a;
 			return -EINVAL;
@@ -1503,12 +1507,19 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 
 	if (opts.url.empty()) {
 		/* Managed mode: resolve model, check cinderd if HIP required, spawn cinder-serve. */
-		const std::string resolved_model = resolve_model_arg(opts.model, default_models_dir());
+		bool pull_attempted = false;
+		std::string pull_err;
+		const std::string resolved_model = resolve_or_pull_model_arg(
+			paths, opts.model, default_models_dir(), !opts.no_pull, &pull_attempted, &pull_err);
 		if (resolved_model.empty()) {
-			std::fprintf(stderr,
-				     "cinder chat: model not found: %s\n"
-				     "Pass a local GGUF/MLX path or pull a model first with: cinder pull <owner/repo>\n",
-				     opts.model.c_str());
+			if (pull_attempted) {
+				std::fprintf(stderr, "cinder chat: %s\n", pull_err.c_str());
+			} else {
+				std::fprintf(stderr,
+					     "cinder chat: model not found: %s\n"
+					     "Pass a local GGUF/MLX path or pull a model first with: cinder pull <owner/repo>\n",
+					     opts.model.c_str());
+			}
 			return 1;
 		}
 

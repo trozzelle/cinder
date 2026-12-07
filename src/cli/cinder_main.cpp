@@ -19,6 +19,7 @@
 #include "json.h"
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,6 +46,7 @@ void print_usage()
 		"Models:\n"
 		"  pull    <repo[@rev]> [...]    Download GGUF/MLX/FP8/NVFP4/EXL3 model from Hugging Face into cache\n"
 		"  models  [list|path|rm] [...]  Manage locally cached models\n"
+		"  (serve/chat/infer auto-pull uncached owner/repo[@rev][:quant]; opt out with --no-pull or CINDER_NO_AUTO_PULL=1)\n"
 		"\n"
 		"Daemon, Services & Diagnostics:\n"
 		"  daemon  [flags...]            Run cinderd userspace GPU daemon in foreground\n"
@@ -124,9 +126,14 @@ void export_engine_env(const InstallPaths &paths)
 	}
 }
 
-/* Convert optional leading positional MODEL arg into `--model MODEL` and
- * resolve cached model IDs (e.g., owner/repo:Q4_K_M) into local paths. */
-std::vector<std::string> normalize_and_resolve_model_args(const std::vector<std::string> &args)
+/* Convert optional leading positional MODEL arg into `--model MODEL` and resolve cached model IDs
+ * (e.g., owner/repo:Q4_K_M) into local paths. With allow_auto_pull, uncached Hugging Face
+ * references (owner/repo[@rev][:quant]) are pulled first; *pull_failed is set when such a pull was
+ * attempted and failed (the error is already printed). */
+std::vector<std::string> normalize_and_resolve_model_args(const InstallPaths &paths,
+							  const std::vector<std::string> &args,
+							  bool allow_auto_pull,
+							  bool *pull_failed)
 {
 	std::vector<std::string> out;
 	out.reserve(args.size() + 1u);
@@ -140,29 +147,48 @@ std::vector<std::string> normalize_and_resolve_model_args(const std::vector<std:
 		out.push_back(args[i]);
 
 	const std::string models_dir = default_models_dir();
+	/* Returns false when an attempted pull failed. */
+	auto resolve_in_place = [&](std::string &value) -> bool {
+		bool attempted = false;
+		std::string perr;
+		const std::string resolved =
+			resolve_or_pull_model_arg(paths, value, models_dir, allow_auto_pull, &attempted, &perr);
+		if (!resolved.empty()) {
+			value = resolved;
+			return true;
+		}
+		if (attempted) {
+			std::fprintf(stderr, "cinder: %s\n", perr.c_str());
+			return false;
+		}
+		return true;
+	};
+
+	static const char *const kModelFlags[] = {"--model", "-m", "--draft-model", "--mtp-model"};
 	for (size_t i = 0u; i < out.size(); ++i) {
 		if (out[i] == "--")
 			break;
-		if ((out[i] == "--model" || out[i] == "--draft-model" || out[i] == "--mtp-model") && i + 1u < out.size()) {
-			const std::string resolved = resolve_model_arg(out[i + 1u], models_dir);
-			if (!resolved.empty())
-				out[i + 1u] = resolved;
-			++i;
-		} else if (out[i].rfind("--model=", 0u) == 0u) {
-			const std::string val = out[i].substr(8u);
-			const std::string resolved = resolve_model_arg(val, models_dir);
-			if (!resolved.empty())
-				out[i] = "--model=" + resolved;
-		} else if (out[i].rfind("--draft-model=", 0u) == 0u) {
-			const std::string val = out[i].substr(14u);
-			const std::string resolved = resolve_model_arg(val, models_dir);
-			if (!resolved.empty())
-				out[i] = "--draft-model=" + resolved;
-		} else if (out[i].rfind("--mtp-model=", 0u) == 0u) {
-			const std::string val = out[i].substr(12u);
-			const std::string resolved = resolve_model_arg(val, models_dir);
-			if (!resolved.empty())
-				out[i] = "--mtp-model=" + resolved;
+		bool handled = false;
+		for (const char *flag : kModelFlags) {
+			const size_t flen = std::strlen(flag);
+			if (out[i] == flag && i + 1u < out.size()) {
+				if (!resolve_in_place(out[i + 1u])) {
+					*pull_failed = true;
+					return out;
+				}
+				++i;
+				handled = true;
+			} else if (out[i].size() > flen && out[i].compare(0u, flen, flag) == 0 && out[i][flen] == '=') {
+				std::string val = out[i].substr(flen + 1u);
+				if (!resolve_in_place(val)) {
+					*pull_failed = true;
+					return out;
+				}
+				out[i] = std::string(flag) + "=" + val;
+				handled = true;
+			}
+			if (handled)
+				break;
 		}
 	}
 	return out;
@@ -221,7 +247,27 @@ int cmd_engine_passthrough(const InstallPaths &paths,
 			   const char *bin_name,
 			   const std::vector<std::string> &raw_args)
 {
-	const std::vector<std::string> args = normalize_and_resolve_model_args(raw_args);
+	/* --no-pull is consumed here (the engine binaries do not know it); stop at `--`. */
+	bool no_pull = false;
+	std::vector<std::string> stripped;
+	stripped.reserve(raw_args.size());
+	for (size_t i = 0u; i < raw_args.size(); ++i) {
+		if (raw_args[i] == "--") {
+			stripped.insert(stripped.end(), raw_args.begin() + static_cast<std::ptrdiff_t>(i), raw_args.end());
+			break;
+		}
+		if (raw_args[i] == "--no-pull")
+			no_pull = true;
+		else
+			stripped.push_back(raw_args[i]);
+	}
+
+	bool pull_failed = false;
+	const bool allow_auto_pull = !no_pull && !args_request_help(stripped);
+	const std::vector<std::string> args =
+		normalize_and_resolve_model_args(paths, stripped, allow_auto_pull, &pull_failed);
+	if (pull_failed)
+		return 1;
 	if (!args_request_help(args) && engine_args_require_hip(args)) {
 		const std::string sock = default_socket_path();
 		int rc = probe_cinderd(sock);
