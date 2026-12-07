@@ -138,77 +138,43 @@ __device__ __forceinline__ void fa_stage_kv_rows(_Float16      *sh,
 						 uint32_t       n_valid,
 						 uint32_t       tid)
 {
-	const uint32_t last = n_valid - 1u; /* n_valid >= 1 */
-	if constexpr (KV_TYPE == KV_TYPE_F16 && (D & 3u) == 0u) {
-		if (((reinterpret_cast<uintptr_t>(pool) & 7u) == 0u) && ((row_bytes & 7u) == 0u)) {
-			constexpr uint32_t QUADS_D = D / 4u;
-			constexpr uint32_t QITERS  = (FA_BC * QUADS_D) / FA_THREADS; /* D / 32 */
-			static_assert((FA_THREADS % QUADS_D) == 0u, "FA_THREADS must be a multiple of D/4");
-			constexpr uint32_t K_STEP  = FA_THREADS / QUADS_D;
-			const uint32_t     k_base  = tid / QUADS_D;
-			const uint32_t     d       = (tid % QUADS_D) * 4u; /* 4-aligned head-dim col */
-			const uint64_t     d_bytes = static_cast<uint64_t>(d) * 2ull;
-			auto stage_quad = [&](uint32_t i) __attribute__((always_inline)) {
-				const uint32_t k    = k_base + i * K_STEP;
-				const uint8_t *row  = pool + kv_pool_row_offset(phys, kvh, (k < n_valid) ? k : last,
-										n_kv_heads, row_bytes);
-				const uint2 raw = *reinterpret_cast<const uint2 *>(row + d_bytes);
-				const uint2 pk  = (k < n_valid) ? raw : make_uint2(0u, 0u);
-				if constexpr (TRANSPOSED) {
-					const uint16_t h0 = static_cast<uint16_t>(pk.x & 0xFFFFu);
-					const uint16_t h1 = static_cast<uint16_t>(pk.x >> 16);
-					const uint16_t h2 = static_cast<uint16_t>(pk.y & 0xFFFFu);
-					const uint16_t h3 = static_cast<uint16_t>(pk.y >> 16);
-					__builtin_memcpy(sh + (d + 0u) * FA_P_LD + k, &h0, sizeof(h0));
-					__builtin_memcpy(sh + (d + 1u) * FA_P_LD + k, &h1, sizeof(h1));
-					__builtin_memcpy(sh + (d + 2u) * FA_P_LD + k, &h2, sizeof(h2));
-					__builtin_memcpy(sh + (d + 3u) * FA_P_LD + k, &h3, sizeof(h3));
-				} else {
-					__builtin_memcpy(sh + k * (D + 8u) + d, &pk, sizeof(pk));
-				}
-			};
-			if constexpr (D >= 256u) {
-#pragma unroll 2
-				for (uint32_t i = 0u; i < QITERS; i++)
-					stage_quad(i);
-			} else {
-#pragma unroll
-				for (uint32_t i = 0u; i < QITERS; i++)
-					stage_quad(i);
-			}
-			return;
-		}
-	}
-
 	constexpr uint32_t HALF_D = D / 2u;
 	constexpr uint32_t ITERS  = (FA_BC * HALF_D) / FA_THREADS; /* D / 16 */
-	auto stage_pair = [&](uint32_t i) __attribute__((always_inline)) {
+	const uint32_t     last   = n_valid - 1u;                  /* n_valid >= 1 */
+#pragma unroll
+	for (uint32_t i = 0u; i < ITERS; i++) {
 		const uint32_t pair = tid + i * FA_THREADS;
 		const uint32_t k    = pair / HALF_D;         /* key row inside the block */
 		const uint32_t d    = (pair % HALF_D) * 2u;  /* even head-dim column     */
 		const uint8_t *row  = pool + kv_pool_row_offset(phys, kvh, (k < n_valid) ? k : last,
 								n_kv_heads, row_bytes);
-		const float l0 = kv_load_elem(KV_TYPE, row, d);
-		const float l1 = kv_load_elem(KV_TYPE, row, d + 1u);
-		const float v0 = (k < n_valid) ? l0 : 0.0f;
-		const float v1 = (k < n_valid) ? l1 : 0.0f;
-		if constexpr (TRANSPOSED) {
-			sh[d * FA_P_LD + k]        = static_cast<_Float16>(v0);
-			sh[(d + 1u) * FA_P_LD + k] = static_cast<_Float16>(v1);
+		if constexpr (KV_TYPE == KV_TYPE_F16) {
+			/* Direct 32-bit raw copy of two adjacent fp16 lanes: avoids fp16->fp32->fp16
+			 * round-trips while keeping VGPR pressure and LDS bank stride identical to baseline. */
+			uint32_t raw;
+			__builtin_memcpy(&raw, row + static_cast<uint64_t>(d) * 2ull, sizeof(raw));
+			const uint32_t pk = (k < n_valid) ? raw : 0u;
+			if constexpr (TRANSPOSED) {
+				const uint16_t h0 = static_cast<uint16_t>(pk & 0xFFFFu);
+				const uint16_t h1 = static_cast<uint16_t>(pk >> 16);
+				__builtin_memcpy(sh + d * FA_P_LD + k, &h0, sizeof(h0));
+				__builtin_memcpy(sh + (d + 1u) * FA_P_LD + k, &h1, sizeof(h1));
+			} else {
+				__builtin_memcpy(sh + k * (D + 8u) + d, &pk, sizeof(pk));
+			}
 		} else {
-			const uint32_t pk = wmma_pack2<_Float16>(v0, v1);
-			__builtin_memcpy(sh + k * (D + 8u) + d, &pk, sizeof(pk));
+			const float l0 = kv_load_elem(KV_TYPE, row, d);
+			const float l1 = kv_load_elem(KV_TYPE, row, d + 1u);
+			const float v0 = (k < n_valid) ? l0 : 0.0f;
+			const float v1 = (k < n_valid) ? l1 : 0.0f;
+			if constexpr (TRANSPOSED) {
+				sh[d * FA_P_LD + k]        = static_cast<_Float16>(v0);
+				sh[(d + 1u) * FA_P_LD + k] = static_cast<_Float16>(v1);
+			} else {
+				const uint32_t pk = wmma_pack2<_Float16>(v0, v1);
+				__builtin_memcpy(sh + k * (D + 8u) + d, &pk, sizeof(pk));
+			}
 		}
-	};
-	if constexpr (KV_TYPE == KV_TYPE_F16 && (D & 3u) == 0u) {
-		/* Cold unaligned F16 fallback: keep rolled so D=256 does not spill VGPRs to scratch. */
-#pragma unroll 1
-		for (uint32_t i = 0u; i < ITERS; i++)
-			stage_pair(i);
-	} else {
-#pragma unroll
-		for (uint32_t i = 0u; i < ITERS; i++)
-			stage_pair(i);
 	}
 }
 
