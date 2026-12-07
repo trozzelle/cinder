@@ -18,6 +18,7 @@
 #include "token_constraint.h"
 #include "tokenizer.h"
 #include "scope_types.h"
+#include "perf_profiler.h"
 
 namespace cinder::scope {
 struct LoadedJlens;
@@ -146,6 +147,14 @@ struct EngineOptions {
 	/* HIP paths */
 	std::string hip_lib_path;
 	std::string hsaco_path;
+
+	/* Profiling, tracing & Xcode Metal GPU capture (opt-in, zero overhead when off) */
+	bool        profile            = false;
+	bool        profile_ops        = false;
+	std::string profile_json_path;
+	std::string trace_json_path;
+	std::string metal_capture_path;
+	int32_t     metal_capture_step = 0; /* -1 = first prefill chunk; >= 0 = decode step index */
 };
 
 /*
@@ -319,6 +328,8 @@ struct BatchRuntimeStatus {
 	uint32_t prefilling_slots = 0u;
 	uint32_t pending_slots    = 0u; /* queued in batcher pending_ + preempted_ */
 	bool     spec_mode_active = false;
+	double   last_step_prefill_ms = 0.0;
+	double   last_step_decode_ms  = 0.0;
 };
 
 struct KvPoolRuntimeStats {
@@ -459,6 +470,8 @@ public:
 	void               cancel_all_batch_requests();
 	BatchRuntimeStatus batch_status() const;
 	KvPoolRuntimeStats kv_pool_stats() const;
+	const PerfProfiler *perf_profiler() const { return profiler_.get(); }
+	PerfProfiler       *perf_profiler_mut() { return profiler_.get(); }
 
 private:
 	struct ExecState;
@@ -471,6 +484,7 @@ private:
 	Tokenizer                   tok_;
 	std::unique_ptr<PrefixCache> prefix_cache_;
 	std::unique_ptr<ExecState>   exec_;
+	std::unique_ptr<PerfProfiler> profiler_;
 	bool                        shared_zero_copy_ = false;
 	uint32_t                    effective_slots_  = 1u;
 

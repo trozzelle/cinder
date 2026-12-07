@@ -121,6 +121,7 @@ struct EngineCliState {
 	bool second_gpu_set = false;
 	bool kv_type_k_set  = false;
 	bool kv_type_v_set  = false;
+	bool metal_capture_step_set = false;
 };
 
 /*
@@ -379,6 +380,58 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--no-hip-graph") {
 		opts.enable_hip_graph = false;
+		return 1;
+	}
+	if (arg == "--profile") {
+		opts.profile = true;
+		return 1;
+	}
+	if (arg == "--profile-ops") {
+		opts.profile     = true;
+		opts.profile_ops = true;
+		return 1;
+	}
+	if (arg == "--profile-json") {
+		const char *v = require_arg("--profile-json");
+		if (!v || v[0] == '\0') {
+			std::fprintf(stderr, "Error: --profile-json requires a non-empty path\n");
+			return -1;
+		}
+		opts.profile_json_path = v;
+		return 1;
+	}
+	if (arg == "--trace") {
+		const char *v = require_arg("--trace");
+		if (!v || v[0] == '\0') {
+			std::fprintf(stderr, "Error: --trace requires a non-empty path\n");
+			return -1;
+		}
+		opts.trace_json_path = v;
+		return 1;
+	}
+	if (arg == "--metal-capture") {
+		const char *v = require_arg("--metal-capture");
+		if (!v || v[0] == '\0') {
+			std::fprintf(stderr, "Error: --metal-capture requires a non-empty .gputrace path\n");
+			return -1;
+		}
+		opts.metal_capture_path = v;
+		return 1;
+	}
+	if (arg == "--metal-capture-step") {
+		const char *v = require_arg("--metal-capture-step");
+		if (!v) return -1;
+		if (std::strcmp(v, "prefill") == 0) {
+			opts.metal_capture_step = -1;
+		} else {
+			uint32_t step = 0u;
+			if (!parse_u32(v, step) || step > 1000000u) {
+				std::fprintf(stderr, "Error: invalid --metal-capture-step '%s' (expected 'prefill' or non-negative integer)\n", v);
+				return -1;
+			}
+			opts.metal_capture_step = static_cast<int32_t>(step);
+		}
+		state.metal_capture_step_set = true;
 		return 1;
 	}
 	return 0;

@@ -11,6 +11,7 @@
 #include "model_config.h"
 
 #include <cstdint>
+#include <string>
 
 namespace cinder {
 
@@ -129,6 +130,9 @@ float dot_weight_row(const WeightBundle &b,
 		     uint64_t row_idx,
 		     const float *x,
 		     uint64_t ne0);
+
+/* Format-aware human-readable quant label (e.g. "gguf:q4_k", "mlx:q4_g64", "fp8:block2d", "fp4:nvfp4", "exl3:4b"). */
+std::string describe_tensor_format(const TensorView &tv);
 
 } /* namespace cinder */
 
