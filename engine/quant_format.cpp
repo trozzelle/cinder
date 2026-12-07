@@ -1809,4 +1809,59 @@ float dot_weight_row(const WeightBundle &b,
 	return ops->dot_row(b, row_idx, x, ne0);
 }
 
+static const char *ggml_type_label(GgmlType t)
+{
+	switch (t) {
+	case GgmlType::F32:     return "F32";
+	case GgmlType::F16:     return "F16";
+	case GgmlType::BF16:    return "BF16";
+	case GgmlType::Q4_0:    return "Q4_0";
+	case GgmlType::Q5_0:    return "Q5_0";
+	case GgmlType::Q5_1:    return "Q5_1";
+	case GgmlType::Q8_0:    return "Q8_0";
+	case GgmlType::Q2_K:    return "Q2_K";
+	case GgmlType::Q3_K:    return "Q3_K";
+	case GgmlType::Q4_K:    return "Q4_K";
+	case GgmlType::Q5_K:    return "Q5_K";
+	case GgmlType::Q6_K:    return "Q6_K";
+	case GgmlType::IQ3_XXS: return "IQ3_XXS";
+	case GgmlType::IQ3_S:   return "IQ3_S";
+	case GgmlType::IQ4_NL:  return "IQ4_NL";
+	case GgmlType::IQ4_XS:  return "IQ4_XS";
+	case GgmlType::NVFP4:   return "NVFP4";
+	case GgmlType::Unknown: return "unknown";
+	}
+	return "unknown";
+}
+
+std::string describe_tensor_format(const TensorView &tv)
+{
+	switch (tv.format) {
+	case WeightFormat::GgmlBlock:
+		return std::string("gguf:") + ggml_type_label(tv.type);
+	case WeightFormat::MlxAffine: {
+		const uint32_t bits = tv.bundle.bits ? tv.bundle.bits : 4u;
+		const uint32_t gs   = tv.bundle.group_size ? tv.bundle.group_size : 64u;
+		return "mlx:q" + std::to_string(bits) + "_g" + std::to_string(gs);
+	}
+	case WeightFormat::Fp8Block2D:
+		return "fp8:block2d";
+	case WeightFormat::Fp4: {
+		const uint32_t gs = tv.bundle.group_size;
+		if (gs == 32u)
+			return "fp4:mxfp4";
+		return "fp4:nvfp4";
+	}
+	case WeightFormat::Exl3: {
+		const uint32_t halves = tv.bundle.bits; /* stored as half-bits or integer bits */
+		if (halves > 0u)
+			return "exl3:" + std::to_string(halves) + "b";
+		return "exl3";
+	}
+	case WeightFormat::Unknown:
+		break;
+	}
+	return "unknown";
+}
+
 } /* namespace cinder */

@@ -30,6 +30,7 @@ namespace scope {
 struct ScopePlan;
 struct ScopeStepCapture;
 } /* namespace scope */
+class PerfProfiler;
 
 enum class BackendKind : uint32_t {
 	Cpu   = 0,
@@ -700,6 +701,18 @@ public:
 	 * switching a HIP backend off destroys every graph it recorded and keeps its decode on the eager launches.
 	 */
 	virtual void set_hip_graph_enabled(bool /*enabled*/) {}
+
+	/*
+	 * Optional unified profiler hook (engine/perf_profiler.h). Default no-op when
+	 * null or unimplemented; zero hot-path overhead when disabled.
+	 */
+	virtual void set_perf_profiler(PerfProfiler * /*profiler*/) {}
+
+	/*
+	 * Optional Metal GPU trace capture configuration (--metal-capture / --metal-capture-step).
+	 * Non-Metal backends return 0 (no-op).
+	 */
+	virtual int configure_metal_capture(const std::string & /*path*/, int32_t /*step*/) { return 0; }
 
 	/*
 	 * Optional mechanistic interpretability capture & intervention seams (cinder::scope).

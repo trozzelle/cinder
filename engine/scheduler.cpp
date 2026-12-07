@@ -14,6 +14,7 @@
 #include "prefill_kernels.h"
 #include "prefix_cache.h"
 #include "scope_lens.h"
+#include "quant_format.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -1123,6 +1124,7 @@ void DualGpuEngine::shutdown()
 	draft_store_.reset();
 	store_.reset();
 	prefix_cache_.reset();
+	profiler_.reset();
 	shared_zero_copy_           = false;
 	effective_slots_            = 1u;
 	resolved_split_layer_       = 0u;
@@ -1274,6 +1276,15 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 		return nullptr;
 	}
 	b->set_hip_graph_enabled(opts_.enable_hip_graph);
+	b->set_perf_profiler(profiler_.get());
+	if (choice == GpuChoice::Metal && !opts_.metal_capture_path.empty()) {
+		const int cap_rc = b->configure_metal_capture(opts_.metal_capture_path,
+							      opts_.metal_capture_step);
+		if (cap_rc != 0) {
+			set_err(err, "configure_metal_capture failed (" + std::to_string(cap_rc) + ")");
+			return nullptr;
+		}
+	}
 	return b;
 }
 
@@ -1435,6 +1446,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		shutdown();
 		return -ENOTSUP;
 	}
+
+	const bool want_profiler = opts_.profile || opts_.profile_ops ||
+				   !opts_.profile_json_path.empty() || !opts_.trace_json_path.empty();
+	if (want_profiler)
+		profiler_ = std::make_unique<PerfProfiler>(opts_.profile_ops);
 
 	switch (opts_.mode) {
 	case ExecMode::SingleCpu:
@@ -2051,6 +2067,41 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	init_exec_state();
 	effective_kv_seq_limit_ = compute_effective_kv_seq_limit();
 	refresh_kv_pool_stats();
+	if (profiler_) {
+		PerfRunMetadata meta{};
+		meta.mode        = exec_mode_name(opts_.mode);
+		const size_t slash = opts_.model_path.find_last_of('/');
+		meta.model       = (slash == std::string::npos) ? opts_.model_path
+								: opts_.model_path.substr(slash + 1u);
+		meta.format      = "unknown";
+		if (store_) {
+			store_->for_each_tensor([&](const std::string &tname, const TensorView &tv) {
+				if (meta.format != "unknown")
+					return;
+				if (tv.ndims >= 2u && tname.find("norm") == std::string::npos &&
+				    tname.find("token_embd") == std::string::npos &&
+				    tname.find("embed_tokens") == std::string::npos) {
+					meta.format = describe_tensor_format(tv);
+				}
+			});
+			if (meta.format == "unknown") {
+				store_->for_each_tensor([&](const std::string &, const TensorView &tv) {
+					if (meta.format == "unknown" && tv.ndims >= 2u)
+						meta.format = describe_tensor_format(tv);
+				});
+			}
+		}
+		meta.matmul_path       = matmul_path_name(opts_.matmul_path);
+		meta.kv_type_k         = kv_cache_type_name(opts_.kv_type_k);
+		meta.kv_type_v         = kv_cache_type_name(opts_.kv_type_v);
+		meta.prefill_chunk     = opts_.prefill_chunk;
+		meta.batch_size        = effective_slots_;
+		meta.profile_ops       = opts_.profile_ops;
+		meta.hip_graph_enabled = opts_.enable_hip_graph;
+		profiler_->set_run_metadata(meta);
+		if (secondary_)
+			profiler_->set_dual_gpu_active(true);
+	}
 	return 0;
 }
 
@@ -2126,6 +2177,10 @@ int DualGpuEngine::generate(const GenerateRequest &req,
 	}
 	if (done_rc != 0 && err)
 		*err = !done_err.empty() ? done_err : step_err;
+	if (profiler_ && done_rc == 0) {
+		profiler_->set_throughput(stats.prefill_ms, stats.decode_ms, stats.prefill_ms,
+					  stats.prompt_tokens, stats.generated_tokens);
+	}
 	return done_rc;
 }
 

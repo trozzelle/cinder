@@ -383,20 +383,32 @@ void emit_stop_tail(StopSequenceFilter &filter, SlotSampling &samp, const BatchS
  */
 inline int32_t sample_request_token(float *logits, uint32_t vocab, const GenerateRequest &req,
 				    const SlotSampling &samp, const EngineOptions &opts, std::mt19937_64 &rng,
-				    TokenLogprob *lp_out, uint32_t top_k_override = 0u)
+				    TokenLogprob *lp_out, uint32_t top_k_override = 0u,
+				    PerfProfiler *prof = nullptr, PerfPhase phase = PerfPhase::Decode)
 {
 	if (samp.penalties_active)
 		apply_sampling_penalties_and_bias(logits, vocab, samp.penalties, samp.gen_counts);
 	TokenConstraint *c = req.constraint.get();
-	if (c)
+	if (c) {
+		PerfScope gsc(prof, PerfLane::CpuScheduler, "sched", "grammar_mask",
+			      phase, PerfStage::Grammar, 1u, 1u);
 		c->mask_logits(logits, vocab);
-	const int32_t tok = sample_token(logits, vocab, opts, rng);
-	if (lp_out) {
-		const uint32_t eff_top_k = std::max(req.include_logprobs ? req.top_logprobs : 0u, top_k_override);
-		*lp_out = compute_token_logprob(logits, vocab, tok, eff_top_k);
 	}
-	if (c)
+	int32_t tok = 0;
+	{
+		PerfScope ssc(prof, PerfLane::CpuScheduler, "sched", "sample",
+			      phase, PerfStage::Sample, 1u, 1u);
+		tok = sample_token(logits, vocab, opts, rng);
+		if (lp_out) {
+			const uint32_t eff_top_k = std::max(req.include_logprobs ? req.top_logprobs : 0u, top_k_override);
+			*lp_out = compute_token_logprob(logits, vocab, tok, eff_top_k);
+		}
+	}
+	if (c) {
+		PerfScope gsc(prof, PerfLane::CpuScheduler, "sched", "grammar_accept",
+			      phase, PerfStage::Grammar, 1u, 1u);
 		(void)c->accept_token(tok);
+	}
 	return tok;
 }
 
@@ -650,6 +662,7 @@ struct DualGpuEngine::ExecState {
 	uint32_t                ew_layer_    = 0u;
 	uint32_t                ew_n_tokens_ = 0u;
 	int                     ew_rc_       = 0;
+	uint64_t                ew_remote_ns_ = 0u;
 	std::thread             ew_thread_;
 
 	ExecState(DualGpuEngine &engine, uint32_t max_slots);
@@ -883,6 +896,8 @@ void DualGpuEngine::ExecState::ensure_expert_worker()
 				n    = ew_n_tokens_;
 			}
 			int jrc = brc;
+			PerfProfiler *prof = eng_.profiler_.get();
+			const uint64_t r_t0 = prof ? prof->now_ns() : 0u;
 			if (jrc == 0) {
 				jrc = eng_.secondary_->run_moe_experts_from_shared(
 					l, n, eng_.shared_,
@@ -891,10 +906,16 @@ void DualGpuEngine::ExecState::ensure_expert_worker()
 			}
 			if (jrc == 0)
 				jrc = eng_.secondary_->sync();
+			const uint64_t r_dur = prof ? (prof->now_ns() - r_t0) : 0u;
+			if (prof) {
+				prof->record_span(PerfLane::CpuWorker, "sched", "expert_split_remote",
+						  r_t0, r_dur, n, 1u, l, 0u, 0u);
+			}
 			{
 				std::lock_guard<std::mutex> lk(ew_mu_);
-				ew_rc_       = jrc;
-				ew_done_gen_ = seen;
+				ew_rc_        = jrc;
+				ew_remote_ns_ = r_dur;
+				ew_done_gen_  = seen;
 			}
 			ew_cv_done_.notify_one();
 		}
@@ -2157,6 +2178,9 @@ int DualGpuEngine::ExecState::run_layer_split_handoff_between(ComputeBackend *sr
 				     ? CINDER_METAL_DIR_METAL_TO_R9700
 				     : CINDER_METAL_DIR_R9700_TO_METAL;
 
+	PerfProfiler *prof = eng_.profiler_.get();
+	const PerfPhase phase = (n_tokens > 1u) ? PerfPhase::Prefill : PerfPhase::Decode;
+	const uint64_t p_t0 = prof ? prof->now_ns() : 0u;
 	const auto th0 = SteadyClock::now();
 	struct cinder_metal_ring_slot wslot{};
 	int rc = cinder_metal_ring_acquire_write(eng_.ring_, UINT64_MAX, &wslot);
@@ -2189,6 +2213,13 @@ int DualGpuEngine::ExecState::run_layer_split_handoff_between(ComputeBackend *sr
 		(void)cinder_metal_ring_reset(eng_.ring_);
 		set_err(err, "batched layer-split ring handoff failed (" + std::to_string(rc) + ")");
 		return rc;
+	}
+	if (prof) {
+		const uint64_t p_dur = prof->now_ns() - p_t0;
+		prof->record_span(PerfLane::FabricRing, "fabric", "ring_handoff",
+				  p_t0, p_dur, n_tokens, 1u, seq_tag, dir, payload_bytes);
+		prof->add_stage_ns(phase, PerfStage::Handoff, p_dur);
+		prof->record_handoff(p_dur, payload_bytes);
 	}
 	handoff_us += elapsed_us(th0, th1);
 	handoff_count++;
@@ -2291,23 +2322,31 @@ int DualGpuEngine::ExecState::run_expert_split_layers(const BatchItem *items,
 	const uint32_t n_iters = eng_.cfg_.is_inkling2()
 					 ? eng_.cfg_.inkling2.n_visits(eng_.cfg_.n_layers)
 					 : eng_.cfg_.n_layers;
+	PerfProfiler *prof = eng_.profiler_.get();
+	const PerfPhase phase = items ? PerfPhase::Decode : PerfPhase::Prefill;
 	for (uint32_t l = 0u; l < n_iters; l++) {
 		uint32_t remote_active = 0u;
-		int lrc = items
-			  ? eng_.primary_->run_layer_split_moe_begin_batched(
-				    l, items, n_tokens, 0u, eng_.resolved_hip_experts_,
-				    eng_.shared_, eng_.expert_in_offset_, eng_.expert_route_offset_,
-				    eng_.opts_.wire_f32, &remote_active)
-			  : eng_.primary_->run_layer_split_moe_begin_slot(
-				    l, slot_id, pos, n_tokens, 0u, eng_.resolved_hip_experts_,
-				    eng_.shared_, eng_.expert_in_offset_, eng_.expert_route_offset_,
-				    eng_.opts_.wire_f32, &remote_active);
+		int lrc = 0;
+		{
+			PerfScope bsc(prof, PerfLane::CpuScheduler, "sched", "expert_split_begin",
+				      phase, PerfStage::None, n_tokens, 1u, l, 0u);
+			lrc = items
+				  ? eng_.primary_->run_layer_split_moe_begin_batched(
+					    l, items, n_tokens, 0u, eng_.resolved_hip_experts_,
+					    eng_.shared_, eng_.expert_in_offset_, eng_.expert_route_offset_,
+					    eng_.opts_.wire_f32, &remote_active)
+				  : eng_.primary_->run_layer_split_moe_begin_slot(
+					    l, slot_id, pos, n_tokens, 0u, eng_.resolved_hip_experts_,
+					    eng_.shared_, eng_.expert_in_offset_, eng_.expert_route_offset_,
+					    eng_.opts_.wire_f32, &remote_active);
+		}
 		if (lrc != 0) {
 			set_err(err, items ? "batched expert-split decode begin failed"
 					   : "batched expert-split prefill begin failed");
 			return lrc;
 		}
 		if (remote_active > 0u) {
+			const uint64_t h_t0 = prof ? prof->now_ns() : 0u;
 			lrc = eng_.primary_->sync();
 			if (lrc == 0)
 				lrc = sync_shared_direction(eng_.shared_, pk, sk,
@@ -2330,12 +2369,20 @@ int DualGpuEngine::ExecState::run_expert_split_layers(const BatchItem *items,
 			}
 			ew_cv_req_.notify_one();
 
+			const uint64_t loc_t0 = prof ? prof->now_ns() : 0u;
 			int local_rc = eng_.primary_->run_layer_split_moe_local(l, n_tokens);
+			const uint64_t loc_dur = prof ? (prof->now_ns() - loc_t0) : 0u;
+			if (prof) {
+				prof->record_span(PerfLane::CpuScheduler, "sched", "expert_split_local",
+						  loc_t0, loc_dur, n_tokens, 1u, l, 0u, 0u);
+			}
 			int remote_rc = 0;
+			uint64_t remote_dur = 0u;
 			{
 				std::unique_lock<std::mutex> lk(ew_mu_);
 				ew_cv_done_.wait(lk, [&]() { return ew_done_gen_ == my_gen; });
-				remote_rc = ew_rc_;
+				remote_rc  = ew_rc_;
+				remote_dur = ew_remote_ns_;
 			}
 			const auto th1 = SteadyClock::now();
 			const double h_us = elapsed_us(th0, th1);
@@ -2352,16 +2399,30 @@ int DualGpuEngine::ExecState::run_expert_split_layers(const BatchItem *items,
 			lrc = sync_shared_direction(eng_.shared_, sk, pk, eng_.expert_out_offset_, io_bytes);
 			if (lrc != 0)
 				return lrc;
+			if (prof) {
+				const uint64_t h_dur = prof->now_ns() - h_t0;
+				prof->record_span(PerfLane::FabricRing, "fabric", "expert_split_exchange",
+						  h_t0, h_dur, n_tokens, 1u, l, remote_active, io_bytes * 2u);
+				prof->add_stage_ns(phase, PerfStage::Handoff, h_dur);
+				prof->record_handoff(h_dur, io_bytes * 2u);
+				prof->record_expert_split_layer(loc_dur, remote_dur, true);
+			}
 		} else {
 			lrc = eng_.primary_->run_layer_split_moe_local(l, n_tokens);
 			for (uint32_t sid : stat_slots)
 				slots_[sid]->stats.expert_split_skip_layers++;
+			if (prof)
+				prof->record_expert_split_layer(0u, 0u, false);
 			if (lrc != 0)
 				return lrc;
 		}
-		lrc = eng_.primary_->run_layer_split_moe_finish(
-			l, n_tokens, eng_.shared_, eng_.expert_out_offset_,
-			remote_active > 0u, eng_.opts_.wire_f32);
+		{
+			PerfScope fsc(prof, PerfLane::CpuScheduler, "sched", "expert_split_finish",
+				      phase, PerfStage::None, n_tokens, 1u, l, remote_active);
+			lrc = eng_.primary_->run_layer_split_moe_finish(
+				l, n_tokens, eng_.shared_, eng_.expert_out_offset_,
+				remote_active > 0u, eng_.opts_.wire_f32);
+		}
 		if (lrc != 0)
 			return lrc;
 	}
@@ -3156,6 +3217,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			return rc;
 		}
 
+		PerfProfiler *prof = eng_.profiler_.get();
+		const uint64_t pf_t0 = prof ? prof->now_ns() : 0u;
 		switch (eng_.opts_.mode) {
 		case ExecMode::SingleCpu:
 		case ExecMode::SingleMetal:
@@ -3163,12 +3226,21 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			ScopedBackendScope p_scope(eng_.primary_.get(), pf_scope_plan, pf_scope_cap_ptr);
 			if (eng_.cfg_.has_ple() && !pf_skip_ple)
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
-			if (rc == 0)
+			if (rc == 0) {
+				PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "embed",
+					     PerfPhase::Prefill, PerfStage::Embed, n, 1u);
 				rc = eng_.primary_->embed_tokens(prompt_ids.data() + p, n);
-			if (rc == 0)
+			}
+			if (rc == 0) {
+				PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "layers",
+					     PerfPhase::Prefill, PerfStage::Layers, n, 1u, 0u, eng_.cfg_.n_layers);
 				rc = eng_.primary_->run_layer_range_slot(0u, eng_.cfg_.n_layers, slot.id, p, n);
-			if (rc == 0 && is_last_chunk)
+			}
+			if (rc == 0 && is_last_chunk) {
+				PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "lm_head",
+					     PerfPhase::Prefill, PerfStage::LmHead, n, 1u);
 				rc = eng_.primary_->final_norm_and_lm_head(n, true, batch_logits_.data());
+			}
 			if (rc == 0)
 				rc = eng_.primary_->sync();
 			break;
@@ -3185,20 +3257,33 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			}
 			if (eng_.cfg_.has_ple() && !pf_skip_ple)
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
-			if (rc == 0)
+			if (rc == 0) {
+				PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "embed",
+					     PerfPhase::Prefill, PerfStage::Embed, n, 1u);
 				rc = eng_.primary_->embed_tokens(prompt_ids.data() + p, n);
-			if (rc == 0)
+			}
+			if (rc == 0) {
+				PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "layers_primary",
+					     PerfPhase::Prefill, PerfStage::Layers, n, 1u, 0u, eng_.resolved_split_layer_);
 				rc = eng_.primary_->run_layer_range_slot(0u, eng_.resolved_split_layer_, slot.id, p, n);
+			}
 			if (rc == 0)
 				rc = run_layer_split_handoff(n, p, slot.stats.handoff_total_us,
 							     slot.stats.handoff_count, err);
 			if (rc == 0 && eng_.cfg_.has_ple() && !pf_skip_ple)
 				rc = eng_.secondary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
-			if (rc == 0)
+			if (rc == 0) {
+				PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "layers_secondary",
+					     PerfPhase::Prefill, PerfStage::Layers, n, 1u,
+					     eng_.resolved_split_layer_, eng_.cfg_.n_layers);
 				rc = eng_.secondary_->run_layer_range_slot(
 					eng_.resolved_split_layer_, eng_.cfg_.n_layers, slot.id, p, n);
-			if (rc == 0 && is_last_chunk)
+			}
+			if (rc == 0 && is_last_chunk) {
+				PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "lm_head",
+					     PerfPhase::Prefill, PerfStage::LmHead, n, 1u);
 				rc = eng_.secondary_->final_norm_and_lm_head(n, true, batch_logits_.data());
+			}
 			if (rc == 0)
 				rc = eng_.secondary_->sync();
 			break;
@@ -3208,12 +3293,21 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			ScopedBackendScope p_scope(eng_.primary_.get(), pf_scope_plan, pf_scope_cap_ptr);
 			if (eng_.cfg_.has_ple() && !pf_skip_ple)
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
-			if (rc == 0)
+			if (rc == 0) {
+				PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "embed",
+					     PerfPhase::Prefill, PerfStage::Embed, n, 1u);
 				rc = eng_.primary_->embed_tokens(prompt_ids.data() + p, n);
-			if (rc == 0)
+			}
+			if (rc == 0) {
+				PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "layers",
+					     PerfPhase::Prefill, PerfStage::Layers, n, 1u, 0u, eng_.cfg_.n_layers);
 				rc = run_expert_split_layers(nullptr, slot.id, p, n, {slot.id}, err);
-			if (rc == 0 && is_last_chunk)
+			}
+			if (rc == 0 && is_last_chunk) {
+				PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "lm_head",
+					     PerfPhase::Prefill, PerfStage::LmHead, n, 1u);
 				rc = eng_.primary_->final_norm_and_lm_head(n, true, batch_logits_.data());
+			}
 			if (rc == 0)
 				rc = eng_.primary_->sync();
 			break;
@@ -3256,6 +3350,12 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 		default:
 			set_err(err, "unsupported ExecMode in prefill");
 			return -EINVAL;
+		}
+		if (prof && rc == 0) {
+			const uint64_t pf_dur = prof->now_ns() - pf_t0;
+			prof->record_span(PerfLane::CpuScheduler, "sched", "prefill_chunk",
+					  pf_t0, pf_dur, n, 1u, p, kPerfFlagPrefill, 0u);
+			prof->record_step_duration(PerfPhase::Prefill, pf_dur);
 		}
 	}
 
@@ -3312,7 +3412,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 	const int32_t first_tok = sample_request_token(batch_logits_.data(), V, slot.item.req, slot.samp,
 						       slot.eff_opts, slot.rng,
 						       first_need_lp ? &first_lp : nullptr,
-						       first_wants_scope ? 11u : 0u);
+						       first_wants_scope ? 11u : 0u,
+						       eng_.profiler_.get(), PerfPhase::Prefill);
 	ScopeStepTelemetry pf_telemetry;
 	if (pf_scope_cap_ptr)
 		finalize_scope_telemetry(head_backend_for_step(/*is_prefill=*/true), pf_scope_plan,
@@ -3764,6 +3865,8 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 	};
 
 
+	PerfProfiler *prof = eng_.profiler_.get();
+	const uint64_t dec_t0 = prof ? prof->now_ns() : 0u;
 	switch (eng_.opts_.mode) {
 	case ExecMode::SingleCpu:
 	case ExecMode::SingleMetal:
@@ -3772,12 +3875,21 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		ScopedBackendScope p_scope(any_dec_scope ? eng_.primary_.get() : nullptr,
 					   dec_plans, dec_cap_ptrs, B);
 		rc = set_batched_ple(eng_.primary_.get());
-		if (rc == 0)
+		if (rc == 0) {
+			PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "embed",
+				     PerfPhase::Decode, PerfStage::Embed, B, B);
 			rc = eng_.primary_->embed_tokens(toks, B);
-		if (rc == 0)
+		}
+		if (rc == 0) {
+			PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "layers",
+				     PerfPhase::Decode, PerfStage::Layers, B, B, 0u, eng_.cfg_.n_layers);
 			rc = eng_.primary_->run_layer_range_batched(0u, eng_.cfg_.n_layers, items, B);
-		if (rc == 0)
+		}
+		if (rc == 0) {
+			PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "lm_head",
+				     PerfPhase::Decode, PerfStage::LmHead, B, B);
 			rc = eng_.primary_->final_norm_and_lm_head(B, false, batch_logits_.data());
+		}
 		if (rc == 0)
 			rc = eng_.primary_->sync();
 		break;
@@ -3795,10 +3907,16 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 			break;
 		}
 		rc = set_batched_ple(eng_.primary_.get());
-		if (rc == 0)
+		if (rc == 0) {
+			PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "embed",
+				     PerfPhase::Decode, PerfStage::Embed, B, B);
 			rc = eng_.primary_->embed_tokens(toks, B);
-		if (rc == 0)
+		}
+		if (rc == 0) {
+			PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "layers_primary",
+				     PerfPhase::Decode, PerfStage::Layers, B, B, 0u, eng_.resolved_split_layer_);
 			rc = eng_.primary_->run_layer_range_batched(0u, eng_.resolved_split_layer_, items, B);
+		}
 		if (rc == 0) {
 			double h_us = 0.0;
 			uint64_t h_cnt = 0u;
@@ -3812,11 +3930,18 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		}
 		if (rc == 0)
 			rc = set_batched_ple(eng_.secondary_.get());
-		if (rc == 0)
+		if (rc == 0) {
+			PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "layers_secondary",
+				     PerfPhase::Decode, PerfStage::Layers, B, B,
+				     eng_.resolved_split_layer_, eng_.cfg_.n_layers);
 			rc = eng_.secondary_->run_layer_range_batched(
 				eng_.resolved_split_layer_, eng_.cfg_.n_layers, items, B);
-		if (rc == 0)
+		}
+		if (rc == 0) {
+			PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "lm_head",
+				     PerfPhase::Decode, PerfStage::LmHead, B, B);
 			rc = eng_.secondary_->final_norm_and_lm_head(B, false, batch_logits_.data());
+		}
 		if (rc == 0)
 			rc = eng_.secondary_->sync();
 		break;
@@ -3826,12 +3951,21 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		ScopedBackendScope p_scope(any_dec_scope ? eng_.primary_.get() : nullptr,
 					   dec_plans, dec_cap_ptrs, B);
 		rc = set_batched_ple(eng_.primary_.get());
-		if (rc == 0)
+		if (rc == 0) {
+			PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "embed",
+				     PerfPhase::Decode, PerfStage::Embed, B, B);
 			rc = eng_.primary_->embed_tokens(toks, B);
-		if (rc == 0)
+		}
+		if (rc == 0) {
+			PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "layers",
+				     PerfPhase::Decode, PerfStage::Layers, B, B, 0u, eng_.cfg_.n_layers);
 			rc = run_expert_split_layers(items, 0u, 0u, B, dec_slots, err);
-		if (rc == 0)
+		}
+		if (rc == 0) {
+			PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "lm_head",
+				     PerfPhase::Decode, PerfStage::LmHead, B, B);
 			rc = eng_.primary_->final_norm_and_lm_head(B, false, batch_logits_.data());
+		}
 		if (rc == 0)
 			rc = eng_.primary_->sync();
 		break;
@@ -3841,12 +3975,21 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		ScopedBackendScope s_scope(any_dec_scope ? eng_.secondary_.get() : nullptr,
 					   dec_plans, dec_cap_ptrs, B);
 		rc = set_batched_ple(eng_.secondary_.get());
-		if (rc == 0)
+		if (rc == 0) {
+			PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "embed",
+				     PerfPhase::Decode, PerfStage::Embed, B, B);
 			rc = eng_.secondary_->embed_tokens(toks, B);
-		if (rc == 0)
+		}
+		if (rc == 0) {
+			PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "layers",
+				     PerfPhase::Decode, PerfStage::Layers, B, B, 0u, eng_.cfg_.n_layers);
 			rc = eng_.secondary_->run_layer_range_batched(0u, eng_.cfg_.n_layers, items, B);
-		if (rc == 0)
+		}
+		if (rc == 0) {
+			PerfScope sc(prof, PerfLane::CpuScheduler, "sched", "lm_head",
+				     PerfPhase::Decode, PerfStage::LmHead, B, B);
 			rc = eng_.secondary_->final_norm_and_lm_head(B, false, batch_logits_.data());
+		}
 		if (rc == 0)
 			rc = eng_.secondary_->sync();
 		break;
@@ -3885,7 +4028,8 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		const bool need_lp     = wants_lp || wants_scope;
 		const int32_t next_tok = sample_request_token(row, V, slot.item.req, slot.samp, slot.eff_opts, slot.rng,
 							      need_lp ? &next_lp : nullptr,
-							      wants_scope ? 11u : 0u);
+							      wants_scope ? 11u : 0u,
+							      prof, PerfPhase::Decode);
 		ScopeStepTelemetry dec_telemetry;
 		if (any_dec_capture && dec_cap_ptrs[i]) {
 			finalize_scope_telemetry(head_backend_for_step(/*is_prefill=*/false), dec_plans[i],
@@ -3904,6 +4048,12 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		}
 	}
 
+	if (prof) {
+		const uint64_t dec_dur = prof->now_ns() - dec_t0;
+		prof->record_span(PerfLane::CpuScheduler, "sched", "decode_step",
+				  dec_t0, dec_dur, B, B, items[0].pos, 0u, 0u);
+		prof->record_step_duration(PerfPhase::Decode, dec_dur);
+	}
 	return 0;
 }
 

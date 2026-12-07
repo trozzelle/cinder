@@ -200,6 +200,10 @@ int main(int argc, char **argv)
 	}
 
 	cli::finalize_engine_options(sopts.engine, cli_state);
+	if (!sopts.engine.metal_capture_path.empty() || cli_state.metal_capture_step_set) {
+		std::fprintf(stderr, "Error: --metal-capture and --metal-capture-step are CLI-only (cinder-infer)\n");
+		return 2;
+	}
 
 	if (sopts.engine.model_path.empty()) {
 		std::fprintf(stderr, "Error: --model is required\n");

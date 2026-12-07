@@ -6,6 +6,9 @@
  * SingleCpu end-to-end profiling parity.
  */
 #include "json.h"
+#include "cli_options.h"
+#include "gguf.h"
+#include "scheduler.h"
 #include "perf_profiler.h"
 
 #include <cassert>
@@ -162,6 +165,209 @@ void test_null_scope_and_reset()
 	assert(j.find("hip")->find("graph_replays")->as_int() == 0);
 }
 
+static void write_u32_le(std::vector<uint8_t> &b, uint32_t v)
+{
+	for (int i = 0; i < 4; i++)
+		b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+}
+
+static void write_u64_le(std::vector<uint8_t> &b, uint64_t v)
+{
+	for (int i = 0; i < 8; i++)
+		b.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+}
+
+static void write_f32_le(std::vector<uint8_t> &b, float v)
+{
+	uint32_t bits = 0u;
+	std::memcpy(&bits, &v, sizeof(bits));
+	write_u32_le(b, bits);
+}
+
+static void write_gguf_str(std::vector<uint8_t> &b, const std::string &s)
+{
+	write_u64_le(b, s.size());
+	b.insert(b.end(), s.begin(), s.end());
+}
+
+static void build_tiny_gguf(const std::string &path)
+{
+	const uint32_t d = 16u, nh = 2u, nkvh = 2u, hd = 8u, dff = 32u, V = 16u;
+	std::vector<uint8_t> buf;
+	buf.insert(buf.end(), {'G', 'G', 'U', 'F'});
+	write_u32_le(buf, 3u);
+
+	struct TDef {
+		std::string name;
+		std::vector<uint64_t> dims;
+		std::vector<float> data;
+	};
+	auto make_mat = [&](const std::string &name, uint64_t d0, uint64_t d1, float scale) {
+		TDef t{name, {d0, d1}, std::vector<float>(static_cast<size_t>(d0 * d1), 0.0f)};
+		for (size_t i = 0; i < t.data.size(); i++)
+			t.data[i] = scale * static_cast<float>((static_cast<int>(i % 7) - 3)) * 0.1f;
+		return t;
+	};
+	auto make_vec = [&](const std::string &name, uint64_t n, float val) {
+		return TDef{name, {n}, std::vector<float>(static_cast<size_t>(n), val)};
+	};
+
+	std::vector<TDef> tensors = {
+		make_mat("token_embd.weight", d, V, 1.0f),
+		make_vec("blk.0.attn_norm.weight", d, 1.0f),
+		make_mat("blk.0.attn_q.weight", d, nh * hd, 0.5f),
+		make_mat("blk.0.attn_k.weight", d, nkvh * hd, 0.5f),
+		make_mat("blk.0.attn_v.weight", d, nkvh * hd, 0.5f),
+		make_mat("blk.0.attn_output.weight", nh * hd, d, 0.5f),
+		make_vec("blk.0.ffn_norm.weight", d, 1.0f),
+		make_mat("blk.0.ffn_gate.weight", d, dff, 0.5f),
+		make_mat("blk.0.ffn_up.weight", d, dff, 0.5f),
+		make_mat("blk.0.ffn_down.weight", dff, d, 0.5f),
+		make_vec("output_norm.weight", d, 1.0f),
+		make_mat("output.weight", d, V, 0.5f),
+	};
+
+	auto add_kv_str = [&](const std::string &k, const std::string &v) {
+		write_gguf_str(buf, k);
+		write_u32_le(buf, 8u); /* GGUF_TYPE_STRING */
+		write_gguf_str(buf, v);
+	};
+	auto add_kv_u32 = [&](const std::string &k, uint32_t v) {
+		write_gguf_str(buf, k);
+		write_u32_le(buf, 4u); /* GGUF_TYPE_UINT32 */
+		write_u32_le(buf, v);
+	};
+	auto add_kv_f32 = [&](const std::string &k, float v) {
+		write_gguf_str(buf, k);
+		write_u32_le(buf, 6u); /* GGUF_TYPE_FLOAT32 */
+		write_f32_le(buf, v);
+	};
+
+	const uint64_t n_kv = 13u;
+	write_u64_le(buf, tensors.size());
+	write_u64_le(buf, n_kv);
+
+	add_kv_str("general.architecture", "llama");
+	add_kv_u32("llama.block_count", 1u);
+	add_kv_u32("llama.embedding_length", d);
+	add_kv_u32("llama.attention.head_count", nh);
+	add_kv_u32("llama.attention.head_count_kv", nkvh);
+	add_kv_u32("llama.feed_forward_length", dff);
+	add_kv_u32("llama.context_length", 64u);
+	add_kv_f32("llama.attention.layer_norm_rms_epsilon", 1e-5f);
+	add_kv_f32("llama.rope.freq_base", 10000.0f);
+	add_kv_str("tokenizer.ggml.model", "gpt2");
+	add_kv_u32("tokenizer.ggml.bos_token_id", 1u);
+	add_kv_u32("tokenizer.ggml.eos_token_id", 2u);
+	/* tokenizer.ggml.tokens array of V strings */
+	write_gguf_str(buf, "tokenizer.ggml.tokens");
+	write_u32_le(buf, 9u); /* GGUF_TYPE_ARRAY */
+	write_u32_le(buf, 8u); /* GGUF_TYPE_STRING */
+	write_u64_le(buf, V);
+	for (uint32_t i = 0; i < V; i++)
+		write_gguf_str(buf, "t" + std::to_string(i));
+
+	uint64_t offset = 0u;
+	for (const auto &t : tensors) {
+		write_gguf_str(buf, t.name);
+		write_u32_le(buf, static_cast<uint32_t>(t.dims.size()));
+		for (uint64_t dm : t.dims)
+			write_u64_le(buf, dm);
+		write_u32_le(buf, 0u); /* F32 */
+		write_u64_le(buf, offset);
+		const uint64_t nbytes = t.data.size() * sizeof(float);
+		offset += (nbytes + 31u) & ~31ull;
+	}
+
+	while ((buf.size() & 31u) != 0u)
+		buf.push_back(0u);
+
+	for (const auto &t : tensors) {
+		for (float f : t.data)
+			write_f32_le(buf, f);
+		while ((buf.size() & 31u) != 0u)
+			buf.push_back(0u);
+	}
+
+	std::ofstream ofs(path, std::ios::binary);
+	ofs.write(reinterpret_cast<const char *>(buf.data()), static_cast<std::streamsize>(buf.size()));
+	assert(ofs.good());
+}
+
+void test_cli_flag_parsing()
+{
+	EngineOptions opts;
+	cli::EngineCliState st;
+	const char *args[] = {
+		"prog", "--profile-ops", "--profile-json", "/tmp/p.json",
+		"--trace", "/tmp/t.json", "--metal-capture", "/tmp/x.gputrace",
+		"--metal-capture-step", "prefill"
+	};
+	int argc = static_cast<int>(sizeof(args) / sizeof(args[0]));
+	char **argv = const_cast<char **>(args);
+	for (int i = 1; i < argc; i++) {
+		int r = cli::try_parse_engine_flag(argc, argv, i, opts, st);
+		assert(r == 1);
+	}
+	assert(opts.profile);
+	assert(opts.profile_ops);
+	assert(opts.profile_json_path == "/tmp/p.json");
+	assert(opts.trace_json_path == "/tmp/t.json");
+	assert(opts.metal_capture_path == "/tmp/x.gputrace");
+	assert(opts.metal_capture_step == -1);
+	assert(st.metal_capture_step_set);
+
+	const char *bad[] = {"prog", "--metal-capture-step", "notanumber"};
+	int i = 1;
+	assert(cli::try_parse_engine_flag(3, const_cast<char **>(bad), i, opts, st) == -1);
+}
+
+void test_single_cpu_engine_profiling_and_parity()
+{
+	const std::string gguf_path = "/tmp/test_cinder_perf_model_" + std::to_string(::getpid()) + ".gguf";
+	build_tiny_gguf(gguf_path);
+
+	auto run_once = [&](bool enable_prof, RunStats &out_stats, JsonValue &out_json) {
+		EngineOptions opts;
+		opts.mode               = ExecMode::SingleCpu;
+		opts.model_path         = gguf_path;
+		opts.context_len        = 64u;
+		opts.max_tokens         = 5u;
+		opts.temperature        = 0.0f;
+		opts.prefix_cache_slots = 0u;
+		opts.profile            = enable_prof;
+
+		DualGpuEngine eng;
+		std::string err;
+		assert(eng.init(opts, &err) == 0);
+		assert((eng.perf_profiler() != nullptr) == enable_prof);
+		GenerateRequest req;
+		req.prompt_ids = {1, 3, 4, 5};
+		req.max_tokens = 5u;
+		assert(eng.generate(req, out_stats, nullptr, &err) == 0);
+		if (enable_prof)
+			out_json = eng.perf_profiler()->to_json();
+		eng.shutdown();
+	};
+
+	RunStats st_off{}, st_on{};
+	JsonValue j_off, j_on;
+	run_once(false, st_off, j_off);
+	run_once(true, st_on, j_on);
+
+	assert(!st_off.generated_ids.empty());
+	assert(st_off.generated_ids == st_on.generated_ids);
+	assert(j_on.find("schema_version")->as_int() == 1);
+	assert(j_on.find("run")->find("mode")->as_string() == "single-cpu");
+	assert(j_on.find("run")->find("format")->as_string() == "gguf:F32");
+	assert(j_on.find("stages_prefill")->find("layers_ms")->as_double() >= 0.0);
+	assert(j_on.find("stages_decode")->find("layers_ms")->as_double() > 0.0);
+	assert(j_on.find("stages_decode")->find("lm_head_ms")->as_double() > 0.0);
+	assert(j_on.find("stages_decode")->find("sample_ms")->as_double() >= 0.0);
+	assert(j_on.find("trace")->find("events_recorded")->as_int() > 0);
+
+	::unlink(gguf_path.c_str());
+}
 } /* anonymous namespace */
 
 int main()
@@ -170,6 +376,8 @@ int main()
 	test_percentiles_and_multithreaded_recording();
 	test_json_and_perfetto_export();
 	test_null_scope_and_reset();
+	test_cli_flag_parsing();
+	test_single_cpu_engine_profiling_and_parity();
 	std::printf("[PASS] test_engine_perf_profiler\n");
 	return 0;
 }

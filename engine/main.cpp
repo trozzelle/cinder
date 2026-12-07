@@ -13,6 +13,7 @@
 #include "scope_store.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -81,6 +82,13 @@ void print_usage(const char *prog)
 		"  --matmul-path <path>        Matmul path: auto | scalar | wmma | mpp (default: auto)\n"
 		"  --no-hip-graph              Disable HIP Graph decode capture on the HIP GPU (or CINDER_NO_HIP_GRAPH=1)\n"
 		"  --hsaco <path>              Path to r9700_ops.hsaco (or CINDER_HSACO)\n"
+		"  --profile                   Print end-of-run stage and backend timing breakdown\n"
+		"  --profile-ops               Enable inside-layer 6-bucket op breakdown (implies --profile)\n"
+		"  --profile-json <path>       Write schema_version 1 JSON profile summary\n"
+		"  --trace <path.json>         Export Chrome/Perfetto Trace Event JSON timeline\n"
+		"  --metal-capture <path>      Capture a single step to .gputrace (requires MTL_CAPTURE_ENABLED=1)\n"
+		"  --metal-capture-step <S>    Target capture step: 'prefill' or 0-indexed decode step (default: 0)\n"
+		"  --bench-batch <B>           Submit B identical prompt copies via continuous batching (default: 1)\n"
 		"  --help / -h                 Show this help message\n",
 		prog ? prog : "cinder-infer");
 }
@@ -119,6 +127,7 @@ int main(int argc, char **argv)
 	std::string scope_dir;
 	std::string scope_model;
 	bool        disable_lookup = false;
+	uint32_t    bench_batch    = 1u;
 
 	auto require_arg = [&](int &i, const char *flag) -> const char * {
 		if (i + 1 >= argc) {
@@ -192,6 +201,14 @@ int main(int argc, char **argv)
 			scope_model = v;
 		} else if (arg == "--disable-lookup") {
 			disable_lookup = true;
+		} else if (arg == "--bench-batch") {
+			const char *v = require_arg(i, "--bench-batch");
+			if (!v || !cli::parse_u32(v, bench_batch) || bench_batch == 0u ||
+			    bench_batch > kMaxBatchSlots) {
+				std::fprintf(stderr, "Error: invalid --bench-batch (expected 1..%u)\n",
+					     kMaxBatchSlots);
+				return 2;
+			}
 		} else {
 			std::fprintf(stderr, "Error: unknown argument '%s'\n", arg.c_str());
 			print_usage(argv[0]);
@@ -200,6 +217,8 @@ int main(int argc, char **argv)
 	}
 
 	cli::finalize_engine_options(opts, cli_state);
+	if (bench_batch > 1u)
+		opts.max_batch_size = bench_batch;
 
 	if (opts.model_path.empty()) {
 		std::fprintf(stderr, "Error: --model <path> is required\n");
@@ -277,22 +296,85 @@ int main(int argc, char **argv)
 
 	RunStats stats;
 	bool printed_any = false;
-	rc = engine.generate(
-		req, stats,
-		[&](int32_t token_id, const std::string &piece) {
-			(void)token_id;
-			if (!piece.empty()) {
-				std::fwrite(piece.data(), 1u, piece.size(), stdout);
-				std::fflush(stdout);
-				printed_any = true;
+	if (bench_batch <= 1u) {
+		rc = engine.generate(
+			req, stats,
+			[&](int32_t token_id, const std::string &piece) {
+				(void)token_id;
+				if (!piece.empty()) {
+					std::fwrite(piece.data(), 1u, piece.size(), stdout);
+					std::fflush(stdout);
+					printed_any = true;
+				}
+			},
+			&err);
+		if (printed_any)
+			std::fputc('\n', stdout);
+		std::fflush(stdout);
+	} else {
+		const auto t_wall0 = std::chrono::steady_clock::now();
+		uint32_t completed = 0u;
+		int first_err_rc = 0;
+		std::string first_err;
+		double sum_prefill_ms = 0.0;
+		double max_prefill_ms = 0.0;
+		double max_decode_ms  = 0.0;
+		uint32_t total_prompt = 0u;
+		uint32_t total_gen    = 0u;
+		for (uint32_t b = 0u; b < bench_batch; b++) {
+			BatchSubmitItem item{};
+			item.req = req;
+			item.on_done = [&](int slot_rc, const RunStats &st, const std::string &slot_err) {
+				completed++;
+				if (slot_rc != 0 && first_err_rc == 0) {
+					first_err_rc = slot_rc;
+					first_err    = slot_err;
+				}
+				sum_prefill_ms += st.prefill_ms;
+				max_prefill_ms  = std::max(max_prefill_ms, st.prefill_ms);
+				max_decode_ms   = std::max(max_decode_ms, st.decode_ms);
+				total_prompt   += st.prompt_tokens;
+				total_gen      += st.generated_tokens;
+				stats.handoff_total_us           += st.handoff_total_us;
+				stats.handoff_count              += st.handoff_count;
+				stats.expert_split_active_layers += st.expert_split_active_layers;
+				stats.expert_split_skip_layers   += st.expert_split_skip_layers;
+				stats.shared_zero_copy           |= st.shared_zero_copy;
+			};
+			rc = engine.submit_batch_request(std::move(item));
+			if (rc != 0) {
+				err = "submit_batch_request failed";
+				break;
 			}
-		},
-		&err);
-
-	if (printed_any)
-		std::fputc('\n', stdout);
-	std::fflush(stdout);
-
+		}
+		if (rc == 0) {
+			std::string step_err;
+			while (completed < bench_batch) {
+				bool more = engine.step_batch(&step_err, /*has_external_waiters=*/false);
+				if (!more && completed < bench_batch) {
+					rc  = -EIO;
+					err = !step_err.empty() ? step_err : "batch did not complete";
+					break;
+				}
+			}
+		}
+		const double wall_ms = std::chrono::duration<double, std::milli>(
+					       std::chrono::steady_clock::now() - t_wall0)
+					       .count();
+		if (rc == 0 && first_err_rc != 0) {
+			rc  = first_err_rc;
+			err = first_err;
+		}
+		stats.prompt_tokens    = total_prompt;
+		stats.generated_tokens = total_gen;
+		stats.prefill_ms       = (sum_prefill_ms > 0.0) ? sum_prefill_ms : wall_ms;
+		stats.decode_ms        = (max_decode_ms > 0.0) ? max_decode_ms : wall_ms;
+		if (rc == 0 && engine.perf_profiler_mut()) {
+			engine.perf_profiler_mut()->set_throughput(
+				stats.prefill_ms, stats.decode_ms, max_prefill_ms,
+				stats.prompt_tokens, stats.generated_tokens);
+		}
+	}
 	if (rc != 0) {
 		std::fprintf(stderr, "Error during generation (%d): %s\n", rc, err.c_str());
 		engine.shutdown();
@@ -341,6 +423,30 @@ int main(int argc, char **argv)
 		std::fprintf(stderr, "\n");
 	}
 
+	int export_rc = 0;
+	if (const PerfProfiler *prof = engine.perf_profiler()) {
+		if (opts.profile) {
+			const std::string summary = prof->format_terminal_summary();
+			std::fwrite(summary.data(), 1u, summary.size(), stderr);
+		}
+		if (!opts.profile_json_path.empty()) {
+			std::string perr;
+			if (prof->write_profile_json(opts.profile_json_path, &perr) != 0) {
+				std::fprintf(stderr, "Error writing --profile-json: %s\n", perr.c_str());
+				export_rc = 1;
+			}
+		}
+		if (!opts.trace_json_path.empty()) {
+			std::string terr;
+			if (prof->write_trace_json(opts.trace_json_path, &terr) != 0) {
+				std::fprintf(stderr, "Error writing --trace: %s\n", terr.c_str());
+				export_rc = 1;
+			}
+		}
+	}
+
 	engine.shutdown();
-	return 0;
+	return export_rc;
+
+	/* unreachable: returned above */
 }
