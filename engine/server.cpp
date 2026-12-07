@@ -245,6 +245,60 @@ void evaluate_cors_policy(const std::unordered_map<std::string, std::string> &he
 	origin_rejected_out = true;
 }
 
+bool is_valid_api_key(std::string_view key)
+{
+	if (key.empty())
+		return true;
+	for (unsigned char c : key) {
+		/* Require printable non-whitespace ASCII so header values stay unambiguous. */
+		if (c <= 0x20u || c >= 0x7Fu)
+			return false;
+	}
+	return true;
+}
+
+bool constant_time_equals(std::string_view a, std::string_view b)
+{
+	const size_t max_len = std::max(a.size(), b.size());
+	volatile uint8_t diff = (a.size() == b.size()) ? 0u : 1u;
+	for (size_t i = 0u; i < max_len; i++) {
+		const uint8_t ca = (i < a.size()) ? static_cast<uint8_t>(a[i]) : 0u;
+		const uint8_t cb = (i < b.size()) ? static_cast<uint8_t>(b[i]) : 0u;
+		diff = static_cast<uint8_t>(diff | static_cast<uint8_t>(ca ^ cb));
+	}
+	return diff == 0u;
+}
+
+bool verify_request_api_key(const std::unordered_map<std::string, std::string> &headers,
+			    std::string_view expected_key)
+{
+	if (expected_key.empty())
+		return true;
+
+	bool saw_credential = false;
+	if (auto ait = headers.find("authorization"); ait != headers.end()) {
+		saw_credential = true;
+		std::string_view v(ait->second);
+		size_t sp = v.find_first_of(" \t");
+		if (sp == std::string_view::npos)
+			return false;
+		if (lower_ascii(v.substr(0u, sp)) != "bearer")
+			return false;
+		size_t tok_start = v.find_first_not_of(" \t", sp);
+		if (tok_start == std::string_view::npos)
+			return false;
+		std::string_view token = v.substr(tok_start);
+		if (!constant_time_equals(token, expected_key))
+			return false;
+	}
+	if (auto xit = headers.find("x-api-key"); xit != headers.end()) {
+		saw_credential = true;
+		if (!constant_time_equals(xit->second, expected_key))
+			return false;
+	}
+	return saw_credential;
+}
+
 const char *http_status_text(int code)
 {
 	switch (code) {
@@ -272,6 +326,8 @@ void send_http_response(int fd,
 	ss << "HTTP/1.1 " << code << " " << http_status_text(code) << "\r\n"
 	   << "Content-Type: " << content_type << "\r\n"
 	   << "Content-Length: " << body.size() << "\r\n";
+	if (code == 401)
+		ss << "WWW-Authenticate: Bearer\r\n";
 	if (!g_cors_reply_policy.allow_origin.empty()) {
 		ss << "Access-Control-Allow-Origin: " << g_cors_reply_policy.allow_origin << "\r\n";
 		if (g_cors_reply_policy.vary)
@@ -644,7 +700,8 @@ int read_http_request(int fd, HttpRequest &out)
 				return 400;
 			std::string k = lower_ascii(raw_name);
 			std::string v = trim_ws(line.substr(colon + 1u));
-			if ((k == "host" || k == "origin" || k == "sec-fetch-site") &&
+			if ((k == "host" || k == "origin" || k == "sec-fetch-site" ||
+			     k == "authorization" || k == "x-api-key") &&
 			    out.headers.find(k) != out.headers.end())
 				return 400;
 			out.headers[k] = v;
@@ -1410,6 +1467,10 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 	}
 	if (int crc = parse_cors_origin_config(opts_.cors_origin, cors_wildcard_, cors_allowed_origins_, err); crc != 0)
 		return crc;
+	if (!is_valid_api_key(opts_.api_key)) {
+		set_err(err, "invalid --api-key (must contain printable non-whitespace ASCII characters)");
+		return -EINVAL;
+	}
 	model_alias_ = opts_.model_alias.empty()
 		       ? engine::derive_default_model_alias(opts_.engine.model_path)
 		       : opts_.model_alias;
@@ -1475,6 +1536,12 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 			bound_port_ = ntohs(reinterpret_cast<struct sockaddr_in *>(&ss)->sin_port);
 		else if (ss.ss_family == AF_INET6)
 			bound_port_ = ntohs(reinterpret_cast<struct sockaddr_in6 *>(&ss)->sin6_port);
+	}
+	if (!bound_loopback_ && opts_.api_key.empty()) {
+		std::fprintf(stderr,
+			     "[cinder-serve] WARNING: listening on non-loopback address '%s' without "
+			     "--api-key / $CINDER_API_KEY; inference endpoints are unauthenticated\n",
+			     opts_.host.c_str());
 	}
 
 	stop_requested_.store(false, std::memory_order_release);
@@ -2313,6 +2380,13 @@ void CinderServer::handle_connection(int fd)
 		int code = 200;
 		std::string body = format_health_json(code);
 		send_http_response(fd, code, "application/json", body);
+		return;
+	}
+	if (!opts_.api_key.empty() && !verify_request_api_key(req.headers, opts_.api_key)) {
+		if (req.path == "/v1/messages")
+			send_anthropic_error(fd, 401, "invalid or missing API key");
+		else
+			send_json_error(fd, 401, "invalid or missing API key", "authentication_error");
 		return;
 	}
 	if (req.path == "/v1/models") {

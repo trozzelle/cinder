@@ -8138,6 +8138,93 @@ int main(int argc, char **argv)
 		wsrv.stop();
 		std::printf("[PASS] serve_cors_origin_and_scope_isolation\n");
 	}();
+	/* Optional API key authentication (--api-key / $CINDER_API_KEY) */
+	[&]() {
+		ServerOptions bad_key_opts = constrained_server_opts(q35_dir, "auth-bad");
+		bad_key_opts.api_key       = "bad key\r\n";
+		CinderServer bad_srv;
+		std::string  berr;
+		CHECK(bad_srv.start(bad_key_opts, &berr) == -EINVAL, "invalid --api-key rejected");
+
+		ServerOptions auth_opts = constrained_server_opts(q35_dir, "auth-ok");
+		auth_opts.api_key       = "cinder-secret-key-01";
+		CinderServer srv;
+		std::string  err;
+		CHECK(srv.start(auth_opts, &err) == 0 && srv.wait_ready(15000u, &err) == 0, err);
+		const uint16_t port = srv.bound_port();
+
+		/* Health, CORS preflight, and loopback-only Scope routes remain accessible without API key. */
+		const std::string health = http_request(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(health.rfind("HTTP/1.1 200 ", 0u) == 0u, "/health stays public with --api-key: " + health);
+		const std::string v1_health = http_request(port, "GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(v1_health.rfind("HTTP/1.1 200 ", 0u) == 0u, "/v1/health stays public with --api-key: " + v1_health);
+		const std::string opt_pre = http_request(port,
+			"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\n\r\n");
+		CHECK(opt_pre.rfind("HTTP/1.1 204 ", 0u) == 0u, "OPTIONS preflight stays public: " + opt_pre);
+		const std::string scope_ok = http_request(port,
+			"GET /scope/api/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(scope_ok.rfind("HTTP/1.1 200 ", 0u) == 0u, "loopback /scope/* stays accessible: " + scope_ok);
+
+		/* Missing or wrong credentials -> 401 + WWW-Authenticate: Bearer. */
+		const std::string no_auth = http_request(port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(no_auth.rfind("HTTP/1.1 401 ", 0u) == 0u &&
+			      no_auth.find("WWW-Authenticate: Bearer\r\n") != std::string::npos &&
+			      no_auth.find("\"authentication_error\"") != std::string::npos,
+		      "missing key on /v1/models returns 401: " + no_auth);
+		const std::string no_auth_metrics = http_request(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(no_auth_metrics.rfind("HTTP/1.1 401 ", 0u) == 0u, "/metrics requires key: " + no_auth_metrics);
+		const std::string no_auth_status = http_request(port, "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(no_auth_status.rfind("HTTP/1.1 401 ", 0u) == 0u, "/v1/status requires key: " + no_auth_status);
+		const std::string wrong_bearer = http_request(port,
+			"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong-key\r\n\r\n");
+		CHECK(wrong_bearer.rfind("HTTP/1.1 401 ", 0u) == 0u, "wrong Bearer key returns 401: " + wrong_bearer);
+		const std::string wrong_scheme = http_request(port,
+			"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic cinder-secret-key-01\r\n\r\n");
+		CHECK(wrong_scheme.rfind("HTTP/1.1 401 ", 0u) == 0u, "non-Bearer scheme returns 401: " + wrong_scheme);
+		const std::string mixed_bad = http_request(port,
+			"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer cinder-secret-key-01\r\n"
+			"X-Api-Key: wrong-key\r\n\r\n");
+		CHECK(mixed_bad.rfind("HTTP/1.1 401 ", 0u) == 0u, "mismatched Authorization+X-Api-Key returns 401: " + mixed_bad);
+
+		/* Anthropic /v1/messages returns Anthropic authentication_error envelope on 401. */
+		const std::string msg_body = R"({"model":"auth-ok","max_tokens":1,"messages":[{"role":"user","content":"hi"}]})";
+		const std::string no_auth_anth = http_request(port,
+			"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+			std::to_string(msg_body.size()) + "\r\n\r\n" + msg_body);
+		CHECK(no_auth_anth.rfind("HTTP/1.1 401 ", 0u) == 0u &&
+			      no_auth_anth.find("WWW-Authenticate: Bearer\r\n") != std::string::npos &&
+			      no_auth_anth.find("\"type\":\"error\"") != std::string::npos &&
+			      no_auth_anth.find("\"authentication_error\"") != std::string::npos,
+		      "/v1/messages 401 uses Anthropic envelope: " + no_auth_anth);
+
+		/* Duplicate Authorization / X-Api-Key headers rejected with 400. */
+		const std::string dup_auth = http_request(port,
+			"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer a\r\n"
+			"Authorization: Bearer cinder-secret-key-01\r\n\r\n");
+		CHECK(dup_auth.rfind("HTTP/1.1 400 ", 0u) == 0u, "duplicate Authorization rejected: " + dup_auth);
+		const std::string dup_xkey = http_request(port,
+			"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: a\r\n"
+			"X-Api-Key: cinder-secret-key-01\r\n\r\n");
+		CHECK(dup_xkey.rfind("HTTP/1.1 400 ", 0u) == 0u, "duplicate X-Api-Key rejected: " + dup_xkey);
+
+		/* Valid Bearer (case-insensitive scheme) and X-Api-Key succeed. */
+		const std::string ok_bearer = http_request(port,
+			"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: bearer cinder-secret-key-01\r\n\r\n");
+		CHECK(ok_bearer.rfind("HTTP/1.1 200 ", 0u) == 0u, "valid Bearer key succeeds: " + ok_bearer);
+		const std::string ok_xkey = http_request(port,
+			"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: cinder-secret-key-01\r\n\r\n");
+		CHECK(ok_xkey.rfind("HTTP/1.1 200 ", 0u) == 0u, "valid X-Api-Key succeeds: " + ok_xkey);
+
+		const std::string chat_body = R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1})";
+		const std::string ok_chat = http_request(port,
+			"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer cinder-secret-key-01\r\n"
+			"Content-Type: application/json\r\nContent-Length: " +
+			std::to_string(chat_body.size()) + "\r\n\r\n" + chat_body);
+		CHECK(ok_chat.rfind("HTTP/1.1 200 ", 0u) == 0u, "authorized POST /v1/chat/completions succeeds: " + ok_chat);
+
+		srv.stop();
+		std::printf("[PASS] serve_api_key_auth\n");
+	}();
 	if (!cpu_only) {
 		test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/false);
 		test_serve_single_slot_kv_pool_cap_and_cleanup(q35_dir, /*cpu_only=*/false);

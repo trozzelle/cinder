@@ -54,6 +54,7 @@ struct ServerOptions {
 	bool            default_enable_thinking = true;
 	std::string     scope_dir;
 	std::string     cors_origin; /* empty = loopback browser origins only; "*" or comma-separated http(s) origins */
+	std::string     api_key;     /* optional shared secret for Authorization: Bearer / X-Api-Key */
 };
 
 class CinderServer {
