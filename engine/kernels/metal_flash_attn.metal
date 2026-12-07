@@ -26,10 +26,11 @@
  *   3. Each simdgroup runs the exact FP32 online softmax for its own 8 rows (causal mask only on
  *      the diagonal blocks), writes half(P) to sh_P and the running max / sum / rescale factor to
  *      sh_m / sh_l / sh_alpha. No threadgroup-wide barrier is needed for this step.
- *   4. Rows whose running max grew are rescaled in the O accumulators. simdgroup_matrix element
- *      ownership is not part of the documented MSL contract, so O is rescaled portably: every
- *      8x8 tile is stored to the simdgroup-private sh_o_fix tile, scaled per row by plain
- *      threadgroup loads/stores, and loaded back. Skipped when no row of the simdgroup grew.
+ *   4. Rows whose running max grew are rescaled in the O accumulators. Each simdgroup builds the
+ *      8x8 FP32 diagonal matrix diag(alpha) once in its private sh_o_fix tile, loads it into a
+ *      simdgroup_float8x8, and left-multiplies each o[t] in registers via
+ *      simdgroup_multiply(o[t], diag_a, o[t]) (zero inner-loop threadgroup spills or barriers).
+ *      Skipped when no row of the simdgroup grew.
  *   5. All threads stage V[16 x D] into sh_KV (aliasing K), then every simdgroup accumulates
  *      O[8 x D] += P[8 x 16] @ V[16 x D].
  * Epilogue: O / l, times sigmoid(gate) when has_output_gate != 0, stored as FP32.
@@ -101,18 +102,53 @@ inline void flash_attn_stage_kv(threadgroup half     *sh_KV,
 				uint                  kv_type,
 				uint                  tid)
 {
+	constexpr uint D4  = D / 4u;
+	constexpr uint LD4 = (D + FA_PAD) / 4u;
+	threadgroup half4 *sh_KV4 = (threadgroup half4 *)sh_KV;
+	if (kv_type == KV_TYPE_F16) {
+		#pragma unroll
+		for (uint i = 0u; i < (FA_BC * D4) / FA_THREADS; i++) {
+			const uint idx4 = tid + i * FA_THREADS;
+			const uint j    = idx4 / D4;
+			const uint d4   = idx4 % D4;
+			half4 hv = half4(0.0f);
+			if (kv_start + j <= q_max) {
+				device const uchar *row =
+					pool + kv_pool_row_offset(phys, kvh, j, n_kv_heads, row_bytes);
+				hv = *((device const half4 *)row + d4);
+			}
+			sh_KV4[j * LD4 + d4] = hv;
+		}
+		return;
+	}
+	if (kv_type == KV_TYPE_Q8_0) {
+		#pragma unroll
+		for (uint i = 0u; i < (FA_BC * D4) / FA_THREADS; i++) {
+			const uint idx4 = tid + i * FA_THREADS;
+			const uint j    = idx4 / D4;
+			const uint d4   = idx4 % D4;
+			half4 hv = half4(0.0f);
+			if (kv_start + j <= q_max) {
+				device const uchar *row =
+					pool + kv_pool_row_offset(phys, kvh, j, n_kv_heads, row_bytes);
+				hv = half4(kv_load4(KV_TYPE_Q8_0, row, d4 * 4u));
+			}
+			sh_KV4[j * LD4 + d4] = hv;
+		}
+		return;
+	}
 	#pragma unroll
-	for (uint i = 0u; i < (FA_BC * D) / FA_THREADS; i++) {
-		const uint idx = tid + i * FA_THREADS;
-		const uint j   = idx / D;
-		const uint d   = idx % D;
-		float v = 0.0f;
+	for (uint i = 0u; i < (FA_BC * D4) / FA_THREADS; i++) {
+		const uint idx4 = tid + i * FA_THREADS;
+		const uint j    = idx4 / D4;
+		const uint d4   = idx4 % D4;
+		half4 hv = half4(0.0f);
 		if (kv_start + j <= q_max) {
 			device const uchar *row =
 				pool + kv_pool_row_offset(phys, kvh, j, n_kv_heads, row_bytes);
-			v = kv_load_elem(kv_type, row, d);
+			hv = half4(kv_load4(KV_TYPE_Q4_0, row, d4 * 4u));
 		}
-		sh_KV[j * (D + FA_PAD) + d] = half(v);
+		sh_KV4[j * LD4 + d4] = hv;
 	}
 }
 
@@ -184,88 +220,91 @@ inline void gqa_attention_paged_flash_impl(device const float         *q,
 	const uint r  = sg * 8u + rr;
 	const uint qd = lane & 3u;
 
+	const bool sg_has_rows = (q0 + sg * 8u) < p.n_items;
+	const uint sg_q_end    = p.pos_base + q0 + sg * 8u + 7u;
 	for (uint blk_idx = 0u; blk_idx < n_blk; blk_idx++) {
-		const uint phys     = bt[blk_idx];
-		const uint kv_start = blk_idx << 4;
+		const uint phys      = bt[blk_idx];
+		const uint kv_start  = blk_idx << 4;
+		const bool sg_active = sg_has_rows && (kv_start <= sg_q_end);
 
 		/* 1. K tile -> sh_KV (the barrier also publishes sh_Q / sh_m / sh_l on the first pass). */
 		flash_attn_stage_kv<D>(sh_KV, k_pool, phys, kvh, kv_start, q_max,
 				       p.n_kv_heads, p.k_row_bytes, p.kv_type_k, tid);
 		threadgroup_barrier(mem_flags::mem_threadgroup);
 
-		/* 2. S[8 x 16] = Q[8 x D] @ K^T[D x 16], FP32 accumulation. */
-		simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-		simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-		#pragma unroll
-		for (uint d0 = 0u; d0 < D; d0 += 8u) {
-			simdgroup_half8x8 qa;
-			simdgroup_half8x8 kb0;
-			simdgroup_half8x8 kb1;
-			simdgroup_load(qa, sh_Q + (sg * 8u) * FA_LD + d0, FA_LD);
-			simdgroup_load(kb0, sh_KV + d0, FA_LD, ulong2(0, 0), true);
-			simdgroup_load(kb1, sh_KV + 8u * FA_LD + d0, FA_LD, ulong2(0, 0), true);
-			simdgroup_multiply_accumulate(s0, qa, kb0, s0);
-			simdgroup_multiply_accumulate(s1, qa, kb1, s1);
-		}
-		simdgroup_store(s0, sh_S + (sg * 8u) * FA_BC, FA_BC);
-		simdgroup_store(s1, sh_S + (sg * 8u) * FA_BC + 8u, FA_BC);
-		simdgroup_barrier(mem_flags::mem_threadgroup);
-
-		/* 3. Exact FP32 online softmax over this simdgroup's 8 rows. */
-		float4 sv = tg.sh_S[r * 4u + qd] * p.scale;
-		/* Only blocks reaching past the tile's first query position need the causal mask. */
-		if (kv_start + (FA_BC - 1u) > p.pos_base + q0) {
-			const uint q_pos = p.pos_base + q0 + r;
-			const uint kv_c  = kv_start + 4u * qd;
-			sv.x = (kv_c + 0u > q_pos) ? -INFINITY : sv.x;
-			sv.y = (kv_c + 1u > q_pos) ? -INFINITY : sv.y;
-			sv.z = (kv_c + 2u > q_pos) ? -INFINITY : sv.z;
-			sv.w = (kv_c + 3u > q_pos) ? -INFINITY : sv.w;
-		}
-
-		float mx = max(max(sv.x, sv.y), max(sv.z, sv.w));
-		mx = max(mx, simd_shuffle_xor(mx, ushort(1)));
-		mx = max(mx, simd_shuffle_xor(mx, ushort(2)));
-
-		const float m_old = tg.sh_m[r];
-		const float l_old = tg.sh_l[r];
-		const float m_new = max(m_old, mx);
-		/* l_old == 0: no unmasked entry seen yet, O is still zero (nothing to rescale). */
-		const bool  seen  = l_old > 0.0f;
-		const bool  grew  = seen && (m_new > m_old);
-		const float alpha = seen ? (grew ? exp(m_old - m_new) : 1.0f) : 0.0f;
-
-		float4 pv;
-		pv.x = (sv.x > -1e30f) ? exp(sv.x - m_new) : 0.0f;
-		pv.y = (sv.y > -1e30f) ? exp(sv.y - m_new) : 0.0f;
-		pv.z = (sv.z > -1e30f) ? exp(sv.z - m_new) : 0.0f;
-		pv.w = (sv.w > -1e30f) ? exp(sv.w - m_new) : 0.0f;
-		float ps = (pv.x + pv.y) + (pv.z + pv.w);
-		ps += simd_shuffle_xor(ps, ushort(1));
-		ps += simd_shuffle_xor(ps, ushort(2));
-
-		tg.sh_P[r * 4u + qd] = half4(pv);
-		if (qd == 0u) {
-			tg.sh_m[r]     = m_new;
-			tg.sh_l[r]     = l_old * alpha + ps;
-			tg.sh_alpha[r] = alpha;
-		}
-		simdgroup_barrier(mem_flags::mem_threadgroup);
-
-		/* 4. Rescale O by alpha, only when a row of this simdgroup raised its running max. */
-		if (simd_any(grew)) {
-			/* lane owns tile elements lane and lane + 32: rows lane >> 3 and (lane >> 3) + 4. */
-			const float a_lo = tg.sh_alpha[sg * 8u + (lane >> 3)];
-			const float a_hi = tg.sh_alpha[sg * 8u + (lane >> 3) + 4u];
+		if (sg_active) {
+			/* 2. S[8 x 16] = Q[8 x D] @ K^T[D x 16], FP32 accumulation. */
+			simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+			simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 			#pragma unroll
-			for (uint t = 0u; t < NT; t++) {
-				simdgroup_store(o[t], o_fix, 8u);
+			for (uint d0 = 0u; d0 < D; d0 += 8u) {
+				simdgroup_half8x8 qa;
+				simdgroup_half8x8 kb0;
+				simdgroup_half8x8 kb1;
+				simdgroup_load(qa, sh_Q + (sg * 8u) * FA_LD + d0, FA_LD);
+				simdgroup_load(kb0, sh_KV + d0, FA_LD, ulong2(0, 0), true);
+				simdgroup_load(kb1, sh_KV + 8u * FA_LD + d0, FA_LD, ulong2(0, 0), true);
+				simdgroup_multiply_accumulate(s0, qa, kb0, s0);
+				simdgroup_multiply_accumulate(s1, qa, kb1, s1);
+			}
+			simdgroup_store(s0, sh_S + (sg * 8u) * FA_BC, FA_BC);
+			simdgroup_store(s1, sh_S + (sg * 8u) * FA_BC + 8u, FA_BC);
+			simdgroup_barrier(mem_flags::mem_threadgroup);
+
+			/* 3. Exact FP32 online softmax over this simdgroup's 8 rows. */
+			float4 sv = tg.sh_S[r * 4u + qd] * p.scale;
+			/* Only blocks reaching past the tile's first query position need the causal mask. */
+			if (kv_start + (FA_BC - 1u) > p.pos_base + q0) {
+				const uint q_pos = p.pos_base + q0 + r;
+				const uint kv_c  = kv_start + 4u * qd;
+				sv.x = (kv_c + 0u > q_pos) ? -INFINITY : sv.x;
+				sv.y = (kv_c + 1u > q_pos) ? -INFINITY : sv.y;
+				sv.z = (kv_c + 2u > q_pos) ? -INFINITY : sv.z;
+				sv.w = (kv_c + 3u > q_pos) ? -INFINITY : sv.w;
+			}
+
+			float mx = max(max(sv.x, sv.y), max(sv.z, sv.w));
+			mx = max(mx, simd_shuffle_xor(mx, ushort(1)));
+			mx = max(mx, simd_shuffle_xor(mx, ushort(2)));
+
+			const float m_old = tg.sh_m[r];
+			const float l_old = tg.sh_l[r];
+			const float m_new = max(m_old, mx);
+			/* l_old == 0: no unmasked entry seen yet, O is still zero (nothing to rescale). */
+			const bool  seen  = l_old > 0.0f;
+			const bool  grew  = seen && (m_new > m_old);
+			const float alpha = seen ? (grew ? exp(m_old - m_new) : 1.0f) : 0.0f;
+
+			float4 pv;
+			pv.x = (sv.x > -1e30f) ? exp(sv.x - m_new) : 0.0f;
+			pv.y = (sv.y > -1e30f) ? exp(sv.y - m_new) : 0.0f;
+			pv.z = (sv.z > -1e30f) ? exp(sv.z - m_new) : 0.0f;
+			pv.w = (sv.w > -1e30f) ? exp(sv.w - m_new) : 0.0f;
+			float ps = (pv.x + pv.y) + (pv.z + pv.w);
+			ps += simd_shuffle_xor(ps, ushort(1));
+			ps += simd_shuffle_xor(ps, ushort(2));
+
+			tg.sh_P[r * 4u + qd] = half4(pv);
+			if (qd == 0u) {
+				tg.sh_m[r]     = m_new;
+				tg.sh_l[r]     = l_old * alpha + ps;
+				tg.sh_alpha[r] = alpha;
+			}
+			simdgroup_barrier(mem_flags::mem_threadgroup);
+
+			/* 4. Rescale O in registers via one 8x8 diagonal matrix multiply (0 barriers in NT loop). */
+			if (simd_any(grew)) {
+				const uint r0 = lane >> 3;
+				const uint r1 = r0 + 4u;
+				const uint c  = lane & 7u;
+				o_fix[lane]       = (r0 == c) ? tg.sh_alpha[sg * 8u + r0] : 0.0f;
+				o_fix[lane + 32u] = (r1 == c) ? tg.sh_alpha[sg * 8u + r1] : 0.0f;
 				simdgroup_barrier(mem_flags::mem_threadgroup);
-				o_fix[lane]       *= a_lo;
-				o_fix[lane + 32u] *= a_hi;
-				simdgroup_barrier(mem_flags::mem_threadgroup);
-				simdgroup_load(o[t], o_fix, 8u);
-				simdgroup_barrier(mem_flags::mem_threadgroup);
+				simdgroup_float8x8 diag_a;
+				simdgroup_load(diag_a, o_fix, 8u);
+				#pragma unroll
+				for (uint t = 0u; t < NT; t++)
+					simdgroup_multiply(o[t], diag_a, o[t]);
 			}
 		}
 
@@ -275,19 +314,21 @@ inline void gqa_attention_paged_flash_impl(device const float         *q,
 				       p.n_kv_heads, p.v_row_bytes, p.kv_type_v, tid);
 		threadgroup_barrier(mem_flags::mem_threadgroup);
 
-		/* O[8 x D] += P[8 x 16] @ V[16 x D]: two 8-deep steps per 8x8 output tile. */
-		simdgroup_half8x8 pa0;
-		simdgroup_half8x8 pa1;
-		simdgroup_load(pa0, sh_P + (sg * 8u) * FA_BC, FA_BC);
-		simdgroup_load(pa1, sh_P + (sg * 8u) * FA_BC + 8u, FA_BC);
-		#pragma unroll
-		for (uint t = 0u; t < NT; t++) {
-			simdgroup_half8x8 vb0;
-			simdgroup_half8x8 vb1;
-			simdgroup_load(vb0, sh_KV + t * 8u, FA_LD);
-			simdgroup_load(vb1, sh_KV + 8u * FA_LD + t * 8u, FA_LD);
-			simdgroup_multiply_accumulate(o[t], pa0, vb0, o[t]);
-			simdgroup_multiply_accumulate(o[t], pa1, vb1, o[t]);
+		if (sg_active) {
+			/* O[8 x D] += P[8 x 16] @ V[16 x D]: two 8-deep steps per 8x8 output tile. */
+			simdgroup_half8x8 pa0;
+			simdgroup_half8x8 pa1;
+			simdgroup_load(pa0, sh_P + (sg * 8u) * FA_BC, FA_BC);
+			simdgroup_load(pa1, sh_P + (sg * 8u) * FA_BC + 8u, FA_BC);
+			#pragma unroll
+			for (uint t = 0u; t < NT; t++) {
+				simdgroup_half8x8 vb0;
+				simdgroup_half8x8 vb1;
+				simdgroup_load(vb0, sh_KV + t * 8u, FA_LD);
+				simdgroup_load(vb1, sh_KV + 8u * FA_LD + t * 8u, FA_LD);
+				simdgroup_multiply_accumulate(o[t], pa0, vb0, o[t]);
+				simdgroup_multiply_accumulate(o[t], pa1, vb1, o[t]);
+			}
 		}
 		/* Everyone is done reading V (and sh_P) before the next pass restages K. */
 		threadgroup_barrier(mem_flags::mem_threadgroup);
