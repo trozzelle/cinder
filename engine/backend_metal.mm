@@ -6577,6 +6577,28 @@ private:
 		return 0;
 	}
 
+	struct PagedGqaGeom {
+		bool     grouped;
+		uint32_t gqa_ratio;
+		uint32_t g_tile;
+		uint32_t grid_x;
+	};
+
+	PagedGqaGeom paged_gqa_geom() const
+	{
+		const uint32_t nh   = cfg_.n_heads;
+		const uint32_t nkvh = cfg_.n_kv_heads;
+		const uint32_t hd   = cfg_.head_dim;
+		const uint32_t gqa_ratio = (nkvh > 0u) ? (nh / nkvh) : 1u;
+		const bool use_gqa_grouped =
+			(gqa_ratio > 1u && hd <= 256u && (hd & 3u) == 0u && nkvh > 0u && (nh % nkvh) == 0u);
+		const uint32_t g_tile = (hd <= 128u) ? 4u : 2u;
+		const uint32_t grid_x = use_gqa_grouped
+					? (nkvh * ((gqa_ratio + g_tile - 1u) / g_tile))
+					: nh;
+		return PagedGqaGeom{use_gqa_grouped, gqa_ratio, g_tile, grid_x};
+	}
+
 	uint32_t choose_split_k(uint32_t max_seq, uint32_t grid_x, uint32_t n_items) const
 	{
 		if (max_seq < kSplitKMinSeq || grid_x == 0u || n_items == 0u)
@@ -6650,14 +6672,12 @@ private:
 		} else {
 			max_seq = spec.pos + n_items;
 		}
-		const uint32_t gqa_ratio = (nkvh > 0u) ? (nh / nkvh) : 1u;
-		const bool use_gqa_grouped =
-			(gqa_ratio > 1u && hd <= 256u && (hd & 3u) == 0u && nkvh > 0u && (nh % nkvh) == 0u);
-		const uint32_t g_tile    = (hd <= 128u) ? 4u : 2u;
-		const uint32_t grid_x    = use_gqa_grouped
-					   ? (nkvh * ((gqa_ratio + g_tile - 1u) / g_tile))
-					   : nh;
-		const uint32_t n_splits  = choose_split_k(max_seq, grid_x, n_items);
+		const PagedGqaGeom gqa      = paged_gqa_geom();
+		const uint32_t gqa_ratio    = gqa.gqa_ratio;
+		const bool     use_gqa_grouped = gqa.grouped;
+		const uint32_t g_tile       = gqa.g_tile;
+		const uint32_t grid_x       = gqa.grid_x;
+		const uint32_t n_splits     = choose_split_k(max_seq, grid_x, n_items);
 
 		AttnPagedParams ap{};
 		ap.n_items             = n_items;
@@ -8755,9 +8775,9 @@ private:
 			splitk_o_bytes    = static_cast<size_t>(sk_o);
 			splitk_ml_bytes   = static_cast<size_t>(sk_ml);
 		} else if (plan.has_paged_kv) {
-			const uint32_t nh_safe = std::max<uint32_t>(1u, cfg_.n_heads);
+			const uint32_t gx_safe = std::max<uint32_t>(1u, paged_gqa_geom().grid_x);
 			splitk_cap_items = std::max(
-				plan.max_slots, (kMetalTargetWg + nh_safe - 1u) / nh_safe);
+				plan.max_slots, (kMetalTargetWg + gx_safe - 1u) / gx_safe);
 			uint64_t sk_base = 0u, sk_o = 0u, sk_ml = 0u;
 			if (__builtin_mul_overflow(static_cast<uint64_t>(splitk_cap_items),
 						   static_cast<uint64_t>(cfg_.n_heads), &sk_base) ||

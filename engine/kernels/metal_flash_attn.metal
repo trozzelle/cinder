@@ -26,10 +26,11 @@
  *   3. Each simdgroup runs the exact FP32 online softmax for its own 8 rows (causal mask only on
  *      the diagonal blocks), writes half(P) to sh_P and the running max / sum / rescale factor to
  *      sh_m / sh_l / sh_alpha. No threadgroup-wide barrier is needed for this step.
- *   4. Rows whose running max grew are rescaled in the O accumulators. simdgroup_matrix element
- *      ownership is not part of the documented MSL contract, so O is rescaled portably: every
- *      8x8 tile is stored to the simdgroup-private sh_o_fix tile, scaled per row by plain
- *      threadgroup loads/stores, and loaded back. Skipped when no row of the simdgroup grew.
+ *   4. Rows whose running max grew are rescaled in the O accumulators. Each simdgroup builds the
+ *      8x8 FP32 diagonal matrix diag(alpha) once in its private sh_o_fix tile, loads it into a
+ *      simdgroup_float8x8, and left-multiplies each o[t] in registers via
+ *      simdgroup_multiply(o[t], diag_a, o[t]) (zero inner-loop threadgroup spills or barriers).
+ *      Skipped when no row of the simdgroup grew.
  *   5. All threads stage V[16 x D] into sh_KV (aliasing K), then every simdgroup accumulates
  *      O[8 x D] += P[8 x 16] @ V[16 x D].
  * Epilogue: O / l, times sigmoid(gate) when has_output_gate != 0, stored as FP32.

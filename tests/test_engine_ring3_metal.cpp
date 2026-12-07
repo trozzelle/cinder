@@ -502,19 +502,48 @@ void test_paged_gqa_decode_case(uint32_t hd,
 		CHECK(d < tol && argmax_vec(cl) == argmax_vec(ml),
 		      tag + " " + ctx_label + " B=1 diff=" + std::to_string(d));
 	};
-
+	const int prev_fails = g_fails;
 	run_prefill_chunk(0u, 0u, 31u, 1u);
+	if (g_fails != prev_fails) return;
 	check_b1_decode(31u, 11, "ctx=32");
+	if (g_fails != prev_fails) return;
 	run_prefill_chunk(0u, 32u, 95u, 40u);
+	if (g_fails != prev_fails) return;
 	check_b1_decode(127u, 19, "ctx=128");
-	run_prefill_chunk(0u, 128u, 471u, 90u);
+	if (g_fails != prev_fails) return;
+
+	/* Short multi-token continuation (n_items=10 < FlashAttn threshold 16) at pos=128 (>= kSplitKMinSeq).
+	 * For nh=32, nkv=4 (grid_x=8), n_items=10 exceeds ceil(256/nh)=8 so Split-K engages only when
+	 * splitk_cap_items is sized from GQA-grouped grid_x. */
+	{
+		const uint32_t short_len = 10u;
+		auto toks = make_tokens(short_len, sh.vocab, 77u);
+		std::vector<float> cl(short_len * sh.vocab), ml(short_len * sh.vocab);
+		CHECK(cpu->embed_tokens(toks.data(), short_len) == 0 && mtl->embed_tokens(toks.data(), short_len) == 0,
+		      tag + ": embed short multi-token");
+		CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 128u, short_len) == 0,
+		      tag + ": cpu short multi-token layers");
+		CHECK(mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 128u, short_len) == 0,
+		      tag + ": mtl short multi-token layers");
+		CHECK(cpu->final_norm_and_lm_head(short_len, false, cl.data()) == 0 &&
+		      mtl->final_norm_and_lm_head(short_len, false, ml.data()) == 0,
+		      tag + ": short multi-token logits");
+		const float d_short = max_abs_diff(cl, ml);
+		CHECK(d_short < tol, tag + " short_multi(len=10,pos=128) diff=" + std::to_string(d_short));
+	}
+
+	run_prefill_chunk(0u, 138u, 461u, 90u);
+	if (g_fails != prev_fails) return;
 	check_b1_decode(599u, 27, "ctx=600");
+	if (g_fails != prev_fails) return;
 
 	/* Slots 1..3: heterogeneous lengths (31, 127, 255) for B=4 batched decode with slot 0 at 600 */
 	run_prefill_chunk(1u, 0u, 31u, 13u);
+	if (g_fails != prev_fails) return;
 	run_prefill_chunk(2u, 0u, 127u, 23u);
+	if (g_fails != prev_fails) return;
 	run_prefill_chunk(3u, 0u, 255u, 33u);
-
+	if (g_fails != prev_fails) return;
 	const int32_t b4_toks[4] = {15, 21, 29, 37};
 	const BatchItem b4_items[4] = {
 		{0u, 600u},
@@ -556,9 +585,11 @@ void test_all_paged_gqa_decode()
 	test_paged_gqa_decode_case(256u, 3u, 1u, KvCacheType::Q8_0, KvCacheType::Q8_0, 1010u); /* r=3 hd=256 */
 	test_paged_gqa_decode_case(256u, 4u, 1u, KvCacheType::Q4_0, KvCacheType::Q4_0, 1011u); /* r=4 hd=256 */
 
-	/* Edge cases: non-multiple-of-4 hd=10 (scalar q_reg/o_reg) and hd=320 (>256 fallback) */
+	/* Edge cases: non-multiple-of-4 hd=10 (scalar q_reg/o_reg), hd=320 (>256 fallback),
+	 * and high-head-count GQA (nh=32, nkv=4 -> grid_x=8 < nh) exercising grid_x-sized splitk_cap_items. */
 	test_paged_gqa_decode_case(10u,  4u, 1u, KvCacheType::F16,  KvCacheType::F16,  1012u);
 	test_paged_gqa_decode_case(320u, 4u, 1u, KvCacheType::F16,  KvCacheType::F16,  1013u);
+	test_paged_gqa_decode_case(128u, 32u, 4u, KvCacheType::F16, KvCacheType::F16,  1014u);
 }
 
 /*
@@ -624,10 +655,13 @@ void test_flash_attn_prefill_case(uint32_t hd, KvCacheType kv_k, KvCacheType kv_
 		      " h_diff=" + std::to_string(hd_diff) + " l_diff=" + std::to_string(l_diff));
 	};
 
+	const int prev_fails = g_fails;
 	check_prefill(0u, 0u, 64u, 5u);
+	if (g_fails != prev_fails) return;
 	check_prefill(0u, 64u, 53u, 17u); /* chunked pos_base > 0 + non-multiple-of-32 rows */
+	if (g_fails != prev_fails) return;
 	check_prefill(1u, 0u, 192u, 29u);
-
+	if (g_fails != prev_fails) return;
 	std::printf("[PASS] %s (len=64, 64+53, 192)\n", tag.c_str());
 }
 
@@ -902,11 +936,13 @@ void test_e2e_suite()
 		TempFile tf("e2e_dense");
 		CHECK(write_dense_model(tf.path, sh, 4001u), "e2e dense write");
 
+		const int prev_fails = g_fails;
 		EngineRun cpu_b1, mtl_b1;
 		run_engine_b1(tf.path, ExecMode::SingleCpu, false, 64u, n_gen,
 			      KvCacheType::Q8_0, KvCacheType::Q4_0, cpu_b1);
 		run_engine_b1(tf.path, ExecMode::SingleMetal, false, 64u, n_gen,
 			      KvCacheType::Q8_0, KvCacheType::Q4_0, mtl_b1);
+		if (g_fails != prev_fails) return;
 		CHECK(mtl_b1.seqs[0] == cpu_b1.seqs[0], "e2e dense B=1 token mismatch");
 
 		EngineRun cpu_b4, mtl_b4;
@@ -914,6 +950,7 @@ void test_e2e_suite()
 			      KvCacheType::Q8_0, KvCacheType::Q4_0, cpu_b4);
 		run_engine_b4(tf.path, ExecMode::SingleMetal, n_gen,
 			      KvCacheType::Q8_0, KvCacheType::Q4_0, mtl_b4);
+		if (g_fails != prev_fails) return;
 		for (uint32_t i = 0u; i < 4u; i++)
 			CHECK(mtl_b4.seqs[i] == cpu_b4.seqs[i], "e2e dense B=4 mismatch");
 
@@ -940,16 +977,18 @@ void test_e2e_suite()
 		TempFile tf("e2e_hybrid");
 		CHECK(write_hybrid_model(tf.path, sh, 4002u), "e2e hybrid write");
 
+		const int prev_fails = g_fails;
+		/* prompt_len=136 >= kSplitKMinSeq(128) exercises gated Split-K (has_output_gate=1) on decode */
 		EngineRun cpu_b1, mtl_b1, mtl_ops;
-		run_engine_b1(tf.path, ExecMode::SingleCpu, false, 48u, n_gen,
+		run_engine_b1(tf.path, ExecMode::SingleCpu, false, 136u, n_gen,
 			      KvCacheType::F16, KvCacheType::F16, cpu_b1);
-		run_engine_b1(tf.path, ExecMode::SingleMetal, false, 48u, n_gen,
+		run_engine_b1(tf.path, ExecMode::SingleMetal, false, 136u, n_gen,
 			      KvCacheType::F16, KvCacheType::F16, mtl_b1);
-		run_engine_b1(tf.path, ExecMode::SingleMetal, true, 48u, n_gen,
+		run_engine_b1(tf.path, ExecMode::SingleMetal, true, 136u, n_gen,
 			      KvCacheType::F16, KvCacheType::F16, mtl_ops);
+		if (g_fails != prev_fails) return;
 		CHECK(mtl_b1.seqs[0] == cpu_b1.seqs[0], "e2e hybrid B=1 token mismatch");
 		CHECK(mtl_ops.seqs[0] == cpu_b1.seqs[0], "e2e hybrid --profile-ops token mismatch");
-
 		const JsonValue *m = mtl_ops.prof_json.find("metal");
 		if (m != nullptr && m->find("op_timing_available")->as_bool()) {
 			const JsonValue *dec = mtl_ops.prof_json.find("op_buckets_decode");
@@ -962,14 +1001,37 @@ void test_e2e_suite()
 			      "hybrid op_buckets_decode.attn_out_proj_ms must be > 0");
 		}
 
+		/* Pure 1-layer LinearAttention (zero FullAttention layers) isolates DeltaNet perf_mark buckets */
+		{
+			HybridShape lin_sh = sh;
+			lin_sh.n_layers = 1u;
+			TempFile lin_tf("e2e_deltanet_ops");
+			CHECK(write_hybrid_model(lin_tf.path, lin_sh, 4004u), "e2e deltanet ops write");
+			EngineRun lin_ops;
+			run_engine_b1(lin_tf.path, ExecMode::SingleMetal, true, 32u, n_gen,
+				      KvCacheType::F16, KvCacheType::F16, lin_ops);
+			if (g_fails != prev_fails) return;
+			const JsonValue *lm = lin_ops.prof_json.find("metal");
+			if (lm != nullptr && lm->find("op_timing_available")->as_bool()) {
+				const JsonValue *dec = lin_ops.prof_json.find("op_buckets_decode");
+				CHECK(dec != nullptr, "deltanet-only op_buckets_decode missing");
+				CHECK(dec->find("attn_qkv_proj_ms")->as_double() > 0.0,
+				      "deltanet-only op_buckets_decode.attn_qkv_proj_ms must be > 0");
+				CHECK(dec->find("attn_core_ms")->as_double() > 0.0,
+				      "deltanet-only op_buckets_decode.attn_core_ms must be > 0");
+				CHECK(dec->find("attn_out_proj_ms")->as_double() > 0.0,
+				      "deltanet-only op_buckets_decode.attn_out_proj_ms must be > 0");
+			}
+		}
+
 		EngineRun cpu_b4, mtl_b4;
 		run_engine_b4(tf.path, ExecMode::SingleCpu, n_gen,
 			      KvCacheType::F16, KvCacheType::F16, cpu_b4);
 		run_engine_b4(tf.path, ExecMode::SingleMetal, n_gen,
 			      KvCacheType::F16, KvCacheType::F16, mtl_b4);
+		if (g_fails != prev_fails) return;
 		for (uint32_t i = 0u; i < 4u; i++)
 			CHECK(mtl_b4.seqs[i] == cpu_b4.seqs[i], "e2e hybrid B=4 mismatch");
-
 		std::printf("[PASS] e2e parity (hybrid qwen35 k128/v128): B=1 + B=4 + --profile-ops\n");
 	}
 
@@ -992,11 +1054,13 @@ void test_e2e_suite()
 		TempFile tf("e2e_moe");
 		CHECK(write_hybrid_model(tf.path, sh, 4003u), "e2e moe write");
 
+		const int prev_fails = g_fails;
 		EngineRun cpu_b1, mtl_b1;
 		run_engine_b1(tf.path, ExecMode::SingleCpu, false, 48u, n_gen,
 			      KvCacheType::Q8_0, KvCacheType::Q8_0, cpu_b1);
 		run_engine_b1(tf.path, ExecMode::SingleMetal, false, 48u, n_gen,
 			      KvCacheType::Q8_0, KvCacheType::Q8_0, mtl_b1);
+		if (g_fails != prev_fails) return;
 		CHECK(mtl_b1.seqs[0] == cpu_b1.seqs[0], "e2e moe B=1 token mismatch");
 
 		EngineRun cpu_b4, mtl_b4;
@@ -1004,9 +1068,9 @@ void test_e2e_suite()
 			      KvCacheType::Q8_0, KvCacheType::Q8_0, cpu_b4);
 		run_engine_b4(tf.path, ExecMode::SingleMetal, n_gen,
 			      KvCacheType::Q8_0, KvCacheType::Q8_0, mtl_b4);
+		if (g_fails != prev_fails) return;
 		for (uint32_t i = 0u; i < 4u; i++)
 			CHECK(mtl_b4.seqs[i] == cpu_b4.seqs[i], "e2e moe B=4 mismatch");
-
 		std::printf("[PASS] e2e parity (moe qwen35moe Q8_0): B=1 + B=4\n");
 	}
 }
