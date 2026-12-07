@@ -11,11 +11,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
+
+def safe_filename(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")
+    return cleaned or "case"
 
 
 def synthesize_prompt(target_tokens: int) -> str:
@@ -154,6 +161,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.dry_run:
         for item in planned:
+            fname = safe_filename(item["name"])
             cmd = build_command(
                 args.cinder_infer,
                 item["model"],
@@ -164,11 +172,10 @@ def main(argv: list[str] | None = None) -> int:
                 args.prefill_chunk,
                 args.kv_type,
                 args.profile_ops,
-                f"/tmp/{item['name']}.profile.json",
-                str(args.trace_dir / f"{item['name']}.trace.json") if args.trace_dir else None,
+                f"/tmp/{fname}.profile.json",
+                str(args.trace_dir / f"{fname}.trace.json") if args.trace_dir else None,
                 item["extra_args"],
             )
-            # Replace long prompt text in dry-run display for readability
             display = []
             skip_prompt = False
             for tok in cmd:
@@ -189,8 +196,9 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="cinder_model_bench_") as td:
         td_path = Path(td)
         for item in planned:
+            fname = safe_filename(item["name"])
             for w in range(max(0, args.warmup)):
-                wjson = td_path / f"{item['name']}_warmup_{w}.json"
+                wjson = td_path / f"{fname}_warmup_{w}.json"
                 cmd = build_command(
                     args.cinder_infer,
                     item["model"],
@@ -210,14 +218,10 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"[FAIL] {item['name']} warmup failed:\n{res.stderr}", file=sys.stderr)
                     return res.returncode
 
-            measured: list[dict[str, Any]] = []
+            measured: list[tuple[dict[str, Any], Path | None]] = []
             for r in range(max(1, args.runs)):
-                rjson = td_path / f"{item['name']}_run_{r}.json"
-                tpath = (
-                    str(args.trace_dir / f"{item['name']}.trace.json")
-                    if (args.trace_dir is not None and r == 0)
-                    else None
-                )
+                rjson = td_path / f"{fname}_run_{r}.json"
+                tpath = (td_path / f"{fname}_run_{r}.trace.json") if args.trace_dir is not None else None
                 cmd = build_command(
                     args.cinder_infer,
                     item["model"],
@@ -229,18 +233,20 @@ def main(argv: list[str] | None = None) -> int:
                     args.kv_type,
                     args.profile_ops,
                     str(rjson),
-                    tpath,
+                    str(tpath) if tpath is not None else None,
                     item["extra_args"],
                 )
                 res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
                 if res.returncode != 0:
                     print(f"[FAIL] {item['name']} run {r} failed:\n{res.stderr}", file=sys.stderr)
                     return res.returncode
-                measured.append(json.loads(rjson.read_text(encoding="utf-8")))
+                measured.append((json.loads(rjson.read_text(encoding="utf-8")), tpath))
 
-            measured.sort(key=lambda d: float((d.get("throughput") or {}).get("decode_tok_s", 0.0)))
-            best = measured[len(measured) // 2]
+            measured.sort(key=lambda pair: float((pair[0].get("throughput") or {}).get("decode_tok_s", 0.0)))
+            best, best_trace = measured[len(measured) // 2]
             best["name"] = item["name"]
+            if args.trace_dir is not None and best_trace is not None and best_trace.exists():
+                shutil.copyfile(best_trace, args.trace_dir / f"{fname}.trace.json")
             tp = best.get("throughput") or {}
             print(
                 f"[BENCH] {item['name']:<42} prefill={tp.get('prefill_tok_s', 0.0):8.1f} tok/s  "
@@ -249,7 +255,6 @@ def main(argv: list[str] | None = None) -> int:
                 f"p50={tp.get('decode_step_p50_ms', 0.0):6.2f} ms"
             )
             cases_out.append(best)
-
     suite = {"schema_version": 1, "suite": "cinder-models", "cases": cases_out}
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

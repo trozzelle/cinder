@@ -1699,8 +1699,14 @@ build/bench_engine_e2e: tests/bench_engine_e2e.cpp $(ENGINE_CORE_OBJS) $(METAL_D
 		-framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 
-.PHONY: bench-e2e
+.PHONY: bench-e2e test-perf-profiler
 bench-e2e: build/bench_engine_e2e
+	./build/bench_engine_e2e --self-test
+
+test-perf-profiler: $(ASAN_DIR)/test_engine_perf_profiler $(ASAN_DIR)/test_engine_perf_metal build/bench_engine_e2e
+	./$(ASAN_DIR)/test_engine_perf_profiler
+	./$(ASAN_DIR)/test_engine_perf_metal
+	python3 tests/test_diff_perf_report.py
 	./build/bench_engine_e2e --self-test
 .PHONY: FORCE
 $(CINDER_VERSION_STAMP): FORCE

@@ -565,16 +565,6 @@ bool build_moe_qwen35moe(const std::string &path,
 	return w.write(path);
 }
 
-struct BenchCase {
-	std::string name;
-	std::string arch;
-	std::string fmt;
-	ExecMode    mode;
-	uint32_t    prompt_len = 128u;
-	uint32_t    gen_tokens = 64u;
-	uint32_t    batch_size = 1u;
-};
-
 int run_one_iteration(DualGpuEngine &eng,
 		      const std::vector<int32_t> &prompt_ids,
 		      uint32_t gen_tokens,
@@ -595,12 +585,13 @@ int run_one_iteration(DualGpuEngine &eng,
 		if (rc != 0)
 			return rc;
 	} else {
-		const auto t0 = std::chrono::steady_clock::now();
+		double batch_pre_ms = 0.0;
+		double batch_dec_ms = 0.0;
 		uint32_t completed = 0u;
 		int first_rc = 0;
 		std::string first_err;
-		double sum_pre = 0.0, max_pre = 0.0, max_dec = 0.0;
-		uint32_t total_p = 0u, total_g = 0u;
+		double max_pre = 0.0;
+		uint32_t total_p = 0u, total_g = 0u, total_dec = 0u;
 		for (uint32_t b = 0u; b < batch_size; b++) {
 			BatchSubmitItem item{};
 			item.req = req;
@@ -610,11 +601,11 @@ int run_one_iteration(DualGpuEngine &eng,
 					first_rc  = slot_rc;
 					first_err = serr;
 				}
-				sum_pre += st.prefill_ms;
 				max_pre  = std::max(max_pre, st.prefill_ms);
-				max_dec  = std::max(max_dec, st.decode_ms);
 				total_p += st.prompt_tokens;
 				total_g += st.generated_tokens;
+				if (st.generated_tokens > 1u)
+					total_dec += (st.generated_tokens - 1u);
 			};
 			int src = eng.submit_batch_request(std::move(item));
 			if (src != 0) {
@@ -626,6 +617,9 @@ int run_one_iteration(DualGpuEngine &eng,
 		std::string step_err;
 		while (completed < batch_size) {
 			bool more = eng.step_batch(&step_err, false);
+			const BatchRuntimeStatus bs = eng.batch_status();
+			batch_pre_ms += bs.last_step_prefill_ms;
+			batch_dec_ms += bs.last_step_decode_ms;
 			if (!more && completed < batch_size) {
 				if (err)
 					*err = step_err.empty() ? "batch stalled" : step_err;
@@ -637,13 +631,9 @@ int run_one_iteration(DualGpuEngine &eng,
 				*err = first_err;
 			return first_rc;
 		}
-		const double wall_ms = std::chrono::duration<double, std::milli>(
-					       std::chrono::steady_clock::now() - t0)
-					       .count();
 		if (PerfProfiler *p = eng.perf_profiler_mut()) {
-			p->set_throughput(sum_pre > 0.0 ? sum_pre : wall_ms,
-					  max_dec > 0.0 ? max_dec : wall_ms,
-					  max_pre, total_p, total_g);
+			p->set_throughput(batch_pre_ms, batch_dec_ms, max_pre,
+					  total_p, total_g, static_cast<int32_t>(total_dec));
 		}
 	}
 
@@ -653,7 +643,6 @@ int run_one_iteration(DualGpuEngine &eng,
 	out_case_json = prof->to_json();
 	return 0;
 }
-
 int run_self_test()
 {
 	ScopedTempDir td;
@@ -745,13 +734,14 @@ void print_usage(const char *prog)
 		"  --backend metal|hip|both     Target backend family (default: metal)\n"
 		"  --mode <csv|all>             Modes filter (single-metal,single-hip,layer-split,expert-split,prefill-decode,speculative)\n"
 		"  --arch <csv|all>             Architectures: dense,hybrid,moe (default: dense,hybrid,moe)\n"
-		"  --format <csv|all>           Formats: gguf:q4_k,gguf:q8_0,gguf:f16 (default: gguf:q4_k)\n"
+		"  --format <csv|all>           Synthetic GGUF formats: gguf:q4_k,gguf:q8_0,gguf:f16 (default: gguf:q4_k)\n"
 		"  --context short|long|all     short (128->64), long (2048->64), or all (default: all)\n"
 		"  --batch 1|4|all              Batch sizes: 1, 4, or all (default: all)\n"
+		"  --gen-tokens <N>             Decode token budget per request (default: 64)\n"
 		"  --prefill-chunk <N>          Prefill chunk size (default: 128)\n"
 		"  --kv-type f16|q8_0|q4_0      KV cache format (default: f16)\n"
 		"  --profile-ops                Enable inside-layer 6-bucket op breakdown\n"
-		"  --trace-dir <dir>            Optional directory to save per-case Perfetto trace JSONs\n"
+		"  --trace-dir <dir>            Optional directory to save per-case median Perfetto trace JSONs\n"
 		"  --quick                      1 warmup + 1 measured run (default: 1 warmup + 3 runs)\n"
 		"  --out <path.json>            Write schema_version 1 suite JSON\n",
 		prog ? prog : "bench_engine_e2e");
@@ -770,6 +760,7 @@ int main(int argc, char **argv)
 	std::string out_path;
 	std::string trace_dir;
 	uint32_t prefill_chunk = 128u;
+	uint32_t gen_tokens    = 64u;
 	KvCacheType kv_type = KvCacheType::F16;
 	bool profile_ops = false;
 	bool quick       = false;
@@ -779,7 +770,7 @@ int main(int argc, char **argv)
 		auto req = [&](const char *f) -> const char * {
 			if (i + 1 >= argc) {
 				std::fprintf(stderr, "Error: %s requires a value\n", f);
-				std::exit(2);
+				return nullptr;
 			}
 			return argv[++i];
 		};
@@ -789,35 +780,59 @@ int main(int argc, char **argv)
 		} else if (a == "--self-test") {
 			return run_self_test();
 		} else if (a == "--backend") {
-			backend = req("--backend");
+			const char *v = req("--backend");
+			if (!v) return 2;
+			backend = v;
 		} else if (a == "--mode") {
-			mode_csv = req("--mode");
+			const char *v = req("--mode");
+			if (!v) return 2;
+			mode_csv = v;
 		} else if (a == "--arch") {
-			arch_csv = req("--arch");
+			const char *v = req("--arch");
+			if (!v) return 2;
+			arch_csv = v;
 		} else if (a == "--format") {
-			fmt_csv = req("--format");
+			const char *v = req("--format");
+			if (!v) return 2;
+			fmt_csv = v;
 		} else if (a == "--context") {
-			ctx_sel = req("--context");
+			const char *v = req("--context");
+			if (!v) return 2;
+			ctx_sel = v;
 		} else if (a == "--batch") {
-			bat_sel = req("--batch");
+			const char *v = req("--batch");
+			if (!v) return 2;
+			bat_sel = v;
+		} else if (a == "--gen-tokens") {
+			const char *v = req("--gen-tokens");
+			if (!v || !cli::parse_u32(v, gen_tokens) || gen_tokens == 0u) {
+				std::fprintf(stderr, "Error: invalid --gen-tokens\n");
+				return 2;
+			}
 		} else if (a == "--prefill-chunk") {
-			if (!cli::parse_u32(req("--prefill-chunk"), prefill_chunk) || prefill_chunk == 0u) {
+			const char *v = req("--prefill-chunk");
+			if (!v || !cli::parse_u32(v, prefill_chunk) || prefill_chunk == 0u) {
 				std::fprintf(stderr, "Error: invalid --prefill-chunk\n");
 				return 2;
 			}
 		} else if (a == "--kv-type") {
-			if (!cli::parse_kv_type(req("--kv-type"), kv_type)) {
+			const char *v = req("--kv-type");
+			if (!v || !cli::parse_kv_type(v, kv_type)) {
 				std::fprintf(stderr, "Error: invalid --kv-type\n");
 				return 2;
 			}
 		} else if (a == "--profile-ops") {
 			profile_ops = true;
 		} else if (a == "--trace-dir") {
-			trace_dir = req("--trace-dir");
+			const char *v = req("--trace-dir");
+			if (!v || v[0] == '\0') return 2;
+			trace_dir = v;
 		} else if (a == "--quick") {
 			quick = true;
 		} else if (a == "--out") {
-			out_path = req("--out");
+			const char *v = req("--out");
+			if (!v || v[0] == '\0') return 2;
+			out_path = v;
 		} else {
 			std::fprintf(stderr, "Error: unknown argument '%s'\n", a.c_str());
 			return 2;
@@ -840,26 +855,69 @@ int main(int argc, char **argv)
 	const auto mode_filter = split_csv(mode_csv);
 	const auto arch_filter = split_csv(arch_csv);
 	const auto fmt_filter  = split_csv(fmt_csv);
-
-	std::vector<std::pair<std::string, uint32_t>> contexts;
-	if (ctx_sel == "short" || ctx_sel == "all")
-		contexts.push_back({"short", 128u});
-	if (ctx_sel == "long" || ctx_sel == "all")
-		contexts.push_back({"long", 2048u});
-
-	std::vector<uint32_t> batches;
-	if (bat_sel == "1" || bat_sel == "all")
-		batches.push_back(1u);
-	if (bat_sel == "4" || bat_sel == "all")
-		batches.push_back(4u);
-
 	const std::vector<std::string> all_arches = {"dense", "hybrid", "moe"};
 	const std::vector<std::string> all_fmts   = {"gguf:q4_k", "gguf:q8_0", "gguf:f16"};
+	const std::vector<std::string> valid_modes = {
+		"single-metal", "single-hip", "layer-split",
+		"expert-split", "prefill-decode", "speculative"
+	};
+
+	auto validate_tokens = [](const char *flag, const std::vector<std::string> &toks,
+				  const std::vector<std::string> &allowed) -> bool {
+		if (toks.empty()) {
+			std::fprintf(stderr, "Error: %s cannot be empty\n", flag);
+			return false;
+		}
+		for (const auto &t : toks) {
+			if (t == "all")
+				continue;
+			if (std::find(allowed.begin(), allowed.end(), t) == allowed.end()) {
+				std::fprintf(stderr, "Error: invalid %s value '%s'\n", flag, t.c_str());
+				return false;
+			}
+		}
+		return true;
+	};
+	if (!validate_tokens("--mode", mode_filter, valid_modes) ||
+	    !validate_tokens("--arch", arch_filter, all_arches) ||
+	    !validate_tokens("--format", fmt_filter, all_fmts))
+		return 2;
+
+	std::vector<std::pair<std::string, uint32_t>> contexts;
+	if (ctx_sel == "short")
+		contexts.push_back({"short", 128u});
+	else if (ctx_sel == "long")
+		contexts.push_back({"long", 2048u});
+	else if (ctx_sel == "all") {
+		contexts.push_back({"short", 128u});
+		contexts.push_back({"long", 2048u});
+	} else {
+		std::fprintf(stderr, "Error: invalid --context '%s' (expected short|long|all)\n", ctx_sel.c_str());
+		return 2;
+	}
+
+	std::vector<uint32_t> batches;
+	if (bat_sel == "1")
+		batches.push_back(1u);
+	else if (bat_sel == "4")
+		batches.push_back(4u);
+	else if (bat_sel == "all") {
+		batches.push_back(1u);
+		batches.push_back(4u);
+	} else {
+		std::fprintf(stderr, "Error: invalid --batch '%s' (expected 1|4|all)\n", bat_sel.c_str());
+		return 2;
+	}
 
 	ScopedTempDir td;
 	if (!trace_dir.empty()) {
 		std::error_code ec;
 		std::filesystem::create_directories(trace_dir, ec);
+		if (ec) {
+			std::fprintf(stderr, "Error: failed creating --trace-dir '%s': %s\n",
+				     trace_dir.c_str(), ec.message().c_str());
+			return 1;
+		}
 	}
 
 	JsonValue suite = JsonValue::make_object();
@@ -868,9 +926,7 @@ int main(int argc, char **argv)
 	JsonValue cases_arr = JsonValue::make_array();
 
 	const uint32_t n_measured = quick ? 1u : 3u;
-	const uint32_t gen_tokens = quick ? 32u : 64u;
-	const uint32_t ctx_len    = 2560u;
-
+	const uint32_t ctx_len    = std::max<uint32_t>(2560u, 2048u + gen_tokens + 256u);
 	for (const auto &arch : all_arches) {
 		if (!csv_matches(arch_filter, arch))
 			continue;
@@ -975,6 +1031,7 @@ int main(int argc, char **argv)
 						/* N measured iterations; select median by decode_tok_s */
 						std::vector<JsonValue> runs;
 						runs.reserve(n_measured);
+						std::vector<std::string> run_traces;
 						for (uint32_t r = 0; r < n_measured; r++) {
 							JsonValue rj;
 							rc = run_one_iteration(eng, prompt, gen_tokens, B, rj, &err);
@@ -983,6 +1040,16 @@ int main(int argc, char **argv)
 									     cname.c_str(), r, rc, err.c_str());
 								eng.shutdown();
 								return 1;
+							}
+							if (!trace_dir.empty() && eng.perf_profiler()) {
+								const std::string tmp_t = td.path + "/trace_r" + std::to_string(r) + ".json";
+								std::string terr;
+								if (eng.perf_profiler()->write_trace_json(tmp_t, &terr) != 0) {
+									std::fprintf(stderr, "Error writing trace: %s\n", terr.c_str());
+									eng.shutdown();
+									return 1;
+								}
+								run_traces.push_back(tmp_t);
 							}
 							runs.push_back(std::move(rj));
 						}
@@ -994,12 +1061,21 @@ int main(int argc, char **argv)
 							return runs[a_i].find("throughput")->find("decode_tok_s")->as_double() <
 							       runs[b_i].find("throughput")->find("decode_tok_s")->as_double();
 						});
-						JsonValue best = runs[order[order.size() / 2u]];
+						const size_t med_idx = order[order.size() / 2u];
+						JsonValue best = runs[med_idx];
 						best["name"] = cname;
 
-						if (!trace_dir.empty() && eng.perf_profiler()) {
+						if (!trace_dir.empty() && med_idx < run_traces.size()) {
 							const std::string tpath = trace_dir + "/" + cname + ".trace.json";
-							(void)eng.perf_profiler()->write_trace_json(tpath, nullptr);
+							std::error_code ec;
+							std::filesystem::copy_file(run_traces[med_idx], tpath,
+										   std::filesystem::copy_options::overwrite_existing, ec);
+							if (ec) {
+								std::fprintf(stderr, "Error saving trace '%s': %s\n",
+									     tpath.c_str(), ec.message().c_str());
+								eng.shutdown();
+								return 1;
+							}
 						}
 
 						const JsonValue *tp = best.find("throughput");
@@ -1021,13 +1097,29 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (cases_arr.as_array().empty()) {
+		std::fprintf(stderr, "Error: no benchmark cases matched the selected filters\n");
+		return 1;
+	}
+
 	suite["cases"] = std::move(cases_arr);
 	if (!out_path.empty()) {
 		const std::string text = json_dumps_python(suite, {.indent = 2}) + "\n";
-		std::ofstream ofs(out_path, std::ios::binary);
-		ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
-		if (!ofs.good()) {
-			std::fprintf(stderr, "Error: failed writing '%s'\n", out_path.c_str());
+		std::FILE *fp = std::fopen(out_path.c_str(), "wb");
+		if (!fp) {
+			std::fprintf(stderr, "Error: failed opening '%s': %s\n",
+				     out_path.c_str(), std::strerror(errno));
+			return 1;
+		}
+		if (std::fwrite(text.data(), 1u, text.size(), fp) != text.size()) {
+			std::fprintf(stderr, "Error: failed writing '%s': %s\n",
+				     out_path.c_str(), std::strerror(errno));
+			std::fclose(fp);
+			return 1;
+		}
+		if (std::fclose(fp) != 0) {
+			std::fprintf(stderr, "Error: failed closing '%s': %s\n",
+				     out_path.c_str(), std::strerror(errno));
 			return 1;
 		}
 	}

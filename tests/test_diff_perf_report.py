@@ -160,20 +160,20 @@ def test_bench_cinder_models_dry_run_and_manifest() -> None:
     with tempfile.TemporaryDirectory() as td:
         m = Path(td) / "manifest.json"
         m.write_text(
-            json.dumps([{"name": "m1", "model": "/tmp/a.gguf", "modes": ["prefill-decode"], "batches": [1, 4]}]),
+            json.dumps([{"name": "Qwen/Qwen3-8B", "model": "/tmp/a.gguf", "modes": ["prefill-decode"], "batches": [1, 4]}]),
             encoding="utf-8",
         )
         res_m = subprocess.run(
-            [sys.executable, str(bench_script), "--manifest", str(m), "--prompt-len", "128", "--dry-run"],
+            [sys.executable, str(bench_script), "--manifest", str(m), "--prompt-len", "128", "--trace-dir", "/tmp/traces", "--dry-run"],
             capture_output=True,
             text=True,
             check=False,
         )
         assert res_m.returncode == 0, res_m.stderr
         m_lines = [ln for ln in res_m.stdout.splitlines() if ln.startswith("[DRY-RUN]")]
-        # prefill-decode skips batch > 1 cleanly
+        # prefill-decode skips batch > 1 cleanly and sanitizes '/' in trace/profile filenames
         assert len(m_lines) == 1
-
+        assert "/tmp/traces/Qwen_Qwen3-8B_prefill-decode_p128_b1.trace.json" in m_lines[0]
 
 def main() -> int:
     test_single_run_improvement_and_stage_driver()
