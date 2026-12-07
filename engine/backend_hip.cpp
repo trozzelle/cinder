@@ -745,6 +745,7 @@ public:
 		if (rc != 0)
 			return rc;
 		resolve_sample_kernels();
+		resolve_ring2_kernels();
 
 		dummy_buf_           = alloc_zero_dev(16u);
 		batch_slots_buf_     = alloc_zero_dev(static_cast<size_t>(kMaxBatchSlots) * sizeof(uint32_t));
@@ -1514,13 +1515,24 @@ public:
 		}
 
 		h_nextn_tokens_ = 0u;
+		bool pending_ffn_res = false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const size_t idx = l - layer_start_;
 			const auto &lw   = layers_[idx];
 			auto &st         = states_[idx];
+			bool next_consumes = false;
+			if (!want_scope && l + 1u < layer_end && fn_add_rmsnorm_ != nullptr) {
+				const auto &next_lw = layers_[(l + 1u) - layer_start_];
+				next_consumes = !next_lw.has_ple && !next_lw.glm5_hc_attn.valid && !next_lw.hc_attn.valid;
+			}
 
 			rc = run_instrumented_layer(l, lw, st, 0u, n_items, 0u, slot_ids, positions, nullptr, want_scope,
-						    /*batched=*/true);
+						    /*batched=*/true, pending_ffn_res, next_consumes, &pending_ffn_res);
+			if (rc != 0)
+				return rc;
+		}
+		if (pending_ffn_res) {
+			rc = launch_add_residual(hidden_buf_, proj_buf_, n_items * cfg_.d_model);
 			if (rc != 0)
 				return rc;
 		}
@@ -2266,13 +2278,17 @@ public:
 			if (rc != 0)
 				return rc;
 		}
+		const bool can_defer_attn = (fn_add_rmsnorm_ != nullptr && !lw.glm5_hc_attn.valid && !lw.hc_attn.valid &&
+					     !lw.glm5_hc_ffn.valid && !lw.hc_ffn.valid);
+		bool pending_attn_res = false;
 		rc = run_attention_sublayer_impl(lw, st, pos, n_tokens, slot_id, bslots, bpos, false, nullptr,
-						 scope_ctx.want_reads ? &scope_ctx : nullptr);
+						 scope_ctx.want_reads ? &scope_ctx : nullptr,
+						 /*pending_res_in=*/false, can_defer_attn, &pending_attn_res);
 		if (rc != 0)
 			return rc;
 		if (scope_ctx.want_reads && !scope_ctx.reads.empty())
 			scope_record_reads(layer, scope_ctx.reads.data(), n_tokens, batched);
-		rc = run_pre_ffn_norm(lw, n_tokens);
+		rc = run_pre_ffn_norm(lw, n_tokens, pending_attn_res);
 		if (rc != 0)
 			return rc;
 
@@ -3205,6 +3221,26 @@ private:
 		}
 	}
 
+	/*
+	 * Optional Ring 2 layer-glue fusion kernels: non-fatal if absent from an older HSACO; callers
+	 * fall back cleanly to the unfused primitives when any handle is null.
+	 */
+	void resolve_ring2_kernels()
+	{
+		auto try_get = [&](const char *name, hipFunction_t &out) {
+			hipFunction_t fn = nullptr;
+			if (hip_->hipModuleGetFunction(&fn, module_, name) == kHipSuccess && fn)
+				out = fn;
+			else
+				out = nullptr;
+		};
+		try_get("add_rmsnorm", fn_add_rmsnorm_);
+		try_get("qk_norm_rope", fn_qk_norm_rope_);
+		try_get("qk_norm_rope_ind", fn_qk_norm_rope_ind_);
+		try_get("qk_norm_rope_batched", fn_qk_norm_rope_batched_);
+		try_get("shared_expert_gate_add_res", fn_shexp_gate_add_res_);
+	}
+
 	/* ------------------------------------------------------------------ */
 	/* Async HIP stream / memory helpers                                  */
 	/* ------------------------------------------------------------------ */
@@ -3600,18 +3636,41 @@ private:
 			   uint32_t n_tokens,
 			   uint32_t slot_id,
 			   const GraphDecodeStep *ind,
-			   bool capture_scope = false)
+			   bool capture_scope = false,
+			   bool allow_tail_pending = false,
+			   bool *out_pending_ffn_res = nullptr)
 	{
+		if (out_pending_ffn_res)
+			*out_pending_ffn_res = false;
+		bool pending_ffn_res = false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const size_t idx = l - layer_start_;
+			bool next_consumes = false;
+			if (!capture_scope && fn_add_rmsnorm_ != nullptr) {
+				if (l + 1u < layer_end) {
+					const auto &next_lw = layers_[(l + 1u) - layer_start_];
+					next_consumes = !next_lw.has_ple && !next_lw.glm5_hc_attn.valid &&
+							!next_lw.hc_attn.valid;
+				} else {
+					next_consumes = allow_tail_pending && !cfg_.has_mhc() && !cfg_.is_glm5();
+				}
+			}
 			int rc = capture_scope
 					 ? run_instrumented_layer(l, layers_[idx], states_[idx], pos, n_tokens, slot_id,
 								  nullptr, nullptr, ind, /*capture_scope=*/true,
 								  /*batched=*/false)
-					 : run_full_layer(layers_[idx], states_[idx], pos, n_tokens, slot_id, false, ind);
+					 : run_full_layer_impl(layers_[idx], states_[idx], pos, n_tokens, slot_id,
+							       nullptr, nullptr, false, ind, nullptr,
+							       pending_ffn_res, next_consumes, &pending_ffn_res);
 			if (rc != 0)
 				return rc;
 		}
+		if (out_pending_ffn_res) {
+			*out_pending_ffn_res = pending_ffn_res;
+			return 0;
+		}
+		if (pending_ffn_res)
+			return launch_add_residual(hidden_buf_, proj_buf_, n_tokens * cfg_.d_model);
 		return 0;
 	}
 
@@ -5082,13 +5141,35 @@ private:
 		return 0;
 	}
 
-	int launch_lm_head(uint32_t n_tokens, bool last_token_only)
+	int launch_lm_head(uint32_t n_tokens, bool last_token_only, bool pending_ffn_res = false)
 	{
 		const uint32_t first_t    = last_token_only ? (n_tokens - 1u) : 0u;
 		const uint32_t out_tokens = last_token_only ? 1u : n_tokens;
 		const bool     glm5_head  = cfg_.is_glm5();
 		void          *lm_in      = x_norm_buf_;
 		int            rc         = 0;
+
+		if (pending_ffn_res) {
+			if (!glm5_head && !cfg_.has_mhc() && !last_token_only && fn_add_rmsnorm_ != nullptr) {
+				if (h_nextn_buf_) {
+					rc = launch_add_rmsnorm(hidden_buf_, proj_buf_, output_norm_w_, h_nextn_buf_,
+								n_tokens, cfg_.d_model, cfg_.rms_eps);
+					if (rc != 0)
+						return rc;
+					h_nextn_tokens_ = n_tokens;
+					lm_in = h_nextn_buf_;
+				} else {
+					rc = launch_add_rmsnorm(hidden_buf_, proj_buf_, output_norm_w_, x_norm_buf_,
+								n_tokens, cfg_.d_model, cfg_.rms_eps);
+					if (rc != 0)
+						return rc;
+				}
+				return launch_matmul(lm_in, out_tokens, lm_head_, nullptr, logits_buf_);
+			}
+			rc = launch_add_residual(hidden_buf_, proj_buf_, n_tokens * cfg_.d_model);
+			if (rc != 0)
+				return rc;
+		}
 
 		if (glm5_head) {
 			/*
@@ -5181,20 +5262,34 @@ private:
 				return rc;
 		}
 		h_nextn_tokens_ = 0u;
+		bool pending_ffn_res = false;
+		const bool can_fuse_head_norm = (fn_add_rmsnorm_ != nullptr && !cfg_.has_mhc() && !cfg_.is_glm5());
 		if (n_items == 1u) {
-			rc = run_layer_loop(0u, cfg_.n_layers, positions[0], 1u, slot_ids[0], ind);
+			rc = run_layer_loop(0u, cfg_.n_layers, positions[0], 1u, slot_ids[0], ind,
+					    /*capture_scope=*/false, can_fuse_head_norm, &pending_ffn_res);
 		} else {
 			for (uint32_t l = 0u; l < cfg_.n_layers; l++) {
 				const size_t idx = l - layer_start_;
+				bool next_consumes = false;
+				if (fn_add_rmsnorm_ != nullptr) {
+					if (l + 1u < cfg_.n_layers) {
+						const auto &next_lw = layers_[(l + 1u) - layer_start_];
+						next_consumes = !next_lw.has_ple && !next_lw.glm5_hc_attn.valid &&
+								!next_lw.hc_attn.valid;
+					} else {
+						next_consumes = can_fuse_head_norm;
+					}
+				}
 				rc = run_full_layer_impl(layers_[idx], states_[idx], 0u, n_items, 0u,
-							 slot_ids, positions, false, ind, nullptr);
+							 slot_ids, positions, false, ind, nullptr,
+							 pending_ffn_res, next_consumes, &pending_ffn_res);
 				if (rc != 0)
 					return rc;
 			}
 		}
 		if (rc != 0)
 			return rc;
-		rc = launch_lm_head(n_items, /*last_token_only=*/false);
+		rc = launch_lm_head(n_items, /*last_token_only=*/false, pending_ffn_res);
 		if (rc != 0)
 			return rc;
 		if (want_sample)
@@ -5723,6 +5818,20 @@ private:
 			      x, w, out, n_rows, dim, eps, x_elem_offset);
 	}
 
+	int launch_add_rmsnorm(void *hidden,
+			       void *proj,
+			       void *w,
+			       void *x_norm,
+			       uint32_t n_tokens,
+			       uint32_t dim,
+			       float eps) const
+	{
+		if (n_tokens == 0u || dim == 0u)
+			return 0;
+		return launch(fn_add_rmsnorm_, n_tokens, 1u, 256u, 0u,
+			      hidden, proj, w, x_norm, n_tokens, dim, eps);
+	}
+
 	int launch_matmul(void *x,
 			  uint32_t n_tokens,
 			  const HipWeight &w,
@@ -6062,6 +6171,17 @@ private:
 			      lw.idx_k_norm_w ? 1u : 0u, cfg_.rms_eps, cfg_.rope_theta);
 	}
 
+	int run_full_attention_qkv_proj(const HipLayerWeights &lw, uint32_t n_tokens) const
+	{
+		int rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_q, lw.attn_q_bias, q_raw_buf_);
+		if (rc != 0)
+			return rc;
+		rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_k, lw.attn_k_bias, k_buf_);
+		if (rc != 0)
+			return rc;
+		return launch_matmul(x_norm_buf_, n_tokens, lw.attn_v, lw.attn_v_bias, v_buf_);
+	}
+
 	int run_full_attention_qkv_prep(const HipLayerWeights &lw,
 					uint32_t n_tokens,
 					void **out_q_active) const
@@ -6070,13 +6190,7 @@ private:
 		const uint32_t nkvh = cfg_.n_kv_heads;
 		const uint32_t hd   = cfg_.head_dim;
 
-		int rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_q, lw.attn_q_bias, q_raw_buf_);
-		if (rc != 0)
-			return rc;
-		rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_k, lw.attn_k_bias, k_buf_);
-		if (rc != 0)
-			return rc;
-		rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_v, lw.attn_v_bias, v_buf_);
+		int rc = run_full_attention_qkv_proj(lw, n_tokens);
 		if (rc != 0)
 			return rc;
 
@@ -6106,6 +6220,50 @@ private:
 		}
 		*out_q_active = q_active;
 		return 0;
+	}
+
+	int launch_qk_norm_rope(const HipLayerWeights &lw,
+				void *q_active,
+				uint32_t n_tokens,
+				uint32_t rdim,
+				uint32_t pos_base,
+				bool is_batched,
+				const GraphDecodeStep *ind) const
+	{
+		const uint32_t nh   = cfg_.n_heads;
+		const uint32_t nkvh = cfg_.n_kv_heads;
+		const uint32_t hd   = cfg_.head_dim;
+		if (n_tokens == 0u || nh + nkvh == 0u || hd == 0u)
+			return 0;
+		if (!lw.has_output_gate && !lw.attn_q_norm_w && !lw.attn_k_norm_w && rdim < 2u)
+			return 0;
+
+		const unsigned int block = (hd <= 128u) ? 128u : 256u;
+		const unsigned int sh    = align16_u32(static_cast<size_t>(hd) * sizeof(float));
+		void *gate_p             = lw.has_output_gate ? gate_buf_ : dummy_buf_;
+		void *qn_p               = lw.attn_q_norm_w ? lw.attn_q_norm_w : dummy_buf_;
+		void *kn_p               = lw.attn_k_norm_w ? lw.attn_k_norm_w : dummy_buf_;
+		const uint32_t has_gate  = lw.has_output_gate ? 1u : 0u;
+		const uint32_t has_qn    = lw.attn_q_norm_w ? 1u : 0u;
+		const uint32_t has_kn    = lw.attn_k_norm_w ? 1u : 0u;
+		const uint32_t neox      = cfg_.rope_neox ? 1u : 0u;
+
+		if (is_batched) {
+			return launch(fn_qk_norm_rope_batched_, nh + nkvh, n_tokens, block, sh,
+				      q_raw_buf_, q_active, gate_p, k_buf_, qn_p, kn_p,
+				      n_tokens, nh, nkvh, hd, rdim, batch_positions_buf_,
+				      has_gate, has_qn, has_kn, neox, cfg_.rms_eps, cfg_.rope_theta);
+		}
+		if (ind != nullptr) {
+			return launch(fn_qk_norm_rope_ind_, nh + nkvh, n_tokens, block, sh,
+				      q_raw_buf_, q_active, gate_p, k_buf_, qn_p, kn_p,
+				      n_tokens, nh, nkvh, hd, rdim, d_step_args_,
+				      has_gate, has_qn, has_kn, neox, cfg_.rms_eps, cfg_.rope_theta);
+		}
+		return launch(fn_qk_norm_rope_, nh + nkvh, n_tokens, block, sh,
+			      q_raw_buf_, q_active, gate_p, k_buf_, qn_p, kn_p,
+			      n_tokens, nh, nkvh, hd, rdim, pos_base,
+			      has_gate, has_qn, has_kn, neox, cfg_.rms_eps, cfg_.rope_theta);
 	}
 
 	/* Rotary embedding of n_tokens x n_heads vectors; a HIP Graph decode step reads pos from DecodeStepArgs. */
@@ -6281,16 +6439,26 @@ private:
 
 		void *q_active = nullptr;
 		const PerfPhase ph = hip_phase(n_tokens);
+		const hipFunction_t fn_fused = (ind != nullptr) ? fn_qk_norm_rope_ind_ : fn_qk_norm_rope_;
 		int rc = 0;
 		{
 			HipSpanScope qkv(this, PerfOpBucket::AttnQkvProj, ph, n_tokens);
-			rc = run_full_attention_qkv_prep(lw, n_tokens, &q_active);
+			if (fn_fused != nullptr) {
+				rc = run_full_attention_qkv_proj(lw, n_tokens);
+				q_active = lw.has_output_gate ? q_buf_ : q_raw_buf_;
+			} else {
+				rc = run_full_attention_qkv_prep(lw, n_tokens, &q_active);
+			}
 		}
 		HipSpanScope core(this, PerfOpBucket::AttnCore, ph, n_tokens);
 		if (rc != 0)
 			return rc;
 
-		if (rdim >= 2u) {
+		if (fn_fused != nullptr) {
+			rc = launch_qk_norm_rope(lw, q_active, n_tokens, rdim, pos, /*is_batched=*/false, ind);
+			if (rc != 0)
+				return rc;
+		} else if (rdim >= 2u) {
 			const uint32_t neox = cfg_.rope_neox ? 1u : 0u;
 
 			rc = launch_rope(q_active, n_tokens, nh, hd, rdim, pos, neox, ind != nullptr);
@@ -6445,13 +6613,22 @@ private:
 		int rc = 0;
 		{
 			HipSpanScope qkv(this, PerfOpBucket::AttnQkvProj, PerfPhase::Decode, n_items);
-			rc = run_full_attention_qkv_prep(lw, n_items, &q_active);
+			if (fn_qk_norm_rope_batched_ != nullptr) {
+				rc = run_full_attention_qkv_proj(lw, n_items);
+				q_active = lw.has_output_gate ? q_buf_ : q_raw_buf_;
+			} else {
+				rc = run_full_attention_qkv_prep(lw, n_items, &q_active);
+			}
 		}
 		HipSpanScope core(this, PerfOpBucket::AttnCore, PerfPhase::Decode, n_items);
 		if (rc != 0)
 			return rc;
 
-		if (rdim >= 2u) {
+		if (fn_qk_norm_rope_batched_ != nullptr) {
+			rc = launch_qk_norm_rope(lw, q_active, n_items, rdim, 0u, /*is_batched=*/true, nullptr);
+			if (rc != 0)
+				return rc;
+		} else if (rdim >= 2u) {
 			const uint32_t half_r = rdim >> 1;
 			const uint32_t neox   = cfg_.rope_neox ? 1u : 0u;
 
@@ -7446,17 +7623,31 @@ private:
 					const uint32_t *batch_positions,
 					bool is_mtp = false,
 					const GraphDecodeStep *ind = nullptr,
-					HipScopeLayerCtx *scope_ctx = nullptr) const
+					HipScopeLayerCtx *scope_ctx = nullptr,
+					bool pending_res_in = false,
+					bool defer_attn_res = false,
+					bool *out_pending_attn_res = nullptr) const
 	{
+		if (out_pending_attn_res)
+			*out_pending_attn_res = false;
 		int rc = 0;
 		const PerfPhase ph = batch_slots ? PerfPhase::Decode : hip_phase(n_tokens);
 		{
 			HipSpanScope glue(this, PerfOpBucket::LayerGlue, ph, n_tokens);
+			if (pending_res_in && (lw.glm5_hc_attn.valid || lw.hc_attn.valid || !fn_add_rmsnorm_)) {
+				rc = launch_add_residual(hidden_buf_, proj_buf_, n_tokens * cfg_.d_model);
+				if (rc != 0)
+					return rc;
+				pending_res_in = false;
+			}
 			if (lw.glm5_hc_attn.valid) {
 				rc = run_glm5_hc_pre(lw.glm5_hc_attn, lw.attn_norm_w, n_tokens);
 			} else if (lw.hc_attn.valid) {
 				rc = run_mhc_pre_mix(hidden_buf_, 0u, lw.hc_attn,
 						     n_tokens, x_norm_buf_, mhc_inject_buf_);
+			} else if (pending_res_in && fn_add_rmsnorm_ != nullptr) {
+				rc = launch_add_rmsnorm(hidden_buf_, proj_buf_, lw.attn_norm_w, x_norm_buf_,
+							n_tokens, cfg_.d_model, cfg_.rms_eps);
 			} else {
 				rc = launch_rmsnorm(hidden_buf_, 0u, lw.attn_norm_w, x_norm_buf_,
 						    n_tokens, cfg_.d_model, cfg_.rms_eps);
@@ -7499,6 +7690,11 @@ private:
 		if (rc != 0)
 			return rc;
 
+		if (defer_attn_res && fn_add_rmsnorm_ != nullptr && !lw.glm5_hc_attn.valid && !lw.hc_attn.valid) {
+			if (out_pending_attn_res)
+				*out_pending_attn_res = true;
+			return 0;
+		}
 		HipSpanScope glue(this, PerfOpBucket::LayerGlue, ph, n_tokens);
 		if (lw.glm5_hc_attn.valid)
 			return run_glm5_hc_post(proj_buf_, n_tokens);
@@ -7507,13 +7703,28 @@ private:
 		return launch_add_residual(hidden_buf_, proj_buf_, n_tokens * cfg_.d_model);
 	}
 
-	int run_pre_ffn_norm(const HipLayerWeights &lw, uint32_t n_tokens) const
+	int run_pre_ffn_norm(const HipLayerWeights &lw, uint32_t n_tokens, bool pending_attn_res = false) const
 	{
-		if (lw.glm5_hc_ffn.valid)
+		if (lw.glm5_hc_ffn.valid) {
+			if (pending_attn_res) {
+				int rc = launch_add_residual(hidden_buf_, proj_buf_, n_tokens * cfg_.d_model);
+				if (rc != 0)
+					return rc;
+			}
 			return run_glm5_hc_pre(lw.glm5_hc_ffn, lw.ffn_norm_w, n_tokens);
+		}
 		if (lw.hc_ffn.valid) {
+			if (pending_attn_res) {
+				int rc = launch_add_residual(hidden_buf_, proj_buf_, n_tokens * cfg_.d_model);
+				if (rc != 0)
+					return rc;
+			}
 			return run_mhc_pre_mix(hidden_buf_, 0u, lw.hc_ffn,
 					       n_tokens, x_norm_buf_, mhc_inject_buf_);
+		}
+		if (pending_attn_res && fn_add_rmsnorm_ != nullptr) {
+			return launch_add_rmsnorm(hidden_buf_, proj_buf_, lw.ffn_norm_w, x_norm_buf_,
+						  n_tokens, cfg_.d_model, cfg_.rms_eps);
 		}
 		return launch_rmsnorm(hidden_buf_, 0u, lw.ffn_norm_w, x_norm_buf_,
 				      n_tokens, cfg_.d_model, cfg_.rms_eps);
@@ -7899,7 +8110,10 @@ private:
 				     256u, 1u, 1u, 0u, params);
 	}
 
-	int run_shared_expert_add(const HipLayerWeights &lw, uint32_t n_tokens, void *moe_out) const
+	int run_shared_expert_add(const HipLayerWeights &lw,
+				  uint32_t n_tokens,
+				  void *moe_out,
+				  bool add_to_hidden = false) const
 	{
 		const uint32_t d_sh = lw.ffn_gate_shexp.R;
 		const uint32_t n_sh = n_tokens * d_sh;
@@ -7936,6 +8150,11 @@ private:
 		void    *so   = shexp_out_buf_;
 		uint32_t dm   = cfg_.d_model;
 		uint32_t hgat = lw.ffn_gate_inp_shexp ? 1u : 0u;
+		if (add_to_hidden && fn_shexp_gate_add_res_ != nullptr) {
+			void *hb = hidden_buf_;
+			void *params[] = { &xn, &gw, &so, &moe_out, &hb, &n_tokens, &dm, &hgat };
+			return launch_kernel(fn_shexp_gate_add_res_, n_tokens, 1u, 1u, 256u, 1u, 1u, 0u, params);
+		}
 		void *params[] = { &xn, &gw, &so, &moe_out, &n_tokens, &dm, &hgat };
 		return launch_kernel(fn_shexp_gate_add_, n_tokens, 1u, 1u, 256u, 1u, 1u, 0u, params);
 	}
@@ -7949,27 +8168,46 @@ private:
 				const uint32_t *batch_positions,
 				bool is_mtp = false,
 				const GraphDecodeStep *ind = nullptr,
-				HipScopeLayerCtx *scope_ctx = nullptr) const
+				HipScopeLayerCtx *scope_ctx = nullptr,
+				bool pending_ffn_res_in = false,
+				bool defer_ffn_res = false,
+				bool *out_pending_ffn_res = nullptr) const
 	{
+		if (out_pending_ffn_res)
+			*out_pending_ffn_res = false;
 		int rc = 0;
 		const PerfPhase ph = batch_slots ? PerfPhase::Decode : hip_phase(n_tokens);
+		bool pending_in = pending_ffn_res_in;
+		if (pending_in && (lw.has_ple || lw.glm5_hc_attn.valid || lw.hc_attn.valid || !fn_add_rmsnorm_)) {
+			HipSpanScope glue(this, PerfOpBucket::LayerGlue, ph, n_tokens);
+			rc = launch_add_residual(hidden_buf_, proj_buf_, n_tokens * cfg_.d_model);
+			if (rc != 0)
+				return rc;
+			pending_in = false;
+		}
 		if (lw.has_ple) {
 			HipSpanScope glue(this, PerfOpBucket::LayerGlue, ph, n_tokens);
 			rc = run_ple_block_impl(lw, st, n_tokens, slot_id, batch_slots);
 			if (rc != 0)
 				return rc;
 		}
+		const bool can_defer_attn = (fn_add_rmsnorm_ != nullptr && !lw.glm5_hc_attn.valid && !lw.hc_attn.valid &&
+					     !lw.glm5_hc_ffn.valid && !lw.hc_ffn.valid);
+		bool pending_attn_res = false;
 		rc = run_attention_sublayer_impl(lw, st, pos, n_tokens, slot_id,
-						 batch_slots, batch_positions, is_mtp, ind, scope_ctx);
+						 batch_slots, batch_positions, is_mtp, ind, scope_ctx,
+						 pending_in, can_defer_attn, &pending_attn_res);
 		if (rc != 0)
 			return rc;
 		{
 			HipSpanScope glue(this, PerfOpBucket::LayerGlue, ph, n_tokens);
-			rc = run_pre_ffn_norm(lw, n_tokens);
+			rc = run_pre_ffn_norm(lw, n_tokens, pending_attn_res);
 			if (rc != 0)
 				return rc;
 		}
 
+		const bool can_defer_ffn = (defer_ffn_res && fn_add_rmsnorm_ != nullptr &&
+					    !lw.glm5_hc_ffn.valid && !lw.hc_ffn.valid);
 		if (lw.is_moe) {
 			{
 				HipSpanScope router(this, PerfOpBucket::FfnRouter, ph, n_tokens);
@@ -7991,9 +8229,13 @@ private:
 			if (rc != 0)
 				return rc;
 			if (lw.has_shared_expert) {
-				rc = run_shared_expert_add(lw, n_tokens, proj_buf_);
+				const bool fuse_res = !can_defer_ffn && !lw.glm5_hc_ffn.valid && !lw.hc_ffn.valid &&
+						      fn_shexp_gate_add_res_ != nullptr;
+				rc = run_shared_expert_add(lw, n_tokens, proj_buf_, fuse_res);
 				if (rc != 0)
 					return rc;
+				if (fuse_res)
+					return 0;
 			}
 		} else {
 			HipSpanScope mlp(this, PerfOpBucket::FfnMlpOrExperts, ph, n_tokens);
@@ -8002,6 +8244,11 @@ private:
 				return rc;
 		}
 
+		if (can_defer_ffn) {
+			if (out_pending_ffn_res)
+				*out_pending_ffn_res = true;
+			return 0;
+		}
 		HipSpanScope glue(this, PerfOpBucket::LayerGlue, ph, n_tokens);
 		return run_post_ffn_residual(lw, n_tokens, proj_buf_);
 	}
@@ -8027,13 +8274,23 @@ private:
 				   const uint32_t *batch_positions,
 				   const GraphDecodeStep *ind,
 				   bool capture_scope,
-				   bool batched)
+				   bool batched,
+				   bool pending_ffn_res_in = false,
+				   bool defer_ffn_res = false,
+				   bool *out_pending_ffn_res = nullptr)
 	{
+		if (out_pending_ffn_res)
+			*out_pending_ffn_res = false;
 		if (!capture_scope) {
 			return run_full_layer_impl(lw, st, pos, n_tokens, slot_id,
-						   batch_slots, batch_positions, false, ind, nullptr);
+						   batch_slots, batch_positions, false, ind, nullptr,
+						   pending_ffn_res_in, defer_ffn_res, out_pending_ffn_res);
 		}
-
+		if (pending_ffn_res_in) {
+			int rc = launch_add_residual(hidden_buf_, proj_buf_, n_tokens * cfg_.d_model);
+			if (rc != 0)
+				return rc;
+		}
 		const bool want_writes = scope_wants_writes(n_tokens, batched);
 		const bool want_lens   = scope_wants_lens_for_layer(layer, n_tokens, batched);
 		const bool want_route  = lw.is_moe && scope_wants_routing(n_tokens, batched);
@@ -8754,6 +9011,11 @@ private:
 	hipFunction_t fn_gqa_paged_splitk_ind_     = nullptr;
 	hipFunction_t fn_gpu_sample_pass1_         = nullptr;
 	hipFunction_t fn_gpu_sample_pass2_         = nullptr;
+	hipFunction_t fn_add_rmsnorm_              = nullptr;
+	hipFunction_t fn_qk_norm_rope_             = nullptr;
+	hipFunction_t fn_qk_norm_rope_ind_         = nullptr;
+	hipFunction_t fn_qk_norm_rope_batched_     = nullptr;
+	hipFunction_t fn_shexp_gate_add_res_       = nullptr;
 
 	/* DeepSeek-family MLA (mla_ops.hip): rope, compressed-KV commit / gather, absorbed Split-K decode, flash prefill, routing */
 	hipFunction_t fn_mla_rope_                 = nullptr;

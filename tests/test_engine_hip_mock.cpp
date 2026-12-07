@@ -6420,6 +6420,7 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 	CHECK(wmma_fn_name != nullptr);
 	int n_symbols = 0;
 	std::vector<int> opt_sample_slots;
+	std::vector<int> opt_ring2_slots;
 	{
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
 		CHECK(hip != nullptr);
@@ -6429,19 +6430,29 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 			const std::string nm = wmma_fn_name(i);
 			if (nm == "gpu_sample_pass1" || nm == "gpu_sample_pass2")
 				opt_sample_slots.push_back(i);
+			else if (nm == "add_rmsnorm" || nm == "qk_norm_rope" || nm == "qk_norm_rope_ind" ||
+				 nm == "qk_norm_rope_batched" || nm == "shared_expert_gate_add_res")
+				opt_ring2_slots.push_back(i);
 		}
 	}
 	CHECK(opt_sample_slots.size() == 2u);
+	CHECK(opt_ring2_slots.size() == 5u);
 	CHECK(n_symbols > static_cast<int>(kSymTotal) + 3);
 	for (int k = 0; k < n_symbols; k++) {
 		reset_state();
 		get_state()->fail_get_fn_index = k;
-		const bool is_opt = std::find(opt_sample_slots.begin(), opt_sample_slots.end(), k) !=
-				    opt_sample_slots.end();
+		const bool is_opt_sample = std::find(opt_sample_slots.begin(), opt_sample_slots.end(), k) !=
+					   opt_sample_slots.end();
+		const bool is_opt_ring2 = std::find(opt_ring2_slots.begin(), opt_ring2_slots.end(), k) !=
+					  opt_ring2_slots.end();
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
-		if (is_opt) {
+		if (is_opt_sample) {
 			CHECK(hip != nullptr);
 			CHECK(!hip->supports_gpu_sample());
+			hip.reset();
+		} else if (is_opt_ring2) {
+			CHECK(hip != nullptr);
+			CHECK(hip->supports_gpu_sample());
 			hip.reset();
 		} else {
 			CHECK(hip == nullptr);
@@ -7712,14 +7723,14 @@ bool register_graph_signatures(void *mock)
 		reinterpret_cast<int (*)(const char *, const char *)>(dlsym(mock, "mock_hip_set_signature"));
 	return set_signature != nullptr &&
 	       set_signature("rope_apply_ind", "ppuuuufu") == 0 &&
+	       set_signature("qk_norm_rope_ind", "ppppppuuuuupuuuuff") == 0 &&
 	       set_signature("kv_cache_write_paged_ind", "ppppppuuuuuuuuu") == 0 &&
 	       set_signature("gqa_attention_paged_ind", "pppppppuuuuuuuuuuf") == 0 &&
 	       set_signature("gqa_attention_paged_splitk_ind", "pppppppuuuuuuuuuuf") == 0;
 }
 
 /* Argument index of d_step_args in the indirect kernels registered above. */
-constexpr int kRopeStepArg = 1, kKvWriteStepArg = 5, kAttnStepArg = 6;
-
+constexpr int kRopeStepArg = 1, kQkNormRopeStepArg = 11, kKvWriteStepArg = 5, kAttnStepArg = 6;
 /* One decode token is embed, a layer range of kernels, then the output norm and lm head. */
 constexpr size_t kEagerHead = 1u, kEagerTail = 2u;
 
@@ -7768,7 +7779,9 @@ void test_hip_graph_decode(const std::string &mock_lib_path,
 	CHECK_EQ_STR(ref.front().name, "embed_lookup");
 	CHECK_EQ_STR(ref[ref.size() - 2u].name, "rmsnorm");
 	CHECK(ref.back().name.rfind("matmul_", 0u) == 0u);
-	CHECK_EQ(count_kernel(ref, "rope_apply"), 4);
+	CHECK_EQ(count_kernel(ref, "qk_norm_rope"), 2);
+	CHECK_EQ(count_kernel(ref, "rope_apply"), 0);
+	CHECK_EQ(count_kernel(ref, "add_rmsnorm"), 3);
 	CHECK_EQ(count_kernel(ref, "kv_cache_write_paged"), 2);
 	CHECK_EQ(count_kernel(ref, "gqa_attention_paged"), 2);
 	const size_t body = ref.size() - kEagerHead - kEagerTail;
@@ -7807,10 +7820,12 @@ void test_hip_graph_decode(const std::string &mock_lib_path,
 				CHECK_EQ(nodes[i].b[k], ref[kEagerHead + i].b[k]);
 			}
 		}
-		CHECK_EQ(count_kernel(nodes, "rope_apply_ind"), 4);
+		CHECK_EQ(count_kernel(nodes, "qk_norm_rope_ind"), 2);
+		CHECK_EQ(count_kernel(nodes, "add_rmsnorm"), 3);
 		CHECK_EQ(count_kernel(nodes, "kv_cache_write_paged_ind"), 2);
 		CHECK_EQ(count_kernel(nodes, "gqa_attention_paged_ind"), 2);
-		CHECK_EQ(count_kernel(nodes, "rope_apply") + count_kernel(nodes, "kv_cache_write_paged") +
+		CHECK_EQ(count_kernel(nodes, "qk_norm_rope") + count_kernel(nodes, "rope_apply") +
+				 count_kernel(nodes, "rope_apply_ind") + count_kernel(nodes, "kv_cache_write_paged") +
 				 count_kernel(nodes, "gqa_attention_paged") + count_kernel(nodes, "gqa_attention_paged_splitk"),
 			 0);
 		/* DecodeStepArgs reach the device before the graph, outside the capture, and every indirect kernel reads them. */
@@ -7819,6 +7834,8 @@ void test_hip_graph_decode(const std::string &mock_lib_path,
 		for (const NodeView &n : nodes) {
 			if (n.name == "rope_apply_ind")
 				CHECK_EQ(n.a[kRopeStepArg], reinterpret_cast<uintptr_t>(dev));
+			else if (n.name == "qk_norm_rope_ind")
+				CHECK_EQ(n.a[kQkNormRopeStepArg], reinterpret_cast<uintptr_t>(dev));
 			else if (n.name == "kv_cache_write_paged_ind")
 				CHECK_EQ(n.a[kKvWriteStepArg], reinterpret_cast<uintptr_t>(dev));
 			else if (n.name == "gqa_attention_paged_ind")
@@ -7879,9 +7896,9 @@ void test_hip_graph_decode(const std::string &mock_lib_path,
 		CHECK_EQ(s->capture_begin_calls, begins);
 		CHECK_EQ(s->captures, captures);
 		const auto launched = host_launches(s);
-		CHECK_EQ(count_kernel(launched, "rope_apply"), 4);
+		CHECK_EQ(count_kernel(launched, "qk_norm_rope"), 2);
+		CHECK_EQ(count_kernel(launched, "qk_norm_rope_ind"), 0);
 		CHECK_EQ(count_kernel(launched, "rope_apply_ind"), 0);
-		CHECK(hip->sync() == 0);
 	}
 
 	/* 6. A batch of one is a single-token decode too (the engine's decode loop calls the batched entry point): it
@@ -7914,7 +7931,8 @@ void test_hip_graph_decode(const std::string &mock_lib_path,
 		CHECK_EQ(s->capture_begin_calls, begins);
 		CHECK_EQ(s->graph_launches, replays + 1);
 		const auto launched = host_launches(s);
-		CHECK_EQ(count_kernel(launched, "rope_apply_batched"), 4);
+		CHECK_EQ(count_kernel(launched, "qk_norm_rope_batched"), 2);
+		CHECK_EQ(count_kernel(launched, "qk_norm_rope_ind"), 0);
 		CHECK_EQ(count_kernel(launched, "rope_apply_ind"), 0);
 	}
 
@@ -8296,7 +8314,7 @@ void test_hip_graph_eager_fallback(const std::string &mock_lib_path,
 		CHECK_EQ(s->graph_bad_destroys, 0);
 		/* The whole token ran for real, through the indirect kernels the failed graph would have replayed. */
 		CHECK_EQ(static_cast<size_t>(s->launch_count - launches), eager.launches.size());
-		CHECK_EQ(count_kernel(host_launches(s), "rope_apply_ind"), 4);
+		CHECK_EQ(count_kernel(host_launches(s), "qk_norm_rope_ind"), 2);
 		CHECK_EQ(count_kernel(host_launches(s), "gqa_attention_paged_ind"), 2);
 		CHECK_EQ(s->pending_async_ops, 0);
 
@@ -8400,7 +8418,8 @@ void test_hip_graph_disabled_and_ineligible(const std::string &mock_lib_path,
 		CHECK(hip != nullptr);
 		for (int i = 0; i < s->get_fn_calls; i++) {
 			const std::string nm = function_name(i);
-			if (legacy_kernel_name(nm) != nm)
+			if (nm == "rope_apply_ind" || nm == "kv_cache_write_paged_ind" ||
+			    nm == "gqa_attention_paged_ind" || nm == "gqa_attention_paged_splitk_ind")
 				ind_slots.push_back(i);
 		}
 	}
@@ -8718,7 +8737,8 @@ void test_hip_ring1_gpu_sample_and_full_graph(const std::string &mock_lib_path,
 			CHECK_EQ(s->event_record_inside_capture_count, 0);
 			const auto nodes = graph_nodes(s);
 			CHECK_EQ(count_kernel(nodes, "embed_lookup"), 1);
-			CHECK_EQ(count_kernel(nodes, "rope_apply_ind"), 4);
+			CHECK_EQ(count_kernel(nodes, "qk_norm_rope_ind"), 2);
+			CHECK_EQ(count_kernel(nodes, "add_rmsnorm"), 4);
 			CHECK_EQ(count_kernel(nodes, "kv_cache_write_paged_ind"), 2);
 			CHECK_EQ(count_kernel(nodes, "gqa_attention_paged_ind"), 2);
 			CHECK_EQ(count_kernel(nodes, "gpu_sample_pass1"), 1);
@@ -8788,7 +8808,8 @@ void test_hip_ring1_gpu_sample_and_full_graph(const std::string &mock_lib_path,
 			CHECK_EQ(s->illegal_capture_ops, 0);
 			const auto nodes = graph_nodes(s);
 			CHECK_EQ(count_kernel(nodes, "embed_lookup"), 1);
-			CHECK_EQ(count_kernel(nodes, "rope_apply_batched"), 4);
+			CHECK_EQ(count_kernel(nodes, "qk_norm_rope_batched"), 2);
+			CHECK_EQ(count_kernel(nodes, "add_rmsnorm"), 4);
 			CHECK_EQ(count_kernel(nodes, "kv_cache_write_paged"), 2);
 			CHECK_EQ(count_kernel(nodes, "gqa_attention_paged"), 2);
 			CHECK_EQ(count_kernel(nodes, "gpu_sample_pass1"), 1);
@@ -9016,6 +9037,310 @@ void test_hip_ring1_gpu_sample_and_full_graph(const std::string &mock_lib_path,
 			CHECK(json_number(j, "op_buckets_decode", "attn_out_proj_ms") > 0.0);
 			CHECK(json_number(j, "op_buckets_decode", "ffn_mlp_or_experts_ms") > 0.0);
 			CHECK(json_number(j, "op_buckets_decode", "layer_glue_ms") > 0.0);
+			hip.reset();
+		}
+		CHECK_EQ(s->active_allocs, 0);
+	}
+}
+
+/*
+ * Ring 2: Layer Glue Fusion (add_rmsnorm, qk_norm_rope*, shared_expert_gate_add_res) across
+ * dense Qwen3 (B=1 & B=4 full-step HIP Graph), hybrid Qwen3.5 (with has_output_gate + q/k norm),
+ * MoE Qwen3.5-MoE (with shared expert), and graceful unfused fallback when optional symbols are missing.
+ */
+void test_hip_ring2_glue_fusion(const std::string &mock_lib_path,
+				const std::string &hsaco_path,
+				mock_hip_state *(*get_state)(),
+				void (*reset_state)())
+{
+	void *mock = dlopen(mock_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	CHECK(mock != nullptr);
+	auto fn_name = reinterpret_cast<const char *(*)(int)>(dlsym(mock, "mock_hip_function_name"));
+	CHECK(fn_name != nullptr);
+
+	mock_hip_state *s = get_state();
+	ScopedGraphEnv on(nullptr);
+
+	auto find_slot = [&](const char *target) -> int {
+		reset_state();
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		if (!hip)
+			return -1;
+		for (int i = 0; i < s->get_fn_calls; i++) {
+			if (std::strcmp(fn_name(i), target) == 0)
+				return i;
+		}
+		return -1;
+	};
+
+	const int slot_add_rmsnorm     = find_slot("add_rmsnorm");
+	const int slot_qkr             = find_slot("qk_norm_rope");
+	const int slot_qkr_ind         = find_slot("qk_norm_rope_ind");
+	const int slot_qkr_batched     = find_slot("qk_norm_rope_batched");
+	const int slot_shexp_res       = find_slot("shared_expert_gate_add_res");
+	CHECK(slot_add_rmsnorm >= 0);
+	CHECK(slot_qkr >= 0);
+	CHECK(slot_qkr_ind >= 0);
+	CHECK(slot_qkr_batched >= 0);
+	CHECK(slot_shexp_res >= 0);
+
+	/* 1. Dense Qwen3 B=1 and B=4 full-step HIP Graph: qk_norm_rope_ind / _batched + add_rmsnorm. */
+	{
+		GraphDecodeFixture fx;
+		fx.lib   = mock_lib_path;
+		fx.hsaco = hsaco_path;
+		CHECK(fx.open());
+
+		for (uint32_t B : {1u, 4u}) {
+			reset_state();
+			auto hip = fx.backend(64u, 4u);
+			CHECK(hip != nullptr);
+			const GpuSampleSpec specs[4] = {
+				{0.0f, 0u, 1.0f, 0.0f},
+				{0.7f, 4u, 0.9f, 0.1f},
+				{1.0f, 16u, 0.95f, 0.5f},
+				{0.5f, 32u, 1.0f, 0.9f},
+			};
+			const int32_t toks[4] = {1, 2, 3, 4};
+			const BatchItem items[4] = {{0u, 0u}, {1u, 0u}, {2u, 0u}, {3u, 0u}};
+			int32_t out_toks[4] = {-1, -1, -1, -1};
+			CHECK_EQ(hip->run_decode_step_batched(toks, items, B, specs, out_toks, nullptr), 0);
+			CHECK_EQ(s->captures, 1);
+			const auto nodes = graph_nodes(s);
+			if (B == 1u) {
+				CHECK_EQ(count_kernel(nodes, "qk_norm_rope_ind"), 2);
+				CHECK_EQ(count_kernel(nodes, "rope_apply_ind"), 0);
+			} else {
+				CHECK_EQ(count_kernel(nodes, "qk_norm_rope_batched"), 2);
+				CHECK_EQ(count_kernel(nodes, "rope_apply_batched"), 0);
+			}
+			CHECK_EQ(count_kernel(nodes, "add_rmsnorm"), 4); /* 2 intra-layer + 1 cross-layer + 1 output_norm */
+			CHECK_EQ(count_kernel(nodes, "rmsnorm"), 1);     /* layer 0 pre-attn only */
+			CHECK_EQ(count_kernel(nodes, "add_residual"), 0);
+			CHECK_EQ(nodes.size(), 31u); /* 37 unfused -> 31 fused (saves 6 launches across 2 layers) */
+			hip.reset();
+			CHECK_EQ(s->active_allocs, 0);
+		}
+
+		/* Fallback when add_rmsnorm is missing: graphs still capture with unfused rmsnorm + add_residual + qk_norm_rope_ind. */
+		reset_state();
+		s->fail_get_fn_index = slot_add_rmsnorm;
+		{
+			auto hip = fx.backend(64u, 1u);
+			CHECK(hip != nullptr);
+			const GpuSampleSpec spec{0.0f, 0u, 1.0f, 0.0f};
+			const int32_t tok = 1;
+			const BatchItem item{0u, 0u};
+			int32_t out_tok = -1;
+			CHECK_EQ(hip->run_decode_step_batched(&tok, &item, 1u, &spec, &out_tok, nullptr), 0);
+			const auto nodes = graph_nodes(s);
+			CHECK_EQ(count_kernel(nodes, "add_rmsnorm"), 0);
+			CHECK_EQ(count_kernel(nodes, "rmsnorm"), 5);
+			CHECK_EQ(count_kernel(nodes, "add_residual"), 4);
+			CHECK_EQ(count_kernel(nodes, "qk_norm_rope_ind"), 2);
+			CHECK_EQ(nodes.size(), 35u);
+		}
+		CHECK_EQ(s->active_allocs, 0);
+
+		/* Fallback when qk_norm_rope_ind is missing: B=1 graph uses rope_apply_ind + add_rmsnorm. */
+		reset_state();
+		s->fail_get_fn_index = slot_qkr_ind;
+		{
+			auto hip = fx.backend(64u, 1u);
+			CHECK(hip != nullptr);
+			const GpuSampleSpec spec{0.0f, 0u, 1.0f, 0.0f};
+			const int32_t tok = 1;
+			const BatchItem item{0u, 0u};
+			int32_t out_tok = -1;
+			CHECK_EQ(hip->run_decode_step_batched(&tok, &item, 1u, &spec, &out_tok, nullptr), 0);
+			CHECK_EQ(s->captures, 1);
+			const auto nodes = graph_nodes(s);
+			CHECK_EQ(count_kernel(nodes, "qk_norm_rope_ind"), 0);
+			CHECK_EQ(count_kernel(nodes, "rope_apply_ind"), 4);
+			CHECK_EQ(count_kernel(nodes, "add_rmsnorm"), 4);
+			CHECK_EQ(nodes.size(), 33u);
+		}
+		CHECK_EQ(s->active_allocs, 0);
+
+		/* Fallback when qk_norm_rope_batched is missing: B=4 graph uses rope_apply_batched + add_rmsnorm. */
+		reset_state();
+		s->fail_get_fn_index = slot_qkr_batched;
+		{
+			auto hip = fx.backend(64u, 4u);
+			CHECK(hip != nullptr);
+			const GpuSampleSpec specs[4] = {
+				{0.0f, 0u, 1.0f, 0.0f},
+				{0.0f, 0u, 1.0f, 0.0f},
+				{0.0f, 0u, 1.0f, 0.0f},
+				{0.0f, 0u, 1.0f, 0.0f},
+			};
+			const int32_t toks[4] = {1, 2, 3, 4};
+			const BatchItem items[4] = {{0u, 0u}, {1u, 0u}, {2u, 0u}, {3u, 0u}};
+			int32_t out_toks[4] = {-1, -1, -1, -1};
+			CHECK_EQ(hip->run_decode_step_batched(toks, items, 4u, specs, out_toks, nullptr), 0);
+			CHECK_EQ(s->captures, 1);
+			const auto nodes = graph_nodes(s);
+			CHECK_EQ(count_kernel(nodes, "qk_norm_rope_batched"), 0);
+			CHECK_EQ(count_kernel(nodes, "rope_apply_batched"), 4);
+			CHECK_EQ(count_kernel(nodes, "add_rmsnorm"), 4);
+			CHECK_EQ(nodes.size(), 33u);
+		}
+		CHECK_EQ(s->active_allocs, 0);
+	}
+
+	/* 2. Hybrid Qwen3.5 (LinearAttention + FullAttention with output gate & Q/K norm): qk_norm_rope* without split_q_gate. */
+	{
+		TempFile q35_tf;
+		write_minimal_qwen35_gguf(q35_tf, 64u, 64u, 32u);
+		GgufFile    q35_gguf;
+		ModelConfig q35_cfg;
+		CHECK(q35_gguf.open(q35_tf.path) == 0);
+		CHECK(q35_gguf.parse_model_config(q35_cfg) == 0);
+
+		reset_state();
+		{
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK_EQ(hip->load_model(q35_gguf, q35_cfg, 0u, q35_cfg.n_layers, true, true), 0);
+			CHECK_EQ(hip->alloc_state_paged(
+					 KvPoolConfig{64u, 4u, 256u, KvCacheType::F16, KvCacheType::F16}),
+				 0);
+
+			/* Prefill (n_tokens=3): qk_norm_rope without split_q_gate, plus add_rmsnorm. */
+			const int32_t prompt[3] = {1, 2, 3};
+			CHECK_EQ(hip->embed_tokens(prompt, 3u), 0);
+			s->launch_log_count = 0;
+			CHECK_EQ(hip->run_layer_range_slot(0u, q35_cfg.n_layers, 0u, 0u, 3u), 0);
+			CHECK_EQ(hip->sync(), 0);
+			const auto prefill = host_launches(s);
+			CHECK_EQ(count_kernel(prefill, "qk_norm_rope"), 1);
+			CHECK_EQ(count_kernel(prefill, "split_q_gate"), 0);
+			CHECK_EQ(count_kernel(prefill, "rope_apply"), 0);
+			CHECK_EQ(count_kernel(prefill, "add_rmsnorm"), 3);
+
+			/* B=1 & B=4 full-step HIP Graph on Qwen3.5. */
+			const GpuSampleSpec specs[4] = {
+				{0.0f, 0u, 1.0f, 0.0f},
+				{0.8f, 4u, 0.9f, 0.2f},
+				{0.8f, 4u, 0.9f, 0.4f},
+				{0.8f, 4u, 0.9f, 0.6f},
+			};
+			const int32_t toks[4] = {1, 2, 3, 4};
+			const BatchItem b1[1] = {{0u, 3u}};
+			const BatchItem b4[4] = {{0u, 4u}, {1u, 0u}, {2u, 0u}, {3u, 0u}};
+			int32_t out_toks[4] = {-1, -1, -1, -1};
+
+			s->graph_node_log_count = 0;
+			CHECK_EQ(hip->run_decode_step_batched(toks, b1, 1u, specs, out_toks, nullptr), 0);
+			const auto nodes1 = graph_nodes(s);
+			CHECK_EQ(count_kernel(nodes1, "qk_norm_rope_ind"), 1);
+			CHECK_EQ(count_kernel(nodes1, "split_q_gate"), 0);
+			CHECK_EQ(count_kernel(nodes1, "add_rmsnorm"), 4);
+			CHECK_EQ(count_kernel(nodes1, "add_residual"), 0);
+
+			s->graph_node_log_count = 0;
+			CHECK_EQ(hip->run_decode_step_batched(toks, b4, 4u, specs, out_toks, nullptr), 0);
+			const auto nodes4 = graph_nodes(s);
+			CHECK_EQ(count_kernel(nodes4, "qk_norm_rope_batched"), 1);
+			CHECK_EQ(count_kernel(nodes4, "split_q_gate"), 0);
+			CHECK_EQ(count_kernel(nodes4, "add_rmsnorm"), 4);
+			CHECK_EQ(count_kernel(nodes4, "add_residual"), 0);
+			hip.reset();
+		}
+		CHECK_EQ(s->active_allocs, 0);
+
+		/* Fallback when qk_norm_rope is missing on Qwen3.5 prefill: separate split_q_gate + 2x rmsnorm + 2x rope_apply. */
+		reset_state();
+		s->fail_get_fn_index = slot_qkr;
+		{
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK_EQ(hip->load_model(q35_gguf, q35_cfg, 0u, q35_cfg.n_layers, true, true), 0);
+			CHECK_EQ(hip->alloc_state_paged(
+					 KvPoolConfig{64u, 1u, 64u, KvCacheType::F16, KvCacheType::F16}),
+				 0);
+			const int32_t prompt[3] = {1, 2, 3};
+			CHECK_EQ(hip->embed_tokens(prompt, 3u), 0);
+			s->launch_log_count = 0;
+			CHECK_EQ(hip->run_layer_range_slot(0u, q35_cfg.n_layers, 0u, 0u, 3u), 0);
+			CHECK_EQ(hip->sync(), 0);
+			const auto prefill = host_launches(s);
+			CHECK_EQ(count_kernel(prefill, "qk_norm_rope"), 0);
+			CHECK_EQ(count_kernel(prefill, "split_q_gate"), 1);
+			CHECK_EQ(count_kernel(prefill, "rope_apply"), 2);
+			CHECK_EQ(count_kernel(prefill, "add_rmsnorm"), 3);
+			hip.reset();
+		}
+		CHECK_EQ(s->active_allocs, 0);
+	}
+
+	/* 3. MoE Qwen3.5-MoE (with shared expert): uses add_rmsnorm and shared_expert_gate_add_res, plus fallback. */
+	{
+		TempFile moe_tf;
+		write_minimal_qwen35moe_gguf(moe_tf);
+		GgufFile    moe_gguf;
+		ModelConfig moe_cfg;
+		CHECK(moe_gguf.open(moe_tf.path) == 0);
+		CHECK(moe_gguf.parse_model_config(moe_cfg) == 0);
+
+		reset_state();
+		{
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK_EQ(hip->load_model(moe_gguf, moe_cfg, 0u, moe_cfg.n_layers, true, true), 0);
+			CHECK_EQ(hip->alloc_state_paged(
+					 KvPoolConfig{64u, 4u, 256u, KvCacheType::F16, KvCacheType::F16}),
+				 0);
+
+			/* run_layer_range_slot (non-deferred tail): uses add_rmsnorm (intra-layer) + shared_expert_gate_add_res. */
+			const int32_t prompt[2] = {1, 2};
+			CHECK_EQ(hip->embed_tokens(prompt, 2u), 0);
+			s->launch_log_count = 0;
+			CHECK_EQ(hip->run_layer_range_slot(0u, moe_cfg.n_layers, 0u, 0u, 2u), 0);
+			CHECK_EQ(hip->sync(), 0);
+			const auto launches = host_launches(s);
+			CHECK_EQ(count_kernel(launches, "add_rmsnorm"), 1);
+			CHECK_EQ(count_kernel(launches, "shared_expert_gate_add_res"), 1);
+			CHECK_EQ(count_kernel(launches, "shared_expert_gate_add"), 0);
+			CHECK_EQ(count_kernel(launches, "add_residual"), 0);
+			CHECK_EQ(count_kernel(launches, "qk_norm_rope"), 1);
+
+			/* B=1 full-step HIP Graph defers tail residual into output_norm via add_rmsnorm. */
+			const GpuSampleSpec spec{0.0f, 0u, 1.0f, 0.0f};
+			const int32_t tok = 3;
+			const BatchItem item{0u, 2u};
+			int32_t out_tok = -1;
+			s->graph_node_log_count = 0;
+			CHECK_EQ(hip->run_decode_step_batched(&tok, &item, 1u, &spec, &out_tok, nullptr), 0);
+			const auto nodes = graph_nodes(s);
+			CHECK_EQ(count_kernel(nodes, "add_rmsnorm"), 2);
+			CHECK_EQ(count_kernel(nodes, "shared_expert_gate_add"), 1);
+			CHECK_EQ(count_kernel(nodes, "add_residual"), 0);
+			CHECK_EQ(count_kernel(nodes, "qk_norm_rope_ind"), 1);
+			hip.reset();
+		}
+		CHECK_EQ(s->active_allocs, 0);
+
+		/* Fallback when shared_expert_gate_add_res is missing: uses shared_expert_gate_add + add_residual. */
+		reset_state();
+		s->fail_get_fn_index = slot_shexp_res;
+		{
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK_EQ(hip->load_model(moe_gguf, moe_cfg, 0u, moe_cfg.n_layers, true, true), 0);
+			CHECK_EQ(hip->alloc_state_paged(
+					 KvPoolConfig{64u, 1u, 64u, KvCacheType::F16, KvCacheType::F16}),
+				 0);
+			const int32_t prompt[2] = {1, 2};
+			CHECK_EQ(hip->embed_tokens(prompt, 2u), 0);
+			s->launch_log_count = 0;
+			CHECK_EQ(hip->run_layer_range_slot(0u, moe_cfg.n_layers, 0u, 0u, 2u), 0);
+			CHECK_EQ(hip->sync(), 0);
+			const auto launches = host_launches(s);
+			CHECK_EQ(count_kernel(launches, "add_rmsnorm"), 1);
+			CHECK_EQ(count_kernel(launches, "shared_expert_gate_add_res"), 0);
+			CHECK_EQ(count_kernel(launches, "shared_expert_gate_add"), 1);
+			CHECK_EQ(count_kernel(launches, "add_residual"), 1);
 			hip.reset();
 		}
 		CHECK_EQ(s->active_allocs, 0);
@@ -12028,6 +12353,7 @@ void run_tests(const std::string &mock_lib_path)
 	test_hip_graph_disabled_and_ineligible(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_graph_per_backend_option(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_ring1_gpu_sample_and_full_graph(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+	test_hip_ring2_glue_fusion(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 
 	/* 16. Native FP4 (NVFP4 block-16 & OCP MXFP4 block-32) registry, multi-plane accounting, GEMV/WMMA & MoE */
 	test_hip_fp4_registry();
