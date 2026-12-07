@@ -1366,6 +1366,30 @@ bool auto_pull_disabled_by_env()
 	return v == "1" || v == "true" || v == "yes";
 }
 
+/* Drops a trailing ".gguf" (any case) so `owner/repo:m-Q4_K_M.gguf` addresses the cached
+ * `owner/repo:m-Q4_K_M` id that cmd_pull derives from the file pattern. */
+std::string normalize_quant_selector(const std::string &quant)
+{
+	std::string q = quant;
+	if (ends_with_ci(q, ".gguf"))
+		q.resize(q.size() - 5u);
+	return q;
+}
+
+/* Entry path of the cached model for repo[:quant] pulled at exactly `rev`, or empty. */
+std::string find_cached_at_revision(const std::string &models_dir,
+				    const std::string &repo,
+				    const std::string &quant,
+				    const std::string &rev)
+{
+	const std::string want = lower_ascii(quant.empty() ? repo : repo + ":" + quant);
+	for (const auto &m : list_cached_models(models_dir)) {
+		if (m.revision == rev && lower_ascii(m.id) == want)
+			return m.entry_path;
+	}
+	return {};
+}
+
 /* Runs cmd_pull with its progress/summary output redirected to stderr so it never mixes with the
  * stdout of the command that triggered the pull (e.g. `cinder infer`). */
 int run_pull_stdout_to_stderr(const InstallPaths &paths, const std::vector<std::string> &pull_args)
@@ -1402,13 +1426,23 @@ std::string resolve_or_pull_model_arg(const InstallPaths &paths,
 	std::string resolved = resolve_model_arg(model_arg, models_dir);
 	if (!resolved.empty())
 		return resolved;
-	if (!allow_auto_pull || models_dir.empty() || auto_pull_disabled_by_env())
-		return {};
 
 	std::string repo;
 	std::string rev;
 	std::string quant;
 	if (!parse_hf_model_ref(model_arg, repo, rev, quant))
+		return {};
+	const std::string quant_norm = normalize_quant_selector(quant);
+	const std::string base_ref   = quant_norm.empty() ? repo : repo + ":" + quant_norm;
+
+	/* A pinned @rev is served from cache only when the cached copy is at that exact revision
+	 * (even under --no-pull); otherwise it is re-pulled below. Unpinned refs use any cached copy. */
+	resolved = rev.empty() ? (base_ref != model_arg ? resolve_model_arg(base_ref, models_dir) : std::string())
+			       : find_cached_at_revision(models_dir, repo, quant_norm, rev);
+	if (!resolved.empty())
+		return resolved;
+
+	if (!allow_auto_pull || models_dir.empty() || auto_pull_disabled_by_env())
 		return {};
 
 	if (out_pull_attempted)
@@ -1433,9 +1467,8 @@ std::string resolve_or_pull_model_arg(const InstallPaths &paths,
 		return {};
 	}
 
-	resolved = resolve_model_arg(model_arg, models_dir);
-	if (resolved.empty())
-		resolved = resolve_model_arg(quant.empty() ? repo : repo + ":" + quant, models_dir);
+	resolved = rev.empty() ? resolve_model_arg(base_ref, models_dir)
+			       : find_cached_at_revision(models_dir, repo, quant_norm, rev);
 	if (resolved.empty())
 		set_err(err, "pulled '" + model_arg + "' but could not locate it in " + models_dir);
 	return resolved;

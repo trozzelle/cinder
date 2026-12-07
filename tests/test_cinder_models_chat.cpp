@@ -1251,6 +1251,10 @@ private:
 			int cfd = ::accept(listen_fd_, nullptr, nullptr);
 			if (cfd < 0)
 				continue;
+			/* A client that connects but never sends a full request must not wedge the server. */
+			struct timeval rcv_to{};
+			rcv_to.tv_sec = 2;
+			(void)::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rcv_to, sizeof(rcv_to));
 			handle(cfd);
 			::close(cfd);
 		}
@@ -1473,6 +1477,45 @@ void test_resolve_or_pull_model_arg()
 		assert(saw_tree_v1);
 	}
 
+	/* 6b. A repeated pinned ref is a zero-network cache hit, and still works under --no-pull. */
+	{
+		const size_t before = srv.request_count();
+		assert(resolve_or_pull_model_arg(paths, "acme/pinned-mlx@v1", models_dir, true, &attempted, &err) == pinned);
+		assert(!attempted && err.empty());
+		assert(srv.request_count() == before);
+		assert(resolve_or_pull_model_arg(paths, "acme/pinned-mlx@v1", models_dir, false, &attempted, &err) == pinned);
+		assert(!attempted && err.empty());
+		assert(srv.request_count() == before);
+
+		/* 6c. A different revision is never served from the @v1 copy: --no-pull yields nothing,
+		 *     auto-pull re-pulls @v2 (new content, different sizes). */
+		srv.add_route("/api/models/acme/pinned-mlx/tree/v2?recursive=1",
+			      R"([{"type":"file","path":"config.json","size":2},)"
+			      R"({"type":"file","path":"model.safetensors","size":10},)"
+			      R"({"type":"file","path":"tokenizer.json","size":2}])");
+		srv.add_route("/acme/pinned-mlx/resolve/v2/config.json", "{}");
+		srv.add_route("/acme/pinned-mlx/resolve/v2/model.safetensors", "ABCDEFGHIJ");
+		srv.add_route("/acme/pinned-mlx/resolve/v2/tokenizer.json", "{}");
+		assert(resolve_or_pull_model_arg(paths, "acme/pinned-mlx@v2", models_dir, false, &attempted, &err).empty());
+		assert(!attempted && srv.request_count() == before);
+
+		const std::string v2 = resolve_or_pull_model_arg(paths, "acme/pinned-mlx@v2", models_dir, true, &attempted, &err);
+		assert(attempted && err.empty());
+		assert(v2 == pinned);
+		assert(read_file_str(v2 + "/model.safetensors") == "ABCDEFGHIJ");
+		bool saw_tree_v2 = false;
+		for (const auto &r : srv.requests())
+			saw_tree_v2 = saw_tree_v2 || r == "/api/models/acme/pinned-mlx/tree/v2?recursive=1";
+		assert(saw_tree_v2);
+
+		/* The cache now holds @v2, so @v1 is no longer a hit while @v2 is. */
+		const size_t after_v2 = srv.request_count();
+		assert(resolve_or_pull_model_arg(paths, "acme/pinned-mlx@v2", models_dir, false, &attempted, &err) == v2);
+		assert(!attempted && srv.request_count() == after_v2);
+		assert(resolve_or_pull_model_arg(paths, "acme/pinned-mlx@v1", models_dir, false, &attempted, &err).empty());
+		assert(!attempted && srv.request_count() == after_v2);
+	}
+
 	/* 7. :quant selects one GGUF from a multi-quant repo (with @rev). */
 	const std::string q4 = resolve_or_pull_model_arg(paths, "acme/multi-GGUF@dev:Q4_K_M", models_dir, true, &attempted, &err);
 	assert(attempted && err.empty());
@@ -1488,6 +1531,17 @@ void test_resolve_or_pull_model_arg()
 	assert(resolve_or_pull_model_arg(paths, "acme/multi-GGUF:Q4_K_M", models_dir, true, &attempted, &err) == q4);
 	assert(!attempted && srv.request_count() == after_q4);
 
+	/* 7b. A ":quant" carrying the .gguf filename resolves to the cached tag-id entry, both right
+	 *     after the pull and on every later run (no network). */
+	add_mock_multi_gguf_repo(srv, "owner/repo", "main");
+	const std::string fq = resolve_or_pull_model_arg(paths, "owner/repo:m-Q4_K_M.gguf", models_dir, true, &attempted, &err);
+	assert(attempted && err.empty());
+	assert(fq == models_dir + "/owner--repo--m-Q4_K_M/m-Q4_K_M.gguf");
+	assert(read_file_str(fq) == "Q4Q4");
+	const size_t after_fq = srv.request_count();
+	assert(resolve_or_pull_model_arg(paths, "owner/repo:M-q4_k_m.GGUF", models_dir, false, &attempted, &err) == fq);
+	assert(!attempted && srv.request_count() == after_fq);
+
 	/* 8. Failures: unknown repo (404) and ambiguous multi-quant repo without :quant. */
 	assert(resolve_or_pull_model_arg(paths, "acme/ghost", models_dir, true, &attempted, &err).empty());
 	assert(attempted && !err.empty());
@@ -1496,7 +1550,7 @@ void test_resolve_or_pull_model_arg()
 	add_mock_multi_gguf_repo(srv, "acme/other-GGUF", "main");
 	assert(resolve_or_pull_model_arg(paths, "acme/other-GGUF", models_dir, true, &attempted, &err).empty());
 	assert(attempted && !err.empty());
-	assert(list_cached_models(models_dir).size() == 3u);
+	assert(list_cached_models(models_dir).size() == 4u);
 
 	rm_rf(tmp);
 	std::printf("  [PASS] resolve_or_pull_model_arg: cache hit, opt-outs, loopback auto-pull (MLX, @rev, :quant) and failures\n");
