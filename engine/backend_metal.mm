@@ -27,6 +27,7 @@
 #include "quant_format.h"
 #include "moe_grouping.h"
 #include "prefill_kernels.h"
+#include "perf_profiler.h"
 #include "scope_types.h"
 #include "kernels/metal_params.h"
 #include "metal_ops_embedded.inc"
@@ -44,6 +45,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <time.h>
 #include <unistd.h>
 #include <unordered_set>
 #include <vector>
@@ -55,6 +57,42 @@ inline size_t align16(size_t n)
 {
 	return (n + 15u) & ~size_t{15u};
 }
+
+/*
+ * Monotonic uptime in the mach_absolute_time domain (no sleep): the time base of
+ * -[MTLCommandBuffer GPUStartTime] / CACurrentMediaTime(), so it needs no extra framework.
+ */
+inline uint64_t uptime_ns()
+{
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+/* --profile-ops: stage-boundary timestamp slots (two per sampled encoder) shared by all in-flight command buffers. */
+constexpr uint32_t kTsPoolSize = 4096u;
+constexpr uint8_t  kTsTagEnd   = 0xFFu; /* no bucket: "nothing recorded yet" sentinel */
+
+/* Identity and profiling context attached to a tracked command buffer. */
+struct CbMeta {
+	const char *label       = nullptr; /* static literal */
+	uint32_t    n_tokens    = 0u;
+	uint32_t    batch_size  = 0u;
+	uint32_t    layer_start = 0u;
+	uint32_t    layer_end   = 0u;
+	uint32_t    encoders    = 1u;
+	bool        is_prefill  = false;
+	uint32_t    ts_base     = 0u; /* first timestamp slot written by this command buffer */
+	uint32_t    ts_count    = 0u; /* 0 = no per-op samples */
+};
+
+struct CbTsRange {
+	uint32_t base  = 0u;
+	uint32_t count = 0u;
+};
+
+struct PendingCb {
+	id<MTLCommandBuffer> cb;
+	CbMeta               meta;
+};
 
 /* Threadgroup bytes of mla_prefill_flash (layout documented in mla_ops.metal). */
 inline size_t mla_flash_tg_bytes(uint32_t dq, uint32_t dv)
@@ -522,6 +560,8 @@ public:
 	~MetalBackend() override
 	{
 		(void)sync();
+		capture_end_step();
+		release_ts_sample_buf();
 		@autoreleasepool {
 			clear_state();
 			clear_scratch();
@@ -632,6 +672,69 @@ public:
 		if (matmul_path_ == MatmulPath::Auto)
 			return quant_reg_.has_metal4_mpp() ? MatmulPath::Mpp : MatmulPath::Wmma;
 		return matmul_path_;
+	}
+
+	/*
+	 * Attach (or detach with nullptr) the unified profiler. Level 1 (--profile) uses command-buffer
+	 * GPUStartTime / GPUEndTime; --profile-ops additionally times one compute encoder per op bucket
+	 * (stage-boundary timestamp counters) when the device exposes them.
+	 */
+	void set_perf_profiler(PerfProfiler *p) override
+	{
+		release_ts_sample_buf();
+		profiler_ = p;
+		if (p == nullptr)
+			return;
+		p->set_cf_epoch(static_cast<double>(uptime_ns()) * 1e-9);
+		bool op_timing = false;
+		if (p->profile_ops()) {
+			op_timing = init_ts_sample_buf();
+			if (!op_timing) {
+				std::fprintf(stderr,
+					     "MetalBackend: --profile-ops per-op GPU timing unavailable on %s "
+					     "(no stage-boundary timestamp counters); reporting command-buffer timing only\n",
+					     device_name_.c_str());
+			}
+		}
+		p->set_metal_capabilities(true, true, op_timing);
+	}
+
+	/*
+	 * Programmatic .gputrace capture (--metal-capture / --metal-capture-step). step == -1 captures the
+	 * first prefill chunk (first embed call); step >= 0 captures that single-token decode step. The
+	 * capture stops once the step's logits are produced.
+	 */
+	int configure_metal_capture(const std::string &path, int32_t step) override
+	{
+		static constexpr char   kSuffix[]  = ".gputrace";
+		static constexpr size_t kSuffixLen = sizeof(kSuffix) - 1u;
+		if (path.size() <= kSuffixLen ||
+		    path.compare(path.size() - kSuffixLen, kSuffixLen, kSuffix) != 0) {
+			std::fprintf(stderr, "MetalBackend: --metal-capture path must end in .gputrace (got '%s')\n",
+				     path.c_str());
+			return -EINVAL;
+		}
+		if (step < -1) {
+			std::fprintf(stderr, "MetalBackend: --metal-capture-step must be -1 or a decode step index (got %d)\n",
+				     static_cast<int>(step));
+			return -EINVAL;
+		}
+		bool supported = false;
+		@autoreleasepool {
+			supported = [[MTLCaptureManager sharedCaptureManager]
+				supportsDestination:MTLCaptureDestinationGPUTraceDocument];
+		}
+		if (!supported) {
+			std::fprintf(stderr,
+				     "MetalBackend: GPU trace capture requires MTL_CAPTURE_ENABLED=1 in the environment\n");
+			return -ENOTSUP;
+		}
+		capture_end_step();
+		capture_path_       = path;
+		capture_step_       = step;
+		capture_decode_idx_ = 0u;
+		capture_done_       = false;
+		return 0;
 	}
 
 	int load_model(const ModelStore &gguf,
@@ -1182,6 +1285,7 @@ public:
 		int rc = ensure_scratch(n_tokens);
 		if (rc != 0)
 			return rc;
+		capture_begin_step(n_tokens);
 
 		const size_t ids_bytes = static_cast<size_t>(n_tokens) * sizeof(int32_t);
 		const bool use_inline_bytes = (ids_bytes <= 4096u);
@@ -1225,7 +1329,7 @@ public:
 
 			[enc endEncoding];
 			[cb commit];
-			track_cb(cb);
+			track_cb(cb, CbMeta{"embed", n_tokens, 1u, 0u, 0u, 1u, n_tokens > 1u});
 		}
 		last_hidden_tokens_ = n_tokens;
 		h_nextn_tokens_ = 0u;
@@ -1305,6 +1409,8 @@ public:
 		const bool batched      = spec.is_batched();
 		const bool want_capture = scope_active_for_step(spec.n_tokens, batched);
 		PackedSteerMap packed_steer;
+		if (!has_embed_)
+			capture_begin_step(batched ? 0u : spec.n_tokens);
 		if (!want_capture) {
 			int rc = prepare_steer_staging(layer_start, layer_end, spec, packed_steer);
 			if (rc != 0)
@@ -1317,6 +1423,7 @@ public:
 				id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 				if (enc == nil)
 					return -ENOMEM;
+				ts_begin_cb(cb);
 
 				for (uint32_t l = layer_start; l < layer_end; l++) {
 					const size_t idx = l - layer_start_;
@@ -1325,10 +1432,16 @@ public:
 						encode_scope_steering(enc, l, spec, packed_steer);
 				}
 
+				const CbTsRange ts = ts_end_cb();
 				[enc endEncoding];
 				[cb commit];
-				track_cb(cb);
+				track_cb(cb, CbMeta{"layers", spec.n_tokens, batched ? spec.n_tokens : 1u,
+						    layer_start, layer_end, 1u + ts.count / 2u,
+						    !batched && spec.n_tokens > 1u,
+						    ts.base, ts.count});
 			}
+			if (!has_head_)
+				capture_end_step();
 
 			h_nextn_tokens_ = 0u;
 			return 0;
@@ -1498,13 +1611,20 @@ public:
 			encode_matmul(enc, x_norm_buf_, out_tokens, lm_head_, nil, logits_buf_);
 
 			[enc endEncoding];
-			rc = commit_and_wait(cb);
+			rc = commit_and_wait(cb, CbMeta{"lm_head", n_tokens, 1u, 0u, 0u, 1u, n_tokens > 1u});
 			if (rc == 0) {
+				const uint64_t cp_t0 = (profiler_ != nullptr) ? profiler_->now_ns() : 0u;
 				std::memcpy(logits_out, [logits_buf_ contents], logits_bytes);
+				if (profiler_ != nullptr) {
+					profiler_->add_metal_logits_memcpy(logits_bytes);
+					profiler_->add_stage_ns(n_tokens > 1u ? PerfPhase::Prefill : PerfPhase::Decode,
+								PerfStage::D2hLogits, profiler_->now_ns() - cp_t0);
+				}
 				h_nextn_first_t_ = first_t;
 				h_nextn_tokens_  = out_tokens;
 			}
 		}
+		capture_end_step();
 		return rc;
 	}
 
@@ -2096,7 +2216,7 @@ public:
 
 			[enc endEncoding];
 			[cb commit];
-			track_cb(cb);
+			track_cb(cb, CbMeta{"moe_local", n_tokens, 1u, layer, layer + 1u, 1u, n_tokens > 1u});
 		}
 		return 0;
 	}
@@ -2199,7 +2319,7 @@ public:
 							     n_tokens, split_batched_);
 			} else {
 				[cb commit];
-				track_cb(cb);
+				track_cb(cb, CbMeta{"moe_finish", n_tokens, 1u, layer, layer + 1u, 1u, n_tokens > 1u});
 			}
 		}
 		split_pre_hidden_.clear();
@@ -2835,10 +2955,16 @@ public:
 		int rc = pending_error_ ? -EIO : 0;
 		pending_error_ = false;
 		@autoreleasepool {
-			for (id<MTLCommandBuffer> cb : pending_cbs_) {
+			const bool had_pending = !pending_cbs_.empty();
+			uint64_t wait_ns = 0u;
+			for (const PendingCb &p : pending_cbs_) {
+				id<MTLCommandBuffer> cb = p.cb;
 				if (cb == nil)
 					continue;
+				const uint64_t wait_t0 = (profiler_ != nullptr) ? uptime_ns() : 0u;
 				[cb waitUntilCompleted];
+				if (profiler_ != nullptr)
+					wait_ns += uptime_ns() - wait_t0;
 				if ([cb status] != MTLCommandBufferStatusCompleted) {
 					NSError *cb_err = [cb error];
 					const char *desc = cb_err != nil
@@ -2848,10 +2974,15 @@ public:
 						     "MetalBackend: command buffer failed (status=%lu): %s\n",
 						     static_cast<unsigned long>([cb status]), desc);
 					rc = -EIO;
+				} else {
+					record_cb_profile(p);
 				}
 				[cb release];
 			}
 			pending_cbs_.clear();
+			ts_cursor_ = 0u;
+			if (profiler_ != nullptr && had_pending)
+				profiler_->add_metal_sync(wait_ns);
 		}
 		return rc;
 	}
@@ -5040,7 +5171,7 @@ private:
 	{
 		size_t write_idx = 0u;
 		for (size_t i = 0; i < pending_cbs_.size(); i++) {
-			id<MTLCommandBuffer> cb = pending_cbs_[i];
+			id<MTLCommandBuffer> cb = pending_cbs_[i].cb;
 			if (cb == nil)
 				continue;
 			const MTLCommandBufferStatus st = [cb status];
@@ -5057,27 +5188,241 @@ private:
 							     desc);
 					}
 					pending_error_ = true;
+				} else {
+					record_cb_profile(pending_cbs_[i]);
 				}
 				[cb release];
 			} else {
-				pending_cbs_[write_idx++] = cb;
+				pending_cbs_[write_idx++] = pending_cbs_[i];
 			}
 		}
-		pending_cbs_.resize(write_idx);
+		pending_cbs_.erase(pending_cbs_.begin() + static_cast<std::ptrdiff_t>(write_idx),
+				   pending_cbs_.end());
 	}
 
-	void track_cb(id<MTLCommandBuffer> cb)
+	void track_cb(id<MTLCommandBuffer> cb, const CbMeta &meta = CbMeta{})
 	{
 		prune_completed_cbs();
 		if (cb != nil)
-			pending_cbs_.push_back([cb retain]);
+			pending_cbs_.push_back(PendingCb{[cb retain], meta});
 	}
 
-	int commit_and_wait(id<MTLCommandBuffer> cb)
+	int commit_and_wait(id<MTLCommandBuffer> cb, const CbMeta &meta = CbMeta{})
 	{
 		[cb commit];
-		track_cb(cb);
+		track_cb(cb, meta);
 		return sync();
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Performance profiling (engine/perf_profiler.h)                      */
+	/* ------------------------------------------------------------------ */
+
+	/* Record the GPU span, counters and (with --profile-ops) per-bucket times of a completed command buffer. */
+	void record_cb_profile(const PendingCb &p)
+	{
+		if (profiler_ == nullptr)
+			return;
+		const CbMeta &m = p.meta;
+		const double gs = [p.cb GPUStartTime];
+		const double ge = [p.cb GPUEndTime];
+		const uint64_t dur_ns = (gs > 0.0 && ge > gs) ? static_cast<uint64_t>((ge - gs) * 1e9) : 0u;
+		profiler_->record_span(PerfLane::GpuMetal, "metal", m.label != nullptr ? m.label : "cb",
+				       profiler_->cf_time_to_ns(gs), dur_ns, m.n_tokens, m.batch_size,
+				       m.layer_start, m.layer_end);
+		profiler_->add_metal_cb(dur_ns, m.encoders);
+		if (m.ts_count >= 2u)
+			resolve_op_timestamps(m);
+	}
+
+	/*
+	 * Convert the encoder start / end samples of one command buffer into op-bucket durations. GPU ticks are
+	 * scaled to ns by a two-point calibration against the host uptime clock taken at profiler attach time.
+	 */
+	void resolve_op_timestamps(const CbMeta &m)
+	{
+		if (ts_sample_buf_ == nil || !profiler_->profile_ops() || m.ts_base + m.ts_count > kTsPoolSize)
+			return;
+		MTLTimestamp cpu1 = 0u, gpu1 = 0u;
+		const uint64_t wall1 = uptime_ns();
+		[device_ sampleTimestamps:&cpu1 gpuTimestamp:&gpu1];
+		if (gpu1 <= cal_gpu0_ || wall1 <= cal_wall0_ns_ + 1000000u)
+			return;
+		const double ns_per_tick = static_cast<double>(wall1 - cal_wall0_ns_) /
+					   static_cast<double>(gpu1 - cal_gpu0_);
+		@autoreleasepool {
+			NSData *data = [ts_sample_buf_ resolveCounterRange:NSMakeRange(m.ts_base, m.ts_count)];
+			if (data == nil || [data length] < static_cast<NSUInteger>(m.ts_count) * sizeof(MTLCounterResultTimestamp))
+				return;
+			const auto *r = static_cast<const MTLCounterResultTimestamp *>([data bytes]);
+			const PerfPhase phase = m.is_prefill ? PerfPhase::Prefill : PerfPhase::Decode;
+			const uint64_t bad = static_cast<uint64_t>(MTLCounterErrorValue);
+			for (uint32_t i = 0u; i + 1u < m.ts_count; i += 2u) {
+				const uint64_t a = r[i].timestamp;
+				const uint64_t b = r[i + 1u].timestamp;
+				const uint8_t  tag = ts_tags_[m.ts_base + i];
+				if (tag >= static_cast<uint8_t>(PerfOpBucket::Count) ||
+				    a == bad || b == bad || a == 0u || b < a)
+					continue;
+				profiler_->add_op_bucket_ns(phase, static_cast<PerfOpBucket>(tag),
+							    static_cast<uint64_t>(static_cast<double>(b - a) * ns_per_tick));
+			}
+		}
+	}
+
+	bool init_ts_sample_buf()
+	{
+		if (device_ == nil)
+			return false;
+		@autoreleasepool {
+			if (![device_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])
+				return false;
+			id<MTLCounterSet> ts_set = nil;
+			for (id<MTLCounterSet> cs in [device_ counterSets]) {
+				if ([[cs name] isEqualToString:MTLCommonCounterSetTimestamp]) {
+					ts_set = cs;
+					break;
+				}
+			}
+			if (ts_set == nil)
+				return false;
+			MTLCounterSampleBufferDescriptor *d = [[MTLCounterSampleBufferDescriptor alloc] init];
+			d.counterSet  = ts_set;
+			d.storageMode = MTLStorageModeShared;
+			d.sampleCount = kTsPoolSize;
+			d.label       = @"cinder.perf.timestamps";
+			NSError *err = nil;
+			ts_sample_buf_ = [device_ newCounterSampleBufferWithDescriptor:d error:&err];
+			[d release];
+			if (ts_sample_buf_ == nil)
+				return false;
+			MTLTimestamp cpu0 = 0u, gpu0 = 0u;
+			cal_wall0_ns_ = uptime_ns();
+			[device_ sampleTimestamps:&cpu0 gpuTimestamp:&gpu0];
+			cal_gpu0_ = gpu0;
+			ts_tags_.assign(kTsPoolSize, kTsTagEnd);
+		}
+		return true;
+	}
+
+	void release_ts_sample_buf()
+	{
+		if (ts_sample_buf_ != nil) {
+			[ts_sample_buf_ release];
+			ts_sample_buf_ = nil;
+		}
+		ts_cb_state_ = 0u;
+		ts_cursor_   = 0u;
+	}
+
+	/*
+	 * Start recording op-bucket samples for the command buffer being encoded (states: 0 off, 1 recording,
+	 * 2 pool exhausted). Apple GPUs sample counters only at encoder boundaries, so --profile-ops splits the
+	 * layer encoder at every bucket transition (perf_mark) and times each piece start to end.
+	 */
+	void ts_begin_cb(id<MTLCommandBuffer> cb)
+	{
+		ts_cb_state_ = 0u;
+		if (ts_sample_buf_ == nil)
+			return;
+		prune_completed_cbs();
+		if (pending_cbs_.empty())
+			ts_cursor_ = 0u;
+		ts_cb_       = cb;
+		ts_cb_base_  = ts_cursor_;
+		ts_last_tag_ = kTsTagEnd;
+		ts_cb_state_ = 1u;
+	}
+
+	/* Bucket transition: continue in a fresh encoder whose start / end timestamps are attributed to `b`. */
+	void perf_mark(id<MTLComputeCommandEncoder> &enc, PerfOpBucket b) const
+	{
+		if (__builtin_expect(ts_cb_state_ != 1u, 1))
+			return;
+		const uint8_t tag = static_cast<uint8_t>(b);
+		if (tag == ts_last_tag_)
+			return;
+		[enc endEncoding];
+		enc = nil;
+		if (ts_cursor_ + 2u <= kTsPoolSize) {
+			MTLComputePassDescriptor *pd = [MTLComputePassDescriptor computePassDescriptor];
+			MTLComputePassSampleBufferAttachmentDescriptor *att = pd.sampleBufferAttachments[0];
+			att.sampleBuffer              = ts_sample_buf_;
+			att.startOfEncoderSampleIndex = ts_cursor_;
+			att.endOfEncoderSampleIndex   = ts_cursor_ + 1u;
+			enc = [ts_cb_ computeCommandEncoderWithDescriptor:pd];
+		}
+		if (enc == nil) { /* pool exhausted: finish this command buffer unsampled */
+			ts_cb_state_ = 2u;
+			enc = [ts_cb_ computeCommandEncoder];
+			return;
+		}
+		ts_tags_[ts_cursor_] = tag;
+		ts_cursor_ += 2u;
+		ts_last_tag_ = tag;
+	}
+
+	/* Finish recording; returns the slot range to attach to the command buffer (empty when unsampled). */
+	CbTsRange ts_end_cb()
+	{
+		CbTsRange r;
+		if (ts_cb_state_ == 1u && ts_cursor_ > ts_cb_base_) {
+			r.base  = ts_cb_base_;
+			r.count = ts_cursor_ - ts_cb_base_;
+		} else if (ts_cb_state_ == 2u) {
+			ts_cursor_ = ts_cb_base_;
+		}
+		ts_cb_state_ = 0u;
+		ts_cb_       = nil;
+		return r;
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Programmatic GPU trace capture                                     */
+	/* ------------------------------------------------------------------ */
+
+	void capture_begin_step(uint32_t n_tokens)
+	{
+		if (capture_path_.empty() || capture_active_ || capture_done_)
+			return;
+		bool start = (capture_step_ < 0);
+		if (!start && n_tokens == 1u) {
+			start = (capture_decode_idx_ == static_cast<uint32_t>(capture_step_));
+			capture_decode_idx_++;
+		}
+		if (!start)
+			return;
+		(void)sync(); /* the trace starts on an idle queue */
+		@autoreleasepool {
+			MTLCaptureDescriptor *desc = [[MTLCaptureDescriptor alloc] init];
+			desc.captureObject = queue_;
+			desc.destination   = MTLCaptureDestinationGPUTraceDocument;
+			desc.outputURL     = [NSURL fileURLWithPath:[NSString stringWithUTF8String:capture_path_.c_str()]];
+			NSError *err = nil;
+			const BOOL ok = [[MTLCaptureManager sharedCaptureManager] startCaptureWithDescriptor:desc error:&err];
+			[desc release];
+			if (!ok) {
+				std::fprintf(stderr, "MetalBackend: could not start GPU capture at %s: %s\n",
+					     capture_path_.c_str(),
+					     err != nil ? [[err localizedDescription] UTF8String] : "unknown error");
+				capture_done_ = true;
+				return;
+			}
+		}
+		capture_active_ = true;
+	}
+
+	void capture_end_step()
+	{
+		if (!capture_active_)
+			return;
+		(void)sync();
+		@autoreleasepool {
+			[[MTLCaptureManager sharedCaptureManager] stopCapture];
+		}
+		capture_active_ = false;
+		capture_done_   = true;
+		std::fprintf(stderr, "MetalBackend: GPU trace written to %s\n", capture_path_.c_str());
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -5888,7 +6233,7 @@ private:
 		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 	}
 
-	void encode_full_attention_impl(id<MTLComputeCommandEncoder> enc,
+	void encode_full_attention_impl(id<MTLComputeCommandEncoder> &enc,
 					const MetalLayerWeights &lw,
 					MetalLayerState &st,
 					const SlotBatchSpec &spec) const
@@ -5904,6 +6249,7 @@ private:
 		encode_matmul(enc, x_norm_buf_, n_tokens, lw.attn_q, lw.attn_q_bias, q_raw_buf_);
 		encode_matmul(enc, x_norm_buf_, n_tokens, lw.attn_k, lw.attn_k_bias, k_buf_);
 		encode_matmul(enc, x_norm_buf_, n_tokens, lw.attn_v, lw.attn_v_bias, v_buf_);
+		perf_mark(enc, PerfOpBucket::AttnCore);
 
 		id<MTLBuffer> q_active = q_raw_buf_;
 		if (lw.has_output_gate) {
@@ -6056,6 +6402,7 @@ private:
 			}
 		}
 
+		perf_mark(enc, PerfOpBucket::AttnOutProj);
 		encode_matmul(enc, attn_out_buf_, n_tokens, lw.attn_output, lw.attn_output_bias, proj_buf_);
 	}
 
@@ -6401,12 +6748,13 @@ private:
 		encode_matmul(enc, kda_y_buf_, n, lw.attn_output, nil, proj_buf_);
 	}
 
-	void encode_attention_sublayer_impl(id<MTLComputeCommandEncoder> enc,
+	void encode_attention_sublayer_impl(id<MTLComputeCommandEncoder> &enc,
 					    const MetalLayerWeights &lw,
 					    MetalLayerState &st,
 					    const SlotBatchSpec &spec) const
 	{
 		const uint32_t n_tokens = spec.n_tokens;
+		perf_mark(enc, PerfOpBucket::LayerGlue);
 		if (lw.hc_attn.valid) {
 			encode_mhc_pre_mix(enc, hidden_buf_, 0u, lw.hc_attn,
 					   n_tokens, x_norm_buf_, mhc_inject_buf_);
@@ -6417,6 +6765,8 @@ private:
 				       n_tokens, cfg_.d_model, cfg_.rms_eps);
 		}
 
+		perf_mark(enc, (lw.kind == LayerKind::FullAttention && !lw.kda.present && !lw.dsa.present &&
+				!lw.mla.present) ? PerfOpBucket::AttnQkvProj : PerfOpBucket::AttnCore);
 		if (lw.kda.present)
 			encode_kda_attention_impl(enc, lw, st, spec);
 		else if (lw.dsa.present)
@@ -6428,6 +6778,7 @@ private:
 		else
 			encode_linear_attention_impl(enc, lw, st, spec);
 
+		perf_mark(enc, PerfOpBucket::LayerGlue);
 		if (lw.hc_attn.valid)
 			encode_mhc_post_combine(enc, hidden_buf_, proj_buf_, mhc_inject_buf_, n_tokens);
 		else if (lw.glm5_hc_attn.valid)
@@ -6767,7 +7118,7 @@ private:
 		    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 	}
 
-	void encode_full_layer(id<MTLComputeCommandEncoder> enc,
+	void encode_full_layer(id<MTLComputeCommandEncoder> &enc,
 			       const MetalLayerWeights &lw,
 			       MetalLayerState &st,
 			       uint32_t pos,
@@ -6777,23 +7128,28 @@ private:
 		encode_full_layer_impl(enc, lw, st, SlotBatchSpec::single(slot_id, pos, n_tokens));
 	}
 
-	void encode_ffn_sublayer_impl(id<MTLComputeCommandEncoder> enc,
+	void encode_ffn_sublayer_impl(id<MTLComputeCommandEncoder> &enc,
 				      const MetalLayerWeights &lw,
 				      uint32_t n_tokens) const
 	{
+		perf_mark(enc, PerfOpBucket::LayerGlue);
 		encode_pre_ffn_norm(enc, lw, n_tokens);
 		if (lw.is_moe) {
+			perf_mark(enc, PerfOpBucket::FfnRouter);
 			encode_moe_route(enc, lw, n_tokens);
+			perf_mark(enc, PerfOpBucket::FfnMlpOrExperts);
 			encode_moe_local_experts(enc, lw, n_tokens, proj_buf_);
 			if (lw.has_shared_expert)
 				encode_shared_expert_add(enc, lw, n_tokens, proj_buf_);
 		} else {
+			perf_mark(enc, PerfOpBucket::FfnMlpOrExperts);
 			encode_dense_swiglu_body(enc, lw, n_tokens, proj_buf_);
 		}
+		perf_mark(enc, PerfOpBucket::LayerGlue);
 		encode_post_ffn_residual(enc, lw, n_tokens, proj_buf_);
 	}
 
-	void encode_full_layer_impl(id<MTLComputeCommandEncoder> enc,
+	void encode_full_layer_impl(id<MTLComputeCommandEncoder> &enc,
 				    const MetalLayerWeights &lw,
 				    MetalLayerState &st,
 				    const SlotBatchSpec &spec) const
@@ -8451,7 +8807,26 @@ private:
 	id<MTLLibrary>                    library_       = nil;
 	id<MTLLibrary>                    metal4_library_ = nil;
 	std::string                       metal4_status_;
-	std::vector<id<MTLCommandBuffer>> pending_cbs_;
+	std::vector<PendingCb>            pending_cbs_;
+
+	/* Unified profiler (null = off) and --profile-ops stage-boundary timestamp sampling */
+	PerfProfiler                     *profiler_      = nullptr;
+	id<MTLCounterSampleBuffer>        ts_sample_buf_ = nil;
+	MTLTimestamp                      cal_gpu0_      = 0u;
+	uint64_t                          cal_wall0_ns_  = 0u;
+	mutable std::vector<uint8_t>      ts_tags_;
+	mutable uint32_t                  ts_cursor_     = 0u;
+	mutable uint32_t                  ts_cb_base_    = 0u;
+	mutable uint8_t                   ts_cb_state_   = 0u;
+	mutable uint8_t                   ts_last_tag_   = kTsTagEnd;
+	mutable id<MTLCommandBuffer>      ts_cb_         = nil; /* borrowed: the command buffer being encoded */
+
+	/* Programmatic GPU trace capture (--metal-capture) */
+	std::string                       capture_path_;
+	int32_t                           capture_step_       = -1;
+	uint32_t                          capture_decode_idx_ = 0u;
+	bool                              capture_active_     = false;
+	bool                              capture_done_       = false;
 	mutable bool                      pending_error_ = false;
 	id<MTLBuffer>                     dummy_buf_     = nil;
 
