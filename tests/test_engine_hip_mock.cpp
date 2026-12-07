@@ -146,7 +146,9 @@ void write_minimal_qwen3_gguf(const TempFile &tf,
 			      GgmlType        dense_type = GgmlType::F32,
 			      uint32_t        d          = 32u,
 			      uint32_t        d_ff       = 64u,
-			      GgmlType        embd_type  = GgmlType::F32)
+			      GgmlType        embd_type  = GgmlType::F32,
+			      uint32_t        nh         = 2u,
+			      uint32_t        nkv        = 2u)
 {
 	std::vector<uint8_t> out;
 	auto push_pod = [&](auto v) {
@@ -169,7 +171,7 @@ void write_minimal_qwen3_gguf(const TempFile &tf,
 		push_pod(v);
 	};
 
-	const uint32_t nh = 2, nkv = 2, vocab = 16, n_layers = 2;
+	const uint32_t vocab = 16, n_layers = 2;
 
 	struct TSpec {
 		std::string name;
@@ -7646,9 +7648,9 @@ struct GraphDecodeFixture {
 	GgufFile    gguf;
 	ModelConfig cfg;
 
-	bool open(uint32_t head_dim = 64u)
+	bool open(uint32_t head_dim = 64u, uint32_t nh = 2u, uint32_t nkv = 2u)
 	{
-		write_minimal_qwen3_gguf(model_file, head_dim);
+		write_minimal_qwen3_gguf(model_file, head_dim, GgmlType::F32, 32u, 64u, GgmlType::F32, nh, nkv);
 		return gguf.open(model_file.path) == 0 && gguf.parse_model_config(cfg) == 0;
 	}
 
@@ -7693,7 +7695,8 @@ bool register_graph_signatures(void *mock)
 	       set_signature("rope_apply_ind", "ppuuuufu") == 0 &&
 	       set_signature("kv_cache_write_paged_ind", "ppppppuuuuuuuuu") == 0 &&
 	       set_signature("gqa_attention_paged_ind", "pppppppuuuuuuuuuuf") == 0 &&
-	       set_signature("gqa_attention_paged_splitk_ind", "pppppppuuuuuuuuuuf") == 0;
+	       set_signature("gqa_attention_paged_splitk_ind", "pppppppuuuuuuuuuuf") == 0 &&
+	       set_signature("gqa_attention_paged_splitk_gqa_ind", "pppppppuuuuuuuuuuf") == 0;
 }
 
 /* Argument index of d_step_args in the indirect kernels registered above. */
@@ -7984,6 +7987,195 @@ void test_hip_graph_split_k_shapes(const std::string &mock_lib_path,
 	CHECK_EQ(s->active_allocs, 0);
 }
 
+/* GQA-grouped Split-K FlashDecoding: eager & graph dispatch across group sizes / head_dims, 64-split cap, and fallbacks. */
+void test_hip_gqa_splitk_grouped(const std::string &mock_lib_path,
+				 const std::string &hsaco_path,
+				 mock_hip_state *(*get_state)(),
+				 void (*reset_state)())
+{
+	void *mock = dlopen(mock_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	CHECK(mock != nullptr);
+	CHECK(register_graph_signatures(mock));
+
+	auto count_launches = [](const mock_hip_state *s, const char *name) -> int {
+		int n = 0;
+		for (int i = 0; i < s->launch_log_count; i++) {
+			if (std::strcmp(s->launch_log[i].name, name) == 0)
+				n++;
+		}
+		return n;
+	};
+
+	/* 1. Eager GQA 4:1 (nh=8, nkv=2, hd=128): grouped Split-K with gx=2, gz=4 at pos=600, capped at 64 at pos=16383. */
+	{
+		GraphDecodeFixture fx;
+		fx.lib   = mock_lib_path;
+		fx.hsaco = hsaco_path;
+		CHECK(fx.open(128u, 8u, 2u));
+		ScopedGraphEnv off("1");
+		reset_state();
+		mock_hip_state *s = get_state();
+		auto hip = fx.backend(16384u, 1u);
+		CHECK(hip != nullptr);
+
+		s->launch_log_count = 0;
+		CHECK_EQ(fx.decode(*hip, 0u, 510u), 0);
+		CHECK_EQ(count_launches(s, "gqa_attention_paged"), 2);
+		CHECK_EQ(count_launches(s, "gqa_attention_paged_splitk_gqa"), 0);
+		CHECK_EQ(count_launches(s, "gqa_attention_paged_splitk"), 0);
+
+		s->launch_log_count = 0;
+		CHECK_EQ(fx.decode(*hip, 0u, 600u), 0);
+		CHECK_EQ(count_launches(s, "gqa_attention_paged_splitk_gqa"), 2);
+		CHECK_EQ(count_launches(s, "gqa_attention_paged_splitk"), 0);
+		CHECK_EQ(count_launches(s, "gqa_splitk_reduce"), 2);
+		for (int i = 0; i < s->launch_log_count; i++) {
+			const auto &r = s->launch_log[i];
+			if (std::strcmp(r.name, "gqa_attention_paged_splitk_gqa") == 0) {
+				CHECK_EQ(r.gx, 2u);
+				CHECK_EQ(r.gy, 1u);
+				CHECK_EQ(r.gz, 4u); /* 601 / 128 = 4 */
+				CHECK_EQ(r.bx, 128u);
+				CHECK_EQ(r.shared, 4u * 128u * sizeof(float));
+			} else if (std::strcmp(r.name, "gqa_splitk_reduce") == 0) {
+				CHECK_EQ(r.gx, 8u);
+				CHECK_EQ(r.gy, 1u);
+			}
+		}
+
+		s->launch_log_count = 0;
+		CHECK_EQ(fx.decode(*hip, 0u, 16383u), 0);
+		CHECK_EQ(count_launches(s, "gqa_attention_paged_splitk_gqa"), 2);
+		for (int i = 0; i < s->launch_log_count; i++) {
+			const auto &r = s->launch_log[i];
+			if (std::strcmp(r.name, "gqa_attention_paged_splitk_gqa") == 0) {
+				CHECK_EQ(r.gx, 2u);
+				CHECK_EQ(r.gz, 64u); /* kMaxGqaSplitK */
+			}
+		}
+
+		hip.reset();
+		CHECK_EQ(s->active_allocs, 0);
+	}
+
+	/* 2. Group-size selection across GQA ratios and head_dims: (nh=16,nkv=2,hd=64 -> gx=4), (nh=6,nkv=1,hd=256 -> gx=2). */
+	struct GroupCase { uint32_t hd, nh, nkv, exp_gx; };
+	const GroupCase cases[] = {
+		{64u,  16u, 2u, 4u}, /* gqa_ratio=8 -> grp_sz=4 -> 4 groups */
+		{256u,  6u, 1u, 2u}, /* gqa_ratio=6 -> grp_sz=3 -> 2 groups */
+	};
+	for (const GroupCase &c : cases) {
+		GraphDecodeFixture fx;
+		fx.lib   = mock_lib_path;
+		fx.hsaco = hsaco_path;
+		CHECK(fx.open(c.hd, c.nh, c.nkv));
+		ScopedGraphEnv off("1");
+		reset_state();
+		mock_hip_state *s = get_state();
+		auto hip = fx.backend(1024u, 1u);
+		CHECK(hip != nullptr);
+
+		s->launch_log_count = 0;
+		CHECK_EQ(fx.decode(*hip, 0u, 600u), 0);
+		CHECK_EQ(count_launches(s, "gqa_attention_paged_splitk_gqa"), 2);
+		for (int i = 0; i < s->launch_log_count; i++) {
+			const auto &r = s->launch_log[i];
+			if (std::strcmp(r.name, "gqa_attention_paged_splitk_gqa") == 0) {
+				CHECK_EQ(r.gx, c.exp_gx);
+				CHECK_EQ(r.shared, 4u * c.hd * sizeof(float));
+			}
+		}
+		hip.reset();
+		CHECK_EQ(s->active_allocs, 0);
+	}
+
+	/* 3. Non-standard head_dim=96 with GQA 4:1 falls back to ungrouped gqa_attention_paged_splitk. */
+	{
+		GraphDecodeFixture fx;
+		fx.lib   = mock_lib_path;
+		fx.hsaco = hsaco_path;
+		CHECK(fx.open(96u, 8u, 2u));
+		ScopedGraphEnv off("1");
+		reset_state();
+		mock_hip_state *s = get_state();
+		auto hip = fx.backend(1024u, 1u);
+		CHECK(hip != nullptr);
+
+		s->launch_log_count = 0;
+		CHECK_EQ(fx.decode(*hip, 0u, 600u), 0);
+		CHECK_EQ(count_launches(s, "gqa_attention_paged_splitk_gqa"), 0);
+		CHECK_EQ(count_launches(s, "gqa_attention_paged_splitk"), 2);
+		for (int i = 0; i < s->launch_log_count; i++) {
+			const auto &r = s->launch_log[i];
+			if (std::strcmp(r.name, "gqa_attention_paged_splitk") == 0) {
+				CHECK_EQ(r.gx, 8u);
+				CHECK_EQ(r.gz, 2u); /* ungrouped 601 / 256 = 2 */
+			}
+		}
+		hip.reset();
+		CHECK_EQ(s->active_allocs, 0);
+	}
+
+	/* 4. HIP Graph capture & replay with gqa_attention_paged_splitk_gqa_ind (nh=8, nkv=2, hd=128). */
+	{
+		GraphDecodeFixture fx;
+		fx.lib   = mock_lib_path;
+		fx.hsaco = hsaco_path;
+		CHECK(fx.open(128u, 8u, 2u));
+		ScopedGraphEnv on(nullptr);
+		reset_state();
+		mock_hip_state *s = get_state();
+		auto hip = fx.backend(1024u, 1u);
+		CHECK(hip != nullptr);
+
+		s->graph_node_log_count = 0;
+		s->copy_log_count       = 0;
+		CHECK_EQ(fx.decode(*hip, 0u, 600u), 0);
+		CHECK_EQ(s->captures, 1);
+		const DecodeStepArgs *dev = uploaded_step_args(s);
+		CHECK(dev != nullptr);
+		{
+			const auto nodes = graph_nodes(s);
+			CHECK_EQ(count_kernel(nodes, "gqa_attention_paged_splitk_gqa_ind"), 2);
+			CHECK_EQ(count_kernel(nodes, "gqa_attention_paged_splitk_ind"), 0);
+			CHECK_EQ(count_kernel(nodes, "gqa_splitk_reduce"), 2);
+			for (const NodeView &n : nodes) {
+				if (n.name != "gqa_attention_paged_splitk_gqa_ind")
+					continue;
+				CHECK_EQ(n.g[0], 2u);
+				CHECK_EQ(n.g[2], 4u);
+				CHECK_EQ(n.a[16], 4u); /* n_splits */
+				CHECK_EQ(n.a[kAttnStepArg], reinterpret_cast<uintptr_t>(dev));
+			}
+		}
+
+		/* Same split count (602 / 128 = 4) replays cached graph; 769 / 128 = 6 re-captures. */
+		CHECK_EQ(fx.decode(*hip, 0u, 601u), 0);
+		CHECK_EQ(s->captures, 1);
+		CHECK_EQ(s->graph_launches, 2);
+
+		s->graph_node_log_count = 0;
+		CHECK_EQ(fx.decode(*hip, 0u, 768u), 0);
+		CHECK_EQ(s->captures, 2);
+		{
+			const auto nodes = graph_nodes(s);
+			CHECK_EQ(count_kernel(nodes, "gqa_attention_paged_splitk_gqa_ind"), 2);
+			for (const NodeView &n : nodes) {
+				if (n.name == "gqa_attention_paged_splitk_gqa_ind") {
+					CHECK_EQ(n.g[0], 2u);
+					CHECK_EQ(n.g[2], 6u);
+					CHECK_EQ(n.a[16], 6u);
+				}
+			}
+		}
+		CHECK_EQ(s->illegal_capture_ops, 0);
+
+		hip.reset();
+		CHECK_EQ(s->live_graph_execs, 0);
+		CHECK_EQ(s->active_allocs, 0);
+	}
+}
+
 /* Every event that can change a buffer, weight or kernel choice a graph froze destroys all graphs. */
 void test_hip_graph_invalidation(const std::string &mock_lib_path,
 				 const std::string &hsaco_path,
@@ -8211,7 +8403,7 @@ void test_hip_graph_disabled_and_ineligible(const std::string &mock_lib_path,
 				ind_slots.push_back(i);
 		}
 	}
-	CHECK_EQ(ind_slots.size(), 4u); /* rope, KV write, attention, Split-K attention */
+	CHECK_EQ(ind_slots.size(), 5u); /* rope, KV write, attention, Split-K attention, GQA Split-K attention */
 	for (int slot : ind_slots) {
 		reset_state();
 		s->fail_get_fn_index = slot;
@@ -11364,6 +11556,7 @@ void run_tests(const std::string &mock_lib_path)
 	test_hip_graph_cache(mock_lib_path, get_state, reset_state);
 	test_hip_graph_decode(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_graph_split_k_shapes(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+	test_hip_gqa_splitk_grouped(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_graph_invalidation(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_graph_eager_fallback(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_graph_disabled_and_ineligible(mock_lib_path, elf_hsaco.path, get_state, reset_state);

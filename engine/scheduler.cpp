@@ -438,8 +438,8 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 			if (has_full_attention_layers(cfg)) {
 				/* Split-K FlashDecoding scratch (splitk_o_buf_ + splitk_ml_buf_) */
 				const uint64_t n_slots = static_cast<uint64_t>(effective_batch_slots(opts));
-				constexpr uint64_t kMaxSplitK = 32ull;
-				bytes += n_slots * static_cast<uint64_t>(cfg.n_heads) * kMaxSplitK *
+				constexpr uint64_t kMaxGqaSplitK = 64ull;
+				bytes += n_slots * static_cast<uint64_t>(cfg.n_heads) * kMaxGqaSplitK *
 					 (static_cast<uint64_t>(cfg.head_dim) + 2ull) * sizeof(float);
 			}
 		}

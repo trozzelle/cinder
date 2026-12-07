@@ -450,8 +450,10 @@ inline void *slot_ptr(void *base, uint32_t slot_id, size_t stride)
 }
 
 constexpr uint32_t kMaxSplitK         = 32u;
+constexpr uint32_t kMaxGqaSplitK      = 64u;
 constexpr uint32_t kSplitKMinSeq      = 512u;
 constexpr uint32_t kHipSplitKTargetWg = 128u; /* 2x 64 R9700 CUs */
+constexpr uint32_t kGqaSplitKTargetWg = 384u; /* ~4.7x 82 Ampere SMs / 6x 64 RDNA4 CUs */
 constexpr uint32_t kHipFlashAttnTileQ = 64u; /* query rows per gqa_paged_flash_* workgroup */
 
 /* Token-grouped MoE prefill: tile_m matches the 64x64 WMMA block, and moe_group_tokens (one 256-thread
@@ -556,7 +558,9 @@ int validate_mla_support(const ModelConfig &cfg, const ModelWeightManifest &mani
 inline uint32_t choose_split_k(uint32_t max_seq,
 			       uint32_t n_heads,
 			       uint32_t n_items,
-			       uint32_t target_wg)
+			       uint32_t target_wg,
+			       uint32_t max_splits = kMaxSplitK,
+			       uint32_t min_seq_per_split = 256u)
 {
 	if (max_seq < kSplitKMinSeq || n_heads == 0u || n_items == 0u)
 		return 1u;
@@ -564,8 +568,8 @@ inline uint32_t choose_split_k(uint32_t max_seq,
 	if (active_wg >= target_wg)
 		return 1u;
 	const uint32_t want   = static_cast<uint32_t>((target_wg + active_wg - 1u) / active_wg);
-	const uint32_t by_seq = max_seq / 256u;
-	return std::clamp(std::min(want, by_seq), 2u, kMaxSplitK);
+	const uint32_t by_seq = max_seq / min_seq_per_split;
+	return std::clamp(std::min(want, by_seq), 2u, max_splits);
 }
 
 /*
@@ -2993,6 +2997,7 @@ private:
 			{"gqa_attention",                     &HipBackend::fn_gqa_attn_},
 			{"gqa_attention_paged",               &HipBackend::fn_gqa_paged_},
 			{"gqa_attention_paged_splitk",        &HipBackend::fn_gqa_paged_splitk_},
+			{"gqa_attention_paged_splitk_gqa",    &HipBackend::fn_gqa_paged_splitk_gqa_},
 			{"gqa_splitk_reduce",                 &HipBackend::fn_gqa_splitk_reduce_},
 			{"swiglu_mul",                        &HipBackend::fn_swiglu_},
 			{"add_residual",                      &HipBackend::fn_add_res_},
@@ -3077,8 +3082,9 @@ private:
 		static const KernelSpec kGraphSpecs[] = {
 			{"rope_apply_ind",                 &HipBackend::fn_rope_ind_},
 			{"kv_cache_write_paged_ind",       &HipBackend::fn_kv_write_paged_ind_},
-			{"gqa_attention_paged_ind",        &HipBackend::fn_gqa_paged_ind_},
-			{"gqa_attention_paged_splitk_ind", &HipBackend::fn_gqa_paged_splitk_ind_},
+			{"gqa_attention_paged_ind",            &HipBackend::fn_gqa_paged_ind_},
+			{"gqa_attention_paged_splitk_ind",     &HipBackend::fn_gqa_paged_splitk_ind_},
+			{"gqa_attention_paged_splitk_gqa_ind", &HipBackend::fn_gqa_paged_splitk_gqa_ind_},
 		};
 		for (const auto &spec : kGraphSpecs) {
 			hipFunction_t &fn = this->*(spec.slot);
@@ -3257,11 +3263,35 @@ private:
 		return true;
 	}
 
+	uint32_t gqa_splitk_group_size() const
+	{
+		if (cfg_.n_kv_heads == 0u || cfg_.n_heads == 0u || (cfg_.n_heads % cfg_.n_kv_heads) != 0u)
+			return 1u;
+		const uint32_t hd = cfg_.head_dim;
+		if (hd != 64u && hd != 128u && hd != 256u)
+			return 1u;
+		const uint32_t r = cfg_.n_heads / cfg_.n_kv_heads;
+		if (r <= 4u)
+			return r;
+		if ((r % 4u) == 0u)
+			return 4u;
+		if ((r % 3u) == 0u)
+			return 3u;
+		if ((r % 2u) == 0u)
+			return 2u;
+		return 1u;
+	}
+
 	/* Attention split count for n_items queries over max_seq cached rows (1 = one pass). */
 	uint32_t attention_split_count(uint32_t n_items, uint32_t max_seq) const
 	{
-		if (n_items <= splitk_max_items_ && splitk_o_buf_ && splitk_ml_buf_)
+		if (n_items <= splitk_max_items_ && splitk_o_buf_ && splitk_ml_buf_) {
+			const uint32_t grp_sz = gqa_splitk_group_size();
+			if (grp_sz >= 2u && fn_gqa_paged_splitk_gqa_)
+				return choose_split_k(max_seq, cfg_.n_heads / grp_sz, n_items,
+						      kGqaSplitKTargetWg, kMaxGqaSplitK, 128u);
 			return choose_split_k(max_seq, cfg_.n_heads, n_items, kHipSplitKTargetWg);
+		}
 		return 1u;
 	}
 
@@ -5715,18 +5745,39 @@ private:
 				      has_gate, batched_u, attn_scale);
 		}
 
-		int rc = ind ? launch3d(fn_gqa_paged_splitk_ind_, nh, n_items, n_splits, 128u, sh,
-					q_in, k_pool, v_pool, block_table_buf_,
-					splitk_o_buf_, splitk_ml_buf_, d_step_args_,
-					n_items, nh, nkvh, hd,
-					max_blks, kv_tk, kv_tv, k_rb, v_rb,
-					n_splits, attn_scale)
-			     : launch3d(fn_gqa_paged_splitk_, nh, n_items, n_splits, 128u, sh,
-					q_in, k_pool, v_pool, block_table_buf_,
-					splitk_o_buf_, splitk_ml_buf_, slots_p, pos_p,
-					n_items, nh, nkvh, hd, slot_id, pos_base,
-					max_blks, kv_tk, kv_tv, k_rb, v_rb,
-					batched_u, n_splits, attn_scale);
+		const uint32_t grp_sz          = gqa_splitk_group_size();
+		const bool     use_gqa_grouped = (grp_sz >= 2u) &&
+						 (ind ? (fn_gqa_paged_splitk_gqa_ind_ != nullptr)
+						      : (fn_gqa_paged_splitk_gqa_ != nullptr));
+		int rc = 0;
+		if (use_gqa_grouped) {
+			const uint32_t n_groups = nh / grp_sz;
+			rc = ind ? launch3d(fn_gqa_paged_splitk_gqa_ind_, n_groups, n_items, n_splits, 128u, sh,
+					    q_in, k_pool, v_pool, block_table_buf_,
+					    splitk_o_buf_, splitk_ml_buf_, d_step_args_,
+					    n_items, nh, nkvh, hd,
+					    max_blks, kv_tk, kv_tv, k_rb, v_rb,
+					    n_splits, attn_scale)
+				 : launch3d(fn_gqa_paged_splitk_gqa_, n_groups, n_items, n_splits, 128u, sh,
+					    q_in, k_pool, v_pool, block_table_buf_,
+					    splitk_o_buf_, splitk_ml_buf_, slots_p, pos_p,
+					    n_items, nh, nkvh, hd, slot_id, pos_base,
+					    max_blks, kv_tk, kv_tv, k_rb, v_rb,
+					    batched_u, n_splits, attn_scale);
+		} else {
+			rc = ind ? launch3d(fn_gqa_paged_splitk_ind_, nh, n_items, n_splits, 128u, sh,
+					    q_in, k_pool, v_pool, block_table_buf_,
+					    splitk_o_buf_, splitk_ml_buf_, d_step_args_,
+					    n_items, nh, nkvh, hd,
+					    max_blks, kv_tk, kv_tv, k_rb, v_rb,
+					    n_splits, attn_scale)
+				 : launch3d(fn_gqa_paged_splitk_, nh, n_items, n_splits, 128u, sh,
+					    q_in, k_pool, v_pool, block_table_buf_,
+					    splitk_o_buf_, splitk_ml_buf_, slots_p, pos_p,
+					    n_items, nh, nkvh, hd, slot_id, pos_base,
+					    max_blks, kv_tk, kv_tv, k_rb, v_rb,
+					    batched_u, n_splits, attn_scale);
+		}
 		if (rc != 0)
 			return rc;
 		return launch(fn_gqa_splitk_reduce_, nh, n_items, 128u, 0u,
@@ -7716,13 +7767,13 @@ private:
 		if (want_splitk) {
 			/*
 			 * Split-K decode scratch: one normalized partial per (item, head, split). GQA partials are
-			 * head_dim wide for plan.max_slots items and kMaxSplitK splits; MLA partials are kv_lora_rank
+			 * head_dim wide for plan.max_slots items and kMaxGqaSplitK splits; MLA partials are kv_lora_rank
 			 * wide (the latent output) for up to mla_abs_items() items and the largest split count
 			 * choose_split_k() can pick for n_heads.
 			 */
 			const bool     mla      = cfg_.uses_mla();
 			const uint64_t n_items  = mla ? mla_abs_items() : plan.max_slots;
-			const uint64_t n_splits = mla ? mla_split_capacity() : kMaxSplitK;
+			const uint64_t n_splits = mla ? mla_split_capacity() : kMaxGqaSplitK;
 			const uint64_t o_dim    = mla ? cfg_.mla.kv_lora_rank : cfg_.head_dim;
 			uint64_t sh = 0u, shs = 0u, shsd = 0u, ob = 0u, mlb = 0u;
 			if (__builtin_mul_overflow(n_items, static_cast<uint64_t>(cfg_.n_heads), &sh) ||
@@ -8138,8 +8189,9 @@ private:
 	hipFunction_t fn_rope_batched_      = nullptr;
 	hipFunction_t fn_kv_write_paged_    = nullptr;
 	hipFunction_t fn_gqa_paged_         = nullptr;
-	hipFunction_t fn_gqa_paged_splitk_  = nullptr;
-	hipFunction_t fn_gqa_splitk_reduce_ = nullptr;
+	hipFunction_t fn_gqa_paged_splitk_     = nullptr;
+	hipFunction_t fn_gqa_paged_splitk_gqa_ = nullptr;
+	hipFunction_t fn_gqa_splitk_reduce_    = nullptr;
 	hipFunction_t fn_conv1d_batched_    = nullptr;
 	hipFunction_t fn_deltanet_batched_  = nullptr;
 	hipFunction_t fn_moe_group_         = nullptr;
@@ -8156,6 +8208,7 @@ private:
 	hipFunction_t fn_kv_write_paged_ind_       = nullptr;
 	hipFunction_t fn_gqa_paged_ind_            = nullptr;
 	hipFunction_t fn_gqa_paged_splitk_ind_     = nullptr;
+	hipFunction_t fn_gqa_paged_splitk_gqa_ind_ = nullptr;
 
 	/* DeepSeek-family MLA (mla_ops.hip): rope, compressed-KV commit / gather, absorbed Split-K decode, flash prefill, routing */
 	hipFunction_t fn_mla_rope_                 = nullptr;
