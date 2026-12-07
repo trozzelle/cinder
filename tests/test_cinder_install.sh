@@ -343,37 +343,64 @@ grep -q 'venv_matches_pins' "$ROOT/scripts/build-radv.sh" ||
   fail "build-radv.sh must verify cached venv package versions"
 
 # 10. Binary release installer (scripts/install-release.sh) offline tests
-echo "  [10/10] testing scripts/install-release.sh (dry-run, valid install, upgrade, tamper rejection)"
+echo "  [10/10] testing scripts/install-release.sh (rendered, relative prefix, dangling symlink, tamper)"
 sh -n "$ROOT/scripts/install-release.sh" || fail "POSIX sh syntax error in scripts/install-release.sh"
 
-REL_DRY="$(sh "$ROOT/scripts/install-release.sh" --version 0.1.0-test --dry-run)"
-grep -q "cinder-0.1.0-test-macos-arm64.tar.gz" <<<"$REL_DRY" || fail "install-release dry-run missing archive name"
+RENDERED_INSTALL="$TMP_ROOT/install.sh"
+sed \
+  -e 's|@VERSION@|0.1.0-test|g' \
+  -e 's|@GITHUB_REPO@|trozzelle/cinder|g' \
+  "$ROOT/scripts/install-release.sh" > "$RENDERED_INSTALL"
+sh -n "$RENDERED_INSTALL" || fail "rendered install.sh failed sh -n"
+if grep -qE '@[A-Z0-9_]+@' "$RENDERED_INSTALL"; then
+  fail "rendered install.sh still contains unreplaced placeholder"
+fi
 
-REL_PREFIX="$TMP_ROOT/rel_prefix"
+REL_DRY="$(sh "$RENDERED_INSTALL" --dry-run)"
+grep -q "cinder-0.1.0-test-macos-arm64.tar.gz" <<<"$REL_DRY" || fail "rendered install.sh dry-run missing archive name"
+
+# Rendered install.sh installs default pinned version without --version and resolves relative --prefix
 REL_BIN="$TMP_ROOT/rel_bin"
-CINDER_RELEASE_BASE_URL="file://$TMP_DIST" \
-  sh "$ROOT/scripts/install-release.sh" --version "0.1.0-test" --prefix "$REL_PREFIX" --bin-dir "$REL_BIN" >/dev/null
+mkdir -p "$TMP_ROOT/rel_cwd" "$REL_BIN" "$TMP_ROOT/dummy_dir"
+# Pre-create a symlink-to-directory at $REL_BIN/cinder to verify ln -sfn replaces it safely
+ln -s "$TMP_ROOT/dummy_dir" "$REL_BIN/cinder"
+(cd "$TMP_ROOT/rel_cwd" && \
+  CINDER_RELEASE_BASE_URL="file://$TMP_DIST" \
+  sh "$RENDERED_INSTALL" --prefix "./rel_prefix" --bin-dir "$REL_BIN" >/dev/null)
+REL_PREFIX="$TMP_ROOT/rel_cwd/rel_prefix"
 [[ -L "$REL_BIN/cinder" ]] || fail "install-release.sh did not create symlink"
+[[ "$(readlink "$REL_BIN/cinder")" == /* ]] || fail "relative --prefix produced non-absolute symlink target"
+[[ ! -e "$TMP_ROOT/dummy_dir/cinder" ]] || fail "ln -sfn followed existing directory symlink"
 rel_ver="$(cd /tmp && "$REL_BIN/cinder" --version)"
 grep -q "0.1.0-test" <<<"$rel_ver" || fail "installed release binary --version mismatch: $rel_ver"
 
-# Re-running install-release.sh upgrades cleanly in place
+# Re-running install-release.sh upgrades cleanly in place and replaces dangling symlink prefixes
 CINDER_RELEASE_BASE_URL="file://$TMP_DIST" \
-  sh "$ROOT/scripts/install-release.sh" --version "0.1.0-test" --prefix "$REL_PREFIX" --bin-dir "$REL_BIN" >/dev/null
+  sh "$RENDERED_INSTALL" --prefix "$REL_PREFIX" --bin-dir "$REL_BIN" >/dev/null
 [[ -x "$REL_PREFIX/bin/cinder" ]] || fail "in-place upgrade lost bin/cinder"
 
-# Tampered tarball must fail SHA-256 check and leave prefix untouched
+DANGLING_PREFIX="$TMP_ROOT/dangling_prefix"
+ln -s "$TMP_ROOT/does_not_exist" "$DANGLING_PREFIX"
+CINDER_RELEASE_BASE_URL="file://$TMP_DIST" \
+  sh "$RENDERED_INSTALL" --prefix "$DANGLING_PREFIX" --no-symlink >/dev/null
+[[ -d "$DANGLING_PREFIX" && ! -L "$DANGLING_PREFIX" && -x "$DANGLING_PREFIX/bin/cinder" ]] ||
+  fail "install-release.sh did not replace dangling symlink prefix"
+
+# Tampered tarball must fail SHA-256 check, leave prefix untouched, and leak zero temp dirs
 TAMPER_DIST="$TMP_ROOT/tamper_dist"
 mkdir -p "$TAMPER_DIST"
 cp "$TMP_DIST/SHA256SUMS" "$TAMPER_DIST/SHA256SUMS"
 printf 'tampered release archive\n' > "$TAMPER_DIST/cinder-0.1.0-test-macos-arm64.tar.gz"
 TAMPER_REL_PREFIX="$TMP_ROOT/tamper_rel_prefix"
-if rel_bad_out="$(CINDER_RELEASE_BASE_URL="file://$TAMPER_DIST" \
-    sh "$ROOT/scripts/install-release.sh" --version "0.1.0-test" --prefix "$TAMPER_REL_PREFIX" --no-symlink 2>&1)"; then
+REL_TMP_SANDBOX="$TMP_ROOT/rel_tmp_sandbox"
+mkdir -p "$REL_TMP_SANDBOX"
+if rel_bad_out="$(TMPDIR="$REL_TMP_SANDBOX" CINDER_RELEASE_BASE_URL="file://$TAMPER_DIST" \
+    sh "$RENDERED_INSTALL" --prefix "$TAMPER_REL_PREFIX" --no-symlink 2>&1)"; then
   fail "install-release.sh should reject tampered archive"
 fi
 grep -q "SHA-256 mismatch" <<<"$rel_bad_out" || fail "expected SHA-256 mismatch from install-release.sh, got: $rel_bad_out"
 [[ ! -e "$TAMPER_REL_PREFIX" ]] || fail "install-release.sh must not create prefix on SHA-256 mismatch"
+[[ -z "$(ls -A "$REL_TMP_SANDBOX")" ]] || fail "install-release.sh leaked temp dir on SHA-256 mismatch"
 
 # Invalid version / repo inputs must fail
 if sh "$ROOT/scripts/install-release.sh" --version "../bad" --dry-run >/dev/null 2>&1; then

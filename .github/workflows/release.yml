@@ -246,6 +246,7 @@ jobs:
             echo "error: unreplaced placeholder in dist/install.sh" >&2
             exit 1
           fi
+          (cd dist && shasum -a 256 cinder.rb install.sh >> SHA256SUMS && shasum -a 256 -c SHA256SUMS)
           echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
 
       - name: Upload release artifacts

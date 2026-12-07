@@ -68,12 +68,17 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-# Normalize and validate PREFIX and BIN_DIR.
+# Normalize and validate PREFIX and BIN_DIR (resolve relative paths to absolute).
 while [ "$PREFIX" != "/" ] && [ "${PREFIX%/}" != "$PREFIX" ]; do
   PREFIX="${PREFIX%/}"
 done
 case "$PREFIX" in
-  ""|"/") die "invalid --prefix: '$PREFIX'" ;;
+  ""|"/"|"."|"..") die "invalid --prefix: '$PREFIX'" ;;
+  /*) ;;
+  *)  PREFIX="$(pwd)/${PREFIX}" ;;
+esac
+case "$(basename "$PREFIX")" in
+  ""|"."|"..") die "invalid --prefix: '$PREFIX'" ;;
 esac
 
 while [ "$BIN_DIR" != "/" ] && [ "${BIN_DIR%/}" != "$BIN_DIR" ]; do
@@ -81,8 +86,9 @@ while [ "$BIN_DIR" != "/" ] && [ "${BIN_DIR%/}" != "$BIN_DIR" ]; do
 done
 case "$BIN_DIR" in
   "") die "invalid --bin-dir" ;;
+  /*) ;;
+  *)  BIN_DIR="$(pwd)/${BIN_DIR}" ;;
 esac
-
 # Validate CINDER_REPO (owner/repo, no path traversal).
 if ! printf '%s\n' "$CINDER_REPO" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
   die "invalid CINDER_REPO '$CINDER_REPO' (expected owner/repo)"
@@ -168,8 +174,8 @@ cleanup() {
   if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
     rm -rf "$STAGE_DIR"
   fi
-  if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
-    if [ ! -e "$PREFIX" ]; then
+  if [ -n "$BACKUP_DIR" ] && { [ -e "$BACKUP_DIR" ] || [ -L "$BACKUP_DIR" ]; }; then
+    if [ ! -e "$PREFIX" ] && [ ! -L "$PREFIX" ]; then
       mv "$BACKUP_DIR" "$PREFIX" 2>/dev/null || true
     else
       rm -rf "$BACKUP_DIR" 2>/dev/null || true
@@ -203,6 +209,8 @@ printf '  verified: %s\n' "$ACTUAL_SHA"
 step "Installing into ${PREFIX}"
 PREFIX_PARENT="$(dirname "$PREFIX")"
 mkdir -p "$PREFIX_PARENT"
+PREFIX_PARENT="$(cd "$PREFIX_PARENT" && pwd)"
+PREFIX="${PREFIX_PARENT}/$(basename "$PREFIX")"
 STAGE_DIR="${PREFIX}.tmp.$$"
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
@@ -213,23 +221,23 @@ if [ ! -x "${STAGE_DIR}/bin/cinder" ]; then
   die "extracted archive is missing executable bin/cinder"
 fi
 
-if [ -e "$PREFIX" ]; then
+if [ -e "$PREFIX" ] || [ -L "$PREFIX" ]; then
   BACKUP_DIR="${PREFIX}.bak.$$"
   rm -rf "$BACKUP_DIR"
   mv "$PREFIX" "$BACKUP_DIR"
 fi
 mv "$STAGE_DIR" "$PREFIX"
 STAGE_DIR=""
-if [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ]; then
+if [ -n "$BACKUP_DIR" ] && { [ -e "$BACKUP_DIR" ] || [ -L "$BACKUP_DIR" ]; }; then
   rm -rf "$BACKUP_DIR"
   BACKUP_DIR=""
 fi
 
 if [ "$NO_SYMLINK" -eq 0 ]; then
   mkdir -p "$BIN_DIR"
-  ln -sf "${PREFIX}/bin/cinder" "${BIN_DIR}/cinder"
+  BIN_DIR="$(cd "$BIN_DIR" && pwd)"
+  ln -sfn "${PREFIX}/bin/cinder" "${BIN_DIR}/cinder"
 fi
-
 INSTALLED_VER="$("${PREFIX}/bin/cinder" --version 2>/dev/null || echo "cinder ${VERSION}")"
 
 step "Cinder installed"
