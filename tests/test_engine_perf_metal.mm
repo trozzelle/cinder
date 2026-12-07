@@ -109,7 +109,8 @@ struct RunResult {
 };
 
 void run_engine(const std::string &model, bool profile, bool profile_ops, RunResult &out,
-		const std::string &capture_path = std::string(), int32_t capture_step = 0)
+		const std::string &capture_path = std::string(), int32_t capture_step = 0,
+		bool dump_logits = false)
 {
 	EngineOptions opts;
 	opts.mode               = ExecMode::SingleMetal;
@@ -117,12 +118,12 @@ void run_engine(const std::string &model, bool profile, bool profile_ops, RunRes
 	opts.context_len        = 64u;
 	opts.max_tokens         = 6u;
 	opts.temperature        = 0.0f;
+	opts.dump_logits        = dump_logits;
 	opts.prefix_cache_slots = 0u;
 	opts.profile            = profile;
 	opts.profile_ops        = profile_ops;
 	opts.metal_capture_path = capture_path;
 	opts.metal_capture_step = capture_step;
-
 	DualGpuEngine eng;
 	std::string err;
 	CHECK(eng.init(opts, &err) == 0, "DualGpuEngine::init failed: " + err);
@@ -161,11 +162,13 @@ double sum_buckets(const JsonValue &j, const char *section)
 
 void test_profile_parity_and_counters(const std::string &model)
 {
-	RunResult off, on;
+	RunResult off, on, on_dump;
 	run_engine(model, false, false, off);
 	run_engine(model, true, false, on);
+	run_engine(model, true, false, on_dump, std::string(), 0, /*dump_logits=*/true);
 	CHECK(!off.ids.empty(), "expected generated tokens");
 	CHECK(off.ids == on.ids, "--profile must not change generated tokens");
+	CHECK(off.ids == on_dump.ids, "--dump-logits host fallback must match GPU sampling tokens");
 	CHECK(on.profiled, "profiled run must expose a profiler");
 
 	const JsonValue *m = on.json.find("metal");
@@ -175,9 +178,14 @@ void test_profile_parity_and_counters(const std::string &model)
 	CHECK(m->find("cb_commits")->as_int() > 0, "metal.cb_commits must be > 0");
 	CHECK(m->find("encoders")->as_int() > 0, "metal.encoders must be > 0");
 	CHECK(m->find("gpu_active_ms")->as_double() > 0.0, "metal.gpu_active_ms must be > 0");
-	CHECK(m->find("logits_memcpy_bytes")->as_int() > 0, "metal.logits_memcpy_bytes must be > 0");
+	CHECK(m->find("logits_memcpy_bytes")->as_int() == 0,
+	      "GPU-sampled greedy run must avoid host logits memcpy");
 	CHECK(!m->find("op_timing_available")->as_bool(), "op timing must stay off without --profile-ops");
 	CHECK(on.json.find("stages_decode")->find("d2h_logits_ms") != nullptr, "d2h_logits stage missing");
+
+	const JsonValue *md = on_dump.json.find("metal");
+	CHECK(md != nullptr && md->find("logits_memcpy_bytes")->as_int() > 0,
+	      "dump_logits run must account host logits memcpy bytes");
 }
 
 void test_profile_ops_parity_and_buckets(const std::string &model)
