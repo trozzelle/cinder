@@ -86,14 +86,15 @@ else
   echo "    applied $(basename "$PATCH")"
 fi
 
+PNPM_VERSION="10.30.3"
 PNPM_BIN="$(command -v pnpm || true)"
 if [[ -z "$PNPM_BIN" ]]; then
   PNPM_BIN="$TOOLS_DIR/pnpm/node_modules/.bin/pnpm"
-  if [[ ! -x "$PNPM_BIN" ]]; then
+  if [[ ! -x "$PNPM_BIN" ]] || [[ "$("$PNPM_BIN" --version 2>/dev/null || true)" != "$PNPM_VERSION" ]]; then
     command -v npm >/dev/null || die "neither pnpm nor npm found (brew install node)"
-    step "Installing local pnpm for loom-serve web dashboard"
+    step "Installing local pnpm@${PNPM_VERSION} for loom-serve web dashboard"
     mkdir -p "$TOOLS_DIR/pnpm"
-    npm --prefix "$TOOLS_DIR/pnpm" install --no-audit --no-fund pnpm@10
+    npm --prefix "$TOOLS_DIR/pnpm" install --no-audit --no-fund --save-exact "pnpm@${PNPM_VERSION}"
   fi
 fi
 

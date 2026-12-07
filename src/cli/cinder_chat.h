@@ -36,6 +36,7 @@ struct ChatOptions {
 	std::string              tools_json_raw;   /* --tools: validated JSON array of OpenAI tool definitions */
 	std::string              tool_choice;      /* --tool-choice: auto | required | none | <function name> */
 	bool                     show_stats       = false;  /* --stats */
+	bool                     no_pull          = false;  /* --no-pull: never auto-pull an uncached model */
 	bool                     help             = false;
 	std::vector<std::string> serve_args;       /* flags after -- */
 };

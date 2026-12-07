@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -1698,4 +1699,68 @@ void cinder_client_close(struct cinder_client *cli)
 	pthread_cond_destroy(&cli->close_cv);
 	pthread_mutex_destroy(&cli->lock);
 	free(cli);
+}
+
+static pthread_mutex_t g_listen_umask_lock = PTHREAD_MUTEX_INITIALIZER;
+
+int cinder_wire_listen_unix(const char *sock_path, int backlog)
+{
+	struct sockaddr_un addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	if (!sock_path || !sock_path[0] || strlen(sock_path) >= sizeof(addr.sun_path)) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (backlog <= 0)
+		backlog = 32;
+
+	struct stat st;
+	if (lstat(sock_path, &st) == 0) {
+		if (!S_ISSOCK(st.st_mode)) {
+			errno = EEXIST;
+			return -1;
+		}
+		if (st.st_uid != geteuid()) {
+			errno = EACCES;
+			return -1;
+		}
+		if (unlink(sock_path) != 0 && errno != ENOENT)
+			return -1;
+	} else if (errno != ENOENT) {
+		return -1;
+	}
+
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0)
+		return -1;
+	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+	strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+	pthread_mutex_lock(&g_listen_umask_lock);
+	mode_t prev_umask = umask(0077);
+	int brc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+	int berr = errno;
+	umask(prev_umask);
+	pthread_mutex_unlock(&g_listen_umask_lock);
+	if (brc != 0) {
+		close(fd);
+		errno = berr;
+		return -1;
+	}
+	if (chmod(sock_path, 0600) != 0) {
+		int cerr = errno;
+		close(fd);
+		unlink(sock_path);
+		errno = cerr;
+		return -1;
+	}
+	if (listen(fd, backlog) != 0) {
+		int lerr = errno;
+		close(fd);
+		unlink(sock_path);
+		errno = lerr;
+		return -1;
+	}
+	return fd;
 }

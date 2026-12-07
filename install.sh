@@ -21,7 +21,8 @@ DRY_RUN=0
 STAGE_EXISTING=0
 
 TINYGPU_PINNED_COMMIT="c0d024f9ff0e1dc8fdf217f255da7101d91e8323"
-TINYGPU_ZIP_URL="https://github.com/tinygrad/tinygpu_releases/raw/${TINYGPU_PINNED_COMMIT}/TinyGPU.zip"
+TINYGPU_ZIP_SHA256="0c47285e2232643210555cf30ce08289b9e55da261c300e0c82e8448a359a21f"
+TINYGPU_ZIP_URL="${CINDER_TINYGPU_ZIP_URL:-https://github.com/tinygrad/tinygpu_releases/raw/${TINYGPU_PINNED_COMMIT}/TinyGPU.zip}"
 TINYGPU_TEAM_ID="9YG3G8543N"
 TINYGPU_APP="/Applications/TinyGPU.app"
 if [[ -n "${CINDER_TINYGPU_APP:-}" ]]; then
@@ -209,7 +210,8 @@ if (( DRY_RUN )); then
     fi
     echo "    4. Stock Apple-signed TinyGPU.app (TeamIdentifier=${TINYGPU_TEAM_ID})"
     echo "       Pinned URL: ${TINYGPU_ZIP_URL}"
-    echo "       Verify codesign --verify --deep --strict + ditto into ${TINYGPU_APP}"
+    echo "       Pinned SHA-256: ${TINYGPU_ZIP_SHA256}"
+    echo "       Verify SHA-256 + codesign --verify --deep --strict + ditto into ${TINYGPU_APP}"
   fi
   echo "  Upstream:   third_party/mac_linuxgpu (auto-fetched at pinned commit if missing)"
   echo "  Stage cmd:  bash scripts/install-prefix.sh ${INSTALL_PREFIX_ARGS[*]}"
@@ -219,6 +221,14 @@ fi
 # ---------------------------------------------------------------------------
 # Prerequisite installation (unless --no-deps)
 # ---------------------------------------------------------------------------
+_TINYGPU_TMP_DIR=""
+cleanup_tinygpu_tmp() {
+  if [[ -n "$_TINYGPU_TMP_DIR" ]]; then
+    rm -rf "$_TINYGPU_TMP_DIR"
+    _TINYGPU_TMP_DIR=""
+  fi
+}
+
 install_tinygpu_app() {
   if [[ -d "$TINYGPU_APP" ]]; then
     echo "    TinyGPU.app already present at $TINYGPU_APP"
@@ -226,18 +236,21 @@ install_tinygpu_app() {
   fi
 
   step "Installing unmodified Apple-signed TinyGPU.app"
-  local tmp_dir
-  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/cinder-tinygpu.XXXXXX")"
-  trap 'rm -rf "$tmp_dir"' RETURN
-
-  local zip_path="$tmp_dir/TinyGPU.zip"
-  local stage_dir="$tmp_dir/stage"
+  _TINYGPU_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cinder-tinygpu.XXXXXX")"
+  trap cleanup_tinygpu_tmp EXIT
+  local zip_path="$_TINYGPU_TMP_DIR/TinyGPU.zip"
+  local stage_dir="$_TINYGPU_TMP_DIR/stage"
   mkdir -p "$stage_dir"
 
   echo "    Downloading pinned TinyGPU.zip (${TINYGPU_PINNED_COMMIT})..."
   /usr/bin/curl -fsSL "$TINYGPU_ZIP_URL" -o "$zip_path"
+  echo "    Verifying TinyGPU.zip SHA-256..."
+  local actual_sha256
+  actual_sha256="$(/usr/bin/shasum -a 256 "$zip_path" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+  if [[ "$actual_sha256" != "$TINYGPU_ZIP_SHA256" ]]; then
+    die "TinyGPU.zip SHA-256 mismatch (expected ${TINYGPU_ZIP_SHA256}, got ${actual_sha256}); refusing to extract"
+  fi
   /usr/bin/ditto -xk "$zip_path" "$stage_dir"
-
   local staged_app="$stage_dir/TinyGPU.app"
   [[ -d "$staged_app" ]] || die "TinyGPU.zip did not contain TinyGPU.app"
 
@@ -270,6 +283,7 @@ install_tinygpu_app() {
   else
     echo "    Warning: TinyGPU install returned exit code $rc (continuing; check with 'cinder doctor')." >&2
   fi
+  cleanup_tinygpu_tmp
 }
 
 if (( NO_DEPS == 0 )); then
