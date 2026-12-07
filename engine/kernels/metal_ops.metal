@@ -2198,3 +2198,457 @@ kernel void scope_steer_apply_row(device float              *hidden    [[buffer(
 			row[i] += add_vec[i];
 	}
 }
+
+/* -------------------------------------------------------------------------- */
+/* GPU token sampling (Ring 1): 2-stage exact greedy / top-k + top-p sampler  */
+/*   Pass 1: grid (64, out_tokens, 1), tg (256, 1, 1)                         */
+/*   Pass 2: grid (1,  out_tokens, 1), tg (64,  1, 1)                         */
+/* -------------------------------------------------------------------------- */
+
+struct GpuSampleSpec {
+	float temperature;
+	uint  top_k;
+	float top_p;
+	float u;
+};
+
+struct GpuSampleParams {
+	uint vocab_size;
+	uint out_tokens;
+	uint pad0;
+	uint pad1;
+};
+
+constant uint kGpuSampleBlocks     = 64u;
+constant uint kGpuSampleMaxTopK    = 64u;
+constant uint kGpuSampleInvalidIdx = 0xFFFFFFFFu;
+
+/* Bitwise IEEE-754 predicates remain exact when Metal fast-math is enabled. */
+inline bool gs_isnan(float v)
+{
+	return (as_type<uint>(v) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
+inline bool gs_isfinite(float v)
+{
+	return (as_type<uint>(v) & 0x7FFFFFFFu) < 0x7F800000u;
+}
+
+inline bool gs_is_pos_inf(float v)
+{
+	return as_type<uint>(v) == 0x7F800000u;
+}
+
+inline void gs_tg_argmax(float l_val,
+			 uint  l_idx,
+			 uint  sg,
+			 uint  lane,
+			 uint  n_sg,
+			 threadgroup float *tg_val,
+			 threadgroup uint  *tg_idx,
+			 thread float &out_val,
+			 thread uint  &out_idx)
+{
+	const float sg_val = simd_max(l_val);
+	const uint  sg_idx = simd_min((l_idx != kGpuSampleInvalidIdx && l_val == sg_val)
+					      ? l_idx : kGpuSampleInvalidIdx);
+	if (lane == 0u) {
+		tg_val[sg] = sg_val;
+		tg_idx[sg] = sg_idx;
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (sg == 0u) {
+		const float v  = (lane < n_sg) ? tg_val[lane] : -INFINITY;
+		const uint  i  = (lane < n_sg) ? tg_idx[lane] : kGpuSampleInvalidIdx;
+		const float gv = simd_max(v);
+		const uint  gi = simd_min((i != kGpuSampleInvalidIdx && v == gv)
+						  ? i : kGpuSampleInvalidIdx);
+		if (lane == 0u) {
+			tg_val[0] = gv;
+			tg_idx[0] = gi;
+		}
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	out_val = tg_val[0];
+	out_idx = tg_idx[0];
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+inline float gs_tg_max(float l_val,
+		       uint  sg,
+		       uint  lane,
+		       uint  n_sg,
+		       threadgroup float *tg_buf)
+{
+	const float sg_v = simd_max(l_val);
+	if (lane == 0u)
+		tg_buf[sg] = sg_v;
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (sg == 0u) {
+		const float v  = (lane < n_sg) ? tg_buf[lane] : -INFINITY;
+		const float gv = simd_max(v);
+		if (lane == 0u)
+			tg_buf[0] = gv;
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	const float res = tg_buf[0];
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	return res;
+}
+
+inline float gs_tg_sum_f32(float l_val,
+			   uint  sg,
+			   uint  lane,
+			   uint  n_sg,
+			   threadgroup float *tg_buf)
+{
+	const float sg_v = simd_sum(l_val);
+	if (lane == 0u)
+		tg_buf[sg] = sg_v;
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (sg == 0u) {
+		const float v  = (lane < n_sg) ? tg_buf[lane] : 0.0f;
+		const float gv = simd_sum(v);
+		if (lane == 0u)
+			tg_buf[0] = gv;
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	const float res = tg_buf[0];
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	return res;
+}
+
+inline uint gs_tg_sum_u32(uint l_val,
+			  uint sg,
+			  uint lane,
+			  uint n_sg,
+			  threadgroup uint *tg_buf)
+{
+	const uint sg_v = simd_sum(l_val);
+	if (lane == 0u)
+		tg_buf[sg] = sg_v;
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (sg == 0u) {
+		const uint v  = (lane < n_sg) ? tg_buf[lane] : 0u;
+		const uint gv = simd_sum(v);
+		if (lane == 0u)
+			tg_buf[0] = gv;
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	const uint res = tg_buf[0];
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	return res;
+}
+
+kernel void gpu_sample_pass1(device const float         *logits   [[buffer(0)]],
+			     device const GpuSampleSpec *specs    [[buffer(1)]],
+			     device float               *blk_max  [[buffer(2)]],
+			     device float               *blk_sum  [[buffer(3)]],
+			     device float               *blk_vals [[buffer(4)]],
+			     device uint                *blk_ids  [[buffer(5)]],
+			     constant GpuSampleParams   &p        [[buffer(6)]],
+			     uint2 tgid                           [[threadgroup_position_in_grid]],
+			     uint tid                             [[thread_index_in_threadgroup]],
+			     uint2 tg_size2                       [[threads_per_threadgroup]],
+			     uint sg                              [[simdgroup_index_in_threadgroup]],
+			     uint lane                            [[thread_index_in_simdgroup]],
+			     uint n_sg                            [[simdgroups_per_threadgroup]])
+{
+	const uint tg_size = tg_size2.x;
+	const uint b       = tgid.x;
+	const uint row     = tgid.y;
+	if (b >= kGpuSampleBlocks || row >= p.out_tokens)
+		return;
+
+	const uint V = p.vocab_size;
+	const GpuSampleSpec spec = specs[row];
+	const bool greedy = !(gs_isfinite(spec.temperature) && spec.temperature > 0.0f);
+
+	const uint block_size = (V + kGpuSampleBlocks - 1u) / kGpuSampleBlocks;
+	const uint start      = min(b * block_size, V);
+	const uint end        = min(start + block_size, V);
+	device const float *row_logits = logits + ulong(row) * ulong(V);
+	const ulong blk_off  = ulong(row) * ulong(kGpuSampleBlocks) + ulong(b);
+	const ulong cand_off = blk_off * ulong(kGpuSampleMaxTopK);
+
+	threadgroup float tg_val[32];
+	threadgroup uint  tg_idx[32];
+
+	if (greedy) {
+		float l_val = -INFINITY;
+		uint  l_idx = kGpuSampleInvalidIdx;
+		for (uint i = start + tid; i < end; i += tg_size) {
+			const float v = row_logits[i];
+			if (gs_isnan(v))
+				continue;
+			if (l_idx == kGpuSampleInvalidIdx || v > l_val) {
+				l_val = v;
+				l_idx = i;
+			}
+		}
+		float b_val = -INFINITY;
+		uint  b_idx = kGpuSampleInvalidIdx;
+		gs_tg_argmax(l_val, l_idx, sg, lane, n_sg, tg_val, tg_idx, b_val, b_idx);
+		if (tid == 0u) {
+			blk_vals[cand_off] = b_val;
+			blk_ids[cand_off]  = b_idx;
+		}
+		return;
+	}
+
+	const uint k_cap = min(V, max(1u, min(spec.top_k, kGpuSampleMaxTopK)));
+
+	float t_max        = -INFINITY;
+	bool  t_has_finite = false;
+	uint  t_pos_inf    = 0u;
+	for (uint i = start + tid; i < end; i += tg_size) {
+		const float v = row_logits[i];
+		if (gs_is_pos_inf(v)) {
+			t_pos_inf++;
+		} else if (gs_isfinite(v)) {
+			if (!t_has_finite || v > t_max) {
+				t_max        = v;
+				t_has_finite = true;
+			}
+		}
+	}
+	const uint  b_pos_inf = gs_tg_sum_u32(t_pos_inf, sg, lane, n_sg, tg_idx);
+	const float b_max     = gs_tg_max(t_max, sg, lane, n_sg, tg_val);
+	const float inv_t     = precise::divide(1.0f, spec.temperature);
+
+	if (b_pos_inf > 0u) {
+		if (tid == 0u) {
+			blk_max[blk_off] = INFINITY;
+			blk_sum[blk_off] = float(b_pos_inf);
+		}
+	} else if (!gs_isfinite(b_max)) {
+		if (tid == 0u) {
+			blk_max[blk_off] = -INFINITY;
+			blk_sum[blk_off] = 0.0f;
+		}
+	} else {
+		float t_sum = 0.0f;
+		for (uint i = start + tid; i < end; i += tg_size) {
+			const float v = row_logits[i];
+			if (gs_isfinite(v)) {
+				const float e = precise::exp((v - b_max) * inv_t);
+				if (gs_isfinite(e) && e > 0.0f)
+					t_sum += e;
+			}
+		}
+		const float b_sum = gs_tg_sum_f32(t_sum, sg, lane, n_sg, tg_val);
+		if (tid == 0u) {
+			blk_max[blk_off] = b_max;
+			blk_sum[blk_off] = b_sum;
+		}
+	}
+
+	float prev_val = INFINITY;
+	uint  prev_idx = kGpuSampleInvalidIdx;
+	for (uint r = 0u; r < k_cap; r++) {
+		float l_val = -INFINITY;
+		uint  l_idx = kGpuSampleInvalidIdx;
+		for (uint i = start + tid; i < end; i += tg_size) {
+			const float v = row_logits[i];
+			if (gs_isnan(v))
+				continue;
+			if (r > 0u && (v > prev_val || (v == prev_val && i <= prev_idx)))
+				continue;
+			if (l_idx == kGpuSampleInvalidIdx || v > l_val) {
+				l_val = v;
+				l_idx = i;
+			}
+		}
+		float b_val = -INFINITY;
+		uint  b_idx = kGpuSampleInvalidIdx;
+		gs_tg_argmax(l_val, l_idx, sg, lane, n_sg, tg_val, tg_idx, b_val, b_idx);
+		if (b_idx == kGpuSampleInvalidIdx) {
+			if (tid == 0u) {
+				for (uint rr = r; rr < k_cap; rr++) {
+					blk_vals[cand_off + rr] = -INFINITY;
+					blk_ids[cand_off + rr]  = kGpuSampleInvalidIdx;
+				}
+			}
+			break;
+		}
+		if (tid == 0u) {
+			blk_vals[cand_off + r] = b_val;
+			blk_ids[cand_off + r]  = b_idx;
+		}
+		prev_val = b_val;
+		prev_idx = b_idx;
+	}
+}
+
+kernel void gpu_sample_pass2(device const GpuSampleSpec *specs      [[buffer(0)]],
+			     device const float         *blk_max    [[buffer(1)]],
+			     device const float         *blk_sum    [[buffer(2)]],
+			     device const float         *blk_vals   [[buffer(3)]],
+			     device const uint          *blk_ids    [[buffer(4)]],
+			     device int                 *out_tokens [[buffer(5)]],
+			     constant GpuSampleParams   &p          [[buffer(6)]],
+			     uint2 tgid                             [[threadgroup_position_in_grid]],
+			     uint tid                               [[thread_index_in_threadgroup]],
+			     uint sg                                [[simdgroup_index_in_threadgroup]],
+			     uint lane                              [[thread_index_in_simdgroup]],
+			     uint n_sg                              [[simdgroups_per_threadgroup]])
+{
+	const uint row = tgid.y;
+	if (row >= p.out_tokens || tid >= kGpuSampleBlocks)
+		return;
+
+	const uint V = p.vocab_size;
+	const GpuSampleSpec spec = specs[row];
+	const bool greedy = !(gs_isfinite(spec.temperature) && spec.temperature > 0.0f);
+	const ulong blk_base     = ulong(row) * ulong(kGpuSampleBlocks);
+	const ulong my_cand_base = (blk_base + ulong(tid)) * ulong(kGpuSampleMaxTopK);
+
+	threadgroup float tg_val[32];
+	threadgroup uint  tg_idx[32];
+
+	if (greedy || V == 0u) {
+		const float l_val = (V > 0u) ? blk_vals[my_cand_base] : -INFINITY;
+		const uint  l_idx = (V > 0u) ? blk_ids[my_cand_base]  : kGpuSampleInvalidIdx;
+		float g_val = -INFINITY;
+		uint  g_idx = kGpuSampleInvalidIdx;
+		gs_tg_argmax(l_val, l_idx, sg, lane, n_sg, tg_val, tg_idx, g_val, g_idx);
+		if (tid == 0u)
+			out_tokens[row] = (g_idx == kGpuSampleInvalidIdx) ? 0 : int(g_idx);
+		return;
+	}
+
+	const float bm = blk_max[blk_base + ulong(tid)];
+	const float bs = blk_sum[blk_base + ulong(tid)];
+	const float g_max = gs_tg_max(bm, sg, lane, n_sg, tg_val);
+
+	if (!gs_isfinite(g_max) && !gs_is_pos_inf(g_max)) {
+		const float l_val = blk_vals[my_cand_base];
+		const uint  l_idx = blk_ids[my_cand_base];
+		float g_val = -INFINITY;
+		uint  g_idx = kGpuSampleInvalidIdx;
+		gs_tg_argmax(l_val, l_idx, sg, lane, n_sg, tg_val, tg_idx, g_val, g_idx);
+		if (tid == 0u)
+			out_tokens[row] = (g_idx == kGpuSampleInvalidIdx) ? 0 : int(g_idx);
+		return;
+	}
+
+	const float inv_t = precise::divide(1.0f, spec.temperature);
+	float contrib = 0.0f;
+	if (gs_is_pos_inf(g_max))
+		contrib = gs_is_pos_inf(bm) ? bs : 0.0f;
+	else if (gs_isfinite(bm))
+		contrib = bs * precise::exp((bm - g_max) * inv_t);
+	const float g_sum = gs_tg_sum_f32(contrib, sg, lane, n_sg, tg_val);
+
+	const uint k_cap = min(V, max(1u, min(spec.top_k, kGpuSampleMaxTopK)));
+	threadgroup float tg_top_vals[64];
+	threadgroup uint  tg_top_ids[64];
+
+	uint  cursor  = 0u;
+	float cur_val = blk_vals[my_cand_base];
+	uint  cur_idx = blk_ids[my_cand_base];
+	uint  found_k = 0u;
+
+	for (uint r = 0u; r < k_cap; r++) {
+		float best_val = -INFINITY;
+		uint  best_idx = kGpuSampleInvalidIdx;
+		gs_tg_argmax(cur_val, cur_idx, sg, lane, n_sg, tg_val, tg_idx, best_val, best_idx);
+		if (best_idx == kGpuSampleInvalidIdx)
+			break;
+		if (tid == 0u) {
+			tg_top_vals[r] = best_val;
+			tg_top_ids[r]  = best_idx;
+		}
+		found_k = r + 1u;
+		if (cur_idx == best_idx) {
+			cursor++;
+			if (cursor < k_cap) {
+				cur_val = blk_vals[my_cand_base + ulong(cursor)];
+				cur_idx = blk_ids[my_cand_base + ulong(cursor)];
+			} else {
+				cur_val = -INFINITY;
+				cur_idx = kGpuSampleInvalidIdx;
+			}
+		}
+	}
+
+	if (tid != 0u)
+		return;
+
+	if (!(g_sum > 0.0f) || !gs_isfinite(g_sum) || found_k == 0u) {
+		out_tokens[row] = (found_k > 0u && tg_top_ids[0] != kGpuSampleInvalidIdx)
+					  ? int(tg_top_ids[0]) : 0;
+		return;
+	}
+
+	float p_arr[64];
+	const float inv_sum = precise::divide(1.0f, g_sum);
+	const bool  has_inf = gs_is_pos_inf(g_max);
+	for (uint r = 0u; r < found_k; r++) {
+		if (has_inf) {
+			p_arr[r] = gs_is_pos_inf(tg_top_vals[r]) ? inv_sum : 0.0f;
+		} else {
+			const float v = tg_top_vals[r];
+			float e = 0.0f;
+			if (gs_isfinite(v)) {
+				e = precise::exp((v - g_max) * inv_t);
+				if (!gs_isfinite(e) || !(e > 0.0f))
+					e = 0.0f;
+			}
+			p_arr[r] = e * inv_sum;
+		}
+	}
+
+	uint keep = found_k;
+	if (gs_isfinite(spec.top_p) && spec.top_p > 0.0f && spec.top_p < 1.0f && keep > 1u) {
+		float cum = 0.0f;
+		uint new_keep = 0u;
+		for (uint r = 0u; r < keep; r++) {
+			cum += p_arr[r];
+			new_keep = r + 1u;
+			if (cum >= spec.top_p)
+				break;
+		}
+		keep = max(1u, new_keep);
+	}
+
+	float norm_sum = 0.0f;
+	for (uint r = 0u; r < keep; r++)
+		norm_sum += p_arr[r];
+	if (!(norm_sum > 0.0f) || !gs_isfinite(norm_sum)) {
+		out_tokens[row] = int(tg_top_ids[0]);
+		return;
+	}
+
+	for (uint i = 1u; i < keep; i++) {
+		const float key_p  = p_arr[i];
+		const uint  key_id = tg_top_ids[i];
+		uint j = i;
+		while (j > 0u && tg_top_ids[j - 1u] > key_id) {
+			p_arr[j]      = p_arr[j - 1u];
+			tg_top_ids[j] = tg_top_ids[j - 1u];
+			j--;
+		}
+		p_arr[j]      = key_p;
+		tg_top_ids[j] = key_id;
+	}
+
+	const float inv_norm = precise::divide(1.0f, norm_sum);
+	float cum = 0.0f;
+	int last_nonzero = int(tg_top_ids[0]);
+	int chosen = last_nonzero;
+	bool picked = false;
+	for (uint r = 0u; r < keep; r++) {
+		const float pr = p_arr[r] * inv_norm;
+		if (pr > 0.0f) {
+			last_nonzero = int(tg_top_ids[r]);
+			cum += pr;
+			if (spec.u < cum) {
+				chosen = last_nonzero;
+				picked = true;
+				break;
+			}
+		}
+	}
+	out_tokens[row] = picked ? chosen : last_nonzero;
+}
