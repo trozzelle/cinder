@@ -25,6 +25,7 @@ inline bool parse_mode(const std::string &s, ExecMode &out)
 	if (s == "single-cpu" || s == "cpu")     { out = ExecMode::SingleCpu;     return true; }
 	if (s == "single-metal" || s == "metal") { out = ExecMode::SingleMetal;   return true; }
 	if (s == "single-hip" || s == "hip")     { out = ExecMode::SingleHip;     return true; }
+	if (s == "single-cuda" || s == "cuda")   { out = ExecMode::SingleCuda;    return true; }
 	if (s == "layer-split")                  { out = ExecMode::LayerSplit;    return true; }
 	if (s == "expert-split")                 { out = ExecMode::ExpertSplit;   return true; }
 	if (s == "speculative")                  { out = ExecMode::Speculative;   return true; }
@@ -49,6 +50,7 @@ inline bool parse_gpu(const std::string &s, GpuChoice &out)
 	if (s == "cpu")                  { out = GpuChoice::Cpu;   return true; }
 	if (s == "metal")                { out = GpuChoice::Metal; return true; }
 	if (s == "hip" || s == "r9700")  { out = GpuChoice::Hip;   return true; }
+	if (s == "cuda")                 { out = GpuChoice::Cuda;  return true; }
 	return false;
 }
 
@@ -114,6 +116,10 @@ inline void apply_engine_env_defaults(EngineOptions &opts)
 		opts.hip_lib_path = env_hip;
 	if (const char *env_hsaco = std::getenv("CINDER_HSACO"))
 		opts.hsaco_path = env_hsaco;
+	if (const char *env_cuda = std::getenv("CINDER_CUDA_LIB"))
+		opts.cuda_lib_path = env_cuda;
+	if (const char *env_cubin = std::getenv("CINDER_CUBIN"))
+		opts.cubin_path = env_cubin;
 }
 
 struct EngineCliState {
@@ -180,6 +186,14 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		const char *v = require_arg("--hip-vram-budget-gb");
 		if (!v || !parse_f32(v, opts.hip_vram_budget_gb) || opts.hip_vram_budget_gb < 0.0f) {
 			std::fprintf(stderr, "Error: invalid --hip-vram-budget-gb (must be >= 0; 0 = auto)\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--cuda-vram-budget-gb") {
+		const char *v = require_arg("--cuda-vram-budget-gb");
+		if (!v || !parse_f32(v, opts.cuda_vram_budget_gb) || opts.cuda_vram_budget_gb < 0.0f) {
+			std::fprintf(stderr, "Error: invalid --cuda-vram-budget-gb (must be >= 0; 0 = auto)\n");
 			return -1;
 		}
 		return 1;
@@ -379,6 +393,22 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--no-hip-graph") {
 		opts.enable_hip_graph = false;
+		return 1;
+	}
+	if (arg == "--cuda-lib") {
+		const char *v = require_arg("--cuda-lib");
+		if (!v) return -1;
+		opts.cuda_lib_path = v;
+		return 1;
+	}
+	if (arg == "--cubin") {
+		const char *v = require_arg("--cubin");
+		if (!v) return -1;
+		opts.cubin_path = v;
+		return 1;
+	}
+	if (arg == "--no-cuda-graph") {
+		opts.enable_cuda_graph = false;
 		return 1;
 	}
 	return 0;

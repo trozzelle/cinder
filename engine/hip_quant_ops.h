@@ -92,6 +92,7 @@ struct HipQuantDeviceOps {
 	void *ctx = nullptr;
 	int  (*alloc_upload)(void *ctx, const void *src, size_t nbytes, void *&out_dev) = nullptr;
 	void (*free_dev)(void *ctx, void *dev_ptr)                                      = nullptr;
+	int  (*get_optional_fn)(void *ctx, const char *name, hipFunction_t &out)        = nullptr;
 };
 
 struct HipQuantLaunchCtx {

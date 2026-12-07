@@ -136,11 +136,14 @@ static void print_human(const struct cinder_telemetry_resp *t)
 	const double gib = 1024.0 * 1024.0 * 1024.0;
 	const double mib = 1024.0 * 1024.0;
 	uint32_t mask = t->sensor_valid_mask;
+	const bool is_nvidia = (t->vendor_id == 0x10deu);
+	const char *fallback_name = "AMD GPU";
+	if (is_nvidia)
+		fallback_name = (t->device_id == 0x2204u) ? "NVIDIA GeForce RTX 3090" : "NVIDIA GPU";
 
 	printf("GPU:     %s (PCI %04x:%04x rev 0x%02x)\n",
-	       t->product_name[0] ? t->product_name : "AMD GPU",
+	       t->product_name[0] ? t->product_name : fallback_name,
 	       t->vendor_id, t->device_id, t->revision_id);
-
 	printf("Sensors: ");
 	print_human_opt_f1((mask & CINDER_SENSOR_TEMP_VALID) != 0,
 			   (double)t->gpu_temp_mc / 1000.0, " C");
@@ -156,8 +159,12 @@ static void print_human(const struct cinder_telemetry_resp *t)
 	print_human_opt_u32((mask & CINDER_SENSOR_MCLK_VALID) != 0, t->gfx_mclk_mhz, " MHz");
 	if (mask & CINDER_SENSOR_VDDGFX_VALID)
 		printf(" | vddgfx %u mV", t->vddgfx_mv);
+	else if (is_nvidia)
+		printf(" | vddgfx n/a");
 	if (mask & CINDER_SENSOR_FAN_VALID)
 		printf(" | fan %u RPM (%u%%)", t->fan_rpm, t->fan_pwm_pct);
+	else if (is_nvidia)
+		printf(" | fan n/a");
 	printf("\n");
 
 	if (mask & CINDER_SENSOR_MEM_VALID) {
