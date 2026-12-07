@@ -41,9 +41,18 @@ __device__ __forceinline__ gpu_f16 gpu_f16_from_bits(uint16_t b)
 	return __ushort_as_half(b);
 }
 
+/*
+ * Work around a ptxas 12.8 codegen bug where cvt.rn.{f16,bf16}.f32 feeding a
+ * byte store (st.global.u8, e.g. write_u16_le) is miscompiled into
+ * F2I.U8.F16.TRUNC.NTZ (numeric float-to-u8 truncation) instead of storing the
+ * low 8 raw bits. A mov.b16 barrier breaks ptxas's float-type tracking with
+ * zero extra SASS instructions.
+ */
 __device__ __forceinline__ uint16_t gpu_f16_to_bits(gpu_f16 h)
 {
-	return __half_as_ushort(h);
+	uint16_t bits;
+	asm("mov.b16 %0, %1;" : "=h"(bits) : "h"(__half_as_ushort(h)));
+	return bits;
 }
 
 __device__ __forceinline__ gpu_f16 gpu_f16_add(gpu_f16 a, gpu_f16 b)
@@ -58,7 +67,9 @@ __device__ __forceinline__ gpu_bf16 gpu_bf16_from_f32(float v)
 
 __device__ __forceinline__ uint16_t gpu_bf16_to_bits(gpu_bf16 h)
 {
-	return __bfloat16_as_ushort(h);
+	uint16_t bits;
+	asm("mov.b16 %0, %1;" : "=h"(bits) : "h"(__bfloat16_as_ushort(h)));
+	return bits;
 }
 
 __device__ __forceinline__ gpu_bf16 gpu_bf16_from_bits(uint16_t b)
@@ -200,7 +211,11 @@ __device__ __forceinline__ float f16_bits_to_f32(uint16_t bits)
 
 __device__ __forceinline__ uint16_t f32_to_f16_bits(float v)
 {
+#ifdef __CUDACC__
+	return gpu_f16_to_bits(__float2half_rn(v));
+#else
 	return __half_as_ushort(__float2half_rn(v));
+#endif
 }
 
 __device__ __forceinline__ float bf16_bits_to_f32(uint16_t bits)
