@@ -111,7 +111,7 @@ The server listens on localhost without authentication by default. For LAN acces
 
 In Metal-only mode (`--mode single-metal`), Cinder talks directly to Metal and does not need `cinderd` or `TinyGPU.app`. With an AMD R9700 attached over Thunderbolt 5, `cinderd` runs upstream Linux `amdgpu` and `amdkfd` in userspace and shares `16 KiB`-aligned `MAP_SHARED` DART slabs directly with Metal (`MTLBuffer`) without host staging copies.
 
-> **Current eGPU compatibility:** Metal-only inference works on any Apple Silicon Mac. Today, eGPU and heterogeneous dual-GPU inference (both split execution across combined memory and disaggregated prefill/decode or speculative decoding) is supported only with an **AMD Radeon AI PRO R9700 (`gfx1201`)** paired with an Apple Silicon Mac. Broader AMD RDNA GPU support and, eventually, NVIDIA CUDA card support are planned.
+> **Current eGPU compatibility:** Metal-only inference works on any Apple Silicon Mac. Heterogeneous dual-GPU inference (split execution across combined memory, disaggregated prefill/decode, and speculative decoding) is supported with an **AMD Radeon AI PRO R9700 (`gfx1201`)** paired with an Apple Silicon Mac. Single-GPU NVIDIA CUDA inference (`--mode single-cuda`) is also supported on an **NVIDIA GeForce RTX 3090 (`sm_86`)** over Thunderbolt 5 via `cinderd --backend cuda` (`libtinynv`, see [docs/HARDWARE.md](docs/HARDWARE.md)). Broader AMD RDNA and NVIDIA GPU support is planned.
 
 ```sh
 cinder runtime install tinygpu  # Download & verify Apple-signed TinyGPU.app (SHA-256 + TeamIdentifier)
@@ -126,6 +126,7 @@ Choose single-GPU or dual-GPU execution with `--mode`:
 | --- | --- | --- |
 | `single-metal` | Apple Silicon | Default on any Mac; no eGPU required |
 | `single-hip` | AMD R9700 | Models fitting in 32 GB GDDR6 with HIP Graph decode |
+| `single-cuda` | NVIDIA RTX 3090 | Models fitting in 24 GB GDDR6X with Ampere Tensor Cores & CUDA Graph decode |
 | `layer-split` | Metal + R9700 | Models larger than one GPU's memory (auto VRAM-aware split) |
 | `expert-split` | Metal + R9700 | MoE models with shared trunk on Metal and routed experts on R9700 |
 | `prefill-decode` | Metal + R9700 | Disaggregated prompt prefill and token decode across both GPUs |
@@ -161,7 +162,7 @@ Cinder also runs optional compatibility runtimes over `cinderd` — native macOS
 
 ### Weight formats
 
-All formats load natively across CPU, Metal 4, and R9700 HIP 7 with no boot-time repacking:
+All formats load natively across CPU, Metal 4, R9700 HIP 7, and RTX 3090 CUDA with no boot-time repacking:
 
 | Format | Details |
 | --- | --- |
@@ -178,7 +179,7 @@ Common `cinder serve` options (run `cinder serve --help` or see [docs/SERVER.md]
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `--mode <mode>` | `single-metal` | Execution mode (`single-metal`, `single-hip`, `layer-split`, `expert-split`, `prefill-decode`, `speculative`, `single-cpu`) |
+| `--mode <mode>` | `single-metal` | Execution mode (`single-metal`, `single-hip`, `single-cuda`, `layer-split`, `expert-split`, `prefill-decode`, `speculative`, `single-cpu`) |
 | `--context-len <N>` | `4096` | KV cache context window per sequence |
 | `--kv-type <fmt>` | `f16` | Paged KV cache format (`f16`, `q8_0`, `q4_0`); override K/V individually with `--kv-type-k` / `--kv-type-v` |
 | `--kv-pool-tokens <N>` | `0` (auto) | Paged KV pool capacity per backend in tokens |
@@ -203,7 +204,7 @@ Supports live token telemetry (`X-Scope-Trace`), logit-lens and J-lens decoding,
 
 - [Server & HTTP API](docs/SERVER.md) — endpoints, auth/CORS, tool calling, JSON Schema subset, and `llama-swap` configuration.
 - [CLI, multi-GPU & runtimes](docs/CLI.md) — `cinder` commands, kernel tuning, `cinder gpu` scheduling, `cinder power`, `launchd` services, and optional runtimes (`hip`, `radv`, `hsa`, `loom-serve`).
-- [Hardware & transport](docs/HARDWARE.md) — Thunderbolt 5 limits, R9700 profile, OverDrive safety, dock notes, and `TinyGPU.app` transport.
+- [Hardware & transport](docs/HARDWARE.md) — Thunderbolt 5 limits, AMD R9700 and NVIDIA RTX 3090 profiles, OverDrive safety, dock notes, and `TinyGPU.app` transport.
 - [Cinder Scope](docs/SCOPE.md) — `/scope/api/*` reference, CLI, offline fitting/calibration jobs, and security invariants.
 - [Architecture](docs/DESIGN.md) · [AMDF / HIP 7](docs/DESIGN_AMDF.md) · [ADRs](docs/adr/) — internal design of `cinderd`, Cinder Wire v2, Metal ↔ R9700 fabric, dual-GPU engine, and weight-format encapsulation.
 - [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [AGENTS.md](AGENTS.md) · [CONTEXT.md](CONTEXT.md) — building from source, tests, coding-agent conventions, and disclosure policy.
@@ -212,4 +213,4 @@ Supports live token telemetry (`X-Scope-Trace`), logit-lens and J-lens decoding,
 
 Cinder's original source code is [MIT-licensed](LICENSE). Prebuilt distributions and built components incorporate upstream open-source and redistributable components (`GPL-2.0-only`, `Apache-2.0 WITH LLVM-exception`, `NCSA`, `MIT`, and `LICENSE.amdgpu`); see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and [`LICENSES/`](LICENSES/). Model weights keep their own licenses.
 
-Built on [mac_linuxgpu](https://github.com/lemonade-sdk/mac_linuxgpu), stock Apple-signed [TinyGPU.app](https://github.com/tinygrad/tinygpu_releases), [ROCm/hrx-system](https://github.com/ROCm/hrx-system), ROCm Device Libs, upstream Linux `amdgpu`/`amdkfd`, Mesa RADV, and `llama.cpp`.
+Built on [mac_linuxgpu](https://github.com/lemonade-sdk/mac_linuxgpu), [macuda](https://github.com/Davinchy/macuda) (`libtinynv`), stock Apple-signed [TinyGPU.app](https://github.com/tinygrad/tinygpu_releases), [ROCm/hrx-system](https://github.com/ROCm/hrx-system), ROCm Device Libs, upstream Linux `amdgpu`/`amdkfd`, Mesa RADV, and `llama.cpp`.

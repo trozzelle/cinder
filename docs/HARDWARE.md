@@ -15,7 +15,9 @@ Platform constraints, supported GPU hardware, Thunderbolt 5 enclosure notes, and
 
 > **macOS `launchd` note:** When running Cinder as a background `launchd` LaunchAgent, store model files on internal storage rather than `/Volumes/*` to avoid headless macOS TCC external-volume permission prompts.
 
-## 2. Supported eGPU: AMD Radeon AI PRO R9700
+## 2. Supported eGPUs
+
+### AMD Radeon AI PRO R9700 (RDNA 4, `gfx1201`)
 
 | Property | Specification |
 |---|---|
@@ -24,9 +26,25 @@ Platform constraints, supported GPU hardware, Thunderbolt 5 enclosure notes, and
 | Memory | 32 GB GDDR6 (256-bit, 640 GB/s) + 64 MB Infinity Cache |
 | PCIe BAR Roles | BAR0: `256 MiB` VRAM aperture; BAR2: queue doorbells; BAR5: MMIO / HDP registers |
 
-### SMU PCIe DPM Constraint Over Thunderbolt 5
+#### SMU PCIe DPM Constraint Over Thunderbolt 5
 
 `cinderd` and `cinder_probe` clear `PP_PCIE_DPM_MASK` (`0x4`) on `amdgpu_pp_feature_mask` by default (`--no-pcie-dpm`). Leaving PCIe DPM enabled allows SMU `EnableAllSmuFeatures` to initiate a PCIe link-speed retrain across Intel `JHL9480` Thunderbolt 5 tunnels, which can drop the tunneled link. Keep `--no-pcie-dpm` enabled over Thunderbolt 5.
+
+### NVIDIA GeForce RTX 3090 (Ampere, `sm_86`)
+
+| Property | Specification |
+|---|---|
+| PCI ID | `10de:2204` (GA102 / Ampere / **`sm_86`**) |
+| Compute | 82 SMs (10,496 CUDA cores), 328 3rd-gen Tensor Cores (`mma.sync.aligned.m16n8k16` FP16/BF16) |
+| Memory | 24 GB GDDR6X (384-bit, 936 GB/s; ~24,270 MiB usable after GSP firmware carveout) |
+| Userspace Driver | `cinderd --backend cuda` (or `--backend auto`) over unmodified `TinyGPU.app` via `libtinynv` (`third_party/macuda`) |
+| Client Runtime & Kernels | `libcinder_cuda.dylib` over Cinder Wire v2 Path 3 + `build/engine/cuda_sm86_ops.cubin` |
+
+#### NVIDIA GSP Firmware & Kernel Compilation
+
+- Fetch the pinned `macuda` (`libtinynv`) runtime and SHA-256 verified external NVIDIA GSP firmware with `scripts/fetch-macuda.sh` (firmware is resolved externally via `--firmware-dir` / `CINDER_NVIDIA_FIRMWARE_DIR` / `CINDER_FIRMWARE_DIR`; no firmware blobs are committed to this repository).
+- Compile Cinder's dual-target kernel tree to a `sm_86` cubin with `scripts/cinder-nvcc.sh -arch=sm_86 -o build/engine/cuda_sm86_ops.cubin` (or `make cubin`, using a local container runtime or optional `CINDER_NVCC_SSH=user@host`).
+- Run single-GPU CUDA inference with `cinder-infer --mode single-cuda` or `cinder-serve --mode single-cuda` (CUDA Graph decode capture is enabled by default; pass `--no-cuda-graph` or `CINDER_NO_CUDA_GRAPH=1` to disable). Coordinate live RTX 3090 jobs with `cinder gpu --device cuda`.
 
 ## 3. Thunderbolt 5 Dock Notes (`Negent Dockr`)
 
