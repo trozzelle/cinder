@@ -15,6 +15,19 @@ struct cinder_bridge_config {
 	size_t slab_size_bytes; /* size per slab, multiple of 16 KiB (default 64 MiB) */
 	bool   reset_on_open;   /* issue TinyGPURPC::Reset before probe */
 	unsigned int irq_poll_us; /* IH-ring poll interval in microseconds (default 200) */
+	uint32_t dev_id;        /* TinyGPU PCI device index (default 0) */
+};
+
+#define CINDER_BRIDGE_MAX_PROBE_DEVS 8u
+
+struct cinder_bridge_probe_entry {
+	uint32_t dev_id;
+	uint16_t vendor_id;
+	uint16_t device_id;
+	uint16_t subvendor_id;
+	uint16_t subdevice_id;
+	uint32_t class_code;
+	uint8_t  revision_id;
 };
 
 struct cinder_pci_identity {
@@ -58,6 +71,20 @@ int  cinder_bridge_bar_rw(uint32_t bar, uint64_t offset, uint32_t width,
 			  bool is_write, uint64_t *val);
 void cinder_bridge_close(void);
 void cinder_bridge_crash_cleanup_async_safe(void);
+
+/* Multi-GPU safe TinyGPU server lifecycle & non-destructive PCI probing */
+int         cinder_bridge_spawn_server(char *sock_path_out, size_t sock_path_cap);
+const char *cinder_bridge_server_sock_path(void);
+void        cinder_bridge_stop_server(void);
+int         cinder_bridge_probe_device(int sock_fd, uint32_t dev_id,
+				       struct cinder_bridge_probe_entry *out);
+int         cinder_bridge_probe_pci_on_sock(const char *sock_path,
+					    struct cinder_bridge_probe_entry *out,
+					    size_t max_entries,
+					    size_t *count_out);
+int         cinder_bridge_probe_devices(struct cinder_bridge_probe_entry *out,
+					size_t max_entries,
+					size_t *count_out);
 
 #ifdef __cplusplus
 }

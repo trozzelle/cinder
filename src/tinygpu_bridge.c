@@ -7,15 +7,23 @@
  * plain macOS userspace — keeping SIP enabled.
  */
 
+#ifndef CINDER_WITH_AMD
+#define CINDER_WITH_AMD 1
+#endif
+
+#include "tinygpu_bridge.h"
+#if CINDER_WITH_AMD
 #include "cinder_bar_trap.h"
 #include "cinder_slab_pool.h"
-#include "tinygpu_bridge.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#if CINDER_WITH_AMD
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#endif
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -29,15 +37,19 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
+#if CINDER_WITH_AMD
 #include <sys/ucontext.h>
+#endif
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#if CINDER_WITH_AMD
 #include <rt/aperture.h>
 #include <rt/dext_dma.h>
 #include <rt/dext_pci.h>
-
+#endif
 extern char **environ;
 
 /* TinyGPU.app server.c wire protocol (verified against upstream) */
@@ -71,20 +83,24 @@ typedef struct __attribute__((packed)) {
 	uint64_t resp1;
 } tgpu_resp_t;
 
+#if CINDER_WITH_AMD
 #define CINDER_PAGE_SIZE      CINDER_SLAB_PAGE_SIZE
 #define CINDER_MAX_VMAPS      1024
 #define CINDER_BAR0_SYNTH_VA  0x0000600000000000ULL
+#endif
 #define TINYGPU_DEFAULT_BIN   "/Applications/TinyGPU.app/Contents/MacOS/TinyGPU"
 #define TINYGPU_BIN_SUFFIX    "/Contents/MacOS/TinyGPU"
 
+#if CINDER_WITH_AMD
 /* Symbols provided by libmacamgdu-cinder.a */
 extern int  rt_mmio_slot_info(uint32_t token, uint8_t *mem_index, uint64_t *size);
 extern int  linuxu_rt_inject_irq(int vector);
-
+#endif
 /* ------------------------------------------------------------------------- */
 /* POSIX replacements for the 4 DriverKit runtime calls left in linuxu       */
 /* ------------------------------------------------------------------------- */
 
+#if CINDER_WITH_AMD
 int IOSysCtlByName(const char *name, void *oldp, size_t *oldlenp,
 		   void *newp, size_t newlen)
 {
@@ -109,11 +125,21 @@ int IOThreadLocalStorageSet(uint64_t key, const void *value)
 {
 	return pthread_setspecific((pthread_key_t)key, value);
 }
+#endif /* CINDER_WITH_AMD */
 
 /* ------------------------------------------------------------------------- */
 /* Bridge state                                                              */
 /* ------------------------------------------------------------------------- */
 
+static pthread_mutex_t g_rpc_lock = PTHREAD_MUTEX_INITIALIZER;
+static int             g_sock = -1;
+static _Atomic pid_t   g_server_pid = -1;
+static atomic_bool     g_sock_path_ready = false;
+static char            g_sock_dir[128];   /* private 0700 directory holding the socket */
+static char            g_sock_path[128];  /* <g_sock_dir>/s */
+
+#if CINDER_WITH_AMD
+static uint32_t        g_dev_id = 0;
 struct bar_info_rec {
 	bool     present;
 	uint8_t  type;
@@ -126,13 +152,6 @@ struct vmap_record {
 	mach_vm_address_t addr;
 	mach_vm_size_t    size;
 };
-
-static pthread_mutex_t g_rpc_lock = PTHREAD_MUTEX_INITIALIZER;
-static int             g_sock = -1;
-static _Atomic pid_t   g_server_pid = -1;
-static atomic_bool     g_sock_path_ready = false;
-static char            g_sock_dir[128];   /* private 0700 directory holding the socket */
-static char            g_sock_path[128];  /* <g_sock_dir>/s */
 
 static struct bar_info_rec g_bars[6];
 static uint16_t g_vendor_id, g_device_id, g_subsys_vendor, g_subsys_device;
@@ -163,6 +182,7 @@ static inline size_t align_up(size_t n, size_t align)
 {
 	return (n + align - 1) & ~(align - 1);
 }
+#endif /* CINDER_WITH_AMD */
 
 /* ------------------------------------------------------------------------- */
 /* Socket helpers                                                            */
@@ -237,27 +257,57 @@ static int recv_response_fd(int fd, tgpu_resp_t *resp, int *out_fd)
 	}
 	return 0;
 }
+static int drain_resp_error(int fd, uint64_t len)
+{
+	if (len == 0)
+		return 0;
+	if (len > 4096)
+		return -1;
+	uint8_t sink[256];
+	uint64_t rem = len;
+	while (rem > 0) {
+		size_t chunk = rem < sizeof(sink) ? (size_t)rem : sizeof(sink);
+		if (recv_all(fd, sink, chunk) != 0)
+			return -1;
+		rem -= chunk;
+	}
+	return 0;
+}
 
+static int rpc_call_fd(int fd, const tgpu_req_t *req, tgpu_resp_t *resp, int *out_fd)
+{
+	int rc = send_all(fd, req, sizeof(*req));
+	if (rc == 0)
+		rc = recv_response_fd(fd, resp, out_fd);
+	if (rc != 0)
+		return -1;
+	if (resp->status != 0) {
+		(void)drain_resp_error(fd, resp->resp0);
+		return -1;
+	}
+	return 0;
+}
+
+#if CINDER_WITH_AMD
 static int rpc_call(const tgpu_req_t *req, tgpu_resp_t *resp, int *out_fd)
 {
+	tgpu_req_t local_req = *req;
+	local_req.dev_id = g_dev_id;
 	pthread_mutex_lock(&g_rpc_lock);
 	if (g_sock < 0) {
 		pthread_mutex_unlock(&g_rpc_lock);
 		return -1;
 	}
-	int rc = send_all(g_sock, req, sizeof(*req));
-	if (rc == 0)
-		rc = recv_response_fd(g_sock, resp, out_fd);
+	int rc = rpc_call_fd(g_sock, &local_req, resp, out_fd);
 	pthread_mutex_unlock(&g_rpc_lock);
-	if (rc != 0 || resp->status != 0)
-		return -1;
-	return 0;
+	return rc;
 }
 
 static int rpc_mmio_read(uint32_t bar, uint64_t off, void *dst, size_t len)
 {
 	tgpu_req_t req = {
 		.cmd = CMD_MMIO_READ,
+		.dev_id = g_dev_id,
 		.bar = bar,
 		.arg0 = off,
 		.arg1 = len,
@@ -273,8 +323,11 @@ static int rpc_mmio_read(uint32_t bar, uint64_t off, void *dst, size_t len)
 		rc = recv_response_fd(g_sock, &resp, NULL);
 	if (rc == 0 && resp.status == 0)
 		rc = recv_all(g_sock, dst, len);
-	else
+	else {
+		if (rc == 0 && resp.status != 0)
+			(void)drain_resp_error(g_sock, resp.resp0);
 		rc = -1;
+	}
 	pthread_mutex_unlock(&g_rpc_lock);
 	return rc;
 }
@@ -283,6 +336,7 @@ static int rpc_mmio_write(uint32_t bar, uint64_t off, const void *src, size_t le
 {
 	tgpu_req_t req = {
 		.cmd = CMD_MMIO_WRITE,
+		.dev_id = g_dev_id,
 		.bar = bar,
 		.arg0 = off,
 		.arg1 = len,
@@ -298,7 +352,6 @@ static int rpc_mmio_write(uint32_t bar, uint64_t off, const void *src, size_t le
 	pthread_mutex_unlock(&g_rpc_lock);
 	return rc;
 }
-
 /* ------------------------------------------------------------------------- */
 /* DART Slab Pool adapter over TinyGPU CMD_MAP_SYSMEM_FD                     */
 /* ------------------------------------------------------------------------- */
@@ -896,6 +949,7 @@ void cinder_bridge_stop_irq_poller(void)
 		return;
 	pthread_join(g_irq_thread, NULL);
 }
+#endif /* CINDER_WITH_AMD */
 
 /* ------------------------------------------------------------------------- */
 /* Spawn / Connect to Apple-signed TinyGPU.app server                        */
@@ -991,8 +1045,43 @@ static void remove_sock_dir(void)
 		(void)rmdir(g_sock_dir);
 }
 
-static int spawn_and_connect_tinygpu(void)
+static int connect_sock_path(const char *sock_path, uint32_t timeout_ms)
 {
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0)
+		return -1;
+	if (timeout_ms > 0) {
+		struct timeval tv = {
+			.tv_sec  = (time_t)(timeout_ms / 1000u),
+			.tv_usec = (suseconds_t)((timeout_ms % 1000u) * 1000u),
+		};
+		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	}
+	struct sockaddr_un addr = {0};
+	addr.sun_family = AF_UNIX;
+	strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+		close(fd);
+		return -1;
+	}
+	int bufsize = 4 << 20;
+	setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
+	setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
+	return fd;
+}
+
+int cinder_bridge_spawn_server(char *sock_path_out, size_t sock_path_cap)
+{
+	pid_t existing = atomic_load_explicit(&g_server_pid, memory_order_acquire);
+	if (existing > 0 && g_sock_path[0]) {
+		if (sock_path_out && sock_path_cap > 0) {
+			if (snprintf(sock_path_out, sock_path_cap, "%s", g_sock_path) >= (int)sock_path_cap)
+				return -1;
+		}
+		return 0;
+	}
+
 	char bin_buf[PATH_MAX];
 	const char *bin_path = tinygpu_bin_path(bin_buf, sizeof(bin_buf));
 	if (!bin_path)
@@ -1013,46 +1102,174 @@ static int spawn_and_connect_tinygpu(void)
 	posix_spawn_file_actions_destroy(&fa);
 	if (rc != 0) {
 		fprintf(stderr, "[cinder] posix_spawn(%s) failed: %s\n", bin_path, strerror(rc));
+		cinder_bridge_stop_server();
 		return -1;
 	}
 	atomic_store_explicit(&g_server_pid, child_pid, memory_order_release);
 
-	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-	if (fd < 0)
-		return -1;
-
-	struct sockaddr_un addr = {0};
-	addr.sun_family = AF_UNIX;
-	strncpy(addr.sun_path, g_sock_path, sizeof(addr.sun_path) - 1);
-
 	/* Wait up to 3s for TinyGPU server to bind & listen */
 	for (int attempt = 0; attempt < 150; attempt++) {
-		if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-			int bufsize = 4 << 20;
-			setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
-			setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
-			g_sock = fd;
+		int st = 0;
+		pid_t wr = waitpid(child_pid, &st, WNOHANG);
+		if (wr == child_pid) {
+			atomic_store_explicit(&g_server_pid, -1, memory_order_release);
+			fprintf(stderr, "[cinder] TinyGPU server exited prematurely during startup\n");
+			cinder_bridge_stop_server();
+			return -1;
+		}
+		int fd = connect_sock_path(g_sock_path, 0);
+		if (fd >= 0) {
+			close(fd);
+			if (sock_path_out && sock_path_cap > 0) {
+				if (snprintf(sock_path_out, sock_path_cap, "%s", g_sock_path) >= (int)sock_path_cap) {
+					cinder_bridge_stop_server();
+					return -1;
+				}
+			}
 			return 0;
 		}
 		usleep(20000);
 	}
 
-	close(fd);
 	fprintf(stderr, "[cinder] Timed out connecting to TinyGPU server at %s\n", g_sock_path);
+	cinder_bridge_stop_server();
 	return -1;
 }
 
+const char *cinder_bridge_server_sock_path(void)
+{
+	return g_sock_path[0] ? g_sock_path : NULL;
+}
+
+void cinder_bridge_stop_server(void)
+{
+	pthread_mutex_lock(&g_rpc_lock);
+	if (g_sock >= 0) {
+		close(g_sock);
+		g_sock = -1;
+	}
+	pthread_mutex_unlock(&g_rpc_lock);
+
+	pid_t pid = atomic_exchange_explicit(&g_server_pid, -1, memory_order_acq_rel);
+	if (pid > 0) {
+		kill(pid, SIGTERM);
+		waitpid(pid, NULL, 0);
+	}
+	atomic_store_explicit(&g_sock_path_ready, false, memory_order_release);
+	remove_sock_dir();
+	g_sock_path[0] = '\0';
+	g_sock_dir[0]  = '\0';
+}
+
+int cinder_bridge_probe_device(int sock_fd, uint32_t dev_id,
+			       struct cinder_bridge_probe_entry *out)
+{
+	if (sock_fd < 0 || !out)
+		return -1;
+	memset(out, 0, sizeof(*out));
+
+	tgpu_req_t req = { .cmd = CMD_CFG_READ, .dev_id = dev_id, .arg0 = 0x00, .arg1 = 4 };
+	tgpu_resp_t resp = {0};
+	if (rpc_call_fd(sock_fd, &req, &resp, NULL) != 0)
+		return -1;
+	uint32_t id_reg = (uint32_t)resp.resp0;
+	uint16_t vendor = (uint16_t)(id_reg & 0xFFFFu);
+	uint16_t device = (uint16_t)(id_reg >> 16);
+	if (vendor == 0x0000u || vendor == 0xFFFFu)
+		return -1;
+
+	uint32_t class_reg = 0, subsys_reg = 0;
+	req.arg0 = 0x08;
+	if (rpc_call_fd(sock_fd, &req, &resp, NULL) == 0)
+		class_reg = (uint32_t)resp.resp0;
+	req.arg0 = 0x2C;
+	if (rpc_call_fd(sock_fd, &req, &resp, NULL) == 0)
+		subsys_reg = (uint32_t)resp.resp0;
+
+	out->dev_id       = dev_id;
+	out->vendor_id    = vendor;
+	out->device_id    = device;
+	out->revision_id  = (uint8_t)(class_reg & 0xFFu);
+	out->class_code   = class_reg >> 8;
+	out->subvendor_id = (uint16_t)(subsys_reg & 0xFFFFu);
+	out->subdevice_id = (uint16_t)(subsys_reg >> 16);
+	return 0;
+}
+
+int cinder_bridge_probe_pci_on_sock(const char *sock_path,
+				    struct cinder_bridge_probe_entry *out,
+				    size_t max_entries,
+				    size_t *count_out)
+{
+	if (count_out)
+		*count_out = 0;
+	if (!sock_path || !sock_path[0])
+		return -1;
+
+	int fd = connect_sock_path(sock_path, 3000);
+	if (fd < 0)
+		return -1;
+
+	size_t found = 0;
+	for (uint32_t d = 0; d < CINDER_BRIDGE_MAX_PROBE_DEVS; d++) {
+		struct cinder_bridge_probe_entry entry;
+		if (cinder_bridge_probe_device(fd, d, &entry) == 0) {
+			/* Record every responding PCI device index 0..7. */
+			if (out && found < max_entries)
+				out[found] = entry;
+			found++;
+		}
+	}
+	close(fd);
+	if (count_out)
+		*count_out = found;
+	return 0;
+}
+
+int cinder_bridge_probe_devices(struct cinder_bridge_probe_entry *out,
+				size_t max_entries,
+				size_t *count_out)
+{
+	bool spawned_here = false;
+	char sock_buf[128];
+	const char *sock = cinder_bridge_server_sock_path();
+	if (!sock) {
+		if (cinder_bridge_spawn_server(sock_buf, sizeof(sock_buf)) != 0)
+			return -1;
+		sock = sock_buf;
+		spawned_here = true;
+	}
+	int rc = cinder_bridge_probe_pci_on_sock(sock, out, max_entries, count_out);
+	if (spawned_here)
+		cinder_bridge_stop_server();
+	return rc;
+}
+
+#if CINDER_WITH_AMD
 int cinder_bridge_open(const struct cinder_bridge_config *cfg)
 {
 	size_t slab_count = (cfg && cfg->slab_count) ? cfg->slab_count : 4;
 	size_t max_slabs  = (cfg && cfg->max_slab_count) ? cfg->max_slab_count : slab_count;
 	size_t slab_size  = (cfg && cfg->slab_size_bytes) ? cfg->slab_size_bytes : (64ULL << 20);
 	g_irq_poll_us     = (cfg && cfg->irq_poll_us) ? cfg->irq_poll_us : 200;
+	g_dev_id          = cfg ? cfg->dev_id : 0;
 
-	if (spawn_and_connect_tinygpu() != 0) {
+	if (atomic_load_explicit(&g_server_pid, memory_order_acquire) <= 0 || !g_sock_path[0]) {
+		if (cinder_bridge_spawn_server(NULL, 0) != 0) {
+			cinder_bridge_close();
+			return -1;
+		}
+	}
+
+	int fd = connect_sock_path(g_sock_path, 0);
+	if (fd < 0) {
+		fprintf(stderr, "[cinder] Failed connecting to TinyGPU server at %s\n", g_sock_path);
 		cinder_bridge_close();
 		return -1;
 	}
+	pthread_mutex_lock(&g_rpc_lock);
+	g_sock = fd;
+	pthread_mutex_unlock(&g_rpc_lock);
 
 	if (cfg && cfg->reset_on_open) {
 		fprintf(stderr, "[cinder] Issuing TinyGPU CMD_RESET...\n");
@@ -1060,7 +1277,6 @@ int cinder_bridge_open(const struct cinder_bridge_config *cfg)
 			fprintf(stderr, "[cinder] Warning: CMD_RESET failed, continuing\n");
 		usleep(250000);
 	}
-
 	/* Ensure IO + Memory Space + Bus Master bits are set in PCI_COMMAND */
 	uint16_t cmd_reg = 0;
 	if (dext_pci_config_read16(0x04, &cmd_reg) == 0 && (cmd_reg & 0x07u) != 0x07u) {
@@ -1237,17 +1453,9 @@ void cinder_bridge_close(void)
 		g_slab_pool = NULL;
 	}
 
-	pid_t pid = atomic_exchange_explicit(&g_server_pid, -1, memory_order_acq_rel);
-	if (pid > 0) {
-		kill(pid, SIGTERM);
-		waitpid(pid, NULL, 0);
-	}
-	atomic_store_explicit(&g_sock_path_ready, false, memory_order_release);
-	remove_sock_dir();
-	g_sock_path[0] = '\0';
-	g_sock_dir[0]  = '\0';
+	cinder_bridge_stop_server();
 }
-
+#endif /* CINDER_WITH_AMD */
 void cinder_bridge_crash_cleanup_async_safe(void)
 {
 	pid_t pid = atomic_exchange_explicit(&g_server_pid, -1, memory_order_acq_rel);
