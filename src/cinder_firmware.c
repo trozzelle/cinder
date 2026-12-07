@@ -221,6 +221,14 @@ static int normalize_nvidia_candidate_dir(const char *cand, char *out_dir, size_
 		return 0;
 	}
 
+	if (strcmp(direct, "nvidia") == 0 && dir_has_bin_files(direct)) {
+		if (out_dir_sz < 2u)
+			return -ENAMETOOLONG;
+		out_dir[0] = '.';
+		out_dir[1] = '\0';
+		return 0;
+	}
+
 	static const char k_nvidia[] = "/nvidia";
 	if (has_suffix(direct, k_nvidia) && dir_has_bin_files(direct)) {
 		size_t plen = clen - strlen(k_nvidia);

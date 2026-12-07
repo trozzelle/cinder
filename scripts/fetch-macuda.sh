@@ -19,13 +19,17 @@ MACUDA_SKIP_FIRMWARE="${MACUDA_SKIP_FIRMWARE:-0}"
 step() { printf '\n==> %s\n' "$*"; }
 die()  { printf 'fetch-macuda: error: %s\n' "$*" >&2; exit 1; }
 
+RESOLVED_REV="$MACUDA_COMMIT"
+
 if [[ -e "$MACUDA_DIR/.git" ]]; then
   cur="$(git -C "$MACUDA_DIR" rev-parse HEAD)"
   if [[ "$cur" != "$MACUDA_COMMIT" && "${MACUDA_ALLOW_ANY_COMMIT:-0}" != "1" ]]; then
     die "$MACUDA_DIR is at $cur (expected $MACUDA_COMMIT; set MACUDA_ALLOW_ANY_COMMIT=1 to override)"
   fi
+  RESOLVED_REV="$cur"
   echo "fetch-macuda: already present at $MACUDA_DIR ($cur)"
 elif [[ -f "$MACUDA_DIR/cuda-shim/libtinynv/Makefile" ]]; then
+  RESOLVED_REV="untracked"
   echo "fetch-macuda: using existing tree at $MACUDA_DIR"
 else
   if [[ -e "$MACUDA_DIR" ]] && [[ -n "$(ls -A "$MACUDA_DIR" 2>/dev/null || true)" ]]; then
@@ -54,4 +58,4 @@ if [[ "$MACUDA_SKIP_FIRMWARE" != "1" ]]; then
   (cd "$MACUDA_DIR/cuda-shim/libtinynv" && bash tools/fetch_firmware.sh)
 fi
 
-echo "fetch-macuda: ready at $MACUDA_DIR ($MACUDA_COMMIT)"
+echo "fetch-macuda: ready at $MACUDA_DIR ($RESOLVED_REV)"

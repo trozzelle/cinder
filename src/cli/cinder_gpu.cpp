@@ -763,7 +763,7 @@ int run_gpu_worker_loop(const std::string &state_dir,
 		return 0;
 	}
 
-	if ((acquired_job.devices & kGpuDevR9700) != 0u && acquired_job.yield_services)
+	if ((acquired_job.devices & kGpuDevExternal) != 0u && acquired_job.yield_services)
 		ensure_r9700_yielded(state_dir, sock_path, ops);
 
 	/* Re-check cancellation before spawning child command. */
@@ -823,11 +823,11 @@ void print_gpu_usage()
 		"\n"
 		"Multi-device GPU scheduler (Apple Silicon Metal + AMD R9700):\n"
 		"  status  [--json] [--socket PATH] [--state-dir DIR]\n"
-		"          Show Metal & R9700 leases, FIFO reservations, queue, history, and live telemetry\n"
-		"  run     --device <metal|r9700|both|all> [--timeout SECS] [--no-wait] [--label NAME]\n"
+		"          Show Metal, R9700 & CUDA leases, FIFO reservations, queue, history, and live telemetry\n"
+		"  run     --device <metal|r9700|cuda|both|all> [--timeout SECS] [--no-wait] [--label NAME]\n"
 		"          [--no-yield] [--socket PATH] [--state-dir DIR] -- <cmd...>\n"
 		"          Acquire GPU(s) in strict FIFO order and run command synchronously\n"
-		"  submit  --device <metal|r9700|both|all> [--label NAME] [--no-yield] [--json]\n"
+		"  submit  --device <metal|r9700|cuda|both|all> [--label NAME] [--no-yield] [--json]\n"
 		"          [--socket PATH] [--state-dir DIR] -- <cmd...>\n"
 		"          Enqueue a detached async GPU job and print its job ID\n"
 		"  wait    <job_id> [--timeout SECS] [--json] [--socket PATH] [--state-dir DIR]\n"
@@ -836,10 +836,10 @@ void print_gpu_usage()
 		"          Print or follow an async job's log output\n"
 		"  cancel  <job_id> [--force] [--json] [--socket PATH] [--state-dir DIR]\n"
 		"          Cancel a queued job or terminate a running job's process group\n"
-		"  pause   <metal|r9700|both|all> [--reason TEXT] [--stop-services] [--json]\n"
-		"          Pause scheduling on one or both GPUs\n"
-		"  resume  <metal|r9700|both|all> [--json]\n"
-		"          Resume scheduling on one or both GPUs (and restore yielded services if idle)\n");
+		"  pause   <metal|r9700|cuda|both|all> [--reason TEXT] [--stop-services] [--json]\n"
+		"          Pause scheduling on selected GPU(s)\n"
+		"  resume  <metal|r9700|cuda|both|all> [--json]\n"
+		"          Resume scheduling on selected GPU(s) (and restore yielded services if idle)\n");
 }
 
 std::string device_state_label(uint32_t dev_bit, const GpuReservationSnapshot &snap)
@@ -943,6 +943,15 @@ int cmd_gpu_status(const std::vector<std::string> &args, const GpuPlatformOps &o
 			}
 			devices["r9700"] = std::move(r);
 		}
+		{
+			JsonValue c = JsonValue::make_object();
+			c["state"]        = device_state_label(kGpuDevCuda, snap);
+			c["paused"]       = st.cuda_pause.paused;
+			c["pause_reason"] = st.cuda_pause.reason;
+			c["active_job"]   = snap.cuda_active_id;
+			c["reserved_by"]  = snap.cuda_reserved_by;
+			devices["cuda"]   = std::move(c);
+		}
 		root["devices"] = std::move(devices);
 
 		JsonValue st_json = gpu_sched_state_to_json(st);
@@ -983,6 +992,20 @@ int cmd_gpu_status(const std::vector<std::string> &args, const GpuPlatformOps &o
 	}
 	if (st.r9700_pause.paused && !st.r9700_pause.reason.empty())
 		std::printf(" reason=\"%s\"", st.r9700_pause.reason.c_str());
+	std::printf("\n");
+
+	std::printf("  cuda   %-9s", device_state_label(kGpuDevCuda, snap).c_str());
+	if (!snap.cuda_active_id.empty()) {
+		const GpuJobRecord *j = find_gpu_job(st, snap.cuda_active_id);
+		std::printf(" job=%s pid=%lld label=%s",
+			    snap.cuda_active_id.c_str(),
+			    j ? static_cast<long long>(j->worker_pid) : 0LL,
+			    (j && !j->label.empty()) ? j->label.c_str() : "-");
+	} else if (!snap.cuda_reserved_by.empty()) {
+		std::printf(" reserved_by=%s", snap.cuda_reserved_by.c_str());
+	}
+	if (st.cuda_pause.paused && !st.cuda_pause.reason.empty())
+		std::printf(" reason=\"%s\"", st.cuda_pause.reason.c_str());
 	std::printf("\n");
 
 	if (cinderd_online) {
@@ -1055,7 +1078,7 @@ int cmd_gpu_run(const std::vector<std::string> &args, const GpuPlatformOps &ops)
 				cmd_argv.push_back(args[k]);
 			break;
 		} else if (a == "-h" || a == "--help") {
-			std::printf("Usage: cinder gpu run --device <metal|r9700|both|all> [--timeout SECS] [--no-wait] [--label NAME] [--no-yield] [--socket PATH] [--state-dir DIR] -- <cmd...>\n");
+			std::printf("Usage: cinder gpu run --device <metal|r9700|cuda|both|all> [--timeout SECS] [--no-wait] [--label NAME] [--no-yield] [--socket PATH] [--state-dir DIR] -- <cmd...>\n");
 			return 0;
 		} else if ((a == "--device" || a == "-d") && i + 1u < args.size()) {
 			device_spec = args[++i];
@@ -1093,7 +1116,7 @@ int cmd_gpu_run(const std::vector<std::string> &args, const GpuPlatformOps &ops)
 	}
 
 	if (device_spec.empty()) {
-		std::fprintf(stderr, "cinder gpu run: --device <metal|r9700|both|all> is required\n");
+		std::fprintf(stderr, "cinder gpu run: --device <metal|r9700|cuda|both|all> is required\n");
 		return 2;
 	}
 	uint32_t dev_mask = 0u;
@@ -1240,7 +1263,7 @@ int cmd_gpu_run(const std::vector<std::string> &args, const GpuPlatformOps &ops)
 		}
 	}
 
-	if ((job.devices & kGpuDevR9700) != 0u && job.yield_services)
+	if ((job.devices & kGpuDevExternal) != 0u && job.yield_services)
 		ensure_r9700_yielded(state_dir, sock_path, ops);
 
 	if (g_gpu_sig != 0) {
@@ -1310,7 +1333,7 @@ int cmd_gpu_submit(const InstallPaths &paths,
 				cmd_argv.push_back(args[k]);
 			break;
 		} else if (a == "-h" || a == "--help") {
-			std::printf("Usage: cinder gpu submit --device <metal|r9700|both|all> [--label NAME] [--no-yield] [--json] [--socket PATH] [--state-dir DIR] -- <cmd...>\n");
+			std::printf("Usage: cinder gpu submit --device <metal|r9700|cuda|both|all> [--label NAME] [--no-yield] [--json] [--socket PATH] [--state-dir DIR] -- <cmd...>\n");
 			return 0;
 		} else if ((a == "--device" || a == "-d") && i + 1u < args.size()) {
 			device_spec = args[++i];
@@ -1338,7 +1361,7 @@ int cmd_gpu_submit(const InstallPaths &paths,
 	}
 
 	if (device_spec.empty()) {
-		std::fprintf(stderr, "cinder gpu submit: --device <metal|r9700|both|all> is required\n");
+		std::fprintf(stderr, "cinder gpu submit: --device <metal|r9700|cuda|both|all> is required\n");
 		return 2;
 	}
 	uint32_t dev_mask = 0u;
@@ -1887,7 +1910,7 @@ int cmd_gpu_pause(const std::vector<std::string> &args, const GpuPlatformOps &op
 	for (size_t i = 0u; i < args.size(); ++i) {
 		const std::string &a = args[i];
 		if (a == "-h" || a == "--help") {
-			std::printf("Usage: cinder gpu pause <metal|r9700|both|all> [--reason TEXT] [--stop-services] [--json] [--socket PATH] [--state-dir DIR]\n");
+			std::printf("Usage: cinder gpu pause <metal|r9700|cuda|both|all> [--reason TEXT] [--stop-services] [--json] [--socket PATH] [--state-dir DIR]\n");
 			return 0;
 		} else if (a == "--reason" && i + 1u < args.size()) {
 			reason = args[++i];
@@ -1927,9 +1950,14 @@ int cmd_gpu_pause(const std::vector<std::string> &args, const GpuPlatformOps &op
 				st.r9700_pause.paused    = true;
 				st.r9700_pause.reason    = reason;
 				st.r9700_pause.paused_at = now;
-				if (stop_services)
-					st.yield_state.paused_hold = true;
 			}
+			if ((mask & kGpuDevCuda) != 0u) {
+				st.cuda_pause.paused    = true;
+				st.cuda_pause.reason    = reason;
+				st.cuda_pause.paused_at = now;
+			}
+			if (stop_services && (mask & kGpuDevExternal) != 0u)
+				st.yield_state.paused_hold = true;
 			dirty = true;
 			return 0;
 		},
@@ -1939,14 +1967,14 @@ int cmd_gpu_pause(const std::vector<std::string> &args, const GpuPlatformOps &op
 		return 1;
 	}
 
-	if (stop_services && (mask & kGpuDevR9700) != 0u)
+	if (stop_services && (mask & kGpuDevExternal) != 0u)
 		ensure_r9700_yielded(state_dir, sock_path, ops);
 
 	if (json_out) {
 		JsonValue o = JsonValue::make_object();
 		o["paused"]        = format_gpu_device_mask(mask);
 		o["reason"]        = reason;
-		o["stop_services"] = stop_services && ((mask & kGpuDevR9700) != 0u);
+		o["stop_services"] = stop_services && ((mask & kGpuDevExternal) != 0u);
 		std::string s = json_stringify(o) + "\n";
 		std::fwrite(s.data(), 1u, s.size(), stdout);
 	} else {
@@ -1967,7 +1995,7 @@ int cmd_gpu_resume(const std::vector<std::string> &args, const GpuPlatformOps &o
 	for (size_t i = 0u; i < args.size(); ++i) {
 		const std::string &a = args[i];
 		if (a == "-h" || a == "--help") {
-			std::printf("Usage: cinder gpu resume <metal|r9700|both|all> [--json] [--state-dir DIR]\n");
+			std::printf("Usage: cinder gpu resume <metal|r9700|cuda|both|all> [--json] [--state-dir DIR]\n");
 			return 0;
 		} else if (a == "--json") {
 			json_out = true;
@@ -1995,8 +2023,12 @@ int cmd_gpu_resume(const std::vector<std::string> &args, const GpuPlatformOps &o
 		[&](GpuSchedState &st, bool &dirty, std::vector<std::string> &) -> int {
 			if ((mask & kGpuDevMetal) != 0u)
 				st.metal_pause = GpuDevicePause{};
-			if ((mask & kGpuDevR9700) != 0u) {
+			if ((mask & kGpuDevR9700) != 0u)
 				st.r9700_pause = GpuDevicePause{};
+			if ((mask & kGpuDevCuda) != 0u)
+				st.cuda_pause = GpuDevicePause{};
+			if ((mask & kGpuDevExternal) != 0u &&
+			    !st.r9700_pause.paused && !st.cuda_pause.paused) {
 				st.yield_state.paused_hold = false;
 			}
 			dirty = true;
@@ -2008,7 +2040,7 @@ int cmd_gpu_resume(const std::vector<std::string> &args, const GpuPlatformOps &o
 		return 1;
 	}
 
-	if ((mask & kGpuDevR9700) != 0u)
+	if ((mask & kGpuDevExternal) != 0u)
 		maybe_restore_r9700_services(state_dir, ops);
 
 	if (json_out) {

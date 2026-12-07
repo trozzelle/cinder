@@ -347,6 +347,14 @@ static void test_nvidia_firmware_resolve_dir(const char *root)
 	mkdir_p(empty_nv);
 	assert(cinder_nvidia_firmware_resolve_dir(empty_root, NULL, NULL, out, sizeof(out)) == -ENOENT);
 
+
+	/* 8. Bare relative "nvidia" directory normalizes to "." */
+	char prev_cwd[PATH_MAX];
+	assert(getcwd(prev_cwd, sizeof(prev_cwd)) != NULL);
+	assert(chdir(fw_root) == 0);
+	assert(cinder_nvidia_firmware_resolve_dir("nvidia", NULL, NULL, out, sizeof(out)) == 0);
+	assert(strcmp(out, ".") == 0);
+	assert(chdir(prev_cwd) == 0);
 	printf("  [PASS] NVIDIA GSP firmware root resolution & fail-fast handling\n");
 }
 

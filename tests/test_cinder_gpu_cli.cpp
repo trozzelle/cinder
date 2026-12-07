@@ -1086,6 +1086,58 @@ void test_detached_worker_external_sigstop_and_interactive_pty()
 	std::printf("  [PASS] detached_worker_external_sigstop_and_interactive_pty\n");
 }
 
+void test_cuda_pause_resume_status_and_yield()
+{
+	const std::string root = make_temp_dir("cuda_cli");
+	const std::string state_dir = root + "/state";
+	FakeServiceFixture svc(root);
+	svc.set_running({"com.cinder.serve"});
+	GpuPlatformOps ops = svc.make_ops();
+
+	/* Pause cuda with --stop-services and verify status --json reflects paused cuda + yielded service. */
+	auto p = run_gpu_captured({"pause", "cuda", "--reason", "nv-test", "--stop-services", "--json",
+				   "--state-dir", state_dir}, ops);
+	assert(p.exit_code == 0);
+	JsonValue pj = parse_json_or_die(p.stdout_str);
+	assert(pj["paused"].as_string() == "cuda");
+	assert(pj["stop_services"].as_bool());
+	auto evs = svc.read_events();
+	assert(evs.size() == 1u && evs[0] == "STOP com.cinder.serve");
+
+	auto st_paused = run_gpu_captured({"status", "--json", "--state-dir", state_dir}, ops);
+	assert(st_paused.exit_code == 0);
+	JsonValue sj = parse_json_or_die(st_paused.stdout_str);
+	const JsonValue *devs = sj.find("devices");
+	assert(devs && devs->is_object());
+	const JsonValue *cdev = devs->find("cuda");
+	assert(cdev && cdev->is_object());
+	assert(cdev->find("paused") && cdev->find("paused")->as_bool());
+	assert(cdev->find("pause_reason") && cdev->find("pause_reason")->as_string() == "nv-test");
+
+	/* --no-wait on paused cuda fails fast, while metal still runs. */
+	auto blocked = run_gpu_captured({"run", "--device", "cuda", "--no-wait",
+					 "--state-dir", state_dir, "--", "/bin/echo", "nope"}, ops);
+	assert(blocked.exit_code != 0);
+	auto metal_ok = run_gpu_captured({"run", "--device", "metal", "--no-wait",
+					  "--state-dir", state_dir, "--", "/bin/echo", "metal_ok"}, ops);
+	assert(metal_ok.exit_code == 0 && metal_ok.stdout_str == "metal_ok\n");
+
+	/* Resume cuda restores service and allows cuda run with auto-yield + restore. */
+	auto res = run_gpu_captured({"resume", "cuda", "--state-dir", state_dir}, ops);
+	assert(res.exit_code == 0);
+	evs = svc.read_events();
+	assert(evs.size() == 2u && evs[1] == "START com.cinder.serve");
+
+	auto cuda_ok = run_gpu_captured({"run", "--device", "cuda",
+					 "--state-dir", state_dir, "--", "/bin/echo", "cuda_ok"}, ops);
+	assert(cuda_ok.exit_code == 0 && cuda_ok.stdout_str == "cuda_ok\n");
+	evs = svc.read_events();
+	assert(evs.size() == 4u && evs[2] == "STOP com.cinder.serve" && evs[3] == "START com.cinder.serve");
+
+	rm_rf(root);
+	std::printf("  [PASS] cuda_pause_resume_status_and_yield\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1105,6 +1157,7 @@ int main()
 	test_cancel_force_and_restore_failure_single_attempt();
 	test_worker_killed_retains_lease_while_child_pgid_alive();
 	test_detached_worker_external_sigstop_and_interactive_pty();
+	test_cuda_pause_resume_status_and_yield();
 	std::printf("All Cinder GPU scheduler CLI integration tests passed.\n");
 	return 0;
 }
