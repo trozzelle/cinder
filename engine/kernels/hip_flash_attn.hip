@@ -143,14 +143,16 @@ __device__ __forceinline__ void fa_stage_kv_rows(_Float16      *sh,
 		if (((reinterpret_cast<uintptr_t>(pool) & 7u) == 0u) && ((row_bytes & 7u) == 0u)) {
 			constexpr uint32_t QUADS_D = D / 4u;
 			constexpr uint32_t QITERS  = (FA_BC * QUADS_D) / FA_THREADS; /* D / 32 */
-#pragma unroll
-			for (uint32_t i = 0u; i < QITERS; i++) {
-				const uint32_t quad = tid + i * FA_THREADS;
-				const uint32_t k    = quad / QUADS_D;         /* key row inside the block */
-				const uint32_t d    = (quad % QUADS_D) * 4u;  /* 4-aligned head-dim col   */
+			static_assert((FA_THREADS % QUADS_D) == 0u, "FA_THREADS must be a multiple of D/4");
+			constexpr uint32_t K_STEP  = FA_THREADS / QUADS_D;
+			const uint32_t     k_base  = tid / QUADS_D;
+			const uint32_t     d       = (tid % QUADS_D) * 4u; /* 4-aligned head-dim col */
+			const uint64_t     d_bytes = static_cast<uint64_t>(d) * 2ull;
+			auto stage_quad = [&](uint32_t i) __attribute__((always_inline)) {
+				const uint32_t k    = k_base + i * K_STEP;
 				const uint8_t *row  = pool + kv_pool_row_offset(phys, kvh, (k < n_valid) ? k : last,
 										n_kv_heads, row_bytes);
-				const uint2 raw = *reinterpret_cast<const uint2 *>(row + static_cast<uint64_t>(d) * 2ull);
+				const uint2 raw = *reinterpret_cast<const uint2 *>(row + d_bytes);
 				const uint2 pk  = (k < n_valid) ? raw : make_uint2(0u, 0u);
 				if constexpr (TRANSPOSED) {
 					const uint16_t h0 = static_cast<uint16_t>(pk.x & 0xFFFFu);
@@ -164,6 +166,15 @@ __device__ __forceinline__ void fa_stage_kv_rows(_Float16      *sh,
 				} else {
 					__builtin_memcpy(sh + k * (D + 8u) + d, &pk, sizeof(pk));
 				}
+			};
+			if constexpr (D >= 256u) {
+#pragma unroll 2
+				for (uint32_t i = 0u; i < QITERS; i++)
+					stage_quad(i);
+			} else {
+#pragma unroll
+				for (uint32_t i = 0u; i < QITERS; i++)
+					stage_quad(i);
 			}
 			return;
 		}
@@ -171,8 +182,7 @@ __device__ __forceinline__ void fa_stage_kv_rows(_Float16      *sh,
 
 	constexpr uint32_t HALF_D = D / 2u;
 	constexpr uint32_t ITERS  = (FA_BC * HALF_D) / FA_THREADS; /* D / 16 */
-#pragma unroll
-	for (uint32_t i = 0u; i < ITERS; i++) {
+	auto stage_pair = [&](uint32_t i) __attribute__((always_inline)) {
 		const uint32_t pair = tid + i * FA_THREADS;
 		const uint32_t k    = pair / HALF_D;         /* key row inside the block */
 		const uint32_t d    = (pair % HALF_D) * 2u;  /* even head-dim column     */
@@ -189,6 +199,16 @@ __device__ __forceinline__ void fa_stage_kv_rows(_Float16      *sh,
 			const uint32_t pk = wmma_pack2<_Float16>(v0, v1);
 			__builtin_memcpy(sh + k * (D + 8u) + d, &pk, sizeof(pk));
 		}
+	};
+	if constexpr (KV_TYPE == KV_TYPE_F16 && (D & 3u) == 0u) {
+		/* Cold unaligned F16 fallback: keep rolled so D=256 does not spill VGPRs to scratch. */
+#pragma unroll 1
+		for (uint32_t i = 0u; i < ITERS; i++)
+			stage_pair(i);
+	} else {
+#pragma unroll
+		for (uint32_t i = 0u; i < ITERS; i++)
+			stage_pair(i);
 	}
 }
 

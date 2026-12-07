@@ -1772,8 +1772,8 @@ __device__ __forceinline__ void deltanet_recurrence_norm_step(const float *qkv_c
 							      float       *y_sh,
 							      float       *sh_red0,
 							      float       *sh_red1,
-							      float        sh_pred[4][128],
-							      float        sh_y[4][128],
+							      float       *sh_pred,
+							      float       *sh_y,
 							      uint32_t     t,
 							      uint32_t     vh,
 							      uint32_t     kh,
@@ -1872,12 +1872,15 @@ __device__ __forceinline__ void deltanet_recurrence_norm_step(const float *qkv_c
 				s_reg[idx] = sv;
 				pred_part  = fmaf(sv, k_sh[i], pred_part);
 			}
-			sh_pred[k_part][j] = pred_part;
+			sh_pred[k_part * v_dim + j] = pred_part;
 		}
 		__syncthreads();
 
 		if (active) {
-			const float pred_raw = sh_pred[0][j] + sh_pred[1][j] + sh_pred[2][j] + sh_pred[3][j];
+			const float pred_raw = sh_pred[j] +
+					       sh_pred[v_dim + j] +
+					       sh_pred[2u * v_dim + j] +
+					       sh_pred[3u * v_dim + j];
 			const float pred     = pred_raw * decay;
 			const float delta    = beta * (vh_in[j] - pred);
 
@@ -1891,12 +1894,15 @@ __device__ __forceinline__ void deltanet_recurrence_norm_step(const float *qkv_c
 					hcol[static_cast<uint64_t>(i) * vd] = sn;
 				y_part = fmaf(sn, q_sh[i], y_part);
 			}
-			sh_y[k_part][j] = y_part;
+			sh_y[k_part * v_dim + j] = y_part;
 		}
 		__syncthreads();
 
 		if (tid < v_dim) {
-			const float y_val = sh_y[0][tid] + sh_y[1][tid] + sh_y[2][tid] + sh_y[3][tid];
+			const float y_val = sh_y[tid] +
+					    sh_y[v_dim + tid] +
+					    sh_y[2u * v_dim + tid] +
+					    sh_y[3u * v_dim + tid];
 			y_sh[tid] = y_val;
 			y_ss      = y_val * y_val;
 		}
@@ -1974,6 +1980,12 @@ __device__ __forceinline__ void deltanet_recurrence_norm_step(const float *qkv_c
 	}
 }
 
+/* Dynamic LDS layout (sh_mem):
+ *   [0 .. k_dim)                       q_sh
+ *   [k_dim .. 2*k_dim)                 k_sh
+ *   [2*k_dim .. 2*k_dim + v_dim)       y_sh
+ * When the 4-partition fast path is active (k_dim <= 128 && v_dim <= 128 && blockDim.x >= 4*v_dim),
+ * the host also appends 8*v_dim floats for sh_pred[4][v_dim] and sh_y[4][v_dim]. */
 extern "C" __global__ __launch_bounds__(512) void deltanet_recurrence_norm(const float *qkv_conv,
 						    const float *z_all,
 						    const float *a_all,
@@ -2005,12 +2017,12 @@ extern "C" __global__ __launch_bounds__(512) void deltanet_recurrence_norm(const
 	extern __shared__ float sh_mem[];
 	float *q_sh = sh_mem;
 	float *k_sh = sh_mem + k_dim;
-	float *y_sh = sh_mem + 2u * k_dim;
+	float *y_sh    = sh_mem + 2u * k_dim;
+	float *sh_pred = y_sh + v_dim;
+	float *sh_y    = sh_pred + 4u * v_dim;
 
 	__shared__ float sh_red0[32];
 	__shared__ float sh_red1[32];
-	__shared__ float sh_pred[4][128];
-	__shared__ float sh_y[4][128];
 	const uint32_t qk_total    = k_heads * k_dim;
 	const uint32_t kh_rep      = (k_heads > 0u && v_heads >= k_heads) ? (v_heads / k_heads) : 1u;
 	const uint32_t kh          = (k_heads > 0u)
@@ -2065,12 +2077,12 @@ extern "C" __global__ __launch_bounds__(512) void deltanet_recurrence_norm_batch
 	extern __shared__ float sh_mem[];
 	float *q_sh = sh_mem;
 	float *k_sh = sh_mem + k_dim;
-	float *y_sh = sh_mem + 2u * k_dim;
+	float *y_sh    = sh_mem + 2u * k_dim;
+	float *sh_pred = y_sh + v_dim;
+	float *sh_y    = sh_pred + 4u * v_dim;
 
 	__shared__ float sh_red0[32];
 	__shared__ float sh_red1[32];
-	__shared__ float sh_pred[4][128];
-	__shared__ float sh_y[4][128];
 	const uint32_t qk_total    = k_heads * k_dim;
 	const uint32_t kh_rep      = (k_heads > 0u && v_heads >= k_heads) ? (v_heads / k_heads) : 1u;
 	const uint32_t kh          = (k_heads > 0u)

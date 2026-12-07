@@ -7609,6 +7609,7 @@ struct NodeView {
 	std::string        name;
 	unsigned int       g[3]   = {0u, 0u, 0u};
 	unsigned int       b[3]   = {0u, 0u, 0u};
+	unsigned int       shared = 0u;
 	int                n_args = 0;
 	unsigned long long a[MOCK_HIP_MAX_ARGS] = {};
 };
@@ -7622,6 +7623,7 @@ std::vector<NodeView> view_records(const mock_hip_launch_record *recs, int n)
 		v.name   = recs[i].name;
 		v.g[0]   = recs[i].gx; v.g[1] = recs[i].gy; v.g[2] = recs[i].gz;
 		v.b[0]   = recs[i].bx; v.b[1] = recs[i].by; v.b[2] = recs[i].bz;
+		v.shared = recs[i].shared;
 		v.n_args = recs[i].n_args;
 		for (int k = 0; k < recs[i].n_args; k++)
 			v.a[k] = recs[i].args[k];
@@ -9429,18 +9431,21 @@ void test_hip_ring3_attn_and_deltanet_dispatch(const std::string &mock_lib_path,
 		CHECK_EQ(s->active_allocs, 0);
 	}
 
-	/* (b) DeltaNet decode launches blockDim.x == 512 for k_dim <= 128 && v_dim <= 128 (single & batched)
-	 *     and falls back to blockDim.x == 128 when either k_dim > 128 or v_dim > 128. */
+	/* (b) DeltaNet decode launches wave32-rounded 4*v_dim threads (clamped to [128, 512]) and
+	 *     appends 8*v_dim floats of dynamic LDS for sh_pred/sh_y when k_dim <= 128 && v_dim <= 128,
+	 *     and falls back to blockDim.x == 128 with base (2*k_dim + v_dim) dynamic LDS otherwise. */
 	struct DeltaNetCase {
 		uint32_t kd;
 		uint32_t vd;
 		unsigned expected_bx;
+		unsigned expected_shared;
 	};
 	const DeltaNetCase dn_cases[] = {
-		{128u, 128u, 512u},
-		{64u,  64u,  512u},
-		{160u, 128u, 128u},
-		{128u, 160u, 128u},
+		{128u, 128u, 512u, 5632u}, /* (2*128 + 128 + 8*128) * 4 */
+		{64u,  64u,  256u, 2816u}, /* (2*64  + 64  + 8*64)  * 4 */
+		{64u,  16u,  128u, 1088u}, /* (2*64  + 16  + 8*16)  * 4 */
+		{160u, 128u, 128u, 1792u}, /* (2*160 + 128) * 4 (fallback) */
+		{128u, 160u, 128u, 1664u}, /* (2*128 + 160) * 4 (fallback) */
 	};
 	for (const DeltaNetCase &dc : dn_cases) {
 		TempFile tf;
@@ -9469,6 +9474,7 @@ void test_hip_ring3_attn_and_deltanet_dispatch(const std::string &mock_lib_path,
 				for (const NodeView &n : launches) {
 					if (n.name == "deltanet_recurrence_norm") {
 						CHECK_EQ(n.b[0], dc.expected_bx);
+						CHECK_EQ(n.shared, dc.expected_shared);
 						found++;
 					}
 				}
@@ -9487,6 +9493,7 @@ void test_hip_ring3_attn_and_deltanet_dispatch(const std::string &mock_lib_path,
 				for (const NodeView &n : launches) {
 					if (n.name == "deltanet_recurrence_norm_batched") {
 						CHECK_EQ(n.b[0], dc.expected_bx);
+						CHECK_EQ(n.shared, dc.expected_shared);
 						found++;
 					}
 				}
@@ -11339,9 +11346,28 @@ void run_tests(const std::string &mock_lib_path)
 		ModelConfig bad_lds_cfg = cfg;
 		bad_lds_cfg.head_dim = 4100u; /* 4 * 4100 * 4 + 64 > 64 KiB */
 		CHECK(hip->load_model(gguf, bad_lds_cfg, 0u, 1u, false, false) == -EINVAL);
-		ModelConfig bad_dn_cfg = q35_cfg;
-		bad_dn_cfg.ssm_key_dim = 8192u; /* (2*8192 + 8) * 4 + 256 > 64 KiB */
-		CHECK(hip->load_model(q35_gguf, bad_dn_cfg, 0u, 1u, false, false) == -EINVAL);
+		/* Exact 64 KiB boundary on DeltaNet fallback path (static LDS stays 256 B;
+		 * sh_pred/sh_y are dynamically allocated only on the <=128 fast path):
+		 * (2*8156 + 8) * 4 = 65280 B dynamic + 256 B static = 65536 B (passes),
+		 * while (2*8157 + 8) * 4 = 65288 B -> 65296 B aligned + 256 B = 65552 B (fails). */
+		{
+			TempFile exact_tf;
+			write_minimal_qwen35_gguf(exact_tf, 16u, 8156u, 8u);
+			GgufFile exact_g;
+			ModelConfig exact_c;
+			CHECK(exact_g.open(exact_tf.path) == 0);
+			CHECK(exact_g.parse_model_config(exact_c) == 0);
+			CHECK(hip->load_model(exact_g, exact_c, 0u, 1u, false, false) == 0);
+		}
+		{
+			TempFile bad_tf;
+			write_minimal_qwen35_gguf(bad_tf, 16u, 8157u, 8u);
+			GgufFile bad_g;
+			ModelConfig bad_c;
+			CHECK(bad_g.open(bad_tf.path) == 0);
+			CHECK(bad_g.parse_model_config(bad_c) == 0);
+			CHECK(hip->load_model(bad_g, bad_c, 0u, 1u, false, false) == -EINVAL);
+		}
 	}
 
 	/* 10. Stage 2b.2 MoE expert-split, history ring, native MTP, 4-byte wire_f32 guard, & standalone qwen4exp MTP */
