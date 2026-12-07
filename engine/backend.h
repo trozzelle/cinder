@@ -35,6 +35,7 @@ enum class BackendKind : uint32_t {
 	Cpu   = 0,
 	Metal = 1,
 	Hip   = 2,
+	Cuda  = 3,
 };
 
 inline constexpr uint32_t kMaxBatchSlots = 16u;
@@ -105,6 +106,7 @@ static_assert(sizeof(StateSnapshotHeader) == 40u, "StateSnapshotHeader v2 must b
 inline constexpr uint32_t kSnapMagicCpu   = 0x43534E50u; /* "CSNP" */
 inline constexpr uint32_t kSnapMagicMetal = 0x4D534E50u; /* "MSNP" */
 inline constexpr uint32_t kSnapMagicHip   = 0x48534E50u; /* "HSNP" */
+inline constexpr uint32_t kSnapMagicCuda  = 0x43554441u; /* "CUDA" */
 
 /*
  * Host-RAM serialized snapshot of a backend's owned KV cache + recurrent
@@ -749,6 +751,23 @@ std::unique_ptr<ComputeBackend> create_inkling2_hip_backend(const std::string &h
 							    const std::string &hsaco_path,
 							    const HipQuantOps *extra_ops = nullptr,
 							    void *extra_state = nullptr);
+
+/*
+ * NVIDIA CUDA backend over libcinder_cuda.dylib + precompiled cubin. `extra_ops` optionally registers
+ * one more weight-format handler next to the built-in ones before the kernels load; the caller keeps it,
+ * and `extra_state`, alive for the backend's lifetime.
+ */
+std::unique_ptr<ComputeBackend> create_cuda_backend(const std::string &cuda_lib_path,
+						    const std::string &cubin_path,
+						    const HipQuantOps *extra_ops = nullptr,
+						    void *extra_state = nullptr);
+/*
+ * Inkling 2 (inkling2_loop) NVIDIA CUDA backend (single-cuda topology).
+ */
+std::unique_ptr<ComputeBackend> create_inkling2_cuda_backend(const std::string &cuda_lib_path,
+							     const std::string &cubin_path,
+							     const HipQuantOps *extra_ops = nullptr,
+							     void *extra_state = nullptr);
 
 } /* namespace cinder */
 

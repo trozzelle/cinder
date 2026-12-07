@@ -77,6 +77,8 @@ inline std::string join_rel(const std::string &base, const std::string &rel)
 inline const char kHipLibName[] = "libamdhip64.dylib";
 inline const char kHsacoName[]  = "r9700_ops.hsaco";
 inline const char kHrxHipDir[]  = "third_party/hrx-system/build-cinder/libhrx/src/binding/hip";
+inline const char kCudaLibName[]     = "libcinder_cuda.dylib";
+inline const char kDefaultCubin[]    = "cuda_sm86_ops.cubin";
 
 } // namespace artifact_paths_detail
 
@@ -160,6 +162,57 @@ inline std::vector<std::string> metallib_candidates(const std::string &raw_exe_d
 inline std::vector<std::string> hsaco_candidates(const std::string &exe_dir)
 {
 	return metallib_candidates(exe_dir, artifact_paths_detail::kHsacoName);
+}
+
+/* Candidate libcinder_cuda.dylib paths in probe order; empty when exe_dir is empty. */
+inline std::vector<std::string> cuda_lib_candidates(const std::string &raw_exe_dir)
+{
+	using namespace artifact_paths_detail;
+	std::vector<std::string> out;
+	if (raw_exe_dir.empty())
+		return out;
+	const std::string exe_dir = strip_trailing_slashes(raw_exe_dir);
+	const std::string lib = kCudaLibName;
+	switch (classify_exe_dir(exe_dir)) {
+	case ExeLayout::Installed:
+		out.push_back(join_rel(exe_dir, "../../lib/" + lib));
+		break;
+	case ExeLayout::InTreeBuild:
+		out.push_back(join_rel(exe_dir, "lib/" + lib));
+		out.push_back(join_rel(exe_dir, lib));
+		break;
+	case ExeLayout::InTreeBuildSubdir:
+		out.push_back(join_rel(exe_dir, "../lib/" + lib));
+		out.push_back(join_rel(exe_dir, "../" + lib));
+		break;
+	case ExeLayout::Other:
+		out.push_back(join_rel(exe_dir, lib));
+		out.push_back(join_rel(exe_dir, "../lib/" + lib));
+		out.push_back(join_rel(exe_dir, "lib/" + lib));
+		break;
+	}
+	return out;
+}
+
+/* Candidate cuda_sm<XY>_ops.cubin paths in probe order, falling back to cuda_sm86_ops.cubin. */
+inline std::vector<std::string> cubin_candidates(const std::string &exe_dir,
+						 int cc_major = 8,
+						 int cc_minor = 6)
+{
+	using namespace artifact_paths_detail;
+	std::vector<std::string> out;
+	if (exe_dir.empty())
+		return out;
+	if (cc_major > 0 && cc_minor >= 0 && cc_major <= 99 && cc_minor <= 9 &&
+	    !(cc_major == 8 && cc_minor == 6)) {
+		char sm_name[64];
+		std::snprintf(sm_name, sizeof(sm_name), "cuda_sm%d%d_ops.cubin", cc_major, cc_minor);
+		std::vector<std::string> primary = metallib_candidates(exe_dir, sm_name);
+		out.insert(out.end(), primary.begin(), primary.end());
+	}
+	std::vector<std::string> fallback = metallib_candidates(exe_dir, kDefaultCubin);
+	out.insert(out.end(), fallback.begin(), fallback.end());
+	return out;
 }
 
 /* First readable candidate, or empty when none exists. */

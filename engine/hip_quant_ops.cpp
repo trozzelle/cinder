@@ -1471,19 +1471,21 @@ bool fp8_wmma_native_ok(uint32_t scale_layout, uint32_t tile_k)
 	return scale_layout != kScaleTiled2D || (tile_k % 16u) == 0u;
 }
 
-/* Grouped gate/up kernel for a gate / up scale pair (native only when both operands are eligible). */
+/* Grouped gate/up kernel for a gate / up scale pair (native only when loaded and both operands are eligible). */
 hipFunction_t fp8_grouped_gate_up_fn(const Fp8HipState &st,
 				     uint32_t g_scale_layout, uint32_t g_tile_k,
 				     uint32_t u_scale_layout, uint32_t u_tile_k)
 {
-	return (fp8_wmma_native_ok(g_scale_layout, g_tile_k) &&
+	return (st.fn_moe_gu_wmma_fp8 != nullptr &&
+		fp8_wmma_native_ok(g_scale_layout, g_tile_k) &&
 		fp8_wmma_native_ok(u_scale_layout, u_tile_k))
 		       ? st.fn_moe_gu_wmma_fp8 : st.fn_moe_gu_wmma_f16;
 }
 
 hipFunction_t fp8_grouped_down_fn(const Fp8HipState &st, uint32_t scale_layout, uint32_t tile_k)
 {
-	return fp8_wmma_native_ok(scale_layout, tile_k) ? st.fn_moe_dn_wmma_fp8 : st.fn_moe_dn_wmma_f16;
+	return (st.fn_moe_dn_wmma_fp8 != nullptr && fp8_wmma_native_ok(scale_layout, tile_k))
+		       ? st.fn_moe_dn_wmma_fp8 : st.fn_moe_dn_wmma_f16;
 }
 
 int fp8_hip_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn,
@@ -1493,24 +1495,30 @@ int fp8_hip_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn,
 	struct Spec {
 		const char *name;
 		hipFunction_t Fp8HipState::*slot;
+		bool optional;
 	};
 	static const Spec kSpecs[] = {
-		{"embed_lookup_fp8",             &Fp8HipState::fn_embed},
-		{"matmul_fp8_gemv",              &Fp8HipState::fn_gemv},
-		{"matmul_fp8_gemm",              &Fp8HipState::fn_gemm},
-		{"moe_gate_up_swiglu_fp8",       &Fp8HipState::fn_moe_gu},
-		{"moe_down_weighted_reduce_fp8", &Fp8HipState::fn_moe_dn},
-		{"matmul_fp8_wmma_fp8",                     &Fp8HipState::fn_gemm_wmma_fp8},
-		{"matmul_fp8_wmma_f16",                     &Fp8HipState::fn_gemm_wmma_f16},
-		{"moe_grouped_gate_up_swiglu_fp8_wmma_fp8", &Fp8HipState::fn_moe_gu_wmma_fp8},
-		{"moe_grouped_gate_up_swiglu_fp8_wmma_f16", &Fp8HipState::fn_moe_gu_wmma_f16},
-		{"moe_grouped_down_fp8_wmma_fp8",           &Fp8HipState::fn_moe_dn_wmma_fp8},
-		{"moe_grouped_down_fp8_wmma_f16",           &Fp8HipState::fn_moe_dn_wmma_f16},
+		{"embed_lookup_fp8",             &Fp8HipState::fn_embed,  false},
+		{"matmul_fp8_gemv",              &Fp8HipState::fn_gemv,   false},
+		{"matmul_fp8_gemm",              &Fp8HipState::fn_gemm,   false},
+		{"moe_gate_up_swiglu_fp8",       &Fp8HipState::fn_moe_gu, false},
+		{"moe_down_weighted_reduce_fp8", &Fp8HipState::fn_moe_dn, false},
+		{"matmul_fp8_wmma_fp8",                     &Fp8HipState::fn_gemm_wmma_fp8,   true},
+		{"matmul_fp8_wmma_f16",                     &Fp8HipState::fn_gemm_wmma_f16,   false},
+		{"moe_grouped_gate_up_swiglu_fp8_wmma_fp8", &Fp8HipState::fn_moe_gu_wmma_fp8, true},
+		{"moe_grouped_gate_up_swiglu_fp8_wmma_f16", &Fp8HipState::fn_moe_gu_wmma_f16, false},
+		{"moe_grouped_down_fp8_wmma_fp8",           &Fp8HipState::fn_moe_dn_wmma_fp8, true},
+		{"moe_grouped_down_fp8_wmma_f16",           &Fp8HipState::fn_moe_dn_wmma_f16, false},
 	};
 	for (const auto &sp : kSpecs) {
 		int rc = get_fn(loader_ctx, sp.name, st.*(sp.slot));
-		if (rc != 0)
+		if (rc != 0) {
+			if (sp.optional && rc == -ENOTSUP) {
+				st.*(sp.slot) = nullptr;
+				continue;
+			}
 			return rc;
+		}
 	}
 	return 0;
 }
@@ -1794,7 +1802,7 @@ int fp8_hip_launch_matmul(const void *state,
 	const bool    use_wmma = (route == MatmulRoute::Wmma);
 	const bool    use_gemv = !use_wmma && (n_tokens == 1u);
 	hipFunction_t fn       = use_wmma
-				 ? (fp8_wmma_native_ok(scale_layout, tile_k)
+				 ? ((st.fn_gemm_wmma_fp8 != nullptr && fp8_wmma_native_ok(scale_layout, tile_k))
 				    ? st.fn_gemm_wmma_fp8 : st.fn_gemm_wmma_f16)
 				 : (use_gemv ? st.fn_gemv : st.fn_gemm);
 	if (!fn)

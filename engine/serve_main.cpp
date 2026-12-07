@@ -60,10 +60,11 @@ void print_usage(const char *prog)
 		"  --model <path>              GGUF file or MLX safetensors directory (required)\n"
 		"  --draft-model <path>        External draft model path (speculative mode)\n"
 		"  --mtp-model <path>          Separate MTP model path (--draft-mode mtp)\n"
-		"  --mode <mode>               single-cpu | single-metal | single-hip |\n"
+		"  --mode <mode>               single-cpu | single-metal | single-hip | single-cuda |\n"
 		"                              layer-split | expert-split | speculative | prefill-decode\n"
 		"  --split-layer <N>           Layer split index (0 = auto VRAM aware)\n"
 		"  --hip-vram-budget-gb <GB>   HIP GPU VRAM budget for auto split (0 = auto from GPU VRAM, fallback 28.0)\n"
+		"  --cuda-vram-budget-gb <GB>  CUDA GPU VRAM budget for KV pool sizing (0 = auto from GPU VRAM, fallback 21.0)\n"
 		"  --metal-vram-budget-gb <GB> Metal working-set preflight budget in GB (0 = auto, 90%% of recommended working set)\n"
 		"  --expert-ratio <float>      Fraction of routed experts on worker GPU (0 = auto)\n"
 		"  --first-gpu / --second-gpu  cpu | metal | hip\n"
@@ -83,9 +84,12 @@ void print_usage(const char *prog)
 		"  --wire-f32                  Use FP32 over TB5 shared ring instead of FP16\n"
 		"  --force-staged              Force staged copy baseline (A/B test)\n"
 		"  --hip-lib <path>            Path to libamdhip64.dylib (or CINDER_HIP_LIB)\n"
+		"  --cuda-lib <path>           Path to libcinder_cuda.dylib (or CINDER_CUDA_LIB)\n"
 		"  --matmul-path <path>        Matmul path: auto | scalar | wmma | mpp (default: auto)\n"
 		"  --no-hip-graph              Disable HIP Graph decode capture on the HIP GPU (or CINDER_NO_HIP_GRAPH=1)\n"
+		"  --no-cuda-graph             Disable CUDA Graph decode capture on the CUDA GPU (or CINDER_NO_CUDA_GRAPH=1)\n"
 		"  --hsaco <path>              Path to r9700_ops.hsaco (or CINDER_HSACO)\n"
+		"  --cubin <path>              Path to cuda_sm<XY>_ops.cubin (or CINDER_CUBIN)\n"
 		"  --help / -h                 Show this help\n",
 		prog ? prog : "cinder-serve");
 }

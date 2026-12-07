@@ -43,6 +43,16 @@ inline constexpr const char *kHipGraphDisableEnv = "CINDER_NO_HIP_GRAPH";
 bool hip_graph_disabled_by_env();
 
 /*
+ * Process-wide environment guard for CUDA Graph decode capture.
+ */
+inline constexpr const char *kCudaGraphDisableEnv = "CINDER_NO_CUDA_GRAPH";
+
+/*
+ * True when CINDER_NO_CUDA_GRAPH is set to anything other than "" or "0".
+ */
+bool cuda_graph_disabled_by_env();
+
+/*
  * Function pointers resolved from libamdhip64.dylib (hipStreamBeginCapture, hipStreamEndCapture,
  * hipGraphInstantiate, hipGraphLaunch, hipGraphDestroy, hipGraphExecDestroy). Handles are opaque
  * (hipStream_t / hipGraph_t / hipGraphExec_t); every function returns a hipError_t, 0 on success.
@@ -68,6 +78,11 @@ struct HipGraphApi {
  * missing symbol is not an error: the result is simply unavailable (all pointers null).
  */
 HipGraphApi load_hip_graph_api(void *dl);
+
+/*
+ * Resolves the 6 cinder_cuda_* graph symbols from a dlopen() handle to libcinder_cuda.dylib.
+ */
+HipGraphApi load_cuda_graph_api(void *dl);
 
 /*
  * Identity of one captured step. Everything the recorded kernel sequence bakes in must be part of
