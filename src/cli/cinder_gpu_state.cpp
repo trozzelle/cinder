@@ -246,7 +246,7 @@ int parse_gpu_device_spec(std::string_view spec, uint32_t &out_mask, std::string
 	out_mask = 0u;
 	err.clear();
 	if (spec.empty()) {
-		err = "empty GPU device specifier (expected metal, r9700, both, or all)";
+		err = "empty GPU device specifier (expected metal, r9700, cuda, both, or all)";
 		return -EINVAL;
 	}
 
@@ -266,10 +266,14 @@ int parse_gpu_device_spec(std::string_view spec, uint32_t &out_mask, std::string
 			mask |= kGpuDevMetal;
 		} else if (tok == "r9700") {
 			mask |= kGpuDevR9700;
-		} else if (tok == "both" || tok == "all") {
+		} else if (tok == "cuda") {
+			mask |= kGpuDevCuda;
+		} else if (tok == "both") {
 			mask |= kGpuDevBoth;
+		} else if (tok == "all") {
+			mask |= kGpuDevAll;
 		} else {
-			err = "unknown GPU device '" + tok + "' (expected metal, r9700, both, or all)";
+			err = "unknown GPU device '" + tok + "' (expected metal, r9700, cuda, both, or all)";
 			return -EINVAL;
 		}
 		if (comma == std::string_view::npos)
@@ -287,15 +291,19 @@ int parse_gpu_device_spec(std::string_view spec, uint32_t &out_mask, std::string
 
 std::string format_gpu_device_mask(uint32_t mask)
 {
-	const bool has_metal = (mask & kGpuDevMetal) != 0u;
-	const bool has_r9700 = (mask & kGpuDevR9700) != 0u;
-	if (has_metal && has_r9700)
-		return "metal,r9700";
-	if (has_metal)
-		return "metal";
-	if (has_r9700)
-		return "r9700";
-	return "none";
+	std::string out;
+	auto append = [&](const char *name) {
+		if (!out.empty())
+			out.push_back(',');
+		out.append(name);
+	};
+	if ((mask & kGpuDevMetal) != 0u)
+		append("metal");
+	if ((mask & kGpuDevR9700) != 0u)
+		append("r9700");
+	if ((mask & kGpuDevCuda) != 0u)
+		append("cuda");
+	return out.empty() ? std::string("none") : out;
 }
 
 bool is_valid_gpu_job_id(std::string_view id)
@@ -384,7 +392,7 @@ int gpu_job_from_json(const JsonValue &v, GpuJobRecord &out, std::string &err)
 
 	if (const JsonValue *dm = v.find("device_mask"); dm && dm->is_number()) {
 		int64_t raw = dm->as_int(-1);
-		if (raw <= 0 || (static_cast<uint64_t>(raw) & ~static_cast<uint64_t>(kGpuDevBoth)) != 0u) {
+		if (raw <= 0 || (static_cast<uint64_t>(raw) & ~static_cast<uint64_t>(kGpuDevAll)) != 0u) {
 			err = "invalid device_mask in job " + out.id;
 			return -EINVAL;
 		}
@@ -457,6 +465,7 @@ JsonValue gpu_sched_state_to_json(const GpuSchedState &state)
 	JsonValue pauses = JsonValue::make_object();
 	pauses["metal"] = pause_to_json(state.metal_pause);
 	pauses["r9700"] = pause_to_json(state.r9700_pause);
+	pauses["cuda"]  = pause_to_json(state.cuda_pause);
 	root["pauses"] = std::move(pauses);
 
 	JsonValue active = JsonValue::make_array();
@@ -523,6 +532,10 @@ int gpu_sched_state_from_json(const JsonValue &v, GpuSchedState &out, std::strin
 		}
 		if (const JsonValue *r = pauses->find("r9700")) {
 			if (int rc = pause_from_json(*r, out.r9700_pause, err); rc != 0)
+				return rc;
+		}
+		if (const JsonValue *c = pauses->find("cuda")) {
+			if (int rc = pause_from_json(*c, out.cuda_pause, err); rc != 0)
 				return rc;
 		}
 	}
@@ -637,6 +650,8 @@ uint32_t paused_gpu_device_mask(const GpuSchedState &state)
 		mask |= kGpuDevMetal;
 	if (state.r9700_pause.paused)
 		mask |= kGpuDevR9700;
+	if (state.cuda_pause.paused)
+		mask |= kGpuDevCuda;
 	return mask;
 }
 
@@ -745,10 +760,12 @@ GpuReservationSnapshot compute_gpu_reservations(const GpuSchedState &state)
 			snap.metal_active_id = j.id;
 		if ((j.devices & kGpuDevR9700) != 0u && snap.r9700_active_id.empty())
 			snap.r9700_active_id = j.id;
+		if ((j.devices & kGpuDevCuda) != 0u && snap.cuda_active_id.empty())
+			snap.cuda_active_id = j.id;
 	}
 
 	/* Walk FIFO queue; any unpaused waiter reserves its requested free devices
-	 * so later jobs cannot jump ahead and starve a dual-GPU waiter. */
+	 * so later jobs cannot jump ahead and starve a multi-GPU waiter. */
 	for (const auto &j : state.queue) {
 		if ((j.devices & snap.paused_mask) != 0u)
 			continue;
@@ -763,6 +780,12 @@ GpuReservationSnapshot compute_gpu_reservations(const GpuSchedState &state)
 		    (snap.reserved_mask & kGpuDevR9700) == 0u) {
 			snap.reserved_mask |= kGpuDevR9700;
 			snap.r9700_reserved_by = j.id;
+		}
+		if ((j.devices & kGpuDevCuda) != 0u &&
+		    (snap.leased_mask & kGpuDevCuda) == 0u &&
+		    (snap.reserved_mask & kGpuDevCuda) == 0u) {
+			snap.reserved_mask |= kGpuDevCuda;
+			snap.cuda_reserved_by = j.id;
 		}
 	}
 	return snap;
@@ -858,7 +881,7 @@ bool should_yield_r9700_services(const GpuSchedState &state)
 	if (state.yield_state.paused_hold)
 		return true;
 	for (const auto &j : state.active) {
-		if ((j.devices & kGpuDevR9700) != 0u && j.yield_services)
+		if ((j.devices & kGpuDevExternal) != 0u && j.yield_services)
 			return true;
 	}
 	return false;
@@ -871,12 +894,12 @@ bool should_restore_r9700_services(const GpuSchedState &state)
 	if (state.yield_state.paused_hold)
 		return false;
 	for (const auto &j : state.active) {
-		if ((j.devices & kGpuDevR9700) != 0u)
+		if ((j.devices & kGpuDevExternal) != 0u)
 			return false;
 	}
 	const uint32_t paused = paused_gpu_device_mask(state);
 	for (const auto &j : state.queue) {
-		if ((j.devices & kGpuDevR9700) != 0u &&
+		if ((j.devices & kGpuDevExternal) != 0u &&
 		    j.yield_services &&
 		    (j.devices & paused) == 0u) {
 			return false;

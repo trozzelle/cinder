@@ -75,22 +75,26 @@ void test_device_spec_and_job_id()
 
 	assert(parse_gpu_device_spec("metal", mask, err) == 0 && mask == kGpuDevMetal);
 	assert(parse_gpu_device_spec("R9700", mask, err) == 0 && mask == kGpuDevR9700);
+	assert(parse_gpu_device_spec("CUDA", mask, err) == 0 && mask == kGpuDevCuda);
 	assert(parse_gpu_device_spec("both", mask, err) == 0 && mask == kGpuDevBoth);
-	assert(parse_gpu_device_spec("ALL", mask, err) == 0 && mask == kGpuDevBoth);
+	assert(parse_gpu_device_spec("ALL", mask, err) == 0 && mask == kGpuDevAll);
 	assert(parse_gpu_device_spec(" metal , r9700 ", mask, err) == 0 && mask == kGpuDevBoth);
+	assert(parse_gpu_device_spec("metal,cuda", mask, err) == 0 && mask == (kGpuDevMetal | kGpuDevCuda));
 	assert(parse_gpu_device_spec("metal,metal", mask, err) == 0 && mask == kGpuDevMetal);
 
 	assert(parse_gpu_device_spec("", mask, err) == -EINVAL && !err.empty());
 	assert(parse_gpu_device_spec("metal,", mask, err) == -EINVAL);
 	assert(parse_gpu_device_spec(",r9700", mask, err) == -EINVAL);
-	assert(parse_gpu_device_spec("cuda", mask, err) == -EINVAL);
+	assert(parse_gpu_device_spec("tpu", mask, err) == -EINVAL);
 	assert(parse_gpu_device_spec("metal,vulkan", mask, err) == -EINVAL);
 
 	assert(format_gpu_device_mask(0u) == "none");
 	assert(format_gpu_device_mask(kGpuDevMetal) == "metal");
 	assert(format_gpu_device_mask(kGpuDevR9700) == "r9700");
+	assert(format_gpu_device_mask(kGpuDevCuda) == "cuda");
 	assert(format_gpu_device_mask(kGpuDevBoth) == "metal,r9700");
-
+	assert(format_gpu_device_mask(kGpuDevMetal | kGpuDevCuda) == "metal,cuda");
+	assert(format_gpu_device_mask(kGpuDevAll) == "metal,r9700,cuda");
 	assert(is_valid_gpu_job_id("job_0001"));
 	assert(is_valid_gpu_job_id("job_1"));
 	assert(is_valid_gpu_job_id("job_1234567890123456"));
@@ -584,6 +588,81 @@ void test_json_roundtrip_and_atomic_persistence()
 	std::printf("  [PASS] json_roundtrip_and_atomic_persistence\n");
 }
 
+void test_cuda_device_scheduling_and_legacy_json()
+{
+	GpuSchedState st;
+
+	/* 1. Metal and CUDA single-device jobs run in parallel. */
+	auto jm = make_queued_job(st, kGpuDevMetal, 1001, false, GpuJobMode::Sync, "metal-1");
+	auto jc = make_queued_job(st, kGpuDevCuda,  1002, true,  GpuJobMode::Sync, "cuda-1");
+	st.queue.push_back(jm);
+	st.queue.push_back(jc);
+	assert(try_acquire_gpu_job(st, jm.id, 100));
+	assert(try_acquire_gpu_job(st, jc.id, 101));
+	assert(active_gpu_device_mask(st) == (kGpuDevMetal | kGpuDevCuda));
+	assert(should_yield_r9700_services(st));
+	record_yielded_service_label(st, "com.cinder.serve");
+	assert(!should_restore_r9700_services(st));
+
+	auto snap = compute_gpu_reservations(st);
+	assert(snap.metal_active_id == jm.id);
+	assert(snap.cuda_active_id == jc.id);
+
+	/* 2. Queued CUDA job prevents service restore after active CUDA job completes. */
+	auto jc2 = make_queued_job(st, kGpuDevCuda, 1003, true, GpuJobMode::Sync, "cuda-2");
+	st.queue.push_back(jc2);
+	assert(complete_gpu_job(st, jc.id, GpuJobStatus::Succeeded, 0, "", 110, nullptr));
+	assert(!should_restore_r9700_services(st));
+
+	/* 3. Pausing CUDA blocks CUDA without blocking R9700; restores services when no unpaused external job waits. */
+	st.cuda_pause.paused = true;
+	st.cuda_pause.reason = "maintenance";
+	assert((paused_gpu_device_mask(st) & kGpuDevCuda) != 0u);
+	assert(!try_acquire_gpu_job(st, jc2.id, 120));
+	assert(should_restore_r9700_services(st));
+
+	auto jr = make_queued_job(st, kGpuDevR9700, 1004, false, GpuJobMode::Sync, "r9700-1");
+	st.queue.push_back(jr);
+	assert(try_acquire_gpu_job(st, jr.id, 121));
+
+	/* 4. Unpaused FIFO reservation for metal,cuda holds free CUDA when unpaused. */
+	st.cuda_pause.paused = false;
+	assert(complete_gpu_job(st, jm.id, GpuJobStatus::Succeeded, 0, "", 130, nullptr));
+	assert(cancel_queued_gpu_job(st, jc2.id, 131, nullptr));
+	auto jmc = make_queued_job(st, kGpuDevMetal | kGpuDevCuda, 1005, true, GpuJobMode::Sync, "metal-cuda");
+	st.queue.push_back(jmc);
+	snap = compute_gpu_reservations(st);
+	assert(snap.cuda_reserved_by == jmc.id);
+	assert(snap.metal_reserved_by == jmc.id);
+
+	/* 5. Legacy state.json without pauses.cuda loads cleanly. */
+	std::string err;
+	JsonValue legacy_root = JsonValue::make_object();
+	legacy_root["schema_version"] = 1;
+	legacy_root["next_job_id"]    = 2;
+	JsonValue pauses = JsonValue::make_object();
+	JsonValue mp = JsonValue::make_object();
+	mp["paused"] = false;
+	pauses["metal"] = mp;
+	pauses["r9700"] = mp;
+	legacy_root["pauses"] = std::move(pauses);
+	GpuSchedState loaded;
+	assert(gpu_sched_state_from_json(legacy_root, loaded, err) == 0);
+	assert(!loaded.cuda_pause.paused);
+
+	/* 6. Round-trip with cuda_pause set preserves it. */
+	st.cuda_pause.paused = true;
+	st.cuda_pause.reason = "bench";
+	st.cuda_pause.paused_at = 999;
+	JsonValue encoded = gpu_sched_state_to_json(st);
+	GpuSchedState decoded;
+	assert(gpu_sched_state_from_json(encoded, decoded, err) == 0);
+	assert(decoded.cuda_pause.paused && decoded.cuda_pause.reason == "bench" &&
+	       decoded.cuda_pause.paused_at == 999);
+
+	std::printf("  [PASS] cuda_device_scheduling_and_legacy_json\n");
+}
+
 } /* namespace */
 
 int main()
@@ -597,6 +676,7 @@ int main()
 	test_auto_yield_and_drain_restore_predicates();
 	test_history_pruning();
 	test_json_roundtrip_and_atomic_persistence();
+	test_cuda_device_scheduling_and_legacy_json();
 	std::printf("All Cinder GPU scheduler state tests passed.\n");
 	return 0;
 }

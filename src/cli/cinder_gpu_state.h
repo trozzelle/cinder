@@ -19,9 +19,12 @@
 
 namespace cinder::cli {
 
-constexpr uint32_t kGpuDevMetal = 1u << 0;
-constexpr uint32_t kGpuDevR9700 = 1u << 1;
-constexpr uint32_t kGpuDevBoth  = kGpuDevMetal | kGpuDevR9700;
+constexpr uint32_t kGpuDevMetal    = 1u << 0;
+constexpr uint32_t kGpuDevR9700    = 1u << 1;
+constexpr uint32_t kGpuDevCuda     = 1u << 2;
+constexpr uint32_t kGpuDevExternal = kGpuDevR9700 | kGpuDevCuda;
+constexpr uint32_t kGpuDevBoth     = kGpuDevMetal | kGpuDevR9700;
+constexpr uint32_t kGpuDevAll      = kGpuDevMetal | kGpuDevR9700 | kGpuDevCuda;
 
 constexpr size_t   kGpuMaxHistoryJobs = 50u;
 constexpr uint64_t kGpuMaxJobId       = 9999999999999999ULL;
@@ -75,6 +78,7 @@ struct GpuSchedState {
 	uint64_t                  next_job_id = 1u;
 	GpuDevicePause            metal_pause;
 	GpuDevicePause            r9700_pause;
+	GpuDevicePause            cuda_pause;
 	std::vector<GpuJobRecord> active;
 	std::vector<GpuJobRecord> queue;
 	std::vector<GpuJobRecord> history;
@@ -87,18 +91,20 @@ struct GpuReservationSnapshot {
 	uint32_t    reserved_mask = 0u;
 	std::string metal_active_id;
 	std::string r9700_active_id;
+	std::string cuda_active_id;
 	std::string metal_reserved_by;
 	std::string r9700_reserved_by;
+	std::string cuda_reserved_by;
 };
 
 /* Liveness callback: pid > 0 checks a single process; -pgid (< -1) checks a process group. */
 using GpuPidAliveFn = std::function<bool(int64_t pid)>;
 
-/* Parse comma-separated device spec ("metal", "r9700", "both", "all").
+/* Parse comma-separated device spec ("metal", "r9700", "cuda", "both", "all").
  * Returns 0 on success or -EINVAL with err populated. */
 int parse_gpu_device_spec(std::string_view spec, uint32_t &out_mask, std::string &err);
 
-/* Format a device bitmask canonically ("metal", "r9700", "metal,r9700", or "none"). */
+/* Format a device bitmask canonically ("metal", "r9700", "cuda", joined by ',', or "none"). */
 std::string format_gpu_device_mask(uint32_t mask);
 
 /* Validate job ID syntax ("job_" followed by 1..16 ASCII digits). */
