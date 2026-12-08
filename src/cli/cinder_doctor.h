@@ -1,13 +1,13 @@
 /*
  * Cinder CLI: src/cli/cinder_doctor.h
  *
- * Host, TinyGPU.app, Thunderbolt/R9700, cinderd, and prefix diagnostics.
+ * Host, Cinder prefix, external macrdna SDK, and macrdnad reachability diagnostics.
  */
 #ifndef CINDER_CLI_DOCTOR_H
 #define CINDER_CLI_DOCTOR_H
 
+#include "cli/cinder_daemon_check.h"
 #include "cli/cinder_paths.h"
-#include "cinder_wire.h"
 
 #include <cstdint>
 #include <functional>
@@ -33,9 +33,10 @@ struct DoctorProbes {
 	/* Run command without a shell (fork/execvp), capturing combined stdout+stderr.
 	 * Returns exit status (0 on success) or negative errno on spawn failure. */
 	std::function<int(const std::vector<std::string> &argv, std::string &out)> run_cmd;
-	std::function<int(const std::string &sock, struct cinder_telemetry_resp *resp)> query_daemon;
-	std::function<bool(const std::string &path)> file_exists;
-	std::function<bool()> is_arm64;
+	std::function<int(const std::string &sock, DaemonTelemetry *resp)>         query_daemon;
+	std::function<bool(const std::string &path)>                               file_exists;
+	std::function<std::string()>                                               macrdna_prefix;
+	std::function<bool()>                                                      is_arm64;
 };
 
 DoctorProbes make_default_doctor_probes();

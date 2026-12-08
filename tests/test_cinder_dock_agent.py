@@ -470,35 +470,35 @@ metric_inf Inf
         self.assertEqual(m["host.disk_name"], "ExternalSSD")
         self.assertEqual(captured_loom_now, [9.5])
 
-    def test_default_cinder_stat_bin_prefers_sibling_then_in_tree(self):
+    def test_default_macrdna_stat_bin_prefers_env_then_prefix_then_path(self):
         real_is_file = Path.is_file
-        sibling = Path(agent.__file__).resolve().parent / "cinder-stat"
-        in_tree = agent.ROOT / "build" / "cinder-stat"
+        home_bin = Path.home() / ".local" / "macrdna" / "bin" / "macrdna-stat"
+        opt_bin = Path("/opt/macrdna/bin/macrdna-stat")
+        custom_bin = Path("/custom/macrdna/bin/macrdna-stat")
 
         def only(paths):
             return lambda self: self in paths
 
-        with mock.patch.object(Path, "is_file", only({sibling, in_tree})), mock.patch.object(
+        with mock.patch.dict(agent.os.environ, {"CINDER_MACRDNA_STAT_BIN": "/override/macrdna-stat"}, clear=False):
+            self.assertEqual(agent.default_macrdna_stat_bin(), "/override/macrdna-stat")
+        with mock.patch.dict(agent.os.environ, {"MACRDNA_HOME": "/custom/macrdna"}, clear=False), mock.patch.dict(
+            agent.os.environ, {"CINDER_MACRDNA_STAT_BIN": ""}, clear=False
+        ), mock.patch.object(Path, "is_file", only({custom_bin, home_bin})), mock.patch.object(
             agent.os, "access", return_value=True
         ):
-            self.assertEqual(agent.default_cinder_stat_bin(), str(sibling))
-        with mock.patch.object(Path, "is_file", only({in_tree})), mock.patch.object(
+            self.assertEqual(agent.default_macrdna_stat_bin(), str(custom_bin))
+        with mock.patch.dict(
+            agent.os.environ, {"CINDER_MACRDNA_STAT_BIN": "", "MACRDNA_HOME": ""}, clear=False
+        ), mock.patch.object(Path, "is_file", only({opt_bin})), mock.patch.object(
             agent.os, "access", return_value=True
         ):
-            self.assertEqual(agent.default_cinder_stat_bin(), str(in_tree))
-        # Non-executable placeholder sibling is skipped.
-        with mock.patch.object(Path, "is_file", only({sibling, in_tree})), mock.patch.object(
-            agent.os, "access", side_effect=lambda p, m: Path(p) != sibling
+            self.assertEqual(agent.default_macrdna_stat_bin(), str(opt_bin))
+        with mock.patch.dict(
+            agent.os.environ, {"CINDER_MACRDNA_STAT_BIN": "", "MACRDNA_HOME": ""}, clear=False
+        ), mock.patch.object(Path, "is_file", only(set())), mock.patch.object(
+            agent.shutil, "which", return_value="/opt/bin/macrdna-stat"
         ):
-            self.assertEqual(agent.default_cinder_stat_bin(), str(in_tree))
-        with mock.patch.object(Path, "is_file", only(set())), mock.patch.object(
-            agent.shutil, "which", return_value="/opt/bin/cinder-stat"
-        ):
-            self.assertEqual(agent.default_cinder_stat_bin(), "/opt/bin/cinder-stat")
-        with mock.patch.object(Path, "is_file", only(set())), mock.patch.object(
-            agent.shutil, "which", return_value=None
-        ):
-            self.assertEqual(agent.default_cinder_stat_bin(), str(in_tree))
+            self.assertEqual(agent.default_macrdna_stat_bin(), "/opt/bin/macrdna-stat")
         self.assertIs(Path.is_file, real_is_file)
 
     def test_parse_tb_and_pcie_generic_thunderbolt5_and_rx9070(self):

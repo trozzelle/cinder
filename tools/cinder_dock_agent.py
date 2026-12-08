@@ -33,18 +33,34 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def default_cinder_stat_bin() -> str:
-    """Locate cinder-stat: installed sibling (libexec/cinder), in-tree build, then PATH."""
-    sibling = Path(__file__).resolve().parent / "cinder-stat"
-    if sibling.is_file() and os.access(sibling, os.X_OK):
-        return str(sibling)
-    in_tree = ROOT / "build" / "cinder-stat"
-    if in_tree.is_file() and os.access(in_tree, os.X_OK):
-        return str(in_tree)
-    found = shutil.which("cinder-stat")
-    return found if found else str(in_tree)
+def default_macrdna_stat_bin() -> str:
+    """Locate macrdna-stat: CINDER_MACRDNA_STAT_BIN, macrdna SDK prefixes, then PATH."""
+    env_bin = os.environ.get("CINDER_MACRDNA_STAT_BIN", "")
+    if env_bin:
+        return env_bin
+    prefixes: list[Path] = []
+    macrdna_home = os.environ.get("MACRDNA_HOME", "")
+    if macrdna_home:
+        prefixes.append(Path(macrdna_home))
+    prefixes.extend([
+        Path.home() / ".local" / "macrdna",
+        Path("/opt/macrdna"),
+        Path("/opt/homebrew/opt/macrdna/libexec"),
+        Path("/usr/local/opt/macrdna/libexec"),
+    ])
+    for pfx in prefixes:
+        cand = pfx / "bin" / "macrdna-stat"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    found = shutil.which("macrdna-stat")
+    return found if found else str(Path.home() / ".local" / "macrdna" / "bin" / "macrdna-stat")
+
+
+# Backward-compatible alias for tests/callers.
+default_cinder_stat_bin = default_macrdna_stat_bin
+
 DEFAULT_HOST = "http://negent-dockr.local"
-DEFAULT_SOCKET = "/tmp/cinderd.sock"
+DEFAULT_SOCKET = "/tmp/macrdnad.sock"
 DEFAULT_LOOM_URL = "http://127.0.0.1:18080"
 
 
@@ -697,8 +713,11 @@ def main(argv=None) -> None:
     p.add_argument("--host", default=os.environ.get("NEGENT_HOST", DEFAULT_HOST))
     p.add_argument("--fallback-host", default=os.environ.get("NEGENT_FALLBACK_HOST", ""))
     p.add_argument("--token", default=os.environ.get("NEGENT_TOKEN", ""))
-    p.add_argument("--socket", default=os.environ.get("CINDER_SOCKET", DEFAULT_SOCKET))
-    p.add_argument("--cinder-stat", default=default_cinder_stat_bin())
+    p.add_argument(
+        "--socket",
+        default=os.environ.get("MACRDNA_SOCKET") or os.environ.get("CINDER_SOCKET") or DEFAULT_SOCKET,
+    )
+    p.add_argument("--macrdna-stat", "--cinder-stat", dest="cinder_stat", default=default_macrdna_stat_bin())
     p.add_argument("--loom-url", default=os.environ.get("CINDER_LOOM_URL", DEFAULT_LOOM_URL))
     p.add_argument("--interval", type=int, default=2, help="Push interval in seconds")
     p.add_argument("--ttl", type=int, default=10, help="Metric TTL in seconds")
