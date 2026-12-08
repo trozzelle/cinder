@@ -24,6 +24,7 @@
 #include "quant_exl3.h"
 #include "quant_format.h"
 #include "quant_fp4.h"
+#include "quant_fitq.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -1302,6 +1303,54 @@ int main()
 		CHECK(reg.encode_embed(nil, emb_fp4, &emb_tok, nil, nil, 1u, 64u) == -ENOTSUP,
 		      "FP4 encode_embed must be -ENOTSUP (embeddings stay GgmlBlock)");
 
+		/* Built-in Fitq (native 2-4 plane FITQ v1.0): registration & validate_bundle() */
+		CHECK(reg.find_ops(WeightFormat::Fitq) != nullptr, "Fitq registered as a built-in Metal handler");
+		{
+			const FitqCodeSpec *t4 = fitq_code_spec(FitqCode::T4);
+			CHECK(t4 != nullptr, "FITQ T4 spec available");
+			WeightBundle wb_fitq{};
+			wb_fitq.format                  = WeightFormat::Fitq;
+			wb_fitq.ggml_type               = GgmlType::Unknown;
+			wb_fitq.n_planes                = 4u;
+			wb_fitq.bits                    = 4u;
+			wb_fitq.materialized            = false;
+			wb_fitq.format_flags            = fitq_pack_flags(FitqKind::Packed, FitqCode::T4,
+									  /*rot_in_log2=*/4u, /*rot_out_log2=*/4u,
+									  /*has_sign_in=*/true, /*has_out_signs=*/true);
+			wb_fitq.format_meta[0]          = fitq_pack_meta0(0x3D800000u, t4->W);
+			wb_fitq.planes[0].dtype         = PlaneDtype::U32;
+			wb_fitq.planes[0].layout        = PlaneLayout::Tiled2D;
+			wb_fitq.planes[0].tile_r        = kFitqTileDim;
+			wb_fitq.planes[0].tile_k        = kFitqTileDim;
+			wb_fitq.planes[0].row_bytes     = 4u * t4->W * 4u; /* K=64 -> 4 tiles */
+			wb_fitq.planes[0].nbytes        = 2u * wb_fitq.planes[0].row_bytes; /* R=32 -> 2 tile rows */
+			wb_fitq.planes[0].expert_stride = wb_fitq.planes[0].nbytes;
+			wb_fitq.planes[1].dtype         = PlaneDtype::F16;
+			wb_fitq.planes[1].layout        = PlaneLayout::OutputVec;
+			wb_fitq.planes[1].row_bytes     = 2u;
+			wb_fitq.planes[1].nbytes        = 32u * 2u;
+			wb_fitq.planes[1].expert_stride = 32u * 2u;
+			wb_fitq.planes[2].dtype         = PlaneDtype::U32;
+			wb_fitq.planes[2].layout        = PlaneLayout::InputVec;
+			wb_fitq.planes[2].row_bytes     = 0u;
+			wb_fitq.planes[2].nbytes        = 8u; /* ceil(64/32) * 4 */
+			wb_fitq.planes[2].expert_stride = 0u; /* shared sign_in */
+			wb_fitq.planes[3].dtype         = PlaneDtype::U32;
+			wb_fitq.planes[3].layout        = PlaneLayout::Tiled2D;
+			wb_fitq.planes[3].tile_r        = 32u;
+			wb_fitq.planes[3].tile_k        = 1u;
+			wb_fitq.planes[3].row_bytes     = 4u;
+			wb_fitq.planes[3].nbytes        = 4u; /* ceil(32/32) * 4 */
+			wb_fitq.planes[3].expert_stride = 4u;
+			CHECK(reg.validate_bundle(wb_fitq, 64u, 32u, false) == 0, "valid FITQ 4-plane bundle");
+			CHECK(reg.validate_bundle(wb_fitq, 64u, 32u, true) == 0, "valid FITQ 4-plane expert bundle");
+			CHECK(reg.validate_bundle(wb_fitq, 48u, 32u, false) == -EINVAL,
+			      "FITQ rejects mismatched strip row_bytes");
+			wb_fitq.planes[2].layout = PlaneLayout::RowMajor;
+			CHECK(reg.validate_bundle(wb_fitq, 64u, 32u, false) == -EINVAL,
+			      "FITQ rejects non-InputVec sign_in plane");
+		}
+
 		/* 2. register_ops() validation, duplicate rejection, and custom Tiled2D+aux dispatch */
 		CustomMetalState cst{};
 		{
@@ -1356,8 +1405,8 @@ int main()
 			mw.plane_layouts[2] = PlaneLayout::OutputVec;
 			CHECK(reg2.supports_weight(mw), "custom supports_weight passes");
 
-			/* Verify -ENOSPC when filling remaining slots (built-ins use 5 of 8) */
-			for (uint32_t slot = 0u; slot < 2u; slot++) {
+			/* Verify -ENOSPC when filling remaining slots (built-ins use 6 of 8) */
+			for (uint32_t slot = 0u; slot < 1u; slot++) {
 				MetalQuantOps extra = ops;
 				extra.format = static_cast<WeightFormat>(100u + slot);
 				CHECK(reg2.register_ops(extra, &cst) == 0, "register up to kMaxEntries");
@@ -1366,8 +1415,8 @@ int main()
 			overflow_ops.format = static_cast<WeightFormat>(200u);
 			CHECK(reg2.register_ops(overflow_ops, &cst) == -ENOSPC, "overflow returns -ENOSPC");
 		}
-		/* Destructor invokes release_pipelines() for all 3 custom entries registered in reg2 */
-		CHECK(cst.release_calls == 3, "destructor calls release_pipelines on registered ops");
+		/* Destructor invokes release_pipelines() for all 2 custom entries registered in reg2 */
+		CHECK(cst.release_calls == 2, "destructor calls release_pipelines on registered ops");
 
 		/* 3. Balanced retain/release on MetalWeight shared InputVec buffer (when Metal device exists) */
 		id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
