@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a bug in Cinder (CLI, inference engine, cinderd, Scope, or compatibility runtimes)
+description: Report a bug in Cinder (CLI, inference engine, Scope, or macrdna eGPU integration)
 labels: ["bug"]
 body:
   - type: markdown

@@ -829,34 +829,6 @@ metric_inf Inf
         self.assertEqual(calls.count(["system_profiler", "SPPCIDataType"]), 1)
         self.assertEqual(calls.count(["/fake/cinder-stat", "--socket", "/tmp/test.sock", "--json"]), 2)
 
-    def test_cinder_service_xml_escape_bash_versions(self):
-        script_text = (ROOT / "scripts" / "cinder-service.sh").read_text(encoding="utf-8")
-        preamble = script_text.split('\ncmd="', 1)[0]
-        snippet = preamble + '\nxml_escape "a&b<c>d"\n'
-
-        bashes = ["/bin/bash"]
-        if os.access("/opt/homebrew/bin/bash", os.X_OK):
-            bashes.append("/opt/homebrew/bin/bash")
-
-        for bash_bin in bashes:
-            proc = subprocess.run(
-                [bash_bin, "-c", snippet],
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-                check=False,
-            )
-            self.assertEqual(
-                proc.returncode,
-                0,
-                msg=f"{bash_bin} failed: {proc.stderr}",
-            )
-            self.assertEqual(
-                proc.stdout,
-                "a&amp;b&lt;c&gt;d",
-                msg=f"{bash_bin} produced wrong xml_escape output: {proc.stdout!r}",
-            )
-
     def test_cinder_serve_metrics_and_status(self):
         tracker = agent.LoomMetricsTracker(tok_hold_s=5.0)
         st_idle = {

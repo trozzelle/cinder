@@ -64,7 +64,7 @@ This ADR defines the **binding architectural contract** for adding new weight fo
   - place format-specific quantized kernels inside `metal_ops.metal`, `metal4_ops.metal`, `metal4_mpp.metal`, `r9700_ops.hip`, or another format's `quant_<other>.*` / `metal4_quant_<other>.metal` file,
   - `#include` another format's `quant_<other>.{metal,hip}` or `metal4_quant_<other>.metal` file (`metal4_quant_<fmt>.metal` may include its own `quant_<fmt>.metal`, `metal_common.metal`, `metal_params.h`, and `metal4_mpp.metal`; Metal 3.1 `quant_*.metal` MUST NOT include any `metal4_quant_*.metal`), or
   - re-define shared helpers owned by `metal_common.metal` / `metal_mma.metal` / `hip_common.hip` / `hip_wmma.hip` (and, for `metal4_quant_<fmt>.metal`, `metal4_mpp.metal`), or inline raw `__shfl_down` / `__shfl_xor` wave reductions inside `quant_<fmt>.hip` files (use `wave32_*` / `warp_sum_32` from `hip_common.hip`).
-- Both the offline `.metallib` builds (`xcrun metal` for `-std=metal3.1` and `-std=metal4.0`), the runtime MSL `#include` inliner (`CINDER_METAL_KERNELS_PATH`), and the `gfx1201` `.hsaco` build (`scripts/cinder-hipcc.sh`) MUST compile cleanly with `-Wall -Wextra -Werror`.
+- Both the offline `.metallib` builds (`xcrun metal` for `-std=metal3.1` and `-std=metal4.0`), the runtime MSL `#include` inliner (`CINDER_METAL_KERNELS_PATH`), and the `gfx1201` `.hsaco` build (`macrdna-hipcc`) MUST compile cleanly with `-Wall -Wextra -Werror`.
 
 ### 7. Format-Owned Shared Device Tables & Safe Teardown
 - Shared read-only tables (codebooks, Hadamard LUTs, permutation tables) MUST be owned inside the format handler's opaque `state`, never as ad-hoc fields on `MetalBackend` or `HipBackend`:

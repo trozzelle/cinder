@@ -14,7 +14,7 @@ Please include:
 
 - A clear description of the issue and potential impact.
 - Reproduction steps, proof-of-concept request/command, or affected file/function.
-- macOS version, Apple Silicon model, and whether an R9700 eGPU / `cinderd` is involved.
+- macOS version, Apple Silicon model, and whether an R9700 eGPU / `macrdna` is involved.
 
 We aim to acknowledge reports within 72 hours and coordinate a fix and advisory before public disclosure.
 
@@ -22,10 +22,9 @@ We aim to acknowledge reports within 72 hours and coordinate a fix and advisory 
 
 Cinder runs entirely in userspace with macOS **System Integrity Protection (SIP) enabled**. Understanding its trust boundaries helps you deploy it safely:
 
-### 1. `cinderd` Userspace GPU Daemon
-- **Single-GPU lockfile:** `cinderd` acquires an exclusive `flock` on `$CINDER_LOCK_PATH` (default `~/.cache/cinder/cinderd.lock` inside a `0700` directory, falling back to `/tmp/cinderd-<uid>.lock`) using `O_CLOEXEC | O_NOFOLLOW` and verifying regular-file + `st_nlink == 1` + `geteuid()` ownership before opening the hardware bridge.
-- **Client socket authentication:** `cinderd` creates its Unix domain socket (default `/tmp/cinderd.sock`) under a serialized `umask(0077)` (`0600`), refuses to unlink non-sockets or sockets owned by another UID, enforces same-UID peer authentication via `getpeereid()` on every accepted connection, and caps concurrent clients (`CINDERD_MAX_CONNS = 128`).
-- **Multi-user macOS hosts:** On shared multi-user systems, set `CINDER_SOCKET` to a path inside a user-private `0700` directory (for example `$HOME/.cache/cinder/cinderd.sock`) so another local account cannot pre-occupy `/tmp/cinderd.sock`.
+### 1. External `macrdna` Daemon Boundary
+- Cinder does not ship or manage the AMD RDNA driver or `macrdnad` daemon directly; all PCIe transport, `TinyGPU.app` verification, lockfile hardening, and `macrdnad` Unix-socket peer authentication (`getpeereid()`, `0600` socket) live in [`trozzelle/macrdna`](https://github.com/trozzelle/macrdna).
+- Cinder communicates with `macrdnad` indirectly via `macrdna-stat --socket <sock> --json` and `libamdhip64.dylib` using `$MACRDNA_SOCKET` (falling back to legacy `$CINDER_SOCKET`, then `/tmp/macrdnad.sock`). On shared multi-user macOS hosts, configure `MACRDNA_SOCKET` inside a user-private `0700` directory (for example `$HOME/.cache/macrdna/macrdnad.sock`) so another local account cannot pre-occupy `/tmp/macrdnad.sock`.
 
 ### 2. `cinder-serve` HTTP / SSE Inference Server
 - **Loopback default:** `cinder-serve` listens on `127.0.0.1:18080` by default.
@@ -36,6 +35,5 @@ Cinder runs entirely in userspace with macOS **System Integrity Protection (SIP)
 - **Strict loopback & origin isolation:** `/scope/api/*`, `X-Scope-Steer`, and `X-Scope-Edit` require a loopback peer (`getpeername()`), loopback `Host`, loopback `Origin` (when present), and non-`cross-site` `Sec-Fetch-Site`, and are always isolated from `--cors-origin`.
 - **Storage hardening:** Scope state defaults to `~/.cache/cinder/scope` (falling back to UID-scoped `/tmp/cinder-scope-<uid>` created `0700` when `$HOME` is unset). Shared temp roots (`/tmp`, `/private/tmp`, `/var/tmp`, `/private/var/tmp`) are rejected outright; directory chains under shared temp paths are verified with `O_NOFOLLOW | O_DIRECTORY` + `fstat` + `fchmod(fd, 0700)`; and `scope.sqlite3`, `scope.sqlite3-wal`, and `scope.sqlite3-shm` are verified as regular files (and owned by the current UID when under shared temp roots) before opening.
 
-### 4. Unmodified Apple-Signed `TinyGPU.app` Transport
-- Cinder never modifies, re-signs, or forks `TinyGPU.app`. `./install.sh` verifies both a pinned SHA-256 digest of `TinyGPU.zip` and Apple's code signature (`codesign --verify --deep --strict` + `TeamIdentifier=9YG3G8543N`) prior to installation.
-- **Operational note:** Never kill the `TinyGPU.app` DriverKit `.dext` process directly (`IOPCIFamily` kernel panic risk). Restarting `cinderd` is safe.
+### 4. Operational Note on `TinyGPU.app`
+- Never modify, re-sign, or fork `TinyGPU.app`, and never kill the `TinyGPU.app` DriverKit `.dext` process directly (`IOPCIFamily` kernel panic risk). Restarting `macrdnad` via `macrdna` is safe.

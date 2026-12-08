@@ -1,87 +1,27 @@
 # Cinder
 
-Zero-SIP userspace AMD RDNA 4 (`amdgpu` + `amdkfd`) runtime and heterogeneous Apple Silicon + AMD LLM inference stack for macOS over Thunderbolt 5, running unmodified upstream Linux GPU drivers in a normal macOS process on top of stock Apple-signed `TinyGPU.app`.
+Heterogeneous Apple Silicon Metal 4 + AMD Radeon AI PRO R9700 (`1002:7551`, `gfx1201`) LLM inference engine, OpenAI/Anthropic HTTP/SSE server, and mechanistic interpretability suite for macOS over Thunderbolt 5 with SIP enabled, built on top of the external [`macrdna`](https://github.com/trozzelle/macrdna) userspace AMD RDNA runtime and Metal ↔ RDNA shared-memory SDK.
 
 ## Language
 
-### Hardware & Bring-Up
+### External `macrdna` Runtime & SDK Boundary
 
-**TinyGPU Transport**:
-The unmodified, Apple-signed, notarized `PCIDriverKit` extension (`TinyGPU.app`, `org.tinygrad.tinygpu.driver2`) that owns PCIe attachment with SIP enabled and serves BAR mapping, PCI config R/W, FLR/HotReset, and DART DMA allocation over a local Unix socket.
-_Avoid_: Custom dext, patched TinyGPU, kext
+**`macrdna` SDK (`trozzelle/macrdna`)**:
+The external macOS userspace AMD RDNA driver, `TinyGPU.app` bridge, `macrdnad` daemon, `libmacrdna_metal.dylib` (`<macrdna/metal.h>` + `<macrdna/metal_ring.h>`), `libamdhip64.dylib` HIP 7 runtime, `macrdna-hipcc` compiler driver, `macrdna-stat` telemetry CLI, power management, and `macrdna gpu` multi-device scheduler. Cinder discovers the SDK via `MACRDNA_HOME` → `pkg-config --variable=prefix macrdna-metal` → `macrdna sdk prefix` → `~/.local/macrdna` → `/opt/macrdna` → `/opt/homebrew/opt/macrdna/libexec` → `/usr/local/opt/macrdna/libexec`.
+_Avoid_: In-tree driver, `cinderd`, `libcinder_metal`, Cinder Wire
 
-**`tinygpu_bridge`**:
-The host module implementing `mac_linuxgpu`'s `linuxu` hardware seams (`dext_pci`, `dext_dma`, `fw_mailbox`, BAR0 traps) against the TinyGPU Transport.
-_Avoid_: PCI shim, DriverKit wrapper
+**`macrdnad`**:
+The persistent userspace AMD RDNA daemon owned and managed by `macrdna`, serving clients over a `0600` Unix domain socket resolved by Cinder as `$MACRDNA_SOCKET` → `$CINDER_SOCKET` (legacy alias) → `/tmp/macrdnad.sock`. Cinder probes `macrdnad` health exclusively via `macrdna-stat --socket <sock> --json` (zero wire-protocol code in Cinder).
+_Avoid_: `cinderd`, GPU server
 
-**DART Slab Pool**:
-The stateful C11 best-fit suballocator (`src/cinder_slab_pool.h/.c`, zero `mac_linuxgpu`/`TinyGPU` dependencies) managing persistent, `16 KiB`-aligned POSIX `MAP_SHARED` `shm_fd` slabs (`8 × 64 MiB` initial, growable to `16 × 64 MiB = 1 GiB`) through an injected slab-backing adapter (`TinyGPU` `CMD_MAP_SYSMEM_FD` in production, `shm_open` in offline tests) so `amdgpu` GTT, ring, MQD, and staging buffers recycle without leaking Apple's `~2,047 MiB` DART IOVA window.
-_Avoid_: DMA heap, GTT cache
-
-**GPU Host**:
-The shared C11 bring-up and teardown module (`src/cinder_gpu_host.h/.c`) used by `cinderd`, `cinder_probe`, and `cinder_compute_smoke` to own the 9-step `TinyGPU` + `linuxu` `amdgpu`/`amdkfd` initialization, TB5 `PP_PCIE_DPM_MASK` invariant, BAR0-trapping fatal signal handler, `klog` draining, and exact reverse 5-step shutdown.
-_Avoid_: Driver bootstrap helper, init wrapper
-
-**IH-Ring Poller**:
-The userspace thread in `tinygpu_bridge` polling `amdgpu`'s GTT Interrupt Handler ring (`50 µs` default in `cinderd`) and invoking `amdgpu`'s IRQ handler in place of hardware MSI-X interrupts.
-_Avoid_: IRQ thread, MSI-X emulator
-
-**BAR Fault Trap**:
-The unified C11 ARM64 load/store instruction decoder, `ucontext_t` emulator, and seqlock region registry (`src/cinder_bar_trap.h/.c`) shared by `tinygpu_bridge`, Path 1 (`libmlg_drm`), and Path 2 (`libhsa-runtime64`), translating scalar, signed, atomic (`LDAR`/`STLR`/`LDAPR`), and NEON accesses on `PROT_NONE` BAR0/BAR2/BAR5 mappings into `TinyGPU` MMIO or `Cinder Wire` `LX_BAR_RW` transactions (pipelined `NOREPLY` for writes, zero-`malloc` synchronous for reads).
-_Avoid_: MMIO emulator, page-fault shim
-
-### Daemon & Wire Protocol
-
-**`cinderd`**:
-The persistent macOS userspace daemon that holds an exclusive single-GPU hardware-reset lockfile (`$CINDER_LOCK_PATH`, else `~/.cache/cinder/cinderd.lock` in a private `0700` directory, else `/tmp/cinderd-<uid>.lock`; independent of `--socket`), owns the single live `amdgpu` + `amdkfd` instance, and serves client processes over a `0600` Unix domain socket (`/tmp/cinderd.sock`) that checks each accepted peer with `getpeereid()`, with crash isolation and zero-byte DART leak teardown. Its internal `TinyGPU` bridge socket lives in a private `0700` `mkdtemp()` directory.
-_Avoid_: GPU server, driver service
-
-**Cinder Wire**:
-The deep C11 protocol and transport module (`src/cinder_wire.h/.c`) shared by `cinderd` and its clients, owning `SOCK_STREAM` `SCM_RIGHTS` framing, lazy Slab Bundle delivery, contiguous extent coalescing/stitching, multiplexed `req_id` RPC, and Linux↔Darwin wire errno normalization.
-_Avoid_: RPC layer, socket helpers, wire glue
-
-**Slab Bundle**:
-The uniform Wire v2 payload prefix (`nslab_fds` + `cinder_slab_desc[]`, `docs/adr/0001-uniform-slab-bundle-wire-v2.md`) prepended whenever `CINDER_FLAG_HAS_SLAB_FDS` is set, pairing `SCM_RIGHTS` slab `shm_fd`s with `slab_id`s identically across every slab-returning opcode (`LX_MMAP`, `HSA_BO_ALLOC`, and future `IMPORT_IOSURF`).
-_Avoid_: fd trailer, mmap header
-
-**KFD Sysfs Codec**:
-The shared zero-dependency C11 module (`src/cinder_kfd_sysfs.h/.c`) owning the normalized `cinder_kfd_device_facts` model plus both halves of `CINDER_OP_LX_KFD_TOPOLOGY` (daemon TLV encode and client path-validated materialization/cleanup), paired with `cinderd_device` (`src/cinderd_device.h/.c`) so Path 1 (`cinderd.c` / `libmlg_drm`) and Path 2 (`cinderd_hsa.cpp`) share one device-facts snapshot without cross-path coupling.
-_Avoid_: sysfs helper, topology serializer
-
-**Daemon Power Control**:
-The `cinderd_power` module (`src/cinderd_power.h/.c`, hardware access in `src/cinderd_power_hw.c`) applying and reading the R9700 power cap and OverDrive fan/acoustic settings inside `cinderd`, with startup precedence `--power-limit` > persisted config > VBIOS defaults.
-_Avoid_: power daemon, fan script
-
-**Power Config**:
-The `cinder_power_config` module (`src/cinder_power_config.h/.c`) persisting power and acoustic settings to `~/.config/cinder/power.json` (or `$CINDER_POWER_CONFIG`) for `cinder power` and `cinderd` startup.
-_Avoid_: power profile file
-
-### Client Paths & Operations
-
-**Path 1 (LX DRM/KFD)**:
-The Linux-file DRM/KFD client surface (`CINDER_OP_LX_*`, `libmlg_drm.dylib`, `cinder_mlg_ext.h`) backed by `linuxu` `rt/lx_files.h`, serving Mesa RADV Vulkan (`llama.cpp` Vulkan) and `ROCm/hrx-system` (`libamdf`, `loom-serve`, and the native macOS `libhrx` `libamdhip64.dylib` HIP 7 runtime).
-_Avoid_: Vulkan path, DRM bridge
-
-**Cinder HIP (`libamdhip64.dylib` + `cinder-hipcc.sh`)**:
-The native macOS `arm64` HIP 7 runtime (`ROCm/hrx-system` `libhrx` over `libamdf` + `libmlg_drm` + `cinderd`, staged under `build/hip/`) paired with `scripts/cinder-hipcc.sh` (Homebrew LLVM/LLD + extracted ROCm 7.0.51831 headers and device bitcode) for compiling and executing `gfx1201` HSACO kernels and HIP 7 applications with SIP enabled.
-_Avoid_: ROCm port, HIP emulator
-
-**Path 2 (HSA Compute)**:
-The native compute session surface (`CINDER_OP_HSA_*`, `libhsa-runtime64.dylib`, `transport_cinder.cpp`) backed by `rt/kfd_session.h` and `rt/compute.h`, serving ROCm/HSA runtimes.
-_Avoid_: ROCm shim, KFD path
-
-**Cinder Metal Fabric (`libcinder_metal`)**:
-The C11/ObjC++ shared library (`src/cinder_metal.h/.mm` → `build/metal/libcinder_metal.dylib`, linking only `Metal` and `Foundation`) plus header-only HIP/HSA adapters (`src/cinder_metal_hip.h`, `src/cinder_metal_hsa.h`) that wrap `16 KiB`-aligned Cinder DART `MAP_SHARED` GTT slabs into zero-copy `MTLBuffer`s (`newBufferWithBytesNoCopy:MTLResourceStorageModeShared`) with strict `@autoreleasepool` release-before-free teardown and staged A/B benchmarking mode.
-_Avoid_: IOSurface shim, Metal bridge hack
-
-**Cross-GPU Handoff Ring (`cinder_metal_ring`)**:
-The dependency-free C11 N-slot (`1..16`) FIFO transfer ring (`src/cinder_metal_ring.h/.c`) providing explicit slot ownership states, ARM64 outer-shareable coherence barriers (`dmb oshst` / `dmb oshld`), and injected `cinder_metal_ring_ops` for both low-latency ping-pong (drafter/target) and overlapped streaming (layer/MoE split).
-_Avoid_: Transfer queue, lockless buffer
+**Zero-Copy Metal ↔ RDNA Fabric (`libmacrdna_metal` & `macrdna_metal_ring`)**:
+The shared-memory fabric provided by `macrdna` (`<macrdna/metal.h>`, `<macrdna/metal_hip.h>`, `<macrdna/metal_ring.h>`) that wraps `16 KiB`-aligned DART `MAP_SHARED` GTT slabs into zero-copy `MTLBuffer`s and provides an N-slot (`1..16`) ARM64 outer-shareable FIFO handoff ring between Metal 4 and R9700 HIP 7.
+_Avoid_: `libcinder_metal`, `cinder_metal_ring`, IOSurface shim
 
 ### Inference Engine & Serving
 
 **Dual-GPU Inference Engine (`cinder-infer` & `cinder-serve`)**:
-The self-contained C++20/ObjC++ heterogeneous inference stack (`engine/` → `build/cinder-infer`, `build/cinder-serve`, `build/engine/metal_ops.metallib`, `build/engine/metal4_ops.metallib`, and `build/engine/r9700_ops.hsaco`) built on `libcinder_metal`, `cinder_metal_ring`, modular Metal 3.1 / Metal 4 MSL (`engine/kernels/{metal_ops,metal_common,metal_mma,metal_flash_attn,metal_deltanet_chunk,inkling2_ops,mla_ops,glm5_ops,quant_ggml,quant_mlx,quant_fp8,quant_fp4,quant_exl3}.metal` + `metal4_{ops,mpp,quant_ggml,quant_mlx,quant_fp8,quant_fp4,quant_exl3}.metal`), and R9700 `gfx1201` HIP 7 (`engine/kernels/{r9700_ops,hip_common,hip_wmma,hip_flash_attn,hip_deltanet_chunk,inkling2_ops,mla_ops,glm5_ops,quant_ggml,quant_mlx,quant_fp8,quant_fp4,quant_exl3}.hip`, with `HipGraphDecodeCache` single-token decode graph capture in `engine/hip_graph_cache.{h,cpp}`). Executes `llama`, `qwen2`, `qwen3`, `qwen35`, `qwen35moe`, `qwen4exp`, `inkling2_loop`, `deepseek2` (DeepSeek-family Multi-head Latent Attention), and `glm5_next` (GLM-5.3-Flash KDA + DSA + generalized mHC) across GGUF (17 types including `Q2_K`, `Q3_K`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, and `NVFP4` on `inkling2_loop`), native zero-copy 3-plane MLX Affine safetensors, native zero-copy 2-plane Hugging Face FP8 E4M3FN safetensors (`WeightFormat::Fp8Block2D`), native zero-copy `compressed-tensors` FP8/NVFP4 safetensors, native zero-copy 3-plane ExLlamaV3 safetensors (`WeightFormat::Exl3`: `3inst`/`mcg`/`mul1` codebooks, integer `1..8` bpw + half-bit `1.5`/`2.5`/`3.5` bpw `mul1`, coalesced `dq8`/Split-K decode, fused 128-point Hadamard), and native zero-copy 2–4-plane FP4 E2M1 safetensors (`WeightFormat::Fp4`: ModelOpt/Hugging Face NVFP4 block-16 `F8E4M3` + `weight_scale_2`, OCP MXFP4 block-32 `E8M0`) with shape-aware hardware matrix-core GEMM (`--matmul-path auto|scalar|wmma|mpp`), zero-sync token-grouped MoE prefill (`engine/moe_grouping.h`), tiled paged FlashAttention prefill, and 2-stage on-chip-state Chunked WY Gated DeltaNet / KDA prefill (shared dispatch/scratch contracts in `engine/prefill_kernels.h`) in all 7 execution modes (`single-*`, `layer-split`, `expert-split`, `prefill-decode`, and `speculative` with external or native MTP drafters; `inkling2_loop` runs `single-*`, `layer-split`, and `expert-split`, while `speculative` and `prefill-decode` return `-ENOTSUP`), and serves OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`) and Anthropic (`/v1/messages`) HTTP/SSE clients with per-request sampling/logprobs (`engine/sampling.{h,cpp}`), grammar-constrained speculative and batched tool calling, and structured outputs via `cinder-serve` (`engine/server.{h,cpp}`, `engine/server_anthropic.cpp`, `engine/server_responses.cpp`).
+The self-contained C++20/ObjC++ heterogeneous inference stack (`engine/` → `build/cinder-infer`, `build/cinder-serve`, `build/engine/metal_ops.metallib`, `build/engine/metal4_ops.metallib`, and `build/engine/r9700_ops.hsaco`) built on `libmacrdna_metal`, `macrdna_metal_ring`, modular Metal 3.1 / Metal 4 MSL (`engine/kernels/{metal_ops,metal_common,metal_mma,metal_flash_attn,metal_deltanet_chunk,inkling2_ops,mla_ops,glm5_ops,quant_ggml,quant_mlx,quant_fp8,quant_fp4,quant_exl3}.metal` + `metal4_{ops,mpp,quant_ggml,quant_mlx,quant_fp8,quant_fp4,quant_exl3}.metal`), and R9700 `gfx1201` HIP 7 (`engine/kernels/{r9700_ops,hip_common,hip_wmma,hip_flash_attn,hip_deltanet_chunk,inkling2_ops,mla_ops,glm5_ops,quant_ggml,quant_mlx,quant_fp8,quant_fp4,quant_exl3}.hip`, compiled with `macrdna-hipcc`, with `HipGraphDecodeCache` single-token decode graph capture in `engine/hip_graph_cache.{h,cpp}`). Executes `llama`, `qwen2`, `qwen3`, `qwen35`, `qwen35moe`, `qwen4exp`, `inkling2_loop`, `deepseek2` (DeepSeek-family Multi-head Latent Attention), and `glm5_next` (GLM-5.3-Flash KDA + DSA + generalized mHC) across GGUF (17 types including `Q2_K`, `Q3_K`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, and `NVFP4` on `inkling2_loop`), native zero-copy 3-plane MLX Affine safetensors, native zero-copy 2-plane Hugging Face FP8 E4M3FN safetensors (`WeightFormat::Fp8Block2D`), native zero-copy `compressed-tensors` FP8/NVFP4 safetensors, native zero-copy 3-plane ExLlamaV3 safetensors (`WeightFormat::Exl3`: `3inst`/`mcg`/`mul1` codebooks, integer `1..8` bpw + half-bit `1.5`/`2.5`/`3.5` bpw `mul1`, coalesced `dq8`/Split-K decode, fused 128-point Hadamard), and native zero-copy 2–4-plane FP4 E2M1 safetensors (`WeightFormat::Fp4`: ModelOpt/Hugging Face NVFP4 block-16 `F8E4M3` + `weight_scale_2`, OCP MXFP4 block-32 `E8M0`) with shape-aware hardware matrix-core GEMM (`--matmul-path auto|scalar|wmma|mpp`), zero-sync token-grouped MoE prefill (`engine/moe_grouping.h`), tiled paged FlashAttention prefill, and 2-stage on-chip-state Chunked WY Gated DeltaNet / KDA prefill (shared dispatch/scratch contracts in `engine/prefill_kernels.h`) in all 7 execution modes (`single-*`, `layer-split`, `expert-split`, `prefill-decode`, and `speculative` with external or native MTP drafters; `inkling2_loop` runs `single-*`, `layer-split`, and `expert-split`, while `speculative` and `prefill-decode` return `-ENOTSUP`), and serves OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`) and Anthropic (`/v1/messages`) HTTP/SSE clients with per-request sampling/logprobs (`engine/sampling.{h,cpp}`), grammar-constrained speculative and batched tool calling, and structured outputs via `cinder-serve` (`engine/server.{h,cpp}`, `engine/server_anthropic.cpp`, `engine/server_responses.cpp`).
 _Avoid_: llama.cpp wrapper, runtime fork
 
 **ModelStore**:
@@ -113,7 +53,7 @@ The bounded LRU host-RAM snapshot cache (`engine/prefix_cache.h/.cpp`) storing s
 _Avoid_: KV cache pool, prompt cache hack
 
 **DualGpuEngine**:
-The unified execution module (`engine/scheduler.h/.cpp`, `engine/scheduler_exec.cpp`) orchestrating 1-device (`SingleCpu`, `SingleMetal`, `SingleHip`) and 2-device (`LayerSplit`, `ExpertSplit`, `Speculative` [external & native MTP], `PrefillDecode`) topologies over `ComputeBackend` and `cinder_metal_ring`. Drives both synchronous `generate()` and iteration-level `1..16`-slot continuous batching through one execution loop with chunked prefill interleaving, solo overlapped dual-GPU prefill pipelines, immediate block reclamation on slot completion, immutable full-block in-VRAM CoW prefix sharing + hybrid `PrefixCache` capture/restore, watermark-gated admission (`kDecodeHeadroomBlocks = 2`), atomic dual-backend pre-step reservation with graceful host-RAM preemption (`preempted_` prioritized ahead of `pending_`), mid-stream & preempted disconnect cancellation, hybrid speculative auto-switch (solo zero-replay speculative decoding that transitions cleanly to batched target decode at concurrency `≥ 2`, seals full KV blocks only after acceptance, and resumes automatically on the next solo request once idle), visit-aware `layer-split` / `expert-split` execution of `inkling2_loop` (`speculative` and `prefill-decode` are rejected for it with `-ENOTSUP`), and MLA/hybrid-aware placement for `deepseek2` and `glm5_next` (`--split-layer`, `--expert-ratio`, and `--kv-pool-tokens` auto resolution charge K-only compressed latent KV rows, per-slot DSA indexer keys, KDA conv+delta state, dense absorbed `kv_b`, and backend scratch; every mode, including zero-replay native MTP, runs both).
+The unified execution module (`engine/scheduler.h/.cpp`, `engine/scheduler_exec.cpp`) orchestrating 1-device (`SingleCpu`, `SingleMetal`, `SingleHip`) and 2-device (`LayerSplit`, `ExpertSplit`, `Speculative` [external & native MTP], `PrefillDecode`) topologies over `ComputeBackend` and `macrdna_metal_ring`. Drives both synchronous `generate()` and iteration-level `1..16`-slot continuous batching through one execution loop with chunked prefill interleaving, solo overlapped dual-GPU prefill pipelines, immediate block reclamation on slot completion, immutable full-block in-VRAM CoW prefix sharing + hybrid `PrefixCache` capture/restore, watermark-gated admission (`kDecodeHeadroomBlocks = 2`), atomic dual-backend pre-step reservation with graceful host-RAM preemption (`preempted_` prioritized ahead of `pending_`), mid-stream & preempted disconnect cancellation, hybrid speculative auto-switch (solo zero-replay speculative decoding that transitions cleanly to batched target decode at concurrency `≥ 2`, seals full KV blocks only after acceptance, and resumes automatically on the next solo request once idle), visit-aware `layer-split` / `expert-split` execution of `inkling2_loop` (`speculative` and `prefill-decode` are rejected for it with `-ENOTSUP`), and MLA/hybrid-aware placement for `deepseek2` and `glm5_next` (`--split-layer`, `--expert-ratio`, and `--kv-pool-tokens` auto resolution charge K-only compressed latent KV rows, per-slot DSA indexer keys, KDA conv+delta state, dense absorbed `kv_b`, and backend scratch; every mode, including zero-replay native MTP, runs both).
 _Avoid_: Request queue loop, static batcher, separate `ContinuousBatcher` module
 
 **Inkling 2 Looped-Transformer Backends (`inkling2_loop`)**:
@@ -134,32 +74,24 @@ _Avoid_: Regex sampler, post-hoc JSON fixer
 
 ### Telemetry & Operations
 
-**`cinder-stat`**:
-The zero-dependency C11 telemetry CLI querying `CINDER_OP_TELEMETRY` over Cinder Wire for live SMU sensors (temperature, power, load, clocks, `VDDGFX`), VRAM/GTT heaps, DART pool stats, and active GPU clients.
-_Avoid_: GPU monitor, metrics tool
-
 **Dock Telemetry Agent**:
-The zero-dependency Python collector (`tools/cinder_dock_agent.py`) that aggregates macOS host stats, `cinderd` GPU telemetry, and `loom-serve` or `cinder-serve` `/v1/status` + `/metrics` into Negent Console v1 metrics with bounded mDNS failover.
+The zero-dependency Python collector (`tools/cinder_dock_agent.py`) that aggregates macOS host stats, `macrdna-stat --json` GPU telemetry, and `cinder-serve` `/v1/status` + `/metrics` into Negent Console v1 metrics with bounded mDNS failover.
 _Avoid_: Dashboard service, metrics daemon
 
 ### Unified CLI & Packaging
 
 **`cinder` CLI**:
-The zero-dependency native C++20 orchestrator (`src/cli/`, built as `bin/cinder`) that resolves its installation prefix relative to `_NSGetExecutablePath()` + `realpath()`, provides `serve`, `chat`, `infer`, `pull`, `models`, `daemon`, `gpu`, `status`/`stat`, `doctor`, `service`, `logs`, `runtime`, `exec`, `hipcc`, `scope`, `power`, and `version`, and enforces mode-aware fail-fast `cinderd` checks (allowing `single-metal`/`single-cpu` without `cinderd`).
+The zero-dependency native C++20 orchestrator (`src/cli/`, built as `bin/cinder`) that resolves its installation prefix relative to `_NSGetExecutablePath()` + `realpath()`, provides `serve`, `chat`, `infer`, `scope`, `pull`, `models`, `doctor`, `service`, `logs`, and `version`, and enforces mode-aware fail-fast `macrdnad` probes via `macrdna-stat --json` (allowing `single-metal`/`single-cpu` without `macrdnad`).
 _Avoid_: Wrapper script, shell launcher
 
-**GPU Scheduler (`cinder gpu`)**:
-The zero-daemon multi-device GPU coordinator (`src/cli/cinder_gpu_state.{h,cpp}`, `src/cli/cinder_gpu.{h,cpp}`) scheduling exclusive Apple Silicon Metal and AMD R9700 leases across concurrent processes via `flock(2)` on `~/.cache/cinder/gpu/coord.lock` (or `$CINDER_GPU_STATE_DIR`) and atomic `state.json` persistence, supporting parallel single-GPU execution, strict FIFO dual-GPU (`both`/`all`) head-of-line reservation, per-device pause isolation, process-group/TTY signal cleanup, double-fork detached async workers (`submit`/`wait`/`logs`/`cancel`), process-group-aware dead-PID reaping, live `cinderd` telemetry, and lock-free `transition_pid` LaunchAgent auto-yield/drain-restore for `com.cinder.loom-serve` and `com.cinder.serve`.
-_Avoid_: GPU daemon, job server, lock script
-
 **Relocatable Install Prefix**:
-The self-contained directory tree (`~/.local/cinder` by default, staged by `scripts/install-prefix.sh` via `./install.sh`, `make install`, or `make dist`) containing `bin/cinder`, `libexec/cinder/`, `lib/` (with `@rpath`/`@loader_path`/`@executable_path` Mach-O relocation verified by `otool -L`), `share/cinder/` (`VERSION`, `install.json`, `metal_ops.metallib`, `metal4_ops.metallib`, `r9700_ops.hsaco`, `rocm-sysroot/`), and `share/vulkan/icd.d/radeon_icd.json`.
+The self-contained directory tree (`~/.local/cinder` by default, staged by `scripts/install-prefix.sh` via `./install.sh`, `make install`, or `make dist`) containing `bin/cinder`, `libexec/cinder/` (`cinder-infer`, `cinder-serve`, `cinder_dock_agent.py`), and `share/cinder/` (`VERSION`, `install.json`, `licenses/`, `metal_ops.metallib`, `metal4_ops.metallib`, `r9700_ops.hsaco`), with `@rpath` linkage against the external `macrdna` SDK's `libmacrdna_metal.dylib` verified by `otool -L`.
 _Avoid_: Hardcoded build dir, global `/usr/local` install
 
 ## Invariants
 
-- Never modify, re-sign, or fork `TinyGPU.app`; keep SIP enabled on host Macs.
-- Keep `third_party/mac_linuxgpu` unmodified; link `libmacamgdu-cinder.a` via `mk/cinder_lib.mk`.
-- Never kill a DriverKit `.dext` process directly (`IOPCIFamily` panic risk); restarting `cinderd` is safe.
-- Keep `PP_PCIE_DPM_MASK` (`0x4`) cleared on `amdgpu_pp_feature_mask` over `JHL9480` Thunderbolt 5 tunnels.
+- Keep SIP enabled on host Macs; never modify, re-sign, or fork `TinyGPU.app` (driver and bridge components live in external `macrdna`).
+- Keep Cinder free of AMD driver/wire-protocol code; interact with `macrdna` strictly through `<macrdna/metal*.h>`, `libmacrdna_metal.dylib`, `libamdhip64.dylib`, `macrdna-hipcc`, and `macrdna-stat --json`.
+- Never kill a DriverKit `.dext` process directly (`IOPCIFamily` panic risk); restarting `macrdnad` via `macrdna` is safe.
+- Keep R9700 device kernels free of cross-PCIe atomics over Thunderbolt 5 (`256 MiB` BAR0 aperture, `~2,047 MiB` Apple DART IOVA window, `16 KiB` page alignment).
 - Preserve the Weight Format Encapsulation Contract (`docs/adr/0002-weight-format-encapsulation-contract.md`, enforced by `make check-format-seams`): keep `GgmlType` pure GGUF, restrict `WeightFormat::` to allowlisted format-owning modules, budget multi-plane weights via `TensorView::total_nbytes()` / `weight_plane_*_span()`, isolate format loaders behind `open_model_store()` + `SafetensorsHfArchive`, keep quantized GPU kernels in wired per-format `engine/kernels/quant_<fmt>.{metal,hip}` files, and never duplicate helpers owned by `metal_common.metal`/`hip_common.hip`.

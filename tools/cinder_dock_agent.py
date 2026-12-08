@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Zero-dependency macOS + Cinder R9700 + loom-serve telemetry agent for Negent Dockr.
+"""Zero-dependency macOS + macrdna R9700 + cinder-serve telemetry agent for Negent Dockr.
 
-Pushes host metrics (CPU, RAM, disk, TB5/PCIe), live Cinder GPU telemetry
-(VRAM %, GPU temp, power, clocks, load via cinder-stat), and live loom-serve
+Pushes host metrics (CPU, RAM, disk, TB5/PCIe), live R9700 GPU telemetry
+(VRAM %, GPU temp, power, clocks, load via macrdna-stat), and live cinder-serve
 inference metrics (model, status, live tok/s via /v1/status + /metrics) to a
 Negent Console v1 dock over HTTP.
 """
@@ -284,7 +284,7 @@ _CINDER_STAT_FIELDS: tuple[tuple[str, str, Any], ...] = (
 
 
 def parse_cinder_stat_json(raw_json: str) -> dict[str, Any]:
-    """Extract Negent Console metrics from `cinder-stat --json` output."""
+    """Extract Negent Console metrics from `macrdna-stat --json` output."""
     if not raw_json.strip():
         return {}
     try:
@@ -317,7 +317,7 @@ def _safe_int(val: Any) -> int:
 
 
 class LoomMetricsTracker:
-    """Tracks loom-serve /v1/status + /metrics across polls to compute live tok/s."""
+    """Tracks cinder-serve /v1/status + /metrics across polls to compute live tok/s."""
 
     def __init__(self, tok_hold_s: float = 4.0):
         self.tok_hold_s = tok_hold_s
@@ -345,7 +345,7 @@ class LoomMetricsTracker:
             dt = max(0.05, now - self._prev_ts)
             d_tok = out_tokens - self._prev_out_tokens
             if d_tok < 0:
-                # Counter reset (e.g. loom-serve restarted): clear held rate and re-baseline.
+                # Counter reset (e.g. server restarted): clear held rate and re-baseline.
                 self._last_nonzero_tok_s = 0.0
                 self._last_nonzero_ts = 0.0
             elif d_tok > 0:
@@ -716,7 +716,7 @@ class CinderDockCollector:
 
 
 def main(argv=None) -> None:
-    p = argparse.ArgumentParser(description="macOS + Cinder R9700 + loom-serve telemetry agent for Negent Dockr.")
+    p = argparse.ArgumentParser(description="macOS + macrdna R9700 + cinder-serve telemetry agent for Negent Dockr.")
     p.add_argument("--host", default=os.environ.get("NEGENT_HOST", DEFAULT_HOST))
     p.add_argument("--fallback-host", default=os.environ.get("NEGENT_FALLBACK_HOST", ""))
     p.add_argument("--token", default=os.environ.get("NEGENT_TOKEN", ""))
