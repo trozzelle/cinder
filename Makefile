@@ -8,11 +8,12 @@ export MACOSX_DEPLOYMENT_TARGET
 
 # External macrdna SDK discovery (MACRDNA_HOME -> pkg-config -> macrdna sdk prefix -> standard prefixes)
 MACRDNA_PREFIX ?= $(shell \
-	if [ -n "$$MACRDNA_HOME" ] && [ -f "$$MACRDNA_HOME/include/macrdna/metal.h" ]; then \
-		printf '%s' "$$MACRDNA_HOME"; \
-	elif p=$$(pkg-config --variable=prefix macrdna-metal 2>/dev/null) && [ -n "$$p" ] && [ -f "$$p/include/macrdna/metal.h" ]; then \
+	h="$${MACRDNA_HOME%/}"; \
+	if [ -n "$$h" ] && [ -f "$$h/include/macrdna/metal.h" ] && [ -f "$$h/lib/libmacrdna_metal.dylib" ]; then \
+		printf '%s' "$$h"; \
+	elif p=$$(pkg-config --variable=prefix macrdna-metal 2>/dev/null) && p="$${p%/}" && [ -n "$$p" ] && [ -f "$$p/include/macrdna/metal.h" ] && [ -f "$$p/lib/libmacrdna_metal.dylib" ]; then \
 		printf '%s' "$$p"; \
-	elif p=$$(macrdna sdk prefix 2>/dev/null) && [ -n "$$p" ] && [ -f "$$p/include/macrdna/metal.h" ]; then \
+	elif p=$$(macrdna sdk prefix 2>/dev/null) && p="$${p%/}" && [ -n "$$p" ] && [ -f "$$p/include/macrdna/metal.h" ] && [ -f "$$p/lib/libmacrdna_metal.dylib" ]; then \
 		printf '%s' "$$p"; \
 	else \
 		for cand in "$$HOME/.local/macrdna" /opt/macrdna /opt/homebrew/opt/macrdna/libexec /usr/local/opt/macrdna/libexec; do \
@@ -312,7 +313,7 @@ dist:
 	bash scripts/install-prefix.sh --dist-dir "$(if $(DIST_DIR),$(DIST_DIR),dist)" $(if $(VERSION),--version "$(VERSION)") $(if $(EXTRA),--extra "$(EXTRA)") $(if $(NO_HIP),--no-hip) $(if $(NO_DEPS),--no-deps) $(if $(STAGE_EXISTING),--stage-existing)
 test-wire: build/test_cinder_wire
 	./build/test_cinder_wire
-.PHONY: test-power test-firmware check-macrdna-sdk
+.PHONY: test-power test-firmware
 test-power: build/test_cinder_power
 	./build/test_cinder_power
 test-firmware: build/test_cinder_firmware
@@ -421,11 +422,11 @@ $(ASAN_OBJ_DIR)/src_%.o: src/%.c
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CC) $(ASAN_CFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/engine_%.o: engine/%.cpp
+$(ASAN_OBJ_DIR)/engine_%.o: engine/%.cpp | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/engine_mm_%.o: engine/%.mm $(ENGINE_METAL_EMBED)
+$(ASAN_OBJ_DIR)/engine_mm_%.o: engine/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_OBJCXXFLAGS) -c $< -o $@
 
@@ -441,19 +442,19 @@ $(ASAN_OBJ_DIR)/test_c_%.o: tests/%.c
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CC) $(ASAN_CFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_cpp_%.o: tests/%.cpp
+$(ASAN_OBJ_DIR)/test_cpp_%.o: tests/%.cpp | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_mm_%.o: tests/%.mm $(ENGINE_METAL_EMBED)
+$(ASAN_OBJ_DIR)/test_mm_%.o: tests/%.mm $(ENGINE_METAL_EMBED) | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_OBJCXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_cpp_test_engine_mlx.o: tests/test_engine_mlx.cpp
+$(ASAN_OBJ_DIR)/test_cpp_test_engine_mlx.o: tests/test_engine_mlx.cpp | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_CXXFLAGS) -DCINDER_MLX_TEST_CPU_ONLY=1 -c $< -o $@
 
-$(ASAN_OBJ_DIR)/test_cpp_test_engine_batch.o: tests/test_engine_batch.cpp
+$(ASAN_OBJ_DIR)/test_cpp_test_engine_batch.o: tests/test_engine_batch.cpp | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_CXXFLAGS) -DCINDER_BATCH_TEST_CPU_ONLY=1 -c $< -o $@
 
@@ -1306,7 +1307,7 @@ $(ENGINE_OBJ_DIR)/kv_block_pool.o: engine/kv_block_pool.cpp engine/kv_block_pool
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/backend_state_coordinator.o: engine/backend_state_coordinator.cpp engine/backend_state_coordinator.h engine/kv_block_pool.h engine/backend.h engine/model_config.h src/cinder_metal.h
+$(ENGINE_OBJ_DIR)/backend_state_coordinator.o: engine/backend_state_coordinator.cpp engine/backend_state_coordinator.h engine/kv_block_pool.h engine/backend.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1314,7 +1315,7 @@ $(ENGINE_OBJ_DIR)/model_weight_manifest.o: engine/model_weight_manifest.cpp engi
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/backend_cpu.o: engine/backend_cpu.cpp engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/ggml_dequant.h engine/quant_format.h engine/model_store.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/backend_cpu.o: engine/backend_cpu.cpp engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/ggml_dequant.h engine/quant_format.h engine/model_store.h engine/gguf.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1330,7 +1331,7 @@ $(ENGINE_OBJ_DIR)/glm5_model.o: engine/glm5_model.cpp engine/glm5_model.h engine
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/inkling2_cpu.o: engine/inkling2_cpu.cpp engine/inkling2_model.h engine/cpu_parallel.h engine/backend.h engine/kv_block_pool.h engine/ggml_dequant.h engine/quant_format.h engine/model_store.h engine/model_config.h src/cinder_metal.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/inkling2_cpu.o: engine/inkling2_cpu.cpp engine/inkling2_model.h engine/cpu_parallel.h engine/backend.h engine/kv_block_pool.h engine/ggml_dequant.h engine/quant_format.h engine/model_store.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1346,11 +1347,11 @@ $(ENGINE_OBJ_DIR)/metal_quant_fp4.o: engine/metal_quant_fp4.mm engine/metal_quan
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/backend_metal.o: engine/backend_metal.mm engine/artifact_paths.h engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/metal_quant_ops.h engine/quant_format.h engine/ggml_dequant.h engine/model_store.h engine/gguf.h engine/model_config.h engine/kernels/metal_params.h $(ENGINE_METAL_EMBED) src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/backend_metal.o: engine/backend_metal.mm engine/artifact_paths.h engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/metal_quant_ops.h engine/quant_format.h engine/ggml_dequant.h engine/model_store.h engine/gguf.h engine/model_config.h engine/kernels/metal_params.h $(ENGINE_METAL_EMBED)
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/inkling2_metal.o: engine/inkling2_metal.mm engine/artifact_paths.h engine/backend.h engine/inkling2_model.h engine/metal_quant_ops.h engine/quant_format.h engine/model_store.h engine/model_config.h engine/kernels/metal_params.h $(ENGINE_METAL_EMBED) src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/inkling2_metal.o: engine/inkling2_metal.mm engine/artifact_paths.h engine/backend.h engine/inkling2_model.h engine/metal_quant_ops.h engine/quant_format.h engine/model_store.h engine/model_config.h engine/kernels/metal_params.h $(ENGINE_METAL_EMBED)
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1370,11 +1371,11 @@ $(ENGINE_OBJ_DIR)/hip_graph_cache.o: engine/hip_graph_cache.cpp engine/hip_graph
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/backend_hip.o: engine/backend_hip.cpp engine/artifact_paths.h engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/mla_model.h engine/glm5_model.h engine/ggml_dequant.h engine/quant_format.h engine/hip_graph_cache.h engine/hip_quant_ops.h engine/model_store.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/backend_hip.o: engine/backend_hip.cpp engine/artifact_paths.h engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/mla_model.h engine/glm5_model.h engine/ggml_dequant.h engine/quant_format.h engine/hip_graph_cache.h engine/hip_quant_ops.h engine/model_store.h engine/gguf.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/inkling2_hip.o: engine/inkling2_hip.cpp engine/artifact_paths.h engine/inkling2_model.h engine/backend.h engine/kv_block_pool.h engine/hip_graph_cache.h engine/hip_quant_ops.h engine/quant_format.h engine/model_store.h engine/model_config.h src/cinder_metal.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/inkling2_hip.o: engine/inkling2_hip.cpp engine/artifact_paths.h engine/inkling2_model.h engine/backend.h engine/kv_block_pool.h engine/hip_graph_cache.h engine/hip_quant_ops.h engine/quant_format.h engine/model_store.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1382,22 +1383,23 @@ $(ENGINE_OBJ_DIR)/scope_lens.o: engine/scope_lens.cpp engine/scope_lens.h engine
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/scheduler.o: engine/scheduler.cpp engine/scheduler.h engine/scope_types.h engine/scope_lens.h engine/prefix_cache.h engine/backend.h engine/model_store.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/scheduler.o: engine/scheduler.cpp engine/scheduler.h engine/scope_types.h engine/scope_lens.h engine/prefix_cache.h engine/backend.h engine/model_store.h engine/tokenizer.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/scheduler_exec.o: engine/scheduler_exec.cpp engine/scheduler.h engine/scope_types.h engine/scope_lens.h engine/token_constraint.h engine/prefix_cache.h engine/reasoning_parser.h engine/sampling.h engine/backend.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h
+$(ENGINE_OBJ_DIR)/scheduler_exec.o: engine/scheduler_exec.cpp engine/scheduler.h engine/scope_types.h engine/scope_lens.h engine/token_constraint.h engine/prefix_cache.h engine/reasoning_parser.h engine/sampling.h engine/backend.h engine/tokenizer.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/sampling.o: engine/sampling.cpp engine/sampling.h engine/scheduler.h engine/scope_types.h engine/backend.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h
+$(ENGINE_OBJ_DIR)/sampling.o: engine/sampling.cpp engine/sampling.h engine/scheduler.h engine/scope_types.h engine/backend.h engine/tokenizer.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/main.o: engine/main.cpp engine/cli_options.h engine/model_alias.h engine/scheduler.h engine/scope_types.h engine/scope_steer.h engine/scope_store.h engine/backend.h engine/model_store.h engine/gguf.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/main.o: engine/main.cpp engine/cli_options.h engine/model_alias.h engine/scheduler.h engine/scope_types.h engine/scope_steer.h engine/scope_store.h engine/backend.h engine/model_store.h engine/gguf.h engine/tokenizer.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
+$(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(ENGINE_OBJ_DIR)/main.o $(ENGINE_OBJ_DIR)/serve_main.o: | check-macrdna-sdk
 $(ENGINE_OBJ_DIR)/server.o: engine/server.cpp engine/server.h engine/model_alias.h engine/server_anthropic.h engine/server_responses.h engine/scheduler.h engine/scope_types.h engine/sampling.h engine/json.h engine/reasoning_parser.h engine/tokenizer.h engine/grammar.h engine/tool_call.h engine/token_constraint.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
@@ -1703,7 +1705,7 @@ build/test_engine_scope_hip_mock: tests/test_engine_scope_hip_mock.cpp tests/moc
 		$(MACRDNA_METAL_LDFLAGS) \
 		-framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
-.PHONY: FORCE check-macrdna-sdk
+.PHONY: FORCE
 $(CINDER_VERSION_STAMP): FORCE
 	@mkdir -p $(dir $@)
 	@if ! printf '%s\n' '$(CINDER_VERSION)' | cmp -s - $@ 2>/dev/null; then \

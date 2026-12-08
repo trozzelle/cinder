@@ -1868,7 +1868,7 @@ private:
 	int compile_pipelines()
 	{
 		int rc = -ENOENT;
-		const char *env_path = std::getenv("MACRDNA_METAL_KERNELS_PATH");
+		const char *env_path = std::getenv("CINDER_METAL_KERNELS_PATH");
 		if (env_path && env_path[0] != '\0') {
 			const std::string p(env_path);
 			if (ends_with(p, ".metallib")) {
@@ -1877,7 +1877,7 @@ private:
 				std::string src;
 				if (!read_file_to_string(p, src)) {
 					std::fprintf(stderr,
-						     "Inkling2MetalBackend: failed reading MACRDNA_METAL_KERNELS_PATH '%s'\n",
+						     "Inkling2MetalBackend: failed reading CINDER_METAL_KERNELS_PATH '%s'\n",
 						     p.c_str());
 					return -ENOENT;
 				}
