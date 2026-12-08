@@ -2,7 +2,6 @@ CC ?= clang
 CXX ?= clang++
 MACOS_MIN_VERSION ?= 15.0
 MACOS_MIN_FLAG := -mmacosx-version-min=$(MACOS_MIN_VERSION)
-# Propagate the deployment target to CMake/Meson sub-builds (hip, radv, llama-vulkan, loom-serve).
 MACOSX_DEPLOYMENT_TARGET ?= $(MACOS_MIN_VERSION)
 export MACOSX_DEPLOYMENT_TARGET
 
@@ -30,85 +29,7 @@ MACRDNA_METAL_CFLAGS  := -I$(MACRDNA_INC_DIR)
 MACRDNA_METAL_LDFLAGS := -L$(MACRDNA_LIB_DIR) -lmacrdna_metal -Wl,-rpath,$(MACRDNA_LIB_DIR)
 MACRDNA_HIPCC         := $(MACRDNA_PREFIX)/bin/macrdna-hipcc
 
-MLG_DIR ?= third_party/mac_linuxgpu
-LINUX_DIR := $(MLG_DIR)/third_party/linux
-MLG_LIB := $(MLG_DIR)/build-cinder/libmacamgdu-cinder.a
-MLG_INC := $(MLG_DIR)/linuxu/headers
-HSA_INC := $(MLG_DIR)/hsa/third_party/hsa/include
-HSA_PUB := $(MLG_DIR)/hsa/include
-HSA_SRC := $(MLG_DIR)/hsa/src
-AMDGPU_INC := $(MLG_DIR)/dext/amdgpu
-
-CFLAGS := $(MACOS_MIN_FLAG) -O2 -g -Wall -Wextra -std=gnu11 -Isrc -I$(MLG_INC)
-CXXFLAGS := $(MACOS_MIN_FLAG) -O2 -g -Wall -Wextra -std=c++20 -Isrc -I$(MLG_INC) -I$(HSA_INC) -I$(HSA_SRC) -I$(AMDGPU_INC)
-LDFLAGS := -framework IOKit -framework CoreFoundation -lpthread
-
 CINDER_MOD_CFLAGS := $(MACOS_MIN_FLAG) -std=gnu11 -Wall -Wextra -Werror -O2 -g -Isrc
-
-# libhsa-runtime64.dylib backed by Cinder (zero-SIP cinderd transport)
-HSA_OUT_DIR := build/hsa
-HSA_OBJ_DIR := build/hsa/obj
-HSA_DYLIB := $(HSA_OUT_DIR)/libhsa-runtime64.0.1.0.dylib
-HSA_RT_SRCS := \
-	runtime.cpp gpu_signals.cpp gpu_signal_service.cpp memory.cpp \
-	bar_writes.cpp queues.cpp power.cpp device_init.cpp isa.cpp \
-	isa_target.cpp signal_kernels.cpp code_object.cpp code_heap.cpp \
-	executable.cpp virtual_memory.cpp host_services.cpp host_window.cpp \
-	allocation_census.cpp ipc_memory.cpp ipc_signal.cpp \
-	platform_extensions.cpp transport_fake.cpp
-HSA_RT_OBJS := $(addprefix $(HSA_OBJ_DIR)/,$(HSA_RT_SRCS:.cpp=.o)) $(HSA_OBJ_DIR)/transport_cinder.o $(HSA_OBJ_DIR)/cinder_wire.o $(HSA_OBJ_DIR)/cinder_bar_trap.o
-HSA_RT_CXXFLAGS := $(MACOS_MIN_FLAG) -std=c++20 -O2 -g -fPIC -fvisibility=hidden -fvisibility-inlines-hidden \
-	-Wall -Wextra -Werror -DHSA_EXPORT \
-	-Isrc -I$(HSA_PUB) -I$(HSA_INC) -I$(HSA_SRC) -I$(MLG_DIR)/host -I$(MLG_DIR)/dext/sources
-HSA_RT_CFLAGS := $(MACOS_MIN_FLAG) -std=gnu11 -O2 -g -fPIC -fvisibility=hidden -Wall -Wextra -Werror -Isrc
-
-# libmlg_drm + libdrm_mlg backed by Cinder (zero-SIP Unix socket transport)
-LIBDRM_MLG := build/libdrm-mlg
-MLG_DRM_OBJ_DIR := build/libmlg_drm
-MLG_DRM_CFLAGS := $(MACOS_MIN_FLAG) -std=gnu11 -Wall -Wextra -Werror -O2 -g -fPIC -DMLG_LX_CLIENT_BUILD \
-	-Isrc \
-	-I$(MLG_DIR)/host \
-	-I$(MLG_DIR)/libmlg_drm/include \
-	-I$(MLG_DIR)/libmlg_drm/compat \
-	-I$(MLG_DIR)/libmlg_drm/src \
-	-I$(LINUX_DIR)/include/uapi \
-	-idirafter $(MLG_INC)
-
-MLG_LX_ABI := $(shell sed -n 's/^\#define MLG_LX_ABI[[:space:]]*\([0-9][0-9]*\)$$/\1/p' $(MLG_INC)/rt/lx_abi.h 2>/dev/null || echo 1)
-
-MLG_DRM_OBJS := \
-	$(MLG_DRM_OBJ_DIR)/mlg_drm.o \
-	$(MLG_DRM_OBJ_DIR)/mlg_transport_cinder.o \
-	$(MLG_DRM_OBJ_DIR)/cinder_wire.o \
-	$(MLG_DRM_OBJ_DIR)/cinder_bar_trap.o \
-	$(MLG_DRM_OBJ_DIR)/cinder_kfd_sysfs.o \
-	$(MLG_DRM_OBJ_DIR)/lx_frame.o \
-	$(MLG_DRM_OBJ_DIR)/lx_describe.o
-
-LIBDRM_MLG_SRCS := $(wildcard $(MLG_DIR)/libmlg_drm/libdrm/src/*.c)
-LIBDRM_MLG_OBJS := $(addprefix $(LIBDRM_MLG)/obj/,$(notdir $(LIBDRM_MLG_SRCS:.c=.o)))
-LIBDRM_MLG_UAPI := drm.h drm_mode.h drm_fourcc.h amdgpu_drm.h
-LIBDRM_MLG_VERSION := 2.4.133
-CINDER_UAPI_DIR := $(LIBDRM_MLG)/include/cinder-uapi
-CINDER_UAPI_HEADERS := \
-	$(addprefix $(CINDER_UAPI_DIR)/drm/,$(LIBDRM_MLG_UAPI)) \
-	$(addprefix $(CINDER_UAPI_DIR)/linux/,kfd_ioctl.h kfd_sysfs.h sync_file.h bits.h const.h ioctl.h types.h) \
-	$(CINDER_UAPI_DIR)/asm/ioctl.h
-LIBDRM_MLG_HEADERS := \
-	$(addprefix $(LIBDRM_MLG)/include/libdrm/,$(LIBDRM_MLG_UAPI) linux/bits.h linux/const.h) \
-	$(LIBDRM_MLG)/include/rt/lx_abi.h \
-	$(CINDER_UAPI_HEADERS)
-
-LIBDRM_MLG_CFLAGS := $(MACOS_MIN_FLAG) -std=c11 -Wall -Wextra -Werror -O2 -g -fPIC \
-	-I$(MLG_DIR)/libmlg_drm/libdrm/include \
-	-I$(MLG_DIR)/libmlg_drm/libdrm/src \
-	-I$(MLG_DIR)/libmlg_drm/include \
-	-I$(LIBDRM_MLG)/include/libdrm \
-	-I$(LIBDRM_MLG)/include
-
-# libcinder_metal.dylib (Stage 2a zero-copy Metal <-> R9700 fabric; Metal + Foundation only)
-METAL_OUT_DIR := build/metal
-METAL_DYLIB   := $(METAL_OUT_DIR)/libcinder_metal.dylib
 
 # cinder-infer (Stage 2b.1 dual-GPU GGUF inference engine)
 ENGINE_OBJ_DIR := build/engine/obj
@@ -248,45 +169,10 @@ CLI_ALL_OBJS := \
 	$(CLI_OBJ_DIR)/cinder_service.o \
 	$(CLI_OBJ_DIR)/cinder_scope.o
 
-.PHONY: all cli test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-install install dist lib-cinder probe smoke cinderd cinder-stat test-wire test-power test-firmware test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual check-format-seams test-asan-cpu test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-mla-metal test-engine-glm5-metal test-engine-mla-hip test-engine-glm5-hip test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-grammar exact-gate perf-gate radv llama-vulkan loom-serve clean check-macrdna-sdk
+.PHONY: all cli test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-install install dist check-format-seams check-macrdna-sdk test-asan-cpu test-asan engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-mla-metal test-engine-glm5-metal test-engine-mla-hip test-engine-glm5-hip test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-grammar exact-gate perf-gate clean
 
-all: cli probe smoke cinderd cinder-stat test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-wire test-power test-firmware test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine serve test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-mla-metal test-engine-glm5-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-grammar
+all: cli engine serve test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-mla-metal test-engine-glm5-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-grammar
 
-lib-cinder:
-	@MLG_DIR="$(MLG_DIR)" bash scripts/fetch-mac-linuxgpu.sh
-	$(MAKE) -C $(MLG_DIR) -f $(abspath mk/cinder_lib.mk) CC="$(CC)" MACOS_MIN_VERSION=$(MACOS_MIN_VERSION) -j$$(sysctl -n hw.ncpu) lib-cinder
-
-# Fail-fast guards: MLG_LX_ABI and LIBDRM_MLG_SRCS are evaluated at parse time,
-# so the upstream checkout cannot be fetched inside the same make run.
-$(MLG_LIB):
-	@echo "error: $(MLG_LIB) not built; run 'make lib-cinder' first" >&2
-	@exit 1
-
-$(MLG_DRM_OBJS) $(LIBDRM_MLG_HEADERS): | $(LINUX_DIR)/include/uapi/drm/drm.h
-
-$(LINUX_DIR)/include/uapi/%:
-	@echo "error: $(LINUX_DIR) headers missing; run 'scripts/fetch-mac-linuxgpu.sh' and 'make lib-cinder' (or '$(MLG_DIR)/scripts/bootstrap.sh --skip-firmware --from-make') first" >&2
-	@exit 1
-
-radv:
-	bash scripts/build-radv.sh
-
-llama-vulkan:
-	bash scripts/build-llama-vulkan.sh
-
-loom-serve:
-	bash scripts/build-loom-serve.sh
-
-hip:
-	bash scripts/build-hip.sh
-
-rocm-sysroot:
-	bash scripts/fetch-rocm-sysroot.sh
-
-probe: build/cinder_probe
-smoke: build/cinder_compute_smoke
-cinderd: build/cinderd
-cinder-stat: build/cinder-stat
 cli: build/cinder
 test-cinder-cli: build/test_cinder_cli
 	./build/test_cinder_cli
@@ -297,31 +183,11 @@ test-cinder-service-runtime: build/test_cinder_service_runtime
 test-cinder-install:
 	bash tests/test_cinder_install.sh
 install:
-	bash scripts/install-prefix.sh $(if $(PREFIX),--prefix "$(PREFIX)") $(if $(BIN_DIR),--bin-dir "$(BIN_DIR)") $(if $(EXTRA),--extra "$(EXTRA)") $(if $(NO_HIP),--no-hip) $(if $(NO_DEPS),--no-deps) $(if $(NO_SYMLINK),--no-symlink) $(if $(VERSION),--version "$(VERSION)")
+	bash scripts/install-prefix.sh $(if $(PREFIX),--prefix "$(PREFIX)") $(if $(BIN_DIR),--bin-dir "$(BIN_DIR)") $(if $(NO_HIP),--no-hip) $(if $(NO_DEPS),--no-deps) $(if $(NO_SYMLINK),--no-symlink) $(if $(VERSION),--version "$(VERSION)")
 dist:
-	bash scripts/install-prefix.sh --dist-dir "$(if $(DIST_DIR),$(DIST_DIR),dist)" $(if $(VERSION),--version "$(VERSION)") $(if $(EXTRA),--extra "$(EXTRA)") $(if $(NO_HIP),--no-hip) $(if $(NO_DEPS),--no-deps) $(if $(STAGE_EXISTING),--stage-existing)
-test-wire: build/test_cinder_wire
-	./build/test_cinder_wire
-.PHONY: test-power test-firmware
-test-power: build/test_cinder_power
-	./build/test_cinder_power
-test-firmware: build/test_cinder_firmware
-	./build/test_cinder_firmware
-test-bar-trap: build/test_cinder_bar_trap
-	./build/test_cinder_bar_trap
-test-slab-pool: build/test_cinder_slab_pool
-	./build/test_cinder_slab_pool
-test-kfd-sysfs: build/test_cinder_kfd_sysfs
-	./build/test_cinder_kfd_sysfs
-test-metal-ring: build/test_cinder_metal_ring
-	./build/test_cinder_metal_ring
-test-metal-offline: build/test_cinder_metal_offline
-	./build/test_cinder_metal_offline
-test-metal-adapters: build/test_cinder_metal_adapters
-	./build/test_cinder_metal_adapters
+	bash scripts/install-prefix.sh --dist-dir "$(if $(DIST_DIR),$(DIST_DIR),dist)" $(if $(VERSION),--version "$(VERSION)") $(if $(NO_HIP),--no-hip) $(if $(NO_DEPS),--no-deps) $(if $(STAGE_EXISTING),--stage-existing)
 check-format-seams:
 	bash scripts/check-format-seams.sh --self-test
-
 ASAN_DIR         := build/asan
 ASAN_OBJ_DIR     := $(ASAN_DIR)/obj
 ASAN_CFLAGS      := $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -MMD -MP
@@ -446,33 +312,6 @@ $(ASAN_OBJ_DIR)/test_cpp_test_engine_mlx.o: tests/test_engine_mlx.cpp | check-ma
 $(ASAN_OBJ_DIR)/test_cpp_test_engine_batch.o: tests/test_engine_batch.cpp | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_CXXFLAGS) -DCINDER_BATCH_TEST_CPU_ONLY=1 -c $< -o $@
-
-$(ASAN_DIR)/test_cinder_wire: $(ASAN_OBJ_DIR)/test_c_test_cinder_wire.o $(ASAN_OBJ_DIR)/src_cinder_wire.o
-	@mkdir -p $(ASAN_DIR)
-	$(CC) $(ASAN_LDFLAGS) $^ -lpthread -o $@
-
-$(ASAN_DIR)/test_cinder_power: $(ASAN_OBJ_DIR)/test_c_test_cinder_power.o $(ASAN_OBJ_DIR)/src_cinder_power_config.o $(ASAN_OBJ_DIR)/src_cinderd_power.o $(ASAN_OBJ_DIR)/src_cinder_wire.o
-	@mkdir -p $(ASAN_DIR)
-	$(CC) $(ASAN_LDFLAGS) $^ -lpthread -o $@
-
-$(ASAN_DIR)/test_cinder_firmware: $(ASAN_OBJ_DIR)/test_c_test_cinder_firmware.o $(ASAN_OBJ_DIR)/src_cinder_firmware.o
-	@mkdir -p $(ASAN_DIR)
-	$(CC) $(ASAN_LDFLAGS) $^ -o $@
-$(ASAN_DIR)/test_cinder_bar_trap: tests/test_cinder_bar_trap.c src/cinder_bar_trap.c src/cinder_bar_trap.h
-	@mkdir -p $(ASAN_DIR)
-	$(CC) $(CINDER_MOD_CFLAGS) -fsanitize=undefined -fno-omit-frame-pointer tests/test_cinder_bar_trap.c src/cinder_bar_trap.c -lpthread -o $@
-
-$(ASAN_DIR)/test_cinder_slab_pool: $(ASAN_OBJ_DIR)/test_c_test_cinder_slab_pool.o $(ASAN_OBJ_DIR)/src_cinder_slab_pool.o
-	@mkdir -p $(ASAN_DIR)
-	$(CC) $(ASAN_LDFLAGS) $^ -lpthread -o $@
-
-$(ASAN_DIR)/test_cinder_kfd_sysfs: $(ASAN_OBJ_DIR)/test_c_test_cinder_kfd_sysfs.o $(ASAN_OBJ_DIR)/src_cinder_kfd_sysfs.o
-	@mkdir -p $(ASAN_DIR)
-	$(CC) $(ASAN_LDFLAGS) $^ -o $@
-
-$(ASAN_DIR)/test_cinder_metal_ring: $(ASAN_OBJ_DIR)/test_c_test_cinder_metal_ring.o $(ASAN_OBJ_DIR)/src_cinder_metal_ring.o
-	@mkdir -p $(ASAN_DIR)
-	$(CC) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 
 $(ASAN_DIR)/test_engine_gguf: $(ASAN_OBJ_DIR)/test_cpp_test_engine_gguf.o $(ASAN_ENGINE_CPU_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -633,13 +472,6 @@ $(ASAN_DIR)/test_cinder_service_runtime: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_se
 -include $(wildcard $(ASAN_OBJ_DIR)/*.d)
 
 ASAN_CPU_TEST_BINS := \
-	$(ASAN_DIR)/test_cinder_wire \
-	$(ASAN_DIR)/test_cinder_power \
-	$(ASAN_DIR)/test_cinder_firmware \
-	$(ASAN_DIR)/test_cinder_bar_trap \
-	$(ASAN_DIR)/test_cinder_slab_pool \
-	$(ASAN_DIR)/test_cinder_kfd_sysfs \
-	$(ASAN_DIR)/test_cinder_metal_ring \
 	$(ASAN_DIR)/test_engine_gguf \
 	$(ASAN_DIR)/test_engine_mlx \
 	$(ASAN_DIR)/test_engine_fp8 \
@@ -685,13 +517,6 @@ ASAN_METAL_TEST_BINS := \
 ASAN_TEST_BINS := $(ASAN_CPU_TEST_BINS) $(ASAN_METAL_TEST_BINS)
 
 test-asan-cpu: check-format-seams $(ASAN_TEST_BINS)
-	./$(ASAN_DIR)/test_cinder_wire
-	./$(ASAN_DIR)/test_cinder_power
-	./$(ASAN_DIR)/test_cinder_firmware
-	./$(ASAN_DIR)/test_cinder_bar_trap
-	./$(ASAN_DIR)/test_cinder_slab_pool
-	./$(ASAN_DIR)/test_cinder_kfd_sysfs
-	./$(ASAN_DIR)/test_cinder_metal_ring
 	./$(ASAN_DIR)/test_engine_gguf
 	./$(ASAN_DIR)/test_engine_mlx
 	./$(ASAN_DIR)/test_engine_fp8
@@ -733,320 +558,6 @@ test-asan: test-asan-cpu
 	./$(ASAN_DIR)/test_engine_scope_metal
 	./$(ASAN_DIR)/test_engine_scope_steer_metal
 
-libmlg-drm: $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib
-libdrm-mlg: $(LIBDRM_MLG)/lib/libdrm_mlg.dylib
-test-drm: build/test_cinder_drm
-test-kfd-lx: build/test_cinder_kfd_lx
-hsa: $(HSA_DYLIB)
-test-hsa: build/test_cinder_hsa
-test-hip: build/test_cinder_hip
-metal: $(METAL_DYLIB)
-test-metal-dual: build/test_cinder_metal_dual
-
-build/tinygpu_bridge.o: src/tinygpu_bridge.c src/tinygpu_bridge.h src/cinder_slab_pool.h src/cinder_bar_trap.h
-	@mkdir -p build
-	$(CC) $(CFLAGS) -c src/tinygpu_bridge.c -o $@
-
-build/cinder_slab_pool.o: src/cinder_slab_pool.c src/cinder_slab_pool.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinder_slab_pool.c -o $@
-
-build/cinder_firmware.o: src/cinder_firmware.c src/cinder_firmware.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinder_firmware.c -o $@
-
-build/cinder_gpu_host.o: src/cinder_gpu_host.c src/cinder_gpu_host.h src/cinder_firmware.h src/tinygpu_bridge.h
-	@mkdir -p build
-	$(CC) $(CFLAGS) -c src/cinder_gpu_host.c -o $@
-
-build/cinder_wire.o: src/cinder_wire.c src/cinder_wire.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinder_wire.c -o $@
-
-build/cinder_power_config.o: src/cinder_power_config.c src/cinder_power_config.h src/cinder_wire.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinder_power_config.c -o $@
-
-build/cinderd_power.o: src/cinderd_power.c src/cinderd_power.h src/cinder_power_config.h src/cinder_wire.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinderd_power.c -o $@
-
-build/cinderd_power_hw.o: src/cinderd_power_hw.c src/cinderd_power.h src/cinder_wire.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinderd_power_hw.c -o $@
-
-build/cinder_bar_trap.o: src/cinder_bar_trap.c src/cinder_bar_trap.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinder_bar_trap.c -o $@
-
-build/cinder_kfd_sysfs.o: src/cinder_kfd_sysfs.c src/cinder_kfd_sysfs.h src/cinder_wire.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinder_kfd_sysfs.c -o $@
-
-build/cinderd_device.o: src/cinderd_device.c src/cinderd_device.h src/cinder_kfd_sysfs.h src/cinder_wire.h src/tinygpu_bridge.h
-	@mkdir -p build
-	$(CC) $(CFLAGS) -c src/cinderd_device.c -o $@
-
-build/cinderd.o: src/cinderd.c src/cinder_gpu_host.h src/cinder_kfd_sysfs.h src/cinder_slab_pool.h src/cinder_wire.h src/cinderd_device.h src/cinderd_hsa.h src/cinder_power_config.h src/cinderd_power.h src/tinygpu_bridge.h
-	@mkdir -p build
-	$(CC) $(CFLAGS) -c src/cinderd.c -o $@
-
-build/cinderd_hsa.o: src/cinderd_hsa.cpp src/cinderd_hsa.h src/cinderd_device.h src/cinder_kfd_sysfs.h src/cinder_wire.h src/tinygpu_bridge.h
-	@mkdir -p build
-	$(CXX) $(CXXFLAGS) -c src/cinderd_hsa.cpp -o $@
-
-build/cinder_probe: src/cinder_probe.c src/cinder_gpu_host.h src/tinygpu_bridge.h build/cinder_gpu_host.o build/cinder_firmware.o build/tinygpu_bridge.o build/cinder_slab_pool.o build/cinder_bar_trap.o $(MLG_LIB)
-	@mkdir -p build
-	$(CC) $(CFLAGS) src/cinder_probe.c build/cinder_gpu_host.o build/cinder_firmware.o build/tinygpu_bridge.o build/cinder_slab_pool.o build/cinder_bar_trap.o $(MLG_LIB) $(LDFLAGS) -o $@
-	@echo "Built $@"
-
-build/cinder_compute_smoke: src/cinder_compute_smoke.cpp src/cinder_gpu_host.h src/tinygpu_bridge.h build/cinder_gpu_host.o build/cinder_firmware.o build/tinygpu_bridge.o build/cinder_slab_pool.o build/cinder_bar_trap.o $(MLG_LIB)
-	@mkdir -p build
-	$(CXX) $(CXXFLAGS) src/cinder_compute_smoke.cpp build/cinder_gpu_host.o build/cinder_firmware.o build/tinygpu_bridge.o build/cinder_slab_pool.o build/cinder_bar_trap.o $(MLG_LIB) $(LDFLAGS) -o $@
-	@echo "Built $@"
-
-build/cinderd: build/cinderd.o build/cinder_power_config.o build/cinderd_power.o build/cinderd_power_hw.o build/cinderd_device.o build/cinderd_hsa.o build/cinder_gpu_host.o build/cinder_firmware.o build/cinder_kfd_sysfs.o build/cinder_wire.o build/cinder_bar_trap.o build/cinder_slab_pool.o build/tinygpu_bridge.o $(MLG_LIB)
-	@mkdir -p build
-	$(CXX) $(MACOS_MIN_FLAG) build/cinderd.o build/cinder_power_config.o build/cinderd_power.o build/cinderd_power_hw.o build/cinderd_device.o build/cinderd_hsa.o build/cinder_gpu_host.o build/cinder_firmware.o build/cinder_kfd_sysfs.o build/cinder_wire.o build/cinder_bar_trap.o build/cinder_slab_pool.o build/tinygpu_bridge.o $(MLG_LIB) $(LDFLAGS) -o $@
-	@echo "Built $@"
-
-build/cinder-stat: src/cinder_stat.c build/cinder_wire.o src/cinder_wire.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) src/cinder_stat.c build/cinder_wire.o -lpthread -o $@
-	@echo "Built $@"
-
-build/test_cinder_wire: tests/test_cinder_wire.c build/cinder_wire.o src/cinder_wire.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_wire.c build/cinder_wire.o -lpthread -o $@
-	@echo "Built $@"
-
-build/test_cinder_power: tests/test_cinder_power.c build/cinder_power_config.o build/cinderd_power.o build/cinder_wire.o src/cinder_power_config.h src/cinderd_power.h src/cinder_wire.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_power.c build/cinder_power_config.o build/cinderd_power.o build/cinder_wire.o -lpthread -o $@
-	@echo "Built $@"
-
-build/test_cinder_firmware: tests/test_cinder_firmware.c build/cinder_firmware.o src/cinder_firmware.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_firmware.c build/cinder_firmware.o -o $@
-	@echo "Built $@"
-
-build/test_cinder_bar_trap: tests/test_cinder_bar_trap.c build/cinder_bar_trap.o src/cinder_bar_trap.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_bar_trap.c build/cinder_bar_trap.o -lpthread -o $@
-	@echo "Built $@"
-
-build/test_cinder_slab_pool: tests/test_cinder_slab_pool.c build/cinder_slab_pool.o src/cinder_slab_pool.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_slab_pool.c build/cinder_slab_pool.o -lpthread -o $@
-	@echo "Built $@"
-
-build/test_cinder_kfd_sysfs: tests/test_cinder_kfd_sysfs.c build/cinder_kfd_sysfs.o src/cinder_kfd_sysfs.h src/cinder_wire.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_kfd_sysfs.c build/cinder_kfd_sysfs.o -o $@
-	@echo "Built $@"
-
-$(HSA_OBJ_DIR)/%.o: $(HSA_SRC)/%.cpp
-	@mkdir -p $(dir $@)
-	$(CXX) $(HSA_RT_CXXFLAGS) -c $< -o $@
-
-$(HSA_OBJ_DIR)/transport_cinder.o: src/transport_cinder.cpp src/cinder_wire.h src/cinder_bar_trap.h
-	@mkdir -p $(dir $@)
-	$(CXX) $(HSA_RT_CXXFLAGS) -c $< -o $@
-
-$(HSA_OBJ_DIR)/cinder_wire.o: src/cinder_wire.c src/cinder_wire.h
-	@mkdir -p $(dir $@)
-	$(CC) $(HSA_RT_CFLAGS) -c $< -o $@
-
-$(HSA_OBJ_DIR)/cinder_bar_trap.o: src/cinder_bar_trap.c src/cinder_bar_trap.h
-	@mkdir -p $(dir $@)
-	$(CC) $(HSA_RT_CFLAGS) -c $< -o $@
-
-$(HSA_DYLIB): $(HSA_RT_OBJS)
-	@mkdir -p $(HSA_OUT_DIR)
-	$(CXX) $(MACOS_MIN_FLAG) -dynamiclib -install_name @rpath/libhsa-runtime64.1.dylib $(HSA_RT_OBJS) \
-		-compatibility_version 1.0 -current_version 0.1.0 -lpthread -o $@
-	ln -sf libhsa-runtime64.0.1.0.dylib $(HSA_OUT_DIR)/libhsa-runtime64.1.dylib
-	ln -sf libhsa-runtime64.1.dylib $(HSA_OUT_DIR)/libhsa-runtime64.dylib
-	codesign --force --sign - $@ 2>/dev/null || true
-	@echo "Built $@ (zero-SIP cinderd HSA runtime)"
-
-build/test_cinder_hsa: src/test_cinder_hsa.cpp $(HSA_DYLIB)
-	@mkdir -p build
-	$(CXX) -std=c++20 -O2 -g -Wall -Wextra -I$(HSA_PUB) -I$(HSA_INC) \
-		src/test_cinder_hsa.cpp -L$(HSA_OUT_DIR) -lhsa-runtime64 \
-		-Wl,-rpath,@executable_path/hsa -lpthread -o $@
-	@echo "Built $@"
-
-$(MLG_DRM_OBJ_DIR)/mlg_drm.o: $(MLG_DIR)/libmlg_drm/src/mlg_drm.c
-	@mkdir -p $(dir $@)
-	$(CC) $(MLG_DRM_CFLAGS) -c $< -o $@
-
-$(MLG_DRM_OBJ_DIR)/mlg_transport_cinder.o: src/mlg_transport_cinder.c src/cinder_wire.h src/cinder_bar_trap.h src/cinder_kfd_sysfs.h src/cinder_mlg_ext.h
-	@mkdir -p $(dir $@)
-	$(CC) $(MLG_DRM_CFLAGS) -c $< -o $@
-
-$(MLG_DRM_OBJ_DIR)/cinder_wire.o: src/cinder_wire.c src/cinder_wire.h
-	@mkdir -p $(dir $@)
-	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -fvisibility=hidden -c $< -o $@
-
-$(MLG_DRM_OBJ_DIR)/cinder_bar_trap.o: src/cinder_bar_trap.c src/cinder_bar_trap.h
-	@mkdir -p $(dir $@)
-	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -fvisibility=hidden -c $< -o $@
-
-$(MLG_DRM_OBJ_DIR)/cinder_kfd_sysfs.o: src/cinder_kfd_sysfs.c src/cinder_kfd_sysfs.h src/cinder_wire.h
-	@mkdir -p $(dir $@)
-	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -fvisibility=hidden -c $< -o $@
-
-$(MLG_DRM_OBJ_DIR)/lx_frame.o: $(MLG_DIR)/linuxu/src/amdgpu-rt/lx_frame.c
-	@mkdir -p $(dir $@)
-	$(CC) $(MLG_DRM_CFLAGS) -c $< -o $@
-
-$(MLG_DRM_OBJ_DIR)/lx_describe.o: $(MLG_DIR)/linuxu/src/amdgpu-rt/lx_describe.c
-	@mkdir -p $(dir $@)
-	$(CC) $(MLG_DRM_CFLAGS) -c $< -o $@
-
-$(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib: $(MLG_DRM_OBJS)
-	@rm -f $(MLG_DRM_OBJ_DIR)/libmlg_drm.a
-	ar rcs $(MLG_DRM_OBJ_DIR)/libmlg_drm.a $(MLG_DRM_OBJS)
-	$(CC) $(MACOS_MIN_FLAG) -dynamiclib -install_name @rpath/libmlg_drm.dylib $(MLG_DRM_OBJS) \
-		-compatibility_version $(MLG_LX_ABI).0 -current_version $(MLG_LX_ABI).0 \
-		-lpthread -o $@
-	@echo "Built $@ (ABI $(MLG_LX_ABI), zero-SIP cinderd transport)"
-
-$(LIBDRM_MLG)/include/libdrm/%.h: $(LINUX_DIR)/include/uapi/drm/%.h
-	@mkdir -p $(dir $@)
-	sed -E -e 's/([[:space:](])(__user|__force|__iomem)[[:space:]]/\1/g' $< > $@
-
-$(LIBDRM_MLG)/include/libdrm/linux/%.h: $(LINUX_DIR)/include/uapi/linux/%.h
-	@mkdir -p $(dir $@)
-	cp $< $@
-
-$(LIBDRM_MLG)/include/rt/lx_abi.h: $(MLG_INC)/rt/lx_abi.h
-	@mkdir -p $(dir $@)
-	cp $< $@
-
-$(CINDER_UAPI_DIR)/drm/%.h: $(LINUX_DIR)/include/uapi/drm/%.h
-	@mkdir -p $(dir $@)
-	sed -E -e 's/([[:space:](])(__user|__force|__iomem)[[:space:]]/\1/g' $< > $@
-
-$(CINDER_UAPI_DIR)/linux/kfd_%.h: $(LINUX_DIR)/include/uapi/linux/kfd_%.h
-	@mkdir -p $(dir $@)
-	sed -E -e 's/([[:space:](])(__user|__force|__iomem)[[:space:]]/\1/g' $< > $@
-
-$(CINDER_UAPI_DIR)/linux/sync_file.h: $(LINUX_DIR)/include/uapi/linux/sync_file.h
-	@mkdir -p $(dir $@)
-	sed -E -e 's/([[:space:](])(__user|__force|__iomem)[[:space:]]/\1/g' $< > $@
-
-$(CINDER_UAPI_DIR)/linux/bits.h: $(LINUX_DIR)/include/uapi/linux/bits.h
-	@mkdir -p $(dir $@)
-	cp $< $@
-
-$(CINDER_UAPI_DIR)/linux/const.h: $(LINUX_DIR)/include/uapi/linux/const.h
-	@mkdir -p $(dir $@)
-	cp $< $@
-
-$(CINDER_UAPI_DIR)/linux/ioctl.h: $(MLG_DIR)/libmlg_drm/compat/linux/ioctl.h
-	@mkdir -p $(dir $@)
-	cp $< $@
-
-$(CINDER_UAPI_DIR)/linux/types.h: $(MLG_DIR)/libmlg_drm/compat/linux/types.h
-	@mkdir -p $(dir $@)
-	cp $< $@
-
-$(CINDER_UAPI_DIR)/asm/ioctl.h: $(MLG_DIR)/libmlg_drm/compat/asm/ioctl.h
-	@mkdir -p $(dir $@)
-	cp $< $@
-
-$(LIBDRM_MLG)/obj/%.o: $(MLG_DIR)/libmlg_drm/libdrm/src/%.c $(LIBDRM_MLG_HEADERS)
-	@mkdir -p $(dir $@)
-	$(CC) $(LIBDRM_MLG_CFLAGS) -c $< -o $@
-
-$(LIBDRM_MLG)/lib/libdrm_mlg.dylib: $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib $(LIBDRM_MLG_HEADERS) $(LIBDRM_MLG_OBJS)
-	@mkdir -p $(LIBDRM_MLG)/lib/pkgconfig $(LIBDRM_MLG)/include/libdrm
-	cp $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib $(LIBDRM_MLG)/lib/
-	$(CC) $(MACOS_MIN_FLAG) -dynamiclib -install_name @rpath/libdrm_mlg.dylib $(LIBDRM_MLG_OBJS) \
-		-L$(LIBDRM_MLG)/lib -lmlg_drm -Wl,-rpath,@loader_path -framework CoreGraphics \
-		-o $@
-	cp $(MLG_DIR)/libmlg_drm/libdrm/include/xf86drm.h $(LIBDRM_MLG)/include/
-	cp $(MLG_DIR)/libmlg_drm/libdrm/include/xf86drmMode.h $(LIBDRM_MLG)/include/
-	cp $(MLG_DIR)/libmlg_drm/libdrm/include/libsync.h $(LIBDRM_MLG)/include/libdrm/
-	cp $(MLG_DIR)/libmlg_drm/libdrm/include/amdgpu.h $(LIBDRM_MLG)/include/libdrm/
-	cp $(MLG_DIR)/libmlg_drm/include/mlg_drm.h $(LIBDRM_MLG)/include/
-	cp src/cinder_mlg_ext.h $(LIBDRM_MLG)/include/
-	@root=$$(cd $(LIBDRM_MLG) && pwd); \
-	printf 'prefix=%s\nlibdir=$${prefix}/lib\nincludedir=$${prefix}/include\n\nName: libdrm\nDescription: libdrm for Cinder (libmlg_drm over cinderd)\nVersion: $(LIBDRM_MLG_VERSION)\nLibs: -L$${libdir} -ldrm_mlg\nCflags: -I$${includedir} -I$${includedir}/libdrm\n' "$$root" \
-		> $(LIBDRM_MLG)/lib/pkgconfig/libdrm.pc; \
-	printf 'prefix=%s\nlibdir=$${prefix}/lib\nincludedir=$${prefix}/include\n\nName: libdrm_amdgpu\nDescription: libdrm_amdgpu for Cinder (libmlg_drm over cinderd)\nVersion: $(LIBDRM_MLG_VERSION)\nRequires: libdrm\nLibs: -L$${libdir} -ldrm_mlg\nCflags: -I$${includedir} -I$${includedir}/libdrm\n' "$$root" \
-		> $(LIBDRM_MLG)/lib/pkgconfig/libdrm_amdgpu.pc
-	@echo "Built $@ + pkg-config ($(LIBDRM_MLG))"
-
-build/test_cinder_drm: src/test_cinder_drm.c $(LIBDRM_MLG)/lib/libdrm_mlg.dylib
-	@mkdir -p build
-	$(CC) -std=gnu11 -Wall -Wextra -O2 -g \
-		-I$(LIBDRM_MLG)/include -I$(LIBDRM_MLG)/include/libdrm \
-		src/test_cinder_drm.c \
-		-L$(LIBDRM_MLG)/lib -ldrm_mlg -lmlg_drm \
-		-Wl,-rpath,@executable_path/libdrm-mlg/lib \
-		-lpthread -o $@
-	@echo "Built $@"
-
-build/test_cinder_kfd_lx: src/test_cinder_kfd_lx.c $(LIBDRM_MLG)/lib/libdrm_mlg.dylib
-	@mkdir -p build
-	$(CC) -std=gnu11 -Wall -Wextra -O2 -g \
-		-I$(LIBDRM_MLG)/include -I$(CINDER_UAPI_DIR) -I$(HSA_INC) \
-		src/test_cinder_kfd_lx.c \
-		-L$(LIBDRM_MLG)/lib -lmlg_drm \
-		-Wl,-rpath,@executable_path/libdrm-mlg/lib \
-		-lpthread -o $@
-	@echo "Built $@"
-
-build/test_cinder_hip: src/test_cinder_hip.c
-	@mkdir -p build
-	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -g src/test_cinder_hip.c -o $@
-	@echo "Built $@"
-
-build/cinder_metal_ring.o: src/cinder_metal_ring.c src/cinder_metal_ring.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinder_metal_ring.c -o $@
-
-build/test_cinder_metal_ring: tests/test_cinder_metal_ring.c build/cinder_metal_ring.o src/cinder_metal_ring.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_metal_ring.c build/cinder_metal_ring.o -lpthread -o $@
-	@echo "Built $@"
-
-$(METAL_OUT_DIR)/cinder_metal_ring.o: src/cinder_metal_ring.c src/cinder_metal_ring.h
-	@mkdir -p $(METAL_OUT_DIR)
-	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -c src/cinder_metal_ring.c -o $@
-
-$(METAL_OUT_DIR)/cinder_metal.o: src/cinder_metal.mm src/cinder_metal.h src/cinder_metal_ring.h
-	@mkdir -p $(METAL_OUT_DIR)
-	$(CXX) $(MACOS_MIN_FLAG) -ObjC++ -fno-objc-arc -std=c++20 -Wall -Wextra -Werror -fPIC -O2 -g -Isrc -c src/cinder_metal.mm -o $@
-
-$(METAL_DYLIB): $(METAL_OUT_DIR)/cinder_metal.o $(METAL_OUT_DIR)/cinder_metal_ring.o
-	@mkdir -p $(METAL_OUT_DIR)
-	$(CXX) $(MACOS_MIN_FLAG) -dynamiclib -install_name @rpath/libcinder_metal.dylib \
-		$(METAL_OUT_DIR)/cinder_metal.o $(METAL_OUT_DIR)/cinder_metal_ring.o \
-		-framework Metal -framework Foundation -o $@
-	codesign --force --sign - $@ 2>/dev/null || true
-	@echo "Built $@ (Stage 2a zero-copy Metal fabric)"
-
-build/test_cinder_metal_offline: tests/test_cinder_metal_offline.c $(METAL_DYLIB) src/cinder_metal.h src/cinder_metal_ring.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_metal_offline.c \
-		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal -lpthread -o $@
-	@echo "Built $@"
-
-build/test_cinder_metal_adapters: tests/test_cinder_metal_adapters.c $(METAL_DYLIB) src/cinder_metal.h src/cinder_metal_hip.h src/cinder_metal_hsa.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_metal_adapters.c \
-		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal -lpthread -o $@
-	@echo "Built $@"
-
-build/test_cinder_metal_dual: src/test_cinder_metal_dual.c $(METAL_DYLIB) src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h src/cinder_metal_hsa.h
-	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) src/test_cinder_metal_dual.c \
-		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal -lpthread -o $@
-	@echo "Built $@"
 
 engine: build/cinder-infer build/cinder-serve $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
 
