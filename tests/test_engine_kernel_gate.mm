@@ -81,6 +81,7 @@
 #include "model_store.h"
 #include "moe_grouping.h"
 #include "quant_exl3.h"
+#include "artifact_paths.h"
 #include "quant_format.h"
 #include "metal_ops_embedded.inc"
 
@@ -330,8 +331,8 @@ void print_help(const char *prog)
 		"                                   MoE suites; attn and deltanet select the end-to-end\n"
 		"                                   FullAttention / Gated DeltaNet parity and microbenchmark\n"
 		"                                   suites.\n"
-		"  --hip-lib <path>                 libamdhip64.dylib (or CINDER_HIP_LIB; default\n"
-		"                                   build/hip/libamdhip64.dylib)\n"
+		"  --hip-lib <path>                 libamdhip64.dylib (or CINDER_HIP_LIB / MACRDNA_HIP_LIB;\n"
+		"                                   auto-discovered from external macrdna SDK)\n"
 		"  --hsaco <path>                   r9700_ops.hsaco (or CINDER_HSACO; default\n"
 		"                                   build/engine/r9700_ops.hsaco)\n"
 		"  --json                           Machine-readable summary on stdout (progress goes to stderr)\n"
@@ -2606,16 +2607,13 @@ private:
 	{
 		if (!lib_arg_.empty())
 			return lib_arg_;
-		if (const char *env = std::getenv("CINDER_HIP_LIB"); env && env[0] != '\0')
+		if (std::string env = engine::resolve_env_hip_lib(); !env.empty())
 			return env;
-		std::vector<std::string> c;
-		const std::string exe = executable_dir();
-		if (!exe.empty()) {
-			c.push_back(exe + "/hip/libamdhip64.dylib");
-			c.push_back(exe + "/../../lib/libamdhip64.dylib");
-			c.push_back(exe + "/libamdhip64.dylib");
-		}
-		c.push_back("build/hip/libamdhip64.dylib");
+		std::vector<std::string> c = engine::hip_lib_candidates(engine::executable_dir());
+		const char *mh   = std::getenv("MACRDNA_HOME");
+		const char *home = std::getenv("HOME");
+		auto macrdna_cands = engine::macrdna_hip_lib_candidates(mh ? mh : "", home ? home : "");
+		c.insert(c.end(), macrdna_cands.begin(), macrdna_cands.end());
 		return first_readable(c);
 	}
 
@@ -5718,10 +5716,12 @@ int run_gate(const Options &opt)
 		std::string err;
 		bool        skip_hip = false;
 		if (!opt.hip_must) {
-			const char *sock = std::getenv("CINDER_SOCKET");
-			const std::string sock_path = (sock && sock[0] != '\0') ? sock : "/tmp/cinderd.sock";
+			const char *sock = std::getenv("MACRDNA_SOCKET");
+			if (!sock || sock[0] == '\0')
+				sock = std::getenv("CINDER_SOCKET");
+			const std::string sock_path = (sock && sock[0] != '\0') ? sock : "/tmp/macrdnad.sock";
 			if (::access(sock_path.c_str(), F_OK) != 0) {
-				rep_skip("hip backend (cinderd socket %s not found; start cinderd or use --backend hip)",
+				rep_skip("hip backend (macrdnad socket %s not found; start macrdnad or use --backend hip)",
 					 sock_path.c_str());
 				skip_hip = true;
 			}

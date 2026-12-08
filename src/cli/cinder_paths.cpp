@@ -6,14 +6,18 @@
 #include "json.h"
 
 #include <cerrno>
+#include <chrono>
 #include <climits>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
+#include <poll.h>
 #include <sstream>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
-
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -132,8 +136,6 @@ InstallPaths resolve_install_paths_from_exe(const std::string &canonical_exe_pat
 		p.libexec_dir   = p.root + "/libexec/cinder";
 		p.lib_dir       = p.root + "/lib";
 		p.share_dir     = p.root + "/share/cinder";
-		p.vulkan_icd    = p.root + "/share/vulkan/icd.d/radeon_icd.json";
-		p.rocm_sysroot  = p.share_dir + "/rocm-sysroot/opt/rocm-7.0.0";
 		p.manifest_path = p.share_dir + "/install.json";
 	} else {
 		p.mode          = LayoutMode::InTree;
@@ -142,8 +144,6 @@ InstallPaths resolve_install_paths_from_exe(const std::string &canonical_exe_pat
 		p.libexec_dir   = exe_dir;
 		p.lib_dir       = exe_dir;
 		p.share_dir     = exe_dir;
-		p.vulkan_icd    = exe_dir + "/radv/install/share/vulkan/icd.d/radeon_icd.json";
-		p.rocm_sysroot  = exe_dir + "/rocm-sysroot/opt/rocm-7.0.0";
 		p.manifest_path = exe_dir + "/install.json";
 	}
 	return p;
@@ -204,8 +204,6 @@ InstallPaths resolve_stable_service_paths(const InstallPaths &paths)
 	rebase(out.libexec_dir);
 	rebase(out.lib_dir);
 	rebase(out.share_dir);
-	rebase(out.vulkan_icd);
-	rebase(out.rocm_sysroot);
 	rebase(out.manifest_path);
 	out.root = stable;
 	return out;
@@ -239,20 +237,193 @@ InstallPaths resolve_current_install_paths()
 	return resolve_install_paths_from_exe(exe_path);
 }
 
+namespace {
+
+std::string run_probe_first_line(const std::vector<std::string> &argv, int timeout_ms = 500)
+{
+	if (argv.empty())
+		return {};
+	int pipefd[2] = {-1, -1};
+	if (::pipe(pipefd) != 0)
+		return {};
+	(void)::fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+	(void)::fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+	(void)::fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
+
+	pid_t pid = ::fork();
+	if (pid < 0) {
+		::close(pipefd[0]);
+		::close(pipefd[1]);
+		return {};
+	}
+	if (pid == 0) {
+		int devnull = ::open("/dev/null", O_RDWR);
+		if (devnull >= 0) {
+			::dup2(devnull, STDIN_FILENO);
+			::dup2(devnull, STDERR_FILENO);
+			if (devnull > STDERR_FILENO)
+				::close(devnull);
+		}
+		::dup2(pipefd[1], STDOUT_FILENO);
+		::close(pipefd[0]);
+		::close(pipefd[1]);
+		std::vector<char *> cargv;
+		cargv.reserve(argv.size() + 1u);
+		for (const auto &s : argv)
+			cargv.push_back(const_cast<char *>(s.c_str()));
+		cargv.push_back(nullptr);
+		::execvp(cargv[0], cargv.data());
+		::_exit(127);
+	}
+
+	::close(pipefd[1]);
+	const auto deadline = std::chrono::steady_clock::now() +
+			      std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 500);
+	std::string out;
+	bool timed_out = false;
+	bool eof = false;
+	while (!eof) {
+		const auto now = std::chrono::steady_clock::now();
+		if (now >= deadline) {
+			timed_out = true;
+			break;
+		}
+		const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+		struct pollfd pfd{};
+		pfd.fd     = pipefd[0];
+		pfd.events = POLLIN;
+		int prc = ::poll(&pfd, 1, static_cast<int>(rem_ms > 0 ? rem_ms : 1));
+		if (prc < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (prc == 0) {
+			timed_out = true;
+			break;
+		}
+		if ((pfd.revents & (POLLERR | POLLNVAL)) && !(pfd.revents & POLLIN))
+			break;
+		char buf[512];
+		for (;;) {
+			ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+			if (n > 0) {
+				if (out.size() < 4096u)
+					out.append(buf, static_cast<size_t>(n));
+				continue;
+			}
+			if (n == 0) {
+				eof = true;
+				break;
+			}
+			if (errno == EINTR)
+				continue;
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				break;
+			eof = true;
+			break;
+		}
+	}
+	::close(pipefd[0]);
+
+	int status = 0;
+	if (timed_out) {
+		(void)::kill(pid, SIGKILL);
+		while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+		return {};
+	}
+	while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+		return {};
+
+	size_t nl = out.find_first_of("\r\n");
+	if (nl != std::string::npos)
+		out.resize(nl);
+	while (!out.empty() && (out.back() == ' ' || out.back() == '\t'))
+		out.pop_back();
+	return out;
+}
+
+} /* namespace */
+
+std::string find_macrdna_prefix()
+{
+	auto strip_slashes = [](std::string s) {
+		while (s.size() > 1u && s.back() == '/')
+			s.pop_back();
+		return s;
+	};
+	auto is_valid_prefix = [](const std::string &pfx) {
+		return !pfx.empty() &&
+		       (path_exists_file(pfx + "/lib/libmacrdna_metal.dylib") ||
+			path_exists_exec(pfx + "/bin/macrdna-stat"));
+	};
+
+	if (const char *env = std::getenv("MACRDNA_HOME"); env && env[0] != '\0') {
+		std::string pfx = strip_slashes(env);
+		if (is_valid_prefix(pfx))
+			return pfx;
+	}
+	if (std::string pfx = strip_slashes(run_probe_first_line({"pkg-config", "--variable=prefix", "macrdna-metal"}));
+	    is_valid_prefix(pfx)) {
+		return pfx;
+	}
+	if (std::string pfx = strip_slashes(run_probe_first_line({"macrdna", "sdk", "prefix"}));
+	    is_valid_prefix(pfx)) {
+		return pfx;
+	}
+
+	std::vector<std::string> candidates;
+	if (const char *home = std::getenv("HOME"); home && home[0] != '\0')
+		candidates.push_back(strip_slashes(home) + "/.local/macrdna");
+	candidates.push_back("/opt/macrdna");
+	candidates.push_back("/opt/homebrew/opt/macrdna/libexec");
+	candidates.push_back("/usr/local/opt/macrdna/libexec");
+
+	for (const auto &pfx : candidates) {
+		if (is_valid_prefix(pfx))
+			return pfx;
+	}
+	return {};
+}
+
+std::string find_macrdna_stat()
+{
+	if (const char *env = std::getenv("CINDER_MACRDNA_STAT_BIN"); env && env[0] != '\0')
+		return std::string(env);
+	if (std::string pfx = find_macrdna_prefix(); !pfx.empty()) {
+		std::string cand = pfx + "/bin/macrdna-stat";
+		if (path_exists_exec(cand))
+			return cand;
+	}
+	if (const char *path_env = std::getenv("PATH"); path_env && path_env[0] != '\0') {
+		std::string path_str(path_env);
+		size_t pos = 0u;
+		while (pos <= path_str.size()) {
+			size_t colon = path_str.find(':', pos);
+			std::string dir = (colon == std::string::npos)
+						  ? path_str.substr(pos)
+						  : path_str.substr(pos, colon - pos);
+			if (!dir.empty()) {
+				while (dir.size() > 1u && dir.back() == '/')
+					dir.pop_back();
+				std::string cand = dir + "/macrdna-stat";
+				if (path_exists_exec(cand))
+					return cand;
+			}
+			if (colon == std::string::npos)
+				break;
+			pos = colon + 1u;
+		}
+	}
+	return {};
+}
+
 std::string find_libexec_binary(const InstallPaths &p, const std::string &name)
 {
 	std::vector<std::string> candidates;
 	candidates.push_back(p.libexec_dir + "/" + name);
 	if (p.mode == LayoutMode::InTree) {
-		if (name == "hrx-info")
-			candidates.push_back(p.bin_dir + "/hip/hrx-info");
-		if (name == "amdf-info")
-			candidates.push_back(p.root + "/third_party/hrx-system/build-cinder/libamdf/tool/amdf-info/amdf-info");
-		if (name == "loom-serve")
-			candidates.push_back(p.root + "/third_party/hrx-system/build-cinder/loom/src/loom/tools/loom-serve/loom-serve");
-		if (name == "llama-completion" || name == "llama-bench" || name == "test-backend-ops" ||
-		    name == "test-backend-sched-inputs")
-			candidates.push_back(p.bin_dir + "/llama-vulkan/bin/" + name);
 		if (name == "cinder_dock_agent.py")
 			candidates.push_back(p.root + "/tools/cinder_dock_agent.py");
 	}
@@ -267,32 +438,13 @@ std::string find_hip_library(const InstallPaths &p)
 {
 	if (const char *env = std::getenv("CINDER_HIP_LIB"); env && env[0] != '\0')
 		return std::string(env);
-	std::vector<std::string> candidates;
-	if (p.mode == LayoutMode::Installed) {
-		candidates.push_back(p.lib_dir + "/libamdhip64.dylib");
-	} else {
-		candidates.push_back(p.bin_dir + "/hip/libamdhip64.dylib");
-		candidates.push_back(p.root + "/third_party/hrx-system/build-cinder/libhrx/src/binding/hip/libamdhip64.dylib");
-	}
-	for (const auto &c : candidates) {
-		if (path_exists_file(c))
-			return c;
-	}
-	return {};
-}
-
-std::string find_hsa_library(const InstallPaths &p)
-{
-	if (const char *env = std::getenv("CINDER_HSA_LIB"); env && env[0] != '\0')
+	if (const char *env = std::getenv("MACRDNA_HIP_LIB"); env && env[0] != '\0')
 		return std::string(env);
 	std::vector<std::string> candidates;
-	if (p.mode == LayoutMode::Installed) {
-		candidates.push_back(p.lib_dir + "/libhsa-runtime64.1.dylib");
-		candidates.push_back(p.lib_dir + "/libhsa-runtime64.dylib");
-	} else {
-		candidates.push_back(p.bin_dir + "/hsa/libhsa-runtime64.0.1.0.dylib");
-		candidates.push_back(p.bin_dir + "/hsa/libhsa-runtime64.dylib");
-	}
+	if (p.mode == LayoutMode::Installed)
+		candidates.push_back(p.lib_dir + "/libamdhip64.dylib");
+	if (std::string pfx = find_macrdna_prefix(); !pfx.empty())
+		candidates.push_back(pfx + "/lib/libamdhip64.dylib");
 	for (const auto &c : candidates) {
 		if (path_exists_file(c))
 			return c;
@@ -316,14 +468,6 @@ std::string find_hsaco_file(const InstallPaths &p)
 	}
 	return {};
 }
-
-std::string find_vulkan_icd(const InstallPaths &p)
-{
-	if (path_exists_file(p.vulkan_icd))
-		return p.vulkan_icd;
-	return {};
-}
-
 std::string read_cinder_version(const InstallPaths &p)
 {
 	const std::string ver_file = p.share_dir + "/VERSION";
@@ -347,9 +491,11 @@ std::string read_cinder_version(const InstallPaths &p)
 
 std::string default_socket_path()
 {
+	if (const char *env = std::getenv("MACRDNA_SOCKET"); env && env[0] != '\0')
+		return std::string(env);
 	if (const char *env = std::getenv("CINDER_SOCKET"); env && env[0] != '\0')
 		return std::string(env);
-	return "/tmp/cinderd.sock";
+	return "/tmp/macrdnad.sock";
 }
 
 std::string default_models_dir()

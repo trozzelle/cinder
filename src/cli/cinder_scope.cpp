@@ -1612,7 +1612,7 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 		return 1;
 	}
 
-	/* Either managed server (cinder-serve or loom-serve) would hold the port / GPU being switched. */
+	/* Stop any managed com.cinder.serve LaunchAgent holding the port / GPU being switched. */
 	for (const std::string &label : list_running_managed_servers()) {
 		std::printf("Stopping managed %s LaunchAgent...\n", label.c_str());
 		std::fflush(stdout);
@@ -1652,7 +1652,7 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 
 	if (engine_args_require_hip(argv_str)) {
 		std::string sock = default_socket_path();
-		int drc = probe_cinderd(sock);
+		int drc = probe_macrdnad(sock);
 		if (drc != 0) {
 			std::fprintf(stderr, "cinder scope switch: %s\n",
 				     format_daemon_unavailable_error(sock, drc).c_str());
@@ -1700,10 +1700,10 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 			if (!hsaco.empty())
 				::setenv("CINDER_HSACO", hsaco.c_str(), 1);
 		}
-		if (const char *e = std::getenv("CINDER_SOCKET"); !e || e[0] == '\0') {
+		if (const char *e = std::getenv("MACRDNA_SOCKET"); !e || e[0] == '\0') {
 			std::string sock = default_socket_path();
 			if (!sock.empty())
-				::setenv("CINDER_SOCKET", sock.c_str(), 1);
+				::setenv("MACRDNA_SOCKET", sock.c_str(), 1);
 		}
 		std::vector<char *> cargv;
 		cargv.reserve(argv_str.size() + 1u);
@@ -2280,7 +2280,7 @@ int launch_standalone_serve(const InstallPaths &paths,
 
 	if (engine_args_require_hip(argv_str)) {
 		std::string sock = default_socket_path();
-		int drc = probe_cinderd(sock);
+		int drc = probe_macrdnad(sock);
 		if (drc != 0) {
 			std::fprintf(stderr, "%s: %s\n",
 				     cmd_label, format_daemon_unavailable_error(sock, drc).c_str());
@@ -2326,10 +2326,10 @@ int launch_standalone_serve(const InstallPaths &paths,
 			if (!hsaco.empty())
 				::setenv("CINDER_HSACO", hsaco.c_str(), 1);
 		}
-		if (const char *e = std::getenv("CINDER_SOCKET"); !e || e[0] == '\0') {
+		if (const char *e = std::getenv("MACRDNA_SOCKET"); !e || e[0] == '\0') {
 			std::string sock = default_socket_path();
 			if (!sock.empty())
-				::setenv("CINDER_SOCKET", sock.c_str(), 1);
+				::setenv("MACRDNA_SOCKET", sock.c_str(), 1);
 		}
 		std::vector<char *> cargv;
 		cargv.reserve(argv_str.size() + 1u);
