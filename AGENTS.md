@@ -1,46 +1,41 @@
 # AGENTS.md — Cinder Contributor & Engineering Guide
 
-Cinder is a zero-SIP userspace AMD RDNA 4 (`amdgpu` + `amdkfd`) runtime and heterogeneous Apple Silicon Metal 4 + AMD R9700 (`1002:7551`, `gfx1201`) LLM inference stack for macOS over Thunderbolt 5.
+Cinder is a heterogeneous Apple Silicon Metal 4 + AMD Radeon AI PRO R9700 (`1002:7551`, `gfx1201`) LLM inference engine and serving stack for macOS over Thunderbolt 5, built on top of the external [`macrdna`](https://github.com/trozzelle/macrdna) userspace AMD RDNA runtime and Metal ↔ RDNA shared-memory SDK.
 
-## Hardware, Driver & Transport Invariants
+## Platform & External `macrdna` SDK Invariants
 
 1. **Host & SIP Invariant:**
    - Target platform: Apple Silicon Macs (`arm64`, `16 KiB` VM/DART pages) over Thunderbolt 5 (`80 Gb/s`) with **System Integrity Protection (SIP) enabled**.
    - Homebrew tools live in `/opt/homebrew/bin` (export `PATH="/opt/homebrew/bin:$PATH"` in non-interactive scripts).
-   - Never modify, re-sign, or fork `TinyGPU.app`.
-2. **Thunderbolt 5 & R9700 Hardware Constraints:**
+2. **External `macrdna` Dependency (`trozzelle/macrdna`):**
+   - All userspace AMD RDNA driver, `TinyGPU.app` bridge, `macrdnad` daemon, Wire protocol, `libmacrdna_metal.dylib`, `libamdhip64.dylib`, `macrdna-hipcc`, `macrdna-stat`, power management, and multi-device GPU scheduler code lives in `macrdna`, not in Cinder.
+   - Cinder discovers the `macrdna` SDK via `MACRDNA_HOME` → `pkg-config --variable=prefix macrdna-metal` → `macrdna sdk prefix` → `~/.local/macrdna` → `/opt/macrdna` → `/opt/homebrew/opt/macrdna/libexec` → `/usr/local/opt/macrdna/libexec`.
+   - Cinder's engine links against `<macrdna/metal.h>` / `libmacrdna_metal.dylib`, compiles `engine/kernels/r9700_ops.hip` with `macrdna-hipcc`, loads `libamdhip64.dylib` dynamically at runtime, and probes `macrdnad` health via `macrdna-stat --socket <sock> --json` (zero wire-protocol code in Cinder).
+   - Default daemon socket resolution is `$MACRDNA_SOCKET` → `$CINDER_SOCKET` (legacy alias) → `/tmp/macrdnad.sock`.
+3. **Thunderbolt 5 & R9700 Execution Constraints:**
    - GPU: AMD Radeon AI PRO R9700 (`1002:7551`, `gfx1201` / Navi 48, 64 CUs, 32 GB GDDR6, 64 MB Infinity Cache).
-   - **PCIe / TB5 limits:** No PCIe atomics over TB5 (use upstream non-atomic firmware path); `256 MiB` BAR0 aperture (no ReBAR API); `~2,047 MiB` Apple DART IOVA window (`16 KiB` alignment).
-   - **SMU PCIe DPM (`PP_PCIE_DPM_MASK = 0x4`) MUST stay cleared** (`--no-pcie-dpm`, default in `cinder_probe` and `cinderd`) so SMU `EnableAllSmuFeatures` does not trigger a PCIe link-speed retrain across `JHL9480` TB5 tunnels.
-   - See `docs/HARDWARE.md` for dock troubleshooting (including the `ANX7415` USB-PD boot-latch quirk).
-3. **Stock Apple-Signed `TinyGPU.app` Invariants (`org.tinygrad.tinygpu.driver2`):**
-   - Treated as an **immutable, unmodified Apple-signed binary** (`TeamIdentifier=9YG3G8543N`).
-   - Direct `IOServiceOpen("tinygpu")` from other processes returns `0xe00002e2` (`kIOReturnNotPermitted`). `src/tinygpu_bridge.c` spawns `/Applications/TinyGPU.app/Contents/MacOS/TinyGPU server <sock>` and speaks its Unix socket protocol (`CMD_MAP_BAR`, `CMD_MAP_SYSMEM_FD` via `SCM_RIGHTS` `MAP_SHARED`, `CMD_CFG_READ`/`WRITE`, `CMD_RESET`, `CMD_MMIO_READ`/`WRITE`).
-   - Stock `TinyGPU.app` has **no `UnprepareDMA`/`FreeDMA`** and **no MSI-X interrupt source**. All `linuxu` coherent/GTT allocations suballocate from the persistent DART Slab Pool (`8 × 64 MiB = 512 MiB` initial in `cinderd`, growable to `16 × 64 MiB = 1 GiB`; `4 × 64 MiB` in `cinder_probe`), and all `amdgpu` interrupts are driven by the userspace IH-ring poller (`50 µs` default in `cinderd`, `200 µs` in `cinder_probe`) calling `linuxu_rt_inject_irq(0)`.
-   - `cinderd` enforces single-GPU ownership via an exclusive `flock` on a hardware-reset lockfile resolved as `$CINDER_LOCK_PATH` -> `~/.cache/cinder/cinderd.lock` (private `0700` directory) -> `/tmp/cinderd-<uid>.lock`, opened `O_CLOEXEC | O_NOFOLLOW` and accepted only when it is a regular file with `st_nlink == 1` owned by `geteuid()` (independent of `--socket`; never unlinked on close), acquired before `cinder_bridge_open()`. It serves clients on `/tmp/cinderd.sock` (`0600`) and rejects accepted connections whose `getpeereid()` UID differs from its own. The internal `TinyGPU` bridge socket lives inside a private `0700` `mkdtemp()` directory under `$TMPDIR` (or `/tmp`). It wakes `poll()` cleanly on `SIGTERM`/`SIGINT` via a non-blocking self-pipe.
-   - Bulk BAR0 accesses route through `linuxu_aperture_ops`; direct scalar, atomic, and NEON accesses on `PROT_NONE` BAR mappings are trapped and forwarded by the shared ARM64 BAR Fault Trap (`src/cinder_bar_trap.{h,c}`).
-4. **Upstream Submodule Hygiene (`mac_linuxgpu`):**
-   - Keep `third_party/mac_linuxgpu` unmodified. Build host-mode archive `build-cinder/libmacamgdu-cinder.a` via `mk/cinder_lib.mk` (`-DLINUXU_DEXT_DK=1`, excluding the 6 DriverKit-libc stubs `linuxu/src/shims/dext_*.c`) and link Cinder against it.
+   - **PCIe / TB5 limits:** No PCIe atomics over TB5 (device kernels must stay atomic-free across PCIe); `256 MiB` BAR0 aperture; `~2,047 MiB` Apple DART IOVA window (`16 KiB` alignment).
+   - See `docs/HARDWARE.md` for hardware constraints and Negent Dockr telemetry notes, and `trozzelle/macrdna` for `macrdnad`, `TinyGPU.app`, and OverDrive driver invariants.
 
 ## Evidence & Verification Discipline
 
 - Never claim hardware bring-up or hardware-accelerated parity without live output from an attached R9700.
 - In every code PR description and verification comment, explicitly state each affected backend/platform as **`verified`** (with commands/models run) or **`unrun`** (e.g., `CPU: verified | Metal 4: verified | R9700 HIP: unrun (mock-only)`). **Unrun is never implied passed.**
-- Never kill a DriverKit `.dext` process directly (`IOPCIFamily` panic risk); restarting `cinderd` or `cinder_probe` is safe because unmodified `TinyGPU.app` stays alive and `Stop_Impl` cleans up client DMA handles.
+- Never kill a DriverKit `.dext` process directly (`IOPCIFamily` panic risk); restarting `macrdnad` via `macrdna` is safe.
 
-## Multi-Device GPU Scheduling for Development (`cinder gpu`)
+## Multi-Device GPU Scheduling for Development (`macrdna gpu`)
 
-Use `cinder gpu` (`./build/cinder gpu` in-tree or installed `cinder gpu`, state under `~/.cache/cinder/gpu` or `$CINDER_GPU_STATE_DIR`) to coordinate live GPU tests, parity checks, and benchmarks across concurrent sessions or `git worktree`s (superseding single-lock `scripts/cinder-gpu-lock.sh` for multi-device workflows):
+Use `macrdna gpu` (from your installed `macrdna` SDK) to coordinate live GPU tests, parity checks, and benchmarks across concurrent sessions or `git worktree`s:
 
 - **Device targeting & parallelism:**
   - `--device metal` (Metal 4-only tests/gates such as `make exact-gate`, `make perf-gate`, `make test-engine-fp8-metal`, `make test-engine-exl3-metal`) runs in parallel with R9700 workloads without disturbing resident R9700 services.
-  - `--device r9700` (R9700 HIP 7 / Vulkan / HSA runs) automatically yields managed LaunchAgents (`com.cinder.loom-serve`, `com.cinder.serve`) before execution and restores them once the R9700 queue drains (pass `--no-yield` to opt out).
-  - `--device both` / `all` (heterogeneous dual-GPU `layer-split`, `expert-split`, `speculative`, `prefill-decode`, or `test-metal-dual` runs) uses strict FIFO head-of-line reservation so single-GPU bursts cannot starve dual-GPU jobs.
+  - `--device r9700` (R9700 HIP 7 runs) automatically yields managed LaunchAgents (`com.cinder.serve`) before execution and restores them once the R9700 queue drains (pass `--no-yield` to opt out).
+  - `--device both` / `all` (heterogeneous dual-GPU `layer-split`, `expert-split`, `speculative`, `prefill-decode` runs) uses strict FIFO head-of-line reservation so single-GPU bursts cannot starve dual-GPU jobs.
 - **Sync & async workflows:**
-  - Synchronous: `cinder gpu run --device <metal|r9700|both> [--timeout SECS] [--no-wait] [--label NAME] -- <cmd...>`
-  - Detached async: `cinder gpu submit --device <metal|r9700|both> -- <cmd...>`, monitored via `cinder gpu status [--json]`, `cinder gpu logs <job_id> [-n N] [-f]`, `cinder gpu wait <job_id>`, and stopped cleanly via `cinder gpu cancel <job_id> [--force]`.
-  - Maintenance / manual exclusivity: `cinder gpu pause <metal|r9700|both> [--reason TEXT] [--stop-services]` and `cinder gpu resume <metal|r9700|both>` (pausing one GPU does not block scheduling on the other).
-- **Service & process hygiene:** Never kill unmanaged GPU processes or `cinderd`; `cinder gpu` only auto-yields managed `launchd` model servers (`com.cinder.loom-serve`, `com.cinder.serve`) via `launchctl`.
+  - Synchronous: `macrdna gpu run --device <metal|r9700|both> [--timeout SECS] [--no-wait] [--label NAME] -- <cmd...>`
+  - Detached async: `macrdna gpu submit --device <metal|r9700|both> -- <cmd...>`, monitored via `macrdna gpu status [--json]`, `macrdna gpu logs <job_id> [-n N] [-f]`, `macrdna gpu wait <job_id>`, and stopped cleanly via `macrdna gpu cancel <job_id> [--force]`.
+  - Maintenance / manual exclusivity: `macrdna gpu pause <metal|r9700|both> [--reason TEXT] [--stop-services]` and `macrdna gpu resume <metal|r9700|both>`.
+- **Service & process hygiene:** Never kill unmanaged GPU processes or `macrdnad`; `macrdna gpu` handles managed `launchd` model server yielding cleanly via `launchctl`.
 
 ## Inference Engine Format Encapsulation Contract (`docs/adr/0002-weight-format-encapsulation-contract.md`)
 
@@ -60,7 +55,7 @@ When implementing a new weight format (e.g., EXL3, FP8, AWQ, GPTQ, ParoQuant) or
 
 - Base branch is `main`. Never commit directly to `main`; develop all changes on typed branches (e.g., `feat/<topic>`, `fix/<topic>`, `refactor/<topic>`, `test/<topic>`, `docs/<topic>`, `spike/<topic>`).
 - Use **Conventional Commits** for both commit messages and PR titles: `<type>(<scope>): <summary>` (or `<type>: <summary>` when repo-wide), e.g., `feat(engine): ...`, `fix(ops): ...`, `docs: ...`, `refactor(metal): ...`, `test(engine): ...`.
-- Write PR descriptions, review comments, committed documentation, and commit messages in **product terms only**: never include machine-local or scratch paths (documented runtime paths like `/tmp/cinderd.sock` are fine), personal hostnames, local-only workflow links, or AI/agent references.
+- Write PR descriptions, review comments, committed documentation, and commit messages in **product terms only**: never include machine-local or scratch paths (documented runtime paths like `/tmp/macrdnad.sock` are fine), personal hostnames, local-only workflow links, or AI/agent references.
 - Never commit local-only notes, plans, research scratchpads, or review logs; keep them under `.superpowers/` (excluded via `.git/info/exclude`).
 
 ### Feature Splitting (Shallow 2-Level Fan-Out + Integration)

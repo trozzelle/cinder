@@ -7,7 +7,7 @@
 
 **Local LLM inference for Apple Silicon and Thunderbolt 5 AMD eGPUs on macOS, with SIP enabled.**
 
-Cinder is a native C++20/Metal/HIP inference engine and userspace AMD RDNA 4 runtime. It runs models directly on Apple Silicon with Metal 4 (no Python, MLX, or eGPU required), or pairs your Mac with an AMD Radeon AI PRO R9700 over Thunderbolt 5 using stock Apple-signed `TinyGPU.app` so System Integrity Protection stays enabled. Models can run on either GPU or split across both over zero-copy shared memory, served through OpenAI and Anthropic APIs with built-in mechanistic interpretability.
+Cinder is a native C++20/Metal/HIP inference engine for macOS. It runs models directly on Apple Silicon with Metal 4 (no Python, MLX, or eGPU required), or pairs your Mac with an AMD Radeon AI PRO R9700 over Thunderbolt 5 via [`macrdna`](https://github.com/trozzelle/macrdna) so System Integrity Protection stays enabled. Models can run on either GPU or split across both over zero-copy shared memory, served through OpenAI and Anthropic APIs with built-in mechanistic interpretability.
 
 [Quick start](#quick-start) · [Use the API](#use-the-api) · [Dual-GPU and eGPU](#dual-gpu-and-amd-r9700-egpu) · [Models and formats](#models-and-formats) · [Settings](#settings) · [Documentation](#documentation)
 
@@ -25,19 +25,24 @@ Requires an Apple Silicon Mac running **macOS 15.0+** with **SIP enabled**.
 curl -fsSL https://github.com/trozzelle/cinder/releases/latest/download/install.sh | sh
 ```
 
-Downloads the latest `arm64` archive, verifies `SHA256SUMS`, installs into `~/.local/cinder`, and symlinks `~/.local/bin/cinder` (add `~/.local/bin` to `PATH` if needed; pass `sh -s -- --prefix /path --version 0.1.0` to customize or `sh -s -- --dry-run` to preview).
+Downloads the latest `arm64` archive, verifies `SHA256SUMS`, ensures [`macrdna`](https://github.com/trozzelle/macrdna) is installed, stages Cinder into `~/.local/cinder`, and symlinks `~/.local/bin/cinder` (add `~/.local/bin` to `PATH` if needed; pass `sh -s -- --prefix /path --version 0.1.0` to customize or `sh -s -- --dry-run` to preview).
 
 **Homebrew:**
 
 ```sh
-curl -fSLO "https://github.com/trozzelle/cinder/releases/latest/download/cinder.rb"
-brew install --formula ./cinder.rb
+brew tap trozzelle/tap
+brew install trozzelle/tap/cinder
 ```
+
+Homebrew automatically installs `trozzelle/tap/macrdna` as a dependency.
 
 <details>
 <summary>Manual tarball install &amp; checksum verification</summary>
 
 ```sh
+# Install macrdna first (via Homebrew or https://github.com/trozzelle/macrdna/releases)
+brew install trozzelle/tap/macrdna
+
 VERSION="0.1.0"
 curl -fSLO "https://github.com/trozzelle/cinder/releases/download/v${VERSION}/cinder-${VERSION}-macos-arm64.tar.gz"
 curl -fSLO "https://github.com/trozzelle/cinder/releases/download/v${VERSION}/SHA256SUMS"
@@ -54,16 +59,16 @@ ln -sf ~/.local/cinder/bin/cinder ~/.local/bin/cinder
 <summary>Build from source (<code>./install.sh</code>)</summary>
 
 ```sh
-./install.sh                     # Core + Metal 4 + R9700 HIP 7 (auto-installs prerequisites)
-./install.sh --no-hip --no-deps  # Metal-only build (no eGPU, HIP toolchain, or TinyGPU.app)
-./install.sh --dry-run           # Preview prerequisites and planned steps
+./install.sh                  # Auto-installs macrdna if missing, builds CLI + Metal 4 + R9700 HSACO
+./install.sh --no-hip         # Skip compiling r9700_ops.hsaco (Metal-only build; still links libmacrdna_metal)
+./install.sh --dry-run        # Preview detected macrdna SDK and planned steps
 ```
 
-`./install.sh` verifies unmodified Apple-signed `TinyGPU.app` by pinned SHA-256 and `TeamIdentifier=9YG3G8543N`, stages a relocatable prefix in `~/.local/cinder`, and validates Mach-O load paths with `otool -L`.
+`./install.sh` resolves the installed `macrdna` SDK (`$MACRDNA_HOME`, `pkg-config`, Homebrew, or `~/.local/macrdna`), builds Cinder, stages a relocatable prefix in `~/.local/cinder`, and validates Mach-O load paths with `otool -L`.
 
 </details>
 
-> Official release binaries are Developer ID signed (Hardened Runtime) and Apple notarized. Metal-only inference works immediately. For Thunderbolt 5 AMD R9700 eGPU modes, install unmodified Apple-signed `TinyGPU.app` with `cinder runtime install tinygpu` and verify with `cinder doctor`.
+> Official release binaries are Developer ID signed (Hardened Runtime) and Apple notarized. Metal-only inference works immediately. For Thunderbolt 5 AMD R9700 eGPU modes, set up `macrdna` (including unmodified Apple-signed `TinyGPU.app` and `macrdnad`) via `macrdna setup` and verify with `cinder doctor`.
 
 ### Chat or serve
 
@@ -101,23 +106,23 @@ The server listens on localhost without authentication by default. For LAN acces
 ```text
   cinder serve / infer / chat / scope
         │                          │
-        ▼ Metal 4 MSL              ▼ HIP 7 (gfx1201 HSACO)
-  Apple Silicon GPU  ◀── zero-copy DART slab ring ──▶  cinderd (userspace amdgpu + amdkfd)
-                                                               │ Unix socket (SCM_RIGHTS)
-                                                       TinyGPU.app (stock Apple-signed .dext, SIP on)
-                                                               │ PCIe over Thunderbolt 5
-                                                       AMD Radeon AI PRO R9700 (32 GB GDDR6)
+        ▼ Metal 4 MSL              ▼ HIP 7 (gfx1201 HSACO via macrdna libamdhip64)
+  Apple Silicon GPU  ◀── zero-copy libmacrdna_metal ──▶  macrdnad (external macrdna daemon)
+                                                                │ Unix socket (SCM_RIGHTS)
+                                                        TinyGPU.app (stock Apple-signed .dext, SIP on)
+                                                                │ PCIe over Thunderbolt 5
+                                                        AMD Radeon AI PRO R9700 (32 GB GDDR6)
 ```
 
-In Metal-only mode (`--mode single-metal`), Cinder talks directly to Metal and does not need `cinderd` or `TinyGPU.app`. With an AMD R9700 attached over Thunderbolt 5, `cinderd` runs upstream Linux `amdgpu` and `amdkfd` in userspace and shares `16 KiB`-aligned `MAP_SHARED` DART slabs directly with Metal (`MTLBuffer`) without host staging copies.
+In Metal-only mode (`--mode single-metal`), Cinder talks directly to Metal and does not need `macrdnad` or an eGPU. With an AMD R9700 attached over Thunderbolt 5, [`macrdna`](https://github.com/trozzelle/macrdna) runs upstream Linux `amdgpu` and `amdkfd` in userspace (`macrdnad`) and shares `16 KiB`-aligned `MAP_SHARED` DART slabs directly with Metal (`MTLBuffer`) via `libmacrdna_metal.dylib` without host staging copies.
 
-> **Current eGPU compatibility:** Metal-only inference works on any Apple Silicon Mac. Today, eGPU and heterogeneous dual-GPU inference (both split execution across combined memory and disaggregated prefill/decode or speculative decoding) is supported only with an **AMD Radeon AI PRO R9700 (`gfx1201`)** paired with an Apple Silicon Mac. Broader AMD RDNA GPU support and, eventually, NVIDIA CUDA card support are planned.
+> **Current eGPU compatibility:** Metal-only inference works on any Apple Silicon Mac. Today, eGPU and heterogeneous dual-GPU inference (both split execution across combined memory and disaggregated prefill/decode or speculative decoding) is supported with an **AMD Radeon AI PRO R9700 (`gfx1201`)** paired with an Apple Silicon Mac via `macrdna`.
 
 ```sh
-cinder runtime install tinygpu  # Download & verify Apple-signed TinyGPU.app (SHA-256 + TeamIdentifier)
-cinder doctor                   # Verify SIP, TinyGPU.app, R9700 PCIe/TB5, cinderd, and install prefix
-cinder daemon                   # Run cinderd in foreground (or `cinder service install` for login startup)
-cinder status                   # Live temps, power cap, fan RPM, clocks, VRAM/GTT, and active clients
+macrdna setup    # Set up unmodified Apple-signed TinyGPU.app and macrdnad
+macrdna daemon   # Run macrdnad in foreground (or `macrdna service install` for login startup)
+macrdna status   # Live temps, power cap, fan RPM, clocks, VRAM/GTT, and active clients
+cinder doctor    # Verify host, install prefix, macrdna SDK, and macrdnad reachability
 ```
 
 Choose single-GPU or dual-GPU execution with `--mode`:
@@ -141,9 +146,9 @@ cinder serve owner/model-with-mtp --mode speculative --draft-mode mtp \
   --draft-gpu hip --target-gpu metal --draft-tokens 2
 ```
 
-Cinder also runs optional compatibility runtimes over `cinderd` — native macOS **HIP 7** (`cinder hipcc` + `libamdhip64.dylib`), **Mesa RADV Vulkan** (`llama.cpp` Vulkan), **HSA**, and **ROCm `loom-serve`** — managed via `cinder runtime` and `cinder exec` ([docs/CLI.md](docs/CLI.md)).
+Driver management, power/fan tuning, multi-device GPU scheduling (`macrdna gpu`), and optional compatibility runtimes (`hipcc`, Vulkan/RADV, HSA) are provided by [`macrdna`](https://github.com/trozzelle/macrdna).
 
-> **Hardware & OverDrive safety:** Never kill the `TinyGPU.app` DriverKit `.dext` process directly (`IOPCIFamily` panic risk); restarting `cinderd` is safe. `cinderd` enables SMU OverDrive fan/acoustic control by default (pass `--no-overdrive` to disable). Raising power caps with `cinder power set <W> --allow-over-default` or lowering fan curves increases heat and PSU draw — check your enclosure's PSU rating and monitor temps with `cinder status`. See [docs/HARDWARE.md](docs/HARDWARE.md).
+> **Hardware & OverDrive safety:** Never kill the `TinyGPU.app` DriverKit `.dext` process directly (`IOPCIFamily` panic risk); restarting `macrdnad` is safe. Manage R9700 power caps and fan curves through `macrdna power` and monitor temperatures with `macrdna status`. See [docs/HARDWARE.md](docs/HARDWARE.md).
 
 ## Models and formats
 
@@ -202,14 +207,12 @@ Supports live token telemetry (`X-Scope-Trace`), logit-lens and J-lens decoding,
 ## Documentation
 
 - [Server & HTTP API](docs/SERVER.md) — endpoints, auth/CORS, tool calling, JSON Schema subset, and `llama-swap` configuration.
-- [CLI, multi-GPU & runtimes](docs/CLI.md) — `cinder` commands, kernel tuning, `cinder gpu` scheduling, `cinder power`, `launchd` services, and optional runtimes (`hip`, `radv`, `hsa`, `loom-serve`).
-- [Hardware & transport](docs/HARDWARE.md) — Thunderbolt 5 limits, R9700 profile, OverDrive safety, dock notes, and `TinyGPU.app` transport.
+- [CLI & operations](docs/CLI.md) — `cinder` commands (`pull`, `models`, `chat`, `infer`, `serve`, `scope`, `doctor`, `service`, `logs`), kernel tuning, and `launchd` services.
+- [Hardware & transport](docs/HARDWARE.md) — Thunderbolt 5 limits, R9700 profile, dock notes, and `macrdna` transport boundary.
 - [Cinder Scope](docs/SCOPE.md) — `/scope/api/*` reference, CLI, offline fitting/calibration jobs, and security invariants.
-- [Architecture](docs/DESIGN.md) · [AMDF / HIP 7](docs/DESIGN_AMDF.md) · [ADRs](docs/adr/) — internal design of `cinderd`, Cinder Wire v2, Metal ↔ R9700 fabric, dual-GPU engine, and weight-format encapsulation.
+- [Architecture](docs/DESIGN.md) · [ADRs](docs/adr/) — internal design of the dual-GPU inference engine, `macrdna` integration, and weight-format encapsulation.
 - [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [AGENTS.md](AGENTS.md) · [CONTEXT.md](CONTEXT.md) — building from source, tests, coding-agent conventions, and disclosure policy.
 
 ## License
 
-Cinder's original source code is [MIT-licensed](LICENSE). Prebuilt distributions and built components incorporate upstream open-source and redistributable components (`GPL-2.0-only`, `Apache-2.0 WITH LLVM-exception`, `NCSA`, `MIT`, and `LICENSE.amdgpu`); see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and [`LICENSES/`](LICENSES/). Model weights keep their own licenses.
-
-Built on [mac_linuxgpu](https://github.com/lemonade-sdk/mac_linuxgpu), stock Apple-signed [TinyGPU.app](https://github.com/tinygrad/tinygpu_releases), [ROCm/hrx-system](https://github.com/ROCm/hrx-system), ROCm Device Libs, upstream Linux `amdgpu`/`amdkfd`, Mesa RADV, and `llama.cpp`.
+Cinder's original source code is [MIT-licensed](LICENSE). Prebuilt distributions also include `r9700_ops.hsaco` compiled against ROCm Device Libs (`NCSA`); see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and [`LICENSES/`](LICENSES/). External GPU driver, runtime, and firmware components are provided separately by [`macrdna`](https://github.com/trozzelle/macrdna). Model weights keep their own licenses.
