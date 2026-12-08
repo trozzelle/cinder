@@ -95,6 +95,7 @@ ENGINE_STORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/quant_fp4.o \
 	$(ENGINE_OBJ_DIR)/quant_fitq.o \
 	$(ENGINE_OBJ_DIR)/hf_config.o \
+	$(ENGINE_OBJ_DIR)/fitq_store.o \
 	$(ENGINE_OBJ_DIR)/safetensors_hf.o \
 	$(ENGINE_OBJ_DIR)/mlx_safetensors.o \
 	$(ENGINE_OBJ_DIR)/fp8_safetensors.o \
@@ -204,6 +205,7 @@ ASAN_ENGINE_STORE_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_quant_fp4.o \
 	$(ASAN_OBJ_DIR)/engine_quant_fitq.o \
 	$(ASAN_OBJ_DIR)/engine_hf_config.o \
+	$(ASAN_OBJ_DIR)/engine_fitq_store.o \
 	$(ASAN_OBJ_DIR)/engine_safetensors_hf.o \
 	$(ASAN_OBJ_DIR)/engine_mlx_safetensors.o \
 	$(ASAN_OBJ_DIR)/engine_fp8_safetensors.o \
@@ -750,6 +752,10 @@ $(ENGINE_OBJ_DIR)/hf_config.o: engine/hf_config.cpp engine/hf_config.h engine/js
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
+$(ENGINE_OBJ_DIR)/fitq_store.o: engine/fitq_store.cpp engine/fitq_store.h engine/hf_config.h engine/model_store.h engine/model_config.h engine/quant_fitq.h engine/quant_format.h engine/ggml_dequant.h engine/json.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
 $(ENGINE_OBJ_DIR)/safetensors_hf.o: engine/safetensors_hf.cpp engine/safetensors_hf.h engine/hf_config.h engine/json.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
@@ -774,7 +780,7 @@ $(ENGINE_OBJ_DIR)/compressed_tensors_safetensors.o: engine/compressed_tensors_sa
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/model_store.o: engine/model_store.cpp engine/model_store.h engine/gguf.h engine/mlx_safetensors.h engine/fp8_safetensors.h engine/fp4_safetensors.h engine/exl3_safetensors.h engine/compressed_tensors_safetensors.h engine/safetensors_hf.h engine/quant_format.h engine/json.h
+$(ENGINE_OBJ_DIR)/model_store.o: engine/model_store.cpp engine/model_store.h engine/gguf.h engine/fitq_store.h engine/hf_config.h engine/mlx_safetensors.h engine/fp8_safetensors.h engine/fp4_safetensors.h engine/exl3_safetensors.h engine/compressed_tensors_safetensors.h engine/safetensors_hf.h engine/quant_format.h engine/json.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 $(ENGINE_OBJ_DIR)/tokenizer.o: engine/tokenizer.cpp engine/tokenizer.h engine/gguf.h engine/json.h engine/model_config.h

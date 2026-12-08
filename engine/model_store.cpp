@@ -8,14 +8,16 @@
 #include "model_store.h"
 #include "compressed_tensors_safetensors.h"
 #include "exl3_safetensors.h"
+#include "fitq_store.h"
 #include "fp4_safetensors.h"
 #include "fp8_safetensors.h"
 #include "gguf.h"
+#include "hf_config.h"
 #include "json.h"
 #include "mlx_safetensors.h"
 #include "quant_format.h"
 #include "safetensors_hf.h"
-
+#include <dirent.h>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -37,7 +39,7 @@ bool ends_with(const std::string &s, const std::string &suf)
 	       s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
 }
 
-bool file_has_gguf_magic(const std::string &path)
+bool file_has_magic4(const std::string &path, const char magic4[4])
 {
 	int fd = ::open(path.c_str(), O_RDONLY);
 	if (fd < 0)
@@ -45,7 +47,27 @@ bool file_has_gguf_magic(const std::string &path)
 	char magic[4] = {};
 	ssize_t n = ::read(fd, magic, sizeof(magic));
 	::close(fd);
-	return n == 4 && std::memcmp(magic, "GGUF", 4) == 0;
+	return n == 4 && std::memcmp(magic, magic4, 4) == 0;
+}
+
+int count_dir_fitq_files(const std::string &dir_path)
+{
+	DIR *d = opendir(dir_path.c_str());
+	if (!d)
+		return 0;
+	int count = 0;
+	struct dirent *ent = nullptr;
+	while ((ent = readdir(d)) != nullptr) {
+		std::string name(ent->d_name);
+		if (!ends_with(name, ".fitq"))
+			continue;
+		std::string full = hf_join_path(dir_path, name);
+		struct stat est{};
+		if (stat(full.c_str(), &est) == 0 && S_ISREG(est.st_mode))
+			count++;
+	}
+	closedir(d);
+	return count;
 }
 
 std::string extract_quant_algo_from_obj(const JsonValue *qcfg)
@@ -167,7 +189,7 @@ int open_model_store(const std::string &path,
 		return -errno;
 	}
 
-	if (S_ISREG(st.st_mode) && file_has_gguf_magic(path)) {
+	if (S_ISREG(st.st_mode) && file_has_magic4(path, "GGUF")) {
 		auto gguf = std::make_unique<GgufFile>();
 		int rc = gguf->open(path, err);
 		if (rc != 0)
@@ -176,6 +198,31 @@ int open_model_store(const std::string &path,
 		return 0;
 	}
 
+	if (S_ISREG(st.st_mode) && (file_has_magic4(path, "FITQ") || ends_with(path, ".fitq"))) {
+		auto fitq = std::make_unique<FitqStore>();
+		int rc = fitq->open(path, err);
+		if (rc != 0)
+			return rc;
+		out = std::move(fitq);
+		return 0;
+	}
+
+	if (S_ISDIR(st.st_mode)) {
+		const int n_fitq = count_dir_fitq_files(path);
+		if (n_fitq > 1) {
+			set_err(err, "ambiguous model folder with " + std::to_string(n_fitq) +
+				     " .fitq files: " + path);
+			return -EINVAL;
+		}
+		if (n_fitq == 1) {
+			auto fitq = std::make_unique<FitqStore>();
+			int rc = fitq->open(path, err);
+			if (rc != 0)
+				return rc;
+			out = std::move(fitq);
+			return 0;
+		}
+	}
 	const bool is_safetensors = S_ISDIR(st.st_mode) ||
 				    (S_ISREG(st.st_mode) && ends_with(path, ".safetensors"));
 	if (is_safetensors) {

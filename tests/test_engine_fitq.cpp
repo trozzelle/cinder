@@ -7,15 +7,24 @@
  *      all-zero invariant across all 7 codes, and tail pad-bit rejections.
  *   2. Exact fp64 original-basis Hadamard rotation conformance (FORMAT.md §7.4)
  *      across rot_in in {1, 16, 128, 512, 4096} and rot_out in {1, 16, 128},
- *      plus row dequant, dot product, row slicing, and uniform/mixed expert slicing.
- *   3. Negative bundle validation & slicing rejections.
+ *      plus row dequant, dot product, and row slicing.
+ *   3. FitqStore & open_model_store() container conformance: folder + direct
+ *      file open, standalone meta.model.config open, zero-copy materialize_bundle,
+ *      materialize_tensor -ENOTSUP fast-fail, total_nbytes, and comprehensive
+ *      FORMAT.md §11.1 fault-injection refusals.
+ *   4. End-to-end CpuRefBackend forward-pass parity on synthetic 1-layer dense
+ *      Qwen3 (int8row + packedrow embeddings, t2..t6 projections, plain8 head)
+ *      and 1-layer Qwen35Moe with heterogeneous mixed-code routed experts
+ *      (t2p5, t3p5, t4, plain8) vs F32 reference.
  */
 #include "backend.h"
 #include "ggml_dequant.h"
+#include "json.h"
 #include "model_store.h"
 #include "quant_fitq.h"
 #include "quant_format.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -24,10 +33,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
 #include <random>
+#include <sstream>
 #include <string>
+#include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
+namespace fs = std::filesystem;
 using namespace cinder;
 
 namespace {
@@ -43,6 +60,23 @@ int g_fails = 0;
 	}                                                                 \
 } while (0)
 
+struct TempDir {
+	fs::path path;
+	explicit TempDir(const std::string &tag)
+	{
+		path = fs::temp_directory_path() /
+		       ("cinder_fitq_test_" + tag + "_" + std::to_string(getpid()));
+		std::error_code ec;
+		fs::remove_all(path, ec);
+		fs::create_directories(path);
+	}
+	~TempDir()
+	{
+		std::error_code ec;
+		fs::remove_all(path, ec);
+	}
+};
+
 uint32_t f32_bits(float f)
 {
 	uint32_t u = 0u;
@@ -50,20 +84,7 @@ uint32_t f32_bits(float f)
 	return u;
 }
 
-std::vector<uint32_t> xorshift32_words(size_t count)
-{
-	std::vector<uint32_t> out(count);
-	uint32_t x = 0x12345678u;
-	for (size_t i = 0u; i < count; i++) {
-		x ^= x << 13;
-		x ^= x >> 17;
-		x ^= x << 5;
-		out[i] = x;
-	}
-	return out;
-}
-
-uint16_t f32_to_f16_bits_simple(float f)
+uint16_t f32_to_f16_bits(float f)
 {
 	const uint32_t b = f32_bits(f);
 	const uint32_t sign = (b >> 16) & 0x8000u;
@@ -80,6 +101,530 @@ uint16_t f32_to_f16_bits_simple(float f)
 	return static_cast<uint16_t>(sign | h);
 }
 
+std::vector<uint32_t> xorshift32_words(size_t count)
+{
+	std::vector<uint32_t> out(count);
+	uint32_t x = 0x12345678u;
+	for (size_t i = 0u; i < count; i++) {
+		x ^= x << 13;
+		x ^= x >> 17;
+		x ^= x << 5;
+		out[i] = x;
+	}
+	return out;
+}
+
+std::string sha256_hex(const uint8_t *data, size_t len)
+{
+	unsigned char d[CC_SHA256_DIGEST_LENGTH];
+	CC_SHA256(data, static_cast<CC_LONG>(len), d);
+	static constexpr char kHex[] = "0123456789abcdef";
+	std::string out(64u, '0');
+	for (size_t i = 0u; i < CC_SHA256_DIGEST_LENGTH; i++) {
+		out[2u * i]     = kHex[d[i] >> 4];
+		out[2u * i + 1] = kHex[d[i] & 0xFu];
+	}
+	return out;
+}
+
+void write_bytes(const fs::path &p, const void *data, size_t n)
+{
+	std::ofstream f(p, std::ios::binary | std::ios::trunc);
+	f.write(reinterpret_cast<const char *>(data), static_cast<std::streamsize>(n));
+}
+
+void write_text(const fs::path &p, const std::string &s)
+{
+	write_bytes(p, s.data(), s.size());
+}
+
+uint32_t argmax_f32(const std::vector<float> &v)
+{
+	uint32_t best = 0u;
+	for (uint32_t i = 1u; i < v.size(); i++) {
+		if (v[i] > v[best])
+			best = i;
+	}
+	return best;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Canonical FITQ v1.0 test file builder                                      */
+/* -------------------------------------------------------------------------- */
+
+struct FitqRecSpec {
+	std::string kind;
+	std::string role;
+	std::vector<uint64_t> shape;
+	std::map<std::string, std::vector<uint8_t>> parts;
+	/* Optional extra fields serialized into the record JSON object */
+	std::map<std::string, JsonValue> extra;
+};
+
+struct FitqBuilder {
+	std::map<std::string, FitqRecSpec> records;
+	std::string layers_pfx = "model.layers.";
+	std::string experts_pfx = "mlp.experts";
+	std::string embed_name = "model.embed_tokens.weight";
+	std::string head_name  = "lm_head.weight";
+	std::string config_json_str; /* optional; embedded in meta.model.config */
+	std::map<std::string, std::string> sidecar_files; /* filename -> content */
+	bool include_source_files = true;
+
+	static std::string canonical_json(const JsonValue &v)
+	{
+		switch (v.type()) {
+		case JsonValue::Type::Null:   return "null";
+		case JsonValue::Type::Bool:   return v.as_bool() ? "true" : "false";
+		case JsonValue::Type::Int:    return std::to_string(v.as_int());
+		case JsonValue::Type::Number: {
+			char buf[64];
+			const double d = v.as_double();
+			std::snprintf(buf, sizeof(buf), "%.17g", d);
+			std::string s(buf);
+			if (s.find('.') == std::string::npos && s.find('e') == std::string::npos &&
+			    s.find('E') == std::string::npos)
+				s += ".0";
+			return s;
+		}
+		case JsonValue::Type::String: {
+			std::string s;
+			json_append_escaped(s, v.as_string());
+			return s;
+		}
+		case JsonValue::Type::Array: {
+			std::string s = "[";
+			const auto &a = v.as_array();
+			for (size_t i = 0u; i < a.size(); i++) {
+				if (i > 0u) s.push_back(',');
+				s += canonical_json(a[i]);
+			}
+			s.push_back(']');
+			return s;
+		}
+		case JsonValue::Type::Object: {
+			std::string s = "{";
+			bool first = true;
+			for (const auto &kv : v.as_object()) {
+				if (!first) s.push_back(',');
+				first = false;
+				json_append_escaped(s, kv.first);
+				s.push_back(':');
+				s += canonical_json(kv.second);
+			}
+			s.push_back('}');
+			return s;
+		}
+		}
+		return "null";
+	}
+
+	void add_signs(const std::string &name, uint32_t n, uint32_t block, std::mt19937 &rng)
+	{
+		const size_t nw = (n + 31u) / 32u;
+		std::vector<uint8_t> bits(nw * 4u, 0u);
+		for (size_t i = 0u; i < nw; i++) {
+			uint32_t w = rng();
+			if (i + 1u == nw && (n & 31u) != 0u)
+				w &= (1u << (n & 31u)) - 1u;
+			std::memcpy(bits.data() + i * 4u, &w, 4u);
+		}
+		FitqRecSpec r{};
+		r.kind  = "signs";
+		r.role  = "signs";
+		r.shape = {n};
+		r.parts["bits"] = std::move(bits);
+		r.extra["n"]     = JsonValue(static_cast<int64_t>(n));
+		r.extra["block"] = JsonValue(static_cast<int64_t>(block));
+		records[name] = std::move(r);
+	}
+
+	void add_exact_f32(const std::string &name, const std::string &role,
+			   const std::vector<uint64_t> &shape, const std::vector<float> &vals)
+	{
+		std::vector<uint8_t> bytes(vals.size() * 4u);
+		std::memcpy(bytes.data(), vals.data(), bytes.size());
+		FitqRecSpec r{};
+		r.kind  = "exact";
+		r.role  = role;
+		r.shape = shape;
+		r.parts["data"] = std::move(bytes);
+		r.extra["dtype"] = JsonValue("F32");
+		records[name] = std::move(r);
+	}
+
+	void add_int8row(const std::string &name, const std::string &role,
+			 uint32_t R, uint32_t d, std::mt19937 &rng, float scale_base = 0.01f)
+	{
+		std::vector<uint8_t> u8(static_cast<size_t>(R) * d);
+		std::vector<uint8_t> sc(static_cast<size_t>(R) * 2u);
+		for (uint8_t &b : u8) b = static_cast<uint8_t>(rng() & 0xFFu);
+		for (uint32_t r = 0u; r < R; r++) {
+			uint16_t h = f32_to_f16_bits(scale_base * (0.8f + 0.03f * (r % 9u)));
+			std::memcpy(sc.data() + r * 2u, &h, 2u);
+		}
+		FitqRecSpec r{};
+		r.kind  = "int8row";
+		r.role  = role;
+		r.shape = {R, d};
+		r.parts["scale"] = std::move(sc);
+		r.parts["u8"]    = std::move(u8);
+		records[name] = std::move(r);
+	}
+
+	void add_packedrow(const std::string &name, const std::string &role,
+			   const char *code_name, uint32_t R, uint32_t d,
+			   std::mt19937 &rng, float scale_base = 0.05f)
+	{
+		const FitqCodeSpec *sp = fitq_code_spec_by_name(code_name);
+		const uint32_t S = fitq_packedrow_row_words(*sp, d);
+		std::vector<uint8_t> st(static_cast<size_t>(R) * S * 4u, 0u);
+		std::vector<uint8_t> sc(static_cast<size_t>(R) * 2u);
+		const uint32_t rem = d & 255u;
+		const uint32_t full_w = (d / 256u) * sp->W;
+		for (uint32_t r = 0u; r < R; r++) {
+			uint16_t h = f32_to_f16_bits(scale_base * (0.8f + 0.02f * (r % 11u)));
+			std::memcpy(sc.data() + r * 2u, &h, 2u);
+			for (uint32_t w = 0u; w < S; w++) {
+				uint32_t v = rng();
+				std::memcpy(st.data() + (static_cast<size_t>(r) * S + w) * 4u, &v, 4u);
+			}
+			/* Clear mandatory tail pad bits */
+			if (rem > 0u) {
+				const uint32_t n_steps = rem / 4u;
+				if (sp->f_bits != 0u) {
+					const uint32_t B_c = n_steps * sp->kS_c;
+					const uint32_t W_c = (B_c + 31u) / 32u;
+					const uint32_t cpad = 32u * W_c - B_c;
+					if (cpad > 0u) {
+						size_t off = (static_cast<size_t>(r) * S + full_w + W_c - 1u) * 4u;
+						uint32_t v = read_u32_le(st.data() + off) & ~((1u << cpad) - 1u);
+						std::memcpy(st.data() + off, &v, 4u);
+					}
+				} else {
+					const uint32_t B = n_steps * sp->kS;
+					const uint32_t nw = (B + 31u) / 32u;
+					const uint32_t pad = 32u * nw - B;
+					if (pad > 0u) {
+						size_t off = (static_cast<size_t>(r) * S + full_w + nw - 1u) * 4u;
+						uint32_t v = read_u32_le(st.data() + off) & ~((1u << pad) - 1u);
+						std::memcpy(st.data() + off, &v, 4u);
+					}
+				}
+			}
+		}
+		const float unit_f = 0.05f;
+		FitqRecSpec r{};
+		r.kind  = "packedrow";
+		r.role  = role;
+		r.shape = {R, d};
+		r.parts["scale"]   = std::move(sc);
+		r.parts["streams"] = std::move(st);
+		r.extra["code"]   = JsonValue(code_name);
+		r.extra["effort"] = JsonValue("1x");
+		r.extra["unit"]   = JsonValue(static_cast<double>(unit_f));
+		r.extra["centre"] = JsonValue(static_cast<double>(sp->centre256) / 256.0);
+		r.extra["L"]      = JsonValue(static_cast<int64_t>(sp->L));
+		r.extra["kS"]     = JsonValue(static_cast<int64_t>(sp->kS));
+		r.extra["V"]      = JsonValue(static_cast<int64_t>(4));
+		records[name] = std::move(r);
+	}
+
+	void add_plain8(const std::string &name, const std::string &role,
+			uint32_t N, uint32_t K, uint32_t rot_in, uint32_t rot_out,
+			const std::string &sign_in_name, std::mt19937 &rng, float scale_base = 0.005f)
+	{
+		std::vector<uint8_t> u8(static_cast<size_t>(N) * K);
+		std::vector<uint8_t> sr(static_cast<size_t>(N) * 2u);
+		for (uint8_t &b : u8) b = static_cast<uint8_t>(rng() & 0xFFu);
+		for (uint32_t r = 0u; r < N; r++) {
+			uint16_t h = f32_to_f16_bits(scale_base * (0.8f + 0.02f * (r % 9u)));
+			std::memcpy(sr.data() + r * 2u, &h, 2u);
+		}
+		FitqRecSpec r{};
+		r.kind  = "plain8";
+		r.role  = role;
+		r.shape = {N, K};
+		r.parts["s_row"] = std::move(sr);
+		r.parts["u8"]    = std::move(u8);
+		if (rot_out > 1u) {
+			const size_t nw = (N + 31u) / 32u;
+			std::vector<uint8_t> os(nw * 4u, 0u);
+			for (size_t i = 0u; i < nw; i++) {
+				uint32_t w = rng();
+				if (i + 1u == nw && (N & 31u) != 0u) w &= (1u << (N & 31u)) - 1u;
+				std::memcpy(os.data() + i * 4u, &w, 4u);
+			}
+			r.parts["out_signs"] = std::move(os);
+		}
+		r.extra["rot_in"]  = JsonValue(static_cast<int64_t>(rot_in));
+		r.extra["rot_out"] = JsonValue(static_cast<int64_t>(rot_out));
+		r.extra["sign_in"] = (rot_in > 1u) ? JsonValue(sign_in_name) : JsonValue(nullptr);
+		records[name] = std::move(r);
+	}
+
+	void add_packed(const std::string &name, const std::string &role,
+			const char *code_name, uint32_t N, uint32_t K,
+			uint32_t rot_in, uint32_t rot_out,
+			const std::string &sign_in_name, std::mt19937 &rng, float scale_base = 0.05f)
+	{
+		const FitqCodeSpec *sp = fitq_code_spec_by_name(code_name);
+		const size_t n_tiles = (N / 16u) * (K / 16u);
+		std::vector<uint8_t> st(n_tiles * sp->W * 4u);
+		for (size_t i = 0u; i < st.size(); i += 4u) {
+			uint32_t w = rng();
+			std::memcpy(st.data() + i, &w, 4u);
+		}
+		std::vector<uint8_t> sr(static_cast<size_t>(N) * 2u);
+		for (uint32_t r = 0u; r < N; r++) {
+			uint16_t h = f32_to_f16_bits(scale_base * (0.8f + 0.02f * (r % 13u)));
+			std::memcpy(sr.data() + r * 2u, &h, 2u);
+		}
+		const float unit_f = 0.0625f; /* exact fp32 */
+		FitqRecSpec r{};
+		r.kind  = "packed";
+		r.role  = role;
+		r.shape = {N, K};
+		r.parts["s_row"]   = std::move(sr);
+		r.parts["streams"] = std::move(st);
+		if (rot_out > 1u) {
+			const size_t nw = (N + 31u) / 32u;
+			std::vector<uint8_t> os(nw * 4u, 0u);
+			for (size_t i = 0u; i < nw; i++) {
+				uint32_t w = rng();
+				if (i + 1u == nw && (N & 31u) != 0u) w &= (1u << (N & 31u)) - 1u;
+				std::memcpy(os.data() + i * 4u, &w, 4u);
+			}
+			r.parts["out_signs"] = std::move(os);
+		}
+		r.extra["code"]    = JsonValue(code_name);
+		r.extra["effort"]  = JsonValue("1x");
+		r.extra["unit"]    = JsonValue(static_cast<double>(unit_f));
+		r.extra["centre"]  = JsonValue(static_cast<double>(sp->centre256) / 256.0);
+		r.extra["L"]       = JsonValue(static_cast<int64_t>(sp->L));
+		r.extra["kS"]      = JsonValue(static_cast<int64_t>(sp->kS));
+		r.extra["V"]       = JsonValue(static_cast<int64_t>(4));
+		r.extra["rot_in"]  = JsonValue(static_cast<int64_t>(rot_in));
+		r.extra["rot_out"] = JsonValue(static_cast<int64_t>(rot_out));
+		r.extra["sign_in"] = (rot_in > 1u) ? JsonValue(sign_in_name) : JsonValue(nullptr);
+		records[name] = std::move(r);
+	}
+
+	std::vector<uint8_t> build_bytes(const fs::path *write_sidecars_dir = nullptr,
+					 const std::function<void(JsonValue &meta)> &meta_hook = {}) const
+	{
+		std::vector<uint8_t> payload;
+		JsonValue tensors = JsonValue::make_object();
+		JsonValue tsha    = JsonValue::make_object();
+
+		for (const auto &rkv : records) {
+			const FitqRecSpec &rec = rkv.second;
+			JsonValue rj = JsonValue::make_object();
+			rj["kind"] = JsonValue(rec.kind);
+			rj["role"] = JsonValue(rec.role);
+			JsonValue sh = JsonValue::make_array();
+			for (uint64_t d : rec.shape)
+				sh.push_back(JsonValue(static_cast<int64_t>(d)));
+			rj["shape"] = std::move(sh);
+			for (const auto &ek : rec.extra)
+				rj[ek.first] = ek.second;
+
+			JsonValue pj = JsonValue::make_object();
+			std::vector<uint8_t> concat;
+			for (const auto &pkv : rec.parts) {
+				if (!payload.empty()) {
+					const size_t aligned = (payload.size() + 63u) & ~size_t{63u};
+					payload.resize(aligned, 0u);
+				}
+				const uint64_t off = payload.size();
+				const uint64_t len = pkv.second.size();
+				payload.insert(payload.end(), pkv.second.begin(), pkv.second.end());
+				concat.insert(concat.end(), pkv.second.begin(), pkv.second.end());
+				JsonValue range = JsonValue::make_array();
+				range.push_back(JsonValue(static_cast<int64_t>(off)));
+				range.push_back(JsonValue(static_cast<int64_t>(len)));
+				pj[pkv.first] = std::move(range);
+			}
+			rj["parts"] = std::move(pj);
+			tensors[rkv.first] = std::move(rj);
+			tsha[rkv.first]    = JsonValue(sha256_hex(concat.data(), concat.size()));
+		}
+
+		JsonValue names = JsonValue::make_object();
+		names["embedding"] = JsonValue(embed_name);
+		names["experts"]   = JsonValue(experts_pfx);
+		names["head"]      = JsonValue(head_name);
+		names["layers"]    = JsonValue(layers_pfx);
+
+		JsonValue meta = JsonValue::make_object();
+		meta["names"]          = std::move(names);
+		meta["partial"]        = JsonValue(nullptr);
+		meta["snapshot"]       = JsonValue("1.0");
+		meta["tensor_sha256"]  = tsha;
+
+		if (!config_json_str.empty()) {
+			JsonValue parsed_cfg;
+			if (json_parse(config_json_str, parsed_cfg) == 0) {
+				JsonValue m = JsonValue::make_object();
+				m["config"] = std::move(parsed_cfg);
+				meta["model"] = std::move(m);
+			}
+		}
+
+		if (include_source_files && !sidecar_files.empty()) {
+			JsonValue sf = JsonValue::make_object();
+			for (const auto &kv : sidecar_files) {
+				if (write_sidecars_dir)
+					write_text(*write_sidecars_dir / kv.first, kv.second);
+				JsonValue e = JsonValue::make_object();
+				e["bytes"]  = JsonValue(static_cast<int64_t>(kv.second.size()));
+				e["sha256"] = JsonValue(sha256_hex(
+					reinterpret_cast<const uint8_t *>(kv.second.data()), kv.second.size()));
+				sf[kv.first] = std::move(e);
+			}
+			meta["source_files"] = std::move(sf);
+		} else if (write_sidecars_dir) {
+			for (const auto &kv : sidecar_files)
+				write_text(*write_sidecars_dir / kv.first, kv.second);
+		}
+
+		const std::string T = canonical_json(tsha);
+		const std::string R = canonical_json(tensors);
+		const std::string w_in = "{\"tensor_sha256\":" + T + ",\"tensors\":" + R + "}";
+		meta["weights_sha256"] = JsonValue(sha256_hex(
+			reinterpret_cast<const uint8_t *>(w_in.data()), w_in.size()));
+		meta["signature"] = JsonValue(std::string(64u, '0'));
+
+		if (meta_hook)
+			meta_hook(meta);
+
+		JsonValue root = JsonValue::make_object();
+		root["format"]  = JsonValue("FITQ");
+		root["meta"]    = std::move(meta);
+		root["tensors"] = std::move(tensors);
+		root["version"] = JsonValue(static_cast<int64_t>(1));
+
+		std::string hdr = canonical_json(root);
+		const std::string needle = "\"signature\":\"";
+		const size_t pos = hdr.find(needle);
+		if (pos != std::string::npos) {
+			std::string masked = hdr;
+			masked.replace(pos + needle.size(), 64u, 64u, '0');
+			const std::string sig = sha256_hex(
+				reinterpret_cast<const uint8_t *>(masked.data()), masked.size());
+			if (hdr.substr(pos + needle.size(), 64u) == std::string(64u, '0'))
+				hdr.replace(pos + needle.size(), 64u, sig);
+		}
+
+		const size_t total_hdr = ((16u + hdr.size() + 63u) & ~size_t{63u}) - 16u;
+		hdr.append(total_hdr - hdr.size(), ' ');
+
+		std::vector<uint8_t> file;
+		file.reserve(16u + hdr.size() + payload.size());
+		file.insert(file.end(), {'F', 'I', 'T', 'Q'});
+		const uint32_t ver = 1u;
+		const uint64_t H   = hdr.size();
+		const uint8_t *vp  = reinterpret_cast<const uint8_t *>(&ver);
+		const uint8_t *hp  = reinterpret_cast<const uint8_t *>(&H);
+		file.insert(file.end(), vp, vp + 4u);
+		file.insert(file.end(), hp, hp + 8u);
+		file.insert(file.end(), hdr.begin(), hdr.end());
+		file.insert(file.end(), payload.begin(), payload.end());
+		return file;
+	}
+};
+
+/* In-memory F32 ModelStore mirror built by dequantizing every tensor of a FitqStore */
+class F32MirrorStore final : public ModelStore {
+public:
+	int build_from(const ModelStore &src, const ModelConfig &cfg)
+	{
+		cfg_ = cfg;
+		int fail_rc = 0;
+		src.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+			if (fail_rc != 0)
+				return;
+			std::vector<std::vector<uint8_t>> psc;
+			WeightBundle wb{};
+			if (src.materialize_bundle(tv, psc, wb) != 0) {
+				fail_rc = -EINVAL;
+				return;
+			}
+			TensorView mat = tv;
+			mat.bundle = wb;
+			if (wb.n_planes > 0u) {
+				mat.data   = wb.planes[0].data;
+				mat.nbytes = wb.planes[0].nbytes;
+			}
+
+			std::vector<float> f32;
+			if (tv.ndims == 3u && tv.format == WeightFormat::Fitq) {
+				const uint64_t K = tv.dims[0], R = tv.dims[1], E = tv.dims[2];
+				f32.resize(static_cast<size_t>(K * R * E));
+				for (uint32_t e = 0u; e < E; e++) {
+					TensorView slice{};
+					if (slice_weight_expert_2d(mat, e, 0u, R, slice) != 0) {
+						fail_rc = -EINVAL;
+						return;
+					}
+					std::vector<float> ef;
+					if (load_weight_f32(&slice, ef) != 0) {
+						fail_rc = -EINVAL;
+						return;
+					}
+					std::memcpy(f32.data() + static_cast<size_t>(e) * K * R,
+						    ef.data(), ef.size() * sizeof(float));
+				}
+			} else {
+				if (load_weight_f32(&mat, f32) != 0) {
+					fail_rc = -EINVAL;
+					return;
+				}
+			}
+
+			auto buf = std::make_unique<std::vector<uint8_t>>(f32.size() * sizeof(float));
+			std::memcpy(buf->data(), f32.data(), buf->size());
+			TensorView out_tv = tv;
+			out_tv.format = WeightFormat::GgmlBlock;
+			out_tv.type   = GgmlType::F32;
+			out_tv.data   = buf->data();
+			out_tv.nbytes = buf->size();
+			out_tv.bundle = WeightBundle{};
+			storage_.push_back(std::move(buf));
+			views_.emplace(name, std::move(out_tv));
+		});
+		return fail_rc;
+	}
+
+	bool   is_open() const override { return true; }
+	size_t file_size() const override { return 0u; }
+	size_t shard_count() const override { return 1u; }
+	const TensorView *find_tensor(const std::string &name) const override
+	{
+		auto it = views_.find(name);
+		return (it == views_.end()) ? nullptr : &it->second;
+	}
+	void for_each_tensor(const std::function<void(const std::string &, const TensorView &)> &fn) const override
+	{
+		for (const auto &kv : views_)
+			fn(kv.first, kv.second);
+	}
+	int parse_model_config(ModelConfig &out, std::string *) const override { out = cfg_; return 0; }
+	int load_tokenizer(Tokenizer &, std::string *) const override { return -ENOTSUP; }
+	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &,
+			       const uint8_t **out_ptr, size_t *out_nbytes, std::string *) const override
+	{
+		*out_ptr    = tv.data;
+		*out_nbytes = tv.nbytes;
+		return 0;
+	}
+
+private:
+	ModelConfig                                   cfg_;
+	std::vector<std::unique_ptr<std::vector<uint8_t>>> storage_;
+	std::unordered_map<std::string, TensorView>   views_;
+};
+
 /* -------------------------------------------------------------------------- */
 /* Test 1: All 19 normative vectors from FORMAT.md §6.8 + invariants          */
 /* -------------------------------------------------------------------------- */
@@ -87,9 +632,9 @@ uint16_t f32_to_f16_bits_simple(float f)
 struct NormVector {
 	const char *code_name;
 	uint32_t    nvals;
-	uint32_t    unit_bits; /* 0 for short ring checks without w[0:8] */
+	uint32_t    unit_bits;
 	uint16_t    srow_f16;
-	std::vector<uint32_t> custom_words; /* empty => use xorshift32 prefix */
+	std::vector<uint32_t> custom_words;
 	uint32_t    expected_sum;
 	uint32_t    expected_check;
 	std::array<uint8_t, 8>  q_head;
@@ -182,7 +727,7 @@ void test_fitq_normative_19_vectors()
 		const uint32_t nw = fitq_packedrow_row_words(*spec, v.nvals);
 		std::vector<uint32_t> words = v.custom_words.empty() ? xorshift32_words(nw) : v.custom_words;
 		CHECK(words.size() == nw, "word count mismatch for vector");
-		CHECK(fitq_check_pad_bits(*spec, words.data(), v.nvals) == 0, "pad bits check failed on valid vector");
+		CHECK(fitq_check_pad_bits(*spec, words.data(), v.nvals) == 0, "pad bits check failed");
 
 		std::vector<uint8_t> q(v.nvals, 0u);
 		fitq_decode_ring(*spec, words.data(), v.nvals, q.data());
@@ -192,10 +737,10 @@ void test_fitq_normative_19_vectors()
 			sum += q[i];
 			check += (i + 1u) * static_cast<uint32_t>(q[i]);
 		}
-		CHECK(sum == v.expected_sum, "sum mismatch on normative vector");
-		CHECK(check == v.expected_check, "check mismatch on normative vector");
+		CHECK(sum == v.expected_sum, "sum mismatch");
+		CHECK(check == v.expected_check, "check mismatch");
 		for (uint32_t i = 0u; i < 8u; i++)
-			CHECK(q[i] == v.q_head[i], "q[0:8] mismatch on normative vector");
+			CHECK(q[i] == v.q_head[i], "q[0:8] mismatch");
 
 		if (v.check_w) {
 			const float centre = static_cast<float>(spec->centre256) * (1.0f / 256.0f);
@@ -203,16 +748,14 @@ void test_fitq_normative_19_vectors()
 			const float srow   = f16_to_f32(v.srow_f16);
 			for (uint32_t i = 0u; i < 8u; i++) {
 				const float wf = ((static_cast<float>(q[i]) - centre) * unit) * srow;
-				CHECK(f32_bits(wf) == v.w_head[i], "w[0:8] fp32 bit mismatch on normative vector");
+				CHECK(f32_bits(wf) == v.w_head[i], "w[0:8] fp32 bit mismatch");
 			}
 		}
 	}
 
-	/* All-zero invariant across all 7 codes + pad-bit fault rejections */
 	const char *all_codes[7] = {"t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6"};
 	for (const char *cn : all_codes) {
 		const FitqCodeSpec *spec = fitq_code_spec_by_name(cn);
-		CHECK(spec != nullptr, "code lookup");
 		std::vector<uint32_t> zeros(spec->W, 0u);
 		uint8_t q[256];
 		std::memset(q, 0xFF, sizeof(q));
@@ -224,12 +767,10 @@ void test_fitq_normative_19_vectors()
 		const FitqCodeSpec *t2p5 = fitq_code_spec_by_name("t2p5");
 		uint32_t bad_t2p5_32[3] = {0u, 0u, 0x00000001u};
 		CHECK(fitq_check_pad_bits(*t2p5, bad_t2p5_32, 32u) != 0, "t2p5 ring32 pad bit must fail");
-
 		const FitqCodeSpec *t3p5 = fitq_code_spec_by_name("t3p5");
 		uint32_t bad_t3p5_32[4] = {0u, 0x00000001u, 0u, 0u};
 		CHECK(fitq_check_pad_bits(*t3p5, bad_t3p5_32, 32u) != 0, "t3p5 ring32 coarse pad bit must fail");
 	}
-
 	std::printf("[PASS] fitq_normative_19_vectors (all 19 FORMAT.md §6.8 vectors + all-zero + pad-bit faults)\n");
 }
 
@@ -243,7 +784,6 @@ void test_fitq_rotation_and_cpu_ops()
 	CHECK(ops != nullptr, "WeightFormat::Fitq must be registered in QuantCpuOps");
 	CHECK(register_quant_cpu_ops(ops) == -EEXIST, "duplicate Fitq registration must return -EEXIST");
 
-	/* Test rot_in up to 4096 (using small R=16, K=4096) and rot_out up to 128 (R=128, K=64) */
 	struct Case {
 		FitqKind kind;
 		FitqCode code;
@@ -265,94 +805,73 @@ void test_fitq_rotation_and_cpu_ops()
 	for (const Case &tc : cases) {
 		const uint32_t ri = 1u << tc.rot_in_log2;
 		const uint32_t ro = 1u << tc.rot_out_log2;
-		const bool has_si = (ri > 1u);
-		const bool has_so = (ro > 1u);
+		const bool has_si = (ri > 1u), has_so = (ro > 1u);
 
 		std::vector<uint8_t> p0;
 		std::vector<uint16_t> srow(tc.R);
 		std::vector<uint32_t> sign_in((tc.K + 31u) / 32u, 0u);
 		std::vector<uint32_t> out_signs((tc.R + 31u) / 32u, 0u);
 		for (uint32_t r = 0u; r < tc.R; r++)
-			srow[r] = f32_to_f16_bits_simple(0.25f + 0.01f * static_cast<float>(r % 17u));
+			srow[r] = f32_to_f16_bits(0.25f + 0.01f * static_cast<float>(r % 17u));
 		for (uint32_t &w : sign_in) w = rng();
 		for (uint32_t &w : out_signs) w = rng();
-		if (tc.K % 32u != 0u)
-			sign_in.back() &= (1u << (tc.K % 32u)) - 1u;
-		if (tc.R % 32u != 0u)
-			out_signs.back() &= (1u << (tc.R % 32u)) - 1u;
+		if (tc.K % 32u != 0u) sign_in.back() &= (1u << (tc.K % 32u)) - 1u;
+		if (tc.R % 32u != 0u) out_signs.back() &= (1u << (tc.R % 32u)) - 1u;
 
 		const uint32_t unit_bits = (tc.kind == FitqKind::Packed) ? 0x3DF62ACFu : 0x3F800000u;
 		const FitqCodeSpec *spec = (tc.kind == FitqKind::Packed) ? fitq_code_spec(tc.code) : nullptr;
 		const uint32_t W = spec ? spec->W : 0u;
 
 		if (tc.kind == FitqKind::Packed) {
-			const size_t n_tiles = (tc.R / 16u) * (tc.K / 16u);
-			p0.resize(n_tiles * W * 4u);
+			p0.resize((tc.R / 16u) * (tc.K / 16u) * W * 4u);
 			for (size_t i = 0u; i < p0.size(); i += 4u) {
 				uint32_t w = rng();
 				std::memcpy(p0.data() + i, &w, 4u);
 			}
 		} else {
 			p0.resize(static_cast<size_t>(tc.R) * tc.K);
-			for (uint8_t &b : p0)
-				b = static_cast<uint8_t>(rng() & 0xFFu);
+			for (uint8_t &b : p0) b = static_cast<uint8_t>(rng() & 0xFFu);
 		}
 
 		TensorView tv{};
-		tv.name    = "test.weight";
-		tv.format  = WeightFormat::Fitq;
-		tv.type    = GgmlType::Unknown;
-		tv.ndims   = 2u;
-		tv.dims[0] = tc.K;
-		tv.dims[1] = tc.R;
-		tv.data    = p0.data();
-		tv.nbytes  = p0.size();
+		tv.name = "test.weight"; tv.format = WeightFormat::Fitq; tv.type = GgmlType::Unknown;
+		tv.ndims = 2u; tv.dims[0] = tc.K; tv.dims[1] = tc.R;
+		tv.data = p0.data(); tv.nbytes = p0.size();
 
 		WeightBundle &wb = tv.bundle;
-		wb.format        = WeightFormat::Fitq;
-		wb.ggml_type     = GgmlType::Unknown;
-		wb.format_flags  = fitq_pack_flags(tc.kind, tc.code, tc.rot_in_log2, tc.rot_out_log2, has_si, has_so, false);
-		wb.format_meta[0]= fitq_pack_meta0(unit_bits, W);
-		wb.format_meta[1]= 0u;
-		wb.n_planes      = fitq_expected_n_planes(wb.format_flags);
-		wb.bits          = (tc.kind == FitqKind::Packed) ? (spec->bits_half / 2u) : 8u;
-		wb.materialized  = true;
+		wb.format = WeightFormat::Fitq; wb.ggml_type = GgmlType::Unknown;
+		wb.format_flags = fitq_pack_flags(tc.kind, tc.code, tc.rot_in_log2, tc.rot_out_log2, has_si, has_so, false);
+		wb.format_meta[0] = fitq_pack_meta0(unit_bits, W);
+		wb.n_planes = fitq_expected_n_planes(wb.format_flags);
+		wb.bits = (tc.kind == FitqKind::Packed) ? (spec->bits_half / 2u) : 8u;
+		wb.materialized = true;
 
-		wb.planes[0].data = p0.data();
-		wb.planes[0].nbytes = p0.size();
+		wb.planes[0].data = p0.data(); wb.planes[0].nbytes = p0.size();
 		if (tc.kind == FitqKind::Packed) {
-			wb.planes[0].dtype     = PlaneDtype::U32;
-			wb.planes[0].layout    = PlaneLayout::Tiled2D;
-			wb.planes[0].tile_r    = 16u;
-			wb.planes[0].tile_k    = 16u;
+			wb.planes[0].dtype = PlaneDtype::U32; wb.planes[0].layout = PlaneLayout::Tiled2D;
+			wb.planes[0].tile_r = 16u; wb.planes[0].tile_k = 16u;
 			wb.planes[0].row_bytes = (tc.K / 16u) * W * 4u;
 		} else {
-			wb.planes[0].dtype     = PlaneDtype::U8;
-			wb.planes[0].layout    = PlaneLayout::RowMajor;
+			wb.planes[0].dtype = PlaneDtype::U8; wb.planes[0].layout = PlaneLayout::RowMajor;
 			wb.planes[0].row_bytes = tc.K;
 		}
-		wb.planes[1].data      = reinterpret_cast<const uint8_t *>(srow.data());
-		wb.planes[1].nbytes    = srow.size() * 2u;
-		wb.planes[1].dtype     = PlaneDtype::F16;
-		wb.planes[1].layout    = PlaneLayout::OutputVec;
-		wb.planes[1].row_bytes = 2u;
+		wb.planes[1].data = reinterpret_cast<const uint8_t *>(srow.data());
+		wb.planes[1].nbytes = srow.size() * 2u; wb.planes[1].dtype = PlaneDtype::F16;
+		wb.planes[1].layout = PlaneLayout::OutputVec; wb.planes[1].row_bytes = 2u;
 		if (has_si) {
 			const uint32_t idx = fitq_sign_in_plane(wb.format_flags);
-			wb.planes[idx].data   = reinterpret_cast<const uint8_t *>(sign_in.data());
+			wb.planes[idx].data = reinterpret_cast<const uint8_t *>(sign_in.data());
 			wb.planes[idx].nbytes = sign_in.size() * 4u;
-			wb.planes[idx].dtype  = PlaneDtype::U32;
-			wb.planes[idx].layout = PlaneLayout::InputVec;
+			wb.planes[idx].dtype = PlaneDtype::U32; wb.planes[idx].layout = PlaneLayout::InputVec;
 		}
 		if (has_so) {
 			const uint32_t idx = fitq_out_signs_plane(wb.format_flags);
-			wb.planes[idx].data   = reinterpret_cast<const uint8_t *>(out_signs.data());
+			wb.planes[idx].data = reinterpret_cast<const uint8_t *>(out_signs.data());
 			wb.planes[idx].nbytes = out_signs.size() * 4u;
-			wb.planes[idx].dtype  = PlaneDtype::U32;
+			wb.planes[idx].dtype = PlaneDtype::U32;
 			if ((tc.R % 32u) == 0u) {
-				wb.planes[idx].layout    = PlaneLayout::Tiled2D;
-				wb.planes[idx].tile_r    = 32u;
-				wb.planes[idx].tile_k    = 1u;
-				wb.planes[idx].row_bytes = 4u;
+				wb.planes[idx].layout = PlaneLayout::Tiled2D;
+				wb.planes[idx].tile_r = 32u; wb.planes[idx].tile_k = 1u; wb.planes[idx].row_bytes = 4u;
 			} else {
 				wb.planes[idx].layout = PlaneLayout::OpaqueBlob;
 			}
@@ -360,7 +879,6 @@ void test_fitq_rotation_and_cpu_ops()
 
 		CHECK(validate_weight_matrix(&tv, tc.K, tc.R) == 0, "validate_weight_matrix failed");
 
-		/* Independent full-matrix fp64 reference */
 		std::vector<double> Wref(static_cast<size_t>(tc.R) * tc.K, 0.0);
 		for (uint32_t r = 0u; r < tc.R; r++) {
 			const float sr = f16_to_f32(srow[r]);
@@ -374,8 +892,7 @@ void test_fitq_rotation_and_cpu_ops()
 				for (uint32_t jt = 0u; jt < tc.K / 16u; jt++) {
 					const uint8_t *tp = p0.data() + (tr * (tc.K / 16u) + jt) * W * 4u;
 					uint32_t wbuf[48];
-					for (uint32_t i = 0u; i < W; i++)
-						wbuf[i] = read_u32_le(tp + i * 4u);
+					for (uint32_t i = 0u; i < W; i++) wbuf[i] = read_u32_le(tp + i * 4u);
 					uint8_t q[256];
 					fitq_decode_tile(*spec, wbuf, q);
 					for (uint32_t lc = 0u; lc < 16u; lc++) {
@@ -401,7 +918,6 @@ void test_fitq_rotation_and_cpu_ops()
 			}
 		}
 
-		/* Check dequant_weight_row and dot_weight_row against fp64 reference */
 		std::vector<float> x(tc.K);
 		for (uint32_t c = 0u; c < tc.K; c++)
 			x[c] = (static_cast<float>(rng() & 1023u) - 512.0f) * 0.01f;
@@ -410,25 +926,19 @@ void test_fitq_rotation_and_cpu_ops()
 		const uint32_t check_rows[3] = {0u, tc.R / 2u, tc.R - 1u};
 		for (uint32_t r : check_rows) {
 			dequant_weight_row(wb, r, tc.K, row_out.data());
-			double max_ref = 0.0, max_err = 0.0;
-			double dot_ref = 0.0;
+			double max_ref = 0.0, max_err = 0.0, dot_ref = 0.0;
 			for (uint32_t c = 0u; c < tc.K; c++) {
 				const double ref_f = static_cast<double>(static_cast<float>(Wref[r * tc.K + c]));
 				max_ref = std::max(max_ref, std::fabs(ref_f));
 				max_err = std::max(max_err, std::fabs(static_cast<double>(row_out[c]) - ref_f));
 				dot_ref += ref_f * static_cast<double>(x[c]);
 			}
-			/* FORMAT.md §7.4 tolerance: <= 2^-22 * max_j |ref[r, j]| */
-			CHECK(max_err <= std::ldexp(1.0, -22) * std::max(max_ref, 1e-12),
-			      "dequant_weight_row exceeded FORMAT.md §7.4 tolerance");
-
+			CHECK(max_err <= std::ldexp(1.0, -22) * std::max(max_ref, 1e-12), "§7.4 tolerance exceeded");
 			const float got_dot = dot_weight_row(wb, r, x.data(), tc.K);
-			const double dot_tol = 1e-4 * std::max(1.0, std::fabs(dot_ref));
-			CHECK(std::fabs(static_cast<double>(got_dot) - dot_ref) <= dot_tol,
-			      "dot_weight_row mismatch against fp64 reference");
+			CHECK(std::fabs(static_cast<double>(got_dot) - dot_ref) <= 1e-4 * std::max(1.0, std::fabs(dot_ref)),
+			      "dot_weight_row mismatch");
 		}
 
-		/* Verify row slicing when divisible by max(16, ro, 32 if has_so) */
 		const uint32_t step = std::max<uint32_t>(16u, std::max<uint32_t>(ro, has_so ? 32u : 1u));
 		if (tc.R >= 2u * step && (tc.R % step) == 0u) {
 			TensorView half{};
@@ -438,11 +948,442 @@ void test_fitq_rotation_and_cpu_ops()
 			std::vector<float> orig_row(tc.K);
 			dequant_weight_row(wb, step, tc.K, orig_row.data());
 			for (uint32_t c = 0u; c < tc.K; c++)
-				CHECK(row_out[c] == orig_row[c], "sliced row differs from unsliced row");
+				CHECK(row_out[c] == orig_row[c], "sliced row differs");
+		}
+	}
+	std::printf("[PASS] fitq_rotation_and_cpu_ops (rot_in 1..4096, rot_out 1..128, §7.4 fp64 conformance + slicing)\n");
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 3: FitqStore detection, zero-copy bundle, and §11.1 refusals          */
+/* -------------------------------------------------------------------------- */
+
+void test_fitq_store_conformance_and_refusals()
+{
+	std::mt19937 rng(777u);
+	const std::string cfg_str =
+		R"({"model_type":"qwen3","vocab_size":64,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"rms_norm_eps":1e-6,"rope_theta":10000.0,"tie_word_embeddings":false})";
+
+	FitqBuilder base;
+	base.config_json_str = cfg_str;
+	base.sidecar_files["config.json"] = cfg_str;
+	base.add_signs("HEAD.in.lm_head", 64u, 64u, rng);
+	base.add_int8row("model.embed_tokens.weight", "embedding", 64u, 64u, rng);
+	base.add_plain8("lm_head.weight", "head", 64u, 64u, 64u, 1u, "HEAD.in.lm_head", rng);
+	base.add_exact_f32("model.norm.weight", "norms", {64u}, std::vector<float>(64u, 1.0f));
+	/* Also add an unneeded unknown-kind record: reader MUST skip it (FORMAT.md §11.1) */
+	{
+		FitqRecSpec unk{};
+		unk.kind = "future_custom_kind";
+		unk.role = "custom_extra";
+		unk.shape = {4u};
+		unk.parts["blob"] = {1u, 2u, 3u, 4u};
+		base.records["zz.unneeded.extra"] = std::move(unk);
+	}
+
+	/* 3a. Valid folder & direct file open + zero-copy + materialize_tensor -ENOTSUP */
+	{
+		TempDir td("valid_folder");
+		auto bytes = base.build_bytes(&td.path);
+		const fs::path fq = td.path / "Qwen3-Test-FITQ-4.0bpw.fitq";
+		write_bytes(fq, bytes.data(), bytes.size());
+
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
+		CHECK(store && store->is_open() && store->shard_count() == 1u, "FitqStore open state");
+
+		const TensorView *head = store->find_tensor("output.weight");
+		CHECK(head != nullptr && head->format == WeightFormat::Fitq && head->type == GgmlType::Unknown,
+		      "output.weight must be WeightFormat::Fitq");
+		CHECK(head->total_nbytes() == (64u * 64u + 64u * 2u + 8u), "total_nbytes must sum all 3 planes");
+
+		/* ADR 0002 Invariant 3: materialize_tensor fails fast before allocating scratch */
+		std::vector<uint8_t> scratch;
+		const uint8_t *p = nullptr;
+		size_t nb = 0u;
+		CHECK(store->materialize_tensor(*head, scratch, &p, &nb, &err) == -ENOTSUP,
+		      "materialize_tensor on multi-plane FITQ must return -ENOTSUP");
+		CHECK(scratch.empty(), "materialize_tensor must not allocate scratch on -ENOTSUP");
+
+		/* Zero-copy materialize_bundle */
+		std::vector<std::vector<uint8_t>> psc;
+		WeightBundle wb{};
+		CHECK(store->materialize_bundle(*head, psc, wb, &err) == 0, err.c_str());
+		CHECK(psc.empty() && wb.materialized && wb.n_planes == 3u, "dense FITQ bundle must be zero-copy");
+
+		/* Direct file path open */
+		std::unique_ptr<ModelStore> store2;
+		CHECK(open_model_store(fq.string(), store2, &err) == 0, err.c_str());
+
+		/* Folder with 2 .fitq files MUST be refused (§2, §11.1) */
+		write_bytes(td.path / "second.fitq", bytes.data(), bytes.size());
+		std::unique_ptr<ModelStore> store_ambig;
+		CHECK(open_model_store(td.path.string(), store_ambig, &err) == -EINVAL,
+		      "folder with 2 .fitq files must be refused");
+	}
+
+	/* 3b. Standalone test file (no source_files, uses embedded meta.model.config) */
+	{
+		TempDir td("standalone");
+		FitqBuilder sb = base;
+		sb.include_source_files = false;
+		sb.sidecar_files.clear();
+		auto bytes = sb.build_bytes(nullptr);
+		const fs::path fq = td.path / "standalone.fitq";
+		write_bytes(fq, bytes.data(), bytes.size());
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(fq.string(), store, &err) == 0, err.c_str());
+	}
+
+	/* 3c. §11.1 fault-injection refusals */
+	auto expect_fail = [&](const std::string &tag, std::vector<uint8_t> bad_bytes,
+			       const std::string &override_cfg = "") {
+		TempDir td("bad_" + tag);
+		write_text(td.path / "config.json", override_cfg.empty() ? cfg_str : override_cfg);
+		const fs::path fq = td.path / "bad.fitq";
+		write_bytes(fq, bad_bytes.data(), bad_bytes.size());
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		const int rc = open_model_store(fq.string(), store, &err);
+		if (rc == 0) {
+			std::fprintf(stderr, "[FAIL] expected refusal for fault '%s', but open succeeded\n",
+				     tag.c_str());
+			g_fails++;
+		}
+	};
+
+	const auto good = base.build_bytes(nullptr);
+	{ auto b = good; b[0] = 'X'; expect_fail("bad_magic", std::move(b)); }
+	{ auto b = good; b[4] = 2u; expect_fail("bad_version", std::move(b)); }
+	{ auto b = good; b.push_back(0u); expect_fail("trailing_byte", std::move(b)); }
+	{
+		/* Corrupt a payload byte -> tensor_sha256 mismatch */
+		auto b = good;
+		b.back() ^= 0xFFu;
+		expect_fail("bad_tensor_sha256", std::move(b));
+	}
+	{
+		/* Corrupt a gap byte between parts (first part is 64B? embed u8 is 4096B, scale is 128B, norm is 256B, blob is 4B -> signs is 8B followed by 56B gap!) */
+		auto b = good;
+		uint64_t H = 0u;
+		std::memcpy(&H, b.data() + 8u, 8u);
+		b[16u + H + 8u] = 0x01u; /* gap right after 8-byte HEAD.in.lm_head */
+		expect_fail("nonzero_gap_byte", std::move(b));
+	}
+	{
+		/* Tamper config.json against meta.source_files */
+		expect_fail("tampered_source_file", good, cfg_str + " ");
+	}
+	{
+		/* meta.sizes forbidden in 1.0 */
+		auto b = base.build_bytes(nullptr, [](JsonValue &m) { m["sizes"] = JsonValue::make_object(); });
+		expect_fail("forbidden_meta_sizes", std::move(b));
+	}
+	{
+		/* meta.partial != null refused */
+		auto b = base.build_bytes(nullptr, [](JsonValue &m) {
+			JsonValue p = JsonValue::make_object();
+			p["layers"] = JsonValue::make_array();
+			m["partial"] = std::move(p);
+		});
+		expect_fail("non_null_partial", std::move(b));
+	}
+	{
+		/* Bad signature */
+		auto b = base.build_bytes(nullptr, [](JsonValue &m) {
+			m["signature"] = JsonValue(std::string(64u, 'a'));
+		});
+		expect_fail("bad_signature", std::move(b));
+	}
+	{
+		/* Bad weights_sha256 */
+		auto b = base.build_bytes(nullptr, [](JsonValue &m) {
+			m["weights_sha256"] = JsonValue(std::string(64u, 'b'));
+		});
+		expect_fail("bad_weights_sha256", std::move(b));
+	}
+	{
+		/* Non-zero packedrow tail pad bit refused */
+		FitqBuilder pb = base;
+		pb.records.erase("model.embed_tokens.weight");
+		pb.add_packedrow("model.embed_tokens.weight", "embedding", "t3p5", 64u, 32u, rng);
+		/* Set lowest coarse pad bit in word 1 of row 0 */
+		pb.records["model.embed_tokens.weight"].parts["streams"][4u] |= 0x01u;
+		expect_fail("nonzero_packedrow_pad_bit", pb.build_bytes(nullptr));
+	}
+	{
+		/* Zero s_row scale refused */
+		FitqBuilder zb = base;
+		zb.records["lm_head.weight"].parts["s_row"][0] = 0u;
+		zb.records["lm_head.weight"].parts["s_row"][1] = 0u;
+		expect_fail("zero_s_row_scale", zb.build_bytes(nullptr));
+	}
+	{
+		/* Non-zero unused sign bit refused */
+		FitqBuilder sb = base;
+		sb.add_signs("BAD.signs", 16u, 16u, rng);
+		sb.records["BAD.signs"].parts["bits"][3u] |= 0x80u; /* bit 31 unused for n=16 */
+		expect_fail("nonzero_unused_sign_bit", sb.build_bytes(nullptr));
+	}
+	{
+		/* Duplicate JSON key refused via json_parse(reject_duplicate_keys=true) */
+		JsonValue tmp;
+		std::string err;
+		JsonParseOptions opts{};
+		opts.reject_duplicate_keys = true;
+		CHECK(json_parse(R"({"a":1,"a":2})", tmp, &err, opts) == -EINVAL,
+		      "duplicate JSON key must fail when reject_duplicate_keys=true");
+	}
+
+	std::printf("[PASS] fitq_store_conformance_and_refusals (folder/direct/standalone/zero-copy + 14 §11.1 faults)\n");
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 4: E2E CpuRefBackend dense Qwen3 parity (all 7 codes + int8row/packedrow) */
+/* -------------------------------------------------------------------------- */
+
+void run_dense_qwen3_e2e(bool packedrow_embed)
+{
+	const uint32_t V = 64u, D = 64u, FF = 128u, NH = 4u, NKV = 2u, HD = 16u;
+	TempDir td(packedrow_embed ? "e2e_dense_packedrow" : "e2e_dense_int8row");
+	std::mt19937 rng(packedrow_embed ? 9001u : 9002u);
+
+	const std::string cfg_str =
+		R"({"model_type":"qwen3","vocab_size":64,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"rms_norm_eps":1e-6,"rope_theta":10000.0,"tie_word_embeddings":false})";
+
+	FitqBuilder fb;
+	fb.config_json_str = cfg_str;
+	fb.sidecar_files["config.json"] = cfg_str;
+
+	fb.add_signs("L0.in.attn", D, 64u, rng);
+	fb.add_signs("L0.in.o_proj", NH * HD, 64u, rng);
+	fb.add_signs("L0.in.mlp", D, 64u, rng);
+	fb.add_signs("L0.in.down", FF, 128u, rng);
+	fb.add_signs("HEAD.in.lm_head", D, 64u, rng);
+
+	if (packedrow_embed)
+		fb.add_packedrow("model.embed_tokens.weight", "embedding", "t3p5", V, D, rng, 0.04f);
+	else
+		fb.add_int8row("model.embed_tokens.weight", "embedding", V, D, rng, 0.008f);
+
+	fb.add_exact_f32("model.layers.0.input_layernorm.weight", "norms", {D}, std::vector<float>(D, 1.0f));
+	fb.add_exact_f32("model.layers.0.post_attention_layernorm.weight", "norms", {D}, std::vector<float>(D, 1.0f));
+	fb.add_exact_f32("model.layers.0.self_attn.q_norm.weight", "norms", {HD}, std::vector<float>(HD, 1.0f));
+	fb.add_exact_f32("model.layers.0.self_attn.k_norm.weight", "norms", {HD}, std::vector<float>(HD, 1.0f));
+	fb.add_exact_f32("model.norm.weight", "norms", {D}, std::vector<float>(D, 1.0f));
+
+	/* Exercise ALL 7 FITQ code types across the 7 linear projections + plain8 head */
+	fb.add_packed("model.layers.0.self_attn.q_proj.weight", "attn", "t2",   NH * HD,  D, 64u, 32u, "L0.in.attn", rng, 0.03f);
+	fb.add_packed("model.layers.0.self_attn.k_proj.weight", "attn", "t2p5", NKV * HD, D, 64u, 32u, "L0.in.attn", rng, 0.03f);
+	fb.add_packed("model.layers.0.self_attn.v_proj.weight", "attn", "t3",   NKV * HD, D, 64u, 16u, "L0.in.attn", rng, 0.03f);
+	fb.add_packed("model.layers.0.self_attn.o_proj.weight", "attn", "t3p5", D, NH * HD,  64u, 64u, "L0.in.o_proj", rng, 0.03f);
+	fb.add_packed("model.layers.0.mlp.gate_proj.weight",    "mlp",  "t4",   FF, D,       64u, 128u,"L0.in.mlp", rng, 0.03f);
+	fb.add_packed("model.layers.0.mlp.up_proj.weight",      "mlp",  "t5",   FF, D,       64u, 64u, "L0.in.mlp", rng, 0.03f);
+	fb.add_packed("model.layers.0.mlp.down_proj.weight",    "mlp",  "t6",   D, FF,      128u, 32u, "L0.in.down", rng, 0.03f);
+	fb.add_plain8("lm_head.weight",                         "head",         V, D,        64u,  1u, "HEAD.in.lm_head", rng, 0.004f);
+
+	auto bytes = fb.build_bytes(&td.path);
+	write_bytes(td.path / "model.fitq", bytes.data(), bytes.size());
+
+	std::unique_ptr<ModelStore> s_fitq;
+	std::string err;
+	CHECK(open_model_store(td.path.string(), s_fitq, &err) == 0, err.c_str());
+
+	ModelConfig cfg{};
+	CHECK(s_fitq->parse_model_config(cfg, &err) == 0, err.c_str());
+
+	F32MirrorStore s_ref;
+	CHECK(s_ref.build_from(*s_fitq, cfg) == 0, "F32MirrorStore build_from failed");
+
+	auto cpu_fq  = create_cpu_backend();
+	auto cpu_ref = create_cpu_backend();
+	CHECK(cpu_fq->load_model(*s_fitq, cfg, 0u, 1u, true, true) == 0, "cpu_fq load_model");
+	CHECK(cpu_ref->load_model(s_ref, cfg, 0u, 1u, true, true) == 0, "cpu_ref load_model");
+	CHECK(cpu_fq->alloc_state(32u) == 0 && cpu_ref->alloc_state(32u) == 0, "alloc_state");
+
+	const int32_t prefill_toks[4] = {1, 9, 27, 55};
+	std::vector<float> l_fq(V, 0.0f), l_ref(V, 0.0f);
+	CHECK(cpu_fq->embed_tokens(prefill_toks, 4u) == 0 &&
+	      cpu_fq->run_layer_range(0u, 1u, 0u, 4u) == 0 &&
+	      cpu_fq->final_norm_and_lm_head(4u, true, l_fq.data()) == 0, "fq prefill");
+	CHECK(cpu_ref->embed_tokens(prefill_toks, 4u) == 0 &&
+	      cpu_ref->run_layer_range(0u, 1u, 0u, 4u) == 0 &&
+	      cpu_ref->final_norm_and_lm_head(4u, true, l_ref.data()) == 0, "ref prefill");
+
+	float max_pre = 0.0f;
+	for (uint32_t i = 0u; i < V; i++) {
+		CHECK(std::isfinite(l_fq[i]) && std::isfinite(l_ref[i]), "non-finite prefill logit");
+		max_pre = std::max(max_pre, std::fabs(l_fq[i] - l_ref[i]));
+	}
+	CHECK(max_pre < 1e-4f, "dense FITQ prefill max_abs >= 1e-4");
+	CHECK(argmax_f32(l_fq) == argmax_f32(l_ref), "dense FITQ prefill argmax mismatch");
+
+	const int32_t dec_tok = 13;
+	CHECK(cpu_fq->embed_tokens(&dec_tok, 1u) == 0 &&
+	      cpu_fq->run_layer_range(0u, 1u, 4u, 1u) == 0 &&
+	      cpu_fq->final_norm_and_lm_head(1u, true, l_fq.data()) == 0, "fq decode");
+	CHECK(cpu_ref->embed_tokens(&dec_tok, 1u) == 0 &&
+	      cpu_ref->run_layer_range(0u, 1u, 4u, 1u) == 0 &&
+	      cpu_ref->final_norm_and_lm_head(1u, true, l_ref.data()) == 0, "ref decode");
+
+	float max_dec = 0.0f;
+	for (uint32_t i = 0u; i < V; i++) {
+		CHECK(std::isfinite(l_fq[i]) && std::isfinite(l_ref[i]), "non-finite decode logit");
+		max_dec = std::max(max_dec, std::fabs(l_fq[i] - l_ref[i]));
+	}
+	CHECK(max_dec < 1e-4f, "dense FITQ decode max_abs >= 1e-4");
+	CHECK(argmax_f32(l_fq) == argmax_f32(l_ref), "dense FITQ decode argmax mismatch");
+
+	std::printf("[PASS] fitq_cpu_e2e_dense_%s (all 7 codes + plain8, prefill=%.3e, decode=%.3e)\n",
+		    packedrow_embed ? "packedrow" : "int8row", max_pre, max_dec);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 5: E2E CpuRefBackend Qwen35Moe parity with HETEROGENEOUS experts (§8.2) */
+/* -------------------------------------------------------------------------- */
+
+void test_fitq_cpu_e2e_qwen35_moe_mixed_experts_parity()
+{
+	const uint32_t V = 64u, D = 64u, NH = 4u, NKV = 2u, HD = 16u;
+	const uint32_t NE = 4u, DFF_E = 64u, DFF_S = 64u;
+	TempDir td("e2e_q35moe_mixed");
+	std::mt19937 rng(505059u);
+
+	const std::string cfg_str =
+		R"({"model_type":"qwen3_5_moe","text_config":{"model_type":"qwen3_5_moe_text","vocab_size":64,"num_hidden_layers":1,"hidden_size":64,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"rms_norm_eps":1e-6,"rope_theta":10000.0,"tie_word_embeddings":false,"full_attention_interval":1,"num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":64,"shared_expert_intermediate_size":64,"layer_types":["full_attention"]}})";
+
+	FitqBuilder fb;
+	fb.layers_pfx  = "model.language_model.layers.";
+	fb.experts_pfx = "mlp.experts";
+	fb.embed_name  = "model.language_model.embed_tokens.weight";
+	fb.head_name   = "lm_head.weight";
+	fb.config_json_str = cfg_str;
+	fb.sidecar_files["config.json"] = cfg_str;
+
+	fb.add_signs("L0.in.attn", D, 64u, rng);
+	fb.add_signs("L0.in.o_proj", NH * HD, 64u, rng);
+	fb.add_signs("L0.in.moe_in", D, 64u, rng);
+	fb.add_signs("L0.in.shared_down", DFF_S, 64u, rng);
+	fb.add_signs("HEAD.in.lm_head", D, 64u, rng);
+
+	fb.add_int8row(fb.embed_name, "embedding", V, D, rng, 0.008f);
+	fb.add_plain8(fb.head_name, "head", V, D, 64u, 1u, "HEAD.in.lm_head", rng, 0.004f);
+
+	const std::string lp = fb.layers_pfx + "0.";
+	fb.add_exact_f32(lp + "input_layernorm.weight", "norms", {D}, std::vector<float>(D, 0.0f));
+	fb.add_exact_f32(lp + "post_attention_layernorm.weight", "norms", {D}, std::vector<float>(D, 0.0f));
+	fb.add_exact_f32(lp + "self_attn.q_norm.weight", "norms", {HD}, std::vector<float>(HD, 0.0f));
+	fb.add_exact_f32(lp + "self_attn.k_norm.weight", "norms", {HD}, std::vector<float>(HD, 0.0f));
+	fb.add_exact_f32("model.language_model.norm.weight", "norms", {D}, std::vector<float>(D, 0.0f));
+
+	/* Qwen3.5 FullAttention has attn_output_gate=true => q_proj has 2 * NH * HD rows */
+	fb.add_packed(lp + "self_attn.q_proj.weight", "attn", "t4", 2u * NH * HD, D, 64u, 64u, "L0.in.attn", rng, 0.02f);
+	fb.add_packed(lp + "self_attn.k_proj.weight", "attn", "t4", NKV * HD,     D, 64u, 32u, "L0.in.attn", rng, 0.02f);
+	fb.add_packed(lp + "self_attn.v_proj.weight", "attn", "t4", NKV * HD,     D, 64u, 32u, "L0.in.attn", rng, 0.02f);
+	fb.add_packed(lp + "self_attn.o_proj.weight", "attn", "t4", D,      NH * HD, 64u, 64u, "L0.in.o_proj", rng, 0.02f);
+
+	/* Router + shared expert gate (exact) */
+	std::vector<float> router_w(NE * D);
+	for (float &v : router_w) v = (static_cast<float>(rng() & 1023u) - 512.0f) * 0.002f;
+	fb.add_exact_f32(lp + "mlp.gate.weight", "router", {NE, D}, router_w);
+	std::vector<float> sgate_w(D);
+	for (float &v : sgate_w) v = (static_cast<float>(rng() & 1023u) - 512.0f) * 0.002f;
+	fb.add_exact_f32(lp + "mlp.shared_expert_gate.weight", "router", {1u, D}, sgate_w);
+
+	/* Shared expert shares L0.in.moe_in */
+	fb.add_packed(lp + "mlp.shared_expert.gate_proj.weight", "shared", "t4", DFF_S, D, 64u, 64u, "L0.in.moe_in", rng, 0.02f);
+	fb.add_packed(lp + "mlp.shared_expert.up_proj.weight",   "shared", "t4", DFF_S, D, 64u, 64u, "L0.in.moe_in", rng, 0.02f);
+	fb.add_packed(lp + "mlp.shared_expert.down_proj.weight", "shared", "t4", D, DFF_S, 64u, 64u, "L0.in.shared_down", rng, 0.02f);
+
+	/* Routed experts: MIXED codes/kinds across the 4 experts (t2p5, t3p5, t4, plain8)! */
+	for (uint32_t e = 0u; e < NE; e++) {
+		const std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
+		const std::string ds = "L0.in.experts." + std::to_string(e) + ".down";
+		fb.add_signs(ds, DFF_E, 64u, rng);
+		if (e == 0u) {
+			fb.add_packed(ep + "gate_up", "experts", "t2p5", 2u * DFF_E, D, 64u, 64u, "L0.in.moe_in", rng, 0.02f);
+			fb.add_packed(ep + "down",    "experts", "t3",   D, DFF_E,      64u, 64u, ds, rng, 0.02f);
+		} else if (e == 1u) {
+			fb.add_packed(ep + "gate_up", "experts", "t3p5", 2u * DFF_E, D, 64u, 32u, "L0.in.moe_in", rng, 0.02f);
+			fb.add_packed(ep + "down",    "experts", "t4",   D, DFF_E,      64u, 32u, ds, rng, 0.02f);
+		} else if (e == 2u) {
+			fb.add_packed(ep + "gate_up", "experts", "t4",   2u * DFF_E, D, 64u, 64u, "L0.in.moe_in", rng, 0.02f);
+			fb.add_packed(ep + "down",    "experts", "t5",   D, DFF_E,      64u, 1u,  ds, rng, 0.02f);
+		} else {
+			fb.add_plain8(ep + "gate_up", "experts",         2u * DFF_E, D, 64u, 64u, "L0.in.moe_in", rng, 0.004f);
+			fb.add_plain8(ep + "down",    "experts",         D, DFF_E,      64u, 64u, ds, rng, 0.004f);
 		}
 	}
 
-	std::printf("[PASS] fitq_rotation_and_cpu_ops (rot_in 1..4096, rot_out 1..128, §7.4 fp64 conformance + slicing)\n");
+	auto bytes = fb.build_bytes(&td.path);
+	write_bytes(td.path / "qwen35moe_mixed.fitq", bytes.data(), bytes.size());
+
+	std::unique_ptr<ModelStore> s_fitq;
+	std::string err;
+	CHECK(open_model_store(td.path.string(), s_fitq, &err) == 0, err.c_str());
+
+	ModelConfig cfg{};
+	CHECK(s_fitq->parse_model_config(cfg, &err) == 0, err.c_str());
+
+	/* Verify mixed expert bundle flags, shared sign_in stride=0 on gate_up, and per-expert down */
+	const TensorView *gu_tv = s_fitq->find_tensor("blk.0.ffn_gate_up_exps.weight");
+	const TensorView *dn_tv = s_fitq->find_tensor("blk.0.ffn_down_exps.weight");
+	CHECK(gu_tv != nullptr && dn_tv != nullptr, "expected fused gate_up and down expert tensors");
+	CHECK(fitq_is_mixed_expert(gu_tv->bundle.format_flags), "gate_up must be mixed expert");
+	CHECK(fitq_is_mixed_expert(dn_tv->bundle.format_flags), "down must be mixed expert");
+	const uint32_t gu_si = fitq_sign_in_plane(gu_tv->bundle.format_flags);
+	const uint32_t dn_si = fitq_sign_in_plane(dn_tv->bundle.format_flags);
+	CHECK(gu_si < kMaxWeightPlanes && gu_tv->bundle.planes[gu_si].expert_stride == 0u,
+	      "gate_up shared sign_in must have expert_stride == 0");
+	CHECK(dn_si < kMaxWeightPlanes && dn_tv->bundle.planes[dn_si].expert_stride == 8u,
+	      "down per-expert sign_in must have expert_stride == 8");
+
+	F32MirrorStore s_ref;
+	CHECK(s_ref.build_from(*s_fitq, cfg) == 0, "F32MirrorStore MoE build_from failed");
+
+	auto cpu_fq  = create_cpu_backend();
+	auto cpu_ref = create_cpu_backend();
+	CHECK(cpu_fq->load_model(*s_fitq, cfg, 0u, 1u, true, true) == 0, "cpu_fq MoE load_model");
+	CHECK(cpu_ref->load_model(s_ref, cfg, 0u, 1u, true, true) == 0, "cpu_ref MoE load_model");
+	CHECK(cpu_fq->alloc_state(32u) == 0 && cpu_ref->alloc_state(32u) == 0, "MoE alloc_state");
+
+	const int32_t prefill_toks[4] = {2, 11, 23, 41};
+	std::vector<float> l_fq(V, 0.0f), l_ref(V, 0.0f);
+	CHECK(cpu_fq->embed_tokens(prefill_toks, 4u) == 0 &&
+	      cpu_fq->run_layer_range(0u, 1u, 0u, 4u) == 0 &&
+	      cpu_fq->final_norm_and_lm_head(4u, true, l_fq.data()) == 0, "MoE fq prefill");
+	CHECK(cpu_ref->embed_tokens(prefill_toks, 4u) == 0 &&
+	      cpu_ref->run_layer_range(0u, 1u, 0u, 4u) == 0 &&
+	      cpu_ref->final_norm_and_lm_head(4u, true, l_ref.data()) == 0, "MoE ref prefill");
+
+	float max_pre = 0.0f;
+	for (uint32_t i = 0u; i < V; i++) {
+		CHECK(std::isfinite(l_fq[i]) && std::isfinite(l_ref[i]), "non-finite MoE prefill logit");
+		max_pre = std::max(max_pre, std::fabs(l_fq[i] - l_ref[i]));
+	}
+	CHECK(max_pre < 1e-4f, "MoE FITQ prefill max_abs >= 1e-4");
+	CHECK(argmax_f32(l_fq) == argmax_f32(l_ref), "MoE FITQ prefill argmax mismatch");
+
+	const int32_t dec_tok = 7;
+	CHECK(cpu_fq->embed_tokens(&dec_tok, 1u) == 0 &&
+	      cpu_fq->run_layer_range(0u, 1u, 4u, 1u) == 0 &&
+	      cpu_fq->final_norm_and_lm_head(1u, true, l_fq.data()) == 0, "MoE fq decode");
+	CHECK(cpu_ref->embed_tokens(&dec_tok, 1u) == 0 &&
+	      cpu_ref->run_layer_range(0u, 1u, 4u, 1u) == 0 &&
+	      cpu_ref->final_norm_and_lm_head(1u, true, l_ref.data()) == 0, "MoE ref decode");
+
+	float max_dec = 0.0f;
+	for (uint32_t i = 0u; i < V; i++) {
+		CHECK(std::isfinite(l_fq[i]) && std::isfinite(l_ref[i]), "non-finite MoE decode logit");
+		max_dec = std::max(max_dec, std::fabs(l_fq[i] - l_ref[i]));
+	}
+	CHECK(max_dec < 1e-4f, "MoE FITQ decode max_abs >= 1e-4");
+	CHECK(argmax_f32(l_fq) == argmax_f32(l_ref), "MoE FITQ decode argmax mismatch");
+
+	std::printf("[PASS] fitq_cpu_e2e_qwen35_moe_mixed_experts (t2p5+t3p5+t4+plain8, prefill=%.3e, decode=%.3e)\n",
+		    max_pre, max_dec);
 }
 
 } /* namespace */
@@ -451,6 +1392,10 @@ int main()
 {
 	test_fitq_normative_19_vectors();
 	test_fitq_rotation_and_cpu_ops();
+	test_fitq_store_conformance_and_refusals();
+	run_dense_qwen3_e2e(false);
+	run_dense_qwen3_e2e(true);
+	test_fitq_cpu_e2e_qwen35_moe_mixed_experts_parity();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_fitq: %d failure(s)\n", g_fails);
 		return 1;
