@@ -123,8 +123,10 @@ jobs:
 
       - name: Install external macrdna SDK (latest release)
         run: |
-          brew install trozzelle/tap/macrdna
-          macrdna version
+          curl -fsSL https://github.com/trozzelle/macrdna/releases/latest/download/install.sh | sh -s -- --prefix "$HOME/.local/macrdna" --bin-dir "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "MACRDNA_HOME=$HOME/.local/macrdna" >> "$GITHUB_ENV"
+          "$HOME/.local/bin/macrdna" version
 
       - name: Install optional HIP kernel compiler dependencies
         if: steps.meta.outputs.include_hip == 'true'
