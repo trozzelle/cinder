@@ -190,7 +190,6 @@ check-format-seams:
 	bash scripts/check-format-seams.sh --self-test
 ASAN_DIR         := build/asan
 ASAN_OBJ_DIR     := $(ASAN_DIR)/obj
-ASAN_CFLAGS      := $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -MMD -MP
 ASAN_CXXFLAGS    := $(MACOS_MIN_FLAG) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Iengine -MMD -MP $(MACRDNA_METAL_CFLAGS)
 ASAN_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -Ibuild/engine
 ASAN_LDFLAGS     := $(MACOS_MIN_FLAG) -fsanitize=address,undefined
@@ -273,10 +272,6 @@ ASAN_REL_METAL_OBJS := \
 	$(ENGINE_OBJ_DIR)/backend_metal.o \
 	$(ENGINE_OBJ_DIR)/inkling2_metal.o
 
-$(ASAN_OBJ_DIR)/src_%.o: src/%.c
-	@mkdir -p $(ASAN_OBJ_DIR)
-	$(CC) $(ASAN_CFLAGS) -c $< -o $@
-
 $(ASAN_OBJ_DIR)/engine_%.o: engine/%.cpp | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
@@ -292,10 +287,6 @@ $(ASAN_OBJ_DIR)/cli_cinder_paths.o: src/cli/cinder_paths.cpp $(CINDER_VERSION_ST
 $(ASAN_OBJ_DIR)/cli_%.o: src/cli/%.cpp
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
-
-$(ASAN_OBJ_DIR)/test_c_%.o: tests/%.c
-	@mkdir -p $(ASAN_OBJ_DIR)
-	$(CC) $(ASAN_CFLAGS) -c $< -o $@
 
 $(ASAN_OBJ_DIR)/test_cpp_%.o: tests/%.cpp | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)

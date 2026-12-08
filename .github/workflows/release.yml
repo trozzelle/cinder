@@ -16,7 +16,7 @@ on:
         default: true
         type: boolean
       include_hip:
-        description: 'Include ROCm HIP 7 runtime and R9700 HSACO kernels in the release tarball'
+        description: 'Include precompiled R9700 gfx1201 HSACO kernels (r9700_ops.hsaco) in the release tarball'
         required: false
         default: true
         type: boolean
@@ -84,7 +84,7 @@ jobs:
             is_prerelease="true"
           fi
 
-          # Tagged releases always ship HIP 7 + r9700_ops.hsaco; manual runs follow the input.
+          # Tagged releases always ship precompiled r9700_ops.hsaco; manual runs follow the input.
           include_hip="false"
           if [[ "$EVENT_NAME" == "push" || "$INPUT_INCLUDE_HIP" == "true" ]]; then
             include_hip="true"

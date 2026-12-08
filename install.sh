@@ -75,6 +75,13 @@ detect_macrdna_prefix() {
     printf '%s' "${MACRDNA_HOME%/}"
     return 0
   fi
+  if command -v pkg-config >/dev/null 2>&1; then
+    p="$(pkg-config --variable=prefix macrdna-metal 2>/dev/null || true)"
+    if [[ -n "$p" && -f "$p/lib/libmacrdna_metal.dylib" ]]; then
+      printf '%s' "${p%/}"
+      return 0
+    fi
+  fi
   if command -v macrdna >/dev/null 2>&1; then
     p="$(macrdna sdk prefix 2>/dev/null || true)"
     if [[ -n "$p" && -f "$p/lib/libmacrdna_metal.dylib" ]]; then

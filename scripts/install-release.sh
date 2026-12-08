@@ -15,6 +15,19 @@
 
 set -eu
 
+if [ -n "${HOMEBREW_PREFIX:-}" ] && [ -d "${HOMEBREW_PREFIX}/bin" ]; then
+  PATH="${HOMEBREW_PREFIX}/bin:${PATH}"
+fi
+for _p in /opt/homebrew/bin /usr/local/bin "${HOME}/.local/bin"; do
+  if [ -d "$_p" ]; then
+    case ":$PATH:" in
+      *":$_p:"*) ;;
+      *) PATH="${_p}:${PATH}" ;;
+    esac
+  fi
+done
+export PATH
+
 DEFAULT_REPO="@GITHUB_REPO@"
 DEFAULT_VERSION="@VERSION@"
 
@@ -76,6 +89,22 @@ detect_macrdna_prefix() {
   if [ -n "${MACRDNA_HOME:-}" ] && [ -f "${MACRDNA_HOME%/}/lib/libmacrdna_metal.dylib" ]; then
     printf '%s' "${MACRDNA_HOME%/}"
     return 0
+  fi
+  if command -v pkg-config >/dev/null 2>&1; then
+    _p="$(pkg-config --variable=prefix macrdna-metal 2>/dev/null || true)"
+    _p="${_p%/}"
+    if [ -n "$_p" ] && [ -f "${_p}/lib/libmacrdna_metal.dylib" ]; then
+      printf '%s' "$_p"
+      return 0
+    fi
+  fi
+  if command -v macrdna >/dev/null 2>&1; then
+    _p="$(macrdna sdk prefix 2>/dev/null || true)"
+    _p="${_p%/}"
+    if [ -n "$_p" ] && [ -f "${_p}/lib/libmacrdna_metal.dylib" ]; then
+      printf '%s' "$_p"
+      return 0
+    fi
   fi
   for _cand in \
     "${HOME}/.local/macrdna" \
@@ -202,8 +231,12 @@ if [ -z "$MACRDNA_PREFIX" ] && [ "$NO_DEPS" -eq 0 ]; then
     /usr/bin/curl -fsSL https://github.com/trozzelle/macrdna/releases/latest/download/install.sh | sh
   fi
   MACRDNA_PREFIX="$(detect_macrdna_prefix || true)"
+  if [ -z "$MACRDNA_PREFIX" ]; then
+    die "macrdna installation finished, but libmacrdna_metal.dylib was not found; set MACRDNA_HOME and re-run"
+  fi
+elif [ -z "$MACRDNA_PREFIX" ] && [ "$NO_DEPS" -eq 1 ]; then
+  printf 'cinder-install: warning: macrdna was not detected (--no-deps). cinder-infer/cinder-serve require libmacrdna_metal.dylib from macrdna; re-run this installer after installing macrdna if it is placed outside /opt/homebrew/opt/macrdna/libexec or /opt/macrdna.\n' >&2
 fi
-
 WORK_DIR=""
 STAGE_DIR=""
 BACKUP_DIR=""

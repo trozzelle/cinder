@@ -240,6 +240,7 @@ if (( ! IS_DIST )) && [[ -n "$MACRDNA_PREFIX" ]] &&
    [[ -f "$MACRDNA_PREFIX/lib/libmacrdna_metal.dylib" ]]; then
   mkdir -p "$PREFIX/lib"
   ln -sfn "$MACRDNA_PREFIX/lib/libmacrdna_metal.dylib" "$PREFIX/lib/libmacrdna_metal.dylib"
+  track_file core "lib/libmacrdna_metal.dylib"
 fi
 
 # ---------------------------------------------------------------------------
