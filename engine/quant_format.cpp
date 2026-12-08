@@ -8,8 +8,8 @@
 #include "quant_format.h"
 #include "ggml_dequant.h"
 #include "quant_exl3.h"
+#include "quant_fitq.h"
 #include "quant_fp4.h"
-
 #include <array>
 #include <cerrno>
 #include <cmath>
@@ -1342,6 +1342,8 @@ const QuantCpuOps *find_quant_cpu_ops(WeightFormat fmt)
 		return &exl3_cpu_ops();
 	if (fmt == WeightFormat::Fp4)
 		return &fp4_cpu_ops();
+	if (fmt == WeightFormat::Fitq)
+		return &fitq_cpu_ops();
 	CustomQuantRegistry &reg = custom_registry();
 	std::lock_guard<std::mutex> lk(reg.mu);
 	for (size_t i = 0u; i < reg.count; i++) {
@@ -1362,7 +1364,8 @@ int register_quant_cpu_ops(const QuantCpuOps *ops)
 	    ops->format == WeightFormat::MlxAffine ||
 	    ops->format == WeightFormat::Fp8Block2D ||
 	    ops->format == WeightFormat::Exl3 ||
-	    ops->format == WeightFormat::Fp4)
+	    ops->format == WeightFormat::Fp4 ||
+	    ops->format == WeightFormat::Fitq)
 		return -EEXIST;
 	CustomQuantRegistry &reg = custom_registry();
 	std::lock_guard<std::mutex> lk(reg.mu);
