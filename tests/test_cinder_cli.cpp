@@ -261,7 +261,10 @@ void test_daemon_check_modes_and_json_probe()
 	}
 	{
 		EnvGuard sb("CINDER_MACRDNA_STAT_BIN", fail_script.c_str());
-		assert(probe_macrdnad("/tmp/any.sock", nullptr, 1500) == -ENOENT);
+		assert(probe_macrdnad(tmp + "/missing.sock", nullptr, 1500) == -ENOENT);
+		const std::string stale_sock = tmp + "/stale.sock";
+		touch_file(stale_sock, "");
+		assert(probe_macrdnad(stale_sock, nullptr, 1500) == -ECONNREFUSED);
 	}
 	{
 		EnvGuard sb("CINDER_MACRDNA_STAT_BIN", slow_script.c_str());

@@ -6,14 +6,18 @@
 #include "json.h"
 
 #include <cerrno>
+#include <chrono>
 #include <climits>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
+#include <poll.h>
 #include <sstream>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
-
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -233,6 +237,115 @@ InstallPaths resolve_current_install_paths()
 	return resolve_install_paths_from_exe(exe_path);
 }
 
+namespace {
+
+std::string run_probe_first_line(const std::vector<std::string> &argv, int timeout_ms = 500)
+{
+	if (argv.empty())
+		return {};
+	int pipefd[2] = {-1, -1};
+	if (::pipe(pipefd) != 0)
+		return {};
+	(void)::fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+	(void)::fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+	(void)::fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
+
+	pid_t pid = ::fork();
+	if (pid < 0) {
+		::close(pipefd[0]);
+		::close(pipefd[1]);
+		return {};
+	}
+	if (pid == 0) {
+		int devnull = ::open("/dev/null", O_RDWR);
+		if (devnull >= 0) {
+			::dup2(devnull, STDIN_FILENO);
+			::dup2(devnull, STDERR_FILENO);
+			if (devnull > STDERR_FILENO)
+				::close(devnull);
+		}
+		::dup2(pipefd[1], STDOUT_FILENO);
+		::close(pipefd[0]);
+		::close(pipefd[1]);
+		std::vector<char *> cargv;
+		cargv.reserve(argv.size() + 1u);
+		for (const auto &s : argv)
+			cargv.push_back(const_cast<char *>(s.c_str()));
+		cargv.push_back(nullptr);
+		::execvp(cargv[0], cargv.data());
+		::_exit(127);
+	}
+
+	::close(pipefd[1]);
+	const auto deadline = std::chrono::steady_clock::now() +
+			      std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 500);
+	std::string out;
+	bool timed_out = false;
+	bool eof = false;
+	while (!eof) {
+		const auto now = std::chrono::steady_clock::now();
+		if (now >= deadline) {
+			timed_out = true;
+			break;
+		}
+		const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+		struct pollfd pfd{};
+		pfd.fd     = pipefd[0];
+		pfd.events = POLLIN;
+		int prc = ::poll(&pfd, 1, static_cast<int>(rem_ms > 0 ? rem_ms : 1));
+		if (prc < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (prc == 0) {
+			timed_out = true;
+			break;
+		}
+		if ((pfd.revents & (POLLERR | POLLNVAL)) && !(pfd.revents & POLLIN))
+			break;
+		char buf[512];
+		for (;;) {
+			ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+			if (n > 0) {
+				if (out.size() < 4096u)
+					out.append(buf, static_cast<size_t>(n));
+				continue;
+			}
+			if (n == 0) {
+				eof = true;
+				break;
+			}
+			if (errno == EINTR)
+				continue;
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				break;
+			eof = true;
+			break;
+		}
+	}
+	::close(pipefd[0]);
+
+	int status = 0;
+	if (timed_out) {
+		(void)::kill(pid, SIGKILL);
+		while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+		return {};
+	}
+	while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+		return {};
+
+	size_t nl = out.find_first_of("\r\n");
+	if (nl != std::string::npos)
+		out.resize(nl);
+	while (!out.empty() && (out.back() == ' ' || out.back() == '\t'))
+		out.pop_back();
+	return out;
+}
+
+} /* namespace */
+
 std::string find_macrdna_prefix()
 {
 	auto strip_slashes = [](std::string s) {
@@ -240,30 +353,36 @@ std::string find_macrdna_prefix()
 			s.pop_back();
 		return s;
 	};
-	std::vector<std::string> candidates;
-	auto push_unique = [&](const std::string &cand) {
-		if (cand.empty())
-			return;
-		std::string clean = strip_slashes(cand);
-		for (const auto &cur : candidates) {
-			if (cur == clean)
-				return;
-		}
-		candidates.push_back(std::move(clean));
+	auto is_valid_prefix = [](const std::string &pfx) {
+		return !pfx.empty() &&
+		       (path_exists_file(pfx + "/lib/libmacrdna_metal.dylib") ||
+			path_exists_exec(pfx + "/bin/macrdna-stat"));
 	};
-	if (const char *env = std::getenv("MACRDNA_HOME"); env && env[0] != '\0')
-		push_unique(env);
+
+	if (const char *env = std::getenv("MACRDNA_HOME"); env && env[0] != '\0') {
+		std::string pfx = strip_slashes(env);
+		if (is_valid_prefix(pfx))
+			return pfx;
+	}
+	if (std::string pfx = strip_slashes(run_probe_first_line({"pkg-config", "--variable=prefix", "macrdna-metal"}));
+	    is_valid_prefix(pfx)) {
+		return pfx;
+	}
+	if (std::string pfx = strip_slashes(run_probe_first_line({"macrdna", "sdk", "prefix"}));
+	    is_valid_prefix(pfx)) {
+		return pfx;
+	}
+
+	std::vector<std::string> candidates;
 	if (const char *home = std::getenv("HOME"); home && home[0] != '\0')
-		push_unique(strip_slashes(home) + "/.local/macrdna");
-	push_unique("/opt/macrdna");
-	push_unique("/opt/homebrew/opt/macrdna/libexec");
-	push_unique("/usr/local/opt/macrdna/libexec");
+		candidates.push_back(strip_slashes(home) + "/.local/macrdna");
+	candidates.push_back("/opt/macrdna");
+	candidates.push_back("/opt/homebrew/opt/macrdna/libexec");
+	candidates.push_back("/usr/local/opt/macrdna/libexec");
 
 	for (const auto &pfx : candidates) {
-		if (path_exists_file(pfx + "/lib/libmacrdna_metal.dylib") ||
-		    path_exists_exec(pfx + "/bin/macrdna-stat")) {
+		if (is_valid_prefix(pfx))
 			return pfx;
-		}
 	}
 	return {};
 }

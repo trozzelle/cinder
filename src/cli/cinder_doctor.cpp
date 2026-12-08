@@ -54,6 +54,12 @@ int default_run_cmd(const std::vector<std::string> &argv, std::string &out)
 		return -e;
 	}
 	if (pid == 0) {
+		int devnull = ::open("/dev/null", O_RDONLY);
+		if (devnull >= 0) {
+			::dup2(devnull, STDIN_FILENO);
+			if (devnull > STDERR_FILENO)
+				::close(devnull);
+		}
 		::dup2(pipefd[1], STDOUT_FILENO);
 		::dup2(pipefd[1], STDERR_FILENO);
 		::close(pipefd[0]);
@@ -69,13 +75,18 @@ int default_run_cmd(const std::vector<std::string> &argv, std::string &out)
 
 	::close(pipefd[1]);
 	char buf[1024];
-	ssize_t n;
-	while ((n = ::read(pipefd[0], buf, sizeof(buf))) > 0) {
-		if (out.size() < 256u * 1024u)
-			out.append(buf, static_cast<size_t>(n));
+	for (;;) {
+		ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+		if (n > 0) {
+			if (out.size() < 256u * 1024u)
+				out.append(buf, static_cast<size_t>(n));
+			continue;
+		}
+		if (n < 0 && errno == EINTR)
+			continue;
+		break;
 	}
 	::close(pipefd[0]);
-
 	int status = 0;
 	while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
 	if (WIFEXITED(status))
@@ -321,10 +332,18 @@ int cmd_doctor(const InstallPaths &paths, const std::vector<std::string> &args)
 		const std::string &a = args[i];
 		if (a == "--json") {
 			json_out = true;
-		} else if (a == "--socket" && i + 1u < args.size()) {
+		} else if (a == "--socket") {
+			if (i + 1u >= args.size() || args[i + 1u].empty()) {
+				std::fprintf(stderr, "cinder doctor: --socket requires a non-empty path\n");
+				return 2;
+			}
 			sock = args[++i];
 		} else if (a.rfind("--socket=", 0u) == 0u) {
 			sock = a.substr(9u);
+			if (sock.empty()) {
+				std::fprintf(stderr, "cinder doctor: --socket requires a non-empty path\n");
+				return 2;
+			}
 		} else if (a == "-h" || a == "--help") {
 			std::printf(
 				"Usage: cinder doctor [--json] [--socket PATH]\n"

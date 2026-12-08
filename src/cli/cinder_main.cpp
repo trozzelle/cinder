@@ -195,6 +195,17 @@ int cmd_version(const InstallPaths &paths, const std::vector<std::string> &args)
 		root["layout"]  = (paths.mode == LayoutMode::Installed) ? "installed" : "in-tree";
 		root["root"]    = paths.root;
 		root["exe"]     = paths.exe_path;
+		JsonValue runtimes = JsonValue::make_array();
+		InstallManifest manifest;
+		if (!paths.manifest_path.empty() &&
+		    load_install_manifest(paths.manifest_path, manifest) == 0 &&
+		    !manifest.runtimes.empty()) {
+			for (const auto &rt : manifest.runtimes)
+				runtimes.push_back(rt.name);
+		} else {
+			runtimes.push_back("core");
+		}
+		root["runtimes"] = std::move(runtimes);
 		if (!macrdna_pfx.empty())
 			root["macrdna_prefix"] = macrdna_pfx;
 		else

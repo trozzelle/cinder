@@ -522,6 +522,16 @@ int parse_service_install_args(const std::vector<std::string> &args,
 			break;
 		} else if (a == "--socket") {
 			if (!need_val("--socket", cfg.socket_path)) return -EINVAL;
+			if (cfg.socket_path.empty()) {
+				err = "--socket requires a non-empty path";
+				return -EINVAL;
+			}
+		} else if (a.rfind("--socket=", 0u) == 0u) {
+			cfg.socket_path = a.substr(9u);
+			if (cfg.socket_path.empty()) {
+				err = "--socket requires a non-empty path";
+				return -EINVAL;
+			}
 		} else if (a == "--server") {
 			std::string v;
 			if (!need_val("--server", v)) return -EINVAL;
@@ -599,6 +609,8 @@ std::string render_cinder_serve_plist(const InstallPaths &raw_paths,
 	spec.exit_timeout = 30u;
 	spec.log_path     = logs_dir + "/cinder-serve.log";
 	spec.env_vars.emplace_back("MACRDNA_SOCKET", cfg.socket_path);
+	if (const char *macrdna_home = std::getenv("MACRDNA_HOME"); macrdna_home && macrdna_home[0] != '\0')
+		spec.env_vars.emplace_back("MACRDNA_HOME", macrdna_home);
 	const std::string hip_lib = find_hip_library(paths);
 	if (!hip_lib.empty())
 		spec.env_vars.emplace_back("CINDER_HIP_LIB", hip_lib);
@@ -657,7 +669,8 @@ std::string render_dock_agent_plist(const InstallPaths &raw_paths,
 	spec.log_path     = logs_dir + "/dock-agent.log";
 	spec.env_vars.emplace_back("PYTHONUNBUFFERED", "1");
 	spec.env_vars.emplace_back("MACRDNA_SOCKET", cfg.socket_path);
-
+	if (const char *macrdna_home = std::getenv("MACRDNA_HOME"); macrdna_home && macrdna_home[0] != '\0')
+		spec.env_vars.emplace_back("MACRDNA_HOME", macrdna_home);
 	std::string server_url;
 	if (cfg.server_kind != ServiceServerKind::None)
 		server_url = listen_to_client_url(cfg.listen_host, cfg.listen_port);
@@ -915,10 +928,27 @@ int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args)
 	if (sub == "status") {
 		std::string sock = default_socket_path();
 		for (size_t i = 0u; i < rest.size(); ++i) {
-			if (rest[i] == "--socket" && i + 1u < rest.size())
+			const std::string &a = rest[i];
+			if (a == "--socket") {
+				if (i + 1u >= rest.size() || rest[i + 1u].empty()) {
+					std::fprintf(stderr, "cinder service status: --socket requires a non-empty path\n");
+					return 2;
+				}
 				sock = rest[++i];
+			} else if (a.rfind("--socket=", 0u) == 0u) {
+				sock = a.substr(9u);
+				if (sock.empty()) {
+					std::fprintf(stderr, "cinder service status: --socket requires a non-empty path\n");
+					return 2;
+				}
+			} else if (a == "-h" || a == "--help") {
+				std::printf("Usage: cinder service status [--socket PATH]\n");
+				return 0;
+			} else {
+				std::fprintf(stderr, "cinder service status: unknown option '%s'\n", a.c_str());
+				return 2;
+			}
 		}
-
 		std::printf("=== launchd services ===\n");
 		const std::string dom = gui_domain();
 		for (const char *lbl : kServicesUp) {

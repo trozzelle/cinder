@@ -254,6 +254,8 @@ int probe_macrdnad(const std::string &sock_path,
 			timed_out = true;
 			break;
 		}
+		if ((pfd.revents & (POLLERR | POLLNVAL)) && !(pfd.revents & POLLIN))
+			break;
 		char chunk[1024];
 		for (;;) {
 			ssize_t n = ::read(pipefd[0], chunk, sizeof(chunk));
@@ -289,7 +291,7 @@ int probe_macrdnad(const std::string &sock_path,
 	}
 	while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
 	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-		return -ENOENT;
+		return (::access(sock_path.c_str(), F_OK) == 0) ? -ECONNREFUSED : -ENOENT;
 
 	DaemonTelemetry parsed;
 	int prc = parse_macrdna_stat_json(stdout_buf, parsed);
@@ -303,6 +305,14 @@ int probe_macrdnad(const std::string &sock_path,
 std::string format_daemon_unavailable_error(const std::string &sock_path, int rc)
 {
 	std::ostringstream oss;
+	if (find_macrdna_stat().empty()) {
+		oss << "cinder: macrdna-stat not found while probing " << sock_path
+		    << " (macrdna SDK is not installed or not in PATH).\n"
+		    << "Install and set up macrdna with:\n"
+		    << "  brew install trozzelle/tap/macrdna\n"
+		    << "  macrdna setup\n";
+		return oss.str();
+	}
 	oss << "cinder: macrdnad is not running or unreachable on " << sock_path;
 	if (rc != 0)
 		oss << " (" << std::strerror(rc < 0 ? -rc : rc) << ")";

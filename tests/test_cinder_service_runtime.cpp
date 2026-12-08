@@ -223,6 +223,15 @@ void test_service_install_arg_parsing()
 		assert(parse_service_install_args({"--no-server"}, cfg, err) == -EINVAL);
 	}
 
+	/* --socket=PATH accepted; empty --socket rejected */
+	{
+		ServiceInstallConfig cfg;
+		assert(parse_service_install_args({"--socket=/tmp/custom.sock", "--model", "/tmp/m.gguf"}, cfg, err) == 0);
+		assert(cfg.socket_path == "/tmp/custom.sock");
+		assert(parse_service_install_args({"--socket=", "--model", "/tmp/m.gguf"}, cfg, err) == -EINVAL);
+		assert(parse_service_install_args({"--socket", "", "--model", "/tmp/m.gguf"}, cfg, err) == -EINVAL);
+	}
+
 	/* Removed daemon/loom flags fail cleanly */
 	{
 		ServiceInstallConfig cfg;
@@ -257,6 +266,20 @@ void test_service_plist_environment_and_path()
 	{
 		EnvGuard sd("CINDER_SCOPE_DIR", nullptr);
 		assert(render_cinder_serve_plist(paths, cfg, logs_dir).find("CINDER_SCOPE_DIR") == std::string::npos);
+	}
+	{
+		EnvGuard mh("MACRDNA_HOME", "/custom/macrdna-sdk");
+		const std::string ps = render_cinder_serve_plist(paths, cfg, logs_dir);
+		const std::string pd = render_dock_agent_plist(paths, cfg, logs_dir);
+		assert(ps.find("<key>MACRDNA_HOME</key>") != std::string::npos);
+		assert(ps.find("<string>/custom/macrdna-sdk</string>") != std::string::npos);
+		assert(pd.find("<key>MACRDNA_HOME</key>") != std::string::npos);
+		assert(pd.find("<string>/custom/macrdna-sdk</string>") != std::string::npos);
+	}
+	{
+		EnvGuard mh("MACRDNA_HOME", nullptr);
+		assert(render_cinder_serve_plist(paths, cfg, logs_dir).find("MACRDNA_HOME") == std::string::npos);
+		assert(render_dock_agent_plist(paths, cfg, logs_dir).find("MACRDNA_HOME") == std::string::npos);
 	}
 	std::printf("  [PASS] LaunchAgent PATH and config environment forwarding\n");
 }

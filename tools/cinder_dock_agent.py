@@ -42,6 +42,13 @@ def default_macrdna_stat_bin() -> str:
     macrdna_home = os.environ.get("MACRDNA_HOME", "")
     if macrdna_home:
         prefixes.append(Path(macrdna_home))
+    for probe_cmd in (
+        ["pkg-config", "--variable=prefix", "macrdna-metal"],
+        ["macrdna", "sdk", "prefix"],
+    ):
+        probed = _run(probe_cmd, timeout=1.0).strip()
+        if probed:
+            prefixes.append(Path(probed))
     prefixes.extend([
         Path.home() / ".local" / "macrdna",
         Path("/opt/macrdna"),
