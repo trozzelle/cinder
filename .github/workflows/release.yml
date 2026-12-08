@@ -121,9 +121,14 @@ jobs:
           printf '' | xcrun metal -std=metal3.1 -x metal -c - -o /dev/null
           printf '' | xcrun metal -std=metal4.0 -x metal -c - -o /dev/null
 
-      - name: Install optional HIP build dependencies
+      - name: Install external macrdna SDK (latest release)
+        run: |
+          brew install trozzelle/tap/macrdna
+          macrdna version
+
+      - name: Install optional HIP kernel compiler dependencies
         if: steps.meta.outputs.include_hip == 'true'
-        run: brew install cmake ninja llvm@22 lld@22
+        run: brew install llvm@22 lld@22
 
       - name: Build release binaries
         env:
@@ -132,10 +137,8 @@ jobs:
         run: |
           set -euo pipefail
           NCPU="$(sysctl -n hw.ncpu)"
-          make -j"$NCPU" lib-cinder MACOS_MIN_VERSION="$MACOS_MIN_VERSION"
-          make -j"$NCPU" cli cinderd cinder-stat metal engine serve MACOS_MIN_VERSION="$MACOS_MIN_VERSION"
+          make -j"$NCPU" cli engine serve MACOS_MIN_VERSION="$MACOS_MIN_VERSION"
           if [[ "$INCLUDE_HIP" == "true" ]]; then
-            make hip MACOS_MIN_VERSION="$MACOS_MIN_VERSION"
             make engine-hsaco MACOS_MIN_VERSION="$MACOS_MIN_VERSION"
           fi
 
@@ -167,33 +170,17 @@ jobs:
 
           ARTIFACTS=(
             "$EXTRACTED/bin/cinder"
-            "$EXTRACTED/libexec/cinder/cinderd"
-            "$EXTRACTED/libexec/cinder/cinder-stat"
             "$EXTRACTED/libexec/cinder/cinder-infer"
             "$EXTRACTED/libexec/cinder/cinder-serve"
-            "$EXTRACTED/lib/libcinder_metal.dylib"
           )
           if [[ "$INCLUDE_HIP" == "true" ]]; then
-            ARTIFACTS+=(
-              "$EXTRACTED/lib/libamdhip64.dylib"
-              "$EXTRACTED/lib/libmlg_drm.dylib"
-              "$EXTRACTED/lib/libdrm_mlg.dylib"
-              "$EXTRACTED/libexec/cinder/hrx-info"
-            )
             test -s "$EXTRACTED/share/cinder/r9700_ops.hsaco"
           fi
 
-          # Verify license notices, external AMD firmware, and firmware-free cinderd binary.
-          for lic in LICENSE THIRD_PARTY_LICENSES.md GPL-2.0-only.txt Apache-2.0-WITH-LLVM-exception.txt NCSA-ROCm-Device-Libs.txt mac_linuxgpu-LICENSE.txt LICENSE.amdgpu.txt; do
+          # Verify license notices (pure MIT Cinder + NCSA rocm-device-libs for HSACO).
+          for lic in LICENSE THIRD_PARTY_LICENSES.md NCSA-ROCm-Device-Libs.txt; do
             test -s "$EXTRACTED/share/cinder/licenses/$lic"
           done
-          test -s "$EXTRACTED/share/cinder/firmware/amdgpu/LICENSE.amdgpu"
-          test -s "$EXTRACTED/share/cinder/firmware/amdgpu/WHENCE"
-          test -s "$EXTRACTED/share/cinder/firmware/amdgpu/gc_12_0_1_pfp.bin"
-          if nm "$EXTRACTED/libexec/cinder/cinderd" | grep -q 'fwblob_'; then
-            echo "error: cinderd unexpectedly embeds proprietary firmware rodata" >&2
-            exit 1
-          fi
 
           # Both Metal libraries must ship: the Xcode 26 toolchain is part of the build image.
           for metallib in metal_ops.metallib metal4_ops.metallib; do
@@ -220,10 +207,11 @@ jobs:
           done
 
           (cd /tmp && "$EXTRACTED/bin/cinder" --version | grep -qF "$VERSION")
-          (cd /tmp && "$EXTRACTED/bin/cinder" gpu --help | grep -qF "Usage: cinder gpu")
+          (cd /tmp && "$EXTRACTED/bin/cinder" doctor --help | grep -qF "Usage: cinder doctor")
+          (cd /tmp && "$EXTRACTED/libexec/cinder/cinder-infer" --help >/dev/null)
+          (cd /tmp && "$EXTRACTED/libexec/cinder/cinder-serve" --help >/dev/null)
 
           make test-cinder-install
-
       - name: Sign and notarize release archive
         id: sign
         env:
@@ -397,6 +385,11 @@ jobs:
       MACOS_MIN_VERSION: "15.0"
       SIGNED: ${{ needs.build.outputs.signed }}
     steps:
+      - name: Install external macrdna SDK (latest release)
+        run: |
+          brew install trozzelle/tap/macrdna
+          macrdna version
+
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -458,29 +451,23 @@ jobs:
           for metallib in metal_ops.metallib metal4_ops.metallib; do
             test -s "$EXTRACTED/share/cinder/$metallib"
           done
-          for lic in LICENSE THIRD_PARTY_LICENSES.md GPL-2.0-only.txt Apache-2.0-WITH-LLVM-exception.txt NCSA-ROCm-Device-Libs.txt mac_linuxgpu-LICENSE.txt LICENSE.amdgpu.txt; do
+          for lic in LICENSE THIRD_PARTY_LICENSES.md NCSA-ROCm-Device-Libs.txt; do
             test -s "$EXTRACTED/share/cinder/licenses/$lic"
           done
-          test -s "$EXTRACTED/share/cinder/firmware/amdgpu/LICENSE.amdgpu"
-          test -s "$EXTRACTED/share/cinder/firmware/amdgpu/gc_12_0_1_pfp.bin"
       - name: Smoke test on macOS 15
         run: |
           set -euo pipefail
           EXTRACTED="$PWD/verify/cinder-${VERSION}-macos-arm64"
           (cd /tmp && "$EXTRACTED/bin/cinder" --version | grep -qF "$VERSION")
-          (cd /tmp && "$EXTRACTED/bin/cinder" gpu --help | grep -qF "Usage: cinder gpu")
+          (cd /tmp && "$EXTRACTED/bin/cinder" doctor --help | grep -qF "Usage: cinder doctor")
+          (cd /tmp && "$EXTRACTED/libexec/cinder/cinder-infer" --help >/dev/null)
+          (cd /tmp && "$EXTRACTED/libexec/cinder/cinder-serve" --help >/dev/null)
           INST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/cinder-rel-inst.XXXXXX")"
           trap 'rm -rf "$INST_TMP"' EXIT
           CINDER_RELEASE_BASE_URL="file://$PWD/dist" \
-            sh dist/install.sh --prefix "$INST_TMP/prefix" --bin-dir "$INST_TMP/bin"
+            sh dist/install.sh --no-deps --prefix "$INST_TMP/prefix" --bin-dir "$INST_TMP/bin"
           (cd /tmp && "$INST_TMP/bin/cinder" --version | grep -qF "$VERSION")
-          LIBS=("$EXTRACTED/lib/libcinder_metal.dylib")
-          if [[ "$INCLUDE_HIP" == "true" ]]; then
-            LIBS+=("$EXTRACTED/lib/libamdhip64.dylib" "$EXTRACTED/lib/libamdhip64.7.dylib")
-          fi
-          for lib in "${LIBS[@]}"; do
-            python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)' "$lib"
-          done
+          (cd /tmp && "$INST_TMP/prefix/libexec/cinder/cinder-infer" --help >/dev/null)
       - name: Load metal_ops.metallib when a Metal device is available
         run: |
           set -euo pipefail

@@ -33,14 +33,22 @@ jobs:
           ruby --version
           echo "hw.ncpu=$(sysctl -n hw.ncpu)"
 
+      - name: Install external macrdna SDK (latest release)
+        run: |
+          brew install trozzelle/tap/macrdna
+          macrdna version
+
       - name: Check weight format encapsulation seams
         run: make check-format-seams
 
-      - name: Build cinder CLI
-        run: make -j"$(sysctl -n hw.ncpu)" cli
+      - name: Build cinder CLI and inference engine
+        run: make -j"$(sysctl -n hw.ncpu)" cli engine serve
 
       - name: Build all ASAN tests and run headless CPU suite
         run: make -j"$(sysctl -n hw.ncpu)" test-asan-cpu
+
+      - name: Run dock agent unit tests
+        run: python3 -m unittest tests/test_cinder_dock_agent.py
 
       - name: Verify installer, prefix relocatability, dist archive, and Homebrew formula
         run: make test-cinder-install
