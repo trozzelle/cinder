@@ -96,7 +96,7 @@ struct StateTransferOp {
 	size_t                             dev_byte_offset    = 0u;
 	size_t                             bytes              = 0u;
 	uint8_t                           *host_ptr           = nullptr;
-	const struct cinder_metal_buf_info *shared_info       = nullptr;
+	const struct macrdna_metal_buf_info *shared_info       = nullptr;
 	size_t                             shared_byte_offset = 0u;
 
 	/* QsaRepool fields: [pool_start, pool_end) */
@@ -209,7 +209,7 @@ public:
 				      uint32_t layer,
 				      uint32_t pos_start,
 				      uint32_t n_tokens,
-				      cinder_metal_buf_t *shared,
+				      macrdna_metal_buf_t *shared,
 				      size_t byte_offset,
 				      bool is_export,
 				      DeviceStateAdapter &adapter);

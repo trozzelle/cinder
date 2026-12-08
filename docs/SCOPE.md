@@ -435,7 +435,7 @@ Lists active and recent jobs from `/scope/api/jobs`, or cancels `JOB_ID` (defaul
 ### `--wait`, `--standalone`, and Signal Handling
 
 - **`--wait`:** Polls `/scope/api/jobs` using an adaptive ramp (`0, 50, 100, 250, 500 ms`), printing `[pct%] phase: step` lines until `outcome` becomes `"done"`, `"failed"`, or `"interrupted"`. Returns exit code `0` on `"done"` and `1` otherwise.
-- **`--standalone`:** Cannot be combined with `--url`, and requires `--model <MODEL>`. Optionally accepts `--mode <MODE>` and `--ctx <N>`. Probes `cinderd` if the mode requires HIP, binds an ephemeral loopback port (`127.0.0.1:0`), spawns a private `cinder-serve` process group pointing `CINDER_SCOPE_DIR` at the active Scope state directory, waits for `/health`, submits the job, waits for completion (implicitly enabling wait behavior), and terminates the ephemeral server cleanly on exit.
+- **`--standalone`:** Cannot be combined with `--url`, and requires `--model <MODEL>`. Optionally accepts `--mode <MODE>` and `--ctx <N>`. Probes `macrdnad` via `macrdna-stat --json` if the mode requires HIP, binds an ephemeral loopback port (`127.0.0.1:0`), spawns a private `cinder-serve` process group pointing `CINDER_SCOPE_DIR` at the active Scope state directory, waits for `/health`, submits the job, waits for completion (implicitly enabling wait behavior), and terminates the ephemeral server cleanly on exit.
 - **`SIGINT` / `SIGTERM`:** During `--wait` against an external server, sending `SIGINT` or `SIGTERM` dispatches `POST /scope/api/jobs/:id/cancel` and exits with `128 + sig`. In `--standalone` mode, the signal tears down the ephemeral `cinder-serve` process group (`SIGTERM` followed by `SIGKILL` fallback) and exits with `128 + sig`.
 
 ---

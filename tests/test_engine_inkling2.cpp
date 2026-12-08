@@ -11,7 +11,7 @@
  */
 
 #include "backend.h"
-#include "cinder_metal.h"
+#include <macrdna/metal.h>
 #include "ggml_dequant.h"
 #include "gguf.h"
 #include "hip_quant_ops.h"
@@ -752,26 +752,26 @@ public:
 	~ScopedSharedBuf()
 	{
 		if (buf_)
-			cinder_metal_buf_destroy(buf_);
+			macrdna_metal_buf_destroy(buf_);
 		if (mctx_)
-			cinder_metal_ctx_destroy(mctx_);
+			macrdna_metal_ctx_destroy(mctx_);
 	}
 	ScopedSharedBuf(const ScopedSharedBuf &) = delete;
 	ScopedSharedBuf &operator=(const ScopedSharedBuf &) = delete;
 
 	bool init(size_t min_bytes)
 	{
-		if (cinder_metal_ctx_create(&mctx_) != 0 || !mctx_)
+		if (macrdna_metal_ctx_create(&mctx_) != 0 || !mctx_)
 			return false;
-		const size_t sz = ((std::max<size_t>(min_bytes, CINDER_METAL_PAGE_SIZE) +
-				    CINDER_METAL_PAGE_SIZE - 1u) /
-				   CINDER_METAL_PAGE_SIZE) * CINDER_METAL_PAGE_SIZE;
+		const size_t sz = ((std::max<size_t>(min_bytes, MACRDNA_METAL_PAGE_SIZE) +
+				    MACRDNA_METAL_PAGE_SIZE - 1u) /
+				   MACRDNA_METAL_PAGE_SIZE) * MACRDNA_METAL_PAGE_SIZE;
 		void *raw = nullptr;
-		if (posix_memalign(&raw, CINDER_METAL_PAGE_SIZE, sz) != 0 || !raw)
+		if (posix_memalign(&raw, MACRDNA_METAL_PAGE_SIZE, sz) != 0 || !raw)
 			return false;
 		std::memset(raw, 0, sz);
 		auto free_raw = [](void *, void *ptr, size_t) { std::free(ptr); };
-		if (cinder_metal_buf_wrap(mctx_, raw, 0u, sz, CINDER_METAL_FLAG_ALLOW_STAGED,
+		if (macrdna_metal_buf_wrap(mctx_, raw, 0u, sz, MACRDNA_METAL_FLAG_ALLOW_STAGED,
 					  free_raw, nullptr, &buf_) != 0 || !buf_) {
 			std::free(raw);
 			return false;
@@ -780,12 +780,12 @@ public:
 		return true;
 	}
 
-	cinder_metal_buf_t *buf() const { return buf_; }
+	macrdna_metal_buf_t *buf() const { return buf_; }
 	size_t size() const { return size_; }
 
 private:
-	cinder_metal_ctx_t *mctx_ = nullptr;
-	cinder_metal_buf_t *buf_  = nullptr;
+	macrdna_metal_ctx_t *mctx_ = nullptr;
+	macrdna_metal_buf_t *buf_  = nullptr;
 	size_t              size_ = 0u;
 };
 
@@ -1127,7 +1127,7 @@ int run_expert_split_step(ComputeBackend &primary,
 			  const ModelConfig &cfg,
 			  uint32_t remote_start,
 			  uint32_t remote_end,
-			  cinder_metal_buf_t *shared,
+			  macrdna_metal_buf_t *shared,
 			  const std::vector<int32_t> &ids,
 			  uint32_t from,
 			  uint32_t to,
@@ -1357,7 +1357,7 @@ int run_layer_split_step(ComputeBackend &primary,
 			 ComputeBackend &secondary,
 			 const ModelConfig &cfg,
 			 const std::vector<Inkling2VisitSegment> &segs,
-			 cinder_metal_buf_t *shared,
+			 macrdna_metal_buf_t *shared,
 			 const std::vector<int32_t> &ids,
 			 uint32_t from,
 			 uint32_t to,
@@ -1533,8 +1533,8 @@ void test_cpu_layer_split_parity()
 	CHECK(pb1->read_hidden_from_shared(slab.buf(), 0u, 1u, false) == -EINVAL,
 	      "mismatched wire_f32 rejected");
 
-	struct cinder_metal_buf_info sinfo{};
-	CHECK(cinder_metal_buf_get_info(slab.buf(), &sinfo) == 0 && sinfo.cpu_ptr != nullptr,
+	struct macrdna_metal_buf_info sinfo{};
+	CHECK(macrdna_metal_buf_get_info(slab.buf(), &sinfo) == 0 && sinfo.cpu_ptr != nullptr,
 	      "slab info");
 	Inkling2BoundaryHeader orig_hdr{};
 	std::memcpy(&orig_hdr, sinfo.cpu_ptr, sizeof(orig_hdr));

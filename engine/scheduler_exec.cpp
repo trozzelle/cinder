@@ -102,7 +102,7 @@ size_t inkling2_boundary_payload_bytes(const ModelConfig &cfg,
 }
 
 
-int sync_shared_direction(cinder_metal_buf_t *shared,
+int sync_shared_direction(macrdna_metal_buf_t *shared,
 			  BackendKind src,
 			  BackendKind dst,
 			  size_t offset,
@@ -111,10 +111,10 @@ int sync_shared_direction(cinder_metal_buf_t *shared,
 	if (!shared || bytes == 0u)
 		return 0;
 	if (src == BackendKind::Metal && dst != BackendKind::Metal)
-		return cinder_metal_buf_sync_to_r9700(shared, offset, bytes);
+		return macrdna_metal_buf_sync_to_r9700(shared, offset, bytes);
 	if (src != BackendKind::Metal && dst == BackendKind::Metal)
-		return cinder_metal_buf_sync_to_metal(shared, offset, bytes);
-	cinder_metal_barrier_publish();
+		return macrdna_metal_buf_sync_to_metal(shared, offset, bytes);
+	macrdna_metal_barrier_publish();
 	return 0;
 }
 
@@ -516,15 +516,15 @@ double merged_intervals_us(std::vector<TimeInterval> intervals)
 	return total_us;
 }
 
-int ring_acquire_write_cancelable(cinder_metal_ring_t *ring,
+int ring_acquire_write_cancelable(macrdna_metal_ring_t *ring,
 				  std::atomic<bool> &failed,
-				  struct cinder_metal_ring_slot *out_slot)
+				  struct macrdna_metal_ring_slot *out_slot)
 {
 	constexpr uint64_t kPollNs = 10'000'000ULL; /* 10 ms */
 	for (;;) {
 		if (failed.load(std::memory_order_acquire))
 			return -ECANCELED;
-		int rc = cinder_metal_ring_acquire_write(ring, kPollNs, out_slot);
+		int rc = macrdna_metal_ring_acquire_write(ring, kPollNs, out_slot);
 		if (rc == 0)
 			return 0;
 		if (rc == -ETIMEDOUT || rc == -EAGAIN)
@@ -533,15 +533,15 @@ int ring_acquire_write_cancelable(cinder_metal_ring_t *ring,
 	}
 }
 
-int ring_acquire_read_cancelable(cinder_metal_ring_t *ring,
+int ring_acquire_read_cancelable(macrdna_metal_ring_t *ring,
 				 std::atomic<bool> &failed,
-				 struct cinder_metal_ring_slot *out_slot)
+				 struct macrdna_metal_ring_slot *out_slot)
 {
 	constexpr uint64_t kPollNs = 10'000'000ULL; /* 10 ms */
 	for (;;) {
 		if (failed.load(std::memory_order_acquire))
 			return -ECANCELED;
-		int rc = cinder_metal_ring_acquire_read(ring, kPollNs, out_slot);
+		int rc = macrdna_metal_ring_acquire_read(ring, kPollNs, out_slot);
 		if (rc == 0)
 			return 0;
 		if (rc == -ETIMEDOUT || rc == -EAGAIN)
@@ -1288,18 +1288,18 @@ void DualGpuEngine::ExecState::save_slot_checkpoint(SlotCtx &slot,
 		if (is_mtp) {
 			if (!slot.mtp_has_prev_h || !eng_.shared_)
 				return;
-			struct cinder_metal_buf_info bi{};
+			struct macrdna_metal_buf_info bi{};
 			const size_t h_row_bytes =
 				static_cast<size_t>(eng_.cfg_.mtp_hidden_dim()) *
 				(eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t));
-			if (cinder_metal_buf_get_info(eng_.shared_, &bi) != 0 ||
+			if (macrdna_metal_buf_get_info(eng_.shared_, &bi) != 0 ||
 			    !bi.cpu_ptr || mtp_h_offset > bi.size ||
 			    bi.size - mtp_h_offset < h_row_bytes)
 				return;
 			if (eng_.primary_->kind() == BackendKind::Metal &&
 			    eng_.secondary_->kind() == BackendKind::Metal &&
 			    !bi.is_zero_copy) {
-				if (cinder_metal_buf_sync_to_r9700(eng_.shared_, mtp_h_offset, h_row_bytes) != 0)
+				if (macrdna_metal_buf_sync_to_r9700(eng_.shared_, mtp_h_offset, h_row_bytes) != 0)
 					return;
 			}
 			const auto *src = static_cast<const uint8_t *>(bi.cpu_ptr) + mtp_h_offset;
@@ -1565,8 +1565,8 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 				(is_hybrid && sec_has_kv) ? (pinned_sec >> kKvBlockShift) : 0u);
 		}
 		if (rrc == 0 && is_mtp_spec && eng_.shared_) {
-			struct cinder_metal_buf_info bi{};
-			rrc = cinder_metal_buf_get_info(eng_.shared_, &bi);
+			struct macrdna_metal_buf_info bi{};
+			rrc = macrdna_metal_buf_get_info(eng_.shared_, &bi);
 			if (rrc == 0 && (!bi.cpu_ptr || bi.size < expected_h_row_bytes))
 				rrc = -EIO;
 			if (rrc == 0) {
@@ -2121,7 +2121,7 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 					eng_.secondary_->reset_slot(0u);
 			}
 			if (eng_.opts_.mode == ExecMode::PrefillDecode && eng_.ring_)
-				(void)cinder_metal_ring_reset(eng_.ring_);
+				(void)macrdna_metal_ring_reset(eng_.ring_);
 		}
 
 		const uint32_t prompt_len = slot.stats.prompt_tokens;
@@ -2154,12 +2154,12 @@ int DualGpuEngine::ExecState::run_layer_split_handoff_between(ComputeBackend *sr
 								  std::string *err)
 {
 	const uint32_t dir = (src->kind() == BackendKind::Metal)
-				     ? CINDER_METAL_DIR_METAL_TO_R9700
-				     : CINDER_METAL_DIR_R9700_TO_METAL;
+				     ? MACRDNA_METAL_DIR_METAL_TO_R9700
+				     : MACRDNA_METAL_DIR_R9700_TO_METAL;
 
 	const auto th0 = SteadyClock::now();
-	struct cinder_metal_ring_slot wslot{};
-	int rc = cinder_metal_ring_acquire_write(eng_.ring_, UINT64_MAX, &wslot);
+	struct macrdna_metal_ring_slot wslot{};
+	int rc = macrdna_metal_ring_acquire_write(eng_.ring_, UINT64_MAX, &wslot);
 	if (rc == 0 && payload_bytes > wslot.capacity)
 		rc = -EINVAL;
 	if (rc == 0)
@@ -2171,22 +2171,22 @@ int DualGpuEngine::ExecState::run_layer_split_handoff_between(ComputeBackend *sr
 		 * info.cpu_ptr; pass 0 sync bytes so staged ring sync never copies
 		 * mtl_buffer over cpu_ptr while keeping publish/acquire barriers. */
 		const size_t sync_bytes = eng_.cfg_.is_inkling2() ? 0u : payload_bytes;
-		rc = cinder_metal_ring_publish(eng_.ring_, wslot.slot_index, sync_bytes, dir, seq_tag);
+		rc = macrdna_metal_ring_publish(eng_.ring_, wslot.slot_index, sync_bytes, dir, seq_tag);
 	}
-	struct cinder_metal_ring_slot rslot{};
+	struct macrdna_metal_ring_slot rslot{};
 	if (rc == 0)
-		rc = cinder_metal_ring_acquire_read(eng_.ring_, UINT64_MAX, &rslot);
+		rc = macrdna_metal_ring_acquire_read(eng_.ring_, UINT64_MAX, &rslot);
 	if (rc == 0)
 		rc = dst->bind_thread();
 	if (rc == 0)
 		rc = dst->read_hidden_from_shared(eng_.shared_, rslot.byte_offset, n_tokens, eng_.opts_.wire_f32);
 	if (rc == 0)
-		rc = cinder_metal_ring_release_read(eng_.ring_, rslot.slot_index);
+		rc = macrdna_metal_ring_release_read(eng_.ring_, rslot.slot_index);
 	const auto th1 = SteadyClock::now();
 
 	if (rc != 0) {
 		eng_.sync_backends();
-		(void)cinder_metal_ring_reset(eng_.ring_);
+		(void)macrdna_metal_ring_reset(eng_.ring_);
 		set_err(err, "batched layer-split ring handoff failed (" + std::to_string(rc) + ")");
 		return rc;
 	}
@@ -2317,7 +2317,7 @@ int DualGpuEngine::ExecState::run_expert_split_layers(const BatchItem *items,
 			/* Route metadata (MoeRouteHeader + IDs + weights) is always CPU-written
 			 * and CPU-read; publish CPU stores rather than syncing mtl_buffer over
 			 * cpu_ptr (which would corrupt routes under --force-staged). */
-			cinder_metal_barrier_publish();
+			macrdna_metal_barrier_publish();
 
 			const auto th0 = SteadyClock::now();
 			uint64_t my_gen = 0u;
@@ -2371,8 +2371,8 @@ int DualGpuEngine::ExecState::run_expert_split_layers(const BatchItem *items,
 int DualGpuEngine::ExecState::run_mtp_prefill_chunk(SlotCtx &slot, uint32_t p, uint32_t n)
 {
 	const auto &prompt_ids = slot.item.req.prompt_ids;
-	struct cinder_metal_buf_info pf_info{};
-	int rc = cinder_metal_buf_get_info(eng_.shared_, &pf_info);
+	struct macrdna_metal_buf_info pf_info{};
+	int rc = macrdna_metal_buf_get_info(eng_.shared_, &pf_info);
 	if (rc == 0 && !pf_info.cpu_ptr)
 		rc = -EIO;
 	const size_t elem_bytes  = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
@@ -2411,7 +2411,7 @@ int DualGpuEngine::ExecState::run_mtp_prefill_chunk(SlotCtx &slot, uint32_t p, u
 		if (eng_.primary_->kind() == BackendKind::Metal &&
 		    eng_.secondary_->kind() == BackendKind::Metal &&
 		    !pf_info.is_zero_copy) {
-			rc = cinder_metal_buf_sync_to_r9700(eng_.shared_, last_row_off, h_row_bytes);
+			rc = macrdna_metal_buf_sync_to_r9700(eng_.shared_, last_row_off, h_row_bytes);
 		}
 		if (rc == 0) {
 			std::memmove(pf_info.cpu_ptr,
@@ -2459,12 +2459,12 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
 	const uint32_t chunk = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
 	const uint32_t dir = (eng_.primary_->kind() == BackendKind::Metal)
-				     ? CINDER_METAL_DIR_METAL_TO_R9700
-				     : CINDER_METAL_DIR_R9700_TO_METAL;
+				     ? MACRDNA_METAL_DIR_METAL_TO_R9700
+				     : MACRDNA_METAL_DIR_R9700_TO_METAL;
 	const size_t slot_stride = eng_.prefill_decode_slot_stride_;
 
 	if (eng_.ring_)
-		(void)cinder_metal_ring_reset(eng_.ring_);
+		(void)macrdna_metal_ring_reset(eng_.ring_);
 
 	struct StateJob {
 		uint32_t layer;
@@ -2548,7 +2548,7 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 
 				const auto [jb, je] = layer_job_range[l];
 				for (size_t j = jb; j < je; j++) {
-					struct cinder_metal_ring_slot rslot{};
+					struct macrdna_metal_ring_slot rslot{};
 					rc = ring_acquire_write_cancelable(eng_.ring_, failed, &rslot);
 					if (rc != 0) {
 						if (prod_rc == 0 && rc != -ECANCELED)
@@ -2564,7 +2564,7 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 					if (rc == 0)
 						rc = eng_.primary_->sync();
 					if (rc == 0)
-						rc = cinder_metal_ring_publish(eng_.ring_, rslot.slot_index,
+						rc = macrdna_metal_ring_publish(eng_.ring_, rslot.slot_index,
 									       jobs[j].bytes, dir, j);
 					const auto tx1 = SteadyClock::now();
 					prod_intervals.emplace_back(tx0, tx1);
@@ -2595,7 +2595,7 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 				return;
 			}
 			for (size_t k = 0u; k < jobs.size(); k++) {
-				struct cinder_metal_ring_slot rslot{};
+				struct macrdna_metal_ring_slot rslot{};
 				rc = ring_acquire_read_cancelable(eng_.ring_, failed, &rslot);
 				if (rc != 0) {
 					if (cons_rc == 0 && rc != -ECANCELED)
@@ -2606,7 +2606,7 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 
 				const size_t j = static_cast<size_t>(rslot.tag);
 				if (j >= jobs.size()) {
-					(void)cinder_metal_ring_release_read(eng_.ring_, rslot.slot_index);
+					(void)macrdna_metal_ring_release_read(eng_.ring_, rslot.slot_index);
 					cons_rc = -EIO;
 					failed.store(true, std::memory_order_release);
 					return;
@@ -2621,7 +2621,7 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 				const auto tx1 = SteadyClock::now();
 				cons_intervals.emplace_back(tx0, tx1);
 
-				int rel_rc = cinder_metal_ring_release_read(eng_.ring_, rslot.slot_index);
+				int rel_rc = macrdna_metal_ring_release_read(eng_.ring_, rslot.slot_index);
 				if (rc == 0 && rel_rc != 0)
 					rc = rel_rc;
 				if (rc != 0) {
@@ -2637,13 +2637,13 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 
 		if (is_cancelled_any(slot.item.req)) {
 			eng_.sync_backends();
-			(void)cinder_metal_ring_reset(eng_.ring_);
+			(void)macrdna_metal_ring_reset(eng_.ring_);
 			cancelled_out = true;
 			return 0;
 		}
 		if (failed.load(std::memory_order_acquire) || prod_rc != 0 || cons_rc != 0) {
 			eng_.sync_backends();
-			(void)cinder_metal_ring_reset(eng_.ring_);
+			(void)macrdna_metal_ring_reset(eng_.ring_);
 			int rc = prod_rc != 0 ? prod_rc : (cons_rc != 0 ? cons_rc : -EIO);
 			set_err(err, "prefill-decode overlapped prefill failed (" + std::to_string(rc) + ")");
 			return rc;
@@ -2703,7 +2703,7 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 					}
 					return;
 				}
-				struct cinder_metal_ring_slot rslot{};
+				struct macrdna_metal_ring_slot rslot{};
 				trc = ring_acquire_write_cancelable(eng_.ring_, failed, &rslot);
 				if (trc != 0) {
 					if (prod_rc == 0 && trc != -ECANCELED)
@@ -2717,7 +2717,7 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 				if (trc == 0)
 					trc = eng_.primary_->sync();
 				if (trc == 0)
-					trc = cinder_metal_ring_publish(eng_.ring_, rslot.slot_index,
+					trc = macrdna_metal_ring_publish(eng_.ring_, rslot.slot_index,
 									jobs[j].bytes, dir, j);
 				if (trc != 0) {
 					prod_rc = trc;
@@ -2735,7 +2735,7 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 				return;
 			}
 			for (size_t k = 0u; k < jobs.size(); k++) {
-				struct cinder_metal_ring_slot rslot{};
+				struct macrdna_metal_ring_slot rslot{};
 				trc = ring_acquire_read_cancelable(eng_.ring_, failed, &rslot);
 				if (trc != 0) {
 					if (cons_rc == 0 && trc != -ECANCELED)
@@ -2745,7 +2745,7 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 				}
 				const size_t j = static_cast<size_t>(rslot.tag);
 				if (j >= jobs.size()) {
-					(void)cinder_metal_ring_release_read(eng_.ring_, rslot.slot_index);
+					(void)macrdna_metal_ring_release_read(eng_.ring_, rslot.slot_index);
 					cons_rc = -EIO;
 					failed.store(true, std::memory_order_release);
 					return;
@@ -2755,7 +2755,7 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 									  rslot.byte_offset);
 				if (trc == 0)
 					trc = eng_.secondary_->sync();
-				int rel_rc = cinder_metal_ring_release_read(eng_.ring_, rslot.slot_index);
+				int rel_rc = macrdna_metal_ring_release_read(eng_.ring_, rslot.slot_index);
 				if (trc == 0 && rel_rc != 0)
 					trc = rel_rc;
 				if (trc != 0) {
@@ -2772,13 +2772,13 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 
 		if (is_cancelled_any(slot.item.req)) {
 			eng_.sync_backends();
-			(void)cinder_metal_ring_reset(eng_.ring_);
+			(void)macrdna_metal_ring_reset(eng_.ring_);
 			cancelled_out = true;
 			return 0;
 		}
 		if (failed.load(std::memory_order_acquire) || prod_rc != 0 || cons_rc != 0) {
 			eng_.sync_backends();
-			(void)cinder_metal_ring_reset(eng_.ring_);
+			(void)macrdna_metal_ring_reset(eng_.ring_);
 			int trc = prod_rc != 0 ? prod_rc : (cons_rc != 0 ? cons_rc : -EIO);
 			set_err(err, "prefill-decode state transfer failed (" + std::to_string(trc) + ")");
 			return trc;
@@ -2827,8 +2827,8 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 	const size_t elem_bytes     = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
 	const size_t res_dim        = eng_.cfg_.residual_dim();
 	const uint32_t dir          = (eng_.primary_->kind() == BackendKind::Metal)
-					      ? CINDER_METAL_DIR_METAL_TO_R9700
-					      : CINDER_METAL_DIR_R9700_TO_METAL;
+					      ? MACRDNA_METAL_DIR_METAL_TO_R9700
+					      : MACRDNA_METAL_DIR_R9700_TO_METAL;
 	std::atomic<bool> failed{false};
 	int prod_rc = 0;
 	int cons_rc = 0;
@@ -2874,7 +2874,7 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 				return;
 			}
 
-			struct cinder_metal_ring_slot rslot{};
+			struct macrdna_metal_ring_slot rslot{};
 			rc = ring_acquire_write_cancelable(eng_.ring_, failed, &rslot);
 			if (rc != 0) {
 				if (prod_rc == 0 && rc != -ECANCELED)
@@ -2899,7 +2899,7 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 				const uint64_t tag = (static_cast<uint64_t>(p) << 32) |
 						     static_cast<uint64_t>(n);
 				const size_t sync_bytes = is_ink2 ? 0u : payload;
-				rc = cinder_metal_ring_publish(eng_.ring_, rslot.slot_index, sync_bytes, dir, tag);
+				rc = macrdna_metal_ring_publish(eng_.ring_, rslot.slot_index, sync_bytes, dir, tag);
 			}
 			const auto th1 = SteadyClock::now();
 			prod_intervals.emplace_back(th0, th1);
@@ -2921,7 +2921,7 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 			return;
 		}
 		for (uint32_t c = 0u; c < n_chunks; c++) {
-			struct cinder_metal_ring_slot rslot{};
+			struct macrdna_metal_ring_slot rslot{};
 			rc = ring_acquire_read_cancelable(eng_.ring_, failed, &rslot);
 			if (rc != 0) {
 				if (cons_rc == 0 && rc != -ECANCELED)
@@ -2941,7 +2941,7 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 			const auto th1 = SteadyClock::now();
 			cons_intervals.emplace_back(th0, th1);
 
-			int rel_rc = cinder_metal_ring_release_read(eng_.ring_, rslot.slot_index);
+			int rel_rc = macrdna_metal_ring_release_read(eng_.ring_, rslot.slot_index);
 			if (rc == 0 && rel_rc != 0)
 				rc = rel_rc;
 
@@ -2974,13 +2974,13 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 
 	if (is_cancelled_any(slot.item.req)) {
 		eng_.sync_backends();
-		(void)cinder_metal_ring_reset(eng_.ring_);
+		(void)macrdna_metal_ring_reset(eng_.ring_);
 		cancelled_out = true;
 		return 0;
 	}
 	if (failed.load(std::memory_order_acquire) || prod_rc != 0 || cons_rc != 0) {
 		eng_.sync_backends();
-		(void)cinder_metal_ring_reset(eng_.ring_);
+		(void)macrdna_metal_ring_reset(eng_.ring_);
 		int rc = prod_rc != 0 ? prod_rc : (cons_rc != 0 ? cons_rc : -EIO);
 		set_err(err, "layer-split pipelined prefill failed (" + std::to_string(rc) + ")");
 		return rc;
@@ -3470,7 +3470,7 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 	const uint32_t max_pkt_k  = is_mtp
 					    ? eng_.opts_.draft_tokens
 					    : static_cast<uint32_t>(
-						      (CINDER_METAL_PAGE_SIZE - sizeof(uint32_t)) /
+						      (MACRDNA_METAL_PAGE_SIZE - sizeof(uint32_t)) /
 						      sizeof(int32_t));
 	uint32_t K = std::min<uint32_t>(
 		{eng_.opts_.draft_tokens, remaining, ctx_left > 1u ? (ctx_left - 1u) : 0u, max_pkt_k});

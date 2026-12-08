@@ -885,7 +885,7 @@ public:
 		return 0;
 	}
 
-	int write_hidden_to_shared(cinder_metal_buf_t *shared,
+	int write_hidden_to_shared(macrdna_metal_buf_t *shared,
 				   size_t byte_offset,
 				   uint32_t n_tokens,
 				   bool wire_f32) override
@@ -893,8 +893,8 @@ public:
 		if (!shared || n_tokens == 0u)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info;
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info;
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
@@ -910,7 +910,7 @@ public:
 		return 0;
 	}
 
-	int read_hidden_from_shared(cinder_metal_buf_t *shared,
+	int read_hidden_from_shared(macrdna_metal_buf_t *shared,
 				    size_t byte_offset,
 				    uint32_t n_tokens,
 				    bool wire_f32) override
@@ -918,8 +918,8 @@ public:
 		if (!shared || n_tokens == 0u)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info;
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info;
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
@@ -943,7 +943,7 @@ public:
 	int export_layer_state(uint32_t layer,
 			       uint32_t pos_start,
 			       uint32_t n_tokens,
-			       cinder_metal_buf_t *shared,
+			       macrdna_metal_buf_t *shared,
 			       size_t byte_offset) override
 	{
 		return state_coord_.transfer_layer_state(
@@ -953,7 +953,7 @@ public:
 	int import_layer_state(uint32_t layer,
 			       uint32_t pos_start,
 			       uint32_t n_tokens,
-			       cinder_metal_buf_t *shared,
+			       macrdna_metal_buf_t *shared,
 			       size_t byte_offset) override
 	{
 		return state_coord_.transfer_layer_state(
@@ -987,7 +987,7 @@ public:
 					   uint32_t n_tokens,
 					   uint32_t remote_exp_start,
 					   uint32_t remote_exp_end,
-					   cinder_metal_buf_t *shared,
+					   macrdna_metal_buf_t *shared,
 					   size_t in_offset,
 					   size_t route_offset,
 					   bool wire_f32,
@@ -1015,7 +1015,7 @@ public:
 		if (hidden_.size() < static_cast<size_t>(n_tokens) * res_dim)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info;
+		struct macrdna_metal_buf_info info;
 		int vrc = validate_split_moe_shared(shared, n_tokens, in_offset, route_offset, wire_f32, info);
 		if (vrc != 0)
 			return vrc;
@@ -1066,7 +1066,7 @@ public:
 					      uint32_t n_items,
 					      uint32_t remote_exp_start,
 					      uint32_t remote_exp_end,
-					      cinder_metal_buf_t *shared,
+					      macrdna_metal_buf_t *shared,
 					      size_t in_offset,
 					      size_t route_offset,
 					      bool wire_f32,
@@ -1099,7 +1099,7 @@ public:
 		if (hidden_.size() < static_cast<size_t>(n_items) * res_dim)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info;
+		struct macrdna_metal_buf_info info;
 		vrc = validate_split_moe_shared(shared, n_items, in_offset, route_offset, wire_f32, info);
 		if (vrc != 0)
 			return vrc;
@@ -1172,7 +1172,7 @@ public:
 
 	int run_layer_split_moe_finish(uint32_t layer,
 				       uint32_t n_tokens,
-				       cinder_metal_buf_t *shared,
+				       macrdna_metal_buf_t *shared,
 				       size_t out_offset,
 				       bool has_remote,
 				       bool wire_f32) override
@@ -1192,8 +1192,8 @@ public:
 		if (has_remote) {
 			if (!shared)
 				return -EINVAL;
-			struct cinder_metal_buf_info info;
-			int rc = cinder_metal_buf_get_info(shared, &info);
+			struct macrdna_metal_buf_info info;
+			int rc = macrdna_metal_buf_get_info(shared, &info);
 			if (rc != 0 || !info.cpu_ptr)
 				return rc != 0 ? rc : -EIO;
 
@@ -1234,7 +1234,7 @@ public:
 
 	int run_moe_experts_from_shared(uint32_t layer,
 					uint32_t n_tokens,
-					cinder_metal_buf_t *shared,
+					macrdna_metal_buf_t *shared,
 					size_t in_offset,
 					size_t route_offset,
 					size_t out_offset,
@@ -1247,8 +1247,8 @@ public:
 		if (!lw.is_moe)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info;
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info;
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
@@ -1294,7 +1294,7 @@ public:
 	/* Stage 2b.2 Native MTP (nextn) draft block primitives               */
 	/* ------------------------------------------------------------------ */
 
-	int export_mtp_hidden(cinder_metal_buf_t *shared,
+	int export_mtp_hidden(macrdna_metal_buf_t *shared,
 			      size_t byte_offset,
 			      uint32_t n_tokens,
 			      bool wire_f32) override
@@ -1302,8 +1302,8 @@ public:
 		if (!shared || experts_only_ || n_tokens == 0u)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info;
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info;
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
@@ -1355,7 +1355,7 @@ public:
 	int run_mtp_step(const int32_t *token_ids,
 			 uint32_t pos,
 			 uint32_t n_tokens,
-			 cinder_metal_buf_t *h_shared,
+			 macrdna_metal_buf_t *h_shared,
 			 size_t h_offset,
 			 bool wire_f32,
 			 float *logits_out) override
@@ -1388,8 +1388,8 @@ public:
 		const size_t h_dim = res_dim;
 		std::vector<float> h_in(static_cast<size_t>(n_tokens) * h_dim);
 		if (h_shared) {
-			struct cinder_metal_buf_info info;
-			int rc = cinder_metal_buf_get_info(h_shared, &info);
+			struct macrdna_metal_buf_info info;
+			int rc = macrdna_metal_buf_get_info(h_shared, &info);
 			if (rc != 0 || !info.cpu_ptr)
 				return rc != 0 ? rc : -EIO;
 			const size_t h_bytes = h_in.size() * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
@@ -1610,7 +1610,7 @@ public:
 	int run_mtp_step_glm5(const int32_t *token_ids,
 			      uint32_t pos,
 			      uint32_t n_tokens,
-			      cinder_metal_buf_t *h_shared,
+			      macrdna_metal_buf_t *h_shared,
 			      size_t h_offset,
 			      bool wire_f32,
 			      float *logits_out)
@@ -1631,8 +1631,8 @@ public:
 
 		std::vector<float> h_in(static_cast<size_t>(n_tokens) * d);
 		if (h_shared) {
-			struct cinder_metal_buf_info info;
-			int rc = cinder_metal_buf_get_info(h_shared, &info);
+			struct macrdna_metal_buf_info info;
+			int rc = macrdna_metal_buf_get_info(h_shared, &info);
 			if (rc != 0 || !info.cpu_ptr)
 				return rc != 0 ? rc : -EIO;
 			const size_t h_bytes = h_in.size() * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
@@ -2034,14 +2034,14 @@ private:
 		}
 	}
 
-	int validate_split_moe_shared(cinder_metal_buf_t *shared,
+	int validate_split_moe_shared(macrdna_metal_buf_t *shared,
 				      uint32_t n_tokens,
 				      size_t in_offset,
 				      size_t route_offset,
 				      bool wire_f32,
-				      struct cinder_metal_buf_info &info) const
+				      struct macrdna_metal_buf_info &info) const
 	{
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
@@ -2068,7 +2068,7 @@ private:
 				   bool batched,
 				   uint32_t remote_exp_start,
 				   uint32_t remote_exp_end,
-				   const struct cinder_metal_buf_info &info,
+				   const struct macrdna_metal_buf_info &info,
 				   size_t in_offset,
 				   size_t route_offset,
 				   bool wire_f32,

@@ -25,7 +25,7 @@
  *       sequence stays valid at every position.
  *
  * Compiled offline to HSACO:
- *   scripts/cinder-hipcc.sh --genco --offload-arch=gfx1201 -O3 -Iengine/kernels \
+ *   macrdna hipcc --genco --offload-arch=gfx1201 -O3 -Iengine/kernels \
  *       engine/kernels/r9700_ops.hip -o build/engine/r9700_ops.hsaco
  *
  * Hardware invariants:

@@ -3,8 +3,8 @@
  *
  * DualGpuEngine orchestrating all 6 execution modes (single-metal, single-hip,
  * layer-split, expert-split, speculative [external & native MTP], prefill-decode)
- * plus single-cpu reference over ComputeBackend + Stage 2a libcinder_metal /
- * cinder_metal_ring.
+ * plus single-cpu reference over ComputeBackend + Stage 2a libmacrdna_metal /
+ * macrdna_metal_ring.
  */
 
 #include "scheduler.h"
@@ -836,7 +836,7 @@ size_t compute_prefill_decode_slot_stride(const ModelConfig &cfg,
 					  uint32_t context_len)
 {
 	constexpr size_t kMaxFullSlot = 4u * 1024u * 1024u;
-	size_t stride = CINDER_METAL_PAGE_SIZE;
+	size_t stride = MACRDNA_METAL_PAGE_SIZE;
 
 	for (uint32_t l = 0; l < cfg.n_layers; l++) {
 		if (layer_kind_is_recurrent(cfg.layer_kind(l))) {
@@ -848,7 +848,7 @@ size_t compute_prefill_decode_slot_stride(const ModelConfig &cfg,
 			stride = std::max(stride, std::max(capped, one_tok));
 		}
 	}
-	return align_up(stride, CINDER_METAL_PAGE_SIZE);
+	return align_up(stride, MACRDNA_METAL_PAGE_SIZE);
 }
 
 } /* anonymous namespace */
@@ -1100,24 +1100,24 @@ void DualGpuEngine::shutdown()
 	destroy_exec_state();
 	/*
 	 * Drain all GPU queues BEFORE resetting the ring or releasing the shared
-	 * zero-copy arena (cinder_metal_ring_reset / cinder_metal_buf_destroy
+	 * zero-copy arena (macrdna_metal_ring_reset / macrdna_metal_buf_destroy
 	 * require idle GPUs so no in-flight DMA/compute touches r9700_gpuva or MTLBuffer).
 	 */
 	sync_backends();
 	/* Strict reverse teardown: ring -> shared buf -> backends -> metal ctx -> ggufs */
 	if (ring_) {
-		(void)cinder_metal_ring_reset(ring_);
-		(void)cinder_metal_ring_destroy(ring_);
+		(void)macrdna_metal_ring_reset(ring_);
+		(void)macrdna_metal_ring_destroy(ring_);
 		ring_ = nullptr;
 	}
 	if (shared_) {
-		(void)cinder_metal_buf_destroy(shared_);
+		(void)macrdna_metal_buf_destroy(shared_);
 		shared_ = nullptr;
 	}
 	secondary_.reset();
 	primary_.reset();
 	if (mctx_) {
-		cinder_metal_ctx_destroy(mctx_);
+		macrdna_metal_ctx_destroy(mctx_);
 		mctx_ = nullptr;
 	}
 	draft_store_.reset();
@@ -1240,9 +1240,9 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 
 	case GpuChoice::Metal:
 		if (!mctx_) {
-			int rc = cinder_metal_ctx_create(&mctx_);
+			int rc = macrdna_metal_ctx_create(&mctx_);
 			if (rc != 0 || !mctx_) {
-				set_err(err, "cinder_metal_ctx_create failed (" + std::to_string(rc) + ")");
+				set_err(err, "macrdna_metal_ctx_create failed (" + std::to_string(rc) + ")");
 				return nullptr;
 			}
 		}
@@ -1282,40 +1282,40 @@ int DualGpuEngine::alloc_shared_arena(size_t arena_bytes,
 				      size_t slot_stride,
 				      std::string *err)
 {
-	if (slot_count == 0u || slot_count > CINDER_METAL_RING_MAX_SLOTS) {
+	if (slot_count == 0u || slot_count > MACRDNA_METAL_RING_MAX_SLOTS) {
 		set_err(err, "invalid ring slot_count");
 		return -EINVAL;
 	}
 
-	slot_stride = align_up(std::max<size_t>(slot_stride, CINDER_METAL_PAGE_SIZE),
-			       CINDER_METAL_PAGE_SIZE);
+	slot_stride = align_up(std::max<size_t>(slot_stride, MACRDNA_METAL_PAGE_SIZE),
+			       MACRDNA_METAL_PAGE_SIZE);
 	const size_t min_arena = slot_stride * static_cast<size_t>(slot_count);
-	arena_bytes = align_up(std::max(arena_bytes, min_arena), CINDER_METAL_PAGE_SIZE);
+	arena_bytes = align_up(std::max(arena_bytes, min_arena), MACRDNA_METAL_PAGE_SIZE);
 
 	if (!mctx_) {
-		int rc = cinder_metal_ctx_create(&mctx_);
+		int rc = macrdna_metal_ctx_create(&mctx_);
 		if (rc != 0 || !mctx_) {
-			set_err(err, "cinder_metal_ctx_create failed for shared arena (" +
+			set_err(err, "macrdna_metal_ctx_create failed for shared arena (" +
 					     std::to_string(rc) + ")");
 			return rc != 0 ? rc : -ENODEV;
 		}
 	}
 
-	const struct cinder_metal_hip_fns *hip_fns = nullptr;
+	const struct macrdna_metal_hip_fns *hip_fns = nullptr;
 	if (primary_ && primary_->hip_alloc_fns())
 		hip_fns = primary_->hip_alloc_fns();
 	else if (secondary_ && secondary_->hip_alloc_fns())
 		hip_fns = secondary_->hip_alloc_fns();
 
 	const uint32_t flags = opts_.force_staged
-				       ? CINDER_METAL_FLAG_FORCE_STAGED
-				       : CINDER_METAL_FLAG_ALLOW_STAGED;
+				       ? MACRDNA_METAL_FLAG_FORCE_STAGED
+				       : MACRDNA_METAL_FLAG_ALLOW_STAGED;
 
 	int rc = 0;
 	if (hip_fns) {
-		rc = cinder_metal_hip_alloc(mctx_, hip_fns, arena_bytes, flags, &shared_);
+		rc = macrdna_metal_hip_alloc(mctx_, hip_fns, arena_bytes, flags, &shared_);
 		if (rc != 0) {
-			set_err(err, "cinder_metal_hip_alloc failed (" + std::to_string(rc) + ")");
+			set_err(err, "macrdna_metal_hip_alloc failed (" + std::to_string(rc) + ")");
 			return rc;
 		}
 	} else {
@@ -1326,26 +1326,26 @@ int DualGpuEngine::alloc_shared_arena(size_t arena_bytes,
 			return -ENOMEM;
 		}
 		std::memset(ptr, 0, arena_bytes);
-		rc = cinder_metal_buf_wrap(mctx_, ptr, 0u, arena_bytes, flags,
+		rc = macrdna_metal_buf_wrap(mctx_, ptr, 0u, arena_bytes, flags,
 					   munmap_backing_free, nullptr, &shared_);
 		if (rc != 0) {
 			(void)munmap(ptr, arena_bytes);
-			set_err(err, "cinder_metal_buf_wrap failed (" + std::to_string(rc) + ")");
+			set_err(err, "macrdna_metal_buf_wrap failed (" + std::to_string(rc) + ")");
 			return rc;
 		}
 	}
 
-	rc = cinder_metal_ring_create_for_buf(shared_, slot_count, slot_stride, &ring_);
+	rc = macrdna_metal_ring_create_for_buf(shared_, slot_count, slot_stride, &ring_);
 	if (rc != 0) {
-		(void)cinder_metal_buf_destroy(shared_);
+		(void)macrdna_metal_buf_destroy(shared_);
 		shared_ = nullptr;
-		set_err(err, "cinder_metal_ring_create_for_buf failed (" + std::to_string(rc) + ")");
+		set_err(err, "macrdna_metal_ring_create_for_buf failed (" + std::to_string(rc) + ")");
 		return rc;
 	}
 
 	if (shared_) {
-		struct cinder_metal_buf_info info;
-		if (cinder_metal_buf_get_info(shared_, &info) == 0)
+		struct macrdna_metal_buf_info info;
+		if (macrdna_metal_buf_get_info(shared_, &info) == 0)
 			shared_zero_copy_ = info.is_zero_copy;
 	}
 	return 0;
@@ -1619,8 +1619,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			const size_t max_toks = std::max<size_t>(opts_.prefill_chunk, effective_slots_);
 			raw_slot = max_toks * per_tok_bytes;
 		}
-		const size_t slot_stride = align_up(std::max<size_t>(raw_slot, CINDER_METAL_PAGE_SIZE),
-						    CINDER_METAL_PAGE_SIZE);
+		const size_t slot_stride = align_up(std::max<size_t>(raw_slot, MACRDNA_METAL_PAGE_SIZE),
+						    MACRDNA_METAL_PAGE_SIZE);
 		const uint32_t slot_count = 4u;
 		rc = alloc_shared_arena(slot_stride * slot_count, slot_count, slot_stride, err);
 		if (rc != 0) {
@@ -1722,7 +1722,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		const size_t per_tok_bytes =
 			2u * static_cast<size_t>(cfg_.d_model) * elem_bytes +
 			static_cast<size_t>(cfg_.n_experts_used) * (sizeof(int32_t) + sizeof(float));
-		const size_t slab_overhead = sizeof(MoeRouteHeader) + 2u * 64u + CINDER_METAL_PAGE_SIZE;
+		const size_t slab_overhead = sizeof(MoeRouteHeader) + 2u * 64u + MACRDNA_METAL_PAGE_SIZE;
 		if (per_tok_bytes > 0u && kMaxDartSlab > slab_overhead) {
 			const uint32_t max_chunk = std::max<uint32_t>(
 				1u, static_cast<uint32_t>((kMaxDartSlab - slab_overhead) / per_tok_bytes));
@@ -1738,7 +1738,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		expert_in_offset_    = 0u;
 		expert_route_offset_ = align_up(in_bytes, 64u);
 		expert_out_offset_   = align_up(expert_route_offset_ + route_bytes, 64u);
-		const size_t slab_bytes = align_up(expert_out_offset_ + out_bytes, CINDER_METAL_PAGE_SIZE);
+		const size_t slab_bytes = align_up(expert_out_offset_ + out_bytes, MACRDNA_METAL_PAGE_SIZE);
 
 		rc = alloc_shared_arena(slab_bytes, 1u, slab_bytes, err);
 		if (rc != 0) {
@@ -1851,9 +1851,9 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			constexpr size_t kMaxDartSlab = 64u * 1024u * 1024u;
 			const size_t elem_bytes = opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
 			const size_t per_row_bytes = static_cast<size_t>(cfg_.mtp_hidden_dim()) * elem_bytes;
-			if (per_row_bytes > 0u && kMaxDartSlab > CINDER_METAL_PAGE_SIZE) {
+			if (per_row_bytes > 0u && kMaxDartSlab > MACRDNA_METAL_PAGE_SIZE) {
 				const size_t max_rows =
-					(kMaxDartSlab - CINDER_METAL_PAGE_SIZE) / per_row_bytes;
+					(kMaxDartSlab - MACRDNA_METAL_PAGE_SIZE) / per_row_bytes;
 				const uint32_t max_chunk =
 					(max_rows > 1u) ? static_cast<uint32_t>(max_rows - 1u) : 1u;
 				if (opts_.prefill_chunk > max_chunk)
@@ -1863,8 +1863,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				static_cast<size_t>(opts_.draft_tokens) + 1u,
 				static_cast<size_t>(std::max<uint32_t>(1u, opts_.prefill_chunk)) + 1u);
 			const size_t h_bytes = max_h_rows * per_row_bytes;
-			const size_t slot_stride = align_up(std::max<size_t>(h_bytes, CINDER_METAL_PAGE_SIZE),
-							    CINDER_METAL_PAGE_SIZE);
+			const size_t slot_stride = align_up(std::max<size_t>(h_bytes, MACRDNA_METAL_PAGE_SIZE),
+							    MACRDNA_METAL_PAGE_SIZE);
 			rc = alloc_shared_arena(slot_stride, 1u, slot_stride, err);
 			if (rc != 0) {
 				shutdown();
@@ -1967,7 +1967,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		rc = alloc_shared_arena(CINDER_METAL_PAGE_SIZE, 1u, CINDER_METAL_PAGE_SIZE, err);
+		rc = alloc_shared_arena(MACRDNA_METAL_PAGE_SIZE, 1u, MACRDNA_METAL_PAGE_SIZE, err);
 		if (rc != 0) {
 			shutdown();
 			return rc;

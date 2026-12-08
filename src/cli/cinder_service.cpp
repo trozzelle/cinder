@@ -19,23 +19,21 @@
 namespace cinder::cli {
 namespace {
 
-constexpr const char *kLabelCinderd   = "com.cinder.cinderd";
 constexpr const char *kLabelServe     = "com.cinder.serve";
-constexpr const char *kLabelLoomServe = "com.cinder.loom-serve";
 constexpr const char *kLabelDockAgent = "com.cinder.dock-agent";
 
 constexpr const char *kSystemLaunchPath =
 	"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 constexpr const char *kWaitAndExecScript =
-	"cinder=\"$1\"; sock=\"$2\"; label=\"$3\"; shift 3; "
+	"stat_bin=\"$1\"; sock=\"$2\"; label=\"$3\"; shift 3; "
 	"i=0; "
 	"while [ \"$i\" -lt 120 ]; do "
-	"\"$cinder\" status --socket \"$sock\" >/dev/null 2>&1 && break; "
+	"\"$stat_bin\" --socket \"$sock\" --json >/dev/null 2>&1 && break; "
 	"i=$((i + 1)); sleep 0.5; "
 	"done; "
-	"\"$cinder\" status --socket \"$sock\" >/dev/null 2>&1 || "
-	"{ echo \"$label: timed out waiting for cinderd on $sock\" >&2; exit 1; }; "
+	"\"$stat_bin\" --socket \"$sock\" --json >/dev/null 2>&1 || "
+	"{ echo \"$label: timed out waiting for macrdnad on $sock\" >&2; exit 1; }; "
 	"exec \"$@\"";
 
 struct PlistSpec {
@@ -50,8 +48,8 @@ struct PlistSpec {
 };
 
 /*
- * LaunchAgent PATH: a custom Homebrew prefix and the Cinder bin dir come
- * ahead of the stock locations so the agent resolves the same tools as the CLI.
+ * LaunchAgent PATH: custom Homebrew prefix, Cinder bin dir, and macrdna bin dir
+ * come ahead of stock locations so agents resolve the same tools as the CLI.
  */
 std::string launch_agent_path(const InstallPaths &paths)
 {
@@ -75,6 +73,8 @@ std::string launch_agent_path(const InstallPaths &paths)
 	add("/opt/homebrew/bin");
 	add("/usr/local/bin");
 	add(paths.bin_dir);
+	if (std::string mpfx = find_macrdna_prefix(); !mpfx.empty())
+		add(mpfx + "/bin");
 	add("/usr/bin");
 	add("/bin");
 	add("/usr/sbin");
@@ -130,15 +130,6 @@ std::string render_plist_xml(const PlistSpec &spec)
 	return oss.str();
 }
 
-std::string cinder_cli_binary_path(const InstallPaths &paths)
-{
-	if (!paths.bin_dir.empty())
-		return paths.bin_dir + "/cinder";
-	if (!paths.exe_path.empty())
-		return paths.exe_path;
-	return "cinder";
-}
-
 /* True when `bin -c 'import sys'` exits 0 (rejects dangling shims and unlicensed stubs). */
 bool python3_runs(const std::string &bin)
 {
@@ -164,11 +155,6 @@ bool python3_runs(const std::string &bin)
 	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-/*
- * python3 for the dock agent: $CINDER_PYTHON, then Homebrew, then PATH, then
- * /usr/bin. Returns the first candidate that executes, else the first
- * executable one, else /usr/bin/python3.
- */
 std::string find_python3_bin()
 {
 	std::vector<std::string> cands;
@@ -235,35 +221,6 @@ bool parse_u32_range(const std::string &s, uint32_t lo, uint32_t hi, uint32_t &o
 	if (v < lo || v > hi)
 		return false;
 	out = static_cast<uint32_t>(v);
-	return true;
-}
-
-bool parse_listen_addr(const std::string &addr, std::string &host_out, uint16_t &port_out)
-{
-	if (addr.empty())
-		return false;
-	std::string host;
-	std::string port_str;
-	if (addr.front() == '[') {
-		size_t rb = addr.find(']');
-		if (rb == std::string::npos || rb + 2u > addr.size() || addr[rb + 1u] != ':')
-			return false;
-		host = addr.substr(0u, rb + 1u);
-		port_str = addr.substr(rb + 2u);
-	} else {
-		size_t colon = addr.rfind(':');
-		if (colon == std::string::npos)
-			return false;
-		host = addr.substr(0u, colon);
-		port_str = addr.substr(colon + 1u);
-		if (host.empty())
-			host = "0.0.0.0";
-	}
-	uint32_t p = 0u;
-	if (!parse_u32_range(port_str, 1u, 65535u, p))
-		return false;
-	host_out = host;
-	port_out = static_cast<uint16_t>(p);
 	return true;
 }
 
@@ -473,7 +430,7 @@ std::string extract_launchctl_field(const std::string &text, const std::string &
 	if (pos == std::string::npos)
 		return {};
 	pos += needle.size();
-	size_t end = text.find_first_of("\r\n", pos);
+	size_t end = text.find('\n', pos);
 	std::string val = (end == std::string::npos) ? text.substr(pos) : text.substr(pos, end - pos);
 	while (!val.empty() && (val.back() == ' ' || val.back() == '\t'))
 		val.pop_back();
@@ -486,8 +443,8 @@ void print_service_usage()
 		"Usage: cinder service <command> [options]\n"
 		"\n"
 		"Commands:\n"
-		"  install    Write LaunchAgent plists and bootstrap services\n"
-		"  status     Show launchd service state and cinderd GPU status\n"
+		"  install    Write LaunchAgent plists and bootstrap Cinder server services\n"
+		"  status     Show launchd service state and macrdnad GPU daemon status\n"
 		"  logs       Show or tail LaunchAgent logs under ~/Library/Logs/Cinder\n"
 		"  restart    Restart installed Cinder LaunchAgents\n"
 		"  start      Start installed Cinder LaunchAgents\n"
@@ -495,32 +452,27 @@ void print_service_usage()
 		"  uninstall  Bootout and remove all Cinder LaunchAgent plists\n"
 		"\n"
 		"Install options:\n"
-		"  --socket PATH              cinderd Unix socket (default: /tmp/cinderd.sock)\n"
-		"  --slabs N                  Initial DART slabs (default: 8)\n"
-		"  --max-slabs M              Max dynamic DART slabs (default: 16)\n"
-		"  --slab-mib S               Slab size in MiB (default: 64)\n"
-		"  --power-limit W            GPU power limit in watts for cinderd (1-2000)\n"
-		"  --no-overdrive             Do not enable GPU overdrive in cinderd\n"
-		"  --server KIND              Model server: cinder-serve | loom-serve | none\n"
-		"  --no-server                Install cinderd without a model server\n"
-		"  --model PATH               Model file/dir for cinder-serve or loom-serve\n"
-		"  --mode MODE                Engine mode for cinder-serve (e.g. layer-split)\n"
+		"  --socket PATH              macrdnad Unix socket (default: $MACRDNA_SOCKET or /tmp/macrdnad.sock)\n"
+		"  --server KIND              Model server: cinder-serve | none (default: cinder-serve)\n"
+		"  --no-server                Do not install com.cinder.serve\n"
+		"  --model PATH               Model file/dir for cinder-serve\n"
+		"  --mode MODE                Engine mode for cinder-serve (e.g. single-metal, layer-split)\n"
 		"  --host ADDR                Listen host for cinder-serve (default: 127.0.0.1)\n"
 		"  --port PORT                Listen port (default: 18080)\n"
-		"  --preset NAME              loom-serve preset (default: chat-r9700)\n"
-		"  --listen HOST:PORT         Listen host:port for loom-serve\n"
 		"  --dock-host URL            Enable com.cinder.dock-agent for Negent Dockr URL\n"
 		"  --dock-fallback-host URL   Fallback Negent Dockr URL\n"
 		"  --dock-volume PATH         Specific /Volumes/<name> mount to report\n"
 		"  --dock-interval SEC        Dock telemetry interval in seconds (default: 2)\n"
 		"  --no-dock                  Do not install com.cinder.dock-agent\n"
-		"  -- [args...]               Extra flags forwarded to the model server\n");
+		"  -- [args...]               Extra flags forwarded to cinder-serve\n"
+		"\n"
+		"Note: the AMD GPU daemon LaunchAgent (com.macrdna.macrdnad) is managed by `macrdna service`.\n");
 }
 
 void print_logs_usage()
 {
 	std::printf(
-		"Usage: cinder logs [cinderd|serve|loom-serve|dock-agent|all] [-n N] [-f|--follow]\n");
+		"Usage: cinder logs [serve|dock-agent|all] [-n N] [-f|--follow]\n");
 }
 
 } /* namespace */
@@ -552,6 +504,7 @@ int parse_service_install_args(const std::vector<std::string> &args,
 			       std::string &err)
 {
 	err.clear();
+	cfg.socket_path = default_socket_path();
 	bool server_explicit = false;
 	for (size_t i = 0u; i < args.size(); ++i) {
 		const std::string &a = args[i];
@@ -563,41 +516,20 @@ int parse_service_install_args(const std::vector<std::string> &args,
 			dst = args[++i];
 			return true;
 		};
-
 		if (a == "--") {
 			for (size_t j = i + 1u; j < args.size(); ++j)
 				cfg.extra_server_args.push_back(args[j]);
 			break;
 		} else if (a == "--socket") {
 			if (!need_val("--socket", cfg.socket_path)) return -EINVAL;
-		} else if (a == "--slabs") {
-			std::string v;
-			if (!need_val("--slabs", v)) return -EINVAL;
-			if (!parse_u32_range(v, 1u, 64u, cfg.slabs)) {
-				err = "invalid --slabs value: " + v;
+			if (cfg.socket_path.empty()) {
+				err = "--socket requires a non-empty path";
 				return -EINVAL;
 			}
-		} else if (a == "--max-slabs") {
-			std::string v;
-			if (!need_val("--max-slabs", v)) return -EINVAL;
-			if (!parse_u32_range(v, 1u, 64u, cfg.max_slabs)) {
-				err = "invalid --max-slabs value: " + v;
-				return -EINVAL;
-			}
-		} else if (a == "--power-limit") {
-			std::string v;
-			if (!need_val("--power-limit", v)) return -EINVAL;
-			if (!parse_u32_range(v, 1u, 2000u, cfg.power_limit_w)) {
-				err = "invalid --power-limit value: " + v;
-				return -EINVAL;
-			}
-		} else if (a == "--no-overdrive") {
-			cfg.no_overdrive = true;
-		} else if (a == "--slab-mib") {
-			std::string v;
-			if (!need_val("--slab-mib", v)) return -EINVAL;
-			if (!parse_u32_range(v, 1u, 512u, cfg.slab_mib)) {
-				err = "invalid --slab-mib value: " + v;
+		} else if (a.rfind("--socket=", 0u) == 0u) {
+			cfg.socket_path = a.substr(9u);
+			if (cfg.socket_path.empty()) {
+				err = "--socket requires a non-empty path";
 				return -EINVAL;
 			}
 		} else if (a == "--server") {
@@ -606,19 +538,19 @@ int parse_service_install_args(const std::vector<std::string> &args,
 			server_explicit = true;
 			if (v == "cinder-serve" || v == "serve") {
 				cfg.server_kind = ServiceServerKind::CinderServe;
-			} else if (v == "loom-serve" || v == "loom") {
-				cfg.server_kind = ServiceServerKind::LoomServe;
 			} else if (v == "none") {
 				cfg.server_kind = ServiceServerKind::None;
 			} else {
-				err = "unknown --server value '" + v + "' (expected cinder-serve, loom-serve, or none)";
+				err = "unknown --server value '" + v + "' (expected cinder-serve or none)";
 				return -EINVAL;
 			}
 		} else if (a == "--no-server") {
-			server_explicit = true;
 			cfg.server_kind = ServiceServerKind::None;
+			server_explicit = true;
 		} else if (a == "--model") {
 			if (!need_val("--model", cfg.model_path)) return -EINVAL;
+			if (!server_explicit)
+				cfg.server_kind = ServiceServerKind::CinderServe;
 		} else if (a == "--mode") {
 			if (!need_val("--mode", cfg.serve_mode)) return -EINVAL;
 		} else if (a == "--host") {
@@ -626,21 +558,12 @@ int parse_service_install_args(const std::vector<std::string> &args,
 		} else if (a == "--port") {
 			std::string v;
 			if (!need_val("--port", v)) return -EINVAL;
-			uint32_t p = 0u;
-			if (!parse_u32_range(v, 1u, 65535u, p)) {
+			uint32_t port = 0u;
+			if (!parse_u32_range(v, 1u, 65535u, port)) {
 				err = "invalid --port value: " + v;
 				return -EINVAL;
 			}
-			cfg.listen_port = static_cast<uint16_t>(p);
-		} else if (a == "--preset") {
-			if (!need_val("--preset", cfg.loom_preset)) return -EINVAL;
-		} else if (a == "--listen") {
-			std::string v;
-			if (!need_val("--listen", v)) return -EINVAL;
-			if (!parse_listen_addr(v, cfg.listen_host, cfg.listen_port)) {
-				err = "invalid --listen address '" + v + "' (expected HOST:PORT)";
-				return -EINVAL;
-			}
+			cfg.listen_port = static_cast<uint16_t>(port);
 		} else if (a == "--dock-host") {
 			if (!need_val("--dock-host", cfg.dock_host)) return -EINVAL;
 		} else if (a == "--dock-fallback-host") {
@@ -662,50 +585,15 @@ int parse_service_install_args(const std::vector<std::string> &args,
 		}
 	}
 
-	if (!server_explicit && !cfg.model_path.empty())
-		cfg.server_kind = ServiceServerKind::CinderServe;
-
-	if (cfg.max_slabs < cfg.slabs) {
-		err = "--max-slabs must be >= --slabs";
+	if (cfg.server_kind == ServiceServerKind::CinderServe && cfg.model_path.empty()) {
+		err = "--model PATH is required for --server cinder-serve (or pass --no-server with --dock-host)";
 		return -EINVAL;
 	}
-	if (cfg.server_kind != ServiceServerKind::None && cfg.model_path.empty()) {
-		err = "--model PATH is required when a model server is enabled (or pass --no-server)";
+	if (cfg.server_kind == ServiceServerKind::None && cfg.dock_host.empty()) {
+		err = "nothing to install: specify --model PATH for cinder-serve and/or --dock-host URL for dock-agent";
 		return -EINVAL;
 	}
 	return 0;
-}
-
-std::string render_cinderd_plist(const InstallPaths &raw_paths,
-				 const ServiceInstallConfig &cfg,
-				 const std::string &logs_dir)
-{
-	const InstallPaths paths = resolve_stable_service_paths(raw_paths);
-	PlistSpec spec;
-	spec.label        = kLabelCinderd;
-	spec.working_dir  = paths.root;
-	spec.launch_path  = launch_agent_path(paths);
-	spec.process_type = "Interactive";
-	spec.exit_timeout = 30u;
-	spec.log_path     = logs_dir + "/cinderd.log";
-	spec.program_args = {
-		find_libexec_binary(paths, "cinderd"),
-		"--socket",    cfg.socket_path,
-		"--slabs",     std::to_string(cfg.slabs),
-		"--max-slabs", std::to_string(cfg.max_slabs),
-		"--slab-mib",  std::to_string(cfg.slab_mib),
-	};
-	if (cfg.power_limit_w > 0u) {
-		spec.program_args.push_back("--power-limit");
-		spec.program_args.push_back(std::to_string(cfg.power_limit_w));
-	}
-	if (cfg.no_overdrive)
-		spec.program_args.push_back("--no-overdrive");
-	for (const char *name : {"CINDER_TINYGPU_APP", "CINDER_FIRMWARE_DIR", "CINDER_POWER_CONFIG", "XDG_CONFIG_HOME"}) {
-		if (const char *val = std::getenv(name); val && val[0] != '\0')
-			spec.env_vars.emplace_back(name, val);
-	}
-	return render_plist_xml(spec);
 }
 
 std::string render_cinder_serve_plist(const InstallPaths &raw_paths,
@@ -720,7 +608,9 @@ std::string render_cinder_serve_plist(const InstallPaths &raw_paths,
 	spec.process_type = "Interactive";
 	spec.exit_timeout = 30u;
 	spec.log_path     = logs_dir + "/cinder-serve.log";
-	spec.env_vars.emplace_back("CINDER_SOCKET", cfg.socket_path);
+	spec.env_vars.emplace_back("MACRDNA_SOCKET", cfg.socket_path);
+	if (const char *macrdna_home = std::getenv("MACRDNA_HOME"); macrdna_home && macrdna_home[0] != '\0')
+		spec.env_vars.emplace_back("MACRDNA_HOME", macrdna_home);
 	const std::string hip_lib = find_hip_library(paths);
 	if (!hip_lib.empty())
 		spec.env_vars.emplace_back("CINDER_HIP_LIB", hip_lib);
@@ -743,12 +633,15 @@ std::string render_cinder_serve_plist(const InstallPaths &raw_paths,
 		serve_flags.push_back(extra);
 
 	if (engine_args_require_hip(serve_flags)) {
+		std::string stat_bin = find_macrdna_stat();
+		if (stat_bin.empty())
+			stat_bin = "macrdna-stat";
 		spec.program_args = {
 			"/bin/sh",
 			"-c",
 			kWaitAndExecScript,
 			"cinder-serve-launch",
-			cinder_cli_binary_path(paths),
+			stat_bin,
 			cfg.socket_path,
 			kLabelServe,
 			find_libexec_binary(paths, "cinder-serve"),
@@ -758,41 +651,6 @@ std::string render_cinder_serve_plist(const InstallPaths &raw_paths,
 	}
 	for (const auto &arg : serve_flags)
 		spec.program_args.push_back(arg);
-
-	return render_plist_xml(spec);
-}
-
-std::string render_loom_serve_plist(const InstallPaths &raw_paths,
-				    const ServiceInstallConfig &cfg,
-				    const std::string &logs_dir)
-{
-	const InstallPaths paths = resolve_stable_service_paths(raw_paths);
-	PlistSpec spec;
-	spec.label        = kLabelLoomServe;
-	spec.working_dir  = paths.root;
-	spec.launch_path  = launch_agent_path(paths);
-	spec.process_type = "Interactive";
-	spec.exit_timeout = 30u;
-	spec.log_path     = logs_dir + "/loom-serve.log";
-	spec.env_vars.emplace_back("CINDER_SOCKET", cfg.socket_path);
-
-	spec.program_args = {
-		"/bin/sh",
-		"-c",
-		kWaitAndExecScript,
-		"loom-serve-launch",
-		cinder_cli_binary_path(paths),
-		cfg.socket_path,
-		kLabelLoomServe,
-		find_libexec_binary(paths, "loom-serve"),
-		"--model=" + cfg.model_path,
-		"--preset=" + cfg.loom_preset,
-		"--device=amdgpu://?completion_spin_ns=4294967295",
-		"--pool_backing=fixed",
-		"--listen=" + format_host_port(cfg.listen_host, cfg.listen_port),
-	};
-	for (const auto &extra : cfg.extra_server_args)
-		spec.program_args.push_back(extra);
 
 	return render_plist_xml(spec);
 }
@@ -810,10 +668,16 @@ std::string render_dock_agent_plist(const InstallPaths &raw_paths,
 	spec.exit_timeout = 10u;
 	spec.log_path     = logs_dir + "/dock-agent.log";
 	spec.env_vars.emplace_back("PYTHONUNBUFFERED", "1");
-
+	spec.env_vars.emplace_back("MACRDNA_SOCKET", cfg.socket_path);
+	if (const char *macrdna_home = std::getenv("MACRDNA_HOME"); macrdna_home && macrdna_home[0] != '\0')
+		spec.env_vars.emplace_back("MACRDNA_HOME", macrdna_home);
 	std::string server_url;
 	if (cfg.server_kind != ServiceServerKind::None)
 		server_url = listen_to_client_url(cfg.listen_host, cfg.listen_port);
+
+	std::string stat_bin = find_macrdna_stat();
+	if (stat_bin.empty())
+		stat_bin = "macrdna-stat";
 
 	spec.program_args = {
 		find_python3_bin(),
@@ -830,8 +694,8 @@ std::string render_dock_agent_plist(const InstallPaths &raw_paths,
 	}
 	spec.program_args.push_back("--socket");
 	spec.program_args.push_back(cfg.socket_path);
-	spec.program_args.push_back("--cinder-stat");
-	spec.program_args.push_back(find_libexec_binary(paths, "cinder-stat"));
+	spec.program_args.push_back("--macrdna-stat");
+	spec.program_args.push_back(stat_bin);
 	spec.program_args.push_back("--loom-url");
 	spec.program_args.push_back(server_url);
 	spec.program_args.push_back("--interval");
@@ -873,21 +737,17 @@ int cmd_logs(const InstallPaths & /*paths*/, const std::vector<std::string> &arg
 	const std::string logs_dir = default_logs_dir();
 	std::vector<std::string> files;
 	if (target == "all") {
-		for (const char *name : {"cinderd.log", "cinder-serve.log", "loom-serve.log", "dock-agent.log"}) {
+		for (const char *name : {"cinder-serve.log", "dock-agent.log"}) {
 			std::string p = logs_dir + "/" + name;
 			if (file_exists(p))
 				files.push_back(std::move(p));
 		}
-	} else if (target == "cinderd") {
-		files.push_back(logs_dir + "/cinderd.log");
 	} else if (target == "serve" || target == "cinder-serve") {
 		files.push_back(logs_dir + "/cinder-serve.log");
-	} else if (target == "loom" || target == "loom-serve") {
-		files.push_back(logs_dir + "/loom-serve.log");
 	} else if (target == "dock" || target == "dock-agent") {
 		files.push_back(logs_dir + "/dock-agent.log");
 	} else {
-		std::fprintf(stderr, "cinder logs: unknown service '%s' (expected cinderd|serve|loom-serve|dock-agent|all)\n",
+		std::fprintf(stderr, "cinder logs: unknown service '%s' (expected serve|dock-agent|all)\n",
 			     target.c_str());
 		return 2;
 	}
@@ -937,8 +797,8 @@ int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args)
 
 	const std::string agents_dir = default_agents_dir();
 	const std::string logs_dir   = default_logs_dir();
-	const char *const kServicesUp[]   = {kLabelCinderd, kLabelServe, kLabelLoomServe, kLabelDockAgent};
-	const char *const kServicesDown[] = {kLabelDockAgent, kLabelLoomServe, kLabelServe, kLabelCinderd};
+	const char *const kServicesUp[]   = {kLabelServe, kLabelDockAgent};
+	const char *const kServicesDown[] = {kLabelDockAgent, kLabelServe};
 
 	if (sub == "install") {
 		for (const auto &a : rest) {
@@ -950,68 +810,37 @@ int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args)
 				break;
 		}
 		ServiceInstallConfig cfg;
-		cfg.socket_path = default_socket_path();
 		std::string err;
 		if (parse_service_install_args(rest, cfg, err) != 0) {
 			std::fprintf(stderr, "cinder service install: %s\n", err.c_str());
 			return 2;
 		}
-
-		const std::string cinderd_bin = find_libexec_binary(paths, "cinderd");
-		if (::access(cinderd_bin.c_str(), X_OK) != 0) {
-			std::fprintf(stderr, "cinder service install: cinderd not found at %s\n", cinderd_bin.c_str());
-			return 1;
-		}
 		if (cfg.server_kind == ServiceServerKind::CinderServe) {
-			const std::string bin = find_libexec_binary(paths, "cinder-serve");
-			if (::access(bin.c_str(), X_OK) != 0) {
-				std::fprintf(stderr, "cinder service install: cinder-serve not found at %s\n", bin.c_str());
+			const std::string serve_bin = find_libexec_binary(paths, "cinder-serve");
+			if (!file_exists(serve_bin)) {
+				std::fprintf(stderr, "cinder service install: cinder-serve not found at %s\n",
+					     serve_bin.c_str());
 				return 1;
 			}
 			if (!path_exists(cfg.model_path)) {
-				std::fprintf(stderr, "cinder service install: model path does not exist: %s\n",
+				std::fprintf(stderr, "cinder service install: --model path not found: %s\n",
 					     cfg.model_path.c_str());
 				return 1;
 			}
-		} else if (cfg.server_kind == ServiceServerKind::LoomServe) {
-			const std::string bin = find_libexec_binary(paths, "loom-serve");
-			if (::access(bin.c_str(), X_OK) != 0) {
+			if (path_is_external_volume(cfg.model_path)) {
 				std::fprintf(stderr,
-					     "cinder service install: loom-serve not found at %s "
-					     "(install with: cinder runtime install loom-serve)\n",
-					     bin.c_str());
-				return 1;
-			}
-			if (!dir_exists(cfg.model_path)) {
-				std::fprintf(stderr, "cinder service install: loom-serve model directory does not exist: %s\n",
+					     "cinder service install: warning: model resides on external volume (%s); "
+					     "macOS TCC may block LaunchAgent reads until Full Disk Access is granted.\n",
 					     cfg.model_path.c_str());
-				return 1;
 			}
 		}
 		if (!cfg.dock_host.empty()) {
-			const std::string dock_script = find_libexec_binary(paths, "cinder_dock_agent.py");
-			if (!file_exists(dock_script)) {
-				std::fprintf(stderr,
-					     "cinder service install: cinder_dock_agent.py not found at %s "
-					     "(install with: cinder runtime install dock-agent)\n",
-					     dock_script.c_str());
+			const std::string dock_py = find_libexec_binary(paths, "cinder_dock_agent.py");
+			if (!file_exists(dock_py)) {
+				std::fprintf(stderr, "cinder service install: cinder_dock_agent.py not found at %s\n",
+					     dock_py.c_str());
 				return 1;
 			}
-			const std::string python_bin = find_python3_bin();
-			if (!python3_runs(python_bin)) {
-				std::fprintf(stderr,
-					     "cinder service install: python3 at %s does not run "
-					     "(install Python 3 or set CINDER_PYTHON)\n",
-					     python_bin.c_str());
-				return 1;
-			}
-		}
-
-		if (cfg.server_kind != ServiceServerKind::None && path_is_external_volume(cfg.model_path)) {
-			std::fprintf(stderr,
-				     "cinder service install: warning: model path '%s' is under /Volumes/.\n"
-				     "  External volumes may not be mounted immediately at login when launchd starts the agent.\n",
-				     cfg.model_path.c_str());
 		}
 
 		if (int rc = mkdir_p(agents_dir); rc != 0) {
@@ -1025,21 +854,7 @@ int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args)
 			return 1;
 		}
 
-		for (const char *lbl : kServicesDown)
-			bootout_label(agents_dir, lbl);
-
-		const std::string cinderd_plist = plist_path_for(agents_dir, kLabelCinderd);
-		if (int rc = write_text_file(cinderd_plist, render_cinderd_plist(paths, cfg, logs_dir)); rc != 0) {
-			std::fprintf(stderr, "cinder service install: failed to write %s: %s\n",
-				     cinderd_plist.c_str(), std::strerror(-rc));
-			return 1;
-		}
-		std::printf("Wrote %s\n", cinderd_plist.c_str());
-		if (bootstrap_label(agents_dir, kLabelCinderd) != 0)
-			return 1;
-
 		if (cfg.server_kind == ServiceServerKind::CinderServe) {
-			remove_label(agents_dir, kLabelLoomServe);
 			const std::string p = plist_path_for(agents_dir, kLabelServe);
 			if (int rc = write_text_file(p, render_cinder_serve_plist(paths, cfg, logs_dir)); rc != 0) {
 				std::fprintf(stderr, "cinder service install: failed to write %s: %s\n",
@@ -1049,20 +864,8 @@ int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args)
 			std::printf("Wrote %s\n", p.c_str());
 			if (bootstrap_label(agents_dir, kLabelServe) != 0)
 				return 1;
-		} else if (cfg.server_kind == ServiceServerKind::LoomServe) {
-			remove_label(agents_dir, kLabelServe);
-			const std::string p = plist_path_for(agents_dir, kLabelLoomServe);
-			if (int rc = write_text_file(p, render_loom_serve_plist(paths, cfg, logs_dir)); rc != 0) {
-				std::fprintf(stderr, "cinder service install: failed to write %s: %s\n",
-					     p.c_str(), std::strerror(-rc));
-				return 1;
-			}
-			std::printf("Wrote %s\n", p.c_str());
-			if (bootstrap_label(agents_dir, kLabelLoomServe) != 0)
-				return 1;
 		} else {
 			remove_label(agents_dir, kLabelServe);
-			remove_label(agents_dir, kLabelLoomServe);
 		}
 
 		if (!cfg.dock_host.empty()) {
@@ -1125,10 +928,27 @@ int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args)
 	if (sub == "status") {
 		std::string sock = default_socket_path();
 		for (size_t i = 0u; i < rest.size(); ++i) {
-			if (rest[i] == "--socket" && i + 1u < rest.size())
+			const std::string &a = rest[i];
+			if (a == "--socket") {
+				if (i + 1u >= rest.size() || rest[i + 1u].empty()) {
+					std::fprintf(stderr, "cinder service status: --socket requires a non-empty path\n");
+					return 2;
+				}
 				sock = rest[++i];
+			} else if (a.rfind("--socket=", 0u) == 0u) {
+				sock = a.substr(9u);
+				if (sock.empty()) {
+					std::fprintf(stderr, "cinder service status: --socket requires a non-empty path\n");
+					return 2;
+				}
+			} else if (a == "-h" || a == "--help") {
+				std::printf("Usage: cinder service status [--socket PATH]\n");
+				return 0;
+			} else {
+				std::fprintf(stderr, "cinder service status: unknown option '%s'\n", a.c_str());
+				return 2;
+			}
 		}
-
 		std::printf("=== launchd services ===\n");
 		const std::string dom = gui_domain();
 		for (const char *lbl : kServicesUp) {
@@ -1147,9 +967,9 @@ int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args)
 			}
 		}
 
-		std::printf("=== cinderd (%s) ===\n", sock.c_str());
-		struct cinder_telemetry_resp resp{};
-		int rc = probe_cinderd(sock, &resp);
+		std::printf("=== macrdnad (%s) ===\n", sock.c_str());
+		DaemonTelemetry resp{};
+		int rc = probe_macrdnad(sock, &resp);
 		if (rc == 0) {
 			double vram_used_gib  = static_cast<double>(resp.vram_used_bytes) / (1024.0 * 1024.0 * 1024.0);
 			double vram_total_gib = static_cast<double>(resp.vram_total_bytes) / (1024.0 * 1024.0 * 1024.0);
@@ -1177,10 +997,8 @@ bool is_managed_service_loaded(const std::string &label)
 std::vector<std::string> list_running_managed_servers()
 {
 	std::vector<std::string> out;
-	for (const char *lbl : {kLabelLoomServe, kLabelServe}) {
-		if (is_managed_service_loaded(lbl))
-			out.emplace_back(lbl);
-	}
+	if (is_managed_service_loaded(kLabelServe))
+		out.emplace_back(kLabelServe);
 	return out;
 }
 

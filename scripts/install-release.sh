@@ -11,8 +11,22 @@
 #   CINDER_VERSION           Release version to install (default: latest release)
 #   CINDER_REPO              GitHub owner/repo (default: trozzelle/cinder)
 #   CINDER_RELEASE_BASE_URL  Override download base URL (for mirrors or offline tests)
+#   MACRDNA_HOME             External macrdna SDK prefix (auto-detected if unset)
 
 set -eu
+
+if [ -n "${HOMEBREW_PREFIX:-}" ] && [ -d "${HOMEBREW_PREFIX}/bin" ]; then
+  PATH="${HOMEBREW_PREFIX}/bin:${PATH}"
+fi
+for _p in /opt/homebrew/bin /usr/local/bin "${HOME}/.local/bin"; do
+  if [ -d "$_p" ]; then
+    case ":$PATH:" in
+      *":$_p:"*) ;;
+      *) PATH="${_p}:${PATH}" ;;
+    esac
+  fi
+done
+export PATH
 
 DEFAULT_REPO="@GITHUB_REPO@"
 DEFAULT_VERSION="@VERSION@"
@@ -29,6 +43,7 @@ VERSION="${CINDER_VERSION:-$DEFAULT_VERSION}"
 PREFIX="${CINDER_HOME:-$HOME/.local/cinder}"
 BIN_DIR="${HOME}/.local/bin"
 NO_SYMLINK=0
+NO_DEPS=0
 DRY_RUN=0
 
 step() { printf '\n==> %s\n' "$*"; }
@@ -41,10 +56,11 @@ Usage: install.sh [options]
 Install prebuilt Cinder release binaries for Apple Silicon macOS (macOS 15.0+).
 
 Options:
-  --version VER     Release version to install (e.g. 0.1.0; default: latest)
+  --version VER     Release version to install (e.g. 0.2.0; default: latest)
   --prefix PATH     Installation prefix (default: \$CINDER_HOME or ~/.local/cinder)
   --bin-dir PATH    Directory for 'cinder' symlink (default: ~/.local/bin)
   --no-symlink      Do not create <bin-dir>/cinder symlink
+  --no-deps         Do not auto-install missing external macrdna dependency
   --dry-run         Print planned installation actions without modifying the system
   -h, --help        Show this help
 EOF
@@ -62,11 +78,46 @@ while [ "$#" -gt 0 ]; do
     --prefix)     require_arg "$1" "$#"; PREFIX="$2"; shift 2 ;;
     --bin-dir)    require_arg "$1" "$#"; BIN_DIR="$2"; shift 2 ;;
     --no-symlink) NO_SYMLINK=1; shift ;;
+    --no-deps)    NO_DEPS=1; shift ;;
     --dry-run)    DRY_RUN=1; shift ;;
     -h|--help)    usage; exit 0 ;;
     *)            die "unknown option: $1" ;;
   esac
 done
+
+detect_macrdna_prefix() {
+  if [ -n "${MACRDNA_HOME:-}" ] && [ -f "${MACRDNA_HOME%/}/lib/libmacrdna_metal.dylib" ]; then
+    printf '%s' "${MACRDNA_HOME%/}"
+    return 0
+  fi
+  if command -v pkg-config >/dev/null 2>&1; then
+    _p="$(pkg-config --variable=prefix macrdna-metal 2>/dev/null || true)"
+    _p="${_p%/}"
+    if [ -n "$_p" ] && [ -f "${_p}/lib/libmacrdna_metal.dylib" ]; then
+      printf '%s' "$_p"
+      return 0
+    fi
+  fi
+  if command -v macrdna >/dev/null 2>&1; then
+    _p="$(macrdna sdk prefix 2>/dev/null || true)"
+    _p="${_p%/}"
+    if [ -n "$_p" ] && [ -f "${_p}/lib/libmacrdna_metal.dylib" ]; then
+      printf '%s' "$_p"
+      return 0
+    fi
+  fi
+  for _cand in \
+    "${HOME}/.local/macrdna" \
+    "/opt/macrdna" \
+    "/opt/homebrew/opt/macrdna/libexec" \
+    "/usr/local/opt/macrdna/libexec"; do
+    if [ -f "${_cand}/lib/libmacrdna_metal.dylib" ]; then
+      printf '%s' "$_cand"
+      return 0
+    fi
+  done
+  return 1
+}
 
 # Normalize and validate PREFIX and BIN_DIR (resolve relative paths to absolute).
 while [ "$PREFIX" != "/" ] && [ "${PREFIX%/}" != "$PREFIX" ]; do
@@ -89,7 +140,7 @@ case "$BIN_DIR" in
   /*) ;;
   *)  BIN_DIR="$(pwd)/${BIN_DIR}" ;;
 esac
-# Validate CINDER_REPO (owner/repo, no path traversal).
+
 if ! printf '%s\n' "$CINDER_REPO" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
   die "invalid CINDER_REPO '$CINDER_REPO' (expected owner/repo)"
 fi
@@ -114,7 +165,6 @@ if [ "$DRY_RUN" -eq 0 ]; then
   fi
 fi
 
-# Resolve latest release version if not pinned or explicitly requested.
 if [ -z "$VERSION" ]; then
   if [ -n "${CINDER_RELEASE_BASE_URL:-}" ]; then
     die "specify --version when using CINDER_RELEASE_BASE_URL without a pinned version"
@@ -147,6 +197,7 @@ else
 fi
 ARCHIVE_URL="${BASE_URL}/${ARCHIVE_NAME}"
 SUMS_URL="${BASE_URL}/SHA256SUMS"
+MACRDNA_PREFIX="$(detect_macrdna_prefix || true)"
 
 if [ "$DRY_RUN" -eq 1 ]; then
   step "Cinder release installer dry-run plan"
@@ -156,6 +207,13 @@ if [ "$DRY_RUN" -eq 1 ]; then
   printf '  Archive:    %s\n' "$ARCHIVE_URL"
   printf '  Checksums:  %s\n' "$SUMS_URL"
   printf '  Prefix:     %s\n' "$PREFIX"
+  if [ -n "$MACRDNA_PREFIX" ]; then
+    printf '  macrdna:    found at %s\n' "$MACRDNA_PREFIX"
+  elif [ "$NO_DEPS" -eq 1 ]; then
+    printf '  macrdna:    not found (--no-deps)\n'
+  else
+    printf '  macrdna:    will install latest trozzelle/macrdna release\n'
+  fi
   if [ "$NO_SYMLINK" -eq 1 ]; then
     printf '  Symlink:    disabled (--no-symlink)\n'
   else
@@ -164,6 +222,21 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
+# Ensure external macrdna dependency is present (unpinned latest release).
+if [ -z "$MACRDNA_PREFIX" ] && [ "$NO_DEPS" -eq 0 ]; then
+  step "Installing external dependency: macrdna (latest release)"
+  if command -v brew >/dev/null 2>&1; then
+    brew install trozzelle/tap/macrdna
+  else
+    /usr/bin/curl -fsSL https://github.com/trozzelle/macrdna/releases/latest/download/install.sh | sh
+  fi
+  MACRDNA_PREFIX="$(detect_macrdna_prefix || true)"
+  if [ -z "$MACRDNA_PREFIX" ]; then
+    die "macrdna installation finished, but libmacrdna_metal.dylib was not found; set MACRDNA_HOME and re-run"
+  fi
+elif [ -z "$MACRDNA_PREFIX" ] && [ "$NO_DEPS" -eq 1 ]; then
+  printf 'cinder-install: warning: macrdna was not detected (--no-deps). cinder-infer/cinder-serve require libmacrdna_metal.dylib from macrdna; re-run this installer after installing macrdna if it is placed outside /opt/homebrew/opt/macrdna/libexec or /opt/macrdna.\n' >&2
+fi
 WORK_DIR=""
 STAGE_DIR=""
 BACKUP_DIR=""
@@ -221,6 +294,15 @@ if [ ! -x "${STAGE_DIR}/bin/cinder" ]; then
   die "extracted archive is missing executable bin/cinder"
 fi
 
+# Link libmacrdna_metal.dylib when macrdna is installed outside baked system rpaths.
+if [ -n "$MACRDNA_PREFIX" ] &&
+   [ "$MACRDNA_PREFIX" != "/opt/homebrew/opt/macrdna/libexec" ] &&
+   [ "$MACRDNA_PREFIX" != "/opt/macrdna" ] &&
+   [ -f "${MACRDNA_PREFIX}/lib/libmacrdna_metal.dylib" ]; then
+  mkdir -p "${STAGE_DIR}/lib"
+  ln -sfn "${MACRDNA_PREFIX}/lib/libmacrdna_metal.dylib" "${STAGE_DIR}/lib/libmacrdna_metal.dylib"
+fi
+
 if [ -e "$PREFIX" ] || [ -L "$PREFIX" ]; then
   BACKUP_DIR="${PREFIX}.bak.$$"
   rm -rf "$BACKUP_DIR"
@@ -261,7 +343,7 @@ Quick start (Apple Silicon Metal, no eGPU required):
   cinder chat mlx-community/Qwen3-8B-4bit
   cinder serve mlx-community/Qwen3-8B-4bit
 
-For Thunderbolt 5 AMD R9700 eGPU modes (SIP stays enabled):
-  cinder runtime install tinygpu
+For Thunderbolt 5 AMD RDNA eGPU modes (SIP stays enabled):
+  macrdna setup
   cinder doctor
 EOF

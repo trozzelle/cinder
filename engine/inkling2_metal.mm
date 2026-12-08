@@ -460,26 +460,26 @@ public:
 			}
 		}
 		if (owns_mctx_ && mctx_) {
-			cinder_metal_ctx_destroy(mctx_);
+			macrdna_metal_ctx_destroy(mctx_);
 			mctx_ = nullptr;
 		}
 	}
 
-	int init(cinder_metal_ctx_t *mctx)
+	int init(macrdna_metal_ctx_t *mctx)
 	{
 		if (mctx) {
 			mctx_      = mctx;
 			owns_mctx_ = false;
 		} else {
-			const int rc = cinder_metal_ctx_create(&mctx_);
+			const int rc = macrdna_metal_ctx_create(&mctx_);
 			if (rc != 0 || !mctx_)
 				return rc != 0 ? rc : -ENODEV;
 			owns_mctx_ = true;
 		}
 
-		struct cinder_metal_device_info dinfo;
+		struct macrdna_metal_device_info dinfo;
 		std::memset(&dinfo, 0, sizeof(dinfo));
-		if (cinder_metal_get_device_info(mctx_, &dinfo) == 0) {
+		if (macrdna_metal_get_device_info(mctx_, &dinfo) == 0) {
 			recommended_working_set_bytes_ = dinfo.recommended_max_working_set_bytes;
 			max_buffer_length_             = dinfo.max_buffer_length;
 		}
@@ -489,8 +489,8 @@ public:
 			device_name_ = "Apple Silicon Metal";
 		device_name_ += " (Inkling 2)";
 
-		void *raw_dev   = cinder_metal_ctx_mtl_device(mctx_);
-		void *raw_queue = cinder_metal_ctx_mtl_queue(mctx_);
+		void *raw_dev   = macrdna_metal_ctx_mtl_device(mctx_);
+		void *raw_queue = macrdna_metal_ctx_mtl_queue(mctx_);
 		if (!raw_dev || !raw_queue)
 			return -ENODEV;
 
@@ -1150,7 +1150,7 @@ public:
 	 * byte-identical to Inkling2CpuBackend (Inkling2BoundaryHeader + x + blk[0..nb) +
 	 * optional prelude_x + optional (bank[0..n_bank) + bank_out)).
 	 */
-	int write_hidden_to_shared(cinder_metal_buf_t *shared,
+	int write_hidden_to_shared(macrdna_metal_buf_t *shared,
 				   size_t byte_offset,
 				   uint32_t n_tokens,
 				   bool wire_f32) override
@@ -1162,8 +1162,8 @@ public:
 		if (n_tokens > n_hidden_ || depth_.n_tokens != n_tokens || scratch_.cap < n_tokens)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info{};
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info{};
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
@@ -1225,7 +1225,7 @@ public:
 		return 0;
 	}
 
-	int read_hidden_from_shared(cinder_metal_buf_t *shared,
+	int read_hidden_from_shared(macrdna_metal_buf_t *shared,
 				    size_t byte_offset,
 				    uint32_t n_tokens,
 				    bool wire_f32) override
@@ -1235,8 +1235,8 @@ public:
 		if ((byte_offset & 3u) != 0u)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info{};
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info{};
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 		if (byte_offset > info.size || sizeof(Inkling2BoundaryHeader) > info.size - byte_offset)
@@ -1332,7 +1332,7 @@ public:
 					   uint32_t n_tokens,
 					   uint32_t remote_exp_start,
 					   uint32_t remote_exp_end,
-					   cinder_metal_buf_t *shared,
+					   macrdna_metal_buf_t *shared,
 					   size_t in_offset,
 					   size_t route_offset,
 					   bool wire_f32,
@@ -1363,7 +1363,7 @@ public:
 					      uint32_t n_items,
 					      uint32_t remote_exp_start,
 					      uint32_t remote_exp_end,
-					      cinder_metal_buf_t *shared,
+					      macrdna_metal_buf_t *shared,
 					      size_t in_offset,
 					      size_t route_offset,
 					      bool wire_f32,
@@ -1429,7 +1429,7 @@ public:
 
 	int run_layer_split_moe_finish(uint32_t visit,
 				       uint32_t n_tokens,
-				       cinder_metal_buf_t *shared,
+				       macrdna_metal_buf_t *shared,
 				       size_t out_offset,
 				       bool has_remote,
 				       bool wire_f32) override
@@ -1448,11 +1448,11 @@ public:
 		const size_t nd    = static_cast<size_t>(n_tokens) * d;
 
 		id<MTLBuffer> shared_mtl = nil;
-		struct cinder_metal_buf_info info{};
+		struct macrdna_metal_buf_info info{};
 		if (has_remote) {
 			if (!shared)
 				return -EINVAL;
-			int rc = cinder_metal_buf_get_info(shared, &info);
+			int rc = macrdna_metal_buf_get_info(shared, &info);
 			if (rc != 0 || (!info.mtl_buffer && !info.cpu_ptr))
 				return rc != 0 ? rc : -EIO;
 			const size_t out_bytes = nd * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
@@ -1578,7 +1578,7 @@ public:
 
 	int run_moe_experts_from_shared(uint32_t visit,
 					uint32_t n_tokens,
-					cinder_metal_buf_t *shared,
+					macrdna_metal_buf_t *shared,
 					size_t in_offset,
 					size_t route_offset,
 					size_t out_offset,
@@ -1592,8 +1592,8 @@ public:
 		if (phys < layer_start_ || phys >= layer_end_)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info{};
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info{};
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
@@ -1726,11 +1726,11 @@ public:
 
 	/* Prefill-decode layer-state export/import remains unsupported for inkling2_loop. */
 	size_t layer_state_bytes(uint32_t, uint32_t) const override { return 0u; }
-	int export_layer_state(uint32_t, uint32_t, uint32_t, cinder_metal_buf_t *, size_t) override
+	int export_layer_state(uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override
 	{
 		return -ENOTSUP;
 	}
-	int import_layer_state(uint32_t, uint32_t, uint32_t, cinder_metal_buf_t *, size_t) override
+	int import_layer_state(uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override
 	{
 		return -ENOTSUP;
 	}
@@ -3661,7 +3661,7 @@ private:
 					   const BatchItem *batch_items,
 					   uint32_t remote_exp_start,
 					   uint32_t remote_exp_end,
-					   cinder_metal_buf_t *shared,
+					   macrdna_metal_buf_t *shared,
 					   size_t in_offset,
 					   size_t route_offset,
 					   bool wire_f32,
@@ -3683,8 +3683,8 @@ private:
 				return grc;
 		}
 
-		struct cinder_metal_buf_info info{};
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info{};
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
@@ -4481,7 +4481,7 @@ private:
 	/* Members                                                             */
 	/* ------------------------------------------------------------------ */
 
-	cinder_metal_ctx_t *mctx_      = nullptr;
+	macrdna_metal_ctx_t *mctx_      = nullptr;
 	bool                owns_mctx_ = false;
 	id<MTLDevice>       device_    = nil;
 	id<MTLCommandQueue> queue_     = nil;
@@ -4575,7 +4575,7 @@ private:
 
 } /* anonymous namespace */
 
-std::unique_ptr<ComputeBackend> create_inkling2_metal_backend(cinder_metal_ctx_t *mctx)
+std::unique_ptr<ComputeBackend> create_inkling2_metal_backend(macrdna_metal_ctx_t *mctx)
 {
 	auto be = std::make_unique<Inkling2MetalBackend>();
 	@autoreleasepool {

@@ -15,8 +15,8 @@
  */
 #include "artifact_paths.h"
 #include "backend.h"
-#include "cinder_metal.h"
-#include "cinder_metal_hip.h"
+#include <macrdna/metal.h>
+#include <macrdna/metal_hip.h>
 #include "gguf.h"
 #include "hip_graph_cache.h"
 #include "hip_quant_exl3.h"
@@ -2101,13 +2101,13 @@ void test_hip_mlx_end_to_end(const std::string &mock_lib_path,
 			CHECK(worker->load_model(*store, mcfg, 0u, 2u, false, false, es) == 0);
 			CHECK(worker->alloc_state(32u) == 0);
 
-			cinder_metal_ctx_t *mctx = nullptr;
-			cinder_metal_buf_t *shared = nullptr;
-			CHECK(cinder_metal_ctx_create(&mctx) == 0);
-			CHECK(cinder_metal_hip_alloc(mctx, worker->hip_alloc_fns(), 65536u,
-						     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
-			struct cinder_metal_buf_info bi{};
-			CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+			macrdna_metal_ctx_t *mctx = nullptr;
+			macrdna_metal_buf_t *shared = nullptr;
+			CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+			CHECK(macrdna_metal_hip_alloc(mctx, worker->hip_alloc_fns(), 65536u,
+						     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+			struct macrdna_metal_buf_info bi{};
+			CHECK(macrdna_metal_buf_get_info(shared, &bi) == 0);
 			MoeRouteHeader hdr{};
 			hdr.n_tokens = 2u;
 			hdr.top_k    = mcfg.n_experts_used;
@@ -2134,8 +2134,8 @@ void test_hip_mlx_end_to_end(const std::string &mock_lib_path,
 						       (DFF_E + 63u) / 64u, (D + 63u) / 64u, 2u, 16u,
 						       mcfg.n_experts_used, D));
 
-			CHECK(cinder_metal_buf_destroy(shared) == 0);
-			cinder_metal_ctx_destroy(mctx);
+			CHECK(macrdna_metal_buf_destroy(shared) == 0);
+			macrdna_metal_ctx_destroy(mctx);
 		}
 		CHECK(get_state()->active_allocs == 0);
 
@@ -2162,21 +2162,21 @@ void test_hip_mlx_end_to_end(const std::string &mock_lib_path,
 			CHECK(st->h2d_memcpy_bytes == base_h2d_bytes);
 
 			CHECK(empty_worker->alloc_state(32u) == 0);
-			cinder_metal_ctx_t *mctx = nullptr;
-			cinder_metal_buf_t *shared = nullptr;
-			CHECK(cinder_metal_ctx_create(&mctx) == 0);
-			CHECK(cinder_metal_hip_alloc(mctx, empty_worker->hip_alloc_fns(), 65536u,
-						     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
-			struct cinder_metal_buf_info bi{};
-			CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+			macrdna_metal_ctx_t *mctx = nullptr;
+			macrdna_metal_buf_t *shared = nullptr;
+			CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+			CHECK(macrdna_metal_hip_alloc(mctx, empty_worker->hip_alloc_fns(), 65536u,
+						     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+			struct macrdna_metal_buf_info bi{};
+			CHECK(macrdna_metal_buf_get_info(shared, &bi) == 0);
 			MoeRouteHeader hdr{};
 			hdr.n_tokens = 2u;
 			hdr.top_k    = mcfg.n_experts_used;
 			std::memcpy(static_cast<uint8_t *>(bi.cpu_ptr) + 4096u, &hdr, sizeof(hdr));
 			CHECK(empty_worker->run_moe_experts_from_shared(0u, 2u, shared, 0u, 4096u, 8192u, true) == 0);
 			CHECK(empty_worker->run_moe_experts_from_shared(1u, 2u, shared, 0u, 4096u, 8192u, true) == 0);
-			CHECK(cinder_metal_buf_destroy(shared) == 0);
-			cinder_metal_ctx_destroy(mctx);
+			CHECK(macrdna_metal_buf_destroy(shared) == 0);
+			macrdna_metal_ctx_destroy(mctx);
 		}
 		CHECK(get_state()->active_allocs == 0);
 	}
@@ -3091,13 +3091,13 @@ void test_hip_fp8_end_to_end(const std::string &mock_lib_path,
 
 			CHECK(worker->load_model(*store, mcfg, 0u, 2u, false, false, es) == 0);
 			CHECK(worker->alloc_state(32u) == 0);
-			cinder_metal_ctx_t *mctx = nullptr;
-			cinder_metal_buf_t *shared = nullptr;
-			CHECK(cinder_metal_ctx_create(&mctx) == 0);
-			CHECK(cinder_metal_hip_alloc(mctx, worker->hip_alloc_fns(), 65536u,
-						     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
-			struct cinder_metal_buf_info bi{};
-			CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+			macrdna_metal_ctx_t *mctx = nullptr;
+			macrdna_metal_buf_t *shared = nullptr;
+			CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+			CHECK(macrdna_metal_hip_alloc(mctx, worker->hip_alloc_fns(), 65536u,
+						     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+			struct macrdna_metal_buf_info bi{};
+			CHECK(macrdna_metal_buf_get_info(shared, &bi) == 0);
 			MoeRouteHeader hdr{};
 			hdr.n_tokens = 2u;
 			hdr.top_k    = mcfg.n_experts_used;
@@ -3120,8 +3120,8 @@ void test_hip_fp8_end_to_end(const std::string &mock_lib_path,
 							       mcfg.n_experts_used, D));
 			}
 
-			CHECK(cinder_metal_buf_destroy(shared) == 0);
-			cinder_metal_ctx_destroy(mctx);
+			CHECK(macrdna_metal_buf_destroy(shared) == 0);
+			macrdna_metal_ctx_destroy(mctx);
 		}
 		CHECK(get_state()->active_allocs == 0);
 
@@ -3148,21 +3148,21 @@ void test_hip_fp8_end_to_end(const std::string &mock_lib_path,
 			CHECK(st->h2d_memcpy_bytes == base_h2d_bytes);
 
 			CHECK(empty_worker->alloc_state(32u) == 0);
-			cinder_metal_ctx_t *mctx = nullptr;
-			cinder_metal_buf_t *shared = nullptr;
-			CHECK(cinder_metal_ctx_create(&mctx) == 0);
-			CHECK(cinder_metal_hip_alloc(mctx, empty_worker->hip_alloc_fns(), 65536u,
-						     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
-			struct cinder_metal_buf_info bi{};
-			CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+			macrdna_metal_ctx_t *mctx = nullptr;
+			macrdna_metal_buf_t *shared = nullptr;
+			CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+			CHECK(macrdna_metal_hip_alloc(mctx, empty_worker->hip_alloc_fns(), 65536u,
+						     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+			struct macrdna_metal_buf_info bi{};
+			CHECK(macrdna_metal_buf_get_info(shared, &bi) == 0);
 			MoeRouteHeader hdr{};
 			hdr.n_tokens = 2u;
 			hdr.top_k    = mcfg.n_experts_used;
 			std::memcpy(static_cast<uint8_t *>(bi.cpu_ptr) + 4096u, &hdr, sizeof(hdr));
 			CHECK(empty_worker->run_moe_experts_from_shared(0u, 2u, shared, 0u, 4096u, 8192u, true) == 0);
 			CHECK(empty_worker->run_moe_experts_from_shared(1u, 2u, shared, 0u, 4096u, 8192u, true) == 0);
-			CHECK(cinder_metal_buf_destroy(shared) == 0);
-			cinder_metal_ctx_destroy(mctx);
+			CHECK(macrdna_metal_buf_destroy(shared) == 0);
+			macrdna_metal_ctx_destroy(mctx);
 		}
 		CHECK(get_state()->active_allocs == 0);
 	}
@@ -6312,8 +6312,8 @@ void test_hip_fp4_end_to_end(const std::string &mock_lib_path,
 /* An experts-only HipBackend over a MoE GGUF plus a CPU-visible zero-copy shared slot (route table + activations). */
 struct WmmaMoeWorker {
 	std::unique_ptr<ComputeBackend> hip; /* declared first, so it is destroyed after the shared slot */
-	cinder_metal_ctx_t             *mctx   = nullptr;
-	cinder_metal_buf_t             *shared = nullptr;
+	macrdna_metal_ctx_t             *mctx   = nullptr;
+	macrdna_metal_buf_t             *shared = nullptr;
 	void                           *cpu    = nullptr;
 
 	WmmaMoeWorker() = default;
@@ -6322,9 +6322,9 @@ struct WmmaMoeWorker {
 	~WmmaMoeWorker()
 	{
 		if (shared)
-			(void)cinder_metal_buf_destroy(shared);
+			(void)macrdna_metal_buf_destroy(shared);
 		if (mctx)
-			cinder_metal_ctx_destroy(mctx);
+			macrdna_metal_ctx_destroy(mctx);
 	}
 };
 
@@ -6350,12 +6350,12 @@ bool wmma_open_moe_worker(WmmaMoeWorker &w,
 	sl.experts_only = true;
 	if (w.hip->load_model(gguf, cfg, 0u, cfg.n_layers, false, false, sl) != 0 || w.hip->alloc_state(32u) != 0)
 		return false;
-	if (cinder_metal_ctx_create(&w.mctx) != 0 ||
-	    cinder_metal_hip_alloc(w.mctx, w.hip->hip_alloc_fns(), kWmmaSharedBytes,
-				   CINDER_METAL_FLAG_ALLOW_STAGED, &w.shared) != 0)
+	if (macrdna_metal_ctx_create(&w.mctx) != 0 ||
+	    macrdna_metal_hip_alloc(w.mctx, w.hip->hip_alloc_fns(), kWmmaSharedBytes,
+				   MACRDNA_METAL_FLAG_ALLOW_STAGED, &w.shared) != 0)
 		return false;
-	struct cinder_metal_buf_info bi{};
-	if (cinder_metal_buf_get_info(w.shared, &bi) != 0)
+	struct macrdna_metal_buf_info bi{};
+	if (macrdna_metal_buf_get_info(w.shared, &bi) != 0)
 		return false;
 	w.cpu = bi.cpu_ptr;
 	return w.cpu != nullptr;
@@ -8835,10 +8835,10 @@ void test_hip_mla(const std::string &mock_lib_path,
 		CHECK(worker->load_model(mtp_gguf, mtp_cfg, 0u, mtp_cfg.n_layers, false, false, worker_sl) == 0);
 		CHECK(worker->alloc_state(64u) == 0);
 
-		cinder_metal_ctx_t *mctx   = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, trunk->hip_alloc_fns(), 65536u, CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx   = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, trunk->hip_alloc_fns(), 65536u, MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 		mock_hip_state *st = get_state();
 
 		const int32_t toks2[2] = {1, 2};
@@ -8852,8 +8852,8 @@ void test_hip_mla(const std::string &mock_lib_path,
 		CHECK(trunk->run_layer_split_moe_local(1u, 2u) == 0);
 		CHECK(trunk->run_layer_split_moe_finish(1u, 2u, shared, 8192u, false, true) == 0);
 
-		struct cinder_metal_buf_info bi{};
-		CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+		struct macrdna_metal_buf_info bi{};
+		CHECK(macrdna_metal_buf_get_info(shared, &bi) == 0);
 		MoeRouteHeader hdr{};
 		hdr.n_tokens = 2u;
 		hdr.top_k    = mtp_cfg.n_experts_used;
@@ -8870,8 +8870,8 @@ void test_hip_mla(const std::string &mock_lib_path,
 
 		StateSnapshot msnap;
 		const int     snap_rc = trunk->capture_state_snapshot_slot(0u, 2u, 2u, msnap);
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 		CHECK(snap_rc == 0);
 		/* K plane only (no V plane): 2 trunk layers x 2 tokens + 1 MTP layer x 2 tokens, one latent F16 row each */
 		CHECK_EQ(msnap.payload.size(),
@@ -8890,17 +8890,17 @@ void test_hip_mla(const std::string &mock_lib_path,
 		CHECK(mtp_only->load_model(mtp_gguf, mtp_cfg, 0u, 0u, true, true, mtp_sl) == 0);
 		CHECK(mtp_only->alloc_state(64u) == 0);
 
-		cinder_metal_ctx_t *mctx   = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, mtp_only->hip_alloc_fns(), 65536u, CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx   = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, mtp_only->hip_alloc_fns(), 65536u, MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 		mock_hip_state *st = get_state();
 		const int32_t   tok = 3;
 		std::vector<float> logits(mtp_cfg.vocab_size, 0.0f);
 		st->launch_log_count = 0;
 		const int step_rc = mtp_only->run_mtp_step(&tok, 0u, 1u, shared, 0u, true, logits.data());
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 		CHECK_EQ(step_rc, 0);
 		CHECK(s1b_all_launches(st, "mla_absorb_q_proj", 1, H, 1u, 128u));
 		CHECK_EQ(s1b_count(st, "mla_decode_splitk_p2"), 1);
@@ -8926,17 +8926,17 @@ void test_hip_mla(const std::string &mock_lib_path,
 		CHECK(hip->load_model(mtp_gguf, limited, 0u, 0u, true, true, empty_trunk) == 0);
 		CHECK(hip->alloc_state(64u) == 0);
 
-		cinder_metal_ctx_t *mctx   = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u, CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx   = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u, MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 		mock_hip_state *   st  = get_state();
 		const int32_t      tok = 3;
 		std::vector<float> logits(mtp_cfg.vocab_size, 0.0f);
 		st->launch_log_count = 0;
 		const int step_rc = hip->run_mtp_step(&tok, 0u, 1u, shared, 0u, true, logits.data());
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 		CHECK_EQ(step_rc, 0);
 		const int gathers = s1b_count(st, "glm5_moe_gather_rows");
 		CHECK(gathers >= 1);
@@ -9504,10 +9504,10 @@ void test_hip_glm5(const std::string &mock_lib_path,
 		CHECK(trunk != nullptr);
 		CHECK(trunk->load_model(*store, cfg, 0u, cfg.n_layers, true, true, mtp_slice) == 0);
 		CHECK(trunk->alloc_state(128u) == 0);
-		cinder_metal_ctx_t *mctx   = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, trunk->hip_alloc_fns(), 65536u, CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx   = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, trunk->hip_alloc_fns(), 65536u, MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 		mock_hip_state *st = get_state();
 		CHECK(trunk->embed_tokens(toks.data(), 70u) == 0);
 		CHECK(trunk->run_layer_range(0u, cfg.n_layers, 0u, 70u) == 0);
@@ -9516,8 +9516,8 @@ void test_hip_glm5(const std::string &mock_lib_path,
 		const int step_rc = trunk->run_mtp_step(toks.data(), 0u, 70u, shared, 0u, true, nullptr);
 		StateSnapshot msnap;
 		const int     snap_rc = trunk->capture_state_snapshot_slot(0u, 70u, 70u, msnap);
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 		CHECK_EQ(step_rc, 0);
 		CHECK_EQ(s1b_count(st, "glm5_hc_pre"), 0); /* the MTP block has no hyper-connections */
 		const mock_hip_launch_record *mc = mla_find(st, "mla_kv_commit");
@@ -9540,10 +9540,10 @@ void test_hip_glm5(const std::string &mock_lib_path,
 		CHECK(mtp_only != nullptr);
 		CHECK(mtp_only->load_model(*store, cfg, 0u, 0u, true, true, mtp_slice) == 0);
 		CHECK(mtp_only->alloc_state(128u) == 0);
-		cinder_metal_ctx_t *mctx   = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, mtp_only->hip_alloc_fns(), 65536u, CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx   = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, mtp_only->hip_alloc_fns(), 65536u, MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 		mock_hip_state *   st = get_state();
 		std::vector<float> logits(static_cast<size_t>(70u) * cfg.vocab_size, 0.0f); /* [n_tokens][vocab] */
 		st->launch_log_count = 0;
@@ -9556,8 +9556,8 @@ void test_hip_glm5(const std::string &mock_lib_path,
 		CHECK_EQ(s1b_count(st, "dsa_index_score"), 0);
 		st->launch_log_count = 0;
 		const int long_rc = mtp_only->run_mtp_step(toks.data(), 0u, 70u, shared, 0u, true, logits.data());
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 		CHECK_EQ(long_rc, 0);
 		CHECK_EQ(s1b_count(st, "dsa_index_score"), 1);
 		const mock_hip_launch_record *sp1 = mla_find(st, "mla_decode_sparse_splitk_p1");
@@ -9744,20 +9744,63 @@ void test_artifact_path_layouts()
 		     join_paths(engine::metallib_candidates(kInstalled, "metal_ops.metallib")));
 	CHECK(engine::classify_exe_dir("/tmp/myrepo/build/asan/deeper") == ExeLayout::Other);
 	CHECK(engine::classify_exe_dir("/tmp/myrepo/rebuild") == ExeLayout::Other);
-	const std::string hrx =
-		"third_party/hrx-system/build-cinder/libhrx/src/binding/hip/libamdhip64.dylib";
-
 	CHECK_EQ_STR(join_paths(engine::hip_lib_candidates(kInstalled)),
 		     kInstalled + "/../../lib/libamdhip64.dylib\n");
 	CHECK_EQ_STR(join_paths(engine::hip_lib_candidates(kBuild)),
-		     kBuild + "/hip/libamdhip64.dylib\n" + kBuild + "/libamdhip64.dylib\n" + kBuild +
-			     "/../" + hrx + "\n");
+		     kBuild + "/libamdhip64.dylib\n");
 	CHECK_EQ_STR(join_paths(engine::hip_lib_candidates(kAsan)),
-		     kAsan + "/../hip/libamdhip64.dylib\n" + kAsan + "/../../" + hrx + "\n");
+		     kAsan + "/../libamdhip64.dylib\n");
 	CHECK_EQ_STR(join_paths(engine::hip_lib_candidates(kOther)),
-		     kOther + "/libamdhip64.dylib\n" + kOther + "/../lib/libamdhip64.dylib\n" + kOther +
-			     "/hip/libamdhip64.dylib\n");
+		     kOther + "/libamdhip64.dylib\n" + kOther + "/../lib/libamdhip64.dylib\n");
 
+	/* External macrdna SDK prefix and libamdhip64.dylib candidate ordering */
+	CHECK_EQ_STR(join_paths(engine::macrdna_prefix_candidates("/custom/macrdna/", "/Users/tester/")),
+		     "/custom/macrdna\n"
+		     "/Users/tester/.local/macrdna\n"
+		     "/opt/macrdna\n"
+		     "/opt/homebrew/opt/macrdna/libexec\n"
+		     "/usr/local/opt/macrdna/libexec\n");
+	CHECK_EQ_STR(join_paths(engine::macrdna_prefix_candidates("", "/Users/tester")),
+		     "/Users/tester/.local/macrdna\n"
+		     "/opt/macrdna\n"
+		     "/opt/homebrew/opt/macrdna/libexec\n"
+		     "/usr/local/opt/macrdna/libexec\n");
+	CHECK_EQ_STR(join_paths(engine::macrdna_prefix_candidates("/opt/macrdna", "")),
+		     "/opt/macrdna\n"
+		     "/opt/homebrew/opt/macrdna/libexec\n"
+		     "/usr/local/opt/macrdna/libexec\n");
+	CHECK_EQ_STR(join_paths(engine::macrdna_hip_lib_candidates("/custom/macrdna", "")),
+		     "/custom/macrdna/lib/libamdhip64.dylib\n"
+		     "/opt/macrdna/lib/libamdhip64.dylib\n"
+		     "/opt/homebrew/opt/macrdna/libexec/lib/libamdhip64.dylib\n"
+		     "/usr/local/opt/macrdna/libexec/lib/libamdhip64.dylib\n");
+
+	/* Environment override precedence: CINDER_HIP_LIB > MACRDNA_HIP_LIB */
+	{
+		const char *prev_cinder = std::getenv("CINDER_HIP_LIB");
+		const char *prev_macrdna = std::getenv("MACRDNA_HIP_LIB");
+		const std::string saved_cinder = prev_cinder ? prev_cinder : "";
+		const std::string saved_macrdna = prev_macrdna ? prev_macrdna : "";
+		const bool had_cinder = (prev_cinder != nullptr);
+		const bool had_macrdna = (prev_macrdna != nullptr);
+
+		::unsetenv("CINDER_HIP_LIB");
+		::unsetenv("MACRDNA_HIP_LIB");
+		CHECK_EQ_STR(engine::resolve_env_hip_lib(), "");
+		::setenv("MACRDNA_HIP_LIB", "/opt/macrdna/lib/libamdhip64.dylib", 1);
+		CHECK_EQ_STR(engine::resolve_env_hip_lib(), "/opt/macrdna/lib/libamdhip64.dylib");
+		::setenv("CINDER_HIP_LIB", "/custom/libamdhip64.dylib", 1);
+		CHECK_EQ_STR(engine::resolve_env_hip_lib(), "/custom/libamdhip64.dylib");
+
+		if (had_cinder)
+			::setenv("CINDER_HIP_LIB", saved_cinder.c_str(), 1);
+		else
+			::unsetenv("CINDER_HIP_LIB");
+		if (had_macrdna)
+			::setenv("MACRDNA_HIP_LIB", saved_macrdna.c_str(), 1);
+		else
+			::unsetenv("MACRDNA_HIP_LIB");
+	}
 	CHECK_EQ_STR(join_paths(engine::hsaco_candidates(kInstalled)),
 		     kInstalled + "/../../share/cinder/r9700_ops.hsaco\n");
 	CHECK_EQ_STR(join_paths(engine::hsaco_candidates(kBuild)),
@@ -10127,11 +10170,11 @@ void run_tests(const std::string &mock_lib_path)
 		CHECK(hip->sync() == 0);
 		CHECK(st->event_sync_count == syncs_after_lm);
 
-		cinder_metal_ctx_t *mctx = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
-					     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
+					     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 		CHECK(hip->write_hidden_to_shared(shared, 0u, 1u, false) == 0);
 		CHECK(hip->read_hidden_from_shared(shared, 0u, 1u, false) == 0);
 		CHECK(hip->export_layer_state(0u, 0u, 1u, shared, 0u) == 0);
@@ -10147,9 +10190,9 @@ void run_tests(const std::string &mock_lib_path)
 		void *host_raw = nullptr;
 		CHECK(posix_memalign(&host_raw, 16384u, 65536u) == 0 && host_raw != nullptr);
 		std::memset(host_raw, 0, 65536u);
-		cinder_metal_buf_t *host_shared = nullptr;
-		CHECK(cinder_metal_buf_wrap(mctx, host_raw, 0u, 65536u,
-					    CINDER_METAL_FLAG_ALLOW_STAGED,
+		macrdna_metal_buf_t *host_shared = nullptr;
+		CHECK(macrdna_metal_buf_wrap(mctx, host_raw, 0u, 65536u,
+					    MACRDNA_METAL_FLAG_ALLOW_STAGED,
 					    nullptr, nullptr, &host_shared) == 0);
 		CHECK(hip->write_hidden_to_shared(host_shared, 0u, 1u, false) == 0);
 		CHECK(hip->read_hidden_from_shared(host_shared, 0u, 1u, false) == 0);
@@ -10160,10 +10203,10 @@ void run_tests(const std::string &mock_lib_path)
 		CHECK(st->pending_async_ops == 0);
 		st->fail_launch_after = -1;
 
-		CHECK(cinder_metal_buf_destroy(host_shared) == 0);
+		CHECK(macrdna_metal_buf_destroy(host_shared) == 0);
 		std::free(host_raw);
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 	}
 
 	/* 9. Qwen3.5 LinearAttention (alloc OOM, snapshot/rollback, linear state transfer, LDS guard) */
@@ -10194,15 +10237,15 @@ void run_tests(const std::string &mock_lib_path)
 		CHECK(hip->snapshot_recurrent_state() == 0);
 		CHECK(hip->rollback_recurrent_state() == 0);
 
-		cinder_metal_ctx_t *mctx = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
-					     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
+					     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 		CHECK(hip->export_layer_state(0u, 0u, 1u, shared, 0u) == 0);
 		CHECK(hip->import_layer_state(0u, 0u, 1u, shared, 0u) == 0);
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 
 		/* LDS guard rejects oversized FullAttention head_dim and LinearAttention dims > 64 KiB */
 		ModelConfig bad_lds_cfg = cfg;
@@ -10240,11 +10283,11 @@ void run_tests(const std::string &mock_lib_path)
 		CHECK(hip_worker->load_model(moe_gguf, moe_cfg, 0u, moe_cfg.n_layers, false, false, worker_sl) == 0);
 		CHECK(hip_worker->alloc_state(32u) == 0);
 
-		cinder_metal_ctx_t *mctx = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, hip_trunk->hip_alloc_fns(), 65536u,
-					     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, hip_trunk->hip_alloc_fns(), 65536u,
+					     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 
 		/* 4-byte wire_f32 alignment check rejects unaligned byte offsets */
 		const int32_t toks[2] = {1, 2};
@@ -10257,8 +10300,8 @@ void run_tests(const std::string &mock_lib_path)
 		CHECK(hip_trunk->run_layer_split_moe_finish(0u, 2u, shared, 8192u, false, true) == 0);
 
 		/* Worker unaligned wire_f32 rejected; valid route header executes cleanly */
-		struct cinder_metal_buf_info bi{};
-		CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+		struct macrdna_metal_buf_info bi{};
+		CHECK(macrdna_metal_buf_get_info(shared, &bi) == 0);
 		MoeRouteHeader hdr{};
 		hdr.n_tokens = 2u;
 		hdr.top_k    = moe_cfg.n_experts_used;
@@ -10278,8 +10321,8 @@ void run_tests(const std::string &mock_lib_path)
 		const int32_t dec_tok = 3;
 		CHECK(hip_trunk->run_mtp_step(&dec_tok, 2u, 1u, nullptr, 0u, true, logits.data()) == 0);
 
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 
 		/* Standalone qwen4exp MTP: output_norm fallback succeeds; malformed output_hc_norm returns -EINVAL;
 		 * oversized standalone MTP head_dim rejected by post-load LDS check */
@@ -10436,11 +10479,11 @@ void run_tests(const std::string &mock_lib_path)
 
 			/* Dense-layer (!lw.is_moe) split-MoE begin returns 0 and zeros out_remote_active */
 			{
-				cinder_metal_ctx_t *dmctx = nullptr;
-				cinder_metal_buf_t *dshared = nullptr;
-				CHECK(cinder_metal_ctx_create(&dmctx) == 0);
-				CHECK(cinder_metal_hip_alloc(dmctx, hip->hip_alloc_fns(), 65536u,
-							     CINDER_METAL_FLAG_ALLOW_STAGED, &dshared) == 0);
+				macrdna_metal_ctx_t *dmctx = nullptr;
+				macrdna_metal_buf_t *dshared = nullptr;
+				CHECK(macrdna_metal_ctx_create(&dmctx) == 0);
+				CHECK(macrdna_metal_hip_alloc(dmctx, hip->hip_alloc_fns(), 65536u,
+							     MACRDNA_METAL_FLAG_ALLOW_STAGED, &dshared) == 0);
 
 				uint32_t dense_remote = 77u;
 				CHECK(hip->run_layer_split_moe_begin_slot(
@@ -10453,8 +10496,8 @@ void run_tests(const std::string &mock_lib_path)
 					      1u, dense_split_items, 2u, 0u, 2u, dshared, 0u, 4096u, true, &dense_remote) == 0);
 				CHECK(dense_remote == 0u);
 
-				CHECK(cinder_metal_buf_destroy(dshared) == 0);
-				cinder_metal_ctx_destroy(dmctx);
+				CHECK(macrdna_metal_buf_destroy(dshared) == 0);
+				macrdna_metal_ctx_destroy(dmctx);
 			}
 
 			/* Slot-specific capture & restore on slot 0 and slot 2 (Linear + FullAttention) */
@@ -10539,11 +10582,11 @@ void run_tests(const std::string &mock_lib_path)
 			CHECK(hip_worker->capture_state_snapshot_slot(2u, 2u, 0u, wsnap) == 0);
 			CHECK(hip_worker->restore_state_snapshot_slot(2u, wsnap) == 0);
 
-			cinder_metal_ctx_t *mctx = nullptr;
-			cinder_metal_buf_t *shared = nullptr;
-			CHECK(cinder_metal_ctx_create(&mctx) == 0);
-			CHECK(cinder_metal_hip_alloc(mctx, hip_trunk->hip_alloc_fns(), 65536u,
-						     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+			macrdna_metal_ctx_t *mctx = nullptr;
+			macrdna_metal_buf_t *shared = nullptr;
+			CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+			CHECK(macrdna_metal_hip_alloc(mctx, hip_trunk->hip_alloc_fns(), 65536u,
+						     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 
 			const int32_t toks[2] = {1, 2};
 			CHECK(hip_trunk->embed_tokens(toks, 2u) == 0);
@@ -10612,8 +10655,8 @@ void run_tests(const std::string &mock_lib_path)
 			hip_trunk->reset_slot(0u);
 			CHECK(hip_trunk->run_mtp_step(&dec_tok, 5u, 1u, nullptr, 0u, true, logits.data()) == -EINVAL);
 
-			CHECK(cinder_metal_buf_destroy(shared) == 0);
-			cinder_metal_ctx_destroy(mctx);
+			CHECK(macrdna_metal_buf_destroy(shared) == 0);
+			macrdna_metal_ctx_destroy(mctx);
 		}
 		CHECK(get_state()->active_allocs == 0);
 
@@ -10931,13 +10974,13 @@ void run_tests(const std::string &mock_lib_path)
 			/* 12f. Paged PrefillDecode export_layer_state / import_layer_state across 2 blocks + partial slice */
 			KvPoolConfig xfer_cfg{64u, 2u, 64u, KvCacheType::Q8_0, KvCacheType::Q4_0};
 			CHECK(hip->alloc_state_paged(xfer_cfg) == 0);
-			cinder_metal_ctx_t *mctx = nullptr;
-			cinder_metal_buf_t *shared = nullptr;
-			CHECK(cinder_metal_ctx_create(&mctx) == 0);
-			CHECK(cinder_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
-						     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
-			struct cinder_metal_buf_info bi{};
-			CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+			macrdna_metal_ctx_t *mctx = nullptr;
+			macrdna_metal_buf_t *shared = nullptr;
+			CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+			CHECK(macrdna_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
+						     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+			struct macrdna_metal_buf_info bi{};
+			CHECK(macrdna_metal_buf_get_info(shared, &bi) == 0);
 
 			/* Exporting unallocated blocks fails with -EINVAL */
 			CHECK(hip->export_layer_state(0u, 0u, 20u, shared, 0u) == -EINVAL);
@@ -10998,8 +11041,8 @@ void run_tests(const std::string &mock_lib_path)
 			/* Uncommitted block 1 [16..20) remains writable */
 			CHECK(hip->import_layer_state(0u, 16u, 4u, shared, 0u) == 0);
 
-			CHECK(cinder_metal_buf_destroy(shared) == 0);
-			cinder_metal_ctx_destroy(mctx);
+			CHECK(macrdna_metal_buf_destroy(shared) == 0);
+			macrdna_metal_ctx_destroy(mctx);
 		}
 		CHECK(get_state()->active_allocs == 0);
 
@@ -11211,11 +11254,11 @@ void run_tests(const std::string &mock_lib_path)
 
 				/* ExpertSplit begin on hybrid layer 0 (LinearAttention) with has_paged_kv_ == true:
 				 * MUST reject -ENOSPC and CoW -EINVAL BEFORE launching any LinearAttention kernels! */
-				cinder_metal_ctx_t *hmctx = nullptr;
-				cinder_metal_buf_t *hshared = nullptr;
-				CHECK(cinder_metal_ctx_create(&hmctx) == 0);
-				CHECK(cinder_metal_hip_alloc(hmctx, hip->hip_alloc_fns(), 65536u,
-							     CINDER_METAL_FLAG_ALLOW_STAGED, &hshared) == 0);
+				macrdna_metal_ctx_t *hmctx = nullptr;
+				macrdna_metal_buf_t *hshared = nullptr;
+				CHECK(macrdna_metal_ctx_create(&hmctx) == 0);
+				CHECK(macrdna_metal_hip_alloc(hmctx, hip->hip_alloc_fns(), 65536u,
+							     MACRDNA_METAL_FLAG_ALLOW_STAGED, &hshared) == 0);
 				uint32_t rem_act = 99u;
 				const int launches_before = st->launch_count;
 				const int32_t t1 = 1;
@@ -11236,8 +11279,8 @@ void run_tests(const std::string &mock_lib_path)
 				CHECK(hip->run_layer_split_moe_begin_slot(0u, 0u, 16u, 1u, 0u, 2u,
 									  hshared, 0u, 4096u, true, &rem_act) == -EINVAL);
 				CHECK(st->launch_count == launches_b2);
-				CHECK(cinder_metal_buf_destroy(hshared) == 0);
-				cinder_metal_ctx_destroy(hmctx);
+				CHECK(macrdna_metal_buf_destroy(hshared) == 0);
+				macrdna_metal_ctx_destroy(hmctx);
 			}
 
 			/* Mismatched KV type snapshot rejected cleanly with -EINVAL */
@@ -11296,11 +11339,11 @@ void run_tests(const std::string &mock_lib_path)
 			CHECK(hip->kv_pool_stats().free_blocks == 0u);
 
 			/* ExpertSplit MoE begin_slot & begin_batched on full pool -> atomic -ENOSPC BEFORE PLE/attention! */
-			cinder_metal_ctx_t *qmctx = nullptr;
-			cinder_metal_buf_t *qshared = nullptr;
-			CHECK(cinder_metal_ctx_create(&qmctx) == 0);
-			CHECK(cinder_metal_hip_alloc(qmctx, hip->hip_alloc_fns(), 65536u,
-						     CINDER_METAL_FLAG_ALLOW_STAGED, &qshared) == 0);
+			macrdna_metal_ctx_t *qmctx = nullptr;
+			macrdna_metal_buf_t *qshared = nullptr;
+			CHECK(macrdna_metal_ctx_create(&qmctx) == 0);
+			CHECK(macrdna_metal_hip_alloc(qmctx, hip->hip_alloc_fns(), 65536u,
+						     MACRDNA_METAL_FLAG_ALLOW_STAGED, &qshared) == 0);
 			uint32_t remote_active = 99u;
 			const int32_t one_tok = 5;
 			CHECK(hip->set_ple_tokens_slot(2u, &one_tok, 0u, 1u) == 0);
@@ -11329,8 +11372,8 @@ void run_tests(const std::string &mock_lib_path)
 								     qshared, 0u, 4096u, true, &remote_active) == 0);
 			CHECK(qst->launch_gqa_sparse == 2);
 
-			CHECK(cinder_metal_buf_destroy(qshared) == 0);
-			cinder_metal_ctx_destroy(qmctx);
+			CHECK(macrdna_metal_buf_destroy(qshared) == 0);
+			macrdna_metal_ctx_destroy(qmctx);
 		}
 		CHECK(get_state()->active_allocs == 0);
 	}

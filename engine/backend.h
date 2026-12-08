@@ -3,14 +3,14 @@
  *
  * Symmetric ComputeBackend interface implemented identically by:
  *   - CpuRefBackend  (FP32 offline reference oracle)
- *   - MetalBackend   (Apple Silicon Metal 4 over libcinder_metal.dylib)
+ *   - MetalBackend   (Apple Silicon Metal 4 over libmacrdna_metal.dylib)
  *   - HipBackend     (AMD R9700 gfx1201 via dlopen libamdhip64.dylib)
  */
 #ifndef CINDER_ENGINE_BACKEND_H
 #define CINDER_ENGINE_BACKEND_H
 
-#include "cinder_metal.h"
-#include "cinder_metal_hip.h"
+#include <macrdna/metal.h>
+#include <macrdna/metal_hip.h>
 #include "kv_block_pool.h"
 #include "model_config.h"
 #include "model_store.h"
@@ -511,15 +511,15 @@ public:
 	}
 
 	/*
-	 * Zero-copy hidden-state transfer against a Stage 2a cinder_metal_buf_t slot.
+	 * Zero-copy hidden-state transfer against a Stage 2a macrdna_metal_buf_t slot.
 	 * Transfers n_tokens * cfg.residual_dim() elements (d_model * hc_mult).
 	 * wire_f32 == false converts FP32 <-> FP16 (2 B/elem); true transfers raw FP32.
 	 */
-	virtual int write_hidden_to_shared(cinder_metal_buf_t *shared,
+	virtual int write_hidden_to_shared(macrdna_metal_buf_t *shared,
 					   size_t byte_offset,
 					   uint32_t n_tokens,
 					   bool wire_f32) = 0;
-	virtual int read_hidden_from_shared(cinder_metal_buf_t *shared,
+	virtual int read_hidden_from_shared(macrdna_metal_buf_t *shared,
 					    size_t byte_offset,
 					    uint32_t n_tokens,
 					    bool wire_f32) = 0;
@@ -534,12 +534,12 @@ public:
 	virtual int    export_layer_state(uint32_t layer,
 					  uint32_t pos_start,
 					  uint32_t n_tokens,
-					  cinder_metal_buf_t *shared,
+					  macrdna_metal_buf_t *shared,
 					  size_t byte_offset) = 0;
 	virtual int    import_layer_state(uint32_t layer,
 					  uint32_t pos_start,
 					  uint32_t n_tokens,
-					  cinder_metal_buf_t *shared,
+					  macrdna_metal_buf_t *shared,
 					  size_t byte_offset) = 0;
 
 	/*
@@ -568,7 +568,7 @@ public:
 				      uint32_t n_tokens,
 				      uint32_t remote_exp_start,
 				      uint32_t remote_exp_end,
-				      cinder_metal_buf_t *shared,
+				      macrdna_metal_buf_t *shared,
 				      size_t in_offset,
 				      size_t route_offset,
 				      bool wire_f32,
@@ -585,7 +585,7 @@ public:
 						   uint32_t /*n_tokens*/,
 						   uint32_t /*remote_exp_start*/,
 						   uint32_t /*remote_exp_end*/,
-						   cinder_metal_buf_t * /*shared*/,
+						   macrdna_metal_buf_t * /*shared*/,
 						   size_t /*in_offset*/,
 						   size_t /*route_offset*/,
 						   bool /*wire_f32*/,
@@ -600,7 +600,7 @@ public:
 						      uint32_t n_items,
 						      uint32_t remote_exp_start,
 						      uint32_t remote_exp_end,
-						      cinder_metal_buf_t *shared,
+						      macrdna_metal_buf_t *shared,
 						      size_t in_offset,
 						      size_t route_offset,
 						      bool wire_f32,
@@ -625,7 +625,7 @@ public:
 	}
 	virtual int run_layer_split_moe_finish(uint32_t /*layer*/,
 					       uint32_t /*n_tokens*/,
-					       cinder_metal_buf_t * /*shared*/,
+					       macrdna_metal_buf_t * /*shared*/,
 					       size_t /*out_offset*/,
 					       bool /*has_remote*/,
 					       bool /*wire_f32*/)
@@ -634,7 +634,7 @@ public:
 	}
 	virtual int run_moe_experts_from_shared(uint32_t /*layer*/,
 						uint32_t /*n_tokens*/,
-						cinder_metal_buf_t * /*shared*/,
+						macrdna_metal_buf_t * /*shared*/,
 						size_t /*in_offset*/,
 						size_t /*route_offset*/,
 						size_t /*out_offset*/,
@@ -653,7 +653,7 @@ public:
 	 *     and saves post-MTP hidden for chaining; if logits_out != nullptr, computes and
 	 *     writes [n_tokens, vocab_size] logits (when nullptr, skips lm_head projection).
 	 */
-	virtual int export_mtp_hidden(cinder_metal_buf_t * /*shared*/,
+	virtual int export_mtp_hidden(macrdna_metal_buf_t * /*shared*/,
 				      size_t /*byte_offset*/,
 				      uint32_t /*n_tokens*/,
 				      bool /*wire_f32*/)
@@ -663,7 +663,7 @@ public:
 	virtual int run_mtp_step(const int32_t * /*token_ids*/,
 				 uint32_t /*pos*/,
 				 uint32_t /*n_tokens*/,
-				 cinder_metal_buf_t * /*h_shared*/,
+				 macrdna_metal_buf_t * /*h_shared*/,
 				 size_t /*h_offset*/,
 				 bool /*wire_f32*/,
 				 float * /*logits_out*/)
@@ -679,10 +679,10 @@ public:
 
 	/*
 	 * Optional HIP host-mapped allocator callbacks exposed by HipBackend so
-	 * DualGpuEngine allocates zero-copy shared arenas via cinder_metal_hip_alloc()
+	 * DualGpuEngine allocates zero-copy shared arenas via macrdna_metal_hip_alloc()
 	 * without opening a second dlopen/HIP context.
 	 */
-	virtual const struct cinder_metal_hip_fns *hip_alloc_fns() const { return nullptr; }
+	virtual const struct macrdna_metal_hip_fns *hip_alloc_fns() const { return nullptr; }
 
 	/*
 	 * Select the matmul path. Default: Auto and Scalar are accepted, Wmma and Mpp
@@ -729,8 +729,8 @@ std::unique_ptr<ComputeBackend> create_cpu_backend();
 /* Inkling 2 (inkling2_loop) looped-transformer CPU reference oracle. */
 std::unique_ptr<ComputeBackend> create_inkling2_cpu_backend();
 /* Inkling 2 (inkling2_loop) Metal backend; validated against the CPU oracle above. */
-std::unique_ptr<ComputeBackend> create_inkling2_metal_backend(cinder_metal_ctx_t *mctx);
-std::unique_ptr<ComputeBackend> create_metal_backend(cinder_metal_ctx_t *mctx);
+std::unique_ptr<ComputeBackend> create_inkling2_metal_backend(macrdna_metal_ctx_t *mctx);
+std::unique_ptr<ComputeBackend> create_metal_backend(macrdna_metal_ctx_t *mctx);
 struct HipQuantOps;
 /*
  * R9700 HIP backend. `extra_ops` optionally registers one more weight-format handler next to the built-in

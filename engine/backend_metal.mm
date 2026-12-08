@@ -10,7 +10,7 @@
  *   - GLM-5.3-Flash (glm5_next: generalized mHC + Kimi Delta Attention + DSA sparse MLA + noaux_tc MoE + MTP)
  *   - GGML types: F32, F16, BF16, Q4_0, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL
  *   - Zero-replay per-token recurrent state ring (DeltaNet + PLE)
- *   - Zero-copy Stage 2a cinder_metal_buf_t hidden, state, expert-split & MTP transfers
+ *   - Zero-copy Stage 2a macrdna_metal_buf_t hidden, state, expert-split & MTP transfers
  */
 
 #import <Foundation/Foundation.h>
@@ -546,26 +546,26 @@ public:
 			}
 		}
 		if (owns_mctx_ && mctx_) {
-			cinder_metal_ctx_destroy(mctx_);
+			macrdna_metal_ctx_destroy(mctx_);
 			mctx_ = nullptr;
 		}
 	}
 
-	int init(cinder_metal_ctx_t *mctx)
+	int init(macrdna_metal_ctx_t *mctx)
 	{
 		if (mctx) {
 			mctx_      = mctx;
 			owns_mctx_ = false;
 		} else {
-			int rc = cinder_metal_ctx_create(&mctx_);
+			int rc = macrdna_metal_ctx_create(&mctx_);
 			if (rc != 0 || !mctx_)
 				return rc != 0 ? rc : -ENODEV;
 			owns_mctx_ = true;
 		}
 
-		struct cinder_metal_device_info dinfo;
+		struct macrdna_metal_device_info dinfo;
 		std::memset(&dinfo, 0, sizeof(dinfo));
-		if (cinder_metal_get_device_info(mctx_, &dinfo) == 0) {
+		if (macrdna_metal_get_device_info(mctx_, &dinfo) == 0) {
 			recommended_working_set_bytes_ = dinfo.recommended_max_working_set_bytes;
 			max_buffer_length_             = dinfo.max_buffer_length;
 		}
@@ -574,8 +574,8 @@ public:
 		else
 			device_name_ = "Apple Silicon Metal";
 
-		void *raw_dev   = cinder_metal_ctx_mtl_device(mctx_);
-		void *raw_queue = cinder_metal_ctx_mtl_queue(mctx_);
+		void *raw_dev   = macrdna_metal_ctx_mtl_device(mctx_);
+		void *raw_queue = macrdna_metal_ctx_mtl_queue(mctx_);
 		if (!raw_dev || !raw_queue)
 			return -ENODEV;
 
@@ -1717,7 +1717,7 @@ public:
 		return rc;
 	}
 
-	int write_hidden_to_shared(cinder_metal_buf_t *shared,
+	int write_hidden_to_shared(macrdna_metal_buf_t *shared,
 				   size_t byte_offset,
 				   uint32_t n_tokens,
 				   bool wire_f32) override
@@ -1732,7 +1732,7 @@ public:
 						shared, byte_offset, wire_f32);
 	}
 
-	int read_hidden_from_shared(cinder_metal_buf_t *shared,
+	int read_hidden_from_shared(macrdna_metal_buf_t *shared,
 				    size_t byte_offset,
 				    uint32_t n_tokens,
 				    bool wire_f32) override
@@ -1763,7 +1763,7 @@ public:
 	int export_layer_state(uint32_t layer,
 			       uint32_t pos_start,
 			       uint32_t n_tokens,
-			       cinder_metal_buf_t *shared,
+			       macrdna_metal_buf_t *shared,
 			       size_t byte_offset) override
 	{
 		return state_coord_.transfer_layer_state(
@@ -1773,7 +1773,7 @@ public:
 	int import_layer_state(uint32_t layer,
 			       uint32_t pos_start,
 			       uint32_t n_tokens,
-			       cinder_metal_buf_t *shared,
+			       macrdna_metal_buf_t *shared,
 			       size_t byte_offset) override
 	{
 		return state_coord_.transfer_layer_state(
@@ -1807,7 +1807,7 @@ public:
 					   uint32_t n_tokens,
 					   uint32_t remote_exp_start,
 					   uint32_t remote_exp_end,
-					   cinder_metal_buf_t *shared,
+					   macrdna_metal_buf_t *shared,
 					   size_t in_offset,
 					   size_t route_offset,
 					   bool wire_f32,
@@ -1828,7 +1828,7 @@ public:
 					      uint32_t n_items,
 					      uint32_t remote_exp_start,
 					      uint32_t remote_exp_end,
-					      cinder_metal_buf_t *shared,
+					      macrdna_metal_buf_t *shared,
 					      size_t in_offset,
 					      size_t route_offset,
 					      bool wire_f32,
@@ -1857,7 +1857,7 @@ public:
 					   const SlotBatchSpec &spec,
 					   uint32_t remote_exp_start,
 					   uint32_t remote_exp_end,
-					   cinder_metal_buf_t *shared,
+					   macrdna_metal_buf_t *shared,
 					   size_t in_offset,
 					   size_t route_offset,
 					   bool wire_f32,
@@ -1871,8 +1871,8 @@ public:
 		if (states_.size() != layers_.size() || scratch_tokens_ < n_tokens || hidden_buf_ == nil)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info;
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info;
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.mtl_buffer || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
@@ -2103,7 +2103,7 @@ public:
 
 	int run_layer_split_moe_finish(uint32_t layer,
 				       uint32_t n_tokens,
-				       cinder_metal_buf_t *shared,
+				       macrdna_metal_buf_t *shared,
 				       size_t out_offset,
 				       bool has_remote,
 				       bool wire_f32) override
@@ -2120,8 +2120,8 @@ public:
 		if (has_remote) {
 			if (!shared)
 				return -EINVAL;
-			struct cinder_metal_buf_info info;
-			int rc = cinder_metal_buf_get_info(shared, &info);
+			struct macrdna_metal_buf_info info;
+			int rc = macrdna_metal_buf_get_info(shared, &info);
 			if (rc != 0 || !info.mtl_buffer)
 				return rc != 0 ? rc : -EIO;
 			const size_t out_bytes = out_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
@@ -2211,7 +2211,7 @@ public:
 
 	int run_moe_experts_from_shared(uint32_t layer,
 					uint32_t n_tokens,
-					cinder_metal_buf_t *shared,
+					macrdna_metal_buf_t *shared,
 					size_t in_offset,
 					size_t route_offset,
 					size_t out_offset,
@@ -2225,8 +2225,8 @@ public:
 		if (!lw.is_moe)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info;
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info;
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.mtl_buffer || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
@@ -2339,7 +2339,7 @@ public:
 	/* Stage 2b.2 Native MTP (nextn) draft primitives                     */
 	/* ------------------------------------------------------------------ */
 
-	int export_mtp_hidden(cinder_metal_buf_t *shared,
+	int export_mtp_hidden(macrdna_metal_buf_t *shared,
 			      size_t byte_offset,
 			      uint32_t n_tokens,
 			      bool wire_f32) override
@@ -2422,7 +2422,7 @@ public:
 	int run_mtp_step(const int32_t *token_ids,
 			 uint32_t pos,
 			 uint32_t n_tokens,
-			 cinder_metal_buf_t *h_shared,
+			 macrdna_metal_buf_t *h_shared,
 			 size_t h_offset,
 			 bool wire_f32,
 			 float *logits_out) override
@@ -2713,7 +2713,7 @@ public:
 	int run_mtp_step_glm5(const int32_t *token_ids,
 			      uint32_t pos,
 			      uint32_t n_tokens,
-			      cinder_metal_buf_t *h_shared,
+			      macrdna_metal_buf_t *h_shared,
 			      size_t h_offset,
 			      bool wire_f32,
 			      float *logits_out)
@@ -7448,13 +7448,13 @@ private:
 
 	int export_f32_buf_to_shared(id<MTLBuffer> src_buf,
 				     size_t n_elems,
-				     cinder_metal_buf_t *shared,
+				     macrdna_metal_buf_t *shared,
 				     size_t byte_offset,
 				     bool wire_f32,
 				     size_t src_elem_offset = 0u)
 	{
-		struct cinder_metal_buf_info info;
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info;
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.mtl_buffer)
 			return rc != 0 ? rc : -EIO;
 
@@ -7506,14 +7506,14 @@ private:
 		return rc;
 	}
 
-	int import_f32_buf_from_shared(cinder_metal_buf_t *shared,
+	int import_f32_buf_from_shared(macrdna_metal_buf_t *shared,
 				       size_t byte_offset,
 				       id<MTLBuffer> dst_buf,
 				       size_t n_elems,
 				       bool wire_f32)
 	{
-		struct cinder_metal_buf_info info;
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info;
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.mtl_buffer)
 			return rc != 0 ? rc : -EIO;
 
@@ -8437,7 +8437,7 @@ private:
 	/* Member fields                                                      */
 	/* ------------------------------------------------------------------ */
 
-	cinder_metal_ctx_t               *mctx_         = nullptr;
+	macrdna_metal_ctx_t               *mctx_         = nullptr;
 	bool                              owns_mctx_    = false;
 	std::string                       device_name_;
 	uint64_t                          recommended_working_set_bytes_ = 0u;
@@ -8746,7 +8746,7 @@ private:
 
 } /* anonymous namespace */
 
-std::unique_ptr<ComputeBackend> create_metal_backend(cinder_metal_ctx_t *mctx)
+std::unique_ptr<ComputeBackend> create_metal_backend(macrdna_metal_ctx_t *mctx)
 {
 	auto backend = std::make_unique<MetalBackend>();
 	if (backend->init(mctx) != 0)

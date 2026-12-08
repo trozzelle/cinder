@@ -23,8 +23,8 @@
  *      - zero VRAM / host / graph handle leaks on teardown
  */
 #include "backend.h"
-#include "cinder_metal.h"
-#include "cinder_metal_hip.h"
+#include <macrdna/metal.h>
+#include <macrdna/metal_hip.h>
 #include "gguf.h"
 #include "hip_graph_cache.h"
 #include "inkling2_synth.h"
@@ -1091,11 +1091,11 @@ void test_hip_backend_moe_batched_and_split(const std::string &mock_lib, const s
 		CHECK_EQ(c2.writes.size(), 2u);
 
 		/* 3. Split-MoE (begin_slot -> local -> finish) with non-zero simulated residual delta. */
-		cinder_metal_ctx_t *mctx   = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
-					     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx   = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
+					     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 		scope::ScopePlan split_plan;
 		split_plan.flags       = scope::kScopeCaptureWrites | scope::kScopeCaptureRouting | scope::kScopeCaptureLens;
 		split_plan.lens_layers = {1u};
@@ -1159,8 +1159,8 @@ void test_hip_backend_moe_batched_and_split(const std::string &mock_lib, const s
 		CHECK_EQ(sb1.expert_ids[2], 2u);
 		CHECK_EQ(sb1.expert_shares[2], 229u); /* round((double(0.9f) / (double(0.9f) + double(0.1f))) * 255) = 229 */
 
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 	}
 	CHECK_EQ(st()->active_allocs, 0);
 	std::printf("  [PASS] HipBackend: MoE (grouped, batched, split-MoE) routing, writes/shares, and lens\n");
@@ -1403,11 +1403,11 @@ void test_inkling2_hip_scope_capture_and_head(const std::string &mock_lib, const
 
 		/* Split-MoE on visit 2 (phys=2 -> phys % attn_res_block == 0 -> new_block=true -> diff = a!)
 		 * vs visit 3 (phys=3 -> phys % attn_res_block != 0 -> new_block=false -> diff = a - b!). */
-		cinder_metal_ctx_t *mctx   = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
-					     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx   = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
+					     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 		const int32_t toks2[2] = {1, 2};
 		CHECK(hip->embed_tokens(toks2, 2u) == 0);
 		CHECK(hip->run_layer_range_slot(0u, 2u, 0u, 2u, 1u) == 0);
@@ -1537,8 +1537,8 @@ void test_inkling2_hip_scope_capture_and_head(const std::string &mock_lib, const
 		for (size_t i = 0u; i < x_before.size(); i++)
 			CHECK(d_x[i] == x_before[i]);
 
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 	}
 	CHECK_EQ(st()->active_allocs, 0);
 	std::printf("  [PASS] Inkling2HipBackend: visit telemetry, unscaled routing, split-MoE, head & chunking\n");
@@ -1780,11 +1780,11 @@ void test_hip_steering_and_disable_lookup(const std::string &mock_lib, const std
 		CHECK(hip->load_model(*store, cfg, 0u, cfg.n_layers, true, true) == 0);
 		CHECK(hip->alloc_state_paged(KvPoolConfig{32u, 4u, 64u}) == 0);
 
-		cinder_metal_ctx_t *mctx   = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
-					     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx   = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
+					     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 		const int32_t toks2[2] = {1, 2};
 		CHECK(hip->embed_tokens(toks2, 2u) == 0);
 		clear_logs();
@@ -1837,8 +1837,8 @@ void test_hip_steering_and_disable_lookup(const std::string &mock_lib, const std
 		CHECK(std::fabs(d_hidden[0] - 3.5f) < 1e-5f);
 		CHECK(std::fabs(d_hidden[d] - 2.0f) < 1e-5f);
 
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 	}
 	CHECK_EQ(st()->active_allocs, 0);
 
@@ -1860,11 +1860,11 @@ void test_hip_steering_and_disable_lookup(const std::string &mock_lib, const std
 		CHECK(hip->load_model(*store, cfg, 0u, cfg.n_layers, true, true) == 0);
 		CHECK(hip->alloc_state_paged(KvPoolConfig{64u, 4u, 64u}) == 0);
 
-		cinder_metal_ctx_t *mctx   = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
-					     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx   = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
+					     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 		const int32_t toks3[3] = {1, 2, 3};
 		CHECK(hip->embed_tokens(toks3, 3u) == 0);
 		clear_logs();
@@ -1957,8 +1957,8 @@ void test_hip_steering_and_disable_lookup(const std::string &mock_lib, const std
 		CHECK(std::fabs(sc3_1.writes[3] - 0.5f * std::sqrt(static_cast<float>(d))) < 1e-4f);
 		CHECK(sc3_1.lens_captured[0] == 1u && std::fabs(sc3_1.lens_hidden[0] - 2.5f) < 1e-5f);
 
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 	}
 	CHECK_EQ(st()->active_allocs, 0);
 

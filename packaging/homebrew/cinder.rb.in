@@ -1,19 +1,21 @@
 class Cinder < Formula
-  desc "Zero-SIP userspace AMD RDNA 4 runtime and dual-GPU Metal 4 + R9700 LLM engine for macOS"
+  desc "Heterogeneous Apple Silicon Metal 4 + AMD RDNA LLM inference engine for macOS"
   homepage "https://github.com/@GITHUB_REPO@"
   url "https://github.com/@GITHUB_REPO@/releases/download/v@VERSION@/cinder-@VERSION@-macos-arm64.tar.gz"
   sha256 "@MACOS_ARM64_SHA256@"
   version "@VERSION@"
-  # Original Cinder source is MIT; prebuilt archive bundles GPL-2.0-only cinderd,
-  # Apache-2.0 WITH LLVM-exception libamdhip64, NCSA ROCm device libs, and
-  # redistributable AMD microcode firmware (LICENSE.amdgpu). See share/cinder/licenses/.
-  license :cannot_represent
+  # Original Cinder source is MIT; prebuilt r9700_ops.hsaco links NCSA ROCm device
+  # bitcode via macrdna-hipcc. See share/cinder/licenses/.
+  license "MIT"
 
   depends_on macos: :sequoia
   depends_on arch: :arm64
+  depends_on "trozzelle/tap/macrdna"
 
   def install
     libexec.install Dir["*"]
+    (libexec/"lib").mkpath
+    (libexec/"lib").install_symlink Formula["trozzelle/tap/macrdna"].opt_libexec/"lib/libmacrdna_metal.dylib"
     bin.install_symlink libexec/"bin/cinder" => "cinder"
   end
 
@@ -23,15 +25,14 @@ class Cinder < Formula
         cinder chat mlx-community/Qwen3-8B-4bit
         cinder serve mlx-community/Qwen3-8B-4bit
 
-      For Thunderbolt 5 AMD R9700 eGPU modes (SIP stays enabled):
-        cinder runtime install tinygpu
+      For Thunderbolt 5 AMD RDNA eGPU modes (SIP stays enabled):
+        macrdna setup
         cinder doctor
-        cinder service install
     EOS
   end
 
   test do
     assert_match version.to_s, shell_output("#{bin}/cinder --version")
-    assert_match "Usage: cinder gpu", shell_output("#{bin}/cinder gpu --help")
+    assert_match "Usage: cinder doctor", shell_output("#{bin}/cinder doctor --help")
   end
 end

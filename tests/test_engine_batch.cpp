@@ -70,26 +70,26 @@ public:
 	~ScopedSharedBuf()
 	{
 		if (buf_)
-			(void)cinder_metal_buf_destroy(buf_);
+			(void)macrdna_metal_buf_destroy(buf_);
 		if (mctx_)
-			cinder_metal_ctx_destroy(mctx_);
+			macrdna_metal_ctx_destroy(mctx_);
 	}
 	ScopedSharedBuf(const ScopedSharedBuf &) = delete;
 	ScopedSharedBuf &operator=(const ScopedSharedBuf &) = delete;
 
 	bool init(size_t min_bytes)
 	{
-		if (cinder_metal_ctx_create(&mctx_) != 0 || !mctx_)
+		if (macrdna_metal_ctx_create(&mctx_) != 0 || !mctx_)
 			return false;
-		const size_t sz = ((std::max<size_t>(min_bytes, CINDER_METAL_PAGE_SIZE) +
-				    CINDER_METAL_PAGE_SIZE - 1u) /
-				   CINDER_METAL_PAGE_SIZE) * CINDER_METAL_PAGE_SIZE;
+		const size_t sz = ((std::max<size_t>(min_bytes, MACRDNA_METAL_PAGE_SIZE) +
+				    MACRDNA_METAL_PAGE_SIZE - 1u) /
+				   MACRDNA_METAL_PAGE_SIZE) * MACRDNA_METAL_PAGE_SIZE;
 		void *raw = nullptr;
-		if (posix_memalign(&raw, CINDER_METAL_PAGE_SIZE, sz) != 0 || !raw)
+		if (posix_memalign(&raw, MACRDNA_METAL_PAGE_SIZE, sz) != 0 || !raw)
 			return false;
 		std::memset(raw, 0, sz);
 		auto free_raw = [](void *, void *ptr, size_t) { std::free(ptr); };
-		if (cinder_metal_buf_wrap(mctx_, raw, 0u, sz, CINDER_METAL_FLAG_ALLOW_STAGED,
+		if (macrdna_metal_buf_wrap(mctx_, raw, 0u, sz, MACRDNA_METAL_FLAG_ALLOW_STAGED,
 					  free_raw, nullptr, &buf_) != 0 || !buf_) {
 			std::free(raw);
 			return false;
@@ -98,12 +98,12 @@ public:
 		return true;
 	}
 
-	cinder_metal_buf_t *buf() const { return buf_; }
+	macrdna_metal_buf_t *buf() const { return buf_; }
 	size_t size() const { return size_; }
 
 private:
-	cinder_metal_ctx_t *mctx_ = nullptr;
-	cinder_metal_buf_t *buf_  = nullptr;
+	macrdna_metal_ctx_t *mctx_ = nullptr;
+	macrdna_metal_buf_t *buf_  = nullptr;
 	size_t              size_ = 0u;
 };
 
@@ -1289,7 +1289,7 @@ public:
 		return 0;
 	}
 	int run_layer_split_moe_begin_slot(uint32_t, uint32_t slot_id, uint32_t pos, uint32_t n, uint32_t, uint32_t,
-					   cinder_metal_buf_t *, size_t, size_t, bool,
+					   macrdna_metal_buf_t *, size_t, size_t, bool,
 					   uint32_t *out_remote_active) override
 	{
 		if (slot_id != 0u) {
@@ -1305,11 +1305,11 @@ public:
 		return 0;
 	}
 	int final_norm_and_lm_head(uint32_t, bool, float *) override { return 0; }
-	int write_hidden_to_shared(cinder_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
-	int read_hidden_from_shared(cinder_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
+	int write_hidden_to_shared(macrdna_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
+	int read_hidden_from_shared(macrdna_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
 	size_t layer_state_bytes(uint32_t, uint32_t) const override { return 0u; }
-	int export_layer_state(uint32_t, uint32_t, uint32_t, cinder_metal_buf_t *, size_t) override { return 0; }
-	int import_layer_state(uint32_t, uint32_t, uint32_t, cinder_metal_buf_t *, size_t) override { return 0; }
+	int export_layer_state(uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override { return 0; }
+	int import_layer_state(uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override { return 0; }
 	int sync() override { return 0; }
 
 	uint32_t last_alloc_seq = 0u;
@@ -1511,7 +1511,7 @@ void test_cpu_snapshot_prefix_truncation_and_nonzero_capture()
 }
 
 #ifndef CINDER_BATCH_TEST_CPU_ONLY
-void test_arch_metal(cinder_metal_ctx_t *mctx, ArchKind arch, const char *name)
+void test_arch_metal(macrdna_metal_ctx_t *mctx, ArchKind arch, const char *name)
 {
 	ScopedTempFile tmp(write_tiny_model(arch, 200u + static_cast<uint32_t>(arch)));
 	GgufFile gguf;
@@ -1538,7 +1538,7 @@ void test_arch_metal(cinder_metal_ctx_t *mctx, ArchKind arch, const char *name)
 	run_multislot_suite(label_cpu.c_str(), *ref_cpu, *bat, cfg, 1e-3f);
 }
 
-void test_metal_qsa_mixed_and_fallback(cinder_metal_ctx_t *mctx)
+void test_metal_qsa_mixed_and_fallback(macrdna_metal_ctx_t *mctx)
 {
 	/* 1. Mixed sparse+dense QSA batch (pos=0 dense, pos=1 dense, pos=4 sparse, pos=5 sparse) */
 	{
@@ -1693,7 +1693,7 @@ void test_metal_qsa_mixed_and_fallback(cinder_metal_ctx_t *mctx)
 	}
 }
 
-void test_metal_max_slots_and_pos0(cinder_metal_ctx_t *mctx)
+void test_metal_max_slots_and_pos0(macrdna_metal_ctx_t *mctx)
 {
 	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 650u));
 	GgufFile gguf;
@@ -1796,7 +1796,7 @@ void test_metal_max_slots_and_pos0(cinder_metal_ctx_t *mctx)
 		    kMaxBatchSlots, err_mtl, err_cpu);
 }
 
-void test_metal_negative_mtp_and_history(cinder_metal_ctx_t *mctx)
+void test_metal_negative_mtp_and_history(macrdna_metal_ctx_t *mctx)
 {
 	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35Moe, 700u, 2u, 2u, /*with_mtp=*/true));
 	GgufFile gguf;
@@ -1938,7 +1938,7 @@ void test_metal_negative_mtp_and_history(cinder_metal_ctx_t *mctx)
 	std::printf("[PASS] metal_negative_mtp_and_history: err_hist=%.3e\n", err_hist);
 }
 
-void test_metal_qwen4exp_snapshot_and_ple_contracts(cinder_metal_ctx_t *mctx)
+void test_metal_qwen4exp_snapshot_and_ple_contracts(macrdna_metal_ctx_t *mctx)
 {
 	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen4Exp, 755u));
 	GgufFile gguf;
@@ -2033,7 +2033,7 @@ void test_metal_qwen4exp_snapshot_and_ple_contracts(cinder_metal_ctx_t *mctx)
 		    diff_02, diff_1);
 }
 
-void test_metal_snapshot_isolation_and_expert_split(cinder_metal_ctx_t *mctx)
+void test_metal_snapshot_isolation_and_expert_split(macrdna_metal_ctx_t *mctx)
 {
 	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35Moe, 777u));
 	GgufFile gguf;
@@ -2152,7 +2152,7 @@ void test_metal_snapshot_isolation_and_expert_split(cinder_metal_ctx_t *mctx)
 		    diff_02, diff_1, max_es);
 }
 
-void test_metal_conv_k_head_dim_quant_and_realloc(cinder_metal_ctx_t *mctx)
+void test_metal_conv_k_head_dim_quant_and_realloc(macrdna_metal_ctx_t *mctx)
 {
 	/* 1. DeltaNet conv_k != 4 (conv_k=3 & conv_k=1 where conv_state==nil) + alloc_state_slots grow/shrink */
 	for (uint32_t ck : {3u, 1u}) {
@@ -2205,9 +2205,9 @@ void test_metal_conv_k_head_dim_quant_and_realloc(cinder_metal_ctx_t *mctx)
 			CHECK(bat->export_mtp_hidden(sh_a.buf(), 32768u, 1u, true) == 0 && bat->sync() == 0 &&
 			      ref_mtl->export_mtp_hidden(sh_b.buf(), 32768u, 1u, true) == 0 && ref_mtl->sync() == 0,
 			      "export_mtp_hidden after dense split begin");
-			struct cinder_metal_buf_info ia{}, ib{};
-			CHECK(cinder_metal_buf_get_info(sh_a.buf(), &ia) == 0 &&
-			      cinder_metal_buf_get_info(sh_b.buf(), &ib) == 0, "buf info");
+			struct macrdna_metal_buf_info ia{}, ib{};
+			CHECK(macrdna_metal_buf_get_info(sh_a.buf(), &ia) == 0 &&
+			      macrdna_metal_buf_get_info(sh_b.buf(), &ib) == 0, "buf info");
 			const float *pa = reinterpret_cast<const float *>(static_cast<const uint8_t *>(ia.cpu_ptr) + 32768u);
 			const float *pb = reinterpret_cast<const float *>(static_cast<const uint8_t *>(ib.cpu_ptr) + 32768u);
 			float h_err = 0.0f;
@@ -2313,7 +2313,7 @@ void test_metal_conv_k_head_dim_quant_and_realloc(cinder_metal_ctx_t *mctx)
 	}
 }
 
-void test_metal_expert_split_fp16_qwen4exp_and_edges(cinder_metal_ctx_t *mctx)
+void test_metal_expert_split_fp16_qwen4exp_and_edges(macrdna_metal_ctx_t *mctx)
 {
 	/* 1. Batched ExpertSplit with FP16 wire (wire_f32=false) on Qwen35Moe & Qwen4Exp (mHC+PLE+QSA) */
 	const struct { ArchKind arch; bool wire_f32; const char *label; float tol; } cases[] = {
@@ -4385,8 +4385,8 @@ int main()
 	test_unified_prefill_decode_step_and_busy_guard(/*cpu_only=*/true);
 
 #ifndef CINDER_BATCH_TEST_CPU_ONLY
-	cinder_metal_ctx_t *mctx = nullptr;
-	if (cinder_metal_ctx_create(&mctx) != 0 || !mctx) {
+	macrdna_metal_ctx_t *mctx = nullptr;
+	if (macrdna_metal_ctx_create(&mctx) != 0 || !mctx) {
 		std::fprintf(stderr, "Failed to create Metal context\n");
 		return 1;
 	}
@@ -4401,7 +4401,7 @@ int main()
 	test_metal_snapshot_isolation_and_expert_split(mctx);
 	test_metal_conv_k_head_dim_quant_and_realloc(mctx);
 	test_metal_expert_split_fp16_qwen4exp_and_edges(mctx);
-	cinder_metal_ctx_destroy(mctx);
+	macrdna_metal_ctx_destroy(mctx);
 	test_continuous_batcher_modes_and_cancel(/*cpu_only=*/false);
 	test_option2_hybrid_speculative_autoswitch(/*cpu_only=*/false);
 	test_option2_native_mtp_and_prefix_cache(/*cpu_only=*/false);

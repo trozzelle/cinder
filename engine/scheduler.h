@@ -3,15 +3,15 @@
  *
  * DualGpuEngine orchestrating all 6 execution modes (single-metal, single-hip,
  * layer-split, expert-split, speculative [external & native MTP], prefill-decode)
- * plus single-cpu reference over ComputeBackend + Stage 2a libcinder_metal /
- * cinder_metal_ring.
+ * plus single-cpu reference over ComputeBackend + Stage 2a libmacrdna_metal /
+ * macrdna_metal_ring.
  */
 #ifndef CINDER_ENGINE_SCHEDULER_H
 #define CINDER_ENGINE_SCHEDULER_H
 
 #include "backend.h"
-#include "cinder_metal.h"
-#include "cinder_metal_ring.h"
+#include <macrdna/metal.h>
+#include <macrdna/metal_ring.h>
 #include "model_config.h"
 #include "inkling2_model.h"
 #include "model_store.h"
@@ -117,7 +117,7 @@ struct EngineOptions {
 	uint32_t    top_k         = 40;
 	uint64_t    seed          = 42;
 	bool        wire_f32      = false; /* false = compact FP16 over TB5 */
-	bool        force_staged  = false; /* CINDER_METAL_FLAG_FORCE_STAGED A/B */
+	bool        force_staged  = false; /* MACRDNA_METAL_FLAG_FORCE_STAGED A/B */
 	bool        dump_logits   = false;
 
 	/* Stage 2b.3a Prefix cache options */
@@ -474,9 +474,9 @@ private:
 	bool                        shared_zero_copy_ = false;
 	uint32_t                    effective_slots_  = 1u;
 
-	cinder_metal_ctx_t  *mctx_      = nullptr;
-	cinder_metal_buf_t  *shared_    = nullptr;
-	cinder_metal_ring_t *ring_      = nullptr;
+	macrdna_metal_ctx_t  *mctx_      = nullptr;
+	macrdna_metal_buf_t  *shared_    = nullptr;
+	macrdna_metal_ring_t *ring_      = nullptr;
 
 	std::unique_ptr<ComputeBackend> primary_;   /* single / first / prefill / target / expert-primary */
 	std::unique_ptr<ComputeBackend> secondary_; /* second / decode / draft / expert-worker */
