@@ -5718,10 +5718,12 @@ int run_gate(const Options &opt)
 		std::string err;
 		bool        skip_hip = false;
 		if (!opt.hip_must) {
-			const char *sock = std::getenv("CINDER_SOCKET");
-			const std::string sock_path = (sock && sock[0] != '\0') ? sock : "/tmp/cinderd.sock";
+			const char *sock = std::getenv("MACRDNA_SOCKET");
+			if (!sock || sock[0] == '\0')
+				sock = std::getenv("CINDER_SOCKET");
+			const std::string sock_path = (sock && sock[0] != '\0') ? sock : "/tmp/macrdnad.sock";
 			if (::access(sock_path.c_str(), F_OK) != 0) {
-				rep_skip("hip backend (cinderd socket %s not found; start cinderd or use --backend hip)",
+				rep_skip("hip backend (macrdnad socket %s not found; start macrdnad or use --backend hip)",
 					 sock_path.c_str());
 				skip_hip = true;
 			}

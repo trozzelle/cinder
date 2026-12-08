@@ -4,7 +4,7 @@
  * HIP Graph decode capture for the R9700 backends (engine/backend_hip.cpp, engine/inkling2_hip.cpp).
  *
  * A single-token decode step enqueues hundreds of kernels, and every hipModuleLaunchKernel over
- * cinderd serializes kernargs and queues an AQL packet. HipGraphDecodeCache records one step with
+ * macrdnad serializes kernargs and queues an AQL packet. HipGraphDecodeCache records one step with
  * hipStreamBeginCapture / hipStreamEndCapture, instantiates it once and replays it with a single
  * hipGraphLaunch. Captured kernel arguments are frozen, so everything that changes between two
  * decode steps lives in a 64-byte device buffer (DecodeStepArgs) that the indirect decode kernels
