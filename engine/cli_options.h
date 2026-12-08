@@ -110,9 +110,11 @@ inline bool parse_f32(const char *s, float &out)
 
 inline void apply_engine_env_defaults(EngineOptions &opts)
 {
-	if (const char *env_hip = std::getenv("CINDER_HIP_LIB"))
+	if (const char *env_hip = std::getenv("CINDER_HIP_LIB"); env_hip && env_hip[0] != '\0')
 		opts.hip_lib_path = env_hip;
-	if (const char *env_hsaco = std::getenv("CINDER_HSACO"))
+	else if (const char *env_mhip = std::getenv("MACRDNA_HIP_LIB"); env_mhip && env_mhip[0] != '\0')
+		opts.hip_lib_path = env_mhip;
+	if (const char *env_hsaco = std::getenv("CINDER_HSACO"); env_hsaco && env_hsaco[0] != '\0')
 		opts.hsaco_path = env_hsaco;
 }
 

@@ -76,26 +76,26 @@ public:
 	~ScopedSharedBuf()
 	{
 		if (buf_)
-			(void)cinder_metal_buf_destroy(buf_);
+			(void)macrdna_metal_buf_destroy(buf_);
 		if (mctx_)
-			cinder_metal_ctx_destroy(mctx_);
+			macrdna_metal_ctx_destroy(mctx_);
 	}
 	ScopedSharedBuf(const ScopedSharedBuf &) = delete;
 	ScopedSharedBuf &operator=(const ScopedSharedBuf &) = delete;
 
 	bool init(size_t min_bytes)
 	{
-		if (cinder_metal_ctx_create(&mctx_) != 0 || !mctx_)
+		if (macrdna_metal_ctx_create(&mctx_) != 0 || !mctx_)
 			return false;
-		const size_t sz = ((std::max<size_t>(min_bytes, CINDER_METAL_PAGE_SIZE) +
-				    CINDER_METAL_PAGE_SIZE - 1u) /
-				   CINDER_METAL_PAGE_SIZE) * CINDER_METAL_PAGE_SIZE;
+		const size_t sz = ((std::max<size_t>(min_bytes, MACRDNA_METAL_PAGE_SIZE) +
+				    MACRDNA_METAL_PAGE_SIZE - 1u) /
+				   MACRDNA_METAL_PAGE_SIZE) * MACRDNA_METAL_PAGE_SIZE;
 		void *raw = nullptr;
-		if (posix_memalign(&raw, CINDER_METAL_PAGE_SIZE, sz) != 0 || !raw)
+		if (posix_memalign(&raw, MACRDNA_METAL_PAGE_SIZE, sz) != 0 || !raw)
 			return false;
 		std::memset(raw, 0, sz);
 		auto free_raw = [](void *, void *ptr, size_t) { std::free(ptr); };
-		if (cinder_metal_buf_wrap(mctx_, raw, 0u, sz, CINDER_METAL_FLAG_ALLOW_STAGED,
+		if (macrdna_metal_buf_wrap(mctx_, raw, 0u, sz, MACRDNA_METAL_FLAG_ALLOW_STAGED,
 					  free_raw, nullptr, &buf_) != 0 || !buf_) {
 			std::free(raw);
 			return false;
@@ -104,12 +104,12 @@ public:
 		return true;
 	}
 
-	cinder_metal_buf_t *buf() const { return buf_; }
+	macrdna_metal_buf_t *buf() const { return buf_; }
 	size_t size() const { return size_; }
 
 private:
-	cinder_metal_ctx_t *mctx_ = nullptr;
-	cinder_metal_buf_t *buf_  = nullptr;
+	macrdna_metal_ctx_t *mctx_ = nullptr;
+	macrdna_metal_buf_t *buf_  = nullptr;
 	size_t              size_ = 0u;
 };
 
@@ -1634,11 +1634,11 @@ void test_backend_defaults_and_snapshot_v2_validation()
 		int embed_tokens(const int32_t *, uint32_t) override { return 0; }
 		int run_layer_range_slot(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override { return 0; }
 		int final_norm_and_lm_head(uint32_t, bool, float *) override { return 0; }
-		int write_hidden_to_shared(cinder_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
-		int read_hidden_from_shared(cinder_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
+		int write_hidden_to_shared(macrdna_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
+		int read_hidden_from_shared(macrdna_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
 		size_t layer_state_bytes(uint32_t, uint32_t) const override { return 0u; }
-		int export_layer_state(uint32_t, uint32_t, uint32_t, cinder_metal_buf_t *, size_t) override { return 0; }
-		int import_layer_state(uint32_t, uint32_t, uint32_t, cinder_metal_buf_t *, size_t) override { return 0; }
+		int export_layer_state(uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override { return 0; }
+		int import_layer_state(uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override { return 0; }
 		int sync() override { return 0; }
 	};
 
@@ -1672,15 +1672,15 @@ void test_backend_defaults_and_snapshot_v2_validation()
 
 	/* MetalBackend now implements paged KV & skip_kv_blocks > 0 natively;
 	 * verify invalid KvCacheType enum is still rejected with -EINVAL. */
-	cinder_metal_ctx_t *mctx = nullptr;
-	if (cinder_metal_ctx_create(&mctx) == 0 && mctx) {
+	macrdna_metal_ctx_t *mctx = nullptr;
+	if (macrdna_metal_ctx_create(&mctx) == 0 && mctx) {
 		auto metal_be = create_metal_backend(mctx);
 		if (metal_be) {
 			CHECK(metal_be->alloc_state_paged({32u, 1u, 0u, static_cast<KvCacheType>(99u), KvCacheType::F16}) == -EINVAL,
 			      "MetalBackend rejects invalid KvCacheType enum with -EINVAL");
 		}
 		metal_be.reset();
-		cinder_metal_ctx_destroy(mctx);
+		macrdna_metal_ctx_destroy(mctx);
 	}
 
 	/* validate_state_snapshot_header: reject v1, K-only mismatch, V-only mismatch; accept v2 */
@@ -1966,7 +1966,7 @@ void test_backend_state_coordinator_with_fake_adapter()
 /* MetalBackend GPU paged KV, quantization, Split-K, CoW & QSA tests          */
 /* -------------------------------------------------------------------------- */
 
-void test_metal_paged_quant_parity(cinder_metal_ctx_t *mctx)
+void test_metal_paged_quant_parity(macrdna_metal_ctx_t *mctx)
 {
 	/* 1. head_dim = 64: Metal vs CPU across F16, Q8_0, Q4_0, and mixed (K, V) */
 	ScopedTempFile tmp64(write_tiny_model(ArchKind::Qwen3, 420u, 64u));
@@ -2131,7 +2131,7 @@ void test_metal_paged_quant_parity(cinder_metal_ctx_t *mctx)
 		    worst_f16, worst_q, err48, worst_320);
 }
 
-void test_metal_splitk_exactness(cinder_metal_ctx_t *mctx)
+void test_metal_splitk_exactness(macrdna_metal_ctx_t *mctx)
 {
 	/* Test both ungated FullAttention (qwen3) and gated FullAttention (qwen35)
 	 * at seq_len = 640 (>= kSplitKMinSeq = 512, triggers 2-pass Split-K FlashDecoding!) */
@@ -2320,7 +2320,7 @@ void test_metal_splitk_exactness(cinder_metal_ctx_t *mctx)
 		    worst_single, worst_batch, worst_sk_sp);
 }
 
-void test_metal_cow_and_snapshot_skip_kv_blocks(cinder_metal_ctx_t *mctx)
+void test_metal_cow_and_snapshot_skip_kv_blocks(macrdna_metal_ctx_t *mctx)
 {
 	/* 1. CoW prefix sharing across slots 0 & 1 on Metal (F16, Q8_0, Q4_0) -> bit-exact logits */
 	{
@@ -2587,7 +2587,7 @@ void test_metal_cow_and_snapshot_skip_kv_blocks(cinder_metal_ctx_t *mctx)
 	std::printf("[PASS] test_metal_cow_and_snapshot_skip_kv_blocks (max_err=0.000e+00)\n");
 }
 
-void test_metal_qsa_prefill_decode_and_enospc(cinder_metal_ctx_t *mctx)
+void test_metal_qsa_prefill_decode_and_enospc(macrdna_metal_ctx_t *mctx)
 {
 	/* 1. qwen4exp QSA paged sparse attention (F16/Q8_0/Q4_0) vs CPU + skip_kv_blocks restore */
 	{
@@ -2787,7 +2787,7 @@ void test_metal_qsa_prefill_decode_and_enospc(cinder_metal_ctx_t *mctx)
 	std::printf("[PASS] test_metal_qsa_prefill_decode_and_enospc\n");
 }
 
-void test_metal_cow_safety_restore_atomicity_and_split_moe(cinder_metal_ctx_t *mctx)
+void test_metal_cow_safety_restore_atomicity_and_split_moe(macrdna_metal_ctx_t *mctx)
 {
 	std::string err;
 
@@ -2895,8 +2895,8 @@ void test_metal_cow_safety_restore_atomicity_and_split_moe(cinder_metal_ctx_t *m
 		 * and import_layer_state -EINVAL guard when overwriting sealed/shared slot 0 blocks */
 		ScopedSharedBuf sbuf;
 		CHECK(sbuf.init(128u * 1024u), "init shared buf for I-2");
-		struct cinder_metal_buf_info sinfo{};
-		CHECK(cinder_metal_buf_get_info(sbuf.buf(), &sinfo) == 0 && sinfo.cpu_ptr != nullptr,
+		struct macrdna_metal_buf_info sinfo{};
+		CHECK(macrdna_metal_buf_get_info(sbuf.buf(), &sinfo) == 0 && sinfo.cpu_ptr != nullptr,
 		      "get shared buf info");
 		std::memset(sinfo.cpu_ptr, 0xA5, 4096u);
 		/* Slot 0 has 4 blocks (pos 0..48 -> 49 tokens -> 4 blocks), requesting 65 tokens (5 blocks > 4) fails upfront */
@@ -3163,8 +3163,8 @@ int main(int argc, char **argv)
 	test_backend_state_coordinator_with_fake_adapter();
 
 	if (!cpu_only) {
-		cinder_metal_ctx_t *mctx = nullptr;
-		if (cinder_metal_ctx_create(&mctx) != 0 || !mctx) {
+		macrdna_metal_ctx_t *mctx = nullptr;
+		if (macrdna_metal_ctx_create(&mctx) != 0 || !mctx) {
 			std::fprintf(stderr, "test_engine_kv_pool: failed to create Metal context\n");
 			return 1;
 		}
@@ -3173,7 +3173,7 @@ int main(int argc, char **argv)
 		test_metal_cow_and_snapshot_skip_kv_blocks(mctx);
 		test_metal_qsa_prefill_decode_and_enospc(mctx);
 		test_metal_cow_safety_restore_atomicity_and_split_moe(mctx);
-		cinder_metal_ctx_destroy(mctx);
+		macrdna_metal_ctx_destroy(mctx);
 	}
 
 	if (g_fails != 0) {

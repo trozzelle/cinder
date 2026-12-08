@@ -9,7 +9,7 @@
 #include <cstring>
 #include <limits>
 
-#include "cinder_metal.h"
+#include <macrdna/metal.h>
 
 namespace cinder {
 
@@ -417,7 +417,7 @@ int BackendStateCoordinator::transfer_layer_state(const ModelConfig &cfg,
 						  uint32_t layer,
 						  uint32_t pos_start,
 						  uint32_t n_tokens,
-						  cinder_metal_buf_t *shared,
+						  macrdna_metal_buf_t *shared,
 						  size_t byte_offset,
 						  bool is_export,
 						  DeviceStateAdapter &adapter)
@@ -429,8 +429,8 @@ int BackendStateCoordinator::transfer_layer_state(const ModelConfig &cfg,
 	if (idx >= geom_.layers.size())
 		return -EINVAL;
 
-	struct cinder_metal_buf_info info{};
-	int rc = cinder_metal_buf_get_info(shared, &info);
+	struct macrdna_metal_buf_info info{};
+	int rc = macrdna_metal_buf_get_info(shared, &info);
 	if (rc != 0)
 		return rc;
 	if (geom_.require_mtl_buffer && !info.mtl_buffer)
