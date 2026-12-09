@@ -22,6 +22,7 @@
 #include "hf_config.h"
 #include "json.h"
 #include "model_store.h"
+#include "model_weight_manifest.h"
 #include "quant_fitq.h"
 #include "quant_format.h"
 #include "tokenizer.h"
@@ -1593,6 +1594,336 @@ void test_fitq_cpu_e2e_qwen35_moe_mixed_experts_parity()
 		    max_pre, max_dec);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Test 6: Format-agnostic PLE n-gram gather & Qwen4Exp FITQ PLE manifest/E2E */
+/* -------------------------------------------------------------------------- */
+
+void test_fitq_ple_ngram_gather_and_manifest()
+{
+	std::mt19937 rng(606061u);
+	const uint32_t ple_ng = 3u, ple_hpg = 2u, ple_nh = 4u, ple_hd = 32u, ple_rows = 64u;
+	const float ple_scale = 1.75f;
+
+	ModelConfig pcfg{};
+	pcfg.ple_ngram_size      = ple_ng;
+	pcfg.ple_heads_per_ngram = ple_hpg;
+	pcfg.ple_n_heads         = ple_nh;
+	pcfg.ple_head_dim        = ple_hd;
+	pcfg.ple_layers          = {0u, 1u};
+	pcfg.ple_eos_token_id    = 2;
+	pcfg.ple_image_token_id  = 3;
+	pcfg.ple_layer_multipliers.resize(2u * ple_nh * ple_ng);
+	for (size_t i = 0u; i < pcfg.ple_layer_multipliers.size(); i++)
+		pcfg.ple_layer_multipliers[i] = 1315423911ULL + i * 2654435761ULL;
+	pcfg.ple_head_vocab_sizes.assign(2u * ple_nh, 16u);
+	pcfg.ple_head_offsets.resize(2u * ple_nh);
+	for (size_t i = 0u; i < pcfg.ple_head_offsets.size(); i++)
+		pcfg.ple_head_offsets[i] = static_cast<uint32_t>((i % ple_nh) * 16u);
+
+	/* Build both Int8Row and PackedRow(T4) FITQ PLE tables and compare vs F32 GgmlBlock reference */
+	const std::vector<int32_t> tok_hist = {5, 11, 2, 7, 19, 3, 23, 29};
+	for (bool packedrow : {false, true}) {
+		std::vector<uint8_t> p0;
+		std::vector<uint16_t> srow(ple_rows);
+		for (uint32_t r = 0u; r < ple_rows; r++)
+			srow[r] = f32_to_f16_bits(0.15f + 0.005f * static_cast<float>(r % 19u));
+
+		TensorView tv{};
+		tv.name = "per_layer_token_embd.weight";
+		tv.format = WeightFormat::Fitq;
+		tv.type = GgmlType::Unknown;
+		tv.ndims = 2u;
+		tv.dims[0] = ple_hd;
+		tv.dims[1] = ple_rows;
+
+		WeightBundle &wb = tv.bundle;
+		wb.format = WeightFormat::Fitq;
+		wb.ggml_type = GgmlType::Unknown;
+		wb.n_planes = 2u;
+		wb.materialized = true;
+		if (!packedrow) {
+			p0.resize(static_cast<size_t>(ple_rows) * ple_hd);
+			for (uint8_t &b : p0) b = static_cast<uint8_t>(rng() & 0xFFu);
+			wb.bits = 8u;
+			wb.format_flags = fitq_pack_flags(FitqKind::Int8Row, FitqCode::None, 0u, 0u, false, false, false);
+			wb.format_meta[0] = fitq_pack_meta0(0x3F800000u, 0u);
+			wb.planes[0] = {p0.data(), p0.size(), ple_hd, 0u, PlaneDtype::U8, PlaneLayout::RowMajor, 0u, 0u, 0u};
+		} else {
+			const FitqCodeSpec *t4 = fitq_code_spec(FitqCode::T4);
+			CHECK(t4 != nullptr, "t4 spec missing");
+			const uint32_t S = fitq_packedrow_row_words(*t4, ple_hd);
+			p0.resize(static_cast<size_t>(ple_rows) * S * 4u, 0u);
+			for (uint32_t r = 0u; r < ple_rows; r++) {
+				for (uint32_t w = 0u; w < S; w++) {
+					uint32_t v = rng();
+					std::memcpy(p0.data() + (static_cast<size_t>(r) * S + w) * 4u, &v, 4u);
+				}
+			}
+			wb.bits = t4->bits_half / 2u;
+			wb.format_flags = fitq_pack_flags(FitqKind::PackedRow, FitqCode::T4, 0u, 0u, false, false, false);
+			wb.format_meta[0] = fitq_pack_meta0(0x3DF62ACFu, S);
+			wb.planes[0] = {p0.data(), p0.size(), S * 4u, 0u, PlaneDtype::U32, PlaneLayout::RowMajor, 0u, 0u, 0u};
+		}
+		wb.planes[1] = {reinterpret_cast<const uint8_t *>(srow.data()), srow.size() * 2u, 2u, 0u,
+				PlaneDtype::F16, PlaneLayout::OutputVec, 0u, 0u, 0u};
+		tv.data = p0.data();
+		tv.nbytes = p0.size();
+		CHECK(validate_weight_matrix(&tv, ple_hd, ple_rows) == 0, "FITQ PLE table validation failed");
+
+		std::vector<float> f32_tbl;
+		CHECK(load_weight_f32(&tv, f32_tbl) == 0, "FITQ PLE table load_weight_f32 failed");
+
+		const uint32_t emb_dim = ple_nh * ple_hd;
+		for (size_t pl = 0u; pl < 2u; pl++) {
+			std::vector<float> got(tok_hist.size() * emb_dim, 0.0f);
+			std::vector<float> ref(tok_hist.size() * emb_dim, 0.0f);
+			CHECK(gather_ple_ngram_embeddings_bundle(pcfg, tok_hist, 0u,
+								 static_cast<uint32_t>(tok_hist.size()),
+								 pl, wb, ple_rows, ple_scale, got.data()) == 0,
+			      "gather_ple_ngram_embeddings_bundle failed");
+			CHECK(gather_ple_ngram_embeddings(pcfg, tok_hist, 0u,
+							  static_cast<uint32_t>(tok_hist.size()),
+							  pl, GgmlType::F32,
+							  reinterpret_cast<const uint8_t *>(f32_tbl.data()),
+							  ple_rows, static_cast<size_t>(ple_hd) * sizeof(float),
+							  ple_scale, ref.data()) == 0,
+			      "gather_ple_ngram_embeddings F32 reference failed");
+			for (size_t i = 0u; i < got.size(); i++)
+				CHECK(got[i] == ref[i], "FITQ PLE gather value mismatch vs F32 reference");
+		}
+
+		/* Negative checks: unmaterialized, null plane, OOB row, bad pos */
+		std::vector<float> tmp(emb_dim, 0.0f);
+		{
+			WeightBundle bad = wb;
+			bad.materialized = false;
+			CHECK(gather_ple_ngram_embeddings_bundle(pcfg, tok_hist, 0u, 1u, 0u,
+								 bad, ple_rows, 1.0f, tmp.data()) == -EINVAL,
+			      "unmaterialized bundle must fail");
+		}
+		{
+			WeightBundle bad = wb;
+			bad.planes[1].data = nullptr;
+			CHECK(gather_ple_ngram_embeddings_bundle(pcfg, tok_hist, 0u, 1u, 0u,
+								 bad, ple_rows, 1.0f, tmp.data()) == -EINVAL,
+			      "null plane pointer must fail");
+		}
+		CHECK(gather_ple_ngram_embeddings_bundle(pcfg, tok_hist, 0u, 1u, 0u,
+							 wb, 8u, 1.0f, tmp.data()) == -EINVAL,
+		      "OOB table_rows must fail");
+		CHECK(gather_ple_ngram_embeddings_bundle(pcfg, tok_hist, 99u, 1u, 0u,
+							 wb, ple_rows, 1.0f, tmp.data()) == -EINVAL,
+		      "OOB pos must fail");
+	}
+
+	/* End-to-end manifest + CpuRefBackend Qwen4Exp PLE parity with FITQ PackedRow per_layer_token_embd.weight */
+	class MemPleStore final : public ModelStore {
+	public:
+		ModelConfig cfg;
+		std::vector<std::unique_ptr<std::vector<uint8_t>>> blobs;
+		std::unordered_map<std::string, TensorView> views;
+
+		void add_f32(const std::string &name, std::vector<uint64_t> dims, std::vector<float> vals)
+		{
+			auto b = std::make_unique<std::vector<uint8_t>>(vals.size() * sizeof(float));
+			std::memcpy(b->data(), vals.data(), b->size());
+			TensorView tv{};
+			tv.name = name; tv.format = WeightFormat::GgmlBlock; tv.type = GgmlType::F32;
+			tv.ndims = static_cast<uint32_t>(dims.size());
+			for (size_t i = 0u; i < dims.size(); i++) tv.dims[i] = dims[i];
+			for (size_t i = dims.size(); i < 4u; i++) tv.dims[i] = 1u;
+			tv.data = b->data(); tv.nbytes = b->size();
+			blobs.push_back(std::move(b));
+			views.emplace(name, std::move(tv));
+		}
+		void add_fitq_packedrow(const std::string &name, uint32_t K, uint32_t R, std::mt19937 &rgen)
+		{
+			const FitqCodeSpec *t4 = fitq_code_spec(FitqCode::T4);
+			const uint32_t S = fitq_packedrow_row_words(*t4, K);
+			auto b0 = std::make_unique<std::vector<uint8_t>>(static_cast<size_t>(R) * S * 4u, 0u);
+			for (size_t i = 0u; i < b0->size(); i += 4u) {
+				uint32_t v = rgen();
+				std::memcpy(b0->data() + i, &v, 4u);
+			}
+			auto b1 = std::make_unique<std::vector<uint8_t>>(static_cast<size_t>(R) * 2u, 0u);
+			for (uint32_t r = 0u; r < R; r++) {
+				uint16_t h = f32_to_f16_bits(0.08f + 0.004f * static_cast<float>(r % 13u));
+				std::memcpy(b1->data() + r * 2u, &h, 2u);
+			}
+			TensorView tv{};
+			tv.name = name; tv.format = WeightFormat::Fitq; tv.type = GgmlType::Unknown;
+			tv.ndims = 2u; tv.dims[0] = K; tv.dims[1] = R; tv.dims[2] = 1u; tv.dims[3] = 1u;
+			tv.data = b0->data(); tv.nbytes = b0->size();
+			WeightBundle &wb = tv.bundle;
+			wb.format = WeightFormat::Fitq; wb.ggml_type = GgmlType::Unknown;
+			wb.n_planes = 2u; wb.bits = t4->bits_half / 2u; wb.materialized = true;
+			wb.format_flags = fitq_pack_flags(FitqKind::PackedRow, FitqCode::T4, 0u, 0u, false, false, false);
+			wb.format_meta[0] = fitq_pack_meta0(0x3DF62ACFu, S);
+			wb.planes[0] = {b0->data(), b0->size(), S * 4u, 0u, PlaneDtype::U32, PlaneLayout::RowMajor, 0u, 0u, 0u};
+			wb.planes[1] = {b1->data(), b1->size(), 2u, 0u, PlaneDtype::F16, PlaneLayout::OutputVec, 0u, 0u, 0u};
+			blobs.push_back(std::move(b0));
+			blobs.push_back(std::move(b1));
+			views.emplace(name, std::move(tv));
+		}
+
+		bool is_open() const override { return true; }
+		size_t file_size() const override { return 0u; }
+		size_t shard_count() const override { return 1u; }
+		const TensorView *find_tensor(const std::string &name) const override
+		{
+			auto it = views.find(name);
+			return it == views.end() ? nullptr : &it->second;
+		}
+		void for_each_tensor(const std::function<void(const std::string &, const TensorView &)> &fn) const override
+		{
+			for (const auto &kv : views) fn(kv.first, kv.second);
+		}
+		int parse_model_config(ModelConfig &out, std::string *) const override { out = cfg; return 0; }
+		int load_tokenizer(Tokenizer &, std::string *) const override { return -ENOTSUP; }
+		int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &,
+				       const uint8_t **out_ptr, size_t *out_nbytes, std::string *) const override
+		{
+			if (tv.format == WeightFormat::Fitq)
+				return -ENOTSUP;
+			*out_ptr = tv.data; *out_nbytes = tv.nbytes;
+			return 0;
+		}
+		int materialize_bundle(const TensorView &tv,
+				       std::vector<std::vector<uint8_t>> &psc,
+				       WeightBundle &out,
+				       std::string *err) const override
+		{
+			if (tv.format == WeightFormat::Fitq) {
+				psc.clear();
+				out = tv.bundle;
+				return 0;
+			}
+			return ModelStore::materialize_bundle(tv, psc, out, err);
+		}
+	};
+
+	const uint32_t V = 32u, D = 32u, NH = 2u, NKV = 2u, HD = 16u;
+	const uint32_t HC = 2u, HC_LR = 16u, HC_DIM = D * HC;
+	const uint32_t PLE_IN = ple_nh * ple_hd, PLE_CK = 4u;
+	const uint32_t NE = 4u, TK = 2u, DFF_E = 32u, DFF_S = 32u;
+
+	auto rand_vec = [&](size_t n, float s) {
+		std::vector<float> v(n);
+		for (float &x : v) x = (static_cast<float>(rng() & 1023u) - 512.0f) * s;
+		return v;
+	};
+
+	MemPleStore st;
+	st.cfg.arch = ArchKind::Qwen4Exp;
+	st.cfg.arch_name = "qwen4exp";
+	st.cfg.vocab_size = V; st.cfg.n_layers = 1u; st.cfg.d_model = D;
+	st.cfg.n_heads = NH; st.cfg.n_kv_heads = NKV; st.cfg.head_dim = HD;
+	st.cfg.rotary_dim = HD; st.cfg.max_seq_len = 64u; st.cfg.rms_eps = 1e-6f;
+	st.cfg.rope_theta = 10000.0f; st.cfg.rope_neox = true;
+	st.cfg.has_qk_norm = true; st.cfg.has_attn_output_gate = true;
+	st.cfg.full_attention_interval = 1u;
+	st.cfg.layer_kinds = {LayerKind::FullAttention};
+	st.cfg.hc_mult = HC; st.cfg.hc_low_rank = HC_LR;
+	st.cfg.n_experts = NE; st.cfg.n_experts_used = TK;
+	st.cfg.d_ff_expert = DFF_E; st.cfg.d_ff_shared = DFF_S;
+	st.cfg.has_shared_expert = true;
+	st.cfg.ple_layers = {0u};
+	st.cfg.ple_ngram_size = ple_ng; st.cfg.ple_heads_per_ngram = ple_hpg;
+	st.cfg.ple_n_heads = ple_nh; st.cfg.ple_head_dim = ple_hd;
+	st.cfg.ple_conv_kernel = PLE_CK;
+	st.cfg.ple_eos_token_id = 2; st.cfg.ple_image_token_id = 3;
+	st.cfg.ple_layer_multipliers.assign(pcfg.ple_layer_multipliers.begin(),
+					    pcfg.ple_layer_multipliers.begin() + ple_nh * ple_ng);
+	st.cfg.ple_head_vocab_sizes.assign(ple_nh, 16u);
+	st.cfg.ple_head_offsets = {0u, 16u, 32u, 48u};
+
+	st.add_fitq_packedrow("token_embd.weight", D, V, rng);
+	st.add_f32("output.weight", {D, V}, rand_vec(D * V, 0.0004f));
+	st.add_f32("output_hc_norm.weight", {HC_DIM}, std::vector<float>(HC_DIM, 1.0f));
+	st.add_f32("output_hc_down.weight", {HC_DIM, HC_LR}, rand_vec(HC_DIM * HC_LR, 0.0004f));
+	st.add_f32("output_hc_up.weight", {HC_LR, HC_DIM}, rand_vec(HC_LR * HC_DIM, 0.0004f));
+	st.add_fitq_packedrow("per_layer_token_embd.weight", ple_hd, ple_rows, rng);
+	st.add_f32("per_layer_token_embd.scale", {1u}, {ple_scale});
+
+	const std::string p = "blk.0.";
+	st.add_f32(p + "hc_attn_norm.weight", {HC_DIM}, std::vector<float>(HC_DIM, 1.0f));
+	st.add_f32(p + "hc_attn_down.weight", {HC_DIM, HC_LR}, rand_vec(HC_DIM * HC_LR, 0.0004f));
+	st.add_f32(p + "hc_attn_up.weight", {HC_LR, HC_DIM}, rand_vec(HC_LR * HC_DIM, 0.0004f));
+	st.add_f32(p + "hc_attn_inject.weight", {HC_DIM, HC}, rand_vec(HC_DIM * HC, 0.0004f));
+	st.add_f32(p + "hc_ffn_norm.weight", {HC_DIM}, std::vector<float>(HC_DIM, 1.0f));
+	st.add_f32(p + "hc_ffn_down.weight", {HC_DIM, HC_LR}, rand_vec(HC_DIM * HC_LR, 0.0004f));
+	st.add_f32(p + "hc_ffn_up.weight", {HC_LR, HC_DIM}, rand_vec(HC_LR * HC_DIM, 0.0004f));
+	st.add_f32(p + "hc_ffn_inject.weight", {HC_DIM, HC}, rand_vec(HC_DIM * HC, 0.0004f));
+	st.add_f32(p + "ple_key.weight", {PLE_IN, HC_DIM}, rand_vec(PLE_IN * HC_DIM, 0.0004f));
+	st.add_f32(p + "ple_value.weight", {PLE_IN, D}, rand_vec(PLE_IN * D, 0.0004f));
+	st.add_f32(p + "ple_norm_key.weight", {HC_DIM}, std::vector<float>(HC_DIM, 1.0f));
+	st.add_f32(p + "ple_norm_query.weight", {HC_DIM}, std::vector<float>(HC_DIM, 1.0f));
+	st.add_f32(p + "ple_norm_conv.weight", {HC_DIM}, std::vector<float>(HC_DIM, 1.0f));
+	st.add_f32(p + "ple_conv1d.weight", {PLE_CK, HC_DIM}, rand_vec(PLE_CK * HC_DIM, 0.0004f));
+	st.add_f32(p + "attn_q_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+	st.add_f32(p + "attn_k_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+	st.add_f32(p + "attn_q.weight", {D, 2u * NH * HD}, rand_vec(D * 2u * NH * HD, 0.0004f));
+	st.add_f32(p + "attn_k.weight", {D, NKV * HD}, rand_vec(D * NKV * HD, 0.0004f));
+	st.add_f32(p + "attn_v.weight", {D, NKV * HD}, rand_vec(D * NKV * HD, 0.0004f));
+	st.add_f32(p + "attn_output.weight", {NH * HD, D}, rand_vec(NH * HD * D, 0.0004f));
+	st.add_f32(p + "ffn_gate_inp.weight", {D, NE}, rand_vec(D * NE, 0.0004f));
+	st.add_f32(p + "ffn_gate_exps.weight", {D, DFF_E, NE}, rand_vec(D * DFF_E * NE, 0.0004f));
+	st.add_f32(p + "ffn_up_exps.weight", {D, DFF_E, NE}, rand_vec(D * DFF_E * NE, 0.0004f));
+	st.add_f32(p + "ffn_down_exps.weight", {DFF_E, D, NE}, rand_vec(DFF_E * D * NE, 0.0004f));
+	st.add_f32(p + "ffn_gate_inp_shexp.weight", {D}, rand_vec(D, 0.0004f));
+	st.add_f32(p + "ffn_gate_shexp.weight", {D, DFF_S}, rand_vec(D * DFF_S, 0.0004f));
+	st.add_f32(p + "ffn_up_shexp.weight", {D, DFF_S}, rand_vec(D * DFF_S, 0.0004f));
+	st.add_f32(p + "ffn_down_shexp.weight", {DFF_S, D}, rand_vec(DFF_S * D, 0.0004f));
+
+	ModelWeightManifest mf;
+	CHECK(resolve_model_weights(st, st.cfg, WeightLoadPlan{0u, 1u, true, true, {}}, mf) == 0,
+	      "resolve_model_weights must accept FITQ PackedRow PLE table");
+	CHECK(mf.has_ple_table && mf.ple_table != nullptr &&
+	      std::fabs(mf.ple_table_scale - ple_scale) < 1e-6f,
+	      "manifest PLE table metadata mismatch");
+
+	F32MirrorStore ref_st;
+	CHECK(ref_st.build_from(st, st.cfg) == 0, "F32MirrorStore build_from PLE store failed");
+
+	auto cpu_fq  = create_cpu_backend();
+	auto cpu_ref = create_cpu_backend();
+	CHECK(cpu_fq->load_model(st, st.cfg, 0u, 1u, true, true) == 0 &&
+	      cpu_ref->load_model(ref_st, st.cfg, 0u, 1u, true, true) == 0, "PLE load_model");
+	CHECK(cpu_fq->alloc_state(32u) == 0 && cpu_ref->alloc_state(32u) == 0, "PLE alloc_state");
+
+	const int32_t toks[4] = {1, 5, 11, 17};
+	std::vector<float> l_fq(V, 0.0f), l_ref(V, 0.0f);
+	CHECK(cpu_fq->set_ple_tokens(toks, 0u, 4u) == 0 &&
+	      cpu_fq->embed_tokens(toks, 4u) == 0 &&
+	      cpu_fq->run_layer_range(0u, 1u, 0u, 4u) == 0 &&
+	      cpu_fq->final_norm_and_lm_head(4u, true, l_fq.data()) == 0, "PLE fq prefill");
+	CHECK(cpu_ref->set_ple_tokens(toks, 0u, 4u) == 0 &&
+	      cpu_ref->embed_tokens(toks, 4u) == 0 &&
+	      cpu_ref->run_layer_range(0u, 1u, 0u, 4u) == 0 &&
+	      cpu_ref->final_norm_and_lm_head(4u, true, l_ref.data()) == 0, "PLE ref prefill");
+
+	float worst = 0.0f;
+	for (uint32_t i = 0u; i < V; i++)
+		worst = std::max(worst, std::fabs(l_fq[i] - l_ref[i]));
+	CHECK(worst < 1e-5f && argmax_f32(l_fq) == argmax_f32(l_ref), "PLE FITQ CPU prefill mismatch");
+
+	const int32_t dec = 9;
+	CHECK(cpu_fq->set_ple_tokens(&dec, 4u, 1u) == 0 &&
+	      cpu_fq->embed_tokens(&dec, 1u) == 0 &&
+	      cpu_fq->run_layer_range(0u, 1u, 4u, 1u) == 0 &&
+	      cpu_fq->final_norm_and_lm_head(1u, true, l_fq.data()) == 0, "PLE fq decode");
+	CHECK(cpu_ref->set_ple_tokens(&dec, 4u, 1u) == 0 &&
+	      cpu_ref->embed_tokens(&dec, 1u) == 0 &&
+	      cpu_ref->run_layer_range(0u, 1u, 4u, 1u) == 0 &&
+	      cpu_ref->final_norm_and_lm_head(1u, true, l_ref.data()) == 0, "PLE ref decode");
+	for (uint32_t i = 0u; i < V; i++)
+		worst = std::max(worst, std::fabs(l_fq[i] - l_ref[i]));
+	CHECK(worst < 1e-5f && argmax_f32(l_fq) == argmax_f32(l_ref), "PLE FITQ CPU decode mismatch");
+
+	std::printf("[PASS] fitq_ple_ngram_gather_and_manifest (int8row + packedrow gather + Qwen4Exp CPU E2E, worst=%.3e)\n",
+		    worst);
+}
+
 } /* namespace */
 
 int main()
@@ -1603,6 +1934,7 @@ int main()
 	run_dense_qwen3_e2e(false);
 	run_dense_qwen3_e2e(true);
 	test_fitq_cpu_e2e_qwen35_moe_mixed_experts_parity();
+	test_fitq_ple_ngram_gather_and_manifest();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_fitq: %d failure(s)\n", g_fails);
 		return 1;

@@ -304,6 +304,11 @@ bool hf_map_to_canonical(const std::string &stripped,
 	if (stripped == "embed_tokens.weight") { out_canon = "token_embd.weight"; return true; }
 	if (stripped == "norm.weight")         { out_canon = "output_norm.weight"; return true; }
 	if (stripped == "lm_head.weight")      { out_canon = "output.weight"; return true; }
+	if (stripped == "per_layer_token_embd.weight" || stripped == "per_layer_tok_embd.weight" ||
+	    stripped == "per_layer_token_embd.scale"  || stripped == "per_layer_tok_embd.scale") {
+		out_canon = stripped;
+		return true;
+	}
 
 	if (starts_with(stripped, "mtp.")) {
 		std::string rest = stripped.substr(4u);

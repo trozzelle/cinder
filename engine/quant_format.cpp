@@ -1836,4 +1836,119 @@ float dot_weight_row(const WeightBundle &b,
 	return ops->dot_row(b, row_idx, x, ne0);
 }
 
+int gather_ple_ngram_embeddings_bundle(const ModelConfig &cfg,
+				       const std::vector<int32_t> &tok_hist,
+				       uint32_t pos,
+				       uint32_t n_tokens,
+				       size_t ple_layer_idx,
+				       const WeightBundle &table_bundle,
+				       uint64_t table_rows,
+				       float table_scale,
+				       float *dst_out)
+{
+	if (table_rows == 0u || !dst_out)
+		return -EINVAL;
+	if (!table_bundle.materialized || table_bundle.n_planes == 0u ||
+	    table_bundle.n_planes > kMaxWeightPlanes)
+		return -EINVAL;
+	for (uint32_t p = 0u; p < table_bundle.n_planes; p++) {
+		if (!table_bundle.planes[p].data)
+			return -EINVAL;
+	}
+	const QuantCpuOps *ops = find_quant_cpu_ops(table_bundle.format);
+	if (!ops || !ops->dequant_row)
+		return -ENOTSUP;
+	if (pos > tok_hist.size() || n_tokens > tok_hist.size() - pos)
+		return -EINVAL;
+
+	const uint32_t ngram   = cfg.ple_ngram_size;
+	const uint32_t h_per_n = cfg.ple_heads_per_ngram;
+	const uint32_t n_heads = cfg.ple_n_heads;
+	const uint32_t hdim    = cfg.ple_head_dim;
+	if (ngram < 2u || h_per_n == 0u || n_heads == 0u || hdim == 0u)
+		return -EINVAL;
+
+	const size_t n_pl    = cfg.ple_layers.empty() ? 1u : cfg.ple_layers.size();
+	const bool has_eos   = (cfg.ple_eos_token_id >= 0);
+	const int32_t eos    = has_eos ? cfg.ple_eos_token_id : 0;
+	const int32_t img_id = cfg.ple_image_token_id;
+	const size_t emb_dim = static_cast<size_t>(n_heads) * hdim;
+
+	std::memset(dst_out, 0, static_cast<size_t>(n_tokens) * emb_dim * sizeof(float));
+	std::vector<int32_t> ctx(ngram);
+
+	for (uint32_t t = 0u; t < n_tokens; t++) {
+		const uint32_t p = pos + t;
+		ctx[0] = tok_hist[p];
+		bool cut = false;
+		for (uint32_t s = 1u; s < ngram; s++) {
+			if (cut || p < s) {
+				cut = true;
+				ctx[s] = eos;
+			} else {
+				const int32_t prev = tok_hist[p - s];
+				if ((has_eos && prev == eos) || (img_id >= 0 && prev == img_id)) {
+					cut = true;
+					ctx[s] = eos;
+				} else {
+					ctx[s] = prev;
+				}
+			}
+		}
+
+		float *tok_dst = dst_out + static_cast<size_t>(t) * emb_dim;
+		for (uint32_t n = 2u; n <= ngram; n++) {
+			for (uint32_t k = 0u; k < h_per_n; k++) {
+				const uint32_t h_i = (n - 2u) * h_per_n + k;
+				if (h_i >= n_heads)
+					break;
+
+				size_t m_base = 0u;
+				if (cfg.ple_layer_multipliers.size() == n_pl * n_heads * ngram)
+					m_base = (ple_layer_idx * n_heads + h_i) * ngram;
+				else if (cfg.ple_layer_multipliers.size() == n_pl * ngram)
+					m_base = ple_layer_idx * ngram;
+				else if (cfg.ple_layer_multipliers.size() == static_cast<size_t>(n_heads) * ngram)
+					m_base = static_cast<size_t>(h_i) * ngram;
+
+				uint64_t mixed = 0u;
+				for (uint32_t j = 0u; j < n; j++) {
+					const uint64_t mult_j =
+						(m_base + j < cfg.ple_layer_multipliers.size())
+							? cfg.ple_layer_multipliers[m_base + j]
+							: 1u;
+					mixed ^= static_cast<uint64_t>(static_cast<int64_t>(ctx[j])) * mult_j;
+				}
+
+				uint32_t hv = 1u;
+				if (cfg.ple_head_vocab_sizes.size() == n_pl * n_heads)
+					hv = cfg.ple_head_vocab_sizes[ple_layer_idx * n_heads + h_i];
+				else if (h_i < cfg.ple_head_vocab_sizes.size())
+					hv = cfg.ple_head_vocab_sizes[h_i];
+				if (hv == 0u)
+					hv = 1u;
+
+				uint32_t ho = 0u;
+				if (cfg.ple_head_offsets.size() == n_pl * n_heads)
+					ho = cfg.ple_head_offsets[ple_layer_idx * n_heads + h_i];
+				else if (h_i < cfg.ple_head_offsets.size())
+					ho = cfg.ple_head_offsets[h_i];
+
+				const uint64_t row = (mixed % static_cast<uint64_t>(hv)) +
+						     static_cast<uint64_t>(ho);
+				if (row >= table_rows)
+					return -EINVAL;
+
+				float *h_dst = tok_dst + static_cast<size_t>(h_i) * hdim;
+				ops->dequant_row(table_bundle, row, hdim, h_dst);
+				if (table_scale != 1.0f) {
+					for (uint32_t d = 0u; d < hdim; d++)
+						h_dst[d] *= table_scale;
+				}
+			}
+		}
+	}
+	return 0;
+}
+
 } /* namespace cinder */

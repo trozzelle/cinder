@@ -283,9 +283,14 @@ public:
 		has_embed_    = manifest.has_embed;
 		has_head_     = manifest.has_head;
 
-		/* Host mmap-backed lazy PLE embedding table */
+		/* Host mmap-backed lazy PLE embedding table (format-agnostic WeightBundle) */
 		if (manifest.has_ple_table) {
-			ple_embd_     = *manifest.ple_table;
+			const TensorView *pt = materialize_view(store, manifest.ple_table);
+			if (!pt) {
+				rc = -EIO;
+				goto fail;
+			}
+			ple_embd_     = *pt;
 			ple_scale_    = manifest.ple_table_scale;
 			has_ple_embd_ = true;
 		}
@@ -3115,15 +3120,14 @@ private:
 		const uint32_t kern    = cfg_.ple_conv_kernel;
 		const uint32_t dil     = std::max<uint32_t>(1u, ngram);
 		const uint32_t hist_len = (kern > 1u) ? ((kern - 1u) * dil) : 0u;
-		const size_t row_bytes = ggml_row_nbytes(ple_embd_.type, hdim);
 		const uint64_t ple_rows = ple_embd_.dims[1];
 
 		std::vector<float> ple_emb(static_cast<size_t>(n_tokens) * ple_in, 0.0f);
-		int rc = gather_ple_ngram_embeddings(cfg_, tok_hist, pos, n_tokens,
-						     lw.ple_idx, ple_embd_.type,
-						     ple_embd_.data, ple_rows,
-						     row_bytes, ple_scale_,
-						     ple_emb.data());
+		int rc = gather_ple_ngram_embeddings_bundle(cfg_, tok_hist, pos, n_tokens,
+							    lw.ple_idx,
+							    weight_bundle_from_tensor_view(ple_embd_),
+							    ple_rows, ple_scale_,
+							    ple_emb.data());
 		if (rc != 0)
 			return rc;
 

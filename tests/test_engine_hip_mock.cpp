@@ -533,7 +533,7 @@ void write_minimal_qwen4exp_mtp_gguf(const TempFile &tf, bool bad_hc_head_norm, 
 }
 
 /* Minimal 1-layer qwen4exp GGUF with mHC (hc_mult=2), single-stream PLE conv1d, and QSA indexer */
-void write_minimal_qwen4exp_ple_qsa_gguf(const TempFile &tf, uint32_t hd = 16u)
+void write_minimal_qwen4exp_ple_qsa_gguf(const TempFile &tf, uint32_t hd = 16u, uint32_t ple_hd = 16u)
 {
 	std::vector<uint8_t> out;
 	auto push_pod = [&](auto v) {
@@ -575,7 +575,7 @@ void write_minimal_qwen4exp_ple_qsa_gguf(const TempFile &tf, uint32_t hd = 16u)
 	const uint32_t d = 32u, nh = 2u, nkv = 2u, vocab = 16u;
 	const uint32_t hc = 2u, hc_lr = 16u, hc_dim = d * hc;
 	const uint32_t idx_nh = 2u, idx_hd = 16u, idx_topk = 2u, idx_kpool = 2u;
-	const uint32_t ple_ng = 3u, ple_hpg = 2u, ple_nh = 4u, ple_hd = 16u, ple_in = ple_nh * ple_hd;
+	const uint32_t ple_ng = 3u, ple_hpg = 2u, ple_nh = 4u, ple_in = ple_nh * ple_hd;
 	const uint32_t ple_ck = 4u, ple_rows = 128u;
 	const uint32_t n_exp = 4u, top_k = 2u, d_ff_exp = 32u, d_ff_sh = 32u;
 
@@ -6829,6 +6829,237 @@ void test_hip_fitq_registry()
 	}
 }
 
+void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path,
+				  const std::string &hsaco_path,
+				  mock_hip_state *(*get_state)(),
+				  void (*reset_state)())
+{
+	std::printf("[test_hip_fitq_ple_end_to_end]\n");
+
+	/* Build a 1-layer qwen4exp GGUF with ple_hd=32 so PackedRow(T4) (K % 32 == 0) is valid. */
+	TempFile base_tf;
+	write_minimal_qwen4exp_ple_qsa_gguf(base_tf, 64u, 32u);
+	GgufFile base_gguf;
+	ModelConfig cfg{};
+	CHECK(base_gguf.open(base_tf.path) == 0);
+	CHECK(base_gguf.parse_model_config(cfg) == 0);
+	CHECK(cfg.ple_head_dim == 32u);
+
+	const uint32_t K = cfg.ple_head_dim;
+	const uint32_t R = 128u;
+	const FitqCodeSpec *spec = fitq_code_spec(FitqCode::T4);
+	CHECK(spec != nullptr);
+	const uint32_t S = fitq_packedrow_row_words(*spec, K);
+	CHECK(S > 0u);
+
+	/* Construct a valid 2-plane FITQ PackedRow(T4) PLE table + F32 scalar scale = 1.5f. */
+	std::vector<uint8_t> ple_words(static_cast<size_t>(R) * S * 4u, 0u);
+	std::vector<uint8_t> ple_scales(static_cast<size_t>(R) * 2u, 0u);
+	for (uint32_t r = 0u; r < R; r++) {
+		for (uint32_t w = 0u; w < S; w++) {
+			const uint32_t v = 0x5A3C1973u ^ (r * 0x9E3779B9u + w * 17u);
+			std::memcpy(ple_words.data() + (static_cast<size_t>(r) * S + w) * 4u, &v, 4u);
+		}
+		const uint16_t s16 = hip_test_f32_to_f16(0.25f + 0.01f * static_cast<float>(r & 7u));
+		std::memcpy(ple_scales.data() + static_cast<size_t>(r) * 2u, &s16, 2u);
+	}
+	const float ple_scale_val = 1.5f;
+	std::vector<uint8_t> ple_scale_bytes(sizeof(float));
+	std::memcpy(ple_scale_bytes.data(), &ple_scale_val, sizeof(float));
+
+	uint32_t unit_bits = 0u;
+	const float unit_f = 0.5f;
+	std::memcpy(&unit_bits, &unit_f, 4u);
+
+	class FitqPleOverlayStore final : public ModelStore {
+	public:
+		FitqPleOverlayStore(const GgufFile &base,
+				    uint32_t K_in,
+				    uint32_t R_in,
+				    uint32_t S_in,
+				    uint32_t unit_bits_in,
+				    const std::vector<uint8_t> &words,
+				    const std::vector<uint8_t> &scales,
+				    const std::vector<uint8_t> &scalar_scale,
+				    bool corrupt_ple)
+			: base_(base), words_(words), scales_(scales), scalar_scale_(scalar_scale)
+		{
+			const FitqCodeSpec *sp = fitq_code_spec(FitqCode::T4);
+			ple_tv_.name    = "per_layer_token_embd.weight";
+			ple_tv_.format  = WeightFormat::Fitq;
+			ple_tv_.type    = GgmlType::Unknown;
+			ple_tv_.ndims   = 2u;
+			ple_tv_.dims[0] = K_in;
+			ple_tv_.dims[1] = R_in;
+			ple_tv_.dims[2] = 1u;
+			ple_tv_.dims[3] = 1u;
+			ple_tv_.bundle.format = WeightFormat::Fitq;
+			ple_tv_.bundle.ggml_type = GgmlType::Unknown;
+			ple_tv_.bundle.bits = sp ? (sp->bits_half / 2u) : 4u;
+			ple_tv_.bundle.format_flags = fitq_pack_flags(
+				FitqKind::PackedRow, FitqCode::T4, 0u, 0u, false, false, false);
+			ple_tv_.bundle.format_meta[0] = fitq_pack_meta0(unit_bits_in, corrupt_ple ? (S_in + 1u) : S_in);
+			ple_tv_.bundle.n_planes = 2u;
+			ple_tv_.bundle.materialized = false;
+			ple_tv_.bundle.planes[0].dtype     = PlaneDtype::U32;
+			ple_tv_.bundle.planes[0].layout    = PlaneLayout::RowMajor;
+			ple_tv_.bundle.planes[0].tile_r    = 1u;
+			ple_tv_.bundle.planes[0].tile_k    = 1u;
+			ple_tv_.bundle.planes[0].row_bytes = S_in * 4u;
+			ple_tv_.bundle.planes[0].nbytes    = words_.size();
+			ple_tv_.bundle.planes[1].dtype     = PlaneDtype::F16;
+			ple_tv_.bundle.planes[1].layout    = PlaneLayout::OutputVec;
+			ple_tv_.bundle.planes[1].tile_r    = 1u;
+			ple_tv_.bundle.planes[1].tile_k    = 1u;
+			ple_tv_.bundle.planes[1].row_bytes = 2u;
+			ple_tv_.bundle.planes[1].nbytes    = scales_.size();
+
+			scale_tv_.name    = "per_layer_token_embd.scale";
+			scale_tv_.format  = WeightFormat::GgmlBlock;
+			scale_tv_.type    = GgmlType::F32;
+			scale_tv_.ndims   = 1u;
+			scale_tv_.dims[0] = 1u;
+			scale_tv_.dims[1] = 1u;
+			scale_tv_.dims[2] = 1u;
+			scale_tv_.dims[3] = 1u;
+			scale_tv_.data    = scalar_scale_.data();
+			scale_tv_.nbytes  = scalar_scale_.size();
+			scale_tv_.bundle.format = WeightFormat::GgmlBlock;
+			scale_tv_.bundle.ggml_type = GgmlType::F32;
+			scale_tv_.bundle.n_planes = 1u;
+			scale_tv_.bundle.materialized = true;
+			scale_tv_.bundle.planes[0].data = scalar_scale_.data();
+			scale_tv_.bundle.planes[0].nbytes = scalar_scale_.size();
+			scale_tv_.bundle.planes[0].dtype = PlaneDtype::F32;
+			scale_tv_.bundle.planes[0].layout = PlaneLayout::RowMajor;
+			scale_tv_.bundle.planes[0].row_bytes = 4u;
+		}
+
+		bool is_open() const override { return base_.is_open(); }
+		size_t file_size() const override { return base_.file_size(); }
+		size_t shard_count() const override { return base_.shard_count(); }
+
+		const TensorView *find_tensor(const std::string &name) const override
+		{
+			if (name == "per_layer_token_embd.weight")
+				return &ple_tv_;
+			if (name == "per_layer_token_embd.scale")
+				return &scale_tv_;
+			return base_.find_tensor(name);
+		}
+		void for_each_tensor(
+			const std::function<void(const std::string &, const TensorView &)> &fn) const override
+		{
+			base_.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+				if (name == "per_layer_token_embd.weight")
+					fn(name, ple_tv_);
+				else
+					fn(name, tv);
+			});
+			fn(scale_tv_.name, scale_tv_);
+		}
+		int parse_model_config(ModelConfig &out, std::string *err = nullptr) const override
+		{
+			return base_.parse_model_config(out, err);
+		}
+		int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override
+		{
+			return base_.load_tokenizer(tok, err);
+		}
+		int materialize_tensor(const TensorView &tv,
+				       std::vector<uint8_t> &scratch,
+				       const uint8_t **out_ptr,
+				       size_t *out_nbytes,
+				       std::string *err = nullptr) const override
+		{
+			if (tv.name == "per_layer_token_embd.weight")
+				return -ENOTSUP;
+			if (tv.name == "per_layer_token_embd.scale") {
+				*out_ptr = scalar_scale_.data();
+				*out_nbytes = scalar_scale_.size();
+				return 0;
+			}
+			return base_.materialize_tensor(tv, scratch, out_ptr, out_nbytes, err);
+		}
+		int materialize_bundle(const TensorView &tv,
+				       std::vector<std::vector<uint8_t>> &plane_scratch,
+				       WeightBundle &out,
+				       std::string *err = nullptr) const override
+		{
+			if (tv.name == "per_layer_token_embd.weight") {
+				/* Populate plane_scratch to exercise HipBackend::ple_table_scratch_ lifetime. */
+				plane_scratch.clear();
+				plane_scratch.push_back(words_);
+				plane_scratch.push_back(scales_);
+				out = ple_tv_.bundle;
+				out.materialized = true;
+				out.planes[0].data = plane_scratch[0].data();
+				out.planes[1].data = plane_scratch[1].data();
+				return 0;
+			}
+			if (tv.name == "per_layer_token_embd.scale") {
+				plane_scratch.clear();
+				out = scale_tv_.bundle;
+				return 0;
+			}
+			return base_.materialize_bundle(tv, plane_scratch, out, err);
+		}
+
+	private:
+		const GgufFile &base_;
+		std::vector<uint8_t> words_;
+		std::vector<uint8_t> scales_;
+		std::vector<uint8_t> scalar_scale_;
+		TensorView ple_tv_{};
+		TensorView scale_tv_{};
+	};
+
+	/* Negative: malformed FITQ PLE bundle is rejected before any GPU state leaks */
+	reset_state();
+	{
+		FitqPleOverlayStore bad_store(base_gguf, K, R, S, unit_bits,
+					      ple_words, ple_scales, ple_scale_bytes, /*corrupt_ple=*/true);
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(bad_store, cfg, 0u, 1u, true, true) == -EINVAL);
+	}
+	CHECK(get_state()->active_allocs == 0);
+	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
+
+	/* Positive: FITQ PackedRow(T4) PLE table + scale=1.5f loads, runs single-slot & batched, cleans up */
+	reset_state();
+	{
+		FitqPleOverlayStore store(base_gguf, K, R, S, unit_bits,
+					  ple_words, ple_scales, ple_scale_bytes, /*corrupt_ple=*/false);
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(store, cfg, 0u, 1u, true, true) == 0);
+
+		KvPoolConfig kv_cfg{64u, 2u, 32u, KvCacheType::F16, KvCacheType::F16};
+		CHECK(hip->alloc_state_paged(kv_cfg) == 0);
+
+		mock_hip_state *st = get_state();
+		const int32_t prompt[4] = {3, 5, 7, 9};
+		const int h2d_before = st->h2d_memcpy_count;
+		const size_t h2d_bytes_before = st->h2d_memcpy_bytes;
+		CHECK(hip->set_ple_tokens_slot(0u, prompt, 0u, 4u) == 0);
+		/* set_ple_tokens_slot() gathers from FITQ PackedRow PLE table and uploads 4 * ple_in * 4 bytes H2D */
+		CHECK(st->h2d_memcpy_count > h2d_before);
+		CHECK(st->h2d_memcpy_bytes == h2d_bytes_before + 4u * 4u * K * sizeof(float));
+		CHECK(hip->embed_tokens(prompt, 4u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, 4u) == 0);
+
+		/* Batched decode step with FITQ PLE table */
+		const BatchItem batch[2] = {{0u, 4u}, {1u, 0u}};
+		const int32_t btoks[2] = {11, 13};
+		CHECK(hip->set_ple_tokens_batched(batch, btoks, 2u) == 0);
+		CHECK(hip->embed_tokens(btoks, 2u) == 0);
+		CHECK(hip->run_layer_range_batched(0u, 1u, batch, 2u) == 0);
+	}
+	CHECK(get_state()->active_allocs == 0);
+	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
+}
+
 void add_hip_test_nvfp4_2d(std::vector<MlxSfTensor> &list,
 			   const std::string &stem,
 			   uint64_t R,
@@ -12381,8 +12612,9 @@ void run_tests(const std::string &mock_lib_path)
 	test_hip_fp4_registry();
 	test_hip_fp4_end_to_end(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 
-	/* 17. Native FITQ v1.0 (t2..t6, plain8, int8row, packedrow, rotated & mixed-expert MoE) HIP registry & dispatch */
+	/* 17. Native FITQ v1.0 (t2..t6, plain8, int8row, packedrow, rotated & mixed-expert MoE) HIP registry & PLE E2E */
 	test_hip_fitq_registry();
+	test_hip_fitq_ple_end_to_end(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 
 	/* 17. DeepSeek-family MLA: compressed latent KV, absorbed / decompressed attention, noaux_tc routing, MTP */
 	test_hip_mla(mock_lib_path, elf_hsaco.path, get_state, reset_state);
