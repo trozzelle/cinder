@@ -270,6 +270,44 @@ inline void fitq_load_b_tile(threadgroup T        *sh_B,
 	}
 }
 
+inline void fitq_resolve_expert(device const uchar *W_base,
+				ulong               w_stride,
+				uint                local_exp,
+				uint                base_flags,
+				uint                base_rb,
+				uint                base_w_words,
+				float               base_unit,
+				uint                K,
+				thread device const uchar *&out_w,
+				thread uint               &out_kind,
+				thread uint               &out_code,
+				thread uint               &out_rot_out,
+				thread uint               &out_rb,
+				thread uint               &out_w_words,
+				thread float              &out_unit)
+{
+	device const uchar *ebase = W_base + ulong(local_exp) * w_stride;
+	if ((base_flags & FITQ_FLAG_MIXED_EXP) != 0u) {
+		device const FitqDeviceExpertMeta *em = (device const FitqDeviceExpertMeta *)ebase;
+		const uint ef = em->flags;
+		out_w       = ebase + 16ul;
+		out_kind    = ef & 0x7u;
+		out_code    = (ef >> 3) & 0x7u;
+		out_rot_out = 1u << ((ef >> 10) & 0x7u);
+		out_w_words = em->w_words;
+		out_rb      = (out_kind == FITQ_KIND_PACKED) ? ((K >> 4) * out_w_words * 4u) : K;
+		out_unit    = as_type<float>(em->unit_f32_bits);
+	} else {
+		out_w       = ebase;
+		out_kind    = base_flags & 0x7u;
+		out_code    = (base_flags >> 3) & 0x7u;
+		out_rot_out = 1u << ((base_flags >> 10) & 0x7u);
+		out_rb      = base_rb;
+		out_w_words = base_w_words;
+		out_unit    = base_unit;
+	}
+}
+
 #ifndef CINDER_METAL4_COMPANION
 
 inline float fitq_sign_bit(device const uint *bits, uint idx)
@@ -282,14 +320,16 @@ inline void fitq_tg_fwht(threadgroup float *sh, uint blk, uint tid, uint tg_size
 {
 	if (blk <= 1u)
 		return;
-	for (uint h = 1u; h < blk; h <<= 1) {
+	const uint half_blk = blk >> 1;
+	uint stage = 0u;
+	for (uint h = 1u; h < blk; h <<= 1, stage++) {
 		threadgroup_barrier(mem_flags::mem_threadgroup);
-		const uint half_blk = blk >> 1;
+		const uint mask = h - 1u;
 		for (uint p = tid; p < half_blk; p += tg_size) {
-			const uint grp = p / h;
-			const uint j   = p - grp * h;
-			const uint i0  = grp * (h << 1) + j;
-			const uint i1  = i0 + h;
+			const uint grp = p >> stage;
+			const uint j   = p & mask;
+			const uint i0  = (grp << (stage + 1u)) | j;
+			const uint i1  = i0 | h;
 			const float a  = sh[i0];
 			const float b  = sh[i1];
 			sh[i0] = a + b;
@@ -434,10 +474,245 @@ kernel void embed_lookup_fitq_packedrow(device const int             *token_ids 
 }
 
 /* -------------------------------------------------------------------------- */
-/* 4. Decode / Scalar GEMV (in-TG R_out^-1 for rot_out in 1..128)             */
-/*    Grid: (R / blk_rows, n_tokens, 1), Threads: (128, 1, 1)                 */
-/*    blk_rows = max(4u, p.rot_out) when rot_out > 1, else 4u                 */
+/* 4. High-occupancy coalesced Decode / Scalar GEMV                           */
+/*    - FITQ_KIND_PACKED: 32 threads (1 simdgroup) per 8 output rows          */
+/*      (half of a 16x16 tile strip: zero barriers, zero TG mem, coalesced)   */
+/*      Grid: (R / 8, n_tokens, 1), Threads: (32, 1, 1)                       */
+/*    - Plain8 / Int8Row / PackedRow: 128 threads (4 simdgroups) per 4 rows   */
+/*      Grid: (ceil(R / 4), n_tokens, 1), Threads: (128, 1, 1)                */
+/*    When rot_out > 1, output rotation + bias are applied by fitq_rotate_out */
 /* -------------------------------------------------------------------------- */
+
+template <uint CODE>
+inline float fitq_dot_packed_lane(device const uint   *tp,
+				  device const float4 *x4,
+				  uint                 n_ktiles,
+				  uint                 step,
+				  uint                 cg)
+{
+	float acc = 0.0f;
+
+	if (CODE <= FITQ_CODE_T3) {
+		constexpr uint  kS      = (CODE == FITQ_CODE_T2) ? 8u : ((CODE == FITQ_CODE_T2P5) ? 10u : 12u);
+		constexpr uint  nw      = (CODE == FITQ_CODE_T2) ? 16u : ((CODE == FITQ_CODE_T2P5) ? 20u : 24u);
+		constexpr uint  B       = nw << 5;
+		constexpr float centre  = 32347.0f * (1.0f / 256.0f);
+		const uint      e       = (step + 1u) * kS;
+		const uint      start   = (e >= 32u) ? (e - 32u) : (e + B - 32u);
+		const uint      wi      = start >> 5;
+		const uint      bo      = start & 31u;
+		const uint      wn      = (wi + 1u == nw) ? 0u : (wi + 1u);
+		const uint      rsh     = 32u - bo;
+		const uint      syav_k  = FITQ_SYAV_K[cg];
+		for (uint jt = 0u; jt < n_ktiles; jt++, tp += nw) {
+			const uint   a  = tp[wi];
+			const uint   x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+			const uint   r1 = x * syav_k;
+			const uint   y  = r1 & 0x87878787u;
+			const uint   qw = (y + (y << 4)) + r1;
+			const float4 xv = x4[(jt << 2) | cg];
+			acc = fma(xv.x, float(qw & 0xFFu)         - centre, acc);
+			acc = fma(xv.y, float((qw >> 8) & 0xFFu)  - centre, acc);
+			acc = fma(xv.z, float((qw >> 16) & 0xFFu) - centre, acc);
+			acc = fma(xv.w, float((qw >> 24) & 0xFFu) - centre, acc);
+		}
+		return acc;
+	}
+
+	if (CODE == FITQ_CODE_T3P5) {
+		constexpr float centre = 5376.0f * (1.0f / 256.0f);
+		const uint      e      = (step + 1u) * 6u;
+		const uint      start  = (e >= 24u) ? (e - 24u) : (e + 360u);
+		const uint      wi     = start >> 5;
+		const uint      bo     = start & 31u;
+		const uint      wn     = (wi + 1u == 12u) ? 0u : (wi + 1u);
+		const uint      k0_c   = FITQ_K0[cg];
+		const uint      fi     = 12u + (step >> 2);
+		const uint      fsh    = cg << 1;
+		for (uint jt = 0u; jt < n_ktiles; jt++, tp += 28u) {
+			const uint   a  = tp[wi];
+			const uint   x  = (bo <= 8u)
+						  ? ((a >> (8u - bo)) & 0xFFFFFFu)
+						  : (((a << (bo - 8u)) | (tp[wn] >> (40u - bo))) & 0xFFFFFFu);
+			const uint   A  = x * k0_c;
+			const uint   cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
+			const uint   fv = (tp[fi] >> fsh) & 0x03030303u;
+			const uint   qw = cv + (fv << 2);
+			const float4 xv = x4[(jt << 2) | cg];
+			acc = fma(xv.x, float(qw & 0xFFu)         - centre, acc);
+			acc = fma(xv.y, float((qw >> 8) & 0xFFu)  - centre, acc);
+			acc = fma(xv.z, float((qw >> 16) & 0xFFu) - centre, acc);
+			acc = fma(xv.w, float((qw >> 24) & 0xFFu) - centre, acc);
+		}
+		return acc;
+	}
+
+	/* Split-trellis Q3 codes: T4 (W=32), T5 (W=40), T6 (W=48) */
+	constexpr uint  w_words = (CODE == FITQ_CODE_T4) ? 32u : ((CODE == FITQ_CODE_T5) ? 40u : 48u);
+	constexpr float centre  = (CODE == FITQ_CODE_T4) ? (7296.0f * (1.0f / 256.0f))
+							 : ((CODE == FITQ_CODE_T5) ? (29312.0f * (1.0f / 256.0f))
+										   : (28800.0f * (1.0f / 256.0f)));
+	const uint e     = (step + 1u) << 3;
+	const uint start = (e >= 32u) ? (e - 32u) : (e + 480u);
+	const uint wi    = start >> 5;
+	const uint bo    = start & 31u;
+	const uint wn    = (wi + 1u) & 15u;
+	const uint rsh   = 32u - bo;
+	const uint k0_c  = FITQ_K0[cg];
+	const uint k1_c  = FITQ_K1[cg];
+
+	if (CODE == FITQ_CODE_T4) {
+		const uint fi  = 16u + (step >> 2);
+		const uint fsh = cg << 1;
+		for (uint jt = 0u; jt < n_ktiles; jt++, tp += w_words) {
+			const uint   a  = tp[wi];
+			const uint   x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+			const uint   A  = x * k0_c;
+			const uint   B  = x * k1_c;
+			const uint   cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+			const uint   fv = (tp[fi] >> fsh) & 0x03030303u;
+			const uint   qw = cv + (fv << 2);
+			const float4 xv = x4[(jt << 2) | cg];
+			acc = fma(xv.x, float(qw & 0xFFu)         - centre, acc);
+			acc = fma(xv.y, float((qw >> 8) & 0xFFu)  - centre, acc);
+			acc = fma(xv.z, float((qw >> 16) & 0xFFu) - centre, acc);
+			acc = fma(xv.w, float((qw >> 24) & 0xFFu) - centre, acc);
+		}
+		return acc;
+	}
+
+	if (CODE == FITQ_CODE_T5) {
+		const uint g   = step >> 3;
+		const uint s   = step & 7u;
+		const uint fb  = 16u + 3u * g;
+		uint fi0 = fb, sh0 = 0u, m0 = 0x07070707u;
+		uint fi1 = fb, sh1 = 0u, m1 = 0u;
+		if (s == 1u) {
+			sh0 = 3u;
+		} else if (s == 2u) {
+			fi0 = fb + 1u;
+		} else if (s == 3u) {
+			fi0 = fb + 1u; sh0 = 3u;
+		} else if (s == 4u) {
+			fi0 = fb + 2u;
+		} else if (s == 5u) {
+			fi0 = fb + 2u; sh0 = 3u;
+		} else if (s == 6u) {
+			sh0 = 6u; m0 = 0x03030303u;
+			fi1 = fb + 1u; sh1 = 4u; m1 = 0x04040404u;
+		} else if (s == 7u) {
+			fi0 = fb + 1u; sh0 = 7u; m0 = 0x01010101u;
+			fi1 = fb + 2u; sh1 = 5u; m1 = 0x06060606u;
+		}
+		const bool two_words = (s >= 6u);
+		for (uint jt = 0u; jt < n_ktiles; jt++, tp += w_words) {
+			const uint   a  = tp[wi];
+			const uint   x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+			const uint   A  = x * k0_c;
+			const uint   B  = x * k1_c;
+			const uint   cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+			uint         fv = (tp[fi0] >> sh0) & m0;
+			if (two_words)
+				fv |= (tp[fi1] >> sh1) & m1;
+			const uint   qw = (cv << 2) + 7u * fv;
+			const float4 xv = x4[(jt << 2) | cg];
+			acc = fma(xv.x, float(qw & 0xFFu)         - centre, acc);
+			acc = fma(xv.y, float((qw >> 8) & 0xFFu)  - centre, acc);
+			acc = fma(xv.z, float((qw >> 16) & 0xFFu) - centre, acc);
+			acc = fma(xv.w, float((qw >> 24) & 0xFFu) - centre, acc);
+		}
+		return acc;
+	}
+
+	/* FITQ_CODE_T6 */
+	const uint fi  = 16u + (step >> 1);
+	const uint fsh = (step & 1u) << 2;
+	for (uint jt = 0u; jt < n_ktiles; jt++, tp += w_words) {
+		const uint   a  = tp[wi];
+		const uint   x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+		const uint   A  = x * k0_c;
+		const uint   B  = x * k1_c;
+		const uint   cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+		const uint   fv = (tp[fi] >> fsh) & 0x0F0F0F0Fu;
+		const uint   qw = (cv << 2) + 3u * fv;
+		const float4 xv = x4[(jt << 2) | cg];
+		acc = fma(xv.x, float(qw & 0xFFu)         - centre, acc);
+		acc = fma(xv.y, float((qw >> 8) & 0xFFu)  - centre, acc);
+		acc = fma(xv.z, float((qw >> 16) & 0xFFu) - centre, acc);
+		acc = fma(xv.w, float((qw >> 24) & 0xFFu) - centre, acc);
+	}
+	return acc;
+}
+
+inline void fitq_dot_8rows_sg(device const uchar *W,
+			      device const half  *s_row,
+			      device const float *x_rot,
+			      device float       *out_ptr,
+			      device const float *bias,
+			      uint                add_bias_now,
+			      uint                row0,
+			      uint                out_row0,
+			      uint                K,
+			      uint                w_row_bytes,
+			      uint                kind,
+			      uint                code,
+			      float               unit_f32,
+			      uint                w_words,
+			      uint                lane)
+{
+	(void)w_words;
+	const uint local_r = lane >> 2; /* 0..7 */
+	const uint cg      = lane & 3u; /* 0..3 */
+	const uint r       = row0 + local_r;
+	device const float4 *x4 = (device const float4 *)x_rot;
+	float acc = 0.0f;
+
+	if (kind == FITQ_KIND_PACKED) {
+		const uint  tr       = row0 >> 4;
+		const uint  lr       = (row0 & 15u) + local_r;
+		const uint  step     = (lr << 2) | cg;
+		const uint  n_ktiles = K >> 4;
+		device const uint *tp = (device const uint *)(W + ulong(tr) * ulong(w_row_bytes));
+		switch (code) {
+		case FITQ_CODE_T2:   acc = fitq_dot_packed_lane<FITQ_CODE_T2>(tp, x4, n_ktiles, step, cg);   break;
+		case FITQ_CODE_T2P5: acc = fitq_dot_packed_lane<FITQ_CODE_T2P5>(tp, x4, n_ktiles, step, cg); break;
+		case FITQ_CODE_T3:   acc = fitq_dot_packed_lane<FITQ_CODE_T3>(tp, x4, n_ktiles, step, cg);   break;
+		case FITQ_CODE_T3P5: acc = fitq_dot_packed_lane<FITQ_CODE_T3P5>(tp, x4, n_ktiles, step, cg); break;
+		case FITQ_CODE_T4:   acc = fitq_dot_packed_lane<FITQ_CODE_T4>(tp, x4, n_ktiles, step, cg);   break;
+		case FITQ_CODE_T5:   acc = fitq_dot_packed_lane<FITQ_CODE_T5>(tp, x4, n_ktiles, step, cg);   break;
+		default:             acc = fitq_dot_packed_lane<FITQ_CODE_T6>(tp, x4, n_ktiles, step, cg);   break;
+		}
+		acc += simd_shuffle_xor(acc, 2u);
+		acc += simd_shuffle_xor(acc, 1u);
+		if (cg == 0u) {
+			float v = (acc * unit_f32) * float(s_row[r]);
+			if (add_bias_now != 0u)
+				v += bias[r];
+			out_ptr[out_row0 + local_r] = v;
+		}
+		return;
+	}
+
+	/* FITQ_KIND_PLAIN8: K % 16 == 0, R % 16 == 0, row_bytes == K */
+	device const uchar4 *rp4 = (device const uchar4 *)(W + ulong(r) * ulong(w_row_bytes));
+	const uint n_vec4 = K >> 2;
+	for (uint g = cg; g < n_vec4; g += 4u) {
+		const uchar4 u4 = rp4[g];
+		const float4 xv = x4[g];
+		acc = fma(xv.x, float(int(u4.x) - 128), acc);
+		acc = fma(xv.y, float(int(u4.y) - 128), acc);
+		acc = fma(xv.z, float(int(u4.z) - 128), acc);
+		acc = fma(xv.w, float(int(u4.w) - 128), acc);
+	}
+	acc += simd_shuffle_xor(acc, 2u);
+	acc += simd_shuffle_xor(acc, 1u);
+	if (cg == 0u) {
+		float v = acc * float(s_row[r]);
+		if (add_bias_now != 0u)
+			v += bias[r];
+		out_ptr[out_row0 + local_r] = v;
+	}
+}
 
 inline float fitq_dot_row_sg(device const uchar *W,
 			     device const half  *s_row,
@@ -455,15 +730,28 @@ inline float fitq_dot_row_sg(device const uchar *W,
 	if (kind == FITQ_KIND_PLAIN8 || kind == FITQ_KIND_INT8ROW) {
 		device const uchar *rp = W + ulong(row) * ulong(w_row_bytes);
 		float acc = 0.0f;
-		for (uint k = lane * 4u; k < K; k += 128u) {
-			if (k + 3u < K) {
-				acc = fma(x_rot[k + 0u], float(int(rp[k + 0u]) - 128), acc);
-				acc = fma(x_rot[k + 1u], float(int(rp[k + 1u]) - 128), acc);
-				acc = fma(x_rot[k + 2u], float(int(rp[k + 2u]) - 128), acc);
-				acc = fma(x_rot[k + 3u], float(int(rp[k + 3u]) - 128), acc);
-			} else {
-				for (uint kk = k; kk < K; kk++)
-					acc = fma(x_rot[kk], float(int(rp[kk]) - 128), acc);
+		if ((w_row_bytes & 3u) == 0u && (K & 3u) == 0u) {
+			device const uchar4 *rp4 = (device const uchar4 *)rp;
+			const uint n4 = K >> 2;
+			for (uint g = lane; g < n4; g += 32u) {
+				const uchar4 u4 = rp4[g];
+				const uint   k  = g << 2;
+				acc = fma(x_rot[k + 0u], float(int(u4.x) - 128), acc);
+				acc = fma(x_rot[k + 1u], float(int(u4.y) - 128), acc);
+				acc = fma(x_rot[k + 2u], float(int(u4.z) - 128), acc);
+				acc = fma(x_rot[k + 3u], float(int(u4.w) - 128), acc);
+			}
+		} else {
+			for (uint k = lane * 4u; k < K; k += 128u) {
+				if (k + 3u < K) {
+					acc = fma(x_rot[k + 0u], float(int(rp[k + 0u]) - 128), acc);
+					acc = fma(x_rot[k + 1u], float(int(rp[k + 1u]) - 128), acc);
+					acc = fma(x_rot[k + 2u], float(int(rp[k + 2u]) - 128), acc);
+					acc = fma(x_rot[k + 3u], float(int(rp[k + 3u]) - 128), acc);
+				} else {
+					for (uint kk = k; kk < K; kk++)
+						acc = fma(x_rot[kk], float(int(rp[kk]) - 128), acc);
+				}
 			}
 		}
 		return simd_sum(acc) * sr;
@@ -522,53 +810,36 @@ kernel void matmul_fitq_gemv(device const float           *X_rot     [[buffer(0)
 			     device float                 *Y         [[buffer(5)]],
 			     constant MetalFitqMatmulParams &p       [[buffer(6)]],
 			     uint2 tgid                              [[threadgroup_position_in_grid]],
-			     uint  tid                               [[thread_index_in_threadgroup]],
 			     uint  sg                                [[simdgroup_index_in_threadgroup]],
 			     uint  lane                              [[thread_index_in_simdgroup]])
 {
+	(void)out_signs;
 	const uint tok = tgid.y;
 	if (tok >= p.n_tokens)
 		return;
-	const uint blk = (p.rot_out > 1u) ? p.rot_out : 4u;
-	const uint b0  = tgid.x * blk;
-	if (b0 >= p.R)
-		return;
-
 	device const float *xrow = X_rot + ulong(tok) * ulong(p.K);
 	device float       *yrow = Y + ulong(tok) * ulong(p.R);
-	if (p.rot_out <= 1u) {
-		const uint r = b0 + sg;
-		if (r >= p.R)
+	const uint add_bias_now  = (p.rot_out <= 1u) ? p.has_bias : 0u;
+
+	if (p.kind == FITQ_KIND_PACKED && p.x_aligned16 != 0u) {
+		const uint row0 = tgid.x * 8u;
+		if (row0 >= p.R)
 			return;
-		float v = fitq_dot_row_sg(W, s_row, xrow, r, p.K, p.w_row_bytes,
-					  p.kind, p.code, p.unit_f32, p.w_words, lane);
-		if (lane == 0u) {
-			if (p.has_bias != 0u)
-				v += bias[r];
-			yrow[r] = v;
-		}
+		fitq_dot_8rows_sg(W, s_row, xrow, yrow, bias, add_bias_now,
+				  row0, row0, p.K, p.w_row_bytes,
+				  p.kind, p.code, p.unit_f32, p.w_words, lane);
 		return;
 	}
 
-	threadgroup float sh[128];
-	for (uint rr = sg; rr < blk; rr += 4u) {
-		const uint r = b0 + rr;
-		const float v = (r < p.R)
-			? fitq_dot_row_sg(W, s_row, xrow, r, p.K, p.w_row_bytes,
-					  p.kind, p.code, p.unit_f32, p.w_words, lane)
-			: 0.0f;
-		if (lane == 0u)
-			sh[rr] = v;
-	}
-	fitq_tg_fwht(sh, p.rot_out, tid, 128u);
-	if (tid < p.rot_out) {
-		const uint r = b0 + tid;
-		if (r < p.R) {
-			float v = sh[tid] * fitq_sign_bit(out_signs, r + p.out_signs_phase);
-			if (p.has_bias != 0u)
-				v += bias[r];
-			yrow[r] = v;
-		}
+	const uint r = tgid.x * 4u + sg;
+	if (r >= p.R)
+		return;
+	float v = fitq_dot_row_sg(W, s_row, xrow, r, p.K, p.w_row_bytes,
+				  p.kind, p.code, p.unit_f32, p.w_words, lane);
+	if (lane == 0u) {
+		if (add_bias_now != 0u)
+			v += bias[r];
+		yrow[r] = v;
 	}
 }
 
@@ -683,44 +954,6 @@ kernel void fitq_rotate_in_moe(device const float              *X_in       [[buf
 /*    Grid: (ceil(R / 128), n_tokens * top_k, 1), Threads: (128, 1, 1)        */
 /* -------------------------------------------------------------------------- */
 
-inline void fitq_resolve_expert(device const uchar *W_base,
-				ulong               w_stride,
-				uint                local_exp,
-				uint                base_flags,
-				uint                base_rb,
-				uint                base_w_words,
-				float               base_unit,
-				uint                K,
-				thread device const uchar *&out_w,
-				thread uint               &out_kind,
-				thread uint               &out_code,
-				thread uint               &out_rot_out,
-				thread uint               &out_rb,
-				thread uint               &out_w_words,
-				thread float              &out_unit)
-{
-	device const uchar *ebase = W_base + ulong(local_exp) * w_stride;
-	if ((base_flags & FITQ_FLAG_MIXED_EXP) != 0u) {
-		device const FitqDeviceExpertMeta *em = (device const FitqDeviceExpertMeta *)ebase;
-		const uint ef = em->flags;
-		out_w       = ebase + 16ul;
-		out_kind    = ef & 0x7u;
-		out_code    = (ef >> 3) & 0x7u;
-		out_rot_out = 1u << ((ef >> 10) & 0x7u);
-		out_w_words = em->w_words;
-		out_rb      = (out_kind == FITQ_KIND_PACKED) ? ((K >> 4) * out_w_words * 4u) : K;
-		out_unit    = as_type<float>(em->unit_f32_bits);
-	} else {
-		out_w       = ebase;
-		out_kind    = base_flags & 0x7u;
-		out_code    = (base_flags >> 3) & 0x7u;
-		out_rot_out = 1u << ((base_flags >> 10) & 0x7u);
-		out_rb      = base_rb;
-		out_w_words = base_w_words;
-		out_unit    = base_unit;
-	}
-}
-
 /* Apply in-TG had_{rot_out} + out_signs on sh[0..127] split into 128/rot_out sub-blocks. */
 inline void fitq_tg_rot_out_128(threadgroup float *sh,
 				device const uint *out_signs,
@@ -731,9 +964,9 @@ inline void fitq_tg_rot_out_128(threadgroup float *sh,
 {
 	if (rot_out <= 1u)
 		return;
-	const uint sub_id  = tid / rot_out;
-	const uint in_sub  = tid - sub_id * rot_out;
-	const uint sub_off = sub_id * rot_out;
+	const uint mask    = rot_out - 1u;
+	const uint in_sub  = tid & mask;
+	const uint sub_off = tid & ~mask;
 	for (uint h = 1u; h < rot_out; h <<= 1) {
 		threadgroup_barrier(mem_flags::mem_threadgroup);
 		if ((in_sub & h) == 0u) {
@@ -749,7 +982,69 @@ inline void fitq_tg_rot_out_128(threadgroup float *sh,
 	threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-kernel void moe_gate_up_swiglu_fitq(device const float          *X_rot      [[buffer(0)]],
+/* -------------------------------------------------------------------------- */
+/* 7a. High-occupancy MoE gate+up raw GEMV -> raw_out[local_tk, 2 * R]        */
+/*     Grid: ((2 * R) / 8, n_tokens * top_k, 1), Threads: (32, 1, 1)          */
+/* -------------------------------------------------------------------------- */
+
+kernel void moe_gate_up_gemv_fitq(device const float          *X_rot      [[buffer(0)]],
+				  device const uchar          *gate_w     [[buffer(1)]],
+				  device const half           *gate_s     [[buffer(2)]],
+				  device const uchar          *up_w       [[buffer(3)]],
+				  device const half           *up_s       [[buffer(4)]],
+				  device const int            *expert_ids [[buffer(5)]],
+				  device float                *raw_out    [[buffer(6)]],
+				  constant MetalFitqMoeParams &p          [[buffer(7)]],
+				  uint2 tgid                              [[threadgroup_position_in_grid]],
+				  uint  lane                              [[thread_index_in_simdgroup]])
+{
+	const uint local_tk = tgid.y;
+	if (local_tk >= p.n_tokens * p.top_k)
+		return;
+	const uint row0 = tgid.x * 8u;
+	const uint total_rows = 2u * p.R;
+	if (row0 >= total_rows)
+		return;
+	const uint tok_local = local_tk / p.top_k;
+	const uint slot      = local_tk - tok_local * p.top_k;
+	const uint global_tk = (p.tok_offset + tok_local) * p.top_k + slot;
+	const int  exp_id    = expert_ids[global_tk];
+	if (exp_id < int(p.exp_start) || exp_id >= int(p.exp_end))
+		return;
+	const uint local_exp = uint(exp_id) - p.exp_start;
+
+	const bool use_up = (p.fused_gate_up == 0u) && (row0 >= p.R);
+	const uint mat_row0 = use_up ? (row0 - p.R) : row0;
+	device const float *xrow = use_up
+		? (X_rot + ulong(p.up_x_elem_offset) + ulong(local_tk) * ulong(p.K))
+		: (X_rot + ulong(local_tk) * ulong(p.K));
+
+	device const uchar *ew = nullptr;
+	uint ek = 0u, ec = 0u, ero = 1u, erb = 0u, eww = 0u;
+	float eunit = 1.0f;
+	device const half *es = nullptr;
+	if (!use_up) {
+		fitq_resolve_expert(gate_w, p.g_w_stride, local_exp, p.g_flags,
+				    p.g_w_row_bytes, p.g_w_words, p.g_unit_f32, p.K,
+				    ew, ek, ec, ero, erb, eww, eunit);
+		es = (device const half *)((device const uchar *)gate_s + ulong(local_exp) * p.g_s_stride);
+	} else {
+		fitq_resolve_expert(up_w, p.u_w_stride, local_exp, p.u_flags,
+				    p.u_w_row_bytes, p.u_w_words, p.u_unit_f32, p.K,
+				    ew, ek, ec, ero, erb, eww, eunit);
+		es = (device const half *)((device const uchar *)up_s + ulong(local_exp) * p.u_s_stride);
+	}
+	device float *dst_row = raw_out + ulong(local_tk) * ulong(total_rows);
+	fitq_dot_8rows_sg(ew, es, xrow, dst_row, dst_row, 0u,
+			  mat_row0, row0, p.K, erb, ek, ec, eunit, eww, lane);
+}
+
+/* -------------------------------------------------------------------------- */
+/* 7b. L2-resident MoE gate+up rot_out + SwiGLU epilogue                      */
+/*     Grid: (ceil(R / 128), n_tokens * top_k, 1), Threads: (128, 1, 1)       */
+/* -------------------------------------------------------------------------- */
+
+kernel void moe_gate_up_swiglu_fitq(device const float          *raw_in     [[buffer(0)]],
 				    device const uchar          *gate_w     [[buffer(1)]],
 				    device const half           *gate_s     [[buffer(2)]],
 				    device const uint           *gate_so    [[buffer(3)]],
@@ -760,10 +1055,10 @@ kernel void moe_gate_up_swiglu_fitq(device const float          *X_rot      [[bu
 				    device float                *moe_act    [[buffer(8)]],
 				    constant MetalFitqMoeParams &p          [[buffer(9)]],
 				    uint2 tgid                              [[threadgroup_position_in_grid]],
-				    uint  tid                               [[thread_index_in_threadgroup]],
-				    uint  sg                                [[simdgroup_index_in_threadgroup]],
-				    uint  lane                              [[thread_index_in_simdgroup]])
+				    uint  tid                               [[thread_index_in_threadgroup]])
 {
+	(void)gate_s;
+	(void)up_s;
 	const uint local_tk = tgid.y;
 	if (local_tk >= p.n_tokens * p.top_k)
 		return;
@@ -779,95 +1074,54 @@ kernel void moe_gate_up_swiglu_fitq(device const float          *X_rot      [[bu
 	if (b0 >= p.R)
 		return;
 
-	device const float *xrow_g = X_rot + ulong(local_tk) * ulong(p.K);
-	device const float *xrow_u = X_rot + ulong(p.up_x_elem_offset) + ulong(local_tk) * ulong(p.K);
-
 	device const uchar *gw = nullptr;
 	uint gk = 0u, gc = 0u, gro = 1u, grb = 0u, gww = 0u;
 	float gunit = 1.0f;
 	fitq_resolve_expert(gate_w, p.g_w_stride, local_exp, p.g_flags,
 			    p.g_w_row_bytes, p.g_w_words, p.g_unit_f32, p.K,
 			    gw, gk, gc, gro, grb, gww, gunit);
-	device const half *gs  = (device const half *)((device const uchar *)gate_s + ulong(local_exp) * p.g_s_stride);
 	device const uint *gso = (device const uint *)((device const uchar *)gate_so + ulong(local_exp) * p.g_so_stride);
 
-	device const uchar *uw = gw;
-	uint uk = gk, uc = gc, uro = gro, urb = grb, uww = gww;
-	float uunit = gunit;
-	device const half *us  = gs;
+	uint uro = gro;
 	device const uint *uso = gso;
 	if (p.fused_gate_up == 0u) {
+		device const uchar *uw = nullptr;
+		uint uk = 0u, uc = 0u, urb = 0u, uww = 0u;
+		float uunit = 1.0f;
 		fitq_resolve_expert(up_w, p.u_w_stride, local_exp, p.u_flags,
 				    p.u_w_row_bytes, p.u_w_words, p.u_unit_f32, p.K,
 				    uw, uk, uc, uro, urb, uww, uunit);
-		us  = (device const half *)((device const uchar *)up_s + ulong(local_exp) * p.u_s_stride);
 		uso = (device const uint *)((device const uchar *)up_so + ulong(local_exp) * p.u_so_stride);
 	}
 
+	const uint total_rows = 2u * p.R;
+	device const float *raw_row = raw_in + ulong(local_tk) * ulong(total_rows);
 	threadgroup float sh_g[128];
 	threadgroup float sh_u[128];
 	const uint up_row_off = (p.fused_gate_up != 0u) ? p.R : 0u;
-	const uint total_rows = (p.fused_gate_up != 0u) ? (2u * p.R) : p.R;
-	const uint up_delta   = (uro > 1u) ? (up_row_off & (uro - 1u)) : 0u;
+	const uint up_delta   = (p.fused_gate_up != 0u && uro > 1u) ? (up_row_off & (uro - 1u)) : 0u;
 
 	if (up_delta == 0u) {
-		for (uint rr = sg; rr < 128u; rr += 4u) {
-			const uint r = b0 + rr;
-			const float gv = (r < p.R)
-				? fitq_dot_row_sg(gw, gs, xrow_g, r, p.K, grb, gk, gc, gunit, gww, lane)
-				: 0.0f;
-			const float uv = (r < p.R)
-				? fitq_dot_row_sg(uw, us, xrow_u, up_row_off + r, p.K, urb, uk, uc, uunit, uww, lane)
-				: 0.0f;
-			if (lane == 0u) {
-				sh_g[rr] = gv;
-				sh_u[rr] = uv;
-			}
-		}
-		threadgroup_barrier(mem_flags::mem_threadgroup);
-		fitq_tg_rot_out_128(sh_g, gso, b0, p.R, gro, tid);
-		fitq_tg_rot_out_128(sh_u, uso, up_row_off + b0, total_rows, uro, tid);
-
 		const uint r = b0 + tid;
+		sh_g[tid] = (r < p.R) ? raw_row[r] : 0.0f;
+		sh_u[tid] = (r < p.R) ? raw_row[p.R + r] : 0.0f;
+		fitq_tg_rot_out_128(sh_g, gso, b0, p.R, gro, tid);
+		fitq_tg_rot_out_128(sh_u, uso, up_row_off + b0,
+				    (p.fused_gate_up != 0u) ? total_rows : p.R, uro, tid);
 		if (r < p.R)
 			moe_act[ulong(global_tk) * ulong(p.R) + ulong(r)] = silu_f32(sh_g[tid]) * sh_u[tid];
 		return;
 	}
 
-	/*
-	 * Fused gate_up where rot_out crosses the gate/up boundary (R % rot_out != 0):
-	 * compute aligned rot_out blocks from the full [2 * R, K] matrix so boundary
-	 * Hadamard blocks receive all gate+up rows before splitting.
-	 */
-	for (uint rr = sg; rr < 128u; rr += 4u) {
-		const uint r = b0 + rr;
-		const float gv = (r < total_rows)
-			? fitq_dot_row_sg(gw, gs, xrow_g, r, p.K, grb, gk, gc, gunit, gww, lane)
-			: 0.0f;
-		if (lane == 0u)
-			sh_g[rr] = gv;
-	}
-	threadgroup_barrier(mem_flags::mem_threadgroup);
+	/* Fused gate_up where rot_out crosses the gate/up boundary (R % rot_out != 0) */
+	sh_g[tid] = (b0 + tid < total_rows) ? raw_row[b0 + tid] : 0.0f;
 	fitq_tg_rot_out_128(sh_g, gso, b0, total_rows, gro, tid);
 	const float g_val = sh_g[tid];
 	threadgroup_barrier(mem_flags::mem_threadgroup);
 
 	const uint u_aligned = (up_row_off + b0) & ~(uro - 1u);
-	for (uint rr = sg; rr < 128u; rr += 4u) {
-		const uint r0 = u_aligned + rr;
-		const uint r1 = u_aligned + 128u + rr;
-		const float u0 = (r0 < total_rows)
-			? fitq_dot_row_sg(uw, us, xrow_u, r0, p.K, urb, uk, uc, uunit, uww, lane)
-			: 0.0f;
-		const float u1 = (r1 < total_rows)
-			? fitq_dot_row_sg(uw, us, xrow_u, r1, p.K, urb, uk, uc, uunit, uww, lane)
-			: 0.0f;
-		if (lane == 0u) {
-			sh_g[rr] = u0;
-			sh_u[rr] = u1;
-		}
-	}
-	threadgroup_barrier(mem_flags::mem_threadgroup);
+	sh_g[tid] = (u_aligned + tid < total_rows) ? raw_row[u_aligned + tid] : 0.0f;
+	sh_u[tid] = (u_aligned + 128u + tid < total_rows) ? raw_row[u_aligned + 128u + tid] : 0.0f;
 	fitq_tg_rot_out_128(sh_g, uso, u_aligned, total_rows, uro, tid);
 	fitq_tg_rot_out_128(sh_u, uso, u_aligned + 128u, total_rows, uro, tid);
 
@@ -879,11 +1133,52 @@ kernel void moe_gate_up_swiglu_fitq(device const float          *X_rot      [[bu
 }
 
 /* -------------------------------------------------------------------------- */
-/* 8. MoE down + atomic-free weighted reduction (uniform or mixed experts)    */
-/*    Grid: (ceil(R / 128), n_tokens, 1), Threads: (128, 1, 1)                */
+/* 8a. High-occupancy parallel MoE down GEMV -> raw_out[local_tk, d_model]    */
+/*     Grid: (R / 8, n_tokens * top_k, 1), Threads: (32, 1, 1)                */
 /* -------------------------------------------------------------------------- */
 
-kernel void moe_down_weighted_reduce_fitq(device const float          *act_rot        [[buffer(0)]],
+kernel void moe_down_gemv_fitq(device const float          *act_rot    [[buffer(0)]],
+			       device const uchar          *down_w     [[buffer(1)]],
+			       device const half           *down_s     [[buffer(2)]],
+			       device const int            *expert_ids [[buffer(3)]],
+			       device float                *raw_out    [[buffer(4)]],
+			       constant MetalFitqMoeParams &p          [[buffer(5)]],
+			       uint2 tgid                              [[threadgroup_position_in_grid]],
+			       uint  lane                              [[thread_index_in_simdgroup]])
+{
+	const uint local_tk = tgid.y;
+	if (local_tk >= p.n_tokens * p.top_k)
+		return;
+	const uint row0 = tgid.x * 8u;
+	if (row0 >= p.R)
+		return;
+	const uint tok_local = local_tk / p.top_k;
+	const uint slot      = local_tk - tok_local * p.top_k;
+	const uint global_tk = (p.tok_offset + tok_local) * p.top_k + slot;
+	const int  exp_id    = expert_ids[global_tk];
+	if (exp_id < int(p.exp_start) || exp_id >= int(p.exp_end))
+		return;
+	const uint local_exp = uint(exp_id) - p.exp_start;
+
+	device const float *xrow = act_rot + ulong(local_tk) * ulong(p.K);
+	device const uchar *dw = nullptr;
+	uint dk = 0u, dc = 0u, dro = 1u, drb = 0u, dww = 0u;
+	float dunit = 1.0f;
+	fitq_resolve_expert(down_w, p.g_w_stride, local_exp, p.g_flags,
+			    p.g_w_row_bytes, p.g_w_words, p.g_unit_f32, p.K,
+			    dw, dk, dc, dro, drb, dww, dunit);
+	device const half *ds = (device const half *)((device const uchar *)down_s + ulong(local_exp) * p.g_s_stride);
+	device float *dst_row = raw_out + ulong(local_tk) * ulong(p.R);
+	fitq_dot_8rows_sg(dw, ds, xrow, dst_row, dst_row, 0u,
+			  row0, row0, p.K, drb, dk, dc, dunit, dww, lane);
+}
+
+/* -------------------------------------------------------------------------- */
+/* 8b. L2-resident MoE down rot_out + atomic-free weighted reduction          */
+/*     Grid: (ceil(R / 128), n_tokens, 1), Threads: (128, 1, 1)               */
+/* -------------------------------------------------------------------------- */
+
+kernel void moe_down_weighted_reduce_fitq(device const float          *raw_in         [[buffer(0)]],
 					  device const uchar          *down_w         [[buffer(1)]],
 					  device const half           *down_s         [[buffer(2)]],
 					  device const uint           *down_so        [[buffer(3)]],
@@ -892,10 +1187,9 @@ kernel void moe_down_weighted_reduce_fitq(device const float          *act_rot  
 					  device float                *out_buf        [[buffer(6)]],
 					  constant MetalFitqMoeParams &p              [[buffer(7)]],
 					  uint2 tgid                                  [[threadgroup_position_in_grid]],
-					  uint  tid                                   [[thread_index_in_threadgroup]],
-					  uint  sg                                    [[simdgroup_index_in_threadgroup]],
-					  uint  lane                                  [[thread_index_in_simdgroup]])
+					  uint  tid                                   [[thread_index_in_threadgroup]])
 {
+	(void)down_s;
 	const uint tok_local = tgid.y;
 	if (tok_local >= p.n_tokens)
 		return;
@@ -906,6 +1200,7 @@ kernel void moe_down_weighted_reduce_fitq(device const float          *act_rot  
 	threadgroup float sh[128];
 	float accum = 0.0f;
 	const uint tok_global = p.tok_offset + tok_local;
+	const uint r = b0 + tid;
 
 	for (uint slot = 0u; slot < p.top_k; slot++) {
 		const uint global_tk = tok_global * p.top_k + slot;
@@ -914,34 +1209,321 @@ kernel void moe_down_weighted_reduce_fitq(device const float          *act_rot  
 			continue;
 		const uint local_exp = uint(exp_id) - p.exp_start;
 		const uint local_tk  = tok_local * p.top_k + slot;
-		device const float *xrow = act_rot + ulong(local_tk) * ulong(p.K);
 
-		device const uchar *dw = nullptr;
-		uint dk = 0u, dc = 0u, dro = 1u, drb = 0u, dww = 0u;
-		float dunit = 1.0f;
-		fitq_resolve_expert(down_w, p.g_w_stride, local_exp, p.g_flags,
-				    p.g_w_row_bytes, p.g_w_words, p.g_unit_f32, p.K,
-				    dw, dk, dc, dro, drb, dww, dunit);
-		device const half *ds  = (device const half *)((device const uchar *)down_s + ulong(local_exp) * p.g_s_stride);
-		device const uint *dso = (device const uint *)((device const uchar *)down_so + ulong(local_exp) * p.g_so_stride);
-
-		for (uint rr = sg; rr < 128u; rr += 4u) {
-			const uint r = b0 + rr;
-			const float v = (r < p.R)
-				? fitq_dot_row_sg(dw, ds, xrow, r, p.K, drb, dk, dc, dunit, dww, lane)
-				: 0.0f;
-			if (lane == 0u)
-				sh[rr] = v;
+		uint dro = 1u;
+		if ((p.g_flags & FITQ_FLAG_MIXED_EXP) != 0u) {
+			device const FitqDeviceExpertMeta *em =
+				(device const FitqDeviceExpertMeta *)(down_w + ulong(local_exp) * p.g_w_stride);
+			dro = 1u << ((em->flags >> 10) & 0x7u);
+		} else {
+			dro = 1u << ((p.g_flags >> 10) & 0x7u);
 		}
-		threadgroup_barrier(mem_flags::mem_threadgroup);
+		device const uint *dso = (device const uint *)((device const uchar *)down_so + ulong(local_exp) * p.g_so_stride);
+		device const float *raw_row = raw_in + ulong(local_tk) * ulong(p.R);
+		sh[tid] = (r < p.R) ? raw_row[r] : 0.0f;
 		fitq_tg_rot_out_128(sh, dso, b0, p.R, dro, tid);
 		accum += expert_weights[global_tk] * sh[tid];
 		threadgroup_barrier(mem_flags::mem_threadgroup);
 	}
 
-	const uint r = b0 + tid;
 	if (r < p.R)
 		out_buf[ulong(tok_global) * ulong(p.R) + ulong(r)] = accum;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 9. Token-grouped MoE prefill (uniform & mixed-code experts, indirect grid) */
+/*    - fitq_rotate_in_grouped:               rotates sorted rows per tile    */
+/*    - moe_grouped_gate_up_fitq_mma:         Metal 3.1 32x64 raw gate & up   */
+/*    - moe_grouped_gate_up_swiglu_epilogue_fitq: in-place rot_out + SwiGLU   */
+/*    - moe_grouped_down_fitq_mma:            Metal 3.1 32x64 raw down        */
+/*    - fitq_rotate_out_grouped:              in-place rot_out for down       */
+/* -------------------------------------------------------------------------- */
+
+kernel void fitq_rotate_in_grouped(device const float              *sorted_x [[buffer(0)]],
+				   device const uchar              *W_exp    [[buffer(1)]],
+				   device const uint               *sign_in  [[buffer(2)]],
+				   device const MetalMoeTileDesc   *tile_map [[buffer(3)]],
+				   device float                    *X_rot    [[buffer(4)]],
+				   constant MetalFitqMoeRotateParams &p      [[buffer(5)]],
+				   uint2 tgid                                [[threadgroup_position_in_grid]],
+				   uint2 ntg                                 [[threadgroups_per_grid]],
+				   uint  tid                                 [[thread_index_in_threadgroup]])
+{
+	const MetalMoeTileDesc td = tile_map[tgid.y];
+	if (td.m_len == 0u || tgid.x >= td.m_len)
+		return;
+
+	uint flags = p.base_flags;
+	if (p.is_mixed != 0u) {
+		device const FitqDeviceExpertMeta *em =
+			(device const FitqDeviceExpertMeta *)(W_exp + ulong(td.local_exp) * p.w_exp_stride);
+		flags = em->flags;
+	}
+	const uint rot_in = 1u << ((flags >> 6) & 0xFu);
+	device const uint *si = (device const uint *)((device const uchar *)sign_in +
+						      ulong(td.local_exp) * p.si_exp_stride);
+
+	threadgroup float sh[4096];
+	for (uint row = tgid.x; row < td.m_len; row += ntg.x) {
+		const uint m = td.m_start + row;
+		device const float *xrow = sorted_x + ulong(m) * ulong(p.K);
+		device float       *orow = X_rot + ulong(p.out_elem_offset) + ulong(m) * ulong(p.K);
+		if (rot_in <= 1u) {
+			for (uint i = tid; i < p.K; i += 256u)
+				orow[i] = xrow[i];
+			continue;
+		}
+		for (uint b0 = 0u; b0 < p.K; b0 += rot_in) {
+			for (uint i = tid; i < rot_in; i += 256u) {
+				const uint k = b0 + i;
+				sh[i] = xrow[k] * fitq_sign_bit(si, k);
+			}
+			fitq_tg_fwht(sh, rot_in, tid, 256u);
+			for (uint i = tid; i < rot_in; i += 256u)
+				orow[b0 + i] = sh[i];
+			threadgroup_barrier(mem_flags::mem_threadgroup);
+		}
+	}
+}
+
+kernel void moe_grouped_gate_up_fitq_mma(device const float            *X_rot    [[buffer(0)]],
+					 device const uchar            *gate_w   [[buffer(1)]],
+					 device const half             *gate_s   [[buffer(2)]],
+					 device const uchar            *up_w     [[buffer(3)]],
+					 device const half             *up_s     [[buffer(4)]],
+					 device const MetalMoeTileDesc *tile_map [[buffer(5)]],
+					 device float                  *raw_gate [[buffer(6)]],
+					 device float                  *raw_up   [[buffer(7)]],
+					 constant MetalFitqMoeParams   &p        [[buffer(8)]],
+					 uint2 tgid                              [[threadgroup_position_in_grid]],
+					 uint  tid                               [[thread_index_in_threadgroup]],
+					 uint  sg                                [[simdgroup_index_in_threadgroup]])
+{
+	threadgroup float sh_C[MMA_SMEM_GATE_UP_FLOATS];
+	const uint n0 = tgid.x * MMA_BN;
+	if (n0 >= p.R)
+		return;
+	const MetalMoeTileDesc td = tile_map[tgid.y];
+	if (td.m_len == 0u)
+		return;
+
+	device const uchar *gw = nullptr, *uw = nullptr;
+	uint gk = 0u, gc = 0u, gro = 1u, grb = 0u, gww = 0u;
+	uint uk = 0u, uc = 0u, uro = 1u, urb = 0u, uww = 0u;
+	float gunit = 1.0f, uunit = 1.0f;
+	fitq_resolve_expert(gate_w, p.g_w_stride, td.local_exp, p.g_flags,
+			    p.g_w_row_bytes, p.g_w_words, p.g_unit_f32, p.K,
+			    gw, gk, gc, gro, grb, gww, gunit);
+	device const half *gs = (device const half *)((device const uchar *)gate_s +
+						      ulong(td.local_exp) * p.g_s_stride);
+	device const half *us = gs;
+	if (p.fused_gate_up != 0u) {
+		uw = gw; uk = gk; uc = gc; uro = gro; urb = grb; uww = gww; uunit = gunit;
+	} else {
+		fitq_resolve_expert(up_w, p.u_w_stride, td.local_exp, p.u_flags,
+				    p.u_w_row_bytes, p.u_w_words, p.u_unit_f32, p.K,
+				    uw, uk, uc, uro, urb, uww, uunit);
+		us = (device const half *)((device const uchar *)up_s +
+					   ulong(td.local_exp) * p.u_s_stride);
+	}
+
+	threadgroup half *sh_A  = (threadgroup half *)sh_C;
+	threadgroup half *sh_Bg = sh_A + MMA_BM * MMA_LD;
+	threadgroup half *sh_Bu = sh_Bg + MMA_BN * MMA_LD;
+	const uint sg_m    = sg >> 1;
+	const uint sg_n    = sg & 1u;
+	const uint n_valid = min(MMA_BN, p.R - n0);
+	const uint ur0     = (p.fused_gate_up != 0u) ? (p.R + n0) : n0;
+	device const float *Xg = X_rot + ulong(td.m_start) * ulong(p.K);
+	device const float *Xu = X_rot + ulong(p.up_x_elem_offset) + ulong(td.m_start) * ulong(p.K);
+
+	simdgroup_float8x8 acc_g[2][4];
+	simdgroup_float8x8 acc_u[2][4];
+	metal_mma_zero_acc(acc_g);
+	metal_mma_zero_acc(acc_u);
+
+	if (p.up_x_elem_offset == 0u) {
+		for (uint k0 = 0u; k0 < p.K; k0 += MMA_BK) {
+			metal_mma_load_a_tile<half>(sh_A, Xg, 0u, k0, td.m_len, p.K, tid);
+			fitq_load_b_tile<half, MMA_LD>(sh_Bg, gw, gs, n0, n_valid, k0, p.K,
+						       grb, gk, gc, gunit, gww, tid);
+			fitq_load_b_tile<half, MMA_LD>(sh_Bu, uw, us, ur0, n_valid, k0, p.K,
+						       urb, uk, uc, uunit, uww, tid);
+			threadgroup_barrier(mem_flags::mem_threadgroup);
+			metal_mma_kstep2<half>(sh_A, sh_Bg, sh_Bu, acc_g, acc_u, sg_m, sg_n);
+			threadgroup_barrier(mem_flags::mem_threadgroup);
+		}
+	} else {
+		for (uint k0 = 0u; k0 < p.K; k0 += MMA_BK) {
+			metal_mma_load_a_tile<half>(sh_A, Xg, 0u, k0, td.m_len, p.K, tid);
+			fitq_load_b_tile<half, MMA_LD>(sh_Bg, gw, gs, n0, n_valid, k0, p.K,
+						       grb, gk, gc, gunit, gww, tid);
+			threadgroup_barrier(mem_flags::mem_threadgroup);
+			metal_mma_kstep<half>(sh_A, sh_Bg, acc_g, sg_m, sg_n);
+			threadgroup_barrier(mem_flags::mem_threadgroup);
+			metal_mma_load_a_tile<half>(sh_A, Xu, 0u, k0, td.m_len, p.K, tid);
+			fitq_load_b_tile<half, MMA_LD>(sh_Bu, uw, us, ur0, n_valid, k0, p.K,
+						       urb, uk, uc, uunit, uww, tid);
+			threadgroup_barrier(mem_flags::mem_threadgroup);
+			metal_mma_kstep<half>(sh_A, sh_Bu, acc_u, sg_m, sg_n);
+			threadgroup_barrier(mem_flags::mem_threadgroup);
+		}
+	}
+
+	device float *dst_g = raw_gate + ulong(td.m_start) * ulong(p.R);
+	device float *dst_u = raw_up + ulong(td.m_start) * ulong(p.R);
+	metal_mma_epilogue_store(sh_C, dst_g, dst_g, 0u, acc_g, 0u, n0, td.m_len, p.R, sg_m, sg_n, tid);
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	metal_mma_epilogue_store(sh_C, dst_u, dst_u, 0u, acc_u, 0u, n0, td.m_len, p.R, sg_m, sg_n, tid);
+}
+
+kernel void moe_grouped_gate_up_swiglu_epilogue_fitq(device float                  *sorted_act [[buffer(0)]],
+						     device const float            *raw_up     [[buffer(1)]],
+						     device const uchar            *gate_w     [[buffer(2)]],
+						     device const uint             *gate_so    [[buffer(3)]],
+						     device const uchar            *up_w       [[buffer(4)]],
+						     device const uint             *up_so      [[buffer(5)]],
+						     device const MetalMoeTileDesc *tile_map   [[buffer(6)]],
+						     constant MetalFitqMoeParams   &p          [[buffer(7)]],
+						     uint2 tgid                                [[threadgroup_position_in_grid]],
+						     uint  tid                                 [[thread_index_in_threadgroup]])
+{
+	if ((tgid.x & 1u) != 0u)
+		return;
+	const uint b0 = tgid.x * 64u;
+	if (b0 >= p.R)
+		return;
+	const MetalMoeTileDesc td = tile_map[tgid.y];
+	if (td.m_len == 0u)
+		return;
+
+	device const uchar *gw = nullptr;
+	uint gk = 0u, gc = 0u, gro = 1u, grb = 0u, gww = 0u;
+	float gunit = 1.0f;
+	fitq_resolve_expert(gate_w, p.g_w_stride, td.local_exp, p.g_flags,
+			    p.g_w_row_bytes, p.g_w_words, p.g_unit_f32, p.K,
+			    gw, gk, gc, gro, grb, gww, gunit);
+	device const uint *gso = (device const uint *)((device const uchar *)gate_so +
+						       ulong(td.local_exp) * p.g_so_stride);
+	uint uro = gro;
+	device const uint *uso = gso;
+	if (p.fused_gate_up == 0u) {
+		device const uchar *uw = nullptr;
+		uint uk = 0u, uc = 0u, urb = 0u, uww = 0u;
+		float uunit = 1.0f;
+		fitq_resolve_expert(up_w, p.u_w_stride, td.local_exp, p.u_flags,
+				    p.u_w_row_bytes, p.u_w_words, p.u_unit_f32, p.K,
+				    uw, uk, uc, uro, urb, uww, uunit);
+		uso = (device const uint *)((device const uchar *)up_so +
+					    ulong(td.local_exp) * p.u_so_stride);
+	}
+
+	const uint u_sign_base  = (p.fused_gate_up != 0u) ? (p.R + b0) : b0;
+	const uint u_total_rows = (p.fused_gate_up != 0u) ? (2u * p.R) : p.R;
+	const uint r            = b0 + tid;
+
+	threadgroup float sh_g[128];
+	threadgroup float sh_u[128];
+	for (uint row = 0u; row < td.m_len; row++) {
+		const ulong row_off = ulong(td.m_start + row) * ulong(p.R);
+		sh_g[tid] = (r < p.R) ? sorted_act[row_off + ulong(r)] : 0.0f;
+		sh_u[tid] = (r < p.R) ? raw_up[row_off + ulong(r)] : 0.0f;
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		fitq_tg_rot_out_128(sh_g, gso, b0, p.R, gro, tid);
+		fitq_tg_rot_out_128(sh_u, uso, u_sign_base, u_total_rows, uro, tid);
+		if (r < p.R)
+			sorted_act[row_off + ulong(r)] = silu_f32(sh_g[tid]) * sh_u[tid];
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+}
+
+kernel void moe_grouped_down_fitq_mma(device const float            *act_rot    [[buffer(0)]],
+				      device const uchar            *down_w     [[buffer(1)]],
+				      device const half             *down_s     [[buffer(2)]],
+				      device const MetalMoeTileDesc *tile_map   [[buffer(3)]],
+				      device float                  *sorted_out [[buffer(4)]],
+				      constant MetalFitqMoeParams   &p          [[buffer(5)]],
+				      uint2 tgid                                [[threadgroup_position_in_grid]],
+				      uint  tid                                 [[thread_index_in_threadgroup]],
+				      uint  sg                                  [[simdgroup_index_in_threadgroup]])
+{
+	threadgroup float sh_C[MMA_SMEM_FLOATS];
+	const uint n0 = tgid.x * MMA_BN;
+	if (n0 >= p.R)
+		return;
+	const MetalMoeTileDesc td = tile_map[tgid.y];
+	if (td.m_len == 0u)
+		return;
+
+	device const uchar *dw = nullptr;
+	uint dk = 0u, dc = 0u, dro = 1u, drb = 0u, dww = 0u;
+	float dunit = 1.0f;
+	fitq_resolve_expert(down_w, p.g_w_stride, td.local_exp, p.g_flags,
+			    p.g_w_row_bytes, p.g_w_words, p.g_unit_f32, p.K,
+			    dw, dk, dc, dro, drb, dww, dunit);
+	device const half *ds = (device const half *)((device const uchar *)down_s +
+						      ulong(td.local_exp) * p.g_s_stride);
+
+	threadgroup half *sh_A = (threadgroup half *)sh_C;
+	threadgroup half *sh_B = sh_A + MMA_BM * MMA_LD;
+	const uint sg_m    = sg >> 1;
+	const uint sg_n    = sg & 1u;
+	const uint n_valid = min(MMA_BN, p.R - n0);
+	device const float *Xa = act_rot + ulong(td.m_start) * ulong(p.K);
+
+	simdgroup_float8x8 acc[2][4];
+	metal_mma_zero_acc(acc);
+	for (uint k0 = 0u; k0 < p.K; k0 += MMA_BK) {
+		metal_mma_load_a_tile<half>(sh_A, Xa, 0u, k0, td.m_len, p.K, tid);
+		fitq_load_b_tile<half, MMA_LD>(sh_B, dw, ds, n0, n_valid, k0, p.K,
+					       drb, dk, dc, dunit, dww, tid);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		metal_mma_kstep<half>(sh_A, sh_B, acc, sg_m, sg_n);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+	device float *dst = sorted_out + ulong(td.m_start) * ulong(p.R);
+	metal_mma_epilogue_store(sh_C, dst, dst, 0u, acc, 0u, n0, td.m_len, p.R, sg_m, sg_n, tid);
+}
+
+kernel void fitq_rotate_out_grouped(device float                  *sorted_out [[buffer(0)]],
+				    device const uchar            *down_w     [[buffer(1)]],
+				    device const uint             *down_so    [[buffer(2)]],
+				    device const MetalMoeTileDesc *tile_map   [[buffer(3)]],
+				    constant MetalFitqMoeParams   &p          [[buffer(4)]],
+				    uint2 tgid                                [[threadgroup_position_in_grid]],
+				    uint  tid                                 [[thread_index_in_threadgroup]])
+{
+	if ((tgid.x & 1u) != 0u)
+		return;
+	const uint b0 = tgid.x * 64u;
+	if (b0 >= p.R)
+		return;
+	const MetalMoeTileDesc td = tile_map[tgid.y];
+	if (td.m_len == 0u)
+		return;
+
+	device const uchar *dw = nullptr;
+	uint dk = 0u, dc = 0u, dro = 1u, drb = 0u, dww = 0u;
+	float dunit = 1.0f;
+	fitq_resolve_expert(down_w, p.g_w_stride, td.local_exp, p.g_flags,
+			    p.g_w_row_bytes, p.g_w_words, p.g_unit_f32, p.K,
+			    dw, dk, dc, dro, drb, dww, dunit);
+	if (dro <= 1u)
+		return;
+	device const uint *dso = (device const uint *)((device const uchar *)down_so +
+						       ulong(td.local_exp) * p.g_so_stride);
+
+	const uint r = b0 + tid;
+	threadgroup float sh[128];
+	for (uint row = 0u; row < td.m_len; row++) {
+		const ulong row_off = ulong(td.m_start + row) * ulong(p.R);
+		sh[tid] = (r < p.R) ? sorted_out[row_off + ulong(r)] : 0.0f;
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		fitq_tg_rot_out_128(sh, dso, b0, p.R, dro, tid);
+		if (r < p.R)
+			sorted_out[row_off + ulong(r)] = sh[tid];
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
 }
 
 #endif /* !CINDER_METAL4_COMPANION */

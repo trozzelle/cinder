@@ -2850,6 +2850,7 @@ private:
 			{"qsa_pool_keys",                     &HipBackend::fn_qsa_pool_},
 			{"qsa_select_blocks",                 &HipBackend::fn_qsa_select_},
 			{"gqa_attention_sparse",              &HipBackend::fn_gqa_attn_sparse_},
+			{"gqa_attention_sparse_splitk",       &HipBackend::fn_gqa_attn_sparse_splitk_},
 			{"ple_gate_value",                    &HipBackend::fn_ple_gate_value_},
 			{"ple_dilated_conv1d_silu",           &HipBackend::fn_ple_conv1d_},
 			{"ple_add_residual",                  &HipBackend::fn_ple_add_res_},
@@ -5572,6 +5573,59 @@ private:
 			      n_items, nh, hd, n_splits, has_gate);
 	}
 
+	int launch_qsa_sparse_attn(void *q_in,
+				   void *k_pool,
+				   void *v_pool,
+				   void *gate_in,
+				   void *out_buf,
+				   uint32_t n_tokens,
+				   uint32_t slot_id,
+				   uint32_t pos,
+				   uint32_t qsa_kpool,
+				   uint32_t n_sel_blk,
+				   bool has_output_gate) const
+	{
+		const uint32_t nh         = cfg_.n_heads;
+		const uint32_t nkvh       = cfg_.n_kv_heads;
+		const uint32_t hd         = cfg_.head_dim;
+		const float    attn_scale = 1.0f / std::sqrtf(static_cast<float>(hd));
+		const unsigned int sh     = align16_u32(4u * static_cast<size_t>(hd) * sizeof(float));
+		const uint32_t has_gate   = has_output_gate ? 1u : 0u;
+		const uint32_t max_blks   = state_coord_.kv_pool().max_blocks_per_slot();
+		const uint32_t kv_tk      = static_cast<uint32_t>(state_coord_.kv_type_k());
+		const uint32_t kv_tv      = static_cast<uint32_t>(state_coord_.kv_type_v());
+		const uint32_t k_rb       = static_cast<uint32_t>(state_coord_.k_row_bytes());
+		const uint32_t v_rb       = static_cast<uint32_t>(state_coord_.v_row_bytes());
+		void *gate_p              = has_output_gate ? gate_in : dummy_buf_;
+
+		const uint32_t eff_attend = std::min<uint32_t>(pos + n_tokens, cfg_.indexer_top_k + qsa_kpool);
+		const uint32_t n_splits   = fn_gqa_attn_sparse_splitk_
+					    ? attention_split_count(n_tokens, eff_attend)
+					    : 1u;
+
+		if (n_splits <= 1u) {
+			return launch(fn_gqa_attn_sparse_, nh, n_tokens, 128u, sh,
+				      q_in, k_pool, v_pool, block_table_buf_, gate_p,
+				      qsa_sel_blocks_buf_, qsa_sel_counts_buf_, out_buf,
+				      n_tokens, nh, nkvh, hd, slot_id, pos,
+				      max_blks, kv_tk, kv_tv, k_rb, v_rb,
+				      has_gate, qsa_kpool, n_sel_blk, attn_scale);
+		}
+
+		int rc = launch3d(fn_gqa_attn_sparse_splitk_, nh, n_tokens, n_splits, 128u, sh,
+				  q_in, k_pool, v_pool, block_table_buf_,
+				  qsa_sel_blocks_buf_, qsa_sel_counts_buf_,
+				  splitk_o_buf_, splitk_ml_buf_,
+				  n_tokens, nh, nkvh, hd, slot_id, pos,
+				  max_blks, kv_tk, kv_tv, k_rb, v_rb,
+				  qsa_kpool, n_sel_blk, n_splits, attn_scale);
+		if (rc != 0)
+			return rc;
+		return launch(fn_gqa_splitk_reduce_, nh, n_tokens, 128u, 0u,
+			      splitk_o_buf_, splitk_ml_buf_, gate_p, out_buf,
+			      n_tokens, nh, hd, n_splits, has_gate);
+	}
+
 	int run_full_attention(const HipLayerWeights &lw,
 			       HipLayerState &st,
 			       uint32_t pos,
@@ -5693,20 +5747,11 @@ private:
 				if (rc != 0)
 					return rc;
 
-				const unsigned int shared_bytes = align16_u32(
-					4u * static_cast<size_t>(hd) * sizeof(float));
-				rc = launch(fn_gqa_attn_sparse_, nh, n_tokens, 128u, shared_bytes,
-					    q_active, st.k_pool, st.v_pool, block_table_buf_,
-					    lw.has_output_gate ? gate_buf_ : dummy_buf_,
-					    qsa_sel_blocks_buf_, qsa_sel_counts_buf_,
-					    attn_out_buf_, n_tokens, nh, nkvh, hd, slot_id, pos,
-					    state_coord_.kv_pool().max_blocks_per_slot(),
-					    static_cast<uint32_t>(state_coord_.kv_type_k()),
-					    static_cast<uint32_t>(state_coord_.kv_type_v()),
-					    static_cast<uint32_t>(state_coord_.k_row_bytes()),
-					    static_cast<uint32_t>(state_coord_.v_row_bytes()),
-					    lw.has_output_gate ? 1u : 0u, lw.qsa_kpool, n_sel_blk,
-					    1.0f / std::sqrtf(static_cast<float>(hd)));
+				rc = launch_qsa_sparse_attn(q_active, st.k_pool, st.v_pool,
+							    gate_buf_, attn_out_buf_,
+							    n_tokens, slot_id, pos,
+							    lw.qsa_kpool, n_sel_blk,
+							    lw.has_output_gate);
 				if (rc != 0)
 					return rc;
 			}
@@ -5768,10 +5813,6 @@ private:
 					   n_items, 0u, 0u, /*is_batched=*/true);
 		if (rc != 0)
 			return rc;
-
-		const float attn_scale = 1.0f / std::sqrtf(static_cast<float>(hd));
-		const unsigned int shared_bytes = align16_u32(4u * static_cast<size_t>(hd) * sizeof(float));
-		const uint32_t has_gate = lw.has_output_gate ? 1u : 0u;
 
 		bool any_sparse = false;
 		if (lw.has_qsa) {
@@ -5850,16 +5891,11 @@ private:
 						if (rc != 0)
 							return rc;
 
-						rc = launch(fn_gqa_attn_sparse_, nh, 1u, 128u, shared_bytes,
-							    qp_i, st.k_pool, st.v_pool, block_table_buf_, gp_i,
-							    qsa_sel_blocks_buf_, qsa_sel_counts_buf_, op_i,
-							    1u, nh, nkvh, hd, sid, pos_i,
-							    state_coord_.kv_pool().max_blocks_per_slot(),
-							    static_cast<uint32_t>(state_coord_.kv_type_k()),
-							    static_cast<uint32_t>(state_coord_.kv_type_v()),
-							    static_cast<uint32_t>(state_coord_.k_row_bytes()),
-							    static_cast<uint32_t>(state_coord_.v_row_bytes()),
-							    has_gate, lw.qsa_kpool, n_sel_blk, attn_scale);
+						rc = launch_qsa_sparse_attn(qp_i, st.k_pool, st.v_pool,
+									    gp_i, op_i,
+									    1u, sid, pos_i,
+									    lw.qsa_kpool, n_sel_blk,
+									    lw.has_output_gate);
 						if (rc != 0)
 							return rc;
 					} else {
@@ -6876,8 +6912,11 @@ private:
 		/* Token-grouped matrix-core path for prefill-sized batches; per-token kernels otherwise. The
 		 * per-layer veto runs before any sort / gather launch, so a layer the grouped kernels cannot
 		 * serve (e.g. mixed gate / up types) goes straight to the per-token kernels below. */
-		if (use_grouped_moe(lw, n_tokens))
-			return run_moe_grouped_experts(lw, n_tokens, out_buf, gate_w, up_w);
+		if (use_grouped_moe(lw, n_tokens)) {
+			const int grc = run_moe_grouped_experts(lw, n_tokens, out_buf, gate_w, up_w);
+			if (grc != -ENOTSUP)
+				return grc;
+		}
 
 		/* 1. Fused gate + up + SwiGLU for active local experts */
 		int rc = quant_registry_.launch_moe_gate_up(
@@ -7116,13 +7155,14 @@ private:
 				    const HipExpertWeight &gate_w,
 				    const HipExpertWeight &up_w) const
 	{
-		const HipQuantLaunchCtx lc = quant_launch_ctx();
+		HipQuantLaunchCtx lc = quant_launch_ctx();
 		uint32_t top_k     = cfg_.n_experts_used;
 		uint32_t d_model   = cfg_.d_model;
 		uint32_t n_local   = lw.exp_end - lw.exp_start;
 		uint32_t exp_start = lw.exp_start;
 		uint32_t exp_end   = lw.exp_end;
 		const uint32_t n_slots   = n_tokens * top_k;
+		lc.moe_max_sorted_rows   = n_slots;
 		const uint32_t max_tiles = moe_max_group_tiles(n_tokens, top_k, n_local, kMoeGroupTileM);
 
 		/* 1. Counting sort of (token, slot) pairs by local expert: one workgroup, LDS atomics only */
@@ -7967,7 +8007,8 @@ private:
 	hipFunction_t fn_qsa_write_raw_     = nullptr;
 	hipFunction_t fn_qsa_pool_          = nullptr;
 	hipFunction_t fn_qsa_select_        = nullptr;
-	hipFunction_t fn_gqa_attn_sparse_   = nullptr;
+	hipFunction_t fn_gqa_attn_sparse_        = nullptr;
+	hipFunction_t fn_gqa_attn_sparse_splitk_ = nullptr;
 	hipFunction_t fn_ple_gate_value_    = nullptr;
 	hipFunction_t fn_ple_conv1d_        = nullptr;
 	hipFunction_t fn_ple_add_res_       = nullptr;

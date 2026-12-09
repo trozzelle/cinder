@@ -1780,7 +1780,8 @@ kernel void qsa_select_blocks(device const float      *q_idx      [[buffer(0)]],
 			      uint tid                            [[thread_index_in_threadgroup]],
 			      uint tg_size                        [[threads_per_threadgroup]],
 			      uint sg                             [[simdgroup_index_in_threadgroup]],
-			      uint lane                           [[thread_index_in_simdgroup]])
+			      uint lane                           [[thread_index_in_simdgroup]],
+			      uint n_sg                           [[simdgroups_per_threadgroup]])
 {
 	if (t >= p.n_tokens)
 		return;
@@ -1794,6 +1795,20 @@ kernel void qsa_select_blocks(device const float      *q_idx      [[buffer(0)]],
 
 	const uint n_full_blocks = seq_len / p.kpool;
 	const uint k_sel = min(p.n_select_blocks, n_full_blocks);
+	device uint *dst = sel_blocks + ulong(t) * ulong(p.n_select_blocks);
+	if (k_sel == 0u) {
+		if (tid == 0u)
+			sel_counts[t] = 0u;
+		return;
+	}
+	if (k_sel == n_full_blocks) {
+		for (uint b = tid; b < n_full_blocks; b += tg_size)
+			dst[b] = b;
+		if (tid == 0u)
+			sel_counts[t] = k_sel;
+		return;
+	}
+
 	device float *sc_row = scores_buf + ulong(t) * ulong(p.max_blocks);
 	device const float *qt = q_idx + ulong(t) * ulong(p.idx_n_heads) * ulong(p.idx_dim);
 
@@ -1809,44 +1824,228 @@ kernel void qsa_select_blocks(device const float      *q_idx      [[buffer(0)]],
 			if (d_acc > 0.0f)
 				s_sum += d_acc;
 		}
-		sc_row[b] = s_sum * p.scale;
+		const float sc = s_sum * p.scale;
+		sc_row[b] = isnan(sc) ? -INFINITY : ((sc == 0.0f) ? 0.0f : sc);
 	}
-	threadgroup_barrier(mem_flags::mem_device);
+	threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
-	/* 2. Select top k_sel blocks (deterministic tie-break by smaller block id) */
-	if (sg == 0u) {
-		device uint *dst = sel_blocks + ulong(t) * ulong(p.n_select_blocks);
-		for (uint k = 0u; k < k_sel; k++) {
-			float best_v = -INFINITY;
-			uint  best_b = 0xFFFFFFFFu;
-			for (uint b = lane; b < n_full_blocks; b += 32u) {
-				const float v = sc_row[b];
-				if (v > best_v || (v == best_v && b < best_b)) {
-					best_v = v;
-					best_b = b;
-				}
-			}
-			for (ushort delta = 16u; delta > 0u; delta >>= 1) {
-				const float ov = simd_shuffle_down(best_v, delta);
-				const uint  ob = simd_shuffle_down(best_b, delta);
-				if (ov > best_v || (ov == best_v && ob < best_b)) {
-					best_v = ov;
-					best_b = ob;
-				}
-			}
-			if (lane == 0u) {
-				if (best_b < n_full_blocks) {
-					sc_row[best_b] = -INFINITY;
-					dst[k] = best_b;
-				} else {
-					dst[k] = 0u;
-				}
-			}
-			simdgroup_barrier(mem_flags::mem_device);
+	/* 2. 4-pass 256-bin radix select of the k_sel-th largest score (deterministic tie-break by smaller block id) */
+	threadgroup atomic_uint hist[DSA_SELECT_BINS];
+	threadgroup uint pick[2];
+	threadgroup uint tot[32];
+	uint prefix = 0u;
+	uint mask   = 0u;
+	uint k_rem  = k_sel;
+	for (uint pass = 0u; pass < 4u; pass++) {
+		const uint shift = 24u - 8u * pass;
+		for (uint i = tid; i < DSA_SELECT_BINS; i += tg_size)
+			atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		for (uint b = tid; b < n_full_blocks; b += tg_size) {
+			const uint key = dsa_float_key(sc_row[b]);
+			if ((key & mask) == prefix)
+				atomic_fetch_add_explicit(&hist[(key >> shift) & 0xFFu], 1u, memory_order_relaxed);
 		}
-		if (lane == 0u)
-			sel_counts[t] = k_sel;
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		if (tid == 0u) {
+			uint cum = 0u;
+			uint dig = 0u;
+			for (int dg = int(DSA_SELECT_BINS) - 1; dg >= 0; dg--) {
+				const uint c = atomic_load_explicit(&hist[dg], memory_order_relaxed);
+				if (cum + c >= k_rem) {
+					dig = uint(dg);
+					break;
+				}
+				cum += c;
+			}
+			pick[0] = dig;
+			pick[1] = k_rem - cum;
+		}
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		prefix |= pick[0] << shift;
+		mask   |= 0xFFu << shift;
+		k_rem   = pick[1];
 	}
+
+	/* 3. Ascending-order compaction: all blocks strictly above threshold + first k_rem equal blocks */
+	uint eq_before  = 0u;
+	uint sel_before = 0u;
+	for (uint base = 0u; base < n_full_blocks; base += tg_size) {
+		const uint b     = base + tid;
+		const bool valid = b < n_full_blocks;
+		const uint key   = valid ? dsa_float_key(sc_row[b]) : 0u;
+		const bool is_gt = valid && key > prefix;
+		const bool is_eq = valid && key == prefix;
+		uint eq_total = 0u;
+		const uint eq_ex = glm5_tg_excl_scan(is_eq ? 1u : 0u, tot, sg, lane, n_sg, eq_total);
+		const bool take  = is_gt || (is_eq && (eq_before + eq_ex) < k_rem);
+		uint sel_total = 0u;
+		const uint sel_ex = glm5_tg_excl_scan(take ? 1u : 0u, tot, sg, lane, n_sg, sel_total);
+		if (take)
+			dst[sel_before + sel_ex] = b;
+		eq_before  += eq_total;
+		sel_before += sel_total;
+	}
+	if (tid == 0u)
+		sel_counts[t] = k_sel;
+}
+
+/*
+ * Shared sparse-GQA online-softmax accumulator over attended positions [u0, u1).
+ * Keeps Q and O in registers for head_dim <= 256 (zero TG-mem traffic per token)
+ * and avoids integer division when kpool is a power of two.
+ */
+inline void gqa_sparse_range_accum(device const float *qh,
+				   device const uchar *k_pool,
+				   device const uchar *v_pool,
+				   device const uint  *my_blocks,
+				   device const uint  *bt,
+				   threadgroup float  *tg_o,
+				   threadgroup float  *tg_m,
+				   threadgroup float  *tg_l,
+				   bool                is_dense,
+				   uint                kpool,
+				   uint                sel_toks,
+				   uint                tail_start,
+				   uint                u0,
+				   uint                u1,
+				   uint                kvh,
+				   uint                n_kv_heads,
+				   uint                hd,
+				   uint                kv_type_k,
+				   uint                kv_type_v,
+				   uint                k_row_bytes,
+				   uint                v_row_bytes,
+				   float               scale,
+				   uint                sg,
+				   uint                lane,
+				   uint                n_sg)
+{
+	const bool kpool_pow2  = (kpool > 0u) && ((kpool & (kpool - 1u)) == 0u);
+	const uint kpool_shift = kpool_pow2 ? ctz(kpool) : 0u;
+	const uint kpool_mask  = kpool - 1u;
+
+	threadgroup float *my_o = tg_o + sg * hd;
+	float m_sg = 0.0f;
+	float l_sg = 0.0f;
+
+	if (hd <= 256u) {
+		const uint n_vec = (hd + 31u) >> 5;
+		const bool aligned32 = ((hd & 31u) == 0u);
+		float q_reg[8];
+		float o_reg[8];
+		for (uint j = 0u; j < n_vec; j++) {
+			const uint idx = lane + (j << 5);
+			q_reg[j] = (aligned32 || idx < hd) ? qh[idx] : 0.0f;
+			o_reg[j] = 0.0f;
+		}
+
+		const bool f16_k = (kv_type_k == KV_TYPE_F16);
+		const bool f16_v = (kv_type_v == KV_TYPE_F16);
+
+		for (uint u = u0 + sg; u < u1; u += n_sg) {
+			uint s = u;
+			if (!is_dense) {
+				if (u < sel_toks) {
+					const uint b = kpool_pow2 ? (u >> kpool_shift) : (u / kpool);
+					const uint r = kpool_pow2 ? (u & kpool_mask) : (u % kpool);
+					s = (kpool_pow2 ? (my_blocks[b] << kpool_shift) : (my_blocks[b] * kpool)) + r;
+				} else {
+					s = tail_start + (u - sel_toks);
+				}
+			}
+			const uint phys       = bt[s >> 4];
+			const uint off_in_blk = s & 15u;
+			device const uchar *ks = k_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, k_row_bytes);
+			device const uchar *vs = v_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, v_row_bytes);
+
+			float d_acc = 0.0f;
+			if (f16_k) {
+				device const half *kh = (device const half *)ks;
+				for (uint j = 0u; j < n_vec; j++) {
+					const uint idx = lane + (j << 5);
+					if (aligned32 || idx < hd)
+						d_acc = fma(q_reg[j], float(kh[idx]), d_acc);
+				}
+			} else {
+				for (uint j = 0u; j < n_vec; j++) {
+					const uint idx = lane + (j << 5);
+					if (aligned32 || idx < hd)
+						d_acc = fma(q_reg[j], kv_load_elem(kv_type_k, ks, idx), d_acc);
+				}
+			}
+			const float sc = simd_sum(d_acc) * scale;
+
+			const float m_new = (l_sg > 0.0f) ? max(m_sg, sc) : sc;
+			const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+			const float w     = exp(sc - m_new);
+
+			l_sg = l_sg * alpha + w;
+			m_sg = m_new;
+
+			if (f16_v) {
+				device const half *vh = (device const half *)vs;
+				for (uint j = 0u; j < n_vec; j++) {
+					const uint idx = lane + (j << 5);
+					if (aligned32 || idx < hd)
+						o_reg[j] = fma(w, float(vh[idx]), o_reg[j] * alpha);
+				}
+			} else {
+				for (uint j = 0u; j < n_vec; j++) {
+					const uint idx = lane + (j << 5);
+					if (aligned32 || idx < hd)
+						o_reg[j] = fma(w, kv_load_elem(kv_type_v, vs, idx), o_reg[j] * alpha);
+				}
+			}
+		}
+
+		for (uint j = 0u; j < n_vec; j++) {
+			const uint idx = lane + (j << 5);
+			if (aligned32 || idx < hd)
+				my_o[idx] = o_reg[j];
+		}
+	} else {
+		for (uint i = lane; i < hd; i += 32u)
+			my_o[i] = 0.0f;
+
+		for (uint u = u0 + sg; u < u1; u += n_sg) {
+			uint s = u;
+			if (!is_dense) {
+				if (u < sel_toks) {
+					const uint b = kpool_pow2 ? (u >> kpool_shift) : (u / kpool);
+					const uint r = kpool_pow2 ? (u & kpool_mask) : (u % kpool);
+					s = (kpool_pow2 ? (my_blocks[b] << kpool_shift) : (my_blocks[b] * kpool)) + r;
+				} else {
+					s = tail_start + (u - sel_toks);
+				}
+			}
+			const uint phys       = bt[s >> 4];
+			const uint off_in_blk = s & 15u;
+			device const uchar *ks = k_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, k_row_bytes);
+			device const uchar *vs = v_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, v_row_bytes);
+
+			float d_acc = 0.0f;
+			for (uint i = lane; i < hd; i += 32u)
+				d_acc = fma(qh[i], kv_load_elem(kv_type_k, ks, i), d_acc);
+			const float sc = simd_sum(d_acc) * scale;
+
+			const float m_new = (l_sg > 0.0f) ? max(m_sg, sc) : sc;
+			const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+			const float w     = exp(sc - m_new);
+
+			l_sg = l_sg * alpha + w;
+			m_sg = m_new;
+
+			for (uint i = lane; i < hd; i += 32u)
+				my_o[i] = fma(w, kv_load_elem(kv_type_v, vs, i), my_o[i] * alpha);
+		}
+	}
+
+	if (lane == 0u) {
+		tg_m[sg] = m_sg;
+		tg_l[sg] = l_sg;
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 /*
@@ -1886,10 +2085,6 @@ kernel void gqa_attention_sparse(device const float          *q            [[buf
 	device const float *qh = q + q_base;
 	device const uint  *bt = block_tables + ulong(p.slot_id) * ulong(p.max_blocks_per_slot);
 
-	threadgroup float *my_o = tg_o + sg * hd;
-	for (uint i = lane; i < hd; i += 32u)
-		my_o[i] = 0.0f;
-
 	const uint k_sel         = sel_counts[t];
 	const bool is_dense      = (k_sel == 0xFFFFFFFFu);
 	const uint n_full_blocks = seq_len / p.kpool;
@@ -1899,45 +2094,12 @@ kernel void gqa_attention_sparse(device const float          *q            [[buf
 	const uint total_attend  = is_dense ? seq_len : (sel_toks + tail_len);
 	device const uint *my_blocks = sel_blocks + ulong(t) * ulong(p.max_select_blocks);
 
-	float m_sg = 0.0f;
-	float l_sg = 0.0f;
-
-	for (uint u = sg; u < total_attend; u += n_sg) {
-		uint s = u;
-		if (!is_dense) {
-			if (u < sel_toks)
-				s = my_blocks[u / p.kpool] * p.kpool + (u % p.kpool);
-			else
-				s = tail_start + (u - sel_toks);
-		}
-		const uint phys = bt[s >> 4];
-		const uint off_in_blk = s & 15u;
-		device const uchar *ks = k_pool + kv_pool_row_offset(phys, kvh, off_in_blk, p.n_kv_heads, p.k_row_bytes);
-		device const uchar *vs = v_pool + kv_pool_row_offset(phys, kvh, off_in_blk, p.n_kv_heads, p.v_row_bytes);
-
-		float d_acc = 0.0f;
-		for (uint i = lane; i < hd; i += 32u)
-			d_acc = fma(qh[i], kv_load_elem(p.kv_type_k, ks, i), d_acc);
-		const float sc = simd_sum(d_acc) * p.scale;
-
-		const float m_new = (l_sg > 0.0f) ? max(m_sg, sc) : sc;
-		const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
-		const float w     = exp(sc - m_new);
-
-		l_sg = l_sg * alpha + w;
-		m_sg = m_new;
-
-		for (uint i = lane; i < hd; i += 32u)
-			my_o[i] = fma(w, kv_load_elem(p.kv_type_v, vs, i), my_o[i] * alpha);
-	}
-
 	threadgroup float tg_m[8];
 	threadgroup float tg_l[8];
-	if (lane == 0u) {
-		tg_m[sg] = m_sg;
-		tg_l[sg] = l_sg;
-	}
-	threadgroup_barrier(mem_flags::mem_threadgroup);
+	gqa_sparse_range_accum(qh, k_pool, v_pool, my_blocks, bt, tg_o, tg_m, tg_l,
+			       is_dense, p.kpool, sel_toks, tail_start, 0u, total_attend,
+			       kvh, p.n_kv_heads, hd, p.kv_type_k, p.kv_type_v,
+			       p.k_row_bytes, p.v_row_bytes, p.scale, sg, lane, n_sg);
 
 	bool  have_m   = false;
 	float m_global = 0.0f;
@@ -1969,6 +2131,106 @@ kernel void gqa_attention_sparse(device const float          *q            [[buf
 		if (p.has_output_gate != 0u)
 			val *= sigmoid_f32(gate[q_base + i]);
 		out[q_base + i] = val;
+	}
+}
+
+/*
+ * gqa_attention_sparse_splitk:
+ *   Pass 1 of Split-K sparse GQA decode; pairs with gqa_splitk_reduce.
+ *   Grid: (n_heads, n_tokens, n_splits) TGs, 128 threads (4 simdgroups)
+ *   Dynamic threadgroup(0): 4 * head_dim * sizeof(float)
+ */
+kernel void gqa_attention_sparse_splitk(device const float          *q            [[buffer(0)]],
+					device const uchar          *k_pool       [[buffer(1)]],
+					device const uchar          *v_pool       [[buffer(2)]],
+					device const uint           *sel_blocks   [[buffer(3)]],
+					device const uint           *sel_counts   [[buffer(4)]],
+					device const uint           *block_tables [[buffer(5)]],
+					device float                *o_out        [[buffer(6)]],
+					device float2               *ml_out       [[buffer(7)]],
+					constant QsaSparseAttnParams &p           [[buffer(8)]],
+					threadgroup float           *tg_o         [[threadgroup(0)]],
+					uint3 tgid                                [[threadgroup_position_in_grid]],
+					uint  tid                                 [[thread_index_in_threadgroup]],
+					uint3 tg_size3                            [[threads_per_threadgroup]],
+					uint  sg                                  [[simdgroup_index_in_threadgroup]],
+					uint  lane                                [[thread_index_in_simdgroup]],
+					uint  n_sg                                [[simdgroups_per_threadgroup]])
+{
+	const uint h     = tgid.x;
+	const uint t     = tgid.y;
+	const uint split = tgid.z;
+	if (h >= p.n_heads || t >= p.n_tokens || p.n_splits == 0u || split >= p.n_splits)
+		return;
+
+	const uint seq_len       = p.pos + t + 1u;
+	const uint k_sel         = sel_counts[t];
+	const bool is_dense      = (k_sel == 0xFFFFFFFFu);
+	const uint n_full_blocks = seq_len / p.kpool;
+	const uint tail_start    = n_full_blocks * p.kpool;
+	const uint tail_len      = seq_len - tail_start;
+	const uint sel_toks      = is_dense ? seq_len : (k_sel * p.kpool);
+	const uint total_attend  = is_dense ? seq_len : (sel_toks + tail_len);
+
+	const uint toks_per_split = (total_attend + p.n_splits - 1u) / p.n_splits;
+	const uint u0             = split * toks_per_split;
+	const ulong split_idx     = (ulong(t) * ulong(p.n_heads) + ulong(h)) * ulong(p.n_splits) + ulong(split);
+
+	if (u0 >= total_attend) {
+		if (tid == 0u)
+			ml_out[split_idx] = float2(-INFINITY, 0.0f);
+		return;
+	}
+
+	const uint u1        = min(total_attend, u0 + toks_per_split);
+	const uint tg_size   = tg_size3.x * tg_size3.y * tg_size3.z;
+	const uint hd        = p.head_dim;
+	const uint gqa_ratio = (p.n_kv_heads > 0u) ? (p.n_heads / p.n_kv_heads) : 1u;
+	const uint kvh       = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
+
+	const ulong q_base = (ulong(t) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
+	device const float *qh        = q + q_base;
+	device const uint  *bt        = block_tables + ulong(p.slot_id) * ulong(p.max_blocks_per_slot);
+	device const uint  *my_blocks = sel_blocks + ulong(t) * ulong(p.max_select_blocks);
+
+	threadgroup float tg_m[8];
+	threadgroup float tg_l[8];
+	gqa_sparse_range_accum(qh, k_pool, v_pool, my_blocks, bt, tg_o, tg_m, tg_l,
+			       is_dense, p.kpool, sel_toks, tail_start, u0, u1,
+			       kvh, p.n_kv_heads, hd, p.kv_type_k, p.kv_type_v,
+			       p.k_row_bytes, p.v_row_bytes, p.scale, sg, lane, n_sg);
+
+	bool  have_m   = false;
+	float m_global = -INFINITY;
+	for (uint k = 0u; k < n_sg; k++) {
+		if (tg_l[k] > 0.0f) {
+			m_global = have_m ? max(m_global, tg_m[k]) : tg_m[k];
+			have_m = true;
+		}
+	}
+
+	float l_global = 0.0f;
+	float sg_scale[8];
+	for (uint k = 0u; k < n_sg; k++) {
+		if (tg_l[k] > 0.0f) {
+			const float w = exp(tg_m[k] - m_global);
+			sg_scale[k] = w;
+			l_global += tg_l[k] * w;
+		} else {
+			sg_scale[k] = 0.0f;
+		}
+	}
+
+	if (tid == 0u)
+		ml_out[split_idx] = float2(have_m ? m_global : -INFINITY, l_global);
+
+	const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+	device float *o_dst = o_out + split_idx * ulong(hd);
+	for (uint i = tid; i < hd; i += tg_size) {
+		float acc = 0.0f;
+		for (uint k = 0u; k < n_sg; k++)
+			acc = fma(tg_o[k * hd + i], sg_scale[k], acc);
+		o_dst[i] = acc * inv_l;
 	}
 }
 

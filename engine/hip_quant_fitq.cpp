@@ -6,14 +6,19 @@
  * mixed-expert MoE).
  *
  * Decode shapes (n_tokens < kWmmaMinTokens) and MatmulPath::Scalar route to
- * Wave32 GEMV (`matmul_fitq_gemv` with in-WG rot_out <= 128); Auto and Wmma for
- * n_tokens >= kWmmaMinTokens route to RDNA 4 `v_wmma_f32_16x16x16_f16`
- * (`matmul_fitq_wmma` + `fitq_rotate_out` epilogue when rot_out > 1).
- * MatmulPath::Mpp for matrix-core batches returns -ENOTSUP. Embeddings support
- * Int8Row and PackedRow (-ENOTSUP for Packed and Plain8). Token-grouped MoE
- * handlers are left null so MoE routes through `fitq_rotate_in_moe` +
- * `moe_gate_up_swiglu_fitq` / `moe_down_weighted_reduce_fitq`, supporting
- * arbitrary rot_in/rot_out and mixed-code experts.
+ * Wave32 GEMV (`matmul_fitq_gemv` + `fitq_rotate_out` epilogue when rot_out > 1);
+ * Auto and Wmma for n_tokens >= kWmmaMinTokens route to RDNA 4
+ * `v_wmma_f32_16x16x16_f16` (`matmul_fitq_wmma` + `fitq_rotate_out` epilogue
+ * when rot_out > 1). MatmulPath::Mpp for matrix-core batches returns -ENOTSUP.
+ * Embeddings support Int8Row and PackedRow (-ENOTSUP for Packed and Plain8).
+ * MoE decode routes through split high-occupancy GEMV + L2-resident epilogues
+ * (`fitq_rotate_in_moe` + `moe_gate_up_gemv_fitq`/`moe_gate_up_swiglu_fitq` and
+ * `moe_down_gemv_fitq`/`moe_down_weighted_reduce_fitq`), while MoE prefill
+ * supports token-grouped WMMA (`fitq_rotate_in_grouped` +
+ * `moe_grouped_gate_up_fitq_wmma`/`moe_grouped_gate_up_swiglu_epilogue_fitq`
+ * and `moe_grouped_down_fitq_wmma`/`fitq_rotate_out_grouped`), falling back
+ * with -ENOTSUP to the seam-aware per-token path when fused R % 128 != 0 or
+ * when the bounded scratch cap is exceeded.
  */
 
 #include "hip_quant_fitq.h"
@@ -35,10 +40,11 @@ namespace {
 constexpr uint32_t kFitqWmmaTile        = 64u;
 constexpr uint32_t kFitqThreads         = 128u;
 constexpr uint32_t kFitqRotThreads      = 256u;
-/* Fixed pointer-invariant scratch buffer allocated once in load_functions() (8 MiB = 2M FP32).
+/* Fixed pointer-invariant scratch buffer allocated once in load_functions() (16 MiB = 4M FP32).
  * Keeping a single immutable device allocation guarantees HIP Graph capture and replay never
- * invoke hipMalloc/hipFree or observe stale pointers; large batches chunk across it cleanly. */
-constexpr size_t   kFitqHipScratchBytes = 8u * 1024u * 1024u;
+ * invoke hipMalloc/hipFree or observe stale pointers; large batches chunk across it cleanly,
+ * and 128-token grouped MoE prefill (1024 sorted rows) fits in a single pass. */
+constexpr size_t   kFitqHipScratchBytes = 16u * 1024u * 1024u;
 
 enum class FitqRoute { Gemv, Wmma, Unsupported };
 
@@ -91,11 +97,18 @@ int fitq_hip_load_functions(void *state,
 		{"matmul_fitq_gemv",              &FitqHipState::fn_gemv},
 		{"matmul_fitq_wmma",              &FitqHipState::fn_wmma},
 		{"fitq_rotate_in_moe",            &FitqHipState::fn_rotate_in_moe},
+		{"moe_gate_up_gemv_fitq",         &FitqHipState::fn_moe_gu_gemv},
 		{"moe_gate_up_swiglu_fitq",       &FitqHipState::fn_moe_gu},
-		{"moe_down_weighted_reduce_fitq", &FitqHipState::fn_moe_down},
+		{"moe_down_gemv_fitq",                        &FitqHipState::fn_moe_down_gemv},
+		{"moe_down_weighted_reduce_fitq",             &FitqHipState::fn_moe_down},
+		{"fitq_rotate_in_grouped",                    &FitqHipState::fn_rotate_in_grouped},
+		{"moe_grouped_gate_up_fitq_wmma",             &FitqHipState::fn_moe_grouped_gu_wmma},
+		{"moe_grouped_gate_up_swiglu_epilogue_fitq",  &FitqHipState::fn_moe_grouped_gu_epilogue},
+		{"moe_grouped_down_fitq_wmma",                &FitqHipState::fn_moe_grouped_down_wmma},
+		{"fitq_rotate_out_grouped",                   &FitqHipState::fn_rotate_out_grouped},
 	};
 
-	/* All 9 symbols or none: partial failure never leaves a half-populated table behind. */
+	/* All 16 symbols or none: partial failure never leaves a half-populated table behind. */
 	FitqHipState loaded{};
 	for (const auto &sp : kSpecs) {
 		const int rc = get_fn(loader_ctx, sp.name, loaded.*(sp.slot));
@@ -119,7 +132,8 @@ int fitq_hip_load_functions(void *state,
 				loaded.scratch_bytes = kFitqHipScratchBytes;
 			}
 		} catch (const std::bad_alloc &) {
-			/* Keep scratch absent; unrotated kernels stay usable, rotated launches return -ENOMEM. */
+			/* Keep scratch absent; unrotated dense/embed launches stay usable,
+			 * while rotated dense and MoE launches return -ENOMEM / -ENOTSUP. */
 		}
 	}
 	*static_cast<FitqHipState *>(state) = loaded;
@@ -269,9 +283,9 @@ bool fitq_local_range_ok(const HipExpertWeight &w, uint32_t exp_start, uint32_t 
 
 uint32_t fitq_moe_rotate_grid_x(const FitqGeom &g, uint32_t K)
 {
-	if (g.is_mixed)
-		return std::max<uint32_t>(1u, K / kFitqTileDim);
-	if (g.rot_in <= 1u)
+	/* For mixed experts, use grid_x=1 (kernel loops over K/rot_in blocks per WG)
+	 * to avoid wasting K/16-1 empty WGs when experts use rot_in == K. */
+	if (g.is_mixed || g.rot_in <= 1u)
 		return 1u;
 	return K / g.rot_in;
 }
@@ -367,7 +381,7 @@ int fitq_hip_launch_matmul(const void *state,
 		return -EINVAL;
 	if (g.rot_in > 1u && !st.fn_rotate_in)
 		return -EINVAL;
-	if (use_wmma && g.rot_out > 1u && !st.fn_rotate_out)
+	if (g.rot_out > 1u && !st.fn_rotate_out)
 		return -EINVAL;
 
 	uint32_t chunk_cap = n_tokens;
@@ -422,15 +436,17 @@ int fitq_hip_launch_matmul(const void *state,
 		}
 
 		if (!use_wmma) {
-			const uint32_t blk = (rot_out > 1u) ? rot_out : 4u;
+			const bool         is_packed = (g.kind == FitqKind::Packed);
+			const unsigned int gemv_gx   = is_packed ? (R / 8u) : ((R + 3u) / 4u);
+			const unsigned int gemv_bx   = is_packed ? 32u : kFitqThreads;
 			void *mp[] = {
 				&x_mm, &w_buf, &s_buf, &so_buf, &bias_p, &y_chunk,
 				&chunk, &K, &R, &w_rb, &kind_u32, &code_u32, &rot_out,
 				&w_words, &unit_f32, &has_bias, &so_phase
 			};
 			const int mrc = lc.launch_kernel(lc.ctx, fn_mm,
-							 (R + blk - 1u) / blk, chunk, 1u,
-							 kFitqThreads, 1u, 1u, 0u, mp);
+							 gemv_gx, chunk, 1u,
+							 gemv_bx, 1u, 1u, 0u, mp);
 			if (mrc != 0)
 				return mrc;
 		} else {
@@ -444,17 +460,17 @@ int fitq_hip_launch_matmul(const void *state,
 							 kFitqThreads, 1u, 1u, 0u, mp);
 			if (mrc != 0)
 				return mrc;
+		}
 
-			if (rot_out > 1u) {
-				void *rop[] = {
-					&y_chunk, &so_buf, &bias_p, &chunk, &R, &rot_out, &has_bias, &so_phase
-				};
-				const int orc = lc.launch_kernel(lc.ctx, st.fn_rotate_out,
-								 R / rot_out, chunk, 1u,
-								 kFitqThreads, 1u, 1u, 0u, rop);
-				if (orc != 0)
-					return orc;
-			}
+		if (rot_out > 1u) {
+			void *rop[] = {
+				&y_chunk, &so_buf, &bias_p, &chunk, &R, &rot_out, &has_bias, &so_phase
+			};
+			const int orc = lc.launch_kernel(lc.ctx, st.fn_rotate_out,
+							 R / rot_out, chunk, 1u,
+							 kFitqThreads, 1u, 1u, 0u, rop);
+			if (orc != 0)
+				return orc;
 		}
 	}
 	return 0;
@@ -490,7 +506,7 @@ int fitq_hip_launch_moe_gate_up(const void *state,
 		req_rows = 2u * d_ff_exp;
 	}
 	const auto &st = *static_cast<const FitqHipState *>(state);
-	if (!st.fn_moe_gu)
+	if (!st.fn_moe_gu || !st.fn_moe_gu_gemv)
 		return -EINVAL;
 
 	const HipExpertWeight &u_ref = fused_gate_up ? gate : up;
@@ -507,6 +523,35 @@ int fitq_hip_launch_moe_gate_up(const void *state,
 	const bool need_rot_in = (gg.is_mixed && gg.si_plane < kMaxWeightPlanes) ||
 				 (ug.is_mixed && ug.si_plane < kMaxWeightPlanes) ||
 				 gg.rot_in > 1u || ug.rot_in > 1u;
+	if (need_rot_in && !st.fn_rotate_in_moe)
+		return -EINVAL;
+
+	bool share_rot = fused_gate_up;
+	if (!share_rot && !gg.is_mixed && !ug.is_mixed && gg.rot_in == ug.rot_in &&
+	    gg.si_plane < kMaxWeightPlanes && ug.si_plane < kMaxWeightPlanes &&
+	    gate.bufs[gg.si_plane] == u_ref.bufs[ug.si_plane] &&
+	    gate.expert_stride[gg.si_plane] == u_ref.expert_stride[ug.si_plane]) {
+		share_rot = true;
+	}
+
+	const uint64_t halves      = need_rot_in ? (share_rot ? 1u : 2u) : 0u;
+	uint64_t       per_tok_rot = 0u, per_tok_raw = 0u, per_tok_bytes = 0u;
+	if (__builtin_mul_overflow(halves * static_cast<uint64_t>(top_k),
+				   static_cast<uint64_t>(d_model) * sizeof(float),
+				   &per_tok_rot) ||
+	    __builtin_mul_overflow(2ULL * static_cast<uint64_t>(top_k),
+				   static_cast<uint64_t>(d_ff_exp) * sizeof(float),
+				   &per_tok_raw) ||
+	    __builtin_add_overflow(per_tok_rot, per_tok_raw, &per_tok_bytes) ||
+	    per_tok_bytes == 0u || !st.scratch_dev || per_tok_bytes + 256u > st.scratch_bytes)
+		return -ENOMEM;
+
+	const uint32_t chunk_cap = static_cast<uint32_t>(
+		std::min<uint64_t>(n_tokens, (static_cast<uint64_t>(st.scratch_bytes) - 256u) / per_tok_bytes));
+	const size_t max_rot_bytes = static_cast<size_t>(chunk_cap) * static_cast<size_t>(per_tok_rot);
+	const size_t raw_off       = (max_rot_bytes + 255u) & ~size_t(255u);
+	void        *scratch       = st.scratch_dev;
+	void        *raw_buf       = static_cast<uint8_t *>(scratch) + raw_off;
 
 	void    *gw          = gate.bufs[0];
 	void    *gs          = gate.bufs[1];
@@ -535,86 +580,63 @@ int fitq_hip_launch_moe_gate_up(const void *state,
 	float    u_unit      = ug.unit_f32;
 	uint32_t K           = d_model;
 	uint32_t R           = d_ff_exp;
-	const unsigned int gu_gx = (d_ff_exp + 127u) / 128u;
+	const unsigned int gu_gemv_gx = (2u * d_ff_exp) / 8u;
+	const unsigned int gu_gx      = (d_ff_exp + 127u) / 128u;
+	const uint32_t     g_rot_gx   = fitq_moe_rotate_grid_x(gg, d_model);
+	const uint32_t     u_rot_gx   = fitq_moe_rotate_grid_x(ug, d_model);
+	uint32_t           g_is_mixed = gg.is_mixed ? 1u : 0u;
+	uint32_t           u_is_mixed = ug.is_mixed ? 1u : 0u;
+	uint32_t           in_per_slot = 0u;
+	uint32_t           x_per_token = need_rot_in ? 0u : 1u;
 
-	if (!need_rot_in) {
-		uint32_t tok_off     = 0u;
-		uint32_t up_off      = 0u;
-		uint32_t x_per_token = 1u;
-		void *mp[] = {
-			&x, &gw, &gs, &g_so, &uw, &us, &u_so, &expert_ids, &moe_act,
-			&gw_str, &gs_str, &g_so_str, &uw_str, &us_str, &u_so_str,
-			&n_tokens, &top_k, &K, &R, &tok_off, &exp_start, &exp_end, &fused_u32,
+	for (uint32_t tok_start = 0u; tok_start < n_tokens; tok_start += chunk_cap) {
+		uint32_t chunk     = std::min<uint32_t>(chunk_cap, n_tokens - tok_start);
+		uint32_t chunk_tk  = chunk * top_k;
+		uint32_t g_out_off = 0u;
+		uint32_t up_off    = (need_rot_in && !share_rot) ? (chunk_tk * d_model) : 0u;
+		void    *x_in      = need_rot_in ? scratch : x;
+
+		if (need_rot_in) {
+			void *grp[] = {
+				&x, &gw, &g_si, &expert_ids, &scratch,
+				&gw_str, &g_si_str,
+				&chunk, &top_k, &K, &tok_start, &exp_start, &exp_end,
+				&g_flags, &g_is_mixed, &in_per_slot, &g_out_off
+			};
+			const int grc = lc.launch_kernel(lc.ctx, st.fn_rotate_in_moe, g_rot_gx, chunk_tk, 1u,
+							 kFitqRotThreads, 1u, 1u, 0u, grp);
+			if (grc != 0)
+				return grc;
+
+			if (!share_rot) {
+				void *urp[] = {
+					&x, &uw, &u_si, &expert_ids, &scratch,
+					&uw_str, &u_si_str,
+					&chunk, &top_k, &K, &tok_start, &exp_start, &exp_end,
+					&u_flags, &u_is_mixed, &in_per_slot, &up_off
+				};
+				const int urc = lc.launch_kernel(lc.ctx, st.fn_rotate_in_moe, u_rot_gx, chunk_tk, 1u,
+								 kFitqRotThreads, 1u, 1u, 0u, urp);
+				if (urc != 0)
+					return urc;
+			}
+		}
+
+		void *gp[] = {
+			&x_in, &gw, &gs, &uw, &us, &expert_ids, &raw_buf,
+			&gw_str, &gs_str, &uw_str, &us_str,
+			&chunk, &top_k, &K, &R, &tok_start, &exp_start, &exp_end, &fused_u32,
 			&g_flags, &g_rb, &g_w_words, &g_unit,
 			&u_flags, &u_rb, &u_w_words, &u_unit,
 			&up_off, &x_per_token
 		};
-		return lc.launch_kernel(lc.ctx, st.fn_moe_gu, gu_gx, n_tokens * top_k, 1u,
-					kFitqThreads, 1u, 1u, 0u, mp);
-	}
-
-	if (!st.fn_rotate_in_moe)
-		return -EINVAL;
-
-	bool share_rot = fused_gate_up;
-	if (!share_rot && !gg.is_mixed && !ug.is_mixed && gg.rot_in == ug.rot_in &&
-	    gg.si_plane < kMaxWeightPlanes && ug.si_plane < kMaxWeightPlanes &&
-	    gate.bufs[gg.si_plane] == u_ref.bufs[ug.si_plane] &&
-	    gate.expert_stride[gg.si_plane] == u_ref.expert_stride[ug.si_plane]) {
-		share_rot = true;
-	}
-
-	const uint64_t halves        = share_rot ? 1u : 2u;
-	uint64_t       per_tok_bytes = 0u;
-	if (__builtin_mul_overflow(halves * static_cast<uint64_t>(top_k),
-				   static_cast<uint64_t>(d_model) * sizeof(float),
-				   &per_tok_bytes) ||
-	    per_tok_bytes == 0u || !st.scratch_dev || per_tok_bytes > st.scratch_bytes)
-		return -ENOMEM;
-
-	const uint32_t chunk_cap = static_cast<uint32_t>(
-		std::min<uint64_t>(n_tokens, static_cast<uint64_t>(st.scratch_bytes) / per_tok_bytes));
-	void *scratch = st.scratch_dev;
-
-	const uint32_t g_rot_gx    = fitq_moe_rotate_grid_x(gg, d_model);
-	const uint32_t u_rot_gx    = fitq_moe_rotate_grid_x(ug, d_model);
-	uint32_t       g_is_mixed  = gg.is_mixed ? 1u : 0u;
-	uint32_t       u_is_mixed  = ug.is_mixed ? 1u : 0u;
-	uint32_t       in_per_slot = 0u;
-	uint32_t       x_per_token = 0u;
-
-	for (uint32_t tok_start = 0u; tok_start < n_tokens; tok_start += chunk_cap) {
-		uint32_t chunk    = std::min<uint32_t>(chunk_cap, n_tokens - tok_start);
-		uint32_t chunk_tk = chunk * top_k;
-		uint32_t g_out_off = 0u;
-		uint32_t up_off    = share_rot ? 0u : (chunk_tk * d_model);
-
-		void *grp[] = {
-			&x, &gw, &g_si, &expert_ids, &scratch,
-			&gw_str, &g_si_str,
-			&chunk, &top_k, &K, &tok_start, &exp_start, &exp_end,
-			&g_flags, &g_is_mixed, &in_per_slot, &g_out_off
-		};
-		const int grc = lc.launch_kernel(lc.ctx, st.fn_rotate_in_moe, g_rot_gx, chunk_tk, 1u,
-						 kFitqRotThreads, 1u, 1u, 0u, grp);
-		if (grc != 0)
-			return grc;
-
-		if (!share_rot) {
-			void *urp[] = {
-				&x, &uw, &u_si, &expert_ids, &scratch,
-				&uw_str, &u_si_str,
-				&chunk, &top_k, &K, &tok_start, &exp_start, &exp_end,
-				&u_flags, &u_is_mixed, &in_per_slot, &up_off
-			};
-			const int urc = lc.launch_kernel(lc.ctx, st.fn_rotate_in_moe, u_rot_gx, chunk_tk, 1u,
-							 kFitqRotThreads, 1u, 1u, 0u, urp);
-			if (urc != 0)
-				return urc;
-		}
+		const int gemv_rc = lc.launch_kernel(lc.ctx, st.fn_moe_gu_gemv, gu_gemv_gx, chunk_tk, 1u,
+						     32u, 1u, 1u, 0u, gp);
+		if (gemv_rc != 0)
+			return gemv_rc;
 
 		void *mp[] = {
-			&scratch, &gw, &gs, &g_so, &uw, &us, &u_so, &expert_ids, &moe_act,
+			&raw_buf, &gw, &gs, &g_so, &uw, &us, &u_so, &expert_ids, &moe_act,
 			&gw_str, &gs_str, &g_so_str, &uw_str, &us_str, &u_so_str,
 			&chunk, &top_k, &K, &R, &tok_start, &exp_start, &exp_end, &fused_u32,
 			&g_flags, &g_rb, &g_w_words, &g_unit,
@@ -651,7 +673,7 @@ int fitq_hip_launch_moe_down(const void *state,
 	    static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
 		return -EINVAL;
 	const auto &st = *static_cast<const FitqHipState *>(state);
-	if (!st.fn_moe_down)
+	if (!st.fn_moe_down || !st.fn_moe_down_gemv)
 		return -EINVAL;
 
 	FitqGeom  dg{};
@@ -660,9 +682,6 @@ int fitq_hip_launch_moe_down(const void *state,
 		return rc;
 	if (!fitq_local_range_ok(down, exp_start, exp_end))
 		return -EINVAL;
-
-	const bool need_rot_in =
-		(top_k > 0u) && ((dg.is_mixed && dg.si_plane < kMaxWeightPlanes) || dg.rot_in > 1u);
 
 	void    *dw        = down.bufs[0];
 	void    *ds        = down.bufs[1];
@@ -678,9 +697,10 @@ int fitq_hip_launch_moe_down(const void *state,
 	float    d_unit    = dg.unit_f32;
 	uint32_t K         = d_ff_exp;
 	uint32_t R         = d_model;
-	const unsigned int dn_gx = (d_model + 127u) / 128u;
+	const unsigned int dn_gemv_gx = d_model / 8u;
+	const unsigned int dn_gx      = (d_model + 127u) / 128u;
 
-	if (!need_rot_in) {
+	if (top_k == 0u) {
 		uint32_t tok_off       = 0u;
 		uint32_t act_global_tk = 1u;
 		void *mp[] = {
@@ -693,43 +713,67 @@ int fitq_hip_launch_moe_down(const void *state,
 					kFitqThreads, 1u, 1u, 0u, mp);
 	}
 
-	if (!st.fn_rotate_in_moe)
+	const bool need_rot_in = (dg.is_mixed && dg.si_plane < kMaxWeightPlanes) || dg.rot_in > 1u;
+	if (need_rot_in && !st.fn_rotate_in_moe)
 		return -EINVAL;
 
-	uint64_t per_tok_bytes = 0u;
-	if (__builtin_mul_overflow(static_cast<uint64_t>(top_k),
+	uint64_t per_tok_rot = 0u, per_tok_raw = 0u, per_tok_bytes = 0u;
+	if (need_rot_in &&
+	    __builtin_mul_overflow(static_cast<uint64_t>(top_k),
 				   static_cast<uint64_t>(d_ff_exp) * sizeof(float),
-				   &per_tok_bytes) ||
-	    per_tok_bytes == 0u || !st.scratch_dev || per_tok_bytes > st.scratch_bytes)
+				   &per_tok_rot))
+		return -ENOMEM;
+	if (__builtin_mul_overflow(static_cast<uint64_t>(top_k),
+				   static_cast<uint64_t>(d_model) * sizeof(float),
+				   &per_tok_raw) ||
+	    __builtin_add_overflow(per_tok_rot, per_tok_raw, &per_tok_bytes) ||
+	    per_tok_bytes == 0u || !st.scratch_dev || per_tok_bytes + 256u > st.scratch_bytes)
 		return -ENOMEM;
 
 	const uint32_t chunk_cap = static_cast<uint32_t>(
-		std::min<uint64_t>(n_tokens, static_cast<uint64_t>(st.scratch_bytes) / per_tok_bytes));
-	void *scratch = st.scratch_dev;
+		std::min<uint64_t>(n_tokens, (static_cast<uint64_t>(st.scratch_bytes) - 256u) / per_tok_bytes));
+	const size_t max_rot_bytes = static_cast<size_t>(chunk_cap) * static_cast<size_t>(per_tok_rot);
+	const size_t raw_off       = (max_rot_bytes + 255u) & ~size_t(255u);
+	void        *scratch       = st.scratch_dev;
+	void        *raw_buf       = static_cast<uint8_t *>(scratch) + raw_off;
 
 	const uint32_t d_rot_gx      = fitq_moe_rotate_grid_x(dg, d_ff_exp);
 	uint32_t       d_is_mixed    = dg.is_mixed ? 1u : 0u;
 	uint32_t       in_per_slot   = 1u;
 	uint32_t       out_elem_off  = 0u;
-	uint32_t       act_global_tk = 0u;
+	uint32_t       act_global_tk = need_rot_in ? 0u : 1u;
 
 	for (uint32_t tok_start = 0u; tok_start < n_tokens; tok_start += chunk_cap) {
 		uint32_t chunk    = std::min<uint32_t>(chunk_cap, n_tokens - tok_start);
 		uint32_t chunk_tk = chunk * top_k;
+		void    *act_in   = need_rot_in ? scratch : moe_act;
 
-		void *rp[] = {
-			&moe_act, &dw, &d_si, &expert_ids, &scratch,
-			&dw_str, &d_si_str,
-			&chunk, &top_k, &K, &tok_start, &exp_start, &exp_end,
-			&d_flags, &d_is_mixed, &in_per_slot, &out_elem_off
+		if (need_rot_in) {
+			void *rp[] = {
+				&moe_act, &dw, &d_si, &expert_ids, &scratch,
+				&dw_str, &d_si_str,
+				&chunk, &top_k, &K, &tok_start, &exp_start, &exp_end,
+				&d_flags, &d_is_mixed, &in_per_slot, &out_elem_off
+			};
+			const int rrc = lc.launch_kernel(lc.ctx, st.fn_rotate_in_moe, d_rot_gx, chunk_tk, 1u,
+							 kFitqRotThreads, 1u, 1u, 0u, rp);
+			if (rrc != 0)
+				return rrc;
+		}
+
+		void *gp[] = {
+			&act_in, &dw, &ds, &expert_ids, &raw_buf,
+			&dw_str, &ds_str,
+			&chunk, &top_k, &K, &R, &tok_start, &exp_start, &exp_end,
+			&d_flags, &d_rb, &d_w_words, &d_unit, &act_global_tk
 		};
-		const int rrc = lc.launch_kernel(lc.ctx, st.fn_rotate_in_moe, d_rot_gx, chunk_tk, 1u,
-						 kFitqRotThreads, 1u, 1u, 0u, rp);
-		if (rrc != 0)
-			return rrc;
+		const int gemv_rc = lc.launch_kernel(lc.ctx, st.fn_moe_down_gemv, dn_gemv_gx, chunk_tk, 1u,
+						     32u, 1u, 1u, 0u, gp);
+		if (gemv_rc != 0)
+			return gemv_rc;
 
 		void *mp[] = {
-			&scratch, &dw, &ds, &d_so, &expert_ids, &expert_weights, &out,
+			&raw_buf, &dw, &ds, &d_so, &expert_ids, &expert_weights, &out,
 			&dw_str, &ds_str, &d_so_str,
 			&chunk, &top_k, &K, &R, &tok_start, &exp_start, &exp_end,
 			&d_flags, &d_rb, &d_w_words, &d_unit, &act_global_tk
@@ -738,6 +782,269 @@ int fitq_hip_launch_moe_down(const void *state,
 						 kFitqThreads, 1u, 1u, 0u, mp);
 		if (mrc != 0)
 			return mrc;
+	}
+	return 0;
+}
+
+bool fitq_hip_supports_grouped_moe_layer(const void *state,
+					 const HipExpertWeight &gate,
+					 const HipExpertWeight &up,
+					 bool fused_gate_up,
+					 const HipExpertWeight &down)
+{
+	const auto &st = *static_cast<const FitqHipState *>(state);
+	if (!st.fn_rotate_in_grouped || !st.fn_moe_grouped_gu_wmma ||
+	    !st.fn_moe_grouped_gu_epilogue || !st.fn_moe_grouped_down_wmma ||
+	    !st.fn_rotate_out_grouped || !st.scratch_dev || st.scratch_bytes == 0u)
+		return false;
+	const HipExpertWeight &u_ref = fused_gate_up ? gate : up;
+	if (!gate.valid() || !u_ref.valid() || !down.valid())
+		return false;
+	if (gate.format != WeightFormat::Fitq || u_ref.format != WeightFormat::Fitq ||
+	    down.format != WeightFormat::Fitq)
+		return false;
+	if (fused_gate_up && ((gate.R / 2u) % 128u != 0u))
+		return false;
+	return true;
+}
+
+int fitq_hip_launch_moe_grouped_gate_up(const void *state,
+					const HipQuantLaunchCtx &lc,
+					void *sorted_x,
+					const HipExpertWeight &gate,
+					const HipExpertWeight &up,
+					bool fused_gate_up,
+					void *tile_map,
+					void *tile_count_buf,
+					void *sorted_act,
+					uint32_t max_tiles,
+					uint32_t d_model,
+					uint32_t d_ff_exp)
+{
+	if (max_tiles == 0u || d_ff_exp == 0u)
+		return 0;
+	if (!sorted_x || !tile_map || !tile_count_buf || !sorted_act || d_model == 0u)
+		return -EINVAL;
+	if (lc.matmul_path == MatmulPath::Scalar || lc.matmul_path == MatmulPath::Mpp)
+		return -ENOTSUP;
+	if (fused_gate_up && (d_ff_exp % 128u != 0u))
+		return -ENOTSUP;
+
+	const auto &st = *static_cast<const FitqHipState *>(state);
+	if (!st.fn_rotate_in_grouped || !st.fn_moe_grouped_gu_wmma || !st.fn_moe_grouped_gu_epilogue)
+		return -ENOTSUP;
+
+	uint32_t req_rows = d_ff_exp;
+	if (fused_gate_up) {
+		if (d_ff_exp > std::numeric_limits<uint32_t>::max() / 2u)
+			return -EINVAL;
+		req_rows = 2u * d_ff_exp;
+	}
+	const HipExpertWeight &u_ref = fused_gate_up ? gate : up;
+	FitqGeom               gg{}, ug{};
+	int                    rc = fitq_check_expert(gate, d_model, req_rows, gg);
+	if (rc == 0)
+		rc = fitq_check_expert(u_ref, d_model, req_rows, ug);
+	if (rc != 0)
+		return rc;
+
+	const uint64_t max_rows = (lc.moe_max_sorted_rows > 0u)
+					  ? static_cast<uint64_t>(lc.moe_max_sorted_rows)
+					  : (static_cast<uint64_t>(max_tiles) * kFitqWmmaTile);
+	const bool need_rot_in = (gg.is_mixed && gg.si_plane < kMaxWeightPlanes) ||
+				 (ug.is_mixed && ug.si_plane < kMaxWeightPlanes) ||
+				 gg.rot_in > 1u || ug.rot_in > 1u;
+	bool share_rot = fused_gate_up || !need_rot_in;
+	if (!share_rot && !gg.is_mixed && !ug.is_mixed && gg.rot_in == ug.rot_in &&
+	    gg.si_plane < kMaxWeightPlanes && ug.si_plane < kMaxWeightPlanes &&
+	    gate.bufs[gg.si_plane] == u_ref.bufs[ug.si_plane] &&
+	    gate.expert_stride[gg.si_plane] == u_ref.expert_stride[ug.si_plane]) {
+		share_rot = true;
+	}
+
+	const uint64_t rot_halves    = need_rot_in ? (share_rot ? 1u : 2u) : 0u;
+	const uint64_t x_row_bytes   = static_cast<uint64_t>(d_model) * sizeof(float);
+	const uint64_t act_row_bytes = static_cast<uint64_t>(d_ff_exp) * sizeof(float);
+	uint64_t       rot_bytes = 0u, raw_up_bytes = 0u, total_scratch = 0u;
+	if (__builtin_mul_overflow(rot_halves * max_rows, x_row_bytes, &rot_bytes) ||
+	    __builtin_mul_overflow(max_rows, act_row_bytes, &raw_up_bytes) ||
+	    rot_bytes > std::numeric_limits<uint64_t>::max() - 255u)
+		return -ENOTSUP;
+	const uint64_t raw_up_off = (rot_bytes + 255u) & ~uint64_t(255u);
+	if (__builtin_add_overflow(raw_up_off, raw_up_bytes, &total_scratch) ||
+	    !st.scratch_dev || total_scratch > st.scratch_bytes)
+		return -ENOTSUP;
+
+	const uint64_t up_elem_off_u64 = (need_rot_in && !share_rot) ? (max_rows * static_cast<uint64_t>(d_model)) : 0u;
+	if (up_elem_off_u64 > std::numeric_limits<uint32_t>::max())
+		return -ENOTSUP;
+
+	void    *scratch  = st.scratch_dev;
+	void    *raw_up   = static_cast<uint8_t *>(scratch) + raw_up_off;
+	void    *gw       = gate.bufs[0];
+	void    *gs       = gate.bufs[1];
+	void    *g_si     = (gg.si_plane < kMaxWeightPlanes) ? gate.bufs[gg.si_plane] : lc.dummy_buf;
+	void    *g_so     = (gg.so_plane < kMaxWeightPlanes) ? gate.bufs[gg.so_plane] : lc.dummy_buf;
+	void    *uw       = u_ref.bufs[0];
+	void    *us       = u_ref.bufs[1];
+	void    *u_si     = (ug.si_plane < kMaxWeightPlanes) ? u_ref.bufs[ug.si_plane] : lc.dummy_buf;
+	void    *u_so     = (ug.so_plane < kMaxWeightPlanes) ? u_ref.bufs[ug.so_plane] : lc.dummy_buf;
+	uint64_t gw_str   = gate.expert_stride[0];
+	uint64_t gs_str   = gate.expert_stride[1];
+	uint64_t g_si_str = (gg.si_plane < kMaxWeightPlanes) ? gate.expert_stride[gg.si_plane] : 0ull;
+	uint64_t g_so_str = (gg.so_plane < kMaxWeightPlanes) ? gate.expert_stride[gg.so_plane] : 0ull;
+	uint64_t uw_str   = u_ref.expert_stride[0];
+	uint64_t us_str   = u_ref.expert_stride[1];
+	uint64_t u_si_str = (ug.si_plane < kMaxWeightPlanes) ? u_ref.expert_stride[ug.si_plane] : 0ull;
+	uint64_t u_so_str = (ug.so_plane < kMaxWeightPlanes) ? u_ref.expert_stride[ug.so_plane] : 0ull;
+	uint32_t K        = d_model;
+	uint32_t R        = d_ff_exp;
+	uint32_t fused_u  = fused_gate_up ? 1u : 0u;
+	uint32_t g_flags  = gate.format_flags;
+	uint32_t g_rb     = gate.row_bytes[0];
+	uint32_t g_ww     = gg.w_words;
+	float    g_unit   = gg.unit_f32;
+	uint32_t u_flags  = u_ref.format_flags;
+	uint32_t u_rb     = u_ref.row_bytes[0];
+	uint32_t u_ww     = ug.w_words;
+	float    u_unit   = ug.unit_f32;
+	uint32_t up_off   = static_cast<uint32_t>(up_elem_off_u64);
+
+	const unsigned int gu_tiles_n = fitq_wmma_tiles(d_ff_exp);
+	if (need_rot_in) {
+		uint32_t g_mixed = gg.is_mixed ? 1u : 0u;
+		uint32_t g_off   = 0u;
+		void *grp[] = {
+			&sorted_x, &gw, &g_si, &tile_map, &tile_count_buf, &scratch,
+			&gw_str, &g_si_str, &K, &g_flags, &g_mixed, &g_off
+		};
+		const int grc = lc.launch_kernel(lc.ctx, st.fn_rotate_in_grouped, gu_tiles_n, max_tiles, 1u,
+						 kFitqRotThreads, 1u, 1u, 0u, grp);
+		if (grc != 0)
+			return grc;
+
+		if (!share_rot) {
+			uint32_t u_mixed = ug.is_mixed ? 1u : 0u;
+			void *urp[] = {
+				&sorted_x, &uw, &u_si, &tile_map, &tile_count_buf, &scratch,
+				&uw_str, &u_si_str, &K, &u_flags, &u_mixed, &up_off
+			};
+			const int urc = lc.launch_kernel(lc.ctx, st.fn_rotate_in_grouped, gu_tiles_n, max_tiles, 1u,
+							 kFitqRotThreads, 1u, 1u, 0u, urp);
+			if (urc != 0)
+				return urc;
+		}
+	}
+
+	void *x_mm = need_rot_in ? scratch : sorted_x;
+	void *mp[] = {
+		&x_mm, &gw, &gs, &uw, &us, &tile_map, &tile_count_buf, &sorted_act, &raw_up,
+		&gw_str, &gs_str, &uw_str, &us_str,
+		&K, &R, &fused_u,
+		&g_flags, &g_rb, &g_ww, &g_unit,
+		&u_flags, &u_rb, &u_ww, &u_unit,
+		&up_off
+	};
+	const int mrc = lc.launch_kernel(lc.ctx, st.fn_moe_grouped_gu_wmma, gu_tiles_n, max_tiles, 1u,
+					 kFitqThreads, 1u, 1u, 0u, mp);
+	if (mrc != 0)
+		return mrc;
+
+	void *ep[] = {
+		&sorted_act, &raw_up, &gw, &g_so, &uw, &u_so, &tile_map, &tile_count_buf,
+		&gw_str, &g_so_str, &uw_str, &u_so_str,
+		&K, &R, &fused_u,
+		&g_flags, &g_rb, &g_ww, &g_unit,
+		&u_flags, &u_rb, &u_ww, &u_unit
+	};
+	return lc.launch_kernel(lc.ctx, st.fn_moe_grouped_gu_epilogue, (d_ff_exp + 127u) / 128u, max_tiles, 1u,
+				kFitqThreads, 1u, 1u, 0u, ep);
+}
+
+int fitq_hip_launch_moe_grouped_down(const void *state,
+				     const HipQuantLaunchCtx &lc,
+				     void *sorted_act,
+				     const HipExpertWeight &down,
+				     void *tile_map,
+				     void *tile_count_buf,
+				     void *sorted_out,
+				     uint32_t max_tiles,
+				     uint32_t d_ff_exp,
+				     uint32_t d_model)
+{
+	if (max_tiles == 0u || d_model == 0u)
+		return 0;
+	if (!sorted_act || !tile_map || !tile_count_buf || !sorted_out || d_ff_exp == 0u)
+		return -EINVAL;
+	if (lc.matmul_path == MatmulPath::Scalar || lc.matmul_path == MatmulPath::Mpp)
+		return -ENOTSUP;
+
+	const auto &st = *static_cast<const FitqHipState *>(state);
+	if (!st.fn_rotate_in_grouped || !st.fn_moe_grouped_down_wmma || !st.fn_rotate_out_grouped)
+		return -ENOTSUP;
+
+	FitqGeom  dg{};
+	const int rc = fitq_check_expert(down, d_ff_exp, d_model, dg);
+	if (rc != 0)
+		return rc;
+
+	const uint64_t max_rows = (lc.moe_max_sorted_rows > 0u)
+					  ? static_cast<uint64_t>(lc.moe_max_sorted_rows)
+					  : (static_cast<uint64_t>(max_tiles) * kFitqWmmaTile);
+	const bool need_rot_in  = (dg.is_mixed && dg.si_plane < kMaxWeightPlanes) || dg.rot_in > 1u;
+	const bool need_rot_out = dg.is_mixed || dg.rot_out > 1u;
+
+	void    *scratch  = st.scratch_dev;
+	void    *dw       = down.bufs[0];
+	void    *ds       = down.bufs[1];
+	void    *d_si     = (dg.si_plane < kMaxWeightPlanes) ? down.bufs[dg.si_plane] : lc.dummy_buf;
+	void    *d_so     = (dg.so_plane < kMaxWeightPlanes) ? down.bufs[dg.so_plane] : lc.dummy_buf;
+	uint64_t dw_str   = down.expert_stride[0];
+	uint64_t ds_str   = down.expert_stride[1];
+	uint64_t d_si_str = (dg.si_plane < kMaxWeightPlanes) ? down.expert_stride[dg.si_plane] : 0ull;
+	uint64_t d_so_str = (dg.so_plane < kMaxWeightPlanes) ? down.expert_stride[dg.so_plane] : 0ull;
+	uint32_t K        = d_ff_exp;
+	uint32_t R        = d_model;
+	uint32_t d_flags  = down.format_flags;
+	uint32_t d_rb     = down.row_bytes[0];
+	uint32_t d_ww     = dg.w_words;
+	float    d_unit   = dg.unit_f32;
+
+	const unsigned int dn_tiles_n = fitq_wmma_tiles(d_model);
+	if (need_rot_in) {
+		uint64_t rot_bytes = 0u;
+		if (__builtin_mul_overflow(max_rows, static_cast<uint64_t>(d_ff_exp) * sizeof(float), &rot_bytes) ||
+		    !scratch || rot_bytes > st.scratch_bytes)
+			return -ENOTSUP;
+		uint32_t d_mixed = dg.is_mixed ? 1u : 0u;
+		uint32_t d_off   = 0u;
+		void *rp[] = {
+			&sorted_act, &dw, &d_si, &tile_map, &tile_count_buf, &scratch,
+			&dw_str, &d_si_str, &K, &d_flags, &d_mixed, &d_off
+		};
+		const int rrc = lc.launch_kernel(lc.ctx, st.fn_rotate_in_grouped, dn_tiles_n, max_tiles, 1u,
+						 kFitqRotThreads, 1u, 1u, 0u, rp);
+		if (rrc != 0)
+			return rrc;
+	}
+
+	void *act_mm = need_rot_in ? scratch : sorted_act;
+	void *mp[] = {
+		&act_mm, &dw, &ds, &tile_map, &tile_count_buf, &sorted_out,
+		&dw_str, &ds_str, &K, &R, &d_flags, &d_rb, &d_ww, &d_unit
+	};
+	const int mrc = lc.launch_kernel(lc.ctx, st.fn_moe_grouped_down_wmma, dn_tiles_n, max_tiles, 1u,
+					 kFitqThreads, 1u, 1u, 0u, mp);
+	if (mrc != 0)
+		return mrc;
+
+	if (need_rot_out) {
+		void *op[] = {
+			&sorted_out, &dw, &d_so, &tile_map, &tile_count_buf,
+			&dw_str, &d_so_str, &K, &R, &d_flags, &d_rb, &d_ww, &d_unit
+		};
+		return lc.launch_kernel(lc.ctx, st.fn_rotate_out_grouped, (d_model + 127u) / 128u, max_tiles, 1u,
+					kFitqThreads, 1u, 1u, 0u, op);
 	}
 	return 0;
 }
@@ -752,9 +1059,9 @@ const HipQuantOps kFitqHipOps = {
 	&fitq_hip_launch_matmul,
 	&fitq_hip_launch_moe_gate_up,
 	&fitq_hip_launch_moe_down,
-	nullptr, /* launch_moe_grouped_gate_up: per-token MoE supports arbitrary rot_in/rot_out & mixed experts */
-	nullptr, /* launch_moe_grouped_down */
-	nullptr, /* supports_grouped_moe_layer */
+	&fitq_hip_launch_moe_grouped_gate_up,
+	&fitq_hip_launch_moe_grouped_down,
+	&fitq_hip_supports_grouped_moe_layer,
 	nullptr, /* launch_moe_gate_up_situ */
 	nullptr, /* launch_moe_grouped_gate_up_situ */
 	nullptr, /* supports_grouped_moe_situ_layer */

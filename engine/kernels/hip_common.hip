@@ -181,6 +181,14 @@ __device__ __forceinline__ float wave32_sum_all(float v)
 	return __shfl(v, 0, 32);
 }
 
+/* Wave32 4-lane butterfly reduction (lanes 4*r + 0..3 sum into all 4 lanes via __shfl_xor) */
+__device__ __forceinline__ float wave32_sum4(float v)
+{
+	v += __shfl_xor(v, 2, 32);
+	v += __shfl_xor(v, 1, 32);
+	return v;
+}
+
 /* Wave32 butterfly reduction via __shfl_xor (all 32 lanes receive the sum) */
 __device__ __forceinline__ float warp_sum_32(float v)
 {

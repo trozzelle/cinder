@@ -96,9 +96,11 @@ struct HipQuantDeviceOps {
 };
 
 struct HipQuantLaunchCtx {
-	void *ctx       = nullptr;
-	void *dummy_buf = nullptr;
-	MatmulPath matmul_path = MatmulPath::Auto;
+	void *ctx                  = nullptr;
+	void *dummy_buf            = nullptr;
+	MatmulPath matmul_path     = MatmulPath::Auto;
+	/* Upper bound on total sorted MoE rows (n_tokens * top_k) for grouped MoE launches; 0 = unspecified. */
+	uint32_t moe_max_sorted_rows = 0u;
 	int (*launch_kernel)(void *ctx,
 			     hipFunction_t fn,
 			     unsigned int gx, unsigned int gy, unsigned int gz,

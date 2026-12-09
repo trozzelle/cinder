@@ -2197,8 +2197,6 @@ extern "C" __global__ __launch_bounds__(256) void qsa_select_blocks(const float 
 	const uint32_t t       = blockIdx.x;
 	const uint32_t tid     = threadIdx.x;
 	const uint32_t tg_size = blockDim.x;
-	const uint32_t warp    = tid >> 5;
-	const uint32_t lane    = tid & 31u;
 
 	if (t >= n_tokens)
 		return;
@@ -2212,10 +2210,25 @@ extern "C" __global__ __launch_bounds__(256) void qsa_select_blocks(const float 
 
 	const uint32_t n_full_blocks = seq_len / kpool;
 	const uint32_t k_sel = (n_select_blocks < n_full_blocks) ? n_select_blocks : n_full_blocks;
+	uint32_t *dst = sel_blocks + static_cast<uint64_t>(t) * static_cast<uint64_t>(n_select_blocks);
+	if (k_sel == 0u) {
+		if (tid == 0u)
+			sel_counts[t] = 0u;
+		return;
+	}
+	if (k_sel == n_full_blocks) {
+		for (uint32_t b = tid; b < n_full_blocks; b += tg_size)
+			dst[b] = b;
+		if (tid == 0u)
+			sel_counts[t] = k_sel;
+		return;
+	}
+
 	float       *sc_row = scores_buf + static_cast<uint64_t>(t) * static_cast<uint64_t>(max_blocks);
 	const float *qt     = q_idx + static_cast<uint64_t>(t) * static_cast<uint64_t>(idx_n_heads) *
 			      static_cast<uint64_t>(idx_dim);
 
+	/* 1. Compute block scores in parallel */
 	for (uint32_t b = tid; b < n_full_blocks; b += tg_size) {
 		const float *kb = idx_k_pool + static_cast<uint64_t>(b) * static_cast<uint64_t>(idx_dim);
 		float s_sum = 0.0f;
@@ -2227,43 +2240,249 @@ extern "C" __global__ __launch_bounds__(256) void qsa_select_blocks(const float 
 			if (d_acc > 0.0f)
 				s_sum += d_acc;
 		}
-		sc_row[b] = s_sum * scale;
+		const float sc = s_sum * scale;
+		sc_row[b] = (sc == 0.0f) ? 0.0f : sc;
 	}
 	__syncthreads();
 
-	if (warp == 0u) {
-		uint32_t *dst = sel_blocks + static_cast<uint64_t>(t) * static_cast<uint64_t>(n_select_blocks);
-		for (uint32_t k = 0u; k < k_sel; k++) {
-			float    best_v = -INFINITY;
-			uint32_t best_b = 0xFFFFFFFFu;
-			for (uint32_t b = lane; b < n_full_blocks; b += 32u) {
-				const float v = sc_row[b];
-				if (v > best_v || (v == best_v && b < best_b)) {
-					best_v = v;
-					best_b = b;
-				}
-			}
-			for (uint32_t delta = 16u; delta > 0u; delta >>= 1) {
-				const float    ov = __shfl_down(best_v, delta, 32);
-				const uint32_t ob = __shfl_down(best_b, delta, 32);
-				if (ov > best_v || (ov == best_v && ob < best_b)) {
-					best_v = ov;
-					best_b = ob;
-				}
-			}
-			if (lane == 0u) {
-				if (best_b < n_full_blocks) {
-					sc_row[best_b] = -INFINITY;
-					dst[k] = best_b;
-				} else {
-					dst[k] = 0u;
-				}
-			}
-			__threadfence_block();
+	/* 2. 4-pass 256-bin LDS radix select of the k_sel-th largest score */
+	__shared__ uint32_t sh_hist[256];
+	__shared__ uint32_t sh_scan[256];
+	__shared__ uint32_t sh_pick[2];
+	uint32_t prefix = 0u;
+	uint32_t mask   = 0u;
+	uint32_t k_rem  = k_sel;
+	for (uint32_t pass = 0u; pass < 4u; pass++) {
+		const uint32_t shift = 24u - 8u * pass;
+		for (uint32_t i = tid; i < 256u; i += tg_size)
+			sh_hist[i] = 0u;
+		__syncthreads();
+		for (uint32_t b = tid; b < n_full_blocks; b += tg_size) {
+			const uint32_t key = dsa_ordered_key(sc_row[b]);
+			if ((key & mask) == prefix)
+				atomicAdd(&sh_hist[(key >> shift) & 0xFFu], 1u);
 		}
-		if (lane == 0u)
-			sel_counts[t] = k_sel;
+		__syncthreads();
+		if (tid == 0u) {
+			uint32_t cum = 0u;
+			uint32_t dig = 0u;
+			for (int dg = 255; dg >= 0; dg--) {
+				const uint32_t c = sh_hist[dg];
+				if (cum + c >= k_rem) {
+					dig = static_cast<uint32_t>(dg);
+					break;
+				}
+				cum += c;
+			}
+			sh_pick[0] = dig;
+			sh_pick[1] = k_rem - cum;
+		}
+		__syncthreads();
+		prefix |= sh_pick[0] << shift;
+		mask   |= 0xFFu << shift;
+		k_rem   = sh_pick[1];
 	}
+
+	/* 3. Ascending-order compaction across 256-thread chunks via LDS Hillis-Steele exclusive scan */
+	uint32_t eq_before  = 0u;
+	uint32_t sel_before = 0u;
+	for (uint32_t base = 0u; base < n_full_blocks; base += 256u) {
+		const uint32_t b     = base + tid;
+		const bool     valid = b < n_full_blocks;
+		const uint32_t key   = valid ? dsa_ordered_key(sc_row[b]) : 0u;
+		const uint32_t is_gt = (valid && key > prefix) ? 1u : 0u;
+		const uint32_t is_eq = (valid && key == prefix) ? 1u : 0u;
+
+		sh_scan[tid] = is_eq;
+		__syncthreads();
+		for (uint32_t off = 1u; off < 256u; off <<= 1) {
+			const uint32_t v = (tid >= off) ? sh_scan[tid - off] : 0u;
+			__syncthreads();
+			sh_scan[tid] += v;
+			__syncthreads();
+		}
+		const uint32_t eq_ex    = sh_scan[tid] - is_eq;
+		const uint32_t eq_total = sh_scan[255];
+		__syncthreads();
+
+		const uint32_t take = (is_gt != 0u || (is_eq != 0u && (eq_before + eq_ex) < k_rem)) ? 1u : 0u;
+		sh_scan[tid] = take;
+		__syncthreads();
+		for (uint32_t off = 1u; off < 256u; off <<= 1) {
+			const uint32_t v = (tid >= off) ? sh_scan[tid - off] : 0u;
+			__syncthreads();
+			sh_scan[tid] += v;
+			__syncthreads();
+		}
+		const uint32_t sel_ex    = sh_scan[tid] - take;
+		const uint32_t sel_total = sh_scan[255];
+		__syncthreads();
+
+		if (take != 0u)
+			dst[sel_before + sel_ex] = b;
+		eq_before  += eq_total;
+		sel_before += sel_total;
+	}
+	if (tid == 0u)
+		sel_counts[t] = k_sel;
+}
+
+/*
+ * Shared sparse-GQA online-softmax accumulator over attended positions [u0, u1).
+ * Keeps Q and O in VGPRs for head_dim <= 256 (zero LDS traffic per token)
+ * and avoids integer division when kpool is a power of two.
+ */
+static __device__ __forceinline__ void gqa_sparse_range_accum(const float    *qh,
+							      const uint8_t  *k_pool,
+							      const uint8_t  *v_pool,
+							      const uint32_t *my_blocks,
+							      const uint32_t *slot_bt,
+							      float          *sh_o,
+							      float          *sh_m,
+							      float          *sh_l,
+							      bool            is_dense,
+							      uint32_t        kpool,
+							      uint32_t        sel_toks,
+							      uint32_t        tail_start,
+							      uint32_t        u0,
+							      uint32_t        u1,
+							      uint32_t        kvh,
+							      uint32_t        n_kv_heads,
+							      uint32_t        hd,
+							      uint32_t        kv_type_k,
+							      uint32_t        kv_type_v,
+							      uint32_t        k_row_bytes,
+							      uint32_t        v_row_bytes,
+							      float           scale,
+							      uint32_t        warp,
+							      uint32_t        lane,
+							      uint32_t        n_warps)
+{
+	const bool     kpool_pow2  = (kpool > 0u) && ((kpool & (kpool - 1u)) == 0u);
+	const uint32_t kpool_shift = kpool_pow2 ? static_cast<uint32_t>(__ffs(static_cast<int>(kpool)) - 1) : 0u;
+	const uint32_t kpool_mask  = kpool - 1u;
+
+	float *my_o = sh_o + warp * hd;
+	float  m_sg = -INFINITY;
+	float  l_sg = 0.0f;
+
+	if (hd <= 256u) {
+		const uint32_t n_vec     = (hd + 31u) >> 5;
+		const bool     aligned32 = ((hd & 31u) == 0u);
+		float q_reg[8];
+		float o_reg[8];
+		for (uint32_t j = 0u; j < n_vec; j++) {
+			const uint32_t idx = lane + (j << 5);
+			q_reg[j] = (aligned32 || idx < hd) ? qh[idx] : 0.0f;
+			o_reg[j] = 0.0f;
+		}
+
+		const bool f16_k = (kv_type_k == KV_TYPE_F16);
+		const bool f16_v = (kv_type_v == KV_TYPE_F16);
+
+		for (uint32_t u = u0 + warp; u < u1; u += n_warps) {
+			uint32_t s = u;
+			if (!is_dense) {
+				if (u < sel_toks) {
+					const uint32_t b = kpool_pow2 ? (u >> kpool_shift) : (u / kpool);
+					const uint32_t r = kpool_pow2 ? (u & kpool_mask) : (u % kpool);
+					s = (kpool_pow2 ? (my_blocks[b] << kpool_shift) : (my_blocks[b] * kpool)) + r;
+				} else {
+					s = tail_start + (u - sel_toks);
+				}
+			}
+			const uint32_t phys       = slot_bt[s >> KV_BLOCK_SHIFT];
+			const uint32_t off_in_blk = s & (KV_BLOCK_SIZE - 1u);
+			const uint8_t *ks = k_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, k_row_bytes);
+			const uint8_t *vs = v_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, v_row_bytes);
+
+			float d_acc = 0.0f;
+			if (f16_k) {
+				const _Float16 *kh = reinterpret_cast<const _Float16 *>(ks);
+				for (uint32_t j = 0u; j < n_vec; j++) {
+					const uint32_t idx = lane + (j << 5);
+					if (aligned32 || idx < hd)
+						d_acc = fmaf(q_reg[j], static_cast<float>(kh[idx]), d_acc);
+				}
+			} else {
+				for (uint32_t j = 0u; j < n_vec; j++) {
+					const uint32_t idx = lane + (j << 5);
+					if (aligned32 || idx < hd)
+						d_acc = fmaf(q_reg[j], kv_load_elem(kv_type_k, ks, idx), d_acc);
+				}
+			}
+			const float sc = warp_sum_32(d_acc) * scale;
+
+			const float m_new = (l_sg > 0.0f) ? fmaxf(m_sg, sc) : sc;
+			const float alpha = (l_sg > 0.0f) ? expf(m_sg - m_new) : 0.0f;
+			const float w     = expf(sc - m_new);
+
+			l_sg = l_sg * alpha + w;
+			m_sg = m_new;
+
+			if (f16_v) {
+				const _Float16 *vh = reinterpret_cast<const _Float16 *>(vs);
+				for (uint32_t j = 0u; j < n_vec; j++) {
+					const uint32_t idx = lane + (j << 5);
+					if (aligned32 || idx < hd)
+						o_reg[j] = fmaf(w, static_cast<float>(vh[idx]), o_reg[j] * alpha);
+				}
+			} else {
+				for (uint32_t j = 0u; j < n_vec; j++) {
+					const uint32_t idx = lane + (j << 5);
+					if (aligned32 || idx < hd)
+						o_reg[j] = fmaf(w, kv_load_elem(kv_type_v, vs, idx), o_reg[j] * alpha);
+				}
+			}
+		}
+
+		for (uint32_t j = 0u; j < n_vec; j++) {
+			const uint32_t idx = lane + (j << 5);
+			if (aligned32 || idx < hd)
+				my_o[idx] = o_reg[j];
+		}
+	} else {
+		for (uint32_t i = lane; i < hd; i += 32u)
+			my_o[i] = 0.0f;
+
+		for (uint32_t u = u0 + warp; u < u1; u += n_warps) {
+			uint32_t s = u;
+			if (!is_dense) {
+				if (u < sel_toks) {
+					const uint32_t b = kpool_pow2 ? (u >> kpool_shift) : (u / kpool);
+					const uint32_t r = kpool_pow2 ? (u & kpool_mask) : (u % kpool);
+					s = (kpool_pow2 ? (my_blocks[b] << kpool_shift) : (my_blocks[b] * kpool)) + r;
+				} else {
+					s = tail_start + (u - sel_toks);
+				}
+			}
+			const uint32_t phys       = slot_bt[s >> KV_BLOCK_SHIFT];
+			const uint32_t off_in_blk = s & (KV_BLOCK_SIZE - 1u);
+			const uint8_t *ks = k_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, k_row_bytes);
+			const uint8_t *vs = v_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, v_row_bytes);
+
+			float d_acc = 0.0f;
+			for (uint32_t i = lane; i < hd; i += 32u)
+				d_acc = fmaf(qh[i], kv_load_elem(kv_type_k, ks, i), d_acc);
+			const float sc = warp_sum_32(d_acc) * scale;
+
+			const float m_new = (l_sg > 0.0f) ? fmaxf(m_sg, sc) : sc;
+			const float alpha = (l_sg > 0.0f) ? expf(m_sg - m_new) : 0.0f;
+			const float w     = expf(sc - m_new);
+
+			l_sg = l_sg * alpha + w;
+			m_sg = m_new;
+
+			for (uint32_t i = lane; i < hd; i += 32u)
+				my_o[i] = fmaf(w, kv_load_elem(kv_type_v, vs, i), my_o[i] * alpha);
+		}
+	}
+
+	if (lane == 0u) {
+		sh_m[warp] = m_sg;
+		sh_l[warp] = l_sg;
+	}
+	__syncthreads();
 }
 
 /*
@@ -2319,10 +2538,6 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse(const flo
 	const uint32_t *slot_bt  = block_tables +
 				   static_cast<uint64_t>(slot_id) * static_cast<uint64_t>(max_blocks_per_slot);
 
-	float *my_o = sh_o + warp * hd;
-	for (uint32_t i = lane; i < hd; i += 32u)
-		my_o[i] = 0.0f;
-
 	const uint32_t k_sel         = sel_counts[t];
 	const bool     is_dense      = (k_sel == 0xFFFFFFFFu);
 	const uint32_t n_full_blocks = seq_len / kpool;
@@ -2332,45 +2547,12 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse(const flo
 	const uint32_t total_attend  = is_dense ? seq_len : (sel_toks + tail_len);
 	const uint32_t *my_blocks    = sel_blocks + static_cast<uint64_t>(t) * static_cast<uint64_t>(max_select_blocks);
 
-	float m_sg = -INFINITY;
-	float l_sg = 0.0f;
-
-	for (uint32_t u = warp; u < total_attend; u += n_warps) {
-		uint32_t s = u;
-		if (!is_dense) {
-			if (u < sel_toks)
-				s = my_blocks[u / kpool] * kpool + (u % kpool);
-			else
-				s = tail_start + (u - sel_toks);
-		}
-		const uint32_t phys = slot_bt[s >> KV_BLOCK_SHIFT];
-		const uint32_t off_in_blk = s & (KV_BLOCK_SIZE - 1u);
-		const uint8_t *ks = k_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, k_row_bytes);
-		const uint8_t *vs = v_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, v_row_bytes);
-
-		float d_acc = 0.0f;
-		for (uint32_t i = lane; i < hd; i += 32u)
-			d_acc = fmaf(qh[i], kv_load_elem(kv_type_k, ks, i), d_acc);
-		const float sc = warp_sum_32(d_acc) * scale;
-
-		const float m_new = (l_sg > 0.0f) ? fmaxf(m_sg, sc) : sc;
-		const float alpha = (l_sg > 0.0f) ? expf(m_sg - m_new) : 0.0f;
-		const float w     = expf(sc - m_new);
-
-		l_sg = l_sg * alpha + w;
-		m_sg = m_new;
-
-		for (uint32_t i = lane; i < hd; i += 32u)
-			my_o[i] = fmaf(w, kv_load_elem(kv_type_v, vs, i), my_o[i] * alpha);
-	}
-
 	__shared__ float sh_m[4];
 	__shared__ float sh_l[4];
-	if (lane == 0u) {
-		sh_m[warp] = m_sg;
-		sh_l[warp] = l_sg;
-	}
-	__syncthreads();
+	gqa_sparse_range_accum(qh, k_pool, v_pool, my_blocks, slot_bt, sh_o, sh_m, sh_l,
+			       is_dense, kpool, sel_toks, tail_start, 0u, total_attend,
+			       kvh, n_kv_heads, hd, kv_type_k, kv_type_v,
+			       k_row_bytes, v_row_bytes, scale, warp, lane, n_warps);
 
 	bool  have_m   = false;
 	float m_global = 0.0f;
@@ -2402,6 +2584,128 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse(const flo
 		if (has_output_gate != 0u)
 			val *= sigmoid_f32(gate[q_base + i]);
 		out[q_base + i] = val;
+	}
+}
+
+/*
+ * gqa_attention_sparse_splitk:
+ *   Pass 1 of Split-K sparse GQA decode; pairs with gqa_splitk_reduce.
+ *   Grid: (n_heads, n_tokens, n_splits), Block: (128, 1, 1) (4 wave32 warps)
+ *   Dynamic shared memory: 4 * head_dim * sizeof(float)
+ */
+extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse_splitk(
+						const float    *q,
+						const uint8_t  *k_pool,
+						const uint8_t  *v_pool,
+						const uint32_t *block_tables,
+						const uint32_t *sel_blocks,
+						const uint32_t *sel_counts,
+						float          *splitk_o,
+						float          *splitk_ml,
+						uint32_t        n_tokens,
+						uint32_t        n_heads,
+						uint32_t        n_kv_heads,
+						uint32_t        head_dim,
+						uint32_t        slot_id,
+						uint32_t        pos,
+						uint32_t        max_blocks_per_slot,
+						uint32_t        kv_type_k,
+						uint32_t        kv_type_v,
+						uint32_t        k_row_bytes,
+						uint32_t        v_row_bytes,
+						uint32_t        kpool,
+						uint32_t        max_select_blocks,
+						uint32_t        n_splits,
+						float           scale)
+{
+	const uint32_t h     = blockIdx.x;
+	const uint32_t t     = blockIdx.y;
+	const uint32_t split = blockIdx.z;
+	if (h >= n_heads || t >= n_tokens || n_splits == 0u || n_splits > 32u || split >= n_splits)
+		return;
+
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t tg_size = blockDim.x;
+	const uint32_t warp    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_warps = tg_size >> 5;
+
+	const uint32_t seq_len       = pos + t + 1u;
+	const uint32_t k_sel         = sel_counts[t];
+	const bool     is_dense      = (k_sel == 0xFFFFFFFFu);
+	const uint32_t n_full_blocks = seq_len / kpool;
+	const uint32_t tail_start    = n_full_blocks * kpool;
+	const uint32_t tail_len      = seq_len - tail_start;
+	const uint32_t sel_toks      = is_dense ? seq_len : (k_sel * kpool);
+	const uint32_t total_attend  = is_dense ? seq_len : (sel_toks + tail_len);
+
+	const uint32_t toks_per_split = (total_attend + n_splits - 1u) / n_splits;
+	const uint32_t u0             = split * toks_per_split;
+	const uint64_t split_idx      = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
+					 static_cast<uint64_t>(h)) * static_cast<uint64_t>(n_splits) +
+					static_cast<uint64_t>(split);
+
+	if (u0 >= total_attend) {
+		if (tid == 0u) {
+			splitk_ml[split_idx * 2ull]       = -INFINITY;
+			splitk_ml[split_idx * 2ull + 1ull] = 0.0f;
+		}
+		return;
+	}
+
+	const uint32_t u1        = (u0 + toks_per_split < total_attend) ? (u0 + toks_per_split) : total_attend;
+	const uint32_t hd        = head_dim;
+	const uint32_t gqa_ratio = (n_kv_heads > 0u) ? (n_heads / n_kv_heads) : 1u;
+	const uint32_t kvh       = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
+
+	const uint64_t q_base    = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
+				    static_cast<uint64_t>(h)) * static_cast<uint64_t>(hd);
+	const float   *qh        = q + q_base;
+	const uint32_t *slot_bt  = block_tables +
+				   static_cast<uint64_t>(slot_id) * static_cast<uint64_t>(max_blocks_per_slot);
+	const uint32_t *my_blocks = sel_blocks + static_cast<uint64_t>(t) * static_cast<uint64_t>(max_select_blocks);
+
+	extern __shared__ float sh_o[];
+	__shared__ float sh_m[4];
+	__shared__ float sh_l[4];
+	gqa_sparse_range_accum(qh, k_pool, v_pool, my_blocks, slot_bt, sh_o, sh_m, sh_l,
+			       is_dense, kpool, sel_toks, tail_start, u0, u1,
+			       kvh, n_kv_heads, hd, kv_type_k, kv_type_v,
+			       k_row_bytes, v_row_bytes, scale, warp, lane, n_warps);
+
+	bool  have_m   = false;
+	float m_global = -INFINITY;
+	for (uint32_t k = 0u; k < n_warps; k++) {
+		if (sh_l[k] > 0.0f) {
+			m_global = have_m ? fmaxf(m_global, sh_m[k]) : sh_m[k];
+			have_m = true;
+		}
+	}
+
+	float l_global = 0.0f;
+	float sg_scale[4];
+	for (uint32_t k = 0u; k < n_warps; k++) {
+		if (sh_l[k] > 0.0f) {
+			const float w = expf(sh_m[k] - m_global);
+			sg_scale[k] = w;
+			l_global += sh_l[k] * w;
+		} else {
+			sg_scale[k] = 0.0f;
+		}
+	}
+
+	if (tid == 0u) {
+		splitk_ml[split_idx * 2ull]       = have_m ? m_global : -INFINITY;
+		splitk_ml[split_idx * 2ull + 1ull] = l_global;
+	}
+
+	const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+	float *o_dst = splitk_o + split_idx * static_cast<uint64_t>(hd);
+	for (uint32_t i = tid; i < hd; i += tg_size) {
+		float acc = 0.0f;
+		for (uint32_t k = 0u; k < n_warps; k++)
+			acc = fmaf(sh_o[k * hd + i], sg_scale[k], acc);
+		o_dst[i] = acc * inv_l;
 	}
 }
 

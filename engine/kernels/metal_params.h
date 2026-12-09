@@ -284,7 +284,7 @@ struct QsaSparseAttnParams {
 	cinder_u32 kv_type_v;
 	cinder_u32 k_row_bytes;
 	cinder_u32 v_row_bytes;
-	cinder_u32 pad;
+	cinder_u32 n_splits;
 };
 
 struct PleGateValueParams {
@@ -1299,7 +1299,7 @@ struct MetalFitqMatmulParams {
 	float      unit_f32;
 	cinder_u32 has_bias;
 	cinder_u32 out_signs_phase;
-	cinder_u32 pad0;
+	cinder_u32 x_aligned16;
 };
 
 struct MetalFitqMoeRotateParams {

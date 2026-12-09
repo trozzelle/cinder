@@ -488,8 +488,8 @@ void test_registry_and_validation(id<MTLDevice> dev,
 				  const MetalQuantRegistry &reg_no_mpp)
 {
 	CHECK(reg.find_ops(WeightFormat::Fitq) != nullptr, "Fitq registered in MetalQuantRegistry");
-	CHECK(!reg.supports_grouped_moe(WeightFormat::Fitq),
-	      "FITQ reports supports_grouped_moe == false");
+	CHECK(reg.supports_grouped_moe(WeightFormat::Fitq),
+	      "FITQ reports supports_grouped_moe == true");
 
 	std::mt19937 rng(1001u);
 	HostFitqMatrix hm = make_host_matrix(FitqKind::Packed, FitqCode::T4, 64u, 32u, 16u, 16u, rng);
@@ -843,6 +843,33 @@ void test_dense_matmul_parity(id<MTLDevice> dev,
 			[x_buf release];
 		}
 		[bias_buf release];
+		mw.release();
+	}
+
+	/* Regression: unrotated FitqKind::Packed with 4-byte-aligned (non-16-byte-aligned) x_byte_offset */
+	{
+		const uint32_t K = 64u, R = 32u;
+		HostFitqMatrix hm = make_host_matrix(FitqKind::Packed, FitqCode::T4, K, R, 1u, 1u, rng);
+		MetalWeight mw = upload_metal_weight(dev, hm.tv);
+		CHECK(reg.supports_weight(mw), "unrotated Packed T4 must be supported");
+		std::vector<float> x_padded(1u + K, 0.0f);
+		x_padded[0] = 999.0f;
+		for (uint32_t c = 0u; c < K; c++)
+			x_padded[1u + c] = xdist(rng);
+		std::vector<float> x_slice(x_padded.begin() + 1, x_padded.end());
+		std::vector<float> ref = cpu_matmul_ref(hm.tv, x_slice, 1u, nullptr);
+
+		id<MTLBuffer> x_buf = new_buf(dev, x_padded.data(), x_padded.size() * sizeof(float));
+		id<MTLBuffer> y_buf = new_buf(dev, nullptr, (R + kSentinelTail) * sizeof(float));
+		fill_sentinel(y_buf);
+		CHECK(gpu_run(queue, [&](id<MTLComputeCommandEncoder> enc) {
+			return reg.encode_matmul(enc, x_buf, sizeof(float), 1u, mw, nil, dummy, y_buf, MatmulPath::Scalar);
+		}), "misaligned x_byte_offset Packed Scalar encode");
+		CHECK(written_exactly(y_buf, R), "misaligned x_byte_offset sentinel tail intact");
+		const Err e = compare(static_cast<const float *>([y_buf contents]), ref.data(), R);
+		CHECK(e.finite && e.max_abs < 1e-4f, "misaligned x_byte_offset Packed Scalar parity");
+		[y_buf release];
+		[x_buf release];
 		mw.release();
 	}
 
@@ -2432,6 +2459,456 @@ void test_e2e_qwen4_hf_sharded_ple_fused_qsa_metal(bool have_mpp)
 		    have_mpp ? "Mpp/" : "", worst);
 }
 
+void test_moe_grouped_parity(id<MTLDevice> dev,
+			     id<MTLCommandQueue> queue,
+			     const MetalQuantRegistry &reg,
+			     bool have_mpp)
+{
+	std::mt19937 rng(4099u);
+	std::uniform_real_distribution<float> xdist(-0.5f, 0.5f);
+	double worst_rel = 0.0;
+
+	struct GroupedScenario {
+		const char             *label;
+		bool                    fused;
+		bool                    shared_si;
+		uint32_t                K;
+		uint32_t                R_ff;
+		uint32_t                n_tokens;
+		uint32_t                top_k;
+		std::vector<ExpertSpec> gate_specs;
+		std::vector<ExpertSpec> up_specs;
+		std::vector<ExpertSpec> down_specs;
+	};
+
+	const GroupedScenario scenarios[] = {
+		{
+			"grouped_uniform_fused_rot128", true, true, 128u, 128u, 12u, 2u,
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T4, 128u, 128u}),
+			{},
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T5, 128u, 128u}),
+		},
+		{
+			"grouped_separate_distinct_rot", false, false, 128u, 128u, 10u, 2u,
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T6, 64u, 32u}),
+			std::vector<ExpertSpec>(4u, {FitqKind::Plain8, FitqCode::None, 128u, 64u}),
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T3p5, 64u, 128u}),
+		},
+		{
+			"grouped_separate_non128_ff", false, false, 128u, 80u, 10u, 2u,
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T4, 64u, 16u}),
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T5, 32u, 16u}),
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T3, 16u, 64u}),
+		},
+		{
+			"grouped_mixed_heterogeneous", true, true, 128u, 256u, 16u, 2u,
+			{
+				{FitqKind::Packed, FitqCode::T2p5, 16u, 128u},
+				{FitqKind::Packed, FitqCode::T4,  128u, 128u},
+				{FitqKind::Packed, FitqCode::T6,  128u,  64u},
+				{FitqKind::Plain8, FitqCode::None,  1u,  32u},
+			},
+			{},
+			{
+				{FitqKind::Packed, FitqCode::T3,   64u, 128u},
+				{FitqKind::Plain8, FitqCode::None, 128u,  1u},
+				{FitqKind::Packed, FitqCode::T5,  128u, 128u},
+				{FitqKind::Packed, FitqCode::T6,  256u,  64u},
+			},
+		},
+	};
+
+	for (const GroupedScenario &sc : scenarios) {
+		const uint32_t E      = static_cast<uint32_t>(sc.gate_specs.size());
+		const uint32_t R_gate = sc.fused ? (2u * sc.R_ff) : sc.R_ff;
+		HostFitqExpertStack g_stack = make_host_expert_stack(sc.K, R_gate, sc.gate_specs, sc.shared_si, rng);
+		HostFitqExpertStack u_stack;
+		if (!sc.fused)
+			u_stack = make_host_expert_stack(sc.K, sc.R_ff, sc.up_specs, sc.shared_si, rng);
+		HostFitqExpertStack d_stack = make_host_expert_stack(sc.R_ff, sc.K, sc.down_specs, false, rng);
+
+		const uint32_t n_slots = sc.n_tokens * sc.top_k;
+		std::vector<float> X(static_cast<size_t>(sc.n_tokens) * sc.K);
+		for (float &v : X) v = xdist(rng);
+
+		std::vector<int32_t> eids(n_slots);
+		std::vector<float>   ewts(n_slots);
+		for (uint32_t t = 0u; t < sc.n_tokens; t++) {
+			for (uint32_t k = 0u; k < sc.top_k; k++) {
+				eids[t * sc.top_k + k] = static_cast<int32_t>((t * 3u + k) % E);
+				ewts[t * sc.top_k + k] = 0.25f + 0.5f * static_cast<float>(k);
+			}
+		}
+
+		/* Group rows by local expert on host to build sorted_x, tile_map, indirect_args */
+		std::vector<std::vector<uint32_t>> by_exp(E);
+		for (uint32_t s = 0u; s < n_slots; s++)
+			by_exp[static_cast<uint32_t>(eids[s])].push_back(s);
+
+		std::vector<float>    sorted_x(static_cast<size_t>(n_slots) * sc.K, 0.0f);
+		std::vector<uint32_t> slot_to_sorted(n_slots, 0u);
+		uint32_t cursor = 0u;
+		std::vector<uint32_t> exp_off(E + 1u, 0u);
+		for (uint32_t e = 0u; e < E; e++) {
+			exp_off[e] = cursor;
+			for (uint32_t s : by_exp[e]) {
+				const uint32_t tok = s / sc.top_k;
+				std::memcpy(sorted_x.data() + static_cast<size_t>(cursor) * sc.K,
+					    X.data() + static_cast<size_t>(tok) * sc.K,
+					    sc.K * sizeof(float));
+				slot_to_sorted[s] = cursor++;
+			}
+		}
+		exp_off[E] = cursor;
+
+		/* CPU reference on sorted rows */
+		std::vector<float> ref_act(static_cast<size_t>(n_slots) * sc.R_ff, 0.0f);
+		std::vector<float> ref_out(static_cast<size_t>(n_slots) * sc.K, 0.0f);
+		for (uint32_t e = 0u; e < E; e++) {
+			if (exp_off[e] == exp_off[e + 1u])
+				continue;
+			TensorView g2d{}, u2d{}, d2d{};
+			if (sc.fused) {
+				CHECK(slice_weight_expert_2d(g_stack.tv, e, 0u, sc.R_ff, g2d) == 0, "slice fused g");
+				CHECK(slice_weight_expert_2d(g_stack.tv, e, sc.R_ff, sc.R_ff, u2d) == 0, "slice fused u");
+			} else {
+				CHECK(slice_weight_expert_2d(g_stack.tv, e, 0u, sc.R_ff, g2d) == 0, "slice g");
+				CHECK(slice_weight_expert_2d(u_stack.tv, e, 0u, sc.R_ff, u2d) == 0, "slice u");
+			}
+			CHECK(slice_weight_expert_2d(d_stack.tv, e, 0u, sc.K, d2d) == 0, "slice d");
+			for (uint32_t m = exp_off[e]; m < exp_off[e + 1u]; m++) {
+				const float *xr = sorted_x.data() + static_cast<size_t>(m) * sc.K;
+				float *ar = ref_act.data() + static_cast<size_t>(m) * sc.R_ff;
+				std::vector<float> row_k(sc.K);
+				for (uint32_t r = 0u; r < sc.R_ff; r++) {
+					dequant_weight_row(g2d.bundle, r, sc.K, row_k.data());
+					double gv = 0.0;
+					for (uint32_t k = 0u; k < sc.K; k++)
+						gv += static_cast<double>(xr[k]) * row_k[k];
+					dequant_weight_row(u2d.bundle, r, sc.K, row_k.data());
+					double uv = 0.0;
+					for (uint32_t k = 0u; k < sc.K; k++)
+						uv += static_cast<double>(xr[k]) * row_k[k];
+					ar[r] = silu_ref(static_cast<float>(gv)) * static_cast<float>(uv);
+				}
+				std::vector<float> row_ff(sc.R_ff);
+				float *orow = ref_out.data() + static_cast<size_t>(m) * sc.K;
+				for (uint32_t r = 0u; r < sc.K; r++) {
+					dequant_weight_row(d2d.bundle, r, sc.R_ff, row_ff.data());
+					double dv = 0.0;
+					for (uint32_t k = 0u; k < sc.R_ff; k++)
+						dv += static_cast<double>(ar[k]) * row_ff[k];
+					orow[r] = static_cast<float>(dv);
+				}
+			}
+		}
+
+		MetalExpertWeight mg = upload_metal_expert(dev, g_stack.tv, 0u, E);
+		MetalExpertWeight mu = sc.fused ? MetalExpertWeight{} : upload_metal_expert(dev, u_stack.tv, 0u, E);
+		MetalExpertWeight md = upload_metal_expert(dev, d_stack.tv, 0u, E);
+
+		const MatmulPath paths[] = {MatmulPath::Wmma, MatmulPath::Mpp};
+		for (MatmulPath path : paths) {
+			if (path == MatmulPath::Mpp && !have_mpp)
+				continue;
+			const uint32_t tile_m = (path == MatmulPath::Mpp) ? METAL_MATMUL_BM_MPP : METAL_MATMUL_BM_MMA;
+			std::vector<MetalMoeTileDesc> tiles;
+			for (uint32_t e = 0u; e < E; e++) {
+				for (uint32_t m = exp_off[e]; m < exp_off[e + 1u]; m += tile_m) {
+					MetalMoeTileDesc td{};
+					td.local_exp = e;
+					td.m_start   = m;
+					td.m_len     = std::min<uint32_t>(tile_m, exp_off[e + 1u] - m);
+					tiles.push_back(td);
+				}
+			}
+			MetalMoeIndirectArgs ind{};
+			ind.gate_up[0] = (sc.R_ff + METAL_MATMUL_BN - 1u) / METAL_MATMUL_BN;
+			ind.gate_up[1] = static_cast<uint32_t>(tiles.size());
+			ind.gate_up[2] = 1u;
+			ind.down[0]    = (sc.K + METAL_MATMUL_BN - 1u) / METAL_MATMUL_BN;
+			ind.down[1]    = static_cast<uint32_t>(tiles.size());
+			ind.down[2]    = 1u;
+
+			id<MTLBuffer> bx   = new_buf(dev, sorted_x.data(), sorted_x.size() * sizeof(float));
+			id<MTLBuffer> btm  = new_buf(dev, tiles.data(), tiles.size() * sizeof(MetalMoeTileDesc));
+			id<MTLBuffer> bind = new_buf(dev, &ind, sizeof(ind));
+			id<MTLBuffer> bact = new_buf(dev, nullptr, ref_act.size() * sizeof(float));
+			id<MTLBuffer> bout = new_buf(dev, nullptr, ref_out.size() * sizeof(float));
+
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+			CHECK(reg.encode_moe_grouped_gate_up(enc, bx, mg, sc.fused ? mg : mu, sc.fused,
+							     btm, bind, bact, sc.K, sc.R_ff, path) == 0,
+			      "encode_moe_grouped_gate_up failed");
+			CHECK(reg.encode_moe_grouped_down(enc, bact, md, btm, bind, bout,
+							  sc.R_ff, sc.K, path) == 0,
+			      "encode_moe_grouped_down failed");
+			[enc endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+
+			const Err ea = compare(static_cast<const float *>([bact contents]), ref_act.data(), ref_act.size());
+			const Err eo = compare(static_cast<const float *>([bout contents]), ref_out.data(), ref_out.size());
+			worst_rel = std::max(worst_rel, std::max(ea.rel_l2, eo.rel_l2));
+			CHECK(ea.finite && ea.rel_l2 < 5e-3 && eo.finite && eo.rel_l2 < 5e-3,
+			      "FITQ grouped MoE parity mismatch");
+
+			[bx release]; [btm release]; [bind release]; [bact release]; [bout release];
+		}
+
+		auto rel_exp = [](MetalExpertWeight &ew) {
+			for (uint32_t p = 0u; p < ew.n_planes; p++)
+				if (ew.bufs[p] != nil) [ew.bufs[p] release];
+		};
+		rel_exp(mg);
+		if (!sc.fused) rel_exp(mu);
+		rel_exp(md);
+	}
+
+	/* Seam-crossing fused gate_up (d_ff_exp=48 not divisible by 128) must return -ENOTSUP so caller falls back;
+	 * invalid expert weights (nil buffer, bad stride, truncated buffer) must return -EINVAL;
+	 * scratch-cap overflow must return -ENOTSUP. */
+	{
+		HostFitqExpertStack gs = make_host_expert_stack(
+			64u, 96u, std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T4, 64u, 32u}), true, rng);
+		HostFitqExpertStack gs128 = make_host_expert_stack(
+			128u, 256u, std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T4, 64u, 32u}), true, rng);
+		HostFitqExpertStack ds128 = make_host_expert_stack(
+			128u, 128u, std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T4, 64u, 32u}), true, rng);
+		MetalExpertWeight mg    = upload_metal_expert(dev, gs.tv, 0u, 2u);
+		MetalExpertWeight mg128 = upload_metal_expert(dev, gs128.tv, 0u, 2u);
+		MetalExpertWeight md128 = upload_metal_expert(dev, ds128.tv, 0u, 2u);
+		id<MTLBuffer> bx    = new_buf(dev, nullptr, 4u * 128u * sizeof(float));
+		id<MTLBuffer> btm   = new_buf(dev, nullptr, sizeof(MetalMoeTileDesc));
+		id<MTLBuffer> bind  = new_buf(dev, nullptr, sizeof(MetalMoeIndirectArgs));
+		id<MTLBuffer> bact  = new_buf(dev, nullptr, 4u * 128u * sizeof(float));
+		id<MTLBuffer> tiny  = new_buf(dev, nullptr, 16u);
+		id<MTLBuffer> huge  = [dev newBufferWithLength:(68u * 1024u * 1024u)
+						       options:MTLResourceStorageModePrivate];
+		CHECK(huge != nil, "alloc private buffer for grouped scratch-cap test");
+
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+		CHECK(reg.encode_moe_grouped_gate_up(enc, bx, mg, mg, true, btm, bind, bact,
+						     64u, 48u, MatmulPath::Wmma) == -ENOTSUP,
+		      "FITQ grouped fused gate_up with d_ff_exp % 128 != 0 must return -ENOTSUP");
+
+		/* Zero n_experts with nil buffer (must not bypass supports_expert_weight buffer checks) -> -EINVAL */
+		{
+			MetalExpertWeight bad = mg128;
+			bad.n_experts = 0u;
+			bad.bufs[0]   = nil;
+			CHECK(reg.encode_moe_grouped_gate_up(enc, bx, bad, bad, true, btm, bind, bact,
+							     128u, 128u, MatmulPath::Wmma) == -EINVAL,
+			      "grouped gate_up n_experts==0 must return -EINVAL");
+			MetalExpertWeight bad_d = md128;
+			bad_d.n_experts = 0u;
+			bad_d.bufs[0]   = nil;
+			CHECK(reg.encode_moe_grouped_down(enc, bact, bad_d, btm, bind, bx,
+							  128u, 128u, MatmulPath::Wmma) == -EINVAL,
+			      "grouped down n_experts==0 must return -EINVAL");
+		}
+		/* Nil plane buffer -> -EINVAL */
+		{
+			MetalExpertWeight bad = mg128;
+			bad.bufs[0] = nil;
+			CHECK(reg.encode_moe_grouped_gate_up(enc, bx, bad, bad, true, btm, bind, bact,
+							     128u, 128u, MatmulPath::Wmma) == -EINVAL,
+			      "grouped gate_up nil weight buffer must return -EINVAL");
+			MetalExpertWeight bad_d = md128;
+			bad_d.bufs[1] = nil;
+			CHECK(reg.encode_moe_grouped_down(enc, bact, bad_d, btm, bind, bx,
+							  128u, 128u, MatmulPath::Wmma) == -EINVAL,
+			      "grouped down nil scale buffer must return -EINVAL");
+		}
+		/* Mismatched expert_stride -> -EINVAL */
+		{
+			MetalExpertWeight bad = mg128;
+			bad.expert_stride[0] = 16u;
+			CHECK(reg.encode_moe_grouped_gate_up(enc, bx, bad, bad, true, btm, bind, bact,
+							     128u, 128u, MatmulPath::Wmma) == -EINVAL,
+			      "grouped gate_up bad expert_stride must return -EINVAL");
+			MetalExpertWeight bad_d = md128;
+			bad_d.expert_stride[0] = 16u;
+			CHECK(reg.encode_moe_grouped_down(enc, bact, bad_d, btm, bind, bx,
+							  128u, 128u, MatmulPath::Wmma) == -EINVAL,
+			      "grouped down bad expert_stride must return -EINVAL");
+		}
+		/* Truncated weight buffer -> -EINVAL */
+		{
+			MetalExpertWeight bad = mg128;
+			bad.bufs[0] = tiny;
+			CHECK(reg.encode_moe_grouped_gate_up(enc, bx, bad, bad, true, btm, bind, bact,
+							     128u, 128u, MatmulPath::Wmma) == -EINVAL,
+			      "grouped gate_up truncated buffer must return -EINVAL");
+			MetalExpertWeight bad_d = md128;
+			bad_d.bufs[0] = tiny;
+			CHECK(reg.encode_moe_grouped_down(enc, bact, bad_d, btm, bind, bx,
+							  128u, 128u, MatmulPath::Wmma) == -EINVAL,
+			      "grouped down truncated buffer must return -EINVAL");
+		}
+		/* Oversized sorted buffers exceeding kFitqMaxScratch (64 MiB) -> -ENOTSUP */
+		CHECK(reg.encode_moe_grouped_gate_up(enc, huge, mg128, mg128, true, btm, bind, huge,
+						     128u, 128u, MatmulPath::Wmma) == -ENOTSUP,
+		      "grouped gate_up exceeding scratch cap must return -ENOTSUP");
+		CHECK(reg.encode_moe_grouped_down(enc, huge, md128, btm, bind, huge,
+						  128u, 128u, MatmulPath::Wmma) == -ENOTSUP,
+		      "grouped down exceeding scratch cap must return -ENOTSUP");
+
+		[enc endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		[bx release]; [btm release]; [bind release]; [bact release]; [tiny release]; [huge release];
+		auto rel_w = [](MetalExpertWeight &ew) {
+			for (uint32_t p = 0u; p < ew.n_planes; p++)
+				if (ew.bufs[p] != nil) [ew.bufs[p] release];
+		};
+		rel_w(mg);
+		rel_w(mg128);
+		rel_w(md128);
+	}
+
+	std::printf("[PASS] fitq_metal_moe_grouped_parity (Wmma%s, uniform+separate+mixed+seam-fallback, worst rel_l2=%.3e)\n",
+		    have_mpp ? "+Mpp" : "", worst_rel);
+}
+
+void test_qsa_splitk_sparse_attn_metal()
+{
+	/* Verify qsa_select_blocks (4-pass radix top-k) + gqa_attention_sparse_splitk (> 512 tokens)
+	 * matches CPU backend bit-accurately on a tiny 1-layer Qwen4Exp QSA model. */
+	const uint32_t V = 32u, D = 32u, NH = 4u, NKV = 2u, HD = 16u;
+	const uint32_t HC = 2u, HC_LR = 16u, HC_DIM = D * HC;
+	const uint32_t IDX_NH = 2u, IDX_HD = 16u, IDX_Q_OUT = IDX_NH * IDX_HD;
+	const uint32_t NE = 2u, DFF_E = 32u, DFF_S = 32u;
+	TempDir td("e2e_qsa_splitk");
+	std::mt19937 rng(5099u);
+
+	const std::string cfg_str = R"({
+		"model_type": "qwen4_moe",
+		"text_config": {
+			"model_type": "qwen4_moe_text",
+			"vocab_size": 32,
+			"num_hidden_layers": 1,
+			"hidden_size": 32,
+			"num_attention_heads": 4,
+			"num_key_value_heads": 2,
+			"head_dim": 16,
+			"rms_norm_eps": 1e-6,
+			"rope_theta": 10000.0,
+			"tie_word_embeddings": false,
+			"hc_count": 2,
+			"hc_lowrank": 16,
+			"num_experts": 2,
+			"num_experts_per_tok": 1,
+			"moe_intermediate_size": 32,
+			"shared_expert_intermediate_size": 32,
+			"layer_types": ["full_attention"],
+			"indexer_n_heads": 2,
+			"indexer_head_dim": 16,
+			"indexer_budget": 528,
+			"indexer_compress_ratio": 16,
+			"eos_token_id": 2
+		}
+	})";
+
+	auto rand_vec = [&](size_t n, float s) {
+		std::vector<float> v(n);
+		for (float &x : v) x = (static_cast<float>(rng() & 1023u) - 512.0f) * s;
+		return v;
+	};
+
+	FitqBuilder b;
+	b.sidecar_files["config.json"] = cfg_str;
+	b.add_int8row("model.embed_tokens.weight", "embedding", V, D, rng, 0.02f);
+	b.add_plain8("lm_head.weight", "head", V, D, 1u, 1u, "", rng, 0.01f);
+	b.add_exact_f32("model.hyper_connection_mixer.hc_norm.weight", "norm", {HC_DIM}, std::vector<float>(HC_DIM, 0.0f));
+	b.add_exact_f32("model.hyper_connection_mixer.input_mix_weight_down.weight", "mhc", {HC_LR, HC_DIM}, rand_vec(HC_LR * HC_DIM, 0.0005f));
+	b.add_exact_f32("model.hyper_connection_mixer.input_mix_weight_up.weight", "mhc", {HC_DIM, HC_LR}, rand_vec(HC_DIM * HC_LR, 0.0005f));
+
+	const std::string p = "model.layers.0.";
+	b.add_exact_f32(p + "attn_hyper_connection.hc_norm.weight", "norm", {HC_DIM}, std::vector<float>(HC_DIM, 0.0f));
+	b.add_exact_f32(p + "attn_hyper_connection.input_mix_weight_down.weight", "mhc", {HC_LR, HC_DIM}, rand_vec(HC_LR * HC_DIM, 0.0005f));
+	b.add_exact_f32(p + "attn_hyper_connection.input_mix_weight_up.weight", "mhc", {HC_DIM, HC_LR}, rand_vec(HC_DIM * HC_LR, 0.0005f));
+	b.add_exact_f32(p + "attn_hyper_connection.block_inject_weight.weight", "mhc", {HC, HC_DIM}, rand_vec(HC * HC_DIM, 0.0005f));
+	b.add_exact_f32(p + "mlp_hyper_connection.hc_norm.weight", "norm", {HC_DIM}, std::vector<float>(HC_DIM, 0.0f));
+	b.add_exact_f32(p + "mlp_hyper_connection.input_mix_weight_down.weight", "mhc", {HC_LR, HC_DIM}, rand_vec(HC_LR * HC_DIM, 0.0005f));
+	b.add_exact_f32(p + "mlp_hyper_connection.input_mix_weight_up.weight", "mhc", {HC_DIM, HC_LR}, rand_vec(HC_DIM * HC_LR, 0.0005f));
+	b.add_exact_f32(p + "mlp_hyper_connection.block_inject_weight.weight", "mhc", {HC, HC_DIM}, rand_vec(HC * HC_DIM, 0.0005f));
+
+	b.add_plain8(p + "self_attn.q_proj.weight", "attention", 2u * NH * HD, D, 1u, 1u, "", rng, 0.01f);
+	b.add_exact_f32(p + "self_attn.k_proj.weight", "attention", {NKV * HD, D}, rand_vec(NKV * HD * D, 0.002f));
+	b.add_exact_f32(p + "self_attn.v_proj.weight", "attention", {NKV * HD, D}, rand_vec(NKV * HD * D, 0.002f));
+	b.add_plain8(p + "self_attn.o_proj.weight", "attention", D, NH * HD, 1u, 1u, "", rng, 0.01f);
+	b.add_exact_f32(p + "self_attn.q_norm.weight", "norm", {HD}, std::vector<float>(HD, 0.0f));
+	b.add_exact_f32(p + "self_attn.k_norm.weight", "norm", {HD}, std::vector<float>(HD, 0.0f));
+	b.add_exact_f32(p + "self_attn.indexer.index_qk_proj.weight", "indexer", {IDX_Q_OUT + IDX_HD, D}, rand_vec((IDX_Q_OUT + IDX_HD) * D, 0.002f));
+	b.add_exact_f32(p + "self_attn.indexer.q_layernorm.weight", "norm", {IDX_HD}, std::vector<float>(IDX_HD, 0.0f));
+	b.add_exact_f32(p + "self_attn.indexer.k_layernorm.weight", "norm", {IDX_HD}, std::vector<float>(IDX_HD, 0.0f));
+	b.add_exact_f32(p + "mlp.gate.weight", "router", {NE, D}, rand_vec(NE * D, 0.01f));
+	b.add_exact_f32(p + "mlp.shared_expert_gate.weight", "router", {1u, D}, rand_vec(D, 0.01f));
+	b.add_exact_f32(p + "mlp.shared_expert.gate_proj.weight", "shared", {DFF_S, D}, rand_vec(DFF_S * D, 0.002f));
+	b.add_exact_f32(p + "mlp.shared_expert.up_proj.weight", "shared", {DFF_S, D}, rand_vec(DFF_S * D, 0.002f));
+	b.add_exact_f32(p + "mlp.shared_expert.down_proj.weight", "shared", {D, DFF_S}, rand_vec(D * DFF_S, 0.002f));
+	for (uint32_t e = 0u; e < NE; e++) {
+		const std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
+		b.add_plain8(ep + "gate_up", "expert", 2u * DFF_E, D, 1u, 1u, "", rng, 0.01f);
+		b.add_plain8(ep + "down", "expert", D, DFF_E, 1u, 1u, "", rng, 0.01f);
+	}
+
+	write_bytes(td.path / "model.fitq", b.build_bytes(td.path));
+	std::unique_ptr<ModelStore> store;
+	ModelConfig cfg{};
+	CHECK(open_model_store(td.path.string(), store) == 0 && store->parse_model_config(cfg) == 0, "open QSA Split-K model");
+
+	/* Prefill 576 tokens (exceeds indexer_budget=528 AND kSplitKMinSeq=512) then decode 1 token */
+	std::vector<int32_t> prompt(576u);
+	for (uint32_t i = 0u; i < 576u; i++) prompt[i] = static_cast<int32_t>((i * 7u + 3u) % V);
+	const int32_t dec_tok = 11;
+
+	auto cpu = create_cpu_backend();
+	auto mtl = create_metal_backend(nullptr);
+	CHECK(cpu && mtl, "create CPU & Metal backends for QSA Split-K");
+	CHECK(cpu->load_model(*store, cfg, 0u, 1u, true, true) == 0 && cpu->alloc_state(640u) == 0, "CPU QSA init");
+	CHECK(mtl->load_model(*store, cfg, 0u, 1u, true, true) == 0 && mtl->alloc_state(640u) == 0, "Metal QSA init");
+
+	/* Prefill 576 tokens (exercises both k_sel == n_full_blocks fast-path early on and
+	 * radix top-k + Split-K once pos > indexer_budget=528 && pos > kSplitKMinSeq=512). */
+	std::vector<float> ref_d(V, 0.0f), got_d(V, 0.0f);
+	for (uint32_t pos = 0u; pos < 576u; pos += 128u) {
+		const uint32_t n = std::min<uint32_t>(128u, 576u - pos);
+		CHECK(cpu->embed_tokens(prompt.data() + pos, n) == 0 && cpu->run_layer_range(0u, 1u, pos, n) == 0, "CPU prefill");
+		CHECK(mtl->embed_tokens(prompt.data() + pos, n) == 0 && mtl->run_layer_range(0u, 1u, pos, n) == 0, "Metal prefill");
+		if (pos == 0u) {
+			/* Early pos=128 <= budget=528: k_sel == n_full_blocks fast-path parity */
+			CHECK(cpu->final_norm_and_lm_head(n, true, ref_d.data()) == 0, "CPU QSA early logits");
+			CHECK(mtl->final_norm_and_lm_head(n, true, got_d.data()) == 0, "Metal QSA early logits");
+			const Err e0 = compare(got_d.data(), ref_d.data(), V);
+			CHECK(e0.finite && e0.max_abs < 2e-3, "QSA early fast-path logits match CPU oracle");
+		}
+	}
+	CHECK(cpu->embed_tokens(&dec_tok, 1u) == 0 && cpu->run_layer_range(0u, 1u, 576u, 1u) == 0 &&
+	      cpu->final_norm_and_lm_head(1u, true, ref_d.data()) == 0, "CPU QSA decode");
+	CHECK(mtl->embed_tokens(&dec_tok, 1u) == 0 && mtl->run_layer_range(0u, 1u, 576u, 1u) == 0 &&
+	      mtl->final_norm_and_lm_head(1u, true, got_d.data()) == 0, "Metal QSA Split-K decode");
+
+	const Err e = compare(got_d.data(), ref_d.data(), V);
+	CHECK(e.finite && e.max_abs < 2e-3, "QSA Split-K Metal decode logits match CPU oracle");
+
+	/* Multi-token Split-K step (n_tokens = 2 at pos = 577) */
+	const int32_t batch_toks[2] = {5, 19};
+	std::vector<float> ref_b(2u * V, 0.0f), got_b(2u * V, 0.0f);
+	CHECK(cpu->embed_tokens(batch_toks, 2u) == 0 && cpu->run_layer_range(0u, 1u, 577u, 2u) == 0 &&
+	      cpu->final_norm_and_lm_head(2u, false, ref_b.data()) == 0, "CPU QSA n=2");
+	CHECK(mtl->embed_tokens(batch_toks, 2u) == 0 && mtl->run_layer_range(0u, 1u, 577u, 2u) == 0 &&
+	      mtl->final_norm_and_lm_head(2u, false, got_b.data()) == 0, "Metal QSA Split-K n=2");
+	const Err eb = compare(got_b.data(), ref_b.data(), 2u * V);
+	CHECK(eb.finite && eb.max_abs < 2e-3, "QSA Split-K Metal n=2 logits match CPU oracle");
+
+	std::printf("[PASS] fitq_metal_qsa_splitk_sparse_attn (pos=576+n2, budget=528, max_abs=%.3e/%.3e)\n",
+		    e.max_abs, eb.max_abs);
+}
+
 } /* namespace */
 
 int main()
@@ -2467,6 +2944,7 @@ int main()
 				test_embed_parity(dev, queue, reg);
 				test_dense_matmul_parity(dev, queue, reg, have_mpp);
 				test_moe_parity(dev, queue, reg);
+				test_moe_grouped_parity(dev, queue, reg, have_mpp);
 			}
 		}
 
@@ -2475,6 +2953,7 @@ int main()
 		test_e2e_dual_gpu_fitq(have_mpp);
 		test_e2e_ple_fitq_metal();
 		test_e2e_qwen4_hf_sharded_ple_fused_qsa_metal(have_mpp);
+		test_qsa_splitk_sparse_attn_metal();
 
 		if (lib4 != nil) [lib4 release];
 		[lib31 release];

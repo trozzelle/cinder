@@ -17,19 +17,26 @@
 
 namespace cinder {
 
-/* Kernel handles resolved from the HSACO by load_functions (all 9 or none) plus
+/* Kernel handles resolved from the HSACO by load_functions (all 16 or none) plus
  * fixed pointer-invariant bounded device scratch allocated once at load_functions()
  * time so HIP Graph decode capture and replay never allocate or free GPU memory. */
 struct FitqHipState {
-	hipFunction_t fn_rotate_in       = nullptr; /* fitq_rotate_in */
-	hipFunction_t fn_rotate_out      = nullptr; /* fitq_rotate_out */
-	hipFunction_t fn_embed_int8row   = nullptr; /* embed_lookup_fitq_int8row */
-	hipFunction_t fn_embed_packedrow = nullptr; /* embed_lookup_fitq_packedrow */
-	hipFunction_t fn_gemv            = nullptr; /* matmul_fitq_gemv */
-	hipFunction_t fn_wmma            = nullptr; /* matmul_fitq_wmma */
-	hipFunction_t fn_rotate_in_moe   = nullptr; /* fitq_rotate_in_moe */
-	hipFunction_t fn_moe_gu          = nullptr; /* moe_gate_up_swiglu_fitq */
-	hipFunction_t fn_moe_down        = nullptr; /* moe_down_weighted_reduce_fitq */
+	hipFunction_t fn_rotate_in              = nullptr; /* fitq_rotate_in */
+	hipFunction_t fn_rotate_out             = nullptr; /* fitq_rotate_out */
+	hipFunction_t fn_embed_int8row          = nullptr; /* embed_lookup_fitq_int8row */
+	hipFunction_t fn_embed_packedrow        = nullptr; /* embed_lookup_fitq_packedrow */
+	hipFunction_t fn_gemv                   = nullptr; /* matmul_fitq_gemv */
+	hipFunction_t fn_wmma                   = nullptr; /* matmul_fitq_wmma */
+	hipFunction_t fn_rotate_in_moe          = nullptr; /* fitq_rotate_in_moe */
+	hipFunction_t fn_moe_gu_gemv            = nullptr; /* moe_gate_up_gemv_fitq */
+	hipFunction_t fn_moe_gu                 = nullptr; /* moe_gate_up_swiglu_fitq */
+	hipFunction_t fn_moe_down_gemv          = nullptr; /* moe_down_gemv_fitq */
+	hipFunction_t fn_moe_down               = nullptr; /* moe_down_weighted_reduce_fitq */
+	hipFunction_t fn_rotate_in_grouped      = nullptr; /* fitq_rotate_in_grouped */
+	hipFunction_t fn_moe_grouped_gu_wmma    = nullptr; /* moe_grouped_gate_up_fitq_wmma */
+	hipFunction_t fn_moe_grouped_gu_epilogue = nullptr; /* moe_grouped_gate_up_swiglu_epilogue_fitq */
+	hipFunction_t fn_moe_grouped_down_wmma  = nullptr; /* moe_grouped_down_fitq_wmma */
+	hipFunction_t fn_rotate_out_grouped     = nullptr; /* fitq_rotate_out_grouped */
 
 	HipQuantDeviceOps dev_ops{};
 	bool              has_dev_ops   = false;
