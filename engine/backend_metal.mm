@@ -733,13 +733,19 @@ public:
 				}
 			}
 
-			/* Lazy mmap-backed PLE table on host (NEVER uploaded to Metal VRAM) */
+			/* Lazy mmap-backed PLE table on host (NEVER uploaded to Metal VRAM; format-agnostic WeightBundle) */
 			if (manifest.has_ple_table) {
-				ple_table_data_      = manifest.ple_table->data;
-				ple_table_type_      = manifest.ple_table->type;
-				ple_table_row_bytes_ = static_cast<uint32_t>(manifest.ple_table_row_bytes);
-				ple_table_rows_      = manifest.ple_table->dims[1];
-				ple_table_scale_     = manifest.ple_table_scale;
+				rc = gguf.materialize_bundle(*manifest.ple_table, ple_table_scratch_,
+							     ple_table_bundle_, nullptr);
+				if (rc != 0)
+					goto fail;
+				rc = validate_materialized_weight_bundle(ple_table_bundle_,
+									 cfg_.ple_head_dim,
+									 manifest.ple_table->dims[1]);
+				if (rc != 0)
+					goto fail;
+				ple_table_rows_  = manifest.ple_table->dims[1];
+				ple_table_scale_ = manifest.ple_table_scale;
 			}
 
 			layers_.resize(manifest.layers.size());
@@ -1143,7 +1149,7 @@ public:
 			return 0;
 
 		float *dst_all = static_cast<float *>([ple_emb_buf_ contents]);
-		if (!ple_table_data_ || ple_table_rows_ == 0u) {
+		if (!ple_table_bundle_.materialized || ple_table_bundle_.n_planes == 0u || ple_table_rows_ == 0u) {
 			std::memset(dst_all, 0, total_floats * sizeof(float));
 			return 0;
 		}
@@ -1156,10 +1162,10 @@ public:
 				const auto &hist = ple_token_history_slots_[items[t].slot_id];
 				const uint32_t p = items[t].pos;
 				float *tok_dst = layer_dst + static_cast<size_t>(t) * emb_dim;
-				rc = gather_ple_ngram_embeddings(cfg_, hist, p, 1u,
-								 pl_idx, ple_table_type_, ple_table_data_,
-								 ple_table_rows_, ple_table_row_bytes_,
-								 ple_table_scale_, tok_dst);
+				rc = gather_ple_ngram_embeddings_bundle(cfg_, hist, p, 1u,
+									pl_idx, ple_table_bundle_,
+									ple_table_rows_, ple_table_scale_,
+									tok_dst);
 				if (rc != 0)
 					return rc;
 			}
@@ -3687,11 +3693,10 @@ private:
 		mtp_.enorm_dim = 0u;
 		mtp_.hnorm_dim = 0u;
 
-		ple_table_data_      = nullptr;
-		ple_table_type_      = GgmlType::Unknown;
-		ple_table_row_bytes_ = 0u;
-		ple_table_rows_      = 0u;
-		ple_table_scale_     = 1.0f;
+		ple_table_bundle_ = WeightBundle{};
+		ple_table_scratch_.clear();
+		ple_table_rows_   = 0u;
+		ple_table_scale_  = 1.0f;
 		state_coord_.reset_all_metadata();
 	}
 
@@ -8606,11 +8611,10 @@ private:
 	size_t      mtp_h_cap_             = 0u;
 
 	/* Lazy host-mmap PLE table view (NEVER uploaded to Metal) */
-	const uint8_t     *ple_table_data_      = nullptr;
-	GgmlType           ple_table_type_      = GgmlType::Unknown;
-	uint32_t           ple_table_row_bytes_ = 0u;
-	uint64_t           ple_table_rows_      = 0u;
-	float              ple_table_scale_     = 1.0f;
+	WeightBundle                      ple_table_bundle_{};
+	std::vector<std::vector<uint8_t>> ple_table_scratch_;
+	uint64_t                          ple_table_rows_  = 0u;
+	float                             ple_table_scale_ = 1.0f;
 	std::vector<std::vector<int32_t>> ple_token_history_slots_;
 
 	/* Weights & state */

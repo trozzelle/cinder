@@ -255,7 +255,6 @@ struct ModelWeightManifest {
 	/* Host mmap-backed lazy PLE embedding table */
 	bool              has_ple_table       = false;
 	const TensorView *ple_table           = nullptr;
-	size_t            ple_table_row_bytes = 0u;
 	float             ple_table_scale     = 1.0f;
 
 	std::vector<LayerWeightManifest> layers;

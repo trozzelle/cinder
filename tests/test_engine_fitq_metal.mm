@@ -34,6 +34,7 @@
 #include "model_store.h"
 #include "quant_fitq.h"
 #include "quant_format.h"
+#include "scheduler.h"
 #include "metal_ops_embedded.inc"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -790,8 +791,9 @@ void test_dense_matmul_parity(id<MTLDevice> dev,
 			CHECK(gpu_run(queue, [&](id<MTLComputeCommandEncoder> enc) {
 				return reg.encode_matmul(enc, x_buf, 0u, 1u, mw, nil, dummy, y_buf, MatmulPath::Scalar);
 			}), pm.label);
+			CHECK(written_exactly(y_buf, R), pm.label);
 			const Err e = compare(static_cast<const float *>([y_buf contents]), ref.data(), R);
-			CHECK(e.max_abs < 1e-3f && e.rel_l2 < 1e-4f, pm.label);
+			CHECK(e.finite && e.max_abs < 1e-3f && e.rel_l2 < 1e-4f, pm.label);
 			[y_buf release];
 			mw.release();
 		}
@@ -1856,6 +1858,388 @@ void test_e2e_qwen35_moe_mixed(bool have_mpp)
 	run_e2e_paths("qwen35moe_mixed", *store, mcfg, L, V, prefill, 15, have_mpp);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Test 6: DualGpuEngine heterogeneous Metal+CPU FITQ parity (all topologies) */
+/* -------------------------------------------------------------------------- */
+
+void test_e2e_dual_gpu_fitq(bool have_mpp)
+{
+	(void)have_mpp;
+	const uint32_t V = 64u, D = 64u, NH = 4u, NKV = 2u, HD = 16u;
+	const uint32_t NE = 4u, DFF_E = 64u, DFF_S = 64u, L = 2u;
+	TempDir td("dual_gpu_fitq");
+	std::mt19937 rng(7007u);
+
+	const std::string cfg_str = R"({
+		"model_type": "qwen3_5_moe",
+		"text_config": {
+			"model_type": "qwen3_5_moe_text",
+			"vocab_size": 64,
+			"hidden_size": 64,
+			"num_hidden_layers": 2,
+			"num_attention_heads": 4,
+			"num_key_value_heads": 2,
+			"head_dim": 16,
+			"rms_norm_eps": 1e-6,
+			"rope_theta": 10000.0,
+			"tie_word_embeddings": false,
+			"num_experts": 4,
+			"num_experts_per_tok": 2,
+			"moe_intermediate_size": 64,
+			"shared_expert_intermediate_size": 64,
+			"full_attention_interval": 1,
+			"layer_types": ["full_attention", "full_attention"]
+		}
+	})";
+
+	/* Minimal HF BPE tokenizer covering all 64 vocab IDs so DualGpuEngine::init() loads end-to-end */
+	std::string vocab_json = "{";
+	for (uint32_t i = 0u; i < V; i++) {
+		if (i > 0u) vocab_json += ",";
+		vocab_json += "\"t" + std::to_string(i) + "\":" + std::to_string(i);
+	}
+	vocab_json += "}";
+	const std::string tok_json =
+		"{\"model\":{\"type\":\"BPE\",\"vocab\":" + vocab_json + ",\"merges\":[]},\"added_tokens\":[]}";
+	const std::string tok_cfg = "{\"bos_token\":\"t0\",\"eos_token\":\"t63\"}";
+
+	FitqBuilder b;
+	b.layers_pfx  = "model.language_model.layers.";
+	b.experts_pfx = "mlp.experts";
+	b.embed_name  = "model.language_model.embed_tokens.weight";
+	b.head_name   = "lm_head.weight";
+	b.sidecar_files["config.json"]           = cfg_str;
+	b.sidecar_files["tokenizer.json"]        = tok_json;
+	b.sidecar_files["tokenizer_config.json"] = tok_cfg;
+
+	b.add_signs("s_head", D, 64u, rng);
+	b.add_packedrow(b.embed_name, "embedding", "t3p5", V, D, rng, 0.03f);
+	b.add_plain8(b.head_name, "head", V, D, 64u, 1u, "s_head", rng, 0.004f);
+	b.add_exact_f32("model.language_model.norm.weight", "norm", {D}, std::vector<float>(D, 0.0f));
+
+	const char *gu_codes[4] = {"t2p5", "t3p5", "t4", "plain8"};
+	const uint32_t gu_ro[4] = {16u, 32u, 1u, 16u};
+	for (uint32_t l = 0u; l < L; l++) {
+		const std::string lp = b.layers_pfx + std::to_string(l) + ".";
+		const std::string sp = "L" + std::to_string(l) + "_";
+		b.add_signs(sp + "attn", D, 64u, rng);
+		b.add_signs(sp + "o", NH * HD, 64u, rng);
+		b.add_signs(sp + "exp_gu", D, 64u, rng);
+		b.add_signs(sp + "sh_dn", DFF_S, 64u, rng);
+
+		b.add_exact_f32(lp + "input_layernorm.weight", "norm", {D}, std::vector<float>(D, 0.0f));
+		b.add_exact_f32(lp + "post_attention_layernorm.weight", "norm", {D}, std::vector<float>(D, 0.0f));
+		b.add_exact_f32(lp + "self_attn.q_norm.weight", "norm", {HD}, std::vector<float>(HD, 0.0f));
+		b.add_exact_f32(lp + "self_attn.k_norm.weight", "norm", {HD}, std::vector<float>(HD, 0.0f));
+
+		b.add_packed(lp + "self_attn.q_proj.weight", "attn", "t4",   2u * NH * HD, D, 64u, 32u, sp + "attn", rng);
+		b.add_packed(lp + "self_attn.k_proj.weight", "attn", "t3",   NKV * HD,     D, 64u, 16u, sp + "attn", rng);
+		b.add_packed(lp + "self_attn.v_proj.weight", "attn", "t5",   NKV * HD,     D, 64u, 16u, sp + "attn", rng);
+		b.add_packed(lp + "self_attn.o_proj.weight", "attn", "t3p5", D,      NH * HD, 64u, 32u, sp + "o", rng);
+
+		std::vector<float> router(NE * D);
+		for (float &v : router) v = (static_cast<float>(rng() & 1023u) - 512.0f) * 0.002f;
+		b.add_exact_f32(lp + "mlp.gate.weight", "router", {NE, D}, router);
+		std::vector<float> sg(D);
+		for (float &v : sg) v = (static_cast<float>(rng() & 1023u) - 512.0f) * 0.002f;
+		b.add_exact_f32(lp + "mlp.shared_expert_gate.weight", "router", {1u, D}, sg);
+		b.add_packed(lp + "mlp.shared_expert.gate_proj.weight", "shared", "t4", DFF_S, D, 64u, 32u, sp + "exp_gu", rng);
+		b.add_packed(lp + "mlp.shared_expert.up_proj.weight",   "shared", "t4", DFF_S, D, 64u, 32u, sp + "exp_gu", rng);
+		b.add_packed(lp + "mlp.shared_expert.down_proj.weight", "shared", "t4", D, DFF_S, 64u, 32u, sp + "sh_dn", rng);
+
+		for (uint32_t e = 0u; e < NE; e++) {
+			const std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
+			if (e < 3u)
+				b.add_packed(ep + "gate_up", "expert", gu_codes[e], 2u * DFF_E, D, 64u, gu_ro[e], sp + "exp_gu", rng);
+			else
+				b.add_plain8(ep + "gate_up", "expert", 2u * DFF_E, D, 64u, gu_ro[e], sp + "exp_gu", rng);
+			const std::string s_dn = sp + "exp_dn_" + std::to_string(e);
+			const uint32_t dn_ri = (e == 2u) ? 1u : 16u;
+			if (dn_ri > 1u) b.add_signs(s_dn, DFF_E, dn_ri, rng);
+			if (e == 3u)
+				b.add_plain8(ep + "down", "expert", D, DFF_E, dn_ri, 16u, s_dn, rng);
+			else
+				b.add_packed(ep + "down", "expert", gu_codes[e], D, DFF_E, dn_ri, (e == 1u ? 1u : 16u), s_dn, rng);
+		}
+	}
+
+	write_bytes(td.path / "model.fitq", b.build_bytes(td.path));
+
+	const std::vector<int32_t> prompt = {1, 5, 9, 13, 17, 21};
+	const uint32_t gen_n = 4u;
+
+	auto run_mode = [&](ExecMode mode, GpuChoice a, GpuChoice b_gpu, uint32_t split_l,
+			    RunStats &st, const char *label) -> bool {
+		EngineOptions o;
+		o.mode               = mode;
+		o.model_path         = td.path.string();
+		o.first_gpu          = a;
+		o.second_gpu         = b_gpu;
+		o.prefill_gpu        = a;
+		o.decode_gpu         = b_gpu;
+		o.split_layer        = split_l;
+		o.expert_ratio       = 0.5f;
+		o.context_len        = 64u;
+		o.max_tokens         = gen_n;
+		o.temperature        = 0.0f;
+		o.dump_logits        = true;
+		o.wire_f32           = true;
+		o.prefix_cache_slots = 0u;
+		o.matmul_path        = MatmulPath::Scalar;
+		DualGpuEngine eng;
+		std::string err;
+		int rc = eng.init(o, &err);
+		if (rc == 0)
+			rc = eng.generate(prompt, gen_n, st, nullptr, &err);
+		if (rc != 0) {
+			std::fprintf(stderr, "[FAIL] dual_gpu_fitq %s: rc=%d (%s)\n", label, rc, err.c_str());
+			g_fails++;
+			return false;
+		}
+		return true;
+	};
+
+	RunStats ref_st{};
+	CHECK(run_mode(ExecMode::SingleCpu, GpuChoice::Cpu, GpuChoice::Cpu, 0u, ref_st, "single-cpu"),
+	      "dual_gpu_fitq single-cpu failed");
+	CHECK(ref_st.generated_ids.size() == gen_n && ref_st.last_logits.size() == V,
+	      "dual_gpu_fitq ref output shape");
+
+	struct Topo { const char *name; ExecMode mode; GpuChoice a; GpuChoice b; uint32_t split_l; };
+	const Topo topos[] = {
+		{"single-metal",   ExecMode::SingleMetal,   GpuChoice::Metal, GpuChoice::Metal, 0u},
+		{"layer-split",    ExecMode::LayerSplit,    GpuChoice::Metal, GpuChoice::Cpu,   1u},
+		{"expert-split",   ExecMode::ExpertSplit,   GpuChoice::Metal, GpuChoice::Cpu,   0u},
+		{"prefill-decode", ExecMode::PrefillDecode, GpuChoice::Metal, GpuChoice::Cpu,   0u},
+	};
+	double worst = 0.0;
+	for (const Topo &tp : topos) {
+		RunStats got{};
+		CHECK(run_mode(tp.mode, tp.a, tp.b, tp.split_l, got, tp.name), tp.name);
+		CHECK(got.generated_ids == ref_st.generated_ids, tp.name);
+		const Err e = compare(got.last_logits.data(), ref_st.last_logits.data(), V);
+		worst = std::max(worst, e.max_abs);
+		CHECK(e.finite && e.max_abs < 1e-3, tp.name);
+	}
+	std::printf("[PASS] fitq_metal_dual_gpu_topologies (single-metal/layer-split/expert-split/prefill-decode == single-cpu, worst=%.3e)\n",
+		    worst);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 7: MetalBackend vs CpuRefBackend Qwen4Exp FITQ PackedRow PLE table    */
+/* -------------------------------------------------------------------------- */
+
+void test_e2e_ple_fitq_metal()
+{
+	std::mt19937 rng(8008u);
+	const uint32_t V = 32u, D = 32u, NH = 2u, NKV = 2u, HD = 16u;
+	const uint32_t HC = 2u, HC_LR = 16u, HC_DIM = D * HC;
+	const uint32_t ple_ng = 3u, ple_hpg = 2u, ple_nh = 4u, ple_hd = 32u, ple_rows = 64u;
+	const uint32_t PLE_IN = ple_nh * ple_hd, PLE_CK = 4u;
+	const uint32_t NE = 4u, TK = 2u, DFF_E = 32u, DFF_S = 32u;
+	const float ple_scale = 1.5f;
+
+	class MemPleFitqStore final : public ModelStore {
+	public:
+		ModelConfig cfg;
+		bool        return_unmaterialized_ple = false;
+		std::vector<std::unique_ptr<std::vector<uint8_t>>> blobs;
+		std::unordered_map<std::string, TensorView> views;
+
+		void add_f32(const std::string &name, std::vector<uint64_t> dims, std::vector<float> vals)
+		{
+			auto b = std::make_unique<std::vector<uint8_t>>(vals.size() * sizeof(float));
+			std::memcpy(b->data(), vals.data(), b->size());
+			TensorView tv{};
+			tv.name = name; tv.format = WeightFormat::GgmlBlock; tv.type = GgmlType::F32;
+			tv.ndims = static_cast<uint32_t>(dims.size());
+			for (size_t i = 0u; i < dims.size(); i++) tv.dims[i] = dims[i];
+			for (size_t i = dims.size(); i < 4u; i++) tv.dims[i] = 1u;
+			tv.data = b->data(); tv.nbytes = b->size();
+			blobs.push_back(std::move(b));
+			views.emplace(name, std::move(tv));
+		}
+		void add_fitq_packedrow(const std::string &name, uint32_t K, uint32_t R, std::mt19937 &rgen)
+		{
+			const FitqCodeSpec *t4 = fitq_code_spec(FitqCode::T4);
+			const uint32_t S = fitq_packedrow_row_words(*t4, K);
+			auto b0 = std::make_unique<std::vector<uint8_t>>(static_cast<size_t>(R) * S * 4u, 0u);
+			for (size_t i = 0u; i < b0->size(); i += 4u) {
+				uint32_t v = rgen();
+				std::memcpy(b0->data() + i, &v, 4u);
+			}
+			auto b1 = std::make_unique<std::vector<uint8_t>>(static_cast<size_t>(R) * 2u, 0u);
+			for (uint32_t r = 0u; r < R; r++) {
+				uint16_t h = f32_to_f16_bits(0.08f + 0.004f * static_cast<float>(r % 13u));
+				std::memcpy(b1->data() + r * 2u, &h, 2u);
+			}
+			TensorView tv{};
+			tv.name = name; tv.format = WeightFormat::Fitq; tv.type = GgmlType::Unknown;
+			tv.ndims = 2u; tv.dims[0] = K; tv.dims[1] = R; tv.dims[2] = 1u; tv.dims[3] = 1u;
+			tv.data = b0->data(); tv.nbytes = b0->size();
+			WeightBundle &wb = tv.bundle;
+			wb.format = WeightFormat::Fitq; wb.ggml_type = GgmlType::Unknown;
+			wb.n_planes = 2u; wb.bits = t4->bits_half / 2u; wb.materialized = true;
+			wb.format_flags = fitq_pack_flags(FitqKind::PackedRow, FitqCode::T4, 0u, 0u, false, false, false);
+			wb.format_meta[0] = fitq_pack_meta0(0x3DF62ACFu, S);
+			wb.planes[0] = {b0->data(), b0->size(), S * 4u, 0u, PlaneDtype::U32, PlaneLayout::RowMajor, 0u, 0u, 0u};
+			wb.planes[1] = {b1->data(), b1->size(), 2u, 0u, PlaneDtype::F16, PlaneLayout::OutputVec, 0u, 0u, 0u};
+			blobs.push_back(std::move(b0));
+			blobs.push_back(std::move(b1));
+			views.emplace(name, std::move(tv));
+		}
+
+		bool is_open() const override { return true; }
+		size_t file_size() const override { return 0u; }
+		size_t shard_count() const override { return 1u; }
+		const TensorView *find_tensor(const std::string &name) const override
+		{
+			auto it = views.find(name);
+			return it == views.end() ? nullptr : &it->second;
+		}
+		void for_each_tensor(const std::function<void(const std::string &, const TensorView &)> &fn) const override
+		{
+			for (const auto &kv : views) fn(kv.first, kv.second);
+		}
+		int parse_model_config(ModelConfig &out, std::string *) const override { out = cfg; return 0; }
+		int load_tokenizer(Tokenizer &, std::string *) const override { return -ENOTSUP; }
+		int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &,
+				       const uint8_t **out_ptr, size_t *out_nbytes, std::string *) const override
+		{
+			if (tv.format == WeightFormat::Fitq)
+				return -ENOTSUP;
+			*out_ptr = tv.data; *out_nbytes = tv.nbytes;
+			return 0;
+		}
+		int materialize_bundle(const TensorView &tv,
+				       std::vector<std::vector<uint8_t>> &psc,
+				       WeightBundle &out,
+				       std::string *err) const override
+		{
+			if (tv.format == WeightFormat::Fitq) {
+				psc.clear();
+				out = tv.bundle;
+				if (return_unmaterialized_ple && tv.name == "per_layer_token_embd.weight")
+					out.materialized = false;
+				return 0;
+			}
+			return ModelStore::materialize_bundle(tv, psc, out, err);
+		}
+	};
+
+	auto rand_vec = [&](size_t n, float s) {
+		std::vector<float> v(n);
+		for (float &x : v) x = (static_cast<float>(rng() & 1023u) - 512.0f) * s;
+		return v;
+	};
+
+	MemPleFitqStore st;
+	st.cfg.arch = ArchKind::Qwen4Exp;
+	st.cfg.arch_name = "qwen4exp";
+	st.cfg.vocab_size = V; st.cfg.n_layers = 1u; st.cfg.d_model = D;
+	st.cfg.n_heads = NH; st.cfg.n_kv_heads = NKV; st.cfg.head_dim = HD;
+	st.cfg.rotary_dim = HD; st.cfg.max_seq_len = 64u; st.cfg.rms_eps = 1e-6f;
+	st.cfg.rope_theta = 10000.0f; st.cfg.rope_neox = true;
+	st.cfg.has_qk_norm = true; st.cfg.has_attn_output_gate = true;
+	st.cfg.full_attention_interval = 1u;
+	st.cfg.layer_kinds = {LayerKind::FullAttention};
+	st.cfg.hc_mult = HC; st.cfg.hc_low_rank = HC_LR;
+	st.cfg.n_experts = NE; st.cfg.n_experts_used = TK;
+	st.cfg.d_ff_expert = DFF_E; st.cfg.d_ff_shared = DFF_S;
+	st.cfg.has_shared_expert = true;
+	st.cfg.ple_layers = {0u};
+	st.cfg.ple_ngram_size = ple_ng; st.cfg.ple_heads_per_ngram = ple_hpg;
+	st.cfg.ple_n_heads = ple_nh; st.cfg.ple_head_dim = ple_hd;
+	st.cfg.ple_conv_kernel = PLE_CK;
+	st.cfg.ple_eos_token_id = 2; st.cfg.ple_image_token_id = 3;
+	st.cfg.ple_layer_multipliers.resize(ple_nh * ple_ng);
+	for (size_t i = 0u; i < st.cfg.ple_layer_multipliers.size(); i++)
+		st.cfg.ple_layer_multipliers[i] = 1315423911ULL + i * 2654435761ULL;
+	st.cfg.ple_head_vocab_sizes.assign(ple_nh, 16u);
+	st.cfg.ple_head_offsets = {0u, 16u, 32u, 48u};
+
+	st.add_fitq_packedrow("token_embd.weight", D, V, rng);
+	st.add_f32("output.weight", {D, V}, rand_vec(D * V, 0.0004f));
+	st.add_f32("output_hc_norm.weight", {HC_DIM}, std::vector<float>(HC_DIM, 1.0f));
+	st.add_f32("output_hc_down.weight", {HC_DIM, HC_LR}, rand_vec(HC_DIM * HC_LR, 0.0004f));
+	st.add_f32("output_hc_up.weight", {HC_LR, HC_DIM}, rand_vec(HC_LR * HC_DIM, 0.0004f));
+	st.add_fitq_packedrow("per_layer_token_embd.weight", ple_hd, ple_rows, rng);
+	st.add_f32("per_layer_token_embd.scale", {1u}, {ple_scale});
+
+	const std::string p = "blk.0.";
+	st.add_f32(p + "hc_attn_norm.weight", {HC_DIM}, std::vector<float>(HC_DIM, 1.0f));
+	st.add_f32(p + "hc_attn_down.weight", {HC_DIM, HC_LR}, rand_vec(HC_DIM * HC_LR, 0.0004f));
+	st.add_f32(p + "hc_attn_up.weight", {HC_LR, HC_DIM}, rand_vec(HC_LR * HC_DIM, 0.0004f));
+	st.add_f32(p + "hc_attn_inject.weight", {HC_DIM, HC}, rand_vec(HC_DIM * HC, 0.0004f));
+	st.add_f32(p + "hc_ffn_norm.weight", {HC_DIM}, std::vector<float>(HC_DIM, 1.0f));
+	st.add_f32(p + "hc_ffn_down.weight", {HC_DIM, HC_LR}, rand_vec(HC_DIM * HC_LR, 0.0004f));
+	st.add_f32(p + "hc_ffn_up.weight", {HC_LR, HC_DIM}, rand_vec(HC_LR * HC_DIM, 0.0004f));
+	st.add_f32(p + "hc_ffn_inject.weight", {HC_DIM, HC}, rand_vec(HC_DIM * HC, 0.0004f));
+	st.add_f32(p + "ple_key.weight", {PLE_IN, HC_DIM}, rand_vec(PLE_IN * HC_DIM, 0.0004f));
+	st.add_f32(p + "ple_value.weight", {PLE_IN, D}, rand_vec(PLE_IN * D, 0.0004f));
+	st.add_f32(p + "ple_norm_key.weight", {HC_DIM}, std::vector<float>(HC_DIM, 1.0f));
+	st.add_f32(p + "ple_norm_query.weight", {HC_DIM}, std::vector<float>(HC_DIM, 1.0f));
+	st.add_f32(p + "ple_norm_conv.weight", {HC_DIM}, std::vector<float>(HC_DIM, 1.0f));
+	st.add_f32(p + "ple_conv1d.weight", {PLE_CK, HC_DIM}, rand_vec(PLE_CK * HC_DIM, 0.0004f));
+	st.add_f32(p + "attn_q_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+	st.add_f32(p + "attn_k_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+	st.add_f32(p + "attn_q.weight", {D, 2u * NH * HD}, rand_vec(D * 2u * NH * HD, 0.0004f));
+	st.add_f32(p + "attn_k.weight", {D, NKV * HD}, rand_vec(D * NKV * HD, 0.0004f));
+	st.add_f32(p + "attn_v.weight", {D, NKV * HD}, rand_vec(D * NKV * HD, 0.0004f));
+	st.add_f32(p + "attn_output.weight", {NH * HD, D}, rand_vec(NH * HD * D, 0.0004f));
+	st.add_f32(p + "ffn_gate_inp.weight", {D, NE}, rand_vec(D * NE, 0.0004f));
+	st.add_f32(p + "ffn_gate_exps.weight", {D, DFF_E, NE}, rand_vec(D * DFF_E * NE, 0.0004f));
+	st.add_f32(p + "ffn_up_exps.weight", {D, DFF_E, NE}, rand_vec(D * DFF_E * NE, 0.0004f));
+	st.add_f32(p + "ffn_down_exps.weight", {DFF_E, D, NE}, rand_vec(DFF_E * D * NE, 0.0004f));
+	st.add_f32(p + "ffn_gate_inp_shexp.weight", {D}, rand_vec(D, 0.0004f));
+	st.add_f32(p + "ffn_gate_shexp.weight", {D, DFF_S}, rand_vec(D * DFF_S, 0.0004f));
+	st.add_f32(p + "ffn_up_shexp.weight", {D, DFF_S}, rand_vec(D * DFF_S, 0.0004f));
+	st.add_f32(p + "ffn_down_shexp.weight", {DFF_S, D}, rand_vec(DFF_S * D, 0.0004f));
+
+	auto cpu = create_cpu_backend();
+	auto mtl = create_metal_backend(nullptr);
+	CHECK(cpu != nullptr && mtl != nullptr, "PLE backends created");
+	mtl->set_matmul_path(MatmulPath::Scalar);
+
+	/* Post-materialization refusal: MetalBackend must fail load_model when materialize_bundle returns !materialized. */
+	st.return_unmaterialized_ple = true;
+	CHECK(mtl->load_model(st, st.cfg, 0u, 1u, true, true) == -EINVAL,
+	      "MetalBackend must reject unmaterialized PLE bundle");
+	st.return_unmaterialized_ple = false;
+
+	const int32_t prefill[4] = {1, 5, 11, 17};
+	const int32_t dec = 9;
+	std::vector<float> ref_p(V, 0.0f), ref_d(V, 0.0f), got_p(V, 0.0f), got_d(V, 0.0f);
+	CHECK(cpu->load_model(st, st.cfg, 0u, 1u, true, true) == 0 &&
+	      mtl->load_model(st, st.cfg, 0u, 1u, true, true) == 0, "PLE load_model");
+	CHECK(cpu->alloc_state(32u) == 0 && mtl->alloc_state(32u) == 0, "PLE alloc_state");
+	CHECK(cpu->set_ple_tokens(prefill, 0u, 4u) == 0 &&
+	      cpu->embed_tokens(prefill, 4u) == 0 &&
+	      cpu->run_layer_range(0u, 1u, 0u, 4u) == 0 &&
+	      cpu->final_norm_and_lm_head(4u, true, ref_p.data()) == 0, "PLE cpu prefill");
+	CHECK(mtl->set_ple_tokens(prefill, 0u, 4u) == 0 &&
+	      mtl->embed_tokens(prefill, 4u) == 0 &&
+	      mtl->run_layer_range(0u, 1u, 0u, 4u) == 0 &&
+	      mtl->final_norm_and_lm_head(4u, true, got_p.data()) == 0, "PLE metal prefill");
+	CHECK(cpu->set_ple_tokens(&dec, 4u, 1u) == 0 &&
+	      cpu->embed_tokens(&dec, 1u) == 0 &&
+	      cpu->run_layer_range(0u, 1u, 4u, 1u) == 0 &&
+	      cpu->final_norm_and_lm_head(1u, true, ref_d.data()) == 0, "PLE cpu decode");
+	CHECK(mtl->set_ple_tokens(&dec, 4u, 1u) == 0 &&
+	      mtl->embed_tokens(&dec, 1u) == 0 &&
+	      mtl->run_layer_range(0u, 1u, 4u, 1u) == 0 &&
+	      mtl->final_norm_and_lm_head(1u, true, got_d.data()) == 0, "PLE metal decode");
+
+	const Err ep = compare(got_p.data(), ref_p.data(), V);
+	const Err ed = compare(got_d.data(), ref_d.data(), V);
+	CHECK(ep.finite && ep.max_abs < 1e-3 && argmax_f32(got_p) == argmax_f32(ref_p),
+	      "PLE FITQ Metal prefill mismatch");
+	CHECK(ed.finite && ed.max_abs < 1e-3 && argmax_f32(got_d) == argmax_f32(ref_d),
+	      "PLE FITQ Metal decode mismatch");
+	std::printf("[PASS] fitq_metal_e2e_qwen4exp_ple (FITQ PackedRow PLE table, prefill=%.3e, decode=%.3e)\n",
+		    ep.max_abs, ed.max_abs);
+}
+
 } /* namespace */
 
 int main()
@@ -1896,6 +2280,8 @@ int main()
 
 		test_e2e_dense_qwen3(have_mpp);
 		test_e2e_qwen35_moe_mixed(have_mpp);
+		test_e2e_dual_gpu_fitq(have_mpp);
+		test_e2e_ple_fitq_metal();
 
 		if (lib4 != nil) [lib4 release];
 		[lib31 release];

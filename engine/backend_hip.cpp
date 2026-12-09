@@ -880,18 +880,23 @@ public:
 		min_qsa_kpool_       = manifest.min_qsa_kpool;
 		max_d_ff_            = manifest.max_d_ff;
 		max_d_ff_shared_     = manifest.max_d_ff_shared;
-		ple_table_data_      = nullptr;
-		ple_table_type_      = GgmlType::Unknown;
+		ple_table_bundle_    = WeightBundle{};
+		ple_table_scratch_.clear();
 		ple_table_rows_      = 0u;
-		ple_table_row_bytes_ = 0u;
 		ple_table_scale_     = 1.0f;
 
 		if (manifest.has_ple_table) {
-			ple_table_data_      = manifest.ple_table->data;
-			ple_table_type_      = manifest.ple_table->type;
-			ple_table_rows_      = manifest.ple_table->dims[1];
-			ple_table_row_bytes_ = manifest.ple_table_row_bytes;
-			ple_table_scale_     = manifest.ple_table_scale;
+			rc = gguf.materialize_bundle(*manifest.ple_table, ple_table_scratch_,
+						     ple_table_bundle_, nullptr);
+			if (rc != 0)
+				goto fail;
+			rc = validate_materialized_weight_bundle(ple_table_bundle_,
+								 cfg_.ple_head_dim,
+								 manifest.ple_table->dims[1]);
+			if (rc != 0)
+				goto fail;
+			ple_table_rows_  = manifest.ple_table->dims[1];
+			ple_table_scale_ = manifest.ple_table_scale;
 		}
 
 		if (manifest.has_embed) {
@@ -1299,17 +1304,17 @@ public:
 		const size_t total_floats = n_ple_layers * static_cast<size_t>(scratch_tokens_) * emb_dim;
 		host_ple_emb_.assign(total_floats, 0.0f);
 
-		if (ple_table_data_ && ple_table_rows_ > 0u) {
+		if (ple_table_bundle_.materialized && ple_table_bundle_.n_planes > 0u && ple_table_rows_ > 0u) {
 			for (size_t pl_idx = 0; pl_idx < n_ple_layers; pl_idx++) {
 				float *layer_dst = host_ple_emb_.data() +
 						   pl_idx * static_cast<size_t>(scratch_tokens_) * emb_dim;
 				for (uint32_t t = 0u; t < n_items; t++) {
 					if (scope_disable_lookup_item(t))
 						continue;
-					rc = gather_ple_ngram_embeddings(
+					rc = gather_ple_ngram_embeddings_bundle(
 						cfg_, ple_token_history_slots_[items[t].slot_id],
-						items[t].pos, 1u, pl_idx, ple_table_type_, ple_table_data_,
-						ple_table_rows_, ple_table_row_bytes_, ple_table_scale_,
+						items[t].pos, 1u, pl_idx, ple_table_bundle_,
+						ple_table_rows_, ple_table_scale_,
 						layer_dst + static_cast<size_t>(t) * emb_dim);
 					if (rc != 0)
 						return rc;
@@ -3639,10 +3644,9 @@ private:
 		free_dev(mtp_h_buf_);
 		mtp_h_cap_           = 0u;
 
-		ple_table_data_      = nullptr;
-		ple_table_type_      = GgmlType::Unknown;
+		ple_table_bundle_    = WeightBundle{};
+		ple_table_scratch_.clear();
 		ple_table_rows_      = 0u;
-		ple_table_row_bytes_ = 0u;
 		ple_table_scale_     = 1.0f;
 
 		free_dev(mtp_.enorm_w);
@@ -8023,11 +8027,10 @@ private:
 	uint32_t    rec_history_max_slots_ = 0u;
 
 	/* Lazy host-mmap PLE table view */
-	const uint8_t                    *ple_table_data_      = nullptr;
-	GgmlType                          ple_table_type_      = GgmlType::Unknown;
-	uint64_t                          ple_table_rows_      = 0u;
-	size_t                            ple_table_row_bytes_ = 0u;
-	float                             ple_table_scale_     = 1.0f;
+	WeightBundle                      ple_table_bundle_{};
+	std::vector<std::vector<uint8_t>> ple_table_scratch_;
+	uint64_t                          ple_table_rows_  = 0u;
+	float                             ple_table_scale_ = 1.0f;
 	std::vector<std::vector<int32_t>> ple_token_history_slots_;
 
 	/* VRAM weights & states */

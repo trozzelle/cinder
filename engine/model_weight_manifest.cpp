@@ -1113,22 +1113,16 @@ int resolve_model_weights(const ModelStore &store,
 				"per_layer_token_embd.weight",
 				"per_layer_tok_embd.weight",
 			});
-			if (!ple_t || !ple_t->data || ple_t->ndims < 2u ||
-			    !ggml_type_supported(ple_t->type) ||
-			    ple_t->dims[0] != cfg.ple_head_dim) {
-				return ple_t ? -EINVAL : -ENOENT;
-			}
-			const size_t rb = ggml_row_nbytes(ple_t->type, ple_t->dims[0]);
-			uint64_t total_b = 0u;
-			if (rb == 0u ||
-			    __builtin_mul_overflow(ple_t->dims[1], static_cast<uint64_t>(rb), &total_b) ||
-			    total_b > ple_t->nbytes) {
+			if (!ple_t)
+				return -ENOENT;
+			if (ple_t->ndims < 2u || ple_t->dims[0] != cfg.ple_head_dim || ple_t->dims[1] == 0u)
 				return -EINVAL;
-			}
-			out.has_ple_table       = true;
-			out.ple_table           = ple_t;
-			out.ple_table_row_bytes = rb;
-			out.ple_table_scale     = 1.0f;
+			const int ple_rc = validate_weight_matrix(ple_t, cfg.ple_head_dim, ple_t->dims[1]);
+			if (ple_rc != 0)
+				return ple_rc;
+			out.has_ple_table   = true;
+			out.ple_table       = ple_t;
+			out.ple_table_scale = 1.0f;
 
 			if (const TensorView *ps = find_tensor_any(store, "", {
 				"per_layer_token_embd.scale",

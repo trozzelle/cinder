@@ -130,6 +130,26 @@ float dot_weight_row(const WeightBundle &b,
 		     const float *x,
 		     uint64_t ne0);
 
+/* Format-dispatched validation of a materialized 2D WeightBundle (planes non-null & in-bounds). */
+int validate_materialized_weight_bundle(const WeightBundle &wb,
+					uint64_t expected_in,
+					uint64_t expected_out);
+
+/*
+ * Format-agnostic PLE n-gram embedding gather: hashes token history per PLE
+ * layer and head, then dequantizes each selected row via QuantCpuOps::dequant_row
+ * so GGUF, MLX, FP8, FP4, EXL3, and FITQ (int8row / packedrow) tables share one path.
+ */
+int gather_ple_ngram_embeddings_bundle(const ModelConfig &cfg,
+				       const std::vector<int32_t> &tok_hist,
+				       uint32_t pos,
+				       uint32_t n_tokens,
+				       size_t ple_layer_idx,
+				       const WeightBundle &table_bundle,
+				       uint64_t table_rows,
+				       float table_scale,
+				       float *dst_out);
+
 } /* namespace cinder */
 
 #endif /* CINDER_ENGINE_QUANT_FORMAT_H */
