@@ -51,8 +51,8 @@ kernel void matmul_fitq_mpp(device const float           *X_rot [[buffer(0)]],
 	const MetalMppFitqTile bl{W, s_row, n0, min(MPP_BN, p.R - n0), p.K,
 				  p.w_row_bytes, p.kind, p.code, p.unit_f32, p.w_words};
 	const uint add_bias_now = (p.rot_out <= 1u) ? p.has_bias : 0u;
-	metal_mpp_gemm_store<half>(sh_A, sh_B, X_rot + ulong(p.x_elem_offset), m0, p.n_tokens, p.K,
-				   bl, Y + ulong(p.y_elem_offset), bias, add_bias_now, n0, p.R, tid);
+	metal_mpp_gemm_store<half>(sh_A, sh_B, X_rot, m0, p.n_tokens, p.K,
+				   bl, Y, bias, add_bias_now, n0, p.R, tid);
 }
 
 #endif /* CINDER_ENGINE_METAL4_QUANT_FITQ_METAL */

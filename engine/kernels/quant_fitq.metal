@@ -321,7 +321,7 @@ kernel void fitq_rotate_in(device const float            *X       [[buffer(0)]],
 		return;
 
 	threadgroup float sh[4096];
-	device const float *xrow = X + ulong(p.x_elem_offset) + ulong(tok) * ulong(p.K);
+	device const float *xrow = X + ulong(tok) * ulong(p.K);
 	device float       *orow = X_rot + ulong(tok) * ulong(p.K);
 
 	for (uint i = tid; i < p.rot_in; i += 256u) {
@@ -354,13 +354,13 @@ kernel void fitq_rotate_out(device float                   *Y         [[buffer(0
 		return;
 
 	threadgroup float sh[128];
-	device float *yrow = Y + ulong(p.y_elem_offset) + ulong(tok) * ulong(p.R);
+	device float *yrow = Y + ulong(tok) * ulong(p.R);
 	if (tid < p.rot_out)
 		sh[tid] = yrow[b0 + tid];
 	fitq_tg_fwht(sh, p.rot_out, tid, 128u);
 	if (tid < p.rot_out) {
 		const uint r = b0 + tid;
-		float v = sh[tid] * fitq_sign_bit(out_signs, r);
+		float v = sh[tid] * fitq_sign_bit(out_signs, r + p.out_signs_phase);
 		if (p.has_bias != 0u)
 			v += bias[r];
 		yrow[r] = v;
@@ -418,17 +418,11 @@ kernel void embed_lookup_fitq_packedrow(device const int             *token_ids 
 	const uint r = uint(id);
 	const float sc = float(scales[r]);
 	const float centre = fitq_centre_f32(p.code);
-	const uint W_full = (p.code == FITQ_CODE_T2) ? 16u :
-			    (p.code == FITQ_CODE_T2P5) ? 20u :
-			    (p.code == FITQ_CODE_T3) ? 24u :
-			    (p.code == FITQ_CODE_T3P5) ? 28u :
-			    (p.code == FITQ_CODE_T4) ? 32u :
-			    (p.code == FITQ_CODE_T5) ? 40u : 48u;
 	const uint piece_idx = col >> 8;
 	const uint in_piece  = col & 255u;
 	const uint piece_start = piece_idx << 8;
 	const uint piece_vals  = min(256u, p.d_model - piece_start);
-	device const uint *wp  = W + ulong(r) * ulong(p.row_words) + ulong(piece_idx) * ulong(W_full);
+	device const uint *wp  = W + ulong(r) * ulong(p.row_words) + ulong(piece_idx) * ulong(p.w_words);
 	const uint step = in_piece >> 2;
 	const uint qw = (piece_vals == 256u)
 				? fitq_decode_tile_step(wp, p.code, step)
@@ -460,35 +454,26 @@ inline float fitq_dot_row_sg(device const uchar *W,
 	const float sr = float(s_row[row]);
 	if (kind == FITQ_KIND_PLAIN8 || kind == FITQ_KIND_INT8ROW) {
 		device const uchar *rp = W + ulong(row) * ulong(w_row_bytes);
-		float acc_q = 0.0f;
-		float acc_x = 0.0f;
+		float acc = 0.0f;
 		for (uint k = lane * 4u; k < K; k += 128u) {
 			if (k + 3u < K) {
-				const float x0 = x_rot[k + 0u];
-				const float x1 = x_rot[k + 1u];
-				const float x2 = x_rot[k + 2u];
-				const float x3 = x_rot[k + 3u];
-				acc_q += x0 * float(rp[k + 0u]) + x1 * float(rp[k + 1u]) +
-					 x2 * float(rp[k + 2u]) + x3 * float(rp[k + 3u]);
-				acc_x += x0 + x1 + x2 + x3;
+				acc = fma(x_rot[k + 0u], float(int(rp[k + 0u]) - 128), acc);
+				acc = fma(x_rot[k + 1u], float(int(rp[k + 1u]) - 128), acc);
+				acc = fma(x_rot[k + 2u], float(int(rp[k + 2u]) - 128), acc);
+				acc = fma(x_rot[k + 3u], float(int(rp[k + 3u]) - 128), acc);
 			} else {
-				for (uint kk = k; kk < K; kk++) {
-					const float xk = x_rot[kk];
-					acc_q += xk * float(rp[kk]);
-					acc_x += xk;
-				}
+				for (uint kk = k; kk < K; kk++)
+					acc = fma(x_rot[kk], float(int(rp[kk]) - 128), acc);
 			}
 		}
-		acc_q = simd_sum(acc_q);
-		acc_x = simd_sum(acc_x);
-		return (acc_q - 128.0f * acc_x) * sr;
+		return simd_sum(acc) * sr;
 	}
 
+	const float centre = fitq_centre_f32(code);
 	if (kind == FITQ_KIND_PACKEDROW) {
 		device const uint *rw = (device const uint *)(W + ulong(row) * ulong(w_row_bytes));
 		const uint total_steps = K >> 2;
-		float acc_q = 0.0f;
-		float acc_x = 0.0f;
+		float acc = 0.0f;
 		for (uint g = lane; g < total_steps; g += 32u) {
 			const uint k           = g << 2;
 			const uint piece_idx   = k >> 8;
@@ -500,20 +485,12 @@ inline float fitq_dot_row_sg(device const uchar *W,
 			const uint qw   = (piece_vals == 256u)
 						  ? fitq_decode_tile_step(wp, code, step)
 						  : fitq_decode_ring_step(wp, code, piece_vals, step);
-			const float x0 = x_rot[k + 0u];
-			const float x1 = x_rot[k + 1u];
-			const float x2 = x_rot[k + 2u];
-			const float x3 = x_rot[k + 3u];
-			acc_q += x0 * float(qw & 0xFFu) +
-				 x1 * float((qw >> 8) & 0xFFu) +
-				 x2 * float((qw >> 16) & 0xFFu) +
-				 x3 * float((qw >> 24) & 0xFFu);
-			acc_x += x0 + x1 + x2 + x3;
+			acc = fma(x_rot[k + 0u], float(qw & 0xFFu)         - centre, acc);
+			acc = fma(x_rot[k + 1u], float((qw >> 8) & 0xFFu)  - centre, acc);
+			acc = fma(x_rot[k + 2u], float((qw >> 16) & 0xFFu) - centre, acc);
+			acc = fma(x_rot[k + 3u], float((qw >> 24) & 0xFFu) - centre, acc);
 		}
-		acc_q = simd_sum(acc_q);
-		acc_x = simd_sum(acc_x);
-		const float centre = fitq_centre_f32(code);
-		return ((acc_q - centre * acc_x) * unit_f32) * sr;
+		return (simd_sum(acc) * unit_f32) * sr;
 	}
 
 	const uint tr = row >> 4;
@@ -521,8 +498,7 @@ inline float fitq_dot_row_sg(device const uchar *W,
 	const uint n_ktiles = K >> 4;
 	const uint total_steps = n_ktiles << 2;
 	device const uchar *strip = W + ulong(tr) * ulong(w_row_bytes);
-	float acc_q = 0.0f;
-	float acc_x = 0.0f;
+	float acc = 0.0f;
 	for (uint g = lane; g < total_steps; g += 32u) {
 		const uint jt   = g >> 2;
 		const uint cg   = g & 3u;
@@ -530,20 +506,12 @@ inline float fitq_dot_row_sg(device const uchar *W,
 		device const uint *tp = (device const uint *)(strip + ulong(jt) * ulong(w_words) * 4ul);
 		const uint qw = fitq_decode_tile_step(tp, code, step);
 		const uint k  = (jt << 4) + (cg << 2);
-		const float x0 = x_rot[k + 0u];
-		const float x1 = x_rot[k + 1u];
-		const float x2 = x_rot[k + 2u];
-		const float x3 = x_rot[k + 3u];
-		acc_q += x0 * float(qw & 0xFFu) +
-			 x1 * float((qw >> 8) & 0xFFu) +
-			 x2 * float((qw >> 16) & 0xFFu) +
-			 x3 * float((qw >> 24) & 0xFFu);
-		acc_x += x0 + x1 + x2 + x3;
+		acc = fma(x_rot[k + 0u], float(qw & 0xFFu)         - centre, acc);
+		acc = fma(x_rot[k + 1u], float((qw >> 8) & 0xFFu)  - centre, acc);
+		acc = fma(x_rot[k + 2u], float((qw >> 16) & 0xFFu) - centre, acc);
+		acc = fma(x_rot[k + 3u], float((qw >> 24) & 0xFFu) - centre, acc);
 	}
-	acc_q = simd_sum(acc_q);
-	acc_x = simd_sum(acc_x);
-	const float centre = fitq_centre_f32(code);
-	return ((acc_q - centre * acc_x) * unit_f32) * sr;
+	return (simd_sum(acc) * unit_f32) * sr;
 }
 
 kernel void matmul_fitq_gemv(device const float           *X_rot     [[buffer(0)]],
@@ -566,8 +534,8 @@ kernel void matmul_fitq_gemv(device const float           *X_rot     [[buffer(0)
 	if (b0 >= p.R)
 		return;
 
-	device const float *xrow = X_rot + ulong(p.x_elem_offset) + ulong(tok) * ulong(p.K);
-	device float       *yrow = Y + ulong(p.y_elem_offset) + ulong(tok) * ulong(p.R);
+	device const float *xrow = X_rot + ulong(tok) * ulong(p.K);
+	device float       *yrow = Y + ulong(tok) * ulong(p.R);
 	if (p.rot_out <= 1u) {
 		const uint r = b0 + sg;
 		if (r >= p.R)
@@ -596,7 +564,7 @@ kernel void matmul_fitq_gemv(device const float           *X_rot     [[buffer(0)
 	if (tid < p.rot_out) {
 		const uint r = b0 + tid;
 		if (r < p.R) {
-			float v = sh[tid] * fitq_sign_bit(out_signs, r);
+			float v = sh[tid] * fitq_sign_bit(out_signs, r + p.out_signs_phase);
 			if (p.has_bias != 0u)
 				v += bias[r];
 			yrow[r] = v;
@@ -630,13 +598,11 @@ kernel void matmul_fitq_mma(device const float           *X_rot [[buffer(0)]],
 	const uint sg_m    = sg >> 1;
 	const uint sg_n    = sg & 1u;
 	const uint n_valid = min(MMA_BN, p.R - n0);
-	device const float *X = X_rot + ulong(p.x_elem_offset);
-	device float       *Y_out = Y + ulong(p.y_elem_offset);
 
 	simdgroup_float8x8 acc[2][4];
 	metal_mma_zero_acc(acc);
 	for (uint k0 = 0u; k0 < p.K; k0 += MMA_BK) {
-		metal_mma_load_a_tile<half>(sh_A, X, m0, k0, p.n_tokens, p.K, tid);
+		metal_mma_load_a_tile<half>(sh_A, X_rot, m0, k0, p.n_tokens, p.K, tid);
 		fitq_load_b_tile<half, MMA_LD>(sh_B, W, s_row, n0, n_valid, k0, p.K,
 					       p.w_row_bytes, p.kind, p.code, p.unit_f32, p.w_words, tid);
 		threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -645,7 +611,7 @@ kernel void matmul_fitq_mma(device const float           *X_rot [[buffer(0)]],
 	}
 	/* When rot_out > 1, bias is deferred to fitq_rotate_out epilogue. */
 	const uint add_bias_now = (p.rot_out <= 1u) ? p.has_bias : 0u;
-	metal_mma_epilogue_store(sh_C, Y_out, bias, add_bias_now, acc, m0, n0, p.n_tokens, p.R,
+	metal_mma_epilogue_store(sh_C, Y, bias, add_bias_now, acc, m0, n0, p.n_tokens, p.R,
 				 sg_m, sg_n, tid);
 }
 

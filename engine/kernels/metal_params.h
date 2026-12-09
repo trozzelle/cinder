@@ -1263,10 +1263,6 @@ struct MetalFitqRotateInParams {
 	cinder_u32 K;
 	cinder_u32 rot_in;
 	cinder_u32 has_sign_in;
-	cinder_u32 x_elem_offset;
-	cinder_u32 pad0;
-	cinder_u32 pad1;
-	cinder_u32 pad2;
 };
 
 struct MetalFitqRotateOutParams {
@@ -1274,7 +1270,7 @@ struct MetalFitqRotateOutParams {
 	cinder_u32 R;
 	cinder_u32 rot_out;
 	cinder_u32 has_bias;
-	cinder_u32 y_elem_offset;
+	cinder_u32 out_signs_phase;
 	cinder_u32 pad0;
 	cinder_u32 pad1;
 	cinder_u32 pad2;
@@ -1288,7 +1284,7 @@ struct MetalFitqEmbedParams {
 	cinder_u32 code;
 	cinder_u32 row_words;
 	float      unit_f32;
-	cinder_u32 pad0;
+	cinder_u32 w_words;
 };
 
 struct MetalFitqMatmulParams {
@@ -1302,8 +1298,8 @@ struct MetalFitqMatmulParams {
 	cinder_u32 w_words;
 	float      unit_f32;
 	cinder_u32 has_bias;
-	cinder_u32 x_elem_offset;
-	cinder_u32 y_elem_offset;
+	cinder_u32 out_signs_phase;
+	cinder_u32 pad0;
 };
 
 struct MetalFitqMoeRotateParams {

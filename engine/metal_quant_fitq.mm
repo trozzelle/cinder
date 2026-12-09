@@ -72,9 +72,7 @@ int select_kernel_class(MatmulPath path, uint32_t n_tokens, bool have_mpp, Kerne
 		out = KernelClass::Scalar;
 		return 0;
 	}
-	out = (path == MatmulPath::Mpp || (path == MatmulPath::Auto && have_mpp))
-		      ? KernelClass::Mpp
-		      : KernelClass::Mma;
+	out = (path == MatmulPath::Mpp) ? KernelClass::Mpp : KernelClass::Mma;
 	return 0;
 }
 
@@ -117,6 +115,13 @@ struct FitqMetalState {
 	id<MTLComputePipelineState> pso_moe_down        = nil;
 	id<MTLDevice>               device              = nil;
 	id<MTLBuffer>               dummy_u32_buf       = nil;
+	/*
+	 * Single-queue serialization invariant: scratch_buf holds ephemeral rotated
+	 * activations within one Metal command buffer/encoder serialized on one
+	 * MTLCommandQueue. scratch_mu guards lazy growth/release across host callers;
+	 * fitq_ensure_scratch() returns a +1 retained MTLBuffer so concurrent growth
+	 * or release cannot invalidate a buffer while an encoder is binding it.
+	 */
 	mutable std::mutex          scratch_mu;
 	mutable id<MTLBuffer>       scratch_buf         = nil;
 	mutable size_t              scratch_bytes       = 0u;
@@ -143,13 +148,14 @@ const FitqPsoSpec kFitqPsoSpecs[] = {
 	{"moe_down_weighted_reduce_fitq", false, METAL_MATMUL_THREADS, &FitqMetalState::pso_moe_down},
 };
 
+/* Returns a +1 retained MTLBuffer; caller MUST [buf release] after encoding. */
 id<MTLBuffer> fitq_ensure_scratch(const FitqMetalState *st, size_t need_bytes)
 {
 	if (!st || st->device == nil || need_bytes == 0u || need_bytes > kFitqMaxScratch)
 		return nil;
 	std::lock_guard<std::mutex> lk(st->scratch_mu);
 	if (st->scratch_buf != nil && st->scratch_bytes >= need_bytes)
-		return st->scratch_buf;
+		return [st->scratch_buf retain];
 	size_t alloc_bytes = (need_bytes + 4095u) & ~size_t(4095u);
 	alloc_bytes = std::min<size_t>(alloc_bytes, kFitqMaxScratch);
 	id<MTLBuffer> buf = [st->device newBufferWithLength:alloc_bytes
@@ -160,7 +166,7 @@ id<MTLBuffer> fitq_ensure_scratch(const FitqMetalState *st, size_t need_bytes)
 		[st->scratch_buf release];
 	st->scratch_buf   = buf;
 	st->scratch_bytes = alloc_bytes;
-	return buf;
+	return [buf retain];
 }
 
 void fitq_mtl_release_pipelines(void *raw)
@@ -255,6 +261,7 @@ struct FitqGeom {
 	uint64_t p1_bytes  = 0u;
 	uint64_t si_bytes  = 0u;
 	uint64_t so_bytes  = 0u;
+	uint32_t so_phase  = 0u;
 };
 
 template <typename W>
@@ -273,19 +280,19 @@ bool fitq_mtl_geom(const W &w, FitqGeom &g)
 	if (w.n_planes != fitq_expected_n_planes(w.format_flags))
 		return false;
 
-	if constexpr (!is_expert) {
-		for (uint32_t p = 0u; p < w.n_planes; p++) {
-			if (w.tile_row_phase[p] != 0u)
-				return false;
-		}
-	}
-
 	g = FitqGeom{};
 	g.K        = w.K;
 	g.R        = w.R;
 	g.is_mixed = is_mixed;
 	g.si_plane = fitq_sign_in_plane(w.format_flags);
 	g.so_plane = fitq_out_signs_plane(w.format_flags);
+
+	if constexpr (!is_expert) {
+		for (uint32_t p = 0u; p < w.n_planes; p++) {
+			if (p != g.so_plane && w.tile_row_phase[p] != 0u)
+				return false;
+		}
+	}
 
 	if (is_mixed) {
 		if constexpr (is_expert) {
@@ -408,15 +415,25 @@ bool fitq_mtl_geom(const W &w, FitqGeom &g)
 	if (g.so_plane < kMaxWeightPlanes) {
 		if (g.so_plane >= w.n_planes || w.plane_dtypes[g.so_plane] != PlaneDtype::U32)
 			return false;
+		uint32_t phase = 0u;
+		if constexpr (!is_expert) {
+			phase = w.tile_row_phase[g.so_plane];
+			if (phase >= 32u || (g.rot_out > 0u && (phase % g.rot_out) != 0u))
+				return false;
+		}
 		const PlaneLayout lo = w.plane_layouts[g.so_plane];
 		if (lo == PlaneLayout::Tiled2D) {
 			if (w.tile_r[g.so_plane] != 32u || w.tile_k[g.so_plane] != 1u ||
 			    w.row_bytes[g.so_plane] != 4u)
 				return false;
-		} else if (lo != PlaneLayout::OpaqueBlob) {
+		} else if (lo == PlaneLayout::OpaqueBlob) {
+			if (phase != 0u)
+				return false;
+		} else {
 			return false;
 		}
-		g.so_bytes = ((static_cast<uint64_t>(w.R) + 31u) / 32u) * 4u;
+		g.so_phase = phase;
+		g.so_bytes = ((static_cast<uint64_t>(phase) + static_cast<uint64_t>(w.R) + 31u) / 32u) * 4u;
 	}
 
 	return true;
@@ -550,6 +567,7 @@ int fitq_mtl_encode_embed(const void *raw,
 	p.code        = static_cast<uint32_t>(g.code);
 	p.row_words   = g.row_words;
 	p.unit_f32    = g.unit_f32;
+	p.w_words     = g.w_words;
 
 	const bool is_packedrow = (g.kind == FitqKind::PackedRow);
 	id<MTLComputePipelineState> pso = is_packedrow ? st->pso_embed_packedrow : st->pso_embed_int8row;
@@ -643,11 +661,10 @@ int fitq_mtl_encode_matmul(const void *raw,
 		size_t        x_mm_off = x_off;
 		if (g.rot_in > 1u) {
 			MetalFitqRotateInParams rp{};
-			rp.n_tokens      = chunk;
-			rp.K             = g.K;
-			rp.rot_in        = g.rot_in;
-			rp.has_sign_in   = 1u;
-			rp.x_elem_offset = 0u;
+			rp.n_tokens    = chunk;
+			rp.K           = g.K;
+			rp.rot_in      = g.rot_in;
+			rp.has_sign_in = 1u;
 
 			[enc setComputePipelineState:st->pso_rotate_in];
 			[enc setBuffer:x offset:static_cast<NSUInteger>(x_off) atIndex:0];
@@ -662,18 +679,17 @@ int fitq_mtl_encode_matmul(const void *raw,
 		}
 
 		MetalFitqMatmulParams mp{};
-		mp.n_tokens      = chunk;
-		mp.K             = g.K;
-		mp.R             = g.R;
-		mp.w_row_bytes   = w.row_bytes[0];
-		mp.kind          = static_cast<uint32_t>(g.kind);
-		mp.code          = static_cast<uint32_t>(g.code);
-		mp.rot_out       = g.rot_out;
-		mp.w_words       = g.w_words;
-		mp.unit_f32      = g.unit_f32;
-		mp.has_bias      = (bias != nil) ? 1u : 0u;
-		mp.x_elem_offset = 0u;
-		mp.y_elem_offset = 0u;
+		mp.n_tokens        = chunk;
+		mp.K               = g.K;
+		mp.R               = g.R;
+		mp.w_row_bytes     = w.row_bytes[0];
+		mp.kind            = static_cast<uint32_t>(g.kind);
+		mp.code            = static_cast<uint32_t>(g.code);
+		mp.rot_out         = g.rot_out;
+		mp.w_words         = g.w_words;
+		mp.unit_f32        = g.unit_f32;
+		mp.has_bias        = (bias != nil) ? 1u : 0u;
+		mp.out_signs_phase = g.so_phase;
 
 		if (cls == KernelClass::Scalar) {
 			const uint32_t blk = (g.rot_out > 1u) ? g.rot_out : 4u;
@@ -702,11 +718,11 @@ int fitq_mtl_encode_matmul(const void *raw,
 
 			if (g.rot_out > 1u) {
 				MetalFitqRotateOutParams rop{};
-				rop.n_tokens      = chunk;
-				rop.R             = g.R;
-				rop.rot_out       = g.rot_out;
-				rop.has_bias      = (bias != nil) ? 1u : 0u;
-				rop.y_elem_offset = 0u;
+				rop.n_tokens        = chunk;
+				rop.R               = g.R;
+				rop.rot_out         = g.rot_out;
+				rop.has_bias        = (bias != nil) ? 1u : 0u;
+				rop.out_signs_phase = g.so_phase;
 
 				[enc setComputePipelineState:st->pso_rotate_out];
 				[enc setBuffer:y offset:static_cast<NSUInteger>(y_off) atIndex:0];
@@ -718,6 +734,8 @@ int fitq_mtl_encode_matmul(const void *raw,
 			}
 		}
 	}
+	if (scratch != nil)
+		[scratch release];
 	return 0;
 }
 
@@ -915,6 +933,7 @@ int fitq_mtl_encode_moe_gate_up(const void *raw,
 		[enc dispatchThreadgroups:MTLSizeMake((d_ff_exp + 127u) / 128u, chunk_tk, 1u)
 		    threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
 	}
+	[scratch release];
 	return 0;
 }
 
@@ -1039,6 +1058,7 @@ int fitq_mtl_encode_moe_down(const void *raw,
 		[enc dispatchThreadgroups:MTLSizeMake((d_model + 127u) / 128u, chunk, 1u)
 		    threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
 	}
+	[scratch release];
 	return 0;
 }
 

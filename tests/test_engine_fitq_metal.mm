@@ -214,26 +214,44 @@ id<MTLLibrary> compile_metal31_library(id<MTLDevice> dev)
 
 id<MTLLibrary> load_metal4_library(id<MTLDevice> dev)
 {
-	if (![dev supportsFamily:MTLGPUFamilyApple10])
+#if defined(__MAC_26_0)
+	if (@available(macOS 26.0, *)) {
+		if (![dev supportsFamily:MTLGPUFamilyApple10])
+			return nil;
+	} else {
 		return nil;
+	}
+#else
+	(void)dev;
+	return nil;
+#endif
+	std::vector<fs::path> cands;
+	const char *env = std::getenv("CINDER_METAL4_METALLIB");
+	if (env && env[0] != '\0')
+		cands.emplace_back(env);
 	char exe[4096];
 	uint32_t sz = sizeof(exe);
-	std::vector<fs::path> cands = {"build/engine/metal4_ops.metallib"};
 	if (_NSGetExecutablePath(exe, &sz) == 0) {
 		std::error_code ec;
 		fs::path dir = fs::weakly_canonical(fs::path(exe), ec).parent_path();
-		cands.push_back(dir / "engine" / "metal4_ops.metallib");
-		cands.push_back(dir.parent_path() / "engine" / "metal4_ops.metallib");
-		cands.push_back(dir.parent_path().parent_path() / "engine" / "metal4_ops.metallib");
+		if (!ec) {
+			cands.push_back(dir / "engine" / "metal4_ops.metallib");
+			cands.push_back(dir.parent_path() / "engine" / "metal4_ops.metallib");
+			cands.push_back(dir.parent_path().parent_path() / "engine" / "metal4_ops.metallib");
+			cands.push_back(dir / "metal4_ops.metallib");
+		}
 	}
+	cands.emplace_back("build/engine/metal4_ops.metallib");
 	for (const fs::path &p : cands) {
-		if (!fs::exists(p))
+		if (access(p.c_str(), R_OK) != 0)
 			continue;
 		NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:p.c_str()]];
 		NSError *err = nil;
 		id<MTLLibrary> lib = [dev newLibraryWithURL:url error:&err];
 		if (lib != nil)
 			return lib;
+		std::fprintf(stderr, "Metal 4 library '%s' failed to load: %s\n", p.c_str(),
+			     err != nil ? [[err localizedDescription] UTF8String] : "unknown error");
 	}
 	return nil;
 }
@@ -388,17 +406,13 @@ HostFitqMatrix make_host_matrix(FitqKind kind,
 	}
 	if (has_so) {
 		const uint32_t idx = fitq_out_signs_plane(flags);
-		wb.planes[idx].dtype = PlaneDtype::U32;
-		if ((R % 32u) == 0u) {
-			wb.planes[idx].layout    = PlaneLayout::Tiled2D;
-			wb.planes[idx].tile_r    = 32u;
-			wb.planes[idx].tile_k    = 1u;
-			wb.planes[idx].row_bytes = 4u;
-		} else {
-			wb.planes[idx].layout = PlaneLayout::OpaqueBlob;
-		}
-		wb.planes[idx].data   = m.so.data();
-		wb.planes[idx].nbytes = m.so.size();
+		wb.planes[idx].dtype     = PlaneDtype::U32;
+		wb.planes[idx].layout    = PlaneLayout::Tiled2D;
+		wb.planes[idx].tile_r    = 32u;
+		wb.planes[idx].tile_k    = 1u;
+		wb.planes[idx].row_bytes = 4u;
+		wb.planes[idx].data      = m.so.data();
+		wb.planes[idx].nbytes    = m.so.size();
 	}
 
 	m.tv.format  = WeightFormat::Fitq;
@@ -516,6 +530,27 @@ void test_registry_and_validation(id<MTLDevice> dev,
 		return reg.encode_matmul(enc, x_buf, 2u, 1u, mw, nil, dummy, y_buf, MatmulPath::Scalar);
 	}, &rc);
 	CHECK(rc == -EINVAL, "FITQ rejects unaligned x_byte_offset");
+
+	/* init_pipelines partial-failure rollback: library has fitq_rotate_in only, missing subsequent kernels */
+	{
+		NSString *partial_src =
+			@"#include <metal_stdlib>\n"
+			 "using namespace metal;\n"
+			 "kernel void fitq_rotate_in(device float *a [[buffer(0)]], uint i [[thread_position_in_grid]]) { a[i] = 0.0f; }\n";
+		NSError *perr = nil;
+		id<MTLLibrary> partial_lib = [dev newLibraryWithSource:partial_src options:nil error:&perr];
+		CHECK(partial_lib != nil, "partial Metal library compile failed");
+		const MetalQuantOps &ops = metal_fitq_quant_ops();
+		void *pst = metal_fitq_state_create();
+		CHECK(pst != nullptr, "metal_fitq_state_create returned null");
+		CHECK(ops.init_pipelines(pst, dev, partial_lib, nil) == -EIO,
+		      "FITQ init_pipelines must return -EIO on missing kernel symbols");
+		CHECK(!ops.supports_weight(pst, mw),
+		      "FITQ state must remain unusable after partial init_pipelines failure");
+		ops.release_pipelines(pst);
+		metal_fitq_state_destroy(pst);
+		[partial_lib release];
+	}
 
 	[dummy release];
 	[y_buf release];
@@ -728,9 +763,90 @@ void test_dense_matmul_parity(id<MTLDevice> dev,
 		mw.release();
 	}
 
+	/* Regression: positive-mean rot_in=1 precision (catches acc_q - centre * acc_x cancellation) */
+	{
+		struct PosMeanCase {
+			const char *label;
+			FitqKind    kind;
+			FitqCode    code;
+		};
+		const PosMeanCase pm_cases[] = {
+			{"pos_mean_plain8",    FitqKind::Plain8,    FitqCode::None},
+			{"pos_mean_packed_t4", FitqKind::Packed,    FitqCode::T4},
+			{"pos_mean_packedrow", FitqKind::PackedRow, FitqCode::T3p5},
+		};
+		const uint32_t K = 2048u, R = 32u;
+		std::vector<float> x_pos(K);
+		for (uint32_t c = 0u; c < K; c++)
+			x_pos[c] = 10.0f + 0.01f * xdist(rng);
+		id<MTLBuffer> x_buf = new_buf(dev, x_pos.data(), x_pos.size() * sizeof(float));
+		for (const PosMeanCase &pm : pm_cases) {
+			HostFitqMatrix hm = make_host_matrix(pm.kind, pm.code, K, R, 1u, 1u, rng);
+			MetalWeight mw = upload_metal_weight(dev, hm.tv);
+			CHECK(reg.supports_weight(mw), pm.label);
+			std::vector<float> ref = cpu_matmul_ref(hm.tv, x_pos, 1u, nullptr);
+			id<MTLBuffer> y_buf = new_buf(dev, nullptr, (R + kSentinelTail) * sizeof(float));
+			fill_sentinel(y_buf);
+			CHECK(gpu_run(queue, [&](id<MTLComputeCommandEncoder> enc) {
+				return reg.encode_matmul(enc, x_buf, 0u, 1u, mw, nil, dummy, y_buf, MatmulPath::Scalar);
+			}), pm.label);
+			const Err e = compare(static_cast<const float *>([y_buf contents]), ref.data(), R);
+			CHECK(e.max_abs < 1e-3f && e.rel_l2 < 1e-4f, pm.label);
+			[y_buf release];
+			mw.release();
+		}
+		[x_buf release];
+	}
+
+	/* Regression: 16-row split with rot_out=16 (tile_row_phase == 16) across Scalar/Wmma/Mpp */
+	{
+		const uint32_t K = 64u, R_full = 48u, R_slice = 16u;
+		HostFitqMatrix hm = make_host_matrix(FitqKind::Packed, FitqCode::T4, K, R_full, 64u, 16u, rng);
+		TensorView sliced{};
+		CHECK(slice_weight_rows(hm.tv, 16u, R_slice, sliced) == 0, "slice_weight_rows phase-16 failed");
+		const uint32_t so_idx = fitq_out_signs_plane(sliced.bundle.format_flags);
+		CHECK(sliced.bundle.planes[so_idx].tile_row_phase == 16u, "expected tile_row_phase == 16");
+		MetalWeight mw = upload_metal_weight(dev, sliced);
+		CHECK(reg.supports_weight(mw), "FITQ Metal must support phase-16 split out_signs");
+
+		std::vector<float> bias(R_slice);
+		for (float &v : bias) v = xdist(rng) * 0.25f;
+		id<MTLBuffer> bias_buf = new_buf(dev, bias.data(), bias.size() * sizeof(float));
+
+		struct PhaseRun { uint32_t n; MatmulPath path; bool mc; };
+		std::vector<PhaseRun> pruns = {
+			{1u,  MatmulPath::Scalar, false},
+			{16u, MatmulPath::Wmma,   true},
+		};
+		if (have_mpp)
+			pruns.push_back({16u, MatmulPath::Mpp, true});
+
+		for (const PhaseRun &pr : pruns) {
+			std::vector<float> x(static_cast<size_t>(pr.n) * K);
+			for (float &v : x) v = xdist(rng);
+			std::vector<float> ref = cpu_matmul_ref(sliced, x, pr.n, &bias);
+			id<MTLBuffer> x_buf = new_buf(dev, x.data(), x.size() * sizeof(float));
+			id<MTLBuffer> y_buf = new_buf(dev, nullptr,
+						      (static_cast<size_t>(pr.n) * R_slice + kSentinelTail) * sizeof(float));
+			fill_sentinel(y_buf);
+			CHECK(gpu_run(queue, [&](id<MTLComputeCommandEncoder> enc) {
+				return reg.encode_matmul(enc, x_buf, 0u, pr.n, mw, bias_buf, dummy, y_buf, pr.path);
+			}), "phase-16 split matmul encode");
+			CHECK(written_exactly(y_buf, static_cast<size_t>(pr.n) * R_slice),
+			      "phase-16 split sentinel tail intact");
+			const Err e = compare(static_cast<const float *>([y_buf contents]),
+					      ref.data(), static_cast<size_t>(pr.n) * R_slice);
+			CHECK(within(e, pr.mc), "phase-16 split matmul parity failed");
+			[y_buf release];
+			[x_buf release];
+		}
+		[bias_buf release];
+		mw.release();
+	}
+
 	[dummy release];
 	std::printf("[PASS] fitq_metal_dense_matmul_parity (all 7 codes + plain8/int8row/packedrow, "
-		    "rot_in<=4096, rot_out<=128, worst scalar=%.3e, worst mc_rel_l2=%.3e)\n",
+		    "rot_in<=4096, rot_out<=128, pos-mean + phase-16 split, worst scalar=%.3e, worst mc_rel_l2=%.3e)\n",
 		    worst_scalar, worst_mc);
 }
 
@@ -876,15 +992,11 @@ HostFitqExpertStack make_host_expert_stack(uint32_t K,
 	}
 	if (any_so) {
 		const uint32_t idx = fitq_out_signs_plane(flags);
-		wb.planes[idx].dtype = PlaneDtype::U32;
-		if ((R % 32u) == 0u) {
-			wb.planes[idx].layout    = PlaneLayout::Tiled2D;
-			wb.planes[idx].tile_r    = 32u;
-			wb.planes[idx].tile_k    = 1u;
-			wb.planes[idx].row_bytes = 4u;
-		} else {
-			wb.planes[idx].layout = PlaneLayout::OpaqueBlob;
-		}
+		wb.planes[idx].dtype         = PlaneDtype::U32;
+		wb.planes[idx].layout        = PlaneLayout::Tiled2D;
+		wb.planes[idx].tile_r        = 32u;
+		wb.planes[idx].tile_k        = 1u;
+		wb.planes[idx].row_bytes     = 4u;
 		wb.planes[idx].data          = s.so.data();
 		wb.planes[idx].nbytes        = s.so.size();
 		wb.planes[idx].expert_stride = so_per;
@@ -976,8 +1088,8 @@ void test_moe_parity(id<MTLDevice> dev,
 		{
 			"mixed_heterogeneous_partial_shard", true, true, 64u, 80u, 7u, 2u, 1u, 4u,
 			{
-				{FitqKind::Packed, FitqCode::T2p5,  2u, 16u},
-				{FitqKind::Packed, FitqCode::T3p5, 16u, 16u},
+				{FitqKind::Packed, FitqCode::T2p5, 16u, 16u},
+				{FitqKind::Packed, FitqCode::T3p5,  2u, 16u}, /* local expert 0 (global 1): exercises rot_in=2 grid-stride */
 				{FitqKind::Packed, FitqCode::T4,   64u,  1u},
 				{FitqKind::Plain8, FitqCode::None,  1u, 16u},
 			},
