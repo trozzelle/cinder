@@ -2694,6 +2694,21 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 						     64u, 48u, MatmulPath::Wmma) == -ENOTSUP,
 		      "FITQ grouped fused gate_up with d_ff_exp % 128 != 0 must return -ENOTSUP");
 
+		/* Zero n_experts with nil buffer (must not bypass supports_expert_weight buffer checks) -> -EINVAL */
+		{
+			MetalExpertWeight bad = mg128;
+			bad.n_experts = 0u;
+			bad.bufs[0]   = nil;
+			CHECK(reg.encode_moe_grouped_gate_up(enc, bx, bad, bad, true, btm, bind, bact,
+							     128u, 128u, MatmulPath::Wmma) == -EINVAL,
+			      "grouped gate_up n_experts==0 must return -EINVAL");
+			MetalExpertWeight bad_d = md128;
+			bad_d.n_experts = 0u;
+			bad_d.bufs[0]   = nil;
+			CHECK(reg.encode_moe_grouped_down(enc, bact, bad_d, btm, bind, bx,
+							  128u, 128u, MatmulPath::Wmma) == -EINVAL,
+			      "grouped down n_experts==0 must return -EINVAL");
+		}
 		/* Nil plane buffer -> -EINVAL */
 		{
 			MetalExpertWeight bad = mg128;

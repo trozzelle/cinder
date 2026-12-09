@@ -1152,9 +1152,10 @@ int fitq_mtl_encode_moe_grouped_gate_up(const void *raw,
 
 	const uint64_t expected_gate_r = fused_gate_up ? static_cast<uint64_t>(d_ff_exp) * 2u
 						       : static_cast<uint64_t>(d_ff_exp);
-	if (gate_w.K != d_model || static_cast<uint64_t>(gate_w.R) != expected_gate_r)
+	if (gate_w.K != d_model || static_cast<uint64_t>(gate_w.R) != expected_gate_r ||
+	    gate_w.n_experts == 0u)
 		return -EINVAL;
-	if (!fused_gate_up && (u_ref.K != d_model || u_ref.R != d_ff_exp))
+	if (!fused_gate_up && (u_ref.K != d_model || u_ref.R != d_ff_exp || u_ref.n_experts == 0u))
 		return -EINVAL;
 
 	FitqGeom gg, ug;
@@ -1332,7 +1333,7 @@ int fitq_mtl_encode_moe_grouped_down(const void *raw,
 	if (use_mpp && (!st->have_mpp || st->pso_moe_grouped_down_mpp == nil))
 		return -ENOTSUP;
 	if (!fitq_mtl_supports_expert_weight(raw, down_w) ||
-	    down_w.K != d_ff_exp || down_w.R != d_model)
+	    down_w.K != d_ff_exp || down_w.R != d_model || down_w.n_experts == 0u)
 		return -EINVAL;
 
 	FitqGeom dg;

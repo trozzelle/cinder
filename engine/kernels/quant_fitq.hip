@@ -589,7 +589,6 @@ __device__ __forceinline__ void fitq_dot_8rows_wave32(const uint8_t  *W,
 						      uint32_t        w_words,
 						      uint32_t        lane)
 {
-	(void)w_words;
 	const uint32_t local_r     = lane >> 2; /* 0..7 */
 	const uint32_t cg          = lane & 3u; /* 0..3 */
 	const uint32_t r           = row0 + local_r;
