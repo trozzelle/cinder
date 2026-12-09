@@ -2516,6 +2516,18 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 				{FitqKind::Packed, FitqCode::T6,  256u,  64u},
 			},
 		},
+		{
+			"grouped_uniform_fused_unrot_out", true, true, 128u, 128u, 12u, 2u,
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T4, 128u, 1u}),
+			{},
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T5, 1u, 1u}),
+		},
+		{
+			"grouped_uniform_separate_unrot", false, true, 128u, 80u, 10u, 2u,
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T3p5, 1u, 1u}),
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T5,   1u, 1u}),
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T4,   1u, 128u}),
+		},
 	};
 
 	for (const GroupedScenario &sc : scenarios) {

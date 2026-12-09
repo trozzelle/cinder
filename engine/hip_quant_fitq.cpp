@@ -893,17 +893,19 @@ int fitq_hip_launch_moe_grouped_gate_up(const void *state,
 		share_rot = true;
 	}
 
+	const bool     fuse_swiglu   = share_rot && !gg.is_mixed && !ug.is_mixed &&
+				       gg.rot_out <= 1u && ug.rot_out <= 1u;
 	const uint64_t rot_halves    = need_rot_in ? (share_rot ? 1u : 2u) : 0u;
 	const uint64_t x_row_bytes   = static_cast<uint64_t>(d_model) * sizeof(float);
 	const uint64_t act_row_bytes = static_cast<uint64_t>(d_ff_exp) * sizeof(float);
 	uint64_t       rot_bytes = 0u, raw_up_bytes = 0u, total_scratch = 0u;
 	if (__builtin_mul_overflow(rot_halves * max_rows, x_row_bytes, &rot_bytes) ||
-	    __builtin_mul_overflow(max_rows, act_row_bytes, &raw_up_bytes) ||
+	    (!fuse_swiglu && __builtin_mul_overflow(max_rows, act_row_bytes, &raw_up_bytes)) ||
 	    rot_bytes > std::numeric_limits<uint64_t>::max() - 255u)
 		return -ENOTSUP;
 	const uint64_t raw_up_off = (rot_bytes + 255u) & ~uint64_t(255u);
 	if (__builtin_add_overflow(raw_up_off, raw_up_bytes, &total_scratch) ||
-	    !st.scratch_dev || total_scratch > st.scratch_bytes)
+	    (total_scratch > 0u && (!st.scratch_dev || total_scratch > st.scratch_bytes)))
 		return -ENOTSUP;
 
 	const uint64_t up_elem_off_u64 = (need_rot_in && !share_rot) ? (max_rows * static_cast<uint64_t>(d_model)) : 0u;
@@ -911,7 +913,7 @@ int fitq_hip_launch_moe_grouped_gate_up(const void *state,
 		return -ENOTSUP;
 
 	void    *scratch  = st.scratch_dev;
-	void    *raw_up   = static_cast<uint8_t *>(scratch) + raw_up_off;
+	void    *raw_up   = fuse_swiglu ? lc.dummy_buf : (static_cast<uint8_t *>(scratch) + raw_up_off);
 	void    *gw       = gate.bufs[0];
 	void    *gs       = gate.bufs[1];
 	void    *g_si     = (gg.si_plane < kMaxWeightPlanes) ? gate.bufs[gg.si_plane] : lc.dummy_buf;
@@ -982,7 +984,7 @@ int fitq_hip_launch_moe_grouped_gate_up(const void *state,
 	};
 	const int mrc = lc.launch_kernel(lc.ctx, st.fn_moe_grouped_gu_wmma, gu_tiles_n, max_tiles, 1u,
 					 kFitqThreads, 1u, 1u, 0u, mp);
-	if (mrc != 0)
+	if (mrc != 0 || fuse_swiglu)
 		return mrc;
 
 	void *ep[] = {

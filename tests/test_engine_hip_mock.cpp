@@ -6873,6 +6873,24 @@ void test_hip_fitq_registry()
 			CHECK_EQ_STR(cap.launches[2].name, "moe_grouped_gate_up_swiglu_epilogue_fitq");
 			CHECK(cap.launches[2].gx == 1u && cap.launches[2].gy == 4u && cap.launches[2].bx == 128u);
 
+			/* Unrotated uniform grouped gate_up: fused SwiGLU skips rotate_in_grouped & epilogue */
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc_grp, fptr(0x50000u), eg, eg, false,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     4u, 128u, 128u) == 0);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_gate_up_fitq_wmma");
+
+			/* Rotated-in / unrotated-out uniform fused grouped gate_up: rotate_in_grouped -> fused WMMA SwiGLU */
+			HipExpertWeight eg_rin_only = make_fitq_exp(128u, 256u, FitqKind::Packed, FitqCode::T4, 6u, 0u, true, false, false, 4u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc_grp, fptr(0x50000u), eg_rin_only, empty_up, true,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     4u, 128u, 128u) == 0);
+			CHECK(cap.launches.size() == 2u);
+			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_grouped");
+			CHECK_EQ_STR(cap.launches[1].name, "moe_grouped_gate_up_fitq_wmma");
+
 			/* Mixed rotated grouped down: rotate_in_grouped -> wmma -> rotate_out_grouped */
 			cap.launches.clear();
 			CHECK(reg.launch_moe_grouped_down(lc_grp, fptr(0x70000u), mx_d,

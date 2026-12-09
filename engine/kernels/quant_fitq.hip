@@ -928,6 +928,256 @@ extern "C" __global__ __launch_bounds__(128) void matmul_fitq_gemv(
 /*    Grid: (ceil(R / 64), ceil(n_tokens / 64), 1), Block: (128, 1, 1)        */
 /* -------------------------------------------------------------------------- */
 
+/*
+ * Compile-time code-specialized 64 x 32 B-tile loader for FITQ_KIND_PACKED (n0 % 16 == 0).
+ * Because 128 threads step rr by +16 (4 iterations per thread), lr = rr & 15 and cg = tid & 7 are
+ * invariant across all 4 iterations: bit-extraction offsets and SWAR multipliers are hoisted once
+ * per thread, dequant uses a single FMA per element, and sh_B writes use 64-bit uint2 packs.
+ */
+template <uint32_t CODE>
+__device__ __forceinline__ void fitq_wmma_load_b_tile_packed_f16(
+	_Float16       *sh_B,
+	const uint8_t  *W,
+	const uint16_t *s_row,
+	uint32_t        n0,
+	uint32_t        R,
+	uint32_t        k0,
+	uint32_t        K,
+	uint32_t        w_row_bytes,
+	float           unit_f32,
+	uint32_t        tid)
+{
+	const uint32_t rr0 = tid >> 3; /* 0..15 */
+	const uint32_t cg  = tid & 7u; /* 0..7  */
+	const uint32_t c0  = cg << 2;
+	const uint32_t k   = k0 + c0;
+	if (k >= K) {
+		const uint2 z = make_uint2(0u, 0u);
+#pragma unroll
+		for (uint32_t it = 0u; it < 4u; it++) {
+			const uint32_t rr = rr0 + (it << 4);
+			__builtin_memcpy(sh_B + rr * WMMA_LDS + c0, &z, sizeof(z));
+		}
+		return;
+	}
+
+	constexpr uint32_t w_words = (CODE == FITQ_CODE_T2)   ? 16u :
+				     (CODE == FITQ_CODE_T2P5) ? 20u :
+				     (CODE == FITQ_CODE_T3)   ? 24u :
+				     (CODE == FITQ_CODE_T3P5) ? 28u :
+				     (CODE == FITQ_CODE_T4)   ? 32u :
+				     (CODE == FITQ_CODE_T5)   ? 40u : 48u;
+	constexpr float centre = (CODE <= FITQ_CODE_T3)   ? (32347.0f * (1.0f / 256.0f)) :
+				 (CODE == FITQ_CODE_T3P5) ? (5376.0f  * (1.0f / 256.0f)) :
+				 (CODE == FITQ_CODE_T4)   ? (7296.0f  * (1.0f / 256.0f)) :
+				 (CODE == FITQ_CODE_T5)   ? (29312.0f * (1.0f / 256.0f)) :
+							    (28800.0f * (1.0f / 256.0f));
+
+	const uint32_t cg4  = cg & 3u;
+	const uint32_t step = (rr0 << 2) | cg4;
+	const uint32_t jt   = k >> 4;
+	const uint8_t *tp_bytes = W + static_cast<uint64_t>(n0 >> 4) * w_row_bytes +
+				  static_cast<uint64_t>(jt) * w_words * 4ull;
+
+	if constexpr (CODE <= FITQ_CODE_T3) {
+		constexpr uint32_t kS = (CODE == FITQ_CODE_T2) ? 8u : ((CODE == FITQ_CODE_T2P5) ? 10u : 12u);
+		constexpr uint32_t B  = w_words << 5;
+		const uint32_t e      = (step + 1u) * kS;
+		const uint32_t start  = (e >= 32u) ? (e - 32u) : (e + B - 32u);
+		const uint32_t wi     = start >> 5;
+		const uint32_t bo     = start & 31u;
+		const uint32_t wn     = (wi + 1u == w_words) ? 0u : (wi + 1u);
+		const uint32_t rsh    = 32u - bo;
+		const uint32_t syav_k = kFitqHipSyavK[cg4];
+#pragma unroll
+		for (uint32_t it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
+			const uint32_t rr  = rr0 + (it << 4);
+			const uint32_t r   = n0 + rr;
+			_Float16      *dst = sh_B + rr * WMMA_LDS + c0;
+			if (r >= R) {
+				const uint2 z = make_uint2(0u, 0u);
+				__builtin_memcpy(dst, &z, sizeof(z));
+				continue;
+			}
+			const uint32_t *tp = reinterpret_cast<const uint32_t *>(tp_bytes);
+			const uint32_t  a  = tp[wi];
+			const uint32_t  x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+			const uint32_t  r1 = x * syav_k;
+			const uint32_t  y  = r1 & 0x87878787u;
+			const uint32_t  qw = (y + (y << 4)) + r1;
+			const float     sc = unit_f32 * f16_bits_to_f32(s_row[r]);
+			const float     bc = -centre * sc;
+			uint2 pk;
+			pk.x = wmma_pack2<_Float16>(fmaf(static_cast<float>(qw & 0xFFu), sc, bc),
+						    fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc));
+			pk.y = wmma_pack2<_Float16>(fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc),
+						    fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc));
+			__builtin_memcpy(dst, &pk, sizeof(pk));
+		}
+	} else if constexpr (CODE == FITQ_CODE_T3P5) {
+		const uint32_t e     = (step + 1u) * 6u;
+		const uint32_t start = (e >= 24u) ? (e - 24u) : (e + 360u);
+		const uint32_t wi    = start >> 5;
+		const uint32_t bo    = start & 31u;
+		const uint32_t wn    = (wi + 1u == 12u) ? 0u : (wi + 1u);
+		const uint32_t k0_c  = kFitqHipK0[cg4];
+		const uint32_t fi    = 12u + (step >> 2);
+		const uint32_t fsh   = cg4 << 1;
+#pragma unroll
+		for (uint32_t it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
+			const uint32_t rr  = rr0 + (it << 4);
+			const uint32_t r   = n0 + rr;
+			_Float16      *dst = sh_B + rr * WMMA_LDS + c0;
+			if (r >= R) {
+				const uint2 z = make_uint2(0u, 0u);
+				__builtin_memcpy(dst, &z, sizeof(z));
+				continue;
+			}
+			const uint32_t *tp = reinterpret_cast<const uint32_t *>(tp_bytes);
+			const uint32_t  a  = tp[wi];
+			const uint32_t  x  = (bo <= 8u)
+						     ? ((a >> (8u - bo)) & 0xFFFFFFu)
+						     : (((a << (bo - 8u)) | (tp[wn] >> (40u - bo))) & 0xFFFFFFu);
+			const uint32_t  A  = x * k0_c;
+			const uint32_t  cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
+			const uint32_t  fv = (tp[fi] >> fsh) & 0x03030303u;
+			const uint32_t  qw = cv + (fv << 2);
+			const float     sc = unit_f32 * f16_bits_to_f32(s_row[r]);
+			const float     bc = -centre * sc;
+			uint2 pk;
+			pk.x = wmma_pack2<_Float16>(fmaf(static_cast<float>(qw & 0xFFu), sc, bc),
+						    fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc));
+			pk.y = wmma_pack2<_Float16>(fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc),
+						    fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc));
+			__builtin_memcpy(dst, &pk, sizeof(pk));
+		}
+	} else {
+		const uint32_t e     = (step + 1u) << 3;
+		const uint32_t start = (e >= 32u) ? (e - 32u) : (e + 480u);
+		const uint32_t wi    = start >> 5;
+		const uint32_t bo    = start & 31u;
+		const uint32_t wn    = (wi + 1u) & 15u;
+		const uint32_t rsh   = 32u - bo;
+		const uint32_t k0_c  = kFitqHipK0[cg4];
+		const uint32_t k1_c  = kFitqHipK1[cg4];
+
+		if constexpr (CODE == FITQ_CODE_T4) {
+			const uint32_t fi  = 16u + (step >> 2);
+			const uint32_t fsh = cg4 << 1;
+#pragma unroll
+			for (uint32_t it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
+				const uint32_t rr  = rr0 + (it << 4);
+				const uint32_t r   = n0 + rr;
+				_Float16      *dst = sh_B + rr * WMMA_LDS + c0;
+				if (r >= R) {
+					const uint2 z = make_uint2(0u, 0u);
+					__builtin_memcpy(dst, &z, sizeof(z));
+					continue;
+				}
+				const uint32_t *tp = reinterpret_cast<const uint32_t *>(tp_bytes);
+				const uint32_t  a  = tp[wi];
+				const uint32_t  x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+				const uint32_t  A  = x * k0_c;
+				const uint32_t  B  = x * k1_c;
+				const uint32_t  cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+				const uint32_t  fv = (tp[fi] >> fsh) & 0x03030303u;
+				const uint32_t  qw = cv + (fv << 2);
+				const float     sc = unit_f32 * f16_bits_to_f32(s_row[r]);
+				const float     bc = -centre * sc;
+				uint2 pk;
+				pk.x = wmma_pack2<_Float16>(fmaf(static_cast<float>(qw & 0xFFu), sc, bc),
+							    fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc));
+				pk.y = wmma_pack2<_Float16>(fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc),
+							    fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc));
+				__builtin_memcpy(dst, &pk, sizeof(pk));
+			}
+		} else if constexpr (CODE == FITQ_CODE_T5) {
+			const uint32_t g   = step >> 3;
+			const uint32_t s   = step & 7u;
+			const uint32_t fb  = 16u + 3u * g;
+			uint32_t fi0 = fb, sh0 = 0u, m0 = 0x07070707u;
+			uint32_t fi1 = fb, sh1 = 0u, m1 = 0u;
+			if (s == 1u) {
+				sh0 = 3u;
+			} else if (s == 2u) {
+				fi0 = fb + 1u;
+			} else if (s == 3u) {
+				fi0 = fb + 1u; sh0 = 3u;
+			} else if (s == 4u) {
+				fi0 = fb + 2u;
+			} else if (s == 5u) {
+				fi0 = fb + 2u; sh0 = 3u;
+			} else if (s == 6u) {
+				sh0 = 6u; m0 = 0x03030303u;
+				fi1 = fb + 1u; sh1 = 4u; m1 = 0x04040404u;
+			} else if (s == 7u) {
+				fi0 = fb + 1u; sh0 = 7u; m0 = 0x01010101u;
+				fi1 = fb + 2u; sh1 = 5u; m1 = 0x06060606u;
+			}
+			const bool two_words = (s >= 6u);
+#pragma unroll
+			for (uint32_t it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
+				const uint32_t rr  = rr0 + (it << 4);
+				const uint32_t r   = n0 + rr;
+				_Float16      *dst = sh_B + rr * WMMA_LDS + c0;
+				if (r >= R) {
+					const uint2 z = make_uint2(0u, 0u);
+					__builtin_memcpy(dst, &z, sizeof(z));
+					continue;
+				}
+				const uint32_t *tp = reinterpret_cast<const uint32_t *>(tp_bytes);
+				const uint32_t  a  = tp[wi];
+				const uint32_t  x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+				const uint32_t  A  = x * k0_c;
+				const uint32_t  B  = x * k1_c;
+				const uint32_t  cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+				uint32_t        fv = (tp[fi0] >> sh0) & m0;
+				if (two_words)
+					fv |= (tp[fi1] >> sh1) & m1;
+				const uint32_t  qw = (cv << 2) + 7u * fv;
+				const float     sc = unit_f32 * f16_bits_to_f32(s_row[r]);
+				const float     bc = -centre * sc;
+				uint2 pk;
+				pk.x = wmma_pack2<_Float16>(fmaf(static_cast<float>(qw & 0xFFu), sc, bc),
+							    fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc));
+				pk.y = wmma_pack2<_Float16>(fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc),
+							    fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc));
+				__builtin_memcpy(dst, &pk, sizeof(pk));
+			}
+		} else {
+			const uint32_t fi  = 16u + (step >> 1);
+			const uint32_t fsh = (step & 1u) << 2;
+#pragma unroll
+			for (uint32_t it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
+				const uint32_t rr  = rr0 + (it << 4);
+				const uint32_t r   = n0 + rr;
+				_Float16      *dst = sh_B + rr * WMMA_LDS + c0;
+				if (r >= R) {
+					const uint2 z = make_uint2(0u, 0u);
+					__builtin_memcpy(dst, &z, sizeof(z));
+					continue;
+				}
+				const uint32_t *tp = reinterpret_cast<const uint32_t *>(tp_bytes);
+				const uint32_t  a  = tp[wi];
+				const uint32_t  x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+				const uint32_t  A  = x * k0_c;
+				const uint32_t  B  = x * k1_c;
+				const uint32_t  cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+				const uint32_t  fv = (tp[fi] >> fsh) & 0x0F0F0F0Fu;
+				const uint32_t  qw = (cv << 2) + 3u * fv;
+				const float     sc = unit_f32 * f16_bits_to_f32(s_row[r]);
+				const float     bc = -centre * sc;
+				uint2 pk;
+				pk.x = wmma_pack2<_Float16>(fmaf(static_cast<float>(qw & 0xFFu), sc, bc),
+							    fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc));
+				pk.y = wmma_pack2<_Float16>(fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc),
+							    fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc));
+				__builtin_memcpy(dst, &pk, sizeof(pk));
+			}
+		}
+	}
+}
+
 __device__ __forceinline__ void fitq_wmma_load_b_tile_f16(
 	_Float16       *sh_B,
 	const uint8_t  *W,
@@ -943,6 +1193,18 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_f16(
 	uint32_t        w_words,
 	uint32_t        tid)
 {
+	if (kind == FITQ_KIND_PACKED && (n0 & 15u) == 0u) {
+		switch (code) {
+		case FITQ_CODE_T2:   fitq_wmma_load_b_tile_packed_f16<FITQ_CODE_T2>(sh_B, W, s_row, n0, R, k0, K, w_row_bytes, unit_f32, tid);   return;
+		case FITQ_CODE_T2P5: fitq_wmma_load_b_tile_packed_f16<FITQ_CODE_T2P5>(sh_B, W, s_row, n0, R, k0, K, w_row_bytes, unit_f32, tid); return;
+		case FITQ_CODE_T3:   fitq_wmma_load_b_tile_packed_f16<FITQ_CODE_T3>(sh_B, W, s_row, n0, R, k0, K, w_row_bytes, unit_f32, tid);   return;
+		case FITQ_CODE_T3P5: fitq_wmma_load_b_tile_packed_f16<FITQ_CODE_T3P5>(sh_B, W, s_row, n0, R, k0, K, w_row_bytes, unit_f32, tid); return;
+		case FITQ_CODE_T4:   fitq_wmma_load_b_tile_packed_f16<FITQ_CODE_T4>(sh_B, W, s_row, n0, R, k0, K, w_row_bytes, unit_f32, tid);   return;
+		case FITQ_CODE_T5:   fitq_wmma_load_b_tile_packed_f16<FITQ_CODE_T5>(sh_B, W, s_row, n0, R, k0, K, w_row_bytes, unit_f32, tid);   return;
+		default:             fitq_wmma_load_b_tile_packed_f16<FITQ_CODE_T6>(sh_B, W, s_row, n0, R, k0, K, w_row_bytes, unit_f32, tid);   return;
+		}
+	}
+
 	/* 128 threads cooperatively decode 64 rows x 8 groups of 4 cols = 512 4-element groups. */
 	const float centre = (kind == FITQ_KIND_PACKED || kind == FITQ_KIND_PACKEDROW)
 				     ? fitq_centre_f32(code)
@@ -978,10 +1240,12 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_f16(
 			const uint32_t qw   = (piece_vals == 256u)
 						      ? fitq_decode_tile_step(wp, code, step)
 						      : fitq_decode_ring_step(wp, code, piece_vals, step);
-			v0 = ((static_cast<float>(qw & 0xFFu) - centre) * unit_f32) * sr;
-			v1 = ((static_cast<float>((qw >> 8) & 0xFFu) - centre) * unit_f32) * sr;
-			v2 = ((static_cast<float>((qw >> 16) & 0xFFu) - centre) * unit_f32) * sr;
-			v3 = ((static_cast<float>((qw >> 24) & 0xFFu) - centre) * unit_f32) * sr;
+			const float sc = unit_f32 * sr;
+			const float bc = -centre * sc;
+			v0 = fmaf(static_cast<float>(qw & 0xFFu), sc, bc);
+			v1 = fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc);
+			v2 = fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc);
+			v3 = fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc);
 		} else {
 			const uint32_t  tr   = r >> 4;
 			const uint32_t  lr   = r & 15u;
@@ -990,10 +1254,12 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_f16(
 			const uint32_t *tp   = reinterpret_cast<const uint32_t *>(
 				W + static_cast<uint64_t>(tr) * w_row_bytes + static_cast<uint64_t>(jt) * w_words * 4ull);
 			const uint32_t qw = fitq_decode_tile_step(tp, code, step);
-			v0 = ((static_cast<float>(qw & 0xFFu) - centre) * unit_f32) * sr;
-			v1 = ((static_cast<float>((qw >> 8) & 0xFFu) - centre) * unit_f32) * sr;
-			v2 = ((static_cast<float>((qw >> 16) & 0xFFu) - centre) * unit_f32) * sr;
-			v3 = ((static_cast<float>((qw >> 24) & 0xFFu) - centre) * unit_f32) * sr;
+			const float sc = unit_f32 * sr;
+			const float bc = -centre * sc;
+			v0 = fmaf(static_cast<float>(qw & 0xFFu), sc, bc);
+			v1 = fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc);
+			v2 = fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc);
+			v3 = fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc);
 		}
 		uint2 pk;
 		pk.x = wmma_pack2<_Float16>(v0, v1);
@@ -1705,6 +1971,25 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_fitq_wmma(
 	__shared__ _Float16 sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
 	__shared__ _Float16 sh_Bg[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
 	__shared__ _Float16 sh_Bu[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+
+	const bool fuse_swiglu = (up_x_elem_offset == 0u) &&
+				 ((g_flags & FITQ_FLAG_MIXED_EXP) == 0u) &&
+				 ((u_flags & FITQ_FLAG_MIXED_EXP) == 0u) &&
+				 (gro <= 1u) && (uro <= 1u);
+	if (fuse_swiglu) {
+		hip_wmma_gemm2_swiglu_block_lds<_Float16>(
+			sh_A, sh_Bg, sh_Bu,
+			Xg, td.m_len, K, dst_g, R, n0, R,
+			[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+				fitq_wmma_load_b_tile_f16(sh_B, gw, gs, n0, R, k0, K,
+							  grb, gk, gc, gunit, gww, tid);
+			},
+			[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+				fitq_wmma_load_b_tile_f16(sh_B, uw, us, ur0, u_row_lim, k0, K,
+							  urb, uk, uc, uunit, uww, tid);
+			});
+		return;
+	}
 
 	if (up_x_elem_offset == 0u) {
 		hip_wmma_gemm2_dual_block_lds<_Float16>(

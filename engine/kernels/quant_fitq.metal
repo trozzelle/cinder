@@ -196,6 +196,243 @@ inline uint fitq_decode_ring_step(device const uint *w, uint code, uint nvals, u
  * Decodes [n_valid <= 64 rows] x [32 K columns] of rotated-basis weights W_tilde
  * into sh_B[r * LD + c] (zero-padded OOB). Supports all 4 FITQ kinds.
  */
+/*
+ * Compile-time code-specialized 64 x 32 B-tile loader for FITQ_KIND_PACKED (row_first % 16 == 0).
+ * Because 128 threads step rr by +16 (4 iterations per thread), lr = rr & 15 and cg = tid & 7 are
+ * invariant across all 4 iterations: bit-extraction offsets and SWAR multipliers are hoisted once
+ * per thread, dequant uses a single FMA per element, and sh_B writes use 64-bit half4 stores.
+ */
+template <typename T, uint LD, uint CODE>
+inline void fitq_load_b_tile_packed(threadgroup T      *sh_B,
+				    device const uchar *W,
+				    device const half  *s_row,
+				    uint                row_first,
+				    uint                n_valid,
+				    uint                k0,
+				    uint                K,
+				    uint                w_row_bytes,
+				    float               unit_f32,
+				    uint                tid)
+{
+	const uint rr0 = tid >> 3; /* 0..15 */
+	const uint cg  = tid & 7u; /* 0..7  */
+	const uint c0  = cg << 2;
+	const uint k   = k0 + c0;
+	if (k >= K) {
+		#pragma unroll
+		for (uint it = 0u; it < 4u; it++) {
+			const uint rr = rr0 + (it << 4);
+			*(threadgroup half4 *)(sh_B + rr * LD + c0) = half4(0.0h);
+		}
+		return;
+	}
+
+	constexpr uint w_words = (CODE == FITQ_CODE_T2)   ? 16u :
+				 (CODE == FITQ_CODE_T2P5) ? 20u :
+				 (CODE == FITQ_CODE_T3)   ? 24u :
+				 (CODE == FITQ_CODE_T3P5) ? 28u :
+				 (CODE == FITQ_CODE_T4)   ? 32u :
+				 (CODE == FITQ_CODE_T5)   ? 40u : 48u;
+	constexpr float centre = (CODE <= FITQ_CODE_T3)   ? (32347.0f * (1.0f / 256.0f)) :
+				 (CODE == FITQ_CODE_T3P5) ? (5376.0f  * (1.0f / 256.0f)) :
+				 (CODE == FITQ_CODE_T4)   ? (7296.0f  * (1.0f / 256.0f)) :
+				 (CODE == FITQ_CODE_T5)   ? (29312.0f * (1.0f / 256.0f)) :
+							    (28800.0f * (1.0f / 256.0f));
+
+	const uint cg4  = cg & 3u;
+	const uint step = (rr0 << 2) | cg4;
+	const uint jt   = k >> 4;
+	device const uchar *tp_bytes = W + ulong(row_first >> 4) * ulong(w_row_bytes) +
+				       ulong(jt) * ulong(w_words) * 4ul;
+
+	if (CODE <= FITQ_CODE_T3) {
+		constexpr uint kS = (CODE == FITQ_CODE_T2) ? 8u : ((CODE == FITQ_CODE_T2P5) ? 10u : 12u);
+		constexpr uint B  = w_words << 5;
+		const uint e      = (step + 1u) * kS;
+		const uint start  = (e >= 32u) ? (e - 32u) : (e + B - 32u);
+		const uint wi     = start >> 5;
+		const uint bo     = start & 31u;
+		const uint wn     = (wi + 1u == w_words) ? 0u : (wi + 1u);
+		const uint rsh    = 32u - bo;
+		const uint syav_k = FITQ_SYAV_K[cg4];
+		#pragma unroll
+		for (uint it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
+			const uint rr = rr0 + (it << 4);
+			if (rr >= n_valid) {
+				*(threadgroup half4 *)(sh_B + rr * LD + c0) = half4(0.0h);
+				continue;
+			}
+			device const uint *tp = (device const uint *)tp_bytes;
+			const uint a  = tp[wi];
+			const uint x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+			const uint r1 = x * syav_k;
+			const uint y  = r1 & 0x87878787u;
+			const uint qw = (y + (y << 4)) + r1;
+			const float sc = unit_f32 * float(s_row[row_first + rr]);
+			const float bc = -centre * sc;
+			*(threadgroup half4 *)(sh_B + rr * LD + c0) = half4(
+				half(fma(float(qw & 0xFFu),         sc, bc)),
+				half(fma(float((qw >> 8) & 0xFFu),  sc, bc)),
+				half(fma(float((qw >> 16) & 0xFFu), sc, bc)),
+				half(fma(float((qw >> 24) & 0xFFu), sc, bc)));
+		}
+		return;
+	}
+
+	if (CODE == FITQ_CODE_T3P5) {
+		const uint e     = (step + 1u) * 6u;
+		const uint start = (e >= 24u) ? (e - 24u) : (e + 360u);
+		const uint wi    = start >> 5;
+		const uint bo    = start & 31u;
+		const uint wn    = (wi + 1u == 12u) ? 0u : (wi + 1u);
+		const uint k0_c  = FITQ_K0[cg4];
+		const uint fi    = 12u + (step >> 2);
+		const uint fsh   = cg4 << 1;
+		#pragma unroll
+		for (uint it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
+			const uint rr = rr0 + (it << 4);
+			if (rr >= n_valid) {
+				*(threadgroup half4 *)(sh_B + rr * LD + c0) = half4(0.0h);
+				continue;
+			}
+			device const uint *tp = (device const uint *)tp_bytes;
+			const uint a  = tp[wi];
+			const uint x  = (bo <= 8u)
+						? ((a >> (8u - bo)) & 0xFFFFFFu)
+						: (((a << (bo - 8u)) | (tp[wn] >> (40u - bo))) & 0xFFFFFFu);
+			const uint A  = x * k0_c;
+			const uint cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
+			const uint fv = (tp[fi] >> fsh) & 0x03030303u;
+			const uint qw = cv + (fv << 2);
+			const float sc = unit_f32 * float(s_row[row_first + rr]);
+			const float bc = -centre * sc;
+			*(threadgroup half4 *)(sh_B + rr * LD + c0) = half4(
+				half(fma(float(qw & 0xFFu),         sc, bc)),
+				half(fma(float((qw >> 8) & 0xFFu),  sc, bc)),
+				half(fma(float((qw >> 16) & 0xFFu), sc, bc)),
+				half(fma(float((qw >> 24) & 0xFFu), sc, bc)));
+		}
+		return;
+	}
+
+	const uint e     = (step + 1u) << 3;
+	const uint start = (e >= 32u) ? (e - 32u) : (e + 480u);
+	const uint wi    = start >> 5;
+	const uint bo    = start & 31u;
+	const uint wn    = (wi + 1u) & 15u;
+	const uint rsh   = 32u - bo;
+	const uint k0_c  = FITQ_K0[cg4];
+	const uint k1_c  = FITQ_K1[cg4];
+
+	if (CODE == FITQ_CODE_T4) {
+		const uint fi  = 16u + (step >> 2);
+		const uint fsh = cg4 << 1;
+		#pragma unroll
+		for (uint it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
+			const uint rr = rr0 + (it << 4);
+			if (rr >= n_valid) {
+				*(threadgroup half4 *)(sh_B + rr * LD + c0) = half4(0.0h);
+				continue;
+			}
+			device const uint *tp = (device const uint *)tp_bytes;
+			const uint a  = tp[wi];
+			const uint x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+			const uint A  = x * k0_c;
+			const uint B  = x * k1_c;
+			const uint cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+			const uint fv = (tp[fi] >> fsh) & 0x03030303u;
+			const uint qw = cv + (fv << 2);
+			const float sc = unit_f32 * float(s_row[row_first + rr]);
+			const float bc = -centre * sc;
+			*(threadgroup half4 *)(sh_B + rr * LD + c0) = half4(
+				half(fma(float(qw & 0xFFu),         sc, bc)),
+				half(fma(float((qw >> 8) & 0xFFu),  sc, bc)),
+				half(fma(float((qw >> 16) & 0xFFu), sc, bc)),
+				half(fma(float((qw >> 24) & 0xFFu), sc, bc)));
+		}
+		return;
+	}
+
+	if (CODE == FITQ_CODE_T5) {
+		const uint g   = step >> 3;
+		const uint s   = step & 7u;
+		const uint fb  = 16u + 3u * g;
+		uint fi0 = fb, sh0 = 0u, m0 = 0x07070707u;
+		uint fi1 = fb, sh1 = 0u, m1 = 0u;
+		if (s == 1u) {
+			sh0 = 3u;
+		} else if (s == 2u) {
+			fi0 = fb + 1u;
+		} else if (s == 3u) {
+			fi0 = fb + 1u; sh0 = 3u;
+		} else if (s == 4u) {
+			fi0 = fb + 2u;
+		} else if (s == 5u) {
+			fi0 = fb + 2u; sh0 = 3u;
+		} else if (s == 6u) {
+			sh0 = 6u; m0 = 0x03030303u;
+			fi1 = fb + 1u; sh1 = 4u; m1 = 0x04040404u;
+		} else if (s == 7u) {
+			fi0 = fb + 1u; sh0 = 7u; m0 = 0x01010101u;
+			fi1 = fb + 2u; sh1 = 5u; m1 = 0x06060606u;
+		}
+		const bool two_words = (s >= 6u);
+		#pragma unroll
+		for (uint it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
+			const uint rr = rr0 + (it << 4);
+			if (rr >= n_valid) {
+				*(threadgroup half4 *)(sh_B + rr * LD + c0) = half4(0.0h);
+				continue;
+			}
+			device const uint *tp = (device const uint *)tp_bytes;
+			const uint a  = tp[wi];
+			const uint x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+			const uint A  = x * k0_c;
+			const uint B  = x * k1_c;
+			const uint cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+			uint       fv = (tp[fi0] >> sh0) & m0;
+			if (two_words)
+				fv |= (tp[fi1] >> sh1) & m1;
+			const uint qw = (cv << 2) + 7u * fv;
+			const float sc = unit_f32 * float(s_row[row_first + rr]);
+			const float bc = -centre * sc;
+			*(threadgroup half4 *)(sh_B + rr * LD + c0) = half4(
+				half(fma(float(qw & 0xFFu),         sc, bc)),
+				half(fma(float((qw >> 8) & 0xFFu),  sc, bc)),
+				half(fma(float((qw >> 16) & 0xFFu), sc, bc)),
+				half(fma(float((qw >> 24) & 0xFFu), sc, bc)));
+		}
+		return;
+	}
+
+	/* FITQ_CODE_T6 */
+	const uint fi  = 16u + (step >> 1);
+	const uint fsh = (step & 1u) << 2;
+	#pragma unroll
+	for (uint it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
+		const uint rr = rr0 + (it << 4);
+		if (rr >= n_valid) {
+			*(threadgroup half4 *)(sh_B + rr * LD + c0) = half4(0.0h);
+			continue;
+		}
+		device const uint *tp = (device const uint *)tp_bytes;
+		const uint a  = tp[wi];
+		const uint x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+		const uint A  = x * k0_c;
+		const uint B  = x * k1_c;
+		const uint cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+		const uint fv = (tp[fi] >> fsh) & 0x0F0F0F0Fu;
+		const uint qw = (cv << 2) + 3u * fv;
+		const float sc = unit_f32 * float(s_row[row_first + rr]);
+		const float bc = -centre * sc;
+		*(threadgroup half4 *)(sh_B + rr * LD + c0) = half4(
+			half(fma(float(qw & 0xFFu),         sc, bc)),
+			half(fma(float((qw >> 8) & 0xFFu),  sc, bc)),
+			half(fma(float((qw >> 16) & 0xFFu), sc, bc)),
+			half(fma(float((qw >> 24) & 0xFFu), sc, bc)));
+	}
+}
+
 template <typename T, uint LD>
 inline void fitq_load_b_tile(threadgroup T        *sh_B,
 			     device const uchar   *W,
@@ -211,6 +448,18 @@ inline void fitq_load_b_tile(threadgroup T        *sh_B,
 			     uint                  w_words,
 			     uint                  tid)
 {
+	if (kind == FITQ_KIND_PACKED && (row_first & 15u) == 0u) {
+		switch (code) {
+		case FITQ_CODE_T2:   fitq_load_b_tile_packed<T, LD, FITQ_CODE_T2>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid);   return;
+		case FITQ_CODE_T2P5: fitq_load_b_tile_packed<T, LD, FITQ_CODE_T2P5>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid); return;
+		case FITQ_CODE_T3:   fitq_load_b_tile_packed<T, LD, FITQ_CODE_T3>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid);   return;
+		case FITQ_CODE_T3P5: fitq_load_b_tile_packed<T, LD, FITQ_CODE_T3P5>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid); return;
+		case FITQ_CODE_T4:   fitq_load_b_tile_packed<T, LD, FITQ_CODE_T4>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid);   return;
+		case FITQ_CODE_T5:   fitq_load_b_tile_packed<T, LD, FITQ_CODE_T5>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid);   return;
+		default:             fitq_load_b_tile_packed<T, LD, FITQ_CODE_T6>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid);   return;
+		}
+	}
+
 	/* 128 threads cooperatively decode 64 rows x 8 groups of 4 cols = 512 4-element groups (4 groups/thread). */
 	const float centre = (kind == FITQ_KIND_PACKED || kind == FITQ_KIND_PACKEDROW)
 				     ? fitq_centre_f32(code)
@@ -246,10 +495,12 @@ inline void fitq_load_b_tile(threadgroup T        *sh_B,
 			const uint qw   = (piece_vals == 256u)
 						  ? fitq_decode_tile_step(wp, code, step)
 						  : fitq_decode_ring_step(wp, code, piece_vals, step);
-			sh_B[rr * LD + c0 + 0u] = T(((float(qw & 0xFFu)         - centre) * unit_f32) * sr);
-			sh_B[rr * LD + c0 + 1u] = T(((float((qw >> 8) & 0xFFu)  - centre) * unit_f32) * sr);
-			sh_B[rr * LD + c0 + 2u] = T(((float((qw >> 16) & 0xFFu) - centre) * unit_f32) * sr);
-			sh_B[rr * LD + c0 + 3u] = T(((float((qw >> 24) & 0xFFu) - centre) * unit_f32) * sr);
+			const float sc = unit_f32 * sr;
+			const float bc = -centre * sc;
+			sh_B[rr * LD + c0 + 0u] = T(fma(float(qw & 0xFFu),         sc, bc));
+			sh_B[rr * LD + c0 + 1u] = T(fma(float((qw >> 8) & 0xFFu),  sc, bc));
+			sh_B[rr * LD + c0 + 2u] = T(fma(float((qw >> 16) & 0xFFu), sc, bc));
+			sh_B[rr * LD + c0 + 3u] = T(fma(float((qw >> 24) & 0xFFu), sc, bc));
 		} else {
 			const uint tr = r >> 4;
 			const uint lr = r & 15u;
@@ -258,14 +509,12 @@ inline void fitq_load_b_tile(threadgroup T        *sh_B,
 			device const uint *tp = (device const uint *)(W + ulong(tr) * ulong(w_row_bytes) +
 								      ulong(jt) * ulong(w_words) * 4ul);
 			const uint qw = fitq_decode_tile_step(tp, code, step);
-			const float q0 = float(qw & 0xFFu);
-			const float q1 = float((qw >> 8) & 0xFFu);
-			const float q2 = float((qw >> 16) & 0xFFu);
-			const float q3 = float((qw >> 24) & 0xFFu);
-			sh_B[rr * LD + c0 + 0u] = T(((q0 - centre) * unit_f32) * sr);
-			sh_B[rr * LD + c0 + 1u] = T(((q1 - centre) * unit_f32) * sr);
-			sh_B[rr * LD + c0 + 2u] = T(((q2 - centre) * unit_f32) * sr);
-			sh_B[rr * LD + c0 + 3u] = T(((q3 - centre) * unit_f32) * sr);
+			const float sc = unit_f32 * sr;
+			const float bc = -centre * sc;
+			sh_B[rr * LD + c0 + 0u] = T(fma(float(qw & 0xFFu),         sc, bc));
+			sh_B[rr * LD + c0 + 1u] = T(fma(float((qw >> 8) & 0xFFu),  sc, bc));
+			sh_B[rr * LD + c0 + 2u] = T(fma(float((qw >> 16) & 0xFFu), sc, bc));
+			sh_B[rr * LD + c0 + 3u] = T(fma(float((qw >> 24) & 0xFFu), sc, bc));
 		}
 	}
 }
@@ -1545,6 +1794,14 @@ kernel void moe_grouped_gate_up_fitq_mma(device const float            *X_rot   
 	}
 
 	device float *dst_g = raw_gate + ulong(td.m_start) * ulong(p.R);
+	const bool fuse_swiglu = (p.up_x_elem_offset == 0u) &&
+				 ((p.g_flags & FITQ_FLAG_MIXED_EXP) == 0u) &&
+				 ((p.u_flags & FITQ_FLAG_MIXED_EXP) == 0u) &&
+				 (gro <= 1u) && (uro <= 1u);
+	if (fuse_swiglu) {
+		metal_mma_epilogue_swiglu_store(sh_C, dst_g, acc_g, acc_u, 0u, n0, td.m_len, p.R, sg_m, sg_n, tid);
+		return;
+	}
 	device float *dst_u = raw_up + ulong(td.m_start) * ulong(p.R);
 	metal_mma_epilogue_store(sh_C, dst_g, dst_g, 0u, acc_g, 0u, n0, td.m_len, p.R, sg_m, sg_n, tid);
 	threadgroup_barrier(mem_flags::mem_threadgroup);

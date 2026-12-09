@@ -1236,10 +1236,12 @@ int fitq_mtl_encode_moe_grouped_gate_up(const void *raw,
 		}
 	}
 
-	const uint64_t rot_halves = need_rot_in ? (share_rot ? 1u : 2u) : 0u;
+	const bool     fuse_swiglu = share_rot && !gg.is_mixed && !ug.is_mixed &&
+				     gg.rot_out <= 1u && ug.rot_out <= 1u;
+	const uint64_t rot_halves  = need_rot_in ? (share_rot ? 1u : 2u) : 0u;
 	uint64_t rot_bytes = 0u, raw_up_bytes = 0u, total_scratch = 0u;
 	if (__builtin_mul_overflow(rot_halves * max_rows, x_row_bytes, &rot_bytes) ||
-	    __builtin_mul_overflow(max_rows, act_row_bytes, &raw_up_bytes) ||
+	    (!fuse_swiglu && __builtin_mul_overflow(max_rows, act_row_bytes, &raw_up_bytes)) ||
 	    rot_bytes > std::numeric_limits<uint64_t>::max() - 255u)
 		return -ENOTSUP;
 	const uint64_t raw_up_off = (rot_bytes + 255u) & ~uint64_t(255u);
@@ -1251,10 +1253,12 @@ int fitq_mtl_encode_moe_grouped_gate_up(const void *raw,
 	if (up_elem_off_u64 > std::numeric_limits<uint32_t>::max())
 		return -ENOTSUP;
 
-	id<MTLBuffer> scratch = fitq_ensure_scratch(st, static_cast<size_t>(total_scratch));
-	if (scratch == nil)
-		return -ENOTSUP;
-
+	id<MTLBuffer> scratch = nil;
+	if (total_scratch > 0u) {
+		scratch = fitq_ensure_scratch(st, static_cast<size_t>(total_scratch));
+		if (scratch == nil)
+			return -ENOTSUP;
+	}
 	id<MTLBuffer> g_si_buf = (gg.si_plane < kMaxWeightPlanes) ? gate_w.bufs[gg.si_plane] : st->dummy_u32_buf;
 	id<MTLBuffer> g_so_buf = (gg.so_plane < kMaxWeightPlanes) ? gate_w.bufs[gg.so_plane] : st->dummy_u32_buf;
 	id<MTLBuffer> u_si_buf = (ug.si_plane < kMaxWeightPlanes) ? u_ref.bufs[ug.si_plane] : st->dummy_u32_buf;
@@ -1347,26 +1351,31 @@ int fitq_mtl_encode_moe_grouped_gate_up(const void *raw,
 	[enc setBuffer:u_ref.bufs[1] offset:0 atIndex:4];
 	[enc setBuffer:tile_map offset:0 atIndex:5];
 	[enc setBuffer:sorted_act offset:0 atIndex:6];
-	[enc setBuffer:scratch offset:static_cast<NSUInteger>(raw_up_off) atIndex:7];
+	[enc setBuffer:(scratch != nil ? scratch : st->dummy_u32_buf)
+		offset:(fuse_swiglu ? 0u : static_cast<NSUInteger>(raw_up_off))
+	       atIndex:7];
 	[enc setBytes:&mp length:sizeof(mp) atIndex:8];
 	[enc dispatchThreadgroupsWithIndirectBuffer:indirect_args
 			       indirectBufferOffset:gu_ind_off
 			      threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
 
-	[enc setComputePipelineState:st->pso_moe_grouped_gu_epilogue];
-	[enc setBuffer:sorted_act offset:0 atIndex:0];
-	[enc setBuffer:scratch offset:static_cast<NSUInteger>(raw_up_off) atIndex:1];
-	[enc setBuffer:gate_w.bufs[0] offset:0 atIndex:2];
-	[enc setBuffer:g_so_buf offset:0 atIndex:3];
-	[enc setBuffer:u_ref.bufs[0] offset:0 atIndex:4];
-	[enc setBuffer:u_so_buf offset:0 atIndex:5];
-	[enc setBuffer:tile_map offset:0 atIndex:6];
-	[enc setBytes:&mp length:sizeof(mp) atIndex:7];
-	[enc dispatchThreadgroupsWithIndirectBuffer:indirect_args
-			       indirectBufferOffset:gu_ind_off
-			      threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
+	if (!fuse_swiglu) {
+		[enc setComputePipelineState:st->pso_moe_grouped_gu_epilogue];
+		[enc setBuffer:sorted_act offset:0 atIndex:0];
+		[enc setBuffer:scratch offset:static_cast<NSUInteger>(raw_up_off) atIndex:1];
+		[enc setBuffer:gate_w.bufs[0] offset:0 atIndex:2];
+		[enc setBuffer:g_so_buf offset:0 atIndex:3];
+		[enc setBuffer:u_ref.bufs[0] offset:0 atIndex:4];
+		[enc setBuffer:u_so_buf offset:0 atIndex:5];
+		[enc setBuffer:tile_map offset:0 atIndex:6];
+		[enc setBytes:&mp length:sizeof(mp) atIndex:7];
+		[enc dispatchThreadgroupsWithIndirectBuffer:indirect_args
+				       indirectBufferOffset:gu_ind_off
+				      threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
+	}
 
-	[scratch release];
+	if (scratch != nil)
+		[scratch release];
 	return 0;
 }
 

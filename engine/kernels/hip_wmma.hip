@@ -526,20 +526,19 @@ __device__ __forceinline__ void hip_wmma_gemm_block(const float *X,
  * weight tiles like hip_wmma_gemm_block's load_b.
  */
 template <typename T, typename GLoad, typename ULoad>
-__device__ __forceinline__ void hip_wmma_gemm2_swiglu_block(const float *X,
-							    uint32_t     rows_valid,
-							    uint32_t     K,
-							    float       *Out,
-							    uint32_t     ldo,
-							    uint32_t     n0,
-							    uint32_t     n_valid,
-							    const GLoad &load_g,
-							    const ULoad &load_u)
+__device__ __forceinline__ void hip_wmma_gemm2_swiglu_block_lds(T           *sh_A,
+								T           *sh_Bg,
+								T           *sh_Bu,
+								const float *X,
+								uint32_t     rows_valid,
+								uint32_t     K,
+								float       *Out,
+								uint32_t     ldo,
+								uint32_t     n0,
+								uint32_t     n_valid,
+								const GLoad &load_g,
+								const ULoad &load_u)
 {
-	__shared__ T sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
-	__shared__ T sh_Bg[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
-	__shared__ T sh_Bu[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
-
 	const uint32_t tid  = threadIdx.x;
 	const uint32_t wave = tid >> 5;
 	const uint32_t lane = tid & 31u;
@@ -564,6 +563,24 @@ __device__ __forceinline__ void hip_wmma_gemm2_swiglu_block(const float *X,
 		__syncthreads();
 	}
 	hip_wmma_epilogue_swiglu_store(Out, ldo, cg, cu, rows_valid, n0, n_valid, wave, lane);
+}
+
+template <typename T, typename GLoad, typename ULoad>
+__device__ __forceinline__ void hip_wmma_gemm2_swiglu_block(const float *X,
+							    uint32_t     rows_valid,
+							    uint32_t     K,
+							    float       *Out,
+							    uint32_t     ldo,
+							    uint32_t     n0,
+							    uint32_t     n_valid,
+							    const GLoad &load_g,
+							    const ULoad &load_u)
+{
+	__shared__ T sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ T sh_Bg[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ T sh_Bu[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	hip_wmma_gemm2_swiglu_block_lds<T>(sh_A, sh_Bg, sh_Bu, X, rows_valid, K, Out, ldo,
+					   n0, n_valid, load_g, load_u);
 }
 
 /*
