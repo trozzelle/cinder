@@ -281,13 +281,35 @@ bool fitq_local_range_ok(const HipExpertWeight &w, uint32_t exp_start, uint32_t 
 	return exp_start <= exp_end && (exp_end - exp_start) <= w.n_local;
 }
 
+uint32_t fitq_max_mixed_rot_in(uint32_t K)
+{
+	const uint32_t cap = std::min<uint32_t>(K, 4096u);
+	uint32_t       p   = 1u;
+	while ((p << 1) <= cap)
+		p <<= 1;
+	return p;
+}
+
+void fitq_rotate_in_launch_cfg(bool is_mixed, uint32_t rot_in, uint32_t K,
+			       unsigned int &out_threads, unsigned int &out_sh_bytes)
+{
+	const uint32_t eff_rot = is_mixed ? fitq_max_mixed_rot_in(K) : rot_in;
+	if (eff_rot <= 128u) {
+		out_threads  = is_mixed ? kFitqRotThreads : 32u;
+		out_sh_bytes = 0u;
+	} else {
+		out_threads  = is_mixed ? kFitqRotThreads : std::min<unsigned int>(kFitqRotThreads, eff_rot / 4u);
+		out_sh_bytes = eff_rot * static_cast<unsigned int>(sizeof(float));
+	}
+}
+
 uint32_t fitq_moe_rotate_grid_x(const FitqGeom &g, uint32_t K)
 {
-	/* For mixed experts, use grid_x=1 (kernel loops over K/rot_in blocks per WG)
-	 * to avoid wasting K/16-1 empty WGs when experts use rot_in == K. */
+	/* For mixed experts, use grid_x=1 (kernel loops over chunks/blocks per WG)
+	 * to avoid wasting empty WGs when experts use rot_in == K. */
 	if (g.is_mixed || g.rot_in <= 1u)
 		return 1u;
-	return K / g.rot_in;
+	return (g.rot_in <= 128u) ? ((K + 127u) / 128u) : (K / g.rot_in);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -424,12 +446,15 @@ int fitq_hip_launch_matmul(const void *state,
 
 		void *x_mm = x_chunk;
 		if (rot_in > 1u) {
+			unsigned int rot_bx = kFitqRotThreads, rot_sh = 0u;
+			fitq_rotate_in_launch_cfg(false, rot_in, K, rot_bx, rot_sh);
+			const unsigned int rot_gx = (rot_in <= 128u) ? ((K + 127u) / 128u) : (K / rot_in);
 			void *rp[] = {
 				&x_chunk, &si_buf, &scratch, &chunk, &K, &rot_in, &has_si
 			};
 			const int rrc = lc.launch_kernel(lc.ctx, st.fn_rotate_in,
-							 K / rot_in, chunk, 1u,
-							 kFitqRotThreads, 1u, 1u, 0u, rp);
+							 rot_gx, chunk, 1u,
+							 rot_bx, 1u, 1u, rot_sh, rp);
 			if (rrc != 0)
 				return rrc;
 			x_mm = scratch;
@@ -467,8 +492,8 @@ int fitq_hip_launch_matmul(const void *state,
 				&y_chunk, &so_buf, &bias_p, &chunk, &R, &rot_out, &has_bias, &so_phase
 			};
 			const int orc = lc.launch_kernel(lc.ctx, st.fn_rotate_out,
-							 R / rot_out, chunk, 1u,
-							 kFitqThreads, 1u, 1u, 0u, rop);
+							 (R + 127u) / 128u, chunk, 1u,
+							 32u, 1u, 1u, 0u, rop);
 			if (orc != 0)
 				return orc;
 		}
@@ -597,6 +622,8 @@ int fitq_hip_launch_moe_gate_up(const void *state,
 		void    *x_in      = need_rot_in ? scratch : x;
 
 		if (need_rot_in) {
+			unsigned int g_rot_bx = kFitqRotThreads, g_rot_sh = 0u;
+			fitq_rotate_in_launch_cfg(gg.is_mixed, gg.rot_in, d_model, g_rot_bx, g_rot_sh);
 			void *grp[] = {
 				&x, &gw, &g_si, &expert_ids, &scratch,
 				&gw_str, &g_si_str,
@@ -604,11 +631,13 @@ int fitq_hip_launch_moe_gate_up(const void *state,
 				&g_flags, &g_is_mixed, &in_per_slot, &g_out_off
 			};
 			const int grc = lc.launch_kernel(lc.ctx, st.fn_rotate_in_moe, g_rot_gx, chunk_tk, 1u,
-							 kFitqRotThreads, 1u, 1u, 0u, grp);
+							 g_rot_bx, 1u, 1u, g_rot_sh, grp);
 			if (grc != 0)
 				return grc;
 
 			if (!share_rot) {
+				unsigned int u_rot_bx = kFitqRotThreads, u_rot_sh = 0u;
+				fitq_rotate_in_launch_cfg(ug.is_mixed, ug.rot_in, d_model, u_rot_bx, u_rot_sh);
 				void *urp[] = {
 					&x, &uw, &u_si, &expert_ids, &scratch,
 					&uw_str, &u_si_str,
@@ -616,7 +645,7 @@ int fitq_hip_launch_moe_gate_up(const void *state,
 					&u_flags, &u_is_mixed, &in_per_slot, &up_off
 				};
 				const int urc = lc.launch_kernel(lc.ctx, st.fn_rotate_in_moe, u_rot_gx, chunk_tk, 1u,
-								 kFitqRotThreads, 1u, 1u, 0u, urp);
+								 u_rot_bx, 1u, 1u, u_rot_sh, urp);
 				if (urc != 0)
 					return urc;
 			}
@@ -644,7 +673,7 @@ int fitq_hip_launch_moe_gate_up(const void *state,
 			&up_off, &x_per_token
 		};
 		const int mrc = lc.launch_kernel(lc.ctx, st.fn_moe_gu, gu_gx, chunk_tk, 1u,
-						 kFitqThreads, 1u, 1u, 0u, mp);
+						 32u, 1u, 1u, 0u, mp);
 		if (mrc != 0)
 			return mrc;
 	}
@@ -710,7 +739,7 @@ int fitq_hip_launch_moe_down(const void *state,
 			&d_flags, &d_rb, &d_w_words, &d_unit, &act_global_tk
 		};
 		return lc.launch_kernel(lc.ctx, st.fn_moe_down, dn_gx, n_tokens, 1u,
-					kFitqThreads, 1u, 1u, 0u, mp);
+					32u, 1u, 1u, 0u, mp);
 	}
 
 	const bool need_rot_in = (dg.is_mixed && dg.si_plane < kMaxWeightPlanes) || dg.rot_in > 1u;
@@ -749,6 +778,8 @@ int fitq_hip_launch_moe_down(const void *state,
 		void    *act_in   = need_rot_in ? scratch : moe_act;
 
 		if (need_rot_in) {
+			unsigned int d_rot_bx = kFitqRotThreads, d_rot_sh = 0u;
+			fitq_rotate_in_launch_cfg(dg.is_mixed, dg.rot_in, d_ff_exp, d_rot_bx, d_rot_sh);
 			void *rp[] = {
 				&moe_act, &dw, &d_si, &expert_ids, &scratch,
 				&dw_str, &d_si_str,
@@ -756,7 +787,7 @@ int fitq_hip_launch_moe_down(const void *state,
 				&d_flags, &d_is_mixed, &in_per_slot, &out_elem_off
 			};
 			const int rrc = lc.launch_kernel(lc.ctx, st.fn_rotate_in_moe, d_rot_gx, chunk_tk, 1u,
-							 kFitqRotThreads, 1u, 1u, 0u, rp);
+							 d_rot_bx, 1u, 1u, d_rot_sh, rp);
 			if (rrc != 0)
 				return rrc;
 		}
@@ -779,7 +810,7 @@ int fitq_hip_launch_moe_down(const void *state,
 			&d_flags, &d_rb, &d_w_words, &d_unit, &act_global_tk
 		};
 		const int mrc = lc.launch_kernel(lc.ctx, st.fn_moe_down, dn_gx, chunk, 1u,
-						 kFitqThreads, 1u, 1u, 0u, mp);
+						 32u, 1u, 1u, 0u, mp);
 		if (mrc != 0)
 			return mrc;
 	}
@@ -912,6 +943,8 @@ int fitq_hip_launch_moe_grouped_gate_up(const void *state,
 
 	const unsigned int gu_tiles_n = fitq_wmma_tiles(d_ff_exp);
 	if (need_rot_in) {
+		unsigned int g_rot_bx = kFitqRotThreads, g_rot_sh = 0u;
+		fitq_rotate_in_launch_cfg(gg.is_mixed, gg.rot_in, d_model, g_rot_bx, g_rot_sh);
 		uint32_t g_mixed = gg.is_mixed ? 1u : 0u;
 		uint32_t g_off   = 0u;
 		void *grp[] = {
@@ -919,18 +952,20 @@ int fitq_hip_launch_moe_grouped_gate_up(const void *state,
 			&gw_str, &g_si_str, &K, &g_flags, &g_mixed, &g_off
 		};
 		const int grc = lc.launch_kernel(lc.ctx, st.fn_rotate_in_grouped, gu_tiles_n, max_tiles, 1u,
-						 kFitqRotThreads, 1u, 1u, 0u, grp);
+						 g_rot_bx, 1u, 1u, g_rot_sh, grp);
 		if (grc != 0)
 			return grc;
 
 		if (!share_rot) {
+			unsigned int u_rot_bx = kFitqRotThreads, u_rot_sh = 0u;
+			fitq_rotate_in_launch_cfg(ug.is_mixed, ug.rot_in, d_model, u_rot_bx, u_rot_sh);
 			uint32_t u_mixed = ug.is_mixed ? 1u : 0u;
 			void *urp[] = {
 				&sorted_x, &uw, &u_si, &tile_map, &tile_count_buf, &scratch,
 				&uw_str, &u_si_str, &K, &u_flags, &u_mixed, &up_off
 			};
 			const int urc = lc.launch_kernel(lc.ctx, st.fn_rotate_in_grouped, gu_tiles_n, max_tiles, 1u,
-							 kFitqRotThreads, 1u, 1u, 0u, urp);
+							 u_rot_bx, 1u, 1u, u_rot_sh, urp);
 			if (urc != 0)
 				return urc;
 		}
@@ -1016,6 +1051,8 @@ int fitq_hip_launch_moe_grouped_down(const void *state,
 		if (__builtin_mul_overflow(max_rows, static_cast<uint64_t>(d_ff_exp) * sizeof(float), &rot_bytes) ||
 		    !scratch || rot_bytes > st.scratch_bytes)
 			return -ENOTSUP;
+		unsigned int d_rot_bx = kFitqRotThreads, d_rot_sh = 0u;
+		fitq_rotate_in_launch_cfg(dg.is_mixed, dg.rot_in, d_ff_exp, d_rot_bx, d_rot_sh);
 		uint32_t d_mixed = dg.is_mixed ? 1u : 0u;
 		uint32_t d_off   = 0u;
 		void *rp[] = {
@@ -1023,7 +1060,7 @@ int fitq_hip_launch_moe_grouped_down(const void *state,
 			&dw_str, &d_si_str, &K, &d_flags, &d_mixed, &d_off
 		};
 		const int rrc = lc.launch_kernel(lc.ctx, st.fn_rotate_in_grouped, dn_tiles_n, max_tiles, 1u,
-						 kFitqRotThreads, 1u, 1u, 0u, rp);
+						 d_rot_bx, 1u, 1u, d_rot_sh, rp);
 		if (rrc != 0)
 			return rrc;
 	}

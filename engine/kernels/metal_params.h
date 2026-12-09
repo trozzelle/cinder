@@ -1343,7 +1343,7 @@ struct MetalFitqMoeParams {
 	cinder_u32 u_w_words;
 	float      u_unit_f32;
 	cinder_u32 up_x_elem_offset;
-	cinder_u32 pad0;
+	cinder_u32 x_is_per_token;
 	cinder_u32 pad1;
 	cinder_u32 pad2;
 };

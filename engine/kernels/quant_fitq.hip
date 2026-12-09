@@ -224,14 +224,102 @@ __device__ __forceinline__ float fitq_sign_bit(const uint32_t *bits, uint32_t id
 	return ((bits[idx >> 5] >> (idx & 31u)) & 1u) ? -1.0f : 1.0f;
 }
 
-/* In-workgroup Sylvester FWHT over sh[0..blk-1] (blk power of 2 in 1..4096, tg_size threads). */
-__device__ __forceinline__ void fitq_lds_fwht(float *sh, uint32_t blk, uint32_t tid, uint32_t tg_size)
+/*
+ * In-register orthonormal Sylvester FWHT over 128 elements split across one wave32
+ * (lane holds elements 4*lane + {0..3}), for any power-of-2 block size blk in {2, 4, 8, 16, 32, 64, 128}.
+ * When blk < 128, transforms 128/blk independent sub-blocks simultaneously. Zero barriers, zero LDS.
+ */
+__device__ __forceinline__ void fitq_wave32_fwht_4(float (&v)[4], uint32_t blk, uint32_t lane)
 {
 	if (blk <= 1u)
 		return;
+	{
+		const float a0 = v[0] + v[1], b0 = v[0] - v[1];
+		const float a1 = v[2] + v[3], b1 = v[2] - v[3];
+		v[0] = a0; v[1] = b0; v[2] = a1; v[3] = b1;
+	}
+	if (blk >= 4u) {
+		const float a0 = v[0] + v[2], b0 = v[0] - v[2];
+		const float a1 = v[1] + v[3], b1 = v[1] - v[3];
+		v[0] = a0; v[2] = b0; v[1] = a1; v[3] = b1;
+	}
+#pragma unroll
+	for (int mask = 1; mask <= 16; mask <<= 1) {
+		if (blk > static_cast<uint32_t>(mask << 2)) {
+			const bool hi = (lane & static_cast<uint32_t>(mask)) != 0u;
+#pragma unroll
+			for (int i = 0; i < 4; i++) {
+				const float peer = wave32_shfl_xor(v[i], mask);
+				v[i] = hi ? (peer - v[i]) : (v[i] + peer);
+			}
+		}
+	}
+	const float inv = rsqrtf(static_cast<float>(blk));
+#pragma unroll
+	for (int i = 0; i < 4; i++)
+		v[i] *= inv;
+}
+
+/* Unscaled 128-point in-register Sylvester FWHT (stages 0..6) for blk >= 256 pre-pass. */
+__device__ __forceinline__ void fitq_wave32_fwht_128_unscaled(float (&v)[4], uint32_t lane)
+{
+	const float a0 = v[0] + v[1], b0 = v[0] - v[1];
+	const float a1 = v[2] + v[3], b1 = v[2] - v[3];
+	v[0] = a0 + a1;
+	v[2] = a0 - a1;
+	v[1] = b0 + b1;
+	v[3] = b0 - b1;
+#pragma unroll
+	for (int mask = 1; mask <= 16; mask <<= 1) {
+		const bool hi = (lane & static_cast<uint32_t>(mask)) != 0u;
+#pragma unroll
+		for (int i = 0; i < 4; i++) {
+			const float peer = wave32_shfl_xor(v[i], mask);
+			v[i] = hi ? (peer - v[i]) : (v[i] + peer);
+		}
+	}
+}
+
+/*
+ * Large Sylvester FWHT (blk power of 2 in 256..4096) with sign_in load, in-register 128-point
+ * stages 0..6, upper stages 7..(log2(blk)-2) in dynamic sh[0..blk-1], and final stage fused
+ * with 1/sqrt(blk) scaling writing straight to orow[b0..b0+blk-1].
+ */
+__device__ __forceinline__ void fitq_lds_fwht_large_store(
+	float          *sh,
+	const float    *xrow,
+	const uint32_t *sign_in,
+	float          *orow,
+	uint32_t        b0,
+	uint32_t        blk,
+	uint32_t        has_sign_in,
+	uint32_t        tid,
+	uint32_t        tg_size)
+{
+	const uint32_t n_waves  = tg_size >> 5;
+	const uint32_t sg       = tid >> 5;
+	const uint32_t lane     = tid & 31u;
+	const uint32_t n_chunks = blk >> 7;
+	for (uint32_t c = sg; c < n_chunks; c += n_waves) {
+		const uint32_t base = (c << 7) + (lane << 2);
+		float          v[4];
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t k = b0 + base + i;
+			float          x = xrow[k];
+			if (has_sign_in != 0u)
+				x *= fitq_sign_bit(sign_in, k);
+			v[i] = x;
+		}
+		fitq_wave32_fwht_128_unscaled(v, lane);
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++)
+			sh[base + i] = v[i];
+	}
+
 	const uint32_t half_blk = blk >> 1;
-	uint32_t       stage    = 0u;
-	for (uint32_t h = 1u; h < blk; h <<= 1, stage++) {
+	uint32_t       stage    = 7u;
+	for (uint32_t h = 128u; h < half_blk; h <<= 1, stage++) {
 		__syncthreads();
 		const uint32_t mask = h - 1u;
 		for (uint32_t p = tid; p < half_blk; p += tg_size) {
@@ -247,14 +335,18 @@ __device__ __forceinline__ void fitq_lds_fwht(float *sh, uint32_t blk, uint32_t 
 	}
 	__syncthreads();
 	const float inv = rsqrtf(static_cast<float>(blk));
-	for (uint32_t i = tid; i < blk; i += tg_size)
-		sh[i] *= inv;
-	__syncthreads();
+	for (uint32_t i = tid; i < half_blk; i += tg_size) {
+		const float a = sh[i];
+		const float b = sh[i + half_blk];
+		orow[b0 + i]            = (a + b) * inv;
+		orow[b0 + i + half_blk] = (a - b) * inv;
+	}
 }
 
 /* -------------------------------------------------------------------------- */
-/* 1. Standalone input rotation pre-pass (rot_in in 1..4096)                  */
-/*    Grid: (K / rot_in, n_tokens, 1), Block: (256, 1, 1)                     */
+/* 1. Standalone input rotation pre-pass (rot_in in 2..4096)                  */
+/*    - rot_in <= 128: Grid (ceil(K/128), n_tokens, 1), Block (32, 1, 1)      */
+/*    - rot_in >= 256: Grid (K/rot_in, n_tokens, 1), Block min(256,rot/4)     */
 /* -------------------------------------------------------------------------- */
 
 extern "C" __global__ __launch_bounds__(256) void fitq_rotate_in(
@@ -267,33 +359,50 @@ extern "C" __global__ __launch_bounds__(256) void fitq_rotate_in(
 	uint32_t        has_sign_in)
 {
 	const uint32_t tok = blockIdx.y;
-	const uint32_t b0  = blockIdx.x * rot_in;
-	const uint32_t tid = threadIdx.x;
-	if (tok >= n_tokens || b0 >= K)
+	if (tok >= n_tokens)
 		return;
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t tg_size = blockDim.x;
+	const float   *xrow    = X + static_cast<uint64_t>(tok) * K;
+	float         *orow    = X_rot + static_cast<uint64_t>(tok) * K;
 
-	__shared__ float sh[4096];
-	const float *xrow = X + static_cast<uint64_t>(tok) * K;
-	float       *orow = X_rot + static_cast<uint64_t>(tok) * K;
-
-	for (uint32_t i = tid; i < rot_in; i += 256u) {
-		const uint32_t k = b0 + i;
-		float          v = xrow[k];
-		if (has_sign_in != 0u)
-			v *= fitq_sign_bit(sign_in, k);
-		sh[i] = v;
+	if (rot_in <= 128u) {
+		const uint32_t b0 = blockIdx.x * 128u;
+		if (b0 >= K)
+			return;
+		const uint32_t lane = tid & 31u;
+		float          v[4];
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t k = b0 + (lane << 2) + i;
+			float          x = (k < K) ? xrow[k] : 0.0f;
+			if (k < K && has_sign_in != 0u)
+				x *= fitq_sign_bit(sign_in, k);
+			v[i] = x;
+		}
+		fitq_wave32_fwht_4(v, rot_in, lane);
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t k = b0 + (lane << 2) + i;
+			if (k < K)
+				orow[k] = v[i];
+		}
+		return;
 	}
-	fitq_lds_fwht(sh, rot_in, tid, 256u);
-	for (uint32_t i = tid; i < rot_in; i += 256u)
-		orow[b0 + i] = sh[i];
+
+	const uint32_t b0 = blockIdx.x * rot_in;
+	if (b0 >= K)
+		return;
+	extern __shared__ float sh[];
+	fitq_lds_fwht_large_store(sh, xrow, sign_in, orow, b0, rot_in, has_sign_in, tid, tg_size);
 }
 
 /* -------------------------------------------------------------------------- */
 /* 2. In-place output inverse rotation epilogue (rot_out in 2..128)           */
-/*    Grid: (R / rot_out, n_tokens, 1), Block: (128, 1, 1)                    */
+/*    Grid: (ceil(R / 128), n_tokens, 1), Block: (32, 1, 1) (0 barriers)      */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ __launch_bounds__(128) void fitq_rotate_out(
+extern "C" __global__ __launch_bounds__(32) void fitq_rotate_out(
 	float          *Y,
 	const uint32_t *out_signs,
 	const float    *bias,
@@ -304,22 +413,28 @@ extern "C" __global__ __launch_bounds__(128) void fitq_rotate_out(
 	uint32_t        out_signs_phase)
 {
 	const uint32_t tok = blockIdx.y;
-	const uint32_t b0  = blockIdx.x * rot_out;
-	const uint32_t tid = threadIdx.x;
+	const uint32_t b0  = blockIdx.x * 128u;
 	if (tok >= n_tokens || b0 >= R)
 		return;
 
-	__shared__ float sh[128];
-	float *yrow = Y + static_cast<uint64_t>(tok) * R;
-	if (tid < rot_out)
-		sh[tid] = yrow[b0 + tid];
-	fitq_lds_fwht(sh, rot_out, tid, 128u);
-	if (tid < rot_out) {
-		const uint32_t r = b0 + tid;
-		float          v = sh[tid] * fitq_sign_bit(out_signs, r + out_signs_phase);
-		if (has_bias != 0u)
-			v += bias[r];
-		yrow[r] = v;
+	const uint32_t lane = threadIdx.x & 31u;
+	float         *yrow = Y + static_cast<uint64_t>(tok) * R;
+	float          v[4];
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		const uint32_t r = b0 + (lane << 2) + i;
+		v[i] = (r < R) ? yrow[r] : 0.0f;
+	}
+	fitq_wave32_fwht_4(v, rot_out, lane);
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		const uint32_t r = b0 + (lane << 2) + i;
+		if (r < R) {
+			float val = v[i] * fitq_sign_bit(out_signs, r + out_signs_phase);
+			if (has_bias != 0u)
+				val += bias[r];
+			yrow[r] = val;
+		}
 	}
 }
 
@@ -972,27 +1087,46 @@ extern "C" __global__ __launch_bounds__(256) void fitq_rotate_in_moe(
 					: (X_in + static_cast<uint64_t>(tok_offset + tok_local) * K);
 	float         *orow   = X_rot + static_cast<uint64_t>(out_elem_offset) + static_cast<uint64_t>(local_tk) * K;
 
+	const uint32_t tg_size = blockDim.x;
 	if (rot_in <= 1u) {
 		if (blockIdx.x == 0u) {
-			for (uint32_t i = tid; i < K; i += 256u)
+			for (uint32_t i = tid; i < K; i += tg_size)
 				orow[i] = xrow[i];
 		}
 		return;
 	}
 
-	const uint32_t  n_blocks = K / rot_in;
-	const uint32_t *si       = reinterpret_cast<const uint32_t *>(
+	const uint32_t *si = reinterpret_cast<const uint32_t *>(
 		reinterpret_cast<const uint8_t *>(sign_in) + static_cast<uint64_t>(local_exp) * si_exp_stride);
-	__shared__ float sh[4096];
+	if (rot_in <= 128u) {
+		const uint32_t n_chunks = (K + 127u) >> 7;
+		const uint32_t n_waves  = tg_size >> 5;
+		const uint32_t sg       = tid >> 5;
+		const uint32_t lane     = tid & 31u;
+		for (uint32_t c = blockIdx.x * n_waves + sg; c < n_chunks; c += gridDim.x * n_waves) {
+			const uint32_t b0 = c << 7;
+			float          v[4];
+#pragma unroll
+			for (uint32_t i = 0u; i < 4u; i++) {
+				const uint32_t k = b0 + (lane << 2) + i;
+				v[i] = (k < K) ? (xrow[k] * fitq_sign_bit(si, k)) : 0.0f;
+			}
+			fitq_wave32_fwht_4(v, rot_in, lane);
+#pragma unroll
+			for (uint32_t i = 0u; i < 4u; i++) {
+				const uint32_t k = b0 + (lane << 2) + i;
+				if (k < K)
+					orow[k] = v[i];
+			}
+		}
+		return;
+	}
+
+	extern __shared__ float sh[];
+	const uint32_t n_blocks = K / rot_in;
 	for (uint32_t blk_idx = blockIdx.x; blk_idx < n_blocks; blk_idx += gridDim.x) {
 		const uint32_t b0 = blk_idx * rot_in;
-		for (uint32_t i = tid; i < rot_in; i += 256u) {
-			const uint32_t k = b0 + i;
-			sh[i] = xrow[k] * fitq_sign_bit(si, k);
-		}
-		fitq_lds_fwht(sh, rot_in, tid, 256u);
-		for (uint32_t i = tid; i < rot_in; i += 256u)
-			orow[b0 + i] = sh[i];
+		fitq_lds_fwht_large_store(sh, xrow, si, orow, b0, rot_in, 1u, tid, tg_size);
 		__syncthreads();
 	}
 }
@@ -1041,33 +1175,24 @@ __device__ __forceinline__ void fitq_resolve_expert(
 	}
 }
 
-/* Apply in-workgroup H_{rot_out} + out_signs on sh[0..127] split into 128/rot_out sub-blocks. */
-__device__ __forceinline__ void fitq_lds_rot_out_128(
-	float          *sh,
+/* In-register H_{rot_out} + out_signs on 4 elements per lane (128 elements/wave32). */
+__device__ __forceinline__ void fitq_wave32_rot_out_128(
+	float          (&v)[4],
 	const uint32_t *out_signs,
 	uint32_t        row_base,
 	uint32_t        total_rows,
 	uint32_t        rot_out,
-	uint32_t        tid)
+	uint32_t        lane)
 {
 	if (rot_out <= 1u)
 		return;
-	const uint32_t mask    = rot_out - 1u;
-	const uint32_t in_sub  = tid & mask;
-	const uint32_t sub_off = tid & ~mask;
-	for (uint32_t h = 1u; h < rot_out; h <<= 1) {
-		__syncthreads();
-		if ((in_sub & h) == 0u) {
-			const float a = sh[sub_off + in_sub];
-			const float b = sh[sub_off + in_sub + h];
-			sh[sub_off + in_sub]     = a + b;
-			sh[sub_off + in_sub + h] = a - b;
-		}
+	fitq_wave32_fwht_4(v, rot_out, lane);
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		const uint32_t r = row_base + (lane << 2) + i;
+		if (r < total_rows)
+			v[i] *= fitq_sign_bit(out_signs, r);
 	}
-	__syncthreads();
-	if (row_base + tid < total_rows)
-		sh[tid] = sh[tid] * rsqrtf(static_cast<float>(rot_out)) * fitq_sign_bit(out_signs, row_base + tid);
-	__syncthreads();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1155,10 +1280,10 @@ extern "C" __global__ __launch_bounds__(32) void moe_gate_up_gemv_fitq(
 
 /* -------------------------------------------------------------------------- */
 /* 7b. L2-resident MoE gate+up rot_out + SwiGLU epilogue                      */
-/*     Grid: (ceil(R / 128), n_tokens * top_k, 1), Block: (128, 1, 1)         */
+/*     Grid: (ceil(R / 128), n_tokens * top_k, 1), Block: (32, 1, 1)          */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_fitq(
+extern "C" __global__ __launch_bounds__(32) void moe_gate_up_swiglu_fitq(
 	const float    *raw_in,
 	const uint8_t  *gate_w,
 	const uint16_t *gate_s,
@@ -1215,7 +1340,6 @@ extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_fitq(
 	if (b0 >= R)
 		return;
 
-	const uint32_t tid = threadIdx.x;
 	const uint8_t *gw  = nullptr;
 	uint32_t       gk = 0u, gc = 0u, gro = 1u, grb = 0u, gww = 0u;
 	float          gunit = 1.0f;
@@ -1242,44 +1366,57 @@ extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_fitq(
 	const float   *src_row    = raw_in + static_cast<uint64_t>(local_tk) * total_rows;
 	const uint32_t up_row_off = R;
 	const uint32_t up_delta   = (fused_gate_up != 0u && uro > 1u) ? (up_row_off & (uro - 1u)) : 0u;
-
-	__shared__ float sh_g[128];
-	__shared__ float sh_u[128];
-
+	const uint32_t lane = threadIdx.x & 31u;
 	if (up_delta == 0u) {
-		const uint32_t r = b0 + tid;
-		sh_g[tid] = (r < R) ? src_row[r] : 0.0f;
-		sh_u[tid] = (r < R) ? src_row[up_row_off + r] : 0.0f;
-		__syncthreads();
-		fitq_lds_rot_out_128(sh_g, gso, b0, R, gro, tid);
-		fitq_lds_rot_out_128(sh_u, uso, (fused_gate_up != 0u) ? (up_row_off + b0) : b0,
-				     (fused_gate_up != 0u) ? total_rows : R, uro, tid);
-		if (r < R)
-			moe_act[static_cast<uint64_t>(global_tk) * R + r] = silu_f32(sh_g[tid]) * sh_u[tid];
+		float vg[4], vu[4];
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t r = b0 + (lane << 2) + i;
+			vg[i] = (r < R) ? src_row[r] : 0.0f;
+			vu[i] = (r < R) ? src_row[up_row_off + r] : 0.0f;
+		}
+		fitq_wave32_rot_out_128(vg, gso, b0, R, gro, lane);
+		fitq_wave32_rot_out_128(vu, uso, (fused_gate_up != 0u) ? (up_row_off + b0) : b0,
+					(fused_gate_up != 0u) ? total_rows : R, uro, lane);
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t r = b0 + (lane << 2) + i;
+			if (r < R)
+				moe_act[static_cast<uint64_t>(global_tk) * R + r] = silu_f32(vg[i]) * vu[i];
+		}
 		return;
 	}
 
 	/* Fused gate_up where rot_out crosses the gate/up boundary (R % rot_out != 0). */
-	const uint32_t rg = b0 + tid;
-	sh_g[tid] = (rg < total_rows) ? src_row[rg] : 0.0f;
-	__syncthreads();
-	fitq_lds_rot_out_128(sh_g, gso, b0, total_rows, gro, tid);
-	const float g_val = sh_g[tid];
-	__syncthreads();
-
+	float          vg[4], u0[4], u1[4];
 	const uint32_t u_aligned = (up_row_off + b0) & ~(uro - 1u);
-	const uint32_t r0        = u_aligned + tid;
-	const uint32_t r1        = u_aligned + 128u + tid;
-	sh_g[tid] = (r0 < total_rows) ? src_row[r0] : 0.0f;
-	sh_u[tid] = (r1 < total_rows) ? src_row[r1] : 0.0f;
-	__syncthreads();
-	fitq_lds_rot_out_128(sh_g, uso, u_aligned, total_rows, uro, tid);
-	fitq_lds_rot_out_128(sh_u, uso, u_aligned + 128u, total_rows, uro, tid);
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		const uint32_t rg = b0 + (lane << 2) + i;
+		const uint32_t r0 = u_aligned + (lane << 2) + i;
+		const uint32_t r1 = u_aligned + 128u + (lane << 2) + i;
+		vg[i] = (rg < total_rows) ? src_row[rg] : 0.0f;
+		u0[i] = (r0 < total_rows) ? src_row[r0] : 0.0f;
+		u1[i] = (r1 < total_rows) ? src_row[r1] : 0.0f;
+	}
+	fitq_wave32_rot_out_128(vg, gso, b0, total_rows, gro, lane);
+	fitq_wave32_rot_out_128(u0, uso, u_aligned, total_rows, uro, lane);
+	fitq_wave32_rot_out_128(u1, uso, u_aligned + 128u, total_rows, uro, lane);
 
-	const uint32_t u_idx = up_delta + tid;
-	const float    u_val = (u_idx < 128u) ? sh_g[u_idx] : sh_u[u_idx - 128u];
-	if (rg < R)
-		moe_act[static_cast<uint64_t>(global_tk) * R + rg] = silu_f32(g_val) * u_val;
+	__shared__ float sh_u[256];
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		sh_u[(lane << 2) + i]        = u0[i];
+		sh_u[128u + (lane << 2) + i] = u1[i];
+	}
+	__syncthreads();
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		const uint32_t rg = b0 + (lane << 2) + i;
+		if (rg < R)
+			moe_act[static_cast<uint64_t>(global_tk) * R + rg] =
+				silu_f32(vg[i]) * sh_u[up_delta + (lane << 2) + i];
+	}
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1344,7 +1481,7 @@ extern "C" __global__ __launch_bounds__(32) void moe_down_gemv_fitq(
 /*     Grid: (ceil(R / 128), n_tokens, 1), Block: (128, 1, 1)                 */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ __launch_bounds__(128) void moe_down_weighted_reduce_fitq(
+extern "C" __global__ __launch_bounds__(32) void moe_down_weighted_reduce_fitq(
 	const float    *raw_in,
 	const uint8_t  *down_w,
 	const uint16_t *down_s,
@@ -1379,12 +1516,9 @@ extern "C" __global__ __launch_bounds__(128) void moe_down_weighted_reduce_fitq(
 	if (b0 >= R)
 		return;
 
-	const uint32_t tid        = threadIdx.x;
+	const uint32_t lane       = threadIdx.x & 31u;
 	const uint32_t tok_global = tok_offset + tok_local;
-	const uint32_t r          = b0 + tid;
-
-	__shared__ float sh[128];
-	float            accum = 0.0f;
+	float          accum[4]   = {0.0f, 0.0f, 0.0f, 0.0f};
 
 	for (uint32_t slot = 0u; slot < top_k; slot++) {
 		const uint32_t global_tk = tok_global * top_k + slot;
@@ -1404,15 +1538,25 @@ extern "C" __global__ __launch_bounds__(128) void moe_down_weighted_reduce_fitq(
 									 static_cast<uint64_t>(local_exp) * so_stride);
 
 		const float *src_row = raw_in + static_cast<uint64_t>(local_tk) * R;
-		sh[tid] = (r < R) ? src_row[r] : 0.0f;
-		__syncthreads();
-		fitq_lds_rot_out_128(sh, dso, b0, R, dro, tid);
-		accum += expert_weights[global_tk] * sh[tid];
-		__syncthreads();
+		float        v[4];
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t r = b0 + (lane << 2) + i;
+			v[i] = (r < R) ? src_row[r] : 0.0f;
+		}
+		fitq_wave32_rot_out_128(v, dso, b0, R, dro, lane);
+		const float ew = expert_weights[global_tk];
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++)
+			accum[i] = fmaf(ew, v[i], accum[i]);
 	}
 
-	if (r < R)
-		out_buf[static_cast<uint64_t>(tok_global) * R + r] = accum;
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		const uint32_t r = b0 + (lane << 2) + i;
+		if (r < R)
+			out_buf[static_cast<uint64_t>(tok_global) * R + r] = accum[i];
+	}
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1455,24 +1599,42 @@ extern "C" __global__ __launch_bounds__(256) void fitq_rotate_in_grouped(
 	const uint32_t *si     = reinterpret_cast<const uint32_t *>(
 		reinterpret_cast<const uint8_t *>(sign_in) + static_cast<uint64_t>(td.local_exp) * si_exp_stride);
 
-	__shared__ float sh[4096];
+	extern __shared__ float sh[];
+	const uint32_t tg_size = blockDim.x;
+	const uint32_t n_waves = tg_size >> 5;
+	const uint32_t sg      = tid >> 5;
+	const uint32_t lane    = tid & 31u;
 	for (uint32_t row = blockIdx.x; row < td.m_len; row += gridDim.x) {
 		const uint32_t m    = td.m_start + row;
 		const float   *xrow = sorted_x + static_cast<uint64_t>(m) * K;
 		float         *orow = X_rot + static_cast<uint64_t>(out_elem_offset) + static_cast<uint64_t>(m) * K;
 		if (rot_in <= 1u) {
-			for (uint32_t i = tid; i < K; i += 256u)
+			for (uint32_t i = tid; i < K; i += tg_size)
 				orow[i] = xrow[i];
 			continue;
 		}
-		for (uint32_t b0 = 0u; b0 < K; b0 += rot_in) {
-			for (uint32_t i = tid; i < rot_in; i += 256u) {
-				const uint32_t k = b0 + i;
-				sh[i] = xrow[k] * fitq_sign_bit(si, k);
+		if (rot_in <= 128u) {
+			const uint32_t n_chunks = (K + 127u) >> 7;
+			for (uint32_t c = sg; c < n_chunks; c += n_waves) {
+				const uint32_t b0 = c << 7;
+				float          v[4];
+#pragma unroll
+				for (uint32_t i = 0u; i < 4u; i++) {
+					const uint32_t k = b0 + (lane << 2) + i;
+					v[i] = (k < K) ? (xrow[k] * fitq_sign_bit(si, k)) : 0.0f;
+				}
+				fitq_wave32_fwht_4(v, rot_in, lane);
+#pragma unroll
+				for (uint32_t i = 0u; i < 4u; i++) {
+					const uint32_t k = b0 + (lane << 2) + i;
+					if (k < K)
+						orow[k] = v[i];
+				}
 			}
-			fitq_lds_fwht(sh, rot_in, tid, 256u);
-			for (uint32_t i = tid; i < rot_in; i += 256u)
-				orow[b0 + i] = sh[i];
+			continue;
+		}
+		for (uint32_t b0 = 0u; b0 < K; b0 += rot_in) {
+			fitq_lds_fwht_large_store(sh, xrow, si, orow, b0, rot_in, 1u, tid, tg_size);
 			__syncthreads();
 		}
 	}
@@ -1635,20 +1797,26 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_swiglu_epi
 
 	const uint32_t u_sign_base  = (fused_gate_up != 0u) ? (R + b0) : b0;
 	const uint32_t u_total_rows = (fused_gate_up != 0u) ? (2u * R) : R;
-	const uint32_t r            = b0 + tid;
+	const uint32_t sg           = tid >> 5;
+	const uint32_t lane         = tid & 31u;
 
-	__shared__ float sh_g[128];
-	__shared__ float sh_u[128];
-	for (uint32_t row = 0u; row < td.m_len; row++) {
+	for (uint32_t row = sg; row < td.m_len; row += 4u) {
 		const uint64_t row_off = static_cast<uint64_t>(td.m_start + row) * R;
-		sh_g[tid] = (r < R) ? sorted_act[row_off + r] : 0.0f;
-		sh_u[tid] = (r < R) ? raw_up[row_off + r] : 0.0f;
-		__syncthreads();
-		fitq_lds_rot_out_128(sh_g, gso, b0, R, gro, tid);
-		fitq_lds_rot_out_128(sh_u, uso, u_sign_base, u_total_rows, uro, tid);
-		if (r < R)
-			sorted_act[row_off + r] = silu_f32(sh_g[tid]) * sh_u[tid];
-		__syncthreads();
+		float          vg[4], vu[4];
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t r = b0 + (lane << 2) + i;
+			vg[i] = (r < R) ? sorted_act[row_off + r] : 0.0f;
+			vu[i] = (r < R) ? raw_up[row_off + r] : 0.0f;
+		}
+		fitq_wave32_rot_out_128(vg, gso, b0, R, gro, lane);
+		fitq_wave32_rot_out_128(vu, uso, u_sign_base, u_total_rows, uro, lane);
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t r = b0 + (lane << 2) + i;
+			if (r < R)
+				sorted_act[row_off + r] = silu_f32(vg[i]) * vu[i];
+		}
 	}
 }
 
@@ -1733,16 +1901,23 @@ extern "C" __global__ __launch_bounds__(128) void fitq_rotate_out_grouped(
 	const uint32_t *dso = reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(down_so) +
 								 static_cast<uint64_t>(td.local_exp) * so_stride);
 
-	const uint32_t r = b0 + tid;
-	__shared__ float sh[128];
-	for (uint32_t row = 0u; row < td.m_len; row++) {
+	const uint32_t sg   = tid >> 5;
+	const uint32_t lane = tid & 31u;
+	for (uint32_t row = sg; row < td.m_len; row += 4u) {
 		const uint64_t row_off = static_cast<uint64_t>(td.m_start + row) * R;
-		sh[tid] = (r < R) ? sorted_out[row_off + r] : 0.0f;
-		__syncthreads();
-		fitq_lds_rot_out_128(sh, dso, b0, R, dro, tid);
-		if (r < R)
-			sorted_out[row_off + r] = sh[tid];
-		__syncthreads();
+		float          v[4];
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t r = b0 + (lane << 2) + i;
+			v[i] = (r < R) ? sorted_out[row_off + r] : 0.0f;
+		}
+		fitq_wave32_rot_out_128(v, dso, b0, R, dro, lane);
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t r = b0 + (lane << 2) + i;
+			if (r < R)
+				sorted_out[row_off + r] = v[i];
+		}
 	}
 }
 

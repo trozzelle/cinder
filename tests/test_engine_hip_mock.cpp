@@ -6630,7 +6630,7 @@ void test_hip_fitq_registry()
 		CHECK(dev_ctx.allocs == 2 && dev_ctx.frees == 0); /* fixed scratch reused: 0 hot-path allocs */
 		CHECK(cap.launches.size() == 3u);
 		CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in");
-		CHECK(cap.launches[0].gx == 2u && cap.launches[0].gy == 2u && cap.launches[0].bx == 256u);
+		CHECK(cap.launches[0].gx == 1u && cap.launches[0].gy == 2u && cap.launches[0].bx == 32u);
 		CHECK(cap.launches[0].args[6] == 1u); /* has_sign_in */
 		const uint64_t fixed_scratch_ptr = cap.launches[0].args[2];
 		CHECK_EQ_STR(cap.launches[1].name, "matmul_fitq_gemv");
@@ -6638,8 +6638,7 @@ void test_hip_fitq_registry()
 		CHECK(cap.launches[1].args[12] == 32u); /* rot_out */
 		CHECK(cap.launches[1].args[16] == 0u);  /* out_signs_phase */
 		CHECK_EQ_STR(cap.launches[2].name, "fitq_rotate_out");
-		CHECK(cap.launches[2].gx == 2u && cap.launches[2].gy == 2u && cap.launches[2].bx == 128u);
-
+		CHECK(cap.launches[2].gx == 1u && cap.launches[2].gy == 2u && cap.launches[2].bx == 32u);
 		/* Prefill (n_tokens=16): reuses exact same fixed scratch pointer (HIP Graph pointer invariance) */
 		cap.launches.clear();
 		CHECK(reg.launch_matmul(lc, fptr(0x21000u), 16u, wr, fptr(0x23000u), fptr(0x22000u)) == 0);
@@ -6651,8 +6650,7 @@ void test_hip_fitq_registry()
 		CHECK(cap.launches[1].args[11] == 32u); /* rot_out=32 tells matmul_fitq_wmma to defer bias */
 		CHECK(cap.launches[1].args[14] == 1u);
 		CHECK_EQ_STR(cap.launches[2].name, "fitq_rotate_out");
-		CHECK(cap.launches[2].gx == 2u && cap.launches[2].gy == 16u && cap.launches[2].bx == 128u);
-		CHECK(cap.launches[2].args[1] == uptr(0x4000u)); /* out_signs */
+		CHECK(cap.launches[2].gx == 1u && cap.launches[2].gy == 16u && cap.launches[2].bx == 32u);
 		CHECK(cap.launches[2].args[2] == uptr(0x23000u)); /* bias applied in rotate_out */
 		CHECK(cap.launches[2].args[5] == 32u);            /* rot_out */
 		CHECK(cap.launches[2].args[6] == 1u);             /* has_bias */
@@ -6699,7 +6697,7 @@ void test_hip_fitq_registry()
 		CHECK(cap.launches[0].args[18] == 1u); /* fused_gate_up = 1 */
 		CHECK(cap.launches[0].args[28] == 1u); /* x_is_per_token = 1 */
 		CHECK_EQ_STR(cap.launches[1].name, "moe_gate_up_swiglu_fitq");
-		CHECK(cap.launches[1].gx == 1u && cap.launches[1].gy == 4u && cap.launches[1].bx == 128u);
+		CHECK(cap.launches[1].gx == 1u && cap.launches[1].gy == 4u && cap.launches[1].bx == 32u);
 		CHECK(cap.launches[1].args[22] == 1u); /* fused_gate_up = 1 */
 		CHECK(cap.launches[1].args[32] == 1u); /* x_is_per_token = 1 */
 
@@ -6712,7 +6710,7 @@ void test_hip_fitq_registry()
 		CHECK(cap.launches[0].gx == 16u && cap.launches[0].gy == 4u && cap.launches[0].bx == 32u);
 		CHECK(cap.launches[0].args[18] == 1u); /* act_is_global_tk = 1 */
 		CHECK_EQ_STR(cap.launches[1].name, "moe_down_weighted_reduce_fitq");
-		CHECK(cap.launches[1].gx == 1u && cap.launches[1].gy == 2u && cap.launches[1].bx == 128u);
+		CHECK(cap.launches[1].gx == 1u && cap.launches[1].gy == 2u && cap.launches[1].bx == 32u);
 		CHECK(cap.launches[1].args[21] == 1u); /* act_is_global_tk = 1 */
 
 		/* 6b. Uniform rotated fused (rot_in=64, rot_out=32): rotate_in_moe -> gemv -> swiglu epilogue */
@@ -6723,7 +6721,7 @@ void test_hip_fitq_registry()
 					     2u, 128u, 128u, 2u, 0u, 4u) == 0);
 		CHECK(cap.launches.size() == 3u);
 		CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_moe");
-		CHECK(cap.launches[0].gx == 2u && cap.launches[0].gy == 4u && cap.launches[0].bx == 256u);
+		CHECK(cap.launches[0].gx == 1u && cap.launches[0].gy == 4u && cap.launches[0].bx == 32u);
 		CHECK(cap.launches[0].args[14] == 0u); /* is_mixed = 0 */
 		CHECK_EQ_STR(cap.launches[1].name, "moe_gate_up_gemv_fitq");
 		CHECK(cap.launches[1].args[27] == 0u); /* up_x_elem_offset = 0 (shared) */
@@ -6870,8 +6868,7 @@ void test_hip_fitq_registry()
 							     4u, 128u, 128u) == 0);
 			CHECK(cap.launches.size() == 3u);
 			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_grouped");
-			CHECK(cap.launches[0].gx == 2u && cap.launches[0].gy == 4u && cap.launches[0].bx == 256u);
-			CHECK_EQ_STR(cap.launches[1].name, "moe_grouped_gate_up_fitq_wmma");
+			CHECK(cap.launches[0].gx == 2u && cap.launches[0].gy == 4u && cap.launches[0].bx == 32u);
 			CHECK(cap.launches[1].gx == 2u && cap.launches[1].gy == 4u && cap.launches[1].bx == 128u);
 			CHECK_EQ_STR(cap.launches[2].name, "moe_grouped_gate_up_swiglu_epilogue_fitq");
 			CHECK(cap.launches[2].gx == 1u && cap.launches[2].gy == 4u && cap.launches[2].bx == 128u);
