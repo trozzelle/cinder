@@ -6500,8 +6500,18 @@ void test_hip_fitq_registry()
 		CHECK(dev_ctx.allocs == 2 && dev_ctx.frees == 0);
 		CHECK(cap.launches.size() == 1u);
 		CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_gemv");
-		CHECK(cap.launches[0].gx == 16u && cap.launches[0].gy == 1u && cap.launches[0].bx == 32u);
+		CHECK(cap.launches[0].gx == 8u && cap.launches[0].gy == 1u && cap.launches[0].bx == 128u);
 		CHECK(cap.launches[0].args[16] == 0u); /* out_signs_phase = 0 */
+
+		/* 5a2. Small-K high-grid Packed (K=64 <= 512, gx=256 >= 256): adaptive 1-wave (bx=32) */
+		{
+			HipWeight w_hi = make_fitq_packed(64u, 4096u, FitqCode::T4, 0u, 0u, false, false);
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 1u, w_hi, nullptr, fptr(0x22000u)) == 0);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_gemv");
+			CHECK(cap.launches[0].gx == 256u && cap.launches[0].gy == 1u && cap.launches[0].bx == 32u);
+		}
 
 		/* 5b. Unrotated n_tokens >= 8 Auto -> matmul_fitq_wmma (no fitq_rotate_out); Mpp -> -ENOTSUP; Scalar -> GEMV */
 		cap.launches.clear();
@@ -6624,7 +6634,7 @@ void test_hip_fitq_registry()
 			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 1u, w_bad_ph, nullptr, fptr(0x22000u)) == -EINVAL);
 		}
 
-		/* Decode (n_tokens=2): fitq_rotate_in -> matmul_fitq_gemv (gx=R/8=8, bx=32) -> fitq_rotate_out */
+		/* Decode (n_tokens=2): fitq_rotate_in -> matmul_fitq_gemv (gx=R/16=4, bx=128) -> fitq_rotate_out */
 		cap.launches.clear();
 		CHECK(reg.launch_matmul(lc, fptr(0x21000u), 2u, wr, nullptr, fptr(0x22000u)) == 0);
 		CHECK(dev_ctx.allocs == 2 && dev_ctx.frees == 0); /* fixed scratch reused: 0 hot-path allocs */
@@ -6634,7 +6644,7 @@ void test_hip_fitq_registry()
 		CHECK(cap.launches[0].args[6] == 1u); /* has_sign_in */
 		const uint64_t fixed_scratch_ptr = cap.launches[0].args[2];
 		CHECK_EQ_STR(cap.launches[1].name, "matmul_fitq_gemv");
-		CHECK(cap.launches[1].gx == 8u && cap.launches[1].gy == 2u && cap.launches[1].bx == 32u);
+		CHECK(cap.launches[1].gx == 4u && cap.launches[1].gy == 2u && cap.launches[1].bx == 128u);
 		CHECK(cap.launches[1].args[12] == 32u); /* rot_out */
 		CHECK(cap.launches[1].args[16] == 0u);  /* out_signs_phase */
 		CHECK_EQ_STR(cap.launches[2].name, "fitq_rotate_out");
@@ -6693,7 +6703,7 @@ void test_hip_fitq_registry()
 					     2u, 128u, 128u, 2u, 0u, 4u) == 0);
 		CHECK(cap.launches.size() == 2u);
 		CHECK_EQ_STR(cap.launches[0].name, "moe_gate_up_gemv_fitq");
-		CHECK(cap.launches[0].gx == 32u && cap.launches[0].gy == 4u && cap.launches[0].bx == 32u);
+		CHECK(cap.launches[0].gx == 16u && cap.launches[0].gy == 4u && cap.launches[0].bx == 128u);
 		CHECK(cap.launches[0].args[18] == 1u); /* fused_gate_up = 1 */
 		CHECK(cap.launches[0].args[28] == 1u); /* x_is_per_token = 1 */
 		CHECK_EQ_STR(cap.launches[1].name, "moe_gate_up_swiglu_fitq");
@@ -6707,12 +6717,22 @@ void test_hip_fitq_registry()
 					  2u, 128u, 128u, 2u, 0u, 4u) == 0);
 		CHECK(cap.launches.size() == 2u);
 		CHECK_EQ_STR(cap.launches[0].name, "moe_down_gemv_fitq");
-		CHECK(cap.launches[0].gx == 16u && cap.launches[0].gy == 4u && cap.launches[0].bx == 32u);
+		CHECK(cap.launches[0].gx == 8u && cap.launches[0].gy == 4u && cap.launches[0].bx == 128u);
 		CHECK(cap.launches[0].args[18] == 1u); /* act_is_global_tk = 1 */
 		CHECK_EQ_STR(cap.launches[1].name, "moe_down_weighted_reduce_fitq");
 		CHECK(cap.launches[1].gx == 1u && cap.launches[1].gy == 2u && cap.launches[1].bx == 32u);
 		CHECK(cap.launches[1].args[21] == 1u); /* act_is_global_tk = 1 */
 
+		/* 6a2. Small-K high-grid MoE down (K=512 <= 512, gx=128, gy=8 -> 1024 >= 256): adaptive 1-wave (bx=32) */
+		{
+			HipExpertWeight ed_hi = make_fitq_exp(512u, 2048u, FitqKind::Packed, FitqCode::T4, 0u, 0u, false, false, false, 8u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_down(lc, fptr(0x70000u), ed_hi, fptr(0x60000u), fptr(0x80000u), fptr(0x90000u),
+						  1u, 2048u, 512u, 8u, 0u, 8u) == 0);
+			CHECK(cap.launches.size() == 2u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_down_gemv_fitq");
+			CHECK(cap.launches[0].gx == 128u && cap.launches[0].gy == 8u && cap.launches[0].bx == 32u);
+		}
 		/* 6b. Uniform rotated fused (rot_in=64, rot_out=32): rotate_in_moe -> gemv -> swiglu epilogue */
 		HipExpertWeight eg_rot = make_fitq_exp(128u, 256u, FitqKind::Packed, FitqCode::T4, 6u, 5u, true, true, false, 4u);
 		cap.launches.clear();

@@ -312,6 +312,11 @@ uint32_t fitq_moe_rotate_grid_x(const FitqGeom &g, uint32_t K)
 	return (g.rot_in <= 128u) ? ((K + 127u) / 128u) : (K / g.rot_in);
 }
 
+unsigned int fitq_gemv_16row_threads(uint32_t K, uint32_t tgs_x, uint32_t tgs_y)
+{
+	return (K <= 512u && static_cast<uint64_t>(tgs_x) * tgs_y >= 256u) ? 32u : kFitqThreads;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Launchers                                                                  */
 /* -------------------------------------------------------------------------- */
@@ -462,8 +467,8 @@ int fitq_hip_launch_matmul(const void *state,
 
 		if (!use_wmma) {
 			const bool         is_packed = (g.kind == FitqKind::Packed);
-			const unsigned int gemv_gx   = is_packed ? (R / 8u) : ((R + 3u) / 4u);
-			const unsigned int gemv_bx   = is_packed ? 32u : kFitqThreads;
+			const unsigned int gemv_gx   = is_packed ? (R / 16u) : ((R + 3u) / 4u);
+			const unsigned int gemv_bx   = is_packed ? fitq_gemv_16row_threads(K, gemv_gx, chunk) : kFitqThreads;
 			void *mp[] = {
 				&x_mm, &w_buf, &s_buf, &so_buf, &bias_p, &y_chunk,
 				&chunk, &K, &R, &w_rb, &kind_u32, &code_u32, &rot_out,
@@ -605,7 +610,7 @@ int fitq_hip_launch_moe_gate_up(const void *state,
 	float    u_unit      = ug.unit_f32;
 	uint32_t K           = d_model;
 	uint32_t R           = d_ff_exp;
-	const unsigned int gu_gemv_gx = (2u * d_ff_exp) / 8u;
+	const unsigned int gu_gemv_gx = (2u * d_ff_exp) / 16u;
 	const unsigned int gu_gx      = (d_ff_exp + 127u) / 128u;
 	const uint32_t     g_rot_gx   = fitq_moe_rotate_grid_x(gg, d_model);
 	const uint32_t     u_rot_gx   = fitq_moe_rotate_grid_x(ug, d_model);
@@ -659,8 +664,9 @@ int fitq_hip_launch_moe_gate_up(const void *state,
 			&u_flags, &u_rb, &u_w_words, &u_unit,
 			&up_off, &x_per_token
 		};
+		const unsigned int gu_gemv_bx = fitq_gemv_16row_threads(d_model, gu_gemv_gx, chunk_tk);
 		const int gemv_rc = lc.launch_kernel(lc.ctx, st.fn_moe_gu_gemv, gu_gemv_gx, chunk_tk, 1u,
-						     32u, 1u, 1u, 0u, gp);
+						     gu_gemv_bx, 1u, 1u, 0u, gp);
 		if (gemv_rc != 0)
 			return gemv_rc;
 
@@ -726,7 +732,7 @@ int fitq_hip_launch_moe_down(const void *state,
 	float    d_unit    = dg.unit_f32;
 	uint32_t K         = d_ff_exp;
 	uint32_t R         = d_model;
-	const unsigned int dn_gemv_gx = d_model / 8u;
+	const unsigned int dn_gemv_gx = d_model / 16u;
 	const unsigned int dn_gx      = (d_model + 127u) / 128u;
 
 	if (top_k == 0u) {
@@ -798,8 +804,9 @@ int fitq_hip_launch_moe_down(const void *state,
 			&chunk, &top_k, &K, &R, &tok_start, &exp_start, &exp_end,
 			&d_flags, &d_rb, &d_w_words, &d_unit, &act_global_tk
 		};
+		const unsigned int dn_gemv_bx = fitq_gemv_16row_threads(d_ff_exp, dn_gemv_gx, chunk_tk);
 		const int gemv_rc = lc.launch_kernel(lc.ctx, st.fn_moe_down_gemv, dn_gemv_gx, chunk_tk, 1u,
-						     32u, 1u, 1u, 0u, gp);
+						     dn_gemv_bx, 1u, 1u, 0u, gp);
 		if (gemv_rc != 0)
 			return gemv_rc;
 

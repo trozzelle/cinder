@@ -153,9 +153,9 @@ const FitqPsoSpec kFitqPsoSpecs[] = {
 	{"matmul_fitq_mma",               false, METAL_MATMUL_THREADS, &FitqMetalState::pso_mma},
 	{"matmul_fitq_mpp",               true,  METAL_MATMUL_THREADS, &FitqMetalState::pso_mpp},
 	{"fitq_rotate_in_moe",            false, 256u,                 &FitqMetalState::pso_rotate_in_moe},
-	{"moe_gate_up_gemv_fitq",         false, 32u,                  &FitqMetalState::pso_moe_gu_gemv},
+	{"moe_gate_up_gemv_fitq",         false, 128u,                 &FitqMetalState::pso_moe_gu_gemv},
 	{"moe_gate_up_swiglu_fitq",       false, 32u,                  &FitqMetalState::pso_moe_gu},
-	{"moe_down_gemv_fitq",                        false, 32u,                  &FitqMetalState::pso_moe_down_gemv},
+	{"moe_down_gemv_fitq",                        false, 128u,                 &FitqMetalState::pso_moe_down_gemv},
 	{"moe_down_weighted_reduce_fitq",             false, 32u,                  &FitqMetalState::pso_moe_down},
 	{"fitq_rotate_in_grouped",                    false, 256u,                 &FitqMetalState::pso_rotate_in_grouped},
 	{"moe_grouped_gate_up_fitq_mma",              false, METAL_MATMUL_THREADS, &FitqMetalState::pso_moe_grouped_gu_mma},
@@ -740,9 +740,11 @@ int fitq_mtl_encode_matmul(const void *raw,
 		mp.x_aligned16     = ((x_mm_off & 15u) == 0u) ? 1u : 0u;
 
 		if (cls == KernelClass::Scalar) {
-			const bool     use_8row = (g.kind == FitqKind::Packed) && (mp.x_aligned16 != 0u);
-			const uint32_t tgs_x    = use_8row ? (g.R / 8u) : ((g.R + 3u) / 4u);
-			const uint32_t threads  = use_8row ? 32u : METAL_MATMUL_THREADS;
+			const bool     use_16row = (g.kind == FitqKind::Packed) && (mp.x_aligned16 != 0u);
+			const uint32_t tgs_x     = use_16row ? (g.R / 16u) : ((g.R + 3u) / 4u);
+			const bool     use_1wave = use_16row && g.K <= 512u &&
+						   static_cast<uint64_t>(tgs_x) * chunk >= 256u;
+			const uint32_t threads   = use_1wave ? 32u : METAL_MATMUL_THREADS;
 			[enc setComputePipelineState:st->pso_gemv];
 			[enc setBuffer:x_mm_buf offset:static_cast<NSUInteger>(x_mm_off) atIndex:0];
 			[enc setBuffer:w.bufs[0] offset:0 atIndex:1];
@@ -994,8 +996,12 @@ int fitq_mtl_encode_moe_gate_up(const void *raw,
 		[enc setBuffer:expert_ids offset:0 atIndex:5];
 		[enc setBuffer:scratch offset:static_cast<NSUInteger>(raw_off) atIndex:6];
 		[enc setBytes:&mp length:sizeof(mp) atIndex:7];
-		[enc dispatchThreadgroups:MTLSizeMake((2u * d_ff_exp) / 8u, chunk_tk, 1u)
-		    threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+		const uint32_t gu_tgs_x   = (2u * d_ff_exp) / 16u;
+		const uint32_t gu_threads = (d_model <= 512u && static_cast<uint64_t>(gu_tgs_x) * chunk_tk >= 256u)
+						    ? 32u
+						    : 128u;
+		[enc dispatchThreadgroups:MTLSizeMake(gu_tgs_x, chunk_tk, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(gu_threads, 1u, 1u)];
 
 		[enc setComputePipelineState:st->pso_moe_gu];
 		[enc setBuffer:scratch offset:static_cast<NSUInteger>(raw_off) atIndex:0];
@@ -1147,8 +1153,12 @@ int fitq_mtl_encode_moe_down(const void *raw,
 		[enc setBuffer:expert_ids offset:0 atIndex:3];
 		[enc setBuffer:scratch offset:static_cast<NSUInteger>(raw_off) atIndex:4];
 		[enc setBytes:&mp length:sizeof(mp) atIndex:5];
-		[enc dispatchThreadgroups:MTLSizeMake(d_model / 8u, chunk_tk, 1u)
-		    threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+		const uint32_t dn_tgs_x   = d_model / 16u;
+		const uint32_t dn_threads = (d_ff_exp <= 512u && static_cast<uint64_t>(dn_tgs_x) * chunk_tk >= 256u)
+						    ? 32u
+						    : 128u;
+		[enc dispatchThreadgroups:MTLSizeMake(dn_tgs_x, chunk_tk, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(dn_threads, 1u, 1u)];
 
 		[enc setComputePipelineState:st->pso_moe_down];
 		[enc setBuffer:scratch offset:static_cast<NSUInteger>(raw_off) atIndex:0];
