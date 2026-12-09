@@ -62,6 +62,8 @@ struct PleLayerWeightManifest {
 struct QsaWeightManifest {
 	bool              present    = false;
 	uint32_t          kpool      = 0u;
+	bool              fused_qk   = false;
+	const TensorView *idx_qk     = nullptr;
 	const TensorView *idx_q      = nullptr;
 	const TensorView *idx_k      = nullptr;
 	const TensorView *idx_q_norm = nullptr;
@@ -252,10 +254,11 @@ struct ModelWeightManifest {
 	MhcWeightManifest hc_head;
 	const TensorView *lm_head             = nullptr;
 
-	/* Host mmap-backed lazy PLE embedding table */
-	bool              has_ple_table       = false;
-	const TensorView *ple_table           = nullptr;
-	float             ple_table_scale     = 1.0f;
+	/* Host mmap-backed lazy PLE embedding table (single or sharded along rows) */
+	bool                            has_ple_table   = false;
+	const TensorView               *ple_table       = nullptr;
+	std::vector<const TensorView *> ple_table_shards;
+	float                           ple_table_scale = 1.0f;
 
 	std::vector<LayerWeightManifest> layers;
 	MtpWeightManifest                mtp;

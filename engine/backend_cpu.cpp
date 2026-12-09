@@ -283,18 +283,28 @@ public:
 		has_embed_    = manifest.has_embed;
 		has_head_     = manifest.has_head;
 
-		/* Host mmap-backed lazy PLE embedding table (format-agnostic WeightBundle) */
+		/* Host mmap-backed lazy PLE embedding table (single or sharded format-agnostic WeightBundle) */
 		if (manifest.has_ple_table) {
-			const TensorView *pt = materialize_view(store, manifest.ple_table);
-			if (!pt) {
-				rc = -EIO;
+			const size_t n_shards = manifest.ple_table_shards.size();
+			if (n_shards == 0u) {
+				rc = -EINVAL;
 				goto fail;
 			}
-			rc = validate_materialized_weight_bundle(weight_bundle_from_tensor_view(*pt),
-								 cfg_.ple_head_dim, pt->dims[1]);
-			if (rc != 0)
-				goto fail;
-			ple_embd_     = *pt;
+			ple_embd_shards_.resize(n_shards);
+			ple_embd_shard_rows_.resize(n_shards, 0u);
+			for (size_t s = 0u; s < n_shards; s++) {
+				const TensorView *pt = materialize_view(store, manifest.ple_table_shards[s]);
+				if (!pt) {
+					rc = -EIO;
+					goto fail;
+				}
+				const WeightBundle wb = weight_bundle_from_tensor_view(*pt);
+				rc = validate_materialized_weight_bundle(wb, cfg_.ple_head_dim, pt->dims[1]);
+				if (rc != 0)
+					goto fail;
+				ple_embd_shards_[s]     = wb;
+				ple_embd_shard_rows_[s] = pt->dims[1];
+			}
 			ple_scale_    = manifest.ple_table_scale;
 			has_ple_embd_ = true;
 		}
@@ -2155,7 +2165,8 @@ private:
 	{
 		token_embd_ = TensorView{};
 		lm_head_    = TensorView{};
-		ple_embd_   = TensorView{};
+		ple_embd_shards_.clear();
+		ple_embd_shard_rows_.clear();
 		output_norm_w_.clear();
 		mla_inv_freq_.clear();
 		output_hc_head_ = CpuHcBlock{};
@@ -2707,12 +2718,24 @@ private:
 				return rc;
 
 			if (m.full_attn.qsa.present) {
-				const TensorView *iq = materialize_view(store, m.full_attn.qsa.idx_q);
-				const TensorView *ik = materialize_view(store, m.full_attn.qsa.idx_k);
-				if (!iq || !ik)
-					return -EIO;
-				lw.indexer_q_proj = *iq;
-				lw.indexer_k_proj = *ik;
+				if (m.full_attn.qsa.fused_qk) {
+					const TensorView *iqk = materialize_view(store, m.full_attn.qsa.idx_qk);
+					if (!iqk)
+						return -EIO;
+					const uint64_t idx_q_out = static_cast<uint64_t>(cfg_.indexer_n_heads) *
+								   cfg_.indexer_head_dim;
+					lw.indexer_q_proj = slice_matrix_rows(*iqk, 0u, idx_q_out);
+					lw.indexer_k_proj = slice_matrix_rows(*iqk, idx_q_out, cfg_.indexer_head_dim);
+					if (lw.indexer_q_proj.ndims == 0u || lw.indexer_k_proj.ndims == 0u)
+						return -EINVAL;
+				} else {
+					const TensorView *iq = materialize_view(store, m.full_attn.qsa.idx_q);
+					const TensorView *ik = materialize_view(store, m.full_attn.qsa.idx_k);
+					if (!iq || !ik)
+						return -EIO;
+					lw.indexer_q_proj = *iq;
+					lw.indexer_k_proj = *ik;
+				}
 				if (m.full_attn.qsa.idx_q_norm) {
 					if ((rc = load_f32_vec(store, m.full_attn.qsa.idx_q_norm, lw.indexer_q_norm)) != 0)
 						return rc;
@@ -3124,14 +3147,15 @@ private:
 		const uint32_t kern    = cfg_.ple_conv_kernel;
 		const uint32_t dil     = std::max<uint32_t>(1u, ngram);
 		const uint32_t hist_len = (kern > 1u) ? ((kern - 1u) * dil) : 0u;
-		const uint64_t ple_rows = ple_embd_.dims[1];
 
 		std::vector<float> ple_emb(static_cast<size_t>(n_tokens) * ple_in, 0.0f);
-		int rc = gather_ple_ngram_embeddings_bundle(cfg_, tok_hist, pos, n_tokens,
-							    lw.ple_idx,
-							    weight_bundle_from_tensor_view(ple_embd_),
-							    ple_rows, ple_scale_,
-							    ple_emb.data());
+		int rc = gather_ple_ngram_embeddings_sharded(cfg_, tok_hist, pos, n_tokens,
+							     lw.ple_idx,
+							     ple_embd_shards_.data(),
+							     ple_embd_shard_rows_.data(),
+							     ple_embd_shards_.size(),
+							     ple_scale_,
+							     ple_emb.data());
 		if (rc != 0)
 			return rc;
 
@@ -4888,8 +4912,9 @@ private:
 	std::vector<float>                       hidden_;
 	std::vector<float>                       mla_inv_freq_; /* RoPE pair frequencies of the MLA rotary branch */
 
-	/* PLE shared table & per-slot token history */
-	TensorView                        ple_embd_;
+	/* PLE shared table (single or sharded) & per-slot token history */
+	std::vector<WeightBundle>         ple_embd_shards_;
+	std::vector<uint64_t>             ple_embd_shard_rows_;
 	bool                              has_ple_embd_ = false;
 	float                             ple_scale_    = 1.0f;
 	std::vector<std::vector<int32_t>> slot_ple_tok_hist_;

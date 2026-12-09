@@ -1861,17 +1861,18 @@ int validate_materialized_weight_bundle(const WeightBundle &wb,
 	return validate_weight_matrix(&tv, expected_in, expected_out);
 }
 
-int gather_ple_ngram_embeddings_bundle(const ModelConfig &cfg,
-				       const std::vector<int32_t> &tok_hist,
-				       uint32_t pos,
-				       uint32_t n_tokens,
-				       size_t ple_layer_idx,
-				       const WeightBundle &table_bundle,
-				       uint64_t table_rows,
-				       float table_scale,
-				       float *dst_out)
+int gather_ple_ngram_embeddings_sharded(const ModelConfig &cfg,
+					const std::vector<int32_t> &tok_hist,
+					uint32_t pos,
+					uint32_t n_tokens,
+					size_t ple_layer_idx,
+					const WeightBundle *shard_bundles,
+					const uint64_t *shard_rows,
+					size_t n_shards,
+					float table_scale,
+					float *dst_out)
 {
-	if (table_rows == 0u || !dst_out)
+	if (!shard_bundles || !shard_rows || n_shards == 0u || !dst_out)
 		return -EINVAL;
 	if (pos > tok_hist.size() || n_tokens > tok_hist.size() - pos)
 		return -EINVAL;
@@ -1894,13 +1895,21 @@ int gather_ple_ngram_embeddings_bundle(const ModelConfig &cfg,
 	    total_bytes_u64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
 		return -EINVAL;
 
-	const int vrc = validate_materialized_weight_bundle(table_bundle, hdim, table_rows);
-	if (vrc != 0)
-		return vrc;
-
-	const QuantCpuOps *ops = find_quant_cpu_ops(table_bundle.format);
-	if (!ops || !ops->dequant_row)
-		return -ENOTSUP;
+	std::vector<uint64_t> shard_ends(n_shards);
+	std::vector<const QuantCpuOps *> shard_ops(n_shards, nullptr);
+	uint64_t total_rows = 0u;
+	for (size_t s = 0u; s < n_shards; s++) {
+		if (shard_rows[s] == 0u || !checked_add_u64(total_rows, shard_rows[s], total_rows))
+			return -EINVAL;
+		const int vrc = validate_materialized_weight_bundle(shard_bundles[s], hdim, shard_rows[s]);
+		if (vrc != 0)
+			return vrc;
+		const QuantCpuOps *ops = find_quant_cpu_ops(shard_bundles[s].format);
+		if (!ops || !ops->dequant_row)
+			return -ENOTSUP;
+		shard_ends[s] = total_rows;
+		shard_ops[s]  = ops;
+	}
 
 	const bool has_eos   = (cfg.ple_eos_token_id >= 0);
 	const int32_t eos    = has_eos ? cfg.ple_eos_token_id : 0;
@@ -1975,11 +1984,20 @@ int gather_ple_ngram_embeddings_bundle(const ModelConfig &cfg,
 
 				const uint64_t row = (mixed % static_cast<uint64_t>(hv)) +
 						     static_cast<uint64_t>(ho);
-				if (row >= table_rows)
+				if (row >= total_rows)
 					return -EINVAL;
 
+				size_t s_idx = 0u;
+				uint64_t local_row = row;
+				if (n_shards > 1u) {
+					auto it = std::upper_bound(shard_ends.begin(), shard_ends.end(), row);
+					s_idx = static_cast<size_t>(it - shard_ends.begin());
+					const uint64_t s_base = (s_idx > 0u) ? shard_ends[s_idx - 1u] : 0u;
+					local_row = row - s_base;
+				}
+
 				float *h_dst = tok_dst + static_cast<size_t>(h_i) * hdim;
-				ops->dequant_row(table_bundle, row, hdim, h_dst);
+				shard_ops[s_idx]->dequant_row(shard_bundles[s_idx], local_row, hdim, h_dst);
 				if (table_scale != 1.0f) {
 					for (uint32_t d = 0u; d < hdim; d++)
 						h_dst[d] *= table_scale;
@@ -1988,6 +2006,21 @@ int gather_ple_ngram_embeddings_bundle(const ModelConfig &cfg,
 		}
 	}
 	return 0;
+}
+
+int gather_ple_ngram_embeddings_bundle(const ModelConfig &cfg,
+				       const std::vector<int32_t> &tok_hist,
+				       uint32_t pos,
+				       uint32_t n_tokens,
+				       size_t ple_layer_idx,
+				       const WeightBundle &table_bundle,
+				       uint64_t table_rows,
+				       float table_scale,
+				       float *dst_out)
+{
+	return gather_ple_ngram_embeddings_sharded(cfg, tok_hist, pos, n_tokens,
+						   ple_layer_idx, &table_bundle,
+						   &table_rows, 1u, table_scale, dst_out);
 }
 
 } /* namespace cinder */

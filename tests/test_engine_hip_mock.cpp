@@ -7073,6 +7073,215 @@ void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path,
 	}
 	CHECK(get_state()->active_allocs == 0);
 	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
+
+	/* Sharded FITQ PackedRow PLE (4 shards) + fused QSA blk.0.indexer.qk_proj.weight + gap refusal */
+	{
+		class ShardedPleFusedQsaStore final : public ModelStore {
+		public:
+			ShardedPleFusedQsaStore(const GgufFile &base,
+						const ModelConfig &mcfg,
+						uint32_t K_in,
+						uint32_t S_in,
+						uint32_t unit_bits_in,
+						const std::vector<uint8_t> &words,
+						const std::vector<uint8_t> &scales,
+						bool skip_shard_2)
+				: base_(base), skip_shard_2_(skip_shard_2)
+			{
+				const uint32_t shard_rows[4] = {33u, 31u, 35u, 29u};
+				const FitqCodeSpec *sp = fitq_code_spec(FitqCode::T4);
+				uint32_t r_off = 0u;
+				for (uint32_t s = 0u; s < 4u; s++) {
+					const uint32_t nr = shard_rows[s];
+					const size_t w_off = static_cast<size_t>(r_off) * S_in * 4u;
+					const size_t w_len = static_cast<size_t>(nr) * S_in * 4u;
+					const size_t s_off = static_cast<size_t>(r_off) * 2u;
+					const size_t s_len = static_cast<size_t>(nr) * 2u;
+					shard_words_[s].assign(words.begin() + static_cast<ptrdiff_t>(w_off),
+							       words.begin() + static_cast<ptrdiff_t>(w_off + w_len));
+					shard_scales_[s].assign(scales.begin() + static_cast<ptrdiff_t>(s_off),
+								scales.begin() + static_cast<ptrdiff_t>(s_off + s_len));
+					TensorView &tv = shard_tv_[s];
+					tv.name    = "per_layer_token_embd.shard." + std::to_string(s) + ".weight";
+					tv.format  = WeightFormat::Fitq;
+					tv.type    = GgmlType::Unknown;
+					tv.ndims   = 2u;
+					tv.dims[0] = K_in;
+					tv.dims[1] = nr;
+					tv.dims[2] = 1u;
+					tv.dims[3] = 1u;
+					tv.bundle.format       = WeightFormat::Fitq;
+					tv.bundle.ggml_type    = GgmlType::Unknown;
+					tv.bundle.bits         = sp ? (sp->bits_half / 2u) : 4u;
+					tv.bundle.format_flags = fitq_pack_flags(
+						FitqKind::PackedRow, FitqCode::T4, 0u, 0u, false, false, false);
+					tv.bundle.format_meta[0] = fitq_pack_meta0(unit_bits_in, S_in);
+					tv.bundle.n_planes       = 2u;
+					tv.bundle.materialized   = false;
+					tv.bundle.planes[0]      = {nullptr, w_len, S_in * 4u, 0u,
+								    PlaneDtype::U32, PlaneLayout::RowMajor, 1u, 1u, 0u};
+					tv.bundle.planes[1]      = {nullptr, s_len, 2u, 0u,
+								    PlaneDtype::F16, PlaneLayout::OutputVec, 1u, 1u, 0u};
+					r_off += nr;
+				}
+				const uint64_t qk_rows = static_cast<uint64_t>(mcfg.indexer_n_heads) * mcfg.indexer_head_dim +
+							 mcfg.indexer_head_dim;
+				qk_bytes_.assign(static_cast<size_t>(qk_rows * mcfg.d_model * sizeof(float)), 0u);
+				qk_tv_.name    = "blk.0.indexer.qk_proj.weight";
+				qk_tv_.format  = WeightFormat::GgmlBlock;
+				qk_tv_.type    = GgmlType::F32;
+				qk_tv_.ndims   = 2u;
+				qk_tv_.dims[0] = mcfg.d_model;
+				qk_tv_.dims[1] = qk_rows;
+				qk_tv_.dims[2] = 1u;
+				qk_tv_.dims[3] = 1u;
+				qk_tv_.data    = qk_bytes_.data();
+				qk_tv_.nbytes  = qk_bytes_.size();
+				qk_tv_.bundle.format = WeightFormat::GgmlBlock;
+				qk_tv_.bundle.ggml_type = GgmlType::F32;
+				qk_tv_.bundle.n_planes = 1u;
+				qk_tv_.bundle.materialized = true;
+				qk_tv_.bundle.planes[0] = {qk_bytes_.data(), qk_bytes_.size(),
+							   static_cast<uint32_t>(mcfg.d_model * sizeof(float)), 0u,
+							   PlaneDtype::F32, PlaneLayout::RowMajor, 1u, 1u, 0u};
+			}
+
+			bool is_open() const override { return base_.is_open(); }
+			size_t file_size() const override { return base_.file_size(); }
+			size_t shard_count() const override { return base_.shard_count(); }
+
+			const TensorView *find_tensor(const std::string &name) const override
+			{
+				if (name == "per_layer_token_embd.weight" ||
+				    name == "blk.0.indexer.q_proj.weight" ||
+				    name == "blk.0.indexer.k_proj.weight")
+					return nullptr;
+				if (name == qk_tv_.name)
+					return &qk_tv_;
+				for (uint32_t s = 0u; s < 4u; s++) {
+					if (skip_shard_2_ && s == 2u)
+						continue;
+					if (name == shard_tv_[s].name)
+						return &shard_tv_[s];
+				}
+				return base_.find_tensor(name);
+			}
+			void for_each_tensor(
+				const std::function<void(const std::string &, const TensorView &)> &fn) const override
+			{
+				base_.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+					if (name == "per_layer_token_embd.weight" ||
+					    name == "blk.0.indexer.q_proj.weight" ||
+					    name == "blk.0.indexer.k_proj.weight")
+						return;
+					fn(name, tv);
+				});
+				fn(qk_tv_.name, qk_tv_);
+				for (uint32_t s = 0u; s < 4u; s++) {
+					if (skip_shard_2_ && s == 2u)
+						continue;
+					fn(shard_tv_[s].name, shard_tv_[s]);
+				}
+			}
+			int parse_model_config(ModelConfig &out, std::string *err = nullptr) const override
+			{
+				return base_.parse_model_config(out, err);
+			}
+			int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override
+			{
+				return base_.load_tokenizer(tok, err);
+			}
+			int materialize_tensor(const TensorView &tv,
+					       std::vector<uint8_t> &scratch,
+					       const uint8_t **out_ptr,
+					       size_t *out_nbytes,
+					       std::string *err = nullptr) const override
+			{
+				if (tv.format == WeightFormat::Fitq)
+					return -ENOTSUP;
+				if (tv.name == qk_tv_.name) {
+					*out_ptr = qk_bytes_.data();
+					*out_nbytes = qk_bytes_.size();
+					return 0;
+				}
+				return base_.materialize_tensor(tv, scratch, out_ptr, out_nbytes, err);
+			}
+			int materialize_bundle(const TensorView &tv,
+					       std::vector<std::vector<uint8_t>> &plane_scratch,
+					       WeightBundle &out,
+					       std::string *err = nullptr) const override
+			{
+				for (uint32_t s = 0u; s < 4u; s++) {
+					if (tv.name == shard_tv_[s].name) {
+						plane_scratch.clear();
+						plane_scratch.push_back(shard_words_[s]);
+						plane_scratch.push_back(shard_scales_[s]);
+						out = shard_tv_[s].bundle;
+						out.materialized = true;
+						out.planes[0].data = plane_scratch[0].data();
+						out.planes[1].data = plane_scratch[1].data();
+						return 0;
+					}
+				}
+				if (tv.name == qk_tv_.name) {
+					plane_scratch.clear();
+					out = qk_tv_.bundle;
+					return 0;
+				}
+				return base_.materialize_bundle(tv, plane_scratch, out, err);
+			}
+
+		private:
+			const GgufFile &base_;
+			bool skip_shard_2_ = false;
+			std::vector<uint8_t> shard_words_[4];
+			std::vector<uint8_t> shard_scales_[4];
+			TensorView shard_tv_[4]{};
+			std::vector<uint8_t> qk_bytes_;
+			TensorView qk_tv_{};
+		};
+
+		/* Non-contiguous shard gap (0,1,3 without 2) must fail manifest validation cleanly */
+		reset_state();
+		{
+			ShardedPleFusedQsaStore gap_store(base_gguf, cfg, K, S, unit_bits,
+							  ple_words, ple_scales, /*skip_shard_2=*/true);
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK(hip->load_model(gap_store, cfg, 0u, 1u, true, true) == -EINVAL);
+		}
+		CHECK(get_state()->active_allocs == 0);
+		CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
+
+		/* Valid 4-shard FITQ PLE + fused QSA blk.0.indexer.qk_proj.weight loads, runs, zero leaks */
+		reset_state();
+		{
+			ShardedPleFusedQsaStore sh_store(base_gguf, cfg, K, S, unit_bits,
+							 ple_words, ple_scales, /*skip_shard_2=*/false);
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK(hip->load_model(sh_store, cfg, 0u, 1u, true, true) == 0);
+
+			KvPoolConfig kv_cfg{64u, 2u, 32u, KvCacheType::F16, KvCacheType::F16};
+			CHECK(hip->alloc_state_paged(kv_cfg) == 0);
+
+			mock_hip_state *st = get_state();
+			const int32_t prompt[4] = {3, 5, 7, 9};
+			const size_t h2d_bytes_before = st->h2d_memcpy_bytes;
+			CHECK(hip->set_ple_tokens_slot(0u, prompt, 0u, 4u) == 0);
+			CHECK(st->h2d_memcpy_bytes == h2d_bytes_before + 4u * 4u * K * sizeof(float));
+			CHECK(hip->embed_tokens(prompt, 4u) == 0);
+			CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, 4u) == 0);
+
+			const BatchItem batch[2] = {{0u, 4u}, {1u, 0u}};
+			const int32_t btoks[2] = {11, 13};
+			CHECK(hip->set_ple_tokens_batched(batch, btoks, 2u) == 0);
+			CHECK(hip->embed_tokens(btoks, 2u) == 0);
+			CHECK(hip->run_layer_range_batched(0u, 1u, batch, 2u) == 0);
+		}
+		CHECK(get_state()->active_allocs == 0);
+		CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
+	}
 }
 
 void add_hip_test_nvfp4_2d(std::vector<MlxSfTensor> &list,

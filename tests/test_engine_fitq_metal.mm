@@ -1418,6 +1418,20 @@ struct FitqBuilder {
 		records[name]    = std::move(r);
 	}
 
+	void add_exact_i64(const std::string &name, const std::string &role,
+			   const std::vector<uint64_t> &shape, const std::vector<int64_t> &vals)
+	{
+		std::vector<uint8_t> bytes(vals.size() * 8u);
+		std::memcpy(bytes.data(), vals.data(), bytes.size());
+		FitqRecSpec r{};
+		r.kind           = "exact";
+		r.role           = role;
+		r.shape          = shape;
+		r.parts["data"]  = std::move(bytes);
+		r.extra["dtype"] = JsonValue("I64");
+		records[name]    = std::move(r);
+	}
+
 	void add_int8row(const std::string &name, const std::string &role,
 			 uint32_t R, uint32_t d, std::mt19937 &rng, float scale_base = 0.01f)
 	{
@@ -2240,6 +2254,184 @@ void test_e2e_ple_fitq_metal()
 		    ep.max_abs, ed.max_abs);
 }
 
+void test_e2e_qwen4_hf_sharded_ple_fused_qsa_metal(bool have_mpp)
+{
+	const uint32_t V = 64u, D = 64u, NH = 4u, NKV = 2u, HD = 16u;
+	const uint32_t HC = 2u, HC_LR = 16u, HC_DIM = D * HC;
+	const uint32_t IDX_NH = 2u, IDX_HD = 32u, IDX_Q_OUT = IDX_NH * IDX_HD;
+	const uint32_t PLE_NH = 4u, PLE_HD = 32u, PLE_IN = PLE_NH * PLE_HD, PLE_CK = 4u;
+	const uint32_t SHARD_ROWS[4] = {17u, 15u, 19u, 13u};
+	const uint32_t NE = 4u, DFF_E = 64u, DFF_S = 64u;
+	TempDir td("e2e_qwen4_hf");
+	std::mt19937 rng(5004u);
+
+	const std::string cfg_str = R"({
+		"model_type": "qwen4_moe",
+		"image_token_id": 3,
+		"text_config": {
+			"model_type": "qwen4_moe_text",
+			"vocab_size": 64,
+			"num_hidden_layers": 1,
+			"hidden_size": 64,
+			"num_attention_heads": 4,
+			"num_key_value_heads": 2,
+			"head_dim": 16,
+			"rms_norm_eps": 1e-6,
+			"rope_theta": 10000.0,
+			"tie_word_embeddings": false,
+			"hc_count": 2,
+			"hc_lowrank": 16,
+			"num_experts": 4,
+			"num_experts_per_tok": 2,
+			"moe_intermediate_size": 64,
+			"shared_expert_intermediate_size": 64,
+			"layer_types": ["full_attention"],
+			"indexer_n_heads": 2,
+			"indexer_head_dim": 32,
+			"indexer_budget": 16,
+			"indexer_compress_ratio": 2,
+			"ple_layer_ids": [1],
+			"ngram_size": 3,
+			"heads_per_ngram": 2,
+			"ple_embed_dim": 128,
+			"ple_conv_kernel_size": 4,
+			"eos_token_id": 2
+		}
+	})";
+
+	auto rand_vec = [&](size_t n, float s) {
+		std::vector<float> v(n);
+		for (float &x : v) x = (static_cast<float>(rng() & 1023u) - 512.0f) * s;
+		return v;
+	};
+
+	FitqBuilder b;
+	b.sidecar_files["config.json"] = cfg_str;
+	b.add_packedrow("model.embed_tokens.weight", "embedding", "t4", V, D, rng, 0.02f);
+	b.add_signs("s_head", D, 64u, rng);
+	b.add_plain8("lm_head.weight", "head", V, D, 64u, 1u, "s_head", rng, 0.005f);
+
+	b.add_exact_f32("model.hyper_connection_mixer.hc_norm.weight", "norm", {HC_DIM}, std::vector<float>(HC_DIM, 0.0f));
+	b.add_exact_f32("model.hyper_connection_mixer.input_mix_weight_down.weight", "mhc", {HC_LR, HC_DIM}, rand_vec(HC_LR * HC_DIM, 0.0005f));
+	b.add_exact_f32("model.hyper_connection_mixer.input_mix_weight_up.weight", "mhc", {HC_DIM, HC_LR}, rand_vec(HC_DIM * HC_LR, 0.0005f));
+
+	const std::string lp = "model.layers.0.";
+	b.add_exact_f32(lp + "attn_hyper_connection.hc_norm.weight", "norm", {HC_DIM}, std::vector<float>(HC_DIM, 0.0f));
+	b.add_exact_f32(lp + "attn_hyper_connection.input_mix_weight_down.weight", "mhc", {HC_LR, HC_DIM}, rand_vec(HC_LR * HC_DIM, 0.0005f));
+	b.add_exact_f32(lp + "attn_hyper_connection.input_mix_weight_up.weight", "mhc", {HC_DIM, HC_LR}, rand_vec(HC_DIM * HC_LR, 0.0005f));
+	b.add_exact_f32(lp + "attn_hyper_connection.block_inject_weight.weight", "mhc", {HC, HC_DIM}, rand_vec(HC * HC_DIM, 0.0005f));
+	b.add_exact_f32(lp + "mlp_hyper_connection.hc_norm.weight", "norm", {HC_DIM}, std::vector<float>(HC_DIM, 0.0f));
+	b.add_exact_f32(lp + "mlp_hyper_connection.input_mix_weight_down.weight", "mhc", {HC_LR, HC_DIM}, rand_vec(HC_LR * HC_DIM, 0.0005f));
+	b.add_exact_f32(lp + "mlp_hyper_connection.input_mix_weight_up.weight", "mhc", {HC_DIM, HC_LR}, rand_vec(HC_DIM * HC_LR, 0.0005f));
+	b.add_exact_f32(lp + "mlp_hyper_connection.block_inject_weight.weight", "mhc", {HC, HC_DIM}, rand_vec(HC * HC_DIM, 0.0005f));
+
+	b.add_exact_i64(lp + "ple.ple_embedding.layer_multipliers", "table_const", {4u},
+			{1315423911LL, 2654435761LL, 975312468LL, 192837465LL});
+	b.add_exact_i64(lp + "ple.ple_embedding.ngram_heads_offsets", "table_const", {4u}, {0LL, 16LL, 32LL, 48LL});
+	b.add_exact_i64(lp + "ple.ple_embedding.ngram_heads_vocab_sizes", "table_const", {4u}, {16LL, 16LL, 16LL, 16LL});
+	for (uint32_t s = 0u; s < 4u; s++) {
+		b.add_packedrow(lp + "ple.ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight",
+				"table", "t4", SHARD_ROWS[s], PLE_HD, rng, 0.04f);
+	}
+	b.add_exact_f32(lp + "ple.key_proj.weight", "linear", {HC_DIM, PLE_IN}, rand_vec(HC_DIM * PLE_IN, 0.0005f));
+	b.add_exact_f32(lp + "ple.value_proj.weight", "linear", {D, PLE_IN}, rand_vec(D * PLE_IN, 0.0005f));
+	b.add_exact_f32(lp + "ple.norm_key.weight", "norm", {HC_DIM}, std::vector<float>(HC_DIM, 0.0f));
+	b.add_exact_f32(lp + "ple.norm_query.weight", "norm", {HC_DIM}, std::vector<float>(HC_DIM, 0.0f));
+	b.add_exact_f32(lp + "ple.norm_conv.weight", "norm", {HC_DIM}, std::vector<float>(HC_DIM, 0.0f));
+	b.add_exact_f32(lp + "ple.conv1d.weight", "conv", {HC_DIM, 1u, PLE_CK}, rand_vec(HC_DIM * PLE_CK, 0.0005f));
+
+	b.add_exact_f32(lp + "self_attn.q_norm.weight", "norm", {HD}, std::vector<float>(HD, 0.0f));
+	b.add_exact_f32(lp + "self_attn.k_norm.weight", "norm", {HD}, std::vector<float>(HD, 0.0f));
+	b.add_exact_f32(lp + "self_attn.indexer.q_layernorm.weight", "norm", {IDX_HD}, std::vector<float>(IDX_HD, 0.0f));
+	b.add_exact_f32(lp + "self_attn.indexer.k_layernorm.weight", "norm", {IDX_HD}, std::vector<float>(IDX_HD, 0.0f));
+	b.add_signs("s_attn", D, 64u, rng);
+	b.add_signs("s_o", NH * HD, 64u, rng);
+	b.add_packed(lp + "self_attn.q_proj.weight", "linear", "t4", 2u * NH * HD, D, 64u, 16u, "s_attn", rng);
+	b.add_packed(lp + "self_attn.k_proj.weight", "linear", "t4", NKV * HD, D, 64u, 16u, "s_attn", rng);
+	b.add_packed(lp + "self_attn.v_proj.weight", "linear", "t4", NKV * HD, D, 64u, 16u, "s_attn", rng);
+	b.add_packed(lp + "self_attn.o_proj.weight", "linear", "t4", D, NH * HD, 64u, 16u, "s_o", rng);
+	b.add_packed(lp + "self_attn.indexer.index_qk_proj.weight", "linear", "t4",
+		     IDX_Q_OUT + IDX_HD, D, 64u, 32u, "s_attn", rng);
+
+	b.add_exact_f32(lp + "mlp.gate.weight", "router", {NE, D}, rand_vec(NE * D, 0.002f));
+	b.add_exact_f32(lp + "mlp.shared_expert_gate.weight", "router", {1u, D}, std::vector<float>(D, 0.05f));
+	b.add_signs("s_moe", D, 64u, rng);
+	b.add_signs("s_sh_dn", DFF_S, 64u, rng);
+	b.add_packed(lp + "mlp.shared_expert.gate_proj.weight", "shared", "t4", DFF_S, D, 64u, 16u, "s_moe", rng);
+	b.add_packed(lp + "mlp.shared_expert.up_proj.weight",   "shared", "t4", DFF_S, D, 64u, 16u, "s_moe", rng);
+	b.add_packed(lp + "mlp.shared_expert.down_proj.weight", "shared", "t4", D, DFF_S, 64u, 16u, "s_sh_dn", rng);
+	for (uint32_t e = 0u; e < NE; e++) {
+		const std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
+		const std::string ds = "s_dn_" + std::to_string(e);
+		b.add_signs(ds, DFF_E, 64u, rng);
+		b.add_packed(ep + "gate_up", "expert", (e == 0u ? "t3" : "t4"), 2u * DFF_E, D, 64u, 32u, "s_moe", rng);
+		b.add_packed(ep + "down",    "expert", "t4", D, DFF_E, 64u, 16u, ds, rng);
+	}
+
+	write_bytes(td.path / "model.fitq", b.build_bytes(td.path));
+
+	std::unique_ptr<ModelStore> store;
+	std::string err;
+	CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
+	ModelConfig cfg{};
+	CHECK(store->parse_model_config(cfg, &err) == 0, err.c_str());
+
+	const std::vector<int32_t> prefill = {1, 5, 9, 13, 17, 21, 25, 29};
+	const int32_t dec_tok = 11;
+
+	auto cpu = create_cpu_backend();
+	std::vector<float> ref_p(V, 0.0f), ref_d(V, 0.0f);
+	CHECK(cpu->load_model(*store, cfg, 0u, 1u, true, true) == 0 &&
+	      cpu->alloc_state(32u) == 0 &&
+	      cpu->set_ple_tokens(prefill.data(), 0u, static_cast<uint32_t>(prefill.size())) == 0 &&
+	      cpu->embed_tokens(prefill.data(), static_cast<uint32_t>(prefill.size())) == 0 &&
+	      cpu->run_layer_range(0u, 1u, 0u, static_cast<uint32_t>(prefill.size())) == 0 &&
+	      cpu->final_norm_and_lm_head(static_cast<uint32_t>(prefill.size()), true, ref_p.data()) == 0 &&
+	      cpu->set_ple_tokens(&dec_tok, static_cast<uint32_t>(prefill.size()), 1u) == 0 &&
+	      cpu->embed_tokens(&dec_tok, 1u) == 0 &&
+	      cpu->run_layer_range(0u, 1u, static_cast<uint32_t>(prefill.size()), 1u) == 0 &&
+	      cpu->final_norm_and_lm_head(1u, true, ref_d.data()) == 0,
+	      "Qwen4Exp HF FITQ CPU oracle forward pass");
+
+	const MatmulPath paths[] = {MatmulPath::Scalar, MatmulPath::Wmma, MatmulPath::Mpp, MatmulPath::Auto};
+	double worst = 0.0;
+	for (MatmulPath path : paths) {
+		auto mtl = create_metal_backend(nullptr);
+		CHECK(mtl != nullptr, "create_metal_backend");
+		const int src = mtl->set_matmul_path(path);
+		if (path == MatmulPath::Mpp && !have_mpp) {
+			CHECK(src == -ENOTSUP, "set_matmul_path(Mpp) must return -ENOTSUP without Metal 4");
+			continue;
+		}
+		CHECK(src == 0, "set_matmul_path");
+		std::vector<float> got_p(V, 0.0f), got_d(V, 0.0f);
+		CHECK(mtl->load_model(*store, cfg, 0u, 1u, true, true) == 0 &&
+		      mtl->alloc_state(32u) == 0 &&
+		      mtl->set_ple_tokens(prefill.data(), 0u, static_cast<uint32_t>(prefill.size())) == 0 &&
+		      mtl->embed_tokens(prefill.data(), static_cast<uint32_t>(prefill.size())) == 0 &&
+		      mtl->run_layer_range(0u, 1u, 0u, static_cast<uint32_t>(prefill.size())) == 0 &&
+		      mtl->final_norm_and_lm_head(static_cast<uint32_t>(prefill.size()), true, got_p.data()) == 0 &&
+		      mtl->set_ple_tokens(&dec_tok, static_cast<uint32_t>(prefill.size()), 1u) == 0 &&
+		      mtl->embed_tokens(&dec_tok, 1u) == 0 &&
+		      mtl->run_layer_range(0u, 1u, static_cast<uint32_t>(prefill.size()), 1u) == 0 &&
+		      mtl->final_norm_and_lm_head(1u, true, got_d.data()) == 0,
+		      "Qwen4Exp HF FITQ Metal forward pass");
+
+		const Err ep = compare(got_p.data(), ref_p.data(), V);
+		const Err ed = compare(got_d.data(), ref_d.data(), V);
+		const double limit = (path == MatmulPath::Scalar) ? 2e-3 : 5e-2;
+		worst = std::max(worst, std::max(ep.max_abs, ed.max_abs));
+		CHECK(ep.finite && ep.max_abs < limit && ed.finite && ed.max_abs < limit,
+		      "Qwen4Exp HF FITQ Metal logits match CPU oracle");
+		if (top2_margin(ref_p) > 2.0f * static_cast<float>(ep.max_abs) + 1e-6f)
+			CHECK(argmax_f32(got_p) == argmax_f32(ref_p), "Qwen4Exp HF FITQ Metal prefill argmax");
+		if (top2_margin(ref_d) > 2.0f * static_cast<float>(ed.max_abs) + 1e-6f)
+			CHECK(argmax_f32(got_d) == argmax_f32(ref_d), "Qwen4Exp HF FITQ Metal decode argmax");
+	}
+	std::printf("[PASS] fitq_metal_e2e_qwen4_hf_sharded_ple_fused_qsa (Scalar/Wmma/%sAuto, worst=%.3e)\n",
+		    have_mpp ? "Mpp/" : "", worst);
+}
+
 } /* namespace */
 
 int main()
@@ -2282,6 +2474,7 @@ int main()
 		test_e2e_qwen35_moe_mixed(have_mpp);
 		test_e2e_dual_gpu_fitq(have_mpp);
 		test_e2e_ple_fitq_metal();
+		test_e2e_qwen4_hf_sharded_ple_fused_qsa_metal(have_mpp);
 
 		if (lib4 != nil) [lib4 release];
 		[lib31 release];

@@ -746,9 +746,12 @@ int resolve_layer_weights(const ModelStore &store,
 			lw.full_attn.k_norm = kn;
 		}
 
-		/* Optional QSA Sparse Indexer weights */
+		/* Optional QSA Sparse Indexer weights (split q_proj+k_proj or fused qk_proj) */
 		const uint32_t kpool = is_mtp_layer ? 0u : cfg.qsa_compress_ratio(layer_index);
 		if (kpool > 0u && cfg.indexer_n_heads > 0u && cfg.indexer_head_dim > 0u) {
+			const TensorView *iqk = find_tensor_any(store, pfx, {
+				"indexer.qk_proj.weight", "indexer.index_qk_proj.weight",
+			});
 			const TensorView *iq = find_tensor_any(store, pfx, {
 				"indexer.q_proj.weight", "index_q.weight", "indexer_q.weight",
 				"attn_index_q.weight", "attn_indexer_q.weight", "qsa_index_q.weight",
@@ -757,14 +760,25 @@ int resolve_layer_weights(const ModelStore &store,
 				"indexer.k_proj.weight", "index_k.weight", "indexer_k.weight",
 				"attn_index_k.weight", "attn_indexer_k.weight", "qsa_index_k.weight",
 			});
-			if (iq || ik) {
-				if (!iq || !ik)
-					return -ENOENT;
+			if (iqk || iq || ik) {
 				const uint64_t idx_q_out = static_cast<uint64_t>(cfg.indexer_n_heads) *
 							   cfg.indexer_head_dim;
-				if (validate_weight_matrix(iq, cfg.d_model, idx_q_out) != 0 ||
-				    validate_weight_matrix(ik, cfg.d_model, cfg.indexer_head_dim) != 0)
-					return -EINVAL;
+				if (iqk) {
+					if (validate_weight_matrix(iqk, cfg.d_model,
+								   idx_q_out + cfg.indexer_head_dim) != 0)
+						return -EINVAL;
+					lw.full_attn.qsa.fused_qk = true;
+					lw.full_attn.qsa.idx_qk   = iqk;
+				} else {
+					if (!iq || !ik)
+						return -ENOENT;
+					if (validate_weight_matrix(iq, cfg.d_model, idx_q_out) != 0 ||
+					    validate_weight_matrix(ik, cfg.d_model, cfg.indexer_head_dim) != 0)
+						return -EINVAL;
+					lw.full_attn.qsa.fused_qk = false;
+					lw.full_attn.qsa.idx_q    = iq;
+					lw.full_attn.qsa.idx_k    = ik;
+				}
 				const TensorView *iqn = find_tensor_any(store, pfx, {
 					"indexer.q_norm.weight", "index_q_norm.weight", "indexer_q_norm.weight",
 					"attn_index_q_norm.weight", "attn_indexer_q_norm.weight", "qsa_index_q_norm.weight",
@@ -780,8 +794,6 @@ int resolve_layer_weights(const ModelStore &store,
 
 				lw.full_attn.qsa.present    = true;
 				lw.full_attn.qsa.kpool      = kpool;
-				lw.full_attn.qsa.idx_q      = iq;
-				lw.full_attn.qsa.idx_k      = ik;
 				lw.full_attn.qsa.idx_q_norm = iqn;
 				lw.full_attn.qsa.idx_k_norm = ikn;
 				manifest.has_any_qsa        = true;
@@ -1113,16 +1125,70 @@ int resolve_model_weights(const ModelStore &store,
 				"per_layer_token_embd.weight",
 				"per_layer_tok_embd.weight",
 			});
-			if (!ple_t)
+			std::vector<const TensorView *> ple_shards;
+			if (ple_t) {
+				ple_shards.push_back(ple_t);
+			} else {
+				static constexpr std::string_view kShardPfx = "per_layer_token_embd.shard.";
+				static constexpr std::string_view kShardSuf = ".weight";
+				uint32_t found_shards = 0u;
+				uint32_t max_shard_id = 0u;
+				bool     bad_shard_name = false;
+				store.for_each_tensor([&](const std::string &name, const TensorView &) {
+					if (name.size() <= kShardPfx.size() + kShardSuf.size() ||
+					    name.compare(0u, kShardPfx.size(), kShardPfx) != 0 ||
+					    name.compare(name.size() - kShardSuf.size(), kShardSuf.size(), kShardSuf) != 0)
+						return;
+					const size_t nlen = name.size() - kShardPfx.size() - kShardSuf.size();
+					uint64_t idx = 0u;
+					for (size_t i = 0u; i < nlen; i++) {
+						const char c = name[kShardPfx.size() + i];
+						if (c < '0' || c > '9') {
+							bad_shard_name = true;
+							return;
+						}
+						idx = idx * 10u + static_cast<uint64_t>(c - '0');
+						if (idx >= 65536u) {
+							bad_shard_name = true;
+							return;
+						}
+					}
+					found_shards++;
+					if (static_cast<uint32_t>(idx) > max_shard_id)
+						max_shard_id = static_cast<uint32_t>(idx);
+				});
+				if (bad_shard_name)
+					return -EINVAL;
+				if (found_shards > 0u) {
+					if (max_shard_id + 1u != found_shards)
+						return -EINVAL; /* non-contiguous PLE shard numbering */
+					ple_shards.reserve(found_shards);
+					for (uint32_t s = 0u; s < found_shards; s++) {
+						const TensorView *st = store.find_tensor(
+							"per_layer_token_embd.shard." + std::to_string(s) + ".weight");
+						if (!st)
+							return -EINVAL;
+						ple_shards.push_back(st);
+					}
+				}
+			}
+			if (ple_shards.empty())
 				return -ENOENT;
-			if (ple_t->ndims < 2u || ple_t->dims[0] != cfg.ple_head_dim || ple_t->dims[1] == 0u)
-				return -EINVAL;
-			const int ple_rc = validate_weight_matrix(ple_t, cfg.ple_head_dim, ple_t->dims[1]);
-			if (ple_rc != 0)
-				return ple_rc;
-			out.has_ple_table   = true;
-			out.ple_table       = ple_t;
-			out.ple_table_scale = 1.0f;
+			uint64_t total_ple_rows = 0u;
+			for (const TensorView *st : ple_shards) {
+				if (st->ndims < 2u || st->dims[0] != cfg.ple_head_dim || st->dims[1] == 0u)
+					return -EINVAL;
+				if (st->dims[1] > std::numeric_limits<uint64_t>::max() - total_ple_rows)
+					return -EINVAL;
+				total_ple_rows += st->dims[1];
+				const int ple_rc = validate_weight_matrix(st, cfg.ple_head_dim, st->dims[1]);
+				if (ple_rc != 0)
+					return ple_rc;
+			}
+			out.has_ple_table    = true;
+			out.ple_table        = ple_shards[0];
+			out.ple_table_shards = std::move(ple_shards);
+			out.ple_table_scale  = 1.0f;
 
 			if (const TensorView *ps = find_tensor_any(store, "", {
 				"per_layer_token_embd.scale",

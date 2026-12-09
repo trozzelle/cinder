@@ -140,6 +140,17 @@ int validate_materialized_weight_bundle(const WeightBundle &wb,
  * layer and head, then dequantizes each selected row via QuantCpuOps::dequant_row
  * so GGUF, MLX, FP8, FP4, EXL3, and FITQ (int8row / packedrow) tables share one path.
  */
+int gather_ple_ngram_embeddings_sharded(const ModelConfig &cfg,
+					const std::vector<int32_t> &tok_hist,
+					uint32_t pos,
+					uint32_t n_tokens,
+					size_t ple_layer_idx,
+					const WeightBundle *shard_bundles,
+					const uint64_t *shard_rows,
+					size_t n_shards,
+					float table_scale,
+					float *dst_out);
+
 int gather_ple_ngram_embeddings_bundle(const ModelConfig &cfg,
 				       const std::vector<int32_t> &tok_hist,
 				       uint32_t pos,
