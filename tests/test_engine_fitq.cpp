@@ -2111,6 +2111,66 @@ void test_fitq_qwen4_hf_loader_and_sharded_ple_qsa()
 		CHECK(parse_cfg(bad_str, bad_cfg, &err) == -EINVAL,
 		      "ple_layer_ids=[0] must be rejected");
 
+		/* Duplicate ple_layer_ids / ple_layers rejected */
+		CHECK(parse_cfg(R"({
+			"model_type": "qwen4_moe_text",
+			"vocab_size": 64, "num_hidden_layers": 2, "hidden_size": 64,
+			"num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+			"ple_layer_ids": [1, 1]
+		})", bad_cfg, &err) == -EINVAL, "duplicate ple_layer_ids must be rejected");
+		CHECK(parse_cfg(R"({
+			"model_type": "qwen4_moe_text",
+			"vocab_size": 64, "num_hidden_layers": 2, "hidden_size": 64,
+			"num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+			"ple_layers": [0, 0]
+		})", bad_cfg, &err) == -EINVAL, "duplicate ple_layers must be rejected");
+
+		/* Array-valued eos_token_id parsed as first non-negative int32 */
+		ModelConfig cfg_arr_eos{};
+		CHECK(parse_cfg(R"({
+			"model_type": "qwen4_moe_text",
+			"vocab_size": 64, "num_hidden_layers": 2, "hidden_size": 64,
+			"num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+			"ple_layer_ids": [2], "ngram_size": 3, "heads_per_ngram": 2, "ple_embed_dim": 128,
+			"eos_token_id": [248046, 248044]
+		})", cfg_arr_eos, &err) == 0, err.c_str());
+		CHECK(cfg_arr_eos.ple_eos_token_id == 248046,
+		      "array eos_token_id must set ple_eos_token_id to first valid ID");
+
+		/* Non-divisible or zero ple_embed_dim rejected */
+		CHECK(parse_cfg(R"({
+			"model_type": "qwen4_moe_text",
+			"vocab_size": 64, "num_hidden_layers": 2, "hidden_size": 64,
+			"num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+			"ple_layer_ids": [1], "ngram_size": 3, "heads_per_ngram": 2, "ple_embed_dim": 130
+		})", bad_cfg, &err) == -EINVAL, "non-divisible ple_embed_dim must be rejected");
+		CHECK(parse_cfg(R"({
+			"model_type": "qwen4_moe_text",
+			"vocab_size": 64, "num_hidden_layers": 2, "hidden_size": 64,
+			"num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+			"ple_layer_ids": [1], "ngram_size": 3, "heads_per_ngram": 2, "ple_embed_dim": 0
+		})", bad_cfg, &err) == -EINVAL, "zero ple_embed_dim must be rejected");
+
+		/* Leading-zero shard name rejected by hf_map_to_canonical */
+		{
+			std::string bad_c;
+			CHECK(!hf_map_to_canonical("layers.1.ple.ple_embedding.ngram_embedding.shard_00.weight", cfg, bad_c),
+			      "leading-zero shard_00 must be rejected");
+		}
+
+		/* Expected in_dim coverage for new Qwen4 canonical names */
+		CHECK(hf_expected_in_dim_for_canonical("output_hc_down.weight", cfg) == 256u &&
+		      hf_expected_in_dim_for_canonical("output_hc_up.weight", cfg) == 32u &&
+		      hf_expected_in_dim_for_canonical("blk.1.hc_attn_down.weight", cfg) == 256u &&
+		      hf_expected_in_dim_for_canonical("blk.1.hc_ffn_up.weight", cfg) == 32u &&
+		      hf_expected_in_dim_for_canonical("blk.1.hc_attn_inject.weight", cfg) == 256u &&
+		      hf_expected_in_dim_for_canonical("blk.2.nextn.hc_head_down.weight", cfg) == 256u &&
+		      hf_expected_in_dim_for_canonical("blk.2.nextn.hc_head_up.weight", cfg) == 32u &&
+		      hf_expected_in_dim_for_canonical("blk.1.indexer.qk_proj.weight", cfg) == 64u &&
+		      hf_expected_in_dim_for_canonical("blk.1.ple_key.weight", cfg) == 128u &&
+		      hf_expected_in_dim_for_canonical("blk.1.ple_value.weight", cfg) == 128u,
+		      "hf_expected_in_dim_for_canonical mismatch for Qwen4 names");
+
 		/* Canonical tensor-name mapping & zero-centered norm rules for Qwen4Exp */
 		const std::pair<const char *, const char *> kAliases[] = {
 			{"hyper_connection_mixer.hc_norm.weight", "output_hc_norm.weight"},
@@ -2248,11 +2308,11 @@ void test_fitq_qwen4_hf_loader_and_sharded_ple_qsa()
 	fb.add_exact_f32(lp + "mlp_hyper_connection.input_mix_weight_up.weight", "mhc", {HC_DIM, HC_LR}, rand_vec(HC_DIM * HC_LR, 0.0005f));
 	fb.add_exact_f32(lp + "mlp_hyper_connection.block_inject_weight.weight", "mhc", {HC, HC_DIM}, rand_vec(HC * HC_DIM, 0.0005f));
 
-	/* Layer 0 PLE: I64 table_const metadata + 3D conv1d [HC_DIM, 1, PLE_CK] + 4 packedrow shards */
-	const std::vector<int64_t> mults = {1315423911LL, 2654435761LL, 975312468LL, 192837465LL};
+	/* Layer 0 PLE: I64 table_const metadata (ngram_size=3 multipliers, 4 heads) + 3D conv1d + 4 packedrow shards */
+	const std::vector<int64_t> mults = {1315423911LL, 2654435761LL, 975312468LL};
 	const std::vector<int64_t> offs  = {0LL, 16LL, 32LL, 48LL};
 	const std::vector<int64_t> vocs  = {16LL, 16LL, 16LL, 16LL};
-	fb.add_exact_i64(lp + "ple.ple_embedding.layer_multipliers", "table_const", {4u}, mults);
+	fb.add_exact_i64(lp + "ple.ple_embedding.layer_multipliers", "table_const", {3u}, mults);
 	fb.add_exact_i64(lp + "ple.ple_embedding.ngram_heads_offsets", "table_const", {4u}, offs);
 	fb.add_exact_i64(lp + "ple.ple_embedding.ngram_heads_vocab_sizes", "table_const", {4u}, vocs);
 	for (uint32_t s = 0u; s < 4u; s++) {
@@ -2308,9 +2368,9 @@ void test_fitq_qwen4_hf_loader_and_sharded_ple_qsa()
 	CHECK(store->parse_model_config(cfg, &err) == 0, err.c_str());
 	CHECK(cfg.arch == ArchKind::Qwen4Exp, "loaded arch must be Qwen4Exp");
 	CHECK(cfg.ple_layers.size() == 1u && cfg.ple_layers[0] == 0u, "ple_layers mismatch");
-	CHECK(cfg.ple_layer_multipliers.size() == 4u &&
+	CHECK(cfg.ple_layer_multipliers.size() == 3u &&
 	      cfg.ple_layer_multipliers[0] == 1315423911ULL &&
-	      cfg.ple_layer_multipliers[3] == 192837465ULL,
+	      cfg.ple_layer_multipliers[2] == 975312468ULL,
 	      "I64 table_const layer_multipliers mismatch");
 	CHECK(cfg.ple_head_offsets.size() == 4u && cfg.ple_head_offsets[2] == 32u,
 	      "I64 table_const head_offsets mismatch");
@@ -2430,6 +2490,157 @@ void test_fitq_qwen4_hf_loader_and_sharded_ple_qsa()
 
 	std::printf("[PASS] fitq_qwen4_hf_loader_and_sharded_ple_qsa (I64 table_const + 4 PLE shards + fused QSA, worst=%.3e)\n",
 		    worst);
+
+	/* 3. Negative FitqStore table_const & manifest sharded-PLE refusals */
+	{
+		/* Duplicate/out-of-range/negative table_const rejected by FitqStore */
+		{
+			FitqBuilder bad_fb = fb;
+			bad_fb.add_exact_i64("model.layers.5.ple.ple_embedding.layer_multipliers",
+					     "table_const", {3u}, mults);
+			TempDir td_bad("qwen4_bad_tc_layer");
+			auto bb = bad_fb.build_bytes(&td_bad.path);
+			write_bytes(td_bad.path / "model.fitq", bb.data(), bb.size());
+			std::unique_ptr<ModelStore> bs;
+			CHECK(open_model_store(td_bad.path.string(), bs, &err) == -EINVAL,
+			      "out-of-range table_const layer must be rejected");
+		}
+		{
+			FitqBuilder bad_fb = fb;
+			bad_fb.add_exact_i64(lp + "ple.ple_embedding.layer_multipliers",
+					     "table_const", {3u}, {-1LL, 2LL, 3LL});
+			TempDir td_bad("qwen4_bad_tc_neg");
+			auto bb = bad_fb.build_bytes(&td_bad.path);
+			write_bytes(td_bad.path / "model.fitq", bb.data(), bb.size());
+			std::unique_ptr<ModelStore> bs;
+			CHECK(open_model_store(td_bad.path.string(), bs, &err) == -EINVAL,
+			      "negative I64 table_const multiplier must be rejected");
+		}
+		{
+			FitqBuilder bad_fb = fb;
+			bad_fb.add_exact_i64(lp + "ple.ple_embedding.ngram_heads_vocab_sizes",
+					     "table_const", {4u}, {16LL, 0LL, 16LL, 16LL});
+			TempDir td_bad("qwen4_bad_tc_vsz0");
+			auto bb = bad_fb.build_bytes(&td_bad.path);
+			write_bytes(td_bad.path / "model.fitq", bb.data(), bb.size());
+			std::unique_ptr<ModelStore> bs;
+			CHECK(open_model_store(td_bad.path.string(), bs, &err) == -EINVAL,
+			      "zero PLE head vocab_size must be rejected");
+		}
+		/* Duplicate-layer table_const (via distinct raw keys mapping to same blk.0) rejected */
+		{
+			FitqBuilder bad_fb = fb;
+			bad_fb.add_exact_i64("layers.0.ple.ple_embedding.layer_multipliers",
+					     "table_const", {3u}, mults);
+			TempDir td_bad("qwen4_bad_tc_dup");
+			auto bb = bad_fb.build_bytes(&td_bad.path);
+			write_bytes(td_bad.path / "model.fitq", bb.data(), bb.size());
+			std::unique_ptr<ModelStore> bs;
+			CHECK(open_model_store(td_bad.path.string(), bs, &err) == -EINVAL,
+			      "duplicate PLE layer table_const must be rejected");
+		}
+		/* Multi-layer (2 PLE layers) table_const sorted concatenation & inconsistent-length refusal */
+		{
+			const std::string cfg2_str = R"({
+				"model_type": "qwen4_moe_text",
+				"vocab_size": 64, "num_hidden_layers": 2, "hidden_size": 64,
+				"num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+				"hc_count": 2, "hc_lowrank": 16,
+				"ple_layer_ids": [1, 2], "ngram_size": 3, "heads_per_ngram": 2,
+				"ple_embed_dim": 128, "ple_conv_kernel_size": 4,
+				"eos_token_id": [2, 3]
+			})";
+			FitqBuilder fb2;
+			fb2.config_json_str = cfg2_str;
+			fb2.sidecar_files["config.json"] = cfg2_str;
+			fb2.add_packedrow("model.embed_tokens.weight", "embedding", "t4", V, D, rng, 0.02f);
+			fb2.add_exact_f32("model.layers.0.ple.key_proj.weight", "linear", {HC_DIM, PLE_IN}, rand_vec(HC_DIM * PLE_IN, 0.001f));
+			fb2.add_exact_f32("model.layers.1.ple.key_proj.weight", "linear", {HC_DIM, PLE_IN}, rand_vec(HC_DIM * PLE_IN, 0.001f));
+			fb2.add_exact_i64("model.layers.1.ple.ple_embedding.layer_multipliers", "table_const", {3u}, {21LL, 22LL, 23LL});
+			fb2.add_exact_i64("model.layers.0.ple.ple_embedding.layer_multipliers", "table_const", {3u}, {11LL, 12LL, 13LL});
+			fb2.add_exact_i64("model.layers.1.ple.ple_embedding.ngram_heads_offsets", "table_const", {4u}, {64LL, 80LL, 96LL, 112LL});
+			fb2.add_exact_i64("model.layers.0.ple.ple_embedding.ngram_heads_offsets", "table_const", {4u}, {0LL, 16LL, 32LL, 48LL});
+			fb2.add_exact_i64("model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes", "table_const", {4u}, {16LL, 16LL, 16LL, 16LL});
+			fb2.add_exact_i64("model.layers.0.ple.ple_embedding.ngram_heads_vocab_sizes", "table_const", {4u}, {16LL, 16LL, 16LL, 16LL});
+			TempDir td2("qwen4_tc_2layer");
+			auto b2 = fb2.build_bytes(&td2.path);
+			write_bytes(td2.path / "model.fitq", b2.data(), b2.size());
+			std::unique_ptr<ModelStore> s2;
+			CHECK(open_model_store(td2.path.string(), s2, &err) == 0, err.c_str());
+			ModelConfig c2{};
+			CHECK(s2->parse_model_config(c2, &err) == 0, err.c_str());
+			CHECK(c2.ple_layers.size() == 2u && c2.ple_layers[0] == 0u && c2.ple_layers[1] == 1u &&
+			      c2.ple_layer_multipliers.size() == 6u &&
+			      c2.ple_layer_multipliers[0] == 11ULL && c2.ple_layer_multipliers[3] == 21ULL &&
+			      c2.ple_head_offsets.size() == 8u &&
+			      c2.ple_head_offsets[0] == 0u && c2.ple_head_offsets[4] == 64u &&
+			      c2.ple_eos_token_id == 2,
+			      "multi-layer table_const sorted concatenation mismatch");
+
+			/* Inconsistent per-layer length rejected */
+			fb2.add_exact_i64("model.layers.1.ple.ple_embedding.layer_multipliers", "table_const", {2u}, {21LL, 22LL});
+			TempDir td2_bad("qwen4_tc_2layer_badlen");
+			auto b2b = fb2.build_bytes(&td2_bad.path);
+			write_bytes(td2_bad.path / "model.fitq", b2b.data(), b2b.size());
+			std::unique_ptr<ModelStore> s2b;
+			CHECK(open_model_store(td2_bad.path.string(), s2b, &err) == -EINVAL,
+			      "inconsistent per-layer table_const length must be rejected");
+		}
+		/* Manifest rejects ple_head_offsets + ple_head_vocab_sizes > total_ple_rows */
+		{
+			ModelConfig oob_cfg = cfg;
+			oob_cfg.ple_head_offsets[3] = 56u;
+			oob_cfg.ple_head_vocab_sizes[3] = 16u; /* 56 + 16 = 72 > 64 total shard rows */
+			ModelWeightManifest bad_mf;
+			CHECK(resolve_model_weights(*store, oob_cfg, WeightLoadPlan{0u, 1u, true, true, {}}, bad_mf) == -EINVAL,
+			      "manifest must reject PLE head offset+vocab exceeding total_ple_rows");
+		}
+		/* Manifest rejects mixed single + sharded PLE table and leading-zero shard names */
+		{
+			class OverlayStore final : public ModelStore {
+			public:
+				const ModelStore &base;
+				TensorView extra;
+				OverlayStore(const ModelStore &b, TensorView e) : base(b), extra(std::move(e)) {}
+				bool is_open() const override { return true; }
+				size_t file_size() const override { return base.file_size(); }
+				size_t shard_count() const override { return base.shard_count(); }
+				const TensorView *find_tensor(const std::string &n) const override
+				{
+					return (n == extra.name) ? &extra : base.find_tensor(n);
+				}
+				void for_each_tensor(const std::function<void(const std::string &, const TensorView &)> &fn) const override
+				{
+					base.for_each_tensor(fn);
+					fn(extra.name, extra);
+				}
+				int parse_model_config(ModelConfig &o, std::string *e) const override { return base.parse_model_config(o, e); }
+				int load_tokenizer(Tokenizer &t, std::string *e) const override { return base.load_tokenizer(t, e); }
+				int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &s,
+						       const uint8_t **p, size_t *nb, std::string *e) const override
+				{
+					return base.materialize_tensor(tv, s, p, nb, e);
+				}
+				int materialize_bundle(const TensorView &tv, std::vector<std::vector<uint8_t>> &ps,
+						       WeightBundle &o, std::string *e) const override
+				{
+					return base.materialize_bundle(tv, ps, o, e);
+				}
+			};
+			TensorView single_tv = *mf.ple_table_shards[0];
+			single_tv.name = "per_layer_token_embd.weight";
+			OverlayStore mixed_st(*store, single_tv);
+			ModelWeightManifest bad_mf;
+			CHECK(resolve_model_weights(mixed_st, cfg, WeightLoadPlan{0u, 1u, true, true, {}}, bad_mf) == -EINVAL,
+			      "manifest must reject ambiguous single + sharded PLE checkpoint");
+
+			TensorView lz_tv = *mf.ple_table_shards[0];
+			lz_tv.name = "per_layer_token_embd.shard.00.weight";
+			OverlayStore lz_st(*store, lz_tv);
+			CHECK(resolve_model_weights(lz_st, cfg, WeightLoadPlan{0u, 1u, true, true, {}}, bad_mf) == -EINVAL,
+			      "manifest must reject leading-zero PLE shard name");
+		}
+	}
 }
 
 } /* namespace */

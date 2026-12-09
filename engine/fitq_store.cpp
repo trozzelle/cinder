@@ -1662,10 +1662,29 @@ int FitqStore::open(const std::string &path, std::string *err)
 					return -EINVAL;
 				}
 				uint32_t pl_layer = 0u;
+				bool layer_ok = false;
 				if (starts_with(canon, "blk.")) {
 					const size_t dot = canon.find('.', 4u);
-					if (dot != std::string::npos && dot > 4u)
-						pl_layer = static_cast<uint32_t>(std::strtoul(canon.substr(4u, dot - 4u).c_str(), nullptr, 10));
+					if (dot != std::string::npos && dot > 4u) {
+						const size_t dlen = dot - 4u;
+						if (!(dlen > 1u && canon[4u] == '0')) {
+							uint64_t lv = 0u;
+							layer_ok = true;
+							for (size_t i = 4u; i < dot; i++) {
+								const char c = canon[i];
+								if (c < '0' || c > '9') { layer_ok = false; break; }
+								lv = lv * 10u + static_cast<uint64_t>(c - '0');
+								if (lv >= cfg_.n_layers) { layer_ok = false; break; }
+							}
+							if (layer_ok)
+								pl_layer = static_cast<uint32_t>(lv);
+						}
+					}
+				}
+				if (!layer_ok) {
+					close();
+					set_err(err, "invalid or out-of-range PLE table_const layer in '" + rname + "'");
+					return -EINVAL;
 				}
 				const size_t cnt = static_cast<size_t>(pr.shape[0]);
 				const uint8_t *raw = data_it->second.data;
@@ -1702,7 +1721,11 @@ int FitqStore::open(const std::string &path, std::string *err)
 							return -EINVAL;
 						}
 					}
-					ple_mult_by_layer[pl_layer] = std::move(vals);
+					if (!ple_mult_by_layer.emplace(pl_layer, std::move(vals)).second) {
+						close();
+						set_err(err, "duplicate PLE multiplier table_const in '" + rname + "'");
+						return -EINVAL;
+					}
 				} else {
 					std::vector<uint32_t> vals(cnt);
 					for (size_t i = 0u; i < cnt; i++) {
@@ -1714,10 +1737,14 @@ int FitqStore::open(const std::string &path, std::string *err)
 						}
 						vals[i] = static_cast<uint32_t>(v);
 					}
-					if (is_ple_off)
-						ple_off_by_layer[pl_layer] = std::move(vals);
-					else
-						ple_vsz_by_layer[pl_layer] = std::move(vals);
+					const bool inserted = is_ple_off
+						? ple_off_by_layer.emplace(pl_layer, std::move(vals)).second
+						: ple_vsz_by_layer.emplace(pl_layer, std::move(vals)).second;
+					if (!inserted) {
+						close();
+						set_err(err, "duplicate PLE head table_const in '" + rname + "'");
+						return -EINVAL;
+					}
 				}
 				continue;
 			}
@@ -1998,24 +2025,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 	}
 
 	/* Reconcile PLE layers & tensor-stored table_const metadata (Qwen4 HF layout) */
-	if (!ple_mult_by_layer.empty()) {
-		cfg_.ple_layer_multipliers.clear();
-		for (const auto &kv : ple_mult_by_layer)
-			cfg_.ple_layer_multipliers.insert(cfg_.ple_layer_multipliers.end(),
-							  kv.second.begin(), kv.second.end());
-	}
-	if (!ple_off_by_layer.empty()) {
-		cfg_.ple_head_offsets.clear();
-		for (const auto &kv : ple_off_by_layer)
-			cfg_.ple_head_offsets.insert(cfg_.ple_head_offsets.end(),
-						     kv.second.begin(), kv.second.end());
-	}
-	if (!ple_vsz_by_layer.empty()) {
-		cfg_.ple_head_vocab_sizes.clear();
-		for (const auto &kv : ple_vsz_by_layer)
-			cfg_.ple_head_vocab_sizes.insert(cfg_.ple_head_vocab_sizes.end(),
-							 kv.second.begin(), kv.second.end());
-	}
 	{
 		std::vector<uint32_t> found_ple;
 		for (uint32_t l = 0u; l < cfg_.n_layers; l++) {
@@ -2032,6 +2041,42 @@ int FitqStore::open(const std::string &path, std::string *err)
 				cfg_.ple_head_dim = static_cast<uint32_t>(pt->dims[0]);
 		}
 	}
+	auto validate_and_flatten_ple_map = [&](const auto &by_layer,
+						auto &dst_vec,
+						const char *label) -> int {
+		if (by_layer.empty())
+			return 0;
+		if (cfg_.ple_layers.size() != by_layer.size()) {
+			close();
+			set_err(err, std::string("PLE ") + label + " layer count mismatch");
+			return -EINVAL;
+		}
+		dst_vec.clear();
+		size_t per_layer_len = 0u;
+		for (uint32_t pl : cfg_.ple_layers) {
+			auto it = by_layer.find(pl);
+			if (it == by_layer.end() || it->second.empty()) {
+				close();
+				set_err(err, std::string("PLE ") + label + " missing layer " + std::to_string(pl));
+				return -EINVAL;
+			}
+			if (per_layer_len == 0u)
+				per_layer_len = it->second.size();
+			else if (it->second.size() != per_layer_len) {
+				close();
+				set_err(err, std::string("PLE ") + label + " inconsistent per-layer length");
+				return -EINVAL;
+			}
+			dst_vec.insert(dst_vec.end(), it->second.begin(), it->second.end());
+		}
+		return 0;
+	};
+	if (int rc = validate_and_flatten_ple_map(ple_mult_by_layer, cfg_.ple_layer_multipliers, "layer_multipliers"); rc != 0)
+		return rc;
+	if (int rc = validate_and_flatten_ple_map(ple_off_by_layer, cfg_.ple_head_offsets, "head_offsets"); rc != 0)
+		return rc;
+	if (int rc = validate_and_flatten_ple_map(ple_vsz_by_layer, cfg_.ple_head_vocab_sizes, "head_vocab_sizes"); rc != 0)
+		return rc;
 
 	return 0;
 }

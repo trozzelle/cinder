@@ -271,9 +271,23 @@ uint64_t hf_expected_in_dim_for_canonical(const std::string &canon, const ModelC
 	if (ends_with(canon, ".kda_f_a.weight") || ends_with(canon, ".kda_g_a.weight") ||
 	    ends_with(canon, ".kda_b.weight") || ends_with(canon, ".indexer.wk.weight") ||
 	    ends_with(canon, ".indexer.weights_proj.weight") ||
+	    ends_with(canon, ".indexer.qk_proj.weight") ||
 	    ends_with(canon, ".indexer.index_kpool_compress_gate")) { /* canonical names carry no `.weight` here */
 		return cfg.d_model;
 	}
+	if (canon == "output_hc_down.weight" ||
+	    ends_with(canon, ".hc_attn_down.weight") || ends_with(canon, ".hc_ffn_down.weight") ||
+	    ends_with(canon, ".hc_attn_inject.weight") || ends_with(canon, ".hc_ffn_inject.weight") ||
+	    ends_with(canon, ".nextn.hc_head_down.weight")) {
+		return static_cast<uint64_t>(cfg.d_model) * cfg.hc_mult;
+	}
+	if (canon == "output_hc_up.weight" ||
+	    ends_with(canon, ".hc_attn_up.weight") || ends_with(canon, ".hc_ffn_up.weight") ||
+	    ends_with(canon, ".nextn.hc_head_up.weight")) {
+		return cfg.hc_low_rank;
+	}
+	if (ends_with(canon, ".ple_key.weight") || ends_with(canon, ".ple_value.weight"))
+		return static_cast<uint64_t>(cfg.ple_n_heads) * cfg.ple_head_dim;
 	if (ends_with(canon, ".kda_f_b.weight") || ends_with(canon, ".kda_g_b.weight"))
 		return cfg.glm5.kda.head_dim;
 	if (ends_with(canon, ".indexer.wq_b.weight"))
@@ -459,7 +473,7 @@ bool hf_map_to_canonical(const std::string &stripped,
 		    sub.size() > sp_len + ss_len) {
 			const std::string digits = sub.substr(sp_len, sub.size() - sp_len - ss_len);
 			uint64_t sid = 0u;
-			bool ok = !digits.empty();
+			bool ok = !digits.empty() && !(digits.size() > 1u && digits[0] == '0');
 			for (char c : digits) {
 				if (c < '0' || c > '9') { ok = false; break; }
 				sid = sid * 10u + static_cast<uint64_t>(c - '0');
@@ -771,6 +785,11 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			return nullptr;
 		};
 		if (const JsonValue *pl = find_arr_any("ple_layer_ids")) {
+			if (pl->as_array().size() > out_cfg.n_layers) {
+				set_err(err, "ple_layer_ids exceeds num_hidden_layers");
+				return -EINVAL;
+			}
+			std::vector<bool> seen(out_cfg.n_layers, false);
 			for (const JsonValue &el : pl->as_array()) {
 				if (!el.is_int()) {
 					set_err(err, "invalid non-integer entry in ple_layer_ids");
@@ -781,9 +800,20 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 					set_err(err, "out-of-range 1-based entry in ple_layer_ids");
 					return -EINVAL;
 				}
-				out_cfg.ple_layers.push_back(static_cast<uint32_t>(id - 1));
+				const uint32_t idx = static_cast<uint32_t>(id - 1);
+				if (seen[idx]) {
+					set_err(err, "duplicate layer index in ple_layer_ids");
+					return -EINVAL;
+				}
+				seen[idx] = true;
+				out_cfg.ple_layers.push_back(idx);
 			}
 		} else if (const JsonValue *pl0 = find_arr_any("ple_layers")) {
+			if (pl0->as_array().size() > out_cfg.n_layers) {
+				set_err(err, "ple_layers exceeds num_hidden_layers");
+				return -EINVAL;
+			}
+			std::vector<bool> seen(out_cfg.n_layers, false);
 			for (const JsonValue &el : pl0->as_array()) {
 				if (!el.is_int()) {
 					set_err(err, "invalid non-integer entry in ple_layers");
@@ -794,7 +824,13 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 					set_err(err, "out-of-range 0-based entry in ple_layers");
 					return -EINVAL;
 				}
-				out_cfg.ple_layers.push_back(static_cast<uint32_t>(id));
+				const uint32_t idx = static_cast<uint32_t>(id);
+				if (seen[idx]) {
+					set_err(err, "duplicate layer index in ple_layers");
+					return -EINVAL;
+				}
+				seen[idx] = true;
+				out_cfg.ple_layers.push_back(idx);
 			}
 		}
 		if (!out_cfg.ple_layers.empty()) {
@@ -818,9 +854,16 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 				out_cfg.ple_n_heads = nh;
 			}
 			uint32_t ple_embed_dim = 0u;
-			if (!get_u32_any(tc, rt, "ple_head_dim", out_cfg.ple_head_dim) &&
-			    get_u32_any(tc, rt, "ple_embed_dim", ple_embed_dim) &&
-			    out_cfg.ple_n_heads > 0u && (ple_embed_dim % out_cfg.ple_n_heads) == 0u) {
+			const bool has_ple_hdim = get_u32_any(tc, rt, "ple_head_dim", out_cfg.ple_head_dim);
+			const bool has_ple_edim = (tc->find("ple_embed_dim") != nullptr ||
+						   rt->find("ple_embed_dim") != nullptr);
+			if (!has_ple_hdim && has_ple_edim) {
+				if (!get_u32_any(tc, rt, "ple_embed_dim", ple_embed_dim) ||
+				    ple_embed_dim == 0u || out_cfg.ple_n_heads == 0u ||
+				    (ple_embed_dim % out_cfg.ple_n_heads) != 0u) {
+					set_err(err, "invalid or non-divisible ple_embed_dim");
+					return -EINVAL;
+				}
 				out_cfg.ple_head_dim = ple_embed_dim / out_cfg.ple_n_heads;
 			}
 			if (!get_u32_any(tc, rt, "ple_conv_kernel_size", out_cfg.ple_conv_kernel))
@@ -829,14 +872,33 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 				set_err(err, "excessive PLE conv_kernel");
 				return -EINVAL;
 			}
-			uint32_t eos_u = 0u;
-			if (get_u32_any(tc, rt, "eos_token_id", eos_u) &&
-			    eos_u <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))
-				out_cfg.ple_eos_token_id = static_cast<int32_t>(eos_u);
-			uint32_t img_u = 0u;
-			if (get_u32_any(tc, rt, "image_token_id", img_u) &&
-			    img_u <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))
-				out_cfg.ple_image_token_id = static_cast<int32_t>(img_u);
+			auto parse_first_tok_id = [&](const JsonValue *obj, const char *key, int32_t &out_id) -> bool {
+				const JsonValue *v = obj->find(key);
+				if (!v)
+					return false;
+				if (v->is_int()) {
+					const int64_t iv = v->as_int(-1);
+					if (iv >= 0 && iv <= std::numeric_limits<int32_t>::max()) {
+						out_id = static_cast<int32_t>(iv);
+						return true;
+					}
+				} else if (v->is_array()) {
+					for (const JsonValue &el : v->as_array()) {
+						if (el.is_int()) {
+							const int64_t iv = el.as_int(-1);
+							if (iv >= 0 && iv <= std::numeric_limits<int32_t>::max()) {
+								out_id = static_cast<int32_t>(iv);
+								return true;
+							}
+						}
+					}
+				}
+				return false;
+			};
+			if (!parse_first_tok_id(tc, "eos_token_id", out_cfg.ple_eos_token_id))
+				parse_first_tok_id(rt, "eos_token_id", out_cfg.ple_eos_token_id);
+			if (!parse_first_tok_id(tc, "image_token_id", out_cfg.ple_image_token_id))
+				parse_first_tok_id(rt, "image_token_id", out_cfg.ple_image_token_id);
 		}
 	}
 

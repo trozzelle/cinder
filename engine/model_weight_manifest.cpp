@@ -1125,51 +1125,56 @@ int resolve_model_weights(const ModelStore &store,
 				"per_layer_token_embd.weight",
 				"per_layer_tok_embd.weight",
 			});
+			static constexpr std::string_view kShardPfx = "per_layer_token_embd.shard.";
+			static constexpr std::string_view kShardSuf = ".weight";
+			uint32_t found_shards = 0u;
+			uint32_t max_shard_id = 0u;
+			bool     bad_shard_name = false;
+			store.for_each_tensor([&](const std::string &name, const TensorView &) {
+				if (name.size() <= kShardPfx.size() + kShardSuf.size() ||
+				    name.compare(0u, kShardPfx.size(), kShardPfx) != 0 ||
+				    name.compare(name.size() - kShardSuf.size(), kShardSuf.size(), kShardSuf) != 0)
+					return;
+				const size_t nlen = name.size() - kShardPfx.size() - kShardSuf.size();
+				if (nlen > 1u && name[kShardPfx.size()] == '0') {
+					bad_shard_name = true;
+					return;
+				}
+				uint64_t idx = 0u;
+				for (size_t i = 0u; i < nlen; i++) {
+					const char c = name[kShardPfx.size() + i];
+					if (c < '0' || c > '9') {
+						bad_shard_name = true;
+						return;
+					}
+					idx = idx * 10u + static_cast<uint64_t>(c - '0');
+					if (idx >= 65536u) {
+						bad_shard_name = true;
+						return;
+					}
+				}
+				found_shards++;
+				if (static_cast<uint32_t>(idx) > max_shard_id)
+					max_shard_id = static_cast<uint32_t>(idx);
+			});
+			if (bad_shard_name)
+				return -EINVAL;
+			if (ple_t && found_shards > 0u)
+				return -EINVAL; /* ambiguous single + sharded PLE table */
+
 			std::vector<const TensorView *> ple_shards;
 			if (ple_t) {
 				ple_shards.push_back(ple_t);
-			} else {
-				static constexpr std::string_view kShardPfx = "per_layer_token_embd.shard.";
-				static constexpr std::string_view kShardSuf = ".weight";
-				uint32_t found_shards = 0u;
-				uint32_t max_shard_id = 0u;
-				bool     bad_shard_name = false;
-				store.for_each_tensor([&](const std::string &name, const TensorView &) {
-					if (name.size() <= kShardPfx.size() + kShardSuf.size() ||
-					    name.compare(0u, kShardPfx.size(), kShardPfx) != 0 ||
-					    name.compare(name.size() - kShardSuf.size(), kShardSuf.size(), kShardSuf) != 0)
-						return;
-					const size_t nlen = name.size() - kShardPfx.size() - kShardSuf.size();
-					uint64_t idx = 0u;
-					for (size_t i = 0u; i < nlen; i++) {
-						const char c = name[kShardPfx.size() + i];
-						if (c < '0' || c > '9') {
-							bad_shard_name = true;
-							return;
-						}
-						idx = idx * 10u + static_cast<uint64_t>(c - '0');
-						if (idx >= 65536u) {
-							bad_shard_name = true;
-							return;
-						}
-					}
-					found_shards++;
-					if (static_cast<uint32_t>(idx) > max_shard_id)
-						max_shard_id = static_cast<uint32_t>(idx);
-				});
-				if (bad_shard_name)
-					return -EINVAL;
-				if (found_shards > 0u) {
-					if (max_shard_id + 1u != found_shards)
-						return -EINVAL; /* non-contiguous PLE shard numbering */
-					ple_shards.reserve(found_shards);
-					for (uint32_t s = 0u; s < found_shards; s++) {
-						const TensorView *st = store.find_tensor(
-							"per_layer_token_embd.shard." + std::to_string(s) + ".weight");
-						if (!st)
-							return -EINVAL;
-						ple_shards.push_back(st);
-					}
+			} else if (found_shards > 0u) {
+				if (max_shard_id + 1u != found_shards)
+					return -EINVAL; /* non-contiguous PLE shard numbering */
+				ple_shards.reserve(found_shards);
+				for (uint32_t s = 0u; s < found_shards; s++) {
+					const TensorView *st = store.find_tensor(
+						"per_layer_token_embd.shard." + std::to_string(s) + ".weight");
+					if (!st)
+						return -EINVAL;
+					ple_shards.push_back(st);
 				}
 			}
 			if (ple_shards.empty())
@@ -1184,6 +1189,28 @@ int resolve_model_weights(const ModelStore &store,
 				const int ple_rc = validate_weight_matrix(st, cfg.ple_head_dim, st->dims[1]);
 				if (ple_rc != 0)
 					return ple_rc;
+			}
+			if (!cfg.ple_head_offsets.empty() || !cfg.ple_head_vocab_sizes.empty()) {
+				const size_t n_pl = cfg.ple_layers.empty() ? 1u : cfg.ple_layers.size();
+				const size_t n_h  = cfg.ple_n_heads;
+				for (size_t pl_i = 0u; pl_i < n_pl; pl_i++) {
+					for (size_t h_i = 0u; h_i < n_h; h_i++) {
+						uint64_t ho = 0u;
+						if (cfg.ple_head_offsets.size() == n_pl * n_h)
+							ho = cfg.ple_head_offsets[pl_i * n_h + h_i];
+						else if (h_i < cfg.ple_head_offsets.size())
+							ho = cfg.ple_head_offsets[h_i];
+						uint64_t hv = 1u;
+						if (cfg.ple_head_vocab_sizes.size() == n_pl * n_h)
+							hv = cfg.ple_head_vocab_sizes[pl_i * n_h + h_i];
+						else if (h_i < cfg.ple_head_vocab_sizes.size())
+							hv = cfg.ple_head_vocab_sizes[h_i];
+						if (hv == 0u)
+							hv = 1u;
+						if (ho > total_ple_rows || hv > total_ple_rows - ho)
+							return -EINVAL;
+					}
+				}
 			}
 			out.has_ple_table    = true;
 			out.ple_table        = ple_shards[0];

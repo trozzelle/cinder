@@ -290,21 +290,20 @@ public:
 				rc = -EINVAL;
 				goto fail;
 			}
-			ple_embd_shards_.resize(n_shards);
-			ple_embd_shard_rows_.resize(n_shards, 0u);
+			std::vector<WeightBundle> shards(n_shards);
+			std::vector<uint64_t> shard_rows(n_shards, 0u);
 			for (size_t s = 0u; s < n_shards; s++) {
 				const TensorView *pt = materialize_view(store, manifest.ple_table_shards[s]);
 				if (!pt) {
 					rc = -EIO;
 					goto fail;
 				}
-				const WeightBundle wb = weight_bundle_from_tensor_view(*pt);
-				rc = validate_materialized_weight_bundle(wb, cfg_.ple_head_dim, pt->dims[1]);
-				if (rc != 0)
-					goto fail;
-				ple_embd_shards_[s]     = wb;
-				ple_embd_shard_rows_[s] = pt->dims[1];
+				shards[s]     = weight_bundle_from_tensor_view(*pt);
+				shard_rows[s] = pt->dims[1];
 			}
+			rc = ple_table_.init(std::move(shards), shard_rows.data(), cfg_.ple_head_dim);
+			if (rc != 0)
+				goto fail;
 			ple_scale_    = manifest.ple_table_scale;
 			has_ple_embd_ = true;
 		}
@@ -2165,8 +2164,7 @@ private:
 	{
 		token_embd_ = TensorView{};
 		lm_head_    = TensorView{};
-		ple_embd_shards_.clear();
-		ple_embd_shard_rows_.clear();
+		ple_table_.clear();
 		output_norm_w_.clear();
 		mla_inv_freq_.clear();
 		output_hc_head_ = CpuHcBlock{};
@@ -3149,13 +3147,11 @@ private:
 		const uint32_t hist_len = (kern > 1u) ? ((kern - 1u) * dil) : 0u;
 
 		std::vector<float> ple_emb(static_cast<size_t>(n_tokens) * ple_in, 0.0f);
-		int rc = gather_ple_ngram_embeddings_sharded(cfg_, tok_hist, pos, n_tokens,
-							     lw.ple_idx,
-							     ple_embd_shards_.data(),
-							     ple_embd_shard_rows_.data(),
-							     ple_embd_shards_.size(),
-							     ple_scale_,
-							     ple_emb.data());
+		int rc = gather_ple_ngram_embeddings_table(cfg_, tok_hist, pos, n_tokens,
+							   lw.ple_idx,
+							   ple_table_,
+							   ple_scale_,
+							   ple_emb.data());
 		if (rc != 0)
 			return rc;
 
@@ -4912,9 +4908,8 @@ private:
 	std::vector<float>                       hidden_;
 	std::vector<float>                       mla_inv_freq_; /* RoPE pair frequencies of the MLA rotary branch */
 
-	/* PLE shared table (single or sharded) & per-slot token history */
-	std::vector<WeightBundle>         ple_embd_shards_;
-	std::vector<uint64_t>             ple_embd_shard_rows_;
+	/* PLE shared table (single or sharded, pre-validated) & per-slot token history */
+	PleShardedTable                   ple_table_;
 	bool                              has_ple_embd_ = false;
 	float                             ple_scale_    = 1.0f;
 	std::vector<std::vector<int32_t>> slot_ple_tok_hist_;

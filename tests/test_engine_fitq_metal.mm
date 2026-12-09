@@ -2325,8 +2325,8 @@ void test_e2e_qwen4_hf_sharded_ple_fused_qsa_metal(bool have_mpp)
 	b.add_exact_f32(lp + "mlp_hyper_connection.input_mix_weight_up.weight", "mhc", {HC_DIM, HC_LR}, rand_vec(HC_DIM * HC_LR, 0.0005f));
 	b.add_exact_f32(lp + "mlp_hyper_connection.block_inject_weight.weight", "mhc", {HC, HC_DIM}, rand_vec(HC * HC_DIM, 0.0005f));
 
-	b.add_exact_i64(lp + "ple.ple_embedding.layer_multipliers", "table_const", {4u},
-			{1315423911LL, 2654435761LL, 975312468LL, 192837465LL});
+	b.add_exact_i64(lp + "ple.ple_embedding.layer_multipliers", "table_const", {3u},
+			{1315423911LL, 2654435761LL, 975312468LL});
 	b.add_exact_i64(lp + "ple.ple_embedding.ngram_heads_offsets", "table_const", {4u}, {0LL, 16LL, 32LL, 48LL});
 	b.add_exact_i64(lp + "ple.ple_embedding.ngram_heads_vocab_sizes", "table_const", {4u}, {16LL, 16LL, 16LL, 16LL});
 	for (uint32_t s = 0u; s < 4u; s++) {

@@ -7074,7 +7074,7 @@ void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path,
 	CHECK(get_state()->active_allocs == 0);
 	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
 
-	/* Sharded FITQ PackedRow PLE (4 shards) + fused QSA blk.0.indexer.qk_proj.weight + gap refusal */
+	/* Sharded FITQ PackedRow PLE (4 shards) + rotated FITQ Packed fused QSA blk.0.indexer.qk_proj.weight */
 	{
 		class ShardedPleFusedQsaStore final : public ModelStore {
 		public:
@@ -7085,7 +7085,8 @@ void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path,
 						uint32_t unit_bits_in,
 						const std::vector<uint8_t> &words,
 						const std::vector<uint8_t> &scales,
-						bool skip_shard_2)
+						bool skip_shard_2,
+						uint32_t qk_rot_out_log2 = 4u /* rot_out=16 divides 32 and 16 */)
 				: base_(base), skip_shard_2_(skip_shard_2)
 			{
 				const uint32_t shard_rows[4] = {33u, 31u, 35u, 29u};
@@ -7124,26 +7125,55 @@ void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path,
 								    PlaneDtype::F16, PlaneLayout::OutputVec, 1u, 1u, 0u};
 					r_off += nr;
 				}
+				/* Build 4-plane rotated FITQ Packed T4 fused QSA blk.0.indexer.qk_proj.weight [d=32, R=48] */
 				const uint64_t qk_rows = static_cast<uint64_t>(mcfg.indexer_n_heads) * mcfg.indexer_head_dim +
 							 mcfg.indexer_head_dim;
-				qk_bytes_.assign(static_cast<size_t>(qk_rows * mcfg.d_model * sizeof(float)), 0u);
+				const uint32_t qk_k = mcfg.d_model;
+				const uint32_t W = sp ? sp->W : 32u;
+				const uint32_t row_bytes0 = (qk_k / 16u) * W * 4u;
+				const size_t p0_bytes = static_cast<size_t>(qk_rows / 16u) * row_bytes0;
+				const size_t p1_bytes = static_cast<size_t>(qk_rows) * 2u;
+				const size_t p2_bytes = static_cast<size_t>((qk_k + 31u) / 32u) * 4u;
+				const size_t p3_bytes = static_cast<size_t>((qk_rows + 31u) / 32u) * 4u;
+				qk_p0_.assign(p0_bytes, 0x5Au);
+				qk_p1_.resize(p1_bytes, 0u);
+				for (uint64_t r = 0u; r < qk_rows; r++) {
+					const uint16_t s16 = hip_test_f32_to_f16(0.125f);
+					std::memcpy(qk_p1_.data() + r * 2u, &s16, 2u);
+				}
+				qk_p2_.assign(p2_bytes, 0xA5u);
+				qk_p3_.assign(p3_bytes, 0x0Fu);
+				if ((qk_rows & 31u) != 0u) {
+					uint32_t last = 0u;
+					std::memcpy(&last, qk_p3_.data() + p3_bytes - 4u, 4u);
+					last &= (1u << (qk_rows & 31u)) - 1u;
+					std::memcpy(qk_p3_.data() + p3_bytes - 4u, &last, 4u);
+				}
 				qk_tv_.name    = "blk.0.indexer.qk_proj.weight";
-				qk_tv_.format  = WeightFormat::GgmlBlock;
-				qk_tv_.type    = GgmlType::F32;
+				qk_tv_.format  = WeightFormat::Fitq;
+				qk_tv_.type    = GgmlType::Unknown;
 				qk_tv_.ndims   = 2u;
-				qk_tv_.dims[0] = mcfg.d_model;
+				qk_tv_.dims[0] = qk_k;
 				qk_tv_.dims[1] = qk_rows;
 				qk_tv_.dims[2] = 1u;
 				qk_tv_.dims[3] = 1u;
-				qk_tv_.data    = qk_bytes_.data();
-				qk_tv_.nbytes  = qk_bytes_.size();
-				qk_tv_.bundle.format = WeightFormat::GgmlBlock;
-				qk_tv_.bundle.ggml_type = GgmlType::F32;
-				qk_tv_.bundle.n_planes = 1u;
-				qk_tv_.bundle.materialized = true;
-				qk_tv_.bundle.planes[0] = {qk_bytes_.data(), qk_bytes_.size(),
-							   static_cast<uint32_t>(mcfg.d_model * sizeof(float)), 0u,
-							   PlaneDtype::F32, PlaneLayout::RowMajor, 1u, 1u, 0u};
+				qk_tv_.bundle.format       = WeightFormat::Fitq;
+				qk_tv_.bundle.ggml_type    = GgmlType::Unknown;
+				qk_tv_.bundle.bits         = sp ? (sp->bits_half / 2u) : 4u;
+				qk_tv_.bundle.format_flags = fitq_pack_flags(
+					FitqKind::Packed, FitqCode::T4, 5u /* rot_in=32 */, qk_rot_out_log2,
+					true, true, false);
+				qk_tv_.bundle.format_meta[0] = fitq_pack_meta0(unit_bits_in, W);
+				qk_tv_.bundle.n_planes       = 4u;
+				qk_tv_.bundle.materialized   = true;
+				qk_tv_.bundle.planes[0]      = {qk_p0_.data(), p0_bytes, row_bytes0, 0u,
+								PlaneDtype::U32, PlaneLayout::Tiled2D, 16u, 16u, 0u};
+				qk_tv_.bundle.planes[1]      = {qk_p1_.data(), p1_bytes, 2u, 0u,
+								PlaneDtype::F16, PlaneLayout::OutputVec, 1u, 1u, 0u};
+				qk_tv_.bundle.planes[2]      = {qk_p2_.data(), p2_bytes, 0u, 0u,
+								PlaneDtype::U32, PlaneLayout::InputVec, 1u, 1u, 0u};
+				qk_tv_.bundle.planes[3]      = {qk_p3_.data(), p3_bytes, 4u, 0u,
+								PlaneDtype::U32, PlaneLayout::Tiled2D, 32u, 1u, 0u};
 			}
 
 			bool is_open() const override { return base_.is_open(); }
@@ -7199,11 +7229,6 @@ void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path,
 			{
 				if (tv.format == WeightFormat::Fitq)
 					return -ENOTSUP;
-				if (tv.name == qk_tv_.name) {
-					*out_ptr = qk_bytes_.data();
-					*out_nbytes = qk_bytes_.size();
-					return 0;
-				}
 				return base_.materialize_tensor(tv, scratch, out_ptr, out_nbytes, err);
 			}
 			int materialize_bundle(const TensorView &tv,
@@ -7237,7 +7262,10 @@ void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path,
 			std::vector<uint8_t> shard_words_[4];
 			std::vector<uint8_t> shard_scales_[4];
 			TensorView shard_tv_[4]{};
-			std::vector<uint8_t> qk_bytes_;
+			std::vector<uint8_t> qk_p0_;
+			std::vector<uint8_t> qk_p1_;
+			std::vector<uint8_t> qk_p2_;
+			std::vector<uint8_t> qk_p3_;
 			TensorView qk_tv_{};
 		};
 
@@ -7253,7 +7281,20 @@ void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path,
 		CHECK(get_state()->active_allocs == 0);
 		CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
 
-		/* Valid 4-shard FITQ PLE + fused QSA blk.0.indexer.qk_proj.weight loads, runs, zero leaks */
+		/* Rotated FITQ fused QSA with rot_out=32 not dividing idx_k rows (16) must fail cleanly */
+		reset_state();
+		{
+			ShardedPleFusedQsaStore bad_ro(base_gguf, cfg, K, S, unit_bits,
+						       ple_words, ple_scales, /*skip_shard_2=*/false,
+						       /*qk_rot_out_log2=*/5u /* rot_out=32 */);
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK(hip->load_model(bad_ro, cfg, 0u, 1u, true, true) == -EINVAL);
+		}
+		CHECK(get_state()->active_allocs == 0);
+		CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
+
+		/* Valid 4-shard FITQ PLE + rotated FITQ Packed fused QSA loads, runs, zero leaks */
 		reset_state();
 		{
 			ShardedPleFusedQsaStore sh_store(base_gguf, cfg, K, S, unit_bits,
