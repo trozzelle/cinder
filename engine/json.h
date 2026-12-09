@@ -140,6 +140,8 @@ private:
 struct JsonParseOptions {
 	/* Record object key insertion order so JsonValue::ordered_keys() follows the source text. */
 	bool preserve_key_order = false;
+	/* Reject duplicate keys within any JSON object (required by strict canonical formats like FITQ). */
+	bool reject_duplicate_keys = false;
 };
 
 /* Parse UTF-8 JSON text into out. Returns 0 on success or -EINVAL on syntax error. */

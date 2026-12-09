@@ -1,0 +1,695 @@
+/*
+ * Cinder: engine/hf_config.cpp
+ *
+ * Container-agnostic HuggingFace config.json parser, tokenizer loader,
+ * filesystem helpers, and canonical HF -> GGML tensor-name mapper.
+ */
+
+#include "hf_config.h"
+#include "glm5_model.h"
+#include "mla_model.h"
+#include "tokenizer.h"
+
+#include <cerrno>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace cinder {
+namespace {
+
+void set_err(std::string *err, const std::string &msg)
+{
+	if (err)
+		*err = msg;
+}
+
+bool ends_with(const std::string &s, const std::string &suf)
+{
+	return s.size() >= suf.size() &&
+	       s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+}
+
+bool starts_with(const std::string &s, const std::string &pre)
+{
+	return s.size() >= pre.size() &&
+	       s.compare(0, pre.size(), pre) == 0;
+}
+
+const JsonValue *pick_text_config(const JsonValue &root)
+{
+	if (const JsonValue *tc = root.find("text_config"); tc && tc->is_object())
+		return tc;
+	return &root;
+}
+
+bool get_u32_any(const JsonValue *a, const JsonValue *b, const char *key, uint32_t &out)
+{
+	if (a) {
+		if (const JsonValue *v = a->find(key); v && v->is_number()) {
+			int64_t x = v->as_int(-1);
+			if (x >= 0 && x <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+				out = static_cast<uint32_t>(x);
+				return true;
+			}
+		}
+	}
+	if (b && b != a) {
+		if (const JsonValue *v = b->find(key); v && v->is_number()) {
+			int64_t x = v->as_int(-1);
+			if (x >= 0 && x <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+				out = static_cast<uint32_t>(x);
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+bool get_f32_any(const JsonValue *a, const JsonValue *b, const char *key, float &out)
+{
+	if (a) {
+		if (const JsonValue *v = a->find(key); v && v->is_number()) {
+			out = static_cast<float>(v->as_double(0.0));
+			return true;
+		}
+	}
+	if (b && b != a) {
+		if (const JsonValue *v = b->find(key); v && v->is_number()) {
+			out = static_cast<float>(v->as_double(0.0));
+			return true;
+		}
+	}
+	return false;
+}
+
+bool get_bool_any(const JsonValue *a, const JsonValue *b, const char *key, bool &out)
+{
+	if (a) {
+		if (const JsonValue *v = a->find(key); v && v->is_bool()) {
+			out = v->as_bool(false);
+			return true;
+		}
+	}
+	if (b && b != a) {
+		if (const JsonValue *v = b->find(key); v && v->is_bool()) {
+			out = v->as_bool(false);
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Layer index of a canonical `blk.<n>.` name; false for other names. */
+bool canonical_layer(const std::string &canon, uint32_t &layer)
+{
+	if (!starts_with(canon, "blk."))
+		return false;
+	uint64_t v = 0u;
+	size_t i = 4u;
+	for (; i < canon.size() && canon[i] >= '0' && canon[i] <= '9'; i++) {
+		v = v * 10u + static_cast<uint64_t>(canon[i] - '0');
+		if (v > std::numeric_limits<uint32_t>::max())
+			return false;
+	}
+	if (i == 4u || i >= canon.size() || canon[i] != '.')
+		return false;
+	layer = static_cast<uint32_t>(v);
+	return true;
+}
+
+} /* namespace */
+
+bool hf_read_file_string(const std::string &path, std::string &out)
+{
+	constexpr uint64_t kMaxHfConfigFileBytes = 256ULL * 1024ULL * 1024ULL;
+	const int fd = ::open(path.c_str(), O_RDONLY);
+	if (fd < 0)
+		return false;
+	struct stat st{};
+	if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+	    static_cast<uint64_t>(st.st_size) > kMaxHfConfigFileBytes) {
+		::close(fd);
+		return false;
+	}
+	const size_t total = static_cast<size_t>(st.st_size);
+	out.assign(total, '\0');
+	size_t off = 0u;
+	while (off < total) {
+		const ssize_t n = ::read(fd, out.data() + off, total - off);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			::close(fd);
+			out.clear();
+			return false;
+		}
+		if (n == 0)
+			break;
+		off += static_cast<size_t>(n);
+	}
+	::close(fd);
+	out.resize(off);
+	return true;
+}
+
+std::string hf_join_path(const std::string &dir, const std::string &name)
+{
+	if (dir.empty())
+		return name;
+	if (dir.back() == '/')
+		return dir + name;
+	return dir + "/" + name;
+}
+
+std::string hf_parent_dir(const std::string &path)
+{
+	size_t slash = path.find_last_of('/');
+	if (slash == std::string::npos)
+		return ".";
+	if (slash == 0)
+		return "/";
+	return path.substr(0, slash);
+}
+
+std::string hf_strip_prefix(const std::string &raw)
+{
+	std::string s = raw;
+	for (;;) {
+		if (starts_with(s, "language_model.")) {
+			s.erase(0, std::strlen("language_model."));
+			continue;
+		}
+		if (starts_with(s, "model.")) {
+			s.erase(0, std::strlen("model."));
+			continue;
+		}
+		break;
+	}
+	return s;
+}
+
+bool hf_is_vision_key(const std::string &raw)
+{
+	std::string s = raw;
+	if (starts_with(s, "model."))
+		s.erase(0, std::strlen("model."));
+	return starts_with(s, "vision_tower.") ||
+	       starts_with(s, "visual.") ||
+	       starts_with(s, "vision_model.") ||
+	       starts_with(s, "mm_projector.") ||
+	       starts_with(s, "multi_modal_projector.");
+}
+
+bool hf_split_quant_suffix(const std::string &name, std::string &stem, std::string &suffix)
+{
+	if (ends_with(name, ".weight")) {
+		stem = name.substr(0, name.size() - 7u);
+		suffix = "weight";
+		return true;
+	}
+	if (ends_with(name, ".scales")) {
+		stem = name.substr(0, name.size() - 7u);
+		suffix = "scales";
+		return true;
+	}
+	if (ends_with(name, ".biases")) {
+		stem = name.substr(0, name.size() - 7u);
+		suffix = "biases";
+		return true;
+	}
+	if (ends_with(name, ".bias")) {
+		stem = name.substr(0, name.size() - 5u);
+		suffix = "bias";
+		return true;
+	}
+	return false;
+}
+
+uint64_t hf_expected_in_dim_for_canonical(const std::string &canon, const ModelConfig &cfg)
+{
+	if (canon == "token_embd.weight" || canon == "output.weight")
+		return cfg.d_model;
+	if (ends_with(canon, ".attn_q.weight") || ends_with(canon, ".attn_k.weight") ||
+	    ends_with(canon, ".attn_v.weight") || ends_with(canon, ".attn_qkv.weight") ||
+	    ends_with(canon, ".attn_qkvz.weight") || ends_with(canon, ".attn_gate.weight") ||
+	    ends_with(canon, ".ssm_alpha.weight") || ends_with(canon, ".ssm_beta.weight") ||
+	    ends_with(canon, ".ssm_ba.weight") || ends_with(canon, ".ffn_gate.weight") ||
+	    ends_with(canon, ".ffn_up.weight") || ends_with(canon, ".ffn_gate_inp.weight") ||
+	    ends_with(canon, ".ffn_gate_exps.weight") || ends_with(canon, ".ffn_up_exps.weight") ||
+	    ends_with(canon, ".ffn_gate_up_exps.weight") ||
+	    ends_with(canon, ".ffn_gate_shexp.weight") || ends_with(canon, ".ffn_up_shexp.weight") ||
+	    ends_with(canon, ".ffn_gate_up_shexp.weight") ||
+	    ends_with(canon, ".ffn_gate_inp_shexp.weight")) {
+		return cfg.d_model;
+	}
+	if (ends_with(canon, ".attn_q_a.weight") || ends_with(canon, ".attn_kv_a_mqa.weight"))
+		return cfg.d_model;
+	if (ends_with(canon, ".attn_q_b.weight"))
+		return cfg.mla.q_lora_rank;
+	if (ends_with(canon, ".attn_kv_b.weight"))
+		return cfg.mla.kv_lora_rank;
+	/* mlx-lm pre-split kv_b (MultiLinear): embed_q [H][kv_lora][nope], unembed_out [H][v][kv_lora]; quantized along the last axis. */
+	if (ends_with(canon, ".attn_k_b.weight"))
+		return cfg.mla.qk_nope_head_dim;
+	if (ends_with(canon, ".attn_v_b.weight"))
+		return cfg.mla.kv_lora_rank;
+	if (ends_with(canon, ".attn_output.weight")) {
+		uint32_t layer = 0u;
+		if (cfg.is_glm5() && canonical_layer(canon, layer) && layer < cfg.n_layers &&
+		    cfg.layer_kind(layer) == LayerKind::KdaLinearAttention) {
+			return cfg.glm5.kda.width(); /* a KDA layer's o_proj reads the heads' concatenated values */
+		}
+		return static_cast<uint64_t>(cfg.n_heads) *
+		       (cfg.uses_mla() ? cfg.mla.v_head_dim : cfg.head_dim);
+	}
+	if (ends_with(canon, ".kda_f_a.weight") || ends_with(canon, ".kda_g_a.weight") ||
+	    ends_with(canon, ".kda_b.weight") || ends_with(canon, ".indexer.wk.weight") ||
+	    ends_with(canon, ".indexer.weights_proj.weight") ||
+	    ends_with(canon, ".indexer.index_kpool_compress_gate")) { /* canonical names carry no `.weight` here */
+		return cfg.d_model;
+	}
+	if (ends_with(canon, ".kda_f_b.weight") || ends_with(canon, ".kda_g_b.weight"))
+		return cfg.glm5.kda.head_dim;
+	if (ends_with(canon, ".indexer.wq_b.weight"))
+		return cfg.mla.q_lora_rank;
+	if (ends_with(canon, ".ssm_out.weight"))
+		return cfg.ssm_inner_dim;
+	if (ends_with(canon, ".ffn_down.weight"))
+		return cfg.d_ff;
+	if (ends_with(canon, ".ffn_down_exps.weight"))
+		return cfg.d_ff_expert;
+	if (ends_with(canon, ".ffn_down_shexp.weight"))
+		return cfg.d_ff_shared;
+	if (ends_with(canon, ".nextn.eh_proj.weight"))
+		return static_cast<uint64_t>(cfg.d_model) * 2u;
+	return 0u;
+}
+
+bool hf_map_to_canonical(const std::string &stripped,
+			 const ModelConfig &cfg,
+			 std::string &out_canon,
+			 int32_t *out_expert_idx,
+			 std::string *out_expert_kind,
+			 uint32_t *out_expert_layer)
+{
+	if (out_expert_idx)
+		*out_expert_idx = -1;
+
+	if (stripped == "embed_tokens.weight") { out_canon = "token_embd.weight"; return true; }
+	if (stripped == "norm.weight")         { out_canon = "output_norm.weight"; return true; }
+	if (stripped == "lm_head.weight")      { out_canon = "output.weight"; return true; }
+
+	if (starts_with(stripped, "mtp.")) {
+		std::string rest = stripped.substr(4u);
+		const std::string pfx = "blk." + std::to_string(cfg.n_layers) + ".";
+		if (cfg.is_glm5()) {
+			/* mlx-lm names the embedded block `mtp.0.block.<layer tensor>` next to `mtp.0.{eh_proj,enorm,hnorm,norm}`. */
+			if (starts_with(rest, "0."))
+				rest.erase(0, 2u);
+			if (starts_with(rest, "block."))
+				rest.erase(0, 6u);
+		}
+		if (rest == "enorm.weight" || rest == "pre_fc_norm_embedding.weight") {
+			out_canon = pfx + "nextn.enorm.weight"; return true;
+		}
+		if (rest == "hnorm.weight" || rest == "pre_fc_norm_hidden.weight") {
+			out_canon = pfx + "nextn.hnorm.weight"; return true;
+		}
+		if (rest == "eh_proj.weight" || rest == "fc.weight") {
+			out_canon = pfx + "nextn.eh_proj.weight"; return true;
+		}
+		if (rest == "shared_head.norm.weight" || rest == "norm.weight") {
+			out_canon = pfx + "nextn.shared_head_norm.weight"; return true;
+		}
+		if (starts_with(rest, "layers.0."))
+			rest.erase(0, 9u);
+		else if (starts_with(rest, "layer."))
+			rest.erase(0, 6u);
+		std::string fake = "layers." + std::to_string(cfg.n_layers) + "." + rest;
+		return hf_map_to_canonical(fake, cfg, out_canon, out_expert_idx,
+					   out_expert_kind, out_expert_layer);
+	}
+
+	if (!starts_with(stripped, "layers."))
+		return false;
+	size_t dot = stripped.find('.', 7u);
+	if (dot == std::string::npos || dot <= 7u)
+		return false;
+	uint64_t layer_u64 = 0u;
+	for (size_t i = 7u; i < dot; i++) {
+		char c = stripped[i];
+		if (c < '0' || c > '9')
+			return false;
+		layer_u64 = layer_u64 * 10u + static_cast<uint64_t>(c - '0');
+		if (layer_u64 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
+			return false;
+	}
+	uint32_t layer = static_cast<uint32_t>(layer_u64);
+	std::string sub = stripped.substr(dot + 1u);
+	std::string pfx = "blk." + std::to_string(layer) + ".";
+
+	if (cfg.is_glm5()) {
+		/* mlx-lm groups the KDA decay gate under `forget_gate` and names the mHC sets `attn_hc.*` / `ffn_hc.*`. */
+		static const std::string kForget = "self_attn.forget_gate.";
+		if (starts_with(sub, kForget))
+			sub = "self_attn." + sub.substr(kForget.size());
+		for (const char *site : {"attn", "ffn"}) {
+			const std::string head = std::string(site) + "_hc.";
+			if (starts_with(sub, head)) {
+				out_canon = pfx + "hc_" + site + "_" + sub.substr(head.size());
+				return true;
+			}
+		}
+		/* Kimi Delta Attention (q / k / v / o reuse the generic attention names below). */
+		static const struct { const char *hf; const char *canon; } kKda[] = {
+			{"self_attn.q_conv1d.weight", "kda_q_conv1d.weight"},
+			{"self_attn.k_conv1d.weight", "kda_k_conv1d.weight"},
+			{"self_attn.v_conv1d.weight", "kda_v_conv1d.weight"},
+			{"self_attn.conv1d.weight",   "kda_conv1d.weight"},
+			{"self_attn.f_a_proj.weight", "kda_f_a.weight"},
+			{"self_attn.f_b_proj.weight", "kda_f_b.weight"},
+			{"self_attn.g_a_proj.weight", "kda_g_a.weight"},
+			{"self_attn.g_b_proj.weight", "kda_g_b.weight"},
+			{"self_attn.b_proj.weight",   "kda_b.weight"},
+			{"self_attn.A_log",           "kda_a_log"},
+			{"self_attn.dt_bias",         "kda_dt.bias"},
+			{"self_attn.o_norm.weight",   "kda_o_norm.weight"},
+			/* DeepSeek Sparse Attention indexer */
+			{"self_attn.indexer.wq_b.weight",         "indexer.wq_b.weight"},
+			{"self_attn.indexer.wk.weight",           "indexer.wk.weight"},
+			{"self_attn.indexer.weights_proj.weight", "indexer.weights_proj.weight"},
+			{"self_attn.indexer.k_norm.weight",       "indexer.k_norm.weight"},
+			{"self_attn.indexer.k_norm.bias",         "indexer.k_norm.bias"},
+			{"self_attn.indexer.index_kpool_compress_ape",         "indexer.index_kpool_compress_ape"},
+			{"self_attn.indexer.index_kpool_compress_ape.weight",  "indexer.index_kpool_compress_ape"},
+			{"self_attn.indexer.index_kpool_compress_gate",        "indexer.index_kpool_compress_gate"},
+			{"self_attn.indexer.index_kpool_compress_gate.weight", "indexer.index_kpool_compress_gate"},
+		};
+		for (const auto &m : kKda) {
+			if (sub == m.hf) {
+				out_canon = pfx + m.canon;
+				return true;
+			}
+		}
+	}
+
+	if (sub == "input_layernorm.weight")          { out_canon = pfx + "attn_norm.weight"; return true; }
+	if (sub == "post_attention_layernorm.weight") { out_canon = pfx + "post_attention_norm.weight"; return true; }
+
+	if (sub == "self_attn.q_proj.weight") { out_canon = pfx + "attn_q.weight"; return true; }
+	if (sub == "self_attn.q_proj.bias")   { out_canon = pfx + "attn_q.bias"; return true; }
+	if (sub == "self_attn.k_proj.weight") { out_canon = pfx + "attn_k.weight"; return true; }
+	if (sub == "self_attn.k_proj.bias")   { out_canon = pfx + "attn_k.bias"; return true; }
+	if (sub == "self_attn.v_proj.weight") { out_canon = pfx + "attn_v.weight"; return true; }
+	if (sub == "self_attn.v_proj.bias")   { out_canon = pfx + "attn_v.bias"; return true; }
+	if (sub == "self_attn.o_proj.weight") { out_canon = pfx + "attn_output.weight"; return true; }
+	if (sub == "self_attn.o_proj.bias")   { out_canon = pfx + "attn_output.bias"; return true; }
+	if (sub == "self_attn.q_norm.weight") { out_canon = pfx + "attn_q_norm.weight"; return true; }
+	if (sub == "self_attn.k_norm.weight") { out_canon = pfx + "attn_k_norm.weight"; return true; }
+
+	/* DeepSeek-family MLA attention (kv_a_proj_with_mqa emits [kv_lora_rank | rope] rows). */
+	if (sub == "self_attn.q_a_proj.weight")           { out_canon = pfx + "attn_q_a.weight"; return true; }
+	if (sub == "self_attn.q_a_proj.bias")             { out_canon = pfx + "attn_q_a.bias"; return true; }
+	if (sub == "self_attn.q_a_layernorm.weight")      { out_canon = pfx + "attn_q_a_norm.weight"; return true; }
+	if (sub == "self_attn.q_b_proj.weight")           { out_canon = pfx + "attn_q_b.weight"; return true; }
+	if (sub == "self_attn.kv_a_proj_with_mqa.weight") { out_canon = pfx + "attn_kv_a_mqa.weight"; return true; }
+	if (sub == "self_attn.kv_a_proj_with_mqa.bias")   { out_canon = pfx + "attn_kv_a_mqa.bias"; return true; }
+	if (sub == "self_attn.kv_a_layernorm.weight")     { out_canon = pfx + "attn_kv_a_norm.weight"; return true; }
+	if (sub == "self_attn.kv_b_proj.weight")          { out_canon = pfx + "attn_kv_b.weight"; return true; }
+	if (sub == "self_attn.embed_q.weight")            { out_canon = pfx + "attn_k_b.weight"; return true; }
+	if (sub == "self_attn.unembed_out.weight")        { out_canon = pfx + "attn_v_b.weight"; return true; }
+
+	if (sub == "linear_attn.in_proj_qkv.weight")  { out_canon = pfx + "attn_qkv.weight"; return true; }
+	if (sub == "linear_attn.in_proj_qkvz.weight") { out_canon = pfx + "attn_qkvz.weight"; return true; }
+	if (sub == "linear_attn.in_proj_z.weight")    { out_canon = pfx + "attn_gate.weight"; return true; }
+	if (sub == "linear_attn.in_proj_a.weight")    { out_canon = pfx + "ssm_alpha.weight"; return true; }
+	if (sub == "linear_attn.in_proj_b.weight")    { out_canon = pfx + "ssm_beta.weight"; return true; }
+	if (sub == "linear_attn.in_proj_ba.weight")   { out_canon = pfx + "ssm_ba.weight"; return true; }
+	if (sub == "linear_attn.out_proj.weight")     { out_canon = pfx + "ssm_out.weight"; return true; }
+	if (sub == "linear_attn.conv1d.weight")       { out_canon = pfx + "ssm_conv1d.weight"; return true; }
+	if (sub == "linear_attn.A_log")               { out_canon = pfx + "ssm_a"; return true; }
+	if (sub == "linear_attn.dt_bias")             { out_canon = pfx + "ssm_dt.bias"; return true; }
+	if (sub == "linear_attn.norm.weight")         { out_canon = pfx + "ssm_norm.weight"; return true; }
+
+	if (sub == "mlp.gate_proj.weight") { out_canon = pfx + "ffn_gate.weight"; return true; }
+	if (sub == "mlp.up_proj.weight")   { out_canon = pfx + "ffn_up.weight"; return true; }
+	if (sub == "mlp.down_proj.weight") { out_canon = pfx + "ffn_down.weight"; return true; }
+
+	if (sub == "mlp.gate.weight")                   { out_canon = pfx + "ffn_gate_inp.weight"; return true; }
+	if (sub == "mlp.switch_mlp.gate_proj.weight")   { out_canon = pfx + "ffn_gate_exps.weight"; return true; }
+	if (sub == "mlp.switch_mlp.up_proj.weight")     { out_canon = pfx + "ffn_up_exps.weight"; return true; }
+	if (sub == "mlp.switch_mlp.down_proj.weight")   { out_canon = pfx + "ffn_down_exps.weight"; return true; }
+	if (sub == "mlp.shared_expert_gate.weight")     { out_canon = pfx + "ffn_gate_inp_shexp.weight"; return true; }
+	if (sub == "mlp.shared_expert.gate_proj.weight"){ out_canon = pfx + "ffn_gate_shexp.weight"; return true; }
+	if (sub == "mlp.shared_expert.up_proj.weight")  { out_canon = pfx + "ffn_up_shexp.weight"; return true; }
+	if (sub == "mlp.shared_expert.down_proj.weight"){ out_canon = pfx + "ffn_down_shexp.weight"; return true; }
+
+	/* DeepSeek-family routed-expert score correction and (ungated) shared experts. */
+	if (sub == "mlp.gate.e_score_correction_bias")      { out_canon = pfx + "exp_probs_b.bias"; return true; }
+	if (sub == "mlp.shared_experts.gate_proj.weight")   { out_canon = pfx + "ffn_gate_shexp.weight"; return true; }
+	if (sub == "mlp.shared_experts.up_proj.weight")     { out_canon = pfx + "ffn_up_shexp.weight"; return true; }
+	if (sub == "mlp.shared_experts.down_proj.weight")   { out_canon = pfx + "ffn_down_shexp.weight"; return true; }
+
+	/*
+	 * DeepSeek-family embedded multi-token-prediction block: layer index n_layers carries the
+	 * usual transformer weights plus the nextn projections. Its embed_tokens / shared_head.head
+	 * duplicate the trunk tensors and are left unmapped.
+	 */
+	if (cfg.uses_mla() && layer == cfg.n_layers) {
+		if (sub == "enorm.weight")             { out_canon = pfx + "nextn.enorm.weight"; return true; }
+		if (sub == "hnorm.weight")             { out_canon = pfx + "nextn.hnorm.weight"; return true; }
+		if (sub == "eh_proj.weight")           { out_canon = pfx + "nextn.eh_proj.weight"; return true; }
+		if (sub == "shared_head.norm.weight")  { out_canon = pfx + "nextn.shared_head_norm.weight"; return true; }
+	}
+
+	if (starts_with(sub, "mlp.experts.")) {
+		size_t edot = sub.find('.', 12u);
+		if (edot != std::string::npos) {
+			uint64_t eidx_u64 = 0u;
+			bool ok = (edot > 12u);
+			for (size_t i = 12u; i < edot; i++) {
+				char c = sub[i];
+				if (c < '0' || c > '9') { ok = false; break; }
+				eidx_u64 = eidx_u64 * 10u + static_cast<uint64_t>(c - '0');
+				if (eidx_u64 > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+					ok = false;
+					break;
+				}
+			}
+			if (ok) {
+				std::string proj = sub.substr(edot + 1u);
+				std::string kind;
+				if (proj == "gate_proj.weight") kind = "gate";
+				else if (proj == "up_proj.weight") kind = "up";
+				else if (proj == "down_proj.weight") kind = "down";
+				if (!kind.empty()) {
+					out_canon = pfx + "ffn_" + kind + "_exps.weight";
+					if (out_expert_idx)   *out_expert_idx   = static_cast<int32_t>(eidx_u64);
+					if (out_expert_kind)  *out_expert_kind  = kind;
+					if (out_expert_layer) *out_expert_layer = layer;
+					return true;
+				}
+			}
+		}
+	}
+
+	if (starts_with(sub, "hc_") || starts_with(sub, "ple_") ||
+	    starts_with(sub, "indexer_") || starts_with(sub, "indexer.")) {
+		out_canon = pfx + sub;
+		return true;
+	}
+
+	return false;
+}
+
+bool hf_is_zero_centered_norm(ArchKind arch, const std::string &canon)
+{
+	if (arch != ArchKind::Qwen35 && arch != ArchKind::Qwen35Moe && arch != ArchKind::Qwen4Exp)
+		return false;
+	return canon == "output_norm.weight" ||
+	       ends_with(canon, ".attn_norm.weight") ||
+	       ends_with(canon, ".post_attention_norm.weight") ||
+	       ends_with(canon, ".attn_q_norm.weight") ||
+	       ends_with(canon, ".attn_k_norm.weight") ||
+	       ends_with(canon, ".nextn.enorm.weight") ||
+	       ends_with(canon, ".nextn.hnorm.weight") ||
+	       ends_with(canon, ".nextn.shared_head_norm.weight");
+}
+
+int hf_parse_model_config_json(const JsonValue &config_json,
+			       ModelConfig &out_cfg,
+			       std::string *err)
+{
+	out_cfg = ModelConfig{};
+	const JsonValue *tc = pick_text_config(config_json);
+	const JsonValue *rt = &config_json;
+
+	std::string mtype;
+	if (const JsonValue *mt = tc->find("model_type"); mt && mt->is_string())
+		mtype = mt->as_string();
+	else if (const JsonValue *mt2 = rt->find("model_type"); mt2 && mt2->is_string())
+		mtype = mt2->as_string();
+
+	out_cfg.arch_name = mtype;
+	if (mtype == "qwen3_5_moe" || mtype == "qwen3_5_moe_text")
+		out_cfg.arch = ArchKind::Qwen35Moe;
+	else if (mtype == "qwen3_5" || mtype == "qwen3_5_text")
+		out_cfg.arch = ArchKind::Qwen35;
+	else if (mtype == "qwen4exp" || mtype == "qwen4_exp" ||
+		 mtype == "qwen3_8_next" || mtype == "qwen3_8_flash")
+		out_cfg.arch = ArchKind::Qwen4Exp;
+	else if (mtype == "qwen3" || mtype == "qwen3_moe")
+		out_cfg.arch = ArchKind::Qwen3;
+	else if (mtype == "qwen2")
+		out_cfg.arch = ArchKind::Qwen2;
+	else if (mtype == "llama")
+		out_cfg.arch = ArchKind::Llama;
+	else if (glm5_hf_model_type_supported(mtype))
+		out_cfg.arch = ArchKind::Glm5Next;
+	else if (mla_hf_model_type_supported(mtype, tc, rt))
+		out_cfg.arch = ArchKind::DeepSeekMla;
+	else {
+		set_err(err, "unsupported model_type: '" + mtype + "'");
+		return -ENOTSUP;
+	}
+
+	get_u32_any(tc, rt, "vocab_size", out_cfg.vocab_size);
+	get_u32_any(tc, rt, "num_hidden_layers", out_cfg.n_layers);
+	constexpr uint32_t kMaxModelLayers = 4096u;
+	if (out_cfg.n_layers > kMaxModelLayers) {
+		set_err(err, "num_hidden_layers exceeds maximum supported layer count (4096)");
+		return -EINVAL;
+	}
+	get_u32_any(tc, rt, "hidden_size", out_cfg.d_model);
+	get_u32_any(tc, rt, "intermediate_size", out_cfg.d_ff);
+	get_u32_any(tc, rt, "num_attention_heads", out_cfg.n_heads);
+	get_u32_any(tc, rt, "num_key_value_heads", out_cfg.n_kv_heads);
+	if (out_cfg.n_kv_heads == 0u)
+		out_cfg.n_kv_heads = out_cfg.n_heads;
+	get_u32_any(tc, rt, "head_dim", out_cfg.head_dim);
+	if (out_cfg.head_dim == 0u && out_cfg.n_heads > 0u)
+		out_cfg.head_dim = out_cfg.d_model / out_cfg.n_heads;
+	get_u32_any(tc, rt, "max_position_embeddings", out_cfg.max_seq_len);
+	get_f32_any(tc, rt, "rms_norm_eps", out_cfg.rms_eps);
+	get_f32_any(tc, rt, "rope_theta", out_cfg.rope_theta);
+	get_bool_any(tc, rt, "tie_word_embeddings", out_cfg.tied_embeddings);
+	get_bool_any(tc, rt, "attention_bias", out_cfg.has_qkv_bias);
+	get_u32_any(tc, rt, "mtp_num_hidden_layers", out_cfg.n_mtp_layers);
+
+	float partial_rotary = 1.0f;
+	get_f32_any(tc, rt, "partial_rotary_factor", partial_rotary);
+	if (const JsonValue *rp = tc->find("rope_parameters"); rp && rp->is_object()) {
+		if (const JsonValue *th = rp->find("rope_theta"); th && th->is_number())
+			out_cfg.rope_theta = static_cast<float>(th->as_double(out_cfg.rope_theta));
+		if (const JsonValue *prf = rp->find("partial_rotary_factor"); prf && prf->is_number())
+			partial_rotary = static_cast<float>(prf->as_double(partial_rotary));
+	}
+	if (!std::isfinite(partial_rotary) || partial_rotary <= 0.0f || partial_rotary > 1.0f)
+		partial_rotary = 1.0f;
+	out_cfg.rotary_dim = static_cast<uint32_t>(std::lround(out_cfg.head_dim * partial_rotary));
+	if (out_cfg.rotary_dim == 0u || out_cfg.rotary_dim > out_cfg.head_dim)
+		out_cfg.rotary_dim = out_cfg.head_dim;
+
+	out_cfg.rope_neox = (out_cfg.arch != ArchKind::Llama);
+
+	get_u32_any(tc, rt, "num_experts", out_cfg.n_experts);
+	get_u32_any(tc, rt, "num_experts_per_tok", out_cfg.n_experts_used);
+	get_u32_any(tc, rt, "moe_intermediate_size", out_cfg.d_ff_expert);
+	get_u32_any(tc, rt, "shared_expert_intermediate_size", out_cfg.d_ff_shared);
+	if (out_cfg.n_experts > 0u && out_cfg.arch == ArchKind::Qwen35)
+		out_cfg.arch = ArchKind::Qwen35Moe;
+	if (out_cfg.d_ff_shared > 0u)
+		out_cfg.has_shared_expert = true;
+	get_bool_any(tc, rt, "norm_topk_prob", out_cfg.expert_weights_norm);
+
+	if (out_cfg.arch == ArchKind::Qwen35 || out_cfg.arch == ArchKind::Qwen35Moe ||
+	    out_cfg.arch == ArchKind::Qwen4Exp) {
+		out_cfg.has_attn_output_gate = true;
+		get_bool_any(tc, rt, "attn_output_gate", out_cfg.has_attn_output_gate);
+		out_cfg.full_attention_interval = 4u;
+		get_u32_any(tc, rt, "full_attention_interval", out_cfg.full_attention_interval);
+		get_u32_any(tc, rt, "linear_conv_kernel_dim", out_cfg.ssm_conv_kernel);
+		get_u32_any(tc, rt, "linear_num_key_heads", out_cfg.ssm_key_heads);
+		get_u32_any(tc, rt, "linear_num_value_heads", out_cfg.ssm_val_heads);
+		get_u32_any(tc, rt, "linear_key_head_dim", out_cfg.ssm_key_dim);
+		get_u32_any(tc, rt, "linear_value_head_dim", out_cfg.ssm_val_dim);
+		const uint64_t inner64 = static_cast<uint64_t>(out_cfg.ssm_val_heads) *
+					 static_cast<uint64_t>(out_cfg.ssm_val_dim);
+		const uint64_t key_half = static_cast<uint64_t>(out_cfg.ssm_key_heads) *
+					  static_cast<uint64_t>(out_cfg.ssm_key_dim);
+		if (inner64 > std::numeric_limits<uint32_t>::max() ||
+		    key_half > std::numeric_limits<uint32_t>::max() / 2u ||
+		    2ULL * key_half > std::numeric_limits<uint32_t>::max() - inner64) {
+			set_err(err, "linear attention ssm dimensions overflow uint32_t");
+			return -EINVAL;
+		}
+		const uint64_t qkv64 = 2ULL * key_half + inner64;
+		out_cfg.ssm_inner_dim = static_cast<uint32_t>(inner64);
+		out_cfg.ssm_qkv_dim   = static_cast<uint32_t>(qkv64);
+		out_cfg.ssm_gate_sigmoid = (out_cfg.arch == ArchKind::Qwen4Exp);
+		out_cfg.ssm_v_head_interleaved = true;
+
+		out_cfg.layer_kinds.resize(out_cfg.n_layers, LayerKind::FullAttention);
+		if (const JsonValue *lt = tc->find("layer_types");
+		    lt && lt->is_array() && lt->as_array().size() == out_cfg.n_layers) {
+			for (uint32_t l = 0; l < out_cfg.n_layers; l++) {
+				const auto &el = lt->as_array()[l];
+				if (el.is_string() && el.as_string() == "linear_attention")
+					out_cfg.layer_kinds[l] = LayerKind::LinearAttention;
+				else
+					out_cfg.layer_kinds[l] = LayerKind::FullAttention;
+			}
+		} else {
+			for (uint32_t l = 0; l < out_cfg.n_layers; l++) {
+				bool full = (out_cfg.full_attention_interval <= 1u) ||
+					    (((l + 1u) % out_cfg.full_attention_interval) == 0u);
+				out_cfg.layer_kinds[l] = full ? LayerKind::FullAttention
+							      : LayerKind::LinearAttention;
+			}
+		}
+	} else {
+		out_cfg.layer_kinds.assign(out_cfg.n_layers, LayerKind::FullAttention);
+	}
+
+	get_u32_any(tc, rt, "hc_mult", out_cfg.hc_mult);
+	get_u32_any(tc, rt, "hc_low_rank", out_cfg.hc_low_rank);
+	get_u32_any(tc, rt, "indexer_n_heads", out_cfg.indexer_n_heads);
+	get_u32_any(tc, rt, "indexer_head_dim", out_cfg.indexer_head_dim);
+	get_u32_any(tc, rt, "indexer_top_k", out_cfg.indexer_top_k);
+
+	if (out_cfg.arch == ArchKind::DeepSeekMla) {
+		const int mrc = mla_apply_hf_config(tc, rt, out_cfg, err);
+		if (mrc != 0)
+			return mrc;
+	} else if (out_cfg.arch == ArchKind::Glm5Next) {
+		const int grc = glm5_apply_hf_config(tc, rt, out_cfg, err);
+		if (grc != 0)
+			return grc;
+	}
+
+	if (out_cfg.vocab_size == 0u || out_cfg.n_layers == 0u || out_cfg.d_model == 0u ||
+	    out_cfg.n_heads == 0u || out_cfg.head_dim == 0u) {
+		set_err(err, "incomplete model dimensions in config.json");
+		return -EINVAL;
+	}
+	return 0;
+}
+
+int hf_load_tokenizer_from_dir(const std::string &dir_path,
+			       Tokenizer &tok,
+			       std::string *err)
+{
+	if (dir_path.empty()) {
+		set_err(err, "missing model directory for tokenizer loading");
+		return -EINVAL;
+	}
+	return tok.load_from_hf_json(dir_path, err);
+}
+
+} /* namespace cinder */
