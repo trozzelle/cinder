@@ -3,9 +3,10 @@
  *
  * HIP handler for WeightFormat::Fitq (native zero-copy 2-4 plane FITQ v1.0:
  * packed t2..t6, plain8, int8row, packedrow, uniform and mixed-code MoE):
- * the resolved-kernel table + lazy bounded device scratch state (FitqHipState)
- * and the HipQuantOps vtable registered as a built-in format by HipQuantRegistry.
- * Kernels live in engine/kernels/quant_fitq.hip (build/engine/r9700_ops.hsaco).
+ * the resolved-kernel table + fixed pointer-invariant bounded device scratch
+ * state (FitqHipState) and the HipQuantOps vtable registered as a built-in
+ * format by HipQuantRegistry. Kernels live in engine/kernels/quant_fitq.hip
+ * (build/engine/r9700_ops.hsaco).
  */
 #ifndef CINDER_ENGINE_HIP_QUANT_FITQ_H
 #define CINDER_ENGINE_HIP_QUANT_FITQ_H
@@ -13,12 +14,12 @@
 #include "hip_quant_ops.h"
 
 #include <cstddef>
-#include <mutex>
 
 namespace cinder {
 
 /* Kernel handles resolved from the HSACO by load_functions (all 9 or none) plus
- * lazily allocated bounded device scratch for input Hadamard rotations. */
+ * fixed pointer-invariant bounded device scratch allocated once at load_functions()
+ * time so HIP Graph decode capture and replay never allocate or free GPU memory. */
 struct FitqHipState {
 	hipFunction_t fn_rotate_in       = nullptr; /* fitq_rotate_in */
 	hipFunction_t fn_rotate_out      = nullptr; /* fitq_rotate_out */
@@ -31,11 +32,9 @@ struct FitqHipState {
 	hipFunction_t fn_moe_down        = nullptr; /* moe_down_weighted_reduce_fitq */
 
 	HipQuantDeviceOps dev_ops{};
-	bool              has_dev_ops = false;
-
-	mutable std::mutex scratch_mu;
-	mutable void      *scratch_dev   = nullptr;
-	mutable size_t     scratch_bytes = 0u;
+	bool              has_dev_ops   = false;
+	void             *scratch_dev   = nullptr;
+	size_t            scratch_bytes = 0u;
 };
 
 /* Vtable for WeightFormat::Fitq; its `state` is a FitqHipState. */

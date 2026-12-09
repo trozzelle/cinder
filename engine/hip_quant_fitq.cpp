@@ -25,16 +25,20 @@
 #include <cerrno>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <type_traits>
 #include <vector>
 
 namespace cinder {
 namespace {
 
-constexpr uint32_t kFitqWmmaTile    = 64u;
-constexpr uint32_t kFitqThreads     = 128u;
-constexpr uint32_t kFitqRotThreads  = 256u;
-constexpr size_t   kFitqHipMaxScratch = 64u * 1024u * 1024u;
+constexpr uint32_t kFitqWmmaTile        = 64u;
+constexpr uint32_t kFitqThreads         = 128u;
+constexpr uint32_t kFitqRotThreads      = 256u;
+/* Fixed pointer-invariant scratch buffer allocated once in load_functions() (8 MiB = 2M FP32).
+ * Keeping a single immutable device allocation guarantees HIP Graph capture and replay never
+ * invoke hipMalloc/hipFree or observe stale pointers; large batches chunk across it cleanly. */
+constexpr size_t   kFitqHipScratchBytes = 8u * 1024u * 1024u;
 
 enum class FitqRoute { Gemv, Wmma, Unsupported };
 
@@ -53,32 +57,21 @@ unsigned int fitq_wmma_tiles(uint32_t n)
 }
 
 /* -------------------------------------------------------------------------- */
-/* Kernel table & lazy bounded scratch lifecycle                              */
+/* Kernel table & fixed pointer-invariant bounded scratch lifecycle           */
 /* -------------------------------------------------------------------------- */
 
 void fitq_hip_reset(void *state, const HipQuantDeviceOps *dev_ops)
 {
 	auto &st = *static_cast<FitqHipState *>(state);
-	std::lock_guard<std::mutex> lk(st.scratch_mu);
 	if (st.scratch_dev) {
+		/* Prefer the allocator that created scratch_dev before falling back to caller dev_ops. */
 		const HipQuantDeviceOps *ops =
-			(dev_ops && dev_ops->free_dev) ? dev_ops : (st.has_dev_ops ? &st.dev_ops : nullptr);
+			(st.has_dev_ops && st.dev_ops.free_dev) ? &st.dev_ops : dev_ops;
 		if (ops && ops->free_dev)
 			ops->free_dev(ops->ctx, st.scratch_dev);
 		st.scratch_dev = nullptr;
 	}
-	st.scratch_bytes      = 0u;
-	st.fn_rotate_in       = nullptr;
-	st.fn_rotate_out      = nullptr;
-	st.fn_embed_int8row   = nullptr;
-	st.fn_embed_packedrow = nullptr;
-	st.fn_gemv            = nullptr;
-	st.fn_wmma            = nullptr;
-	st.fn_rotate_in_moe   = nullptr;
-	st.fn_moe_gu          = nullptr;
-	st.fn_moe_down        = nullptr;
-	st.dev_ops            = HipQuantDeviceOps{};
-	st.has_dev_ops        = false;
+	st = FitqHipState{};
 }
 
 int fitq_hip_load_functions(void *state,
@@ -86,34 +79,24 @@ int fitq_hip_load_functions(void *state,
 			    HipQuantGetFn get_fn,
 			    const HipQuantDeviceOps *dev_ops)
 {
-	struct Kernels {
-		hipFunction_t fn_rotate_in       = nullptr;
-		hipFunction_t fn_rotate_out      = nullptr;
-		hipFunction_t fn_embed_int8row   = nullptr;
-		hipFunction_t fn_embed_packedrow = nullptr;
-		hipFunction_t fn_gemv            = nullptr;
-		hipFunction_t fn_wmma            = nullptr;
-		hipFunction_t fn_rotate_in_moe   = nullptr;
-		hipFunction_t fn_moe_gu          = nullptr;
-		hipFunction_t fn_moe_down        = nullptr;
-	};
 	struct Spec {
 		const char *name;
-		hipFunction_t Kernels::*slot;
+		hipFunction_t FitqHipState::*slot;
 	};
 	static const Spec kSpecs[] = {
-		{"fitq_rotate_in",                &Kernels::fn_rotate_in},
-		{"fitq_rotate_out",               &Kernels::fn_rotate_out},
-		{"embed_lookup_fitq_int8row",     &Kernels::fn_embed_int8row},
-		{"embed_lookup_fitq_packedrow",   &Kernels::fn_embed_packedrow},
-		{"matmul_fitq_gemv",              &Kernels::fn_gemv},
-		{"matmul_fitq_wmma",              &Kernels::fn_wmma},
-		{"fitq_rotate_in_moe",            &Kernels::fn_rotate_in_moe},
-		{"moe_gate_up_swiglu_fitq",       &Kernels::fn_moe_gu},
-		{"moe_down_weighted_reduce_fitq", &Kernels::fn_moe_down},
+		{"fitq_rotate_in",                &FitqHipState::fn_rotate_in},
+		{"fitq_rotate_out",               &FitqHipState::fn_rotate_out},
+		{"embed_lookup_fitq_int8row",     &FitqHipState::fn_embed_int8row},
+		{"embed_lookup_fitq_packedrow",   &FitqHipState::fn_embed_packedrow},
+		{"matmul_fitq_gemv",              &FitqHipState::fn_gemv},
+		{"matmul_fitq_wmma",              &FitqHipState::fn_wmma},
+		{"fitq_rotate_in_moe",            &FitqHipState::fn_rotate_in_moe},
+		{"moe_gate_up_swiglu_fitq",       &FitqHipState::fn_moe_gu},
+		{"moe_down_weighted_reduce_fitq", &FitqHipState::fn_moe_down},
 	};
 
-	Kernels loaded{};
+	/* All 9 symbols or none: partial failure never leaves a half-populated table behind. */
+	FitqHipState loaded{};
 	for (const auto &sp : kSpecs) {
 		const int rc = get_fn(loader_ctx, sp.name, loaded.*(sp.slot));
 		if (rc != 0) {
@@ -122,48 +105,25 @@ int fitq_hip_load_functions(void *state,
 		}
 	}
 
+	/* Release any previous scratch before allocating a fresh fixed bounded scratch buffer. */
 	fitq_hip_reset(state, dev_ops);
-	auto &st              = *static_cast<FitqHipState *>(state);
-	st.fn_rotate_in       = loaded.fn_rotate_in;
-	st.fn_rotate_out      = loaded.fn_rotate_out;
-	st.fn_embed_int8row   = loaded.fn_embed_int8row;
-	st.fn_embed_packedrow = loaded.fn_embed_packedrow;
-	st.fn_gemv            = loaded.fn_gemv;
-	st.fn_wmma            = loaded.fn_wmma;
-	st.fn_rotate_in_moe   = loaded.fn_rotate_in_moe;
-	st.fn_moe_gu          = loaded.fn_moe_gu;
-	st.fn_moe_down        = loaded.fn_moe_down;
-	if (dev_ops) {
-		st.dev_ops     = *dev_ops;
-		st.has_dev_ops = true;
+	if (dev_ops && dev_ops->alloc_upload && dev_ops->free_dev) {
+		loaded.dev_ops     = *dev_ops;
+		loaded.has_dev_ops = true;
+		try {
+			std::vector<uint8_t> zeros(kFitqHipScratchBytes, 0u);
+			void                *scratch = nullptr;
+			if (dev_ops->alloc_upload(dev_ops->ctx, zeros.data(), zeros.size(), scratch) == 0 &&
+			    scratch) {
+				loaded.scratch_dev   = scratch;
+				loaded.scratch_bytes = kFitqHipScratchBytes;
+			}
+		} catch (const std::bad_alloc &) {
+			/* Keep scratch absent; unrotated kernels stay usable, rotated launches return -ENOMEM. */
+		}
 	}
+	*static_cast<FitqHipState *>(state) = loaded;
 	return 0;
-}
-
-void *fitq_ensure_scratch(const FitqHipState &st, size_t need_bytes)
-{
-	if (need_bytes == 0u || need_bytes > kFitqHipMaxScratch)
-		return nullptr;
-	std::lock_guard<std::mutex> lk(st.scratch_mu);
-	if (st.scratch_dev && st.scratch_bytes >= need_bytes)
-		return st.scratch_dev;
-	if (!st.has_dev_ops || !st.dev_ops.alloc_upload || !st.dev_ops.free_dev)
-		return nullptr;
-
-	size_t alloc_bytes = (need_bytes + 4095u) & ~size_t(4095u);
-	if (alloc_bytes > kFitqHipMaxScratch)
-		alloc_bytes = kFitqHipMaxScratch;
-
-	std::vector<uint8_t> zeros(alloc_bytes, 0u);
-	void                *buf = nullptr;
-	if (st.dev_ops.alloc_upload(st.dev_ops.ctx, zeros.data(), zeros.size(), buf) != 0 || !buf)
-		return nullptr;
-
-	if (st.scratch_dev)
-		st.dev_ops.free_dev(st.dev_ops.ctx, st.scratch_dev);
-	st.scratch_dev   = buf;
-	st.scratch_bytes = alloc_bytes;
-	return buf;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -275,10 +235,6 @@ int fitq_check_matrix(const HipWeight &w, FitqGeom &g)
 {
 	if (!w.valid() || w.K == 0u || w.R == 0u)
 		return -EINVAL;
-	for (uint32_t p = 0u; p < w.n_planes && p < kMaxWeightPlanes; p++) {
-		if (w.tile_row_phase[p] != 0u)
-			return -EINVAL;
-	}
 	const WeightBundle wb = fitq_bundle_of_matrix(w);
 	const int          rc = fitq_validate_bundle(wb, w.K, w.R, /*is_expert=*/false);
 	if (rc != 0)
@@ -418,15 +374,13 @@ int fitq_hip_launch_matmul(const void *state,
 	void    *scratch   = nullptr;
 	if (g.rot_in > 1u) {
 		const uint64_t row_bytes = static_cast<uint64_t>(g.K) * sizeof(float);
-		const uint64_t max_toks  = kFitqHipMaxScratch / row_bytes;
-		if (max_toks == 0u)
+		if (!st.scratch_dev || st.scratch_bytes < row_bytes)
 			return -ENOMEM;
+		const uint64_t max_toks = static_cast<uint64_t>(st.scratch_bytes) / row_bytes;
 		chunk_cap = static_cast<uint32_t>(std::min<uint64_t>(n_tokens, max_toks));
 		if (use_wmma && chunk_cap > kFitqWmmaTile)
 			chunk_cap = (chunk_cap / kFitqWmmaTile) * kFitqWmmaTile;
-		scratch = fitq_ensure_scratch(st, static_cast<size_t>(chunk_cap) * static_cast<size_t>(row_bytes));
-		if (!scratch)
-			return -ENOMEM;
+		scratch = st.scratch_dev;
 	}
 
 	void    *w_buf    = w.bufs[0];
@@ -550,7 +504,9 @@ int fitq_hip_launch_moe_gate_up(const void *state,
 	    !fitq_local_range_ok(u_ref, exp_start, exp_end))
 		return -EINVAL;
 
-	const bool need_rot_in = gg.is_mixed || ug.is_mixed || gg.rot_in > 1u || ug.rot_in > 1u;
+	const bool need_rot_in = (gg.is_mixed && gg.si_plane < kMaxWeightPlanes) ||
+				 (ug.is_mixed && ug.si_plane < kMaxWeightPlanes) ||
+				 gg.rot_in > 1u || ug.rot_in > 1u;
 
 	void    *gw          = gate.bufs[0];
 	void    *gs          = gate.bufs[1];
@@ -613,15 +569,12 @@ int fitq_hip_launch_moe_gate_up(const void *state,
 	if (__builtin_mul_overflow(halves * static_cast<uint64_t>(top_k),
 				   static_cast<uint64_t>(d_model) * sizeof(float),
 				   &per_tok_bytes) ||
-	    per_tok_bytes == 0u || per_tok_bytes > kFitqHipMaxScratch)
+	    per_tok_bytes == 0u || !st.scratch_dev || per_tok_bytes > st.scratch_bytes)
 		return -ENOMEM;
 
 	const uint32_t chunk_cap = static_cast<uint32_t>(
-		std::min<uint64_t>(n_tokens, kFitqHipMaxScratch / per_tok_bytes));
-	void *scratch = fitq_ensure_scratch(
-		st, static_cast<size_t>(chunk_cap) * static_cast<size_t>(per_tok_bytes));
-	if (!scratch)
-		return -ENOMEM;
+		std::min<uint64_t>(n_tokens, static_cast<uint64_t>(st.scratch_bytes) / per_tok_bytes));
+	void *scratch = st.scratch_dev;
 
 	const uint32_t g_rot_gx    = fitq_moe_rotate_grid_x(gg, d_model);
 	const uint32_t u_rot_gx    = fitq_moe_rotate_grid_x(ug, d_model);
@@ -708,7 +661,8 @@ int fitq_hip_launch_moe_down(const void *state,
 	if (!fitq_local_range_ok(down, exp_start, exp_end))
 		return -EINVAL;
 
-	const bool need_rot_in = (top_k > 0u) && (dg.is_mixed || dg.rot_in > 1u);
+	const bool need_rot_in =
+		(top_k > 0u) && ((dg.is_mixed && dg.si_plane < kMaxWeightPlanes) || dg.rot_in > 1u);
 
 	void    *dw        = down.bufs[0];
 	void    *ds        = down.bufs[1];
@@ -746,15 +700,12 @@ int fitq_hip_launch_moe_down(const void *state,
 	if (__builtin_mul_overflow(static_cast<uint64_t>(top_k),
 				   static_cast<uint64_t>(d_ff_exp) * sizeof(float),
 				   &per_tok_bytes) ||
-	    per_tok_bytes == 0u || per_tok_bytes > kFitqHipMaxScratch)
+	    per_tok_bytes == 0u || !st.scratch_dev || per_tok_bytes > st.scratch_bytes)
 		return -ENOMEM;
 
 	const uint32_t chunk_cap = static_cast<uint32_t>(
-		std::min<uint64_t>(n_tokens, kFitqHipMaxScratch / per_tok_bytes));
-	void *scratch = fitq_ensure_scratch(
-		st, static_cast<size_t>(chunk_cap) * static_cast<size_t>(per_tok_bytes));
-	if (!scratch)
-		return -ENOMEM;
+		std::min<uint64_t>(n_tokens, static_cast<uint64_t>(st.scratch_bytes) / per_tok_bytes));
+	void *scratch = st.scratch_dev;
 
 	const uint32_t d_rot_gx      = fitq_moe_rotate_grid_x(dg, d_ff_exp);
 	uint32_t       d_is_mixed    = dg.is_mixed ? 1u : 0u;
