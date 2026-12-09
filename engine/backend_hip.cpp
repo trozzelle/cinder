@@ -890,6 +890,11 @@ public:
 						     ple_table_bundle_, nullptr);
 			if (rc != 0)
 				goto fail;
+			rc = validate_materialized_weight_bundle(ple_table_bundle_,
+								 cfg_.ple_head_dim,
+								 manifest.ple_table->dims[1]);
+			if (rc != 0)
+				goto fail;
 			ple_table_rows_  = manifest.ple_table->dims[1];
 			ple_table_scale_ = manifest.ple_table_scale;
 		}

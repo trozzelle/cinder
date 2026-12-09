@@ -1692,7 +1692,7 @@ void test_fitq_ple_ngram_gather_and_manifest()
 				CHECK(got[i] == ref[i], "FITQ PLE gather value mismatch vs F32 reference");
 		}
 
-		/* Negative checks: unmaterialized, null plane, OOB row, bad pos */
+		/* Negative checks: unmaterialized, null plane, bad metadata, OOB ple_layer_idx, overflow, OOB row, bad pos */
 		std::vector<float> tmp(emb_dim, 0.0f);
 		{
 			WeightBundle bad = wb;
@@ -1708,6 +1708,50 @@ void test_fitq_ple_ngram_gather_and_manifest()
 								 bad, ple_rows, 1.0f, tmp.data()) == -EINVAL,
 			      "null plane pointer must fail");
 		}
+		{
+			WeightBundle bad = wb;
+			bad.format_meta[0] = fitq_pack_meta0(
+				fitq_meta0_unit_bits(wb.format_meta[0]),
+				fitq_meta0_words(wb.format_meta[0]) + 1u);
+			CHECK(gather_ple_ngram_embeddings_bundle(pcfg, tok_hist, 0u, 1u, 0u,
+								 bad, ple_rows, 1.0f, tmp.data()) == -EINVAL,
+			      "corrupt FITQ bundle metadata must fail");
+		}
+		{
+			WeightBundle bad = wb;
+			bad.planes[0].nbytes = 4u;
+			CHECK(gather_ple_ngram_embeddings_bundle(pcfg, tok_hist, 0u, 1u, 0u,
+								 bad, ple_rows, 1.0f, tmp.data()) == -EINVAL,
+			      "truncated plane 0 nbytes must fail");
+		}
+		CHECK(gather_ple_ngram_embeddings_bundle(pcfg, tok_hist, 0u, 1u, 2u,
+							 wb, ple_rows, 1.0f, tmp.data()) == -EINVAL,
+		      "OOB ple_layer_idx >= ple_layers.size() must fail");
+		{
+			ModelConfig empty_pl = pcfg;
+			empty_pl.ple_layers.clear();
+			CHECK(gather_ple_ngram_embeddings_bundle(empty_pl, tok_hist, 0u, 1u, 1u,
+								 wb, ple_rows, 1.0f, tmp.data()) == -EINVAL,
+			      "OOB ple_layer_idx >= 1 when ple_layers empty must fail");
+		}
+		{
+			ModelConfig ovf_cfg = pcfg;
+			ovf_cfg.ple_n_heads  = 0xFFFFFFFFu;
+			ovf_cfg.ple_head_dim = 0xFFFFFFFFu;
+			CHECK(gather_ple_ngram_embeddings_bundle(ovf_cfg, tok_hist, 0u, 4u, 0u,
+								 wb, ple_rows, 1.0f, tmp.data()) == -EINVAL,
+			      "overflowing output byte count must fail");
+		}
+		{
+			/* Large ngram/h_per_n where (n - 2) * h_per_n would wrap 32-bit must break cleanly. */
+			ModelConfig wrap_cfg = pcfg;
+			wrap_cfg.ple_ngram_size      = 65538u;
+			wrap_cfg.ple_heads_per_ngram = 65536u;
+			wrap_cfg.ple_n_heads         = ple_nh;
+			CHECK(gather_ple_ngram_embeddings_bundle(wrap_cfg, tok_hist, 0u, 1u, 0u,
+								 wb, ple_rows, 1.0f, tmp.data()) == 0,
+			      "large ngram*h_per_n must break cleanly without 32-bit wrap");
+		}
 		CHECK(gather_ple_ngram_embeddings_bundle(pcfg, tok_hist, 0u, 1u, 0u,
 							 wb, 8u, 1.0f, tmp.data()) == -EINVAL,
 		      "OOB table_rows must fail");
@@ -1716,10 +1760,31 @@ void test_fitq_ple_ngram_gather_and_manifest()
 		      "OOB pos must fail");
 	}
 
+	/* Canonical HF pass-through mapping for all 4 PLE tensor names (bare & prefixed). */
+	{
+		const char *const kPleAliases[4] = {
+			"per_layer_token_embd.weight",
+			"per_layer_token_embd.scale",
+			"per_layer_tok_embd.weight",
+			"per_layer_tok_embd.scale",
+		};
+		const char *const kPrefixes[3] = {"", "model.", "model.language_model."};
+		for (const char *alias : kPleAliases) {
+			for (const char *pfx : kPrefixes) {
+				const std::string raw = std::string(pfx) + alias;
+				const std::string stripped = hf_strip_prefix(raw);
+				std::string canon;
+				CHECK(hf_map_to_canonical(stripped, pcfg, canon) && canon == alias,
+				      "hf_map_to_canonical PLE pass-through alias mismatch");
+			}
+		}
+	}
+
 	/* End-to-end manifest + CpuRefBackend Qwen4Exp PLE parity with FITQ PackedRow per_layer_token_embd.weight */
 	class MemPleStore final : public ModelStore {
 	public:
 		ModelConfig cfg;
+		bool        return_unmaterialized_ple = false;
 		std::vector<std::unique_ptr<std::vector<uint8_t>>> blobs;
 		std::unordered_map<std::string, TensorView> views;
 
@@ -1796,6 +1861,8 @@ void test_fitq_ple_ngram_gather_and_manifest()
 			if (tv.format == WeightFormat::Fitq) {
 				psc.clear();
 				out = tv.bundle;
+				if (return_unmaterialized_ple && tv.name == "per_layer_token_embd.weight")
+					out.materialized = false;
 				return 0;
 			}
 			return ModelStore::materialize_bundle(tv, psc, out, err);
@@ -1881,6 +1948,15 @@ void test_fitq_ple_ngram_gather_and_manifest()
 	CHECK(mf.has_ple_table && mf.ple_table != nullptr &&
 	      std::fabs(mf.ple_table_scale - ple_scale) < 1e-6f,
 	      "manifest PLE table metadata mismatch");
+
+	/* Post-materialization refusal: store passes manifest validation but returns !materialized bundle. */
+	{
+		st.return_unmaterialized_ple = true;
+		auto cpu_bad = create_cpu_backend();
+		CHECK(cpu_bad->load_model(st, st.cfg, 0u, 1u, true, true) == -EINVAL,
+		      "CpuRefBackend must reject post-materialization unmaterialized PLE bundle");
+		st.return_unmaterialized_ple = false;
+	}
 
 	F32MirrorStore ref_st;
 	CHECK(ref_st.build_from(st, st.cfg) == 0, "F32MirrorStore build_from PLE store failed");

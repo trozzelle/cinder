@@ -6881,8 +6881,10 @@ void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path,
 				    const std::vector<uint8_t> &words,
 				    const std::vector<uint8_t> &scales,
 				    const std::vector<uint8_t> &scalar_scale,
-				    bool corrupt_ple)
-			: base_(base), words_(words), scales_(scales), scalar_scale_(scalar_scale)
+				    bool corrupt_ple,
+				    bool corrupt_post_mat = false)
+			: base_(base), words_(words), scales_(scales), scalar_scale_(scalar_scale),
+			  corrupt_post_mat_(corrupt_post_mat)
 		{
 			const FitqCodeSpec *sp = fitq_code_spec(FitqCode::T4);
 			ple_tv_.name    = "per_layer_token_embd.weight";
@@ -6992,7 +6994,7 @@ void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path,
 				plane_scratch.push_back(words_);
 				plane_scratch.push_back(scales_);
 				out = ple_tv_.bundle;
-				out.materialized = true;
+				out.materialized = !corrupt_post_mat_;
 				out.planes[0].data = plane_scratch[0].data();
 				out.planes[1].data = plane_scratch[1].data();
 				return 0;
@@ -7010,11 +7012,12 @@ void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path,
 		std::vector<uint8_t> words_;
 		std::vector<uint8_t> scales_;
 		std::vector<uint8_t> scalar_scale_;
+		bool corrupt_post_mat_ = false;
 		TensorView ple_tv_{};
 		TensorView scale_tv_{};
 	};
 
-	/* Negative: malformed FITQ PLE bundle is rejected before any GPU state leaks */
+	/* Negative: malformed pre- and post-materialization FITQ PLE bundles are rejected with zero leaks */
 	reset_state();
 	{
 		FitqPleOverlayStore bad_store(base_gguf, K, R, S, unit_bits,
@@ -7022,6 +7025,18 @@ void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path,
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
 		CHECK(hip != nullptr);
 		CHECK(hip->load_model(bad_store, cfg, 0u, 1u, true, true) == -EINVAL);
+	}
+	CHECK(get_state()->active_allocs == 0);
+	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
+
+	reset_state();
+	{
+		FitqPleOverlayStore bad_post(base_gguf, K, R, S, unit_bits,
+					     ple_words, ple_scales, ple_scale_bytes,
+					     /*corrupt_ple=*/false, /*corrupt_post_mat=*/true);
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(bad_post, cfg, 0u, 1u, true, true) == -EINVAL);
 	}
 	CHECK(get_state()->active_allocs == 0);
 	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);

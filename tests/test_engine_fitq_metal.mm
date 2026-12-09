@@ -2042,6 +2042,7 @@ void test_e2e_ple_fitq_metal()
 	class MemPleFitqStore final : public ModelStore {
 	public:
 		ModelConfig cfg;
+		bool        return_unmaterialized_ple = false;
 		std::vector<std::unique_ptr<std::vector<uint8_t>>> blobs;
 		std::unordered_map<std::string, TensorView> views;
 
@@ -2118,6 +2119,8 @@ void test_e2e_ple_fitq_metal()
 			if (tv.format == WeightFormat::Fitq) {
 				psc.clear();
 				out = tv.bundle;
+				if (return_unmaterialized_ple && tv.name == "per_layer_token_embd.weight")
+					out.materialized = false;
 				return 0;
 			}
 			return ModelStore::materialize_bundle(tv, psc, out, err);
@@ -2197,6 +2200,12 @@ void test_e2e_ple_fitq_metal()
 	auto mtl = create_metal_backend(nullptr);
 	CHECK(cpu != nullptr && mtl != nullptr, "PLE backends created");
 	mtl->set_matmul_path(MatmulPath::Scalar);
+
+	/* Post-materialization refusal: MetalBackend must fail load_model when materialize_bundle returns !materialized. */
+	st.return_unmaterialized_ple = true;
+	CHECK(mtl->load_model(st, st.cfg, 0u, 1u, true, true) == -EINVAL,
+	      "MetalBackend must reject unmaterialized PLE bundle");
+	st.return_unmaterialized_ple = false;
 
 	const int32_t prefill[4] = {1, 5, 11, 17};
 	const int32_t dec = 9;

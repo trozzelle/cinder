@@ -1117,8 +1117,9 @@ int resolve_model_weights(const ModelStore &store,
 				return -ENOENT;
 			if (ple_t->ndims < 2u || ple_t->dims[0] != cfg.ple_head_dim || ple_t->dims[1] == 0u)
 				return -EINVAL;
-			if (validate_weight_matrix(ple_t, cfg.ple_head_dim, ple_t->dims[1]) != 0)
-				return -EINVAL;
+			const int ple_rc = validate_weight_matrix(ple_t, cfg.ple_head_dim, ple_t->dims[1]);
+			if (ple_rc != 0)
+				return ple_rc;
 			out.has_ple_table   = true;
 			out.ple_table       = ple_t;
 			out.ple_table_scale = 1.0f;

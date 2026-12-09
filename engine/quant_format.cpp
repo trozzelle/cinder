@@ -1836,6 +1836,31 @@ float dot_weight_row(const WeightBundle &b,
 	return ops->dot_row(b, row_idx, x, ne0);
 }
 
+int validate_materialized_weight_bundle(const WeightBundle &wb,
+					uint64_t expected_in,
+					uint64_t expected_out)
+{
+	if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes ||
+	    expected_in == 0u || expected_out == 0u)
+		return -EINVAL;
+	for (uint32_t p = 0u; p < wb.n_planes; p++) {
+		if (!wb.planes[p].data)
+			return -EINVAL;
+	}
+	TensorView tv{};
+	tv.format  = wb.format;
+	tv.type    = wb.ggml_type;
+	tv.ndims   = 2u;
+	tv.dims[0] = expected_in;
+	tv.dims[1] = expected_out;
+	tv.dims[2] = 1u;
+	tv.dims[3] = 1u;
+	tv.data    = wb.planes[0].data;
+	tv.nbytes  = wb.planes[0].nbytes;
+	tv.bundle  = wb;
+	return validate_weight_matrix(&tv, expected_in, expected_out);
+}
+
 int gather_ple_ngram_embeddings_bundle(const ModelConfig &cfg,
 				       const std::vector<int32_t> &tok_hist,
 				       uint32_t pos,
@@ -1848,16 +1873,6 @@ int gather_ple_ngram_embeddings_bundle(const ModelConfig &cfg,
 {
 	if (table_rows == 0u || !dst_out)
 		return -EINVAL;
-	if (!table_bundle.materialized || table_bundle.n_planes == 0u ||
-	    table_bundle.n_planes > kMaxWeightPlanes)
-		return -EINVAL;
-	for (uint32_t p = 0u; p < table_bundle.n_planes; p++) {
-		if (!table_bundle.planes[p].data)
-			return -EINVAL;
-	}
-	const QuantCpuOps *ops = find_quant_cpu_ops(table_bundle.format);
-	if (!ops || !ops->dequant_row)
-		return -ENOTSUP;
 	if (pos > tok_hist.size() || n_tokens > tok_hist.size() - pos)
 		return -EINVAL;
 
@@ -1868,13 +1883,32 @@ int gather_ple_ngram_embeddings_bundle(const ModelConfig &cfg,
 	if (ngram < 2u || h_per_n == 0u || n_heads == 0u || hdim == 0u)
 		return -EINVAL;
 
-	const size_t n_pl    = cfg.ple_layers.empty() ? 1u : cfg.ple_layers.size();
+	const size_t n_pl = cfg.ple_layers.empty() ? 1u : cfg.ple_layers.size();
+	if (ple_layer_idx >= n_pl)
+		return -EINVAL;
+
+	uint64_t emb_dim_u64 = 0u, total_floats_u64 = 0u, total_bytes_u64 = 0u;
+	if (!checked_mul_u64(static_cast<uint64_t>(n_heads), static_cast<uint64_t>(hdim), emb_dim_u64) ||
+	    !checked_mul_u64(static_cast<uint64_t>(n_tokens), emb_dim_u64, total_floats_u64) ||
+	    !checked_mul_u64(total_floats_u64, static_cast<uint64_t>(sizeof(float)), total_bytes_u64) ||
+	    total_bytes_u64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+		return -EINVAL;
+
+	const int vrc = validate_materialized_weight_bundle(table_bundle, hdim, table_rows);
+	if (vrc != 0)
+		return vrc;
+
+	const QuantCpuOps *ops = find_quant_cpu_ops(table_bundle.format);
+	if (!ops || !ops->dequant_row)
+		return -ENOTSUP;
+
 	const bool has_eos   = (cfg.ple_eos_token_id >= 0);
 	const int32_t eos    = has_eos ? cfg.ple_eos_token_id : 0;
 	const int32_t img_id = cfg.ple_image_token_id;
-	const size_t emb_dim = static_cast<size_t>(n_heads) * hdim;
+	const size_t emb_dim = static_cast<size_t>(emb_dim_u64);
 
-	std::memset(dst_out, 0, static_cast<size_t>(n_tokens) * emb_dim * sizeof(float));
+	if (total_bytes_u64 > 0u)
+		std::memset(dst_out, 0, static_cast<size_t>(total_bytes_u64));
 	std::vector<int32_t> ctx(ngram);
 
 	for (uint32_t t = 0u; t < n_tokens; t++) {
@@ -1898,10 +1932,15 @@ int gather_ple_ngram_embeddings_bundle(const ModelConfig &cfg,
 
 		float *tok_dst = dst_out + static_cast<size_t>(t) * emb_dim;
 		for (uint32_t n = 2u; n <= ngram; n++) {
+			const uint64_t head_base =
+				static_cast<uint64_t>(n - 2u) * static_cast<uint64_t>(h_per_n);
+			if (head_base >= static_cast<uint64_t>(n_heads))
+				break;
 			for (uint32_t k = 0u; k < h_per_n; k++) {
-				const uint32_t h_i = (n - 2u) * h_per_n + k;
-				if (h_i >= n_heads)
+				const uint64_t h_i64 = head_base + static_cast<uint64_t>(k);
+				if (h_i64 >= static_cast<uint64_t>(n_heads))
 					break;
+				const uint32_t h_i = static_cast<uint32_t>(h_i64);
 
 				size_t m_base = 0u;
 				if (cfg.ple_layer_multipliers.size() == n_pl * n_heads * ngram)

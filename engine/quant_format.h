@@ -130,6 +130,11 @@ float dot_weight_row(const WeightBundle &b,
 		     const float *x,
 		     uint64_t ne0);
 
+/* Format-dispatched validation of a materialized 2D WeightBundle (planes non-null & in-bounds). */
+int validate_materialized_weight_bundle(const WeightBundle &wb,
+					uint64_t expected_in,
+					uint64_t expected_out);
+
 /*
  * Format-agnostic PLE n-gram embedding gather: hashes token history per PLE
  * layer and head, then dequantizes each selected row via QuantCpuOps::dequant_row

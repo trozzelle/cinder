@@ -290,6 +290,10 @@ public:
 				rc = -EIO;
 				goto fail;
 			}
+			rc = validate_materialized_weight_bundle(weight_bundle_from_tensor_view(*pt),
+								 cfg_.ple_head_dim, pt->dims[1]);
+			if (rc != 0)
+				goto fail;
 			ple_embd_     = *pt;
 			ple_scale_    = manifest.ple_table_scale;
 			has_ple_embd_ = true;
