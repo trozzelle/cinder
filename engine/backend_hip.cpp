@@ -1470,7 +1470,7 @@ public:
 			scope_prepare_step(n_items, /*batched=*/true);
 
 		/* A single item is a single-token decode: it replays as a graph like run_layer_range_slot does. */
-		if (!want_scope && n_items == 1u && graph_decode_eligible(layer_start, layer_end, 1u)) {
+		if (!want_scope && n_items == 1u && graph_decode_eligible(layer_start, layer_end, 1u, /*batched=*/true)) {
 			if (need_paged) {
 				int src = sync_block_tables();
 				if (src != 0)
@@ -3098,10 +3098,13 @@ private:
 	 * slot-keyed conv state (static per slot when rec_history_enabled_ is false and lookup is enabled).
 	 * MLA decode always runs eagerly: its kernels have no indirect variants.
 	 */
-	bool graph_decode_eligible(uint32_t layer_start, uint32_t layer_end, uint32_t n_tokens) const
+	bool graph_decode_eligible(uint32_t layer_start, uint32_t layer_end, uint32_t n_tokens,
+				   bool batched = false) const
 	{
+		const bool lookup_disabled = scope_disable_lookup_slot() ||
+					     (batched && scope_disable_lookup_item(0u));
 		if (!graph_enabled() || n_tokens != 1u || !state_coord_.has_paged_kv() || rec_history_enabled_ ||
-		    cfg_.uses_mla() || scope_disable_lookup_slot())
+		    cfg_.uses_mla() || lookup_disabled)
 			return false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const HipLayerWeights &lw = layers_[l - layer_start_];

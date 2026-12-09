@@ -30,6 +30,7 @@
 #include "quant_fitq.h"
 #include "quant_format.h"
 #include "quant_fp4.h"
+#include "scope_types.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -9940,6 +9941,44 @@ void test_hip_graph_disabled_and_ineligible(const std::string &mock_lib_path,
 				CHECK_EQ(count_kernel(nodes, "gqa_attention_sparse_ind") +
 					 count_kernel(nodes, "gqa_attention_sparse_splitk_ind"), 1);
 			}
+		}
+		/* Scope disable_lookup disables HIP Graph capture for both slot and 1-item batched decode. */
+		{
+			cinder::scope::ScopePlan no_lookup{};
+			no_lookup.disable_lookup = true;
+			const int prev_captures = s->captures;
+			const int prev_launches = s->graph_launches;
+
+			hip->set_scope_context(&no_lookup, nullptr);
+			s->launch_log_count = 0;
+			CHECK(hip->set_ple_tokens_slot(0u, &tok, 4u, 1u) == 0);
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 4u, 1u) == 0);
+			CHECK_EQ(s->captures, prev_captures);
+			CHECK_EQ(s->graph_launches, prev_launches);
+			CHECK_EQ(count_kernel(host_launches(s), "qsa_write_raw_k"), 1);
+
+			hip->set_scope_context(nullptr, nullptr);
+			const cinder::scope::ScopePlan *bplans[1] = {&no_lookup};
+			cinder::scope::ScopeStepCapture *bcaps[1] = {nullptr};
+			hip->set_scope_context_batched(bplans, bcaps, 1u);
+			const BatchItem item{0u, 5u};
+			s->launch_log_count = 0;
+			CHECK(hip->set_ple_tokens_batched(&item, &tok, 1u) == 0);
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			CHECK(hip->run_layer_range_batched(0u, 1u, &item, 1u) == 0);
+			CHECK_EQ(s->captures, prev_captures);
+			CHECK_EQ(s->graph_launches, prev_launches);
+			CHECK_EQ(count_kernel(host_launches(s), "qsa_write_raw_k"), 1);
+
+			hip->set_scope_context_batched(nullptr, nullptr, 0u);
+			const BatchItem item_ok{0u, 6u};
+			s->launch_log_count = 0;
+			CHECK(hip->set_ple_tokens_batched(&item_ok, &tok, 1u) == 0);
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			CHECK(hip->run_layer_range_batched(0u, 1u, &item_ok, 1u) == 0);
+			CHECK_EQ(s->captures, prev_captures);
+			CHECK_EQ(s->graph_launches, prev_launches + 1);
 		}
 		CHECK(hip->sync() == 0);
 	}

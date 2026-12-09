@@ -2052,7 +2052,7 @@ extern "C" __global__ __launch_bounds__(128) void moe_down_gemv_fitq(
 
 /* -------------------------------------------------------------------------- */
 /* 8b. L2-resident MoE down rot_out + atomic-free weighted reduction          */
-/*     Grid: (ceil(R / 128), n_tokens, 1), Block: (128, 1, 1)                 */
+/*     Grid: (ceil(R / 128), n_tokens, 1), Block: (32, 1, 1)                  */
 /* -------------------------------------------------------------------------- */
 
 extern "C" __global__ __launch_bounds__(32) void moe_down_weighted_reduce_fitq(

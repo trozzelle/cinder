@@ -202,8 +202,8 @@ inline uint fitq_decode_ring_step(device const uint *w, uint code, uint nvals, u
  * invariant across all 4 iterations: bit-extraction offsets and SWAR multipliers are hoisted once
  * per thread, dequant uses a single FMA per element, and sh_B writes use 64-bit half4 stores.
  */
-template <typename T, uint LD, uint CODE>
-inline void fitq_load_b_tile_packed(threadgroup T      *sh_B,
+template <uint LD, uint CODE>
+inline void fitq_load_b_tile_packed(threadgroup half   *sh_B,
 				    device const uchar *W,
 				    device const half  *s_row,
 				    uint                row_first,
@@ -214,6 +214,7 @@ inline void fitq_load_b_tile_packed(threadgroup T      *sh_B,
 				    float               unit_f32,
 				    uint                tid)
 {
+	static_assert((LD & 3u) == 0u, "fitq_load_b_tile_packed requires 4-half (8-byte) aligned LD");
 	const uint rr0 = tid >> 3; /* 0..15 */
 	const uint cg  = tid & 7u; /* 0..7  */
 	const uint c0  = cg << 2;
@@ -433,6 +434,39 @@ inline void fitq_load_b_tile_packed(threadgroup T      *sh_B,
 	}
 }
 
+template <uint LD>
+inline bool fitq_load_b_tile_try_packed(threadgroup half   *sh_B,
+					device const uchar *W,
+					device const half  *s_row,
+					uint                row_first,
+					uint                n_valid,
+					uint                k0,
+					uint                K,
+					uint                w_row_bytes,
+					uint                code,
+					float               unit_f32,
+					uint                tid)
+{
+	switch (code) {
+	case FITQ_CODE_T2:   fitq_load_b_tile_packed<LD, FITQ_CODE_T2>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid);   return true;
+	case FITQ_CODE_T2P5: fitq_load_b_tile_packed<LD, FITQ_CODE_T2P5>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid); return true;
+	case FITQ_CODE_T3:   fitq_load_b_tile_packed<LD, FITQ_CODE_T3>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid);   return true;
+	case FITQ_CODE_T3P5: fitq_load_b_tile_packed<LD, FITQ_CODE_T3P5>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid); return true;
+	case FITQ_CODE_T4:   fitq_load_b_tile_packed<LD, FITQ_CODE_T4>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid);   return true;
+	case FITQ_CODE_T5:   fitq_load_b_tile_packed<LD, FITQ_CODE_T5>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid);   return true;
+	default:             fitq_load_b_tile_packed<LD, FITQ_CODE_T6>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid);   return true;
+	}
+}
+
+template <uint LD, typename T>
+inline bool fitq_load_b_tile_try_packed(threadgroup T      *,
+					device const uchar *,
+					device const half  *,
+					uint, uint, uint, uint, uint, uint, float, uint)
+{
+	return false;
+}
+
 template <typename T, uint LD>
 inline void fitq_load_b_tile(threadgroup T        *sh_B,
 			     device const uchar   *W,
@@ -448,17 +482,9 @@ inline void fitq_load_b_tile(threadgroup T        *sh_B,
 			     uint                  w_words,
 			     uint                  tid)
 {
-	if (kind == FITQ_KIND_PACKED && (row_first & 15u) == 0u) {
-		switch (code) {
-		case FITQ_CODE_T2:   fitq_load_b_tile_packed<T, LD, FITQ_CODE_T2>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid);   return;
-		case FITQ_CODE_T2P5: fitq_load_b_tile_packed<T, LD, FITQ_CODE_T2P5>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid); return;
-		case FITQ_CODE_T3:   fitq_load_b_tile_packed<T, LD, FITQ_CODE_T3>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid);   return;
-		case FITQ_CODE_T3P5: fitq_load_b_tile_packed<T, LD, FITQ_CODE_T3P5>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid); return;
-		case FITQ_CODE_T4:   fitq_load_b_tile_packed<T, LD, FITQ_CODE_T4>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid);   return;
-		case FITQ_CODE_T5:   fitq_load_b_tile_packed<T, LD, FITQ_CODE_T5>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid);   return;
-		default:             fitq_load_b_tile_packed<T, LD, FITQ_CODE_T6>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, unit_f32, tid);   return;
-		}
-	}
+	if (kind == FITQ_KIND_PACKED && (row_first & 15u) == 0u &&
+	    fitq_load_b_tile_try_packed<LD>(sh_B, W, s_row, row_first, n_valid, k0, K, w_row_bytes, code, unit_f32, tid))
+		return;
 
 	/* 128 threads cooperatively decode 64 rows x 8 groups of 4 cols = 512 4-element groups (4 groups/thread). */
 	const float centre = (kind == FITQ_KIND_PACKED || kind == FITQ_KIND_PACKEDROW)
@@ -1658,7 +1684,7 @@ inline void fitq_simd_rot_out_128(thread float (&v)[4],
 
 /* -------------------------------------------------------------------------- */
 /* 7a. High-occupancy MoE gate+up raw GEMV -> raw_out[local_tk, 2 * R]        */
-/*     Grid: ((2 * R) / 16, n_tokens * top_k, 1), Threads: (128, 1, 1)        */
+/*     Grid: ((2 * R) / 16, n_tokens * top_k, 1), Threads: (32 or 128, 1, 1)  */
 /* -------------------------------------------------------------------------- */
 
 kernel void moe_gate_up_gemv_fitq(device const float          *X_rot      [[buffer(0)]],
@@ -1719,7 +1745,7 @@ kernel void moe_gate_up_gemv_fitq(device const float          *X_rot      [[buff
 
 /* -------------------------------------------------------------------------- */
 /* 7b. L2-resident MoE gate+up rot_out + SwiGLU epilogue                      */
-/*     Grid: (ceil(R / 128), n_tokens * top_k, 1), Threads: (128, 1, 1)       */
+/*     Grid: (ceil(R / 128), n_tokens * top_k, 1), Threads: (32, 1, 1)        */
 /* -------------------------------------------------------------------------- */
 
 kernel void moe_gate_up_swiglu_fitq(device const float          *raw_in     [[buffer(0)]],
@@ -1831,7 +1857,7 @@ kernel void moe_gate_up_swiglu_fitq(device const float          *raw_in     [[bu
 
 /* -------------------------------------------------------------------------- */
 /* 8a. High-occupancy parallel MoE down GEMV -> raw_out[local_tk, d_model]    */
-/*     Grid: (R / 16, n_tokens * top_k, 1), Threads: (128, 1, 1)              */
+/*     Grid: (R / 16, n_tokens * top_k, 1), Threads: (32 or 128, 1, 1)        */
 /* -------------------------------------------------------------------------- */
 
 kernel void moe_down_gemv_fitq(device const float          *act_rot    [[buffer(0)]],
@@ -1875,7 +1901,7 @@ kernel void moe_down_gemv_fitq(device const float          *act_rot    [[buffer(
 
 /* -------------------------------------------------------------------------- */
 /* 8b. L2-resident MoE down rot_out + atomic-free weighted reduction          */
-/*     Grid: (ceil(R / 128), n_tokens, 1), Threads: (128, 1, 1)               */
+/*     Grid: (ceil(R / 128), n_tokens, 1), Threads: (32, 1, 1)                */
 /* -------------------------------------------------------------------------- */
 
 kernel void moe_down_weighted_reduce_fitq(device const float          *raw_in         [[buffer(0)]],
