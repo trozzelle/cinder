@@ -16,6 +16,9 @@
 #include <fstream>
 #include <limits>
 #include <sstream>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace cinder {
 namespace {
@@ -124,12 +127,34 @@ bool canonical_layer(const std::string &canon, uint32_t &layer)
 
 bool hf_read_file_string(const std::string &path, std::string &out)
 {
-	std::ifstream f(path, std::ios::binary);
-	if (!f.is_open())
+	constexpr uint64_t kMaxHfConfigFileBytes = 256ULL * 1024ULL * 1024ULL;
+	const int fd = ::open(path.c_str(), O_RDONLY);
+	if (fd < 0)
 		return false;
-	std::ostringstream ss;
-	ss << f.rdbuf();
-	out = ss.str();
+	struct stat st{};
+	if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+	    static_cast<uint64_t>(st.st_size) > kMaxHfConfigFileBytes) {
+		::close(fd);
+		return false;
+	}
+	const size_t total = static_cast<size_t>(st.st_size);
+	out.assign(total, '\0');
+	size_t off = 0u;
+	while (off < total) {
+		const ssize_t n = ::read(fd, out.data() + off, total - off);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			::close(fd);
+			out.clear();
+			return false;
+		}
+		if (n == 0)
+			break;
+		off += static_cast<size_t>(n);
+	}
+	::close(fd);
+	out.resize(off);
 	return true;
 }
 
@@ -536,6 +561,11 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 
 	get_u32_any(tc, rt, "vocab_size", out_cfg.vocab_size);
 	get_u32_any(tc, rt, "num_hidden_layers", out_cfg.n_layers);
+	constexpr uint32_t kMaxModelLayers = 4096u;
+	if (out_cfg.n_layers > kMaxModelLayers) {
+		set_err(err, "num_hidden_layers exceeds maximum supported layer count (4096)");
+		return -EINVAL;
+	}
 	get_u32_any(tc, rt, "hidden_size", out_cfg.d_model);
 	get_u32_any(tc, rt, "intermediate_size", out_cfg.d_ff);
 	get_u32_any(tc, rt, "num_attention_heads", out_cfg.n_heads);
@@ -589,8 +619,19 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		get_u32_any(tc, rt, "linear_num_value_heads", out_cfg.ssm_val_heads);
 		get_u32_any(tc, rt, "linear_key_head_dim", out_cfg.ssm_key_dim);
 		get_u32_any(tc, rt, "linear_value_head_dim", out_cfg.ssm_val_dim);
-		out_cfg.ssm_inner_dim = out_cfg.ssm_val_heads * out_cfg.ssm_val_dim;
-		out_cfg.ssm_qkv_dim   = 2u * out_cfg.ssm_key_heads * out_cfg.ssm_key_dim + out_cfg.ssm_inner_dim;
+		const uint64_t inner64 = static_cast<uint64_t>(out_cfg.ssm_val_heads) *
+					 static_cast<uint64_t>(out_cfg.ssm_val_dim);
+		const uint64_t key_half = static_cast<uint64_t>(out_cfg.ssm_key_heads) *
+					  static_cast<uint64_t>(out_cfg.ssm_key_dim);
+		if (inner64 > std::numeric_limits<uint32_t>::max() ||
+		    key_half > std::numeric_limits<uint32_t>::max() / 2u ||
+		    2ULL * key_half > std::numeric_limits<uint32_t>::max() - inner64) {
+			set_err(err, "linear attention ssm dimensions overflow uint32_t");
+			return -EINVAL;
+		}
+		const uint64_t qkv64 = 2ULL * key_half + inner64;
+		out_cfg.ssm_inner_dim = static_cast<uint32_t>(inner64);
+		out_cfg.ssm_qkv_dim   = static_cast<uint32_t>(qkv64);
 		out_cfg.ssm_gate_sigmoid = (out_cfg.arch == ArchKind::Qwen4Exp);
 		out_cfg.ssm_v_head_interleaved = true;
 

@@ -109,6 +109,7 @@ private:
 	size_t                                            file_size_ = 0u;
 	std::string                                       dir_path_;
 	ModelConfig                                       cfg_;
+	bool                                              has_source_files_ = false;
 	std::unordered_map<std::string, SourceFileEntry>  source_files_;
 	std::vector<TensorRecipe>                         recipes_;
 	std::unordered_map<std::string, size_t>           recipe_index_;

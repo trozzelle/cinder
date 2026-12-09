@@ -19,10 +19,12 @@
  */
 #include "backend.h"
 #include "ggml_dequant.h"
+#include "hf_config.h"
 #include "json.h"
 #include "model_store.h"
 #include "quant_fitq.h"
 #include "quant_format.h"
+#include "tokenizer.h"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
@@ -505,15 +507,12 @@ struct FitqBuilder {
 		root["version"] = JsonValue(static_cast<int64_t>(1));
 
 		std::string hdr = canonical_json(root);
-		const std::string needle = "\"signature\":\"";
-		const size_t pos = hdr.find(needle);
-		if (pos != std::string::npos) {
-			std::string masked = hdr;
-			masked.replace(pos + needle.size(), 64u, 64u, '0');
+		const std::string zero_sig = "\"signature\":\"" + std::string(64u, '0') + "\"";
+		const size_t zpos = hdr.rfind(zero_sig);
+		if (zpos != std::string::npos) {
 			const std::string sig = sha256_hex(
-				reinterpret_cast<const uint8_t *>(masked.data()), masked.size());
-			if (hdr.substr(pos + needle.size(), 64u) == std::string(64u, '0'))
-				hdr.replace(pos + needle.size(), 64u, sig);
+				reinterpret_cast<const uint8_t *>(hdr.data()), hdr.size());
+			hdr.replace(zpos + 13u, 64u, sig);
 		}
 
 		const size_t total_hdr = ((16u + hdr.size() + 63u) & ~size_t{63u}) - 16u;
@@ -558,28 +557,9 @@ public:
 			}
 
 			std::vector<float> f32;
-			if (tv.ndims == 3u && tv.format == WeightFormat::Fitq) {
-				const uint64_t K = tv.dims[0], R = tv.dims[1], E = tv.dims[2];
-				f32.resize(static_cast<size_t>(K * R * E));
-				for (uint32_t e = 0u; e < E; e++) {
-					TensorView slice{};
-					if (slice_weight_expert_2d(mat, e, 0u, R, slice) != 0) {
-						fail_rc = -EINVAL;
-						return;
-					}
-					std::vector<float> ef;
-					if (load_weight_f32(&slice, ef) != 0) {
-						fail_rc = -EINVAL;
-						return;
-					}
-					std::memcpy(f32.data() + static_cast<size_t>(e) * K * R,
-						    ef.data(), ef.size() * sizeof(float));
-				}
-			} else {
-				if (load_weight_f32(&mat, f32) != 0) {
-					fail_rc = -EINVAL;
-					return;
-				}
+			if (load_weight_f32(&mat, f32) != 0) {
+				fail_rc = -EINVAL;
+				return;
 			}
 
 			auto buf = std::make_unique<std::vector<uint8_t>>(f32.size() * sizeof(float));
@@ -869,12 +849,10 @@ void test_fitq_rotation_and_cpu_ops()
 			wb.planes[idx].data = reinterpret_cast<const uint8_t *>(out_signs.data());
 			wb.planes[idx].nbytes = out_signs.size() * 4u;
 			wb.planes[idx].dtype = PlaneDtype::U32;
-			if ((tc.R % 32u) == 0u) {
-				wb.planes[idx].layout = PlaneLayout::Tiled2D;
-				wb.planes[idx].tile_r = 32u; wb.planes[idx].tile_k = 1u; wb.planes[idx].row_bytes = 4u;
-			} else {
-				wb.planes[idx].layout = PlaneLayout::OpaqueBlob;
-			}
+			wb.planes[idx].layout = PlaneLayout::Tiled2D;
+			wb.planes[idx].tile_r = 32u;
+			wb.planes[idx].tile_k = 1u;
+			wb.planes[idx].row_bytes = 4u;
 		}
 
 		CHECK(validate_weight_matrix(&tv, tc.K, tc.R) == 0, "validate_weight_matrix failed");
@@ -939,7 +917,7 @@ void test_fitq_rotation_and_cpu_ops()
 			      "dot_weight_row mismatch");
 		}
 
-		const uint32_t step = std::max<uint32_t>(16u, std::max<uint32_t>(ro, has_so ? 32u : 1u));
+		const uint32_t step = std::max<uint32_t>(16u, ro);
 		if (tc.R >= 2u * step && (tc.R % step) == 0u) {
 			TensorView half{};
 			CHECK(slice_weight_rows(tv, step, step, half) == 0, "slice_weight_rows failed");
@@ -951,7 +929,130 @@ void test_fitq_rotation_and_cpu_ops()
 				CHECK(row_out[c] == orig_row[c], "sliced row differs");
 		}
 	}
-	std::printf("[PASS] fitq_rotation_and_cpu_ops (rot_in 1..4096, rot_out 1..128, §7.4 fp64 conformance + slicing)\n");
+
+	/* Regression: 16-row split with rot_out=16 (tile_row_phase == 16) + unaligned sign_in + 3D load_weight_f32 */
+	{
+		const uint32_t K = 64u, R = 48u;
+		const FitqCodeSpec *t4 = fitq_code_spec(FitqCode::T4);
+		CHECK(t4 != nullptr, "t4 spec missing");
+		std::vector<uint8_t> p0((R / 16u) * (K / 16u) * t4->W * 4u);
+		for (size_t i = 0u; i < p0.size(); i += 4u) {
+			uint32_t w = rng();
+			std::memcpy(p0.data() + i, &w, 4u);
+		}
+		std::vector<uint16_t> srow(R);
+		for (uint32_t r = 0u; r < R; r++)
+			srow[r] = f32_to_f16_bits(0.25f + 0.01f * static_cast<float>(r));
+		/* Put sign_in at a +1 byte unaligned address to verify UBSan-clean byte-safe reads */
+		std::vector<uint8_t> sign_in_unaligned(1u + (K / 32u) * 4u, 0u);
+		for (size_t i = 1u; i < sign_in_unaligned.size(); i++)
+			sign_in_unaligned[i] = static_cast<uint8_t>(rng() & 0xFFu);
+		std::vector<uint32_t> out_signs(2u, 0u);
+		out_signs[0] = rng();
+		out_signs[1] = rng() & 0xFFFFu; /* 16 rows in second word */
+
+		TensorView tv{};
+		tv.name = "split16.weight"; tv.format = WeightFormat::Fitq; tv.type = GgmlType::Unknown;
+		tv.ndims = 2u; tv.dims[0] = K; tv.dims[1] = R;
+		tv.data = p0.data(); tv.nbytes = p0.size();
+		WeightBundle &wb = tv.bundle;
+		wb.format = WeightFormat::Fitq; wb.ggml_type = GgmlType::Unknown;
+		wb.format_flags = fitq_pack_flags(FitqKind::Packed, FitqCode::T4, 6u, 4u, true, true, false);
+		wb.format_meta[0] = fitq_pack_meta0(0x3DF62ACFu, t4->W);
+		wb.n_planes = 4u; wb.bits = 4u; wb.materialized = true;
+		wb.planes[0] = {p0.data(), p0.size(), (K / 16u) * t4->W * 4u, 0u, PlaneDtype::U32, PlaneLayout::Tiled2D, 16u, 16u, 0u};
+		wb.planes[1] = {reinterpret_cast<const uint8_t *>(srow.data()), srow.size() * 2u, 2u, 0u, PlaneDtype::F16, PlaneLayout::OutputVec, 0u, 0u, 0u};
+		wb.planes[2] = {sign_in_unaligned.data() + 1u, (K / 32u) * 4u, 0u, 0u, PlaneDtype::U32, PlaneLayout::InputVec, 0u, 0u, 0u};
+		wb.planes[3] = {reinterpret_cast<const uint8_t *>(out_signs.data()), out_signs.size() * 4u, 4u, 0u, PlaneDtype::U32, PlaneLayout::Tiled2D, 32u, 1u, 0u};
+		CHECK(validate_weight_matrix(&tv, K, R) == 0, "R=48 rot_out=16 matrix failed validation");
+
+		TensorView mid{};
+		CHECK(slice_weight_rows(tv, 16u, 16u, mid) == 0, "16-row phase-16 slice_weight_rows failed");
+		CHECK(mid.bundle.planes[3].tile_row_phase == 16u, "expected tile_row_phase == 16 on sliced out_signs");
+		CHECK(validate_weight_matrix(&mid, K, 16u) == 0, "phase-16 sliced matrix failed validation");
+
+		std::vector<float> x(K);
+		for (uint32_t c = 0u; c < K; c++) x[c] = (static_cast<float>(rng() & 1023u) - 512.0f) * 0.01f;
+		std::vector<float> r_orig(K), r_mid(K);
+		for (uint32_t lr = 0u; lr < 16u; lr++) {
+			dequant_weight_row(wb, 16u + lr, K, r_orig.data());
+			dequant_weight_row(mid.bundle, lr, K, r_mid.data());
+			for (uint32_t c = 0u; c < K; c++)
+				CHECK(r_orig[c] == r_mid[c], "phase-16 sliced row dequant differs");
+			const float d_orig = dot_weight_row(wb, 16u + lr, x.data(), K);
+			const float d_mid  = dot_weight_row(mid.bundle, lr, x.data(), K);
+			CHECK(std::fabs(d_orig - d_mid) <= 1e-6f * std::max(1.0f, std::fabs(d_orig)),
+			      "phase-16 sliced row dot differs");
+		}
+
+		/* Direct 3D uniform FITQ load_weight_f32 (R=48, rot_out=16, E=2) */
+		std::vector<uint8_t> p0_e2(p0.size() * 2u);
+		std::memcpy(p0_e2.data(), p0.data(), p0.size());
+		std::memcpy(p0_e2.data() + p0.size(), p0.data(), p0.size());
+		std::vector<uint16_t> srow_e2(R * 2u);
+		std::memcpy(srow_e2.data(), srow.data(), R * 2u);
+		std::memcpy(srow_e2.data() + R, srow.data(), R * 2u);
+		std::vector<uint32_t> so_e2(4u);
+		so_e2[0] = out_signs[0]; so_e2[1] = out_signs[1];
+		so_e2[2] = out_signs[0]; so_e2[3] = out_signs[1];
+		TensorView tv3 = tv;
+		tv3.ndims = 3u; tv3.dims[2] = 2u;
+		tv3.data = p0_e2.data(); tv3.nbytes = p0_e2.size();
+		tv3.bundle.planes[0].data = p0_e2.data(); tv3.bundle.planes[0].nbytes = p0_e2.size();
+		tv3.bundle.planes[0].expert_stride = p0.size();
+		tv3.bundle.planes[1].data = reinterpret_cast<const uint8_t *>(srow_e2.data());
+		tv3.bundle.planes[1].nbytes = srow_e2.size() * 2u; tv3.bundle.planes[1].expert_stride = R * 2u;
+		tv3.bundle.planes[2].expert_stride = 0u; /* shared sign_in */
+		tv3.bundle.planes[3].data = reinterpret_cast<const uint8_t *>(so_e2.data());
+		tv3.bundle.planes[3].nbytes = so_e2.size() * 4u; tv3.bundle.planes[3].expert_stride = 8u;
+		std::vector<float> flat3;
+		CHECK(load_weight_f32(&tv3, flat3) == 0 && flat3.size() == 2u * R * K,
+		      "3D uniform FITQ load_weight_f32 failed");
+		for (uint32_t c = 0u; c < K; c++)
+			CHECK(flat3[31u * K + c] == r_orig[c] && flat3[(R + 31u) * K + c] == r_orig[c],
+			      "3D uniform FITQ load_weight_f32 value mismatch");
+
+		/* Direct validate_mixed_expert_planes truncation checks on planes 1..3 for n_exp == 2 */
+		const size_t w_stride = sizeof(FitqExpertMeta) + p0.size();
+		std::vector<uint8_t> mx0(w_stride * 2u, 0u);
+		FitqExpertMeta em{};
+		em.flags         = wb.format_flags;
+		em.unit_f32_bits = 0x3DF62ACFu;
+		em.payload_bytes = static_cast<uint32_t>(p0.size());
+		em.w_words       = t4->W;
+		for (uint32_t e = 0u; e < 2u; e++) {
+			std::memcpy(mx0.data() + e * w_stride, &em, sizeof(em));
+			std::memcpy(mx0.data() + e * w_stride + sizeof(em), p0.data(), p0.size());
+		}
+		WeightBundle mxb{};
+		mxb.format = WeightFormat::Fitq; mxb.ggml_type = GgmlType::Unknown;
+		mxb.n_planes = 4u; mxb.bits = 0u; mxb.materialized = true;
+		mxb.format_flags = fitq_pack_flags(FitqKind::Packed, FitqCode::None, 0u, 0u, true, true, true);
+		mxb.planes[0] = {mx0.data(), mx0.size(), 0u, w_stride, PlaneDtype::U8, PlaneLayout::OpaqueBlob, 0u, 0u, 0u};
+		mxb.planes[1] = {reinterpret_cast<const uint8_t *>(srow_e2.data()), srow_e2.size() * 2u, 2u, R * 2u, PlaneDtype::F16, PlaneLayout::OutputVec, 0u, 0u, 0u};
+		mxb.planes[2] = {sign_in_unaligned.data() + 1u, (K / 32u) * 4u, 0u, 0u, PlaneDtype::U32, PlaneLayout::InputVec, 0u, 0u, 0u};
+		mxb.planes[3] = {reinterpret_cast<const uint8_t *>(so_e2.data()), so_e2.size() * 4u, 4u, 8u, PlaneDtype::U32, PlaneLayout::Tiled2D, 32u, 1u, 0u};
+		CHECK(fitq_validate_bundle(mxb, K, R, true) == 0, "valid 2-expert mixed bundle must pass");
+		{
+			WeightBundle bad = mxb;
+			bad.planes[1].nbytes = R * 2u; /* only 1 expert of s_row */
+			CHECK(fitq_validate_bundle(bad, K, R, true) == -EINVAL,
+			      "mixed bundle with truncated plane 1 must fail");
+		}
+		{
+			WeightBundle bad = mxb;
+			bad.planes[2].expert_stride = (K / 32u) * 4u; /* per-expert sign_in with only 1 expert's bytes */
+			CHECK(fitq_validate_bundle(bad, K, R, true) == -EINVAL,
+			      "mixed bundle with truncated plane 2 must fail");
+		}
+		{
+			WeightBundle bad = mxb;
+			bad.planes[3].nbytes = 8u; /* only 1 expert of out_signs */
+			CHECK(fitq_validate_bundle(bad, K, R, true) == -EINVAL,
+			      "mixed bundle with truncated plane 3 must fail");
+		}
+	}
+	std::printf("[PASS] fitq_rotation_and_cpu_ops (rot_in 1..4096, rot_out 1..128, §7.4 fp64 conformance + phase-16 slicing + 3D)\n");
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1136,8 +1237,114 @@ void test_fitq_store_conformance_and_refusals()
 		CHECK(json_parse(R"({"a":1,"a":2})", tmp, &err, opts) == -EINVAL,
 		      "duplicate JSON key must fail when reject_duplicate_keys=true");
 	}
+	{
+		/* Unbounded num_hidden_layers OOM DoS & 32-bit SSM overflow refused */
+		auto parse_bad_cfg = [&](const char *js) -> int {
+			JsonValue jv;
+			std::string err;
+			if (json_parse(js, jv, &err) != 0)
+				return -EIO;
+			ModelConfig bad_cfg{};
+			return hf_parse_model_config_json(jv, bad_cfg, &err);
+		};
+		CHECK(parse_bad_cfg(
+			R"({"model_type":"qwen3","vocab_size":64,"num_hidden_layers":4294967295,"hidden_size":64,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16})") == -EINVAL,
+		      "huge num_hidden_layers must be rejected");
+		CHECK(parse_bad_cfg(
+			R"({"model_type":"qwen3","vocab_size":64,"num_hidden_layers":4097,"hidden_size":64,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16})") == -EINVAL,
+		      "num_hidden_layers > 4096 must be rejected");
+		CHECK(parse_bad_cfg(
+			R"({"model_type":"qwen3_5_moe","text_config":{"model_type":"qwen3_5_moe_text","vocab_size":64,"num_hidden_layers":1,"hidden_size":64,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"linear_num_value_heads":100000,"linear_value_head_dim":100000,"linear_num_key_heads":4,"linear_key_head_dim":16,"full_attention_interval":1}})") == -EINVAL,
+		      "ssm_inner_dim 32-bit overflow must be rejected");
+	}
+	{
+		/* Structural meta.signature masking tolerates nested "signature" key inside meta.model.config */
+		TempDir td("nested_sig_key");
+		FitqBuilder nb = base;
+		nb.include_source_files = false;
+		nb.sidecar_files.clear();
+		nb.config_json_str =
+			R"({"model_type":"qwen3","signature":"not-the-container-sig","vocab_size":64,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"rms_norm_eps":1e-6,"rope_theta":10000.0,"tie_word_embeddings":false})";
+		auto bytes = nb.build_bytes(nullptr);
+		const fs::path fq = td.path / "nested.fitq";
+		write_bytes(fq, bytes.data(), bytes.size());
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(fq.string(), store, &err) == 0, err.c_str());
+	}
+	{
+		/* Post-indexing ModelConfig reconciliation: tied_embeddings (when omitted in config) + has_qk_norm */
+		TempDir td("reconcile_cfg");
+		FitqBuilder rb;
+		rb.include_source_files = false;
+		rb.config_json_str =
+			R"({"model_type":"llama","vocab_size":64,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"rms_norm_eps":1e-6,"rope_theta":10000.0})";
+		rb.head_name = rb.embed_name; /* tied */
+		rb.add_int8row(rb.embed_name, "embedding", 64u, 64u, rng);
+		rb.add_exact_f32("model.layers.0.self_attn.q_norm.weight", "norms", {16u}, std::vector<float>(16u, 1.0f));
+		rb.add_exact_f32("model.layers.0.self_attn.k_norm.weight", "norms", {16u}, std::vector<float>(16u, 1.0f));
+		rb.add_exact_f32("model.norm.weight", "norms", {64u}, std::vector<float>(64u, 1.0f));
+		auto bytes = rb.build_bytes(nullptr);
+		const fs::path fq = td.path / "reconcile.fitq";
+		write_bytes(fq, bytes.data(), bytes.size());
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(fq.string(), store, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(store->parse_model_config(cfg, &err) == 0, err.c_str());
+		CHECK(cfg.tied_embeddings, "tied_embeddings must be reconciled when head == embedding");
+		CHECK(cfg.has_qk_norm, "has_qk_norm must be reconciled when q_norm & k_norm exist");
+	}
+	{
+		/* Sidecar integrity on load_tokenizer(): tampered chat_template.jinja & unlisted sidecar refused */
+		const std::string min_tok_json =
+			R"({"model":{"type":"BPE","vocab":{"<unk>":0,"a":1},"merges":[]},"added_tokens":[]})";
+		const std::string min_tok_cfg =
+			R"({"bos_token":"<unk>","eos_token":"<unk>"})";
+		const std::string min_chat_tmpl = "{{ messages[0]['content'] }}";
+		{
+			TempDir td("tok_tampered_jinja");
+			FitqBuilder tb = base;
+			tb.sidecar_files["tokenizer.json"] = min_tok_json;
+			tb.sidecar_files["tokenizer_config.json"] = min_tok_cfg;
+			tb.sidecar_files["chat_template.jinja"] = min_chat_tmpl;
+			auto bytes = tb.build_bytes(&td.path);
+			write_bytes(td.path / "tok.fitq", bytes.data(), bytes.size());
+			std::unique_ptr<ModelStore> store;
+			std::string err;
+			CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
+			/* Tamper chat_template.jinja after open and verify load_tokenizer refuses it */
+			write_text(td.path / "chat_template.jinja", "{{ 'tampered' }}");
+			Tokenizer tok;
+			CHECK(store->load_tokenizer(tok, &err) == -EINVAL,
+			      "tampered chat_template.jinja must be rejected by load_tokenizer");
+		}
+		{
+			TempDir td("tok_unlisted_jinja");
+			FitqBuilder tb = base;
+			tb.sidecar_files["tokenizer.json"] = min_tok_json;
+			tb.sidecar_files["tokenizer_config.json"] = min_tok_cfg;
+			auto bytes = tb.build_bytes(&td.path);
+			write_bytes(td.path / "tok.fitq", bytes.data(), bytes.size());
+			std::unique_ptr<ModelStore> store;
+			std::string err;
+			CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
+			/* Drop an unlisted chat_template.jinja on disk when source_files manifest is active */
+			write_text(td.path / "chat_template.jinja", min_chat_tmpl);
+			Tokenizer tok;
+			CHECK(store->load_tokenizer(tok, &err) == -EINVAL,
+			      "unlisted chat_template.jinja on disk must be rejected when source_files is present");
+		}
+	}
+	{
+		/* Non-singleton 3D ssm_conv1d.weight must be refused instead of silently truncated */
+		FitqBuilder cb = base;
+		cb.add_exact_f32("model.layers.0.linear_attn.conv1d.weight", "ssm",
+				 {16u, 2u, 4u}, std::vector<float>(16u * 2u * 4u, 0.1f));
+		expect_fail("non_singleton_3d_ssm_conv1d", cb.build_bytes(nullptr));
+	}
 
-	std::printf("[PASS] fitq_store_conformance_and_refusals (folder/direct/standalone/zero-copy + 14 §11.1 faults)\n");
+	std::printf("[PASS] fitq_store_conformance_and_refusals (folder/direct/standalone/zero-copy + 21 §11.1/security faults)\n");
 }
 
 /* -------------------------------------------------------------------------- */

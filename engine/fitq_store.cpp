@@ -511,6 +511,60 @@ size_t align16(size_t n)
 	return (n + 15u) & ~size_t{15u};
 }
 
+/* Read a regular non-symlink sidecar file under O_NOFOLLOW with bounded size. */
+int read_fitq_sidecar_file(const std::string &path,
+			   uint64_t max_bytes,
+			   bool &exists_out,
+			   std::string &out,
+			   std::string *err)
+{
+	exists_out = false;
+	out.clear();
+	const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+	if (fd < 0) {
+		if (errno == ENOENT)
+			return 0;
+		if (errno == ELOOP) {
+			set_err(err, "refusing symlink FITQ sidecar file: " + path);
+			return -EINVAL;
+		}
+		set_err(err, "failed to open FITQ sidecar file: " + path);
+		return -errno;
+	}
+	exists_out = true;
+	struct stat st{};
+	if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+		::close(fd);
+		set_err(err, "FITQ sidecar is not a regular file: " + path);
+		return -EINVAL;
+	}
+	if (static_cast<uint64_t>(st.st_size) > max_bytes) {
+		::close(fd);
+		set_err(err, "FITQ sidecar exceeds size limit: " + path);
+		return -EINVAL;
+	}
+	const size_t total = static_cast<size_t>(st.st_size);
+	out.assign(total, '\0');
+	size_t off = 0u;
+	while (off < total) {
+		const ssize_t n = ::read(fd, out.data() + off, total - off);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			::close(fd);
+			out.clear();
+			set_err(err, "failed to read FITQ sidecar file: " + path);
+			return -EIO;
+		}
+		if (n == 0)
+			break;
+		off += static_cast<size_t>(n);
+	}
+	::close(fd);
+	out.resize(off);
+	return 0;
+}
+
 } /* namespace */
 
 FitqStore::~FitqStore()
@@ -529,6 +583,7 @@ void FitqStore::close()
 	file_size_ = 0u;
 	dir_path_.clear();
 	cfg_ = ModelConfig{};
+	has_source_files_ = false;
 	source_files_.clear();
 	recipes_.clear();
 	recipe_index_.clear();
@@ -749,20 +804,25 @@ int FitqStore::open(const std::string &path, std::string *err)
 		return -EINVAL;
 	}
 
-	/* Verify meta.signature (§3.2, §4.2.1): unique "\"signature\":\"" occurrence */
+	/* Verify meta.signature (§3.2, §4.2.1) structurally via meta_span */
+	std::string_view meta_span;
+	if (!find_json_member_span(json_sv, "meta", meta_span)) {
+		close();
+		set_err(err, "failed to locate meta span in FITQ header");
+		return -EINVAL;
+	}
 	{
-		static constexpr std::string_view kSigNeedle = "\"signature\":\"";
-		const size_t pos1 = json_sv.find(kSigNeedle);
-		if (pos1 == std::string_view::npos ||
-		    json_sv.find(kSigNeedle, pos1 + 1u) != std::string_view::npos ||
-		    pos1 + kSigNeedle.size() + 64u >= json_sv.size() ||
-		    json_sv[pos1 + kSigNeedle.size() + 64u] != '"') {
+		std::string_view sig_span;
+		if (!find_json_member_span(meta_span, "signature", sig_span) ||
+		    sig_span.size() != 66u || sig_span.front() != '"' || sig_span.back() != '"' ||
+		    sig_span.substr(1u, 64u) != sig_v->as_string()) {
 			close();
-			set_err(err, "FITQ header missing unique canonical \"signature\":\"<64hex>\"");
+			set_err(err, "FITQ header missing canonical meta.signature \"<64hex>\"");
 			return -EINVAL;
 		}
+		const size_t hex_off = static_cast<size_t>(sig_span.data() - json_sv.data()) + 1u;
 		std::string masked(json_sv);
-		masked.replace(pos1 + kSigNeedle.size(), 64u, 64u, '0');
+		masked.replace(hex_off, 64u, 64u, '0');
 		const std::string got_sig = sha256_hex_bytes(
 			reinterpret_cast<const uint8_t *>(masked.data()), masked.size());
 		if (got_sig != sig_v->as_string()) {
@@ -774,9 +834,8 @@ int FitqStore::open(const std::string &path, std::string *err)
 
 	/* Verify meta.weights_sha256 (§4.2.1) using verbatim stored header spans */
 	{
-		std::string_view meta_span, tsha_span, tens_span;
-		if (!find_json_member_span(json_sv, "meta", meta_span) ||
-		    !find_json_member_span(meta_span, "tensor_sha256", tsha_span) ||
+		std::string_view tsha_span, tens_span;
+		if (!find_json_member_span(meta_span, "tensor_sha256", tsha_span) ||
 		    !find_json_member_span(json_sv, "tensors", tens_span)) {
 			close();
 			set_err(err, "failed to locate meta.tensor_sha256 / tensors spans in FITQ header");
@@ -801,14 +860,14 @@ int FitqStore::open(const std::string &path, std::string *err)
 	}
 
 	/* Parse optional meta.source_files (§4.2.1, §11.1) */
-	bool has_source_files = false;
+	has_source_files_ = false;
 	if (const JsonValue *sf_v = meta_v->find("source_files")) {
 		if (!sf_v->is_object()) {
 			close();
 			set_err(err, "meta.source_files must be a JSON object");
 			return -EINVAL;
 		}
-		has_source_files = true;
+		has_source_files_ = true;
 		for (const auto &kv : sf_v->as_object()) {
 			if (!is_valid_source_filename(kv.first) || !kv.second.is_object() ||
 			    kv.second.as_object().size() != 2u) {
@@ -953,8 +1012,23 @@ int FitqStore::open(const std::string &path, std::string *err)
 	/* ---- 4. Parse ModelConfig from config.json (or embedded meta.model.config) ---- */
 	{
 		std::string cfg_raw;
+		bool cfg_exists = false;
 		const std::string cfg_path = hf_join_path(dir_path_, "config.json");
-		if (hf_read_file_string(cfg_path, cfg_raw)) {
+		const auto cfg_sf = source_files_.find("config.json");
+		const uint64_t cfg_cap = (cfg_sf != source_files_.end())
+						 ? cfg_sf->second.bytes
+						 : kMaxFitqHeaderBytes;
+		int rrc = read_fitq_sidecar_file(cfg_path, cfg_cap, cfg_exists, cfg_raw, err);
+		if (rrc != 0) {
+			close();
+			return rrc;
+		}
+		if (cfg_exists) {
+			if (has_source_files_ && cfg_sf == source_files_.end()) {
+				close();
+				set_err(err, "unlisted config.json present in FITQ folder with meta.source_files");
+				return -EINVAL;
+			}
 			int rc = verify_source_file_if_listed("config.json", cfg_raw, err);
 			if (rc != 0) {
 				close();
@@ -972,7 +1046,7 @@ int FitqStore::open(const std::string &path, std::string *err)
 				close();
 				return rc;
 			}
-		} else if (!has_source_files) {
+		} else if (!has_source_files_) {
 			const JsonValue *m_v  = meta_v->find("model");
 			const JsonValue *mc_v = (m_v && m_v->is_object()) ? m_v->find("config") : nullptr;
 			if (!mc_v || !mc_v->is_object()) {
@@ -1183,7 +1257,9 @@ int FitqStore::open(const std::string &path, std::string *err)
 			wb.planes[0].layout    = PlaneLayout::Tiled2D;
 			wb.planes[0].tile_r    = kFitqTileDim;
 			wb.planes[0].tile_k    = kFitqTileDim;
-			wb.planes[0].row_bytes = (src.K / kFitqTileDim) * src.words_param * 4u;
+			wb.planes[0].row_bytes = static_cast<uint32_t>(
+				(static_cast<uint64_t>(src.K) / kFitqTileDim) *
+				static_cast<uint64_t>(src.words_param) * 4u);
 		} else if (src.kind == FitqKind::PackedRow) {
 			const FitqCodeSpec *sp = fitq_code_spec(src.code);
 			wb.bits = sp ? (sp->bits_half / 2u) : 0u;
@@ -1218,16 +1294,47 @@ int FitqStore::open(const std::string &path, std::string *err)
 			const uint32_t idx = fitq_out_signs_plane(wb.format_flags);
 			wb.planes[idx].data   = src.out_signs_data;
 			wb.planes[idx].nbytes = src.out_signs_nbytes;
-			wb.planes[idx].dtype  = PlaneDtype::U32;
-			if ((src.R % 32u) == 0u) {
-				wb.planes[idx].layout    = PlaneLayout::Tiled2D;
-				wb.planes[idx].tile_r    = 32u;
-				wb.planes[idx].tile_k    = 1u;
-				wb.planes[idx].row_bytes = 4u;
-			} else {
-				wb.planes[idx].layout = PlaneLayout::OpaqueBlob;
-			}
+			wb.planes[idx].dtype     = PlaneDtype::U32;
+			wb.planes[idx].layout    = PlaneLayout::Tiled2D;
+			wb.planes[idx].tile_r    = 32u;
+			wb.planes[idx].tile_k    = 1u;
+			wb.planes[idx].row_bytes = 4u;
 		}
+	};
+
+	auto register_fitq_matrix = [&](const std::string &rname,
+					const std::string &canon,
+					int32_t exp_idx,
+					const std::string &exp_kind,
+					uint32_t exp_layer,
+					const FitqMatrixSrc &src) -> int {
+		if (exp_idx >= 0) {
+			auto &emap = expert_buckets[ExpertBucketKey{exp_layer, exp_kind}];
+			if (!emap.emplace(static_cast<uint32_t>(exp_idx), src).second) {
+				set_err(err, "duplicate FITQ expert record '" + rname + "'");
+				return -EINVAL;
+			}
+			return 0;
+		}
+		if (recipe_index_.count(canon) != 0u) {
+			set_err(err, "duplicate canonical tensor '" + canon + "'");
+			return -EINVAL;
+		}
+		TensorRecipe rec{};
+		rec.transform   = TransformKind::FitqDense;
+		rec.fitq_dense  = src;
+		rec.view.name   = canon;
+		rec.view.format = WeightFormat::Fitq;
+		rec.view.type   = GgmlType::Unknown;
+		rec.view.ndims  = 2u;
+		rec.view.dims[0]= src.K;
+		rec.view.dims[1]= src.R;
+		rec.view.data   = src.w_data;
+		rec.view.nbytes = src.w_nbytes;
+		build_dense_fitq_bundle(src, rec.view.bundle);
+		recipe_index_[canon] = recipes_.size();
+		recipes_.push_back(std::move(rec));
+		return 0;
 	};
 
 	for (const auto &rkv : parsed_records) {
@@ -1287,9 +1394,12 @@ int FitqStore::open(const std::string &path, std::string *err)
 			const size_t expected_parts = (ro_log2 > 0u) ? 3u : 2u;
 			auto st_it = pr.parts.find("streams");
 			auto sr_it = pr.parts.find("s_row");
-			const uint64_t need_streams = (N / 16u) * (K / 16u) * static_cast<uint64_t>(spec->W) * 4u;
+			const uint64_t strip_bytes  = (K / 16u) * static_cast<uint64_t>(spec->W) * 4u;
+			uint64_t need_streams = 0u;
 			const uint64_t need_srow    = N * 2u;
-			if (pr.parts.size() != expected_parts ||
+			if (strip_bytes == 0u || strip_bytes > kU32Max ||
+			    !mul_u64(N / 16u, strip_bytes, need_streams) ||
+			    pr.parts.size() != expected_parts ||
 			    st_it == pr.parts.end() || sr_it == pr.parts.end() ||
 			    st_it->second.nbytes != need_streams ||
 			    sr_it->second.nbytes != need_srow ||
@@ -1317,35 +1427,8 @@ int FitqStore::open(const std::string &path, std::string *err)
 			src.out_signs_data  = so_ptr;
 			src.out_signs_nbytes= so_bytes;
 
-			if (exp_idx >= 0) {
-				auto &emap = expert_buckets[ExpertBucketKey{exp_layer, exp_kind}];
-				if (!emap.emplace(static_cast<uint32_t>(exp_idx), src).second) {
-					close();
-					set_err(err, "duplicate FITQ expert record '" + rname + "'");
-					return -EINVAL;
-				}
-				continue;
-			}
-
-			if (recipe_index_.count(canon) != 0u) {
-				close();
-				set_err(err, "duplicate canonical tensor '" + canon + "'");
-				return -EINVAL;
-			}
-			TensorRecipe rec{};
-			rec.transform  = TransformKind::FitqDense;
-			rec.fitq_dense = src;
-			rec.view.name   = canon;
-			rec.view.format = WeightFormat::Fitq;
-			rec.view.type   = GgmlType::Unknown;
-			rec.view.ndims  = 2u;
-			rec.view.dims[0]= K;
-			rec.view.dims[1]= N;
-			rec.view.data   = src.w_data;
-			rec.view.nbytes = src.w_nbytes;
-			build_dense_fitq_bundle(src, rec.view.bundle);
-			recipe_index_[canon] = recipes_.size();
-			recipes_.push_back(std::move(rec));
+			rc = register_fitq_matrix(rname, canon, exp_idx, exp_kind, exp_layer, src);
+			if (rc != 0) { close(); return rc; }
 		} else if (pr.kind == "plain8") {
 			static const std::set<std::string_view> kPlain8Keys = {
 				"kind", "role", "shape", "parts", "layer",
@@ -1404,35 +1487,8 @@ int FitqStore::open(const std::string &path, std::string *err)
 			src.out_signs_data  = so_ptr;
 			src.out_signs_nbytes= so_bytes;
 
-			if (exp_idx >= 0) {
-				auto &emap = expert_buckets[ExpertBucketKey{exp_layer, exp_kind}];
-				if (!emap.emplace(static_cast<uint32_t>(exp_idx), src).second) {
-					close();
-					set_err(err, "duplicate FITQ expert record '" + rname + "'");
-					return -EINVAL;
-				}
-				continue;
-			}
-
-			if (recipe_index_.count(canon) != 0u) {
-				close();
-				set_err(err, "duplicate canonical tensor '" + canon + "'");
-				return -EINVAL;
-			}
-			TensorRecipe rec{};
-			rec.transform   = TransformKind::FitqDense;
-			rec.fitq_dense  = src;
-			rec.view.name   = canon;
-			rec.view.format = WeightFormat::Fitq;
-			rec.view.type   = GgmlType::Unknown;
-			rec.view.ndims  = 2u;
-			rec.view.dims[0]= K;
-			rec.view.dims[1]= N;
-			rec.view.data   = src.w_data;
-			rec.view.nbytes = src.w_nbytes;
-			build_dense_fitq_bundle(src, rec.view.bundle);
-			recipe_index_[canon] = recipes_.size();
-			recipes_.push_back(std::move(rec));
+			rc = register_fitq_matrix(rname, canon, exp_idx, exp_kind, exp_layer, src);
+			if (rc != 0) { close(); return rc; }
 		} else if (pr.kind == "int8row") {
 			static const std::set<std::string_view> kInt8RowKeys = {
 				"kind", "role", "shape", "parts", "layer",
@@ -1460,11 +1516,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 				set_err(err, "invalid int8row parts or scales on '" + rname + "'");
 				return -EINVAL;
 			}
-			if (recipe_index_.count(canon) != 0u) {
-				close();
-				set_err(err, "duplicate canonical tensor '" + canon + "'");
-				return -EINVAL;
-			}
 			FitqMatrixSrc src{};
 			src.kind          = FitqKind::Int8Row;
 			src.code          = FitqCode::None;
@@ -1475,21 +1526,8 @@ int FitqStore::open(const std::string &path, std::string *err)
 			src.w_nbytes      = static_cast<size_t>(u8_it->second.nbytes);
 			src.s_row_data    = sc_it->second.data;
 			src.s_row_nbytes  = static_cast<size_t>(sc_it->second.nbytes);
-
-			TensorRecipe rec{};
-			rec.transform   = TransformKind::FitqDense;
-			rec.fitq_dense  = src;
-			rec.view.name   = canon;
-			rec.view.format = WeightFormat::Fitq;
-			rec.view.type   = GgmlType::Unknown;
-			rec.view.ndims  = 2u;
-			rec.view.dims[0]= d;
-			rec.view.dims[1]= R;
-			rec.view.data   = src.w_data;
-			rec.view.nbytes = src.w_nbytes;
-			build_dense_fitq_bundle(src, rec.view.bundle);
-			recipe_index_[canon] = recipes_.size();
-			recipes_.push_back(std::move(rec));
+			int rc = register_fitq_matrix(rname, canon, -1, "", 0u, src);
+			if (rc != 0) { close(); return rc; }
 		} else if (pr.kind == "packedrow") {
 			static const std::set<std::string_view> kPackedRowKeys = {
 				"kind", "role", "shape", "parts", "layer",
@@ -1546,11 +1584,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 				}
 			}
 
-			if (recipe_index_.count(canon) != 0u) {
-				close();
-				set_err(err, "duplicate canonical tensor '" + canon + "'");
-				return -EINVAL;
-			}
 			FitqMatrixSrc src{};
 			src.kind          = FitqKind::PackedRow;
 			src.code          = spec->code;
@@ -1562,21 +1595,8 @@ int FitqStore::open(const std::string &path, std::string *err)
 			src.w_nbytes      = static_cast<size_t>(st_it->second.nbytes);
 			src.s_row_data    = sc_it->second.data;
 			src.s_row_nbytes  = static_cast<size_t>(sc_it->second.nbytes);
-
-			TensorRecipe rec{};
-			rec.transform   = TransformKind::FitqDense;
-			rec.fitq_dense  = src;
-			rec.view.name   = canon;
-			rec.view.format = WeightFormat::Fitq;
-			rec.view.type   = GgmlType::Unknown;
-			rec.view.ndims  = 2u;
-			rec.view.dims[0]= d;
-			rec.view.dims[1]= R;
-			rec.view.data   = src.w_data;
-			rec.view.nbytes = src.w_nbytes;
-			build_dense_fitq_bundle(src, rec.view.bundle);
-			recipe_index_[canon] = recipes_.size();
-			recipes_.push_back(std::move(rec));
+			rc = register_fitq_matrix(rname, canon, -1, "", 0u, src);
+			if (rc != 0) { close(); return rc; }
 		} else if (pr.kind == "exact") {
 			static const std::set<std::string_view> kExactKeys = {
 				"kind", "role", "shape", "parts", "layer", "dtype",
@@ -1664,7 +1684,8 @@ int FitqStore::open(const std::string &path, std::string *err)
 				rec.view.data    = rec.exact_src.data;
 				rec.view.nbytes  = static_cast<size_t>(pr.shape[0] * 4u);
 			} else if (ends_with(canon, ".ssm_conv1d.weight")) {
-				if (pr.shape.size() < 2u || pr.shape.size() > 3u) {
+				if (pr.shape.size() < 2u || pr.shape.size() > 3u ||
+				    (pr.shape.size() == 3u && pr.shape[1] != 1u && pr.shape[2] != 1u)) {
 					close();
 					set_err(err, "unexpected conv1d shape on '" + rname + "'");
 					return -EINVAL;
@@ -1673,6 +1694,12 @@ int FitqStore::open(const std::string &path, std::string *err)
 				const uint64_t K = (pr.shape.size() == 3u && pr.shape[1] == 1u)
 							   ? pr.shape[2]
 							   : pr.shape[1];
+				uint64_t ck = 0u, ck4 = 0u;
+				if (!mul_u64(C, K, ck) || !mul_u64(ck, 4u, ck4)) {
+					close();
+					set_err(err, "conv1d byte size overflow on '" + rname + "'");
+					return -EINVAL;
+				}
 				rec.transform    = TransformKind::CastF32;
 				rec.view.format  = WeightFormat::GgmlBlock;
 				rec.view.type    = GgmlType::F32;
@@ -1680,7 +1707,7 @@ int FitqStore::open(const std::string &path, std::string *err)
 				rec.view.dims[0] = K;
 				rec.view.dims[1] = C;
 				rec.view.data    = rec.exact_src.data;
-				rec.view.nbytes  = static_cast<size_t>(C * K * 4u);
+				rec.view.nbytes  = static_cast<size_t>(ck4);
 			} else {
 				rec.transform   = TransformKind::Direct;
 				rec.view.format = WeightFormat::GgmlBlock;
@@ -1806,7 +1833,9 @@ int FitqStore::open(const std::string &path, std::string *err)
 				wb.planes[0].layout    = PlaneLayout::Tiled2D;
 				wb.planes[0].tile_r    = kFitqTileDim;
 				wb.planes[0].tile_k    = kFitqTileDim;
-				wb.planes[0].row_bytes = (K / kFitqTileDim) * f0.words_param * 4u;
+				wb.planes[0].row_bytes = static_cast<uint32_t>(
+					(static_cast<uint64_t>(K) / kFitqTileDim) *
+					static_cast<uint64_t>(f0.words_param) * 4u);
 			} else {
 				wb.bits = 8u;
 				wb.planes[0].dtype     = PlaneDtype::U8;
@@ -1822,6 +1851,11 @@ int FitqStore::open(const std::string &path, std::string *err)
 			wb.format_meta[1] = 0u;
 			wb.n_planes       = fitq_expected_n_planes(wb.format_flags);
 			wb.bits           = 0u;
+			if (max_wbytes > kU32Max) {
+				close();
+				set_err(err, "FITQ mixed expert payload exceeds 4 GiB limit on '" + canon + "'");
+				return -EINVAL;
+			}
 			const size_t stride0 = sizeof(FitqExpertMeta) + align16(max_wbytes);
 			wb.planes[0].dtype         = PlaneDtype::U8;
 			wb.planes[0].layout        = PlaneLayout::OpaqueBlob;
@@ -1849,14 +1883,10 @@ int FitqStore::open(const std::string &path, std::string *err)
 			const uint32_t idx = fitq_out_signs_plane(wb.format_flags);
 			const size_t sb    = ((static_cast<size_t>(R) + 31u) / 32u) * 4u;
 			wb.planes[idx].dtype         = PlaneDtype::U32;
-			if ((R % 32u) == 0u) {
-				wb.planes[idx].layout    = PlaneLayout::Tiled2D;
-				wb.planes[idx].tile_r    = 32u;
-				wb.planes[idx].tile_k    = 1u;
-				wb.planes[idx].row_bytes = 4u;
-			} else {
-				wb.planes[idx].layout = PlaneLayout::OpaqueBlob;
-			}
+			wb.planes[idx].layout        = PlaneLayout::Tiled2D;
+			wb.planes[idx].tile_r        = 32u;
+			wb.planes[idx].tile_k        = 1u;
+			wb.planes[idx].row_bytes     = 4u;
 			wb.planes[idx].expert_stride = sb;
 			wb.planes[idx].nbytes        = sb * E;
 		}
@@ -1865,6 +1895,30 @@ int FitqStore::open(const std::string &path, std::string *err)
 		stacked.view.nbytes = wb.planes[0].nbytes;
 		recipe_index_[canon] = recipes_.size();
 		recipes_.push_back(std::move(stacked));
+	}
+
+	/* Reconcile ModelConfig against discovered canonical tensors (matches sibling HF stores) */
+	if (find_tensor("output.weight") == nullptr)
+		cfg_.tied_embeddings = true;
+	for (uint32_t l = 0u; l < cfg_.n_layers; l++) {
+		if (cfg_.layer_kind(l) == LayerKind::FullAttention) {
+			if (find_tensor("blk." + std::to_string(l) + ".attn_q_norm.weight") != nullptr)
+				cfg_.has_qk_norm = true;
+			if (const TensorView *qv = find_tensor("blk." + std::to_string(l) + ".attn_q.weight")) {
+				const uint64_t q_out  = qv->dims[1];
+				const uint64_t base_q = static_cast<uint64_t>(cfg_.n_heads) * cfg_.head_dim;
+				if (q_out == base_q * 2u)
+					cfg_.has_attn_output_gate = true;
+				else if (q_out == base_q)
+					cfg_.has_attn_output_gate = false;
+			}
+			break;
+		}
+	}
+	if (cfg_.n_mtp_layers > 0u) {
+		const std::string mtp_pfx = "blk." + std::to_string(cfg_.n_layers) + ".";
+		if (find_tensor(mtp_pfx + "nextn.eh_proj.weight") == nullptr)
+			cfg_.n_mtp_layers = 0u;
 	}
 
 	return 0;
@@ -1901,18 +1955,31 @@ int FitqStore::load_tokenizer(Tokenizer &tok, std::string *err) const
 		set_err(err, "FitqStore is not open");
 		return -EINVAL;
 	}
-	/* Verify listed tokenizer files against meta.source_files before reading (§2, §11.1) */
-	for (const char *fname : {"tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"}) {
-		if (source_files_.count(fname) == 0u)
+	/* Verify tokenizer/template/config sidecars against meta.source_files before reading (§2, §11.1) */
+	for (const char *fname : {"config.json", "tokenizer.json", "tokenizer_config.json",
+				  "special_tokens_map.json", "chat_template.jinja"}) {
+		const auto it = source_files_.find(fname);
+		const bool listed = (it != source_files_.end());
+		if (!listed && !has_source_files_)
 			continue;
+		const uint64_t cap = listed ? it->second.bytes : kMaxFitqHeaderBytes;
+		bool exists = false;
 		std::string raw;
-		if (!hf_read_file_string(hf_join_path(dir_path_, fname), raw)) {
-			set_err(err, std::string("missing listed FITQ source file: ") + fname);
-			return -ENOENT;
+		const int rrc = read_fitq_sidecar_file(hf_join_path(dir_path_, fname), cap, exists, raw, err);
+		if (rrc != 0)
+			return rrc;
+		if (listed) {
+			if (!exists) {
+				set_err(err, std::string("missing listed FITQ source file: ") + fname);
+				return -ENOENT;
+			}
+			const int rc = verify_source_file_if_listed(fname, raw, err);
+			if (rc != 0)
+				return rc;
+		} else if (exists) {
+			set_err(err, std::string("unlisted FITQ sidecar file present on disk: ") + fname);
+			return -EINVAL;
 		}
-		int rc = verify_source_file_if_listed(fname, raw, err);
-		if (rc != 0)
-			return rc;
 	}
 	return hf_load_tokenizer_from_dir(dir_path_, tok, err);
 }
@@ -2085,7 +2152,7 @@ int FitqStore::materialize_bundle(const TensorView &tv,
 	if (rec.transform == TransformKind::FitqExperts)
 		return materialize_fitq_experts(rec, plane_scratch, out, err);
 
-	return ModelStore::materialize_bundle(tv, plane_scratch, out, err);
+	return ModelStore::materialize_bundle(rec.view, plane_scratch, out, err);
 }
 
 } /* namespace cinder */
