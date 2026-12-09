@@ -846,6 +846,33 @@ void test_dense_matmul_parity(id<MTLDevice> dev,
 		mw.release();
 	}
 
+	/* Regression: unrotated FitqKind::Packed with 4-byte-aligned (non-16-byte-aligned) x_byte_offset */
+	{
+		const uint32_t K = 64u, R = 32u;
+		HostFitqMatrix hm = make_host_matrix(FitqKind::Packed, FitqCode::T4, K, R, 1u, 1u, rng);
+		MetalWeight mw = upload_metal_weight(dev, hm.tv);
+		CHECK(reg.supports_weight(mw), "unrotated Packed T4 must be supported");
+		std::vector<float> x_padded(1u + K, 0.0f);
+		x_padded[0] = 999.0f;
+		for (uint32_t c = 0u; c < K; c++)
+			x_padded[1u + c] = xdist(rng);
+		std::vector<float> x_slice(x_padded.begin() + 1, x_padded.end());
+		std::vector<float> ref = cpu_matmul_ref(hm.tv, x_slice, 1u, nullptr);
+
+		id<MTLBuffer> x_buf = new_buf(dev, x_padded.data(), x_padded.size() * sizeof(float));
+		id<MTLBuffer> y_buf = new_buf(dev, nullptr, (R + kSentinelTail) * sizeof(float));
+		fill_sentinel(y_buf);
+		CHECK(gpu_run(queue, [&](id<MTLComputeCommandEncoder> enc) {
+			return reg.encode_matmul(enc, x_buf, sizeof(float), 1u, mw, nil, dummy, y_buf, MatmulPath::Scalar);
+		}), "misaligned x_byte_offset Packed Scalar encode");
+		CHECK(written_exactly(y_buf, R), "misaligned x_byte_offset sentinel tail intact");
+		const Err e = compare(static_cast<const float *>([y_buf contents]), ref.data(), R);
+		CHECK(e.finite && e.max_abs < 1e-4f, "misaligned x_byte_offset Packed Scalar parity");
+		[y_buf release];
+		[x_buf release];
+		mw.release();
+	}
+
 	[dummy release];
 	std::printf("[PASS] fitq_metal_dense_matmul_parity (all 7 codes + plain8/int8row/packedrow, "
 		    "rot_in<=4096, rot_out<=128, pos-mean + phase-16 split, worst scalar=%.3e, worst mc_rel_l2=%.3e)\n",
@@ -2468,6 +2495,12 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T3p5, 64u, 128u}),
 		},
 		{
+			"grouped_separate_non128_ff", false, false, 128u, 80u, 10u, 2u,
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T4, 64u, 16u}),
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T5, 32u, 16u}),
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T3, 16u, 64u}),
+		},
+		{
 			"grouped_mixed_heterogeneous", true, true, 128u, 256u, 16u, 2u,
 			{
 				{FitqKind::Packed, FitqCode::T2p5, 16u, 128u},
@@ -2633,26 +2666,92 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 		rel_exp(md);
 	}
 
-	/* Seam-crossing fused gate_up (d_ff_exp=48 not divisible by 128) must return -ENOTSUP so caller falls back */
+	/* Seam-crossing fused gate_up (d_ff_exp=48 not divisible by 128) must return -ENOTSUP so caller falls back;
+	 * invalid expert weights (nil buffer, bad stride, truncated buffer) must return -EINVAL;
+	 * scratch-cap overflow must return -ENOTSUP. */
 	{
 		HostFitqExpertStack gs = make_host_expert_stack(
 			64u, 96u, std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T4, 64u, 32u}), true, rng);
-		MetalExpertWeight mg = upload_metal_expert(dev, gs.tv, 0u, 2u);
-		id<MTLBuffer> bx   = new_buf(dev, nullptr, 4u * 64u * sizeof(float));
-		id<MTLBuffer> btm  = new_buf(dev, nullptr, sizeof(MetalMoeTileDesc));
-		id<MTLBuffer> bind = new_buf(dev, nullptr, sizeof(MetalMoeIndirectArgs));
-		id<MTLBuffer> bact = new_buf(dev, nullptr, 4u * 48u * sizeof(float));
+		HostFitqExpertStack gs128 = make_host_expert_stack(
+			128u, 256u, std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T4, 64u, 32u}), true, rng);
+		HostFitqExpertStack ds128 = make_host_expert_stack(
+			128u, 128u, std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T4, 64u, 32u}), true, rng);
+		MetalExpertWeight mg    = upload_metal_expert(dev, gs.tv, 0u, 2u);
+		MetalExpertWeight mg128 = upload_metal_expert(dev, gs128.tv, 0u, 2u);
+		MetalExpertWeight md128 = upload_metal_expert(dev, ds128.tv, 0u, 2u);
+		id<MTLBuffer> bx    = new_buf(dev, nullptr, 4u * 128u * sizeof(float));
+		id<MTLBuffer> btm   = new_buf(dev, nullptr, sizeof(MetalMoeTileDesc));
+		id<MTLBuffer> bind  = new_buf(dev, nullptr, sizeof(MetalMoeIndirectArgs));
+		id<MTLBuffer> bact  = new_buf(dev, nullptr, 4u * 128u * sizeof(float));
+		id<MTLBuffer> tiny  = new_buf(dev, nullptr, 16u);
+		id<MTLBuffer> huge  = [dev newBufferWithLength:(68u * 1024u * 1024u)
+						       options:MTLResourceStorageModePrivate];
+		CHECK(huge != nil, "alloc private buffer for grouped scratch-cap test");
+
 		id<MTLCommandBuffer> cb = [queue commandBuffer];
 		id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 		CHECK(reg.encode_moe_grouped_gate_up(enc, bx, mg, mg, true, btm, bind, bact,
 						     64u, 48u, MatmulPath::Wmma) == -ENOTSUP,
 		      "FITQ grouped fused gate_up with d_ff_exp % 128 != 0 must return -ENOTSUP");
+
+		/* Nil plane buffer -> -EINVAL */
+		{
+			MetalExpertWeight bad = mg128;
+			bad.bufs[0] = nil;
+			CHECK(reg.encode_moe_grouped_gate_up(enc, bx, bad, bad, true, btm, bind, bact,
+							     128u, 128u, MatmulPath::Wmma) == -EINVAL,
+			      "grouped gate_up nil weight buffer must return -EINVAL");
+			MetalExpertWeight bad_d = md128;
+			bad_d.bufs[1] = nil;
+			CHECK(reg.encode_moe_grouped_down(enc, bact, bad_d, btm, bind, bx,
+							  128u, 128u, MatmulPath::Wmma) == -EINVAL,
+			      "grouped down nil scale buffer must return -EINVAL");
+		}
+		/* Mismatched expert_stride -> -EINVAL */
+		{
+			MetalExpertWeight bad = mg128;
+			bad.expert_stride[0] = 16u;
+			CHECK(reg.encode_moe_grouped_gate_up(enc, bx, bad, bad, true, btm, bind, bact,
+							     128u, 128u, MatmulPath::Wmma) == -EINVAL,
+			      "grouped gate_up bad expert_stride must return -EINVAL");
+			MetalExpertWeight bad_d = md128;
+			bad_d.expert_stride[0] = 16u;
+			CHECK(reg.encode_moe_grouped_down(enc, bact, bad_d, btm, bind, bx,
+							  128u, 128u, MatmulPath::Wmma) == -EINVAL,
+			      "grouped down bad expert_stride must return -EINVAL");
+		}
+		/* Truncated weight buffer -> -EINVAL */
+		{
+			MetalExpertWeight bad = mg128;
+			bad.bufs[0] = tiny;
+			CHECK(reg.encode_moe_grouped_gate_up(enc, bx, bad, bad, true, btm, bind, bact,
+							     128u, 128u, MatmulPath::Wmma) == -EINVAL,
+			      "grouped gate_up truncated buffer must return -EINVAL");
+			MetalExpertWeight bad_d = md128;
+			bad_d.bufs[0] = tiny;
+			CHECK(reg.encode_moe_grouped_down(enc, bact, bad_d, btm, bind, bx,
+							  128u, 128u, MatmulPath::Wmma) == -EINVAL,
+			      "grouped down truncated buffer must return -EINVAL");
+		}
+		/* Oversized sorted buffers exceeding kFitqMaxScratch (64 MiB) -> -ENOTSUP */
+		CHECK(reg.encode_moe_grouped_gate_up(enc, huge, mg128, mg128, true, btm, bind, huge,
+						     128u, 128u, MatmulPath::Wmma) == -ENOTSUP,
+		      "grouped gate_up exceeding scratch cap must return -ENOTSUP");
+		CHECK(reg.encode_moe_grouped_down(enc, huge, md128, btm, bind, huge,
+						  128u, 128u, MatmulPath::Wmma) == -ENOTSUP,
+		      "grouped down exceeding scratch cap must return -ENOTSUP");
+
 		[enc endEncoding];
 		[cb commit];
 		[cb waitUntilCompleted];
-		[bx release]; [btm release]; [bind release]; [bact release];
-		for (uint32_t p = 0u; p < mg.n_planes; p++)
-			if (mg.bufs[p] != nil) [mg.bufs[p] release];
+		[bx release]; [btm release]; [bind release]; [bact release]; [tiny release]; [huge release];
+		auto rel_w = [](MetalExpertWeight &ew) {
+			for (uint32_t p = 0u; p < ew.n_planes; p++)
+				if (ew.bufs[p] != nil) [ew.bufs[p] release];
+		};
+		rel_w(mg);
+		rel_w(mg128);
+		rel_w(md128);
 	}
 
 	std::printf("[PASS] fitq_metal_moe_grouped_parity (Wmma%s, uniform+separate+mixed+seam-fallback, worst rel_l2=%.3e)\n",
@@ -2758,11 +2857,20 @@ void test_qsa_splitk_sparse_attn_metal()
 	CHECK(cpu->load_model(*store, cfg, 0u, 1u, true, true) == 0 && cpu->alloc_state(640u) == 0, "CPU QSA init");
 	CHECK(mtl->load_model(*store, cfg, 0u, 1u, true, true) == 0 && mtl->alloc_state(640u) == 0, "Metal QSA init");
 
+	/* Prefill 576 tokens (exercises both k_sel == n_full_blocks fast-path early on and
+	 * radix top-k + Split-K once pos > indexer_budget=528 && pos > kSplitKMinSeq=512). */
 	std::vector<float> ref_d(V, 0.0f), got_d(V, 0.0f);
 	for (uint32_t pos = 0u; pos < 576u; pos += 128u) {
 		const uint32_t n = std::min<uint32_t>(128u, 576u - pos);
 		CHECK(cpu->embed_tokens(prompt.data() + pos, n) == 0 && cpu->run_layer_range(0u, 1u, pos, n) == 0, "CPU prefill");
 		CHECK(mtl->embed_tokens(prompt.data() + pos, n) == 0 && mtl->run_layer_range(0u, 1u, pos, n) == 0, "Metal prefill");
+		if (pos == 0u) {
+			/* Early pos=128 <= budget=528: k_sel == n_full_blocks fast-path parity */
+			CHECK(cpu->final_norm_and_lm_head(n, true, ref_d.data()) == 0, "CPU QSA early logits");
+			CHECK(mtl->final_norm_and_lm_head(n, true, got_d.data()) == 0, "Metal QSA early logits");
+			const Err e0 = compare(got_d.data(), ref_d.data(), V);
+			CHECK(e0.finite && e0.max_abs < 2e-3, "QSA early fast-path logits match CPU oracle");
+		}
 	}
 	CHECK(cpu->embed_tokens(&dec_tok, 1u) == 0 && cpu->run_layer_range(0u, 1u, 576u, 1u) == 0 &&
 	      cpu->final_norm_and_lm_head(1u, true, ref_d.data()) == 0, "CPU QSA decode");
@@ -2771,7 +2879,19 @@ void test_qsa_splitk_sparse_attn_metal()
 
 	const Err e = compare(got_d.data(), ref_d.data(), V);
 	CHECK(e.finite && e.max_abs < 2e-3, "QSA Split-K Metal decode logits match CPU oracle");
-	std::printf("[PASS] fitq_metal_qsa_splitk_sparse_attn (pos=576, budget=528, max_abs=%.3e)\n", e.max_abs);
+
+	/* Multi-token Split-K step (n_tokens = 2 at pos = 577) */
+	const int32_t batch_toks[2] = {5, 19};
+	std::vector<float> ref_b(2u * V, 0.0f), got_b(2u * V, 0.0f);
+	CHECK(cpu->embed_tokens(batch_toks, 2u) == 0 && cpu->run_layer_range(0u, 1u, 577u, 2u) == 0 &&
+	      cpu->final_norm_and_lm_head(2u, false, ref_b.data()) == 0, "CPU QSA n=2");
+	CHECK(mtl->embed_tokens(batch_toks, 2u) == 0 && mtl->run_layer_range(0u, 1u, 577u, 2u) == 0 &&
+	      mtl->final_norm_and_lm_head(2u, false, got_b.data()) == 0, "Metal QSA Split-K n=2");
+	const Err eb = compare(got_b.data(), ref_b.data(), 2u * V);
+	CHECK(eb.finite && eb.max_abs < 2e-3, "QSA Split-K Metal n=2 logits match CPU oracle");
+
+	std::printf("[PASS] fitq_metal_qsa_splitk_sparse_attn (pos=576+n2, budget=528, max_abs=%.3e/%.3e)\n",
+		    e.max_abs, eb.max_abs);
 }
 
 } /* namespace */

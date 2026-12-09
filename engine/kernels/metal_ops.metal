@@ -1825,7 +1825,7 @@ kernel void qsa_select_blocks(device const float      *q_idx      [[buffer(0)]],
 				s_sum += d_acc;
 		}
 		const float sc = s_sum * p.scale;
-		sc_row[b] = (sc == 0.0f) ? 0.0f : sc;
+		sc_row[b] = isnan(sc) ? -INFINITY : ((sc == 0.0f) ? 0.0f : sc);
 	}
 	threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 

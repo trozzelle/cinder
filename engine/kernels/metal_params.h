@@ -1299,7 +1299,7 @@ struct MetalFitqMatmulParams {
 	float      unit_f32;
 	cinder_u32 has_bias;
 	cinder_u32 out_signs_phase;
-	cinder_u32 pad0;
+	cinder_u32 x_aligned16;
 };
 
 struct MetalFitqMoeRotateParams {

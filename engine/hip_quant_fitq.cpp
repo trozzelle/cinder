@@ -6,14 +6,19 @@
  * mixed-expert MoE).
  *
  * Decode shapes (n_tokens < kWmmaMinTokens) and MatmulPath::Scalar route to
- * Wave32 GEMV (`matmul_fitq_gemv` with in-WG rot_out <= 128); Auto and Wmma for
- * n_tokens >= kWmmaMinTokens route to RDNA 4 `v_wmma_f32_16x16x16_f16`
- * (`matmul_fitq_wmma` + `fitq_rotate_out` epilogue when rot_out > 1).
- * MatmulPath::Mpp for matrix-core batches returns -ENOTSUP. Embeddings support
- * Int8Row and PackedRow (-ENOTSUP for Packed and Plain8). Token-grouped MoE
- * handlers are left null so MoE routes through `fitq_rotate_in_moe` +
- * `moe_gate_up_swiglu_fitq` / `moe_down_weighted_reduce_fitq`, supporting
- * arbitrary rot_in/rot_out and mixed-code experts.
+ * Wave32 GEMV (`matmul_fitq_gemv` + `fitq_rotate_out` epilogue when rot_out > 1);
+ * Auto and Wmma for n_tokens >= kWmmaMinTokens route to RDNA 4
+ * `v_wmma_f32_16x16x16_f16` (`matmul_fitq_wmma` + `fitq_rotate_out` epilogue
+ * when rot_out > 1). MatmulPath::Mpp for matrix-core batches returns -ENOTSUP.
+ * Embeddings support Int8Row and PackedRow (-ENOTSUP for Packed and Plain8).
+ * MoE decode routes through split high-occupancy GEMV + L2-resident epilogues
+ * (`fitq_rotate_in_moe` + `moe_gate_up_gemv_fitq`/`moe_gate_up_swiglu_fitq` and
+ * `moe_down_gemv_fitq`/`moe_down_weighted_reduce_fitq`), while MoE prefill
+ * supports token-grouped WMMA (`fitq_rotate_in_grouped` +
+ * `moe_grouped_gate_up_fitq_wmma`/`moe_grouped_gate_up_swiglu_epilogue_fitq`
+ * and `moe_grouped_down_fitq_wmma`/`fitq_rotate_out_grouped`), falling back
+ * with -ENOTSUP to the seam-aware per-token path when fused R % 128 != 0 or
+ * when the bounded scratch cap is exceeded.
  */
 
 #include "hip_quant_fitq.h"
@@ -127,7 +132,8 @@ int fitq_hip_load_functions(void *state,
 				loaded.scratch_bytes = kFitqHipScratchBytes;
 			}
 		} catch (const std::bad_alloc &) {
-			/* Keep scratch absent; unrotated kernels stay usable, rotated launches return -ENOMEM. */
+			/* Keep scratch absent; unrotated dense/embed launches stay usable,
+			 * while rotated dense and MoE launches return -ENOMEM / -ENOTSUP. */
 		}
 	}
 	*static_cast<FitqHipState *>(state) = loaded;

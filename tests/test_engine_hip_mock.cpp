@@ -6886,15 +6886,33 @@ void test_hip_fitq_registry()
 			CHECK_EQ_STR(cap.launches[1].name, "moe_grouped_down_fitq_wmma");
 			CHECK_EQ_STR(cap.launches[2].name, "fitq_rotate_out_grouped");
 
-			/* Scalar and Mpp paths return -ENOTSUP for grouped WMMA */
-			HipQuantLaunchCtx lc_sc = lc_grp;
-			lc_sc.matmul_path = MatmulPath::Scalar;
-			CHECK(reg.launch_moe_grouped_gate_up(lc_sc, fptr(0x50000u), eg_rot, empty_up, true,
+			/* Separate gate/up with distinct rot_in (!share_rot): two rotate_in_grouped passes + non-zero up_off */
+			HipExpertWeight eg_rot1 = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::T4, 6u, 5u, true, true, false, 4u);
+			HipExpertWeight eu_rot2 = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::T5, 5u, 4u, true, true, false, 4u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc_grp, fptr(0x50000u), eg_rot1, eu_rot2, false,
 							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
-							     4u, 128u, 128u) == -ENOTSUP);
-			CHECK(reg.launch_moe_grouped_down(lc_sc, fptr(0x70000u), mx_d,
-							  fptr(0x60000u), fptr(0x61000u), fptr(0x80000u),
-							  4u, 128u, 128u) == -ENOTSUP);
+							     4u, 128u, 128u) == 0);
+			CHECK(cap.launches.size() == 4u);
+			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_grouped");
+			CHECK(cap.launches[0].args[11] == 0u);          /* gate out_elem_offset == 0 */
+			CHECK_EQ_STR(cap.launches[1].name, "fitq_rotate_in_grouped");
+			CHECK(cap.launches[1].args[11] == 64u * 128u);  /* up out_elem_offset == max_rows * K */
+			CHECK_EQ_STR(cap.launches[2].name, "moe_grouped_gate_up_fitq_wmma");
+			CHECK(cap.launches[2].args[24] == 64u * 128u);  /* up_x_elem_offset == max_rows * K */
+			CHECK_EQ_STR(cap.launches[3].name, "moe_grouped_gate_up_swiglu_epilogue_fitq");
+
+			/* Scalar and Mpp paths return -ENOTSUP for grouped WMMA */
+			for (MatmulPath bad_path : {MatmulPath::Scalar, MatmulPath::Mpp}) {
+				HipQuantLaunchCtx lc_bad = lc_grp;
+				lc_bad.matmul_path = bad_path;
+				CHECK(reg.launch_moe_grouped_gate_up(lc_bad, fptr(0x50000u), eg_rot, empty_up, true,
+								     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+								     4u, 128u, 128u) == -ENOTSUP);
+				CHECK(reg.launch_moe_grouped_down(lc_bad, fptr(0x70000u), mx_d,
+								  fptr(0x60000u), fptr(0x61000u), fptr(0x80000u),
+								  4u, 128u, 128u) == -ENOTSUP);
+			}
 
 			/* Oversized sorted rows exceeding 16 MiB fixed scratch returns -ENOTSUP (per-token fallback) */
 			HipQuantLaunchCtx lc_huge = lc_grp;
@@ -6902,6 +6920,9 @@ void test_hip_fitq_registry()
 			CHECK(reg.launch_moe_grouped_gate_up(lc_huge, fptr(0x50000u), eg_rot, empty_up, true,
 							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
 							     1024u, 128u, 128u) == -ENOTSUP);
+			CHECK(reg.launch_moe_grouped_down(lc_huge, fptr(0x70000u), mx_d,
+							  fptr(0x60000u), fptr(0x61000u), fptr(0x80000u),
+							  1024u, 128u, 128u) == -ENOTSUP);
 		}
 		CHECK(reg.supports_grouped_moe_layer(eg, eg, false, ed));
 	}

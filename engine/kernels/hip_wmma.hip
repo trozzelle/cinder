@@ -467,20 +467,19 @@ __device__ __forceinline__ void hip_wmma_epilogue_swiglu_store(float       *Out,
  *   Y          first output row of the tile (row stride ldy); n0 / n_valid are global columns
  */
 template <typename T, typename BLoad>
-__device__ __forceinline__ void hip_wmma_gemm_block(const float *X,
-						    uint32_t     rows_valid,
-						    uint32_t     K,
-						    float       *Y,
-						    uint32_t     ldy,
-						    const float *bias,
-						    uint32_t     has_bias,
-						    uint32_t     n0,
-						    uint32_t     n_valid,
-						    const BLoad &load_b)
+__device__ __forceinline__ void hip_wmma_gemm_block_lds(T           *sh_A,
+							T           *sh_B,
+							const float *X,
+							uint32_t     rows_valid,
+							uint32_t     K,
+							float       *Y,
+							uint32_t     ldy,
+							const float *bias,
+							uint32_t     has_bias,
+							uint32_t     n0,
+							uint32_t     n_valid,
+							const BLoad &load_b)
 {
-	__shared__ T sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
-	__shared__ T sh_B[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
-
 	const uint32_t tid  = threadIdx.x;
 	const uint32_t wave = tid >> 5;
 	const uint32_t lane = tid & 31u;
@@ -501,6 +500,24 @@ __device__ __forceinline__ void hip_wmma_gemm_block(const float *X,
 		__syncthreads();
 	}
 	hip_wmma_epilogue_store(Y, ldy, bias, has_bias, c, rows_valid, n0, n_valid, wave, lane);
+}
+
+template <typename T, typename BLoad>
+__device__ __forceinline__ void hip_wmma_gemm_block(const float *X,
+						    uint32_t     rows_valid,
+						    uint32_t     K,
+						    float       *Y,
+						    uint32_t     ldy,
+						    const float *bias,
+						    uint32_t     has_bias,
+						    uint32_t     n0,
+						    uint32_t     n_valid,
+						    const BLoad &load_b)
+{
+	__shared__ T sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ T sh_B[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	hip_wmma_gemm_block_lds<T>(sh_A, sh_B, X, rows_valid, K, Y, ldy,
+				   bias, has_bias, n0, n_valid, load_b);
 }
 
 /*
@@ -555,21 +572,20 @@ __device__ __forceinline__ void hip_wmma_gemm2_swiglu_block(const float *X,
  * follow-up epilogue). Activation tile sh_A is shared by both weight operands.
  */
 template <typename T, typename GLoad, typename ULoad>
-__device__ __forceinline__ void hip_wmma_gemm2_dual_block(const float *X,
-							  uint32_t     rows_valid,
-							  uint32_t     K,
-							  float       *OutG,
-							  float       *OutU,
-							  uint32_t     ldo,
-							  uint32_t     n0,
-							  uint32_t     n_valid,
-							  const GLoad &load_g,
-							  const ULoad &load_u)
+__device__ __forceinline__ void hip_wmma_gemm2_dual_block_lds(T           *sh_A,
+							      T           *sh_Bg,
+							      T           *sh_Bu,
+							      const float *X,
+							      uint32_t     rows_valid,
+							      uint32_t     K,
+							      float       *OutG,
+							      float       *OutU,
+							      uint32_t     ldo,
+							      uint32_t     n0,
+							      uint32_t     n_valid,
+							      const GLoad &load_g,
+							      const ULoad &load_u)
 {
-	__shared__ T sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
-	__shared__ T sh_Bg[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
-	__shared__ T sh_Bu[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
-
 	const uint32_t tid  = threadIdx.x;
 	const uint32_t wave = tid >> 5;
 	const uint32_t lane = tid & 31u;
@@ -595,6 +611,25 @@ __device__ __forceinline__ void hip_wmma_gemm2_dual_block(const float *X,
 	}
 	hip_wmma_epilogue_store(OutG, ldo, nullptr, 0u, cg, rows_valid, n0, n_valid, wave, lane);
 	hip_wmma_epilogue_store(OutU, ldo, nullptr, 0u, cu, rows_valid, n0, n_valid, wave, lane);
+}
+
+template <typename T, typename GLoad, typename ULoad>
+__device__ __forceinline__ void hip_wmma_gemm2_dual_block(const float *X,
+							  uint32_t     rows_valid,
+							  uint32_t     K,
+							  float       *OutG,
+							  float       *OutU,
+							  uint32_t     ldo,
+							  uint32_t     n0,
+							  uint32_t     n_valid,
+							  const GLoad &load_g,
+							  const ULoad &load_u)
+{
+	__shared__ T sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ T sh_Bg[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ T sh_Bu[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	hip_wmma_gemm2_dual_block_lds<T>(sh_A, sh_Bg, sh_Bu, X, rows_valid, K,
+					 OutG, OutU, ldo, n0, n_valid, load_g, load_u);
 }
 
 /* -------------------------------------------------------------------------- */

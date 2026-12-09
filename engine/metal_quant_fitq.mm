@@ -59,7 +59,7 @@ id<MTLComputePipelineState> make_pso(id<MTLDevice> device,
 }
 
 enum class KernelClass {
-	Scalar, /* GEMV with in-TG R_out^-1 */
+	Scalar, /* Coalesced GEMV (+ fitq_rotate_out epilogue when rot_out > 1) */
 	Mma,    /* Metal 3.1 simdgroup_matrix 32x64 prefill */
 	Mpp,    /* Metal 4 MetalPerformancePrimitives 64x64 prefill */
 };
@@ -709,11 +709,12 @@ int fitq_mtl_encode_matmul(const void *raw,
 		mp.unit_f32        = g.unit_f32;
 		mp.has_bias        = (bias != nil) ? 1u : 0u;
 		mp.out_signs_phase = g.so_phase;
+		mp.x_aligned16     = ((x_mm_off & 15u) == 0u) ? 1u : 0u;
 
 		if (cls == KernelClass::Scalar) {
-			const bool is_packed = (g.kind == FitqKind::Packed);
-			const uint32_t tgs_x   = is_packed ? (g.R / 8u) : ((g.R + 3u) / 4u);
-			const uint32_t threads = is_packed ? 32u : METAL_MATMUL_THREADS;
+			const bool     use_8row = (g.kind == FitqKind::Packed) && (mp.x_aligned16 != 0u);
+			const uint32_t tgs_x    = use_8row ? (g.R / 8u) : ((g.R + 3u) / 4u);
+			const uint32_t threads  = use_8row ? 32u : METAL_MATMUL_THREADS;
 			[enc setComputePipelineState:st->pso_gemv];
 			[enc setBuffer:x_mm_buf offset:static_cast<NSUInteger>(x_mm_off) atIndex:0];
 			[enc setBuffer:w.bufs[0] offset:0 atIndex:1];
@@ -1145,15 +1146,15 @@ int fitq_mtl_encode_moe_grouped_gate_up(const void *raw,
 		return -ENOTSUP;
 
 	const MetalExpertWeight &u_ref = fused_gate_up ? gate_w : up_w;
-	if (gate_w.format != WeightFormat::Fitq || u_ref.format != WeightFormat::Fitq)
+	if (!fitq_mtl_supports_expert_weight(raw, gate_w) ||
+	    (!fused_gate_up && !fitq_mtl_supports_expert_weight(raw, u_ref)))
 		return -EINVAL;
 
 	const uint64_t expected_gate_r = fused_gate_up ? static_cast<uint64_t>(d_ff_exp) * 2u
 						       : static_cast<uint64_t>(d_ff_exp);
-	if (gate_w.K != d_model || static_cast<uint64_t>(gate_w.R) != expected_gate_r ||
-	    gate_w.n_experts == 0u)
+	if (gate_w.K != d_model || static_cast<uint64_t>(gate_w.R) != expected_gate_r)
 		return -EINVAL;
-	if (!fused_gate_up && (u_ref.K != d_model || u_ref.R != d_ff_exp || u_ref.n_experts == 0u))
+	if (!fused_gate_up && (u_ref.K != d_model || u_ref.R != d_ff_exp))
 		return -EINVAL;
 
 	FitqGeom gg, ug;
@@ -1330,8 +1331,8 @@ int fitq_mtl_encode_moe_grouped_down(const void *raw,
 	const bool use_mpp = (path == MatmulPath::Mpp);
 	if (use_mpp && (!st->have_mpp || st->pso_moe_grouped_down_mpp == nil))
 		return -ENOTSUP;
-	if (down_w.format != WeightFormat::Fitq || down_w.K != d_ff_exp || down_w.R != d_model ||
-	    down_w.n_experts == 0u)
+	if (!fitq_mtl_supports_expert_weight(raw, down_w) ||
+	    down_w.K != d_ff_exp || down_w.R != d_model)
 		return -EINVAL;
 
 	FitqGeom dg;

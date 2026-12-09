@@ -821,7 +821,7 @@ kernel void matmul_fitq_gemv(device const float           *X_rot     [[buffer(0)
 	device float       *yrow = Y + ulong(tok) * ulong(p.R);
 	const uint add_bias_now  = (p.rot_out <= 1u) ? p.has_bias : 0u;
 
-	if (p.kind == FITQ_KIND_PACKED) {
+	if (p.kind == FITQ_KIND_PACKED && p.x_aligned16 != 0u) {
 		const uint row0 = tgid.x * 8u;
 		if (row0 >= p.R)
 			return;

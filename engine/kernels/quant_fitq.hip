@@ -590,11 +590,11 @@ __device__ __forceinline__ void fitq_dot_8rows_wave32(const uint8_t  *W,
 						      uint32_t        lane)
 {
 	(void)w_words;
-	const uint32_t local_r = lane >> 2; /* 0..7 */
-	const uint32_t cg      = lane & 3u; /* 0..3 */
-	const uint32_t r       = row0 + local_r;
-	const float4  *x4      = reinterpret_cast<const float4 *>(x_rot);
-	float          acc     = 0.0f;
+	const uint32_t local_r     = lane >> 2; /* 0..7 */
+	const uint32_t cg          = lane & 3u; /* 0..3 */
+	const uint32_t r           = row0 + local_r;
+	const bool     x_aligned16 = (reinterpret_cast<uintptr_t>(x_rot) & 15u) == 0u;
+	float          acc         = 0.0f;
 
 	if (kind == FITQ_KIND_PACKED) {
 		const uint32_t  tr       = row0 >> 4;
@@ -602,14 +602,27 @@ __device__ __forceinline__ void fitq_dot_8rows_wave32(const uint8_t  *W,
 		const uint32_t  step     = (lr << 2) | cg;
 		const uint32_t  n_ktiles = K >> 4;
 		const uint32_t *tp       = reinterpret_cast<const uint32_t *>(W + static_cast<uint64_t>(tr) * w_row_bytes);
-		switch (code) {
-		case FITQ_CODE_T2:   acc = fitq_dot_packed_lane<FITQ_CODE_T2>(tp, x4, n_ktiles, step, cg);   break;
-		case FITQ_CODE_T2P5: acc = fitq_dot_packed_lane<FITQ_CODE_T2P5>(tp, x4, n_ktiles, step, cg); break;
-		case FITQ_CODE_T3:   acc = fitq_dot_packed_lane<FITQ_CODE_T3>(tp, x4, n_ktiles, step, cg);   break;
-		case FITQ_CODE_T3P5: acc = fitq_dot_packed_lane<FITQ_CODE_T3P5>(tp, x4, n_ktiles, step, cg); break;
-		case FITQ_CODE_T4:   acc = fitq_dot_packed_lane<FITQ_CODE_T4>(tp, x4, n_ktiles, step, cg);   break;
-		case FITQ_CODE_T5:   acc = fitq_dot_packed_lane<FITQ_CODE_T5>(tp, x4, n_ktiles, step, cg);   break;
-		default:             acc = fitq_dot_packed_lane<FITQ_CODE_T6>(tp, x4, n_ktiles, step, cg);   break;
+		if (x_aligned16) {
+			const float4 *x4 = reinterpret_cast<const float4 *>(x_rot);
+			switch (code) {
+			case FITQ_CODE_T2:   acc = fitq_dot_packed_lane<FITQ_CODE_T2>(tp, x4, n_ktiles, step, cg);   break;
+			case FITQ_CODE_T2P5: acc = fitq_dot_packed_lane<FITQ_CODE_T2P5>(tp, x4, n_ktiles, step, cg); break;
+			case FITQ_CODE_T3:   acc = fitq_dot_packed_lane<FITQ_CODE_T3>(tp, x4, n_ktiles, step, cg);   break;
+			case FITQ_CODE_T3P5: acc = fitq_dot_packed_lane<FITQ_CODE_T3P5>(tp, x4, n_ktiles, step, cg); break;
+			case FITQ_CODE_T4:   acc = fitq_dot_packed_lane<FITQ_CODE_T4>(tp, x4, n_ktiles, step, cg);   break;
+			case FITQ_CODE_T5:   acc = fitq_dot_packed_lane<FITQ_CODE_T5>(tp, x4, n_ktiles, step, cg);   break;
+			default:             acc = fitq_dot_packed_lane<FITQ_CODE_T6>(tp, x4, n_ktiles, step, cg);   break;
+			}
+		} else {
+			const float centre = fitq_centre_f32(code);
+			for (uint32_t jt = 0u; jt < n_ktiles; jt++, tp += w_words) {
+				const uint32_t qw = fitq_decode_tile_step(tp, code, step);
+				const uint32_t k  = (jt << 4) + (cg << 2);
+				acc = fmaf(x_rot[k + 0u], static_cast<float>(qw & 0xFFu)         - centre, acc);
+				acc = fmaf(x_rot[k + 1u], static_cast<float>((qw >> 8) & 0xFFu)  - centre, acc);
+				acc = fmaf(x_rot[k + 2u], static_cast<float>((qw >> 16) & 0xFFu) - centre, acc);
+				acc = fmaf(x_rot[k + 3u], static_cast<float>((qw >> 24) & 0xFFu) - centre, acc);
+			}
 		}
 		acc = wave32_sum4(acc);
 		if (cg == 0u) {
@@ -624,13 +637,25 @@ __device__ __forceinline__ void fitq_dot_8rows_wave32(const uint8_t  *W,
 	/* FITQ_KIND_PLAIN8: K % 16 == 0, R % 16 == 0, row_bytes == K */
 	const uchar4  *rp4    = reinterpret_cast<const uchar4 *>(W + static_cast<uint64_t>(r) * w_row_bytes);
 	const uint32_t n_vec4 = K >> 2;
-	for (uint32_t g = cg; g < n_vec4; g += 4u) {
-		const uchar4 u4 = rp4[g];
-		const float4 xv = x4[g];
-		acc = fmaf(xv.x, static_cast<float>(static_cast<int32_t>(u4.x) - 128), acc);
-		acc = fmaf(xv.y, static_cast<float>(static_cast<int32_t>(u4.y) - 128), acc);
-		acc = fmaf(xv.z, static_cast<float>(static_cast<int32_t>(u4.z) - 128), acc);
-		acc = fmaf(xv.w, static_cast<float>(static_cast<int32_t>(u4.w) - 128), acc);
+	if (x_aligned16) {
+		const float4 *x4 = reinterpret_cast<const float4 *>(x_rot);
+		for (uint32_t g = cg; g < n_vec4; g += 4u) {
+			const uchar4 u4 = rp4[g];
+			const float4 xv = x4[g];
+			acc = fmaf(xv.x, static_cast<float>(static_cast<int32_t>(u4.x) - 128), acc);
+			acc = fmaf(xv.y, static_cast<float>(static_cast<int32_t>(u4.y) - 128), acc);
+			acc = fmaf(xv.z, static_cast<float>(static_cast<int32_t>(u4.z) - 128), acc);
+			acc = fmaf(xv.w, static_cast<float>(static_cast<int32_t>(u4.w) - 128), acc);
+		}
+	} else {
+		for (uint32_t g = cg; g < n_vec4; g += 4u) {
+			const uchar4   u4 = rp4[g];
+			const uint32_t k  = g << 2;
+			acc = fmaf(x_rot[k + 0u], static_cast<float>(static_cast<int32_t>(u4.x) - 128), acc);
+			acc = fmaf(x_rot[k + 1u], static_cast<float>(static_cast<int32_t>(u4.y) - 128), acc);
+			acc = fmaf(x_rot[k + 2u], static_cast<float>(static_cast<int32_t>(u4.z) - 128), acc);
+			acc = fmaf(x_rot[k + 3u], static_cast<float>(static_cast<int32_t>(u4.w) - 128), acc);
+		}
 	}
 	acc = wave32_sum4(acc);
 	if (cg == 0u) {
@@ -1516,8 +1541,13 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_fitq_wmma(
 	float         *dst_g      = raw_gate + static_cast<uint64_t>(td.m_start) * R;
 	float         *dst_u      = raw_up + static_cast<uint64_t>(td.m_start) * R;
 
+	__shared__ _Float16 sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ _Float16 sh_Bg[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ _Float16 sh_Bu[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+
 	if (up_x_elem_offset == 0u) {
-		hip_wmma_gemm2_dual_block<_Float16>(
+		hip_wmma_gemm2_dual_block_lds<_Float16>(
+			sh_A, sh_Bg, sh_Bu,
 			Xg, td.m_len, K, dst_g, dst_u, R, n0, R,
 			[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
 				fitq_wmma_load_b_tile_f16(sh_B, gw, gs, n0, R, k0, K,
@@ -1531,14 +1561,16 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_fitq_wmma(
 	}
 
 	const float *Xu = X_rot + static_cast<uint64_t>(up_x_elem_offset) + static_cast<uint64_t>(td.m_start) * K;
-	hip_wmma_gemm_block<_Float16>(
+	hip_wmma_gemm_block_lds<_Float16>(
+		sh_A, sh_Bg,
 		Xg, td.m_len, K, dst_g, R, nullptr, 0u, n0, R,
 		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
 			fitq_wmma_load_b_tile_f16(sh_B, gw, gs, n0, R, k0, K,
 						  grb, gk, gc, gunit, gww, tid);
 		});
 	__syncthreads();
-	hip_wmma_gemm_block<_Float16>(
+	hip_wmma_gemm_block_lds<_Float16>(
+		sh_A, sh_Bu,
 		Xu, td.m_len, K, dst_u, R, nullptr, 0u, n0, R,
 		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
 			fitq_wmma_load_b_tile_f16(sh_B, uw, us, ur0, u_row_lim, k0, K,
