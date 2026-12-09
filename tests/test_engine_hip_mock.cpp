@@ -9278,7 +9278,12 @@ bool register_graph_signatures(void *mock)
 	       set_signature("rope_apply_ind", "ppuuuufu") == 0 &&
 	       set_signature("kv_cache_write_paged_ind", "ppppppuuuuuuuuu") == 0 &&
 	       set_signature("gqa_attention_paged_ind", "pppppppuuuuuuuuuuf") == 0 &&
-	       set_signature("gqa_attention_paged_splitk_ind", "pppppppuuuuuuuuuuf") == 0;
+	       set_signature("gqa_attention_paged_splitk_ind", "pppppppuuuuuuuuuuf") == 0 &&
+	       set_signature("qsa_write_raw_k_ind", "pppuu") == 0 &&
+	       set_signature("qsa_pool_keys_ind", "ppppuuuuff") == 0 &&
+	       set_signature("qsa_select_blocks_ind", "ppppppuuuuuuuf") == 0 &&
+	       set_signature("gqa_attention_sparse_ind", "pppppppppuuuuuuuuuuuuf") == 0 &&
+	       set_signature("gqa_attention_sparse_splitk_ind", "pppppppppuuuuuuuuuuuuf") == 0;
 }
 
 /* Argument index of d_step_args in the indirect kernels registered above. */
@@ -9786,18 +9791,24 @@ void test_hip_graph_disabled_and_ineligible(const std::string &mock_lib_path,
 
 	/* 2. An HSACO without the indirect decode kernels: graphs are off, inference runs on the eager kernels. */
 	reset_state();
-	std::vector<int> ind_slots;
+	std::vector<int> core_ind_slots;
+	std::vector<int> qsa_ind_slots;
 	{
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
 		CHECK(hip != nullptr);
 		for (int i = 0; i < s->get_fn_calls; i++) {
 			const std::string nm = function_name(i);
-			if (legacy_kernel_name(nm) != nm)
-				ind_slots.push_back(i);
+			if (legacy_kernel_name(nm) != nm) {
+				if (nm.rfind("qsa_", 0) == 0 || nm.rfind("gqa_attention_sparse", 0) == 0)
+					qsa_ind_slots.push_back(i);
+				else
+					core_ind_slots.push_back(i);
+			}
 		}
 	}
-	CHECK_EQ(ind_slots.size(), 4u); /* rope, KV write, attention, Split-K attention */
-	for (int slot : ind_slots) {
+	CHECK_EQ(core_ind_slots.size(), 4u); /* rope, KV write, attention, Split-K attention */
+	CHECK_EQ(qsa_ind_slots.size(), 5u);  /* qsa write/pool/select, sparse attn, sparse Split-K attn */
+	for (int slot : core_ind_slots) {
 		reset_state();
 		s->fail_get_fn_index = slot;
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
@@ -9839,7 +9850,11 @@ void test_hip_graph_disabled_and_ineligible(const std::string &mock_lib_path,
 		CHECK_EQ(s->captures, 1);
 	}
 
-	/* 5. QSA layers pick blocks and write indexer keys from the host position: they are never captured. */
+	/*
+	 * 5. QSA + PLE layers capture via indirect QSA decode kernels: dense steps (pos + 1 <= indexer_top_k)
+	 *    share one captured graph, crossing indexer_top_k captures a sparse-mode graph that replays on
+	 *    subsequent tokens, and missing any indirect QSA kernel falls back to eager decode cleanly.
+	 */
 	TempFile qsa_tf;
 	write_minimal_qwen4exp_ple_qsa_gguf(qsa_tf, 64u);
 	GgufFile    qsa_gguf;
@@ -9853,15 +9868,64 @@ void test_hip_graph_disabled_and_ineligible(const std::string &mock_lib_path,
 		CHECK(hip->load_model(qsa_gguf, qsa_cfg, 0u, 1u, true, true) == 0);
 		CHECK(hip->alloc_state_paged(KvPoolConfig{64u, 1u, 64u, KvCacheType::F16, KvCacheType::F16}) == 0);
 		const int32_t tok = 5;
+		/* pos = 0, 1: end_pos <= indexer_top_k (2) -> dense QSA graph (capture once, replay once). */
 		for (uint32_t pos = 0u; pos < 2u; pos++) {
 			s->launch_log_count = 0;
+			s->graph_node_log_count = 0;
 			CHECK(hip->set_ple_tokens_slot(0u, &tok, pos, 1u) == 0);
 			CHECK(hip->embed_tokens(&tok, 1u) == 0);
 			CHECK(hip->run_layer_range_slot(0u, 1u, 0u, pos, 1u) == 0);
-			CHECK_EQ(s->capture_begin_calls, 0);
-			CHECK_EQ(count_kernel(host_launches(s), "qsa_write_raw_k"), 1);
-			CHECK_EQ(count_kernel(host_launches(s), "rope_apply_ind"), 0);
+			CHECK_EQ(s->captures, 1);
+			CHECK_EQ(s->graph_launches, static_cast<int>(pos + 1u));
+			if (pos == 0u) {
+				const auto nodes = graph_nodes(s);
+				CHECK_EQ(count_kernel(nodes, "qsa_write_raw_k_ind"), 1);
+				CHECK_EQ(count_kernel(nodes, "qsa_pool_keys_ind"), 1);
+				CHECK_EQ(count_kernel(nodes, "qsa_select_blocks_ind"), 0);
+				CHECK_EQ(count_kernel(nodes, "rope_apply_ind"), 2);
+			} else {
+				CHECK_EQ(count_kernel(host_launches(s), "qsa_write_raw_k"), 0);
+			}
 		}
+		/* pos = 2, 3: end_pos > indexer_top_k (2) -> sparse QSA graph (capture once, replay once). */
+		for (uint32_t pos = 2u; pos < 4u; pos++) {
+			s->launch_log_count = 0;
+			s->graph_node_log_count = 0;
+			CHECK(hip->set_ple_tokens_slot(0u, &tok, pos, 1u) == 0);
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			CHECK(hip->run_layer_range_slot(0u, 1u, 0u, pos, 1u) == 0);
+			CHECK_EQ(s->captures, 2);
+			CHECK_EQ(s->graph_launches, static_cast<int>(pos + 1u));
+			if (pos == 2u) {
+				const auto nodes = graph_nodes(s);
+				CHECK_EQ(count_kernel(nodes, "qsa_write_raw_k_ind"), 1);
+				CHECK_EQ(count_kernel(nodes, "qsa_pool_keys_ind"), 1);
+				CHECK_EQ(count_kernel(nodes, "qsa_select_blocks_ind"), 1);
+				CHECK_EQ(count_kernel(nodes, "rope_apply_ind"), 3);
+				CHECK_EQ(count_kernel(nodes, "gqa_attention_sparse_ind") +
+					 count_kernel(nodes, "gqa_attention_sparse_splitk_ind"), 1);
+			}
+		}
+		CHECK(hip->sync() == 0);
+	}
+	CHECK_EQ(s->active_allocs, 0);
+
+	/* Missing any indirect QSA kernel leaves QSA layers eager while keeping non-QSA graphs working. */
+	for (int slot : qsa_ind_slots) {
+		reset_state();
+		s->fail_get_fn_index = slot;
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(qsa_gguf, qsa_cfg, 0u, 1u, true, true) == 0);
+		CHECK(hip->alloc_state_paged(KvPoolConfig{64u, 1u, 64u, KvCacheType::F16, KvCacheType::F16}) == 0);
+		const int32_t tok = 5;
+		s->launch_log_count = 0;
+		CHECK(hip->set_ple_tokens_slot(0u, &tok, 0u, 1u) == 0);
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, 1u) == 0);
+		CHECK_EQ(s->capture_begin_calls, 0);
+		CHECK_EQ(count_kernel(host_launches(s), "qsa_write_raw_k"), 1);
+		CHECK_EQ(count_kernel(host_launches(s), "rope_apply_ind"), 0);
 		CHECK(hip->sync() == 0);
 	}
 	CHECK_EQ(s->active_allocs, 0);

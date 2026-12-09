@@ -417,7 +417,9 @@ inline uint32_t choose_split_k(uint32_t max_seq,
  * graph was keyed with.
  */
 struct GraphDecodeStep {
-	uint32_t n_splits = 1u;
+	uint32_t n_splits     = 1u;
+	uint32_t qsa_n_splits = 1u;
+	bool     qsa_sparse   = false;
 };
 
 /* -------------------------------------------------------------------------- */
@@ -2920,7 +2922,25 @@ private:
 					     spec.name);
 				for (const auto &cleared : kGraphSpecs)
 					this->*(cleared.slot) = nullptr;
+				qsa_graph_ready_ = false;
 				return false;
+			}
+		}
+		static const KernelSpec kQsaGraphSpecs[] = {
+			{"qsa_write_raw_k_ind",             &HipBackend::fn_qsa_write_raw_ind_},
+			{"qsa_pool_keys_ind",               &HipBackend::fn_qsa_pool_ind_},
+			{"qsa_select_blocks_ind",           &HipBackend::fn_qsa_select_ind_},
+			{"gqa_attention_sparse_ind",        &HipBackend::fn_gqa_attn_sparse_ind_},
+			{"gqa_attention_sparse_splitk_ind", &HipBackend::fn_gqa_attn_sparse_splitk_ind_},
+		};
+		qsa_graph_ready_ = true;
+		for (const auto &spec : kQsaGraphSpecs) {
+			hipFunction_t &fn = this->*(spec.slot);
+			if (hip_->hipModuleGetFunction(&fn, module_, spec.name) != kHipSuccess || !fn) {
+				for (const auto &cleared : kQsaGraphSpecs)
+					this->*(cleared.slot) = nullptr;
+				qsa_graph_ready_ = false;
+				break;
 			}
 		}
 		return true;
@@ -3073,18 +3093,19 @@ private:
 	/*
 	 * A single-token decode step through a layer range replays as one graph when every kernel in it is
 	 * a static launch: graphs on, paged KV (the indirect attention kernels read block tables), no
-	 * recurrent history ring (its cursor is a host-advanced kernel argument) and no QSA or PLE layer
-	 * (their launch arguments follow the host position). MLA decode always runs eagerly: its kernels have no
-	 * indirect variants.
+	 * recurrent history ring (its cursor is a host-advanced kernel argument), and indirect QSA kernels
+	 * present whenever the range contains QSA layers. PLE layers use pre-uploaded ple_emb_buf_ and
+	 * slot-keyed conv state (static per slot when rec_history_enabled_ is false and lookup is enabled).
+	 * MLA decode always runs eagerly: its kernels have no indirect variants.
 	 */
 	bool graph_decode_eligible(uint32_t layer_start, uint32_t layer_end, uint32_t n_tokens) const
 	{
 		if (!graph_enabled() || n_tokens != 1u || !state_coord_.has_paged_kv() || rec_history_enabled_ ||
-		    cfg_.uses_mla())
+		    cfg_.uses_mla() || scope_disable_lookup_slot())
 			return false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const HipLayerWeights &lw = layers_[l - layer_start_];
-			if (lw.has_qsa || lw.has_ple)
+			if (lw.has_qsa && !qsa_graph_ready_)
 				return false;
 		}
 		return true;
@@ -3146,16 +3167,33 @@ private:
 		if (rc != 0)
 			return rc;
 
-		const GraphDecodeStep mode{range_has_full_attn(layer_start, layer_end)
-						   ? attention_split_count(1u, pos + 1u) : 1u};
+		bool     has_dense_full_attn = false;
+		bool     has_active_qsa      = false;
+		uint32_t max_qsa_kpool       = 0u;
+		for (uint32_t l = layer_start; l < layer_end; l++) {
+			const HipLayerWeights &lw = layers_[l - layer_start_];
+			if (lw.kind != LayerKind::FullAttention)
+				continue;
+			if (lw.has_qsa && should_run_qsa_sparse(lw, pos + 1u)) {
+				has_active_qsa = true;
+				if (lw.qsa_kpool > max_qsa_kpool)
+					max_qsa_kpool = lw.qsa_kpool;
+			} else {
+				has_dense_full_attn = true;
+			}
+		}
+		const uint32_t dense_splits = has_dense_full_attn ? attention_split_count(1u, pos + 1u) : 1u;
+		const uint32_t qsa_splits   = has_active_qsa
+						      ? attention_split_count(1u, std::min<uint32_t>(pos + 1u, cfg_.indexer_top_k + max_qsa_kpool))
+						      : 1u;
+		const GraphDecodeStep mode{dense_splits, qsa_splits, has_active_qsa};
 		HipGraphKey key{};
 		key.v_start     = layer_start;
 		key.v_end       = layer_end;
 		key.slot_id     = slot_id;
 		key.matmul_path = static_cast<uint32_t>(active_matmul_path());
 		key.kv_gen      = graph_gen_;
-		key.shape       = mode.n_splits;
-
+		key.shape       = mode.n_splits | (mode.qsa_n_splits << 8) | (mode.qsa_sparse ? (1u << 16) : 0u);
 		/* A recording starts from an idle stream. */
 		if (stream_dirty_ && graph_cache_.needs_capture(key)) {
 			rc = sync();
@@ -5583,7 +5621,8 @@ private:
 				   uint32_t pos,
 				   uint32_t qsa_kpool,
 				   uint32_t n_sel_blk,
-				   bool has_output_gate) const
+				   bool has_output_gate,
+				   const GraphDecodeStep *ind = nullptr) const
 	{
 		const uint32_t nh         = cfg_.n_heads;
 		const uint32_t nkvh       = cfg_.n_kv_heads;
@@ -5599,11 +5638,21 @@ private:
 		void *gate_p              = has_output_gate ? gate_in : dummy_buf_;
 
 		const uint32_t eff_attend = std::min<uint32_t>(pos + n_tokens, cfg_.indexer_top_k + qsa_kpool);
-		const uint32_t n_splits   = fn_gqa_attn_sparse_splitk_
-					    ? attention_split_count(n_tokens, eff_attend)
-					    : 1u;
+		const uint32_t n_splits   = ind
+					    ? ind->qsa_n_splits
+					    : (fn_gqa_attn_sparse_splitk_
+						       ? attention_split_count(n_tokens, eff_attend)
+						       : 1u);
 
 		if (n_splits <= 1u) {
+			if (ind) {
+				return launch(fn_gqa_attn_sparse_ind_, nh, n_tokens, 128u, sh,
+					      q_in, k_pool, v_pool, block_table_buf_, gate_p,
+					      qsa_sel_blocks_buf_, qsa_sel_counts_buf_, out_buf,
+					      d_step_args_, n_tokens, nh, nkvh, hd,
+					      max_blks, kv_tk, kv_tv, k_rb, v_rb,
+					      has_gate, qsa_kpool, n_sel_blk, attn_scale);
+			}
 			return launch(fn_gqa_attn_sparse_, nh, n_tokens, 128u, sh,
 				      q_in, k_pool, v_pool, block_table_buf_, gate_p,
 				      qsa_sel_blocks_buf_, qsa_sel_counts_buf_, out_buf,
@@ -5612,13 +5661,24 @@ private:
 				      has_gate, qsa_kpool, n_sel_blk, attn_scale);
 		}
 
-		int rc = launch3d(fn_gqa_attn_sparse_splitk_, nh, n_tokens, n_splits, 128u, sh,
-				  q_in, k_pool, v_pool, block_table_buf_,
-				  qsa_sel_blocks_buf_, qsa_sel_counts_buf_,
-				  splitk_o_buf_, splitk_ml_buf_,
-				  n_tokens, nh, nkvh, hd, slot_id, pos,
-				  max_blks, kv_tk, kv_tv, k_rb, v_rb,
-				  qsa_kpool, n_sel_blk, n_splits, attn_scale);
+		int rc = 0;
+		if (ind) {
+			rc = launch3d(fn_gqa_attn_sparse_splitk_ind_, nh, n_tokens, n_splits, 128u, sh,
+				      q_in, k_pool, v_pool, block_table_buf_,
+				      qsa_sel_blocks_buf_, qsa_sel_counts_buf_,
+				      splitk_o_buf_, splitk_ml_buf_,
+				      d_step_args_, n_tokens, nh, nkvh, hd,
+				      max_blks, kv_tk, kv_tv, k_rb, v_rb,
+				      qsa_kpool, n_sel_blk, n_splits, attn_scale);
+		} else {
+			rc = launch3d(fn_gqa_attn_sparse_splitk_, nh, n_tokens, n_splits, 128u, sh,
+				      q_in, k_pool, v_pool, block_table_buf_,
+				      qsa_sel_blocks_buf_, qsa_sel_counts_buf_,
+				      splitk_o_buf_, splitk_ml_buf_,
+				      n_tokens, nh, nkvh, hd, slot_id, pos,
+				      max_blks, kv_tk, kv_tv, k_rb, v_rb,
+				      qsa_kpool, n_sel_blk, n_splits, attn_scale);
+		}
 		if (rc != 0)
 			return rc;
 		return launch(fn_gqa_splitk_reduce_, nh, n_tokens, 128u, 0u,
@@ -5697,19 +5757,39 @@ private:
 				return rc;
 			{
 				const uint32_t total = n_tokens * idx_hd;
-				rc = launch(fn_qsa_write_raw_, (total + 255u) / 256u, 1u, 256u, 0u,
-					    qsa_k_buf_, idx_raw_slot, n_tokens, idx_hd, pos);
+				if (ind) {
+					rc = launch(fn_qsa_write_raw_ind_, (total + 255u) / 256u, 1u, 256u, 0u,
+						    qsa_k_buf_, idx_raw_slot, d_step_args_, n_tokens, idx_hd);
+				} else {
+					rc = launch(fn_qsa_write_raw_, (total + 255u) / 256u, 1u, 256u, 0u,
+						    qsa_k_buf_, idx_raw_slot, n_tokens, idx_hd, pos);
+				}
 				if (rc != 0)
 					return rc;
 			}
 
 			if (lw.qsa_kpool > 0u) {
-				const uint32_t b_start = pos / lw.qsa_kpool;
-				const uint32_t b_end   = (pos + n_tokens) / lw.qsa_kpool;
-				if (b_end > b_start) {
-					rc = run_qsa_pool_range(lw, st, b_start, b_end, slot_id);
+				if (ind) {
+					const uint32_t idx_rdim = (cfg_.rotary_dim > 0u && cfg_.rotary_dim < idx_hd)
+								  ? cfg_.rotary_dim : idx_hd;
+					const unsigned int block = (idx_hd <= 128u) ? 128u : 256u;
+					const unsigned int sh    = align16_u32(static_cast<size_t>(idx_hd) * sizeof(float));
+					rc = launch(fn_qsa_pool_ind_, 1u, 1u, block, sh,
+						    idx_raw_slot,
+						    lw.idx_k_norm_w ? lw.idx_k_norm_w : dummy_buf_,
+						    idx_pool_slot, d_step_args_,
+						    lw.qsa_kpool, idx_hd, idx_rdim,
+						    lw.idx_k_norm_w ? 1u : 0u, cfg_.rms_eps, cfg_.rope_theta);
 					if (rc != 0)
 						return rc;
+				} else {
+					const uint32_t b_start = pos / lw.qsa_kpool;
+					const uint32_t b_end   = (pos + n_tokens) / lw.qsa_kpool;
+					if (b_end > b_start) {
+						rc = run_qsa_pool_range(lw, st, b_start, b_end, slot_id);
+						if (rc != 0)
+							return rc;
+					}
 				}
 			}
 
@@ -5727,10 +5807,8 @@ private:
 				const uint32_t idx_rdim = (cfg_.rotary_dim > 0u && cfg_.rotary_dim < idx_hd)
 							  ? cfg_.rotary_dim : idx_hd;
 				if (idx_rdim >= 2u) {
-					const uint32_t tot = n_tokens * idx_nh * (idx_rdim >> 1);
-					rc = launch(fn_rope_, (tot + 255u) / 256u, 1u, 256u, 0u,
-						    qsa_q_buf_, n_tokens, idx_nh, idx_hd, idx_rdim, pos,
-						    cfg_.rope_theta, 1u);
+					rc = launch_rope(qsa_q_buf_, n_tokens, idx_nh, idx_hd, idx_rdim, pos,
+							 1u, ind != nullptr);
 					if (rc != 0)
 						return rc;
 				}
@@ -5738,12 +5816,21 @@ private:
 				const uint32_t n_sel_blk = std::max<uint32_t>(1u, cfg_.indexer_top_k / lw.qsa_kpool);
 				const uint32_t max_blk   = static_cast<uint32_t>(
 					std::max<size_t>(1u, qsa_scores_max_blk_));
-				rc = launch(fn_qsa_select_, n_tokens, 1u, 256u, 0u,
-					    qsa_q_buf_, idx_pool_slot, qsa_scores_buf_,
-					    qsa_sel_blocks_buf_, qsa_sel_counts_buf_,
-					    n_tokens, pos, idx_nh, idx_hd, lw.qsa_kpool,
-					    cfg_.indexer_top_k, n_sel_blk, max_blk,
-					    1.0f / std::sqrtf(static_cast<float>(idx_hd)));
+				if (ind) {
+					rc = launch(fn_qsa_select_ind_, n_tokens, 1u, 256u, 0u,
+						    qsa_q_buf_, idx_pool_slot, qsa_scores_buf_,
+						    qsa_sel_blocks_buf_, qsa_sel_counts_buf_,
+						    d_step_args_, n_tokens, idx_nh, idx_hd, lw.qsa_kpool,
+						    cfg_.indexer_top_k, n_sel_blk, max_blk,
+						    1.0f / std::sqrtf(static_cast<float>(idx_hd)));
+				} else {
+					rc = launch(fn_qsa_select_, n_tokens, 1u, 256u, 0u,
+						    qsa_q_buf_, idx_pool_slot, qsa_scores_buf_,
+						    qsa_sel_blocks_buf_, qsa_sel_counts_buf_,
+						    n_tokens, pos, idx_nh, idx_hd, lw.qsa_kpool,
+						    cfg_.indexer_top_k, n_sel_blk, max_blk,
+						    1.0f / std::sqrtf(static_cast<float>(idx_hd)));
+				}
 				if (rc != 0)
 					return rc;
 
@@ -5751,7 +5838,7 @@ private:
 							    gate_buf_, attn_out_buf_,
 							    n_tokens, slot_id, pos,
 							    lw.qsa_kpool, n_sel_blk,
-							    lw.has_output_gate);
+							    lw.has_output_gate, ind);
 				if (rc != 0)
 					return rc;
 			}
@@ -7972,6 +8059,7 @@ private:
 	/* HIP Graph decode capture (hip_graph_cache.h) */
 	HipGraphDecodeCache graph_cache_;
 	bool                graph_ready_       = false;   /* runtime API, indirect kernels and step buffer present, no env veto */
+	bool                qsa_graph_ready_   = false;   /* indirect QSA decode kernels present in HSACO */
 	bool                graph_requested_   = true;    /* set_hip_graph_enabled (EngineOptions::enable_hip_graph) */
 	uint32_t            graph_gen_         = 0u;      /* bumped whenever a recorded graph's frozen pointers may change */
 	void               *d_step_args_       = nullptr; /* kDecodeStepArgsBufferBytes of device memory for DecodeStepArgs */
@@ -8034,6 +8122,11 @@ private:
 	hipFunction_t fn_kv_write_paged_ind_       = nullptr;
 	hipFunction_t fn_gqa_paged_ind_            = nullptr;
 	hipFunction_t fn_gqa_paged_splitk_ind_     = nullptr;
+	hipFunction_t fn_qsa_write_raw_ind_           = nullptr;
+	hipFunction_t fn_qsa_pool_ind_                = nullptr;
+	hipFunction_t fn_qsa_select_ind_              = nullptr;
+	hipFunction_t fn_gqa_attn_sparse_ind_         = nullptr;
+	hipFunction_t fn_gqa_attn_sparse_splitk_ind_  = nullptr;
 
 	/* DeepSeek-family MLA (mla_ops.hip): rope, compressed-KV commit / gather, absorbed Split-K decode, flash prefill, routing */
 	hipFunction_t fn_mla_rope_                 = nullptr;
