@@ -4,7 +4,8 @@
  * Multi-plane Metal weight descriptors (MetalWeight / MetalExpertWeight),
  * per-format MetalQuantOps vtable, and MetalQuantRegistry owning all
  * quantized compute pipelines for WeightFormat::GgmlBlock,
- * WeightFormat::MlxAffine, WeightFormat::Fp8Block2D, and WeightFormat::Exl3
+ * WeightFormat::MlxAffine, WeightFormat::Fp8Block2D, WeightFormat::Exl3,
+ * WeightFormat::Fp4, and WeightFormat::Fitq
  * (-fno-objc-arc, explicit manual retain/release).
  */
 #ifndef CINDER_ENGINE_METAL_QUANT_OPS_H
@@ -426,6 +427,7 @@ private:
 	void    *fp8_state_  = nullptr;
 	void    *exl3_state_ = nullptr;
 	void    *fp4_state_  = nullptr;
+	void    *fitq_state_ = nullptr;
 	bool     metal4_mpp_ = false;
 };
 
