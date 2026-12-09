@@ -880,22 +880,30 @@ public:
 		min_qsa_kpool_       = manifest.min_qsa_kpool;
 		max_d_ff_            = manifest.max_d_ff;
 		max_d_ff_shared_     = manifest.max_d_ff_shared;
-		ple_table_bundle_    = WeightBundle{};
-		ple_table_scratch_.clear();
-		ple_table_rows_      = 0u;
+		ple_table_.clear();
+		ple_table_shard_scratch_.clear();
 		ple_table_scale_     = 1.0f;
 
 		if (manifest.has_ple_table) {
-			rc = gguf.materialize_bundle(*manifest.ple_table, ple_table_scratch_,
-						     ple_table_bundle_, nullptr);
+			const size_t n_shards = manifest.ple_table_shards.size();
+			if (n_shards == 0u) {
+				rc = -EINVAL;
+				goto fail;
+			}
+			std::vector<WeightBundle> shards(n_shards);
+			std::vector<uint64_t> shard_rows(n_shards, 0u);
+			ple_table_shard_scratch_.resize(n_shards);
+			for (size_t s = 0u; s < n_shards; s++) {
+				const TensorView *st = manifest.ple_table_shards[s];
+				rc = gguf.materialize_bundle(*st, ple_table_shard_scratch_[s],
+							     shards[s], nullptr);
+				if (rc != 0)
+					goto fail;
+				shard_rows[s] = st->dims[1];
+			}
+			rc = ple_table_.init(std::move(shards), shard_rows.data(), cfg_.ple_head_dim);
 			if (rc != 0)
 				goto fail;
-			rc = validate_materialized_weight_bundle(ple_table_bundle_,
-								 cfg_.ple_head_dim,
-								 manifest.ple_table->dims[1]);
-			if (rc != 0)
-				goto fail;
-			ple_table_rows_  = manifest.ple_table->dims[1];
 			ple_table_scale_ = manifest.ple_table_scale;
 		}
 
@@ -1304,17 +1312,18 @@ public:
 		const size_t total_floats = n_ple_layers * static_cast<size_t>(scratch_tokens_) * emb_dim;
 		host_ple_emb_.assign(total_floats, 0.0f);
 
-		if (ple_table_bundle_.materialized && ple_table_bundle_.n_planes > 0u && ple_table_rows_ > 0u) {
+		if (ple_table_.valid()) {
 			for (size_t pl_idx = 0; pl_idx < n_ple_layers; pl_idx++) {
 				float *layer_dst = host_ple_emb_.data() +
 						   pl_idx * static_cast<size_t>(scratch_tokens_) * emb_dim;
 				for (uint32_t t = 0u; t < n_items; t++) {
 					if (scope_disable_lookup_item(t))
 						continue;
-					rc = gather_ple_ngram_embeddings_bundle(
+					rc = gather_ple_ngram_embeddings_table(
 						cfg_, ple_token_history_slots_[items[t].slot_id],
-						items[t].pos, 1u, pl_idx, ple_table_bundle_,
-						ple_table_rows_, ple_table_scale_,
+						items[t].pos, 1u, pl_idx,
+						ple_table_,
+						ple_table_scale_,
 						layer_dst + static_cast<size_t>(t) * emb_dim);
 					if (rc != 0)
 						return rc;
@@ -3644,9 +3653,8 @@ private:
 		free_dev(mtp_h_buf_);
 		mtp_h_cap_           = 0u;
 
-		ple_table_bundle_    = WeightBundle{};
-		ple_table_scratch_.clear();
-		ple_table_rows_      = 0u;
+		ple_table_.clear();
+		ple_table_shard_scratch_.clear();
 		ple_table_scale_     = 1.0f;
 
 		free_dev(mtp_.enorm_w);
@@ -4918,9 +4926,17 @@ private:
 			    (rc = upload_f32_tensor(m.full_attn.k_norm, cfg_.head_dim, lw.attn_k_norm_w)) != 0)
 				return rc;
 			if (m.full_attn.qsa.present) {
-				if ((rc = upload_matrix_weight(*m.full_attn.qsa.idx_q, lw.idx_q)) != 0 ||
-				    (rc = upload_matrix_weight(*m.full_attn.qsa.idx_k, lw.idx_k)) != 0)
-					return rc;
+				if (m.full_attn.qsa.fused_qk) {
+					const uint64_t idx_q_out = static_cast<uint64_t>(cfg_.indexer_n_heads) *
+								   cfg_.indexer_head_dim;
+					if ((rc = upload_matrix_split_rows(*m.full_attn.qsa.idx_qk, idx_q_out,
+									   cfg_.indexer_head_dim, lw.idx_q, lw.idx_k)) != 0)
+						return rc;
+				} else {
+					if ((rc = upload_matrix_weight(*m.full_attn.qsa.idx_q, lw.idx_q)) != 0 ||
+					    (rc = upload_matrix_weight(*m.full_attn.qsa.idx_k, lw.idx_k)) != 0)
+						return rc;
+				}
 				if (m.full_attn.qsa.idx_q_norm &&
 				    (rc = upload_f32_tensor(m.full_attn.qsa.idx_q_norm, cfg_.indexer_head_dim,
 							    lw.idx_q_norm_w)) != 0)
@@ -8026,11 +8042,10 @@ private:
 	bool        rec_history_enabled_   = false;
 	uint32_t    rec_history_max_slots_ = 0u;
 
-	/* Lazy host-mmap PLE table view */
-	WeightBundle                      ple_table_bundle_{};
-	std::vector<std::vector<uint8_t>> ple_table_scratch_;
-	uint64_t                          ple_table_rows_  = 0u;
-	float                             ple_table_scale_ = 1.0f;
+	/* Lazy host-mmap PLE table view (single or sharded, pre-validated, NEVER uploaded to VRAM) */
+	PleShardedTable                                ple_table_;
+	std::vector<std::vector<std::vector<uint8_t>>> ple_table_shard_scratch_;
+	float                                          ple_table_scale_ = 1.0f;
 	std::vector<std::vector<int32_t>> ple_token_history_slots_;
 
 	/* VRAM weights & states */

@@ -136,10 +136,49 @@ int validate_materialized_weight_bundle(const WeightBundle &wb,
 					uint64_t expected_out);
 
 /*
+ * Pre-validated host-side view of a single or multi-shard PLE n-gram embedding table.
+ * Built once at load_model() time so per-token gathers perform O(log n_shards) lookup
+ * with zero redundant bundle validation or heap allocations on the hot path.
+ */
+struct PleShardedTable {
+	std::vector<WeightBundle>        shards;
+	std::vector<uint64_t>            shard_ends;
+	std::vector<const QuantCpuOps *> shard_ops;
+	uint64_t                         head_dim   = 0u;
+	uint64_t                         total_rows = 0u;
+
+	void clear();
+	bool valid() const { return !shards.empty() && total_rows > 0u; }
+	int  init(std::vector<WeightBundle> &&in_shards,
+		  const uint64_t *shard_rows,
+		  uint64_t expected_head_dim);
+};
+
+/*
  * Format-agnostic PLE n-gram embedding gather: hashes token history per PLE
  * layer and head, then dequantizes each selected row via QuantCpuOps::dequant_row
  * so GGUF, MLX, FP8, FP4, EXL3, and FITQ (int8row / packedrow) tables share one path.
  */
+int gather_ple_ngram_embeddings_table(const ModelConfig &cfg,
+				      const std::vector<int32_t> &tok_hist,
+				      uint32_t pos,
+				      uint32_t n_tokens,
+				      size_t ple_layer_idx,
+				      const PleShardedTable &table,
+				      float table_scale,
+				      float *dst_out);
+
+int gather_ple_ngram_embeddings_sharded(const ModelConfig &cfg,
+					const std::vector<int32_t> &tok_hist,
+					uint32_t pos,
+					uint32_t n_tokens,
+					size_t ple_layer_idx,
+					const WeightBundle *shard_bundles,
+					const uint64_t *shard_rows,
+					size_t n_shards,
+					float table_scale,
+					float *dst_out);
+
 int gather_ple_ngram_embeddings_bundle(const ModelConfig &cfg,
 				       const std::vector<int32_t> &tok_hist,
 				       uint32_t pos,
