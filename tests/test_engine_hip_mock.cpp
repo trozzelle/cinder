@@ -20,12 +20,14 @@
 #include "gguf.h"
 #include "hip_graph_cache.h"
 #include "hip_quant_exl3.h"
+#include "hip_quant_fitq.h"
 #include "hip_quant_fp4.h"
 #include "hip_quant_ops.h"
 #include "json.h"
 #include "mock_hip.h"
 #include "model_store.h"
 #include "quant_exl3.h"
+#include "quant_fitq.h"
 #include "quant_format.h"
 #include "quant_fp4.h"
 
@@ -90,7 +92,7 @@ int g_failures = 0;
 /*
  * Symbol-table layout of HipQuantRegistry::load_functions: every handler requests its names in
  * order, scalar kernels first, then the matrix-core (WMMA / grouped) ones.
- *   GGML 53 scalar + 51 WMMA + 17 SiTU + 17 grouped SiTU, MLX 20 + 18, FP8 5 + 6, EXL3 30, FP4 6 = 223 symbols.
+ *   GGML 53 scalar + 51 WMMA + 17 SiTU + 17 grouped SiTU, MLX 20 + 18, FP8 5 + 6, EXL3 30, FP4 6, FITQ 9 = 232 symbols.
  */
 constexpr size_t kSymGgmlWmma     = 53u;
 constexpr size_t kSymGgmlSitu     = 104u;
@@ -101,7 +103,8 @@ constexpr size_t kSymFp8          = 176u;
 constexpr size_t kSymFp8Wmma      = 181u;
 constexpr size_t kSymExl3         = 187u;
 constexpr size_t kSymFp4          = 217u;
-constexpr size_t kSymTotal        = 223u;
+constexpr size_t kSymFitq         = 223u;
+constexpr size_t kSymTotal        = 232u;
 
 struct TempFile {
 	std::string path;
@@ -1105,7 +1108,7 @@ void test_hip_quant_registry()
 		CHECK(reg.launch_matmul(lc, fake_ptr(0x200u), 1u, gg_w, nullptr, fake_ptr(0x300u)) == -EINVAL);
 	}
 
-	/* Full load resolves 53 + 51 + 17 + 17 GGML, 20 + 18 MLX, 5 + 6 FP8, 30 EXL3 and 6 FP4 = 223 quant symbols */
+	/* Full load resolves 53 + 51 + 17 + 17 GGML, 20 + 18 MLX, 5 + 6 FP8, 30 EXL3, 6 FP4 and 9 FITQ = 232 quant symbols */
 	MockLoader loader;
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
 	CHECK(loader.names.size() == kSymTotal);
@@ -1154,6 +1157,15 @@ void test_hip_quant_registry()
 	CHECK(loader.names[kSymFp4 + 3u] == "moe_down_weighted_reduce_fp4");
 	CHECK(loader.names[kSymFp4 + 4u] == "moe_grouped_gate_up_swiglu_fp4_wmma");
 	CHECK(loader.names[kSymFp4 + 5u] == "moe_grouped_down_fp4_wmma");
+	CHECK(loader.names[kSymFitq] == "fitq_rotate_in");
+	CHECK(loader.names[kSymFitq + 1u] == "fitq_rotate_out");
+	CHECK(loader.names[kSymFitq + 2u] == "embed_lookup_fitq_int8row");
+	CHECK(loader.names[kSymFitq + 3u] == "embed_lookup_fitq_packedrow");
+	CHECK(loader.names[kSymFitq + 4u] == "matmul_fitq_gemv");
+	CHECK(loader.names[kSymFitq + 5u] == "matmul_fitq_wmma");
+	CHECK(loader.names[kSymFitq + 6u] == "fitq_rotate_in_moe");
+	CHECK(loader.names[kSymFitq + 7u] == "moe_gate_up_swiglu_fitq");
+	CHECK(loader.names[kSymFitq + 8u] == "moe_down_weighted_reduce_fitq");
 
 	cap.loader = &loader;
 
@@ -5864,6 +5876,789 @@ void test_hip_fp4_registry()
 	}
 }
 
+/* Native FITQ v1.0 (Packed t2..t6, Plain8, Int8Row, PackedRow, uniform & mixed MoE) HIP handler & registry tests */
+void test_hip_fitq_registry()
+{
+	std::printf("[test_hip_fitq_registry]\n");
+
+	static const char *const kFitqSymbols[9] = {
+		"fitq_rotate_in",
+		"fitq_rotate_out",
+		"embed_lookup_fitq_int8row",
+		"embed_lookup_fitq_packedrow",
+		"matmul_fitq_gemv",
+		"matmul_fitq_wmma",
+		"fitq_rotate_in_moe",
+		"moe_gate_up_swiglu_fitq",
+		"moe_down_weighted_reduce_fitq",
+	};
+
+	struct MockLoader {
+		std::vector<std::string> names;
+		int                      fail_at = -1;
+	};
+	auto mock_get_fn = [](void *ctx, const char *name, hipFunction_t &out) -> int {
+		auto *l = static_cast<MockLoader *>(ctx);
+		if (l->fail_at >= 0 && static_cast<int>(l->names.size()) == l->fail_at)
+			return -ENOENT;
+		l->names.emplace_back(name);
+		out = reinterpret_cast<hipFunction_t>(static_cast<uintptr_t>(l->names.size()));
+		return 0;
+	};
+
+	struct FakeDevCtx {
+		int  allocs     = 0;
+		int  frees      = 0;
+		bool fail_alloc = false;
+	};
+	auto fake_alloc_upload = [](void *raw, const void *src, size_t nbytes, void *&out_dev) -> int {
+		auto *c = static_cast<FakeDevCtx *>(raw);
+		if (c->fail_alloc || !src || nbytes == 0u)
+			return -ENOMEM;
+		c->allocs++;
+		out_dev = reinterpret_cast<void *>(
+			static_cast<uintptr_t>(0xD00000u + static_cast<uintptr_t>(c->allocs) * 0x1000u));
+		return 0;
+	};
+	auto fake_free_dev = [](void *raw, void *ptr) {
+		auto *c = static_cast<FakeDevCtx *>(raw);
+		if (ptr)
+			c->frees++;
+	};
+
+	struct FitqLaunchRec {
+		std::string           name;
+		unsigned int          gx = 0u, gy = 0u, gz = 0u;
+		unsigned int          bx = 0u, by = 0u, bz = 0u;
+		unsigned int          shared = 0u;
+		std::vector<uint64_t> args;
+	};
+	struct FitqCapture {
+		const MockLoader          *loader = nullptr;
+		std::vector<FitqLaunchRec> launches;
+	};
+	auto fitq_capture_launch = [](void *ctx,
+				      hipFunction_t fn,
+				      unsigned int gx, unsigned int gy, unsigned int gz,
+				      unsigned int bx, unsigned int by, unsigned int bz,
+				      unsigned int shared_bytes,
+				      void **params) -> int {
+		auto           &cap = *static_cast<FitqCapture *>(ctx);
+		const uintptr_t h   = reinterpret_cast<uintptr_t>(fn);
+		const std::string name =
+			(cap.loader && h >= 1u && h <= cap.loader->names.size())
+				? cap.loader->names[h - 1u]
+				: std::string("<unknown>");
+		const char *sig = "";
+		if (name == "fitq_rotate_in")
+			sig = "pppuuuu";
+		else if (name == "fitq_rotate_out")
+			sig = "pppuuuu";
+		else if (name == "embed_lookup_fitq_int8row")
+			sig = "ppppuuuuu";
+		else if (name == "embed_lookup_fitq_packedrow")
+			sig = "ppppuuuuuuu";
+		else if (name == "matmul_fitq_gemv")
+			sig = "ppppppuuuuuuuuuu";
+		else if (name == "matmul_fitq_wmma")
+			sig = "pppppuuuuuuuuuu";
+		else if (name == "fitq_rotate_in_moe")
+			sig = "pppppqq" "uuuuuuuuuu";
+		else if (name == "moe_gate_up_swiglu_fitq")
+			sig = "pppppppppqqqqqq" "uuuuuuuuuuuuuuuuuu";
+		else if (name == "moe_down_weighted_reduce_fitq")
+			sig = "pppppppqqq" "uuuuuuuuuuuu";
+
+		FitqLaunchRec rec;
+		rec.name   = name;
+		rec.gx     = gx;
+		rec.gy     = gy;
+		rec.gz     = gz;
+		rec.bx     = bx;
+		rec.by     = by;
+		rec.bz     = bz;
+		rec.shared = shared_bytes;
+		for (size_t i = 0u; sig[i] != '\0'; i++) {
+			if (sig[i] == 'p')
+				rec.args.push_back(reinterpret_cast<uintptr_t>(*static_cast<void *const *>(params[i])));
+			else if (sig[i] == 'u')
+				rec.args.push_back(*static_cast<const uint32_t *>(params[i]));
+			else
+				rec.args.push_back(*static_cast<const uint64_t *>(params[i]));
+		}
+		cap.launches.push_back(std::move(rec));
+		return 0;
+	};
+
+	auto fptr = [](uintptr_t v) -> void * { return reinterpret_cast<void *>(v); };
+	auto uptr = [](uintptr_t v) -> uint64_t { return static_cast<uint64_t>(v); };
+	auto f32_bits = [](float f) -> uint32_t {
+		uint32_t u = 0u;
+		std::memcpy(&u, &f, sizeof(u));
+		return u;
+	};
+
+	/* 1. Built-in WeightFormat::Fitq registration + kMaxEntries saturation (6 built-in + 2 custom = 8, 9th => -ENOSPC) */
+	{
+		HipQuantRegistry r;
+		const HipQuantOps *found = r.find(WeightFormat::Fitq);
+		CHECK(found != nullptr);
+		CHECK_EQ_STR(found->name, "fitq");
+		CHECK(!r.supports_grouped_moe(WeightFormat::Fitq));
+
+		auto noop_load  = [](void *, void *, HipQuantGetFn, const HipQuantDeviceOps *) { return 0; };
+		auto noop_reset = [](void *, const HipQuantDeviceOps *) {};
+		auto noop_val   = [](const WeightBundle &, uint32_t, uint32_t, bool) { return 0; };
+		auto noop_emb   = [](const void *, const HipQuantLaunchCtx &, const HipWeight &, void *, void *,
+				     uint32_t, uint32_t, int32_t) { return 0; };
+		auto noop_mm    = [](const void *, const HipQuantLaunchCtx &, void *, uint32_t, const HipWeight &,
+				     void *, void *) { return 0; };
+		auto noop_gu    = [](const void *, const HipQuantLaunchCtx &, void *, const HipExpertWeight &,
+				     const HipExpertWeight &, bool, void *, void *, uint32_t, uint32_t, uint32_t,
+				     uint32_t, uint32_t, uint32_t) { return 0; };
+		auto noop_dn    = [](const void *, const HipQuantLaunchCtx &, void *, const HipExpertWeight &,
+				     void *, void *, void *, uint32_t, uint32_t, uint32_t, uint32_t,
+				     uint32_t, uint32_t) { return 0; };
+		auto make_custom = [&](WeightFormat fmt, const char *nm) {
+			HipQuantOps o{};
+			o.format = fmt;
+			o.name   = nm;
+			o.load_functions     = noop_load;
+			o.reset              = noop_reset;
+			o.validate_bundle    = noop_val;
+			o.launch_embed       = noop_emb;
+			o.launch_matmul      = noop_mm;
+			o.launch_moe_gate_up = noop_gu;
+			o.launch_moe_down    = noop_dn;
+			return o;
+		};
+		int dummy_st = 0;
+		CHECK(r.register_ops(make_custom(static_cast<WeightFormat>(91u), "custom_slot7"), &dummy_st) == 0);
+		CHECK(r.register_ops(make_custom(static_cast<WeightFormat>(92u), "custom_slot8"), &dummy_st) == 0);
+		CHECK(r.register_ops(make_custom(static_cast<WeightFormat>(93u), "custom_overflow"), &dummy_st) == -ENOSPC);
+	}
+
+	/* 2. Symbol order + direct/registry partial-failure rollback + zero-leak reset() */
+	FakeDevCtx        dev_ctx{};
+	HipQuantDeviceOps dev_ops{&dev_ctx, fake_alloc_upload, fake_free_dev};
+	FitqCapture       cap{};
+	HipQuantRegistry  reg;
+	MockLoader        loader;
+
+	CHECK(reg.load_functions(&loader, mock_get_fn, &dev_ops) == 0);
+	CHECK(loader.names.size() == kSymTotal);
+	/* FITQ scratch is lazily allocated; load_functions adds 0 allocs beyond EXL3's 1 eager alloc */
+	CHECK(dev_ctx.allocs == 1 && dev_ctx.frees == 0);
+	for (size_t i = 0u; i < 9u; i++) {
+		CHECK_EQ_STR(loader.names[kSymFitq + i], kFitqSymbols[i]);
+		for (size_t j = 0u; j < i; j++)
+			CHECK(loader.names[kSymFitq + i] != loader.names[kSymFitq + j]);
+	}
+
+	auto make_fitq_packed = [&](uint32_t K, uint32_t R, FitqCode code,
+				    uint32_t ri_log2, uint32_t ro_log2,
+				    bool has_si, bool has_so) -> HipWeight {
+		const FitqCodeSpec *sp = fitq_code_spec(code);
+		const uint32_t      W  = sp ? sp->W : 32u;
+		HipWeight           w{};
+		w.format       = WeightFormat::Fitq;
+		w.type         = GgmlType::Unknown;
+		w.bits         = sp ? sp->bits_half / 2u : 4u;
+		w.format_flags = fitq_pack_flags(FitqKind::Packed, code, ri_log2, ro_log2, has_si, has_so, false);
+		w.format_meta[0] = fitq_pack_meta0(f32_bits(0.5f), W);
+		w.n_planes     = fitq_expected_n_planes(w.format_flags);
+		w.K            = K;
+		w.R            = R;
+		w.plane_layouts[0] = PlaneLayout::Tiled2D;
+		w.plane_dtypes[0]  = PlaneDtype::U32;
+		w.tile_r[0]        = 16u;
+		w.tile_k[0]        = 16u;
+		w.row_bytes[0]     = (K / 16u) * W * 4u;
+		w.plane_bytes[0]   = static_cast<size_t>(R / 16u) * w.row_bytes[0];
+		w.bufs[0]          = fptr(0x1000u);
+		w.plane_layouts[1] = PlaneLayout::OutputVec;
+		w.plane_dtypes[1]  = PlaneDtype::F16;
+		w.tile_r[1]        = 1u;
+		w.tile_k[1]        = 1u;
+		w.row_bytes[1]     = 2u;
+		w.plane_bytes[1]   = static_cast<size_t>(R) * 2u;
+		w.bufs[1]          = fptr(0x2000u);
+		const uint32_t si = fitq_sign_in_plane(w.format_flags);
+		if (si < kMaxWeightPlanes) {
+			w.plane_layouts[si] = PlaneLayout::InputVec;
+			w.plane_dtypes[si]  = PlaneDtype::U32;
+			w.tile_r[si]        = 1u;
+			w.tile_k[si]        = 1u;
+			w.plane_bytes[si]   = ((static_cast<size_t>(K) + 31u) / 32u) * 4u;
+			w.bufs[si]          = fptr(0x3000u);
+		}
+		const uint32_t so = fitq_out_signs_plane(w.format_flags);
+		if (so < kMaxWeightPlanes) {
+			w.plane_layouts[so] = PlaneLayout::Tiled2D;
+			w.plane_dtypes[so]  = PlaneDtype::U32;
+			w.tile_r[so]        = 32u;
+			w.tile_k[so]        = 1u;
+			w.row_bytes[so]     = 4u;
+			w.plane_bytes[so]   = ((static_cast<size_t>(R) + 31u) / 32u) * 4u;
+			w.bufs[so]          = fptr(0x4000u);
+		}
+		return w;
+	};
+	auto make_fitq_exp = [&](uint32_t K, uint32_t R, FitqKind kind, FitqCode code,
+				 uint32_t ri_log2, uint32_t ro_log2,
+				 bool has_si, bool has_so, bool mixed, uint32_t E) -> HipExpertWeight {
+		HipExpertWeight ew{};
+		ew.format   = WeightFormat::Fitq;
+		ew.K        = K;
+		ew.R        = R;
+		ew.n_local  = E;
+		ew.format_flags = fitq_pack_flags(kind, code, ri_log2, ro_log2, has_si, has_so, mixed);
+		ew.n_planes = fitq_expected_n_planes(ew.format_flags);
+		if (mixed) {
+			ew.plane_layouts[0] = PlaneLayout::OpaqueBlob;
+			ew.plane_dtypes[0]  = PlaneDtype::U8;
+			ew.tile_r[0]        = 1u;
+			ew.tile_k[0]        = 1u;
+			ew.expert_stride[0] = 64u + ((R / 16u) * (K / 16u) * 48u * 4u);
+			ew.plane_bytes[0]   = static_cast<size_t>(ew.expert_stride[0]) * E;
+			ew.bufs[0]          = fptr(0x5000u);
+		} else if (kind == FitqKind::Packed) {
+			const FitqCodeSpec *sp = fitq_code_spec(code);
+			const uint32_t      W  = sp ? sp->W : 32u;
+			ew.bits             = sp ? sp->bits_half / 2u : 4u;
+			ew.format_meta[0]   = fitq_pack_meta0(f32_bits(0.5f), W);
+			ew.plane_layouts[0] = PlaneLayout::Tiled2D;
+			ew.plane_dtypes[0]  = PlaneDtype::U32;
+			ew.tile_r[0]        = 16u;
+			ew.tile_k[0]        = 16u;
+			ew.row_bytes[0]     = (K / 16u) * W * 4u;
+			ew.expert_stride[0] = static_cast<uint64_t>(R / 16u) * ew.row_bytes[0];
+			ew.plane_bytes[0]   = static_cast<size_t>(ew.expert_stride[0]) * E;
+			ew.bufs[0]          = fptr(0x5000u);
+		} else {
+			ew.bits             = 8u;
+			ew.format_meta[0]   = fitq_pack_meta0(f32_bits(1.0f), 0u);
+			ew.plane_layouts[0] = PlaneLayout::RowMajor;
+			ew.plane_dtypes[0]  = PlaneDtype::U8;
+			ew.tile_r[0]        = 1u;
+			ew.tile_k[0]        = 1u;
+			ew.row_bytes[0]     = K;
+			ew.expert_stride[0] = static_cast<uint64_t>(R) * K;
+			ew.plane_bytes[0]   = static_cast<size_t>(ew.expert_stride[0]) * E;
+			ew.bufs[0]          = fptr(0x5000u);
+		}
+		ew.plane_layouts[1] = PlaneLayout::OutputVec;
+		ew.plane_dtypes[1]  = PlaneDtype::F16;
+		ew.tile_r[1]        = 1u;
+		ew.tile_k[1]        = 1u;
+		ew.row_bytes[1]     = 2u;
+		ew.expert_stride[1] = static_cast<uint64_t>(R) * 2u;
+		ew.plane_bytes[1]   = static_cast<size_t>(ew.expert_stride[1]) * E;
+		ew.bufs[1]          = fptr(0x6000u);
+		const uint32_t si = fitq_sign_in_plane(ew.format_flags);
+		if (si < kMaxWeightPlanes) {
+			ew.plane_layouts[si] = PlaneLayout::InputVec;
+			ew.plane_dtypes[si]  = PlaneDtype::U32;
+			ew.tile_r[si]        = 1u;
+			ew.tile_k[si]        = 1u;
+			ew.expert_stride[si] = ((static_cast<uint64_t>(K) + 31u) / 32u) * 4u;
+			ew.plane_bytes[si]   = static_cast<size_t>(ew.expert_stride[si]) * E;
+			ew.bufs[si]          = fptr(0x7000u);
+		}
+		const uint32_t so = fitq_out_signs_plane(ew.format_flags);
+		if (so < kMaxWeightPlanes) {
+			ew.plane_layouts[so] = PlaneLayout::Tiled2D;
+			ew.plane_dtypes[so]  = PlaneDtype::U32;
+			ew.tile_r[so]        = 32u;
+			ew.tile_k[so]        = 1u;
+			ew.row_bytes[so]     = 4u;
+			ew.expert_stride[so] = ((static_cast<uint64_t>(R) + 31u) / 32u) * 4u;
+			ew.plane_bytes[so]   = static_cast<size_t>(ew.expert_stride[so]) * E;
+			ew.bufs[so]          = fptr(0x8000u);
+		}
+		return ew;
+	};
+
+	HipQuantLaunchCtx lc{};
+	lc.ctx           = &cap;
+	lc.launch_kernel = fitq_capture_launch;
+	lc.dummy_buf     = fptr(0xDEAD0000u);
+	lc.matmul_path   = MatmulPath::Auto;
+
+	auto fitq_unloaded = [&](HipQuantRegistry &r) -> bool {
+		cap.launches.clear();
+		HipWeight       w   = make_fitq_packed(64u, 64u, FitqCode::T4, 0u, 0u, false, false);
+		HipWeight       emb = make_fitq_packed(64u, 64u, FitqCode::T4, 0u, 0u, false, false);
+		emb.format_flags     = fitq_pack_flags(FitqKind::Int8Row, FitqCode::None, 0u, 0u, false, false, false);
+		emb.format_meta[0]   = fitq_pack_meta0(f32_bits(1.0f), 0u);
+		emb.plane_layouts[0] = PlaneLayout::RowMajor;
+		emb.plane_dtypes[0]  = PlaneDtype::U8;
+		emb.tile_r[0]        = 1u;
+		emb.tile_k[0]        = 1u;
+		emb.row_bytes[0]     = 64u;
+		emb.plane_bytes[0]   = 64u * 64u;
+		HipExpertWeight fe = make_fitq_exp(64u, 64u, FitqKind::Packed, FitqCode::T4, 0u, 0u, false, false, false, 4u);
+		bool ok = true;
+		ok = ok && r.launch_embed(lc, emb, fptr(0xA000u), fptr(0xB000u), 1u, 64u, -1) < 0;
+		ok = ok && r.launch_matmul(lc, fptr(0xA000u), 1u, w, nullptr, fptr(0xB000u)) < 0;
+		ok = ok && r.launch_moe_gate_up(lc, fptr(0xA000u), fe, fe, false, fptr(0xC000u), fptr(0xD000u),
+						1u, 64u, 64u, 2u, 0u, 4u) < 0;
+		ok = ok && r.launch_moe_down(lc, fptr(0xD000u), fe, fptr(0xC000u), fptr(0xE000u), fptr(0xF000u),
+					     1u, 64u, 64u, 2u, 0u, 4u) < 0;
+		ok = ok && r.launch_moe_grouped_gate_up(lc, fptr(0xA000u), fe, fe, false, fptr(0xC000u),
+							fptr(0xD000u), fptr(0xE000u), 8u, 64u, 64u) == -ENOTSUP;
+		ok = ok && r.launch_moe_grouped_down(lc, fptr(0xD000u), fe, fptr(0xC000u), fptr(0xE000u),
+						     fptr(0xF000u), 8u, 64u, 64u) == -ENOTSUP;
+		ok = ok && !r.supports_grouped_moe_layer(fe, fe, false, fe);
+		return ok && cap.launches.empty();
+	};
+
+	for (size_t slot = kSymFitq; slot < kSymTotal; slot++) {
+		HipQuantRegistry r;
+		MockLoader       fl;
+		fl.fail_at = static_cast<int>(slot);
+		CHECK(r.load_functions(&fl, mock_get_fn, nullptr) == -ENOENT);
+		CHECK(fl.names.size() == slot);
+		CHECK(fitq_unloaded(r));
+	}
+
+	/* Direct hip_fitq_quant_ops() handler rollback + zero-leak state */
+	{
+		const HipQuantOps &ops = hip_fitq_quant_ops();
+		auto fitq_empty = [](const FitqHipState &s) -> bool {
+			return !s.fn_rotate_in && !s.fn_rotate_out && !s.fn_embed_int8row &&
+			       !s.fn_embed_packedrow && !s.fn_gemv && !s.fn_wmma &&
+			       !s.fn_rotate_in_moe && !s.fn_moe_gu && !s.fn_moe_down &&
+			       !s.scratch_dev && s.scratch_bytes == 0u && !s.has_dev_ops;
+		};
+		FitqHipState st{};
+		MockLoader   ok;
+		CHECK(ops.load_functions(&st, &ok, mock_get_fn, nullptr) == 0);
+		CHECK(ok.names.size() == 9u);
+		for (size_t i = 0u; i < 9u; i++)
+			CHECK_EQ_STR(ok.names[i], kFitqSymbols[i]);
+		for (int slot = 0; slot < 9; slot++) {
+			MockLoader fl;
+			fl.fail_at = slot;
+			CHECK(ops.load_functions(&st, &fl, mock_get_fn, nullptr) == -ENOENT);
+			CHECK(fitq_empty(st));
+		}
+		ops.reset(&st, nullptr);
+		CHECK(fitq_empty(st));
+	}
+
+	cap.loader = &loader;
+
+	/* 3. validate_bundle coverage (Packed, Plain8, Int8Row, PackedRow, mixed-expert MoE + negative cases) */
+	{
+		auto make_plane = [](PlaneDtype dt, PlaneLayout lo, uint16_t tr, uint16_t tk,
+				     uint32_t rb, uint64_t nb, uint64_t es) -> WeightPlane {
+			WeightPlane p{};
+			p.dtype         = dt;
+			p.layout        = lo;
+			p.tile_r        = tr;
+			p.tile_k        = tk;
+			p.row_bytes     = rb;
+			p.nbytes        = static_cast<size_t>(nb);
+			p.expert_stride = es;
+			return p;
+		};
+		auto make_wb_packed = [&](uint32_t K, uint32_t R, FitqCode code,
+					  uint32_t ri_log2, uint32_t ro_log2,
+					  bool has_si, bool has_so, uint32_t E, bool is_exp) -> WeightBundle {
+			const FitqCodeSpec *sp = fitq_code_spec(code);
+			const uint32_t      W  = sp->W;
+			WeightBundle wb{};
+			wb.format        = WeightFormat::Fitq;
+			wb.ggml_type     = GgmlType::Unknown;
+			wb.materialized  = false;
+			wb.bits          = sp->bits_half / 2u;
+			wb.format_flags  = fitq_pack_flags(FitqKind::Packed, code, ri_log2, ro_log2, has_si, has_so, false);
+			wb.format_meta[0] = fitq_pack_meta0(f32_bits(0.5f), W);
+			wb.n_planes      = fitq_expected_n_planes(wb.format_flags);
+			const uint32_t rb = (K / 16u) * W * 4u;
+			const uint64_t p0_exp = static_cast<uint64_t>(R / 16u) * rb;
+			wb.planes[0] = make_plane(PlaneDtype::U32, PlaneLayout::Tiled2D, 16u, 16u, rb,
+						  p0_exp * (is_exp ? E : 1u), is_exp ? p0_exp : 0u);
+			const uint64_t p1_exp = static_cast<uint64_t>(R) * 2u;
+			wb.planes[1] = make_plane(PlaneDtype::F16, PlaneLayout::OutputVec, 1u, 1u, 2u,
+						  p1_exp * (is_exp ? E : 1u), is_exp ? p1_exp : 0u);
+			const uint32_t si = fitq_sign_in_plane(wb.format_flags);
+			if (si < kMaxWeightPlanes) {
+				const uint64_t sb = ((static_cast<uint64_t>(K) + 31u) / 32u) * 4u;
+				wb.planes[si] = make_plane(PlaneDtype::U32, PlaneLayout::InputVec, 1u, 1u, 0u,
+							   sb * (is_exp ? E : 1u), is_exp ? sb : 0u);
+			}
+			const uint32_t so = fitq_out_signs_plane(wb.format_flags);
+			if (so < kMaxWeightPlanes) {
+				const uint64_t ob = ((static_cast<uint64_t>(R) + 31u) / 32u) * 4u;
+				wb.planes[so] = make_plane(PlaneDtype::U32, PlaneLayout::Tiled2D, 32u, 1u, 4u,
+							   ob * (is_exp ? E : 1u), is_exp ? ob : 0u);
+			}
+			return wb;
+		};
+
+		/* Valid Packed (both unrotated and fully signed/rotated dense & MoE) */
+		CHECK(reg.validate_bundle(make_wb_packed(64u, 32u, FitqCode::T4, 0u, 0u, false, false, 1u, false),
+					  64u, 32u, false) == 0);
+		CHECK(reg.validate_bundle(make_wb_packed(128u, 64u, FitqCode::T3p5, 7u, 5u, true, true, 4u, true),
+					  128u, 64u, true) == 0);
+
+		/* Valid Plain8 (rot_in=64 with sign_in, rot_out=1 without out_signs) */
+		{
+			WeightBundle pl{};
+			pl.format         = WeightFormat::Fitq;
+			pl.materialized   = false;
+			pl.bits           = 8u;
+			pl.format_flags   = fitq_pack_flags(FitqKind::Plain8, FitqCode::None, 6u, 0u, true, false, false);
+			pl.format_meta[0] = fitq_pack_meta0(f32_bits(1.0f), 0u);
+			pl.n_planes       = 3u;
+			pl.planes[0]      = make_plane(PlaneDtype::U8, PlaneLayout::RowMajor, 1u, 1u, 64u, 64u * 32u, 0u);
+			pl.planes[1]      = make_plane(PlaneDtype::F16, PlaneLayout::OutputVec, 1u, 1u, 2u, 32u * 2u, 0u);
+			pl.planes[2]      = make_plane(PlaneDtype::U32, PlaneLayout::InputVec, 1u, 1u, 0u, 8u, 0u);
+			CHECK(reg.validate_bundle(pl, 64u, 32u, false) == 0);
+		}
+
+		/* Valid Int8Row & PackedRow (dense only; rejected for is_expert=true) */
+		{
+			WeightBundle i8{};
+			i8.format         = WeightFormat::Fitq;
+			i8.materialized   = false;
+			i8.bits           = 8u;
+			i8.format_flags   = fitq_pack_flags(FitqKind::Int8Row, FitqCode::None, 0u, 0u, false, false, false);
+			i8.format_meta[0] = fitq_pack_meta0(f32_bits(1.0f), 0u);
+			i8.n_planes       = 2u;
+			i8.planes[0]      = make_plane(PlaneDtype::U8, PlaneLayout::RowMajor, 1u, 1u, 96u, 96u * 12u, 0u);
+			i8.planes[1]      = make_plane(PlaneDtype::F16, PlaneLayout::OutputVec, 1u, 1u, 2u, 12u * 2u, 0u);
+			CHECK(reg.validate_bundle(i8, 96u, 12u, false) == 0);
+			CHECK(reg.validate_bundle(i8, 96u, 12u, true) == -EINVAL);
+
+			const FitqCodeSpec *sp = fitq_code_spec(FitqCode::T4);
+			const uint32_t      S  = fitq_packedrow_row_words(*sp, 64u);
+			WeightBundle        pr{};
+			pr.format         = WeightFormat::Fitq;
+			pr.materialized   = false;
+			pr.bits           = sp->bits_half / 2u;
+			pr.format_flags   = fitq_pack_flags(FitqKind::PackedRow, FitqCode::T4, 0u, 0u, false, false, false);
+			pr.format_meta[0] = fitq_pack_meta0(f32_bits(0.5f), S);
+			pr.n_planes       = 2u;
+			pr.planes[0]      = make_plane(PlaneDtype::U32, PlaneLayout::RowMajor, 1u, 1u, S * 4u,
+						       static_cast<uint64_t>(S) * 4u * 10u, 0u);
+			pr.planes[1]      = make_plane(PlaneDtype::F16, PlaneLayout::OutputVec, 1u, 1u, 2u, 10u * 2u, 0u);
+			CHECK(reg.validate_bundle(pr, 64u, 10u, false) == 0);
+			CHECK(reg.validate_bundle(pr, 64u, 10u, true) == -EINVAL);
+		}
+
+		/* Valid MixedExpert 3D MoE */
+		{
+			WeightBundle mx{};
+			mx.format       = WeightFormat::Fitq;
+			mx.materialized = false;
+			mx.format_flags = fitq_pack_flags(FitqKind::Packed, FitqCode::None, 0u, 0u, true, true, true);
+			mx.n_planes     = 4u;
+			const uint64_t exp_stride0 = 64u + 16u * 48u * 4u;
+			mx.planes[0] = make_plane(PlaneDtype::U8, PlaneLayout::OpaqueBlob, 1u, 1u, 0u,
+						  exp_stride0 * 4u, exp_stride0);
+			mx.planes[1] = make_plane(PlaneDtype::F16, PlaneLayout::OutputVec, 1u, 1u, 2u, 64u * 2u * 4u, 128u);
+			mx.planes[2] = make_plane(PlaneDtype::U32, PlaneLayout::InputVec, 1u, 1u, 0u, 8u * 4u, 8u);
+			mx.planes[3] = make_plane(PlaneDtype::U32, PlaneLayout::Tiled2D, 32u, 1u, 4u, 8u * 4u, 8u);
+			CHECK(reg.validate_bundle(mx, 64u, 64u, true) == 0);
+			CHECK(reg.validate_bundle(mx, 64u, 64u, false) == -EINVAL);
+		}
+
+		/* Invalid geometry, flags, non-zero tile_row_phase */
+		WeightBundle bad = make_wb_packed(64u, 32u, FitqCode::T4, 6u, 5u, true, true, 1u, false);
+		CHECK(reg.validate_bundle(bad, 48u, 32u, false) == -EINVAL); /* K=48 not divisible by rot_in=64 */
+		bad = make_wb_packed(64u, 32u, FitqCode::T4, 0u, 0u, false, false, 1u, false);
+		bad.planes[0].tile_row_phase = 1u;
+		CHECK(reg.validate_bundle(bad, 64u, 32u, false) == -EINVAL);
+		bad.planes[0].tile_row_phase = 0u;
+		bad.format_flags |= (1u << 16);
+		CHECK(reg.validate_bundle(bad, 64u, 32u, false) == -EINVAL);
+	}
+
+	/* 4. Embeddings: Int8Row + PackedRow (token_ids buffer & single_tok_id fast path), -ENOTSUP for Packed/Plain8 */
+	{
+		HipWeight emb_i8{};
+		emb_i8.format         = WeightFormat::Fitq;
+		emb_i8.type           = GgmlType::Unknown;
+		emb_i8.bits           = 8u;
+		emb_i8.format_flags   = fitq_pack_flags(FitqKind::Int8Row, FitqCode::None, 0u, 0u, false, false, false);
+		emb_i8.format_meta[0] = fitq_pack_meta0(f32_bits(1.0f), 0u);
+		emb_i8.n_planes       = 2u;
+		emb_i8.K              = 512u;
+		emb_i8.R              = 1000u;
+		emb_i8.plane_layouts[0] = PlaneLayout::RowMajor;
+		emb_i8.plane_dtypes[0]  = PlaneDtype::U8;
+		emb_i8.tile_r[0]        = 1u;
+		emb_i8.tile_k[0]        = 1u;
+		emb_i8.row_bytes[0]     = 512u;
+		emb_i8.plane_bytes[0]   = 512u * 1000u;
+		emb_i8.bufs[0]          = fptr(0x11000u);
+		emb_i8.plane_layouts[1] = PlaneLayout::OutputVec;
+		emb_i8.plane_dtypes[1]  = PlaneDtype::F16;
+		emb_i8.tile_r[1]        = 1u;
+		emb_i8.tile_k[1]        = 1u;
+		emb_i8.row_bytes[1]     = 2u;
+		emb_i8.plane_bytes[1]   = 1000u * 2u;
+		emb_i8.bufs[1]          = fptr(0x12000u);
+
+		cap.launches.clear();
+		CHECK(reg.launch_embed(lc, emb_i8, fptr(0xA000u), fptr(0xB000u), 3u, 512u, -1) == 0);
+		CHECK(cap.launches.size() == 1u);
+		CHECK_EQ_STR(cap.launches[0].name, "embed_lookup_fitq_int8row");
+		CHECK(cap.launches[0].gx == 2u && cap.launches[0].gy == 3u && cap.launches[0].bx == 256u);
+		CHECK(cap.launches[0].args == std::vector<uint64_t>({
+			uptr(0xA000u), uptr(0x11000u), uptr(0x12000u), uptr(0xB000u),
+			3u, 512u, 1000u, 512u, static_cast<uint32_t>(-1),
+		}));
+
+		/* single_tok_id >= 0 fast path with nullptr token_ids */
+		cap.launches.clear();
+		CHECK(reg.launch_embed(lc, emb_i8, nullptr, fptr(0xB000u), 1u, 512u, 42) == 0);
+		CHECK(cap.launches.size() == 1u);
+		CHECK(cap.launches[0].args[0] == uptr(0xDEAD0000u));
+		CHECK(cap.launches[0].args[8] == 42u);
+
+		/* PackedRow */
+		const FitqCodeSpec *sp  = fitq_code_spec(FitqCode::T4);
+		const uint32_t      S   = fitq_packedrow_row_words(*sp, 256u);
+		HipWeight           emb_pr = emb_i8;
+		emb_pr.bits             = sp->bits_half / 2u;
+		emb_pr.format_flags     = fitq_pack_flags(FitqKind::PackedRow, FitqCode::T4, 0u, 0u, false, false, false);
+		emb_pr.format_meta[0]   = fitq_pack_meta0(f32_bits(0.5f), S);
+		emb_pr.K                = 256u;
+		emb_pr.plane_dtypes[0]  = PlaneDtype::U32;
+		emb_pr.row_bytes[0]     = S * 4u;
+		emb_pr.plane_bytes[0]   = static_cast<size_t>(S) * 4u * 1000u;
+
+		cap.launches.clear();
+		CHECK(reg.launch_embed(lc, emb_pr, nullptr, fptr(0xB000u), 1u, 256u, 7) == 0);
+		CHECK(cap.launches.size() == 1u);
+		CHECK_EQ_STR(cap.launches[0].name, "embed_lookup_fitq_packedrow");
+		CHECK(cap.launches[0].gx == 1u && cap.launches[0].gy == 1u && cap.launches[0].bx == 64u);
+		CHECK(cap.launches[0].args == std::vector<uint64_t>({
+			uptr(0xDEAD0000u), uptr(0x11000u), uptr(0x12000u), uptr(0xB000u),
+			1u, 256u, 1000u, S, static_cast<uint32_t>(FitqCode::T4), f32_bits(0.5f), 7u,
+		}));
+
+		/* Packed and Plain8 embeddings return -ENOTSUP */
+		HipWeight w_pk = make_fitq_packed(64u, 112u, FitqCode::T4, 0u, 0u, false, false);
+		HipWeight w_p8 = emb_i8;
+		w_p8.K = 64u;
+		w_p8.R = 64u;
+		w_p8.row_bytes[0]   = 64u;
+		w_p8.plane_bytes[0] = 64u * 64u;
+		w_p8.plane_bytes[1] = 64u * 2u;
+		w_p8.format_flags   = fitq_pack_flags(FitqKind::Plain8, FitqCode::None, 0u, 0u, false, false, false);
+		CHECK(reg.launch_embed(lc, w_pk, fptr(0xA000u), fptr(0xB000u), 1u, 64u, -1) == -ENOTSUP);
+		CHECK(reg.launch_embed(lc, w_p8, fptr(0xA000u), fptr(0xB000u), 1u, 64u, -1) == -ENOTSUP);
+	}
+
+	/* 5. Matmul routing (unrotated, rotated, Scalar/Wmma/Auto/Mpp, lazy scratch & token chunking) */
+	{
+		/* 5a. Unrotated Packed (rot_in=1, rot_out=1): 0 scratch allocs, direct matmul_fitq_gemv */
+		HipWeight w0 = make_fitq_packed(64u, 128u, FitqCode::T4, 0u, 0u, false, false);
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(lc, fptr(0x21000u), 1u, w0, nullptr, fptr(0x22000u)) == 0);
+		CHECK(dev_ctx.allocs == 1 && dev_ctx.frees == 0);
+		CHECK(cap.launches.size() == 1u);
+		CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_gemv");
+		CHECK(cap.launches[0].gx == 32u && cap.launches[0].gy == 1u && cap.launches[0].bx == 128u);
+
+		/* 5b. Unrotated n_tokens >= 8 Auto -> matmul_fitq_wmma (no fitq_rotate_out); Mpp -> -ENOTSUP; Scalar -> GEMV */
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(lc, fptr(0x21000u), 8u, w0, fptr(0x23000u), fptr(0x22000u)) == 0);
+		CHECK(cap.launches.size() == 1u);
+		CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_wmma");
+		CHECK(cap.launches[0].gx == 2u && cap.launches[0].gy == 1u && cap.launches[0].bx == 128u);
+		CHECK(cap.launches[0].args[3] == uptr(0x23000u)); /* bias */
+		CHECK(cap.launches[0].args[14] == 1u);            /* has_bias = 1 */
+
+		HipQuantLaunchCtx lc_mpp = lc;
+		lc_mpp.matmul_path = MatmulPath::Mpp;
+		CHECK(reg.launch_matmul(lc_mpp, fptr(0x21000u), 8u, w0, nullptr, fptr(0x22000u)) == -ENOTSUP);
+		/* Mpp for < kWmmaMinTokens falls through to GEMV */
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(lc_mpp, fptr(0x21000u), 4u, w0, nullptr, fptr(0x22000u)) == 0);
+		CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_gemv");
+
+		HipQuantLaunchCtx lc_scalar = lc;
+		lc_scalar.matmul_path = MatmulPath::Scalar;
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(lc_scalar, fptr(0x21000u), 16u, w0, nullptr, fptr(0x22000u)) == 0);
+		CHECK(cap.launches.size() == 1u);
+		CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_gemv");
+		CHECK(cap.launches[0].gy == 16u);
+
+		/* 5c. Rotated (rot_in=64, rot_out=32, sign_in + out_signs): lazy scratch alloc */
+		HipWeight wr = make_fitq_packed(128u, 64u, FitqCode::T5, 6u, 5u, true, true);
+
+		/* Without dev_ops: rotated matmul returns -ENOMEM */
+		{
+			const HipQuantOps &ops = hip_fitq_quant_ops();
+			FitqHipState       no_dev_st{};
+			MockLoader         nl;
+			CHECK(ops.load_functions(&no_dev_st, &nl, mock_get_fn, nullptr) == 0);
+			CHECK(ops.launch_matmul(&no_dev_st, lc, fptr(0x21000u), 1u, wr, nullptr, fptr(0x22000u)) == -ENOMEM);
+			ops.reset(&no_dev_st, nullptr);
+		}
+
+		/* Decode (n_tokens=2): fitq_rotate_in -> matmul_fitq_gemv (rot_out=32 in-WG, gx = R/rot_out = 2) */
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(lc, fptr(0x21000u), 2u, wr, nullptr, fptr(0x22000u)) == 0);
+		CHECK(dev_ctx.allocs == 2 && dev_ctx.frees == 0); /* 1 lazy alloc for FITQ scratch */
+		CHECK(cap.launches.size() == 2u);
+		CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in");
+		CHECK(cap.launches[0].gx == 2u && cap.launches[0].gy == 2u && cap.launches[0].bx == 256u);
+		CHECK(cap.launches[0].args[6] == 1u); /* has_sign_in */
+		CHECK_EQ_STR(cap.launches[1].name, "matmul_fitq_gemv");
+		CHECK(cap.launches[1].gx == 2u && cap.launches[1].gy == 2u && cap.launches[1].bx == 128u);
+		CHECK(cap.launches[1].args[12] == 32u); /* rot_out */
+
+		/* Prefill (n_tokens=16): 8 KiB > 1 KiB -> grows scratch cleanly; smaller call reuses it */
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(lc, fptr(0x21000u), 16u, wr, fptr(0x23000u), fptr(0x22000u)) == 0);
+		CHECK(dev_ctx.allocs == 3 && dev_ctx.frees == 1);
+		CHECK(cap.launches.size() == 3u);
+		CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in");
+		CHECK_EQ_STR(cap.launches[1].name, "matmul_fitq_wmma");
+		CHECK(cap.launches[1].args[11] == 32u); /* rot_out=32 tells matmul_fitq_wmma to defer bias */
+		CHECK(cap.launches[1].args[14] == 1u);
+		CHECK_EQ_STR(cap.launches[2].name, "fitq_rotate_out");
+		CHECK(cap.launches[2].gx == 2u && cap.launches[2].gy == 16u && cap.launches[2].bx == 128u);
+		CHECK(cap.launches[2].args[1] == uptr(0x4000u)); /* out_signs */
+		CHECK(cap.launches[2].args[2] == uptr(0x23000u)); /* bias applied in rotate_out */
+		CHECK(cap.launches[2].args[5] == 32u);            /* rot_out */
+		CHECK(cap.launches[2].args[6] == 1u);             /* has_bias */
+		CHECK(reg.launch_matmul(lc, fptr(0x21000u), 8u, wr, nullptr, fptr(0x22000u)) == 0);
+		CHECK(dev_ctx.allocs == 3 && dev_ctx.frees == 1); /* scratch reused cleanly! */
+
+		/* 5d. Token chunking when n_tokens * K * 4 > 64 MiB:
+		 * K=16384 => 64 KiB/token => chunk_cap = 1024; n_tokens=2048 splits into 2 chunks x 3 kernels = 6 launches */
+		HipWeight w_big = make_fitq_packed(16384u, 128u, FitqCode::T4, 6u, 5u, true, true);
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(lc, fptr(0x30000000u), 2048u, w_big, nullptr, fptr(0x40000000u)) == 0);
+		CHECK(dev_ctx.allocs == 4 && dev_ctx.frees == 2); /* old smaller scratch freed, 64 MiB allocated once */
+		CHECK(cap.launches.size() == 6u);
+		CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in");
+		CHECK_EQ_STR(cap.launches[1].name, "matmul_fitq_wmma");
+		CHECK_EQ_STR(cap.launches[2].name, "fitq_rotate_out");
+		CHECK_EQ_STR(cap.launches[3].name, "fitq_rotate_in");
+		CHECK_EQ_STR(cap.launches[4].name, "matmul_fitq_wmma");
+		CHECK_EQ_STR(cap.launches[5].name, "fitq_rotate_out");
+		/* Chunk 0 starts at X+0, Y+0 with 1024 tokens; Chunk 1 offsets X by 1024*16384*4 and Y by 1024*128*4 */
+		CHECK(cap.launches[0].args[0] == uptr(0x30000000u));
+		CHECK(cap.launches[0].args[3] == 1024u);
+		CHECK(cap.launches[3].args[0] == uptr(0x30000000u) + 1024ull * 16384ull * 4ull);
+		CHECK(cap.launches[3].args[3] == 1024u);
+		CHECK(cap.launches[5].args[0] == uptr(0x40000000u) + 1024ull * 128ull * 4ull);
+	}
+
+	/* 6. MoE Gate+Up & Down (uniform unrotated, uniform rotated fused & separate, mixed-expert) */
+	{
+		/* 6a. Uniform unrotated (rot_in=1): 0 extra rotation launches */
+		HipExpertWeight eg = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::T4, 0u, 0u, false, false, false, 4u);
+		HipExpertWeight empty_up{};
+		empty_up.format = WeightFormat::Unknown;
+
+		HipExpertWeight eg_fused = make_fitq_exp(128u, 256u, FitqKind::Packed, FitqCode::T4, 0u, 0u, false, false, false, 4u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), eg_fused, empty_up, true,
+					     fptr(0x60000u), fptr(0x70000u),
+					     2u, 128u, 128u, 2u, 0u, 4u) == 0);
+		CHECK(cap.launches.size() == 1u);
+		CHECK_EQ_STR(cap.launches[0].name, "moe_gate_up_swiglu_fitq");
+		CHECK(cap.launches[0].gx == 1u && cap.launches[0].gy == 4u && cap.launches[0].bx == 128u);
+		CHECK(cap.launches[0].args[22] == 1u); /* fused_gate_up = 1 */
+		CHECK(cap.launches[0].args[32] == 1u); /* x_is_per_token = 1 */
+
+		HipExpertWeight ed = make_fitq_exp(128u, 128u, FitqKind::Plain8, FitqCode::None, 0u, 0u, false, false, false, 4u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_down(lc, fptr(0x70000u), ed, fptr(0x60000u), fptr(0x80000u), fptr(0x90000u),
+					  2u, 128u, 128u, 2u, 0u, 4u) == 0);
+		CHECK(cap.launches.size() == 1u);
+		CHECK_EQ_STR(cap.launches[0].name, "moe_down_weighted_reduce_fitq");
+		CHECK(cap.launches[0].gx == 1u && cap.launches[0].gy == 2u && cap.launches[0].bx == 128u);
+		CHECK(cap.launches[0].args[21] == 1u); /* act_is_global_tk = 1 */
+
+		/* 6b. Uniform rotated fused (rot_in=64, rot_out=32): 1 fitq_rotate_in_moe + 1 moe_gate_up_swiglu_fitq */
+		HipExpertWeight eg_rot = make_fitq_exp(128u, 256u, FitqKind::Packed, FitqCode::T4, 6u, 5u, true, true, false, 4u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
+					     fptr(0x60000u), fptr(0x70000u),
+					     2u, 128u, 128u, 2u, 0u, 4u) == 0);
+		CHECK(cap.launches.size() == 2u);
+		CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_moe");
+		CHECK(cap.launches[0].gx == 2u && cap.launches[0].gy == 4u && cap.launches[0].bx == 256u);
+		CHECK(cap.launches[0].args[14] == 0u); /* is_mixed = 0 */
+		CHECK_EQ_STR(cap.launches[1].name, "moe_gate_up_swiglu_fitq");
+		CHECK(cap.launches[1].args[31] == 0u); /* up_x_elem_offset = 0 (shared) */
+		CHECK(cap.launches[1].args[32] == 0u); /* x_is_per_token = 0 */
+
+		/* 6c. Separate rotated gate & up with distinct sign_in -> 2 fitq_rotate_in_moe + moe_gate_up_swiglu_fitq */
+		HipExpertWeight g_sep = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::T4, 6u, 0u, true, false, false, 4u);
+		HipExpertWeight u_sep = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::T5, 7u, 0u, true, false, false, 4u);
+		u_sep.bufs[2] = fptr(0x7500u); /* different sign_in plane */
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), g_sep, u_sep, false,
+					     fptr(0x60000u), fptr(0x70000u),
+					     2u, 128u, 128u, 2u, 0u, 4u) == 0);
+		CHECK(cap.launches.size() == 3u);
+		CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_moe");
+		CHECK(cap.launches[0].args[16] == 0u);
+		CHECK_EQ_STR(cap.launches[1].name, "fitq_rotate_in_moe");
+		CHECK(cap.launches[1].args[16] == 2u * 2u * 128u); /* up_x_elem_offset */
+		CHECK_EQ_STR(cap.launches[2].name, "moe_gate_up_swiglu_fitq");
+		CHECK(cap.launches[2].args[22] == 0u); /* fused = 0 */
+		CHECK(cap.launches[2].args[31] == 2u * 2u * 128u);
+
+		/* 6d. Mixed-expert MoE gate+up & down */
+		HipExpertWeight mx_g = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::None, 0u, 0u, true, true, true, 4u);
+		HipExpertWeight mx_u = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::None, 0u, 0u, true, true, true, 4u);
+		mx_u.bufs[2] = fptr(0x7900u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), mx_g, mx_u, false,
+					     fptr(0x60000u), fptr(0x70000u),
+					     2u, 128u, 128u, 2u, 0u, 4u) == 0);
+		CHECK(cap.launches.size() == 3u);
+		CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_moe");
+		CHECK(cap.launches[0].args[14] == 1u); /* is_mixed = 1 */
+		CHECK_EQ_STR(cap.launches[1].name, "fitq_rotate_in_moe");
+		CHECK(cap.launches[1].args[14] == 1u);
+		CHECK_EQ_STR(cap.launches[2].name, "moe_gate_up_swiglu_fitq");
+
+		HipExpertWeight mx_d = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::None, 0u, 0u, true, false, true, 4u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_down(lc, fptr(0x70000u), mx_d, fptr(0x60000u), fptr(0x80000u), fptr(0x90000u),
+					  2u, 128u, 128u, 2u, 0u, 4u) == 0);
+		CHECK(cap.launches.size() == 2u);
+		CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_moe");
+		CHECK(cap.launches[0].args[14] == 1u); /* is_mixed */
+		CHECK(cap.launches[0].args[15] == 1u); /* input_is_per_slot = 1 */
+		CHECK_EQ_STR(cap.launches[1].name, "moe_down_weighted_reduce_fitq");
+		CHECK(cap.launches[1].args[21] == 0u); /* act_is_global_tk = 0 */
+
+		/* Grouped MoE explicitly unsupported on HIP FITQ */
+		CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg, eg, false, fptr(0x60000u),
+						     fptr(0x70000u), fptr(0x80000u), 8u, 128u, 128u) == -ENOTSUP);
+		CHECK(reg.launch_moe_grouped_down(lc, fptr(0x70000u), ed, fptr(0x60000u), fptr(0x80000u),
+						  fptr(0x90000u), 8u, 128u, 128u) == -ENOTSUP);
+		CHECK(!reg.supports_grouped_moe_layer(eg, eg, false, ed));
+	}
+
+	/* 7. Reloading with live scratch frees existing scratch cleanly, and final reset leaks zero allocs */
+	{
+		loader.names.clear();
+		CHECK(reg.load_functions(&loader, mock_get_fn, &dev_ops) == 0);
+		CHECK(dev_ctx.allocs == 5 && dev_ctx.frees == 4);
+		reg.reset();
+		CHECK(dev_ctx.allocs == 5 && dev_ctx.frees == 5);
+		reg.reset();
+		CHECK(dev_ctx.allocs == 5 && dev_ctx.frees == 5);
+	}
+}
+
 void add_hip_test_nvfp4_2d(std::vector<MlxSfTensor> &list,
 			   const std::string &stem,
 			   uint64_t R,
@@ -6410,7 +7205,7 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 	}
 	CHECK(get_state()->active_allocs == 0);
 
-	/* 2. Every kernel symbol is required: a missing one (any of the 223 quant symbols, including the
+	/* 2. Every kernel symbol is required: a missing one (any of the 232 quant symbols, including the
 	 *    *_wmma / grouped ones, the 34 SiTU ones and the 30 EXL3 ones, or the three MoE grouping kernels) fails creation with the module unloaded */
 	reset_state();
 	int n_symbols = 0;
@@ -11415,6 +12210,9 @@ void run_tests(const std::string &mock_lib_path)
 	/* 16. Native FP4 (NVFP4 block-16 & OCP MXFP4 block-32) registry, multi-plane accounting, GEMV/WMMA & MoE */
 	test_hip_fp4_registry();
 	test_hip_fp4_end_to_end(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+
+	/* 17. Native FITQ v1.0 (t2..t6, plain8, int8row, packedrow, rotated & mixed-expert MoE) HIP registry & dispatch */
+	test_hip_fitq_registry();
 
 	/* 17. DeepSeek-family MLA: compressed latent KV, absorbed / decompressed attention, noaux_tc routing, MTP */
 	test_hip_mla(mock_lib_path, elf_hsaco.path, get_state, reset_state);
