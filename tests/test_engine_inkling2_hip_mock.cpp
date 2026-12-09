@@ -1052,7 +1052,7 @@ void test_load_failures()
 		CHECK_EQ(st()->module_load_count, 1);
 		CHECK_EQ(st()->last_stream_flags, 0x01u);
 		CHECK_EQ(st()->last_event_flags, 0x02u);
-		CHECK_EQ(st()->active_allocs, 2); /* the null-argument placeholder and the EXL3 registry scratch */
+		CHECK_EQ(st()->active_allocs, 3); /* the null-argument placeholder, EXL3 registry scratch, and FITQ registry scratch */
 	}
 	CHECK_EQ(st()->module_unload_count, 1);
 	CHECK_EQ(st()->active_allocs, 0);
@@ -1765,7 +1765,7 @@ void test_registry_tables_isolated_from_model_reload()
 		CHECK(be != nullptr);
 		CHECK_EQ(h.loads, 1);
 		CHECK(h.table != nullptr);
-		CHECK_EQ(st()->active_allocs, 3); /* the placeholder, the EXL3 registry scratch and the handler's table */
+		CHECK_EQ(st()->active_allocs, 4); /* the placeholder, EXL3 + FITQ registry scratch buffers, and the handler's table */
 
 		const Model &m = g_env->model;
 		CHECK(be->load_model(*m.store, m.cfg, 0u, m.cfg.n_layers, true, true) == 0);
@@ -2296,7 +2296,7 @@ void test_rejections()
 	ModelConfig other = m.cfg;
 	other.arch = ArchKind::Llama;
 	CHECK(be->load_model(*m.store, other, 0u, kLayers, true, true) == -EINVAL);
-	CHECK_EQ(st()->malloc_count, 2); /* placeholder + EXL3 registry scratch: every rejection precedes any upload */
+	CHECK_EQ(st()->malloc_count, 3); /* placeholder + EXL3 + FITQ registry scratch: every rejection precedes any upload */
 
 	/* Dimensions outside the kernel bounds are rejected before any weight is read. */
 	ModelConfig big_head = m.cfg;
@@ -2309,7 +2309,7 @@ void test_rejections()
 	ModelConfig many_experts = m.cfg;
 	many_experts.n_experts = 1024u;
 	CHECK(be->load_model(*m.store, many_experts, 0u, kLayers, true, true) == -ENOTSUP);
-	CHECK_EQ(st()->malloc_count, 2);
+	CHECK_EQ(st()->malloc_count, 3);
 
 	CHECK(be->load_model(*m.store, m.cfg, 0u, kLayers, true, true) == 0);
 	/* A quantized row is whole 32-element groups: the fixture's head_dim of 16 cannot hold one. An unknown type

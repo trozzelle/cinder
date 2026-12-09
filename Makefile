@@ -84,6 +84,7 @@ ENGINE_HIP_KERNEL_SRCS := \
 	engine/kernels/quant_fp8.hip \
 	engine/kernels/quant_fp4.hip \
 	engine/kernels/quant_exl3.hip \
+	engine/kernels/quant_fitq.hip \
 	engine/kernels/inkling2_ops.hip \
 	engine/kernels/r9700_ops.hip
 ENGINE_CXXFLAGS := $(MACOS_MIN_FLAG) -std=c++20 -O2 -g -Wall -Wextra -Werror -Isrc -Iengine $(MACRDNA_METAL_CFLAGS)
@@ -129,6 +130,7 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/hip_quant_ops.o \
 	$(ENGINE_OBJ_DIR)/hip_quant_exl3.o \
 	$(ENGINE_OBJ_DIR)/hip_quant_fp4.o \
+	$(ENGINE_OBJ_DIR)/hip_quant_fitq.o \
 	$(ENGINE_OBJ_DIR)/hip_graph_cache.o \
 	$(ENGINE_OBJ_DIR)/backend_hip.o \
 	$(ENGINE_OBJ_DIR)/inkling2_hip.o \
@@ -238,6 +240,7 @@ ASAN_ENGINE_HIP_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_ops.o \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_exl3.o \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_fp4.o \
+	$(ASAN_OBJ_DIR)/engine_hip_quant_fitq.o \
 	$(ASAN_OBJ_DIR)/engine_hip_graph_cache.o \
 	$(ASAN_OBJ_DIR)/engine_backend_hip.o
 
@@ -249,6 +252,7 @@ ASAN_ENGINE_FULL_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_ops.o \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_exl3.o \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_fp4.o \
+	$(ASAN_OBJ_DIR)/engine_hip_quant_fitq.o \
 	$(ASAN_OBJ_DIR)/engine_hip_graph_cache.o \
 	$(ASAN_OBJ_DIR)/engine_backend_hip.o \
 	$(ASAN_OBJ_DIR)/engine_inkling2_hip.o \
@@ -869,7 +873,7 @@ $(ENGINE_OBJ_DIR)/inkling2_metal.o: engine/inkling2_metal.mm engine/artifact_pat
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/hip_quant_ops.o: engine/hip_quant_ops.cpp engine/hip_quant_ops.h engine/hip_quant_exl3.h engine/hip_quant_fp4.h engine/model_config.h
+$(ENGINE_OBJ_DIR)/hip_quant_ops.o: engine/hip_quant_ops.cpp engine/hip_quant_ops.h engine/hip_quant_exl3.h engine/hip_quant_fitq.h engine/hip_quant_fp4.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -878,6 +882,10 @@ $(ENGINE_OBJ_DIR)/hip_quant_exl3.o: engine/hip_quant_exl3.cpp engine/hip_quant_e
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/hip_quant_fp4.o: engine/hip_quant_fp4.cpp engine/hip_quant_fp4.h engine/hip_quant_ops.h engine/quant_fp4.h engine/quant_format.h engine/model_config.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/hip_quant_fitq.o: engine/hip_quant_fitq.cpp engine/hip_quant_fitq.h engine/hip_quant_ops.h engine/quant_fitq.h engine/quant_format.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1208,7 +1216,7 @@ build/test_mock_hip.dylib: tests/mock_hip.c tests/mock_hip.h
 	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib tests/mock_hip.c -o $@
 	@echo "Built $@"
 
-build/test_engine_hip_mock: tests/test_engine_hip_mock.cpp tests/mock_hip.h engine/artifact_paths.h $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/hip_quant_ops.o $(ENGINE_OBJ_DIR)/hip_quant_exl3.o $(ENGINE_OBJ_DIR)/hip_quant_fp4.o $(ENGINE_OBJ_DIR)/hip_graph_cache.o $(ENGINE_OBJ_DIR)/backend_hip.o | check-macrdna-sdk
+build/test_engine_hip_mock: tests/test_engine_hip_mock.cpp tests/mock_hip.h engine/artifact_paths.h $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/hip_quant_ops.o $(ENGINE_OBJ_DIR)/hip_quant_exl3.o $(ENGINE_OBJ_DIR)/hip_quant_fp4.o $(ENGINE_OBJ_DIR)/hip_quant_fitq.o $(ENGINE_OBJ_DIR)/hip_graph_cache.o $(ENGINE_OBJ_DIR)/backend_hip.o | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_hip_mock.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) \
