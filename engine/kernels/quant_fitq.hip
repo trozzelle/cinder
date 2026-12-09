@@ -229,14 +229,16 @@ __device__ __forceinline__ void fitq_lds_fwht(float *sh, uint32_t blk, uint32_t 
 {
 	if (blk <= 1u)
 		return;
-	for (uint32_t h = 1u; h < blk; h <<= 1) {
+	const uint32_t half_blk = blk >> 1;
+	uint32_t       stage    = 0u;
+	for (uint32_t h = 1u; h < blk; h <<= 1, stage++) {
 		__syncthreads();
-		const uint32_t half_blk = blk >> 1;
+		const uint32_t mask = h - 1u;
 		for (uint32_t p = tid; p < half_blk; p += tg_size) {
-			const uint32_t grp = p / h;
-			const uint32_t j   = p - grp * h;
-			const uint32_t i0  = grp * (h << 1) + j;
-			const uint32_t i1  = i0 + h;
+			const uint32_t grp = p >> stage;
+			const uint32_t j   = p & mask;
+			const uint32_t i0  = (grp << (stage + 1u)) | j;
+			const uint32_t i1  = i0 | h;
 			const float    a   = sh[i0];
 			const float    b   = sh[i1];
 			sh[i0] = a + b;
@@ -404,10 +406,240 @@ extern "C" __global__ __launch_bounds__(64) void embed_lookup_fitq_packedrow(
 }
 
 /* -------------------------------------------------------------------------- */
-/* 4. Wave32 row dot product & Decode / Scalar GEMV                           */
-/*    Grid: (ceil(R / blk_rows), n_tokens, 1), Block: (128, 1, 1)             */
-/*    blk_rows = (rot_out > 1u) ? rot_out : 4u                                */
+/* 4. High-occupancy coalesced Wave32 Decode / Scalar GEMV                    */
+/*    - FITQ_KIND_PACKED: 32 threads (1 wave32) per 8 output rows             */
+/*      (half of a 16x16 tile strip: zero barriers, zero LDS, coalesced)      */
+/*      Grid: (R / 8, n_tokens, 1), Block: (32, 1, 1)                         */
+/*    - Plain8 / Int8Row / PackedRow: 128 threads (4 wave32) per 4 rows       */
+/*      Grid: (ceil(R / 4), n_tokens, 1), Block: (128, 1, 1)                  */
+/*    When rot_out > 1, output rotation + bias are applied by fitq_rotate_out */
 /* -------------------------------------------------------------------------- */
+
+template <uint32_t CODE>
+__device__ __forceinline__ float fitq_dot_packed_lane(const uint32_t *tp,
+						      const float4   *x4,
+						      uint32_t        n_ktiles,
+						      uint32_t        step,
+						      uint32_t        cg)
+{
+	float acc = 0.0f;
+
+	if constexpr (CODE <= FITQ_CODE_T3) {
+		constexpr uint32_t kS     = (CODE == FITQ_CODE_T2) ? 8u : ((CODE == FITQ_CODE_T2P5) ? 10u : 12u);
+		constexpr uint32_t nw     = (CODE == FITQ_CODE_T2) ? 16u : ((CODE == FITQ_CODE_T2P5) ? 20u : 24u);
+		constexpr uint32_t B      = nw << 5;
+		constexpr float    centre = 32347.0f * (1.0f / 256.0f);
+		const uint32_t     e      = (step + 1u) * kS;
+		const uint32_t     start  = (e >= 32u) ? (e - 32u) : (e + B - 32u);
+		const uint32_t     wi     = start >> 5;
+		const uint32_t     bo     = start & 31u;
+		const uint32_t     wn     = (wi + 1u == nw) ? 0u : (wi + 1u);
+		const uint32_t     rsh    = 32u - bo;
+		const uint32_t     syav_k = kFitqHipSyavK[cg];
+		for (uint32_t jt = 0u; jt < n_ktiles; jt++, tp += nw) {
+			const uint32_t a  = tp[wi];
+			const uint32_t x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+			const uint32_t r1 = x * syav_k;
+			const uint32_t y  = r1 & 0x87878787u;
+			const uint32_t qw = (y + (y << 4)) + r1;
+			const float4   xv = x4[(jt << 2) | cg];
+			acc = fmaf(xv.x, static_cast<float>(qw & 0xFFu)         - centre, acc);
+			acc = fmaf(xv.y, static_cast<float>((qw >> 8) & 0xFFu)  - centre, acc);
+			acc = fmaf(xv.z, static_cast<float>((qw >> 16) & 0xFFu) - centre, acc);
+			acc = fmaf(xv.w, static_cast<float>((qw >> 24) & 0xFFu) - centre, acc);
+		}
+		return acc;
+	} else if constexpr (CODE == FITQ_CODE_T3P5) {
+		constexpr float centre = 5376.0f * (1.0f / 256.0f);
+		const uint32_t  e      = (step + 1u) * 6u;
+		const uint32_t  start  = (e >= 24u) ? (e - 24u) : (e + 360u);
+		const uint32_t  wi     = start >> 5;
+		const uint32_t  bo     = start & 31u;
+		const uint32_t  wn     = (wi + 1u == 12u) ? 0u : (wi + 1u);
+		const uint32_t  k0_c   = kFitqHipK0[cg];
+		const uint32_t  fi     = 12u + (step >> 2);
+		const uint32_t  fsh    = cg << 1;
+		for (uint32_t jt = 0u; jt < n_ktiles; jt++, tp += 28u) {
+			const uint32_t a  = tp[wi];
+			const uint32_t x  = (bo <= 8u)
+						    ? ((a >> (8u - bo)) & 0xFFFFFFu)
+						    : (((a << (bo - 8u)) | (tp[wn] >> (40u - bo))) & 0xFFFFFFu);
+			const uint32_t A  = x * k0_c;
+			const uint32_t cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
+			const uint32_t fv = (tp[fi] >> fsh) & 0x03030303u;
+			const uint32_t qw = cv + (fv << 2);
+			const float4   xv = x4[(jt << 2) | cg];
+			acc = fmaf(xv.x, static_cast<float>(qw & 0xFFu)         - centre, acc);
+			acc = fmaf(xv.y, static_cast<float>((qw >> 8) & 0xFFu)  - centre, acc);
+			acc = fmaf(xv.z, static_cast<float>((qw >> 16) & 0xFFu) - centre, acc);
+			acc = fmaf(xv.w, static_cast<float>((qw >> 24) & 0xFFu) - centre, acc);
+		}
+		return acc;
+	} else {
+		/* Split-trellis Q3 codes: T4 (W=32), T5 (W=40), T6 (W=48) */
+		constexpr uint32_t w_words = (CODE == FITQ_CODE_T4) ? 32u : ((CODE == FITQ_CODE_T5) ? 40u : 48u);
+		constexpr float    centre  = (CODE == FITQ_CODE_T4)
+						     ? (7296.0f * (1.0f / 256.0f))
+						     : ((CODE == FITQ_CODE_T5) ? (29312.0f * (1.0f / 256.0f))
+									       : (28800.0f * (1.0f / 256.0f)));
+		const uint32_t e     = (step + 1u) << 3;
+		const uint32_t start = (e >= 32u) ? (e - 32u) : (e + 480u);
+		const uint32_t wi    = start >> 5;
+		const uint32_t bo    = start & 31u;
+		const uint32_t wn    = (wi + 1u) & 15u;
+		const uint32_t rsh   = 32u - bo;
+		const uint32_t k0_c  = kFitqHipK0[cg];
+		const uint32_t k1_c  = kFitqHipK1[cg];
+
+		if constexpr (CODE == FITQ_CODE_T4) {
+			const uint32_t fi  = 16u + (step >> 2);
+			const uint32_t fsh = cg << 1;
+			for (uint32_t jt = 0u; jt < n_ktiles; jt++, tp += w_words) {
+				const uint32_t a  = tp[wi];
+				const uint32_t x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+				const uint32_t A  = x * k0_c;
+				const uint32_t B  = x * k1_c;
+				const uint32_t cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+				const uint32_t fv = (tp[fi] >> fsh) & 0x03030303u;
+				const uint32_t qw = cv + (fv << 2);
+				const float4   xv = x4[(jt << 2) | cg];
+				acc = fmaf(xv.x, static_cast<float>(qw & 0xFFu)         - centre, acc);
+				acc = fmaf(xv.y, static_cast<float>((qw >> 8) & 0xFFu)  - centre, acc);
+				acc = fmaf(xv.z, static_cast<float>((qw >> 16) & 0xFFu) - centre, acc);
+				acc = fmaf(xv.w, static_cast<float>((qw >> 24) & 0xFFu) - centre, acc);
+			}
+			return acc;
+		} else if constexpr (CODE == FITQ_CODE_T5) {
+			const uint32_t g  = step >> 3;
+			const uint32_t s  = step & 7u;
+			const uint32_t fb = 16u + 3u * g;
+			uint32_t fi0 = fb, sh0 = 0u, m0 = 0x07070707u;
+			uint32_t fi1 = fb, sh1 = 0u, m1 = 0u;
+			if (s == 1u) {
+				sh0 = 3u;
+			} else if (s == 2u) {
+				fi0 = fb + 1u;
+			} else if (s == 3u) {
+				fi0 = fb + 1u; sh0 = 3u;
+			} else if (s == 4u) {
+				fi0 = fb + 2u;
+			} else if (s == 5u) {
+				fi0 = fb + 2u; sh0 = 3u;
+			} else if (s == 6u) {
+				sh0 = 6u; m0 = 0x03030303u;
+				fi1 = fb + 1u; sh1 = 4u; m1 = 0x04040404u;
+			} else if (s == 7u) {
+				fi0 = fb + 1u; sh0 = 7u; m0 = 0x01010101u;
+				fi1 = fb + 2u; sh1 = 5u; m1 = 0x06060606u;
+			}
+			const bool two_words = (s >= 6u);
+			for (uint32_t jt = 0u; jt < n_ktiles; jt++, tp += w_words) {
+				const uint32_t a  = tp[wi];
+				const uint32_t x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+				const uint32_t A  = x * k0_c;
+				const uint32_t B  = x * k1_c;
+				const uint32_t cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+				uint32_t       fv = (tp[fi0] >> sh0) & m0;
+				if (two_words)
+					fv |= (tp[fi1] >> sh1) & m1;
+				const uint32_t qw = (cv << 2) + 7u * fv;
+				const float4   xv = x4[(jt << 2) | cg];
+				acc = fmaf(xv.x, static_cast<float>(qw & 0xFFu)         - centre, acc);
+				acc = fmaf(xv.y, static_cast<float>((qw >> 8) & 0xFFu)  - centre, acc);
+				acc = fmaf(xv.z, static_cast<float>((qw >> 16) & 0xFFu) - centre, acc);
+				acc = fmaf(xv.w, static_cast<float>((qw >> 24) & 0xFFu) - centre, acc);
+			}
+			return acc;
+		} else {
+			/* FITQ_CODE_T6 */
+			const uint32_t fi  = 16u + (step >> 1);
+			const uint32_t fsh = (step & 1u) << 2;
+			for (uint32_t jt = 0u; jt < n_ktiles; jt++, tp += w_words) {
+				const uint32_t a  = tp[wi];
+				const uint32_t x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+				const uint32_t A  = x * k0_c;
+				const uint32_t B  = x * k1_c;
+				const uint32_t cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+				const uint32_t fv = (tp[fi] >> fsh) & 0x0F0F0F0Fu;
+				const uint32_t qw = (cv << 2) + 3u * fv;
+				const float4   xv = x4[(jt << 2) | cg];
+				acc = fmaf(xv.x, static_cast<float>(qw & 0xFFu)         - centre, acc);
+				acc = fmaf(xv.y, static_cast<float>((qw >> 8) & 0xFFu)  - centre, acc);
+				acc = fmaf(xv.z, static_cast<float>((qw >> 16) & 0xFFu) - centre, acc);
+				acc = fmaf(xv.w, static_cast<float>((qw >> 24) & 0xFFu) - centre, acc);
+			}
+			return acc;
+		}
+	}
+}
+
+__device__ __forceinline__ void fitq_dot_8rows_wave32(const uint8_t  *W,
+						      const uint16_t *s_row,
+						      const float    *x_rot,
+						      float          *out_ptr,
+						      const float    *bias,
+						      uint32_t        add_bias_now,
+						      uint32_t        row0,
+						      uint32_t        out_row0,
+						      uint32_t        K,
+						      uint32_t        w_row_bytes,
+						      uint32_t        kind,
+						      uint32_t        code,
+						      float           unit_f32,
+						      uint32_t        w_words,
+						      uint32_t        lane)
+{
+	(void)w_words;
+	const uint32_t local_r = lane >> 2; /* 0..7 */
+	const uint32_t cg      = lane & 3u; /* 0..3 */
+	const uint32_t r       = row0 + local_r;
+	const float4  *x4      = reinterpret_cast<const float4 *>(x_rot);
+	float          acc     = 0.0f;
+
+	if (kind == FITQ_KIND_PACKED) {
+		const uint32_t  tr       = row0 >> 4;
+		const uint32_t  lr       = (row0 & 15u) + local_r;
+		const uint32_t  step     = (lr << 2) | cg;
+		const uint32_t  n_ktiles = K >> 4;
+		const uint32_t *tp       = reinterpret_cast<const uint32_t *>(W + static_cast<uint64_t>(tr) * w_row_bytes);
+		switch (code) {
+		case FITQ_CODE_T2:   acc = fitq_dot_packed_lane<FITQ_CODE_T2>(tp, x4, n_ktiles, step, cg);   break;
+		case FITQ_CODE_T2P5: acc = fitq_dot_packed_lane<FITQ_CODE_T2P5>(tp, x4, n_ktiles, step, cg); break;
+		case FITQ_CODE_T3:   acc = fitq_dot_packed_lane<FITQ_CODE_T3>(tp, x4, n_ktiles, step, cg);   break;
+		case FITQ_CODE_T3P5: acc = fitq_dot_packed_lane<FITQ_CODE_T3P5>(tp, x4, n_ktiles, step, cg); break;
+		case FITQ_CODE_T4:   acc = fitq_dot_packed_lane<FITQ_CODE_T4>(tp, x4, n_ktiles, step, cg);   break;
+		case FITQ_CODE_T5:   acc = fitq_dot_packed_lane<FITQ_CODE_T5>(tp, x4, n_ktiles, step, cg);   break;
+		default:             acc = fitq_dot_packed_lane<FITQ_CODE_T6>(tp, x4, n_ktiles, step, cg);   break;
+		}
+		acc = wave32_sum4(acc);
+		if (cg == 0u) {
+			float v = (acc * unit_f32) * f16_bits_to_f32(s_row[r]);
+			if (add_bias_now != 0u)
+				v += bias[r];
+			out_ptr[out_row0 + local_r] = v;
+		}
+		return;
+	}
+
+	/* FITQ_KIND_PLAIN8: K % 16 == 0, R % 16 == 0, row_bytes == K */
+	const uchar4  *rp4    = reinterpret_cast<const uchar4 *>(W + static_cast<uint64_t>(r) * w_row_bytes);
+	const uint32_t n_vec4 = K >> 2;
+	for (uint32_t g = cg; g < n_vec4; g += 4u) {
+		const uchar4 u4 = rp4[g];
+		const float4 xv = x4[g];
+		acc = fmaf(xv.x, static_cast<float>(static_cast<int32_t>(u4.x) - 128), acc);
+		acc = fmaf(xv.y, static_cast<float>(static_cast<int32_t>(u4.y) - 128), acc);
+		acc = fmaf(xv.z, static_cast<float>(static_cast<int32_t>(u4.z) - 128), acc);
+		acc = fmaf(xv.w, static_cast<float>(static_cast<int32_t>(u4.w) - 128), acc);
+	}
+	acc = wave32_sum4(acc);
+	if (cg == 0u) {
+		float v = acc * f16_bits_to_f32(s_row[r]);
+		if (add_bias_now != 0u)
+			v += bias[r];
+		out_ptr[out_row0 + local_r] = v;
+	}
+}
 
 __device__ __forceinline__ float fitq_dot_row_wave32(const uint8_t  *W,
 						     const uint16_t *s_row,
@@ -425,15 +657,28 @@ __device__ __forceinline__ float fitq_dot_row_wave32(const uint8_t  *W,
 	if (kind == FITQ_KIND_PLAIN8 || kind == FITQ_KIND_INT8ROW) {
 		const uint8_t *rp  = W + static_cast<uint64_t>(row) * w_row_bytes;
 		float          acc = 0.0f;
-		for (uint32_t k = lane * 4u; k < K; k += 128u) {
-			if (k + 3u < K) {
-				acc = fmaf(x_rot[k + 0u], static_cast<float>(static_cast<int32_t>(rp[k + 0u]) - 128), acc);
-				acc = fmaf(x_rot[k + 1u], static_cast<float>(static_cast<int32_t>(rp[k + 1u]) - 128), acc);
-				acc = fmaf(x_rot[k + 2u], static_cast<float>(static_cast<int32_t>(rp[k + 2u]) - 128), acc);
-				acc = fmaf(x_rot[k + 3u], static_cast<float>(static_cast<int32_t>(rp[k + 3u]) - 128), acc);
-			} else {
-				for (uint32_t kk = k; kk < K; kk++)
-					acc = fmaf(x_rot[kk], static_cast<float>(static_cast<int32_t>(rp[kk]) - 128), acc);
+		if ((w_row_bytes & 3u) == 0u && (K & 3u) == 0u) {
+			const uchar4  *rp4 = reinterpret_cast<const uchar4 *>(rp);
+			const uint32_t n4  = K >> 2;
+			for (uint32_t g = lane; g < n4; g += 32u) {
+				const uchar4   u4 = rp4[g];
+				const uint32_t k  = g << 2;
+				acc = fmaf(x_rot[k + 0u], static_cast<float>(static_cast<int32_t>(u4.x) - 128), acc);
+				acc = fmaf(x_rot[k + 1u], static_cast<float>(static_cast<int32_t>(u4.y) - 128), acc);
+				acc = fmaf(x_rot[k + 2u], static_cast<float>(static_cast<int32_t>(u4.z) - 128), acc);
+				acc = fmaf(x_rot[k + 3u], static_cast<float>(static_cast<int32_t>(u4.w) - 128), acc);
+			}
+		} else {
+			for (uint32_t k = lane * 4u; k < K; k += 128u) {
+				if (k + 3u < K) {
+					acc = fmaf(x_rot[k + 0u], static_cast<float>(static_cast<int32_t>(rp[k + 0u]) - 128), acc);
+					acc = fmaf(x_rot[k + 1u], static_cast<float>(static_cast<int32_t>(rp[k + 1u]) - 128), acc);
+					acc = fmaf(x_rot[k + 2u], static_cast<float>(static_cast<int32_t>(rp[k + 2u]) - 128), acc);
+					acc = fmaf(x_rot[k + 3u], static_cast<float>(static_cast<int32_t>(rp[k + 3u]) - 128), acc);
+				} else {
+					for (uint32_t kk = k; kk < K; kk++)
+						acc = fmaf(x_rot[kk], static_cast<float>(static_cast<int32_t>(rp[kk]) - 128), acc);
+				}
 			}
 		}
 		return wave32_sum(acc) * sr;
@@ -504,53 +749,38 @@ extern "C" __global__ __launch_bounds__(128) void matmul_fitq_gemv(
 	uint32_t        has_bias,
 	uint32_t        out_signs_phase)
 {
+	(void)out_signs;
+	(void)out_signs_phase;
 	const uint32_t tok = blockIdx.y;
 	if (tok >= n_tokens)
 		return;
-	const uint32_t blk = (rot_out > 1u) ? rot_out : 4u;
-	const uint32_t b0  = blockIdx.x * blk;
-	if (b0 >= R)
-		return;
 
-	const uint32_t tid  = threadIdx.x;
-	const uint32_t sg   = tid >> 5;
-	const uint32_t lane = tid & 31u;
-	const float   *xrow = X_rot + static_cast<uint64_t>(tok) * K;
-	float         *yrow = Y + static_cast<uint64_t>(tok) * R;
+	const uint32_t tid          = threadIdx.x;
+	const uint32_t sg           = tid >> 5;
+	const uint32_t lane         = tid & 31u;
+	const float   *xrow         = X_rot + static_cast<uint64_t>(tok) * K;
+	float         *yrow         = Y + static_cast<uint64_t>(tok) * R;
+	const uint32_t add_bias_now = (rot_out <= 1u) ? has_bias : 0u;
 
-	if (rot_out <= 1u) {
-		const uint32_t r = b0 + sg;
-		if (r >= R)
+	if (kind == FITQ_KIND_PACKED) {
+		const uint32_t row0 = blockIdx.x * 8u;
+		if (row0 >= R)
 			return;
-		float v = fitq_dot_row_wave32(W, s_row, xrow, r, K, w_row_bytes,
-					      kind, code, unit_f32, w_words, lane);
-		if (lane == 0u) {
-			if (has_bias != 0u)
-				v += bias[r];
-			yrow[r] = v;
-		}
+		fitq_dot_8rows_wave32(W, s_row, xrow, yrow, bias, add_bias_now,
+				      row0, row0, K, w_row_bytes,
+				      kind, code, unit_f32, w_words, lane);
 		return;
 	}
 
-	__shared__ float sh[128];
-	for (uint32_t rr = sg; rr < blk; rr += 4u) {
-		const uint32_t r = b0 + rr;
-		const float    v = (r < R)
-					   ? fitq_dot_row_wave32(W, s_row, xrow, r, K, w_row_bytes,
-								 kind, code, unit_f32, w_words, lane)
-					   : 0.0f;
-		if (lane == 0u)
-			sh[rr] = v;
-	}
-	fitq_lds_fwht(sh, rot_out, tid, 128u);
-	if (tid < rot_out) {
-		const uint32_t r = b0 + tid;
-		if (r < R) {
-			float v = sh[tid] * fitq_sign_bit(out_signs, r + out_signs_phase);
-			if (has_bias != 0u)
-				v += bias[r];
-			yrow[r] = v;
-		}
+	const uint32_t r = blockIdx.x * 4u + sg;
+	if (r >= R)
+		return;
+	float v = fitq_dot_row_wave32(W, s_row, xrow, r, K, w_row_bytes,
+				      kind, code, unit_f32, w_words, lane);
+	if (lane == 0u) {
+		if (add_bias_now != 0u)
+			v += bias[r];
+		yrow[r] = v;
 	}
 }
 
@@ -798,9 +1028,9 @@ __device__ __forceinline__ void fitq_lds_rot_out_128(
 {
 	if (rot_out <= 1u)
 		return;
-	const uint32_t sub_id  = tid / rot_out;
-	const uint32_t in_sub  = tid - sub_id * rot_out;
-	const uint32_t sub_off = sub_id * rot_out;
+	const uint32_t mask    = rot_out - 1u;
+	const uint32_t in_sub  = tid & mask;
+	const uint32_t sub_off = tid & ~mask;
 	for (uint32_t h = 1u; h < rot_out; h <<= 1) {
 		__syncthreads();
 		if ((in_sub & h) == 0u) {
@@ -816,8 +1046,96 @@ __device__ __forceinline__ void fitq_lds_rot_out_128(
 	__syncthreads();
 }
 
-extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_fitq(
+/* -------------------------------------------------------------------------- */
+/* 7a. High-occupancy MoE gate+up raw GEMV -> raw_out[local_tk, 2 * R]        */
+/*     Grid: ((2 * R) / 8, n_tokens * top_k, 1), Block: (32, 1, 1)            */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(32) void moe_gate_up_gemv_fitq(
 	const float    *X_rot,
+	const uint8_t  *gate_w,
+	const uint16_t *gate_s,
+	const uint8_t  *up_w,
+	const uint16_t *up_s,
+	const int32_t  *expert_ids,
+	float          *raw_out,
+	uint64_t        g_w_stride,
+	uint64_t        g_s_stride,
+	uint64_t        u_w_stride,
+	uint64_t        u_s_stride,
+	uint32_t        n_tokens,
+	uint32_t        top_k,
+	uint32_t        K,
+	uint32_t        R,
+	uint32_t        tok_offset,
+	uint32_t        exp_start,
+	uint32_t        exp_end,
+	uint32_t        fused_gate_up,
+	uint32_t        g_flags,
+	uint32_t        g_w_row_bytes,
+	uint32_t        g_w_words,
+	float           g_unit_f32,
+	uint32_t        u_flags,
+	uint32_t        u_w_row_bytes,
+	uint32_t        u_w_words,
+	float           u_unit_f32,
+	uint32_t        up_x_elem_offset,
+	uint32_t        x_is_per_token)
+{
+	const uint32_t local_tk = blockIdx.y;
+	if (local_tk >= n_tokens * top_k)
+		return;
+	const uint32_t row0       = blockIdx.x * 8u;
+	const uint32_t total_rows = 2u * R;
+	if (row0 >= total_rows)
+		return;
+	const uint32_t tok_local = local_tk / top_k;
+	const uint32_t slot      = local_tk - tok_local * top_k;
+	const uint32_t global_tk = (tok_offset + tok_local) * top_k + slot;
+	const int32_t  exp_id    = expert_ids[global_tk];
+	if (exp_id < static_cast<int32_t>(exp_start) || exp_id >= static_cast<int32_t>(exp_end))
+		return;
+	const uint32_t local_exp = static_cast<uint32_t>(exp_id) - exp_start;
+	const uint32_t lane      = threadIdx.x & 31u;
+
+	const bool     use_up   = (fused_gate_up == 0u) && (row0 >= R);
+	const uint32_t mat_row0 = use_up ? (row0 - R) : row0;
+	const float   *xrow     = (x_is_per_token != 0u)
+					  ? (X_rot + static_cast<uint64_t>(tok_offset + tok_local) * K)
+					  : (use_up ? (X_rot + static_cast<uint64_t>(up_x_elem_offset) +
+						       static_cast<uint64_t>(local_tk) * K)
+						    : (X_rot + static_cast<uint64_t>(local_tk) * K));
+
+	const uint8_t  *ew = nullptr;
+	uint32_t        ek = 0u, ec = 0u, ero = 1u, erb = 0u, eww = 0u;
+	float           eunit = 1.0f;
+	const uint16_t *es    = nullptr;
+	if (!use_up) {
+		fitq_resolve_expert(gate_w, g_w_stride, local_exp, g_flags,
+				    g_w_row_bytes, g_w_words, g_unit_f32, K,
+				    ew, ek, ec, ero, erb, eww, eunit);
+		es = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(gate_s) +
+							static_cast<uint64_t>(local_exp) * g_s_stride);
+	} else {
+		fitq_resolve_expert(up_w, u_w_stride, local_exp, u_flags,
+				    u_w_row_bytes, u_w_words, u_unit_f32, K,
+				    ew, ek, ec, ero, erb, eww, eunit);
+		es = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(up_s) +
+							static_cast<uint64_t>(local_exp) * u_s_stride);
+	}
+
+	float *dst_row = raw_out + static_cast<uint64_t>(local_tk) * total_rows;
+	fitq_dot_8rows_wave32(ew, es, xrow, dst_row, dst_row, 0u,
+			      mat_row0, row0, K, erb, ek, ec, eunit, eww, lane);
+}
+
+/* -------------------------------------------------------------------------- */
+/* 7b. L2-resident MoE gate+up rot_out + SwiGLU epilogue                      */
+/*     Grid: (ceil(R / 128), n_tokens * top_k, 1), Block: (128, 1, 1)         */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_fitq(
+	const float    *raw_in,
 	const uint8_t  *gate_w,
 	const uint16_t *gate_s,
 	const uint32_t *gate_so,
@@ -851,6 +1169,13 @@ extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_fitq(
 	uint32_t        up_x_elem_offset,
 	uint32_t        x_is_per_token)
 {
+	(void)gate_s;
+	(void)up_s;
+	(void)g_s_stride;
+	(void)u_s_stride;
+	(void)up_x_elem_offset;
+	(void)x_is_per_token;
+
 	const uint32_t local_tk = blockIdx.y;
 	if (local_tk >= n_tokens * top_k)
 		return;
@@ -866,124 +1191,137 @@ extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_fitq(
 	if (b0 >= R)
 		return;
 
-	const uint32_t tid  = threadIdx.x;
-	const uint32_t sg   = tid >> 5;
-	const uint32_t lane = tid & 31u;
-
-	const float *xrow_g = (x_is_per_token != 0u)
-				      ? (X_rot + static_cast<uint64_t>(tok_offset + tok_local) * K)
-				      : (X_rot + static_cast<uint64_t>(local_tk) * K);
-	const float *xrow_u = (x_is_per_token != 0u)
-				      ? xrow_g
-				      : (X_rot + static_cast<uint64_t>(up_x_elem_offset) + static_cast<uint64_t>(local_tk) * K);
-
-	const uint8_t *gw = nullptr;
-	uint32_t gk = 0u, gc = 0u, gro = 1u, grb = 0u, gww = 0u;
-	float    gunit = 1.0f;
+	const uint32_t tid = threadIdx.x;
+	const uint8_t *gw  = nullptr;
+	uint32_t       gk = 0u, gc = 0u, gro = 1u, grb = 0u, gww = 0u;
+	float          gunit = 1.0f;
 	fitq_resolve_expert(gate_w, g_w_stride, local_exp, g_flags,
 			    g_w_row_bytes, g_w_words, g_unit_f32, K,
 			    gw, gk, gc, gro, grb, gww, gunit);
-	const uint16_t *gs  = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(gate_s) +
-								 static_cast<uint64_t>(local_exp) * g_s_stride);
 	const uint32_t *gso = reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(gate_so) +
 								 static_cast<uint64_t>(local_exp) * g_so_stride);
 
-	const uint8_t *uw    = gw;
-	uint32_t       uk    = gk, uc = gc, uro = gro, urb = grb, uww = gww;
-	float          uunit = gunit;
-	const uint16_t *us   = gs;
-	const uint32_t *uso  = gso;
+	uint32_t        uro = gro;
+	const uint32_t *uso = gso;
 	if (fused_gate_up == 0u) {
+		const uint8_t *uw = nullptr;
+		uint32_t       uk = 0u, uc = 0u, urb = 0u, uww = 0u;
+		float          uunit = 1.0f;
 		fitq_resolve_expert(up_w, u_w_stride, local_exp, u_flags,
 				    u_w_row_bytes, u_w_words, u_unit_f32, K,
 				    uw, uk, uc, uro, urb, uww, uunit);
-		us  = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(up_s) +
-							 static_cast<uint64_t>(local_exp) * u_s_stride);
 		uso = reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(up_so) +
 							 static_cast<uint64_t>(local_exp) * u_so_stride);
 	}
 
+	const uint32_t total_rows = 2u * R;
+	const float   *src_row    = raw_in + static_cast<uint64_t>(local_tk) * total_rows;
+	const uint32_t up_row_off = R;
+	const uint32_t up_delta   = (fused_gate_up != 0u && uro > 1u) ? (up_row_off & (uro - 1u)) : 0u;
+
 	__shared__ float sh_g[128];
 	__shared__ float sh_u[128];
-	const uint32_t up_row_off = (fused_gate_up != 0u) ? R : 0u;
-	const uint32_t total_rows = (fused_gate_up != 0u) ? (2u * R) : R;
-	const uint32_t up_delta   = (uro > 1u) ? (up_row_off & (uro - 1u)) : 0u;
 
 	if (up_delta == 0u) {
-		for (uint32_t rr = sg; rr < 128u; rr += 4u) {
-			const uint32_t r  = b0 + rr;
-			const float    gv = (r < R)
-						    ? fitq_dot_row_wave32(gw, gs, xrow_g, r, K, grb, gk, gc, gunit, gww, lane)
-						    : 0.0f;
-			const float    uv = (r < R)
-						    ? fitq_dot_row_wave32(uw, us, xrow_u, up_row_off + r, K, urb, uk, uc, uunit, uww, lane)
-						    : 0.0f;
-			if (lane == 0u) {
-				sh_g[rr] = gv;
-				sh_u[rr] = uv;
-			}
-		}
+		const uint32_t r = b0 + tid;
+		sh_g[tid] = (r < R) ? src_row[r] : 0.0f;
+		sh_u[tid] = (r < R) ? src_row[up_row_off + r] : 0.0f;
 		__syncthreads();
 		fitq_lds_rot_out_128(sh_g, gso, b0, R, gro, tid);
-		fitq_lds_rot_out_128(sh_u, uso, up_row_off + b0, total_rows, uro, tid);
-
-		const uint32_t r = b0 + tid;
+		fitq_lds_rot_out_128(sh_u, uso, (fused_gate_up != 0u) ? (up_row_off + b0) : b0,
+				     (fused_gate_up != 0u) ? total_rows : R, uro, tid);
 		if (r < R)
 			moe_act[static_cast<uint64_t>(global_tk) * R + r] = silu_f32(sh_g[tid]) * sh_u[tid];
 		return;
 	}
 
-	/*
-	 * Fused gate_up where rot_out crosses the gate/up boundary (R % rot_out != 0):
-	 * compute aligned rot_out blocks from the full [2 * R, K] matrix so boundary
-	 * Hadamard blocks receive all gate+up rows before splitting.
-	 */
-	for (uint32_t rr = sg; rr < 128u; rr += 4u) {
-		const uint32_t r  = b0 + rr;
-		const float    gv = (r < total_rows)
-					    ? fitq_dot_row_wave32(gw, gs, xrow_g, r, K, grb, gk, gc, gunit, gww, lane)
-					    : 0.0f;
-		if (lane == 0u)
-			sh_g[rr] = gv;
-	}
+	/* Fused gate_up where rot_out crosses the gate/up boundary (R % rot_out != 0). */
+	const uint32_t rg = b0 + tid;
+	sh_g[tid] = (rg < total_rows) ? src_row[rg] : 0.0f;
 	__syncthreads();
 	fitq_lds_rot_out_128(sh_g, gso, b0, total_rows, gro, tid);
 	const float g_val = sh_g[tid];
 	__syncthreads();
 
 	const uint32_t u_aligned = (up_row_off + b0) & ~(uro - 1u);
-	for (uint32_t rr = sg; rr < 128u; rr += 4u) {
-		const uint32_t r0 = u_aligned + rr;
-		const uint32_t r1 = u_aligned + 128u + rr;
-		const float    u0 = (r0 < total_rows)
-					    ? fitq_dot_row_wave32(uw, us, xrow_u, r0, K, urb, uk, uc, uunit, uww, lane)
-					    : 0.0f;
-		const float    u1 = (r1 < total_rows)
-					    ? fitq_dot_row_wave32(uw, us, xrow_u, r1, K, urb, uk, uc, uunit, uww, lane)
-					    : 0.0f;
-		if (lane == 0u) {
-			sh_g[rr] = u0;
-			sh_u[rr] = u1;
-		}
-	}
+	const uint32_t r0        = u_aligned + tid;
+	const uint32_t r1        = u_aligned + 128u + tid;
+	sh_g[tid] = (r0 < total_rows) ? src_row[r0] : 0.0f;
+	sh_u[tid] = (r1 < total_rows) ? src_row[r1] : 0.0f;
 	__syncthreads();
 	fitq_lds_rot_out_128(sh_g, uso, u_aligned, total_rows, uro, tid);
 	fitq_lds_rot_out_128(sh_u, uso, u_aligned + 128u, total_rows, uro, tid);
 
 	const uint32_t u_idx = up_delta + tid;
 	const float    u_val = (u_idx < 128u) ? sh_g[u_idx] : sh_u[u_idx - 128u];
-	const uint32_t r     = b0 + tid;
-	if (r < R)
-		moe_act[static_cast<uint64_t>(global_tk) * R + r] = silu_f32(g_val) * u_val;
+	if (rg < R)
+		moe_act[static_cast<uint64_t>(global_tk) * R + rg] = silu_f32(g_val) * u_val;
 }
 
 /* -------------------------------------------------------------------------- */
-/* 8. MoE down + atomic-free weighted reduction (uniform or mixed experts)    */
-/*    Grid: (ceil(d_model / 128), n_tokens, 1), Block: (128, 1, 1)            */
+/* 8a. High-occupancy MoE down raw GEMV -> raw_out[local_tk, R]               */
+/*     Grid: (R / 8, n_tokens * top_k, 1), Block: (32, 1, 1)                  */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(32) void moe_down_gemv_fitq(
+	const float    *act_rot,
+	const uint8_t  *down_w,
+	const uint16_t *down_s,
+	const int32_t  *expert_ids,
+	float          *raw_out,
+	uint64_t        w_stride,
+	uint64_t        s_stride,
+	uint32_t        n_tokens,
+	uint32_t        top_k,
+	uint32_t        K,
+	uint32_t        R,
+	uint32_t        tok_offset,
+	uint32_t        exp_start,
+	uint32_t        exp_end,
+	uint32_t        flags,
+	uint32_t        w_row_bytes,
+	uint32_t        w_words,
+	float           unit_f32,
+	uint32_t        act_is_global_tk)
+{
+	const uint32_t local_tk = blockIdx.y;
+	if (local_tk >= n_tokens * top_k)
+		return;
+	const uint32_t row0 = blockIdx.x * 8u;
+	if (row0 >= R)
+		return;
+	const uint32_t tok_local = local_tk / top_k;
+	const uint32_t slot      = local_tk - tok_local * top_k;
+	const uint32_t global_tk = (tok_offset + tok_local) * top_k + slot;
+	const int32_t  exp_id    = expert_ids[global_tk];
+	if (exp_id < static_cast<int32_t>(exp_start) || exp_id >= static_cast<int32_t>(exp_end))
+		return;
+	const uint32_t local_exp = static_cast<uint32_t>(exp_id) - exp_start;
+	const uint32_t lane      = threadIdx.x & 31u;
+
+	const uint8_t *dw = nullptr;
+	uint32_t       dk = 0u, dc = 0u, dro = 1u, drb = 0u, dww = 0u;
+	float          dunit = 1.0f;
+	fitq_resolve_expert(down_w, w_stride, local_exp, flags,
+			    w_row_bytes, w_words, unit_f32, K,
+			    dw, dk, dc, dro, drb, dww, dunit);
+	const uint16_t *ds = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(down_s) +
+								static_cast<uint64_t>(local_exp) * s_stride);
+
+	const uint32_t act_tk  = (act_is_global_tk != 0u) ? global_tk : local_tk;
+	const float   *xrow    = act_rot + static_cast<uint64_t>(act_tk) * K;
+	float         *dst_row = raw_out + static_cast<uint64_t>(local_tk) * R;
+	fitq_dot_8rows_wave32(dw, ds, xrow, dst_row, dst_row, 0u,
+			      row0, row0, K, drb, dk, dc, dunit, dww, lane);
+}
+
+/* -------------------------------------------------------------------------- */
+/* 8b. L2-resident MoE down rot_out + atomic-free weighted reduction          */
+/*     Grid: (ceil(R / 128), n_tokens, 1), Block: (128, 1, 1)                 */
 /* -------------------------------------------------------------------------- */
 
 extern "C" __global__ __launch_bounds__(128) void moe_down_weighted_reduce_fitq(
-	const float    *act_rot,
+	const float    *raw_in,
 	const uint8_t  *down_w,
 	const uint16_t *down_s,
 	const uint32_t *down_so,
@@ -1006,6 +1344,10 @@ extern "C" __global__ __launch_bounds__(128) void moe_down_weighted_reduce_fitq(
 	float           unit_f32,
 	uint32_t        act_is_global_tk)
 {
+	(void)down_s;
+	(void)s_stride;
+	(void)act_is_global_tk;
+
 	const uint32_t tok_local = blockIdx.y;
 	if (tok_local >= n_tokens)
 		return;
@@ -1014,9 +1356,8 @@ extern "C" __global__ __launch_bounds__(128) void moe_down_weighted_reduce_fitq(
 		return;
 
 	const uint32_t tid        = threadIdx.x;
-	const uint32_t sg         = tid >> 5;
-	const uint32_t lane       = tid & 31u;
 	const uint32_t tok_global = tok_offset + tok_local;
+	const uint32_t r          = b0 + tid;
 
 	__shared__ float sh[128];
 	float            accum = 0.0f;
@@ -1027,37 +1368,351 @@ extern "C" __global__ __launch_bounds__(128) void moe_down_weighted_reduce_fitq(
 		if (exp_id < static_cast<int32_t>(exp_start) || exp_id >= static_cast<int32_t>(exp_end))
 			continue;
 		const uint32_t local_exp = static_cast<uint32_t>(exp_id) - exp_start;
-		const uint32_t act_tk    = (act_is_global_tk != 0u) ? global_tk : (tok_local * top_k + slot);
-		const float   *xrow      = act_rot + static_cast<uint64_t>(act_tk) * K;
+		const uint32_t local_tk  = tok_local * top_k + slot;
 
 		const uint8_t *dw = nullptr;
-		uint32_t dk = 0u, dc = 0u, dro = 1u, drb = 0u, dww = 0u;
-		float    dunit = 1.0f;
+		uint32_t       dk = 0u, dc = 0u, dro = 1u, drb = 0u, dww = 0u;
+		float          dunit = 1.0f;
 		fitq_resolve_expert(down_w, w_stride, local_exp, flags,
 				    w_row_bytes, w_words, unit_f32, K,
 				    dw, dk, dc, dro, drb, dww, dunit);
-		const uint16_t *ds  = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(down_s) +
-									 static_cast<uint64_t>(local_exp) * s_stride);
 		const uint32_t *dso = reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(down_so) +
 									 static_cast<uint64_t>(local_exp) * so_stride);
 
-		for (uint32_t rr = sg; rr < 128u; rr += 4u) {
-			const uint32_t r = b0 + rr;
-			const float    v = (r < R)
-						   ? fitq_dot_row_wave32(dw, ds, xrow, r, K, drb, dk, dc, dunit, dww, lane)
-						   : 0.0f;
-			if (lane == 0u)
-				sh[rr] = v;
-		}
+		const float *src_row = raw_in + static_cast<uint64_t>(local_tk) * R;
+		sh[tid] = (r < R) ? src_row[r] : 0.0f;
 		__syncthreads();
 		fitq_lds_rot_out_128(sh, dso, b0, R, dro, tid);
 		accum += expert_weights[global_tk] * sh[tid];
 		__syncthreads();
 	}
 
-	const uint32_t r = b0 + tid;
 	if (r < R)
 		out_buf[static_cast<uint64_t>(tok_global) * R + r] = accum;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 9. Token-grouped MoE prefill (uniform & mixed-code experts, WMMA 64x64)    */
+/*    - fitq_rotate_in_grouped:               rotates sorted rows per tile    */
+/*    - moe_grouped_gate_up_fitq_wmma:        64x64 WMMA raw gate & up        */
+/*    - moe_grouped_gate_up_swiglu_epilogue_fitq: in-place rot_out + SwiGLU   */
+/*    - moe_grouped_down_fitq_wmma:           64x64 WMMA raw down             */
+/*    - fitq_rotate_out_grouped:              in-place rot_out for down       */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(256) void fitq_rotate_in_grouped(
+	const float      *sorted_x,
+	const uint8_t    *W_exp,
+	const uint32_t   *sign_in,
+	const HipMoeTile *tile_map,
+	const uint32_t   *tile_count,
+	float            *X_rot,
+	uint64_t          w_exp_stride,
+	uint64_t          si_exp_stride,
+	uint32_t          K,
+	uint32_t          base_flags,
+	uint32_t          is_mixed,
+	uint32_t          out_elem_offset)
+{
+	if (blockIdx.y >= tile_count[0])
+		return;
+	const HipMoeTile td = tile_map[blockIdx.y];
+	if (td.m_len == 0u || blockIdx.x >= td.m_len)
+		return;
+
+	const uint32_t tid = threadIdx.x;
+	uint32_t       flags = base_flags;
+	if (is_mixed != 0u) {
+		const FitqHipExpertMeta *em = reinterpret_cast<const FitqHipExpertMeta *>(
+			W_exp + static_cast<uint64_t>(td.local_exp) * w_exp_stride);
+		flags = em->flags;
+	}
+	const uint32_t  rot_in = 1u << ((flags >> 6) & 0xFu);
+	const uint32_t *si     = reinterpret_cast<const uint32_t *>(
+		reinterpret_cast<const uint8_t *>(sign_in) + static_cast<uint64_t>(td.local_exp) * si_exp_stride);
+
+	__shared__ float sh[4096];
+	for (uint32_t row = blockIdx.x; row < td.m_len; row += gridDim.x) {
+		const uint32_t m    = td.m_start + row;
+		const float   *xrow = sorted_x + static_cast<uint64_t>(m) * K;
+		float         *orow = X_rot + static_cast<uint64_t>(out_elem_offset) + static_cast<uint64_t>(m) * K;
+		if (rot_in <= 1u) {
+			for (uint32_t i = tid; i < K; i += 256u)
+				orow[i] = xrow[i];
+			continue;
+		}
+		for (uint32_t b0 = 0u; b0 < K; b0 += rot_in) {
+			for (uint32_t i = tid; i < rot_in; i += 256u) {
+				const uint32_t k = b0 + i;
+				sh[i] = xrow[k] * fitq_sign_bit(si, k);
+			}
+			fitq_lds_fwht(sh, rot_in, tid, 256u);
+			for (uint32_t i = tid; i < rot_in; i += 256u)
+				orow[b0 + i] = sh[i];
+			__syncthreads();
+		}
+	}
+}
+
+extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_fitq_wmma(
+	const float      *X_rot,
+	const uint8_t    *gate_w,
+	const uint16_t   *gate_s,
+	const uint8_t    *up_w,
+	const uint16_t   *up_s,
+	const HipMoeTile *tile_map,
+	const uint32_t   *tile_count,
+	float            *raw_gate,
+	float            *raw_up,
+	uint64_t          g_w_stride,
+	uint64_t          g_s_stride,
+	uint64_t          u_w_stride,
+	uint64_t          u_s_stride,
+	uint32_t          K,
+	uint32_t          R,
+	uint32_t          fused_gate_up,
+	uint32_t          g_flags,
+	uint32_t          g_w_row_bytes,
+	uint32_t          g_w_words,
+	float             g_unit_f32,
+	uint32_t          u_flags,
+	uint32_t          u_w_row_bytes,
+	uint32_t          u_w_words,
+	float             u_unit_f32,
+	uint32_t          up_x_elem_offset)
+{
+	if (blockIdx.y >= tile_count[0])
+		return;
+	const uint32_t n0 = blockIdx.x * WMMA_BN;
+	if (n0 >= R)
+		return;
+	const HipMoeTile td = tile_map[blockIdx.y];
+	if (td.m_len == 0u)
+		return;
+
+	const uint8_t  *gw = nullptr, *uw = nullptr;
+	uint32_t        gk = 0u, gc = 0u, gro = 1u, grb = 0u, gww = 0u;
+	uint32_t        uk = 0u, uc = 0u, uro = 1u, urb = 0u, uww = 0u;
+	float           gunit = 1.0f, uunit = 1.0f;
+	fitq_resolve_expert(gate_w, g_w_stride, td.local_exp, g_flags,
+			    g_w_row_bytes, g_w_words, g_unit_f32, K,
+			    gw, gk, gc, gro, grb, gww, gunit);
+	const uint16_t *gs = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(gate_s) +
+								static_cast<uint64_t>(td.local_exp) * g_s_stride);
+	const uint16_t *us = gs;
+	if (fused_gate_up != 0u) {
+		uw = gw; uk = gk; uc = gc; uro = gro; urb = grb; uww = gww; uunit = gunit;
+	} else {
+		fitq_resolve_expert(up_w, u_w_stride, td.local_exp, u_flags,
+				    u_w_row_bytes, u_w_words, u_unit_f32, K,
+				    uw, uk, uc, uro, urb, uww, uunit);
+		us = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(up_s) +
+							static_cast<uint64_t>(td.local_exp) * u_s_stride);
+	}
+
+	const uint32_t ur0        = (fused_gate_up != 0u) ? (R + n0) : n0;
+	const uint32_t u_row_lim  = (fused_gate_up != 0u) ? (2u * R) : R;
+	const float   *Xg         = X_rot + static_cast<uint64_t>(td.m_start) * K;
+	float         *dst_g      = raw_gate + static_cast<uint64_t>(td.m_start) * R;
+	float         *dst_u      = raw_up + static_cast<uint64_t>(td.m_start) * R;
+
+	if (up_x_elem_offset == 0u) {
+		hip_wmma_gemm2_dual_block<_Float16>(
+			Xg, td.m_len, K, dst_g, dst_u, R, n0, R,
+			[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+				fitq_wmma_load_b_tile_f16(sh_B, gw, gs, n0, R, k0, K,
+							  grb, gk, gc, gunit, gww, tid);
+			},
+			[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+				fitq_wmma_load_b_tile_f16(sh_B, uw, us, ur0, u_row_lim, k0, K,
+							  urb, uk, uc, uunit, uww, tid);
+			});
+		return;
+	}
+
+	const float *Xu = X_rot + static_cast<uint64_t>(up_x_elem_offset) + static_cast<uint64_t>(td.m_start) * K;
+	hip_wmma_gemm_block<_Float16>(
+		Xg, td.m_len, K, dst_g, R, nullptr, 0u, n0, R,
+		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+			fitq_wmma_load_b_tile_f16(sh_B, gw, gs, n0, R, k0, K,
+						  grb, gk, gc, gunit, gww, tid);
+		});
+	__syncthreads();
+	hip_wmma_gemm_block<_Float16>(
+		Xu, td.m_len, K, dst_u, R, nullptr, 0u, n0, R,
+		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+			fitq_wmma_load_b_tile_f16(sh_B, uw, us, ur0, u_row_lim, k0, K,
+						  urb, uk, uc, uunit, uww, tid);
+		});
+}
+
+extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_swiglu_epilogue_fitq(
+	float            *sorted_act,
+	const float      *raw_up,
+	const uint8_t    *gate_w,
+	const uint32_t   *gate_so,
+	const uint8_t    *up_w,
+	const uint32_t   *up_so,
+	const HipMoeTile *tile_map,
+	const uint32_t   *tile_count,
+	uint64_t          g_w_stride,
+	uint64_t          g_so_stride,
+	uint64_t          u_w_stride,
+	uint64_t          u_so_stride,
+	uint32_t          K,
+	uint32_t          R,
+	uint32_t          fused_gate_up,
+	uint32_t          g_flags,
+	uint32_t          g_w_row_bytes,
+	uint32_t          g_w_words,
+	float             g_unit_f32,
+	uint32_t          u_flags,
+	uint32_t          u_w_row_bytes,
+	uint32_t          u_w_words,
+	float             u_unit_f32)
+{
+	if (blockIdx.y >= tile_count[0])
+		return;
+	const uint32_t b0 = blockIdx.x * 128u;
+	if (b0 >= R)
+		return;
+	const HipMoeTile td = tile_map[blockIdx.y];
+	if (td.m_len == 0u)
+		return;
+
+	const uint32_t tid = threadIdx.x;
+	const uint8_t *gw  = nullptr;
+	uint32_t       gk = 0u, gc = 0u, gro = 1u, grb = 0u, gww = 0u;
+	float          gunit = 1.0f;
+	fitq_resolve_expert(gate_w, g_w_stride, td.local_exp, g_flags,
+			    g_w_row_bytes, g_w_words, g_unit_f32, K,
+			    gw, gk, gc, gro, grb, gww, gunit);
+	const uint32_t *gso = reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(gate_so) +
+								 static_cast<uint64_t>(td.local_exp) * g_so_stride);
+	uint32_t        uro = gro;
+	const uint32_t *uso = gso;
+	if (fused_gate_up == 0u) {
+		const uint8_t *uw = nullptr;
+		uint32_t       uk = 0u, uc = 0u, urb = 0u, uww = 0u;
+		float          uunit = 1.0f;
+		fitq_resolve_expert(up_w, u_w_stride, td.local_exp, u_flags,
+				    u_w_row_bytes, u_w_words, u_unit_f32, K,
+				    uw, uk, uc, uro, urb, uww, uunit);
+		uso = reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(up_so) +
+							 static_cast<uint64_t>(td.local_exp) * u_so_stride);
+	}
+
+	const uint32_t u_sign_base  = (fused_gate_up != 0u) ? (R + b0) : b0;
+	const uint32_t u_total_rows = (fused_gate_up != 0u) ? (2u * R) : R;
+	const uint32_t r            = b0 + tid;
+
+	__shared__ float sh_g[128];
+	__shared__ float sh_u[128];
+	for (uint32_t row = 0u; row < td.m_len; row++) {
+		const uint64_t row_off = static_cast<uint64_t>(td.m_start + row) * R;
+		sh_g[tid] = (r < R) ? sorted_act[row_off + r] : 0.0f;
+		sh_u[tid] = (r < R) ? raw_up[row_off + r] : 0.0f;
+		__syncthreads();
+		fitq_lds_rot_out_128(sh_g, gso, b0, R, gro, tid);
+		fitq_lds_rot_out_128(sh_u, uso, u_sign_base, u_total_rows, uro, tid);
+		if (r < R)
+			sorted_act[row_off + r] = silu_f32(sh_g[tid]) * sh_u[tid];
+		__syncthreads();
+	}
+}
+
+extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_fitq_wmma(
+	const float      *act_rot,
+	const uint8_t    *down_w,
+	const uint16_t   *down_s,
+	const HipMoeTile *tile_map,
+	const uint32_t   *tile_count,
+	float            *sorted_out,
+	uint64_t          w_stride,
+	uint64_t          s_stride,
+	uint32_t          K,
+	uint32_t          R,
+	uint32_t          flags,
+	uint32_t          w_row_bytes,
+	uint32_t          w_words,
+	float             unit_f32)
+{
+	if (blockIdx.y >= tile_count[0])
+		return;
+	const uint32_t n0 = blockIdx.x * WMMA_BN;
+	if (n0 >= R)
+		return;
+	const HipMoeTile td = tile_map[blockIdx.y];
+	if (td.m_len == 0u)
+		return;
+
+	const uint8_t *dw = nullptr;
+	uint32_t       dk = 0u, dc = 0u, dro = 1u, drb = 0u, dww = 0u;
+	float          dunit = 1.0f;
+	fitq_resolve_expert(down_w, w_stride, td.local_exp, flags,
+			    w_row_bytes, w_words, unit_f32, K,
+			    dw, dk, dc, dro, drb, dww, dunit);
+	const uint16_t *ds = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(down_s) +
+								static_cast<uint64_t>(td.local_exp) * s_stride);
+
+	hip_wmma_gemm_block<_Float16>(
+		act_rot + static_cast<uint64_t>(td.m_start) * K,
+		td.m_len, K,
+		sorted_out + static_cast<uint64_t>(td.m_start) * R, R,
+		nullptr, 0u, n0, R,
+		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+			fitq_wmma_load_b_tile_f16(sh_B, dw, ds, n0, R, k0, K,
+						  drb, dk, dc, dunit, dww, tid);
+		});
+}
+
+extern "C" __global__ __launch_bounds__(128) void fitq_rotate_out_grouped(
+	float            *sorted_out,
+	const uint8_t    *down_w,
+	const uint32_t   *down_so,
+	const HipMoeTile *tile_map,
+	const uint32_t   *tile_count,
+	uint64_t          w_stride,
+	uint64_t          so_stride,
+	uint32_t          K,
+	uint32_t          R,
+	uint32_t          flags,
+	uint32_t          w_row_bytes,
+	uint32_t          w_words,
+	float             unit_f32)
+{
+	if (blockIdx.y >= tile_count[0])
+		return;
+	const uint32_t b0 = blockIdx.x * 128u;
+	if (b0 >= R)
+		return;
+	const HipMoeTile td = tile_map[blockIdx.y];
+	if (td.m_len == 0u)
+		return;
+
+	const uint32_t tid = threadIdx.x;
+	const uint8_t *dw  = nullptr;
+	uint32_t       dk = 0u, dc = 0u, dro = 1u, drb = 0u, dww = 0u;
+	float          dunit = 1.0f;
+	fitq_resolve_expert(down_w, w_stride, td.local_exp, flags,
+			    w_row_bytes, w_words, unit_f32, K,
+			    dw, dk, dc, dro, drb, dww, dunit);
+	if (dro <= 1u)
+		return;
+	const uint32_t *dso = reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(down_so) +
+								 static_cast<uint64_t>(td.local_exp) * so_stride);
+
+	const uint32_t r = b0 + tid;
+	__shared__ float sh[128];
+	for (uint32_t row = 0u; row < td.m_len; row++) {
+		const uint64_t row_off = static_cast<uint64_t>(td.m_start + row) * R;
+		sh[tid] = (r < R) ? sorted_out[row_off + r] : 0.0f;
+		__syncthreads();
+		fitq_lds_rot_out_128(sh, dso, b0, R, dro, tid);
+		if (r < R)
+			sorted_out[row_off + r] = sh[tid];
+		__syncthreads();
+	}
 }
 
 #endif /* CINDER_QUANT_FITQ_HIP */

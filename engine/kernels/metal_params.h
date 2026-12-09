@@ -284,7 +284,7 @@ struct QsaSparseAttnParams {
 	cinder_u32 kv_type_v;
 	cinder_u32 k_row_bytes;
 	cinder_u32 v_row_bytes;
-	cinder_u32 pad;
+	cinder_u32 n_splits;
 };
 
 struct PleGateValueParams {

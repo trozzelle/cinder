@@ -784,6 +784,11 @@ public:
 							attn_static,
 							static_cast<size_t>([pso_gqa_attn_sparse_ staticThreadgroupMemoryLength]));
 					}
+					if (has_any_qsa_ && pso_gqa_attn_sparse_splitk_ != nil) {
+						attn_static = std::max(
+							attn_static,
+							static_cast<size_t>([pso_gqa_attn_sparse_splitk_ staticThreadgroupMemoryLength]));
+					}
 					const size_t attn_tg = attn_dyn + attn_static;
 					if (attn_tg > static_cast<size_t>(max_tg_mem)) {
 						std::fprintf(stderr,
@@ -2911,6 +2916,7 @@ private:
 			{"qsa_pool_keys",                    &MetalBackend::pso_qsa_pool_},
 			{"qsa_select_blocks",                &MetalBackend::pso_qsa_select_},
 			{"gqa_attention_sparse",             &MetalBackend::pso_gqa_attn_sparse_},
+			{"gqa_attention_sparse_splitk",      &MetalBackend::pso_gqa_attn_sparse_splitk_},
 			{"ple_gate_value",                   &MetalBackend::pso_ple_gate_value_},
 			{"ple_dilated_conv1d_silu",          &MetalBackend::pso_ple_conv1d_},
 			{"ple_add_residual",                 &MetalBackend::pso_ple_add_res_},
@@ -5875,6 +5881,11 @@ private:
 		[enc dispatchThreadgroups:MTLSizeMake(n_tokens, 1u, 1u)
 		    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
+		const uint32_t eff_attend = std::min<uint32_t>(pos + n_tokens, cfg_.indexer_top_k + lw.qsa_kpool);
+		const uint32_t n_splits = (pso_gqa_attn_sparse_splitk_ != nil)
+					  ? choose_split_k(eff_attend, nh, n_tokens)
+					  : 1u;
+
 		QsaSparseAttnParams sap{};
 		sap.n_tokens            = n_tokens;
 		sap.n_heads             = nh;
@@ -5891,21 +5902,58 @@ private:
 		sap.kv_type_v           = static_cast<uint32_t>(state_coord_.kv_type_v());
 		sap.k_row_bytes         = static_cast<uint32_t>(state_coord_.k_row_bytes());
 		sap.v_row_bytes         = static_cast<uint32_t>(state_coord_.v_row_bytes());
-		sap.pad                 = 0u;
+		sap.n_splits            = n_splits;
 
-		[enc setComputePipelineState:pso_gqa_attn_sparse_];
+		const size_t tg_bytes = align16(4u * static_cast<size_t>(hd) * sizeof(float));
+		if (n_splits <= 1u) {
+			[enc setComputePipelineState:pso_gqa_attn_sparse_];
+			[enc setBuffer:q_active offset:q_off atIndex:0];
+			[enc setBuffer:st.k_pool offset:0 atIndex:1];
+			[enc setBuffer:st.v_pool offset:0 atIndex:2];
+			[enc setBuffer:(lw.has_output_gate ? gate_buf_ : dummy_buf_)
+				offset:(lw.has_output_gate ? q_off : 0u) atIndex:3];
+			[enc setBuffer:qsa_sel_blocks_buf_ offset:0 atIndex:4];
+			[enc setBuffer:qsa_sel_counts_buf_ offset:0 atIndex:5];
+			[enc setBuffer:block_table_buf_ offset:0 atIndex:6];
+			[enc setBuffer:attn_out_buf_ offset:q_off atIndex:7];
+			[enc setBytes:&sap length:sizeof(sap) atIndex:8];
+			[enc setThreadgroupMemoryLength:static_cast<NSUInteger>(tg_bytes) atIndex:0];
+			[enc dispatchThreadgroups:MTLSizeMake(nh, n_tokens, 1u)
+			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+			return;
+		}
+
+		/* Pass 1: Split-K sparse FlashDecoding partial softmax */
+		[enc setComputePipelineState:pso_gqa_attn_sparse_splitk_];
 		[enc setBuffer:q_active offset:q_off atIndex:0];
 		[enc setBuffer:st.k_pool offset:0 atIndex:1];
 		[enc setBuffer:st.v_pool offset:0 atIndex:2];
-		[enc setBuffer:(lw.has_output_gate ? gate_buf_ : dummy_buf_)
-			offset:(lw.has_output_gate ? q_off : 0u) atIndex:3];
-		[enc setBuffer:qsa_sel_blocks_buf_ offset:0 atIndex:4];
-		[enc setBuffer:qsa_sel_counts_buf_ offset:0 atIndex:5];
-		[enc setBuffer:block_table_buf_ offset:0 atIndex:6];
-		[enc setBuffer:attn_out_buf_ offset:q_off atIndex:7];
+		[enc setBuffer:qsa_sel_blocks_buf_ offset:0 atIndex:3];
+		[enc setBuffer:qsa_sel_counts_buf_ offset:0 atIndex:4];
+		[enc setBuffer:block_table_buf_ offset:0 atIndex:5];
+		[enc setBuffer:splitk_o_buf_ offset:0 atIndex:6];
+		[enc setBuffer:splitk_ml_buf_ offset:0 atIndex:7];
 		[enc setBytes:&sap length:sizeof(sap) atIndex:8];
-		const size_t tg_bytes = align16(4u * static_cast<size_t>(hd) * sizeof(float));
 		[enc setThreadgroupMemoryLength:static_cast<NSUInteger>(tg_bytes) atIndex:0];
+		[enc dispatchThreadgroups:MTLSizeMake(nh, n_tokens, n_splits)
+		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+		/* Pass 2: Log-sum-exp reduction across splits + optional sigmoid(gate) */
+		AttnSplitKReduceParams rp{};
+		rp.n_items         = n_tokens;
+		rp.n_heads         = nh;
+		rp.head_dim        = hd;
+		rp.n_splits        = n_splits;
+		rp.has_output_gate = lw.has_output_gate ? 1u : 0u;
+		rp.pad             = 0u;
+
+		[enc setComputePipelineState:pso_gqa_splitk_reduce_];
+		[enc setBuffer:splitk_o_buf_ offset:0 atIndex:0];
+		[enc setBuffer:splitk_ml_buf_ offset:0 atIndex:1];
+		[enc setBuffer:(lw.has_output_gate ? gate_buf_ : dummy_buf_)
+			offset:(lw.has_output_gate ? q_off : 0u) atIndex:2];
+		[enc setBuffer:attn_out_buf_ offset:q_off atIndex:3];
+		[enc setBytes:&rp length:sizeof(rp) atIndex:4];
 		[enc dispatchThreadgroups:MTLSizeMake(nh, n_tokens, 1u)
 		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 	}
@@ -6608,11 +6656,12 @@ private:
 		    n_local > moe_group_experts_cap_ ||
 		    moe_sorted_x_buf_ == nil || n_tokens > scratch_tokens_)
 			return false;
-		/* Under Auto, stay on per-token MoE until experts average >= 6 routed rows
-		 * (avoids sparse 64-row grouped tiles under-utilizing matrix cores at M=8..32).
+		/* Under Auto, stay on per-token MoE until experts average >= 4 routed rows
+		 * (engages grouped MoE at default M=128 prefill chunks on 256-expert models
+		 * while keeping small M=8..32 batches on per-token GEMV).
 		 * Explicit Wmma/Mpp keep the kMoeGroupMinTokens (8) contract for exact/perf gates. */
 		if (matmul_path_ == MatmulPath::Auto &&
-		    static_cast<uint64_t>(n_tokens) * top_k < 6ULL * n_local)
+		    static_cast<uint64_t>(n_tokens) * top_k < 4ULL * n_local)
 			return false;
 		const MetalExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
 		const MetalExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
@@ -8518,7 +8567,8 @@ private:
 	id<MTLComputePipelineState> pso_qsa_write_raw_    = nil;
 	id<MTLComputePipelineState> pso_qsa_pool_         = nil;
 	id<MTLComputePipelineState> pso_qsa_select_       = nil;
-	id<MTLComputePipelineState> pso_gqa_attn_sparse_  = nil;
+	id<MTLComputePipelineState> pso_gqa_attn_sparse_        = nil;
+	id<MTLComputePipelineState> pso_gqa_attn_sparse_splitk_ = nil;
 
 	id<MTLComputePipelineState> pso_ple_gate_value_   = nil;
 	id<MTLComputePipelineState> pso_ple_conv1d_       = nil;

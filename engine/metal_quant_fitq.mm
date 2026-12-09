@@ -111,8 +111,17 @@ struct FitqMetalState {
 	id<MTLComputePipelineState> pso_mma             = nil;
 	id<MTLComputePipelineState> pso_mpp             = nil;
 	id<MTLComputePipelineState> pso_rotate_in_moe   = nil;
+	id<MTLComputePipelineState> pso_moe_gu_gemv     = nil;
 	id<MTLComputePipelineState> pso_moe_gu          = nil;
-	id<MTLComputePipelineState> pso_moe_down        = nil;
+	id<MTLComputePipelineState> pso_moe_down_gemv             = nil;
+	id<MTLComputePipelineState> pso_moe_down                  = nil;
+	id<MTLComputePipelineState> pso_rotate_in_grouped         = nil;
+	id<MTLComputePipelineState> pso_moe_grouped_gu_mma        = nil;
+	id<MTLComputePipelineState> pso_moe_grouped_gu_mpp        = nil;
+	id<MTLComputePipelineState> pso_moe_grouped_gu_epilogue   = nil;
+	id<MTLComputePipelineState> pso_moe_grouped_down_mma      = nil;
+	id<MTLComputePipelineState> pso_moe_grouped_down_mpp      = nil;
+	id<MTLComputePipelineState> pso_rotate_out_grouped        = nil;
 	id<MTLDevice>               device              = nil;
 	id<MTLBuffer>               dummy_u32_buf       = nil;
 	/*
@@ -144,8 +153,17 @@ const FitqPsoSpec kFitqPsoSpecs[] = {
 	{"matmul_fitq_mma",               false, METAL_MATMUL_THREADS, &FitqMetalState::pso_mma},
 	{"matmul_fitq_mpp",               true,  METAL_MATMUL_THREADS, &FitqMetalState::pso_mpp},
 	{"fitq_rotate_in_moe",            false, 256u,                 &FitqMetalState::pso_rotate_in_moe},
+	{"moe_gate_up_gemv_fitq",         false, 32u,                  &FitqMetalState::pso_moe_gu_gemv},
 	{"moe_gate_up_swiglu_fitq",       false, METAL_MATMUL_THREADS, &FitqMetalState::pso_moe_gu},
-	{"moe_down_weighted_reduce_fitq", false, METAL_MATMUL_THREADS, &FitqMetalState::pso_moe_down},
+	{"moe_down_gemv_fitq",                        false, 32u,                  &FitqMetalState::pso_moe_down_gemv},
+	{"moe_down_weighted_reduce_fitq",             false, METAL_MATMUL_THREADS, &FitqMetalState::pso_moe_down},
+	{"fitq_rotate_in_grouped",                    false, 256u,                 &FitqMetalState::pso_rotate_in_grouped},
+	{"moe_grouped_gate_up_fitq_mma",              false, METAL_MATMUL_THREADS, &FitqMetalState::pso_moe_grouped_gu_mma},
+	{"moe_grouped_gate_up_fitq_mpp",              true,  METAL_MATMUL_THREADS, &FitqMetalState::pso_moe_grouped_gu_mpp},
+	{"moe_grouped_gate_up_swiglu_epilogue_fitq",  false, METAL_MATMUL_THREADS, &FitqMetalState::pso_moe_grouped_gu_epilogue},
+	{"moe_grouped_down_fitq_mma",                 false, METAL_MATMUL_THREADS, &FitqMetalState::pso_moe_grouped_down_mma},
+	{"moe_grouped_down_fitq_mpp",                 true,  METAL_MATMUL_THREADS, &FitqMetalState::pso_moe_grouped_down_mpp},
+	{"fitq_rotate_out_grouped",                   false, METAL_MATMUL_THREADS, &FitqMetalState::pso_rotate_out_grouped},
 };
 
 /* Returns a +1 retained MTLBuffer; caller MUST [buf release] after encoding. */
@@ -481,7 +499,8 @@ bool fitq_mtl_expert_span_ok(uint32_t n_experts, uint64_t stride, uint64_t per, 
 bool fitq_mtl_supports_expert_weight(const void *raw, const MetalExpertWeight &w)
 {
 	const auto *st = static_cast<const FitqMetalState *>(raw);
-	if (!st || st->pso_rotate_in_moe == nil || st->pso_moe_gu == nil ||
+	if (!st || st->pso_rotate_in_moe == nil || st->pso_moe_gu_gemv == nil ||
+	    st->pso_moe_gu == nil || st->pso_moe_down_gemv == nil ||
 	    st->pso_moe_down == nil || st->dummy_u32_buf == nil || st->device == nil)
 		return false;
 	FitqGeom g;
@@ -692,7 +711,9 @@ int fitq_mtl_encode_matmul(const void *raw,
 		mp.out_signs_phase = g.so_phase;
 
 		if (cls == KernelClass::Scalar) {
-			const uint32_t blk = (g.rot_out > 1u) ? g.rot_out : 4u;
+			const bool is_packed = (g.kind == FitqKind::Packed);
+			const uint32_t tgs_x   = is_packed ? (g.R / 8u) : ((g.R + 3u) / 4u);
+			const uint32_t threads = is_packed ? 32u : METAL_MATMUL_THREADS;
 			[enc setComputePipelineState:st->pso_gemv];
 			[enc setBuffer:x_mm_buf offset:static_cast<NSUInteger>(x_mm_off) atIndex:0];
 			[enc setBuffer:w.bufs[0] offset:0 atIndex:1];
@@ -701,8 +722,8 @@ int fitq_mtl_encode_matmul(const void *raw,
 			[enc setBuffer:bias_buf offset:0 atIndex:4];
 			[enc setBuffer:y offset:static_cast<NSUInteger>(y_off) atIndex:5];
 			[enc setBytes:&mp length:sizeof(mp) atIndex:6];
-			[enc dispatchThreadgroups:MTLSizeMake((g.R + blk - 1u) / blk, chunk, 1u)
-			    threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
+			[enc dispatchThreadgroups:MTLSizeMake(tgs_x, chunk, 1u)
+			    threadsPerThreadgroup:MTLSizeMake(threads, 1u, 1u)];
 		} else {
 			id<MTLComputePipelineState> pso = (cls == KernelClass::Mpp) ? st->pso_mpp : st->pso_mma;
 			[enc setComputePipelineState:pso];
@@ -715,23 +736,22 @@ int fitq_mtl_encode_matmul(const void *raw,
 			[enc dispatchThreadgroups:MTLSizeMake((g.R + METAL_MATMUL_BN - 1u) / METAL_MATMUL_BN,
 							      (chunk + bm - 1u) / bm, 1u)
 			    threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
+		}
+		if (g.rot_out > 1u) {
+			MetalFitqRotateOutParams rop{};
+			rop.n_tokens        = chunk;
+			rop.R               = g.R;
+			rop.rot_out         = g.rot_out;
+			rop.has_bias        = (bias != nil) ? 1u : 0u;
+			rop.out_signs_phase = g.so_phase;
 
-			if (g.rot_out > 1u) {
-				MetalFitqRotateOutParams rop{};
-				rop.n_tokens        = chunk;
-				rop.R               = g.R;
-				rop.rot_out         = g.rot_out;
-				rop.has_bias        = (bias != nil) ? 1u : 0u;
-				rop.out_signs_phase = g.so_phase;
-
-				[enc setComputePipelineState:st->pso_rotate_out];
-				[enc setBuffer:y offset:static_cast<NSUInteger>(y_off) atIndex:0];
-				[enc setBuffer:so_buf offset:0 atIndex:1];
-				[enc setBuffer:bias_buf offset:0 atIndex:2];
-				[enc setBytes:&rop length:sizeof(rop) atIndex:3];
-				[enc dispatchThreadgroups:MTLSizeMake(g.R / g.rot_out, chunk, 1u)
-				    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-			}
+			[enc setComputePipelineState:st->pso_rotate_out];
+			[enc setBuffer:y offset:static_cast<NSUInteger>(y_off) atIndex:0];
+			[enc setBuffer:so_buf offset:0 atIndex:1];
+			[enc setBuffer:bias_buf offset:0 atIndex:2];
+			[enc setBytes:&rop length:sizeof(rop) atIndex:3];
+			[enc dispatchThreadgroups:MTLSizeMake(g.R / g.rot_out, chunk, 1u)
+			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 		}
 	}
 	if (scratch != nil)
@@ -741,9 +761,7 @@ int fitq_mtl_encode_matmul(const void *raw,
 
 uint32_t fitq_moe_rotate_grid_x(const FitqGeom &g, uint32_t K)
 {
-	if (g.is_mixed)
-		return std::max<uint32_t>(1u, K / kFitqTileDim);
-	if (g.rot_in <= 1u)
+	if (g.is_mixed || g.rot_in <= 1u)
 		return 1u;
 	return K / g.rot_in;
 }
@@ -813,17 +831,23 @@ int fitq_mtl_encode_moe_gate_up(const void *raw,
 	}
 
 	const uint64_t halves = share_rot ? 1u : 2u;
-	uint64_t per_tok_bytes = 0u;
+	uint64_t per_tok_rot = 0u, per_tok_raw = 0u, per_tok_bytes = 0u;
 	if (__builtin_mul_overflow(halves * static_cast<uint64_t>(top_k),
 				   static_cast<uint64_t>(d_model) * sizeof(float),
-				   &per_tok_bytes) ||
-	    per_tok_bytes == 0u || per_tok_bytes > kFitqMaxScratch)
+				   &per_tok_rot) ||
+	    __builtin_mul_overflow(2ULL * static_cast<uint64_t>(top_k),
+				   static_cast<uint64_t>(d_ff_exp) * sizeof(float),
+				   &per_tok_raw) ||
+	    __builtin_add_overflow(per_tok_rot, per_tok_raw, &per_tok_bytes) ||
+	    per_tok_bytes == 0u || per_tok_bytes + 256u > kFitqMaxScratch)
 		return -ENOMEM;
 
 	const uint32_t chunk_cap = static_cast<uint32_t>(
-		std::min<uint64_t>(n_tokens, kFitqMaxScratch / per_tok_bytes));
-	id<MTLBuffer> scratch = fitq_ensure_scratch(
-		st, static_cast<size_t>(chunk_cap) * static_cast<size_t>(per_tok_bytes));
+		std::min<uint64_t>(n_tokens, (kFitqMaxScratch - 256u) / per_tok_bytes));
+	const size_t max_rot_bytes = static_cast<size_t>(chunk_cap) * static_cast<size_t>(per_tok_rot);
+	const size_t raw_off       = (max_rot_bytes + 255u) & ~size_t(255u);
+	const size_t max_raw_bytes = static_cast<size_t>(chunk_cap) * static_cast<size_t>(per_tok_raw);
+	id<MTLBuffer> scratch = fitq_ensure_scratch(st, raw_off + max_raw_bytes);
 	if (scratch == nil)
 		return -ENOMEM;
 
@@ -919,8 +943,20 @@ int fitq_mtl_encode_moe_gate_up(const void *raw,
 		mp.u_unit_f32       = ug.unit_f32;
 		mp.up_x_elem_offset = up_off;
 
-		[enc setComputePipelineState:st->pso_moe_gu];
+		[enc setComputePipelineState:st->pso_moe_gu_gemv];
 		[enc setBuffer:scratch offset:0 atIndex:0];
+		[enc setBuffer:gate_w.bufs[0] offset:0 atIndex:1];
+		[enc setBuffer:gate_w.bufs[1] offset:0 atIndex:2];
+		[enc setBuffer:u_ref.bufs[0] offset:0 atIndex:3];
+		[enc setBuffer:u_ref.bufs[1] offset:0 atIndex:4];
+		[enc setBuffer:expert_ids offset:0 atIndex:5];
+		[enc setBuffer:scratch offset:static_cast<NSUInteger>(raw_off) atIndex:6];
+		[enc setBytes:&mp length:sizeof(mp) atIndex:7];
+		[enc dispatchThreadgroups:MTLSizeMake((2u * d_ff_exp) / 8u, chunk_tk, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+
+		[enc setComputePipelineState:st->pso_moe_gu];
+		[enc setBuffer:scratch offset:static_cast<NSUInteger>(raw_off) atIndex:0];
 		[enc setBuffer:gate_w.bufs[0] offset:0 atIndex:1];
 		[enc setBuffer:gate_w.bufs[1] offset:0 atIndex:2];
 		[enc setBuffer:g_so_buf offset:0 atIndex:3];
@@ -981,17 +1017,23 @@ int fitq_mtl_encode_moe_down(const void *raw,
 	    out_need > static_cast<uint64_t>([out_buf length]))
 		return -EINVAL;
 
-	uint64_t per_tok_bytes = 0u;
+	uint64_t per_tok_rot = 0u, per_tok_raw = 0u, per_tok_bytes = 0u;
 	if (__builtin_mul_overflow(static_cast<uint64_t>(top_k),
 				   static_cast<uint64_t>(d_ff_exp) * sizeof(float),
-				   &per_tok_bytes) ||
-	    per_tok_bytes == 0u || per_tok_bytes > kFitqMaxScratch)
+				   &per_tok_rot) ||
+	    __builtin_mul_overflow(static_cast<uint64_t>(top_k),
+				   static_cast<uint64_t>(d_model) * sizeof(float),
+				   &per_tok_raw) ||
+	    __builtin_add_overflow(per_tok_rot, per_tok_raw, &per_tok_bytes) ||
+	    per_tok_bytes == 0u || per_tok_bytes + 256u > kFitqMaxScratch)
 		return -ENOMEM;
 
 	const uint32_t chunk_cap = static_cast<uint32_t>(
-		std::min<uint64_t>(n_tokens, kFitqMaxScratch / per_tok_bytes));
-	id<MTLBuffer> scratch = fitq_ensure_scratch(
-		st, static_cast<size_t>(chunk_cap) * static_cast<size_t>(per_tok_bytes));
+		std::min<uint64_t>(n_tokens, (kFitqMaxScratch - 256u) / per_tok_bytes));
+	const size_t max_rot_bytes = static_cast<size_t>(chunk_cap) * static_cast<size_t>(per_tok_rot);
+	const size_t raw_off       = (max_rot_bytes + 255u) & ~size_t(255u);
+	const size_t max_raw_bytes = static_cast<size_t>(chunk_cap) * static_cast<size_t>(per_tok_raw);
+	id<MTLBuffer> scratch = fitq_ensure_scratch(st, raw_off + max_raw_bytes);
 	if (scratch == nil)
 		return -ENOMEM;
 
@@ -1046,8 +1088,18 @@ int fitq_mtl_encode_moe_down(const void *raw,
 		mp.g_w_words     = dg.w_words;
 		mp.g_unit_f32    = dg.unit_f32;
 
-		[enc setComputePipelineState:st->pso_moe_down];
+		[enc setComputePipelineState:st->pso_moe_down_gemv];
 		[enc setBuffer:scratch offset:0 atIndex:0];
+		[enc setBuffer:down_w.bufs[0] offset:0 atIndex:1];
+		[enc setBuffer:down_w.bufs[1] offset:0 atIndex:2];
+		[enc setBuffer:expert_ids offset:0 atIndex:3];
+		[enc setBuffer:scratch offset:static_cast<NSUInteger>(raw_off) atIndex:4];
+		[enc setBytes:&mp length:sizeof(mp) atIndex:5];
+		[enc dispatchThreadgroups:MTLSizeMake(d_model / 8u, chunk_tk, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+
+		[enc setComputePipelineState:st->pso_moe_down];
+		[enc setBuffer:scratch offset:static_cast<NSUInteger>(raw_off) atIndex:0];
 		[enc setBuffer:down_w.bufs[0] offset:0 atIndex:1];
 		[enc setBuffer:down_w.bufs[1] offset:0 atIndex:2];
 		[enc setBuffer:d_so_buf offset:0 atIndex:3];
@@ -1059,6 +1111,315 @@ int fitq_mtl_encode_moe_down(const void *raw,
 		    threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
 	}
 	[scratch release];
+	return 0;
+}
+
+int fitq_mtl_encode_moe_grouped_gate_up(const void *raw,
+					id<MTLComputeCommandEncoder> enc,
+					id<MTLBuffer> sorted_x,
+					const MetalExpertWeight &gate_w,
+					const MetalExpertWeight &up_w,
+					bool fused_gate_up,
+					id<MTLBuffer> tile_map,
+					id<MTLBuffer> indirect_args,
+					id<MTLBuffer> sorted_act,
+					uint32_t d_model,
+					uint32_t d_ff_exp,
+					MatmulPath path)
+{
+	const auto *st = static_cast<const FitqMetalState *>(raw);
+	if (!st || enc == nil || sorted_x == nil || tile_map == nil || indirect_args == nil ||
+	    sorted_act == nil || d_model == 0u || d_ff_exp == 0u)
+		return -EINVAL;
+	if (st->pso_rotate_in_grouped == nil || st->pso_moe_grouped_gu_mma == nil ||
+	    st->pso_moe_grouped_gu_epilogue == nil)
+		return -EINVAL;
+	if (path == MatmulPath::Scalar)
+		return -ENOTSUP;
+	const bool use_mpp = (path == MatmulPath::Mpp);
+	if (use_mpp && (!st->have_mpp || st->pso_moe_grouped_gu_mpp == nil))
+		return -ENOTSUP;
+	/* Fused gate_up where R is not a multiple of 128 can have rot_out crossing the gate/up seam;
+	 * fall back cleanly to the seam-aware per-token path. */
+	if (fused_gate_up && (d_ff_exp % 128u != 0u))
+		return -ENOTSUP;
+
+	const MetalExpertWeight &u_ref = fused_gate_up ? gate_w : up_w;
+	if (gate_w.format != WeightFormat::Fitq || u_ref.format != WeightFormat::Fitq)
+		return -EINVAL;
+
+	const uint64_t expected_gate_r = fused_gate_up ? static_cast<uint64_t>(d_ff_exp) * 2u
+						       : static_cast<uint64_t>(d_ff_exp);
+	if (gate_w.K != d_model || static_cast<uint64_t>(gate_w.R) != expected_gate_r ||
+	    gate_w.n_experts == 0u)
+		return -EINVAL;
+	if (!fused_gate_up && (u_ref.K != d_model || u_ref.R != d_ff_exp || u_ref.n_experts == 0u))
+		return -EINVAL;
+
+	FitqGeom gg, ug;
+	if (!fitq_mtl_geom(gate_w, gg) || !fitq_mtl_geom(u_ref, ug))
+		return -EINVAL;
+
+	const uint64_t x_row_bytes   = static_cast<uint64_t>(d_model) * sizeof(float);
+	const uint64_t act_row_bytes = static_cast<uint64_t>(d_ff_exp) * sizeof(float);
+	const uint64_t max_rows_x    = static_cast<uint64_t>([sorted_x length]) / x_row_bytes;
+	const uint64_t max_rows_act  = static_cast<uint64_t>([sorted_act length]) / act_row_bytes;
+	const uint64_t max_rows      = std::min(max_rows_x, max_rows_act);
+	if (max_rows == 0u ||
+	    static_cast<uint64_t>([indirect_args length]) < sizeof(MetalMoeIndirectArgs))
+		return -EINVAL;
+
+	const bool need_rot_in = (gg.is_mixed && gg.si_plane < kMaxWeightPlanes) ||
+				 (ug.is_mixed && ug.si_plane < kMaxWeightPlanes) ||
+				 gg.rot_in > 1u || ug.rot_in > 1u;
+	bool share_rot = fused_gate_up || !need_rot_in;
+	if (!share_rot && !gg.is_mixed && !ug.is_mixed && gg.rot_in == ug.rot_in) {
+		if (gg.rot_in == 1u) {
+			share_rot = true;
+		} else if (gg.si_plane < kMaxWeightPlanes && ug.si_plane < kMaxWeightPlanes &&
+			   gate_w.bufs[gg.si_plane] == u_ref.bufs[ug.si_plane] &&
+			   gate_w.expert_stride[gg.si_plane] == u_ref.expert_stride[ug.si_plane]) {
+			share_rot = true;
+		}
+	}
+
+	const uint64_t rot_halves = need_rot_in ? (share_rot ? 1u : 2u) : 0u;
+	uint64_t rot_bytes = 0u, raw_up_bytes = 0u, total_scratch = 0u;
+	if (__builtin_mul_overflow(rot_halves * max_rows, x_row_bytes, &rot_bytes) ||
+	    __builtin_mul_overflow(max_rows, act_row_bytes, &raw_up_bytes) ||
+	    rot_bytes > std::numeric_limits<uint64_t>::max() - 255u)
+		return -ENOTSUP;
+	const uint64_t raw_up_off = (rot_bytes + 255u) & ~uint64_t(255u);
+	if (__builtin_add_overflow(raw_up_off, raw_up_bytes, &total_scratch) ||
+	    total_scratch > kFitqMaxScratch)
+		return -ENOTSUP;
+
+	const uint64_t up_elem_off_u64 = (need_rot_in && !share_rot) ? (max_rows * static_cast<uint64_t>(d_model)) : 0u;
+	if (up_elem_off_u64 > std::numeric_limits<uint32_t>::max())
+		return -ENOTSUP;
+
+	id<MTLBuffer> scratch = fitq_ensure_scratch(st, static_cast<size_t>(total_scratch));
+	if (scratch == nil)
+		return -ENOTSUP;
+
+	id<MTLBuffer> g_si_buf = (gg.si_plane < kMaxWeightPlanes) ? gate_w.bufs[gg.si_plane] : st->dummy_u32_buf;
+	id<MTLBuffer> g_so_buf = (gg.so_plane < kMaxWeightPlanes) ? gate_w.bufs[gg.so_plane] : st->dummy_u32_buf;
+	id<MTLBuffer> u_si_buf = (ug.si_plane < kMaxWeightPlanes) ? u_ref.bufs[ug.si_plane] : st->dummy_u32_buf;
+	id<MTLBuffer> u_so_buf = (ug.so_plane < kMaxWeightPlanes) ? u_ref.bufs[ug.so_plane] : st->dummy_u32_buf;
+	const uint64_t g_si_stride = (gg.si_plane < kMaxWeightPlanes) ? gate_w.expert_stride[gg.si_plane] : 0u;
+	const uint64_t g_so_stride = (gg.so_plane < kMaxWeightPlanes) ? gate_w.expert_stride[gg.so_plane] : 0u;
+	const uint64_t u_si_stride = (ug.si_plane < kMaxWeightPlanes) ? u_ref.expert_stride[ug.si_plane] : 0u;
+	const uint64_t u_so_stride = (ug.so_plane < kMaxWeightPlanes) ? u_ref.expert_stride[ug.so_plane] : 0u;
+	const NSUInteger gu_ind_off = static_cast<NSUInteger>(offsetof(MetalMoeIndirectArgs, gate_up));
+
+	if (need_rot_in) {
+		MetalFitqMoeRotateParams grp{};
+		grp.w_exp_stride    = gate_w.expert_stride[0];
+		grp.si_exp_stride   = g_si_stride;
+		grp.K               = d_model;
+		grp.base_flags      = gate_w.format_flags;
+		grp.is_mixed        = gg.is_mixed ? 1u : 0u;
+		grp.out_elem_offset = 0u;
+
+		[enc setComputePipelineState:st->pso_rotate_in_grouped];
+		[enc setBuffer:sorted_x offset:0 atIndex:0];
+		[enc setBuffer:gate_w.bufs[0] offset:0 atIndex:1];
+		[enc setBuffer:g_si_buf offset:0 atIndex:2];
+		[enc setBuffer:tile_map offset:0 atIndex:3];
+		[enc setBuffer:scratch offset:0 atIndex:4];
+		[enc setBytes:&grp length:sizeof(grp) atIndex:5];
+		[enc dispatchThreadgroupsWithIndirectBuffer:indirect_args
+				       indirectBufferOffset:gu_ind_off
+				      threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+		if (!share_rot) {
+			MetalFitqMoeRotateParams urp{};
+			urp.w_exp_stride    = u_ref.expert_stride[0];
+			urp.si_exp_stride   = u_si_stride;
+			urp.K               = d_model;
+			urp.base_flags      = u_ref.format_flags;
+			urp.is_mixed        = ug.is_mixed ? 1u : 0u;
+			urp.out_elem_offset = static_cast<uint32_t>(up_elem_off_u64);
+
+			[enc setComputePipelineState:st->pso_rotate_in_grouped];
+			[enc setBuffer:sorted_x offset:0 atIndex:0];
+			[enc setBuffer:u_ref.bufs[0] offset:0 atIndex:1];
+			[enc setBuffer:u_si_buf offset:0 atIndex:2];
+			[enc setBuffer:tile_map offset:0 atIndex:3];
+			[enc setBuffer:scratch offset:0 atIndex:4];
+			[enc setBytes:&urp length:sizeof(urp) atIndex:5];
+			[enc dispatchThreadgroupsWithIndirectBuffer:indirect_args
+					       indirectBufferOffset:gu_ind_off
+					      threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+		}
+	}
+
+	MetalFitqMoeParams mp{};
+	mp.g_w_stride       = gate_w.expert_stride[0];
+	mp.g_s_stride       = gate_w.expert_stride[1];
+	mp.g_so_stride      = g_so_stride;
+	mp.u_w_stride       = u_ref.expert_stride[0];
+	mp.u_s_stride       = u_ref.expert_stride[1];
+	mp.u_so_stride      = u_so_stride;
+	mp.K                = d_model;
+	mp.R                = d_ff_exp;
+	mp.fused_gate_up    = fused_gate_up ? 1u : 0u;
+	mp.g_flags          = gate_w.format_flags;
+	mp.g_w_row_bytes    = gate_w.row_bytes[0];
+	mp.g_w_words        = gg.w_words;
+	mp.g_unit_f32       = gg.unit_f32;
+	mp.u_flags          = u_ref.format_flags;
+	mp.u_w_row_bytes    = u_ref.row_bytes[0];
+	mp.u_w_words        = ug.w_words;
+	mp.u_unit_f32       = ug.unit_f32;
+	mp.up_x_elem_offset = static_cast<uint32_t>(up_elem_off_u64);
+
+	id<MTLComputePipelineState> pso_mm = use_mpp ? st->pso_moe_grouped_gu_mpp
+						     : st->pso_moe_grouped_gu_mma;
+	[enc setComputePipelineState:pso_mm];
+	[enc setBuffer:(need_rot_in ? scratch : sorted_x) offset:0 atIndex:0];
+	[enc setBuffer:gate_w.bufs[0] offset:0 atIndex:1];
+	[enc setBuffer:gate_w.bufs[1] offset:0 atIndex:2];
+	[enc setBuffer:u_ref.bufs[0] offset:0 atIndex:3];
+	[enc setBuffer:u_ref.bufs[1] offset:0 atIndex:4];
+	[enc setBuffer:tile_map offset:0 atIndex:5];
+	[enc setBuffer:sorted_act offset:0 atIndex:6];
+	[enc setBuffer:scratch offset:static_cast<NSUInteger>(raw_up_off) atIndex:7];
+	[enc setBytes:&mp length:sizeof(mp) atIndex:8];
+	[enc dispatchThreadgroupsWithIndirectBuffer:indirect_args
+			       indirectBufferOffset:gu_ind_off
+			      threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
+
+	[enc setComputePipelineState:st->pso_moe_grouped_gu_epilogue];
+	[enc setBuffer:sorted_act offset:0 atIndex:0];
+	[enc setBuffer:scratch offset:static_cast<NSUInteger>(raw_up_off) atIndex:1];
+	[enc setBuffer:gate_w.bufs[0] offset:0 atIndex:2];
+	[enc setBuffer:g_so_buf offset:0 atIndex:3];
+	[enc setBuffer:u_ref.bufs[0] offset:0 atIndex:4];
+	[enc setBuffer:u_so_buf offset:0 atIndex:5];
+	[enc setBuffer:tile_map offset:0 atIndex:6];
+	[enc setBytes:&mp length:sizeof(mp) atIndex:7];
+	[enc dispatchThreadgroupsWithIndirectBuffer:indirect_args
+			       indirectBufferOffset:gu_ind_off
+			      threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
+
+	[scratch release];
+	return 0;
+}
+
+int fitq_mtl_encode_moe_grouped_down(const void *raw,
+				     id<MTLComputeCommandEncoder> enc,
+				     id<MTLBuffer> sorted_act,
+				     const MetalExpertWeight &down_w,
+				     id<MTLBuffer> tile_map,
+				     id<MTLBuffer> indirect_args,
+				     id<MTLBuffer> sorted_out,
+				     uint32_t d_ff_exp,
+				     uint32_t d_model,
+				     MatmulPath path)
+{
+	const auto *st = static_cast<const FitqMetalState *>(raw);
+	if (!st || enc == nil || sorted_act == nil || tile_map == nil || indirect_args == nil ||
+	    sorted_out == nil || d_ff_exp == 0u || d_model == 0u)
+		return -EINVAL;
+	if (st->pso_rotate_in_grouped == nil || st->pso_moe_grouped_down_mma == nil ||
+	    st->pso_rotate_out_grouped == nil)
+		return -EINVAL;
+	if (path == MatmulPath::Scalar)
+		return -ENOTSUP;
+	const bool use_mpp = (path == MatmulPath::Mpp);
+	if (use_mpp && (!st->have_mpp || st->pso_moe_grouped_down_mpp == nil))
+		return -ENOTSUP;
+	if (down_w.format != WeightFormat::Fitq || down_w.K != d_ff_exp || down_w.R != d_model ||
+	    down_w.n_experts == 0u)
+		return -EINVAL;
+
+	FitqGeom dg;
+	if (!fitq_mtl_geom(down_w, dg))
+		return -EINVAL;
+
+	const uint64_t act_row_bytes = static_cast<uint64_t>(d_ff_exp) * sizeof(float);
+	const uint64_t out_row_bytes = static_cast<uint64_t>(d_model) * sizeof(float);
+	const uint64_t max_rows      = std::min(static_cast<uint64_t>([sorted_act length]) / act_row_bytes,
+						static_cast<uint64_t>([sorted_out length]) / out_row_bytes);
+	if (max_rows == 0u ||
+	    static_cast<uint64_t>([indirect_args length]) < sizeof(MetalMoeIndirectArgs))
+		return -EINVAL;
+
+	const bool need_rot_in  = (dg.is_mixed && dg.si_plane < kMaxWeightPlanes) || dg.rot_in > 1u;
+	const bool need_rot_out = dg.is_mixed || dg.rot_out > 1u;
+	const NSUInteger dn_ind_off = static_cast<NSUInteger>(offsetof(MetalMoeIndirectArgs, down));
+
+	id<MTLBuffer> scratch = nil;
+	if (need_rot_in) {
+		uint64_t rot_bytes = 0u;
+		if (__builtin_mul_overflow(max_rows, act_row_bytes, &rot_bytes) ||
+		    rot_bytes > kFitqMaxScratch)
+			return -ENOTSUP;
+		scratch = fitq_ensure_scratch(st, static_cast<size_t>(rot_bytes));
+		if (scratch == nil)
+			return -ENOTSUP;
+
+		id<MTLBuffer> d_si_buf = (dg.si_plane < kMaxWeightPlanes) ? down_w.bufs[dg.si_plane] : st->dummy_u32_buf;
+		MetalFitqMoeRotateParams rp{};
+		rp.w_exp_stride    = down_w.expert_stride[0];
+		rp.si_exp_stride   = (dg.si_plane < kMaxWeightPlanes) ? down_w.expert_stride[dg.si_plane] : 0u;
+		rp.K               = d_ff_exp;
+		rp.base_flags      = down_w.format_flags;
+		rp.is_mixed        = dg.is_mixed ? 1u : 0u;
+		rp.out_elem_offset = 0u;
+
+		[enc setComputePipelineState:st->pso_rotate_in_grouped];
+		[enc setBuffer:sorted_act offset:0 atIndex:0];
+		[enc setBuffer:down_w.bufs[0] offset:0 atIndex:1];
+		[enc setBuffer:d_si_buf offset:0 atIndex:2];
+		[enc setBuffer:tile_map offset:0 atIndex:3];
+		[enc setBuffer:scratch offset:0 atIndex:4];
+		[enc setBytes:&rp length:sizeof(rp) atIndex:5];
+		[enc dispatchThreadgroupsWithIndirectBuffer:indirect_args
+				       indirectBufferOffset:dn_ind_off
+				      threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+	}
+
+	MetalFitqMoeParams mp{};
+	mp.g_w_stride    = down_w.expert_stride[0];
+	mp.g_s_stride    = down_w.expert_stride[1];
+	mp.g_so_stride   = (dg.so_plane < kMaxWeightPlanes) ? down_w.expert_stride[dg.so_plane] : 0u;
+	mp.K             = d_ff_exp;
+	mp.R             = d_model;
+	mp.g_flags       = down_w.format_flags;
+	mp.g_w_row_bytes = down_w.row_bytes[0];
+	mp.g_w_words     = dg.w_words;
+	mp.g_unit_f32    = dg.unit_f32;
+
+	id<MTLComputePipelineState> pso_mm = use_mpp ? st->pso_moe_grouped_down_mpp
+						     : st->pso_moe_grouped_down_mma;
+	[enc setComputePipelineState:pso_mm];
+	[enc setBuffer:(need_rot_in ? scratch : sorted_act) offset:0 atIndex:0];
+	[enc setBuffer:down_w.bufs[0] offset:0 atIndex:1];
+	[enc setBuffer:down_w.bufs[1] offset:0 atIndex:2];
+	[enc setBuffer:tile_map offset:0 atIndex:3];
+	[enc setBuffer:sorted_out offset:0 atIndex:4];
+	[enc setBytes:&mp length:sizeof(mp) atIndex:5];
+	[enc dispatchThreadgroupsWithIndirectBuffer:indirect_args
+			       indirectBufferOffset:dn_ind_off
+			      threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
+
+	if (need_rot_out) {
+		id<MTLBuffer> d_so_buf = (dg.so_plane < kMaxWeightPlanes) ? down_w.bufs[dg.so_plane] : st->dummy_u32_buf;
+		[enc setComputePipelineState:st->pso_rotate_out_grouped];
+		[enc setBuffer:sorted_out offset:0 atIndex:0];
+		[enc setBuffer:down_w.bufs[0] offset:0 atIndex:1];
+		[enc setBuffer:d_so_buf offset:0 atIndex:2];
+		[enc setBuffer:tile_map offset:0 atIndex:3];
+		[enc setBytes:&mp length:sizeof(mp) atIndex:4];
+		[enc dispatchThreadgroupsWithIndirectBuffer:indirect_args
+				       indirectBufferOffset:dn_ind_off
+				      threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
+	}
+
+	if (scratch != nil)
+		[scratch release];
 	return 0;
 }
 
@@ -1074,8 +1435,8 @@ const MetalQuantOps kFitqMetalOps = {
 	&fitq_mtl_encode_matmul,
 	&fitq_mtl_encode_moe_gate_up,
 	&fitq_mtl_encode_moe_down,
-	nullptr, /* encode_moe_grouped_gate_up: per-token MoE supports arbitrary rot_in/rot_out & mixed experts */
-	nullptr, /* encode_moe_grouped_down */
+	&fitq_mtl_encode_moe_grouped_gate_up,
+	&fitq_mtl_encode_moe_grouped_down,
 };
 
 } /* namespace */
