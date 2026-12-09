@@ -104,8 +104,17 @@ kernel void moe_grouped_gate_up_fitq_mpp(device const float            *X_rot   
 
 	device const float *Xg    = X_rot + ulong(td.m_start) * ulong(p.K);
 	device float       *dst_g = raw_gate + ulong(td.m_start) * ulong(p.R);
-	device float       *dst_u = raw_up + ulong(td.m_start) * ulong(p.R);
+	const bool fuse_swiglu    = (p.up_x_elem_offset == 0u) &&
+				    ((p.g_flags & FITQ_FLAG_MIXED_EXP) == 0u) &&
+				    ((p.u_flags & FITQ_FLAG_MIXED_EXP) == 0u) &&
+				    (gro <= 1u) && (uro <= 1u);
+	if (fuse_swiglu) {
+		metal_mpp_gemm_swiglu_store<half>(sh_A, sh_Bg, sh_Bu, Xg, 0u, td.m_len, p.K,
+						  gate_bl, up_bl, dst_g, n0, p.R, tid);
+		return;
+	}
 
+	device float *dst_u = raw_up + ulong(td.m_start) * ulong(p.R);
 	if (p.up_x_elem_offset != 0u) {
 		device const float *Xu = X_rot + ulong(p.up_x_elem_offset) + ulong(td.m_start) * ulong(p.K);
 		metal_mpp_gemm_store<half>(sh_A, sh_Bg, Xg, 0u, td.m_len, p.K,
@@ -115,7 +124,6 @@ kernel void moe_grouped_gate_up_fitq_mpp(device const float            *X_rot   
 					   up_bl, dst_u, dst_u, 0u, n0, p.R, tid);
 		return;
 	}
-
 	using tile_t = tensor<threadgroup half, extents<int32_t, 32, 64>, tensor_inline>;
 	constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
 		64, 64, 32, false, true, false,

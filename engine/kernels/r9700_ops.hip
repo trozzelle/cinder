@@ -2077,11 +2077,11 @@ extern "C" __global__ __launch_bounds__(256) void mhc_mean_collapse(const float 
 /* 12. Qwen4Exp QSA (Sparse Indexer Attention) Kernels                        */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ __launch_bounds__(256) void qsa_write_raw_k(const float *k_idx,
-					   float       *idx_k_raw,
-					   uint32_t     n_tokens,
-					   uint32_t     idx_dim,
-					   uint32_t     pos)
+static __device__ __forceinline__ void qsa_write_raw_k_impl(const float *k_idx,
+							    float       *idx_k_raw,
+							    uint32_t     n_tokens,
+							    uint32_t     idx_dim,
+							    uint32_t     pos)
 {
 	const uint32_t gid   = blockIdx.x * blockDim.x + threadIdx.x;
 	const uint32_t total = n_tokens * idx_dim;
@@ -2092,22 +2092,40 @@ extern "C" __global__ __launch_bounds__(256) void qsa_write_raw_k(const float *k
 	idx_k_raw[static_cast<uint64_t>(pos + t) * static_cast<uint64_t>(idx_dim) + d] = k_idx[gid];
 }
 
+extern "C" __global__ __launch_bounds__(256) void qsa_write_raw_k(const float *k_idx,
+					   float       *idx_k_raw,
+					   uint32_t     n_tokens,
+					   uint32_t     idx_dim,
+					   uint32_t     pos)
+{
+	qsa_write_raw_k_impl(k_idx, idx_k_raw, n_tokens, idx_dim, pos);
+}
+
+extern "C" __global__ __launch_bounds__(256) void qsa_write_raw_k_ind(const float    *k_idx,
+					       float          *idx_k_raw,
+					       const uint32_t *d_step_args,
+					       uint32_t        n_tokens,
+					       uint32_t        idx_dim)
+{
+	qsa_write_raw_k_impl(k_idx, idx_k_raw, n_tokens, idx_dim, d_step_args[DECODE_STEP_ARG_POS]);
+}
+
 /*
  * qsa_pool_keys:
  *   Grid: (n_blocks, 1, 1), Block: (128, 1, 1)
  *   Dynamic shared memory: idx_dim * sizeof(float)
  */
-extern "C" __global__ __launch_bounds__(256) void qsa_pool_keys(const float *idx_k_raw,
-					 const float *k_norm_w,
-					 float       *idx_k_pool,
-					 uint32_t     b_start,
-					 uint32_t     n_blocks,
-					 uint32_t     kpool,
-					 uint32_t     idx_dim,
-					 uint32_t     idx_rdim,
-					 uint32_t     has_norm,
-					 float        eps,
-					 float        rope_theta)
+static __device__ __forceinline__ void qsa_pool_keys_impl(const float *idx_k_raw,
+							  const float *k_norm_w,
+							  float       *idx_k_pool,
+							  uint32_t     b_start,
+							  uint32_t     n_blocks,
+							  uint32_t     kpool,
+							  uint32_t     idx_dim,
+							  uint32_t     idx_rdim,
+							  uint32_t     has_norm,
+							  float        eps,
+							  float        rope_theta)
 {
 	const uint32_t bi      = blockIdx.x;
 	const uint32_t tid     = threadIdx.x;
@@ -2175,24 +2193,63 @@ extern "C" __global__ __launch_bounds__(256) void qsa_pool_keys(const float *idx
 		dst[d] = k_sh[d];
 }
 
+extern "C" __global__ __launch_bounds__(256) void qsa_pool_keys(const float *idx_k_raw,
+					 const float *k_norm_w,
+					 float       *idx_k_pool,
+					 uint32_t     b_start,
+					 uint32_t     n_blocks,
+					 uint32_t     kpool,
+					 uint32_t     idx_dim,
+					 uint32_t     idx_rdim,
+					 uint32_t     has_norm,
+					 float        eps,
+					 float        rope_theta)
+{
+	qsa_pool_keys_impl(idx_k_raw, k_norm_w, idx_k_pool, b_start, n_blocks, kpool,
+			   idx_dim, idx_rdim, has_norm, eps, rope_theta);
+}
+
+/*
+ * qsa_pool_keys_ind:
+ *   Single-token HIP Graph decode replay wrapper (Grid: (1, 1, 1)). Pools the newly completed
+ *   block pos / kpool on the 1-in-kpool step where (pos + 1) % kpool == 0; no-op otherwise.
+ */
+extern "C" __global__ __launch_bounds__(256) void qsa_pool_keys_ind(const float    *idx_k_raw,
+					     const float    *k_norm_w,
+					     float          *idx_k_pool,
+					     const uint32_t *d_step_args,
+					     uint32_t        kpool,
+					     uint32_t        idx_dim,
+					     uint32_t        idx_rdim,
+					     uint32_t        has_norm,
+					     float           eps,
+					     float           rope_theta)
+{
+	const uint32_t pos = d_step_args[DECODE_STEP_ARG_POS];
+	if (kpool == 0u || ((pos + 1u) % kpool) != 0u)
+		return;
+	qsa_pool_keys_impl(idx_k_raw, k_norm_w, idx_k_pool, pos / kpool, 1u, kpool,
+			   idx_dim, idx_rdim, has_norm, eps, rope_theta);
+}
+
 /*
  * qsa_select_blocks:
  *   Grid: (n_tokens, 1, 1), Block: (256, 1, 1)
  */
-extern "C" __global__ __launch_bounds__(256) void qsa_select_blocks(const float *q_idx,
-					     const float *idx_k_pool,
-					     float       *scores_buf,
-					     uint32_t    *sel_blocks,
-					     uint32_t    *sel_counts,
-					     uint32_t     n_tokens,
-					     uint32_t     pos,
-					     uint32_t     idx_n_heads,
-					     uint32_t     idx_dim,
-					     uint32_t     kpool,
-					     uint32_t     top_k_tok,
-					     uint32_t     n_select_blocks,
-					     uint32_t     max_blocks,
-					     float        scale)
+static __device__ __forceinline__ void qsa_select_blocks_impl(const float *q_idx,
+							      const float *idx_k_pool,
+							      float       *scores_buf,
+							      uint32_t    *sel_blocks,
+							      uint32_t    *sel_counts,
+							      uint32_t     n_tokens,
+							      uint32_t     pos,
+							      uint32_t     idx_n_heads,
+							      uint32_t     idx_dim,
+							      uint32_t     kpool,
+							      uint32_t     top_k_tok,
+							      uint32_t     n_select_blocks,
+							      uint32_t     max_blocks,
+							      float        scale)
 {
 	const uint32_t t       = blockIdx.x;
 	const uint32_t tid     = threadIdx.x;
@@ -2325,6 +2382,46 @@ extern "C" __global__ __launch_bounds__(256) void qsa_select_blocks(const float 
 	}
 	if (tid == 0u)
 		sel_counts[t] = k_sel;
+}
+
+extern "C" __global__ __launch_bounds__(256) void qsa_select_blocks(const float *q_idx,
+					     const float *idx_k_pool,
+					     float       *scores_buf,
+					     uint32_t    *sel_blocks,
+					     uint32_t    *sel_counts,
+					     uint32_t     n_tokens,
+					     uint32_t     pos,
+					     uint32_t     idx_n_heads,
+					     uint32_t     idx_dim,
+					     uint32_t     kpool,
+					     uint32_t     top_k_tok,
+					     uint32_t     n_select_blocks,
+					     uint32_t     max_blocks,
+					     float        scale)
+{
+	qsa_select_blocks_impl(q_idx, idx_k_pool, scores_buf, sel_blocks, sel_counts,
+			       n_tokens, pos, idx_n_heads, idx_dim, kpool,
+			       top_k_tok, n_select_blocks, max_blocks, scale);
+}
+
+extern "C" __global__ __launch_bounds__(256) void qsa_select_blocks_ind(const float    *q_idx,
+						 const float    *idx_k_pool,
+						 float          *scores_buf,
+						 uint32_t       *sel_blocks,
+						 uint32_t       *sel_counts,
+						 const uint32_t *d_step_args,
+						 uint32_t        n_tokens,
+						 uint32_t        idx_n_heads,
+						 uint32_t        idx_dim,
+						 uint32_t        kpool,
+						 uint32_t        top_k_tok,
+						 uint32_t        n_select_blocks,
+						 uint32_t        max_blocks,
+						 float           scale)
+{
+	qsa_select_blocks_impl(q_idx, idx_k_pool, scores_buf, sel_blocks, sel_counts,
+			       n_tokens, d_step_args[DECODE_STEP_ARG_POS], idx_n_heads, idx_dim, kpool,
+			       top_k_tok, n_select_blocks, max_blocks, scale);
 }
 
 /*
@@ -2490,29 +2587,29 @@ static __device__ __forceinline__ void gqa_sparse_range_accum(const float    *qh
  *   Grid: (n_heads, n_tokens, 1), Block: (128, 1, 1) (4 wave32 warps)
  *   Dynamic shared memory: 4 * head_dim * sizeof(float)
  */
-extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse(const float    *q,
-						const uint8_t  *k_pool,
-						const uint8_t  *v_pool,
-						const uint32_t *block_tables,
-						const float    *gate,
-						const uint32_t *sel_blocks,
-						const uint32_t *sel_counts,
-						float          *out,
-						uint32_t        n_tokens,
-						uint32_t        n_heads,
-						uint32_t        n_kv_heads,
-						uint32_t        head_dim,
-						uint32_t        slot_id,
-						uint32_t        pos,
-						uint32_t        max_blocks_per_slot,
-						uint32_t        kv_type_k,
-						uint32_t        kv_type_v,
-						uint32_t        k_row_bytes,
-						uint32_t        v_row_bytes,
-						uint32_t        has_output_gate,
-						uint32_t        kpool,
-						uint32_t        max_select_blocks,
-						float           scale)
+static __device__ __forceinline__ void gqa_attention_sparse_impl(const float    *q,
+								 const uint8_t  *k_pool,
+								 const uint8_t  *v_pool,
+								 const uint32_t *block_tables,
+								 const float    *gate,
+								 const uint32_t *sel_blocks,
+								 const uint32_t *sel_counts,
+								 float          *out,
+								 uint32_t        n_tokens,
+								 uint32_t        n_heads,
+								 uint32_t        n_kv_heads,
+								 uint32_t        head_dim,
+								 uint32_t        slot_id,
+								 uint32_t        pos,
+								 uint32_t        max_blocks_per_slot,
+								 uint32_t        kv_type_k,
+								 uint32_t        kv_type_v,
+								 uint32_t        k_row_bytes,
+								 uint32_t        v_row_bytes,
+								 uint32_t        has_output_gate,
+								 uint32_t        kpool,
+								 uint32_t        max_select_blocks,
+								 float           scale)
 {
 	const uint32_t h       = blockIdx.x;
 	const uint32_t t       = blockIdx.y;
@@ -2587,13 +2684,73 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse(const flo
 	}
 }
 
+extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse(const float    *q,
+						const uint8_t  *k_pool,
+						const uint8_t  *v_pool,
+						const uint32_t *block_tables,
+						const float    *gate,
+						const uint32_t *sel_blocks,
+						const uint32_t *sel_counts,
+						float          *out,
+						uint32_t        n_tokens,
+						uint32_t        n_heads,
+						uint32_t        n_kv_heads,
+						uint32_t        head_dim,
+						uint32_t        slot_id,
+						uint32_t        pos,
+						uint32_t        max_blocks_per_slot,
+						uint32_t        kv_type_k,
+						uint32_t        kv_type_v,
+						uint32_t        k_row_bytes,
+						uint32_t        v_row_bytes,
+						uint32_t        has_output_gate,
+						uint32_t        kpool,
+						uint32_t        max_select_blocks,
+						float           scale)
+{
+	gqa_attention_sparse_impl(q, k_pool, v_pool, block_tables, gate, sel_blocks, sel_counts, out,
+				  n_tokens, n_heads, n_kv_heads, head_dim, slot_id, pos,
+				  max_blocks_per_slot, kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
+				  has_output_gate, kpool, max_select_blocks, scale);
+}
+
+extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse_ind(const float    *q,
+						    const uint8_t  *k_pool,
+						    const uint8_t  *v_pool,
+						    const uint32_t *block_tables,
+						    const float    *gate,
+						    const uint32_t *sel_blocks,
+						    const uint32_t *sel_counts,
+						    float          *out,
+						    const uint32_t *d_step_args,
+						    uint32_t        n_tokens,
+						    uint32_t        n_heads,
+						    uint32_t        n_kv_heads,
+						    uint32_t        head_dim,
+						    uint32_t        max_blocks_per_slot,
+						    uint32_t        kv_type_k,
+						    uint32_t        kv_type_v,
+						    uint32_t        k_row_bytes,
+						    uint32_t        v_row_bytes,
+						    uint32_t        has_output_gate,
+						    uint32_t        kpool,
+						    uint32_t        max_select_blocks,
+						    float           scale)
+{
+	gqa_attention_sparse_impl(q, k_pool, v_pool, block_tables, gate, sel_blocks, sel_counts, out,
+				  n_tokens, n_heads, n_kv_heads, head_dim,
+				  d_step_args[DECODE_STEP_ARG_SLOT], d_step_args[DECODE_STEP_ARG_POS],
+				  max_blocks_per_slot, kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
+				  has_output_gate, kpool, max_select_blocks, scale);
+}
+
 /*
  * gqa_attention_sparse_splitk:
  *   Pass 1 of Split-K sparse GQA decode; pairs with gqa_splitk_reduce.
  *   Grid: (n_heads, n_tokens, n_splits), Block: (128, 1, 1) (4 wave32 warps)
  *   Dynamic shared memory: 4 * head_dim * sizeof(float)
  */
-extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse_splitk(
+static __device__ __forceinline__ void gqa_attention_sparse_splitk_impl(
 						const float    *q,
 						const uint8_t  *k_pool,
 						const uint8_t  *v_pool,
@@ -2707,6 +2864,68 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse_splitk(
 			acc = fmaf(sh_o[k * hd + i], sg_scale[k], acc);
 		o_dst[i] = acc * inv_l;
 	}
+}
+
+extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse_splitk(
+						const float    *q,
+						const uint8_t  *k_pool,
+						const uint8_t  *v_pool,
+						const uint32_t *block_tables,
+						const uint32_t *sel_blocks,
+						const uint32_t *sel_counts,
+						float          *splitk_o,
+						float          *splitk_ml,
+						uint32_t        n_tokens,
+						uint32_t        n_heads,
+						uint32_t        n_kv_heads,
+						uint32_t        head_dim,
+						uint32_t        slot_id,
+						uint32_t        pos,
+						uint32_t        max_blocks_per_slot,
+						uint32_t        kv_type_k,
+						uint32_t        kv_type_v,
+						uint32_t        k_row_bytes,
+						uint32_t        v_row_bytes,
+						uint32_t        kpool,
+						uint32_t        max_select_blocks,
+						uint32_t        n_splits,
+						float           scale)
+{
+	gqa_attention_sparse_splitk_impl(q, k_pool, v_pool, block_tables, sel_blocks, sel_counts,
+					 splitk_o, splitk_ml, n_tokens, n_heads, n_kv_heads, head_dim,
+					 slot_id, pos, max_blocks_per_slot, kv_type_k, kv_type_v,
+					 k_row_bytes, v_row_bytes, kpool, max_select_blocks, n_splits, scale);
+}
+
+extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse_splitk_ind(
+						const float    *q,
+						const uint8_t  *k_pool,
+						const uint8_t  *v_pool,
+						const uint32_t *block_tables,
+						const uint32_t *sel_blocks,
+						const uint32_t *sel_counts,
+						float          *splitk_o,
+						float          *splitk_ml,
+						const uint32_t *d_step_args,
+						uint32_t        n_tokens,
+						uint32_t        n_heads,
+						uint32_t        n_kv_heads,
+						uint32_t        head_dim,
+						uint32_t        max_blocks_per_slot,
+						uint32_t        kv_type_k,
+						uint32_t        kv_type_v,
+						uint32_t        k_row_bytes,
+						uint32_t        v_row_bytes,
+						uint32_t        kpool,
+						uint32_t        max_select_blocks,
+						uint32_t        n_splits,
+						float           scale)
+{
+	gqa_attention_sparse_splitk_impl(q, k_pool, v_pool, block_tables, sel_blocks, sel_counts,
+					 splitk_o, splitk_ml, n_tokens, n_heads, n_kv_heads, head_dim,
+					 d_step_args[DECODE_STEP_ARG_SLOT], d_step_args[DECODE_STEP_ARG_POS],
+					 max_blocks_per_slot, kv_type_k, kv_type_v,
+					 k_row_bytes, v_row_bytes, kpool, max_select_blocks, n_splits, scale);
 }
 
 /* -------------------------------------------------------------------------- */

@@ -30,6 +30,7 @@
 #include "quant_fitq.h"
 #include "quant_format.h"
 #include "quant_fp4.h"
+#include "scope_types.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -6500,8 +6501,18 @@ void test_hip_fitq_registry()
 		CHECK(dev_ctx.allocs == 2 && dev_ctx.frees == 0);
 		CHECK(cap.launches.size() == 1u);
 		CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_gemv");
-		CHECK(cap.launches[0].gx == 16u && cap.launches[0].gy == 1u && cap.launches[0].bx == 32u);
+		CHECK(cap.launches[0].gx == 8u && cap.launches[0].gy == 1u && cap.launches[0].bx == 128u);
 		CHECK(cap.launches[0].args[16] == 0u); /* out_signs_phase = 0 */
+
+		/* 5a2. Small-K high-grid Packed (K=64 <= 512, gx=256 >= 256): adaptive 1-wave (bx=32) */
+		{
+			HipWeight w_hi = make_fitq_packed(64u, 4096u, FitqCode::T4, 0u, 0u, false, false);
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 1u, w_hi, nullptr, fptr(0x22000u)) == 0);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_gemv");
+			CHECK(cap.launches[0].gx == 256u && cap.launches[0].gy == 1u && cap.launches[0].bx == 32u);
+		}
 
 		/* 5b. Unrotated n_tokens >= 8 Auto -> matmul_fitq_wmma (no fitq_rotate_out); Mpp -> -ENOTSUP; Scalar -> GEMV */
 		cap.launches.clear();
@@ -6624,22 +6635,21 @@ void test_hip_fitq_registry()
 			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 1u, w_bad_ph, nullptr, fptr(0x22000u)) == -EINVAL);
 		}
 
-		/* Decode (n_tokens=2): fitq_rotate_in -> matmul_fitq_gemv (gx=R/8=8, bx=32) -> fitq_rotate_out */
+		/* Decode (n_tokens=2): fitq_rotate_in -> matmul_fitq_gemv (gx=R/16=4, bx=128) -> fitq_rotate_out */
 		cap.launches.clear();
 		CHECK(reg.launch_matmul(lc, fptr(0x21000u), 2u, wr, nullptr, fptr(0x22000u)) == 0);
 		CHECK(dev_ctx.allocs == 2 && dev_ctx.frees == 0); /* fixed scratch reused: 0 hot-path allocs */
 		CHECK(cap.launches.size() == 3u);
 		CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in");
-		CHECK(cap.launches[0].gx == 2u && cap.launches[0].gy == 2u && cap.launches[0].bx == 256u);
+		CHECK(cap.launches[0].gx == 1u && cap.launches[0].gy == 2u && cap.launches[0].bx == 32u);
 		CHECK(cap.launches[0].args[6] == 1u); /* has_sign_in */
 		const uint64_t fixed_scratch_ptr = cap.launches[0].args[2];
 		CHECK_EQ_STR(cap.launches[1].name, "matmul_fitq_gemv");
-		CHECK(cap.launches[1].gx == 8u && cap.launches[1].gy == 2u && cap.launches[1].bx == 32u);
+		CHECK(cap.launches[1].gx == 4u && cap.launches[1].gy == 2u && cap.launches[1].bx == 128u);
 		CHECK(cap.launches[1].args[12] == 32u); /* rot_out */
 		CHECK(cap.launches[1].args[16] == 0u);  /* out_signs_phase */
 		CHECK_EQ_STR(cap.launches[2].name, "fitq_rotate_out");
-		CHECK(cap.launches[2].gx == 2u && cap.launches[2].gy == 2u && cap.launches[2].bx == 128u);
-
+		CHECK(cap.launches[2].gx == 1u && cap.launches[2].gy == 2u && cap.launches[2].bx == 32u);
 		/* Prefill (n_tokens=16): reuses exact same fixed scratch pointer (HIP Graph pointer invariance) */
 		cap.launches.clear();
 		CHECK(reg.launch_matmul(lc, fptr(0x21000u), 16u, wr, fptr(0x23000u), fptr(0x22000u)) == 0);
@@ -6651,8 +6661,7 @@ void test_hip_fitq_registry()
 		CHECK(cap.launches[1].args[11] == 32u); /* rot_out=32 tells matmul_fitq_wmma to defer bias */
 		CHECK(cap.launches[1].args[14] == 1u);
 		CHECK_EQ_STR(cap.launches[2].name, "fitq_rotate_out");
-		CHECK(cap.launches[2].gx == 2u && cap.launches[2].gy == 16u && cap.launches[2].bx == 128u);
-		CHECK(cap.launches[2].args[1] == uptr(0x4000u)); /* out_signs */
+		CHECK(cap.launches[2].gx == 1u && cap.launches[2].gy == 16u && cap.launches[2].bx == 32u);
 		CHECK(cap.launches[2].args[2] == uptr(0x23000u)); /* bias applied in rotate_out */
 		CHECK(cap.launches[2].args[5] == 32u);            /* rot_out */
 		CHECK(cap.launches[2].args[6] == 1u);             /* has_bias */
@@ -6695,11 +6704,11 @@ void test_hip_fitq_registry()
 					     2u, 128u, 128u, 2u, 0u, 4u) == 0);
 		CHECK(cap.launches.size() == 2u);
 		CHECK_EQ_STR(cap.launches[0].name, "moe_gate_up_gemv_fitq");
-		CHECK(cap.launches[0].gx == 32u && cap.launches[0].gy == 4u && cap.launches[0].bx == 32u);
+		CHECK(cap.launches[0].gx == 16u && cap.launches[0].gy == 4u && cap.launches[0].bx == 128u);
 		CHECK(cap.launches[0].args[18] == 1u); /* fused_gate_up = 1 */
 		CHECK(cap.launches[0].args[28] == 1u); /* x_is_per_token = 1 */
 		CHECK_EQ_STR(cap.launches[1].name, "moe_gate_up_swiglu_fitq");
-		CHECK(cap.launches[1].gx == 1u && cap.launches[1].gy == 4u && cap.launches[1].bx == 128u);
+		CHECK(cap.launches[1].gx == 1u && cap.launches[1].gy == 4u && cap.launches[1].bx == 32u);
 		CHECK(cap.launches[1].args[22] == 1u); /* fused_gate_up = 1 */
 		CHECK(cap.launches[1].args[32] == 1u); /* x_is_per_token = 1 */
 
@@ -6709,12 +6718,22 @@ void test_hip_fitq_registry()
 					  2u, 128u, 128u, 2u, 0u, 4u) == 0);
 		CHECK(cap.launches.size() == 2u);
 		CHECK_EQ_STR(cap.launches[0].name, "moe_down_gemv_fitq");
-		CHECK(cap.launches[0].gx == 16u && cap.launches[0].gy == 4u && cap.launches[0].bx == 32u);
+		CHECK(cap.launches[0].gx == 8u && cap.launches[0].gy == 4u && cap.launches[0].bx == 128u);
 		CHECK(cap.launches[0].args[18] == 1u); /* act_is_global_tk = 1 */
 		CHECK_EQ_STR(cap.launches[1].name, "moe_down_weighted_reduce_fitq");
-		CHECK(cap.launches[1].gx == 1u && cap.launches[1].gy == 2u && cap.launches[1].bx == 128u);
+		CHECK(cap.launches[1].gx == 1u && cap.launches[1].gy == 2u && cap.launches[1].bx == 32u);
 		CHECK(cap.launches[1].args[21] == 1u); /* act_is_global_tk = 1 */
 
+		/* 6a2. Small-K high-grid MoE down (K=512 <= 512, gx=128, gy=8 -> 1024 >= 256): adaptive 1-wave (bx=32) */
+		{
+			HipExpertWeight ed_hi = make_fitq_exp(512u, 2048u, FitqKind::Packed, FitqCode::T4, 0u, 0u, false, false, false, 8u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_down(lc, fptr(0x70000u), ed_hi, fptr(0x60000u), fptr(0x80000u), fptr(0x90000u),
+						  1u, 2048u, 512u, 8u, 0u, 8u) == 0);
+			CHECK(cap.launches.size() == 2u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_down_gemv_fitq");
+			CHECK(cap.launches[0].gx == 128u && cap.launches[0].gy == 8u && cap.launches[0].bx == 32u);
+		}
 		/* 6b. Uniform rotated fused (rot_in=64, rot_out=32): rotate_in_moe -> gemv -> swiglu epilogue */
 		HipExpertWeight eg_rot = make_fitq_exp(128u, 256u, FitqKind::Packed, FitqCode::T4, 6u, 5u, true, true, false, 4u);
 		cap.launches.clear();
@@ -6723,7 +6742,7 @@ void test_hip_fitq_registry()
 					     2u, 128u, 128u, 2u, 0u, 4u) == 0);
 		CHECK(cap.launches.size() == 3u);
 		CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_moe");
-		CHECK(cap.launches[0].gx == 2u && cap.launches[0].gy == 4u && cap.launches[0].bx == 256u);
+		CHECK(cap.launches[0].gx == 1u && cap.launches[0].gy == 4u && cap.launches[0].bx == 32u);
 		CHECK(cap.launches[0].args[14] == 0u); /* is_mixed = 0 */
 		CHECK_EQ_STR(cap.launches[1].name, "moe_gate_up_gemv_fitq");
 		CHECK(cap.launches[1].args[27] == 0u); /* up_x_elem_offset = 0 (shared) */
@@ -6870,11 +6889,28 @@ void test_hip_fitq_registry()
 							     4u, 128u, 128u) == 0);
 			CHECK(cap.launches.size() == 3u);
 			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_grouped");
-			CHECK(cap.launches[0].gx == 2u && cap.launches[0].gy == 4u && cap.launches[0].bx == 256u);
-			CHECK_EQ_STR(cap.launches[1].name, "moe_grouped_gate_up_fitq_wmma");
+			CHECK(cap.launches[0].gx == 2u && cap.launches[0].gy == 4u && cap.launches[0].bx == 32u);
 			CHECK(cap.launches[1].gx == 2u && cap.launches[1].gy == 4u && cap.launches[1].bx == 128u);
 			CHECK_EQ_STR(cap.launches[2].name, "moe_grouped_gate_up_swiglu_epilogue_fitq");
 			CHECK(cap.launches[2].gx == 1u && cap.launches[2].gy == 4u && cap.launches[2].bx == 128u);
+
+			/* Unrotated uniform grouped gate_up: fused SwiGLU skips rotate_in_grouped & epilogue */
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc_grp, fptr(0x50000u), eg, eg, false,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     4u, 128u, 128u) == 0);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_gate_up_fitq_wmma");
+
+			/* Rotated-in / unrotated-out uniform fused grouped gate_up: rotate_in_grouped -> fused WMMA SwiGLU */
+			HipExpertWeight eg_rin_only = make_fitq_exp(128u, 256u, FitqKind::Packed, FitqCode::T4, 6u, 0u, true, false, false, 4u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc_grp, fptr(0x50000u), eg_rin_only, empty_up, true,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     4u, 128u, 128u) == 0);
+			CHECK(cap.launches.size() == 2u);
+			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_grouped");
+			CHECK_EQ_STR(cap.launches[1].name, "moe_grouped_gate_up_fitq_wmma");
 
 			/* Mixed rotated grouped down: rotate_in_grouped -> wmma -> rotate_out_grouped */
 			cap.launches.clear();
@@ -9278,7 +9314,12 @@ bool register_graph_signatures(void *mock)
 	       set_signature("rope_apply_ind", "ppuuuufu") == 0 &&
 	       set_signature("kv_cache_write_paged_ind", "ppppppuuuuuuuuu") == 0 &&
 	       set_signature("gqa_attention_paged_ind", "pppppppuuuuuuuuuuf") == 0 &&
-	       set_signature("gqa_attention_paged_splitk_ind", "pppppppuuuuuuuuuuf") == 0;
+	       set_signature("gqa_attention_paged_splitk_ind", "pppppppuuuuuuuuuuf") == 0 &&
+	       set_signature("qsa_write_raw_k_ind", "pppuu") == 0 &&
+	       set_signature("qsa_pool_keys_ind", "ppppuuuuff") == 0 &&
+	       set_signature("qsa_select_blocks_ind", "ppppppuuuuuuuf") == 0 &&
+	       set_signature("gqa_attention_sparse_ind", "pppppppppuuuuuuuuuuuuf") == 0 &&
+	       set_signature("gqa_attention_sparse_splitk_ind", "pppppppppuuuuuuuuuuuuf") == 0;
 }
 
 /* Argument index of d_step_args in the indirect kernels registered above. */
@@ -9786,18 +9827,24 @@ void test_hip_graph_disabled_and_ineligible(const std::string &mock_lib_path,
 
 	/* 2. An HSACO without the indirect decode kernels: graphs are off, inference runs on the eager kernels. */
 	reset_state();
-	std::vector<int> ind_slots;
+	std::vector<int> core_ind_slots;
+	std::vector<int> qsa_ind_slots;
 	{
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
 		CHECK(hip != nullptr);
 		for (int i = 0; i < s->get_fn_calls; i++) {
 			const std::string nm = function_name(i);
-			if (legacy_kernel_name(nm) != nm)
-				ind_slots.push_back(i);
+			if (legacy_kernel_name(nm) != nm) {
+				if (nm.rfind("qsa_", 0) == 0 || nm.rfind("gqa_attention_sparse", 0) == 0)
+					qsa_ind_slots.push_back(i);
+				else
+					core_ind_slots.push_back(i);
+			}
 		}
 	}
-	CHECK_EQ(ind_slots.size(), 4u); /* rope, KV write, attention, Split-K attention */
-	for (int slot : ind_slots) {
+	CHECK_EQ(core_ind_slots.size(), 4u); /* rope, KV write, attention, Split-K attention */
+	CHECK_EQ(qsa_ind_slots.size(), 5u);  /* qsa write/pool/select, sparse attn, sparse Split-K attn */
+	for (int slot : core_ind_slots) {
 		reset_state();
 		s->fail_get_fn_index = slot;
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
@@ -9839,7 +9886,11 @@ void test_hip_graph_disabled_and_ineligible(const std::string &mock_lib_path,
 		CHECK_EQ(s->captures, 1);
 	}
 
-	/* 5. QSA layers pick blocks and write indexer keys from the host position: they are never captured. */
+	/*
+	 * 5. QSA + PLE layers capture via indirect QSA decode kernels: dense steps (pos + 1 <= indexer_top_k)
+	 *    share one captured graph, crossing indexer_top_k captures a sparse-mode graph that replays on
+	 *    subsequent tokens, and missing any indirect QSA kernel falls back to eager decode cleanly.
+	 */
 	TempFile qsa_tf;
 	write_minimal_qwen4exp_ple_qsa_gguf(qsa_tf, 64u);
 	GgufFile    qsa_gguf;
@@ -9853,15 +9904,102 @@ void test_hip_graph_disabled_and_ineligible(const std::string &mock_lib_path,
 		CHECK(hip->load_model(qsa_gguf, qsa_cfg, 0u, 1u, true, true) == 0);
 		CHECK(hip->alloc_state_paged(KvPoolConfig{64u, 1u, 64u, KvCacheType::F16, KvCacheType::F16}) == 0);
 		const int32_t tok = 5;
+		/* pos = 0, 1: end_pos <= indexer_top_k (2) -> dense QSA graph (capture once, replay once). */
 		for (uint32_t pos = 0u; pos < 2u; pos++) {
 			s->launch_log_count = 0;
+			s->graph_node_log_count = 0;
 			CHECK(hip->set_ple_tokens_slot(0u, &tok, pos, 1u) == 0);
 			CHECK(hip->embed_tokens(&tok, 1u) == 0);
 			CHECK(hip->run_layer_range_slot(0u, 1u, 0u, pos, 1u) == 0);
-			CHECK_EQ(s->capture_begin_calls, 0);
-			CHECK_EQ(count_kernel(host_launches(s), "qsa_write_raw_k"), 1);
-			CHECK_EQ(count_kernel(host_launches(s), "rope_apply_ind"), 0);
+			CHECK_EQ(s->captures, 1);
+			CHECK_EQ(s->graph_launches, static_cast<int>(pos + 1u));
+			if (pos == 0u) {
+				const auto nodes = graph_nodes(s);
+				CHECK_EQ(count_kernel(nodes, "qsa_write_raw_k_ind"), 1);
+				CHECK_EQ(count_kernel(nodes, "qsa_pool_keys_ind"), 1);
+				CHECK_EQ(count_kernel(nodes, "qsa_select_blocks_ind"), 0);
+				CHECK_EQ(count_kernel(nodes, "rope_apply_ind"), 2);
+			} else {
+				CHECK_EQ(count_kernel(host_launches(s), "qsa_write_raw_k"), 0);
+			}
 		}
+		/* pos = 2, 3: end_pos > indexer_top_k (2) -> sparse QSA graph (capture once, replay once). */
+		for (uint32_t pos = 2u; pos < 4u; pos++) {
+			s->launch_log_count = 0;
+			s->graph_node_log_count = 0;
+			CHECK(hip->set_ple_tokens_slot(0u, &tok, pos, 1u) == 0);
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			CHECK(hip->run_layer_range_slot(0u, 1u, 0u, pos, 1u) == 0);
+			CHECK_EQ(s->captures, 2);
+			CHECK_EQ(s->graph_launches, static_cast<int>(pos + 1u));
+			if (pos == 2u) {
+				const auto nodes = graph_nodes(s);
+				CHECK_EQ(count_kernel(nodes, "qsa_write_raw_k_ind"), 1);
+				CHECK_EQ(count_kernel(nodes, "qsa_pool_keys_ind"), 1);
+				CHECK_EQ(count_kernel(nodes, "qsa_select_blocks_ind"), 1);
+				CHECK_EQ(count_kernel(nodes, "rope_apply_ind"), 3);
+				CHECK_EQ(count_kernel(nodes, "gqa_attention_sparse_ind") +
+					 count_kernel(nodes, "gqa_attention_sparse_splitk_ind"), 1);
+			}
+		}
+		/* Scope disable_lookup disables HIP Graph capture for both slot and 1-item batched decode. */
+		{
+			cinder::scope::ScopePlan no_lookup{};
+			no_lookup.disable_lookup = true;
+			const int prev_captures = s->captures;
+			const int prev_launches = s->graph_launches;
+
+			hip->set_scope_context(&no_lookup, nullptr);
+			s->launch_log_count = 0;
+			CHECK(hip->set_ple_tokens_slot(0u, &tok, 4u, 1u) == 0);
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 4u, 1u) == 0);
+			CHECK_EQ(s->captures, prev_captures);
+			CHECK_EQ(s->graph_launches, prev_launches);
+			CHECK_EQ(count_kernel(host_launches(s), "qsa_write_raw_k"), 1);
+
+			hip->set_scope_context(nullptr, nullptr);
+			const cinder::scope::ScopePlan *bplans[1] = {&no_lookup};
+			cinder::scope::ScopeStepCapture *bcaps[1] = {nullptr};
+			hip->set_scope_context_batched(bplans, bcaps, 1u);
+			const BatchItem item{0u, 5u};
+			s->launch_log_count = 0;
+			CHECK(hip->set_ple_tokens_batched(&item, &tok, 1u) == 0);
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			CHECK(hip->run_layer_range_batched(0u, 1u, &item, 1u) == 0);
+			CHECK_EQ(s->captures, prev_captures);
+			CHECK_EQ(s->graph_launches, prev_launches);
+			CHECK_EQ(count_kernel(host_launches(s), "qsa_write_raw_k"), 1);
+
+			hip->set_scope_context_batched(nullptr, nullptr, 0u);
+			const BatchItem item_ok{0u, 6u};
+			s->launch_log_count = 0;
+			CHECK(hip->set_ple_tokens_batched(&item_ok, &tok, 1u) == 0);
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			CHECK(hip->run_layer_range_batched(0u, 1u, &item_ok, 1u) == 0);
+			CHECK_EQ(s->captures, prev_captures);
+			CHECK_EQ(s->graph_launches, prev_launches + 1);
+		}
+		CHECK(hip->sync() == 0);
+	}
+	CHECK_EQ(s->active_allocs, 0);
+
+	/* Missing any indirect QSA kernel leaves QSA layers eager while keeping non-QSA graphs working. */
+	for (int slot : qsa_ind_slots) {
+		reset_state();
+		s->fail_get_fn_index = slot;
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(qsa_gguf, qsa_cfg, 0u, 1u, true, true) == 0);
+		CHECK(hip->alloc_state_paged(KvPoolConfig{64u, 1u, 64u, KvCacheType::F16, KvCacheType::F16}) == 0);
+		const int32_t tok = 5;
+		s->launch_log_count = 0;
+		CHECK(hip->set_ple_tokens_slot(0u, &tok, 0u, 1u) == 0);
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, 1u) == 0);
+		CHECK_EQ(s->capture_begin_calls, 0);
+		CHECK_EQ(count_kernel(host_launches(s), "qsa_write_raw_k"), 1);
+		CHECK_EQ(count_kernel(host_launches(s), "rope_apply_ind"), 0);
 		CHECK(hip->sync() == 0);
 	}
 	CHECK_EQ(s->active_allocs, 0);

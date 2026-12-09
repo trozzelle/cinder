@@ -800,6 +800,36 @@ void test_dense_matmul_parity(id<MTLDevice> dev,
 		[x_buf release];
 	}
 
+	/* Regression: 16-row GEMV adaptive 1-wave (K<=512, tgs_x>=256) + odd n_ktiles (K=80 -> 5 tiles) */
+	{
+		const FitqCode odd_codes[] = {
+			FitqCode::T2, FitqCode::T3p5, FitqCode::T4, FitqCode::T5, FitqCode::T6,
+		};
+		const uint32_t K = 80u, R_1w = 4096u, R_4w = 48u;
+		std::vector<float> x(K);
+		for (float &v : x)
+			v = xdist(rng);
+		id<MTLBuffer> x_buf = new_buf(dev, x.data(), x.size() * sizeof(float));
+		for (FitqCode code : odd_codes) {
+			for (uint32_t R : {R_4w, R_1w}) {
+				HostFitqMatrix hm = make_host_matrix(FitqKind::Packed, code, K, R, 1u, 1u, rng);
+				MetalWeight mw = upload_metal_weight(dev, hm.tv);
+				std::vector<float> ref = cpu_matmul_ref(hm.tv, x, 1u, nullptr);
+				id<MTLBuffer> y_buf = new_buf(dev, nullptr, (R + kSentinelTail) * sizeof(float));
+				fill_sentinel(y_buf);
+				CHECK(gpu_run(queue, [&](id<MTLComputeCommandEncoder> enc) {
+					return reg.encode_matmul(enc, x_buf, 0u, 1u, mw, nil, dummy, y_buf, MatmulPath::Scalar);
+				}), "16-row odd n_ktiles GEMV");
+				CHECK(written_exactly(y_buf, R), "16-row odd n_ktiles sentinel");
+				const Err e = compare(static_cast<const float *>([y_buf contents]), ref.data(), R);
+				CHECK(e.finite && e.max_abs < 1e-4f, "16-row odd n_ktiles parity");
+				[y_buf release];
+				mw.release();
+			}
+		}
+		[x_buf release];
+	}
+
 	/* Regression: 16-row split with rot_out=16 (tile_row_phase == 16) across Scalar/Wmma/Mpp */
 	{
 		const uint32_t K = 64u, R_full = 48u, R_slice = 16u;
@@ -2515,6 +2545,18 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 				{FitqKind::Packed, FitqCode::T5,  128u, 128u},
 				{FitqKind::Packed, FitqCode::T6,  256u,  64u},
 			},
+		},
+		{
+			"grouped_uniform_fused_unrot_out", true, true, 128u, 128u, 12u, 2u,
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T4, 128u, 1u}),
+			{},
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T5, 1u, 1u}),
+		},
+		{
+			"grouped_uniform_separate_unrot", false, true, 128u, 80u, 10u, 2u,
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T3p5, 1u, 1u}),
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T5,   1u, 1u}),
+			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T4,   1u, 128u}),
 		},
 	};
 

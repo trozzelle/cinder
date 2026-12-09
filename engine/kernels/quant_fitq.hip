@@ -224,14 +224,102 @@ __device__ __forceinline__ float fitq_sign_bit(const uint32_t *bits, uint32_t id
 	return ((bits[idx >> 5] >> (idx & 31u)) & 1u) ? -1.0f : 1.0f;
 }
 
-/* In-workgroup Sylvester FWHT over sh[0..blk-1] (blk power of 2 in 1..4096, tg_size threads). */
-__device__ __forceinline__ void fitq_lds_fwht(float *sh, uint32_t blk, uint32_t tid, uint32_t tg_size)
+/*
+ * In-register orthonormal Sylvester FWHT over 128 elements split across one wave32
+ * (lane holds elements 4*lane + {0..3}), for any power-of-2 block size blk in {2, 4, 8, 16, 32, 64, 128}.
+ * When blk < 128, transforms 128/blk independent sub-blocks simultaneously. Zero barriers, zero LDS.
+ */
+__device__ __forceinline__ void fitq_wave32_fwht_4(float (&v)[4], uint32_t blk, uint32_t lane)
 {
 	if (blk <= 1u)
 		return;
+	{
+		const float a0 = v[0] + v[1], b0 = v[0] - v[1];
+		const float a1 = v[2] + v[3], b1 = v[2] - v[3];
+		v[0] = a0; v[1] = b0; v[2] = a1; v[3] = b1;
+	}
+	if (blk >= 4u) {
+		const float a0 = v[0] + v[2], b0 = v[0] - v[2];
+		const float a1 = v[1] + v[3], b1 = v[1] - v[3];
+		v[0] = a0; v[2] = b0; v[1] = a1; v[3] = b1;
+	}
+#pragma unroll
+	for (int mask = 1; mask <= 16; mask <<= 1) {
+		if (blk > static_cast<uint32_t>(mask << 2)) {
+			const bool hi = (lane & static_cast<uint32_t>(mask)) != 0u;
+#pragma unroll
+			for (int i = 0; i < 4; i++) {
+				const float peer = wave32_shfl_xor(v[i], mask);
+				v[i] = hi ? (peer - v[i]) : (v[i] + peer);
+			}
+		}
+	}
+	const float inv = rsqrtf(static_cast<float>(blk));
+#pragma unroll
+	for (int i = 0; i < 4; i++)
+		v[i] *= inv;
+}
+
+/* Unscaled 128-point in-register Sylvester FWHT (stages 0..6) for blk >= 256 pre-pass. */
+__device__ __forceinline__ void fitq_wave32_fwht_128_unscaled(float (&v)[4], uint32_t lane)
+{
+	const float a0 = v[0] + v[1], b0 = v[0] - v[1];
+	const float a1 = v[2] + v[3], b1 = v[2] - v[3];
+	v[0] = a0 + a1;
+	v[2] = a0 - a1;
+	v[1] = b0 + b1;
+	v[3] = b0 - b1;
+#pragma unroll
+	for (int mask = 1; mask <= 16; mask <<= 1) {
+		const bool hi = (lane & static_cast<uint32_t>(mask)) != 0u;
+#pragma unroll
+		for (int i = 0; i < 4; i++) {
+			const float peer = wave32_shfl_xor(v[i], mask);
+			v[i] = hi ? (peer - v[i]) : (v[i] + peer);
+		}
+	}
+}
+
+/*
+ * Large Sylvester FWHT (blk power of 2 in 256..4096) with sign_in load, in-register 128-point
+ * stages 0..6, upper stages 7..(log2(blk)-2) in dynamic sh[0..blk-1], and final stage fused
+ * with 1/sqrt(blk) scaling writing straight to orow[b0..b0+blk-1].
+ */
+__device__ __forceinline__ void fitq_lds_fwht_large_store(
+	float          *sh,
+	const float    *xrow,
+	const uint32_t *sign_in,
+	float          *orow,
+	uint32_t        b0,
+	uint32_t        blk,
+	uint32_t        has_sign_in,
+	uint32_t        tid,
+	uint32_t        tg_size)
+{
+	const uint32_t n_waves  = tg_size >> 5;
+	const uint32_t sg       = tid >> 5;
+	const uint32_t lane     = tid & 31u;
+	const uint32_t n_chunks = blk >> 7;
+	for (uint32_t c = sg; c < n_chunks; c += n_waves) {
+		const uint32_t base = (c << 7) + (lane << 2);
+		float          v[4];
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t k = b0 + base + i;
+			float          x = xrow[k];
+			if (has_sign_in != 0u)
+				x *= fitq_sign_bit(sign_in, k);
+			v[i] = x;
+		}
+		fitq_wave32_fwht_128_unscaled(v, lane);
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++)
+			sh[base + i] = v[i];
+	}
+
 	const uint32_t half_blk = blk >> 1;
-	uint32_t       stage    = 0u;
-	for (uint32_t h = 1u; h < blk; h <<= 1, stage++) {
+	uint32_t       stage    = 7u;
+	for (uint32_t h = 128u; h < half_blk; h <<= 1, stage++) {
 		__syncthreads();
 		const uint32_t mask = h - 1u;
 		for (uint32_t p = tid; p < half_blk; p += tg_size) {
@@ -247,14 +335,18 @@ __device__ __forceinline__ void fitq_lds_fwht(float *sh, uint32_t blk, uint32_t 
 	}
 	__syncthreads();
 	const float inv = rsqrtf(static_cast<float>(blk));
-	for (uint32_t i = tid; i < blk; i += tg_size)
-		sh[i] *= inv;
-	__syncthreads();
+	for (uint32_t i = tid; i < half_blk; i += tg_size) {
+		const float a = sh[i];
+		const float b = sh[i + half_blk];
+		orow[b0 + i]            = (a + b) * inv;
+		orow[b0 + i + half_blk] = (a - b) * inv;
+	}
 }
 
 /* -------------------------------------------------------------------------- */
-/* 1. Standalone input rotation pre-pass (rot_in in 1..4096)                  */
-/*    Grid: (K / rot_in, n_tokens, 1), Block: (256, 1, 1)                     */
+/* 1. Standalone input rotation pre-pass (rot_in in 2..4096)                  */
+/*    - rot_in <= 128: Grid (ceil(K/128), n_tokens, 1), Block (32, 1, 1)      */
+/*    - rot_in >= 256: Grid (K/rot_in, n_tokens, 1), Block min(256,rot/4)     */
 /* -------------------------------------------------------------------------- */
 
 extern "C" __global__ __launch_bounds__(256) void fitq_rotate_in(
@@ -267,33 +359,50 @@ extern "C" __global__ __launch_bounds__(256) void fitq_rotate_in(
 	uint32_t        has_sign_in)
 {
 	const uint32_t tok = blockIdx.y;
-	const uint32_t b0  = blockIdx.x * rot_in;
-	const uint32_t tid = threadIdx.x;
-	if (tok >= n_tokens || b0 >= K)
+	if (tok >= n_tokens)
 		return;
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t tg_size = blockDim.x;
+	const float   *xrow    = X + static_cast<uint64_t>(tok) * K;
+	float         *orow    = X_rot + static_cast<uint64_t>(tok) * K;
 
-	__shared__ float sh[4096];
-	const float *xrow = X + static_cast<uint64_t>(tok) * K;
-	float       *orow = X_rot + static_cast<uint64_t>(tok) * K;
-
-	for (uint32_t i = tid; i < rot_in; i += 256u) {
-		const uint32_t k = b0 + i;
-		float          v = xrow[k];
-		if (has_sign_in != 0u)
-			v *= fitq_sign_bit(sign_in, k);
-		sh[i] = v;
+	if (rot_in <= 128u) {
+		const uint32_t b0 = blockIdx.x * 128u;
+		if (b0 >= K)
+			return;
+		const uint32_t lane = tid & 31u;
+		float          v[4];
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t k = b0 + (lane << 2) + i;
+			float          x = (k < K) ? xrow[k] : 0.0f;
+			if (k < K && has_sign_in != 0u)
+				x *= fitq_sign_bit(sign_in, k);
+			v[i] = x;
+		}
+		fitq_wave32_fwht_4(v, rot_in, lane);
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t k = b0 + (lane << 2) + i;
+			if (k < K)
+				orow[k] = v[i];
+		}
+		return;
 	}
-	fitq_lds_fwht(sh, rot_in, tid, 256u);
-	for (uint32_t i = tid; i < rot_in; i += 256u)
-		orow[b0 + i] = sh[i];
+
+	const uint32_t b0 = blockIdx.x * rot_in;
+	if (b0 >= K)
+		return;
+	extern __shared__ float sh[];
+	fitq_lds_fwht_large_store(sh, xrow, sign_in, orow, b0, rot_in, has_sign_in, tid, tg_size);
 }
 
 /* -------------------------------------------------------------------------- */
 /* 2. In-place output inverse rotation epilogue (rot_out in 2..128)           */
-/*    Grid: (R / rot_out, n_tokens, 1), Block: (128, 1, 1)                    */
+/*    Grid: (ceil(R / 128), n_tokens, 1), Block: (32, 1, 1) (0 barriers)      */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ __launch_bounds__(128) void fitq_rotate_out(
+extern "C" __global__ __launch_bounds__(32) void fitq_rotate_out(
 	float          *Y,
 	const uint32_t *out_signs,
 	const float    *bias,
@@ -304,22 +413,28 @@ extern "C" __global__ __launch_bounds__(128) void fitq_rotate_out(
 	uint32_t        out_signs_phase)
 {
 	const uint32_t tok = blockIdx.y;
-	const uint32_t b0  = blockIdx.x * rot_out;
-	const uint32_t tid = threadIdx.x;
+	const uint32_t b0  = blockIdx.x * 128u;
 	if (tok >= n_tokens || b0 >= R)
 		return;
 
-	__shared__ float sh[128];
-	float *yrow = Y + static_cast<uint64_t>(tok) * R;
-	if (tid < rot_out)
-		sh[tid] = yrow[b0 + tid];
-	fitq_lds_fwht(sh, rot_out, tid, 128u);
-	if (tid < rot_out) {
-		const uint32_t r = b0 + tid;
-		float          v = sh[tid] * fitq_sign_bit(out_signs, r + out_signs_phase);
-		if (has_bias != 0u)
-			v += bias[r];
-		yrow[r] = v;
+	const uint32_t lane = threadIdx.x & 31u;
+	float         *yrow = Y + static_cast<uint64_t>(tok) * R;
+	float          v[4];
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		const uint32_t r = b0 + (lane << 2) + i;
+		v[i] = (r < R) ? yrow[r] : 0.0f;
+	}
+	fitq_wave32_fwht_4(v, rot_out, lane);
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		const uint32_t r = b0 + (lane << 2) + i;
+		if (r < R) {
+			float val = v[i] * fitq_sign_bit(out_signs, r + out_signs_phase);
+			if (has_bias != 0u)
+				val += bias[r];
+			yrow[r] = val;
+		}
 	}
 }
 
@@ -407,74 +522,179 @@ extern "C" __global__ __launch_bounds__(64) void embed_lookup_fitq_packedrow(
 
 /* -------------------------------------------------------------------------- */
 /* 4. High-occupancy coalesced Wave32 Decode / Scalar GEMV                    */
-/*    - FITQ_KIND_PACKED: 32 threads (1 wave32) per 8 output rows             */
-/*      (half of a 16x16 tile strip: zero barriers, zero LDS, coalesced)      */
-/*      Grid: (R / 8, n_tokens, 1), Block: (32, 1, 1)                         */
-/*    - Plain8 / Int8Row / PackedRow: 128 threads (4 wave32) per 4 rows       */
+/*    - FITQ_KIND_PACKED (and MoE Packed/Plain8): 32 or 128 threads (1 or 4   */
+/*      wave32s) per 16 output rows (full 16x16 tile strip, 2 rows/lane,      */
+/*      2x K-tile load-pipelined unroll; zero LDS/barriers for 1-wave,        */
+/*      single 256-byte LDS reduction at epilogue for 4-wave K-split)         */
+/*      Grid: (R / 16, n_tokens, 1), Block: (32 or 128, 1, 1)                 */
+/*    - Plain8 / Int8Row / PackedRow (dense): 128 threads (4 wave32) / 4 rows */
 /*      Grid: (ceil(R / 4), n_tokens, 1), Block: (128, 1, 1)                  */
 /*    When rot_out > 1, output rotation + bias are applied by fitq_rotate_out */
 /* -------------------------------------------------------------------------- */
 
-template <uint32_t CODE>
-__device__ __forceinline__ float fitq_dot_packed_lane(const uint32_t *tp,
-						      const float4   *x4,
-						      uint32_t        n_ktiles,
-						      uint32_t        step,
-						      uint32_t        cg)
+__device__ __forceinline__ float fitq_fma_u8x4(float4 xv, uint32_t qw, float centre, float acc)
 {
-	float acc = 0.0f;
+	acc = fmaf(xv.x, static_cast<float>(qw & 0xFFu)         - centre, acc);
+	acc = fmaf(xv.y, static_cast<float>((qw >> 8) & 0xFFu)  - centre, acc);
+	acc = fmaf(xv.z, static_cast<float>((qw >> 16) & 0xFFu) - centre, acc);
+	acc = fmaf(xv.w, static_cast<float>((qw >> 24) & 0xFFu) - centre, acc);
+	return acc;
+}
+
+template <uint32_t CODE>
+__device__ __forceinline__ float2 fitq_dot_packed_lane2(const uint32_t *tp,
+							const float4   *x4,
+							uint32_t        n_ktiles,
+							uint32_t        step0,
+							uint32_t        cg,
+							uint32_t        sg,
+							uint32_t        n_sg)
+{
+	float acc0 = 0.0f;
+	float acc1 = 0.0f;
 
 	if constexpr (CODE <= FITQ_CODE_T3) {
-		constexpr uint32_t kS     = (CODE == FITQ_CODE_T2) ? 8u : ((CODE == FITQ_CODE_T2P5) ? 10u : 12u);
-		constexpr uint32_t nw     = (CODE == FITQ_CODE_T2) ? 16u : ((CODE == FITQ_CODE_T2P5) ? 20u : 24u);
-		constexpr uint32_t B      = nw << 5;
-		constexpr float    centre = 32347.0f * (1.0f / 256.0f);
-		const uint32_t     e      = (step + 1u) * kS;
-		const uint32_t     start  = (e >= 32u) ? (e - 32u) : (e + B - 32u);
-		const uint32_t     wi     = start >> 5;
-		const uint32_t     bo     = start & 31u;
-		const uint32_t     wn     = (wi + 1u == nw) ? 0u : (wi + 1u);
-		const uint32_t     rsh    = 32u - bo;
-		const uint32_t     syav_k = kFitqHipSyavK[cg];
-		for (uint32_t jt = 0u; jt < n_ktiles; jt++, tp += nw) {
-			const uint32_t a  = tp[wi];
-			const uint32_t x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
-			const uint32_t r1 = x * syav_k;
-			const uint32_t y  = r1 & 0x87878787u;
-			const uint32_t qw = (y + (y << 4)) + r1;
-			const float4   xv = x4[(jt << 2) | cg];
-			acc = fmaf(xv.x, static_cast<float>(qw & 0xFFu)         - centre, acc);
-			acc = fmaf(xv.y, static_cast<float>((qw >> 8) & 0xFFu)  - centre, acc);
-			acc = fmaf(xv.z, static_cast<float>((qw >> 16) & 0xFFu) - centre, acc);
-			acc = fmaf(xv.w, static_cast<float>((qw >> 24) & 0xFFu) - centre, acc);
+		constexpr uint32_t kS      = (CODE == FITQ_CODE_T2) ? 8u : ((CODE == FITQ_CODE_T2P5) ? 10u : 12u);
+		constexpr uint32_t nw      = (CODE == FITQ_CODE_T2) ? 16u : ((CODE == FITQ_CODE_T2P5) ? 20u : 24u);
+		constexpr uint32_t half_nw = nw >> 1;
+		constexpr uint32_t B       = nw << 5;
+		constexpr float    centre  = 32347.0f * (1.0f / 256.0f);
+		const uint32_t     e0      = (step0 + 1u) * kS;
+		const uint32_t     start0  = (e0 >= 32u) ? (e0 - 32u) : (e0 + B - 32u);
+		const uint32_t     wi0     = start0 >> 5;
+		const uint32_t     bo      = start0 & 31u;
+		const uint32_t     wn0     = (wi0 + 1u == nw) ? 0u : (wi0 + 1u);
+		const uint32_t     wi1     = (wi0 >= half_nw) ? (wi0 - half_nw) : (wi0 + half_nw);
+		const uint32_t     wn1     = (wn0 >= half_nw) ? (wn0 - half_nw) : (wn0 + half_nw);
+		const uint32_t     rsh     = 32u - bo;
+		const uint32_t     syav_k  = kFitqHipSyavK[cg];
+		const uint32_t     step1_w = nw * n_sg;
+		const uint32_t     step2_w = step1_w << 1;
+		const uint32_t     jt_step = n_sg << 1;
+		tp += static_cast<uint64_t>(sg) * nw;
+		uint32_t jt = sg;
+		for (; jt + n_sg < n_ktiles; jt += jt_step, tp += step2_w) {
+			const uint32_t *tp1 = tp + step1_w;
+			const uint32_t  a0_0 = tp[wi0];
+			const uint32_t  a1_0 = tp[wi1];
+			const uint32_t  b0_0 = (bo == 0u) ? 0u : tp[wn0];
+			const uint32_t  b1_0 = (bo == 0u) ? 0u : tp[wn1];
+			const float4    xv0  = x4[(jt << 2) | cg];
+			const uint32_t  a0_1 = tp1[wi0];
+			const uint32_t  a1_1 = tp1[wi1];
+			const uint32_t  b0_1 = (bo == 0u) ? 0u : tp1[wn0];
+			const uint32_t  b1_1 = (bo == 0u) ? 0u : tp1[wn1];
+			const float4    xv1  = x4[((jt + n_sg) << 2) | cg];
+
+			const uint32_t x0_0 = (bo == 0u) ? a0_0 : ((a0_0 << bo) | (b0_0 >> rsh));
+			const uint32_t r0_0 = x0_0 * syav_k;
+			const uint32_t y0_0 = r0_0 & 0x87878787u;
+			acc0 = fitq_fma_u8x4(xv0, (y0_0 + (y0_0 << 4)) + r0_0, centre, acc0);
+
+			const uint32_t x1_0 = (bo == 0u) ? a1_0 : ((a1_0 << bo) | (b1_0 >> rsh));
+			const uint32_t r1_0 = x1_0 * syav_k;
+			const uint32_t y1_0 = r1_0 & 0x87878787u;
+			acc1 = fitq_fma_u8x4(xv0, (y1_0 + (y1_0 << 4)) + r1_0, centre, acc1);
+
+			const uint32_t x0_1 = (bo == 0u) ? a0_1 : ((a0_1 << bo) | (b0_1 >> rsh));
+			const uint32_t r0_1 = x0_1 * syav_k;
+			const uint32_t y0_1 = r0_1 & 0x87878787u;
+			acc0 = fitq_fma_u8x4(xv1, (y0_1 + (y0_1 << 4)) + r0_1, centre, acc0);
+
+			const uint32_t x1_1 = (bo == 0u) ? a1_1 : ((a1_1 << bo) | (b1_1 >> rsh));
+			const uint32_t r1_1 = x1_1 * syav_k;
+			const uint32_t y1_1 = r1_1 & 0x87878787u;
+			acc1 = fitq_fma_u8x4(xv1, (y1_1 + (y1_1 << 4)) + r1_1, centre, acc1);
 		}
-		return acc;
+		if (jt < n_ktiles) {
+			const uint32_t a0 = tp[wi0];
+			const uint32_t a1 = tp[wi1];
+			const uint32_t x0 = (bo == 0u) ? a0 : ((a0 << bo) | (tp[wn0] >> rsh));
+			const uint32_t x1 = (bo == 0u) ? a1 : ((a1 << bo) | (tp[wn1] >> rsh));
+			const float4   xv = x4[(jt << 2) | cg];
+			const uint32_t r0 = x0 * syav_k;
+			const uint32_t y0 = r0 & 0x87878787u;
+			acc0 = fitq_fma_u8x4(xv, (y0 + (y0 << 4)) + r0, centre, acc0);
+			const uint32_t r1 = x1 * syav_k;
+			const uint32_t y1 = r1 & 0x87878787u;
+			acc1 = fitq_fma_u8x4(xv, (y1 + (y1 << 4)) + r1, centre, acc1);
+		}
+		return make_float2(acc0, acc1);
 	} else if constexpr (CODE == FITQ_CODE_T3P5) {
-		constexpr float centre = 5376.0f * (1.0f / 256.0f);
-		const uint32_t  e      = (step + 1u) * 6u;
-		const uint32_t  start  = (e >= 24u) ? (e - 24u) : (e + 360u);
-		const uint32_t  wi     = start >> 5;
-		const uint32_t  bo     = start & 31u;
-		const uint32_t  wn     = (wi + 1u == 12u) ? 0u : (wi + 1u);
-		const uint32_t  k0_c   = kFitqHipK0[cg];
-		const uint32_t  fi     = 12u + (step >> 2);
-		const uint32_t  fsh    = cg << 1;
-		for (uint32_t jt = 0u; jt < n_ktiles; jt++, tp += 28u) {
-			const uint32_t a  = tp[wi];
-			const uint32_t x  = (bo <= 8u)
-						    ? ((a >> (8u - bo)) & 0xFFFFFFu)
-						    : (((a << (bo - 8u)) | (tp[wn] >> (40u - bo))) & 0xFFFFFFu);
-			const uint32_t A  = x * k0_c;
-			const uint32_t cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
-			const uint32_t fv = (tp[fi] >> fsh) & 0x03030303u;
-			const uint32_t qw = cv + (fv << 2);
-			const float4   xv = x4[(jt << 2) | cg];
-			acc = fmaf(xv.x, static_cast<float>(qw & 0xFFu)         - centre, acc);
-			acc = fmaf(xv.y, static_cast<float>((qw >> 8) & 0xFFu)  - centre, acc);
-			acc = fmaf(xv.z, static_cast<float>((qw >> 16) & 0xFFu) - centre, acc);
-			acc = fmaf(xv.w, static_cast<float>((qw >> 24) & 0xFFu) - centre, acc);
+		constexpr float centre  = 5376.0f * (1.0f / 256.0f);
+		const uint32_t  e0      = (step0 + 1u) * 6u;
+		const uint32_t  start0  = (e0 >= 24u) ? (e0 - 24u) : (e0 + 360u);
+		const uint32_t  wi0     = start0 >> 5;
+		const uint32_t  bo      = start0 & 31u;
+		const uint32_t  wn0     = (wi0 + 1u == 12u) ? 0u : (wi0 + 1u);
+		const uint32_t  wi1     = (wi0 >= 6u) ? (wi0 - 6u) : (wi0 + 6u);
+		const uint32_t  wn1     = (wn0 >= 6u) ? (wn0 - 6u) : (wn0 + 6u);
+		const uint32_t  k0_c    = kFitqHipK0[cg];
+		const uint32_t  fi0     = 12u + (step0 >> 2);
+		const uint32_t  fi1     = fi0 + 8u;
+		const uint32_t  fsh     = cg << 1;
+		const uint32_t  step1_w = 28u * n_sg;
+		const uint32_t  step2_w = step1_w << 1;
+		const uint32_t  jt_step = n_sg << 1;
+		tp += static_cast<uint64_t>(sg) * 28ull;
+		uint32_t jt = sg;
+		for (; jt + n_sg < n_ktiles; jt += jt_step, tp += step2_w) {
+			const uint32_t *tp1  = tp + step1_w;
+			const uint32_t  a0_0 = tp[wi0];
+			const uint32_t  a1_0 = tp[wi1];
+			const uint32_t  b0_0 = (bo <= 8u) ? 0u : tp[wn0];
+			const uint32_t  b1_0 = (bo <= 8u) ? 0u : tp[wn1];
+			const uint32_t  f0_0 = tp[fi0];
+			const uint32_t  f1_0 = tp[fi1];
+			const float4    xv0  = x4[(jt << 2) | cg];
+			const uint32_t  a0_1 = tp1[wi0];
+			const uint32_t  a1_1 = tp1[wi1];
+			const uint32_t  b0_1 = (bo <= 8u) ? 0u : tp1[wn0];
+			const uint32_t  b1_1 = (bo <= 8u) ? 0u : tp1[wn1];
+			const uint32_t  f0_1 = tp1[fi0];
+			const uint32_t  f1_1 = tp1[fi1];
+			const float4    xv1  = x4[((jt + n_sg) << 2) | cg];
+
+			const uint32_t x0_0 = (bo <= 8u) ? ((a0_0 >> (8u - bo)) & 0xFFFFFFu)
+							 : (((a0_0 << (bo - 8u)) | (b0_0 >> (40u - bo))) & 0xFFFFFFu);
+			const uint32_t A0_0 = x0_0 * k0_c;
+			const uint32_t c0_0 = (A0_0 & 0x0F0F0F0Fu) + ((A0_0 >> 4) & 0x0F0F0F0Fu);
+			acc0 = fitq_fma_u8x4(xv0, c0_0 + (((f0_0 >> fsh) & 0x03030303u) << 2), centre, acc0);
+
+			const uint32_t x1_0 = (bo <= 8u) ? ((a1_0 >> (8u - bo)) & 0xFFFFFFu)
+							 : (((a1_0 << (bo - 8u)) | (b1_0 >> (40u - bo))) & 0xFFFFFFu);
+			const uint32_t A1_0 = x1_0 * k0_c;
+			const uint32_t c1_0 = (A1_0 & 0x0F0F0F0Fu) + ((A1_0 >> 4) & 0x0F0F0F0Fu);
+			acc1 = fitq_fma_u8x4(xv0, c1_0 + (((f1_0 >> fsh) & 0x03030303u) << 2), centre, acc1);
+
+			const uint32_t x0_1 = (bo <= 8u) ? ((a0_1 >> (8u - bo)) & 0xFFFFFFu)
+							 : (((a0_1 << (bo - 8u)) | (b0_1 >> (40u - bo))) & 0xFFFFFFu);
+			const uint32_t A0_1 = x0_1 * k0_c;
+			const uint32_t c0_1 = (A0_1 & 0x0F0F0F0Fu) + ((A0_1 >> 4) & 0x0F0F0F0Fu);
+			acc0 = fitq_fma_u8x4(xv1, c0_1 + (((f0_1 >> fsh) & 0x03030303u) << 2), centre, acc0);
+
+			const uint32_t x1_1 = (bo <= 8u) ? ((a1_1 >> (8u - bo)) & 0xFFFFFFu)
+							 : (((a1_1 << (bo - 8u)) | (b1_1 >> (40u - bo))) & 0xFFFFFFu);
+			const uint32_t A1_1 = x1_1 * k0_c;
+			const uint32_t c1_1 = (A1_1 & 0x0F0F0F0Fu) + ((A1_1 >> 4) & 0x0F0F0F0Fu);
+			acc1 = fitq_fma_u8x4(xv1, c1_1 + (((f1_1 >> fsh) & 0x03030303u) << 2), centre, acc1);
 		}
-		return acc;
+		if (jt < n_ktiles) {
+			const uint32_t a0 = tp[wi0];
+			const uint32_t a1 = tp[wi1];
+			const uint32_t x0 = (bo <= 8u) ? ((a0 >> (8u - bo)) & 0xFFFFFFu)
+						       : (((a0 << (bo - 8u)) | (tp[wn0] >> (40u - bo))) & 0xFFFFFFu);
+			const uint32_t x1 = (bo <= 8u) ? ((a1 >> (8u - bo)) & 0xFFFFFFu)
+						       : (((a1 << (bo - 8u)) | (tp[wn1] >> (40u - bo))) & 0xFFFFFFu);
+			const float4   xv = x4[(jt << 2) | cg];
+			const uint32_t A0 = x0 * k0_c;
+			const uint32_t c0 = (A0 & 0x0F0F0F0Fu) + ((A0 >> 4) & 0x0F0F0F0Fu);
+			acc0 = fitq_fma_u8x4(xv, c0 + (((tp[fi0] >> fsh) & 0x03030303u) << 2), centre, acc0);
+			const uint32_t A1 = x1 * k0_c;
+			const uint32_t c1 = (A1 & 0x0F0F0F0Fu) + ((A1 >> 4) & 0x0F0F0F0Fu);
+			acc1 = fitq_fma_u8x4(xv, c1 + (((tp[fi1] >> fsh) & 0x03030303u) << 2), centre, acc1);
+		}
+		return make_float2(acc0, acc1);
 	} else {
 		/* Split-trellis Q3 codes: T4 (W=32), T5 (W=40), T6 (W=48) */
 		constexpr uint32_t w_words = (CODE == FITQ_CODE_T4) ? 32u : ((CODE == FITQ_CODE_T5) ? 40u : 48u);
@@ -482,36 +702,80 @@ __device__ __forceinline__ float fitq_dot_packed_lane(const uint32_t *tp,
 						     ? (7296.0f * (1.0f / 256.0f))
 						     : ((CODE == FITQ_CODE_T5) ? (29312.0f * (1.0f / 256.0f))
 									       : (28800.0f * (1.0f / 256.0f)));
-		const uint32_t e     = (step + 1u) << 3;
-		const uint32_t start = (e >= 32u) ? (e - 32u) : (e + 480u);
-		const uint32_t wi    = start >> 5;
-		const uint32_t bo    = start & 31u;
-		const uint32_t wn    = (wi + 1u) & 15u;
-		const uint32_t rsh   = 32u - bo;
-		const uint32_t k0_c  = kFitqHipK0[cg];
-		const uint32_t k1_c  = kFitqHipK1[cg];
+		const uint32_t e0      = (step0 + 1u) << 3;
+		const uint32_t start0  = (e0 >= 32u) ? (e0 - 32u) : (e0 + 480u);
+		const uint32_t wi0     = start0 >> 5;
+		const uint32_t bo      = start0 & 31u;
+		const uint32_t wn0     = (wi0 + 1u) & 15u;
+		const uint32_t wi1     = (wi0 + 8u) & 15u;
+		const uint32_t wn1     = (wn0 + 8u) & 15u;
+		const uint32_t rsh     = 32u - bo;
+		const uint32_t k0_c    = kFitqHipK0[cg];
+		const uint32_t k1_c    = kFitqHipK1[cg];
+		const uint32_t step1_w = w_words * n_sg;
+		const uint32_t step2_w = step1_w << 1;
+		const uint32_t jt_step = n_sg << 1;
+		tp += static_cast<uint64_t>(sg) * w_words;
+		uint32_t jt = sg;
 
 		if constexpr (CODE == FITQ_CODE_T4) {
-			const uint32_t fi  = 16u + (step >> 2);
+			const uint32_t fi0 = 16u + (step0 >> 2);
+			const uint32_t fi1 = fi0 + 8u;
 			const uint32_t fsh = cg << 1;
-			for (uint32_t jt = 0u; jt < n_ktiles; jt++, tp += w_words) {
-				const uint32_t a  = tp[wi];
-				const uint32_t x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
-				const uint32_t A  = x * k0_c;
-				const uint32_t B  = x * k1_c;
-				const uint32_t cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
-				const uint32_t fv = (tp[fi] >> fsh) & 0x03030303u;
-				const uint32_t qw = cv + (fv << 2);
-				const float4   xv = x4[(jt << 2) | cg];
-				acc = fmaf(xv.x, static_cast<float>(qw & 0xFFu)         - centre, acc);
-				acc = fmaf(xv.y, static_cast<float>((qw >> 8) & 0xFFu)  - centre, acc);
-				acc = fmaf(xv.z, static_cast<float>((qw >> 16) & 0xFFu) - centre, acc);
-				acc = fmaf(xv.w, static_cast<float>((qw >> 24) & 0xFFu) - centre, acc);
+			for (; jt + n_sg < n_ktiles; jt += jt_step, tp += step2_w) {
+				const uint32_t *tp1  = tp + step1_w;
+				const uint32_t  a0_0 = tp[wi0];
+				const uint32_t  a1_0 = tp[wi1];
+				const uint32_t  b0_0 = (bo == 0u) ? 0u : tp[wn0];
+				const uint32_t  b1_0 = (bo == 0u) ? 0u : tp[wn1];
+				const uint32_t  f0_0 = tp[fi0];
+				const uint32_t  f1_0 = tp[fi1];
+				const float4    xv0  = x4[(jt << 2) | cg];
+				const uint32_t  a0_1 = tp1[wi0];
+				const uint32_t  a1_1 = tp1[wi1];
+				const uint32_t  b0_1 = (bo == 0u) ? 0u : tp1[wn0];
+				const uint32_t  b1_1 = (bo == 0u) ? 0u : tp1[wn1];
+				const uint32_t  f0_1 = tp1[fi0];
+				const uint32_t  f1_1 = tp1[fi1];
+				const float4    xv1  = x4[((jt + n_sg) << 2) | cg];
+
+				const uint32_t x0_0 = (bo == 0u) ? a0_0 : ((a0_0 << bo) | (b0_0 >> rsh));
+				const uint32_t A0_0 = x0_0 * k0_c, B0_0 = x0_0 * k1_c;
+				const uint32_t c0_0 = (A0_0 & 0x0F0F0F0Fu) + ((A0_0 >> 4) & 0x0F0F0F0Fu) + (B0_0 & 0x0F0F0F0Fu);
+				acc0 = fitq_fma_u8x4(xv0, c0_0 + (((f0_0 >> fsh) & 0x03030303u) << 2), centre, acc0);
+
+				const uint32_t x1_0 = (bo == 0u) ? a1_0 : ((a1_0 << bo) | (b1_0 >> rsh));
+				const uint32_t A1_0 = x1_0 * k0_c, B1_0 = x1_0 * k1_c;
+				const uint32_t c1_0 = (A1_0 & 0x0F0F0F0Fu) + ((A1_0 >> 4) & 0x0F0F0F0Fu) + (B1_0 & 0x0F0F0F0Fu);
+				acc1 = fitq_fma_u8x4(xv0, c1_0 + (((f1_0 >> fsh) & 0x03030303u) << 2), centre, acc1);
+
+				const uint32_t x0_1 = (bo == 0u) ? a0_1 : ((a0_1 << bo) | (b0_1 >> rsh));
+				const uint32_t A0_1 = x0_1 * k0_c, B0_1 = x0_1 * k1_c;
+				const uint32_t c0_1 = (A0_1 & 0x0F0F0F0Fu) + ((A0_1 >> 4) & 0x0F0F0F0Fu) + (B0_1 & 0x0F0F0F0Fu);
+				acc0 = fitq_fma_u8x4(xv1, c0_1 + (((f0_1 >> fsh) & 0x03030303u) << 2), centre, acc0);
+
+				const uint32_t x1_1 = (bo == 0u) ? a1_1 : ((a1_1 << bo) | (b1_1 >> rsh));
+				const uint32_t A1_1 = x1_1 * k0_c, B1_1 = x1_1 * k1_c;
+				const uint32_t c1_1 = (A1_1 & 0x0F0F0F0Fu) + ((A1_1 >> 4) & 0x0F0F0F0Fu) + (B1_1 & 0x0F0F0F0Fu);
+				acc1 = fitq_fma_u8x4(xv1, c1_1 + (((f1_1 >> fsh) & 0x03030303u) << 2), centre, acc1);
 			}
-			return acc;
+			if (jt < n_ktiles) {
+				const uint32_t a0 = tp[wi0];
+				const uint32_t a1 = tp[wi1];
+				const uint32_t x0 = (bo == 0u) ? a0 : ((a0 << bo) | (tp[wn0] >> rsh));
+				const uint32_t x1 = (bo == 0u) ? a1 : ((a1 << bo) | (tp[wn1] >> rsh));
+				const float4   xv = x4[(jt << 2) | cg];
+				const uint32_t A0 = x0 * k0_c, B0 = x0 * k1_c;
+				const uint32_t c0 = (A0 & 0x0F0F0F0Fu) + ((A0 >> 4) & 0x0F0F0F0Fu) + (B0 & 0x0F0F0F0Fu);
+				acc0 = fitq_fma_u8x4(xv, c0 + (((tp[fi0] >> fsh) & 0x03030303u) << 2), centre, acc0);
+				const uint32_t A1 = x1 * k0_c, B1 = x1 * k1_c;
+				const uint32_t c1 = (A1 & 0x0F0F0F0Fu) + ((A1 >> 4) & 0x0F0F0F0Fu) + (B1 & 0x0F0F0F0Fu);
+				acc1 = fitq_fma_u8x4(xv, c1 + (((tp[fi1] >> fsh) & 0x03030303u) << 2), centre, acc1);
+			}
+			return make_float2(acc0, acc1);
 		} else if constexpr (CODE == FITQ_CODE_T5) {
-			const uint32_t g  = step >> 3;
-			const uint32_t s  = step & 7u;
+			const uint32_t g  = step0 >> 3;
+			const uint32_t s  = step0 & 7u;
 			const uint32_t fb = 16u + 3u * g;
 			uint32_t fi0 = fb, sh0 = 0u, m0 = 0x07070707u;
 			uint32_t fi1 = fb, sh1 = 0u, m1 = 0u;
@@ -532,136 +796,292 @@ __device__ __forceinline__ float fitq_dot_packed_lane(const uint32_t *tp,
 				fi0 = fb + 1u; sh0 = 7u; m0 = 0x01010101u;
 				fi1 = fb + 2u; sh1 = 5u; m1 = 0x06060606u;
 			}
-			const bool two_words = (s >= 6u);
-			for (uint32_t jt = 0u; jt < n_ktiles; jt++, tp += w_words) {
-				const uint32_t a  = tp[wi];
-				const uint32_t x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
-				const uint32_t A  = x * k0_c;
-				const uint32_t B  = x * k1_c;
-				const uint32_t cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
-				uint32_t       fv = (tp[fi0] >> sh0) & m0;
-				if (two_words)
-					fv |= (tp[fi1] >> sh1) & m1;
-				const uint32_t qw = (cv << 2) + 7u * fv;
-				const float4   xv = x4[(jt << 2) | cg];
-				acc = fmaf(xv.x, static_cast<float>(qw & 0xFFu)         - centre, acc);
-				acc = fmaf(xv.y, static_cast<float>((qw >> 8) & 0xFFu)  - centre, acc);
-				acc = fmaf(xv.z, static_cast<float>((qw >> 16) & 0xFFu) - centre, acc);
-				acc = fmaf(xv.w, static_cast<float>((qw >> 24) & 0xFFu) - centre, acc);
+			const bool     two_words = (s >= 6u);
+			const uint32_t fi0_r1    = fi0 + 12u;
+			const uint32_t fi1_r1    = fi1 + 12u;
+			for (; jt + n_sg < n_ktiles; jt += jt_step, tp += step2_w) {
+				const uint32_t *tp1  = tp + step1_w;
+				const uint32_t  a0_0 = tp[wi0];
+				const uint32_t  a1_0 = tp[wi1];
+				const uint32_t  b0_0 = (bo == 0u) ? 0u : tp[wn0];
+				const uint32_t  b1_0 = (bo == 0u) ? 0u : tp[wn1];
+				const uint32_t  f0a  = tp[fi0];
+				const uint32_t  f0b  = two_words ? tp[fi1] : 0u;
+				const uint32_t  f1a  = tp[fi0_r1];
+				const uint32_t  f1b  = two_words ? tp[fi1_r1] : 0u;
+				const float4    xv0  = x4[(jt << 2) | cg];
+				const uint32_t  a0_1 = tp1[wi0];
+				const uint32_t  a1_1 = tp1[wi1];
+				const uint32_t  b0_1 = (bo == 0u) ? 0u : tp1[wn0];
+				const uint32_t  b1_1 = (bo == 0u) ? 0u : tp1[wn1];
+				const uint32_t  g0a  = tp1[fi0];
+				const uint32_t  g0b  = two_words ? tp1[fi1] : 0u;
+				const uint32_t  g1a  = tp1[fi0_r1];
+				const uint32_t  g1b  = two_words ? tp1[fi1_r1] : 0u;
+				const float4    xv1  = x4[((jt + n_sg) << 2) | cg];
+
+				const uint32_t x0_0 = (bo == 0u) ? a0_0 : ((a0_0 << bo) | (b0_0 >> rsh));
+				const uint32_t A0_0 = x0_0 * k0_c, B0_0 = x0_0 * k1_c;
+				const uint32_t c0_0 = (A0_0 & 0x0F0F0F0Fu) + ((A0_0 >> 4) & 0x0F0F0F0Fu) + (B0_0 & 0x0F0F0F0Fu);
+				const uint32_t fv0_0 = ((f0a >> sh0) & m0) | (two_words ? ((f0b >> sh1) & m1) : 0u);
+				acc0 = fitq_fma_u8x4(xv0, (c0_0 << 2) + 7u * fv0_0, centre, acc0);
+
+				const uint32_t x1_0 = (bo == 0u) ? a1_0 : ((a1_0 << bo) | (b1_0 >> rsh));
+				const uint32_t A1_0 = x1_0 * k0_c, B1_0 = x1_0 * k1_c;
+				const uint32_t c1_0 = (A1_0 & 0x0F0F0F0Fu) + ((A1_0 >> 4) & 0x0F0F0F0Fu) + (B1_0 & 0x0F0F0F0Fu);
+				const uint32_t fv1_0 = ((f1a >> sh0) & m0) | (two_words ? ((f1b >> sh1) & m1) : 0u);
+				acc1 = fitq_fma_u8x4(xv0, (c1_0 << 2) + 7u * fv1_0, centre, acc1);
+
+				const uint32_t x0_1 = (bo == 0u) ? a0_1 : ((a0_1 << bo) | (b0_1 >> rsh));
+				const uint32_t A0_1 = x0_1 * k0_c, B0_1 = x0_1 * k1_c;
+				const uint32_t c0_1 = (A0_1 & 0x0F0F0F0Fu) + ((A0_1 >> 4) & 0x0F0F0F0Fu) + (B0_1 & 0x0F0F0F0Fu);
+				const uint32_t fv0_1 = ((g0a >> sh0) & m0) | (two_words ? ((g0b >> sh1) & m1) : 0u);
+				acc0 = fitq_fma_u8x4(xv1, (c0_1 << 2) + 7u * fv0_1, centre, acc0);
+
+				const uint32_t x1_1 = (bo == 0u) ? a1_1 : ((a1_1 << bo) | (b1_1 >> rsh));
+				const uint32_t A1_1 = x1_1 * k0_c, B1_1 = x1_1 * k1_c;
+				const uint32_t c1_1 = (A1_1 & 0x0F0F0F0Fu) + ((A1_1 >> 4) & 0x0F0F0F0Fu) + (B1_1 & 0x0F0F0F0Fu);
+				const uint32_t fv1_1 = ((g1a >> sh0) & m0) | (two_words ? ((g1b >> sh1) & m1) : 0u);
+				acc1 = fitq_fma_u8x4(xv1, (c1_1 << 2) + 7u * fv1_1, centre, acc1);
 			}
-			return acc;
+			if (jt < n_ktiles) {
+				const uint32_t a0  = tp[wi0];
+				const uint32_t a1  = tp[wi1];
+				const uint32_t x0  = (bo == 0u) ? a0 : ((a0 << bo) | (tp[wn0] >> rsh));
+				const uint32_t x1  = (bo == 0u) ? a1 : ((a1 << bo) | (tp[wn1] >> rsh));
+				const float4   xv  = x4[(jt << 2) | cg];
+				const uint32_t A0  = x0 * k0_c, B0 = x0 * k1_c;
+				const uint32_t c0  = (A0 & 0x0F0F0F0Fu) + ((A0 >> 4) & 0x0F0F0F0Fu) + (B0 & 0x0F0F0F0Fu);
+				uint32_t       fv0 = (tp[fi0] >> sh0) & m0;
+				if (two_words) fv0 |= (tp[fi1] >> sh1) & m1;
+				acc0 = fitq_fma_u8x4(xv, (c0 << 2) + 7u * fv0, centre, acc0);
+				const uint32_t A1  = x1 * k0_c, B1 = x1 * k1_c;
+				const uint32_t c1  = (A1 & 0x0F0F0F0Fu) + ((A1 >> 4) & 0x0F0F0F0Fu) + (B1 & 0x0F0F0F0Fu);
+				uint32_t       fv1 = (tp[fi0_r1] >> sh0) & m0;
+				if (two_words) fv1 |= (tp[fi1_r1] >> sh1) & m1;
+				acc1 = fitq_fma_u8x4(xv, (c1 << 2) + 7u * fv1, centre, acc1);
+			}
+			return make_float2(acc0, acc1);
 		} else {
 			/* FITQ_CODE_T6 */
-			const uint32_t fi  = 16u + (step >> 1);
-			const uint32_t fsh = (step & 1u) << 2;
-			for (uint32_t jt = 0u; jt < n_ktiles; jt++, tp += w_words) {
-				const uint32_t a  = tp[wi];
-				const uint32_t x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
-				const uint32_t A  = x * k0_c;
-				const uint32_t B  = x * k1_c;
-				const uint32_t cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
-				const uint32_t fv = (tp[fi] >> fsh) & 0x0F0F0F0Fu;
-				const uint32_t qw = (cv << 2) + 3u * fv;
-				const float4   xv = x4[(jt << 2) | cg];
-				acc = fmaf(xv.x, static_cast<float>(qw & 0xFFu)         - centre, acc);
-				acc = fmaf(xv.y, static_cast<float>((qw >> 8) & 0xFFu)  - centre, acc);
-				acc = fmaf(xv.z, static_cast<float>((qw >> 16) & 0xFFu) - centre, acc);
-				acc = fmaf(xv.w, static_cast<float>((qw >> 24) & 0xFFu) - centre, acc);
+			const uint32_t fi0 = 16u + (step0 >> 1);
+			const uint32_t fi1 = fi0 + 16u;
+			const uint32_t fsh = (step0 & 1u) << 2;
+			for (; jt + n_sg < n_ktiles; jt += jt_step, tp += step2_w) {
+				const uint32_t *tp1  = tp + step1_w;
+				const uint32_t  a0_0 = tp[wi0];
+				const uint32_t  a1_0 = tp[wi1];
+				const uint32_t  b0_0 = (bo == 0u) ? 0u : tp[wn0];
+				const uint32_t  b1_0 = (bo == 0u) ? 0u : tp[wn1];
+				const uint32_t  f0_0 = tp[fi0];
+				const uint32_t  f1_0 = tp[fi1];
+				const float4    xv0  = x4[(jt << 2) | cg];
+				const uint32_t  a0_1 = tp1[wi0];
+				const uint32_t  a1_1 = tp1[wi1];
+				const uint32_t  b0_1 = (bo == 0u) ? 0u : tp1[wn0];
+				const uint32_t  b1_1 = (bo == 0u) ? 0u : tp1[wn1];
+				const uint32_t  f0_1 = tp1[fi0];
+				const uint32_t  f1_1 = tp1[fi1];
+				const float4    xv1  = x4[((jt + n_sg) << 2) | cg];
+
+				const uint32_t x0_0 = (bo == 0u) ? a0_0 : ((a0_0 << bo) | (b0_0 >> rsh));
+				const uint32_t A0_0 = x0_0 * k0_c, B0_0 = x0_0 * k1_c;
+				const uint32_t c0_0 = (A0_0 & 0x0F0F0F0Fu) + ((A0_0 >> 4) & 0x0F0F0F0Fu) + (B0_0 & 0x0F0F0F0Fu);
+				acc0 = fitq_fma_u8x4(xv0, (c0_0 << 2) + 3u * ((f0_0 >> fsh) & 0x0F0F0F0Fu), centre, acc0);
+
+				const uint32_t x1_0 = (bo == 0u) ? a1_0 : ((a1_0 << bo) | (b1_0 >> rsh));
+				const uint32_t A1_0 = x1_0 * k0_c, B1_0 = x1_0 * k1_c;
+				const uint32_t c1_0 = (A1_0 & 0x0F0F0F0Fu) + ((A1_0 >> 4) & 0x0F0F0F0Fu) + (B1_0 & 0x0F0F0F0Fu);
+				acc1 = fitq_fma_u8x4(xv0, (c1_0 << 2) + 3u * ((f1_0 >> fsh) & 0x0F0F0F0Fu), centre, acc1);
+
+				const uint32_t x0_1 = (bo == 0u) ? a0_1 : ((a0_1 << bo) | (b0_1 >> rsh));
+				const uint32_t A0_1 = x0_1 * k0_c, B0_1 = x0_1 * k1_c;
+				const uint32_t c0_1 = (A0_1 & 0x0F0F0F0Fu) + ((A0_1 >> 4) & 0x0F0F0F0Fu) + (B0_1 & 0x0F0F0F0Fu);
+				acc0 = fitq_fma_u8x4(xv1, (c0_1 << 2) + 3u * ((f0_1 >> fsh) & 0x0F0F0F0Fu), centre, acc0);
+
+				const uint32_t x1_1 = (bo == 0u) ? a1_1 : ((a1_1 << bo) | (b1_1 >> rsh));
+				const uint32_t A1_1 = x1_1 * k0_c, B1_1 = x1_1 * k1_c;
+				const uint32_t c1_1 = (A1_1 & 0x0F0F0F0Fu) + ((A1_1 >> 4) & 0x0F0F0F0Fu) + (B1_1 & 0x0F0F0F0Fu);
+				acc1 = fitq_fma_u8x4(xv1, (c1_1 << 2) + 3u * ((f1_1 >> fsh) & 0x0F0F0F0Fu), centre, acc1);
 			}
-			return acc;
+			if (jt < n_ktiles) {
+				const uint32_t a0 = tp[wi0];
+				const uint32_t a1 = tp[wi1];
+				const uint32_t x0 = (bo == 0u) ? a0 : ((a0 << bo) | (tp[wn0] >> rsh));
+				const uint32_t x1 = (bo == 0u) ? a1 : ((a1 << bo) | (tp[wn1] >> rsh));
+				const float4   xv = x4[(jt << 2) | cg];
+				const uint32_t A0 = x0 * k0_c, B0 = x0 * k1_c;
+				const uint32_t c0 = (A0 & 0x0F0F0F0Fu) + ((A0 >> 4) & 0x0F0F0F0Fu) + (B0 & 0x0F0F0F0Fu);
+				acc0 = fitq_fma_u8x4(xv, (c0 << 2) + 3u * ((tp[fi0] >> fsh) & 0x0F0F0F0Fu), centre, acc0);
+				const uint32_t A1 = x1 * k0_c, B1 = x1 * k1_c;
+				const uint32_t c1 = (A1 & 0x0F0F0F0Fu) + ((A1 >> 4) & 0x0F0F0F0Fu) + (B1 & 0x0F0F0F0Fu);
+				acc1 = fitq_fma_u8x4(xv, (c1 << 2) + 3u * ((tp[fi1] >> fsh) & 0x0F0F0F0Fu), centre, acc1);
+			}
+			return make_float2(acc0, acc1);
 		}
 	}
 }
 
-__device__ __forceinline__ void fitq_dot_8rows_wave32(const uint8_t  *W,
-						      const uint16_t *s_row,
-						      const float    *x_rot,
-						      float          *out_ptr,
-						      const float    *bias,
-						      uint32_t        add_bias_now,
-						      uint32_t        row0,
-						      uint32_t        out_row0,
-						      uint32_t        K,
-						      uint32_t        w_row_bytes,
-						      uint32_t        kind,
-						      uint32_t        code,
-						      float           unit_f32,
-						      uint32_t        w_words,
-						      uint32_t        lane)
+__device__ __forceinline__ void fitq_dot_16rows_wg(const uint8_t  *W,
+						   const uint16_t *s_row,
+						   const float    *x_rot,
+						   float          *out_ptr,
+						   const float    *bias,
+						   uint32_t        add_bias_now,
+						   uint32_t        row0,
+						   uint32_t        out_row0,
+						   uint32_t        K,
+						   uint32_t        w_row_bytes,
+						   uint32_t        kind,
+						   uint32_t        code,
+						   float           unit_f32,
+						   uint32_t        w_words,
+						   uint32_t        sg,
+						   uint32_t        n_sg,
+						   uint32_t        lane,
+						   float          *sh_acc)
 {
 	const uint32_t local_r     = lane >> 2; /* 0..7 */
 	const uint32_t cg          = lane & 3u; /* 0..3 */
-	const uint32_t r           = row0 + local_r;
+	const uint32_t tid         = (sg << 5) | lane;
 	const bool     x_aligned16 = (reinterpret_cast<uintptr_t>(x_rot) & 15u) == 0u;
-	float          acc         = 0.0f;
+	float2         acc         = make_float2(0.0f, 0.0f);
 
 	if (kind == FITQ_KIND_PACKED) {
 		const uint32_t  tr       = row0 >> 4;
-		const uint32_t  lr       = (row0 & 15u) + local_r;
-		const uint32_t  step     = (lr << 2) | cg;
+		const uint32_t  step0    = (local_r << 2) | cg;
 		const uint32_t  n_ktiles = K >> 4;
 		const uint32_t *tp       = reinterpret_cast<const uint32_t *>(W + static_cast<uint64_t>(tr) * w_row_bytes);
 		if (x_aligned16) {
 			const float4 *x4 = reinterpret_cast<const float4 *>(x_rot);
 			switch (code) {
-			case FITQ_CODE_T2:   acc = fitq_dot_packed_lane<FITQ_CODE_T2>(tp, x4, n_ktiles, step, cg);   break;
-			case FITQ_CODE_T2P5: acc = fitq_dot_packed_lane<FITQ_CODE_T2P5>(tp, x4, n_ktiles, step, cg); break;
-			case FITQ_CODE_T3:   acc = fitq_dot_packed_lane<FITQ_CODE_T3>(tp, x4, n_ktiles, step, cg);   break;
-			case FITQ_CODE_T3P5: acc = fitq_dot_packed_lane<FITQ_CODE_T3P5>(tp, x4, n_ktiles, step, cg); break;
-			case FITQ_CODE_T4:   acc = fitq_dot_packed_lane<FITQ_CODE_T4>(tp, x4, n_ktiles, step, cg);   break;
-			case FITQ_CODE_T5:   acc = fitq_dot_packed_lane<FITQ_CODE_T5>(tp, x4, n_ktiles, step, cg);   break;
-			default:             acc = fitq_dot_packed_lane<FITQ_CODE_T6>(tp, x4, n_ktiles, step, cg);   break;
+			case FITQ_CODE_T2:   acc = fitq_dot_packed_lane2<FITQ_CODE_T2>(tp, x4, n_ktiles, step0, cg, sg, n_sg);   break;
+			case FITQ_CODE_T2P5: acc = fitq_dot_packed_lane2<FITQ_CODE_T2P5>(tp, x4, n_ktiles, step0, cg, sg, n_sg); break;
+			case FITQ_CODE_T3:   acc = fitq_dot_packed_lane2<FITQ_CODE_T3>(tp, x4, n_ktiles, step0, cg, sg, n_sg);   break;
+			case FITQ_CODE_T3P5: acc = fitq_dot_packed_lane2<FITQ_CODE_T3P5>(tp, x4, n_ktiles, step0, cg, sg, n_sg); break;
+			case FITQ_CODE_T4:   acc = fitq_dot_packed_lane2<FITQ_CODE_T4>(tp, x4, n_ktiles, step0, cg, sg, n_sg);   break;
+			case FITQ_CODE_T5:   acc = fitq_dot_packed_lane2<FITQ_CODE_T5>(tp, x4, n_ktiles, step0, cg, sg, n_sg);   break;
+			default:             acc = fitq_dot_packed_lane2<FITQ_CODE_T6>(tp, x4, n_ktiles, step0, cg, sg, n_sg);   break;
 			}
 		} else {
-			const float centre = fitq_centre_f32(code);
-			for (uint32_t jt = 0u; jt < n_ktiles; jt++, tp += w_words) {
-				const uint32_t qw = fitq_decode_tile_step(tp, code, step);
-				const uint32_t k  = (jt << 4) + (cg << 2);
-				acc = fmaf(x_rot[k + 0u], static_cast<float>(qw & 0xFFu)         - centre, acc);
-				acc = fmaf(x_rot[k + 1u], static_cast<float>((qw >> 8) & 0xFFu)  - centre, acc);
-				acc = fmaf(x_rot[k + 2u], static_cast<float>((qw >> 16) & 0xFFu) - centre, acc);
-				acc = fmaf(x_rot[k + 3u], static_cast<float>((qw >> 24) & 0xFFu) - centre, acc);
+			const float    centre  = fitq_centre_f32(code);
+			const uint32_t step1   = step0 + 32u;
+			const uint32_t step_w  = w_words * n_sg;
+			tp += static_cast<uint64_t>(sg) * w_words;
+			for (uint32_t jt = sg; jt < n_ktiles; jt += n_sg, tp += step_w) {
+				const uint32_t qw0 = fitq_decode_tile_step(tp, code, step0);
+				const uint32_t qw1 = fitq_decode_tile_step(tp, code, step1);
+				const uint32_t k   = (jt << 4) + (cg << 2);
+				const float4   xv  = make_float4(x_rot[k + 0u], x_rot[k + 1u], x_rot[k + 2u], x_rot[k + 3u]);
+				acc.x = fitq_fma_u8x4(xv, qw0, centre, acc.x);
+				acc.y = fitq_fma_u8x4(xv, qw1, centre, acc.y);
 			}
 		}
-		acc = wave32_sum4(acc);
+	} else {
+		/* FITQ_KIND_PLAIN8: K % 16 == 0, R % 16 == 0, row_bytes == K */
+		const uint32_t r0      = row0 + local_r;
+		const uint32_t r1      = r0 + 8u;
+		const uchar4  *rp4_0   = reinterpret_cast<const uchar4 *>(W + static_cast<uint64_t>(r0) * w_row_bytes);
+		const uchar4  *rp4_1   = reinterpret_cast<const uchar4 *>(W + static_cast<uint64_t>(r1) * w_row_bytes);
+		const uint32_t n_vec4  = K >> 2;
+		const uint32_t g_step1 = n_sg << 2;
+		const uint32_t g_step2 = g_step1 << 1;
+		if (x_aligned16) {
+			const float4 *x4 = reinterpret_cast<const float4 *>(x_rot);
+			uint32_t      g  = (sg << 2) | cg;
+			for (; g + g_step1 < n_vec4; g += g_step2) {
+				const uchar4 u0_0 = rp4_0[g];
+				const uchar4 u1_0 = rp4_1[g];
+				const float4 xv0  = x4[g];
+				const uchar4 u0_1 = rp4_0[g + g_step1];
+				const uchar4 u1_1 = rp4_1[g + g_step1];
+				const float4 xv1  = x4[g + g_step1];
+				acc.x = fmaf(xv0.x, static_cast<float>(static_cast<int32_t>(u0_0.x) - 128), acc.x);
+				acc.x = fmaf(xv0.y, static_cast<float>(static_cast<int32_t>(u0_0.y) - 128), acc.x);
+				acc.x = fmaf(xv0.z, static_cast<float>(static_cast<int32_t>(u0_0.z) - 128), acc.x);
+				acc.x = fmaf(xv0.w, static_cast<float>(static_cast<int32_t>(u0_0.w) - 128), acc.x);
+				acc.y = fmaf(xv0.x, static_cast<float>(static_cast<int32_t>(u1_0.x) - 128), acc.y);
+				acc.y = fmaf(xv0.y, static_cast<float>(static_cast<int32_t>(u1_0.y) - 128), acc.y);
+				acc.y = fmaf(xv0.z, static_cast<float>(static_cast<int32_t>(u1_0.z) - 128), acc.y);
+				acc.y = fmaf(xv0.w, static_cast<float>(static_cast<int32_t>(u1_0.w) - 128), acc.y);
+				acc.x = fmaf(xv1.x, static_cast<float>(static_cast<int32_t>(u0_1.x) - 128), acc.x);
+				acc.x = fmaf(xv1.y, static_cast<float>(static_cast<int32_t>(u0_1.y) - 128), acc.x);
+				acc.x = fmaf(xv1.z, static_cast<float>(static_cast<int32_t>(u0_1.z) - 128), acc.x);
+				acc.x = fmaf(xv1.w, static_cast<float>(static_cast<int32_t>(u0_1.w) - 128), acc.x);
+				acc.y = fmaf(xv1.x, static_cast<float>(static_cast<int32_t>(u1_1.x) - 128), acc.y);
+				acc.y = fmaf(xv1.y, static_cast<float>(static_cast<int32_t>(u1_1.y) - 128), acc.y);
+				acc.y = fmaf(xv1.z, static_cast<float>(static_cast<int32_t>(u1_1.z) - 128), acc.y);
+				acc.y = fmaf(xv1.w, static_cast<float>(static_cast<int32_t>(u1_1.w) - 128), acc.y);
+			}
+			if (g < n_vec4) {
+				const uchar4 u0 = rp4_0[g];
+				const uchar4 u1 = rp4_1[g];
+				const float4 xv = x4[g];
+				acc.x = fmaf(xv.x, static_cast<float>(static_cast<int32_t>(u0.x) - 128), acc.x);
+				acc.x = fmaf(xv.y, static_cast<float>(static_cast<int32_t>(u0.y) - 128), acc.x);
+				acc.x = fmaf(xv.z, static_cast<float>(static_cast<int32_t>(u0.z) - 128), acc.x);
+				acc.x = fmaf(xv.w, static_cast<float>(static_cast<int32_t>(u0.w) - 128), acc.x);
+				acc.y = fmaf(xv.x, static_cast<float>(static_cast<int32_t>(u1.x) - 128), acc.y);
+				acc.y = fmaf(xv.y, static_cast<float>(static_cast<int32_t>(u1.y) - 128), acc.y);
+				acc.y = fmaf(xv.z, static_cast<float>(static_cast<int32_t>(u1.z) - 128), acc.y);
+				acc.y = fmaf(xv.w, static_cast<float>(static_cast<int32_t>(u1.w) - 128), acc.y);
+			}
+		} else {
+			for (uint32_t g = (sg << 2) | cg; g < n_vec4; g += g_step1) {
+				const uchar4   u0 = rp4_0[g];
+				const uchar4   u1 = rp4_1[g];
+				const uint32_t k  = g << 2;
+				const float4   xv = make_float4(x_rot[k + 0u], x_rot[k + 1u], x_rot[k + 2u], x_rot[k + 3u]);
+				acc.x = fmaf(xv.x, static_cast<float>(static_cast<int32_t>(u0.x) - 128), acc.x);
+				acc.x = fmaf(xv.y, static_cast<float>(static_cast<int32_t>(u0.y) - 128), acc.x);
+				acc.x = fmaf(xv.z, static_cast<float>(static_cast<int32_t>(u0.z) - 128), acc.x);
+				acc.x = fmaf(xv.w, static_cast<float>(static_cast<int32_t>(u0.w) - 128), acc.x);
+				acc.y = fmaf(xv.x, static_cast<float>(static_cast<int32_t>(u1.x) - 128), acc.y);
+				acc.y = fmaf(xv.y, static_cast<float>(static_cast<int32_t>(u1.y) - 128), acc.y);
+				acc.y = fmaf(xv.z, static_cast<float>(static_cast<int32_t>(u1.z) - 128), acc.y);
+				acc.y = fmaf(xv.w, static_cast<float>(static_cast<int32_t>(u1.w) - 128), acc.y);
+			}
+		}
+	}
+
+	acc.x = wave32_sum4(acc.x);
+	acc.y = wave32_sum4(acc.y);
+	if (n_sg == 1u) {
 		if (cg == 0u) {
-			float v = (acc * unit_f32) * f16_bits_to_f32(s_row[r]);
-			if (add_bias_now != 0u)
-				v += bias[r];
-			out_ptr[out_row0 + local_r] = v;
+			const uint32_t r0 = row0 + local_r;
+			const uint32_t r1 = r0 + 8u;
+			float v0 = (kind == FITQ_KIND_PACKED)
+					   ? ((acc.x * unit_f32) * f16_bits_to_f32(s_row[r0]))
+					   : (acc.x * f16_bits_to_f32(s_row[r0]));
+			float v1 = (kind == FITQ_KIND_PACKED)
+					   ? ((acc.y * unit_f32) * f16_bits_to_f32(s_row[r1]))
+					   : (acc.y * f16_bits_to_f32(s_row[r1]));
+			if (add_bias_now != 0u) {
+				v0 += bias[r0];
+				v1 += bias[r1];
+			}
+			out_ptr[out_row0 + local_r]      = v0;
+			out_ptr[out_row0 + local_r + 8u] = v1;
 		}
 		return;
 	}
 
-	/* FITQ_KIND_PLAIN8: K % 16 == 0, R % 16 == 0, row_bytes == K */
-	const uchar4  *rp4    = reinterpret_cast<const uchar4 *>(W + static_cast<uint64_t>(r) * w_row_bytes);
-	const uint32_t n_vec4 = K >> 2;
-	if (x_aligned16) {
-		const float4 *x4 = reinterpret_cast<const float4 *>(x_rot);
-		for (uint32_t g = cg; g < n_vec4; g += 4u) {
-			const uchar4 u4 = rp4[g];
-			const float4 xv = x4[g];
-			acc = fmaf(xv.x, static_cast<float>(static_cast<int32_t>(u4.x) - 128), acc);
-			acc = fmaf(xv.y, static_cast<float>(static_cast<int32_t>(u4.y) - 128), acc);
-			acc = fmaf(xv.z, static_cast<float>(static_cast<int32_t>(u4.z) - 128), acc);
-			acc = fmaf(xv.w, static_cast<float>(static_cast<int32_t>(u4.w) - 128), acc);
-		}
-	} else {
-		for (uint32_t g = cg; g < n_vec4; g += 4u) {
-			const uchar4   u4 = rp4[g];
-			const uint32_t k  = g << 2;
-			acc = fmaf(x_rot[k + 0u], static_cast<float>(static_cast<int32_t>(u4.x) - 128), acc);
-			acc = fmaf(x_rot[k + 1u], static_cast<float>(static_cast<int32_t>(u4.y) - 128), acc);
-			acc = fmaf(x_rot[k + 2u], static_cast<float>(static_cast<int32_t>(u4.z) - 128), acc);
-			acc = fmaf(x_rot[k + 3u], static_cast<float>(static_cast<int32_t>(u4.w) - 128), acc);
-		}
-	}
-	acc = wave32_sum4(acc);
 	if (cg == 0u) {
-		float v = acc * f16_bits_to_f32(s_row[r]);
+		sh_acc[(sg << 4) | local_r]        = acc.x;
+		sh_acc[(sg << 4) | (local_r + 8u)] = acc.y;
+	}
+	__syncthreads();
+	if (tid < 16u) {
+		float sum = sh_acc[tid];
+		for (uint32_t s = 1u; s < n_sg; s++)
+			sum += sh_acc[(s << 4) | tid];
+		const uint32_t r = row0 + tid;
+		float          v = (kind == FITQ_KIND_PACKED)
+					   ? ((sum * unit_f32) * f16_bits_to_f32(s_row[r]))
+					   : (sum * f16_bits_to_f32(s_row[r]));
 		if (add_bias_now != 0u)
 			v += bias[r];
-		out_ptr[out_row0 + local_r] = v;
+		out_ptr[out_row0 + tid] = v;
 	}
 }
 
@@ -786,13 +1206,14 @@ extern "C" __global__ __launch_bounds__(128) void matmul_fitq_gemv(
 	float         *yrow         = Y + static_cast<uint64_t>(tok) * R;
 	const uint32_t add_bias_now = (rot_out <= 1u) ? has_bias : 0u;
 
+	__shared__ float sh_acc[64];
 	if (kind == FITQ_KIND_PACKED) {
-		const uint32_t row0 = blockIdx.x * 8u;
+		const uint32_t row0 = blockIdx.x * 16u;
 		if (row0 >= R)
 			return;
-		fitq_dot_8rows_wave32(W, s_row, xrow, yrow, bias, add_bias_now,
-				      row0, row0, K, w_row_bytes,
-				      kind, code, unit_f32, w_words, lane);
+		fitq_dot_16rows_wg(W, s_row, xrow, yrow, bias, add_bias_now,
+				   row0, row0, K, w_row_bytes,
+				   kind, code, unit_f32, w_words, sg, blockDim.x >> 5, lane, sh_acc);
 		return;
 	}
 
@@ -813,6 +1234,256 @@ extern "C" __global__ __launch_bounds__(128) void matmul_fitq_gemv(
 /*    Grid: (ceil(R / 64), ceil(n_tokens / 64), 1), Block: (128, 1, 1)        */
 /* -------------------------------------------------------------------------- */
 
+/*
+ * Compile-time code-specialized 64 x 32 B-tile loader for FITQ_KIND_PACKED (n0 % 16 == 0).
+ * Because 128 threads step rr by +16 (4 iterations per thread), lr = rr & 15 and cg = tid & 7 are
+ * invariant across all 4 iterations: bit-extraction offsets and SWAR multipliers are hoisted once
+ * per thread, dequant uses a single FMA per element, and sh_B writes use 64-bit uint2 packs.
+ */
+template <uint32_t CODE>
+__device__ __forceinline__ void fitq_wmma_load_b_tile_packed_f16(
+	_Float16       *sh_B,
+	const uint8_t  *W,
+	const uint16_t *s_row,
+	uint32_t        n0,
+	uint32_t        R,
+	uint32_t        k0,
+	uint32_t        K,
+	uint32_t        w_row_bytes,
+	float           unit_f32,
+	uint32_t        tid)
+{
+	const uint32_t rr0 = tid >> 3; /* 0..15 */
+	const uint32_t cg  = tid & 7u; /* 0..7  */
+	const uint32_t c0  = cg << 2;
+	const uint32_t k   = k0 + c0;
+	if (k >= K) {
+		const uint2 z = make_uint2(0u, 0u);
+#pragma unroll
+		for (uint32_t it = 0u; it < 4u; it++) {
+			const uint32_t rr = rr0 + (it << 4);
+			__builtin_memcpy(sh_B + rr * WMMA_LDS + c0, &z, sizeof(z));
+		}
+		return;
+	}
+
+	constexpr uint32_t w_words = (CODE == FITQ_CODE_T2)   ? 16u :
+				     (CODE == FITQ_CODE_T2P5) ? 20u :
+				     (CODE == FITQ_CODE_T3)   ? 24u :
+				     (CODE == FITQ_CODE_T3P5) ? 28u :
+				     (CODE == FITQ_CODE_T4)   ? 32u :
+				     (CODE == FITQ_CODE_T5)   ? 40u : 48u;
+	constexpr float centre = (CODE <= FITQ_CODE_T3)   ? (32347.0f * (1.0f / 256.0f)) :
+				 (CODE == FITQ_CODE_T3P5) ? (5376.0f  * (1.0f / 256.0f)) :
+				 (CODE == FITQ_CODE_T4)   ? (7296.0f  * (1.0f / 256.0f)) :
+				 (CODE == FITQ_CODE_T5)   ? (29312.0f * (1.0f / 256.0f)) :
+							    (28800.0f * (1.0f / 256.0f));
+
+	const uint32_t cg4  = cg & 3u;
+	const uint32_t step = (rr0 << 2) | cg4;
+	const uint32_t jt   = k >> 4;
+	const uint8_t *tp_bytes = W + static_cast<uint64_t>(n0 >> 4) * w_row_bytes +
+				  static_cast<uint64_t>(jt) * w_words * 4ull;
+
+	if constexpr (CODE <= FITQ_CODE_T3) {
+		constexpr uint32_t kS = (CODE == FITQ_CODE_T2) ? 8u : ((CODE == FITQ_CODE_T2P5) ? 10u : 12u);
+		constexpr uint32_t B  = w_words << 5;
+		const uint32_t e      = (step + 1u) * kS;
+		const uint32_t start  = (e >= 32u) ? (e - 32u) : (e + B - 32u);
+		const uint32_t wi     = start >> 5;
+		const uint32_t bo     = start & 31u;
+		const uint32_t wn     = (wi + 1u == w_words) ? 0u : (wi + 1u);
+		const uint32_t rsh    = 32u - bo;
+		const uint32_t syav_k = kFitqHipSyavK[cg4];
+#pragma unroll
+		for (uint32_t it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
+			const uint32_t rr  = rr0 + (it << 4);
+			const uint32_t r   = n0 + rr;
+			_Float16      *dst = sh_B + rr * WMMA_LDS + c0;
+			if (r >= R) {
+				const uint2 z = make_uint2(0u, 0u);
+				__builtin_memcpy(dst, &z, sizeof(z));
+				continue;
+			}
+			const uint32_t *tp = reinterpret_cast<const uint32_t *>(tp_bytes);
+			const uint32_t  a  = tp[wi];
+			const uint32_t  x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+			const uint32_t  r1 = x * syav_k;
+			const uint32_t  y  = r1 & 0x87878787u;
+			const uint32_t  qw = (y + (y << 4)) + r1;
+			const float     sc = unit_f32 * f16_bits_to_f32(s_row[r]);
+			const float     bc = -centre * sc;
+			uint2 pk;
+			pk.x = wmma_pack2<_Float16>(fmaf(static_cast<float>(qw & 0xFFu), sc, bc),
+						    fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc));
+			pk.y = wmma_pack2<_Float16>(fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc),
+						    fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc));
+			__builtin_memcpy(dst, &pk, sizeof(pk));
+		}
+	} else if constexpr (CODE == FITQ_CODE_T3P5) {
+		const uint32_t e     = (step + 1u) * 6u;
+		const uint32_t start = (e >= 24u) ? (e - 24u) : (e + 360u);
+		const uint32_t wi    = start >> 5;
+		const uint32_t bo    = start & 31u;
+		const uint32_t wn    = (wi + 1u == 12u) ? 0u : (wi + 1u);
+		const uint32_t k0_c  = kFitqHipK0[cg4];
+		const uint32_t fi    = 12u + (step >> 2);
+		const uint32_t fsh   = cg4 << 1;
+#pragma unroll
+		for (uint32_t it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
+			const uint32_t rr  = rr0 + (it << 4);
+			const uint32_t r   = n0 + rr;
+			_Float16      *dst = sh_B + rr * WMMA_LDS + c0;
+			if (r >= R) {
+				const uint2 z = make_uint2(0u, 0u);
+				__builtin_memcpy(dst, &z, sizeof(z));
+				continue;
+			}
+			const uint32_t *tp = reinterpret_cast<const uint32_t *>(tp_bytes);
+			const uint32_t  a  = tp[wi];
+			const uint32_t  x  = (bo <= 8u)
+						     ? ((a >> (8u - bo)) & 0xFFFFFFu)
+						     : (((a << (bo - 8u)) | (tp[wn] >> (40u - bo))) & 0xFFFFFFu);
+			const uint32_t  A  = x * k0_c;
+			const uint32_t  cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
+			const uint32_t  fv = (tp[fi] >> fsh) & 0x03030303u;
+			const uint32_t  qw = cv + (fv << 2);
+			const float     sc = unit_f32 * f16_bits_to_f32(s_row[r]);
+			const float     bc = -centre * sc;
+			uint2 pk;
+			pk.x = wmma_pack2<_Float16>(fmaf(static_cast<float>(qw & 0xFFu), sc, bc),
+						    fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc));
+			pk.y = wmma_pack2<_Float16>(fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc),
+						    fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc));
+			__builtin_memcpy(dst, &pk, sizeof(pk));
+		}
+	} else {
+		const uint32_t e     = (step + 1u) << 3;
+		const uint32_t start = (e >= 32u) ? (e - 32u) : (e + 480u);
+		const uint32_t wi    = start >> 5;
+		const uint32_t bo    = start & 31u;
+		const uint32_t wn    = (wi + 1u) & 15u;
+		const uint32_t rsh   = 32u - bo;
+		const uint32_t k0_c  = kFitqHipK0[cg4];
+		const uint32_t k1_c  = kFitqHipK1[cg4];
+
+		if constexpr (CODE == FITQ_CODE_T4) {
+			const uint32_t fi  = 16u + (step >> 2);
+			const uint32_t fsh = cg4 << 1;
+#pragma unroll
+			for (uint32_t it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
+				const uint32_t rr  = rr0 + (it << 4);
+				const uint32_t r   = n0 + rr;
+				_Float16      *dst = sh_B + rr * WMMA_LDS + c0;
+				if (r >= R) {
+					const uint2 z = make_uint2(0u, 0u);
+					__builtin_memcpy(dst, &z, sizeof(z));
+					continue;
+				}
+				const uint32_t *tp = reinterpret_cast<const uint32_t *>(tp_bytes);
+				const uint32_t  a  = tp[wi];
+				const uint32_t  x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+				const uint32_t  A  = x * k0_c;
+				const uint32_t  B  = x * k1_c;
+				const uint32_t  cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+				const uint32_t  fv = (tp[fi] >> fsh) & 0x03030303u;
+				const uint32_t  qw = cv + (fv << 2);
+				const float     sc = unit_f32 * f16_bits_to_f32(s_row[r]);
+				const float     bc = -centre * sc;
+				uint2 pk;
+				pk.x = wmma_pack2<_Float16>(fmaf(static_cast<float>(qw & 0xFFu), sc, bc),
+							    fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc));
+				pk.y = wmma_pack2<_Float16>(fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc),
+							    fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc));
+				__builtin_memcpy(dst, &pk, sizeof(pk));
+			}
+		} else if constexpr (CODE == FITQ_CODE_T5) {
+			const uint32_t g   = step >> 3;
+			const uint32_t s   = step & 7u;
+			const uint32_t fb  = 16u + 3u * g;
+			uint32_t fi0 = fb, sh0 = 0u, m0 = 0x07070707u;
+			uint32_t fi1 = fb, sh1 = 0u, m1 = 0u;
+			if (s == 1u) {
+				sh0 = 3u;
+			} else if (s == 2u) {
+				fi0 = fb + 1u;
+			} else if (s == 3u) {
+				fi0 = fb + 1u; sh0 = 3u;
+			} else if (s == 4u) {
+				fi0 = fb + 2u;
+			} else if (s == 5u) {
+				fi0 = fb + 2u; sh0 = 3u;
+			} else if (s == 6u) {
+				sh0 = 6u; m0 = 0x03030303u;
+				fi1 = fb + 1u; sh1 = 4u; m1 = 0x04040404u;
+			} else if (s == 7u) {
+				fi0 = fb + 1u; sh0 = 7u; m0 = 0x01010101u;
+				fi1 = fb + 2u; sh1 = 5u; m1 = 0x06060606u;
+			}
+			const bool two_words = (s >= 6u);
+#pragma unroll
+			for (uint32_t it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
+				const uint32_t rr  = rr0 + (it << 4);
+				const uint32_t r   = n0 + rr;
+				_Float16      *dst = sh_B + rr * WMMA_LDS + c0;
+				if (r >= R) {
+					const uint2 z = make_uint2(0u, 0u);
+					__builtin_memcpy(dst, &z, sizeof(z));
+					continue;
+				}
+				const uint32_t *tp = reinterpret_cast<const uint32_t *>(tp_bytes);
+				const uint32_t  a  = tp[wi];
+				const uint32_t  x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+				const uint32_t  A  = x * k0_c;
+				const uint32_t  B  = x * k1_c;
+				const uint32_t  cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+				uint32_t        fv = (tp[fi0] >> sh0) & m0;
+				if (two_words)
+					fv |= (tp[fi1] >> sh1) & m1;
+				const uint32_t  qw = (cv << 2) + 7u * fv;
+				const float     sc = unit_f32 * f16_bits_to_f32(s_row[r]);
+				const float     bc = -centre * sc;
+				uint2 pk;
+				pk.x = wmma_pack2<_Float16>(fmaf(static_cast<float>(qw & 0xFFu), sc, bc),
+							    fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc));
+				pk.y = wmma_pack2<_Float16>(fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc),
+							    fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc));
+				__builtin_memcpy(dst, &pk, sizeof(pk));
+			}
+		} else {
+			const uint32_t fi  = 16u + (step >> 1);
+			const uint32_t fsh = (step & 1u) << 2;
+#pragma unroll
+			for (uint32_t it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
+				const uint32_t rr  = rr0 + (it << 4);
+				const uint32_t r   = n0 + rr;
+				_Float16      *dst = sh_B + rr * WMMA_LDS + c0;
+				if (r >= R) {
+					const uint2 z = make_uint2(0u, 0u);
+					__builtin_memcpy(dst, &z, sizeof(z));
+					continue;
+				}
+				const uint32_t *tp = reinterpret_cast<const uint32_t *>(tp_bytes);
+				const uint32_t  a  = tp[wi];
+				const uint32_t  x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
+				const uint32_t  A  = x * k0_c;
+				const uint32_t  B  = x * k1_c;
+				const uint32_t  cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+				const uint32_t  fv = (tp[fi] >> fsh) & 0x0F0F0F0Fu;
+				const uint32_t  qw = (cv << 2) + 3u * fv;
+				const float     sc = unit_f32 * f16_bits_to_f32(s_row[r]);
+				const float     bc = -centre * sc;
+				uint2 pk;
+				pk.x = wmma_pack2<_Float16>(fmaf(static_cast<float>(qw & 0xFFu), sc, bc),
+							    fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc));
+				pk.y = wmma_pack2<_Float16>(fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc),
+							    fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc));
+				__builtin_memcpy(dst, &pk, sizeof(pk));
+			}
+		}
+	}
+}
+
 __device__ __forceinline__ void fitq_wmma_load_b_tile_f16(
 	_Float16       *sh_B,
 	const uint8_t  *W,
@@ -828,6 +1499,18 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_f16(
 	uint32_t        w_words,
 	uint32_t        tid)
 {
+	if (kind == FITQ_KIND_PACKED && (n0 & 15u) == 0u) {
+		switch (code) {
+		case FITQ_CODE_T2:   fitq_wmma_load_b_tile_packed_f16<FITQ_CODE_T2>(sh_B, W, s_row, n0, R, k0, K, w_row_bytes, unit_f32, tid);   return;
+		case FITQ_CODE_T2P5: fitq_wmma_load_b_tile_packed_f16<FITQ_CODE_T2P5>(sh_B, W, s_row, n0, R, k0, K, w_row_bytes, unit_f32, tid); return;
+		case FITQ_CODE_T3:   fitq_wmma_load_b_tile_packed_f16<FITQ_CODE_T3>(sh_B, W, s_row, n0, R, k0, K, w_row_bytes, unit_f32, tid);   return;
+		case FITQ_CODE_T3P5: fitq_wmma_load_b_tile_packed_f16<FITQ_CODE_T3P5>(sh_B, W, s_row, n0, R, k0, K, w_row_bytes, unit_f32, tid); return;
+		case FITQ_CODE_T4:   fitq_wmma_load_b_tile_packed_f16<FITQ_CODE_T4>(sh_B, W, s_row, n0, R, k0, K, w_row_bytes, unit_f32, tid);   return;
+		case FITQ_CODE_T5:   fitq_wmma_load_b_tile_packed_f16<FITQ_CODE_T5>(sh_B, W, s_row, n0, R, k0, K, w_row_bytes, unit_f32, tid);   return;
+		default:             fitq_wmma_load_b_tile_packed_f16<FITQ_CODE_T6>(sh_B, W, s_row, n0, R, k0, K, w_row_bytes, unit_f32, tid);   return;
+		}
+	}
+
 	/* 128 threads cooperatively decode 64 rows x 8 groups of 4 cols = 512 4-element groups. */
 	const float centre = (kind == FITQ_KIND_PACKED || kind == FITQ_KIND_PACKEDROW)
 				     ? fitq_centre_f32(code)
@@ -863,10 +1546,12 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_f16(
 			const uint32_t qw   = (piece_vals == 256u)
 						      ? fitq_decode_tile_step(wp, code, step)
 						      : fitq_decode_ring_step(wp, code, piece_vals, step);
-			v0 = ((static_cast<float>(qw & 0xFFu) - centre) * unit_f32) * sr;
-			v1 = ((static_cast<float>((qw >> 8) & 0xFFu) - centre) * unit_f32) * sr;
-			v2 = ((static_cast<float>((qw >> 16) & 0xFFu) - centre) * unit_f32) * sr;
-			v3 = ((static_cast<float>((qw >> 24) & 0xFFu) - centre) * unit_f32) * sr;
+			const float sc = unit_f32 * sr;
+			const float bc = -centre * sc;
+			v0 = fmaf(static_cast<float>(qw & 0xFFu), sc, bc);
+			v1 = fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc);
+			v2 = fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc);
+			v3 = fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc);
 		} else {
 			const uint32_t  tr   = r >> 4;
 			const uint32_t  lr   = r & 15u;
@@ -875,10 +1560,12 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_f16(
 			const uint32_t *tp   = reinterpret_cast<const uint32_t *>(
 				W + static_cast<uint64_t>(tr) * w_row_bytes + static_cast<uint64_t>(jt) * w_words * 4ull);
 			const uint32_t qw = fitq_decode_tile_step(tp, code, step);
-			v0 = ((static_cast<float>(qw & 0xFFu) - centre) * unit_f32) * sr;
-			v1 = ((static_cast<float>((qw >> 8) & 0xFFu) - centre) * unit_f32) * sr;
-			v2 = ((static_cast<float>((qw >> 16) & 0xFFu) - centre) * unit_f32) * sr;
-			v3 = ((static_cast<float>((qw >> 24) & 0xFFu) - centre) * unit_f32) * sr;
+			const float sc = unit_f32 * sr;
+			const float bc = -centre * sc;
+			v0 = fmaf(static_cast<float>(qw & 0xFFu), sc, bc);
+			v1 = fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc);
+			v2 = fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc);
+			v3 = fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc);
 		}
 		uint2 pk;
 		pk.x = wmma_pack2<_Float16>(v0, v1);
@@ -972,27 +1659,46 @@ extern "C" __global__ __launch_bounds__(256) void fitq_rotate_in_moe(
 					: (X_in + static_cast<uint64_t>(tok_offset + tok_local) * K);
 	float         *orow   = X_rot + static_cast<uint64_t>(out_elem_offset) + static_cast<uint64_t>(local_tk) * K;
 
+	const uint32_t tg_size = blockDim.x;
 	if (rot_in <= 1u) {
 		if (blockIdx.x == 0u) {
-			for (uint32_t i = tid; i < K; i += 256u)
+			for (uint32_t i = tid; i < K; i += tg_size)
 				orow[i] = xrow[i];
 		}
 		return;
 	}
 
-	const uint32_t  n_blocks = K / rot_in;
-	const uint32_t *si       = reinterpret_cast<const uint32_t *>(
+	const uint32_t *si = reinterpret_cast<const uint32_t *>(
 		reinterpret_cast<const uint8_t *>(sign_in) + static_cast<uint64_t>(local_exp) * si_exp_stride);
-	__shared__ float sh[4096];
+	if (rot_in <= 128u) {
+		const uint32_t n_chunks = (K + 127u) >> 7;
+		const uint32_t n_waves  = tg_size >> 5;
+		const uint32_t sg       = tid >> 5;
+		const uint32_t lane     = tid & 31u;
+		for (uint32_t c = blockIdx.x * n_waves + sg; c < n_chunks; c += gridDim.x * n_waves) {
+			const uint32_t b0 = c << 7;
+			float          v[4];
+#pragma unroll
+			for (uint32_t i = 0u; i < 4u; i++) {
+				const uint32_t k = b0 + (lane << 2) + i;
+				v[i] = (k < K) ? (xrow[k] * fitq_sign_bit(si, k)) : 0.0f;
+			}
+			fitq_wave32_fwht_4(v, rot_in, lane);
+#pragma unroll
+			for (uint32_t i = 0u; i < 4u; i++) {
+				const uint32_t k = b0 + (lane << 2) + i;
+				if (k < K)
+					orow[k] = v[i];
+			}
+		}
+		return;
+	}
+
+	extern __shared__ float sh[];
+	const uint32_t n_blocks = K / rot_in;
 	for (uint32_t blk_idx = blockIdx.x; blk_idx < n_blocks; blk_idx += gridDim.x) {
 		const uint32_t b0 = blk_idx * rot_in;
-		for (uint32_t i = tid; i < rot_in; i += 256u) {
-			const uint32_t k = b0 + i;
-			sh[i] = xrow[k] * fitq_sign_bit(si, k);
-		}
-		fitq_lds_fwht(sh, rot_in, tid, 256u);
-		for (uint32_t i = tid; i < rot_in; i += 256u)
-			orow[b0 + i] = sh[i];
+		fitq_lds_fwht_large_store(sh, xrow, si, orow, b0, rot_in, 1u, tid, tg_size);
 		__syncthreads();
 	}
 }
@@ -1041,41 +1747,32 @@ __device__ __forceinline__ void fitq_resolve_expert(
 	}
 }
 
-/* Apply in-workgroup H_{rot_out} + out_signs on sh[0..127] split into 128/rot_out sub-blocks. */
-__device__ __forceinline__ void fitq_lds_rot_out_128(
-	float          *sh,
+/* In-register H_{rot_out} + out_signs on 4 elements per lane (128 elements/wave32). */
+__device__ __forceinline__ void fitq_wave32_rot_out_128(
+	float          (&v)[4],
 	const uint32_t *out_signs,
 	uint32_t        row_base,
 	uint32_t        total_rows,
 	uint32_t        rot_out,
-	uint32_t        tid)
+	uint32_t        lane)
 {
 	if (rot_out <= 1u)
 		return;
-	const uint32_t mask    = rot_out - 1u;
-	const uint32_t in_sub  = tid & mask;
-	const uint32_t sub_off = tid & ~mask;
-	for (uint32_t h = 1u; h < rot_out; h <<= 1) {
-		__syncthreads();
-		if ((in_sub & h) == 0u) {
-			const float a = sh[sub_off + in_sub];
-			const float b = sh[sub_off + in_sub + h];
-			sh[sub_off + in_sub]     = a + b;
-			sh[sub_off + in_sub + h] = a - b;
-		}
+	fitq_wave32_fwht_4(v, rot_out, lane);
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		const uint32_t r = row_base + (lane << 2) + i;
+		if (r < total_rows)
+			v[i] *= fitq_sign_bit(out_signs, r);
 	}
-	__syncthreads();
-	if (row_base + tid < total_rows)
-		sh[tid] = sh[tid] * rsqrtf(static_cast<float>(rot_out)) * fitq_sign_bit(out_signs, row_base + tid);
-	__syncthreads();
 }
 
 /* -------------------------------------------------------------------------- */
 /* 7a. High-occupancy MoE gate+up raw GEMV -> raw_out[local_tk, 2 * R]        */
-/*     Grid: ((2 * R) / 8, n_tokens * top_k, 1), Block: (32, 1, 1)            */
+/*     Grid: ((2 * R) / 16, n_tokens * top_k, 1), Block: (32 or 128, 1, 1)    */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ __launch_bounds__(32) void moe_gate_up_gemv_fitq(
+extern "C" __global__ __launch_bounds__(128) void moe_gate_up_gemv_fitq(
 	const float    *X_rot,
 	const uint8_t  *gate_w,
 	const uint16_t *gate_s,
@@ -1109,7 +1806,7 @@ extern "C" __global__ __launch_bounds__(32) void moe_gate_up_gemv_fitq(
 	const uint32_t local_tk = blockIdx.y;
 	if (local_tk >= n_tokens * top_k)
 		return;
-	const uint32_t row0       = blockIdx.x * 8u;
+	const uint32_t row0       = blockIdx.x * 16u;
 	const uint32_t total_rows = 2u * R;
 	if (row0 >= total_rows)
 		return;
@@ -1120,8 +1817,8 @@ extern "C" __global__ __launch_bounds__(32) void moe_gate_up_gemv_fitq(
 	if (exp_id < static_cast<int32_t>(exp_start) || exp_id >= static_cast<int32_t>(exp_end))
 		return;
 	const uint32_t local_exp = static_cast<uint32_t>(exp_id) - exp_start;
+	const uint32_t sg        = threadIdx.x >> 5;
 	const uint32_t lane      = threadIdx.x & 31u;
-
 	const bool     use_up   = (fused_gate_up == 0u) && (row0 >= R);
 	const uint32_t mat_row0 = use_up ? (row0 - R) : row0;
 	const float   *xrow     = (x_is_per_token != 0u)
@@ -1148,17 +1845,18 @@ extern "C" __global__ __launch_bounds__(32) void moe_gate_up_gemv_fitq(
 							static_cast<uint64_t>(local_exp) * u_s_stride);
 	}
 
+	__shared__ float sh_acc[64];
 	float *dst_row = raw_out + static_cast<uint64_t>(local_tk) * total_rows;
-	fitq_dot_8rows_wave32(ew, es, xrow, dst_row, dst_row, 0u,
-			      mat_row0, row0, K, erb, ek, ec, eunit, eww, lane);
+	fitq_dot_16rows_wg(ew, es, xrow, dst_row, dst_row, 0u,
+			   mat_row0, row0, K, erb, ek, ec, eunit, eww, sg, blockDim.x >> 5, lane, sh_acc);
 }
 
 /* -------------------------------------------------------------------------- */
 /* 7b. L2-resident MoE gate+up rot_out + SwiGLU epilogue                      */
-/*     Grid: (ceil(R / 128), n_tokens * top_k, 1), Block: (128, 1, 1)         */
+/*     Grid: (ceil(R / 128), n_tokens * top_k, 1), Block: (32, 1, 1)          */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_fitq(
+extern "C" __global__ __launch_bounds__(32) void moe_gate_up_swiglu_fitq(
 	const float    *raw_in,
 	const uint8_t  *gate_w,
 	const uint16_t *gate_s,
@@ -1215,7 +1913,6 @@ extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_fitq(
 	if (b0 >= R)
 		return;
 
-	const uint32_t tid = threadIdx.x;
 	const uint8_t *gw  = nullptr;
 	uint32_t       gk = 0u, gc = 0u, gro = 1u, grb = 0u, gww = 0u;
 	float          gunit = 1.0f;
@@ -1242,52 +1939,65 @@ extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_fitq(
 	const float   *src_row    = raw_in + static_cast<uint64_t>(local_tk) * total_rows;
 	const uint32_t up_row_off = R;
 	const uint32_t up_delta   = (fused_gate_up != 0u && uro > 1u) ? (up_row_off & (uro - 1u)) : 0u;
-
-	__shared__ float sh_g[128];
-	__shared__ float sh_u[128];
-
+	const uint32_t lane = threadIdx.x & 31u;
 	if (up_delta == 0u) {
-		const uint32_t r = b0 + tid;
-		sh_g[tid] = (r < R) ? src_row[r] : 0.0f;
-		sh_u[tid] = (r < R) ? src_row[up_row_off + r] : 0.0f;
-		__syncthreads();
-		fitq_lds_rot_out_128(sh_g, gso, b0, R, gro, tid);
-		fitq_lds_rot_out_128(sh_u, uso, (fused_gate_up != 0u) ? (up_row_off + b0) : b0,
-				     (fused_gate_up != 0u) ? total_rows : R, uro, tid);
-		if (r < R)
-			moe_act[static_cast<uint64_t>(global_tk) * R + r] = silu_f32(sh_g[tid]) * sh_u[tid];
+		float vg[4], vu[4];
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t r = b0 + (lane << 2) + i;
+			vg[i] = (r < R) ? src_row[r] : 0.0f;
+			vu[i] = (r < R) ? src_row[up_row_off + r] : 0.0f;
+		}
+		fitq_wave32_rot_out_128(vg, gso, b0, R, gro, lane);
+		fitq_wave32_rot_out_128(vu, uso, (fused_gate_up != 0u) ? (up_row_off + b0) : b0,
+					(fused_gate_up != 0u) ? total_rows : R, uro, lane);
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t r = b0 + (lane << 2) + i;
+			if (r < R)
+				moe_act[static_cast<uint64_t>(global_tk) * R + r] = silu_f32(vg[i]) * vu[i];
+		}
 		return;
 	}
 
 	/* Fused gate_up where rot_out crosses the gate/up boundary (R % rot_out != 0). */
-	const uint32_t rg = b0 + tid;
-	sh_g[tid] = (rg < total_rows) ? src_row[rg] : 0.0f;
-	__syncthreads();
-	fitq_lds_rot_out_128(sh_g, gso, b0, total_rows, gro, tid);
-	const float g_val = sh_g[tid];
-	__syncthreads();
-
+	float          vg[4], u0[4], u1[4];
 	const uint32_t u_aligned = (up_row_off + b0) & ~(uro - 1u);
-	const uint32_t r0        = u_aligned + tid;
-	const uint32_t r1        = u_aligned + 128u + tid;
-	sh_g[tid] = (r0 < total_rows) ? src_row[r0] : 0.0f;
-	sh_u[tid] = (r1 < total_rows) ? src_row[r1] : 0.0f;
-	__syncthreads();
-	fitq_lds_rot_out_128(sh_g, uso, u_aligned, total_rows, uro, tid);
-	fitq_lds_rot_out_128(sh_u, uso, u_aligned + 128u, total_rows, uro, tid);
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		const uint32_t rg = b0 + (lane << 2) + i;
+		const uint32_t r0 = u_aligned + (lane << 2) + i;
+		const uint32_t r1 = u_aligned + 128u + (lane << 2) + i;
+		vg[i] = (rg < total_rows) ? src_row[rg] : 0.0f;
+		u0[i] = (r0 < total_rows) ? src_row[r0] : 0.0f;
+		u1[i] = (r1 < total_rows) ? src_row[r1] : 0.0f;
+	}
+	fitq_wave32_rot_out_128(vg, gso, b0, total_rows, gro, lane);
+	fitq_wave32_rot_out_128(u0, uso, u_aligned, total_rows, uro, lane);
+	fitq_wave32_rot_out_128(u1, uso, u_aligned + 128u, total_rows, uro, lane);
 
-	const uint32_t u_idx = up_delta + tid;
-	const float    u_val = (u_idx < 128u) ? sh_g[u_idx] : sh_u[u_idx - 128u];
-	if (rg < R)
-		moe_act[static_cast<uint64_t>(global_tk) * R + rg] = silu_f32(g_val) * u_val;
+	__shared__ float sh_u[256];
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		sh_u[(lane << 2) + i]        = u0[i];
+		sh_u[128u + (lane << 2) + i] = u1[i];
+	}
+	__syncthreads();
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		const uint32_t rg = b0 + (lane << 2) + i;
+		if (rg < R)
+			moe_act[static_cast<uint64_t>(global_tk) * R + rg] =
+				silu_f32(vg[i]) * sh_u[up_delta + (lane << 2) + i];
+	}
 }
 
 /* -------------------------------------------------------------------------- */
 /* 8a. High-occupancy MoE down raw GEMV -> raw_out[local_tk, R]               */
-/*     Grid: (R / 8, n_tokens * top_k, 1), Block: (32, 1, 1)                  */
+/*     Grid: (R / 16, n_tokens * top_k, 1), Block: (32 or 128, 1, 1)          */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ __launch_bounds__(32) void moe_down_gemv_fitq(
+extern "C" __global__ __launch_bounds__(128) void moe_down_gemv_fitq(
 	const float    *act_rot,
 	const uint8_t  *down_w,
 	const uint16_t *down_s,
@@ -1311,7 +2021,7 @@ extern "C" __global__ __launch_bounds__(32) void moe_down_gemv_fitq(
 	const uint32_t local_tk = blockIdx.y;
 	if (local_tk >= n_tokens * top_k)
 		return;
-	const uint32_t row0 = blockIdx.x * 8u;
+	const uint32_t row0 = blockIdx.x * 16u;
 	if (row0 >= R)
 		return;
 	const uint32_t tok_local = local_tk / top_k;
@@ -1321,8 +2031,8 @@ extern "C" __global__ __launch_bounds__(32) void moe_down_gemv_fitq(
 	if (exp_id < static_cast<int32_t>(exp_start) || exp_id >= static_cast<int32_t>(exp_end))
 		return;
 	const uint32_t local_exp = static_cast<uint32_t>(exp_id) - exp_start;
+	const uint32_t sg        = threadIdx.x >> 5;
 	const uint32_t lane      = threadIdx.x & 31u;
-
 	const uint8_t *dw = nullptr;
 	uint32_t       dk = 0u, dc = 0u, dro = 1u, drb = 0u, dww = 0u;
 	float          dunit = 1.0f;
@@ -1334,17 +2044,18 @@ extern "C" __global__ __launch_bounds__(32) void moe_down_gemv_fitq(
 
 	const uint32_t act_tk  = (act_is_global_tk != 0u) ? global_tk : local_tk;
 	const float   *xrow    = act_rot + static_cast<uint64_t>(act_tk) * K;
+	__shared__ float sh_acc[64];
 	float         *dst_row = raw_out + static_cast<uint64_t>(local_tk) * R;
-	fitq_dot_8rows_wave32(dw, ds, xrow, dst_row, dst_row, 0u,
-			      row0, row0, K, drb, dk, dc, dunit, dww, lane);
+	fitq_dot_16rows_wg(dw, ds, xrow, dst_row, dst_row, 0u,
+			   row0, row0, K, drb, dk, dc, dunit, dww, sg, blockDim.x >> 5, lane, sh_acc);
 }
 
 /* -------------------------------------------------------------------------- */
 /* 8b. L2-resident MoE down rot_out + atomic-free weighted reduction          */
-/*     Grid: (ceil(R / 128), n_tokens, 1), Block: (128, 1, 1)                 */
+/*     Grid: (ceil(R / 128), n_tokens, 1), Block: (32, 1, 1)                  */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ __launch_bounds__(128) void moe_down_weighted_reduce_fitq(
+extern "C" __global__ __launch_bounds__(32) void moe_down_weighted_reduce_fitq(
 	const float    *raw_in,
 	const uint8_t  *down_w,
 	const uint16_t *down_s,
@@ -1379,12 +2090,9 @@ extern "C" __global__ __launch_bounds__(128) void moe_down_weighted_reduce_fitq(
 	if (b0 >= R)
 		return;
 
-	const uint32_t tid        = threadIdx.x;
+	const uint32_t lane       = threadIdx.x & 31u;
 	const uint32_t tok_global = tok_offset + tok_local;
-	const uint32_t r          = b0 + tid;
-
-	__shared__ float sh[128];
-	float            accum = 0.0f;
+	float          accum[4]   = {0.0f, 0.0f, 0.0f, 0.0f};
 
 	for (uint32_t slot = 0u; slot < top_k; slot++) {
 		const uint32_t global_tk = tok_global * top_k + slot;
@@ -1404,15 +2112,25 @@ extern "C" __global__ __launch_bounds__(128) void moe_down_weighted_reduce_fitq(
 									 static_cast<uint64_t>(local_exp) * so_stride);
 
 		const float *src_row = raw_in + static_cast<uint64_t>(local_tk) * R;
-		sh[tid] = (r < R) ? src_row[r] : 0.0f;
-		__syncthreads();
-		fitq_lds_rot_out_128(sh, dso, b0, R, dro, tid);
-		accum += expert_weights[global_tk] * sh[tid];
-		__syncthreads();
+		float        v[4];
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t r = b0 + (lane << 2) + i;
+			v[i] = (r < R) ? src_row[r] : 0.0f;
+		}
+		fitq_wave32_rot_out_128(v, dso, b0, R, dro, lane);
+		const float ew = expert_weights[global_tk];
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++)
+			accum[i] = fmaf(ew, v[i], accum[i]);
 	}
 
-	if (r < R)
-		out_buf[static_cast<uint64_t>(tok_global) * R + r] = accum;
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		const uint32_t r = b0 + (lane << 2) + i;
+		if (r < R)
+			out_buf[static_cast<uint64_t>(tok_global) * R + r] = accum[i];
+	}
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1455,24 +2173,42 @@ extern "C" __global__ __launch_bounds__(256) void fitq_rotate_in_grouped(
 	const uint32_t *si     = reinterpret_cast<const uint32_t *>(
 		reinterpret_cast<const uint8_t *>(sign_in) + static_cast<uint64_t>(td.local_exp) * si_exp_stride);
 
-	__shared__ float sh[4096];
+	extern __shared__ float sh[];
+	const uint32_t tg_size = blockDim.x;
+	const uint32_t n_waves = tg_size >> 5;
+	const uint32_t sg      = tid >> 5;
+	const uint32_t lane    = tid & 31u;
 	for (uint32_t row = blockIdx.x; row < td.m_len; row += gridDim.x) {
 		const uint32_t m    = td.m_start + row;
 		const float   *xrow = sorted_x + static_cast<uint64_t>(m) * K;
 		float         *orow = X_rot + static_cast<uint64_t>(out_elem_offset) + static_cast<uint64_t>(m) * K;
 		if (rot_in <= 1u) {
-			for (uint32_t i = tid; i < K; i += 256u)
+			for (uint32_t i = tid; i < K; i += tg_size)
 				orow[i] = xrow[i];
 			continue;
 		}
-		for (uint32_t b0 = 0u; b0 < K; b0 += rot_in) {
-			for (uint32_t i = tid; i < rot_in; i += 256u) {
-				const uint32_t k = b0 + i;
-				sh[i] = xrow[k] * fitq_sign_bit(si, k);
+		if (rot_in <= 128u) {
+			const uint32_t n_chunks = (K + 127u) >> 7;
+			for (uint32_t c = sg; c < n_chunks; c += n_waves) {
+				const uint32_t b0 = c << 7;
+				float          v[4];
+#pragma unroll
+				for (uint32_t i = 0u; i < 4u; i++) {
+					const uint32_t k = b0 + (lane << 2) + i;
+					v[i] = (k < K) ? (xrow[k] * fitq_sign_bit(si, k)) : 0.0f;
+				}
+				fitq_wave32_fwht_4(v, rot_in, lane);
+#pragma unroll
+				for (uint32_t i = 0u; i < 4u; i++) {
+					const uint32_t k = b0 + (lane << 2) + i;
+					if (k < K)
+						orow[k] = v[i];
+				}
 			}
-			fitq_lds_fwht(sh, rot_in, tid, 256u);
-			for (uint32_t i = tid; i < rot_in; i += 256u)
-				orow[b0 + i] = sh[i];
+			continue;
+		}
+		for (uint32_t b0 = 0u; b0 < K; b0 += rot_in) {
+			fitq_lds_fwht_large_store(sh, xrow, si, orow, b0, rot_in, 1u, tid, tg_size);
 			__syncthreads();
 		}
 	}
@@ -1543,6 +2279,25 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_fitq_wmma(
 	__shared__ _Float16 sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
 	__shared__ _Float16 sh_Bg[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
 	__shared__ _Float16 sh_Bu[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+
+	const bool fuse_swiglu = (up_x_elem_offset == 0u) &&
+				 ((g_flags & FITQ_FLAG_MIXED_EXP) == 0u) &&
+				 ((u_flags & FITQ_FLAG_MIXED_EXP) == 0u) &&
+				 (gro <= 1u) && (uro <= 1u);
+	if (fuse_swiglu) {
+		hip_wmma_gemm2_swiglu_block_lds<_Float16>(
+			sh_A, sh_Bg, sh_Bu,
+			Xg, td.m_len, K, dst_g, R, n0, R,
+			[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+				fitq_wmma_load_b_tile_f16(sh_B, gw, gs, n0, R, k0, K,
+							  grb, gk, gc, gunit, gww, tid);
+			},
+			[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+				fitq_wmma_load_b_tile_f16(sh_B, uw, us, ur0, u_row_lim, k0, K,
+							  urb, uk, uc, uunit, uww, tid);
+			});
+		return;
+	}
 
 	if (up_x_elem_offset == 0u) {
 		hip_wmma_gemm2_dual_block_lds<_Float16>(
@@ -1635,20 +2390,26 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_swiglu_epi
 
 	const uint32_t u_sign_base  = (fused_gate_up != 0u) ? (R + b0) : b0;
 	const uint32_t u_total_rows = (fused_gate_up != 0u) ? (2u * R) : R;
-	const uint32_t r            = b0 + tid;
+	const uint32_t sg           = tid >> 5;
+	const uint32_t lane         = tid & 31u;
 
-	__shared__ float sh_g[128];
-	__shared__ float sh_u[128];
-	for (uint32_t row = 0u; row < td.m_len; row++) {
+	for (uint32_t row = sg; row < td.m_len; row += 4u) {
 		const uint64_t row_off = static_cast<uint64_t>(td.m_start + row) * R;
-		sh_g[tid] = (r < R) ? sorted_act[row_off + r] : 0.0f;
-		sh_u[tid] = (r < R) ? raw_up[row_off + r] : 0.0f;
-		__syncthreads();
-		fitq_lds_rot_out_128(sh_g, gso, b0, R, gro, tid);
-		fitq_lds_rot_out_128(sh_u, uso, u_sign_base, u_total_rows, uro, tid);
-		if (r < R)
-			sorted_act[row_off + r] = silu_f32(sh_g[tid]) * sh_u[tid];
-		__syncthreads();
+		float          vg[4], vu[4];
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t r = b0 + (lane << 2) + i;
+			vg[i] = (r < R) ? sorted_act[row_off + r] : 0.0f;
+			vu[i] = (r < R) ? raw_up[row_off + r] : 0.0f;
+		}
+		fitq_wave32_rot_out_128(vg, gso, b0, R, gro, lane);
+		fitq_wave32_rot_out_128(vu, uso, u_sign_base, u_total_rows, uro, lane);
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t r = b0 + (lane << 2) + i;
+			if (r < R)
+				sorted_act[row_off + r] = silu_f32(vg[i]) * vu[i];
+		}
 	}
 }
 
@@ -1733,16 +2494,23 @@ extern "C" __global__ __launch_bounds__(128) void fitq_rotate_out_grouped(
 	const uint32_t *dso = reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(down_so) +
 								 static_cast<uint64_t>(td.local_exp) * so_stride);
 
-	const uint32_t r = b0 + tid;
-	__shared__ float sh[128];
-	for (uint32_t row = 0u; row < td.m_len; row++) {
+	const uint32_t sg   = tid >> 5;
+	const uint32_t lane = tid & 31u;
+	for (uint32_t row = sg; row < td.m_len; row += 4u) {
 		const uint64_t row_off = static_cast<uint64_t>(td.m_start + row) * R;
-		sh[tid] = (r < R) ? sorted_out[row_off + r] : 0.0f;
-		__syncthreads();
-		fitq_lds_rot_out_128(sh, dso, b0, R, dro, tid);
-		if (r < R)
-			sorted_out[row_off + r] = sh[tid];
-		__syncthreads();
+		float          v[4];
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t r = b0 + (lane << 2) + i;
+			v[i] = (r < R) ? sorted_out[row_off + r] : 0.0f;
+		}
+		fitq_wave32_rot_out_128(v, dso, b0, R, dro, lane);
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t r = b0 + (lane << 2) + i;
+			if (r < R)
+				sorted_out[row_off + r] = v[i];
+		}
 	}
 }
 
