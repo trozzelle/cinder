@@ -11,6 +11,7 @@
 #include "cli/cinder_doctor.h"
 #include "cli/cinder_models.h"
 #include "cli/cinder_paths.h"
+#include "cli/cinder_router.h"
 #include "cli/cinder_scope.h"
 #include "cli/cinder_service.h"
 #include "json.h"
@@ -35,7 +36,7 @@ void print_usage()
 		"Usage: cinder <command> [args...]\n"
 		"\n"
 		"Inference & Chat:\n"
-		"  serve   [MODEL] [flags...]    Start OpenAI/Anthropic-compatible HTTP/SSE server\n"
+		"  serve   [MODEL|--router] ...  Start OpenAI/Anthropic HTTP/SSE server (single-model or --router)\n"
 		"  chat    <MODEL|--url U> ...   Interactive streaming chat (managed server or --url)\n"
 		"  infer   [MODEL] [flags...]    Run single-shot / parity CLI inference\n"
 		"  scope   <subcmd> [...]        Cinder Scope: status, switch, traces, experts, import, concept, jlens, jobs\n"
@@ -299,8 +300,15 @@ int main(int argc, char **argv)
 	}
 	if (cmd == "--version" || cmd == "-V" || cmd == "version")
 		return cmd_version(paths, sub_args);
-	if (cmd == "serve")
+	if (cmd == "serve") {
+		for (const auto &a : sub_args) {
+			if (a == "--")
+				break;
+			if (a == "--router" || a == "--router-config" || a.rfind("--router-config=", 0u) == 0u)
+				return cmd_serve_router(paths, sub_args);
+		}
 		return cmd_engine_passthrough(paths, "cinder-serve", sub_args);
+	}
 	if (cmd == "chat")
 		return cmd_chat(paths, sub_args);
 	if (cmd == "infer")
