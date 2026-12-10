@@ -242,14 +242,6 @@ int main(int argc, char **argv)
 			std::fprintf(stderr, "Error: %s\n", ferr.c_str());
 			return 1;
 		}
-		bool     hip_online = false;
-		uint64_t hip_total  = 0u;
-		uint64_t hip_free   = 0u;
-		const bool skip_hip = sopts.engine.auto_mode &&
-				      sopts.engine.auto_policy == AutoPolicy::MetalOnly;
-		if (!skip_hip)
-			hip_online = probe_hip_device_vram(sopts.engine.hip_lib_path, hip_total, hip_free);
-		const HardwareProfile hw = detect_host_hardware_profile(hip_online, hip_total, hip_free, 0u);
 		FitRequest freq;
 		freq.policy                = sopts.engine.auto_policy;
 		freq.mode_explicit         = !sopts.engine.auto_mode;
@@ -260,14 +252,41 @@ int main(int argc, char **argv)
 		freq.kv_type_v             = sopts.engine.kv_type_v;
 		freq.hip_vram_budget_gb    = sopts.engine.hip_vram_budget_gb;
 		freq.metal_vram_budget_gb  = sopts.engine.metal_vram_budget_gb;
+		bool need_hip_probe = sopts.engine.auto_mode
+					      ? (sopts.engine.auto_policy != AutoPolicy::MetalOnly)
+					      : false;
 		if (!sopts.engine.auto_mode) {
-			freq.has_first_gpu  = true;
-			freq.first_gpu      = static_cast<FitGpuChoice>(sopts.engine.first_gpu);
-			freq.has_second_gpu = true;
-			freq.second_gpu     = static_cast<FitGpuChoice>(sopts.engine.second_gpu);
-			freq.split_layer    = sopts.engine.split_layer;
-			freq.expert_ratio   = sopts.engine.expert_ratio;
+			if (sopts.engine.mode == ExecMode::PrefillDecode) {
+				freq.has_first_gpu  = true;
+				freq.first_gpu      = static_cast<FitGpuChoice>(sopts.engine.prefill_gpu);
+				freq.has_second_gpu = true;
+				freq.second_gpu     = static_cast<FitGpuChoice>(sopts.engine.decode_gpu);
+			} else if (sopts.engine.mode == ExecMode::Speculative) {
+				freq.has_first_gpu  = true;
+				freq.first_gpu      = static_cast<FitGpuChoice>(sopts.engine.target_gpu);
+				freq.has_second_gpu = true;
+				freq.second_gpu     = static_cast<FitGpuChoice>(sopts.engine.draft_gpu);
+			} else {
+				freq.has_first_gpu  = true;
+				freq.first_gpu      = static_cast<FitGpuChoice>(sopts.engine.first_gpu);
+				freq.has_second_gpu = true;
+				freq.second_gpu     = static_cast<FitGpuChoice>(sopts.engine.second_gpu);
+			}
+			freq.split_layer  = sopts.engine.split_layer;
+			freq.expert_ratio = sopts.engine.expert_ratio;
+			if (sopts.engine.mode == ExecMode::SingleHip ||
+			    ((sopts.engine.mode == ExecMode::LayerSplit || sopts.engine.mode == ExecMode::ExpertSplit ||
+			      sopts.engine.mode == ExecMode::PrefillDecode || sopts.engine.mode == ExecMode::Speculative) &&
+			     (freq.first_gpu == FitGpuChoice::Hip || freq.second_gpu == FitGpuChoice::Hip))) {
+				need_hip_probe = true;
+			}
 		}
+		bool     hip_online = false;
+		uint64_t hip_total  = 0u;
+		uint64_t hip_free   = 0u;
+		if (need_hip_probe)
+			hip_online = probe_hip_device_vram(sopts.engine.hip_lib_path, hip_total, hip_free);
+		const HardwareProfile hw = detect_host_hardware_profile(hip_online, hip_total, hip_free, 0u);
 		const FitPlan plan = plan_model_fit(fp, hw, freq);
 		const std::string out = json_output
 						? (format_fit_plan_json(fp, hw, plan) + "\n")

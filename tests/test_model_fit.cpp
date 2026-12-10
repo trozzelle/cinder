@@ -298,6 +298,36 @@ void test_round1_regressions()
 		assert(plan.first_gpu == FitGpuChoice::Metal && plan.second_gpu == FitGpuChoice::Cpu);
 		assert(plan.split_layer == 12u);
 		assert(plan.hip_bytes == 0u && plan.metal_bytes > 0u);
+		assert(plan.reason.find("Metal layers 0..11") != std::string::npos);
+		assert(plan.reason.find("CPU layers 12..31") != std::string::npos);
+	}
+
+	/* 4b. Explicit PrefillDecode Metal+Metal exceeding summed Metal budget must not fit. */
+	{
+		const HardwareProfile hw = make_mac64_r9700(false);
+		const ModelFootprint fp = make_dense(30u); /* 30 GiB * 2 = 60 GiB > ~43.2 GiB Metal budget */
+		FitRequest req;
+		req.mode_explicit  = true;
+		req.explicit_mode  = FitExecMode::PrefillDecode;
+		req.has_first_gpu  = true;
+		req.first_gpu      = FitGpuChoice::Metal;
+		req.has_second_gpu = true;
+		req.second_gpu     = FitGpuChoice::Metal;
+		assert(!plan_model_fit(fp, hw, req).fits);
+	}
+
+	/* 4c. Explicit expert_ratio uses lround matching DualGpuEngine::resolve_hip_experts. */
+	{
+		const HardwareProfile hw = make_mac64_r9700(true);
+		ModelFootprint fp = make_moe(4u, 16u);
+		fp.n_experts = 16u;
+		FitRequest req;
+		req.mode_explicit = true;
+		req.explicit_mode = FitExecMode::ExpertSplit;
+		req.expert_ratio  = 0.05f; /* 0.05 * 16 = 0.8 -> lround = 1 expert */
+		const FitPlan plan = plan_model_fit(fp, hw, req);
+		assert(plan.fits);
+		assert(plan.expert_ratio > 0.06f && plan.expert_ratio < 0.07f);
 	}
 
 	/* 5. Non-fitting text output omits misleading default mode arrow. */

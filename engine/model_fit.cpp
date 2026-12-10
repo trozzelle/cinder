@@ -222,13 +222,20 @@ bool try_expert_split(const ModelFootprint &fp,
 	}
 
 	/* Snap ratio to whole expert granularity matching DualGpuEngine::resolve_hip_experts (cap n_experts - 1). */
+	const bool explicit_ratio = (req.mode_explicit && std::isfinite(req.expert_ratio) && req.expert_ratio > 0.0f);
 	float ratio = static_cast<float>(raw_ratio);
 	uint64_t second_exp_bytes = static_cast<uint64_t>(std::floor(raw_ratio * static_cast<double>(fp.routed_expert_bytes)));
 	if (fp.n_experts >= 2u) {
-		uint32_t sec_exps = static_cast<uint32_t>(std::floor(raw_ratio * static_cast<double>(fp.n_experts)));
-		if (sec_exps == 0u)
-			return false;
-		sec_exps = std::min(sec_exps, fp.n_experts - 1u);
+		uint32_t sec_exps = 0u;
+		if (explicit_ratio) {
+			long rounded = std::lround(raw_ratio * static_cast<double>(fp.n_experts));
+			sec_exps = static_cast<uint32_t>(std::clamp<long>(rounded, 1l, static_cast<long>(fp.n_experts - 1u)));
+		} else {
+			sec_exps = static_cast<uint32_t>(std::floor(raw_ratio * static_cast<double>(fp.n_experts)));
+			if (sec_exps == 0u)
+				return false;
+			sec_exps = std::min(sec_exps, fp.n_experts - 1u);
+		}
 		ratio = static_cast<float>(sec_exps) / static_cast<float>(fp.n_experts);
 		second_exp_bytes = (fp.routed_expert_bytes * static_cast<uint64_t>(sec_exps)) / fp.n_experts;
 	}
@@ -361,6 +368,16 @@ bool try_layer_split(const ModelFootprint &fp,
 	return true;
 }
 
+const char *fit_gpu_display_name(FitGpuChoice g)
+{
+	switch (g) {
+	case FitGpuChoice::Hip:   return "R9700";
+	case FitGpuChoice::Metal: return "Metal";
+	case FitGpuChoice::Cpu:   return "CPU";
+	}
+	return "Metal";
+}
+
 std::string build_success_reason(AutoPolicy policy, bool explicit_mode, const ModelFootprint &fp, const FitPlan &p)
 {
 	std::ostringstream os;
@@ -370,6 +387,13 @@ std::string build_success_reason(AutoPolicy policy, bool explicit_mode, const Mo
 		os << auto_policy_name(policy);
 	os << ": " << fmt_gib(fp.total_weight_bytes) << " weights, ctx " << p.resolved_context_len << " -> "
 	   << fit_exec_mode_name(p.chosen_mode);
+	auto dev_bytes_str = [&](FitGpuChoice g) -> std::string {
+		if (g == FitGpuChoice::Hip)
+			return fmt_gib(p.hip_bytes);
+		if (g == FitGpuChoice::Metal)
+			return fmt_gib(p.metal_bytes);
+		return "host RAM";
+	};
 	if (p.chosen_mode == FitExecMode::SingleHip) {
 		os << " (R9700 " << fmt_gib(p.hip_bytes) << " / " << fmt_gib(p.hip_budget_bytes) << ")";
 	} else if (p.chosen_mode == FitExecMode::SingleMetal) {
@@ -377,13 +401,22 @@ std::string build_success_reason(AutoPolicy policy, bool explicit_mode, const Mo
 	} else if (p.chosen_mode == FitExecMode::ExpertSplit) {
 		char pct[16];
 		std::snprintf(pct, sizeof(pct), "%.0f%%", p.expert_ratio * 100.0f);
-		os << " (Metal trunk " << fmt_gib(p.metal_bytes) << " / " << fmt_gib(p.metal_budget_bytes)
-		   << ", R9700 " << pct << " experts " << fmt_gib(p.hip_bytes) << " / "
-		   << fmt_gib(p.hip_budget_bytes) << ")";
+		os << " (" << fit_gpu_display_name(p.first_gpu) << " trunk " << dev_bytes_str(p.first_gpu);
+		if (p.first_gpu == FitGpuChoice::Metal)
+			os << " / " << fmt_gib(p.metal_budget_bytes);
+		else if (p.first_gpu == FitGpuChoice::Hip)
+			os << " / " << fmt_gib(p.hip_budget_bytes);
+		os << ", " << fit_gpu_display_name(p.second_gpu) << " " << pct << " experts " << dev_bytes_str(p.second_gpu);
+		if (p.second_gpu == FitGpuChoice::Metal)
+			os << " / " << fmt_gib(p.metal_budget_bytes);
+		else if (p.second_gpu == FitGpuChoice::Hip)
+			os << " / " << fmt_gib(p.hip_budget_bytes);
+		os << ")";
 	} else if (p.chosen_mode == FitExecMode::LayerSplit) {
-		os << " (R9700 layers 0.." << (p.split_layer > 0u ? p.split_layer - 1u : 0u) << " "
-		   << fmt_gib(p.hip_bytes) << ", Metal layers " << p.split_layer << ".."
-		   << (fp.n_layers > 0u ? fp.n_layers - 1u : 0u) << " " << fmt_gib(p.metal_bytes) << ")";
+		os << " (" << fit_gpu_display_name(p.first_gpu) << " layers 0.."
+		   << (p.split_layer > 0u ? p.split_layer - 1u : 0u) << " " << dev_bytes_str(p.first_gpu)
+		   << ", " << fit_gpu_display_name(p.second_gpu) << " layers " << p.split_layer << ".."
+		   << (fp.n_layers > 0u ? fp.n_layers - 1u : 0u) << " " << dev_bytes_str(p.second_gpu) << ")";
 	}
 	return os.str();
 }
@@ -725,13 +758,21 @@ FitPlan plan_model_fit(const ModelFootprint &fp,
 				return hw.hip_available ? avail_hip : 0u;
 			return hw.host_ram_bytes > 0u ? hw.host_ram_bytes : (256ull * kGiB);
 		};
+		auto same_device_fits = [&](const FitPlan &p) -> bool {
+			if (p.metal_bytes > 0u && p.metal_bytes > avail_metal)
+				return false;
+			if (p.hip_bytes > 0u && p.hip_bytes > avail_hip)
+				return false;
+			return true;
+		};
 		if (req.explicit_mode == FitExecMode::ExpertSplit) {
 			const FitGpuChoice fg = req.has_first_gpu ? req.first_gpu : FitGpuChoice::Metal;
 			const FitGpuChoice sg = req.has_second_gpu ? req.second_gpu : FitGpuChoice::Hip;
 			if ((fg == FitGpuChoice::Hip || sg == FitGpuChoice::Hip) && !hw.hip_available)
 				return fail("explicit expert-split: R9700 / macrdnad unavailable");
 			if (try_expert_split(fp, req, dev_avail(fg), dev_avail(sg), fg, sg,
-					     metal_budget, hip_budget, plan)) {
+					     metal_budget, hip_budget, plan) &&
+			    same_device_fits(plan)) {
 				plan.reason = build_success_reason(req.policy, true, fp, plan);
 				return plan;
 			}
@@ -744,7 +785,8 @@ FitPlan plan_model_fit(const ModelFootprint &fp,
 			if ((fg == FitGpuChoice::Hip || sg == FitGpuChoice::Hip) && !hw.hip_available)
 				return fail("explicit layer-split: R9700 / macrdnad unavailable");
 			if (try_layer_split(fp, req, dev_avail(fg), dev_avail(sg), fg, sg,
-					    metal_budget, hip_budget, plan)) {
+					    metal_budget, hip_budget, plan) &&
+			    same_device_fits(plan)) {
 				plan.reason = build_success_reason(req.policy, true, fp, plan);
 				return plan;
 			}
@@ -773,6 +815,10 @@ FitPlan plan_model_fit(const ModelFootprint &fp,
 			plan.hip_bytes            = p1.hip_bytes + p2.hip_bytes;
 			plan.metal_bytes          = p1.metal_bytes + p2.metal_bytes;
 			plan.metal_budget_bytes   = metal_budget;
+			if (!same_device_fits(plan)) {
+				return fail(std::string("explicit ") + fit_exec_mode_name(req.explicit_mode) +
+					    ": combined footprint exceeds available " + fit_gpu_choice_name(fg) + " budget");
+			}
 			plan.hip_budget_bytes     = hip_budget;
 			plan.reason = build_success_reason(req.policy, true, fp, plan);
 			return plan;
