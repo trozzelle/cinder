@@ -170,7 +170,7 @@ CLI_ALL_OBJS := \
 	$(CLI_OBJ_DIR)/cinder_service.o \
 	$(CLI_OBJ_DIR)/cinder_scope.o
 
-.PHONY: all cli test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-install install dist check-format-seams check-macrdna-sdk test-asan-cpu test-asan engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-mla-metal test-engine-glm5-metal test-engine-mla-hip test-engine-glm5-hip test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-grammar exact-gate perf-gate clean
+.PHONY: all cli test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-install install dist check-format-seams check-macrdna-sdk test-asan-cpu test-asan engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-mla-metal test-engine-glm5-metal test-engine-mla-hip test-engine-glm5-hip test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-server-idle-release test-engine-grammar exact-gate perf-gate clean
 
 all: cli engine serve test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-mla-metal test-engine-glm5-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-grammar
 
@@ -716,6 +716,9 @@ test-engine-scope-hip-mock: build/test_engine_scope_hip_mock build/test_mock_hip
 
 test-engine-serve: build/test_engine_serve
 	./build/test_engine_serve
+
+test-server-idle-release: build/test_server_idle_release
+	./build/test_server_idle_release
 
 test-engine-grammar: build/test_engine_grammar
 	./build/test_engine_grammar

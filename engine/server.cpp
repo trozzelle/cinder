@@ -30,6 +30,7 @@
 #include <poll.h>
 #include <sstream>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace cinder {
@@ -73,9 +74,10 @@ int64_t steady_now_ns()
 
 /*
  * Publishes `port` at `path` atomically (temp file, fsync, rename): a reader sees the previous file or the
- * complete new one, never a partial write. Returns 0, or a negative errno with the reason in err.
+ * complete new one, never a partial write. On success the published file's identity lands in dev_out / ino_out, so
+ * stop() can tell its own file from one a successor swapped in. Returns 0, or a negative errno with the reason in err.
  */
-int write_port_file_atomic(const std::string &path, uint16_t port, std::string *err)
+int write_port_file_atomic(const std::string &path, uint16_t port, dev_t &dev_out, ino_t &ino_out, std::string *err)
 {
 	const std::string tmp  = path + ".tmp";
 	const std::string text = std::to_string(port) + "\n";
@@ -98,7 +100,10 @@ int write_port_file_atomic(const std::string &path, uint16_t port, std::string *
 		}
 		off += static_cast<size_t>(n);
 	}
+	struct stat st{};
 	if (rc == 0 && ::fsync(fd) != 0)
+		rc = -errno;
+	if (rc == 0 && ::fstat(fd, &st) != 0)
 		rc = -errno;
 	if (::close(fd) != 0 && rc == 0)
 		rc = -errno;
@@ -107,7 +112,10 @@ int write_port_file_atomic(const std::string &path, uint16_t port, std::string *
 	if (rc != 0) {
 		(void)::unlink(tmp.c_str());
 		set_err(err, "cannot write port file " + path + ": " + std::strerror(-rc));
+		return rc;
 	}
+	dev_out = st.st_dev;
+	ino_out = st.st_ino;
 	return rc;
 }
 
@@ -1617,7 +1625,7 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 	}
 	/* Advertise the port before the model loads: a supervisor polls this file, then /health. */
 	if (!opts_.port_file.empty()) {
-		const int prc = write_port_file_atomic(opts_.port_file, bound_port_, err);
+		const int prc = write_port_file_atomic(opts_.port_file, bound_port_, port_file_dev_, port_file_ino_, err);
 		if (prc != 0) {
 			stop();
 			return prc;
@@ -1739,9 +1747,12 @@ void CinderServer::stop()
 	phase_cv_.notify_all();
 	life_cv_.notify_all();
 
-	/* Stop advertising the port before anything else goes away. */
+	/* Stop advertising the port before anything else goes away. Only the file this server published is removed: a
+	 * successor that was handed the same --port-file may have swapped in its own since. */
 	if (port_file_written_) {
-		(void)::unlink(opts_.port_file.c_str());
+		struct stat st{};
+		if (::lstat(opts_.port_file.c_str(), &st) == 0 && st.st_dev == port_file_dev_ && st.st_ino == port_file_ino_)
+			(void)::unlink(opts_.port_file.c_str());
 		port_file_written_ = false;
 	}
 
@@ -1903,10 +1914,12 @@ int CinderServer::request_memory_release(std::string &msg)
 			continue;
 		}
 		/* Ready. A request that holds a lease but has queued nothing and generates nothing is finishing its
-		 * response (or was just admitted): it drops the lease in moments, so give it a grace period. */
+		 * response (or was just admitted): it drops the lease in moments, so give it a grace period. A multi-step
+		 * Scope job holds no lease between its engine steps, yet releasing would cancel it: it counts as work. */
 		const bool working = !queue_.empty() || !embed_queue_.empty() || !exclusive_queue_.empty() ||
 				     exclusive_lease_task_ != nullptr || exclusive_lease_active_ ||
-				     (engine_leases_ > 0u && active_requests_.load(std::memory_order_relaxed) > 0u);
+				     (engine_leases_ > 0u && active_requests_.load(std::memory_order_relaxed) > 0u) ||
+				     (scope_server_ && scope_server_->has_active_job());
 		if (working) {
 			msg = "cannot release memory while requests are active";
 			return 409;
@@ -1940,13 +1953,14 @@ int CinderServer::request_memory_release(std::string &msg)
 /*
  * queue_mu_ held, worker thread. Decides whether to release the engine now: when POST /v1/memory/release asked, or
  * once the engine has been idle for idle_release_sec. Only a quiet server qualifies: nothing in flight or queued, no
- * exclusive scope lease and no request thread holding an engine lease. On yes the phase is already Unloading, so no
- * request can be admitted or enqueued from here on.
+ * exclusive scope lease, no running Scope job and no request thread holding an engine lease. On yes the phase is
+ * already Unloading, so no request can be admitted or enqueued from here on.
  */
 bool CinderServer::begin_engine_release_locked(bool engine_idle)
 {
 	const bool quiet = engine_idle && queue_.empty() && embed_queue_.empty() && exclusive_queue_.empty() &&
-			   !exclusive_lease_task_ && !exclusive_lease_active_ && engine_leases_ == 0u;
+			   !exclusive_lease_task_ && !exclusive_lease_active_ && engine_leases_ == 0u &&
+			   !(scope_server_ && scope_server_->has_active_job());
 	bool release = false;
 	if (release_requested_) {
 		release_requested_ = false;
@@ -2020,16 +2034,9 @@ void CinderServer::finish_engine_load(int rc, const std::string &err)
 	set_phase_locked(Phase::Failed);
 }
 
-/*
- * Worker thread, with every request drained, just before the engine is released: the seam where state that should
- * outlive the engine (the prefix cache, for one) can be persisted before its memory goes away.
- */
-void CinderServer::on_before_dormant_unload() {}
-
 /* Worker thread: Unloading -> Dormant. Frees every Metal / HIP / DART allocation the engine holds. */
 void CinderServer::unload_engine_to_dormant()
 {
-	on_before_dormant_unload();
 	if (scope_server_)
 		scope_server_->unbind_and_flush();
 	engine_.shutdown();
@@ -2695,12 +2702,13 @@ void CinderServer::handle_connection(int fd)
 	 * (including OPTIONS preflight) and never inherit --cors-origin. */
 	if (req.path.rfind("/scope/", 0u) == 0u) {
 		/* Scope routes read the engine, so a resident one is pinned for the request. The live stream never touches
-		 * the engine and stays open indefinitely: it must not keep an idle engine from being released. */
+		 * the engine and stays open indefinitely: it must not keep an idle engine from being released, and it stays
+		 * available while the model is listed (dormant or reloading) so a subscriber sees the requests that wake it. */
 		EngineLease lease;
 		const bool  is_live = req.path == "/scope/api/live";
 		const bool  pinned  = !is_live && acquire_engine_lease(lease, /*wake=*/false);
 		scope::ScopeStatusSnapshot snap;
-		snap.ready           = pinned || (is_live && phase_.load(std::memory_order_acquire) == Phase::Ready);
+		snap.ready           = pinned || (is_live && model_listed());
 		snap.model_name      = model_alias_;
 		snap.active_requests = active_requests_.load(std::memory_order_relaxed);
 		if (pinned) {
@@ -3170,6 +3178,11 @@ int CinderServer::run_exclusive_engine_task(std::function<int(DualGpuEngine &, s
 		if (stop_requested_.load(std::memory_order_acquire)) {
 			if (err)
 				*err = "server shutting down";
+			return -ECANCELED;
+		}
+		if (phase_.load(std::memory_order_acquire) != Phase::Ready) {
+			if (err)
+				*err = "server not ready";
 			return -ECANCELED;
 		}
 		if (exclusive_lease_active_) {

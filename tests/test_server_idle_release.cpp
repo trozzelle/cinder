@@ -548,6 +548,21 @@ void test_port_file(const fs::path &model, const fs::path &scratch)
 	CHECK(!fs::exists(port_file), "stop() must remove the port file");
 	CHECK(!fs::exists(tmp_file), "stop() must leave no temp file");
 
+	/* A successor handed the same --port-file may swap in its own before this server stops: stop() leaves it alone. */
+	{
+		CinderServer predecessor;
+		std::string  err4;
+		CHECK(start_ready(predecessor, so, err4), err4);
+		CHECK(fs::exists(port_file), "the predecessor publishes its port file");
+		const fs::path successor_file = dir / "successor.port";
+		write_text(successor_file, "4242\n");
+		fs::rename(successor_file, port_file);
+		stop_or_exit(predecessor, "port file replaced by a successor");
+		CHECK(read_file(port_file) == "4242\n",
+		      "stop() must not remove a port file another server swapped in: '" + read_file(port_file) + "'");
+		fs::remove(port_file);
+	}
+
 	/* A port file that cannot be written fails start(): a supervisor would otherwise wait on it forever. */
 	ServerOptions bad = base_opts(model);
 	bad.port_file     = (scratch / "no-such-dir" / "child.port").string();
@@ -555,7 +570,8 @@ void test_port_file(const fs::path &model, const fs::path &scratch)
 	std::string  err3;
 	CHECK(unwritable.start(bad, &err3) != 0, "an unwritable --port-file must fail start()");
 	CHECK(err3.find("port file") != std::string::npos, "the error must name the port file: '" + err3 + "'");
-	std::printf("[PASS] port_file (atomic 0600 publish after listen, untouched by a failed start, removed on stop, unwritable path fails)\n");
+	std::printf("[PASS] port_file (atomic 0600 publish after listen, untouched by a failed start, removed on stop, "
+		    "a successor's file kept, unwritable path fails)\n");
 }
 
 void test_memory_release_lifecycle(const fs::path &model, const fs::path &scratch)
@@ -696,7 +712,8 @@ void test_concurrent_requests_share_one_wake(const fs::path &model)
 	std::printf("[PASS] concurrent_requests_share_one_wake (6 requests racing a reload are all served, 3 rounds)\n");
 }
 
-int open_stream(uint16_t port, const std::string &body)
+/* Sends raw_req on a fresh connection and returns the socket, whose reads time out after 60 s; -1 if it cannot connect. */
+int open_request(uint16_t port, const std::string &raw_req)
 {
 	int fd = ::socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0)
@@ -712,10 +729,14 @@ int open_stream(uint16_t port, const std::string &body)
 	struct timeval tv{};
 	tv.tv_sec = 60;
 	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	const std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
-				"Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
-	(void)::send(fd, req.data(), req.size(), 0);
+	(void)::send(fd, raw_req.data(), raw_req.size(), 0);
 	return fd;
+}
+
+int open_stream(uint16_t port, const std::string &body)
+{
+	return open_request(port, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+				  "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
 }
 
 bool recv_until(int fd, std::string &acc, const char *needle)
@@ -771,6 +792,103 @@ void test_release_refused_while_generating(const fs::path &model)
 	CHECK(rel.status == 200 && health(port).status == "dormant", "release when idle: " + rel.head + " " + rel.body);
 	srv.stop();
 	std::printf("[PASS] release_refused_while_generating (409 mid-stream, stream completes, release succeeds once idle)\n");
+}
+
+/*
+ * Scope across a release cycle. Engine-reading Scope routes refuse while dormant, without waking the engine, and serve
+ * again once it is back. The live stream connects while dormant, sees the traced request that wakes the engine, and
+ * never pins it: the engine is released again with the subscriber still attached.
+ */
+void test_scope_across_dormant_cycle(const fs::path &model)
+{
+	CinderServer srv;
+	std::string  err;
+	CHECK(start_ready(srv, base_opts(model), err), err);
+	const uint16_t port = srv.bound_port();
+	CHECK(call(port, "GET", "/scope/api/status").status == 200, "/scope/api/status while resident");
+
+	CHECK(release(port).status == 200, "release before the dormant scope checks");
+	const HttpResult dormant_status = call(port, "GET", "/scope/api/status");
+	CHECK(dormant_status.status == 503, "/scope/api/status while dormant: " + dormant_status.head);
+	CHECK(health(port).status == "dormant", "an engine-reading scope route must not wake the engine");
+
+	const int   live = open_request(port, "GET /scope/api/live?client=wake-watch HTTP/1.1\r\nHost: localhost\r\n\r\n");
+	std::string acc;
+	CHECK(live >= 0 && recv_until(live, acc, "text/event-stream") && acc.rfind("HTTP/1.1 200", 0u) == 0u,
+	      "the live stream must open while dormant: " + acc.substr(0u, 200u));
+	CHECK(health(port).status == "dormant", "a live subscriber must not wake the engine");
+
+	const HttpResult woke = chat(port, "X-Scope-Trace: on\r\nX-Scope-Trace-Client: wake-watch\r\n");
+	CHECK(woke.status == 200, "the traced chat must wake the engine: " + woke.head + " " + woke.body);
+	CHECK(recv_until(live, acc, "\"type\":\"start\"") && recv_until(live, acc, "\"type\":\"end\""),
+	      "the live subscriber must see the request that woke the engine: " + acc.substr(0u, 400u));
+	CHECK(call(port, "GET", "/scope/api/status").status == 200, "/scope/api/status after the wake");
+
+	const HttpResult again = release(port);
+	CHECK(again.status == 200 && health(port).status == "dormant",
+	      "an attached live subscriber must not keep the engine from being released: " + again.head);
+	stop_or_exit(srv, "live scope subscriber attached while dormant");
+	::close(live);
+	std::printf("[PASS] scope_across_dormant_cycle (status 503 while dormant without waking, live stream opens while "
+		    "dormant and sees the waking request, never pins the engine)\n");
+}
+
+/* outcome of job_id in GET /scope/api/jobs ("" while it runs or when it is not listed). */
+std::string scope_job_outcome(uint16_t port, const std::string &job_id)
+{
+	const JsonValue  j    = parse_json(call(port, "GET", "/scope/api/jobs").body);
+	const JsonValue *jobs = j.find("jobs");
+	if (!jobs || !jobs->is_array())
+		return "";
+	for (const JsonValue &b : jobs->as_array()) {
+		if (json_str(b.find("job")) == job_id)
+			return json_str(b.find("outcome"));
+	}
+	return "";
+}
+
+/*
+ * A multi-step Scope job holds no engine lease between its steps (tokenizing, saving), yet releasing the engine would
+ * cancel it. While it runs POST /v1/memory/release is refused with 409; the job then finishes untouched.
+ */
+void test_scope_job_blocks_release(const fs::path &model, const fs::path &scratch)
+{
+	const fs::path corpus = scratch / "lens-corpus.txt";
+	std::string    text;
+	for (int i = 0; i < 20000; i++)
+		text += "the quick brown fox jumps over the lazy dog " + std::to_string(i) + "\n";
+	write_text(corpus, text);
+
+	CinderServer srv;
+	std::string  err;
+	CHECK(start_ready(srv, base_opts(model), err), err);
+	const uint16_t port = srv.bound_port();
+
+	const HttpResult started = call(port, "POST", "/scope/api/lens/learn",
+					R"({"source":")" + corpus.string() +
+						R"(","windows":8,"window_tokens":64,"fresh":true})");
+	CHECK(started.status == 202, "lens learn must start: " + started.head + " " + started.body);
+	const std::string job_id = json_str(parse_json(started.body).find("job"));
+
+	/* Releases are refused while the job runs; the first one that goes through marks its end. */
+	int         refused  = 0;
+	std::string refusal;
+	const bool  released = wait_until(120000, [&]() {
+		const HttpResult rel = release(port);
+		if (rel.status == 409 && refused++ == 0)
+			refusal = rel.body;
+		return rel.status == 200;
+	});
+	CHECK(released, "the release must go through once the scope job is over");
+	CHECK(refused > 0, "a release issued while the scope job runs must be refused (409)");
+	CHECK(refusal.find("requests are active") != std::string::npos, "409 body: " + refusal);
+
+	/* /scope/api/jobs reads the engine: bring it back to read the job's outcome. */
+	CHECK(chat(port).status == 200, "wake after the scope job");
+	const std::string outcome = scope_job_outcome(port, job_id);
+	CHECK(outcome == "done", "the scope job must run to completion, not be cancelled by a release: '" + outcome + "'");
+	srv.stop();
+	std::printf("[PASS] scope_job_blocks_release (409 while a lens learn job runs, the job completes, release after)\n");
 }
 
 void test_idle_release_timer(const fs::path &model)
@@ -1048,6 +1166,8 @@ int main(int argc, char **argv)
 	test_wake_on_every_inference_endpoint(model);
 	test_concurrent_requests_share_one_wake(model);
 	test_release_refused_while_generating(model);
+	test_scope_across_dormant_cycle(model);
+	test_scope_job_blocks_release(model, tmp_dir);
 	test_idle_release_timer(model);
 	test_status_polling_races_release_cycle(model);
 	test_stop_during_wake(model);

@@ -33,6 +33,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <utility>
+#include <sys/types.h>
 
 namespace cinder {
 
@@ -176,6 +177,8 @@ private:
 	int                      wake_pipe_[2] = {-1, -1};
 	uint16_t                 bound_port_  = 0u;
 	bool                     port_file_written_ = false;
+	dev_t                    port_file_dev_     = 0;  /* identity of the published --port-file, so stop() */
+	ino_t                    port_file_ino_     = 0u; /* removes only its own file */
 
 	std::atomic<Phase>       phase_{Phase::Loading};
 	std::atomic<ExecMode>    resolved_mode_{ExecMode::SingleMetal};
@@ -203,10 +206,11 @@ private:
 	 * Idle release. The worker thread releases the engine (Ready -> Unloading -> Dormant) once it has been idle for
 	 * ServerOptions::idle_release_sec, or when POST /v1/memory/release asks, and reloads it (Dormant -> Loading ->
 	 * Ready) when an inference request arrives. A request thread touches engine_ (tokenizer, config, stats) only
-	 * under an EngineLease, and a release waits for every lease to drop.
+	 * under an EngineLease, and a release waits for every lease to drop. A running Scope job holds no lease between
+	 * its engine steps, so it blocks a release explicitly (ScopeServer::has_active_job()).
 	 *
 	 * Unless atomic, the state below is guarded by queue_mu_, which also serializes every phase change that leases
-	 * and enqueueing depend on (lock order: queue_mu_, then phase_mu_).
+	 * and enqueueing depend on (lock order: queue_mu_, then phase_mu_; queue_mu_, then the Scope job manager's lock).
 	 */
 	class EngineLease {
 	public:
@@ -271,7 +275,6 @@ private:
 	/* Engine lifecycle (see the idle release notes above). */
 	int  init_engine_and_scope(std::string *err);
 	void finish_engine_load(int rc, const std::string &err);
-	void on_before_dormant_unload();
 	void unload_engine_to_dormant();
 	bool wake_engine();
 	bool begin_engine_release_locked(bool engine_idle);
