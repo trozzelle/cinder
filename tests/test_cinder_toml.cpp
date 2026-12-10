@@ -3,11 +3,12 @@
  *
  * Offline, zero-GPU verification of:
  *   - the TOML subset parser (src/cli/cinder_toml.{h,cpp}): value types, escapes, tables,
- *     arrays of tables, dotted keys, CRLF, exact "<source>:<line>: <reason>" diagnostics and
- *     the 1 MiB cap
+ *     arrays of tables, dotted keys, CRLF, exact "<source>:<line>: <reason>" diagnostics, the
+ *     1 MiB cap, the key depth cap and NUL rejection
  *   - the router.toml loader (src/cli/cinder_router_config.{h,cpp}): durations, strict
  *     validation, forbidden child flags, model path / cache resolution, cache discovery merge
- *   - `<model>:<profile>` route resolution and the request overlay for OpenAI and Anthropic bodies
+ *   - `<model>:<profile>` route resolution and the request overlay for OpenAI chat, Anthropic
+ *     Messages and OpenAI Responses bodies
  */
 #include "cli/cinder_router_config.h"
 #include "cli/cinder_toml.h"
@@ -351,6 +352,10 @@ void test_toml_errors()
 	expect_toml_error(std::string("a = \"x") + '\0' + "y\"\n", -EINVAL, "t.toml:1: invalid UTF-8 byte sequence");
 	expect_toml_error("a = \"x\x01y\"\n", -EINVAL, "t.toml:1: control character in string");
 	expect_toml_error("# bad \x01 comment\n", -EINVAL, "t.toml:1: control character in comment");
+	/* An escaped NUL would truncate the value wherever it becomes a C string (argv, paths). */
+	expect_toml_error("s = \"a\\u0000b\"\n", -EINVAL, "t.toml:1: NUL (\\u0000) is not allowed in strings");
+	expect_toml_error("s = \"\\U00000000\"\n", -EINVAL, "t.toml:1: NUL (\\u0000) is not allowed in strings");
+	expect_toml_error("\"k\\u0000\" = 1\n", -EINVAL, "t.toml:1: NUL (\\u0000) is not allowed in strings");
 	expect_toml_error("a = 1\rb = 2\n", -EINVAL, "t.toml:1: unexpected characters after value");
 
 	/* Line numbers keep counting through CRLF, multi-line arrays and comments. */
@@ -360,6 +365,35 @@ void test_toml_errors()
 	expect_toml_error("a = [\n1,\n", -EINVAL, "t.toml:1: unterminated array");
 
 	std::printf("  [PASS] TOML errors: exact <source>:<line>: <reason> diagnostics\n");
+}
+
+void test_toml_key_depth_cap()
+{
+	auto dotted = [](const char *part, size_t parts) {
+		std::string s = part;
+		for (size_t i = 1u; i < parts; ++i)
+			s += std::string(".") + part;
+		return s;
+	};
+	const std::string too_deep = "key has more than " + std::to_string(kTomlMaxKeyDepth) + " dotted parts";
+
+	/* Keys and headers may use up to kTomlMaxKeyDepth parts ... */
+	TomlTable   root;
+	std::string err;
+	CHECK(parse_toml_string(dotted("k", kTomlMaxKeyDepth) + " = 1\n[" + dotted("h", kTomlMaxKeyDepth) + "]\nv = 2\n",
+				"t.toml", root, &err) == 0);
+	/* ... and no more, in either position or as an array of tables. */
+	expect_toml_error(dotted("k", kTomlMaxKeyDepth + 1u) + " = 1\n", -EINVAL, "t.toml:1: " + too_deep);
+	expect_toml_error("x = 1\n[" + dotted("h", kTomlMaxKeyDepth + 1u) + "]\n", -EINVAL, "t.toml:2: " + too_deep);
+	expect_toml_error("[[" + dotted("a", kTomlMaxKeyDepth + 1u) + "]]\n", -EINVAL, "t.toml:1: " + too_deep);
+
+	/* A document that is one huge dotted key stops at the cap instead of nesting 300k tables, which
+	 * would overflow the stack when they are destroyed. */
+	const std::string hostile = dotted("x", 300000u) + " = 1\n";
+	CHECK(hostile.size() < kTomlMaxBytes);
+	expect_toml_error(hostile, -EINVAL, "t.toml:1: " + too_deep);
+
+	std::printf("  [PASS] TOML key depth cap: dotted keys and headers nest at most %zu levels\n", kTomlMaxKeyDepth);
 }
 
 void test_toml_file_and_size_cap()
@@ -852,6 +886,15 @@ void test_router_config_forbidden_extra_args()
 					    "': set it with the '" + p.second + "' key instead");
 	}
 
+	/* Control characters (escaped, since raw ones are TOML errors) cannot smuggle a flag past the
+	 * check above - an escaped NUL is refused by the parser already. */
+	expect_config_error(fx, with_args("[\"--wire-f32\", \"--mode\\t\", \"single-hip\"]"), -EINVAL,
+			    "4: extra_args[1] must not contain NUL or control characters");
+	expect_config_error(fx, with_args("[\"--prefill-chunk\", \"25\\u007f6\"]"), -EINVAL,
+			    "4: extra_args[1] must not contain NUL or control characters");
+	expect_config_error(fx, with_args("[\"--mode\\u0000x\", \"single-hip\"]"), -EINVAL,
+			    "4: NUL (\\u0000) is not allowed in strings");
+
 	/* Flags without a dedicated key pass through. */
 	RouterConfig cfg;
 	std::string  err;
@@ -868,7 +911,7 @@ void test_router_config_model_resolution()
 	write_file(fx.td.at("conf/m.gguf"), "gguf");
 	write_file(fx.td.at("conf/sub/dir/weights.gguf"), "gguf");
 	const std::string cached = make_cached_model(fx.models_dir, "owner--repo-q4", "owner/repo:Q4_K_M", "rev9");
-	make_cached_model(fx.models_dir, "owner--only", "owner/only");
+	const std::string only = make_cached_model(fx.models_dir, "owner--only", "owner/only");
 	RouterConfig cfg;
 	std::string  err;
 
@@ -944,6 +987,20 @@ void test_router_config_model_resolution()
 	expect_config_error(fx, miss_model, -ENOENT,
 			    "3: model './nope.gguf' does not exist (resolved to '" + fx.td.at("conf/nope.gguf") + "')",
 			    true);
+
+	/* Bare references never resolve against the working directory, only next to router.toml or
+	 * in the cache - even when the working directory holds a same-named file or directory. */
+	char *saved_cwd = ::getcwd(nullptr, 0);
+	CHECK(saved_cwd != nullptr);
+	write_file(fx.td.at("cwd/stray.gguf"), "gguf");
+	write_file(fx.td.at("cwd/owner/only/model.gguf"), "gguf");
+	CHECK(::chdir(fx.td.at("cwd").c_str()) == 0);
+	expect_config_error(fx, "[[models]]\nid = \"a\"\nmodel = \"stray.gguf\"\n", -ENOENT,
+			    "3: model 'stray.gguf' not found: it is not an existing path or a cached model id");
+	CHECK(fx.load("[[models]]\nid = \"a\"\nmodel = \"owner/only\"\n", cfg, err) == 0);
+	CHECK_STR(cfg.models[0].model_path, only);
+	CHECK(::chdir(saved_cwd) == 0);
+	std::free(saved_cwd);
 
 	std::printf("  [PASS] router config: local path / cache / revision resolution, `cinder pull` hints, auto-pull\n");
 }
@@ -1040,7 +1097,7 @@ void test_overlay_openai()
 
 	/* Everything omitted: every profile field lands, "model" becomes the canonical id. */
 	JsonValue body = parse_json(R"({"model":"alias:fast","messages":[{"role":"user","content":"hi"}]})");
-	apply_profile_overlay(p, "qwen", false, body);
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OpenAiChat, body);
 	CHECK_STR(body.find("model")->as_string(), "qwen");
 	CHECK(body.find("temperature")->as_double() == 0.2);
 	CHECK(body.find("top_p")->as_double() == 0.9);
@@ -1061,7 +1118,7 @@ void test_overlay_openai()
 	body = parse_json(R"({"model":"x:fast","temperature":0.9,"max_tokens":7,"top_p":null,
 			      "chat_template_kwargs":{"enable_thinking":true,"other":1},
 			      "messages":[{"role":"user","content":"hi"}]})");
-	apply_profile_overlay(p, "qwen", false, body);
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OpenAiChat, body);
 	CHECK(body.find("temperature")->as_double() == 0.9); /* explicit client value wins */
 	CHECK(body.find("max_tokens")->as_int() == 7);
 	CHECK(body.find("top_p")->as_double() == 0.9);       /* null means omitted: profile fills it */
@@ -1073,39 +1130,35 @@ void test_overlay_openai()
 	/* chat_template_kwargs without enable_thinking gains it while keeping the other keys. */
 	body = parse_json(R"({"model":"x:fast","chat_template_kwargs":{"preserve_thinking":true},
 			      "messages":[{"role":"user","content":"hi"}]})");
-	apply_profile_overlay(p, "qwen", false, body);
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OpenAiChat, body);
 	const JsonValue *kw3 = body.find("chat_template_kwargs");
 	CHECK(kw3->find("preserve_thinking")->as_bool(false));
 	CHECK(kw3->find("enable_thinking") && !kw3->find("enable_thinking")->as_bool(true));
 	/* ... and a malformed chat_template_kwargs is left alone rather than clobbered. */
 	body = parse_json(R"({"model":"x:fast","chat_template_kwargs":"nope","messages":[]})");
-	apply_profile_overlay(p, "qwen", false, body);
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OpenAiChat, body);
 	CHECK(body.find("chat_template_kwargs")->is_string());
 
-	/* A client token limit under any OpenAI spelling suppresses max_tokens. */
+	/* A client max_completion_tokens suppresses max_tokens. */
 	body = parse_json(R"({"model":"x:fast","max_completion_tokens":9,"messages":[]})");
-	apply_profile_overlay(p, "qwen", false, body);
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OpenAiChat, body);
 	CHECK(body.find("max_tokens") == nullptr && body.find("max_completion_tokens")->as_int() == 9);
-	body = parse_json(R"({"model":"x:fast","max_output_tokens":9,"input":"hi"})");
-	apply_profile_overlay(p, "qwen", false, body);
-	CHECK(body.find("max_tokens") == nullptr);
-	CHECK(body.find("messages") == nullptr); /* no `messages` -> no system prompt injection */
 
 	/* Leading system message (string): prefix with a blank line, only once. */
 	body = parse_json(R"({"model":"x:fast","messages":[{"role":"system","content":"Be nice."},
 			      {"role":"user","content":"hi"}]})");
-	apply_profile_overlay(p, "qwen", false, body);
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OpenAiChat, body);
 	msgs = body.find("messages");
 	CHECK(msgs->as_array().size() == 2u);
 	CHECK_STR(msgs->as_array()[0].find("content")->as_string(), "Answer briefly.\n\nBe nice.");
 	/* Empty system content: no dangling blank lines. */
 	body = parse_json(R"({"model":"x:fast","messages":[{"role":"system","content":""},{"role":"user","content":"hi"}]})");
-	apply_profile_overlay(p, "qwen", false, body);
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OpenAiChat, body);
 	CHECK_STR(body.find("messages")->as_array()[0].find("content")->as_string(), "Answer briefly.");
 	/* Leading system message with content parts. */
 	body = parse_json(R"({"model":"x:fast","messages":[{"role":"system","content":[{"type":"text","text":"Be nice."}]},
 			      {"role":"user","content":"hi"}]})");
-	apply_profile_overlay(p, "qwen", false, body);
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OpenAiChat, body);
 	const JsonValue &parts = *body.find("messages")->as_array()[0].find("content");
 	CHECK(parts.as_array().size() == 2u);
 	CHECK_STR(parts.as_array()[0].find("type")->as_string(), "text");
@@ -1114,21 +1167,30 @@ void test_overlay_openai()
 	/* A system message that is not first does not count as the leading one. */
 	body = parse_json(R"({"model":"x:fast","messages":[{"role":"user","content":"hi"},
 			      {"role":"system","content":"late"}]})");
-	apply_profile_overlay(p, "qwen", false, body);
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OpenAiChat, body);
 	msgs = body.find("messages");
 	CHECK(msgs->as_array().size() == 3u);
 	CHECK_STR(msgs->as_array()[0].find("role")->as_string(), "system");
 	CHECK_STR(msgs->as_array()[2].find("content")->as_string(), "late");
+	/* A leading "developer" message is the system message (cinder-serve treats it as one): the
+	 * prompt joins it instead of adding a second system turn in front. */
+	body = parse_json(R"({"model":"x:fast","messages":[{"role":"developer","content":"Be nice."},
+			      {"role":"user","content":"hi"}]})");
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OpenAiChat, body);
+	msgs = body.find("messages");
+	CHECK(msgs->as_array().size() == 2u);
+	CHECK_STR(msgs->as_array()[0].find("role")->as_string(), "developer");
+	CHECK_STR(msgs->as_array()[0].find("content")->as_string(), "Answer briefly.\n\nBe nice.");
 
 	/* An empty profile only rewrites the model. */
 	RouterProfile none;
 	body = parse_json(R"({"model":"x:none","messages":[{"role":"user","content":"hi"}]})");
-	apply_profile_overlay(none, "qwen", false, body);
+	apply_profile_overlay(none, "qwen", ProfileApiDialect::OpenAiChat, body);
 	CHECK_STR(json_stringify(body), R"({"messages":[{"content":"hi","role":"user"}],"model":"qwen"})");
 
 	/* Non-object bodies are left untouched. */
 	JsonValue arr = parse_json("[1,2]");
-	apply_profile_overlay(p, "qwen", false, arr);
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OpenAiChat, arr);
 	CHECK_STR(json_stringify(arr), "[1,2]");
 
 	std::printf("  [PASS] apply_profile_overlay (OpenAI): omitted-only fields, thinking kwargs, system prompt\n");
@@ -1139,7 +1201,7 @@ void test_overlay_anthropic()
 	const RouterProfile p = full_profile();
 
 	JsonValue body = parse_json(R"({"model":"alias:fast","messages":[{"role":"user","content":"hi"}]})");
-	apply_profile_overlay(p, "qwen", true, body);
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::AnthropicMessages, body);
 	CHECK_STR(body.find("model")->as_string(), "qwen");
 	CHECK(body.find("temperature")->as_double() == 0.2);
 	CHECK(body.find("top_p")->as_double() == 0.9);
@@ -1157,29 +1219,84 @@ void test_overlay_anthropic()
 	think.enable_thinking = true;
 	body = parse_json(R"({"model":"x","max_tokens":5,"temperature":1.0,"thinking":{"type":"enabled","budget_tokens":2048},
 			      "system":"Be nice.","messages":[]})");
-	apply_profile_overlay(think, "qwen", true, body);
+	apply_profile_overlay(think, "qwen", ProfileApiDialect::AnthropicMessages, body);
 	CHECK(body.find("max_tokens")->as_int() == 5 && body.find("temperature")->as_double() == 1.0);
 	CHECK(body.find("thinking")->find("budget_tokens")->as_int() == 2048);
 	CHECK_STR(body.find("system")->as_string(), "Answer briefly.\n\nBe nice.");
 	body = parse_json(R"({"model":"x","messages":[]})");
-	apply_profile_overlay(think, "qwen", true, body);
+	apply_profile_overlay(think, "qwen", ProfileApiDialect::AnthropicMessages, body);
 	CHECK_STR(body.find("thinking")->find("type")->as_string(), "enabled");
 
 	/* system as text blocks, empty string, and null. */
 	body = parse_json(R"({"model":"x","system":[{"type":"text","text":"Be nice."}],"messages":[]})");
-	apply_profile_overlay(p, "qwen", true, body);
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::AnthropicMessages, body);
 	const JsonValue &blocks = *body.find("system");
 	CHECK(blocks.is_array() && blocks.as_array().size() == 2u);
 	CHECK_STR(blocks.as_array()[0].find("text")->as_string(), "Answer briefly.\n\n");
 	CHECK_STR(blocks.as_array()[1].find("text")->as_string(), "Be nice.");
 	body = parse_json(R"({"model":"x","system":"","messages":[]})");
-	apply_profile_overlay(p, "qwen", true, body);
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::AnthropicMessages, body);
 	CHECK_STR(body.find("system")->as_string(), "Answer briefly.");
 	body = parse_json(R"({"model":"x","system":null,"messages":[]})");
-	apply_profile_overlay(p, "qwen", true, body);
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::AnthropicMessages, body);
 	CHECK_STR(body.find("system")->as_string(), "Answer briefly.");
 
 	std::printf("  [PASS] apply_profile_overlay (Anthropic): sampling fields, thinking mapping, system prepend\n");
+}
+
+void test_overlay_responses()
+{
+	const RouterProfile p = full_profile();
+
+	/* Everything omitted: the Responses spellings land, nothing from the other dialects does. */
+	JsonValue body = parse_json(R"({"model":"alias:fast","input":"hi"})");
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OpenAiResponses, body);
+	CHECK_STR(body.find("model")->as_string(), "qwen");
+	CHECK(body.find("temperature")->as_double() == 0.2);
+	CHECK(body.find("top_p")->as_double() == 0.9);
+	CHECK(body.find("max_output_tokens")->as_int() == 256);
+	const JsonValue *reasoning = body.find("reasoning");
+	CHECK(reasoning && reasoning->is_object() && reasoning->as_object().size() == 1u);
+	CHECK_STR(reasoning->find("effort")->as_string(), "none"); /* enable_thinking = false */
+	CHECK_STR(body.find("instructions")->as_string(), "Answer briefly.");
+	CHECK_STR(body.find("input")->as_string(), "hi");
+	for (const char *key : {"max_tokens", "top_k", "presence_penalty", "frequency_penalty", "chat_template_kwargs",
+				"thinking", "messages", "system"})
+		CHECK(body.find(key) == nullptr);
+
+	/* Client values win, null means omitted, and existing instructions get the prompt in front. */
+	body = parse_json(R"({"model":"x","input":"hi","temperature":1.0,"top_p":null,"max_output_tokens":9,
+			      "reasoning":{"effort":"high"},"instructions":"Be nice."})");
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OpenAiResponses, body);
+	CHECK(body.find("temperature")->as_double() == 1.0);
+	CHECK(body.find("top_p")->as_double() == 0.9);
+	CHECK(body.find("max_output_tokens")->as_int() == 9);
+	CHECK_STR(body.find("reasoning")->find("effort")->as_string(), "high");
+	CHECK_STR(body.find("instructions")->as_string(), "Answer briefly.\n\nBe nice.");
+
+	/* A reasoning object without an effort gains one and keeps its other keys; enable_thinking =
+	 * true asks for the default effort. Empty instructions get no dangling blank lines. */
+	RouterProfile think   = p;
+	think.enable_thinking = true;
+	body = parse_json(R"({"model":"x","input":"hi","reasoning":{"summary":"auto"},"instructions":""})");
+	apply_profile_overlay(think, "qwen", ProfileApiDialect::OpenAiResponses, body);
+	CHECK_STR(body.find("reasoning")->find("effort")->as_string(), "medium");
+	CHECK_STR(body.find("reasoning")->find("summary")->as_string(), "auto");
+	CHECK_STR(body.find("instructions")->as_string(), "Answer briefly.");
+
+	/* Malformed fields are left for cinder-serve to reject rather than clobbered. */
+	body = parse_json(R"({"model":"x","input":"hi","reasoning":"none","instructions":5})");
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OpenAiResponses, body);
+	CHECK(body.find("reasoning")->is_string() && body.find("instructions")->as_int() == 5);
+
+	/* A profile without enable_thinking leaves the reasoning setting to the server default. */
+	RouterProfile plain   = p;
+	plain.enable_thinking = std::nullopt;
+	body = parse_json(R"({"model":"x","input":"hi"})");
+	apply_profile_overlay(plain, "qwen", ProfileApiDialect::OpenAiResponses, body);
+	CHECK(body.find("reasoning") == nullptr);
+
+	std::printf("  [PASS] apply_profile_overlay (Responses): max_output_tokens, reasoning.effort, instructions\n");
 }
 
 } /* namespace */
@@ -1189,6 +1306,7 @@ int main()
 	std::printf("test_cinder_toml\n");
 	test_toml_document();
 	test_toml_errors();
+	test_toml_key_depth_cap();
 	test_toml_file_and_size_cap();
 	test_parse_duration();
 	test_router_config_defaults_and_discovery();
@@ -1200,6 +1318,7 @@ int main()
 	test_resolve_model_name();
 	test_overlay_openai();
 	test_overlay_anthropic();
+	test_overlay_responses();
 	std::printf("[PASS] test_cinder_toml: TOML subset parser, router config loader, routes and profile overlays\n");
 	return 0;
 }

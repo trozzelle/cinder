@@ -76,10 +76,10 @@ struct RouterModelConfig {
 	std::optional<uint32_t>     max_batch_size;
 	std::optional<uint32_t>     prefix_cache_mb;
 	std::optional<uint32_t>     prefix_cache_slots;
-	std::optional<uint32_t>     split_layer;  /* 0 = let the planner choose */
-	std::optional<double>       expert_ratio; /* 0 = let the planner choose */
-	std::optional<FitGpuChoice> first_gpu;
-	std::optional<FitGpuChoice> second_gpu;
+	std::optional<uint32_t>     split_layer;  /* explicit layer-split only; 0 = let the planner choose */
+	std::optional<double>       expert_ratio; /* explicit expert-split only; 0 = let the planner choose */
+	std::optional<FitGpuChoice> first_gpu;    /* explicit layer-split / expert-split only */
+	std::optional<FitGpuChoice> second_gpu;   /* (the pool reserves memory for exactly this layout) */
 	std::optional<FitGpuChoice> prefill_gpu;
 	std::optional<FitGpuChoice> decode_gpu;
 	std::string                 draft_model;      /* as written */
@@ -103,7 +103,7 @@ struct RouterConfig {
 	uint16_t    port                  = 18080u;
 	AutoPolicy  auto_policy           = AutoPolicy::HipFirst;
 	bool        discover_cache        = true;
-	uint32_t    max_loaded            = 4u;   /* concurrently loaded children (0 = unlimited) */
+	uint32_t    max_loaded            = 4u;   /* concurrently loaded children (>= 1) */
 	uint32_t    idle_ttl_sec          = 600u; /* default per-model idle TTL; 0 = never */
 	uint32_t    load_wait_timeout_sec = 60u;  /* how long a request may wait for capacity or a load */
 	uint32_t    shutdown_timeout_sec  = 10u;
@@ -122,19 +122,22 @@ struct RouterConfig {
  *   - invalid or duplicate names across every `id`, alias and synthesized `<name>:<profile>`
  *   - router-owned or placement flags inside `extra_args` (--host, --port, --port-file, --api-key,
  *     --cors-origin, --model, --model-alias, --idle-release, plus the flags the pool derives its
- *     memory reservations from, e.g. --mode / --context-len / --kv-type)
+ *     memory reservations from, e.g. --mode / --context-len / --kv-type) and entries holding
+ *     control characters
  *   - local model paths that do not exist (relative `./` and `../` paths resolve against the
- *     directory of `toml_path`) and cached / Hugging Face references that are not in `models_dir`
- *     (the message ends with the `cinder pull ...` command that fetches them). With
- *     `allow_auto_pull` an uncached reference is accepted instead and flagged `pending_pull`;
- *     nothing is downloaded here.
+ *     directory of `toml_path`; other bare names are looked up next to `toml_path`, then in
+ *     `models_dir` - never in the working directory) and cached / Hugging Face references that
+ *     are not in `models_dir` (the message ends with the `cinder pull ...` command that fetches
+ *     them). With `allow_auto_pull` an uncached reference is accepted instead and flagged
+ *     `pending_pull`; nothing is downloaded here.
  *
  * With `discover_cache` every cached model whose id and checkpoint do not collide with an
  * explicit entry is appended. `RouterConfig::auto_policy` starts at $CINDER_AUTO_POLICY (when
  * valid), so precedence is: caller CLI flag > file > environment > default.
  *
  * Returns 0, -ENOENT (missing config file, local path or uncached model), -EFBIG (file larger
- * than 1 MiB) or -EINVAL (anything else); `out` is untouched on failure.
+ * than 1 MiB), another negated errno when the file cannot be read (e.g. -EACCES, -EISDIR) or
+ * -EINVAL (anything else); `out` is untouched on failure.
  */
 int load_router_config(const std::string &toml_path,
 		       const std::string &models_dir,
@@ -152,21 +155,31 @@ bool resolve_router_model_name(const RouterConfig &cfg,
 			       const RouterModelConfig *&out_model,
 			       const RouterProfile *&out_profile);
 
+/* The request schema apply_profile_overlay() edits. */
+enum class ProfileApiDialect : uint8_t {
+	OpenAiChat,        /* POST /v1/chat/completions and /v1/completions */
+	AnthropicMessages, /* POST /v1/messages */
+	OpenAiResponses,   /* POST /v1/responses */
+};
+
 /*
  * Apply `profile` to a client request body and point "model" at the canonical id. Fields the
  * client already sent (non-null) are never overwritten.
- *   OpenAI (chat/completions, completions, responses): temperature, top_p, top_k, presence /
- *     frequency penalty, max_tokens (skipped when max_completion_tokens / max_output_tokens is
- *     present), chat_template_kwargs.enable_thinking, and `system_prompt` placed before the
- *     leading "system" message of `messages` (or as a new first message).
- *   Anthropic (/v1/messages): temperature, top_p, top_k, max_tokens, `thinking` =
+ *   OpenAiChat: temperature, top_p, top_k, presence / frequency penalty, max_tokens (skipped when
+ *     max_completion_tokens is present), chat_template_kwargs.enable_thinking, and `system_prompt`
+ *     placed before the content of the leading "system" / "developer" message of `messages` (or
+ *     as a new first "system" message).
+ *   AnthropicMessages: temperature, top_p, top_k, max_tokens, `thinking` =
  *     {"type":"enabled"|"disabled"} from enable_thinking, and `system_prompt` prepended to the
  *     top-level `system` (string or text blocks).
+ *   OpenAiResponses: temperature, top_p, max_output_tokens (from max_tokens), reasoning.effort =
+ *     "none" (enable_thinking = false) or "medium" (enable_thinking = true), and `system_prompt`
+ *     prepended to `instructions`.
  * A body that is not a JSON object is left untouched.
  */
 void apply_profile_overlay(const RouterProfile &profile,
 			   const std::string &canonical_model_id,
-			   bool is_anthropic,
+			   ProfileApiDialect dialect,
 			   JsonValue &body);
 
 } /* namespace cinder::cli */

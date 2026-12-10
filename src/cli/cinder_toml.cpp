@@ -2,8 +2,10 @@
  * Cinder CLI: src/cli/cinder_toml.cpp
  *
  * Zero-dependency TOML subset parser (see cinder_toml.h for the supported grammar).
- * A single-pass cursor parser: no recursion beyond one array level, so hostile input cannot
- * exhaust the stack, and every diagnostic is "<source>:<line>: <reason>".
+ * A single-pass cursor parser: no recursion beyond one array level, and keys / headers are capped
+ * at kTomlMaxKeyDepth parts, so hostile input can neither exhaust the stack while parsing nor build
+ * tables nested deeply enough to do so when they are destroyed. Every diagnostic is
+ * "<source>:<line>: <reason>".
  */
 #include "cli/cinder_toml.h"
 
@@ -405,6 +407,8 @@ int Parser::parse_key_path(std::vector<std::string> &parts)
 			part.assign(start, static_cast<size_t>(cur_ - start));
 		}
 		parts.push_back(std::move(part));
+		if (parts.size() > kTomlMaxKeyDepth)
+			return fail("key has more than " + std::to_string(kTomlMaxKeyDepth) + " dotted parts");
 		skip_blanks();
 		if (peek() == '.') {
 			++cur_;
@@ -722,6 +726,8 @@ int Parser::parse_escape(std::string &out)
 			cp = (cp << 4) | static_cast<uint32_t>(h);
 			++cur_;
 		}
+		if (cp == 0u) /* would truncate the value wherever it becomes a C string (argv, paths) */
+			return fail("NUL (\\u0000) is not allowed in strings");
 		if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu))
 			return fail("invalid unicode scalar value in escape");
 		append_utf8(out, cp);

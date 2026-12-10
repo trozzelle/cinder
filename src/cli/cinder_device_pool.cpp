@@ -111,6 +111,16 @@ FitRequest make_fit_request(const RouterModelConfig &m, AutoPolicy router_policy
 	r.metal_vram_budget_gb  = static_cast<float>(m.metal_vram_budget_gb.value_or(0.0));
 	r.metal_locked_bytes    = locked_metal;
 	r.hip_locked_bytes      = locked_hip;
+	/* Explicit split settings: budget exactly the layout the child is launched with (the planner
+	 * honors them only in explicit modes; the other dual-GPU modes keep their own GPU options). */
+	if (!m.mode_auto && (m.mode == FitExecMode::LayerSplit || m.mode == FitExecMode::ExpertSplit)) {
+		r.has_first_gpu  = m.first_gpu.has_value();
+		r.first_gpu      = m.first_gpu.value_or(r.first_gpu);
+		r.has_second_gpu = m.second_gpu.has_value();
+		r.second_gpu     = m.second_gpu.value_or(r.second_gpu);
+		r.split_layer    = m.split_layer.value_or(0u);
+		r.expert_ratio   = static_cast<float>(m.expert_ratio.value_or(0.0));
+	}
 	return r;
 }
 
@@ -207,7 +217,7 @@ struct DevicePoolManager::Slot {
 	RouterModelConfig cfg;
 	SlotState         state          = SlotState::Unloaded;
 	bool              removed        = false; /* dropped from the config; stopped once idle, then erased */
-	uint64_t          gen            = 0u;    /* bumped whenever the child's identity changes; guards stale leases */
+	uint64_t          gen            = 0u;    /* fresh next_lease_gen_ per child change; guards stale leases */
 	uint32_t          active         = 0u;    /* live leases (a loading slot counts its requester) */
 	int64_t           last_used_ms   = 0;
 	uint64_t          metal_reserved = 0u;
@@ -293,7 +303,7 @@ DevicePoolManager::Victim DevicePoolManager::begin_unload_locked(Slot &slot)
 	v.slot     = &slot;
 	v.pid      = slot.pid;
 	slot.state = SlotState::Unloading;
-	++slot.gen; /* outstanding leases belong to the dying child */
+	slot.gen   = ++next_lease_gen_; /* outstanding leases belong to the dying child */
 	slot.active = 0u;
 	return v;
 }
@@ -376,11 +386,33 @@ void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const Hardw
 		by_id_[s->cfg.id] = s.get();
 }
 
+/* A pinned model's memory: live (already resident) or planned while pins are validated. */
+struct DevicePoolManager::PinReservation {
+	std::string id;
+	uint64_t    metal = 0u;
+	uint64_t    hip   = 0u;
+};
+
+/* Pinned models of `cfg` that are resident right now: they keep their live reservations. */
+std::vector<DevicePoolManager::PinReservation> DevicePoolManager::live_pins_locked(const RouterConfig &cfg) const
+{
+	std::vector<PinReservation> live;
+	for (const RouterModelConfig &m : cfg.models) {
+		const Slot *s = m.pin ? find_locked(m.id) : nullptr;
+		if (s && (s->state == SlotState::Loading || s->state == SlotState::Ready))
+			live.push_back({m.id, s->metal_reserved, s->hip_reserved});
+	}
+	return live;
+}
+
 /*
  * Plan the pinned models one after another against the hardware (explicit placements first) and
- * explain exactly which device overflows when they cannot all be resident.
+ * explain exactly which device overflows when they cannot all be resident. Pins in `live` are
+ * resident already: they hold their live reservations, whatever a fresh plan would pick, and the
+ * other pins are planned around them.
  */
-int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProfile &hw, std::string *err) const
+int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProfile &hw,
+				     const std::vector<PinReservation> &live, std::string *err) const
 {
 	auto fail = [&](int rc, const std::string &msg) {
 		if (err)
@@ -398,15 +430,16 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 					     std::to_string(cfg.max_loaded) + "): " + names);
 	}
 
-	struct Placed {
-		std::string id;
-		uint64_t    metal = 0u;
-		uint64_t    hip   = 0u;
-	};
-	std::vector<Placed> placed;
-	uint64_t            locked_metal = 0u;
-	uint64_t            locked_hip   = 0u;
+	std::vector<PinReservation> placed       = live;
+	uint64_t                    locked_metal = 0u;
+	uint64_t                    locked_hip   = 0u;
+	for (const PinReservation &p : live) {
+		locked_metal += p.metal;
+		locked_hip += p.hip;
+	}
 	for (const RouterModelConfig *m : pinned) {
+		if (std::any_of(live.begin(), live.end(), [&](const PinReservation &p) { return p.id == m->id; }))
+			continue;
 		if (m->pending_pull || m->model_path.empty())
 			return fail(-ENOENT, "pinned model '" + m->id + "' is not cached yet (waiting for auto-pull)");
 		ModelFootprint fp;
@@ -483,7 +516,7 @@ int DevicePoolManager::init(const RouterConfig &cfg, std::string *err)
 	}
 
 	const HardwareProfile hw = ops_.probe_hardware();
-	if (int rc = validate_pins(cfg, hw, err))
+	if (int rc = validate_pins(cfg, hw, {}, err))
 		return rc; /* nothing has been started */
 	{
 		std::lock_guard<std::mutex> lk(mu_);
@@ -512,38 +545,34 @@ int DevicePoolManager::init(const RouterConfig &cfg, std::string *err)
 	return 0;
 }
 
-int DevicePoolManager::ensure_footprint_locked(std::unique_lock<std::mutex> &lk, Slot &slot, std::string *err)
+/*
+ * Read the checkpoint header of `slot` with the mutex released; the caller made sure no other
+ * thread is inspecting it. `inspecting` keeps erase_drained_locked() away from the slot meanwhile,
+ * so it is still alive when the mutex is retaken.
+ */
+int DevicePoolManager::inspect_footprint_locked(std::unique_lock<std::mutex> &lk, Slot &slot, std::string *err)
 {
-	while (!slot.footprint_valid) {
-		if (slot.inspecting) { /* another thread is reading this checkpoint's header */
-			cv_.wait(lk);
-			continue;
-		}
-		slot.inspecting          = true;
-		const std::string path   = slot.cfg.model_path;
-		const KvCacheType kv_k   = slot.cfg.kv_type_k.value_or(KvCacheType::F16);
-		const KvCacheType kv_v   = slot.cfg.kv_type_v.value_or(KvCacheType::F16);
-		const uint64_t    epoch  = slot.footprint_epoch;
-		lk.unlock();
-		ModelFootprint fp;
-		std::string    ierr;
-		const int      rc = ops_.inspect_model(path, kv_k, kv_v, fp, &ierr);
-		lk.lock();
-		slot.inspecting = false;
-		if (rc == 0 && slot.footprint_epoch == epoch) {
-			slot.footprint       = std::move(fp);
-			slot.footprint_valid = true;
-		}
-		cv_.notify_all();
-		if (rc != 0) {
-			if (err) {
-				*err = "cannot inspect model '" + slot.cfg.id + "': " +
-				       (ierr.empty() ? std::string(std::strerror(-rc)) : ierr);
-			}
-			return rc;
-		}
+	slot.inspecting         = true;
+	const std::string path  = slot.cfg.model_path;
+	const KvCacheType kv_k  = slot.cfg.kv_type_k.value_or(KvCacheType::F16);
+	const KvCacheType kv_v  = slot.cfg.kv_type_v.value_or(KvCacheType::F16);
+	const uint64_t    epoch = slot.footprint_epoch;
+	lk.unlock();
+	ModelFootprint fp;
+	std::string    ierr;
+	const int      rc = ops_.inspect_model(path, kv_k, kv_v, fp, &ierr);
+	lk.lock();
+	slot.inspecting = false;
+	if (rc == 0 && slot.footprint_epoch == epoch) {
+		slot.footprint       = std::move(fp);
+		slot.footprint_valid = true;
 	}
-	return 0;
+	cv_.notify_all(); /* requests queued behind this inspection */
+	if (rc != 0 && err) {
+		*err = "cannot inspect model '" + slot.cfg.id + "': " +
+		       (ierr.empty() ? std::string(std::strerror(-rc)) : ierr);
+	}
+	return rc;
 }
 
 AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t wait_timeout_ms)
@@ -605,8 +634,17 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 				    "model '" + model_id + "' is not cached yet (waiting for auto-pull)");
 		}
 		if (!s->footprint_valid) {
+			if (s->inspecting) { /* another request is reading this checkpoint's header */
+				if (timed_out) {
+					return fail(AcquireError::Busy,
+						    "timed out waiting for model '" + model_id + "' to be inspected");
+				}
+				if (cv_.wait_until(lk, deadline) == std::cv_status::timeout)
+					timed_out = true;
+				continue; /* `s` may be gone by now: look the model up again */
+			}
 			std::string ierr;
-			if (ensure_footprint_locked(lk, *s, &ierr) != 0)
+			if (inspect_footprint_locked(lk, *s, &ierr) != 0)
 				return fail(AcquireError::LoadFailed, ierr);
 			continue; /* the mutex was released while inspecting: re-evaluate everything */
 		}
@@ -707,7 +745,7 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 		for (Slot *v : victims)
 			victim_refs.push_back(begin_unload_locked(*v));
 		evictions_total_ += victims.size();
-		++s->gen;
+		s->gen              = ++next_lease_gen_;
 		s->state            = SlotState::Loading;
 		s->metal_reserved   = plan.metal_bytes;
 		s->hip_reserved     = plan.hip_bytes;
@@ -899,10 +937,12 @@ int DevicePoolManager::reload_config(const RouterConfig &cfg, std::string *err)
 			*err = msg;
 		return rc;
 	};
+	std::vector<PinReservation> live;
 	{
 		std::lock_guard<std::mutex> lk(mu_);
 		if (!initialized_ || shutting_down_)
 			return fail(-EINVAL, "pool is not running");
+		live = live_pins_locked(cfg); /* retained pins keep running with what they hold now */
 	}
 	std::set<std::string> ids;
 	for (const auto &m : cfg.models) {
@@ -910,7 +950,7 @@ int DevicePoolManager::reload_config(const RouterConfig &cfg, std::string *err)
 			return fail(-EINVAL, "duplicate model id '" + m.id + "'");
 	}
 	const HardwareProfile hw = ops_.probe_hardware();
-	if (int rc = validate_pins(cfg, hw, err))
+	if (int rc = validate_pins(cfg, hw, live, err))
 		return rc; /* keep the old configuration */
 	{
 		std::lock_guard<std::mutex> lk(mu_);
@@ -918,6 +958,7 @@ int DevicePoolManager::reload_config(const RouterConfig &cfg, std::string *err)
 			return fail(-EINVAL, "pool is not running");
 		apply_config_locked(cfg, hw);
 		erase_drained_locked();
+		cv_.notify_all(); /* waiters re-evaluate: dropped models, new limits and pins */
 	}
 	reap_idle_now(); /* stops models that were dropped and are idle */
 	return 0;
@@ -1028,26 +1069,22 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m,
 	add("--port", "0");
 	add("--port-file", port_file);
 
-	/* The placement the pool budgeted for, spelled out so the child cannot choose another. */
+	/* The placement the pool budgeted for, spelled out so the child cannot choose another. Split
+	 * settings from the config reach the child only through the plan (the planner honors explicit
+	 * ones), so the launched layout is always the reserved one. */
 	add("--mode", fit_exec_mode_name(plan.chosen_mode));
 	const bool layer_split  = plan.chosen_mode == FitExecMode::LayerSplit;
 	const bool expert_split = plan.chosen_mode == FitExecMode::ExpertSplit;
 	if (layer_split || expert_split) {
-		add("--first-gpu", fit_gpu_choice_name(m.first_gpu.value_or(plan.first_gpu)));
-		add("--second-gpu", fit_gpu_choice_name(m.second_gpu.value_or(plan.second_gpu)));
+		add("--first-gpu", fit_gpu_choice_name(plan.first_gpu));
+		add("--second-gpu", fit_gpu_choice_name(plan.second_gpu));
 	}
-	if (layer_split) {
-		const uint32_t split = m.split_layer.value_or(0u) > 0u ? *m.split_layer : plan.split_layer;
-		if (split > 0u)
-			add("--split-layer", std::to_string(split));
-	}
-	if (expert_split) {
-		if (m.expert_ratio.value_or(0.0) > 0.0) {
-			add("--expert-ratio", fmt_double(*m.expert_ratio, "%.15g"));
-		} else if (plan.expert_ratio > 0.0f) {
-			add("--expert-ratio", fmt_double(static_cast<double>(plan.expert_ratio), "%.9g")); /* float round-trip */
-		}
-	}
+	if (layer_split && plan.split_layer > 0u)
+		add("--split-layer", std::to_string(plan.split_layer));
+	/* The planner's ratio is snapped to whole experts, so the child places exactly that many;
+	 * %.9g round-trips the float. */
+	if (expert_split && plan.expert_ratio > 0.0f)
+		add("--expert-ratio", fmt_double(static_cast<double>(plan.expert_ratio), "%.9g"));
 	add("--context-len", std::to_string(plan.resolved_context_len));
 
 	if (m.max_batch_size)
@@ -1090,30 +1127,23 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m,
 
 std::string child_runtime_stem(const std::string &model_id)
 {
-	constexpr size_t kMaxStem = 60u;
+	constexpr size_t kMaxPrefix = 60u;
 	std::string      safe;
-	bool             changed = false;
+	safe.reserve(std::min(model_id.size(), kMaxPrefix));
 	for (unsigned char c : model_id) {
+		if (safe.size() == kMaxPrefix)
+			break;
 		const bool ok = std::isalnum(c) != 0 || c == '.' || c == '_' || c == '-';
 		safe.push_back(ok ? static_cast<char>(c) : '_');
-		changed = changed || !ok;
 	}
-	if (safe.empty()) {
-		safe    = "model";
-		changed = true;
-	}
-	if (safe.front() == '.') {
+	if (safe.empty())
+		safe = "model";
+	if (safe.front() == '.')
 		safe.front() = '_';
-		changed      = true;
-	}
-	if (safe.size() > kMaxStem) {
-		safe.resize(kMaxStem);
-		changed = true;
-	}
-	if (!changed)
-		return safe;
-	const uint64_t     h = fnv1a64(model_id);
-	unsigned char      bytes[8];
+	/* Always suffixed by a hash of the exact id: ids that sanitize, truncate or case-fold (APFS)
+	 * to the same prefix still get their own files. */
+	const uint64_t h = fnv1a64(model_id);
+	unsigned char  bytes[8];
 	for (int i = 0; i < 8; ++i)
 		bytes[i] = static_cast<unsigned char>(h >> (56 - 8 * i));
 	return safe + "-" + hex_encode(bytes, sizeof(bytes));
@@ -1122,7 +1152,7 @@ std::string child_runtime_stem(const std::string &model_id)
 std::string read_child_log_tail(const std::string &runtime_dir, const std::string &model_id, size_t max_bytes)
 {
 	const std::string path = runtime_dir + "/" + child_runtime_stem(model_id) + ".log";
-	const int         fd   = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+	const int         fd   = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0)
 		return {};
 	struct stat st{};
@@ -1191,8 +1221,9 @@ uint16_t read_port_file(const std::string &path)
 	return (end == buf || v < 1 || v > 65535) ? 0u : static_cast<uint16_t>(v);
 }
 
-/* GET /health on the loopback child with its bearer token: the HTTP status, or a negated errno. */
-int http_health_status(uint16_t port, const std::string &token, int timeout_ms)
+/* GET `path` on the loopback child, with its bearer token unless `token` is empty: the HTTP
+ * status, or a negated errno. */
+int http_get_status(uint16_t port, const char *path, const std::string &token, int timeout_ms)
 {
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
 	auto       remaining = [&]() {
@@ -1226,8 +1257,10 @@ int http_health_status(uint16_t port, const std::string &token, int timeout_ms)
 		if (soerr != 0)
 			return done(-soerr);
 	}
-	const std::string req = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer " + token +
-				"\r\nConnection: close\r\n\r\n";
+	std::string req = std::string("GET ") + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+	if (!token.empty())
+		req += "Authorization: Bearer " + token + "\r\n";
+	req += "Connection: close\r\n\r\n";
 	size_t sent = 0u;
 	while (sent < req.size()) {
 		const ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, 0);
@@ -1257,6 +1290,22 @@ int http_health_status(uint16_t port, const std::string &token, int timeout_ms)
 		return done(-EPROTO);
 	const size_t sp = head.find(' ');
 	return done(sp == std::string::npos ? -EPROTO : std::atoi(head.c_str() + sp + 1u));
+}
+
+/*
+ * Readiness of the child on `port`: the public GET /health answers 200 once the model is loaded,
+ * then one GET /v1/models with the child's bearer token must answer 200 too - proof that the
+ * listener is the child holding `token`. Returns 1 when ready, 0 when not ready yet, or -EACCES
+ * when the listener rejects the token (it will never become ready for us).
+ */
+int probe_child_health(uint16_t port, const std::string &token, int timeout_ms)
+{
+	if (http_get_status(port, "/health", std::string(), timeout_ms) != 200)
+		return 0;
+	const int status = http_get_status(port, "/v1/models", token, timeout_ms);
+	if (status == 200)
+		return 1;
+	return (status == 401 || status == 403) ? -EACCES : 0;
 }
 
 /* SIGTERM to the child's process group, SIGKILL after the grace period, then waitpid(). */
@@ -1291,7 +1340,8 @@ std::vector<std::string> build_child_env(const InstallPaths &paths, const std::s
 {
 	std::vector<std::string> env;
 	for (char **e = *_NSGetEnviron(); e && *e; ++e) {
-		if (std::strncmp(*e, "CINDER_API_KEY=", 15u) != 0) /* the router's own key is not the child's */
+		/* The router's own key and CORS policy are not the child's: only the router talks to it. */
+		if (std::strncmp(*e, "CINDER_API_KEY=", 15u) != 0 && std::strncmp(*e, "CINDER_CORS_ORIGIN=", 19u) != 0)
 			env.emplace_back(*e);
 	}
 	auto missing = [&](const char *name) {
@@ -1338,7 +1388,7 @@ int posix_spawn_child(PosixState &st, const RouterModelConfig &m, const FitPlan 
 	const std::string port_file = st.runtime_dir + "/" + stem + ".port";
 	const std::string log_path  = st.runtime_dir + "/" + stem + ".log";
 	::unlink(port_file.c_str()); /* never mistake a previous run's port for this child's */
-	const int log_fd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	const int log_fd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
 	if (log_fd < 0) {
 		const int e = errno;
 		err = "cannot open " + log_path + ": " + std::strerror(e);
@@ -1414,8 +1464,15 @@ int posix_spawn_child(PosixState &st, const RouterModelConfig &m, const FitPlan 
 		}
 		if (port == 0u)
 			port = read_port_file(port_file);
-		if (port != 0u && http_health_status(port, token, 1000) == 200)
-			break;
+		if (port != 0u) {
+			const int ready = probe_child_health(port, token, 1000);
+			if (ready > 0)
+				break;
+			if (ready < 0) {
+				return finish_failure(ready, "cinder-serve on port " + std::to_string(port) +
+								     " rejected the router's API key");
+			}
+		}
 		const auto elapsed =
 			std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
 		if (elapsed.count() >= timeout_ms) {

@@ -3,8 +3,10 @@
  *
  * Zero-dependency parser for the TOML subset used by `router.toml`:
  *   - UTF-8 documents up to 1 MiB, `#` comments, LF or CRLF line endings
- *   - `[table]`, `[table.sub.name]`, `[[array_of_tables]]` and dotted keys (`a.b = 1`)
- *   - basic "double-quoted" strings (\b \t \n \f \r \" \\ \uXXXX \UXXXXXXXX) and 'literal' strings
+ *   - `[table]`, `[table.sub.name]`, `[[array_of_tables]]` and dotted keys (`a.b = 1`); a key or
+ *     header has at most kTomlMaxKeyDepth dotted parts
+ *   - basic "double-quoted" strings (\b \t \n \f \r \" \\ \uXXXX \UXXXXXXXX, except U+0000) and
+ *     'literal' strings
  *   - signed 64-bit integers (decimal with `_` separators, 0x / 0o / 0b), IEEE-754 doubles, booleans
  *   - flat, possibly multi-line arrays of homogeneous scalars
  * Multi-line strings, inline tables, nested arrays, date/times and inf/nan are rejected.
@@ -25,6 +27,10 @@ namespace cinder::cli {
 
 /* Largest accepted document; anything bigger fails with -EFBIG. */
 inline constexpr size_t kTomlMaxBytes = 1024u * 1024u;
+
+/* Most dotted parts in one key or table header, so hostile input cannot nest tables deep enough
+ * to exhaust the stack when the document is destroyed. */
+inline constexpr size_t kTomlMaxKeyDepth = 16u;
 
 enum class TomlType : uint8_t {
 	String,

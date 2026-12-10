@@ -66,7 +66,8 @@ const char *acquire_error_name(AcquireError e);
 struct ChildProcessOps {
 	/*
 	 * Start a cinder-serve child for `model` placed as `plan`, hand it `token` as its API key and
-	 * block until it serves /health. Returns 0 and sets out_port / out_pid, or a negated errno
+	 * block until it is ready: GET /health answers 200 and an authenticated GET /v1/models proves
+	 * the listener holds `token`. Returns 0 and sets out_port / out_pid, or a negated errno
 	 * with `err` describing the failure (including the tail of the child's stderr). On failure
 	 * the implementation must leave no live child behind and should report out_pid = 0; the pool
 	 * additionally reaps any pid > 0 reported alongside an error.
@@ -98,16 +99,18 @@ struct PosixChildOptions {
 
 /*
  * Production ops: fork/exec of `cinder-serve` (own process group via setpgid(0, 0), random 32-byte
- * hex CINDER_API_KEY in its environment, `--port 0 --port-file <runtime_dir>/<id>.port`, output
- * captured in <runtime_dir>/<id>.log), readiness by port file + GET /health with the bearer
- * token, hardware from `macrdna-stat` + sysctl, footprints from inspect_model_footprint().
+ * hex CINDER_API_KEY in its environment instead of the router's CINDER_API_KEY / CINDER_CORS_ORIGIN,
+ * `--port 0 --port-file <runtime_dir>/<stem>.port`, output captured in <runtime_dir>/<stem>.log,
+ * which is never opened through a symlink), readiness by port file + GET /health + GET /v1/models
+ * with the bearer token (a listener that rejects the token fails the spawn at once), hardware from
+ * `macrdna-stat` + sysctl, footprints from inspect_model_footprint().
  */
 ChildProcessOps make_posix_child_ops(const InstallPaths &paths,
 				     const std::string &runtime_dir,
 				     const PosixChildOptions &opts = PosixChildOptions{});
 
-/* File stem used for a model's port / log files: the id itself when it is a plain file name,
- * otherwise a sanitized prefix plus a hash so distinct ids never share files. */
+/* File stem used for a model's port / log files: a sanitized prefix of the id plus a hash of the
+ * exact id, so distinct ids - even ones differing only in case on APFS - never share files. */
 std::string child_runtime_stem(const std::string &model_id);
 
 /* Last `max_bytes` of the child's captured output ("" when there is none). */
@@ -116,7 +119,8 @@ std::string read_child_log_tail(const std::string &runtime_dir,
 				size_t max_bytes = 2048u);
 
 /* cinder-serve arguments (without argv[0]) that realize `plan` for `model`: the placement the
- * pool budgeted for is always passed explicitly, never `--mode auto`. */
+ * pool budgeted for (mode, GPUs, split layer, expert ratio, context) is always passed explicitly
+ * and taken from the plan alone, never `--mode auto`. */
 std::vector<std::string> build_child_serve_args(const RouterModelConfig &model,
 						const FitPlan &plan,
 						const std::string &port_file);
@@ -261,9 +265,10 @@ public:
 
 	/*
 	 * Apply a new configuration without disturbing running children: pins are re-validated first
-	 * (-ENOMEM and the old configuration stays on failure), then catalog, profiles, TTLs, pins and
-	 * limits change in place. New launch settings apply the next time a model loads; models
-	 * dropped from the file stop as soon as they are idle. Hardware is re-probed.
+	 * (those still resident count with their live reservations; -ENOMEM and the old configuration
+	 * stays on failure), then catalog, profiles, TTLs, pins and limits change in place. New launch
+	 * settings apply the next time a model loads; models dropped from the file stop as soon as
+	 * they are idle. Hardware is re-probed.
 	 */
 	int reload_config(const RouterConfig &new_cfg, std::string *err = nullptr);
 
@@ -276,6 +281,7 @@ private:
 	friend class SlotLease;
 	struct Slot;
 	struct Victim;
+	struct PinReservation;
 
 	void release_lease(const std::string &model_id, uint64_t generation);
 
@@ -298,12 +304,15 @@ private:
 	uint64_t                load_failures_total_   = 0u;
 	uint64_t                crashes_total_         = 0u;
 	double                  cold_load_seconds_sum_ = 0.0;
+	uint64_t                next_lease_gen_        = 0u; /* pool-wide, so a generation is never reused */
 
 	/* ---- helpers (names end in _locked when mu_ must be held) ---- */
 	Slot *find_locked(const std::string &id) const;
 	void  apply_config_locked(const RouterConfig &cfg, const HardwareProfile &hw);
-	int   validate_pins(const RouterConfig &cfg, const HardwareProfile &hw, std::string *err) const;
-	int   ensure_footprint_locked(std::unique_lock<std::mutex> &lk, Slot &slot, std::string *err);
+	int   validate_pins(const RouterConfig &cfg, const HardwareProfile &hw,
+			    const std::vector<PinReservation> &live, std::string *err) const;
+	std::vector<PinReservation> live_pins_locked(const RouterConfig &cfg) const;
+	int   inspect_footprint_locked(std::unique_lock<std::mutex> &lk, Slot &slot, std::string *err);
 	FitRequest make_fit_request_locked(const Slot &slot) const;
 	void  used_locked(uint64_t &metal, uint64_t &hip, uint32_t &loaded) const;
 	void  pinned_locked(uint64_t &metal, uint64_t &hip) const;

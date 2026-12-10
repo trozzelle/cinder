@@ -9,7 +9,6 @@
 #include "cli/cinder_router_config.h"
 
 #include "cli/cinder_models.h"
-#include "cli/cinder_paths.h"
 #include "cli/cinder_toml.h"
 
 #include <algorithm>
@@ -326,10 +325,83 @@ struct LoadCtx {
 	bool        allow_auto_pull = false;
 };
 
+std::string lower_ascii(std::string s)
+{
+	for (char &c : s)
+		c = to_lower(c);
+	return s;
+}
+
+/* Entry path of the cached model called `name`: exact id or cache directory name, then the same
+ * case-insensitively, then - for a name without ":quant" - the only cached quant of that repo. */
+std::string match_cached_name(const std::vector<CachedModel> &cached, const std::string &name)
+{
+	for (const auto &c : cached) {
+		if (c.id == name || c.dir_name == name)
+			return c.entry_path;
+	}
+	const std::string lc = lower_ascii(name);
+	for (const auto &c : cached) {
+		if (lower_ascii(c.id) == lc || lower_ascii(c.dir_name) == lc)
+			return c.entry_path;
+	}
+	if (name.find(':') != std::string::npos)
+		return {};
+	const std::string  prefix = lc + ":";
+	const CachedModel *only   = nullptr;
+	size_t             quants = 0u;
+	for (const auto &c : cached) {
+		if (lower_ascii(c.id).rfind(prefix, 0u) == 0u) {
+			only = &c;
+			++quants;
+		}
+	}
+	return quants == 1u ? only->entry_path : std::string();
+}
+
+/*
+ * Cached checkpoint for a bare reference, looked up in models_dir only: unlike the `cinder` CLI,
+ * the router never tries the reference as a path relative to its working directory, which has
+ * nothing to do with the config. Cached ids match as elsewhere (exact, case-insensitive, an
+ * unambiguous quant, a ".gguf" suffix on the quant ignored); an "@rev" pin matches only a copy
+ * pulled at exactly that revision.
+ */
+std::string find_cached_model(const std::string &models_dir, const std::string &ref)
+{
+	const std::vector<CachedModel> cached = list_cached_models(models_dir);
+	if (std::string hit = match_cached_name(cached, ref); !hit.empty())
+		return hit;
+	std::string repo, rev, quant;
+	if (!parse_hf_model_ref(ref, repo, rev, quant))
+		return {};
+	if (quant.size() > 5u && lower_ascii(quant.substr(quant.size() - 5u)) == ".gguf")
+		quant.resize(quant.size() - 5u);
+	const std::string base = quant.empty() ? repo : repo + ":" + quant;
+	if (rev.empty())
+		return base != ref ? match_cached_name(cached, base) : std::string();
+
+	const std::string  want   = lower_ascii(base);
+	const std::string  prefix = lower_ascii(repo) + ":";
+	const CachedModel *only   = nullptr;
+	size_t             quants = 0u;
+	for (const auto &c : cached) {
+		const std::string id = lower_ascii(c.id);
+		if (c.revision == rev && id == want)
+			return c.entry_path;
+		if (quant.empty() && id.rfind(prefix, 0u) == 0u) {
+			++quants;
+			if (c.revision == rev)
+				only = &c;
+		}
+	}
+	return quants == 1u && only ? only->entry_path : std::string();
+}
+
 /*
  * Resolve a `model` / `draft_model` / `mtp_model` value to a checkpoint path:
  *   `/abs`, `~/x`, `./x`, `../x`  -> that local path (relative ones against the config directory)
- *   anything else                 -> a path next to router.toml, else a cached model id
+ *   anything else                 -> a path next to router.toml, else a cached model id (never a
+ *                                    path relative to the working directory)
  * Uncached Hugging Face references fail with the `cinder pull` command, or (auto-pull) are
  * accepted and reported through `pending`.
  */
@@ -381,7 +453,7 @@ int resolve_model_ref(const Diag &d, int line, const char *what, const std::stri
 	}
 
 	/* Cached ids (exact, case-insensitive, unambiguous quant) and `@rev` pins; never pulls. */
-	const std::string resolved = resolve_or_pull_model_arg(InstallPaths(), ref, ctx.models_dir, false);
+	const std::string resolved = find_cached_model(ctx.models_dir, ref);
 	if (!resolved.empty()) {
 		out_path = canonical_or_same(resolved);
 		return 0;
@@ -449,9 +521,18 @@ int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string>
 		return 0;
 	if (!v->is_array())
 		return d.fail(v->line, "'extra_args' must be an array of strings");
-	for (const auto &item : v->items) {
+	for (size_t i = 0u; i < v->items.size(); ++i) {
+		const TomlValue &item = v->items[i];
 		if (!item.is_string())
 			return d.fail(v->line, "'extra_args' must be an array of strings");
+		/* A NUL would cut the flag short in the child's argv after it passed the check below (and
+		 * no flag needs any other control character). */
+		for (unsigned char c : item.str) {
+			if (c < 0x20u || c == 0x7Fu) {
+				return d.fail(v->line, "extra_args[" + std::to_string(i) +
+							       "] must not contain NUL or control characters");
+			}
+		}
 		std::string flag = item.str;
 		if (flag.rfind("-", 0u) == 0u) {
 			if (const size_t eq = flag.find('='); eq != std::string::npos)
@@ -888,7 +969,7 @@ void prepend_openai_system(JsonValue &body, const std::string &prompt)
 	if (!msgs.empty() && msgs.front().is_object()) {
 		JsonValue       &first = msgs.front();
 		const JsonValue *role  = first.find("role");
-		if (role && role->is_string() && role->as_string() == "system") {
+		if (role && role->is_string() && (role->as_string() == "system" || role->as_string() == "developer")) {
 			const JsonValue *content = first.find("content");
 			if (content && content->is_string()) {
 				const std::string merged = with_prompt(prompt, content->as_string());
@@ -919,6 +1000,32 @@ void prepend_anthropic_system(JsonValue &body, const std::string &prompt)
 	} else if (sys->is_array()) {
 		auto &arr = body["system"].as_array();
 		arr.insert(arr.begin(), text_part(prompt + "\n\n"));
+	}
+}
+
+void prepend_responses_instructions(JsonValue &body, const std::string &prompt)
+{
+	const JsonValue *ins = body.find("instructions");
+	if (!ins || ins->is_null()) {
+		body["instructions"] = prompt;
+	} else if (ins->is_string()) {
+		const std::string merged = with_prompt(prompt, ins->as_string());
+		body["instructions"]     = merged;
+	}
+}
+
+/* cinder-serve turns thinking off for reasoning.effort "none" and on for any other effort;
+ * "medium" is the API's default level. */
+void set_reasoning_effort(JsonValue &body, bool enable_thinking)
+{
+	const char      *effort    = enable_thinking ? "medium" : "none";
+	const JsonValue *reasoning = body.find("reasoning");
+	if (!reasoning || reasoning->is_null()) {
+		JsonValue r       = JsonValue::make_object();
+		r["effort"]       = effort;
+		body["reasoning"] = std::move(r);
+	} else if (reasoning->is_object() && absent(*reasoning, "effort")) {
+		body["reasoning"]["effort"] = effort;
 	}
 }
 
@@ -1097,7 +1204,7 @@ bool resolve_router_model_name(const RouterConfig &cfg,
 
 void apply_profile_overlay(const RouterProfile &profile,
 			   const std::string &canonical_model_id,
-			   bool is_anthropic,
+			   ProfileApiDialect dialect,
 			   JsonValue &body)
 {
 	if (!body.is_object())
@@ -1108,16 +1215,23 @@ void apply_profile_overlay(const RouterProfile &profile,
 		body["temperature"] = *profile.temperature;
 	if (profile.top_p && absent(body, "top_p"))
 		body["top_p"] = *profile.top_p;
+
+	if (dialect == ProfileApiDialect::OpenAiResponses) {
+		if (profile.max_tokens && absent(body, "max_output_tokens"))
+			body["max_output_tokens"] = static_cast<int64_t>(*profile.max_tokens);
+		if (profile.enable_thinking)
+			set_reasoning_effort(body, *profile.enable_thinking);
+		if (!profile.system_prompt.empty())
+			prepend_responses_instructions(body, profile.system_prompt);
+		return;
+	}
+
 	if (profile.top_k && absent(body, "top_k"))
 		body["top_k"] = static_cast<int64_t>(*profile.top_k);
 
-	const bool has_limit = !absent(body, "max_tokens") ||
-			       (!is_anthropic && (!absent(body, "max_completion_tokens") ||
-						  !absent(body, "max_output_tokens")));
-	if (profile.max_tokens && !has_limit)
-		body["max_tokens"] = static_cast<int64_t>(*profile.max_tokens);
-
-	if (is_anthropic) {
+	if (dialect == ProfileApiDialect::AnthropicMessages) {
+		if (profile.max_tokens && absent(body, "max_tokens"))
+			body["max_tokens"] = static_cast<int64_t>(*profile.max_tokens);
 		if (profile.enable_thinking && absent(body, "thinking")) {
 			JsonValue th = JsonValue::make_object();
 			th["type"]   = *profile.enable_thinking ? "enabled" : "disabled";
@@ -1128,6 +1242,8 @@ void apply_profile_overlay(const RouterProfile &profile,
 		return;
 	}
 
+	if (profile.max_tokens && absent(body, "max_tokens") && absent(body, "max_completion_tokens"))
+		body["max_tokens"] = static_cast<int64_t>(*profile.max_tokens);
 	if (profile.presence_penalty && absent(body, "presence_penalty"))
 		body["presence_penalty"] = *profile.presence_penalty;
 	if (profile.frequency_penalty && absent(body, "frequency_penalty"))
