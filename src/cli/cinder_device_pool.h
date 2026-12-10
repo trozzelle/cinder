@@ -1,0 +1,319 @@
+/*
+ * Cinder CLI: src/cli/cinder_device_pool.h
+ *
+ * Device-aware pool of `cinder-serve` children for `cinder serve --router`.
+ *
+ * Each configured model runs in its own child process (isolation, and a guaranteed OS-level
+ * reclaim of Metal / HIP / DART memory when it stops). The pool decides *which* children may
+ * be resident at once:
+ *   - separate `metal` and `hip` memory pools; a split model reserves bytes in both
+ *   - placement comes from plan_model_fit() with the bytes held by pinned models locked, so an
+ *     unpinned `auto` model spills to the other device instead of evicting a pinned one
+ *   - device-scoped LRU eviction: only idle, unpinned models that free memory on a device that
+ *     is actually short are stopped, and every victim is reaped before the incoming child spawns
+ *   - concurrent cold requests for one model share a single spawn
+ *   - per-model idle TTL, `pin`, explicit unload / memory release, crash recovery
+ *
+ * Locking: one mutex guards all bookkeeping and is never held across spawn_and_wait_ready() or
+ * stop_and_reap(). Memory for a loading model is reserved under that mutex before it is
+ * released, so racing threads can never double-book a device. All process / hardware / clock
+ * access goes through ChildProcessOps, which unit tests replace with deterministic fakes.
+ */
+#ifndef CINDER_CLI_DEVICE_POOL_H
+#define CINDER_CLI_DEVICE_POOL_H
+
+#include "cli/cinder_paths.h"
+#include "cli/cinder_router_config.h"
+#include "model_fit.h"
+
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <sys/types.h>
+#include <vector>
+
+namespace cinder::cli {
+
+enum class SlotState : uint8_t {
+	Unloaded  = 0,
+	Loading   = 1,
+	Ready     = 2,
+	Unloading = 3,
+};
+
+/* HTTP mapping used by the router: NotFound 404, ModelTooLarge 503, Busy 503, LoadFailed 502,
+ * ShuttingDown 503. acquire_error_name() gives the stable error code for each. */
+enum class AcquireError : uint8_t {
+	Ok            = 0,
+	NotFound      = 1, /* "model_not_found" */
+	ModelTooLarge = 2, /* "model_too_large": does not fit the hardware / pinned reservations */
+	Busy          = 3, /* "models_busy": capacity or a load did not free up before the deadline */
+	LoadFailed    = 4, /* "model_server_failed": the child could not be started */
+	ShuttingDown  = 5, /* "shutting_down" */
+};
+
+const char *slot_state_name(SlotState s);
+const char *acquire_error_name(AcquireError e);
+
+/* Everything the pool needs from the outside world. */
+struct ChildProcessOps {
+	/*
+	 * Start a cinder-serve child for `model` placed as `plan`, hand it `token` as its API key and
+	 * block until it serves /health. Returns 0 and sets out_port / out_pid, or a negated errno
+	 * with `err` describing the failure (including the tail of the child's stderr). On failure
+	 * the implementation must leave no live child behind and should report out_pid = 0; the pool
+	 * additionally reaps any pid > 0 reported alongside an error.
+	 */
+	std::function<int(const RouterModelConfig &model, const FitPlan &plan, const std::string &token,
+			  uint16_t &out_port, pid_t &out_pid, std::string &err)>
+		spawn_and_wait_ready;
+	/* SIGTERM -> grace period -> SIGKILL of the child's process group, then waitpid(). */
+	std::function<void(pid_t pid)> stop_and_reap;
+	/* True while the child process exists (an exited but unreaped child counts as dead). */
+	std::function<bool(pid_t pid)> is_alive;
+	std::function<HardwareProfile()> probe_hardware;
+	std::function<int(const std::string &model_path, KvCacheType k, KvCacheType v, ModelFootprint &out,
+			  std::string *err)>
+		inspect_model;
+	/* Monotonic milliseconds; drives LRU order and idle TTLs (defaults to steady_clock). */
+	std::function<int64_t()> now_ms;
+	/*
+	 * Optional: called once by shutdown_all() so spawn_and_wait_ready() calls that are still
+	 * waiting for a child abort promptly (returning -ECANCELED) instead of for minutes.
+	 */
+	std::function<void()> cancel_spawns;
+};
+
+struct PosixChildOptions {
+	uint32_t stop_grace_ms      = 10000u; /* SIGTERM -> SIGKILL grace period */
+	uint32_t startup_timeout_ms = 0u;     /* 0 = max(120 s, 30 s + 6 s per GiB of planned memory), capped at 900 s */
+};
+
+/*
+ * Production ops: fork/exec of `cinder-serve` (own process group via setpgid(0, 0), random 32-byte
+ * hex CINDER_API_KEY in its environment, `--port 0 --port-file <runtime_dir>/<id>.port`, output
+ * captured in <runtime_dir>/<id>.log), readiness by port file + GET /health with the bearer
+ * token, hardware from `macrdna-stat` + sysctl, footprints from inspect_model_footprint().
+ */
+ChildProcessOps make_posix_child_ops(const InstallPaths &paths,
+				     const std::string &runtime_dir,
+				     const PosixChildOptions &opts = PosixChildOptions{});
+
+/* File stem used for a model's port / log files: the id itself when it is a plain file name,
+ * otherwise a sanitized prefix plus a hash so distinct ids never share files. */
+std::string child_runtime_stem(const std::string &model_id);
+
+/* Last `max_bytes` of the child's captured output ("" when there is none). */
+std::string read_child_log_tail(const std::string &runtime_dir,
+				const std::string &model_id,
+				size_t max_bytes = 2048u);
+
+/* cinder-serve arguments (without argv[0]) that realize `plan` for `model`: the placement the
+ * pool budgeted for is always passed explicitly, never `--mode auto`. */
+std::vector<std::string> build_child_serve_args(const RouterModelConfig &model,
+						const FitPlan &plan,
+						const std::string &port_file);
+
+class DevicePoolManager;
+
+/*
+ * One in-flight request's claim on a Ready child. While any lease exists the model is never
+ * evicted or idle-reaped. Destroying (or release()-ing) it returns the claim; a lease that
+ * outlived its child (unload, crash, shutdown) is ignored. The pool must outlive its leases.
+ */
+class SlotLease {
+public:
+	SlotLease() = default;
+	~SlotLease() { release(); }
+	SlotLease(const SlotLease &)            = delete;
+	SlotLease &operator=(const SlotLease &) = delete;
+	SlotLease(SlotLease &&other) noexcept;
+	SlotLease &operator=(SlotLease &&other) noexcept;
+
+	bool valid() const { return pool_ != nullptr; }
+	const std::string &model_id() const { return model_id_; }
+	uint16_t port() const { return port_; }
+	pid_t pid() const { return pid_; }
+	/* Bearer token the child expects (never expose it to clients). */
+	const std::string &child_token() const { return child_token_; }
+
+	void release();
+
+private:
+	friend class DevicePoolManager;
+	SlotLease(DevicePoolManager *pool, std::string model_id, uint16_t port, pid_t pid, std::string token,
+		  uint64_t generation);
+
+	DevicePoolManager *pool_ = nullptr;
+	std::string        model_id_;
+	uint16_t           port_ = 0u;
+	pid_t              pid_  = 0;
+	std::string        child_token_;
+	uint64_t           generation_ = 0u;
+};
+
+struct AcquireResult {
+	AcquireError error = AcquireError::Ok;
+	std::string  message;       /* detail for any error (plan reason, child stderr tail, ...) */
+	FitPlan      plan;          /* placement the child runs with (also set for ModelTooLarge) */
+	bool         cold_load = false; /* this call started the child */
+	uint32_t     evicted   = 0u;    /* models this call stopped to make room */
+	SlotLease    lease;         /* valid iff error == Ok */
+
+	bool ok() const { return error == AcquireError::Ok; }
+};
+
+struct ReleaseReport {
+	std::vector<std::string> released;
+	std::vector<std::string> skipped_busy;
+	std::vector<std::string> skipped_pinned;
+	std::string              error; /* non-empty when device_scope was not all | metal | hip */
+};
+
+struct SlotStatus {
+	std::string id;
+	SlotState   state          = SlotState::Unloaded;
+	bool        pinned         = false;
+	bool        draining       = false; /* dropped from the config; stopped once idle */
+	uint32_t    active_requests = 0u;
+	uint16_t    port           = 0u;
+	pid_t       pid            = 0;
+	int64_t     last_used_ms   = 0;
+	uint64_t    metal_reserved_bytes = 0u;
+	uint64_t    hip_reserved_bytes   = 0u;
+	bool        plan_valid     = false; /* plan = live placement, or the latest estimate when Unloaded */
+	FitPlan     plan;
+	std::string last_error;
+};
+
+struct PoolStatusSnapshot {
+	HardwareProfile hardware;
+	uint64_t metal_budget_bytes   = 0u;
+	uint64_t hip_budget_bytes     = 0u;
+	uint64_t metal_reserved_bytes = 0u;
+	uint64_t hip_reserved_bytes   = 0u;
+	uint64_t pinned_metal_bytes   = 0u;
+	uint64_t pinned_hip_bytes     = 0u;
+	uint32_t loaded_count         = 0u; /* Loading + Ready + Unloading */
+	uint32_t max_loaded           = 0u;
+	uint64_t evictions_total      = 0u; /* pressure evictions only (not idle reaps / unloads) */
+	uint64_t cold_loads_total     = 0u;
+	uint64_t load_failures_total  = 0u;
+	uint64_t crashes_total        = 0u;
+	double   cold_load_seconds_sum = 0.0;
+	std::vector<SlotStatus> slots; /* config order */
+};
+
+class DevicePoolManager {
+public:
+	explicit DevicePoolManager(ChildProcessOps ops);
+	~DevicePoolManager(); /* shutdown_all() */
+	DevicePoolManager(const DevicePoolManager &)            = delete;
+	DevicePoolManager &operator=(const DevicePoolManager &) = delete;
+
+	/*
+	 * Probe the hardware, register every model, check that all `pin = true` models fit together
+	 * (planned one after another, explicit modes first) and preload them. Nothing is spawned
+	 * unless every pin fits. Returns 0; -ENOMEM when pins exceed a device budget or max_loaded
+	 * (err lists `pinned_bytes > budget_bytes` per device and the pinned models); -ENOENT for a
+	 * pinned model that is not on disk yet; -EIO when a pinned child fails to start; -EALREADY
+	 * on a second call; -EINVAL for duplicate ids or incomplete ChildProcessOps; or the error
+	 * inspect_model reported for an unreadable pinned checkpoint. On failure no child is left
+	 * running and the pool can be initialized again.
+	 */
+	int init(const RouterConfig &cfg, std::string *err = nullptr);
+
+	/*
+	 * Return a lease on a Ready child of `model_id` (a canonical RouterModelConfig::id),
+	 * starting it - and stopping idle LRU victims first - when needed. Waits up to
+	 * wait_timeout_ms for a load in progress or for busy models to drain; concurrent callers for
+	 * the same model share one spawn.
+	 */
+	AcquireResult acquire(const std::string &model_id, uint32_t wait_timeout_ms);
+
+	/* Stop an idle child. 0 on success or when already unloaded, -ENOENT for unknown ids, -EBUSY
+	 * while it has active requests (unless `force`) or is still loading. */
+	int unload_model(const std::string &model_id, bool force, std::string *err = nullptr);
+
+	/* Unload idle models holding memory on "metal", "hip" or "all" devices. */
+	ReleaseReport release_memory(std::string_view device_scope, bool include_pinned);
+
+	/* A proxied connection to `failed_pid` failed before any response: reap the child, free its
+	 * memory and leave the slot Unloaded so the next request respawns it. Stale pids are ignored. */
+	void mark_child_crashed(const std::string &model_id, pid_t failed_pid);
+
+	/* Stop idle children whose TTL expired (and idle ones dropped from the config). */
+	void reap_idle_now();
+
+	/*
+	 * Run reap_idle_now() on a background thread every `interval_ms` (the design calls for 5 s).
+	 * No-op when already running or when the pool is not initialized; shutdown_all() wakes,
+	 * stops and joins the thread.
+	 */
+	void start_idle_reaper(uint32_t interval_ms = 5000u);
+
+	/*
+	 * Apply a new configuration without disturbing running children: pins are re-validated first
+	 * (-ENOMEM and the old configuration stays on failure), then catalog, profiles, TTLs, pins and
+	 * limits change in place. New launch settings apply the next time a model loads; models
+	 * dropped from the file stop as soon as they are idle. Hardware is re-probed.
+	 */
+	int reload_config(const RouterConfig &new_cfg, std::string *err = nullptr);
+
+	PoolStatusSnapshot snapshot() const;
+
+	/* Wake waiters with ShuttingDown, wait out loads in flight, stop every child. Idempotent. */
+	void shutdown_all();
+
+private:
+	friend class SlotLease;
+	struct Slot;
+	struct Victim;
+
+	void release_lease(const std::string &model_id, uint64_t generation);
+
+	ChildProcessOps ops_;
+
+	mutable std::mutex      mu_;
+	std::condition_variable cv_;
+	std::condition_variable reaper_cv_;
+	std::thread             reaper_;
+	bool                    initialized_   = false;
+	bool                    shutting_down_ = false;
+	HardwareProfile         hw_;
+	AutoPolicy              policy_               = AutoPolicy::HipFirst;
+	uint32_t                max_loaded_           = 0u;
+	uint32_t                default_idle_ttl_sec_ = 0u;
+	std::vector<std::unique_ptr<Slot>> slots_;
+	std::map<std::string, Slot *>      by_id_;
+	uint64_t                evictions_total_       = 0u;
+	uint64_t                cold_loads_total_      = 0u;
+	uint64_t                load_failures_total_   = 0u;
+	uint64_t                crashes_total_         = 0u;
+	double                  cold_load_seconds_sum_ = 0.0;
+
+	/* ---- helpers (names end in _locked when mu_ must be held) ---- */
+	Slot *find_locked(const std::string &id) const;
+	void  apply_config_locked(const RouterConfig &cfg, const HardwareProfile &hw);
+	int   validate_pins(const RouterConfig &cfg, const HardwareProfile &hw, std::string *err) const;
+	int   ensure_footprint_locked(std::unique_lock<std::mutex> &lk, Slot &slot, std::string *err);
+	FitRequest make_fit_request_locked(const Slot &slot) const;
+	void  used_locked(uint64_t &metal, uint64_t &hip, uint32_t &loaded) const;
+	void  pinned_locked(uint64_t &metal, uint64_t &hip) const;
+	Victim begin_unload_locked(Slot &slot);
+	void  reap_locked(std::unique_lock<std::mutex> &lk, const std::vector<Victim> &victims);
+	void  erase_drained_locked();
+	uint32_t idle_ttl_locked(const Slot &slot) const;
+	void reaper_loop(uint32_t interval_ms);
+};
+
+} /* namespace cinder::cli */
+
+#endif /* CINDER_CLI_DEVICE_POOL_H */
