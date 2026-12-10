@@ -102,7 +102,8 @@ ENGINE_STORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/model_store.o \
 	$(ENGINE_OBJ_DIR)/mla_model.o \
 	$(ENGINE_OBJ_DIR)/glm5_model.o \
-	$(ENGINE_OBJ_DIR)/tokenizer.o
+	$(ENGINE_OBJ_DIR)/tokenizer.o \
+	$(ENGINE_OBJ_DIR)/model_fit.o
 ENGINE_CORE_OBJS := \
 	$(ENGINE_STORE_OBJS) \
 	$(ENGINE_OBJ_DIR)/grammar.o \
@@ -210,7 +211,8 @@ ASAN_ENGINE_STORE_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_model_store.o \
 	$(ASAN_OBJ_DIR)/engine_mla_model.o \
 	$(ASAN_OBJ_DIR)/engine_glm5_model.o \
-	$(ASAN_OBJ_DIR)/engine_tokenizer.o
+	$(ASAN_OBJ_DIR)/engine_tokenizer.o \
+	$(ASAN_OBJ_DIR)/engine_model_fit.o
 
 ASAN_ENGINE_CPU_OBJS := \
 	$(ASAN_ENGINE_STORE_OBJS) \
@@ -460,6 +462,10 @@ $(ASAN_DIR)/test_cinder_service_runtime: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_se
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 
+$(ASAN_DIR)/test_model_fit: $(ASAN_OBJ_DIR)/test_cpp_test_model_fit.o $(ASAN_ENGINE_STORE_OBJS)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
+
 -include $(wildcard $(ASAN_OBJ_DIR)/*.d)
 
 ASAN_CPU_TEST_BINS := \
@@ -492,7 +498,8 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_cinder_cli \
 	$(ASAN_DIR)/test_cinder_models_chat \
 	$(ASAN_DIR)/test_cinder_service_runtime \
-	$(ASAN_DIR)/test_cinder_scope_cli
+	$(ASAN_DIR)/test_cinder_scope_cli \
+	$(ASAN_DIR)/test_model_fit
 
 ASAN_METAL_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_metal_quant \
@@ -537,6 +544,7 @@ test-asan-cpu: check-format-seams $(ASAN_TEST_BINS)
 	./$(ASAN_DIR)/test_cinder_models_chat
 	./$(ASAN_DIR)/test_cinder_service_runtime
 	./$(ASAN_DIR)/test_cinder_scope_cli
+	./$(ASAN_DIR)/test_model_fit
 
 test-asan: test-asan-cpu
 	./$(ASAN_DIR)/test_engine_metal_quant
@@ -759,6 +767,9 @@ $(ENGINE_OBJ_DIR)/model_store.o: engine/model_store.cpp engine/model_store.h eng
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 $(ENGINE_OBJ_DIR)/tokenizer.o: engine/tokenizer.cpp engine/tokenizer.h engine/gguf.h engine/json.h engine/model_config.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+$(ENGINE_OBJ_DIR)/model_fit.o: engine/model_fit.cpp engine/model_fit.h engine/kv_block_pool.h engine/model_config.h engine/model_store.h engine/quant_format.h engine/mla_model.h engine/json.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1227,6 +1238,11 @@ test-cinder-scope-cli: build/test_cinder_scope_cli
 build/test_cinder_service_runtime: tests/test_cinder_service_runtime.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_service.o $(ENGINE_OBJ_DIR)/json.o
 	@mkdir -p build
 	$(CXX) $(CLI_CXXFLAGS) tests/test_cinder_service_runtime.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_service.o $(ENGINE_OBJ_DIR)/json.o -lpthread -o $@
+	@echo "Built $@"
+
+build/test_model_fit: tests/test_model_fit.cpp $(ENGINE_STORE_OBJS)
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) $^ -lpthread -o $@
 	@echo "Built $@"
 
 clean:
