@@ -1,0 +1,149 @@
+/*
+ * Cinder CLI: src/cli/cinder_router.h
+ *
+ * Device-aware multi-model HTTP/1.1 + SSE reverse proxy (`cinder serve --router`).
+ *
+ * Exposes a single OpenAI- and Anthropic-compatible endpoint backed by isolated
+ * `cinder-serve` child processes managed by DevicePoolManager:
+ *   - router-owned routes: /health, /v1/health, /v1/models, /v1/status,
+ *     /v1/models/load, /v1/models/unload, /v1/memory/release, /metrics
+ *   - forwarded inference routes: /v1/chat/completions, /v1/completions,
+ *     /v1/embeddings, /v1/messages, /v1/responses
+ *   - zero-reload <model>:<profile> request overlays and response model-name
+ *     restoration (both JSON and streaming SSE)
+ *   - bidirectional poll() SSE streaming with immediate upstream cancellation
+ *     on client disconnect
+ *   - SIGHUP atomic config reload and SIGINT/SIGTERM clean drain + child reaping
+ */
+#ifndef CINDER_CLI_ROUTER_H
+#define CINDER_CLI_ROUTER_H
+
+#include "cli/cinder_device_pool.h"
+#include "cli/cinder_paths.h"
+#include "cli/cinder_router_config.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace cinder::cli {
+
+struct RouterServerOptions {
+	RouterConfig config;
+	std::string  api_key;
+	std::string  cors_origin;
+	std::string  socket_path;
+	std::string  runtime_dir;
+	uint32_t     max_connections          = 64u;
+	uint32_t     idle_reaper_interval_ms  = 5000u;
+	bool         allow_auto_pull          = false;
+	bool         enable_daemon_telemetry  = true;
+};
+
+struct RouterCliOverrides {
+	std::string                 config_path;
+	bool                        no_default_config = false;
+	bool                        show_help         = false;
+	std::optional<std::string>  host;
+	std::optional<uint16_t>     port;
+	std::optional<AutoPolicy>   auto_policy;
+	std::optional<uint32_t>     max_loaded;
+	std::optional<uint32_t>     idle_ttl_sec;
+	std::optional<uint32_t>     load_wait_timeout_sec;
+	std::optional<uint32_t>     shutdown_timeout_sec;
+	std::optional<uint32_t>     max_connections;
+	std::optional<std::string>  api_key;
+	std::optional<std::string>  cors_origin;
+	std::optional<std::string>  models_dir;
+	std::optional<std::string>  socket_path;
+	bool                        no_discover_cache = false;
+	bool                        allow_auto_pull   = false;
+};
+
+/* Parse CLI flags for `cinder serve --router [...]`. Returns 0 or -EINVAL. */
+int parse_router_cli_args(const std::vector<std::string> &args,
+			  RouterCliOverrides &out,
+			  std::string &err);
+
+class CinderRouterServer {
+public:
+	CinderRouterServer(const InstallPaths &paths,
+			   RouterServerOptions opts,
+			   std::optional<ChildProcessOps> child_ops = std::nullopt);
+	~CinderRouterServer();
+
+	CinderRouterServer(const CinderRouterServer &)            = delete;
+	CinderRouterServer &operator=(const CinderRouterServer &) = delete;
+
+	/* Initialize pool, bind TCP listener, and start accept + idle reaper threads. */
+	int start(std::string *err = nullptr);
+
+	/* Stop accepting, drain active requests up to shutdown_timeout_sec, stop all children. Idempotent. */
+	void stop();
+
+	/* Reload config_path from disk (if configured) and apply atomically; old config stays on error. */
+	int reload_config(std::string *err = nullptr);
+
+	/* Apply a pre-loaded RouterConfig atomically; old config stays on error. */
+	int reload_config(const RouterConfig &new_cfg, std::string *err = nullptr);
+
+	uint16_t           bound_port() const;
+	PoolStatusSnapshot pool_snapshot() const;
+
+private:
+	struct CorsPolicy {
+		std::string allow_origin;
+		bool        vary = false;
+	};
+
+	void accept_loop();
+	void handle_connection(int client_fd);
+	void register_conn_fd(int fd);
+	void unregister_conn_fd(int fd);
+	void register_upstream_fd(int fd);
+	void unregister_upstream_fd(int fd);
+
+	RouterConfig copy_config() const;
+
+	InstallPaths                   paths_;
+	RouterServerOptions            opts_;
+	std::optional<ChildProcessOps> injected_child_ops_;
+	bool                           owns_runtime_dir_ = false;
+	std::string                    runtime_dir_;
+
+	bool                     cors_wildcard_ = false;
+	std::vector<std::string> cors_allowed_origins_;
+
+	mutable std::mutex cfg_mu_;
+	RouterConfig       cfg_;
+
+	std::unique_ptr<DevicePoolManager> pool_;
+
+	int               listen_fd_   = -1;
+	int               wake_pipe_[2] = {-1, -1};
+	std::atomic<uint16_t> bound_port_{0u};
+	std::atomic<bool> stop_requested_{false};
+	bool              started_ = false;
+
+	std::thread accept_thread_;
+
+	mutable std::mutex      conn_mu_;
+	std::condition_variable conn_cv_;
+	uint32_t                active_conns_ = 0u;
+	std::set<int>           active_client_fds_;
+	std::set<int>           active_upstream_fds_;
+};
+
+/* CLI entrypoint for `cinder serve --router [...]`. */
+int cmd_serve_router(const InstallPaths &paths, const std::vector<std::string> &args);
+
+} /* namespace cinder::cli */
+
+#endif /* CINDER_CLI_ROUTER_H */

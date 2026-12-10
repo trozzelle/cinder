@@ -1,0 +1,1262 @@
+/*
+ * Offline integration tests for CinderRouterServer (src/cli/cinder_router.{h,cpp}).
+ *
+ * Uses lightweight in-process loopback mock HTTP/SSE children injected via
+ * ChildProcessOps so every routing, streaming, auth, CORS, profile overlay,
+ * disconnect-cancellation, crash-recovery, config-reload, and shutdown path
+ * runs deterministically with zero GPU dependency and zero ASan/UBSan leaks.
+ */
+#include "cli/cinder_router.h"
+#include "json.h"
+
+#include <arpa/inet.h>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sstream>
+#include <string>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+using namespace cinder;
+using namespace cinder::cli;
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond, msg)                                                                               \
+	do {                                                                                           \
+		if (!(cond)) {                                                                         \
+			std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));         \
+			++g_failures;                                                                  \
+			return false;                                                                  \
+		}                                                                                      \
+	} while (0)
+
+constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+
+int64_t steady_ms()
+{
+	return std::chrono::duration_cast<std::chrono::milliseconds>(
+		       std::chrono::steady_clock::now().time_since_epoch())
+		.count();
+}
+
+void set_nosigpipe(int fd)
+{
+#ifdef SO_NOSIGPIPE
+	int one = 1;
+	(void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#else
+	(void)fd;
+#endif
+}
+
+bool send_all(int fd, const void *buf, size_t len)
+{
+	const auto *p = static_cast<const char *>(buf);
+	size_t off = 0u;
+	while (off < len) {
+		ssize_t n = ::send(fd, p + off, len - off, 0);
+		if (n > 0) {
+			off += static_cast<size_t>(n);
+		} else if (n < 0 && errno == EINTR) {
+			continue;
+		} else {
+			return false;
+		}
+	}
+	return true;
+}
+
+int connect_loopback(uint16_t port)
+{
+	int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0)
+		return -1;
+	set_nosigpipe(fd);
+	sockaddr_in addr{};
+	addr.sin_family = AF_INET;
+	addr.sin_port   = htons(port);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+		::close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+struct HttpResp {
+	int                                status = 0;
+	std::map<std::string, std::string> headers;
+	std::string                        body;
+	std::string                        raw;
+};
+
+std::string lower_str(std::string s)
+{
+	for (char &c : s) {
+		if (c >= 'A' && c <= 'Z')
+			c = static_cast<char>(c - 'A' + 'a');
+	}
+	return s;
+}
+
+std::string trim_str(std::string s)
+{
+	size_t a = 0u;
+	while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n'))
+		++a;
+	size_t b = s.size();
+	while (b > a && (s[b - 1u] == ' ' || s[b - 1u] == '\t' || s[b - 1u] == '\r' || s[b - 1u] == '\n'))
+		--b;
+	return s.substr(a, b - a);
+}
+
+std::string decode_chunked_body(const std::string &in)
+{
+	std::string out;
+	size_t pos = 0u;
+	while (pos < in.size()) {
+		size_t crlf = in.find("\r\n", pos);
+		if (crlf == std::string::npos)
+			break;
+		std::string hex = in.substr(pos, crlf - pos);
+		size_t semi = hex.find(';');
+		if (semi != std::string::npos)
+			hex.resize(semi);
+		size_t chunk_len = 0u;
+		try {
+			chunk_len = std::stoull(hex, nullptr, 16);
+		} catch (...) {
+			break;
+		}
+		pos = crlf + 2u;
+		if (chunk_len == 0u)
+			break;
+		if (pos + chunk_len > in.size()) {
+			out.append(in, pos, in.size() - pos);
+			break;
+		}
+		out.append(in, pos, chunk_len);
+		pos += chunk_len;
+		if (pos + 2u <= in.size() && in[pos] == '\r' && in[pos + 1u] == '\n')
+			pos += 2u;
+	}
+	return out;
+}
+
+HttpResp http_request(uint16_t port,
+		      const std::string &method,
+		      const std::string &path,
+		      const std::string &body = "",
+		      const std::vector<std::pair<std::string, std::string>> &extra_headers = {})
+{
+	HttpResp resp;
+	int fd = connect_loopback(port);
+	if (fd < 0)
+		return resp;
+
+	std::ostringstream req;
+	req << method << " " << path << " HTTP/1.1\r\n"
+	    << "Host: 127.0.0.1:" << port << "\r\n"
+	    << "Connection: close\r\n";
+	if (!body.empty()) {
+		req << "Content-Type: application/json\r\n"
+		    << "Content-Length: " << body.size() << "\r\n";
+	}
+	for (const auto &kv : extra_headers)
+		req << kv.first << ": " << kv.second << "\r\n";
+	req << "\r\n" << body;
+	std::string req_str = req.str();
+	if (!send_all(fd, req_str.data(), req_str.size())) {
+		::close(fd);
+		return resp;
+	}
+
+	char buf[4096];
+	for (;;) {
+		ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+		if (n > 0) {
+			resp.raw.append(buf, static_cast<size_t>(n));
+		} else if (n < 0 && errno == EINTR) {
+			continue;
+		} else {
+			break;
+		}
+	}
+	::close(fd);
+
+	size_t hdr_end = resp.raw.find("\r\n\r\n");
+	if (hdr_end == std::string::npos)
+		return resp;
+
+	std::string hdrs = resp.raw.substr(0u, hdr_end);
+	std::string raw_body = resp.raw.substr(hdr_end + 4u);
+
+	std::istringstream iss(hdrs);
+	std::string status_line;
+	std::getline(iss, status_line);
+	{
+		std::istringstream sl(status_line);
+		std::string http_ver;
+		sl >> http_ver >> resp.status;
+	}
+	std::string line;
+	while (std::getline(iss, line)) {
+		size_t colon = line.find(':');
+		if (colon == std::string::npos)
+			continue;
+		resp.headers[lower_str(trim_str(line.substr(0u, colon)))] = trim_str(line.substr(colon + 1u));
+	}
+	auto te = resp.headers.find("transfer-encoding");
+	if (te != resp.headers.end() && lower_str(te->second).find("chunked") != std::string::npos)
+		resp.body = decode_chunked_body(raw_body);
+	else
+		resp.body = raw_body;
+	return resp;
+}
+
+/*
+ * Lightweight in-process mock `cinder-serve` child over loopback TCP.
+ * Records every received Authorization header, target path, and JSON body.
+ */
+struct MockChildServer {
+	std::string expected_token;
+	std::string model_id;
+	pid_t       fake_pid = 0;
+
+	int               listen_fd = -1;
+	uint16_t          port      = 0u;
+	std::atomic<bool> stop_flag{false};
+	std::atomic<bool> refuse_connections{false};
+	std::atomic<bool> crash_pre_headers{false};
+	std::thread       accept_thread;
+
+	/* Observability for assertions */
+	mutable std::mutex mu;
+	std::string        last_auth_header;
+	std::string        last_path;
+	std::string        last_body;
+	std::atomic<int>   requests_seen{0};
+	std::atomic<bool>  sse_disconnect_observed{false};
+	std::atomic<int64_t> sse_disconnect_ms{0};
+	std::atomic<bool>  slow_hold_active{false};
+	std::atomic<bool>  release_slow_hold{false};
+
+	std::vector<std::thread> workers;
+	std::mutex               workers_mu;
+
+	int start()
+	{
+		listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+		if (listen_fd < 0)
+			return -errno;
+		int one = 1;
+		(void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		set_nosigpipe(listen_fd);
+		sockaddr_in addr{};
+		addr.sin_family = AF_INET;
+		addr.sin_port   = 0;
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		if (::bind(listen_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+			int e = errno;
+			::close(listen_fd);
+			listen_fd = -1;
+			return -e;
+		}
+		if (::listen(listen_fd, 32) != 0) {
+			int e = errno;
+			::close(listen_fd);
+			listen_fd = -1;
+			return -e;
+		}
+		socklen_t len = sizeof(addr);
+		if (::getsockname(listen_fd, reinterpret_cast<sockaddr *>(&addr), &len) != 0) {
+			int e = errno;
+			::close(listen_fd);
+			listen_fd = -1;
+			return -e;
+		}
+		port = ntohs(addr.sin_port);
+		int fl = ::fcntl(listen_fd, F_GETFL, 0);
+		if (fl >= 0)
+			(void)::fcntl(listen_fd, F_SETFL, fl | O_NONBLOCK);
+
+		accept_thread = std::thread([this]() { run_accept(); });
+		return 0;
+	}
+
+	void stop()
+	{
+		stop_flag.store(true);
+		release_slow_hold.store(true);
+		if (listen_fd >= 0) {
+			::shutdown(listen_fd, SHUT_RDWR);
+			::close(listen_fd);
+			listen_fd = -1;
+		}
+		if (accept_thread.joinable())
+			accept_thread.join();
+		std::lock_guard<std::mutex> lk(workers_mu);
+		for (auto &t : workers) {
+			if (t.joinable())
+				t.join();
+		}
+		workers.clear();
+	}
+
+	~MockChildServer() { stop(); }
+
+	void run_accept()
+	{
+		while (!stop_flag.load()) {
+			if (refuse_connections.load()) {
+				/* Close listener immediately to simulate child crash */
+				if (listen_fd >= 0) {
+					::close(listen_fd);
+					listen_fd = -1;
+				}
+				break;
+			}
+			pollfd pfd{};
+			pfd.fd     = listen_fd;
+			pfd.events = POLLIN;
+			int rc = ::poll(&pfd, 1, 20);
+			if (rc <= 0)
+				continue;
+			int cfd = ::accept(listen_fd, nullptr, nullptr);
+			if (cfd < 0)
+				continue;
+			set_nosigpipe(cfd);
+			std::lock_guard<std::mutex> lk(workers_mu);
+			workers.emplace_back([this, cfd]() { handle_client(cfd); });
+		}
+	}
+
+	void handle_client(int cfd)
+	{
+		if (crash_pre_headers.load()) {
+			::close(cfd);
+			return;
+		}
+		std::string req;
+		char buf[4096];
+		size_t hdr_end = std::string::npos;
+		size_t content_len = 0u;
+		while (!stop_flag.load()) {
+			pollfd pfd{cfd, POLLIN, 0};
+			int rc = ::poll(&pfd, 1, 200);
+			if (rc < 0 && errno == EINTR)
+				continue;
+			if (rc <= 0)
+				break;
+			ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+			if (n <= 0)
+				break;
+			req.append(buf, static_cast<size_t>(n));
+			if (hdr_end == std::string::npos) {
+				hdr_end = req.find("\r\n\r\n");
+				if (hdr_end != std::string::npos) {
+					std::string hdrs = req.substr(0u, hdr_end);
+					std::istringstream iss(hdrs);
+					std::string line;
+					std::getline(iss, line);
+					while (std::getline(iss, line)) {
+						size_t c = line.find(':');
+						if (c != std::string::npos &&
+						    lower_str(trim_str(line.substr(0u, c))) == "content-length") {
+							content_len = std::stoull(trim_str(line.substr(c + 1u)));
+						}
+					}
+				}
+			}
+			if (hdr_end != std::string::npos && req.size() >= hdr_end + 4u + content_len)
+				break;
+		}
+		if (hdr_end == std::string::npos) {
+			::close(cfd);
+			return;
+		}
+
+		std::string hdrs = req.substr(0u, hdr_end);
+		std::string body = req.substr(hdr_end + 4u, content_len);
+		std::istringstream iss(hdrs);
+		std::string req_line;
+		std::getline(iss, req_line);
+		std::string method, target;
+		{
+			std::istringstream rl(req_line);
+			rl >> method >> target;
+		}
+		std::string auth_hdr;
+		std::string line;
+		while (std::getline(iss, line)) {
+			size_t c = line.find(':');
+			if (c != std::string::npos &&
+			    lower_str(trim_str(line.substr(0u, c))) == "authorization") {
+				auth_hdr = trim_str(line.substr(c + 1u));
+			}
+		}
+
+		{
+			std::lock_guard<std::mutex> lk(mu);
+			last_auth_header = auth_hdr;
+			last_path        = target;
+			last_body        = body;
+		}
+		requests_seen.fetch_add(1);
+
+		if (auth_hdr != ("Bearer " + expected_token)) {
+			const std::string err_body = "{\"error\":{\"message\":\"unauthorized child\"}}";
+			std::ostringstream oss;
+			oss << "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n"
+			    << "Content-Length: " << err_body.size() << "\r\nConnection: close\r\n\r\n"
+			    << err_body;
+			std::string s = oss.str();
+			send_all(cfd, s.data(), s.size());
+			::close(cfd);
+			return;
+		}
+
+		JsonValue parsed;
+		(void)json_parse(body, parsed);
+		auto bool_field = [&](const char *k) -> bool {
+			const JsonValue *v = parsed.find(k);
+			return v && v->is_bool() && v->as_bool();
+		};
+		bool stream    = bool_field("stream");
+		bool slow_sse  = bool_field("slow_sse");
+		bool slow_hold = bool_field("slow_hold");
+
+		if (slow_hold) {
+			slow_hold_active.store(true);
+			while (!release_slow_hold.load() && !stop_flag.load())
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			slow_hold_active.store(false);
+		}
+
+		if (stream) {
+			const std::string hdr =
+				"HTTP/1.1 200 OK\r\n"
+				"Content-Type: text/event-stream; charset=utf-8\r\n"
+				"Cache-Control: no-cache\r\n"
+				"Transfer-Encoding: chunked\r\n"
+				"Connection: close\r\n\r\n";
+			if (!send_all(cfd, hdr.data(), hdr.size())) {
+				::close(cfd);
+				return;
+			}
+			auto send_chunk = [&](const std::string &payload) -> bool {
+				std::ostringstream ch;
+				ch << std::hex << payload.size() << "\r\n" << payload << "\r\n";
+				std::string s = ch.str();
+				return send_all(cfd, s.data(), s.size());
+			};
+			if (slow_sse) {
+				std::string c1 = "data: {\"id\":\"cmpl-1\",\"model\":\"" + model_id +
+						 "\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+				if (!send_chunk(c1)) {
+					sse_disconnect_observed.store(true);
+					sse_disconnect_ms.store(steady_ms());
+					::close(cfd);
+					return;
+				}
+				/* Wait for client disconnect or send periodic probes */
+				for (int i = 0; i < 100 && !stop_flag.load(); ++i) {
+					pollfd pfd{cfd, POLLIN | POLLHUP | POLLERR, 0};
+					int rc = ::poll(&pfd, 1, 20);
+					if (rc > 0) {
+						char tmp[16];
+						ssize_t rn = ::recv(cfd, tmp, sizeof(tmp), MSG_DONTWAIT);
+						if (rn == 0 || (rn < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+							sse_disconnect_observed.store(true);
+							sse_disconnect_ms.store(steady_ms());
+							::close(cfd);
+							return;
+						}
+					}
+				}
+			} else if (target == "/v1/messages") {
+				std::string e1 = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"" +
+						 model_id + "\",\"role\":\"assistant\"}}\n\n";
+				std::string e2 = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n";
+				(void)send_chunk(e1);
+				(void)send_chunk(e2);
+			} else {
+				for (int i = 0; i < 3; ++i) {
+					std::string c = "data: {\"id\":\"cmpl-" + std::to_string(i) +
+							"\",\"model\":\"" + model_id +
+							"\",\"choices\":[{\"delta\":{\"content\":\"tok" +
+							std::to_string(i) + "\"}}]}\n\n";
+					if (!send_chunk(c))
+						break;
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				(void)send_chunk("data: [DONE]\n\n");
+			}
+			(void)send_all(cfd, "0\r\n\r\n", 5u);
+			::close(cfd);
+			return;
+		}
+
+		JsonValue resp_obj = JsonValue::make_object();
+		resp_obj["id"]     = "resp-1";
+		resp_obj["model"]  = model_id;
+		resp_obj["echo_path"] = target;
+		if (parsed.is_object())
+			resp_obj["echo_req"] = parsed;
+		std::string resp_body = json_stringify(resp_obj);
+
+		std::ostringstream oss;
+		oss << "HTTP/1.1 200 OK\r\n"
+		    << "Content-Type: application/json\r\n"
+		    << "Content-Length: " << resp_body.size() << "\r\n"
+		    << "Connection: close\r\n\r\n"
+		    << resp_body;
+		std::string s = oss.str();
+		send_all(cfd, s.data(), s.size());
+		::close(cfd);
+	}
+};
+
+struct MockCluster {
+	std::mutex                                         mu;
+	std::map<pid_t, std::shared_ptr<MockChildServer>>  children;
+	std::map<std::string, pid_t>                       latest_pid_by_model;
+	std::map<std::string, uint64_t>                    weight_bytes_by_path;
+	pid_t                                              next_pid = 2000;
+	std::atomic<int>                                   spawn_count{0};
+	std::atomic<int>                                   reap_count{0};
+
+	ChildProcessOps make_ops()
+	{
+		ChildProcessOps ops;
+		ops.probe_hardware = []() {
+			HardwareProfile hw;
+			hw.host_ram_bytes          = 64ull * kGiB;
+			hw.metal_working_set_bytes = 44ull * kGiB;
+			hw.hip_available           = true;
+			hw.hip_vram_total_bytes    = 32ull * kGiB;
+			hw.hip_vram_free_bytes     = 31ull * kGiB;
+			hw.hip_dart_pool_bytes     = 2ull * kGiB;
+			return hw;
+		};
+		ops.inspect_model = [this](const std::string &path, KvCacheType, KvCacheType, ModelFootprint &out,
+					   std::string *) -> int {
+			uint64_t wbytes = 4ull * kGiB;
+			{
+				std::lock_guard<std::mutex> lk(mu);
+				if (auto it = weight_bytes_by_path.find(path); it != weight_bytes_by_path.end())
+					wbytes = it->second;
+			}
+			out.arch                   = ArchKind::Qwen3;
+			out.weight_format_label    = "mlx-affine";
+			out.n_layers               = 32u;
+			out.max_model_context      = 32768u;
+			out.total_weight_bytes     = wbytes;
+			out.shared_trunk_bytes     = wbytes;
+			out.per_layer_bytes.assign(32u, wbytes / 32u);
+			out.kv_bytes_per_token     = 65536u;
+			out.runtime_overhead_bytes = 512ull * 1024ull * 1024ull;
+			return 0;
+		};
+		ops.spawn_and_wait_ready = [this](const RouterModelConfig &model,
+						  const FitPlan &,
+						  const std::string &token,
+						  uint16_t &out_port,
+						  pid_t &out_pid,
+						  std::string &err) -> int {
+			auto srv = std::make_shared<MockChildServer>();
+			srv->expected_token = token;
+			srv->model_id       = model.id;
+			int rc = srv->start();
+			if (rc != 0) {
+				err = "mock child start failed";
+				return rc;
+			}
+			std::lock_guard<std::mutex> lk(mu);
+			pid_t pid = next_pid++;
+			srv->fake_pid = pid;
+			children[pid] = srv;
+			latest_pid_by_model[model.id] = pid;
+			out_port = srv->port;
+			out_pid  = pid;
+			spawn_count.fetch_add(1);
+			return 0;
+		};
+		ops.stop_and_reap = [this](pid_t pid) {
+			std::shared_ptr<MockChildServer> srv;
+			{
+				std::lock_guard<std::mutex> lk(mu);
+				auto it = children.find(pid);
+				if (it != children.end()) {
+					srv = it->second;
+					children.erase(it);
+				}
+			}
+			if (srv)
+				srv->stop();
+			reap_count.fetch_add(1);
+		};
+		ops.is_alive = [this](pid_t pid) -> bool {
+			std::lock_guard<std::mutex> lk(mu);
+			auto it = children.find(pid);
+			return it != children.end() && !it->second->refuse_connections.load();
+		};
+		ops.now_ms = []() { return steady_ms(); };
+		return ops;
+	}
+
+	std::shared_ptr<MockChildServer> child_for(const std::string &model_id)
+	{
+		std::lock_guard<std::mutex> lk(mu);
+		auto it = latest_pid_by_model.find(model_id);
+		if (it == latest_pid_by_model.end())
+			return nullptr;
+		auto cit = children.find(it->second);
+		return cit == children.end() ? nullptr : cit->second;
+	}
+};
+
+RouterConfig make_base_config(const std::string &metal_path, const std::string &hip_path)
+{
+	RouterConfig cfg;
+	cfg.host                  = "127.0.0.1";
+	cfg.port                  = 0u;
+	cfg.auto_policy           = AutoPolicy::HipFirst;
+	cfg.discover_cache        = false;
+	cfg.max_loaded            = 4u;
+	cfg.idle_ttl_sec          = 600u;
+	cfg.load_wait_timeout_sec = 5u;
+	cfg.shutdown_timeout_sec  = 3u;
+
+	RouterModelConfig m_metal;
+	m_metal.id         = "helper";
+	m_metal.model      = metal_path;
+	m_metal.model_path = metal_path;
+	m_metal.aliases    = {"small"};
+	m_metal.mode_auto  = false;
+	m_metal.mode       = FitExecMode::SingleMetal;
+	m_metal.pin        = true;
+	cfg.models.push_back(m_metal);
+
+	RouterModelConfig m_hip;
+	m_hip.id         = "coder";
+	m_hip.model      = hip_path;
+	m_hip.model_path = hip_path;
+	m_hip.aliases    = {"default"};
+	m_hip.mode_auto  = false;
+	m_hip.mode       = FitExecMode::SingleHip;
+	m_hip.pin        = false;
+
+	RouterProfile fast;
+	fast.name            = "fast";
+	fast.enable_thinking = false;
+	fast.temperature     = 0.2;
+	fast.system_prompt   = "Be terse.";
+	m_hip.profiles.push_back(fast);
+
+	cfg.models.push_back(m_hip);
+	return cfg;
+}
+
+std::string make_temp_dir(const char *prefix)
+{
+	std::string tmpl = std::string("/tmp/") + prefix + "-XXXXXX";
+	std::vector<char> buf(tmpl.begin(), tmpl.end());
+	buf.push_back('\0');
+	char *res = ::mkdtemp(buf.data());
+	return res ? std::string(res) : std::string();
+}
+
+void write_file_str(const std::string &path, const std::string &content)
+{
+	std::ofstream ofs(path, std::ios::out | std::ios::trunc);
+	ofs << content;
+}
+
+bool test_health_auth_and_cors()
+{
+	MockCluster cluster;
+	RouterServerOptions opts;
+	opts.config                  = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	opts.api_key                 = "secret-router-key";
+	opts.enable_daemon_telemetry = false;
+	cluster.weight_bytes_by_path["/mock/metal.gguf"] = 3ull * kGiB;
+	cluster.weight_bytes_by_path["/mock/hip.gguf"]   = 14ull * kGiB;
+
+	CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+	std::string err;
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+	const uint16_t port = srv.bound_port();
+	CHECK(port != 0u, "bound_port must be nonzero");
+
+	/* /health and /v1/health require no auth */
+	auto h1 = http_request(port, "GET", "/health");
+	CHECK(h1.status == 200, "/health must return 200 without auth");
+	JsonValue hj;
+	CHECK(json_parse(h1.body, hj) == 0 && hj["status"].as_string() == "ok" &&
+		      hj["mode"].as_string() == "router" &&
+		      hj["configured_models"].as_int() == 2 &&
+		      hj["loaded_models"].as_int() == 1,
+	      "/health JSON fields mismatch (helper pinned = 1 loaded)");
+
+	auto h2 = http_request(port, "GET", "/v1/health");
+	CHECK(h2.status == 200, "/v1/health must return 200 without auth");
+
+	/* Protected endpoints reject missing/wrong key */
+	auto m_unauth = http_request(port, "GET", "/v1/models");
+	CHECK(m_unauth.status == 401, "/v1/models without key must be 401");
+
+	auto m_bad = http_request(port, "GET", "/v1/models", "",
+				  {{"Authorization", "Bearer wrong-key"}});
+	CHECK(m_bad.status == 401, "/v1/models with wrong key must be 401");
+
+	/* Bearer and X-Api-Key both succeed */
+	auto m_bearer = http_request(port, "GET", "/v1/models", "",
+				     {{"Authorization", "Bearer secret-router-key"}});
+	CHECK(m_bearer.status == 200, "/v1/models with Bearer key must be 200");
+
+	auto m_xkey = http_request(port, "GET", "/v1/models", "",
+				   {{"X-Api-Key", "secret-router-key"}});
+	CHECK(m_xkey.status == 200, "/v1/models with X-Api-Key must be 200");
+
+	/* Default CORS allows loopback browser origins and rejects external origins */
+	auto cors_ok = http_request(port, "OPTIONS", "/v1/models", "",
+				    {{"Origin", "http://127.0.0.1:3000"}});
+	CHECK(cors_ok.status == 204, "loopback CORS preflight must be 204");
+	CHECK(cors_ok.headers["access-control-allow-origin"] == "http://127.0.0.1:3000",
+	      "loopback CORS origin echoed");
+
+	auto cors_bad = http_request(port, "GET", "/health", "",
+				     {{"Origin", "https://evil.example"}});
+	CHECK(cors_bad.status == 403, "external Origin must be rejected with 403 by default");
+
+	srv.stop();
+	std::printf("[PASS] test_health_auth_and_cors\n");
+	return true;
+}
+
+bool test_models_listing_and_profiles()
+{
+	MockCluster cluster;
+	RouterServerOptions opts;
+	opts.config                  = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	opts.enable_daemon_telemetry = false;
+	cluster.weight_bytes_by_path["/mock/metal.gguf"] = 3ull * kGiB;
+	cluster.weight_bytes_by_path["/mock/hip.gguf"]   = 14ull * kGiB;
+
+	CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+	std::string err;
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+
+	auto resp = http_request(srv.bound_port(), "GET", "/v1/models");
+	CHECK(resp.status == 200, "GET /v1/models must succeed");
+
+	JsonValue doc;
+	CHECK(json_parse(resp.body, doc) == 0 && doc["object"].as_string() == "list" && doc["data"].is_array(),
+	      "/v1/models must return OpenAI list");
+
+	std::map<std::string, JsonValue> by_id;
+	for (const auto &item : doc["data"].as_array()) {
+		if (const JsonValue *idv = item.find("id"); idv && idv->is_string())
+			by_id[idv->as_string()] = item;
+	}
+
+	CHECK(by_id.count("helper") == 1u, "helper present");
+	CHECK(by_id.count("small") == 1u, "alias small present");
+	CHECK(by_id.count("coder") == 1u, "coder present");
+	CHECK(by_id.count("default") == 1u, "alias default present");
+	CHECK(by_id.count("coder:fast") == 1u, "profile coder:fast present");
+	CHECK(by_id.count("default:fast") == 1u, "profile default:fast present");
+
+	CHECK(by_id["helper"]["loaded"].as_bool() == true, "pinned helper must be loaded");
+	CHECK(by_id["helper"]["pinned"].as_bool() == true, "helper pinned=true");
+	CHECK(by_id["helper"]["mode"].as_string() == "single-metal", "helper mode");
+	CHECK(by_id["helper"]["estimated_metal_bytes"].as_int() > 0, "helper estimated_metal_bytes");
+
+	CHECK(by_id["coder:fast"]["loaded"].as_bool() == false, "coder:fast starts unloaded");
+	CHECK(by_id["coder:fast"]["profile_of"].as_string() == "coder", "coder:fast profile_of=coder");
+
+	srv.stop();
+	std::printf("[PASS] test_models_listing_and_profiles\n");
+	return true;
+}
+
+bool test_chat_json_and_sse_streaming_with_profile_overlay()
+{
+	MockCluster cluster;
+	RouterServerOptions opts;
+	opts.config                  = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	opts.api_key                 = "external-secret";
+	opts.enable_daemon_telemetry = false;
+	cluster.weight_bytes_by_path["/mock/metal.gguf"] = 3ull * kGiB;
+	cluster.weight_bytes_by_path["/mock/hip.gguf"]   = 14ull * kGiB;
+
+	CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+	std::string err;
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+	const uint16_t port = srv.bound_port();
+
+	/* 1. Non-streaming OpenAI chat with <model>:<profile> */
+	const std::string chat_req =
+		"{\"model\":\"coder:fast\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}";
+	auto r1 = http_request(port, "POST", "/v1/chat/completions", chat_req,
+			       {{"Authorization", "Bearer external-secret"}});
+	CHECK(r1.status == 200, "non-streaming chat must return 200");
+
+	JsonValue r1j;
+	CHECK(json_parse(r1.body, r1j) == 0, "non-streaming chat response must be valid JSON");
+	CHECK(r1j["model"].as_string() == "coder:fast",
+	      "response model must be restored to requested coder:fast");
+
+	auto child = cluster.child_for("coder");
+	CHECK(child != nullptr, "coder mock child must exist");
+	{
+		std::lock_guard<std::mutex> lk(child->mu);
+		CHECK(child->last_auth_header == ("Bearer " + child->expected_token),
+		      "router must inject child's internal bearer token");
+		CHECK(child->last_auth_header != "Bearer external-secret",
+		      "router must never forward external API key to child");
+		JsonValue fwd;
+		CHECK(json_parse(child->last_body, fwd) == 0, "forwarded body is valid JSON");
+		CHECK(fwd["model"].as_string() == "coder", "outbound model rewritten to canonical id");
+		CHECK(fwd["temperature"].as_double() == 0.2, "profile temperature applied");
+		CHECK(fwd["chat_template_kwargs"]["enable_thinking"].as_bool() == false,
+		      "profile enable_thinking applied");
+		CHECK(fwd["messages"].is_array() && fwd["messages"].as_array().size() == 2u &&
+			      fwd["messages"].as_array()[0]["role"].as_string() == "system" &&
+			      fwd["messages"].as_array()[0]["content"].as_string() == "Be terse.",
+		      "profile system_prompt prepended");
+	}
+
+	/* 2. Streaming SSE OpenAI chat with <model>:<profile> */
+	const std::string sse_req =
+		"{\"model\":\"coder:fast\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+	auto r2 = http_request(port, "POST", "/v1/chat/completions", sse_req,
+			       {{"Authorization", "Bearer external-secret"}});
+	CHECK(r2.status == 200, "SSE chat must return 200");
+	CHECK(r2.headers["content-type"].find("text/event-stream") != std::string::npos,
+	      "SSE response must preserve text/event-stream");
+	CHECK(r2.body.find("\"model\":\"coder:fast\"") != std::string::npos,
+	      "SSE chunks must restore coder:fast");
+	CHECK(r2.body.find("\"model\":\"coder\"") == std::string::npos,
+	      "SSE chunks must not leak canonical model id when profile requested");
+	CHECK(r2.body.find("data: [DONE]") != std::string::npos, "SSE [DONE] preserved");
+
+	/* 3. Streaming Anthropic /v1/messages with <model>:<profile> */
+	const std::string anth_req =
+		"{\"model\":\"coder:fast\",\"stream\":true,\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+	auto r3 = http_request(port, "POST", "/v1/messages", anth_req,
+			       {{"X-Api-Key", "external-secret"}, {"anthropic-version", "2023-06-01"}});
+	CHECK(r3.status == 200, "Anthropic SSE /v1/messages must return 200");
+	CHECK(r3.body.find("\"model\":\"coder:fast\"") != std::string::npos,
+	      "Anthropic message_start SSE must restore coder:fast");
+	{
+		std::lock_guard<std::mutex> lk(child->mu);
+		JsonValue fwd;
+		CHECK(json_parse(child->last_body, fwd) == 0, "Anthropic forwarded body valid JSON");
+		CHECK(fwd["thinking"]["type"].as_string() == "disabled",
+		      "Anthropic thinking disabled from profile");
+		CHECK(fwd["system"].as_string() == "Be terse.", "Anthropic system_prompt set");
+	}
+
+	srv.stop();
+	std::printf("[PASS] test_chat_json_and_sse_streaming_with_profile_overlay\n");
+	return true;
+}
+
+bool test_error_envelopes()
+{
+	MockCluster cluster;
+	RouterServerOptions opts;
+	opts.config                  = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	opts.enable_daemon_telemetry = false;
+
+	CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+	std::string err;
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+	const uint16_t port = srv.bound_port();
+
+	/* Unknown model on Anthropic /v1/messages -> Anthropic envelope */
+	auto a1 = http_request(port, "POST", "/v1/messages",
+			       "{\"model\":\"no-such-model\",\"messages\":[]}");
+	CHECK(a1.status == 404, "unknown model on /v1/messages -> 404");
+	JsonValue a1j;
+	CHECK(json_parse(a1.body, a1j) == 0 && a1j["type"].as_string() == "error" &&
+		      a1j["error"]["type"].as_string() == "not_found_error",
+	      "Anthropic error envelope mismatch");
+
+	/* Unknown model on OpenAI /v1/chat/completions -> OpenAI envelope */
+	auto o1 = http_request(port, "POST", "/v1/chat/completions",
+			       "{\"model\":\"no-such-model\",\"messages\":[]}");
+	CHECK(o1.status == 404, "unknown model on /v1/chat/completions -> 404");
+	JsonValue o1j;
+	CHECK(json_parse(o1.body, o1j) == 0 && o1j["error"]["type"].as_string() == "invalid_request_error" &&
+		      o1j["error"]["code"].as_string() == "model_not_found",
+	      "OpenAI error envelope mismatch");
+
+	/* Missing model -> 400 model_required */
+	auto o2 = http_request(port, "POST", "/v1/chat/completions", "{\"messages\":[]}");
+	CHECK(o2.status == 400, "missing model -> 400");
+	JsonValue o2j;
+	CHECK(json_parse(o2.body, o2j) == 0 && o2j["error"]["code"].as_string() == "model_required",
+	      "missing model code must be model_required");
+
+	srv.stop();
+	std::printf("[PASS] test_error_envelopes\n");
+	return true;
+}
+
+bool test_client_disconnect_cancels_upstream_sse()
+{
+	MockCluster cluster;
+	RouterServerOptions opts;
+	opts.config                  = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	opts.enable_daemon_telemetry = false;
+
+	CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+	std::string err;
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+
+	int fd = connect_loopback(srv.bound_port());
+	CHECK(fd >= 0, "connect failed");
+
+	const std::string body = "{\"model\":\"coder\",\"stream\":true,\"slow_sse\":true}";
+	std::ostringstream req;
+	req << "POST /v1/chat/completions HTTP/1.1\r\n"
+	    << "Host: 127.0.0.1:" << srv.bound_port() << "\r\n"
+	    << "Content-Type: application/json\r\n"
+	    << "Content-Length: " << body.size() << "\r\n"
+	    << "Connection: close\r\n\r\n"
+	    << body;
+	std::string s = req.str();
+	CHECK(send_all(fd, s.data(), s.size()), "send slow_sse request");
+
+	/* Read until the first SSE data chunk arrives */
+	std::string acc;
+	char buf[1024];
+	const int64_t deadline = steady_ms() + 3000;
+	while (steady_ms() < deadline && acc.find("\"hi\"") == std::string::npos) {
+		pollfd pfd{fd, POLLIN, 0};
+		if (::poll(&pfd, 1, 50) > 0) {
+			ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+			if (n <= 0)
+				break;
+			acc.append(buf, static_cast<size_t>(n));
+		}
+	}
+	CHECK(acc.find("\"hi\"") != std::string::npos, "first SSE chunk received before disconnect");
+
+	/* Disconnect client abruptly */
+	const int64_t closed_at = steady_ms();
+	::close(fd);
+
+	auto child = cluster.child_for("coder");
+	CHECK(child != nullptr, "coder child exists");
+
+	/* Wait up to 250ms for child to detect disconnect and active_requests to return to 0 */
+	bool disconnected_fast = false;
+	bool active_zero       = false;
+	for (int i = 0; i < 30; ++i) {
+		if (child->sse_disconnect_observed.load() &&
+		    (child->sse_disconnect_ms.load() - closed_at) <= 250) {
+			disconnected_fast = true;
+		}
+		auto snap = srv.pool_snapshot();
+		for (const auto &sl : snap.slots) {
+			if (sl.id == "coder" && sl.active_requests == 0u)
+				active_zero = true;
+		}
+		if (disconnected_fast && active_zero)
+			break;
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	CHECK(disconnected_fast, "upstream mock child must see disconnect within 250 ms");
+	CHECK(active_zero, "active_requests must drop back to 0 within 250 ms");
+
+	srv.stop();
+	std::printf("[PASS] test_client_disconnect_cancels_upstream_sse\n");
+	return true;
+}
+
+bool test_lifecycle_endpoints_and_metrics()
+{
+	MockCluster cluster;
+	RouterServerOptions opts;
+	opts.config                  = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	opts.api_key                 = "k123";
+	opts.enable_daemon_telemetry = false;
+
+	CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+	std::string err;
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+	const uint16_t port = srv.bound_port();
+	const std::vector<std::pair<std::string, std::string>> auth = {{"Authorization", "Bearer k123"}};
+
+	/* Eager load coder */
+	auto load_r = http_request(port, "POST", "/v1/models/load", "{\"model\":\"coder\"}", auth);
+	CHECK(load_r.status == 200, "POST /v1/models/load must return 200");
+	JsonValue load_j;
+	CHECK(json_parse(load_r.body, load_j) == 0 && load_j["status"].as_string() == "ready" &&
+		      load_j["plan"]["mode"].as_string() == "single-hip",
+	      "load response must report ready + FitPlan");
+
+	/* GET /v1/status */
+	auto st_r = http_request(port, "GET", "/v1/status", "", auth);
+	CHECK(st_r.status == 200, "GET /v1/status must return 200");
+	JsonValue st_j;
+	CHECK(json_parse(st_r.body, st_j) == 0 && st_j["hardware"]["hip_available"].as_bool() &&
+		      st_j["hardware"]["loaded_count"].as_int() == 2 &&
+		      st_j["models"].is_array() && st_j["models"].as_array().size() == 2u,
+	      "/v1/status hardware and models mismatch");
+
+	/* GET /metrics */
+	auto met_r = http_request(port, "GET", "/metrics", "", auth);
+	CHECK(met_r.status == 200, "GET /metrics must return 200");
+	CHECK(met_r.body.find("cinder_router_loaded_models 2") != std::string::npos,
+	      "metrics loaded_models");
+	CHECK(met_r.body.find("cinder_router_reserved_bytes{device=\"metal\"}") != std::string::npos,
+	      "metrics metal reserved");
+	CHECK(met_r.body.find("cinder_router_reserved_bytes{device=\"hip\"}") != std::string::npos,
+	      "metrics hip reserved");
+	CHECK(met_r.body.find("cinder_router_cold_loads_total") != std::string::npos,
+	      "metrics cold_loads_total");
+
+	/* POST /v1/memory/release on hip releases coder, keeps pinned helper */
+	auto rel_r = http_request(port, "POST", "/v1/memory/release",
+				  "{\"device\":\"hip\",\"include_pinned\":false}", auth);
+	CHECK(rel_r.status == 200, "POST /v1/memory/release must return 200");
+	JsonValue rel_j;
+	CHECK(json_parse(rel_r.body, rel_j) == 0 && rel_j["released"].is_array() &&
+		      rel_j["released"].as_array().size() == 1u &&
+		      rel_j["released"].as_array()[0].as_string() == "coder",
+	      "memory release on hip must release coder");
+
+	/* Reload coder, then hold a slow request and verify unload returns 409 */
+	CHECK(http_request(port, "POST", "/v1/models/load", "{\"model\":\"coder\"}", auth).status == 200,
+	      "reload coder");
+	auto child = cluster.child_for("coder");
+	CHECK(child != nullptr, "coder child exists");
+
+	std::thread slow_req([&]() {
+		(void)http_request(port, "POST", "/v1/chat/completions",
+				   "{\"model\":\"coder\",\"slow_hold\":true}", auth);
+	});
+	for (int i = 0; i < 100 && !child->slow_hold_active.load(); ++i)
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	CHECK(child->slow_hold_active.load(), "slow request active");
+
+	auto unl_busy = http_request(port, "POST", "/v1/models/unload",
+				     "{\"model\":\"coder\",\"force\":false}", auth);
+	CHECK(unl_busy.status == 409, "unload while busy must return 409");
+
+	child->release_slow_hold.store(true);
+	slow_req.join();
+
+	auto unl_ok = http_request(port, "POST", "/v1/models/unload",
+				   "{\"model\":\"coder\",\"force\":false}", auth);
+	CHECK(unl_ok.status == 200, "unload when idle must return 200");
+
+	srv.stop();
+	std::printf("[PASS] test_lifecycle_endpoints_and_metrics\n");
+	return true;
+}
+
+bool test_reload_config_atomic()
+{
+	const std::string dir = make_temp_dir("cinder-router-reload");
+	CHECK(!dir.empty(), "mkdtemp failed");
+	const std::string fake_model = dir + "/model.gguf";
+	write_file_str(fake_model, "GGUF");
+	const std::string toml_path = dir + "/router.toml";
+	write_file_str(toml_path,
+		       "[router]\n"
+		       "discover_cache = false\n"
+		       "\n"
+		       "[[models]]\n"
+		       "id = \"coder\"\n"
+		       "model = \"" + fake_model + "\"\n"
+		       "mode = \"single-hip\"\n"
+		       "\n"
+		       "[models.profiles.fast]\n"
+		       "enable_thinking = false\n");
+
+	RouterConfig cfg;
+	std::string err;
+	CHECK(load_router_config(toml_path, dir, false, cfg, &err) == 0,
+	      ("load_router_config failed: " + err).c_str());
+	cfg.port = 0u;
+
+	MockCluster cluster;
+	RouterServerOptions opts;
+	opts.config                  = cfg;
+	opts.enable_daemon_telemetry = false;
+
+	CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+	const uint16_t port = srv.bound_port();
+
+	/* Load coder once */
+	CHECK(http_request(port, "POST", "/v1/chat/completions",
+			   "{\"model\":\"coder:fast\",\"messages\":[]}").status == 200,
+	      "initial coder:fast request succeeds");
+	const int spawns_before = cluster.spawn_count.load();
+
+	/* Corrupt router.toml -> reload must fail and keep old config */
+	write_file_str(toml_path, "[[models]]\nunknown_bad_key = 123\n");
+	CHECK(srv.reload_config(&err) != 0, "invalid TOML reload must fail");
+	CHECK(!err.empty(), "reload error must be populated");
+
+	auto r_after_bad = http_request(port, "POST", "/v1/chat/completions",
+					"{\"model\":\"coder:fast\",\"messages\":[]}");
+	CHECK(r_after_bad.status == 200, "old config remains active after failed reload");
+
+	/* Valid TOML adding profile 'deep' -> reload succeeds without restarting child */
+	write_file_str(toml_path,
+		       "[router]\n"
+		       "discover_cache = false\n"
+		       "\n"
+		       "[[models]]\n"
+		       "id = \"coder\"\n"
+		       "model = \"" + fake_model + "\"\n"
+		       "mode = \"single-hip\"\n"
+		       "\n"
+		       "[models.profiles.fast]\n"
+		       "enable_thinking = false\n"
+		       "\n"
+		       "[models.profiles.deep]\n"
+		       "enable_thinking = true\n"
+		       "temperature = 0.7\n");
+	CHECK(srv.reload_config(&err) == 0, ("valid reload failed: " + err).c_str());
+
+	auto r_deep = http_request(port, "POST", "/v1/chat/completions",
+				   "{\"model\":\"coder:deep\",\"messages\":[]}");
+	CHECK(r_deep.status == 200, "new profile coder:deep routes after reload");
+	CHECK(cluster.spawn_count.load() == spawns_before,
+	      "valid reload must not restart running child");
+
+	srv.stop();
+	::unlink(toml_path.c_str());
+	::unlink(fake_model.c_str());
+	::rmdir(dir.c_str());
+	std::printf("[PASS] test_reload_config_atomic\n");
+	return true;
+}
+
+bool test_child_crash_recovery_and_shutdown_reaping()
+{
+	MockCluster cluster;
+	RouterServerOptions opts;
+	opts.config                  = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	opts.enable_daemon_telemetry = false;
+
+	CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+	std::string err;
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+	const uint16_t port = srv.bound_port();
+
+	/* Warm coder */
+	CHECK(http_request(port, "POST", "/v1/chat/completions",
+			   "{\"model\":\"coder\",\"messages\":[]}").status == 200,
+	      "initial coder request succeeds");
+	auto crashed_child = cluster.child_for("coder");
+	CHECK(crashed_child != nullptr, "coder child running");
+	const pid_t first_pid = crashed_child->fake_pid;
+
+	/* Simulate child crashing mid-request before sending response headers */
+	crashed_child->crash_pre_headers.store(true);
+	/* Next request hits crashed child -> 502 model_server_failed, slot cleared */
+	auto r_fail = http_request(port, "POST", "/v1/chat/completions",
+				   "{\"model\":\"coder\",\"messages\":[]}");
+	CHECK(r_fail.status == 502, "crashed child must return 502");
+	JsonValue fj;
+	CHECK(json_parse(r_fail.body, fj) == 0 && fj["error"]["code"].as_string() == "model_server_failed",
+	      "502 error code must be model_server_failed");
+
+	/* Subsequent request respawns fresh child cleanly */
+	auto r_ok = http_request(port, "POST", "/v1/chat/completions",
+				 "{\"model\":\"coder\",\"messages\":[]}");
+	CHECK(r_ok.status == 200, "request after crash must respawn child and succeed");
+	auto new_child = cluster.child_for("coder");
+	CHECK(new_child != nullptr && new_child->fake_pid != first_pid,
+	      "respawned child must have a new PID");
+
+	/* Verify stop() reaps every running child (helper + coder) */
+	const int reaps_before_stop = cluster.reap_count.load();
+	srv.stop();
+	CHECK(cluster.reap_count.load() >= reaps_before_stop + 2,
+	      "stop() must stop_and_reap every running child");
+
+	std::printf("[PASS] test_child_crash_recovery_and_shutdown_reaping\n");
+	return true;
+}
+
+bool test_router_cli_arg_parsing()
+{
+	RouterCliOverrides ov;
+	std::string err;
+	int rc = parse_router_cli_args(
+		{"--router", "--router-config", "/tmp/r.toml", "--host", "0.0.0.0", "--port", "19090",
+		 "--auto-policy", "metal-first", "--max-loaded", "3", "--idle-ttl", "15m",
+		 "--load-wait-timeout", "90s", "--shutdown-timeout", "20s", "--max-connections", "32",
+		 "--api-key", "abc", "--cors-origin", "*", "--no-discover-cache", "--auto-pull"},
+		ov, err);
+	CHECK(rc == 0, ("parse_router_cli_args failed: " + err).c_str());
+	CHECK(ov.config_path == "/tmp/r.toml", "config_path");
+	CHECK(ov.host.has_value() && *ov.host == "0.0.0.0", "host");
+	CHECK(ov.port.has_value() && *ov.port == 19090u, "port");
+	CHECK(ov.auto_policy.has_value() && *ov.auto_policy == AutoPolicy::MetalFirst, "auto_policy");
+	CHECK(ov.max_loaded.has_value() && *ov.max_loaded == 3u, "max_loaded");
+	CHECK(ov.idle_ttl_sec.has_value() && *ov.idle_ttl_sec == 900u, "idle_ttl");
+	CHECK(ov.load_wait_timeout_sec.has_value() && *ov.load_wait_timeout_sec == 90u, "load_wait");
+	CHECK(ov.shutdown_timeout_sec.has_value() && *ov.shutdown_timeout_sec == 20u, "shutdown");
+	CHECK(ov.max_connections.has_value() && *ov.max_connections == 32u, "max_connections");
+	CHECK(ov.api_key.has_value() && *ov.api_key == "abc", "api_key");
+	CHECK(ov.cors_origin.has_value() && *ov.cors_origin == "*", "cors_origin");
+	CHECK(ov.no_discover_cache, "no_discover_cache");
+	CHECK(ov.allow_auto_pull, "allow_auto_pull");
+
+	RouterCliOverrides bad;
+	CHECK(parse_router_cli_args({"--router", "--bogus-flag"}, bad, err) != 0,
+	      "unknown flag must fail");
+	std::printf("[PASS] test_router_cli_arg_parsing\n");
+	return true;
+}
+
+} /* namespace */
+
+int main()
+{
+	(void)test_health_auth_and_cors();
+	(void)test_models_listing_and_profiles();
+	(void)test_chat_json_and_sse_streaming_with_profile_overlay();
+	(void)test_error_envelopes();
+	(void)test_client_disconnect_cancels_upstream_sse();
+	(void)test_lifecycle_endpoints_and_metrics();
+	(void)test_reload_config_atomic();
+	(void)test_child_crash_recovery_and_shutdown_reaping();
+	(void)test_router_cli_arg_parsing();
+
+	if (g_failures > 0) {
+		std::fprintf(stderr, "test_cinder_router: %d failure(s)\n", g_failures);
+		return 1;
+	}
+	std::printf("[PASS] test_cinder_router: HTTP/SSE router server, auth/CORS, profiles, disconnect cancel, lifecycle, reload, crash recovery\n");
+	return 0;
+}
