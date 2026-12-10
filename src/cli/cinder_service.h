@@ -29,6 +29,8 @@ struct ServiceInstallConfig {
 	std::string              model_path;
 	std::string              serve_mode;
 	std::string              listen_host   = "127.0.0.1";
+	bool                     host_explicit = false;
+	bool                     port_explicit = false;
 	uint16_t                 listen_port   = 18080u;
 	std::vector<std::string> extra_server_args;
 	std::string              dock_host;

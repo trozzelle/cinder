@@ -22,6 +22,7 @@ cinder models --fit --json
 cinder info /path/to/model.gguf --auto-policy hip-first --context-len 8192
 cinder models path owner/model-mlx
 cinder models rm owner/model-mlx
+
 # Attach to an existing OpenAI-compatible server with schema/tool options or stats
 cinder chat --url http://127.0.0.1:18080 --prompt "Explain Thunderbolt 5." --stats
 cinder chat --url http://127.0.0.1:18080 --json-schema schema.json --tools tools.json --tool-choice auto
@@ -47,7 +48,7 @@ cinder infer /path/to/model-with-mtp.gguf --mode speculative --draft-mode mtp \
 
 ### Tuning Options (`infer` and `serve`)
 
-- **Zero-GPU auto-fit & placement:** `--mode auto` (paired with `--auto-policy <hip-first|metal-first|balanced|hip-only|metal-only>`) inspects checkpoint metadata and live Metal / R9700 free memory before allocating GPU buffers to pick `single-hip`, `single-metal`, `expert-split`, `layer-split`, or `single-cpu`. Pass `--estimate-only` (or run `cinder info <model>`) to print the resolved mode, layer split, and estimated Metal/R9700 footprint without loading weights.
+- **Zero-GPU auto-fit & placement:** `--mode auto` (paired with `--auto-policy <hip-first|metal-first|unified-first|metal-only>`) inspects checkpoint metadata and live Metal / R9700 free memory before allocating GPU buffers to pick `single-hip`, `single-metal`, `expert-split`, `layer-split`, or `single-cpu`. Pass `--estimate-only` (or run `cinder info <model>`) to print the resolved mode, layer split, and estimated Metal/R9700 footprint without loading weights.
 - **Idle VRAM release (`serve`):** `--idle-release <dur>` (e.g. `5m`, `10m`, `off`) unloads model weights into a dormant state after inactivity and transparently reloads on the next inference request; `POST /v1/memory/release` triggers immediate release on demand.
 - **Paged KV cache:** `--kv-type <f16|q8_0|q4_0>`, `--kv-type-k <type>`, `--kv-type-v <type>`, and `--kv-pool-tokens <N>` (`0` = automatic sizing).
 - **HIP Graph decode capture:** Enabled by default on `single-hip` for low-overhead R9700 decode; disable with `--no-hip-graph` or `CINDER_NO_HIP_GRAPH=1`.

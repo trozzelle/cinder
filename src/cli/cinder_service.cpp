@@ -579,6 +579,7 @@ int parse_service_install_args(const std::vector<std::string> &args,
 			if (!need_val("--mode", cfg.serve_mode)) return -EINVAL;
 		} else if (a == "--host") {
 			if (!need_val("--host", cfg.listen_host)) return -EINVAL;
+			cfg.host_explicit = true;
 		} else if (a == "--port") {
 			std::string v;
 			if (!need_val("--port", v)) return -EINVAL;
@@ -587,7 +588,8 @@ int parse_service_install_args(const std::vector<std::string> &args,
 				err = "invalid --port value: " + v;
 				return -EINVAL;
 			}
-			cfg.listen_port = static_cast<uint16_t>(port);
+			cfg.listen_port   = static_cast<uint16_t>(port);
+			cfg.port_explicit = true;
 		} else if (a == "--dock-host") {
 			if (!need_val("--dock-host", cfg.dock_host)) return -EINVAL;
 		} else if (a == "--dock-fallback-host") {
@@ -611,6 +613,10 @@ int parse_service_install_args(const std::vector<std::string> &args,
 
 	if (cfg.router_mode && !cfg.model_path.empty()) {
 		err = "--router and --model are mutually exclusive";
+		return -EINVAL;
+	}
+	if (cfg.router_mode && !cfg.serve_mode.empty()) {
+		err = "--mode cannot be combined with --router (configure per-model mode in router.toml or pass --auto-policy after --)";
 		return -EINVAL;
 	}
 	if (cfg.server_kind == ServiceServerKind::CinderServe && !cfg.router_mode && cfg.model_path.empty()) {
@@ -655,10 +661,14 @@ std::string render_cinder_serve_plist(const InstallPaths &raw_paths,
 			spec.program_args.push_back("--router-config");
 			spec.program_args.push_back(cfg.router_config_path);
 		}
-		spec.program_args.push_back("--host");
-		spec.program_args.push_back(cfg.listen_host);
-		spec.program_args.push_back("--port");
-		spec.program_args.push_back(std::to_string(cfg.listen_port));
+		if (cfg.host_explicit || cfg.router_config_path.empty()) {
+			spec.program_args.push_back("--host");
+			spec.program_args.push_back(cfg.listen_host);
+		}
+		if (cfg.port_explicit || cfg.router_config_path.empty()) {
+			spec.program_args.push_back("--port");
+			spec.program_args.push_back(std::to_string(cfg.listen_port));
+		}
 		for (const auto &extra : cfg.extra_server_args)
 			spec.program_args.push_back(extra);
 	} else {

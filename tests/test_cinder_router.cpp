@@ -1059,6 +1059,11 @@ bool test_lifecycle_endpoints_and_metrics()
 		(void)http_request(port, "POST", "/v1/chat/completions",
 				   "{\"model\":\"coder\",\"slow_hold\":true}", auth);
 	});
+	struct JoinGuard {
+		std::atomic<bool> &rel;
+		std::thread       &t;
+		~JoinGuard() { rel.store(true); if (t.joinable()) t.join(); }
+	} slow_guard{child->release_slow_hold, slow_req};
 	for (int i = 0; i < 100 && !child->slow_hold_active.load(); ++i)
 		std::this_thread::sleep_for(std::chrono::milliseconds(10));
 	CHECK(child->slow_hold_active.load(), "slow request active");
@@ -1069,7 +1074,6 @@ bool test_lifecycle_endpoints_and_metrics()
 
 	child->release_slow_hold.store(true);
 	slow_req.join();
-
 	auto unl_ok = http_request(port, "POST", "/v1/models/unload",
 				   "{\"model\":\"coder\",\"force\":false}", auth);
 	CHECK(unl_ok.status == 200, "unload when idle must return 200");
@@ -1108,6 +1112,10 @@ bool test_reload_config_atomic()
 	RouterServerOptions opts;
 	opts.config                  = cfg;
 	opts.enable_daemon_telemetry = false;
+	RouterCliOverrides ov;
+	ov.auto_policy = AutoPolicy::MetalFirst;
+	ov.max_loaded  = 7u;
+	opts.cli_overrides = ov;
 
 	CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
 	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
@@ -1144,14 +1152,21 @@ bool test_reload_config_atomic()
 		       "[models.profiles.deep]\n"
 		       "enable_thinking = true\n"
 		       "temperature = 0.7\n");
-	CHECK(srv.reload_config(&err) == 0, ("valid reload failed: " + err).c_str());
+	/* Reload via HTTP POST /v1/router/reload and verify CLI overrides (auto_policy/max_loaded) survive */
+	auto r_reload = http_request(port, "POST", "/v1/router/reload", "");
+	CHECK(r_reload.status == 200, "POST /v1/router/reload must return 200");
+	auto st_after = http_request(port, "GET", "/v1/status");
+	JsonValue st_j;
+	CHECK(st_after.status == 200 && json_parse(st_after.body, st_j) == 0 &&
+		      st_j["auto_policy"].as_string() == "metal-first" &&
+		      st_j["hardware"]["max_loaded"].as_int(0) == 7,
+	      "CLI overrides must survive POST /v1/router/reload");
 
 	auto r_deep = http_request(port, "POST", "/v1/chat/completions",
 				   "{\"model\":\"coder:deep\",\"messages\":[]}");
 	CHECK(r_deep.status == 200, "new profile coder:deep routes after reload");
 	CHECK(cluster.spawn_count.load() == spawns_before,
 	      "valid reload must not restart running child");
-
 	srv.stop();
 	::unlink(toml_path.c_str());
 	::unlink(fake_model.c_str());
@@ -1277,12 +1292,158 @@ bool test_service_install_router_plist()
 	rc = parse_service_install_args({"--router-config=/tmp/r2.toml"}, cfg_eq, err);
 	CHECK(rc == 0 && cfg_eq.router_mode && cfg_eq.router_config_path == "/tmp/r2.toml",
 	      "--router-config=PATH must imply --router");
+	std::string plist_toml = render_cinder_serve_plist(paths, cfg_eq, "/tmp/cinder-logs");
+	CHECK(plist_toml.find("<string>--host</string>") == std::string::npos &&
+	      plist_toml.find("<string>--port</string>") == std::string::npos,
+	      "router plist with --router-config must not override TOML host/port unless explicitly set");
 
 	ServiceInstallConfig cfg_conflict;
 	rc = parse_service_install_args({"--router", "--model", "/tmp/m.gguf"}, cfg_conflict, err);
 	CHECK(rc != 0, "--router and --model must be mutually exclusive");
 
+	ServiceInstallConfig cfg_mode_conflict;
+	rc = parse_service_install_args({"--router", "--mode", "single-metal"}, cfg_mode_conflict, err);
+	CHECK(rc != 0, "--router and --mode must be mutually exclusive");
+
 	std::printf("[PASS] test_service_install_router_plist\n");
+	return true;
+}
+
+int raw_http_status(uint16_t port, const std::string &raw_req)
+{
+	int fd = connect_loopback(port);
+	if (fd < 0)
+		return -1;
+	struct timeval tv{};
+	tv.tv_sec = 5;
+	(void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)send_all(fd, raw_req.data(), raw_req.size());
+	std::string out;
+	char buf[4096];
+	for (;;) {
+		ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+		if (n > 0)
+			out.append(buf, static_cast<size_t>(n));
+		else if (n < 0 && errno == EINTR)
+			continue;
+		else
+			break;
+	}
+	::close(fd);
+	size_t sp1 = out.find(' ');
+	if (sp1 == std::string::npos)
+		return -1;
+	return std::atoi(out.c_str() + sp1 + 1u);
+}
+
+bool test_round1_security_and_hardening()
+{
+	MockCluster cluster;
+	RouterServerOptions sopts;
+	sopts.config                  = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	sopts.api_key                 = "secret";
+	sopts.enable_daemon_telemetry = false;
+
+	CinderRouterServer srv(InstallPaths{}, sopts, cluster.make_ops());
+	std::string err;
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+	const uint16_t port = srv.bound_port();
+
+	/* B1: negative chunk size wraparound must return 400 immediately, never spin */
+	{
+		const std::string raw_req =
+			"POST /v1/chat/completions HTTP/1.1\r\n"
+			"Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+			"Transfer-Encoding: chunked\r\n"
+			"Connection: close\r\n\r\n"
+			"6\r\nAAAAAA\r\n-6\r\n";
+		CHECK(raw_http_status(port, raw_req) == 400, "negative chunk size must return 400 immediately");
+	}
+
+	/* M7: non-loopback Host on loopback listener returns 403 */
+	{
+		CHECK(raw_http_status(port,
+			"GET /health HTTP/1.1\r\n"
+			"Host: evil.example:18080\r\n"
+			"Connection: close\r\n\r\n") == 403,
+		      "non-loopback Host must return 403");
+	}
+
+	/* M7: duplicate Host header returns 400 */
+	{
+		CHECK(raw_http_status(port,
+			"GET /health HTTP/1.1\r\n"
+			"Host: 127.0.0.1\r\n"
+			"Host: 127.0.0.1\r\n"
+			"Connection: close\r\n\r\n") == 400,
+		      "duplicate Host header must return 400");
+	}
+
+	/* M7: cross-site browser POST without explicit CORS opt-in returns 403 */
+	{
+		auto r = http_request(port, "POST", "/v1/models/load", "{\"model\":\"coder\"}",
+				      {{"Authorization", "Bearer secret"}, {"Sec-Fetch-Site", "cross-site"}});
+		CHECK(r.status == 403, "cross-site POST must return 403");
+	}
+
+	/* M2: >16 MiB Content-Length returns 413 without touching any child */
+	{
+		CHECK(raw_http_status(port,
+			"POST /v1/chat/completions HTTP/1.1\r\n"
+			"Host: 127.0.0.1\r\n"
+			"Authorization: Bearer secret\r\n"
+			"Content-Length: 20000000\r\n"
+			"Connection: close\r\n\r\n") == 413,
+		      ">16 MiB request must return 413");
+	}
+
+	/* M5: alias/profile rewriting preserves JSON key order (z_last stays before a_first) */
+	{
+		auto r = http_request(port, "POST", "/v1/chat/completions",
+				      "{\"model\":\"default:fast\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+				      "\"response_format\":{\"z_last\":1,\"a_first\":2}}",
+				      {{"Authorization", "Bearer secret"}});
+		CHECK(r.status == 200, "key-order profile request must succeed");
+		auto child = cluster.child_for("coder");
+		CHECK(child != nullptr, "coder child spawned");
+		const size_t pos_z = child->last_body.find("\"z_last\"");
+		const size_t pos_a = child->last_body.find("\"a_first\"");
+		CHECK(pos_z != std::string::npos && pos_a != std::string::npos && pos_z < pos_a,
+		      "JSON key order must be preserved across profile/alias rewrite");
+	}
+
+	/* m1: /v1/responses profile overlay maps enable_thinking=false -> reasoning.effort="none" and instructions */
+	{
+		auto r = http_request(port, "POST", "/v1/responses",
+				      "{\"model\":\"default:fast\",\"input\":\"hello\"}",
+				      {{"Authorization", "Bearer secret"}});
+		CHECK(r.status == 200, "/v1/responses profile request must succeed");
+		auto child = cluster.child_for("coder");
+		CHECK(child != nullptr, "coder child spawned");
+		JsonValue fwd;
+		CHECK(json_parse(child->last_body, fwd) == 0 && fwd.is_object(), "forwarded responses JSON valid");
+		CHECK(fwd["model"].as_string() == "coder", "canonical model rewritten on /v1/responses");
+		CHECK(fwd["instructions"].as_string() == "Be terse.", "system_prompt applied to instructions");
+		CHECK(fwd["reasoning"].is_object() && fwd["reasoning"]["effort"].as_string() == "none",
+		      "enable_thinking=false applied to reasoning.effort=none");
+	}
+
+	/* M8: POST /v1/router/reload requires auth and succeeds cleanly */
+	{
+		CHECK(http_request(port, "POST", "/v1/router/reload", "").status == 401,
+		      "POST /v1/router/reload without auth must return 401");
+	}
+
+	/* CLI nit: --flag= with empty value must fail instead of consuming next arg */
+	{
+		RouterCliOverrides ov;
+		std::string perr;
+		CHECK(parse_router_cli_args({"--router", "--host=", "--port", "18080"}, ov, perr) != 0,
+		      "--host= empty value must be rejected");
+	}
+
+	srv.stop();
+	std::printf("[PASS] test_round1_security_and_hardening\n");
 	return true;
 }
 
@@ -1300,6 +1461,7 @@ int main()
 	(void)test_child_crash_recovery_and_shutdown_reaping();
 	(void)test_router_cli_arg_parsing();
 	(void)test_service_install_router_plist();
+	(void)test_round1_security_and_hardening();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_cinder_router: %d failure(s)\n", g_failures);

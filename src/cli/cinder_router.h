@@ -6,7 +6,7 @@
  * Exposes a single OpenAI- and Anthropic-compatible endpoint backed by isolated
  * `cinder-serve` child processes managed by DevicePoolManager:
  *   - router-owned routes: /health, /v1/health, /v1/models, /v1/status,
- *     /v1/models/load, /v1/models/unload, /v1/memory/release, /metrics
+ *     /v1/models/load, /v1/models/unload, /v1/memory/release, /v1/router/reload, /metrics
  *   - forwarded inference routes: /v1/chat/completions, /v1/completions,
  *     /v1/embeddings, /v1/messages, /v1/responses
  *   - zero-reload <model>:<profile> request overlays and response model-name
@@ -35,18 +35,6 @@
 
 namespace cinder::cli {
 
-struct RouterServerOptions {
-	RouterConfig config;
-	std::string  api_key;
-	std::string  cors_origin;
-	std::string  socket_path;
-	std::string  runtime_dir;
-	uint32_t     max_connections          = 64u;
-	uint32_t     idle_reaper_interval_ms  = 5000u;
-	bool         allow_auto_pull          = false;
-	bool         enable_daemon_telemetry  = true;
-};
-
 struct RouterCliOverrides {
 	std::string                 config_path;
 	bool                        no_default_config = false;
@@ -66,6 +54,19 @@ struct RouterCliOverrides {
 	bool                        no_discover_cache = false;
 	bool                        allow_auto_pull   = false;
 };
+struct RouterServerOptions {
+	RouterConfig config;
+	std::string  api_key;
+	std::string  cors_origin;
+	std::string  socket_path;
+	std::string  runtime_dir;
+	uint32_t     max_connections          = 64u;
+	uint32_t     idle_reaper_interval_ms  = 5000u;
+	bool         allow_auto_pull          = false;
+	bool         enable_daemon_telemetry  = true;
+	std::optional<RouterCliOverrides> cli_overrides;
+};
+
 
 /* Parse CLI flags for `cinder serve --router [...]`. Returns 0 or -EINVAL. */
 int parse_router_cli_args(const std::vector<std::string> &args,
@@ -119,9 +120,14 @@ private:
 	std::string                    runtime_dir_;
 
 	bool                     cors_wildcard_ = false;
+	bool                     bound_loopback_ = true;
 	std::vector<std::string> cors_allowed_origins_;
 
 	mutable std::mutex cfg_mu_;
+	mutable std::mutex reload_mu_;
+	mutable std::mutex      pull_mu_;
+	std::condition_variable pull_cv_;
+	std::set<std::string>   pulling_models_;
 	RouterConfig       cfg_;
 
 	std::unique_ptr<DevicePoolManager> pool_;

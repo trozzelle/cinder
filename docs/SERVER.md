@@ -23,7 +23,7 @@ Common server flags:
 | `--host <addr>` | `127.0.0.1` | Listen address. Logs a startup warning if non-loopback without an API key. |
 | `--port <port>` | `18080` | Listen port. |
 | `--mode <mode>` | `single-metal` | Execution mode (`auto`, `single-hip`, `single-metal`, `layer-split`, `expert-split`, `speculative`, `prefill-decode`, `single-cpu`). |
-| `--auto-policy <policy>` | `hip-first` | Placement policy for `--mode auto` (`hip-first`, `metal-first`, `balanced`, `hip-only`, `metal-only`). |
+| `--auto-policy <policy>` | `hip-first` | Placement policy for `--mode auto` (`hip-first`, `metal-first`, `unified-first`, `metal-only`). |
 | `--estimate-only` | off | Print the zero-GPU fit plan and estimated Metal/R9700 memory footprint, then exit without loading weights. |
 | `--idle-release <dur>` | `off` | Unload weights into `dormant` state after inactivity (`off`, seconds, `90s`, `10m`, `1.5h`); transparently reloads on next request. |
 | `--port-file <path>` | unset | Atomically write the bound TCP port after `listen()` and unlink it on shutdown (useful with `--port 0`). |
@@ -144,7 +144,7 @@ Requests targeting `coder:fast` or `qwen-coder:fast` route to the already-loaded
   - `POST /v1/models/unload` (`{"model":"coder","force":false}`) — stop and release a model's child process.
   - `POST /v1/memory/release` (`{"device":"all"|"metal"|"hip","include_pinned":false}`) — unload idle models on the requested device scope.
   - `POST /v1/router/reload` (or `SIGHUP`) — atomically reload `router.toml` without dropping in-flight traffic.
-  - `GET /v1/status` and `GET /metrics` — live per-device pool usage, loaded/pinned slots, and load/eviction/request counters.
+  - `GET /v1/status` and `GET /metrics` — live per-device pool usage, loaded/pinned slots, active in-flight counts, and load/eviction counters.
 - **Background service:** Install as a persistent LaunchAgent via `cinder service install --router --router-config ~/.config/cinder/router.toml --port 18080`.
 
 ## Example `llama-swap` Configuration
