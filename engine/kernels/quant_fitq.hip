@@ -1579,7 +1579,7 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_f16(
  * Decodes FITQ u8 codes (packed t2..t6, packedrow, plain8, int8row) directly to signed
  * int8 = u8 - 128 via a single 32-bit XOR (^ 0x80808080u) with zero FP conversion inside
  * the K-loop. The per-code centre offset (128 - centre) and per-row scale (unit * s_row)
- * are applied once in the epilogue using sh_a_sum[row].
+ * are applied once in the epilogue using sh_a_sum[row]; formats without a centre skip that term.
  */
 __device__ __forceinline__ void fitq_wmma_load_b_tile_i8(
 	int8_t        *sh_B,
@@ -1651,6 +1651,11 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_i8(
 	}
 }
 
+/*
+ * Y[row, col] = fma(c + a_sum[row] * delta_centre, unit * s_row[col], bias). The driver passes
+ * sh_a_sum == nullptr when it did not track row sums (formats without a centre, delta_centre == 0), in
+ * which case the correction term is skipped rather than reading uninitialised LDS (0 * NaN is NaN).
+ */
 __device__ __forceinline__ void fitq_wmma_epilogue_store_i8(
 	float          *Y,
 	uint32_t        ldy,
@@ -1669,6 +1674,7 @@ __device__ __forceinline__ void fitq_wmma_epilogue_store_i8(
 {
 	const uint32_t wm = wave >> 1;
 	const uint32_t wn = wave & 1u;
+	const bool apply_centre = (sh_a_sum != nullptr) && (delta_centre != 0.0f);
 #pragma unroll
 	for (uint32_t fi = 0u; fi < 2u; fi++) {
 #pragma unroll
@@ -1682,7 +1688,8 @@ __device__ __forceinline__ void fitq_wmma_epilogue_store_i8(
 			for (uint32_t e = 0u; e < 8u; e++) {
 				const uint32_t row = wm * 32u + fi * 16u + wmma_c_row(lane, e);
 				if (row < rows_valid) {
-					const float raw = fmaf(sh_a_sum[row], delta_centre, c[fi][fj][e]);
+					const float raw = apply_centre ? fmaf(sh_a_sum[row], delta_centre, c[fi][fj][e])
+								       : c[fi][fj][e];
 					Y[static_cast<uint64_t>(row) * ldy + col] = fmaf(raw, sc, bv);
 				}
 			}
@@ -2429,6 +2436,8 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_fitq_wmma(
 			    uint32_t wave, uint32_t lane) {
 				const uint32_t wm = wave >> 1;
 				const uint32_t wn = wave & 1u;
+				const bool g_centre = (a_sum != nullptr) && (g_dc != 0.0f);
+				const bool u_centre = (a_sum != nullptr) && (u_dc != 0.0f);
 #pragma unroll
 				for (uint32_t fi = 0u; fi < 2u; fi++) {
 #pragma unroll
@@ -2443,8 +2452,10 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_fitq_wmma(
 						for (uint32_t e = 0u; e < 8u; e++) {
 							const uint32_t row = wm * 32u + fi * 16u + wmma_c_row(lane, e);
 							if (row < td.m_len) {
-								const float gv = fmaf(a_sum[row], g_dc, cg[fi][fj][e]) * gsc;
-								const float uv = fmaf(a_sum[row], u_dc, cu[fi][fj][e]) * usc;
+								const float gv = (g_centre ? fmaf(a_sum[row], g_dc, cg[fi][fj][e])
+											   : cg[fi][fj][e]) * gsc;
+								const float uv = (u_centre ? fmaf(a_sum[row], u_dc, cu[fi][fj][e])
+											   : cu[fi][fj][e]) * usc;
 								dst_g[static_cast<uint64_t>(row) * R + col] = silu_f32(gv) * uv;
 							}
 						}
@@ -2475,8 +2486,10 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_fitq_wmma(
 		return;
 	}
 
+	/* Separate gate / up rotations: two passes over the kernel-scope LDS (sh_Bu stays unused). */
 	const float *Xu = X_rot + static_cast<uint64_t>(up_x_elem_offset) + static_cast<uint64_t>(td.m_start) * K;
-	hip_wmma_gemm_block_i8(
+	hip_wmma_gemm_block_i8_lds(
+		sh_A, sh_Bg, sh_a_sc, sh_a_sum,
 		Xg, td.m_len, K, g_has_c,
 		[&](int8_t *sh_B, uint32_t k0, uint32_t tid) {
 			fitq_wmma_load_b_tile_i8(sh_B, gw, n0, R, k0, K, grb, gk, gc, gww, tid);
@@ -2485,9 +2498,10 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_fitq_wmma(
 			fitq_wmma_epilogue_store_i8(dst_g, R, gs, nullptr, 0u, g_eu, g_dc,
 						    cg, a_sum, td.m_len, n0, R, wave, lane);
 		});
-	__syncthreads();
+	__syncthreads(); /* every wave has read sh_a_sum in the gate epilogue before the up pass reuses the arrays */
 	const uint16_t *us_off = (fused_gate_up != 0u) ? (us + R) : us;
-	hip_wmma_gemm_block_i8(
+	hip_wmma_gemm_block_i8_lds(
+		sh_A, sh_Bg, sh_a_sc, sh_a_sum,
 		Xu, td.m_len, K, u_has_c,
 		[&](int8_t *sh_B, uint32_t k0, uint32_t tid) {
 			fitq_wmma_load_b_tile_i8(sh_B, uw, ur0, u_row_lim, k0, K, urb, uk, uc, uww, tid);

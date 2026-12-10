@@ -769,6 +769,32 @@ public:
 	uint64_t total_vram_bytes() const override { return total_vram_bytes_; }
 
 	/*
+	 * Smallest per-layer bound of the quantized handlers' fixed grouped-MoE scratch, in tokens: above it a
+	 * layer's grouped launch returns -ENOTSUP and that layer runs token by token (HipQuantOps::max_grouped_moe_rows).
+	 */
+	uint32_t max_grouped_moe_prefill_tokens() const override
+	{
+		if (!moe_group_scratch_wanted())
+			return 0u;
+		uint32_t rows = 0u;
+		auto bound = [&](const HipLayerWeights &lw) {
+			if (!moe_layer_supports_grouped(lw))
+				return;
+			const HipExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
+			const HipExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
+			const uint32_t r = quant_registry_.max_grouped_moe_rows(
+				gate_w, up_w, lw.moe_fused_gate_up, lw.ffn_down_exps, cfg_.d_model, cfg_.d_ff_expert);
+			if (r != 0u)
+				rows = (rows == 0u) ? r : std::min(rows, r);
+		};
+		for (const auto &layer : layers_)
+			bound(layer);
+		if (mtp_.loaded)
+			bound(mtp_.layer);
+		return (rows == 0u) ? 0u : std::max<uint32_t>(1u, rows / std::max<uint32_t>(1u, cfg_.n_experts_used));
+	}
+
+	/*
 	 * HIP has no Metal 4 MPP path: Auto, Scalar and Wmma are accepted (Auto resolves to the RDNA 4
 	 * matrix cores), Mpp fails fast.
 	 */

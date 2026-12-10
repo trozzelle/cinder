@@ -2085,8 +2085,16 @@ extern "C" __global__ __launch_bounds__(256) void mhc_pre_mix_fused(
 	const uint32_t lane    = tid & 31u;
 	const uint32_t n_warps = blockDim.x >> 5;
 	const float    inv_hc  = 1.0f / static_cast<float>(hc_mult);
+	/* sh_red[0 .. n_warps) holds per-warp partial sums; sh_inv[0 .. 2) broadcasts each stream's inverse RMS. */
+	float         *sh_inv  = sh_red + n_warps;
 
-	/* Phase 1: per-stream RMSNorm into sh_xn[hc_mult * d_model] */
+	/*
+	 * Phase 1: per-stream RMSNorm into sh_xn[hc_mult * d_model].
+	 * A stream's inverse RMS is read from sh_inv[c & 1], never from a slot the next stream's partial sums
+	 * overwrite: warp 0 can start stream c + 1 (rewriting sh_red[0]) while slower warps still read stream
+	 * c's inverse. A slot is rewritten only two streams later, after every thread has passed the barriers
+	 * of the stream in between, so alternating two slots needs no extra barrier.
+	 */
 	const float *t_res = res_hc + static_cast<uint64_t>(x_elem_offset) +
 			     static_cast<uint64_t>(t) * static_cast<uint64_t>(K);
 	for (uint32_t c = 0u; c < hc_mult; c++) {
@@ -2106,10 +2114,10 @@ extern "C" __global__ __launch_bounds__(256) void mhc_pre_mix_fused(
 			float val = (lane < n_warps) ? sh_red[lane] : 0.0f;
 			val = wave32_sum(val);
 			if (lane == 0u)
-				sh_red[0] = rsqrtf(val / static_cast<float>(d_model) + eps);
+				sh_inv[c & 1u] = rsqrtf(val / static_cast<float>(d_model) + eps);
 		}
 		__syncthreads();
-		const float inv = sh_red[0];
+		const float inv = sh_inv[c & 1u];
 		for (uint32_t i = tid; i < d_model; i += 256u)
 			yr[i] = xr[i] * inv * wr[i];
 	}

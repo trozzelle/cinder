@@ -1035,22 +1035,25 @@ __device__ __forceinline__ void hip_wmma_kstep_i8(const int8_t *sh_A,
 
 /*
  * Full 64 x 64 INT8 WMMA GEMM block driver with per-32-K activation quantization and
- * exact quantized row-sum tracking (for FITQ zero-error centre correction).
- * Epilogue callback signature: epi(const f32x8 (&c)[2][2], const float *sh_a_sum, wave, lane).
+ * exact quantized row-sum tracking (for FITQ zero-error centre correction), over caller-provided LDS:
+ * sh_A / sh_B are [64][WMMA_I8_LDS] int8 tiles; sh_a_sc / sh_a_sum hold WMMA_BM floats each. A kernel
+ * that runs several block drivers shares one set of arrays: a function-local __shared__ array is a
+ * separate static allocation per template instantiation, so each extra driver would add its own LDS.
+ * Epilogue callback signature: epi(const f32x8 (&c)[2][2], const float *a_sum, wave, lane);
+ * a_sum is nullptr unless track_a_sum, because sh_a_sum is only initialised when it is tracked.
  */
 template <typename LoadB, typename Epi>
-__device__ __forceinline__ void hip_wmma_gemm_block_i8(const float *X,
-						       uint32_t     rows_valid,
-						       uint32_t     K,
-						       bool         track_a_sum,
-						       const LoadB &load_b,
-						       const Epi   &epi)
+__device__ __forceinline__ void hip_wmma_gemm_block_i8_lds(int8_t       *sh_A,
+							   int8_t       *sh_B,
+							   float        *sh_a_sc,
+							   float        *sh_a_sum,
+							   const float  *X,
+							   uint32_t      rows_valid,
+							   uint32_t      K,
+							   bool          track_a_sum,
+							   const LoadB  &load_b,
+							   const Epi    &epi)
 {
-	__shared__ int8_t sh_A[WMMA_BM * WMMA_I8_LDS] __attribute__((aligned(16)));
-	__shared__ int8_t sh_B[WMMA_BN * WMMA_I8_LDS] __attribute__((aligned(16)));
-	__shared__ float  sh_a_sc[WMMA_BM] __attribute__((aligned(16)));
-	__shared__ float  sh_a_sum[WMMA_BM] __attribute__((aligned(16)));
-
 	const uint32_t tid  = threadIdx.x;
 	const uint32_t wave = tid >> 5;
 	const uint32_t lane = tid & 31u;
@@ -1071,10 +1074,32 @@ __device__ __forceinline__ void hip_wmma_gemm_block_i8(const float *X,
 		__syncthreads();
 	}
 
-	epi(c, sh_a_sum, wave, lane);
+	epi(c, track_a_sum ? sh_a_sum : nullptr, wave, lane);
 }
 
-/* Dual 64 x 64 INT8 WMMA block driver sharing one A tile across gate and up B tiles. */
+/* hip_wmma_gemm_block_i8_lds over function-local LDS, for kernels that run a single block driver. */
+template <typename LoadB, typename Epi>
+__device__ __forceinline__ void hip_wmma_gemm_block_i8(const float *X,
+						       uint32_t     rows_valid,
+						       uint32_t     K,
+						       bool         track_a_sum,
+						       const LoadB &load_b,
+						       const Epi   &epi)
+{
+	__shared__ int8_t sh_A[WMMA_BM * WMMA_I8_LDS] __attribute__((aligned(16)));
+	__shared__ int8_t sh_B[WMMA_BN * WMMA_I8_LDS] __attribute__((aligned(16)));
+	__shared__ float  sh_a_sc[WMMA_BM] __attribute__((aligned(16)));
+	__shared__ float  sh_a_sum[WMMA_BM] __attribute__((aligned(16)));
+
+	hip_wmma_gemm_block_i8_lds(sh_A, sh_B, sh_a_sc, sh_a_sum, X, rows_valid, K, track_a_sum,
+				   load_b, epi);
+}
+
+/*
+ * Dual 64 x 64 INT8 WMMA block driver sharing one A tile across gate and up B tiles, over caller-provided
+ * LDS. Epilogue callback signature: epi(cg, cu, const float *a_sum, wave, lane); a_sum is nullptr unless
+ * track_a_sum.
+ */
 template <typename LoadBg, typename LoadBu, typename Epi>
 __device__ __forceinline__ void hip_wmma_gemm2_block_i8_lds(int8_t       *sh_A,
 							    int8_t       *sh_Bg,
@@ -1113,7 +1138,7 @@ __device__ __forceinline__ void hip_wmma_gemm2_block_i8_lds(int8_t       *sh_A,
 		__syncthreads();
 	}
 
-	epi(cg, cu, sh_a_sum, wave, lane);
+	epi(cg, cu, track_a_sum ? sh_a_sum : nullptr, wave, lane);
 }
 
 #endif /* CINDER_HIP_WMMA_HIP */

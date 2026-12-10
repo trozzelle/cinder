@@ -2300,6 +2300,21 @@ bool HipQuantRegistry::supports_grouped_moe_layer(const HipExpertWeight &gate,
 	return e->ops.supports_grouped_moe_layer(e->state, gate, up, fused_gate_up, down);
 }
 
+uint32_t HipQuantRegistry::max_grouped_moe_rows(const HipExpertWeight &gate,
+						const HipExpertWeight &up,
+						bool fused_gate_up,
+						const HipExpertWeight &down,
+						uint32_t d_model,
+						uint32_t d_ff_exp) const
+{
+	if (!supports_grouped_moe_layer(gate, up, fused_gate_up, down))
+		return 0u;
+	const auto *e = impl_->lookup(gate.format);
+	if (!e->ops.max_grouped_moe_rows)
+		return 0u;
+	return e->ops.max_grouped_moe_rows(e->state, gate, up, fused_gate_up, down, d_model, d_ff_exp);
+}
+
 bool HipQuantRegistry::supports_grouped_moe_situ(WeightFormat fmt) const
 {
 	const auto *e = impl_->lookup(fmt);

@@ -82,6 +82,9 @@ enum class EmbedPoolMode : uint32_t {
 	LastToken = 1u, /* the final token's hidden state */
 };
 
+/* Prefill chunk (tokens per forward pass) used unless the caller sets one; a chunk of 0 is read as this default. */
+inline constexpr uint32_t kDefaultPrefillChunk = 128u;
+
 struct EngineOptions {
 	ExecMode    mode          = ExecMode::SingleMetal;
 	std::string model_path;
@@ -111,7 +114,11 @@ struct EngineOptions {
 	/* Runtime & sampling */
 	uint32_t    context_len   = 2048;
 	uint32_t    max_tokens    = 64;
-	uint32_t    prefill_chunk = 128;
+	/*
+	 * Prefill chunk in tokens. Left at kDefaultPrefillChunk (or 0) without prefill_chunk_explicit it is auto-sized
+	 * for the device that runs prefill (auto_prefill_chunk_device); a chunk the caller chose is always kept.
+	 */
+	uint32_t    prefill_chunk = kDefaultPrefillChunk;
 	bool        prefill_chunk_explicit = false;
 	float       temperature   = 0.0f; /* 0 = greedy */
 	float       top_p         = 0.95f;
@@ -295,6 +302,24 @@ int check_metal_working_set_preflight(uint64_t estimated_metal_bytes,
 				      uint32_t split_layer,
 				      float expert_ratio,
 				      std::string *err);
+
+/*
+ * Auto prefill chunk sizing (exposed for unit testing). A chunk left at its default is raised on the device
+ * that runs prefill, within that device's free memory:
+ *   1. auto_prefill_chunk_device(): which device that is for the mode (None keeps the default chunk);
+ *   2. auto_prefill_chunk_ceiling(): the largest chunk worth trying on it for the model;
+ *   3. fit_auto_prefill_chunk(): the largest power of two up to the ceiling whose activation scratch beyond the
+ *      default chunk's fits a quarter of the device's free memory (`headroom_bytes`);
+ *   4. once the model is loaded, clamp_auto_prefill_chunk() to ComputeBackend::max_grouped_moe_prefill_tokens().
+ */
+enum class AutoChunkDevice : uint32_t { None = 0, Hip, Metal };
+
+AutoChunkDevice auto_prefill_chunk_device(const EngineOptions &opts);
+uint32_t        auto_prefill_chunk_ceiling(AutoChunkDevice device, const ModelConfig &cfg);
+uint32_t        fit_auto_prefill_chunk(uint32_t ceiling,
+				       uint64_t headroom_bytes,
+				       const std::function<uint64_t(uint32_t)> &scratch_bytes);
+uint32_t        clamp_auto_prefill_chunk(uint32_t chunk, uint32_t backend_cap_tokens);
 
 /* Auto-placement resolvers (exposed for unit testing). */
 uint32_t resolve_split_layer(const ModelStore &store,

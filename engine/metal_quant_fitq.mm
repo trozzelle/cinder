@@ -1176,6 +1176,97 @@ int fitq_mtl_encode_moe_down(const void *raw,
 	return 0;
 }
 
+/*
+ * Scratch plan of one grouped gate/up encode: the rotated activation copies (two when the gate and up
+ * rotations differ), then, unless SwiGLU fuses into the GEMM epilogue, the raw up projection. The encoder
+ * and fitq_mtl_max_grouped_moe_rows read the same plan, so the row bound handed to the scheduler is exactly
+ * what the encode accepts.
+ */
+struct FitqGroupedGatePlan {
+	bool     need_rot_in = false;
+	bool     share_rot   = false;
+	bool     fuse_swiglu = false;
+	uint64_t rot_halves  = 0u;
+};
+
+FitqGroupedGatePlan fitq_plan_grouped_gate_up(const FitqGeom          &gg,
+					      const FitqGeom          &ug,
+					      bool                     fused_gate_up,
+					      const MetalExpertWeight &gate_w,
+					      const MetalExpertWeight &u_ref)
+{
+	FitqGroupedGatePlan p;
+	p.need_rot_in = (gg.is_mixed && gg.si_plane < kMaxWeightPlanes) ||
+			(ug.is_mixed && ug.si_plane < kMaxWeightPlanes) ||
+			gg.rot_in > 1u || ug.rot_in > 1u;
+	p.share_rot = fused_gate_up || !p.need_rot_in;
+	if (!p.share_rot && !gg.is_mixed && !ug.is_mixed && gg.rot_in == ug.rot_in) {
+		if (gg.rot_in == 1u) {
+			p.share_rot = true;
+		} else if (gg.si_plane < kMaxWeightPlanes && ug.si_plane < kMaxWeightPlanes &&
+			   gate_w.bufs[gg.si_plane] == u_ref.bufs[ug.si_plane] &&
+			   gate_w.expert_stride[gg.si_plane] == u_ref.expert_stride[ug.si_plane]) {
+			p.share_rot = true;
+		}
+	}
+	p.fuse_swiglu = p.share_rot && !gg.is_mixed && !ug.is_mixed &&
+			gg.rot_out <= 1u && ug.rot_out <= 1u;
+	p.rot_halves  = p.need_rot_in ? (p.share_rot ? 1u : 2u) : 0u;
+	return p;
+}
+
+bool fitq_grouped_down_needs_rot_in(const FitqGeom &dg)
+{
+	return (dg.is_mixed && dg.si_plane < kMaxWeightPlanes) || dg.rot_in > 1u;
+}
+
+/*
+ * Rows of rot_row_bytes + raw_row_bytes each that fit the fixed scratch (the raw region starts 256-byte
+ * aligned after the rotated rows, so 255 bytes stay in reserve); UINT64_MAX when a row needs no scratch.
+ */
+uint64_t fitq_scratch_rows(size_t scratch_bytes, uint64_t rot_row_bytes, uint64_t raw_row_bytes)
+{
+	const uint64_t per_row = rot_row_bytes + raw_row_bytes;
+	if (per_row == 0u)
+		return std::numeric_limits<uint64_t>::max();
+	return (scratch_bytes > 255u) ? (static_cast<uint64_t>(scratch_bytes) - 255u) / per_row : 0u;
+}
+
+/*
+ * Largest sorted-row count (n_tokens * top_k) the grouped gate/up and down encoders both serve for this
+ * layer inside the 64 MiB scratch cap; 0 = unbounded (nothing rotates through scratch, or the layer is not
+ * served by the grouped path). A launch over more rows returns -ENOTSUP and the layer runs per token.
+ */
+uint32_t fitq_mtl_max_grouped_moe_rows(const void              *raw,
+				       const MetalExpertWeight &gate_w,
+				       const MetalExpertWeight &up_w,
+				       bool                     fused_gate_up,
+				       const MetalExpertWeight &down_w,
+				       uint32_t                 d_model,
+				       uint32_t                 d_ff_exp)
+{
+	const MetalExpertWeight &u_ref = fused_gate_up ? gate_w : up_w;
+	FitqGeom                 gg, ug, dg;
+	if (d_model == 0u || d_ff_exp == 0u ||
+	    !fitq_mtl_supports_expert_weight(raw, gate_w) ||
+	    (!fused_gate_up && !fitq_mtl_supports_expert_weight(raw, u_ref)) ||
+	    !fitq_mtl_supports_expert_weight(raw, down_w) ||
+	    !fitq_mtl_geom(gate_w, gg) || !fitq_mtl_geom(u_ref, ug) || !fitq_mtl_geom(down_w, dg))
+		return 0u; /* the encoders report unsupported weights themselves */
+
+	const FitqGroupedGatePlan plan    = fitq_plan_grouped_gate_up(gg, ug, fused_gate_up, gate_w, u_ref);
+	const uint64_t            rot_row = plan.rot_halves * d_model * sizeof(float);
+	const uint64_t            raw_row = plan.fuse_swiglu ? 0u : static_cast<uint64_t>(d_ff_exp) * sizeof(float);
+	uint64_t                  rows    = fitq_scratch_rows(kFitqMaxScratch, rot_row, raw_row);
+	if (fitq_grouped_down_needs_rot_in(dg)) {
+		rows = std::min(rows, fitq_scratch_rows(kFitqMaxScratch,
+							static_cast<uint64_t>(d_ff_exp) * sizeof(float), 0u));
+	}
+	if (rows == std::numeric_limits<uint64_t>::max())
+		return 0u;
+	return static_cast<uint32_t>(std::clamp<uint64_t>(rows, 1u, std::numeric_limits<uint32_t>::max()));
+}
+
 int fitq_mtl_encode_moe_grouped_gate_up(const void *raw,
 					id<MTLComputeCommandEncoder> enc,
 					id<MTLBuffer> sorted_x,
@@ -1232,23 +1323,11 @@ int fitq_mtl_encode_moe_grouped_gate_up(const void *raw,
 	    static_cast<uint64_t>([indirect_args length]) < sizeof(MetalMoeIndirectArgs))
 		return -EINVAL;
 
-	const bool need_rot_in = (gg.is_mixed && gg.si_plane < kMaxWeightPlanes) ||
-				 (ug.is_mixed && ug.si_plane < kMaxWeightPlanes) ||
-				 gg.rot_in > 1u || ug.rot_in > 1u;
-	bool share_rot = fused_gate_up || !need_rot_in;
-	if (!share_rot && !gg.is_mixed && !ug.is_mixed && gg.rot_in == ug.rot_in) {
-		if (gg.rot_in == 1u) {
-			share_rot = true;
-		} else if (gg.si_plane < kMaxWeightPlanes && ug.si_plane < kMaxWeightPlanes &&
-			   gate_w.bufs[gg.si_plane] == u_ref.bufs[ug.si_plane] &&
-			   gate_w.expert_stride[gg.si_plane] == u_ref.expert_stride[ug.si_plane]) {
-			share_rot = true;
-		}
-	}
-
-	const bool     fuse_swiglu = share_rot && !gg.is_mixed && !ug.is_mixed &&
-				     gg.rot_out <= 1u && ug.rot_out <= 1u;
-	const uint64_t rot_halves  = need_rot_in ? (share_rot ? 1u : 2u) : 0u;
+	const FitqGroupedGatePlan plan        = fitq_plan_grouped_gate_up(gg, ug, fused_gate_up, gate_w, u_ref);
+	const bool                need_rot_in = plan.need_rot_in;
+	const bool                share_rot   = plan.share_rot;
+	const bool                fuse_swiglu = plan.fuse_swiglu;
+	const uint64_t            rot_halves  = plan.rot_halves;
 	uint64_t rot_bytes = 0u, raw_up_bytes = 0u, total_scratch = 0u;
 	if (__builtin_mul_overflow(rot_halves * max_rows, x_row_bytes, &rot_bytes) ||
 	    (!fuse_swiglu && __builtin_mul_overflow(max_rows, act_row_bytes, &raw_up_bytes)) ||
@@ -1428,7 +1507,7 @@ int fitq_mtl_encode_moe_grouped_down(const void *raw,
 	    static_cast<uint64_t>([indirect_args length]) < sizeof(MetalMoeIndirectArgs))
 		return -EINVAL;
 
-	const bool need_rot_in  = (dg.is_mixed && dg.si_plane < kMaxWeightPlanes) || dg.rot_in > 1u;
+	const bool need_rot_in  = fitq_grouped_down_needs_rot_in(dg);
 	const bool need_rot_out = dg.is_mixed || dg.rot_out > 1u;
 	const NSUInteger dn_ind_off = static_cast<NSUInteger>(offsetof(MetalMoeIndirectArgs, down));
 
@@ -1524,6 +1603,9 @@ const MetalQuantOps kFitqMetalOps = {
 	&fitq_mtl_encode_moe_down,
 	&fitq_mtl_encode_moe_grouped_gate_up,
 	&fitq_mtl_encode_moe_grouped_down,
+	nullptr, /* encode_moe_gate_up_situ */
+	nullptr, /* encode_moe_grouped_gate_up_situ */
+	&fitq_mtl_max_grouped_moe_rows,
 };
 
 } /* namespace */

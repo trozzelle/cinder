@@ -11,6 +11,7 @@
  *     validation, and ComputeBackend base-class defaults.
  */
 #include "backend.h"
+#include "cli_options.h"
 #include "ggml_dequant.h"
 #include "gguf.h"
 #include "model_config.h"
@@ -4352,12 +4353,186 @@ void test_unified_prefill_decode_step_and_busy_guard(bool cpu_only)
 		    cpu_only ? "cpu" : "metal");
 }
 
+/* --prefill-chunk: 0 asks for auto sizing; any positive value, even the 128 default, is explicit and kept. */
+void test_cli_prefill_chunk_auto_and_explicit()
+{
+	auto parse = [](std::initializer_list<const char *> args, EngineOptions &opts) {
+		std::vector<char *> argv{const_cast<char *>("prog")};
+		for (const char *a : args)
+			argv.push_back(const_cast<char *>(a));
+		cli::EngineCliState st;
+		int                 i = 1;
+		return cli::try_parse_engine_flag(static_cast<int>(argv.size()), argv.data(), i, opts, st);
+	};
+
+	EngineOptions opts{};
+	CHECK(opts.prefill_chunk == kDefaultPrefillChunk && !opts.prefill_chunk_explicit,
+	      "an untouched chunk is the auto-sized default");
+
+	CHECK(parse({"--prefill-chunk", "256"}, opts) == 1, "positive chunk accepted");
+	CHECK(opts.prefill_chunk == 256u && opts.prefill_chunk_explicit, "a positive chunk is explicit");
+	CHECK(parse({"--prefill-chunk", "0"}, opts) == 1, "--prefill-chunk 0 (auto) accepted");
+	CHECK(opts.prefill_chunk == 0u && !opts.prefill_chunk_explicit,
+	      "0 hands the chunk size back to the engine, undoing an earlier explicit chunk");
+	CHECK(parse({"--prefill-chunk", "128"}, opts) == 1 && opts.prefill_chunk == 128u &&
+		      opts.prefill_chunk_explicit,
+	      "an explicit chunk equal to the default is not auto");
+
+	const EngineOptions kept = opts;
+	for (const char *bad : {"abc", "-1", "", "12x", "4294967296"}) {
+		EngineOptions o = kept;
+		CHECK(parse({"--prefill-chunk", bad}, o) == -1, "malformed --prefill-chunk rejected");
+		CHECK(o.prefill_chunk == kept.prefill_chunk && o.prefill_chunk_explicit == kept.prefill_chunk_explicit,
+		      "a rejected --prefill-chunk leaves the options untouched");
+	}
+	EngineOptions missing = kept;
+	CHECK(parse({"--prefill-chunk"}, missing) == -1, "--prefill-chunk without a value rejected");
+	std::printf("[PASS] cli --prefill-chunk: 0 = auto, positive = explicit, malformed rejected\n");
+}
+
+/* Auto prefill chunk resolvers: which device is sized, its ceiling, the headroom step-down and the backend clamp. */
+void test_auto_prefill_chunk_resolvers()
+{
+	ModelConfig dense{};
+	ModelConfig few_experts{};
+	few_experts.n_experts = 63u;
+	ModelConfig many_experts{};
+	many_experts.n_experts = 64u;
+
+	auto device = [](ExecMode mode, GpuChoice prefill = GpuChoice::Hip, GpuChoice decode = GpuChoice::Metal) {
+		EngineOptions o{};
+		o.mode        = mode;
+		o.prefill_gpu = prefill;
+		o.decode_gpu  = decode;
+		return auto_prefill_chunk_device(o);
+	};
+	CHECK(device(ExecMode::SingleHip) == AutoChunkDevice::Hip, "single-hip sizes the HIP chunk");
+	CHECK(device(ExecMode::SingleMetal) == AutoChunkDevice::Metal, "single-metal sizes the Metal chunk");
+	for (ExecMode m : {ExecMode::SingleCpu, ExecMode::LayerSplit, ExecMode::ExpertSplit, ExecMode::Speculative})
+		CHECK(device(m) == AutoChunkDevice::None, "other modes keep the default chunk");
+	/* prefill-decode follows the GPU that runs prefill; the decode GPU never picks the tier */
+	CHECK(device(ExecMode::PrefillDecode, GpuChoice::Hip, GpuChoice::Metal) == AutoChunkDevice::Hip,
+	      "HIP prefill GPU gets the HIP tier");
+	CHECK(device(ExecMode::PrefillDecode, GpuChoice::Hip, GpuChoice::Hip) == AutoChunkDevice::Hip,
+	      "HIP prefill + HIP decode still sizes for HIP");
+	CHECK(device(ExecMode::PrefillDecode, GpuChoice::Metal, GpuChoice::Hip) == AutoChunkDevice::Metal,
+	      "Metal prefill GPU never gets the HIP tier, even with a HIP decode GPU");
+	CHECK(device(ExecMode::PrefillDecode, GpuChoice::Metal, GpuChoice::Metal) == AutoChunkDevice::Metal,
+	      "Metal prefill GPU gets the Metal tier");
+	CHECK(device(ExecMode::PrefillDecode, GpuChoice::Cpu, GpuChoice::Metal) == AutoChunkDevice::None,
+	      "a CPU prefill GPU keeps the default chunk");
+
+	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Hip, dense) == 512u, "HIP dense ceiling");
+	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Hip, few_experts) == 512u, "HIP < 64 experts ceiling");
+	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Hip, many_experts) == 2048u, "HIP >= 64 experts ceiling");
+	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Metal, dense) == kDefaultPrefillChunk,
+	      "Metal dense keeps the default");
+	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Metal, few_experts) == kDefaultPrefillChunk,
+	      "Metal < 64 experts keeps the default");
+	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Metal, many_experts) == 512u, "Metal >= 64 experts ceiling");
+	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::None, many_experts) == kDefaultPrefillChunk,
+	      "no device, no tier");
+
+	/* Scratch grows by 100 B per token: 12800 B (256), 38400 B (512), 89600 B (1024), 192000 B (2048) over the
+	 * default chunk, and each step needs four times that much headroom. */
+	auto linear = [](uint32_t chunk) -> uint64_t { return 1000u + 100u * static_cast<uint64_t>(chunk); };
+	CHECK(fit_auto_prefill_chunk(2048u, 4u * 192000u, linear) == 2048u, "ample headroom reaches the ceiling");
+	CHECK(fit_auto_prefill_chunk(2048u, 4u * 192000u - 1u, linear) == 1024u, "one byte short of 2048 steps down");
+	CHECK(fit_auto_prefill_chunk(2048u, 4u * 89600u, linear) == 1024u, "exact fit at 1024");
+	CHECK(fit_auto_prefill_chunk(2048u, 4u * 89600u - 1u, linear) == 512u, "one byte short of 1024 steps down");
+	CHECK(fit_auto_prefill_chunk(2048u, 4u * 38400u, linear) == 512u, "exact fit at 512");
+	CHECK(fit_auto_prefill_chunk(2048u, 4u * 38400u - 1u, linear) == 256u, "one byte short of 512 steps down");
+	CHECK(fit_auto_prefill_chunk(2048u, 4u * 12800u, linear) == 256u, "exact fit at 256");
+	CHECK(fit_auto_prefill_chunk(2048u, 4u * 12800u - 1u, linear) == kDefaultPrefillChunk,
+	      "no room above the default keeps the default");
+	CHECK(fit_auto_prefill_chunk(2048u, 0u, linear) == kDefaultPrefillChunk, "no headroom keeps the default");
+	CHECK(fit_auto_prefill_chunk(512u, std::numeric_limits<uint64_t>::max(), linear) == 512u,
+	      "unbounded headroom (device reports no limit) reaches the ceiling");
+	CHECK(fit_auto_prefill_chunk(kDefaultPrefillChunk, std::numeric_limits<uint64_t>::max(), linear) ==
+		      kDefaultPrefillChunk,
+	      "a ceiling at the default leaves nothing to grow");
+	CHECK(fit_auto_prefill_chunk(2048u, 0u, [](uint32_t) -> uint64_t { return 5u; }) == 2048u,
+	      "scratch that does not grow with the chunk never limits it");
+
+	CHECK(clamp_auto_prefill_chunk(2048u, 0u) == 2048u, "0 = the backend's grouped MoE is unbounded");
+	CHECK(clamp_auto_prefill_chunk(2048u, 4096u) == 2048u, "a chunk inside the cap is kept");
+	CHECK(clamp_auto_prefill_chunk(2048u, 2048u) == 2048u, "a chunk at the cap is kept");
+	CHECK(clamp_auto_prefill_chunk(2048u, 300u) == 300u, "a larger chunk clamps to the cap");
+	CHECK(clamp_auto_prefill_chunk(2048u, 128u) == 128u, "clamp to a cap equal to the default");
+	CHECK(clamp_auto_prefill_chunk(2048u, 100u) == kDefaultPrefillChunk,
+	      "a cap below the default clamps to the default, never below");
+	CHECK(clamp_auto_prefill_chunk(kDefaultPrefillChunk, 100u) == kDefaultPrefillChunk,
+	      "the default chunk is never reduced");
+	std::printf("[PASS] auto prefill chunk resolvers: device, ceiling, headroom step-down, backend clamp\n");
+}
+
+/*
+ * DualGpuEngine::init resolves the chunk per mode: 0 and the untouched default mean auto, a chunk the caller
+ * chose is kept, and a prefill-decode engine whose prefill GPU is neither HIP nor a large-MoE Metal model keeps
+ * the default rather than inheriting the HIP tier.
+ */
+void test_auto_prefill_chunk_engine_modes(bool cpu_only)
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen3, 1501u, 2u, 2u, false, 4u, 32u));
+
+	auto resolved_chunk = [&](EngineOptions opts, uint32_t &chunk) -> bool {
+		opts.model_path         = tmp.path();
+		opts.context_len        = 128u;
+		opts.max_batch_size     = 1u;
+		opts.prefix_cache_slots = 0u;
+		DualGpuEngine eng;
+		std::string   err;
+		if (eng.init(opts, &err) != 0) {
+			std::fprintf(stderr, "[FAIL] engine init: %s\n", err.c_str());
+			return false;
+		}
+		chunk = eng.options().prefill_chunk;
+		return true;
+	};
+
+	uint32_t chunk = 0u;
+	EngineOptions cpu{};
+	cpu.mode          = ExecMode::SingleCpu;
+	cpu.prefill_chunk = 0u; /* --prefill-chunk 0 */
+	CHECK(resolved_chunk(cpu, chunk), "single-cpu init with --prefill-chunk 0");
+	CHECK(chunk == kDefaultPrefillChunk, "--prefill-chunk 0 resolves to the default, never 0");
+
+	cpu.prefill_chunk          = 64u;
+	cpu.prefill_chunk_explicit = true;
+	CHECK(resolved_chunk(cpu, chunk) && chunk == 64u, "an explicit chunk is kept");
+
+	/* prefill-decode with a CPU prefill GPU has no device to size: the default chunk, not the HIP tier */
+	EngineOptions pd{};
+	pd.mode        = ExecMode::PrefillDecode;
+	pd.prefill_gpu = GpuChoice::Cpu;
+	pd.decode_gpu  = GpuChoice::Cpu;
+	CHECK(resolved_chunk(pd, chunk), "prefill-decode (cpu, cpu) init");
+	CHECK(chunk == kDefaultPrefillChunk, "a non-HIP prefill GPU never gets the HIP chunk tier");
+
+	if (!cpu_only) {
+		/* A dense model has no Metal tier above the default, so neither Metal mode may raise the chunk. */
+		EngineOptions pd_metal = pd;
+		pd_metal.prefill_gpu   = GpuChoice::Metal;
+		pd_metal.decode_gpu    = GpuChoice::Cpu;
+		CHECK(resolved_chunk(pd_metal, chunk), "prefill-decode (metal, cpu) init");
+		CHECK(chunk == kDefaultPrefillChunk, "a Metal prefill GPU never gets the HIP chunk tier");
+
+		EngineOptions metal{};
+		metal.mode = ExecMode::SingleMetal;
+		CHECK(resolved_chunk(metal, chunk), "single-metal init");
+		CHECK(chunk == kDefaultPrefillChunk, "dense single-metal keeps the default chunk");
+	}
+	std::printf("[PASS] auto prefill chunk engine modes (%s)\n", cpu_only ? "cpu" : "metal");
+}
+
 } /* namespace */
 
 int main()
 {
 	test_sampling_edge_cases();
 	test_base_contract_defaults();
+	test_cli_prefill_chunk_auto_and_explicit();
+	test_auto_prefill_chunk_resolvers();
 	test_arch_cpu(ArchKind::Qwen3,     "cpu qwen3");
 	test_arch_cpu(ArchKind::Qwen35,    "cpu qwen35");
 	test_arch_cpu(ArchKind::Qwen35Moe, "cpu qwen35moe");
@@ -4383,6 +4558,7 @@ int main()
 	test_batch_hybrid_cow_prefix_cache(/*cpu_only=*/true);
 	test_batch_speculative_cow_rejected_draft_isolation(/*cpu_only=*/true);
 	test_unified_prefill_decode_step_and_busy_guard(/*cpu_only=*/true);
+	test_auto_prefill_chunk_engine_modes(/*cpu_only=*/true);
 
 #ifndef CINDER_BATCH_TEST_CPU_ONLY
 	macrdna_metal_ctx_t *mctx = nullptr;
@@ -4416,6 +4592,7 @@ int main()
 	test_batch_hybrid_cow_prefix_cache(/*cpu_only=*/false);
 	test_batch_speculative_cow_rejected_draft_isolation(/*cpu_only=*/false);
 	test_unified_prefill_decode_step_and_busy_guard(/*cpu_only=*/false);
+	test_auto_prefill_chunk_engine_modes(/*cpu_only=*/false);
 #endif
 
 	if (g_fails != 0) {

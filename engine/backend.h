@@ -259,6 +259,14 @@ public:
 	virtual uint64_t max_buffer_length() const { return 0u; }
 
 	/*
+	 * Largest prefill chunk (tokens per forward pass) whose token-grouped MoE launches stay inside this
+	 * backend's fixed quantized-format scratch for the loaded model; 0 when unbounded or no grouped MoE
+	 * path applies. Valid after load_model(). A larger chunk makes the grouped kernels return -ENOTSUP, so
+	 * the layer runs token by token; auto chunk sizing clamps to this.
+	 */
+	virtual uint32_t max_grouped_moe_prefill_tokens() const { return 0u; }
+
+	/*
 	 * Upload weights for layers [layer_start, layer_end), plus token_embd if
 	 * load_embed == true and output_norm/hc_head + lm_head if load_head == true.
 	 * ExpertSlice optionally restricts MoE routed experts to [exp_start, exp_end)

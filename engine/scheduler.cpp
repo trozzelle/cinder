@@ -547,6 +547,62 @@ double resolve_hip_budget_bytes(const EngineOptions &opts)
 	return static_cast<double>(std::max(1.0f, budget_gb)) * 1e9 * 0.90;
 }
 
+/* Layers of [layer_start, layer_end) whose K / V live in the paged pool (Inkling 2: every full-attention visit). */
+uint64_t count_paged_kv_layers(const ModelConfig &cfg, uint32_t layer_start, uint32_t layer_end)
+{
+	uint64_t n = 0u;
+	for (uint32_t l = layer_start; l < layer_end && l < cfg.n_layers; l++) {
+		if (cfg.is_inkling2()) {
+			/* Every visit of a table-addressed layer holds a K / V array over the pool's blocks. */
+			if (!inkling2_layer_uses_ring(cfg.inkling2, l))
+				n += inkling2_layer_visits(cfg.inkling2, l);
+		} else if (layer_kind_has_kv(cfg.layer_kind(l))) {
+			n++;
+		}
+	}
+	return n;
+}
+
+/*
+ * Device bytes a HIP backend keeps resident for layers [layer_start, layer_end) besides token scratch and
+ * the paged KV pool: weights (less the experts offloaded to the other device), per-layer recurrent / index
+ * state, and the embedding / head it owns.
+ */
+uint64_t estimate_hip_resident_bytes(const ModelStore &store,
+				     const ModelConfig &cfg,
+				     const EngineOptions &opts,
+				     uint32_t ctx_len,
+				     uint32_t effective_slots,
+				     uint32_t hist_slots,
+				     uint32_t layer_start,
+				     uint32_t layer_end,
+				     bool has_embed,
+				     bool has_head,
+				     uint32_t offloaded_experts)
+{
+	const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg);
+	uint64_t bytes = 0u;
+	if (has_embed) {
+		if (const TensorView *emb = store.find_tensor("token_embd.weight"))
+			bytes += emb->total_nbytes();
+	}
+	if (has_head)
+		bytes += estimate_head_weight_bytes(store, cfg, has_embed);
+
+	uint64_t owned_layer_w = 0u;
+	for (uint32_t l = layer_start; l < layer_end && l < cfg.n_layers; l++) {
+		owned_layer_w += per_layer_w[l];
+		bytes += estimate_layer_state_vram_bytes(cfg, l, ctx_len, hist_slots, effective_slots, opts,
+							 /*include_paged_kv=*/false);
+	}
+	if (offloaded_experts > 0u && cfg.n_experts > 0u) {
+		const uint64_t total_exp_b = estimate_total_expert_bytes(store, cfg.n_layers);
+		const uint64_t off_b = (total_exp_b * offloaded_experts) / cfg.n_experts;
+		owned_layer_w = (owned_layer_w > off_b) ? owned_layer_w - off_b : 0u;
+	}
+	return bytes + owned_layer_w;
+}
+
 uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store,
 				     const ModelConfig &cfg,
 				     const EngineOptions &opts,
@@ -566,45 +622,15 @@ uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store,
 	uint64_t desired = slots * static_cast<uint64_t>(ctx_len);
 
 	if (hip_owns_layers && hip_layer_end > hip_layer_start && effective_slots > 1u) {
-		uint64_t n_hip_full = 0u;
-		for (uint32_t l = hip_layer_start; l < hip_layer_end && l < cfg.n_layers; l++) {
-			if (cfg.is_inkling2()) {
-				/* Every visit of a table-addressed layer holds a K / V array over the pool's blocks. */
-				if (!inkling2_layer_uses_ring(cfg.inkling2, l))
-					n_hip_full += inkling2_layer_visits(cfg.inkling2, l);
-			} else if (layer_kind_has_kv(cfg.layer_kind(l))) {
-				n_hip_full++;
-			}
-		}
+		const uint64_t n_hip_full = count_paged_kv_layers(cfg, hip_layer_start, hip_layer_end);
 		if (n_hip_full > 0u) {
 			const uint32_t hist_slots = (opts.mode == ExecMode::Speculative)
 						    ? (opts.draft_tokens + 1u) : 0u;
-			const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg);
-			uint64_t fixed_bytes = estimate_scratch_vram_bytes(
-				cfg, opts, /*experts_only=*/false, hip_has_head, ctx_len);
-			if (hip_has_embed) {
-				if (const TensorView *emb = store.find_tensor("token_embd.weight"))
-					fixed_bytes += emb->total_nbytes();
-			}
-			if (hip_has_head)
-				fixed_bytes += estimate_head_weight_bytes(store, cfg, hip_has_embed);
-
-			uint64_t owned_layer_w = 0u;
-			for (uint32_t l = hip_layer_start; l < hip_layer_end && l < cfg.n_layers; l++) {
-				owned_layer_w += per_layer_w[l];
-				fixed_bytes += estimate_layer_state_vram_bytes(
-					cfg, l, ctx_len, hist_slots, effective_slots, opts,
-					/*include_paged_kv=*/false);
-			}
-			if (hip_offloaded_experts > 0u && cfg.n_experts > 0u) {
-				const uint64_t total_exp_b = estimate_total_expert_bytes(store, cfg.n_layers);
-				const uint64_t off_b = (total_exp_b * hip_offloaded_experts) / cfg.n_experts;
-				if (owned_layer_w > off_b)
-					owned_layer_w -= off_b;
-				else
-					owned_layer_w = 0u;
-			}
-			fixed_bytes += owned_layer_w;
+			const uint64_t fixed_bytes =
+				estimate_scratch_vram_bytes(cfg, opts, /*experts_only=*/false, hip_has_head, ctx_len) +
+				estimate_hip_resident_bytes(store, cfg, opts, ctx_len, effective_slots, hist_slots,
+							    hip_layer_start, hip_layer_end, hip_has_embed,
+							    hip_has_head, hip_offloaded_experts);
 
 			const uint64_t per_block_bytes = n_hip_full * static_cast<uint64_t>(kKvBlockSize) *
 							 kv_pool_token_bytes(cfg, opts);
@@ -820,6 +846,62 @@ uint32_t clamp_kv_pool_to_buffer_limit(const ModelConfig &cfg,
 	return static_cast<uint32_t>(cap);
 }
 
+/* `opts` with its prefill chunk replaced, for sizing the scratch a chunk of that many tokens needs. */
+EngineOptions with_prefill_chunk(const EngineOptions &opts, uint32_t chunk)
+{
+	EngineOptions sized = opts;
+	sized.prefill_chunk = chunk;
+	return sized;
+}
+
+/*
+ * Auto prefill chunk for the backend that runs prefill (EngineOptions::prefill_chunk left at its default).
+ * `pool_tokens` is the KV pool already sized for that backend; `other_resident_bytes` is whatever else shares
+ * its Metal working-set budget (e.g. a decode backend on the same device). The headroom is what remains of the
+ * budget once the whole model, that KV pool and the default chunk's scratch are resident (HIP: the auto VRAM
+ * budget; Metal: the working-set budget, unbounded when the device reports none). The chunk grows by powers
+ * of two only while its extra scratch stays within a quarter of that headroom, so a model that fits at the
+ * default chunk still fits, and one that barely fits keeps the default.
+ */
+uint32_t resolve_auto_prefill_chunk(AutoChunkDevice device,
+				    const ModelStore &store,
+				    const ModelConfig &cfg,
+				    const EngineOptions &opts,
+				    uint32_t effective_slots,
+				    uint32_t pool_tokens,
+				    uint64_t metal_budget_bytes,
+				    uint64_t other_resident_bytes)
+{
+	const uint32_t ceiling = auto_prefill_chunk_ceiling(device, cfg);
+	if (ceiling <= kDefaultPrefillChunk)
+		return kDefaultPrefillChunk;
+
+	const uint32_t      ctx_len   = effective_context_len(cfg, opts);
+	const EngineOptions base_opts = with_prefill_chunk(opts, kDefaultPrefillChunk);
+	uint64_t            headroom  = std::numeric_limits<uint64_t>::max();
+	if (device == AutoChunkDevice::Hip) {
+		const uint64_t used =
+			estimate_hip_resident_bytes(store, cfg, base_opts, ctx_len, effective_slots,
+						    /*hist_slots=*/0u, 0u, cfg.n_layers, /*has_embed=*/true,
+						    /*has_head=*/true, /*offloaded_experts=*/0u) +
+			static_cast<uint64_t>(pool_tokens) * count_paged_kv_layers(cfg, 0u, cfg.n_layers) *
+				kv_pool_token_bytes(cfg, base_opts) +
+			estimate_scratch_vram_bytes(cfg, base_opts, /*experts_only=*/false, /*has_head=*/true, ctx_len);
+		const double budget = resolve_hip_budget_bytes(base_opts);
+		headroom = (budget > static_cast<double>(used)) ? static_cast<uint64_t>(budget - static_cast<double>(used))
+								: 0u;
+	} else if (metal_budget_bytes > 0u) {
+		const uint64_t used =
+			estimate_metal_side_bytes(base_opts, full_model_side(store, cfg, effective_slots, 0u, pool_tokens)) +
+			other_resident_bytes;
+		headroom = (metal_budget_bytes > used) ? metal_budget_bytes - used : 0u;
+	}
+	return fit_auto_prefill_chunk(ceiling, headroom, [&](uint32_t chunk) {
+		return estimate_scratch_vram_bytes(cfg, with_prefill_chunk(opts, chunk), /*experts_only=*/false,
+						   /*has_head=*/true, ctx_len);
+	});
+}
+
 bool store_has_mtp_block(const ModelStore &store, const ModelConfig &cfg)
 {
 	if (cfg.has_mtp())
@@ -897,6 +979,63 @@ int check_metal_working_set_preflight(uint64_t estimated_metal_bytes,
 		      static_cast<unsigned>(split_layer), static_cast<double>(expert_ratio));
 	set_err(err, msg);
 	return -ENOMEM;
+}
+
+AutoChunkDevice auto_prefill_chunk_device(const EngineOptions &opts)
+{
+	switch (opts.mode) {
+	case ExecMode::SingleHip:
+		return AutoChunkDevice::Hip;
+	case ExecMode::SingleMetal:
+		return AutoChunkDevice::Metal;
+	case ExecMode::PrefillDecode:
+		/* Only the prefill GPU runs prefill chunks; the decode GPU's scratch follows the batch width. */
+		if (opts.prefill_gpu == GpuChoice::Hip)
+			return AutoChunkDevice::Hip;
+		if (opts.prefill_gpu == GpuChoice::Metal)
+			return AutoChunkDevice::Metal;
+		return AutoChunkDevice::None;
+	default:
+		return AutoChunkDevice::None;
+	}
+}
+
+uint32_t auto_prefill_chunk_ceiling(AutoChunkDevice device, const ModelConfig &cfg)
+{
+	const bool many_experts = cfg.n_experts >= 64u;
+	switch (device) {
+	case AutoChunkDevice::Hip:
+		return many_experts ? 2048u : 512u;
+	case AutoChunkDevice::Metal:
+		return many_experts ? 512u : kDefaultPrefillChunk;
+	case AutoChunkDevice::None:
+		break;
+	}
+	return kDefaultPrefillChunk;
+}
+
+uint32_t fit_auto_prefill_chunk(uint32_t ceiling,
+				uint64_t headroom_bytes,
+				const std::function<uint64_t(uint32_t)> &scratch_bytes)
+{
+	if (ceiling <= kDefaultPrefillChunk)
+		return kDefaultPrefillChunk;
+	const uint64_t base   = scratch_bytes(kDefaultPrefillChunk);
+	const uint64_t budget = headroom_bytes / 4u;
+	for (uint32_t chunk = ceiling; chunk > kDefaultPrefillChunk; chunk >>= 1) {
+		const uint64_t need = scratch_bytes(chunk);
+		if (need <= base || need - base <= budget)
+			return chunk;
+	}
+	return kDefaultPrefillChunk;
+}
+
+uint32_t clamp_auto_prefill_chunk(uint32_t chunk, uint32_t backend_cap_tokens)
+{
+	if (backend_cap_tokens == 0u || chunk <= backend_cap_tokens)
+		return chunk;
+	/* Below the default chunk there is nothing to gain: its grouped launches already exceed the cap. */
+	return std::min(chunk, std::max(kDefaultPrefillChunk, backend_cap_tokens));
 }
 
 uint32_t resolve_split_layer(const ModelStore &store,
@@ -1374,7 +1513,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		return -EINVAL;
 	}
 	if (opts_.prefill_chunk == 0u)
-		opts_.prefill_chunk = 128u;
+		opts_.prefill_chunk = kDefaultPrefillChunk;
 	if (opts_.draft_tokens == 0u)
 		opts_.draft_tokens = 4u;
 
@@ -1388,12 +1527,6 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	if (rc != 0) {
 		shutdown();
 		return rc;
-	}
-	if (!opts_.prefill_chunk_explicit && opts_.prefill_chunk == 128u) {
-		if (opts_.mode == ExecMode::SingleHip || opts_.mode == ExecMode::PrefillDecode)
-			opts_.prefill_chunk = (cfg_.n_experts >= 64u) ? 2048u : 512u;
-		else if (cfg_.n_experts >= 64u && opts_.mode == ExecMode::SingleMetal)
-			opts_.prefill_chunk = 512u;
 	}
 
 	rc = store_->load_tokenizer(tok_, err);
@@ -1442,6 +1575,13 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		return -ENOTSUP;
 	}
 
+	/*
+	 * An auto prefill chunk is sized once the backend that runs prefill exists (its memory is then known) and
+	 * clamped once the model is loaded (the backend then reports what its grouped-MoE scratch serves).
+	 */
+	const bool auto_chunk = !opts_.prefill_chunk_explicit && opts_.prefill_chunk == kDefaultPrefillChunk &&
+				auto_prefill_chunk_device(opts_) != AutoChunkDevice::None;
+
 	switch (opts_.mode) {
 	case ExecMode::SingleCpu:
 	case ExecMode::SingleMetal:
@@ -1463,6 +1603,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
 						    choice == GpuChoice::Hip, 0u, cfg_.n_layers, true, true),
 			choice == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
+		if (auto_chunk) {
+			opts_.prefill_chunk = resolve_auto_prefill_chunk(
+				auto_prefill_chunk_device(opts_), *store_, cfg_, opts_, effective_slots_, pool_tokens,
+				metal_budget_bytes_for(opts_, choice, primary_.get()), /*other_resident_bytes=*/0u);
+		}
 		rc = check_metal_working_set_preflight(
 			choice == GpuChoice::Metal
 				? estimate_metal_side_bytes(opts_, full_model_side(*store_, cfg_, effective_slots_, 0u,
@@ -1479,6 +1624,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			set_err(err, "primary load_model failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
+		}
+		if (auto_chunk) {
+			opts_.prefill_chunk =
+				clamp_auto_prefill_chunk(opts_.prefill_chunk, primary_->max_grouped_moe_prefill_tokens());
 		}
 		const KvPoolConfig kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
 					  opts_.kv_type_k, opts_.kv_type_v};
@@ -1993,16 +2142,29 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			cfg_, opts_, (opts_.kv_pool_tokens > 0u) ? opts_.kv_pool_tokens : opts_.context_len,
 			tighter_limit(opts_.prefill_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u,
 				      opts_.decode_gpu == GpuChoice::Metal ? secondary_->max_buffer_length() : 0u));
-		const uint64_t pd_side_bytes = estimate_metal_side_bytes(
-			opts_, full_model_side(*store_, cfg_, 1u, 0u, pd_pool_tokens));
+		resolve_auto_hip_budget(opts_, std::max(hip_total_vram_bytes(opts_.prefill_gpu, primary_.get()),
+							hip_total_vram_bytes(opts_.decode_gpu, secondary_.get())));
+		const MetalSideSpec pd_side = full_model_side(*store_, cfg_, 1u, 0u, pd_pool_tokens);
+		/*
+		 * The decode backend only runs single-token steps, so its scratch follows the batch width, never the
+		 * prefill chunk: size it with a chunk of effective_slots_, not the prefill GPU's.
+		 */
+		const uint64_t decode_side_bytes =
+			estimate_metal_side_bytes(with_prefill_chunk(opts_, effective_slots_), pd_side);
+		if (auto_chunk) {
+			opts_.prefill_chunk = resolve_auto_prefill_chunk(
+				auto_prefill_chunk_device(opts_), *store_, cfg_, opts_, effective_slots_, pd_pool_tokens,
+				metal_budget_bytes_for(opts_, opts_.prefill_gpu, primary_.get()),
+				opts_.decode_gpu == GpuChoice::Metal ? decode_side_bytes : 0u);
+		}
 		uint64_t metal_estimate = 0u;
 		uint64_t metal_budget   = 0u;
 		if (opts_.prefill_gpu == GpuChoice::Metal) {
-			metal_estimate += pd_side_bytes;
+			metal_estimate += estimate_metal_side_bytes(opts_, pd_side);
 			metal_budget = std::max(metal_budget, metal_budget_bytes_for(opts_, opts_.prefill_gpu, primary_.get()));
 		}
 		if (opts_.decode_gpu == GpuChoice::Metal) {
-			metal_estimate += pd_side_bytes;
+			metal_estimate += decode_side_bytes;
 			metal_budget = std::max(metal_budget, metal_budget_bytes_for(opts_, opts_.decode_gpu, secondary_.get()));
 		}
 		rc = check_metal_working_set_preflight(metal_estimate, metal_budget, opts_.mode, opts_.split_layer,
@@ -2017,6 +2179,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			set_err(err, "prefill-decode primary load_model failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
+		}
+		if (auto_chunk) {
+			opts_.prefill_chunk =
+				clamp_auto_prefill_chunk(opts_.prefill_chunk, primary_->max_grouped_moe_prefill_tokens());
 		}
 		rc = secondary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
 		if (rc != 0) {
