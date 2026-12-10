@@ -2848,6 +2848,7 @@ private:
 			{"mhc_mix_gated",                     &HipBackend::fn_mhc_mix_gated_},
 			{"mhc_post_combine",                  &HipBackend::fn_mhc_post_combine_},
 			{"mhc_mean_collapse",                 &HipBackend::fn_mhc_mean_collapse_},
+			{"mhc_pre_mix_fused",                 &HipBackend::fn_mhc_pre_mix_fused_},
 			{"qsa_write_raw_k",                   &HipBackend::fn_qsa_write_raw_},
 			{"qsa_pool_keys",                     &HipBackend::fn_qsa_pool_},
 			{"qsa_select_blocks",                 &HipBackend::fn_qsa_select_},
@@ -5185,14 +5186,65 @@ private:
 			    void *mixed_out,
 			    void *inject_out) const
 	{
-		int rc = launch_mhc_rmsnorm(res_hc, x_elem_offset, hc.norm_w, mhc_xn_buf_, n_tokens);
-		if (rc != 0)
-			return rc;
+		auto mhc_dense_kind = [](const HipWeight &w, uint32_t &kind_out) -> bool {
+			if (!w.valid() || w.n_planes != 1u)
+				return false;
+			if (w.type == GgmlType::F16 && w.row_bytes[0] == w.K * 2u) {
+				kind_out = 0u;
+				return true;
+			}
+			if (w.type == GgmlType::BF16 && w.row_bytes[0] == w.K * 2u) {
+				kind_out = 1u;
+				return true;
+			}
+			if (w.type == GgmlType::F32 && w.row_bytes[0] == w.K * 4u) {
+				kind_out = 2u;
+				return true;
+			}
+			return false;
+		};
 
 		uint32_t lr       = hc.low_rank;
 		uint32_t hc_mult  = cfg_.hc_mult;
 		uint32_t is_fused = hc.is_fused ? 1u : 0u;
 		uint32_t has_inj  = (inject_out != nullptr && (hc.is_fused || hc.inject.valid())) ? 1u : 0u;
+
+		uint32_t down_kind = 0u, inj_kind = 0u, up_kind = 0u;
+		constexpr size_t kMhcFusedMaxLdsBytes = 65536u;
+		const size_t fused_lds =
+			(static_cast<size_t>(hc_mult) * cfg_.d_model + lr + 32u) * sizeof(float);
+		const bool fused_ok =
+			!scope_wants_writes(n_tokens, false) &&
+			!scope_wants_writes(n_tokens, true) &&
+			fn_mhc_pre_mix_fused_ != nullptr &&
+			n_tokens > 0u && n_tokens <= 16u &&
+			hc_mult > 0u && hc_mult <= 4u &&
+			fused_lds <= kMhcFusedMaxLdsBytes &&
+			mhc_dense_kind(hc.is_fused ? hc.down_inject : hc.down, down_kind) &&
+			mhc_dense_kind(hc.up, up_kind) &&
+			(has_inj == 0u || hc.is_fused || mhc_dense_kind(hc.inject, inj_kind));
+		if (fused_ok) {
+			void    *norm_p = hc.norm_w;
+			void    *down_p = hc.is_fused ? hc.down_inject.bufs[0] : hc.down.bufs[0];
+			void    *inj_p  = (!hc.is_fused && has_inj != 0u) ? hc.inject.bufs[0] : dummy_buf_;
+			void    *up_p   = hc.up.bufs[0];
+			void    *out_inj = (has_inj != 0u && inject_out != nullptr) ? inject_out : dummy_buf_;
+			uint32_t d       = cfg_.d_model;
+			float    eps     = cfg_.rms_eps;
+			void *params[]   = {
+				&res_hc, &x_elem_offset, &norm_p, &down_p, &inj_p, &up_p,
+				&mixed_out, &out_inj, &n_tokens, &hc_mult, &d, &lr, &eps,
+				&is_fused, &has_inj, &down_kind, &inj_kind, &up_kind
+			};
+			return launch_kernel(fn_mhc_pre_mix_fused_, n_tokens, 1u, 1u,
+					     256u, 1u, 1u, static_cast<unsigned int>(fused_lds), params);
+		}
+
+		int rc = launch_mhc_rmsnorm(res_hc, x_elem_offset, hc.norm_w, mhc_xn_buf_, n_tokens);
+		if (rc != 0)
+			return rc;
+
+		/* Multi-launch fallback for prefill (n_tokens > 16) or quantized HC weights. */
 
 		if (hc.is_fused) {
 			rc = launch_matmul(mhc_xn_buf_, n_tokens, hc.down_inject, nullptr, mhc_fused_buf_);
@@ -8095,6 +8147,7 @@ private:
 	hipFunction_t fn_mhc_mix_gated_     = nullptr;
 	hipFunction_t fn_mhc_post_combine_  = nullptr;
 	hipFunction_t fn_mhc_mean_collapse_ = nullptr;
+	hipFunction_t fn_mhc_pre_mix_fused_ = nullptr;
 	hipFunction_t fn_qsa_write_raw_     = nullptr;
 	hipFunction_t fn_qsa_pool_          = nullptr;
 	hipFunction_t fn_qsa_select_        = nullptr;

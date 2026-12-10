@@ -1389,6 +1389,12 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		shutdown();
 		return rc;
 	}
+	if (!opts_.prefill_chunk_explicit && opts_.prefill_chunk == 128u) {
+		if (opts_.mode == ExecMode::SingleHip || opts_.mode == ExecMode::PrefillDecode)
+			opts_.prefill_chunk = (cfg_.n_experts >= 64u) ? 2048u : 512u;
+		else if (cfg_.n_experts >= 64u && opts_.mode == ExecMode::SingleMetal)
+			opts_.prefill_chunk = 512u;
+	}
 
 	rc = store_->load_tokenizer(tok_, err);
 	if (rc != 0) {

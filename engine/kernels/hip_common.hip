@@ -230,9 +230,41 @@ __device__ __forceinline__ void wave32_argmax_lowidx(float &v, uint32_t &idx)
 	}
 }
 
-/* Wave32 exchange with lane (lane ^ lane_mask): every one of the 32 lanes must participate */
+/*
+ * Wave32 exchange with lane (lane ^ lane_mask): every one of the 32 lanes must participate.
+ * On RDNA 3/4 (gfx11/gfx12), compile-time power-of-2 XOR masks 1/2/4/8/16 compile to 1-cycle
+ * VALU DPP / permlane16 / permlanex16 instructions (zero ds_bpermute / zero s_wait_dscnt).
+ */
 __device__ __forceinline__ float wave32_shfl_xor(float v, int lane_mask)
 {
+#if defined(__GFX11__) || defined(__GFX12__)
+	const uint32_t u = __float_as_uint(v);
+	uint32_t       r;
+	switch (lane_mask) {
+	case 1:
+		r = static_cast<uint32_t>(
+			__builtin_amdgcn_mov_dpp(static_cast<int>(u), 0xb1, 0xf, 0xf, true));
+		return __uint_as_float(r);
+	case 2:
+		r = static_cast<uint32_t>(
+			__builtin_amdgcn_mov_dpp(static_cast<int>(u), 0x4e, 0xf, 0xf, true));
+		return __uint_as_float(r);
+	case 4:
+		r = static_cast<uint32_t>(
+			__builtin_amdgcn_permlane16(u, u, 0x32107654u, 0xba98fedcu, false, false));
+		return __uint_as_float(r);
+	case 8:
+		r = static_cast<uint32_t>(
+			__builtin_amdgcn_permlane16(u, u, 0xfedcba98u, 0x76543210u, false, false));
+		return __uint_as_float(r);
+	case 16:
+		r = static_cast<uint32_t>(
+			__builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false));
+		return __uint_as_float(r);
+	default:
+		break;
+	}
+#endif
 	return __shfl_xor(v, lane_mask, 32);
 }
 

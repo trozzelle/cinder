@@ -291,6 +291,7 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			std::fprintf(stderr, "Error: invalid --prefill-chunk\n");
 			return -1;
 		}
+		opts.prefill_chunk_explicit = true;
 		return 1;
 	}
 	if (arg == "--prefix-cache-slots") {

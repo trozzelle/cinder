@@ -13147,6 +13147,55 @@ void run_tests(const std::string &mock_lib_path)
 	test_hip_mla(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_glm5(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 
+	/* 18. Single-launch fused mHC pre-mix (n_tokens <= 16) vs multi-launch fallback (n_tokens > 16) */
+	{
+		TempFile mhc_tf;
+		write_minimal_qwen4exp_ple_qsa_gguf(mhc_tf, 64u);
+		GgufFile    mhc_gguf;
+		ModelConfig mhc_cfg;
+		CHECK(mhc_gguf.open(mhc_tf.path) == 0);
+		CHECK(mhc_gguf.parse_model_config(mhc_cfg) == 0);
+		reset_state();
+		auto hip = create_hip_backend(mock_lib_path, elf_hsaco.path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(mhc_gguf, mhc_cfg, 0u, 1u, true, true) == 0);
+		CHECK(hip->alloc_state_paged(KvPoolConfig{64u, 1u, 64u, KvCacheType::F16, KvCacheType::F16}) == 0);
+		auto *s = get_state();
+
+		/* Decode M=1: hc_attn + hc_ffn + hc_head each fuse into 1 mhc_pre_mix_fused launch. */
+		const int32_t tok1[1] = {5};
+		std::vector<float> logits(mhc_cfg.vocab_size, 0.0f);
+		s->launch_log_count = 0;
+		CHECK(hip->set_ple_tokens_slot(0u, tok1, 0u, 1u) == 0);
+		CHECK(hip->embed_tokens(tok1, 1u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, 1u) == 0);
+		CHECK(hip->final_norm_and_lm_head(1u, true, logits.data()) == 0);
+		const auto launches_m1 = host_launches(s);
+		CHECK_EQ(count_kernel(launches_m1, "mhc_pre_mix_fused"), 3);
+		CHECK_EQ(count_kernel(launches_m1, "mhc_split_scale_silu"), 0);
+		CHECK_EQ(count_kernel(launches_m1, "mhc_mix_gated"), 0);
+
+		/* Verify M=8: still uses fused 1-launch mHC path. */
+		const int32_t tok8[8] = {5, 6, 7, 8, 9, 10, 11, 12};
+		s->launch_log_count = 0;
+		CHECK(hip->set_ple_tokens_slot(0u, tok8, 1u, 8u) == 0);
+		CHECK(hip->embed_tokens(tok8, 8u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 1u, 8u) == 0);
+		const auto launches_m8 = host_launches(s);
+		CHECK_EQ(count_kernel(launches_m8, "mhc_pre_mix_fused"), 2);
+		CHECK_EQ(count_kernel(launches_m8, "mhc_mix_gated"), 0);
+
+		/* Prefill M=20 (> 16): falls back cleanly to multi-launch WMMA path. */
+		std::vector<int32_t> tok20(20u, 5);
+		s->launch_log_count = 0;
+		CHECK(hip->set_ple_tokens_slot(0u, tok20.data(), 9u, 20u) == 0);
+		CHECK(hip->embed_tokens(tok20.data(), 20u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 9u, 20u) == 0);
+		const auto launches_m20 = host_launches(s);
+		CHECK_EQ(count_kernel(launches_m20, "mhc_pre_mix_fused"), 0);
+		CHECK_EQ(count_kernel(launches_m20, "mhc_mix_gated"), 2);
+	}
+
 	/* Verify zero VRAM and host leaks on teardown */
 	CHECK(get_state()->active_allocs == 0);
 	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);

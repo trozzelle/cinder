@@ -112,6 +112,7 @@ struct EngineOptions {
 	uint32_t    context_len   = 2048;
 	uint32_t    max_tokens    = 64;
 	uint32_t    prefill_chunk = 128;
+	bool        prefill_chunk_explicit = false;
 	float       temperature   = 0.0f; /* 0 = greedy */
 	float       top_p         = 0.95f;
 	uint32_t    top_k         = 40;
