@@ -58,6 +58,9 @@ void print_usage(const char *prog)
 		"                              (default: $CINDER_CORS_ORIGIN or loopback browser origins only)\n"
 		"  --api-key <secret>          Require API key via Authorization: Bearer or X-Api-Key\n"
 		"                              (prefer $CINDER_API_KEY env var so secrets stay out of ps)\n"
+		"  --idle-release <dur>        Release the model's memory after this much idle time: off | <seconds> | 90s | 10m | 1.5h\n"
+		"                              (default: off). The next request reloads it; POST /v1/memory/release releases on demand\n"
+		"  --port-file <path>          Write the bound listen port to this file once listening (removed on exit)\n"
 		"  --max-queue <N>             Max queued HTTP requests before 503 (default: 16)\n"
 		"  --max-batch-size <N>        Concurrent batch slots 1..16 (default: 4; 1 for prefill-decode)\n"
 		"  --reasoning-format <fmt>    auto | deepseek | none (default: auto)\n"
@@ -175,6 +178,23 @@ int main(int argc, char **argv)
 				std::fprintf(stderr, "Error: invalid --max-queue\n");
 				return 2;
 			}
+		} else if (a == "--idle-release") {
+			const char *v = req_arg(i, "--idle-release");
+			if (!v) return 2;
+			if (!parse_idle_release_duration(v, sopts.idle_release_sec)) {
+				std::fprintf(stderr,
+					     "Error: invalid --idle-release '%s' (expected off, seconds, or a number with an s, m or h suffix)\n",
+					     v);
+				return 2;
+			}
+		} else if (a == "--port-file") {
+			const char *v = req_arg(i, "--port-file");
+			if (!v) return 2;
+			if (v[0] == '\0') {
+				std::fprintf(stderr, "Error: --port-file must not be empty\n");
+				return 2;
+			}
+			sopts.port_file = v;
 		} else if (a == "--max-batch-size") {
 			const char *v = req_arg(i, "--max-batch-size");
 			if (!v || !cli::parse_u32(v, sopts.engine.max_batch_size) ||
@@ -355,10 +375,21 @@ int main(int argc, char **argv)
 	struct pollfd pfd{};
 	pfd.fd     = g_sig_pipe[0];
 	pfd.events = POLLIN;
+	int exit_code = 0;
 	for (;;) {
-		int prc = ::poll(&pfd, 1, -1);
+		int prc = ::poll(&pfd, 1, 1000);
 		if (prc < 0 && errno == EINTR)
 			continue;
+		if (prc == 0) {
+			/* Waking from an idle release can fail (the memory may have been taken meanwhile). A server stuck in
+			 * that state would refuse every request: exit non-zero so the supervisor restarts it. */
+			if (server.wait_ready(1u, &err) == -EIO) {
+				std::fprintf(stderr, "[cinder-serve] exiting: the model could not be reloaded\n");
+				exit_code = 1;
+				break;
+			}
+			continue;
+		}
 		break;
 	}
 
@@ -366,5 +397,5 @@ int main(int argc, char **argv)
 	server.stop();
 	::close(g_sig_pipe[0]);
 	::close(g_sig_pipe[1]);
-	return 0;
+	return exit_code;
 }

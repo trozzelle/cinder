@@ -30,6 +30,7 @@
 #include <poll.h>
 #include <sstream>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace cinder {
@@ -62,6 +63,60 @@ std::string trim_ws(std::string_view s)
 	while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n'))
 		b--;
 	return std::string(s.substr(a, b - a));
+}
+
+int64_t steady_now_ns()
+{
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(
+		       std::chrono::steady_clock::now().time_since_epoch())
+		.count();
+}
+
+/*
+ * Publishes `port` at `path` atomically (temp file, fsync, rename): a reader sees the previous file or the
+ * complete new one, never a partial write. On success the published file's identity lands in dev_out / ino_out, so
+ * stop() can tell its own file from one a successor swapped in. Returns 0, or a negative errno with the reason in err.
+ */
+int write_port_file_atomic(const std::string &path, uint16_t port, dev_t &dev_out, ino_t &ino_out, std::string *err)
+{
+	const std::string tmp  = path + ".tmp";
+	const std::string text = std::to_string(port) + "\n";
+	(void)::unlink(tmp.c_str()); /* a stale temp file would keep its old mode and owner */
+	const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+	if (fd < 0) {
+		const int e = errno;
+		set_err(err, "cannot create port file " + tmp + ": " + std::strerror(e));
+		return -e;
+	}
+	int    rc  = 0;
+	size_t off = 0u;
+	while (off < text.size()) {
+		const ssize_t n = ::write(fd, text.data() + off, text.size() - off);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			rc = -errno;
+			break;
+		}
+		off += static_cast<size_t>(n);
+	}
+	struct stat st{};
+	if (rc == 0 && ::fsync(fd) != 0)
+		rc = -errno;
+	if (rc == 0 && ::fstat(fd, &st) != 0)
+		rc = -errno;
+	if (::close(fd) != 0 && rc == 0)
+		rc = -errno;
+	if (rc == 0 && ::rename(tmp.c_str(), path.c_str()) != 0)
+		rc = -errno;
+	if (rc != 0) {
+		(void)::unlink(tmp.c_str());
+		set_err(err, "cannot write port file " + path + ": " + std::strerror(-rc));
+		return rc;
+	}
+	dev_out = st.st_dev;
+	ino_out = st.st_ino;
+	return rc;
 }
 
 bool send_all(int fd, const void *data, size_t len)
@@ -308,6 +363,7 @@ const char *http_status_text(int code)
 	case 403: return "Forbidden";
 	case 404: return "Not Found";
 	case 405: return "Method Not Allowed";
+	case 409: return "Conflict";
 	case 413: return "Payload Too Large";
 	case 500: return "Internal Server Error";
 	case 501: return "Not Implemented";
@@ -1442,6 +1498,37 @@ private:
 
 } /* namespace */
 
+bool parse_idle_release_duration(std::string_view text, uint32_t &seconds_out)
+{
+	std::string s = lower_ascii(trim_ws(text));
+	if (s == "off") {
+		seconds_out = 0u;
+		return true;
+	}
+	double unit = 1.0;
+	if (!s.empty() && (s.back() == 's' || s.back() == 'm' || s.back() == 'h')) {
+		unit = (s.back() == 'h') ? 3600.0 : (s.back() == 'm') ? 60.0 : 1.0;
+		s.pop_back();
+	}
+	/* Digits with at most one '.', and digits on both sides of it: no sign, exponent, hex, inf or nan. */
+	const size_t           dot   = s.find('.');
+	const std::string_view whole = std::string_view(s).substr(0u, dot);
+	const std::string_view frac  = (dot == std::string::npos) ? std::string_view() : std::string_view(s).substr(dot + 1u);
+	auto all_digits = [](std::string_view v) {
+		return !v.empty() && std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; });
+	};
+	if (!all_digits(whole) || (dot != std::string::npos && !all_digits(frac)))
+		return false;
+	const double secs = std::strtod(s.c_str(), nullptr) * unit;
+	if (!(secs < 4294967295.5))
+		return false;
+	const double rounded = std::floor(secs + 0.5);
+	if (secs > 0.0 && rounded < 1.0)
+		return false;
+	seconds_out = static_cast<uint32_t>(rounded);
+	return true;
+}
+
 CinderServer::CinderServer() : scope_server_(std::make_unique<scope::ScopeServer>()) {}
 
 CinderServer::~CinderServer()
@@ -1536,6 +1623,15 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 		else if (ss.ss_family == AF_INET6)
 			bound_port_ = ntohs(reinterpret_cast<struct sockaddr_in6 *>(&ss)->sin6_port);
 	}
+	/* Advertise the port before the model loads: a supervisor polls this file, then /health. */
+	if (!opts_.port_file.empty()) {
+		const int prc = write_port_file_atomic(opts_.port_file, bound_port_, port_file_dev_, port_file_ino_, err);
+		if (prc != 0) {
+			stop();
+			return prc;
+		}
+		port_file_written_ = true;
+	}
 	if (!bound_loopback_ && opts_.api_key.empty()) {
 		std::fprintf(stderr,
 			     "[cinder-serve] WARNING: listening on non-loopback address '%s' without "
@@ -1548,6 +1644,17 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 	resolved_mode_.store(opts_.engine.mode, std::memory_order_release);
 	resolved_fit_reason_.clear();
 	init_error_.clear();
+	reloading_.store(false, std::memory_order_release);
+	zero_copy_.store(false, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> lk(queue_mu_);
+		engine_leases_     = 0u;
+		wake_requested_    = false;
+		release_requested_ = false;
+		release_declined_  = 0u;
+		unloads_completed_ = 0u;
+	}
+	touch_activity();
 	scope_server_ = std::make_unique<scope::ScopeServer>();
 
 	worker_thread_ = std::thread(&CinderServer::worker_loop, this);
@@ -1571,7 +1678,7 @@ int CinderServer::wait_ready(uint32_t timeout_ms, std::string *err)
 		}
 	}
 	Phase p = phase_.load(std::memory_order_acquire);
-	if (p == Phase::Ready)
+	if (p == Phase::Ready || p == Phase::Dormant || p == Phase::Unloading)
 		return 0;
 	set_err(err, init_error_.empty() ? "server failed to initialize" : init_error_);
 	return -EIO;
@@ -1630,12 +1737,24 @@ void CinderServer::stop()
 {
 	bool was_ready = false;
 	{
-		std::lock_guard<std::mutex> lk(phase_mu_);
+		std::lock_guard<std::mutex> qlk(queue_mu_);
+		std::lock_guard<std::mutex> plk(phase_mu_);
 		was_ready = (phase_.load(std::memory_order_acquire) == Phase::Ready);
 		stop_requested_.store(true, std::memory_order_release);
 		phase_.store(Phase::Stopping, std::memory_order_release);
+		++phase_epoch_;
 	}
 	phase_cv_.notify_all();
+	life_cv_.notify_all();
+
+	/* Stop advertising the port before anything else goes away. Only the file this server published is removed: a
+	 * successor that was handed the same --port-file may have swapped in its own since. */
+	if (port_file_written_) {
+		struct stat st{};
+		if (::lstat(opts_.port_file.c_str(), &st) == 0 && st.st_dev == port_file_dev_ && st.st_ino == port_file_ino_)
+			(void)::unlink(opts_.port_file.c_str());
+		port_file_written_ = false;
+	}
 
 	/* Cancel active job(s) & fail queued jobs before shutting down ScopeServer jobs. */
 	if (was_ready)
@@ -1702,10 +1821,168 @@ void CinderServer::stop()
 	bound_port_ = 0u;
 }
 
-void CinderServer::worker_loop()
+/* queue_mu_ held. Publishes a phase change and wakes everything waiting on one; a requested stop always wins. */
+void CinderServer::set_phase_locked(Phase next)
 {
-	std::string err;
-	int rc = engine_.init(opts_.engine, &err);
+	{
+		std::lock_guard<std::mutex> lk(phase_mu_);
+		phase_.store(stop_requested_.load(std::memory_order_acquire) ? Phase::Stopping : next,
+			     std::memory_order_release);
+		++phase_epoch_;
+	}
+	phase_cv_.notify_all();
+	life_cv_.notify_all();
+}
+
+void CinderServer::touch_activity()
+{
+	last_activity_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+}
+
+/*
+ * Takes a lease on a resident engine: until it drops, the idle release leaves the engine loaded. With wake set (an
+ * inference request) an engine that is dormant, unloading or reloading is waited for, and a dormant one is woken, so
+ * the caller returns once the engine is Ready; the request also counts as activity for the idle clock. Without wake
+ * (a status poll) the lease fails unless the engine is resident, and does not count as activity. Fails as well when
+ * the engine will not become ready: the first load, a failed load, or a stopping server.
+ */
+bool CinderServer::acquire_engine_lease(EngineLease &lease, bool wake)
+{
+	std::unique_lock<std::mutex> lk(queue_mu_);
+	for (;;) {
+		if (stop_requested_.load(std::memory_order_acquire))
+			return false;
+		const Phase p = phase_.load(std::memory_order_acquire);
+		if (p == Phase::Ready) {
+			++engine_leases_;
+			lease.srv_        = this;
+			lease.is_request_ = wake;
+			if (wake)
+				touch_activity();
+			return true;
+		}
+		const bool coming_back = p == Phase::Dormant || p == Phase::Unloading ||
+					 (p == Phase::Loading && reloading_.load(std::memory_order_acquire));
+		if (!wake || !coming_back)
+			return false;
+		if (p == Phase::Dormant && !wake_requested_) {
+			wake_requested_ = true;
+			queue_cv_.notify_one();
+		}
+		const uint64_t seen = phase_epoch_;
+		life_cv_.wait(lk, [&]() { return phase_epoch_ != seen; });
+	}
+}
+
+void CinderServer::drop_engine_lease(bool is_request)
+{
+	if (is_request)
+		touch_activity();
+	std::lock_guard<std::mutex> lk(queue_mu_);
+	if (--engine_leases_ == 0u)
+		life_cv_.notify_all(); /* a pending release waits for the last lease to drop */
+}
+
+/*
+ * POST /v1/memory/release. Returns 0 once the engine is released (or already was), 409 while requests are active or
+ * the model is loading, and 503 when the server cannot release (failed or stopping), with the reason in msg.
+ */
+int CinderServer::request_memory_release(std::string &msg)
+{
+	constexpr auto kDrainGrace = std::chrono::seconds(2);
+	std::unique_lock<std::mutex> lk(queue_mu_);
+	const auto drain_deadline = std::chrono::steady_clock::now() + kDrainGrace;
+	for (;;) {
+		if (stop_requested_.load(std::memory_order_acquire)) {
+			msg = "server shutting down";
+			return 503;
+		}
+		const Phase p = phase_.load(std::memory_order_acquire);
+		if (p == Phase::Dormant)
+			return 0;
+		if (p == Phase::Failed) {
+			msg = "server not ready";
+			return 503;
+		}
+		if (p == Phase::Loading) {
+			msg = "cannot release memory while the model is loading";
+			return 409;
+		}
+		if (p == Phase::Unloading) { /* a release is already under way: wait for it to land */
+			const uint64_t seen = phase_epoch_;
+			life_cv_.wait(lk, [&]() { return phase_epoch_ != seen; });
+			continue;
+		}
+		/* Ready. A request that holds a lease but has queued nothing and generates nothing is finishing its
+		 * response (or was just admitted): it drops the lease in moments, so give it a grace period. A multi-step
+		 * Scope job holds no lease between its engine steps, yet releasing would cancel it: it counts as work. */
+		const bool working = !queue_.empty() || !embed_queue_.empty() || !exclusive_queue_.empty() ||
+				     exclusive_lease_task_ != nullptr || exclusive_lease_active_ ||
+				     (engine_leases_ > 0u && active_requests_.load(std::memory_order_relaxed) > 0u) ||
+				     (scope_server_ && scope_server_->has_active_job());
+		if (working) {
+			msg = "cannot release memory while requests are active";
+			return 409;
+		}
+		if (engine_leases_ == 0u)
+			break;
+		if (life_cv_.wait_until(lk, drain_deadline) == std::cv_status::timeout) {
+			msg = "cannot release memory while requests are active";
+			return 409;
+		}
+	}
+	const uint64_t declined = release_declined_;
+	const uint64_t unloads  = unloads_completed_;
+	release_requested_      = true;
+	queue_cv_.notify_one();
+	/* The worker unloads at once, or declines because work arrived in the meantime. */
+	life_cv_.wait(lk, [&]() {
+		return stop_requested_.load(std::memory_order_acquire) || unloads_completed_ != unloads ||
+		       release_declined_ != declined;
+	});
+	if (stop_requested_.load(std::memory_order_acquire)) {
+		msg = "server shutting down";
+		return 503;
+	}
+	if (unloads_completed_ != unloads)
+		return 0;
+	msg = "cannot release memory while requests are active";
+	return 409;
+}
+
+/*
+ * queue_mu_ held, worker thread. Decides whether to release the engine now: when POST /v1/memory/release asked, or
+ * once the engine has been idle for idle_release_sec. Only a quiet server qualifies: nothing in flight or queued, no
+ * exclusive scope lease, no running Scope job and no request thread holding an engine lease. On yes the phase is
+ * already Unloading, so no request can be admitted or enqueued from here on.
+ */
+bool CinderServer::begin_engine_release_locked(bool engine_idle)
+{
+	const bool quiet = engine_idle && queue_.empty() && embed_queue_.empty() && exclusive_queue_.empty() &&
+			   !exclusive_lease_task_ && !exclusive_lease_active_ && engine_leases_ == 0u &&
+			   !(scope_server_ && scope_server_->has_active_job());
+	bool release = false;
+	if (release_requested_) {
+		release_requested_ = false;
+		if (quiet) {
+			release = true;
+		} else {
+			++release_declined_;
+			life_cv_.notify_all();
+		}
+	} else if (quiet && opts_.idle_release_sec > 0u) {
+		const int64_t idle_ns = steady_now_ns() - last_activity_ns_.load(std::memory_order_relaxed);
+		release               = idle_ns >= static_cast<int64_t>(opts_.idle_release_sec) * 1000000000ll;
+	}
+	if (release)
+		set_phase_locked(Phase::Unloading);
+	return release;
+}
+
+/* Loads the engine and binds Cinder Scope to it. Worker thread only: the first load and every reload after a release. */
+int CinderServer::init_engine_and_scope(std::string *err)
+{
+	int rc = engine_.init(opts_.engine, err);
 	if (rc == 0 && !stop_requested_.load(std::memory_order_acquire) && scope_server_) {
 		std::string scope_err;
 		auto        runner = [this](std::function<int(DualGpuEngine &, std::string *)> fn,
@@ -1732,22 +2009,86 @@ void CinderServer::worker_loop()
 				     src, scope_err.c_str());
 		}
 	}
-	{
+	if (rc == 0) {
+		resolved_mode_.store(engine_.options().mode, std::memory_order_release);
 		std::lock_guard<std::mutex> lk(phase_mu_);
-		if (rc == 0 && !stop_requested_.load(std::memory_order_acquire)) {
-			resolved_mode_.store(engine_.options().mode, std::memory_order_release);
-			resolved_fit_reason_ = engine_.fit_reason();
-			phase_.store(Phase::Ready, std::memory_order_release);
-		} else {
-			init_error_ = err.empty() ? "engine init failed" : err;
-			phase_.store(stop_requested_.load(std::memory_order_acquire)
-					     ? Phase::Stopping
-					     : Phase::Failed,
-				     std::memory_order_release);
-		}
+		resolved_fit_reason_ = engine_.fit_reason();
 	}
-	phase_cv_.notify_all();
+	zero_copy_.store(rc == 0 && engine_.is_zero_copy(), std::memory_order_release);
+	return rc;
+}
 
+/* Publishes the outcome of a load: Ready, or Failed (Stopping when a stop was requested meanwhile). */
+void CinderServer::finish_engine_load(int rc, const std::string &err)
+{
+	std::lock_guard<std::mutex> lk(queue_mu_);
+	reloading_.store(false, std::memory_order_release);
+	if (rc == 0 && !stop_requested_.load(std::memory_order_acquire)) {
+		set_phase_locked(Phase::Ready);
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> plk(phase_mu_);
+		init_error_ = err.empty() ? "engine init failed" : err;
+	}
+	set_phase_locked(Phase::Failed);
+}
+
+/* Worker thread: Unloading -> Dormant. Frees every Metal / HIP / DART allocation the engine holds. */
+void CinderServer::unload_engine_to_dormant()
+{
+	if (scope_server_)
+		scope_server_->unbind_and_flush();
+	engine_.shutdown();
+	zero_copy_.store(false, std::memory_order_release);
+	{
+		/* The trie belongs to this model's tokenizer; the reload rebuilds it on first use. */
+		std::lock_guard<std::mutex> lk(trie_mu_);
+		token_trie_.reset();
+	}
+	{
+		std::lock_guard<std::mutex> lk(queue_mu_);
+		++unloads_completed_;
+		set_phase_locked(Phase::Dormant);
+	}
+	std::fprintf(stderr, "[cinder-serve] entered dormant state (memory released)\n");
+}
+
+/*
+ * Worker thread, Dormant: sleeps until a request asks for the engine, then reloads it. Returns true once the engine is
+ * Ready again, false when the server is stopping or the reload failed (the phase is then Failed).
+ */
+bool CinderServer::wake_engine()
+{
+	{
+		std::unique_lock<std::mutex> lk(queue_mu_);
+		queue_cv_.wait(lk, [&]() { return stop_requested_.load(std::memory_order_acquire) || wake_requested_; });
+		if (stop_requested_.load(std::memory_order_acquire))
+			return false;
+		wake_requested_ = false;
+		reloading_.store(true, std::memory_order_release);
+		set_phase_locked(Phase::Loading);
+	}
+	std::fprintf(stderr, "[cinder-serve] waking from dormant state (reloading model)\n");
+	std::string err;
+	const int   rc = init_engine_and_scope(&err);
+	if (rc == 0)
+		touch_activity(); /* the idle clock restarts once the model is back, not when the wake began */
+	finish_engine_load(rc, err);
+	if (rc != 0) {
+		std::fprintf(stderr, "[cinder-serve] model reload failed: %s\n", err.c_str());
+		return false;
+	}
+	return !stop_requested_.load(std::memory_order_acquire);
+}
+
+void CinderServer::worker_loop()
+{
+	std::string err;
+	const int   rc = init_engine_and_scope(&err);
+	if (rc == 0)
+		touch_activity(); /* the idle clock starts when the model is ready, not when it began loading */
+	finish_engine_load(rc, err);
 	if (rc != 0)
 		return;
 
@@ -1795,7 +2136,7 @@ void CinderServer::worker_loop()
 		};
 	};
 
-	const uint32_t max_slots = std::max<uint32_t>(1u, engine_.max_batch_slots());
+	uint32_t max_slots = std::max<uint32_t>(1u, engine_.max_batch_slots());
 	bool more_work = false;
 	bool generation_turn = false; /* an embedding just ran: admit waiting generation before the next one */
 	for (;;) {
@@ -1806,6 +2147,7 @@ void CinderServer::worker_loop()
 		std::deque<std::shared_ptr<ExclusiveTask>> cancelled_exclusive;
 		std::shared_ptr<ExclusiveTask>             exclusive_task;
 		bool has_external_waiters = false;
+		bool release_engine = false;
 		const BatchRuntimeStatus bstat = engine_.batch_status();
 		const uint32_t cur_active = bstat.active_slots;
 		const bool engine_idle = !more_work && cur_active == 0u && bstat.pending_slots == 0u;
@@ -1815,12 +2157,23 @@ void CinderServer::worker_loop()
 		{
 			std::unique_lock<std::mutex> lk(queue_mu_);
 			if (!more_work && queue_.empty() && embed_queue_.empty() && exclusive_queue_.empty() &&
-			    !exclusive_lease_task_ && !stop_requested_.load(std::memory_order_acquire)) {
-				queue_cv_.wait(lk, [&]() {
+			    !exclusive_lease_task_ && !release_requested_ && !stop_requested_.load(std::memory_order_acquire)) {
+				const auto woken = [&]() {
 					return stop_requested_.load(std::memory_order_acquire) ||
 					       !queue_.empty() || !embed_queue_.empty() ||
-					       !exclusive_queue_.empty() || exclusive_lease_task_ != nullptr;
-				});
+					       !exclusive_queue_.empty() || exclusive_lease_task_ != nullptr ||
+					       release_requested_;
+				};
+				if (opts_.idle_release_sec > 0u) {
+					/* Wake when the idle limit is reached, and at least every 500 ms; once it is overdue (a
+					 * request thread still holds the engine) check again every 100 ms. */
+					const int64_t limit_ns = static_cast<int64_t>(opts_.idle_release_sec) * 1000000000ll;
+					const int64_t due_ns   = last_activity_ns_.load(std::memory_order_relaxed) + limit_ns - steady_now_ns();
+					const int64_t nap_ns   = (due_ns > 0) ? std::min<int64_t>(due_ns, 500000000ll) : 100000000ll;
+					(void)queue_cv_.wait_for(lk, std::chrono::nanoseconds(nap_ns), woken);
+				} else {
+					queue_cv_.wait(lk, woken);
+				}
 			}
 			if (stop_requested_.load(std::memory_order_acquire)) {
 				engine_.cancel_all_batch_requests();
@@ -1895,6 +2248,8 @@ void CinderServer::worker_loop()
 					queue_.pop_front();
 				}
 				has_external_waiters = !queue_.empty();
+				release_engine = begin_engine_release_locked(
+					engine_idle && newly_queued.empty() && !embed_job && !exclusive_task);
 			}
 		}
 
@@ -1912,15 +2267,26 @@ void CinderServer::worker_loop()
 						     : "task cancelled while queued");
 		if (embed_job) {
 			run_embed_job(embed_job);
+			touch_activity();
 			generation_turn = true;
 			continue;
 		}
 		if (exclusive_task) {
 			execute_exclusive_task(exclusive_task);
+			touch_activity();
 			generation_turn = true;
 			continue;
 		}
 		generation_turn = false;
+
+		if (release_engine) {
+			/* Idle for long enough, or asked to: free the engine's memory and sleep until a request needs it. */
+			unload_engine_to_dormant();
+			if (!wake_engine())
+				break;
+			max_slots = std::max<uint32_t>(1u, engine_.max_batch_slots());
+			continue;
+		}
 
 		uint32_t submitted = 0u;
 		for (auto &job : newly_queued) {
@@ -1972,6 +2338,7 @@ void CinderServer::worker_loop()
 			more_work = engine_.step_batch(&berr, has_external_waiters);
 			active_requests_.store(engine_.batch_status().active_slots,
 					       std::memory_order_relaxed);
+			touch_activity();
 		} else if (stop_requested_.load(std::memory_order_acquire)) {
 			break;
 		}
@@ -2088,10 +2455,17 @@ std::string CinderServer::format_health_json(int &http_code) const
 	if (p == Phase::Ready) {
 		http_code         = 200;
 		root["status"]    = "ok";
-		root["zero_copy"] = engine_.is_zero_copy();
+		root["zero_copy"] = zero_copy_.load(std::memory_order_acquire);
+	} else if (p == Phase::Dormant) {
+		/* Memory released, but the next request reloads the model: the server is still serving. */
+		http_code      = 200;
+		root["status"] = "dormant";
 	} else if (p == Phase::Loading) {
 		http_code      = 503;
 		root["status"] = "loading";
+	} else if (p == Phase::Unloading) {
+		http_code      = 503;
+		root["status"] = "unloading";
 	} else if (p == Phase::Failed) {
 		http_code      = 500;
 		root["status"] = "error";
@@ -2104,12 +2478,20 @@ std::string CinderServer::format_health_json(int &http_code) const
 	return json_stringify(root);
 }
 
+/* True while a request for the model can be served: resident, or released and reloading on demand. */
+bool CinderServer::model_listed() const
+{
+	const Phase p = phase_.load(std::memory_order_acquire);
+	return p == Phase::Ready || p == Phase::Dormant || p == Phase::Unloading ||
+	       (p == Phase::Loading && reloading_.load(std::memory_order_acquire));
+}
+
 std::string CinderServer::format_models_json() const
 {
 	JsonValue root = JsonValue::make_object();
 	root["object"] = "list";
 	JsonValue data = JsonValue::make_array();
-	if (phase_.load(std::memory_order_acquire) == Phase::Ready) {
+	if (model_listed()) {
 		JsonValue m = JsonValue::make_object();
 		m["id"]       = model_alias_;
 		m["object"]   = "model";
@@ -2121,10 +2503,11 @@ std::string CinderServer::format_models_json() const
 	return json_stringify(root);
 }
 
-std::string CinderServer::format_status_json() const
+std::string CinderServer::format_status_json(bool engine_resident) const
 {
-	Phase p = phase_.load(std::memory_order_acquire);
-	const char *reg = (p == Phase::Ready) ? "ready" :
+	const Phase p = phase_.load(std::memory_order_acquire);
+	/* A dormant model stays registered: its next request reloads it. */
+	const char *reg = (p == Phase::Ready || p == Phase::Dormant || p == Phase::Unloading) ? "ready" :
 			  (p == Phase::Loading) ? "loading" :
 			  (p == Phase::Stopping) ? "stopping" : "failed";
 	uint64_t active = active_requests_.load(std::memory_order_relaxed);
@@ -2141,7 +2524,7 @@ std::string CinderServer::format_status_json() const
 	bs.max_slots = opts_.engine.max_batch_size;
 	kvs.pool.kv_type_k = opts_.engine.kv_type_k;
 	kvs.pool.kv_type_v = opts_.engine.kv_type_v;
-	if (p == Phase::Ready) {
+	if (engine_resident) {
 		pcs = engine_.prefix_cache_stats();
 		bs  = engine_.batch_status();
 		kvs = engine_.kv_pool_stats();
@@ -2156,6 +2539,8 @@ std::string CinderServer::format_status_json() const
 	const char *ph = (p == Phase::Failed) ? "failed" :
 			 (p == Phase::Loading) ? "loading" :
 			 (p == Phase::Stopping) ? "stopping" :
+			 (p == Phase::Dormant) ? "dormant" :
+			 (p == Phase::Unloading) ? "unloading" :
 			 (active > 0u || bs.pending_slots > 0u) ? "active" : "idle";
 
 	JsonValue st = JsonValue::make_object();
@@ -2197,7 +2582,7 @@ std::string CinderServer::format_status_json() const
 		if (!resolved_fit_reason_.empty())
 			cobj["fit_reason"] = resolved_fit_reason_;
 	}
-	cobj["zero_copy"]    = (p == Phase::Ready) ? engine_.is_zero_copy() : false;
+	cobj["zero_copy"]    = engine_resident && zero_copy_.load(std::memory_order_acquire);
 	cobj["status"]       = std::move(st);
 	cobj["prefix_cache"] = std::move(pc);
 	cobj["batch"]        = std::move(bo);
@@ -2216,7 +2601,7 @@ std::string CinderServer::format_status_json() const
 	return json_stringify(root);
 }
 
-std::string CinderServer::format_metrics() const
+std::string CinderServer::format_metrics(bool engine_resident) const
 {
 	uint64_t active = active_requests_.load(std::memory_order_relaxed);
 	size_t queued = 0u;
@@ -2229,7 +2614,7 @@ std::string CinderServer::format_metrics() const
 	BatchRuntimeStatus bs{};
 	KvPoolRuntimeStats kvs{};
 	bs.max_slots = opts_.engine.max_batch_size;
-	if (phase_.load(std::memory_order_acquire) == Phase::Ready) {
+	if (engine_resident) {
 		pcs = engine_.prefix_cache_stats();
 		bs  = engine_.batch_status();
 		kvs = engine_.kv_pool_stats();
@@ -2316,12 +2701,17 @@ void CinderServer::handle_connection(int fd)
 	/* Scope routes enforce their own strict loopback peer + Host + Origin + Sec-Fetch-Site gate
 	 * (including OPTIONS preflight) and never inherit --cors-origin. */
 	if (req.path.rfind("/scope/", 0u) == 0u) {
-		const Phase p = phase_.load(std::memory_order_acquire);
+		/* Scope routes read the engine, so a resident one is pinned for the request. The live stream never touches
+		 * the engine and stays open indefinitely: it must not keep an idle engine from being released, and it stays
+		 * available while the model is listed (dormant or reloading) so a subscriber sees the requests that wake it. */
+		EngineLease lease;
+		const bool  is_live = req.path == "/scope/api/live";
+		const bool  pinned  = !is_live && acquire_engine_lease(lease, /*wake=*/false);
 		scope::ScopeStatusSnapshot snap;
-		snap.ready           = (p == Phase::Ready);
+		snap.ready           = pinned || (is_live && model_listed());
 		snap.model_name      = model_alias_;
 		snap.active_requests = active_requests_.load(std::memory_order_relaxed);
-		if (snap.ready) {
+		if (pinned) {
 			snap.reasoning = reasoning_enabled_for_model();
 			if (snap.reasoning)
 				snap.thinking_format = (opts_.reasoning_format == ReasoningFormat::DeepSeek) ? "deepseek" : "qwen";
@@ -2406,13 +2796,37 @@ void CinderServer::handle_connection(int fd)
 	if (req.path == "/v1/status") {
 		if (!require_method("GET"))
 			return;
-		send_http_response(fd, 200, "application/json", format_status_json());
+		std::string json;
+		{
+			EngineLease lease;
+			json = format_status_json(acquire_engine_lease(lease, /*wake=*/false));
+		}
+		send_http_response(fd, 200, "application/json", json);
 		return;
 	}
 	if (req.path == "/metrics") {
 		if (!require_method("GET"))
 			return;
-		send_http_response(fd, 200, "text/plain; version=0.0.4; charset=utf-8", format_metrics());
+		std::string text;
+		{
+			EngineLease lease;
+			text = format_metrics(acquire_engine_lease(lease, /*wake=*/false));
+		}
+		send_http_response(fd, 200, "text/plain; version=0.0.4; charset=utf-8", text);
+		return;
+	}
+	if (req.path == "/v1/memory/release") {
+		if (!require_method("POST"))
+			return;
+		std::string msg;
+		const int   code = request_memory_release(msg);
+		if (code == 0) {
+			JsonValue root = JsonValue::make_object();
+			root["status"] = "released";
+			send_http_response(fd, 200, "application/json", json_stringify(root));
+		} else {
+			send_json_error(fd, code, msg, code == 409 ? "conflict" : "service_unavailable");
+		}
 		return;
 	}
 	if (req.path == "/v1/chat/completions") {
@@ -2451,7 +2865,8 @@ void CinderServer::handle_connection(int fd)
 	send_json_error(fd, 404, "unknown endpoint: " + req.path);
 }
 
-bool CinderServer::parse_ready_json_request(int fd, const std::string &body, JsonValue &out, ApiErrorStyle style)
+bool CinderServer::parse_ready_json_request(int fd, const std::string &body, JsonValue &out, EngineLease &lease,
+					    ApiErrorStyle style)
 {
 	auto reject = [&](int code, const std::string &msg, const char *openai_type) {
 		if (style == ApiErrorStyle::Anthropic)
@@ -2459,8 +2874,17 @@ bool CinderServer::parse_ready_json_request(int fd, const std::string &body, Jso
 		else
 			send_json_error(fd, code, msg, openai_type);
 	};
-	if (phase_.load(std::memory_order_acquire) != Phase::Ready) {
-		reject(503, "server not ready", "service_unavailable");
+	/* The lease keeps the engine resident until the caller's handler returns: handlers read its tokenizer and
+	 * config throughout, and the idle release never unloads an engine that is leased. A dormant engine is woken
+	 * first and the request waits for the reload. */
+	if (!acquire_engine_lease(lease, /*wake=*/true)) {
+		std::string why = "server not ready";
+		if (phase_.load(std::memory_order_acquire) == Phase::Failed) {
+			std::lock_guard<std::mutex> lk(phase_mu_);
+			if (!init_error_.empty())
+				why += ": " + init_error_;
+		}
+		reject(503, why, "service_unavailable");
 		return false;
 	}
 	{
@@ -2756,6 +3180,11 @@ int CinderServer::run_exclusive_engine_task(std::function<int(DualGpuEngine &, s
 				*err = "server shutting down";
 			return -ECANCELED;
 		}
+		if (phase_.load(std::memory_order_acquire) != Phase::Ready) {
+			if (err)
+				*err = "server not ready";
+			return -ECANCELED;
+		}
 		if (exclusive_lease_active_) {
 			if (err) {
 				*err = !exclusive_pause_reason_.empty()
@@ -2989,7 +3418,8 @@ void CinderServer::execute_exclusive_task(const std::shared_ptr<ExclusiveTask> &
 void CinderServer::handle_embeddings(int fd, const std::string &body)
 {
 	JsonValue j;
-	if (!parse_ready_json_request(fd, body, j))
+	EngineLease lease;
+	if (!parse_ready_json_request(fd, body, j, lease))
 		return;
 
 	const uint32_t d_model = engine_.config().d_model;
@@ -3131,7 +3561,8 @@ void CinderServer::handle_chat_completions(int fd,
 					   const std::unordered_map<std::string, std::string> &headers)
 {
 	JsonValue j;
-	if (!parse_ready_json_request(fd, body, j))
+	EngineLease lease;
+	if (!parse_ready_json_request(fd, body, j, lease))
 		return;
 
 	const JsonValue *msgs_v = j.find("messages");
@@ -3502,7 +3933,8 @@ void CinderServer::handle_completions(int fd,
 				      const std::unordered_map<std::string, std::string> &headers)
 {
 	JsonValue j;
-	if (!parse_ready_json_request(fd, body, j))
+	EngineLease lease;
+	if (!parse_ready_json_request(fd, body, j, lease))
 		return;
 
 	const JsonValue *pv = j.find("prompt");
@@ -3701,7 +4133,8 @@ void CinderServer::handle_anthropic_messages(int fd,
 					     const std::unordered_map<std::string, std::string> &headers)
 {
 	JsonValue j;
-	if (!parse_ready_json_request(fd, body, j, ApiErrorStyle::Anthropic))
+	EngineLease lease;
+	if (!parse_ready_json_request(fd, body, j, lease, ApiErrorStyle::Anthropic))
 		return;
 	AnthropicParseResult p;
 	std::string perr;
@@ -3828,7 +4261,8 @@ void CinderServer::handle_responses(int fd,
 				    const std::unordered_map<std::string, std::string> &headers)
 {
 	JsonValue j;
-	if (!parse_ready_json_request(fd, body, j))
+	EngineLease lease;
+	if (!parse_ready_json_request(fd, body, j, lease))
 		return;
 	ResponsesParseResult p;
 	std::string perr;

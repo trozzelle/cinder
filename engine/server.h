@@ -11,6 +11,9 @@
  * Chat and text completions honour frequency/presence penalties, logit_bias and
  * logprobs; /v1/embeddings pools the model's final hidden states (mean or last
  * token) and runs between generation rounds on the same engine.
+ * The engine is released (Phase::Dormant) after ServerOptions::idle_release_sec of inactivity,
+ * or on POST /v1/memory/release, and the next inference request reloads it. With
+ * ServerOptions::port_file the bound port is published for a supervisor to discover.
  */
 #ifndef CINDER_ENGINE_SERVER_H
 #define CINDER_ENGINE_SERVER_H
@@ -25,10 +28,12 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <unordered_map>
 #include <utility>
+#include <sys/types.h>
 
 namespace cinder {
 
@@ -55,7 +60,16 @@ struct ServerOptions {
 	std::string     scope_dir;
 	std::string     cors_origin; /* empty = loopback browser origins only; "*" or comma-separated http(s) origins */
 	std::string     api_key;     /* optional shared secret for Authorization: Bearer / X-Api-Key */
+	uint32_t        idle_release_sec        = 0u; /* release the engine after this many idle seconds; the next request reloads it; 0 = never (--idle-release) */
+	std::string     port_file;   /* write the bound port here once the socket listens, remove it on stop() (--port-file) */
 };
+
+/*
+ * Parses an --idle-release value: "off" or "0" (disabled), plain seconds ("600"), or a number with an s / m / h
+ * suffix ("90s", "10m", "1.5h"). The result is whole seconds, rounded to the nearest; a positive value that rounds
+ * to 0 s is rejected rather than silently disabling the release. seconds_out is untouched on failure.
+ */
+bool parse_idle_release_duration(std::string_view text, uint32_t &seconds_out);
 
 class CinderServer {
 public:
@@ -72,23 +86,28 @@ public:
 	 */
 	int  start(const ServerOptions &opts, std::string *err = nullptr);
 
-	/* Block until engine finishes loading (returns 0 on ready, negative errno on load failure). */
+	/*
+	 * Block until engine finishes loading (returns 0 on ready, negative errno on load failure). A server that has
+	 * loaded and is dormant (idle release) counts as ready: it reloads on the next request.
+	 */
 	int  wait_ready(uint32_t timeout_ms = 0u, std::string *err = nullptr);
 
 	/* Signal graceful shutdown, cancel active generation, drain worker, close sockets. */
 	void stop();
 
 	uint16_t    bound_port() const { return bound_port_; }
-	bool        is_ready() const { return phase_.load(std::memory_order_acquire) == Phase::Ready; }
+	bool        is_ready() const { return phase_.load(std::memory_order_acquire) == Phase::Ready; } /* false while dormant */
 	std::string model_alias() const { return model_alias_; }
 	scope::ScopeServer *scope_server() const { return scope_server_.get(); }
 
 private:
 	enum class Phase : uint8_t {
-		Loading  = 0,
-		Ready    = 1,
-		Failed   = 2,
-		Stopping = 3,
+		Loading   = 0, /* first load, or the reload after Dormant (reloading_) */
+		Ready     = 1,
+		Failed    = 2,
+		Stopping  = 3,
+		Dormant   = 4, /* engine released (--idle-release, POST /v1/memory/release); the next inference request reloads it */
+		Unloading = 5, /* transient: the worker is releasing the engine on its way to Dormant */
 	};
 
 	/*
@@ -157,6 +176,9 @@ private:
 	int                      listen_fd_   = -1;
 	int                      wake_pipe_[2] = {-1, -1};
 	uint16_t                 bound_port_  = 0u;
+	bool                     port_file_written_ = false;
+	dev_t                    port_file_dev_     = 0;  /* identity of the published --port-file, so stop() */
+	ino_t                    port_file_ino_     = 0u; /* removes only its own file */
 
 	std::atomic<Phase>       phase_{Phase::Loading};
 	std::atomic<ExecMode>    resolved_mode_{ExecMode::SingleMetal};
@@ -179,6 +201,47 @@ private:
 	bool        exclusive_lease_active_ = false;           /* guarded by queue_mu_ */
 	std::string exclusive_pause_reason_;                   /* guarded by queue_mu_ */
 	std::atomic<bool>        stop_requested_{false};
+
+	/*
+	 * Idle release. The worker thread releases the engine (Ready -> Unloading -> Dormant) once it has been idle for
+	 * ServerOptions::idle_release_sec, or when POST /v1/memory/release asks, and reloads it (Dormant -> Loading ->
+	 * Ready) when an inference request arrives. A request thread touches engine_ (tokenizer, config, stats) only
+	 * under an EngineLease, and a release waits for every lease to drop. A running Scope job holds no lease between
+	 * its engine steps, so it blocks a release explicitly (ScopeServer::has_active_job()).
+	 *
+	 * Unless atomic, the state below is guarded by queue_mu_, which also serializes every phase change that leases
+	 * and enqueueing depend on (lock order: queue_mu_, then phase_mu_; queue_mu_, then the Scope job manager's lock).
+	 */
+	class EngineLease {
+	public:
+		EngineLease() = default;
+		~EngineLease() { release(); }
+		EngineLease(const EngineLease &)            = delete;
+		EngineLease &operator=(const EngineLease &) = delete;
+
+	private:
+		friend class CinderServer;
+		void release()
+		{
+			if (srv_) {
+				srv_->drop_engine_lease(is_request_);
+				srv_ = nullptr;
+			}
+		}
+		CinderServer *srv_        = nullptr;
+		bool          is_request_ = false; /* an inference request counts as activity for the idle clock; a status poll does not */
+	};
+
+	std::condition_variable life_cv_;            /* paired with queue_mu_: request threads waiting for a phase change or a lease drain */
+	uint32_t                engine_leases_     = 0u;
+	bool                    wake_requested_    = false; /* a request is waiting for the dormant engine to reload */
+	bool                    release_requested_ = false; /* POST /v1/memory/release asked the worker to unload */
+	uint64_t                release_declined_  = 0u;    /* release requests the worker refused because work arrived meanwhile */
+	uint64_t                unloads_completed_ = 0u;
+	uint64_t                phase_epoch_       = 0u;    /* bumped on every phase change, so a waiter never misses an A-B-A change */
+	std::atomic<bool>       reloading_{false};          /* Loading is the reload after Dormant (requests wait for it), not the first load */
+	std::atomic<bool>       zero_copy_{false};          /* engine_.is_zero_copy() of the resident engine, readable without a lease */
+	std::atomic<int64_t>    last_activity_ns_{0};       /* steady clock: the last request, job or lease start or finish */
 
 	/* Active HTTP client handler threads & sockets */
 	std::mutex               conn_mu_;
@@ -209,9 +272,22 @@ private:
 	void accept_loop();
 	void handle_connection(int client_fd);
 
+	/* Engine lifecycle (see the idle release notes above). */
+	int  init_engine_and_scope(std::string *err);
+	void finish_engine_load(int rc, const std::string &err);
+	void unload_engine_to_dormant();
+	bool wake_engine();
+	bool begin_engine_release_locked(bool engine_idle);
+	void set_phase_locked(Phase next);
+	void touch_activity();
+	bool acquire_engine_lease(EngineLease &lease, bool wake);
+	void drop_engine_lease(bool is_request);
+	int  request_memory_release(std::string &msg);
+	bool model_listed() const;
+
 	bool reasoning_enabled_for_model() const;
-	std::string format_metrics() const;
-	std::string format_status_json() const;
+	std::string format_metrics(bool engine_resident) const;
+	std::string format_status_json(bool engine_resident) const;
 	std::string format_models_json() const;
 	std::string format_health_json(int &http_code) const;
 
@@ -255,7 +331,7 @@ private:
 		Anthropic = 1,
 	};
 
-	bool parse_ready_json_request(int fd, const std::string &body, JsonValue &out,
+	bool parse_ready_json_request(int fd, const std::string &body, JsonValue &out, EngineLease &lease,
 				      ApiErrorStyle style = ApiErrorStyle::OpenAi);
 	/* Returns 0, or the HTTP status of a rejected request with the reason in err. */
 	int  prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapterJob &out, std::string &err);
