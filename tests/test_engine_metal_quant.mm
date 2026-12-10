@@ -1405,8 +1405,8 @@ int main()
 			mw.plane_layouts[2] = PlaneLayout::OutputVec;
 			CHECK(reg2.supports_weight(mw), "custom supports_weight passes");
 
-			/* Verify -ENOSPC when filling remaining slots (built-ins use 6 of 8) */
-			for (uint32_t slot = 0u; slot < 1u; slot++) {
+			/* Verify -ENOSPC when filling remaining slots (built-ins use 6 of 16, plus 1 custom above) */
+			for (uint32_t slot = 0u; slot < 9u; slot++) {
 				MetalQuantOps extra = ops;
 				extra.format = static_cast<WeightFormat>(100u + slot);
 				CHECK(reg2.register_ops(extra, &cst) == 0, "register up to kMaxEntries");
@@ -1415,8 +1415,8 @@ int main()
 			overflow_ops.format = static_cast<WeightFormat>(200u);
 			CHECK(reg2.register_ops(overflow_ops, &cst) == -ENOSPC, "overflow returns -ENOSPC");
 		}
-		/* Destructor invokes release_pipelines() for all 2 custom entries registered in reg2 */
-		CHECK(cst.release_calls == 2, "destructor calls release_pipelines on registered ops");
+		/* Destructor invokes release_pipelines() for all 10 custom entries registered in reg2 */
+		CHECK(cst.release_calls == 10, "destructor calls release_pipelines on registered ops");
 
 		/* 3. Balanced retain/release on MetalWeight shared InputVec buffer (when Metal device exists) */
 		id<MTLDevice> dev = MTLCreateSystemDefaultDevice();

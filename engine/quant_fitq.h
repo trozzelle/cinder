@@ -196,6 +196,49 @@ void fitq_apply_signs_f64(double *v, const uint32_t *sign_bits, uint64_t n);
 
 int fitq_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert);
 
+/*
+ * Shared host-side FITQ weight geometry and launch-planning primitives consumed
+ * identically by Metal (engine/metal_quant_fitq.mm) and HIP (engine/hip_quant_fitq.cpp)
+ * so validation, rotation sizing, chunking, and MoE fusion policies stay in lockstep.
+ */
+struct FitqGeom {
+	uint32_t K         = 0u;
+	uint32_t R         = 0u;
+	FitqKind kind      = FitqKind::Packed;
+	FitqCode code      = FitqCode::None;
+	uint32_t rot_in    = 1u;
+	uint32_t rot_out   = 1u;
+	uint32_t w_words   = 0u; /* W (u32 words per 256-val tile/piece) for Packed & PackedRow */
+	uint32_t row_words = 0u; /* S (u32 words per row) for PackedRow */
+	float    unit_f32  = 1.0f;
+	bool     is_mixed  = false;
+	uint32_t si_plane  = kMaxWeightPlanes;
+	uint32_t so_plane  = kMaxWeightPlanes;
+	uint32_t so_phase  = 0u;
+};
+
+struct FitqMoeGateUpPlan {
+	bool need_rot_in = false;
+	bool share_rot   = false;
+	bool fuse_swiglu = false;
+};
+
+void              fitq_fill_geom(const WeightBundle &wb, uint32_t K, uint32_t R, FitqGeom &g);
+uint32_t          fitq_max_mixed_rot_in(uint32_t K);
+void              fitq_rotate_in_launch_cfg(bool is_mixed,
+					    uint32_t rot_in,
+					    uint32_t K,
+					    uint32_t &out_threads,
+					    uint32_t &out_sh_bytes,
+					    uint32_t min_sh_bytes = 0u);
+uint32_t          fitq_moe_rotate_grid_x(const FitqGeom &g, uint32_t K);
+uint32_t          fitq_gemv_16row_threads(uint32_t K, uint32_t tgs_x, uint32_t tgs_y);
+uint32_t          fitq_prefill_chunk_cap(uint32_t n_tokens, uint64_t max_toks, uint32_t align_tile);
+FitqMoeGateUpPlan fitq_moe_gate_up_plan(const FitqGeom &gg,
+					const FitqGeom &ug,
+					bool fused_gate_up,
+					bool same_si_buf);
+
 const QuantCpuOps &fitq_cpu_ops();
 
 } /* namespace cinder */

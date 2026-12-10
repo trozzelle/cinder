@@ -774,10 +774,12 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         if src:
             errors.extend(check_scheduler_total_nbytes(rel, src))
 
-    # 4. Format loader header isolation (covers gguf, fitq_store, safetensors_hf, and all *_safetensors.{h,cpp}).
+    # 4. Format loader header isolation (covers gguf, hf_config, fitq_store, safetensors_hf, and all *_safetensors.{h,cpp}).
     fixed_include_rules = {
         "engine/gguf.h": (["safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
         "engine/gguf.cpp": (["safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
+        "engine/hf_config.h": (["gguf.h", "safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
+        "engine/hf_config.cpp": (["gguf.h", "safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
         "engine/safetensors_hf.h": (["gguf.h", "*_safetensors.h", "fitq_store.h"], set()),
         "engine/safetensors_hf.cpp": (["gguf.h", "*_safetensors.h", "fitq_store.h"], set()),
     }
@@ -850,6 +852,11 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         if makefile_src
         else set()
     )
+    makefile_hip_srcs = (
+        extract_makefile_var_items(makefile_src, "ENGINE_HIP_KERNEL_SRCS")
+        if makefile_src
+        else set()
+    )
 
     kernels_dir = root / "engine/kernels"
     for path in sorted(kernels_dir.glob("quant_*.metal")):
@@ -867,6 +874,8 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         errors.extend(check_forbidden_includes(rel, src, ["quant_*.hip"]))
         if path.name not in hip_ops_includes:
             errors.append(f"{rel}: not #included by engine/kernels/r9700_ops.hip")
+        if makefile_src and rel not in makefile_hip_srcs:
+            errors.append(f"{rel}: missing from ENGINE_HIP_KERNEL_SRCS in Makefile")
 
     # 6. Companion Metal 4 kernel seam (vacuous until metal4_ops.metal / metal4_quant_*.metal exist).
     errors.extend(check_metal4_kernel_seams(root, makefile_src))
@@ -988,6 +997,12 @@ def run_self_tests() -> None:
     assert len(check_no_raw_hip_shuffles("quant_exl3.hip", "v += __shfl_down(v, 16, 32);\nv += __shfl_xor_sync(0xffffffffu, v, 8, 32);\n")) == 2
 
     # 6. Metal 4 companion seam + shared matrix-core primitive owners (temp-tree fixtures).
+    assert check_forbidden_includes(
+        "engine/hf_config.cpp",
+        '#include "fitq_store.h"\n#include "safetensors_hf.h"\n',
+        ["gguf.h", "safetensors_hf.h", "*_safetensors.h", "fitq_store.h"],
+        set(),
+    )
     run_metal4_self_tests()
 
 

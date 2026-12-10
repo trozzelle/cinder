@@ -93,7 +93,7 @@ int g_failures = 0;
 /*
  * Symbol-table layout of HipQuantRegistry::load_functions: every handler requests its names in
  * order, scalar kernels first, then the matrix-core (WMMA / grouped) ones.
- *   GGML 53 scalar + 51 WMMA + 17 SiTU + 17 grouped SiTU, MLX 20 + 18, FP8 5 + 6, EXL3 30, FP4 6, FITQ 9 = 232 symbols.
+ *   GGML 53 scalar + 51 WMMA + 17 SiTU + 17 grouped SiTU, MLX 20 + 18, FP8 5 + 6, EXL3 30, FP4 6, FITQ 16 = 239 symbols.
  */
 constexpr size_t kSymGgmlWmma     = 53u;
 constexpr size_t kSymGgmlSitu     = 104u;
@@ -1109,7 +1109,7 @@ void test_hip_quant_registry()
 		CHECK(reg.launch_matmul(lc, fake_ptr(0x200u), 1u, gg_w, nullptr, fake_ptr(0x300u)) == -EINVAL);
 	}
 
-	/* Full load resolves 53 + 51 + 17 + 17 GGML, 20 + 18 MLX, 5 + 6 FP8, 30 EXL3, 6 FP4 and 9 FITQ = 232 quant symbols */
+	/* Full load resolves 53 + 51 + 17 + 17 GGML, 20 + 18 MLX, 5 + 6 FP8, 30 EXL3, 6 FP4 and 16 FITQ = 239 quant symbols */
 	MockLoader loader;
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
 	CHECK(loader.names.size() == kSymTotal);
@@ -1734,10 +1734,10 @@ void test_hip_quant_registry()
 			CHECK(reg2.load_functions(&loader2, +mock_get_fn, &asym_a) == -EINVAL);
 			CHECK(reg2.load_functions(&loader2, +mock_get_fn, &asym_b) == -EINVAL);
 
-			/* Built-in EXL3 + FITQ pre-allocate 2 bounded scratch buffers + custom_ops allocates 1 LUT */
+			/* Built-in EXL3 pre-allocates 1 bounded scratch buffer + custom_ops allocates 1 LUT (FITQ allocates lazily via prepare_format) */
 			CHECK(reg2.load_functions(&loader2, +mock_get_fn, &dev_ops) == 0);
 			CHECK(custom_st.loaded == 1 && custom_st.lut_dev != nullptr &&
-			      dev_ctx.allocs == 3 && dev_ctx.frees == 0);
+			      dev_ctx.allocs == 2 && dev_ctx.frees == 0);
 			WeightBundle wb_exl{};
 			wb_exl.format              = kCustomFmt;
 			wb_exl.n_planes            = 3u;
@@ -1770,19 +1770,19 @@ void test_hip_quant_registry()
 			dev_ctx.fail_alloc = true;
 			CHECK(reg2.load_functions(&loader2, +mock_get_fn, &dev_ops) == -ENOMEM);
 			CHECK(custom_st.loaded == 0 && custom_st.lut_dev == nullptr &&
-			      dev_ctx.allocs == 3 && dev_ctx.frees == 3);
+			      dev_ctx.allocs == 2 && dev_ctx.frees == 2);
 
 			/* Double reset() is idempotent */
 			reg2.reset();
 			reg2.reset();
-			CHECK(dev_ctx.allocs == 3 && dev_ctx.frees == 3);
+			CHECK(dev_ctx.allocs == 2 && dev_ctx.frees == 2);
 
 			/* Re-load succeeds; exiting scope exercises ~HipQuantRegistry() cleanup */
 			dev_ctx.fail_alloc = false;
 			CHECK(reg2.load_functions(&loader2, +mock_get_fn, &dev_ops) == 0);
-			CHECK(dev_ctx.allocs == 6 && dev_ctx.frees == 3 && custom_st.lut_dev != nullptr);
+			CHECK(dev_ctx.allocs == 4 && dev_ctx.frees == 2 && custom_st.lut_dev != nullptr);
 		}
-		CHECK(dev_ctx.allocs == 6 && dev_ctx.frees == 6 &&
+		CHECK(dev_ctx.allocs == 4 && dev_ctx.frees == 4 &&
 		      custom_st.lut_dev == nullptr && custom_st.loaded == 0);
 	}
 }
@@ -5238,8 +5238,8 @@ void test_hip_exl3_registry()
 		HipQuantRegistry reg_sk;
 		MockLoader       lsk;
 		CHECK(reg_sk.load_functions(&lsk, mock_get_fn, &dops) == 0);
-		CHECK(fctx.allocs == 2 && fctx.frees == 0 && fctx.first_bytes == 4u * 1024u * 1024u &&
-		      fctx.last_bytes == 16u * 1024u * 1024u);
+		CHECK(fctx.allocs == 1 && fctx.frees == 0 && fctx.first_bytes == 4u * 1024u * 1024u &&
+		      fctx.last_bytes == 4u * 1024u * 1024u);
 		cap.names = &lsk.names;
 		const uint64_t scratch_p = 0x70000u;
 
@@ -5374,7 +5374,7 @@ void test_hip_exl3_registry()
 
 		/* reset() frees the pre-allocated scratch (zero leaks) */
 		reg_sk.reset();
-		CHECK(fctx.allocs == 2 && fctx.frees == 2);
+		CHECK(fctx.allocs == 1 && fctx.frees == 1);
 
 		/* Symbol-load failure sweep with dev_ops allocates nothing when any EXL3 symbol fails */
 		for (int slot = 0; slot < 30; slot++) {
@@ -5382,7 +5382,7 @@ void test_hip_exl3_registry()
 			MockLoader   fl;
 			fl.fail_at = slot;
 			CHECK(exl3_hip_ops().load_functions(&bad_st, &fl, mock_get_fn, &dops) == -ENOENT);
-			CHECK(fctx.allocs == 2 && fctx.frees == 2 && bad_st.scratch_dev == nullptr);
+			CHECK(fctx.allocs == 1 && fctx.frees == 1 && bad_st.scratch_dev == nullptr);
 		}
 
 		/* OOM during optional scratch pre-alloc degrades gracefully to single-pass dense & MoE with zero leaks */
@@ -5400,7 +5400,7 @@ void test_hip_exl3_registry()
 		CHECK(reg_sk.launch_moe_down(lc, act, d_moe, ids, wts, out, 1u, 2048u, 1024u, 8u, 0u, 4u) == 0);
 		CHECK(cap.launches.size() == 1u && cap.launches[0].name == "moe_down_weighted_reduce_exl3");
 		reg_sk.reset();
-		CHECK(fctx.allocs == 2 && fctx.frees == 2);
+		CHECK(fctx.allocs == 1 && fctx.frees == 1);
 	}
 }
 
@@ -5927,6 +5927,7 @@ void test_hip_fitq_registry()
 
 	struct FakeDevCtx {
 		int  allocs     = 0;
+		int  dev_allocs = 0;
 		int  frees      = 0;
 		bool fail_alloc = false;
 	};
@@ -5937,6 +5938,16 @@ void test_hip_fitq_registry()
 		c->allocs++;
 		out_dev = reinterpret_cast<void *>(
 			static_cast<uintptr_t>(0xD00000u + static_cast<uintptr_t>(c->allocs) * 0x1000u));
+		return 0;
+	};
+	auto fake_alloc_dev = [](void *raw, size_t nbytes, void *&out_dev) -> int {
+		auto *c = static_cast<FakeDevCtx *>(raw);
+		if (c->fail_alloc || nbytes == 0u)
+			return -ENOMEM;
+		c->allocs++;
+		c->dev_allocs++;
+		out_dev = reinterpret_cast<void *>(
+			static_cast<uintptr_t>(0xE00000u + static_cast<uintptr_t>(c->allocs) * 0x1000u));
 		return 0;
 	};
 	auto fake_free_dev = [](void *raw, void *ptr) {
@@ -5978,7 +5989,7 @@ void test_hip_fitq_registry()
 		else if (name == "embed_lookup_fitq_packedrow")
 			sig = "ppppuuuuuuu";
 		else if (name == "matmul_fitq_gemv")
-			sig = "ppppppuuuuuuuuuuu";
+			sig = "pppppuuuuuuuuuu";
 		else if (name == "matmul_fitq_wmma")
 			sig = "pppppuuuuuuuuuu";
 		else if (name == "fitq_rotate_in_moe")
@@ -5986,21 +5997,21 @@ void test_hip_fitq_registry()
 		else if (name == "moe_gate_up_gemv_fitq")
 			sig = "pppppppqqqq" "uuuuuuuuuuuuuuuuuu";
 		else if (name == "moe_gate_up_swiglu_fitq")
-			sig = "pppppppppqqqqqq" "uuuuuuuuuuuuuuuuuu";
+			sig = "pppppppqqqq" "uuuuuuuuu";
 		else if (name == "moe_down_gemv_fitq")
 			sig = "pppppqq" "uuuuuuuuuuuu";
 		else if (name == "moe_down_weighted_reduce_fitq")
-			sig = "pppppppqqq" "uuuuuuuuuuuu";
+			sig = "ppppppqq" "uuuuuuu";
 		else if (name == "fitq_rotate_in_grouped")
 			sig = "ppppppqq" "uuuu";
 		else if (name == "moe_grouped_gate_up_fitq_wmma")
 			sig = "pppppppppqqqq" "uuuuuuuuuuuu";
 		else if (name == "moe_grouped_gate_up_swiglu_epilogue_fitq")
-			sig = "ppppppppqqqq" "uuuuuuuuuuu";
+			sig = "ppppppppqqqq" "uuuu";
 		else if (name == "moe_grouped_down_fitq_wmma")
 			sig = "ppppppqq" "uuuuuu";
 		else if (name == "fitq_rotate_out_grouped")
-			sig = "pppppqq" "uuuuuu";
+			sig = "pppppqq" "uu";
 
 		FitqLaunchRec rec;
 		rec.name   = name;
@@ -6066,23 +6077,29 @@ void test_hip_fitq_registry()
 			return o;
 		};
 		int dummy_st = 0;
-		CHECK(r.register_ops(make_custom(static_cast<WeightFormat>(91u), "custom_slot7"), &dummy_st) == 0);
-		CHECK(r.register_ops(make_custom(static_cast<WeightFormat>(92u), "custom_slot8"), &dummy_st) == 0);
-		CHECK(r.register_ops(make_custom(static_cast<WeightFormat>(93u), "custom_overflow"), &dummy_st) == -ENOSPC);
+		for (uint32_t s = 0u; s < 10u; s++) {
+			CHECK(r.register_ops(make_custom(static_cast<WeightFormat>(91u + s), "custom_slot"), &dummy_st) == 0);
+		}
+		CHECK(r.register_ops(make_custom(static_cast<WeightFormat>(110u), "custom_overflow"), &dummy_st) == -ENOSPC);
 	}
 
-	/* 2. Symbol order + direct/registry partial-failure rollback + zero-leak reset() */
+	/* 2. Symbol order + lazy prepare_format scratch allocation + partial-failure rollback + zero-leak reset() */
 	FakeDevCtx        dev_ctx{};
-	HipQuantDeviceOps dev_ops{&dev_ctx, fake_alloc_upload, fake_free_dev};
+	HipQuantDeviceOps dev_ops{&dev_ctx, fake_alloc_upload, fake_free_dev, fake_alloc_dev};
 	FitqCapture       cap{};
 	HipQuantRegistry  reg;
 	MockLoader        loader;
 
 	CHECK(reg.load_functions(&loader, mock_get_fn, &dev_ops) == 0);
 	CHECK(loader.names.size() == kSymTotal);
-	/* Both EXL3 and FITQ pre-allocate 1 fixed pointer-invariant bounded scratch buffer at load_functions() */
-	CHECK(dev_ctx.allocs == 2 && dev_ctx.frees == 0);
-	for (size_t i = 0u; i < 9u; i++) {
+	/* Only EXL3 pre-allocates at load_functions(); FITQ allocates lazily on prepare_format(Fitq) via alloc_dev */
+	CHECK(dev_ctx.allocs == 1 && dev_ctx.dev_allocs == 0 && dev_ctx.frees == 0);
+	CHECK(reg.prepare_format(WeightFormat::Fitq) == 0);
+	CHECK(dev_ctx.allocs == 2 && dev_ctx.dev_allocs == 1 && dev_ctx.frees == 0);
+	/* Second prepare_format is idempotent */
+	CHECK(reg.prepare_format(WeightFormat::Fitq) == 0);
+	CHECK(dev_ctx.allocs == 2 && dev_ctx.dev_allocs == 1 && dev_ctx.frees == 0);
+	for (size_t i = 0u; i < 16u; i++) {
 		CHECK_EQ_STR(loader.names[kSymFitq + i], kFitqSymbols[i]);
 		for (size_t j = 0u; j < i; j++)
 			CHECK(loader.names[kSymFitq + i] != loader.names[kSymFitq + j]);
@@ -6239,9 +6256,9 @@ void test_hip_fitq_registry()
 		ok = ok && r.launch_moe_down(lc, fptr(0xD000u), fe, fptr(0xC000u), fptr(0xE000u), fptr(0xF000u),
 					     1u, 64u, 64u, 2u, 0u, 4u) < 0;
 		ok = ok && r.launch_moe_grouped_gate_up(lc, fptr(0xA000u), fe, fe, false, fptr(0xC000u),
-							fptr(0xD000u), fptr(0xE000u), 8u, 64u, 64u) == -ENOTSUP;
+							fptr(0xD000u), fptr(0xE000u), 8u, 64u, 64u) == -EINVAL;
 		ok = ok && r.launch_moe_grouped_down(lc, fptr(0xD000u), fe, fptr(0xC000u), fptr(0xE000u),
-						     fptr(0xF000u), 8u, 64u, 64u) == -ENOTSUP;
+						     fptr(0xF000u), 8u, 64u, 64u) == -EINVAL;
 		ok = ok && !r.supports_grouped_moe_layer(fe, fe, false, fe);
 		return ok && cap.launches.empty();
 	};
@@ -6502,7 +6519,8 @@ void test_hip_fitq_registry()
 		CHECK(cap.launches.size() == 1u);
 		CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_gemv");
 		CHECK(cap.launches[0].gx == 8u && cap.launches[0].gy == 1u && cap.launches[0].bx == 128u);
-		CHECK(cap.launches[0].args[16] == 0u); /* out_signs_phase = 0 */
+		CHECK(cap.launches[0].args[11] == 1u); /* rot_out = 1 */
+		CHECK(cap.launches[0].args[14] == 0u); /* has_bias = 0 */
 
 		/* 5a2. Small-K high-grid Packed (K=64 <= 512, gx=256 >= 256): adaptive 1-wave (bx=32) */
 		{
@@ -6561,7 +6579,9 @@ void test_hip_fitq_registry()
 			wp8.bufs[1]          = fptr(0x25000u);
 			cap.launches.clear();
 			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 1u, wp8, nullptr, fptr(0x22000u)) == 0);
-			CHECK(cap.launches.size() == 1u && cap.launches[0].args[10] == static_cast<uint32_t>(FitqKind::Plain8));
+			CHECK(cap.launches.size() == 1u && cap.launches[0].name == "matmul_fitq_gemv" &&
+			      cap.launches[0].gx == 2u && cap.launches[0].bx == 128u &&
+			      cap.launches[0].args[9] == static_cast<uint32_t>(FitqKind::Plain8));
 
 			HipWeight wi8 = wp8;
 			wi8.format_flags = fitq_pack_flags(FitqKind::Int8Row, FitqCode::None, 0u, 0u, false, false, false);
@@ -6581,7 +6601,34 @@ void test_hip_fitq_registry()
 			wpr.plane_bytes[0]   = static_cast<size_t>(S3) * 4u * 32u;
 			cap.launches.clear();
 			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 1u, wpr, nullptr, fptr(0x22000u)) == 0);
-			CHECK(cap.launches.size() == 1u && cap.launches[0].args[10] == static_cast<uint32_t>(FitqKind::PackedRow));
+			CHECK(cap.launches.size() == 1u && cap.launches[0].args[9] == static_cast<uint32_t>(FitqKind::PackedRow));
+		}
+
+		/* 5b3. Dynamic LDS sizing for rot_in=256 and rot_in=4096 + fitq_max_mixed_rot_in() + n_tokens=100 single chunk */
+		{
+			CHECK(fitq_max_mixed_rot_in(5120u) == 1024u);
+			CHECK(fitq_max_mixed_rot_in(640u) == 128u);
+
+			HipWeight w256 = make_fitq_packed(512u, 64u, FitqCode::T4, 8u, 0u, true, false);
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 1u, w256, nullptr, fptr(0x22000u)) == 0);
+			CHECK(cap.launches.size() == 2u && cap.launches[0].name == "fitq_rotate_in");
+			CHECK(cap.launches[0].gx == 2u && cap.launches[0].bx == 64u && cap.launches[0].shared == 256u * 4u);
+
+			HipWeight w4096 = make_fitq_packed(4096u, 64u, FitqCode::T4, 12u, 0u, true, false);
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 1u, w4096, nullptr, fptr(0x22000u)) == 0);
+			CHECK(cap.launches.size() == 2u && cap.launches[0].name == "fitq_rotate_in");
+			CHECK(cap.launches[0].gx == 1u && cap.launches[0].bx == 256u && cap.launches[0].shared == 4096u * 4u);
+
+			/* n_tokens=100 fits in 16 MiB scratch at K=512 (max_toks=8192) -> single WMMA chunk (no 64+36 split) */
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 100u, w256, nullptr, fptr(0x22000u)) == 0);
+			CHECK(cap.launches.size() == 2u);
+			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in");
+			CHECK(cap.launches[0].gy == 100u);
+			CHECK_EQ_STR(cap.launches[1].name, "matmul_fitq_wmma");
+			CHECK(cap.launches[1].gy == 2u);
 		}
 
 		/* 5c. Rotated (rot_in=64, rot_out=32, sign_in + out_signs): uses fixed scratch (0 hot-path allocs/frees) */
@@ -6599,14 +6646,26 @@ void test_hip_fitq_registry()
 
 			FakeDevCtx        fail_ctx{};
 			fail_ctx.fail_alloc = true;
-			HipQuantDeviceOps fail_ops{&fail_ctx, fake_alloc_upload, fake_free_dev};
+			HipQuantDeviceOps fail_ops{&fail_ctx, fake_alloc_upload, fake_free_dev, fake_alloc_dev};
 			MockLoader        fl2;
 			CHECK(ops.load_functions(&no_dev_st, &fl2, mock_get_fn, &fail_ops) == 0);
+			CHECK(ops.prepare_format(&no_dev_st, &fail_ops) == -ENOMEM);
 			CHECK(no_dev_st.scratch_dev == nullptr && no_dev_st.scratch_bytes == 0u);
 			CHECK(ops.launch_matmul(&no_dev_st, lc, fptr(0x21000u), 1u, w0, nullptr, fptr(0x22000u)) == 0);
 			CHECK(ops.launch_matmul(&no_dev_st, lc, fptr(0x21000u), 1u, wr, nullptr, fptr(0x22000u)) == -ENOMEM);
 			CHECK(fail_ctx.allocs == 0 && fail_ctx.frees == 0);
 			ops.reset(&no_dev_st, &fail_ops);
+
+			/* Fallback to alloc_upload when alloc_dev is null */
+			FakeDevCtx        fb_ctx{};
+			HipQuantDeviceOps fb_ops{&fb_ctx, fake_alloc_upload, fake_free_dev, nullptr};
+			MockLoader        fl3;
+			CHECK(ops.load_functions(&no_dev_st, &fl3, mock_get_fn, &fb_ops) == 0);
+			CHECK(fb_ctx.allocs == 0);
+			CHECK(ops.prepare_format(&no_dev_st, &fb_ops) == 0);
+			CHECK(fb_ctx.allocs == 1 && fb_ctx.dev_allocs == 0 && no_dev_st.scratch_dev != nullptr);
+			ops.reset(&no_dev_st, &fb_ops);
+			CHECK(fb_ctx.frees == 1);
 		}
 
 		/* 5c2. Row-split 2D matrix with rot_out=16 and out_signs tile_row_phase=16 (both GEMV and WMMA+rotate_out) */
@@ -6646,8 +6705,8 @@ void test_hip_fitq_registry()
 		const uint64_t fixed_scratch_ptr = cap.launches[0].args[2];
 		CHECK_EQ_STR(cap.launches[1].name, "matmul_fitq_gemv");
 		CHECK(cap.launches[1].gx == 4u && cap.launches[1].gy == 2u && cap.launches[1].bx == 128u);
-		CHECK(cap.launches[1].args[12] == 32u); /* rot_out */
-		CHECK(cap.launches[1].args[16] == 0u);  /* out_signs_phase */
+		CHECK(cap.launches[1].args[11] == 32u); /* rot_out */
+		CHECK(cap.launches[1].args[14] == 0u);  /* has_bias */
 		CHECK_EQ_STR(cap.launches[2].name, "fitq_rotate_out");
 		CHECK(cap.launches[2].gx == 1u && cap.launches[2].gy == 2u && cap.launches[2].bx == 32u);
 		/* Prefill (n_tokens=16): reuses exact same fixed scratch pointer (HIP Graph pointer invariance) */
@@ -6709,8 +6768,7 @@ void test_hip_fitq_registry()
 		CHECK(cap.launches[0].args[28] == 1u); /* x_is_per_token = 1 */
 		CHECK_EQ_STR(cap.launches[1].name, "moe_gate_up_swiglu_fitq");
 		CHECK(cap.launches[1].gx == 1u && cap.launches[1].gy == 4u && cap.launches[1].bx == 32u);
-		CHECK(cap.launches[1].args[22] == 1u); /* fused_gate_up = 1 */
-		CHECK(cap.launches[1].args[32] == 1u); /* x_is_per_token = 1 */
+		CHECK(cap.launches[1].args[17] == 1u); /* fused_gate_up = 1 */
 
 		HipExpertWeight ed = make_fitq_exp(128u, 128u, FitqKind::Plain8, FitqCode::None, 0u, 0u, false, false, false, 4u);
 		cap.launches.clear();
@@ -6722,7 +6780,6 @@ void test_hip_fitq_registry()
 		CHECK(cap.launches[0].args[18] == 1u); /* act_is_global_tk = 1 */
 		CHECK_EQ_STR(cap.launches[1].name, "moe_down_weighted_reduce_fitq");
 		CHECK(cap.launches[1].gx == 1u && cap.launches[1].gy == 2u && cap.launches[1].bx == 32u);
-		CHECK(cap.launches[1].args[21] == 1u); /* act_is_global_tk = 1 */
 
 		/* 6a2. Small-K high-grid MoE down (K=512 <= 512, gx=128, gy=8 -> 1024 >= 256): adaptive 1-wave (bx=32) */
 		{
@@ -6748,8 +6805,7 @@ void test_hip_fitq_registry()
 		CHECK(cap.launches[1].args[27] == 0u); /* up_x_elem_offset = 0 (shared) */
 		CHECK(cap.launches[1].args[28] == 0u); /* x_is_per_token = 0 */
 		CHECK_EQ_STR(cap.launches[2].name, "moe_gate_up_swiglu_fitq");
-		CHECK(cap.launches[2].args[31] == 0u); /* up_x_elem_offset = 0 (shared) */
-		CHECK(cap.launches[2].args[32] == 0u); /* x_is_per_token = 0 */
+		CHECK(cap.launches[2].args[17] == 1u); /* fused = 1 */
 
 		/* 6c. Separate rotated gate & up with distinct sign_in -> 2 rotate_in_moe + gemv + swiglu */
 		HipExpertWeight g_sep = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::T4, 6u, 0u, true, false, false, 4u);
@@ -6768,8 +6824,7 @@ void test_hip_fitq_registry()
 		CHECK(cap.launches[2].args[18] == 0u); /* fused = 0 */
 		CHECK(cap.launches[2].args[27] == 2u * 2u * 128u);
 		CHECK_EQ_STR(cap.launches[3].name, "moe_gate_up_swiglu_fitq");
-		CHECK(cap.launches[3].args[22] == 0u); /* fused = 0 */
-		CHECK(cap.launches[3].args[31] == 2u * 2u * 128u);
+		CHECK(cap.launches[3].args[17] == 0u); /* fused = 0 */
 
 		/* 6c2. Separate rotated gate & up SHARING sign_in (share_rot == true -> 1 rotate launch, up_off == 0) */
 		{
@@ -6781,8 +6836,8 @@ void test_hip_fitq_registry()
 			CHECK(cap.launches.size() == 3u);
 			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_moe");
 			CHECK_EQ_STR(cap.launches[1].name, "moe_gate_up_gemv_fitq");
+			CHECK(cap.launches[1].args[27] == 0u); /* shared rotated scratch */
 			CHECK_EQ_STR(cap.launches[2].name, "moe_gate_up_swiglu_fitq");
-			CHECK(cap.launches[2].args[31] == 0u); /* shared rotated scratch */
 		}
 
 		/* 6d. Mixed-expert MoE gate+up & down (rotated + unrotated zero-rotate fast path) */
@@ -6812,7 +6867,6 @@ void test_hip_fitq_registry()
 		CHECK_EQ_STR(cap.launches[1].name, "moe_down_gemv_fitq");
 		CHECK(cap.launches[1].args[18] == 0u); /* act_is_global_tk = 0 */
 		CHECK_EQ_STR(cap.launches[2].name, "moe_down_weighted_reduce_fitq");
-		CHECK(cap.launches[2].args[21] == 0u); /* act_is_global_tk = 0 */
 
 		/* Unrotated mixed-expert (has_si == false) bypasses fitq_rotate_in_moe */
 		{
@@ -6825,15 +6879,15 @@ void test_hip_fitq_registry()
 						     fptr(0x60000u), fptr(0x70000u),
 						     2u, 128u, 128u, 2u, 0u, 4u) == 0);
 			CHECK(cap.launches.size() == 2u && cap.launches[0].name == "moe_gate_up_gemv_fitq" &&
-			      cap.launches[1].name == "moe_gate_up_swiglu_fitq" &&
-			      cap.launches[1].args[32] == 1u); /* x_is_per_token = 1 */
+			      cap.launches[0].args[28] == 1u && /* x_is_per_token = 1 */
+			      cap.launches[1].name == "moe_gate_up_swiglu_fitq");
 
 			cap.launches.clear();
 			CHECK(reg.launch_moe_down(lc, fptr(0x70000u), mx_unrot_dn, fptr(0x60000u), fptr(0x80000u),
 						  fptr(0x90000u), 2u, 128u, 128u, 2u, 0u, 4u) == 0);
 			CHECK(cap.launches.size() == 2u && cap.launches[0].name == "moe_down_gemv_fitq" &&
-			      cap.launches[1].name == "moe_down_weighted_reduce_fitq" &&
-			      cap.launches[1].args[21] == 1u); /* act_is_global_tk = 1 */
+			      cap.launches[0].args[18] == 1u && /* act_is_global_tk = 1 */
+			      cap.launches[1].name == "moe_down_weighted_reduce_fitq");
 		}
 
 		/* 6e. MoE token chunking over fixed 16 MiB scratch + top_k==0 & invalid exp_start/exp_end */
@@ -6850,7 +6904,7 @@ void test_hip_fitq_registry()
 			CHECK(cap.launches[0].args[7] == 120u && cap.launches[0].args[10] == 0u);   /* chunk=120, tok_off=0 */
 			CHECK(cap.launches[3].args[7] == 40u  && cap.launches[3].args[10] == 120u); /* chunk=40, tok_off=120 */
 
-			/* top_k == 0 on gate_up is a no-op; on down zeros/runs direct path; bad exp range => -EINVAL */
+			/* top_k == 0 or exp_start == exp_end on down zeros directly without scratch; bad exp range => -EINVAL */
 			cap.launches.clear();
 			CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
 						     fptr(0x60000u), fptr(0x70000u),
@@ -6859,6 +6913,23 @@ void test_hip_fitq_registry()
 			CHECK(reg.launch_moe_down(lc, fptr(0x70000u), mx_d, fptr(0x60000u), fptr(0x80000u),
 						  fptr(0x90000u), 2u, 128u, 128u, 0u, 0u, 4u) == 0);
 			CHECK(cap.launches.size() == 1u && cap.launches[0].name == "moe_down_weighted_reduce_fitq");
+			cap.launches.clear();
+			CHECK(reg.launch_moe_down(lc, fptr(0x70000u), mx_d, fptr(0x60000u), fptr(0x80000u),
+						  fptr(0x90000u), 2u, 128u, 128u, 2u, 2u, 2u) == 0);
+			CHECK(cap.launches.size() == 1u && cap.launches[0].name == "moe_down_weighted_reduce_fitq");
+			/* Verify exp_start == exp_end succeeds even without scratch allocation */
+			{
+				const HipQuantOps &ops = hip_fitq_quant_ops();
+				FitqHipState       ns{};
+				MockLoader         nl;
+				CHECK(ops.load_functions(&ns, &nl, mock_get_fn, nullptr) == 0);
+				cap.launches.clear();
+				CHECK(ops.launch_moe_down(&ns, lc, fptr(0x70000u), mx_d, fptr(0x60000u),
+							  fptr(0x80000u), fptr(0x90000u),
+							  2u, 128u, 128u, 2u, 2u, 2u) == 0);
+				CHECK(cap.launches.size() == 1u);
+				ops.reset(&ns, nullptr);
+			}
 			CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
 						     fptr(0x60000u), fptr(0x70000u),
 						     2u, 128u, 128u, 2u, 5u, 4u) == -EINVAL);
@@ -6870,55 +6941,79 @@ void test_hip_fitq_registry()
 		}
 
 		/* 6f. Token-grouped MoE prefill (WMMA): supports_grouped_moe_layer, uniform + mixed dispatch,
-		 * fused seam-crossing (R % 128 != 0) & scratch-exceeded -ENOTSUP fallback */
-		CHECK(reg.supports_grouped_moe_layer(eg_rot, empty_up, true, mx_d));
-		CHECK(reg.supports_grouped_moe_layer(mx_g, mx_u, false, mx_d));
+		 * fused seam-crossing (R % 256 != 0) & scratch-exceeded -ENOTSUP fallback */
+		CHECK(reg.supports_grouped_moe_layer(eg_rot, empty_up, true, mx_d, 64u));
+		CHECK(reg.supports_grouped_moe_layer(mx_g, mx_u, false, mx_d, 64u));
+		/* Oversized max_sorted_rows vetoed up front by supports_grouped_moe_layer (both gate_up and down scratch) */
+		CHECK(!reg.supports_grouped_moe_layer(eg_rot, empty_up, true, mx_d, 65536u));
+		CHECK(!reg.supports_grouped_moe_layer(eg, eg, false, mx_d, 65536u));
+		/* Separate unrotated gate/up + unrotated down needs zero scratch -> supported even with no scratch */
+		{
+			const HipQuantOps &ops = hip_fitq_quant_ops();
+			FitqHipState       ns{};
+			MockLoader         nl;
+			CHECK(ops.load_functions(&ns, &nl, mock_get_fn, nullptr) == 0);
+			CHECK(ops.supports_grouped_moe_layer(&ns, eg, eg, false, ed, 64u));
+			CHECK(!ops.supports_grouped_moe_layer(&ns, eg_rot, empty_up, true, ed, 64u));
+			ops.reset(&ns, nullptr);
+		}
 		{
 			HipExpertWeight eg_seam = make_fitq_exp(128u, 96u, FitqKind::Packed, FitqCode::T4, 6u, 5u, true, true, false, 4u);
-			CHECK(!reg.supports_grouped_moe_layer(eg_seam, empty_up, true, mx_d));
-			HipQuantLaunchCtx lc_grp = lc;
-			lc_grp.moe_max_sorted_rows = 64u;
-			CHECK(reg.launch_moe_grouped_gate_up(lc_grp, fptr(0x50000u), eg_seam, empty_up, true,
+			CHECK(!reg.supports_grouped_moe_layer(eg_seam, empty_up, true, mx_d, 64u));
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_seam, empty_up, true,
 							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
-							     4u, 128u, 48u) == -ENOTSUP);
+							     4u, 128u, 48u, 64u) == -ENOTSUP);
 
-			/* Uniform fused rotated grouped gate_up: rotate_in_grouped -> wmma -> swiglu epilogue */
+			/* Uniform fused rotated grouped gate_up: rotate_in_grouped (gx=min(max_rows,64)) -> wmma -> swiglu epilogue */
 			cap.launches.clear();
-			CHECK(reg.launch_moe_grouped_gate_up(lc_grp, fptr(0x50000u), eg_rot, empty_up, true,
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
 							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
-							     4u, 128u, 128u) == 0);
+							     4u, 128u, 128u, 64u) == 0);
 			CHECK(cap.launches.size() == 3u);
 			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_grouped");
-			CHECK(cap.launches[0].gx == 2u && cap.launches[0].gy == 4u && cap.launches[0].bx == 32u);
+			CHECK(cap.launches[0].gx == 64u && cap.launches[0].gy == 4u && cap.launches[0].bx == 32u);
 			CHECK(cap.launches[1].gx == 2u && cap.launches[1].gy == 4u && cap.launches[1].bx == 128u);
 			CHECK_EQ_STR(cap.launches[2].name, "moe_grouped_gate_up_swiglu_epilogue_fitq");
 			CHECK(cap.launches[2].gx == 1u && cap.launches[2].gy == 4u && cap.launches[2].bx == 128u);
 
+			/* Small max_sorted_rows=4 -> rot_gx=4 (not oversized); large max_sorted_rows=200 -> rot_gx capped at 64 */
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     2u, 128u, 128u, 4u) == 0);
+			CHECK(cap.launches[0].name == "fitq_rotate_in_grouped" && cap.launches[0].gx == 4u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     8u, 128u, 128u, 200u) == 0);
+			CHECK(cap.launches[0].name == "fitq_rotate_in_grouped" && cap.launches[0].gx == 64u);
+
 			/* Unrotated uniform grouped gate_up: fused SwiGLU skips rotate_in_grouped & epilogue */
 			cap.launches.clear();
-			CHECK(reg.launch_moe_grouped_gate_up(lc_grp, fptr(0x50000u), eg, eg, false,
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg, eg, false,
 							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
-							     4u, 128u, 128u) == 0);
+							     4u, 128u, 128u, 64u) == 0);
 			CHECK(cap.launches.size() == 1u);
 			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_gate_up_fitq_wmma");
 
 			/* Rotated-in / unrotated-out uniform fused grouped gate_up: rotate_in_grouped -> fused WMMA SwiGLU */
 			HipExpertWeight eg_rin_only = make_fitq_exp(128u, 256u, FitqKind::Packed, FitqCode::T4, 6u, 0u, true, false, false, 4u);
 			cap.launches.clear();
-			CHECK(reg.launch_moe_grouped_gate_up(lc_grp, fptr(0x50000u), eg_rin_only, empty_up, true,
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_rin_only, empty_up, true,
 							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
-							     4u, 128u, 128u) == 0);
+							     4u, 128u, 128u, 64u) == 0);
 			CHECK(cap.launches.size() == 2u);
 			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_grouped");
 			CHECK_EQ_STR(cap.launches[1].name, "moe_grouped_gate_up_fitq_wmma");
 
 			/* Mixed rotated grouped down: rotate_in_grouped -> wmma -> rotate_out_grouped */
 			cap.launches.clear();
-			CHECK(reg.launch_moe_grouped_down(lc_grp, fptr(0x70000u), mx_d,
+			CHECK(reg.launch_moe_grouped_down(lc, fptr(0x70000u), mx_d,
 							  fptr(0x60000u), fptr(0x61000u), fptr(0x80000u),
-							  4u, 128u, 128u) == 0);
+							  4u, 128u, 128u, 64u) == 0);
 			CHECK(cap.launches.size() == 3u);
 			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_grouped");
+			CHECK(cap.launches[0].gx == 64u);
 			CHECK_EQ_STR(cap.launches[1].name, "moe_grouped_down_fitq_wmma");
 			CHECK_EQ_STR(cap.launches[2].name, "fitq_rotate_out_grouped");
 
@@ -6926,9 +7021,9 @@ void test_hip_fitq_registry()
 			HipExpertWeight eg_rot1 = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::T4, 6u, 5u, true, true, false, 4u);
 			HipExpertWeight eu_rot2 = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::T5, 5u, 4u, true, true, false, 4u);
 			cap.launches.clear();
-			CHECK(reg.launch_moe_grouped_gate_up(lc_grp, fptr(0x50000u), eg_rot1, eu_rot2, false,
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_rot1, eu_rot2, false,
 							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
-							     4u, 128u, 128u) == 0);
+							     4u, 128u, 128u, 64u) == 0);
 			CHECK(cap.launches.size() == 4u);
 			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_grouped");
 			CHECK(cap.launches[0].args[11] == 0u);          /* gate out_elem_offset == 0 */
@@ -6940,27 +7035,25 @@ void test_hip_fitq_registry()
 
 			/* Scalar and Mpp paths return -ENOTSUP for grouped WMMA */
 			for (MatmulPath bad_path : {MatmulPath::Scalar, MatmulPath::Mpp}) {
-				HipQuantLaunchCtx lc_bad = lc_grp;
+				HipQuantLaunchCtx lc_bad = lc;
 				lc_bad.matmul_path = bad_path;
 				CHECK(reg.launch_moe_grouped_gate_up(lc_bad, fptr(0x50000u), eg_rot, empty_up, true,
 								     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
-								     4u, 128u, 128u) == -ENOTSUP);
+								     4u, 128u, 128u, 64u) == -ENOTSUP);
 				CHECK(reg.launch_moe_grouped_down(lc_bad, fptr(0x70000u), mx_d,
 								  fptr(0x60000u), fptr(0x61000u), fptr(0x80000u),
-								  4u, 128u, 128u) == -ENOTSUP);
+								  4u, 128u, 128u, 64u) == -ENOTSUP);
 			}
 
 			/* Oversized sorted rows exceeding 16 MiB fixed scratch returns -ENOTSUP (per-token fallback) */
-			HipQuantLaunchCtx lc_huge = lc_grp;
-			lc_huge.moe_max_sorted_rows = 65536u;
-			CHECK(reg.launch_moe_grouped_gate_up(lc_huge, fptr(0x50000u), eg_rot, empty_up, true,
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
 							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
-							     1024u, 128u, 128u) == -ENOTSUP);
-			CHECK(reg.launch_moe_grouped_down(lc_huge, fptr(0x70000u), mx_d,
+							     1024u, 128u, 128u, 65536u) == -ENOTSUP);
+			CHECK(reg.launch_moe_grouped_down(lc, fptr(0x70000u), mx_d,
 							  fptr(0x60000u), fptr(0x61000u), fptr(0x80000u),
-							  1024u, 128u, 128u) == -ENOTSUP);
+							  1024u, 128u, 128u, 65536u) == -ENOTSUP);
 		}
-		CHECK(reg.supports_grouped_moe_layer(eg, eg, false, ed));
+		CHECK(reg.supports_grouped_moe_layer(eg, eg, false, ed, 64u));
 	}
 
 	/* 7. Reloading with live scratch frees existing scratch via its owning dev_ops; final reset leaks zero allocs */
@@ -6969,18 +7062,24 @@ void test_hip_fitq_registry()
 		const HipQuantOps &ops = hip_fitq_quant_ops();
 		FitqHipState       cross_st{};
 		FakeDevCtx         ctx_a{}, ctx_b{};
-		HipQuantDeviceOps  ops_a{&ctx_a, fake_alloc_upload, fake_free_dev};
-		HipQuantDeviceOps  ops_b{&ctx_b, fake_alloc_upload, fake_free_dev};
+		HipQuantDeviceOps  ops_a{&ctx_a, fake_alloc_upload, fake_free_dev, fake_alloc_dev};
+		HipQuantDeviceOps  ops_b{&ctx_b, fake_alloc_upload, fake_free_dev, fake_alloc_dev};
 		MockLoader         la, lb;
 		CHECK(ops.load_functions(&cross_st, &la, mock_get_fn, &ops_a) == 0);
-		CHECK(ctx_a.allocs == 1 && ctx_a.frees == 0 && ctx_b.allocs == 0 && ctx_b.frees == 0);
+		CHECK(ctx_a.allocs == 0 && ctx_a.frees == 0);
+		CHECK(ops.prepare_format(&cross_st, &ops_a) == 0);
+		CHECK(ctx_a.allocs == 1 && ctx_a.dev_allocs == 1 && ctx_a.frees == 0 && ctx_b.allocs == 0);
 		CHECK(ops.load_functions(&cross_st, &lb, mock_get_fn, &ops_b) == 0);
-		CHECK(ctx_a.allocs == 1 && ctx_a.frees == 1 && ctx_b.allocs == 1 && ctx_b.frees == 0);
+		CHECK(ctx_a.allocs == 1 && ctx_a.frees == 1 && ctx_b.allocs == 0 && ctx_b.frees == 0);
+		CHECK(ops.prepare_format(&cross_st, &ops_b) == 0);
+		CHECK(ctx_b.allocs == 1 && ctx_b.dev_allocs == 1 && ctx_b.frees == 0);
 		ops.reset(&cross_st, nullptr);
 		CHECK(ctx_b.allocs == 1 && ctx_b.frees == 1);
 
 		loader.names.clear();
 		CHECK(reg.load_functions(&loader, mock_get_fn, &dev_ops) == 0);
+		CHECK(dev_ctx.allocs == 3 && dev_ctx.frees == 2); /* EXL3 re-allocated; FITQ freed & deferred */
+		CHECK(reg.prepare_format(WeightFormat::Fitq) == 0);
 		CHECK(dev_ctx.allocs == 4 && dev_ctx.frees == 2);
 		reg.reset();
 		CHECK(dev_ctx.allocs == 4 && dev_ctx.frees == 4);

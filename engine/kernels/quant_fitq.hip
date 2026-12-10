@@ -130,6 +130,72 @@ __device__ __forceinline__ uint32_t fitq_fine_word(const uint32_t *wf, uint32_t 
 	return (t & 1u) ? ((u >> 4) & 0x0F0F0F0Fu) : (u & 0x0F0F0F0Fu);
 }
 
+__device__ __forceinline__ uint32_t fitq_swar_syav(uint32_t x, uint32_t syav_k)
+{
+	const uint32_t r1 = x * syav_k;
+	const uint32_t y  = r1 & 0x87878787u;
+	return (y + (y << 4)) + r1;
+}
+
+__device__ __forceinline__ uint32_t fitq_swar_q2_coarse(uint32_t x, uint32_t k0_c)
+{
+	const uint32_t A = x * k0_c;
+	return (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
+}
+
+__device__ __forceinline__ uint32_t fitq_swar_q3_coarse(uint32_t x, uint32_t k0_c, uint32_t k1_c)
+{
+	const uint32_t A = x * k0_c;
+	const uint32_t B = x * k1_c;
+	return (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+}
+
+struct FitqHipT5FinePlan {
+	uint32_t fi0;
+	uint32_t sh0;
+	uint32_t m0;
+	uint32_t fi1;
+	uint32_t sh1;
+	uint32_t m1;
+	bool     two_words;
+};
+
+__device__ __forceinline__ FitqHipT5FinePlan fitq_t5_fine_plan(uint32_t step)
+{
+	const uint32_t g  = step >> 3;
+	const uint32_t s  = step & 7u;
+	const uint32_t fb = 16u + 3u * g;
+	FitqHipT5FinePlan p{fb, 0u, 0x07070707u, fb, 0u, 0u, s >= 6u};
+	if (s == 1u) {
+		p.sh0 = 3u;
+	} else if (s == 2u) {
+		p.fi0 = fb + 1u;
+	} else if (s == 3u) {
+		p.fi0 = fb + 1u; p.sh0 = 3u;
+	} else if (s == 4u) {
+		p.fi0 = fb + 2u;
+	} else if (s == 5u) {
+		p.fi0 = fb + 2u; p.sh0 = 3u;
+	} else if (s == 6u) {
+		p.sh0 = 6u; p.m0 = 0x03030303u;
+		p.fi1 = fb + 1u; p.sh1 = 4u; p.m1 = 0x04040404u;
+	} else if (s == 7u) {
+		p.fi0 = fb + 1u; p.sh0 = 7u; p.m0 = 0x01010101u;
+		p.fi1 = fb + 2u; p.sh1 = 5u; p.m1 = 0x06060606u;
+	}
+	return p;
+}
+
+__device__ __forceinline__ void fitq_store_u8x4_f16(_Float16 *dst, uint32_t qw, float sc, float bc)
+{
+	uint2 pk;
+	pk.x = wmma_pack2<_Float16>(fmaf(static_cast<float>(qw & 0xFFu), sc, bc),
+				    fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc));
+	pk.y = wmma_pack2<_Float16>(fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc),
+				    fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc));
+	__builtin_memcpy(dst, &pk, sizeof(pk));
+}
+
 /* Decode 4 uint8 weights for step t in [0, 64) of one 16x16 FITQ tile (bit-exact to quant_fitq.cpp). */
 __device__ __forceinline__ uint32_t fitq_decode_tile_step(const uint32_t *w, uint32_t code, uint32_t t)
 {
@@ -138,32 +204,21 @@ __device__ __forceinline__ uint32_t fitq_decode_tile_step(const uint32_t *w, uin
 		const uint32_t kS = (code == FITQ_CODE_T2) ? 8u : ((code == FITQ_CODE_T2P5) ? 10u : 12u);
 		const uint32_t nw = (code == FITQ_CODE_T2) ? 16u : ((code == FITQ_CODE_T2P5) ? 20u : 24u);
 		const uint32_t x  = fitq_window_tile32(w, nw, (t + 1u) * kS);
-		const uint32_t r1 = x * kFitqHipSyavK[ph];
-		const uint32_t y  = r1 & 0x87878787u;
-		return (y + (y << 4)) + r1;
+		return fitq_swar_syav(x, kFitqHipSyavK[ph]);
 	}
 	if (code == FITQ_CODE_T3P5) {
 		const uint32_t x  = fitq_window_tile24(w, 12u, (t + 1u) * 6u);
-		const uint32_t A  = x * kFitqHipK0[ph];
-		const uint32_t cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
-		const uint32_t fv = fitq_fine_word(w + 12u, t, 2u);
-		return cv + (fv << 2);
+		const uint32_t cv = fitq_swar_q2_coarse(x, kFitqHipK0[ph]);
+		return cv + (fitq_fine_word(w + 12u, t, 2u) << 2);
 	}
 	const uint32_t x  = fitq_window_tile32(w, 16u, (t + 1u) * 8u);
-	const uint32_t A  = x * kFitqHipK0[ph];
-	const uint32_t B  = x * kFitqHipK1[ph];
-	const uint32_t cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
-	if (code == FITQ_CODE_T4) {
-		const uint32_t fv = fitq_fine_word(w + 16u, t, 2u);
-		return cv + (fv << 2);
-	}
-	if (code == FITQ_CODE_T5) {
-		const uint32_t fv = fitq_fine_word(w + 16u, t, 3u);
-		return (cv << 2) + 7u * fv;
-	}
+	const uint32_t cv = fitq_swar_q3_coarse(x, kFitqHipK0[ph], kFitqHipK1[ph]);
+	if (code == FITQ_CODE_T4)
+		return cv + (fitq_fine_word(w + 16u, t, 2u) << 2);
+	if (code == FITQ_CODE_T5)
+		return (cv << 2) + 7u * fitq_fine_word(w + 16u, t, 3u);
 	/* FITQ_CODE_T6 */
-	const uint32_t fv = fitq_fine_word(w + 16u, t, 4u);
-	return (cv << 2) + 3u * fv;
+	return (cv << 2) + 3u * fitq_fine_word(w + 16u, t, 4u);
 }
 
 /* General circular bit-window extractor for packedrow short tail rings (32*m values). */
@@ -195,23 +250,18 @@ __device__ __forceinline__ uint32_t fitq_decode_ring_step(const uint32_t *w,
 		const uint32_t kS = (code == FITQ_CODE_T2) ? 8u : ((code == FITQ_CODE_T2P5) ? 10u : 12u);
 		const int32_t  B  = static_cast<int32_t>(n_steps * kS);
 		const uint32_t x  = fitq_ring_window(w, B, static_cast<int32_t>((t + 1u) * kS), 32u);
-		const uint32_t r1 = x * kFitqHipSyavK[ph];
-		const uint32_t y  = r1 & 0x87878787u;
-		return (y + (y << 4)) + r1;
+		return fitq_swar_syav(x, kFitqHipSyavK[ph]);
 	}
 	const uint32_t kS_c = (code == FITQ_CODE_T3P5) ? 6u : 8u;
 	const uint32_t L    = (code == FITQ_CODE_T3P5) ? 24u : 32u;
 	const int32_t  B_c  = static_cast<int32_t>(n_steps * kS_c);
 	const uint32_t W_c  = (static_cast<uint32_t>(B_c) + 31u) >> 5;
 	const uint32_t x    = fitq_ring_window(w, B_c, static_cast<int32_t>((t + 1u) * kS_c), L);
-	const uint32_t A    = x * kFitqHipK0[ph];
 	if (code == FITQ_CODE_T3P5) {
-		const uint32_t cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
-		const uint32_t fv = fitq_fine_word(w + W_c, t, 2u);
-		return cv + (fv << 2);
+		const uint32_t cv = fitq_swar_q2_coarse(x, kFitqHipK0[ph]);
+		return cv + (fitq_fine_word(w + W_c, t, 2u) << 2);
 	}
-	const uint32_t B  = x * kFitqHipK1[ph];
-	const uint32_t cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+	const uint32_t cv = fitq_swar_q3_coarse(x, kFitqHipK0[ph], kFitqHipK1[ph]);
 	if (code == FITQ_CODE_T4)
 		return cv + (fitq_fine_word(w + W_c, t, 2u) << 2);
 	if (code == FITQ_CODE_T5)
@@ -343,6 +393,35 @@ __device__ __forceinline__ void fitq_lds_fwht_large_store(
 	}
 }
 
+/* In-register 128-element sign_in + FWHT store for rot_in <= 128 (zero barriers). */
+__device__ __forceinline__ void fitq_wave32_rot_in_chunk128(
+	const float    *xrow,
+	const uint32_t *sign_in,
+	float          *orow,
+	uint32_t        b0,
+	uint32_t        K,
+	uint32_t        rot_in,
+	uint32_t        has_sign_in,
+	uint32_t        lane)
+{
+	float v[4];
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		const uint32_t k = b0 + (lane << 2) + i;
+		float          x = (k < K) ? xrow[k] : 0.0f;
+		if (k < K && has_sign_in != 0u)
+			x *= fitq_sign_bit(sign_in, k);
+		v[i] = x;
+	}
+	fitq_wave32_fwht_4(v, rot_in, lane);
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		const uint32_t k = b0 + (lane << 2) + i;
+		if (k < K)
+			orow[k] = v[i];
+	}
+}
+
 /* -------------------------------------------------------------------------- */
 /* 1. Standalone input rotation pre-pass (rot_in in 2..4096)                  */
 /*    - rot_in <= 128: Grid (ceil(K/128), n_tokens, 1), Block (32, 1, 1)      */
@@ -370,23 +449,7 @@ extern "C" __global__ __launch_bounds__(256) void fitq_rotate_in(
 		const uint32_t b0 = blockIdx.x * 128u;
 		if (b0 >= K)
 			return;
-		const uint32_t lane = tid & 31u;
-		float          v[4];
-#pragma unroll
-		for (uint32_t i = 0u; i < 4u; i++) {
-			const uint32_t k = b0 + (lane << 2) + i;
-			float          x = (k < K) ? xrow[k] : 0.0f;
-			if (k < K && has_sign_in != 0u)
-				x *= fitq_sign_bit(sign_in, k);
-			v[i] = x;
-		}
-		fitq_wave32_fwht_4(v, rot_in, lane);
-#pragma unroll
-		for (uint32_t i = 0u; i < 4u; i++) {
-			const uint32_t k = b0 + (lane << 2) + i;
-			if (k < K)
-				orow[k] = v[i];
-		}
+		fitq_wave32_rot_in_chunk128(xrow, sign_in, orow, b0, K, rot_in, has_sign_in, tid & 31u);
 		return;
 	}
 
@@ -541,6 +604,15 @@ __device__ __forceinline__ float fitq_fma_u8x4(float4 xv, uint32_t qw, float cen
 	return acc;
 }
 
+__device__ __forceinline__ float fitq_fma_plain8x4(float4 xv, uchar4 u, float acc)
+{
+	acc = fmaf(xv.x, static_cast<float>(static_cast<int32_t>(u.x) - 128), acc);
+	acc = fmaf(xv.y, static_cast<float>(static_cast<int32_t>(u.y) - 128), acc);
+	acc = fmaf(xv.z, static_cast<float>(static_cast<int32_t>(u.z) - 128), acc);
+	acc = fmaf(xv.w, static_cast<float>(static_cast<int32_t>(u.w) - 128), acc);
+	return acc;
+}
+
 template <uint32_t CODE>
 __device__ __forceinline__ float2 fitq_dot_packed_lane2(const uint32_t *tp,
 							const float4   *x4,
@@ -574,7 +646,7 @@ __device__ __forceinline__ float2 fitq_dot_packed_lane2(const uint32_t *tp,
 		tp += static_cast<uint64_t>(sg) * nw;
 		uint32_t jt = sg;
 		for (; jt + n_sg < n_ktiles; jt += jt_step, tp += step2_w) {
-			const uint32_t *tp1 = tp + step1_w;
+			const uint32_t *tp1  = tp + step1_w;
 			const uint32_t  a0_0 = tp[wi0];
 			const uint32_t  a1_0 = tp[wi1];
 			const uint32_t  b0_0 = (bo == 0u) ? 0u : tp[wn0];
@@ -587,24 +659,13 @@ __device__ __forceinline__ float2 fitq_dot_packed_lane2(const uint32_t *tp,
 			const float4    xv1  = x4[((jt + n_sg) << 2) | cg];
 
 			const uint32_t x0_0 = (bo == 0u) ? a0_0 : ((a0_0 << bo) | (b0_0 >> rsh));
-			const uint32_t r0_0 = x0_0 * syav_k;
-			const uint32_t y0_0 = r0_0 & 0x87878787u;
-			acc0 = fitq_fma_u8x4(xv0, (y0_0 + (y0_0 << 4)) + r0_0, centre, acc0);
-
+			acc0 = fitq_fma_u8x4(xv0, fitq_swar_syav(x0_0, syav_k), centre, acc0);
 			const uint32_t x1_0 = (bo == 0u) ? a1_0 : ((a1_0 << bo) | (b1_0 >> rsh));
-			const uint32_t r1_0 = x1_0 * syav_k;
-			const uint32_t y1_0 = r1_0 & 0x87878787u;
-			acc1 = fitq_fma_u8x4(xv0, (y1_0 + (y1_0 << 4)) + r1_0, centre, acc1);
-
+			acc1 = fitq_fma_u8x4(xv0, fitq_swar_syav(x1_0, syav_k), centre, acc1);
 			const uint32_t x0_1 = (bo == 0u) ? a0_1 : ((a0_1 << bo) | (b0_1 >> rsh));
-			const uint32_t r0_1 = x0_1 * syav_k;
-			const uint32_t y0_1 = r0_1 & 0x87878787u;
-			acc0 = fitq_fma_u8x4(xv1, (y0_1 + (y0_1 << 4)) + r0_1, centre, acc0);
-
+			acc0 = fitq_fma_u8x4(xv1, fitq_swar_syav(x0_1, syav_k), centre, acc0);
 			const uint32_t x1_1 = (bo == 0u) ? a1_1 : ((a1_1 << bo) | (b1_1 >> rsh));
-			const uint32_t r1_1 = x1_1 * syav_k;
-			const uint32_t y1_1 = r1_1 & 0x87878787u;
-			acc1 = fitq_fma_u8x4(xv1, (y1_1 + (y1_1 << 4)) + r1_1, centre, acc1);
+			acc1 = fitq_fma_u8x4(xv1, fitq_swar_syav(x1_1, syav_k), centre, acc1);
 		}
 		if (jt < n_ktiles) {
 			const uint32_t a0 = tp[wi0];
@@ -612,12 +673,8 @@ __device__ __forceinline__ float2 fitq_dot_packed_lane2(const uint32_t *tp,
 			const uint32_t x0 = (bo == 0u) ? a0 : ((a0 << bo) | (tp[wn0] >> rsh));
 			const uint32_t x1 = (bo == 0u) ? a1 : ((a1 << bo) | (tp[wn1] >> rsh));
 			const float4   xv = x4[(jt << 2) | cg];
-			const uint32_t r0 = x0 * syav_k;
-			const uint32_t y0 = r0 & 0x87878787u;
-			acc0 = fitq_fma_u8x4(xv, (y0 + (y0 << 4)) + r0, centre, acc0);
-			const uint32_t r1 = x1 * syav_k;
-			const uint32_t y1 = r1 & 0x87878787u;
-			acc1 = fitq_fma_u8x4(xv, (y1 + (y1 << 4)) + r1, centre, acc1);
+			acc0 = fitq_fma_u8x4(xv, fitq_swar_syav(x0, syav_k), centre, acc0);
+			acc1 = fitq_fma_u8x4(xv, fitq_swar_syav(x1, syav_k), centre, acc1);
 		}
 		return make_float2(acc0, acc1);
 	} else if constexpr (CODE == FITQ_CODE_T3P5) {
@@ -657,27 +714,16 @@ __device__ __forceinline__ float2 fitq_dot_packed_lane2(const uint32_t *tp,
 
 			const uint32_t x0_0 = (bo <= 8u) ? ((a0_0 >> (8u - bo)) & 0xFFFFFFu)
 							 : (((a0_0 << (bo - 8u)) | (b0_0 >> (40u - bo))) & 0xFFFFFFu);
-			const uint32_t A0_0 = x0_0 * k0_c;
-			const uint32_t c0_0 = (A0_0 & 0x0F0F0F0Fu) + ((A0_0 >> 4) & 0x0F0F0F0Fu);
-			acc0 = fitq_fma_u8x4(xv0, c0_0 + (((f0_0 >> fsh) & 0x03030303u) << 2), centre, acc0);
-
+			acc0 = fitq_fma_u8x4(xv0, fitq_swar_q2_coarse(x0_0, k0_c) + (((f0_0 >> fsh) & 0x03030303u) << 2), centre, acc0);
 			const uint32_t x1_0 = (bo <= 8u) ? ((a1_0 >> (8u - bo)) & 0xFFFFFFu)
 							 : (((a1_0 << (bo - 8u)) | (b1_0 >> (40u - bo))) & 0xFFFFFFu);
-			const uint32_t A1_0 = x1_0 * k0_c;
-			const uint32_t c1_0 = (A1_0 & 0x0F0F0F0Fu) + ((A1_0 >> 4) & 0x0F0F0F0Fu);
-			acc1 = fitq_fma_u8x4(xv0, c1_0 + (((f1_0 >> fsh) & 0x03030303u) << 2), centre, acc1);
-
+			acc1 = fitq_fma_u8x4(xv0, fitq_swar_q2_coarse(x1_0, k0_c) + (((f1_0 >> fsh) & 0x03030303u) << 2), centre, acc1);
 			const uint32_t x0_1 = (bo <= 8u) ? ((a0_1 >> (8u - bo)) & 0xFFFFFFu)
 							 : (((a0_1 << (bo - 8u)) | (b0_1 >> (40u - bo))) & 0xFFFFFFu);
-			const uint32_t A0_1 = x0_1 * k0_c;
-			const uint32_t c0_1 = (A0_1 & 0x0F0F0F0Fu) + ((A0_1 >> 4) & 0x0F0F0F0Fu);
-			acc0 = fitq_fma_u8x4(xv1, c0_1 + (((f0_1 >> fsh) & 0x03030303u) << 2), centre, acc0);
-
+			acc0 = fitq_fma_u8x4(xv1, fitq_swar_q2_coarse(x0_1, k0_c) + (((f0_1 >> fsh) & 0x03030303u) << 2), centre, acc0);
 			const uint32_t x1_1 = (bo <= 8u) ? ((a1_1 >> (8u - bo)) & 0xFFFFFFu)
 							 : (((a1_1 << (bo - 8u)) | (b1_1 >> (40u - bo))) & 0xFFFFFFu);
-			const uint32_t A1_1 = x1_1 * k0_c;
-			const uint32_t c1_1 = (A1_1 & 0x0F0F0F0Fu) + ((A1_1 >> 4) & 0x0F0F0F0Fu);
-			acc1 = fitq_fma_u8x4(xv1, c1_1 + (((f1_1 >> fsh) & 0x03030303u) << 2), centre, acc1);
+			acc1 = fitq_fma_u8x4(xv1, fitq_swar_q2_coarse(x1_1, k0_c) + (((f1_1 >> fsh) & 0x03030303u) << 2), centre, acc1);
 		}
 		if (jt < n_ktiles) {
 			const uint32_t a0 = tp[wi0];
@@ -687,12 +733,8 @@ __device__ __forceinline__ float2 fitq_dot_packed_lane2(const uint32_t *tp,
 			const uint32_t x1 = (bo <= 8u) ? ((a1 >> (8u - bo)) & 0xFFFFFFu)
 						       : (((a1 << (bo - 8u)) | (tp[wn1] >> (40u - bo))) & 0xFFFFFFu);
 			const float4   xv = x4[(jt << 2) | cg];
-			const uint32_t A0 = x0 * k0_c;
-			const uint32_t c0 = (A0 & 0x0F0F0F0Fu) + ((A0 >> 4) & 0x0F0F0F0Fu);
-			acc0 = fitq_fma_u8x4(xv, c0 + (((tp[fi0] >> fsh) & 0x03030303u) << 2), centre, acc0);
-			const uint32_t A1 = x1 * k0_c;
-			const uint32_t c1 = (A1 & 0x0F0F0F0Fu) + ((A1 >> 4) & 0x0F0F0F0Fu);
-			acc1 = fitq_fma_u8x4(xv, c1 + (((tp[fi1] >> fsh) & 0x03030303u) << 2), centre, acc1);
+			acc0 = fitq_fma_u8x4(xv, fitq_swar_q2_coarse(x0, k0_c) + (((tp[fi0] >> fsh) & 0x03030303u) << 2), centre, acc0);
+			acc1 = fitq_fma_u8x4(xv, fitq_swar_q2_coarse(x1, k0_c) + (((tp[fi1] >> fsh) & 0x03030303u) << 2), centre, acc1);
 		}
 		return make_float2(acc0, acc1);
 	} else {
@@ -740,24 +782,13 @@ __device__ __forceinline__ float2 fitq_dot_packed_lane2(const uint32_t *tp,
 				const float4    xv1  = x4[((jt + n_sg) << 2) | cg];
 
 				const uint32_t x0_0 = (bo == 0u) ? a0_0 : ((a0_0 << bo) | (b0_0 >> rsh));
-				const uint32_t A0_0 = x0_0 * k0_c, B0_0 = x0_0 * k1_c;
-				const uint32_t c0_0 = (A0_0 & 0x0F0F0F0Fu) + ((A0_0 >> 4) & 0x0F0F0F0Fu) + (B0_0 & 0x0F0F0F0Fu);
-				acc0 = fitq_fma_u8x4(xv0, c0_0 + (((f0_0 >> fsh) & 0x03030303u) << 2), centre, acc0);
-
+				acc0 = fitq_fma_u8x4(xv0, fitq_swar_q3_coarse(x0_0, k0_c, k1_c) + (((f0_0 >> fsh) & 0x03030303u) << 2), centre, acc0);
 				const uint32_t x1_0 = (bo == 0u) ? a1_0 : ((a1_0 << bo) | (b1_0 >> rsh));
-				const uint32_t A1_0 = x1_0 * k0_c, B1_0 = x1_0 * k1_c;
-				const uint32_t c1_0 = (A1_0 & 0x0F0F0F0Fu) + ((A1_0 >> 4) & 0x0F0F0F0Fu) + (B1_0 & 0x0F0F0F0Fu);
-				acc1 = fitq_fma_u8x4(xv0, c1_0 + (((f1_0 >> fsh) & 0x03030303u) << 2), centre, acc1);
-
+				acc1 = fitq_fma_u8x4(xv0, fitq_swar_q3_coarse(x1_0, k0_c, k1_c) + (((f1_0 >> fsh) & 0x03030303u) << 2), centre, acc1);
 				const uint32_t x0_1 = (bo == 0u) ? a0_1 : ((a0_1 << bo) | (b0_1 >> rsh));
-				const uint32_t A0_1 = x0_1 * k0_c, B0_1 = x0_1 * k1_c;
-				const uint32_t c0_1 = (A0_1 & 0x0F0F0F0Fu) + ((A0_1 >> 4) & 0x0F0F0F0Fu) + (B0_1 & 0x0F0F0F0Fu);
-				acc0 = fitq_fma_u8x4(xv1, c0_1 + (((f0_1 >> fsh) & 0x03030303u) << 2), centre, acc0);
-
+				acc0 = fitq_fma_u8x4(xv1, fitq_swar_q3_coarse(x0_1, k0_c, k1_c) + (((f0_1 >> fsh) & 0x03030303u) << 2), centre, acc0);
 				const uint32_t x1_1 = (bo == 0u) ? a1_1 : ((a1_1 << bo) | (b1_1 >> rsh));
-				const uint32_t A1_1 = x1_1 * k0_c, B1_1 = x1_1 * k1_c;
-				const uint32_t c1_1 = (A1_1 & 0x0F0F0F0Fu) + ((A1_1 >> 4) & 0x0F0F0F0Fu) + (B1_1 & 0x0F0F0F0Fu);
-				acc1 = fitq_fma_u8x4(xv1, c1_1 + (((f1_1 >> fsh) & 0x03030303u) << 2), centre, acc1);
+				acc1 = fitq_fma_u8x4(xv1, fitq_swar_q3_coarse(x1_1, k0_c, k1_c) + (((f1_1 >> fsh) & 0x03030303u) << 2), centre, acc1);
 			}
 			if (jt < n_ktiles) {
 				const uint32_t a0 = tp[wi0];
@@ -765,84 +796,50 @@ __device__ __forceinline__ float2 fitq_dot_packed_lane2(const uint32_t *tp,
 				const uint32_t x0 = (bo == 0u) ? a0 : ((a0 << bo) | (tp[wn0] >> rsh));
 				const uint32_t x1 = (bo == 0u) ? a1 : ((a1 << bo) | (tp[wn1] >> rsh));
 				const float4   xv = x4[(jt << 2) | cg];
-				const uint32_t A0 = x0 * k0_c, B0 = x0 * k1_c;
-				const uint32_t c0 = (A0 & 0x0F0F0F0Fu) + ((A0 >> 4) & 0x0F0F0F0Fu) + (B0 & 0x0F0F0F0Fu);
-				acc0 = fitq_fma_u8x4(xv, c0 + (((tp[fi0] >> fsh) & 0x03030303u) << 2), centre, acc0);
-				const uint32_t A1 = x1 * k0_c, B1 = x1 * k1_c;
-				const uint32_t c1 = (A1 & 0x0F0F0F0Fu) + ((A1 >> 4) & 0x0F0F0F0Fu) + (B1 & 0x0F0F0F0Fu);
-				acc1 = fitq_fma_u8x4(xv, c1 + (((tp[fi1] >> fsh) & 0x03030303u) << 2), centre, acc1);
+				acc0 = fitq_fma_u8x4(xv, fitq_swar_q3_coarse(x0, k0_c, k1_c) + (((tp[fi0] >> fsh) & 0x03030303u) << 2), centre, acc0);
+				acc1 = fitq_fma_u8x4(xv, fitq_swar_q3_coarse(x1, k0_c, k1_c) + (((tp[fi1] >> fsh) & 0x03030303u) << 2), centre, acc1);
 			}
 			return make_float2(acc0, acc1);
 		} else if constexpr (CODE == FITQ_CODE_T5) {
-			const uint32_t g  = step0 >> 3;
-			const uint32_t s  = step0 & 7u;
-			const uint32_t fb = 16u + 3u * g;
-			uint32_t fi0 = fb, sh0 = 0u, m0 = 0x07070707u;
-			uint32_t fi1 = fb, sh1 = 0u, m1 = 0u;
-			if (s == 1u) {
-				sh0 = 3u;
-			} else if (s == 2u) {
-				fi0 = fb + 1u;
-			} else if (s == 3u) {
-				fi0 = fb + 1u; sh0 = 3u;
-			} else if (s == 4u) {
-				fi0 = fb + 2u;
-			} else if (s == 5u) {
-				fi0 = fb + 2u; sh0 = 3u;
-			} else if (s == 6u) {
-				sh0 = 6u; m0 = 0x03030303u;
-				fi1 = fb + 1u; sh1 = 4u; m1 = 0x04040404u;
-			} else if (s == 7u) {
-				fi0 = fb + 1u; sh0 = 7u; m0 = 0x01010101u;
-				fi1 = fb + 2u; sh1 = 5u; m1 = 0x06060606u;
-			}
-			const bool     two_words = (s >= 6u);
-			const uint32_t fi0_r1    = fi0 + 12u;
-			const uint32_t fi1_r1    = fi1 + 12u;
+			const FitqHipT5FinePlan fp     = fitq_t5_fine_plan(step0);
+			const uint32_t          fi0_r1 = fp.fi0 + 12u;
+			const uint32_t          fi1_r1 = fp.fi1 + 12u;
 			for (; jt + n_sg < n_ktiles; jt += jt_step, tp += step2_w) {
 				const uint32_t *tp1  = tp + step1_w;
 				const uint32_t  a0_0 = tp[wi0];
 				const uint32_t  a1_0 = tp[wi1];
 				const uint32_t  b0_0 = (bo == 0u) ? 0u : tp[wn0];
 				const uint32_t  b1_0 = (bo == 0u) ? 0u : tp[wn1];
-				const uint32_t  f0a  = tp[fi0];
-				const uint32_t  f0b  = two_words ? tp[fi1] : 0u;
+				const uint32_t  f0a  = tp[fp.fi0];
+				const uint32_t  f0b  = fp.two_words ? tp[fp.fi1] : 0u;
 				const uint32_t  f1a  = tp[fi0_r1];
-				const uint32_t  f1b  = two_words ? tp[fi1_r1] : 0u;
+				const uint32_t  f1b  = fp.two_words ? tp[fi1_r1] : 0u;
 				const float4    xv0  = x4[(jt << 2) | cg];
 				const uint32_t  a0_1 = tp1[wi0];
 				const uint32_t  a1_1 = tp1[wi1];
 				const uint32_t  b0_1 = (bo == 0u) ? 0u : tp1[wn0];
 				const uint32_t  b1_1 = (bo == 0u) ? 0u : tp1[wn1];
-				const uint32_t  g0a  = tp1[fi0];
-				const uint32_t  g0b  = two_words ? tp1[fi1] : 0u;
+				const uint32_t  g0a  = tp1[fp.fi0];
+				const uint32_t  g0b  = fp.two_words ? tp1[fp.fi1] : 0u;
 				const uint32_t  g1a  = tp1[fi0_r1];
-				const uint32_t  g1b  = two_words ? tp1[fi1_r1] : 0u;
+				const uint32_t  g1b  = fp.two_words ? tp1[fi1_r1] : 0u;
 				const float4    xv1  = x4[((jt + n_sg) << 2) | cg];
 
-				const uint32_t x0_0 = (bo == 0u) ? a0_0 : ((a0_0 << bo) | (b0_0 >> rsh));
-				const uint32_t A0_0 = x0_0 * k0_c, B0_0 = x0_0 * k1_c;
-				const uint32_t c0_0 = (A0_0 & 0x0F0F0F0Fu) + ((A0_0 >> 4) & 0x0F0F0F0Fu) + (B0_0 & 0x0F0F0F0Fu);
-				const uint32_t fv0_0 = ((f0a >> sh0) & m0) | (two_words ? ((f0b >> sh1) & m1) : 0u);
-				acc0 = fitq_fma_u8x4(xv0, (c0_0 << 2) + 7u * fv0_0, centre, acc0);
+				const uint32_t x0_0  = (bo == 0u) ? a0_0 : ((a0_0 << bo) | (b0_0 >> rsh));
+				const uint32_t fv0_0 = ((f0a >> fp.sh0) & fp.m0) | (fp.two_words ? ((f0b >> fp.sh1) & fp.m1) : 0u);
+				acc0 = fitq_fma_u8x4(xv0, (fitq_swar_q3_coarse(x0_0, k0_c, k1_c) << 2) + 7u * fv0_0, centre, acc0);
 
-				const uint32_t x1_0 = (bo == 0u) ? a1_0 : ((a1_0 << bo) | (b1_0 >> rsh));
-				const uint32_t A1_0 = x1_0 * k0_c, B1_0 = x1_0 * k1_c;
-				const uint32_t c1_0 = (A1_0 & 0x0F0F0F0Fu) + ((A1_0 >> 4) & 0x0F0F0F0Fu) + (B1_0 & 0x0F0F0F0Fu);
-				const uint32_t fv1_0 = ((f1a >> sh0) & m0) | (two_words ? ((f1b >> sh1) & m1) : 0u);
-				acc1 = fitq_fma_u8x4(xv0, (c1_0 << 2) + 7u * fv1_0, centre, acc1);
+				const uint32_t x1_0  = (bo == 0u) ? a1_0 : ((a1_0 << bo) | (b1_0 >> rsh));
+				const uint32_t fv1_0 = ((f1a >> fp.sh0) & fp.m0) | (fp.two_words ? ((f1b >> fp.sh1) & fp.m1) : 0u);
+				acc1 = fitq_fma_u8x4(xv0, (fitq_swar_q3_coarse(x1_0, k0_c, k1_c) << 2) + 7u * fv1_0, centre, acc1);
 
-				const uint32_t x0_1 = (bo == 0u) ? a0_1 : ((a0_1 << bo) | (b0_1 >> rsh));
-				const uint32_t A0_1 = x0_1 * k0_c, B0_1 = x0_1 * k1_c;
-				const uint32_t c0_1 = (A0_1 & 0x0F0F0F0Fu) + ((A0_1 >> 4) & 0x0F0F0F0Fu) + (B0_1 & 0x0F0F0F0Fu);
-				const uint32_t fv0_1 = ((g0a >> sh0) & m0) | (two_words ? ((g0b >> sh1) & m1) : 0u);
-				acc0 = fitq_fma_u8x4(xv1, (c0_1 << 2) + 7u * fv0_1, centre, acc0);
+				const uint32_t x0_1  = (bo == 0u) ? a0_1 : ((a0_1 << bo) | (b0_1 >> rsh));
+				const uint32_t fv0_1 = ((g0a >> fp.sh0) & fp.m0) | (fp.two_words ? ((g0b >> fp.sh1) & fp.m1) : 0u);
+				acc0 = fitq_fma_u8x4(xv1, (fitq_swar_q3_coarse(x0_1, k0_c, k1_c) << 2) + 7u * fv0_1, centre, acc0);
 
-				const uint32_t x1_1 = (bo == 0u) ? a1_1 : ((a1_1 << bo) | (b1_1 >> rsh));
-				const uint32_t A1_1 = x1_1 * k0_c, B1_1 = x1_1 * k1_c;
-				const uint32_t c1_1 = (A1_1 & 0x0F0F0F0Fu) + ((A1_1 >> 4) & 0x0F0F0F0Fu) + (B1_1 & 0x0F0F0F0Fu);
-				const uint32_t fv1_1 = ((g1a >> sh0) & m0) | (two_words ? ((g1b >> sh1) & m1) : 0u);
-				acc1 = fitq_fma_u8x4(xv1, (c1_1 << 2) + 7u * fv1_1, centre, acc1);
+				const uint32_t x1_1  = (bo == 0u) ? a1_1 : ((a1_1 << bo) | (b1_1 >> rsh));
+				const uint32_t fv1_1 = ((g1a >> fp.sh0) & fp.m0) | (fp.two_words ? ((g1b >> fp.sh1) & fp.m1) : 0u);
+				acc1 = fitq_fma_u8x4(xv1, (fitq_swar_q3_coarse(x1_1, k0_c, k1_c) << 2) + 7u * fv1_1, centre, acc1);
 			}
 			if (jt < n_ktiles) {
 				const uint32_t a0  = tp[wi0];
@@ -850,16 +847,12 @@ __device__ __forceinline__ float2 fitq_dot_packed_lane2(const uint32_t *tp,
 				const uint32_t x0  = (bo == 0u) ? a0 : ((a0 << bo) | (tp[wn0] >> rsh));
 				const uint32_t x1  = (bo == 0u) ? a1 : ((a1 << bo) | (tp[wn1] >> rsh));
 				const float4   xv  = x4[(jt << 2) | cg];
-				const uint32_t A0  = x0 * k0_c, B0 = x0 * k1_c;
-				const uint32_t c0  = (A0 & 0x0F0F0F0Fu) + ((A0 >> 4) & 0x0F0F0F0Fu) + (B0 & 0x0F0F0F0Fu);
-				uint32_t       fv0 = (tp[fi0] >> sh0) & m0;
-				if (two_words) fv0 |= (tp[fi1] >> sh1) & m1;
-				acc0 = fitq_fma_u8x4(xv, (c0 << 2) + 7u * fv0, centre, acc0);
-				const uint32_t A1  = x1 * k0_c, B1 = x1 * k1_c;
-				const uint32_t c1  = (A1 & 0x0F0F0F0Fu) + ((A1 >> 4) & 0x0F0F0F0Fu) + (B1 & 0x0F0F0F0Fu);
-				uint32_t       fv1 = (tp[fi0_r1] >> sh0) & m0;
-				if (two_words) fv1 |= (tp[fi1_r1] >> sh1) & m1;
-				acc1 = fitq_fma_u8x4(xv, (c1 << 2) + 7u * fv1, centre, acc1);
+				uint32_t       fv0 = (tp[fp.fi0] >> fp.sh0) & fp.m0;
+				if (fp.two_words) fv0 |= (tp[fp.fi1] >> fp.sh1) & fp.m1;
+				acc0 = fitq_fma_u8x4(xv, (fitq_swar_q3_coarse(x0, k0_c, k1_c) << 2) + 7u * fv0, centre, acc0);
+				uint32_t       fv1 = (tp[fi0_r1] >> fp.sh0) & fp.m0;
+				if (fp.two_words) fv1 |= (tp[fi1_r1] >> fp.sh1) & fp.m1;
+				acc1 = fitq_fma_u8x4(xv, (fitq_swar_q3_coarse(x1, k0_c, k1_c) << 2) + 7u * fv1, centre, acc1);
 			}
 			return make_float2(acc0, acc1);
 		} else {
@@ -885,24 +878,13 @@ __device__ __forceinline__ float2 fitq_dot_packed_lane2(const uint32_t *tp,
 				const float4    xv1  = x4[((jt + n_sg) << 2) | cg];
 
 				const uint32_t x0_0 = (bo == 0u) ? a0_0 : ((a0_0 << bo) | (b0_0 >> rsh));
-				const uint32_t A0_0 = x0_0 * k0_c, B0_0 = x0_0 * k1_c;
-				const uint32_t c0_0 = (A0_0 & 0x0F0F0F0Fu) + ((A0_0 >> 4) & 0x0F0F0F0Fu) + (B0_0 & 0x0F0F0F0Fu);
-				acc0 = fitq_fma_u8x4(xv0, (c0_0 << 2) + 3u * ((f0_0 >> fsh) & 0x0F0F0F0Fu), centre, acc0);
-
+				acc0 = fitq_fma_u8x4(xv0, (fitq_swar_q3_coarse(x0_0, k0_c, k1_c) << 2) + 3u * ((f0_0 >> fsh) & 0x0F0F0F0Fu), centre, acc0);
 				const uint32_t x1_0 = (bo == 0u) ? a1_0 : ((a1_0 << bo) | (b1_0 >> rsh));
-				const uint32_t A1_0 = x1_0 * k0_c, B1_0 = x1_0 * k1_c;
-				const uint32_t c1_0 = (A1_0 & 0x0F0F0F0Fu) + ((A1_0 >> 4) & 0x0F0F0F0Fu) + (B1_0 & 0x0F0F0F0Fu);
-				acc1 = fitq_fma_u8x4(xv0, (c1_0 << 2) + 3u * ((f1_0 >> fsh) & 0x0F0F0F0Fu), centre, acc1);
-
+				acc1 = fitq_fma_u8x4(xv0, (fitq_swar_q3_coarse(x1_0, k0_c, k1_c) << 2) + 3u * ((f1_0 >> fsh) & 0x0F0F0F0Fu), centre, acc1);
 				const uint32_t x0_1 = (bo == 0u) ? a0_1 : ((a0_1 << bo) | (b0_1 >> rsh));
-				const uint32_t A0_1 = x0_1 * k0_c, B0_1 = x0_1 * k1_c;
-				const uint32_t c0_1 = (A0_1 & 0x0F0F0F0Fu) + ((A0_1 >> 4) & 0x0F0F0F0Fu) + (B0_1 & 0x0F0F0F0Fu);
-				acc0 = fitq_fma_u8x4(xv1, (c0_1 << 2) + 3u * ((f0_1 >> fsh) & 0x0F0F0F0Fu), centre, acc0);
-
+				acc0 = fitq_fma_u8x4(xv1, (fitq_swar_q3_coarse(x0_1, k0_c, k1_c) << 2) + 3u * ((f0_1 >> fsh) & 0x0F0F0F0Fu), centre, acc0);
 				const uint32_t x1_1 = (bo == 0u) ? a1_1 : ((a1_1 << bo) | (b1_1 >> rsh));
-				const uint32_t A1_1 = x1_1 * k0_c, B1_1 = x1_1 * k1_c;
-				const uint32_t c1_1 = (A1_1 & 0x0F0F0F0Fu) + ((A1_1 >> 4) & 0x0F0F0F0Fu) + (B1_1 & 0x0F0F0F0Fu);
-				acc1 = fitq_fma_u8x4(xv1, (c1_1 << 2) + 3u * ((f1_1 >> fsh) & 0x0F0F0F0Fu), centre, acc1);
+				acc1 = fitq_fma_u8x4(xv1, (fitq_swar_q3_coarse(x1_1, k0_c, k1_c) << 2) + 3u * ((f1_1 >> fsh) & 0x0F0F0F0Fu), centre, acc1);
 			}
 			if (jt < n_ktiles) {
 				const uint32_t a0 = tp[wi0];
@@ -910,12 +892,8 @@ __device__ __forceinline__ float2 fitq_dot_packed_lane2(const uint32_t *tp,
 				const uint32_t x0 = (bo == 0u) ? a0 : ((a0 << bo) | (tp[wn0] >> rsh));
 				const uint32_t x1 = (bo == 0u) ? a1 : ((a1 << bo) | (tp[wn1] >> rsh));
 				const float4   xv = x4[(jt << 2) | cg];
-				const uint32_t A0 = x0 * k0_c, B0 = x0 * k1_c;
-				const uint32_t c0 = (A0 & 0x0F0F0F0Fu) + ((A0 >> 4) & 0x0F0F0F0Fu) + (B0 & 0x0F0F0F0Fu);
-				acc0 = fitq_fma_u8x4(xv, (c0 << 2) + 3u * ((tp[fi0] >> fsh) & 0x0F0F0F0Fu), centre, acc0);
-				const uint32_t A1 = x1 * k0_c, B1 = x1 * k1_c;
-				const uint32_t c1 = (A1 & 0x0F0F0F0Fu) + ((A1 >> 4) & 0x0F0F0F0Fu) + (B1 & 0x0F0F0F0Fu);
-				acc1 = fitq_fma_u8x4(xv, (c1 << 2) + 3u * ((tp[fi1] >> fsh) & 0x0F0F0F0Fu), centre, acc1);
+				acc0 = fitq_fma_u8x4(xv, (fitq_swar_q3_coarse(x0, k0_c, k1_c) << 2) + 3u * ((tp[fi0] >> fsh) & 0x0F0F0F0Fu), centre, acc0);
+				acc1 = fitq_fma_u8x4(xv, (fitq_swar_q3_coarse(x1, k0_c, k1_c) << 2) + 3u * ((tp[fi1] >> fsh) & 0x0F0F0F0Fu), centre, acc1);
 			}
 			return make_float2(acc0, acc1);
 		}
@@ -996,35 +974,17 @@ __device__ __forceinline__ void fitq_dot_16rows_wg(const uint8_t  *W,
 				const uchar4 u0_1 = rp4_0[g + g_step1];
 				const uchar4 u1_1 = rp4_1[g + g_step1];
 				const float4 xv1  = x4[g + g_step1];
-				acc.x = fmaf(xv0.x, static_cast<float>(static_cast<int32_t>(u0_0.x) - 128), acc.x);
-				acc.x = fmaf(xv0.y, static_cast<float>(static_cast<int32_t>(u0_0.y) - 128), acc.x);
-				acc.x = fmaf(xv0.z, static_cast<float>(static_cast<int32_t>(u0_0.z) - 128), acc.x);
-				acc.x = fmaf(xv0.w, static_cast<float>(static_cast<int32_t>(u0_0.w) - 128), acc.x);
-				acc.y = fmaf(xv0.x, static_cast<float>(static_cast<int32_t>(u1_0.x) - 128), acc.y);
-				acc.y = fmaf(xv0.y, static_cast<float>(static_cast<int32_t>(u1_0.y) - 128), acc.y);
-				acc.y = fmaf(xv0.z, static_cast<float>(static_cast<int32_t>(u1_0.z) - 128), acc.y);
-				acc.y = fmaf(xv0.w, static_cast<float>(static_cast<int32_t>(u1_0.w) - 128), acc.y);
-				acc.x = fmaf(xv1.x, static_cast<float>(static_cast<int32_t>(u0_1.x) - 128), acc.x);
-				acc.x = fmaf(xv1.y, static_cast<float>(static_cast<int32_t>(u0_1.y) - 128), acc.x);
-				acc.x = fmaf(xv1.z, static_cast<float>(static_cast<int32_t>(u0_1.z) - 128), acc.x);
-				acc.x = fmaf(xv1.w, static_cast<float>(static_cast<int32_t>(u0_1.w) - 128), acc.x);
-				acc.y = fmaf(xv1.x, static_cast<float>(static_cast<int32_t>(u1_1.x) - 128), acc.y);
-				acc.y = fmaf(xv1.y, static_cast<float>(static_cast<int32_t>(u1_1.y) - 128), acc.y);
-				acc.y = fmaf(xv1.z, static_cast<float>(static_cast<int32_t>(u1_1.z) - 128), acc.y);
-				acc.y = fmaf(xv1.w, static_cast<float>(static_cast<int32_t>(u1_1.w) - 128), acc.y);
+				acc.x = fitq_fma_plain8x4(xv0, u0_0, acc.x);
+				acc.y = fitq_fma_plain8x4(xv0, u1_0, acc.y);
+				acc.x = fitq_fma_plain8x4(xv1, u0_1, acc.x);
+				acc.y = fitq_fma_plain8x4(xv1, u1_1, acc.y);
 			}
 			if (g < n_vec4) {
 				const uchar4 u0 = rp4_0[g];
 				const uchar4 u1 = rp4_1[g];
 				const float4 xv = x4[g];
-				acc.x = fmaf(xv.x, static_cast<float>(static_cast<int32_t>(u0.x) - 128), acc.x);
-				acc.x = fmaf(xv.y, static_cast<float>(static_cast<int32_t>(u0.y) - 128), acc.x);
-				acc.x = fmaf(xv.z, static_cast<float>(static_cast<int32_t>(u0.z) - 128), acc.x);
-				acc.x = fmaf(xv.w, static_cast<float>(static_cast<int32_t>(u0.w) - 128), acc.x);
-				acc.y = fmaf(xv.x, static_cast<float>(static_cast<int32_t>(u1.x) - 128), acc.y);
-				acc.y = fmaf(xv.y, static_cast<float>(static_cast<int32_t>(u1.y) - 128), acc.y);
-				acc.y = fmaf(xv.z, static_cast<float>(static_cast<int32_t>(u1.z) - 128), acc.y);
-				acc.y = fmaf(xv.w, static_cast<float>(static_cast<int32_t>(u1.w) - 128), acc.y);
+				acc.x = fitq_fma_plain8x4(xv, u0, acc.x);
+				acc.y = fitq_fma_plain8x4(xv, u1, acc.y);
 			}
 		} else {
 			for (uint32_t g = (sg << 2) | cg; g < n_vec4; g += g_step1) {
@@ -1032,14 +992,8 @@ __device__ __forceinline__ void fitq_dot_16rows_wg(const uint8_t  *W,
 				const uchar4   u1 = rp4_1[g];
 				const uint32_t k  = g << 2;
 				const float4   xv = make_float4(x_rot[k + 0u], x_rot[k + 1u], x_rot[k + 2u], x_rot[k + 3u]);
-				acc.x = fmaf(xv.x, static_cast<float>(static_cast<int32_t>(u0.x) - 128), acc.x);
-				acc.x = fmaf(xv.y, static_cast<float>(static_cast<int32_t>(u0.y) - 128), acc.x);
-				acc.x = fmaf(xv.z, static_cast<float>(static_cast<int32_t>(u0.z) - 128), acc.x);
-				acc.x = fmaf(xv.w, static_cast<float>(static_cast<int32_t>(u0.w) - 128), acc.x);
-				acc.y = fmaf(xv.x, static_cast<float>(static_cast<int32_t>(u1.x) - 128), acc.y);
-				acc.y = fmaf(xv.y, static_cast<float>(static_cast<int32_t>(u1.y) - 128), acc.y);
-				acc.y = fmaf(xv.z, static_cast<float>(static_cast<int32_t>(u1.z) - 128), acc.y);
-				acc.y = fmaf(xv.w, static_cast<float>(static_cast<int32_t>(u1.w) - 128), acc.y);
+				acc.x = fitq_fma_plain8x4(xv, u0, acc.x);
+				acc.y = fitq_fma_plain8x4(xv, u1, acc.y);
 			}
 		}
 	}
@@ -1129,43 +1083,21 @@ __device__ __forceinline__ float fitq_dot_row_wave32(const uint8_t  *W,
 	}
 
 	const float centre = fitq_centre_f32(code);
-	if (kind == FITQ_KIND_PACKEDROW) {
-		const uint32_t *rw          = reinterpret_cast<const uint32_t *>(W + static_cast<uint64_t>(row) * w_row_bytes);
-		const uint32_t  total_steps = K >> 2;
-		float           acc         = 0.0f;
-		for (uint32_t g = lane; g < total_steps; g += 32u) {
-			const uint32_t  k           = g << 2;
-			const uint32_t  piece_idx   = k >> 8;
-			const uint32_t  in_piece    = k & 255u;
-			const uint32_t  piece_start = piece_idx << 8;
-			const uint32_t  piece_vals  = min(256u, K - piece_start);
-			const uint32_t *wp          = rw + static_cast<uint64_t>(piece_idx) * w_words;
-			const uint32_t  step        = in_piece >> 2;
-			const uint32_t  qw          = (piece_vals == 256u)
-							      ? fitq_decode_tile_step(wp, code, step)
-							      : fitq_decode_ring_step(wp, code, piece_vals, step);
-			acc = fmaf(x_rot[k + 0u], static_cast<float>(qw & 0xFFu)         - centre, acc);
-			acc = fmaf(x_rot[k + 1u], static_cast<float>((qw >> 8) & 0xFFu)  - centre, acc);
-			acc = fmaf(x_rot[k + 2u], static_cast<float>((qw >> 16) & 0xFFu) - centre, acc);
-			acc = fmaf(x_rot[k + 3u], static_cast<float>((qw >> 24) & 0xFFu) - centre, acc);
-		}
-		return (wave32_sum(acc) * unit_f32) * sr;
-	}
-
-	/* FITQ_KIND_PACKED: 16x16 row-major trellis tiles */
-	const uint32_t tr          = row >> 4;
-	const uint32_t lr          = row & 15u;
-	const uint32_t n_ktiles    = K >> 4;
-	const uint32_t total_steps = n_ktiles << 2;
-	const uint8_t *strip       = W + static_cast<uint64_t>(tr) * w_row_bytes;
-	float          acc         = 0.0f;
+	/* FITQ_KIND_PACKEDROW (Packed & Plain8 take the 16-row path in matmul_fitq_gemv). */
+	const uint32_t *rw          = reinterpret_cast<const uint32_t *>(W + static_cast<uint64_t>(row) * w_row_bytes);
+	const uint32_t  total_steps = K >> 2;
+	float           acc         = 0.0f;
 	for (uint32_t g = lane; g < total_steps; g += 32u) {
-		const uint32_t  jt   = g >> 2;
-		const uint32_t  cg   = g & 3u;
-		const uint32_t  step = (lr << 2) | cg;
-		const uint32_t *tp   = reinterpret_cast<const uint32_t *>(strip + static_cast<uint64_t>(jt) * w_words * 4ull);
-		const uint32_t  qw   = fitq_decode_tile_step(tp, code, step);
-		const uint32_t  k    = (jt << 4) + (cg << 2);
+		const uint32_t  k           = g << 2;
+		const uint32_t  piece_idx   = k >> 8;
+		const uint32_t  in_piece    = k & 255u;
+		const uint32_t  piece_start = piece_idx << 8;
+		const uint32_t  piece_vals  = min(256u, K - piece_start);
+		const uint32_t *wp          = rw + static_cast<uint64_t>(piece_idx) * w_words;
+		const uint32_t  step        = in_piece >> 2;
+		const uint32_t  qw          = (piece_vals == 256u)
+						      ? fitq_decode_tile_step(wp, code, step)
+						      : fitq_decode_ring_step(wp, code, piece_vals, step);
 		acc = fmaf(x_rot[k + 0u], static_cast<float>(qw & 0xFFu)         - centre, acc);
 		acc = fmaf(x_rot[k + 1u], static_cast<float>((qw >> 8) & 0xFFu)  - centre, acc);
 		acc = fmaf(x_rot[k + 2u], static_cast<float>((qw >> 16) & 0xFFu) - centre, acc);
@@ -1178,7 +1110,6 @@ extern "C" __global__ __launch_bounds__(128) void matmul_fitq_gemv(
 	const float    *X_rot,
 	const uint8_t  *W,
 	const uint16_t *s_row,
-	const uint32_t *out_signs,
 	const float    *bias,
 	float          *Y,
 	uint32_t        n_tokens,
@@ -1190,11 +1121,8 @@ extern "C" __global__ __launch_bounds__(128) void matmul_fitq_gemv(
 	uint32_t        rot_out,
 	uint32_t        w_words,
 	float           unit_f32,
-	uint32_t        has_bias,
-	uint32_t        out_signs_phase)
+	uint32_t        has_bias)
 {
-	(void)out_signs;
-	(void)out_signs_phase;
 	const uint32_t tok = blockIdx.y;
 	if (tok >= n_tokens)
 		return;
@@ -1207,7 +1135,7 @@ extern "C" __global__ __launch_bounds__(128) void matmul_fitq_gemv(
 	const uint32_t add_bias_now = (rot_out <= 1u) ? has_bias : 0u;
 
 	__shared__ float sh_acc[64];
-	if (kind == FITQ_KIND_PACKED) {
+	if (kind == FITQ_KIND_PACKED || kind == FITQ_KIND_PLAIN8) {
 		const uint32_t row0 = blockIdx.x * 16u;
 		if (row0 >= R)
 			return;
@@ -1308,17 +1236,9 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_packed_f16(
 			const uint32_t *tp = reinterpret_cast<const uint32_t *>(tp_bytes);
 			const uint32_t  a  = tp[wi];
 			const uint32_t  x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
-			const uint32_t  r1 = x * syav_k;
-			const uint32_t  y  = r1 & 0x87878787u;
-			const uint32_t  qw = (y + (y << 4)) + r1;
+			const uint32_t  qw = fitq_swar_syav(x, syav_k);
 			const float     sc = unit_f32 * f16_bits_to_f32(s_row[r]);
-			const float     bc = -centre * sc;
-			uint2 pk;
-			pk.x = wmma_pack2<_Float16>(fmaf(static_cast<float>(qw & 0xFFu), sc, bc),
-						    fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc));
-			pk.y = wmma_pack2<_Float16>(fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc),
-						    fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc));
-			__builtin_memcpy(dst, &pk, sizeof(pk));
+			fitq_store_u8x4_f16(dst, qw, sc, -centre * sc);
 		}
 	} else if constexpr (CODE == FITQ_CODE_T3P5) {
 		const uint32_t e     = (step + 1u) * 6u;
@@ -1344,18 +1264,11 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_packed_f16(
 			const uint32_t  x  = (bo <= 8u)
 						     ? ((a >> (8u - bo)) & 0xFFFFFFu)
 						     : (((a << (bo - 8u)) | (tp[wn] >> (40u - bo))) & 0xFFFFFFu);
-			const uint32_t  A  = x * k0_c;
-			const uint32_t  cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
+			const uint32_t  cv = fitq_swar_q2_coarse(x, k0_c);
 			const uint32_t  fv = (tp[fi] >> fsh) & 0x03030303u;
 			const uint32_t  qw = cv + (fv << 2);
 			const float     sc = unit_f32 * f16_bits_to_f32(s_row[r]);
-			const float     bc = -centre * sc;
-			uint2 pk;
-			pk.x = wmma_pack2<_Float16>(fmaf(static_cast<float>(qw & 0xFFu), sc, bc),
-						    fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc));
-			pk.y = wmma_pack2<_Float16>(fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc),
-						    fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc));
-			__builtin_memcpy(dst, &pk, sizeof(pk));
+			fitq_store_u8x4_f16(dst, qw, sc, -centre * sc);
 		}
 	} else {
 		const uint32_t e     = (step + 1u) << 3;
@@ -1383,44 +1296,14 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_packed_f16(
 				const uint32_t *tp = reinterpret_cast<const uint32_t *>(tp_bytes);
 				const uint32_t  a  = tp[wi];
 				const uint32_t  x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
-				const uint32_t  A  = x * k0_c;
-				const uint32_t  B  = x * k1_c;
-				const uint32_t  cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+				const uint32_t  cv = fitq_swar_q3_coarse(x, k0_c, k1_c);
 				const uint32_t  fv = (tp[fi] >> fsh) & 0x03030303u;
 				const uint32_t  qw = cv + (fv << 2);
 				const float     sc = unit_f32 * f16_bits_to_f32(s_row[r]);
-				const float     bc = -centre * sc;
-				uint2 pk;
-				pk.x = wmma_pack2<_Float16>(fmaf(static_cast<float>(qw & 0xFFu), sc, bc),
-							    fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc));
-				pk.y = wmma_pack2<_Float16>(fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc),
-							    fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc));
-				__builtin_memcpy(dst, &pk, sizeof(pk));
+				fitq_store_u8x4_f16(dst, qw, sc, -centre * sc);
 			}
 		} else if constexpr (CODE == FITQ_CODE_T5) {
-			const uint32_t g   = step >> 3;
-			const uint32_t s   = step & 7u;
-			const uint32_t fb  = 16u + 3u * g;
-			uint32_t fi0 = fb, sh0 = 0u, m0 = 0x07070707u;
-			uint32_t fi1 = fb, sh1 = 0u, m1 = 0u;
-			if (s == 1u) {
-				sh0 = 3u;
-			} else if (s == 2u) {
-				fi0 = fb + 1u;
-			} else if (s == 3u) {
-				fi0 = fb + 1u; sh0 = 3u;
-			} else if (s == 4u) {
-				fi0 = fb + 2u;
-			} else if (s == 5u) {
-				fi0 = fb + 2u; sh0 = 3u;
-			} else if (s == 6u) {
-				sh0 = 6u; m0 = 0x03030303u;
-				fi1 = fb + 1u; sh1 = 4u; m1 = 0x04040404u;
-			} else if (s == 7u) {
-				fi0 = fb + 1u; sh0 = 7u; m0 = 0x01010101u;
-				fi1 = fb + 2u; sh1 = 5u; m1 = 0x06060606u;
-			}
-			const bool two_words = (s >= 6u);
+			const FitqHipT5FinePlan fp = fitq_t5_fine_plan(step);
 #pragma unroll
 			for (uint32_t it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
 				const uint32_t rr  = rr0 + (it << 4);
@@ -1434,21 +1317,13 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_packed_f16(
 				const uint32_t *tp = reinterpret_cast<const uint32_t *>(tp_bytes);
 				const uint32_t  a  = tp[wi];
 				const uint32_t  x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
-				const uint32_t  A  = x * k0_c;
-				const uint32_t  B  = x * k1_c;
-				const uint32_t  cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
-				uint32_t        fv = (tp[fi0] >> sh0) & m0;
-				if (two_words)
-					fv |= (tp[fi1] >> sh1) & m1;
+				const uint32_t  cv = fitq_swar_q3_coarse(x, k0_c, k1_c);
+				uint32_t        fv = (tp[fp.fi0] >> fp.sh0) & fp.m0;
+				if (fp.two_words)
+					fv |= (tp[fp.fi1] >> fp.sh1) & fp.m1;
 				const uint32_t  qw = (cv << 2) + 7u * fv;
 				const float     sc = unit_f32 * f16_bits_to_f32(s_row[r]);
-				const float     bc = -centre * sc;
-				uint2 pk;
-				pk.x = wmma_pack2<_Float16>(fmaf(static_cast<float>(qw & 0xFFu), sc, bc),
-							    fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc));
-				pk.y = wmma_pack2<_Float16>(fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc),
-							    fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc));
-				__builtin_memcpy(dst, &pk, sizeof(pk));
+				fitq_store_u8x4_f16(dst, qw, sc, -centre * sc);
 			}
 		} else {
 			const uint32_t fi  = 16u + (step >> 1);
@@ -1466,19 +1341,11 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_packed_f16(
 				const uint32_t *tp = reinterpret_cast<const uint32_t *>(tp_bytes);
 				const uint32_t  a  = tp[wi];
 				const uint32_t  x  = (bo == 0u) ? a : ((a << bo) | (tp[wn] >> rsh));
-				const uint32_t  A  = x * k0_c;
-				const uint32_t  B  = x * k1_c;
-				const uint32_t  cv = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+				const uint32_t  cv = fitq_swar_q3_coarse(x, k0_c, k1_c);
 				const uint32_t  fv = (tp[fi] >> fsh) & 0x0F0F0F0Fu;
 				const uint32_t  qw = (cv << 2) + 3u * fv;
 				const float     sc = unit_f32 * f16_bits_to_f32(s_row[r]);
-				const float     bc = -centre * sc;
-				uint2 pk;
-				pk.x = wmma_pack2<_Float16>(fmaf(static_cast<float>(qw & 0xFFu), sc, bc),
-							    fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc));
-				pk.y = wmma_pack2<_Float16>(fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc),
-							    fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc));
-				__builtin_memcpy(dst, &pk, sizeof(pk));
+				fitq_store_u8x4_f16(dst, qw, sc, -centre * sc);
 			}
 		}
 	}
@@ -1613,7 +1480,7 @@ extern "C" __global__ __launch_bounds__(128) void matmul_fitq_wmma(
 
 /* -------------------------------------------------------------------------- */
 /* 6. MoE per-(token, slot) input rotation pre-pass (uniform & mixed experts) */
-/*    Grid: (max_blocks, n_tokens * top_k, 1), Block: (256, 1, 1)             */
+/*    Grid: (max_blocks, n_tokens * top_k, 1), Block: (32..256, 1, 1)         */
 /* -------------------------------------------------------------------------- */
 
 extern "C" __global__ __launch_bounds__(256) void fitq_rotate_in_moe(
@@ -1675,22 +1542,8 @@ extern "C" __global__ __launch_bounds__(256) void fitq_rotate_in_moe(
 		const uint32_t n_waves  = tg_size >> 5;
 		const uint32_t sg       = tid >> 5;
 		const uint32_t lane     = tid & 31u;
-		for (uint32_t c = blockIdx.x * n_waves + sg; c < n_chunks; c += gridDim.x * n_waves) {
-			const uint32_t b0 = c << 7;
-			float          v[4];
-#pragma unroll
-			for (uint32_t i = 0u; i < 4u; i++) {
-				const uint32_t k = b0 + (lane << 2) + i;
-				v[i] = (k < K) ? (xrow[k] * fitq_sign_bit(si, k)) : 0.0f;
-			}
-			fitq_wave32_fwht_4(v, rot_in, lane);
-#pragma unroll
-			for (uint32_t i = 0u; i < 4u; i++) {
-				const uint32_t k = b0 + (lane << 2) + i;
-				if (k < K)
-					orow[k] = v[i];
-			}
-		}
+		for (uint32_t c = blockIdx.x * n_waves + sg; c < n_chunks; c += gridDim.x * n_waves)
+			fitq_wave32_rot_in_chunk128(xrow, si, orow, c << 7, K, rot_in, 1u, lane);
 		return;
 	}
 
@@ -1704,47 +1557,67 @@ extern "C" __global__ __launch_bounds__(256) void fitq_rotate_in_moe(
 }
 
 /* -------------------------------------------------------------------------- */
-/* 7. MoE gate+up SwiGLU (separate or fused_gate_up, uniform or mixed)        */
-/*    Grid: (ceil(d_ff_exp / 128), n_tokens * top_k, 1), Block: (128, 1, 1)   */
+/* 7. MoE expert resolvers & split gate+up SwiGLU (uniform or mixed)          */
 /* -------------------------------------------------------------------------- */
 
-__device__ __forceinline__ void fitq_resolve_expert(
-	const uint8_t  *W_base,
-	uint64_t        w_stride,
-	uint32_t        local_exp,
-	uint32_t        base_flags,
-	uint32_t        base_rb,
-	uint32_t        base_w_words,
-	float           base_unit,
-	uint32_t        K,
-	const uint8_t *&out_w,
-	uint32_t       &out_kind,
-	uint32_t       &out_code,
-	uint32_t       &out_rot_out,
-	uint32_t       &out_rb,
-	uint32_t       &out_w_words,
-	float          &out_unit)
+struct FitqHipExpertSlice {
+	const uint8_t *w;
+	uint32_t       kind;
+	uint32_t       code;
+	uint32_t       rot_out;
+	uint32_t       row_bytes;
+	uint32_t       w_words;
+	float          unit_f32;
+};
+
+__device__ __forceinline__ FitqHipExpertSlice fitq_resolve_expert(
+	const uint8_t *W_base,
+	uint64_t       w_stride,
+	uint32_t       local_exp,
+	uint32_t       base_flags,
+	uint32_t       base_rb,
+	uint32_t       base_w_words,
+	float          base_unit,
+	uint32_t       K)
 {
 	const uint8_t *ebase = W_base + static_cast<uint64_t>(local_exp) * w_stride;
 	if ((base_flags & FITQ_FLAG_MIXED_EXP) != 0u) {
-		const FitqHipExpertMeta *em = reinterpret_cast<const FitqHipExpertMeta *>(ebase);
-		const uint32_t           ef = em->flags;
-		out_w       = ebase + 16ull;
-		out_kind    = ef & 0x7u;
-		out_code    = (ef >> 3) & 0x7u;
-		out_rot_out = 1u << ((ef >> 10) & 0x7u);
-		out_w_words = em->w_words;
-		out_rb      = (out_kind == FITQ_KIND_PACKED) ? ((K >> 4) * out_w_words * 4u) : K;
-		out_unit    = __uint_as_float(em->unit_f32_bits);
-	} else {
-		out_w       = ebase;
-		out_kind    = base_flags & 0x7u;
-		out_code    = (base_flags >> 3) & 0x7u;
-		out_rot_out = 1u << ((base_flags >> 10) & 0x7u);
-		out_rb      = base_rb;
-		out_w_words = base_w_words;
-		out_unit    = base_unit;
+		const FitqHipExpertMeta *em   = reinterpret_cast<const FitqHipExpertMeta *>(ebase);
+		const uint32_t           ef   = em->flags;
+		const uint32_t           kind = ef & 0x7u;
+		const uint32_t           ww   = em->w_words;
+		return FitqHipExpertSlice{
+			ebase + 16ull,
+			kind,
+			(ef >> 3) & 0x7u,
+			1u << ((ef >> 10) & 0x7u),
+			(kind == FITQ_KIND_PACKED) ? ((K >> 4) * ww * 4u) : K,
+			ww,
+			__uint_as_float(em->unit_f32_bits),
+		};
 	}
+	return FitqHipExpertSlice{
+		ebase,
+		base_flags & 0x7u,
+		(base_flags >> 3) & 0x7u,
+		1u << ((base_flags >> 10) & 0x7u),
+		base_rb,
+		base_w_words,
+		base_unit,
+	};
+}
+
+__device__ __forceinline__ uint32_t fitq_expert_rot_out(const uint8_t *W_base,
+							uint64_t       w_stride,
+							uint32_t       local_exp,
+							uint32_t       base_flags)
+{
+	if ((base_flags & FITQ_FLAG_MIXED_EXP) != 0u) {
+		const FitqHipExpertMeta *em = reinterpret_cast<const FitqHipExpertMeta *>(
+			W_base + static_cast<uint64_t>(local_exp) * w_stride);
+		return 1u << ((em->flags >> 10) & 0x7u);
+	}
+	return 1u << ((base_flags >> 10) & 0x7u);
 }
 
 /* In-register H_{rot_out} + out_signs on 4 elements per lane (128 elements/wave32). */
@@ -1827,28 +1700,20 @@ extern "C" __global__ __launch_bounds__(128) void moe_gate_up_gemv_fitq(
 						       static_cast<uint64_t>(local_tk) * K)
 						    : (X_rot + static_cast<uint64_t>(local_tk) * K));
 
-	const uint8_t  *ew = nullptr;
-	uint32_t        ek = 0u, ec = 0u, ero = 1u, erb = 0u, eww = 0u;
-	float           eunit = 1.0f;
-	const uint16_t *es    = nullptr;
-	if (!use_up) {
-		fitq_resolve_expert(gate_w, g_w_stride, local_exp, g_flags,
-				    g_w_row_bytes, g_w_words, g_unit_f32, K,
-				    ew, ek, ec, ero, erb, eww, eunit);
-		es = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(gate_s) +
-							static_cast<uint64_t>(local_exp) * g_s_stride);
-	} else {
-		fitq_resolve_expert(up_w, u_w_stride, local_exp, u_flags,
-				    u_w_row_bytes, u_w_words, u_unit_f32, K,
-				    ew, ek, ec, ero, erb, eww, eunit);
-		es = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(up_s) +
-							static_cast<uint64_t>(local_exp) * u_s_stride);
-	}
+	const FitqHipExpertSlice e = !use_up
+		? fitq_resolve_expert(gate_w, g_w_stride, local_exp, g_flags, g_w_row_bytes, g_w_words, g_unit_f32, K)
+		: fitq_resolve_expert(up_w, u_w_stride, local_exp, u_flags, u_w_row_bytes, u_w_words, u_unit_f32, K);
+	const uint16_t *es = !use_up
+		? reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(gate_s) +
+						     static_cast<uint64_t>(local_exp) * g_s_stride)
+		: reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(up_s) +
+						     static_cast<uint64_t>(local_exp) * u_s_stride);
 
 	__shared__ float sh_acc[64];
 	float *dst_row = raw_out + static_cast<uint64_t>(local_tk) * total_rows;
-	fitq_dot_16rows_wg(ew, es, xrow, dst_row, dst_row, 0u,
-			   mat_row0, row0, K, erb, ek, ec, eunit, eww, sg, blockDim.x >> 5, lane, sh_acc);
+	fitq_dot_16rows_wg(e.w, es, xrow, dst_row, dst_row, 0u,
+			   mat_row0, row0, K, e.row_bytes, e.kind, e.code, e.unit_f32, e.w_words,
+			   sg, blockDim.x >> 5, lane, sh_acc);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1859,45 +1724,25 @@ extern "C" __global__ __launch_bounds__(128) void moe_gate_up_gemv_fitq(
 extern "C" __global__ __launch_bounds__(32) void moe_gate_up_swiglu_fitq(
 	const float    *raw_in,
 	const uint8_t  *gate_w,
-	const uint16_t *gate_s,
 	const uint32_t *gate_so,
 	const uint8_t  *up_w,
-	const uint16_t *up_s,
 	const uint32_t *up_so,
 	const int32_t  *expert_ids,
 	float          *moe_act,
 	uint64_t        g_w_stride,
-	uint64_t        g_s_stride,
 	uint64_t        g_so_stride,
 	uint64_t        u_w_stride,
-	uint64_t        u_s_stride,
 	uint64_t        u_so_stride,
 	uint32_t        n_tokens,
 	uint32_t        top_k,
-	uint32_t        K,
 	uint32_t        R,
 	uint32_t        tok_offset,
 	uint32_t        exp_start,
 	uint32_t        exp_end,
 	uint32_t        fused_gate_up,
 	uint32_t        g_flags,
-	uint32_t        g_w_row_bytes,
-	uint32_t        g_w_words,
-	float           g_unit_f32,
-	uint32_t        u_flags,
-	uint32_t        u_w_row_bytes,
-	uint32_t        u_w_words,
-	float           u_unit_f32,
-	uint32_t        up_x_elem_offset,
-	uint32_t        x_is_per_token)
+	uint32_t        u_flags)
 {
-	(void)gate_s;
-	(void)up_s;
-	(void)g_s_stride;
-	(void)u_s_stride;
-	(void)up_x_elem_offset;
-	(void)x_is_per_token;
-
 	const uint32_t local_tk = blockIdx.y;
 	if (local_tk >= n_tokens * top_k)
 		return;
@@ -1913,27 +1758,15 @@ extern "C" __global__ __launch_bounds__(32) void moe_gate_up_swiglu_fitq(
 	if (b0 >= R)
 		return;
 
-	const uint8_t *gw  = nullptr;
-	uint32_t       gk = 0u, gc = 0u, gro = 1u, grb = 0u, gww = 0u;
-	float          gunit = 1.0f;
-	fitq_resolve_expert(gate_w, g_w_stride, local_exp, g_flags,
-			    g_w_row_bytes, g_w_words, g_unit_f32, K,
-			    gw, gk, gc, gro, grb, gww, gunit);
+	const uint32_t  gro = fitq_expert_rot_out(gate_w, g_w_stride, local_exp, g_flags);
 	const uint32_t *gso = reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(gate_so) +
 								 static_cast<uint64_t>(local_exp) * g_so_stride);
-
-	uint32_t        uro = gro;
-	const uint32_t *uso = gso;
-	if (fused_gate_up == 0u) {
-		const uint8_t *uw = nullptr;
-		uint32_t       uk = 0u, uc = 0u, urb = 0u, uww = 0u;
-		float          uunit = 1.0f;
-		fitq_resolve_expert(up_w, u_w_stride, local_exp, u_flags,
-				    u_w_row_bytes, u_w_words, u_unit_f32, K,
-				    uw, uk, uc, uro, urb, uww, uunit);
-		uso = reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(up_so) +
-							 static_cast<uint64_t>(local_exp) * u_so_stride);
-	}
+	const uint32_t  uro = (fused_gate_up != 0u) ? gro
+						    : fitq_expert_rot_out(up_w, u_w_stride, local_exp, u_flags);
+	const uint32_t *uso = (fused_gate_up != 0u)
+		? gso
+		: reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(up_so) +
+						     static_cast<uint64_t>(local_exp) * u_so_stride);
 
 	const uint32_t total_rows = 2u * R;
 	const float   *src_row    = raw_in + static_cast<uint64_t>(local_tk) * total_rows;
@@ -2033,12 +1866,8 @@ extern "C" __global__ __launch_bounds__(128) void moe_down_gemv_fitq(
 	const uint32_t local_exp = static_cast<uint32_t>(exp_id) - exp_start;
 	const uint32_t sg        = threadIdx.x >> 5;
 	const uint32_t lane      = threadIdx.x & 31u;
-	const uint8_t *dw = nullptr;
-	uint32_t       dk = 0u, dc = 0u, dro = 1u, drb = 0u, dww = 0u;
-	float          dunit = 1.0f;
-	fitq_resolve_expert(down_w, w_stride, local_exp, flags,
-			    w_row_bytes, w_words, unit_f32, K,
-			    dw, dk, dc, dro, drb, dww, dunit);
+	const FitqHipExpertSlice d = fitq_resolve_expert(down_w, w_stride, local_exp, flags,
+							 w_row_bytes, w_words, unit_f32, K);
 	const uint16_t *ds = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(down_s) +
 								static_cast<uint64_t>(local_exp) * s_stride);
 
@@ -2046,8 +1875,9 @@ extern "C" __global__ __launch_bounds__(128) void moe_down_gemv_fitq(
 	const float   *xrow    = act_rot + static_cast<uint64_t>(act_tk) * K;
 	__shared__ float sh_acc[64];
 	float         *dst_row = raw_out + static_cast<uint64_t>(local_tk) * R;
-	fitq_dot_16rows_wg(dw, ds, xrow, dst_row, dst_row, 0u,
-			   row0, row0, K, drb, dk, dc, dunit, dww, sg, blockDim.x >> 5, lane, sh_acc);
+	fitq_dot_16rows_wg(d.w, ds, xrow, dst_row, dst_row, 0u,
+			   row0, row0, K, d.row_bytes, d.kind, d.code, d.unit_f32, d.w_words,
+			   sg, blockDim.x >> 5, lane, sh_acc);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2058,31 +1888,20 @@ extern "C" __global__ __launch_bounds__(128) void moe_down_gemv_fitq(
 extern "C" __global__ __launch_bounds__(32) void moe_down_weighted_reduce_fitq(
 	const float    *raw_in,
 	const uint8_t  *down_w,
-	const uint16_t *down_s,
 	const uint32_t *down_so,
 	const int32_t  *expert_ids,
 	const float    *expert_weights,
 	float          *out_buf,
 	uint64_t        w_stride,
-	uint64_t        s_stride,
 	uint64_t        so_stride,
 	uint32_t        n_tokens,
 	uint32_t        top_k,
-	uint32_t        K,
 	uint32_t        R,
 	uint32_t        tok_offset,
 	uint32_t        exp_start,
 	uint32_t        exp_end,
-	uint32_t        flags,
-	uint32_t        w_row_bytes,
-	uint32_t        w_words,
-	float           unit_f32,
-	uint32_t        act_is_global_tk)
+	uint32_t        flags)
 {
-	(void)down_s;
-	(void)s_stride;
-	(void)act_is_global_tk;
-
 	const uint32_t tok_local = blockIdx.y;
 	if (tok_local >= n_tokens)
 		return;
@@ -2102,12 +1921,7 @@ extern "C" __global__ __launch_bounds__(32) void moe_down_weighted_reduce_fitq(
 		const uint32_t local_exp = static_cast<uint32_t>(exp_id) - exp_start;
 		const uint32_t local_tk  = tok_local * top_k + slot;
 
-		const uint8_t *dw = nullptr;
-		uint32_t       dk = 0u, dc = 0u, dro = 1u, drb = 0u, dww = 0u;
-		float          dunit = 1.0f;
-		fitq_resolve_expert(down_w, w_stride, local_exp, flags,
-				    w_row_bytes, w_words, unit_f32, K,
-				    dw, dk, dc, dro, drb, dww, dunit);
+		const uint32_t  dro = fitq_expert_rot_out(down_w, w_stride, local_exp, flags);
 		const uint32_t *dso = reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(down_so) +
 									 static_cast<uint64_t>(local_exp) * so_stride);
 
@@ -2189,22 +2003,8 @@ extern "C" __global__ __launch_bounds__(256) void fitq_rotate_in_grouped(
 		}
 		if (rot_in <= 128u) {
 			const uint32_t n_chunks = (K + 127u) >> 7;
-			for (uint32_t c = sg; c < n_chunks; c += n_waves) {
-				const uint32_t b0 = c << 7;
-				float          v[4];
-#pragma unroll
-				for (uint32_t i = 0u; i < 4u; i++) {
-					const uint32_t k = b0 + (lane << 2) + i;
-					v[i] = (k < K) ? (xrow[k] * fitq_sign_bit(si, k)) : 0.0f;
-				}
-				fitq_wave32_fwht_4(v, rot_in, lane);
-#pragma unroll
-				for (uint32_t i = 0u; i < 4u; i++) {
-					const uint32_t k = b0 + (lane << 2) + i;
-					if (k < K)
-						orow[k] = v[i];
-				}
-			}
+			for (uint32_t c = sg; c < n_chunks; c += n_waves)
+				fitq_wave32_rot_in_chunk128(xrow, si, orow, c << 7, K, rot_in, 1u, lane);
 			continue;
 		}
 		for (uint32_t b0 = 0u; b0 < K; b0 += rot_in) {
@@ -2250,25 +2050,18 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_fitq_wmma(
 	if (td.m_len == 0u)
 		return;
 
-	const uint8_t  *gw = nullptr, *uw = nullptr;
-	uint32_t        gk = 0u, gc = 0u, gro = 1u, grb = 0u, gww = 0u;
-	uint32_t        uk = 0u, uc = 0u, uro = 1u, urb = 0u, uww = 0u;
-	float           gunit = 1.0f, uunit = 1.0f;
-	fitq_resolve_expert(gate_w, g_w_stride, td.local_exp, g_flags,
-			    g_w_row_bytes, g_w_words, g_unit_f32, K,
-			    gw, gk, gc, gro, grb, gww, gunit);
+	const FitqHipExpertSlice g = fitq_resolve_expert(gate_w, g_w_stride, td.local_exp, g_flags,
+							 g_w_row_bytes, g_w_words, g_unit_f32, K);
 	const uint16_t *gs = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(gate_s) +
 								static_cast<uint64_t>(td.local_exp) * g_s_stride);
-	const uint16_t *us = gs;
-	if (fused_gate_up != 0u) {
-		uw = gw; uk = gk; uc = gc; uro = gro; urb = grb; uww = gww; uunit = gunit;
-	} else {
-		fitq_resolve_expert(up_w, u_w_stride, td.local_exp, u_flags,
-				    u_w_row_bytes, u_w_words, u_unit_f32, K,
-				    uw, uk, uc, uro, urb, uww, uunit);
-		us = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(up_s) +
-							static_cast<uint64_t>(td.local_exp) * u_s_stride);
-	}
+	const FitqHipExpertSlice u = (fused_gate_up != 0u)
+		? g
+		: fitq_resolve_expert(up_w, u_w_stride, td.local_exp, u_flags,
+				      u_w_row_bytes, u_w_words, u_unit_f32, K);
+	const uint16_t *us = (fused_gate_up != 0u)
+		? gs
+		: reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(up_s) +
+						     static_cast<uint64_t>(td.local_exp) * u_s_stride);
 
 	const uint32_t ur0        = (fused_gate_up != 0u) ? (R + n0) : n0;
 	const uint32_t u_row_lim  = (fused_gate_up != 0u) ? (2u * R) : R;
@@ -2280,56 +2073,34 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_fitq_wmma(
 	__shared__ _Float16 sh_Bg[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
 	__shared__ _Float16 sh_Bu[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
 
+	auto load_g = [&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+		fitq_wmma_load_b_tile_f16(sh_B, g.w, gs, n0, R, k0, K,
+					  g.row_bytes, g.kind, g.code, g.unit_f32, g.w_words, tid);
+	};
+	auto load_u = [&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+		fitq_wmma_load_b_tile_f16(sh_B, u.w, us, ur0, u_row_lim, k0, K,
+					  u.row_bytes, u.kind, u.code, u.unit_f32, u.w_words, tid);
+	};
+
 	const bool fuse_swiglu = (up_x_elem_offset == 0u) &&
 				 ((g_flags & FITQ_FLAG_MIXED_EXP) == 0u) &&
 				 ((u_flags & FITQ_FLAG_MIXED_EXP) == 0u) &&
-				 (gro <= 1u) && (uro <= 1u);
+				 (g.rot_out <= 1u) && (u.rot_out <= 1u);
 	if (fuse_swiglu) {
-		hip_wmma_gemm2_swiglu_block_lds<_Float16>(
-			sh_A, sh_Bg, sh_Bu,
-			Xg, td.m_len, K, dst_g, R, n0, R,
-			[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
-				fitq_wmma_load_b_tile_f16(sh_B, gw, gs, n0, R, k0, K,
-							  grb, gk, gc, gunit, gww, tid);
-			},
-			[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
-				fitq_wmma_load_b_tile_f16(sh_B, uw, us, ur0, u_row_lim, k0, K,
-							  urb, uk, uc, uunit, uww, tid);
-			});
+		hip_wmma_gemm2_swiglu_block_lds<_Float16>(sh_A, sh_Bg, sh_Bu, Xg, td.m_len, K, dst_g, R, n0, R,
+							  load_g, load_u);
 		return;
 	}
-
 	if (up_x_elem_offset == 0u) {
-		hip_wmma_gemm2_dual_block_lds<_Float16>(
-			sh_A, sh_Bg, sh_Bu,
-			Xg, td.m_len, K, dst_g, dst_u, R, n0, R,
-			[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
-				fitq_wmma_load_b_tile_f16(sh_B, gw, gs, n0, R, k0, K,
-							  grb, gk, gc, gunit, gww, tid);
-			},
-			[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
-				fitq_wmma_load_b_tile_f16(sh_B, uw, us, ur0, u_row_lim, k0, K,
-							  urb, uk, uc, uunit, uww, tid);
-			});
+		hip_wmma_gemm2_dual_block_lds<_Float16>(sh_A, sh_Bg, sh_Bu, Xg, td.m_len, K, dst_g, dst_u, R, n0, R,
+							load_g, load_u);
 		return;
 	}
 
 	const float *Xu = X_rot + static_cast<uint64_t>(up_x_elem_offset) + static_cast<uint64_t>(td.m_start) * K;
-	hip_wmma_gemm_block_lds<_Float16>(
-		sh_A, sh_Bg,
-		Xg, td.m_len, K, dst_g, R, nullptr, 0u, n0, R,
-		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
-			fitq_wmma_load_b_tile_f16(sh_B, gw, gs, n0, R, k0, K,
-						  grb, gk, gc, gunit, gww, tid);
-		});
+	hip_wmma_gemm_block_lds<_Float16>(sh_A, sh_Bg, Xg, td.m_len, K, dst_g, R, nullptr, 0u, n0, R, load_g);
 	__syncthreads();
-	hip_wmma_gemm_block_lds<_Float16>(
-		sh_A, sh_Bu,
-		Xu, td.m_len, K, dst_u, R, nullptr, 0u, n0, R,
-		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
-			fitq_wmma_load_b_tile_f16(sh_B, uw, us, ur0, u_row_lim, k0, K,
-						  urb, uk, uc, uunit, uww, tid);
-		});
+	hip_wmma_gemm_block_lds<_Float16>(sh_A, sh_Bu, Xu, td.m_len, K, dst_u, R, nullptr, 0u, n0, R, load_u);
 }
 
 extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_swiglu_epilogue_fitq(
@@ -2345,17 +2116,10 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_swiglu_epi
 	uint64_t          g_so_stride,
 	uint64_t          u_w_stride,
 	uint64_t          u_so_stride,
-	uint32_t          K,
 	uint32_t          R,
 	uint32_t          fused_gate_up,
 	uint32_t          g_flags,
-	uint32_t          g_w_row_bytes,
-	uint32_t          g_w_words,
-	float             g_unit_f32,
-	uint32_t          u_flags,
-	uint32_t          u_w_row_bytes,
-	uint32_t          u_w_words,
-	float             u_unit_f32)
+	uint32_t          u_flags)
 {
 	if (blockIdx.y >= tile_count[0])
 		return;
@@ -2366,27 +2130,16 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_swiglu_epi
 	if (td.m_len == 0u)
 		return;
 
-	const uint32_t tid = threadIdx.x;
-	const uint8_t *gw  = nullptr;
-	uint32_t       gk = 0u, gc = 0u, gro = 1u, grb = 0u, gww = 0u;
-	float          gunit = 1.0f;
-	fitq_resolve_expert(gate_w, g_w_stride, td.local_exp, g_flags,
-			    g_w_row_bytes, g_w_words, g_unit_f32, K,
-			    gw, gk, gc, gro, grb, gww, gunit);
+	const uint32_t  tid = threadIdx.x;
+	const uint32_t  gro = fitq_expert_rot_out(gate_w, g_w_stride, td.local_exp, g_flags);
 	const uint32_t *gso = reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(gate_so) +
 								 static_cast<uint64_t>(td.local_exp) * g_so_stride);
-	uint32_t        uro = gro;
-	const uint32_t *uso = gso;
-	if (fused_gate_up == 0u) {
-		const uint8_t *uw = nullptr;
-		uint32_t       uk = 0u, uc = 0u, urb = 0u, uww = 0u;
-		float          uunit = 1.0f;
-		fitq_resolve_expert(up_w, u_w_stride, td.local_exp, u_flags,
-				    u_w_row_bytes, u_w_words, u_unit_f32, K,
-				    uw, uk, uc, uro, urb, uww, uunit);
-		uso = reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(up_so) +
-							 static_cast<uint64_t>(td.local_exp) * u_so_stride);
-	}
+	const uint32_t  uro = (fused_gate_up != 0u) ? gro
+						    : fitq_expert_rot_out(up_w, u_w_stride, td.local_exp, u_flags);
+	const uint32_t *uso = (fused_gate_up != 0u)
+		? gso
+		: reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(up_so) +
+						     static_cast<uint64_t>(td.local_exp) * u_so_stride);
 
 	const uint32_t u_sign_base  = (fused_gate_up != 0u) ? (R + b0) : b0;
 	const uint32_t u_total_rows = (fused_gate_up != 0u) ? (2u * R) : R;
@@ -2438,12 +2191,8 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_fitq_wmma(
 	if (td.m_len == 0u)
 		return;
 
-	const uint8_t *dw = nullptr;
-	uint32_t       dk = 0u, dc = 0u, dro = 1u, drb = 0u, dww = 0u;
-	float          dunit = 1.0f;
-	fitq_resolve_expert(down_w, w_stride, td.local_exp, flags,
-			    w_row_bytes, w_words, unit_f32, K,
-			    dw, dk, dc, dro, drb, dww, dunit);
+	const FitqHipExpertSlice d = fitq_resolve_expert(down_w, w_stride, td.local_exp, flags,
+							 w_row_bytes, w_words, unit_f32, K);
 	const uint16_t *ds = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(down_s) +
 								static_cast<uint64_t>(td.local_exp) * s_stride);
 
@@ -2453,8 +2202,8 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_fitq_wmma(
 		sorted_out + static_cast<uint64_t>(td.m_start) * R, R,
 		nullptr, 0u, n0, R,
 		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
-			fitq_wmma_load_b_tile_f16(sh_B, dw, ds, n0, R, k0, K,
-						  drb, dk, dc, dunit, dww, tid);
+			fitq_wmma_load_b_tile_f16(sh_B, d.w, ds, n0, R, k0, K,
+						  d.row_bytes, d.kind, d.code, d.unit_f32, d.w_words, tid);
 		});
 }
 
@@ -2466,12 +2215,8 @@ extern "C" __global__ __launch_bounds__(128) void fitq_rotate_out_grouped(
 	const uint32_t   *tile_count,
 	uint64_t          w_stride,
 	uint64_t          so_stride,
-	uint32_t          K,
 	uint32_t          R,
-	uint32_t          flags,
-	uint32_t          w_row_bytes,
-	uint32_t          w_words,
-	float             unit_f32)
+	uint32_t          flags)
 {
 	if (blockIdx.y >= tile_count[0])
 		return;
@@ -2483,12 +2228,7 @@ extern "C" __global__ __launch_bounds__(128) void fitq_rotate_out_grouped(
 		return;
 
 	const uint32_t tid = threadIdx.x;
-	const uint8_t *dw  = nullptr;
-	uint32_t       dk = 0u, dc = 0u, dro = 1u, drb = 0u, dww = 0u;
-	float          dunit = 1.0f;
-	fitq_resolve_expert(down_w, w_stride, td.local_exp, flags,
-			    w_row_bytes, w_words, unit_f32, K,
-			    dw, dk, dc, dro, drb, dww, dunit);
+	const uint32_t dro = fitq_expert_rot_out(down_w, w_stride, td.local_exp, flags);
 	if (dro <= 1u)
 		return;
 	const uint32_t *dso = reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(down_so) +
