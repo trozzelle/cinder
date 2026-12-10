@@ -879,21 +879,25 @@ void test_fitq_store_conformance_and_refusals()
 		}
 		{
 			TempDir td("tok_oversized_source_file");
+			constexpr uint64_t oversized = 128ull * 1024ull * 1024ull + 1ull;
 			FitqBuilder tb = base;
 			tb.sidecar_files["tokenizer.json"] = min_tok_json;
 			tb.sidecar_files["tokenizer_config.json"] = min_tok_cfg;
 			auto bytes = tb.build_bytes(&td.path, [](JsonValue &meta) {
-				/* Declare a source_files byte count exceeding kMaxFitqHeaderBytes (64 MiB) */
+				/* Declare a source_files byte count exceeding kMaxFitqHeaderBytes (128 MiB) */
 				meta["source_files"]["tokenizer.json"]["bytes"] =
-					JsonValue(static_cast<int64_t>(128ull * 1024ull * 1024ull));
+					JsonValue(static_cast<int64_t>(oversized));
 			});
 			write_bytes(td.path / "tok.fitq", bytes.data(), bytes.size());
+			/* Sparsely grow tokenizer.json to match declared oversized length so read_fitq_sidecar_file hits cap */
+			fs::resize_file(td.path / "tokenizer.json", oversized);
 			std::unique_ptr<ModelStore> store;
 			std::string err;
 			CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
 			Tokenizer tok;
-			CHECK(store->load_tokenizer(tok, &err) == -EINVAL,
-			      "source_files entry with declared bytes > kMaxFitqHeaderBytes must be rejected");
+			CHECK(store->load_tokenizer(tok, &err) == -EINVAL &&
+			      err.find("exceeds size limit") != std::string::npos,
+			      "source_files entry with bytes > kMaxFitqHeaderBytes must fail size-limit cap before reading");
 		}
 	}
 	{
