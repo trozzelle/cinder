@@ -15,6 +15,8 @@
  */
 #include "artifact_paths.h"
 #include "backend.h"
+#include "cli_options.h"
+#include "head_screen.h"
 #include <macrdna/metal.h>
 #include <macrdna/metal_hip.h>
 #include "gguf.h"
@@ -98,14 +100,14 @@ int g_failures = 0;
 constexpr size_t kSymGgmlWmma     = 53u;
 constexpr size_t kSymGgmlSitu     = 104u;
 constexpr size_t kSymGgmlSituWmma = 121u;
-constexpr size_t kSymMlx          = 138u;
-constexpr size_t kSymMlxWmma      = 158u;
-constexpr size_t kSymFp8          = 176u;
-constexpr size_t kSymFp8Wmma      = 181u;
-constexpr size_t kSymExl3         = 187u;
-constexpr size_t kSymFp4          = 217u;
-constexpr size_t kSymFitq         = 223u;
-constexpr size_t kSymTotal        = 239u;
+constexpr size_t kSymMlx          = 139u;
+constexpr size_t kSymMlxWmma      = 159u;
+constexpr size_t kSymFp8          = 178u;
+constexpr size_t kSymFp8Wmma      = 183u;
+constexpr size_t kSymExl3         = 190u;
+constexpr size_t kSymFp4          = 220u;
+constexpr size_t kSymFitq         = 227u;
+constexpr size_t kSymTotal        = 243u;
 
 struct TempFile {
 	std::string path;
@@ -150,7 +152,8 @@ void write_minimal_qwen3_gguf(const TempFile &tf,
 			      GgmlType        dense_type = GgmlType::F32,
 			      uint32_t        d          = 32u,
 			      uint32_t        d_ff       = 64u,
-			      GgmlType        embd_type  = GgmlType::F32)
+			      GgmlType        embd_type  = GgmlType::F32,
+			      uint32_t        vocab      = 16u)
 {
 	std::vector<uint8_t> out;
 	auto push_pod = [&](auto v) {
@@ -173,7 +176,7 @@ void write_minimal_qwen3_gguf(const TempFile &tf,
 		push_pod(v);
 	};
 
-	const uint32_t nh = 2, nkv = 2, vocab = 16, n_layers = 2;
+	const uint32_t nh = 2, nkv = 2, n_layers = 2;
 
 	struct TSpec {
 		std::string name;
@@ -1136,16 +1139,19 @@ void test_hip_quant_registry()
 	CHECK(loader.names[kSymGgmlSitu] == "moe_gate_up_situ_f32");
 	CHECK(loader.names[kSymGgmlSituWmma - 1u] == "moe_gate_up_situ_iq4_xs");
 	CHECK(loader.names[kSymGgmlSituWmma] == "moe_grouped_gate_up_situ_f32_wmma");
-	CHECK(loader.names[kSymMlx - 1u] == "moe_grouped_gate_up_situ_iq4_xs_wmma");
+	CHECK(loader.names[kSymMlx - 2u] == "moe_grouped_gate_up_situ_iq4_xs_wmma");
+	CHECK(loader.names[kSymMlx - 1u] == "matmul_ggml_blocks");
 	CHECK(loader.names[kSymMlx] == "embed_lookup_mlx");
 	CHECK(loader.names[kSymMlxWmma] == "matmul_mlx_q4_g32_wmma");
+	CHECK(loader.names[kSymFp8 - 1u] == "matmul_mlx_blocks");
 	CHECK(loader.names[kSymFp8] == "embed_lookup_fp8");
 	CHECK(loader.names[kSymFp8 + 1u] == "matmul_fp8_gemv");
 	CHECK(loader.names[kSymFp8 + 2u] == "matmul_fp8_gemm");
 	CHECK(loader.names[kSymFp8 + 3u] == "moe_gate_up_swiglu_fp8");
 	CHECK(loader.names[kSymFp8 + 4u] == "moe_down_weighted_reduce_fp8");
 	CHECK(loader.names[kSymFp8Wmma] == "matmul_fp8_wmma_fp8");
-	CHECK(loader.names[kSymExl3 - 1u] == "moe_grouped_down_fp8_wmma_f16");
+	CHECK(loader.names[kSymExl3 - 2u] == "moe_grouped_down_fp8_wmma_f16");
+	CHECK(loader.names[kSymExl3 - 1u] == "matmul_fp8_blocks");
 	CHECK(loader.names[kSymExl3] == "matmul_exl3_gemv");
 	CHECK(loader.names[kSymExl3 + 1u] == "matmul_exl3_wmma");
 	CHECK(loader.names[kSymExl3 + 2u] == "moe_gate_up_swiglu_exl3");
@@ -1158,6 +1164,7 @@ void test_hip_quant_registry()
 	CHECK(loader.names[kSymFp4 + 3u] == "moe_down_weighted_reduce_fp4");
 	CHECK(loader.names[kSymFp4 + 4u] == "moe_grouped_gate_up_swiglu_fp4_wmma");
 	CHECK(loader.names[kSymFp4 + 5u] == "moe_grouped_down_fp4_wmma");
+	CHECK(loader.names[kSymFitq - 1u] == "matmul_fp4_blocks");
 	CHECK(loader.names[kSymFitq] == "fitq_rotate_in");
 	CHECK(loader.names[kSymFitq + 1u] == "fitq_rotate_out");
 	CHECK(loader.names[kSymFitq + 2u] == "embed_lookup_fitq_int8row");
@@ -3902,16 +3909,18 @@ void test_hip_wmma_registry()
 		return ok && cap.launches.empty();
 	};
 
-	/* 2. A load failure at ANY of the 75 *_wmma / grouped symbols or 34 SiTU symbols rolls the whole registry back */
-	size_t n_wmma_slots = 0u;
-	size_t n_situ_slots = 0u;
+	/* 2. A load failure at ANY of the 75 *_wmma / grouped symbols, 34 SiTU symbols, or 3 block-matmul symbols rolls the whole registry back */
+	size_t n_wmma_slots  = 0u;
+	size_t n_situ_slots  = 0u;
+	size_t n_block_slots = 0u;
 	for (size_t slot = 0u; slot < kSymExl3; slot++) {
-		const bool is_wmma = (slot >= kSymGgmlWmma && slot < kSymGgmlSitu) ||
-				     (slot >= kSymMlxWmma && slot < kSymFp8) || slot >= kSymFp8Wmma;
-		const bool is_situ = slot >= kSymGgmlSitu && slot < kSymMlx;
-		if (!is_wmma && !is_situ)
+		const bool is_blocks = slot == kSymMlx - 1u || slot == kSymFp8 - 1u || slot == kSymExl3 - 1u;
+		const bool is_wmma   = !is_blocks && ((slot >= kSymGgmlWmma && slot < kSymGgmlSitu) ||
+						      (slot >= kSymMlxWmma && slot < kSymFp8) || slot >= kSymFp8Wmma);
+		const bool is_situ   = !is_blocks && (slot >= kSymGgmlSitu && slot < kSymMlx);
+		if (!is_wmma && !is_situ && !is_blocks)
 			continue;
-		(is_wmma ? n_wmma_slots : n_situ_slots)++;
+		(is_blocks ? n_block_slots : (is_wmma ? n_wmma_slots : n_situ_slots))++;
 		HipQuantRegistry r;
 		MockLoader       fl;
 		fl.fail_at = static_cast<int>(slot);
@@ -3921,6 +3930,7 @@ void test_hip_wmma_registry()
 	}
 	CHECK(n_wmma_slots == 75u);
 	CHECK(n_situ_slots == 34u);
+	CHECK(n_block_slots == 3u);
 
 	/* reset() drops every handle and a reload restores them */
 	reg.reset();
@@ -5579,7 +5589,7 @@ void test_hip_fp4_registry()
 	void *const x_ptr = wmma_ptr(0xA000u);
 	void *const y_ptr = wmma_ptr(0xC000u);
 
-	/* 1. Built-in registration & exact 6 FP4 symbols */
+	/* 1. Built-in registration & exact 7 FP4 symbols */
 	HipQuantRegistry reg;
 	CHECK(reg.find(WeightFormat::Fp4) != nullptr);
 	CHECK(std::strcmp(reg.find(WeightFormat::Fp4)->name, "fp4") == 0);
@@ -5589,15 +5599,16 @@ void test_hip_fp4_registry()
 	CHECK(loader.names.size() == kSymTotal);
 	cap.names = &loader.names;
 
-	static const char *const kFp4Symbols[6] = {
+	static const char *const kFp4Symbols[7] = {
 		"matmul_fp4_gemv",
 		"matmul_fp4_wmma",
 		"moe_gate_up_swiglu_fp4",
 		"moe_down_weighted_reduce_fp4",
 		"moe_grouped_gate_up_swiglu_fp4_wmma",
 		"moe_grouped_down_fp4_wmma",
+		"matmul_fp4_blocks",
 	};
-	for (size_t i = 0u; i < 6u; i++)
+	for (size_t i = 0u; i < 7u; i++)
 		CHECK_EQ_STR(loader.names[kSymFp4 + i], kFp4Symbols[i]);
 	{
 		std::vector<std::string> sorted = loader.names;
@@ -5868,15 +5879,15 @@ void test_hip_fp4_registry()
 		CHECK(std::strcmp(ops.name, "fp4") == 0);
 		auto empty = [](const Fp4HipState &s) -> bool {
 			return !s.fn_gemv && !s.fn_wmma && !s.fn_moe_gu && !s.fn_moe_down &&
-			       !s.fn_moe_grouped_gu_wmma && !s.fn_moe_grouped_down_wmma;
+			       !s.fn_moe_grouped_gu_wmma && !s.fn_moe_grouped_down_wmma && !s.fn_matmul_blocks;
 		};
 		Fp4HipState st{};
 		MockLoader  ok;
 		CHECK(ops.load_functions(&st, &ok, mock_get_fn, nullptr) == 0);
-		CHECK(ok.names.size() == 6u);
-		for (size_t i = 0u; i < 6u; i++)
+		CHECK(ok.names.size() == 7u);
+		for (size_t i = 0u; i < 7u; i++)
 			CHECK_EQ_STR(ok.names[i], kFp4Symbols[i]);
-		for (int slot = 0; slot < 6; slot++) {
+		for (int slot = 0; slot < 7; slot++) {
 			MockLoader  fl;
 			Fp4HipState again = st;
 			fl.fail_at        = slot;
@@ -11722,6 +11733,267 @@ void test_hip_chunked_h2d_upload(const std::string &mock_lib_path,
 	std::printf("  [PASS] HipBackend weight planes upload in <= 128 MiB synchronized chunks\n");
 }
 
+void test_hip_head_screen(const std::string &mock_lib_path,
+			  const std::string &hsaco_path,
+			  mock_hip_state *(*get_state)(),
+			  void (*reset_state)())
+{
+	/* 1. Registry supports_matmul_blocks & launch_matmul_blocks validation/dispatch */
+	{
+		struct MockLoader { std::vector<std::string> names; } loader;
+		auto mock_get_fn = [](void *ctx, const char *name, hipFunction_t &out) -> int {
+			auto *l = static_cast<MockLoader *>(ctx);
+			l->names.emplace_back(name);
+			out = reinterpret_cast<hipFunction_t>(static_cast<uintptr_t>(l->names.size()));
+			return 0;
+		};
+		HipQuantRegistry reg;
+		CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
+		CHECK(reg.supports_matmul_blocks(WeightFormat::GgmlBlock));
+		CHECK(reg.supports_matmul_blocks(WeightFormat::MlxAffine));
+		CHECK(reg.supports_matmul_blocks(WeightFormat::Fp8Block2D));
+		CHECK(reg.supports_matmul_blocks(WeightFormat::Fp4));
+		CHECK(!reg.supports_matmul_blocks(WeightFormat::Exl3));
+		CHECK(!reg.supports_matmul_blocks(WeightFormat::Fitq));
+
+		struct Cap {
+			struct Rec { hipFunction_t fn; unsigned int gx, gy, bx; } last{};
+			int count = 0;
+		} cap;
+		HipQuantLaunchCtx lc{};
+		lc.ctx       = &cap;
+		lc.dummy_buf = reinterpret_cast<void *>(0xD000u);
+		lc.launch_kernel = [](void *ctx, hipFunction_t fn,
+				      unsigned int gx, unsigned int gy, unsigned int /*gz*/,
+				      unsigned int bx, unsigned int /*by*/, unsigned int /*bz*/,
+				      unsigned int /*shmem*/, void ** /*params*/) -> int {
+			auto *c = static_cast<Cap *>(ctx);
+			c->last = Cap::Rec{fn, gx, gy, bx};
+			c->count++;
+			return 0;
+		};
+
+		HipWeight gw{};
+		gw.format       = WeightFormat::GgmlBlock;
+		gw.type         = GgmlType::F16;
+		gw.n_planes     = 1u;
+		gw.K            = 128u;
+		gw.R            = 512u;
+		gw.bufs[0]      = reinterpret_cast<void *>(0x10000u);
+		gw.row_bytes[0] = 256u;
+		gw.plane_layouts[0] = PlaneLayout::RowMajor;
+		gw.plane_dtypes[0]  = PlaneDtype::F16;
+
+		void *x_p   = reinterpret_cast<void *>(0x20000u);
+		void *y_p   = reinterpret_cast<void *>(0x30000u);
+		void *flg_p = reinterpret_cast<void *>(0x40000u);
+		void *ids_p = reinterpret_cast<void *>(0x50000u);
+		void *cnt_p = reinterpret_cast<void *>(0x60000u);
+		CHECK(reg.launch_matmul_blocks(lc, x_p, 2u, gw, y_p, 2048u, 4u, flg_p, ids_p, cnt_p, 16u, true) == 0);
+		CHECK(cap.count == 1);
+		CHECK(cap.last.gx == 16u * 32u);
+		CHECK(cap.last.gy == 2u);
+		CHECK(cap.last.bx == 128u);
+
+		CHECK(reg.launch_matmul_blocks(lc, x_p, 3u, gw, y_p, 512u, 4u, flg_p, ids_p, cnt_p, 16u, false) == 0);
+		CHECK(cap.count == 2);
+		CHECK(cap.last.gx == 4u * 32u);
+		CHECK(cap.last.gy == 3u);
+		CHECK(cap.last.bx == 128u);
+
+		CHECK(reg.launch_matmul_blocks(lc, x_p, 1u, gw, y_p, 512u, 4u, flg_p, nullptr, cnt_p, 16u, true) == -EINVAL);
+		CHECK(reg.launch_matmul_blocks(lc, x_p, 1u, gw, y_p, 512u, 4u, nullptr, ids_p, cnt_p, 16u, false) == -EINVAL);
+
+		HipWeight exl = gw;
+		exl.format = WeightFormat::Exl3;
+		CHECK(reg.launch_matmul_blocks(lc, x_p, 1u, exl, y_p, 512u, 4u, flg_p, ids_p, cnt_p, 16u, false) == -ENOTSUP);
+	}
+
+	/* 2. Small-vocab model skips HeadScreen and returns -ENOTSUP */
+	{
+		reset_state();
+		get_state()->total_vram_bytes = 512ULL << 20;
+		TempFile small_tf;
+		write_minimal_qwen3_gguf(small_tf, 16u, GgmlType::F16, 128u, 256u, GgmlType::F16, 16u);
+		GgufFile small_gguf;
+		ModelConfig small_cfg;
+		CHECK(small_gguf.open(small_tf.path) == 0);
+		CHECK(small_gguf.parse_model_config(small_cfg) == 0);
+
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		hip->set_head_screen_enabled(true);
+		CHECK(hip->load_model(small_gguf, small_cfg, 0u, small_cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state(8u) == 0);
+		int32_t tok = 1;
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		CHECK(hip->run_layer_range(0u, small_cfg.n_layers, 0u, 1u) == 0);
+		CompactLogitRow row{};
+		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 1u, &row) == -ENOTSUP);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 3. Large-vocab (V=65536, K=128) uploads index, runs 2-stage kernels & copies only CompactLogitRow */
+	TempFile big_tf;
+	write_minimal_qwen3_gguf(big_tf, 64u, GgmlType::F16, 128u, 256u, GgmlType::F16, 65536u);
+	GgufFile big_gguf;
+	ModelConfig big_cfg;
+	CHECK(big_gguf.open(big_tf.path) == 0);
+	CHECK(big_gguf.parse_model_config(big_cfg) == 0);
+	CHECK(big_cfg.vocab_size == 65536u);
+
+	{
+		reset_state();
+		mock_hip_state *st = get_state();
+		st->total_vram_bytes   = 512ULL << 20;
+		st->copy_skip_h2d_data = 1;
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		hip->set_head_screen_enabled(true);
+		CHECK(hip->load_model(big_gguf, big_cfg, 0u, big_cfg.n_layers, true, true) == 0);
+		/* 6 uploaded HeadScreen device buffers (codes4, scales4, enorm4, codes2, scales2, enorm6). */
+		CHECK(st->h2d_memcpy_count >= 6);
+		CHECK(hip->alloc_state(8u) == 0);
+
+		int32_t tok = 3;
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		CHECK(hip->run_layer_range(0u, big_cfg.n_layers, 0u, 1u) == 0);
+		st->launch_log_count = 0;
+		st->copy_log_count   = 0;
+		CompactLogitRow row{};
+		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 1u, &row) == 0);
+
+		/* Assert exact 2-stage kernel pipeline: rmsnorm -> 4b -> mark_topk -> matmul_blocks(ids)
+		 * -> refine_2b -> matmul_blocks(flags) -> gather_topk. */
+		CHECK(st->launch_log_count == 7);
+		CHECK(std::string(st->launch_log[0].name) == "rmsnorm");
+		CHECK(std::string(st->launch_log[1].name) == "head_screen_4b");
+		CHECK(st->launch_log[1].gx == 512u);
+		CHECK(st->launch_log[1].gy == 1u);
+		CHECK(st->launch_log[1].bx == 128u);
+		CHECK(std::string(st->launch_log[2].name) == "head_screen_mark_topk");
+		CHECK(st->launch_log[2].gx == 1u);
+		CHECK(st->launch_log[2].bx == 256u);
+		CHECK(std::string(st->launch_log[3].name) == "matmul_ggml_blocks");
+		CHECK(st->launch_log[3].gx == 16u * 32u);
+		CHECK(st->launch_log[3].gy == 1u);
+		CHECK(st->launch_log[3].bx == 128u);
+		CHECK(std::string(st->launch_log[4].name) == "head_screen_refine_2b");
+		CHECK(st->launch_log[4].gx == 512u);
+		CHECK(st->launch_log[4].gy == 1u);
+		CHECK(std::string(st->launch_log[5].name) == "matmul_ggml_blocks");
+		CHECK(st->launch_log[5].gx == 512u * 32u);
+		CHECK(st->launch_log[5].gy == 1u);
+		CHECK(std::string(st->launch_log[6].name) == "head_screen_gather_topk");
+		CHECK(st->launch_log[6].gx == 1u);
+		CHECK(st->launch_log[6].bx == 256u);
+
+		/* Assert ONLY 1 D2H copy of sizeof(CompactLogitRow) bytes occurred (not 65536*4). */
+		int d2h_cnt = 0;
+		size_t d2h_bytes = 0u;
+		for (int c = 0; c < st->copy_log_count; c++) {
+			if (st->copy_log[c].kind == MOCK_HIP_COPY_D2H) {
+				d2h_cnt++;
+				d2h_bytes += st->copy_log[c].bytes;
+			}
+		}
+		CHECK(d2h_cnt == 1);
+		CHECK(d2h_bytes == sizeof(CompactLogitRow));
+
+		/* Multi-token verify path (n_tokens=2, last_token_only=false, top_k=40). */
+		int32_t toks2[2] = {4, 5};
+		CHECK(hip->embed_tokens(toks2, 2u) == 0);
+		CHECK(hip->run_layer_range(0u, big_cfg.n_layers, 1u, 2u) == 0);
+		st->launch_log_count = 0;
+		st->copy_log_count   = 0;
+		CompactLogitRow rows2[2]{};
+		CHECK(hip->final_norm_and_lm_head_topk(2u, false, 40u, rows2) == 0);
+		CHECK(st->launch_log_count == 7);
+		CHECK(st->launch_log[1].gy == 2u);
+		CHECK(st->launch_log[2].gx == 2u);
+		CHECK(st->launch_log[6].gx == 2u);
+		d2h_cnt   = 0;
+		d2h_bytes = 0u;
+		for (int c = 0; c < st->copy_log_count; c++) {
+			if (st->copy_log[c].kind == MOCK_HIP_COPY_D2H) {
+				d2h_cnt++;
+				d2h_bytes += st->copy_log[c].bytes;
+			}
+		}
+		CHECK(d2h_cnt == 1);
+		CHECK(d2h_bytes == 2u * sizeof(CompactLogitRow));
+
+		/* Invalid top_k & runtime disable fallbacks. */
+		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 0u, &row) == -ENOTSUP);
+		CHECK(hip->final_norm_and_lm_head_topk(1u, true, kCompactLogitMaxK + 1u, &row) == -ENOTSUP);
+		hip->set_head_screen_enabled(false);
+		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 1u, &row) == -ENOTSUP);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 4. Disabled before load_model skips upload and falls back cleanly */
+	{
+		reset_state();
+		mock_hip_state *st = get_state();
+		st->total_vram_bytes   = 512ULL << 20;
+		st->copy_skip_h2d_data = 1;
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		hip->set_head_screen_enabled(false);
+		CHECK(hip->load_model(big_gguf, big_cfg, 0u, big_cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state(8u) == 0);
+		int32_t tok = 1;
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		CHECK(hip->run_layer_range(0u, big_cfg.n_layers, 0u, 1u) == 0);
+		CompactLogitRow row{};
+		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 1u, &row) == -ENOTSUP);
+		std::vector<float> full_logits(big_cfg.vocab_size, 0.0f);
+		CHECK(hip->final_norm_and_lm_head(1u, true, full_logits.data()) == 0);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 5. Insufficient VRAM headroom skips HeadScreen without failing load_model */
+	{
+		reset_state();
+		mock_hip_state *st = get_state();
+		st->total_vram_bytes   = 8ULL << 20; /* < est (~6.75 MiB) + reserve (2 MiB) */
+		st->copy_skip_h2d_data = 1;
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		hip->set_head_screen_enabled(true);
+		CHECK(hip->load_model(big_gguf, big_cfg, 0u, big_cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state(8u) == 0);
+		int32_t tok = 1;
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		CHECK(hip->run_layer_range(0u, big_cfg.n_layers, 0u, 1u) == 0);
+		CompactLogitRow row{};
+		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 1u, &row) == -ENOTSUP);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 6. CLI flag parsing for --head-screen auto|on|off */
+	{
+		EngineOptions opts;
+		CHECK(opts.head_screen == HeadScreenMode::Auto);
+		cli::EngineCliState cli_st;
+		const char *argv_on[]   = {"prog", "--head-screen", "on"};
+		const char *argv_off[]  = {"prog", "--head-screen", "off"};
+		const char *argv_auto[] = {"prog", "--head-screen", "auto"};
+		const char *argv_bad[]  = {"prog", "--head-screen", "bogus"};
+		int idx = 1;
+		CHECK(cli::try_parse_engine_flag(3, const_cast<char **>(argv_on), idx, opts, cli_st) == 1);
+		CHECK(opts.head_screen == HeadScreenMode::On);
+		idx = 1;
+		CHECK(cli::try_parse_engine_flag(3, const_cast<char **>(argv_off), idx, opts, cli_st) == 1);
+		CHECK(opts.head_screen == HeadScreenMode::Off);
+		idx = 1;
+		CHECK(cli::try_parse_engine_flag(3, const_cast<char **>(argv_auto), idx, opts, cli_st) == 1);
+		CHECK(opts.head_screen == HeadScreenMode::Auto);
+		idx = 1;
+		CHECK(cli::try_parse_engine_flag(3, const_cast<char **>(argv_bad), idx, opts, cli_st) == -1);
+	}
+}
+
 void run_tests(const std::string &mock_lib_path)
 {
 	test_artifact_path_layouts();
@@ -13101,6 +13373,7 @@ void run_tests(const std::string &mock_lib_path)
 		CHECK(get_state()->active_allocs == 0);
 	}
 
+
 	/* 13. Direct HipQuantRegistry vtable/dispatch + native 3-plane MLX Affine HipBackend tests */
 	test_hip_quant_registry();
 	test_hip_mlx_end_to_end(mock_lib_path, elf_hsaco.path, get_state, reset_state);
@@ -13147,6 +13420,9 @@ void run_tests(const std::string &mock_lib_path)
 	test_hip_mla(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_glm5(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 
+
+	/* 18. HeadScreen 2-stage exact LM head pruning & compact top-k handoff */
+	test_hip_head_screen(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	/* Verify zero VRAM and host leaks on teardown */
 	CHECK(get_state()->active_allocs == 0);
 	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);

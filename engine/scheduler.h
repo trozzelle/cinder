@@ -81,6 +81,12 @@ enum class EmbedPoolMode : uint32_t {
 	Mean      = 0u, /* average over every input token */
 	LastToken = 1u, /* the final token's hidden state */
 };
+enum class HeadScreenMode : uint32_t {
+	Auto = 0,
+	On   = 1,
+	Off  = 2,
+};
+
 
 struct EngineOptions {
 	ExecMode    mode          = ExecMode::SingleMetal;
@@ -142,6 +148,9 @@ struct EngineOptions {
 	 * only; CINDER_NO_HIP_GRAPH=1 turns it off for every HIP backend created in the process.
 	 */
 	bool        enable_hip_graph   = true;
+
+	/* HeadScreen 2-stage exact LM-head pruning & compact top-k handoff */
+	HeadScreenMode head_screen     = HeadScreenMode::Auto;
 
 	/* HIP paths */
 	std::string hip_lib_path;

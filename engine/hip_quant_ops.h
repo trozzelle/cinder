@@ -261,6 +261,25 @@ struct HipQuantOps {
 	bool (*supports_grouped_moe_situ_layer)(const void *state,
 						const HipExpertWeight &gate_up,
 						const HipExpertWeight &down) = nullptr;
+
+	/* Optional sparse-block matmul: evaluates only 128-row blocks where
+	 * (use_ids ? block == block_ids[m, idx] for some idx < block_counts[m]
+	 *          : block_flags[m * n_blocks + block] != 0)
+	 * and writes exact FP32 logits to y. Optional: may be nullptr for formats
+	 * that do not implement block-sparse evaluation. */
+	int (*launch_matmul_blocks)(const void *state,
+				    const HipQuantLaunchCtx &lc,
+				    void *x,
+				    uint32_t n_tokens,
+				    const HipWeight &w,
+				    void *y,
+				    uint32_t y_stride_floats,
+				    uint32_t n_blocks,
+				    const void *block_flags,
+				    const void *block_ids,
+				    const void *block_counts,
+				    uint32_t max_hot_blocks,
+				    bool use_ids) = nullptr;
 };
 
 class HipQuantRegistry {
@@ -303,6 +322,19 @@ public:
 			  const HipWeight &w,
 			  void *bias,
 			  void *y) const;
+	bool supports_matmul_blocks(WeightFormat fmt) const;
+	int launch_matmul_blocks(const HipQuantLaunchCtx &lc,
+				 void *x,
+				 uint32_t n_tokens,
+				 const HipWeight &w,
+				 void *y,
+				 uint32_t y_stride_floats,
+				 uint32_t n_blocks,
+				 const void *block_flags,
+				 const void *block_ids,
+				 const void *block_counts,
+				 uint32_t max_hot_blocks,
+				 bool use_ids) const;
 
 	int launch_moe_gate_up(const HipQuantLaunchCtx &lc,
 			       void *x,

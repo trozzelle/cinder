@@ -81,6 +81,7 @@ int fp4_hip_load_functions(void *state,
 		{"moe_down_weighted_reduce_fp4",        &Fp4HipState::fn_moe_down},
 		{"moe_grouped_gate_up_swiglu_fp4_wmma", &Fp4HipState::fn_moe_grouped_gu_wmma},
 		{"moe_grouped_down_fp4_wmma",           &Fp4HipState::fn_moe_grouped_down_wmma},
+		{"matmul_fp4_blocks",                   &Fp4HipState::fn_matmul_blocks},
 	};
 
 	Fp4HipState loaded{};
@@ -247,6 +248,60 @@ int fp4_hip_launch_matmul(const void *state,
 		return lc.launch_kernel(lc.ctx, fn, fp4_wmma_tiles(w.R), fp4_wmma_tiles(n_tokens), 1u,
 					kFp4Threads, 1u, 1u, 0u, params);
 	return lc.launch_kernel(lc.ctx, fn, fp4_row_blocks(w.R), n_tokens, 1u,
+				kFp4Threads, 1u, 1u, 0u, params);
+}
+
+int fp4_hip_launch_matmul_blocks(const void *state,
+				 const HipQuantLaunchCtx &lc,
+				 void *x,
+				 uint32_t n_tokens,
+				 const HipWeight &w,
+				 void *y,
+				 uint32_t y_stride_floats,
+				 uint32_t n_blocks,
+				 const void *block_flags,
+				 const void *block_ids,
+				 const void *block_counts,
+				 uint32_t max_hot_blocks,
+				 bool use_ids)
+{
+	if (n_tokens == 0u || w.R == 0u || w.K == 0u)
+		return 0;
+	if (!x || !y)
+		return -EINVAL;
+	if (use_ids && (!block_ids || !block_counts || max_hot_blocks == 0u))
+		return -EINVAL;
+	if (!use_ids && (!block_flags || n_blocks == 0u))
+		return -EINVAL;
+	const auto &st = *static_cast<const Fp4HipState *>(state);
+	if (!st.fn_matmul_blocks)
+		return -ENOTSUP;
+	const int rc = fp4_check_matrix(w);
+	if (rc != 0)
+		return rc;
+
+	void    *w_buf       = w.bufs[0];
+	void    *s_buf       = w.bufs[1];
+	void    *gs_buf      = fp4_global_scale_ptr(w, lc.dummy_buf);
+	uint32_t K           = w.K;
+	uint32_t R           = w.R;
+	uint32_t w_rb        = w.row_bytes[0];
+	uint32_t s_rb        = w.row_bytes[1];
+	uint32_t flags       = w.format_flags & kFp4KernelMask;
+	void    *flags_p     = block_flags ? const_cast<void *>(block_flags) : lc.dummy_buf;
+	void    *ids_p       = block_ids ? const_cast<void *>(block_ids) : lc.dummy_buf;
+	void    *counts_p    = block_counts ? const_cast<void *>(block_counts) : lc.dummy_buf;
+	uint32_t use_ids_u32 = use_ids ? 1u : 0u;
+	const unsigned int grid_blocks = use_ids ? max_hot_blocks : n_blocks;
+
+	void *params[] = {
+		&x, &w_buf, &s_buf, &gs_buf, &y,
+		&n_tokens, &K, &R, &w_rb, &s_rb, &flags,
+		&y_stride_floats, &n_blocks, &flags_p, &ids_p, &counts_p,
+		&max_hot_blocks, &use_ids_u32
+	};
+	return lc.launch_kernel(lc.ctx, st.fn_matmul_blocks,
+				grid_blocks * 32u, n_tokens, 1u,
 				kFp4Threads, 1u, 1u, 0u, params);
 }
 
@@ -532,6 +587,9 @@ const HipQuantOps kFp4HipOps = {
 	&fp4_hip_launch_moe_grouped_down,
 	&fp4_hip_supports_grouped_moe_layer,
 	nullptr,
+	nullptr,
+	nullptr,
+	&fp4_hip_launch_matmul_blocks,
 };
 
 } /* namespace */
