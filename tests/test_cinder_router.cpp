@@ -1301,6 +1301,18 @@ bool test_service_install_router_plist()
 	rc = parse_service_install_args({"--router", "--model", "/tmp/m.gguf"}, cfg_conflict, err);
 	CHECK(rc != 0, "--router and --model must be mutually exclusive");
 
+	ServiceInstallConfig cfg_default_router;
+	rc = parse_service_install_args({"--router"}, cfg_default_router, err);
+	CHECK(rc == 0 && cfg_default_router.router_mode, "--router without --router-config must succeed");
+	std::string plist_default = render_cinder_serve_plist(paths, cfg_default_router, "/tmp/cinder-logs");
+	CHECK(plist_default.find("<string>--host</string>") == std::string::npos &&
+	      plist_default.find("<string>--port</string>") == std::string::npos,
+	      "default --router plist must not override default router.toml host/port");
+
+	ServiceInstallConfig cfg_dock_noport;
+	rc = parse_service_install_args({"--router", "--dock-host", "http://dock.local"}, cfg_dock_noport, err);
+	CHECK(rc != 0, "--router with --dock-host must require explicit --port");
+
 	ServiceInstallConfig cfg_mode_conflict;
 	rc = parse_service_install_args({"--router", "--mode", "single-metal"}, cfg_mode_conflict, err);
 	CHECK(rc != 0, "--router and --mode must be mutually exclusive");

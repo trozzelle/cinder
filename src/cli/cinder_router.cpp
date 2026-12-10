@@ -1962,6 +1962,9 @@ void CinderRouterServer::handle_connection(int client_fd)
 	std::string       model_ref       = m_ptr->model;
 	std::string       draft_model_ref = m_ptr->draft_model;
 	std::string       mtp_model_ref   = m_ptr->mtp_model;
+	std::string       cur_model_path  = m_ptr->model_path;
+	std::string       cur_draft_path  = m_ptr->draft_model_path;
+	std::string       cur_mtp_path    = m_ptr->mtp_model_path;
 	std::optional<RouterProfile> profile_copy;
 	if (prof_ptr)
 		profile_copy = *prof_ptr;
@@ -1980,6 +1983,9 @@ void CinderRouterServer::handle_connection(int client_fd)
 					model_ref       = entry.model;
 					draft_model_ref = entry.draft_model;
 					mtp_model_ref   = entry.mtp_model;
+					cur_model_path  = entry.model_path;
+					cur_draft_path  = entry.draft_model_path;
+					cur_mtp_path    = entry.mtp_model_path;
 					break;
 				}
 			}
@@ -2005,18 +2011,23 @@ void CinderRouterServer::handle_connection(int client_fd)
 			} guard{pull_mu_, pull_cv_, pulling_models_, canonical_id};
 
 			const std::string models_dir = cfg.models_dir.empty() ? default_models_dir() : cfg.models_dir;
-			auto pull_one = [&](const std::string &ref, std::string &out_path, std::string &perr) -> bool {
-				if (ref.empty())
+			auto pull_if_unresolved = [&](const std::string &ref,
+						      const std::string &existing_path,
+						      std::string &out_path,
+						      std::string &perr) -> bool {
+				if (ref.empty() || !existing_path.empty()) {
+					out_path.clear();
 					return true;
+				}
 				bool attempted = false;
 				out_path = resolve_or_pull_model_arg(paths_, ref, models_dir, true, &attempted, &perr);
 				return !out_path.empty();
 			};
 
 			std::string resolved_model, resolved_draft, resolved_mtp, pull_err;
-			if (!pull_one(model_ref, resolved_model, pull_err) ||
-			    !pull_one(draft_model_ref, resolved_draft, pull_err) ||
-			    !pull_one(mtp_model_ref, resolved_mtp, pull_err)) {
+			if (!pull_if_unresolved(model_ref, cur_model_path, resolved_model, pull_err) ||
+			    !pull_if_unresolved(draft_model_ref, cur_draft_path, resolved_draft, pull_err) ||
+			    !pull_if_unresolved(mtp_model_ref, cur_mtp_path, resolved_mtp, pull_err)) {
 				send_error_json(client_fd, 502, is_anthropic, "server_error", "model_pull_failed",
 						"api_error",
 						pull_err.empty() ? ("failed to pull model '" + model_ref + "'") : pull_err,
@@ -2031,10 +2042,11 @@ void CinderRouterServer::handle_connection(int client_fd)
 				RouterConfig updated = copy_config();
 				for (auto &entry : updated.models) {
 					if (entry.id == canonical_id) {
-						entry.model_path = resolved_model;
-						if (!resolved_draft.empty())
+						if (entry.model_path.empty() && !resolved_model.empty())
+							entry.model_path = resolved_model;
+						if (entry.draft_model_path.empty() && !resolved_draft.empty())
 							entry.draft_model_path = resolved_draft;
-						if (!resolved_mtp.empty())
+						if (entry.mtp_model_path.empty() && !resolved_mtp.empty())
 							entry.mtp_model_path = resolved_mtp;
 						entry.pending_pull = false;
 						break;

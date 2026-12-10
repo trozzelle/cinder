@@ -619,6 +619,10 @@ int parse_service_install_args(const std::vector<std::string> &args,
 		err = "--mode cannot be combined with --router (configure per-model mode in router.toml or pass --auto-policy after --)";
 		return -EINVAL;
 	}
+	if (cfg.router_mode && !cfg.dock_host.empty() && !cfg.port_explicit) {
+		err = "--port is required when combining --router with --dock-host so dock-agent polls the router's listen port";
+		return -EINVAL;
+	}
 	if (cfg.server_kind == ServiceServerKind::CinderServe && !cfg.router_mode && cfg.model_path.empty()) {
 		err = "--model PATH or --router is required for --server cinder-serve (or pass --no-server with --dock-host)";
 		return -EINVAL;
@@ -661,11 +665,11 @@ std::string render_cinder_serve_plist(const InstallPaths &raw_paths,
 			spec.program_args.push_back("--router-config");
 			spec.program_args.push_back(cfg.router_config_path);
 		}
-		if (cfg.host_explicit || cfg.router_config_path.empty()) {
+		if (cfg.host_explicit) {
 			spec.program_args.push_back("--host");
 			spec.program_args.push_back(cfg.listen_host);
 		}
-		if (cfg.port_explicit || cfg.router_config_path.empty()) {
+		if (cfg.port_explicit) {
 			spec.program_args.push_back("--port");
 			spec.program_args.push_back(std::to_string(cfg.listen_port));
 		}
