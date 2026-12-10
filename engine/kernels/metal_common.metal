@@ -245,4 +245,40 @@ inline float4 kv_load4(uint kv_type, device const uchar *row, uint d)
 			   float(int((uint(qs[2]) >> shift) & 0x0Fu) - 8), float(int((uint(qs[3]) >> shift) & 0x0Fu) - 8));
 }
 
+/* -------------------------------------------------------------------------- */
+/* Shared radix-select / threadgroup exclusive-scan primitives (DSA & QSA)    */
+/* -------------------------------------------------------------------------- */
+
+constant uint CINDER_SELECT_RADIX_BINS = 256u;
+
+/* Monotone map of a float onto uint (larger float, larger key); -0 equals +0 and NaN ranks lowest. */
+inline uint cinder_ordered_float_key(float v)
+{
+	uint b = as_type<uint>(v);
+	if ((b & 0x7FFFFFFFu) > 0x7F800000u)
+		b = 0xFF800000u; /* NaN -> -INFINITY */
+	if (b == 0x80000000u)
+		b = 0u; /* -0.0 -> +0.0 (integer bit-space avoids fast-math no-signed-zeros folding) */
+	return ((b & 0x80000000u) != 0u) ? ~b : (b | 0x80000000u);
+}
+
+/* Exclusive prefix sum of one value per thread in thread order; `total` receives the TG sum. */
+inline uint cinder_tg_excl_scan(uint v, threadgroup uint *tot, uint sg, uint lane, uint n_sg, thread uint &total)
+{
+	const uint ex = simd_prefix_exclusive_sum(v);
+	const uint sg_total = simd_sum(v);
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (lane == 0u)
+		tot[sg] = sg_total;
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	uint off = 0u;
+	total = 0u;
+	for (uint i = 0u; i < n_sg; i++) {
+		if (i < sg)
+			off += tot[i];
+		total += tot[i];
+	}
+	return ex + off;
+}
+
 #endif /* CINDER_ENGINE_METAL_COMMON_METAL */

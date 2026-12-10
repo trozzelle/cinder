@@ -1830,7 +1830,7 @@ kernel void qsa_select_blocks(device const float      *q_idx      [[buffer(0)]],
 	threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
 	/* 2. 4-pass 256-bin radix select of the k_sel-th largest score (deterministic tie-break by smaller block id) */
-	threadgroup atomic_uint hist[DSA_SELECT_BINS];
+	threadgroup atomic_uint hist[CINDER_SELECT_RADIX_BINS];
 	threadgroup uint pick[2];
 	threadgroup uint tot[32];
 	uint prefix = 0u;
@@ -1838,11 +1838,11 @@ kernel void qsa_select_blocks(device const float      *q_idx      [[buffer(0)]],
 	uint k_rem  = k_sel;
 	for (uint pass = 0u; pass < 4u; pass++) {
 		const uint shift = 24u - 8u * pass;
-		for (uint i = tid; i < DSA_SELECT_BINS; i += tg_size)
+		for (uint i = tid; i < CINDER_SELECT_RADIX_BINS; i += tg_size)
 			atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
 		threadgroup_barrier(mem_flags::mem_threadgroup);
 		for (uint b = tid; b < n_full_blocks; b += tg_size) {
-			const uint key = dsa_float_key(sc_row[b]);
+			const uint key = cinder_ordered_float_key(sc_row[b]);
 			if ((key & mask) == prefix)
 				atomic_fetch_add_explicit(&hist[(key >> shift) & 0xFFu], 1u, memory_order_relaxed);
 		}
@@ -1850,7 +1850,7 @@ kernel void qsa_select_blocks(device const float      *q_idx      [[buffer(0)]],
 		if (tid == 0u) {
 			uint cum = 0u;
 			uint dig = 0u;
-			for (int dg = int(DSA_SELECT_BINS) - 1; dg >= 0; dg--) {
+			for (int dg = int(CINDER_SELECT_RADIX_BINS) - 1; dg >= 0; dg--) {
 				const uint c = atomic_load_explicit(&hist[dg], memory_order_relaxed);
 				if (cum + c >= k_rem) {
 					dig = uint(dg);
@@ -1873,14 +1873,14 @@ kernel void qsa_select_blocks(device const float      *q_idx      [[buffer(0)]],
 	for (uint base = 0u; base < n_full_blocks; base += tg_size) {
 		const uint b     = base + tid;
 		const bool valid = b < n_full_blocks;
-		const uint key   = valid ? dsa_float_key(sc_row[b]) : 0u;
+		const uint key   = valid ? cinder_ordered_float_key(sc_row[b]) : 0u;
 		const bool is_gt = valid && key > prefix;
 		const bool is_eq = valid && key == prefix;
 		uint eq_total = 0u;
-		const uint eq_ex = glm5_tg_excl_scan(is_eq ? 1u : 0u, tot, sg, lane, n_sg, eq_total);
+		const uint eq_ex = cinder_tg_excl_scan(is_eq ? 1u : 0u, tot, sg, lane, n_sg, eq_total);
 		const bool take  = is_gt || (is_eq && (eq_before + eq_ex) < k_rem);
 		uint sel_total = 0u;
-		const uint sel_ex = glm5_tg_excl_scan(take ? 1u : 0u, tot, sg, lane, n_sg, sel_total);
+		const uint sel_ex = cinder_tg_excl_scan(take ? 1u : 0u, tot, sg, lane, n_sg, sel_total);
 		if (take)
 			dst[sel_before + sel_ex] = b;
 		eq_before  += eq_total;
@@ -1888,6 +1888,27 @@ kernel void qsa_select_blocks(device const float      *q_idx      [[buffer(0)]],
 	}
 	if (tid == 0u)
 		sel_counts[t] = k_sel;
+}
+
+/* Map logical attended index u into its physical KV sequence position s. */
+inline uint qsa_sparse_token_pos(uint               u,
+				 bool               is_dense,
+				 uint               sel_toks,
+				 uint               tail_start,
+				 device const uint *my_blocks,
+				 uint               kpool,
+				 bool               kpool_pow2,
+				 uint               kpool_shift,
+				 uint               kpool_mask)
+{
+	if (is_dense)
+		return u;
+	if (u < sel_toks) {
+		const uint b = kpool_pow2 ? (u >> kpool_shift) : (u / kpool);
+		const uint r = kpool_pow2 ? (u & kpool_mask) : (u % kpool);
+		return (kpool_pow2 ? (my_blocks[b] << kpool_shift) : (my_blocks[b] * kpool)) + r;
+	}
+	return tail_start + (u - sel_toks);
 }
 
 /*
@@ -1944,16 +1965,8 @@ inline void gqa_sparse_range_accum(device const float *qh,
 		const bool f16_v = (kv_type_v == KV_TYPE_F16);
 
 		for (uint u = u0 + sg; u < u1; u += n_sg) {
-			uint s = u;
-			if (!is_dense) {
-				if (u < sel_toks) {
-					const uint b = kpool_pow2 ? (u >> kpool_shift) : (u / kpool);
-					const uint r = kpool_pow2 ? (u & kpool_mask) : (u % kpool);
-					s = (kpool_pow2 ? (my_blocks[b] << kpool_shift) : (my_blocks[b] * kpool)) + r;
-				} else {
-					s = tail_start + (u - sel_toks);
-				}
-			}
+			const uint s = qsa_sparse_token_pos(u, is_dense, sel_toks, tail_start, my_blocks,
+							    kpool, kpool_pow2, kpool_shift, kpool_mask);
 			const uint phys       = bt[s >> 4];
 			const uint off_in_blk = s & 15u;
 			device const uchar *ks = k_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, k_row_bytes);
@@ -2009,16 +2022,8 @@ inline void gqa_sparse_range_accum(device const float *qh,
 			my_o[i] = 0.0f;
 
 		for (uint u = u0 + sg; u < u1; u += n_sg) {
-			uint s = u;
-			if (!is_dense) {
-				if (u < sel_toks) {
-					const uint b = kpool_pow2 ? (u >> kpool_shift) : (u / kpool);
-					const uint r = kpool_pow2 ? (u & kpool_mask) : (u % kpool);
-					s = (kpool_pow2 ? (my_blocks[b] << kpool_shift) : (my_blocks[b] * kpool)) + r;
-				} else {
-					s = tail_start + (u - sel_toks);
-				}
-			}
+			const uint s = qsa_sparse_token_pos(u, is_dense, sel_toks, tail_start, my_blocks,
+							    kpool, kpool_pow2, kpool_shift, kpool_mask);
 			const uint phys       = bt[s >> 4];
 			const uint off_in_blk = s & 15u;
 			device const uchar *ks = k_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, k_row_bytes);
@@ -2160,7 +2165,7 @@ kernel void gqa_attention_sparse_splitk(device const float          *q          
 	const uint h     = tgid.x;
 	const uint t     = tgid.y;
 	const uint split = tgid.z;
-	if (h >= p.n_heads || t >= p.n_tokens || p.n_splits == 0u || split >= p.n_splits)
+	if (h >= p.n_heads || t >= p.n_tokens || p.n_splits == 0u || p.n_splits > 32u || split >= p.n_splits)
 		return;
 
 	const uint seq_len       = p.pos + t + 1u;

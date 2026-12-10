@@ -386,7 +386,8 @@ int fp4_hip_launch_moe_grouped_gate_up(const void *state,
 				       void *sorted_act,
 				       uint32_t max_tiles,
 				       uint32_t d_model,
-				       uint32_t d_ff_exp)
+				       uint32_t d_ff_exp,
+				       uint32_t /*max_sorted_rows*/)
 {
 	if (max_tiles == 0u || d_model == 0u || d_ff_exp == 0u)
 		return 0;
@@ -454,7 +455,8 @@ int fp4_hip_launch_moe_grouped_down(const void *state,
 				    void *sorted_out,
 				    uint32_t max_tiles,
 				    uint32_t d_ff_exp,
-				    uint32_t d_model)
+				    uint32_t d_model,
+				    uint32_t /*max_sorted_rows*/)
 {
 	if (max_tiles == 0u || d_model == 0u || d_ff_exp == 0u)
 		return 0;
@@ -494,7 +496,8 @@ bool fp4_hip_supports_grouped_moe_layer(const void *state,
 					const HipExpertWeight &gate,
 					const HipExpertWeight &up,
 					bool fused_gate_up,
-					const HipExpertWeight &down)
+					const HipExpertWeight &down,
+					uint32_t /*max_sorted_rows*/)
 {
 	const auto &st = *static_cast<const Fp4HipState *>(state);
 	if (!st.fn_moe_grouped_gu_wmma || !st.fn_moe_grouped_down_wmma)

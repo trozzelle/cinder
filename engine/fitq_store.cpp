@@ -609,23 +609,46 @@ int FitqStore::verify_source_file_if_listed(const std::string &filename,
 	return 0;
 }
 
-int FitqStore::open(const std::string &path, std::string *err)
-{
-	close();
+struct FitqStore::OpenCtx {
+	struct ParsedRecord {
+		const JsonValue::Object           *obj = nullptr;
+		std::string                        kind;
+		std::string                        role;
+		std::vector<uint64_t>              shape;
+		std::map<std::string, PartSlice>   parts;
+	};
 
+	std::string                                                  file_path;
+	JsonValue                                                    root;
+	const JsonValue                                             *meta_v       = nullptr;
+	const JsonValue                                             *tens_v       = nullptr;
+	const JsonValue                                             *tsha_v       = nullptr;
+	MetaNames                                                    names{};
+	uint64_t                                                     payload_base = 0u;
+	std::map<std::string, ParsedRecord>                          parsed_records;
+	std::unordered_map<std::string, SignRecord>                  signs_map;
+	std::map<ExpertBucketKey, std::map<uint32_t, FitqMatrixSrc>> expert_buckets;
+	std::map<uint32_t, std::vector<uint64_t>>                    ple_mult_by_layer;
+	std::map<uint32_t, std::vector<uint32_t>>                    ple_off_by_layer;
+	std::map<uint32_t, std::vector<uint32_t>>                    ple_vsz_by_layer;
+};
+
+int FitqStore::open_and_map(const std::string &path, OpenCtx &ctx, std::string *err)
+{
 	struct stat st{};
 	if (stat(path.c_str(), &st) != 0) {
+		const int e = errno ? errno : ENOENT;
 		set_err(err, "cannot stat FITQ path: " + path);
-		return -errno;
+		return -e;
 	}
 
-	std::string file_path;
 	if (S_ISDIR(st.st_mode)) {
 		dir_path_ = path;
 		DIR *d = opendir(dir_path_.c_str());
 		if (!d) {
+			const int e = errno ? errno : EIO;
 			set_err(err, "failed to open FITQ directory: " + dir_path_);
-			return -errno;
+			return -e;
 		}
 		std::vector<std::string> found;
 		struct dirent *ent = nullptr;
@@ -648,61 +671,61 @@ int FitqStore::open(const std::string &path, std::string *err)
 				     " .fitq files in " + dir_path_ + "; FORMAT.md §2 requires exactly one)");
 			return -EINVAL;
 		}
-		file_path = found[0];
+		ctx.file_path = found[0];
 	} else if (S_ISREG(st.st_mode)) {
-		file_path = path;
-		dir_path_ = hf_parent_dir(path);
+		ctx.file_path = path;
+		dir_path_     = hf_parent_dir(path);
 	} else {
 		set_err(err, "FITQ path is neither a regular file nor a directory: " + path);
 		return -EINVAL;
 	}
 
-	fd_ = ::open(file_path.c_str(), O_RDONLY);
+	fd_ = ::open(ctx.file_path.c_str(), O_RDONLY);
 	if (fd_ < 0) {
-		set_err(err, "failed to open FITQ file: " + file_path);
-		return -errno;
+		const int e = errno ? errno : EIO;
+		set_err(err, "failed to open FITQ file: " + ctx.file_path);
+		return -e;
 	}
 	struct stat fst{};
 	if (fstat(fd_, &fst) != 0) {
 		const int e = errno ? errno : EINVAL;
-		close();
-		set_err(err, "failed to stat FITQ file: " + file_path);
+		set_err(err, "failed to stat FITQ file: " + ctx.file_path);
 		return -e;
 	}
 	if (!S_ISREG(fst.st_mode) || fst.st_size < 64) {
-		close();
-		set_err(err, "truncated or invalid FITQ file (< 64 bytes): " + file_path);
+		set_err(err, "truncated or invalid FITQ file (< 64 bytes): " + ctx.file_path);
 		return -EINVAL;
 	}
 	file_size_ = static_cast<size_t>(fst.st_size);
 	void *p = mmap(nullptr, file_size_, PROT_READ, MAP_PRIVATE, fd_, 0);
 	if (p == MAP_FAILED) {
 		const int e = errno ? errno : ENOMEM;
-		close();
-		set_err(err, "mmap failed for FITQ file: " + file_path);
+		set_err(err, "mmap failed for FITQ file: " + ctx.file_path);
 		return -e;
 	}
 	mapped_ = static_cast<uint8_t *>(p);
+	return 0;
+}
 
+int FitqStore::parse_and_verify_header(OpenCtx &ctx, std::string *err)
+{
 	/* ---- 1. Container prefix & header framing (§3.1) ---- */
 	if (std::memcmp(mapped_, "FITQ", 4) != 0) {
-		close();
-		set_err(err, "invalid FITQ magic in " + file_path);
+		set_err(err, "invalid FITQ magic in " + ctx.file_path);
 		return -EINVAL;
 	}
 	const uint32_t container_ver = read_u32_le(mapped_ + 4u);
 	if (container_ver != 1u) {
-		close();
 		set_err(err, "unsupported FITQ container version " + std::to_string(container_ver));
 		return -EINVAL;
 	}
 	uint64_t H = 0u;
 	std::memcpy(&H, mapped_ + 8u, sizeof(H));
 	if (H == 0u || H > kMaxFitqHeaderBytes || H > file_size_ - 16u || ((16u + H) & 63u) != 0u) {
-		close();
 		set_err(err, "invalid FITQ header length H=" + std::to_string(H));
 		return -EINVAL;
 	}
+	ctx.payload_base = 16u + H;
 
 	const std::string_view hdr_padded(reinterpret_cast<const char *>(mapped_ + 16u),
 					  static_cast<size_t>(H));
@@ -712,58 +735,52 @@ int FitqStore::open(const std::string &path, std::string *err)
 	const size_t pad_bytes = hdr_padded.size() - json_len;
 	if (json_len < 2u || pad_bytes >= 64u ||
 	    hdr_padded[0] != '{' || hdr_padded[json_len - 1u] != '}') {
-		close();
 		set_err(err, "invalid FITQ header padding or JSON framing");
 		return -EINVAL;
 	}
 	const std::string_view json_sv = hdr_padded.substr(0u, json_len);
 	if (!utf8_valid(json_sv)) {
-		close();
 		set_err(err, "FITQ header is not valid UTF-8");
 		return -EINVAL;
 	}
 
-	JsonValue root;
 	JsonParseOptions popts{};
 	popts.reject_duplicate_keys = true;
-	if (json_parse(json_sv, root, err, popts) != 0 || !root.is_object()) {
+	if (json_parse(json_sv, ctx.root, err, popts) != 0 || !ctx.root.is_object()) {
 		if (err && err->empty())
 			set_err(err, "corrupt FITQ JSON header");
-		close();
 		return -EINVAL;
 	}
 
 	/* ---- 2. Top-level keys & meta integrity (§4.1, §4.2.1, §4.2.3, §11.1) ---- */
-	const auto &root_obj = root.as_object();
+	const auto &root_obj = ctx.root.as_object();
 	if (root_obj.size() != 4u ||
-	    !root.find("format") || !root.find("meta") ||
-	    !root.find("tensors") || !root.find("version")) {
-		close();
+	    !ctx.root.find("format") || !ctx.root.find("meta") ||
+	    !ctx.root.find("tensors") || !ctx.root.find("version")) {
 		set_err(err, "FITQ header must have exactly keys {format, meta, tensors, version}");
 		return -EINVAL;
 	}
-	const JsonValue *fmt_v  = root.find("format");
-	const JsonValue *ver_v  = root.find("version");
-	const JsonValue *meta_v = root.find("meta");
-	const JsonValue *tens_v = root.find("tensors");
+	const JsonValue *fmt_v  = ctx.root.find("format");
+	const JsonValue *ver_v  = ctx.root.find("version");
+	const JsonValue *meta_v = ctx.root.find("meta");
+	const JsonValue *tens_v = ctx.root.find("tensors");
 	if (!fmt_v->is_string() || fmt_v->as_string() != "FITQ" ||
 	    !ver_v->is_int() || ver_v->as_int(-1) != 1 ||
 	    !meta_v->is_object() || !tens_v->is_object() || tens_v->as_object().empty()) {
-		close();
 		set_err(err, "invalid FITQ format/version/meta/tensors top-level values");
 		return -EINVAL;
 	}
+	ctx.meta_v = meta_v;
+	ctx.tens_v = tens_v;
 
 	/* 1.0 header form: no sizes or stats keys */
 	if (meta_v->find("sizes") || meta_v->find("stats")) {
-		close();
 		set_err(err, "FITQ 1.0 header must not contain meta.sizes or meta.stats");
 		return -EINVAL;
 	}
 
 	/* Partial files refused unless explicitly requested */
 	if (const JsonValue *pv = meta_v->find("partial"); pv && !pv->is_null()) {
-		close();
 		set_err(err, "FITQ file has non-null meta.partial (incomplete test file)");
 		return -EINVAL;
 	}
@@ -771,11 +788,9 @@ int FitqStore::open(const std::string &path, std::string *err)
 	/* Required meta.names (§4.2.3) */
 	const JsonValue *names_v = meta_v->find("names");
 	if (!names_v || !names_v->is_object() || names_v->as_object().size() != 4u) {
-		close();
 		set_err(err, "missing or malformed meta.names in FITQ header");
 		return -EINVAL;
 	}
-	MetaNames names{};
 	const auto get_nonempty_str = [](const JsonValue *obj, const char *k, std::string &dst) -> bool {
 		const JsonValue *v = obj->find(k);
 		if (!v || !v->is_string() || v->as_string().empty())
@@ -783,31 +798,29 @@ int FitqStore::open(const std::string &path, std::string *err)
 		dst = v->as_string();
 		return true;
 	};
-	if (!get_nonempty_str(names_v, "embedding", names.embedding) ||
-	    !get_nonempty_str(names_v, "experts", names.experts) ||
-	    !get_nonempty_str(names_v, "head", names.head) ||
-	    !get_nonempty_str(names_v, "layers", names.layers)) {
-		close();
+	if (!get_nonempty_str(names_v, "embedding", ctx.names.embedding) ||
+	    !get_nonempty_str(names_v, "experts", ctx.names.experts) ||
+	    !get_nonempty_str(names_v, "head", ctx.names.head) ||
+	    !get_nonempty_str(names_v, "layers", ctx.names.layers)) {
 		set_err(err, "meta.names must contain 4 non-empty strings {embedding, experts, head, layers}");
 		return -EINVAL;
 	}
 
 	/* Integrity keys: signature, tensor_sha256, weights_sha256 */
-	const JsonValue *sig_v   = meta_v->find("signature");
-	const JsonValue *tsha_v  = meta_v->find("tensor_sha256");
-	const JsonValue *wsha_v  = meta_v->find("weights_sha256");
+	const JsonValue *sig_v  = meta_v->find("signature");
+	const JsonValue *tsha_v = meta_v->find("tensor_sha256");
+	const JsonValue *wsha_v = meta_v->find("weights_sha256");
 	if (!sig_v || !sig_v->is_string() || !is_hex64_lower(sig_v->as_string()) ||
 	    !wsha_v || !wsha_v->is_string() || !is_hex64_lower(wsha_v->as_string()) ||
 	    !tsha_v || !tsha_v->is_object()) {
-		close();
 		set_err(err, "missing or malformed FITQ integrity keys (signature/weights_sha256/tensor_sha256)");
 		return -EINVAL;
 	}
+	ctx.tsha_v = tsha_v;
 
-	/* Verify meta.signature (§3.2, §4.2.1) structurally via meta_span */
+	/* Verify meta.signature (§3.2, §4.2.1) by streaming 3 zero-copy chunks over json_sv */
 	std::string_view meta_span;
 	if (!find_json_member_span(json_sv, "meta", meta_span)) {
-		close();
 		set_err(err, "failed to locate meta span in FITQ header");
 		return -EINVAL;
 	}
@@ -816,17 +829,23 @@ int FitqStore::open(const std::string &path, std::string *err)
 		if (!find_json_member_span(meta_span, "signature", sig_span) ||
 		    sig_span.size() != 66u || sig_span.front() != '"' || sig_span.back() != '"' ||
 		    sig_span.substr(1u, 64u) != sig_v->as_string()) {
-			close();
 			set_err(err, "FITQ header missing canonical meta.signature \"<64hex>\"");
 			return -EINVAL;
 		}
+		static constexpr uint8_t kZero64[64] = {
+			'0','0','0','0','0','0','0','0','0','0','0','0','0','0','0','0',
+			'0','0','0','0','0','0','0','0','0','0','0','0','0','0','0','0',
+			'0','0','0','0','0','0','0','0','0','0','0','0','0','0','0','0',
+			'0','0','0','0','0','0','0','0','0','0','0','0','0','0','0','0',
+		};
 		const size_t hex_off = static_cast<size_t>(sig_span.data() - json_sv.data()) + 1u;
-		std::string masked(json_sv);
-		masked.replace(hex_off, 64u, 64u, '0');
-		const std::string got_sig = sha256_hex_bytes(
-			reinterpret_cast<const uint8_t *>(masked.data()), masked.size());
-		if (got_sig != sig_v->as_string()) {
-			close();
+		CC_SHA256_CTX sctx;
+		CC_SHA256_Init(&sctx);
+		const uint8_t *jbytes = reinterpret_cast<const uint8_t *>(json_sv.data());
+		sha256_update_large(sctx, jbytes, hex_off);
+		sha256_update_large(sctx, kZero64, sizeof(kZero64));
+		sha256_update_large(sctx, jbytes + hex_off + 64u, json_sv.size() - (hex_off + 64u));
+		if (sha256_hex_finish(sctx) != sig_v->as_string()) {
 			set_err(err, "FITQ meta.signature sha256 mismatch");
 			return -EINVAL;
 		}
@@ -837,7 +856,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 		std::string_view tsha_span, tens_span;
 		if (!find_json_member_span(meta_span, "tensor_sha256", tsha_span) ||
 		    !find_json_member_span(json_sv, "tensors", tens_span)) {
-			close();
 			set_err(err, "failed to locate meta.tensor_sha256 / tensors spans in FITQ header");
 			return -EINVAL;
 		}
@@ -851,9 +869,7 @@ int FitqStore::open(const std::string &path, std::string *err)
 		sha256_update_large(wctx, reinterpret_cast<const uint8_t *>(kMid.data()), kMid.size());
 		sha256_update_large(wctx, reinterpret_cast<const uint8_t *>(tens_span.data()), tens_span.size());
 		sha256_update_large(wctx, reinterpret_cast<const uint8_t *>(kSuf.data()), kSuf.size());
-		const std::string got_wsha = sha256_hex_finish(wctx);
-		if (got_wsha != wsha_v->as_string()) {
-			close();
+		if (sha256_hex_finish(wctx) != wsha_v->as_string()) {
 			set_err(err, "FITQ meta.weights_sha256 mismatch");
 			return -EINVAL;
 		}
@@ -863,7 +879,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 	has_source_files_ = false;
 	if (const JsonValue *sf_v = meta_v->find("source_files")) {
 		if (!sf_v->is_object()) {
-			close();
 			set_err(err, "meta.source_files must be a JSON object");
 			return -EINVAL;
 		}
@@ -871,7 +886,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 		for (const auto &kv : sf_v->as_object()) {
 			if (!is_valid_source_filename(kv.first) || !kv.second.is_object() ||
 			    kv.second.as_object().size() != 2u) {
-				close();
 				set_err(err, "invalid meta.source_files entry '" + kv.first + "'");
 				return -EINVAL;
 			}
@@ -879,35 +893,27 @@ int FitqStore::open(const std::string &path, std::string *err)
 			const JsonValue *shv = kv.second.find("sha256");
 			if (!get_strict_u64(kv.second.find("bytes"), fbytes) ||
 			    !shv || !shv->is_string() || !is_hex64_lower(shv->as_string())) {
-				close();
 				set_err(err, "malformed bytes/sha256 in meta.source_files['" + kv.first + "']");
 				return -EINVAL;
 			}
 			source_files_[kv.first] = SourceFileEntry{fbytes, shv->as_string()};
 		}
 	}
+	return 0;
+}
 
+int FitqStore::verify_payload_parts(OpenCtx &ctx, std::string *err)
+{
 	/* ---- 3. Common record checks, payload layout & tensor_sha256 (§3.3, §4.3, §11.1) ---- */
-	const auto &tens_obj = tens_v->as_object();
-	const auto &tsha_obj = tsha_v->as_object();
+	const auto &tens_obj = ctx.tens_v->as_object();
+	const auto &tsha_obj = ctx.tsha_v->as_object();
 	if (tens_obj.size() != tsha_obj.size()) {
-		close();
 		set_err(err, "meta.tensor_sha256 keys do not match tensors");
 		return -EINVAL;
 	}
 
-	const uint64_t payload_base = 16u + H;
-	const uint64_t payload_size = static_cast<uint64_t>(file_size_) - payload_base;
-	const uint8_t *payload_ptr  = mapped_ + payload_base;
-
-	struct ParsedRecord {
-		const JsonValue::Object           *obj = nullptr;
-		std::string                        kind;
-		std::string                        role;
-		std::vector<uint64_t>              shape;
-		std::map<std::string, PartSlice>   parts;
-	};
-	std::map<std::string, ParsedRecord> parsed_records;
+	const uint64_t payload_size = static_cast<uint64_t>(file_size_) - ctx.payload_base;
+	const uint8_t *payload_ptr  = mapped_ + ctx.payload_base;
 
 	uint64_t cursor = 0u;
 	bool first_part = true;
@@ -916,12 +922,10 @@ int FitqStore::open(const std::string &path, std::string *err)
 		auto sha_it = tsha_obj.find(tname);
 		if (sha_it == tsha_obj.end() || !sha_it->second.is_string() ||
 		    !is_hex64_lower(sha_it->second.as_string())) {
-			close();
 			set_err(err, "missing or invalid meta.tensor_sha256 for '" + tname + "'");
 			return -EINVAL;
 		}
 		if (!tkv.second.is_object()) {
-			close();
 			set_err(err, "tensor record '" + tname + "' is not an object");
 			return -EINVAL;
 		}
@@ -934,26 +938,23 @@ int FitqStore::open(const std::string &path, std::string *err)
 		    !kv_role || !kv_role->is_string() ||
 		    !kv_shape || !kv_shape->is_array() ||
 		    !kv_parts || !kv_parts->is_object() || kv_parts->as_object().empty()) {
-			close();
 			set_err(err, "missing or invalid common keys on record '" + tname + "'");
 			return -EINVAL;
 		}
 		if (const JsonValue *lv = tkv.second.find("layer")) {
 			if (!lv->is_int()) {
-				close();
 				set_err(err, "non-integer 'layer' on record '" + tname + "'");
 				return -EINVAL;
 			}
 		}
 
-		ParsedRecord pr{};
+		OpenCtx::ParsedRecord pr{};
 		pr.obj  = &robj;
 		pr.kind = kv_kind->as_string();
 		pr.role = kv_role->as_string();
 		for (const JsonValue &dv : kv_shape->as_array()) {
 			uint64_t dim = 0u;
 			if (!get_strict_u64(&dv, dim)) {
-				close();
 				set_err(err, "invalid shape dimension on record '" + tname + "'");
 				return -EINVAL;
 			}
@@ -964,27 +965,23 @@ int FitqStore::open(const std::string &path, std::string *err)
 		CC_SHA256_Init(&tctx);
 		for (const auto &pkv : kv_parts->as_object()) {
 			if (!pkv.second.is_array() || pkv.second.as_array().size() != 2u) {
-				close();
 				set_err(err, "malformed part '" + pkv.first + "' on record '" + tname + "'");
 				return -EINVAL;
 			}
 			uint64_t off = 0u, len = 0u;
 			if (!get_strict_u64(&pkv.second.as_array()[0], off) ||
 			    !get_strict_u64(&pkv.second.as_array()[1], len) || len == 0u) {
-				close();
 				set_err(err, "invalid part offset/length on '" + tname + "." + pkv.first + "'");
 				return -EINVAL;
 			}
 			const uint64_t expected_off = first_part ? 0u : ((cursor + 63u) & ~uint64_t{63u});
 			if (off != expected_off || off > payload_size || len > payload_size - off) {
-				close();
 				set_err(err, "misaligned/out-of-order/out-of-bounds part '" +
 					     tname + "." + pkv.first + "'");
 				return -EINVAL;
 			}
 			for (uint64_t g = cursor; g < off; g++) {
 				if (payload_ptr[g] != 0u) {
-					close();
 					set_err(err, "non-zero gap byte before part '" +
 						     tname + "." + pkv.first + "'");
 					return -EINVAL;
@@ -997,87 +994,72 @@ int FitqStore::open(const std::string &path, std::string *err)
 			first_part = false;
 		}
 		if (sha256_hex_finish(tctx) != sha_it->second.as_string()) {
-			close();
 			set_err(err, "tensor_sha256 mismatch on record '" + tname + "'");
 			return -EINVAL;
 		}
-		parsed_records.emplace(tname, std::move(pr));
+		ctx.parsed_records.emplace(tname, std::move(pr));
 	}
 	if (cursor != payload_size) {
-		close();
 		set_err(err, "trailing bytes after last FITQ part");
 		return -EINVAL;
 	}
+	return 0;
+}
 
+int FitqStore::load_model_config(OpenCtx &ctx, std::string *err)
+{
 	/* ---- 4. Parse ModelConfig from config.json (or embedded meta.model.config) ---- */
-	{
-		std::string cfg_raw;
-		bool cfg_exists = false;
-		const std::string cfg_path = hf_join_path(dir_path_, "config.json");
-		const auto cfg_sf = source_files_.find("config.json");
-		const uint64_t cfg_cap = (cfg_sf != source_files_.end())
-						 ? cfg_sf->second.bytes
-						 : kMaxFitqHeaderBytes;
-		int rrc = read_fitq_sidecar_file(cfg_path, cfg_cap, cfg_exists, cfg_raw, err);
-		if (rrc != 0) {
-			close();
-			return rrc;
+	std::string cfg_raw;
+	bool cfg_exists = false;
+	const std::string cfg_path = hf_join_path(dir_path_, "config.json");
+	const auto cfg_sf = source_files_.find("config.json");
+	const uint64_t cfg_cap = (cfg_sf != source_files_.end())
+					 ? std::min<uint64_t>(cfg_sf->second.bytes, kMaxFitqHeaderBytes)
+					 : kMaxFitqHeaderBytes;
+	int rrc = read_fitq_sidecar_file(cfg_path, cfg_cap, cfg_exists, cfg_raw, err);
+	if (rrc != 0)
+		return rrc;
+	if (cfg_exists) {
+		if (has_source_files_ && cfg_sf == source_files_.end()) {
+			set_err(err, "unlisted config.json present in FITQ folder with meta.source_files");
+			return -EINVAL;
 		}
-		if (cfg_exists) {
-			if (has_source_files_ && cfg_sf == source_files_.end()) {
-				close();
-				set_err(err, "unlisted config.json present in FITQ folder with meta.source_files");
-				return -EINVAL;
-			}
-			int rc = verify_source_file_if_listed("config.json", cfg_raw, err);
-			if (rc != 0) {
-				close();
-				return rc;
-			}
-			JsonValue cfg_json;
-			if (json_parse(cfg_raw, cfg_json, err) != 0 || !cfg_json.is_object()) {
-				if (err && err->empty())
-					set_err(err, "invalid config.json in " + dir_path_);
-				close();
-				return -EINVAL;
-			}
-			rc = hf_parse_model_config_json(cfg_json, cfg_, err);
-			if (rc != 0) {
-				close();
-				return rc;
-			}
-		} else if (!has_source_files_) {
-			const JsonValue *m_v  = meta_v->find("model");
-			const JsonValue *mc_v = (m_v && m_v->is_object()) ? m_v->find("config") : nullptr;
-			if (!mc_v || !mc_v->is_object()) {
-				close();
-				set_err(err, "missing config.json and meta.model.config in standalone FITQ file");
-				return -ENOENT;
-			}
-			int rc = hf_parse_model_config_json(*mc_v, cfg_, err);
-			if (rc != 0) {
-				close();
-				return rc;
-			}
-		} else {
-			close();
-			set_err(err, "missing config.json in FITQ folder " + dir_path_);
+		int rc = verify_source_file_if_listed("config.json", cfg_raw, err);
+		if (rc != 0)
+			return rc;
+		JsonValue cfg_json;
+		if (json_parse(cfg_raw, cfg_json, err) != 0 || !cfg_json.is_object()) {
+			if (err && err->empty())
+				set_err(err, "invalid config.json in " + dir_path_);
+			return -EINVAL;
+		}
+		return hf_parse_model_config_json(cfg_json, cfg_, err);
+	}
+	if (!has_source_files_) {
+		const JsonValue *m_v  = ctx.meta_v->find("model");
+		const JsonValue *mc_v = (m_v && m_v->is_object()) ? m_v->find("config") : nullptr;
+		if (!mc_v || !mc_v->is_object()) {
+			set_err(err, "missing config.json and meta.model.config in standalone FITQ file");
 			return -ENOENT;
 		}
+		return hf_parse_model_config_json(*mc_v, cfg_, err);
 	}
+	set_err(err, "missing config.json in FITQ folder " + dir_path_);
+	return -ENOENT;
+}
 
+int FitqStore::index_signs_records(OpenCtx &ctx, std::string *err)
+{
 	/* ---- 5. Index and validate all `signs` records (§5.5) ---- */
-	std::unordered_map<std::string, SignRecord> signs_map;
-	for (const auto &rkv : parsed_records) {
-		const std::string &rname = rkv.first;
-		const ParsedRecord &pr   = rkv.second;
+	for (const auto &rkv : ctx.parsed_records) {
+		const std::string &rname        = rkv.first;
+		const OpenCtx::ParsedRecord &pr = rkv.second;
 		if (pr.kind != "signs")
 			continue;
 		static const std::set<std::string_view> kSignsKeys = {
 			"kind", "role", "shape", "parts", "n", "block", "layer",
 		};
 		if (!check_record_allowed_keys(*pr.obj, kSignsKeys)) {
-			close();
 			set_err(err, "unexpected key on signs record '" + rname + "'");
 			return -EINVAL;
 		}
@@ -1088,33 +1070,38 @@ int FitqStore::open(const std::string &path, std::string *err)
 		    !get_strict_u64(&n_it->second, n) || !get_strict_u64(&b_it->second, block) ||
 		    n == 0u || n > kU32Max || !is_pow2_u64(block) || (n % block) != 0u ||
 		    pr.shape.size() != 1u || pr.shape[0] != n) {
-			close();
 			set_err(err, "invalid signs metadata/shape on '" + rname + "'");
 			return -EINVAL;
 		}
 		if (pr.parts.size() != 1u || pr.parts.count("bits") == 0u) {
-			close();
 			set_err(err, "signs record '" + rname + "' must have exactly part 'bits'");
 			return -EINVAL;
 		}
 		const PartSlice &bits = pr.parts.at("bits");
 		const uint64_t need_bytes = ((n + 31u) / 32u) * 4u;
 		if (bits.nbytes != need_bytes || !check_unused_sign_bits_zero(bits.data, n)) {
-			close();
 			set_err(err, "invalid signs bits size or non-zero unused bits on '" + rname + "'");
 			return -EINVAL;
 		}
-		signs_map.emplace(rname, SignRecord{static_cast<uint32_t>(n),
-						    static_cast<uint32_t>(block),
-						    bits.data,
-						    static_cast<size_t>(bits.nbytes)});
+		ctx.signs_map.emplace(rname, SignRecord{static_cast<uint32_t>(n),
+							static_cast<uint32_t>(block),
+							bits.data,
+							static_cast<size_t>(bits.nbytes)});
 	}
+	return 0;
+}
 
+int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
+{
 	/* ---- 6. Validate and map tensor records into canonical recipes ---- */
-	std::map<ExpertBucketKey, std::map<uint32_t, FitqMatrixSrc>> expert_buckets;
-	std::map<uint32_t, std::vector<uint64_t>> ple_mult_by_layer;
-	std::map<uint32_t, std::vector<uint32_t>> ple_off_by_layer;
-	std::map<uint32_t, std::vector<uint32_t>> ple_vsz_by_layer;
+	const auto &parsed_records    = ctx.parsed_records;
+	const auto &signs_map         = ctx.signs_map;
+	const auto &names             = ctx.names;
+	auto       &expert_buckets    = ctx.expert_buckets;
+	auto       &ple_mult_by_layer = ctx.ple_mult_by_layer;
+	auto       &ple_off_by_layer  = ctx.ple_off_by_layer;
+	auto       &ple_vsz_by_layer  = ctx.ple_vsz_by_layer;
+	using ParsedRecord = OpenCtx::ParsedRecord;
 
 	auto parse_rotation_fields = [&](const std::string &rname,
 					 const ParsedRecord &pr,
@@ -1370,14 +1357,12 @@ int FitqStore::open(const std::string &path, std::string *err)
 				"rot_in", "rot_out", "sign_in",
 			};
 			if (!check_record_allowed_keys(*pr.obj, kPackedKeys)) {
-				close();
 				set_err(err, "unexpected key on packed record '" + rname + "'");
 				return -EINVAL;
 			}
 			if (pr.shape.size() != 2u || pr.shape[0] == 0u || pr.shape[1] == 0u ||
 			    (pr.shape[0] % 16u) != 0u || (pr.shape[1] % 16u) != 0u ||
 			    pr.shape[0] > kU32Max || pr.shape[1] > kU32Max) {
-				close();
 				set_err(err, "invalid packed shape on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1385,14 +1370,16 @@ int FitqStore::open(const std::string &path, std::string *err)
 			const FitqCodeSpec *spec = nullptr;
 			uint32_t unit_bits = 0u;
 			int rc = parse_code_fields(rname, pr, spec, unit_bits);
-			if (rc != 0) { close(); return rc; }
+			if (rc != 0)
+				return rc;
 
 			uint32_t ri_log2 = 0u, ro_log2 = 0u;
 			const uint8_t *si_ptr = nullptr, *so_ptr = nullptr;
 			size_t si_bytes = 0u, so_bytes = 0u;
 			rc = parse_rotation_fields(rname, pr, N, K, ri_log2, ro_log2,
 						   si_ptr, si_bytes, so_ptr, so_bytes);
-			if (rc != 0) { close(); return rc; }
+			if (rc != 0)
+				return rc;
 
 			const size_t expected_parts = (ro_log2 > 0u) ? 3u : 2u;
 			auto st_it = pr.parts.find("streams");
@@ -1407,7 +1394,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 			    st_it->second.nbytes != need_streams ||
 			    sr_it->second.nbytes != need_srow ||
 			    !check_fp16_scales_finite_nonzero(sr_it->second.data, N)) {
-				close();
 				set_err(err, "invalid packed parts or s_row scales on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1431,21 +1417,20 @@ int FitqStore::open(const std::string &path, std::string *err)
 			src.out_signs_nbytes= so_bytes;
 
 			rc = register_fitq_matrix(rname, canon, exp_idx, exp_kind, exp_layer, src);
-			if (rc != 0) { close(); return rc; }
+			if (rc != 0)
+				return rc;
 		} else if (pr.kind == "plain8") {
 			static const std::set<std::string_view> kPlain8Keys = {
 				"kind", "role", "shape", "parts", "layer",
 				"rot_in", "rot_out", "sign_in",
 			};
 			if (!check_record_allowed_keys(*pr.obj, kPlain8Keys)) {
-				close();
 				set_err(err, "unexpected key on plain8 record '" + rname + "'");
 				return -EINVAL;
 			}
 			if (pr.shape.size() != 2u || pr.shape[0] == 0u || pr.shape[1] == 0u ||
 			    (pr.shape[0] % 16u) != 0u || (pr.shape[1] % 16u) != 0u ||
 			    pr.shape[0] > kU32Max || pr.shape[1] > kU32Max) {
-				close();
 				set_err(err, "invalid plain8 shape on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1455,7 +1440,8 @@ int FitqStore::open(const std::string &path, std::string *err)
 			size_t si_bytes = 0u, so_bytes = 0u;
 			int rc = parse_rotation_fields(rname, pr, N, K, ri_log2, ro_log2,
 						       si_ptr, si_bytes, so_ptr, so_bytes);
-			if (rc != 0) { close(); return rc; }
+			if (rc != 0)
+				return rc;
 
 			const size_t expected_parts = (ro_log2 > 0u) ? 3u : 2u;
 			auto u8_it = pr.parts.find("u8");
@@ -1467,7 +1453,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 			    u8_it->second.nbytes != need_u8 ||
 			    sr_it->second.nbytes != N * 2u ||
 			    !check_fp16_scales_finite_nonzero(sr_it->second.data, N)) {
-				close();
 				set_err(err, "invalid plain8 parts or s_row scales on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1491,19 +1476,18 @@ int FitqStore::open(const std::string &path, std::string *err)
 			src.out_signs_nbytes= so_bytes;
 
 			rc = register_fitq_matrix(rname, canon, exp_idx, exp_kind, exp_layer, src);
-			if (rc != 0) { close(); return rc; }
+			if (rc != 0)
+				return rc;
 		} else if (pr.kind == "int8row") {
 			static const std::set<std::string_view> kInt8RowKeys = {
 				"kind", "role", "shape", "parts", "layer",
 			};
 			if (!check_record_allowed_keys(*pr.obj, kInt8RowKeys) || exp_idx >= 0) {
-				close();
 				set_err(err, "unexpected key or expert role on int8row record '" + rname + "'");
 				return -EINVAL;
 			}
 			if (pr.shape.size() != 2u || pr.shape[0] == 0u || pr.shape[1] == 0u ||
 			    pr.shape[0] > kU32Max || pr.shape[1] > kU32Max) {
-				close();
 				set_err(err, "invalid int8row shape on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1515,7 +1499,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 			    !mul_u64(R, d, need_u8) || u8_it->second.nbytes != need_u8 ||
 			    sc_it->second.nbytes != R * 2u ||
 			    !check_fp16_scales_finite_nonzero(sc_it->second.data, R)) {
-				close();
 				set_err(err, "invalid int8row parts or scales on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1530,20 +1513,19 @@ int FitqStore::open(const std::string &path, std::string *err)
 			src.s_row_data    = sc_it->second.data;
 			src.s_row_nbytes  = static_cast<size_t>(sc_it->second.nbytes);
 			int rc = register_fitq_matrix(rname, canon, -1, "", 0u, src);
-			if (rc != 0) { close(); return rc; }
+			if (rc != 0)
+				return rc;
 		} else if (pr.kind == "packedrow") {
 			static const std::set<std::string_view> kPackedRowKeys = {
 				"kind", "role", "shape", "parts", "layer",
 				"code", "effort", "unit", "centre", "L", "kS", "V",
 			};
 			if (!check_record_allowed_keys(*pr.obj, kPackedRowKeys) || exp_idx >= 0) {
-				close();
 				set_err(err, "unexpected key or expert role on packedrow record '" + rname + "'");
 				return -EINVAL;
 			}
 			if (pr.shape.size() != 2u || pr.shape[0] == 0u || pr.shape[1] == 0u ||
 			    (pr.shape[1] % 32u) != 0u || pr.shape[0] > kU32Max || pr.shape[1] > kU32Max) {
-				close();
 				set_err(err, "invalid packedrow shape on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1551,7 +1533,8 @@ int FitqStore::open(const std::string &path, std::string *err)
 			const FitqCodeSpec *spec = nullptr;
 			uint32_t unit_bits = 0u;
 			int rc = parse_code_fields(rname, pr, spec, unit_bits);
-			if (rc != 0) { close(); return rc; }
+			if (rc != 0)
+				return rc;
 
 			const uint32_t S = fitq_packedrow_row_words(*spec, static_cast<uint32_t>(d));
 			auto st_it = pr.parts.find("streams");
@@ -1563,7 +1546,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 			    st_it->second.nbytes != need_streams ||
 			    sc_it->second.nbytes != R * 2u ||
 			    !check_fp16_scales_finite_nonzero(sc_it->second.data, R)) {
-				close();
 				set_err(err, "invalid packedrow parts or scales on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1580,7 +1562,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 					for (uint32_t i = 0u; i < tail_words && i < 48u; i++)
 						tw[i] = read_u32_le(tp + i * 4u);
 					if (fitq_check_pad_bits(*spec, tw, rem) != 0) {
-						close();
 						set_err(err, "non-zero pad bits in packedrow tail on '" + rname + "'");
 						return -EINVAL;
 					}
@@ -1599,19 +1580,18 @@ int FitqStore::open(const std::string &path, std::string *err)
 			src.s_row_data    = sc_it->second.data;
 			src.s_row_nbytes  = static_cast<size_t>(sc_it->second.nbytes);
 			rc = register_fitq_matrix(rname, canon, -1, "", 0u, src);
-			if (rc != 0) { close(); return rc; }
+			if (rc != 0)
+				return rc;
 		} else if (pr.kind == "exact") {
 			static const std::set<std::string_view> kExactKeys = {
 				"kind", "role", "shape", "parts", "layer", "dtype",
 			};
 			if (!check_record_allowed_keys(*pr.obj, kExactKeys) || exp_idx >= 0) {
-				close();
 				set_err(err, "unexpected key or expert role on exact record '" + rname + "'");
 				return -EINVAL;
 			}
 			auto dt_it = pr.obj->find("dtype");
 			if (dt_it == pr.obj->end() || !dt_it->second.is_string()) {
-				close();
 				set_err(err, "missing dtype on exact record '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1619,7 +1599,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 			PlaneDtype pd = PlaneDtype::Unknown;
 			const std::string &dt_str = dt_it->second.as_string();
 			if (!exact_dtype_info(dt_str, item_bytes, pd)) {
-				close();
 				set_err(err, "unknown exact dtype '" + dt_str + "' on needed record '" + rname + "'");
 				return -ENOTSUP;
 			}
@@ -1627,7 +1606,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 			uint64_t nelem = 1u;
 			for (uint64_t d : pr.shape) {
 				if (!mul_u64(nelem, d, nelem)) {
-					close();
 					set_err(err, "exact shape overflow on '" + rname + "'");
 					return -EINVAL;
 				}
@@ -1636,14 +1614,12 @@ int FitqStore::open(const std::string &path, std::string *err)
 			if (pr.parts.size() != 1u || data_it == pr.parts.end() ||
 			    !mul_u64(nelem, static_cast<uint64_t>(item_bytes), need_bytes) ||
 			    data_it->second.nbytes != need_bytes) {
-				close();
 				set_err(err, "invalid exact part 'data' on '" + rname + "'");
 				return -EINVAL;
 			}
 			if (dt_str == "BOOL") {
 				for (uint64_t i = 0u; i < need_bytes; i++) {
 					if (data_it->second.data[i] > 1u) {
-						close();
 						set_err(err, "BOOL byte > 1 on exact record '" + rname + "'");
 						return -EINVAL;
 					}
@@ -1657,7 +1633,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 			if (is_ple_mult || is_ple_off || is_ple_vsz) {
 				if (pr.shape.size() != 1u || pr.shape[0] == 0u || pr.shape[0] > 65536u ||
 				    (dt_str != "I64" && dt_str != "U64" && dt_str != "I32" && dt_str != "U32")) {
-					close();
 					set_err(err, "invalid PLE table_const tensor '" + rname + "'");
 					return -EINVAL;
 				}
@@ -1682,7 +1657,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 					}
 				}
 				if (!layer_ok) {
-					close();
 					set_err(err, "invalid or out-of-range PLE table_const layer in '" + rname + "'");
 					return -EINVAL;
 				}
@@ -1716,13 +1690,11 @@ int FitqStore::open(const std::string &path, std::string *err)
 					std::vector<uint64_t> vals(cnt);
 					for (size_t i = 0u; i < cnt; i++) {
 						if (!read_u64_elem(i, vals[i])) {
-							close();
 							set_err(err, "negative PLE multiplier in '" + rname + "'");
 							return -EINVAL;
 						}
 					}
 					if (!ple_mult_by_layer.emplace(pl_layer, std::move(vals)).second) {
-						close();
 						set_err(err, "duplicate PLE multiplier table_const in '" + rname + "'");
 						return -EINVAL;
 					}
@@ -1731,7 +1703,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 					for (size_t i = 0u; i < cnt; i++) {
 						uint64_t v = 0u;
 						if (!read_u64_elem(i, v) || v > kU32Max || (is_ple_vsz && v == 0u)) {
-							close();
 							set_err(err, "invalid PLE head table constant in '" + rname + "'");
 							return -EINVAL;
 						}
@@ -1741,7 +1712,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 						? ple_off_by_layer.emplace(pl_layer, std::move(vals)).second
 						: ple_vsz_by_layer.emplace(pl_layer, std::move(vals)).second;
 					if (!inserted) {
-						close();
 						set_err(err, "duplicate PLE head table_const in '" + rname + "'");
 						return -EINVAL;
 					}
@@ -1750,13 +1720,11 @@ int FitqStore::open(const std::string &path, std::string *err)
 			}
 
 			if (!plane_dtype_is_float(pd)) {
-				close();
 				set_err(err, "unsupported non-float exact dtype '" + dt_str +
 					     "' on needed tensor '" + canon + "'");
 				return -ENOTSUP;
 			}
 			if (recipe_index_.count(canon) != 0u) {
-				close();
 				set_err(err, "duplicate canonical tensor '" + canon + "'");
 				return -EINVAL;
 			}
@@ -1772,7 +1740,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 			if (ends_with(canon, ".ssm_a") || is_zero_norm ||
 			    ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight")) {
 				if (pr.shape.size() != 1u) {
-					close();
 					set_err(err, "unexpected 1D transform rank on '" + rname + "'");
 					return -EINVAL;
 				}
@@ -1789,7 +1756,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 				   ends_with(canon, ".ple_conv1d.weight")) {
 				if (pr.shape.size() < 2u || pr.shape.size() > 3u ||
 				    (pr.shape.size() == 3u && pr.shape[1] != 1u && pr.shape[2] != 1u)) {
-					close();
 					set_err(err, "unexpected conv1d shape on '" + rname + "'");
 					return -EINVAL;
 				}
@@ -1799,7 +1765,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 							   : pr.shape[1];
 				uint64_t ck = 0u, ck4 = 0u;
 				if (!mul_u64(C, K, ck) || !mul_u64(ck, 4u, ck4)) {
-					close();
 					set_err(err, "conv1d byte size overflow on '" + rname + "'");
 					return -EINVAL;
 				}
@@ -1819,7 +1784,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 									   : GgmlType::BF16;
 				rec.view.ndims  = static_cast<uint32_t>(pr.shape.size());
 				if (rec.view.ndims > 4u) {
-					close();
 					set_err(err, "rank > 4 on exact record '" + rname + "'");
 					return -EINVAL;
 				}
@@ -1832,27 +1796,28 @@ int FitqStore::open(const std::string &path, std::string *err)
 			recipe_index_[canon] = recipes_.size();
 			recipes_.push_back(std::move(rec));
 		} else {
-			close();
 			set_err(err, "unknown FITQ record kind '" + pr.kind + "' on needed record '" + rname + "'");
 			return -ENOTSUP;
 		}
 	}
+	return 0;
+}
 
+int FitqStore::stack_expert_recipes(OpenCtx &ctx, std::string *err)
+{
 	/* ---- 7. Stack per-expert 2D FITQ records into 3D [K, R, E] bundles (§8.2) ---- */
-	for (auto &bkv : expert_buckets) {
+	for (auto &bkv : ctx.expert_buckets) {
 		const ExpertBucketKey &bk = bkv.first;
 		auto &emap                = bkv.second;
 		const std::string canon   = "blk." + std::to_string(bk.layer) + ".ffn_" + bk.kind + "_exps.weight";
 		const uint32_t E = (cfg_.n_experts > 0u) ? cfg_.n_experts
 							 : static_cast<uint32_t>(emap.size());
 		if (emap.size() != E) {
-			close();
 			set_err(err, "incomplete FITQ experts for " + canon + ": found " +
 				     std::to_string(emap.size()) + " of " + std::to_string(E));
 			return -EINVAL;
 		}
 		if (recipe_index_.count(canon) != 0u) {
-			close();
 			set_err(err, "duplicate canonical expert tensor '" + canon + "'");
 			return -EINVAL;
 		}
@@ -1870,7 +1835,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 		for (uint32_t e = 0u; e < E; e++) {
 			auto it = emap.find(e);
 			if (it == emap.end()) {
-				close();
 				set_err(err, "missing expert " + std::to_string(e) + " for " + canon);
 				return -EINVAL;
 			}
@@ -1881,7 +1845,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 			} else {
 				const FitqMatrixSrc &f0 = stacked.fitq_experts.front();
 				if (src.K != f0.K || src.R != f0.R) {
-					close();
 					set_err(err, "expert " + std::to_string(e) + " shape mismatch in " + canon);
 					return -EINVAL;
 				}
@@ -1955,7 +1918,6 @@ int FitqStore::open(const std::string &path, std::string *err)
 			wb.n_planes       = fitq_expected_n_planes(wb.format_flags);
 			wb.bits           = 0u;
 			if (max_wbytes > kU32Max) {
-				close();
 				set_err(err, "FITQ mixed expert payload exceeds 4 GiB limit on '" + canon + "'");
 				return -EINVAL;
 			}
@@ -1999,55 +1961,19 @@ int FitqStore::open(const std::string &path, std::string *err)
 		recipe_index_[canon] = recipes_.size();
 		recipes_.push_back(std::move(stacked));
 	}
+	return 0;
+}
 
-	/* Reconcile ModelConfig against discovered canonical tensors (matches sibling HF stores) */
-	if (find_tensor("output.weight") == nullptr)
-		cfg_.tied_embeddings = true;
-	for (uint32_t l = 0u; l < cfg_.n_layers; l++) {
-		if (cfg_.layer_kind(l) == LayerKind::FullAttention) {
-			if (find_tensor("blk." + std::to_string(l) + ".attn_q_norm.weight") != nullptr)
-				cfg_.has_qk_norm = true;
-			if (const TensorView *qv = find_tensor("blk." + std::to_string(l) + ".attn_q.weight")) {
-				const uint64_t q_out  = qv->dims[1];
-				const uint64_t base_q = static_cast<uint64_t>(cfg_.n_heads) * cfg_.head_dim;
-				if (q_out == base_q * 2u)
-					cfg_.has_attn_output_gate = true;
-				else if (q_out == base_q)
-					cfg_.has_attn_output_gate = false;
-			}
-			break;
-		}
-	}
-	if (cfg_.n_mtp_layers > 0u) {
-		const std::string mtp_pfx = "blk." + std::to_string(cfg_.n_layers) + ".";
-		if (find_tensor(mtp_pfx + "nextn.eh_proj.weight") == nullptr)
-			cfg_.n_mtp_layers = 0u;
-	}
+int FitqStore::reconcile_config_and_ple(OpenCtx &ctx, std::string *err)
+{
+	hf_reconcile_model_config([this](const std::string &name) { return find_tensor(name); }, cfg_);
 
-	/* Reconcile PLE layers & tensor-stored table_const metadata (Qwen4 HF layout) */
-	{
-		std::vector<uint32_t> found_ple;
-		for (uint32_t l = 0u; l < cfg_.n_layers; l++) {
-			if (find_tensor("blk." + std::to_string(l) + ".ple_key.weight") != nullptr)
-				found_ple.push_back(l);
-		}
-		if (!found_ple.empty())
-			cfg_.ple_layers = std::move(found_ple);
-		if (cfg_.ple_head_dim == 0u) {
-			const TensorView *pt = find_tensor("per_layer_token_embd.weight");
-			if (!pt)
-				pt = find_tensor("per_layer_token_embd.shard.0.weight");
-			if (pt && pt->ndims >= 2u && pt->dims[0] <= kU32Max)
-				cfg_.ple_head_dim = static_cast<uint32_t>(pt->dims[0]);
-		}
-	}
 	auto validate_and_flatten_ple_map = [&](const auto &by_layer,
 						auto &dst_vec,
 						const char *label) -> int {
 		if (by_layer.empty())
 			return 0;
 		if (cfg_.ple_layers.size() != by_layer.size()) {
-			close();
 			set_err(err, std::string("PLE ") + label + " layer count mismatch");
 			return -EINVAL;
 		}
@@ -2056,14 +1982,12 @@ int FitqStore::open(const std::string &path, std::string *err)
 		for (uint32_t pl : cfg_.ple_layers) {
 			auto it = by_layer.find(pl);
 			if (it == by_layer.end() || it->second.empty()) {
-				close();
 				set_err(err, std::string("PLE ") + label + " missing layer " + std::to_string(pl));
 				return -EINVAL;
 			}
 			if (per_layer_len == 0u)
 				per_layer_len = it->second.size();
 			else if (it->second.size() != per_layer_len) {
-				close();
 				set_err(err, std::string("PLE ") + label + " inconsistent per-layer length");
 				return -EINVAL;
 			}
@@ -2071,13 +1995,43 @@ int FitqStore::open(const std::string &path, std::string *err)
 		}
 		return 0;
 	};
-	if (int rc = validate_and_flatten_ple_map(ple_mult_by_layer, cfg_.ple_layer_multipliers, "layer_multipliers"); rc != 0)
+	if (int rc = validate_and_flatten_ple_map(ctx.ple_mult_by_layer, cfg_.ple_layer_multipliers, "layer_multipliers"); rc != 0)
 		return rc;
-	if (int rc = validate_and_flatten_ple_map(ple_off_by_layer, cfg_.ple_head_offsets, "head_offsets"); rc != 0)
+	if (int rc = validate_and_flatten_ple_map(ctx.ple_off_by_layer, cfg_.ple_head_offsets, "head_offsets"); rc != 0)
 		return rc;
-	if (int rc = validate_and_flatten_ple_map(ple_vsz_by_layer, cfg_.ple_head_vocab_sizes, "head_vocab_sizes"); rc != 0)
+	if (int rc = validate_and_flatten_ple_map(ctx.ple_vsz_by_layer, cfg_.ple_head_vocab_sizes, "head_vocab_sizes"); rc != 0)
 		return rc;
+	return 0;
+}
 
+int FitqStore::open(const std::string &path, std::string *err)
+{
+	close();
+	struct OpenGuard {
+		FitqStore *self;
+		bool       armed = true;
+		~OpenGuard() { if (armed) self->close(); }
+	} guard{this};
+
+	OpenCtx ctx{};
+	int rc = open_and_map(path, ctx, err);
+	if (rc == 0)
+		rc = parse_and_verify_header(ctx, err);
+	if (rc == 0)
+		rc = verify_payload_parts(ctx, err);
+	if (rc == 0)
+		rc = load_model_config(ctx, err);
+	if (rc == 0)
+		rc = index_signs_records(ctx, err);
+	if (rc == 0)
+		rc = parse_tensor_records(ctx, err);
+	if (rc == 0)
+		rc = stack_expert_recipes(ctx, err);
+	if (rc == 0)
+		rc = reconcile_config_and_ple(ctx, err);
+	if (rc != 0)
+		return rc;
+	guard.armed = false;
 	return 0;
 }
 
@@ -2119,7 +2073,9 @@ int FitqStore::load_tokenizer(Tokenizer &tok, std::string *err) const
 		const bool listed = (it != source_files_.end());
 		if (!listed && !has_source_files_)
 			continue;
-		const uint64_t cap = listed ? it->second.bytes : kMaxFitqHeaderBytes;
+		const uint64_t cap = listed
+					     ? std::min<uint64_t>(it->second.bytes, kMaxFitqHeaderBytes)
+					     : kMaxFitqHeaderBytes;
 		bool exists = false;
 		std::string raw;
 		const int rrc = read_fitq_sidecar_file(hf_join_path(dir_path_, fname), cap, exists, raw, err);

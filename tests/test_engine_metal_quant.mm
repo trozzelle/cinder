@@ -1405,8 +1405,66 @@ int main()
 			mw.plane_layouts[2] = PlaneLayout::OutputVec;
 			CHECK(reg2.supports_weight(mw), "custom supports_weight passes");
 
-			/* Verify -ENOSPC when filling remaining slots (built-ins use 6 of 8) */
-			for (uint32_t slot = 0u; slot < 1u; slot++) {
+			/* Verify MetalQuantRegistry::supports_grouped_moe_layer routing, default-true, and veto forwarding */
+			{
+				const auto kGrpFmtNull = static_cast<WeightFormat>(97u);
+				const auto kGrpFmtVeto = static_cast<WeightFormat>(96u);
+				static uint32_t s_seen_rows = 0u;
+				static bool     s_veto_allow = true;
+				auto dummy_grouped_gu = [](const void *, id<MTLComputeCommandEncoder>, id<MTLBuffer>,
+							   const MetalExpertWeight &, const MetalExpertWeight &, bool,
+							   id<MTLBuffer>, id<MTLBuffer>, id<MTLBuffer>, uint32_t,
+							   uint32_t, MatmulPath, uint32_t) -> int { return 0; };
+				auto dummy_grouped_dn = [](const void *, id<MTLComputeCommandEncoder>, id<MTLBuffer>,
+							   const MetalExpertWeight &, id<MTLBuffer>, id<MTLBuffer>,
+							   id<MTLBuffer>, uint32_t, uint32_t, MatmulPath, uint32_t) -> int { return 0; };
+
+				MetalQuantOps g_null = ops;
+				g_null.format                   = kGrpFmtNull;
+				g_null.name                     = "custom_grp_default";
+				g_null.encode_moe_grouped_gate_up = dummy_grouped_gu;
+				g_null.encode_moe_grouped_down    = dummy_grouped_dn;
+				g_null.supports_grouped_moe_layer = nullptr;
+				CHECK(reg2.register_ops(g_null, &cst) == 0, "register grouped default-true ops");
+
+				MetalQuantOps g_veto = g_null;
+				g_veto.format = kGrpFmtVeto;
+				g_veto.name   = "custom_grp_veto";
+				g_veto.supports_grouped_moe_layer = [](const void *, const MetalExpertWeight &,
+								       const MetalExpertWeight &, bool,
+								       const MetalExpertWeight &,
+								       uint32_t max_rows) -> bool {
+					s_seen_rows = max_rows;
+					return s_veto_allow;
+				};
+				CHECK(reg2.register_ops(g_veto, &cst) == 0, "register grouped veto ops");
+
+				MetalExpertWeight ew_null{}, ew_veto{}, ew_unreg{};
+				ew_null.format  = kGrpFmtNull;
+				ew_veto.format  = kGrpFmtVeto;
+				ew_unreg.format = static_cast<WeightFormat>(250u);
+
+				CHECK(reg2.supports_grouped_moe_layer(ew_null, ew_null, false, ew_null, 32u),
+				      "null supports_grouped_moe_layer callback defaults to true");
+				CHECK(!reg2.supports_grouped_moe_layer(ew_unreg, ew_unreg, false, ew_unreg, 32u),
+				      "unregistered format returns false for supports_grouped_moe_layer");
+				CHECK(!reg2.supports_grouped_moe_layer(ew_null, ew_veto, false, ew_null, 32u),
+				      "mismatched gate/up format returns false for supports_grouped_moe_layer");
+				CHECK(!reg2.supports_grouped_moe_layer(ew_null, ew_null, true, ew_veto, 32u),
+				      "mismatched gate/down format returns false for supports_grouped_moe_layer");
+				s_seen_rows = 0u;
+				s_veto_allow = true;
+				CHECK(reg2.supports_grouped_moe_layer(ew_veto, ew_veto, true, ew_veto, 77u) &&
+				      s_seen_rows == 77u,
+				      "custom supports_grouped_moe_layer forwards max_sorted_rows");
+				s_veto_allow = false;
+				CHECK(!reg2.supports_grouped_moe_layer(ew_veto, ew_veto, true, ew_veto, 99u) &&
+				      s_seen_rows == 99u,
+				      "custom supports_grouped_moe_layer veto returns false");
+			}
+
+			/* Verify -ENOSPC when filling remaining slots (built-ins use 6 of 16, plus 3 custom above) */
+			for (uint32_t slot = 0u; slot < 7u; slot++) {
 				MetalQuantOps extra = ops;
 				extra.format = static_cast<WeightFormat>(100u + slot);
 				CHECK(reg2.register_ops(extra, &cst) == 0, "register up to kMaxEntries");
@@ -1415,8 +1473,8 @@ int main()
 			overflow_ops.format = static_cast<WeightFormat>(200u);
 			CHECK(reg2.register_ops(overflow_ops, &cst) == -ENOSPC, "overflow returns -ENOSPC");
 		}
-		/* Destructor invokes release_pipelines() for all 2 custom entries registered in reg2 */
-		CHECK(cst.release_calls == 2, "destructor calls release_pipelines on registered ops");
+		/* Destructor invokes release_pipelines() for all 10 custom entries registered in reg2 */
+		CHECK(cst.release_calls == 10, "destructor calls release_pipelines on registered ops");
 
 		/* 3. Balanced retain/release on MetalWeight shared InputVec buffer (when Metal device exists) */
 		id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
