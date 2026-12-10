@@ -1397,44 +1397,55 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	}
 
 	fit_reason_.clear();
-	if (opts_.auto_mode) {
+	if (opts_.auto_mode || opts_.context_len == 0u) {
 		ModelFootprint fp;
 		inspect_model_footprint_store(*store_, cfg_, opts_.kv_type_k, opts_.kv_type_v, fp);
 		bool     hip_avail = false;
 		uint64_t hip_total = 0u;
-		if (opts_.auto_policy != AutoPolicy::MetalOnly) {
-			if (auto hip_probe = make_backend(GpuChoice::Hip, nullptr)) {
-				hip_avail = true;
-				hip_total = hip_probe->total_vram_bytes();
-			}
-		}
-		const HardwareProfile hw = detect_host_hardware_profile(hip_avail, hip_total, hip_total, 0u);
+		uint64_t hip_free  = 0u;
+		const bool skip_hip = opts_.auto_mode && opts_.auto_policy == AutoPolicy::MetalOnly;
+		if (!skip_hip)
+			hip_avail = probe_hip_device_vram(opts_.hip_lib_path, hip_total, hip_free);
+		const HardwareProfile hw = detect_host_hardware_profile(hip_avail, hip_total, hip_free, 0u);
 		FitRequest freq;
 		freq.policy                = opts_.auto_policy;
-		freq.mode_explicit         = false;
+		freq.mode_explicit         = !opts_.auto_mode;
+		freq.explicit_mode         = static_cast<FitExecMode>(opts_.mode);
 		freq.requested_context_len = opts_.context_len;
 		freq.max_batch_size        = std::clamp(opts_.max_batch_size, 1u, kMaxBatchSlots);
 		freq.kv_type_k             = opts_.kv_type_k;
 		freq.kv_type_v             = opts_.kv_type_v;
 		freq.hip_vram_budget_gb    = opts_.hip_vram_budget_gb;
 		freq.metal_vram_budget_gb  = opts_.metal_vram_budget_gb;
+		if (!opts_.auto_mode) {
+			freq.has_first_gpu  = true;
+			freq.first_gpu      = static_cast<FitGpuChoice>(opts_.first_gpu);
+			freq.has_second_gpu = true;
+			freq.second_gpu     = static_cast<FitGpuChoice>(opts_.second_gpu);
+			freq.split_layer    = opts_.split_layer;
+			freq.expert_ratio   = opts_.expert_ratio;
+		}
 		const FitPlan plan = plan_model_fit(fp, hw, freq);
 		fit_reason_ = plan.reason;
-		if (!plan.fits) {
-			set_err(err, "auto-fit failed: " + plan.reason);
-			shutdown();
-			return -ENOMEM;
-		}
-		opts_.mode        = static_cast<ExecMode>(plan.chosen_mode);
-		opts_.first_gpu   = static_cast<GpuChoice>(plan.first_gpu);
-		opts_.second_gpu  = static_cast<GpuChoice>(plan.second_gpu);
-		if (opts_.split_layer == 0u && plan.split_layer > 0u)
-			opts_.split_layer = plan.split_layer;
-		if (opts_.expert_ratio == 0.0f && plan.expert_ratio > 0.0f)
-			opts_.expert_ratio = plan.expert_ratio;
-		if (opts_.context_len == 0u)
+		if (opts_.auto_mode) {
+			if (!plan.fits) {
+				set_err(err, "auto-fit failed: " + plan.reason);
+				shutdown();
+				return -ENOMEM;
+			}
+			opts_.mode        = static_cast<ExecMode>(plan.chosen_mode);
+			opts_.first_gpu   = static_cast<GpuChoice>(plan.first_gpu);
+			opts_.second_gpu  = static_cast<GpuChoice>(plan.second_gpu);
+			if (opts_.split_layer == 0u && plan.split_layer > 0u)
+				opts_.split_layer = plan.split_layer;
+			if (opts_.expert_ratio == 0.0f && plan.expert_ratio > 0.0f)
+				opts_.expert_ratio = plan.expert_ratio;
+			if (opts_.context_len == 0u)
+				opts_.context_len = plan.resolved_context_len;
+			std::fprintf(stderr, "[cinder] auto-fit: %s\n", plan.reason.c_str());
+		} else if (opts_.context_len == 0u && plan.fits && plan.resolved_context_len > 0u) {
 			opts_.context_len = plan.resolved_context_len;
-		std::fprintf(stderr, "[cinder] auto-fit: %s\n", plan.reason.c_str());
+		}
 	}
 
 	if (opts_.context_len == 0u)

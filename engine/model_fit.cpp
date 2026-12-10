@@ -8,6 +8,7 @@
 #include "model_fit.h"
 
 #include "json.h"
+#include "inkling2_model.h"
 #include "mla_model.h"
 #include "quant_format.h"
 
@@ -16,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <sys/sysctl.h>
@@ -173,10 +175,15 @@ bool try_single_device(const ModelFootprint &fp,
 		out.second_gpu  = FitGpuChoice::Metal;
 		out.hip_bytes   = total;
 		out.metal_bytes = 0u;
-	} else {
+	} else if (mode == FitExecMode::SingleMetal) {
 		out.first_gpu   = FitGpuChoice::Metal;
 		out.second_gpu  = FitGpuChoice::Hip;
 		out.metal_bytes = total;
+		out.hip_bytes   = 0u;
+	} else {
+		out.first_gpu   = FitGpuChoice::Cpu;
+		out.second_gpu  = FitGpuChoice::Cpu;
+		out.metal_bytes = 0u;
 		out.hip_bytes   = 0u;
 	}
 	return true;
@@ -184,54 +191,71 @@ bool try_single_device(const ModelFootprint &fp,
 
 bool try_expert_split(const ModelFootprint &fp,
 		      const FitRequest &req,
-		      uint64_t avail_metal,
-		      uint64_t avail_hip,
+		      uint64_t avail_first,
+		      uint64_t avail_second,
+		      FitGpuChoice first_gpu,
+		      FitGpuChoice second_gpu,
 		      uint64_t metal_budget,
 		      uint64_t hip_budget,
 		      FitPlan &out)
 {
-	if (!fp.is_moe || fp.routed_expert_bytes == 0u || avail_hip < kMinHipSplitBudget || avail_metal == 0u)
+	if (!fp.is_moe || fp.routed_expert_bytes == 0u || avail_first == 0u || avail_second == 0u)
+		return false;
+	if (fp.n_experts == 1u)
+		return false;
+	if (second_gpu == FitGpuChoice::Hip && avail_second < kMinHipSplitBudget)
 		return false;
 	const uint32_t slots = std::max<uint32_t>(1u, req.max_batch_size);
-	const uint64_t hip_overhead = std::min<uint64_t>(fp.runtime_overhead_bytes, 512ull * kMiB);
-	if (avail_hip <= hip_overhead)
+	const uint64_t second_overhead = std::min<uint64_t>(fp.runtime_overhead_bytes, 512ull * kMiB);
+	if (avail_second <= second_overhead)
 		return false;
 
-	const uint64_t hip_room    = avail_hip - hip_overhead;
-	const double   raw_ratio   = std::min(1.0, static_cast<double>(hip_room) /
-						   static_cast<double>(fp.routed_expert_bytes));
-	if (raw_ratio < 0.10)
-		return false;
-
-	/* Snap ratio to whole expert granularity when n_experts is known. */
-	float ratio = static_cast<float>(raw_ratio);
-	uint64_t hip_exp_bytes = static_cast<uint64_t>(std::floor(raw_ratio * static_cast<double>(fp.routed_expert_bytes)));
-	if (fp.n_experts > 0u) {
-		uint32_t hip_exps = static_cast<uint32_t>(std::floor(raw_ratio * static_cast<double>(fp.n_experts)));
-		hip_exps = std::clamp(hip_exps, 1u, fp.n_experts);
-		ratio = static_cast<float>(hip_exps) / static_cast<float>(fp.n_experts);
-		hip_exp_bytes = (fp.routed_expert_bytes * static_cast<uint64_t>(hip_exps)) / fp.n_experts;
+	const uint64_t second_room = avail_second - second_overhead;
+	double raw_ratio = 0.0;
+	if (req.mode_explicit && std::isfinite(req.expert_ratio) && req.expert_ratio > 0.0f) {
+		raw_ratio = std::clamp(static_cast<double>(req.expert_ratio), 0.0, 1.0);
+	} else {
+		raw_ratio = std::min(1.0, static_cast<double>(second_room) /
+						  static_cast<double>(fp.routed_expert_bytes));
+		if (raw_ratio < 0.10)
+			return false;
 	}
-	const uint64_t metal_exp_bytes = sat_sub(fp.routed_expert_bytes, hip_exp_bytes);
-	const uint64_t metal_fixed = fp.shared_trunk_bytes + metal_exp_bytes +
+
+	/* Snap ratio to whole expert granularity matching DualGpuEngine::resolve_hip_experts (cap n_experts - 1). */
+	float ratio = static_cast<float>(raw_ratio);
+	uint64_t second_exp_bytes = static_cast<uint64_t>(std::floor(raw_ratio * static_cast<double>(fp.routed_expert_bytes)));
+	if (fp.n_experts >= 2u) {
+		uint32_t sec_exps = static_cast<uint32_t>(std::floor(raw_ratio * static_cast<double>(fp.n_experts)));
+		if (sec_exps == 0u)
+			return false;
+		sec_exps = std::min(sec_exps, fp.n_experts - 1u);
+		ratio = static_cast<float>(sec_exps) / static_cast<float>(fp.n_experts);
+		second_exp_bytes = (fp.routed_expert_bytes * static_cast<uint64_t>(sec_exps)) / fp.n_experts;
+	}
+	if (second_exp_bytes > second_room)
+		return false;
+	const uint64_t first_exp_bytes = sat_sub(fp.routed_expert_bytes, second_exp_bytes);
+	const uint64_t first_fixed = fp.shared_trunk_bytes + first_exp_bytes +
 				     (static_cast<uint64_t>(slots) + 1ull) * fp.recurrent_state_per_slot +
 				     fp.runtime_overhead_bytes;
 	uint32_t ctx = 0u;
-	uint64_t metal_total = 0u;
-	if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_metal, metal_fixed,
-				       fp.kv_bytes_per_token, ctx, metal_total)) {
+	uint64_t first_total = 0u;
+	if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_first, first_fixed,
+				       fp.kv_bytes_per_token, ctx, first_total)) {
 		return false;
 	}
 
 	out                      = FitPlan{};
 	out.fits                 = true;
 	out.chosen_mode          = FitExecMode::ExpertSplit;
-	out.first_gpu            = FitGpuChoice::Metal;
-	out.second_gpu           = FitGpuChoice::Hip;
+	out.first_gpu            = first_gpu;
+	out.second_gpu           = second_gpu;
 	out.expert_ratio         = ratio;
 	out.resolved_context_len = ctx;
-	out.metal_bytes          = metal_total;
-	out.hip_bytes            = hip_exp_bytes + hip_overhead;
+	out.metal_bytes          = (first_gpu == FitGpuChoice::Metal ? first_total : 0u) +
+				   (second_gpu == FitGpuChoice::Metal ? (second_exp_bytes + second_overhead) : 0u);
+	out.hip_bytes            = (first_gpu == FitGpuChoice::Hip ? first_total : 0u) +
+				   (second_gpu == FitGpuChoice::Hip ? (second_exp_bytes + second_overhead) : 0u);
 	out.metal_budget_bytes   = metal_budget;
 	out.hip_budget_bytes     = hip_budget;
 	return true;
@@ -239,13 +263,19 @@ bool try_expert_split(const ModelFootprint &fp,
 
 bool try_layer_split(const ModelFootprint &fp,
 		     const FitRequest &req,
-		     uint64_t avail_metal,
-		     uint64_t avail_hip,
+		     uint64_t avail_first,
+		     uint64_t avail_second,
+		     FitGpuChoice first_gpu,
+		     FitGpuChoice second_gpu,
 		     uint64_t metal_budget,
 		     uint64_t hip_budget,
 		     FitPlan &out)
 {
-	if (fp.n_layers < 2u || avail_metal == 0u || avail_hip < kMinHipSplitBudget)
+	if (fp.n_layers < 2u || avail_first == 0u || avail_second == 0u)
+		return false;
+	if (first_gpu == FitGpuChoice::Hip && avail_first < kMinHipSplitBudget)
+		return false;
+	if (second_gpu == FitGpuChoice::Hip && avail_second < kMinHipSplitBudget)
 		return false;
 	const uint32_t slots = std::max<uint32_t>(1u, req.max_batch_size);
 	const uint64_t per_dev_overhead = fp.runtime_overhead_bytes;
@@ -256,53 +286,59 @@ bool try_layer_split(const ModelFootprint &fp,
 		return s;
 	}();
 	const uint64_t non_layer_bytes = sat_sub(fp.total_weight_bytes, sum_layers);
-	/* Split non-layer weights (embed on first GPU = HIP, head on second GPU = Metal). */
+	/* Split non-layer weights (embed on first GPU, head on second GPU). */
 	const uint64_t embed_est = non_layer_bytes / 2u;
 	const uint64_t head_est  = sat_sub(non_layer_bytes, embed_est);
 	const uint64_t avg_layer = fp.n_layers > 0u ? (sum_layers / fp.n_layers) : 0u;
 
-	uint32_t best_split = 0u;
-	uint32_t best_ctx   = 0u;
-	uint64_t best_hip   = 0u;
-	uint64_t best_metal = 0u;
+	const uint32_t fixed_split = (req.mode_explicit && req.split_layer > 0u) ? req.split_layer : 0u;
+	if (fixed_split >= fp.n_layers)
+		return false;
+
+	uint32_t best_split  = 0u;
+	uint32_t best_ctx    = 0u;
+	uint64_t best_first  = 0u;
+	uint64_t best_second = 0u;
 
 	uint64_t prefix_w = 0u;
 	for (uint32_t s = 1u; s < fp.n_layers; ++s) {
 		const uint64_t lb = (s - 1u < fp.per_layer_bytes.size()) ? fp.per_layer_bytes[s - 1u] : avg_layer;
 		prefix_w += lb;
+		if (fixed_split > 0u && s != fixed_split)
+			continue;
 		const uint64_t suffix_w = sat_sub(sum_layers, prefix_w);
 
-		const double frac_hip   = static_cast<double>(s) / static_cast<double>(fp.n_layers);
-		const double frac_metal = 1.0 - frac_hip;
+		const double frac_first  = static_cast<double>(s) / static_cast<double>(fp.n_layers);
+		const double frac_second = 1.0 - frac_first;
 
-		const uint64_t kv_per_tok_hip   = static_cast<uint64_t>(std::ceil(static_cast<double>(fp.kv_bytes_per_token) * frac_hip));
-		const uint64_t kv_per_tok_metal = static_cast<uint64_t>(std::ceil(static_cast<double>(fp.kv_bytes_per_token) * frac_metal));
-		const uint64_t rec_hip   = static_cast<uint64_t>(std::ceil(static_cast<double>((slots + 1ull) * fp.recurrent_state_per_slot) * frac_hip));
-		const uint64_t rec_metal = static_cast<uint64_t>(std::ceil(static_cast<double>((slots + 1ull) * fp.recurrent_state_per_slot) * frac_metal));
+		const uint64_t kv_per_tok_first  = static_cast<uint64_t>(std::ceil(static_cast<double>(fp.kv_bytes_per_token) * frac_first));
+		const uint64_t kv_per_tok_second = static_cast<uint64_t>(std::ceil(static_cast<double>(fp.kv_bytes_per_token) * frac_second));
+		const uint64_t rec_first   = static_cast<uint64_t>(std::ceil(static_cast<double>((slots + 1ull) * fp.recurrent_state_per_slot) * frac_first));
+		const uint64_t rec_second  = static_cast<uint64_t>(std::ceil(static_cast<double>((slots + 1ull) * fp.recurrent_state_per_slot) * frac_second));
 
-		const uint64_t fixed_hip   = embed_est + prefix_w + rec_hip + per_dev_overhead;
-		const uint64_t fixed_metal = head_est + suffix_w + rec_metal + per_dev_overhead;
+		const uint64_t fixed_first  = embed_est + prefix_w + rec_first + per_dev_overhead;
+		const uint64_t fixed_second = head_est + suffix_w + rec_second + per_dev_overhead;
 
-		uint32_t ctx_h = 0u, ctx_m = 0u;
-		uint64_t tot_h = 0u, tot_m = 0u;
-		if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_hip, fixed_hip,
-					       kv_per_tok_hip, ctx_h, tot_h))
+		uint32_t ctx_1 = 0u, ctx_2 = 0u;
+		uint64_t tot_1 = 0u, tot_2 = 0u;
+		if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_first, fixed_first,
+					       kv_per_tok_first, ctx_1, tot_1))
 			continue;
-		if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_metal, fixed_metal,
-					       kv_per_tok_metal, ctx_m, tot_m))
+		if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_second, fixed_second,
+					       kv_per_tok_second, ctx_2, tot_2))
 			continue;
 
-		const uint32_t ctx = std::min(ctx_h, ctx_m);
+		const uint32_t ctx = std::min(ctx_1, ctx_2);
 		const uint64_t eff_slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(slots));
-		const uint64_t adj_h = fixed_hip + static_cast<uint64_t>(ctx) * eff_slots * kv_per_tok_hip;
-		const uint64_t adj_m = fixed_metal + static_cast<uint64_t>(ctx) * eff_slots * kv_per_tok_metal;
+		const uint64_t adj_1 = fixed_first + static_cast<uint64_t>(ctx) * eff_slots * kv_per_tok_first;
+		const uint64_t adj_2 = fixed_second + static_cast<uint64_t>(ctx) * eff_slots * kv_per_tok_second;
 
-		/* Prefer the largest context, then maximize layers placed on the faster HIP eGPU. */
+		/* Prefer the largest context, then maximize layers placed on the first GPU. */
 		if (ctx > best_ctx || (ctx == best_ctx && s > best_split)) {
-			best_ctx   = ctx;
-			best_split = s;
-			best_hip   = adj_h;
-			best_metal = adj_m;
+			best_ctx    = ctx;
+			best_split  = s;
+			best_first  = adj_1;
+			best_second = adj_2;
 		}
 	}
 
@@ -312,12 +348,14 @@ bool try_layer_split(const ModelFootprint &fp,
 	out                      = FitPlan{};
 	out.fits                 = true;
 	out.chosen_mode          = FitExecMode::LayerSplit;
-	out.first_gpu            = FitGpuChoice::Hip;
-	out.second_gpu           = FitGpuChoice::Metal;
+	out.first_gpu            = first_gpu;
+	out.second_gpu           = second_gpu;
 	out.split_layer          = best_split;
 	out.resolved_context_len = best_ctx;
-	out.hip_bytes            = best_hip;
-	out.metal_bytes          = best_metal;
+	out.metal_bytes          = (first_gpu == FitGpuChoice::Metal ? best_first : 0u) +
+				   (second_gpu == FitGpuChoice::Metal ? best_second : 0u);
+	out.hip_bytes            = (first_gpu == FitGpuChoice::Hip ? best_first : 0u) +
+				   (second_gpu == FitGpuChoice::Hip ? best_second : 0u);
 	out.metal_budget_bytes   = metal_budget;
 	out.hip_budget_bytes     = hip_budget;
 	return true;
@@ -453,7 +491,10 @@ uint64_t fit_resolve_metal_budget_bytes(float requested_gb, uint64_t recommended
 uint64_t fit_resolve_hip_usable_bytes(float requested_gb, uint64_t hip_total_vram_bytes)
 {
 	const float bgb = fit_resolve_auto_hip_budget_gb(requested_gb, hip_total_vram_bytes);
-	return static_cast<uint64_t>(static_cast<double>(std::max(1.0f, bgb)) * 1e9 * 0.90);
+	const double raw = static_cast<double>(std::max(1.0f, bgb)) * 1e9 * 0.90;
+	if (raw >= 0x1p64)
+		return UINT64_MAX;
+	return std::max<uint64_t>(1u, static_cast<uint64_t>(raw));
 }
 
 HardwareProfile detect_host_hardware_profile(bool hip_available,
@@ -506,17 +547,15 @@ int inspect_model_footprint_store(const ModelStore &store,
 
 	uint64_t routed_bytes = 0u;
 	uint64_t total_bytes  = 0u;
-	const char *detected_fmt = nullptr;
+	std::map<std::string, uint64_t> format_bytes;
 
 	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
 		const uint64_t tb = tv.total_nbytes();
 		total_bytes += tb;
-		if (!detected_fmt) {
-			const WeightBundle wb = weight_bundle_from_tensor_view(tv);
-			const QuantCpuOps *ops = find_quant_cpu_ops(wb.format);
-			if (ops && ops->name)
-				detected_fmt = ops->name;
-		}
+		const WeightBundle wb = weight_bundle_from_tensor_view(tv);
+		const QuantCpuOps *ops = find_quant_cpu_ops(wb.format);
+		if (ops && ops->name)
+			format_bytes[ops->name] += tb;
 		if (is_routed_expert_tensor_name(name))
 			routed_bytes += tb;
 		uint32_t layer_idx = 0u;
@@ -524,20 +563,41 @@ int inspect_model_footprint_store(const ModelStore &store,
 			out.per_layer_bytes[layer_idx] += tb;
 	});
 
-	out.weight_format_label = detected_fmt ? detected_fmt : "unknown";
+	std::string dominant_fmt = "unknown";
+	uint64_t dominant_bytes = 0u;
+	for (const auto &kv : format_bytes) {
+		if (kv.second > dominant_bytes) {
+			dominant_bytes = kv.second;
+			dominant_fmt   = kv.first;
+		}
+	}
+	out.weight_format_label = std::move(dominant_fmt);
 	out.total_weight_bytes  = total_bytes;
 	out.routed_expert_bytes = routed_bytes;
 	out.shared_trunk_bytes  = sat_sub(total_bytes, routed_bytes);
 
-	/* Compute KV bytes/token and recurrent state bytes/slot across all layers. */
+	/* Compute KV bytes/token and recurrent/fixed per-slot state bytes across all layers. */
 	uint64_t kv_per_tok = 0u;
 	uint64_t rec_per_slot = 0u;
 	for (uint32_t l = 0u; l < cfg.n_layers; ++l) {
 		const LayerKind kind = cfg.layer_kind(l);
 		if (cfg.is_inkling2()) {
+			const uint32_t visits = inkling2_layer_visits(cfg.inkling2, l);
 			const uint64_t row = static_cast<uint64_t>(cfg.n_kv_heads) *
 					     (kv_row_bytes(kv_k, cfg.head_dim) + kv_row_bytes(kv_v, cfg.head_dim));
-			kv_per_tok += row;
+			if (inkling2_layer_uses_ring(cfg.inkling2, l)) {
+				const uint32_t win = cfg.inkling2.sliding_window;
+				const uint64_t ring_blocks = (static_cast<uint64_t>(win) + kKvBlockSize - 1ull) / kKvBlockSize + 1ull;
+				rec_per_slot += static_cast<uint64_t>(visits) * ring_blocks * kKvBlockSize * row;
+			} else {
+				kv_per_tok += static_cast<uint64_t>(visits) * row;
+			}
+			if (cfg.inkling2.shortconv_kernel > 1u) {
+				const uint64_t conv_b = static_cast<uint64_t>(inkling2_conv_channels(cfg)) *
+							static_cast<uint64_t>(cfg.inkling2.shortconv_kernel - 1u) *
+							sizeof(float);
+				rec_per_slot += static_cast<uint64_t>(visits) * conv_b;
+			}
 		} else if (layer_kind_has_kv(kind)) {
 			if (cfg.uses_mla()) {
 				const uint32_t elems = static_cast<uint32_t>(mla_compressed_kv_row_elems(cfg.mla));
@@ -545,6 +605,21 @@ int inspect_model_footprint_store(const ModelStore &store,
 			} else {
 				kv_per_tok += static_cast<uint64_t>(cfg.n_kv_heads) *
 					      (kv_row_bytes(kv_k, cfg.head_dim) + kv_row_bytes(kv_v, cfg.head_dim));
+			}
+			const uint32_t kpool = cfg.qsa_compress_ratio(l);
+			if (kpool > 0u && cfg.indexer_head_dim > 0u) {
+				const uint64_t idx_row = static_cast<uint64_t>(cfg.indexer_head_dim) * sizeof(float);
+				kv_per_tok += idx_row + (idx_row + kpool - 1ull) / kpool;
+				rec_per_slot += idx_row;
+			}
+			if (kind == LayerKind::DsaMla && cfg.glm5.dsa.head_dim > 0u) {
+				const DsaIndexerParams &dp = cfg.glm5.dsa;
+				const uint64_t idx_row = static_cast<uint64_t>(dp.head_dim) * sizeof(float);
+				kv_per_tok += 2ull * idx_row;
+				if (dp.kpool > 0u) {
+					kv_per_tok += (idx_row + dp.kpool - 1ull) / dp.kpool;
+					rec_per_slot += 2ull * idx_row;
+				}
 			}
 		} else if (kind == LayerKind::KdaLinearAttention) {
 			rec_per_slot += (static_cast<uint64_t>(cfg.glm5.kda.conv_state_elems()) +
@@ -643,60 +718,80 @@ FitPlan plan_model_fit(const ModelFootprint &fp,
 			return fail("explicit single-hip: model (" + fmt_gib(fp.total_weight_bytes) +
 				    " weights + state) exceeds available R9700 budget (" + fmt_gib(avail_hip) + ")");
 		}
+		auto dev_avail = [&](FitGpuChoice g) -> uint64_t {
+			if (g == FitGpuChoice::Metal)
+				return avail_metal;
+			if (g == FitGpuChoice::Hip)
+				return hw.hip_available ? avail_hip : 0u;
+			return hw.host_ram_bytes > 0u ? hw.host_ram_bytes : (256ull * kGiB);
+		};
 		if (req.explicit_mode == FitExecMode::ExpertSplit) {
-			if (!hw.hip_available)
+			const FitGpuChoice fg = req.has_first_gpu ? req.first_gpu : FitGpuChoice::Metal;
+			const FitGpuChoice sg = req.has_second_gpu ? req.second_gpu : FitGpuChoice::Hip;
+			if ((fg == FitGpuChoice::Hip || sg == FitGpuChoice::Hip) && !hw.hip_available)
 				return fail("explicit expert-split: R9700 / macrdnad unavailable");
-			if (try_expert_split(fp, req, avail_metal, avail_hip, metal_budget, hip_budget, plan)) {
+			if (try_expert_split(fp, req, dev_avail(fg), dev_avail(sg), fg, sg,
+					     metal_budget, hip_budget, plan)) {
 				plan.reason = build_success_reason(req.policy, true, fp, plan);
 				return plan;
 			}
-			return fail("explicit expert-split: model does not fit Metal (" + fmt_gib(avail_metal) +
-				    ") + R9700 (" + fmt_gib(avail_hip) + ")");
+			return fail(std::string("explicit expert-split: model does not fit ") +
+				    fit_gpu_choice_name(fg) + " + " + fit_gpu_choice_name(sg));
 		}
 		if (req.explicit_mode == FitExecMode::LayerSplit) {
-			if (!hw.hip_available)
+			const FitGpuChoice fg = req.has_first_gpu ? req.first_gpu : FitGpuChoice::Hip;
+			const FitGpuChoice sg = req.has_second_gpu ? req.second_gpu : FitGpuChoice::Metal;
+			if ((fg == FitGpuChoice::Hip || sg == FitGpuChoice::Hip) && !hw.hip_available)
 				return fail("explicit layer-split: R9700 / macrdnad unavailable");
-			if (try_layer_split(fp, req, avail_metal, avail_hip, metal_budget, hip_budget, plan)) {
+			if (try_layer_split(fp, req, dev_avail(fg), dev_avail(sg), fg, sg,
+					    metal_budget, hip_budget, plan)) {
 				plan.reason = build_success_reason(req.policy, true, fp, plan);
 				return plan;
 			}
-			return fail("explicit layer-split: model does not fit R9700 (" + fmt_gib(avail_hip) +
-				    ") + Metal (" + fmt_gib(avail_metal) + ")");
+			return fail(std::string("explicit layer-split: model does not fit ") +
+				    fit_gpu_choice_name(fg) + " + " + fit_gpu_choice_name(sg));
 		}
 		/* PrefillDecode / Speculative: require full model on both GPUs (conservative upper bound). */
-		if (!hw.hip_available)
+		const FitGpuChoice fg = req.has_first_gpu ? req.first_gpu : FitGpuChoice::Hip;
+		const FitGpuChoice sg = req.has_second_gpu ? req.second_gpu : FitGpuChoice::Metal;
+		if ((fg == FitGpuChoice::Hip || sg == FitGpuChoice::Hip) && !hw.hip_available)
 			return fail(std::string("explicit ") + fit_exec_mode_name(req.explicit_mode) +
 				    ": R9700 / macrdnad unavailable");
-		FitPlan hip_p, met_p;
-		if (try_single_device(fp, req, FitExecMode::SingleHip, avail_hip, metal_budget, hip_budget, hip_p) &&
-		    try_single_device(fp, req, FitExecMode::SingleMetal, avail_metal, metal_budget, hip_budget, met_p)) {
+		FitPlan p1, p2;
+		const FitExecMode m1 = (fg == FitGpuChoice::Hip) ? FitExecMode::SingleHip
+				       : (fg == FitGpuChoice::Metal ? FitExecMode::SingleMetal : FitExecMode::SingleCpu);
+		const FitExecMode m2 = (sg == FitGpuChoice::Hip) ? FitExecMode::SingleHip
+				       : (sg == FitGpuChoice::Metal ? FitExecMode::SingleMetal : FitExecMode::SingleCpu);
+		if (try_single_device(fp, req, m1, dev_avail(fg), metal_budget, hip_budget, p1) &&
+		    try_single_device(fp, req, m2, dev_avail(sg), metal_budget, hip_budget, p2)) {
 			plan                      = FitPlan{};
 			plan.fits                 = true;
 			plan.chosen_mode          = req.explicit_mode;
-			plan.first_gpu            = FitGpuChoice::Hip;
-			plan.second_gpu           = FitGpuChoice::Metal;
-			plan.resolved_context_len = std::min(hip_p.resolved_context_len, met_p.resolved_context_len);
-			plan.hip_bytes            = hip_p.hip_bytes;
-			plan.metal_bytes          = met_p.metal_bytes;
+			plan.first_gpu            = fg;
+			plan.second_gpu           = sg;
+			plan.resolved_context_len = std::min(p1.resolved_context_len, p2.resolved_context_len);
+			plan.hip_bytes            = p1.hip_bytes + p2.hip_bytes;
+			plan.metal_bytes          = p1.metal_bytes + p2.metal_bytes;
 			plan.metal_budget_bytes   = metal_budget;
 			plan.hip_budget_bytes     = hip_budget;
 			plan.reason = build_success_reason(req.policy, true, fp, plan);
 			return plan;
 		}
 		return fail(std::string("explicit ") + fit_exec_mode_name(req.explicit_mode) +
-			    ": full model does not fit both R9700 (" + fmt_gib(avail_hip) + ") and Metal (" +
-			    fmt_gib(avail_metal) + ")");
+			    ": full model does not fit both " + fit_gpu_choice_name(fg) + " and " +
+			    fit_gpu_choice_name(sg));
 	}
 
 	auto try_dual = [&]() -> bool {
 		if (!hw.hip_available)
 			return false;
 		if (fp.is_moe && fp.routed_expert_bytes > 0u &&
-		    try_expert_split(fp, req, avail_metal, avail_hip, metal_budget, hip_budget, plan))
+		    try_expert_split(fp, req, avail_metal, avail_hip, FitGpuChoice::Metal, FitGpuChoice::Hip,
+				     metal_budget, hip_budget, plan))
 			return true;
-		return try_layer_split(fp, req, avail_metal, avail_hip, metal_budget, hip_budget, plan);
+		return try_layer_split(fp, req, avail_hip, avail_metal, FitGpuChoice::Hip, FitGpuChoice::Metal,
+				       metal_budget, hip_budget, plan);
 	};
-
 	bool ok = false;
 	switch (req.policy) {
 	case AutoPolicy::MetalOnly:
@@ -828,11 +923,14 @@ std::string format_fit_plan_text(const std::string &label,
 	   << "Hardware:  Metal budget " << fmt_gib(plan.metal_budget_bytes)
 	   << " | R9700 " << (hw.hip_available ? ("online, budget " + fmt_gib(plan.hip_budget_bytes)) : "offline")
 	   << "\n"
-	   << "Placement: " << (plan.fits ? "FITS" : "DOES NOT FIT")
-	   << " -> " << fit_exec_mode_name(plan.chosen_mode)
-	   << " (ctx=" << plan.resolved_context_len
-	   << ", Metal=" << fmt_gib(plan.metal_bytes)
-	   << ", R9700=" << fmt_gib(plan.hip_bytes) << ")\n"
+	   << "Placement: " << (plan.fits ? "FITS" : "DOES NOT FIT");
+	if (plan.fits) {
+		os << " -> " << fit_exec_mode_name(plan.chosen_mode)
+		   << " (ctx=" << plan.resolved_context_len
+		   << ", Metal=" << fmt_gib(plan.metal_bytes)
+		   << ", R9700=" << fmt_gib(plan.hip_bytes) << ")";
+	}
+	os << "\n"
 	   << "Reason:    " << plan.reason << "\n";
 	return os.str();
 }

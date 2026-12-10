@@ -749,6 +749,13 @@ std::unique_ptr<ComputeBackend> create_inkling2_hip_backend(const std::string &h
 							    const std::string &hsaco_path,
 							    const HipQuantOps *extra_ops = nullptr,
 							    void *extra_state = nullptr);
+/*
+ * Lightweight quiet probe: checks whether libamdhip64 and device 0 are online
+ * without loading HSACO kernels or printing diagnostics on Metal-only hosts.
+ */
+bool probe_hip_device_vram(const std::string &hip_lib_path,
+			   uint64_t &out_total_bytes,
+			   uint64_t &out_free_bytes);
 
 } /* namespace cinder */
 

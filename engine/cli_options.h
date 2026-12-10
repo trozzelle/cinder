@@ -175,6 +175,7 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		}
 		if (std::strcmp(v, "auto") == 0) {
 			opts.auto_mode = true;
+			opts.mode      = ExecMode::SingleMetal;
 			return 1;
 		}
 		if (!parse_mode(v, opts.mode)) {

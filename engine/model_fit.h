@@ -2,8 +2,8 @@
  * Cinder: engine/model_fit.h
  *
  * Zero-GPU model footprint inspection and hardware-aware placement planner
- * shared by `cinder` CLI (`cinder info`, `cinder models --fit`, `cinder serve --router`)
- * and `cinder-serve` / `cinder-infer` (`--mode auto`, `--auto-policy`, `--estimate-only`).
+ * shared by `cinder` CLI (`cinder info`, `cinder models --fit`) and
+ * `cinder-serve` / `cinder-infer` (`--mode auto`, `--auto-policy`, `--estimate-only`).
  */
 #ifndef CINDER_ENGINE_MODEL_FIT_H
 #define CINDER_ENGINE_MODEL_FIT_H
@@ -81,6 +81,12 @@ struct FitRequest {
 	float       metal_vram_budget_gb  = 0.0f;  /* 0 = auto */
 	uint64_t    metal_locked_bytes    = 0u;    /* bytes already locked by pinned models on Metal */
 	uint64_t    hip_locked_bytes      = 0u;    /* bytes already locked by pinned models on HIP */
+	bool         has_first_gpu         = false;
+	FitGpuChoice first_gpu             = FitGpuChoice::Metal;
+	bool         has_second_gpu        = false;
+	FitGpuChoice second_gpu            = FitGpuChoice::Hip;
+	uint32_t     split_layer           = 0u;    /* 0 = auto */
+	float        expert_ratio          = 0.0f;  /* 0 = auto */
 };
 
 struct ModelFootprint {

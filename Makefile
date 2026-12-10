@@ -1244,6 +1244,8 @@ build/test_model_fit: tests/test_model_fit.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(C
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) $^ -lpthread -o $@
 	@echo "Built $@"
+test-model-fit: build/test_model_fit
+	./build/test_model_fit
 
 clean:
 	rm -rf build

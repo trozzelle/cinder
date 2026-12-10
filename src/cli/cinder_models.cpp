@@ -884,13 +884,13 @@ void print_info_usage()
 		"  -h, --help             Show this help\n");
 }
 
-cinder::HardwareProfile probe_cli_hardware(cinder::AutoPolicy policy)
+cinder::HardwareProfile probe_cli_hardware(bool skip_hip)
 {
 	bool hip_avail = false;
 	uint64_t hip_total = 0u;
 	uint64_t hip_free = 0u;
 	uint64_t hip_dart = 0u;
-	if (policy != cinder::AutoPolicy::MetalOnly) {
+	if (!skip_hip) {
 		DaemonTelemetry tel;
 		if (probe_macrdnad(default_socket_path(), &tel, 1000) == 0) {
 			hip_avail = true;
@@ -1948,7 +1948,7 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 		const auto models = list_cached_models(models_dir);
 		cinder::HardwareProfile hw;
 		if (show_fit)
-			hw = probe_cli_hardware(policy);
+			hw = probe_cli_hardware(policy == cinder::AutoPolicy::MetalOnly);
 		if (json_out) {
 			JsonValue root = JsonValue::make_object();
 			root["models_dir"] = models_dir;
@@ -2013,14 +2013,17 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 					cinder::FitRequest freq;
 					freq.policy = policy;
 					const cinder::FitPlan plan = cinder::plan_model_fit(fp, hw, freq);
-					std::printf("%-*s  %-6s  %-10s  %-5s  %-12s  %-7u  %s\n",
+					const std::string ctx_str = plan.fits
+									    ? std::to_string(plan.resolved_context_len)
+									    : "-";
+					std::printf("%-*s  %-6s  %-10s  %-5s  %-12s  %-7s  %s\n",
 						    static_cast<int>(id_w),
 						    m.id.c_str(),
 						    m.weight_format.c_str(),
 						    format_human_bytes(m.total_bytes).c_str(),
 						    plan.fits ? "yes" : "no",
-						    cinder::fit_exec_mode_name(plan.chosen_mode),
-						    plan.resolved_context_len,
+						    plan.fits ? cinder::fit_exec_mode_name(plan.chosen_mode) : "-",
+						    ctx_str.c_str(),
 						    plan.reason.c_str());
 				} else {
 					std::printf("%-*s  %-6s  %-10s  %-5s  %-12s  %-7s  %s\n",
@@ -2187,7 +2190,8 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 		std::fprintf(stderr, "cinder info: %s\n", ferr.c_str());
 		return 1;
 	}
-	const cinder::HardwareProfile hw = probe_cli_hardware(freq.policy);
+	const cinder::HardwareProfile hw = probe_cli_hardware(!freq.mode_explicit &&
+							      freq.policy == cinder::AutoPolicy::MetalOnly);
 	const cinder::FitPlan plan = cinder::plan_model_fit(fp, hw, freq);
 	const std::string out = json_out
 					? (cinder::format_fit_plan_json(fp, hw, plan) + "\n")

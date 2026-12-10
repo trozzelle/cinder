@@ -240,6 +240,80 @@ void test_cli_auto_mode_and_daemon_check()
 	assert(!cli::engine_args_require_hip({"--model", "x.gguf", "--mode", "single-metal"}));
 }
 
+void test_round1_regressions()
+{
+	/* 1. --mode prefill-decode --mode auto must reset stale mode. */
+	{
+		EngineOptions opts;
+		cli::EngineCliState st;
+		char a0[] = "cinder-serve", a1[] = "--mode", a2[] = "prefill-decode", a3[] = "--mode", a4[] = "auto";
+		char *argv[] = {a0, a1, a2, a3, a4};
+		for (int i = 1; i < 5; ++i)
+			assert(cli::try_parse_engine_flag(5, argv, i, opts, st) == 1);
+		assert(opts.auto_mode && opts.mode != ExecMode::PrefillDecode);
+	}
+
+	/* 2. Huge hip_vram_budget_gb must saturate cleanly without float->u64 UB. */
+	assert(fit_resolve_hip_usable_bytes(1e20f, 32ull * kGiB) == UINT64_MAX);
+
+	/* 3. Expert-split: n_experts < 2 refused; n_experts >= 2 capped at n_experts - 1; 0-expert refused. */
+	{
+		const HardwareProfile hw = make_mac64_r9700(true);
+		ModelFootprint fp1 = make_moe(10u, 30u);
+		fp1.n_experts = 1u;
+		FitRequest req;
+		req.mode_explicit = true;
+		req.explicit_mode = FitExecMode::ExpertSplit;
+		assert(!plan_model_fit(fp1, hw, req).fits);
+
+		ModelFootprint fp4 = make_moe(4u, 20u);
+		fp4.n_experts = 4u;
+		FitPlan p4 = plan_model_fit(fp4, hw, req);
+		assert(p4.fits && p4.chosen_mode == FitExecMode::ExpertSplit);
+		assert(p4.expert_ratio <= 0.7501f);
+
+		/* Small HIP room (< 1 expert of 4): must NOT clamp up to 1 expert and exceed HIP budget. */
+		ModelFootprint fp4_big = make_moe(4u, 80u);
+		fp4_big.n_experts = 4u;
+		FitRequest req_tight = req;
+		req_tight.hip_vram_budget_gb = 10.0f; /* usable ~9 GB < 20 GiB/expert */
+		assert(!plan_model_fit(fp4_big, hw, req_tight).fits);
+	}
+
+	/* 4. Explicit LayerSplit Metal+Cpu succeeds with HIP offline and honors split_layer. */
+	{
+		const HardwareProfile hw = make_mac64_r9700(false);
+		const ModelFootprint fp = make_dense(32u);
+		FitRequest req;
+		req.mode_explicit  = true;
+		req.explicit_mode  = FitExecMode::LayerSplit;
+		req.has_first_gpu  = true;
+		req.first_gpu      = FitGpuChoice::Metal;
+		req.has_second_gpu = true;
+		req.second_gpu     = FitGpuChoice::Cpu;
+		req.split_layer    = 12u;
+		const FitPlan plan = plan_model_fit(fp, hw, req);
+		assert(plan.fits);
+		assert(plan.chosen_mode == FitExecMode::LayerSplit);
+		assert(plan.first_gpu == FitGpuChoice::Metal && plan.second_gpu == FitGpuChoice::Cpu);
+		assert(plan.split_layer == 12u);
+		assert(plan.hip_bytes == 0u && plan.metal_bytes > 0u);
+	}
+
+	/* 5. Non-fitting text output omits misleading default mode arrow. */
+	{
+		const HardwareProfile hw = make_mac64_r9700(false);
+		const ModelFootprint fp = make_dense(100u);
+		FitRequest req;
+		req.policy = AutoPolicy::MetalOnly;
+		const FitPlan plan = plan_model_fit(fp, hw, req);
+		assert(!plan.fits);
+		const std::string ttxt = format_fit_plan_text("huge", fp, hw, plan);
+		assert(ttxt.find("DOES NOT FIT\n") != std::string::npos);
+		assert(ttxt.find("-> single-metal") == std::string::npos);
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -250,6 +324,7 @@ int main()
 	test_pinned_spillover_and_explicit_shortfall();
 	test_json_and_text_formatting();
 	test_cli_auto_mode_and_daemon_check();
+	test_round1_regressions();
 	std::printf("[PASS] test_model_fit: all auto-fit and placement policy checks passed\n");
 	return 0;
 }

@@ -7,6 +7,7 @@
 #include "cli_options.h"
 #include "server.h"
 #include "model_fit.h"
+#include "backend.h"
 
 #include <cerrno>
 #include <csignal>
@@ -212,12 +213,16 @@ int main(int argc, char **argv)
 
 	cli::finalize_engine_options(sopts.engine, cli_state);
 
+	if (json_output && !estimate_only) {
+		std::fprintf(stderr, "Error: --json is only supported with --estimate-only\n");
+		return 2;
+	}
 	if (sopts.engine.model_path.empty()) {
 		std::fprintf(stderr, "Error: --model is required\n");
 		print_usage(argv[0]);
 		return 2;
 	}
-	if (sopts.engine.mode == ExecMode::PrefillDecode) {
+	if (sopts.engine.mode == ExecMode::PrefillDecode && !sopts.engine.auto_mode) {
 		if (sopts.engine.max_batch_size > 1u) {
 			std::fprintf(stderr,
 				     "[cinder-serve] note: --mode prefill-decode forces --max-batch-size 1 (ignoring %u)\n",
@@ -237,15 +242,14 @@ int main(int argc, char **argv)
 			std::fprintf(stderr, "Error: %s\n", ferr.c_str());
 			return 1;
 		}
-		const char *sock = std::getenv("MACRDNA_SOCKET");
-		if (!sock || sock[0] == '\0')
-			sock = std::getenv("CINDER_SOCKET");
-		if (!sock || sock[0] == '\0')
-			sock = "/tmp/macrdnad.sock";
-		const bool hip_online = (sopts.engine.auto_policy != AutoPolicy::MetalOnly) &&
-					(::access(sock, F_OK) == 0);
-		const uint64_t hip_total = hip_online ? (32ull * 1024ull * 1024ull * 1024ull) : 0u;
-		const HardwareProfile hw = detect_host_hardware_profile(hip_online, hip_total, hip_total, 0u);
+		bool     hip_online = false;
+		uint64_t hip_total  = 0u;
+		uint64_t hip_free   = 0u;
+		const bool skip_hip = sopts.engine.auto_mode &&
+				      sopts.engine.auto_policy == AutoPolicy::MetalOnly;
+		if (!skip_hip)
+			hip_online = probe_hip_device_vram(sopts.engine.hip_lib_path, hip_total, hip_free);
+		const HardwareProfile hw = detect_host_hardware_profile(hip_online, hip_total, hip_free, 0u);
 		FitRequest freq;
 		freq.policy                = sopts.engine.auto_policy;
 		freq.mode_explicit         = !sopts.engine.auto_mode;
@@ -256,6 +260,14 @@ int main(int argc, char **argv)
 		freq.kv_type_v             = sopts.engine.kv_type_v;
 		freq.hip_vram_budget_gb    = sopts.engine.hip_vram_budget_gb;
 		freq.metal_vram_budget_gb  = sopts.engine.metal_vram_budget_gb;
+		if (!sopts.engine.auto_mode) {
+			freq.has_first_gpu  = true;
+			freq.first_gpu      = static_cast<FitGpuChoice>(sopts.engine.first_gpu);
+			freq.has_second_gpu = true;
+			freq.second_gpu     = static_cast<FitGpuChoice>(sopts.engine.second_gpu);
+			freq.split_layer    = sopts.engine.split_layer;
+			freq.expert_ratio   = sopts.engine.expert_ratio;
+		}
 		const FitPlan plan = plan_model_fit(fp, hw, freq);
 		const std::string out = json_output
 						? (format_fit_plan_json(fp, hw, plan) + "\n")
