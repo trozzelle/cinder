@@ -4,6 +4,8 @@
 
 #include "cli/cinder_models.h"
 #include "json.h"
+#include "cli/cinder_daemon_check.h"
+#include "model_fit.h"
 
 #include <algorithm>
 #include <cctype>
@@ -850,16 +852,61 @@ void print_pull_usage()
 void print_models_usage()
 {
 	std::printf(
-		"Usage: cinder models [list [--json] | path <id> | rm <id>] [--dir <path>]\n"
+		"Usage: cinder models [list [--fit] [--auto-policy <p>] [--json] | path <id> | rm <id>] [--dir <path>]\n"
 		"\n"
 		"Subcommands:\n"
-		"  list [--json]      List cached models (default); FORMAT is GGUF, MLX, FP4, FP8, EXL3 or CT\n"
-		"  path <id>          Print resolved local entry path for a cached model\n"
-		"  rm <id>            Remove a cached model from the local store\n"
+		"  list [--fit] [--json]  List cached models (default); --fit adds auto-placement & memory fit\n"
+		"  path <id>              Print resolved local entry path for a cached model\n"
+		"  rm <id>                Remove a cached model from the local store\n"
 		"\n"
 		"Options:\n"
-		"  --dir <path>       Override local model cache directory\n"
-		"  -h, --help         Show this help\n");
+		"  --fit                  Inspect each model and show hardware fit & recommended mode\n"
+		"  --auto-policy <p>      hip-first | metal-first | unified-first | metal-only\n"
+		"  --dir <path>           Override local model cache directory\n"
+		"  -h, --help             Show this help\n");
+}
+
+void print_info_usage()
+{
+	std::printf(
+		"Usage: cinder info <MODEL> [options]\n"
+		"\n"
+		"Inspect a local or cached model checkpoint and compute its hardware fit plan.\n"
+		"\n"
+		"Options:\n"
+		"  --auto-policy <p>      hip-first | metal-first | unified-first | metal-only\n"
+		"  --mode <mode>          Evaluate an explicit mode instead of auto placement\n"
+		"  --context-len <N|auto> Context length (default: auto)\n"
+		"  --kv-type <f16|q8_0|q4_0> KV cache format (default: f16)\n"
+		"  --max-batch-size <N>   Concurrent batch slots (default: 4)\n"
+		"  --dir <path>           Override local model cache directory\n"
+		"  --json                 Output machine-readable JSON\n"
+		"  -h, --help             Show this help\n");
+}
+
+cinder::HardwareProfile probe_cli_hardware(cinder::AutoPolicy policy)
+{
+	bool hip_avail = false;
+	uint64_t hip_total = 0u;
+	uint64_t hip_free = 0u;
+	uint64_t hip_dart = 0u;
+	if (policy != cinder::AutoPolicy::MetalOnly) {
+		DaemonTelemetry tel;
+		if (probe_macrdnad(default_socket_path(), &tel, 1000) == 0) {
+			hip_avail = true;
+			if (tel.has_mem && tel.vram_total_bytes > 0u) {
+				hip_total = tel.vram_total_bytes;
+				hip_free  = (tel.vram_total_bytes > tel.vram_used_bytes)
+						    ? (tel.vram_total_bytes - tel.vram_used_bytes)
+						    : 0u;
+			} else {
+				hip_total = 32ull * 1024ull * 1024ull * 1024ull;
+				hip_free  = hip_total;
+			}
+			hip_dart = tel.dart_pool_bytes;
+		}
+	}
+	return cinder::detect_host_hardware_profile(hip_avail, hip_total, hip_free, hip_dart);
 }
 
 } /* namespace */
@@ -1844,7 +1891,11 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 	std::string target_id;
 	std::string models_dir = default_models_dir();
 	bool json_out = false;
+	bool show_fit = false;
 	bool saw_subcmd = false;
+	cinder::AutoPolicy policy = cinder::AutoPolicy::HipFirst;
+	if (const char *ep = std::getenv("CINDER_AUTO_POLICY"); ep && ep[0] != '\0')
+		(void)cinder::parse_auto_policy(ep, policy);
 
 	for (size_t i = 0u; i < args.size(); ++i) {
 		const std::string &a = args[i];
@@ -1853,6 +1904,20 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 			return 0;
 		} else if (a == "--json") {
 			json_out = true;
+		} else if (a == "--fit") {
+			show_fit = true;
+		} else if (a == "--auto-policy") {
+			if (i + 1u >= args.size() || !cinder::parse_auto_policy(args[i + 1u], policy)) {
+				std::fprintf(stderr,
+					     "cinder models: invalid --auto-policy (expected hip-first|metal-first|unified-first|metal-only)\n");
+				return 2;
+			}
+			++i;
+		} else if (a.rfind("--auto-policy=", 0u) == 0u) {
+			if (!cinder::parse_auto_policy(a.substr(14u), policy)) {
+				std::fprintf(stderr, "cinder models: invalid --auto-policy\n");
+				return 2;
+			}
 		} else if (a == "--dir") {
 			if (i + 1u >= args.size()) {
 				std::fprintf(stderr, "cinder models: --dir requires an argument\n");
@@ -1881,20 +1946,42 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 			return 2;
 		}
 		const auto models = list_cached_models(models_dir);
+		cinder::HardwareProfile hw;
+		if (show_fit)
+			hw = probe_cli_hardware(policy);
 		if (json_out) {
 			JsonValue root = JsonValue::make_object();
 			root["models_dir"] = models_dir;
+			if (show_fit)
+				root["auto_policy"] = cinder::auto_policy_name(policy);
 			JsonValue arr = JsonValue::make_array();
 			for (const auto &m : models) {
 				JsonValue o = JsonValue::make_object();
-				o["id"]          = m.id;
-				o["dir_name"]    = m.dir_name;
-				o["format"]      = m.format;
+				o["id"]            = m.id;
+				o["dir_name"]      = m.dir_name;
+				o["format"]        = m.format;
 				o["weight_format"] = m.weight_format;
-				o["entry_path"]  = m.entry_path;
-				o["revision"]    = m.revision;
-				o["total_bytes"] = static_cast<int64_t>(m.total_bytes);
-				o["pulled_at"]   = m.pulled_at;
+				o["entry_path"]    = m.entry_path;
+				o["revision"]      = m.revision;
+				o["total_bytes"]   = static_cast<int64_t>(m.total_bytes);
+				o["pulled_at"]     = m.pulled_at;
+				if (show_fit) {
+					cinder::ModelFootprint fp;
+					std::string ferr;
+					if (cinder::inspect_model_footprint(m.entry_path,
+									    cinder::KvCacheType::F16,
+									    cinder::KvCacheType::F16,
+									    fp, &ferr) == 0) {
+						cinder::FitRequest freq;
+						freq.policy = policy;
+						const cinder::FitPlan plan = cinder::plan_model_fit(fp, hw, freq);
+						JsonValue fit_obj;
+						if (json_parse(cinder::format_fit_plan_json(fp, hw, plan), fit_obj) == 0)
+							o["fit"] = std::move(fit_obj);
+					} else {
+						o["fit_error"] = ferr;
+					}
+				}
 				arr.push_back(std::move(o));
 			}
 			root["models"] = std::move(arr);
@@ -1913,6 +2000,39 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 		size_t id_w = 2u;
 		for (const auto &m : models)
 			id_w = std::max(id_w, m.id.size());
+		if (show_fit) {
+			std::printf("%-*s  %-6s  %-10s  %-5s  %-12s  %-7s  %s\n",
+				    static_cast<int>(id_w), "ID", "FORMAT", "SIZE", "FIT", "MODE", "CTX", "REASON");
+			for (const auto &m : models) {
+				cinder::ModelFootprint fp;
+				std::string ferr;
+				if (cinder::inspect_model_footprint(m.entry_path,
+								    cinder::KvCacheType::F16,
+								    cinder::KvCacheType::F16,
+								    fp, &ferr) == 0) {
+					cinder::FitRequest freq;
+					freq.policy = policy;
+					const cinder::FitPlan plan = cinder::plan_model_fit(fp, hw, freq);
+					std::printf("%-*s  %-6s  %-10s  %-5s  %-12s  %-7u  %s\n",
+						    static_cast<int>(id_w),
+						    m.id.c_str(),
+						    m.weight_format.c_str(),
+						    format_human_bytes(m.total_bytes).c_str(),
+						    plan.fits ? "yes" : "no",
+						    cinder::fit_exec_mode_name(plan.chosen_mode),
+						    plan.resolved_context_len,
+						    plan.reason.c_str());
+				} else {
+					std::printf("%-*s  %-6s  %-10s  %-5s  %-12s  %-7s  %s\n",
+						    static_cast<int>(id_w),
+						    m.id.c_str(),
+						    m.weight_format.c_str(),
+						    format_human_bytes(m.total_bytes).c_str(),
+						    "err", "-", "-", ferr.c_str());
+				}
+			}
+			return 0;
+		}
 		std::printf("%-*s  %-6s  %-10s  %s\n", static_cast<int>(id_w), "ID", "FORMAT", "SIZE", "PATH");
 		for (const auto &m : models) {
 			std::printf("%-*s  %-6s  %-10s  %s\n",
@@ -1957,6 +2077,123 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 	std::fprintf(stderr, "cinder models: unknown subcommand '%s'\n", subcmd.c_str());
 	print_models_usage();
 	return 2;
+}
+
+int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
+{
+	(void)paths;
+	std::string model_arg;
+	std::string models_dir = default_models_dir();
+	bool json_out = false;
+	cinder::FitRequest freq;
+	if (const char *ep = std::getenv("CINDER_AUTO_POLICY"); ep && ep[0] != '\0')
+		(void)cinder::parse_auto_policy(ep, freq.policy);
+
+	auto parse_fit_mode = [](std::string_view s, cinder::FitExecMode &out) -> bool {
+		if (s == "single-cpu" || s == "cpu")     { out = cinder::FitExecMode::SingleCpu; return true; }
+		if (s == "single-metal" || s == "metal") { out = cinder::FitExecMode::SingleMetal; return true; }
+		if (s == "single-hip" || s == "hip")     { out = cinder::FitExecMode::SingleHip; return true; }
+		if (s == "layer-split")                  { out = cinder::FitExecMode::LayerSplit; return true; }
+		if (s == "expert-split")                 { out = cinder::FitExecMode::ExpertSplit; return true; }
+		if (s == "speculative")                  { out = cinder::FitExecMode::Speculative; return true; }
+		if (s == "prefill-decode")               { out = cinder::FitExecMode::PrefillDecode; return true; }
+		return false;
+	};
+
+	for (size_t i = 0u; i < args.size(); ++i) {
+		const std::string &a = args[i];
+		if (a == "-h" || a == "--help") {
+			print_info_usage();
+			return 0;
+		} else if (a == "--json") {
+			json_out = true;
+		} else if (a == "--dir" && i + 1u < args.size()) {
+			models_dir = args[++i];
+		} else if (a == "--auto-policy" && i + 1u < args.size()) {
+			if (!cinder::parse_auto_policy(args[++i], freq.policy)) {
+				std::fprintf(stderr, "cinder info: invalid --auto-policy\n");
+				return 2;
+			}
+		} else if (a == "--mode" && i + 1u < args.size()) {
+			const std::string &m = args[++i];
+			if (m == "auto") {
+				freq.mode_explicit = false;
+			} else if (parse_fit_mode(m, freq.explicit_mode)) {
+				freq.mode_explicit = true;
+			} else {
+				std::fprintf(stderr, "cinder info: invalid --mode '%s'\n", m.c_str());
+				return 2;
+			}
+		} else if (a == "--context-len" && i + 1u < args.size()) {
+			const std::string &v = args[++i];
+			if (v == "auto" || v == "0") {
+				freq.requested_context_len = 0u;
+			} else {
+				char *end = nullptr;
+				unsigned long n = std::strtoul(v.c_str(), &end, 10);
+				if (!end || *end != '\0' || n == 0ul || n > 0xFFFFFFFFul) {
+					std::fprintf(stderr, "cinder info: invalid --context-len '%s'\n", v.c_str());
+					return 2;
+				}
+				freq.requested_context_len = static_cast<uint32_t>(n);
+			}
+		} else if (a == "--kv-type" && i + 1u < args.size()) {
+			const std::string &v = args[++i];
+			cinder::KvCacheType kv{};
+			if (v == "f16")       kv = cinder::KvCacheType::F16;
+			else if (v == "q8_0") kv = cinder::KvCacheType::Q8_0;
+			else if (v == "q4_0") kv = cinder::KvCacheType::Q4_0;
+			else {
+				std::fprintf(stderr, "cinder info: invalid --kv-type '%s'\n", v.c_str());
+				return 2;
+			}
+			freq.kv_type_k = kv;
+			freq.kv_type_v = kv;
+		} else if (a == "--max-batch-size" && i + 1u < args.size()) {
+			const std::string &v = args[++i];
+			char *end = nullptr;
+			unsigned long n = std::strtoul(v.c_str(), &end, 10);
+			if (!end || *end != '\0' || n == 0ul || n > 16ul) {
+				std::fprintf(stderr, "cinder info: invalid --max-batch-size '%s'\n", v.c_str());
+				return 2;
+			}
+			freq.max_batch_size = static_cast<uint32_t>(n);
+		} else if (!a.empty() && a[0] == '-') {
+			std::fprintf(stderr, "cinder info: unknown or incomplete option '%s'\n", a.c_str());
+			return 2;
+		} else if (model_arg.empty()) {
+			model_arg = a;
+		} else {
+			std::fprintf(stderr, "cinder info: unexpected argument '%s'\n", a.c_str());
+			return 2;
+		}
+	}
+
+	if (model_arg.empty()) {
+		std::fprintf(stderr, "cinder info: missing <MODEL>\n");
+		print_info_usage();
+		return 2;
+	}
+
+	const std::string resolved = resolve_model_arg(model_arg, models_dir);
+	if (resolved.empty()) {
+		std::fprintf(stderr, "cinder info: model not found locally or in cache: %s\n", model_arg.c_str());
+		return 1;
+	}
+
+	cinder::ModelFootprint fp;
+	std::string ferr;
+	if (cinder::inspect_model_footprint(resolved, freq.kv_type_k, freq.kv_type_v, fp, &ferr) != 0) {
+		std::fprintf(stderr, "cinder info: %s\n", ferr.c_str());
+		return 1;
+	}
+	const cinder::HardwareProfile hw = probe_cli_hardware(freq.policy);
+	const cinder::FitPlan plan = cinder::plan_model_fit(fp, hw, freq);
+	const std::string out = json_out
+					? (cinder::format_fit_plan_json(fp, hw, plan) + "\n")
+					: cinder::format_fit_plan_text(model_arg, fp, hw, plan);
+	std::fwrite(out.data(), 1u, out.size(), stdout);
+	return plan.fits ? 0 : 3;
 }
 
 } /* namespace cinder::cli */

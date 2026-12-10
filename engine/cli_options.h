@@ -116,6 +116,11 @@ inline void apply_engine_env_defaults(EngineOptions &opts)
 		opts.hip_lib_path = env_mhip;
 	if (const char *env_hsaco = std::getenv("CINDER_HSACO"); env_hsaco && env_hsaco[0] != '\0')
 		opts.hsaco_path = env_hsaco;
+	if (const char *env_pol = std::getenv("CINDER_AUTO_POLICY"); env_pol && env_pol[0] != '\0') {
+		AutoPolicy p{};
+		if (parse_auto_policy(env_pol, p))
+			opts.auto_policy = p;
+	}
 }
 
 struct EngineCliState {
@@ -164,8 +169,27 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--mode") {
 		const char *v = require_arg("--mode");
-		if (!v || !parse_mode(v, opts.mode)) {
-			std::fprintf(stderr, "Error: invalid --mode '%s'\n", v ? v : "");
+		if (!v) {
+			std::fprintf(stderr, "Error: invalid --mode ''\n");
+			return -1;
+		}
+		if (std::strcmp(v, "auto") == 0) {
+			opts.auto_mode = true;
+			return 1;
+		}
+		if (!parse_mode(v, opts.mode)) {
+			std::fprintf(stderr, "Error: invalid --mode '%s'\n", v);
+			return -1;
+		}
+		opts.auto_mode = false;
+		return 1;
+	}
+	if (arg == "--auto-policy") {
+		const char *v = require_arg("--auto-policy");
+		if (!v || !parse_auto_policy(v, opts.auto_policy)) {
+			std::fprintf(stderr,
+				     "Error: invalid --auto-policy '%s' (expected hip-first|metal-first|unified-first|metal-only)\n",
+				     v ? v : "");
 			return -1;
 		}
 		return 1;
@@ -279,6 +303,10 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--context-len" || arg == "--context") {
 		const char *v = require_arg(arg.c_str());
+		if (v && (std::strcmp(v, "auto") == 0 || std::strcmp(v, "0") == 0)) {
+			opts.context_len = 0u;
+			return 1;
+		}
 		if (!v || !parse_u32(v, opts.context_len) || opts.context_len == 0u) {
 			std::fprintf(stderr, "Error: invalid %s\n", arg.c_str());
 			return -1;

@@ -43,6 +43,7 @@ void print_usage()
 		"Models:\n"
 		"  pull    <repo[@rev]> [...]    Download GGUF/MLX/FP8/NVFP4/EXL3 model from Hugging Face into cache\n"
 		"  models  [list|path|rm] [...]  Manage locally cached models\n"
+		"  info    <MODEL> [options]     Inspect checkpoint memory footprint & auto-fit placement\n"
 		"  (serve/chat/infer auto-pull uncached owner/repo[@rev][:quant]; opt out with --no-pull or CINDER_NO_AUTO_PULL=1)\n"
 		"\n"
 		"Services & Diagnostics:\n"
@@ -310,6 +311,8 @@ int main(int argc, char **argv)
 		return cmd_pull(paths, sub_args);
 	if (cmd == "models")
 		return cmd_models(paths, sub_args);
+	if (cmd == "info")
+		return cmd_info(paths, sub_args);
 	if (cmd == "doctor")
 		return cmd_doctor(paths, sub_args);
 	if (cmd == "service") {

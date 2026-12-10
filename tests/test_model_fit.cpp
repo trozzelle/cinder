@@ -9,6 +9,8 @@
  *  - JSON/text formatting
  */
 #include "json.h"
+#include "cli/cinder_daemon_check.h"
+#include "cli_options.h"
 #include "model_fit.h"
 
 #include <cassert>
@@ -212,6 +214,32 @@ void test_json_and_text_formatting()
 	assert(ttxt.find("FITS") != std::string::npos);
 }
 
+void test_cli_auto_mode_and_daemon_check()
+{
+	EngineOptions opts;
+	cli::EngineCliState st;
+	char a0[] = "cinder-serve";
+	char a1[] = "--mode";
+	char a2[] = "auto";
+	char a3[] = "--auto-policy";
+	char a4[] = "metal-first";
+	char a5[] = "--context-len";
+	char a6[] = "auto";
+	char *argv[] = {a0, a1, a2, a3, a4, a5, a6};
+	for (int i = 1; i < 7; ++i) {
+		int r = cli::try_parse_engine_flag(7, argv, i, opts, st);
+		assert(r == 1);
+	}
+	assert(opts.auto_mode);
+	assert(opts.auto_policy == AutoPolicy::MetalFirst);
+	assert(opts.context_len == 0u);
+
+	/* --mode auto must not require macrdnad to be online */
+	assert(!cli::engine_args_require_hip({"--model", "x.gguf", "--mode", "auto"}));
+	assert(cli::engine_args_require_hip({"--model", "x.gguf", "--mode", "single-hip"}));
+	assert(!cli::engine_args_require_hip({"--model", "x.gguf", "--mode", "single-metal"}));
+}
+
 } /* namespace */
 
 int main()
@@ -221,6 +249,7 @@ int main()
 	test_metal_first_and_unified_first_and_metal_only();
 	test_pinned_spillover_and_explicit_shortfall();
 	test_json_and_text_formatting();
+	test_cli_auto_mode_and_daemon_check();
 	std::printf("[PASS] test_model_fit: all auto-fit and placement policy checks passed\n");
 	return 0;
 }

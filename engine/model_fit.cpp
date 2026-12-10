@@ -437,10 +437,16 @@ float fit_resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram
 
 uint64_t fit_resolve_metal_budget_bytes(float requested_gb, uint64_t recommended_ws_bytes)
 {
-	if (std::isfinite(requested_gb) && requested_gb > 0.0f)
-		return static_cast<uint64_t>(static_cast<double>(requested_gb) * 1e9);
-	if (recommended_ws_bytes > 0u)
-		return static_cast<uint64_t>(static_cast<double>(recommended_ws_bytes) * 0.90);
+	if (std::isfinite(requested_gb) && requested_gb > 0.0f) {
+		const double raw = static_cast<double>(requested_gb) * 1e9;
+		if (raw >= 0x1p64)
+			return UINT64_MAX;
+		return std::max<uint64_t>(1u, static_cast<uint64_t>(raw));
+	}
+	if (recommended_ws_bytes > 0u) {
+		const double raw = static_cast<double>(recommended_ws_bytes) * 0.90;
+		return std::max<uint64_t>(1u, static_cast<uint64_t>(raw));
+	}
 	return 0u;
 }
 

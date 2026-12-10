@@ -15,6 +15,7 @@
 #include "model_config.h"
 #include "inkling2_model.h"
 #include "model_store.h"
+#include "model_fit.h"
 #include "token_constraint.h"
 #include "tokenizer.h"
 #include "scope_types.h"
@@ -84,6 +85,8 @@ enum class EmbedPoolMode : uint32_t {
 
 struct EngineOptions {
 	ExecMode    mode          = ExecMode::SingleMetal;
+	bool        auto_mode     = false;
+	AutoPolicy  auto_policy   = AutoPolicy::HipFirst;
 	std::string model_path;
 	std::string draft_model_path;
 	std::string mtp_model_path; /* Optional separate MTP GGUF (e.g. Flash-Next MTP) */
@@ -456,6 +459,7 @@ public:
 	/* Stage 2b.3b continuous batching API */
 	int                submit_batch_request(BatchSubmitItem item);
 	bool               step_batch(std::string *err = nullptr, bool has_external_waiters = false);
+	const std::string &fit_reason() const { return fit_reason_; }
 	void               cancel_all_batch_requests();
 	BatchRuntimeStatus batch_status() const;
 	KvPoolRuntimeStats kv_pool_stats() const;
@@ -490,6 +494,7 @@ private:
 	void                            refresh_kv_pool_stats();
 
 	uint32_t resolved_split_layer_        = 0;
+	std::string fit_reason_;
 	std::vector<Inkling2VisitSegment> inkling2_segments_;
 	uint32_t resolved_hip_experts_        = 0;
 	size_t   expert_in_offset_            = 0;

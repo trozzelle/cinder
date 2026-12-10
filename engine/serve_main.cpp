@@ -6,6 +6,7 @@
  */
 #include "cli_options.h"
 #include "server.h"
+#include "model_fit.h"
 
 #include <cerrno>
 #include <csignal>
@@ -64,8 +65,12 @@ void print_usage(const char *prog)
 		"  --model <path>              GGUF file or safetensors directory (MLX/FP8/NVFP4/compressed-tensors/EXL3) (required)\n"
 		"  --draft-model <path>        External draft model path (speculative mode)\n"
 		"  --mtp-model <path>          Separate MTP model path (--draft-mode mtp)\n"
-		"  --mode <mode>               single-cpu | single-metal | single-hip |\n"
+		"  --mode <mode>               auto | single-cpu | single-metal | single-hip |\n"
 		"                              layer-split | expert-split | speculative | prefill-decode\n"
+		"  --auto-policy <policy>      hip-first | metal-first | unified-first | metal-only\n"
+		"                              (default: $CINDER_AUTO_POLICY or hip-first)\n"
+		"  --estimate-only             Print preflight memory/placement plan and exit (0 fits, 3 no fit)\n"
+		"  --json                      Format --estimate-only output as JSON\n"
 		"  --split-layer <N>           Layer split index (0 = auto VRAM aware)\n"
 		"  --hip-vram-budget-gb <GB>   HIP GPU VRAM budget for auto split (0 = auto from GPU VRAM, fallback 28.0)\n"
 		"  --metal-vram-budget-gb <GB> Metal working-set preflight budget in GB (0 = auto, 90%% of recommended working set)\n"
@@ -108,6 +113,8 @@ int main(int argc, char **argv)
 	if (const char *env_key = std::getenv("CINDER_API_KEY"); env_key && env_key[0] != '\0')
 		sopts.api_key = env_key;
 	cli::EngineCliState cli_state;
+	bool estimate_only = false;
+	bool json_output   = false;
 
 	auto req_arg = [&](int &i, const char *flag) -> const char * {
 		if (i + 1 >= argc) {
@@ -193,6 +200,10 @@ int main(int argc, char **argv)
 				std::fprintf(stderr, "Error: invalid --default-enable-thinking\n");
 				return 2;
 			}
+		} else if (a == "--estimate-only") {
+			estimate_only = true;
+		} else if (a == "--json") {
+			json_output = true;
 		} else {
 			std::fprintf(stderr, "Error: unknown argument '%s'\n", a.c_str());
 			return 2;
@@ -215,6 +226,42 @@ int main(int argc, char **argv)
 		sopts.engine.max_batch_size = 1u;
 	} else if (sopts.engine.max_batch_size == 0u) {
 		sopts.engine.max_batch_size = 4u;
+	}
+	if (estimate_only) {
+		ModelFootprint fp;
+		std::string ferr;
+		if (inspect_model_footprint(sopts.engine.model_path,
+					    sopts.engine.kv_type_k,
+					    sopts.engine.kv_type_v,
+					    fp, &ferr) != 0) {
+			std::fprintf(stderr, "Error: %s\n", ferr.c_str());
+			return 1;
+		}
+		const char *sock = std::getenv("MACRDNA_SOCKET");
+		if (!sock || sock[0] == '\0')
+			sock = std::getenv("CINDER_SOCKET");
+		if (!sock || sock[0] == '\0')
+			sock = "/tmp/macrdnad.sock";
+		const bool hip_online = (sopts.engine.auto_policy != AutoPolicy::MetalOnly) &&
+					(::access(sock, F_OK) == 0);
+		const uint64_t hip_total = hip_online ? (32ull * 1024ull * 1024ull * 1024ull) : 0u;
+		const HardwareProfile hw = detect_host_hardware_profile(hip_online, hip_total, hip_total, 0u);
+		FitRequest freq;
+		freq.policy                = sopts.engine.auto_policy;
+		freq.mode_explicit         = !sopts.engine.auto_mode;
+		freq.explicit_mode         = static_cast<FitExecMode>(sopts.engine.mode);
+		freq.requested_context_len = sopts.engine.context_len;
+		freq.max_batch_size        = sopts.engine.max_batch_size;
+		freq.kv_type_k             = sopts.engine.kv_type_k;
+		freq.kv_type_v             = sopts.engine.kv_type_v;
+		freq.hip_vram_budget_gb    = sopts.engine.hip_vram_budget_gb;
+		freq.metal_vram_budget_gb  = sopts.engine.metal_vram_budget_gb;
+		const FitPlan plan = plan_model_fit(fp, hw, freq);
+		const std::string out = json_output
+						? (format_fit_plan_json(fp, hw, plan) + "\n")
+						: format_fit_plan_text(sopts.engine.model_path, fp, hw, plan);
+		std::fwrite(out.data(), 1u, out.size(), stdout);
+		return plan.fits ? 0 : 3;
 	}
 
 	if (::pipe(g_sig_pipe) != 0) {
