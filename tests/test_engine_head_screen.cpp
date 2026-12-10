@@ -50,6 +50,22 @@ WeightBundle make_f16_bundle(const std::vector<uint16_t> &raw, uint32_t V, uint3
 	return wb;
 }
 
+WeightBundle make_f32_bundle(const std::vector<float> &raw, uint32_t V, uint32_t K)
+{
+	WeightBundle wb{};
+	wb.format              = WeightFormat::GgmlBlock;
+	wb.ggml_type           = GgmlType::F32;
+	wb.n_planes            = 1u;
+	wb.materialized        = true;
+	wb.planes[0].data      = reinterpret_cast<const uint8_t *>(raw.data());
+	wb.planes[0].nbytes    = raw.size() * sizeof(float);
+	wb.planes[0].row_bytes = K * sizeof(float);
+	wb.planes[0].dtype     = PlaneDtype::F32;
+	wb.planes[0].layout    = PlaneLayout::RowMajor;
+	(void)V;
+	return wb;
+}
+
 WeightBundle make_q8_0_bundle(const std::vector<uint8_t> &raw, uint32_t V, uint32_t K)
 {
 	WeightBundle wb{};
@@ -288,6 +304,86 @@ void test_exact_tie_break()
 	std::printf("  [PASS] exact tie-break lowest-token-ID ordering\n");
 }
 
+void test_fp32_cancellation_not_pruned()
+{
+	/*
+	 * Catastrophic cancellation: x[0] = +2^16 and x[96] = -2^16 swamp the 64 small 2^-9 terms in
+	 * FP32 accumulation, so |yhat| is tiny while the FP32 rounding error is orders of magnitude
+	 * above any |yhat|-proportional margin. The row-norm-based slack must keep row 128 alive.
+	 */
+	constexpr uint32_t V = 256u;
+	constexpr uint32_t K = 128u;
+	std::vector<float> rows(static_cast<size_t>(V) * K, 0.0f);
+	for (uint32_t i = 0u; i < K; i++)
+		rows[static_cast<size_t>(128u) * K + i] = 7500.0f;
+	/* A modest in-hot-block competitor (exact dot ~100) sets kth_best well above 0. */
+	for (uint32_t i = 32u; i < 96u; i++)
+		rows[static_cast<size_t>(3u) * K + i] = 800.0f;
+	const size_t q8_rb = ggml_row_nbytes(GgmlType::Q8_0, K);
+	std::vector<uint8_t> q8_raw(static_cast<size_t>(V) * q8_rb);
+	for (uint32_t j = 0u; j < V; j++)
+		quantize_row_q8_0(rows.data() + static_cast<size_t>(j) * K, K, q8_raw.data() + static_cast<size_t>(j) * q8_rb);
+	WeightBundle wb = make_q8_0_bundle(q8_raw, V, K);
+
+	HeadScreenData hs;
+	CHECK(build_head_screen(wb, V, K, hs) == 0);
+	CHECK(hs.enorm4[128] > hs.enorm4[0]);
+
+	std::vector<float> x(K, 0.0f);
+	x[0] = 65536.0f;
+	for (uint32_t i = 32u; i < 96u; i++)
+		x[i] = 1.0f / 512.0f;
+	x[96] = -65536.0f;
+
+	for (uint32_t hot : {1u, 2u}) {
+		std::vector<std::pair<int32_t, float>> got;
+		CHECK(head_screen_exact_topk_cpu(hs, wb, x.data(), 1u, hot, got, nullptr) == 0);
+		const auto ref = brute_force_topk(wb, V, K, x.data(), 1u);
+		CHECK(got.size() == 1u);
+		CHECK(ref[0].first == 128);
+		CHECK(got[0].first == ref[0].first);
+		CHECK(got[0].second == ref[0].second);
+	}
+	std::printf("  [PASS] FP32 cancellation does not prune the true argmax\n");
+}
+
+void test_zero_x_with_overflowing_enorm()
+{
+	/* A row of 3e38 overflows enorm to +Inf; x == 0 must not turn 0 * Inf into NaN bounds. */
+	constexpr uint32_t V = 256u;
+	constexpr uint32_t K = 128u;
+	std::vector<float> rows(static_cast<size_t>(V) * K, 0.0f);
+	for (uint32_t i = 0u; i < K; i++)
+		rows[static_cast<size_t>(5u) * K + i] = 3.0e38f;
+	WeightBundle wb = make_f32_bundle(rows, V, K);
+
+	HeadScreenData hs;
+	CHECK(build_head_screen(wb, V, K, hs) == 0);
+	CHECK(std::isinf(hs.enorm4[5]) && hs.enorm4[5] > 0.0f);
+	CHECK(std::isinf(hs.enorm6[5]) && hs.enorm6[5] > 0.0f);
+	CHECK(std::isfinite(hs.enorm4[0]) && std::isfinite(hs.enorm6[0]));
+
+	std::vector<float> x0(K, 0.0f);
+	std::vector<std::pair<int32_t, float>> got;
+	uint32_t eval_blocks = 0u;
+	CHECK(head_screen_exact_topk_cpu(hs, wb, x0.data(), 3u, 1u, got, &eval_blocks) == 0);
+	CHECK(got.size() == 3u);
+	for (int32_t k = 0; k < 3; k++) {
+		CHECK(got[static_cast<size_t>(k)].first == k);
+		CHECK(got[static_cast<size_t>(k)].second == 0.0f);
+	}
+
+	/* Tiny nonzero x: the infinite margin keeps the overflowing row alive and it wins exactly. */
+	std::vector<float> xs(K, 1.0e-30f);
+	CHECK(head_screen_exact_topk_cpu(hs, wb, xs.data(), 1u, 1u, got, nullptr) == 0);
+	const auto ref = brute_force_topk(wb, V, K, xs.data(), 1u);
+	CHECK(got.size() == 1u);
+	CHECK(got[0].first == ref[0].first);
+	CHECK(got[0].first == 5);
+	CHECK(got[0].second == ref[0].second);
+	std::printf("  [PASS] x == 0 with overflowing enorm stays NaN-free and exact\n");
+}
+
 } /* namespace */
 
 int main()
@@ -295,6 +391,8 @@ int main()
 	test_invalid_inputs();
 	test_f16_and_q8_suites();
 	test_exact_tie_break();
+	test_fp32_cancellation_not_pruned();
+	test_zero_x_with_overflowing_enorm();
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_head_screen: %d FAILED\n", g_failures);
 		return 1;

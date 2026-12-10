@@ -419,6 +419,9 @@ inline uint32_t compact_topk_needed(const GenerateRequest &req,
 		return 1u;
 	if (eff_opts.top_k == 0u || eff_opts.top_k > kCompactLogitMaxK)
 		return 0u;
+	/* Nucleus top_p needs the full-vocabulary normalizer: use dense logits. */
+	if (std::isfinite(eff_opts.top_p) && eff_opts.top_p > 0.0f && eff_opts.top_p < 1.0f)
+		return 0u;
 	return eff_opts.top_k;
 }
 

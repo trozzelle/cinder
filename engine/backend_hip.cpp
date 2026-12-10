@@ -802,9 +802,9 @@ public:
 			invalidate_graphs();
 	}
 
-	void set_head_screen_enabled(bool enabled) override
+	void set_head_screen_mode(HeadScreenMode mode) override
 	{
-		head_screen_requested_ = enabled;
+		head_screen_mode_ = mode;
 	}
 
 	const struct macrdna_metal_hip_fns *hip_alloc_fns() const override
@@ -1630,7 +1630,7 @@ public:
 		static_assert(offsetof(CompactLogitRow, logits) ==
 			      sizeof(uint32_t) + 256u * sizeof(int32_t));
 
-		if (!head_screen_requested_ || !head_screen_ready_ ||
+		if (head_screen_mode_ == HeadScreenMode::Off || !head_screen_ready_ ||
 		    !quant_registry_.supports_matmul_blocks(lm_head_.format) ||
 		    top_k == 0u || top_k > kCompactLogitMaxK)
 			return -ENOTSUP;
@@ -8180,7 +8180,7 @@ private:
 	bool                graph_ready_       = false;   /* runtime API, indirect kernels and step buffer present, no env veto */
 	bool                qsa_graph_ready_   = false;   /* indirect QSA decode kernels present in HSACO */
 	bool                graph_requested_   = true;    /* set_hip_graph_enabled (EngineOptions::enable_hip_graph) */
-	bool                head_screen_requested_ = true;
+	HeadScreenMode      head_screen_mode_      = HeadScreenMode::Auto;
 	bool                head_screen_ready_     = false;
 	uint32_t            graph_gen_         = 0u;      /* bumped whenever a recorded graph's frozen pointers may change */
 	void               *d_step_args_       = nullptr; /* kDecodeStepArgsBufferBytes of device memory for DecodeStepArgs */
@@ -8492,10 +8492,14 @@ private:
 	void setup_head_screen(const ModelWeightManifest &manifest)
 	{
 		clear_head_screen_weights();
-		if (!head_screen_requested_ || experts_only_ || !has_head_ || !lm_head_.valid())
+		if (head_screen_mode_ == HeadScreenMode::Off || experts_only_ || !has_head_ || !lm_head_.valid())
 			return;
-		if (cfg_.vocab_size < kHeadScreenMinVocab ||
-		    (cfg_.d_model % kHeadScreenGroupSize) != 0u)
+		/* MTP-only drafter backend: it never runs the full-vocab final_norm_and_lm_head_topk. */
+		if (layers_.empty() && mtp_.loaded)
+			return;
+		if (cfg_.vocab_size == 0u || (cfg_.d_model % kHeadScreenGroupSize) != 0u)
+			return;
+		if (head_screen_mode_ == HeadScreenMode::Auto && cfg_.vocab_size < kHeadScreenMinVocab)
 			return;
 		if (!quant_registry_.supports_matmul_blocks(lm_head_.format))
 			return;

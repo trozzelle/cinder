@@ -227,6 +227,18 @@ enum class MatmulPath : uint32_t {
 	Mpp    = 3,
 };
 
+/*
+ * HeadScreen (exact 2-stage LM-head pruning) policy:
+ *   Auto - build the index only for large vocabularies (>= 64k rows).
+ *   On   - build it for any vocabulary the structural checks admit.
+ *   Off  - never build it.
+ */
+enum class HeadScreenMode : uint32_t {
+	Auto = 0,
+	On   = 1,
+	Off  = 2,
+};
+
 inline const char *matmul_path_name(MatmulPath p)
 {
 	switch (p) {
@@ -725,7 +737,7 @@ public:
 	 * switching a HIP backend off destroys every graph it recorded and keeps its decode on the eager launches.
 	 */
 	virtual void set_hip_graph_enabled(bool /*enabled*/) {}
-	virtual void set_head_screen_enabled(bool /*enabled*/) {}
+	virtual void set_head_screen_mode(HeadScreenMode /*mode*/) {}
 
 	/*
 	 * Optional mechanistic interpretability capture & intervention seams (cinder::scope).

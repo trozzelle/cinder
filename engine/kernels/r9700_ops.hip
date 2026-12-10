@@ -3283,7 +3283,7 @@ extern "C" __global__ __launch_bounds__(128) void head_screen_4b(
 	float my_ub  = -INFINITY;
 	if (active) {
 		my_hat = yhat4;
-		my_ub  = yhat4 + xnorm * enorm4[j] + fabsf(yhat4) * (1.0f / 254.0f) + 1e-5f;
+		my_ub  = yhat4 + ((xnorm > 0.0f) ? xnorm * enorm4[j] : 0.0f) + 1e-5f;
 	}
 
 	const float wm = wave32_max(my_hat);
@@ -3328,8 +3328,10 @@ extern "C" __global__ __launch_bounds__(256) void head_screen_mark_topk(
 
 	__shared__ float    sh_v[8];
 	__shared__ uint32_t sh_i[8];
+	__shared__ uint32_t sh_sel;
 
-	const uint32_t keep = (H < B) ? H : B;
+	const uint32_t keep        = (H < B) ? H : B;
+	uint32_t       valid_count = 0u;
 	for (uint32_t iter = 0u; iter < keep; iter++) {
 		float    best_v = -INFINITY;
 		uint32_t best_b = 0xFFFFFFFFu;
@@ -3353,16 +3355,23 @@ extern "C" __global__ __launch_bounds__(256) void head_screen_mark_topk(
 			float    gv = (lane < n_warps) ? sh_v[lane] : -INFINITY;
 			uint32_t gi = (lane < n_warps) ? sh_i[lane] : 0xFFFFFFFFu;
 			wave32_argmax_lowidx(gv, gi);
-			if (lane == 0u && gi < B) {
-				m_flags[gi] = 1u;
-				m_ids[iter] = gi;
+			if (lane == 0u) {
+				sh_sel = gi;
+				if (gi < B) {
+					m_flags[gi] = 1u;
+					m_ids[iter] = gi;
+				}
 			}
 		}
 		__syncthreads();
+		/* Every remaining block score is NaN: nothing further is selectable. */
+		if (sh_sel >= B)
+			break;
+		valid_count++;
 	}
 
 	if (tid == 0u)
-		hot_counts[m] = keep;
+		hot_counts[m] = valid_count;
 }
 
 extern "C" __global__ __launch_bounds__(128) void head_screen_refine_2b(
@@ -3542,7 +3551,7 @@ extern "C" __global__ __launch_bounds__(128) void head_screen_refine_2b(
 
 	float my_ub = -INFINITY;
 	if (active)
-		my_ub = acc6 + xnorm * enorm6[j] + fabsf(acc6) * (1.0f / 254.0f) + 1e-5f;
+		my_ub = acc6 + ((xnorm > 0.0f) ? xnorm * enorm6[j] : 0.0f) + 1e-5f;
 
 	const float wu = wave32_max(my_ub);
 	if (lane == 0u)

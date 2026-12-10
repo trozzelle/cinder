@@ -27,8 +27,30 @@ namespace {
 constexpr float kInitScale4 = 0.3352f;
 constexpr float kInitScale2 = 0.9957f;
 constexpr float kMaxF16Finite = 65504.0f;
-constexpr float kUpperBoundRelMargin = 1.0f / 254.0f;
 constexpr float kUpperBoundAbsMargin = 1e-5f;
+
+/* Round a non-negative double up to float; values beyond FLT_MAX become +Inf. */
+inline float round_up_to_float(double d)
+{
+	if (!(d >= 0.0))
+		return 0.0f;
+	if (d >= static_cast<double>(std::numeric_limits<float>::max()))
+		return std::numeric_limits<float>::infinity();
+	float f = static_cast<float>(d);
+	if (static_cast<double>(f) < d)
+		f = std::nextafterf(f, std::numeric_limits<float>::infinity());
+	return f;
+}
+
+/*
+ * Upper bound on |dot(x, w) - yhat| contributed by one row's screening error:
+ * margin = ||x|| * enorm. ||x|| == 0 forces both dot products to exactly 0, so
+ * the margin is 0 even when enorm is +Inf (avoids 0 * Inf = NaN).
+ */
+inline float screen_margin(float xnorm, float enorm)
+{
+	return (xnorm > 0.0f) ? xnorm * enorm : 0.0f;
+}
 
 inline uint32_t pick_build_threads(uint32_t V)
 {
@@ -261,8 +283,13 @@ int build_head_screen(const WeightBundle &lm_head, uint32_t V, uint32_t K, HeadS
 			dequant_weight_row(lm_head, j, K, row.data());
 			double err4_ss = 0.0;
 			double err6_ss = 0.0;
+			double row_ss  = 0.0;
 			for (uint32_t g = 0u; g < n_groups; g++) {
 				const float *vg = row.data() + static_cast<size_t>(g) * kHeadScreenGroupSize;
+				for (uint32_t i = 0u; i < kHeadScreenGroupSize; i++) {
+					const double dv = static_cast<double>(vg[i]);
+					row_ss += dv * dv;
+				}
 				const double err4_g = quantize_group_4b(
 					vg, g, j, V, tmp.codes4, tmp.scales4, res);
 				err4_ss += err4_g;
@@ -270,8 +297,14 @@ int build_head_screen(const WeightBundle &lm_head, uint32_t V, uint32_t K, HeadS
 					res, err4_g, g, j, V, tmp.codes2, tmp.scales2);
 				err6_ss += err6_g;
 			}
-			tmp.enorm4[j] = static_cast<float>(std::sqrt(err4_ss)) * (1.0f + 1e-4f) + 1e-6f;
-			tmp.enorm6[j] = static_cast<float>(std::sqrt(err6_ss)) * (1.0f + 1e-4f) + 1e-6f;
+			/*
+			 * FP32 accumulation slack: the screening yhat and the exact dot each carry at
+			 * most gamma_n * ||x|| * ||w|| rounding error (n = 128 in-group terms plus one
+			 * add per group), so the row L2 norm bounds both independent of |yhat|.
+			 */
+			const double fp_slack = (128.0 + static_cast<double>(n_groups)) * 2.5e-7 * std::sqrt(row_ss);
+			tmp.enorm4[j] = round_up_to_float(std::sqrt(err4_ss) * (1.0 + 1e-4) + fp_slack + 1e-6);
+			tmp.enorm6[j] = round_up_to_float(std::sqrt(err6_ss) * (1.0 + 1e-4) + fp_slack + 1e-6);
 		}
 	});
 
@@ -360,9 +393,7 @@ int head_screen_exact_topk_cpu(const HeadScreenData &hs,
 		float bub4 = -std::numeric_limits<float>::infinity();
 		for (uint32_t j = j0; j < j1; j++) {
 			const float yhat4 = eval_row_4b(hs, j, x);
-			const float ub4   = yhat4 + xnorm * hs.enorm4[j] +
-					    std::fabs(yhat4) * kUpperBoundRelMargin +
-					    kUpperBoundAbsMargin;
+			const float ub4   = yhat4 + screen_margin(xnorm, hs.enorm4[j]) + kUpperBoundAbsMargin;
 			if (yhat4 > bmax)
 				bmax = yhat4;
 			if (ub4 > bub4)
@@ -425,9 +456,7 @@ int head_screen_exact_topk_cpu(const HeadScreenData &hs,
 		float bub6 = -std::numeric_limits<float>::infinity();
 		for (uint32_t j = j0; j < j1; j++) {
 			const float yhat6 = eval_row_6b(hs, j, x);
-			const float ub6   = yhat6 + xnorm * hs.enorm6[j] +
-					    std::fabs(yhat6) * kUpperBoundRelMargin +
-					    kUpperBoundAbsMargin;
+			const float ub6   = yhat6 + screen_margin(xnorm, hs.enorm6[j]) + kUpperBoundAbsMargin;
 			if (ub6 > bub6)
 				bub6 = ub6;
 		}

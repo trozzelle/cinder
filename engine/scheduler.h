@@ -81,11 +81,6 @@ enum class EmbedPoolMode : uint32_t {
 	Mean      = 0u, /* average over every input token */
 	LastToken = 1u, /* the final token's hidden state */
 };
-enum class HeadScreenMode : uint32_t {
-	Auto = 0,
-	On   = 1,
-	Off  = 2,
-};
 
 
 struct EngineOptions {

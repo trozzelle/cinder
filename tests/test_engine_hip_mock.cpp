@@ -11822,7 +11822,7 @@ void test_hip_head_screen(const std::string &mock_lib_path,
 
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
 		CHECK(hip != nullptr);
-		hip->set_head_screen_enabled(true);
+		hip->set_head_screen_mode(HeadScreenMode::Auto);
 		CHECK(hip->load_model(small_gguf, small_cfg, 0u, small_cfg.n_layers, true, true) == 0);
 		CHECK(hip->alloc_state(8u) == 0);
 		int32_t tok = 1;
@@ -11849,7 +11849,7 @@ void test_hip_head_screen(const std::string &mock_lib_path,
 		st->copy_skip_h2d_data = 1;
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
 		CHECK(hip != nullptr);
-		hip->set_head_screen_enabled(true);
+		hip->set_head_screen_mode(HeadScreenMode::Auto);
 		CHECK(hip->load_model(big_gguf, big_cfg, 0u, big_cfg.n_layers, true, true) == 0);
 		/* 6 uploaded HeadScreen device buffers (codes4, scales4, enorm4, codes2, scales2, enorm6). */
 		CHECK(st->h2d_memcpy_count >= 6);
@@ -11926,7 +11926,7 @@ void test_hip_head_screen(const std::string &mock_lib_path,
 		/* Invalid top_k & runtime disable fallbacks. */
 		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 0u, &row) == -ENOTSUP);
 		CHECK(hip->final_norm_and_lm_head_topk(1u, true, kCompactLogitMaxK + 1u, &row) == -ENOTSUP);
-		hip->set_head_screen_enabled(false);
+		hip->set_head_screen_mode(HeadScreenMode::Off);
 		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 1u, &row) == -ENOTSUP);
 	}
 	CHECK(get_state()->active_allocs == 0);
@@ -11939,7 +11939,7 @@ void test_hip_head_screen(const std::string &mock_lib_path,
 		st->copy_skip_h2d_data = 1;
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
 		CHECK(hip != nullptr);
-		hip->set_head_screen_enabled(false);
+		hip->set_head_screen_mode(HeadScreenMode::Off);
 		CHECK(hip->load_model(big_gguf, big_cfg, 0u, big_cfg.n_layers, true, true) == 0);
 		CHECK(hip->alloc_state(8u) == 0);
 		int32_t tok = 1;
@@ -11960,7 +11960,7 @@ void test_hip_head_screen(const std::string &mock_lib_path,
 		st->copy_skip_h2d_data = 1;
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
 		CHECK(hip != nullptr);
-		hip->set_head_screen_enabled(true);
+		hip->set_head_screen_mode(HeadScreenMode::On);
 		CHECK(hip->load_model(big_gguf, big_cfg, 0u, big_cfg.n_layers, true, true) == 0);
 		CHECK(hip->alloc_state(8u) == 0);
 		int32_t tok = 1;
@@ -11968,6 +11968,82 @@ void test_hip_head_screen(const std::string &mock_lib_path,
 		CHECK(hip->run_layer_range(0u, big_cfg.n_layers, 0u, 1u) == 0);
 		CompactLogitRow row{};
 		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 1u, &row) == -ENOTSUP);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 5b. HeadScreenMode::On builds and uses the index below the 64k auto threshold; Auto skips it */
+	{
+		TempFile small_tf;
+		write_minimal_qwen3_gguf(small_tf, 16u, GgmlType::F16, 128u, 256u, GgmlType::F16, 16u);
+		GgufFile small_gguf;
+		ModelConfig small_cfg;
+		CHECK(small_gguf.open(small_tf.path) == 0);
+		CHECK(small_gguf.parse_model_config(small_cfg) == 0);
+
+		int h2d_by_mode[3] = {0, 0, 0};
+		const HeadScreenMode modes[3] = {HeadScreenMode::Auto, HeadScreenMode::Off, HeadScreenMode::On};
+		for (int mi = 0; mi < 3; mi++) {
+			reset_state();
+			mock_hip_state *st = get_state();
+			st->total_vram_bytes   = 512ULL << 20;
+			st->copy_skip_h2d_data = 1;
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			hip->set_head_screen_mode(modes[mi]);
+			CHECK(hip->load_model(small_gguf, small_cfg, 0u, small_cfg.n_layers, true, true) == 0);
+			h2d_by_mode[mi] = st->h2d_memcpy_count;
+			CHECK(hip->alloc_state(8u) == 0);
+			int32_t tok = 1;
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			CHECK(hip->run_layer_range(0u, small_cfg.n_layers, 0u, 1u) == 0);
+			CompactLogitRow row{};
+			const int       rc = hip->final_norm_and_lm_head_topk(1u, true, 1u, &row);
+			if (modes[mi] == HeadScreenMode::On)
+				CHECK(rc == 0);
+			else
+				CHECK(rc == -ENOTSUP);
+		}
+		CHECK(h2d_by_mode[0] == h2d_by_mode[1]);        /* Auto == Off below 64k: no HeadScreen upload */
+		CHECK(h2d_by_mode[2] >= h2d_by_mode[1] + 6);    /* On uploads the six HeadScreen buffers */
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 5c. An MTP-only drafter backend (no trunk layers) never uploads a HeadScreen index, even with mode On */
+	{
+		MlaGgufSpec mtp_spec;
+		mtp_spec.mtp = true;
+		mtp_spec.D   = 128u; /* HeadScreen needs d_model % 128 == 0 */
+		TempFile mtp_tf;
+		write_minimal_deepseek2_gguf(mtp_tf, mtp_spec);
+		GgufFile    mtp_gguf;
+		ModelConfig mtp_cfg;
+		CHECK(mtp_gguf.open(mtp_tf.path) == 0);
+		CHECK(mtp_gguf.parse_model_config(mtp_cfg) == 0);
+		CHECK(mtp_cfg.d_model == 128u);
+
+		auto h2d_count = [&](HeadScreenMode mode, uint32_t layer_end, int &out) -> bool {
+			reset_state();
+			mock_hip_state *st = get_state();
+			st->total_vram_bytes   = 512ULL << 20;
+			st->copy_skip_h2d_data = 1;
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			if (!hip)
+				return false;
+			hip->set_head_screen_mode(mode);
+			ExpertSlice sl{};
+			sl.load_mtp = true;
+			if (hip->load_model(mtp_gguf, mtp_cfg, 0u, layer_end, true, true, sl) != 0)
+				return false;
+			out = st->h2d_memcpy_count;
+			return true;
+		};
+		int trunk_on = 0, trunk_off = 0, mtp_on = 0, mtp_off = 0;
+		CHECK(h2d_count(HeadScreenMode::On, mtp_cfg.n_layers, trunk_on));
+		CHECK(h2d_count(HeadScreenMode::Off, mtp_cfg.n_layers, trunk_off));
+		CHECK(h2d_count(HeadScreenMode::On, 0u, mtp_on));
+		CHECK(h2d_count(HeadScreenMode::Off, 0u, mtp_off));
+		CHECK(trunk_on >= trunk_off + 6); /* control: the trunk backend does upload the index */
+		CHECK(mtp_on == mtp_off);
 	}
 	CHECK(get_state()->active_allocs == 0);
 

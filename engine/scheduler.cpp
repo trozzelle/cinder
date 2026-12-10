@@ -1274,7 +1274,7 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 		return nullptr;
 	}
 	b->set_hip_graph_enabled(opts_.enable_hip_graph);
-	b->set_head_screen_enabled(opts_.head_screen != HeadScreenMode::Off);
+	b->set_head_screen_mode(opts_.head_screen);
 	return b;
 }
 
@@ -1983,6 +1983,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return -EIO;
 		}
+		/* The prefill-only producer never runs final_norm_and_lm_head_topk: skip its HeadScreen upload. */
+		primary_->set_head_screen_mode(HeadScreenMode::Off);
 
 		const uint32_t pd_pool_tokens = clamp_kv_pool_to_buffer_limit(
 			cfg_, opts_, (opts_.kv_pool_tokens > 0u) ? opts_.kv_pool_tokens : opts_.context_len,
