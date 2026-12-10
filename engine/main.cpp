@@ -33,10 +33,10 @@ void print_usage(const char *prog)
 		"  --model <path>              GGUF file or safetensors directory (MLX/FP8/NVFP4/compressed-tensors/EXL3) (required)\n"
 		"  --draft-model <path>        Draft model path (speculative external mode)\n"
 		"  --mtp-model <path>          Optional separate MTP model path (--draft-mode mtp)\n"
-		"  --mode <mode>               single-cpu | single-metal | single-hip |\n"
+		"  --mode <mode>               auto | single-cpu | single-metal | single-hip |\n"
 		"                              layer-split | expert-split | speculative | prefill-decode\n"
-		"                              (default: single-metal)\n\n"
-		"Multi-GPU Placement:\n"
+		"                              (default: single-metal)\n"
+		"  --auto-policy <policy>      hip-first | metal-first | unified-first | metal-only\n\n"
 		"  --split-layer <N>           Layer split index (0 = auto VRAM/bandwidth aware)\n"
 		"  --hip-vram-budget-gb <GB>   HIP GPU VRAM budget for auto layer/expert split (0 = auto from GPU VRAM, fallback 28.0)\n"
 		"  --metal-vram-budget-gb <GB> Metal working-set preflight budget in GB (0 = auto, 90%% of recommended working set)\n"
@@ -304,7 +304,7 @@ int main(int argc, char **argv)
 		"prefill_tok_s=%.2f decode_tok_s=%.2f handoff_us=%.1f "
 		"state_transfer_ms=%.2f spec_accept_rate=%.3f spec_zero_replay=%s "
 		"expert_split_active=%llu expert_split_skip=%llu zero_copy=%s\n",
-		cli::mode_name(opts.mode),
+		cli::mode_name(engine.options().mode),
 		arch_fallback_name(cfg),
 		stats.prompt_tokens,
 		stats.generated_tokens,

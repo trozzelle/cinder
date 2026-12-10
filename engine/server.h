@@ -159,9 +159,11 @@ private:
 	uint16_t                 bound_port_  = 0u;
 
 	std::atomic<Phase>       phase_{Phase::Loading};
+	std::atomic<ExecMode>    resolved_mode_{ExecMode::SingleMetal};
 	mutable std::mutex       phase_mu_;
 	std::condition_variable  phase_cv_;
 	std::string              init_error_;
+	std::string              resolved_fit_reason_;
 
 	DualGpuEngine            engine_;
 	std::thread              worker_thread_;

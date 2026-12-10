@@ -1,0 +1,156 @@
+/*
+ * Cinder: engine/model_fit.h
+ *
+ * Zero-GPU model footprint inspection and hardware-aware placement planner
+ * shared by `cinder` CLI (`cinder info`, `cinder models --fit`) and
+ * `cinder-serve` / `cinder-infer` (`--mode auto`, `--auto-policy`, `--estimate-only`).
+ */
+#ifndef CINDER_ENGINE_MODEL_FIT_H
+#define CINDER_ENGINE_MODEL_FIT_H
+
+#include "kv_block_pool.h"
+#include "model_config.h"
+#include "model_store.h"
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace cinder {
+
+/* Mirror of ExecMode / GpuChoice without pulling GPU runtime headers into zero-GPU CLI binaries. */
+enum class FitExecMode : uint32_t {
+	SingleCpu     = 0,
+	SingleMetal   = 1,
+	SingleHip     = 2,
+	LayerSplit    = 3,
+	Speculative   = 4,
+	PrefillDecode = 5,
+	ExpertSplit   = 6,
+};
+
+enum class FitGpuChoice : uint32_t {
+	Cpu   = 0,
+	Metal = 1,
+	Hip   = 2,
+};
+
+enum class AutoPolicy : uint8_t {
+	HipFirst     = 0, /* single-hip -> expert/layer-split -> single-metal */
+	MetalFirst   = 1, /* single-metal -> single-hip -> expert/layer-split */
+	UnifiedFirst = 2, /* expert/layer-split (>= 8 GiB weights) -> hip-first */
+	MetalOnly    = 3, /* single-metal only; never probes or uses HIP */
+};
+
+bool        parse_auto_policy(std::string_view s, AutoPolicy &out);
+const char *auto_policy_name(AutoPolicy p);
+const char *fit_exec_mode_name(FitExecMode m);
+const char *fit_gpu_choice_name(FitGpuChoice g);
+const char *fit_arch_name(ArchKind a);
+
+/*
+ * Shared VRAM budget helpers (used by both DualGpuEngine and the zero-GPU fit planner):
+ *  - HIP: requested_gb when finite & > 0, else 87.5% of hip_total_vram_bytes (GiB), fallback 28.0.
+ *  - Metal: requested_gb * 1e9 when finite & > 0, else 90% of recommended_ws_bytes (0 when unknown).
+ */
+float    fit_resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram_bytes);
+uint64_t fit_resolve_metal_budget_bytes(float requested_gb, uint64_t recommended_ws_bytes);
+
+/* Usable HIP bytes corresponding to DualGpuEngine's 0.90 safety factor on top of budget_gb * 1e9. */
+uint64_t fit_resolve_hip_usable_bytes(float requested_gb, uint64_t hip_total_vram_bytes);
+
+struct HardwareProfile {
+	uint64_t host_ram_bytes          = 0u;
+	uint64_t metal_working_set_bytes = 0u;
+	bool     hip_available           = false;
+	uint64_t hip_vram_total_bytes    = 0u;
+	uint64_t hip_vram_free_bytes     = 0u;
+	uint64_t hip_dart_pool_bytes     = 0u;
+};
+
+struct FitRequest {
+	AutoPolicy  policy                = AutoPolicy::HipFirst;
+	bool        mode_explicit         = false;
+	FitExecMode explicit_mode         = FitExecMode::SingleMetal;
+	uint32_t    requested_context_len = 0u;    /* 0 = auto (clamped to [2048, min(native, 32768)]) */
+	uint32_t    max_batch_size        = 4u;
+	KvCacheType kv_type_k             = KvCacheType::F16;
+	KvCacheType kv_type_v             = KvCacheType::F16;
+	float       hip_vram_budget_gb    = 0.0f;  /* 0 = auto */
+	float       metal_vram_budget_gb  = 0.0f;  /* 0 = auto */
+	uint64_t    metal_locked_bytes    = 0u;    /* bytes already locked by pinned models on Metal */
+	uint64_t    hip_locked_bytes      = 0u;    /* bytes already locked by pinned models on HIP */
+	bool         has_first_gpu         = false;
+	FitGpuChoice first_gpu             = FitGpuChoice::Metal;
+	bool         has_second_gpu        = false;
+	FitGpuChoice second_gpu            = FitGpuChoice::Hip;
+	uint32_t     split_layer           = 0u;    /* 0 = auto */
+	float        expert_ratio          = 0.0f;  /* 0 = auto */
+};
+
+struct ModelFootprint {
+	ArchKind              arch                     = ArchKind::Llama;
+	std::string           weight_format_label;
+	bool                  is_moe                   = false;
+	uint32_t              n_layers                 = 0u;
+	uint32_t              n_experts                = 0u;
+	uint32_t              max_model_context        = 4096u;
+	uint64_t              total_weight_bytes       = 0u;
+	uint64_t              shared_trunk_bytes       = 0u;
+	uint64_t              routed_expert_bytes      = 0u;
+	std::vector<uint64_t> per_layer_bytes;
+	uint64_t              kv_bytes_per_token       = 0u;
+	uint64_t              recurrent_state_per_slot = 0u;
+	uint64_t              runtime_overhead_bytes   = 0u;
+};
+
+struct FitPlan {
+	bool         fits                 = false;
+	FitExecMode  chosen_mode          = FitExecMode::SingleMetal;
+	FitGpuChoice first_gpu            = FitGpuChoice::Metal;
+	FitGpuChoice second_gpu           = FitGpuChoice::Hip;
+	uint32_t     split_layer          = 0u;
+	float        expert_ratio         = 0.0f;
+	uint32_t     resolved_context_len = 4096u;
+	uint64_t     metal_bytes          = 0u;
+	uint64_t     hip_bytes            = 0u;
+	uint64_t     metal_budget_bytes   = 0u;
+	uint64_t     hip_budget_bytes     = 0u;
+	std::string  reason;
+};
+
+HardwareProfile detect_host_hardware_profile(bool hip_available,
+					     uint64_t hip_total_bytes,
+					     uint64_t hip_free_bytes,
+					     uint64_t hip_dart_bytes,
+					     uint64_t metal_ws_override = 0u);
+
+int inspect_model_footprint_store(const ModelStore &store,
+				  const ModelConfig &cfg,
+				  KvCacheType kv_k,
+				  KvCacheType kv_v,
+				  ModelFootprint &out);
+
+int inspect_model_footprint(const std::string &model_path,
+			    KvCacheType kv_k,
+			    KvCacheType kv_v,
+			    ModelFootprint &out,
+			    std::string *err = nullptr);
+
+FitPlan plan_model_fit(const ModelFootprint &fp,
+		       const HardwareProfile &hw,
+		       const FitRequest &req);
+
+std::string format_fit_plan_json(const ModelFootprint &fp,
+				 const HardwareProfile &hw,
+				 const FitPlan &plan);
+
+std::string format_fit_plan_text(const std::string &label,
+				 const ModelFootprint &fp,
+				 const HardwareProfile &hw,
+				 const FitPlan &plan);
+
+} /* namespace cinder */
+
+#endif /* CINDER_ENGINE_MODEL_FIT_H */

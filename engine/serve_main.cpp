@@ -6,6 +6,8 @@
  */
 #include "cli_options.h"
 #include "server.h"
+#include "model_fit.h"
+#include "backend.h"
 
 #include <cerrno>
 #include <csignal>
@@ -64,8 +66,12 @@ void print_usage(const char *prog)
 		"  --model <path>              GGUF file or safetensors directory (MLX/FP8/NVFP4/compressed-tensors/EXL3) (required)\n"
 		"  --draft-model <path>        External draft model path (speculative mode)\n"
 		"  --mtp-model <path>          Separate MTP model path (--draft-mode mtp)\n"
-		"  --mode <mode>               single-cpu | single-metal | single-hip |\n"
+		"  --mode <mode>               auto | single-cpu | single-metal | single-hip |\n"
 		"                              layer-split | expert-split | speculative | prefill-decode\n"
+		"  --auto-policy <policy>      hip-first | metal-first | unified-first | metal-only\n"
+		"                              (default: $CINDER_AUTO_POLICY or hip-first)\n"
+		"  --estimate-only             Print preflight memory/placement plan and exit (0 fits, 3 no fit)\n"
+		"  --json                      Format --estimate-only output as JSON\n"
 		"  --split-layer <N>           Layer split index (0 = auto VRAM aware)\n"
 		"  --hip-vram-budget-gb <GB>   HIP GPU VRAM budget for auto split (0 = auto from GPU VRAM, fallback 28.0)\n"
 		"  --metal-vram-budget-gb <GB> Metal working-set preflight budget in GB (0 = auto, 90%% of recommended working set)\n"
@@ -108,6 +114,8 @@ int main(int argc, char **argv)
 	if (const char *env_key = std::getenv("CINDER_API_KEY"); env_key && env_key[0] != '\0')
 		sopts.api_key = env_key;
 	cli::EngineCliState cli_state;
+	bool estimate_only = false;
+	bool json_output   = false;
 
 	auto req_arg = [&](int &i, const char *flag) -> const char * {
 		if (i + 1 >= argc) {
@@ -193,6 +201,10 @@ int main(int argc, char **argv)
 				std::fprintf(stderr, "Error: invalid --default-enable-thinking\n");
 				return 2;
 			}
+		} else if (a == "--estimate-only") {
+			estimate_only = true;
+		} else if (a == "--json") {
+			json_output = true;
 		} else {
 			std::fprintf(stderr, "Error: unknown argument '%s'\n", a.c_str());
 			return 2;
@@ -201,12 +213,16 @@ int main(int argc, char **argv)
 
 	cli::finalize_engine_options(sopts.engine, cli_state);
 
+	if (json_output && !estimate_only) {
+		std::fprintf(stderr, "Error: --json is only supported with --estimate-only\n");
+		return 2;
+	}
 	if (sopts.engine.model_path.empty()) {
 		std::fprintf(stderr, "Error: --model is required\n");
 		print_usage(argv[0]);
 		return 2;
 	}
-	if (sopts.engine.mode == ExecMode::PrefillDecode) {
+	if (sopts.engine.mode == ExecMode::PrefillDecode && !sopts.engine.auto_mode) {
 		if (sopts.engine.max_batch_size > 1u) {
 			std::fprintf(stderr,
 				     "[cinder-serve] note: --mode prefill-decode forces --max-batch-size 1 (ignoring %u)\n",
@@ -215,6 +231,68 @@ int main(int argc, char **argv)
 		sopts.engine.max_batch_size = 1u;
 	} else if (sopts.engine.max_batch_size == 0u) {
 		sopts.engine.max_batch_size = 4u;
+	}
+	if (estimate_only) {
+		ModelFootprint fp;
+		std::string ferr;
+		if (inspect_model_footprint(sopts.engine.model_path,
+					    sopts.engine.kv_type_k,
+					    sopts.engine.kv_type_v,
+					    fp, &ferr) != 0) {
+			std::fprintf(stderr, "Error: %s\n", ferr.c_str());
+			return 1;
+		}
+		FitRequest freq;
+		freq.policy                = sopts.engine.auto_policy;
+		freq.mode_explicit         = !sopts.engine.auto_mode;
+		freq.explicit_mode         = static_cast<FitExecMode>(sopts.engine.mode);
+		freq.requested_context_len = sopts.engine.context_len;
+		freq.max_batch_size        = sopts.engine.max_batch_size;
+		freq.kv_type_k             = sopts.engine.kv_type_k;
+		freq.kv_type_v             = sopts.engine.kv_type_v;
+		freq.hip_vram_budget_gb    = sopts.engine.hip_vram_budget_gb;
+		freq.metal_vram_budget_gb  = sopts.engine.metal_vram_budget_gb;
+		bool need_hip_probe = sopts.engine.auto_mode
+					      ? (sopts.engine.auto_policy != AutoPolicy::MetalOnly)
+					      : false;
+		if (!sopts.engine.auto_mode) {
+			if (sopts.engine.mode == ExecMode::PrefillDecode) {
+				freq.has_first_gpu  = true;
+				freq.first_gpu      = static_cast<FitGpuChoice>(sopts.engine.prefill_gpu);
+				freq.has_second_gpu = true;
+				freq.second_gpu     = static_cast<FitGpuChoice>(sopts.engine.decode_gpu);
+			} else if (sopts.engine.mode == ExecMode::Speculative) {
+				freq.has_first_gpu  = true;
+				freq.first_gpu      = static_cast<FitGpuChoice>(sopts.engine.target_gpu);
+				freq.has_second_gpu = true;
+				freq.second_gpu     = static_cast<FitGpuChoice>(sopts.engine.draft_gpu);
+			} else {
+				freq.has_first_gpu  = true;
+				freq.first_gpu      = static_cast<FitGpuChoice>(sopts.engine.first_gpu);
+				freq.has_second_gpu = true;
+				freq.second_gpu     = static_cast<FitGpuChoice>(sopts.engine.second_gpu);
+			}
+			freq.split_layer  = sopts.engine.split_layer;
+			freq.expert_ratio = sopts.engine.expert_ratio;
+			if (sopts.engine.mode == ExecMode::SingleHip ||
+			    ((sopts.engine.mode == ExecMode::LayerSplit || sopts.engine.mode == ExecMode::ExpertSplit ||
+			      sopts.engine.mode == ExecMode::PrefillDecode || sopts.engine.mode == ExecMode::Speculative) &&
+			     (freq.first_gpu == FitGpuChoice::Hip || freq.second_gpu == FitGpuChoice::Hip))) {
+				need_hip_probe = true;
+			}
+		}
+		bool     hip_online = false;
+		uint64_t hip_total  = 0u;
+		uint64_t hip_free   = 0u;
+		if (need_hip_probe)
+			hip_online = probe_hip_device_vram(sopts.engine.hip_lib_path, hip_total, hip_free);
+		const HardwareProfile hw = detect_host_hardware_profile(hip_online, hip_total, hip_free, 0u);
+		const FitPlan plan = plan_model_fit(fp, hw, freq);
+		const std::string out = json_output
+						? (format_fit_plan_json(fp, hw, plan) + "\n")
+						: format_fit_plan_text(sopts.engine.model_path, fp, hw, plan);
+		std::fwrite(out.data(), 1u, out.size(), stdout);
+		return plan.fits ? 0 : 3;
 	}
 
 	if (::pipe(g_sig_pipe) != 0) {

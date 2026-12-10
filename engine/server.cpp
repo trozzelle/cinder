@@ -1545,6 +1545,8 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 
 	stop_requested_.store(false, std::memory_order_release);
 	phase_.store(Phase::Loading, std::memory_order_release);
+	resolved_mode_.store(opts_.engine.mode, std::memory_order_release);
+	resolved_fit_reason_.clear();
 	init_error_.clear();
 	scope_server_ = std::make_unique<scope::ScopeServer>();
 
@@ -1733,6 +1735,8 @@ void CinderServer::worker_loop()
 	{
 		std::lock_guard<std::mutex> lk(phase_mu_);
 		if (rc == 0 && !stop_requested_.load(std::memory_order_acquire)) {
+			resolved_mode_.store(engine_.options().mode, std::memory_order_release);
+			resolved_fit_reason_ = engine_.fit_reason();
 			phase_.store(Phase::Ready, std::memory_order_release);
 		} else {
 			init_error_ = err.empty() ? "engine init failed" : err;
@@ -2080,7 +2084,7 @@ std::string CinderServer::format_health_json(int &http_code) const
 	Phase p = phase_.load(std::memory_order_acquire);
 	JsonValue root = JsonValue::make_object();
 	root["model"] = model_alias_;
-	root["mode"]  = exec_mode_name(opts_.engine.mode);
+	root["mode"]  = exec_mode_name(resolved_mode_.load(std::memory_order_acquire));
 	if (p == Phase::Ready) {
 		http_code         = 200;
 		root["status"]    = "ok";
@@ -2187,7 +2191,12 @@ std::string CinderServer::format_status_json() const
 
 	JsonValue cobj = JsonValue::make_object();
 	cobj["registration"] = reg;
-	cobj["mode"]         = exec_mode_name(opts_.engine.mode);
+	cobj["mode"]         = exec_mode_name(resolved_mode_.load(std::memory_order_acquire));
+	{
+		std::lock_guard<std::mutex> lk(phase_mu_);
+		if (!resolved_fit_reason_.empty())
+			cobj["fit_reason"] = resolved_fit_reason_;
+	}
 	cobj["zero_copy"]    = (p == Phase::Ready) ? engine_.is_zero_copy() : false;
 	cobj["status"]       = std::move(st);
 	cobj["prefix_cache"] = std::move(pc);

@@ -519,8 +519,6 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 
 /* Two-stage scaling: 0.875 * GiB gives 28.0 for 32 GiB; resolve_hip_budget_bytes then applies its 0.90 * 1e9
  * usable share, preserving the exact legacy 32 GiB split. */
-/* Share of the reported HIP VRAM an auto budget claims, and the budget used when the runtime reports none. */
-constexpr double kHipAutoBudgetShare  = 0.875;
 constexpr float  kHipFallbackBudgetGb = 28.0f;
 
 /* HIP VRAM reported by `b` when `choice` selects HIP; 0 otherwise or when the runtime cannot say. */
@@ -853,29 +851,25 @@ size_t compute_prefill_decode_slot_stride(const ModelConfig &cfg,
 
 } /* anonymous namespace */
 
+static_assert(static_cast<uint32_t>(FitExecMode::SingleCpu)     == static_cast<uint32_t>(ExecMode::SingleCpu));
+static_assert(static_cast<uint32_t>(FitExecMode::SingleMetal)   == static_cast<uint32_t>(ExecMode::SingleMetal));
+static_assert(static_cast<uint32_t>(FitExecMode::SingleHip)     == static_cast<uint32_t>(ExecMode::SingleHip));
+static_assert(static_cast<uint32_t>(FitExecMode::LayerSplit)    == static_cast<uint32_t>(ExecMode::LayerSplit));
+static_assert(static_cast<uint32_t>(FitExecMode::Speculative)   == static_cast<uint32_t>(ExecMode::Speculative));
+static_assert(static_cast<uint32_t>(FitExecMode::PrefillDecode) == static_cast<uint32_t>(ExecMode::PrefillDecode));
+static_assert(static_cast<uint32_t>(FitExecMode::ExpertSplit)   == static_cast<uint32_t>(ExecMode::ExpertSplit));
+static_assert(static_cast<uint32_t>(FitGpuChoice::Cpu)          == static_cast<uint32_t>(GpuChoice::Cpu));
+static_assert(static_cast<uint32_t>(FitGpuChoice::Metal)        == static_cast<uint32_t>(GpuChoice::Metal));
+static_assert(static_cast<uint32_t>(FitGpuChoice::Hip)          == static_cast<uint32_t>(GpuChoice::Hip));
+
 float resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram_bytes)
 {
-	if (requested_gb > 0.0f)
-		return requested_gb;
-	if (hip_total_vram_bytes == 0u)
-		return kHipFallbackBudgetGb;
-	return static_cast<float>(static_cast<double>(hip_total_vram_bytes) / (1024.0 * 1024.0 * 1024.0) *
-				  kHipAutoBudgetShare);
+	return fit_resolve_auto_hip_budget_gb(requested_gb, hip_total_vram_bytes);
 }
 
 uint64_t resolve_metal_budget_bytes(float requested_gb, uint64_t recommended_ws_bytes)
 {
-	if (std::isfinite(requested_gb) && requested_gb > 0.0f) {
-		const double raw = static_cast<double>(requested_gb) * 1e9;
-		if (raw >= 0x1p64)
-			return std::numeric_limits<uint64_t>::max();
-		return std::max<uint64_t>(1u, static_cast<uint64_t>(raw));
-	}
-	if (recommended_ws_bytes > 0u) {
-		const double raw = static_cast<double>(recommended_ws_bytes) * 0.90;
-		return std::max<uint64_t>(1u, static_cast<uint64_t>(raw));
-	}
-	return 0u;
+	return fit_resolve_metal_budget_bytes(requested_gb, recommended_ws_bytes);
 }
 
 int check_metal_working_set_preflight(uint64_t estimated_metal_bytes,
@@ -1402,6 +1396,77 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			opts_.prefix_cache_mb * 1024ull * 1024ull);
 	}
 
+	fit_reason_.clear();
+	if (opts_.auto_mode || opts_.context_len == 0u) {
+		ModelFootprint fp;
+		inspect_model_footprint_store(*store_, cfg_, opts_.kv_type_k, opts_.kv_type_v, fp);
+		FitRequest freq;
+		freq.policy                = opts_.auto_policy;
+		freq.mode_explicit         = !opts_.auto_mode;
+		freq.explicit_mode         = static_cast<FitExecMode>(opts_.mode);
+		freq.requested_context_len = opts_.context_len;
+		freq.max_batch_size        = std::clamp(opts_.max_batch_size, 1u, kMaxBatchSlots);
+		freq.kv_type_k             = opts_.kv_type_k;
+		freq.kv_type_v             = opts_.kv_type_v;
+		freq.hip_vram_budget_gb    = opts_.hip_vram_budget_gb;
+		freq.metal_vram_budget_gb  = opts_.metal_vram_budget_gb;
+		bool need_hip_probe = opts_.auto_mode ? (opts_.auto_policy != AutoPolicy::MetalOnly) : false;
+		if (!opts_.auto_mode) {
+			if (opts_.mode == ExecMode::PrefillDecode) {
+				freq.has_first_gpu  = true;
+				freq.first_gpu      = static_cast<FitGpuChoice>(opts_.prefill_gpu);
+				freq.has_second_gpu = true;
+				freq.second_gpu     = static_cast<FitGpuChoice>(opts_.decode_gpu);
+			} else if (opts_.mode == ExecMode::Speculative) {
+				freq.has_first_gpu  = true;
+				freq.first_gpu      = static_cast<FitGpuChoice>(opts_.target_gpu);
+				freq.has_second_gpu = true;
+				freq.second_gpu     = static_cast<FitGpuChoice>(opts_.draft_gpu);
+			} else {
+				freq.has_first_gpu  = true;
+				freq.first_gpu      = static_cast<FitGpuChoice>(opts_.first_gpu);
+				freq.has_second_gpu = true;
+				freq.second_gpu     = static_cast<FitGpuChoice>(opts_.second_gpu);
+			}
+			freq.split_layer  = opts_.split_layer;
+			freq.expert_ratio = opts_.expert_ratio;
+			if (opts_.mode == ExecMode::SingleHip ||
+			    ((opts_.mode == ExecMode::LayerSplit || opts_.mode == ExecMode::ExpertSplit ||
+			      opts_.mode == ExecMode::PrefillDecode || opts_.mode == ExecMode::Speculative) &&
+			     (freq.first_gpu == FitGpuChoice::Hip || freq.second_gpu == FitGpuChoice::Hip))) {
+				need_hip_probe = true;
+			}
+		}
+		bool     hip_avail = false;
+		uint64_t hip_total = 0u;
+		uint64_t hip_free  = 0u;
+		if (need_hip_probe)
+			hip_avail = probe_hip_device_vram(opts_.hip_lib_path, hip_total, hip_free);
+		const HardwareProfile hw = detect_host_hardware_profile(hip_avail, hip_total, hip_free, 0u);
+		const FitPlan plan = plan_model_fit(fp, hw, freq);
+		if (opts_.auto_mode || plan.fits)
+			fit_reason_ = plan.reason;
+		if (opts_.auto_mode) {
+			if (!plan.fits) {
+				set_err(err, "auto-fit failed: " + plan.reason);
+				shutdown();
+				return -ENOMEM;
+			}
+			opts_.mode        = static_cast<ExecMode>(plan.chosen_mode);
+			opts_.first_gpu   = static_cast<GpuChoice>(plan.first_gpu);
+			opts_.second_gpu  = static_cast<GpuChoice>(plan.second_gpu);
+			if (opts_.split_layer == 0u && plan.split_layer > 0u)
+				opts_.split_layer = plan.split_layer;
+			if (opts_.expert_ratio == 0.0f && plan.expert_ratio > 0.0f)
+				opts_.expert_ratio = plan.expert_ratio;
+			if (opts_.context_len == 0u)
+				opts_.context_len = plan.resolved_context_len;
+			std::fprintf(stderr, "[cinder] auto-fit: %s\n", plan.reason.c_str());
+		} else if (opts_.context_len == 0u && plan.fits && plan.resolved_context_len > 0u) {
+			opts_.context_len = plan.resolved_context_len;
+		}
+	}
+
 	if (opts_.context_len == 0u)
 		opts_.context_len = cfg_.max_seq_len > 0u ? cfg_.max_seq_len : 2048u;
 	else if (cfg_.max_seq_len > 0u && opts_.context_len > cfg_.max_seq_len)
@@ -1409,7 +1474,6 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 
 	effective_slots_     = effective_batch_slots(opts_);
 	opts_.max_batch_size = effective_slots_;
-
 	if (!kv_types_fit_model(cfg_, opts_)) {
 		set_err(err, cfg_.uses_mla()
 				     ? "quantized KV cache (q8_0/q4_0) requires the compressed MLA row "
