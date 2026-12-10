@@ -1308,8 +1308,10 @@ int load_ple_sharded_table_from_store(const ModelStore &store,
 {
 	out_table.clear();
 	out_scratch.clear();
-	if (manifest.ple_table_shards.empty())
+	if (!manifest.has_ple_table)
 		return 0;
+	if (manifest.ple_table_shards.empty())
+		return -EINVAL;
 
 	const size_t n_shards = manifest.ple_table_shards.size();
 	std::vector<WeightBundle> shard_bundles(n_shards);

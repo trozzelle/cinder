@@ -2393,11 +2393,11 @@ private:
 							 static_cast<uint32_t>(tv.dims[1]), true);
 		if (rc != 0)
 			return rc;
+		if (exp_start == exp_end)
+			return 0;
 		rc = quant_registry_.prepare_format(wb.format);
 		if (rc != 0)
 			return rc;
-		if (exp_start == exp_end)
-			return 0;
 
 		const uint32_t n_local = exp_end - exp_start;
 		uint64_t exp_strides[kMaxWeightPlanes]{};

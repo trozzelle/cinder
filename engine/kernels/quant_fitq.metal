@@ -1425,7 +1425,7 @@ kernel void matmul_fitq_mma(device const float           *X_rot [[buffer(0)]],
 			    uint  tid                           [[thread_index_in_threadgroup]],
 			    uint  sg                            [[simdgroup_index_in_threadgroup]])
 {
-	threadgroup float sh_C[MMA_SMEM_FLOATS];
+	alignas(8) threadgroup float sh_C[MMA_SMEM_FLOATS];
 	const uint n0 = tgid.x * MMA_BN;
 	const uint m0 = tgid.y * MMA_BM;
 	if (n0 >= p.R || m0 >= p.n_tokens)
@@ -1869,7 +1869,7 @@ kernel void moe_grouped_gate_up_fitq_mma(device const float            *X_rot   
 					 uint  tid                               [[thread_index_in_threadgroup]],
 					 uint  sg                                [[simdgroup_index_in_threadgroup]])
 {
-	threadgroup float sh_C[MMA_SMEM_GATE_UP_FLOATS];
+	alignas(8) threadgroup float sh_C[MMA_SMEM_GATE_UP_FLOATS];
 	const uint n0 = tgid.x * MMA_BN;
 	if (n0 >= p.R)
 		return;
@@ -2013,7 +2013,7 @@ kernel void moe_grouped_down_fitq_mma(device const float            *act_rot    
 				      uint  tid                                 [[thread_index_in_threadgroup]],
 				      uint  sg                                  [[simdgroup_index_in_threadgroup]])
 {
-	threadgroup float sh_C[MMA_SMEM_FLOATS];
+	alignas(8) threadgroup float sh_C[MMA_SMEM_FLOATS];
 	const uint n0 = tgid.x * MMA_BN;
 	if (n0 >= p.R)
 		return;

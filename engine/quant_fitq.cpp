@@ -13,6 +13,7 @@
 #include "quant_fitq.h"
 #include "ggml_dequant.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstring>

@@ -28,7 +28,6 @@
 #include "quant_format.h"
 #include "tokenizer.h"
 
-#include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -38,13 +37,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <memory>
 #include <random>
 #include <sstream>
 #include <string>
-#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -879,6 +876,24 @@ void test_fitq_store_conformance_and_refusals()
 			Tokenizer tok;
 			CHECK(store->load_tokenizer(tok, &err) == -EINVAL,
 			      "unlisted chat_template.jinja on disk must be rejected when source_files is present");
+		}
+		{
+			TempDir td("tok_oversized_source_file");
+			FitqBuilder tb = base;
+			tb.sidecar_files["tokenizer.json"] = min_tok_json;
+			tb.sidecar_files["tokenizer_config.json"] = min_tok_cfg;
+			auto bytes = tb.build_bytes(&td.path, [](JsonValue &meta) {
+				/* Declare a source_files byte count exceeding kMaxFitqHeaderBytes (64 MiB) */
+				meta["source_files"]["tokenizer.json"]["bytes"] =
+					JsonValue(static_cast<int64_t>(128ull * 1024ull * 1024ull));
+			});
+			write_bytes(td.path / "tok.fitq", bytes.data(), bytes.size());
+			std::unique_ptr<ModelStore> store;
+			std::string err;
+			CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
+			Tokenizer tok;
+			CHECK(store->load_tokenizer(tok, &err) == -EINVAL,
+			      "source_files entry with declared bytes > kMaxFitqHeaderBytes must be rejected");
 		}
 	}
 	{

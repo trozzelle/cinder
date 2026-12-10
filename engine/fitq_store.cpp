@@ -1357,14 +1357,12 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 				"rot_in", "rot_out", "sign_in",
 			};
 			if (!check_record_allowed_keys(*pr.obj, kPackedKeys)) {
-				close();
 				set_err(err, "unexpected key on packed record '" + rname + "'");
 				return -EINVAL;
 			}
 			if (pr.shape.size() != 2u || pr.shape[0] == 0u || pr.shape[1] == 0u ||
 			    (pr.shape[0] % 16u) != 0u || (pr.shape[1] % 16u) != 0u ||
 			    pr.shape[0] > kU32Max || pr.shape[1] > kU32Max) {
-				close();
 				set_err(err, "invalid packed shape on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1372,14 +1370,16 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			const FitqCodeSpec *spec = nullptr;
 			uint32_t unit_bits = 0u;
 			int rc = parse_code_fields(rname, pr, spec, unit_bits);
-			if (rc != 0) { close(); return rc; }
+			if (rc != 0)
+				return rc;
 
 			uint32_t ri_log2 = 0u, ro_log2 = 0u;
 			const uint8_t *si_ptr = nullptr, *so_ptr = nullptr;
 			size_t si_bytes = 0u, so_bytes = 0u;
 			rc = parse_rotation_fields(rname, pr, N, K, ri_log2, ro_log2,
 						   si_ptr, si_bytes, so_ptr, so_bytes);
-			if (rc != 0) { close(); return rc; }
+			if (rc != 0)
+				return rc;
 
 			const size_t expected_parts = (ro_log2 > 0u) ? 3u : 2u;
 			auto st_it = pr.parts.find("streams");
@@ -1394,7 +1394,6 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			    st_it->second.nbytes != need_streams ||
 			    sr_it->second.nbytes != need_srow ||
 			    !check_fp16_scales_finite_nonzero(sr_it->second.data, N)) {
-				close();
 				set_err(err, "invalid packed parts or s_row scales on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1418,21 +1417,20 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			src.out_signs_nbytes= so_bytes;
 
 			rc = register_fitq_matrix(rname, canon, exp_idx, exp_kind, exp_layer, src);
-			if (rc != 0) { close(); return rc; }
+			if (rc != 0)
+				return rc;
 		} else if (pr.kind == "plain8") {
 			static const std::set<std::string_view> kPlain8Keys = {
 				"kind", "role", "shape", "parts", "layer",
 				"rot_in", "rot_out", "sign_in",
 			};
 			if (!check_record_allowed_keys(*pr.obj, kPlain8Keys)) {
-				close();
 				set_err(err, "unexpected key on plain8 record '" + rname + "'");
 				return -EINVAL;
 			}
 			if (pr.shape.size() != 2u || pr.shape[0] == 0u || pr.shape[1] == 0u ||
 			    (pr.shape[0] % 16u) != 0u || (pr.shape[1] % 16u) != 0u ||
 			    pr.shape[0] > kU32Max || pr.shape[1] > kU32Max) {
-				close();
 				set_err(err, "invalid plain8 shape on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1442,7 +1440,8 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			size_t si_bytes = 0u, so_bytes = 0u;
 			int rc = parse_rotation_fields(rname, pr, N, K, ri_log2, ro_log2,
 						       si_ptr, si_bytes, so_ptr, so_bytes);
-			if (rc != 0) { close(); return rc; }
+			if (rc != 0)
+				return rc;
 
 			const size_t expected_parts = (ro_log2 > 0u) ? 3u : 2u;
 			auto u8_it = pr.parts.find("u8");
@@ -1454,7 +1453,6 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			    u8_it->second.nbytes != need_u8 ||
 			    sr_it->second.nbytes != N * 2u ||
 			    !check_fp16_scales_finite_nonzero(sr_it->second.data, N)) {
-				close();
 				set_err(err, "invalid plain8 parts or s_row scales on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1478,19 +1476,18 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			src.out_signs_nbytes= so_bytes;
 
 			rc = register_fitq_matrix(rname, canon, exp_idx, exp_kind, exp_layer, src);
-			if (rc != 0) { close(); return rc; }
+			if (rc != 0)
+				return rc;
 		} else if (pr.kind == "int8row") {
 			static const std::set<std::string_view> kInt8RowKeys = {
 				"kind", "role", "shape", "parts", "layer",
 			};
 			if (!check_record_allowed_keys(*pr.obj, kInt8RowKeys) || exp_idx >= 0) {
-				close();
 				set_err(err, "unexpected key or expert role on int8row record '" + rname + "'");
 				return -EINVAL;
 			}
 			if (pr.shape.size() != 2u || pr.shape[0] == 0u || pr.shape[1] == 0u ||
 			    pr.shape[0] > kU32Max || pr.shape[1] > kU32Max) {
-				close();
 				set_err(err, "invalid int8row shape on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1502,7 +1499,6 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			    !mul_u64(R, d, need_u8) || u8_it->second.nbytes != need_u8 ||
 			    sc_it->second.nbytes != R * 2u ||
 			    !check_fp16_scales_finite_nonzero(sc_it->second.data, R)) {
-				close();
 				set_err(err, "invalid int8row parts or scales on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1517,20 +1513,19 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			src.s_row_data    = sc_it->second.data;
 			src.s_row_nbytes  = static_cast<size_t>(sc_it->second.nbytes);
 			int rc = register_fitq_matrix(rname, canon, -1, "", 0u, src);
-			if (rc != 0) { close(); return rc; }
+			if (rc != 0)
+				return rc;
 		} else if (pr.kind == "packedrow") {
 			static const std::set<std::string_view> kPackedRowKeys = {
 				"kind", "role", "shape", "parts", "layer",
 				"code", "effort", "unit", "centre", "L", "kS", "V",
 			};
 			if (!check_record_allowed_keys(*pr.obj, kPackedRowKeys) || exp_idx >= 0) {
-				close();
 				set_err(err, "unexpected key or expert role on packedrow record '" + rname + "'");
 				return -EINVAL;
 			}
 			if (pr.shape.size() != 2u || pr.shape[0] == 0u || pr.shape[1] == 0u ||
 			    (pr.shape[1] % 32u) != 0u || pr.shape[0] > kU32Max || pr.shape[1] > kU32Max) {
-				close();
 				set_err(err, "invalid packedrow shape on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1538,7 +1533,8 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			const FitqCodeSpec *spec = nullptr;
 			uint32_t unit_bits = 0u;
 			int rc = parse_code_fields(rname, pr, spec, unit_bits);
-			if (rc != 0) { close(); return rc; }
+			if (rc != 0)
+				return rc;
 
 			const uint32_t S = fitq_packedrow_row_words(*spec, static_cast<uint32_t>(d));
 			auto st_it = pr.parts.find("streams");
@@ -1550,7 +1546,6 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			    st_it->second.nbytes != need_streams ||
 			    sc_it->second.nbytes != R * 2u ||
 			    !check_fp16_scales_finite_nonzero(sc_it->second.data, R)) {
-				close();
 				set_err(err, "invalid packedrow parts or scales on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1567,7 +1562,6 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 					for (uint32_t i = 0u; i < tail_words && i < 48u; i++)
 						tw[i] = read_u32_le(tp + i * 4u);
 					if (fitq_check_pad_bits(*spec, tw, rem) != 0) {
-						close();
 						set_err(err, "non-zero pad bits in packedrow tail on '" + rname + "'");
 						return -EINVAL;
 					}
@@ -1586,19 +1580,18 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			src.s_row_data    = sc_it->second.data;
 			src.s_row_nbytes  = static_cast<size_t>(sc_it->second.nbytes);
 			rc = register_fitq_matrix(rname, canon, -1, "", 0u, src);
-			if (rc != 0) { close(); return rc; }
+			if (rc != 0)
+				return rc;
 		} else if (pr.kind == "exact") {
 			static const std::set<std::string_view> kExactKeys = {
 				"kind", "role", "shape", "parts", "layer", "dtype",
 			};
 			if (!check_record_allowed_keys(*pr.obj, kExactKeys) || exp_idx >= 0) {
-				close();
 				set_err(err, "unexpected key or expert role on exact record '" + rname + "'");
 				return -EINVAL;
 			}
 			auto dt_it = pr.obj->find("dtype");
 			if (dt_it == pr.obj->end() || !dt_it->second.is_string()) {
-				close();
 				set_err(err, "missing dtype on exact record '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1606,7 +1599,6 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			PlaneDtype pd = PlaneDtype::Unknown;
 			const std::string &dt_str = dt_it->second.as_string();
 			if (!exact_dtype_info(dt_str, item_bytes, pd)) {
-				close();
 				set_err(err, "unknown exact dtype '" + dt_str + "' on needed record '" + rname + "'");
 				return -ENOTSUP;
 			}
@@ -1614,7 +1606,6 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			uint64_t nelem = 1u;
 			for (uint64_t d : pr.shape) {
 				if (!mul_u64(nelem, d, nelem)) {
-					close();
 					set_err(err, "exact shape overflow on '" + rname + "'");
 					return -EINVAL;
 				}
@@ -1623,14 +1614,12 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			if (pr.parts.size() != 1u || data_it == pr.parts.end() ||
 			    !mul_u64(nelem, static_cast<uint64_t>(item_bytes), need_bytes) ||
 			    data_it->second.nbytes != need_bytes) {
-				close();
 				set_err(err, "invalid exact part 'data' on '" + rname + "'");
 				return -EINVAL;
 			}
 			if (dt_str == "BOOL") {
 				for (uint64_t i = 0u; i < need_bytes; i++) {
 					if (data_it->second.data[i] > 1u) {
-						close();
 						set_err(err, "BOOL byte > 1 on exact record '" + rname + "'");
 						return -EINVAL;
 					}
@@ -1644,7 +1633,6 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			if (is_ple_mult || is_ple_off || is_ple_vsz) {
 				if (pr.shape.size() != 1u || pr.shape[0] == 0u || pr.shape[0] > 65536u ||
 				    (dt_str != "I64" && dt_str != "U64" && dt_str != "I32" && dt_str != "U32")) {
-					close();
 					set_err(err, "invalid PLE table_const tensor '" + rname + "'");
 					return -EINVAL;
 				}
@@ -1669,7 +1657,6 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 					}
 				}
 				if (!layer_ok) {
-					close();
 					set_err(err, "invalid or out-of-range PLE table_const layer in '" + rname + "'");
 					return -EINVAL;
 				}
@@ -1703,13 +1690,11 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 					std::vector<uint64_t> vals(cnt);
 					for (size_t i = 0u; i < cnt; i++) {
 						if (!read_u64_elem(i, vals[i])) {
-							close();
 							set_err(err, "negative PLE multiplier in '" + rname + "'");
 							return -EINVAL;
 						}
 					}
 					if (!ple_mult_by_layer.emplace(pl_layer, std::move(vals)).second) {
-						close();
 						set_err(err, "duplicate PLE multiplier table_const in '" + rname + "'");
 						return -EINVAL;
 					}
@@ -1718,7 +1703,6 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 					for (size_t i = 0u; i < cnt; i++) {
 						uint64_t v = 0u;
 						if (!read_u64_elem(i, v) || v > kU32Max || (is_ple_vsz && v == 0u)) {
-							close();
 							set_err(err, "invalid PLE head table constant in '" + rname + "'");
 							return -EINVAL;
 						}
@@ -1728,7 +1712,6 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 						? ple_off_by_layer.emplace(pl_layer, std::move(vals)).second
 						: ple_vsz_by_layer.emplace(pl_layer, std::move(vals)).second;
 					if (!inserted) {
-						close();
 						set_err(err, "duplicate PLE head table_const in '" + rname + "'");
 						return -EINVAL;
 					}
@@ -1737,13 +1720,11 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			}
 
 			if (!plane_dtype_is_float(pd)) {
-				close();
 				set_err(err, "unsupported non-float exact dtype '" + dt_str +
 					     "' on needed tensor '" + canon + "'");
 				return -ENOTSUP;
 			}
 			if (recipe_index_.count(canon) != 0u) {
-				close();
 				set_err(err, "duplicate canonical tensor '" + canon + "'");
 				return -EINVAL;
 			}
@@ -1759,7 +1740,6 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			if (ends_with(canon, ".ssm_a") || is_zero_norm ||
 			    ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight")) {
 				if (pr.shape.size() != 1u) {
-					close();
 					set_err(err, "unexpected 1D transform rank on '" + rname + "'");
 					return -EINVAL;
 				}
@@ -1776,7 +1756,6 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 				   ends_with(canon, ".ple_conv1d.weight")) {
 				if (pr.shape.size() < 2u || pr.shape.size() > 3u ||
 				    (pr.shape.size() == 3u && pr.shape[1] != 1u && pr.shape[2] != 1u)) {
-					close();
 					set_err(err, "unexpected conv1d shape on '" + rname + "'");
 					return -EINVAL;
 				}
@@ -1786,7 +1765,6 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 							   : pr.shape[1];
 				uint64_t ck = 0u, ck4 = 0u;
 				if (!mul_u64(C, K, ck) || !mul_u64(ck, 4u, ck4)) {
-					close();
 					set_err(err, "conv1d byte size overflow on '" + rname + "'");
 					return -EINVAL;
 				}
@@ -1806,7 +1784,6 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 									   : GgmlType::BF16;
 				rec.view.ndims  = static_cast<uint32_t>(pr.shape.size());
 				if (rec.view.ndims > 4u) {
-					close();
 					set_err(err, "rank > 4 on exact record '" + rname + "'");
 					return -EINVAL;
 				}

@@ -585,12 +585,12 @@ extern "C" __global__ __launch_bounds__(64) void embed_lookup_fitq_packedrow(
 
 /* -------------------------------------------------------------------------- */
 /* 4. High-occupancy coalesced Wave32 Decode / Scalar GEMV                    */
-/*    - FITQ_KIND_PACKED (and MoE Packed/Plain8): 32 or 128 threads (1 or 4   */
-/*      wave32s) per 16 output rows (full 16x16 tile strip, 2 rows/lane,      */
-/*      2x K-tile load-pipelined unroll; zero LDS/barriers for 1-wave,        */
+/*    - FITQ_KIND_PACKED / FITQ_KIND_PLAIN8 (dense & MoE): 32 or 128 threads  */
+/*      (1 or 4 wave32s) per 16 output rows (full 16x16 tile strip, 2 rows/   */
+/*      lane, 2x K-tile load-pipelined unroll; zero LDS/barriers for 1-wave,  */
 /*      single 256-byte LDS reduction at epilogue for 4-wave K-split)         */
 /*      Grid: (R / 16, n_tokens, 1), Block: (32 or 128, 1, 1)                 */
-/*    - Plain8 / Int8Row / PackedRow (dense): 128 threads (4 wave32) / 4 rows */
+/*    - Int8Row / PackedRow (dense): 128 threads (4 wave32) / 4 rows          */
 /*      Grid: (ceil(R / 4), n_tokens, 1), Block: (128, 1, 1)                  */
 /*    When rot_out > 1, output rotation + bias are applied by fitq_rotate_out */
 /* -------------------------------------------------------------------------- */
@@ -1052,7 +1052,7 @@ __device__ __forceinline__ float fitq_dot_row_wave32(const uint8_t  *W,
 						     uint32_t        lane)
 {
 	const float sr = f16_bits_to_f32(s_row[row]);
-	if (kind == FITQ_KIND_PLAIN8 || kind == FITQ_KIND_INT8ROW) {
+	if (kind == FITQ_KIND_INT8ROW) {
 		const uint8_t *rp  = W + static_cast<uint64_t>(row) * w_row_bytes;
 		float          acc = 0.0f;
 		if ((w_row_bytes & 3u) == 0u && (K & 3u) == 0u) {

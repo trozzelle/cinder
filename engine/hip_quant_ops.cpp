@@ -2235,8 +2235,11 @@ int HipQuantRegistry::load_functions(void *loader_ctx,
 {
 	if (!get_fn)
 		return -EINVAL;
-	if (dev_ops && ((dev_ops->alloc_upload != nullptr) != (dev_ops->free_dev != nullptr)))
-		return -EINVAL;
+	if (dev_ops) {
+		const bool has_alloc = (dev_ops->alloc_upload != nullptr) || (dev_ops->alloc_dev != nullptr);
+		if (has_alloc != (dev_ops->free_dev != nullptr))
+			return -EINVAL;
+	}
 	reset();
 	if (dev_ops) {
 		impl_->dev_ops     = *dev_ops;

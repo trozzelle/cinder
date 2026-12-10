@@ -254,11 +254,11 @@ constant uint CINDER_SELECT_RADIX_BINS = 256u;
 /* Monotone map of a float onto uint (larger float, larger key); -0 equals +0 and NaN ranks lowest. */
 inline uint cinder_ordered_float_key(float v)
 {
-	if (isnan(v))
-		v = -INFINITY;
-	if (v == 0.0f)
-		v = 0.0f;
-	const uint b = as_type<uint>(v);
+	uint b = as_type<uint>(v);
+	if ((b & 0x7FFFFFFFu) > 0x7F800000u)
+		b = 0xFF800000u; /* NaN -> -INFINITY */
+	if (b == 0x80000000u)
+		b = 0u; /* -0.0 -> +0.0 (integer bit-space avoids fast-math no-signed-zeros folding) */
 	return ((b & 0x80000000u) != 0u) ? ~b : (b | 0x80000000u);
 }
 

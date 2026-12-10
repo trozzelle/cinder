@@ -38,8 +38,6 @@
 #include "scheduler.h"
 #include "metal_ops_embedded.inc"
 
-#include <CommonCrypto/CommonDigest.h>
-
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -48,7 +46,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -2240,6 +2237,20 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T5,   1u, 1u}),
 			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T4,   1u, 128u}),
 		},
+		/* >32 rows per expert (48 rows/expert): diverges between BM_MMA=32 and BM_MPP=64 for MatmulPath::Auto */
+		{
+			"grouped_mpp_48rows_per_exp", true, true, 64u, 128u, 48u, 2u,
+			std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T4, 64u, 32u}),
+			{},
+			std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T3p5, 32u, 64u}),
+		},
+		/* >64 rows per expert (72 rows/expert): multi-tile MPP (64+8) vs MMA (32+32+8) */
+		{
+			"grouped_mpp_72rows_multitile", true, true, 64u, 128u, 72u, 2u,
+			std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T3, 64u, 1u}),
+			{},
+			std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T4, 1u, 1u}),
+		},
 	};
 
 	for (const GroupedScenario &sc : scenarios) {
@@ -2374,6 +2385,8 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 			[enc endEncoding];
 			[cb commit];
 			[cb waitUntilCompleted];
+			CHECK([cb status] == MTLCommandBufferStatusCompleted,
+			      "FITQ grouped MoE command buffer failed");
 
 			const Err ea = compare(static_cast<const float *>([bact contents]), ref_act.data(), ref_act.size());
 			const Err eo = compare(static_cast<const float *>([bout contents]), ref_out.data(), ref_out.size());
@@ -2395,13 +2408,16 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 	{
 		HostFitqExpertStack gs = make_host_expert_stack(
 			64u, 96u, std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T4, 64u, 32u}), true, rng);
+		HostFitqExpertStack ds_seam = make_host_expert_stack(
+			48u, 64u, std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T4, 16u, 32u}), true, rng);
 		HostFitqExpertStack gs128 = make_host_expert_stack(
 			128u, 256u, std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T4, 64u, 32u}), true, rng);
 		HostFitqExpertStack ds128 = make_host_expert_stack(
 			128u, 128u, std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T4, 64u, 32u}), true, rng);
-		MetalExpertWeight mg    = upload_metal_expert(dev, gs.tv, 0u, 2u);
-		MetalExpertWeight mg128 = upload_metal_expert(dev, gs128.tv, 0u, 2u);
-		MetalExpertWeight md128 = upload_metal_expert(dev, ds128.tv, 0u, 2u);
+		MetalExpertWeight mg      = upload_metal_expert(dev, gs.tv, 0u, 2u);
+		MetalExpertWeight md_seam = upload_metal_expert(dev, ds_seam.tv, 0u, 2u);
+		MetalExpertWeight mg128   = upload_metal_expert(dev, gs128.tv, 0u, 2u);
+		MetalExpertWeight md128   = upload_metal_expert(dev, ds128.tv, 0u, 2u);
 		id<MTLBuffer> bx    = new_buf(dev, nullptr, 4u * 128u * sizeof(float));
 		id<MTLBuffer> btm   = new_buf(dev, nullptr, sizeof(MetalMoeTileDesc));
 		MetalMoeIndirectArgs zero_ind{};
@@ -2414,8 +2430,8 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 						       options:MTLResourceStorageModePrivate];
 		CHECK(huge != nil, "alloc private buffer for grouped scratch-cap test");
 
-		/* supports_grouped_moe_layer upfront checks (seam-crossing + scratch cap) */
-		CHECK(!reg.supports_grouped_moe_layer(mg, mg, true, md128, 4u),
+		/* supports_grouped_moe_layer upfront checks (dimension-matched seam-crossing + scratch cap) */
+		CHECK(!reg.supports_grouped_moe_layer(mg, mg, true, md_seam, 4u),
 		      "supports_grouped_moe_layer must reject seam-crossing fused R_ff=48");
 		CHECK(reg.supports_grouped_moe_layer(mg128, mg128, true, md128, 4u),
 		      "supports_grouped_moe_layer must accept valid FITQ layer for 4 rows");
@@ -2482,14 +2498,27 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 							  128u, 128u, MatmulPath::Wmma) == -EINVAL,
 			      "grouped down truncated buffer must return -EINVAL");
 		}
-		/* Oversized sorted buffers exceeding kFitqMaxScratch (64 MiB) -> -ENOTSUP when max_sorted_rows==0 or huge;
+		/* Oversized sorted buffers exceeding kFitqMaxScratch (64 MiB) -> -ENOTSUP when max_sorted_rows==0 or
+		 * explicit non-zero max_sorted_rows <= cap_rows exceeds scratch cap; max_sorted_rows > cap_rows -> -EINVAL;
 		 * sticky-fallback regression: huge buffer capacity with small explicit max_sorted_rows=4 MUST succeed. */
+		CHECK(reg.encode_moe_grouped_gate_up(enc, bx, mg128, mg128, true, btm, bind, bact,
+						     128u, 128u, MatmulPath::Wmma, 8u) == -EINVAL,
+		      "grouped gate_up max_sorted_rows > cap_rows must return -EINVAL");
+		CHECK(reg.encode_moe_grouped_down(enc, bact, md128, btm, bind, bx,
+						  128u, 128u, MatmulPath::Wmma, 8u) == -EINVAL,
+		      "grouped down max_sorted_rows > cap_rows must return -EINVAL");
 		CHECK(reg.encode_moe_grouped_gate_up(enc, huge, mg128, mg128, true, btm, bind, huge,
 						     128u, 128u, MatmulPath::Wmma, 0u) == -ENOTSUP,
-		      "grouped gate_up exceeding scratch cap must return -ENOTSUP");
+		      "grouped gate_up exceeding scratch cap (inferred) must return -ENOTSUP");
 		CHECK(reg.encode_moe_grouped_down(enc, huge, md128, btm, bind, huge,
 						  128u, 128u, MatmulPath::Wmma, 0u) == -ENOTSUP,
-		      "grouped down exceeding scratch cap must return -ENOTSUP");
+		      "grouped down exceeding scratch cap (inferred) must return -ENOTSUP");
+		CHECK(reg.encode_moe_grouped_gate_up(enc, huge, mg128, mg128, true, btm, bind, huge,
+						     128u, 128u, MatmulPath::Wmma, 131072u) == -ENOTSUP,
+		      "grouped gate_up explicit max_sorted_rows exceeding scratch cap must return -ENOTSUP");
+		CHECK(reg.encode_moe_grouped_down(enc, huge, md128, btm, bind, huge,
+						  128u, 128u, MatmulPath::Wmma, 135000u) == -ENOTSUP,
+		      "grouped down explicit max_sorted_rows exceeding scratch cap must return -ENOTSUP");
 		CHECK(reg.encode_moe_grouped_gate_up(enc, huge, mg128, mg128, true, btm, bind, huge,
 						     128u, 128u, MatmulPath::Wmma, 4u) == 0,
 		      "grouped gate_up with huge buffer capacity but small max_sorted_rows must succeed");
@@ -2500,8 +2529,11 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 		[enc endEncoding];
 		[cb commit];
 		[cb waitUntilCompleted];
+		CHECK([cb status] == MTLCommandBufferStatusCompleted,
+		      "FITQ grouped MoE sticky-fallback command buffer failed");
 		[bx release]; [btm release]; [bind release]; [bact release]; [tiny release]; [huge release];
 		mg.release();
+		md_seam.release();
 		mg128.release();
 		md128.release();
 	}

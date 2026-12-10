@@ -404,11 +404,11 @@ static constexpr uint32_t CINDER_SELECT_RADIX_BINS = 256u;
 /* Monotone map of a float onto uint32 (larger float, larger key); -0 equals +0 and NaN ranks lowest. */
 __device__ __forceinline__ uint32_t cinder_ordered_float_key(float v)
 {
-	if (v != v)
-		v = -INFINITY;
-	if (v == 0.0f)
-		v = 0.0f;
-	const uint32_t u = __float_as_uint(v);
+	uint32_t u = __float_as_uint(v);
+	if ((u & 0x7FFFFFFFu) > 0x7F800000u)
+		u = 0xFF800000u; /* NaN -> -INFINITY */
+	if (u == 0x80000000u)
+		u = 0u; /* -0.0 -> +0.0 */
 	return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 

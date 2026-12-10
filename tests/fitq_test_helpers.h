@@ -36,8 +36,15 @@ struct TempDir {
 		       (prefix + tag + "_" + std::to_string(getpid()));
 		std::error_code ec;
 		std::filesystem::remove_all(path, ec);
-		std::filesystem::create_directories(path, ec);
+		ec.clear();
+		if (!std::filesystem::create_directories(path, ec) && ec) {
+			std::fprintf(stderr, "TempDir: failed creating %s: %s\n",
+				     path.c_str(), ec.message().c_str());
+			std::abort();
+		}
 	}
+	TempDir(const TempDir &)            = delete;
+	TempDir &operator=(const TempDir &) = delete;
 	~TempDir()
 	{
 		std::error_code ec;

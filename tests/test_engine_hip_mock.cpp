@@ -6042,7 +6042,7 @@ void test_hip_fitq_registry()
 		return u;
 	};
 
-	/* 1. Built-in WeightFormat::Fitq registration + kMaxEntries saturation (6 built-in + 2 custom = 8, 9th => -ENOSPC) */
+	/* 1. Built-in WeightFormat::Fitq registration + kMaxEntries saturation (6 built-in + 10 custom = 16, 17th => -ENOSPC) */
 	{
 		HipQuantRegistry r;
 		const HipQuantOps *found = r.find(WeightFormat::Fitq);
@@ -6096,9 +6096,27 @@ void test_hip_fitq_registry()
 	CHECK(dev_ctx.allocs == 1 && dev_ctx.dev_allocs == 0 && dev_ctx.frees == 0);
 	CHECK(reg.prepare_format(WeightFormat::Fitq) == 0);
 	CHECK(dev_ctx.allocs == 2 && dev_ctx.dev_allocs == 1 && dev_ctx.frees == 0);
-	/* Second prepare_format is idempotent */
+	/* Second prepare_format is idempotent; Unknown returns -ENOTSUP; GgmlBlock (null hook) returns 0 */
 	CHECK(reg.prepare_format(WeightFormat::Fitq) == 0);
+	CHECK(reg.prepare_format(WeightFormat::Unknown) == -ENOTSUP);
+	CHECK(reg.prepare_format(WeightFormat::GgmlBlock) == 0);
 	CHECK(dev_ctx.allocs == 2 && dev_ctx.dev_allocs == 1 && dev_ctx.frees == 0);
+	/* HipQuantDeviceOps symmetry checks with alloc_dev */
+	{
+		HipQuantRegistry  reg_sym;
+		MockLoader        lsym;
+		FakeDevCtx        sctx{};
+		HipQuantDeviceOps bad_dev_only{&sctx, nullptr, nullptr, fake_alloc_dev};
+		CHECK(reg_sym.load_functions(&lsym, mock_get_fn, &bad_dev_only) == -EINVAL);
+		lsym.names.clear();
+		HipQuantDeviceOps ok_dev_only{&sctx, nullptr, fake_free_dev, fake_alloc_dev};
+		CHECK(reg_sym.load_functions(&lsym, mock_get_fn, &ok_dev_only) == 0);
+		CHECK(sctx.allocs == 0 && sctx.dev_allocs == 0);
+		CHECK(reg_sym.prepare_format(WeightFormat::Fitq) == 0);
+		CHECK(sctx.allocs == 1 && sctx.dev_allocs == 1);
+		reg_sym.reset();
+		CHECK(sctx.frees == 1);
+	}
 	for (size_t i = 0u; i < 16u; i++) {
 		CHECK_EQ_STR(loader.names[kSymFitq + i], kFitqSymbols[i]);
 		for (size_t j = 0u; j < i; j++)
@@ -6868,7 +6886,35 @@ void test_hip_fitq_registry()
 		CHECK(cap.launches[1].args[18] == 0u); /* act_is_global_tk = 0 */
 		CHECK_EQ_STR(cap.launches[2].name, "moe_down_weighted_reduce_fitq");
 
-		/* Unrotated mixed-expert (has_si == false) bypasses fitq_rotate_in_moe */
+		/* Unrotated mixed-expert (has_si == false) bypasses fitq_rotate_in_moe;
+		 * mixed-expert K=640 (max_mixed_rot_in=128 -> shared=0) vs K=5120 (max_mixed_rot_in=1024 -> shared=4096). */
+		{
+			HipExpertWeight mx_k640 =
+				make_fitq_exp(640u, 256u, FitqKind::Packed, FitqCode::None, 0u, 0u, true, false, true, 4u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), mx_k640, empty_up, true,
+						     fptr(0x60000u), fptr(0x70000u),
+						     1u, 640u, 128u, 2u, 0u, 4u) == 0);
+			CHECK(cap.launches[0].name == "fitq_rotate_in_moe" && cap.launches[0].shared == 0u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), mx_k640, empty_up, true,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     2u, 640u, 128u, 16u) == 0);
+			CHECK(cap.launches[0].name == "fitq_rotate_in_grouped" && cap.launches[0].shared == 0u);
+
+			HipExpertWeight mx_k5120 =
+				make_fitq_exp(5120u, 256u, FitqKind::Packed, FitqCode::None, 0u, 0u, true, false, true, 4u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), mx_k5120, empty_up, true,
+						     fptr(0x60000u), fptr(0x70000u),
+						     1u, 5120u, 128u, 2u, 0u, 4u) == 0);
+			CHECK(cap.launches[0].name == "fitq_rotate_in_moe" && cap.launches[0].shared == 1024u * 4u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), mx_k5120, empty_up, true,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     2u, 5120u, 128u, 16u) == 0);
+			CHECK(cap.launches[0].name == "fitq_rotate_in_grouped" && cap.launches[0].shared == 1024u * 4u);
+		}
 		{
 			HipExpertWeight mx_unrot_gu =
 				make_fitq_exp(128u, 256u, FitqKind::Packed, FitqCode::None, 0u, 0u, false, true, true, 4u);
@@ -6959,7 +7005,8 @@ void test_hip_fitq_registry()
 		}
 		{
 			HipExpertWeight eg_seam = make_fitq_exp(128u, 96u, FitqKind::Packed, FitqCode::T4, 6u, 5u, true, true, false, 4u);
-			CHECK(!reg.supports_grouped_moe_layer(eg_seam, empty_up, true, mx_d, 64u));
+			HipExpertWeight ed_seam = make_fitq_exp(48u, 128u, FitqKind::Packed, FitqCode::T4, 4u, 5u, true, true, false, 4u);
+			CHECK(!reg.supports_grouped_moe_layer(eg_seam, empty_up, true, ed_seam, 64u));
 			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_seam, empty_up, true,
 							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
 							     4u, 128u, 48u, 64u) == -ENOTSUP);
