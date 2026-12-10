@@ -1,0 +1,1063 @@
+/*
+ * Cinder Tier 1A: tests/test_server_idle_release.cpp
+ *
+ * Loopback integration tests for standalone cinder-serve idle memory release, on a tiny synthetic Qwen3.5
+ * checkpoint running on the CPU backend (--metal runs the same scenarios on the Metal backend; needs a GPU):
+ *   - --port-file: the bound port is published atomically (0600, replaced rather than rewritten) as soon as the
+ *     socket listens, left alone by a server that failed to start, and removed by stop()
+ *   - POST /v1/memory/release: API-key gated, idempotent, refused with 409 while a request is generating
+ *   - Phase::Dormant as seen on /health, /v1/status, /v1/models: the model stays advertised and reloads on demand
+ *   - transparent reload from every inference endpoint, coalesced across concurrent requests, with a rebuilt engine
+ *   - --idle-release: releases after inactivity, never while traffic keeps arriving, wakes on the next request
+ *   - stop() while dormant or mid-wake, requests and status polling racing a loop of releases, a failed reload
+ *   - --idle-release duration syntax
+ */
+#include "json.h"
+#include "scheduler.h"
+#include "server.h"
+
+#include <algorithm>
+#include <arpa/inet.h>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <future>
+#include <initializer_list>
+#include <iterator>
+#include <libproc.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <memory>
+#include <mutex>
+#include <netinet/in.h>
+#include <random>
+#include <string>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace cinder;
+
+namespace {
+
+int      g_fails = 0;
+fs::path g_scope_dir;
+ExecMode g_exec_mode = ExecMode::SingleCpu; /* --metal: run the same scenarios on the Metal backend (needs a GPU) */
+
+#define CHECK(cond, msg) do {                                             \
+	if (!(cond)) {                                                    \
+		std::fprintf(stderr, "[FAIL] %s:%d: %s\n",                \
+			     __FILE__, __LINE__, std::string(msg).c_str()); \
+		g_fails++;                                                \
+		return;                                                   \
+	}                                                                 \
+} while (0)
+
+/* ---- tiny synthetic checkpoint: 2-layer Qwen3.5 (one linear-attention + one full-attention layer) ---- */
+
+uint16_t f32_to_bf16(float f)
+{
+	uint32_t u = 0;
+	std::memcpy(&u, &f, 4);
+	return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+void write_text(const fs::path &p, const std::string &s)
+{
+	std::ofstream f(p, std::ios::binary);
+	f.write(s.data(), static_cast<std::streamsize>(s.size()));
+}
+
+std::string read_file(const fs::path &p)
+{
+	std::ifstream f(p, std::ios::binary);
+	return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+/*
+ * True while this process has `file` mapped. The engine mmaps its weights and unmaps them on shutdown, so this is
+ * how the tests see that a dormant engine really gave its memory back, whatever the allocator or ASan retains.
+ */
+bool file_is_mapped(const fs::path &file)
+{
+	std::error_code ec;
+	const std::string want = fs::canonical(file, ec).string(); /* the kernel reports the resolved path */
+	if (ec)
+		return false;
+	mach_vm_address_t addr = 0;
+	for (;;) {
+		mach_vm_size_t                 size   = 0;
+		vm_region_basic_info_data_64_t info{};
+		mach_msg_type_number_t         count  = VM_REGION_BASIC_INFO_COUNT_64;
+		mach_port_t                    object = MACH_PORT_NULL;
+		if (mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+				   reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS)
+			return false;
+		char path[PROC_PIDPATHINFO_MAXSIZE];
+		if (proc_regionfilename(getpid(), addr, path, sizeof(path)) > 0 && want == path)
+			return true;
+		addr += size;
+	}
+}
+
+struct SfT {
+	std::string           name, dtype;
+	std::vector<uint64_t> shape;
+	std::vector<uint8_t>  bytes;
+};
+
+void add_bf16(std::vector<SfT> &v, const std::string &name,
+	      const std::vector<uint64_t> &shape, const std::vector<float> &vals)
+{
+	SfT t{name, "BF16", shape, std::vector<uint8_t>(vals.size() * 2u)};
+	for (size_t i = 0; i < vals.size(); i++) {
+		uint16_t b = f32_to_bf16(vals[i]);
+		std::memcpy(t.bytes.data() + i * 2u, &b, 2u);
+	}
+	v.push_back(std::move(t));
+}
+
+void add_f32(std::vector<SfT> &v, const std::string &name,
+	     const std::vector<uint64_t> &shape, const std::vector<float> &vals)
+{
+	SfT t{name, "F32", shape, std::vector<uint8_t>(vals.size() * 4u)};
+	std::memcpy(t.bytes.data(), vals.data(), t.bytes.size());
+	v.push_back(std::move(t));
+}
+
+void write_sf(const fs::path &p, const std::vector<SfT> &ts)
+{
+	JsonValue hdr = JsonValue::make_object();
+	size_t    off = 0;
+	for (const auto &t : ts) {
+		JsonValue e = JsonValue::make_object();
+		e["dtype"]  = t.dtype;
+		JsonValue sh = JsonValue::make_array();
+		for (uint64_t d : t.shape)
+			sh.push_back(static_cast<int64_t>(d));
+		e["shape"] = std::move(sh);
+		JsonValue offs = JsonValue::make_array();
+		offs.push_back(static_cast<int64_t>(off));
+		offs.push_back(static_cast<int64_t>(off + t.bytes.size()));
+		e["data_offsets"] = std::move(offs);
+		hdr[t.name]       = std::move(e);
+		off += t.bytes.size();
+	}
+	std::string hs = json_stringify(hdr);
+	while ((hs.size() % 8u) != 0u)
+		hs.push_back(' ');
+	std::ofstream f(p, std::ios::binary);
+	uint64_t      hlen = hs.size();
+	f.write(reinterpret_cast<const char *>(&hlen), 8);
+	f.write(hs.data(), static_cast<std::streamsize>(hs.size()));
+	for (const auto &t : ts)
+		f.write(reinterpret_cast<const char *>(t.bytes.data()), static_cast<std::streamsize>(t.bytes.size()));
+}
+
+void create_tiny_qwen35_dir(const fs::path &dir)
+{
+	fs::create_directories(dir);
+	const uint32_t V = 48u, D = 64u, FF = 64u, NH = 2u, NKV = 1u, HD = 32u;
+	const uint32_t SKH = 2u, SVH = 2u, SKD = 16u, SVD = 16u;
+	const uint32_t SQKV = 2u * SKH * SKD + SVH * SVD; /* 96 */
+	const uint32_t SINN = SVH * SVD;                  /* 32 */
+
+	std::mt19937                          rng(777u);
+	std::uniform_real_distribution<float> dist(-0.15f, 0.15f);
+	auto rvec = [&](size_t n) {
+		std::vector<float> r(n);
+		for (float &x : r)
+			x = dist(rng);
+		return r;
+	};
+
+	JsonValue cfg                  = JsonValue::make_object();
+	cfg["model_type"]              = "qwen3_5";
+	cfg["vocab_size"]              = static_cast<int64_t>(V);
+	cfg["num_hidden_layers"]       = 2;
+	cfg["hidden_size"]             = static_cast<int64_t>(D);
+	cfg["intermediate_size"]       = static_cast<int64_t>(FF);
+	cfg["num_attention_heads"]     = static_cast<int64_t>(NH);
+	cfg["num_key_value_heads"]     = static_cast<int64_t>(NKV);
+	cfg["head_dim"]                = static_cast<int64_t>(HD);
+	cfg["rms_norm_eps"]            = 1e-6;
+	cfg["rope_theta"]              = 10000.0;
+	cfg["tie_word_embeddings"]     = true;
+	cfg["attn_output_gate"]        = true;
+	cfg["full_attention_interval"] = 2;
+	cfg["linear_conv_kernel_dim"]  = 4;
+	cfg["linear_num_key_heads"]    = static_cast<int64_t>(SKH);
+	cfg["linear_num_value_heads"]  = static_cast<int64_t>(SVH);
+	cfg["linear_key_head_dim"]     = static_cast<int64_t>(SKD);
+	cfg["linear_value_head_dim"]   = static_cast<int64_t>(SVD);
+	write_text(dir / "config.json", json_stringify(cfg));
+
+	JsonValue vocab = JsonValue::make_object();
+	for (uint32_t i = 0; i < V - 4u; i++) {
+		std::string s = (i < 26u) ? std::string(1, static_cast<char>('a' + i)) : ("w" + std::to_string(i));
+		vocab[s]      = static_cast<int64_t>(i);
+	}
+	JsonValue added = JsonValue::make_array();
+	auto      sp    = [&](uint32_t id, const char *s) {
+		JsonValue a  = JsonValue::make_object();
+		a["id"]      = static_cast<int64_t>(id);
+		a["content"] = s;
+		a["special"] = true;
+		added.push_back(std::move(a));
+	};
+	sp(V - 4u, "<|im_start|>");
+	sp(V - 3u, "<|im_end|>");
+	sp(V - 2u, "<think>");
+	sp(V - 1u, "</think>");
+	JsonValue m   = JsonValue::make_object();
+	m["type"]     = "BPE";
+	m["vocab"]    = std::move(vocab);
+	m["merges"]   = JsonValue::make_array();
+	JsonValue dec = JsonValue::make_object();
+	dec["type"]   = "ByteLevel";
+	JsonValue tj  = JsonValue::make_object();
+	tj["model"]        = std::move(m);
+	tj["added_tokens"] = std::move(added);
+	tj["decoder"]      = std::move(dec);
+	write_text(dir / "tokenizer.json", json_stringify(tj));
+
+	std::vector<SfT> ts;
+	add_bf16(ts, "model.embed_tokens.weight", {V, D}, rvec(V * D));
+	add_bf16(ts, "model.norm.weight", {D}, std::vector<float>(D, 0.0f));
+
+	/* Layer 0: LinearAttention */
+	const std::string p0 = "model.layers.0.";
+	add_bf16(ts, p0 + "input_layernorm.weight", {D}, std::vector<float>(D, 0.0f));
+	add_bf16(ts, p0 + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 0.0f));
+	add_bf16(ts, p0 + "linear_attn.in_proj_qkv.weight", {SQKV, D}, rvec(SQKV * D));
+	add_bf16(ts, p0 + "linear_attn.in_proj_z.weight", {SINN, D}, rvec(SINN * D));
+	add_bf16(ts, p0 + "linear_attn.in_proj_a.weight", {SVH, D}, rvec(SVH * D));
+	add_bf16(ts, p0 + "linear_attn.in_proj_b.weight", {SVH, D}, rvec(SVH * D));
+	add_bf16(ts, p0 + "linear_attn.out_proj.weight", {D, SINN}, rvec(D * SINN));
+	add_bf16(ts, p0 + "linear_attn.conv1d.weight", {SQKV, 4u, 1u}, std::vector<float>(SQKV * 4u, 0.1f));
+	add_f32(ts, p0 + "linear_attn.A_log", {SVH}, std::vector<float>(SVH, -1.0f));
+	add_bf16(ts, p0 + "linear_attn.dt_bias", {SVH}, std::vector<float>(SVH, 0.05f));
+	add_bf16(ts, p0 + "linear_attn.norm.weight", {SVD}, std::vector<float>(SVD, 1.0f));
+	add_bf16(ts, p0 + "mlp.gate_proj.weight", {FF, D}, rvec(FF * D));
+	add_bf16(ts, p0 + "mlp.up_proj.weight", {FF, D}, rvec(FF * D));
+	add_bf16(ts, p0 + "mlp.down_proj.weight", {D, FF}, rvec(D * FF));
+
+	/* Layer 1: FullAttention */
+	const std::string p1 = "model.layers.1.";
+	add_bf16(ts, p1 + "input_layernorm.weight", {D}, std::vector<float>(D, 0.0f));
+	add_bf16(ts, p1 + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 0.0f));
+	add_bf16(ts, p1 + "self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 0.0f));
+	add_bf16(ts, p1 + "self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 0.0f));
+	add_bf16(ts, p1 + "self_attn.q_proj.weight", {2u * NH * HD, D}, rvec(2u * NH * HD * D));
+	add_bf16(ts, p1 + "self_attn.k_proj.weight", {NKV * HD, D}, rvec(NKV * HD * D));
+	add_bf16(ts, p1 + "self_attn.v_proj.weight", {NKV * HD, D}, rvec(NKV * HD * D));
+	add_bf16(ts, p1 + "self_attn.o_proj.weight", {D, NH * HD}, rvec(D * NH * HD));
+	add_bf16(ts, p1 + "mlp.gate_proj.weight", {FF, D}, rvec(FF * D));
+	add_bf16(ts, p1 + "mlp.up_proj.weight", {FF, D}, rvec(FF * D));
+	add_bf16(ts, p1 + "mlp.down_proj.weight", {D, FF}, rvec(D * FF));
+
+	write_sf(dir / "model.safetensors", ts);
+}
+
+/* ---- loopback HTTP client ---- */
+
+std::string raw_request(uint16_t port, const std::string &raw_req)
+{
+	int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0)
+		return "";
+	struct sockaddr_in sa{};
+	sa.sin_family = AF_INET;
+	sa.sin_port   = htons(port);
+	inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+	if (::connect(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) != 0) {
+		::close(fd);
+		return "";
+	}
+	/* A wedged server fails the test instead of hanging the whole run. */
+	struct timeval tv{};
+	tv.tv_sec = 60;
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)::send(fd, raw_req.data(), raw_req.size(), 0);
+	std::string resp;
+	char        buf[4096];
+	for (;;) {
+		ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+		if (n <= 0)
+			break;
+		resp.append(buf, static_cast<size_t>(n));
+	}
+	::close(fd);
+	return resp;
+}
+
+struct HttpResult {
+	int         status = 0; /* 0 = no (or garbled) response */
+	std::string head;
+	std::string body;
+};
+
+HttpResult call(uint16_t port, const std::string &method, const std::string &path,
+		const std::string &body = "", const std::string &extra_headers = "")
+{
+	std::string raw = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\n" + extra_headers;
+	if (method == "POST")
+		raw += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+	raw += "\r\n" + body;
+	const std::string resp = raw_request(port, raw);
+	HttpResult        r;
+	if (resp.rfind("HTTP/1.1 ", 0u) == 0u && resp.size() >= 12u)
+		r.status = std::atoi(resp.c_str() + 9);
+	const size_t p = resp.find("\r\n\r\n");
+	if (p != std::string::npos) {
+		r.head = resp.substr(0u, p);
+		r.body = resp.substr(p + 4u);
+	}
+	return r;
+}
+
+JsonValue parse_json(const std::string &text)
+{
+	JsonValue j;
+	if (json_parse(text, j) != 0)
+		return JsonValue(nullptr);
+	return j;
+}
+
+const JsonValue *dig(const JsonValue &root, std::initializer_list<const char *> path)
+{
+	const JsonValue *cur = &root;
+	for (const char *key : path) {
+		cur = cur->find(key);
+		if (!cur)
+			return nullptr;
+	}
+	return cur;
+}
+
+std::string json_str(const JsonValue *v)
+{
+	return (v && v->is_string()) ? v->as_string() : std::string();
+}
+
+struct Health {
+	int         code = 0;
+	std::string status;
+	std::string model;
+};
+
+Health health(uint16_t port, const char *path = "/health")
+{
+	const HttpResult r = call(port, "GET", path);
+	const JsonValue  j = parse_json(r.body);
+	Health           h;
+	h.code   = r.status;
+	h.status = json_str(j.find("status"));
+	h.model  = json_str(j.find("model"));
+	return h;
+}
+
+/* data[0].cinder.status.<key> of GET /v1/status. */
+const JsonValue *status_field(const JsonValue &root, const char *key)
+{
+	const JsonValue *data = root.find("data");
+	if (!data || !data->is_array() || data->as_array().empty())
+		return nullptr;
+	return dig(data->as_array()[0], {"cinder", "status", key});
+}
+
+std::string status_phase(uint16_t port, const std::string &headers = "")
+{
+	const JsonValue j = parse_json(call(port, "GET", "/v1/status", "", headers).body);
+	return json_str(status_field(j, "phase"));
+}
+
+template <typename Pred>
+bool wait_until(int timeout_ms, Pred pred)
+{
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	for (;;) {
+		if (pred())
+			return true;
+		if (std::chrono::steady_clock::now() >= deadline)
+			return false;
+		usleep(20000);
+	}
+}
+
+bool wait_for_health(uint16_t port, const char *want, int timeout_ms)
+{
+	return wait_until(timeout_ms, [&]() { return health(port).status == want; });
+}
+
+HttpResult release(uint16_t port, const std::string &headers = "")
+{
+	return call(port, "POST", "/v1/memory/release", "", headers);
+}
+
+const char *const kChatBody =
+	R"({"model":"idle-q35","messages":[{"role":"system","content":"abc"},{"role":"user","content":"def"}],"max_tokens":6,"temperature":0})";
+
+HttpResult chat(uint16_t port, const std::string &headers = "", const std::string &body = kChatBody)
+{
+	return call(port, "POST", "/v1/chat/completions", body, headers);
+}
+
+std::string chat_text(const HttpResult &r)
+{
+	const JsonValue  j       = parse_json(r.body);
+	const JsonValue *choices = j.find("choices");
+	if (!choices || !choices->is_array() || choices->as_array().empty())
+		return "";
+	return json_str(dig(choices->as_array()[0], {"message", "content"}));
+}
+
+int64_t cached_tokens(const HttpResult &r)
+{
+	const JsonValue  j  = parse_json(r.body);
+	const JsonValue *ct = dig(j, {"usage", "prompt_tokens_details", "cached_tokens"});
+	return ct ? ct->as_int() : 0;
+}
+
+ServerOptions base_opts(const fs::path &model)
+{
+	ServerOptions s;
+	s.host                  = "127.0.0.1";
+	s.port                  = 0u;
+	s.model_alias           = "idle-q35";
+	s.scope_dir             = g_scope_dir.string();
+	s.engine.model_path     = model.string();
+	s.engine.mode           = g_exec_mode;
+	s.engine.context_len    = 1024u;
+	s.engine.max_tokens     = 8u;
+	s.engine.max_batch_size = 2u;
+	s.engine.prefill_chunk  = 64u;
+	s.engine.temperature    = 0.0f;
+	return s;
+}
+
+bool start_ready(CinderServer &srv, const ServerOptions &so, std::string &err)
+{
+	return srv.start(so, &err) == 0 && srv.wait_ready(20000u, &err) == 0;
+}
+
+/* A deadlocked stop() must fail the run, not wedge it: the stuck thread cannot be joined, so exit. */
+void stop_or_exit(CinderServer &srv, const char *what)
+{
+	auto done = std::make_shared<std::promise<void>>();
+	auto fut  = done->get_future();
+	std::thread([&srv, done]() {
+		srv.stop();
+		done->set_value();
+	}).detach();
+	if (fut.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+		std::fprintf(stderr, "[FAIL] stop() did not return within 30 s (%s)\n", what);
+		std::fflush(stderr);
+		std::_Exit(1);
+	}
+}
+
+/* ---- tests ---- */
+
+void test_idle_release_duration_syntax()
+{
+	struct Case {
+		const char *text;
+		bool        ok;
+		uint32_t    secs;
+	};
+	static const Case cases[] = {
+		{"off", true, 0u},      {"OFF", true, 0u},     {"0", true, 0u},         {"0s", true, 0u},
+		{"600", true, 600u},    {"90s", true, 90u},    {"10m", true, 600u},     {"1.5h", true, 5400u},
+		{"0.5m", true, 30u},    {"2H", true, 7200u},   {"", false, 0u},         {"-5", false, 0u},
+		{"abc", false, 0u},     {"10x", false, 0u},    {"m", false, 0u},        {"1e3", false, 0u},
+		{"nan", false, 0u},     {"inf", false, 0u},    {"0.2s", false, 0u},     {"1..5s", false, 0u},
+		{"1.", false, 0u},      {".5s", false, 0u},    {"10 m", false, 0u},     {"99999999999", false, 0u},
+		{"2000000h", false, 0u},
+	};
+	for (const Case &c : cases) {
+		uint32_t   secs = 777u;
+		const bool ok   = parse_idle_release_duration(c.text, secs);
+		CHECK(ok == c.ok, std::string("--idle-release '") + c.text + "' accepted=" + (ok ? "yes" : "no"));
+		CHECK(!ok || secs == c.secs,
+		      std::string("--idle-release '") + c.text + "' parsed as " + std::to_string(secs) + " s");
+		CHECK(ok || secs == 777u, std::string("a rejected value must not touch the output: '") + c.text + "'");
+	}
+	std::printf("[PASS] idle_release_duration_syntax (off / seconds / s / m / h, malformed and overflowing values rejected)\n");
+}
+
+void test_port_file(const fs::path &model, const fs::path &scratch)
+{
+	const fs::path dir = scratch / "ports";
+	fs::create_directories(dir);
+	const fs::path    port_file = dir / "child.port";
+	const std::string tmp_file  = port_file.string() + ".tmp";
+
+	/* A stale file from a crashed predecessor is replaced, never rewritten in place. */
+	write_text(port_file, "stale\n");
+	struct stat before{};
+	CHECK(::stat(port_file.c_str(), &before) == 0, "stat of the stale port file");
+
+	ServerOptions so = base_opts(model);
+	so.port_file     = port_file.string();
+	CinderServer srv;
+	std::string  err;
+	CHECK(srv.start(so, &err) == 0, err);
+	const uint16_t port = srv.bound_port();
+	CHECK(port > 0u, "ephemeral bound_port must be > 0");
+
+	/* Published as soon as the socket listens, i.e. before the model finishes loading. */
+	CHECK(fs::exists(port_file), "the port file must exist once start() returns");
+	CHECK(read_file(port_file) == std::to_string(port) + "\n", "port file content: '" + read_file(port_file) + "'");
+	struct stat after{};
+	CHECK(::stat(port_file.c_str(), &after) == 0, "stat of the port file");
+	CHECK((after.st_mode & 0777) == 0600, "port file must be owner-only (0600)");
+	CHECK(after.st_ino != before.st_ino, "the port file must be swapped in by rename, not rewritten in place");
+	CHECK(!fs::exists(tmp_file), "no temp file may be left behind");
+
+	/* A supervisor that only knows the file reaches the server through it. */
+	CHECK(srv.wait_ready(20000u, &err) == 0, err);
+	const int advertised = std::atoi(read_file(port_file).c_str());
+	CHECK(advertised == static_cast<int>(port) && health(static_cast<uint16_t>(advertised)).status == "ok",
+	      "the advertised port must serve /health");
+
+	/* A second server that fails to bind must not delete the first one's port file. */
+	{
+		ServerOptions clash = so;
+		clash.port          = port;
+		CinderServer second;
+		std::string  err2;
+		CHECK(second.start(clash, &err2) != 0, "binding an address that is already listening must fail");
+		CHECK(read_file(port_file) == std::to_string(port) + "\n",
+		      "a server that never started must not touch the port file: '" + read_file(port_file) + "'");
+	}
+
+	srv.stop();
+	CHECK(!fs::exists(port_file), "stop() must remove the port file");
+	CHECK(!fs::exists(tmp_file), "stop() must leave no temp file");
+
+	/* A port file that cannot be written fails start(): a supervisor would otherwise wait on it forever. */
+	ServerOptions bad = base_opts(model);
+	bad.port_file     = (scratch / "no-such-dir" / "child.port").string();
+	CinderServer unwritable;
+	std::string  err3;
+	CHECK(unwritable.start(bad, &err3) != 0, "an unwritable --port-file must fail start()");
+	CHECK(err3.find("port file") != std::string::npos, "the error must name the port file: '" + err3 + "'");
+	std::printf("[PASS] port_file (atomic 0600 publish after listen, untouched by a failed start, removed on stop, unwritable path fails)\n");
+}
+
+void test_memory_release_lifecycle(const fs::path &model, const fs::path &scratch)
+{
+	const std::string key       = "idle-release-key-01";
+	const std::string auth      = "Authorization: Bearer " + key + "\r\n";
+	const fs::path    port_file = scratch / "lifecycle.port";
+
+	ServerOptions so = base_opts(model);
+	so.api_key       = key;
+	so.port_file     = port_file.string();
+	CinderServer srv;
+	std::string  err;
+	CHECK(start_ready(srv, so, err), err);
+	const uint16_t port = srv.bound_port();
+	const fs::path weights = model / "model.safetensors";
+	CHECK(json_str(parse_json(call(port, "GET", "/health").body).find("mode")) == exec_mode_name(g_exec_mode),
+	      "the scenarios must run on the backend that was asked for");
+
+	/* 1. Resident: a generation, and the same request again is served from the prefix cache. */
+	const HttpResult cold = chat(port, auth);
+	CHECK(cold.status == 200, "chat while resident: " + cold.head);
+	const std::string cold_text = chat_text(cold);
+	CHECK(cached_tokens(cold) == 0, "the first request cannot hit the prefix cache");
+	const HttpResult warm = chat(port, auth);
+	CHECK(warm.status == 200 && cached_tokens(warm) > 0, "the repeated request must hit the prefix cache");
+	CHECK(chat_text(warm) == cold_text, "a prefix-cache hit must not change the answer");
+	CHECK(file_is_mapped(weights), "a resident engine has its weights mapped");
+
+	/* 2. The release endpoint is behind the API key; a refused call leaves the engine resident. */
+	CHECK(release(port).status == 401, "release without a key must be 401");
+	CHECK(release(port, "Authorization: Bearer wrong-key\r\n").status == 401, "release with a wrong key must be 401");
+	CHECK(health(port).status == "ok", "an unauthenticated release must not release anything");
+	CHECK(call(port, "GET", "/v1/memory/release", "", auth).status == 405, "GET /v1/memory/release must be 405");
+
+	/* 3. With the key it releases. */
+	const HttpResult rel = release(port, auth);
+	CHECK(rel.status == 200, "authorized release: " + rel.head + " " + rel.body);
+	CHECK(rel.head.find("application/json") != std::string::npos, "release replies with JSON");
+	CHECK(json_str(parse_json(rel.body).find("status")) == "released", "release body: " + rel.body);
+
+	/* 4. Dormant, as seen from the outside. /health stays public; the model stays advertised. */
+	const Health h = health(port);
+	CHECK(h.code == 200 && h.status == "dormant" && h.model == "idle-q35",
+	      "/health while dormant: " + std::to_string(h.code) + " '" + h.status + "' '" + h.model + "'");
+	CHECK(health(port, "/v1/health").status == "dormant", "/v1/health while dormant");
+	CHECK(status_phase(port, auth) == "dormant", "/v1/status phase while dormant: " + status_phase(port, auth));
+	const HttpResult models = call(port, "GET", "/v1/models", "", auth);
+	CHECK(models.status == 200 && models.body.find("idle-q35") != std::string::npos,
+	      "a dormant model must stay advertised, it reloads on demand: " + models.body);
+	CHECK(call(port, "GET", "/metrics", "", auth).status == 200, "/metrics while dormant");
+	CHECK(health(port).status == "dormant", "read-only endpoints must not wake the engine");
+	CHECK(!file_is_mapped(weights), "a dormant engine must have released its weights: the model file is still mapped");
+
+	/* 5. Releasing a dormant server is idempotent. */
+	const HttpResult again = release(port, auth);
+	CHECK(again.status == 200 && json_str(parse_json(again.body).find("status")) == "released",
+	      "release while dormant: " + again.head + " " + again.body);
+
+	/* 6. The next request reloads transparently, into a rebuilt engine: same answer, empty prefix cache. */
+	const HttpResult reloaded = chat(port, auth);
+	CHECK(reloaded.status == 200, "chat while dormant: " + reloaded.head + " " + reloaded.body);
+	CHECK(chat_text(reloaded) == cold_text, "the reloaded engine must answer exactly as before");
+	CHECK(cached_tokens(reloaded) == 0, "a reloaded engine starts with an empty prefix cache");
+	CHECK(health(port).status == "ok", "/health after the wake: " + health(port).status);
+	CHECK(file_is_mapped(weights), "a reloaded engine maps its weights again");
+	CHECK(wait_until(5000, [&]() { return status_phase(port, auth) == "idle"; }),
+	      "/v1/status phase after the wake: " + status_phase(port, auth));
+	const HttpResult rewarmed = chat(port, auth);
+	CHECK(rewarmed.status == 200 && cached_tokens(rewarmed) > 0, "the prefix cache works again after a reload");
+
+	/* 7. stop() while dormant is clean and removes the port file. */
+	CHECK(release(port, auth).status == 200, "release before stop");
+	CHECK(fs::exists(port_file), "the port file stays while the server is dormant");
+	stop_or_exit(srv, "dormant");
+	CHECK(!fs::exists(port_file), "stop() while dormant must remove the port file");
+	std::printf("[PASS] memory_release_lifecycle (401/405, 200 released, dormant health/status/models, idempotent, "
+		    "reload with a rebuilt engine, stop while dormant)\n");
+}
+
+void test_wake_on_every_inference_endpoint(const fs::path &model)
+{
+	CinderServer srv;
+	std::string  err;
+	CHECK(start_ready(srv, base_opts(model), err), err);
+	const uint16_t port = srv.bound_port();
+
+	struct Endpoint {
+		const char *path;
+		std::string body;
+		const char *needle;
+	};
+	const Endpoint endpoints[] = {
+		{"/v1/chat/completions", kChatBody, "\"object\":\"chat.completion\""},
+		{"/v1/completions", R"({"model":"idle-q35","prompt":"abc","max_tokens":3,"temperature":0})", "\"object\":\"text_completion\""},
+		{"/v1/embeddings", R"({"model":"idle-q35","input":"abcdef"})", "\"object\":\"embedding\""},
+		{"/v1/messages", R"({"model":"idle-q35","max_tokens":4,"messages":[{"role":"user","content":"abc"}]})", "\"type\":\"message\""},
+		{"/v1/responses", R"({"model":"idle-q35","max_output_tokens":8,"temperature":0,"input":"abc"})", "\"object\":\"response\""},
+	};
+	for (const Endpoint &e : endpoints) {
+		CHECK(release(port).status == 200, std::string("release before ") + e.path);
+		CHECK(health(port).status == "dormant", std::string("dormant before ") + e.path);
+		const HttpResult r = call(port, "POST", e.path, e.body);
+		CHECK(r.status == 200 && r.body.find(e.needle) != std::string::npos,
+		      std::string(e.path) + " must reload the engine and be served: " + r.head + " " + r.body.substr(0u, 200u));
+		CHECK(health(port).status == "ok", std::string(e.path) + " must leave the engine resident");
+	}
+	srv.stop();
+	std::printf("[PASS] wake_on_every_inference_endpoint (chat, completions, embeddings, messages, responses reload a dormant engine)\n");
+}
+
+void test_concurrent_requests_share_one_wake(const fs::path &model)
+{
+	CinderServer srv;
+	std::string  err;
+	CHECK(start_ready(srv, base_opts(model), err), err);
+	const uint16_t port = srv.bound_port();
+	const std::string expected = chat_text(chat(port));
+	CHECK(!expected.empty() || chat(port).status == 200, "baseline chat");
+
+	for (int round = 0; round < 3; round++) {
+		CHECK(release(port).status == 200, "release before the concurrent wake");
+		constexpr size_t        kN = 6u;
+		std::vector<HttpResult> results(kN);
+		std::vector<std::thread> ths;
+		for (size_t i = 0u; i < kN; i++)
+			ths.emplace_back([&, i]() { results[i] = chat(port); });
+		for (auto &t : ths)
+			t.join();
+		for (size_t i = 0u; i < kN; i++) {
+			CHECK(results[i].status == 200,
+			      "request " + std::to_string(i) + " racing the wake: " + results[i].head + " " + results[i].body);
+			CHECK(chat_text(results[i]) == expected, "request " + std::to_string(i) + " answered differently after the wake");
+		}
+		CHECK(health(port).status == "ok", "resident after the concurrent wake");
+	}
+	srv.stop();
+	std::printf("[PASS] concurrent_requests_share_one_wake (6 requests racing a reload are all served, 3 rounds)\n");
+}
+
+int open_stream(uint16_t port, const std::string &body)
+{
+	int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0)
+		return -1;
+	struct sockaddr_in sa{};
+	sa.sin_family = AF_INET;
+	sa.sin_port   = htons(port);
+	inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+	if (::connect(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) != 0) {
+		::close(fd);
+		return -1;
+	}
+	struct timeval tv{};
+	tv.tv_sec = 60;
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	const std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+				"Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+	(void)::send(fd, req.data(), req.size(), 0);
+	return fd;
+}
+
+bool recv_until(int fd, std::string &acc, const char *needle)
+{
+	char buf[4096];
+	while (acc.find(needle) == std::string::npos) {
+		ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+		if (n <= 0)
+			return false;
+		acc.append(buf, static_cast<size_t>(n));
+	}
+	return true;
+}
+
+void test_release_refused_while_generating(const fs::path &model)
+{
+	ServerOptions so      = base_opts(model);
+	so.engine.context_len = 2048u;
+	CinderServer srv;
+	std::string  err;
+	CHECK(start_ready(srv, so, err), err);
+	const uint16_t port = srv.bound_port();
+
+	/* A generation that is still streaming must refuse the release (409) and run to completion unharmed. If the
+	 * stream finishes before the release lands (the release then succeeds), retry with a longer generation. */
+	bool refused = false;
+	for (uint32_t max_tokens : {600u, 1200u, 1900u}) {
+		const std::string body =
+			R"({"model":"idle-q35","messages":[{"role":"user","content":"abc"}],"max_tokens":)" +
+			std::to_string(max_tokens) + R"(,"temperature":0,"stream":true})";
+		const int fd = open_stream(port, body);
+		CHECK(fd >= 0, "connect for the streaming request");
+		std::string acc;
+		CHECK(recv_until(fd, acc, "chat.completion.chunk"), "the stream must start: " + acc.substr(0u, 200u));
+		const HttpResult rel = release(port);
+		if (rel.status == 409) {
+			refused = true;
+			CHECK(rel.body.find("requests are active") != std::string::npos, "409 body: " + rel.body);
+			CHECK(rel.head.find("application/json") != std::string::npos, "409 replies with JSON");
+			CHECK(health(port).status == "ok", "a refused release must leave the engine resident");
+			CHECK(recv_until(fd, acc, "data: [DONE]"), "the in-flight stream must finish after a refused release");
+			::close(fd);
+			break;
+		}
+		::close(fd);
+		CHECK(rel.status == 200, "release against a finished stream: " + rel.head);
+	}
+	CHECK(refused, "could not keep a generation running long enough to observe the 409");
+
+	/* Once nothing is generating, the release goes through. */
+	CHECK(wait_until(10000, [&]() { return status_phase(port) == "idle"; }), "idle after the stream: " + status_phase(port));
+	const HttpResult rel = release(port);
+	CHECK(rel.status == 200 && health(port).status == "dormant", "release when idle: " + rel.head + " " + rel.body);
+	srv.stop();
+	std::printf("[PASS] release_refused_while_generating (409 mid-stream, stream completes, release succeeds once idle)\n");
+}
+
+void test_idle_release_timer(const fs::path &model)
+{
+	/* The documented example: --idle-release 1, then no traffic. */
+	{
+		ServerOptions so    = base_opts(model);
+		so.idle_release_sec = 1u;
+		CinderServer srv;
+		std::string  err;
+		CHECK(start_ready(srv, so, err), err);
+		const uint16_t port = srv.bound_port();
+		const fs::path weights = model / "model.safetensors";
+
+		const HttpResult first = chat(port);
+		CHECK(first.status == 200, "chat before the idle limit: " + first.head);
+		const std::string answer = chat_text(first);
+		const auto        quiet_from = std::chrono::steady_clock::now();
+		/* Monitoring is not activity: polling /v1/status and /metrics all the while must not keep the engine awake. */
+		const bool released = wait_until(20000, [&]() {
+			(void)call(port, "GET", "/v1/status");
+			(void)call(port, "GET", "/metrics");
+			return health(port).status == "dormant";
+		});
+		CHECK(released, "an idle server must release its engine even while monitoring polls it; /health: " +
+				health(port).status);
+		const auto released_after = std::chrono::duration_cast<std::chrono::milliseconds>(
+						    std::chrono::steady_clock::now() - quiet_from).count();
+		CHECK(released_after >= 700, "the engine must not be released before the idle limit; released after " +
+					     std::to_string(released_after) + " ms");
+		CHECK(status_phase(port) == "dormant", "/v1/status phase after the idle release");
+		CHECK(!file_is_mapped(weights), "an idle-released engine must have unmapped its weights");
+
+		const HttpResult woken = chat(port);
+		CHECK(woken.status == 200 && chat_text(woken) == answer, "the request after an idle release is served: " + woken.head);
+		CHECK(health(port).status == "ok", "resident after the wake");
+		CHECK(file_is_mapped(weights), "a woken engine maps its weights again");
+		CHECK(wait_for_health(port, "dormant", 20000), "the woken engine is released again once idle");
+		srv.stop();
+	}
+
+	/* Traffic keeps the engine resident: requests more often than the limit never let it go dormant. */
+	{
+		ServerOptions so    = base_opts(model);
+		so.idle_release_sec = 3u;
+		CinderServer srv;
+		std::string  err;
+		CHECK(start_ready(srv, so, err), err);
+		const uint16_t port = srv.bound_port();
+		for (int i = 0; i < 9; i++) { /* ~4.5 s of traffic, well past the 3 s limit */
+			CHECK(chat(port).status == 200, "chat under steady traffic");
+			CHECK(health(port).status == "ok", "the engine must stay resident while requests keep arriving (round " +
+							   std::to_string(i) + ")");
+			usleep(500000);
+		}
+		CHECK(wait_for_health(port, "dormant", 20000), "release once the traffic stops");
+		srv.stop();
+	}
+	std::printf("[PASS] idle_release_timer (--idle-release 1 releases and wakes; steady traffic never releases)\n");
+}
+
+void test_status_polling_races_release_cycle(const fs::path &model)
+{
+	CinderServer srv;
+	std::string  err;
+	CHECK(start_ready(srv, base_opts(model), err), err);
+	const uint16_t port = srv.bound_port();
+
+	std::atomic<bool>     stop_pollers{false};
+	std::atomic<uint32_t> bad{0u};
+	std::mutex            bad_mu;
+	std::string           first_bad;
+	auto poller = [&](const char *path) {
+		const bool is_health = std::strcmp(path, "/health") == 0;
+		while (!stop_pollers.load(std::memory_order_acquire)) {
+			const HttpResult r = call(port, "GET", path);
+			/* /health is 503 for the instants the engine is unloading or reloading; the rest never fail. */
+			if (r.status == 200 || (is_health && r.status == 503))
+				continue;
+			bad.fetch_add(1u, std::memory_order_relaxed);
+			std::lock_guard<std::mutex> lk(bad_mu);
+			if (first_bad.empty())
+				first_bad = std::string(path) + " -> " + std::to_string(r.status);
+		}
+	};
+	std::vector<std::thread> pollers;
+	for (const char *path : {"/v1/status", "/metrics", "/health", "/v1/models"})
+		pollers.emplace_back(poller, path);
+
+	uint32_t    released = 0u;
+	bool        served   = true;
+	std::string first_failure;
+	for (int cycle = 0; cycle < 6; cycle++) {
+		HttpResult rel;
+		for (int attempt = 0; attempt < 100; attempt++) { /* a poll mid-flight can refuse a release; retry */
+			rel = release(port);
+			if (rel.status == 200)
+				break;
+			usleep(10000);
+		}
+		if (rel.status == 200)
+			released++;
+		const HttpResult c = chat(port);
+		if (c.status != 200 && served) {
+			served        = false;
+			first_failure = c.head + " " + c.body;
+		}
+	}
+	stop_pollers.store(true, std::memory_order_release);
+	for (auto &t : pollers)
+		t.join();
+
+	CHECK(served, "every request must be served across the release / reload cycles: " + first_failure);
+	CHECK(bad.load() == 0u, "status endpoints must never fail while the engine is released and reloaded: " + first_bad);
+	CHECK(released >= 3u, "the cycles must actually release the engine, released " + std::to_string(released) + " of 6");
+	srv.stop();
+	std::printf("[PASS] status_polling_races_release_cycle (/v1/status, /metrics, /health, /v1/models polled through 6 release + reload cycles)\n");
+}
+
+void test_stop_during_wake(const fs::path &model)
+{
+	for (int i = 0; i < 4; i++) {
+		CinderServer srv;
+		std::string  err;
+		CHECK(start_ready(srv, base_opts(model), err), err);
+		const uint16_t port = srv.bound_port();
+		CHECK(release(port).status == 200, "release before the wake");
+
+		std::atomic<int> status{-1};
+		std::thread      client([&]() { status.store(chat(port).status); });
+		usleep(static_cast<useconds_t>(i) * 4000u); /* stop before, during and after the reload */
+		stop_or_exit(srv, "while a request wakes the engine");
+		client.join();
+		const int s = status.load();
+		CHECK(s == 200 || s == 503 || s == 0, "the request racing stop() ended with status " + std::to_string(s));
+	}
+	std::printf("[PASS] stop_during_wake (stop() never hangs while a request is reloading the engine)\n");
+}
+
+void test_requests_race_release_loop(const fs::path &model)
+{
+	CinderServer srv;
+	std::string  err;
+	CHECK(start_ready(srv, base_opts(model), err), err);
+	const uint16_t port = srv.bound_port();
+
+	std::atomic<bool>     done{false};
+	std::atomic<uint32_t> chats_ok{0u}, chats_bad{0u}, releases_ok{0u}, other_bad{0u};
+	std::mutex            note_mu;
+	std::string           first_bad;
+	auto note = [&](const std::string &what) {
+		std::lock_guard<std::mutex> lk(note_mu);
+		if (first_bad.empty())
+			first_bad = what;
+	};
+
+	/* Two clients chat with short idle gaps while one thread releases in a tight loop and one polls the status
+	 * endpoints: requests keep landing on an engine that is unloading, dormant, or reloading. */
+	std::vector<std::thread> ths;
+	for (uint32_t t = 0u; t < 2u; t++) {
+		ths.emplace_back([&, t]() {
+			std::mt19937 rng(100u + t);
+			while (!done.load(std::memory_order_acquire)) {
+				const HttpResult r = chat(port);
+				if (r.status == 200) {
+					chats_ok.fetch_add(1u);
+				} else {
+					chats_bad.fetch_add(1u);
+					note("chat -> " + std::to_string(r.status) + " " + r.body.substr(0u, 120u));
+				}
+				usleep(rng() % 15000u);
+			}
+		});
+	}
+	ths.emplace_back([&]() {
+		while (!done.load(std::memory_order_acquire)) {
+			const HttpResult r = release(port);
+			if (r.status == 200) {
+				releases_ok.fetch_add(1u);
+			} else if (r.status != 409) {
+				other_bad.fetch_add(1u);
+				note("release -> " + std::to_string(r.status) + " " + r.body.substr(0u, 120u));
+			}
+			usleep(3000);
+		}
+	});
+	ths.emplace_back([&]() {
+		while (!done.load(std::memory_order_acquire)) {
+			for (const char *path : {"/v1/status", "/metrics", "/health", "/v1/models"}) {
+				const HttpResult r = call(port, "GET", path);
+				if (r.status != 200 && !(r.status == 503 && std::strcmp(path, "/health") == 0)) {
+					other_bad.fetch_add(1u);
+					note(std::string(path) + " -> " + std::to_string(r.status));
+				}
+			}
+			usleep(1000);
+		}
+	});
+	std::this_thread::sleep_for(std::chrono::seconds(4));
+	done.store(true, std::memory_order_release);
+	for (auto &t : ths)
+		t.join();
+
+	CHECK(chats_bad.load() == 0u, "every request racing a release must be served: " + first_bad);
+	CHECK(other_bad.load() == 0u, "a release answers 200 or 409 and the status endpoints never fail: " + first_bad);
+	CHECK(releases_ok.load() >= 2u, "the loop must actually release the engine, it did " + std::to_string(releases_ok.load()) + " times");
+	CHECK(chats_ok.load() >= 10u, "the loop must actually serve requests, it served " + std::to_string(chats_ok.load()));
+	stop_or_exit(srv, "after requests raced releases");
+	std::printf("[PASS] requests_race_release_loop (%u requests served across %u releases, no failures)\n",
+		    chats_ok.load(), releases_ok.load());
+}
+
+void test_failed_reload_is_reported(const fs::path &model, const fs::path &scratch)
+{
+	const fs::path  doomed = scratch / "doomed-model";
+	std::error_code ec;
+	fs::remove_all(doomed, ec);
+	fs::copy(model, doomed, fs::copy_options::recursive, ec);
+	CHECK(!ec, "copy of the tiny model: " + ec.message());
+
+	CinderServer srv;
+	std::string  err;
+	CHECK(start_ready(srv, base_opts(doomed), err), err);
+	const uint16_t port = srv.bound_port();
+	CHECK(release(port).status == 200, "release before the weights vanish");
+	fs::remove(doomed / "model.safetensors", ec); /* the weights vanish while the engine is dormant */
+	CHECK(!ec, "removing the weights: " + ec.message());
+
+	const HttpResult r = chat(port);
+	CHECK(r.status == 503 && r.body.find("server not ready: ") != std::string::npos,
+	      "a request whose reload fails is refused with the load error: " + r.head + " " + r.body);
+	const Health h = health(port);
+	CHECK(h.code == 500 && h.status == "error", "/health after a failed reload: " + std::to_string(h.code) + " '" + h.status + "'");
+	CHECK(chat(port).status == 503, "a server whose reload failed keeps refusing requests");
+	CHECK(release(port).status == 503, "a failed server has nothing to release");
+	/* cinder-serve watches for exactly this to exit, so a supervisor restarts it. */
+	std::string werr;
+	CHECK(srv.wait_ready(1u, &werr) == -EIO && !werr.empty(), "wait_ready after a failed reload: '" + werr + "'");
+	stop_or_exit(srv, "after a failed reload");
+	std::printf("[PASS] failed_reload (the waiting request gets the load error, /health reports it, wait_ready fails)\n");
+}
+
+} /* namespace */
+
+int main(int argc, char **argv)
+{
+	for (int i = 1; i < argc; i++) {
+		if (std::strcmp(argv[i], "--metal") == 0)
+			g_exec_mode = ExecMode::SingleMetal;
+	}
+	std::signal(SIGPIPE, SIG_IGN);
+
+	const fs::path tmp_dir = fs::temp_directory_path() / ("cinder_idle_release_test_" + std::to_string(getpid()));
+	fs::remove_all(tmp_dir);
+	struct TmpDirGuard {
+		const fs::path &dir;
+		~TmpDirGuard()
+		{
+			std::error_code ec;
+			fs::remove_all(dir, ec);
+		}
+	} tmp_guard{tmp_dir};
+
+	/* Keep every server off the user's live scope store. */
+	g_scope_dir = tmp_dir / "scope";
+	fs::create_directories(g_scope_dir);
+	::setenv("CINDER_SCOPE_DIR", g_scope_dir.c_str(), 1);
+
+	const fs::path model = tmp_dir / "q35";
+	create_tiny_qwen35_dir(model);
+
+	test_idle_release_duration_syntax();
+	test_port_file(model, tmp_dir);
+	test_memory_release_lifecycle(model, tmp_dir);
+	test_wake_on_every_inference_endpoint(model);
+	test_concurrent_requests_share_one_wake(model);
+	test_release_refused_while_generating(model);
+	test_idle_release_timer(model);
+	test_status_polling_races_release_cycle(model);
+	test_stop_during_wake(model);
+	test_requests_race_release_loop(model);
+	test_failed_reload_is_reported(model, tmp_dir);
+
+	if (g_fails != 0) {
+		std::fprintf(stderr, "test_server_idle_release: %d FAILURES\n", g_fails);
+		return 1;
+	}
+	std::printf("test_server_idle_release: ALL TESTS PASSED\n");
+	return 0;
+}
