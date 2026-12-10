@@ -22,6 +22,11 @@ Common server flags:
 | --- | --- | --- |
 | `--host <addr>` | `127.0.0.1` | Listen address. Logs a startup warning if non-loopback without an API key. |
 | `--port <port>` | `18080` | Listen port. |
+| `--mode <mode>` | `single-metal` | Execution mode (`auto`, `single-hip`, `single-metal`, `layer-split`, `expert-split`, `speculative`, `prefill-decode`, `single-cpu`). |
+| `--auto-policy <policy>` | `hip-first` | Placement policy for `--mode auto` (`hip-first`, `metal-first`, `balanced`, `hip-only`, `metal-only`). |
+| `--estimate-only` | off | Print the zero-GPU fit plan and estimated Metal/R9700 memory footprint, then exit without loading weights. |
+| `--idle-release <dur>` | `off` | Unload weights into `dormant` state after inactivity (`off`, seconds, `90s`, `10m`, `1.5h`); transparently reloads on next request. |
+| `--port-file <path>` | unset | Atomically write the bound TCP port after `listen()` and unlink it on shutdown (useful with `--port 0`). |
 | `--api-key <secret>` | `$CINDER_API_KEY` | Require `Authorization: Bearer <key>` or `X-Api-Key: <key>` (prefer `$CINDER_API_KEY` so secrets stay out of `ps`). |
 | `--cors-origin <origins>` | `$CINDER_CORS_ORIGIN` or loopback only | Allowed CORS origin(s) for `/v1/*`: `*` or comma-separated `http(s)` origins. Never applies to `/scope/*`. |
 | `--max-batch-size <N>` | `4` (`1` for `prefill-decode`) | Concurrent batch slots (`1..16`). |
@@ -40,7 +45,7 @@ Run `cinder serve --help` for the complete flag list.
 
 | Endpoint | Description |
 | --- | --- |
-| `GET /health` | Returns `503` while loading and `200` once ready (always public). |
+| `GET /health` | Returns `503` while loading, `200` (`"status":"ok"`) once ready, or `200` (`"status":"dormant"`) after idle memory release (always public). |
 | `GET /v1/models` | OpenAI model listing. |
 | `POST /v1/chat/completions` | Streaming SSE and non-streaming chat completions (`<think>` → `reasoning_content`, `stream_options.include_usage`, `frequency_penalty`, `presence_penalty`, `logit_bias`, `logprobs`/`top_logprobs`, tool calling, structured outputs). |
 | `POST /v1/completions` | Text completions (`frequency_penalty`, `presence_penalty`, `logit_bias`, integer `logprobs`). |
@@ -48,6 +53,7 @@ Run `cinder serve --help` for the complete flag list.
 | `POST /v1/messages` | Anthropic Messages API adapter (streaming SSE and non-streaming, thinking blocks, tool definitions and `tool_use`/`tool_result` mapping). |
 | `POST /v1/responses` | Stateless OpenAI Responses API adapter (streaming SSE and non-streaming, `instructions`, multi-item `input` with `reasoning` and `function_call`/`function_call_output`, function tools, structured outputs; `previous_response_id` is not stored). |
 | `GET /v1/status` | Runtime status including `cinder.batch` and `cinder.kv_pool`. |
+| `POST /v1/memory/release` | Releases loaded model memory into `dormant` state when idle (API-key gated; returns `409` while requests are active). |
 | `GET /metrics` | Prometheus metrics (`cinder_serve_batch_size`, `cinder_serve_kv_blocks_*`, `cinder_serve_kv_shared_hits_total`, `cinder_serve_kv_preemptions_total`, `cinder_serve_constrained_requests_total`, `cinder_serve_tool_calls_total`, and more). |
 | `/scope/api/*` | Loopback-only Cinder Scope interpretability API (see [docs/SCOPE.md](SCOPE.md)). |
 
@@ -83,6 +89,63 @@ curl -s http://127.0.0.1:18080/v1/chat/completions -H 'Content-Type: application
 - **Supported JSON Schema subset:** `type` (including type arrays), `properties` / `required` / `additionalProperties`, `items` / `prefixItems` / `minItems` / `maxItems`, `enum` / `const`, `anyOf` / `oneOf` (treated as `anyOf`, up to 256 branches; sibling keywords apply to every branch), `allOf` (merged: types intersected, bounds tightened), local `$ref` (including recursive `#/$defs/...`), `nullable`, string `minLength` / `maxLength` and `pattern` (a bounded ECMA-262 regular subset with unanchored JSON Schema semantics; backreferences, lookarounds, and `\b` / `\B` are rejected), integer and `number` `minimum` / `maximum` / `exclusiveMinimum` / `exclusiveMaximum` (Draft-04 boolean and Draft-07+ numeric forms) as exact fixed-decimal bounds within ±9e15 and up to 12 fractional digits, bounded rational or decimal `multipleOf` (`p / 10^s` with `p <= 1000` and `s <= 6`), object constraints `propertyNames`, `patternProperties` (up to 8 patterns), `minProperties` / `maxProperties` (`0..32`), and `dependentRequired`, array `contains` / `minContains` / `maxContains` (`0..16`), and discriminated `if` / `then` / `else` (the `if` schema must be a discriminable object test on `properties` / `required`).
 - **Property ordering & rejection:** Properties are generated in schema order, and objects declaring `properties` allow no extra keys unless `additionalProperties` permits them. `format` and annotations are ignored. Unenforceable or over-ambiguous schemas (`uniqueItems: true`, `not`, `dependentSchemas`, `unevaluatedItems`, non-discriminable `if`/`then`/`else`, or excessive ambiguous `anyOf` branches) are rejected with `400`. Schemas that exceed the decoder's parse-state limit during generation fail with `500` (streaming ends without `[DONE]`).
 - **Speculation & batching:** Constrained requests support both solo speculative decoding (with zero-allocation grammar checkpoint rollback) and concurrent batched decode (auto-switching when concurrency `>= 2`), preserving grammar state through preemption and releasing it on completion or cancellation.
+
+## Multi-Model Router (`cinder serve --router`)
+
+`cinder serve --router` runs a native HTTP/SSE reverse proxy and supervisor managing isolated loopback `cinder-serve` child processes across independent Apple Silicon Metal and AMD R9700 HIP VRAM pools.
+
+```sh
+# Zero-config cache-backed router (discovers ~/.cache/cinder/models)
+cinder serve --router --port 18080 --auto-policy hip-first
+
+# Config-driven router with pinned models, LRU eviction, and zero-reload <model>:<profile> presets
+cinder serve --router --router-config ~/.config/cinder/router.toml --port 18080
+```
+
+### Example `router.toml`
+
+```toml
+[router]
+host = "127.0.0.1"
+port = 18080
+auto_policy = "hip-first"
+max_loaded = 4
+idle_ttl = "10m"
+discover_cache = true
+
+[[models]]
+id = "coder"
+model = "mlx-community/Qwen3-8B-4bit"
+aliases = ["qwen-coder"]
+mode = "auto"           # auto | single-hip | single-metal | layer-split | expert-split | speculative | prefill-decode | single-cpu
+auto_policy = "hip-first"
+pin = true              # preloaded at startup; exempt from LRU eviction & idle TTL
+context_len = 8192
+kv_type = "q8_0"
+
+[models.profiles.fast]
+enable_thinking = false
+temperature = 0.2
+max_tokens = 1024
+
+[models.profiles.deep]
+enable_thinking = true
+temperature = 0.6
+```
+
+Requests targeting `coder:fast` or `qwen-coder:fast` route to the already-loaded `coder` child and overlay omitted sampling/thinking fields without reloading weights.
+
+### Router Endpoints & Lifecycle
+
+- **OpenAI / Anthropic proxy:** `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/messages`, `POST /v1/responses` (transparent SSE streaming with client-disconnect cancellation, automatic lazy load, and per-device LRU eviction of idle unpinned models).
+- **Model catalog:** `GET /v1/models` lists configured models, aliases, and `<id>:<profile>` / `<alias>:<profile>` virtual entries.
+- **Lifecycle & observability (API-key gated):**
+  - `POST /v1/models/load` (`{"model":"coder"}`) — pre-warm a model on its resolved device pool.
+  - `POST /v1/models/unload` (`{"model":"coder","force":false}`) — stop and release a model's child process.
+  - `POST /v1/memory/release` (`{"device":"all"|"metal"|"hip","include_pinned":false}`) — unload idle models on the requested device scope.
+  - `POST /v1/router/reload` (or `SIGHUP`) — atomically reload `router.toml` without dropping in-flight traffic.
+  - `GET /v1/status` and `GET /metrics` — live per-device pool usage, loaded/pinned slots, and load/eviction/request counters.
+- **Background service:** Install as a persistent LaunchAgent via `cinder service install --router --router-config ~/.config/cinder/router.toml --port 18080`.
 
 ## Example `llama-swap` Configuration
 

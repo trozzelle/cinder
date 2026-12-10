@@ -7,6 +7,7 @@
  * runs deterministically with zero GPU dependency and zero ASan/UBSan leaks.
  */
 #include "cli/cinder_router.h"
+#include "cli/cinder_service.h"
 #include "json.h"
 
 #include <arpa/inet.h>
@@ -1239,6 +1240,52 @@ bool test_router_cli_arg_parsing()
 	return true;
 }
 
+bool test_service_install_router_plist()
+{
+	ServiceInstallConfig cfg;
+	std::string err;
+	int rc = parse_service_install_args(
+		{"--router", "--router-config", "/tmp/router.toml", "--port", "18090", "--", "--max-loaded", "2"},
+		cfg, err);
+	CHECK(rc == 0, ("parse_service_install_args --router failed: " + err).c_str());
+	CHECK(cfg.router_mode, "router_mode must be true");
+	CHECK(cfg.router_config_path == "/tmp/router.toml", "router_config_path must match");
+	CHECK(cfg.listen_port == 18090u, "listen_port must be 18090");
+	CHECK(cfg.extra_server_args.size() == 2u && cfg.extra_server_args[0] == "--max-loaded",
+	      "extra_server_args preserved");
+
+	InstallPaths paths;
+	paths.bin_dir = "/opt/cinder/bin";
+	paths.libexec_dir = "/opt/cinder/libexec";
+	paths.exe_path = "/opt/cinder/bin/cinder";
+
+	std::string plist = render_cinder_serve_plist(paths, cfg, "/tmp/cinder-logs");
+	CHECK(plist.find("<string>/opt/cinder/bin/cinder</string>") != std::string::npos,
+	      "router plist must invoke bin/cinder");
+	CHECK(plist.find("<string>serve</string>") != std::string::npos,
+	      "router plist must pass serve subcommand");
+	CHECK(plist.find("<string>--router</string>") != std::string::npos,
+	      "router plist must pass --router");
+	CHECK(plist.find("<string>--router-config</string>\n\t\t<string>/tmp/router.toml</string>") != std::string::npos,
+	      "router plist must pass --router-config path");
+	CHECK(plist.find("<string>--port</string>\n\t\t<string>18090</string>") != std::string::npos,
+	      "router plist must pass --port");
+	CHECK(plist.find("<string>--max-loaded</string>") != std::string::npos,
+	      "router plist must forward extra args");
+
+	ServiceInstallConfig cfg_eq;
+	rc = parse_service_install_args({"--router-config=/tmp/r2.toml"}, cfg_eq, err);
+	CHECK(rc == 0 && cfg_eq.router_mode && cfg_eq.router_config_path == "/tmp/r2.toml",
+	      "--router-config=PATH must imply --router");
+
+	ServiceInstallConfig cfg_conflict;
+	rc = parse_service_install_args({"--router", "--model", "/tmp/m.gguf"}, cfg_conflict, err);
+	CHECK(rc != 0, "--router and --model must be mutually exclusive");
+
+	std::printf("[PASS] test_service_install_router_plist\n");
+	return true;
+}
+
 } /* namespace */
 
 int main()
@@ -1252,6 +1299,7 @@ int main()
 	(void)test_reload_config_atomic();
 	(void)test_child_crash_recovery_and_shutdown_reaping();
 	(void)test_router_cli_arg_parsing();
+	(void)test_service_install_router_plist();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_cinder_router: %d failure(s)\n", g_failures);

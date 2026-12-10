@@ -15,11 +15,13 @@ cinder chat owner/model-gguf:Q4_K_M -- --mode layer-split --kv-type q8_0
 cinder pull owner/model-mlx
 cinder pull owner/model-gguf --file Q4_K_M
 
-# Inspect or remove cached models
+# Inspect cached models, check hardware fit, or remove cached entries
 cinder models
+cinder models --fit
+cinder models --fit --json
+cinder info /path/to/model.gguf --auto-policy hip-first --context-len 8192
 cinder models path owner/model-mlx
 cinder models rm owner/model-mlx
-
 # Attach to an existing OpenAI-compatible server with schema/tool options or stats
 cinder chat --url http://127.0.0.1:18080 --prompt "Explain Thunderbolt 5." --stats
 cinder chat --url http://127.0.0.1:18080 --json-schema schema.json --tools tools.json --tool-choice auto
@@ -45,6 +47,8 @@ cinder infer /path/to/model-with-mtp.gguf --mode speculative --draft-mode mtp \
 
 ### Tuning Options (`infer` and `serve`)
 
+- **Zero-GPU auto-fit & placement:** `--mode auto` (paired with `--auto-policy <hip-first|metal-first|balanced|hip-only|metal-only>`) inspects checkpoint metadata and live Metal / R9700 free memory before allocating GPU buffers to pick `single-hip`, `single-metal`, `expert-split`, `layer-split`, or `single-cpu`. Pass `--estimate-only` (or run `cinder info <model>`) to print the resolved mode, layer split, and estimated Metal/R9700 footprint without loading weights.
+- **Idle VRAM release (`serve`):** `--idle-release <dur>` (e.g. `5m`, `10m`, `off`) unloads model weights into a dormant state after inactivity and transparently reloads on the next inference request; `POST /v1/memory/release` triggers immediate release on demand.
 - **Paged KV cache:** `--kv-type <f16|q8_0|q4_0>`, `--kv-type-k <type>`, `--kv-type-v <type>`, and `--kv-pool-tokens <N>` (`0` = automatic sizing).
 - **HIP Graph decode capture:** Enabled by default on `single-hip` for low-overhead R9700 decode; disable with `--no-hip-graph` or `CINDER_NO_HIP_GRAPH=1`.
 - **Matrix-core & prefill kernel paths (`--matmul-path <auto|scalar|wmma|mpp>`):** `auto` routes by shape across Scalar, Metal 3.1 `simdgroup_matrix`, Metal 4 `mpp::tensor_ops::matmul2d`, and R9700 `gfx1201` Wave32 WMMA, with tiled paged FlashAttention (single-sequence prefill `>= 16` tokens) and 2-stage Chunked WY Gated DeltaNet prefill (`>= 32` tokens). `--matmul-path scalar` forces scalar attention and step-by-step DeltaNet recurrence without allocating Chunked DeltaNet scratch.
@@ -70,6 +74,9 @@ cinder service install --model /path/to/model.gguf --mode layer-split --port 180
 # cinder-serve + optional Negent Dockr telemetry publisher
 cinder service install --model /path/to/model.gguf --mode layer-split --port 18080 \
   --dock-host http://<dock-host>.local --dock-fallback-host http://<dock-ip>
+
+# Multi-model device-aware router as a LaunchAgent
+cinder service install --router --router-config ~/.config/cinder/router.toml --port 18080
 
 cinder service status
 cinder logs -f
