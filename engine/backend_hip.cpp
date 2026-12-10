@@ -4115,6 +4115,7 @@ private:
 		moe_acc_i32_slab_   = {};
 		moe_ovf_log_slab_   = {};
 		moe_ovf_count_slab_ = {};
+		moe_l3_acc_dirty_   = false;
 		moe_group_n_local_ = 0u;
 		free_dev(shexp_gate_buf_);
 		free_dev(shexp_up_buf_);
@@ -4361,13 +4362,16 @@ private:
 				constexpr size_t   kOvfCap   = 262144u;
 				constexpr size_t   kOvfBytes = kOvfCap * 16u; /* sizeof(HipMoeOvfEntry) */
 				const size_t       acc_bytes = static_cast<size_t>(kL3MaxTok) * cfg_.d_model * sizeof(int32_t);
+				/*
+				 * Optional slabs: any failure rolls the whole set back and grouped MoE keeps the sorted_out +
+				 * moe_ungroup_weighted_reduce path. alloc_zero_dev drains stream_ after each memset, so a
+				 * rollback never frees a slab while a memset on it is still in flight.
+				 */
 				void *sw  = alloc_dev(n_slots * sizeof(float));
-				void *acc = sw ? alloc_dev(acc_bytes) : nullptr;
+				void *acc = sw ? alloc_zero_dev(acc_bytes) : nullptr;
 				void *ovf = acc ? alloc_dev(kOvfBytes) : nullptr;
-				void *cnt = ovf ? alloc_dev(sizeof(uint32_t)) : nullptr;
-				if (sw && acc && ovf && cnt &&
-				    memset_async(acc, 0, acc_bytes) == 0 &&
-				    memset_async(cnt, 0, sizeof(uint32_t)) == 0) {
+				void *cnt = ovf ? alloc_zero_dev(sizeof(uint32_t)) : nullptr;
+				if (cnt) {
 					moe_sorted_weights_buf_ = sw;
 					moe_acc_i32_slab_       = {acc, acc_bytes, true};
 					moe_ovf_log_slab_       = {ovf, kOvfBytes, true};
@@ -4376,7 +4380,6 @@ private:
 					free_dev(sw);
 					free_dev(acc);
 					free_dev(ovf);
-					free_dev(cnt);
 				}
 			}
 		}
@@ -7422,6 +7425,15 @@ private:
 		HipMoeL3AccCtx l3_ctx{};
 		bool           l3_consumed = false;
 		if (l3_ready) {
+			if (moe_l3_acc_dirty_) {
+				/* A previous combine / reset launch failed after the down kernel accumulated: drop its stale sums. */
+				rc = memset_async(moe_acc_i32_slab_.ptr, 0, moe_acc_i32_slab_.bytes);
+				if (rc == 0)
+					rc = memset_async(moe_ovf_count_slab_.ptr, 0, moe_ovf_count_slab_.bytes);
+				if (rc != 0)
+					return rc;
+				moe_l3_acc_dirty_ = false;
+			}
 			void    *slot_map = moe_tok_slot_map_buf_;
 			void    *weights  = moe_exp_weights_buf_;
 			void    *sw       = moe_sorted_weights_buf_;
@@ -7446,6 +7458,9 @@ private:
 		rc = quant_registry_.launch_moe_grouped_down(
 			lc, moe_act_buf_, lw.ffn_down_exps, moe_tile_map_buf_, moe_tile_count_buf_,
 			moe_sorted_x_buf_, max_tiles, cfg_.d_ff_expert, d_model);
+		/* A handler that consumed the accumulator has written into the slabs, whatever else it returned. */
+		if (l3_consumed)
+			moe_l3_acc_dirty_ = true;
 		if (rc != 0)
 			return rc;
 
@@ -7460,7 +7475,12 @@ private:
 			if (rc != 0)
 				return rc;
 			void *rp[] = { &cnt };
-			return launch_kernel(fn_moe_reset_ovf_, 1u, 1u, 1u, 32u, 1u, 1u, 0u, rp);
+			rc = launch_kernel(fn_moe_reset_ovf_, 1u, 1u, 1u, 32u, 1u, 1u, 0u, rp);
+			if (rc != 0)
+				return rc;
+			/* Clean again only now: combine zeroed acc_i32 and the reset zeroed ovf_count. */
+			moe_l3_acc_dirty_ = false;
+			return 0;
 		}
 
 		/* 5. Deterministic weighted un-group: out[t] = sum_k w[t, k] * sorted_out[row(t, k)] */
@@ -8435,6 +8455,9 @@ private:
 	HipDeviceOnlySlab moe_acc_i32_slab_{};               /* int32 [32, d_model] in device-local VRAM */
 	HipDeviceOnlySlab moe_ovf_log_slab_{};               /* HipMoeOvfEntry [262144] in device-local VRAM */
 	HipDeviceOnlySlab moe_ovf_count_slab_{};             /* uint32 [1] in device-local VRAM */
+	/* A down kernel accumulated into the slabs above and the combine + reset pair has not both launched since: the
+	 * slabs may hold stale sums, so the next L3 use zeroes the accumulator and the count first. */
+	mutable bool      moe_l3_acc_dirty_ = false;
 	uint32_t moe_group_n_local_   = 0u;      /* n_local the grouped scratch was sized for */
 	MatmulPath matmul_path_       = MatmulPath::Auto;
 	void *shexp_gate_buf_      = nullptr;

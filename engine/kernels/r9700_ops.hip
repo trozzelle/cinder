@@ -1928,8 +1928,11 @@ extern "C" __global__ __launch_bounds__(256) void moe_scatter_sorted_weights(
 
 /*
  * moe_combine_i32_to_f32: converts L3-resident fixed-point int32 accumulator acc_vram[t, col]
- * into out[t, col], replays any rare sparse int64 overflow entries in deterministic index order,
- * and zeroes acc_vram (and ovf_count[0]) in place for the next layer.
+ * into out[t, col], adds the rare overflow-log entries of that column (int64 fixed-point spills and
+ * unscaled floats for NaN / +-Inf / out-of-range values, which propagate to out) and zeroes acc_vram
+ * in place for the next layer. ovf_count is reset by moe_reset_ovf_count once every block has read it.
+ * The int64 spills sum exactly in any order; the float entries are summed in double, which keeps the
+ * result independent of the (atomic-claim) slot order for all but extreme magnitude spreads.
  * Grid: (ceil(d_model / 256), n_tokens, 1), Block: (256, 1, 1).
  */
 extern "C" __global__ __launch_bounds__(256) void moe_combine_i32_to_f32(
@@ -1945,19 +1948,22 @@ extern "C" __global__ __launch_bounds__(256) void moe_combine_i32_to_f32(
 	if (col >= d_model || t >= n_tokens)
 		return;
 
-	const uint32_t off = t * d_model + col;
-	int64_t        sum = static_cast<int64_t>(acc_vram[off]);
-	acc_vram[off]      = 0;
+	const uint32_t off      = t * d_model + col;
+	int64_t        sum      = static_cast<int64_t>(acc_vram[off]);
+	double         fp_extra = 0.0;
+	acc_vram[off]           = 0;
 
 	const uint32_t n_ovf = ovf_count[0];
 	if (__builtin_expect(n_ovf != 0u, 0)) {
 		const uint32_t lim = (n_ovf < kHipMoeOvfCap) ? n_ovf : kHipMoeOvfCap;
 		for (uint32_t i = 0u; i < lim; i++) {
-			if (ovf_log[i].off == off)
-				sum += ovf_log[i].val;
+			if (ovf_log[i].off == off) {
+				sum      += ovf_log[i].val;
+				fp_extra += static_cast<double>(ovf_log[i].fp_val);
+			}
 		}
 	}
-	out[off] = static_cast<float>(sum) * kHipMoeAccInv;
+	out[off] = static_cast<float>(static_cast<double>(sum) * kHipMoeAccInv + fp_extra);
 }
 
 /* Reset ovf_count[0] = 0 after moe_combine_i32_to_f32 finishes reading it across all blocks. */

@@ -2700,6 +2700,8 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_fitq_wmma_acc
 		[&](const f32x8 (&c)[2][2], const float *a_sum, uint32_t wave, uint32_t lane) {
 			const uint32_t wm = wave >> 1;
 			const uint32_t wn = wave & 1u;
+			/* a_sum is nullptr when the format has no centre (d_has_c == false): skip the correction, never read it. */
+			const bool apply_centre = (a_sum != nullptr) && (d_dc != 0.0f);
 #pragma unroll
 			for (uint32_t fi = 0u; fi < 2u; fi++) {
 #pragma unroll
@@ -2715,7 +2717,8 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_fitq_wmma_acc
 							const uint32_t s   = td.m_start + row;
 							const uint32_t tok = sorted_tok_idx[s];
 							const float    wt  = sorted_weights[s];
-							const float    val = fmaf(a_sum[row], d_dc, c[fi][fj][e]) * sc;
+							const float    raw = apply_centre ? fmaf(a_sum[row], d_dc, c[fi][fj][e]) : c[fi][fj][e];
+							const float    val = raw * sc;
 							hip_moe_acc_add_i32_agent(acc_vram, ovf_log, ovf_count,
 										  tok * R + col, val * wt, fast_lim);
 						}

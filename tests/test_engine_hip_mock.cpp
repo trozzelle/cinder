@@ -93,7 +93,7 @@ int g_failures = 0;
 /*
  * Symbol-table layout of HipQuantRegistry::load_functions: every handler requests its names in
  * order, scalar kernels first, then the matrix-core (WMMA / grouped) ones.
- *   GGML 53 scalar + 51 WMMA + 17 SiTU + 17 grouped SiTU, MLX 20 + 18, FP8 5 + 6, EXL3 30, FP4 6, FITQ 9 = 232 symbols.
+ *   GGML 53 scalar + 51 WMMA + 17 SiTU + 17 grouped SiTU, MLX 20 + 18, FP8 5 + 6, EXL3 31, FP4 6, FITQ 17 = 241 symbols.
  */
 constexpr size_t kSymGgmlWmma     = 53u;
 constexpr size_t kSymGgmlSitu     = 104u;
@@ -5996,6 +5996,7 @@ void test_hip_fitq_registry()
 	struct FitqCapture {
 		const MockLoader          *loader = nullptr;
 		std::vector<FitqLaunchRec> launches;
+		std::string                fail_name; /* a launch of this kernel fails with -EIO and is not recorded */
 	};
 	auto fitq_capture_launch = [](void *ctx,
 				      hipFunction_t fn,
@@ -6009,6 +6010,8 @@ void test_hip_fitq_registry()
 			(cap.loader && h >= 1u && h <= cap.loader->names.size())
 				? cap.loader->names[h - 1u]
 				: std::string("<unknown>");
+		if (!cap.fail_name.empty() && name == cap.fail_name)
+			return -EIO;
 		const char *sig = "";
 		if (name == "fitq_rotate_in")
 			sig = "pppuuuu";
@@ -6042,6 +6045,8 @@ void test_hip_fitq_registry()
 			sig = "ppppppqq" "uuuuuu";
 		else if (name == "fitq_rotate_out_grouped")
 			sig = "pppppqq" "uuuuuu";
+		else if (name == "moe_grouped_down_fitq_wmma_acc_i32")
+			sig = "pppppppppp" "qq" "uuuuuuu";
 
 		FitqLaunchRec rec;
 		rec.name   = name;
@@ -7043,6 +7048,114 @@ void test_hip_fitq_registry()
 			CHECK(reg.max_grouped_moe_rows(eg_seam, empty_up, true, mx_d, 128u, 48u) == 0u);
 		}
 		CHECK(reg.supports_grouped_moe_layer(eg, eg, false, ed));
+
+		/*
+		 * 6g. L3-pinned deterministic combine offered through HipQuantLaunchCtx::moe_l3_acc (the backend does so for
+		 * M <= 32 on device-local VRAM slabs). A FITQ down weight takes it only when nothing rotates its output; the
+		 * accumulating kernel writes straight into the slabs (sorted_out is not an argument) and the handler reports
+		 * consumption only after a successful launch. Every other case keeps the sorted_out launch sequence.
+		 */
+		{
+			HipMoeL3AccCtx l3{};
+			l3.acc_i32              = fptr(0xA0000u);
+			l3.ovf_log              = fptr(0xA1000u);
+			l3.ovf_count            = fptr(0xA2000u);
+			l3.sorted_tok_idx       = fptr(0xA3000u);
+			l3.sorted_weights       = fptr(0xA4000u);
+			l3.n_tokens             = 4u;
+			l3.top_k                = 2u;
+			l3.is_device_local_vram = true;
+
+			bool              consumed = false;
+			HipQuantLaunchCtx lc_l3    = lc;
+			lc_l3.moe_max_sorted_rows  = 64u;
+			lc_l3.moe_l3_acc_consumed  = &consumed;
+			auto grouped_down = [&](const HipExpertWeight &d, const HipMoeL3AccCtx *ctx) -> int {
+				consumed         = false;
+				lc_l3.moe_l3_acc = ctx;
+				cap.launches.clear();
+				return reg.launch_moe_grouped_down(lc_l3, fptr(0x70000u), d, fptr(0x60000u), fptr(0x61000u),
+								   fptr(0x80000u), 4u, 128u, 128u);
+			};
+
+			/* No context offered: the ordinary launch */
+			CHECK(grouped_down(eg, nullptr) == 0);
+			CHECK(!consumed);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_fitq_wmma");
+
+			/* Not attested as device-local VRAM (host-mapped memory would need PCIe atomics): never taken */
+			l3.is_device_local_vram = false;
+			CHECK(grouped_down(eg, &l3) == 0);
+			CHECK(!consumed);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_fitq_wmma");
+			l3.is_device_local_vram = true;
+
+			/* Unrotated output on device-local VRAM: one accumulating launch. Packed has a centre, Plain8 has none
+			 * (the kernel then gets a_sum == nullptr). */
+			for (const HipExpertWeight *d : {&eg, &ed}) {
+				CHECK(grouped_down(*d, &l3) == 0);
+				CHECK(consumed);
+				CHECK(cap.launches.size() == 1u);
+				const FitqLaunchRec &rec = cap.launches[0];
+				CHECK_EQ_STR(rec.name, "moe_grouped_down_fitq_wmma_acc_i32");
+				CHECK(rec.gx == 2u && rec.gy == 4u && rec.gz == 1u && rec.bx == 128u);
+				CHECK(rec.args.size() == 19u);
+				CHECK(rec.args[0] == uptr(0x70000u)); /* act_rot: sorted_act itself, nothing rotates in */
+				CHECK(rec.args[3] == uptr(0x60000u) && rec.args[4] == uptr(0x61000u)); /* tile_map, tile_count */
+				CHECK(rec.args[5] == uptr(0xA3000u) && rec.args[6] == uptr(0xA4000u)); /* sorted_tok_idx, weights */
+				CHECK(rec.args[7] == uptr(0xA0000u) && rec.args[8] == uptr(0xA1000u) &&
+				      rec.args[9] == uptr(0xA2000u)); /* acc_i32, ovf_log, ovf_count */
+				CHECK(rec.args[12] == 128u && rec.args[13] == 128u && rec.args[14] == 2u); /* K, R, top_k */
+				for (uint64_t a : rec.args)
+					CHECK(a != uptr(0x80000u)); /* sorted_out is never an argument */
+			}
+
+			/* Rotated input, unrotated output: the rotated scratch feeds the accumulating kernel */
+			CHECK(grouped_down(g_sep, &l3) == 0);
+			CHECK(consumed);
+			CHECK(cap.launches.size() == 2u);
+			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_grouped");
+			CHECK_EQ_STR(cap.launches[1].name, "moe_grouped_down_fitq_wmma_acc_i32");
+			CHECK(cap.launches[1].args[0] == cap.launches[0].args[5] && cap.launches[1].args[0] != uptr(0x70000u));
+
+			/* A rotated output (mixed experts, or a uniform rot_out > 1) still needs sorted_out + rotate_out */
+			HipExpertWeight dn_rot =
+				make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::T4, 6u, 5u, true, true, false, 4u);
+			for (const HipExpertWeight *d : {&mx_d, &dn_rot}) {
+				CHECK(grouped_down(*d, &l3) == 0);
+				CHECK(!consumed);
+				CHECK(cap.launches.size() == 3u);
+				CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_grouped");
+				CHECK_EQ_STR(cap.launches[1].name, "moe_grouped_down_fitq_wmma");
+				CHECK_EQ_STR(cap.launches[2].name, "fitq_rotate_out_grouped");
+			}
+
+			/* A missing buffer or top_k == 0 keeps the ordinary launch: the kernel would dereference it */
+			for (int field = 0; field < 6; field++) {
+				HipMoeL3AccCtx bad = l3;
+				switch (field) {
+				case 0: bad.acc_i32        = nullptr; break;
+				case 1: bad.ovf_log        = nullptr; break;
+				case 2: bad.ovf_count      = nullptr; break;
+				case 3: bad.sorted_tok_idx = nullptr; break;
+				case 4: bad.sorted_weights = nullptr; break;
+				default: bad.top_k         = 0u;      break;
+				}
+				CHECK(grouped_down(eg, &bad) == 0);
+				CHECK(!consumed);
+				CHECK(cap.launches.size() == 1u);
+				CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_fitq_wmma");
+			}
+
+			/* A failed accumulating launch is not consumption: the caller must not combine untouched slabs */
+			cap.fail_name = "moe_grouped_down_fitq_wmma_acc_i32";
+			CHECK(grouped_down(eg, &l3) == -EIO);
+			CHECK(!consumed);
+			CHECK(cap.launches.empty());
+			cap.fail_name.clear();
+		}
 	}
 
 	/* 7. Reloading with live scratch frees existing scratch via its owning dev_ops; final reset leaks zero allocs */
@@ -13685,6 +13798,183 @@ void run_tests(const std::string &mock_lib_path)
 			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma"), 1);
 			CHECK_EQ(count_kernel(launches, "moe_ungroup_weighted_reduce"), 1);
 		}
+
+		/*
+		 * Failure paths of the L3 slabs. The mock never runs a kernel, so the dirty-slab scenarios plant the partial
+		 * sums a failed combine would leave behind. Every scenario runs on a fresh backend over a freshly reset mock.
+		 */
+		hip.reset();
+		CHECK_EQ(s->active_allocs, 0);
+		auto set_signature =
+			reinterpret_cast<int (*)(const char *, const char *)>(dlsym(dl, "mock_hip_set_signature"));
+		CHECK(set_signature != nullptr);
+		/* moe_combine_i32_to_f32(acc, ovf_log, ovf_count, out, n_tokens, d_model) exposes the slab pointers */
+		CHECK(set_signature("moe_combine_i32_to_f32", "ppppuu") == 0);
+
+		const std::vector<int32_t> toks8(8u, 3);
+		auto make_l3_backend = [&]() -> std::unique_ptr<ComputeBackend> {
+			reset_state();
+			auto b = create_hip_backend(mock_lib_path, elf_hsaco.path);
+			if (b && (b->load_model(l3_store, l3_cfg, 0u, 1u, true, true) != 0 ||
+				  b->alloc_state_paged(KvPoolConfig{128u, 1u, 64u, KvCacheType::F16, KvCacheType::F16}) != 0))
+				b.reset();
+			return b;
+		};
+
+		/* Calibration: the first scratch growth allocates the sorted weights, the int32 accumulator, the 4 MiB
+		 * overflow log and the overflow count back to back, and zeroes only the accumulator and the count. */
+		int i_ovf = -1;
+		{
+			auto cal = make_l3_backend();
+			CHECK(cal != nullptr);
+			s->alloc_log_count = 0;
+			s->memset_count    = 0;
+			CHECK(cal->embed_tokens(toks8.data(), 8u) == 0);
+			for (int i = 0; i < s->alloc_log_count; i++) {
+				if (s->alloc_log[i].bytes == 4194304u)
+					i_ovf = i;
+			}
+			CHECK(i_ovf >= 3 && i_ovf + 1 < s->alloc_log_count);
+			CHECK_EQ(s->alloc_log[i_ovf - 2].bytes, 128u * 2u * sizeof(float));    /* cap * top_k weights */
+			CHECK_EQ(s->alloc_log[i_ovf - 1].bytes, 32u * 512u * sizeof(int32_t)); /* 32 tokens x d_model */
+			CHECK_EQ(s->alloc_log[i_ovf + 1].bytes, sizeof(uint32_t));
+			CHECK_EQ(s->memset_count, 2);
+		}
+		CHECK_EQ(s->active_allocs, 0);
+
+		/* An allocation failure at every point around the slabs fails the scratch growth cleanly: the slab zeroing
+		 * memsets are drained before any slab is freed, and nothing leaks. */
+		for (int k = i_ovf - 3; k <= i_ovf + 3; k++) {
+			{
+				auto b = make_l3_backend();
+				CHECK(b != nullptr);
+				s->free_while_async_pending = 0;
+				s->fail_malloc_after        = k;
+				const int rc                = b->embed_tokens(toks8.data(), 8u);
+				s->fail_malloc_after        = -1;
+				CHECK_EQ(rc, -ENOMEM);
+				CHECK_EQ(s->free_while_async_pending, 0);
+				CHECK(b->sync() == 0);
+				CHECK_EQ(s->pending_async_ops, 0);
+			}
+			CHECK_EQ(s->active_allocs, 0);
+		}
+
+		/* A failed zeroing memset disables the optional slabs (none is freed while a memset on it is in flight) and
+		 * grouped MoE keeps the sorted_out path. f = 0 fails the accumulator memset, f = 1 the count memset that
+		 * follows the accumulator's. */
+		for (int f : {0, 1}) {
+			{
+				auto b = make_l3_backend();
+				CHECK(b != nullptr);
+				s->free_while_async_pending = 0;
+				s->fail_memset_after        = f;
+				CHECK(b->embed_tokens(toks8.data(), 8u) == 0);
+				s->fail_memset_after        = -1;
+				CHECK_EQ(s->free_while_async_pending, 0);
+				s->launch_log_count = 0;
+				CHECK(b->run_layer_range_slot(0u, 1u, 0u, 0u, 8u) == 0);
+				const auto launches = host_launches(s);
+				CHECK_EQ(count_kernel(launches, "moe_scatter_sorted_weights"), 0);
+				CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma_acc_i32"), 0);
+				CHECK_EQ(count_kernel(launches, "moe_combine_i32_to_f32"), 0);
+				CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma"), 1);
+				CHECK_EQ(count_kernel(launches, "moe_ungroup_weighted_reduce"), 1);
+				CHECK(b->sync() == 0);
+			}
+			CHECK_EQ(s->active_allocs, 0);
+		}
+
+		/* A combine or reset launch that fails after the down kernel accumulated leaves stale partial sums in the
+		 * slabs. The next grouped MoE call zeroes the accumulator and the count before accumulating again; a clean
+		 * call issues no such memsets. */
+		{
+			auto b = make_l3_backend();
+			CHECK(b != nullptr);
+			/* embed + one MoE layer of 8 tokens; the mock failures are armed for the layer only */
+			auto run8 = [&](int fail_launch_at, int fail_memset_at) -> int {
+				int rc = b->embed_tokens(toks8.data(), 8u);
+				if (rc != 0)
+					return rc;
+				s->launch_log_count  = 0;
+				s->fail_launch_after = fail_launch_at;
+				s->fail_memset_after = fail_memset_at;
+				rc                   = b->run_layer_range_slot(0u, 1u, 0u, 0u, 8u);
+				s->fail_launch_after = -1;
+				s->fail_memset_after = -1;
+				return rc;
+			};
+
+			CHECK(run8(-1, -1) == 0); /* warm-up: later runs repeat the steady-state launch sequence */
+			CHECK(run8(-1, -1) == 0);
+			const auto ref = host_launches(s);
+			int        i_comb = -1;
+			for (size_t i = 0u; i < ref.size(); i++) {
+				if (ref[i].name == "moe_combine_i32_to_f32")
+					i_comb = static_cast<int>(i);
+			}
+			CHECK(i_comb >= 0 && static_cast<size_t>(i_comb) + 1u < ref.size());
+			CHECK_EQ_STR(ref[i_comb + 1].name, "moe_reset_ovf_count");
+			CHECK_EQ(ref[i_comb].n_args, 6);
+			auto *acc = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(ref[i_comb].a[0]));
+			auto *cnt = reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(ref[i_comb].a[2]));
+			constexpr size_t kAccBytes = 32u * 512u * sizeof(int32_t);
+			auto slabs_zero = [&]() -> bool {
+				for (size_t i = 0u; i < kAccBytes; i++) {
+					if (acc[i] != 0u)
+						return false;
+				}
+				return *cnt == 0u;
+			};
+			auto plant_partial_sums = [&]() {
+				std::memset(acc, 0x5A, kAccBytes);
+				*cnt = 7u;
+			};
+
+			/* A clean call re-zeroes nothing: combine and reset leave the slabs clean on their own */
+			int before = s->memset_count;
+			CHECK(run8(-1, -1) == 0);
+			const int clean_memsets = s->memset_count - before;
+			CHECK_EQ(host_launches(s).size(), ref.size());
+			CHECK(slabs_zero());
+
+			/* The combine launch fails: the down kernel already accumulated */
+			CHECK(run8(i_comb, -1) != 0);
+			plant_partial_sums();
+			before = s->memset_count;
+			CHECK(run8(-1, -1) == 0);
+			CHECK_EQ(s->memset_count - before, clean_memsets + 2); /* accumulator and count, once */
+			CHECK(slabs_zero());
+
+			/* Recovered: the dirty flag is cleared, so the next call issues no recovery memsets */
+			plant_partial_sums();
+			before = s->memset_count;
+			CHECK(run8(-1, -1) == 0);
+			CHECK_EQ(s->memset_count - before, clean_memsets);
+			CHECK(!slabs_zero());
+			std::memset(acc, 0, kAccBytes);
+			*cnt = 0u;
+
+			/* The reset launch fails after a successful combine: the count is stale, and the call zeroes both */
+			CHECK(run8(i_comb + 1, -1) != 0);
+			plant_partial_sums();
+			before = s->memset_count;
+			CHECK(run8(-1, -1) == 0);
+			CHECK_EQ(s->memset_count - before, clean_memsets + 2);
+			CHECK(slabs_zero());
+
+			/* A failing recovery memset fails the call instead of accumulating onto stale sums, and the slabs stay
+			 * dirty until a later call zeroes them */
+			CHECK(run8(i_comb, -1) != 0);
+			plant_partial_sums();
+			CHECK(run8(-1, 0) != 0);
+			CHECK(!slabs_zero());
+			before = s->memset_count;
+			CHECK(run8(-1, -1) == 0);
+			CHECK_EQ(s->memset_count - before, clean_memsets + 2);
+			CHECK(slabs_zero());
+		}
+		CHECK_EQ(s->active_allocs, 0);
 	}
 
 	/* Verify zero VRAM and host leaks on teardown */
