@@ -2643,6 +2643,88 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_fitq_wmma(
 		});
 }
 
+/*
+ * L3-pinned deterministic fixed-point int32/int64 device-local atomic FITQ MoE down projection
+ * (for unrotated down weights where rot_out <= 1). Accumulates weighted outputs directly into
+ * hipMalloc GDDR6/L3 acc_vram[tok, col] via __HIP_MEMORY_SCOPE_AGENT.
+ */
+extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_fitq_wmma_acc_i32(
+	const float      *act_rot,
+	const uint8_t    *down_w,
+	const uint16_t   *down_s,
+	const HipMoeTile *tile_map,
+	const uint32_t   *tile_count,
+	const uint32_t   *sorted_tok_idx,
+	const float      *sorted_weights,
+	int32_t          *acc_vram,
+	HipMoeOvfEntry   *ovf_log,
+	uint32_t         *ovf_count,
+	uint64_t          w_stride,
+	uint64_t          s_stride,
+	uint32_t          K,
+	uint32_t          R,
+	uint32_t          top_k,
+	uint32_t          flags,
+	uint32_t          w_row_bytes,
+	uint32_t          w_words,
+	float             unit_f32)
+{
+	if (blockIdx.y >= tile_count[0])
+		return;
+	const uint32_t n0 = blockIdx.x * WMMA_BN;
+	if (n0 >= R)
+		return;
+	const HipMoeTile td = tile_map[blockIdx.y];
+	if (td.m_len == 0u)
+		return;
+
+	const uint8_t *dw = nullptr;
+	uint32_t       dk = 0u, dc = 0u, dro = 1u, drb = 0u, dww = 0u;
+	float          dunit = 1.0f;
+	fitq_resolve_expert(down_w, w_stride, td.local_exp, flags,
+			    w_row_bytes, w_words, unit_f32, K,
+			    dw, dk, dc, dro, drb, dww, dunit);
+	const uint16_t *ds = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(down_s) +
+								static_cast<uint64_t>(td.local_exp) * s_stride);
+
+	const bool  d_has_c  = (dk == FITQ_KIND_PACKED || dk == FITQ_KIND_PACKEDROW);
+	const float d_dc     = d_has_c ? (128.0f - fitq_centre_f32(dc)) : 0.0f;
+	const float d_eu     = d_has_c ? dunit : 1.0f;
+	const float fast_lim = hip_moe_fast_lim(top_k);
+	hip_wmma_gemm_block_i8(
+		act_rot + static_cast<uint64_t>(td.m_start) * K,
+		td.m_len, K, d_has_c,
+		[&](int8_t *sh_B, uint32_t k0, uint32_t tid) {
+			fitq_wmma_load_b_tile_i8(sh_B, dw, n0, R, k0, K, drb, dk, dc, dww, tid);
+		},
+		[&](const f32x8 (&c)[2][2], const float *a_sum, uint32_t wave, uint32_t lane) {
+			const uint32_t wm = wave >> 1;
+			const uint32_t wn = wave & 1u;
+#pragma unroll
+			for (uint32_t fi = 0u; fi < 2u; fi++) {
+#pragma unroll
+				for (uint32_t fj = 0u; fj < 2u; fj++) {
+					const uint32_t col = n0 + wn * 32u + fj * 16u + wmma_c_col(lane);
+					if (col >= R)
+						continue;
+					const float sc = d_eu * f16_bits_to_f32(ds[col]);
+#pragma unroll
+					for (uint32_t e = 0u; e < 8u; e++) {
+						const uint32_t row = wm * 32u + fi * 16u + wmma_c_row(lane, e);
+						if (row < td.m_len) {
+							const uint32_t s   = td.m_start + row;
+							const uint32_t tok = sorted_tok_idx[s];
+							const float    wt  = sorted_weights[s];
+							const float    val = fmaf(a_sum[row], d_dc, c[fi][fj][e]) * sc;
+							hip_moe_acc_add_i32_agent(acc_vram, ovf_log, ovf_count,
+										  tok * R + col, val * wt, fast_lim);
+						}
+					}
+				}
+			}
+		});
+}
+
 extern "C" __global__ __launch_bounds__(128) void fitq_rotate_out_grouped(
 	float            *sorted_out,
 	const uint8_t    *down_w,

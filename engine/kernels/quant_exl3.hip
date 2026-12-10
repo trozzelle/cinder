@@ -1278,6 +1278,57 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_exl3_wmma(
 		});
 }
 
+/*
+ * L3-pinned deterministic fixed-point int32/int64 device-local atomic EXL3 MoE down projection.
+ * Accumulates weighted expert outputs directly into hipMalloc GDDR6/L3 acc_vram[tok, col] via
+ * __HIP_MEMORY_SCOPE_AGENT, avoiding the sorted_out GDDR6 write/read round-trip.
+ */
+extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_exl3_wmma_acc_i32(
+	const float      *sorted_act,
+	const uint8_t    *d_trellis,
+	const uint8_t    *d_suh,
+	const uint8_t    *d_svh,
+	const HipMoeTile *tile_map,
+	const uint32_t   *tile_count,
+	const uint32_t   *sorted_tok_idx,
+	const float      *sorted_weights,
+	int32_t          *acc_vram,
+	HipMoeOvfEntry   *ovf_log,
+	uint32_t         *ovf_count,
+	uint32_t          d_ff_exp,
+	uint32_t          d_model,
+	uint32_t          top_k,
+	uint32_t          n_pad,
+	uint32_t          halves,
+	uint32_t          codebook,
+	uint32_t          suh_dtype,
+	uint32_t          svh_dtype,
+	uint64_t          trellis_stride,
+	uint64_t          suh_stride,
+	uint64_t          svh_stride)
+{
+	if (blockIdx.y >= tile_count[0])
+		return;
+	const HipMoeTile tile = tile_map[blockIdx.y];
+	const uint32_t   n0   = blockIdx.x * EXL3_HAD;
+	if (n0 >= d_model)
+		return;
+
+	const float  fast_lim = hip_moe_fast_lim(top_k);
+	const Exl3Op op[1]    = {exl3_make_op(d_trellis, d_suh, d_svh, static_cast<uint64_t>(tile.local_exp),
+					      trellis_stride, suh_stride, svh_stride, n_pad, halves, codebook,
+					      suh_dtype, svh_dtype, 0u, 0u)};
+	exl3_wmma_block<1u, 0u, EXL3_CB_GENERIC>(
+		sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp, tile.m_len, d_ff_exp, op, n0, d_model,
+		[&](uint32_t row, uint32_t col, const float (&y)[1]) {
+			const uint32_t s   = tile.m_start + row;
+			const uint32_t tok = sorted_tok_idx[s];
+			const float    wt  = sorted_weights[s];
+			hip_moe_acc_add_i32_agent(acc_vram, ovf_log, ovf_count,
+						  tok * d_model + col, y[0] * wt, fast_lim);
+		});
+}
+
 /* -------------------------------------------------------------------------- */
 /* Generic + hot-combo specialized entry points                               */
 /* -------------------------------------------------------------------------- */

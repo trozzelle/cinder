@@ -103,9 +103,9 @@ constexpr size_t kSymMlxWmma      = 158u;
 constexpr size_t kSymFp8          = 176u;
 constexpr size_t kSymFp8Wmma      = 181u;
 constexpr size_t kSymExl3         = 187u;
-constexpr size_t kSymFp4          = 217u;
-constexpr size_t kSymFitq         = 223u;
-constexpr size_t kSymTotal        = 239u;
+constexpr size_t kSymFp4          = 218u;
+constexpr size_t kSymFitq         = 224u;
+constexpr size_t kSymTotal        = 241u;
 
 struct TempFile {
 	std::string path;
@@ -1174,6 +1174,7 @@ void test_hip_quant_registry()
 	CHECK(loader.names[kSymFitq + 13u] == "moe_grouped_gate_up_swiglu_epilogue_fitq");
 	CHECK(loader.names[kSymFitq + 14u] == "moe_grouped_down_fitq_wmma");
 	CHECK(loader.names[kSymFitq + 15u] == "fitq_rotate_out_grouped");
+	CHECK(loader.names[kSymFitq + 16u] == "moe_grouped_down_fitq_wmma_acc_i32");
 
 	cap.loader = &loader;
 
@@ -4623,7 +4624,7 @@ void test_hip_exl3_registry()
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
 	CHECK(loader.names.size() == kSymTotal);
 	cap.names = &loader.names;
-	static const char *const kExl3Symbols[30] = {
+	static const char *const kExl3Symbols[31] = {
 		"matmul_exl3_gemv",
 		"matmul_exl3_wmma",
 		"moe_gate_up_swiglu_exl3",
@@ -4634,6 +4635,7 @@ void test_hip_exl3_registry()
 		"matmul_exl3_splitk_reduce",
 		"moe_down_exl3_partial",
 		"moe_down_exl3_reduce",
+		"moe_grouped_down_exl3_wmma_acc_i32",
 		"matmul_exl3_gemv_h8_mcg",
 		"matmul_exl3_gemv_splitk_h8_mcg",
 		"matmul_exl3_wmma_h8_mcg",
@@ -4655,7 +4657,7 @@ void test_hip_exl3_registry()
 		"moe_gate_up_swiglu_exl3_h4_mcg",
 		"moe_down_exl3_partial_h4_mcg",
 	};
-	for (size_t i = 0u; i < 30u; i++)
+	for (size_t i = 0u; i < 31u; i++)
 		CHECK_EQ_STR(loader.names[kSymExl3 + i], kExl3Symbols[i]);
 	{
 		std::vector<std::string> sorted = loader.names;
@@ -5065,6 +5067,40 @@ void test_hip_exl3_registry()
 		CHECK(reg.launch_moe_grouped_down(lc, act, d, tile_map, tile_cnt, out, max_tiles, d_ff, d_model) == 0);
 		CHECK(wmma_expect_launch(cap, "moe_grouped_down_exl3_wmma", d_model / 128u, max_tiles, 128u, dn_args(d, d_model)));
 
+		/* L3-pinned device-local VRAM atomic combine: gated strictly on is_device_local_vram */
+		{
+			HipMoeL3AccCtx l3{};
+			l3.acc_i32              = wmma_ptr(0xB000u);
+			l3.ovf_log              = wmma_ptr(0xC000u);
+			l3.ovf_count            = wmma_ptr(0xD000u);
+			l3.sorted_tok_idx       = wmma_ptr(0xE000u);
+			l3.sorted_weights       = wmma_ptr(0xF000u);
+			l3.n_tokens             = 8u;
+			l3.top_k                = 2u;
+			l3.is_device_local_vram = false;
+			bool consumed = false;
+			HipQuantLaunchCtx l3_lc = lc;
+			l3_lc.moe_l3_acc          = &l3;
+			l3_lc.moe_l3_acc_consumed = &consumed;
+			cap.sig = kSigExl3GroupDn;
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_down(l3_lc, act, d, tile_map, tile_cnt, out, max_tiles, d_ff, d_model) == 0);
+			CHECK(!consumed);
+			CHECK_EQ(cap.launches.size(), 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_exl3_wmma");
+
+			l3.is_device_local_vram = true;
+			consumed = false;
+			cap.sig = "pppppppppppuuuuuuuuqqq";
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_down(l3_lc, act, d, tile_map, tile_cnt, out, max_tiles, d_ff, d_model) == 0);
+			CHECK(consumed);
+			CHECK_EQ(cap.launches.size(), 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_exl3_wmma_acc_i32");
+			CHECK_EQ(cap.launches[0].gx, d_model / 128u);
+			CHECK_EQ(cap.launches[0].gy, max_tiles);
+		}
+
 		/* padded d_ff = 200 (N_pad = 256), then fused gate + up and a 3-block down */
 		const HipExpertWeight g200 = exl3_test_expert(sg, d_model, 200u, 4u, 0x2000u);
 		const HipExpertWeight u200 = exl3_test_expert(su, d_model, 200u, 4u, 0x3000u);
@@ -5165,7 +5201,8 @@ void test_hip_exl3_registry()
 		auto empty = [](const Exl3HipState &s) -> bool {
 			if (s.fn_gemv || s.fn_wmma || s.fn_moe_gu || s.fn_moe_down || s.fn_moe_grouped_gu_wmma ||
 			    s.fn_moe_grouped_down_wmma || s.fn_gemv_splitk || s.fn_splitk_reduce ||
-			    s.fn_moe_down_partial || s.fn_moe_down_reduce || s.scratch_dev || s.scratch_bytes != 0u)
+			    s.fn_moe_down_partial || s.fn_moe_down_reduce || s.fn_moe_grouped_down_acc_i32 ||
+			    s.scratch_dev || s.scratch_bytes != 0u)
 				return false;
 			for (uint32_t i = 0u; i < kExl3HipHotCombos; i++) {
 				if (s.spec[i].fn_gemv || s.spec[i].fn_gemv_splitk || s.spec[i].fn_wmma ||
@@ -5177,8 +5214,8 @@ void test_hip_exl3_registry()
 		Exl3HipState st{};
 		MockLoader   ok;
 		CHECK(ops.load_functions(&st, &ok, mock_get_fn, nullptr) == 0);
-		CHECK(ok.names.size() == 30u);
-		for (size_t i = 0u; i < 30u; i++)
+		CHECK(ok.names.size() == 31u);
+		for (size_t i = 0u; i < 31u; i++)
 			CHECK_EQ_STR(ok.names[i], kExl3Symbols[i]);
 		auto handle = [](uintptr_t i) -> hipFunction_t { return reinterpret_cast<hipFunction_t>(i); };
 		CHECK(st.fn_gemv == handle(1u));
@@ -5191,9 +5228,10 @@ void test_hip_exl3_registry()
 		CHECK(st.fn_splitk_reduce == handle(8u));
 		CHECK(st.fn_moe_down_partial == handle(9u));
 		CHECK(st.fn_moe_down_reduce == handle(10u));
-		CHECK(st.spec[0].fn_gemv == handle(11u));
-		CHECK(st.spec[3].fn_moe_down_partial == handle(30u));
-		for (int slot = 0; slot < 30; slot++) {
+		CHECK(st.fn_moe_grouped_down_acc_i32 == handle(11u));
+		CHECK(st.spec[0].fn_gemv == handle(12u));
+		CHECK(st.spec[3].fn_moe_down_partial == handle(31u));
+		for (int slot = 0; slot < 31; slot++) {
 			MockLoader   fl;
 			Exl3HipState again = st; /* a previously loaded table must not survive a failed reload */
 			fl.fail_at         = slot;
@@ -5895,7 +5933,7 @@ void test_hip_fitq_registry()
 {
 	std::printf("[test_hip_fitq_registry]\n");
 
-	static const char *const kFitqSymbols[16] = {
+	static const char *const kFitqSymbols[17] = {
 		"fitq_rotate_in",
 		"fitq_rotate_out",
 		"embed_lookup_fitq_int8row",
@@ -5912,6 +5950,7 @@ void test_hip_fitq_registry()
 		"moe_grouped_gate_up_swiglu_epilogue_fitq",
 		"moe_grouped_down_fitq_wmma",
 		"fitq_rotate_out_grouped",
+		"moe_grouped_down_fitq_wmma_acc_i32",
 	};
 
 	struct MockLoader {
@@ -6267,16 +6306,16 @@ void test_hip_fitq_registry()
 			       !s.fn_moe_down_gemv && !s.fn_moe_down &&
 			       !s.fn_rotate_in_grouped && !s.fn_moe_grouped_gu_wmma &&
 			       !s.fn_moe_grouped_gu_epilogue && !s.fn_moe_grouped_down_wmma &&
-			       !s.fn_rotate_out_grouped &&
+			       !s.fn_rotate_out_grouped && !s.fn_moe_grouped_down_acc_i32 &&
 			       !s.scratch_dev && s.scratch_bytes == 0u && !s.has_dev_ops;
 		};
 		FitqHipState st{};
 		MockLoader   ok;
 		CHECK(ops.load_functions(&st, &ok, mock_get_fn, nullptr) == 0);
-		CHECK(ok.names.size() == 16u);
-		for (size_t i = 0u; i < 16u; i++)
+		CHECK(ok.names.size() == 17u);
+		for (size_t i = 0u; i < 17u; i++)
 			CHECK_EQ_STR(ok.names[i], kFitqSymbols[i]);
-		for (int slot = 0; slot < 16; slot++) {
+		for (int slot = 0; slot < 17; slot++) {
 			MockLoader fl;
 			fl.fail_at = slot;
 			CHECK(ops.load_functions(&st, &fl, mock_get_fn, nullptr) == -ENOENT);
@@ -13418,6 +13457,234 @@ void run_tests(const std::string &mock_lib_path)
 		const auto launches_m20 = host_launches(s);
 		CHECK_EQ(count_kernel(launches_m20, "mhc_pre_mix_fused"), 0);
 		CHECK_EQ(count_kernel(launches_m20, "mhc_mix_gated"), 2);
+	}
+
+	/* 19. L3-pinned device-local atomic MoE combine (M <= 32, d_model >= 512) vs M > 32 fallback */
+	{
+		/* Construct a 1-layer MoE GGUF with d_model=512, d_ff_exp=128, overlaid with EXL3 experts. */
+		TempFile l3_tf;
+		{
+			std::vector<uint8_t> out;
+			auto push_pod = [&](auto v) {
+				uint8_t b[sizeof(v)];
+				std::memcpy(b, &v, sizeof(v));
+				out.insert(out.end(), b, b + sizeof(v));
+			};
+			auto push_str = [&](const std::string &s) {
+				push_pod(static_cast<uint64_t>(s.size()));
+				out.insert(out.end(), s.begin(), s.end());
+			};
+			auto add_kv_str = [&](const std::string &k, const std::string &v) {
+				push_str(k);
+				push_pod(static_cast<uint32_t>(GgufValType::String));
+				push_str(v);
+			};
+			auto add_kv_u32 = [&](const std::string &k, uint32_t v) {
+				push_str(k);
+				push_pod(static_cast<uint32_t>(GgufValType::Uint32));
+				push_pod(v);
+			};
+			const uint32_t d = 512u, nh = 8u, nkv = 2u, hd = 64u, vocab = 16u;
+			const uint32_t n_layers = 1u, n_exp = 4u, top_k = 2u, d_ff_exp = 128u, d_ff_sh = 128u;
+			struct TSpec {
+				std::string           name;
+				std::vector<uint64_t> dims;
+				size_t                nbytes;
+				GgmlType              type;
+			};
+			std::vector<TSpec> tensors;
+			auto add_t = [&](const std::string &name, std::vector<uint64_t> dims,
+					 GgmlType type = GgmlType::F32) {
+				size_t n = 1u;
+				for (uint64_t v : dims)
+					n *= static_cast<size_t>(v);
+				tensors.push_back(TSpec{name, std::move(dims), n * ggml_type_size(type), type});
+			};
+			add_t("token_embd.weight", {d, vocab});
+			add_t("output_norm.weight", {d});
+			add_t("output.weight", {d, vocab});
+			add_t("blk.0.attn_norm.weight", {d});
+			add_t("blk.0.post_attention_norm.weight", {d});
+			add_t("blk.0.attn_q.weight", {d, nh * hd});
+			add_t("blk.0.attn_k.weight", {d, nkv * hd});
+			add_t("blk.0.attn_v.weight", {d, nkv * hd});
+			add_t("blk.0.attn_output.weight", {nh * hd, d});
+			add_t("blk.0.ffn_gate_inp.weight", {d, n_exp});
+			add_t("blk.0.ffn_gate_exps.weight", {d, d_ff_exp, n_exp});
+			add_t("blk.0.ffn_up_exps.weight", {d, d_ff_exp, n_exp});
+			add_t("blk.0.ffn_down_exps.weight", {d_ff_exp, d, n_exp});
+			add_t("blk.0.ffn_gate_shexp.weight", {d, d_ff_sh});
+			add_t("blk.0.ffn_up_shexp.weight", {d, d_ff_sh});
+			add_t("blk.0.ffn_down_shexp.weight", {d_ff_sh, d});
+
+			push_pod(static_cast<uint32_t>(0x46554747u));
+			push_pod(static_cast<uint32_t>(3u));
+			push_pod(static_cast<uint64_t>(tensors.size()));
+			push_pod(static_cast<uint64_t>(12u));
+			add_kv_str("general.architecture", "qwen35moe");
+			add_kv_u32("qwen35moe.block_count", n_layers);
+			add_kv_u32("qwen35moe.embedding_length", d);
+			add_kv_u32("qwen35moe.attention.head_count", nh);
+			add_kv_u32("qwen35moe.attention.head_count_kv", nkv);
+			add_kv_u32("qwen35moe.attention.key_length", hd);
+			add_kv_u32("qwen35moe.full_attention_interval", 1u);
+			add_kv_u32("qwen35moe.context_length", 128u);
+			add_kv_u32("qwen35moe.expert_count", n_exp);
+			add_kv_u32("qwen35moe.expert_used_count", top_k);
+			add_kv_u32("qwen35moe.expert_feed_forward_length", d_ff_exp);
+			add_kv_u32("qwen35moe.expert_shared_feed_forward_length", d_ff_sh);
+			uint64_t off = 0u;
+			for (const auto &ts : tensors) {
+				push_str(ts.name);
+				push_pod(static_cast<uint32_t>(ts.dims.size()));
+				for (uint64_t dv : ts.dims)
+					push_pod(dv);
+				push_pod(static_cast<uint32_t>(ts.type));
+				push_pod(off);
+				off = (off + ts.nbytes + 31u) & ~uint64_t(31u);
+			}
+			while (out.size() % 32u != 0u)
+				out.push_back(0u);
+			out.resize(out.size() + static_cast<size_t>(off), 0u);
+			FILE *f = std::fopen(l3_tf.path.c_str(), "wb");
+			CHECK(f != nullptr);
+			CHECK(std::fwrite(out.data(), 1u, out.size(), f) == out.size());
+			std::fclose(f);
+		}
+		GgufFile l3_gguf;
+		ModelConfig l3_cfg{};
+		CHECK(l3_gguf.open(l3_tf.path) == 0);
+		CHECK(l3_gguf.parse_model_config(l3_cfg) == 0);
+		CHECK_EQ(l3_cfg.d_model, 512u);
+
+		class Exl3MoeOverlayStore final : public ModelStore {
+		public:
+			explicit Exl3MoeOverlayStore(const GgufFile &base) : base_(base)
+			{
+				make_exl3_exp("blk.0.ffn_gate_exps.weight", 512u, 128u, 4u, gate_tv_, gate_p0_, gate_p1_, gate_p2_);
+				make_exl3_exp("blk.0.ffn_up_exps.weight",   512u, 128u, 4u, up_tv_,   up_p0_,   up_p1_,   up_p2_);
+				make_exl3_exp("blk.0.ffn_down_exps.weight", 128u, 512u, 4u, down_tv_, down_p0_, down_p1_, down_p2_);
+			}
+			bool   is_open() const override { return base_.is_open(); }
+			size_t file_size() const override { return base_.file_size(); }
+			size_t shard_count() const override { return base_.shard_count(); }
+			const TensorView *find_tensor(const std::string &name) const override
+			{
+				if (name == gate_tv_.name) return &gate_tv_;
+				if (name == up_tv_.name)   return &up_tv_;
+				if (name == down_tv_.name) return &down_tv_;
+				return base_.find_tensor(name);
+			}
+			void for_each_tensor(
+				const std::function<void(const std::string &, const TensorView &)> &fn) const override
+			{
+				base_.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+					if (name == gate_tv_.name) fn(name, gate_tv_);
+					else if (name == up_tv_.name) fn(name, up_tv_);
+					else if (name == down_tv_.name) fn(name, down_tv_);
+					else fn(name, tv);
+				});
+			}
+			int parse_model_config(ModelConfig &out, std::string *err = nullptr) const override
+			{
+				return base_.parse_model_config(out, err);
+			}
+			int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override
+			{
+				return base_.load_tokenizer(tok, err);
+			}
+			int materialize_tensor(const TensorView &tv,
+					       std::vector<uint8_t> &scratch,
+					       const uint8_t **out_ptr,
+					       size_t *out_nbytes,
+					       std::string *err = nullptr) const override
+			{
+				if (&tv == &gate_tv_ || &tv == &up_tv_ || &tv == &down_tv_)
+					return -ENOTSUP;
+				return base_.materialize_tensor(tv, scratch, out_ptr, out_nbytes, err);
+			}
+			int materialize_bundle(const TensorView &tv,
+					       std::vector<std::vector<uint8_t>> &plane_scratch,
+					       WeightBundle &out,
+					       std::string *err = nullptr) const override
+			{
+				if (&tv == &gate_tv_ || &tv == &up_tv_ || &tv == &down_tv_) {
+					plane_scratch.clear();
+					out = tv.bundle;
+					out.materialized = true;
+					return 0;
+				}
+				return base_.materialize_bundle(tv, plane_scratch, out, err);
+			}
+		private:
+			static void make_exl3_exp(const char *name, uint32_t K, uint32_t R, uint32_t E,
+						  TensorView &tv,
+						  std::vector<uint8_t> &p0,
+						  std::vector<uint8_t> &p1,
+						  std::vector<uint8_t> &p2)
+			{
+				const Exl3Shape sh{8u, Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::F16};
+				WeightBundle wb = exl3_test_bundle(sh, K, R, exl3_pad128(R), E, false);
+				p0.assign(wb.planes[0].nbytes, 0u);
+				p1.assign(wb.planes[1].nbytes, 0u);
+				p2.assign(wb.planes[2].nbytes, 0u);
+				wb.planes[0].data = p0.data();
+				wb.planes[1].data = p1.data();
+				wb.planes[2].data = p2.data();
+				wb.materialized   = true;
+				tv.name           = name;
+				tv.format         = WeightFormat::Exl3;
+				tv.type           = GgmlType::Unknown;
+				tv.ndims          = 3u;
+				tv.dims[0]        = K;
+				tv.dims[1]        = R;
+				tv.dims[2]        = E;
+				tv.dims[3]        = 1u;
+				tv.bundle         = wb;
+			}
+			const GgufFile      &base_;
+			TensorView           gate_tv_{}, up_tv_{}, down_tv_{};
+			std::vector<uint8_t> gate_p0_, gate_p1_, gate_p2_;
+			std::vector<uint8_t> up_p0_,   up_p1_,   up_p2_;
+			std::vector<uint8_t> down_p0_, down_p1_, down_p2_;
+		};
+
+		Exl3MoeOverlayStore l3_store(l3_gguf);
+		reset_state();
+		auto hip = create_hip_backend(mock_lib_path, elf_hsaco.path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(l3_store, l3_cfg, 0u, 1u, true, true) == 0);
+		CHECK(hip->alloc_state_paged(KvPoolConfig{128u, 1u, 64u, KvCacheType::F16, KvCacheType::F16}) == 0);
+		auto *s = get_state();
+
+		/* M=8 and M=16 (<= 32): use L3-pinned device-local atomic combine path */
+		for (uint32_t m : {8u, 16u}) {
+			std::vector<int32_t> toks(m, 3);
+			s->launch_log_count = 0;
+			CHECK(hip->embed_tokens(toks.data(), m) == 0);
+			CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, m) == 0);
+			const auto launches = host_launches(s);
+			CHECK_EQ(count_kernel(launches, "moe_scatter_sorted_weights"), 1);
+			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma_acc_i32"), 1);
+			CHECK_EQ(count_kernel(launches, "moe_combine_i32_to_f32"), 1);
+			CHECK_EQ(count_kernel(launches, "moe_reset_ovf_count"), 1);
+			CHECK_EQ(count_kernel(launches, "moe_ungroup_weighted_reduce"), 0);
+		}
+
+		/* M=64 (> 32): falls back to standard sorted_out + moe_ungroup_weighted_reduce */
+		{
+			std::vector<int32_t> toks(64u, 3);
+			s->launch_log_count = 0;
+			CHECK(hip->embed_tokens(toks.data(), 64u) == 0);
+			CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, 64u) == 0);
+			const auto launches = host_launches(s);
+			CHECK_EQ(count_kernel(launches, "moe_scatter_sorted_weights"), 0);
+			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma_acc_i32"), 0);
+			CHECK_EQ(count_kernel(launches, "moe_combine_i32_to_f32"), 0);
+			CHECK_EQ(count_kernel(launches, "moe_reset_ovf_count"), 0);
+			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma"), 1);
+			CHECK_EQ(count_kernel(launches, "moe_ungroup_weighted_reduce"), 1);
+		}
 	}
 
 	/* Verify zero VRAM and host leaks on teardown */

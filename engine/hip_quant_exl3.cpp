@@ -175,6 +175,7 @@ int exl3_hip_load_functions(void *state,
 		{"matmul_exl3_splitk_reduce",            &Exl3HipState::fn_splitk_reduce},
 		{"moe_down_exl3_partial",                &Exl3HipState::fn_moe_down_partial},
 		{"moe_down_exl3_reduce",                 &Exl3HipState::fn_moe_down_reduce},
+		{"moe_grouped_down_exl3_wmma_acc_i32",   &Exl3HipState::fn_moe_grouped_down_acc_i32},
 	};
 	struct HotSpec {
 		const char *gemv;
@@ -214,7 +215,7 @@ int exl3_hip_load_functions(void *state,
 		},
 	};
 
-	/* All 30 symbols or none: a partial load never leaves a half-populated table behind. */
+	/* All 31 symbols or none: a partial load never leaves a half-populated table behind. */
 	Exl3HipState loaded{};
 	for (const auto &sp : kBaseSpecs) {
 		const int rc = get_fn(loader_ctx, sp.name, loaded.*(sp.slot));
@@ -687,6 +688,29 @@ int exl3_hip_launch_moe_grouped_down(const void *state,
 	void *d_trellis = down.bufs[0];
 	void *d_suh     = down.bufs[1];
 	void *d_svh     = down.bufs[2];
+
+	const HipMoeL3AccCtx *l3 = lc.moe_l3_acc;
+	if (l3 && l3->is_device_local_vram && l3->acc_i32 && l3->ovf_log && l3->ovf_count &&
+	    l3->sorted_tok_idx && l3->sorted_weights && l3->top_k > 0u && st.fn_moe_grouped_down_acc_i32) {
+		void    *sorted_tok_idx = l3->sorted_tok_idx;
+		void    *sorted_weights = l3->sorted_weights;
+		void    *acc_vram       = l3->acc_i32;
+		void    *ovf_log        = l3->ovf_log;
+		void    *ovf_count      = l3->ovf_count;
+		uint32_t top_k          = l3->top_k;
+		void *l3_params[] = {
+			&sorted_act, &d_trellis, &d_suh, &d_svh, &tile_map, &tile_count_buf,
+			&sorted_tok_idx, &sorted_weights, &acc_vram, &ovf_log, &ovf_count,
+			&d_ff_exp, &d_model, &top_k,
+			&g.n_pad, &g.halves, &g.codebook, &g.suh_dtype, &g.svh_dtype,
+			&g.trellis_stride, &g.suh_stride, &g.svh_stride
+		};
+		const int lrc = lc.launch_kernel(lc.ctx, st.fn_moe_grouped_down_acc_i32, exl3_blocks(d_model),
+						 max_tiles, 1u, kExl3Threads, 1u, 1u, 0u, l3_params);
+		if (lrc == 0 && lc.moe_l3_acc_consumed)
+			*lc.moe_l3_acc_consumed = true;
+		return lrc;
+	}
 
 	void *params[] = {
 		&sorted_act, &d_trellis, &d_suh, &d_svh, &tile_map, &tile_count_buf, &sorted_out,
