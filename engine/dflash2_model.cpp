@@ -24,6 +24,12 @@ namespace cinder {
 namespace {
 
 constexpr uint32_t kMaxDFlash2Layers = 4096u;
+constexpr uint64_t kMaxDFlash2Vocab  = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+
+bool checked_mul(size_t a, size_t b, size_t &out)
+{
+	return !__builtin_mul_overflow(a, b, &out);
+}
 
 void set_err(std::string *err, const std::string &msg)
 {
@@ -270,8 +276,13 @@ void apply_dynamic_causal_conv(float *x,
 {
 	if (kernel_proj_w.empty() || kernel_size == 0u || group_size == 0u)
 		return;
-	const uint32_t n_groups = (hidden_size + group_size - 1u) / group_size;
-	const uint32_t proj_dim = n_groups * kernel_size;
+	const uint64_t n_groups64 = (static_cast<uint64_t>(hidden_size) + group_size - 1u) / group_size;
+	uint64_t proj_dim64 = 0u;
+	if (__builtin_mul_overflow(n_groups64, static_cast<uint64_t>(kernel_size), &proj_dim64) ||
+	    proj_dim64 > std::numeric_limits<uint32_t>::max())
+		return;
+	const uint32_t n_groups = static_cast<uint32_t>(n_groups64);
+	const uint32_t proj_dim = static_cast<uint32_t>(proj_dim64);
 	if (kernel_proj_w.size() != static_cast<size_t>(proj_dim) * hidden_size)
 		return;
 
@@ -534,8 +545,14 @@ int parse_dflash2_config_json(const JsonValue &root,
 		set_err(err, "DFlash2 config invalid rope_theta");
 		return -EINVAL;
 	}
-	const JsonValue *rp = tc ? tc->find("rope_parameters") : root.find("rope_parameters");
-	if (rp && rp->is_object()) {
+	const JsonValue *rp = tc ? tc->find("rope_parameters") : nullptr;
+	if (!rp || rp->is_null())
+		rp = root.find("rope_parameters");
+	if (rp && !rp->is_null()) {
+		if (!rp->is_object()) {
+			set_err(err, "DFlash2 config rope_parameters must be an object");
+			return -EINVAL;
+		}
 		bool rp_found = false;
 		if (!get_f32_multi(rp, nullptr, "rope_theta", out.rope_theta, rp_found)) {
 			set_err(err, "DFlash2 config invalid rope_parameters.rope_theta");
@@ -547,12 +564,20 @@ int parse_dflash2_config_json(const JsonValue &root,
 		return -EINVAL;
 	}
 
-	if (!get_u32_multi(tc, &root, nullptr, "vocab_size", out.vocab_size, found)) {
+	if (!get_u32_multi(tc, &root, nullptr, "vocab_size", out.vocab_size, found) ||
+	    (found && (out.vocab_size == 0u ||
+		       out.vocab_size > kMaxDFlash2Vocab))) {
 		set_err(err, "DFlash2 config invalid vocab_size");
 		return -EINVAL;
 	}
-	if (!get_u32_multi(dc, tc, &root, "target_hidden_size", out.target_hidden_size, found)) {
+	if (!get_u32_multi(dc, tc, &root, "target_hidden_size", out.target_hidden_size, found) ||
+	    (found && out.target_hidden_size == 0u)) {
 		set_err(err, "DFlash2 config invalid target_hidden_size");
+		return -EINVAL;
+	}
+	if (out.vocab_size != 0u &&
+	    static_cast<uint64_t>(out.mask_token_id) >= out.vocab_size) {
+		set_err(err, "DFlash2 config mask_token_id must be < vocab_size");
 		return -EINVAL;
 	}
 
@@ -639,7 +664,8 @@ int DFlash2ModelStore::open(const std::string &path, std::string *err)
 
 	/* Optional embed_tokens / lm_head */
 	if (const SafetensorsRawTensor *emb_rt = find_tensor_alias(raw, "embed_tokens.weight")) {
-		if (emb_rt->shape.size() != 2u || emb_rt->shape[1] != H || emb_rt->shape[0] == 0u) {
+		if (emb_rt->shape.size() != 2u || emb_rt->shape[1] != H ||
+		    emb_rt->shape[0] == 0u || emb_rt->shape[0] > kMaxDFlash2Vocab) {
 			set_err(err, "invalid shape on DFlash2 'embed_tokens.weight'");
 			close();
 			return -EINVAL;
@@ -656,7 +682,8 @@ int DFlash2ModelStore::open(const std::string &path, std::string *err)
 		}
 	}
 	if (const SafetensorsRawTensor *hd_rt = find_tensor_alias(raw, "lm_head.weight")) {
-		if (hd_rt->shape.size() != 2u || hd_rt->shape[1] != H || hd_rt->shape[0] == 0u) {
+		if (hd_rt->shape.size() != 2u || hd_rt->shape[1] != H ||
+		    hd_rt->shape[0] == 0u || hd_rt->shape[0] > kMaxDFlash2Vocab) {
 			set_err(err, "invalid shape on DFlash2 'lm_head.weight'");
 			close();
 			return -EINVAL;
@@ -754,7 +781,8 @@ int DFlash2ModelStore::open(const std::string &path, std::string *err)
 			return -EINVAL;
 		}
 		if (sel_hp->shape.size() != 2u || sel_hp->shape[0] != cfg_.selector_rank || sel_hp->shape[1] != H ||
-		    sel_pr->shape.size() != 2u || sel_pr->shape[1] != cfg_.selector_rank || sel_pr->shape[0] == 0u ||
+		    sel_pr->shape.size() != 2u || sel_pr->shape[1] != cfg_.selector_rank ||
+		    sel_pr->shape[0] == 0u || sel_pr->shape[0] > kMaxDFlash2Vocab ||
 		    sel_su->shape.size() != 2u || sel_su->shape[1] != cfg_.selector_rank || sel_su->shape[0] != sel_pr->shape[0]) {
 			set_err(err, "shape mismatch in DFlash2 selector weights");
 			close();
@@ -775,6 +803,13 @@ int DFlash2ModelStore::open(const std::string &path, std::string *err)
 		weights_.has_selector = true;
 	}
 
+	if (cfg_.vocab_size != 0u &&
+	    static_cast<uint64_t>(cfg_.mask_token_id) >= cfg_.vocab_size) {
+		set_err(err, "DFlash2 mask_token_id must be < vocab_size");
+		close();
+		return -EINVAL;
+	}
+
 	loaded_ = true;
 	return 0;
 }
@@ -787,23 +822,27 @@ void DFlash2ModelStore::close()
 	loaded_  = false;
 }
 
-int DFlash2CpuRunner::init(const DFlash2ModelStore &store, std::string *err)
+int DFlash2CpuRunner::init(const DFlash2ModelStore &store,
+			   std::string *err,
+			   uint32_t target_vocab_size)
 {
 	if (!store.is_open()) {
 		set_err(err, "DFlash2ModelStore is not open");
 		return -EINVAL;
 	}
-	return init(store.config(), store.weights(), err);
+	return init(store.config(), store.weights(), err, target_vocab_size);
 }
 
 int DFlash2CpuRunner::init(const DFlash2Config &cfg,
 			   const DFlash2Weights &weights,
-			   std::string *err)
+			   std::string *err,
+			   uint32_t target_vocab_size)
 {
-	initialized_ = false;
+	initialized_      = false;
 	kv_cache_.clear();
-	kv_len_ = 0u;
-	kv_cap_ = 0u;
+	kv_len_           = 0u;
+	kv_cap_           = 0u;
+	min_valid_kv_pos_ = 0u;
 
 	if (cfg.hidden_size == 0u || cfg.intermediate_size == 0u ||
 	    cfg.num_hidden_layers == 0u || cfg.num_attn_heads == 0u ||
@@ -814,14 +853,46 @@ int DFlash2CpuRunner::init(const DFlash2Config &cfg,
 		set_err(err, "invalid DFlash2Config or target_hidden_size for DFlash2CpuRunner");
 		return -EINVAL;
 	}
+	if (!std::isfinite(cfg.rms_eps) || cfg.rms_eps <= 0.0f ||
+	    !std::isfinite(cfg.rope_theta) || cfg.rope_theta <= 0.0f) {
+		set_err(err, "DFlash2Config rms_eps and rope_theta must be positive and finite");
+		return -EINVAL;
+	}
+	if (cfg.mask_token_id < 0) {
+		set_err(err, "DFlash2Config mask_token_id must be non-negative");
+		return -EINVAL;
+	}
 
-	const size_t H      = cfg.hidden_size;
-	const size_t I      = cfg.intermediate_size;
-	const size_t q_dim  = static_cast<size_t>(cfg.num_attn_heads) * cfg.head_dim;
-	const size_t kv_dim = static_cast<size_t>(cfg.num_kv_heads) * cfg.head_dim;
-	const size_t fc_in  = cfg.target_layer_ids.size() * weights.target_hidden_size;
+	/* All per-row dimensions are consumed as uint32_t by the compute kernels. */
+	constexpr size_t kMaxDim   = std::numeric_limits<uint32_t>::max();
+	const size_t     H         = cfg.hidden_size;
+	const size_t     I         = cfg.intermediate_size;
+	const size_t     n_taps    = cfg.target_layer_ids.size();
+	const size_t     n_groups  = cfg.conv_groups();
+	size_t q_dim = 0u, kv_dim = 0u, fc_in = 0u, proj_rows = 0u;
+	size_t fc_elems = 0u, q_elems = 0u, kv_elems = 0u, mlp_elems = 0u, proj_elems = 0u;
+	const bool dims_ok =
+		checked_mul(cfg.num_attn_heads, cfg.head_dim, q_dim) &&
+		checked_mul(cfg.num_kv_heads, cfg.head_dim, kv_dim) &&
+		checked_mul(n_taps, weights.target_hidden_size, fc_in) &&
+		checked_mul(n_groups, cfg.conv_kernel_size, proj_rows) &&
+		q_dim <= kMaxDim && kv_dim <= kMaxDim && fc_in <= kMaxDim && proj_rows <= kMaxDim &&
+		checked_mul(H, fc_in, fc_elems) &&
+		checked_mul(q_dim, H, q_elems) &&
+		checked_mul(kv_dim, H, kv_elems) &&
+		checked_mul(I, H, mlp_elems) &&
+		checked_mul(proj_rows, H, proj_elems);
+	if (!dims_ok) {
+		set_err(err, "DFlash2Config dimensions overflow 32-bit kernel indexing");
+		return -EINVAL;
+	}
 
-	if (weights.fc_w.size() != H * fc_in ||
+	auto bad_opt = [](const std::vector<float> &v, size_t n) {
+		return !v.empty() && v.size() != n;
+	};
+
+	if (weights.fc_w.size() != fc_elems ||
+	    bad_opt(weights.fc_b, H) ||
 	    weights.hidden_norm_w.size() != H ||
 	    weights.norm_w.size() != H ||
 	    weights.layers.size() != cfg.num_hidden_layers) {
@@ -833,14 +904,28 @@ int DFlash2CpuRunner::init(const DFlash2Config &cfg,
 		const DFlash2LayerWeights &lw = weights.layers[l];
 		if (lw.input_layernorm_w.size() != H ||
 		    lw.post_attention_layernorm_w.size() != H ||
-		    lw.q_proj_w.size() != q_dim * H ||
-		    lw.k_proj_w.size() != kv_dim * H ||
-		    lw.v_proj_w.size() != kv_dim * H ||
-		    lw.o_proj_w.size() != H * q_dim ||
-		    lw.gate_proj_w.size() != I * H ||
-		    lw.up_proj_w.size() != I * H ||
-		    lw.down_proj_w.size() != H * I) {
+		    lw.q_proj_w.size() != q_elems ||
+		    lw.k_proj_w.size() != kv_elems ||
+		    lw.v_proj_w.size() != kv_elems ||
+		    lw.o_proj_w.size() != q_elems ||
+		    lw.gate_proj_w.size() != mlp_elems ||
+		    lw.up_proj_w.size() != mlp_elems ||
+		    lw.down_proj_w.size() != mlp_elems) {
 			set_err(err, "DFlash2LayerWeights dimension mismatch at layer " + std::to_string(l));
+			return -EINVAL;
+		}
+		if (bad_opt(lw.q_norm_w, cfg.head_dim) ||
+		    bad_opt(lw.k_norm_w, cfg.head_dim) ||
+		    bad_opt(lw.q_bias, q_dim) ||
+		    bad_opt(lw.k_bias, kv_dim) ||
+		    bad_opt(lw.v_bias, kv_dim) ||
+		    bad_opt(lw.o_bias, H) ||
+		    bad_opt(lw.attn_conv_kernel_proj_w, proj_elems) ||
+		    bad_opt(lw.attn_conv_kernel_proj_b, proj_rows) ||
+		    bad_opt(lw.mlp_conv_kernel_proj_w, proj_elems) ||
+		    bad_opt(lw.mlp_conv_kernel_proj_b, proj_rows)) {
+			set_err(err, "DFlash2LayerWeights optional tensor size mismatch at layer " +
+					     std::to_string(l));
 			return -EINVAL;
 		}
 	}
@@ -856,36 +941,64 @@ int DFlash2CpuRunner::init(const DFlash2Config &cfg,
 		}
 	}
 
+	/* Vocabulary: config, then embed_tokens, lm_head, selector, then the caller fallback. */
+	uint64_t vocab = cfg.vocab_size;
+	if (vocab == 0u && !weights.embed_tokens_w.empty())
+		vocab = weights.embed_tokens_w.size() / H;
+	if (vocab == 0u && !weights.lm_head_w.empty())
+		vocab = weights.lm_head_w.size() / H;
+	if (vocab == 0u && weights.has_selector)
+		vocab = weights.selector.predecessor_codebook.size() / cfg.selector_rank;
+	if (vocab == 0u)
+		vocab = target_vocab_size;
+	if (vocab == 0u) {
+		set_err(err, "DFlash2 vocab_size is unknown: config, weights and target_vocab_size all lack it");
+		return -EINVAL;
+	}
+	if (vocab > kMaxDFlash2Vocab) {
+		set_err(err, "DFlash2 vocab_size exceeds INT32_MAX");
+		return -EINVAL;
+	}
+	if (static_cast<uint64_t>(cfg.mask_token_id) >= vocab) {
+		set_err(err, "DFlash2Config mask_token_id must be < vocab_size");
+		return -EINVAL;
+	}
+	if ((!weights.embed_tokens_w.empty() && weights.embed_tokens_w.size() != vocab * H) ||
+	    (!weights.lm_head_w.empty() && weights.lm_head_w.size() != vocab * H)) {
+		set_err(err, "DFlash2 embed_tokens/lm_head size mismatches vocab_size * hidden_size");
+		return -EINVAL;
+	}
+
+	/* Keep rollback margin beyond sliding_window so rollback_kv() never reads overwritten slots. */
+	const size_t rollback_margin = std::max<size_t>(cfg.block_size, 32u);
+	const size_t kv_cap          = static_cast<size_t>(cfg.sliding_window) + rollback_margin;
+	size_t       cache_elems     = 0u;
+	if (!checked_mul(kv_cap, kv_dim, cache_elems)) {
+		set_err(err, "DFlash2 KV cache size overflow");
+		return -EINVAL;
+	}
+
 	cfg_     = cfg;
 	weights_ = weights;
 	if (cfg_.target_hidden_size == 0u)
 		cfg_.target_hidden_size = weights_.target_hidden_size;
-	if (cfg_.vocab_size == 0u && !weights_.embed_tokens_w.empty())
-		cfg_.vocab_size = static_cast<uint32_t>(weights_.embed_tokens_w.size() / H);
-	if (cfg_.vocab_size == 0u && !weights_.lm_head_w.empty())
-		cfg_.vocab_size = static_cast<uint32_t>(weights_.lm_head_w.size() / H);
-	if (cfg_.vocab_size == 0u && weights_.has_selector) {
-		cfg_.vocab_size = static_cast<uint32_t>(
-			weights_.selector.predecessor_codebook.size() / cfg_.selector_rank);
-	}
+	cfg_.vocab_size = static_cast<uint32_t>(vocab);
 
-	/* Keep rollback margin beyond sliding_window so rollback_kv() never reads overwritten slots. */
-	const size_t rollback_margin = std::max<size_t>(cfg_.block_size, 32u);
-	kv_cap_ = static_cast<size_t>(cfg_.sliding_window) + rollback_margin;
+	kv_cap_ = kv_cap;
 	kv_cache_.resize(cfg_.num_hidden_layers);
 	for (LayerKvCache &lc : kv_cache_) {
-		lc.k.assign(kv_cap_ * kv_dim, 0.0f);
-		lc.v.assign(kv_cap_ * kv_dim, 0.0f);
+		lc.k.assign(cache_elems, 0.0f);
+		lc.v.assign(cache_elems, 0.0f);
 	}
 
-	kv_len_      = 0u;
 	initialized_ = true;
 	return 0;
 }
 
 void DFlash2CpuRunner::reset()
 {
-	kv_len_ = 0u;
+	kv_len_           = 0u;
+	min_valid_kv_pos_ = 0u;
 	for (LayerKvCache &lc : kv_cache_) {
 		std::fill(lc.k.begin(), lc.k.end(), 0.0f);
 		std::fill(lc.v.begin(), lc.v.end(), 0.0f);
@@ -898,13 +1011,20 @@ int DFlash2CpuRunner::rollback_kv(size_t new_kv_len, std::string *err)
 		set_err(err, "DFlash2CpuRunner is not initialized");
 		return -EINVAL;
 	}
+	if (new_kv_len == 0u) {
+		/* An empty cache needs no retained context: the ring is logically fresh. */
+		kv_len_           = 0u;
+		min_valid_kv_pos_ = 0u;
+		return 0;
+	}
 	if (new_kv_len > kv_len_) {
 		set_err(err, "cannot rollback KV cache forward past current length");
-		return -EINVAL;
+		return -ERANGE;
 	}
-	const size_t retained_window = std::min<size_t>(new_kv_len, cfg_.sliding_window);
-	const size_t oldest_needed   = new_kv_len - retained_window;
-	if (kv_len_ > kv_cap_ && oldest_needed < (kv_len_ - kv_cap_)) {
+	const size_t oldest_needed = (new_kv_len > cfg_.sliding_window)
+					     ? (new_kv_len - cfg_.sliding_window)
+					     : 0u;
+	if (oldest_needed < min_valid_kv_pos_) {
 		set_err(err, "rollback_kv exceeded ring-buffer rollback margin");
 		return -ERANGE;
 	}
@@ -940,6 +1060,37 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 	const uint32_t q_dim  = n_head * hd;
 	const uint32_t kv_dim = n_kv * hd;
 	const uint32_t gqa_g  = n_head / n_kv;
+	const uint32_t V      = cfg_.vocab_size;
+
+	/*
+	 * Validate every call-dependent precondition up front. No state (kv_cache_,
+	 * kv_len_, min_valid_kv_pos_) is mutated until all layers, the head and the
+	 * finite-logit check have succeeded, so a failed call leaves the runner intact.
+	 */
+	constexpr uint64_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+	if (anchor_token < 0 || static_cast<uint64_t>(anchor_token) >= V) {
+		set_err(err, "anchor_token out of range for DFlash2 vocab_size");
+		return -EINVAL;
+	}
+	if (!embed_fn && weights_.embed_tokens_w.empty()) {
+		set_err(err, "no embed_fn or internal embed_tokens_w available");
+		return -EINVAL;
+	}
+	if (!head_fn && weights_.lm_head_w.empty()) {
+		set_err(err, "no head_fn or internal lm_head_w available");
+		return -EINVAL;
+	}
+	if (weights_.has_selector &&
+	    V > weights_.selector.predecessor_codebook.size() / cfg_.selector_rank) {
+		set_err(err, "DFlash2 selector codebook smaller than vocab_size");
+		return -EINVAL;
+	}
+	if (static_cast<uint64_t>(n_tap_tokens) > kMaxU32 ||
+	    static_cast<uint64_t>(pos) + B > kMaxU32 ||
+	    static_cast<uint64_t>(kv_len_) + n_tap_tokens > kMaxU32) {
+		set_err(err, "DFlash2 draft_block position or tap count exceeds 32-bit range");
+		return -EINVAL;
+	}
 
 	/* 1. Embed [anchor_token, mask_token_id, ..., mask_token_id] */
 	std::vector<int32_t> blk_tokens(B, cfg_.mask_token_id);
@@ -947,39 +1098,36 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 	std::vector<float> x(static_cast<size_t>(B) * H, 0.0f);
 	if (embed_fn) {
 		embed_fn(blk_tokens.data(), B, x.data());
-	} else if (!weights_.embed_tokens_w.empty()) {
-		const size_t vs = weights_.embed_tokens_w.size() / H;
+	} else {
 		for (uint32_t b = 0u; b < B; b++) {
-			const int32_t tid = blk_tokens[b];
-			if (tid < 0 || static_cast<size_t>(tid) >= vs) {
-				set_err(err, "token id out of range for DFlash2 embed_tokens");
-				return -EINVAL;
-			}
 			std::memcpy(x.data() + static_cast<size_t>(b) * H,
-				    weights_.embed_tokens_w.data() + static_cast<size_t>(tid) * H,
+				    weights_.embed_tokens_w.data() +
+					    static_cast<size_t>(blk_tokens[b]) * H,
 				    static_cast<size_t>(H) * sizeof(float));
 		}
-	} else {
-		set_err(err, "no embed_fn or internal embed_tokens_w available");
-		return -EINVAL;
-	}
-
-	/* 2. Project and normalize target taps -> ctx_proj [n_tap_tokens, H] */
-	std::vector<float> ctx_proj;
-	if (n_tap_tokens > 0u) {
-		const uint32_t fc_in = static_cast<uint32_t>(
-			cfg_.target_layer_ids.size() * weights_.target_hidden_size);
-		std::vector<float> ctx_raw(n_tap_tokens * H, 0.0f);
-		linear_rows(target_taps, weights_.fc_w,
-			    weights_.fc_b.empty() ? nullptr : &weights_.fc_b,
-			    static_cast<uint32_t>(n_tap_tokens), H, fc_in, ctx_raw.data());
-		ctx_proj.resize(n_tap_tokens * H, 0.0f);
-		rmsnorm_rows(ctx_raw.data(), weights_.hidden_norm_w.data(), ctx_proj.data(),
-			     static_cast<uint32_t>(n_tap_tokens), H, cfg_.rms_eps);
 	}
 
 	const size_t base_kv_len = kv_len_;
 	const size_t new_kv_len  = base_kv_len + n_tap_tokens;
+	/* Only the newest kv_cap_ taps can survive in the ring; older ones are never read. */
+	const size_t skip_taps   = (n_tap_tokens > kv_cap_) ? (n_tap_tokens - kv_cap_) : 0u;
+	const size_t n_stage     = n_tap_tokens - skip_taps;
+	const size_t stage_first = base_kv_len + skip_taps; /* absolute position of staged row 0 */
+
+	/* 2. Project and normalize target taps -> ctx_proj [n_stage, H] */
+	std::vector<float> ctx_proj;
+	if (n_stage > 0u) {
+		const size_t fc_in = cfg_.target_layer_ids.size() * weights_.target_hidden_size;
+		std::vector<float> ctx_raw(n_stage * H, 0.0f);
+		linear_rows(target_taps + skip_taps * fc_in, weights_.fc_w,
+			    weights_.fc_b.empty() ? nullptr : &weights_.fc_b,
+			    static_cast<uint32_t>(n_stage), H, static_cast<uint32_t>(fc_in),
+			    ctx_raw.data());
+		ctx_proj.resize(n_stage * H, 0.0f);
+		rmsnorm_rows(ctx_raw.data(), weights_.hidden_norm_w.data(), ctx_proj.data(),
+			     static_cast<uint32_t>(n_stage), H, cfg_.rms_eps);
+	}
+
 	const size_t win_start   = (new_kv_len > cfg_.sliding_window)
 					   ? (new_kv_len - cfg_.sliding_window)
 					   : 0u;
@@ -991,8 +1139,10 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 	std::vector<float> q_blk(static_cast<size_t>(B) * q_dim, 0.0f);
 	std::vector<float> k_blk(static_cast<size_t>(B) * kv_dim, 0.0f);
 	std::vector<float> v_blk(static_cast<size_t>(B) * kv_dim, 0.0f);
-	std::vector<float> k_ctx(n_tap_tokens * kv_dim, 0.0f);
-	std::vector<float> v_ctx(n_tap_tokens * kv_dim, 0.0f);
+	/* Staged tap K/V rows per layer: committed to kv_cache_ only after full success. */
+	const size_t       stage_layer_elems = n_stage * kv_dim;
+	std::vector<float> stage_k(static_cast<size_t>(cfg_.num_hidden_layers) * stage_layer_elems, 0.0f);
+	std::vector<float> stage_v(stage_k.size(), 0.0f);
 	std::vector<float> attn_out(static_cast<size_t>(B) * q_dim, 0.0f);
 	std::vector<float> attn_proj(static_cast<size_t>(B) * H, 0.0f);
 	std::vector<float> h_norm(static_cast<size_t>(B) * H, 0.0f);
@@ -1004,31 +1154,39 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 	/* 3. N sliding-window GQA transformer layers */
 	for (uint32_t l = 0u; l < cfg_.num_hidden_layers; l++) {
 		const DFlash2LayerWeights &lw = weights_.layers[l];
-		LayerKvCache &lc = kv_cache_[l];
+		const LayerKvCache &lc = kv_cache_[l];
+		float *sk = stage_k.data() + static_cast<size_t>(l) * stage_layer_elems;
+		float *sv = stage_v.data() + static_cast<size_t>(l) * stage_layer_elems;
 
-		/* Project and append target tap context KV into sliding-window ring cache */
-		if (n_tap_tokens > 0u) {
+		/* Project target tap context KV into this layer's staging rows (RoPE'd K). */
+		if (n_stage > 0u) {
 			linear_rows(ctx_proj.data(), lw.k_proj_w,
 				    lw.k_bias.empty() ? nullptr : &lw.k_bias,
-				    static_cast<uint32_t>(n_tap_tokens), kv_dim, H, k_ctx.data());
+				    static_cast<uint32_t>(n_stage), kv_dim, H, sk);
 			linear_rows(ctx_proj.data(), lw.v_proj_w,
 				    lw.v_bias.empty() ? nullptr : &lw.v_bias,
-				    static_cast<uint32_t>(n_tap_tokens), kv_dim, H, v_ctx.data());
-			for (size_t t = 0u; t < n_tap_tokens; t++) {
-				const uint32_t kv_pos = static_cast<uint32_t>(base_kv_len + t);
-				float *kt = k_ctx.data() + t * kv_dim;
+				    static_cast<uint32_t>(n_stage), kv_dim, H, sv);
+			for (size_t s = 0u; s < n_stage; s++) {
+				const uint32_t kv_pos = static_cast<uint32_t>(stage_first + s);
+				float *kt = sk + s * kv_dim;
 				for (uint32_t kh = 0u; kh < n_kv; kh++) {
 					float *kh_p = kt + static_cast<size_t>(kh) * hd;
 					if (!lw.k_norm_w.empty())
 						rmsnorm_vec(kh_p, lw.k_norm_w.data(), kh_p, hd, cfg_.rms_eps);
 					apply_rope_neox(kh_p, hd, kv_pos, cfg_.rope_theta);
 				}
-				const size_t slot = kv_pos % kv_cap_;
-				std::memcpy(lc.k.data() + slot * kv_dim, kt, kv_dim * sizeof(float));
-				std::memcpy(lc.v.data() + slot * kv_dim,
-					    v_ctx.data() + t * kv_dim, kv_dim * sizeof(float));
 			}
 		}
+
+		/* Context K/V row for absolute position p: staged if new this call, else ring slot. */
+		auto ctx_k_row = [&](size_t p) -> const float * {
+			return (p >= stage_first) ? sk + (p - stage_first) * kv_dim
+						   : lc.k.data() + (p % kv_cap_) * kv_dim;
+		};
+		auto ctx_v_row = [&](size_t p) -> const float * {
+			return (p >= stage_first) ? sv + (p - stage_first) * kv_dim
+						   : lc.v.data() + (p % kv_cap_) * kv_dim;
+		};
 
 		/* Block Q, K, V */
 		rmsnorm_rows(x.data(), lw.input_layernorm_w.data(), x_norm.data(), B, H, cfg_.rms_eps);
@@ -1067,16 +1225,10 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 
 				float max_s = -std::numeric_limits<float>::infinity();
 				for (size_t idx = 0u; idx < total_kv; idx++) {
-					const float *k_ptr = nullptr;
-					if (idx < win_len) {
-						const size_t slot = (win_start + idx) % kv_cap_;
-						k_ptr = lc.k.data() + slot * kv_dim +
-							static_cast<size_t>(kh) * hd;
-					} else {
-						const size_t bj = idx - win_len;
-						k_ptr = k_blk.data() + bj * kv_dim +
-							static_cast<size_t>(kh) * hd;
-					}
+					const float *k_ptr = (idx < win_len)
+								     ? ctx_k_row(win_start + idx)
+								     : k_blk.data() + (idx - win_len) * kv_dim;
+					k_ptr += static_cast<size_t>(kh) * hd;
 					double dot = 0.0;
 					for (uint32_t d = 0u; d < hd; d++)
 						dot += static_cast<double>(qh_p[d]) *
@@ -1101,16 +1253,10 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 				std::fill(oh_p, oh_p + hd, 0.0f);
 				for (size_t idx = 0u; idx < total_kv; idx++) {
 					const float p = scores[idx] * inv_sum;
-					const float *v_ptr = nullptr;
-					if (idx < win_len) {
-						const size_t slot = (win_start + idx) % kv_cap_;
-						v_ptr = lc.v.data() + slot * kv_dim +
-							static_cast<size_t>(kh) * hd;
-					} else {
-						const size_t bj = idx - win_len;
-						v_ptr = v_blk.data() + bj * kv_dim +
-							static_cast<size_t>(kh) * hd;
-					}
+					const float *v_ptr = (idx < win_len)
+								     ? ctx_v_row(win_start + idx)
+								     : v_blk.data() + (idx - win_len) * kv_dim;
+					v_ptr += static_cast<size_t>(kh) * hd;
 					for (uint32_t d = 0u; d < hd; d++)
 						oh_p[d] += p * v_ptr[d];
 				}
@@ -1143,36 +1289,18 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 			x[i] += mlp_out[i];
 	}
 
-	kv_len_ = new_kv_len;
-
 	/* 4. Final RMSNorm */
 	std::vector<float> out_hidden(static_cast<size_t>(B) * H, 0.0f);
 	rmsnorm_rows(x.data(), weights_.norm_w.data(), out_hidden.data(), B, H, cfg_.rms_eps);
 
 	/* 5. Project logits for positions 1 .. B - 1 */
 	const uint32_t n_draft = B - 1u;
-	uint32_t V = cfg_.vocab_size;
-	if (V == 0u && !weights_.lm_head_w.empty())
-		V = static_cast<uint32_t>(weights_.lm_head_w.size() / H);
-	if (V == 0u) {
-		set_err(err, "DFlash2 vocab_size is 0; cannot project logits");
-		return -EINVAL;
-	}
-
 	std::vector<float> logits(static_cast<size_t>(n_draft) * V, 0.0f);
 	const float *draft_hidden = out_hidden.data() + H; /* skip anchor row 0 */
-	if (head_fn) {
+	if (head_fn)
 		head_fn(draft_hidden, n_draft, logits.data());
-	} else if (!weights_.lm_head_w.empty()) {
-		if (weights_.lm_head_w.size() != static_cast<size_t>(V) * H) {
-			set_err(err, "DFlash2 lm_head_w size mismatches vocab_size");
-			return -EINVAL;
-		}
+	else
 		linear_rows(draft_hidden, weights_.lm_head_w, nullptr, n_draft, V, H, logits.data());
-	} else {
-		set_err(err, "no head_fn or internal lm_head_w available");
-		return -EINVAL;
-	}
 
 	for (float v : logits) {
 		if (!std::isfinite(v)) {
@@ -1180,6 +1308,22 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 			return -ERANGE;
 		}
 	}
+
+	/* Every fallible step succeeded: commit staged tap K/V rows, kv_len_ and the watermark. */
+	for (uint32_t l = 0u; l < cfg_.num_hidden_layers; l++) {
+		LayerKvCache &lc = kv_cache_[l];
+		const size_t layer_off = static_cast<size_t>(l) * stage_layer_elems;
+		for (size_t s = 0u; s < n_stage; s++) {
+			const size_t slot = (stage_first + s) % kv_cap_;
+			std::memcpy(lc.k.data() + slot * kv_dim,
+				    stage_k.data() + layer_off + s * kv_dim, kv_dim * sizeof(float));
+			std::memcpy(lc.v.data() + slot * kv_dim,
+				    stage_v.data() + layer_off + s * kv_dim, kv_dim * sizeof(float));
+		}
+	}
+	kv_len_ = new_kv_len;
+	if (new_kv_len > kv_cap_)
+		min_valid_kv_pos_ = std::max(min_valid_kv_pos_, new_kv_len - kv_cap_);
 
 	if (out_logits)
 		*out_logits = logits;
@@ -1201,11 +1345,6 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 
 	const uint32_t R = cfg_.selector_rank;
 	const uint32_t K = std::min(cfg_.selector_top_k, V);
-	const size_t sel_vocab = weights_.selector.predecessor_codebook.size() / R;
-	if (V > sel_vocab) {
-		set_err(err, "DFlash2 selector codebook smaller than vocab_size");
-		return -EINVAL;
-	}
 
 	std::vector<std::vector<uint32_t>> topk_ids(n_draft, std::vector<uint32_t>(K, 0u));
 	std::vector<std::vector<float>>    topk_unary(n_draft, std::vector<float>(K, 0.0f));
@@ -1248,9 +1387,8 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 	std::vector<std::vector<float>>    dp(n_draft, std::vector<float>(K, -std::numeric_limits<float>::infinity()));
 	std::vector<std::vector<uint32_t>> backptr(n_draft, std::vector<uint32_t>(K, 0u));
 
-	const uint32_t anchor_u32 = (anchor_token >= 0 && static_cast<size_t>(anchor_token) < sel_vocab)
-					    ? static_cast<uint32_t>(anchor_token)
-					    : 0u;
+	/* anchor_token < V <= sel_vocab was validated up front; never clamped. */
+	const uint32_t anchor_u32 = static_cast<uint32_t>(anchor_token);
 	for (uint32_t j = 0u; j < K; j++) {
 		dp[0][j] = topk_unary[0][j] +
 			   bilinear_score(anchor_u32, topk_ids[0][j], proj_h.data());

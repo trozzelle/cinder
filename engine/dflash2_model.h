@@ -50,7 +50,9 @@ struct DFlash2Config {
 	{
 		if (conv_group_size == 0u || hidden_size == 0u)
 			return 0u;
-		return (hidden_size + conv_group_size - 1u) / conv_group_size;
+		const uint64_t n = (static_cast<uint64_t>(hidden_size) + conv_group_size - 1u) /
+				   conv_group_size;
+		return static_cast<uint32_t>(n);
 	}
 };
 
@@ -140,10 +142,20 @@ public:
 
 	DFlash2CpuRunner() = default;
 
+	/*
+	 * target_vocab_size is an optional fallback used only when the vocabulary
+	 * size cannot be inferred from the config, embed_tokens, lm_head or the
+	 * selector codebooks (pure sidecar checkpoints that rely on the target's
+	 * embed/head callbacks). init() fails with -EINVAL if no vocab_size can be
+	 * determined.
+	 */
 	int init(const DFlash2Config &cfg,
 		 const DFlash2Weights &weights,
-		 std::string *err = nullptr);
-	int init(const DFlash2ModelStore &store, std::string *err = nullptr);
+		 std::string *err = nullptr,
+		 uint32_t target_vocab_size = 0u);
+	int init(const DFlash2ModelStore &store,
+		 std::string *err = nullptr,
+		 uint32_t target_vocab_size = 0u);
 
 	void reset();
 	int  rollback_kv(size_t new_kv_len, std::string *err = nullptr);
@@ -161,6 +173,10 @@ public:
 	 *   head_fn:     optional target lm_head callback (falls back to weights_.lm_head_w)
 	 *   out_tokens:  filled with B - 1 drafted token IDs
 	 *   out_logits:  optional [B - 1, vocab_size] logits output
+	 *
+	 * Strongly error safe: every validation and compute stage completes before
+	 * the KV cache, kv_len() and the ring watermark are mutated, so a failed
+	 * call leaves the runner unchanged.
 	 */
 	int draft_block(int32_t anchor_token,
 			const float *target_taps,
@@ -180,9 +196,11 @@ private:
 
 	DFlash2Config             cfg_;
 	DFlash2Weights            weights_;
-	bool                      initialized_ = false;
-	size_t                    kv_len_      = 0u;
-	size_t                    kv_cap_      = 0u;
+	bool                      initialized_      = false;
+	size_t                    kv_len_           = 0u;
+	size_t                    kv_cap_           = 0u;
+	/* Oldest absolute KV position whose ring slot has not been overwritten. */
+	size_t                    min_valid_kv_pos_ = 0u;
 	std::vector<LayerKvCache> kv_cache_;
 };
 

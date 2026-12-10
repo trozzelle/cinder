@@ -9,6 +9,7 @@
 #include "dflash2_model.h"
 #include "ggml_dequant.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -16,6 +17,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iterator>
+#include <limits>
 #include <string>
 #include <unistd.h>
 #include <utility>
@@ -200,7 +204,8 @@ void test_config_parsing()
 void build_synthetic_dflash2_dir(const std::string &dir,
 				 uint32_t sliding_window,
 				 uint32_t block_size,
-				 bool force_selector_override)
+				 bool force_selector_override,
+				 bool sidecar = false)
 {
 	const uint32_t H = 32u;
 	const uint32_t I = 64u;
@@ -217,11 +222,14 @@ void build_synthetic_dflash2_dir(const std::string &dir,
 	const uint32_t V       = 16u;
 	const int32_t  mask_id = 15;
 
+	/* A pure sidecar checkpoint carries no vocab_size, embed_tokens, lm_head or selector. */
+	const std::string vocab_line = sidecar ? std::string()
+					       : "  \"vocab_size\": " + std::to_string(V) + ",\n";
 	std::string cfg_str =
 		"{\n"
 		"  \"architectures\": [\"DFlash2DraftModel\"],\n"
 		"  \"model_type\": \"dflash2\",\n"
-		"  \"vocab_size\": " + std::to_string(V) + ",\n"
+		+ vocab_line +
 		"  \"hidden_size\": " + std::to_string(H) + ",\n"
 		"  \"intermediate_size\": " + std::to_string(I) + ",\n"
 		"  \"num_hidden_layers\": " + std::to_string(L) + ",\n"
@@ -248,14 +256,16 @@ void build_synthetic_dflash2_dir(const std::string &dir,
 	ts.push_back({"model.fc.weight", "BF16", {H, n_taps * thid}, make_det_weights(H * n_taps * thid, 1u, 0.2f)});
 	ts.push_back({"model.hidden_norm.weight", "F32", {H}, std::vector<float>(H, 1.0f)});
 	ts.push_back({"model.norm.weight", "F32", {H}, std::vector<float>(H, 1.0f)});
-	ts.push_back({"model.embed_tokens.weight", "F32", {V, H}, make_det_weights(V * H, 2u, 0.4f)});
+	if (!sidecar)
+		ts.push_back({"model.embed_tokens.weight", "F32", {V, H}, make_det_weights(V * H, 2u, 0.4f)});
 
 	std::vector<float> lm_head = make_det_weights(V * H, 3u, 0.3f);
 	if (force_selector_override) {
 		/* Make all lm_head rows nearly flat so the selector bilinear score dictates path choice. */
 		lm_head = make_det_weights(V * H, 3u, 0.01f);
 	}
-	ts.push_back({"lm_head.weight", "F32", {V, H}, std::move(lm_head)});
+	if (!sidecar)
+		ts.push_back({"lm_head.weight", "F32", {V, H}, std::move(lm_head)});
 
 	const uint32_t q_dim  = n_heads * hd;
 	const uint32_t kv_dim = n_kv * hd;
@@ -299,9 +309,11 @@ void build_synthetic_dflash2_dir(const std::string &dir,
 		pr = make_det_weights(V * sel_r, 502u, 0.3f);
 		su = make_det_weights(V * sel_r, 503u, 0.3f);
 	}
-	ts.push_back({"selector.hidden_projection.weight", "F32", {sel_r, H}, std::move(hp)});
-	ts.push_back({"selector.predecessor_codebook", "F32", {V, sel_r}, std::move(pr)});
-	ts.push_back({"selector.successor_codebook", "F32", {V, sel_r}, std::move(su)});
+	if (!sidecar) {
+		ts.push_back({"selector.hidden_projection.weight", "F32", {sel_r, H}, std::move(hp)});
+		ts.push_back({"selector.predecessor_codebook", "F32", {V, sel_r}, std::move(pr)});
+		ts.push_back({"selector.successor_codebook", "F32", {V, sel_r}, std::move(su)});
+	}
 
 	write_safetensors_file(dir + "/model.safetensors", ts);
 }
@@ -420,6 +432,390 @@ void test_selector_path_choice()
 	      "rank-R top-k bilinear selector chose planted 2 -> 5 -> 9 -> 11 path over greedy [0,0,0]");
 }
 
+std::string read_text_file(const std::string &path)
+{
+	std::ifstream ifs(path, std::ios::binary);
+	return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+}
+
+bool replace_in_config(const std::string &dir, const std::string &from, const std::string &to)
+{
+	const std::string path = dir + "/config.json";
+	std::string body = read_text_file(path);
+	const size_t at  = body.find(from);
+	if (at == std::string::npos)
+		return false;
+	body.replace(at, from.size(), to);
+	write_text_file(path, body);
+	return true;
+}
+
+/* Finding 1: ring-buffer overwrite watermark survives multi-step rollback. */
+void test_rollback_watermark_after_wraparound()
+{
+	TempDir tmp("wrap");
+	build_synthetic_dflash2_dir(tmp.path, /*sliding_window=*/6u, /*block_size=*/4u, false);
+	DFlash2ModelStore store;
+	std::string err;
+	CHECK(store.open(tmp.path, &err) == 0, ("open: " + err).c_str());
+	DFlash2CpuRunner runner;
+	CHECK(runner.init(store, &err) == 0, ("init: " + err).c_str());
+	CHECK(runner.kv_capacity() == 38u, "kv_cap = sliding_window + max(block_size, 32)");
+
+	const size_t tap_dim = store.config().target_layer_ids.size() * store.config().target_hidden_size;
+	std::vector<int32_t> tok;
+	for (uint32_t step = 0u; step < 45u; step++) {
+		const std::vector<float> taps = make_det_weights(tap_dim, 1000u + step, 0.5f);
+		const int rc = runner.draft_block(static_cast<int32_t>(step % 15u), taps.data(), 1u, step,
+						  nullptr, nullptr, tok, nullptr, &err);
+		CHECK(rc == 0, ("wraparound draft_block: " + err).c_str());
+	}
+	CHECK(runner.kv_len() == 45u, "kv_len == 45 after wraparound (cap 38)");
+
+	/* Positions 0..6 were overwritten (45 - 38 = 7): window [7, 13) is the oldest intact one. */
+	CHECK(runner.rollback_kv(13u, &err) == 0, ("first rollback to 13: " + err).c_str());
+	CHECK(runner.kv_len() == 13u, "kv_len == 13 after first rollback");
+	CHECK(runner.rollback_kv(12u, &err) == -ERANGE,
+	      "second rollback into overwritten ring slots rejected with -ERANGE");
+	CHECK(runner.kv_len() == 13u, "rejected rollback leaves kv_len unchanged");
+	CHECK(runner.rollback_kv(14u, &err) == -ERANGE, "forward rollback rejected with -ERANGE");
+
+	CHECK(runner.rollback_kv(0u, &err) == 0, "rollback_kv(0) always succeeds");
+	CHECK(runner.kv_len() == 0u, "rollback_kv(0) empties the cache");
+	for (uint32_t step = 0u; step < 8u; step++) {
+		const std::vector<float> taps = make_det_weights(tap_dim, 2000u + step, 0.5f);
+		CHECK(runner.draft_block(static_cast<int32_t>(step), taps.data(), 1u, step,
+					 nullptr, nullptr, tok, nullptr, &err) == 0,
+		      "draft_block after rollback_kv(0)");
+	}
+	CHECK(runner.rollback_kv(1u, &err) == 0,
+	      "rollback_kv(0) reset the overwrite watermark so a deep rollback is valid again");
+
+	/* reset() also clears the watermark. */
+	for (uint32_t step = 1u; step < 45u; step++) {
+		const std::vector<float> taps = make_det_weights(tap_dim, 3000u + step, 0.5f);
+		CHECK(runner.draft_block(static_cast<int32_t>(step % 15u), taps.data(), 1u, step,
+					 nullptr, nullptr, tok, nullptr, &err) == 0,
+		      "re-wrap draft_block");
+	}
+	runner.reset();
+	{
+		const std::vector<float> taps = make_det_weights(tap_dim, 4000u, 0.5f);
+		CHECK(runner.draft_block(1, taps.data(), 1u, 0u, nullptr, nullptr, tok, nullptr, &err) == 0,
+		      "draft_block after reset");
+	}
+	CHECK(runner.rollback_kv(1u, &err) == 0, "reset() cleared the overwrite watermark");
+}
+
+/* Finding 2: a failed draft_block leaves kv_len, KV rings and later outputs untouched. */
+void test_failed_draft_block_is_atomic()
+{
+	TempDir tmp("atomic");
+	build_synthetic_dflash2_dir(tmp.path, /*sliding_window=*/6u, /*block_size=*/4u, false);
+	DFlash2ModelStore store;
+	std::string err;
+	CHECK(store.open(tmp.path, &err) == 0, ("open: " + err).c_str());
+
+	const DFlash2Config &cfg = store.config();
+	const size_t tap_dim = cfg.target_layer_ids.size() * cfg.target_hidden_size;
+	const uint32_t H = cfg.hidden_size;
+	const uint32_t V = cfg.vocab_size;
+
+	DFlash2CpuRunner a, b;
+	CHECK(a.init(store, &err) == 0 && b.init(store, &err) == 0, ("init: " + err).c_str());
+	std::vector<int32_t> tok;
+	for (uint32_t step = 0u; step < 3u; step++) {
+		const std::vector<float> taps = make_det_weights(tap_dim, 10u + step, 0.5f);
+		CHECK(a.draft_block(static_cast<int32_t>(step), taps.data(), 1u, step,
+				    nullptr, nullptr, tok, nullptr, &err) == 0, "warm a");
+		CHECK(b.draft_block(static_cast<int32_t>(step), taps.data(), 1u, step,
+				    nullptr, nullptr, tok, nullptr, &err) == 0, "warm b");
+	}
+	CHECK(a.kv_len() == 3u, "warmed kv_len == 3");
+
+	const std::vector<float> taps_n = make_det_weights(2u * tap_dim, 77u, 0.5f);
+	std::vector<int32_t> fail_tok;
+	std::vector<float>   fail_log;
+
+	CHECK(a.draft_block(-1, taps_n.data(), 2u, 3u, nullptr, nullptr, fail_tok, &fail_log, &err) != 0,
+	      "negative anchor_token rejected");
+	CHECK(a.kv_len() == 3u, "negative anchor leaves kv_len unchanged");
+	CHECK(a.draft_block(static_cast<int32_t>(V), taps_n.data(), 2u, 3u, nullptr, nullptr,
+			    fail_tok, &fail_log, &err) != 0,
+	      "anchor_token >= vocab_size rejected (never clamped)");
+	CHECK(a.kv_len() == 3u, "OOB anchor leaves kv_len unchanged");
+
+	auto nan_head = [&](const float * /*h*/, size_t n_rows, float *out) {
+		std::fill(out, out + n_rows * V, std::numeric_limits<float>::quiet_NaN());
+	};
+	CHECK(a.draft_block(4, taps_n.data(), 2u, 3u, nullptr, nan_head, fail_tok, &fail_log, &err) == -ERANGE,
+	      "non-finite logits rejected");
+	CHECK(a.kv_len() == 3u, "non-finite logits leave kv_len unchanged");
+
+	CHECK(a.draft_block(4, taps_n.data(), 2u, 0xFFFFFFFFu, nullptr, nullptr, fail_tok, &fail_log, &err) != 0,
+	      "pos + block_size beyond 32-bit range rejected");
+	if (sizeof(size_t) > 4u) {
+		CHECK(a.draft_block(4, taps_n.data(), static_cast<size_t>(1u) << 33, 3u, nullptr, nullptr,
+				    fail_tok, &fail_log, &err) != 0,
+		      "n_tap_tokens beyond 32-bit range rejected");
+	}
+	CHECK(a.kv_len() == 3u, "range rejections leave kv_len unchanged");
+
+	std::vector<int32_t> tok_a, tok_b;
+	std::vector<float>   log_a, log_b;
+	CHECK(a.draft_block(4, taps_n.data(), 2u, 3u, nullptr, nullptr, tok_a, &log_a, &err) == 0,
+	      ("a draft after failures: " + err).c_str());
+	CHECK(b.draft_block(4, taps_n.data(), 2u, 3u, nullptr, nullptr, tok_b, &log_b, &err) == 0,
+	      "b draft");
+	CHECK(tok_a == tok_b && log_a == log_b, "drafts after failed calls match a never-failed runner");
+	CHECK(a.kv_len() == 5u && b.kv_len() == 5u, "kv_len advanced identically");
+
+	/* Missing embed / head sources are rejected up front, again without any mutation. */
+	DFlash2Weights w = store.weights();
+	const std::vector<float> emb = w.embed_tokens_w;
+	const std::vector<float> lmh = w.lm_head_w;
+	w.embed_tokens_w.clear();
+	w.lm_head_w.clear();
+	auto embed_cb = [&](const int32_t *toks, size_t count, float *out) {
+		for (size_t i = 0u; i < count; i++)
+			std::memcpy(out + i * H, emb.data() + static_cast<size_t>(toks[i]) * H, H * sizeof(float));
+	};
+	auto head_cb = [&](const float *hid, size_t n_rows, float *out) {
+		for (size_t r = 0u; r < n_rows; r++) {
+			for (uint32_t v = 0u; v < V; v++) {
+				double acc = 0.0;
+				for (uint32_t h = 0u; h < H; h++)
+					acc += static_cast<double>(hid[r * H + h]) *
+					       static_cast<double>(lmh[static_cast<size_t>(v) * H + h]);
+				out[r * V + v] = static_cast<float>(acc);
+			}
+		}
+	};
+	DFlash2CpuRunner c, d;
+	CHECK(c.init(cfg, w, &err) == 0 && d.init(cfg, w, &err) == 0, ("sidecar init: " + err).c_str());
+	for (uint32_t step = 0u; step < 3u; step++) {
+		const std::vector<float> taps = make_det_weights(tap_dim, 10u + step, 0.5f);
+		CHECK(c.draft_block(static_cast<int32_t>(step), taps.data(), 1u, step,
+				    embed_cb, head_cb, tok, nullptr, &err) == 0, "warm c");
+		CHECK(d.draft_block(static_cast<int32_t>(step), taps.data(), 1u, step,
+				    embed_cb, head_cb, tok, nullptr, &err) == 0, "warm d");
+	}
+	CHECK(c.draft_block(4, taps_n.data(), 2u, 3u, nullptr, head_cb, fail_tok, nullptr, &err) != 0,
+	      "missing embed source rejected");
+	CHECK(c.draft_block(4, taps_n.data(), 2u, 3u, embed_cb, nullptr, fail_tok, nullptr, &err) != 0,
+	      "missing head source rejected");
+	CHECK(c.kv_len() == 3u, "missing embed/head leave kv_len unchanged");
+	CHECK(c.draft_block(4, taps_n.data(), 2u, 3u, embed_cb, head_cb, tok_a, &log_a, &err) == 0 &&
+	      d.draft_block(4, taps_n.data(), 2u, 3u, embed_cb, head_cb, tok_b, &log_b, &err) == 0,
+	      "callback drafts after failures");
+	CHECK(tok_a == tok_b && log_a == log_b, "callback drafts match a never-failed runner");
+}
+
+/* Finding 3: init() rejects invalid hyperparameters and mis-sized optional tensors. */
+void test_init_validation()
+{
+	TempDir tmp("initval");
+	build_synthetic_dflash2_dir(tmp.path, /*sliding_window=*/6u, /*block_size=*/4u, false);
+	DFlash2ModelStore store;
+	std::string err;
+	CHECK(store.open(tmp.path, &err) == 0, ("open: " + err).c_str());
+
+	struct Case {
+		const char *name;
+		std::function<void(DFlash2Config &, DFlash2Weights &)> mutate;
+	};
+	const float nan_f = std::numeric_limits<float>::quiet_NaN();
+	const float inf_f = std::numeric_limits<float>::infinity();
+	const std::vector<Case> cases = {
+		{"fc_b size", [](DFlash2Config &, DFlash2Weights &w) { w.fc_b.assign(31u, 0.0f); }},
+		{"q_norm_w size", [](DFlash2Config &, DFlash2Weights &w) { w.layers[0].q_norm_w.assign(7u, 1.0f); }},
+		{"k_norm_w size", [](DFlash2Config &, DFlash2Weights &w) { w.layers[1].k_norm_w.pop_back(); }},
+		{"q_bias size", [](DFlash2Config &, DFlash2Weights &w) { w.layers[0].q_bias.assign(31u, 0.0f); }},
+		{"k_bias size", [](DFlash2Config &, DFlash2Weights &w) { w.layers[0].k_bias.assign(17u, 0.0f); }},
+		{"v_bias size", [](DFlash2Config &, DFlash2Weights &w) { w.layers[1].v_bias.assign(15u, 0.0f); }},
+		{"o_bias size", [](DFlash2Config &, DFlash2Weights &w) { w.layers[0].o_bias.assign(33u, 0.0f); }},
+		{"attn conv weight size", [](DFlash2Config &, DFlash2Weights &w) { w.layers[0].attn_conv_kernel_proj_w.pop_back(); }},
+		{"attn conv bias size", [](DFlash2Config &, DFlash2Weights &w) { w.layers[0].attn_conv_kernel_proj_b.assign(7u, 0.0f); }},
+		{"mlp conv weight size", [](DFlash2Config &, DFlash2Weights &w) { w.layers[1].mlp_conv_kernel_proj_w.pop_back(); }},
+		{"mlp conv bias size", [](DFlash2Config &, DFlash2Weights &w) { w.layers[1].mlp_conv_kernel_proj_b.assign(9u, 0.0f); }},
+		{"embed_tokens size", [](DFlash2Config &, DFlash2Weights &w) { w.embed_tokens_w.pop_back(); }},
+		{"lm_head size", [](DFlash2Config &, DFlash2Weights &w) { w.lm_head_w.pop_back(); }},
+		{"negative mask_token_id", [](DFlash2Config &c, DFlash2Weights &) { c.mask_token_id = -1; }},
+		{"mask_token_id == vocab_size", [](DFlash2Config &c, DFlash2Weights &) { c.mask_token_id = 16; }},
+		{"zero rms_eps", [](DFlash2Config &c, DFlash2Weights &) { c.rms_eps = 0.0f; }},
+		{"negative rms_eps", [](DFlash2Config &c, DFlash2Weights &) { c.rms_eps = -1e-6f; }},
+		{"NaN rms_eps", [=](DFlash2Config &c, DFlash2Weights &) { c.rms_eps = nan_f; }},
+		{"zero rope_theta", [](DFlash2Config &c, DFlash2Weights &) { c.rope_theta = 0.0f; }},
+		{"infinite rope_theta", [=](DFlash2Config &c, DFlash2Weights &) { c.rope_theta = inf_f; }},
+		{"vocab_size > INT32_MAX", [](DFlash2Config &c, DFlash2Weights &w) {
+			 w.embed_tokens_w.clear();
+			 w.lm_head_w.clear();
+			 w.has_selector = false;
+			 c.vocab_size   = 0x80000000u;
+		 }},
+	};
+	for (const Case &tc : cases) {
+		DFlash2Config cfg = store.config();
+		DFlash2Weights w  = store.weights();
+		tc.mutate(cfg, w);
+		DFlash2CpuRunner r;
+		const int rc = r.init(cfg, w, &err);
+		CHECK(rc == -EINVAL, (std::string("init rejects: ") + tc.name).c_str());
+		CHECK(!r.is_initialized(), (std::string("runner stays uninitialized: ") + tc.name).c_str());
+	}
+
+	/* Correctly sized optional vectors are accepted and drive finite drafts. */
+	DFlash2Config cfg = store.config();
+	DFlash2Weights w  = store.weights();
+	w.fc_b.assign(32u, 0.01f);
+	for (DFlash2LayerWeights &lw : w.layers) {
+		lw.q_bias.assign(32u, 0.01f);
+		lw.k_bias.assign(16u, 0.01f);
+		lw.v_bias.assign(16u, 0.01f);
+		lw.o_bias.assign(32u, 0.01f);
+		lw.attn_conv_kernel_proj_b.assign(8u, 0.01f);
+		lw.mlp_conv_kernel_proj_b.assign(8u, 0.01f);
+	}
+	DFlash2CpuRunner ok;
+	CHECK(ok.init(cfg, w, &err) == 0, ("valid optional tensors accepted: " + err).c_str());
+	const size_t tap_dim = cfg.target_layer_ids.size() * cfg.target_hidden_size;
+	const std::vector<float> taps = make_det_weights(tap_dim, 5u, 0.5f);
+	std::vector<int32_t> tok;
+	std::vector<float>   logits;
+	CHECK(ok.draft_block(3, taps.data(), 1u, 0u, nullptr, nullptr, tok, &logits, &err) == 0,
+	      ("draft with optional tensors: " + err).c_str());
+	for (float v : logits)
+		CHECK(std::isfinite(v), "logit finite with optional tensors");
+}
+
+/* Findings 3 and 4: config.json / store loader hardening. */
+void test_config_hardening()
+{
+	auto parse = [](const std::string &json, DFlash2Config &cfg) {
+		JsonValue j;
+		std::string e;
+		int rc = json_parse(json, j, &e);
+		if (rc == 0)
+			rc = parse_dflash2_config_json(j, cfg, &e);
+		return rc;
+	};
+	const std::string base_head =
+		R"({"architectures":["DFlash2DraftModel"],"hidden_size":64,"intermediate_size":128,)"
+		R"("num_hidden_layers":2,"num_attention_heads":4,)";
+	const std::string base_tail =
+		R"("dflash_config":{"target_layer_ids":[1,3],"mask_token_id":10}})";
+	DFlash2Config cfg;
+
+	CHECK(parse(base_head + R"("vocab_size":11,)" + base_tail, cfg) == 0 && cfg.vocab_size == 11u,
+	      "mask_token_id < vocab_size accepted");
+
+	const char *bad_extras[] = {
+		R"("vocab_size":0,)",
+		R"("vocab_size":2147483648,)",
+		R"("vocab_size":10,)",
+		R"("target_hidden_size":0,)",
+		R"("rope_parameters":5,)",
+		R"("rope_parameters":[1],)",
+		R"("rope_theta":-1.0,)",
+		R"("rms_norm_eps":-1e-6,)",
+	};
+	for (const char *extra : bad_extras) {
+		CHECK(parse(base_head + extra + base_tail, cfg) != 0,
+		      (std::string("rejected config extra: ") + extra).c_str());
+	}
+
+	/* rope_parameters: text_config first, then top-level fallback; non-objects rejected. */
+	const std::string dflash_tail = R"("dflash_config":{"target_layer_ids":[1,3],"mask_token_id":10}})";
+	const std::string tc_head =
+		R"({"architectures":["DFlash2DraftModel"],"text_config":{"hidden_size":64,)"
+		R"("intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":4)";
+	CHECK(parse(tc_head + R"(},"rope_parameters":{"rope_theta":12345.0},)" + dflash_tail, cfg) == 0,
+	      "text_config config with top-level rope_parameters parses");
+	CHECK(std::fabs(cfg.rope_theta - 12345.0f) < 0.5f,
+	      "top-level rope_parameters.rope_theta used when text_config has none");
+	CHECK(parse(tc_head + R"(,"rope_parameters":{"rope_theta":777.0}},"rope_parameters":{"rope_theta":12345.0},)" +
+			    dflash_tail, cfg) == 0 &&
+		      std::fabs(cfg.rope_theta - 777.0f) < 0.5f,
+	      "text_config rope_parameters takes precedence over top-level");
+	CHECK(parse(tc_head + R"(},"rope_parameters":"yarn",)" + dflash_tail, cfg) != 0,
+	      "non-object top-level rope_parameters rejected when text_config exists");
+	CHECK(parse(tc_head + R"(,"rope_parameters":7},)" + dflash_tail, cfg) != 0,
+	      "non-object text_config rope_parameters rejected");
+
+	/* DFlash2ModelStore::open() applies the same vocab / mask checks. */
+	struct StoreCase {
+		const char *name;
+		const char *from;
+		const char *to;
+	};
+	const StoreCase store_cases[] = {
+		{"explicit vocab_size 0", "\"vocab_size\": 16,", "\"vocab_size\": 0,"},
+		{"vocab_size > INT32_MAX", "\"vocab_size\": 16,", "\"vocab_size\": 2147483648,"},
+		{"mask_token_id >= configured vocab", "\"mask_token_id\": 15,", "\"mask_token_id\": 16,"},
+		{"mask_token_id >= tensor-inferred vocab", "\"vocab_size\": 16,\n", ""},
+		{"explicit target_hidden_size 0", "\"target_hidden_size\": 24,", "\"target_hidden_size\": 0,"},
+	};
+	for (const StoreCase &sc : store_cases) {
+		TempDir tmp("storecfg");
+		build_synthetic_dflash2_dir(tmp.path, 6u, 4u, false);
+		std::string err;
+		if (std::string(sc.name).find("tensor-inferred") != std::string::npos) {
+			CHECK(replace_in_config(tmp.path, sc.from, sc.to), "strip vocab_size");
+			CHECK(replace_in_config(tmp.path, "\"mask_token_id\": 15,", "\"mask_token_id\": 16,"),
+			      "bump mask_token_id");
+		} else {
+			CHECK(replace_in_config(tmp.path, sc.from, sc.to), "mutate config.json");
+		}
+		DFlash2ModelStore store;
+		CHECK(store.open(tmp.path, &err) != 0, (std::string("store.open rejects: ") + sc.name).c_str());
+	}
+}
+
+/* Finding 5: pure sidecar checkpoints need an explicit target_vocab_size. */
+void test_sidecar_requires_target_vocab_size()
+{
+	TempDir tmp("sidecar");
+	build_synthetic_dflash2_dir(tmp.path, /*sliding_window=*/6u, /*block_size=*/4u, false,
+				    /*sidecar=*/true);
+	DFlash2ModelStore store;
+	std::string err;
+	CHECK(store.open(tmp.path, &err) == 0, ("sidecar open: " + err).c_str());
+	CHECK(store.config().vocab_size == 0u, "sidecar store has no vocab_size");
+	CHECK(!store.weights().has_selector && store.weights().embed_tokens_w.empty() &&
+	      store.weights().lm_head_w.empty(), "sidecar store has no embed/head/selector");
+
+	DFlash2CpuRunner runner;
+	CHECK(runner.init(store, &err) == -EINVAL, "init(store) without any vocab source fails fast");
+	CHECK(!runner.is_initialized(), "runner stays uninitialized");
+	CHECK(runner.init(store, &err, /*target_vocab_size=*/15u) == -EINVAL,
+	      "target_vocab_size <= mask_token_id rejected");
+	CHECK(runner.init(store.config(), store.weights(), &err) == -EINVAL,
+	      "init(cfg, weights) without any vocab source fails fast");
+
+	CHECK(runner.init(store, &err, /*target_vocab_size=*/16u) == 0,
+	      ("init(store, target_vocab_size=16): " + err).c_str());
+	CHECK(runner.config().vocab_size == 16u, "vocab_size taken from target_vocab_size");
+
+	const uint32_t H = store.config().hidden_size;
+	const size_t tap_dim = store.config().target_layer_ids.size() * store.config().target_hidden_size;
+	const std::vector<float> taps = make_det_weights(tap_dim, 9u, 0.5f);
+	auto embed_cb = [&](const int32_t *, size_t count, float *out) {
+		std::fill(out, out + count * H, 0.25f);
+	};
+	auto head_cb = [&](const float *, size_t n_rows, float *out) {
+		std::fill(out, out + n_rows * 16u, 0.0f);
+		for (size_t r = 0u; r < n_rows; r++)
+			out[r * 16u + 7u + r] = 1.0f;
+	};
+	std::vector<int32_t> tok;
+	CHECK(runner.draft_block(3, taps.data(), 1u, 0u, embed_cb, head_cb, tok, nullptr, &err) == 0,
+	      ("sidecar draft_block with callbacks: " + err).c_str());
+	CHECK(tok.size() == 3u && tok[0] == 7 && tok[1] == 8 && tok[2] == 9,
+	      "sidecar drafts argmax over the target head callback logits");
+	CHECK(runner.draft_block(16, taps.data(), 1u, 1u, embed_cb, head_cb, tok, nullptr, &err) != 0,
+	      "anchor_token >= target_vocab_size rejected");
+}
+
 } /* namespace */
 
 int main()
@@ -427,6 +823,11 @@ int main()
 	test_config_parsing();
 	test_store_runner_determinism_and_rollback();
 	test_selector_path_choice();
+	test_rollback_watermark_after_wraparound();
+	test_failed_draft_block_is_atomic();
+	test_init_validation();
+	test_config_hardening();
+	test_sidecar_requires_target_vocab_size();
 
 	if (g_fails == 0) {
 		std::printf("[PASS] test_engine_dflash2\n");
