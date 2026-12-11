@@ -2056,6 +2056,8 @@ void test_hip_mlx_end_to_end(const std::string &mock_lib_path,
 			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
 			CHECK(hip != nullptr);
 			CHECK(hip->load_model(*store, mcfg, 0u, 2u, true, true) == 0);
+			/* MLX has no fixed grouped-MoE scratch to run out of: the chunk cap stays unbounded. */
+			CHECK(hip->max_grouped_moe_prefill_tokens() == 0u);
 			CHECK(hip->alloc_state(32u) == 0);
 			const int32_t toks[4] = {2, 4, 6, 8};
 			std::vector<float> logits(V, 0.0f);
@@ -7110,6 +7112,47 @@ void test_hip_fitq_registry()
 			CHECK(reg.launch_moe_grouped_down(lc, fptr(0x70000u), mx_d,
 							  fptr(0x60000u), fptr(0x61000u), fptr(0x80000u),
 							  1024u, 128u, 128u, 65536u) == -ENOTSUP);
+
+			/*
+			 * Row bound handed to the scheduler (HipQuantRegistry::max_grouped_moe_rows). eg_rot is fused and
+			 * rotated in and out, so SwiGLU cannot fuse: per sorted row one rotated copy plus the raw up
+			 * projection, 128 * 4 B each, inside the 16 MiB scratch less its 255 B alignment reserve. mx_d's
+			 * rotated down input needs 128 * 4 B per row. The launches take the bound as their explicit
+			 * max_sorted_rows and the per-layer veto accepts every row count up to it.
+			 */
+			constexpr uint32_t kUsableScratch = 16u * 1024u * 1024u - 255u;
+			const uint32_t     gu_bound       = reg.max_grouped_moe_rows(eg_rot, empty_up, true, mx_d, 128u, 128u);
+			CHECK(gu_bound == kUsableScratch / (2u * 128u * 4u)); /* 16383 */
+			CHECK(reg.supports_grouped_moe_layer(eg_rot, empty_up, true, mx_d, gu_bound));
+			CHECK(!reg.supports_grouped_moe_layer(eg_rot, empty_up, true, mx_d, 2u * gu_bound));
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     4u, 128u, 128u, gu_bound) == 0);
+			CHECK(reg.launch_moe_grouped_down(lc, fptr(0x70000u), mx_d,
+							  fptr(0x60000u), fptr(0x61000u), fptr(0x80000u),
+							  4u, 128u, 128u, gu_bound) == 0);
+			CHECK(cap.launches.size() == 6u); /* rotate + wmma + epilogue, then rotate + wmma + rotate_out */
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     4u, 128u, 128u, 2u * gu_bound) == -ENOTSUP);
+
+			/* Only the down input rotates here, so the down side sets the bound. */
+			const uint32_t dn_bound = reg.max_grouped_moe_rows(eg, eg, false, mx_d, 128u, 128u);
+			CHECK(dn_bound == kUsableScratch / (128u * 4u)); /* 32767 */
+			CHECK(reg.supports_grouped_moe_layer(eg, eg, false, mx_d, dn_bound));
+			CHECK(!reg.supports_grouped_moe_layer(eg, eg, false, mx_d, 2u * dn_bound));
+			CHECK(reg.launch_moe_grouped_down(lc, fptr(0x70000u), mx_d,
+							  fptr(0x60000u), fptr(0x61000u), fptr(0x80000u),
+							  4u, 128u, 128u, dn_bound) == 0);
+			CHECK(reg.launch_moe_grouped_down(lc, fptr(0x70000u), mx_d,
+							  fptr(0x60000u), fptr(0x61000u), fptr(0x80000u),
+							  4u, 128u, 128u, 2u * dn_bound) == -ENOTSUP);
+
+			/* Nothing rotates through scratch and SwiGLU fuses into the GEMM epilogue: unbounded */
+			CHECK(reg.max_grouped_moe_rows(eg, eg, false, ed, 128u, 128u) == 0u);
+			/* A layer the grouped path vetoes (fused R % 128 != 0) has no bound to report */
+			CHECK(reg.max_grouped_moe_rows(eg_seam, empty_up, true, mx_d, 128u, 48u) == 0u);
 		}
 		CHECK(reg.supports_grouped_moe_layer(eg, eg, false, ed, 64u));
 	}
@@ -7640,6 +7683,186 @@ void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path,
 		CHECK(get_state()->active_allocs == 0);
 		CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
 	}
+}
+
+/*
+ * HipBackend::max_grouped_moe_prefill_tokens() over a real load_model: the mini qwen4exp MoE (d_model 32, 4 routed
+ * experts, top_k 2, d_ff_expert 32) with FITQ Packed(T4) experts and input rotation. Gate and up are separate device
+ * tensors, so each sorted row rotates two copies plus a raw up row through the 16 MiB grouped scratch; the down
+ * input rotates one copy.
+ */
+void test_hip_fitq_moe_chunk_cap(const std::string &mock_lib_path,
+				 const std::string &hsaco_path,
+				 mock_hip_state *(*get_state)(),
+				 void (*reset_state)())
+{
+	std::printf("[test_hip_fitq_moe_chunk_cap]\n");
+
+	TempFile base_tf;
+	write_minimal_qwen4exp_ple_qsa_gguf(base_tf);
+	GgufFile    base_gguf;
+	ModelConfig cfg{};
+	CHECK(base_gguf.open(base_tf.path) == 0);
+	CHECK(base_gguf.parse_model_config(cfg) == 0);
+	CHECK(cfg.d_model == 32u && cfg.n_experts == 4u && cfg.n_experts_used == 2u && cfg.d_ff_expert == 32u);
+
+	constexpr uint32_t  kDim     = 32u;
+	constexpr uint32_t  kExperts = 4u;
+	const FitqCodeSpec *spec     = fitq_code_spec(FitqCode::T4);
+	CHECK(spec != nullptr);
+	uint32_t    unit_bits = 0u;
+	const float unit      = 0.5f;
+	std::memcpy(&unit_bits, &unit, sizeof(unit_bits));
+	const uint32_t flags = fitq_pack_flags(FitqKind::Packed, FitqCode::T4, /*rot_in_log2=*/5u,
+					       /*rot_out_log2=*/0u, /*has_si=*/true, /*has_so=*/false,
+					       /*mixed=*/false);
+	const uint32_t si_plane = fitq_sign_in_plane(flags);
+	CHECK(si_plane < kMaxWeightPlanes);
+
+	/* One [kDim x kDim x kExperts] FITQ expert tensor: tiled weights, F16 row scales, input sign vector. */
+	auto make_view = [&](const std::string &name) {
+		TensorView tv;
+		tv.name    = name;
+		tv.format  = WeightFormat::Fitq;
+		tv.type    = GgmlType::Unknown;
+		tv.ndims   = 3u;
+		tv.dims[0] = kDim;
+		tv.dims[1] = kDim;
+		tv.dims[2] = kExperts;
+		WeightBundle &b  = tv.bundle;
+		b.format         = WeightFormat::Fitq;
+		b.ggml_type      = GgmlType::Unknown;
+		b.bits           = spec->bits_half / 2u;
+		b.format_flags   = flags;
+		b.format_meta[0] = fitq_pack_meta0(unit_bits, spec->W);
+		b.n_planes       = fitq_expected_n_planes(flags);
+		b.materialized   = false;
+		WeightPlane &w   = b.planes[0];
+		w.dtype          = PlaneDtype::U32;
+		w.layout         = PlaneLayout::Tiled2D;
+		w.tile_r         = 16u;
+		w.tile_k         = 16u;
+		w.row_bytes      = (kDim / 16u) * spec->W * 4u;
+		w.expert_stride  = static_cast<uint64_t>(kDim / 16u) * w.row_bytes;
+		w.nbytes         = static_cast<size_t>(w.expert_stride) * kExperts;
+		WeightPlane &s   = b.planes[1];
+		s.dtype          = PlaneDtype::F16;
+		s.layout         = PlaneLayout::OutputVec;
+		s.tile_r         = 1u;
+		s.tile_k         = 1u;
+		s.row_bytes      = 2u;
+		s.expert_stride  = static_cast<uint64_t>(kDim) * 2u;
+		s.nbytes         = static_cast<size_t>(s.expert_stride) * kExperts;
+		WeightPlane &si  = b.planes[si_plane];
+		si.dtype         = PlaneDtype::U32;
+		si.layout        = PlaneLayout::InputVec;
+		si.tile_r        = 1u;
+		si.tile_k        = 1u;
+		si.expert_stride = ((static_cast<uint64_t>(kDim) + 31u) / 32u) * 4u;
+		si.nbytes        = static_cast<size_t>(si.expert_stride) * kExperts;
+		return tv;
+	};
+
+	class FitqExpertOverlayStore final : public ModelStore {
+	public:
+		FitqExpertOverlayStore(const GgufFile &base, std::vector<TensorView> views)
+			: base_(base), views_(std::move(views))
+		{
+		}
+
+		bool is_open() const override { return base_.is_open(); }
+		size_t file_size() const override { return base_.file_size(); }
+		size_t shard_count() const override { return base_.shard_count(); }
+
+		const TensorView *find_tensor(const std::string &name) const override
+		{
+			if (const TensorView *tv = overlay(name))
+				return tv;
+			return base_.find_tensor(name);
+		}
+		void for_each_tensor(
+			const std::function<void(const std::string &, const TensorView &)> &fn) const override
+		{
+			base_.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+				const TensorView *o = overlay(name);
+				fn(name, o ? *o : tv);
+			});
+		}
+		int parse_model_config(ModelConfig &out, std::string *err = nullptr) const override
+		{
+			return base_.parse_model_config(out, err);
+		}
+		int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override
+		{
+			return base_.load_tokenizer(tok, err);
+		}
+		int materialize_tensor(const TensorView &tv,
+				       std::vector<uint8_t> &scratch,
+				       const uint8_t **out_ptr,
+				       size_t *out_nbytes,
+				       std::string *err = nullptr) const override
+		{
+			if (overlay(tv.name))
+				return -ENOTSUP;
+			return base_.materialize_tensor(tv, scratch, out_ptr, out_nbytes, err);
+		}
+		int materialize_bundle(const TensorView &tv,
+				       std::vector<std::vector<uint8_t>> &plane_scratch,
+				       WeightBundle &out,
+				       std::string *err = nullptr) const override
+		{
+			const TensorView *o = overlay(tv.name);
+			if (!o)
+				return base_.materialize_bundle(tv, plane_scratch, out, err);
+			plane_scratch.assign(o->bundle.n_planes, std::vector<uint8_t>());
+			out              = o->bundle;
+			out.materialized = true;
+			for (uint32_t p = 0u; p < o->bundle.n_planes; p++) {
+				plane_scratch[p].assign(o->bundle.planes[p].nbytes, 0u);
+				out.planes[p].data = plane_scratch[p].data();
+			}
+			return 0;
+		}
+
+	private:
+		const TensorView *overlay(const std::string &name) const
+		{
+			for (const TensorView &v : views_) {
+				if (v.name == name)
+					return &v;
+			}
+			return nullptr;
+		}
+
+		const GgufFile         &base_;
+		std::vector<TensorView> views_;
+	};
+
+	std::vector<TensorView> views;
+	views.push_back(make_view("blk.0.ffn_gate_exps.weight"));
+	views.push_back(make_view("blk.0.ffn_up_exps.weight"));
+	views.push_back(make_view("blk.0.ffn_down_exps.weight"));
+
+	reset_state();
+	{
+		FitqExpertOverlayStore store(base_gguf, std::move(views));
+		auto                   hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->max_grouped_moe_prefill_tokens() == 0u); /* nothing loaded: no grouped MoE layer to bound */
+		CHECK(hip->load_model(store, cfg, 0u, 1u, true, true) == 0);
+
+		constexpr uint32_t kUsableScratch = 16u * 1024u * 1024u - 255u;
+		const uint32_t     gate_up_row    = 2u * kDim * 4u + kDim * 4u; /* two rotated copies + raw up row */
+		const uint32_t     down_row       = kDim * 4u;
+		const uint32_t     rows = std::min(kUsableScratch / gate_up_row, kUsableScratch / down_row);
+		CHECK(rows == 43690u);
+		CHECK(hip->max_grouped_moe_prefill_tokens() == rows / cfg.n_experts_used); /* 21845 */
+
+		CHECK(hip->set_matmul_path(MatmulPath::Scalar) == 0);
+		CHECK(hip->max_grouped_moe_prefill_tokens() == 0u); /* the scalar path never groups: nothing to bound */
+	}
+	CHECK(get_state()->active_allocs == 0);
+	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
 }
 
 void add_hip_test_nvfp4_2d(std::vector<MlxSfTensor> &list,
@@ -13637,10 +13860,60 @@ void run_tests(const std::string &mock_lib_path)
 	/* 17. Native FITQ v1.0 (t2..t6, plain8, int8row, packedrow, rotated & mixed-expert MoE) HIP registry & PLE E2E */
 	test_hip_fitq_registry();
 	test_hip_fitq_ple_end_to_end(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+	test_hip_fitq_moe_chunk_cap(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 
 	/* 17. DeepSeek-family MLA: compressed latent KV, absorbed / decompressed attention, noaux_tc routing, MTP */
 	test_hip_mla(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_glm5(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+
+	/* 18. Single-launch fused mHC pre-mix (n_tokens <= 16) vs multi-launch fallback (n_tokens > 16) */
+	{
+		TempFile mhc_tf;
+		write_minimal_qwen4exp_ple_qsa_gguf(mhc_tf, 64u);
+		GgufFile    mhc_gguf;
+		ModelConfig mhc_cfg;
+		CHECK(mhc_gguf.open(mhc_tf.path) == 0);
+		CHECK(mhc_gguf.parse_model_config(mhc_cfg) == 0);
+		reset_state();
+		auto hip = create_hip_backend(mock_lib_path, elf_hsaco.path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(mhc_gguf, mhc_cfg, 0u, 1u, true, true) == 0);
+		CHECK(hip->alloc_state_paged(KvPoolConfig{64u, 1u, 64u, KvCacheType::F16, KvCacheType::F16}) == 0);
+		auto *s = get_state();
+
+		/* Decode M=1: hc_attn + hc_ffn + hc_head each fuse into 1 mhc_pre_mix_fused launch. */
+		const int32_t tok1[1] = {5};
+		std::vector<float> logits(mhc_cfg.vocab_size, 0.0f);
+		s->launch_log_count = 0;
+		CHECK(hip->set_ple_tokens_slot(0u, tok1, 0u, 1u) == 0);
+		CHECK(hip->embed_tokens(tok1, 1u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, 1u) == 0);
+		CHECK(hip->final_norm_and_lm_head(1u, true, logits.data()) == 0);
+		const auto launches_m1 = host_launches(s);
+		CHECK_EQ(count_kernel(launches_m1, "mhc_pre_mix_fused"), 3);
+		CHECK_EQ(count_kernel(launches_m1, "mhc_split_scale_silu"), 0);
+		CHECK_EQ(count_kernel(launches_m1, "mhc_mix_gated"), 0);
+
+		/* Verify M=8: still uses fused 1-launch mHC path. */
+		const int32_t tok8[8] = {5, 6, 7, 8, 9, 10, 11, 12};
+		s->launch_log_count = 0;
+		CHECK(hip->set_ple_tokens_slot(0u, tok8, 1u, 8u) == 0);
+		CHECK(hip->embed_tokens(tok8, 8u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 1u, 8u) == 0);
+		const auto launches_m8 = host_launches(s);
+		CHECK_EQ(count_kernel(launches_m8, "mhc_pre_mix_fused"), 2);
+		CHECK_EQ(count_kernel(launches_m8, "mhc_mix_gated"), 0);
+
+		/* Prefill M=20 (> 16): falls back cleanly to multi-launch WMMA path. */
+		std::vector<int32_t> tok20(20u, 5);
+		s->launch_log_count = 0;
+		CHECK(hip->set_ple_tokens_slot(0u, tok20.data(), 9u, 20u) == 0);
+		CHECK(hip->embed_tokens(tok20.data(), 20u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 9u, 20u) == 0);
+		const auto launches_m20 = host_launches(s);
+		CHECK_EQ(count_kernel(launches_m20, "mhc_pre_mix_fused"), 0);
+		CHECK_EQ(count_kernel(launches_m20, "mhc_mix_gated"), 2);
+	}
 
 
 	/* 18. HeadScreen 2-stage exact LM head pruning & compact top-k handoff */

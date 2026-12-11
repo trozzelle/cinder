@@ -37,6 +37,8 @@ typedef _Float16 f16x8  __attribute__((ext_vector_type(8)));
 typedef __bf16   bf16x8 __attribute__((ext_vector_type(8)));
 typedef float    f32x8  __attribute__((ext_vector_type(8)));
 typedef int      i32x2  __attribute__((ext_vector_type(2)));
+typedef int      i32x8  __attribute__((ext_vector_type(8)));
+static constexpr uint32_t WMMA_I8_LDS  = 40u; /* 32 int8 K + 8 B pad (8-byte aligned ds_read_b64) */
 
 static constexpr uint32_t WMMA_BM      = 64u; /* output tile rows (tokens)        */
 static constexpr uint32_t WMMA_BN      = 64u; /* output tile cols (weight rows)   */
@@ -115,6 +117,20 @@ __device__ __forceinline__ i32x2 wmma_load_fp8_16x16(const uint8_t *sh,
 	return v;
 }
 
+/* Signed INT8 A/B fragment: 8 consecutive K bytes of row (lane & 15) at k_base + (lane >> 4) * 8 */
+__device__ __forceinline__ i32x2 wmma_load_i8_16x16(const int8_t *sh,
+						    uint32_t      ld,
+						    uint32_t      row_base,
+						    uint32_t      k_base,
+						    uint32_t      lane)
+{
+	const int8_t *p = sh + static_cast<size_t>(row_base + (lane & 15u)) * ld +
+			  (k_base + ((lane >> 4) << 3));
+	i32x2 v;
+	__builtin_memcpy(&v, p, sizeof(v));
+	return v;
+}
+
 /* C/D fragment coordinates: lane holds column wmma_c_col(lane); VGPR e holds row wmma_c_row(lane, e). */
 __device__ __forceinline__ uint32_t wmma_c_col(uint32_t lane)
 {
@@ -166,6 +182,16 @@ __device__ __forceinline__ f32x8 wmma_step_bf16(const bf16x8 &a, const bf16x8 &b
 __device__ __forceinline__ f32x8 wmma_step_fp8_fp8(const i32x2 &a, const i32x2 &b, const f32x8 &c)
 {
 	return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
+}
+
+__device__ __forceinline__ i32x8 wmma_step_i8(const i32x2 &a, const i32x2 &b, const i32x8 &c)
+{
+	return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
+}
+
+__device__ __forceinline__ i32x8 wmma_zero_acc_i32()
+{
+	return i32x8{0, 0, 0, 0, 0, 0, 0, 0};
 }
 
 /* Operand-type overloads so templated K-steps pick the right instruction. */
@@ -898,6 +924,226 @@ __device__ __forceinline__ void hip_wmma_stage_a_block128_fp8(uint8_t      sh_A8
 			__builtin_memcpy(sh_A8[s] + row * WMMA_LDS + k_lane * 4u, &pk, sizeof(pk));
 		}
 	}
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* RDNA 4 INT8 WMMA (v_wmma_i32_16x16x16_iu8, 383 TOPS) W4A8 prefill helpers  */
+/* -------------------------------------------------------------------------- */
+
+__device__ __forceinline__ uint32_t f32x4_to_i8_pk_and_sum(float v0, float v1, float v2, float v3,
+							   float inv, int32_t &qsum_out)
+{
+	const int32_t q0 = static_cast<int32_t>(fminf(fmaxf(rintf(v0 * inv), -127.0f), 127.0f));
+	const int32_t q1 = static_cast<int32_t>(fminf(fmaxf(rintf(v1 * inv), -127.0f), 127.0f));
+	const int32_t q2 = static_cast<int32_t>(fminf(fmaxf(rintf(v2 * inv), -127.0f), 127.0f));
+	const int32_t q3 = static_cast<int32_t>(fminf(fmaxf(rintf(v3 * inv), -127.0f), 127.0f));
+	qsum_out = q0 + q1 + q2 + q3;
+	return (static_cast<uint32_t>(q0 & 0xFF)) |
+	       (static_cast<uint32_t>(q1 & 0xFF) << 8) |
+	       (static_cast<uint32_t>(q2 & 0xFF) << 16) |
+	       (static_cast<uint32_t>(q3 & 0xFF) << 24);
+}
+
+/*
+ * Stage one 64 x 32 activation tile X[0..64) x [k0, k0+32) into symmetric signed INT8 LDS
+ * sh_A[64][WMMA_I8_LDS], writing per-row step scales sh_a_sc[row] and optionally accumulating
+ * exact quantized row sums sh_a_sum[row] += a_sc * sum_k q_a[row, k].
+ */
+__device__ __forceinline__ void hip_wmma_stage_a_tile32_i8(int8_t      *sh_A,
+							   float       *sh_a_sc,
+							   float       *sh_a_sum,
+							   const float *X,
+							   uint32_t     rows_valid,
+							   uint32_t     k0,
+							   uint32_t     K,
+							   uint32_t     wave,
+							   uint32_t     lane)
+{
+	const uint32_t k_lane = lane & 7u;
+	const uint32_t r_sub  = lane >> 3;
+	const uint32_t k      = k0 + k_lane * 4u;
+	const bool     align  = (((reinterpret_cast<uintptr_t>(X) & 15u) == 0u) && (((K | k0) & 3u) == 0u));
+
+#pragma unroll
+	for (uint32_t ri = 0u; ri < 4u; ri++) {
+		const uint32_t row = wave * 16u + ri * 4u + r_sub;
+		float4         fv  = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+		if (row < rows_valid && k < K) {
+			const float *src = X + static_cast<uint64_t>(row) * static_cast<uint64_t>(K);
+			if (k + 4u <= K && align) {
+				fv = *reinterpret_cast<const float4 *>(src + k);
+			} else {
+				fv.x = src[k];
+				fv.y = (k + 1u < K) ? src[k + 1u] : 0.0f;
+				fv.z = (k + 2u < K) ? src[k + 2u] : 0.0f;
+				fv.w = (k + 3u < K) ? src[k + 3u] : 0.0f;
+			}
+		}
+		float amax = fmaxf(fmaxf(fabsf(fv.x), fabsf(fv.y)), fmaxf(fabsf(fv.z), fabsf(fv.w)));
+		amax = fmaxf(amax, wave32_shfl_xor(amax, 1));
+		amax = fmaxf(amax, wave32_shfl_xor(amax, 2));
+		amax = fmaxf(amax, wave32_shfl_xor(amax, 4));
+		const float sc  = amax * (1.0f / 127.0f);
+		const float inv = (amax >= 1.0e-30f) ? (127.0f / amax) : 0.0f;
+		int32_t qsum = 0;
+		const uint32_t pk = f32x4_to_i8_pk_and_sum(fv.x, fv.y, fv.z, fv.w, inv, qsum);
+		__builtin_memcpy(sh_A + row * WMMA_I8_LDS + k_lane * 4u, &pk, sizeof(pk));
+		if (sh_a_sum != nullptr) {
+			float fs = static_cast<float>(qsum);
+			fs += wave32_shfl_xor(fs, 1);
+			fs += wave32_shfl_xor(fs, 2);
+			fs += wave32_shfl_xor(fs, 4);
+			if (k_lane == 0u) {
+				sh_a_sc[row]  = sc;
+				sh_a_sum[row] = fmaf(fs, sc, sh_a_sum[row]);
+			}
+		} else if (k_lane == 0u) {
+			sh_a_sc[row] = sc;
+		}
+	}
+}
+
+/* 32-deep INT8 WMMA K-step (two 16x16x16 i8 WMMAs), scaling int32 partials by sh_a_sc[row] (and optional sh_b_sc[col]). */
+__device__ __forceinline__ void hip_wmma_kstep_i8(const int8_t *sh_A,
+						  const int8_t *sh_B,
+						  const float  *sh_a_sc,
+						  const float  *sh_b_sc,
+						  f32x8 (&c)[2][2],
+						  uint32_t      wave,
+						  uint32_t      lane)
+{
+	const uint32_t wm = wave >> 1;
+	const uint32_t wn = wave & 1u;
+	const uint32_t col_in_frag = wmma_c_col(lane);
+#pragma unroll
+	for (uint32_t fi = 0u; fi < 2u; fi++) {
+		const uint32_t rbase = wm * 32u + fi * 16u;
+		const i32x2    a0    = wmma_load_i8_16x16(sh_A, WMMA_I8_LDS, rbase, 0u,  lane);
+		const i32x2    a1    = wmma_load_i8_16x16(sh_A, WMMA_I8_LDS, rbase, 16u, lane);
+#pragma unroll
+		for (uint32_t fj = 0u; fj < 2u; fj++) {
+			const uint32_t cbase = wn * 32u + fj * 16u;
+			const i32x2    b0    = wmma_load_i8_16x16(sh_B, WMMA_I8_LDS, cbase, 0u,  lane);
+			const i32x2    b1    = wmma_load_i8_16x16(sh_B, WMMA_I8_LDS, cbase, 16u, lane);
+			i32x8          ct    = wmma_step_i8(a0, b0, wmma_zero_acc_i32());
+			ct                   = wmma_step_i8(a1, b1, ct);
+			const float    bsc   = (sh_b_sc != nullptr) ? sh_b_sc[cbase + col_in_frag] : 1.0f;
+#pragma unroll
+			for (uint32_t e = 0u; e < 8u; e++) {
+				const uint32_t row = rbase + wmma_c_row(lane, e);
+				c[fi][fj][e] = fmaf(static_cast<float>(ct[e]), sh_a_sc[row] * bsc, c[fi][fj][e]);
+			}
+		}
+	}
+}
+
+/*
+ * Full 64 x 64 INT8 WMMA GEMM block driver with per-32-K activation quantization and
+ * exact quantized row-sum tracking (for FITQ zero-error centre correction), over caller-provided LDS:
+ * sh_A / sh_B are [64][WMMA_I8_LDS] int8 tiles; sh_a_sc / sh_a_sum hold WMMA_BM floats each. A kernel
+ * that runs several block drivers shares one set of arrays: a function-local __shared__ array is a
+ * separate static allocation per template instantiation, so each extra driver would add its own LDS.
+ * Epilogue callback signature: epi(const f32x8 (&c)[2][2], const float *a_sum, wave, lane);
+ * a_sum is nullptr unless track_a_sum, because sh_a_sum is only initialised when it is tracked.
+ */
+template <typename LoadB, typename Epi>
+__device__ __forceinline__ void hip_wmma_gemm_block_i8_lds(int8_t       *sh_A,
+							   int8_t       *sh_B,
+							   float        *sh_a_sc,
+							   float        *sh_a_sum,
+							   const float  *X,
+							   uint32_t      rows_valid,
+							   uint32_t      K,
+							   bool          track_a_sum,
+							   const LoadB  &load_b,
+							   const Epi    &epi)
+{
+	const uint32_t tid  = threadIdx.x;
+	const uint32_t wave = tid >> 5;
+	const uint32_t lane = tid & 31u;
+	if (track_a_sum && tid < WMMA_BM)
+		sh_a_sum[tid] = 0.0f;
+	if (track_a_sum)
+		__syncthreads();
+
+	f32x8 c[2][2] = {{wmma_zero_acc(), wmma_zero_acc()},
+			 {wmma_zero_acc(), wmma_zero_acc()}};
+
+	for (uint32_t k0 = 0u; k0 < K; k0 += WMMA_BK) {
+		hip_wmma_stage_a_tile32_i8(sh_A, sh_a_sc, track_a_sum ? sh_a_sum : nullptr,
+					   X, rows_valid, k0, K, wave, lane);
+		load_b(sh_B, k0, tid);
+		__syncthreads();
+		hip_wmma_kstep_i8(sh_A, sh_B, sh_a_sc, nullptr, c, wave, lane);
+		__syncthreads();
+	}
+
+	epi(c, track_a_sum ? sh_a_sum : nullptr, wave, lane);
+}
+
+/* hip_wmma_gemm_block_i8_lds over function-local LDS, for kernels that run a single block driver. */
+template <typename LoadB, typename Epi>
+__device__ __forceinline__ void hip_wmma_gemm_block_i8(const float *X,
+						       uint32_t     rows_valid,
+						       uint32_t     K,
+						       bool         track_a_sum,
+						       const LoadB &load_b,
+						       const Epi   &epi)
+{
+	__shared__ int8_t sh_A[WMMA_BM * WMMA_I8_LDS] __attribute__((aligned(16)));
+	__shared__ int8_t sh_B[WMMA_BN * WMMA_I8_LDS] __attribute__((aligned(16)));
+	__shared__ float  sh_a_sc[WMMA_BM] __attribute__((aligned(16)));
+	__shared__ float  sh_a_sum[WMMA_BM] __attribute__((aligned(16)));
+
+	hip_wmma_gemm_block_i8_lds(sh_A, sh_B, sh_a_sc, sh_a_sum, X, rows_valid, K, track_a_sum,
+				   load_b, epi);
+}
+
+/*
+ * Dual 64 x 64 INT8 WMMA block driver sharing one A tile across gate and up B tiles, over caller-provided
+ * LDS. Epilogue callback signature: epi(cg, cu, const float *a_sum, wave, lane); a_sum is nullptr unless
+ * track_a_sum.
+ */
+template <typename LoadBg, typename LoadBu, typename Epi>
+__device__ __forceinline__ void hip_wmma_gemm2_block_i8_lds(int8_t       *sh_A,
+							    int8_t       *sh_Bg,
+							    int8_t       *sh_Bu,
+							    float        *sh_a_sc,
+							    float        *sh_a_sum,
+							    const float  *X,
+							    uint32_t      rows_valid,
+							    uint32_t      K,
+							    bool          track_a_sum,
+							    const LoadBg &load_bg,
+							    const LoadBu &load_bu,
+							    const Epi    &epi)
+{
+	const uint32_t tid  = threadIdx.x;
+	const uint32_t wave = tid >> 5;
+	const uint32_t lane = tid & 31u;
+	if (track_a_sum && tid < WMMA_BM)
+		sh_a_sum[tid] = 0.0f;
+	if (track_a_sum)
+		__syncthreads();
+
+	f32x8 cg[2][2] = {{wmma_zero_acc(), wmma_zero_acc()},
+			  {wmma_zero_acc(), wmma_zero_acc()}};
+	f32x8 cu[2][2] = {{wmma_zero_acc(), wmma_zero_acc()},
+			  {wmma_zero_acc(), wmma_zero_acc()}};
+
+	for (uint32_t k0 = 0u; k0 < K; k0 += WMMA_BK) {
+		hip_wmma_stage_a_tile32_i8(sh_A, sh_a_sc, track_a_sum ? sh_a_sum : nullptr,
+					   X, rows_valid, k0, K, wave, lane);
+		load_bg(sh_Bg, k0, tid);
+		load_bu(sh_Bu, k0, tid);
+		__syncthreads();
+		hip_wmma_kstep_i8(sh_A, sh_Bg, sh_a_sc, nullptr, cg, wave, lane);
+		hip_wmma_kstep_i8(sh_A, sh_Bu, sh_a_sc, nullptr, cu, wave, lane);
+		__syncthreads();
+	}
+
+	epi(cg, cu, track_a_sum ? sh_a_sum : nullptr, wave, lane);
 }
 
 #endif /* CINDER_HIP_WMMA_HIP */

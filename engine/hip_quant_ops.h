@@ -266,6 +266,19 @@ struct HipQuantOps {
 						const HipExpertWeight &down) = nullptr;
 
 	/*
+	 * Optional bound (nullable) on the sorted MoE rows (n_tokens * top_k) one grouped gate/up + down launch
+	 * pair serves for this layer inside the handler's fixed scratch; a larger launch returns -ENOTSUP and
+	 * the layer runs per token. 0 = unbounded. Called only for layers supports_grouped_moe_layer accepted.
+	 */
+	uint32_t (*max_grouped_moe_rows)(const void *state,
+					 const HipExpertWeight &gate,
+					 const HipExpertWeight &up,
+					 bool fused_gate_up,
+					 const HipExpertWeight &down,
+					 uint32_t d_model,
+					 uint32_t d_ff_exp) = nullptr;
+
+	/*
 	 * Optional lazy per-format device resource preparation (nullable). Called once
 	 * a model actually loads weights of this format so non-matching models never
 	 * reserve format-private device scratch or issue TB5 uploads at backend init.
@@ -316,6 +329,13 @@ public:
 					bool fused_gate_up,
 					const HipExpertWeight &down,
 					uint32_t max_sorted_rows = 0u) const;
+	/* Sorted-row bound of one grouped launch pair for this layer (HipQuantOps::max_grouped_moe_rows); 0 = unbounded. */
+	uint32_t max_grouped_moe_rows(const HipExpertWeight &gate,
+				      const HipExpertWeight &up,
+				      bool fused_gate_up,
+				      const HipExpertWeight &down,
+				      uint32_t d_model,
+				      uint32_t d_ff_exp) const;
 	bool supports_grouped_moe_situ(WeightFormat fmt) const;
 	bool supports_grouped_moe_situ_layer(const HipExpertWeight &gate_up,
 					     const HipExpertWeight &down) const;

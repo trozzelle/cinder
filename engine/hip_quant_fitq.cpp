@@ -327,6 +327,12 @@ bool fitq_hip_grouped_gu_scratch(const FitqHipState &st,
 	return true;
 }
 
+/* True when the grouped down projection reads rotated activations from scratch (mixed experts or rot_in > 1). */
+bool fitq_grouped_down_needs_rot_in(const FitqGeom &dg)
+{
+	return (dg.is_mixed && dg.si_plane < kMaxWeightPlanes) || dg.rot_in > 1u;
+}
+
 bool fitq_hip_grouped_down_scratch(const FitqHipState &st,
 				   const FitqGeom &dg,
 				   uint64_t max_rows,
@@ -334,8 +340,7 @@ bool fitq_hip_grouped_down_scratch(const FitqHipState &st,
 				   uint64_t &rot_bytes)
 {
 	rot_bytes = 0u;
-	const bool need_rot_in = (dg.is_mixed && dg.si_plane < kMaxWeightPlanes) || dg.rot_in > 1u;
-	if (!need_rot_in)
+	if (!fitq_grouped_down_needs_rot_in(dg))
 		return true;
 	return !__builtin_mul_overflow(max_rows, static_cast<uint64_t>(d_ff_exp) * sizeof(float), &rot_bytes) &&
 	       st.scratch_dev != nullptr && rot_bytes <= st.scratch_bytes;
@@ -798,6 +803,61 @@ int fitq_hip_launch_moe_down(const void *state,
 	return 0;
 }
 
+/*
+ * Rows of rot_row_bytes + raw_row_bytes each that fit the fixed scratch (the raw region starts 256-byte
+ * aligned after the rotated rows, so 255 bytes stay in reserve); UINT64_MAX when a row needs no scratch.
+ */
+uint64_t fitq_scratch_rows(size_t scratch_bytes, uint64_t rot_row_bytes, uint64_t raw_row_bytes)
+{
+	const uint64_t per_row = rot_row_bytes + raw_row_bytes;
+	if (per_row == 0u)
+		return std::numeric_limits<uint64_t>::max();
+	return (scratch_bytes > 255u) ? (static_cast<uint64_t>(scratch_bytes) - 255u) / per_row : 0u;
+}
+
+/*
+ * Largest sorted-row count (n_tokens * top_k) the grouped gate/up and down launches both serve for this
+ * layer inside the fixed scratch; 0 = unbounded (nothing rotates through scratch, or the layer is not
+ * served by the grouped path). A launch with more rows returns -ENOTSUP and the layer runs per token.
+ * It reads the same FitqMoeGateUpPlan as fitq_hip_grouped_gu_scratch / fitq_hip_grouped_down_scratch, so
+ * the row bound handed to the scheduler never exceeds what the launches and the per-layer veto accept.
+ */
+uint32_t fitq_hip_max_grouped_moe_rows(const void            *state,
+				       const HipExpertWeight &gate,
+				       const HipExpertWeight &up,
+				       bool                   fused_gate_up,
+				       const HipExpertWeight &down,
+				       uint32_t               d_model,
+				       uint32_t               d_ff_exp)
+{
+	const auto &st = *static_cast<const FitqHipState *>(state);
+	if (!st.scratch_dev || st.scratch_bytes == 0u || d_model == 0u || d_ff_exp == 0u ||
+	    (fused_gate_up && d_ff_exp > std::numeric_limits<uint32_t>::max() / 2u))
+		return 0u;
+
+	const HipExpertWeight &u_ref    = fused_gate_up ? gate : up;
+	const uint32_t         req_rows = fused_gate_up ? 2u * d_ff_exp : d_ff_exp;
+	FitqGeom               gg{}, ug{}, dg{};
+	if (fitq_check_expert(gate, d_model, req_rows, gg) != 0 ||
+	    fitq_check_expert(u_ref, d_model, req_rows, ug) != 0 ||
+	    fitq_check_expert(down, d_ff_exp, d_model, dg) != 0)
+		return 0u; /* the launches report the bad geometry themselves */
+
+	const FitqMoeGateUpPlan plan = fitq_moe_gate_up_plan(
+		gg, ug, fused_gate_up, fitq_hip_same_si_buf(gate, gg, u_ref, ug));
+	const uint64_t rot_halves = plan.need_rot_in ? (plan.share_rot ? 1u : 2u) : 0u;
+	const uint64_t rot_row    = rot_halves * d_model * sizeof(float);
+	const uint64_t raw_row    = plan.fuse_swiglu ? 0u : static_cast<uint64_t>(d_ff_exp) * sizeof(float);
+	uint64_t       rows       = fitq_scratch_rows(st.scratch_bytes, rot_row, raw_row);
+	if (fitq_grouped_down_needs_rot_in(dg)) {
+		rows = std::min(rows, fitq_scratch_rows(st.scratch_bytes,
+							static_cast<uint64_t>(d_ff_exp) * sizeof(float), 0u));
+	}
+	if (rows == std::numeric_limits<uint64_t>::max())
+		return 0u;
+	return static_cast<uint32_t>(std::clamp<uint64_t>(rows, 1u, std::numeric_limits<uint32_t>::max()));
+}
+
 bool fitq_hip_supports_grouped_moe_layer(const void *state,
 					 const HipExpertWeight &gate,
 					 const HipExpertWeight &up,
@@ -834,7 +894,7 @@ bool fitq_hip_supports_grouped_moe_layer(const void *state,
 
 	const FitqMoeGateUpPlan plan = fitq_moe_gate_up_plan(
 		gg, ug, fused_gate_up, fitq_hip_same_si_buf(gate, gg, u_ref, ug));
-	const bool down_need_rot = (dg.is_mixed && dg.si_plane < kMaxWeightPlanes) || dg.rot_in > 1u;
+	const bool down_need_rot = fitq_grouped_down_needs_rot_in(dg);
 	if ((!plan.fuse_swiglu || plan.need_rot_in || down_need_rot) &&
 	    (!st.scratch_dev || st.scratch_bytes == 0u))
 		return false;
@@ -994,7 +1054,7 @@ int fitq_hip_launch_moe_grouped_down(const void *state,
 	const uint64_t max_rows = (max_sorted_rows > 0u)
 					  ? static_cast<uint64_t>(max_sorted_rows)
 					  : (static_cast<uint64_t>(max_tiles) * kFitqWmmaTile);
-	const bool need_rot_in  = (dg.is_mixed && dg.si_plane < kMaxWeightPlanes) || dg.rot_in > 1u;
+	const bool need_rot_in  = fitq_grouped_down_needs_rot_in(dg);
 	const bool need_rot_out = dg.is_mixed || dg.rot_out > 1u;
 
 	void *scratch = st.scratch_dev;
@@ -1058,6 +1118,7 @@ const HipQuantOps kFitqHipOps = {
 	nullptr, /* launch_moe_gate_up_situ */
 	nullptr, /* launch_moe_grouped_gate_up_situ */
 	nullptr, /* supports_grouped_moe_situ_layer */
+	&fitq_hip_max_grouped_moe_rows,
 	&fitq_hip_prepare_format,
 };
 

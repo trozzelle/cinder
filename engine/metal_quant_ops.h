@@ -299,6 +299,19 @@ struct MetalQuantOps {
 					   bool fused_gate_up,
 					   const MetalExpertWeight &down_w,
 					   uint32_t max_sorted_rows) = nullptr;
+
+	/*
+	 * Optional bound (nullable) on the sorted MoE rows (n_tokens * top_k) the grouped gate/up and down
+	 * encoders serve for this layer inside the handler's fixed scratch; a larger launch returns -ENOTSUP
+	 * and the layer runs per token. 0 = unbounded.
+	 */
+	uint32_t (*max_grouped_moe_rows)(const void *state,
+					 const MetalExpertWeight &gate_w,
+					 const MetalExpertWeight &up_w,
+					 bool fused_gate_up,
+					 const MetalExpertWeight &down_w,
+					 uint32_t d_model,
+					 uint32_t d_ff_exp) = nullptr;
 };
 
 class MetalQuantRegistry {
@@ -330,6 +343,13 @@ public:
 					bool fused_gate_up,
 					const MetalExpertWeight &down_w,
 					uint32_t max_sorted_rows = 0u) const;
+	/* Sorted-row bound of one grouped launch pair for this layer (MetalQuantOps::max_grouped_moe_rows); 0 = unbounded. */
+	uint32_t max_grouped_moe_rows(const MetalExpertWeight &gate_w,
+				      const MetalExpertWeight &up_w,
+				      bool fused_gate_up,
+				      const MetalExpertWeight &down_w,
+				      uint32_t d_model,
+				      uint32_t d_ff_exp) const;
 	bool supports_grouped_moe_situ(WeightFormat fmt) const;
 
 	int encode_embed(id<MTLComputeCommandEncoder> enc,

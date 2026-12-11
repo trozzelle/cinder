@@ -2034,6 +2034,149 @@ extern "C" __global__ __launch_bounds__(256) void mhc_mix_gated(const float *xn,
 	mixed[gid] = acc / static_cast<float>(hc_mult);
 }
 
+/* Load element k of a 1-plane dense weight row (kind: 0=F16, 1=BF16, 2=F32). */
+__device__ __forceinline__ float mhc_load_w_elem(const void *row_ptr, uint32_t kind, uint32_t k)
+{
+	if (kind == 0u)
+		return f16_bits_to_f32(static_cast<const uint16_t *>(row_ptr)[k]);
+	if (kind == 1u)
+		return bf16_bits_to_f32(static_cast<const uint16_t *>(row_ptr)[k]);
+	return static_cast<const float *>(row_ptr)[k];
+}
+
+/*
+ * Single-launch fused 4-stream mHC pre-mix (mhc_rmsnorm + down + inject + split_scale_silu +
+ * up + mix_gated) for decode/verify batches (n_tokens <= 16) with 1-plane F16/BF16/F32 HC weights.
+ * Collapses 5-6 kernel launches per HC site into 1 launch with 100% coalesced wave loads.
+ * Grid: (n_tokens, 1, 1), Block: (256, 1, 1), Dynamic LDS: (hc_mult * d_model + low_rank + 32) * 4 B.
+ */
+extern "C" __global__ __launch_bounds__(256) void mhc_pre_mix_fused(
+	const float *res_hc,
+	uint32_t     x_elem_offset,
+	const float *norm_w,
+	const void  *down_w,
+	const void  *inj_w,
+	const void  *up_w,
+	float       *mixed_out,
+	float       *inject_out,
+	uint32_t     n_tokens,
+	uint32_t     hc_mult,
+	uint32_t     d_model,
+	uint32_t     low_rank,
+	float        eps,
+	uint32_t     is_fused,
+	uint32_t     has_inj,
+	uint32_t     down_kind,
+	uint32_t     inj_kind,
+	uint32_t     up_kind)
+{
+	const uint32_t t = blockIdx.x;
+	if (t >= n_tokens)
+		return;
+
+	extern __shared__ float sh_mem[];
+	const uint32_t K = hc_mult * d_model;
+	float         *sh_xn  = sh_mem;
+	float         *sh_lo  = sh_xn + K;
+	float         *sh_red = sh_lo + low_rank;
+
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t warp    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_warps = blockDim.x >> 5;
+	const float    inv_hc  = 1.0f / static_cast<float>(hc_mult);
+	/* sh_red[0 .. n_warps) holds per-warp partial sums; sh_inv[0 .. 2) broadcasts each stream's inverse RMS. */
+	float         *sh_inv  = sh_red + n_warps;
+
+	/*
+	 * Phase 1: per-stream RMSNorm into sh_xn[hc_mult * d_model].
+	 * A stream's inverse RMS is read from sh_inv[c & 1], never from a slot the next stream's partial sums
+	 * overwrite: warp 0 can start stream c + 1 (rewriting sh_red[0]) while slower warps still read stream
+	 * c's inverse. A slot is rewritten only two streams later, after every thread has passed the barriers
+	 * of the stream in between, so alternating two slots needs no extra barrier.
+	 */
+	const float *t_res = res_hc + static_cast<uint64_t>(x_elem_offset) +
+			     static_cast<uint64_t>(t) * static_cast<uint64_t>(K);
+	for (uint32_t c = 0u; c < hc_mult; c++) {
+		const float *xr = t_res + static_cast<uint64_t>(c) * d_model;
+		const float *wr = norm_w + static_cast<uint64_t>(c) * d_model;
+		float       *yr = sh_xn + static_cast<uint64_t>(c) * d_model;
+		float        ss = 0.0f;
+		for (uint32_t i = tid; i < d_model; i += 256u) {
+			const float v = xr[i];
+			ss = fmaf(v, v, ss);
+		}
+		ss = wave32_sum(ss);
+		if (lane == 0u)
+			sh_red[warp] = ss;
+		__syncthreads();
+		if (warp == 0u) {
+			float val = (lane < n_warps) ? sh_red[lane] : 0.0f;
+			val = wave32_sum(val);
+			if (lane == 0u)
+				sh_inv[c & 1u] = rsqrtf(val / static_cast<float>(d_model) + eps);
+		}
+		__syncthreads();
+		const float inv = sh_inv[c & 1u];
+		for (uint32_t i = tid; i < d_model; i += 256u)
+			yr[i] = xr[i] * inv * wr[i];
+	}
+	__syncthreads();
+
+	/* Phase 2: down (+ optional inject) projection, scale by 1/hc_mult, SiLU on lo */
+	const uint32_t total_down   = low_rank + ((has_inj != 0u) ? hc_mult : 0u);
+	const uint64_t down_esize   = (down_kind == 2u) ? 4ull : 2ull;
+	const uint64_t inj_esize    = (inj_kind == 2u) ? 4ull : 2ull;
+	const uint64_t down_rb      = static_cast<uint64_t>(K) * down_esize;
+	const uint64_t inj_rb       = static_cast<uint64_t>(K) * inj_esize;
+	for (uint32_t r = warp; r < total_down; r += n_warps) {
+		const bool     use_inj_mat = (r >= low_rank) && (is_fused == 0u);
+		const uint32_t r_kind      = use_inj_mat ? inj_kind : down_kind;
+		const uint8_t *row_bytes   = use_inj_mat
+						     ? (static_cast<const uint8_t *>(inj_w) +
+							static_cast<uint64_t>(r - low_rank) * inj_rb)
+						     : (static_cast<const uint8_t *>(down_w) +
+							static_cast<uint64_t>(r) * down_rb);
+		float acc = 0.0f;
+		for (uint32_t k = lane; k < K; k += 32u)
+			acc = fmaf(sh_xn[k], mhc_load_w_elem(row_bytes, r_kind, k), acc);
+		acc = wave32_sum(acc);
+		if (lane == 0u) {
+			const float v = acc * inv_hc;
+			if (r < low_rank)
+				sh_lo[r] = silu_f32(v);
+			else
+				inject_out[static_cast<uint64_t>(t) * hc_mult + (r - low_rank)] = v;
+		}
+	}
+	__syncthreads();
+
+	/* Phase 3: up projection + sigmoid-gated stream mix (8 lanes/col for coalesced bursts) */
+	const uint64_t up_esize = (up_kind == 2u) ? 4ull : 2ull;
+	const uint64_t up_rb    = static_cast<uint64_t>(low_rank) * up_esize;
+	const uint32_t kl       = lane & 7u;
+	const uint32_t r_sub    = lane >> 3;
+	const uint32_t col_step = n_warps * 4u; /* 32 columns per iteration across 256 threads */
+	float         *t_mixed  = mixed_out + static_cast<uint64_t>(t) * d_model;
+	for (uint32_t d = warp * 4u + r_sub; d < d_model; d += col_step) {
+		float mix_acc = 0.0f;
+		for (uint32_t c = 0u; c < hc_mult; c++) {
+			const uint64_t row_idx = static_cast<uint64_t>(c) * d_model + d;
+			const uint8_t *up_row  = static_cast<const uint8_t *>(up_w) + row_idx * up_rb;
+			float          g_acc   = 0.0f;
+			for (uint32_t k = kl; k < low_rank; k += 8u)
+				g_acc = fmaf(sh_lo[k], mhc_load_w_elem(up_row, up_kind, k), g_acc);
+			g_acc += wave32_shfl_xor(g_acc, 1);
+			g_acc += wave32_shfl_xor(g_acc, 2);
+			g_acc += wave32_shfl_xor(g_acc, 4);
+			if (kl == 0u)
+				mix_acc = fmaf(sh_xn[row_idx], sigmoid_f32(g_acc), mix_acc);
+		}
+		if (kl == 0u)
+			t_mixed[d] = mix_acc * inv_hc;
+	}
+}
+
 extern "C" __global__ __launch_bounds__(256) void mhc_post_combine(float       *res_hc,
 					    const float *block_out,
 					    const float *inject,

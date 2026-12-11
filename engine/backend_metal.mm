@@ -601,6 +601,34 @@ public:
 	uint64_t max_buffer_length() const override { return max_buffer_length_; }
 
 	/*
+	 * Smallest per-layer bound of the quantized handlers' fixed grouped-MoE scratch, in tokens: above it a
+	 * layer's grouped encode returns -ENOTSUP and that layer runs token by token
+	 * (MetalQuantOps::max_grouped_moe_rows).
+	 */
+	uint32_t max_grouped_moe_prefill_tokens() const override
+	{
+		if (!moe_group_scratch_wanted())
+			return 0u;
+		uint32_t rows = 0u;
+		auto bound = [&](const MetalLayerWeights &lw) {
+			if (!lw.is_moe || lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid() ||
+			    lw.moe_gate_f16 != nil)
+				return;
+			const MetalExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
+			const MetalExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
+			const uint32_t r = quant_reg_.max_grouped_moe_rows(
+				gate_w, up_w, lw.moe_fused_gate_up, lw.ffn_down_exps, cfg_.d_model, cfg_.d_ff_expert);
+			if (r != 0u)
+				rows = (rows == 0u) ? r : std::min(rows, r);
+		};
+		for (const auto &layer : layers_)
+			bound(layer);
+		if (mtp_.loaded)
+			bound(mtp_.layer);
+		return (rows == 0u) ? 0u : std::max<uint32_t>(1u, rows / std::max<uint32_t>(1u, cfg_.n_experts_used));
+	}
+
+	/*
 	 * Auto / Scalar / Wmma are always accepted. Mpp needs the Metal 4 companion library on an
 	 * Apple10-class GPU (macOS 26+); without it the request fails with -ENOTSUP.
 	 */

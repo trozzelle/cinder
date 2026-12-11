@@ -593,6 +593,7 @@ const HipQuantOps kFp4HipOps = {
 	nullptr,
 	nullptr,
 	nullptr,
+	nullptr,
 	&fp4_hip_launch_matmul_blocks,
 };
 

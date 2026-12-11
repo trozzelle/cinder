@@ -2319,6 +2319,7 @@ const HipQuantOps kGgmlHipOps = {
 	&ggml_launch_moe_grouped_gate_up_situ,
 	&ggml_supports_grouped_moe_situ_layer,
 	nullptr,
+	nullptr,
 	&ggml_launch_matmul_blocks,
 };
 
@@ -2339,6 +2340,7 @@ const HipQuantOps kMlxHipOps = {
 	nullptr,
 	nullptr,
 	nullptr,
+	nullptr,
 	&mlx_launch_matmul_blocks,
 };
 
@@ -2355,6 +2357,7 @@ const HipQuantOps kFp8HipOps = {
 	&fp8_hip_launch_moe_grouped_gate_up,
 	&fp8_hip_launch_moe_grouped_down,
 	&fp8_hip_supports_grouped_moe_layer,
+	nullptr,
 	nullptr,
 	nullptr,
 	nullptr,
@@ -2521,6 +2524,21 @@ bool HipQuantRegistry::supports_grouped_moe_layer(const HipExpertWeight &gate,
 	if (!e->ops.supports_grouped_moe_layer)
 		return true;
 	return e->ops.supports_grouped_moe_layer(e->state, gate, up, fused_gate_up, down, max_sorted_rows);
+}
+
+uint32_t HipQuantRegistry::max_grouped_moe_rows(const HipExpertWeight &gate,
+						const HipExpertWeight &up,
+						bool fused_gate_up,
+						const HipExpertWeight &down,
+						uint32_t d_model,
+						uint32_t d_ff_exp) const
+{
+	if (!supports_grouped_moe_layer(gate, up, fused_gate_up, down))
+		return 0u;
+	const auto *e = impl_->lookup(gate.format);
+	if (!e->ops.max_grouped_moe_rows)
+		return 0u;
+	return e->ops.max_grouped_moe_rows(e->state, gate, up, fused_gate_up, down, d_model, d_ff_exp);
 }
 
 bool HipQuantRegistry::supports_grouped_moe_situ(WeightFormat fmt) const

@@ -1441,6 +1441,129 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_f16(
 	}
 }
 
+/*
+ * Exact zero-loss INT8 B-tile loader for RDNA 4 v_wmma_i32_16x16x16_iu8 (383 TOPS).
+ * Decodes FITQ u8 codes (packed t2..t6, packedrow, plain8, int8row) directly to signed
+ * int8 = u8 - 128 via a single 32-bit XOR (^ 0x80808080u) with zero FP conversion inside
+ * the K-loop. The per-code centre offset (128 - centre) and per-row scale (unit * s_row)
+ * are applied once in the epilogue using sh_a_sum[row]; formats without a centre skip that term.
+ */
+__device__ __forceinline__ void fitq_wmma_load_b_tile_i8(
+	int8_t        *sh_B,
+	const uint8_t *W,
+	uint32_t       n0,
+	uint32_t       R,
+	uint32_t       k0,
+	uint32_t       K,
+	uint32_t       w_row_bytes,
+	uint32_t       kind,
+	uint32_t       code,
+	uint32_t       w_words,
+	uint32_t       tid)
+{
+	for (uint32_t idx = tid; idx < 64u * 8u; idx += 128u) {
+		const uint32_t rr = idx >> 3;
+		const uint32_t cg = idx & 7u;
+		const uint32_t r  = n0 + rr;
+		const uint32_t c0 = cg * 4u;
+		const uint32_t k  = k0 + c0;
+		int8_t        *dst = sh_B + rr * WMMA_I8_LDS + c0;
+		if (r >= R || k >= K) {
+			const uint32_t z = 0u;
+			__builtin_memcpy(dst, &z, sizeof(z));
+			continue;
+		}
+		uint32_t qw = 0u;
+		if (kind == FITQ_KIND_PLAIN8 || kind == FITQ_KIND_INT8ROW) {
+			const uint8_t *rp = W + static_cast<uint64_t>(r) * w_row_bytes + k;
+			if (k + 4u <= K) {
+				__builtin_memcpy(&qw, rp, sizeof(qw));
+				qw ^= 0x80808080u;
+			} else {
+				const uint32_t b0 = (rp[0] ^ 0x80u);
+				const uint32_t b1 = (k + 1u < K) ? (rp[1] ^ 0x80u) : 0u;
+				const uint32_t b2 = (k + 2u < K) ? (rp[2] ^ 0x80u) : 0u;
+				const uint32_t b3 = (k + 3u < K) ? (rp[3] ^ 0x80u) : 0u;
+				qw = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+			}
+		} else if (kind == FITQ_KIND_PACKEDROW) {
+			const uint32_t  piece_idx   = k >> 8;
+			const uint32_t  in_piece    = k & 255u;
+			const uint32_t  piece_start = piece_idx << 8;
+			const uint32_t  piece_vals  = min(256u, K - piece_start);
+			const uint32_t *wp = reinterpret_cast<const uint32_t *>(W + static_cast<uint64_t>(r) * w_row_bytes) +
+					     static_cast<uint64_t>(piece_idx) * w_words;
+			const uint32_t step = in_piece >> 2;
+			qw = ((piece_vals == 256u)
+				      ? fitq_decode_tile_step(wp, code, step)
+				      : fitq_decode_ring_step(wp, code, piece_vals, step)) ^ 0x80808080u;
+			if (k + 4u > K) {
+				const uint32_t valid = K - k;
+				qw &= (valid == 1u) ? 0x000000FFu : ((valid == 2u) ? 0x0000FFFFu : 0x00FFFFFFu);
+			}
+		} else {
+			const uint32_t  tr   = r >> 4;
+			const uint32_t  lr   = r & 15u;
+			const uint32_t  jt   = k >> 4;
+			const uint32_t  step = (lr << 2) | (cg & 3u);
+			const uint32_t *tp   = reinterpret_cast<const uint32_t *>(
+				W + static_cast<uint64_t>(tr) * w_row_bytes + static_cast<uint64_t>(jt) * w_words * 4ull);
+			qw = fitq_decode_tile_step(tp, code, step) ^ 0x80808080u;
+			if (k + 4u > K) {
+				const uint32_t valid = K - k;
+				qw &= (valid == 1u) ? 0x000000FFu : ((valid == 2u) ? 0x0000FFFFu : 0x00FFFFFFu);
+			}
+		}
+		__builtin_memcpy(dst, &qw, sizeof(qw));
+	}
+}
+
+/*
+ * Y[row, col] = fma(c + a_sum[row] * delta_centre, unit * s_row[col], bias). The driver passes
+ * sh_a_sum == nullptr when it did not track row sums (formats without a centre, delta_centre == 0), in
+ * which case the correction term is skipped rather than reading uninitialised LDS (0 * NaN is NaN).
+ */
+__device__ __forceinline__ void fitq_wmma_epilogue_store_i8(
+	float          *Y,
+	uint32_t        ldy,
+	const uint16_t *s_row,
+	const float    *bias,
+	uint32_t        has_bias,
+	float           unit_f32,
+	float           delta_centre,
+	const f32x8    (&c)[2][2],
+	const float    *sh_a_sum,
+	uint32_t        rows_valid,
+	uint32_t        n0,
+	uint32_t        n_valid,
+	uint32_t        wave,
+	uint32_t        lane)
+{
+	const uint32_t wm = wave >> 1;
+	const uint32_t wn = wave & 1u;
+	const bool apply_centre = (sh_a_sum != nullptr) && (delta_centre != 0.0f);
+#pragma unroll
+	for (uint32_t fi = 0u; fi < 2u; fi++) {
+#pragma unroll
+		for (uint32_t fj = 0u; fj < 2u; fj++) {
+			const uint32_t col = n0 + wn * 32u + fj * 16u + wmma_c_col(lane);
+			if (col >= n_valid)
+				continue;
+			const float sc = unit_f32 * f16_bits_to_f32(s_row[col]);
+			const float bv = (has_bias != 0u) ? bias[col] : 0.0f;
+#pragma unroll
+			for (uint32_t e = 0u; e < 8u; e++) {
+				const uint32_t row = wm * 32u + fi * 16u + wmma_c_row(lane, e);
+				if (row < rows_valid) {
+					const float raw = apply_centre ? fmaf(sh_a_sum[row], delta_centre, c[fi][fj][e])
+								       : c[fi][fj][e];
+					Y[static_cast<uint64_t>(row) * ldy + col] = fmaf(raw, sc, bv);
+				}
+			}
+		}
+	}
+}
+
 extern "C" __global__ __launch_bounds__(128) void matmul_fitq_wmma(
 	const float    *X_rot,
 	const uint8_t  *W,
@@ -1467,14 +1590,20 @@ extern "C" __global__ __launch_bounds__(128) void matmul_fitq_wmma(
 	/* When rot_out > 1, bias is deferred to the fitq_rotate_out epilogue. */
 	const uint32_t add_bias_now = (rot_out <= 1u) ? has_bias : 0u;
 
-	hip_wmma_gemm_block<_Float16>(
+	const bool  has_centre   = (kind == FITQ_KIND_PACKED || kind == FITQ_KIND_PACKEDROW);
+	const float delta_centre = has_centre ? (128.0f - fitq_centre_f32(code)) : 0.0f;
+	const float eff_unit     = has_centre ? unit_f32 : 1.0f;
+	hip_wmma_gemm_block_i8(
 		X_rot + static_cast<uint64_t>(m0) * K,
-		rows_valid, K,
-		Y + static_cast<uint64_t>(m0) * R, R,
-		bias, add_bias_now, n0, R,
-		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
-			fitq_wmma_load_b_tile_f16(sh_B, W, s_row, n0, R, k0, K,
-						  w_row_bytes, kind, code, unit_f32, w_words, tid);
+		rows_valid, K, has_centre,
+		[&](int8_t *sh_B, uint32_t k0, uint32_t tid) {
+			fitq_wmma_load_b_tile_i8(sh_B, W, n0, R, k0, K,
+						 w_row_bytes, kind, code, w_words, tid);
+		},
+		[&](const f32x8 (&c)[2][2], const float *sh_a_sum, uint32_t wave, uint32_t lane) {
+			fitq_wmma_epilogue_store_i8(
+				Y + static_cast<uint64_t>(m0) * R, R, s_row, bias, add_bias_now,
+				eff_unit, delta_centre, c, sh_a_sum, rows_valid, n0, R, wave, lane);
 		});
 }
 
@@ -2069,17 +2198,26 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_fitq_wmma(
 	float         *dst_g      = raw_gate + static_cast<uint64_t>(td.m_start) * R;
 	float         *dst_u      = raw_up + static_cast<uint64_t>(td.m_start) * R;
 
-	__shared__ _Float16 sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
-	__shared__ _Float16 sh_Bg[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
-	__shared__ _Float16 sh_Bu[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ int8_t sh_A[WMMA_BM * WMMA_I8_LDS] __attribute__((aligned(16)));
+	__shared__ int8_t sh_Bg[WMMA_BN * WMMA_I8_LDS] __attribute__((aligned(16)));
+	__shared__ int8_t sh_Bu[WMMA_BN * WMMA_I8_LDS] __attribute__((aligned(16)));
+	__shared__ float  sh_a_sc[WMMA_BM] __attribute__((aligned(16)));
+	__shared__ float  sh_a_sum[WMMA_BM] __attribute__((aligned(16)));
 
-	auto load_g = [&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
-		fitq_wmma_load_b_tile_f16(sh_B, g.w, gs, n0, R, k0, K,
-					  g.row_bytes, g.kind, g.code, g.unit_f32, g.w_words, tid);
+	const bool  g_has_c = (g.kind == FITQ_KIND_PACKED || g.kind == FITQ_KIND_PACKEDROW);
+	const bool  u_has_c = (u.kind == FITQ_KIND_PACKED || u.kind == FITQ_KIND_PACKEDROW);
+	const float g_dc    = g_has_c ? (128.0f - fitq_centre_f32(g.code)) : 0.0f;
+	const float u_dc    = u_has_c ? (128.0f - fitq_centre_f32(u.code)) : 0.0f;
+	const float g_eu    = g_has_c ? g.unit_f32 : 1.0f;
+	const float u_eu    = u_has_c ? u.unit_f32 : 1.0f;
+
+	auto load_g = [&](int8_t *sh_B, uint32_t k0, uint32_t tid) {
+		fitq_wmma_load_b_tile_i8(sh_B, g.w, n0, R, k0, K,
+					 g.row_bytes, g.kind, g.code, g.w_words, tid);
 	};
-	auto load_u = [&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
-		fitq_wmma_load_b_tile_f16(sh_B, u.w, us, ur0, u_row_lim, k0, K,
-					  u.row_bytes, u.kind, u.code, u.unit_f32, u.w_words, tid);
+	auto load_u = [&](int8_t *sh_B, uint32_t k0, uint32_t tid) {
+		fitq_wmma_load_b_tile_i8(sh_B, u.w, ur0, u_row_lim, k0, K,
+					 u.row_bytes, u.kind, u.code, u.w_words, tid);
 	};
 
 	const bool fuse_swiglu = (up_x_elem_offset == 0u) &&
@@ -2087,20 +2225,76 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_fitq_wmma(
 				 ((u_flags & FITQ_FLAG_MIXED_EXP) == 0u) &&
 				 (g.rot_out <= 1u) && (u.rot_out <= 1u);
 	if (fuse_swiglu) {
-		hip_wmma_gemm2_swiglu_block_lds<_Float16>(sh_A, sh_Bg, sh_Bu, Xg, td.m_len, K, dst_g, R, n0, R,
-							  load_g, load_u);
+		hip_wmma_gemm2_block_i8_lds(
+			sh_A, sh_Bg, sh_Bu, sh_a_sc, sh_a_sum,
+			Xg, td.m_len, K, g_has_c || u_has_c,
+			load_g, load_u,
+			[&](const f32x8 (&cg)[2][2], const f32x8 (&cu)[2][2], const float *a_sum,
+			    uint32_t wave, uint32_t lane) {
+				const uint32_t wm = wave >> 1;
+				const uint32_t wn = wave & 1u;
+				const bool g_centre = (a_sum != nullptr) && (g_dc != 0.0f);
+				const bool u_centre = (a_sum != nullptr) && (u_dc != 0.0f);
+#pragma unroll
+				for (uint32_t fi = 0u; fi < 2u; fi++) {
+#pragma unroll
+					for (uint32_t fj = 0u; fj < 2u; fj++) {
+						const uint32_t col = n0 + wn * 32u + fj * 16u + wmma_c_col(lane);
+						if (col >= R)
+							continue;
+						const uint32_t ucol = (fused_gate_up != 0u) ? (R + col) : col;
+						const float gsc = g_eu * f16_bits_to_f32(gs[col]);
+						const float usc = u_eu * f16_bits_to_f32(us[ucol]);
+#pragma unroll
+						for (uint32_t e = 0u; e < 8u; e++) {
+							const uint32_t row = wm * 32u + fi * 16u + wmma_c_row(lane, e);
+							if (row < td.m_len) {
+								const float gv = (g_centre ? fmaf(a_sum[row], g_dc, cg[fi][fj][e])
+											   : cg[fi][fj][e]) * gsc;
+								const float uv = (u_centre ? fmaf(a_sum[row], u_dc, cu[fi][fj][e])
+											   : cu[fi][fj][e]) * usc;
+								dst_g[static_cast<uint64_t>(row) * R + col] = silu_f32(gv) * uv;
+							}
+						}
+					}
+				}
+			});
 		return;
 	}
 	if (up_x_elem_offset == 0u) {
-		hip_wmma_gemm2_dual_block_lds<_Float16>(sh_A, sh_Bg, sh_Bu, Xg, td.m_len, K, dst_g, dst_u, R, n0, R,
-							load_g, load_u);
+		hip_wmma_gemm2_block_i8_lds(
+			sh_A, sh_Bg, sh_Bu, sh_a_sc, sh_a_sum,
+			Xg, td.m_len, K, g_has_c || u_has_c,
+			load_g, load_u,
+			[&](const f32x8 (&cg)[2][2], const f32x8 (&cu)[2][2], const float *a_sum,
+			    uint32_t wave, uint32_t lane) {
+				fitq_wmma_epilogue_store_i8(dst_g, R, gs, nullptr, 0u, g_eu, g_dc,
+							    cg, a_sum, td.m_len, n0, R, wave, lane);
+				const uint16_t *us_off = (fused_gate_up != 0u) ? (us + R) : us;
+				fitq_wmma_epilogue_store_i8(dst_u, R, us_off, nullptr, 0u, u_eu, u_dc,
+							    cu, a_sum, td.m_len, n0, R, wave, lane);
+			});
 		return;
 	}
 
+	/* Separate gate / up rotations: two passes over the kernel-scope LDS (sh_Bu stays unused). */
 	const float *Xu = X_rot + static_cast<uint64_t>(up_x_elem_offset) + static_cast<uint64_t>(td.m_start) * K;
-	hip_wmma_gemm_block_lds<_Float16>(sh_A, sh_Bg, Xg, td.m_len, K, dst_g, R, nullptr, 0u, n0, R, load_g);
-	__syncthreads();
-	hip_wmma_gemm_block_lds<_Float16>(sh_A, sh_Bu, Xu, td.m_len, K, dst_u, R, nullptr, 0u, n0, R, load_u);
+	hip_wmma_gemm_block_i8_lds(
+		sh_A, sh_Bg, sh_a_sc, sh_a_sum,
+		Xg, td.m_len, K, g_has_c, load_g,
+		[&](const f32x8 (&cg)[2][2], const float *a_sum, uint32_t wave, uint32_t lane) {
+			fitq_wmma_epilogue_store_i8(dst_g, R, gs, nullptr, 0u, g_eu, g_dc,
+						    cg, a_sum, td.m_len, n0, R, wave, lane);
+		});
+	__syncthreads(); /* every wave has read sh_a_sum in the gate epilogue before the up pass reuses the arrays */
+	const uint16_t *us_off = (fused_gate_up != 0u) ? (us + R) : us;
+	hip_wmma_gemm_block_i8_lds(
+		sh_A, sh_Bg, sh_a_sc, sh_a_sum,
+		Xu, td.m_len, K, u_has_c, load_u,
+		[&](const f32x8 (&cu)[2][2], const float *a_sum, uint32_t wave, uint32_t lane) {
+			fitq_wmma_epilogue_store_i8(dst_u, R, us_off, nullptr, 0u, u_eu, u_dc,
+						    cu, a_sum, td.m_len, n0, R, wave, lane);
+		});
 }
 
 extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_swiglu_epilogue_fitq(
@@ -2196,14 +2390,20 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_fitq_wmma(
 	const uint16_t *ds = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(down_s) +
 								static_cast<uint64_t>(td.local_exp) * s_stride);
 
-	hip_wmma_gemm_block<_Float16>(
+	const bool  d_has_c = (d.kind == FITQ_KIND_PACKED || d.kind == FITQ_KIND_PACKEDROW);
+	const float d_dc    = d_has_c ? (128.0f - fitq_centre_f32(d.code)) : 0.0f;
+	const float d_eu    = d_has_c ? d.unit_f32 : 1.0f;
+	hip_wmma_gemm_block_i8(
 		act_rot + static_cast<uint64_t>(td.m_start) * K,
-		td.m_len, K,
-		sorted_out + static_cast<uint64_t>(td.m_start) * R, R,
-		nullptr, 0u, n0, R,
-		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
-			fitq_wmma_load_b_tile_f16(sh_B, d.w, ds, n0, R, k0, K,
-						  d.row_bytes, d.kind, d.code, d.unit_f32, d.w_words, tid);
+		td.m_len, K, d_has_c,
+		[&](int8_t *sh_B, uint32_t k0, uint32_t tid) {
+			fitq_wmma_load_b_tile_i8(sh_B, d.w, n0, R, k0, K,
+						 d.row_bytes, d.kind, d.code, d.w_words, tid);
+		},
+		[&](const f32x8 (&c)[2][2], const float *a_sum, uint32_t wave, uint32_t lane) {
+			fitq_wmma_epilogue_store_i8(
+				sorted_out + static_cast<uint64_t>(td.m_start) * R, R, ds,
+				nullptr, 0u, d_eu, d_dc, c, a_sum, td.m_len, n0, R, wave, lane);
 		});
 }
 

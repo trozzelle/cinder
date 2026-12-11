@@ -2638,6 +2638,21 @@ bool MetalQuantRegistry::supports_grouped_moe_layer(const MetalExpertWeight &gat
 						 down_w, max_sorted_rows);
 }
 
+uint32_t MetalQuantRegistry::max_grouped_moe_rows(const MetalExpertWeight &gate_w,
+						  const MetalExpertWeight &up_w,
+						  bool fused_gate_up,
+						  const MetalExpertWeight &down_w,
+						  uint32_t d_model,
+						  uint32_t d_ff_exp) const
+{
+	if (!supports_grouped_moe_layer(gate_w, up_w, fused_gate_up, down_w))
+		return 0u;
+	const Entry *e = find_entry(gate_w.format);
+	if (!e->ops.max_grouped_moe_rows)
+		return 0u;
+	return e->ops.max_grouped_moe_rows(e->state, gate_w, up_w, fused_gate_up, down_w, d_model, d_ff_exp);
+}
+
 bool MetalQuantRegistry::supports_grouped_moe_situ(WeightFormat fmt) const
 {
 	const Entry *e = find_entry(fmt);

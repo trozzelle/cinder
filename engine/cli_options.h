@@ -295,10 +295,12 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--prefill-chunk") {
 		const char *v = require_arg("--prefill-chunk");
-		if (!v || !parse_u32(v, opts.prefill_chunk) || opts.prefill_chunk == 0u) {
-			std::fprintf(stderr, "Error: invalid --prefill-chunk\n");
+		if (!v || !parse_u32(v, opts.prefill_chunk)) {
+			std::fprintf(stderr, "Error: invalid --prefill-chunk (must be >= 0; 0 = auto)\n");
 			return -1;
 		}
+		/* 0 asks the engine to size the chunk itself; any positive value is used as given. */
+		opts.prefill_chunk_explicit = (opts.prefill_chunk > 0u);
 		return 1;
 	}
 	if (arg == "--prefix-cache-slots") {
