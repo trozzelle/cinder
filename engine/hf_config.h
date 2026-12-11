@@ -13,6 +13,7 @@
 #include "model_config.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace cinder {
@@ -44,6 +45,15 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 int hf_load_tokenizer_from_dir(const std::string &dir_path,
 			       Tokenizer &tok,
 			       std::string *err = nullptr);
+
+/*
+ * Reconcile post-load ModelConfig fields (tied embeddings, QK-norm, attention
+ * output gate, MTP presence, and Qwen4 PLE layers/head_dim) against the set of
+ * discovered canonical TensorViews.
+ */
+void hf_reconcile_model_config(
+	const std::function<const TensorView *(const std::string &)> &find_tensor,
+	ModelConfig &cfg);
 
 } /* namespace cinder */
 

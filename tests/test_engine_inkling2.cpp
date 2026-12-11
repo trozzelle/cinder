@@ -1084,7 +1084,7 @@ void test_layer_split_segments_and_boundary_bytes()
 					    uint32_t, uint32_t) { return 0; };
 		custom.launch_moe_grouped_down = [](const void *, const HipQuantLaunchCtx &,
 						    void *, const HipExpertWeight &, void *,
-						    void *, void *, uint32_t, uint32_t, uint32_t) {
+						    void *, void *, uint32_t, uint32_t, uint32_t, uint32_t) {
 			return 0;
 		};
 		custom.launch_moe_grouped_gate_up_situ = [](const void *, const HipQuantLaunchCtx &,
@@ -1095,7 +1095,7 @@ void test_layer_split_segments_and_boundary_bytes()
 		};
 		custom.supports_grouped_moe_layer = [](const void *, const HipExpertWeight &,
 						       const HipExpertWeight &, bool,
-						       const HipExpertWeight &) {
+						       const HipExpertWeight &, uint32_t) {
 			swiglu_veto_called = true;
 			return true;
 		};

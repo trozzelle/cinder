@@ -214,6 +214,18 @@ int SafetensorsHfArchive::build_config_from_json(std::string *err)
 
 int SafetensorsHfArchive::open(const std::string &path, std::string *err)
 {
+	return open_impl(path, true, err);
+}
+
+int SafetensorsHfArchive::open_raw(const std::string &path, std::string *err)
+{
+	return open_impl(path, false, err);
+}
+
+int SafetensorsHfArchive::open_impl(const std::string &path,
+				    bool parse_model_config,
+				    std::string *err)
+{
 	close();
 
 	struct stat st{};
@@ -294,10 +306,12 @@ int SafetensorsHfArchive::open(const std::string &path, std::string *err)
 		return -EINVAL;
 	}
 
-	rc = build_config_from_json(err);
-	if (rc != 0) {
-		close();
-		return rc;
+	if (parse_model_config) {
+		rc = build_config_from_json(err);
+		if (rc != 0) {
+			close();
+			return rc;
+		}
 	}
 
 	for (const std::string &sp : shard_paths) {

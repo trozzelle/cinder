@@ -931,4 +931,49 @@ int hf_load_tokenizer_from_dir(const std::string &dir_path,
 	return tok.load_from_hf_json(dir_path, err);
 }
 
+void hf_reconcile_model_config(
+	const std::function<const TensorView *(const std::string &)> &find_tensor,
+	ModelConfig &cfg)
+{
+	if (!find_tensor)
+		return;
+	if (find_tensor("output.weight") == nullptr)
+		cfg.tied_embeddings = true;
+	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+		if (cfg.layer_kind(l) == LayerKind::FullAttention) {
+			if (find_tensor("blk." + std::to_string(l) + ".attn_q_norm.weight") != nullptr)
+				cfg.has_qk_norm = true;
+			if (const TensorView *qv = find_tensor("blk." + std::to_string(l) + ".attn_q.weight")) {
+				const uint64_t q_out  = qv->dims[1];
+				const uint64_t base_q = static_cast<uint64_t>(cfg.n_heads) * cfg.head_dim;
+				if (q_out == base_q * 2u)
+					cfg.has_attn_output_gate = true;
+				else if (q_out == base_q)
+					cfg.has_attn_output_gate = false;
+			}
+			break;
+		}
+	}
+	if (cfg.n_mtp_layers > 0u) {
+		const std::string mtp_pfx = "blk." + std::to_string(cfg.n_layers) + ".";
+		if (find_tensor(mtp_pfx + "nextn.eh_proj.weight") == nullptr)
+			cfg.n_mtp_layers = 0u;
+	}
+
+	std::vector<uint32_t> found_ple;
+	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+		if (find_tensor("blk." + std::to_string(l) + ".ple_key.weight") != nullptr)
+			found_ple.push_back(l);
+	}
+	if (!found_ple.empty())
+		cfg.ple_layers = std::move(found_ple);
+	if (cfg.ple_head_dim == 0u) {
+		const TensorView *pt = find_tensor("per_layer_token_embd.weight");
+		if (!pt)
+			pt = find_tensor("per_layer_token_embd.shard.0.weight");
+		if (pt && pt->ndims >= 2u && pt->dims[0] <= std::numeric_limits<uint32_t>::max())
+			cfg.ple_head_dim = static_cast<uint32_t>(pt->dims[0]);
+	}
+}
+
 } /* namespace cinder */

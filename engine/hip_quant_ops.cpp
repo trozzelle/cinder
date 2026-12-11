@@ -708,7 +708,8 @@ int ggml_launch_moe_grouped_gate_up(const void *state,
 				    void *sorted_act,
 				    uint32_t max_tiles,
 				    uint32_t d_model,
-				    uint32_t d_ff_exp)
+				    uint32_t d_ff_exp,
+				    uint32_t /*max_sorted_rows*/)
 {
 	if (max_tiles == 0u || d_model == 0u || d_ff_exp == 0u)
 		return 0;
@@ -800,7 +801,8 @@ int ggml_launch_moe_grouped_down(const void *state,
 				 void *sorted_out,
 				 uint32_t max_tiles,
 				 uint32_t d_ff_exp,
-				 uint32_t d_model)
+				 uint32_t d_model,
+				 uint32_t /*max_sorted_rows*/)
 {
 	if (max_tiles == 0u || d_model == 0u || d_ff_exp == 0u)
 		return 0;
@@ -835,7 +837,8 @@ bool ggml_supports_grouped_moe_layer(const void *state,
 				     const HipExpertWeight &gate,
 				     const HipExpertWeight &up,
 				     bool fused_gate_up,
-				     const HipExpertWeight &down)
+				     const HipExpertWeight &down,
+				     uint32_t /*max_sorted_rows*/)
 {
 	const auto &st = *static_cast<const GgmlHipState *>(state);
 	const HipExpertWeight &u_ref = fused_gate_up ? gate : up;
@@ -1414,7 +1417,8 @@ int mlx_launch_moe_grouped_gate_up(const void *state,
 				   void *sorted_act,
 				   uint32_t max_tiles,
 				   uint32_t d_model,
-				   uint32_t d_ff_exp)
+				   uint32_t d_ff_exp,
+				   uint32_t /*max_sorted_rows*/)
 {
 	if (max_tiles == 0u || d_model == 0u || d_ff_exp == 0u)
 		return 0;
@@ -1494,7 +1498,8 @@ int mlx_launch_moe_grouped_down(const void *state,
 				void *sorted_out,
 				uint32_t max_tiles,
 				uint32_t d_ff_exp,
-				uint32_t d_model)
+				uint32_t d_model,
+				uint32_t /*max_sorted_rows*/)
 {
 	if (max_tiles == 0u || d_model == 0u || d_ff_exp == 0u)
 		return 0;
@@ -1545,7 +1550,8 @@ bool mlx_supports_grouped_moe_layer(const void *state,
 				    const HipExpertWeight &gate,
 				    const HipExpertWeight &up,
 				    bool fused_gate_up,
-				    const HipExpertWeight &down)
+				    const HipExpertWeight &down,
+				    uint32_t /*max_sorted_rows*/)
 {
 	const auto &st = *static_cast<const MlxHipState *>(state);
 	const HipExpertWeight &u_ref = fused_gate_up ? gate : up;
@@ -2149,7 +2155,8 @@ int fp8_hip_launch_moe_grouped_gate_up(const void *state,
 				       void *sorted_act,
 				       uint32_t max_tiles,
 				       uint32_t d_model,
-				       uint32_t d_ff_exp)
+				       uint32_t d_ff_exp,
+				       uint32_t /*max_sorted_rows*/)
 {
 	if (max_tiles == 0u || d_model == 0u || d_ff_exp == 0u)
 		return 0;
@@ -2218,7 +2225,8 @@ int fp8_hip_launch_moe_grouped_down(const void *state,
 				    void *sorted_out,
 				    uint32_t max_tiles,
 				    uint32_t d_ff_exp,
-				    uint32_t d_model)
+				    uint32_t d_model,
+				    uint32_t /*max_sorted_rows*/)
 {
 	if (max_tiles == 0u || d_model == 0u || d_ff_exp == 0u)
 		return 0;
@@ -2265,7 +2273,8 @@ bool fp8_hip_supports_grouped_moe_layer(const void *state,
 					const HipExpertWeight &gate,
 					const HipExpertWeight &up,
 					bool fused_gate_up,
-					const HipExpertWeight &down)
+					const HipExpertWeight &down,
+					uint32_t /*max_sorted_rows*/)
 {
 	const auto &st = *static_cast<const Fp8HipState *>(state);
 	const HipExpertWeight &u_ref = fused_gate_up ? gate : up;
@@ -2309,6 +2318,7 @@ const HipQuantOps kGgmlHipOps = {
 	&ggml_launch_moe_gate_up_situ,
 	&ggml_launch_moe_grouped_gate_up_situ,
 	&ggml_supports_grouped_moe_situ_layer,
+	nullptr,
 	&ggml_launch_matmul_blocks,
 };
 
@@ -2325,6 +2335,7 @@ const HipQuantOps kMlxHipOps = {
 	&mlx_launch_moe_grouped_gate_up,
 	&mlx_launch_moe_grouped_down,
 	&mlx_supports_grouped_moe_layer,
+	nullptr,
 	nullptr,
 	nullptr,
 	nullptr,
@@ -2347,13 +2358,14 @@ const HipQuantOps kFp8HipOps = {
 	nullptr,
 	nullptr,
 	nullptr,
+	nullptr,
 	&fp8_hip_launch_matmul_blocks,
 };
 
 } /* namespace */
 
 struct HipQuantRegistry::Impl {
-	static constexpr uint32_t kMaxEntries = 8u;
+	static constexpr uint32_t kMaxEntries = 16u;
 
 	GgmlHipState      ggml_state;
 	MlxHipState       mlx_state;
@@ -2422,8 +2434,11 @@ int HipQuantRegistry::load_functions(void *loader_ctx,
 {
 	if (!get_fn)
 		return -EINVAL;
-	if (dev_ops && ((dev_ops->alloc_upload != nullptr) != (dev_ops->free_dev != nullptr)))
-		return -EINVAL;
+	if (dev_ops) {
+		const bool has_alloc = (dev_ops->alloc_upload != nullptr) || (dev_ops->alloc_dev != nullptr);
+		if (has_alloc != (dev_ops->free_dev != nullptr))
+			return -EINVAL;
+	}
 	reset();
 	if (dev_ops) {
 		impl_->dev_ops     = *dev_ops;
@@ -2442,6 +2457,17 @@ int HipQuantRegistry::load_functions(void *loader_ctx,
 		}
 	}
 	return 0;
+}
+
+int HipQuantRegistry::prepare_format(WeightFormat fmt)
+{
+	const auto *e = impl_->lookup(fmt);
+	if (!e)
+		return -ENOTSUP;
+	if (!e->ops.prepare_format)
+		return 0;
+	const HipQuantDeviceOps *active_dev = impl_->has_dev_ops ? &impl_->dev_ops : nullptr;
+	return e->ops.prepare_format(e->state, active_dev);
 }
 
 void HipQuantRegistry::reset()
@@ -2484,7 +2510,8 @@ bool HipQuantRegistry::supports_grouped_moe(WeightFormat fmt) const
 bool HipQuantRegistry::supports_grouped_moe_layer(const HipExpertWeight &gate,
 						  const HipExpertWeight &up,
 						  bool fused_gate_up,
-						  const HipExpertWeight &down) const
+						  const HipExpertWeight &down,
+						  uint32_t max_sorted_rows) const
 {
 	if (gate.format != down.format || (!fused_gate_up && gate.format != up.format))
 		return false;
@@ -2493,7 +2520,7 @@ bool HipQuantRegistry::supports_grouped_moe_layer(const HipExpertWeight &gate,
 	const auto *e = impl_->lookup(gate.format);
 	if (!e->ops.supports_grouped_moe_layer)
 		return true;
-	return e->ops.supports_grouped_moe_layer(e->state, gate, up, fused_gate_up, down);
+	return e->ops.supports_grouped_moe_layer(e->state, gate, up, fused_gate_up, down, max_sorted_rows);
 }
 
 bool HipQuantRegistry::supports_grouped_moe_situ(WeightFormat fmt) const
@@ -2636,7 +2663,8 @@ int HipQuantRegistry::launch_moe_grouped_gate_up(const HipQuantLaunchCtx &lc,
 						 void *sorted_act,
 						 uint32_t max_tiles,
 						 uint32_t d_model,
-						 uint32_t d_ff_exp) const
+						 uint32_t d_ff_exp,
+						 uint32_t max_sorted_rows) const
 {
 	if (!lc.launch_kernel)
 		return -EINVAL;
@@ -2647,7 +2675,8 @@ int HipQuantRegistry::launch_moe_grouped_gate_up(const HipQuantLaunchCtx &lc,
 		return -ENOTSUP;
 	return e->ops.launch_moe_grouped_gate_up(e->state, lc, sorted_x, gate, up,
 						 fused_gate_up, tile_map, tile_count_buf,
-						 sorted_act, max_tiles, d_model, d_ff_exp);
+						 sorted_act, max_tiles, d_model, d_ff_exp,
+						 max_sorted_rows);
 }
 
 int HipQuantRegistry::launch_moe_grouped_down(const HipQuantLaunchCtx &lc,
@@ -2658,7 +2687,8 @@ int HipQuantRegistry::launch_moe_grouped_down(const HipQuantLaunchCtx &lc,
 					      void *sorted_out,
 					      uint32_t max_tiles,
 					      uint32_t d_ff_exp,
-					      uint32_t d_model) const
+					      uint32_t d_model,
+					      uint32_t max_sorted_rows) const
 {
 	if (!lc.launch_kernel)
 		return -EINVAL;
@@ -2667,7 +2697,7 @@ int HipQuantRegistry::launch_moe_grouped_down(const HipQuantLaunchCtx &lc,
 		return -ENOTSUP;
 	return e->ops.launch_moe_grouped_down(e->state, lc, sorted_act, down, tile_map,
 					      tile_count_buf, sorted_out, max_tiles,
-					      d_ff_exp, d_model);
+					      d_ff_exp, d_model, max_sorted_rows);
 }
 
 int HipQuantRegistry::launch_moe_gate_up_situ(const HipQuantLaunchCtx &lc,

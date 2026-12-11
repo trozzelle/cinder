@@ -39,6 +39,8 @@ public:
 	SafetensorsHfArchive &operator=(const SafetensorsHfArchive &) = delete;
 
 	int  open(const std::string &path, std::string *err = nullptr);
+	/* Open config.json + mmap shards without running hf_parse_model_config_json (for sidecar models like DFlash2). */
+	int  open_raw(const std::string &path, std::string *err = nullptr);
 	void close();
 
 	bool               is_open() const { return !shards_.empty(); }
@@ -69,6 +71,7 @@ private:
 	ModelConfig                                           cfg_;
 	std::unordered_map<std::string, SafetensorsRawTensor> raw_tensors_;
 
+	int open_impl(const std::string &path, bool parse_model_config, std::string *err);
 	int open_shard(const std::string &file_path, std::string *err);
 	int build_config_from_json(std::string *err);
 };

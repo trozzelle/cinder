@@ -93,14 +93,14 @@ struct HipQuantDeviceOps {
 	void *ctx = nullptr;
 	int  (*alloc_upload)(void *ctx, const void *src, size_t nbytes, void *&out_dev) = nullptr;
 	void (*free_dev)(void *ctx, void *dev_ptr)                                      = nullptr;
+	/* Optional uninitialized device allocation (avoids host zero buffer + H2D copy). */
+	int  (*alloc_dev)(void *ctx, size_t nbytes, void *&out_dev)                     = nullptr;
 };
 
 struct HipQuantLaunchCtx {
-	void *ctx                  = nullptr;
-	void *dummy_buf            = nullptr;
-	MatmulPath matmul_path     = MatmulPath::Auto;
-	/* Upper bound on total sorted MoE rows (n_tokens * top_k) for grouped MoE launches; 0 = unspecified. */
-	uint32_t moe_max_sorted_rows = 0u;
+	void *ctx              = nullptr;
+	void *dummy_buf        = nullptr;
+	MatmulPath matmul_path = MatmulPath::Auto;
 	int (*launch_kernel)(void *ctx,
 			     hipFunction_t fn,
 			     unsigned int gx, unsigned int gy, unsigned int gz,
@@ -183,7 +183,8 @@ struct HipQuantOps {
 					  void *sorted_act,
 					  uint32_t max_tiles,
 					  uint32_t d_model,
-					  uint32_t d_ff_exp) = nullptr;
+					  uint32_t d_ff_exp,
+					  uint32_t max_sorted_rows) = nullptr;
 
 	int (*launch_moe_grouped_down)(const void *state,
 				       const HipQuantLaunchCtx &lc,
@@ -194,18 +195,20 @@ struct HipQuantOps {
 				       void *sorted_out,
 				       uint32_t max_tiles,
 				       uint32_t d_ff_exp,
-				       uint32_t d_model) = nullptr;
+				       uint32_t d_model,
+				       uint32_t max_sorted_rows) = nullptr;
 
 	/*
 	 * Optional per-layer veto for the grouped path (nullable). Called only after the
-	 * generic format checks pass; return false when this layer's expert weights cannot
-	 * be served by the grouped handlers (e.g. unsupported layout or shape).
+	 * generic format checks pass; return false when this layer's expert weights or
+	 * active sorted row count cannot be served by the grouped handlers.
 	 */
 	bool (*supports_grouped_moe_layer)(const void *state,
 					   const HipExpertWeight &gate,
 					   const HipExpertWeight &up,
 					   bool fused_gate_up,
-					   const HipExpertWeight &down) = nullptr;
+					   const HipExpertWeight &down,
+					   uint32_t max_sorted_rows) = nullptr;
 
 	/*
 	 * Optional Inkling 2 SiTU gate+up entry (nullable; the registry returns -ENOTSUP when null).
@@ -262,6 +265,13 @@ struct HipQuantOps {
 						const HipExpertWeight &gate_up,
 						const HipExpertWeight &down) = nullptr;
 
+	/*
+	 * Optional lazy per-format device resource preparation (nullable). Called once
+	 * a model actually loads weights of this format so non-matching models never
+	 * reserve format-private device scratch or issue TB5 uploads at backend init.
+	 */
+	int (*prepare_format)(void *state, const HipQuantDeviceOps *dev_ops) = nullptr;
+
 	/* Optional sparse-block matmul: evaluates only 128-row blocks where
 	 * (use_ids ? block == block_ids[m, idx] for some idx < block_counts[m]
 	 *          : block_flags[m * n_blocks + block] != 0)
@@ -294,6 +304,7 @@ public:
 
 	int  load_functions(void *loader_ctx, HipQuantGetFn get_fn,
 			    const HipQuantDeviceOps *dev_ops = nullptr);
+	int  prepare_format(WeightFormat fmt);
 	void reset();
 
 	const HipQuantOps *find(WeightFormat fmt) const;
@@ -303,7 +314,8 @@ public:
 	bool supports_grouped_moe_layer(const HipExpertWeight &gate,
 					const HipExpertWeight &up,
 					bool fused_gate_up,
-					const HipExpertWeight &down) const;
+					const HipExpertWeight &down,
+					uint32_t max_sorted_rows = 0u) const;
 	bool supports_grouped_moe_situ(WeightFormat fmt) const;
 	bool supports_grouped_moe_situ_layer(const HipExpertWeight &gate_up,
 					     const HipExpertWeight &down) const;
@@ -373,7 +385,8 @@ public:
 				       void *sorted_act,
 				       uint32_t max_tiles,
 				       uint32_t d_model,
-				       uint32_t d_ff_exp) const;
+				       uint32_t d_ff_exp,
+				       uint32_t max_sorted_rows = 0u) const;
 
 	int launch_moe_grouped_down(const HipQuantLaunchCtx &lc,
 				    void *sorted_act,
@@ -383,7 +396,8 @@ public:
 				    void *sorted_out,
 				    uint32_t max_tiles,
 				    uint32_t d_ff_exp,
-				    uint32_t d_model) const;
+				    uint32_t d_model,
+				    uint32_t max_sorted_rows = 0u) const;
 
 	/* Fused SiTU gate+up (Inkling 2); -ENOTSUP when the expert format has no handler. */
 	int launch_moe_gate_up_situ(const HipQuantLaunchCtx &lc,

@@ -421,7 +421,6 @@ inline uint32_t choose_split_k(uint32_t max_seq,
 struct GraphDecodeStep {
 	uint32_t n_splits     = 1u;
 	uint32_t qsa_n_splits = 1u;
-	bool     qsa_sparse   = false;
 };
 
 /* -------------------------------------------------------------------------- */
@@ -894,23 +893,8 @@ public:
 		ple_table_scale_     = 1.0f;
 
 		if (manifest.has_ple_table) {
-			const size_t n_shards = manifest.ple_table_shards.size();
-			if (n_shards == 0u) {
-				rc = -EINVAL;
-				goto fail;
-			}
-			std::vector<WeightBundle> shards(n_shards);
-			std::vector<uint64_t> shard_rows(n_shards, 0u);
-			ple_table_shard_scratch_.resize(n_shards);
-			for (size_t s = 0u; s < n_shards; s++) {
-				const TensorView *st = manifest.ple_table_shards[s];
-				rc = gguf.materialize_bundle(*st, ple_table_shard_scratch_[s],
-							     shards[s], nullptr);
-				if (rc != 0)
-					goto fail;
-				shard_rows[s] = st->dims[1];
-			}
-			rc = ple_table_.init(std::move(shards), shard_rows.data(), cfg_.ple_head_dim);
+			rc = load_ple_sharded_table_from_store(gguf, manifest, cfg_.ple_head_dim,
+							       ple_table_, ple_table_shard_scratch_);
 			if (rc != 0)
 				goto fail;
 			ple_table_scale_ = manifest.ple_table_scale;
@@ -2909,6 +2893,12 @@ private:
 		return static_cast<HipBackend *>(ctx)->upload_raw_dev_rc(src, nbytes, out_dev);
 	}
 
+	static int alloc_dev_thunk(void *ctx, size_t nbytes, void *&out_dev)
+	{
+		out_dev = static_cast<HipBackend *>(ctx)->alloc_dev(nbytes);
+		return out_dev ? 0 : -ENOMEM;
+	}
+
 	static void free_dev_thunk(void *ctx, void *dev_ptr)
 	{
 		static_cast<HipBackend *>(ctx)->free_dev(dev_ptr);
@@ -2924,6 +2914,7 @@ private:
 		dev_ops.ctx          = this;
 		dev_ops.alloc_upload = &HipBackend::alloc_upload_thunk;
 		dev_ops.free_dev     = &HipBackend::free_dev_thunk;
+		dev_ops.alloc_dev    = &HipBackend::alloc_dev_thunk;
 		if (quant_registry_.load_functions(this, &HipBackend::get_kernel_thunk, &dev_ops) != 0)
 			return -EINVAL;
 
@@ -3050,6 +3041,9 @@ private:
 		for (const auto &spec : kQsaGraphSpecs) {
 			hipFunction_t &fn = this->*(spec.slot);
 			if (hip_->hipModuleGetFunction(&fn, module_, spec.name) != kHipSuccess || !fn) {
+				std::fprintf(stderr,
+					     "HipBackend: QSA graph kernel '%s' unavailable; disabling QSA HIP Graph decode\n",
+					     spec.name);
 				for (const auto &cleared : kQsaGraphSpecs)
 					this->*(cleared.slot) = nullptr;
 				qsa_graph_ready_ = false;
@@ -3302,14 +3296,15 @@ private:
 		const uint32_t qsa_splits   = has_active_qsa
 						      ? attention_split_count(1u, std::min<uint32_t>(pos + 1u, cfg_.indexer_top_k + max_qsa_kpool))
 						      : 1u;
-		const GraphDecodeStep mode{dense_splits, qsa_splits, has_active_qsa};
+		const GraphDecodeStep mode{dense_splits, qsa_splits};
+		static_assert(kMaxSplitK <= 0xFFu, "HipGraphKey::shape packs split counts in 8-bit lanes");
 		HipGraphKey key{};
 		key.v_start     = layer_start;
 		key.v_end       = layer_end;
 		key.slot_id     = slot_id;
 		key.matmul_path = static_cast<uint32_t>(active_matmul_path());
 		key.kv_gen      = graph_gen_;
-		key.shape       = mode.n_splits | (mode.qsa_n_splits << 8) | (mode.qsa_sparse ? (1u << 16) : 0u);
+		key.shape       = mode.n_splits | (mode.qsa_n_splits << 8) | (has_active_qsa ? (1u << 16) : 0u);
 		/* A recording starts from an idle stream. */
 		if (stream_dirty_ && graph_cache_.needs_capture(key)) {
 			rc = sync();
@@ -3377,6 +3372,9 @@ private:
 			return rc;
 		rc = quant_registry_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
 						     static_cast<uint32_t>(tv.dims[1]), false);
+		if (rc != 0)
+			return rc;
+		rc = quant_registry_.prepare_format(wb.format);
 		if (rc != 0)
 			return rc;
 
@@ -3474,6 +3472,9 @@ private:
 		rc = quant_registry_.validate_bundle(wb_b, K, rows_b, false);
 		if (rc != 0)
 			return rc;
+		rc = quant_registry_.prepare_format(wb.format);
+		if (rc != 0)
+			return rc;
 
 		HipWeight tmp_a{};
 		HipWeight tmp_b{};
@@ -3568,6 +3569,9 @@ private:
 			return rc;
 		rc = quant_registry_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
 						     static_cast<uint32_t>(tv.dims[1]), true);
+		if (rc != 0)
+			return rc;
+		rc = quant_registry_.prepare_format(wb.format);
 		if (rc != 0)
 			return rc;
 
@@ -5087,7 +5091,10 @@ private:
 				if (m.full_attn.qsa.fused_qk) {
 					const uint64_t idx_q_out = static_cast<uint64_t>(cfg_.indexer_n_heads) *
 								   cfg_.indexer_head_dim;
-					if ((rc = upload_matrix_split_rows(*m.full_attn.qsa.idx_qk, idx_q_out,
+					if (idx_q_out > std::numeric_limits<uint32_t>::max())
+						return -EINVAL;
+					if ((rc = upload_matrix_split_rows(*m.full_attn.qsa.idx_qk,
+									   static_cast<uint32_t>(idx_q_out),
 									   cfg_.indexer_head_dim, lw.idx_q, lw.idx_k)) != 0)
 						return rc;
 				} else {
@@ -7298,14 +7305,14 @@ private:
 		return 0;
 	}
 
-	bool moe_layer_supports_grouped(const HipLayerWeights &lw) const
+	bool moe_layer_supports_grouped(const HipLayerWeights &lw, uint32_t max_sorted_rows = 0u) const
 	{
 		if (!lw.is_moe || lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid())
 			return false;
 		const HipExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
 		const HipExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
 		return quant_registry_.supports_grouped_moe_layer(gate_w, up_w, lw.moe_fused_gate_up,
-								  lw.ffn_down_exps);
+								  lw.ffn_down_exps, max_sorted_rows);
 	}
 
 	/* True when prefill-sized MoE batches can use the token-grouped kernels (scratch is provisioned). */
@@ -7339,12 +7346,13 @@ private:
 	bool use_grouped_moe(const HipLayerWeights &lw, uint32_t n_tokens) const
 	{
 		const uint32_t n_local = lw.exp_end - lw.exp_start;
-		return n_tokens >= kMoeGroupMinTokens && n_local <= kMoeGroupMaxLocalExperts &&
-		       active_matmul_path() != MatmulPath::Scalar &&
-		       moe_tile_map_buf_ != nullptr && n_local <= moe_group_n_local_ &&
-		       static_cast<uint64_t>(n_tokens) * cfg_.n_experts_used <=
-			       std::numeric_limits<uint32_t>::max() &&
-		       moe_layer_supports_grouped(lw);
+		if (n_tokens < kMoeGroupMinTokens || n_local > kMoeGroupMaxLocalExperts ||
+		    active_matmul_path() == MatmulPath::Scalar ||
+		    moe_tile_map_buf_ == nullptr || n_local > moe_group_n_local_ ||
+		    static_cast<uint64_t>(n_tokens) * cfg_.n_experts_used >
+			    std::numeric_limits<uint32_t>::max())
+			return false;
+		return moe_layer_supports_grouped(lw, n_tokens * cfg_.n_experts_used);
 	}
 
 	/*
@@ -7361,14 +7369,13 @@ private:
 				    const HipExpertWeight &gate_w,
 				    const HipExpertWeight &up_w) const
 	{
-		HipQuantLaunchCtx lc = quant_launch_ctx();
+		const HipQuantLaunchCtx lc = quant_launch_ctx();
 		uint32_t top_k     = cfg_.n_experts_used;
 		uint32_t d_model   = cfg_.d_model;
 		uint32_t n_local   = lw.exp_end - lw.exp_start;
 		uint32_t exp_start = lw.exp_start;
 		uint32_t exp_end   = lw.exp_end;
 		const uint32_t n_slots   = n_tokens * top_k;
-		lc.moe_max_sorted_rows   = n_slots;
 		const uint32_t max_tiles = moe_max_group_tiles(n_tokens, top_k, n_local, kMoeGroupTileM);
 
 		/* 1. Counting sort of (token, slot) pairs by local expert: one workgroup, LDS atomics only */
@@ -7404,14 +7411,14 @@ private:
 		int rc = quant_registry_.launch_moe_grouped_gate_up(
 			lc, moe_sorted_x_buf_, gate_w, up_w, lw.moe_fused_gate_up,
 			moe_tile_map_buf_, moe_tile_count_buf_, moe_act_buf_, max_tiles, d_model,
-			cfg_.d_ff_expert);
+			cfg_.d_ff_expert, n_slots);
 		if (rc != 0)
 			return rc;
 
 		/* 4. Grouped down projection -> sorted_out (aliases moe_sorted_x_buf_) */
 		rc = quant_registry_.launch_moe_grouped_down(
 			lc, moe_act_buf_, lw.ffn_down_exps, moe_tile_map_buf_, moe_tile_count_buf_,
-			moe_sorted_x_buf_, max_tiles, cfg_.d_ff_expert, d_model);
+			moe_sorted_x_buf_, max_tiles, cfg_.d_ff_expert, d_model, n_slots);
 		if (rc != 0)
 			return rc;
 

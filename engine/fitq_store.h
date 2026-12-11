@@ -103,6 +103,7 @@ private:
 		uint64_t    bytes = 0u;
 		std::string sha256;
 	};
+	struct OpenCtx;
 
 	int                                               fd_        = -1;
 	uint8_t                                          *mapped_    = nullptr;
@@ -113,6 +114,15 @@ private:
 	std::unordered_map<std::string, SourceFileEntry>  source_files_;
 	std::vector<TensorRecipe>                         recipes_;
 	std::unordered_map<std::string, size_t>           recipe_index_;
+
+	int open_and_map(const std::string &path, OpenCtx &ctx, std::string *err);
+	int parse_and_verify_header(OpenCtx &ctx, std::string *err);
+	int verify_payload_parts(OpenCtx &ctx, std::string *err);
+	int load_model_config(OpenCtx &ctx, std::string *err);
+	int index_signs_records(OpenCtx &ctx, std::string *err);
+	int parse_tensor_records(OpenCtx &ctx, std::string *err);
+	int stack_expert_recipes(OpenCtx &ctx, std::string *err);
+	int reconcile_config_and_ple(OpenCtx &ctx, std::string *err);
 
 	int verify_source_file_if_listed(const std::string &filename,
 					 const std::string &bytes,
