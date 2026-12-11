@@ -542,6 +542,16 @@ void SafetensorsHfArchive::close()
 	raw_tensors_.clear();
 }
 
+void SafetensorsHfArchive::for_each_fingerprint_source(
+	const std::function<void(const std::string &, const uint8_t *, size_t)> &fn) const
+{
+	for (const auto &kv : raw_tensors_) {
+		const SafetensorsRawTensor &rt = kv.second;
+		if (rt.data && rt.nbytes > 0u)
+			fn(rt.raw_name, rt.data, rt.nbytes);
+	}
+}
+
 int SafetensorsHfArchive::open_shard(const std::string &file_path, std::string *err)
 {
 	int fd = ::open(file_path.c_str(), O_RDONLY);

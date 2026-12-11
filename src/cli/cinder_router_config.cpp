@@ -1203,6 +1203,11 @@ int load_router_config(const std::string &toml_path,
 			RouterModelConfig m;
 			if (int rc = parse_model_entry(d, entry, ctx, routes, m))
 				return rc;
+			if (m.prefix_cache_disk.has_value() && *m.prefix_cache_disk &&
+			    cfg.prefix_cache_disk_mb == 0u) {
+				return d.fail(entry.find("prefix_cache_disk")->line,
+					      "'prefix_cache_disk = true' requires [router] prefix_cache_disk_mb > 0");
+			}
 			cfg.models.push_back(std::move(m));
 		}
 	}

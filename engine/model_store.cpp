@@ -156,6 +156,27 @@ int ModelStore::materialize_bundle(const TensorView &tv,
 	return 0;
 }
 
+void ModelStore::for_each_fingerprint_source(
+	const std::function<void(const std::string &, const uint8_t *, size_t)> &fn) const
+{
+	std::vector<std::vector<uint8_t>> scratch;
+	for_each_tensor([&](const std::string &name, const TensorView &tv) {
+		if (tv.total_nbytes() == 0u)
+			return;
+		WeightBundle wb{};
+		if (materialize_bundle(tv, scratch, wb, nullptr) != 0 ||
+		    wb.n_planes == 0u || !wb.planes[0].data)
+			return;
+		const uint64_t rows   = (tv.ndims >= 2u) ? tv.dims[1] : 1u;
+		const bool     is_exp = (tv.ndims >= 3u && tv.dims[2] > 1u);
+		uint64_t plane_bytes  = 0u;
+		if (weight_plane_byte_span(wb.planes[0], rows, is_exp, plane_bytes) != 0 ||
+		    plane_bytes == 0u)
+			return;
+		fn(name, wb.planes[0].data, static_cast<size_t>(plane_bytes));
+	});
+}
+
 int open_model_store(const std::string &path,
 		     std::unique_ptr<ModelStore> &out,
 		     std::string *err)

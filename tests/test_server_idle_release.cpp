@@ -13,6 +13,7 @@
  *   - --idle-release duration syntax
  */
 #include "json.h"
+#include "model_store.h"
 #include "scheduler.h"
 #include "server.h"
 
@@ -1410,6 +1411,26 @@ void test_late_layer_weight_divergence_and_path_independence(const fs::path &scr
 	CHECK(!ec, "copy model_a -> model_b failed");
 	fs::copy(model_a, model_c, fs::copy_options::recursive, ec);
 	CHECK(!ec, "copy model_a -> model_c failed");
+	/* Verify zero-copy fingerprinting enumerates raw safetensors tensors directly (same mmap
+	 * addresses across repeated calls, without materializing stacked/transformed scratch). */
+	{
+		std::unique_ptr<ModelStore> st;
+		std::string serr;
+		CHECK(open_model_store(model_a.string(), st, &serr) == 0 && st, "open_model_store(model_a): " + serr);
+		std::vector<std::pair<std::string, const uint8_t *>> pass1, pass2;
+		st->for_each_fingerprint_source([&](const std::string &name, const uint8_t *p, size_t n) {
+			if (p && n > 0u)
+				pass1.emplace_back(name, p);
+		});
+		st->for_each_fingerprint_source([&](const std::string &name, const uint8_t *p, size_t n) {
+			if (p && n > 0u)
+				pass2.emplace_back(name, p);
+		});
+		std::sort(pass1.begin(), pass1.end());
+		std::sort(pass2.begin(), pass2.end());
+		CHECK(!pass1.empty() && pass1 == pass2,
+		      "for_each_fingerprint_source must return stable zero-copy pointers");
+	}
 
 	/* Mutate bytes near the tail of model_b's safetensors file (layer 1 weights, keeping
 	 * identical tensor names, shapes, layer 0 weights, and exact file size). */

@@ -964,6 +964,10 @@ void test_router_config_disk_prefix_cache()
 	CHECK(!off->prefix_cache_disk_mb.has_value()); /* opted out via prefix_cache_disk = false */
 	CHECK(off->prefix_cache_dir.empty() && !off->prefix_cache_disk_writes_gb.has_value() &&
 	      !off->cache_history_spacing.has_value());
+	/* Explicit prefix_cache_disk = true is accepted when [router] prefix_cache_disk_mb > 0. */
+	CHECK(fx.load("[router]\nprefix_cache_disk_mb = 64\n" + model_a + "prefix_cache_disk = true\n", cfg, err) == 0);
+	CHECK(find_model(cfg, "a") && find_model(cfg, "a")->prefix_cache_disk_mb &&
+	      *find_model(cfg, "a")->prefix_cache_disk_mb == 64u);
 
 	/* Relative prefix_cache_dir resolves against the config file directory (conf/). */
 	CHECK(fx.load("[router]\nprefix_cache_dir = \"../rel_cache\"\nprefix_cache_disk_mb = 64\n" + model_a, cfg, err) == 0);
@@ -1010,6 +1014,10 @@ void test_router_config_disk_prefix_cache()
 			    "2: 'cache_history_spacing' must be an integer between 0 and 4294967295");
 	expect_config_error(fx, model_a + "prefix_cache_disk = \"no\"\n", -EINVAL,
 			    "4: 'prefix_cache_disk' must be a boolean");
+	expect_config_error(fx, model_a + "prefix_cache_disk = true\n", -EINVAL,
+			    "4: 'prefix_cache_disk = true' requires [router] prefix_cache_disk_mb > 0");
+	expect_config_error(fx, "[router]\nprefix_cache_disk_mb = 0\n" + model_a + "prefix_cache_disk = true\n", -EINVAL,
+			    "6: 'prefix_cache_disk = true' requires [router] prefix_cache_disk_mb > 0");
 	expect_config_error(fx, model_a + "cache_history_spacing = -3\n", -EINVAL,
 			    "4: 'cache_history_spacing' must be an integer between 0 and 4294967295");
 	/* The size cap, directory, and wear cap are router-wide only. */

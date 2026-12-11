@@ -64,7 +64,7 @@ prefix_cache_disk_mb = 8192        # global SSD prefix cache cap in MiB across a
 prefix_cache_dir = "~/.cache/cinder/prefix-cache"
 prefix_cache_disk_writes_gb = 20   # rolling 24h write cap in GiB (0 = unlimited)
 cache_history_spacing = 512        # tokens between retained checkpoints for pure-attention models (0 = keep all)
-shutdown_timeout = "10s"           # keep >= 6s so children finish the bounded 5s SSD flush on eviction/shutdown
+shutdown_timeout = "10s"           # allow GPU teardown plus SSD flush (no new writes start after 5s; an in-flight write finishes)
 
 [[models]]
 id = "coder"

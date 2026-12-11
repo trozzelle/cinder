@@ -104,7 +104,6 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 	const uint32_t nt = static_cast<uint32_t>(tensors.size());
 	append_val(buf, nt);
 
-	std::vector<std::vector<uint8_t>> scratch;
 	for (const auto &td : tensors) {
 		append_str(buf, td.name);
 		const uint32_t fmt  = static_cast<uint32_t>(td.tv.format);
@@ -117,29 +116,48 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 		append_val(buf, td.tv.dims[2]);
 		append_val(buf, td.tv.dims[3]);
 		append_val(buf, tot);
+	}
 
-		if (tot > 0u) {
-			WeightBundle wb{};
-			if (store.materialize_bundle(td.tv, scratch, wb, nullptr) == 0 &&
-			    wb.n_planes > 0u && wb.planes[0].data) {
-				const uint64_t rows   = (td.tv.ndims >= 2u) ? td.tv.dims[1] : 1u;
-				const bool     is_exp = (td.tv.ndims >= 3u && td.tv.dims[2] > 1u);
-				uint64_t plane_bytes  = 0u;
-				if (weight_plane_byte_span(wb.planes[0], rows, is_exp, plane_bytes) == 0 &&
-				    plane_bytes > 0u) {
-					const uint8_t *p = wb.planes[0].data;
-					if (plane_bytes <= 192u) {
-						append_pod(buf, p, static_cast<size_t>(plane_bytes));
-					} else {
-						const uint64_t mid  = (plane_bytes / 2u) - 32u;
-						const uint64_t tail = plane_bytes - 64u;
-						append_pod(buf, p, 64u);
-						append_pod(buf, p + mid, 64u);
-						append_pod(buf, p + tail, 64u);
-					}
-				}
-			}
+	/* Sample head/mid/tail bytes from every raw storage source without
+	 * materializing stacked experts or transformed weights into scratch. */
+	struct SourceSample {
+		std::string name;
+		uint64_t    byte_count = 0u;
+		uint8_t     bytes[192]{};
+		uint8_t     len        = 0u;
+	};
+	std::vector<SourceSample> samples;
+	samples.reserve(tensors.size());
+	store.for_each_fingerprint_source([&](const std::string &name, const uint8_t *p, size_t len) {
+		if (!p || len == 0u)
+			return;
+		SourceSample s;
+		s.name       = name;
+		s.byte_count = static_cast<uint64_t>(len);
+		if (len <= 192u) {
+			std::memcpy(s.bytes, p, len);
+			s.len = static_cast<uint8_t>(len);
+		} else {
+			const size_t mid  = (len / 2u) - 32u;
+			const size_t tail = len - 64u;
+			std::memcpy(s.bytes, p, 64u);
+			std::memcpy(s.bytes + 64u, p + mid, 64u);
+			std::memcpy(s.bytes + 128u, p + tail, 64u);
+			s.len = 192u;
 		}
+		samples.push_back(std::move(s));
+	});
+	std::sort(samples.begin(), samples.end(), [](const SourceSample &a, const SourceSample &b) {
+		if (a.name != b.name)
+			return a.name < b.name;
+		return a.byte_count < b.byte_count;
+	});
+	const uint32_t ns = static_cast<uint32_t>(samples.size());
+	append_val(buf, ns);
+	for (const auto &s : samples) {
+		append_str(buf, s.name);
+		append_val(buf, s.byte_count);
+		append_pod(buf, s.bytes, s.len);
 	}
 
 	if (cfg) {
@@ -156,18 +174,25 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 		append_val(buf, cfg->rotary_dim);
 		append_val(buf, cfg->rms_eps);
 		append_val(buf, cfg->rope_theta);
-		const uint16_t flags =
-			(cfg->rope_neox ? 1u : 0u) |
-			(cfg->has_qkv_bias ? 2u : 0u) |
-			(cfg->has_qk_norm ? 4u : 0u) |
-			(cfg->has_attn_output_gate ? 8u : 0u) |
-			(cfg->tied_embeddings ? 16u : 0u) |
-			(cfg->ssm_gate_sigmoid ? 32u : 0u) |
-			(cfg->ssm_v_head_interleaved ? 64u : 0u) |
-			(cfg->has_shared_expert ? 128u : 0u) |
-			(cfg->expert_weights_norm ? 256u : 0u) |
-			(cfg->mla.mla_use_nope ? 512u : 0u) |
-			(cfg->mla.rope_interleave ? 1024u : 0u);
+		const uint32_t flags =
+			(cfg->rope_neox ? (1u << 0) : 0u) |
+			(cfg->has_qkv_bias ? (1u << 1) : 0u) |
+			(cfg->has_qk_norm ? (1u << 2) : 0u) |
+			(cfg->has_attn_output_gate ? (1u << 3) : 0u) |
+			(cfg->tied_embeddings ? (1u << 4) : 0u) |
+			(cfg->ssm_gate_sigmoid ? (1u << 5) : 0u) |
+			(cfg->ssm_v_head_interleaved ? (1u << 6) : 0u) |
+			(cfg->has_shared_expert ? (1u << 7) : 0u) |
+			(cfg->expert_weights_norm ? (1u << 8) : 0u) |
+			(cfg->mla.mla_use_nope ? (1u << 9) : 0u) |
+			(cfg->mla.rope_interleave ? (1u << 10) : 0u) |
+			(cfg->norm_topk_prob ? (1u << 11) : 0u) |
+			(cfg->moe_router_sigmoid ? (1u << 12) : 0u) |
+			(cfg->has_router_bias ? (1u << 13) : 0u) |
+			(cfg->glm5.dsa.always_select_tail ? (1u << 14) : 0u) |
+			(cfg->glm5.dsa.compress ? (1u << 15) : 0u) |
+			(cfg->glm5.dsa.rope_interleave ? (1u << 16) : 0u) |
+			(cfg->glm5.dsa.share_for_mtp ? (1u << 17) : 0u);
 		append_val(buf, flags);
 		append_val(buf, cfg->full_attention_interval);
 		const uint32_t nlk = static_cast<uint32_t>(cfg->layer_kinds.size());
@@ -192,6 +217,7 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 		append_val(buf, cfg->n_group);
 		append_val(buf, cfg->topk_group);
 		append_val(buf, cfg->routed_scaling_factor);
+		append_val(buf, cfg->swiglu_limit);
 		/* mHC / QSA / PLE */
 		append_val(buf, cfg->hc_mult);
 		append_val(buf, cfg->hc_low_rank);
@@ -1413,8 +1439,8 @@ void DualGpuEngine::shutdown()
 	draft_store_.reset();
 	store_.reset();
 	if (prefix_cache_) {
-		/* GPU / DART allocations are already released above; flush dirty RAM snapshots
-		 * within a bounded deadline so router children always exit inside shutdown_timeout. */
+		/* GPU / DART allocations are already released above; stop starting new SSD
+		 * snapshot writes after 5 s (an in-flight write runs to completion). */
 		(void)prefix_cache_->flush_to_disk(5000u);
 		prefix_cache_.reset();
 	}
@@ -2413,10 +2439,13 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		pcfg.max_bytes       = opts_.prefix_cache_mb * 1024ull * 1024ull;
 		pcfg.history_spacing = opts_.cache_history_spacing;
 		/* Hybrid/recurrent, PLE, QSA/DSA, Inkling 2, and speculative topologies
-		 * require exact checkpoint boundaries — preserve anchor checkpoints. */
+		 * require exact checkpoint boundaries — preserve anchor checkpoints.
+		 * In expert-split mode secondary_ holds only routed experts (no KV state),
+		 * so pure-KV classification follows primary_. */
 		const bool all_pure_kv =
 			primary_ && primary_->is_portable_pure_kv() &&
-			(!secondary_ || secondary_->is_portable_pure_kv()) &&
+			(!secondary_ || opts_.mode == ExecMode::ExpertSplit ||
+			 secondary_->is_portable_pure_kv()) &&
 			opts_.mode != ExecMode::Speculative;
 		pcfg.is_hybrid = !all_pure_kv;
 		if (opts_.prefix_cache_disk_mb > 0u && opts_.mode != ExecMode::PrefillDecode) {
