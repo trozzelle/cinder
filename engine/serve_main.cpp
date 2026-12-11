@@ -6,6 +6,8 @@
  */
 #include "cli_options.h"
 #include "server.h"
+#include "model_fit.h"
+#include "backend.h"
 
 #include <cerrno>
 #include <csignal>
@@ -56,6 +58,9 @@ void print_usage(const char *prog)
 		"                              (default: $CINDER_CORS_ORIGIN or loopback browser origins only)\n"
 		"  --api-key <secret>          Require API key via Authorization: Bearer or X-Api-Key\n"
 		"                              (prefer $CINDER_API_KEY env var so secrets stay out of ps)\n"
+		"  --idle-release <dur>        Release the model's memory after this much idle time: off | <seconds> | 90s | 10m | 1.5h\n"
+		"                              (default: off). The next request reloads it; POST /v1/memory/release releases on demand\n"
+		"  --port-file <path>          Write the bound listen port to this file once listening (removed on exit)\n"
 		"  --max-queue <N>             Max queued HTTP requests before 503 (default: 16)\n"
 		"  --max-batch-size <N>        Concurrent batch slots 1..16 (default: 4; 1 for prefill-decode)\n"
 		"  --reasoning-format <fmt>    auto | deepseek | none (default: auto)\n"
@@ -65,8 +70,12 @@ void print_usage(const char *prog)
 		"  --draft-model <path>        External draft model path (speculative mode)\n"
 		"  --mtp-model <path>          Separate MTP model path (--draft-mode mtp)\n"
 		"  --dflash2-model <dir>       DFlash2DraftModel checkpoint directory (--draft-mode dflash2; draft-gpu must equal target-gpu)\n"
-		"  --mode <mode>               single-cpu | single-metal | single-hip |\n"
+		"  --mode <mode>               auto | single-cpu | single-metal | single-hip |\n"
 		"                              layer-split | expert-split | speculative | prefill-decode\n"
+		"  --auto-policy <policy>      hip-first | metal-first | unified-first | metal-only\n"
+		"                              (default: $CINDER_AUTO_POLICY or hip-first)\n"
+		"  --estimate-only             Print preflight memory/placement plan and exit (0 fits, 3 no fit)\n"
+		"  --json                      Format --estimate-only output as JSON\n"
 		"  --split-layer <N>           Layer split index (0 = auto VRAM aware)\n"
 		"  --hip-vram-budget-gb <GB>   HIP GPU VRAM budget for auto split (0 = auto from GPU VRAM, fallback 28.0)\n"
 		"  --metal-vram-budget-gb <GB> Metal working-set preflight budget in GB (0 = auto, 90%% of recommended working set)\n"
@@ -85,6 +94,10 @@ void print_usage(const char *prog)
 		"                              single-hip / single-metal / prefill-decode, else 128)\n"
 		"  --prefix-cache-slots <N>    Max prefix cache snapshots (0 disables, default: 4)\n"
 		"  --prefix-cache-mb <M>       Prefix cache host RAM cap in MiB (default: 4096)\n"
+		"  --prefix-cache-disk-mb <M>  Persistent SSD prefix cache cap in MiB (0 = off, default: 0)\n"
+		"  --prefix-cache-dir <path>   Persistent prefix cache dir (default: $CINDER_PREFIX_CACHE_DIR or ~/.cache/cinder/prefix-cache)\n"
+		"  --prefix-cache-disk-writes-gb <GB>  Rolling 24h SSD write-wear cap in GiB (0 = unlimited, default: 20)\n"
+		"  --cache-history-spacing <N> Min token spacing for superseded SSD checkpoints (0 = keep all, default: 512)\n"
 		"  --kv-type <type>            KV cache format for K and V: f16 | q8_0 | q4_0 (default: f16)\n"
 		"  --kv-type-k <type>          Override K cache format: f16 | q8_0 | q4_0\n"
 		"  --kv-type-v <type>          Override V cache format: f16 | q8_0 | q4_0\n"
@@ -114,6 +127,8 @@ int main(int argc, char **argv)
 	if (const char *env_key = std::getenv("CINDER_API_KEY"); env_key && env_key[0] != '\0')
 		sopts.api_key = env_key;
 	cli::EngineCliState cli_state;
+	bool estimate_only = false;
+	bool json_output   = false;
 
 	auto req_arg = [&](int &i, const char *flag) -> const char * {
 		if (i + 1 >= argc) {
@@ -173,6 +188,23 @@ int main(int argc, char **argv)
 				std::fprintf(stderr, "Error: invalid --max-queue\n");
 				return 2;
 			}
+		} else if (a == "--idle-release") {
+			const char *v = req_arg(i, "--idle-release");
+			if (!v) return 2;
+			if (!parse_idle_release_duration(v, sopts.idle_release_sec)) {
+				std::fprintf(stderr,
+					     "Error: invalid --idle-release '%s' (expected off, seconds, or a number with an s, m or h suffix)\n",
+					     v);
+				return 2;
+			}
+		} else if (a == "--port-file") {
+			const char *v = req_arg(i, "--port-file");
+			if (!v) return 2;
+			if (v[0] == '\0') {
+				std::fprintf(stderr, "Error: --port-file must not be empty\n");
+				return 2;
+			}
+			sopts.port_file = v;
 		} else if (a == "--max-batch-size") {
 			const char *v = req_arg(i, "--max-batch-size");
 			if (!v || !cli::parse_u32(v, sopts.engine.max_batch_size) ||
@@ -199,6 +231,10 @@ int main(int argc, char **argv)
 				std::fprintf(stderr, "Error: invalid --default-enable-thinking\n");
 				return 2;
 			}
+		} else if (a == "--estimate-only") {
+			estimate_only = true;
+		} else if (a == "--json") {
+			json_output = true;
 		} else {
 			std::fprintf(stderr, "Error: unknown argument '%s'\n", a.c_str());
 			return 2;
@@ -207,12 +243,29 @@ int main(int argc, char **argv)
 
 	cli::finalize_engine_options(sopts.engine, cli_state);
 
+	if (json_output && !estimate_only) {
+		std::fprintf(stderr, "Error: --json is only supported with --estimate-only\n");
+		return 2;
+	}
 	if (sopts.engine.model_path.empty()) {
 		std::fprintf(stderr, "Error: --model is required\n");
 		print_usage(argv[0]);
 		return 2;
 	}
-	if (sopts.engine.mode == ExecMode::PrefillDecode) {
+	if (cli_state.prefix_cache_dir_set && sopts.engine.prefix_cache_disk_mb == 0u) {
+		std::fprintf(stderr,
+			     "[cinder-serve] warning: --prefix-cache-dir has no effect without --prefix-cache-disk-mb > 0\n");
+	}
+	if (sopts.engine.prefix_cache_disk_mb > 0u) {
+		if (sopts.engine.prefix_cache_slots == 0u || sopts.engine.prefix_cache_mb == 0u) {
+			std::fprintf(stderr,
+				     "[cinder-serve] warning: --prefix-cache-disk-mb has no effect when host-RAM prefix caching is disabled (--prefix-cache-slots 0 or --prefix-cache-mb 0)\n");
+		} else if (sopts.engine.mode == ExecMode::PrefillDecode && !sopts.engine.auto_mode) {
+			std::fprintf(stderr,
+				     "[cinder-serve] warning: --prefix-cache-disk-mb is not supported in --mode prefill-decode\n");
+		}
+	}
+	if (sopts.engine.mode == ExecMode::PrefillDecode && !sopts.engine.auto_mode) {
 		if (sopts.engine.max_batch_size > 1u) {
 			std::fprintf(stderr,
 				     "[cinder-serve] note: --mode prefill-decode forces --max-batch-size 1 (ignoring %u)\n",
@@ -221,6 +274,68 @@ int main(int argc, char **argv)
 		sopts.engine.max_batch_size = 1u;
 	} else if (sopts.engine.max_batch_size == 0u) {
 		sopts.engine.max_batch_size = 4u;
+	}
+	if (estimate_only) {
+		ModelFootprint fp;
+		std::string ferr;
+		if (inspect_model_footprint(sopts.engine.model_path,
+					    sopts.engine.kv_type_k,
+					    sopts.engine.kv_type_v,
+					    fp, &ferr) != 0) {
+			std::fprintf(stderr, "Error: %s\n", ferr.c_str());
+			return 1;
+		}
+		FitRequest freq;
+		freq.policy                = sopts.engine.auto_policy;
+		freq.mode_explicit         = !sopts.engine.auto_mode;
+		freq.explicit_mode         = static_cast<FitExecMode>(sopts.engine.mode);
+		freq.requested_context_len = sopts.engine.context_len;
+		freq.max_batch_size        = sopts.engine.max_batch_size;
+		freq.kv_type_k             = sopts.engine.kv_type_k;
+		freq.kv_type_v             = sopts.engine.kv_type_v;
+		freq.hip_vram_budget_gb    = sopts.engine.hip_vram_budget_gb;
+		freq.metal_vram_budget_gb  = sopts.engine.metal_vram_budget_gb;
+		bool need_hip_probe = sopts.engine.auto_mode
+					      ? (sopts.engine.auto_policy != AutoPolicy::MetalOnly)
+					      : false;
+		if (!sopts.engine.auto_mode) {
+			if (sopts.engine.mode == ExecMode::PrefillDecode) {
+				freq.has_first_gpu  = true;
+				freq.first_gpu      = static_cast<FitGpuChoice>(sopts.engine.prefill_gpu);
+				freq.has_second_gpu = true;
+				freq.second_gpu     = static_cast<FitGpuChoice>(sopts.engine.decode_gpu);
+			} else if (sopts.engine.mode == ExecMode::Speculative) {
+				freq.has_first_gpu  = true;
+				freq.first_gpu      = static_cast<FitGpuChoice>(sopts.engine.target_gpu);
+				freq.has_second_gpu = true;
+				freq.second_gpu     = static_cast<FitGpuChoice>(sopts.engine.draft_gpu);
+			} else {
+				freq.has_first_gpu  = true;
+				freq.first_gpu      = static_cast<FitGpuChoice>(sopts.engine.first_gpu);
+				freq.has_second_gpu = true;
+				freq.second_gpu     = static_cast<FitGpuChoice>(sopts.engine.second_gpu);
+			}
+			freq.split_layer  = sopts.engine.split_layer;
+			freq.expert_ratio = sopts.engine.expert_ratio;
+			if (sopts.engine.mode == ExecMode::SingleHip ||
+			    ((sopts.engine.mode == ExecMode::LayerSplit || sopts.engine.mode == ExecMode::ExpertSplit ||
+			      sopts.engine.mode == ExecMode::PrefillDecode || sopts.engine.mode == ExecMode::Speculative) &&
+			     (freq.first_gpu == FitGpuChoice::Hip || freq.second_gpu == FitGpuChoice::Hip))) {
+				need_hip_probe = true;
+			}
+		}
+		bool     hip_online = false;
+		uint64_t hip_total  = 0u;
+		uint64_t hip_free   = 0u;
+		if (need_hip_probe)
+			hip_online = probe_hip_device_vram(sopts.engine.hip_lib_path, hip_total, hip_free);
+		const HardwareProfile hw = detect_host_hardware_profile(hip_online, hip_total, hip_free, 0u);
+		const FitPlan plan = plan_model_fit(fp, hw, freq);
+		const std::string out = json_output
+						? (format_fit_plan_json(fp, hw, plan) + "\n")
+						: format_fit_plan_text(sopts.engine.model_path, fp, hw, plan);
+		std::fwrite(out.data(), 1u, out.size(), stdout);
+		return plan.fits ? 0 : 3;
 	}
 
 	if (::pipe(g_sig_pipe) != 0) {
@@ -283,10 +398,21 @@ int main(int argc, char **argv)
 	struct pollfd pfd{};
 	pfd.fd     = g_sig_pipe[0];
 	pfd.events = POLLIN;
+	int exit_code = 0;
 	for (;;) {
-		int prc = ::poll(&pfd, 1, -1);
+		int prc = ::poll(&pfd, 1, 1000);
 		if (prc < 0 && errno == EINTR)
 			continue;
+		if (prc == 0) {
+			/* Waking from an idle release can fail (the memory may have been taken meanwhile). A server stuck in
+			 * that state would refuse every request: exit non-zero so the supervisor restarts it. */
+			if (server.wait_ready(1u, &err) == -EIO) {
+				std::fprintf(stderr, "[cinder-serve] exiting: the model could not be reloaded\n");
+				exit_code = 1;
+				break;
+			}
+			continue;
+		}
 		break;
 	}
 
@@ -294,5 +420,5 @@ int main(int argc, char **argv)
 	server.stop();
 	::close(g_sig_pipe[0]);
 	::close(g_sig_pipe[1]);
-	return 0;
+	return exit_code;
 }

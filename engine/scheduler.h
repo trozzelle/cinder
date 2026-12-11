@@ -16,6 +16,7 @@
 #include "inkling2_model.h"
 #include "draft_hybrid.h"
 #include "model_store.h"
+#include "model_fit.h"
 #include "token_constraint.h"
 #include "tokenizer.h"
 #include "scope_types.h"
@@ -44,6 +45,17 @@ struct PrefixCacheStats {
 	uint64_t hits         = 0u;
 	uint64_t misses       = 0u;
 	uint64_t saved_tokens = 0u;
+
+	/* Tier 2 persistent SSD cache telemetry (all zero / false when disabled) */
+	bool     disk_enabled            = false;
+	size_t   disk_entries            = 0u;
+	uint64_t disk_bytes              = 0u;
+	uint64_t disk_hits               = 0u;
+	uint64_t disk_writes             = 0u;
+	uint64_t disk_bytes_written      = 0u;
+	uint64_t disk_evictions          = 0u;
+	uint64_t disk_write_budget_skips = 0u;
+	uint64_t disk_corrupt_purges     = 0u;
 };
 
 enum class ExecMode : uint32_t {
@@ -89,6 +101,8 @@ inline constexpr uint32_t kDefaultPrefillChunk = 128u;
 
 struct EngineOptions {
 	ExecMode    mode          = ExecMode::SingleMetal;
+	bool        auto_mode     = false;
+	AutoPolicy  auto_policy   = AutoPolicy::HipFirst;
 	std::string model_path;
 	std::string draft_model_path;
 	std::string mtp_model_path; /* Optional separate MTP GGUF (e.g. Flash-Next MTP) */
@@ -143,10 +157,13 @@ struct EngineOptions {
 	bool        force_staged  = false; /* MACRDNA_METAL_FLAG_FORCE_STAGED A/B */
 	bool        dump_logits   = false;
 
-	/* Stage 2b.3a Prefix cache options */
-	uint32_t    prefix_cache_slots = 4u;    /* 0 disables prefix cache */
-	size_t      prefix_cache_mb    = 4096u; /* host RAM cap in MiB */
-
+	/* Stage 2b.3a / Tier 1B Prefix cache options */
+	uint32_t    prefix_cache_slots           = 4u;    /* 0 disables prefix cache */
+	size_t      prefix_cache_mb              = 4096u; /* host RAM cap in MiB */
+	size_t      prefix_cache_disk_mb         = 0u;    /* persistent SSD cap in MiB (0 = disabled) */
+	std::string prefix_cache_dir;                     /* empty = $CINDER_PREFIX_CACHE_DIR or ~/.cache/cinder/prefix-cache */
+	uint32_t    prefix_cache_disk_writes_gb  = 20u;   /* rolling 24h SSD write-wear cap in GiB (0 = unlimited) */
+	uint32_t    cache_history_spacing        = 512u;  /* min token gap to keep superseded checkpoints on SSD (0 = keep all) */
 	/* Stage 2b.3b Continuous batching options */
 	uint32_t    max_batch_size     = 1u;    /* 1 = single-request FIFO; 2..kMaxBatchSlots = continuous batching */
 
@@ -511,6 +528,7 @@ public:
 	/* Stage 2b.3b continuous batching API */
 	int                submit_batch_request(BatchSubmitItem item);
 	bool               step_batch(std::string *err = nullptr, bool has_external_waiters = false);
+	const std::string &fit_reason() const { return fit_reason_; }
 	void               cancel_all_batch_requests();
 	BatchRuntimeStatus batch_status() const;
 	KvPoolRuntimeStats kv_pool_stats() const;
@@ -551,6 +569,7 @@ private:
 	void                            refresh_kv_pool_stats();
 
 	uint32_t resolved_split_layer_        = 0;
+	std::string fit_reason_;
 	std::vector<Inkling2VisitSegment> inkling2_segments_;
 	uint32_t resolved_hip_experts_        = 0;
 	size_t   expert_in_offset_            = 0;

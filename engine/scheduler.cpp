@@ -14,6 +14,7 @@
 #include "moe_grouping.h"
 #include "prefill_kernels.h"
 #include "prefix_cache.h"
+#include "quant_format.h"
 #include "scope_lens.h"
 
 #include <algorithm>
@@ -41,6 +42,327 @@ inline void set_err(std::string *err, const std::string &msg)
 {
 	if (err)
 		*err = msg;
+}
+
+void append_pod(std::vector<uint8_t> &buf, const void *ptr, size_t nbytes)
+{
+	const auto *p = static_cast<const uint8_t *>(ptr);
+	buf.insert(buf.end(), p, p + nbytes);
+}
+
+template <typename T>
+void append_val(std::vector<uint8_t> &buf, const T &v)
+{
+	append_pod(buf, &v, sizeof(T));
+}
+
+void append_str(std::vector<uint8_t> &buf, const std::string &s)
+{
+	const uint32_t len = static_cast<uint32_t>(s.size());
+	append_val(buf, len);
+	if (!s.empty())
+		append_pod(buf, s.data(), s.size());
+}
+
+std::string expand_tilde_path(const std::string &p)
+{
+	if (p.size() >= 2u && p[0] == '~' && p[1] == '/') {
+		if (const char *home = std::getenv("HOME"); home && home[0] != '\0')
+			return std::string(home) + p.substr(1u);
+	}
+	return p;
+}
+
+/*
+ * Fast, path-independent content fingerprint of a ModelStore (+ optional ModelConfig/Tokenizer).
+ * Samples head/middle/tail of plane 0 for every tensor using format-agnostic TensorView metadata
+ * and materialize_bundle() + weight_plane_byte_span() (ADR 0002), plus all forward-pass ModelConfig
+ * and Tokenizer fields so late-layer fine-tunes/LoRAs and config variants never collide.
+ */
+Digest32 compute_store_fingerprint(const ModelStore &store,
+				   const ModelConfig *cfg,
+				   const Tokenizer *tok)
+{
+	std::vector<uint8_t> buf;
+	buf.reserve(65536u);
+	append_str(buf, "cinder:model-fp:v2");
+	const uint64_t fsz = static_cast<uint64_t>(store.file_size());
+	const uint64_t shc = static_cast<uint64_t>(store.shard_count());
+	append_val(buf, fsz);
+	append_val(buf, shc);
+
+	struct TDesc {
+		std::string name;
+		TensorView  tv;
+	};
+	std::vector<TDesc> tensors;
+	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+		tensors.push_back(TDesc{name, tv});
+	});
+	std::sort(tensors.begin(), tensors.end(), [](const TDesc &a, const TDesc &b) {
+		return a.name < b.name;
+	});
+	const uint32_t nt = static_cast<uint32_t>(tensors.size());
+	append_val(buf, nt);
+
+	for (const auto &td : tensors) {
+		append_str(buf, td.name);
+		const uint32_t fmt  = static_cast<uint32_t>(td.tv.format);
+		const uint32_t type = static_cast<uint32_t>(td.tv.type);
+		const uint64_t tot  = static_cast<uint64_t>(td.tv.total_nbytes());
+		append_val(buf, fmt);
+		append_val(buf, type);
+		append_val(buf, td.tv.dims[0]);
+		append_val(buf, td.tv.dims[1]);
+		append_val(buf, td.tv.dims[2]);
+		append_val(buf, td.tv.dims[3]);
+		append_val(buf, tot);
+	}
+
+	/* Sample head/mid/tail bytes from every raw storage source without
+	 * materializing stacked experts or transformed weights into scratch. */
+	struct SourceSample {
+		std::string name;
+		uint64_t    byte_count = 0u;
+		uint8_t     bytes[192]{};
+		uint8_t     len        = 0u;
+	};
+	std::vector<SourceSample> samples;
+	samples.reserve(tensors.size());
+	store.for_each_fingerprint_source([&](const std::string &name, const uint8_t *p, size_t len) {
+		if (!p || len == 0u)
+			return;
+		SourceSample s;
+		s.name       = name;
+		s.byte_count = static_cast<uint64_t>(len);
+		if (len <= 192u) {
+			std::memcpy(s.bytes, p, len);
+			s.len = static_cast<uint8_t>(len);
+		} else {
+			const size_t mid  = (len / 2u) - 32u;
+			const size_t tail = len - 64u;
+			std::memcpy(s.bytes, p, 64u);
+			std::memcpy(s.bytes + 64u, p + mid, 64u);
+			std::memcpy(s.bytes + 128u, p + tail, 64u);
+			s.len = 192u;
+		}
+		samples.push_back(std::move(s));
+	});
+	std::sort(samples.begin(), samples.end(), [](const SourceSample &a, const SourceSample &b) {
+		if (a.name != b.name)
+			return a.name < b.name;
+		return a.byte_count < b.byte_count;
+	});
+	const uint32_t ns = static_cast<uint32_t>(samples.size());
+	append_val(buf, ns);
+	for (const auto &s : samples) {
+		append_str(buf, s.name);
+		append_val(buf, s.byte_count);
+		append_pod(buf, s.bytes, s.len);
+	}
+
+	if (cfg) {
+		const uint32_t arch = static_cast<uint32_t>(cfg->arch);
+		append_val(buf, arch);
+		append_val(buf, cfg->vocab_size);
+		append_val(buf, cfg->n_layers);
+		append_val(buf, cfg->n_mtp_layers);
+		append_val(buf, cfg->d_model);
+		append_val(buf, cfg->d_ff);
+		append_val(buf, cfg->n_heads);
+		append_val(buf, cfg->n_kv_heads);
+		append_val(buf, cfg->head_dim);
+		append_val(buf, cfg->rotary_dim);
+		append_val(buf, cfg->rms_eps);
+		append_val(buf, cfg->rope_theta);
+		const uint32_t flags =
+			(cfg->rope_neox ? (1u << 0) : 0u) |
+			(cfg->has_qkv_bias ? (1u << 1) : 0u) |
+			(cfg->has_qk_norm ? (1u << 2) : 0u) |
+			(cfg->has_attn_output_gate ? (1u << 3) : 0u) |
+			(cfg->tied_embeddings ? (1u << 4) : 0u) |
+			(cfg->ssm_gate_sigmoid ? (1u << 5) : 0u) |
+			(cfg->ssm_v_head_interleaved ? (1u << 6) : 0u) |
+			(cfg->has_shared_expert ? (1u << 7) : 0u) |
+			(cfg->expert_weights_norm ? (1u << 8) : 0u) |
+			(cfg->mla.mla_use_nope ? (1u << 9) : 0u) |
+			(cfg->mla.rope_interleave ? (1u << 10) : 0u) |
+			(cfg->norm_topk_prob ? (1u << 11) : 0u) |
+			(cfg->moe_router_sigmoid ? (1u << 12) : 0u) |
+			(cfg->has_router_bias ? (1u << 13) : 0u) |
+			(cfg->glm5.dsa.always_select_tail ? (1u << 14) : 0u) |
+			(cfg->glm5.dsa.compress ? (1u << 15) : 0u) |
+			(cfg->glm5.dsa.rope_interleave ? (1u << 16) : 0u) |
+			(cfg->glm5.dsa.share_for_mtp ? (1u << 17) : 0u);
+		append_val(buf, flags);
+		append_val(buf, cfg->full_attention_interval);
+		const uint32_t nlk = static_cast<uint32_t>(cfg->layer_kinds.size());
+		append_val(buf, nlk);
+		for (LayerKind lk : cfg->layer_kinds) {
+			const uint8_t lkb = static_cast<uint8_t>(lk);
+			append_val(buf, lkb);
+		}
+		/* SSM / DeltaNet */
+		append_val(buf, cfg->ssm_conv_kernel);
+		append_val(buf, cfg->ssm_key_heads);
+		append_val(buf, cfg->ssm_val_heads);
+		append_val(buf, cfg->ssm_key_dim);
+		append_val(buf, cfg->ssm_val_dim);
+		/* MoE */
+		append_val(buf, cfg->n_experts);
+		append_val(buf, cfg->n_experts_used);
+		append_val(buf, cfg->d_ff_expert);
+		append_val(buf, cfg->d_ff_shared);
+		append_val(buf, cfg->expert_weights_scale);
+		append_val(buf, cfg->first_k_dense_replace);
+		append_val(buf, cfg->n_group);
+		append_val(buf, cfg->topk_group);
+		append_val(buf, cfg->routed_scaling_factor);
+		append_val(buf, cfg->swiglu_limit);
+		/* mHC / QSA / PLE */
+		append_val(buf, cfg->hc_mult);
+		append_val(buf, cfg->hc_low_rank);
+		const uint8_t mhc_v = static_cast<uint8_t>(cfg->mhc_variant);
+		append_val(buf, mhc_v);
+		append_val(buf, cfg->indexer_n_heads);
+		append_val(buf, cfg->indexer_head_dim);
+		append_val(buf, cfg->indexer_top_k);
+		append_val(buf, cfg->indexer_kpool);
+		const uint32_t ncr = static_cast<uint32_t>(cfg->compress_ratios.size());
+		append_val(buf, ncr);
+		if (!cfg->compress_ratios.empty())
+			append_pod(buf, cfg->compress_ratios.data(), cfg->compress_ratios.size() * sizeof(uint32_t));
+		append_val(buf, cfg->ple_ngram_size);
+		append_val(buf, cfg->ple_heads_per_ngram);
+		append_val(buf, cfg->ple_n_heads);
+		append_val(buf, cfg->ple_head_dim);
+		append_val(buf, cfg->ple_conv_kernel);
+		append_val(buf, cfg->ple_eos_token_id);
+		append_val(buf, cfg->ple_image_token_id);
+		const uint32_t npl = static_cast<uint32_t>(cfg->ple_layers.size());
+		append_val(buf, npl);
+		if (!cfg->ple_layers.empty())
+			append_pod(buf, cfg->ple_layers.data(), cfg->ple_layers.size() * sizeof(uint32_t));
+		if (!cfg->ple_layer_multipliers.empty())
+			append_pod(buf, cfg->ple_layer_multipliers.data(),
+				   cfg->ple_layer_multipliers.size() * sizeof(uint64_t));
+		if (!cfg->ple_head_offsets.empty())
+			append_pod(buf, cfg->ple_head_offsets.data(), cfg->ple_head_offsets.size() * sizeof(uint32_t));
+		if (!cfg->ple_head_vocab_sizes.empty())
+			append_pod(buf, cfg->ple_head_vocab_sizes.data(),
+				   cfg->ple_head_vocab_sizes.size() * sizeof(uint32_t));
+		/* MLA + YaRN */
+		append_val(buf, cfg->mla.q_lora_rank);
+		append_val(buf, cfg->mla.kv_lora_rank);
+		append_val(buf, cfg->mla.qk_nope_head_dim);
+		append_val(buf, cfg->mla.qk_rope_head_dim);
+		append_val(buf, cfg->mla.v_head_dim);
+		append_val(buf, cfg->mla.attn_scale);
+		append_val(buf, cfg->mla.rope_yarn_factor);
+		append_val(buf, cfg->mla.rope_yarn_orig_ctx);
+		append_val(buf, cfg->mla.rope_yarn_beta_fast);
+		append_val(buf, cfg->mla.rope_yarn_beta_slow);
+		append_val(buf, cfg->mla.rope_yarn_mscale);
+		/* GLM-5 KDA / DSA */
+		append_val(buf, cfg->glm5.kda.num_heads);
+		append_val(buf, cfg->glm5.kda.head_dim);
+		append_val(buf, cfg->glm5.kda.conv_kernel);
+		append_val(buf, cfg->glm5.kda.gate_lower_bound);
+		append_val(buf, cfg->glm5.dsa.n_heads);
+		append_val(buf, cfg->glm5.dsa.head_dim);
+		append_val(buf, cfg->glm5.dsa.kpool);
+		append_val(buf, cfg->glm5.dsa.topk);
+		append_val(buf, cfg->glm5.sinkhorn_iters);
+		append_val(buf, cfg->glm5.hc_eps);
+		/* Inkling 2 */
+		append_val(buf, cfg->inkling2.vocab_padded);
+		append_val(buf, cfg->inkling2.loop_start);
+		append_val(buf, cfg->inkling2.loop_end);
+		append_val(buf, cfg->inkling2.loop_passes);
+		append_val(buf, cfg->inkling2.loop_gate_rank);
+		append_val(buf, cfg->inkling2.attn_res_block);
+		append_val(buf, cfg->inkling2.sliding_window);
+		const uint32_t nswa = static_cast<uint32_t>(cfg->inkling2.swa_layers.size());
+		append_val(buf, nswa);
+		if (!cfg->inkling2.swa_layers.empty())
+			append_pod(buf, cfg->inkling2.swa_layers.data(), cfg->inkling2.swa_layers.size());
+		append_val(buf, cfg->inkling2.rel_dim);
+		append_val(buf, cfg->inkling2.rel_extent);
+		append_val(buf, cfg->inkling2.shortconv_kernel);
+		append_val(buf, cfg->inkling2.log_scale_floor);
+		append_val(buf, cfg->inkling2.log_scale_alpha);
+		append_val(buf, cfg->inkling2.qk_clip);
+		append_val(buf, cfg->inkling2.rel_clip);
+		append_val(buf, cfg->inkling2.situ_beta);
+		append_val(buf, cfg->inkling2.situ_linear_beta);
+		append_val(buf, cfg->inkling2.final_logit_softcap);
+	}
+	if (tok) {
+		append_val(buf, tok->vocab_size());
+		append_val(buf, tok->bos_id());
+		append_val(buf, tok->eos_id());
+		const uint8_t tflags = (tok->is_gpt2_bpe() ? 1u : 0u) |
+				       (tok->add_bos_default() ? 2u : 0u);
+		append_val(buf, tflags);
+		append_str(buf, tok->chat_template());
+	}
+	return sha256_bytes(buf.data(), buf.size());
+}
+
+Digest16 compute_prefix_namespace(const EngineOptions &opts,
+				  const ModelConfig &cfg,
+				  const ModelStore &store,
+				  const ModelStore *draft_store,
+				  const Tokenizer &tok,
+				  const ComputeBackend *primary,
+				  const ComputeBackend *secondary,
+				  uint32_t resolved_split_layer,
+				  uint32_t resolved_hip_experts,
+				  bool &out_portable)
+{
+	const bool single_full =
+		(opts.mode == ExecMode::SingleCpu ||
+		 opts.mode == ExecMode::SingleMetal ||
+		 opts.mode == ExecMode::SingleHip) &&
+		primary && !secondary && !draft_store;
+	out_portable = single_full && primary->is_portable_pure_kv();
+
+	const Digest32 model_fp = compute_store_fingerprint(store, &cfg, &tok);
+	std::vector<uint8_t> buf;
+	buf.reserve(256u);
+
+	if (out_portable) {
+		append_str(buf, "cpx1:portable");
+		append_pod(buf, model_fp.data(), model_fp.size());
+		const uint32_t kv_k = static_cast<uint32_t>(opts.kv_type_k);
+		const uint32_t kv_v = static_cast<uint32_t>(opts.kv_type_v);
+		append_val(buf, kv_k);
+		append_val(buf, kv_v);
+	} else {
+		append_str(buf, "cpx1:strict");
+		append_pod(buf, model_fp.data(), model_fp.size());
+		if (draft_store) {
+			const Digest32 draft_fp = compute_store_fingerprint(*draft_store, nullptr, nullptr);
+			append_pod(buf, draft_fp.data(), draft_fp.size());
+		}
+		const uint32_t mode = static_cast<uint32_t>(opts.mode);
+		const uint32_t pk   = primary ? static_cast<uint32_t>(primary->kind()) : 0xFFFFFFFFu;
+		const uint32_t sk   = secondary ? static_cast<uint32_t>(secondary->kind()) : 0xFFFFFFFFu;
+		const uint32_t kv_k = static_cast<uint32_t>(opts.kv_type_k);
+		const uint32_t kv_v = static_cast<uint32_t>(opts.kv_type_v);
+		const uint32_t dm   = static_cast<uint32_t>(opts.draft_mode);
+		const uint8_t  wf32 = opts.wire_f32 ? 1u : 0u;
+		append_val(buf, mode);
+		append_val(buf, pk);
+		append_val(buf, sk);
+		append_val(buf, resolved_split_layer);
+		append_val(buf, resolved_hip_experts);
+		append_val(buf, kv_k);
+		append_val(buf, kv_v);
+		append_val(buf, dm);
+		append_val(buf, wf32);
+	}
+	return sha256_prefix16(buf.data(), buf.size());
 }
 
 void munmap_backing_free(void *backing_ctx, void *cpu_ptr, size_t size)
@@ -520,8 +842,6 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 
 /* Two-stage scaling: 0.875 * GiB gives 28.0 for 32 GiB; resolve_hip_budget_bytes then applies its 0.90 * 1e9
  * usable share, preserving the exact legacy 32 GiB split. */
-/* Share of the reported HIP VRAM an auto budget claims, and the budget used when the runtime reports none. */
-constexpr double kHipAutoBudgetShare  = 0.875;
 constexpr float  kHipFallbackBudgetGb = 28.0f;
 
 /* HIP VRAM reported by `b` when `choice` selects HIP; 0 otherwise or when the runtime cannot say. */
@@ -987,29 +1307,25 @@ size_t compute_prefill_decode_slot_stride(const ModelConfig &cfg,
 
 } /* anonymous namespace */
 
+static_assert(static_cast<uint32_t>(FitExecMode::SingleCpu)     == static_cast<uint32_t>(ExecMode::SingleCpu));
+static_assert(static_cast<uint32_t>(FitExecMode::SingleMetal)   == static_cast<uint32_t>(ExecMode::SingleMetal));
+static_assert(static_cast<uint32_t>(FitExecMode::SingleHip)     == static_cast<uint32_t>(ExecMode::SingleHip));
+static_assert(static_cast<uint32_t>(FitExecMode::LayerSplit)    == static_cast<uint32_t>(ExecMode::LayerSplit));
+static_assert(static_cast<uint32_t>(FitExecMode::Speculative)   == static_cast<uint32_t>(ExecMode::Speculative));
+static_assert(static_cast<uint32_t>(FitExecMode::PrefillDecode) == static_cast<uint32_t>(ExecMode::PrefillDecode));
+static_assert(static_cast<uint32_t>(FitExecMode::ExpertSplit)   == static_cast<uint32_t>(ExecMode::ExpertSplit));
+static_assert(static_cast<uint32_t>(FitGpuChoice::Cpu)          == static_cast<uint32_t>(GpuChoice::Cpu));
+static_assert(static_cast<uint32_t>(FitGpuChoice::Metal)        == static_cast<uint32_t>(GpuChoice::Metal));
+static_assert(static_cast<uint32_t>(FitGpuChoice::Hip)          == static_cast<uint32_t>(GpuChoice::Hip));
+
 float resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram_bytes)
 {
-	if (requested_gb > 0.0f)
-		return requested_gb;
-	if (hip_total_vram_bytes == 0u)
-		return kHipFallbackBudgetGb;
-	return static_cast<float>(static_cast<double>(hip_total_vram_bytes) / (1024.0 * 1024.0 * 1024.0) *
-				  kHipAutoBudgetShare);
+	return fit_resolve_auto_hip_budget_gb(requested_gb, hip_total_vram_bytes);
 }
 
 uint64_t resolve_metal_budget_bytes(float requested_gb, uint64_t recommended_ws_bytes)
 {
-	if (std::isfinite(requested_gb) && requested_gb > 0.0f) {
-		const double raw = static_cast<double>(requested_gb) * 1e9;
-		if (raw >= 0x1p64)
-			return std::numeric_limits<uint64_t>::max();
-		return std::max<uint64_t>(1u, static_cast<uint64_t>(raw));
-	}
-	if (recommended_ws_bytes > 0u) {
-		const double raw = static_cast<double>(recommended_ws_bytes) * 0.90;
-		return std::max<uint64_t>(1u, static_cast<uint64_t>(raw));
-	}
-	return 0u;
+	return fit_resolve_metal_budget_bytes(requested_gb, recommended_ws_bytes);
 }
 
 int check_metal_working_set_preflight(uint64_t estimated_metal_bytes,
@@ -1313,7 +1629,12 @@ void DualGpuEngine::shutdown()
 	}
 	draft_store_.reset();
 	store_.reset();
-	prefix_cache_.reset();
+	if (prefix_cache_) {
+		/* GPU / DART allocations are already released above; stop starting new SSD
+		 * snapshot writes after 5 s (an in-flight write runs to completion). */
+		(void)prefix_cache_->flush_to_disk(5000u);
+		prefix_cache_.reset();
+	}
 	shared_zero_copy_           = false;
 	effective_slots_            = 1u;
 	resolved_split_layer_       = 0u;
@@ -1590,10 +1911,75 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		return rc;
 	}
 
-	if (opts_.prefix_cache_slots > 0u && opts_.prefix_cache_mb > 0u) {
-		prefix_cache_ = std::make_unique<PrefixCache>(
-			opts_.prefix_cache_slots,
-			opts_.prefix_cache_mb * 1024ull * 1024ull);
+	fit_reason_.clear();
+	if (opts_.auto_mode || opts_.context_len == 0u) {
+		ModelFootprint fp;
+		inspect_model_footprint_store(*store_, cfg_, opts_.kv_type_k, opts_.kv_type_v, fp);
+		FitRequest freq;
+		freq.policy                = opts_.auto_policy;
+		freq.mode_explicit         = !opts_.auto_mode;
+		freq.explicit_mode         = static_cast<FitExecMode>(opts_.mode);
+		freq.requested_context_len = opts_.context_len;
+		freq.max_batch_size        = std::clamp(opts_.max_batch_size, 1u, kMaxBatchSlots);
+		freq.kv_type_k             = opts_.kv_type_k;
+		freq.kv_type_v             = opts_.kv_type_v;
+		freq.hip_vram_budget_gb    = opts_.hip_vram_budget_gb;
+		freq.metal_vram_budget_gb  = opts_.metal_vram_budget_gb;
+		bool need_hip_probe = opts_.auto_mode ? (opts_.auto_policy != AutoPolicy::MetalOnly) : false;
+		if (!opts_.auto_mode) {
+			if (opts_.mode == ExecMode::PrefillDecode) {
+				freq.has_first_gpu  = true;
+				freq.first_gpu      = static_cast<FitGpuChoice>(opts_.prefill_gpu);
+				freq.has_second_gpu = true;
+				freq.second_gpu     = static_cast<FitGpuChoice>(opts_.decode_gpu);
+			} else if (opts_.mode == ExecMode::Speculative) {
+				freq.has_first_gpu  = true;
+				freq.first_gpu      = static_cast<FitGpuChoice>(opts_.target_gpu);
+				freq.has_second_gpu = true;
+				freq.second_gpu     = static_cast<FitGpuChoice>(opts_.draft_gpu);
+			} else {
+				freq.has_first_gpu  = true;
+				freq.first_gpu      = static_cast<FitGpuChoice>(opts_.first_gpu);
+				freq.has_second_gpu = true;
+				freq.second_gpu     = static_cast<FitGpuChoice>(opts_.second_gpu);
+			}
+			freq.split_layer  = opts_.split_layer;
+			freq.expert_ratio = opts_.expert_ratio;
+			if (opts_.mode == ExecMode::SingleHip ||
+			    ((opts_.mode == ExecMode::LayerSplit || opts_.mode == ExecMode::ExpertSplit ||
+			      opts_.mode == ExecMode::PrefillDecode || opts_.mode == ExecMode::Speculative) &&
+			     (freq.first_gpu == FitGpuChoice::Hip || freq.second_gpu == FitGpuChoice::Hip))) {
+				need_hip_probe = true;
+			}
+		}
+		bool     hip_avail = false;
+		uint64_t hip_total = 0u;
+		uint64_t hip_free  = 0u;
+		if (need_hip_probe)
+			hip_avail = probe_hip_device_vram(opts_.hip_lib_path, hip_total, hip_free);
+		const HardwareProfile hw = detect_host_hardware_profile(hip_avail, hip_total, hip_free, 0u);
+		const FitPlan plan = plan_model_fit(fp, hw, freq);
+		if (opts_.auto_mode || plan.fits)
+			fit_reason_ = plan.reason;
+		if (opts_.auto_mode) {
+			if (!plan.fits) {
+				set_err(err, "auto-fit failed: " + plan.reason);
+				shutdown();
+				return -ENOMEM;
+			}
+			opts_.mode        = static_cast<ExecMode>(plan.chosen_mode);
+			opts_.first_gpu   = static_cast<GpuChoice>(plan.first_gpu);
+			opts_.second_gpu  = static_cast<GpuChoice>(plan.second_gpu);
+			if (opts_.split_layer == 0u && plan.split_layer > 0u)
+				opts_.split_layer = plan.split_layer;
+			if (opts_.expert_ratio == 0.0f && plan.expert_ratio > 0.0f)
+				opts_.expert_ratio = plan.expert_ratio;
+			if (opts_.context_len == 0u)
+				opts_.context_len = plan.resolved_context_len;
+			std::fprintf(stderr, "[cinder] auto-fit: %s\n", plan.reason.c_str());
+		} else if (opts_.context_len == 0u && plan.fits && plan.resolved_context_len > 0u) {
+			opts_.context_len = plan.resolved_context_len;
+		}
 	}
 
 	if (opts_.context_len == 0u)
@@ -1603,7 +1989,6 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 
 	effective_slots_     = effective_batch_slots(opts_);
 	opts_.max_batch_size = effective_slots_;
-
 	if (!kv_types_fit_model(cfg_, opts_)) {
 		set_err(err, cfg_.uses_mla()
 				     ? "quantized KV cache (q8_0/q4_0) requires the compressed MLA row "
@@ -2371,6 +2756,39 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		set_err(err, "unsupported ExecMode");
 		shutdown();
 		return -EINVAL;
+	}
+
+	if (opts_.prefix_cache_slots > 0u && opts_.prefix_cache_mb > 0u) {
+		PrefixCacheConfig pcfg;
+		pcfg.max_slots       = opts_.prefix_cache_slots;
+		pcfg.max_bytes       = opts_.prefix_cache_mb * 1024ull * 1024ull;
+		pcfg.history_spacing = opts_.cache_history_spacing;
+		/* Hybrid/recurrent, PLE, QSA/DSA, Inkling 2, and speculative topologies
+		 * require exact checkpoint boundaries — preserve anchor checkpoints.
+		 * In expert-split mode secondary_ holds only routed experts (no KV state),
+		 * so pure-KV classification follows primary_. */
+		const bool all_pure_kv =
+			primary_ && primary_->is_portable_pure_kv() &&
+			(!secondary_ || opts_.mode == ExecMode::ExpertSplit ||
+			 secondary_->is_portable_pure_kv()) &&
+			opts_.mode != ExecMode::Speculative;
+		pcfg.is_hybrid = !all_pure_kv;
+		if (opts_.prefix_cache_disk_mb > 0u && opts_.mode != ExecMode::PrefillDecode) {
+			bool portable = false;
+			pcfg.disk.namespace_hash = compute_prefix_namespace(
+				opts_, cfg_, *store_, draft_store_.get(), tok_,
+				primary_.get(), secondary_.get(),
+				resolved_split_layer_, resolved_hip_experts_, portable);
+			pcfg.disk.portable_pure_kv = portable;
+			pcfg.disk.dir = opts_.prefix_cache_dir.empty()
+						? default_prefix_cache_dir()
+						: expand_tilde_path(opts_.prefix_cache_dir);
+			pcfg.disk.max_disk_bytes =
+				static_cast<uint64_t>(opts_.prefix_cache_disk_mb) * 1024ull * 1024ull;
+			pcfg.disk.max_daily_write_bytes =
+				static_cast<uint64_t>(opts_.prefix_cache_disk_writes_gb) * 1024ull * 1024ull * 1024ull;
+		}
+		prefix_cache_ = std::make_unique<PrefixCache>(pcfg);
 	}
 
 	init_exec_state();

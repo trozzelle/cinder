@@ -455,6 +455,8 @@ void print_service_usage()
 		"  --socket PATH              macrdnad Unix socket (default: $MACRDNA_SOCKET or /tmp/macrdnad.sock)\n"
 		"  --server KIND              Model server: cinder-serve | none (default: cinder-serve)\n"
 		"  --no-server                Do not install com.cinder.serve\n"
+		"  --router                   Run multi-model router (`cinder serve --router`) instead of a single model\n"
+		"  --router-config PATH       TOML config file for `cinder serve --router` (implies --router)\n"
 		"  --model PATH               Model file/dir for cinder-serve\n"
 		"  --mode MODE                Engine mode for cinder-serve (e.g. single-metal, layer-split)\n"
 		"  --host ADDR                Listen host for cinder-serve (default: 127.0.0.1)\n"
@@ -551,10 +553,33 @@ int parse_service_install_args(const std::vector<std::string> &args,
 			if (!need_val("--model", cfg.model_path)) return -EINVAL;
 			if (!server_explicit)
 				cfg.server_kind = ServiceServerKind::CinderServe;
+		} else if (a == "--router") {
+			cfg.router_mode = true;
+			if (!server_explicit)
+				cfg.server_kind = ServiceServerKind::CinderServe;
+		} else if (a == "--router-config") {
+			if (!need_val("--router-config", cfg.router_config_path)) return -EINVAL;
+			if (cfg.router_config_path.empty()) {
+				err = "--router-config requires a non-empty path";
+				return -EINVAL;
+			}
+			cfg.router_mode = true;
+			if (!server_explicit)
+				cfg.server_kind = ServiceServerKind::CinderServe;
+		} else if (a.rfind("--router-config=", 0u) == 0u) {
+			cfg.router_config_path = a.substr(16u);
+			if (cfg.router_config_path.empty()) {
+				err = "--router-config requires a non-empty path";
+				return -EINVAL;
+			}
+			cfg.router_mode = true;
+			if (!server_explicit)
+				cfg.server_kind = ServiceServerKind::CinderServe;
 		} else if (a == "--mode") {
 			if (!need_val("--mode", cfg.serve_mode)) return -EINVAL;
 		} else if (a == "--host") {
 			if (!need_val("--host", cfg.listen_host)) return -EINVAL;
+			cfg.host_explicit = true;
 		} else if (a == "--port") {
 			std::string v;
 			if (!need_val("--port", v)) return -EINVAL;
@@ -563,7 +588,8 @@ int parse_service_install_args(const std::vector<std::string> &args,
 				err = "invalid --port value: " + v;
 				return -EINVAL;
 			}
-			cfg.listen_port = static_cast<uint16_t>(port);
+			cfg.listen_port   = static_cast<uint16_t>(port);
+			cfg.port_explicit = true;
 		} else if (a == "--dock-host") {
 			if (!need_val("--dock-host", cfg.dock_host)) return -EINVAL;
 		} else if (a == "--dock-fallback-host") {
@@ -585,12 +611,24 @@ int parse_service_install_args(const std::vector<std::string> &args,
 		}
 	}
 
-	if (cfg.server_kind == ServiceServerKind::CinderServe && cfg.model_path.empty()) {
-		err = "--model PATH is required for --server cinder-serve (or pass --no-server with --dock-host)";
+	if (cfg.router_mode && !cfg.model_path.empty()) {
+		err = "--router and --model are mutually exclusive";
+		return -EINVAL;
+	}
+	if (cfg.router_mode && !cfg.serve_mode.empty()) {
+		err = "--mode cannot be combined with --router (configure per-model mode in router.toml or pass --auto-policy after --)";
+		return -EINVAL;
+	}
+	if (cfg.router_mode && !cfg.dock_host.empty() && !cfg.port_explicit) {
+		err = "--port is required when combining --router with --dock-host so dock-agent polls the router's listen port";
+		return -EINVAL;
+	}
+	if (cfg.server_kind == ServiceServerKind::CinderServe && !cfg.router_mode && cfg.model_path.empty()) {
+		err = "--model PATH or --router is required for --server cinder-serve (or pass --no-server with --dock-host)";
 		return -EINVAL;
 	}
 	if (cfg.server_kind == ServiceServerKind::None && cfg.dock_host.empty()) {
-		err = "nothing to install: specify --model PATH for cinder-serve and/or --dock-host URL for dock-agent";
+		err = "nothing to install: specify --model PATH / --router for cinder-serve and/or --dock-host URL for dock-agent";
 		return -EINVAL;
 	}
 	return 0;
@@ -620,38 +658,56 @@ std::string render_cinder_serve_plist(const InstallPaths &raw_paths,
 	if (const char *scope_dir = std::getenv("CINDER_SCOPE_DIR"); scope_dir && scope_dir[0] != '\0')
 		spec.env_vars.emplace_back("CINDER_SCOPE_DIR", scope_dir);
 
-	std::vector<std::string> serve_flags = {"--model", cfg.model_path};
-	if (!cfg.serve_mode.empty()) {
-		serve_flags.push_back("--mode");
-		serve_flags.push_back(cfg.serve_mode);
-	}
-	serve_flags.push_back("--host");
-	serve_flags.push_back(cfg.listen_host);
-	serve_flags.push_back("--port");
-	serve_flags.push_back(std::to_string(cfg.listen_port));
-	for (const auto &extra : cfg.extra_server_args)
-		serve_flags.push_back(extra);
-
-	if (engine_args_require_hip(serve_flags)) {
-		std::string stat_bin = find_macrdna_stat();
-		if (stat_bin.empty())
-			stat_bin = "macrdna-stat";
-		spec.program_args = {
-			"/bin/sh",
-			"-c",
-			kWaitAndExecScript,
-			"cinder-serve-launch",
-			stat_bin,
-			cfg.socket_path,
-			kLabelServe,
-			find_libexec_binary(paths, "cinder-serve"),
-		};
+	if (cfg.router_mode) {
+		std::string cinder_bin = paths.bin_dir.empty() ? paths.exe_path : (paths.bin_dir + "/cinder");
+		spec.program_args = {cinder_bin, "serve", "--router"};
+		if (!cfg.router_config_path.empty()) {
+			spec.program_args.push_back("--router-config");
+			spec.program_args.push_back(cfg.router_config_path);
+		}
+		if (cfg.host_explicit) {
+			spec.program_args.push_back("--host");
+			spec.program_args.push_back(cfg.listen_host);
+		}
+		if (cfg.port_explicit) {
+			spec.program_args.push_back("--port");
+			spec.program_args.push_back(std::to_string(cfg.listen_port));
+		}
+		for (const auto &extra : cfg.extra_server_args)
+			spec.program_args.push_back(extra);
 	} else {
-		spec.program_args = {find_libexec_binary(paths, "cinder-serve")};
-	}
-	for (const auto &arg : serve_flags)
-		spec.program_args.push_back(arg);
+		std::vector<std::string> serve_flags = {"--model", cfg.model_path};
+		if (!cfg.serve_mode.empty()) {
+			serve_flags.push_back("--mode");
+			serve_flags.push_back(cfg.serve_mode);
+		}
+		serve_flags.push_back("--host");
+		serve_flags.push_back(cfg.listen_host);
+		serve_flags.push_back("--port");
+		serve_flags.push_back(std::to_string(cfg.listen_port));
+		for (const auto &extra : cfg.extra_server_args)
+			serve_flags.push_back(extra);
 
+		if (engine_args_require_hip(serve_flags)) {
+			std::string stat_bin = find_macrdna_stat();
+			if (stat_bin.empty())
+				stat_bin = "macrdna-stat";
+			spec.program_args = {
+				"/bin/sh",
+				"-c",
+				kWaitAndExecScript,
+				"cinder-serve-launch",
+				stat_bin,
+				cfg.socket_path,
+				kLabelServe,
+				find_libexec_binary(paths, "cinder-serve"),
+			};
+		} else {
+			spec.program_args = {find_libexec_binary(paths, "cinder-serve")};
+		}
+		for (const auto &arg : serve_flags)
+			spec.program_args.push_back(arg);
+	}
 	return render_plist_xml(spec);
 }
 
@@ -822,16 +878,32 @@ int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args)
 					     serve_bin.c_str());
 				return 1;
 			}
-			if (!path_exists(cfg.model_path)) {
-				std::fprintf(stderr, "cinder service install: --model path not found: %s\n",
-					     cfg.model_path.c_str());
-				return 1;
-			}
-			if (path_is_external_volume(cfg.model_path)) {
-				std::fprintf(stderr,
-					     "cinder service install: warning: model resides on external volume (%s); "
-					     "macOS TCC may block LaunchAgent reads until Full Disk Access is granted.\n",
-					     cfg.model_path.c_str());
+			if (cfg.router_mode) {
+				if (!cfg.router_config_path.empty()) {
+					if (!path_exists(cfg.router_config_path)) {
+						std::fprintf(stderr, "cinder service install: --router-config path not found: %s\n",
+							     cfg.router_config_path.c_str());
+						return 1;
+					}
+					if (path_is_external_volume(cfg.router_config_path)) {
+						std::fprintf(stderr,
+							     "cinder service install: warning: router config resides on external volume (%s); "
+							     "macOS TCC may block LaunchAgent reads until Full Disk Access is granted.\n",
+							     cfg.router_config_path.c_str());
+					}
+				}
+			} else {
+				if (!path_exists(cfg.model_path)) {
+					std::fprintf(stderr, "cinder service install: --model path not found: %s\n",
+						     cfg.model_path.c_str());
+					return 1;
+				}
+				if (path_is_external_volume(cfg.model_path)) {
+					std::fprintf(stderr,
+						     "cinder service install: warning: model resides on external volume (%s); "
+						     "macOS TCC may block LaunchAgent reads until Full Disk Access is granted.\n",
+						     cfg.model_path.c_str());
+				}
 			}
 		}
 		if (!cfg.dock_host.empty()) {

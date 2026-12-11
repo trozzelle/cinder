@@ -56,6 +56,15 @@ public:
 				       std::vector<std::vector<uint8_t>> &plane_scratch,
 				       WeightBundle &out,
 				       std::string *err = nullptr) const;
+
+	/*
+	 * Visit underlying mmap-backed storage tensors/planes for content
+	 * fingerprinting without materializing stacked or transformed weights
+	 * into host scratch. Default implementation iterates canonical tensors
+	 * via for_each_tensor() and reads plane 0 via materialize_bundle().
+	 */
+	virtual void for_each_fingerprint_source(
+		const std::function<void(const std::string &, const uint8_t *, size_t)> &fn) const;
 };
 
 /*

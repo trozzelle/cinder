@@ -72,6 +72,14 @@ _Avoid_: GLM-5 fork, KDA/DSA special case
 The zero-dependency byte-level CFG recognizer and JSON Schema subset compiler (`engine/grammar.{h,cpp}`), OpenAI `tools`/`tool_choice`/`response_format` contracts and incremental parser (`engine/tool_call.{h,cpp}`), and per-request decode-loop mask adapter (`engine/token_constraint.h`) shared by `cinder-serve` and `DualGpuEngine`. Walks a shared per-tokenizer byte trie with persistent graph-structured stacks (zero steady-state per-token allocation), supports zero-allocation `save_checkpoint()` / `restore_checkpoint()` rollback for grammar-constrained speculative decoding, optional `<think>…</think>` reasoning blocks, a JSON Schema subset covering bounded regex `pattern`, exact fractional `number` bounds with `exclusive*`, bounded rational/decimal `multipleOf`, `propertyNames`, `patternProperties`, `minProperties` / `maxProperties`, `dependentRequired`, `contains` / `minContains` / `maxContains`, and discriminated `if` / `then` / `else` (also raw `pattern` string parameters in Qwen XML tool calls), native Hermes / Qwen XML / Llama 3.x / Inkling 2 (`<|message_model|>NAME<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>`) tool-call templates, exact well-formed parsing under grammar constraints vs. malformed-output recovery in unconstrained `auto` mode, and preemption-safe batched decode.
 _Avoid_: Regex sampler, post-hoc JSON fixer
 
+**Model Fit Engine (`model_fit`)**:
+The zero-GPU hardware probe and placement planner (`engine/model_fit.{h,cpp}`, linked into both `cinder` and `cinder-serve`/`cinder-infer`) that inspects checkpoint metadata via `ModelStore` + `TensorView::total_nbytes()`, queries host Metal memory (`sysctlbyname`) and R9700 VRAM (`macrdna-stat --json`), and computes deterministic `single-hip`, `single-metal`, `expert-split`, `layer-split`, or `single-cpu` plans for `--mode auto`, `--estimate-only`, `cinder info`, and `cinder models --fit`.
+_Avoid_: Heuristic guesser, static RAM table
+
+**Multi-Model Router (`cinder serve --router`)**:
+The zero-dependency HTTP/SSE reverse proxy and process supervisor (`src/cli/cinder_{toml,router_config,device_pool,router}.{h,cpp}`) managing isolated loopback `cinder-serve` children with per-child bearer tokens, atomic `--port-file` discovery, independent `metal`/`hip`/`both` VRAM pools, LRU eviction, pinning, idle TTL, and zero-reload `<model>:<profile>` request overlays. Standalone `cinder-serve` also supports `--idle-release` and `POST /v1/memory/release` via `Phase::Dormant`.
+_Avoid_: External proxy wrapper, single-pool model swapper
+
 ### Telemetry & Operations
 
 **Dock Telemetry Agent**:
@@ -81,7 +89,7 @@ _Avoid_: Dashboard service, metrics daemon
 ### Unified CLI & Packaging
 
 **`cinder` CLI**:
-The zero-dependency native C++20 orchestrator (`src/cli/`, built as `bin/cinder`) that resolves its installation prefix relative to `_NSGetExecutablePath()` + `realpath()`, provides `serve`, `chat`, `infer`, `scope`, `pull`, `models`, `doctor`, `service`, `logs`, and `version`, and enforces mode-aware fail-fast `macrdnad` probes via `macrdna-stat --json` (allowing `single-metal`/`single-cpu` without `macrdnad`).
+The zero-dependency native C++20 orchestrator (`src/cli/`, built as `bin/cinder`) that resolves its installation prefix relative to `_NSGetExecutablePath()` + `realpath()`, provides `serve` (single-model and `--router`), `chat`, `infer`, `info`, `scope`, `pull`, `models`, `doctor`, `service`, `logs`, and `version`, and enforces mode-aware fail-fast `macrdnad` probes via `macrdna-stat --json` (allowing `single-metal`/`single-cpu` without `macrdnad`).
 _Avoid_: Wrapper script, shell launcher
 
 **Relocatable Install Prefix**:

@@ -92,6 +92,7 @@ int remove_cached_model(const std::string &models_dir,
 /* CLI handlers */
 int cmd_pull(const InstallPaths &paths, const std::vector<std::string> &args);
 int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args);
+int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args);
 
 } /* namespace cinder::cli */
 

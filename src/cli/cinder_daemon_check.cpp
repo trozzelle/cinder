@@ -126,7 +126,8 @@ bool engine_args_require_hip(const std::vector<std::string> &args)
 	}
 
 	if (mode == "single-cpu" || mode == "cpu" ||
-	    mode == "single-metal" || mode == "metal") {
+	    mode == "single-metal" || mode == "metal" ||
+	    mode == "auto") {
 		return false;
 	}
 	if (mode == "single-hip" || mode == "hip") {

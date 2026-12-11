@@ -40,6 +40,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -1097,6 +1098,65 @@ void test_fitq_cpu_e2e_qwen35_moe_mixed_experts_parity()
 
 	ModelConfig cfg{};
 	CHECK(s_fitq->parse_model_config(cfg, &err) == 0, err.c_str());
+
+	/*
+	 * Prefix-cache fingerprint sources are zero-copy views of the single mmap'd container: every region lies
+	 * inside one file-sized address span with stable pointers across walks, includes the verified header
+	 * signature, visits each routed expert separately, and covers all planes (codes, row scales, input signs).
+	 */
+	{
+		size_t    n_src = 0u, n_expert_w = 0u, n_s_row = 0u, n_sign_in = 0u;
+		bool      all_in_file = true, has_hdr_sig = false, unique_names = true;
+		uintptr_t min_lo = UINTPTR_MAX, max_hi = 0u;
+		std::set<std::string> seen;
+		struct WalkRec {
+			std::string    name;
+			const uint8_t *ptr = nullptr;
+			size_t         len = 0u;
+		};
+		std::vector<WalkRec> walk1, walk2;
+		s_fitq->for_each_fingerprint_source([&](const std::string &name, const uint8_t *p, size_t len) {
+			n_src++;
+			unique_names = seen.insert(name).second && unique_names;
+			walk1.push_back(WalkRec{name, p, len});
+			const uintptr_t lo = reinterpret_cast<uintptr_t>(p);
+			const uintptr_t hi = lo + len;
+			if (lo < min_lo)
+				min_lo = lo;
+			if (hi > max_hi)
+				max_hi = hi;
+			const void *hit = memmem(bytes.data(), bytes.size(), p, len);
+			if (!hit || len == 0u)
+				all_in_file = false;
+			if (name == "__fitq_header_signature" && len == 64u)
+				has_hdr_sig = true;
+			if (name.find("_exps.weight.e") != std::string::npos && name.size() > 2u &&
+			    name.compare(name.size() - 2u, 2u, ".w") == 0)
+				n_expert_w++;
+			if (name.size() > 6u && name.compare(name.size() - 6u, 6u, ".s_row") == 0)
+				n_s_row++;
+			if (name.size() > 8u && name.compare(name.size() - 8u, 8u, ".sign_in") == 0)
+				n_sign_in++;
+		});
+		s_fitq->for_each_fingerprint_source([&](const std::string &name, const uint8_t *p, size_t len) {
+			walk2.push_back(WalkRec{name, p, len});
+		});
+		bool stable_ptrs = (walk1.size() == walk2.size());
+		for (size_t i = 0u; stable_ptrs && i < walk1.size(); i++) {
+			stable_ptrs = (walk1[i].name == walk2[i].name && walk1[i].ptr == walk2[i].ptr &&
+				       walk1[i].len == walk2[i].len);
+		}
+		CHECK(n_src > 0u, "FITQ store exposes fingerprint sources");
+		CHECK(all_in_file, "every FITQ fingerprint source matches container bytes");
+		CHECK(min_lo < max_hi && (max_hi - min_lo) <= s_fitq->file_size(),
+		      "all FITQ fingerprint sources live inside one file-sized mmap region");
+		CHECK(stable_ptrs, "FITQ fingerprint source pointers are stable across repeated walks");
+		CHECK(has_hdr_sig, "FITQ verified 64-byte header signature is included in fingerprint sources");
+		CHECK(unique_names, "FITQ fingerprint source names are unique");
+		CHECK(n_expert_w == 2u * NE, "each routed expert record (gate_up + down) is fingerprinted separately");
+		CHECK(n_s_row > n_expert_w, "row-scale planes of dense and expert records are fingerprinted");
+		CHECK(n_sign_in > 0u, "input-sign planes are fingerprinted");
+	}
 
 	/* Verify mixed expert bundle flags, shared sign_in stride=0 on gate_up, and per-expert down */
 	const TensorView *gu_tv = s_fitq->find_tensor("blk.0.ffn_gate_up_exps.weight");

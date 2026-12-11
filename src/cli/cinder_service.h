@@ -24,9 +24,13 @@ enum class ServiceServerKind : uint8_t {
 struct ServiceInstallConfig {
 	std::string              socket_path   = "/tmp/macrdnad.sock";
 	ServiceServerKind        server_kind   = ServiceServerKind::CinderServe;
+	bool                     router_mode   = false;
+	std::string              router_config_path;
 	std::string              model_path;
 	std::string              serve_mode;
 	std::string              listen_host   = "127.0.0.1";
+	bool                     host_explicit = false;
+	bool                     port_explicit = false;
 	uint16_t                 listen_port   = 18080u;
 	std::vector<std::string> extra_server_args;
 	std::string              dock_host;

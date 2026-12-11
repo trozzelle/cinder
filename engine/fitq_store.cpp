@@ -578,9 +578,11 @@ void FitqStore::close()
 		munmap(mapped_, file_size_);
 	if (fd_ >= 0)
 		::close(fd_);
-	fd_        = -1;
-	mapped_    = nullptr;
-	file_size_ = 0u;
+	fd_                = -1;
+	mapped_            = nullptr;
+	file_size_         = 0u;
+	header_sig_data_   = nullptr;
+	header_sig_nbytes_ = 0u;
 	dir_path_.clear();
 	cfg_ = ModelConfig{};
 	has_source_files_ = false;
@@ -849,6 +851,8 @@ int FitqStore::parse_and_verify_header(OpenCtx &ctx, std::string *err)
 			set_err(err, "FITQ meta.signature sha256 mismatch");
 			return -EINVAL;
 		}
+		header_sig_data_   = jbytes + hex_off;
+		header_sig_nbytes_ = 64u;
 	}
 
 	/* Verify meta.weights_sha256 (§4.2.1) using verbatim stored header spans */
@@ -2266,6 +2270,40 @@ int FitqStore::materialize_bundle(const TensorView &tv,
 		return materialize_fitq_experts(rec, plane_scratch, out, err);
 
 	return ModelStore::materialize_bundle(rec.view, plane_scratch, out, err);
+}
+
+void FitqStore::for_each_fingerprint_source(
+	const std::function<void(const std::string &, const uint8_t *, size_t)> &fn) const
+{
+	auto emit = [&](const std::string &name, const uint8_t *data, size_t nbytes) {
+		if (data && nbytes > 0u)
+			fn(name, data, nbytes);
+	};
+	/* Verified 64-byte header SHA-256 commits to header-only metadata (unit, code, exact dtype, rotations). */
+	emit("__fitq_header_signature", header_sig_data_, header_sig_nbytes_);
+	auto emit_matrix = [&](const std::string &name, const FitqMatrixSrc &src) {
+		emit(name + ".w", src.w_data, src.w_nbytes);
+		emit(name + ".s_row", src.s_row_data, src.s_row_nbytes);
+		emit(name + ".sign_in", src.sign_in_data, src.sign_in_nbytes);
+		emit(name + ".out_signs", src.out_signs_data, src.out_signs_nbytes);
+	};
+	for (const TensorRecipe &rec : recipes_) {
+		switch (rec.transform) {
+		case TransformKind::FitqDense:
+			emit_matrix(rec.view.name, rec.fitq_dense);
+			break;
+		case TransformKind::FitqExperts:
+			for (size_t e = 0u; e < rec.fitq_experts.size(); e++)
+				emit_matrix(rec.view.name + ".e" + std::to_string(e), rec.fitq_experts[e]);
+			break;
+		case TransformKind::Direct:
+		case TransformKind::NormAddOneF32:
+		case TransformKind::NegExpF32:
+		case TransformKind::CastF32:
+			emit(rec.view.name, rec.exact_src.data, rec.exact_src.nbytes);
+			break;
+		}
+	}
 }
 
 } /* namespace cinder */

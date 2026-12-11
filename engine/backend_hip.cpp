@@ -170,7 +170,7 @@ bool read_binary_file(const std::string &path, std::vector<uint8_t> &out)
 	return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
 }
 
-const HipApi *acquire_hip_api(const std::string &hip_lib_path)
+const HipApi *acquire_hip_api(const std::string &hip_lib_path, bool quiet = false)
 {
 	static std::mutex g_mu;
 	static HipApi     g_api;
@@ -182,16 +182,20 @@ const HipApi *acquire_hip_api(const std::string &hip_lib_path)
 
 	std::string resolved = resolve_hip_lib_path(hip_lib_path);
 	if (resolved.empty()) {
-		std::fprintf(stderr,
-			     "HipBackend: could not locate libamdhip64.dylib "
-			     "(install macrdna, pass --hip-lib, or set CINDER_HIP_LIB / MACRDNA_HIP_LIB / MACRDNA_HOME)\n");
+		if (!quiet) {
+			std::fprintf(stderr,
+				     "HipBackend: could not locate libamdhip64.dylib "
+				     "(install macrdna, pass --hip-lib, or set CINDER_HIP_LIB / MACRDNA_HIP_LIB / MACRDNA_HOME)\n");
+		}
 		return nullptr;
 	}
 
 	void *dl = dlopen(resolved.c_str(), RTLD_NOW | RTLD_LOCAL);
 	if (!dl) {
-		std::fprintf(stderr, "HipBackend: dlopen(%s) failed: %s\n",
-			     resolved.c_str(), dlerror());
+		if (!quiet) {
+			std::fprintf(stderr, "HipBackend: dlopen(%s) failed: %s\n",
+				     resolved.c_str(), dlerror());
+		}
 		return nullptr;
 	}
 
@@ -229,8 +233,10 @@ const HipApi *acquire_hip_api(const std::string &hip_lib_path)
 
 	hipError_t hrc = api.hipInit(0u);
 	if (hrc != kHipSuccess) {
-		std::fprintf(stderr, "HipBackend: hipInit(0) failed: %d (%s)\n",
-			     hrc, hip_err_str(&api, hrc));
+		if (!quiet) {
+			std::fprintf(stderr, "HipBackend: hipInit(0) failed: %d (%s)\n",
+				     hrc, hip_err_str(&api, hrc));
+		}
 		dlclose(dl);
 		return nullptr;
 	}
@@ -238,16 +244,20 @@ const HipApi *acquire_hip_api(const std::string &hip_lib_path)
 	int count = 0;
 	hrc = api.hipGetDeviceCount(&count);
 	if (hrc != kHipSuccess || count < 1) {
-		std::fprintf(stderr, "HipBackend: hipGetDeviceCount failed: rc=%d count=%d\n",
-			     hrc, count);
+		if (!quiet) {
+			std::fprintf(stderr, "HipBackend: hipGetDeviceCount failed: rc=%d count=%d\n",
+				     hrc, count);
+		}
 		/* Avoid dlclose() after hipInit(0) succeeded to prevent libhrx teardown races. */
 		return nullptr;
 	}
 
 	hrc = api.hipSetDevice(0);
 	if (hrc != kHipSuccess) {
-		std::fprintf(stderr, "HipBackend: hipSetDevice(0) failed: %d (%s)\n",
-			     hrc, hip_err_str(&api, hrc));
+		if (!quiet) {
+			std::fprintf(stderr, "HipBackend: hipSetDevice(0) failed: %d (%s)\n",
+				     hrc, hip_err_str(&api, hrc));
+		}
 		return nullptr;
 	}
 
@@ -1231,6 +1241,8 @@ public:
 	{
 		return state_coord_.kv_pool_stats();
 	}
+
+	bool is_portable_pure_kv() const override { return state_coord_.is_portable_pure_kv(); }
 
 	uint32_t max_slots() const override { return state_coord_.max_slots(); }
 
@@ -10507,6 +10519,25 @@ std::unique_ptr<ComputeBackend> create_hip_backend(const std::string &hip_lib_pa
 	if (backend->init(hip_lib_path, hsaco_path, extra_ops, extra_state) != 0)
 		return nullptr;
 	return backend;
+}
+
+bool probe_hip_device_vram(const std::string &hip_lib_path,
+			   uint64_t &out_total_bytes,
+			   uint64_t &out_free_bytes)
+{
+	out_total_bytes = 0u;
+	out_free_bytes  = 0u;
+	const HipApi *api = acquire_hip_api(hip_lib_path, /*quiet=*/true);
+	if (!api)
+		return false;
+	if (api->hipMemGetInfo) {
+		size_t free_b = 0u, total_b = 0u;
+		if (api->hipMemGetInfo(&free_b, &total_b) == kHipSuccess) {
+			out_total_bytes = static_cast<uint64_t>(total_b);
+			out_free_bytes  = static_cast<uint64_t>(free_b);
+		}
+	}
+	return true;
 }
 
 } /* namespace cinder */

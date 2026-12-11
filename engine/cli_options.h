@@ -125,13 +125,21 @@ inline void apply_engine_env_defaults(EngineOptions &opts)
 		opts.hip_lib_path = env_mhip;
 	if (const char *env_hsaco = std::getenv("CINDER_HSACO"); env_hsaco && env_hsaco[0] != '\0')
 		opts.hsaco_path = env_hsaco;
+	if (const char *env_pol = std::getenv("CINDER_AUTO_POLICY"); env_pol && env_pol[0] != '\0') {
+		AutoPolicy p{};
+		if (parse_auto_policy(env_pol, p))
+			opts.auto_policy = p;
+	}
+	if (const char *env_pcdir = std::getenv("CINDER_PREFIX_CACHE_DIR"); env_pcdir && env_pcdir[0] != '\0')
+		opts.prefix_cache_dir = env_pcdir;
 }
 
 struct EngineCliState {
-	bool first_gpu_set  = false;
-	bool second_gpu_set = false;
-	bool kv_type_k_set  = false;
-	bool kv_type_v_set  = false;
+	bool first_gpu_set        = false;
+	bool second_gpu_set       = false;
+	bool kv_type_k_set        = false;
+	bool kv_type_v_set        = false;
+	bool prefix_cache_dir_set = false;
 };
 
 /*
@@ -191,8 +199,28 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--mode") {
 		const char *v = require_arg("--mode");
-		if (!v || !parse_mode(v, opts.mode)) {
-			std::fprintf(stderr, "Error: invalid --mode '%s'\n", v ? v : "");
+		if (!v) {
+			std::fprintf(stderr, "Error: invalid --mode ''\n");
+			return -1;
+		}
+		if (std::strcmp(v, "auto") == 0) {
+			opts.auto_mode = true;
+			opts.mode      = ExecMode::SingleMetal;
+			return 1;
+		}
+		if (!parse_mode(v, opts.mode)) {
+			std::fprintf(stderr, "Error: invalid --mode '%s'\n", v);
+			return -1;
+		}
+		opts.auto_mode = false;
+		return 1;
+	}
+	if (arg == "--auto-policy") {
+		const char *v = require_arg("--auto-policy");
+		if (!v || !parse_auto_policy(v, opts.auto_policy)) {
+			std::fprintf(stderr,
+				     "Error: invalid --auto-policy '%s' (expected hip-first|metal-first|unified-first|metal-only)\n",
+				     v ? v : "");
 			return -1;
 		}
 		return 1;
@@ -307,6 +335,10 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--context-len" || arg == "--context") {
 		const char *v = require_arg(arg.c_str());
+		if (v && (std::strcmp(v, "auto") == 0 || std::strcmp(v, "0") == 0)) {
+			opts.context_len = 0u;
+			return 1;
+		}
 		if (!v || !parse_u32(v, opts.context_len) || opts.context_len == 0u) {
 			std::fprintf(stderr, "Error: invalid %s\n", arg.c_str());
 			return -1;
@@ -339,6 +371,42 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			return -1;
 		}
 		opts.prefix_cache_mb = mb;
+		return 1;
+	}
+	if (arg == "--prefix-cache-disk-mb") {
+		const char *v = require_arg("--prefix-cache-disk-mb");
+		uint32_t mb = 0u;
+		if (!v || !parse_u32(v, mb)) {
+			std::fprintf(stderr, "Error: invalid --prefix-cache-disk-mb\n");
+			return -1;
+		}
+		opts.prefix_cache_disk_mb = mb;
+		return 1;
+	}
+	if (arg == "--prefix-cache-dir") {
+		const char *v = require_arg("--prefix-cache-dir");
+		if (!v || v[0] == '\0') {
+			std::fprintf(stderr, "Error: invalid --prefix-cache-dir\n");
+			return -1;
+		}
+		opts.prefix_cache_dir     = v;
+		state.prefix_cache_dir_set = true;
+		return 1;
+	}
+	if (arg == "--prefix-cache-disk-writes-gb") {
+		const char *v = require_arg("--prefix-cache-disk-writes-gb");
+		if (!v || !parse_u32(v, opts.prefix_cache_disk_writes_gb)) {
+			std::fprintf(stderr, "Error: invalid --prefix-cache-disk-writes-gb\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--cache-history-spacing") {
+		const char *v = require_arg("--cache-history-spacing");
+		if (!v || !parse_u32(v, opts.cache_history_spacing)) {
+			std::fprintf(stderr, "Error: invalid --cache-history-spacing\n");
+			return -1;
+		}
 		return 1;
 	}
 	if (arg == "--kv-type") {

@@ -14,6 +14,7 @@
 #include "model_config.h"
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -54,6 +55,8 @@ public:
 	{
 		return raw_tensors_;
 	}
+	void for_each_fingerprint_source(
+		const std::function<void(const std::string &, const uint8_t *, size_t)> &fn) const;
 
 	int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const;
 

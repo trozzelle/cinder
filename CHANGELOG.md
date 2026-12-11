@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Zero-GPU Model Fit Engine & Hardware-Aware Auto Placement (`--mode auto`, `cinder info`, `cinder models --fit`):**
+  - Zero-GPU checkpoint metadata inspection (`engine/model_fit.{h,cpp}`) accounting for multi-plane weights (`TensorView::total_nbytes()`), GQA/MLA/Inkling2/QSA/DSA/DeltaNet/KDA KV and recurrent state, Apple Silicon Metal working-set budgets (`sysctlbyname`), and live AMD R9700 VRAM (`macrdna-stat --json` / quiet `probe_hip_device_vram()`).
+  - Added `--mode auto`, `--auto-policy <hip-first|metal-first|unified-first|metal-only>`, and `--estimate-only` (`--json`) across `cinder-serve` and `cinder-infer`, plus `cinder info <model>` and `cinder models --fit [--json]`.
+- **Standalone Idle Memory Release (`--idle-release`, `Phase::Dormant`, `POST /v1/memory/release`, `--port-file`):**
+  - Added `--idle-release <dur>` (`off`, seconds, `s`/`m`/`h`) and API-key-gated `POST /v1/memory/release` (`409 Conflict` when inference or Scope background jobs are active) to `cinder-serve`, transitioning idle models to `Phase::Dormant` (`GET /health` returns `200 {"status":"dormant"}`, `/scope/api/live` stays attachable) and transparently reloading on the next inference request.
+  - Added atomic `0600` `--port-file <path>` publishing after `listen()` with ownership-checked (`st_dev`/`st_ino`) cleanup on `stop()`.
+- **Device-Aware Multi-Model Router (`cinder serve --router`):**
+  - Added a zero-dependency TOML subset parser, strict `router.toml` configuration/profile loader, `DevicePoolManager` (independent Metal and R9700 VRAM pools, atomic pre-spawn reservation, single-flight loading, per-device LRU eviction, pinning, idle TTL reaping, crash recovery), and `CinderRouterServer` HTTP/SSE reverse proxy (`src/cli/cinder_{toml,router_config,device_pool,router}.{h,cpp}`).
+  - Supports OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`) and Anthropic (`/v1/messages`) forwarding with client-disconnect SSE cancellation, zero-reload `<model>:<profile>` overlays, lifecycle endpoints (`POST /v1/models/load`, `POST /v1/models/unload`, `POST /v1/memory/release`, `POST /v1/router/reload` + `SIGHUP`), `GET /v1/status`, Prometheus `GET /metrics`, and `cinder service install --router [--router-config PATH]`.
+
 ## [0.1.0] - 2026-12-06
 
 Initial public release of Cinder — zero-SIP userspace AMD RDNA 4 (`amdgpu` + `amdkfd`) runtime and heterogeneous Apple Silicon Metal 4 + AMD R9700 (`gfx1201`) LLM inference stack for macOS over Thunderbolt 5.
