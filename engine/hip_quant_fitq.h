@@ -38,6 +38,7 @@ struct FitqHipState {
 	hipFunction_t fn_moe_grouped_gu_wmma    = nullptr; /* moe_grouped_gate_up_fitq_wmma */
 	hipFunction_t fn_moe_grouped_gu_epilogue = nullptr; /* moe_grouped_gate_up_swiglu_epilogue_fitq */
 	hipFunction_t fn_moe_grouped_down_wmma  = nullptr; /* moe_grouped_down_fitq_wmma */
+	hipFunction_t fn_moe_grouped_down_acc_i32 = nullptr; /* optional moe_grouped_down_fitq_wmma_acc_i32 */
 	hipFunction_t fn_rotate_out_grouped     = nullptr; /* fitq_rotate_out_grouped */
 
 	HipQuantDeviceOps dev_ops{};

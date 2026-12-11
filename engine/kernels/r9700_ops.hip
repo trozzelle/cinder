@@ -1908,6 +1908,71 @@ extern "C" __global__ __launch_bounds__(256) void moe_ungroup_weighted_reduce(co
 	out[static_cast<uint64_t>(t) * static_cast<uint64_t>(d_model) + col] = acc;
 }
 
+/*
+ * moe_scatter_sorted_weights: sorted_weights[tok_slot_to_sorted[s]] = expert_weights[s].
+ * Grid: (ceil(n_slots / 256), 1, 1), Block: (256, 1, 1).
+ */
+extern "C" __global__ __launch_bounds__(256) void moe_scatter_sorted_weights(
+	const uint32_t *tok_slot_to_sorted,
+	const float    *expert_weights,
+	float          *sorted_weights,
+	uint32_t        n_slots)
+{
+	const uint32_t s = blockIdx.x * blockDim.x + threadIdx.x;
+	if (s >= n_slots)
+		return;
+	const uint32_t pos = tok_slot_to_sorted[s];
+	if (pos != MOE_INVALID_SORTED_IDX)
+		sorted_weights[pos] = expert_weights[s];
+}
+
+/*
+ * moe_combine_i32_to_f32: converts L3-resident fixed-point int32 accumulator acc_vram[t, col]
+ * into out[t, col], adds the rare overflow-log entries of that column (int64 fixed-point spills and
+ * unscaled floats for NaN / +-Inf / out-of-range values, which propagate to out) and zeroes acc_vram
+ * in place for the next layer. ovf_count is reset by moe_reset_ovf_count once every block has read it.
+ * The int64 spills sum exactly in any order; the float entries are summed in double, which keeps the
+ * result independent of the (atomic-claim) slot order for all but extreme magnitude spreads.
+ * Grid: (ceil(d_model / 256), n_tokens, 1), Block: (256, 1, 1).
+ */
+extern "C" __global__ __launch_bounds__(256) void moe_combine_i32_to_f32(
+	int32_t              *acc_vram,
+	const HipMoeOvfEntry *ovf_log,
+	uint32_t             *ovf_count,
+	float                *out,
+	uint32_t              n_tokens,
+	uint32_t              d_model)
+{
+	const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+	const uint32_t t   = blockIdx.y;
+	if (col >= d_model || t >= n_tokens)
+		return;
+
+	const uint32_t off      = t * d_model + col;
+	int64_t        sum      = static_cast<int64_t>(acc_vram[off]);
+	double         fp_extra = 0.0;
+	acc_vram[off]           = 0;
+
+	const uint32_t n_ovf = ovf_count[0];
+	if (__builtin_expect(n_ovf != 0u, 0)) {
+		const uint32_t lim = (n_ovf < kHipMoeOvfCap) ? n_ovf : kHipMoeOvfCap;
+		for (uint32_t i = 0u; i < lim; i++) {
+			if (ovf_log[i].off == off) {
+				sum      += ovf_log[i].val;
+				fp_extra += static_cast<double>(ovf_log[i].fp_val);
+			}
+		}
+	}
+	out[off] = static_cast<float>(static_cast<double>(sum) * kHipMoeAccInv + fp_extra);
+}
+
+/* Reset ovf_count[0] = 0 after moe_combine_i32_to_f32 finishes reading it across all blocks. */
+extern "C" __global__ __launch_bounds__(32) void moe_reset_ovf_count(uint32_t *ovf_count)
+{
+	if (threadIdx.x == 0u && blockIdx.x == 0u)
+		ovf_count[0] = 0u;
+}
+
 /* -------------------------------------------------------------------------- */
 /* 11. Qwen4Exp mHC (Low-Rank Hyper-Connections) Kernels                      */
 /* -------------------------------------------------------------------------- */

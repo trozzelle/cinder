@@ -105,9 +105,10 @@ int fitq_hip_load_functions(void *state,
 		{"moe_grouped_gate_up_swiglu_epilogue_fitq", &FitqHipState::fn_moe_grouped_gu_epilogue},
 		{"moe_grouped_down_fitq_wmma",               &FitqHipState::fn_moe_grouped_down_wmma},
 		{"fitq_rotate_out_grouped",                  &FitqHipState::fn_rotate_out_grouped},
+		{"moe_grouped_down_fitq_wmma_acc_i32",       &FitqHipState::fn_moe_grouped_down_acc_i32},
 	};
 
-	/* All 16 symbols or none: partial failure never leaves a half-populated table behind. */
+	/* All 17 symbols or none: partial failure never leaves a half-populated table behind. */
 	FitqHipState loaded{};
 	for (const auto &sp : kSpecs) {
 		const int rc = get_fn(loader_ctx, sp.name, loaded.*(sp.slot));
@@ -1082,6 +1083,27 @@ int fitq_hip_launch_moe_grouped_down(const void *state,
 	}
 
 	void *act_mm = need_rot_in ? scratch : sorted_act;
+	const HipMoeL3AccCtx *l3 = lc.moe_l3_acc;
+	if (!need_rot_out && l3 && l3->is_device_local_vram && l3->acc_i32 && l3->ovf_log && l3->ovf_count &&
+	    l3->sorted_tok_idx && l3->sorted_weights && l3->top_k > 0u && st.fn_moe_grouped_down_acc_i32) {
+		void    *sorted_tok_idx = l3->sorted_tok_idx;
+		void    *sorted_weights = l3->sorted_weights;
+		void    *acc_vram       = l3->acc_i32;
+		void    *ovf_log        = l3->ovf_log;
+		void    *ovf_count      = l3->ovf_count;
+		uint32_t top_k          = l3->top_k;
+		void *l3_mp[] = {
+			&act_mm, &da.w, &da.s, &tile_map, &tile_count_buf,
+			&sorted_tok_idx, &sorted_weights, &acc_vram, &ovf_log, &ovf_count,
+			&da.w_str, &da.s_str, &K, &R, &top_k, &da.flags, &da.rb, &da.w_words, &da.unit
+		};
+		const int lrc = lc.launch_kernel(lc.ctx, st.fn_moe_grouped_down_acc_i32, dn_tiles_n, max_tiles, 1u,
+						 kFitqThreads, 1u, 1u, 0u, l3_mp);
+		if (lrc == 0 && lc.moe_l3_acc_consumed)
+			*lc.moe_l3_acc_consumed = true;
+		return lrc;
+	}
+
 	void *mp[] = {
 		&act_mm, &da.w, &da.s, &tile_map, &tile_count_buf, &sorted_out,
 		&da.w_str, &da.s_str, &K, &R, &da.flags, &da.rb, &da.w_words, &da.unit
@@ -1090,7 +1112,6 @@ int fitq_hip_launch_moe_grouped_down(const void *state,
 					 kFitqThreads, 1u, 1u, 0u, mp);
 	if (mrc != 0)
 		return mrc;
-
 	if (need_rot_out) {
 		void *op[] = {
 			&sorted_out, &da.w, &da.so, &tile_map, &tile_count_buf,

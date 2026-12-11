@@ -40,6 +40,7 @@ struct Exl3HipState {
 	hipFunction_t fn_moe_down              = nullptr; /* moe_down_weighted_reduce_exl3 */
 	hipFunction_t fn_moe_grouped_gu_wmma   = nullptr; /* moe_grouped_gate_up_swiglu_exl3_wmma */
 	hipFunction_t fn_moe_grouped_down_wmma = nullptr; /* moe_grouped_down_exl3_wmma */
+	hipFunction_t fn_moe_grouped_down_acc_i32 = nullptr; /* optional moe_grouped_down_exl3_wmma_acc_i32 */
 	hipFunction_t fn_gemv_splitk           = nullptr; /* matmul_exl3_gemv_splitk */
 	hipFunction_t fn_splitk_reduce         = nullptr; /* matmul_exl3_splitk_reduce */
 	hipFunction_t fn_moe_down_partial      = nullptr; /* moe_down_exl3_partial */

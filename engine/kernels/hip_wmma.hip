@@ -1146,4 +1146,68 @@ __device__ __forceinline__ void hip_wmma_gemm2_block_i8_lds(int8_t       *sh_A,
 	epi(cg, cu, track_a_sum ? sh_a_sum : nullptr, wave, lane);
 }
 
+
+/* -------------------------------------------------------------------------- */
+/* L3-pinned deterministic split int32/int64 device-local atomic MoE combine  */
+/*   Strictly uses __HIP_MEMORY_SCOPE_AGENT against hipMalloc GDDR6/L3 VRAM.  */
+/*   Zero cross-PCIe / __HIP_MEMORY_SCOPE_SYSTEM atomics.                     */
+/* -------------------------------------------------------------------------- */
+
+static constexpr float    kHipMoeAccScale = 65536.0f;
+static constexpr float    kHipMoeAccInv   = 1.0f / 65536.0f;
+static constexpr float    kHipMoeFastLim8 = 268435440.0f; /* 8 * 268,435,440 < INT32_MAX */
+static constexpr uint32_t kHipMoeOvfCap   = 262144u;      /* 4 MiB sparse overflow log */
+/*
+ * Largest |scaled| logged as a fixed-point int64 spill. An output column sums at most top_k spills, so its int64
+ * total stays far below 2^63. Anything larger, and NaN / +-Inf, is logged as an unscaled float instead: casting
+ * such a value to int64_t is undefined behaviour.
+ */
+static constexpr float    kHipMoeSpillLim = 0x1.0p50f;
+
+/*
+ * One overflow-log slot: val is the fixed-point int64 spill (0 in a float slot) and fp_val the unscaled weighted
+ * value that does not fit the fixed-point range (0 in an int64 slot).
+ */
+struct alignas(16) HipMoeOvfEntry {
+	int64_t  val;
+	uint32_t off;
+	float    fp_val;
+};
+static_assert(sizeof(HipMoeOvfEntry) == 16u, "HipMoeOvfEntry must be 16 bytes");
+
+__device__ __forceinline__ float hip_moe_fast_lim(uint32_t top_k)
+{
+	return (top_k <= 8u)
+		       ? kHipMoeFastLim8
+		       : static_cast<float>((0x7fffffffu / (top_k > 1u ? top_k : 1u)) - 256u);
+}
+
+__device__ __forceinline__ void hip_moe_acc_add_i32_agent(int32_t        *acc_vram,
+							  HipMoeOvfEntry *ovf_log,
+							  uint32_t       *ovf_count,
+							  uint32_t        off,
+							  float           weighted_val,
+							  float           fast_lim)
+{
+	const float scaled = weighted_val * kHipMoeAccScale;
+	if (__builtin_expect(fabsf(scaled) <= fast_lim, 1)) {
+		const int32_t q = static_cast<int32_t>(rintf(scaled));
+		__hip_atomic_fetch_add(acc_vram + off, q, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+	} else {
+		const uint32_t slot = __hip_atomic_fetch_add(
+			ovf_count, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+		if (slot < kHipMoeOvfCap) {
+			HipMoeOvfEntry &e = ovf_log[slot];
+			if (isfinite(scaled) && fabsf(scaled) <= kHipMoeSpillLim) {
+				e.val    = static_cast<int64_t>(rintf(scaled));
+				e.fp_val = 0.0f;
+			} else {
+				e.val    = 0;
+				e.fp_val = weighted_val;
+			}
+			e.off = off;
+		}
+	}
+}
+
 #endif /* CINDER_HIP_WMMA_HIP */

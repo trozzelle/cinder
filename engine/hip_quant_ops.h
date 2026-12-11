@@ -97,10 +97,30 @@ struct HipQuantDeviceOps {
 	int  (*alloc_dev)(void *ctx, size_t nbytes, void *&out_dev)                     = nullptr;
 };
 
+
+/*
+ * Device-local VRAM L3-pinned deterministic fixed-point int32/int64 MoE combine context.
+ * INVARIANT (Thunderbolt 5 no-PCIe-atomics): every buffer pointer here MUST be allocated via
+ * device-local hipMalloc VRAM (never host-mapped DART/GTT memory), attested by is_device_local_vram.
+ */
+struct HipMoeL3AccCtx {
+	void    *acc_i32              = nullptr; /* [n_tokens, d_model] int32_t in device-local VRAM */
+	void    *ovf_log              = nullptr; /* [kMoeOvfCap] MoeOvfEntry in device-local VRAM */
+	void    *ovf_count            = nullptr; /* [1] uint32_t in device-local VRAM */
+	void    *sorted_tok_idx       = nullptr; /* [n_slots] uint32_t */
+	void    *sorted_weights       = nullptr; /* [n_slots] float */
+	uint32_t n_tokens             = 0u;
+	uint32_t top_k                = 0u;
+	bool     is_device_local_vram = false;
+};
+
 struct HipQuantLaunchCtx {
 	void *ctx              = nullptr;
 	void *dummy_buf        = nullptr;
 	MatmulPath matmul_path = MatmulPath::Auto;
+	/* Optional L3-pinned device-local VRAM atomic combine target for grouped MoE down (M <= 32). */
+	const HipMoeL3AccCtx *moe_l3_acc          = nullptr;
+	bool                 *moe_l3_acc_consumed = nullptr;
 	int (*launch_kernel)(void *ctx,
 			     hipFunction_t fn,
 			     unsigned int gx, unsigned int gy, unsigned int gz,

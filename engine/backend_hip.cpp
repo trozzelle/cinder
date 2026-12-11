@@ -2985,6 +2985,9 @@ private:
 			{"moe_group_tokens",                  &HipBackend::fn_moe_group_},
 			{"moe_gather_sorted_x",               &HipBackend::fn_moe_gather_},
 			{"moe_ungroup_weighted_reduce",       &HipBackend::fn_moe_ungroup_},
+			{"moe_scatter_sorted_weights",        &HipBackend::fn_moe_scatter_weights_},
+			{"moe_combine_i32_to_f32",            &HipBackend::fn_moe_combine_i32_},
+			{"moe_reset_ovf_count",               &HipBackend::fn_moe_reset_ovf_},
 			{"gqa_attention_paged_flash_d64",     &HipBackend::fn_gqa_paged_flash_d64_},
 			{"gqa_attention_paged_flash_d128",    &HipBackend::fn_gqa_paged_flash_d128_},
 			{"gqa_attention_paged_flash_d256",    &HipBackend::fn_gqa_paged_flash_d256_},
@@ -4224,6 +4227,14 @@ private:
 		free_dev(moe_tile_map_buf_);
 		free_dev(moe_tile_count_buf_);
 		free_dev(moe_sorted_x_buf_);
+		free_dev(moe_sorted_weights_buf_);
+		free_dev(moe_acc_i32_slab_.ptr);
+		free_dev(moe_ovf_log_slab_.ptr);
+		free_dev(moe_ovf_count_slab_.ptr);
+		moe_acc_i32_slab_   = {};
+		moe_ovf_log_slab_   = {};
+		moe_ovf_count_slab_ = {};
+		moe_l3_acc_dirty_   = false;
 		moe_group_n_local_ = 0u;
 		free_dev(shexp_gate_buf_);
 		free_dev(shexp_up_buf_);
@@ -4466,6 +4477,31 @@ private:
 			    !moe_tile_map_buf_ || !moe_tile_count_buf_ || !moe_sorted_x_buf_)
 				goto oom;
 			moe_group_n_local_ = n_local;
+			if (cfg_.d_model >= 512u) {
+				constexpr uint32_t kL3MaxTok = 32u;
+				constexpr size_t   kOvfCap   = 262144u;
+				constexpr size_t   kOvfBytes = kOvfCap * 16u; /* sizeof(HipMoeOvfEntry) */
+				const size_t       acc_bytes = static_cast<size_t>(kL3MaxTok) * cfg_.d_model * sizeof(int32_t);
+				/*
+				 * Optional slabs: any failure rolls the whole set back and grouped MoE keeps the sorted_out +
+				 * moe_ungroup_weighted_reduce path. alloc_zero_dev drains stream_ after each memset, so a
+				 * rollback never frees a slab while a memset on it is still in flight.
+				 */
+				void *sw  = alloc_dev(n_slots * sizeof(float));
+				void *acc = sw ? alloc_zero_dev(acc_bytes) : nullptr;
+				void *ovf = acc ? alloc_dev(kOvfBytes) : nullptr;
+				void *cnt = ovf ? alloc_zero_dev(sizeof(uint32_t)) : nullptr;
+				if (cnt) {
+					moe_sorted_weights_buf_ = sw;
+					moe_acc_i32_slab_       = {acc, acc_bytes, true};
+					moe_ovf_log_slab_       = {ovf, kOvfBytes, true};
+					moe_ovf_count_slab_     = {cnt, sizeof(uint32_t), true};
+				} else {
+					free_dev(sw);
+					free_dev(acc);
+					free_dev(ovf);
+				}
+			}
 		}
 
 		if (!experts_only_ && (has_any_shexp_ || (mtp_.loaded && mtp_.layer.has_shared_expert))) {
@@ -7447,7 +7483,7 @@ private:
 				    const HipExpertWeight &gate_w,
 				    const HipExpertWeight &up_w) const
 	{
-		const HipQuantLaunchCtx lc = quant_launch_ctx();
+		HipQuantLaunchCtx lc = quant_launch_ctx();
 		uint32_t top_k     = cfg_.n_experts_used;
 		uint32_t d_model   = cfg_.d_model;
 		uint32_t n_local   = lw.exp_end - lw.exp_start;
@@ -7493,12 +7529,82 @@ private:
 		if (rc != 0)
 			return rc;
 
-		/* 4. Grouped down projection -> sorted_out (aliases moe_sorted_x_buf_) */
+		/*
+		 * 4. Grouped down projection: for M <= 32 on device-local VRAM slabs (d_model >= 512),
+		 *    offer the L3-pinned deterministic fixed-point int32/int64 atomic accumulator
+		 *    (__HIP_MEMORY_SCOPE_AGENT, strictly device-local hipMalloc VRAM). Handlers that
+		 *    consume it write directly into acc_vram and we finish with moe_combine_i32_to_f32
+		 *    + moe_reset_ovf_count; otherwise fall back to sorted_out + moe_ungroup_weighted_reduce.
+		 */
+		constexpr uint32_t kL3MaxTok = 32u;
+		const bool l3_ready = (n_tokens <= kL3MaxTok && cfg_.d_model >= 512u &&
+				       moe_sorted_weights_buf_ != nullptr &&
+				       moe_acc_i32_slab_.is_device_local_vram && moe_acc_i32_slab_.ptr != nullptr &&
+				       moe_ovf_log_slab_.is_device_local_vram && moe_ovf_log_slab_.ptr != nullptr &&
+				       moe_ovf_count_slab_.is_device_local_vram && moe_ovf_count_slab_.ptr != nullptr &&
+				       fn_moe_scatter_weights_ != nullptr &&
+				       fn_moe_combine_i32_ != nullptr &&
+				       fn_moe_reset_ovf_ != nullptr);
+		HipMoeL3AccCtx l3_ctx{};
+		bool           l3_consumed = false;
+		if (l3_ready) {
+			if (moe_l3_acc_dirty_) {
+				/* A previous combine / reset launch failed after the down kernel accumulated: drop its stale sums. */
+				rc = memset_async(moe_acc_i32_slab_.ptr, 0, moe_acc_i32_slab_.bytes);
+				if (rc == 0)
+					rc = memset_async(moe_ovf_count_slab_.ptr, 0, moe_ovf_count_slab_.bytes);
+				if (rc != 0)
+					return rc;
+				moe_l3_acc_dirty_ = false;
+			}
+			void    *slot_map = moe_tok_slot_map_buf_;
+			void    *weights  = moe_exp_weights_buf_;
+			void    *sw       = moe_sorted_weights_buf_;
+			uint32_t ns       = n_slots;
+			void    *sp[]     = { &slot_map, &weights, &sw, &ns };
+			rc = launch_kernel(fn_moe_scatter_weights_, (n_slots + 255u) / 256u, 1u, 1u,
+					   256u, 1u, 1u, 0u, sp);
+			if (rc != 0)
+				return rc;
+			l3_ctx.acc_i32              = moe_acc_i32_slab_.ptr;
+			l3_ctx.ovf_log              = moe_ovf_log_slab_.ptr;
+			l3_ctx.ovf_count            = moe_ovf_count_slab_.ptr;
+			l3_ctx.sorted_tok_idx       = moe_sorted_tok_idx_buf_;
+			l3_ctx.sorted_weights       = moe_sorted_weights_buf_;
+			l3_ctx.n_tokens             = n_tokens;
+			l3_ctx.top_k                = top_k;
+			l3_ctx.is_device_local_vram = true;
+			lc.moe_l3_acc               = &l3_ctx;
+			lc.moe_l3_acc_consumed      = &l3_consumed;
+		}
+
 		rc = quant_registry_.launch_moe_grouped_down(
 			lc, moe_act_buf_, lw.ffn_down_exps, moe_tile_map_buf_, moe_tile_count_buf_,
 			moe_sorted_x_buf_, max_tiles, cfg_.d_ff_expert, d_model, n_slots);
+		/* A handler that consumed the accumulator has written into the slabs, whatever else it returned. */
+		if (l3_consumed)
+			moe_l3_acc_dirty_ = true;
 		if (rc != 0)
 			return rc;
+
+		if (l3_consumed) {
+			void *acc = moe_acc_i32_slab_.ptr;
+			void *ovf = moe_ovf_log_slab_.ptr;
+			void *cnt = moe_ovf_count_slab_.ptr;
+			void *out = out_buf;
+			void *cp[] = { &acc, &ovf, &cnt, &out, &n_tokens, &d_model };
+			rc = launch_kernel(fn_moe_combine_i32_, (d_model + 255u) / 256u, n_tokens, 1u,
+					   256u, 1u, 1u, 0u, cp);
+			if (rc != 0)
+				return rc;
+			void *rp[] = { &cnt };
+			rc = launch_kernel(fn_moe_reset_ovf_, 1u, 1u, 1u, 32u, 1u, 1u, 0u, rp);
+			if (rc != 0)
+				return rc;
+			/* Clean again only now: combine zeroed acc_i32 and the reset zeroed ovf_count. */
+			moe_l3_acc_dirty_ = false;
+			return 0;
+		}
 
 		/* 5. Deterministic weighted un-group: out[t] = sum_k w[t, k] * sorted_out[row(t, k)] */
 		void *sorted_out = moe_sorted_x_buf_;
@@ -8323,6 +8429,9 @@ private:
 	hipFunction_t fn_moe_group_         = nullptr;
 	hipFunction_t fn_moe_gather_        = nullptr;
 	hipFunction_t fn_moe_ungroup_       = nullptr;
+	hipFunction_t fn_moe_scatter_weights_ = nullptr;
+	hipFunction_t fn_moe_combine_i32_     = nullptr;
+	hipFunction_t fn_moe_reset_ovf_       = nullptr;
 	hipFunction_t fn_gqa_paged_flash_d64_      = nullptr;
 	hipFunction_t fn_gqa_paged_flash_d128_     = nullptr;
 	hipFunction_t fn_gqa_paged_flash_d256_     = nullptr;
@@ -8467,6 +8576,18 @@ private:
 	void *moe_tile_map_buf_       = nullptr; /* MoeGroupTileDesc [moe_max_group_tiles(cap, ...)] */
 	void *moe_tile_count_buf_     = nullptr; /* uint32 [1] */
 	void *moe_sorted_x_buf_       = nullptr; /* float [cap * top_k, d_model]; also sorted_out */
+	struct HipDeviceOnlySlab {
+		void  *ptr                  = nullptr;
+		size_t bytes                = 0u;
+		bool   is_device_local_vram = false;
+	};
+	void             *moe_sorted_weights_buf_ = nullptr; /* float [cap * top_k] */
+	HipDeviceOnlySlab moe_acc_i32_slab_{};               /* int32 [32, d_model] in device-local VRAM */
+	HipDeviceOnlySlab moe_ovf_log_slab_{};               /* HipMoeOvfEntry [262144] in device-local VRAM */
+	HipDeviceOnlySlab moe_ovf_count_slab_{};             /* uint32 [1] in device-local VRAM */
+	/* A down kernel accumulated into the slabs above and the combine + reset pair has not both launched since: the
+	 * slabs may hold stale sums, so the next L3 use zeroes the accumulator and the count first. */
+	mutable bool      moe_l3_acc_dirty_ = false;
 	uint32_t moe_group_n_local_   = 0u;      /* n_local the grouped scratch was sized for */
 	MatmulPath matmul_path_       = MatmulPath::Auto;
 	void *shexp_gate_buf_      = nullptr;
