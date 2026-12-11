@@ -86,6 +86,11 @@ public:
 			       std::vector<std::vector<uint8_t>> &plane_scratch,
 			       WeightBundle &out,
 			       std::string *err = nullptr) const override;
+	void for_each_fingerprint_source(
+		const std::function<void(const std::string &, const uint8_t *, size_t)> &fn) const override
+	{
+		archive_.for_each_fingerprint_source(fn);
+	}
 
 private:
 	enum class TransformKind : uint8_t {

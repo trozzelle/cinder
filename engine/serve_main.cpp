@@ -89,6 +89,10 @@ void print_usage(const char *prog)
 		"  --prefill-chunk <N>         Prefill chunk size (default: 128)\n"
 		"  --prefix-cache-slots <N>    Max prefix cache snapshots (0 disables, default: 4)\n"
 		"  --prefix-cache-mb <M>       Prefix cache host RAM cap in MiB (default: 4096)\n"
+		"  --prefix-cache-disk-mb <M>  Persistent SSD prefix cache cap in MiB (0 = off, default: 0)\n"
+		"  --prefix-cache-dir <path>   Persistent prefix cache dir (default: $CINDER_PREFIX_CACHE_DIR or ~/.cache/cinder/prefix-cache)\n"
+		"  --prefix-cache-disk-writes-gb <GB>  Rolling 24h SSD write-wear cap in GiB (0 = unlimited, default: 20)\n"
+		"  --cache-history-spacing <N> Min token spacing for superseded SSD checkpoints (0 = keep all, default: 512)\n"
 		"  --kv-type <type>            KV cache format for K and V: f16 | q8_0 | q4_0 (default: f16)\n"
 		"  --kv-type-k <type>          Override K cache format: f16 | q8_0 | q4_0\n"
 		"  --kv-type-v <type>          Override V cache format: f16 | q8_0 | q4_0\n"
@@ -241,6 +245,19 @@ int main(int argc, char **argv)
 		std::fprintf(stderr, "Error: --model is required\n");
 		print_usage(argv[0]);
 		return 2;
+	}
+	if (cli_state.prefix_cache_dir_set && sopts.engine.prefix_cache_disk_mb == 0u) {
+		std::fprintf(stderr,
+			     "[cinder-serve] warning: --prefix-cache-dir has no effect without --prefix-cache-disk-mb > 0\n");
+	}
+	if (sopts.engine.prefix_cache_disk_mb > 0u) {
+		if (sopts.engine.prefix_cache_slots == 0u || sopts.engine.prefix_cache_mb == 0u) {
+			std::fprintf(stderr,
+				     "[cinder-serve] warning: --prefix-cache-disk-mb has no effect when host-RAM prefix caching is disabled (--prefix-cache-slots 0 or --prefix-cache-mb 0)\n");
+		} else if (sopts.engine.mode == ExecMode::PrefillDecode && !sopts.engine.auto_mode) {
+			std::fprintf(stderr,
+				     "[cinder-serve] warning: --prefix-cache-disk-mb is not supported in --mode prefill-decode\n");
+		}
 	}
 	if (sopts.engine.mode == ExecMode::PrefillDecode && !sopts.engine.auto_mode) {
 		if (sopts.engine.max_batch_size > 1u) {

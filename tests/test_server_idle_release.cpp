@@ -13,6 +13,7 @@
  *   - --idle-release duration syntax
  */
 #include "json.h"
+#include "model_store.h"
 #include "scheduler.h"
 #include "server.h"
 
@@ -1131,6 +1132,381 @@ void test_failed_reload_is_reported(const fs::path &model, const fs::path &scrat
 	std::printf("[PASS] failed_reload (the waiting request gets the load error, /health reports it, wait_ready fails)\n");
 }
 
+void test_persistent_prefix_cache_across_dormant_and_restart(const fs::path &model, const fs::path &scratch)
+{
+	const fs::path cpx_dir = scratch / "prefix_cache_ssd";
+	std::error_code ec;
+	fs::remove_all(cpx_dir, ec);
+
+	auto make_chat_body = [](const char *user_msg) {
+		return std::string("{\"model\":\"idle-q35\",\"max_tokens\":4,\"temperature\":0,\"messages\":["
+				   "{\"role\":\"system\",\"content\":\"a b c d e f g h i j k l\"},"
+				   "{\"role\":\"user\",\"content\":\"") +
+		       user_msg + "\"}]}";
+	};
+
+	ServerOptions so = base_opts(model);
+	so.engine.prefix_cache_disk_mb = 32u;
+	so.engine.prefix_cache_dir     = cpx_dir.string();
+	/* Keep default cache_history_spacing (512): hybrid exact-boundary anchor must still persist! */
+	CinderServer srv1;
+	std::string err;
+	CHECK(start_ready(srv1, so, err), err);
+	const uint16_t port1 = srv1.bound_port();
+
+	const HttpResult r1 = call(port1, "POST", "/v1/chat/completions", make_chat_body("m n"));
+	CHECK(r1.status == 200, "initial chat failed: " + r1.head + " " + r1.body);
+	auto status_pc_field = [&](uint16_t p, const char *key) -> JsonValue {
+		const HttpResult st = call(p, "GET", "/v1/status");
+		if (st.status != 200)
+			return JsonValue();
+		const JsonValue  j    = parse_json(st.body);
+		const JsonValue *data = j.find("data");
+		if (!data || !data->is_array() || data->as_array().empty())
+			return JsonValue();
+		const JsonValue *v = dig(data->as_array()[0], {"cinder", "prefix_cache", key});
+		return v ? *v : JsonValue();
+	};
+	auto reply_text = [&](const HttpResult &r) -> std::string {
+		const JsonValue  j       = parse_json(r.body);
+		const JsonValue *choices = j.find("choices");
+		if (!choices || !choices->is_array() || choices->as_array().empty())
+			return {};
+		const JsonValue *c = dig(choices->as_array()[0], {"message", "content"});
+		return (c && c->is_string()) ? c->as_string() : std::string();
+	};
+
+	{
+		const JsonValue de = status_pc_field(port1, "disk_enabled");
+		const JsonValue dw = status_pc_field(port1, "disk_writes");
+		CHECK(de.is_bool() && de.as_bool(), "disk_enabled should be true");
+		CHECK(dw.is_number() && dw.as_int() == 0, "spill-on-evict must do zero active-turn disk writes");
+	}
+
+	/* Release to dormant -> flushes dirty RAM checkpoints to SSD. */
+	CHECK(release(port1).status == 200, "release failed");
+	size_t cpx_files = 0u;
+	for (const auto &entry : fs::recursive_directory_iterator(cpx_dir, ec)) {
+		if (entry.is_regular_file() && entry.path().extension() == ".cpx")
+			++cpx_files;
+	}
+	CHECK(cpx_files >= 1u, "expected flushed .cpx file(s) after entering dormant");
+
+	/* 2. Wake from dormant with shared system prompt -> must hit SSD prefix cache! */
+	const HttpResult r2 = call(port1, "POST", "/v1/chat/completions", make_chat_body("o p"));
+	CHECK(r2.status == 200, "post-dormant chat failed: " + r2.head + " " + r2.body);
+	CHECK(cached_tokens(r2) > 0, "expected cached_tokens > 0 after waking from dormant with SSD cache");
+	{
+		const JsonValue dh = status_pc_field(port1, "disk_hits");
+		CHECK(dh.is_number() && dh.as_int() >= 1, "expected disk_hits >= 1 after dormant wake");
+
+		const HttpResult met = call(port1, "GET", "/metrics");
+		CHECK(met.status == 200, "/metrics failed");
+		CHECK(met.body.find("cinder_serve_prefix_cache_disk_hits_total 1") != std::string::npos,
+		      "missing cinder_serve_prefix_cache_disk_hits_total in /metrics: " + met.body);
+		CHECK(met.body.find("cinder_serve_prefix_cache_disk_bytes ") != std::string::npos,
+		      "missing cinder_serve_prefix_cache_disk_bytes in /metrics");
+	}
+	stop_or_exit(srv1, "after persistent cache dormant wake");
+
+	/* 3. Fresh server restart on same cache dir -> must still hit SSD prefix cache! */
+	CinderServer srv2;
+	CHECK(start_ready(srv2, so, err), err);
+	const uint16_t port2 = srv2.bound_port();
+	const HttpResult r3 = call(port2, "POST", "/v1/chat/completions", make_chat_body("q r"));
+	CHECK(r3.status == 200, "post-restart chat failed: " + r3.head + " " + r3.body);
+	CHECK(cached_tokens(r3) > 0, "expected cached_tokens > 0 after full server restart");
+	{
+		const JsonValue dh = status_pc_field(port2, "disk_hits");
+		CHECK(dh.is_number() && dh.as_int() >= 1, "expected disk_hits >= 1 after full server restart");
+	}
+	stop_or_exit(srv2, "after persistent cache restart");
+
+	/* 4. Greedy output parity against a fresh disk-disabled server on the same prompt. */
+	ServerOptions ref_so = base_opts(model);
+	ref_so.engine.prefix_cache_slots   = 0u;
+	ref_so.engine.prefix_cache_disk_mb = 0u;
+	CinderServer srv_ref;
+	CHECK(start_ready(srv_ref, ref_so, err), err);
+	const HttpResult r_ref = call(srv_ref.bound_port(), "POST", "/v1/chat/completions", make_chat_body("q r"));
+	CHECK(r_ref.status == 200, "reference chat failed");
+	CHECK(reply_text(r3) == reply_text(r_ref),
+	      "SSD-restored greedy output diverged from uncached reference");
+	stop_or_exit(srv_ref, "after persistent cache parity ref");
+	std::printf("[PASS] persistent_prefix_cache_across_dormant_and_restart (dormant flush, wake hit, restart hit, parity)\n");
+}
+
+void create_tiny_pure_qwen3_dir(const fs::path &dir)
+{
+	fs::create_directories(dir);
+	const uint32_t V = 48u, D = 64u, FF = 64u, NH = 2u, NKV = 1u, HD = 32u;
+	std::mt19937 rng(9001u);
+	std::uniform_real_distribution<float> dist(-0.15f, 0.15f);
+	auto rvec = [&](size_t n) {
+		std::vector<float> r(n);
+		for (float &x : r)
+			x = dist(rng);
+		return r;
+	};
+
+	JsonValue cfg              = JsonValue::make_object();
+	cfg["model_type"]          = "qwen3";
+	cfg["vocab_size"]          = static_cast<int64_t>(V);
+	cfg["num_hidden_layers"]   = 2;
+	cfg["hidden_size"]         = static_cast<int64_t>(D);
+	cfg["intermediate_size"]   = static_cast<int64_t>(FF);
+	cfg["num_attention_heads"] = static_cast<int64_t>(NH);
+	cfg["num_key_value_heads"] = static_cast<int64_t>(NKV);
+	cfg["head_dim"]            = static_cast<int64_t>(HD);
+	cfg["rms_norm_eps"]        = 1e-6;
+	cfg["rope_theta"]          = 10000.0;
+	cfg["tie_word_embeddings"] = true;
+	write_text(dir / "config.json", json_stringify(cfg));
+
+	JsonValue vocab = JsonValue::make_object();
+	for (uint32_t i = 0u; i < V; ++i)
+		vocab["t" + std::to_string(i)] = static_cast<int64_t>(i);
+	JsonValue m   = JsonValue::make_object();
+	m["type"]     = "BPE";
+	m["vocab"]    = std::move(vocab);
+	m["merges"]   = JsonValue::make_array();
+	JsonValue dec = JsonValue::make_object();
+	dec["type"]   = "ByteLevel";
+	JsonValue tj  = JsonValue::make_object();
+	tj["model"]        = std::move(m);
+	tj["added_tokens"] = JsonValue::make_array();
+	tj["decoder"]      = std::move(dec);
+	write_text(dir / "tokenizer.json", json_stringify(tj));
+
+	std::vector<SfT> ts;
+	add_bf16(ts, "model.embed_tokens.weight", {V, D}, rvec(V * D));
+	add_bf16(ts, "model.norm.weight", {D}, std::vector<float>(D, 1.0f));
+	for (uint32_t l = 0u; l < 2u; ++l) {
+		const std::string p = "model.layers." + std::to_string(l) + ".";
+		add_bf16(ts, p + "input_layernorm.weight", {D}, std::vector<float>(D, 1.0f));
+		add_bf16(ts, p + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 1.0f));
+		add_bf16(ts, p + "self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+		add_bf16(ts, p + "self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+		add_bf16(ts, p + "self_attn.q_proj.weight", {NH * HD, D}, rvec(NH * HD * D));
+		add_bf16(ts, p + "self_attn.k_proj.weight", {NKV * HD, D}, rvec(NKV * HD * D));
+		add_bf16(ts, p + "self_attn.v_proj.weight", {NKV * HD, D}, rvec(NKV * HD * D));
+		add_bf16(ts, p + "self_attn.o_proj.weight", {D, NH * HD}, rvec(D * NH * HD));
+		add_bf16(ts, p + "mlp.gate_proj.weight", {FF, D}, rvec(FF * D));
+		add_bf16(ts, p + "mlp.up_proj.weight", {FF, D}, rvec(FF * D));
+		add_bf16(ts, p + "mlp.down_proj.weight", {D, FF}, rvec(D * FF));
+	}
+	write_sf(dir / "model.safetensors", ts);
+}
+
+void test_longer_ssd_prefix_upgrades_short_vram_match(const fs::path &scratch)
+{
+	const fs::path pure_dir = scratch / "q3_pure";
+	const fs::path cpx_dir  = scratch / "q3_cpx";
+	std::error_code ec;
+	fs::remove_all(pure_dir, ec);
+	fs::remove_all(cpx_dir, ec);
+	create_tiny_pure_qwen3_dir(pure_dir);
+
+	EngineOptions opts;
+	opts.model_path            = pure_dir.string();
+	opts.mode                  = g_exec_mode;
+	opts.context_len           = 96u; /* 6 KV blocks total: lets filler prompts evict conv_a's unique blocks */
+	opts.max_tokens            = 2u;
+	opts.max_batch_size        = 1u;
+	opts.prefill_chunk         = 64u;
+	opts.temperature           = 0.0f;
+	opts.prefix_cache_slots    = 1u; /* force eviction to SSD when conv B runs */
+	opts.prefix_cache_mb       = 64u;
+	opts.prefix_cache_disk_mb  = 32u;
+	opts.prefix_cache_dir      = cpx_dir.string();
+	opts.cache_history_spacing = 0u;
+
+	DualGpuEngine eng;
+	std::string err;
+	CHECK(eng.init(opts, &err) == 0, "pure engine init failed: " + err);
+
+	/* Shared 16-token system prompt + divergent conversation A (52 tokens) & B (24 tokens) */
+	std::vector<int32_t> sys(16u);
+	for (size_t i = 0u; i < 16u; ++i)
+		sys[i] = static_cast<int32_t>(1u + i);
+
+	std::vector<int32_t> conv_a = sys;
+	for (size_t i = 0u; i < 36u; ++i)
+		conv_a.push_back(static_cast<int32_t>(20u + (i % 10u)));
+
+	std::vector<int32_t> conv_b = sys;
+	for (size_t i = 0u; i < 8u; ++i)
+		conv_b.push_back(static_cast<int32_t>(35u + i));
+
+	RunStats st{};
+	CHECK(eng.generate(conv_a, 1u, st, nullptr, &err) == 0, "conv_a failed: " + err);
+	/* Running conv_b evicts conv_a from RAM to SSD while VRAM still holds conv_a's 3 sealed blocks (48 tokens) */
+	CHECK(eng.generate(conv_b, 1u, st, nullptr, &err) == 0, "conv_b failed: " + err);
+	CHECK(eng.prefix_cache_stats().disk_writes >= 1u, "expected conv_a to spill to SSD on RAM eviction");
+
+	/* Sub-block delta (VRAM 48 vs SSD 52, +4 < kKvBlockSize=16): keep VRAM CoW match without a cold disk load */
+	std::vector<int32_t> conv_a_sub = conv_a;
+	conv_a_sub.push_back(41);
+	RunStats st_vram{};
+	CHECK(eng.generate(conv_a_sub, 1u, st_vram, nullptr, &err) == 0, "conv_a_sub failed: " + err);
+	CHECK(st_vram.prefix_cache_hit, "expected VRAM prefix cache hit on conv_a_sub");
+	CHECK(st_vram.cached_prompt_tokens == 48u,
+	      "expected sub-block delta to stay on 48-token VRAM hit, got " +
+		      std::to_string(st_vram.cached_prompt_tokens));
+	CHECK(eng.prefix_cache_stats().disk_hits == 0u,
+	      "expected zero disk_hits when SSD gain is below one KV block");
+
+	/* Evict conv_a's unique blocks from the 6-block VRAM pool while keeping the shared 16-token sys block hot */
+	std::vector<int32_t> conv_c = sys;
+	for (size_t i = 0u; i < 48u; ++i)
+		conv_c.push_back(static_cast<int32_t>(30u + (i % 7u)));
+	std::vector<int32_t> conv_d = sys;
+	for (size_t i = 0u; i < 48u; ++i)
+		conv_d.push_back(static_cast<int32_t>(38u + (i % 7u)));
+	CHECK(eng.generate(conv_c, 1u, st, nullptr, &err) == 0, "conv_c failed: " + err);
+	CHECK(eng.generate(conv_d, 1u, st, nullptr, &err) == 0, "conv_d failed: " + err);
+
+	/* Extending conv_a: VRAM now matches only 16 tokens (sys), SSD matches >= 52 (+36 >= 16) -> must upgrade! */
+	std::vector<int32_t> conv_a_next = conv_a;
+	conv_a_next.push_back(42);
+	RunStats st_hit{};
+	CHECK(eng.generate(conv_a_next, 2u, st_hit, nullptr, &err) == 0, "conv_a_next failed: " + err);
+	CHECK(st_hit.prefix_cache_hit, "expected prefix cache hit on conv_a_next");
+	CHECK(st_hit.cached_prompt_tokens >= conv_a.size(),
+	      "expected SSD upgrade cached_prompt_tokens >= " + std::to_string(conv_a.size()) +
+	      ", got " + std::to_string(st_hit.cached_prompt_tokens));
+	CHECK(eng.prefix_cache_stats().disk_hits >= 1u, "expected disk_hits >= 1 on VRAM->SSD upgrade");
+
+	/* Reference greedy tokens with no prefix cache */
+	eng.shutdown();
+	EngineOptions ref_opts = opts;
+	ref_opts.prefix_cache_slots   = 0u;
+	ref_opts.prefix_cache_disk_mb = 0u;
+	DualGpuEngine ref_eng;
+	CHECK(ref_eng.init(ref_opts, &err) == 0, "ref engine init failed: " + err);
+	RunStats st_ref{};
+	CHECK(ref_eng.generate(conv_a_next, 2u, st_ref, nullptr, &err) == 0, "ref generate failed: " + err);
+	CHECK(st_hit.generated_ids == st_ref.generated_ids,
+	      "VRAM->SSD upgraded greedy tokens diverged from uncached reference");
+	ref_eng.shutdown();
+
+	std::printf("[PASS] longer_ssd_prefix_upgrades_short_vram_match (sub-block kept VRAM=48, upgraded SSD=%u tokens, bit-exact greedy parity)\n",
+		    st_hit.cached_prompt_tokens);
+}
+
+void test_late_layer_weight_divergence_and_path_independence(const fs::path &scratch)
+{
+	const fs::path model_a = scratch / "q3_base";
+	const fs::path model_b = scratch / "q3_late_lora";
+	const fs::path model_c = scratch / "q3_moved_copy";
+	const fs::path cpx_dir = scratch / "q3_fp_cpx";
+	std::error_code ec;
+	fs::remove_all(model_a, ec);
+	fs::remove_all(model_b, ec);
+	fs::remove_all(model_c, ec);
+	fs::remove_all(cpx_dir, ec);
+
+	create_tiny_pure_qwen3_dir(model_a);
+	fs::copy(model_a, model_b, fs::copy_options::recursive, ec);
+	CHECK(!ec, "copy model_a -> model_b failed");
+	fs::copy(model_a, model_c, fs::copy_options::recursive, ec);
+	CHECK(!ec, "copy model_a -> model_c failed");
+	/* Verify zero-copy fingerprinting enumerates raw safetensors tensors directly (same mmap
+	 * addresses across repeated calls, without materializing stacked/transformed scratch). */
+	{
+		std::unique_ptr<ModelStore> st;
+		std::string serr;
+		CHECK(open_model_store(model_a.string(), st, &serr) == 0 && st, "open_model_store(model_a): " + serr);
+		std::vector<std::pair<std::string, const uint8_t *>> pass1, pass2;
+		st->for_each_fingerprint_source([&](const std::string &name, const uint8_t *p, size_t n) {
+			if (p && n > 0u)
+				pass1.emplace_back(name, p);
+		});
+		st->for_each_fingerprint_source([&](const std::string &name, const uint8_t *p, size_t n) {
+			if (p && n > 0u)
+				pass2.emplace_back(name, p);
+		});
+		std::sort(pass1.begin(), pass1.end());
+		std::sort(pass2.begin(), pass2.end());
+		CHECK(!pass1.empty() && pass1 == pass2,
+		      "for_each_fingerprint_source must return stable zero-copy pointers");
+	}
+
+	/* Mutate bytes near the tail of model_b's safetensors file (layer 1 weights, keeping
+	 * identical tensor names, shapes, layer 0 weights, and exact file size). */
+	{
+		const fs::path sf = model_b / "model.safetensors";
+		const uint64_t fsz = fs::file_size(sf, ec);
+		CHECK(!ec && fsz > 256u, "unexpected model_b safetensors size");
+		std::fstream f(sf, std::ios::in | std::ios::out | std::ios::binary);
+		CHECK(f.good(), "failed to open model_b safetensors for late-layer edit");
+		f.seekg(static_cast<std::streamoff>(fsz - 16u));
+		char buf[16]{};
+		f.read(buf, sizeof(buf));
+		for (char &ch : buf)
+			ch ^= static_cast<char>(0x3Cu);
+		f.seekp(static_cast<std::streamoff>(fsz - 16u));
+		f.write(buf, sizeof(buf));
+		f.flush();
+	}
+
+	auto make_opts = [&](const fs::path &mpath) {
+		EngineOptions o;
+		o.model_path           = mpath.string();
+		o.mode                 = g_exec_mode;
+		o.context_len          = 128u;
+		o.max_tokens           = 2u;
+		o.max_batch_size       = 1u;
+		o.prefill_chunk        = 64u;
+		o.temperature          = 0.0f;
+		o.prefix_cache_slots   = 4u;
+		o.prefix_cache_mb      = 64u;
+		o.prefix_cache_disk_mb = 32u;
+		o.prefix_cache_dir     = cpx_dir.string();
+		return o;
+	};
+
+	std::vector<int32_t> prompt(24u);
+	for (size_t i = 0u; i < prompt.size(); ++i)
+		prompt[i] = static_cast<int32_t>(1u + i);
+	std::vector<int32_t> prompt_ext = prompt;
+	prompt_ext.push_back(30);
+
+	/* 1. Warm & flush model_a */
+	std::string err;
+	{
+		DualGpuEngine eng_a;
+		CHECK(eng_a.init(make_opts(model_a), &err) == 0, "eng_a init: " + err);
+		RunStats st{};
+		CHECK(eng_a.generate(prompt, 1u, st, nullptr, &err) == 0, "eng_a gen: " + err);
+		eng_a.shutdown();
+	}
+
+	/* 2. model_b (differing ONLY in late layer 1 weights) MUST NOT hit model_a's SSD cache! */
+	{
+		DualGpuEngine eng_b;
+		CHECK(eng_b.init(make_opts(model_b), &err) == 0, "eng_b init: " + err);
+		RunStats st{};
+		CHECK(eng_b.generate(prompt_ext, 1u, st, nullptr, &err) == 0, "eng_b gen: " + err);
+		CHECK(eng_b.prefix_cache_stats().disk_hits == 0u,
+		      "late-layer modified model must NOT share namespace with base model");
+		eng_b.shutdown();
+	}
+
+	/* 3. model_c (identical weights at a different path) MUST share model_a's SSD namespace! */
+	{
+		DualGpuEngine eng_c;
+		CHECK(eng_c.init(make_opts(model_c), &err) == 0, "eng_c init: " + err);
+		RunStats st{};
+		CHECK(eng_c.generate(prompt_ext, 1u, st, nullptr, &err) == 0, "eng_c gen: " + err);
+		CHECK(eng_c.prefix_cache_stats().disk_hits >= 1u && st.cached_prompt_tokens >= prompt.size(),
+		      "identical model at moved path must hit SSD prefix cache");
+		eng_c.shutdown();
+	}
+
+	std::printf("[PASS] late_layer_weight_divergence_and_path_independence (late-layer isolated, moved copy hit)\n");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -1173,6 +1549,9 @@ int main(int argc, char **argv)
 	test_stop_during_wake(model);
 	test_requests_race_release_loop(model);
 	test_failed_reload_is_reported(model, tmp_dir);
+	test_persistent_prefix_cache_across_dormant_and_restart(model, tmp_dir);
+	test_longer_ssd_prefix_upgrades_short_vram_match(tmp_dir);
+	test_late_layer_weight_divergence_and_path_independence(tmp_dir);
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_server_idle_release: %d FAILURES\n", g_fails);

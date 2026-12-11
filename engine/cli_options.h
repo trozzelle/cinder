@@ -121,13 +121,16 @@ inline void apply_engine_env_defaults(EngineOptions &opts)
 		if (parse_auto_policy(env_pol, p))
 			opts.auto_policy = p;
 	}
+	if (const char *env_pcdir = std::getenv("CINDER_PREFIX_CACHE_DIR"); env_pcdir && env_pcdir[0] != '\0')
+		opts.prefix_cache_dir = env_pcdir;
 }
 
 struct EngineCliState {
-	bool first_gpu_set  = false;
-	bool second_gpu_set = false;
-	bool kv_type_k_set  = false;
-	bool kv_type_v_set  = false;
+	bool first_gpu_set        = false;
+	bool second_gpu_set       = false;
+	bool kv_type_k_set        = false;
+	bool kv_type_v_set        = false;
+	bool prefix_cache_dir_set = false;
 };
 
 /*
@@ -338,6 +341,42 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			return -1;
 		}
 		opts.prefix_cache_mb = mb;
+		return 1;
+	}
+	if (arg == "--prefix-cache-disk-mb") {
+		const char *v = require_arg("--prefix-cache-disk-mb");
+		uint32_t mb = 0u;
+		if (!v || !parse_u32(v, mb)) {
+			std::fprintf(stderr, "Error: invalid --prefix-cache-disk-mb\n");
+			return -1;
+		}
+		opts.prefix_cache_disk_mb = mb;
+		return 1;
+	}
+	if (arg == "--prefix-cache-dir") {
+		const char *v = require_arg("--prefix-cache-dir");
+		if (!v || v[0] == '\0') {
+			std::fprintf(stderr, "Error: invalid --prefix-cache-dir\n");
+			return -1;
+		}
+		opts.prefix_cache_dir     = v;
+		state.prefix_cache_dir_set = true;
+		return 1;
+	}
+	if (arg == "--prefix-cache-disk-writes-gb") {
+		const char *v = require_arg("--prefix-cache-disk-writes-gb");
+		if (!v || !parse_u32(v, opts.prefix_cache_disk_writes_gb)) {
+			std::fprintf(stderr, "Error: invalid --prefix-cache-disk-writes-gb\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--cache-history-spacing") {
+		const char *v = require_arg("--cache-history-spacing");
+		if (!v || !parse_u32(v, opts.cache_history_spacing)) {
+			std::fprintf(stderr, "Error: invalid --cache-history-spacing\n");
+			return -1;
+		}
 		return 1;
 	}
 	if (arg == "--kv-type") {

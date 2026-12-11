@@ -1488,6 +1488,61 @@ void test_child_args()
 	std::printf("  [PASS] build_child_serve_args: explicit placement flags, router-owned flags, overrides\n");
 }
 
+void test_child_args_disk_prefix_cache()
+{
+	FitPlan plan;
+	plan.chosen_mode          = FitExecMode::SingleMetal;
+	plan.resolved_context_len = 4096u;
+	auto has_flag = [](const std::vector<std::string> &args, const char *flag) {
+		return std::find(args.begin(), args.end(), flag) != args.end();
+	};
+	auto has_any_disk_flag = [&](const std::vector<std::string> &args) {
+		return has_flag(args, "--prefix-cache-disk-mb") || has_flag(args, "--prefix-cache-dir") ||
+		       has_flag(args, "--prefix-cache-disk-writes-gb") || has_flag(args, "--cache-history-spacing");
+	};
+
+	RouterModelConfig m;
+	m.id         = "qwen";
+	m.model_path = "/models/qwen.gguf";
+
+	/* Unset: no flag reaches the child. */
+	CHECK(!has_any_disk_flag(build_child_serve_args(m, plan, "/p")));
+
+	/* Explicit zero opts out: the companion knobs are not forwarded either. */
+	m.prefix_cache_disk_mb          = 0u;
+	m.prefix_cache_dir              = "/ssd/cinder";
+	m.prefix_cache_disk_writes_gb   = 10u;
+	m.cache_history_spacing         = 256u;
+	CHECK(!has_any_disk_flag(build_child_serve_args(m, plan, "/p")));
+
+	/* Enabled with every knob set. */
+	m.prefix_cache_disk_mb = 4096u;
+	const std::vector<std::string> full = build_child_serve_args(m, plan, "/p");
+	CHECK_STR(flag_value(full, "--prefix-cache-disk-mb"), "4096");
+	CHECK_STR(flag_value(full, "--prefix-cache-dir"), "/ssd/cinder");
+	CHECK_STR(flag_value(full, "--prefix-cache-disk-writes-gb"), "10");
+	CHECK_STR(flag_value(full, "--cache-history-spacing"), "256");
+
+	/* Unlimited writes and keep-all spacing are explicit zeros, still forwarded. */
+	m.prefix_cache_disk_writes_gb = 0u;
+	m.cache_history_spacing       = 0u;
+	const std::vector<std::string> zeros = build_child_serve_args(m, plan, "/p");
+	CHECK_STR(flag_value(zeros, "--prefix-cache-disk-writes-gb"), "0");
+	CHECK_STR(flag_value(zeros, "--cache-history-spacing"), "0");
+
+	/* Only the cap: the engine defaults (directory, wear cap, spacing) apply. */
+	RouterModelConfig bare;
+	bare.id                   = "b";
+	bare.model_path           = "/m";
+	bare.prefix_cache_disk_mb = 1024u;
+	const std::vector<std::string> only_cap = build_child_serve_args(bare, plan, "/p");
+	CHECK_STR(flag_value(only_cap, "--prefix-cache-disk-mb"), "1024");
+	CHECK(!has_flag(only_cap, "--prefix-cache-dir") && !has_flag(only_cap, "--prefix-cache-disk-writes-gb") &&
+	      !has_flag(only_cap, "--cache-history-spacing"));
+
+	std::printf("  [PASS] build_child_serve_args: SSD prefix cache flags only when enabled\n");
+}
+
 void test_runtime_files()
 {
 	/* A sanitized prefix of the id plus a hash of the exact id: ids that differ only in case (which
@@ -1916,6 +1971,7 @@ int main(int argc, char **argv)
 	test_reload_respects_live_pins();
 	test_lease_generations_survive_readd();
 	test_child_args();
+	test_child_args_disk_prefix_cache();
 	test_runtime_files();
 	test_posix_child_ops();
 	std::printf("[PASS] test_device_pool: device-aware pool, eviction, pinning, TTL, crash recovery, POSIX child ops\n");

@@ -75,6 +75,11 @@ struct RouterModelConfig {
 	std::optional<KvCacheType>  kv_type_v;
 	std::optional<uint32_t>     max_batch_size;
 	std::optional<uint32_t>     prefix_cache_mb;
+	std::optional<bool>         prefix_cache_disk;            /* false opts this model out of [router] prefix_cache_disk_mb */
+	std::optional<uint32_t>     prefix_cache_disk_mb;         /* inherited from [router] when enabled; 0 / unset = off */
+	std::string                 prefix_cache_dir;             /* inherited from [router]; "" = engine default directory */
+	std::optional<uint32_t>     prefix_cache_disk_writes_gb;  /* inherited from [router]; 0 = unlimited */
+	std::optional<uint32_t>     cache_history_spacing;        /* min token spacing of retained checkpoints; 0 = keep all */
 	std::optional<uint32_t>     prefix_cache_slots;
 	std::optional<uint32_t>     split_layer;  /* explicit layer-split only; 0 = let the planner choose */
 	std::optional<double>       expert_ratio; /* explicit expert-split only; 0 = let the planner choose */
@@ -108,6 +113,10 @@ struct RouterConfig {
 	uint32_t    load_wait_timeout_sec = 60u;  /* how long a request may wait for capacity or a load */
 	uint32_t    shutdown_timeout_sec  = 10u;
 	std::string models_dir;                   /* cache directory used for resolution and discovery */
+	uint32_t    prefix_cache_disk_mb  = 0u;   /* router-wide SSD prefix cache cap (MiB); 0 = disabled */
+	std::string prefix_cache_dir;             /* router-wide SSD prefix cache directory; "" = engine default */
+	uint32_t    prefix_cache_disk_writes_gb = 20u; /* router-wide rolling 24h SSD write cap (GiB); 0 = unlimited */
+	uint32_t    cache_history_spacing = 512u; /* default checkpoint spacing (tokens); 0 = keep all */
 	std::string config_path;                  /* source file ("" for the zero-config defaults) */
 
 	/* Explicit [[models]] entries in file order, then discovered cache entries sorted by id. */
@@ -120,10 +129,11 @@ struct RouterConfig {
  * Validation is strict and fails on the first problem with "<toml_path>:<line>: <reason>":
  *   - unknown keys, wrong value types, out-of-range numbers, malformed durations / enums
  *   - invalid or duplicate names across every `id`, alias and synthesized `<name>:<profile>`
- *   - router-owned or placement flags inside `extra_args` (--host, --port, --port-file, --api-key,
- *     --cors-origin, --model, --model-alias, --idle-release, plus the flags the pool derives its
- *     memory reservations from, e.g. --mode / --context-len / --kv-type) and entries holding
- *     control characters
+ *   - router-owned, placement, or SSD prefix-cache flags inside `extra_args` (--host, --port,
+ *     --port-file, --api-key, --cors-origin, --model, --model-alias, --idle-release,
+ *     --prefix-cache-disk-mb, --prefix-cache-dir, --prefix-cache-disk-writes-gb,
+ *     --cache-history-spacing, plus the flags the pool derives its memory reservations from,
+ *     e.g. --mode / --context-len / --kv-type) and entries holding control characters
  *   - local model paths that do not exist (relative `./` and `../` paths resolve against the
  *     directory of `toml_path`; other bare names are looked up next to `toml_path`, then in
  *     `models_dir` - never in the working directory) and cached / Hugging Face references that

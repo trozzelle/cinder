@@ -36,10 +36,25 @@ Common server flags:
 | `--kv-pool-tokens <N>` | `0` (auto) | Paged KV pool capacity per backend in tokens. |
 | `--prefix-cache-slots <N>` | `4` | Host-RAM prefix cache snapshots (`0` disables). |
 | `--prefix-cache-mb <M>` | `4096` | Host-RAM prefix cache cap in MiB. |
+| `--prefix-cache-disk-mb <M>` | `0` (off) | Opt-in persistent SSD prefix cache cap in MiB (`0` disables). See [Persistent SSD Prefix Cache](#persistent-ssd-prefix-cache). |
+| `--prefix-cache-dir <path>` | `$CINDER_PREFIX_CACHE_DIR` or `~/.cache/cinder/prefix-cache` | Directory for `.cpx` snapshot files (`0700` directory, `0600` files). |
+| `--prefix-cache-disk-writes-gb <GB>` | `20` | Rolling 24-hour SSD write cap in GiB (`0` = unlimited). |
+| `--cache-history-spacing <N>` | `512` | Minimum token spacing for retaining superseded checkpoints of a conversation on SSD (`0` keeps all). |
 | `--reasoning-format <fmt>` | `auto` | `<think>` reasoning parser (`auto`, `deepseek`, `none`). |
 | `--default-enable-thinking <bool>` | `true` | Default thinking toggle when omitted by client. |
 
 Run `cinder serve --help` for the complete flag list.
+
+### Persistent SSD Prefix Cache
+
+With `--prefix-cache-disk-mb <M>` greater than `0`, prefix snapshots survive process restarts and router model eviction. The cache is off by default.
+
+- **Write policy & preconditions:** Normal non-evicting turns perform zero disk I/O. Snapshots are spilled synchronously on the engine thread when evicted from the host-RAM prefix cache, cold SSD hits are read and checksum-verified on admission, and remaining dirty snapshots are flushed when the server goes dormant (`--idle-release` or `POST /v1/memory/release`) or on clean `SIGTERM` shutdown (including router model eviction) with a 5-second flush budget after GPU memory is released (checked between entries; an in-flight snapshot write runs to completion). Requires host-RAM prefix caching (`--prefix-cache-slots > 0` and `--prefix-cache-mb > 0`) and is not used in `--mode prefill-decode`. Writes stop for the rest of the rolling 24-hour window once `--prefix-cache-disk-writes-gb` is reached, and oldest entries are evicted across namespaces to stay under `--prefix-cache-disk-mb`.
+- **History spacing:** For pure-attention models (where a longer snapshot can serve shorter partial prefixes), superseded checkpoints within `--cache-history-spacing` tokens of a longer persisted checkpoint are skipped. Hybrid/recurrent, PLE, QSA/DSA, Inkling 2, and speculative topologies require exact checkpoint boundaries and retain anchor checkpoints regardless of `--cache-history-spacing`.
+- **Portability:** Single-backend, pure-attention models (no recurrent, sparse-attention, per-layer-embedding, MTP, or Inkling 2 state) share one cache namespace across Metal, R9700 HIP, and CPU, so a prompt cached on one backend is reused on another. Hybrid/recurrent models and split or speculative modes only reuse snapshots from the same model, topology, and backend.
+- **Observability:** `GET /v1/status` reports `cinder.prefix_cache.disk_enabled`, `disk_entries`, `disk_bytes`, `disk_hits`, `disk_writes`, `disk_bytes_written`, `disk_evictions`, `disk_write_budget_skips`, and `disk_corrupt_purges`. `GET /metrics` adds `cinder_serve_prefix_cache_disk_hits_total`, `cinder_serve_prefix_cache_disk_bytes`, `cinder_serve_prefix_cache_disk_writes_total`, and `cinder_serve_prefix_cache_disk_bytes_written_total`.
+- **Router:** The same settings are available as `router.toml` keys; see [docs/CLI.md](CLI.md#router-prefix-cache-settings-routertoml).
+- **Privacy:** `.cpx` files store exact prompt and generated token IDs alongside KV/recurrent state; see [SECURITY.md](../SECURITY.md).
 
 ## Endpoints
 
