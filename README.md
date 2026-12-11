@@ -194,6 +194,7 @@ Common `cinder serve` options (run `cinder serve --help` or see [docs/SERVER.md]
 | `--kv-pool-tokens <N>` | `0` (auto) | Paged KV pool capacity per backend in tokens |
 | `--max-batch-size <N>` | `4` | Concurrent batch slots (`1..16`; `1` for `prefill-decode`) |
 | `--prefix-cache-mb <M>` | `4096` | Host-RAM prefix cache cap in MiB (`--prefix-cache-slots 0` disables) |
+| `--prefix-cache-disk-mb <M>` | `0` (off) | Opt-in persistent SSD prefix cache cap in MiB; spills evicted host-RAM snapshots to disk so long prompts survive restarts and router model eviction (`router.toml`: `prefix_cache_disk_mb`) |
 | `--api-key <secret>` | `$CINDER_API_KEY` | Require `Authorization: Bearer` or `X-Api-Key` (prefer `$CINDER_API_KEY`) |
 | `--cors-origin <origins>` | loopback only | Explicit browser CORS origins for `/v1/*` (never applies to `/scope/*`) |
 

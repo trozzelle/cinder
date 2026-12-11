@@ -1097,6 +1097,15 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m,
 		add("--prefix-cache-mb", std::to_string(*m.prefix_cache_mb));
 	if (m.prefix_cache_slots)
 		add("--prefix-cache-slots", std::to_string(*m.prefix_cache_slots));
+	if (m.prefix_cache_disk_mb && *m.prefix_cache_disk_mb > 0u) {
+		add("--prefix-cache-disk-mb", std::to_string(*m.prefix_cache_disk_mb));
+		if (!m.prefix_cache_dir.empty())
+			add("--prefix-cache-dir", m.prefix_cache_dir);
+		if (m.prefix_cache_disk_writes_gb)
+			add("--prefix-cache-disk-writes-gb", std::to_string(*m.prefix_cache_disk_writes_gb));
+		if (m.cache_history_spacing)
+			add("--cache-history-spacing", std::to_string(*m.cache_history_spacing));
+	}
 	if (m.prefill_gpu)
 		add("--prefill-gpu", fit_gpu_choice_name(*m.prefill_gpu));
 	if (m.decode_gpu)

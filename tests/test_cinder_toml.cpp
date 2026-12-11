@@ -905,6 +905,133 @@ void test_router_config_forbidden_extra_args()
 	std::printf("  [PASS] router config: router-owned and placement flags rejected in extra_args\n");
 }
 
+void test_router_config_disk_prefix_cache()
+{
+	unsetenv("CINDER_AUTO_POLICY");
+	ConfigFixture fx;
+	write_file(fx.td.at("conf/m.gguf"), "gguf");
+	const std::string cached = make_cached_model(fx.models_dir, "owner--cached-a", "owner/cached-a");
+	(void)cached;
+	const std::string model_a = "[[models]]\nid = \"a\"\nmodel = \"./m.gguf\"\n";
+	RouterConfig      cfg;
+	std::string       err;
+
+	/* Off by default: nothing is set on any model, and the router-wide defaults are documented ones. */
+	CHECK(fx.load(model_a, cfg, err) == 0);
+	CHECK(cfg.prefix_cache_disk_mb == 0u && cfg.prefix_cache_dir.empty());
+	CHECK(cfg.prefix_cache_disk_writes_gb == 20u && cfg.cache_history_spacing == 512u);
+	CHECK(cfg.models.size() == 2u);
+	for (const auto &m : cfg.models) {
+		CHECK(!m.prefix_cache_disk_mb.has_value() && m.prefix_cache_dir.empty());
+		CHECK(!m.prefix_cache_disk_writes_gb.has_value() && !m.cache_history_spacing.has_value());
+	}
+
+	/* Tuning keys alone never enable the cache or leak onto models. */
+	CHECK(fx.load("[router]\nprefix_cache_disk_writes_gb = 5\ncache_history_spacing = 64\n" + model_a, cfg, err) == 0);
+	CHECK(cfg.prefix_cache_disk_writes_gb == 5u && cfg.cache_history_spacing == 64u);
+	for (const auto &m : cfg.models) {
+		CHECK(!m.prefix_cache_disk_mb.has_value() && !m.prefix_cache_disk_writes_gb.has_value() &&
+		      !m.cache_history_spacing.has_value());
+	}
+
+	/* [router] defaults reach explicit and discovered models; per-model values win. */
+	const std::string dir = fx.td.at("ssd/prefix");
+	CHECK(fx.load("[router]\nprefix_cache_disk_mb = 2048\nprefix_cache_dir = \"" + dir +
+			      "\"\nprefix_cache_disk_writes_gb = 0\ncache_history_spacing = 1024\n" + model_a +
+			      "\n[[models]]\nid = \"b\"\nmodel = \"./m.gguf\"\nprefix_cache_disk_mb = 64\n"
+			      "cache_history_spacing = 0\n\n[[models]]\nid = \"off\"\nmodel = \"./m.gguf\"\n"
+			      "prefix_cache_disk_mb = 0\n",
+		      cfg, err) == 0);
+	CHECK(cfg.prefix_cache_disk_mb == 2048u && cfg.prefix_cache_dir == dir);
+	CHECK(cfg.prefix_cache_disk_writes_gb == 0u && cfg.cache_history_spacing == 1024u);
+	CHECK(cfg.models.size() == 4u);
+	const RouterModelConfig *a   = find_model(cfg, "a");
+	const RouterModelConfig *b   = find_model(cfg, "b");
+	const RouterModelConfig *off = find_model(cfg, "off");
+	const RouterModelConfig *dis = find_model(cfg, "owner/cached-a");
+	CHECK(a && b && off && dis && dis->discovered);
+	for (const RouterModelConfig *m : {a, dis}) {
+		CHECK(m->prefix_cache_disk_mb && *m->prefix_cache_disk_mb == 2048u);
+		CHECK_STR(m->prefix_cache_dir, dir);
+		CHECK(m->prefix_cache_disk_writes_gb && *m->prefix_cache_disk_writes_gb == 0u);
+		CHECK(m->cache_history_spacing && *m->cache_history_spacing == 1024u);
+	}
+	CHECK(b->prefix_cache_disk_mb && *b->prefix_cache_disk_mb == 64u); /* own cap, router dir / wear cap */
+	CHECK_STR(b->prefix_cache_dir, dir);
+	CHECK(b->prefix_cache_disk_writes_gb && *b->prefix_cache_disk_writes_gb == 0u);
+	CHECK(b->cache_history_spacing && *b->cache_history_spacing == 0u); /* own spacing: keep all */
+	CHECK(off->prefix_cache_disk_mb && *off->prefix_cache_disk_mb == 0u); /* opted out */
+	CHECK(off->prefix_cache_dir.empty() && !off->prefix_cache_disk_writes_gb.has_value() &&
+	      !off->cache_history_spacing.has_value());
+
+	/* Without a router directory the engine default applies; the wear cap and spacing defaults
+	 * still propagate to enabled models. */
+	CHECK(fx.load("[router]\nprefix_cache_disk_mb = 1\n" + model_a, cfg, err) == 0);
+	const RouterModelConfig *dflt = find_model(cfg, "a");
+	CHECK(dflt && dflt->prefix_cache_dir.empty());
+	CHECK(*dflt->prefix_cache_disk_writes_gb == 20u && *dflt->cache_history_spacing == 512u);
+
+	/* UINT32_MAX is accepted. */
+	CHECK(fx.load("[router]\nprefix_cache_disk_mb = 4294967295\n" + model_a, cfg, err) == 0);
+	CHECK(*find_model(cfg, "a")->prefix_cache_disk_mb == UINT32_MAX);
+
+	/* "~/" expands through $HOME. */
+	const char *old_home_c = std::getenv("HOME");
+	const std::string old_home = old_home_c ? old_home_c : "";
+	setenv("HOME", "/home/tester", 1);
+	CHECK(fx.load("[router]\nprefix_cache_dir = \"~/cache/pfx\"\nprefix_cache_disk_mb = 8\n" + model_a, cfg, err) == 0);
+	CHECK_STR(cfg.prefix_cache_dir, "/home/tester/cache/pfx");
+	CHECK_STR(find_model(cfg, "a")->prefix_cache_dir, "/home/tester/cache/pfx");
+	unsetenv("HOME");
+	expect_config_error(fx, "[router]\nprefix_cache_dir = \"~/x\"\n", -EINVAL,
+			    "2: 'prefix_cache_dir' '~/x': cannot expand '~' because $HOME is not set");
+	if (old_home_c)
+		setenv("HOME", old_home.c_str(), 1);
+
+	/* Invalid values. */
+	expect_config_error(fx, "[router]\nprefix_cache_dir = \"\"\n", -EINVAL,
+			    "2: 'prefix_cache_dir' must be a non-empty string without control characters");
+	expect_config_error(fx, "[router]\nprefix_cache_dir = 5\n", -EINVAL,
+			    "2: 'prefix_cache_dir' must be a non-empty string without control characters");
+	expect_config_error(fx, "[router]\nprefix_cache_dir = \"/a\\tb\"\n", -EINVAL,
+			    "2: 'prefix_cache_dir' must be a non-empty string without control characters");
+	expect_config_error(fx, "[router]\nprefix_cache_dir = \"/a\\u007fb\"\n", -EINVAL,
+			    "2: 'prefix_cache_dir' must be a non-empty string without control characters");
+	expect_config_error(fx, "[router]\nprefix_cache_disk_mb = -1\n", -EINVAL,
+			    "2: 'prefix_cache_disk_mb' must be an integer between 0 and 4294967295");
+	expect_config_error(fx, "[router]\nprefix_cache_disk_writes_gb = 4294967296\n", -EINVAL,
+			    "2: 'prefix_cache_disk_writes_gb' must be an integer between 0 and 4294967295");
+	expect_config_error(fx, "[router]\ncache_history_spacing = \"512\"\n", -EINVAL,
+			    "2: 'cache_history_spacing' must be an integer between 0 and 4294967295");
+	expect_config_error(fx, model_a + "prefix_cache_disk_mb = 1.5\n", -EINVAL,
+			    "4: 'prefix_cache_disk_mb' must be an integer between 0 and 4294967295");
+	expect_config_error(fx, model_a + "cache_history_spacing = -3\n", -EINVAL,
+			    "4: 'cache_history_spacing' must be an integer between 0 and 4294967295");
+	/* The directory and wear cap are router-wide only. */
+	expect_config_error(fx, model_a + "prefix_cache_dir = \"/x\"\n", -EINVAL,
+			    "4: unknown key 'prefix_cache_dir' in [[models]]");
+	expect_config_error(fx, model_a + "prefix_cache_disk_writes_gb = 1\n", -EINVAL,
+			    "4: unknown key 'prefix_cache_disk_writes_gb' in [[models]]");
+
+	/* The dedicated flags cannot be smuggled through extra_args (either spelling). */
+	const std::pair<const char *, const char *> reserved[] = {
+		{"--prefix-cache-disk-mb", "prefix_cache_disk_mb"},
+		{"--prefix-cache-dir", "prefix_cache_dir"},
+		{"--prefix-cache-disk-writes-gb", "prefix_cache_disk_writes_gb"},
+		{"--cache-history-spacing", "cache_history_spacing"},
+	};
+	for (const auto &r : reserved) {
+		const std::string want = std::string("4: extra_args must not contain '") + r.first +
+					 "': set it with the '" + r.second + "' key instead";
+		expect_config_error(fx, model_a + "extra_args = [\"" + r.first + "\", \"1\"]\n", -EINVAL, want);
+		expect_config_error(fx, model_a + "extra_args = [\"" + r.first + "=1\"]\n", -EINVAL, want);
+	}
+	/* The in-memory prefix cache flags keep their dedicated keys and stay unaffected. */
+	CHECK(fx.load(model_a + "extra_args = [\"--prefix-cache-mb\", \"16\"]\n", cfg, err) == 0);
+
+	std::printf("  [PASS] router config: SSD prefix cache keys, inheritance, opt-out, validation\n");
+}
+
 void test_router_config_model_resolution()
 {
 	ConfigFixture fx;
@@ -1314,6 +1441,7 @@ int main()
 	test_router_config_syntax_and_types();
 	test_router_config_names_and_duplicates();
 	test_router_config_forbidden_extra_args();
+	test_router_config_disk_prefix_cache();
 	test_router_config_model_resolution();
 	test_resolve_model_name();
 	test_overlay_openai();

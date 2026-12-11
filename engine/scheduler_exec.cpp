@@ -1472,6 +1472,9 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 	 * 1. Pure-attention models: attempt zero-copy 0 ms in-VRAM CoW prefix block
 	 *    pinning first (works even when host-RAM PrefixCache is disabled).
 	 */
+	uint32_t vram_matched_kv  = 0u;
+	uint32_t vram_pinned_pri  = 0u;
+	uint32_t vram_pinned_sec  = 0u;
 	if (!is_hybrid && prompt_len > kKvBlockSize && (pri_has_kv || sec_has_kv)) {
 		const uint32_t max_match = prompt_len - 1u;
 		uint32_t matched_pri = 0u;
@@ -1498,20 +1501,43 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 			matched_kv = matched_sec;
 		}
 		if (matched_kv > 0u) {
-			slot.stats.prefix_cache_hit     = true;
-			slot.stats.cached_prompt_tokens = matched_kv;
-			return matched_kv;
+			const uint32_t cached_peek =
+				(eng_.prefix_cache_ && eng_.prefix_cache_->enabled())
+					? eng_.prefix_cache_->peek_best_match_len(prompt_ids, false, require_sec)
+					: 0u;
+			if (cached_peek <= matched_kv) {
+				slot.stats.prefix_cache_hit     = true;
+				slot.stats.cached_prompt_tokens = matched_kv;
+				return matched_kv;
+			}
+			/* A longer RAM/SSD snapshot exists: keep these pinned VRAM blocks so
+			 * restore_state_snapshot_slot skips re-copying them, and fall back to
+			 * matched_kv if the cold snapshot disappears before load. */
+			vram_matched_kv = matched_kv;
+			vram_pinned_pri = pri_has_kv ? matched_kv : 0u;
+			vram_pinned_sec = sec_has_kv ? matched_kv : 0u;
 		}
 	}
 
-	/* 2. Host-RAM PrefixCache lookup (hybrid recurrent state or pure-attention cold fallback) */
-	if (!eng_.prefix_cache_ || !eng_.prefix_cache_->enabled())
+	/* 2. Host-RAM / Persistent SSD PrefixCache lookup */
+	if (!eng_.prefix_cache_ || !eng_.prefix_cache_->enabled()) {
+		if (vram_matched_kv > 0u) {
+			slot.stats.prefix_cache_hit     = true;
+			slot.stats.cached_prompt_tokens = vram_matched_kv;
+			return vram_matched_kv;
+		}
 		return 0u;
+	}
 
 	uint32_t cached_len = 0u;
 	std::shared_ptr<const PrefixCacheEntry> hit = eng_.prefix_cache_->find_best_match(
 		prompt_ids, is_hybrid, cached_len, require_sec);
-	if (!hit || cached_len == 0u) {
+	if (!hit || cached_len <= vram_matched_kv) {
+		if (vram_matched_kv > 0u) {
+			slot.stats.prefix_cache_hit     = true;
+			slot.stats.cached_prompt_tokens = vram_matched_kv;
+			return vram_matched_kv;
+		}
 		if (record_miss)
 			eng_.prefix_cache_->record_miss();
 		return 0u;
@@ -1522,18 +1548,24 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 		(eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t));
 	if ((require_sec && hit->secondary_snap.empty()) ||
 	    (is_mtp_spec && hit->secondary_snap.mtp_boundary_h.size() != expected_h_row_bytes)) {
+		if (vram_matched_kv > 0u) {
+			slot.stats.prefix_cache_hit     = true;
+			slot.stats.cached_prompt_tokens = vram_matched_kv;
+			return vram_matched_kv;
+		}
 		if (record_miss)
 			eng_.prefix_cache_->record_miss();
 		return 0u;
 	}
 
 	/*
-	 * For hybrid models, pin any warm/active full 16-token KV blocks up to
-	 * (cached_len & ~15) so restore_state_snapshot_slot skips copying them.
+	 * Pin any warm/active full 16-token KV blocks up to (cached_len & ~15) so
+	 * restore_state_snapshot_slot skips copying them (pure-attention longer-match
+	 * upgrades reuse vram_pinned_pri / vram_pinned_sec directly).
 	 */
 	const uint32_t full_limit = cached_len & ~(kKvBlockSize - 1u);
-	uint32_t pinned_pri = 0u;
-	uint32_t pinned_sec = 0u;
+	uint32_t pinned_pri = vram_pinned_pri;
+	uint32_t pinned_sec = vram_pinned_sec;
 	if (is_hybrid && full_limit > 0u) {
 		if (pri_has_kv && eng_.primary_->bind_thread() == 0)
 			(void)eng_.primary_->match_and_pin_prefix_blocks(
@@ -1547,7 +1579,7 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 	if (rrc == 0) {
 		rrc = eng_.primary_->restore_state_snapshot_slot(
 			slot.id, hit->primary_snap, cached_len,
-			(is_hybrid && pri_has_kv) ? (pinned_pri >> kKvBlockShift) : 0u);
+			pri_has_kv ? (pinned_pri >> kKvBlockShift) : 0u);
 	}
 
 	if (rrc == 0 && sec_is_ls) {
@@ -1555,14 +1587,14 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 		if (rrc == 0) {
 			rrc = eng_.secondary_->restore_state_snapshot_slot(
 				slot.id, hit->secondary_snap, cached_len,
-				(is_hybrid && sec_has_kv) ? (pinned_sec >> kKvBlockShift) : 0u);
+				sec_has_kv ? (pinned_sec >> kKvBlockShift) : 0u);
 		}
 	} else if (rrc == 0 && solo_spec && eng_.secondary_) {
 		rrc = eng_.secondary_->bind_thread();
 		if (rrc == 0) {
 			rrc = eng_.secondary_->restore_state_snapshot_slot(
 				0u, hit->secondary_snap, cached_len,
-				(is_hybrid && sec_has_kv) ? (pinned_sec >> kKvBlockShift) : 0u);
+				sec_has_kv ? (pinned_sec >> kKvBlockShift) : 0u);
 		}
 		if (rrc == 0 && is_mtp_spec && eng_.shared_) {
 			struct macrdna_metal_buf_info bi{};

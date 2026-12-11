@@ -134,10 +134,13 @@ struct EngineOptions {
 	bool        force_staged  = false; /* MACRDNA_METAL_FLAG_FORCE_STAGED A/B */
 	bool        dump_logits   = false;
 
-	/* Stage 2b.3a Prefix cache options */
-	uint32_t    prefix_cache_slots = 4u;    /* 0 disables prefix cache */
-	size_t      prefix_cache_mb    = 4096u; /* host RAM cap in MiB */
-
+	/* Stage 2b.3a / Tier 1B Prefix cache options */
+	uint32_t    prefix_cache_slots           = 4u;    /* 0 disables prefix cache */
+	size_t      prefix_cache_mb              = 4096u; /* host RAM cap in MiB */
+	size_t      prefix_cache_disk_mb         = 0u;    /* persistent SSD cap in MiB (0 = disabled) */
+	std::string prefix_cache_dir;                     /* empty = $CINDER_PREFIX_CACHE_DIR or ~/.cache/cinder/prefix-cache */
+	uint32_t    prefix_cache_disk_writes_gb  = 20u;   /* rolling 24h SSD write-wear cap in GiB (0 = unlimited) */
+	uint32_t    cache_history_spacing        = 512u;  /* min token gap to keep superseded checkpoints on SSD (0 = keep all) */
 	/* Stage 2b.3b Continuous batching options */
 	uint32_t    max_batch_size     = 1u;    /* 1 = single-request FIFO; 2..kMaxBatchSlots = continuous batching */
 

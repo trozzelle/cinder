@@ -13,6 +13,7 @@
 #include "moe_grouping.h"
 #include "prefill_kernels.h"
 #include "prefix_cache.h"
+#include "quant_format.h"
 #include "scope_lens.h"
 
 #include <algorithm>
@@ -40,6 +41,191 @@ inline void set_err(std::string *err, const std::string &msg)
 {
 	if (err)
 		*err = msg;
+}
+
+void append_pod(std::vector<uint8_t> &buf, const void *ptr, size_t nbytes)
+{
+	const auto *p = static_cast<const uint8_t *>(ptr);
+	buf.insert(buf.end(), p, p + nbytes);
+}
+
+template <typename T>
+void append_val(std::vector<uint8_t> &buf, const T &v)
+{
+	append_pod(buf, &v, sizeof(T));
+}
+
+void append_str(std::vector<uint8_t> &buf, const std::string &s)
+{
+	const uint32_t len = static_cast<uint32_t>(s.size());
+	append_val(buf, len);
+	if (!s.empty())
+		append_pod(buf, s.data(), s.size());
+}
+
+std::string expand_tilde_path(const std::string &p)
+{
+	if (p.size() >= 2u && p[0] == '~' && p[1] == '/') {
+		if (const char *home = std::getenv("HOME"); home && home[0] != '\0')
+			return std::string(home) + p.substr(1u);
+	}
+	return p;
+}
+
+/*
+ * Fast, path-independent content fingerprint of a ModelStore (+ optional ModelConfig/Tokenizer).
+ * Uses only format-agnostic TensorView metadata and materialize_bundle() anchor slices (ADR 0002).
+ */
+Digest32 compute_store_fingerprint(const ModelStore &store,
+				   const ModelConfig *cfg,
+				   const Tokenizer *tok)
+{
+	std::vector<uint8_t> buf;
+	buf.reserve(32768u);
+	append_str(buf, "cinder:model-fp:v1");
+	const uint64_t fsz = static_cast<uint64_t>(store.file_size());
+	const uint64_t shc = static_cast<uint64_t>(store.shard_count());
+	append_val(buf, fsz);
+	append_val(buf, shc);
+
+	struct TDesc {
+		std::string name;
+		TensorView  tv;
+	};
+	std::vector<TDesc> tensors;
+	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+		tensors.push_back(TDesc{name, tv});
+	});
+	std::sort(tensors.begin(), tensors.end(), [](const TDesc &a, const TDesc &b) {
+		return a.name < b.name;
+	});
+	const uint32_t nt = static_cast<uint32_t>(tensors.size());
+	append_val(buf, nt);
+
+	uint32_t sampled = 0u;
+	std::vector<std::vector<uint8_t>> scratch;
+	for (const auto &td : tensors) {
+		append_str(buf, td.name);
+		const uint32_t fmt  = static_cast<uint32_t>(td.tv.format);
+		const uint32_t type = static_cast<uint32_t>(td.tv.type);
+		const uint64_t tot  = static_cast<uint64_t>(td.tv.total_nbytes());
+		append_val(buf, fmt);
+		append_val(buf, type);
+		append_val(buf, td.tv.dims[0]);
+		append_val(buf, td.tv.dims[1]);
+		append_val(buf, td.tv.dims[2]);
+		append_val(buf, td.tv.dims[3]);
+		append_val(buf, tot);
+
+		if (sampled < 4u && tot > 0u) {
+			WeightBundle wb{};
+			if (store.materialize_bundle(td.tv, scratch, wb, nullptr) == 0 &&
+			    wb.n_planes > 0u && wb.planes[0].data) {
+				const uint64_t rows   = (td.tv.ndims >= 2u) ? td.tv.dims[1] : 1u;
+				const bool     is_exp = (td.tv.ndims >= 3u && td.tv.dims[2] > 1u);
+				uint64_t plane_bytes  = 0u;
+				if (weight_plane_byte_span(wb.planes[0], rows, is_exp, plane_bytes) == 0 &&
+				    plane_bytes > 0u) {
+					const size_t take = static_cast<size_t>(std::min<uint64_t>(4096u, plane_bytes));
+					append_pod(buf, wb.planes[0].data, take);
+					++sampled;
+				}
+			}
+		}
+	}
+
+	if (cfg) {
+		const uint32_t arch = static_cast<uint32_t>(cfg->arch);
+		append_val(buf, arch);
+		append_val(buf, cfg->vocab_size);
+		append_val(buf, cfg->n_layers);
+		append_val(buf, cfg->n_mtp_layers);
+		append_val(buf, cfg->d_model);
+		append_val(buf, cfg->d_ff);
+		append_val(buf, cfg->n_heads);
+		append_val(buf, cfg->n_kv_heads);
+		append_val(buf, cfg->head_dim);
+		append_val(buf, cfg->rotary_dim);
+		append_val(buf, cfg->rms_eps);
+		append_val(buf, cfg->rope_theta);
+		const uint8_t flags = (cfg->rope_neox ? 1u : 0u) |
+				      (cfg->has_qkv_bias ? 2u : 0u) |
+				      (cfg->has_qk_norm ? 4u : 0u) |
+				      (cfg->has_attn_output_gate ? 8u : 0u);
+		append_val(buf, flags);
+		append_val(buf, cfg->full_attention_interval);
+		append_val(buf, cfg->n_experts);
+		append_val(buf, cfg->n_experts_used);
+		append_val(buf, cfg->hc_mult);
+		append_val(buf, cfg->indexer_head_dim);
+		append_val(buf, cfg->ple_ngram_size);
+		append_val(buf, cfg->mla.kv_lora_rank);
+		append_val(buf, cfg->mla.qk_rope_head_dim);
+		append_val(buf, cfg->mla.rope_yarn_factor);
+		append_val(buf, cfg->inkling2.sliding_window);
+	}
+	if (tok) {
+		append_val(buf, tok->vocab_size());
+		append_val(buf, tok->bos_id());
+		append_val(buf, tok->eos_id());
+	}
+	return sha256_bytes(buf.data(), buf.size());
+}
+
+Digest16 compute_prefix_namespace(const EngineOptions &opts,
+				  const ModelConfig &cfg,
+				  const ModelStore &store,
+				  const ModelStore *draft_store,
+				  const Tokenizer &tok,
+				  const ComputeBackend *primary,
+				  const ComputeBackend *secondary,
+				  uint32_t resolved_split_layer,
+				  uint32_t resolved_hip_experts,
+				  bool &out_portable)
+{
+	const bool single_full =
+		(opts.mode == ExecMode::SingleCpu ||
+		 opts.mode == ExecMode::SingleMetal ||
+		 opts.mode == ExecMode::SingleHip) &&
+		primary && !secondary && !draft_store;
+	out_portable = single_full && primary->is_portable_pure_kv();
+
+	const Digest32 model_fp = compute_store_fingerprint(store, &cfg, &tok);
+	std::vector<uint8_t> buf;
+	buf.reserve(256u);
+
+	if (out_portable) {
+		append_str(buf, "cpx1:portable");
+		append_pod(buf, model_fp.data(), model_fp.size());
+		const uint32_t kv_k = static_cast<uint32_t>(opts.kv_type_k);
+		const uint32_t kv_v = static_cast<uint32_t>(opts.kv_type_v);
+		append_val(buf, kv_k);
+		append_val(buf, kv_v);
+	} else {
+		append_str(buf, "cpx1:strict");
+		append_pod(buf, model_fp.data(), model_fp.size());
+		if (draft_store) {
+			const Digest32 draft_fp = compute_store_fingerprint(*draft_store, nullptr, nullptr);
+			append_pod(buf, draft_fp.data(), draft_fp.size());
+		}
+		const uint32_t mode = static_cast<uint32_t>(opts.mode);
+		const uint32_t pk   = primary ? static_cast<uint32_t>(primary->kind()) : 0xFFFFFFFFu;
+		const uint32_t sk   = secondary ? static_cast<uint32_t>(secondary->kind()) : 0xFFFFFFFFu;
+		const uint32_t kv_k = static_cast<uint32_t>(opts.kv_type_k);
+		const uint32_t kv_v = static_cast<uint32_t>(opts.kv_type_v);
+		const uint32_t dm   = static_cast<uint32_t>(opts.draft_mode);
+		const uint8_t  wf32 = opts.wire_f32 ? 1u : 0u;
+		append_val(buf, mode);
+		append_val(buf, pk);
+		append_val(buf, sk);
+		append_val(buf, resolved_split_layer);
+		append_val(buf, resolved_hip_experts);
+		append_val(buf, kv_k);
+		append_val(buf, kv_v);
+		append_val(buf, dm);
+		append_val(buf, wf32);
+	}
+	return sha256_prefix16(buf.data(), buf.size());
 }
 
 void munmap_backing_free(void *backing_ctx, void *cpu_ptr, size_t size)
@@ -1116,7 +1302,12 @@ void DualGpuEngine::shutdown()
 	}
 	draft_store_.reset();
 	store_.reset();
-	prefix_cache_.reset();
+	if (prefix_cache_) {
+		/* GPU / DART allocations are already released above; flush dirty RAM snapshots
+		 * within a bounded deadline so router children always exit inside shutdown_timeout. */
+		(void)prefix_cache_->flush_to_disk(5000u);
+		prefix_cache_.reset();
+	}
 	shared_zero_copy_           = false;
 	effective_slots_            = 1u;
 	resolved_split_layer_       = 0u;
@@ -1388,12 +1579,6 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	if (rc != 0) {
 		shutdown();
 		return rc;
-	}
-
-	if (opts_.prefix_cache_slots > 0u && opts_.prefix_cache_mb > 0u) {
-		prefix_cache_ = std::make_unique<PrefixCache>(
-			opts_.prefix_cache_slots,
-			opts_.prefix_cache_mb * 1024ull * 1024ull);
 	}
 
 	fit_reason_.clear();
@@ -2110,6 +2295,29 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		set_err(err, "unsupported ExecMode");
 		shutdown();
 		return -EINVAL;
+	}
+
+	if (opts_.prefix_cache_slots > 0u && opts_.prefix_cache_mb > 0u) {
+		PrefixCacheConfig pcfg;
+		pcfg.max_slots       = opts_.prefix_cache_slots;
+		pcfg.max_bytes       = opts_.prefix_cache_mb * 1024ull * 1024ull;
+		pcfg.history_spacing = opts_.cache_history_spacing;
+		if (opts_.prefix_cache_disk_mb > 0u && opts_.mode != ExecMode::PrefillDecode) {
+			bool portable = false;
+			pcfg.disk.namespace_hash = compute_prefix_namespace(
+				opts_, cfg_, *store_, draft_store_.get(), tok_,
+				primary_.get(), secondary_.get(),
+				resolved_split_layer_, resolved_hip_experts_, portable);
+			pcfg.disk.portable_pure_kv = portable;
+			pcfg.disk.dir = opts_.prefix_cache_dir.empty()
+						? default_prefix_cache_dir()
+						: expand_tilde_path(opts_.prefix_cache_dir);
+			pcfg.disk.max_disk_bytes =
+				static_cast<uint64_t>(opts_.prefix_cache_disk_mb) * 1024ull * 1024ull;
+			pcfg.disk.max_daily_write_bytes =
+				static_cast<uint64_t>(opts_.prefix_cache_disk_writes_gb) * 1024ull * 1024ull * 1024ull;
+		}
+		prefix_cache_ = std::make_unique<PrefixCache>(pcfg);
 	}
 
 	init_exec_state();

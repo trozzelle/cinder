@@ -2549,12 +2549,20 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	st["queued_requests"] = static_cast<int64_t>(queued);
 
 	JsonValue pc = JsonValue::make_object();
-	pc["entries"]      = static_cast<int64_t>(pcs.entries);
-	pc["bytes"]        = static_cast<int64_t>(pcs.bytes);
-	pc["hits"]         = static_cast<int64_t>(pcs.hits);
-	pc["misses"]       = static_cast<int64_t>(pcs.misses);
-	pc["saved_tokens"] = static_cast<int64_t>(pcs.saved_tokens);
-
+	pc["entries"]                 = static_cast<int64_t>(pcs.entries);
+	pc["bytes"]                   = static_cast<int64_t>(pcs.bytes);
+	pc["hits"]                    = static_cast<int64_t>(pcs.hits);
+	pc["misses"]                  = static_cast<int64_t>(pcs.misses);
+	pc["saved_tokens"]            = static_cast<int64_t>(pcs.saved_tokens);
+	pc["disk_enabled"]            = pcs.disk_enabled;
+	pc["disk_entries"]            = static_cast<int64_t>(pcs.disk_entries);
+	pc["disk_bytes"]              = static_cast<int64_t>(pcs.disk_bytes);
+	pc["disk_hits"]               = static_cast<int64_t>(pcs.disk_hits);
+	pc["disk_writes"]             = static_cast<int64_t>(pcs.disk_writes);
+	pc["disk_bytes_written"]      = static_cast<int64_t>(pcs.disk_bytes_written);
+	pc["disk_evictions"]          = static_cast<int64_t>(pcs.disk_evictions);
+	pc["disk_write_budget_skips"] = static_cast<int64_t>(pcs.disk_write_budget_skips);
+	pc["disk_corrupt_purges"]     = static_cast<int64_t>(pcs.disk_corrupt_purges);
 	JsonValue bo = JsonValue::make_object();
 	bo["batch_size"]       = static_cast<int64_t>(bs.active_slots);
 	bo["max_batch_size"]   = static_cast<int64_t>(bs.max_slots);
@@ -2651,6 +2659,14 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	   << "cinder_serve_prefix_cache_hits_total " << pcs.hits << "\n"
 	   << "# TYPE cinder_serve_prefix_cache_tokens_total counter\n"
 	   << "cinder_serve_prefix_cache_tokens_total " << pcs.saved_tokens << "\n"
+	   << "# TYPE cinder_serve_prefix_cache_disk_hits_total counter\n"
+	   << "cinder_serve_prefix_cache_disk_hits_total " << pcs.disk_hits << "\n"
+	   << "# TYPE cinder_serve_prefix_cache_disk_bytes gauge\n"
+	   << "cinder_serve_prefix_cache_disk_bytes " << pcs.disk_bytes << "\n"
+	   << "# TYPE cinder_serve_prefix_cache_disk_writes_total counter\n"
+	   << "cinder_serve_prefix_cache_disk_writes_total " << pcs.disk_writes << "\n"
+	   << "# TYPE cinder_serve_prefix_cache_disk_bytes_written_total counter\n"
+	   << "cinder_serve_prefix_cache_disk_bytes_written_total " << pcs.disk_bytes_written << "\n"
 	   << "# TYPE cinder_serve_spec_drafted_total counter\n"
 	   << "cinder_serve_spec_drafted_total " << spec_drafted_total_.load(std::memory_order_relaxed) << "\n"
 	   << "# TYPE cinder_serve_spec_accepted_total counter\n"

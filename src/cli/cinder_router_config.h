@@ -75,6 +75,10 @@ struct RouterModelConfig {
 	std::optional<KvCacheType>  kv_type_v;
 	std::optional<uint32_t>     max_batch_size;
 	std::optional<uint32_t>     prefix_cache_mb;
+	std::optional<uint32_t>     prefix_cache_disk_mb;         /* persistent SSD prefix cache cap; 0 = off (opts out of the router default) */
+	std::string                 prefix_cache_dir;             /* "" = engine default directory */
+	std::optional<uint32_t>     prefix_cache_disk_writes_gb;  /* rolling 24h SSD write cap; 0 = unlimited */
+	std::optional<uint32_t>     cache_history_spacing;        /* min token spacing of retained checkpoints; 0 = keep all */
 	std::optional<uint32_t>     prefix_cache_slots;
 	std::optional<uint32_t>     split_layer;  /* explicit layer-split only; 0 = let the planner choose */
 	std::optional<double>       expert_ratio; /* explicit expert-split only; 0 = let the planner choose */
@@ -108,6 +112,10 @@ struct RouterConfig {
 	uint32_t    load_wait_timeout_sec = 60u;  /* how long a request may wait for capacity or a load */
 	uint32_t    shutdown_timeout_sec  = 10u;
 	std::string models_dir;                   /* cache directory used for resolution and discovery */
+	uint32_t    prefix_cache_disk_mb  = 0u;   /* default SSD prefix cache cap (MiB) for every model; 0 = disabled */
+	std::string prefix_cache_dir;             /* default SSD prefix cache directory; "" = engine default */
+	uint32_t    prefix_cache_disk_writes_gb = 20u; /* default rolling 24h SSD write cap (GiB); 0 = unlimited */
+	uint32_t    cache_history_spacing = 512u; /* default checkpoint spacing (tokens); 0 = keep all */
 	std::string config_path;                  /* source file ("" for the zero-config defaults) */
 
 	/* Explicit [[models]] entries in file order, then discovered cache entries sorted by id. */

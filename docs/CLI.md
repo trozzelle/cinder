@@ -54,6 +54,30 @@ cinder infer /path/to/model-with-mtp.gguf --mode speculative --draft-mode mtp \
 - **HIP Graph decode capture:** Enabled by default on `single-hip` for low-overhead R9700 decode; disable with `--no-hip-graph` or `CINDER_NO_HIP_GRAPH=1`.
 - **Matrix-core & prefill kernel paths (`--matmul-path <auto|scalar|wmma|mpp>`):** `auto` routes by shape across Scalar, Metal 3.1 `simdgroup_matrix`, Metal 4 `mpp::tensor_ops::matmul2d`, and R9700 `gfx1201` Wave32 WMMA, with tiled paged FlashAttention (single-sequence prefill `>= 16` tokens) and 2-stage Chunked WY Gated DeltaNet prefill (`>= 32` tokens). `--matmul-path scalar` forces scalar attention and step-by-step DeltaNet recurrence without allocating Chunked DeltaNet scratch.
 - **Daemon fail-fast:** `single-metal` and `single-cpu` run without `macrdnad`. Any HIP or hybrid dual-GPU mode probes `macrdnad` via `macrdna-stat --json` first and fails fast with remediation instructions if the daemon is not running (override socket with `--socket`, `MACRDNA_SOCKET`, or legacy `CINDER_SOCKET`; default `/tmp/macrdnad.sock`).
+- **Persistent prefix cache (`serve`):** `--prefix-cache-disk-mb <M>` (opt-in, `0` = off), `--prefix-cache-dir <path>`, `--prefix-cache-disk-writes-gb <GB>`, and `--cache-history-spacing <N>`; see [docs/SERVER.md](SERVER.md#persistent-ssd-prefix-cache).
+
+### Router Prefix Cache Settings (`router.toml`)
+
+```toml
+[router]
+prefix_cache_disk_mb = 8192        # persistent SSD prefix cache cap in MiB (0 = off, default)
+prefix_cache_dir = "~/.cache/cinder/prefix-cache"
+prefix_cache_disk_writes_gb = 20   # rolling 24h write cap in GiB (0 = unlimited)
+cache_history_spacing = 512        # tokens between retained checkpoints (0 = keep all)
+
+[[models]]
+id = "coder"
+model = "mlx-community/Qwen3-8B-4bit"
+prefix_cache_disk_mb = 2048        # per-model override
+cache_history_spacing = 1024
+
+[[models]]
+id = "scratch"
+model = "mlx-community/Qwen3-8B-4bit"
+prefix_cache_disk_mb = 0           # opt this model out of the persistent cache
+```
+
+`[router]` values apply to every supervised model; `[[models]]` entries may override `prefix_cache_disk_mb` and `cache_history_spacing`, and `prefix_cache_disk_mb = 0` disables the persistent cache for that model.
 
 ## Diagnostics (`doctor`)
 
