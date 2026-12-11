@@ -41,6 +41,7 @@ inline bool parse_draft_mode(const std::string &s, DraftMode &out)
 {
 	if (s == "external") { out = DraftMode::External; return true; }
 	if (s == "mtp")      { out = DraftMode::Mtp;      return true; }
+	if (s == "dflash2")  { out = DraftMode::DFlash2;  return true; }
 	return false;
 }
 
@@ -170,6 +171,24 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		opts.mtp_model_path = v;
 		return 1;
 	}
+	if (arg == "--dflash2-model") {
+		const char *v = require_arg("--dflash2-model");
+		if (!v) return -1;
+		opts.dflash2_model_path = v;
+		return 1;
+	}
+	if (arg == "--draft-hybrid-agree") {
+		const char *v = require_arg("--draft-hybrid-agree");
+		if (!v || !parse_u32(v, opts.hybrid_draft.copy_agree_tokens)) {
+			std::fprintf(stderr, "Error: invalid --draft-hybrid-agree (expected a token count >= 0)\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--no-prompt-copy") {
+		opts.hybrid_draft.enable_prompt_copy = false;
+		return 1;
+	}
 	if (arg == "--mode") {
 		const char *v = require_arg("--mode");
 		if (!v || !parse_mode(v, opts.mode)) {
@@ -275,6 +294,7 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			std::fprintf(stderr, "Error: invalid --draft-tokens\n");
 			return -1;
 		}
+		opts.draft_tokens_explicit = true;
 		return 1;
 	}
 	if (arg == "--max-tokens") {

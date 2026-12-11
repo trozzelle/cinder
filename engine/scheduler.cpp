@@ -8,6 +8,7 @@
  */
 
 #include "scheduler.h"
+#include "dflash2_model.h"
 #include "glm5_model.h"
 #include "mla_model.h"
 #include "moe_grouping.h"
@@ -508,7 +509,7 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 		if (has_head) {
 			const uint64_t logit_rows = std::max<uint64_t>(
 				{1ull,
-				 static_cast<uint64_t>(opts.draft_tokens) + 1ull,
+				 static_cast<uint64_t>(spec_max_verify_rows(opts)),
 				 static_cast<uint64_t>(effective_batch_slots(opts))});
 			bytes += logit_rows * cfg.vocab_size * sizeof(float);
 		}
@@ -603,6 +604,48 @@ uint64_t estimate_hip_resident_bytes(const ModelStore &store,
 	return bytes + owned_layer_w;
 }
 
+uint64_t estimate_dflash2_hip_bytes(const DFlash2Config &d2_cfg,
+				    const ModelConfig &target_cfg,
+				    const EngineOptions &opts,
+				    const std::string &dflash2_dir)
+{
+	const uint64_t H   = d2_cfg.hidden_size;
+	const uint64_t I   = d2_cfg.intermediate_size;
+	const uint64_t L   = d2_cfg.num_hidden_layers;
+	const uint64_t qd  = static_cast<uint64_t>(d2_cfg.num_attn_heads) * d2_cfg.head_dim;
+	const uint64_t kvd = static_cast<uint64_t>(d2_cfg.num_kv_heads) * d2_cfg.head_dim;
+	const uint64_t th  = (d2_cfg.target_hidden_size != 0u) ? d2_cfg.target_hidden_size : target_cfg.d_model;
+	const uint64_t nt  = d2_cfg.target_layer_ids.size();
+	const uint64_t B   = d2_cfg.block_size;
+	const uint64_t sw  = d2_cfg.sliding_window;
+	const uint64_t V   = (d2_cfg.vocab_size != 0u) ? d2_cfg.vocab_size : target_cfg.vocab_size;
+	const uint64_t kv_cap = sw + std::max<uint64_t>(B, 32ull);
+	const uint64_t chunk  = std::max<uint64_t>(opts.prefill_chunk, spec_max_verify_rows(opts));
+	/* F16 drafter projections + convs + fc + optional embed/head + selector + F32 KV rings + scratch/staging. */
+	uint64_t bytes = 0u;
+	bytes += H * (nt * th) * 2ull; /* fc */
+	bytes += L * (qd * H + 2ull * kvd * H + qd * H + 3ull * I * H) * 2ull; /* layer projections */
+	const uint64_t cg = d2_cfg.conv_groups();
+	if (d2_cfg.conv_kernel_size > 0u && cg > 0u) {
+		const uint64_t conv_per_sublayer = (2ull * d2_cfg.conv_kernel_size * cg * H +
+						    2ull * d2_cfg.conv_kernel_size * H) * 2ull;
+		bytes += L * 2ull * conv_per_sublayer;
+	}
+	bool has_embed = false, has_head = false;
+	dflash2_probe_own_tables(dflash2_dir, has_embed, has_head);
+	if (has_embed)
+		bytes += V * H * 2ull;
+	if (has_head)
+		bytes += V * H * 2ull;
+	if (d2_cfg.selector_rank > 0u)
+		bytes += (static_cast<uint64_t>(d2_cfg.selector_rank) * H + 2ull * V * d2_cfg.selector_rank) * 2ull;
+	bytes += L * 2ull * kv_cap * kvd * 4ull;                     /* ring_k + ring_v (F32) */
+	bytes += chunk * nt * th * 4ull;                             /* tap staging buffer (F32) */
+	bytes += (B > 1u ? (B - 1u) : 1ull) * V * 4ull;              /* draft logits scratch (F32) */
+	bytes += 128ull * (H + 2ull * kvd) * 4ull;                   /* ingest chunk scratch (F32) */
+	return bytes;
+}
+
 uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store,
 				     const ModelConfig &cfg,
 				     const EngineOptions &opts,
@@ -613,7 +656,8 @@ uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store,
 				     uint32_t hip_layer_end,
 				     bool hip_has_embed,
 				     bool hip_has_head,
-				     uint32_t hip_offloaded_experts = 0u)
+				     uint32_t hip_offloaded_experts = 0u,
+				     uint64_t extra_fixed_bytes = 0u)
 {
 	if (opts.kv_pool_tokens > 0u)
 		return opts.kv_pool_tokens;
@@ -625,13 +669,13 @@ uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store,
 		const uint64_t n_hip_full = count_paged_kv_layers(cfg, hip_layer_start, hip_layer_end);
 		if (n_hip_full > 0u) {
 			const uint32_t hist_slots = (opts.mode == ExecMode::Speculative)
-						    ? (opts.draft_tokens + 1u) : 0u;
+						    ? spec_max_verify_rows(opts) : 0u;
 			const uint64_t fixed_bytes =
+				extra_fixed_bytes +
 				estimate_scratch_vram_bytes(cfg, opts, /*experts_only=*/false, hip_has_head, ctx_len) +
 				estimate_hip_resident_bytes(store, cfg, opts, ctx_len, effective_slots, hist_slots,
 							    hip_layer_start, hip_layer_end, hip_has_embed,
 							    hip_has_head, hip_offloaded_experts);
-
 			const uint64_t per_block_bytes = n_hip_full * static_cast<uint64_t>(kKvBlockSize) *
 							 kv_pool_token_bytes(cfg, opts);
 			const double budget_bytes = resolve_hip_budget_bytes(opts);
@@ -711,10 +755,15 @@ uint64_t estimate_metal_side_bytes(const EngineOptions &opts, const MetalSideSpe
 	return bytes;
 }
 
-/* Metal footprint of a standalone MTP draft backend (embed + head + MTP block + 1-slot state + scratch). */
+/*
+ * Metal footprint of the MTP block: its weights and the contiguous 1-slot FP16 MTP KV cache. A standalone draft backend
+ * (separate MTP model, or draft_gpu != target_gpu) also holds its own embedding, head and scratch; with standalone ==
+ * false the block loads next to the trunk on the target backend, whose estimate already counts those shared parts.
+ */
 uint64_t estimate_mtp_metal_side_bytes(const ModelStore &store,
 				       const ModelConfig &cfg,
-				       const EngineOptions &opts)
+				       const EngineOptions &opts,
+				       bool standalone)
 {
 	const uint32_t ctx_len = effective_context_len(cfg, opts);
 	uint32_t mtp_l = cfg.mtp_layer_idx();
@@ -728,9 +777,11 @@ uint64_t estimate_mtp_metal_side_bytes(const ModelStore &store,
 				  store.find_tensor(blk_pfx + "attn_kv_a_mqa.weight") != nullptr;
 
 	uint64_t bytes = 0u;
-	if (const TensorView *emb = store.find_tensor("token_embd.weight"))
-		bytes += emb->total_nbytes();
-	bytes += estimate_head_weight_bytes(store, cfg, /*has_embed=*/true);
+	if (standalone) {
+		if (const TensorView *emb = store.find_tensor("token_embd.weight"))
+			bytes += emb->total_nbytes();
+		bytes += estimate_head_weight_bytes(store, cfg, /*has_embed=*/true);
+	}
 
 	uint64_t mtp_w = 0u;
 	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
@@ -780,7 +831,8 @@ uint64_t estimate_mtp_metal_side_bytes(const ModelStore &store,
 			bytes += ((seq / dp.kpool) + 2ull) * dp.head_dim * sizeof(float);
 	}
 
-	bytes += estimate_scratch_vram_bytes(cfg, opts, /*experts_only=*/false, /*has_head=*/true, ctx_len);
+	if (standalone)
+		bytes += estimate_scratch_vram_bytes(cfg, opts, /*experts_only=*/false, /*has_head=*/true, ctx_len);
 	return bytes;
 }
 
@@ -1078,7 +1130,7 @@ uint32_t resolve_split_layer(const ModelStore &store,
 	const uint32_t ctx_len    = effective_context_len(cfg, opts);
 	const uint32_t n_slots    = effective_batch_slots(opts);
 	const uint32_t hist_slots = (opts.mode == ExecMode::Speculative)
-				    ? (opts.draft_tokens + 1u) : 0u;
+				    ? spec_max_verify_rows(opts) : 0u;
 	const uint32_t max_split  = cfg.n_layers - 1u;
 
 	const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg);
@@ -1271,6 +1323,8 @@ void DualGpuEngine::shutdown()
 	expert_route_offset_        = 0u;
 	expert_out_offset_          = 0u;
 	prefill_decode_slot_stride_ = 0u;
+	same_gpu_spec_              = false;
+	dflash2_tap_layers_.clear();
 	effective_kv_seq_limit_     = 0u;
 	{
 		std::lock_guard<std::mutex> lk(kv_stats_mu_);
@@ -1905,6 +1959,87 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	}
 
 	case ExecMode::Speculative: {
+		if (opts_.draft_mode == DraftMode::DFlash2) {
+			if (opts_.dflash2_model_path.empty()) {
+				set_err(err, "--draft-mode dflash2 requires --dflash2-model <checkpoint dir>");
+				shutdown();
+				return -EINVAL;
+			}
+			/* The drafter taps the target's own layers and drafts on the same device. */
+			if (opts_.draft_gpu != opts_.target_gpu) {
+				set_err(err, "--draft-mode dflash2 runs the drafter on the target GPU: --draft-gpu must equal "
+					     "--target-gpu");
+				shutdown();
+				return -ENOTSUP;
+			}
+			/* The Metal backend has no DFlash2 path: refuse before any Metal context, backend or target weight exists. */
+			if (opts_.target_gpu == GpuChoice::Metal) {
+				set_err(err, "--draft-mode dflash2 needs a CPU or HIP target: the Metal backend has no DFlash2 "
+					     "drafter path");
+				shutdown();
+				return -ENOTSUP;
+			}
+			DFlash2Config d2_cfg;
+			std::string   d2_err;
+			rc = parse_dflash2_config(opts_.dflash2_model_path, d2_cfg, &d2_err);
+			if (rc != 0) {
+				set_err(err, "DFlash2 checkpoint '" + opts_.dflash2_model_path + "': " + d2_err);
+				shutdown();
+				return rc;
+			}
+			dflash2_tap_layers_ = d2_cfg.target_layer_ids;
+			same_gpu_spec_      = true;
+			/* Without an explicit --draft-tokens a round drafts the whole block (block_size - 1 rows). */
+			if (!opts_.draft_tokens_explicit && d2_cfg.block_size > 1u)
+				opts_.draft_tokens = d2_cfg.block_size - 1u;
+
+			primary_ = make_backend(opts_.target_gpu, err);
+			if (!primary_) {
+				shutdown();
+				return -EIO;
+			}
+			resolve_auto_hip_budget(opts_, hip_total_vram_bytes(opts_.target_gpu, primary_.get()));
+			const uint64_t d2_hip_bytes =
+				(opts_.target_gpu == GpuChoice::Hip)
+					? estimate_dflash2_hip_bytes(d2_cfg, cfg_, opts_, opts_.dflash2_model_path)
+					: 0u;
+			const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
+				cfg_, opts_,
+				resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
+							    opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true,
+							    0u, d2_hip_bytes),
+				0u);
+
+			rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
+			if (rc != 0) {
+				set_err(err, "speculative DFlash2 target load_model failed (" + std::to_string(rc) + ")");
+				shutdown();
+				return rc;
+			}
+			const KvPoolConfig d2_kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
+						     opts_.kv_type_k, opts_.kv_type_v};
+			rc = primary_->alloc_state_paged(d2_kv_cfg);
+			if (rc != 0) {
+				set_err(err, "speculative DFlash2 alloc_state_paged failed (" + std::to_string(rc) + ")");
+				shutdown();
+				return rc;
+			}
+			rc = primary_->load_dflash2_drafter(opts_.dflash2_model_path, &d2_err);
+			if (rc != 0) {
+				set_err(err, !d2_err.empty() ? d2_err
+							     : "DFlash2 drafter load failed (" + std::to_string(rc) + ")");
+				shutdown();
+				return rc;
+			}
+			/* Tap capture stays off until a solo request arms it: batched decode never pays for taps. */
+			rc = primary_->set_hidden_tap_layers({});
+			if (rc != 0) {
+				set_err(err, "DFlash2 tap capture reset failed (" + std::to_string(rc) + ")");
+				shutdown();
+				return rc;
+			}
+			break;
+		}
 		if (opts_.draft_mode == DraftMode::Mtp) {
 			const ModelStore *mtp_store = store_.get();
 			if (!opts_.mtp_model_path.empty()) {
@@ -1940,14 +2075,20 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				return -EINVAL;
 			}
 
-			primary_   = make_backend(opts_.target_gpu, err);
-			secondary_ = make_backend(opts_.draft_gpu, err);
-			if (!primary_ || !secondary_) {
+			/*
+			 * draft_gpu == target_gpu with the MTP block embedded in the target checkpoint: one backend runs the
+			 * trunk and the MTP block and shares the target's embedding, head and scratch; secondary_ stays null.
+			 */
+			same_gpu_spec_ = opts_.mtp_model_path.empty() && opts_.draft_gpu == opts_.target_gpu;
+			primary_       = make_backend(opts_.target_gpu, err);
+			if (primary_ && !same_gpu_spec_)
+				secondary_ = make_backend(opts_.draft_gpu, err);
+			if (!primary_ || (!same_gpu_spec_ && !secondary_)) {
 				shutdown();
 				return -EIO;
 			}
 			resolve_auto_hip_budget(opts_, std::max(hip_total_vram_bytes(opts_.target_gpu, primary_.get()),
-								hip_total_vram_bytes(opts_.draft_gpu, secondary_.get())));
+								hip_total_vram_bytes(opts_.draft_gpu, draft_backend())));
 
 			const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 				cfg_, opts_,
@@ -1960,14 +2101,15 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			if (opts_.target_gpu == GpuChoice::Metal) {
 				metal_estimate += estimate_metal_side_bytes(
 					opts_, full_model_side(*store_, cfg_, effective_slots_,
-							       opts_.draft_tokens + 1u, pool_tokens));
+						       spec_max_verify_rows(opts_), pool_tokens));
 				metal_budget = std::max(
 					metal_budget, metal_budget_bytes_for(opts_, opts_.target_gpu, primary_.get()));
 			}
 			if (opts_.draft_gpu == GpuChoice::Metal) {
-				metal_estimate += estimate_mtp_metal_side_bytes(*mtp_store, draft_cfg_, opts_);
+				metal_estimate += estimate_mtp_metal_side_bytes(*mtp_store, draft_cfg_, opts_,
+										/*standalone=*/!same_gpu_spec_);
 				metal_budget = std::max(
-					metal_budget, metal_budget_bytes_for(opts_, opts_.draft_gpu, secondary_.get()));
+					metal_budget, metal_budget_bytes_for(opts_, opts_.draft_gpu, draft_backend()));
 			}
 			rc = check_metal_working_set_preflight(metal_estimate, metal_budget, opts_.mode,
 							       opts_.split_layer, opts_.expert_ratio, err);
@@ -1976,26 +2118,34 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				return rc;
 			}
 
-			rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
-			if (rc != 0) {
-				set_err(err, "speculative MTP target load_model failed (" + std::to_string(rc) + ")");
-				shutdown();
-				return rc;
-			}
-
 			ExpertSlice mtp_slice{};
 			mtp_slice.load_mtp = true;
-			rc = secondary_->load_model(*mtp_store, draft_cfg_, 0u, 0u, true, true, mtp_slice);
-			if (rc != 0) {
-				set_err(err, "speculative MTP draft load_model failed (" + std::to_string(rc) + ")");
-				shutdown();
-				return rc;
+			if (same_gpu_spec_) {
+				rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true, mtp_slice);
+				if (rc != 0) {
+					set_err(err, "speculative MTP target load_model failed (" + std::to_string(rc) + ")");
+					shutdown();
+					return rc;
+				}
+			} else {
+				rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
+				if (rc != 0) {
+					set_err(err, "speculative MTP target load_model failed (" + std::to_string(rc) + ")");
+					shutdown();
+					return rc;
+				}
+				rc = secondary_->load_model(*mtp_store, draft_cfg_, 0u, 0u, true, true, mtp_slice);
+				if (rc != 0) {
+					set_err(err, "speculative MTP draft load_model failed (" + std::to_string(rc) + ")");
+					shutdown();
+					return rc;
+				}
 			}
 
 			const KvPoolConfig kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
 						  opts_.kv_type_k, opts_.kv_type_v};
 			rc = primary_->alloc_state_paged(kv_cfg);
-			if (rc == 0)
+			if (rc == 0 && secondary_)
 				rc = secondary_->alloc_state(opts_.context_len);
 			if (rc != 0) {
 				set_err(err, "speculative MTP alloc_state_paged failed (" + std::to_string(rc) + ")");
@@ -2016,7 +2166,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 					opts_.prefill_chunk = max_chunk;
 			}
 			const size_t max_h_rows = std::max<size_t>(
-				static_cast<size_t>(opts_.draft_tokens) + 1u,
+				static_cast<size_t>(spec_max_verify_rows(opts_)),
 				static_cast<size_t>(std::max<uint32_t>(1u, opts_.prefill_chunk)) + 1u);
 			const size_t h_bytes = max_h_rows * per_row_bytes;
 			const size_t slot_stride = align_up(std::max<size_t>(h_bytes, MACRDNA_METAL_PAGE_SIZE),
@@ -2081,7 +2231,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		uint64_t metal_budget   = 0u;
 		if (opts_.target_gpu == GpuChoice::Metal) {
 			metal_estimate += estimate_metal_side_bytes(
-				opts_, full_model_side(*store_, cfg_, effective_slots_, opts_.draft_tokens + 1u,
+				opts_, full_model_side(*store_, cfg_, effective_slots_, spec_max_verify_rows(opts_),
 						       pool_tokens));
 			metal_budget = std::max(metal_budget, metal_budget_bytes_for(opts_, opts_.target_gpu, primary_.get()));
 		}

@@ -32,6 +32,19 @@ struct PrefixCacheEntry {
 	}
 };
 
+/*
+ * State an entry has to carry before a restoring slot can reuse it. Every entry holds the target's primary snapshot;
+ * speculative requests need more:
+ *   - Secondary:  a non-empty secondary snapshot (the draft backend, or the second half of a layer split);
+ *   - MtpPrimary: a primary snapshot that also holds the MTP block's KV rows and the boundary hidden state, because the
+ *                 MTP block lives on the target backend (draft_gpu == target_gpu) and there is no secondary snapshot.
+ */
+enum class PrefixEntryNeeds : uint8_t {
+	Primary    = 0,
+	Secondary  = 1,
+	MtpPrimary = 2,
+};
+
 class PrefixCache {
 public:
 	PrefixCache(uint32_t max_slots, size_t max_bytes);
@@ -51,12 +64,15 @@ public:
 	 *   states match the checkpoint boundary bit-for-bit.
 	 * - Pure full-attention models (is_hybrid == false): also allows partial
 	 *   prefix matches of length M <= min(entry.tokens.size(), prompt_ids.size() - 1).
+	 *
+	 * Entries that lack the state `needs` names are skipped, so an older complete entry wins over a longer one that a
+	 * target-only turn saved.
 	 */
 	std::shared_ptr<const PrefixCacheEntry> find_best_match(
 		const std::vector<int32_t> &prompt_ids,
 		bool is_hybrid,
 		uint32_t &out_match_len,
-		bool require_secondary = false);
+		PrefixEntryNeeds needs = PrefixEntryNeeds::Primary);
 
 	void record_hit(const std::shared_ptr<const PrefixCacheEntry> &entry,
 			uint32_t saved_tokens);
@@ -64,7 +80,8 @@ public:
 
 	/*
 	 * Insert or update a snapshot at exact token boundary `tokens`.
-	 * Enforces LRU eviction by slot count and byte budget.
+	 * Enforces LRU eviction by slot count and byte budget. Re-inserting an existing key keeps the draft state
+	 * (secondary snapshot, MTP rows and boundary hidden state of the primary snapshot) the new snapshot lacks.
 	 */
 	void insert(std::vector<int32_t> tokens,
 		    StateSnapshot primary_snap,

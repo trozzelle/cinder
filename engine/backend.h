@@ -769,6 +769,81 @@ public:
 	{
 		return -ENOTSUP;
 	}
+
+	/*
+	 * Native parallel block-diffusion DFlash2 drafter (slot-0-only, solo speculative decoding).
+	 *
+	 *   - load_dflash2_drafter(dir): loads a DFlash2DraftModel checkpoint directory next to the target model
+	 *     this backend already owns and registers the checkpoint's target_layer_ids as the active tap layers.
+	 *     Fails with -ENOTSUP when the backend has no DFlash2 path or the target's taps are unsupported (see
+	 *     set_hidden_tap_layers) and with -EINVAL for a checkpoint that does not fit the loaded target.
+	 *   - set_hidden_tap_layers(ids): selects the target layers whose hidden state every following
+	 *     slot-0 run_layer_range_slot() call captures into a per-call staging area ([n_tokens, n_taps * d_model],
+	 *     tap t of a row at columns [t * d_model, (t + 1) * d_model)). For a plain trunk, tap L is the residual
+	 *     after layer L. For an MhcVariant::Qwen4Exp trunk (cfg.has_mhc() && !cfg.is_glm5()), tap L is the d_model-wide
+	 *     attention-stage hyper-connection readout (`mixed_out` of hc_attn) at the entry of layer L + 1, as upstream
+	 *     SGLang captures it, so L + 1 < layer_end is required: L == n_layers - 1, a layer whose successor this
+	 *     backend does not own, and other mHC variants (GLM-5) return -ENOTSUP. The staging area replaces the previous
+	 *     call's. An empty list switches capture off (a loaded drafter stays loaded); a non-empty list must name
+	 *     owned layers and, when a drafter is loaded, equal its target_layer_ids.
+	 *   - commit_dflash2_taps(n): promotes the first n staged rows to drafter context and drops the rest (the
+	 *     rows of rejected drafts), so the next draft consumes exactly the accepted taps. Row i of the staging
+	 *     area sits at the absolute position pos + i of the run_layer_range_slot() call that produced it; a
+	 *     commit that does not continue the previous one restarts the drafter context at that position.
+	 *   - run_dflash2_draft_block(anchor, pos, max_drafts, ...): one parallel block-diffusion pass over
+	 *     [anchor, MASK x (B - 1)] with the anchor at absolute position pos (every earlier position's taps are
+	 *     committed). Returns min(max_drafts, B - 1) drafted token IDs; out_logits (optional) receives the
+	 *     [B - 1, vocab] draft logits. A failed call leaves the drafter state unchanged.
+	 *   - rollback_dflash2_kv(len): rewinds the drafter context to the absolute positions [0, len): rows at or
+	 *     beyond len are dropped and the next commit continues at len. A draft whose pos is not the end of the
+	 *     committed context starts from an empty one.
+	 *   - reset_dflash2_state(): forgets all context and staged rows (slot start / end); weights stay loaded.
+	 *   - dflash2_block_size(): B of the loaded drafter, 0 when none is loaded.
+	 *
+	 * Without a DFlash2 path the defaults below keep every call inert: load fails with -ENOTSUP, the
+	 * state-only calls (commit, rollback, reset) succeed as no-ops.
+	 */
+	virtual int load_dflash2_drafter(const std::string &dir, std::string *err = nullptr)
+	{
+		(void)dir;
+		if (err)
+			*err = "this backend has no DFlash2 drafter path";
+		return -ENOTSUP;
+	}
+	virtual int set_hidden_tap_layers(const std::vector<uint32_t> &layer_ids)
+	{
+		(void)layer_ids;
+		return -ENOTSUP;
+	}
+	virtual int run_dflash2_draft_block(int32_t anchor_token,
+					    uint32_t pos,
+					    uint32_t max_drafts,
+					    std::vector<int32_t> &out_tokens,
+					    std::vector<float> *out_logits = nullptr,
+					    std::string *err = nullptr)
+	{
+		(void)anchor_token;
+		(void)pos;
+		(void)max_drafts;
+		(void)out_logits;
+		out_tokens.clear();
+		if (err)
+			*err = "this backend has no DFlash2 drafter path";
+		return -ENOTSUP;
+	}
+	virtual int commit_dflash2_taps(uint32_t n_accepted_tokens)
+	{
+		(void)n_accepted_tokens;
+		return 0;
+	}
+	virtual int rollback_dflash2_kv(size_t new_kv_len, std::string *err = nullptr)
+	{
+		(void)new_kv_len;
+		(void)err;
+		return 0;
+	}
+	virtual int reset_dflash2_state() { return 0; }
+	virtual uint32_t dflash2_block_size() const { return 0u; }
 };
 
 std::unique_ptr<ComputeBackend> create_cpu_backend();

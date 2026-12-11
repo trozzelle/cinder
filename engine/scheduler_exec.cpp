@@ -883,6 +883,8 @@ struct DualGpuEngine::ExecState {
 	std::vector<CompactLogitRow>    verify_compact_rows_;
 	std::vector<float>              verify_raw_logits_; /* unmasked target rows (dump_logits of a constrained round) */
 	std::vector<int32_t>            verify_tokens_;
+	std::vector<int32_t>            neural_drafts_; /* drafts of the neural drafter before prompt-copy arbitration */
+	std::vector<int32_t>            hybrid_drafts_; /* arbitrated drafts (neural + prompt-copy) of one round */
 	std::vector<std::vector<float>> draft_probs_;
 	std::vector<float>              target_p_;
 	std::vector<float>              residual_p_;
@@ -956,6 +958,9 @@ struct DualGpuEngine::ExecState {
 				  size_t mtp_h_offset = 0u);
 
 	void disable_spec_history_mode(SlotCtx &slot);
+	bool hybrid_copy_enabled(const SlotCtx &slot) const;
+	void feed_copy_history(SlotCtx &slot, const int32_t *tokens, size_t count);
+	void arm_dflash2_taps(SlotCtx &slot);
 	void transition_slot0_from_spec(SlotCtx &slot);
 
 	int run_mtp_prefill_chunk(SlotCtx &slot, uint32_t p, uint32_t n);
@@ -975,6 +980,7 @@ struct DualGpuEngine::ExecState {
 					   const std::vector<int32_t> &verify_tokens,
 					   uint32_t K,
 					   uint32_t commit_idx,
+					   bool done,
 					   std::string *err);
 	int run_speculative_round_slot0(SlotCtx &slot, std::string *err);
 
@@ -1074,6 +1080,8 @@ struct DualGpuEngine::ExecState::SlotCtx {
 	bool   draft_zero_replay    = false;
 	bool   mtp_has_prev_h       = false;
 	size_t cur_mtp_h_offset     = 0u;
+	bool   dflash2_taps         = false; /* DFlash2 tap capture is armed on the target backend for this slot */
+	PromptCopyMatcher copy_matcher;      /* hybrid prompt-copy history: processed tokens + [cur_tok] */
 
 	void clear()
 	{
@@ -1095,6 +1103,8 @@ struct DualGpuEngine::ExecState::SlotCtx {
 		draft_zero_replay    = false;
 		mtp_has_prev_h       = false;
 		cur_mtp_h_offset     = 0u;
+		dflash2_taps         = false;
+		copy_matcher.reset();
 	}
 };
 
@@ -1411,6 +1421,43 @@ void DualGpuEngine::ExecState::disable_spec_history_mode(SlotCtx &slot)
 			(void)eng_.secondary_->set_recurrent_history_mode(false, 0u);
 		slot.draft_zero_replay = false;
 	}
+	if (slot.dflash2_taps && eng_.primary_) {
+		if (eng_.primary_->bind_thread() == 0) {
+			(void)eng_.primary_->set_hidden_tap_layers({});
+			(void)eng_.primary_->reset_dflash2_state();
+		}
+		slot.dflash2_taps = false;
+	}
+}
+
+/*
+ * The prompt-copy lookup serves the drafters whose own state does not depend on the width of the verify pass (MTP,
+ * DFlash2); an external draft model always verifies exactly its own drafts.
+ */
+bool DualGpuEngine::ExecState::hybrid_copy_enabled(const SlotCtx &slot) const
+{
+	return slot.speculative_eligible && slot.id == 0u && eng_.opts_.mode == ExecMode::Speculative &&
+	       eng_.opts_.draft_mode != DraftMode::External && eng_.opts_.hybrid_draft.enable_prompt_copy;
+}
+
+void DualGpuEngine::ExecState::feed_copy_history(SlotCtx &slot, const int32_t *tokens, size_t count)
+{
+	if (hybrid_copy_enabled(slot))
+		slot.copy_matcher.append_tokens(tokens, count);
+}
+
+/* Starts DFlash2 tap capture for a solo speculative slot; without taps the drafter has no context, so the slot decodes plainly. */
+void DualGpuEngine::ExecState::arm_dflash2_taps(SlotCtx &slot)
+{
+	slot.dflash2_taps = false;
+	if (eng_.primary_->bind_thread() == 0 &&
+	    eng_.primary_->set_hidden_tap_layers(eng_.dflash2_tap_layers_) == 0 &&
+	    eng_.primary_->reset_dflash2_state() == 0) {
+		slot.dflash2_taps = true;
+		return;
+	}
+	(void)eng_.primary_->set_hidden_tap_layers({});
+	slot.speculative_eligible = false;
 }
 
 void DualGpuEngine::ExecState::transition_slot0_from_spec(SlotCtx &slot)
@@ -1546,8 +1593,16 @@ void DualGpuEngine::ExecState::save_slot_checkpoint(SlotCtx &slot,
 		return;
 
 	StateSnapshot ps, ss;
+	const bool spec_slot0 = (eng_.opts_.mode == ExecMode::Speculative && include_secondary && slot.id == 0u);
+	const bool is_mtp     = (spec_slot0 && eng_.opts_.draft_mode == DraftMode::Mtp);
+	/*
+	 * With draft_gpu == target_gpu the MTP block lives on the target backend: its KV rows and the boundary hidden
+	 * state ride in the primary snapshot and there is no secondary one.
+	 */
+	const bool mtp_on_target = (is_mtp && eng_.same_gpu_spec_);
+	const uint32_t mtp_n     = is_mtp ? (seq_n - 1u) : 0u;
 	if (eng_.primary_->bind_thread() != 0 ||
-	    eng_.primary_->capture_state_snapshot_slot(slot.id, seq_n, 0u, ps) != 0 ||
+	    eng_.primary_->capture_state_snapshot_slot(slot.id, seq_n, mtp_on_target ? mtp_n : 0u, ps) != 0 ||
 	    ps.empty())
 		return;
 
@@ -1556,13 +1611,11 @@ void DualGpuEngine::ExecState::save_slot_checkpoint(SlotCtx &slot,
 		    eng_.secondary_->capture_state_snapshot_slot(slot.id, seq_n, 0u, ss) != 0 ||
 		    ss.empty())
 			return;
-	} else if (eng_.opts_.mode == ExecMode::Speculative && include_secondary &&
-		   slot.id == 0u && eng_.secondary_) {
-		const bool is_mtp = (eng_.opts_.draft_mode == DraftMode::Mtp);
-		const uint32_t mtp_n = (is_mtp && seq_n > 0u) ? (seq_n - 1u) : 0u;
-		if (eng_.secondary_->bind_thread() != 0 ||
-		    eng_.secondary_->capture_state_snapshot_slot(0u, is_mtp ? 0u : seq_n, mtp_n, ss) != 0 ||
-		    ss.empty())
+	} else if (spec_slot0 && eng_.opts_.draft_mode != DraftMode::DFlash2 && (eng_.secondary_ || mtp_on_target)) {
+		if (!mtp_on_target &&
+		    (eng_.secondary_->bind_thread() != 0 ||
+		     eng_.secondary_->capture_state_snapshot_slot(0u, is_mtp ? 0u : seq_n, mtp_n, ss) != 0 ||
+		     ss.empty()))
 			return;
 		if (is_mtp) {
 			if (!slot.mtp_has_prev_h || !eng_.shared_)
@@ -1576,13 +1629,13 @@ void DualGpuEngine::ExecState::save_slot_checkpoint(SlotCtx &slot,
 			    bi.size - mtp_h_offset < h_row_bytes)
 				return;
 			if (eng_.primary_->kind() == BackendKind::Metal &&
-			    eng_.secondary_->kind() == BackendKind::Metal &&
+			    eng_.draft_backend()->kind() == BackendKind::Metal &&
 			    !bi.is_zero_copy) {
 				if (macrdna_metal_buf_sync_to_r9700(eng_.shared_, mtp_h_offset, h_row_bytes) != 0)
 					return;
 			}
 			const auto *src = static_cast<const uint8_t *>(bi.cpu_ptr) + mtp_h_offset;
-			ss.mtp_boundary_h.assign(src, src + h_row_bytes);
+			(mtp_on_target ? ps : ss).mtp_boundary_h.assign(src, src + h_row_bytes);
 		}
 	}
 
@@ -1737,11 +1790,15 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 	const auto &prompt_ids = slot.item.req.prompt_ids;
 	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
 	const bool is_mtp_spec = (solo_spec && eng_.opts_.draft_mode == DraftMode::Mtp);
+	/* With draft_gpu == target_gpu the MTP rows and the boundary hidden state live in the primary snapshot. */
+	const bool mtp_on_target = (is_mtp_spec && eng_.same_gpu_spec_);
 	const bool is_hybrid   = is_slot_hybrid(solo_spec);
 	const bool sec_is_ls   = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
 	const bool sec_is_ext  = (solo_spec && eng_.opts_.draft_mode == DraftMode::External &&
 				  eng_.secondary_ != nullptr);
-	const bool require_sec = solo_spec || sec_is_ls;
+	const bool require_sec = sec_is_ls || (solo_spec && eng_.secondary_ != nullptr);
+	const PrefixEntryNeeds needs = mtp_on_target ? PrefixEntryNeeds::MtpPrimary
+				       : (require_sec ? PrefixEntryNeeds::Secondary : PrefixEntryNeeds::Primary);
 	const uint32_t sec_sid = sec_is_ext ? 0u : slot.id;
 	const bool pri_has_kv  = (eng_.primary_ && eng_.primary_->kv_pool_stats().total_blocks > 0u);
 	const bool sec_has_kv  = ((sec_is_ls || sec_is_ext) &&
@@ -1789,7 +1846,7 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 
 	uint32_t cached_len = 0u;
 	std::shared_ptr<const PrefixCacheEntry> hit = eng_.prefix_cache_->find_best_match(
-		prompt_ids, is_hybrid, cached_len, require_sec);
+		prompt_ids, is_hybrid, cached_len, needs);
 	if (!hit || cached_len == 0u) {
 		if (record_miss)
 			eng_.prefix_cache_->record_miss();
@@ -1799,8 +1856,9 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 	const size_t expected_h_row_bytes =
 		static_cast<size_t>(eng_.cfg_.mtp_hidden_dim()) *
 		(eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t));
+	const StateSnapshot &boundary_snap = mtp_on_target ? hit->primary_snap : hit->secondary_snap;
 	if ((require_sec && hit->secondary_snap.empty()) ||
-	    (is_mtp_spec && hit->secondary_snap.mtp_boundary_h.size() != expected_h_row_bytes)) {
+	    (is_mtp_spec && boundary_snap.mtp_boundary_h.size() != expected_h_row_bytes)) {
 		if (record_miss)
 			eng_.prefix_cache_->record_miss();
 		return 0u;
@@ -1843,22 +1901,19 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 				0u, hit->secondary_snap, cached_len,
 				(is_hybrid && sec_has_kv) ? (pinned_sec >> kKvBlockShift) : 0u);
 		}
-		if (rrc == 0 && is_mtp_spec && eng_.shared_) {
-			struct macrdna_metal_buf_info bi{};
-			rrc = macrdna_metal_buf_get_info(eng_.shared_, &bi);
-			if (rrc == 0 && (!bi.cpu_ptr || bi.size < expected_h_row_bytes))
-				rrc = -EIO;
-			if (rrc == 0) {
-				std::memcpy(bi.cpu_ptr,
-					    hit->secondary_snap.mtp_boundary_h.data(),
-					    expected_h_row_bytes);
-				rrc = sync_shared_direction(eng_.shared_, BackendKind::Cpu,
-							    eng_.secondary_->kind(),
-							    0u, expected_h_row_bytes);
-			}
-			if (rrc == 0)
-				slot.mtp_has_prev_h = true;
+	}
+	if (rrc == 0 && is_mtp_spec && eng_.shared_) {
+		struct macrdna_metal_buf_info bi{};
+		rrc = macrdna_metal_buf_get_info(eng_.shared_, &bi);
+		if (rrc == 0 && (!bi.cpu_ptr || bi.size < expected_h_row_bytes))
+			rrc = -EIO;
+		if (rrc == 0) {
+			std::memcpy(bi.cpu_ptr, boundary_snap.mtp_boundary_h.data(), expected_h_row_bytes);
+			rrc = sync_shared_direction(eng_.shared_, BackendKind::Cpu, eng_.draft_backend()->kind(),
+						    0u, expected_h_row_bytes);
 		}
+		if (rrc == 0)
+			slot.mtp_has_prev_h = true;
 	}
 
 	if (rrc != 0) {
@@ -2411,6 +2466,10 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 			slot.processed.assign(slot.item.req.prompt_ids.begin(),
 					      slot.item.req.prompt_ids.begin() + cached_len);
 		}
+		if (solo_spec && eng_.opts_.draft_mode == DraftMode::DFlash2)
+			arm_dflash2_taps(slot);
+		if (cached_len > 0u)
+			feed_copy_history(slot, slot.processed.data(), slot.processed.size());
 		if (eng_.prefix_cache_ && eng_.prefix_cache_->enabled() &&
 		    slot.item.req.prefix_checkpoint_pos > cached_len &&
 		    slot.item.req.prefix_checkpoint_pos < prompt_len) {
@@ -2660,6 +2719,7 @@ int DualGpuEngine::ExecState::run_expert_split_layers(const BatchItem *items,
 int DualGpuEngine::ExecState::run_mtp_prefill_chunk(SlotCtx &slot, uint32_t p, uint32_t n)
 {
 	const auto &prompt_ids = slot.item.req.prompt_ids;
+	ComputeBackend *draft = eng_.draft_backend();
 	struct macrdna_metal_buf_info pf_info{};
 	int rc = macrdna_metal_buf_get_info(eng_.shared_, &pf_info);
 	if (rc == 0 && !pf_info.cpu_ptr)
@@ -2673,7 +2733,7 @@ int DualGpuEngine::ExecState::run_mtp_prefill_chunk(SlotCtx &slot, uint32_t p, u
 		rc = eng_.primary_->sync();
 	if (rc == 0)
 		rc = sync_shared_direction(eng_.shared_, eng_.primary_->kind(),
-					   eng_.secondary_->kind(),
+					   draft->kind(),
 					   dst_off, static_cast<size_t>(n) * h_row_bytes);
 	if (rc == 0) {
 		const uint32_t mtp_n = slot.mtp_has_prev_h ? n : (n > 1u ? (n - 1u) : 0u);
@@ -2682,14 +2742,14 @@ int DualGpuEngine::ExecState::run_mtp_prefill_chunk(SlotCtx &slot, uint32_t p, u
 			const int32_t *mtp_toks = slot.mtp_has_prev_h
 						  ? (prompt_ids.data() + p)
 						  : (prompt_ids.data() + p + 1u);
-			rc = eng_.secondary_->bind_thread();
+			rc = draft->bind_thread();
 			if (rc == 0)
-				rc = eng_.secondary_->run_mtp_step(
+				rc = draft->run_mtp_step(
 					mtp_toks, mtp_pos, mtp_n,
 					eng_.shared_, 0u, eng_.opts_.wire_f32,
 					nullptr);
 			if (rc == 0)
-				rc = eng_.secondary_->sync();
+				rc = draft->sync();
 		}
 	}
 	if (rc != 0)
@@ -2698,7 +2758,7 @@ int DualGpuEngine::ExecState::run_mtp_prefill_chunk(SlotCtx &slot, uint32_t p, u
 	const size_t last_row_off = dst_off + static_cast<size_t>(n - 1u) * h_row_bytes;
 	if (last_row_off > 0u) {
 		if (eng_.primary_->kind() == BackendKind::Metal &&
-		    eng_.secondary_->kind() == BackendKind::Metal &&
+		    draft->kind() == BackendKind::Metal &&
 		    !pf_info.is_zero_copy) {
 			rc = macrdna_metal_buf_sync_to_r9700(eng_.shared_, last_row_off, h_row_bytes);
 		}
@@ -2707,7 +2767,7 @@ int DualGpuEngine::ExecState::run_mtp_prefill_chunk(SlotCtx &slot, uint32_t p, u
 				     static_cast<const uint8_t *>(pf_info.cpu_ptr) + last_row_off,
 				     h_row_bytes);
 			rc = sync_shared_direction(eng_.shared_, BackendKind::Cpu,
-						   eng_.secondary_->kind(),
+						   draft->kind(),
 						   0u, h_row_bytes);
 		}
 	}
@@ -2720,13 +2780,14 @@ int DualGpuEngine::ExecState::run_mtp_prefill_chunk(SlotCtx &slot, uint32_t p, u
 
 void DualGpuEngine::ExecState::arm_solo_spec_slot0(SlotCtx &slot)
 {
-	const bool is_mtp = (eng_.opts_.draft_mode == DraftMode::Mtp);
-	const uint32_t hist_slots = eng_.opts_.draft_tokens + 1u;
+	const bool is_external = (eng_.opts_.draft_mode == DraftMode::External);
+	/* One history slot per row of the widest verify pass: the anchor plus the neural drafts or a prompt-copy window. */
+	const uint32_t hist_slots = spec_max_verify_rows(eng_.opts_);
 	if (eng_.primary_->bind_thread() == 0 &&
 	    eng_.primary_->set_recurrent_history_mode(true, hist_slots) == 0) {
 		slot.target_zero_replay = true;
 	}
-	if (!is_mtp && eng_.secondary_) {
+	if (is_external && eng_.secondary_) {
 		if (eng_.secondary_->bind_thread() == 0 &&
 		    eng_.secondary_->set_recurrent_history_mode(true, hist_slots) == 0) {
 			slot.draft_zero_replay = true;
@@ -3367,6 +3428,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			slot.prompt_pos = late_cached;
 			slot.pos        = late_cached;
 			slot.processed.assign(prompt_ids.begin(), prompt_ids.begin() + late_cached);
+			feed_copy_history(slot, slot.processed.data(), slot.processed.size());
 			if (slot.ckpt_target <= late_cached)
 				slot.ckpt_target = 0u;
 		}
@@ -3380,6 +3442,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 	const uint32_t V = eng_.cfg_.vocab_size;
 	const bool is_mtp = (eng_.opts_.mode == ExecMode::Speculative &&
 			     eng_.opts_.draft_mode == DraftMode::Mtp);
+	const bool is_external = (eng_.opts_.mode == ExecMode::Speculative &&
+				  eng_.opts_.draft_mode == DraftMode::External);
 	const bool solo_uncontended = (count_active_slots() == 1u &&
 				       pending_empty() &&
 				       preempted_.empty() &&
@@ -3394,7 +3458,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 				       solo_uncontended &&
 				       (target_end - p) > chunk_cap);
 	const bool use_spec_ext_solo = (eng_.opts_.mode == ExecMode::Speculative &&
-					!is_mtp && slot.speculative_eligible &&
+					is_external && slot.speculative_eligible &&
 					slot.id == 0u && eng_.secondary_ != nullptr &&
 					solo_uncontended);
 	const uint32_t n = (use_pd_prefill || use_ls_solo_pipe || use_spec_ext_solo)
@@ -3530,25 +3594,35 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 				rc = call_lm_head(eng_.primary_.get(), n, true, pf_compact_topk,
 						  batch_logits_, V, batch_compact_rows_, pf_used_compact);
 
-			if (rc == 0 && slot.speculative_eligible && slot.id == 0u && eng_.secondary_) {
-				if (is_mtp) {
-					rc = run_mtp_prefill_chunk(slot, p, n);
-				} else {
-					/* External draft prefill for same chunk on slot 0 */
-					rc = eng_.primary_->sync();
-					if (rc == 0)
-						rc = eng_.secondary_->bind_thread();
-					if (rc == 0 && eng_.draft_cfg_.has_ple())
-						rc = eng_.secondary_->set_ple_tokens_slot(0u, prompt_ids.data() + p, p, n);
-					if (rc == 0)
-						rc = eng_.secondary_->embed_tokens(prompt_ids.data() + p, n);
-					if (rc == 0)
-						rc = eng_.secondary_->run_layer_range_slot(0u, eng_.draft_cfg_.n_layers, 0u, p, n);
-					if (rc == 0)
-						rc = eng_.secondary_->sync();
-				}
+			if (rc == 0 && slot.speculative_eligible && slot.id == 0u && is_mtp) {
+				rc = run_mtp_prefill_chunk(slot, p, n);
+			} else if (rc == 0 && slot.speculative_eligible && slot.id == 0u && is_external &&
+				   eng_.secondary_) {
+				/* External draft prefill for same chunk on slot 0 */
+				rc = eng_.primary_->sync();
+				if (rc == 0)
+					rc = eng_.secondary_->bind_thread();
+				if (rc == 0 && eng_.draft_cfg_.has_ple())
+					rc = eng_.secondary_->set_ple_tokens_slot(0u, prompt_ids.data() + p, p, n);
+				if (rc == 0)
+					rc = eng_.secondary_->embed_tokens(prompt_ids.data() + p, n);
+				if (rc == 0)
+					rc = eng_.secondary_->run_layer_range_slot(0u, eng_.draft_cfg_.n_layers, 0u, p, n);
+				if (rc == 0)
+					rc = eng_.secondary_->sync();
 			} else if (rc == 0) {
 				rc = eng_.primary_->sync();
+				/* The slot-0 forward staged one tap row per prompt token: they become the drafter's context. */
+				if (rc == 0 && slot.dflash2_taps) {
+					const int trc = eng_.primary_->commit_dflash2_taps(n);
+					if (trc != 0) {
+						std::fprintf(stderr,
+							     "cinder: DFlash2 tap commit failed during prefill (%d); "
+							     "decoding this request without speculation\n",
+							     trc);
+						transition_slot0_from_spec(slot);
+					}
+				}
 			}
 			break;
 		}
@@ -3575,12 +3649,13 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			      prompt_ids.begin() + p + n);
 	slot.prompt_pos += n;
 	slot.pos        += n;
+	feed_copy_history(slot, prompt_ids.data() + p, n);
 	if (slot.item.on_scope_prefill)
 		slot.item.on_scope_prefill(slot.pos);
 
 	/* Seal all completed 16-token blocks for immediate in-VRAM CoW prefix sharing */
 	commit_slot_kv_blocks(slot.id, slot.processed.data(), p, n,
-			      slot.speculative_eligible && slot.id == 0u && !is_mtp);
+			      slot.speculative_eligible && slot.id == 0u && is_external);
 
 	if (!slot.checkpoint_saved && slot.ckpt_target > 0u && slot.prompt_pos == slot.ckpt_target) {
 		save_slot_checkpoint(slot, slot.ckpt_target, slot.speculative_eligible, slot.cur_mtp_h_offset);
@@ -3622,6 +3697,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 	emit_token(slot, first_tok, first_need_lp ? &first_lp : nullptr,
 		   pf_scope_cap_ptr ? &pf_telemetry : nullptr);
 	slot.cur_tok = first_tok;
+	feed_copy_history(slot, &first_tok, 1u);
 
 	if (should_stop_slot(slot, first_tok, /*check_context=*/true)) {
 		if (is_req_cancelled(slot.item.req))
@@ -3646,15 +3722,36 @@ int DualGpuEngine::ExecState::commit_speculative_round_state(SlotCtx &slot,
 						      const std::vector<int32_t> &verify_tokens,
 						      uint32_t K,
 						      uint32_t commit_idx,
+						      bool done,
 						      std::string *err)
 {
 	const bool is_mtp            = (eng_.opts_.draft_mode == DraftMode::Mtp);
+	const bool is_external       = (eng_.opts_.draft_mode == DraftMode::External);
+	ComputeBackend *draft        = eng_.draft_backend();
 	const bool target_has_rec    = has_recurrent_state(eng_.cfg_);
-	const bool draft_has_rec     = !is_mtp && has_recurrent_state(eng_.draft_cfg_);
+	const bool draft_has_rec     = is_external && has_recurrent_state(eng_.draft_cfg_);
 	const uint32_t accepted_len  = commit_idx + 1u;
 	const size_t elem_bytes      = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
 	const size_t h_row_bytes     = static_cast<size_t>(eng_.cfg_.mtp_hidden_dim()) * elem_bytes;
 	int rc = 0;
+
+	/*
+	 * DFlash2: the verify pass staged one tap row per verify token. Promote exactly the accepted rows to drafter
+	 * context before any target replay below stages new rows over them.
+	 */
+	/*
+	 * Defer transition_slot0_from_spec() until after target recurrent state sync below so zero-replay history
+	 * commit still runs on the active slot before disabling speculation.
+	 */
+	bool dflash2_tap_commit_failed = false;
+	int  dflash2_tap_commit_rc     = 0;
+	if (slot.dflash2_taps && !done) {
+		dflash2_tap_commit_rc = eng_.primary_->bind_thread();
+		if (dflash2_tap_commit_rc == 0)
+			dflash2_tap_commit_rc = eng_.primary_->commit_dflash2_taps(accepted_len);
+		if (dflash2_tap_commit_rc != 0)
+			dflash2_tap_commit_failed = true;
+	}
 
 	if (is_mtp) {
 		const auto th0 = SteadyClock::now();
@@ -3664,7 +3761,7 @@ int DualGpuEngine::ExecState::commit_speculative_round_state(SlotCtx &slot,
 		if (rc == 0)
 			rc = eng_.primary_->sync();
 		if (rc == 0)
-			rc = sync_shared_direction(eng_.shared_, eng_.primary_->kind(), eng_.secondary_->kind(),
+			rc = sync_shared_direction(eng_.shared_, eng_.primary_->kind(), draft->kind(),
 						   0u, static_cast<size_t>(K + 1u) * h_row_bytes);
 		const auto th1 = SteadyClock::now();
 		slot.stats.handoff_total_us += elapsed_us(th0, th1);
@@ -3681,14 +3778,14 @@ int DualGpuEngine::ExecState::commit_speculative_round_state(SlotCtx &slot,
 		 * verified trunk hidden states (fixes n_accepted == K hole and chained drift).
 		 */
 		if (commit_idx > 0u) {
-			rc = eng_.secondary_->bind_thread();
+			rc = draft->bind_thread();
 			if (rc == 0) {
-				rc = eng_.secondary_->run_mtp_step(
+				rc = draft->run_mtp_step(
 					verify_tokens.data() + 1u, slot.pos, commit_idx,
 					eng_.shared_, 0u, eng_.opts_.wire_f32, nullptr);
 			}
 			if (rc == 0)
-				rc = eng_.secondary_->sync();
+				rc = draft->sync();
 			if (rc != 0) {
 				set_err(err, "speculative MTP KV refresh failed (" + std::to_string(rc) + ")");
 				return rc;
@@ -3717,7 +3814,7 @@ int DualGpuEngine::ExecState::commit_speculative_round_state(SlotCtx &slot,
 		return rc;
 	}
 
-	if (!is_mtp) {
+	if (is_external) {
 		rc = eng_.secondary_->bind_thread();
 		if (rc == 0) {
 			if (commit_idx == K) {
@@ -3753,12 +3850,21 @@ int DualGpuEngine::ExecState::commit_speculative_round_state(SlotCtx &slot,
 			return rc;
 		}
 	}
+	if (dflash2_tap_commit_failed) {
+		std::fprintf(stderr,
+			     "cinder: DFlash2 tap commit failed (%d); decoding this request without speculation\n",
+			     dflash2_tap_commit_rc);
+		transition_slot0_from_spec(slot);
+	}
 	return 0;
 }
 
 int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::string *err)
 {
-	const bool is_mtp = (eng_.opts_.draft_mode == DraftMode::Mtp);
+	const bool is_mtp      = (eng_.opts_.draft_mode == DraftMode::Mtp);
+	const bool is_dflash2  = (eng_.opts_.draft_mode == DraftMode::DFlash2);
+	const bool is_external = (eng_.opts_.draft_mode == DraftMode::External);
+	ComputeBackend *draft  = eng_.draft_backend();
 	const uint32_t V = eng_.cfg_.vocab_size;
 	const uint32_t max_tokens = slot.item.req.max_tokens;
 	const uint32_t remaining  = max_tokens - slot.stats.generated_tokens;
@@ -3769,11 +3875,11 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 		return 0;
 	}
 	const uint32_t ctx_left   = eff_ctx_len - slot.pos;
-	const uint32_t max_pkt_k  = is_mtp
-					    ? eng_.opts_.draft_tokens
-					    : static_cast<uint32_t>(
+	const uint32_t max_pkt_k  = is_external
+					    ? static_cast<uint32_t>(
 						      (MACRDNA_METAL_PAGE_SIZE - sizeof(uint32_t)) /
-						      sizeof(int32_t));
+						      sizeof(int32_t))
+					    : eng_.opts_.draft_tokens;
 	uint32_t K = std::min<uint32_t>(
 		{eng_.opts_.draft_tokens, remaining, ctx_left > 1u ? (ctx_left - 1u) : 0u, max_pkt_k});
 
@@ -3793,7 +3899,7 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 			return rc;
 		}
 	}
-	if (!is_mtp && !slot.draft_zero_replay && has_recurrent_state(eng_.draft_cfg_)) {
+	if (is_external && !slot.draft_zero_replay && has_recurrent_state(eng_.draft_cfg_)) {
 		rc = eng_.secondary_->bind_thread();
 		if (rc == 0)
 			rc = eng_.secondary_->snapshot_recurrent_state();
@@ -3812,7 +3918,7 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 	else
 		draft_probs_.clear();
 
-	rc = eng_.secondary_->bind_thread();
+	rc = draft->bind_thread();
 	if (rc != 0) {
 		set_err(err, "speculative draft bind_thread failed");
 		return rc;
@@ -3825,50 +3931,110 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 	 */
 	TokenConstraint *constraint = slot.item.req.constraint.get();
 	ScopedConstraintCheckpoint window(constraint);
-	int32_t d_in = slot.cur_tok;
-	for (uint32_t i = 0u; i < K; i++) {
-		if (is_mtp) {
-			const uint32_t mtp_pos = (slot.pos > 0u) ? (slot.pos - 1u + i) : i;
-			rc = eng_.secondary_->run_mtp_step(
-				&d_in, mtp_pos, 1u,
-				(i == 0u) ? eng_.shared_ : nullptr,
-				(i == 0u) ? slot.cur_mtp_h_offset : 0u,
-				eng_.opts_.wire_f32,
-				draft_logits_.data());
-			if (rc == 0)
-				rc = eng_.secondary_->sync();
-		} else {
-			rc = 0;
-			if (eng_.draft_cfg_.has_ple())
-				rc = eng_.secondary_->set_ple_tokens(&d_in, slot.pos + i, 1u);
-			if (rc == 0)
-				rc = eng_.secondary_->embed_tokens(&d_in, 1u);
-			if (rc == 0)
-				rc = eng_.secondary_->run_layer_range(0u, eng_.draft_cfg_.n_layers, slot.pos + i, 1u);
-			if (rc == 0)
-				rc = eng_.secondary_->final_norm_and_lm_head(1u, true, draft_logits_.data());
-			if (rc == 0)
-				rc = eng_.secondary_->sync();
-		}
+	if (is_dflash2) {
+		/* One parallel block-diffusion pass over the committed taps drafts every row at once. */
+		std::string d2_err;
+		rc = draft->run_dflash2_draft_block(slot.cur_tok, slot.pos, K, neural_drafts_, nullptr, &d2_err);
 		if (rc != 0) {
-			set_err(err, "speculative draft step failed (" + std::to_string(rc) + ")");
-			return rc;
+			/*
+			 * A failed draft pass leaves the target and the drafter's committed context untouched, so the request
+			 * decodes plainly instead of aborting. The constraint window closes first (it has not advanced): the plain
+			 * decode must keep the tokens it accepts.
+			 */
+			std::fprintf(stderr, "cinder: DFlash2 draft failed (%d%s%s); decoding this request without speculation\n",
+				     rc, d2_err.empty() ? "" : ": ", d2_err.c_str());
+			window.restore();
+			transition_slot0_from_spec(slot);
+			return run_decode_batch({0u}, err);
 		}
-		if (constraint)
-			constraint->mask_logits(draft_logits_.data(), V);
-		int32_t next_d = sample_token(draft_logits_.data(), V, slot.eff_opts, slot.rng,
-					      stochastic ? &draft_probs_[i] : nullptr);
-		verify_tokens_[i + 1u] = next_d;
-		d_in = next_d;
-		/* A draft the grammar refuses or that ends the sequence is the last one: nothing legal follows it. */
-		if (constraint && (!constraint->accept_token(next_d) || eng_.tok_.is_eos(next_d))) {
-			K = i + 1u;
-			break;
+		K = std::min<uint32_t>(K, static_cast<uint32_t>(neural_drafts_.size()));
+		verify_tokens_.resize(K + 1u);
+		if (stochastic)
+			draft_probs_.resize(K);
+		for (uint32_t i = 0u; i < K; i++) {
+			const int32_t d = neural_drafts_[i];
+			verify_tokens_[i + 1u] = d;
+			if (stochastic) {
+				/* A DFlash2 draft is a point mass: speculative sampling accepts it with probability p(d) and
+				 * otherwise resamples from p without d, which keeps the output distribution exact. */
+				draft_probs_[i].assign(V, 0.0f);
+				if (d >= 0 && static_cast<uint32_t>(d) < V)
+					draft_probs_[i][static_cast<size_t>(d)] = 1.0f;
+			}
+			/* A draft the grammar refuses or that ends the sequence is the last one. */
+			if (constraint && (!constraint->accept_token(d) || eng_.tok_.is_eos(d))) {
+				K = i + 1u;
+				break;
+			}
+		}
+	} else {
+		int32_t d_in = slot.cur_tok;
+		for (uint32_t i = 0u; i < K; i++) {
+			if (is_mtp) {
+				const uint32_t mtp_pos = (slot.pos > 0u) ? (slot.pos - 1u + i) : i;
+				rc = draft->run_mtp_step(
+					&d_in, mtp_pos, 1u,
+					(i == 0u) ? eng_.shared_ : nullptr,
+					(i == 0u) ? slot.cur_mtp_h_offset : 0u,
+					eng_.opts_.wire_f32,
+					draft_logits_.data());
+				if (rc == 0)
+					rc = draft->sync();
+			} else {
+				rc = 0;
+				if (eng_.draft_cfg_.has_ple())
+					rc = draft->set_ple_tokens(&d_in, slot.pos + i, 1u);
+				if (rc == 0)
+					rc = draft->embed_tokens(&d_in, 1u);
+				if (rc == 0)
+					rc = draft->run_layer_range(0u, eng_.draft_cfg_.n_layers, slot.pos + i, 1u);
+				if (rc == 0)
+					rc = draft->final_norm_and_lm_head(1u, true, draft_logits_.data());
+				if (rc == 0)
+					rc = draft->sync();
+			}
+			if (rc != 0) {
+				set_err(err, "speculative draft step failed (" + std::to_string(rc) + ")");
+				return rc;
+			}
+			if (constraint)
+				constraint->mask_logits(draft_logits_.data(), V);
+			int32_t next_d = sample_token(draft_logits_.data(), V, slot.eff_opts, slot.rng,
+						      stochastic ? &draft_probs_[i] : nullptr);
+			verify_tokens_[i + 1u] = next_d;
+			d_in = next_d;
+			/* A draft the grammar refuses or that ends the sequence is the last one: nothing legal follows it. */
+			if (constraint && (!constraint->accept_token(next_d) || eng_.tok_.is_eos(next_d))) {
+				K = i + 1u;
+				break;
+			}
 		}
 	}
 	window.restore();
 	if (constraint)
 		verify_tokens_.resize(K + 1u);
+
+	/*
+	 * Hybrid prompt-copy lookup (MTP, DFlash2): a continuation copied from the slot's own history replaces or extends
+	 * the neural drafts, so one verify pass covers up to hybrid_draft.max_verify_window drafts. Only exact greedy
+	 * rounds use it; a stochastic or grammar-constrained round keeps the neural drafts.
+	 */
+	if (!stochastic && !constraint && hybrid_copy_enabled(slot) &&
+	    K < eng_.opts_.hybrid_draft.max_verify_window) {
+		const uint32_t max_k = std::min<uint32_t>(
+			{spec_max_verify_rows(eng_.opts_) - 1u, remaining, ctx_left > 1u ? (ctx_left - 1u) : 0u});
+		if (max_k > K) {
+			hybrid_drafts_.resize(max_k);
+			const size_t n_h = arbitrate_hybrid_drafts(eng_.opts_.hybrid_draft, slot.copy_matcher,
+								   verify_tokens_.data() + 1u, K, count_active_slots(),
+								   hybrid_drafts_.data(), max_k);
+			if (n_h > 0u) {
+				K = static_cast<uint32_t>(n_h);
+				verify_tokens_.resize(K + 1u);
+				std::memcpy(verify_tokens_.data() + 1u, hybrid_drafts_.data(), n_h * sizeof(int32_t));
+			}
+		}
+	}
 
 	const uint32_t spec_compact_topk = compact_topk_needed(
 		slot.item.req, slot.samp, slot.eff_opts, eng_.opts_.head_screen, eng_.opts_.dump_logits);
@@ -3952,7 +4118,7 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 	bool state_committed = false;
 	if (!done || (!slot.stats.cancelled && !slot.stats.stopped_by_sequence &&
 		      eng_.prefix_cache_ && eng_.prefix_cache_->enabled())) {
-		rc = commit_speculative_round_state(slot, verify_tokens_, K, commit_idx, err);
+		rc = commit_speculative_round_state(slot, verify_tokens_, K, commit_idx, done, err);
 		if (rc != 0)
 			return rc;
 		state_committed = true;
@@ -3963,6 +4129,12 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 		slot.processed.push_back(verify_tokens_[j]);
 	slot.pos += accepted_prefix_len;
 	slot.cur_tok = bonus_tok;
+	if (!done && hybrid_copy_enabled(slot)) {
+		/* The history already ends with the anchor: add the accepted drafts and the new anchor. */
+		if (commit_idx > 0u)
+			slot.copy_matcher.append_tokens(verify_tokens_.data() + 1u, commit_idx);
+		slot.copy_matcher.append_tokens(&bonus_tok, 1u);
+	}
 
 	/*
 	 * Seal full 16-token KV blocks ONLY after acceptance for [prev_pos, prev_pos + accepted],
@@ -3972,11 +4144,11 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 		const uint32_t keep_blks = KvBlockPool::blocks_for_tokens(slot.pos);
 		if (commit_idx < K && eng_.primary_->bind_thread() == 0)
 			eng_.primary_->truncate_slot_kv_blocks(0u, keep_blks);
-		if (!is_mtp && state_committed && commit_idx < K && eng_.secondary_ &&
+		if (is_external && state_committed && commit_idx < K && eng_.secondary_ &&
 		    eng_.secondary_->bind_thread() == 0)
 			eng_.secondary_->truncate_slot_kv_blocks(0u, keep_blks);
 		commit_slot_kv_blocks(0u, slot.processed.data(), prev_pos, accepted_prefix_len,
-				      !is_mtp && state_committed);
+				      is_external && state_committed);
 	}
 
 	if (done || slot.pos >= eff_ctx_len) {

@@ -16,7 +16,7 @@ std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
 	const std::vector<int32_t> &prompt_ids,
 	bool is_hybrid,
 	uint32_t &out_match_len,
-	bool require_secondary)
+	PrefixEntryNeeds needs)
 {
 	std::lock_guard<std::mutex> lk(mu_);
 	out_match_len = 0u;
@@ -28,7 +28,9 @@ std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
 	size_t best_len = 0u;
 
 	for (size_t i = 0; i < entries_.size(); i++) {
-		if (require_secondary && entries_[i].entry->secondary_snap.empty())
+		const PrefixCacheEntry &cand = *entries_[i].entry;
+		if ((needs == PrefixEntryNeeds::Secondary && cand.secondary_snap.empty()) ||
+		    (needs == PrefixEntryNeeds::MtpPrimary && cand.primary_snap.mtp_boundary_h.empty()))
 			continue;
 		const auto &et = entries_[i].entry->tokens;
 		if (et.empty())
@@ -102,12 +104,18 @@ void PrefixCache::insert(std::vector<int32_t> tokens,
 	/* Replace existing entry with identical token prefix if already present */
 	for (size_t i = 0; i < entries_.size(); i++) {
 		if (entries_[i].entry->tokens == entry->tokens) {
-			/* Preserve existing non-empty secondary_snap (e.g. Option 2 speculative
-			 * draft/MTP state) when a batched target-only turn re-inserts the same key. */
-			if (entry->secondary_snap.empty() && !entries_[i].entry->secondary_snap.empty()) {
-				entry->secondary_snap = entries_[i].entry->secondary_snap;
-				new_bytes = entry->byte_size();
-			}
+			const PrefixCacheEntry &old = *entries_[i].entry;
+			/*
+			 * A batched target-only turn re-inserting the same key must not drop the draft state of a speculative
+			 * checkpoint: the secondary snapshot (draft backend or separate MTP block) and, when the MTP block lives on
+			 * the target backend, the MTP rows and boundary hidden state inside the primary snapshot. The trunk part of
+			 * both snapshots is identical at the same token boundary.
+			 */
+			if (entry->secondary_snap.empty() && !old.secondary_snap.empty())
+				entry->secondary_snap = old.secondary_snap;
+			if (entry->primary_snap.mtp_boundary_h.empty() && !old.primary_snap.mtp_boundary_h.empty())
+				entry->primary_snap = old.primary_snap;
+			new_bytes = entry->byte_size();
 			if (new_bytes > max_bytes_)
 				return;
 			Slot slot{std::move(entry), ++use_clock_, new_bytes};
