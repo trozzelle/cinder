@@ -591,6 +591,7 @@ int parse_dflash2_config_json(const JsonValue &root,
 	}
 
 	/* Block attention mask: dflash_config.causal wins over the HF-style is_causal of text_config / the top level. */
+	bool is_causal_explicit = false;
 	{
 		const JsonValue *cv = dc ? dc->find("causal") : nullptr;
 		if (!cv || cv->is_null())
@@ -602,7 +603,8 @@ int parse_dflash2_config_json(const JsonValue &root,
 				set_err(err, "DFlash2 config causal / is_causal must be a boolean");
 				return -EINVAL;
 			}
-			out.is_causal = cv->as_bool();
+			out.is_causal      = cv->as_bool();
+			is_causal_explicit = true;
 		}
 	}
 
@@ -611,6 +613,7 @@ int parse_dflash2_config_json(const JsonValue &root,
 	 * (absent, null, or the identity of the transform) in dflash_config, text_config and the top level, so a
 	 * checkpoint that relies on one is refused rather than silently drafted wrongly.
 	 */
+	bool has_sliding_layer_types = false;
 	{
 		const JsonValue *scopes[3] = {dc, tc, &root};
 		auto unsupported = [&](const char *key, const char *neutral) {
@@ -618,40 +621,77 @@ int parse_dflash2_config_json(const JsonValue &root,
 					     " is)");
 			return -ENOTSUP;
 		};
+		auto is_num = [](const JsonValue *sc, const char *key, double neutral) {
+			const JsonValue *v = sc->find(key);
+			return !v || v->is_null() || (v->is_number() && std::fabs(v->as_double(0.0) - neutral) <= 1e-6);
+		};
+		auto is_bool_val = [](const JsonValue *sc, const char *key, bool neutral) {
+			const JsonValue *v = sc->find(key);
+			return !v || v->is_null() || (v->is_bool() && v->as_bool() == neutral);
+		};
+		auto is_str_val = [](const JsonValue *sc, const char *key, const char *neutral) {
+			const JsonValue *v = sc->find(key);
+			return !v || v->is_null() || (v->is_string() && v->as_string() == neutral);
+		};
 		for (const JsonValue *sc : scopes) {
 			if (!sc || !sc->is_object())
 				continue;
-			auto is_num = [&](const char *key, double neutral) {
-				const JsonValue *v = sc->find(key);
-				return !v || v->is_null() || (v->is_number() && std::fabs(v->as_double(0.0) - neutral) <= 1e-6);
-			};
-			auto is_false = [&](const char *key) {
-				const JsonValue *v = sc->find(key);
-				return !v || v->is_null() || (v->is_bool() && !v->as_bool());
-			};
-			if (!is_num("output_multiplier", 1.0))
+			if (!is_num(sc, "output_multiplier", 1.0))
 				return unsupported("output_multiplier", "1.0");
-			if (!is_num("final_logit_softcapping", 0.0))
+			if (!is_num(sc, "final_logit_softcapping", 0.0))
 				return unsupported("final_logit_softcapping", "null or 0");
-			if (!is_false("attention_sink_bias"))
+			if (!is_bool_val(sc, "attention_sink_bias", false))
 				return unsupported("attention_sink_bias", "false");
-			if (!is_num("attention_value_scale", 1.0))
+			if (!is_num(sc, "attention_value_scale", 1.0))
 				return unsupported("attention_value_scale", "null or 1.0");
-			if (!is_false("use_gemma_norm"))
+			if (!is_bool_val(sc, "use_gemma_norm", false))
 				return unsupported("use_gemma_norm", "false");
+			if (!is_bool_val(sc, "rope_is_neox_style", true))
+				return unsupported("rope_is_neox_style", "true");
+			if (!is_bool_val(sc, "is_neox_style", true))
+				return unsupported("is_neox_style", "true");
+			if (!is_num(sc, "partial_rotary_factor", 1.0))
+				return unsupported("partial_rotary_factor", "1.0");
+			if (!is_str_val(sc, "projector_type", "linear"))
+				return unsupported("projector_type", "null or \"linear\"");
+			for (const char *rk : {"rope_scaling", "rope_parameters"}) {
+				const JsonValue *ro = sc->find(rk);
+				if (!ro || ro->is_null())
+					continue;
+				if (!ro->is_object()) {
+					set_err(err, std::string("DFlash2 config ") + rk + " must be an object");
+					return -EINVAL;
+				}
+				if (!is_num(ro, "partial_rotary_factor", 1.0))
+					return unsupported("partial_rotary_factor", "1.0");
+				if (!is_str_val(ro, "rope_type", "default"))
+					return unsupported("rope_type", "null or \"default\"");
+				if (!is_str_val(ro, "type", "default"))
+					return unsupported("rope_scaling.type", "null or \"default\"");
+				if (!is_bool_val(ro, "use_fope", false))
+					return unsupported("use_fope", "false");
+				if (!is_num(ro, "rope_dim", static_cast<double>(out.head_dim)))
+					return unsupported("rope_dim", "null or head_dim");
+			}
 			/* sliding_window == 0 (full attention) is refused above, so only sliding layers are valid. */
 			if (const JsonValue *lt = sc->find("layer_types"); lt && !lt->is_null()) {
 				if (!lt->is_array()) {
 					set_err(err, "DFlash2 config layer_types must be an array");
 					return -EINVAL;
 				}
+				if (lt->as_array().size() != out.num_hidden_layers)
+					return unsupported("layer_types", "one sliding_attention entry per layer");
 				for (const JsonValue &el : lt->as_array()) {
 					if (!el.is_string() || el.as_string() != "sliding_attention")
 						return unsupported("layer_types", "sliding_attention for every layer");
 				}
+				has_sliding_layer_types = true;
 			}
 		}
 	}
+	/* Upstream sliding_attention layers default to causal when causal / is_causal is omitted. */
+	if (!is_causal_explicit && has_sliding_layer_types)
+		out.is_causal = true;
 
 	if (!get_f32_multi(tc, &root, "rms_norm_eps", out.rms_eps, found) ||
 	    out.rms_eps <= 0.0f) {
@@ -1350,7 +1390,13 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 		 * with is_causal, only the block rows [0, b].
 		 */
 		for (uint32_t b = 0u; b < B; b++) {
-			const size_t total_b = win_len + (cfg_.is_causal ? static_cast<size_t>(b) + 1u : static_cast<size_t>(B));
+			const size_t ctx_end  = win_len + static_cast<size_t>(b) + 1u;
+			const size_t ctx_skip = (cfg_.sliding_window > 0u && ctx_end > cfg_.sliding_window)
+							? std::min(win_len, ctx_end - cfg_.sliding_window)
+							: 0u;
+			const size_t row_win_start = win_start + ctx_skip;
+			const size_t row_win_len   = win_len - ctx_skip;
+			const size_t total_b = row_win_len + (cfg_.is_causal ? static_cast<size_t>(b) + 1u : static_cast<size_t>(B));
 			const float *qb = q_blk.data() + static_cast<size_t>(b) * q_dim;
 			float *ob = attn_out.data() + static_cast<size_t>(b) * q_dim;
 			for (uint32_t qh = 0u; qh < n_head; qh++) {
@@ -1359,9 +1405,9 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 
 				float max_s = -std::numeric_limits<float>::infinity();
 				for (size_t idx = 0u; idx < total_b; idx++) {
-					const float *k_ptr = (idx < win_len)
-								     ? ctx_k_row(win_start + idx)
-								     : k_blk.data() + (idx - win_len) * kv_dim;
+					const float *k_ptr = (idx < row_win_len)
+								     ? ctx_k_row(row_win_start + idx)
+								     : k_blk.data() + (idx - row_win_len) * kv_dim;
 					k_ptr += static_cast<size_t>(kh) * hd;
 					double dot = 0.0;
 					for (uint32_t d = 0u; d < hd; d++)
@@ -1387,9 +1433,9 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 				std::fill(oh_p, oh_p + hd, 0.0f);
 				for (size_t idx = 0u; idx < total_b; idx++) {
 					const float p = scores[idx] * inv_sum;
-					const float *v_ptr = (idx < win_len)
-								     ? ctx_v_row(win_start + idx)
-								     : v_blk.data() + (idx - win_len) * kv_dim;
+					const float *v_ptr = (idx < row_win_len)
+								     ? ctx_v_row(row_win_start + idx)
+								     : v_blk.data() + (idx - row_win_len) * kv_dim;
 					v_ptr += static_cast<size_t>(kh) * hd;
 					for (uint32_t d = 0u; d < hd; d++)
 						oh_p[d] += p * v_ptr[d];

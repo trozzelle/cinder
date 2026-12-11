@@ -8692,7 +8692,12 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 		get_state()->fail_get_fn_index = k;
 		if (symbol_names[static_cast<size_t>(k)].rfind("dflash2_", 0) == 0) {
 			/* The DFlash2 drafter kernels are optional: a missing one only disables the DFlash2 drafter. */
-			CHECK(create_hip_backend(mock_lib_path, hsaco_path) != nullptr);
+			auto be_no_d2 = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(be_no_d2 != nullptr);
+			std::string d2_err;
+			CHECK_EQ(be_no_d2->load_dflash2_drafter("/nonexistent", &d2_err), -ENOTSUP);
+			CHECK_EQ(be_no_d2->set_hidden_tap_layers({0u}), -ENOTSUP);
+			be_no_d2.reset();
 			CHECK(get_state()->active_allocs == 0);
 			continue;
 		}
@@ -12841,8 +12846,8 @@ const Dflash2KernelSig kDflash2Sigs[] = {
 	{"dflash2_ring_store", "ppppuuuu"},
 	/* src, coeffs, base, out, hidden, group_size, taps, side */
 	{"dflash2_causal_conv", "ppppuuuu"},
-	/* q, k_blk, v_blk, ring_k, ring_v, out, block_rows, n_head, n_kv, head_dim, win_start, win_len, kv_cap, is_causal */
-	{"dflash2_sw_gqa_attn", "ppppppuuuuuuuu"},
+	/* q, k_blk, v_blk, ring_k, ring_v, out, block_rows, n_head, n_kv, head_dim, win_start, win_len, kv_cap, sliding_window, is_causal */
+	{"dflash2_sw_gqa_attn", "ppppppuuuuuuuuu"},
 	/* logits, topk_ids, topk_unary, out_tokens, V, K */
 	{"dflash2_selector_topk", "ppppuu"},
 	/* topk_ids, topk_unary, proj_h, pred_cb, succ_cb, out_tokens, anchor_token, n_draft, K, R */
@@ -13142,9 +13147,10 @@ void test_hip_dflash2(const std::string &mock_lib_path,
 		/* Block mask: bidirectional (is_causal 0) here; the window is the whole committed context (6 rows). */
 		const std::vector<mock_hip_launch_record> attn = launches_of(st, "dflash2_sw_gqa_attn");
 		for (const mock_hip_launch_record &r : attn) {
-			CHECK_EQ(r.n_args, 14);
+			CHECK_EQ(r.n_args, 15);
 			CHECK_EQ(r.gx, 4);                   /* head */
 			CHECK_EQ(r.gy, 8);                   /* block row */
+			CHECK_EQ(r.shared, (6u + 8u) * sizeof(float));
 			CHECK_EQ(r.args[6], 8);              /* block_rows */
 			CHECK_EQ(r.args[7], 4);              /* n_head */
 			CHECK_EQ(r.args[8], 2);              /* n_kv */
@@ -13152,7 +13158,8 @@ void test_hip_dflash2(const std::string &mock_lib_path,
 			CHECK_EQ(r.args[10], 0);             /* win_start */
 			CHECK_EQ(r.args[11], 6);             /* win_len */
 			CHECK_EQ(r.args[12], 40);            /* kv_cap */
-			CHECK_EQ(r.args[13], 0);             /* is_causal */
+			CHECK_EQ(r.args[13], 8);             /* sliding_window */
+			CHECK_EQ(r.args[14], 0);             /* is_causal */
 		}
 
 		/* Raw backbone logits -> top-K per position -> the walk seeded with the anchor token. */
@@ -13251,8 +13258,10 @@ void test_hip_dflash2(const std::string &mock_lib_path,
 		const std::vector<mock_hip_launch_record> causal_attn = launches_of(st, "dflash2_sw_gqa_attn");
 		CHECK_EQ(causal_attn.size(), 2);
 		for (const mock_hip_launch_record &r : causal_attn) {
-			CHECK_EQ(r.n_args, 14);
-			CHECK_EQ(r.args[13], 1);
+			CHECK_EQ(r.n_args, 15);
+			CHECK_EQ(r.shared, (6u + 8u) * sizeof(float));
+			CHECK_EQ(r.args[13], 8);
+			CHECK_EQ(r.args[14], 1);
 		}
 	}
 	CHECK(get_state()->active_allocs == 0);
@@ -13507,6 +13516,195 @@ void test_hip_same_gpu_mtp_engine(const std::string &mock_lib_path,
 	}
 	CHECK_EQ(get_state()->active_allocs, 0);
 }
+
+/*
+ * Edge cases for HIP DFlash2: ring wrap & skip (> kv_cap), chunked ingest (> 128 rows), position-gap restart,
+ * rollback at/below ring watermark, upload/ingest/draft fault injection with stream drain & zero leaks, eager
+ * (non-captured) tapped 1-token forward under HIP Graph mode, and DualGpuEngine DraftMode::DFlash2 on HIP.
+ */
+void test_hip_dflash2_edge_cases_and_engine(const std::string &mock_lib_path,
+					    const std::string &hsaco_path,
+					    mock_hip_state *(*get_state)(),
+					    void (*reset_state)())
+{
+	void *mock = dlopen(mock_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	CHECK(mock != nullptr);
+	auto set_sig = reinterpret_cast<int (*)(const char *, const char *)>(dlsym(mock, "mock_hip_set_signature"));
+	CHECK(set_sig != nullptr);
+
+	TempFile q3_tf;
+	write_minimal_qwen3_gguf(q3_tf, 16u, GgmlType::F16);
+	GgufFile    q3_gguf;
+	ModelConfig q3_cfg;
+	CHECK(q3_gguf.open(q3_tf.path) == 0);
+	CHECK(q3_gguf.parse_model_config(q3_cfg) == 0);
+
+	TempDir ckpt("dflash2_edge");
+	write_dflash2_checkpoint(ckpt.path, q3_cfg.d_model, q3_cfg.vocab_size, "[0, 1]", 2u);
+
+	/* 1. Upload memcpy failure cleans up every allocation cleanly. */
+	reset_state();
+	CHECK(register_dflash2_signatures(set_sig));
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(q3_gguf, q3_cfg, 0u, q3_cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state(256u) == 0);
+		mock_hip_state *st = get_state();
+		st->fail_memcpy_after = 2;
+		std::string err;
+		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) != 0);
+		st->fail_memcpy_after = -1;
+		CHECK_EQ(hip->dflash2_block_size(), 0u);
+		/* Subsequent clean load succeeds on the same backend. */
+		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) == 0);
+		CHECK_EQ(hip->dflash2_block_size(), 8u);
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
+	CHECK_EQ(get_state()->free_while_async_pending, 0);
+
+	/* 2. Ring wrap, win_start > 0, commit > kv_cap (skip path), chunked ingest (>128), restart, rollback & faults. */
+	reset_state();
+	CHECK(register_dflash2_signatures(set_sig));
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(q3_gguf, q3_cfg, 0u, q3_cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state(256u) == 0);
+		std::string err;
+		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) == 0);
+		CHECK(hip->set_hidden_tap_layers({0u, 1u}) == 0);
+		mock_hip_state *st = get_state();
+
+		/* Ingest 140 rows (> kv_cap=40 and > 128-row chunk size) in one commit -> skip path + win_start > 0. */
+		std::vector<int32_t> long_prompt(140u, 1);
+		CHECK(hip->embed_tokens(long_prompt.data(), 140u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, q3_cfg.n_layers, 0u, 0u, 140u) == 0);
+		CHECK(hip->sync() == 0);
+		CHECK(hip->commit_dflash2_taps(140u) == 0);
+
+		std::vector<int32_t> toks;
+		st->launch_log_count = 0;
+		CHECK(hip->run_dflash2_draft_block(2, 140u, 4u, toks, nullptr, &err) == 0);
+		CHECK_EQ(toks.size(), 4u);
+		const auto attn = launches_of(st, "dflash2_sw_gqa_attn");
+		CHECK_EQ(attn.size(), 2u);
+		for (const auto &r : attn) {
+			CHECK_EQ(r.args[10], 132); /* win_start = 140 - 8 */
+			CHECK_EQ(r.args[11], 8);   /* win_len = sliding_window */
+			CHECK_EQ(r.shared, (8u + 8u) * sizeof(float));
+		}
+
+		/* Rollback below ring_lo (100) restarts context cleanly; next draft sees win_len = 0. */
+		CHECK(hip->rollback_dflash2_kv(50u, &err) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_dflash2_draft_block(2, 50u, 4u, toks, nullptr, &err) == 0);
+		const auto attn_rb = launches_of(st, "dflash2_sw_gqa_attn");
+		CHECK_EQ(attn_rb.size(), 2u);
+		CHECK_EQ(attn_rb[0].args[10], 50);
+		CHECK_EQ(attn_rb[0].args[11], 0);
+		CHECK_EQ(attn_rb[0].shared, 8u * sizeof(float));
+
+		/* Position-gap restart: draft at pos=90 after committed pos=50 restarts context to win_len = 0. */
+		st->launch_log_count = 0;
+		CHECK(hip->run_dflash2_draft_block(2, 90u, 4u, toks, nullptr, &err) == 0);
+		const auto attn_gap = launches_of(st, "dflash2_sw_gqa_attn");
+		CHECK_EQ(attn_gap.size(), 2u);
+		CHECK_EQ(attn_gap[0].args[10], 90);
+		CHECK_EQ(attn_gap[0].args[11], 0);
+
+		/* Fault injection: ingest launch failure restarts ring, then next draft recovers cleanly. */
+		std::vector<int32_t> chunk4 = {1, 2, 3, 4};
+		CHECK(hip->embed_tokens(chunk4.data(), 4u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, q3_cfg.n_layers, 0u, 90u, 4u) == 0);
+		CHECK(hip->sync() == 0);
+		st->fail_launch_after = 1;
+		CHECK(hip->commit_dflash2_taps(4u) != 0);
+		st->fail_launch_after = -1;
+		CHECK_EQ(st->pending_async_ops, 0);
+
+		/* Fault injection: mid-queue draft failure drains stream, leaves toks empty, and next draft succeeds. */
+		st->fail_launch_after = 3;
+		CHECK(hip->run_dflash2_draft_block(2, 94u, 4u, toks, nullptr, &err) != 0);
+		CHECK(toks.empty());
+		CHECK_EQ(st->pending_async_ops, 0);
+		st->fail_launch_after = -1;
+		CHECK(hip->run_dflash2_draft_block(2, 94u, 4u, toks, nullptr, &err) == 0);
+		CHECK_EQ(toks.size(), 4u);
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
+	CHECK_EQ(get_state()->free_while_async_pending, 0);
+
+	/* 3. Tapped 1-token slot-0 forward stays eager (zero HIP Graph captures) even when graph capture is enabled. */
+	::unsetenv(kHipGraphDisableEnv);
+	reset_state();
+	CHECK(register_dflash2_signatures(set_sig));
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(q3_gguf, q3_cfg, 0u, q3_cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state(32u) == 0);
+		std::string err;
+		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) == 0);
+		CHECK(hip->set_hidden_tap_layers({0u, 1u}) == 0);
+		const int32_t tok = 3;
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, q3_cfg.n_layers, 0u, 0u, 1u) == 0);
+		CHECK(hip->sync() == 0);
+		CHECK_EQ(get_state()->captures, 0);
+		CHECK_EQ(get_state()->illegal_capture_ops, 0);
+		CHECK(hip->commit_dflash2_taps(1u) == 0);
+	}
+	::setenv(kHipGraphDisableEnv, "1", 1);
+	CHECK_EQ(get_state()->active_allocs, 0);
+
+	/* 4. Engine-level DualGpuEngine run with DraftMode::DFlash2 on GpuChoice::Hip. */
+	struct Unlink {
+		std::string path;
+		~Unlink() { ::unlink(path.c_str()); }
+	} model{cinder::test_synth::write_cycle_model(973u, 8u, /*with_mtp=*/false, "hip_mock_d2_eng")};
+	GgufFile    eng_gguf;
+	ModelConfig eng_cfg;
+	CHECK(eng_gguf.open(model.path) == 0 && eng_gguf.parse_model_config(eng_cfg) == 0);
+	TempDir eng_ckpt("dflash2_hip_eng");
+	write_dflash2_checkpoint(eng_ckpt.path, eng_cfg.d_model, eng_cfg.vocab_size, "[0, 1]", 2u);
+
+	EngineOptions o{};
+	o.mode               = ExecMode::Speculative;
+	o.draft_mode         = DraftMode::DFlash2;
+	o.model_path         = model.path;
+	o.dflash2_model_path = eng_ckpt.path.string();
+	o.target_gpu         = GpuChoice::Hip;
+	o.draft_gpu          = GpuChoice::Hip;
+	o.hip_lib_path       = mock_lib_path;
+	o.hsaco_path         = hsaco_path;
+	o.context_len        = 64u;
+	o.prefill_chunk      = 8u;
+	o.max_batch_size     = 2u; /* exercises resolve_auto_kv_pool_tokens with DFlash2 HIP VRAM estimate */
+	o.prefix_cache_slots = 0u;
+	o.matmul_path        = MatmulPath::Scalar;
+
+	reset_state();
+	CHECK(register_dflash2_signatures(set_sig));
+	{
+		std::string   err;
+		DualGpuEngine eng;
+		CHECK(eng.init(o, &err) == 0);
+		mock_hip_state *st = get_state();
+		CHECK_EQ(st->module_load_count, 1);
+		std::vector<int32_t> prompt = {5, 6, 7, 8, 9, 10};
+		RunStats stats{};
+		CHECK(eng.generate(prompt, 6u, stats, nullptr, &err) == 0);
+		CHECK(stats.generated_tokens == 6u && stats.spec_rounds > 0u);
+		CHECK_EQ(st->module_load_count, 1);
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
+	CHECK_EQ(get_state()->module_unload_count, 1);
+	CHECK_EQ(get_state()->free_while_async_pending, 0);
+
+	dlclose(mock);
+}
+
 
 void run_tests(const std::string &mock_lib_path)
 {
@@ -15396,6 +15594,7 @@ void run_tests(const std::string &mock_lib_path)
 	/* 19. DFlash2 drafter on the HipBackend and same-GPU speculative MTP through DualGpuEngine */
 	test_hip_dflash2(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_dflash2_mhc_target(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+	test_hip_dflash2_edge_cases_and_engine(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_same_gpu_mtp_engine(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	/* Verify zero VRAM and host leaks on teardown */
 	CHECK(get_state()->active_allocs == 0);

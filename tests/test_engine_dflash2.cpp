@@ -1022,6 +1022,88 @@ void test_cpu_backend_tap_capture_and_draft()
 	CHECK(lg_full != lg_l1, "tapping layer 1 instead of layer 0 changes the drafter's context");
 }
 
+/*
+ * CPU backend tap-state lifecycle: partial commits (n < staged), successive commits past staging capacity (backlog
+ * trim), position-gap restart, rollback_dflash2_kv, and bit-exact draft logit parity against a fresh DFlash2CpuRunner.
+ */
+void test_cpu_backend_tap_commit_trim_restart_and_rollback()
+{
+	TempFile gguf(cinder::test_synth::write_cycle_model(963u, 32u, /*with_mtp=*/false, "dflash2_cpu_state"));
+	TempDir  ckpt("cpu_state_d2");
+	build_synthetic_dflash2_dir(ckpt.path, 8u, 8u, false, false, cycle_target("[0, 1]", 2u));
+
+	std::string err;
+	CpuTarget   t;
+	CHECK(make_cpu_target(gguf.path(), 1u, t, err), ("cycle target: " + err).c_str());
+	ComputeBackend &be = *t.be;
+	CHECK(be.load_dflash2_drafter(ckpt.path, &err) == 0, ("load drafter: " + err).c_str());
+	CHECK(be.set_hidden_tap_layers({0u, 1u}) == 0, "arm taps");
+
+	auto fwd = [&](uint32_t pos, const std::vector<int32_t> &toks) {
+		int rc = be.embed_tokens(toks.data(), static_cast<uint32_t>(toks.size()));
+		if (rc == 0)
+			rc = be.run_layer_range_slot(0u, t.cfg.n_layers, 0u, pos, static_cast<uint32_t>(toks.size()));
+		if (rc == 0)
+			rc = be.sync();
+		return rc;
+	};
+
+	/* Prefill 6 tokens, commit all 6; then stage 5 verify tokens and commit only 3 (partial commit). */
+	const std::vector<int32_t> p0 = {5, 6, 7, 8, 9, 10};
+	const std::vector<int32_t> v1 = {11, 12, 13, 14, 15};
+	CHECK(fwd(0u, p0) == 0 && be.commit_dflash2_taps(6u) == 0, "commit initial 6 rows");
+	CHECK(fwd(6u, v1) == 0 && be.commit_dflash2_taps(3u) == 0, "partial commit 3 of 5 staged rows");
+
+	std::vector<int32_t> d_part;
+	std::vector<float>   lg_part;
+	CHECK(be.run_dflash2_draft_block(14, 9u, 4u, d_part, &lg_part, &err) == 0, ("draft after partial commit: " + err).c_str());
+
+	/* A fresh backend that ran exactly the 9 committed tokens [5..13] must produce bit-identical logits. */
+	CpuTarget t_ref;
+	CHECK(make_cpu_target(gguf.path(), 1u, t_ref, err), ("ref target: " + err).c_str());
+	CHECK(t_ref.be->load_dflash2_drafter(ckpt.path, &err) == 0, "ref load drafter");
+	CHECK(t_ref.be->set_hidden_tap_layers({0u, 1u}) == 0, "ref arm taps");
+	const std::vector<int32_t> exact9 = {5, 6, 7, 8, 9, 10, 11, 12, 13};
+	CHECK(t_ref.be->embed_tokens(exact9.data(), 9u) == 0 &&
+		      t_ref.be->run_layer_range_slot(0u, t_ref.cfg.n_layers, 0u, 0u, 9u) == 0 &&
+		      t_ref.be->sync() == 0 && t_ref.be->commit_dflash2_taps(9u) == 0,
+	      "ref forward + commit exact 9 rows");
+	std::vector<int32_t> d_ref;
+	std::vector<float>   lg_ref;
+	CHECK(t_ref.be->run_dflash2_draft_block(14, 9u, 4u, d_ref, &lg_ref, &err) == 0, "ref draft");
+	CHECK(d_part == d_ref && lg_part == lg_ref,
+	      "partial commit (3 of 5 staged) produces bit-identical draft logits to a fresh 9-token run");
+
+	/* Rollback back to 6 must reproduce a 6-token draft; rolling forward past 6 is -ERANGE. */
+	CHECK(be.rollback_dflash2_kv(12u, &err) == -ERANGE, "rollback past committed end returns -ERANGE");
+	CHECK(be.rollback_dflash2_kv(6u, &err) == 0, "rollback to 6 succeeds");
+	std::vector<int32_t> d_rb, d_rb_ref;
+	std::vector<float>   lg_rb, lg_rb_ref;
+	CHECK(be.run_dflash2_draft_block(11, 6u, 4u, d_rb, &lg_rb, &err) == 0, "draft after rollback to 6");
+	CHECK(t_ref.be->rollback_dflash2_kv(6u, &err) == 0 &&
+		      t_ref.be->run_dflash2_draft_block(11, 6u, 4u, d_rb_ref, &lg_rb_ref, &err) == 0,
+	      "ref rollback to 6 and draft");
+	CHECK(d_rb == d_rb_ref && lg_rb == lg_rb_ref, "rollback_dflash2_kv matches bit-for-bit across backends");
+
+	/* Position-gap restart (draft at pos=20 after committed pos=6) restarts context cleanly. */
+	std::vector<int32_t> d_gap;
+	std::vector<float>   lg_gap;
+	CHECK(be.run_dflash2_draft_block(11, 20u, 4u, d_gap, &lg_gap, &err) == 0, "draft after position-gap restart");
+	CHECK(d_gap.size() == 4u && lg_gap != lg_rb, "position-gap restart drops stale context");
+
+	/* Push past staging capacity (sliding_window=8, block_size=8 => cap=16) without drafting to hit backlog trim. */
+	be.reset_slot(0u);
+	CHECK(be.reset_dflash2_state() == 0, "reset drafter state");
+	const std::vector<int32_t> chunk8 = {5, 6, 7, 8, 9, 10, 11, 12};
+	for (uint32_t c = 0u; c < 3u; c++) {
+		CHECK(fwd(c * 8u, chunk8) == 0 && be.commit_dflash2_taps(8u) == 0, "commit 8-row chunk past capacity");
+	}
+	std::vector<int32_t> d_trim;
+	std::vector<float>   lg_trim;
+	CHECK(be.run_dflash2_draft_block(13, 24u, 4u, d_trim, &lg_trim, &err) == 0, "draft after backlog trim");
+	CHECK(d_trim.size() == 4u && lg_trim.size() == 4u * 48u, "backlog trim produces valid draft");
+}
+
 EngineOptions d2_engine_opts(const std::string &model, const std::string &ckpt)
 {
 	EngineOptions o{};
@@ -1532,8 +1614,15 @@ Dbl oracle_draft_logits(const DFlash2Config &cfg,
 		Dbl k_ctx = matmul_t(ctx, n_ctx, H, lw.k_proj_w, kv_dim);
 		Dbl v_ctx = matmul_t(ctx, n_ctx, H, lw.v_proj_w, kv_dim);
 		for (size_t p = 0u; p < n_ctx; p++) {
-			for (size_t kh = 0u; kh < n_kv; kh++)
-				rope_d(&k_ctx[p * kv_dim + kh * hd], hd, p, theta);
+			for (size_t kh = 0u; kh < n_kv; kh++) {
+				double *kp = &k_ctx[p * kv_dim + kh * hd];
+				if (!lw.k_norm_w.empty()) {
+					Dbl tmp(kp, kp + hd);
+					tmp = rmsnorm_d(tmp, 1u, hd, lw.k_norm_w, eps);
+					std::copy(tmp.begin(), tmp.end(), kp);
+				}
+				rope_d(kp, hd, p, theta);
+			}
 		}
 
 		Dbl h = rmsnorm_d(x, B, H, lw.input_layernorm_w, eps);
@@ -1547,22 +1636,41 @@ Dbl oracle_draft_logits(const DFlash2Config &cfg,
 		Dbl k = matmul_t(h, B, H, lw.k_proj_w, kv_dim);
 		Dbl v = matmul_t(h, B, H, lw.v_proj_w, kv_dim);
 		for (size_t b = 0u; b < B; b++) {
-			for (size_t qh = 0u; qh < n_head; qh++)
-				rope_d(&q[b * q_dim + qh * hd], hd, pos + b, theta);
-			for (size_t kh = 0u; kh < n_kv; kh++)
-				rope_d(&k[b * kv_dim + kh * hd], hd, pos + b, theta);
+			for (size_t qh = 0u; qh < n_head; qh++) {
+				double *qp = &q[b * q_dim + qh * hd];
+				if (!lw.q_norm_w.empty()) {
+					Dbl tmp(qp, qp + hd);
+					tmp = rmsnorm_d(tmp, 1u, hd, lw.q_norm_w, eps);
+					std::copy(tmp.begin(), tmp.end(), qp);
+				}
+				rope_d(qp, hd, pos + b, theta);
+			}
+			for (size_t kh = 0u; kh < n_kv; kh++) {
+				double *kp = &k[b * kv_dim + kh * hd];
+				if (!lw.k_norm_w.empty()) {
+					Dbl tmp(kp, kp + hd);
+					tmp = rmsnorm_d(tmp, 1u, hd, lw.k_norm_w, eps);
+					std::copy(tmp.begin(), tmp.end(), kp);
+				}
+				rope_d(kp, hd, pos + b, theta);
+			}
 		}
 
 		Dbl attn(B * q_dim, 0.0);
 		for (size_t b = 0u; b < B; b++) {
+			const size_t sw = cfg.sliding_window;
+			const size_t ctx_start = (sw > 0u && n_ctx + b + 1u > sw)
+							 ? std::min(n_ctx, n_ctx + b + 1u - sw)
+							 : 0u;
+			const size_t row_ctx  = n_ctx - ctx_start;
 			const size_t blk_keys = cfg.is_causal ? b + 1u : B;
 			for (size_t qh = 0u; qh < n_head; qh++) {
 				const size_t kh = qh / gqa;
-				Dbl score(n_ctx + blk_keys, 0.0);
+				Dbl score(row_ctx + blk_keys, 0.0);
 				double mx = -1e300;
-				for (size_t j = 0u; j < n_ctx + blk_keys; j++) {
-					const double *kp = (j < n_ctx) ? &k_ctx[j * kv_dim + kh * hd]
-								       : &k[(j - n_ctx) * kv_dim + kh * hd];
+				for (size_t j = 0u; j < row_ctx + blk_keys; j++) {
+					const double *kp = (j < row_ctx) ? &k_ctx[(ctx_start + j) * kv_dim + kh * hd]
+									 : &k[(j - row_ctx) * kv_dim + kh * hd];
 					double dot = 0.0;
 					for (size_t d = 0u; d < hd; d++)
 						dot += q[b * q_dim + qh * hd + d] * kp[d];
@@ -1574,9 +1682,9 @@ Dbl oracle_draft_logits(const DFlash2Config &cfg,
 					s = std::exp(s - mx);
 					sum += s;
 				}
-				for (size_t j = 0u; j < n_ctx + blk_keys; j++) {
-					const double *vp = (j < n_ctx) ? &v_ctx[j * kv_dim + kh * hd]
-								       : &v[(j - n_ctx) * kv_dim + kh * hd];
+				for (size_t j = 0u; j < row_ctx + blk_keys; j++) {
+					const double *vp = (j < row_ctx) ? &v_ctx[(ctx_start + j) * kv_dim + kh * hd]
+									 : &v[(j - row_ctx) * kv_dim + kh * hd];
 					for (size_t d = 0u; d < hd; d++)
 						attn[b * q_dim + qh * hd + d] += score[j] / sum * vp[d];
 				}
@@ -1750,6 +1858,26 @@ void test_layer_matches_textbook_oracle()
 		CHECK(got.size() == want.size() && got.size() == 4u * 12u, (tag + ": logit count").c_str());
 		for (size_t i = 0u; i < got.size(); i++)
 			CHECK(close_to(got[i], want[i], 2e-4), (tag + ": runner logits match the textbook layer").c_str());
+	}
+
+	/* Exercise QK-norm-before-RoPE and per-row sliding-window clipping (n_ctx = 10 > sliding_window = 6). */
+	for (bool causal : {false, true}) {
+		OracleSetup s = make_oracle_setup(true, causal);
+		s.cfg.sliding_window = 6u;
+		s.n_ctx              = 10u;
+		s.taps               = make_det_weights(s.n_ctx * s.cfg.target_layer_ids.size() * s.cfg.target_hidden_size, 511u, 1.0f);
+		for (uint32_t l = 0u; l < s.cfg.num_hidden_layers; l++) {
+			s.w.layers[l].q_norm_w = near_ones(s.cfg.head_dim, 600u + 4u * l);
+			s.w.layers[l].k_norm_w = near_ones(s.cfg.head_dim, 601u + 4u * l);
+		}
+		std::vector<float> got;
+		std::string        err;
+		const std::string  tag = std::string("qknorm+window causal=") + (causal ? "1" : "0");
+		CHECK(run_oracle_setup(s, s.block_emb, got, err), (tag + ": draft pass: " + err).c_str());
+		const Dbl want = oracle_draft_logits(s.cfg, s.w, s.lm_head, s.block_emb, s.taps, s.n_ctx, s.n_ctx);
+		CHECK(got.size() == want.size() && got.size() == 4u * 12u, (tag + ": logit count").c_str());
+		for (size_t i = 0u; i < got.size(); i++)
+			CHECK(close_to(got[i], want[i], 3e-4), (tag + ": matches textbook oracle").c_str());
 	}
 }
 
@@ -1993,7 +2121,12 @@ void test_config_is_causal_and_conv_limits()
 	};
 	DFlash2Config cfg;
 
-	CHECK(parse(head + dflash(""), cfg) == 0 && !cfg.is_causal, "the block mask is bidirectional by default");
+	CHECK(parse(head + dflash(""), cfg) == 0 && !cfg.is_causal, "without layer_types or is_causal, mask is bidirectional");
+	CHECK(parse(head + R"("layer_types":["sliding_attention","sliding_attention"],)" + dflash(""), cfg) == 0 && cfg.is_causal,
+	      "sliding_attention layer_types defaults to causal when is_causal is omitted");
+	CHECK(parse(head + R"("is_causal":false,"layer_types":["sliding_attention","sliding_attention"],)" + dflash(""), cfg) == 0 &&
+		      !cfg.is_causal,
+	      "explicit is_causal:false overrides the sliding_attention causal default");
 	CHECK(parse(head + R"("is_causal":true,)" + dflash(""), cfg) == 0 && cfg.is_causal,
 	      "top-level is_causal selects the causal mask");
 	CHECK(parse(head + dflash(R"("causal":true,)"), cfg) == 0 && cfg.is_causal, "dflash_config.causal selects it too");
@@ -2009,7 +2142,6 @@ void test_config_is_causal_and_conv_limits()
 		    cfg) == 0 &&
 		      cfg.is_causal,
 	      "text_config.is_causal is honoured");
-
 	CHECK(parse(head + R"("is_causal":1,)" + dflash(""), cfg) != 0, "a numeric is_causal is refused");
 	CHECK(parse(head + R"("is_causal":"yes",)" + dflash(""), cfg) != 0, "a string is_causal is refused");
 	CHECK(parse(head + dflash(R"("causal":"true",)"), cfg) != 0, "a string causal is refused");
@@ -2190,7 +2322,14 @@ void test_unsupported_config_knobs_are_refused()
 		R"("attention_sink_bias":false)",       R"("attention_sink_bias":null)",
 		R"("attention_value_scale":null)",      R"("attention_value_scale":1.0)",
 		R"("use_gemma_norm":false)",            R"("use_gemma_norm":null)",
-		R"("layer_types":null)",                R"("layer_types":[])",
+		R"("rope_is_neox_style":true)",         R"("rope_is_neox_style":null)",
+		R"("is_neox_style":true)",              R"("is_neox_style":null)",
+		R"("partial_rotary_factor":1.0)",       R"("partial_rotary_factor":null)",
+		R"("projector_type":null)",             R"("projector_type":"linear")",
+		R"("rope_scaling":null)",
+		R"("rope_scaling":{"partial_rotary_factor":1.0,"rope_type":"default","use_fope":false,"rope_dim":16})",
+		R"("rope_parameters":{"partial_rotary_factor":1.0,"rope_type":"default","use_fope":false,"rope_dim":16})",
+		R"("layer_types":null)",
 		R"("layer_types":["sliding_attention","sliding_attention"])",
 	};
 	for (const char *member : neutral) {
@@ -2206,6 +2345,16 @@ void test_unsupported_config_knobs_are_refused()
 		R"("final_logit_softcapping":true)",    R"("attention_sink_bias":true)",
 		R"("attention_sink_bias":1)",           R"("attention_value_scale":0.5)",
 		R"("attention_value_scale":2)",         R"("use_gemma_norm":true)",
+		R"("rope_is_neox_style":false)",        R"("is_neox_style":false)",
+		R"("partial_rotary_factor":0.5)",       R"("projector_type":"mlp")",
+		R"("rope_scaling":{"partial_rotary_factor":0.5})",
+		R"("rope_scaling":{"rope_type":"yarn"})",
+		R"("rope_scaling":{"type":"linear"})",
+		R"("rope_scaling":{"use_fope":true})",
+		R"("rope_scaling":{"rope_dim":8})",
+		R"("rope_parameters":{"rope_type":"llama3"})",
+		R"("layer_types":[])",
+		R"("layer_types":["sliding_attention"])",
 		R"("layer_types":["full_attention","full_attention"])",
 		R"("layer_types":["sliding_attention","full_attention"])",
 		R"("layer_types":["sliding_attention",3])",
@@ -2679,6 +2828,7 @@ int main()
 	test_config_hardening();
 	test_sidecar_requires_target_vocab_size();
 	test_cpu_backend_tap_capture_and_draft();
+	test_cpu_backend_tap_commit_trim_restart_and_rollback();
 	test_engine_matches_single_cpu_with_and_without_prompt_copy();
 	test_engine_prefix_restore_keeps_drafting_exact();
 	test_engine_option2_switch_keeps_requests_exact();

@@ -4116,7 +4116,6 @@ extern "C" __global__ __launch_bounds__(128) void head_screen_draft_2b(
 /* drafter) rejects checkpoints beyond the compile-time limits below.          */
 /* -------------------------------------------------------------------------- */
 
-constexpr uint32_t kDflash2MaxKeys = 8208u; /* sliding_window + block_size the attention score LDS holds */
 constexpr uint32_t kDflash2MaxTopK = 32u;
 
 /*
@@ -4256,7 +4255,7 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_causal_conv(const floa
  * Sliding-window GQA of one draft-block row b and head: keys are the ring rows of absolute positions
  * [win_start, win_start + win_len) followed by the block rows (not cached): all block_rows of them (bidirectional) or,
  * with is_causal != 0, only the rows [0, b]. Grid: (n_head, block_rows, 1), Block: (256, 1, 1); head_dim <= 256,
- * win_len + block_rows <= kDflash2MaxKeys.
+ * Dynamic shared memory holds (win_len + block_rows) floats for the attention scores.
  */
 extern "C" __global__ __launch_bounds__(256) void dflash2_sw_gqa_attn(const float *q,
 								     const float *k_blk,
@@ -4271,6 +4270,7 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_sw_gqa_attn(const floa
 								     uint32_t     win_start,
 								     uint32_t     win_len,
 								     uint32_t     kv_cap,
+								     uint32_t     sliding_window,
 								     uint32_t     is_causal)
 {
 	const uint32_t head    = blockIdx.x;
@@ -4282,12 +4282,17 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_sw_gqa_attn(const floa
 	const uint32_t kh      = head / (n_head / n_kv);
 	const uint32_t q_dim   = n_head * head_dim;
 	const uint32_t kv_dim  = n_kv * head_dim;
-	const uint32_t total   = win_len + ((is_causal != 0u) ? (b + 1u) : block_rows);
+	const uint32_t ctx_end = win_len + b + 1u;
+	const uint32_t ctx_skip = (sliding_window > 0u && ctx_end > sliding_window)
+					  ? min(win_len, ctx_end - sliding_window)
+					  : 0u;
+	const uint32_t row_win_start = win_start + ctx_skip;
+	const uint32_t row_win_len   = win_len - ctx_skip;
+	const uint32_t total   = row_win_len + ((is_causal != 0u) ? (b + 1u) : block_rows);
 
 	__shared__ float sh_q[256];
 	__shared__ float sh_red[32];
-	__shared__ float sh_scores[kDflash2MaxKeys];
-
+	extern __shared__ float sh_scores[];
 	const float *qh = q + static_cast<uint64_t>(b) * q_dim + static_cast<uint64_t>(head) * head_dim;
 	for (uint32_t d = tid; d < head_dim; d += blockDim.x)
 		sh_q[d] = qh[d];
@@ -4296,9 +4301,9 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_sw_gqa_attn(const floa
 	/* Scores: one wave per key, lanes stride the head dimension. */
 	const float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
 	for (uint32_t idx = warp; idx < total; idx += n_warps) {
-		const float *kp = (idx < win_len)
-					  ? ring_k + static_cast<uint64_t>((win_start + idx) % kv_cap) * kv_dim
-					  : k_blk + static_cast<uint64_t>(idx - win_len) * kv_dim;
+		const float *kp = (idx < row_win_len)
+					  ? ring_k + static_cast<uint64_t>((row_win_start + idx) % kv_cap) * kv_dim
+					  : k_blk + static_cast<uint64_t>(idx - row_win_len) * kv_dim;
 		kp += static_cast<uint64_t>(kh) * head_dim;
 		float dot = 0.0f;
 		for (uint32_t d = lane; d < head_dim; d += 32u)
@@ -4338,9 +4343,9 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_sw_gqa_attn(const floa
 	if (tid < head_dim) {
 		float acc = 0.0f;
 		for (uint32_t idx = 0u; idx < total; idx++) {
-			const float *vp = (idx < win_len)
-						  ? ring_v + static_cast<uint64_t>((win_start + idx) % kv_cap) * kv_dim
-						  : v_blk + static_cast<uint64_t>(idx - win_len) * kv_dim;
+			const float *vp = (idx < row_win_len)
+						  ? ring_v + static_cast<uint64_t>((row_win_start + idx) % kv_cap) * kv_dim
+						  : v_blk + static_cast<uint64_t>(idx - row_win_len) * kv_dim;
 			acc = fmaf(sh_scores[idx], vp[static_cast<uint64_t>(kh) * head_dim + tid], acc);
 		}
 		out[static_cast<uint64_t>(b) * q_dim + static_cast<uint64_t>(head) * head_dim + tid] = acc * inv;
@@ -4368,36 +4373,53 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_selector_topk(const fl
 
 	__shared__ float    sh_f[8];
 	__shared__ uint32_t sh_i[8];
+	__shared__ uint32_t sh_nf[8];
 	__shared__ float    sh_prev_v;
 	__shared__ uint32_t sh_prev_i;
+	__shared__ uint32_t sh_row_nf;
 
 	if (tid == 0u) {
 		sh_prev_v = INFINITY;
 		sh_prev_i = 0u;
+		sh_row_nf = 0u;
 	}
 	__syncthreads();
 
 	for (uint32_t k = 0u; k < K; k++) {
-		const float    prev_v = sh_prev_v;
-		const uint32_t prev_i = sh_prev_i;
-		float          best_v = -INFINITY;
-		uint32_t       best_i = 0xFFFFFFFFu;
+		const float    prev_v   = sh_prev_v;
+		const uint32_t prev_i   = sh_prev_i;
+		float          best_v   = -INFINITY;
+		uint32_t       best_i   = 0xFFFFFFFFu;
+		uint32_t       local_nf = 0u;
 		for (uint32_t v = tid; v < V; v += blockDim.x) {
 			const float lg = row[v];
+			if (k == 0u && !isfinite(lg))
+				local_nf = 1u;
 			/* strictly after the previous winner in (logit descending, id ascending) order */
 			const bool after = (k == 0u) || (lg < prev_v) || (lg == prev_v && v > prev_i);
-			if (after && lg == lg && (lg > best_v || (lg == best_v && v < best_i))) {
+			if (after && isfinite(lg) && (lg > best_v || (lg == best_v && v < best_i))) {
 				best_v = lg;
 				best_i = v;
 			}
 		}
 		wave32_argmax_lowidx(best_v, best_i);
+		if (k == 0u) {
+			const float nf_sum = wave32_sum(static_cast<float>(local_nf));
+			if (lane == 0u)
+				sh_nf[warp] = (nf_sum > 0.0f) ? 1u : 0u;
+		}
 		if (lane == 0u) {
 			sh_f[warp] = best_v;
 			sh_i[warp] = best_i;
 		}
 		__syncthreads();
 		if (tid == 0u) {
+			if (k == 0u) {
+				uint32_t any_nf = 0u;
+				for (uint32_t w = 0u; w < n_warps; w++)
+					any_nf |= sh_nf[w];
+				sh_row_nf = any_nf;
+			}
 			float    bv = sh_f[0];
 			uint32_t bi = sh_i[0];
 			for (uint32_t w = 1u; w < n_warps; w++) {
@@ -4406,16 +4428,26 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_selector_topk(const fl
 					bi = sh_i[w];
 				}
 			}
-			if (bi == 0xFFFFFFFFu) {
-				bi = 0u;
-				bv = -INFINITY;
+			const bool bad_row = (sh_row_nf != 0u) || (k == 0u && bi == 0xFFFFFFFFu);
+			if (bad_row) {
+				topk_ids[static_cast<uint64_t>(p) * K + k]   = (k == 0u) ? -1 : 0;
+				topk_unary[static_cast<uint64_t>(p) * K + k] = -INFINITY;
+				if (k == 0u)
+					out_tokens[p] = -1;
+				sh_prev_v = -INFINITY;
+				sh_prev_i = 0u;
+			} else {
+				if (bi == 0xFFFFFFFFu) {
+					bi = 0u;
+					bv = -INFINITY;
+				}
+				topk_ids[static_cast<uint64_t>(p) * K + k]   = static_cast<int32_t>(bi);
+				topk_unary[static_cast<uint64_t>(p) * K + k] = bv;
+				if (k == 0u)
+					out_tokens[p] = static_cast<int32_t>(bi);
+				sh_prev_v = bv;
+				sh_prev_i = bi;
 			}
-			topk_ids[static_cast<uint64_t>(p) * K + k]   = static_cast<int32_t>(bi);
-			topk_unary[static_cast<uint64_t>(p) * K + k] = bv;
-			if (k == 0u)
-				out_tokens[p] = static_cast<int32_t>(bi);
-			sh_prev_v = bv;
-			sh_prev_i = bi;
 		}
 		__syncthreads();
 	}
@@ -4469,6 +4501,12 @@ extern "C" __global__ __launch_bounds__(256) void dflash2_selector_greedy(const 
 	for (uint32_t p = 0u; p < n_draft; p++) {
 		const float   *hp   = proj_h + static_cast<uint64_t>(p) * R;
 		const int32_t *ids  = topk_ids + static_cast<uint64_t>(p) * K;
+		if (ids[0] < 0) {
+			if (tid == 0u)
+				out_tokens[p] = -1;
+			__syncthreads();
+			continue;
+		}
 		const uint32_t pred = sh_pred;
 		for (uint32_t j = warp; j < K; j += n_warps) {
 			const float sc = dflash2_bilinear(pred_cb, succ_cb, hp, pred, static_cast<uint32_t>(ids[j]), R, lane);

@@ -980,6 +980,7 @@ struct DualGpuEngine::ExecState {
 					   const std::vector<int32_t> &verify_tokens,
 					   uint32_t K,
 					   uint32_t commit_idx,
+					   bool done,
 					   std::string *err);
 	int run_speculative_round_slot0(SlotCtx &slot, std::string *err);
 
@@ -3612,8 +3613,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			} else if (rc == 0) {
 				rc = eng_.primary_->sync();
 				/* The slot-0 forward staged one tap row per prompt token: they become the drafter's context. */
-				if (rc == 0 && slot.dflash2_taps)
-					rc = eng_.primary_->commit_dflash2_taps(n);
+				if (rc == 0 && slot.dflash2_taps && eng_.primary_->commit_dflash2_taps(n) != 0)
+					transition_slot0_from_spec(slot);
 			}
 			break;
 		}
@@ -3713,6 +3714,7 @@ int DualGpuEngine::ExecState::commit_speculative_round_state(SlotCtx &slot,
 						      const std::vector<int32_t> &verify_tokens,
 						      uint32_t K,
 						      uint32_t commit_idx,
+						      bool done,
 						      std::string *err)
 {
 	const bool is_mtp            = (eng_.opts_.draft_mode == DraftMode::Mtp);
@@ -3729,14 +3731,10 @@ int DualGpuEngine::ExecState::commit_speculative_round_state(SlotCtx &slot,
 	 * DFlash2: the verify pass staged one tap row per verify token. Promote exactly the accepted rows to drafter
 	 * context before any target replay below stages new rows over them.
 	 */
-	if (slot.dflash2_taps) {
-		rc = eng_.primary_->bind_thread();
-		if (rc == 0)
-			rc = eng_.primary_->commit_dflash2_taps(accepted_len);
-		if (rc != 0) {
-			set_err(err, "speculative DFlash2 tap commit failed (" + std::to_string(rc) + ")");
-			return rc;
-		}
+	if (slot.dflash2_taps && !done) {
+		const int brc = eng_.primary_->bind_thread();
+		if (brc != 0 || eng_.primary_->commit_dflash2_taps(accepted_len) != 0)
+			transition_slot0_from_spec(slot);
 	}
 
 	if (is_mtp) {
@@ -4098,7 +4096,7 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 	bool state_committed = false;
 	if (!done || (!slot.stats.cancelled && !slot.stats.stopped_by_sequence &&
 		      eng_.prefix_cache_ && eng_.prefix_cache_->enabled())) {
-		rc = commit_speculative_round_state(slot, verify_tokens_, K, commit_idx, err);
+		rc = commit_speculative_round_state(slot, verify_tokens_, K, commit_idx, done, err);
 		if (rc != 0)
 			return rc;
 		state_committed = true;

@@ -238,18 +238,6 @@ ASAN_ENGINE_CPU_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_inkling2_cpu.o \
 	$(ASAN_OBJ_DIR)/engine_draft_hybrid.o
 
-ASAN_ENGINE_HIP_OBJS := \
-	$(ASAN_ENGINE_STORE_OBJS) \
-	$(ASAN_OBJ_DIR)/engine_kv_block_pool.o \
-	$(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o \
-	$(ASAN_OBJ_DIR)/engine_model_weight_manifest.o \
-	$(ASAN_OBJ_DIR)/engine_hip_quant_ops.o \
-	$(ASAN_OBJ_DIR)/engine_hip_quant_exl3.o \
-	$(ASAN_OBJ_DIR)/engine_hip_quant_fp4.o \
-	$(ASAN_OBJ_DIR)/engine_hip_quant_fitq.o \
-	$(ASAN_OBJ_DIR)/engine_hip_graph_cache.o \
-	$(ASAN_OBJ_DIR)/engine_backend_hip.o
-
 ASAN_ENGINE_FULL_OBJS := \
 	$(ASAN_ENGINE_CPU_OBJS) \
 	$(ASAN_OBJ_DIR)/engine_prefix_cache.o \

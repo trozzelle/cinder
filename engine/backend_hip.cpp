@@ -2978,6 +2978,13 @@ public:
 		int rc = d2_draft_pass(anchor_token, pos, out_logits);
 		if (rc != 0)
 			return fail(rc, "DFlash2 draft pass failed on the device");
+		for (uint32_t i = 0u; i < n_out; i++) {
+			if (d2_.host_out_tok[i] < 0 || static_cast<uint32_t>(d2_.host_out_tok[i]) >= d2_.V) {
+				if (out_logits)
+					out_logits->clear();
+				return fail(-ERANGE, "DFlash2 drafter produced non-finite logits");
+			}
+		}
 		out_tokens.assign(d2_.host_out_tok.begin(), d2_.host_out_tok.begin() + n_out);
 		if (out_logits)
 			out_logits->resize(static_cast<size_t>(n_out) * d2_.V);
@@ -3603,9 +3610,11 @@ private:
 				rc = d2_head_norm_rope(m.q, dl.q_norm_w, B, m.n_head, pos);
 			if (rc == 0)
 				rc = d2_head_norm_rope(m.k, dl.k_norm_w, B, m.n_kv, pos);
-			if (rc == 0)
-				rc = launch(fn_d2_attn_, m.n_head, B, 256u, 0u, m.q, m.k, m.v, dl.ring_k, dl.ring_v, m.attn,
-					    B, m.n_head, m.n_kv, m.head_dim, win_start, win_len, m.kv_cap, is_causal);
+			if (rc == 0) {
+				const uint32_t attn_lds_bytes = (win_len + B) * static_cast<uint32_t>(sizeof(float));
+				rc = launch(fn_d2_attn_, m.n_head, B, 256u, attn_lds_bytes, m.q, m.k, m.v, dl.ring_k, dl.ring_v,
+					    m.attn, B, m.n_head, m.n_kv, m.head_dim, win_start, win_len, m.kv_cap, sw, is_causal);
+			}
 			if (rc == 0)
 				rc = launch_matmul(m.attn, B, dl.o_proj, dl.o_bias, m.proj);
 			void *delta = m.proj;
