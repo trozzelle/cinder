@@ -3613,8 +3613,16 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			} else if (rc == 0) {
 				rc = eng_.primary_->sync();
 				/* The slot-0 forward staged one tap row per prompt token: they become the drafter's context. */
-				if (rc == 0 && slot.dflash2_taps && eng_.primary_->commit_dflash2_taps(n) != 0)
-					transition_slot0_from_spec(slot);
+				if (rc == 0 && slot.dflash2_taps) {
+					const int trc = eng_.primary_->commit_dflash2_taps(n);
+					if (trc != 0) {
+						std::fprintf(stderr,
+							     "cinder: DFlash2 tap commit failed during prefill (%d); "
+							     "decoding this request without speculation\n",
+							     trc);
+						transition_slot0_from_spec(slot);
+					}
+				}
 			}
 			break;
 		}
@@ -3731,10 +3739,18 @@ int DualGpuEngine::ExecState::commit_speculative_round_state(SlotCtx &slot,
 	 * DFlash2: the verify pass staged one tap row per verify token. Promote exactly the accepted rows to drafter
 	 * context before any target replay below stages new rows over them.
 	 */
+	/*
+	 * Defer transition_slot0_from_spec() until after target recurrent state sync below so zero-replay history
+	 * commit still runs on the active slot before disabling speculation.
+	 */
+	bool dflash2_tap_commit_failed = false;
+	int  dflash2_tap_commit_rc     = 0;
 	if (slot.dflash2_taps && !done) {
-		const int brc = eng_.primary_->bind_thread();
-		if (brc != 0 || eng_.primary_->commit_dflash2_taps(accepted_len) != 0)
-			transition_slot0_from_spec(slot);
+		dflash2_tap_commit_rc = eng_.primary_->bind_thread();
+		if (dflash2_tap_commit_rc == 0)
+			dflash2_tap_commit_rc = eng_.primary_->commit_dflash2_taps(accepted_len);
+		if (dflash2_tap_commit_rc != 0)
+			dflash2_tap_commit_failed = true;
 	}
 
 	if (is_mtp) {
@@ -3833,6 +3849,12 @@ int DualGpuEngine::ExecState::commit_speculative_round_state(SlotCtx &slot,
 			set_err(err, "speculative draft state sync failed");
 			return rc;
 		}
+	}
+	if (dflash2_tap_commit_failed) {
+		std::fprintf(stderr,
+			     "cinder: DFlash2 tap commit failed (%d); decoding this request without speculation\n",
+			     dflash2_tap_commit_rc);
+		transition_slot0_from_spec(slot);
 	}
 	return 0;
 }

@@ -606,7 +606,8 @@ uint64_t estimate_hip_resident_bytes(const ModelStore &store,
 
 uint64_t estimate_dflash2_hip_bytes(const DFlash2Config &d2_cfg,
 				    const ModelConfig &target_cfg,
-				    const EngineOptions &opts)
+				    const EngineOptions &opts,
+				    const std::string &dflash2_dir)
 {
 	const uint64_t H   = d2_cfg.hidden_size;
 	const uint64_t I   = d2_cfg.intermediate_size;
@@ -617,18 +618,31 @@ uint64_t estimate_dflash2_hip_bytes(const DFlash2Config &d2_cfg,
 	const uint64_t nt  = d2_cfg.target_layer_ids.size();
 	const uint64_t B   = d2_cfg.block_size;
 	const uint64_t sw  = d2_cfg.sliding_window;
-	const uint64_t kv_cap = std::max<uint64_t>(sw + B, 1ull);
+	const uint64_t V   = (d2_cfg.vocab_size != 0u) ? d2_cfg.vocab_size : target_cfg.vocab_size;
+	const uint64_t kv_cap = sw + std::max<uint64_t>(B, 32ull);
 	const uint64_t chunk  = std::max<uint64_t>(opts.prefill_chunk, spec_max_verify_rows(opts));
-	/* F16 drafter projections + fc + selector codebooks + F32 KV rings + tap staging buffer. */
+	/* F16 drafter projections + convs + fc + optional embed/head + selector + F32 KV rings + scratch/staging. */
 	uint64_t bytes = 0u;
 	bytes += H * (nt * th) * 2ull; /* fc */
 	bytes += L * (qd * H + 2ull * kvd * H + qd * H + 3ull * I * H) * 2ull; /* layer projections */
-	if (d2_cfg.selector_rank > 0u) {
-		const uint64_t V = (d2_cfg.vocab_size != 0u) ? d2_cfg.vocab_size : target_cfg.vocab_size;
-		bytes += (static_cast<uint64_t>(d2_cfg.selector_rank) * H + 2ull * V * d2_cfg.selector_rank) * 2ull;
+	const uint64_t cg = d2_cfg.conv_groups();
+	if (d2_cfg.conv_kernel_size > 0u && cg > 0u) {
+		const uint64_t conv_per_sublayer = (2ull * d2_cfg.conv_kernel_size * cg * H +
+						    2ull * d2_cfg.conv_kernel_size * H) * 2ull;
+		bytes += L * 2ull * conv_per_sublayer;
 	}
-	bytes += L * 2ull * kv_cap * kvd * 4ull; /* ring_k + ring_v (F32) */
-	bytes += chunk * nt * th * 4ull;         /* tap staging buffer (F32) */
+	bool has_embed = false, has_head = false;
+	dflash2_probe_own_tables(dflash2_dir, has_embed, has_head);
+	if (has_embed)
+		bytes += V * H * 2ull;
+	if (has_head)
+		bytes += V * H * 2ull;
+	if (d2_cfg.selector_rank > 0u)
+		bytes += (static_cast<uint64_t>(d2_cfg.selector_rank) * H + 2ull * V * d2_cfg.selector_rank) * 2ull;
+	bytes += L * 2ull * kv_cap * kvd * 4ull;                     /* ring_k + ring_v (F32) */
+	bytes += chunk * nt * th * 4ull;                             /* tap staging buffer (F32) */
+	bytes += (B > 1u ? (B - 1u) : 1ull) * V * 4ull;              /* draft logits scratch (F32) */
+	bytes += 128ull * (H + 2ull * kvd) * 4ull;                   /* ingest chunk scratch (F32) */
 	return bytes;
 }
 
@@ -1985,9 +1999,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				return -EIO;
 			}
 			resolve_auto_hip_budget(opts_, hip_total_vram_bytes(opts_.target_gpu, primary_.get()));
-			const uint64_t d2_hip_bytes = (opts_.target_gpu == GpuChoice::Hip)
-							      ? estimate_dflash2_hip_bytes(d2_cfg, cfg_, opts_)
-							      : 0u;
+			const uint64_t d2_hip_bytes =
+				(opts_.target_gpu == GpuChoice::Hip)
+					? estimate_dflash2_hip_bytes(d2_cfg, cfg_, opts_, opts_.dflash2_model_path)
+					: 0u;
 			const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 				cfg_, opts_,
 				resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,

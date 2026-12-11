@@ -301,10 +301,10 @@ constexpr uint32_t kHipSplitKTargetWg = 128u; /* 2x 64 R9700 CUs */
 constexpr uint32_t kHipFlashAttnTileQ = 64u; /* query rows per gqa_paged_flash_* workgroup */
 
 /*
- * DFlash2 drafter limits (the kernels of r9700_ops.hip carry the same kDflash2Max* constants). load_dflash2_drafter()
- * refuses a checkpoint beyond them before it touches device state.
+ * DFlash2 drafter limits (kDflash2MaxTopK matches r9700_ops.hip; kDflash2MaxKeys caps dynamic attention LDS).
+ * load_dflash2_drafter() refuses a checkpoint beyond them before it touches device state.
  */
-constexpr uint32_t kDflash2MaxKeys     = 8208u; /* sliding_window + block_size the attention score LDS holds */
+constexpr uint32_t kDflash2MaxKeys     = 8208u; /* sliding_window + block_size ceiling for dynamic attention LDS */
 constexpr uint32_t kDflash2MaxBlock    = 16u;
 constexpr uint32_t kDflash2MaxTopK     = 32u;
 constexpr uint32_t kDflash2MaxHeadDim  = 256u;

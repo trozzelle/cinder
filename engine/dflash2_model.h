@@ -76,6 +76,9 @@ int parse_dflash2_config(const std::string &dir,
 			 DFlash2Config &out,
 			 std::string *err = nullptr);
 
+/* Probe safetensors headers in `dir` to report whether the checkpoint ships its own embed_tokens / lm_head. */
+void dflash2_probe_own_tables(const std::string &dir, bool &has_embed, bool &has_head);
+
 struct DFlash2LayerWeights {
 	std::vector<float> input_layernorm_w;          /* [hidden_size] */
 	std::vector<float> post_attention_layernorm_w; /* [hidden_size] */

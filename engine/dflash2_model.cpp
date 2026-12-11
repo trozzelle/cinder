@@ -766,6 +766,18 @@ int parse_dflash2_config(const std::string &dir,
 	return parse_dflash2_config_json(json, out, err);
 }
 
+void dflash2_probe_own_tables(const std::string &dir, bool &has_embed, bool &has_head)
+{
+	has_embed = false;
+	has_head  = false;
+	SafetensorsHfArchive ar;
+	if (ar.open_raw(dir) != 0)
+		return;
+	const auto &raw = ar.raw_tensors();
+	has_embed = (find_tensor_alias(raw, "embed_tokens.weight") != nullptr);
+	has_head  = (find_tensor_alias(raw, "lm_head.weight") != nullptr);
+}
+
 int DFlash2ModelStore::open(const std::string &path, std::string *err)
 {
 	close();
