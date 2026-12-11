@@ -44,6 +44,17 @@ struct PrefixCacheStats {
 	uint64_t hits         = 0u;
 	uint64_t misses       = 0u;
 	uint64_t saved_tokens = 0u;
+
+	/* Tier 2 persistent SSD cache telemetry (all zero / false when disabled) */
+	bool     disk_enabled            = false;
+	size_t   disk_entries            = 0u;
+	uint64_t disk_bytes              = 0u;
+	uint64_t disk_hits               = 0u;
+	uint64_t disk_writes             = 0u;
+	uint64_t disk_bytes_written      = 0u;
+	uint64_t disk_evictions          = 0u;
+	uint64_t disk_write_budget_skips = 0u;
+	uint64_t disk_corrupt_purges     = 0u;
 };
 
 enum class ExecMode : uint32_t {

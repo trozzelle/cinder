@@ -233,6 +233,7 @@ public:
 
 	bool        is_allocated() const { return allocated_; }
 	bool        has_paged_kv() const { return has_paged_kv_; }
+	bool        is_portable_pure_kv() const;
 	uint32_t    max_seq_len() const { return max_seq_len_; }
 	uint32_t    max_slots() const { return max_slots_ > 0u ? max_slots_ : 1u; }
 	uint32_t    allocated_slots() const { return max_slots_; }
