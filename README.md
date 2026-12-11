@@ -223,3 +223,14 @@ Supports live token telemetry (`X-Scope-Trace`), logit-lens and J-lens decoding,
 ## License
 
 Cinder's original source code is [MIT-licensed](LICENSE). Prebuilt distributions also include `r9700_ops.hsaco` compiled against ROCm Device Libs (`NCSA`); see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and [`LICENSES/`](LICENSES/). External GPU driver, runtime, and firmware components are provided separately by [`macrdna`](https://github.com/trozzelle/macrdna). Model weights keep their own licenses.
+
+## Acknowledgments
+
+Cinder uses techniques and formats from these projects:
+
+- **[ExLlamaV3](https://github.com/turboderp-org/exllamav3)** by turboderp: the EXL3 trellis quantization format, which Cinder decodes natively.
+- **[FITQ](https://github.com/Morrowmake/fitq)** by Morrowmake: the `.fitq` container and its SWAR trellis codes.
+- **[TinyGPU](https://github.com/tinygrad/tinygrad)** from tinygrad: the Apple-signed PCIDriverKit bridge that [`macrdna`](https://github.com/trozzelle/macrdna) uses to reach the R9700.
+- **[TensorFold](https://github.com/ashhart/TensorFold)** by ashhart, through jayleaton's [Qwen4-35B-A3B R9700 recipe](https://github.com/jayleaton/qwen4-35b-a3b-tensorfold): the exact Cauchy-Schwarz vocabulary screen for the LM head, W4A8 INT8 WMMA for trellis weights, the LDS-free DPP/`permlane16` 128-point Hadamard transform, and the L3-pinned deterministic `int32` MoE combine.
+- **[RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)**: the DFlash2 block drafter for Qwen4-35B-A3B. Cinder implements its architecture and loads its weights.
+- **[radiance](https://codeberg.org/StillDeadcode/radiance)** by StillDeadcode, with spizzerp's [R9700 patches](https://github.com/Spizzerp/qwen4-35b-a3b-r9700-radiance): prompt-copy drafting next to a drafter, where a copy is accepted only when it agrees with the drafter (`--draft-hybrid-agree`).
