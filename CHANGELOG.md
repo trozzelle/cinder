@@ -7,6 +7,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Native FITQ v1.0 (`.fitq`) checkpoints on CPU, Metal 3.1 / Metal 4 and R9700 HIP:**
+  - Single-file `mmap` container loader with SHA-256 header, tensor and weights verification; all seven SWAR trellis codes (`t2`–`t6`), `plain8`, `int8row`/`packedrow` embeddings and sharded PLE tables, exposed as native multi-plane weight bundles.
+  - Hugging Face `qwen4_moe` config and loader support, PLE gather over sharded tables, and fused QSA.
+  - Metal GEMV, MMA/MPP prefill, grouped MoE and QSA Split-K kernels; R9700 `gfx1201` adaptive K-split GEMV, register-only FWHT, WMMA prefill, grouped MoE and HIP Graph decode capture for QSA and PLE layers.
+- **DFlash2 speculative drafting (`--draft-mode dflash2`, `--dflash2-model`):** same-GPU block drafter on CPU and R9700 HIP that drafts from target hidden-state taps, with `gfx1201` kernels for tap capture, sliding-window attention and draft selection.
+- **Hybrid prompt-copy drafting (`--draft-hybrid-agree`, `--no-prompt-copy`):** prompt and history lookup that promotes a copied continuation of up to 16 tokens into one verify pass when it agrees with the neural drafts, for `mtp` and `dflash2`.
+- **Exact LM-head screen on R9700 HIP (`--head-screen auto|on|off`):** Cauchy-Schwarz vocabulary screening with a compact 4-bit + 2-bit index and a compact top-k logit handoff; output matches the full LM head.
+- **R9700 `gfx1201` kernel work:** LDS-free DPP/`permlane16` 128-point FWHT, INT8 WMMA W4A8 prefill for trellis weights, single-launch fused mHC, MoE prefill auto-chunking, and an L3-pinned deterministic `int32`/`int64` MoE combine.
 - **Zero-GPU Model Fit Engine & Hardware-Aware Auto Placement (`--mode auto`, `cinder info`, `cinder models --fit`):**
   - Zero-GPU checkpoint metadata inspection (`engine/model_fit.{h,cpp}`) accounting for multi-plane weights (`TensorView::total_nbytes()`), GQA/MLA/Inkling2/QSA/DSA/DeltaNet/KDA KV and recurrent state, Apple Silicon Metal working-set budgets (`sysctlbyname`), and live AMD R9700 VRAM (`macrdna-stat --json` / quiet `probe_hip_device_vram()`).
   - Added `--mode auto`, `--auto-policy <hip-first|metal-first|unified-first|metal-only>`, and `--estimate-only` (`--json`) across `cinder-serve` and `cinder-infer`, plus `cinder info <model>` and `cinder models --fit [--json]`.
