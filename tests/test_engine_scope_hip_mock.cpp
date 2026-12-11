@@ -703,7 +703,6 @@ void register_signatures()
 		{"ink2_router", "pppppuuuf"},
 		{"ink2_softcap", "pQf"},
 		{"mhc_rmsnorm", "pppuuufu"},
-		{"mhc_pre_mix_fused", "puppppppuuuufuuuuu"},
 		{"mhc_mix_gated", "pppuuu"},
 		{"mhc_mean_collapse", "ppuuu"},
 		{"glm5_hc_mix_dot", "ppppuuu"},
@@ -1189,14 +1188,9 @@ void test_hip_backend_mhc_and_glm5_reads_and_head(const std::string &mock_lib, c
 			CHECK(hip->alloc_state_paged(KvPoolConfig{32u, 4u, 64u}) == 0);
 
 			const int32_t tok = 1;
-			scope::ScopePlan probe_plan;
-			probe_plan.flags = scope::kScopeCaptureWrites;
-			scope::ScopeStepCapture probe_cap;
 			CHECK(hip->embed_tokens(&tok, 1u) == 0);
 			clear_logs();
-			hip->set_scope_context(&probe_plan, &probe_cap);
 			CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 1u) == 0);
-			hip->set_scope_context(nullptr, nullptr);
 
 			const mock_hip_launch_record *mix0 = find_launch("mhc_mix_gated", 0);
 			CHECK(mix0 != nullptr);
@@ -1233,9 +1227,10 @@ void test_hip_backend_mhc_and_glm5_reads_and_head(const std::string &mock_lib, c
 			std::vector<float> d_out(static_cast<size_t>(cfg.d_model) * 2u, 9.0f);
 			clear_logs();
 			CHECK(hip->collapse_hc_hidden(res_in.data(), 2u, d_out.data()) == 0);
-			CHECK_EQ(count_launches_named("mhc_pre_mix_fused"), 1);
+			CHECK_EQ(count_launches_named("mhc_rmsnorm"), 1);
+			CHECK_EQ(count_launches_named("mhc_mix_gated"), 1);
 			CHECK_EQ(count_launches_named("rmsnorm"), 0);
-			CHECK_EQ(count_launches_named("matmul_f32"), 0); /* down + up fused inside mhc_pre_mix_fused */
+			CHECK_EQ(count_launches_named("matmul_f32"), 2); /* down + up inside mhc_pre_mix */
 
 			std::vector<float> logits(static_cast<size_t>(cfg.vocab_size) * 2u, 9.0f);
 			clear_logs();
@@ -1659,9 +1654,7 @@ void test_hip_steering_and_disable_lookup(const std::string &mock_lib, const std
 		CHECK(hip->embed_tokens(toks3, 3u) == 0);
 		clear_logs();
 		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 3u) == 0);
-		const mock_hip_launch_record *mhc0 = find_launch("mhc_pre_mix_fused", 0);
-		if (!mhc0)
-			mhc0 = find_launch("mhc_rmsnorm", 0);
+		const mock_hip_launch_record *mhc0 = find_launch("mhc_rmsnorm", 0);
 		CHECK(mhc0 != nullptr);
 		float *d_hidden = arg_ptr<float>(mhc0, 0);
 		CHECK(d_hidden != nullptr);

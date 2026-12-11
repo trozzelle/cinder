@@ -316,6 +316,33 @@ void test_round1_regressions()
 		assert(!plan_model_fit(fp, hw, req).fits);
 	}
 
+	/* 4d. Same-GPU speculative (DFlash2 / embedded MTP) plans one target copy plus drafter extras. */
+	{
+		const HardwareProfile hw = make_mac64_r9700(true);
+		const ModelFootprint fp = make_dense(16u); /* 2 x 16 GiB exceeds the ~25 GB HIP budget; 1 x fits */
+		FitRequest req;
+		req.mode_explicit  = true;
+		req.explicit_mode  = FitExecMode::Speculative;
+		req.has_first_gpu  = true;
+		req.first_gpu      = FitGpuChoice::Hip;
+		req.has_second_gpu = true;
+		req.second_gpu     = FitGpuChoice::Hip;
+		const FitPlan base = plan_model_fit(fp, hw, req);
+		assert(base.fits);
+		assert(base.chosen_mode == FitExecMode::Speculative);
+		assert(base.first_gpu == FitGpuChoice::Hip && base.second_gpu == FitGpuChoice::Hip);
+		assert(base.hip_bytes < 2u * fp.total_weight_bytes);
+
+		req.spec_draft_extra_bytes = 2u * kGiB;
+		const FitPlan d2 = plan_model_fit(fp, hw, req);
+		assert(d2.fits);
+		assert(d2.resolved_context_len <= base.resolved_context_len);
+		assert(d2.hip_bytes >= fp.total_weight_bytes + req.spec_draft_extra_bytes);
+
+		req.spec_draft_extra_bytes = 12u * kGiB; /* drafter extras push past the budget */
+		assert(!plan_model_fit(fp, hw, req).fits);
+	}
+
 	/* 4c. Explicit expert_ratio uses lround matching DualGpuEngine::resolve_hip_experts. */
 	{
 		const HardwareProfile hw = make_mac64_r9700(true);

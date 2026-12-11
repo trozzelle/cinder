@@ -86,7 +86,8 @@ void print_usage(const char *prog)
 		"  --draft-gpu / --target-gpu  cpu | metal | hip\n"
 		"  --draft-tokens <K>          Speculative draft tokens per round (default: 4; dflash2: its block_size - 1)\n"
 		"  --draft-hybrid-agree <N>    Promote a prompt-copy continuation (up to 16 drafts) once its first N tokens agree\n"
-		"                              with the neural drafts (default: 1; 0 = whenever it is longer)\n"
+		"                              with the neural drafts (default: 1; 0 = whenever it is longer). On by default\n"
+		"                              when draft and target share a GPU; setting it enables cross-GPU use\n"
 		"  --no-prompt-copy            Disable hybrid prompt-copy lookup for mtp / dflash2 speculation\n"
 		"  --context-len <N>           KV cache context length (default: 4096)\n"
 		"  --max-tokens <N>            Default max_tokens if omitted by client (default: 512)\n"
@@ -108,6 +109,7 @@ void print_usage(const char *prog)
 		"  --matmul-path <path>        Matmul path: auto | scalar | wmma | mpp (default: auto)\n"
 		"  --no-hip-graph              Disable HIP Graph decode capture on the HIP GPU (or CINDER_NO_HIP_GRAPH=1)\n"
 		"  --head-screen <mode>        HeadScreen exact top-k LM head: auto | on | off (default: auto)\n"
+		"  --fast-prefill              Lossy 8-bit activations in R9700 EXL3 / FITQ prefill matrix kernels (default: off)\n"
 		"  --hsaco <path>              Path to r9700_ops.hsaco (or CINDER_HSACO)\n"
 		"  --help / -h                 Show this help\n",
 		prog ? prog : "cinder-serve");

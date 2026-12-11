@@ -29,7 +29,17 @@ public:
 	FitqStore(const FitqStore &) = delete;
 	FitqStore &operator=(const FitqStore &) = delete;
 
-	int  open(const std::string &path, std::string *err = nullptr);
+	/*
+	 * Metadata mode verifies framing, part bounds, and the header signature/weights_sha256 but skips
+	 * per-tensor payload hashing and payload content checks; materialize_* then return -EPERM and
+	 * views carry no data pointers.
+	 */
+	int  open(const std::string &path, std::string *err = nullptr,
+		  ModelStoreOpenMode mode = ModelStoreOpenMode::Full);
+
+	/* Non-dotfile regular *.fitq entries of dir_path that start with the FITQ magic. */
+	static std::vector<std::string> folder_candidates(const std::string &dir_path);
+
 	void close();
 
 	bool   is_open() const override { return mapped_ != nullptr; }
@@ -121,6 +131,7 @@ private:
 	std::string                                       dir_path_;
 	ModelConfig                                       cfg_;
 	bool                                              has_source_files_ = false;
+	bool                                              payload_verified_ = false;
 	std::unordered_map<std::string, SourceFileEntry>  source_files_;
 	std::vector<TensorRecipe>                         recipes_;
 	std::unordered_map<std::string, size_t>           recipe_index_;

@@ -186,6 +186,12 @@ struct EngineOptions {
 	/* HeadScreen 2-stage exact LM-head pruning & compact top-k handoff */
 	HeadScreenMode head_screen     = HeadScreenMode::Auto;
 
+	/*
+	 * Lossy 8-bit activations in R9700 HIP matrix-core prefill (EXL3 and FITQ, --fast-prefill). Off by default:
+	 * prefill GEMMs then stage activations as FP16, matching the exactness gates. Decode is unaffected.
+	 */
+	bool        fast_prefill       = false;
+
 	/* HIP paths */
 	std::string hip_lib_path;
 	std::string hsaco_path;

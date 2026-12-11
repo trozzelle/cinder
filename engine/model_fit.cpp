@@ -149,12 +149,13 @@ bool try_single_device(const ModelFootprint &fp,
 		       uint64_t budget,
 		       uint64_t metal_budget,
 		       uint64_t hip_budget,
-		       FitPlan &out)
+		       FitPlan &out,
+		       uint64_t extra_fixed_bytes = 0u)
 {
 	if (budget == 0u)
 		return false;
 	const uint32_t slots = std::max<uint32_t>(1u, req.max_batch_size);
-	const uint64_t fixed = fp.total_weight_bytes +
+	const uint64_t fixed = fp.total_weight_bytes + extra_fixed_bytes +
 			       (static_cast<uint64_t>(slots) + 1ull) * fp.recurrent_state_per_slot +
 			       fp.runtime_overhead_bytes;
 	uint32_t ctx = 0u;
@@ -687,7 +688,7 @@ int inspect_model_footprint(const std::string &model_path,
 			    std::string *err)
 {
 	std::unique_ptr<ModelStore> store;
-	int rc = open_model_store(model_path, store, err);
+	int rc = open_model_store(model_path, store, err, ModelStoreOpenMode::Metadata);
 	if (rc != 0 || !store)
 		return rc != 0 ? rc : -EIO;
 	ModelConfig cfg;
@@ -799,11 +800,27 @@ FitPlan plan_model_fit(const ModelFootprint &fp,
 		if ((fg == FitGpuChoice::Hip || sg == FitGpuChoice::Hip) && !hw.hip_available)
 			return fail(std::string("explicit ") + fit_exec_mode_name(req.explicit_mode) +
 				    ": R9700 / macrdnad unavailable");
+		const auto mode_for = [](FitGpuChoice g) {
+			return (g == FitGpuChoice::Hip) ? FitExecMode::SingleHip
+			       : (g == FitGpuChoice::Metal ? FitExecMode::SingleMetal : FitExecMode::SingleCpu);
+		};
+		/* Same-GPU speculative (DFlash2, embedded MTP): one target copy plus the drafter extras. */
+		if (req.explicit_mode == FitExecMode::Speculative && fg == sg) {
+			FitPlan p;
+			if (!try_single_device(fp, req, mode_for(fg), dev_avail(fg), metal_budget, hip_budget, p,
+					       req.spec_draft_extra_bytes))
+				return fail(std::string("explicit speculative: target + drafter do not fit ") +
+					    fit_gpu_choice_name(fg));
+			plan                      = p;
+			plan.chosen_mode          = req.explicit_mode;
+			plan.first_gpu            = fg;
+			plan.second_gpu           = sg;
+			plan.reason = build_success_reason(req.policy, true, fp, plan);
+			return plan;
+		}
 		FitPlan p1, p2;
-		const FitExecMode m1 = (fg == FitGpuChoice::Hip) ? FitExecMode::SingleHip
-				       : (fg == FitGpuChoice::Metal ? FitExecMode::SingleMetal : FitExecMode::SingleCpu);
-		const FitExecMode m2 = (sg == FitGpuChoice::Hip) ? FitExecMode::SingleHip
-				       : (sg == FitGpuChoice::Metal ? FitExecMode::SingleMetal : FitExecMode::SingleCpu);
+		const FitExecMode m1 = mode_for(fg);
+		const FitExecMode m2 = mode_for(sg);
 		if (try_single_device(fp, req, m1, dev_avail(fg), metal_budget, hip_budget, p1) &&
 		    try_single_device(fp, req, m2, dev_avail(sg), metal_budget, hip_budget, p2)) {
 			plan                      = FitPlan{};

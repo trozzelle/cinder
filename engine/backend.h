@@ -750,6 +750,14 @@ public:
 	 */
 	virtual void set_hip_graph_enabled(bool /*enabled*/) {}
 	virtual void set_head_screen_mode(HeadScreenMode /*mode*/) {}
+	/* Lossy INT8-activation matrix-core prefill (EngineOptions::fast_prefill); backends without one ignore it. */
+	virtual void set_fast_prefill(bool /*enabled*/) {}
+	/*
+	 * Build the optional HeadScreen LM-head index staged by load_model. DualGpuEngine calls it once, after every
+	 * required allocation (weights, KV pool) exists; the backend skips it unless free VRAM still covers the index plus
+	 * `reserve_bytes` (the engine's not-yet-allocated scratch).
+	 */
+	virtual void prepare_head_screen(uint64_t /*reserve_bytes*/) {}
 
 	/*
 	 * Optional mechanistic interpretability capture & intervention seams (cinder::scope).

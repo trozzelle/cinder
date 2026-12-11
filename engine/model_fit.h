@@ -87,6 +87,8 @@ struct FitRequest {
 	FitGpuChoice second_gpu            = FitGpuChoice::Hip;
 	uint32_t     split_layer           = 0u;    /* 0 = auto */
 	float        expert_ratio          = 0.0f;  /* 0 = auto */
+	/* Explicit Speculative with draft GPU == target GPU: drafter bytes beyond the target (DFlash2 sidecar). */
+	uint64_t     spec_draft_extra_bytes = 0u;
 };
 
 struct ModelFootprint {

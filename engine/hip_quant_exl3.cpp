@@ -10,6 +10,9 @@
  * decode down routes to top_k-parallel + Split-K partial/reduce passes when scratch fits (falling
  * back cleanly to single-pass when scratch is absent or exceeded). Hot production (halves, codebook)
  * combinations dispatch to compile-time specialized kernels; all 27 valid combinations are supported.
+ *
+ * Matrix-core prefill stages activations as FP16 (exact). With HipQuantLaunchCtx::fast_prefill the lossy
+ * per-32 INT8-activation `_a8` kernels (generic geometry only) replace them when that group loaded.
  */
 
 #include "hip_quant_exl3.h"
@@ -142,6 +145,13 @@ bool exl3_grouped_path_ok(const HipQuantLaunchCtx &lc)
 	return lc.matmul_path == MatmulPath::Auto || lc.matmul_path == MatmulPath::Wmma;
 }
 
+/* The lossy per-32 INT8-activation `_a8` kernels run only under --fast-prefill and only when the whole group loaded. */
+bool exl3_use_a8(const HipQuantLaunchCtx &lc, const Exl3HipState &st)
+{
+	return lc.fast_prefill && st.fn_wmma_a8 && st.fn_moe_grouped_gu_wmma_a8 &&
+	       st.fn_moe_grouped_down_wmma_a8 && st.fn_moe_grouped_down_acc_i32_a8;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Kernel table & scratch lifecycle                                           */
 /* -------------------------------------------------------------------------- */
@@ -215,7 +225,7 @@ int exl3_hip_load_functions(void *state,
 		},
 	};
 
-	/* All 31 symbols or none: a partial load never leaves a half-populated table behind. */
+	/* The 31 mandatory symbols load all or none: a partial load never leaves a half-populated table behind. */
 	Exl3HipState loaded{};
 	for (const auto &sp : kBaseSpecs) {
 		const int rc = get_fn(loader_ctx, sp.name, loaded.*(sp.slot));
@@ -239,6 +249,21 @@ int exl3_hip_load_functions(void *state,
 		if (rc != 0) {
 			exl3_hip_reset(state, dev_ops);
 			return rc;
+		}
+	}
+
+	/* Optional INT8-activation group (--fast-prefill): all 4 or none; an HSACO without it keeps the FP16 path. */
+	static const BaseSpec kA8Specs[] = {
+		{"matmul_exl3_wmma_a8",                     &Exl3HipState::fn_wmma_a8},
+		{"moe_grouped_gate_up_swiglu_exl3_wmma_a8", &Exl3HipState::fn_moe_grouped_gu_wmma_a8},
+		{"moe_grouped_down_exl3_wmma_a8",           &Exl3HipState::fn_moe_grouped_down_wmma_a8},
+		{"moe_grouped_down_exl3_wmma_acc_i32_a8",   &Exl3HipState::fn_moe_grouped_down_acc_i32_a8},
+	};
+	for (const auto &sp : kA8Specs) {
+		if (get_fn(loader_ctx, sp.name, loaded.*(sp.slot)) != 0) {
+			for (const auto &clr : kA8Specs)
+				loaded.*(clr.slot) = nullptr;
+			break;
 		}
 	}
 
@@ -442,10 +467,15 @@ int exl3_hip_launch_matmul(const void *state,
 
 	const bool    use_wmma = (route == Exl3Route::Wmma);
 	hipFunction_t fn       = nullptr;
-	if (use_wmma)
-		fn = (hot >= 0 && st.spec[hot].fn_wmma) ? st.spec[hot].fn_wmma : st.fn_wmma;
-	else
+	if (use_wmma) {
+		/* --fast-prefill takes the generic INT8 kernel (no hot-combo variants) */
+		if (exl3_use_a8(lc, st))
+			fn = st.fn_wmma_a8;
+		else
+			fn = (hot >= 0 && st.spec[hot].fn_wmma) ? st.spec[hot].fn_wmma : st.fn_wmma;
+	} else {
 		fn = (hot >= 0 && st.spec[hot].fn_gemv) ? st.spec[hot].fn_gemv : st.fn_gemv;
+	}
 	if (!fn)
 		return -EINVAL;
 
@@ -656,7 +686,9 @@ int exl3_hip_launch_moe_grouped_gate_up(const void *state,
 		&gg.trellis_stride, &gg.suh_stride, &gg.svh_stride,
 		&ug.trellis_stride, &ug.suh_stride, &ug.svh_stride
 	};
-	return lc.launch_kernel(lc.ctx, st.fn_moe_grouped_gu_wmma, exl3_blocks(d_ff_exp), max_tiles, 1u,
+	return lc.launch_kernel(lc.ctx,
+				exl3_use_a8(lc, st) ? st.fn_moe_grouped_gu_wmma_a8 : st.fn_moe_grouped_gu_wmma,
+				exl3_blocks(d_ff_exp), max_tiles, 1u,
 				kExl3Threads, 1u, 1u, 0u, params);
 }
 
@@ -691,6 +723,7 @@ int exl3_hip_launch_moe_grouped_down(const void *state,
 	void *d_suh     = down.bufs[1];
 	void *d_svh     = down.bufs[2];
 
+	const bool            a8 = exl3_use_a8(lc, st);
 	const HipMoeL3AccCtx *l3 = lc.moe_l3_acc;
 	if (l3 && l3->is_device_local_vram && l3->acc_i32 && l3->ovf_log && l3->ovf_count &&
 	    l3->sorted_tok_idx && l3->sorted_weights && l3->top_k > 0u && st.fn_moe_grouped_down_acc_i32) {
@@ -707,7 +740,9 @@ int exl3_hip_launch_moe_grouped_down(const void *state,
 			&g.n_pad, &g.halves, &g.codebook, &g.suh_dtype, &g.svh_dtype,
 			&g.trellis_stride, &g.suh_stride, &g.svh_stride
 		};
-		const int lrc = lc.launch_kernel(lc.ctx, st.fn_moe_grouped_down_acc_i32, exl3_blocks(d_model),
+		const int lrc = lc.launch_kernel(lc.ctx,
+						 a8 ? st.fn_moe_grouped_down_acc_i32_a8 : st.fn_moe_grouped_down_acc_i32,
+						 exl3_blocks(d_model),
 						 max_tiles, 1u, kExl3Threads, 1u, 1u, 0u, l3_params);
 		if (lrc == 0 && lc.moe_l3_acc_consumed)
 			*lc.moe_l3_acc_consumed = true;
@@ -720,7 +755,8 @@ int exl3_hip_launch_moe_grouped_down(const void *state,
 		&g.n_pad, &g.halves, &g.codebook, &g.suh_dtype, &g.svh_dtype,
 		&g.trellis_stride, &g.suh_stride, &g.svh_stride
 	};
-	return lc.launch_kernel(lc.ctx, st.fn_moe_grouped_down_wmma, exl3_blocks(d_model), max_tiles, 1u,
+	return lc.launch_kernel(lc.ctx, a8 ? st.fn_moe_grouped_down_wmma_a8 : st.fn_moe_grouped_down_wmma,
+				exl3_blocks(d_model), max_tiles, 1u,
 				kExl3Threads, 1u, 1u, 0u, params);
 }
 

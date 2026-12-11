@@ -179,8 +179,8 @@ jobs:
             test -s "$EXTRACTED/share/cinder/r9700_ops.hsaco"
           fi
 
-          # Verify license notices (pure MIT Cinder + NCSA rocm-device-libs for HSACO).
-          for lic in LICENSE THIRD_PARTY_LICENSES.md NCSA-ROCm-Device-Libs.txt; do
+          # Verify license notices (MIT Cinder, NCSA rocm-device-libs for HSACO, Apache-2.0 + NOTICE for FITQ).
+          for lic in LICENSE THIRD_PARTY_LICENSES.md NCSA-ROCm-Device-Libs.txt Apache-2.0.txt NOTICE-FITQ.txt; do
             test -s "$EXTRACTED/share/cinder/licenses/$lic"
           done
 
@@ -453,7 +453,7 @@ jobs:
           for metallib in metal_ops.metallib metal4_ops.metallib; do
             test -s "$EXTRACTED/share/cinder/$metallib"
           done
-          for lic in LICENSE THIRD_PARTY_LICENSES.md NCSA-ROCm-Device-Libs.txt; do
+          for lic in LICENSE THIRD_PARTY_LICENSES.md NCSA-ROCm-Device-Libs.txt Apache-2.0.txt NOTICE-FITQ.txt; do
             test -s "$EXTRACTED/share/cinder/licenses/$lic"
           done
       - name: Smoke test on macOS 15

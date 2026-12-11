@@ -808,7 +808,7 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		if (has)
 			m.decode_gpu = g;
 	}
-	if (int rc = get_enum(d, t, "draft_mode", "external or mtp", parse_draft_mode_name, m.draft_mode, present))
+	if (int rc = get_enum(d, t, "draft_mode", "external or mtp (dflash2 router profiles are not supported yet)", parse_draft_mode_name, m.draft_mode, present))
 		return rc;
 	if (int rc = get_enum(d, t, "matmul_path", "auto, scalar, wmma or mpp", parse_matmul_name, m.matmul_path, present))
 		return rc;

@@ -118,6 +118,11 @@ struct HipQuantLaunchCtx {
 	void *ctx              = nullptr;
 	void *dummy_buf        = nullptr;
 	MatmulPath matmul_path = MatmulPath::Auto;
+	/*
+	 * EngineOptions::fast_prefill: matrix-core prefill handlers may stage activations as per-32 INT8 (lossy) when
+	 * they have INT8-activation kernels. false keeps FP16 activation staging, the exact default.
+	 */
+	bool fast_prefill = false;
 	/* Optional L3-pinned device-local VRAM atomic combine target for grouped MoE down (M <= 32). */
 	const HipMoeL3AccCtx *moe_l3_acc          = nullptr;
 	bool                 *moe_l3_acc_consumed = nullptr;

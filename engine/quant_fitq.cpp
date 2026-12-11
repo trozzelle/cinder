@@ -8,6 +8,9 @@
  *   - Strict WeightBundle validator, row/expert slicer (including mixed-expert
  *     FitqExpertMeta unwrapping), original-basis fp64->fp32 row dequantizer,
  *     and QuantCpuOps registry handler.
+ *
+ * The bit-stream and SWAR decoders are a modified port of the FITQ FORMAT.md §6.6 C99 reference
+ * decoder, Copyright 2026 Morrowmake, Apache-2.0 (THIRD_PARTY_LICENSES.md §4, LICENSES/NOTICE-FITQ.txt).
  */
 
 #include "quant_fitq.h"

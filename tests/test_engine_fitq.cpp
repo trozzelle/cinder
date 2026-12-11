@@ -5,6 +5,8 @@
  *   1. All 19 normative test vectors from FORMAT.md §6.8 (t2, t2p5, t3, t3p5,
  *      t4, t5, t6 on 256-value tiles + ring-160 and ring-32 short rings),
  *      all-zero invariant across all 7 codes, and tail pad-bit rejections.
+ *      The vectors are from "FITQ weight file format" §6.8, Copyright 2026
+ *      Morrowmake, CC BY 4.0 (THIRD_PARTY_LICENSES.md §4).
  *   2. Exact fp64 original-basis Hadamard rotation conformance (FORMAT.md §7.4)
  *      across rot_in in {1, 16, 128, 512, 4096} and rot_out in {1, 16, 128},
  *      plus row dequant, dot product, and row slicing.
@@ -18,6 +20,7 @@
  *      (t2p5, t3p5, t4, plain8) vs F32 reference.
  */
 #include "backend.h"
+#include "fitq_store.h"
 #include "fitq_test_helpers.h"
 #include "ggml_dequant.h"
 #include "hf_config.h"
@@ -910,6 +913,125 @@ void test_fitq_store_conformance_and_refusals()
 	}
 
 	std::printf("[PASS] fitq_store_conformance_and_refusals (folder/direct/standalone/zero-copy + 21 §11.1/security faults)\n");
+}
+
+/* -------------------------------------------------------------------------- */
+/* Test 3b: HF-cache symlinks, metadata-mode open, dotfile-safe detection     */
+/* -------------------------------------------------------------------------- */
+
+void test_fitq_store_open_modes_and_folder_detection()
+{
+	std::mt19937 rng(4242u);
+	const std::string cfg_str =
+		R"({"model_type":"qwen3","vocab_size":64,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"rms_norm_eps":1e-6,"rope_theta":10000.0,"tie_word_embeddings":false})";
+	FitqBuilder base;
+	base.config_json_str = cfg_str;
+	base.sidecar_files["config.json"] = cfg_str;
+	base.add_signs("HEAD.in.lm_head", 64u, 64u, rng);
+	base.add_int8row("model.embed_tokens.weight", "embedding", 64u, 64u, rng);
+	base.add_plain8("lm_head.weight", "head", 64u, 64u, 64u, 1u, "HEAD.in.lm_head", rng);
+	base.add_exact_f32("model.norm.weight", "norms", {64u}, std::vector<float>(64u, 1.0f));
+	const uint64_t head_total = 64u * 64u + 64u * 2u + 8u;
+
+	/* Hugging Face cache layout: snapshot entries are symlinks into blobs/ */
+	{
+		TempDir td("hf_cache_symlinks");
+		const fs::path blobs = td.path / "blobs";
+		const fs::path snap  = td.path / "snapshots" / "rev0";
+		fs::create_directories(blobs);
+		fs::create_directories(snap);
+		auto bytes = base.build_bytes(&blobs);
+		fs::rename(blobs / "config.json", blobs / "b0c0");
+		write_bytes(blobs / "b0f1", bytes.data(), bytes.size());
+		fs::create_symlink(fs::path("../../blobs/b0c0"), snap / "config.json");
+		fs::create_symlink(fs::path("../../blobs/b0f1"), snap / "model.fitq");
+
+		for (const fs::path &p : {snap, snap / "model.fitq"}) {
+			std::unique_ptr<ModelStore> store;
+			std::string err;
+			CHECK(open_model_store(p.string(), store, &err) == 0, err.c_str());
+			ModelConfig cfg{};
+			CHECK(store && store->parse_model_config(cfg, &err) == 0 && cfg.d_model == 64u,
+			      "symlinked config.json sidecar must load");
+		}
+	}
+
+	/* Metadata mode: no payload hashing, header still verified, weight access refused */
+	{
+		TempDir td("metadata_mode");
+		auto bytes = base.build_bytes(&td.path);
+		bytes.back() ^= 0xFFu; /* tensor_sha256 mismatch on the last record */
+		write_bytes(td.path / "model.fitq", bytes.data(), bytes.size());
+
+		std::unique_ptr<ModelStore> full;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), full, &err) == -EINVAL,
+		      "full open must verify payload tensor_sha256");
+
+		std::unique_ptr<ModelStore> meta;
+		err.clear();
+		CHECK(open_model_store(td.path.string(), meta, &err, ModelStoreOpenMode::Metadata) == 0,
+		      err.c_str());
+		if (meta) {
+			ModelConfig cfg{};
+			CHECK(meta->parse_model_config(cfg, &err) == 0 && cfg.n_layers == 1u, err.c_str());
+			const TensorView *head = meta->find_tensor("output.weight");
+			CHECK(head != nullptr && head->total_nbytes() == head_total,
+			      "metadata mode must expose tensor plane sizes");
+			CHECK(head && head->data == nullptr && head->bundle.planes[0].data == nullptr,
+			      "metadata mode must not expose unverified payload pointers");
+			std::vector<std::vector<uint8_t>> psc;
+			WeightBundle wb{};
+			CHECK(head && meta->materialize_bundle(*head, psc, wb, &err) == -EPERM,
+			      "metadata mode materialize_bundle must be refused");
+			const TensorView *norm = meta->find_tensor("output_norm.weight");
+			std::vector<uint8_t> scratch;
+			const uint8_t *p = nullptr;
+			size_t nb = 0u;
+			CHECK(norm && meta->materialize_tensor(*norm, scratch, &p, &nb, &err) == -EPERM,
+			      "metadata mode materialize_tensor must be refused");
+			size_t n_src = 0u;
+			meta->for_each_fingerprint_source([&](const std::string &, const uint8_t *, size_t) { n_src++; });
+			CHECK(n_src == 0u, "metadata mode must expose no fingerprint sources");
+		}
+
+		/* FitqStore enforces the same refusal when opened directly */
+		FitqStore direct;
+		CHECK(direct.open(td.path.string(), &err, ModelStoreOpenMode::Metadata) == 0, err.c_str());
+		const TensorView *dh = direct.find_tensor("output.weight");
+		std::vector<std::vector<uint8_t>> psc;
+		WeightBundle wb{};
+		CHECK(dh && direct.materialize_bundle(*dh, psc, wb, &err) == -EPERM,
+		      "FitqStore metadata open must refuse materialize_bundle");
+
+		/* Header integrity is still enforced */
+		TempDir td_sig("metadata_mode_bad_sig");
+		auto bad = base.build_bytes(&td_sig.path, [](JsonValue &m) {
+			m["signature"] = JsonValue(std::string(64u, 'a'));
+		});
+		write_bytes(td_sig.path / "model.fitq", bad.data(), bad.size());
+		std::unique_ptr<ModelStore> meta_bad;
+		CHECK(open_model_store(td_sig.path.string(), meta_bad, &err, ModelStoreOpenMode::Metadata) != 0,
+		      "metadata mode must still verify meta.signature");
+	}
+
+	/* AppleDouble `._x.fitq` and non-FITQ `*.fitq` files do not make a folder ambiguous */
+	{
+		TempDir td("appledouble");
+		auto bytes = base.build_bytes(&td.path);
+		write_bytes(td.path / "model.fitq", bytes.data(), bytes.size());
+		write_bytes(td.path / "._model.fitq", bytes.data(), bytes.size());
+		const uint8_t apple_double[8] = {0x00u, 0x05u, 0x16u, 0x07u, 0x00u, 0x02u, 0x00u, 0x00u};
+		write_bytes(td.path / "._other.fitq", apple_double, sizeof(apple_double));
+		write_text(td.path / "notes.fitq", "not a FITQ container");
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
+		CHECK(FitqStore::folder_candidates(td.path.string()).size() == 1u,
+		      "only the FITQ-magic non-dotfile is a folder candidate");
+	}
+
+	std::printf("[PASS] fitq_store_open_modes_and_folder_detection (HF symlinks/metadata mode/AppleDouble)\n");
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2259,6 +2381,7 @@ int main()
 	test_fitq_normative_19_vectors();
 	test_fitq_rotation_and_cpu_ops();
 	test_fitq_store_conformance_and_refusals();
+	test_fitq_store_open_modes_and_folder_detection();
 	run_dense_qwen3_e2e(false);
 	run_dense_qwen3_e2e(true);
 	test_fitq_cpu_e2e_qwen35_moe_mixed_experts_parity();

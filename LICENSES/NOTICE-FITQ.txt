@@ -1,0 +1,34 @@
+Notices for third-party material in Cinder: FITQ (Fewest-Instruction Trellis Quantization)
+
+Cinder's FITQ reader (engine/quant_fitq.cpp and the FITQ kernels derived from it) contains a modified port of the
+C99 reference decoder in FITQ FORMAT.md section 6.6, licensed under the Apache License, Version 2.0
+(LICENSES/Apache-2.0.txt). Modifications: translated to C++20, integrated with Cinder's weight-bundle validation,
+and re-expressed for Metal and HIP kernels.
+
+tests/test_engine_fitq.cpp embeds the conformance test vectors of FORMAT.md section 6.8, "FITQ weight file format",
+Copyright 2026 Morrowmake (https://github.com/Morrowmake/fitq/blob/main/FORMAT.md), licensed under Creative Commons
+Attribution 4.0 International (https://creativecommons.org/licenses/by/4.0/). The vectors are reproduced as
+published, transcribed into C++ arrays.
+
+The upstream NOTICE file follows.
+
+----------------------------------------------------------------------------------------------------------------------
+FITQ (Fewest-Instruction Trellis Quantization)
+Copyright 2026 Morrowmake
+
+This product includes or is derived from FITQ trellis codebooks,
+quantization methods, or encoder/decoder software developed by Morrowmake
+(https://github.com/Morrowmake/fitq).
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+The FITQ binary format specification (FORMAT.md) and conformance vectors are
+separately licensed as noted in FORMAT.md and vectors/README.md.
+
+Third-Party Attributions
+------------------------
+- Upstream CUDA trellis encoder register-spill reductions, batched two-sided
+  LDLQ linear-algebra vectorizations, and packed MXFP4 GPU-LUT dequantization
+  patterns incorporate Apache-2.0 contributions adapted from mattbelli
+  (https://github.com/mattbelli/ds41-flash-3x80gb, encode/fitq/).
+- Calibration and evaluation text provenance and third-party dataset notices
+  are recorded in fitq/text/NOTICE.md.

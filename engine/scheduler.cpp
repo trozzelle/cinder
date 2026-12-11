@@ -1789,6 +1789,7 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 	}
 	b->set_hip_graph_enabled(opts_.enable_hip_graph);
 	b->set_head_screen_mode(opts_.head_screen);
+	b->set_fast_prefill(opts_.fast_prefill);
 	return b;
 }
 
@@ -1937,6 +1938,13 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				freq.first_gpu      = static_cast<FitGpuChoice>(opts_.target_gpu);
 				freq.has_second_gpu = true;
 				freq.second_gpu     = static_cast<FitGpuChoice>(opts_.draft_gpu);
+				if (opts_.draft_mode == DraftMode::DFlash2 && opts_.draft_gpu == opts_.target_gpu &&
+				    !opts_.dflash2_model_path.empty()) {
+					DFlash2Config d2_fit_cfg;
+					if (parse_dflash2_config(opts_.dflash2_model_path, d2_fit_cfg, nullptr) == 0)
+						freq.spec_draft_extra_bytes = estimate_dflash2_hip_bytes(
+							d2_fit_cfg, cfg_, opts_, opts_.dflash2_model_path);
+				}
 			} else {
 				freq.has_first_gpu  = true;
 				freq.first_gpu      = static_cast<FitGpuChoice>(opts_.first_gpu);
@@ -1977,7 +1985,13 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			if (opts_.context_len == 0u)
 				opts_.context_len = plan.resolved_context_len;
 			std::fprintf(stderr, "[cinder] auto-fit: %s\n", plan.reason.c_str());
-		} else if (opts_.context_len == 0u && plan.fits && plan.resolved_context_len > 0u) {
+		} else if (opts_.context_len == 0u) {
+			/* --context-len auto: never fall back to the checkpoint's full context when sizing fails. */
+			if (!plan.fits || plan.resolved_context_len == 0u) {
+				set_err(err, "auto context sizing failed (pass an explicit --context-len): " + plan.reason);
+				shutdown();
+				return -ENOMEM;
+			}
 			opts_.context_len = plan.resolved_context_len;
 		}
 	}
@@ -2789,6 +2803,19 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				static_cast<uint64_t>(opts_.prefix_cache_disk_writes_gb) * 1024ull * 1024ull * 1024ull;
 		}
 		prefix_cache_ = std::make_unique<PrefixCache>(pcfg);
+	}
+
+	/*
+	 * The optional HeadScreen index goes last so it only uses VRAM left after weights and KV, and leaves room for the
+	 * prefill scratch allocated on first use. An external draft model only ever runs its dense head.
+	 */
+	{
+		const uint64_t hs_reserve = estimate_scratch_vram_bytes(cfg_, opts_, /*experts_only=*/false,
+									/*has_head=*/true, opts_.context_len);
+		if (primary_)
+			primary_->prepare_head_screen(hs_reserve);
+		if (secondary_ && opts_.mode != ExecMode::Speculative)
+			secondary_->prepare_head_screen(hs_reserve);
 	}
 
 	init_exec_state();

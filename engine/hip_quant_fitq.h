@@ -17,7 +17,8 @@
 
 namespace cinder {
 
-/* Kernel handles resolved from the HSACO by load_functions (all 16 or none) plus
+/* Kernel handles resolved from the HSACO by load_functions: the 17 base kernels (all or none), plus the
+ * optional INT8-activation `_a8` group (--fast-prefill; all 4 or none, absent on an older HSACO) and
  * fixed pointer-invariant bounded device scratch allocated lazily on first
  * prepare_format(WeightFormat::Fitq) during load_model(), keeping 0 bytes VRAM
  * for non-FITQ models while ensuring HIP Graph decode capture and replay never
@@ -38,8 +39,14 @@ struct FitqHipState {
 	hipFunction_t fn_moe_grouped_gu_wmma    = nullptr; /* moe_grouped_gate_up_fitq_wmma */
 	hipFunction_t fn_moe_grouped_gu_epilogue = nullptr; /* moe_grouped_gate_up_swiglu_epilogue_fitq */
 	hipFunction_t fn_moe_grouped_down_wmma  = nullptr; /* moe_grouped_down_fitq_wmma */
-	hipFunction_t fn_moe_grouped_down_acc_i32 = nullptr; /* optional moe_grouped_down_fitq_wmma_acc_i32 */
+	hipFunction_t fn_moe_grouped_down_acc_i32 = nullptr; /* moe_grouped_down_fitq_wmma_acc_i32 */
 	hipFunction_t fn_rotate_out_grouped     = nullptr; /* fitq_rotate_out_grouped */
+
+	/* Optional per-32 INT8-activation (lossy) variants, selected only when HipQuantLaunchCtx::fast_prefill. */
+	hipFunction_t fn_wmma_a8                      = nullptr; /* matmul_fitq_wmma_a8 */
+	hipFunction_t fn_moe_grouped_gu_wmma_a8       = nullptr; /* moe_grouped_gate_up_fitq_wmma_a8 */
+	hipFunction_t fn_moe_grouped_down_wmma_a8     = nullptr; /* moe_grouped_down_fitq_wmma_a8 */
+	hipFunction_t fn_moe_grouped_down_acc_i32_a8  = nullptr; /* moe_grouped_down_fitq_wmma_acc_i32_a8 */
 
 	HipQuantDeviceOps dev_ops{};
 	bool              has_dev_ops   = false;

@@ -750,7 +750,10 @@ void test_router_config_syntax_and_types()
 			    "4: 'mode' must be auto, single-cpu, single-metal, single-hip, layer-split, expert-split, speculative or prefill-decode");
 	expect_config_error(fx, one_model + "kv_type = \"f32\"\n", -EINVAL, "4: 'kv_type' must be f16, q8_0 or q4_0");
 	expect_config_error(fx, one_model + "first_gpu = \"tpu\"\n", -EINVAL, "4: 'first_gpu' must be cpu, metal or hip");
-	expect_config_error(fx, one_model + "draft_mode = \"x\"\n", -EINVAL, "4: 'draft_mode' must be external or mtp");
+	expect_config_error(fx, one_model + "draft_mode = \"x\"\n", -EINVAL,
+			    "4: 'draft_mode' must be external or mtp (dflash2 router profiles are not supported yet)");
+	expect_config_error(fx, one_model + "draft_mode = \"dflash2\"\n", -EINVAL,
+			    "4: 'draft_mode' must be external or mtp (dflash2 router profiles are not supported yet)");
 	expect_config_error(fx, one_model + "matmul_path = \"x\"\n", -EINVAL,
 			    "4: 'matmul_path' must be auto, scalar, wmma or mpp");
 	expect_config_error(fx, one_model + "reasoning_format = \"x\"\n", -EINVAL,
