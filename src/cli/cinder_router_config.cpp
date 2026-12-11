@@ -1,0 +1,1344 @@
+/*
+ * Cinder CLI: src/cli/cinder_router_config.cpp
+ *
+ * router.toml loader / validator, `<model>:<profile>` route lookup and request overlays.
+ * Validation is deliberately strict (unknown keys, wrong types and out-of-range values are
+ * errors) because the file is edited by hand and a silently ignored typo is worse than a
+ * refused start. Every message is "<path>:<line>: <reason>".
+ */
+#include "cli/cinder_router_config.h"
+
+#include "cli/cinder_models.h"
+#include "cli/cinder_toml.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+#include <map>
+#include <set>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace cinder::cli {
+namespace {
+
+constexpr const char *kNameRule =
+	"names must be 1-256 printable ASCII characters without whitespace or ':' and must not start with '-'";
+constexpr uint32_t kMaxChildBatchSlots = 16u; /* mirrors kMaxBatchSlots in engine/backend.h */
+
+/* ---- small helpers ------------------------------------------------------------------------ */
+
+char to_lower(char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; }
+
+std::string fmt_num(double v)
+{
+	char buf[40];
+	std::snprintf(buf, sizeof(buf), "%.15g", v);
+	return buf;
+}
+
+std::string shorten(const std::string &s)
+{
+	constexpr size_t kMax = 64u;
+	return s.size() <= kMax ? s : s.substr(0u, kMax) + "...";
+}
+
+bool valid_name(std::string_view s)
+{
+	if (s.empty() || s.size() > 256u || s.front() == '-')
+		return false;
+	for (unsigned char c : s) {
+		if (c <= 0x20u || c >= 0x7Fu || c == ':')
+			return false;
+	}
+	return true;
+}
+
+/* Cache ids may legitimately contain ':' (owner/repo:quant); still require addressable text. */
+bool addressable_cache_id(const std::string &id)
+{
+	if (id.empty() || id.size() > 256u || id.front() == '-')
+		return false;
+	for (unsigned char c : id) {
+		if (c <= 0x20u || c >= 0x7Fu)
+			return false;
+	}
+	return true;
+}
+
+bool path_exists(const std::string &p)
+{
+	struct stat st{};
+	return ::stat(p.c_str(), &st) == 0;
+}
+
+std::string canonical_or_same(const std::string &p)
+{
+	char *real = ::realpath(p.c_str(), nullptr);
+	if (!real)
+		return p;
+	std::string out = real;
+	std::free(real);
+	return out;
+}
+
+/* Collapses "." and ".." segments of an absolute path without touching the filesystem. */
+std::string normalize_lexical(const std::string &path)
+{
+	std::vector<std::string> parts;
+	size_t                   i = 0u;
+	while (i <= path.size()) {
+		size_t j = path.find('/', i);
+		if (j == std::string::npos)
+			j = path.size();
+		const std::string seg = path.substr(i, j - i);
+		if (seg == "..") {
+			if (!parts.empty())
+				parts.pop_back();
+		} else if (!seg.empty() && seg != ".") {
+			parts.push_back(seg);
+		}
+		i = j + 1u;
+	}
+	std::string out;
+	for (const auto &p : parts)
+		out += "/" + p;
+	return out.empty() ? "/" : out;
+}
+
+struct Diag {
+	std::string  source;
+	std::string *err = nullptr;
+
+	int fail(int line, const std::string &msg, int rc = -EINVAL) const
+	{
+		if (err)
+			*err = (line > 0) ? source + ":" + std::to_string(line) + ": " + msg : source + ": " + msg;
+		return rc;
+	}
+};
+
+/* ---- typed TOML getters (all report "<path>:<line>: 'key' must be ...") ---------------------- */
+
+int get_string(const Diag &d, const TomlTable &t, const char *key, std::string &out, bool &present)
+{
+	present = false;
+	const TomlValue *v = t.find(key);
+	if (!v)
+		return 0;
+	if (!v->is_string())
+		return d.fail(v->line, std::string("'") + key + "' must be a string");
+	out     = v->str;
+	present = true;
+	return 0;
+}
+
+int get_bool(const Diag &d, const TomlTable &t, const char *key, bool &out, bool &present)
+{
+	present = false;
+	const TomlValue *v = t.find(key);
+	if (!v)
+		return 0;
+	if (!v->is_bool())
+		return d.fail(v->line, std::string("'") + key + "' must be a boolean");
+	out     = v->b;
+	present = true;
+	return 0;
+}
+
+int get_uint(const Diag &d, const TomlTable &t, const char *key, int64_t lo, int64_t hi, uint32_t &out,
+	     bool &present)
+{
+	present = false;
+	const TomlValue *v = t.find(key);
+	if (!v)
+		return 0;
+	if (!v->is_int() || v->i < lo || v->i > hi) {
+		return d.fail(v->line, std::string("'") + key + "' must be an integer between " + std::to_string(lo) +
+					       " and " + std::to_string(hi));
+	}
+	out     = static_cast<uint32_t>(v->i);
+	present = true;
+	return 0;
+}
+
+int get_double(const Diag &d, const TomlTable &t, const char *key, double lo, double hi, double &out,
+	       bool &present)
+{
+	present = false;
+	const TomlValue *v = t.find(key);
+	if (!v)
+		return 0;
+	if (!v->is_number() || !std::isfinite(v->as_double()) || v->as_double() < lo || v->as_double() > hi) {
+		return d.fail(v->line, std::string("'") + key + "' must be a number between " + fmt_num(lo) + " and " +
+					       fmt_num(hi));
+	}
+	out     = v->as_double();
+	present = true;
+	return 0;
+}
+
+int get_duration(const Diag &d, const TomlTable &t, const char *key, uint32_t &out, bool &present)
+{
+	present = false;
+	const TomlValue *v = t.find(key);
+	if (!v)
+		return 0;
+	if (v->is_int()) {
+		if (v->i < 0 || v->i > static_cast<int64_t>(UINT32_MAX)) {
+			return d.fail(v->line, std::string("'") + key + "' must be between 0 and " +
+						       std::to_string(UINT32_MAX) + " seconds");
+		}
+		out     = static_cast<uint32_t>(v->i);
+		present = true;
+		return 0;
+	}
+	if (!v->is_string()) {
+		return d.fail(v->line, std::string("'") + key +
+					       "' must be a duration string (off, 90s, 10m, 1.5h) or an integer number of seconds");
+	}
+	if (!parse_duration_sec(v->str, out)) {
+		return d.fail(v->line, "invalid duration \"" + v->str + "\" for '" + key +
+					       "' (expected off, N, Ns, Nm or Nh)");
+	}
+	present = true;
+	return 0;
+}
+
+/* Enum-like string keys: the message names the accepted spellings. */
+template <typename T, typename ParseFn>
+int get_enum(const Diag &d, const TomlTable &t, const char *key, const char *expected, ParseFn parse, T &out,
+	     bool &present)
+{
+	present = false;
+	const TomlValue *v = t.find(key);
+	if (!v)
+		return 0;
+	if (!v->is_string() || !parse(v->str, out))
+		return d.fail(v->line, std::string("'") + key + "' must be " + expected);
+	present = true;
+	return 0;
+}
+
+/* Smallest-line key of `t` that is not in `allowed`, or nullptr. */
+const std::pair<const std::string, TomlValue> *find_unknown_key(const TomlTable &t,
+								std::initializer_list<const char *> allowed)
+{
+	const std::pair<const std::string, TomlValue> *worst = nullptr;
+	for (const auto &kv : t.entries) {
+		bool known = false;
+		for (const char *a : allowed) {
+			if (kv.first == a) {
+				known = true;
+				break;
+			}
+		}
+		if (!known && (!worst || kv.second.line < worst->second.line))
+			worst = &kv;
+	}
+	return worst;
+}
+
+int reject_unknown_keys(const Diag &d, const TomlTable &t, std::initializer_list<const char *> allowed,
+			const std::string &where)
+{
+	if (const auto *bad = find_unknown_key(t, allowed))
+		return d.fail(bad->second.line, "unknown key '" + bad->first + "' in " + where);
+	return 0;
+}
+
+/* ---- enum spellings (match engine/cli_options.h) -------------------------------------------- */
+
+bool parse_mode_name(const std::string &s, bool &is_auto, FitExecMode &m)
+{
+	is_auto = false;
+	if (s == "auto") {
+		is_auto = true;
+		return true;
+	}
+	if (s == "single-cpu" || s == "cpu")     { m = FitExecMode::SingleCpu;     return true; }
+	if (s == "single-metal" || s == "metal") { m = FitExecMode::SingleMetal;   return true; }
+	if (s == "single-hip" || s == "hip")     { m = FitExecMode::SingleHip;     return true; }
+	if (s == "layer-split")                  { m = FitExecMode::LayerSplit;    return true; }
+	if (s == "expert-split")                 { m = FitExecMode::ExpertSplit;   return true; }
+	if (s == "speculative")                  { m = FitExecMode::Speculative;   return true; }
+	if (s == "prefill-decode")               { m = FitExecMode::PrefillDecode; return true; }
+	return false;
+}
+
+bool parse_kv_name(const std::string &s, KvCacheType &out)
+{
+	if (s == "f16")  { out = KvCacheType::F16;  return true; }
+	if (s == "q8_0") { out = KvCacheType::Q8_0; return true; }
+	if (s == "q4_0") { out = KvCacheType::Q4_0; return true; }
+	return false;
+}
+
+bool parse_gpu_name(const std::string &s, FitGpuChoice &out)
+{
+	if (s == "cpu")                 { out = FitGpuChoice::Cpu;   return true; }
+	if (s == "metal")               { out = FitGpuChoice::Metal; return true; }
+	if (s == "hip" || s == "r9700") { out = FitGpuChoice::Hip;   return true; }
+	return false;
+}
+
+bool parse_auto_policy_name(const std::string &s, AutoPolicy &out) { return parse_auto_policy(s, out); }
+
+bool parse_draft_mode_name(const std::string &s, std::string &out)
+{
+	if (s != "external" && s != "mtp")
+		return false;
+	out = s;
+	return true;
+}
+
+bool parse_matmul_name(const std::string &s, std::string &out)
+{
+	if (s != "auto" && s != "scalar" && s != "wmma" && s != "mpp")
+		return false;
+	out = s;
+	return true;
+}
+
+bool parse_reasoning_name(const std::string &s, std::string &out)
+{
+	if (s != "auto" && s != "deepseek" && s != "none")
+		return false;
+	out = s;
+	return true;
+}
+
+constexpr const char *kAutoPolicyExpect = "one of hip-first, metal-first, unified-first, metal-only";
+
+/* ---- model reference resolution ------------------------------------------------------------- */
+
+struct LoadCtx {
+	std::string config_dir; /* absolute directory of router.toml ("" without a file) */
+	std::string models_dir;
+	bool        allow_auto_pull = false;
+};
+
+std::string lower_ascii(std::string s)
+{
+	for (char &c : s)
+		c = to_lower(c);
+	return s;
+}
+
+/* Entry path of the cached model called `name`: exact id or cache directory name, then the same
+ * case-insensitively, then - for a name without ":quant" - the only cached quant of that repo. */
+std::string match_cached_name(const std::vector<CachedModel> &cached, const std::string &name)
+{
+	for (const auto &c : cached) {
+		if (c.id == name || c.dir_name == name)
+			return c.entry_path;
+	}
+	const std::string lc = lower_ascii(name);
+	for (const auto &c : cached) {
+		if (lower_ascii(c.id) == lc || lower_ascii(c.dir_name) == lc)
+			return c.entry_path;
+	}
+	if (name.find(':') != std::string::npos)
+		return {};
+	const std::string  prefix = lc + ":";
+	const CachedModel *only   = nullptr;
+	size_t             quants = 0u;
+	for (const auto &c : cached) {
+		if (lower_ascii(c.id).rfind(prefix, 0u) == 0u) {
+			only = &c;
+			++quants;
+		}
+	}
+	return quants == 1u ? only->entry_path : std::string();
+}
+
+/*
+ * Cached checkpoint for a bare reference, looked up in models_dir only: unlike the `cinder` CLI,
+ * the router never tries the reference as a path relative to its working directory, which has
+ * nothing to do with the config. Cached ids match as elsewhere (exact, case-insensitive, an
+ * unambiguous quant, a ".gguf" suffix on the quant ignored); an "@rev" pin matches only a copy
+ * pulled at exactly that revision.
+ */
+std::string find_cached_model(const std::string &models_dir, const std::string &ref)
+{
+	const std::vector<CachedModel> cached = list_cached_models(models_dir);
+	if (std::string hit = match_cached_name(cached, ref); !hit.empty())
+		return hit;
+	std::string repo, rev, quant;
+	if (!parse_hf_model_ref(ref, repo, rev, quant))
+		return {};
+	if (quant.size() > 5u && lower_ascii(quant.substr(quant.size() - 5u)) == ".gguf")
+		quant.resize(quant.size() - 5u);
+	const std::string base = quant.empty() ? repo : repo + ":" + quant;
+	if (rev.empty())
+		return base != ref ? match_cached_name(cached, base) : std::string();
+
+	const std::string  want   = lower_ascii(base);
+	const std::string  prefix = lower_ascii(repo) + ":";
+	const CachedModel *only   = nullptr;
+	size_t             quants = 0u;
+	for (const auto &c : cached) {
+		const std::string id = lower_ascii(c.id);
+		if (c.revision == rev && id == want)
+			return c.entry_path;
+		if (quant.empty() && id.rfind(prefix, 0u) == 0u) {
+			++quants;
+			if (c.revision == rev)
+				only = &c;
+		}
+	}
+	return quants == 1u && only ? only->entry_path : std::string();
+}
+
+/*
+ * Resolve a `model` / `draft_model` / `mtp_model` value to a checkpoint path:
+ *   `/abs`, `~/x`, `./x`, `../x`  -> that local path (relative ones against the config directory)
+ *   anything else                 -> a path next to router.toml, else a cached model id (never a
+ *                                    path relative to the working directory)
+ * Uncached Hugging Face references fail with the `cinder pull` command, or (auto-pull) are
+ * accepted and reported through `pending`.
+ */
+int resolve_model_ref(const Diag &d, int line, const char *what, const std::string &ref, const LoadCtx &ctx,
+		      std::string &out_path, bool &pending)
+{
+	out_path.clear();
+	pending = false;
+	if (ref.empty())
+		return d.fail(line, std::string("'") + what + "' must not be empty");
+
+	const bool is_abs = ref.front() == '/';
+	const bool is_home = ref == "~" || ref.rfind("~/", 0u) == 0u;
+	const bool is_dot  = ref == "." || ref == ".." || ref.rfind("./", 0u) == 0u || ref.rfind("../", 0u) == 0u;
+	if (is_abs || is_home || is_dot) {
+		std::string composed;
+		if (is_abs) {
+			composed = ref;
+		} else if (is_home) {
+			const char *home = std::getenv("HOME");
+			if (!home || home[0] == '\0')
+				return d.fail(line, std::string(what) + " '" + ref + "': cannot expand '~' because $HOME is not set");
+			composed = std::string(home) + ref.substr(1u);
+		} else {
+			composed = (ctx.config_dir.empty() ? std::string(".") : ctx.config_dir) + "/" + ref;
+		}
+		if (composed.front() != '/') {
+			char *cwd = ::realpath(".", nullptr);
+			if (cwd) {
+				composed = std::string(cwd) + "/" + composed;
+				std::free(cwd);
+			}
+		}
+		const std::string norm = normalize_lexical(composed);
+		if (!path_exists(norm)) {
+			return d.fail(line, std::string(what) + " '" + ref + "' does not exist (resolved to '" + norm + "')",
+				      -ENOENT);
+		}
+		out_path = canonical_or_same(norm);
+		return 0;
+	}
+
+	if (!ctx.config_dir.empty()) {
+		const std::string next_to_config = normalize_lexical(ctx.config_dir + "/" + ref);
+		if (path_exists(next_to_config)) {
+			out_path = canonical_or_same(next_to_config);
+			return 0;
+		}
+	}
+
+	/* Cached ids (exact, case-insensitive, unambiguous quant) and `@rev` pins; never pulls. */
+	const std::string resolved = find_cached_model(ctx.models_dir, ref);
+	if (!resolved.empty()) {
+		out_path = canonical_or_same(resolved);
+		return 0;
+	}
+
+	std::string repo, rev, quant;
+	if (parse_hf_model_ref(ref, repo, rev, quant)) {
+		if (ctx.allow_auto_pull) {
+			pending = true;
+			return 0;
+		}
+		const std::string hint = "cinder pull " + repo + (rev.empty() ? std::string() : "@" + rev) +
+					 (quant.empty() ? std::string() : " --file " + quant);
+		return d.fail(line, std::string(what) + " '" + ref + "' is not cached; fetch it with: " + hint +
+					    " (or start the router with --auto-pull)",
+			      -ENOENT);
+	}
+	return d.fail(line, std::string(what) + " '" + ref +
+				    "' not found: it is not an existing path or a cached model id",
+		      -ENOENT);
+}
+
+/* ---- extra_args ----------------------------------------------------------------------------- */
+
+struct ReservedFlag {
+	const char *flag;
+	const char *key; /* dedicated config key, or nullptr when the router itself owns the flag */
+};
+
+/*
+ * Flags the router must control: the ones that wire the child into the router, and the ones the
+ * device pool derives its memory reservation from (a second `--mode` would let a child ignore
+ * the placement the pool budgeted for).
+ */
+constexpr ReservedFlag kReservedFlags[] = {
+	{"--host", nullptr},
+	{"--port", nullptr},
+	{"--port-file", nullptr},
+	{"--api-key", nullptr},
+	{"--cors-origin", nullptr},
+	{"--model", nullptr},
+	{"-m", nullptr},
+	{"--model-alias", nullptr},
+	{"--idle-release", nullptr},
+	{"--prefix-cache-disk-mb", "[router] prefix_cache_disk_mb"},
+	{"--prefix-cache-dir", "[router] prefix_cache_dir"},
+	{"--prefix-cache-disk-writes-gb", "[router] prefix_cache_disk_writes_gb"},
+	{"--cache-history-spacing", "cache_history_spacing"},
+	{"--mode", "mode"},
+	{"--auto-policy", "auto_policy"},
+	{"--context-len", "context_len"},
+	{"--context", "context_len"},
+	{"--kv-type", "kv_type"},
+	{"--kv-type-k", "kv_type_k"},
+	{"--kv-type-v", "kv_type_v"},
+	{"--max-batch-size", "max_batch_size"},
+	{"--split-layer", "split_layer"},
+	{"--expert-ratio", "expert_ratio"},
+	{"--first-gpu", "first_gpu"},
+	{"--second-gpu", "second_gpu"},
+	{"--hip-vram-budget-gb", "hip_vram_budget_gb"},
+	{"--metal-vram-budget-gb", "metal_vram_budget_gb"},
+};
+
+int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string> &out)
+{
+	const TomlValue *v = t.find("extra_args");
+	if (!v)
+		return 0;
+	if (!v->is_array())
+		return d.fail(v->line, "'extra_args' must be an array of strings");
+	for (size_t i = 0u; i < v->items.size(); ++i) {
+		const TomlValue &item = v->items[i];
+		if (!item.is_string())
+			return d.fail(v->line, "'extra_args' must be an array of strings");
+		/* A NUL would cut the flag short in the child's argv after it passed the check below (and
+		 * no flag needs any other control character). */
+		for (unsigned char c : item.str) {
+			if (c < 0x20u || c == 0x7Fu) {
+				return d.fail(v->line, "extra_args[" + std::to_string(i) +
+							       "] must not contain NUL or control characters");
+			}
+		}
+		std::string flag = item.str;
+		if (flag.rfind("-", 0u) == 0u) {
+			if (const size_t eq = flag.find('='); eq != std::string::npos)
+				flag.resize(eq);
+			for (const auto &r : kReservedFlags) {
+				if (flag != r.flag)
+					continue;
+				if (r.key) {
+					return d.fail(v->line, "extra_args must not contain '" + flag + "': set it with the '" +
+								       r.key + "' key instead");
+				}
+				return d.fail(v->line, "extra_args must not contain '" + flag + "': the router owns this flag");
+			}
+		}
+		out.push_back(item.str);
+	}
+	return 0;
+}
+
+/* ---- [models.profiles.<name>] ---------------------------------------------------------------- */
+
+int parse_profiles(const Diag &d, const TomlValue &pv, std::vector<RouterProfile> &out)
+{
+	if (!pv.is_table())
+		return d.fail(pv.line, "'profiles' must be a table of profile tables ([models.profiles.<name>])");
+	for (const auto &kv : pv.table.entries) {
+		const std::string &name = kv.first;
+		const TomlValue   &pt   = kv.second;
+		if (!pt.is_table()) {
+			return d.fail(pt.line, "profile '" + name + "' must be a table ([models.profiles." + name + "])");
+		}
+		if (!valid_name(name)) {
+			return d.fail(pt.line, "invalid profile name '" + shorten(name) + "': " + kNameRule);
+		}
+		const std::string where = "[models.profiles." + name + "]";
+		if (int rc = reject_unknown_keys(d, pt.table,
+						 {"enable_thinking", "temperature", "top_p", "top_k", "max_tokens",
+						  "presence_penalty", "frequency_penalty", "system_prompt"},
+						 where))
+			return rc;
+
+		RouterProfile p;
+		p.name = name;
+		bool     present = false;
+		bool     b       = false;
+		double   x       = 0.0;
+		uint32_t u       = 0u;
+		if (int rc = get_bool(d, pt.table, "enable_thinking", b, present))
+			return rc;
+		if (present)
+			p.enable_thinking = b;
+		if (int rc = get_double(d, pt.table, "temperature", 0.0, 2.0, x, present))
+			return rc;
+		if (present)
+			p.temperature = x;
+		if (int rc = get_double(d, pt.table, "top_p", 0.0, 1.0, x, present))
+			return rc;
+		if (present)
+			p.top_p = x;
+		if (int rc = get_uint(d, pt.table, "top_k", 0, static_cast<int64_t>(UINT32_MAX), u, present))
+			return rc;
+		if (present)
+			p.top_k = u;
+		if (int rc = get_uint(d, pt.table, "max_tokens", 1, static_cast<int64_t>(UINT32_MAX), u, present))
+			return rc;
+		if (present)
+			p.max_tokens = u;
+		if (int rc = get_double(d, pt.table, "presence_penalty", -2.0, 2.0, x, present))
+			return rc;
+		if (present)
+			p.presence_penalty = x;
+		if (int rc = get_double(d, pt.table, "frequency_penalty", -2.0, 2.0, x, present))
+			return rc;
+		if (present)
+			p.frequency_penalty = x;
+		if (int rc = get_string(d, pt.table, "system_prompt", p.system_prompt, present))
+			return rc;
+		out.push_back(std::move(p));
+	}
+	return 0;
+}
+
+/* ---- [[models]] ----------------------------------------------------------------------------- */
+
+/* Name -> line of its definition, shared across all models to catch duplicates. */
+using RouteLines = std::map<std::string, int>;
+
+int register_name(const Diag &d, RouteLines &routes, const std::string &name, int line)
+{
+	auto [it, inserted] = routes.emplace(name, line);
+	if (!inserted) {
+		return d.fail(line, "duplicate model name '" + shorten(name) + "' (already defined on line " +
+					    std::to_string(it->second) + ")");
+	}
+	return 0;
+}
+
+int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, RouteLines &routes,
+		      RouterModelConfig &m)
+{
+	m.line = t.line;
+	if (int rc = reject_unknown_keys(d, t,
+					 {"id", "model", "aliases", "mode", "auto_policy", "pin", "idle_ttl", "context_len",
+					  "kv_type", "kv_type_k", "kv_type_v", "max_batch_size", "prefix_cache_mb",
+					  "prefix_cache_slots", "prefix_cache_disk", "cache_history_spacing", "split_layer",
+					  "expert_ratio", "first_gpu", "second_gpu",
+					  "prefill_gpu", "decode_gpu", "draft_model", "mtp_model", "draft_mode", "draft_tokens",
+					  "matmul_path", "reasoning_format", "default_enable_thinking", "hip_vram_budget_gb",
+					  "metal_vram_budget_gb", "extra_args", "profiles"},
+					 "[[models]]"))
+		return rc;
+
+	bool present = false;
+	if (int rc = get_string(d, t, "id", m.id, present))
+		return rc;
+	if (!present)
+		return d.fail(t.line, "[[models]] entry is missing required key 'id'");
+	if (int rc = get_string(d, t, "model", m.model, present))
+		return rc;
+	if (!present)
+		return d.fail(t.line, "[[models]] entry is missing required key 'model'");
+
+	/* Identity: id, aliases and every `<name>:<profile>` must be unique across the whole file. */
+	const int id_line = t.find("id")->line;
+	if (!valid_name(m.id))
+		return d.fail(id_line, "invalid model name '" + shorten(m.id) + "': " + kNameRule);
+	if (int rc = register_name(d, routes, m.id, id_line))
+		return rc;
+
+	if (const TomlValue *av = t.find("aliases")) {
+		if (!av->is_array())
+			return d.fail(av->line, "'aliases' must be an array of strings");
+		for (const auto &a : av->items) {
+			if (!a.is_string())
+				return d.fail(av->line, "'aliases' must be an array of strings");
+			if (!valid_name(a.str))
+				return d.fail(av->line, "invalid model name '" + shorten(a.str) + "': " + kNameRule);
+			if (int rc = register_name(d, routes, a.str, av->line))
+				return rc;
+			m.aliases.push_back(a.str);
+		}
+	}
+
+	/* Placement and lifecycle. */
+	if (const TomlValue *mv = t.find("mode")) {
+		bool is_auto = false;
+		if (!mv->is_string() || !parse_mode_name(mv->str, is_auto, m.mode)) {
+			return d.fail(mv->line,
+				      "'mode' must be auto, single-cpu, single-metal, single-hip, layer-split, expert-split, speculative or prefill-decode");
+		}
+		m.mode_auto = is_auto;
+	}
+	{
+		AutoPolicy pol{};
+		bool       has = false;
+		if (int rc = get_enum(d, t, "auto_policy", kAutoPolicyExpect, parse_auto_policy_name, pol, has))
+			return rc;
+		if (has)
+			m.auto_policy = pol;
+	}
+	{
+		bool pin = false;
+		if (int rc = get_bool(d, t, "pin", pin, present))
+			return rc;
+		m.pin = present && pin;
+		uint32_t ttl = 0u;
+		if (int rc = get_duration(d, t, "idle_ttl", ttl, present))
+			return rc;
+		if (present)
+			m.idle_ttl_sec = ttl;
+	}
+
+	/* Engine options. */
+	if (const TomlValue *cv = t.find("context_len")) {
+		if (cv->is_string() && cv->str == "auto") {
+			m.context_len = 0u;
+		} else if (cv->is_int() && cv->i >= 1 && cv->i <= static_cast<int64_t>(UINT32_MAX)) {
+			m.context_len = static_cast<uint32_t>(cv->i);
+		} else {
+			return d.fail(cv->line, "'context_len' must be \"auto\" or an integer between 1 and " +
+						       std::to_string(UINT32_MAX));
+		}
+	}
+	{
+		KvCacheType both{};
+		KvCacheType k{};
+		KvCacheType v{};
+		bool        has_both = false;
+		bool        has_k    = false;
+		bool        has_v    = false;
+		if (int rc = get_enum(d, t, "kv_type", "f16, q8_0 or q4_0", parse_kv_name, both, has_both))
+			return rc;
+		if (int rc = get_enum(d, t, "kv_type_k", "f16, q8_0 or q4_0", parse_kv_name, k, has_k))
+			return rc;
+		if (int rc = get_enum(d, t, "kv_type_v", "f16, q8_0 or q4_0", parse_kv_name, v, has_v))
+			return rc;
+		if (has_k)
+			m.kv_type_k = k;
+		else if (has_both)
+			m.kv_type_k = both;
+		if (has_v)
+			m.kv_type_v = v;
+		else if (has_both)
+			m.kv_type_v = both;
+	}
+	{
+		uint32_t u = 0u;
+		if (int rc = get_uint(d, t, "max_batch_size", 1, kMaxChildBatchSlots, u, present))
+			return rc;
+		if (present)
+			m.max_batch_size = u;
+		if (int rc = get_uint(d, t, "prefix_cache_mb", 0, static_cast<int64_t>(UINT32_MAX), u, present))
+			return rc;
+		if (present)
+			m.prefix_cache_mb = u;
+		bool b = false;
+		if (int rc = get_bool(d, t, "prefix_cache_disk", b, present))
+			return rc;
+		if (present)
+			m.prefix_cache_disk = b;
+		if (int rc = get_uint(d, t, "cache_history_spacing", 0, static_cast<int64_t>(UINT32_MAX), u, present))
+			return rc;
+		if (present)
+			m.cache_history_spacing = u;
+		if (int rc = get_uint(d, t, "prefix_cache_slots", 0, static_cast<int64_t>(UINT32_MAX), u, present))
+			return rc;
+		if (present)
+			m.prefix_cache_slots = u;
+		if (int rc = get_uint(d, t, "split_layer", 0, static_cast<int64_t>(UINT32_MAX), u, present))
+			return rc;
+		if (present)
+			m.split_layer = u;
+		if (int rc = get_uint(d, t, "draft_tokens", 1, static_cast<int64_t>(UINT32_MAX), u, present))
+			return rc;
+		if (present)
+			m.draft_tokens = u;
+
+		double x = 0.0;
+		if (int rc = get_double(d, t, "expert_ratio", 0.0, 1.0, x, present))
+			return rc;
+		if (present)
+			m.expert_ratio = x;
+		if (int rc = get_double(d, t, "hip_vram_budget_gb", 0.0, 1048576.0, x, present))
+			return rc;
+		if (present)
+			m.hip_vram_budget_gb = x;
+		if (int rc = get_double(d, t, "metal_vram_budget_gb", 0.0, 1048576.0, x, present))
+			return rc;
+		if (present)
+			m.metal_vram_budget_gb = x;
+	}
+	{
+		FitGpuChoice g{};
+		bool         has = false;
+		if (int rc = get_enum(d, t, "first_gpu", "cpu, metal or hip", parse_gpu_name, g, has))
+			return rc;
+		if (has)
+			m.first_gpu = g;
+		if (int rc = get_enum(d, t, "second_gpu", "cpu, metal or hip", parse_gpu_name, g, has))
+			return rc;
+		if (has)
+			m.second_gpu = g;
+		if (int rc = get_enum(d, t, "prefill_gpu", "cpu, metal or hip", parse_gpu_name, g, has))
+			return rc;
+		if (has)
+			m.prefill_gpu = g;
+		if (int rc = get_enum(d, t, "decode_gpu", "cpu, metal or hip", parse_gpu_name, g, has))
+			return rc;
+		if (has)
+			m.decode_gpu = g;
+	}
+	if (int rc = get_enum(d, t, "draft_mode", "external or mtp", parse_draft_mode_name, m.draft_mode, present))
+		return rc;
+	if (int rc = get_enum(d, t, "matmul_path", "auto, scalar, wmma or mpp", parse_matmul_name, m.matmul_path, present))
+		return rc;
+	if (int rc = get_enum(d, t, "reasoning_format", "auto, deepseek or none", parse_reasoning_name,
+			      m.reasoning_format, present))
+		return rc;
+	{
+		bool b = false;
+		if (int rc = get_bool(d, t, "default_enable_thinking", b, present))
+			return rc;
+		if (present)
+			m.default_enable_thinking = b;
+	}
+	if (int rc = parse_extra_args(d, t, m.extra_args))
+		return rc;
+
+	/* Profiles, then their synthesized `<name>:<profile>` routes. */
+	if (const TomlValue *pv = t.find("profiles")) {
+		if (int rc = parse_profiles(d, *pv, m.profiles))
+			return rc;
+		for (const auto &p : m.profiles) {
+			const int p_line = pv->table.find(p.name)->line;
+			if (int rc = register_name(d, routes, m.id + ":" + p.name, p_line))
+				return rc;
+			for (const auto &alias : m.aliases) {
+				if (int rc = register_name(d, routes, alias + ":" + p.name, p_line))
+					return rc;
+			}
+		}
+	}
+
+	/* Finally the filesystem: the checkpoint and optional draft / MTP models. */
+	bool pending = false;
+	if (int rc = resolve_model_ref(d, t.find("model")->line, "model", m.model, ctx, m.model_path, pending))
+		return rc;
+	m.pending_pull = pending;
+	auto resolve_optional = [&](const char *key, std::string &raw, std::string &resolved) {
+		if (int rc = get_string(d, t, key, raw, present))
+			return rc;
+		if (!present)
+			return 0;
+		if (int rc = resolve_model_ref(d, t.find(key)->line, key, raw, ctx, resolved, pending))
+			return rc;
+		m.pending_pull = m.pending_pull || pending;
+		return 0;
+	};
+	if (int rc = resolve_optional("draft_model", m.draft_model, m.draft_model_path))
+		return rc;
+	if (int rc = resolve_optional("mtp_model", m.mtp_model, m.mtp_model_path))
+		return rc;
+	return 0;
+}
+
+/* ---- [router] -------------------------------------------------------------------------------- */
+
+int parse_router_table(const Diag &d, const TomlTable &t, const std::string &config_dir, RouterConfig &cfg)
+{
+	if (int rc = reject_unknown_keys(d, t,
+					 {"host", "port", "auto_policy", "discover_cache", "max_loaded", "idle_ttl",
+					  "load_wait_timeout", "shutdown_timeout", "prefix_cache_disk_mb", "prefix_cache_dir",
+					  "prefix_cache_disk_writes_gb", "cache_history_spacing"},
+					 "[router]"))
+		return rc;
+
+	bool present = false;
+	if (const TomlValue *hv = t.find("host")) {
+		bool ok = hv->is_string() && !hv->str.empty();
+		if (ok) {
+			for (unsigned char c : hv->str) {
+				if (c <= 0x20u || c >= 0x7Fu)
+					ok = false;
+			}
+		}
+		if (!ok)
+			return d.fail(hv->line, "'host' must be a non-empty string without whitespace");
+		cfg.host = hv->str;
+	}
+	uint32_t u = 0u;
+	if (int rc = get_uint(d, t, "port", 0, 65535, u, present))
+		return rc;
+	if (present)
+		cfg.port = static_cast<uint16_t>(u);
+	{
+		AutoPolicy pol{};
+		if (int rc = get_enum(d, t, "auto_policy", kAutoPolicyExpect, parse_auto_policy_name, pol, present))
+			return rc;
+		if (present)
+			cfg.auto_policy = pol;
+	}
+	if (int rc = get_bool(d, t, "discover_cache", cfg.discover_cache, present))
+		return rc;
+	if (int rc = get_uint(d, t, "max_loaded", 1, 1024, u, present))
+		return rc;
+	if (present)
+		cfg.max_loaded = u;
+	if (int rc = get_duration(d, t, "idle_ttl", u, present))
+		return rc;
+	if (present)
+		cfg.idle_ttl_sec = u;
+	if (int rc = get_duration(d, t, "load_wait_timeout", u, present))
+		return rc;
+	if (present)
+		cfg.load_wait_timeout_sec = u;
+	if (int rc = get_duration(d, t, "shutdown_timeout", u, present))
+		return rc;
+	if (present)
+		cfg.shutdown_timeout_sec = u;
+	if (int rc = get_uint(d, t, "prefix_cache_disk_mb", 0, static_cast<int64_t>(UINT32_MAX), u, present))
+		return rc;
+	if (present)
+		cfg.prefix_cache_disk_mb = u;
+	if (int rc = get_uint(d, t, "prefix_cache_disk_writes_gb", 0, static_cast<int64_t>(UINT32_MAX), u, present))
+		return rc;
+	if (present)
+		cfg.prefix_cache_disk_writes_gb = u;
+	if (int rc = get_uint(d, t, "cache_history_spacing", 0, static_cast<int64_t>(UINT32_MAX), u, present))
+		return rc;
+	if (present)
+		cfg.cache_history_spacing = u;
+	if (const TomlValue *pv = t.find("prefix_cache_dir")) {
+		bool ok = pv->is_string() && !pv->str.empty();
+		if (ok) {
+			for (unsigned char c : pv->str) {
+				if (c < 0x20u || c == 0x7Fu)
+					ok = false;
+			}
+		}
+		if (!ok) {
+			return d.fail(pv->line,
+				      "'prefix_cache_dir' must be a non-empty string without control characters");
+		}
+		std::string dir = pv->str;
+		if (dir == "~" || dir.rfind("~/", 0u) == 0u) {
+			const char *home = std::getenv("HOME");
+			if (!home || home[0] == '\0') {
+				return d.fail(pv->line,
+					      "'prefix_cache_dir' '" + shorten(dir) + "': cannot expand '~' because $HOME is not set");
+			}
+			dir = std::string(home) + dir.substr(1u);
+		} else if (dir[0] != '/') {
+			if (config_dir.empty()) {
+				return d.fail(pv->line,
+					      "'prefix_cache_dir' '" + shorten(dir) + "' must be an absolute path or start with '~/'");
+			}
+			dir = normalize_lexical(config_dir + "/" + dir);
+		}
+		cfg.prefix_cache_dir = std::move(dir);
+	}
+	return 0;
+}
+
+/* Appends cache entries that do not collide with an explicit route or checkpoint. */
+void merge_cached_models(RouterConfig &cfg, RouteLines &routes)
+{
+	std::set<std::string> taken_paths;
+	for (const auto &m : cfg.models) {
+		if (!m.model_path.empty())
+			taken_paths.insert(canonical_or_same(m.model_path));
+	}
+	for (const CachedModel &c : list_cached_models(cfg.models_dir)) {
+		if (!addressable_cache_id(c.id) || routes.count(c.id) != 0u)
+			continue;
+		if (!taken_paths.insert(canonical_or_same(c.entry_path)).second)
+			continue;
+		RouterModelConfig m;
+		m.id         = c.id;
+		m.model      = c.id;
+		m.model_path = c.entry_path;
+		m.discovered = true;
+		routes.emplace(c.id, 0);
+		cfg.models.push_back(std::move(m));
+	}
+}
+
+/* Absolute directory holding `toml_path` ("" for the empty path). */
+std::string config_directory(const std::string &toml_path)
+{
+	if (toml_path.empty())
+		return {};
+	const size_t slash = toml_path.rfind('/');
+	const std::string dir = slash == std::string::npos ? std::string(".") : (slash == 0u ? "/" : toml_path.substr(0u, slash));
+	return canonical_or_same(dir);
+}
+
+/* ---- profile overlay helpers ----------------------------------------------------------------- */
+
+bool absent(const JsonValue &obj, const char *key)
+{
+	const JsonValue *v = obj.find(key);
+	return !v || v->is_null();
+}
+
+JsonValue text_part(const std::string &text)
+{
+	JsonValue part = JsonValue::make_object();
+	part["type"]   = "text";
+	part["text"]   = text;
+	return part;
+}
+
+std::string with_prompt(const std::string &prompt, const std::string &existing)
+{
+	return existing.empty() ? prompt : prompt + "\n\n" + existing;
+}
+
+void prepend_openai_system(JsonValue &body, const std::string &prompt)
+{
+	auto &obj = body.as_object();
+	auto  it  = obj.find("messages");
+	if (it == obj.end() || !it->second.is_array())
+		return;
+	JsonValue::Array &msgs = it->second.as_array();
+
+	if (!msgs.empty() && msgs.front().is_object()) {
+		JsonValue       &first = msgs.front();
+		const JsonValue *role  = first.find("role");
+		if (role && role->is_string() && (role->as_string() == "system" || role->as_string() == "developer")) {
+			const JsonValue *content = first.find("content");
+			if (content && content->is_string()) {
+				const std::string merged = with_prompt(prompt, content->as_string());
+				first["content"]         = merged;
+			} else if (content && content->is_array()) {
+				first["content"].as_array().insert(first["content"].as_array().begin(),
+								   text_part(prompt + "\n\n"));
+			} else {
+				first["content"] = prompt;
+			}
+			return;
+		}
+	}
+	JsonValue sys = JsonValue::make_object();
+	sys["role"]    = "system";
+	sys["content"] = prompt;
+	msgs.insert(msgs.begin(), std::move(sys));
+}
+
+void prepend_anthropic_system(JsonValue &body, const std::string &prompt)
+{
+	const JsonValue *sys = body.find("system");
+	if (!sys || sys->is_null()) {
+		body["system"] = prompt;
+	} else if (sys->is_string()) {
+		const std::string merged = with_prompt(prompt, sys->as_string());
+		body["system"]           = merged;
+	} else if (sys->is_array()) {
+		auto &arr = body["system"].as_array();
+		arr.insert(arr.begin(), text_part(prompt + "\n\n"));
+	}
+}
+
+void prepend_responses_instructions(JsonValue &body, const std::string &prompt)
+{
+	const JsonValue *ins = body.find("instructions");
+	if (!ins || ins->is_null()) {
+		body["instructions"] = prompt;
+	} else if (ins->is_string()) {
+		const std::string merged = with_prompt(prompt, ins->as_string());
+		body["instructions"]     = merged;
+	}
+}
+
+/* cinder-serve turns thinking off for reasoning.effort "none" and on for any other effort;
+ * "medium" is the API's default level. */
+void set_reasoning_effort(JsonValue &body, bool enable_thinking)
+{
+	const char      *effort    = enable_thinking ? "medium" : "none";
+	const JsonValue *reasoning = body.find("reasoning");
+	if (!reasoning || reasoning->is_null()) {
+		JsonValue r       = JsonValue::make_object();
+		r["effort"]       = effort;
+		body["reasoning"] = std::move(r);
+	} else if (reasoning->is_object() && absent(*reasoning, "effort")) {
+		body["reasoning"]["effort"] = effort;
+	}
+}
+
+} /* namespace */
+
+/* ---- public API ------------------------------------------------------------------------------ */
+
+bool parse_duration_sec(std::string_view s, uint32_t &out_sec)
+{
+	size_t b = 0u;
+	size_t e = s.size();
+	while (b < e && (s[b] == ' ' || s[b] == '\t'))
+		++b;
+	while (e > b && (s[e - 1u] == ' ' || s[e - 1u] == '\t'))
+		--e;
+	std::string t(s.substr(b, e - b));
+	for (char &c : t)
+		c = to_lower(c);
+	if (t.empty())
+		return false;
+	if (t == "off") {
+		out_sec = 0u;
+		return true;
+	}
+
+	uint64_t mult     = 1u;
+	bool     has_unit = false;
+	if (t.back() == 's' || t.back() == 'm' || t.back() == 'h') {
+		mult     = t.back() == 's' ? 1u : (t.back() == 'm' ? 60u : 3600u);
+		has_unit = true;
+		t.pop_back();
+	}
+	if (t.empty() || t.front() < '0' || t.front() > '9')
+		return false;
+	size_t p = 0u;
+	while (p < t.size() && t[p] >= '0' && t[p] <= '9')
+		++p;
+	const size_t int_end = p;
+	bool         frac    = false;
+	if (p < t.size() && t[p] == '.') {
+		frac = true;
+		++p;
+		const size_t fs = p;
+		while (p < t.size() && t[p] >= '0' && t[p] <= '9')
+			++p;
+		if (p == fs)
+			return false;
+	}
+	if (p != t.size() || (frac && !has_unit))
+		return false;
+
+	uint64_t total = 0u;
+	if (!frac) {
+		uint64_t v = 0u;
+		for (size_t i = 0u; i < int_end; ++i) {
+			v = v * 10u + static_cast<uint64_t>(t[i] - '0');
+			if (v > UINT32_MAX)
+				return false;
+		}
+		total = v * mult;
+	} else {
+		const double value = std::strtod(t.c_str(), nullptr);
+		const double secs  = value * static_cast<double>(mult);
+		if (!(secs < static_cast<double>(UINT32_MAX) + 0.5))
+			return false;
+		total = static_cast<uint64_t>(std::llround(secs));
+		if (total == 0u && value != 0.0)
+			return false; /* would silently turn a duration into "off" */
+	}
+	if (total > UINT32_MAX)
+		return false;
+	out_sec = static_cast<uint32_t>(total);
+	return true;
+}
+
+int load_router_config(const std::string &toml_path,
+		       const std::string &models_dir,
+		       bool allow_auto_pull,
+		       RouterConfig &out,
+		       std::string *err)
+{
+	RouterConfig cfg;
+	cfg.models_dir  = models_dir;
+	cfg.config_path = toml_path;
+	if (const char *env = std::getenv("CINDER_AUTO_POLICY"); env && env[0] != '\0') {
+		AutoPolicy pol{};
+		if (parse_auto_policy(env, pol))
+			cfg.auto_policy = pol;
+	}
+
+	TomlTable root;
+	if (!toml_path.empty()) {
+		if (int rc = parse_toml_file(toml_path, root, err))
+			return rc;
+	}
+	const Diag d{toml_path.empty() ? std::string("router config") : toml_path, err};
+
+	if (const auto *bad = find_unknown_key(root, {"router", "models"})) {
+		return d.fail(bad->second.line, "unknown top-level key '" + bad->first +
+							   "' (expected [router] and [[models]])");
+	}
+	LoadCtx ctx;
+	ctx.config_dir      = config_directory(toml_path);
+	ctx.models_dir      = models_dir;
+	ctx.allow_auto_pull = allow_auto_pull;
+
+	if (const TomlValue *rv = root.find("router")) {
+		if (!rv->is_table())
+			return d.fail(rv->line, "'router' must be a table ([router])");
+		if (int rc = parse_router_table(d, rv->table, ctx.config_dir, cfg))
+			return rc;
+	}
+	RouteLines routes;
+	if (const TomlValue *mv = root.find("models")) {
+		const bool empty_array = mv->is_array() && mv->items.empty();
+		if (!mv->is_array_of_tables() && !empty_array)
+			return d.fail(mv->line, "'models' must be an array of tables ([[models]])");
+		for (const TomlTable &entry : mv->tables) {
+			RouterModelConfig m;
+			if (int rc = parse_model_entry(d, entry, ctx, routes, m))
+				return rc;
+			if (m.prefix_cache_disk.has_value() && *m.prefix_cache_disk &&
+			    cfg.prefix_cache_disk_mb == 0u) {
+				return d.fail(entry.find("prefix_cache_disk")->line,
+					      "'prefix_cache_disk = true' requires [router] prefix_cache_disk_mb > 0");
+			}
+			cfg.models.push_back(std::move(m));
+		}
+	}
+
+	if (cfg.discover_cache)
+		merge_cached_models(cfg, routes);
+
+	/* [router] SSD prefix-cache cap is global across the shared directory so no single model can
+	 * shrink another model's quota; individual models opt out via `prefix_cache_disk = false`. */
+	for (RouterModelConfig &m : cfg.models) {
+		const bool opted_out = m.prefix_cache_disk.has_value() && !*m.prefix_cache_disk;
+		if (opted_out || cfg.prefix_cache_disk_mb == 0u) {
+			m.prefix_cache_disk_mb = std::nullopt;
+			m.prefix_cache_dir.clear();
+			m.prefix_cache_disk_writes_gb = std::nullopt;
+			m.cache_history_spacing       = std::nullopt;
+			continue;
+		}
+		m.prefix_cache_disk_mb = cfg.prefix_cache_disk_mb;
+		if (!cfg.prefix_cache_dir.empty())
+			m.prefix_cache_dir = cfg.prefix_cache_dir;
+		m.prefix_cache_disk_writes_gb = cfg.prefix_cache_disk_writes_gb;
+		if (!m.cache_history_spacing)
+			m.cache_history_spacing = cfg.cache_history_spacing;
+	}
+
+	out = std::move(cfg);
+	return 0;
+}
+
+bool resolve_router_model_name(const RouterConfig &cfg,
+			       std::string_view requested,
+			       const RouterModelConfig *&out_model,
+			       const RouterProfile *&out_profile)
+{
+	out_model   = nullptr;
+	out_profile = nullptr;
+	if (requested.empty())
+		return false;
+
+	auto names = [](const RouterModelConfig &m, std::string_view name) {
+		if (m.id == name)
+			return true;
+		return std::find(m.aliases.begin(), m.aliases.end(), name) != m.aliases.end();
+	};
+
+	/* An exact id / alias always wins, so cache ids such as "owner/repo:Q4_K_M" stay addressable. */
+	for (const auto &m : cfg.models) {
+		if (names(m, requested)) {
+			out_model = &m;
+			return true;
+		}
+	}
+
+	const size_t colon = requested.rfind(':');
+	if (colon == std::string_view::npos || colon == 0u || colon + 1u == requested.size())
+		return false;
+	const std::string_view base = requested.substr(0u, colon);
+	const std::string_view prof = requested.substr(colon + 1u);
+	for (const auto &m : cfg.models) {
+		if (!names(m, base))
+			continue;
+		for (const auto &p : m.profiles) {
+			if (p.name == prof) {
+				out_model   = &m;
+				out_profile = &p;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+void apply_profile_overlay(const RouterProfile &profile,
+			   const std::string &canonical_model_id,
+			   ProfileApiDialect dialect,
+			   JsonValue &body)
+{
+	if (!body.is_object())
+		return;
+	body["model"] = canonical_model_id;
+
+	if (profile.temperature && absent(body, "temperature"))
+		body["temperature"] = *profile.temperature;
+	if (profile.top_p && absent(body, "top_p"))
+		body["top_p"] = *profile.top_p;
+
+	if (dialect == ProfileApiDialect::OpenAiResponses) {
+		if (profile.max_tokens && absent(body, "max_output_tokens"))
+			body["max_output_tokens"] = static_cast<int64_t>(*profile.max_tokens);
+		if (profile.enable_thinking)
+			set_reasoning_effort(body, *profile.enable_thinking);
+		if (!profile.system_prompt.empty())
+			prepend_responses_instructions(body, profile.system_prompt);
+		return;
+	}
+
+	if (profile.top_k && absent(body, "top_k"))
+		body["top_k"] = static_cast<int64_t>(*profile.top_k);
+
+	if (dialect == ProfileApiDialect::AnthropicMessages) {
+		if (profile.max_tokens && absent(body, "max_tokens"))
+			body["max_tokens"] = static_cast<int64_t>(*profile.max_tokens);
+		if (profile.enable_thinking && absent(body, "thinking")) {
+			JsonValue th = JsonValue::make_object();
+			th["type"]   = *profile.enable_thinking ? "enabled" : "disabled";
+			body["thinking"] = std::move(th);
+		}
+		if (!profile.system_prompt.empty())
+			prepend_anthropic_system(body, profile.system_prompt);
+		return;
+	}
+
+	if (profile.max_tokens && absent(body, "max_tokens") && absent(body, "max_completion_tokens"))
+		body["max_tokens"] = static_cast<int64_t>(*profile.max_tokens);
+	if (profile.presence_penalty && absent(body, "presence_penalty"))
+		body["presence_penalty"] = *profile.presence_penalty;
+	if (profile.frequency_penalty && absent(body, "frequency_penalty"))
+		body["frequency_penalty"] = *profile.frequency_penalty;
+	if (profile.enable_thinking) {
+		const JsonValue *kw = body.find("chat_template_kwargs");
+		if (!kw || kw->is_null()) {
+			JsonValue o            = JsonValue::make_object();
+			o["enable_thinking"]   = *profile.enable_thinking;
+			body["chat_template_kwargs"] = std::move(o);
+		} else if (kw->is_object() && absent(*kw, "enable_thinking")) {
+			body["chat_template_kwargs"]["enable_thinking"] = *profile.enable_thinking;
+		}
+	}
+	if (!profile.system_prompt.empty())
+		prepend_openai_system(body, profile.system_prompt);
+}
+
+} /* namespace cinder::cli */

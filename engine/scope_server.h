@@ -142,6 +142,8 @@ public:
 	                 InternalGenerateFn generate_runner = nullptr);
 	void unbind_and_flush();
 	void set_trace_cap_tokens(uint32_t cap);
+	/* True while a multi-step Scope job (concept learn / calibrate, lens learn) is running. */
+	bool has_active_job() const { return job_manager_.has_active_job(); }
 
 	void          shutdown();
 	ScopeLiveHub &hub() { return hub_; }

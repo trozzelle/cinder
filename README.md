@@ -79,11 +79,14 @@ cinder chat mlx-community/Qwen3-8B-4bit
 # Or run a specific GGUF quant on demand:
 # cinder chat owner/model-gguf:Q4_K_M
 
-# Start a persistent HTTP server on http://127.0.0.1:18080
-cinder serve mlx-community/Qwen3-8B-4bit
+# Start a persistent HTTP server on http://127.0.0.1:18080 (with hardware-aware auto placement)
+cinder serve mlx-community/Qwen3-8B-4bit --mode auto
+
+# Or run the device-aware multi-model router across Metal and R9700 VRAM pools
+cinder serve --router --port 18080
 ```
 
-`cinder chat`, `cinder serve`, and `cinder infer` automatically download uncached Hugging Face checkpoints (`owner/repo[@rev][:quant]`) into `~/.cache/cinder/models` across MLX, GGUF, FP8, FP4, `compressed-tensors`, and EXL3 formats. Use `cinder pull` and `cinder models` to manage the cache explicitly, or opt out of auto-pull with `--no-pull` or `CINDER_NO_AUTO_PULL=1`.
+`cinder chat`, `cinder serve`, and `cinder infer` automatically download uncached Hugging Face checkpoints (`owner/repo[@rev][:quant]`) into `~/.cache/cinder/models` across MLX, GGUF, FP8, FP4, `compressed-tensors`, and EXL3 formats. Use `cinder pull`, `cinder models --fit`, and `cinder info <model>` to manage the cache and inspect hardware placement without loading weights, or opt out of auto-pull with `--no-pull` or `CINDER_NO_AUTO_PULL=1`.
 
 ## Use the API
 
@@ -184,12 +187,15 @@ Common `cinder serve` options (run `cinder serve --help` or see [docs/SERVER.md]
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `--mode <mode>` | `single-metal` | Execution mode (`single-metal`, `single-hip`, `layer-split`, `expert-split`, `prefill-decode`, `speculative`, `single-cpu`) |
-| `--context-len <N>` | `4096` | KV cache context window per sequence |
+| `--mode <mode>` | `single-metal` | Execution mode (`auto`, `single-metal`, `single-hip`, `layer-split`, `expert-split`, `prefill-decode`, `speculative`, `single-cpu`) |
+| `--auto-policy <policy>` | `hip-first` | Auto placement policy (`hip-first`, `metal-first`, `unified-first`, `metal-only`) |
+| `--idle-release <dur>` | `off` | Release model memory into `dormant` state after inactivity (`90s`, `10m`, `1.5h`); transparently reloads on next request |
+| `--context-len <N>` | `4096` | KV cache context window per sequence (`auto` / `0` sizes to available budget) |
 | `--kv-type <fmt>` | `f16` | Paged KV cache format (`f16`, `q8_0`, `q4_0`); override K/V individually with `--kv-type-k` / `--kv-type-v` |
 | `--kv-pool-tokens <N>` | `0` (auto) | Paged KV pool capacity per backend in tokens |
 | `--max-batch-size <N>` | `4` | Concurrent batch slots (`1..16`; `1` for `prefill-decode`) |
 | `--prefix-cache-mb <M>` | `4096` | Host-RAM prefix cache cap in MiB (`--prefix-cache-slots 0` disables) |
+| `--prefix-cache-disk-mb <M>` | `0` (off) | Opt-in persistent SSD prefix cache cap in MiB; spills evicted host-RAM snapshots to disk so long prompts survive restarts and router model eviction (`router.toml`: `prefix_cache_disk_mb`) |
 | `--api-key <secret>` | `$CINDER_API_KEY` | Require `Authorization: Bearer` or `X-Api-Key` (prefer `$CINDER_API_KEY`) |
 | `--cors-origin <origins>` | loopback only | Explicit browser CORS origins for `/v1/*` (never applies to `/scope/*`) |
 
@@ -207,8 +213,8 @@ Supports live token telemetry (`X-Scope-Trace`), logit-lens and J-lens decoding,
 
 ## Documentation
 
-- [Server & HTTP API](docs/SERVER.md) — endpoints, auth/CORS, tool calling, JSON Schema subset, and `llama-swap` configuration.
-- [CLI & operations](docs/CLI.md) — `cinder` commands (`pull`, `models`, `chat`, `infer`, `serve`, `scope`, `doctor`, `service`, `logs`), kernel tuning, and `launchd` services.
+- [Server & HTTP API](docs/SERVER.md) — endpoints, multi-model router (`cinder serve --router`), idle memory release, auth/CORS, tool calling, JSON Schema subset, and `llama-swap` configuration.
+- [CLI & operations](docs/CLI.md) — `cinder` commands (`pull`, `models`, `info`, `chat`, `infer`, `serve`, `scope`, `doctor`, `service`, `logs`), auto-fit placement, kernel tuning, and `launchd` services.
 - [Hardware & transport](docs/HARDWARE.md) — Thunderbolt 5 limits, R9700 profile, dock notes, and `macrdna` transport boundary.
 - [Cinder Scope](docs/SCOPE.md) — `/scope/api/*` reference, CLI, offline fitting/calibration jobs, and security invariants.
 - [Architecture](docs/DESIGN.md) · [ADRs](docs/adr/) — internal design of the dual-GPU inference engine, `macrdna` integration, and weight-format encapsulation.

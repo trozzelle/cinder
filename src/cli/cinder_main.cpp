@@ -11,6 +11,7 @@
 #include "cli/cinder_doctor.h"
 #include "cli/cinder_models.h"
 #include "cli/cinder_paths.h"
+#include "cli/cinder_router.h"
 #include "cli/cinder_scope.h"
 #include "cli/cinder_service.h"
 #include "json.h"
@@ -35,7 +36,7 @@ void print_usage()
 		"Usage: cinder <command> [args...]\n"
 		"\n"
 		"Inference & Chat:\n"
-		"  serve   [MODEL] [flags...]    Start OpenAI/Anthropic-compatible HTTP/SSE server\n"
+		"  serve   [MODEL|--router] ...  Start OpenAI/Anthropic HTTP/SSE server (single-model or --router)\n"
 		"  chat    <MODEL|--url U> ...   Interactive streaming chat (managed server or --url)\n"
 		"  infer   [MODEL] [flags...]    Run single-shot / parity CLI inference\n"
 		"  scope   <subcmd> [...]        Cinder Scope: status, switch, traces, experts, import, concept, jlens, jobs\n"
@@ -43,6 +44,7 @@ void print_usage()
 		"Models:\n"
 		"  pull    <repo[@rev]> [...]    Download GGUF/MLX/FP8/NVFP4/EXL3 model from Hugging Face into cache\n"
 		"  models  [list|path|rm] [...]  Manage locally cached models\n"
+		"  info    <MODEL> [options]     Inspect checkpoint memory footprint & auto-fit placement\n"
 		"  (serve/chat/infer auto-pull uncached owner/repo[@rev][:quant]; opt out with --no-pull or CINDER_NO_AUTO_PULL=1)\n"
 		"\n"
 		"Services & Diagnostics:\n"
@@ -298,8 +300,15 @@ int main(int argc, char **argv)
 	}
 	if (cmd == "--version" || cmd == "-V" || cmd == "version")
 		return cmd_version(paths, sub_args);
-	if (cmd == "serve")
+	if (cmd == "serve") {
+		for (const auto &a : sub_args) {
+			if (a == "--")
+				break;
+			if (a == "--router" || a == "--router-config" || a.rfind("--router-config=", 0u) == 0u)
+				return cmd_serve_router(paths, sub_args);
+		}
 		return cmd_engine_passthrough(paths, "cinder-serve", sub_args);
+	}
 	if (cmd == "chat")
 		return cmd_chat(paths, sub_args);
 	if (cmd == "infer")
@@ -310,6 +319,8 @@ int main(int argc, char **argv)
 		return cmd_pull(paths, sub_args);
 	if (cmd == "models")
 		return cmd_models(paths, sub_args);
+	if (cmd == "info")
+		return cmd_info(paths, sub_args);
 	if (cmd == "doctor")
 		return cmd_doctor(paths, sub_args);
 	if (cmd == "service") {

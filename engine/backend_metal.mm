@@ -936,6 +936,8 @@ public:
 		return state_coord_.kv_pool_stats();
 	}
 
+	bool is_portable_pure_kv() const override { return state_coord_.is_portable_pure_kv(); }
+
 	uint32_t max_slots() const override { return state_coord_.max_slots(); }
 
 	void reset_slot(uint32_t slot_id) override

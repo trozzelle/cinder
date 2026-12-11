@@ -144,6 +144,18 @@ bool BackendStateCoordinator::has_owned_recurrent() const
 	return false;
 }
 
+bool BackendStateCoordinator::is_portable_pure_kv() const
+{
+	if (geom_.experts_only || geom_.has_mtp || geom_.has_ple || geom_.layers.empty())
+		return false;
+	for (const auto &ld : geom_.layers) {
+		if (!layer_kind_has_kv(ld.kind) || layer_kind_is_recurrent(ld.kind) ||
+		    ld.has_qsa || ld.dsa_idx_dim > 0u || ld.ple_conv_bytes > 0u)
+			return false;
+	}
+	return true;
+}
+
 int BackendStateCoordinator::alloc_state_paged(const KvPoolConfig &cfg,
 					       DeviceStateAdapter &adapter)
 {
@@ -820,7 +832,7 @@ int BackendStateCoordinator::restore_state_snapshot_slot(uint32_t slot_id,
 		snap, geom_.magic, geom_.layer_start, geom_.layer_end,
 		geom_.has_mtp, geom_.experts_only, has_owned_recurrent(),
 		max_seq_len_, restore_seq_len, hdr, copy_seq, mtp_copy,
-		slot_id == 0u, kv_type_k_, kv_type_v_);
+		slot_id == 0u, kv_type_k_, kv_type_v_, is_portable_pure_kv());
 	if (vrc != 0)
 		return vrc;
 

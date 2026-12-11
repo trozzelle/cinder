@@ -1,20 +1,23 @@
 /*
- * Cinder Stage 2b.3a: engine/prefix_cache.h
+ * Cinder Stage 2b.3a / Tier 1B: engine/prefix_cache.h
  *
- * Bounded LRU host-RAM snapshot cache storing full-attention KV prefix slices
- * and recurrent states (DeltaNet, PLE, QSA, MTP) for hybrid and pure-attention
- * models across single-GPU and dual-GPU execution modes.
+ * Bounded LRU host-RAM snapshot cache with optional persistent SSD tier
+ * (PrefixDiskStore) storing full-attention KV prefix slices and recurrent
+ * states (DeltaNet, PLE, QSA, DSA, MTP, Inkling2) across single-GPU and
+ * dual-GPU execution modes.
  */
 #ifndef CINDER_ENGINE_PREFIX_CACHE_H
 #define CINDER_ENGINE_PREFIX_CACHE_H
 
 #include "backend.h"
+#include "prefix_disk_store.h"
 #include "scheduler.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace cinder {
@@ -23,6 +26,7 @@ struct PrefixCacheEntry {
 	std::vector<int32_t> tokens;
 	StateSnapshot        primary_snap;
 	StateSnapshot        secondary_snap;
+	bool                 promoted_from_disk = false;
 
 	size_t byte_size() const
 	{
@@ -45,17 +49,37 @@ enum class PrefixEntryNeeds : uint8_t {
 	MtpPrimary = 2,
 };
 
+struct PrefixCacheConfig {
+	uint32_t         max_slots             = 4u;
+	size_t           max_bytes             = 4096ull * 1024ull * 1024ull;
+	uint32_t         history_spacing       = 512u; /* min token gap to keep superseded checkpoints on SSD; 0 = keep all */
+	uint32_t         min_cold_match_tokens = 16u;  /* min partial-match length / gain over RAM before loading from SSD */
+	bool             is_hybrid             = false; /* hybrid models require exact key matches (never supersede short anchors) */
+	PrefixDiskConfig disk;
+};
+
 class PrefixCache {
 public:
 	PrefixCache(uint32_t max_slots, size_t max_bytes);
+	explicit PrefixCache(const PrefixCacheConfig &cfg, std::string *disk_err = nullptr);
 
 	bool enabled() const { return max_slots_ > 0u && max_bytes_ > 0u; }
+	bool disk_enabled() const { return disk_ && disk_->is_open(); }
+
+	/*
+	 * Zero-I/O query returning the longest reusable prefix length currently
+	 * available across RAM and the cold SSD index (strictly < prompt_ids.size()).
+	 */
+	uint32_t peek_best_match_len(const std::vector<int32_t> &prompt_ids,
+				     bool is_hybrid,
+				     PrefixEntryNeeds needs = PrefixEntryNeeds::Primary) const;
 
 	/*
 	 * Find the longest reusable cached prefix strictly shorter than prompt_ids.size()
 	 * (leaving at least 1 uncached token so fresh logits are computed).
-	 * Returns an owning shared_ptr to an immutable entry so concurrent insert()/clear()
-	 * can never invalidate the caller's handle.
+	 * Checks RAM first and falls back to the cold SSD index (promoting cold hits
+	 * into RAM). Returns an owning shared_ptr to an immutable entry so concurrent
+	 * insert()/clear() can never invalidate the caller's handle.
 	 * Does not mutate hit/miss telemetry; caller invokes record_hit() once
 	 * restore_state_snapshot() succeeds or record_miss() otherwise.
 	 *
@@ -65,8 +89,8 @@ public:
 	 * - Pure full-attention models (is_hybrid == false): also allows partial
 	 *   prefix matches of length M <= min(entry.tokens.size(), prompt_ids.size() - 1).
 	 *
-	 * Entries that lack the state `needs` names are skipped, so an older complete entry wins over a longer one that a
-	 * target-only turn saved.
+	 * Entries (RAM or SSD) that lack the state `needs` names are skipped, so an older complete entry wins over a
+	 * longer one that a target-only turn saved.
 	 */
 	std::shared_ptr<const PrefixCacheEntry> find_best_match(
 		const std::vector<int32_t> &prompt_ids,
@@ -80,14 +104,24 @@ public:
 
 	/*
 	 * Insert or update a snapshot at exact token boundary `tokens`.
-	 * Enforces LRU eviction by slot count and byte budget. Re-inserting an existing key keeps the draft state
-	 * (secondary snapshot, MTP rows and boundary hidden state of the primary snapshot) the new snapshot lacks.
+	 * Enforces LRU eviction by slot count and byte budget; evicted dirty
+	 * entries are spilled to SSD if disk caching is enabled and not superseded.
+	 * Re-inserting an existing key keeps the draft state (secondary snapshot, MTP rows and boundary hidden state
+	 * of the primary snapshot) the new snapshot lacks.
 	 */
 	void insert(std::vector<int32_t> tokens,
 		    StateSnapshot primary_snap,
 		    StateSnapshot secondary_snap);
 
-	void clear();
+	/*
+	 * Persist dirty non-superseded RAM entries to SSD (most-recently-used /
+	 * longest first) within `deadline_ms` (0 = unlimited). Also refreshes
+	 * mtime on clean RAM entries' backing files. Returns entries written.
+	 */
+	size_t flush_to_disk(uint32_t deadline_ms = 5000u);
+
+	/* Clear RAM entries; optionally also remove .cpx files in the active SSD namespace. */
+	void clear(bool include_disk = false);
 	PrefixCacheStats stats() const;
 
 private:
@@ -95,21 +129,42 @@ private:
 		std::shared_ptr<const PrefixCacheEntry> entry;
 		uint64_t                                last_used_seq = 0u;
 		size_t                                  bytes         = 0u;
+		bool                                    dirty         = true;
+		bool                                    disk_hit_pending = false;
 	};
 
 	mutable std::mutex mu_;
-	uint32_t max_slots_ = 0u;
-	size_t   max_bytes_ = 0u;
-	size_t   cur_bytes_ = 0u;
-	uint64_t use_clock_ = 0u;
+	uint32_t max_slots_             = 0u;
+	size_t   max_bytes_             = 0u;
+	uint32_t history_spacing_       = 512u;
+	uint32_t min_cold_match_tokens_ = 16u;
+	bool     is_hybrid_             = false;
+	size_t   cur_bytes_             = 0u;
+	uint64_t use_clock_             = 0u;
+	uint64_t clear_gen_             = 0u;
+	uint64_t clear_disk_gen_        = 0u;
 
 	uint64_t hits_         = 0u;
 	uint64_t misses_       = 0u;
 	uint64_t saved_tokens_ = 0u;
+	uint64_t disk_hits_    = 0u;
 
-	std::vector<Slot> entries_;
+	std::vector<Slot>                entries_;
+	std::unique_ptr<PrefixDiskStore> disk_;
+	std::vector<ColdIndexEntry>      cold_index_;
 
-	void evict_if_needed();
+	void evict_if_needed_locked(std::vector<std::shared_ptr<const PrefixCacheEntry>> &dirty_victims);
+	bool is_superseded_locked(const std::vector<int32_t> &tokens,
+				  bool has_secondary,
+				  bool has_mtp_primary,
+				  const PrefixCacheEntry *self_ptr,
+				  bool persisted_only) const;
+	const ColdIndexEntry *find_cold_exact_locked(const std::vector<int32_t> &tokens) const;
+	bool cold_has_filename_locked(const std::string &filename) const;
+	void upsert_cold_index_locked(const ColdIndexEntry &meta);
+	void erase_cold_filenames_locked(const std::vector<std::string> &filenames);
+	void spill_victims(const std::vector<std::shared_ptr<const PrefixCacheEntry>> &victims,
+			   uint64_t start_disk_gen);
 };
 
 } /* namespace cinder */
