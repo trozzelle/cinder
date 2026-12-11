@@ -227,6 +227,18 @@ enum class MatmulPath : uint32_t {
 	Mpp    = 3,
 };
 
+/*
+ * HeadScreen (exact 2-stage LM-head pruning) policy:
+ *   Auto - build the index only for large vocabularies (>= 64k rows).
+ *   On   - build it for any vocabulary the structural checks admit.
+ *   Off  - never build it.
+ */
+enum class HeadScreenMode : uint32_t {
+	Auto = 0,
+	On   = 1,
+	Off  = 2,
+};
+
 inline const char *matmul_path_name(MatmulPath p)
 {
 	switch (p) {
@@ -241,6 +253,19 @@ inline const char *matmul_path_name(MatmulPath p)
 /* Below this many tokens, decode-shaped batches stay on the GEMV / scalar paths. */
 inline constexpr uint32_t kWmmaMinTokens     = 8u;
 inline constexpr uint32_t kMoeGroupMinTokens = 8u;
+
+/* Maximum k supported by CompactLogitRow GPU-to-CPU handoff. */
+inline constexpr uint32_t kCompactLogitMaxK = 256u;
+
+/* Compact top-k logit row returned by final_norm_and_lm_head_topk() so decode
+ * and small-batch speculative verify avoid shipping the full [M, V] FP32
+ * logit tensor across Thunderbolt 5. Ordered descending by logit (ties broken
+ * by ascending token ID); entries at idx >= count are sentinel (-1, -INFINITY). */
+struct CompactLogitRow {
+	uint32_t count = 0u;
+	int32_t  ids[kCompactLogitMaxK]{};
+	float    logits[kCompactLogitMaxK]{};
+};
 
 class ComputeBackend {
 public:
@@ -496,6 +521,18 @@ public:
 					   bool last_token_only,
 					   float *logits_out) = 0;
 
+	/* Optional exact top-k variant of final_norm_and_lm_head(): computes
+	 * exact top_k (1 <= top_k <= kCompactLogitMaxK) logits and token IDs on
+	 * device (breaking ties by lowest token ID) into out_rows[0..out_tokens).
+	 * Returns -ENOTSUP when not supported or disabled for the loaded model,
+	 * allowing the caller to fall back cleanly to final_norm_and_lm_head(). */
+	virtual int final_norm_and_lm_head_topk(uint32_t /*n_tokens*/,
+						bool /*last_token_only*/,
+						uint32_t /*top_k*/,
+						CompactLogitRow * /*out_rows*/) {
+		return -ENOTSUP;
+	}
+
 	/*
 	 * Final normalized hidden states for embeddings: runs the same output RMSNorm (or the mHC / Inkling 2
 	 * depth head plus output norm) as final_norm_and_lm_head() over all n_tokens rows of the backend's
@@ -700,6 +737,7 @@ public:
 	 * switching a HIP backend off destroys every graph it recorded and keeps its decode on the eager launches.
 	 */
 	virtual void set_hip_graph_enabled(bool /*enabled*/) {}
+	virtual void set_head_screen_mode(HeadScreenMode /*mode*/) {}
 
 	/*
 	 * Optional mechanistic interpretability capture & intervention seams (cinder::scope).

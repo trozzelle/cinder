@@ -400,6 +400,252 @@ inline int32_t sample_request_token(float *logits, uint32_t vocab, const Generat
 	return tok;
 }
 
+inline uint32_t compact_topk_needed(const GenerateRequest &req,
+				    const SlotSampling &samp,
+				    const EngineOptions &eff_opts,
+				    HeadScreenMode mode,
+				    bool dump_logits)
+{
+	if (mode == HeadScreenMode::Off || dump_logits)
+		return 0u;
+	if (req.constraint || samp.penalties_active || req.include_logprobs)
+		return 0u;
+	const bool wants_scope_stats =
+		static_cast<bool>(req.scope_plan) &&
+		((req.scope_plan->flags & scope::kScopeCaptureTokenStats) != 0u);
+	if (wants_scope_stats)
+		return 0u;
+	if (!is_stochastic_temperature(eff_opts.temperature))
+		return 1u;
+	if (eff_opts.top_k == 0u || eff_opts.top_k > kCompactLogitMaxK)
+		return 0u;
+	/* Nucleus top_p needs the full-vocabulary normalizer: use dense logits. */
+	if (std::isfinite(eff_opts.top_p) && eff_opts.top_p > 0.0f && eff_opts.top_p < 1.0f)
+		return 0u;
+	return eff_opts.top_k;
+}
+
+inline void build_compact_filtered_probs(const CompactLogitRow &row,
+					 float temperature,
+					 uint32_t top_k,
+					 float top_p,
+					 std::vector<std::pair<int32_t, float>> &out_asc)
+{
+	out_asc.clear();
+	if (row.count == 0u) {
+		out_asc.emplace_back(0, 1.0f);
+		return;
+	}
+	if (!is_stochastic_temperature(temperature)) {
+		out_asc.emplace_back(row.ids[0], 1.0f);
+		return;
+	}
+
+	const uint32_t limit = (top_k > 0u && top_k < row.count) ? top_k : row.count;
+	float    max_raw     = -std::numeric_limits<float>::infinity();
+	bool     has_finite  = false;
+	uint32_t pos_inf_cnt = 0u;
+	for (uint32_t i = 0u; i < limit; i++) {
+		const float v = row.logits[i];
+		if (std::isinf(v) && v > 0.0f) {
+			pos_inf_cnt++;
+			continue;
+		}
+		if (!std::isfinite(v))
+			continue;
+		if (!has_finite || v > max_raw) {
+			max_raw    = v;
+			has_finite = true;
+		}
+	}
+	if (pos_inf_cnt == 0u && !has_finite) {
+		out_asc.emplace_back(row.ids[0], 1.0f);
+		return;
+	}
+
+	std::vector<std::pair<float, int32_t>> cand;
+	cand.reserve(limit);
+	double sum = 0.0;
+	if (pos_inf_cnt > 0u) {
+		for (uint32_t i = 0u; i < limit; i++) {
+			const float v = row.logits[i];
+			const float p = (std::isinf(v) && v > 0.0f) ? 1.0f : 0.0f;
+			if (p > 0.0f) {
+				cand.emplace_back(p, row.ids[i]);
+				sum += static_cast<double>(p);
+			}
+		}
+	} else {
+		const double temp_d = static_cast<double>(temperature);
+		const double max_d  = static_cast<double>(max_raw);
+		for (uint32_t i = 0u; i < limit; i++) {
+			const float v = row.logits[i];
+			if (!std::isfinite(v))
+				continue;
+			const double e = std::exp((static_cast<double>(v) - max_d) / temp_d);
+			if (std::isfinite(e) && e > 0.0) {
+				const float p = static_cast<float>(e);
+				if (p > 0.0f) {
+					cand.emplace_back(p, row.ids[i]);
+					sum += static_cast<double>(p);
+				}
+			}
+		}
+	}
+	if (cand.empty() || !(sum > 0.0) || !std::isfinite(sum)) {
+		out_asc.emplace_back(row.ids[0], 1.0f);
+		return;
+	}
+
+	const float inv_sum = static_cast<float>(1.0 / sum);
+	for (auto &c : cand)
+		c.first *= inv_sum;
+
+	/* row entries are already sorted descending by logit / ascending by id. */
+	size_t keep = cand.size();
+	if (std::isfinite(top_p) && top_p > 0.0f && top_p < 1.0f && keep > 1u) {
+		float  cum      = 0.0f;
+		size_t new_keep = 0u;
+		for (size_t i = 0u; i < keep; i++) {
+			cum += cand[i].first;
+			new_keep = i + 1u;
+			if (cum >= top_p)
+				break;
+		}
+		keep = std::max<size_t>(1u, new_keep);
+	}
+
+	double norm_sum = 0.0;
+	for (size_t i = 0u; i < keep; i++)
+		norm_sum += static_cast<double>(cand[i].first);
+	if (!(norm_sum > 0.0) || !std::isfinite(norm_sum)) {
+		out_asc.emplace_back(cand[0].second, 1.0f);
+		return;
+	}
+
+	const float inv_norm = static_cast<float>(1.0 / norm_sum);
+	out_asc.reserve(keep);
+	for (size_t i = 0u; i < keep; i++) {
+		const float p = cand[i].first * inv_norm;
+		if (p > 0.0f)
+			out_asc.emplace_back(cand[i].second, p);
+	}
+	std::sort(out_asc.begin(), out_asc.end(),
+		  [](const auto &a, const auto &b) { return a.first < b.first; });
+}
+
+inline int32_t sample_asc_sparse_probs(const std::vector<std::pair<int32_t, float>> &asc_probs,
+				       std::mt19937_64 &rng)
+{
+	if (asc_probs.empty())
+		return 0;
+	std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+	const float u   = dist(rng);
+	float       cum = 0.0f;
+	for (const auto &kv : asc_probs) {
+		cum += kv.second;
+		if (u < cum)
+			return kv.first;
+	}
+	return asc_probs.back().first;
+}
+
+inline int32_t sample_compact_row(const CompactLogitRow &row,
+				  const EngineOptions &opts,
+				  std::mt19937_64 &rng)
+{
+	if (!is_stochastic_temperature(opts.temperature))
+		return (row.count > 0u) ? row.ids[0] : 0;
+	std::vector<std::pair<int32_t, float>> asc;
+	build_compact_filtered_probs(row, opts.temperature, opts.top_k, opts.top_p, asc);
+	return sample_asc_sparse_probs(asc, rng);
+}
+
+inline void verify_compact_speculative_drafts(const CompactLogitRow *rows,
+					      uint32_t vocab_size,
+					      const int32_t *verify_tokens,
+					      uint32_t K,
+					      const EngineOptions &eff_opts,
+					      bool stochastic,
+					      const std::vector<std::vector<float>> &draft_probs,
+					      std::mt19937_64 &rng,
+					      uint32_t &out_n_accepted,
+					      int32_t &out_bonus_tok)
+{
+	out_n_accepted = 0u;
+	out_bonus_tok  = 0;
+	if (!rows || !verify_tokens || vocab_size == 0u)
+		return;
+
+	bool all_accepted = true;
+	std::vector<std::pair<int32_t, float>> target_asc;
+	std::vector<std::pair<int32_t, float>> residual_asc;
+
+	for (uint32_t i = 0u; i < K; i++) {
+		const CompactLogitRow &row   = rows[i];
+		const int32_t          d_tok = verify_tokens[i + 1u];
+		if (!stochastic) {
+			const int32_t t_tok = (row.count > 0u) ? row.ids[0] : 0;
+			if (t_tok == d_tok) {
+				out_n_accepted++;
+			} else {
+				out_bonus_tok = t_tok;
+				all_accepted  = false;
+				break;
+			}
+		} else {
+			build_compact_filtered_probs(row, eff_opts.temperature,
+						     eff_opts.top_k, eff_opts.top_p, target_asc);
+			const bool d_ok = (d_tok >= 0 && static_cast<uint32_t>(d_tok) < vocab_size);
+			float px = 0.0f;
+			if (d_ok) {
+				auto it = std::lower_bound(target_asc.begin(), target_asc.end(), d_tok,
+							   [](const auto &p, int32_t k) { return p.first < k; });
+				if (it != target_asc.end() && it->first == d_tok)
+					px = it->second;
+			}
+			const float qx = (d_ok && i < draft_probs.size() &&
+					  static_cast<size_t>(d_tok) < draft_probs[i].size())
+						 ? draft_probs[i][static_cast<size_t>(d_tok)]
+						 : 0.0f;
+			const float accept_prob = (qx > 0.0f) ? std::min(1.0f, px / qx)
+							      : (px > 0.0f ? 1.0f : 0.0f);
+			std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+			if (dist(rng) < accept_prob) {
+				out_n_accepted++;
+			} else {
+				residual_asc.clear();
+				double rsum = 0.0;
+				for (const auto &kv : target_asc) {
+					const int32_t tok_id = kv.first;
+					const float   qv     = (tok_id >= 0 && i < draft_probs.size() &&
+								static_cast<size_t>(tok_id) < draft_probs[i].size())
+									   ? draft_probs[i][static_cast<size_t>(tok_id)]
+									   : 0.0f;
+					const float diff = kv.second - qv;
+					if (diff > 0.0f) {
+						residual_asc.emplace_back(tok_id, diff);
+						rsum += static_cast<double>(diff);
+					}
+				}
+				if (rsum > 0.0) {
+					const float inv = static_cast<float>(1.0 / rsum);
+					for (auto &kv : residual_asc)
+						kv.second *= inv;
+					out_bonus_tok = sample_asc_sparse_probs(residual_asc, rng);
+				} else {
+					out_bonus_tok = sample_asc_sparse_probs(target_asc, rng);
+				}
+				all_accepted = false;
+				break;
+			}
+		}
+	}
+
+	if (all_accepted)
+		out_bonus_tok = sample_compact_row(rows[K], eff_opts, rng);
+}
+
 /*
  * Constrained counterpart of verify_speculative_drafts() for a request whose constraint is back at its pre-round
  * state. Row i of verify_logits (the target's logits after verify_tokens[i]) is masked in place just before it is
@@ -633,6 +879,8 @@ struct DualGpuEngine::ExecState {
 	std::vector<float>              batch_logits_;
 	std::vector<float>              draft_logits_;
 	std::vector<float>              verify_logits_;
+	std::vector<CompactLogitRow>    batch_compact_rows_;
+	std::vector<CompactLogitRow>    verify_compact_rows_;
 	std::vector<float>              verify_raw_logits_; /* unmasked target rows (dump_logits of a constrained round) */
 	std::vector<int32_t>            verify_tokens_;
 	std::vector<std::vector<float>> draft_probs_;
@@ -744,7 +992,38 @@ struct DualGpuEngine::ExecState {
 					  const int32_t *token_ids, bool compute_logits,
 					  bool last_token_only, uint32_t seq_tag,
 					  const std::vector<uint32_t> &stat_slots,
-					  std::string *err, float *hidden_out = nullptr);
+					  std::string *err, float *hidden_out = nullptr,
+					  uint32_t compact_topk = 0u,
+					  bool *out_used_compact = nullptr);
+
+	int call_lm_head(ComputeBackend *be,
+			 uint32_t n_tokens,
+			 bool last_token_only,
+			 uint32_t compact_topk,
+			 std::vector<float> &full_logits_vec,
+			 size_t need_full_floats,
+			 std::vector<CompactLogitRow> &compact_out,
+			 bool &out_used_compact)
+	{
+		out_used_compact = false;
+		if (!be)
+			return -EINVAL;
+		if (compact_topk > 0u && compact_topk <= kCompactLogitMaxK) {
+			const uint32_t out_tokens = last_token_only ? 1u : n_tokens;
+			compact_out.resize(out_tokens);
+			const int rc = be->final_norm_and_lm_head_topk(
+				n_tokens, last_token_only, compact_topk, compact_out.data());
+			if (rc == 0) {
+				out_used_compact = true;
+				return 0;
+			}
+			if (rc != -ENOTSUP)
+				return rc;
+		}
+		if (full_logits_vec.size() < need_full_floats)
+			full_logits_vec.resize(need_full_floats);
+		return be->final_norm_and_lm_head(n_tokens, last_token_only, full_logits_vec.data());
+	}
 
 	int embed_sequence(const std::vector<int32_t> &ids, EmbedPoolMode pool, bool l2_normalize,
 			   std::vector<float> &out, std::string *err);
@@ -2218,7 +2497,9 @@ int DualGpuEngine::ExecState::run_inkling2_layer_split_step(const BatchItem *ite
 								uint32_t seq_tag,
 								const std::vector<uint32_t> &stat_slots,
 								std::string *err,
-								float *hidden_out)
+								float *hidden_out,
+								uint32_t compact_topk,
+								bool *out_used_compact)
 {
 	const auto &segs = eng_.inkling2_segments_;
 	if (segs.empty()) {
@@ -2268,8 +2549,16 @@ int DualGpuEngine::ExecState::run_inkling2_layer_split_step(const BatchItem *ite
 	rc = final_owner->bind_thread();
 	if (rc == 0 && hidden_out)
 		rc = final_owner->extract_last_hidden(n_tokens, hidden_out);
-	else if (rc == 0 && compute_logits)
-		rc = final_owner->final_norm_and_lm_head(n_tokens, last_token_only, batch_logits_.data());
+	else if (rc == 0 && compute_logits) {
+		bool local_compact = false;
+		const uint32_t out_tokens = last_token_only ? 1u : n_tokens;
+		const size_t need_floats  = static_cast<size_t>(out_tokens) * eng_.cfg_.vocab_size;
+		rc = call_lm_head(final_owner, n_tokens, last_token_only,
+				  out_used_compact ? compact_topk : 0u,
+				  batch_logits_, need_floats, batch_compact_rows_, local_compact);
+		if (out_used_compact)
+			*out_used_compact = local_compact;
+	}
 	if (rc == 0)
 		rc = final_owner->sync();
 	return rc;
@@ -3126,7 +3415,13 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			break;
 	}
 
-	batch_logits_.resize(V);
+	const uint32_t pf_compact_topk = is_last_chunk
+					       ? compact_topk_needed(slot.item.req, slot.samp, slot.eff_opts,
+								     eng_.opts_.head_screen, eng_.opts_.dump_logits)
+					       : 0u;
+	bool pf_used_compact = false;
+	if (pf_compact_topk == 0u || use_pd_prefill || use_ls_solo_pipe || use_spec_ext_solo)
+		batch_logits_.resize(V);
 	bool cancelled_mid_prefill = false;
 	int rc = 0;
 
@@ -3168,7 +3463,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			if (rc == 0)
 				rc = eng_.primary_->run_layer_range_slot(0u, eng_.cfg_.n_layers, slot.id, p, n);
 			if (rc == 0 && is_last_chunk)
-				rc = eng_.primary_->final_norm_and_lm_head(n, true, batch_logits_.data());
+				rc = call_lm_head(eng_.primary_.get(), n, true, pf_compact_topk,
+						  batch_logits_, V, batch_compact_rows_, pf_used_compact);
 			if (rc == 0)
 				rc = eng_.primary_->sync();
 			break;
@@ -3180,7 +3476,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			if (eng_.cfg_.is_inkling2()) {
 				rc = run_inkling2_layer_split_step(
 					nullptr, slot.id, p, n, prompt_ids.data() + p,
-					is_last_chunk, true, p, {slot.id}, err);
+					is_last_chunk, true, p, {slot.id}, err,
+					nullptr, pf_compact_topk, &pf_used_compact);
 				break;
 			}
 			if (eng_.cfg_.has_ple() && !pf_skip_ple)
@@ -3198,7 +3495,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 				rc = eng_.secondary_->run_layer_range_slot(
 					eng_.resolved_split_layer_, eng_.cfg_.n_layers, slot.id, p, n);
 			if (rc == 0 && is_last_chunk)
-				rc = eng_.secondary_->final_norm_and_lm_head(n, true, batch_logits_.data());
+				rc = call_lm_head(eng_.secondary_.get(), n, true, pf_compact_topk,
+						  batch_logits_, V, batch_compact_rows_, pf_used_compact);
 			if (rc == 0)
 				rc = eng_.secondary_->sync();
 			break;
@@ -3213,7 +3511,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			if (rc == 0)
 				rc = run_expert_split_layers(nullptr, slot.id, p, n, {slot.id}, err);
 			if (rc == 0 && is_last_chunk)
-				rc = eng_.primary_->final_norm_and_lm_head(n, true, batch_logits_.data());
+				rc = call_lm_head(eng_.primary_.get(), n, true, pf_compact_topk,
+						  batch_logits_, V, batch_compact_rows_, pf_used_compact);
 			if (rc == 0)
 				rc = eng_.primary_->sync();
 			break;
@@ -3228,7 +3527,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			if (rc == 0)
 				rc = eng_.primary_->run_layer_range_slot(0u, eng_.cfg_.n_layers, slot.id, p, n);
 			if (rc == 0 && is_last_chunk)
-				rc = eng_.primary_->final_norm_and_lm_head(n, true, batch_logits_.data());
+				rc = call_lm_head(eng_.primary_.get(), n, true, pf_compact_topk,
+						  batch_logits_, V, batch_compact_rows_, pf_used_compact);
 
 			if (rc == 0 && slot.speculative_eligible && slot.id == 0u && eng_.secondary_) {
 				if (is_mtp) {
@@ -3309,10 +3609,12 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 				       slot.item.req.scope_plan &&
 				       ((slot.item.req.scope_plan->flags & scope::kScopeCaptureTokenStats) != 0u);
 	const bool first_need_lp     = first_wants_lp || first_wants_scope;
-	const int32_t first_tok = sample_request_token(batch_logits_.data(), V, slot.item.req, slot.samp,
-						       slot.eff_opts, slot.rng,
-						       first_need_lp ? &first_lp : nullptr,
-						       first_wants_scope ? 11u : 0u);
+	const int32_t first_tok = pf_used_compact
+					  ? sample_compact_row(batch_compact_rows_[0], slot.eff_opts, slot.rng)
+					  : sample_request_token(batch_logits_.data(), V, slot.item.req, slot.samp,
+								 slot.eff_opts, slot.rng,
+								 first_need_lp ? &first_lp : nullptr,
+								 first_wants_scope ? 11u : 0u);
 	ScopeStepTelemetry pf_telemetry;
 	if (pf_scope_cap_ptr)
 		finalize_scope_telemetry(head_backend_for_step(/*is_prefill=*/true), pf_scope_plan,
@@ -3568,7 +3870,9 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 	if (constraint)
 		verify_tokens_.resize(K + 1u);
 
-	verify_logits_.resize(static_cast<size_t>(K + 1u) * V);
+	const uint32_t spec_compact_topk = compact_topk_needed(
+		slot.item.req, slot.samp, slot.eff_opts, eng_.opts_.head_screen, eng_.opts_.dump_logits);
+	bool spec_used_compact = false;
 	rc = eng_.primary_->bind_thread();
 	if (rc == 0 && eng_.cfg_.has_ple())
 		rc = eng_.primary_->set_ple_tokens(verify_tokens_.data(), slot.pos, K + 1u);
@@ -3577,7 +3881,9 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 	if (rc == 0)
 		rc = eng_.primary_->run_layer_range(0u, eng_.cfg_.n_layers, slot.pos, K + 1u);
 	if (rc == 0)
-		rc = eng_.primary_->final_norm_and_lm_head(K + 1u, false, verify_logits_.data());
+		rc = call_lm_head(eng_.primary_.get(), K + 1u, false, spec_compact_topk,
+				  verify_logits_, static_cast<size_t>(K + 1u) * V,
+				  verify_compact_rows_, spec_used_compact);
 	if (rc == 0)
 		rc = eng_.primary_->sync();
 	if (rc != 0) {
@@ -3594,6 +3900,10 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 		verify_constrained_drafts(*constraint, eng_.tok_, verify_logits_.data(), V, verify_tokens_.data(), K,
 					  remaining, slot.eff_opts, stochastic, draft_probs_, slot.rng,
 					  target_p_, residual_p_, n_accepted, bonus_tok);
+	} else if (spec_used_compact) {
+		verify_compact_speculative_drafts(verify_compact_rows_.data(), V, verify_tokens_.data(), K,
+						  slot.eff_opts, stochastic, draft_probs_, slot.rng,
+						  n_accepted, bonus_tok);
 	} else {
 		verify_speculative_drafts(verify_logits_.data(), V, verify_tokens_.data(), K,
 					  slot.eff_opts, stochastic, draft_probs_, slot.rng,
@@ -3709,7 +4019,27 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 	}
 
 	const uint32_t V = eng_.cfg_.vocab_size;
-	batch_logits_.resize(static_cast<size_t>(B) * V);
+	uint32_t dec_compact_topk = 0u;
+	if (eng_.opts_.head_screen != HeadScreenMode::Off && !eng_.opts_.dump_logits) {
+		bool all_ok = true;
+		for (uint32_t i = 0u; i < B; i++) {
+			const auto &sl = *slots_[dec_slots[i]];
+			const uint32_t need_k = compact_topk_needed(
+				sl.item.req, sl.samp, sl.eff_opts,
+				eng_.opts_.head_screen, eng_.opts_.dump_logits);
+			if (need_k == 0u) {
+				all_ok = false;
+				dec_compact_topk = 0u;
+				break;
+			}
+			dec_compact_topk = std::max(dec_compact_topk, need_k);
+		}
+		if (!all_ok)
+			dec_compact_topk = 0u;
+	}
+	bool dec_used_compact = false;
+	if (dec_compact_topk == 0u)
+		batch_logits_.resize(static_cast<size_t>(B) * V);
 
 	ComputeBackend *dec_primary = (eng_.opts_.mode == ExecMode::PrefillDecode)
 					      ? eng_.secondary_.get()
@@ -3777,7 +4107,9 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		if (rc == 0)
 			rc = eng_.primary_->run_layer_range_batched(0u, eng_.cfg_.n_layers, items, B);
 		if (rc == 0)
-			rc = eng_.primary_->final_norm_and_lm_head(B, false, batch_logits_.data());
+			rc = call_lm_head(eng_.primary_.get(), B, false, dec_compact_topk,
+					  batch_logits_, static_cast<size_t>(B) * V,
+					  batch_compact_rows_, dec_used_compact);
 		if (rc == 0)
 			rc = eng_.primary_->sync();
 		break;
@@ -3791,7 +4123,8 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		if (eng_.cfg_.is_inkling2()) {
 			rc = run_inkling2_layer_split_step(
 				items, 0u, 0u, B, toks,
-				true, false, items[0].pos, dec_slots, err);
+				true, false, items[0].pos, dec_slots, err,
+				nullptr, dec_compact_topk, &dec_used_compact);
 			break;
 		}
 		rc = set_batched_ple(eng_.primary_.get());
@@ -3816,7 +4149,9 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 			rc = eng_.secondary_->run_layer_range_batched(
 				eng_.resolved_split_layer_, eng_.cfg_.n_layers, items, B);
 		if (rc == 0)
-			rc = eng_.secondary_->final_norm_and_lm_head(B, false, batch_logits_.data());
+			rc = call_lm_head(eng_.secondary_.get(), B, false, dec_compact_topk,
+					  batch_logits_, static_cast<size_t>(B) * V,
+					  batch_compact_rows_, dec_used_compact);
 		if (rc == 0)
 			rc = eng_.secondary_->sync();
 		break;
@@ -3831,7 +4166,9 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		if (rc == 0)
 			rc = run_expert_split_layers(items, 0u, 0u, B, dec_slots, err);
 		if (rc == 0)
-			rc = eng_.primary_->final_norm_and_lm_head(B, false, batch_logits_.data());
+			rc = call_lm_head(eng_.primary_.get(), B, false, dec_compact_topk,
+					  batch_logits_, static_cast<size_t>(B) * V,
+					  batch_compact_rows_, dec_used_compact);
 		if (rc == 0)
 			rc = eng_.primary_->sync();
 		break;
@@ -3846,7 +4183,9 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		if (rc == 0)
 			rc = eng_.secondary_->run_layer_range_batched(0u, eng_.cfg_.n_layers, items, B);
 		if (rc == 0)
-			rc = eng_.secondary_->final_norm_and_lm_head(B, false, batch_logits_.data());
+			rc = call_lm_head(eng_.secondary_.get(), B, false, dec_compact_topk,
+					  batch_logits_, static_cast<size_t>(B) * V,
+					  batch_compact_rows_, dec_used_compact);
 		if (rc == 0)
 			rc = eng_.secondary_->sync();
 		break;
@@ -3873,20 +4212,24 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		if ((slot.pos & (kKvBlockSize - 1u)) == 0u)
 			commit_slot_kv_blocks(sid, slot.processed.data(), prev_pos, 1u);
 
-		float *row = batch_logits_.data() + static_cast<size_t>(i) * V;
-		if (eng_.opts_.dump_logits)
-			slot.stats.last_logits.assign(row, row + V);
-
 		TokenLogprob next_lp;
 		const bool wants_lp    = slot.item.req.include_logprobs && slot.item.on_logprob;
 		const bool wants_scope = static_cast<bool>(slot.item.on_scope_token) &&
 					 slot.item.req.scope_plan &&
 					 ((slot.item.req.scope_plan->flags & scope::kScopeCaptureTokenStats) != 0u);
 		const bool need_lp     = wants_lp || wants_scope;
-		const int32_t next_tok = sample_request_token(row, V, slot.item.req, slot.samp, slot.eff_opts, slot.rng,
-							      need_lp ? &next_lp : nullptr,
-							      wants_scope ? 11u : 0u);
 		ScopeStepTelemetry dec_telemetry;
+		int32_t next_tok = 0;
+		if (dec_used_compact) {
+			next_tok = sample_compact_row(batch_compact_rows_[i], slot.eff_opts, slot.rng);
+		} else {
+			float *row = batch_logits_.data() + static_cast<size_t>(i) * V;
+			if (eng_.opts_.dump_logits)
+				slot.stats.last_logits.assign(row, row + V);
+			next_tok = sample_request_token(row, V, slot.item.req, slot.samp, slot.eff_opts, slot.rng,
+							need_lp ? &next_lp : nullptr,
+							wants_scope ? 11u : 0u);
+		}
 		if (any_dec_capture && dec_cap_ptrs[i]) {
 			finalize_scope_telemetry(head_backend_for_step(/*is_prefill=*/false), dec_plans[i],
 						 std::move(dec_caps[i]), dec_telemetry);

@@ -69,6 +69,14 @@ inline bool parse_matmul_path(const std::string &s, MatmulPath &out)
 	return false;
 }
 
+inline bool parse_head_screen_mode(const std::string &s, HeadScreenMode &out)
+{
+	if (s == "auto") { out = HeadScreenMode::Auto; return true; }
+	if (s == "on")   { out = HeadScreenMode::On;   return true; }
+	if (s == "off")  { out = HeadScreenMode::Off;  return true; }
+	return false;
+}
+
 inline bool parse_u32(const char *s, uint32_t &out)
 {
 	if (!s || !std::isdigit(static_cast<unsigned char>(s[0])))
@@ -381,6 +389,15 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--no-hip-graph") {
 		opts.enable_hip_graph = false;
+		return 1;
+	}
+	if (arg == "--head-screen") {
+		const char *v = require_arg("--head-screen");
+		if (!v || !parse_head_screen_mode(v, opts.head_screen)) {
+			std::fprintf(stderr, "Error: invalid --head-screen '%s' (expected auto|on|off)\n",
+				     v ? v : "");
+			return -1;
+		}
 		return 1;
 	}
 	return 0;
