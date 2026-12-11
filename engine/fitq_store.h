@@ -113,9 +113,11 @@ private:
 	};
 	struct OpenCtx;
 
-	int                                               fd_        = -1;
-	uint8_t                                          *mapped_    = nullptr;
-	size_t                                            file_size_ = 0u;
+	int                                               fd_                = -1;
+	uint8_t                                          *mapped_            = nullptr;
+	size_t                                            file_size_         = 0u;
+	const uint8_t                                    *header_sig_data_   = nullptr;
+	size_t                                            header_sig_nbytes_ = 0u;
 	std::string                                       dir_path_;
 	ModelConfig                                       cfg_;
 	bool                                              has_source_files_ = false;

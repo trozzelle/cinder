@@ -578,9 +578,11 @@ void FitqStore::close()
 		munmap(mapped_, file_size_);
 	if (fd_ >= 0)
 		::close(fd_);
-	fd_        = -1;
-	mapped_    = nullptr;
-	file_size_ = 0u;
+	fd_                = -1;
+	mapped_            = nullptr;
+	file_size_         = 0u;
+	header_sig_data_   = nullptr;
+	header_sig_nbytes_ = 0u;
 	dir_path_.clear();
 	cfg_ = ModelConfig{};
 	has_source_files_ = false;
@@ -849,6 +851,8 @@ int FitqStore::parse_and_verify_header(OpenCtx &ctx, std::string *err)
 			set_err(err, "FITQ meta.signature sha256 mismatch");
 			return -EINVAL;
 		}
+		header_sig_data_   = jbytes + hex_off;
+		header_sig_nbytes_ = 64u;
 	}
 
 	/* Verify meta.weights_sha256 (§4.2.1) using verbatim stored header spans */
@@ -2275,6 +2279,8 @@ void FitqStore::for_each_fingerprint_source(
 		if (data && nbytes > 0u)
 			fn(name, data, nbytes);
 	};
+	/* Verified 64-byte header SHA-256 commits to header-only metadata (unit, code, exact dtype, rotations). */
+	emit("__fitq_header_signature", header_sig_data_, header_sig_nbytes_);
 	auto emit_matrix = [&](const std::string &name, const FitqMatrixSrc &src) {
 		emit(name + ".w", src.w_data, src.w_nbytes);
 		emit(name + ".s_row", src.s_row_data, src.s_row_nbytes);

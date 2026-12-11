@@ -265,13 +265,27 @@ std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
 				bool replaced = false;
 				for (auto &slot : entries_) {
 					if (slot.entry->tokens == promoted->tokens) {
-						cur_bytes_ -= slot.bytes;
-						slot.entry            = promoted;
-						slot.last_used_seq    = ++use_clock_;
-						slot.bytes            = new_bytes;
-						slot.dirty            = !still_on_disk;
-						slot.disk_hit_pending = true;
-						cur_bytes_ += new_bytes;
+						const PrefixCacheEntry &old = *slot.entry;
+						bool merged_richer = false;
+						if (promoted->secondary_snap.empty() && !old.secondary_snap.empty()) {
+							promoted->secondary_snap = old.secondary_snap;
+							merged_richer = true;
+						}
+						if (promoted->primary_snap.mtp_boundary_h.empty() &&
+						    !old.primary_snap.mtp_boundary_h.empty()) {
+							promoted->primary_snap = old.primary_snap;
+							merged_richer = true;
+						}
+						const size_t merged_bytes = promoted->byte_size();
+						if (merged_bytes <= max_bytes_) {
+							cur_bytes_ -= slot.bytes;
+							slot.entry            = promoted;
+							slot.last_used_seq    = ++use_clock_;
+							slot.bytes            = merged_bytes;
+							slot.dirty            = merged_richer || !still_on_disk;
+							slot.disk_hit_pending = true;
+							cur_bytes_ += merged_bytes;
+						}
 						replaced = true;
 						break;
 					}
