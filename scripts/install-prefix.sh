@@ -224,9 +224,11 @@ fi
 # Licenses
 stage_file core "$ROOT/LICENSE" "share/cinder/licenses/LICENSE"
 stage_file core "$ROOT/THIRD_PARTY_LICENSES.md" "share/cinder/licenses/THIRD_PARTY_LICENSES.md"
-if [[ -f "$ROOT/LICENSES/NCSA-ROCm-Device-Libs.txt" ]]; then
-  stage_file core "$ROOT/LICENSES/NCSA-ROCm-Device-Libs.txt" "share/cinder/licenses/NCSA-ROCm-Device-Libs.txt"
-fi
+for lic in NCSA-ROCm-Device-Libs.txt Apache-2.0.txt NOTICE-FITQ.txt; do
+  if [[ -f "$ROOT/LICENSES/$lic" ]]; then
+    stage_file core "$ROOT/LICENSES/$lic" "share/cinder/licenses/$lic"
+  fi
+done
 
 printf '%s\n' "$VERSION" > "$PREFIX/share/cinder/VERSION"
 track_file core "share/cinder/VERSION"

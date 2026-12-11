@@ -1,21 +1,22 @@
 /*
  * Cinder: engine/model_store.cpp
  *
- * Default ModelStore::materialize_bundle() implementation and standalone
- * open_model_store() format-detecting factory.
+ * Default ModelStore::materialize_bundle() implementation, standalone
+ * open_model_store() format-detecting factory, and its metadata-mode facade.
  */
 
 #include "model_store.h"
 #include "compressed_tensors_safetensors.h"
 #include "exl3_safetensors.h"
+#include "fitq_store.h"
 #include "fp4_safetensors.h"
 #include "fp8_safetensors.h"
 #include "gguf.h"
+#include "hf_config.h"
 #include "json.h"
 #include "mlx_safetensors.h"
 #include "quant_format.h"
 #include "safetensors_hf.h"
-
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -37,7 +38,7 @@ bool ends_with(const std::string &s, const std::string &suf)
 	       s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
 }
 
-bool file_has_gguf_magic(const std::string &path)
+bool file_has_magic4(const std::string &path, const char magic4[4])
 {
 	int fd = ::open(path.c_str(), O_RDONLY);
 	if (fd < 0)
@@ -45,7 +46,7 @@ bool file_has_gguf_magic(const std::string &path)
 	char magic[4] = {};
 	ssize_t n = ::read(fd, magic, sizeof(magic));
 	::close(fd);
-	return n == 4 && std::memcmp(magic, "GGUF", 4) == 0;
+	return n == 4 && std::memcmp(magic, magic4, 4) == 0;
 }
 
 std::string extract_quant_algo_from_obj(const JsonValue *qcfg)
@@ -116,85 +117,97 @@ void inspect_safetensors_quant_info(const std::string &dir_path,
 	find_quant_info_in_obj(&q_root, out_method, out_algo);
 }
 
-} /* namespace */
+/* Metadata-mode facade: forwards config/tensor-shape queries and refuses weight access for every format. */
+class MetadataOnlyStore final : public ModelStore {
+public:
+	explicit MetadataOnlyStore(std::unique_ptr<ModelStore> inner) : inner_(std::move(inner)) {}
 
-int ModelStore::materialize_bundle(const TensorView &tv,
-				   std::vector<std::vector<uint8_t>> &plane_scratch,
-				   WeightBundle &out,
-				   std::string *err) const
-{
-	plane_scratch.clear();
-	std::vector<uint8_t> scratch;
-	const uint8_t *ptr = nullptr;
-	size_t nbytes = 0u;
-	int rc = materialize_tensor(tv, scratch, &ptr, &nbytes, err);
-	if (rc != 0)
-		return rc;
-	if (!ptr && nbytes > 0u) {
-		set_err(err, "materialize_tensor returned null data with non-zero size");
-		return -EINVAL;
+	bool   is_open() const override { return inner_->is_open(); }
+	size_t file_size() const override { return inner_->file_size(); }
+	size_t shard_count() const override { return inner_->shard_count(); }
+
+	const TensorView *find_tensor(const std::string &name) const override
+	{
+		return inner_->find_tensor(name);
 	}
-
-	TensorView mv = tv;
-	mv.data   = ptr;
-	mv.nbytes = nbytes;
-	mv.bundle = WeightBundle{};
-	if (!scratch.empty() && ptr == scratch.data()) {
-		plane_scratch.push_back(std::move(scratch));
-		mv.data = plane_scratch[0].data();
+	void for_each_tensor(
+		const std::function<void(const std::string &, const TensorView &)> &fn) const override
+	{
+		inner_->for_each_tensor(fn);
 	}
-	out = weight_bundle_from_tensor_view(mv);
-	if (out.n_planes == 0u) {
-		out.format           = tv.format;
-		out.ggml_type        = tv.type;
-		out.materialized     = (mv.data != nullptr);
-		out.n_planes         = 1u;
-		out.planes[0].data   = mv.data;
-		out.planes[0].nbytes = mv.nbytes;
-		out.planes[0].dtype  = PlaneDtype::RawBlock;
+	int parse_model_config(ModelConfig &out, std::string *err) const override
+	{
+		return inner_->parse_model_config(out, err);
 	}
-	return 0;
-}
+	int load_tokenizer(Tokenizer &tok, std::string *err) const override
+	{
+		return inner_->load_tokenizer(tok, err);
+	}
+	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &, const uint8_t **,
+			       size_t *, std::string *err) const override
+	{
+		set_err(err, "model store opened in metadata mode; weight access refused: " + tv.name);
+		return -EPERM;
+	}
+	int materialize_bundle(const TensorView &tv, std::vector<std::vector<uint8_t>> &plane_scratch,
+			       WeightBundle &, std::string *err) const override
+	{
+		plane_scratch.clear();
+		set_err(err, "model store opened in metadata mode; weight access refused: " + tv.name);
+		return -EPERM;
+	}
+	void for_each_fingerprint_source(
+		const std::function<void(const std::string &, const uint8_t *, size_t)> &) const override {}
 
-void ModelStore::for_each_fingerprint_source(
-	const std::function<void(const std::string &, const uint8_t *, size_t)> &fn) const
-{
-	std::vector<std::vector<uint8_t>> scratch;
-	for_each_tensor([&](const std::string &name, const TensorView &tv) {
-		if (tv.total_nbytes() == 0u)
-			return;
-		WeightBundle wb{};
-		if (materialize_bundle(tv, scratch, wb, nullptr) != 0 ||
-		    wb.n_planes == 0u || !wb.planes[0].data)
-			return;
-		const uint64_t rows   = (tv.ndims >= 2u) ? tv.dims[1] : 1u;
-		const bool     is_exp = (tv.ndims >= 3u && tv.dims[2] > 1u);
-		uint64_t plane_bytes  = 0u;
-		if (weight_plane_byte_span(wb.planes[0], rows, is_exp, plane_bytes) != 0 ||
-		    plane_bytes == 0u)
-			return;
-		fn(name, wb.planes[0].data, static_cast<size_t>(plane_bytes));
-	});
-}
+private:
+	std::unique_ptr<ModelStore> inner_;
+};
 
-int open_model_store(const std::string &path,
-		     std::unique_ptr<ModelStore> &out,
-		     std::string *err)
+int open_detected_store(const std::string &path,
+			std::unique_ptr<ModelStore> &out,
+			std::string *err,
+			ModelStoreOpenMode mode)
 {
-	out.reset();
 	struct stat st{};
 	if (stat(path.c_str(), &st) != 0) {
+		const int e = errno;
 		set_err(err, "model path does not exist: " + path);
-		return -errno;
+		return -e;
 	}
 
-	if (S_ISREG(st.st_mode) && file_has_gguf_magic(path)) {
+	if (S_ISREG(st.st_mode) && file_has_magic4(path, "GGUF")) {
 		auto gguf = std::make_unique<GgufFile>();
 		int rc = gguf->open(path, err);
 		if (rc != 0)
 			return rc;
 		out = std::move(gguf);
 		return 0;
+	}
+
+	if (S_ISREG(st.st_mode) && (file_has_magic4(path, "FITQ") || ends_with(path, ".fitq"))) {
+		auto fitq = std::make_unique<FitqStore>();
+		int rc = fitq->open(path, err, mode);
+		if (rc != 0)
+			return rc;
+		out = std::move(fitq);
+		return 0;
+	}
+
+	if (S_ISDIR(st.st_mode)) {
+		const size_t n_fitq = FitqStore::folder_candidates(path).size();
+		if (n_fitq > 1u) {
+			set_err(err, "ambiguous model folder with " + std::to_string(n_fitq) +
+				     " .fitq files: " + path);
+			return -EINVAL;
+		}
+		if (n_fitq == 1u) {
+			auto fitq = std::make_unique<FitqStore>();
+			int rc = fitq->open(path, err, mode);
+			if (rc != 0)
+				return rc;
+			out = std::move(fitq);
+			return 0;
+		}
 	}
 
 	const bool is_safetensors = S_ISDIR(st.st_mode) ||
@@ -270,6 +283,83 @@ int open_model_store(const std::string &path,
 	if (rc != 0)
 		return rc;
 	out = std::move(gguf);
+	return 0;
+}
+
+} /* namespace */
+
+int ModelStore::materialize_bundle(const TensorView &tv,
+				   std::vector<std::vector<uint8_t>> &plane_scratch,
+				   WeightBundle &out,
+				   std::string *err) const
+{
+	plane_scratch.clear();
+	std::vector<uint8_t> scratch;
+	const uint8_t *ptr = nullptr;
+	size_t nbytes = 0u;
+	int rc = materialize_tensor(tv, scratch, &ptr, &nbytes, err);
+	if (rc != 0)
+		return rc;
+	if (!ptr && nbytes > 0u) {
+		set_err(err, "materialize_tensor returned null data with non-zero size");
+		return -EINVAL;
+	}
+
+	TensorView mv = tv;
+	mv.data   = ptr;
+	mv.nbytes = nbytes;
+	mv.bundle = WeightBundle{};
+	if (!scratch.empty() && ptr == scratch.data()) {
+		plane_scratch.push_back(std::move(scratch));
+		mv.data = plane_scratch[0].data();
+	}
+	out = weight_bundle_from_tensor_view(mv);
+	if (out.n_planes == 0u) {
+		out.format           = tv.format;
+		out.ggml_type        = tv.type;
+		out.materialized     = (mv.data != nullptr);
+		out.n_planes         = 1u;
+		out.planes[0].data   = mv.data;
+		out.planes[0].nbytes = mv.nbytes;
+		out.planes[0].dtype  = PlaneDtype::RawBlock;
+	}
+	return 0;
+}
+
+void ModelStore::for_each_fingerprint_source(
+	const std::function<void(const std::string &, const uint8_t *, size_t)> &fn) const
+{
+	std::vector<std::vector<uint8_t>> scratch;
+	for_each_tensor([&](const std::string &name, const TensorView &tv) {
+		if (tv.total_nbytes() == 0u)
+			return;
+		WeightBundle wb{};
+		if (materialize_bundle(tv, scratch, wb, nullptr) != 0 ||
+		    wb.n_planes == 0u || !wb.planes[0].data)
+			return;
+		const uint64_t rows   = (tv.ndims >= 2u) ? tv.dims[1] : 1u;
+		const bool     is_exp = (tv.ndims >= 3u && tv.dims[2] > 1u);
+		uint64_t plane_bytes  = 0u;
+		if (weight_plane_byte_span(wb.planes[0], rows, is_exp, plane_bytes) != 0 ||
+		    plane_bytes == 0u)
+			return;
+		fn(name, wb.planes[0].data, static_cast<size_t>(plane_bytes));
+	});
+}
+
+int open_model_store(const std::string &path,
+		     std::unique_ptr<ModelStore> &out,
+		     std::string *err,
+		     ModelStoreOpenMode mode)
+{
+	out.reset();
+	std::unique_ptr<ModelStore> store;
+	const int rc = open_detected_store(path, store, err, mode);
+	if (rc != 0)
+		return rc;
+	if (mode == ModelStoreOpenMode::Metadata)
+		store = std::make_unique<MetadataOnlyStore>(std::move(store));
+	out = std::move(store);
 	return 0;
 }
 

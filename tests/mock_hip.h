@@ -165,6 +165,12 @@ struct mock_hip_state {
 	 */
 	unsigned long long total_vram_bytes;
 	int                device_name_empty;
+
+	/*
+	 * Appended after device_name_empty: -1 = never; n = the (n+1)-th hipMemsetAsync, and every later one, fails
+	 * without clearing memory (like fail_memcpy_after for hipMemcpyAsync).
+	 */
+	int fail_memset_after;
 };
 
 struct mock_hip_state *mock_hip_get_state(void);

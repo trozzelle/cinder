@@ -77,7 +77,7 @@ bash "$ROOT/scripts/install-prefix.sh" \
 [[ -f "$TMP_PREFIX/share/cinder/install.json" ]] || fail "missing staged share/cinder/install.json"
 [[ -f "$TMP_PREFIX/share/cinder/metal_ops.metallib" ]] || fail "missing staged share/cinder/metal_ops.metallib"
 [[ -f "$TMP_PREFIX/share/cinder/metal4_ops.metallib" ]] || fail "missing staged share/cinder/metal4_ops.metallib"
-for lic in LICENSE THIRD_PARTY_LICENSES.md NCSA-ROCm-Device-Libs.txt; do
+for lic in LICENSE THIRD_PARTY_LICENSES.md NCSA-ROCm-Device-Libs.txt Apache-2.0.txt NOTICE-FITQ.txt; do
   [[ -s "$TMP_PREFIX/share/cinder/licenses/$lic" ]] || fail "missing staged license: $lic"
 done
 [[ ! -e "$TMP_PREFIX/share/cinder/licenses/GPL-2.0-only.txt" ]] || fail "unexpected GPL-2.0-only.txt in staged prefix"
@@ -140,7 +140,7 @@ tar -xzf "$ARCHIVE" -C "$TMP_EXTRACT"
 EXTRACTED_ROOT="$TMP_EXTRACT/cinder-0.1.0-test-macos-arm64"
 [[ -x "$EXTRACTED_ROOT/bin/cinder" ]] || fail "extracted archive missing bin/cinder"
 [[ ! -e "$EXTRACTED_ROOT/lib/libmacrdna_metal.dylib" ]] || fail "dist archive must not bundle libmacrdna_metal.dylib symlink"
-for lic in LICENSE THIRD_PARTY_LICENSES.md NCSA-ROCm-Device-Libs.txt; do
+for lic in LICENSE THIRD_PARTY_LICENSES.md NCSA-ROCm-Device-Libs.txt Apache-2.0.txt NOTICE-FITQ.txt; do
   [[ -s "$EXTRACTED_ROOT/share/cinder/licenses/$lic" ]] || fail "extracted archive missing license: $lic"
 done
 python3 - "$EXTRACTED_ROOT/share/cinder/install.json" <<'PYEOF'

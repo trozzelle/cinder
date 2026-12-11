@@ -516,6 +516,10 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--second-gpu", "second_gpu"},
 	{"--hip-vram-budget-gb", "hip_vram_budget_gb"},
 	{"--metal-vram-budget-gb", "metal_vram_budget_gb"},
+	{"--draft-mode", "draft_mode"},
+	{"--draft-model", "draft_model"},
+	{"--mtp-model", "mtp_model"},
+	{"--dflash2-model", nullptr},
 };
 
 int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string> &out)
@@ -808,7 +812,7 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		if (has)
 			m.decode_gpu = g;
 	}
-	if (int rc = get_enum(d, t, "draft_mode", "external or mtp", parse_draft_mode_name, m.draft_mode, present))
+	if (int rc = get_enum(d, t, "draft_mode", "external or mtp (dflash2 router profiles are not supported yet)", parse_draft_mode_name, m.draft_mode, present))
 		return rc;
 	if (int rc = get_enum(d, t, "matmul_path", "auto, scalar, wmma or mpp", parse_matmul_name, m.matmul_path, present))
 		return rc;

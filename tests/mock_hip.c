@@ -27,6 +27,7 @@ static struct mock_hip_state g_st = {
 	.fail_memcpy_after = -1,
 	.fail_launch_after = -1,
 	.fail_event_sync_after = -1,
+	.fail_memset_after = -1,
 };
 
 #define MOCK_MAX_FNS 512
@@ -143,6 +144,7 @@ void mock_hip_reset_state(void)
 	g_st.fail_memcpy_after = -1;
 	g_st.fail_launch_after = -1;
 	g_st.fail_event_sync_after = -1;
+	g_st.fail_memset_after = -1;
 }
 
 const char *mock_hip_function_name(int idx)
@@ -314,6 +316,11 @@ hipError_t hipMemcpyAsync(void *dst, const void *src, size_t size, int kind, hip
 hipError_t hipMemsetAsync(void *dst, int value, size_t size, hipStream_t stream)
 {
 	(void)stream;
+	if (g_st.fail_memset_after >= 0) {
+		if (g_st.fail_memset_after == 0)
+			return 1;
+		g_st.fail_memset_after--;
+	}
 	if (g_capture) {
 		g_st.captured_copy_nodes++;
 		return 0;

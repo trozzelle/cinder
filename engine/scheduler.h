@@ -14,6 +14,7 @@
 #include <macrdna/metal_ring.h>
 #include "model_config.h"
 #include "inkling2_model.h"
+#include "draft_hybrid.h"
 #include "model_store.h"
 #include "model_fit.h"
 #include "token_constraint.h"
@@ -86,6 +87,7 @@ using GpuChoice = BackendKind;
 enum class DraftMode : uint32_t {
 	External = 0, /* Separate draft GGUF (e.g. Qwen3.5-0.8B -> 9B/27B) */
 	Mtp      = 1, /* Native nextn MTP block (embedded or separate mtp GGUF) */
+	DFlash2  = 2, /* Native parallel block-diffusion DFlash2 sidecar drafter (single-GPU, --dflash2-model) */
 };
 
 /* How embed_sequence() pools the per-token final hidden states into one vector. */
@@ -94,6 +96,9 @@ enum class EmbedPoolMode : uint32_t {
 	LastToken = 1u, /* the final token's hidden state */
 };
 
+/* Prefill chunk (tokens per forward pass) used unless the caller sets one; a chunk of 0 is read as this default. */
+inline constexpr uint32_t kDefaultPrefillChunk = 128u;
+
 struct EngineOptions {
 	ExecMode    mode          = ExecMode::SingleMetal;
 	bool        auto_mode     = false;
@@ -101,6 +106,7 @@ struct EngineOptions {
 	std::string model_path;
 	std::string draft_model_path;
 	std::string mtp_model_path; /* Optional separate MTP GGUF (e.g. Flash-Next MTP) */
+	std::string dflash2_model_path; /* DFlash2DraftModel checkpoint directory (--draft-mode dflash2) */
 
 	/* Layer-split options */
 	uint32_t  split_layer        = 0;     /* 0 = auto VRAM + bandwidth aware */
@@ -121,11 +127,28 @@ struct EngineOptions {
 	GpuChoice draft_gpu    = GpuChoice::Hip;
 	GpuChoice target_gpu   = GpuChoice::Metal;
 	uint32_t  draft_tokens = 4;
+	/*
+	 * True once the user chose draft_tokens (--draft-tokens). Without it DraftMode::DFlash2 drafts its whole block:
+	 * init() raises draft_tokens to block_size - 1 rather than discarding the drafts beyond the default.
+	 */
+	bool      draft_tokens_explicit = false;
+
+	/*
+	 * Hybrid prompt-copy lookup of the solo speculative round (--draft-hybrid-agree / --no-prompt-copy): the MTP
+	 * and DFlash2 drafters extend (or replace) their neural drafts with a continuation copied from the slot's own
+	 * token history, so one verify pass can cover up to hybrid_draft.max_verify_window drafts.
+	 */
+	HybridDraftConfig hybrid_draft{};
 
 	/* Runtime & sampling */
 	uint32_t    context_len   = 2048;
 	uint32_t    max_tokens    = 64;
-	uint32_t    prefill_chunk = 128;
+	/*
+	 * Prefill chunk in tokens. Left at kDefaultPrefillChunk (or 0) without prefill_chunk_explicit it is auto-sized
+	 * for the device that runs prefill (auto_prefill_chunk_device); a chunk the caller chose is always kept.
+	 */
+	uint32_t    prefill_chunk = kDefaultPrefillChunk;
+	bool        prefill_chunk_explicit = false;
 	float       temperature   = 0.0f; /* 0 = greedy */
 	float       top_p         = 0.95f;
 	uint32_t    top_k         = 40;
@@ -160,10 +183,31 @@ struct EngineOptions {
 	 */
 	bool        enable_hip_graph   = true;
 
+	/* HeadScreen 2-stage exact LM-head pruning & compact top-k handoff */
+	HeadScreenMode head_screen     = HeadScreenMode::Auto;
+
+	/*
+	 * Lossy 8-bit activations in R9700 HIP matrix-core prefill (EXL3 and FITQ, --fast-prefill). Off by default:
+	 * prefill GEMMs then stage activations as FP16, matching the exactness gates. Only prompt-sized forwards take it:
+	 * the backend threshold is kept above the widest speculative verify pass and batched decode.
+	 */
+	bool        fast_prefill       = false;
+
 	/* HIP paths */
 	std::string hip_lib_path;
 	std::string hsaco_path;
 };
+
+/*
+ * Rows of the largest verify pass one speculative round can run: the anchor plus the neural drafts, or a prompt-copy
+ * continuation up to hybrid_draft.max_verify_window (MTP and DFlash2 only; an external draft model verifies exactly
+ * its own drafts). Sizes the recurrent history ring, the draft / verify scratch and the VRAM estimates.
+ */
+inline uint32_t spec_max_verify_rows(const EngineOptions &o)
+{
+	const bool hybrid = o.hybrid_draft.enable_prompt_copy && o.draft_mode != DraftMode::External;
+	return std::max<uint32_t>(o.draft_tokens, hybrid ? o.hybrid_draft.max_verify_window : 0u) + 1u;
+}
 
 /*
  * Log-probability of one sampled token. It is the log-softmax of the very logits row the token was
@@ -311,6 +355,24 @@ int check_metal_working_set_preflight(uint64_t estimated_metal_bytes,
 				      uint32_t split_layer,
 				      float expert_ratio,
 				      std::string *err);
+
+/*
+ * Auto prefill chunk sizing (exposed for unit testing). A chunk left at its default is raised on the device
+ * that runs prefill, within that device's free memory:
+ *   1. auto_prefill_chunk_device(): which device that is for the mode (None keeps the default chunk);
+ *   2. auto_prefill_chunk_ceiling(): the largest chunk worth trying on it for the model;
+ *   3. fit_auto_prefill_chunk(): the largest power of two up to the ceiling whose activation scratch beyond the
+ *      default chunk's fits a quarter of the device's free memory (`headroom_bytes`);
+ *   4. once the model is loaded, clamp_auto_prefill_chunk() to ComputeBackend::max_grouped_moe_prefill_tokens().
+ */
+enum class AutoChunkDevice : uint32_t { None = 0, Hip, Metal };
+
+AutoChunkDevice auto_prefill_chunk_device(const EngineOptions &opts);
+uint32_t        auto_prefill_chunk_ceiling(AutoChunkDevice device, const ModelConfig &cfg);
+uint32_t        fit_auto_prefill_chunk(uint32_t ceiling,
+				       uint64_t headroom_bytes,
+				       const std::function<uint64_t(uint32_t)> &scratch_bytes);
+uint32_t        clamp_auto_prefill_chunk(uint32_t chunk, uint32_t backend_cap_tokens);
 
 /* Auto-placement resolvers (exposed for unit testing). */
 uint32_t resolve_split_layer(const ModelStore &store,
@@ -498,6 +560,12 @@ private:
 
 	std::unique_ptr<ComputeBackend> primary_;   /* single / first / prefill / target / expert-primary */
 	std::unique_ptr<ComputeBackend> secondary_; /* second / decode / draft / expert-worker */
+	/*
+	 * Speculative MTP / DFlash2 with draft_gpu == target_gpu: one backend loads the target plus its embedded MTP block
+	 * (or the DFlash2 sidecar), secondary_ stays null and the draft side runs through draft_backend().
+	 */
+	bool                            same_gpu_spec_ = false;
+	std::vector<uint32_t>           dflash2_tap_layers_; /* target_layer_ids of the DFlash2 checkpoint (tap capture) */
 
 	mutable std::mutex              kv_stats_mu_;
 	KvPoolStats                     cached_kv_stats_{};
@@ -517,6 +585,7 @@ private:
 	size_t   prefill_decode_slot_stride_  = 0;
 
 	std::unique_ptr<ComputeBackend> make_backend(GpuChoice choice, std::string *err);
+	ComputeBackend *draft_backend() const { return secondary_ ? secondary_.get() : primary_.get(); }
 	void sync_backends();
 	int alloc_shared_arena(size_t arena_bytes,
 			       uint32_t slot_count,

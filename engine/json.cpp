@@ -39,8 +39,14 @@ void append_utf8(std::string &out, uint32_t cp)
 
 class Parser {
 public:
-	explicit Parser(std::string_view input, std::string *err, bool preserve_key_order = false)
-		: s_(input), err_(err), preserve_key_order_(preserve_key_order) {}
+	explicit Parser(std::string_view input,
+			std::string *err,
+			bool preserve_key_order = false,
+			bool reject_duplicate_keys = false)
+		: s_(input),
+		  err_(err),
+		  preserve_key_order_(preserve_key_order),
+		  reject_duplicate_keys_(reject_duplicate_keys) {}
 
 	int parse_root(JsonValue &out)
 	{
@@ -58,7 +64,8 @@ private:
 	std::string_view s_;
 	size_t           pos_ = 0;
 	std::string     *err_ = nullptr;
-	bool             preserve_key_order_ = false;
+	bool             preserve_key_order_    = false;
+	bool             reject_duplicate_keys_ = false;
 
 	int fail(const char *msg)
 	{
@@ -250,6 +257,8 @@ private:
 				if (rc != 0)
 					return rc;
 				auto [it, inserted] = obj.try_emplace(key);
+				if (!inserted && reject_duplicate_keys_)
+					return fail("duplicate key in object");
 				if (inserted && preserve_key_order_)
 					order.push_back(it->first);
 				it->second = std::move(val);
@@ -436,7 +445,7 @@ int json_parse(std::string_view input, JsonValue &out, std::string *err)
 
 int json_parse(std::string_view input, JsonValue &out, std::string *err, const JsonParseOptions &opts)
 {
-	Parser p(input, err, opts.preserve_key_order);
+	Parser p(input, err, opts.preserve_key_order, opts.reject_duplicate_keys);
 	return p.parse_root(out);
 }
 

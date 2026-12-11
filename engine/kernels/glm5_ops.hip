@@ -1103,17 +1103,6 @@ extern "C" __global__ __launch_bounds__(256) void dsa_index_score(const float   
 	}
 }
 
-/* Monotone map of a float onto uint32 (larger float, larger key); -0 equals +0 and NaN ranks below everything. */
-__device__ __forceinline__ uint32_t dsa_ordered_key(float v)
-{
-	if (v != v)
-		v = -INFINITY;
-	if (v == 0.0f)
-		v = 0.0f;
-	const uint32_t u = __float_as_uint(v);
-	return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-}
-
 /*
  * Exact top-keep_blocks block selection per query, ascending in the output: the keep_blocks blocks with the largest
  * scores (ties: lower block). A query with np <= keep_blocks selects every block 0 .. np - 1 without reading scores.
@@ -1173,7 +1162,7 @@ extern "C" __global__ __launch_bounds__(256) void dsa_topk_select(const float   
 		__syncthreads();
 		const uint32_t prefix = sh_state[0];
 		for (uint32_t b = tid; b < np; b += blockDim.x) {
-			const uint32_t key = dsa_ordered_key(sc[b]);
+			const uint32_t key = cinder_ordered_float_key(sc[b]);
 			if (pass == 0u || (key >> (shift + 8u)) == prefix)
 				atomicAdd(&sh_hist[(key >> shift) & 255u], 1u);
 		}
@@ -1212,7 +1201,7 @@ extern "C" __global__ __launch_bounds__(256) void dsa_topk_select(const float   
 		for (uint32_t j = 0u; j < 32u; j++) {
 			const uint32_t b = w * 32u + j;
 			if (b < np) {
-				const uint32_t key = dsa_ordered_key(sc[b]);
+				const uint32_t key = cinder_ordered_float_key(sc[b]);
 				gt |= (key > thr) ? (1u << j) : 0u;
 				eq |= (key == thr) ? (1u << j) : 0u;
 			}

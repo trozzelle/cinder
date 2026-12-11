@@ -181,6 +181,14 @@ __device__ __forceinline__ float wave32_sum_all(float v)
 	return __shfl(v, 0, 32);
 }
 
+/* Wave32 4-lane butterfly reduction (lanes 4*r + 0..3 sum into all 4 lanes via __shfl_xor) */
+__device__ __forceinline__ float wave32_sum4(float v)
+{
+	v += __shfl_xor(v, 2, 32);
+	v += __shfl_xor(v, 1, 32);
+	return v;
+}
+
 /* Wave32 butterfly reduction via __shfl_xor (all 32 lanes receive the sum) */
 __device__ __forceinline__ float warp_sum_32(float v)
 {
@@ -222,9 +230,44 @@ __device__ __forceinline__ void wave32_argmax_lowidx(float &v, uint32_t &idx)
 	}
 }
 
-/* Wave32 exchange with lane (lane ^ lane_mask): every one of the 32 lanes must participate */
+/*
+ * Wave32 exchange with lane (lane ^ lane_mask): every one of the 32 lanes must participate.
+ * On RDNA 3/4 (gfx11/gfx12), compile-time power-of-2 XOR masks 1/2/4/8/16 compile to 1-cycle
+ * VALU DPP / permlane16 / permlanex16 instructions (zero ds_bpermute / zero s_wait_dscnt).
+ * All cases use bound_ctrl = true: a lane whose source lane is inactive (exec-masked) reads 0, and no
+ * case reads inactive lanes (fetch-inactive off). Callers keep the wave converged, so this only
+ * fixes the divergent behaviour to be identical across the DPP and permlane forms.
+ */
 __device__ __forceinline__ float wave32_shfl_xor(float v, int lane_mask)
 {
+#if defined(__GFX11__) || defined(__GFX12__)
+	const uint32_t u = __float_as_uint(v);
+	uint32_t       r;
+	switch (lane_mask) {
+	case 1:
+		r = static_cast<uint32_t>(
+			__builtin_amdgcn_mov_dpp(static_cast<int>(u), 0xb1, 0xf, 0xf, true));
+		return __uint_as_float(r);
+	case 2:
+		r = static_cast<uint32_t>(
+			__builtin_amdgcn_mov_dpp(static_cast<int>(u), 0x4e, 0xf, 0xf, true));
+		return __uint_as_float(r);
+	case 4:
+		r = static_cast<uint32_t>(
+			__builtin_amdgcn_permlane16(u, u, 0x32107654u, 0xba98fedcu, false, true));
+		return __uint_as_float(r);
+	case 8:
+		r = static_cast<uint32_t>(
+			__builtin_amdgcn_permlane16(u, u, 0xfedcba98u, 0x76543210u, false, true));
+		return __uint_as_float(r);
+	case 16:
+		r = static_cast<uint32_t>(
+			__builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, true));
+		return __uint_as_float(r);
+	default:
+		break;
+	}
+#endif
 	return __shfl_xor(v, lane_mask, 32);
 }
 
@@ -385,6 +428,53 @@ __device__ __forceinline__ float kv_load_elem(uint32_t       kv_type,
 		return sc * static_cast<float>(static_cast<int32_t>(nib) - 8);
 	}
 	return 0.0f;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Shared radix-select / wave32 threadgroup scan primitives (DSA & QSA)       */
+/* -------------------------------------------------------------------------- */
+
+static constexpr uint32_t CINDER_SELECT_RADIX_BINS = 256u;
+
+/* Monotone map of a float onto uint32 (larger float, larger key); -0 equals +0 and NaN ranks lowest. */
+__device__ __forceinline__ uint32_t cinder_ordered_float_key(float v)
+{
+	uint32_t u = __float_as_uint(v);
+	if ((u & 0x7FFFFFFFu) > 0x7F800000u)
+		u = 0xFF800000u; /* NaN -> -INFINITY */
+	if (u == 0x80000000u)
+		u = 0u; /* -0.0 -> +0.0 */
+	return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+/*
+ * Exclusive prefix sum of a 0/1 predicate across a workgroup of up to 8 wave32 warps (blockDim.x <= 256,
+ * multiple of 32). Uses wave32 __ballot + __popc and an 8-word LDS table (2 barriers total).
+ */
+__device__ __forceinline__ uint32_t cinder_tg_excl_scan_bit(bool      pred,
+							    uint32_t *sh_warp_tot,
+							    uint32_t  wave,
+							    uint32_t  lane,
+							    uint32_t  n_waves,
+							    uint32_t &total)
+{
+	const uint32_t mask        = static_cast<uint32_t>(__ballot(pred ? 1 : 0));
+	const uint32_t before_mask = (1u << lane) - 1u;
+	const uint32_t in_wave_ex  = static_cast<uint32_t>(__popc(mask & before_mask));
+	const uint32_t wave_tot    = static_cast<uint32_t>(__popc(mask));
+	if (lane == 0u)
+		sh_warp_tot[wave] = wave_tot;
+	__syncthreads();
+	uint32_t off = 0u;
+	uint32_t tot = 0u;
+	for (uint32_t w = 0u; w < n_waves; w++) {
+		if (w < wave)
+			off += sh_warp_tot[w];
+		tot += sh_warp_tot[w];
+	}
+	total = tot;
+	__syncthreads();
+	return off + in_wave_ex;
 }
 
 /* -------------------------------------------------------------------------- */

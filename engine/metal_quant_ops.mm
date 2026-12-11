@@ -14,6 +14,7 @@
 #include "metal_quant_ops.h"
 #include "metal_quant_exl3.h"
 #include "metal_quant_fp4.h"
+#include "metal_quant_fitq.h"
 #include "kernels/metal_params.h"
 
 #include <cerrno>
@@ -1476,7 +1477,8 @@ int ggml_encode_moe_grouped_gate_up(const void *raw,
 				    id<MTLBuffer> sorted_act,
 				    uint32_t d_model,
 				    uint32_t d_ff_exp,
-				    MatmulPath matmul_path)
+				    MatmulPath matmul_path,
+				    uint32_t /*max_sorted_rows*/)
 {
 	const auto *st = static_cast<const GgmlMetalState *>(raw);
 	if (!st || enc == nil || sorted_x == nil || tile_map == nil || indirect_args == nil ||
@@ -1540,7 +1542,8 @@ int ggml_encode_moe_grouped_down(const void *raw,
 				 id<MTLBuffer> sorted_out,
 				 uint32_t d_ff_exp,
 				 uint32_t d_model,
-				 MatmulPath matmul_path)
+				 MatmulPath matmul_path,
+				 uint32_t /*max_sorted_rows*/)
 {
 	const auto *st = static_cast<const GgmlMetalState *>(raw);
 	if (!st || enc == nil || sorted_act == nil || tile_map == nil || indirect_args == nil ||
@@ -1589,7 +1592,8 @@ int mlx_encode_moe_grouped_gate_up(const void *raw,
 				   id<MTLBuffer> sorted_act,
 				   uint32_t d_model,
 				   uint32_t d_ff_exp,
-				   MatmulPath matmul_path)
+				   MatmulPath matmul_path,
+				   uint32_t /*max_sorted_rows*/)
 {
 	const auto *st = static_cast<const MlxMetalState *>(raw);
 	if (!st || enc == nil || sorted_x == nil || tile_map == nil || indirect_args == nil ||
@@ -1669,7 +1673,8 @@ int mlx_encode_moe_grouped_down(const void *raw,
 				id<MTLBuffer> sorted_out,
 				uint32_t d_ff_exp,
 				uint32_t d_model,
-				MatmulPath matmul_path)
+				MatmulPath matmul_path,
+				uint32_t /*max_sorted_rows*/)
 {
 	const auto *st = static_cast<const MlxMetalState *>(raw);
 	if (!st || enc == nil || sorted_act == nil || tile_map == nil || indirect_args == nil ||
@@ -2331,7 +2336,8 @@ int fp8_encode_moe_grouped_gate_up(const void *raw,
 				   id<MTLBuffer> sorted_act,
 				   uint32_t d_model,
 				   uint32_t d_ff_exp,
-				   MatmulPath matmul_path)
+				   MatmulPath matmul_path,
+				   uint32_t /*max_sorted_rows*/)
 {
 	const auto *st = static_cast<const Fp8MetalState *>(raw);
 	if (!st || enc == nil || sorted_x == nil || tile_map == nil || indirect_args == nil ||
@@ -2414,7 +2420,8 @@ int fp8_encode_moe_grouped_down(const void *raw,
 				id<MTLBuffer> sorted_out,
 				uint32_t d_ff_exp,
 				uint32_t d_model,
-				MatmulPath matmul_path)
+				MatmulPath matmul_path,
+				uint32_t /*max_sorted_rows*/)
 {
 	const auto *st = static_cast<const Fp8MetalState *>(raw);
 	if (!st || enc == nil || sorted_act == nil || tile_map == nil || indirect_args == nil ||
@@ -2491,16 +2498,19 @@ MetalQuantRegistry::MetalQuantRegistry()
 	auto fs = std::make_unique<Fp8MetalState>();
 	std::unique_ptr<void, void (*)(void *)> es(exl3_metal_state_create(), &exl3_metal_state_destroy);
 	std::unique_ptr<void, void (*)(void *)> f4(metal_fp4_state_create(), &metal_fp4_state_destroy);
+	std::unique_ptr<void, void (*)(void *)> fq(metal_fitq_state_create(), &metal_fitq_state_destroy);
 	ggml_state_ = gs.release();
 	mlx_state_  = ms.release();
 	fp8_state_  = fs.release();
 	exl3_state_ = es.release();
 	fp4_state_  = f4.release();
+	fitq_state_ = fq.release();
 	entries_[count_++] = Entry{kGgmlMetalOps, ggml_state_};
 	entries_[count_++] = Entry{kMlxMetalOps,  mlx_state_};
 	entries_[count_++] = Entry{kFp8MetalOps,  fp8_state_};
 	entries_[count_++] = Entry{exl3_metal_ops(), exl3_state_};
 	entries_[count_++] = Entry{metal_fp4_quant_ops(), fp4_state_};
+	entries_[count_++] = Entry{metal_fitq_quant_ops(), fitq_state_};
 }
 
 MetalQuantRegistry::~MetalQuantRegistry()
@@ -2513,11 +2523,13 @@ MetalQuantRegistry::~MetalQuantRegistry()
 	delete static_cast<Fp8MetalState *>(fp8_state_);
 	exl3_metal_state_destroy(exl3_state_);
 	metal_fp4_state_destroy(fp4_state_);
+	metal_fitq_state_destroy(fitq_state_);
 	ggml_state_ = nullptr;
 	mlx_state_  = nullptr;
 	fp8_state_  = nullptr;
 	exl3_state_ = nullptr;
 	fp4_state_  = nullptr;
+	fitq_state_ = nullptr;
 }
 
 int MetalQuantRegistry::register_ops(const MetalQuantOps &ops, void *state)
@@ -2607,6 +2619,38 @@ bool MetalQuantRegistry::supports_grouped_moe(WeightFormat fmt) const
 {
 	const Entry *e = find_entry(fmt);
 	return e && e->ops.encode_moe_grouped_gate_up && e->ops.encode_moe_grouped_down;
+}
+
+bool MetalQuantRegistry::supports_grouped_moe_layer(const MetalExpertWeight &gate_w,
+						    const MetalExpertWeight &up_w,
+						    bool fused_gate_up,
+						    const MetalExpertWeight &down_w,
+						    uint32_t max_sorted_rows) const
+{
+	if (gate_w.format != down_w.format || (!fused_gate_up && gate_w.format != up_w.format))
+		return false;
+	const Entry *e = find_entry(gate_w.format);
+	if (!e || !e->ops.encode_moe_grouped_gate_up || !e->ops.encode_moe_grouped_down)
+		return false;
+	if (!e->ops.supports_grouped_moe_layer)
+		return true;
+	return e->ops.supports_grouped_moe_layer(e->state, gate_w, up_w, fused_gate_up,
+						 down_w, max_sorted_rows);
+}
+
+uint32_t MetalQuantRegistry::max_grouped_moe_rows(const MetalExpertWeight &gate_w,
+						  const MetalExpertWeight &up_w,
+						  bool fused_gate_up,
+						  const MetalExpertWeight &down_w,
+						  uint32_t d_model,
+						  uint32_t d_ff_exp) const
+{
+	if (!supports_grouped_moe_layer(gate_w, up_w, fused_gate_up, down_w))
+		return 0u;
+	const Entry *e = find_entry(gate_w.format);
+	if (!e->ops.max_grouped_moe_rows)
+		return 0u;
+	return e->ops.max_grouped_moe_rows(e->state, gate_w, up_w, fused_gate_up, down_w, d_model, d_ff_exp);
 }
 
 bool MetalQuantRegistry::supports_grouped_moe_situ(WeightFormat fmt) const
@@ -2725,7 +2769,8 @@ int MetalQuantRegistry::encode_moe_grouped_gate_up(id<MTLComputeCommandEncoder> 
 						   id<MTLBuffer> sorted_act,
 						   uint32_t d_model,
 						   uint32_t d_ff_exp,
-						   MatmulPath matmul_path) const
+						   MatmulPath matmul_path,
+						   uint32_t max_sorted_rows) const
 {
 	if (!fused_gate_up && gate_w.format != up_w.format)
 		return -ENOTSUP;
@@ -2734,7 +2779,8 @@ int MetalQuantRegistry::encode_moe_grouped_gate_up(id<MTLComputeCommandEncoder> 
 		return -ENOTSUP;
 	return e->ops.encode_moe_grouped_gate_up(e->state, enc, sorted_x, gate_w, up_w,
 						 fused_gate_up, tile_map, indirect_args,
-						 sorted_act, d_model, d_ff_exp, matmul_path);
+						 sorted_act, d_model, d_ff_exp, matmul_path,
+						 max_sorted_rows);
 }
 
 int MetalQuantRegistry::encode_moe_grouped_gate_up_situ(id<MTLComputeCommandEncoder> enc,
@@ -2768,14 +2814,15 @@ int MetalQuantRegistry::encode_moe_grouped_down(id<MTLComputeCommandEncoder> enc
 						id<MTLBuffer> sorted_out,
 						uint32_t d_ff_exp,
 						uint32_t d_model,
-						MatmulPath matmul_path) const
+						MatmulPath matmul_path,
+						uint32_t max_sorted_rows) const
 {
 	const Entry *e = find_entry(down_w.format);
 	if (!e || !e->ops.encode_moe_grouped_down)
 		return -ENOTSUP;
 	return e->ops.encode_moe_grouped_down(e->state, enc, sorted_act, down_w, tile_map,
 					      indirect_args, sorted_out, d_ff_exp, d_model,
-					      matmul_path);
+					      matmul_path, max_sorted_rows);
 }
 
 } /* namespace cinder */

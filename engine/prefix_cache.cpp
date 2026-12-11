@@ -17,6 +17,41 @@ namespace {
 
 using SteadyClock = std::chrono::steady_clock;
 
+/* Draft state an entry carries beyond the target trunk snapshot (see PrefixEntryNeeds). */
+struct DraftState {
+	bool sec     = false; /* non-empty secondary snapshot */
+	bool mtp_pri = false; /* MTP rows + boundary hidden state inside the primary snapshot */
+};
+
+DraftState draft_state_of(const PrefixCacheEntry &e)
+{
+	return DraftState{!e.secondary_snap.empty(), !e.primary_snap.mtp_boundary_h.empty()};
+}
+
+DraftState draft_state_of(const ColdIndexEntry &ce)
+{
+	return DraftState{ce.has_secondary, ce.has_mtp_primary};
+}
+
+bool meets_needs(PrefixEntryNeeds needs, DraftState s)
+{
+	switch (needs) {
+	case PrefixEntryNeeds::Secondary:
+		return s.sec;
+	case PrefixEntryNeeds::MtpPrimary:
+		return s.mtp_pri;
+	case PrefixEntryNeeds::Primary:
+		break;
+	}
+	return true;
+}
+
+/* True when `other` holds every piece of draft state `self` holds (so it can stand in for it). */
+bool covers(DraftState other, DraftState self)
+{
+	return (!self.sec || other.sec) && (!self.mtp_pri || other.mtp_pri);
+}
+
 size_t compute_match_len(const std::vector<int32_t> &key_tokens,
 			 const std::vector<int32_t> &prompt_ids,
 			 bool is_hybrid,
@@ -95,7 +130,7 @@ PrefixCache::PrefixCache(const PrefixCacheConfig &cfg, std::string *disk_err)
 
 uint32_t PrefixCache::peek_best_match_len(const std::vector<int32_t> &prompt_ids,
 					  bool is_hybrid,
-					  bool require_secondary) const
+					  PrefixEntryNeeds needs) const
 {
 	std::lock_guard<std::mutex> lk(mu_);
 	if (!enabled() || prompt_ids.size() < 2u)
@@ -105,7 +140,7 @@ uint32_t PrefixCache::peek_best_match_len(const std::vector<int32_t> &prompt_ids
 	size_t ram_len = 0u;
 
 	for (const auto &slot : entries_) {
-		if (require_secondary && slot.entry->secondary_snap.empty())
+		if (!meets_needs(needs, draft_state_of(*slot.entry)))
 			continue;
 		const size_t m = compute_match_len(slot.entry->tokens, prompt_ids, is_hybrid, max_usable, ram_len);
 		if (m > ram_len)
@@ -114,7 +149,7 @@ uint32_t PrefixCache::peek_best_match_len(const std::vector<int32_t> &prompt_ids
 	size_t best_len = ram_len;
 	if (disk_ && disk_->is_open()) {
 		for (const auto &ce : cold_index_) {
-			if (require_secondary && !ce.has_secondary)
+			if (!meets_needs(needs, draft_state_of(ce)))
 				continue;
 			const size_t m = compute_match_len(ce.tokens, prompt_ids, is_hybrid, max_usable, best_len);
 			if (m > best_len &&
@@ -129,7 +164,7 @@ std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
 	const std::vector<int32_t> &prompt_ids,
 	bool is_hybrid,
 	uint32_t &out_match_len,
-	bool require_secondary)
+	PrefixEntryNeeds needs)
 {
 	out_match_len = 0u;
 	if (!enabled() || prompt_ids.size() < 2u)
@@ -154,7 +189,7 @@ std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
 			start_disk_gen  = clear_disk_gen_;
 
 			for (const auto &slot : entries_) {
-				if (require_secondary && slot.entry->secondary_snap.empty())
+				if (!meets_needs(needs, draft_state_of(*slot.entry)))
 					continue;
 				const size_t m = compute_match_len(slot.entry->tokens, prompt_ids, is_hybrid,
 								   max_usable, ram_len);
@@ -168,7 +203,7 @@ std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
 				size_t best_cold_idx = cold_index_.size();
 				size_t best_cold_len = ram_len; /* RAM wins on ties to avoid disk I/O */
 				for (size_t i = 0u; i < cold_index_.size(); ++i) {
-					if (require_secondary && !cold_index_[i].has_secondary)
+					if (!meets_needs(needs, draft_state_of(cold_index_[i])))
 						continue;
 					if (std::find(skipped_cold.begin(), skipped_cold.end(),
 						      cold_index_[i].filename) != skipped_cold.end())
@@ -201,9 +236,11 @@ std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
 		StateSnapshot pri, sec;
 		bool is_corrupt = false;
 		const int grc = disk_->get(cold_filename, cold_tokens, pri, sec, is_corrupt);
-		if (grc != 0 || pri.empty() || (require_secondary && sec.empty())) {
+		const bool lacks_needs = !pri.empty() &&
+					 !meets_needs(needs, DraftState{!sec.empty(), !pri.mtp_boundary_h.empty()});
+		if (grc != 0 || pri.empty() || lacks_needs) {
 			skipped_cold.push_back(cold_filename);
-			if (grc == -ENOENT || is_corrupt || (grc == 0 && (pri.empty() || (require_secondary && sec.empty())))) {
+			if (grc == -ENOENT || is_corrupt || (grc == 0 && (pri.empty() || lacks_needs))) {
 				std::lock_guard<std::mutex> lk(mu_);
 				erase_cold_filenames_locked({cold_filename});
 			}
@@ -228,13 +265,27 @@ std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
 				bool replaced = false;
 				for (auto &slot : entries_) {
 					if (slot.entry->tokens == promoted->tokens) {
-						cur_bytes_ -= slot.bytes;
-						slot.entry            = promoted;
-						slot.last_used_seq    = ++use_clock_;
-						slot.bytes            = new_bytes;
-						slot.dirty            = !still_on_disk;
-						slot.disk_hit_pending = true;
-						cur_bytes_ += new_bytes;
+						const PrefixCacheEntry &old = *slot.entry;
+						bool merged_richer = false;
+						if (promoted->secondary_snap.empty() && !old.secondary_snap.empty()) {
+							promoted->secondary_snap = old.secondary_snap;
+							merged_richer = true;
+						}
+						if (promoted->primary_snap.mtp_boundary_h.empty() &&
+						    !old.primary_snap.mtp_boundary_h.empty()) {
+							promoted->primary_snap = old.primary_snap;
+							merged_richer = true;
+						}
+						const size_t merged_bytes = promoted->byte_size();
+						if (merged_bytes <= max_bytes_) {
+							cur_bytes_ -= slot.bytes;
+							slot.entry            = promoted;
+							slot.last_used_seq    = ++use_clock_;
+							slot.bytes            = merged_bytes;
+							slot.dirty            = merged_richer || !still_on_disk;
+							slot.disk_hit_pending = true;
+							cur_bytes_ += merged_bytes;
+						}
 						replaced = true;
 						break;
 					}
@@ -261,7 +312,7 @@ std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
 	std::shared_ptr<const PrefixCacheEntry> ram_entry;
 	size_t ram_len = 0u;
 	for (const auto &slot : entries_) {
-		if (require_secondary && slot.entry->secondary_snap.empty())
+		if (!meets_needs(needs, draft_state_of(*slot.entry)))
 			continue;
 		const size_t m = compute_match_len(slot.entry->tokens, prompt_ids, is_hybrid, max_usable, ram_len);
 		if (m > ram_len) {
@@ -327,12 +378,18 @@ void PrefixCache::insert(std::vector<int32_t> tokens,
 		/* Replace existing entry with identical token prefix if already present */
 		for (size_t i = 0u; i < entries_.size(); i++) {
 			if (entries_[i].entry->tokens == entry->tokens) {
-				/* Preserve existing non-empty secondary_snap (e.g. Option 2 speculative
-				 * draft/MTP state) when a batched target-only turn re-inserts the same key. */
-				if (entry->secondary_snap.empty() && !entries_[i].entry->secondary_snap.empty()) {
-					entry->secondary_snap = entries_[i].entry->secondary_snap;
-					new_bytes = entry->byte_size();
-				}
+				const PrefixCacheEntry &old = *entries_[i].entry;
+				/*
+				 * A batched target-only turn re-inserting the same key must not drop the draft state of a
+				 * speculative checkpoint: the secondary snapshot (draft backend or separate MTP block) and, when
+				 * the MTP block lives on the target backend, the MTP rows and boundary hidden state inside the
+				 * primary snapshot. The trunk part of both snapshots is identical at the same token boundary.
+				 */
+				if (entry->secondary_snap.empty() && !old.secondary_snap.empty())
+					entry->secondary_snap = old.secondary_snap;
+				if (entry->primary_snap.mtp_boundary_h.empty() && !old.primary_snap.mtp_boundary_h.empty())
+					entry->primary_snap = old.primary_snap;
+				new_bytes = entry->byte_size();
 				if (new_bytes > max_bytes_)
 					return;
 				Slot slot{std::move(entry), ++use_clock_, new_bytes,
@@ -379,6 +436,7 @@ void PrefixCache::evict_if_needed_locked(
 
 bool PrefixCache::is_superseded_locked(const std::vector<int32_t> &tokens,
 				       bool has_secondary,
+				       bool has_mtp_primary,
 				       const PrefixCacheEntry *self_ptr,
 				       bool persisted_only) const
 {
@@ -387,12 +445,13 @@ bool PrefixCache::is_superseded_locked(const std::vector<int32_t> &tokens,
 	if (is_hybrid_ || history_spacing_ == 0u || tokens.empty())
 		return false;
 
-	auto supersedes = [&](const std::vector<int32_t> &other, bool other_has_sec) -> bool {
+	const DraftState self_state{has_secondary, has_mtp_primary};
+	auto supersedes = [&](const std::vector<int32_t> &other, DraftState other_state) -> bool {
 		if (other.size() <= tokens.size())
 			return false;
 		if ((other.size() - tokens.size()) >= static_cast<size_t>(history_spacing_))
 			return false;
-		if (has_secondary && !other_has_sec)
+		if (!covers(other_state, self_state))
 			return false;
 		return std::equal(tokens.begin(), tokens.end(), other.begin());
 	};
@@ -401,12 +460,12 @@ bool PrefixCache::is_superseded_locked(const std::vector<int32_t> &tokens,
 		for (const auto &slot : entries_) {
 			if (slot.entry.get() == self_ptr)
 				continue;
-			if (supersedes(slot.entry->tokens, !slot.entry->secondary_snap.empty()))
+			if (supersedes(slot.entry->tokens, draft_state_of(*slot.entry)))
 				return true;
 		}
 	}
 	for (const auto &ce : cold_index_) {
-		if (supersedes(ce.tokens, ce.has_secondary))
+		if (supersedes(ce.tokens, draft_state_of(ce)))
 			return true;
 	}
 	return false;
@@ -475,19 +534,19 @@ void PrefixCache::spill_victims(
 	for (const auto &v : victims) {
 		if (!v || v->tokens.empty() || v->primary_snap.empty())
 			continue;
-		const bool has_sec = !v->secondary_snap.empty();
+		const DraftState vs = draft_state_of(*v);
 		std::string existing_cold_file;
 		{
 			std::lock_guard<std::mutex> lk(mu_);
 			if (clear_disk_gen_ != start_disk_gen)
 				return;
-			/* Avoid overwriting an equivalent or secondary-bearing SSD copy. */
+			/* Avoid overwriting an equivalent or draft-state-bearing SSD copy. */
 			if (const ColdIndexEntry *ce = find_cold_exact_locked(v->tokens)) {
-				if (!has_sec || ce->has_secondary)
+				if (covers(draft_state_of(*ce), vs))
 					existing_cold_file = ce->filename;
 			}
 			if (existing_cold_file.empty() &&
-			    is_superseded_locked(v->tokens, has_sec, v.get(), /*persisted_only=*/false))
+			    is_superseded_locked(v->tokens, vs.sec, vs.mtp_pri, v.get(), /*persisted_only=*/false))
 				continue;
 		}
 		if (!existing_cold_file.empty()) {
@@ -570,7 +629,7 @@ size_t PrefixCache::flush_to_disk(uint32_t deadline_ms)
 			lock_budget_ms = static_cast<uint32_t>(std::min<int64_t>(rem, 2000));
 		}
 
-		const bool has_sec = !cand.entry->secondary_snap.empty();
+		const DraftState cs = draft_state_of(*cand.entry);
 		std::string existing_cold_file;
 		{
 			std::lock_guard<std::mutex> lk(mu_);
@@ -578,7 +637,7 @@ size_t PrefixCache::flush_to_disk(uint32_t deadline_ms)
 				break;
 			/* Skip redundant write / preserve existing secondary-bearing SSD file. */
 			if (const ColdIndexEntry *ce = find_cold_exact_locked(cand.entry->tokens)) {
-				if (!has_sec || ce->has_secondary) {
+				if (covers(draft_state_of(*ce), cs)) {
 					existing_cold_file = ce->filename;
 					for (auto &slot : entries_) {
 						if (slot.entry.get() == cand.entry.get()) {
@@ -591,7 +650,7 @@ size_t PrefixCache::flush_to_disk(uint32_t deadline_ms)
 			/* During flush, only count ALREADY-PERSISTED SSD entries as superseders, and do
 			 * NOT clear dirty on skipped entries so they can still persist if a superseder fails. */
 			if (existing_cold_file.empty() &&
-			    is_superseded_locked(cand.entry->tokens, has_sec, cand.entry.get(),
+			    is_superseded_locked(cand.entry->tokens, cs.sec, cs.mtp_pri, cand.entry.get(),
 						 /*persisted_only=*/true)) {
 				continue;
 			}

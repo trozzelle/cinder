@@ -750,7 +750,10 @@ void test_router_config_syntax_and_types()
 			    "4: 'mode' must be auto, single-cpu, single-metal, single-hip, layer-split, expert-split, speculative or prefill-decode");
 	expect_config_error(fx, one_model + "kv_type = \"f32\"\n", -EINVAL, "4: 'kv_type' must be f16, q8_0 or q4_0");
 	expect_config_error(fx, one_model + "first_gpu = \"tpu\"\n", -EINVAL, "4: 'first_gpu' must be cpu, metal or hip");
-	expect_config_error(fx, one_model + "draft_mode = \"x\"\n", -EINVAL, "4: 'draft_mode' must be external or mtp");
+	expect_config_error(fx, one_model + "draft_mode = \"x\"\n", -EINVAL,
+			    "4: 'draft_mode' must be external or mtp (dflash2 router profiles are not supported yet)");
+	expect_config_error(fx, one_model + "draft_mode = \"dflash2\"\n", -EINVAL,
+			    "4: 'draft_mode' must be external or mtp (dflash2 router profiles are not supported yet)");
 	expect_config_error(fx, one_model + "matmul_path = \"x\"\n", -EINVAL,
 			    "4: 'matmul_path' must be auto, scalar, wmma or mpp");
 	expect_config_error(fx, one_model + "reasoning_format = \"x\"\n", -EINVAL,
@@ -886,6 +889,20 @@ void test_router_config_forbidden_extra_args()
 					    "': set it with the '" + p.second + "' key instead");
 	}
 
+	/* Drafter flags cannot bypass the router's draft_mode validation (dflash2 is refused). */
+	const std::pair<const char *, const char *> drafter_keyed[] = {
+		{"--draft-mode", "draft_mode"},
+		{"--draft-model", "draft_model"},
+		{"--mtp-model", "mtp_model"},
+	};
+	for (const auto &p : drafter_keyed) {
+		expect_config_error(fx, with_args(std::string("[\"") + p.first + "=dflash2\"]"), -EINVAL,
+				    std::string("4: extra_args must not contain '") + p.first +
+					    "': set it with the '" + p.second + "' key instead");
+	}
+	expect_config_error(fx, with_args("[\"--dflash2-model\", \"x\"]"), -EINVAL,
+			    "4: extra_args must not contain '--dflash2-model': the router owns this flag");
+
 	/* Control characters (escaped, since raw ones are TOML errors) cannot smuggle a flag past the
 	 * check above - an escaped NUL is refused by the parser already. */
 	expect_config_error(fx, with_args("[\"--wire-f32\", \"--mode\\t\", \"single-hip\"]"), -EINVAL,
@@ -895,7 +912,7 @@ void test_router_config_forbidden_extra_args()
 	expect_config_error(fx, with_args("[\"--mode\\u0000x\", \"single-hip\"]"), -EINVAL,
 			    "4: NUL (\\u0000) is not allowed in strings");
 
-	/* Flags without a dedicated key pass through. */
+	/* Flags without a dedicated key pass through (speculative placement included). */
 	RouterConfig cfg;
 	std::string  err;
 	CHECK(fx.load(with_args("[\"--no-hip-graph\", \"--prefill-chunk\", \"256\", \"--draft-gpu\", \"metal\"]"),

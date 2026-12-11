@@ -36,6 +36,19 @@ struct PrefixCacheEntry {
 	}
 };
 
+/*
+ * State an entry has to carry before a restoring slot can reuse it. Every entry holds the target's primary snapshot;
+ * speculative requests need more:
+ *   - Secondary:  a non-empty secondary snapshot (the draft backend, or the second half of a layer split);
+ *   - MtpPrimary: a primary snapshot that also holds the MTP block's KV rows and the boundary hidden state, because the
+ *                 MTP block lives on the target backend (draft_gpu == target_gpu) and there is no secondary snapshot.
+ */
+enum class PrefixEntryNeeds : uint8_t {
+	Primary    = 0,
+	Secondary  = 1,
+	MtpPrimary = 2,
+};
+
 struct PrefixCacheConfig {
 	uint32_t         max_slots             = 4u;
 	size_t           max_bytes             = 4096ull * 1024ull * 1024ull;
@@ -59,7 +72,7 @@ public:
 	 */
 	uint32_t peek_best_match_len(const std::vector<int32_t> &prompt_ids,
 				     bool is_hybrid,
-				     bool require_secondary = false) const;
+				     PrefixEntryNeeds needs = PrefixEntryNeeds::Primary) const;
 
 	/*
 	 * Find the longest reusable cached prefix strictly shorter than prompt_ids.size()
@@ -75,12 +88,15 @@ public:
 	 *   states match the checkpoint boundary bit-for-bit.
 	 * - Pure full-attention models (is_hybrid == false): also allows partial
 	 *   prefix matches of length M <= min(entry.tokens.size(), prompt_ids.size() - 1).
+	 *
+	 * Entries (RAM or SSD) that lack the state `needs` names are skipped, so an older complete entry wins over a
+	 * longer one that a target-only turn saved.
 	 */
 	std::shared_ptr<const PrefixCacheEntry> find_best_match(
 		const std::vector<int32_t> &prompt_ids,
 		bool is_hybrid,
 		uint32_t &out_match_len,
-		bool require_secondary = false);
+		PrefixEntryNeeds needs = PrefixEntryNeeds::Primary);
 
 	void record_hit(const std::shared_ptr<const PrefixCacheEntry> &entry,
 			uint32_t saved_tokens);
@@ -90,6 +106,8 @@ public:
 	 * Insert or update a snapshot at exact token boundary `tokens`.
 	 * Enforces LRU eviction by slot count and byte budget; evicted dirty
 	 * entries are spilled to SSD if disk caching is enabled and not superseded.
+	 * Re-inserting an existing key keeps the draft state (secondary snapshot, MTP rows and boundary hidden state
+	 * of the primary snapshot) the new snapshot lacks.
 	 */
 	void insert(std::vector<int32_t> tokens,
 		    StateSnapshot primary_snap,
@@ -138,6 +156,7 @@ private:
 	void evict_if_needed_locked(std::vector<std::shared_ptr<const PrefixCacheEntry>> &dirty_victims);
 	bool is_superseded_locked(const std::vector<int32_t> &tokens,
 				  bool has_secondary,
+				  bool has_mtp_primary,
 				  const PrefixCacheEntry *self_ptr,
 				  bool persisted_only) const;
 	const ColdIndexEntry *find_cold_exact_locked(const std::vector<int32_t> &tokens) const;

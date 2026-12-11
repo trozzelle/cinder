@@ -230,6 +230,18 @@ enum class MatmulPath : uint32_t {
 	Mpp    = 3,
 };
 
+/*
+ * HeadScreen (exact 2-stage LM-head pruning) policy:
+ *   Auto - build the index only for large vocabularies (>= 64k rows).
+ *   On   - build it for any vocabulary the structural checks admit.
+ *   Off  - never build it.
+ */
+enum class HeadScreenMode : uint32_t {
+	Auto = 0,
+	On   = 1,
+	Off  = 2,
+};
+
 inline const char *matmul_path_name(MatmulPath p)
 {
 	switch (p) {
@@ -244,6 +256,26 @@ inline const char *matmul_path_name(MatmulPath p)
 /* Below this many tokens, decode-shaped batches stay on the GEMV / scalar paths. */
 inline constexpr uint32_t kWmmaMinTokens     = 8u;
 inline constexpr uint32_t kMoeGroupMinTokens = 8u;
+/*
+ * Floor of the --fast-prefill threshold: the lossy INT8-activation kernels never run for fewer token rows than this,
+ * which is more than a batched decode (kMaxBatchSlots rows) and the default speculative verify window. Schedulers raise
+ * the threshold above wider verify passes (set_fast_prefill).
+ */
+inline constexpr uint32_t kFastPrefillMinTokens = 64u;
+static_assert(kFastPrefillMinTokens > kMaxBatchSlots, "batched decode rows must stay on FP16");
+
+/* Maximum k supported by CompactLogitRow GPU-to-CPU handoff. */
+inline constexpr uint32_t kCompactLogitMaxK = 256u;
+
+/* Compact top-k logit row returned by final_norm_and_lm_head_topk() so decode
+ * and small-batch speculative verify avoid shipping the full [M, V] FP32
+ * logit tensor across Thunderbolt 5. Ordered descending by logit (ties broken
+ * by ascending token ID); entries at idx >= count are sentinel (-1, -INFINITY). */
+struct CompactLogitRow {
+	uint32_t count = 0u;
+	int32_t  ids[kCompactLogitMaxK]{};
+	float    logits[kCompactLogitMaxK]{};
+};
 
 class ComputeBackend {
 public:
@@ -260,6 +292,14 @@ public:
 
 	/* Largest single device buffer the runtime allows (Metal maxBufferLength) in bytes; 0 when unknown. */
 	virtual uint64_t max_buffer_length() const { return 0u; }
+
+	/*
+	 * Largest prefill chunk (tokens per forward pass) whose token-grouped MoE launches stay inside this
+	 * backend's fixed quantized-format scratch for the loaded model; 0 when unbounded or no grouped MoE
+	 * path applies. Valid after load_model(). A larger chunk makes the grouped kernels return -ENOTSUP, so
+	 * the layer runs token by token; auto chunk sizing clamps to this.
+	 */
+	virtual uint32_t max_grouped_moe_prefill_tokens() const { return 0u; }
 
 	/*
 	 * Upload weights for layers [layer_start, layer_end), plus token_embd if
@@ -500,6 +540,18 @@ public:
 					   bool last_token_only,
 					   float *logits_out) = 0;
 
+	/* Optional exact top-k variant of final_norm_and_lm_head(): computes
+	 * exact top_k (1 <= top_k <= kCompactLogitMaxK) logits and token IDs on
+	 * device (breaking ties by lowest token ID) into out_rows[0..out_tokens).
+	 * Returns -ENOTSUP when not supported or disabled for the loaded model,
+	 * allowing the caller to fall back cleanly to final_norm_and_lm_head(). */
+	virtual int final_norm_and_lm_head_topk(uint32_t /*n_tokens*/,
+						bool /*last_token_only*/,
+						uint32_t /*top_k*/,
+						CompactLogitRow * /*out_rows*/) {
+		return -ENOTSUP;
+	}
+
 	/*
 	 * Final normalized hidden states for embeddings: runs the same output RMSNorm (or the mHC / Inkling 2
 	 * depth head plus output norm) as final_norm_and_lm_head() over all n_tokens rows of the backend's
@@ -704,6 +756,19 @@ public:
 	 * switching a HIP backend off destroys every graph it recorded and keeps its decode on the eager launches.
 	 */
 	virtual void set_hip_graph_enabled(bool /*enabled*/) {}
+	virtual void set_head_screen_mode(HeadScreenMode /*mode*/) {}
+	/*
+	 * Lossy INT8-activation matrix-core prefill (EngineOptions::fast_prefill) for forwards of at least `min_tokens`
+	 * token rows; 0 = off (exact FP16 activations). The scheduler passes a threshold above its widest verify pass, so
+	 * only prompt chunks take it. Backends without such kernels ignore it.
+	 */
+	virtual void set_fast_prefill(uint32_t /*min_tokens*/) {}
+	/*
+	 * Build the optional HeadScreen LM-head index staged by load_model. DualGpuEngine calls it once, after every
+	 * required allocation (weights, KV pool) exists; the backend skips it unless free VRAM still covers the index plus
+	 * `reserve_bytes` (the engine's not-yet-allocated scratch).
+	 */
+	virtual void prepare_head_screen(uint64_t /*reserve_bytes*/) {}
 
 	/*
 	 * Optional mechanistic interpretability capture & intervention seams (cinder::scope).
@@ -727,6 +792,81 @@ public:
 	{
 		return -ENOTSUP;
 	}
+
+	/*
+	 * Native parallel block-diffusion DFlash2 drafter (slot-0-only, solo speculative decoding).
+	 *
+	 *   - load_dflash2_drafter(dir): loads a DFlash2DraftModel checkpoint directory next to the target model
+	 *     this backend already owns and registers the checkpoint's target_layer_ids as the active tap layers.
+	 *     Fails with -ENOTSUP when the backend has no DFlash2 path or the target's taps are unsupported (see
+	 *     set_hidden_tap_layers) and with -EINVAL for a checkpoint that does not fit the loaded target.
+	 *   - set_hidden_tap_layers(ids): selects the target layers whose hidden state every following
+	 *     slot-0 run_layer_range_slot() call captures into a per-call staging area ([n_tokens, n_taps * d_model],
+	 *     tap t of a row at columns [t * d_model, (t + 1) * d_model)). For a plain trunk, tap L is the residual
+	 *     after layer L. For an MhcVariant::Qwen4Exp trunk (cfg.has_mhc() && !cfg.is_glm5()), tap L is the d_model-wide
+	 *     attention-stage hyper-connection readout (`mixed_out` of hc_attn) at the entry of layer L + 1, as upstream
+	 *     SGLang captures it, so L + 1 < layer_end is required: L == n_layers - 1, a layer whose successor this
+	 *     backend does not own, and other mHC variants (GLM-5) return -ENOTSUP. The staging area replaces the previous
+	 *     call's. An empty list switches capture off (a loaded drafter stays loaded); a non-empty list must name
+	 *     owned layers and, when a drafter is loaded, equal its target_layer_ids.
+	 *   - commit_dflash2_taps(n): promotes the first n staged rows to drafter context and drops the rest (the
+	 *     rows of rejected drafts), so the next draft consumes exactly the accepted taps. Row i of the staging
+	 *     area sits at the absolute position pos + i of the run_layer_range_slot() call that produced it; a
+	 *     commit that does not continue the previous one restarts the drafter context at that position.
+	 *   - run_dflash2_draft_block(anchor, pos, max_drafts, ...): one parallel block-diffusion pass over
+	 *     [anchor, MASK x (B - 1)] with the anchor at absolute position pos (every earlier position's taps are
+	 *     committed). Returns min(max_drafts, B - 1) drafted token IDs; out_logits (optional) receives the
+	 *     [B - 1, vocab] draft logits. A failed call leaves the drafter state unchanged.
+	 *   - rollback_dflash2_kv(len): rewinds the drafter context to the absolute positions [0, len): rows at or
+	 *     beyond len are dropped and the next commit continues at len. A draft whose pos is not the end of the
+	 *     committed context starts from an empty one.
+	 *   - reset_dflash2_state(): forgets all context and staged rows (slot start / end); weights stay loaded.
+	 *   - dflash2_block_size(): B of the loaded drafter, 0 when none is loaded.
+	 *
+	 * Without a DFlash2 path the defaults below keep every call inert: load fails with -ENOTSUP, the
+	 * state-only calls (commit, rollback, reset) succeed as no-ops.
+	 */
+	virtual int load_dflash2_drafter(const std::string &dir, std::string *err = nullptr)
+	{
+		(void)dir;
+		if (err)
+			*err = "this backend has no DFlash2 drafter path";
+		return -ENOTSUP;
+	}
+	virtual int set_hidden_tap_layers(const std::vector<uint32_t> &layer_ids)
+	{
+		(void)layer_ids;
+		return -ENOTSUP;
+	}
+	virtual int run_dflash2_draft_block(int32_t anchor_token,
+					    uint32_t pos,
+					    uint32_t max_drafts,
+					    std::vector<int32_t> &out_tokens,
+					    std::vector<float> *out_logits = nullptr,
+					    std::string *err = nullptr)
+	{
+		(void)anchor_token;
+		(void)pos;
+		(void)max_drafts;
+		(void)out_logits;
+		out_tokens.clear();
+		if (err)
+			*err = "this backend has no DFlash2 drafter path";
+		return -ENOTSUP;
+	}
+	virtual int commit_dflash2_taps(uint32_t n_accepted_tokens)
+	{
+		(void)n_accepted_tokens;
+		return 0;
+	}
+	virtual int rollback_dflash2_kv(size_t new_kv_len, std::string *err = nullptr)
+	{
+		(void)new_kv_len;
+		(void)err;
+		return 0;
+	}
+	virtual int reset_dflash2_state() { return 0; }
+	virtual uint32_t dflash2_block_size() const { return 0u; }
 };
 
 std::unique_ptr<ComputeBackend> create_cpu_backend();

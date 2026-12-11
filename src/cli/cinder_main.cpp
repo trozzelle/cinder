@@ -143,7 +143,7 @@ std::vector<std::string> normalize_and_resolve_model_args(const InstallPaths &pa
 		return true;
 	};
 
-	static const char *const kModelFlags[] = {"--model", "-m", "--draft-model", "--mtp-model"};
+	static const char *const kModelFlags[] = {"--model", "-m", "--draft-model", "--mtp-model", "--dflash2-model"};
 	for (size_t i = 0u; i < out.size(); ++i) {
 		if (out[i] == "--")
 			break;

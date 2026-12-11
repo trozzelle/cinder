@@ -22,8 +22,10 @@
 #include "artifact_paths.h"
 #include "backend.h"
 #include "backend_state_coordinator.h"
+#include "dflash2_model.h"
 #include "ggml_dequant.h"
 #include "glm5_model.h"
+#include "head_screen.h"
 #include "hip_graph_cache.h"
 #include "hip_quant_ops.h"
 #include "mla_model.h"
@@ -35,6 +37,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -307,6 +310,16 @@ constexpr uint32_t kSplitKMinSeq      = 512u;
 constexpr uint32_t kHipSplitKTargetWg = 128u; /* 2x 64 R9700 CUs */
 constexpr uint32_t kHipFlashAttnTileQ = 64u; /* query rows per gqa_paged_flash_* workgroup */
 
+/*
+ * DFlash2 drafter limits (kDflash2MaxTopK matches r9700_ops.hip; kDflash2MaxKeys caps dynamic attention LDS).
+ * load_dflash2_drafter() refuses a checkpoint beyond them before it touches device state.
+ */
+constexpr uint32_t kDflash2MaxKeys     = 8208u; /* sliding_window + block_size ceiling for dynamic attention LDS */
+constexpr uint32_t kDflash2MaxBlock    = 16u;
+constexpr uint32_t kDflash2MaxTopK     = 32u;
+constexpr uint32_t kDflash2MaxHeadDim  = 256u;
+constexpr uint32_t kDflash2IngestChunk = 128u;  /* context rows one ingest pass projects through the drafter */
+
 /* Token-grouped MoE prefill: tile_m matches the 64x64 WMMA block, and moe_group_tokens (one 256-thread
  * workgroup, LDS counters) handles at most this many local experts. */
 constexpr uint32_t kMoeGroupTileM           = 64u;
@@ -427,7 +440,8 @@ inline uint32_t choose_split_k(uint32_t max_seq,
  * graph was keyed with.
  */
 struct GraphDecodeStep {
-	uint32_t n_splits = 1u;
+	uint32_t n_splits     = 1u;
+	uint32_t qsa_n_splits = 1u;
 };
 
 /* -------------------------------------------------------------------------- */
@@ -580,6 +594,78 @@ struct HipMtpWeights {
 	HipWeight       eh_proj;
 	HipMhcWeights   hc_head;
 	HipLayerWeights layer;
+};
+
+/*
+ * One DFlash2 drafter layer on the target's GPU: F32 norms / biases, dense F16 matrices, and the F32 context KV
+ * ring (absolute position p lives in slot p % kv_cap).
+ */
+struct HipDflash2Layer {
+	void     *input_ln_w = nullptr;
+	void     *post_ln_w  = nullptr;
+	HipWeight q_proj;
+	HipWeight k_proj;
+	HipWeight v_proj;
+	HipWeight o_proj;
+	void     *q_bias     = nullptr;
+	void     *k_bias     = nullptr;
+	void     *v_bias     = nullptr;
+	void     *o_bias     = nullptr;
+	void     *q_norm_w   = nullptr; /* float [head_dim] (absent: no per-head Q norm) */
+	void     *k_norm_w   = nullptr;
+	/*
+	 * DFlashGroupedConv around attention / the MLP (absent: no convolution): the F16 kernel projection
+	 * [2 * taps * groups, H] and the F32 base kernel [2, taps, H].
+	 */
+	HipWeight attn_conv_proj;
+	void     *attn_conv_base = nullptr;
+	HipWeight mlp_conv_proj;
+	void     *mlp_conv_base  = nullptr;
+	HipWeight gate_proj;
+	HipWeight up_proj;
+	HipWeight down_proj;
+	void     *ring_k     = nullptr; /* float [kv_cap, n_kv * head_dim] */
+	void     *ring_v     = nullptr;
+};
+
+/*
+ * A resident DFlash2 drafter: weights, KV rings and scratch. Every device allocation it owns is recorded in
+ * allocs, so a failed load or a reload frees exactly what it made.
+ */
+struct HipDflash2 {
+	bool                         loaded = false;
+	DFlash2Config                cfg;
+	uint32_t                     H = 0u, I = 0u, n_head = 0u, n_kv = 0u, head_dim = 0u, q_dim = 0u, kv_dim = 0u;
+	uint32_t                     B = 0u, V = 0u, kv_cap = 0u, n_taps = 0u;
+	uint32_t                     R = 0u;         /* selector rank */
+	uint32_t                     topk = 1u;      /* candidates per draft position (1 = plain argmax, no selector) */
+	uint32_t                     ks = 0u;        /* DFlashGroupedConv taps (0 = no conv) */
+	uint32_t                     group_size = 0u;
+	bool                         has_selector = false;
+	bool                         own_embed    = false; /* the checkpoint ships embed_tokens; else the target's embedding */
+	bool                         own_head     = false; /* the checkpoint ships lm_head; else the target's */
+	bool                         head_2b      = false; /* own lm_head scored through the 2-bit draft plane */
+	HipWeight                    fc;                   /* [H, n_taps * d_model] */
+	void                        *fc_b          = nullptr;
+	void                        *hidden_norm_w = nullptr;
+	void                        *norm_w        = nullptr;
+	std::vector<HipDflash2Layer> layers;
+	HipWeight                    embed;                /* own embedding table [V rows, H] */
+	HipWeight                    head;                 /* own dense lm_head [V rows, H] (own_head && !head_2b) */
+	void                        *head_codes2   = nullptr; /* uint32 [H / 16, V] 2-bit draft plane */
+	void                        *head_scales2  = nullptr; /* fp16 [H / 128, V] */
+	HipWeight                    sel_proj;             /* [R, H] */
+	void                        *pred_cb       = nullptr; /* fp16 [selector vocab, R] */
+	void                        *succ_cb       = nullptr;
+	/* scratch (one draft block / one ingest chunk) */
+	void *x = nullptr, *xn = nullptr, *xc = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *attn = nullptr;
+	void *proj = nullptr, *conv = nullptr, *craw = nullptr, *gate = nullptr, *up = nullptr, *out_h = nullptr;
+	void *logits = nullptr, *proj_h = nullptr, *topk_ids = nullptr, *topk_unary = nullptr;
+	void *out_tok = nullptr, *tok_ids = nullptr;
+	void *ctx_raw = nullptr, *ctx_proj = nullptr, *ctx_k = nullptr, *ctx_v = nullptr;
+	std::vector<void *>          allocs;
+	std::vector<int32_t>         host_tok_ids;
+	std::vector<int32_t>         host_out_tok;
 };
 
 struct HipLayerState {
@@ -751,6 +837,9 @@ public:
 		if (rc != 0)
 			return rc;
 
+		/* The DFlash2 drafter kernels are optional: an HSACO without them only loses the DFlash2 drafter. */
+		resolve_dflash2_kernels();
+
 		dummy_buf_           = alloc_zero_dev(16u);
 		batch_slots_buf_     = alloc_zero_dev(static_cast<size_t>(kMaxBatchSlots) * sizeof(uint32_t));
 		batch_positions_buf_ = alloc_zero_dev(static_cast<size_t>(kMaxBatchSlots) * sizeof(uint32_t));
@@ -775,6 +864,32 @@ public:
 	BackendKind kind() const override { return BackendKind::Hip; }
 	std::string device_name() const override { return device_name_; }
 	uint64_t total_vram_bytes() const override { return total_vram_bytes_; }
+
+	/*
+	 * Smallest per-layer bound of the quantized handlers' fixed grouped-MoE scratch, in tokens: above it a
+	 * layer's grouped launch returns -ENOTSUP and that layer runs token by token (HipQuantOps::max_grouped_moe_rows).
+	 */
+	uint32_t max_grouped_moe_prefill_tokens() const override
+	{
+		if (!moe_group_scratch_wanted())
+			return 0u;
+		uint32_t rows = 0u;
+		auto bound = [&](const HipLayerWeights &lw) {
+			if (!moe_layer_supports_grouped(lw))
+				return;
+			const HipExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
+			const HipExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
+			const uint32_t r = quant_registry_.max_grouped_moe_rows(
+				gate_w, up_w, lw.moe_fused_gate_up, lw.ffn_down_exps, cfg_.d_model, cfg_.d_ff_expert);
+			if (r != 0u)
+				rows = (rows == 0u) ? r : std::min(rows, r);
+		};
+		for (const auto &layer : layers_)
+			bound(layer);
+		if (mtp_.loaded)
+			bound(mtp_.layer);
+		return (rows == 0u) ? 0u : std::max<uint32_t>(1u, rows / std::max<uint32_t>(1u, cfg_.n_experts_used));
+	}
 
 	/*
 	 * HIP has no Metal 4 MPP path: Auto, Scalar and Wmma are accepted (Auto resolves to the RDNA 4
@@ -806,6 +921,18 @@ public:
 		graph_requested_ = enabled;
 		if (!enabled)
 			invalidate_graphs();
+	}
+
+	void set_head_screen_mode(HeadScreenMode mode) override
+	{
+		head_screen_mode_ = mode;
+	}
+
+	void set_fast_prefill(uint32_t min_tokens) override
+	{
+		/* Handlers take the INT8 kernels only from `min_tokens` token rows up (above any verify or batched-decode
+		 * width, chosen by the scheduler); 0 keeps FP16. */
+		fast_prefill_min_tokens_ = min_tokens;
 	}
 
 	const struct macrdna_metal_hip_fns *hip_alloc_fns() const override
@@ -890,18 +1017,16 @@ public:
 		min_qsa_kpool_       = manifest.min_qsa_kpool;
 		max_d_ff_            = manifest.max_d_ff;
 		max_d_ff_shared_     = manifest.max_d_ff_shared;
-		ple_table_data_      = nullptr;
-		ple_table_type_      = GgmlType::Unknown;
-		ple_table_rows_      = 0u;
-		ple_table_row_bytes_ = 0u;
+		ple_table_.clear();
+		ple_table_shard_scratch_.clear();
 		ple_table_scale_     = 1.0f;
 
 		if (manifest.has_ple_table) {
-			ple_table_data_      = manifest.ple_table->data;
-			ple_table_type_      = manifest.ple_table->type;
-			ple_table_rows_      = manifest.ple_table->dims[1];
-			ple_table_row_bytes_ = manifest.ple_table_row_bytes;
-			ple_table_scale_     = manifest.ple_table_scale;
+			rc = load_ple_sharded_table_from_store(gguf, manifest, cfg_.ple_head_dim,
+							       ple_table_, ple_table_shard_scratch_);
+			if (rc != 0)
+				goto fail;
+			ple_table_scale_ = manifest.ple_table_scale;
 		}
 
 		if (manifest.has_embed) {
@@ -1068,6 +1193,7 @@ public:
 			}
 			state_coord_.configure(std::move(geom));
 		}
+		stage_head_screen(manifest, gguf);
 
 		return 0;
 
@@ -1311,17 +1437,18 @@ public:
 		const size_t total_floats = n_ple_layers * static_cast<size_t>(scratch_tokens_) * emb_dim;
 		host_ple_emb_.assign(total_floats, 0.0f);
 
-		if (ple_table_data_ && ple_table_rows_ > 0u) {
+		if (ple_table_.valid()) {
 			for (size_t pl_idx = 0; pl_idx < n_ple_layers; pl_idx++) {
 				float *layer_dst = host_ple_emb_.data() +
 						   pl_idx * static_cast<size_t>(scratch_tokens_) * emb_dim;
 				for (uint32_t t = 0u; t < n_items; t++) {
 					if (scope_disable_lookup_item(t))
 						continue;
-					rc = gather_ple_ngram_embeddings(
+					rc = gather_ple_ngram_embeddings_table(
 						cfg_, ple_token_history_slots_[items[t].slot_id],
-						items[t].pos, 1u, pl_idx, ple_table_type_, ple_table_data_,
-						ple_table_rows_, ple_table_row_bytes_, ple_table_scale_,
+						items[t].pos, 1u, pl_idx,
+						ple_table_,
+						ple_table_scale_,
 						layer_dst + static_cast<size_t>(t) * emb_dim);
 					if (rc != 0)
 						return rc;
@@ -1429,9 +1556,16 @@ public:
 		if (want_scope)
 			scope_prepare_step(n_tokens, /*batched=*/false);
 		h_nextn_tokens_ = 0u;
-		if (!want_scope && graph_decode_eligible(layer_start, layer_end, n_tokens))
+		bool tap_capture = false;
+		int  trc         = d2_tap_begin(layer_start, layer_end, slot_id, pos, n_tokens, tap_capture);
+		if (trc != 0)
+			return trc;
+		if (!want_scope && !tap_capture && graph_decode_eligible(layer_start, layer_end, n_tokens))
 			return run_layers_graphed(layer_start, layer_end, slot_id, pos);
-		return run_layer_loop(layer_start, layer_end, pos, n_tokens, slot_id, nullptr, want_scope);
+		trc = run_layer_loop(layer_start, layer_end, pos, n_tokens, slot_id, nullptr, want_scope, tap_capture);
+		if (trc == 0 && tap_capture)
+			d2_stage_rows_ = n_tokens;
+		return trc;
 	}
 
 	int run_layer_range_batched(uint32_t layer_start,
@@ -1466,7 +1600,7 @@ public:
 			scope_prepare_step(n_items, /*batched=*/true);
 
 		/* A single item is a single-token decode: it replays as a graph like run_layer_range_slot does. */
-		if (!want_scope && n_items == 1u && graph_decode_eligible(layer_start, layer_end, 1u)) {
+		if (!want_scope && n_items == 1u && graph_decode_eligible(layer_start, layer_end, 1u, /*batched=*/true)) {
 			if (need_paged) {
 				int src = sync_block_tables();
 				if (src != 0)
@@ -1506,11 +1640,12 @@ public:
 		return 0;
 	}
 
-	int final_norm_and_lm_head(uint32_t n_tokens,
-				   bool last_token_only,
-				   float *logits_out) override
+	int prepare_lm_head_input(uint32_t n_tokens,
+				  bool last_token_only,
+				  uint32_t &out_tokens,
+				  void *&out_lm_in)
 	{
-		if (!has_head_ || !logits_out || n_tokens == 0u || !lm_head_.valid())
+		if (!has_head_ || n_tokens == 0u || !lm_head_.valid())
 			return -EINVAL;
 		const bool glm5_head = cfg_.is_glm5();
 		if ((!cfg_.has_mhc() || glm5_head) && !output_norm_w_)
@@ -1520,16 +1655,11 @@ public:
 		if (scratch_tokens_ < n_tokens || !hidden_buf_)
 			return -EINVAL;
 
-		const uint32_t first_t    = last_token_only ? (n_tokens - 1u) : 0u;
-		const uint32_t out_tokens = last_token_only ? 1u : n_tokens;
-		const size_t logits_bytes = static_cast<size_t>(out_tokens) *
-					    cfg_.vocab_size * sizeof(float);
+		const uint32_t first_t = last_token_only ? (n_tokens - 1u) : 0u;
+		out_tokens             = last_token_only ? 1u : n_tokens;
+		out_lm_in              = x_norm_buf_;
+		int rc                 = 0;
 
-		int rc = ensure_logits_buf(logits_bytes);
-		if (rc != 0)
-			return rc;
-
-		void *lm_in = x_norm_buf_;
 		if (glm5_head) {
 			/*
 			 * GLM-5.3 head: the mean of the hc streams, RMS-normalized. With an MTP block the normalized rows of every token
@@ -1547,7 +1677,7 @@ public:
 				return rc;
 			if (h_nextn_buf_) {
 				h_nextn_tokens_ = n_tokens;
-				lm_in = ptr_add_bytes(h_nextn_buf_, static_cast<size_t>(first_t) * cfg_.d_model * sizeof(float));
+				out_lm_in = ptr_add_bytes(h_nextn_buf_, static_cast<size_t>(first_t) * cfg_.d_model * sizeof(float));
 			}
 		} else if (cfg_.has_mhc()) {
 			/* Save pre-output_hc 4-stream residual for MTP */
@@ -1570,8 +1700,8 @@ public:
 			if (rc != 0)
 				return rc;
 			h_nextn_tokens_ = n_tokens;
-			lm_in = ptr_add_bytes(h_nextn_buf_,
-					      static_cast<size_t>(first_t) * cfg_.d_model * sizeof(float));
+			out_lm_in = ptr_add_bytes(h_nextn_buf_,
+						  static_cast<size_t>(first_t) * cfg_.d_model * sizeof(float));
 		} else {
 			rc = launch_rmsnorm(hidden_buf_, first_t * cfg_.d_model,
 					    output_norm_w_, x_norm_buf_,
@@ -1579,12 +1709,136 @@ public:
 			if (rc != 0)
 				return rc;
 		}
+		return 0;
+	}
+
+	int final_norm_and_lm_head(uint32_t n_tokens,
+				   bool last_token_only,
+				   float *logits_out) override
+	{
+		if (!logits_out)
+			return -EINVAL;
+		uint32_t out_tokens = 0u;
+		void    *lm_in      = nullptr;
+		int      rc         = prepare_lm_head_input(n_tokens, last_token_only, out_tokens, lm_in);
+		if (rc != 0)
+			return rc;
+
+		const size_t logits_bytes = static_cast<size_t>(out_tokens) *
+					    cfg_.vocab_size * sizeof(float);
+		rc = ensure_logits_buf(logits_bytes);
+		if (rc != 0)
+			return rc;
 
 		rc = launch_matmul(lm_in, out_tokens, lm_head_, nullptr, logits_buf_);
 		if (rc != 0)
 			return rc;
 
 		rc = memcpy_async(logits_out, logits_buf_, logits_bytes, kHipMemcpyDeviceToHost);
+		if (rc != 0)
+			return rc;
+
+		return sync();
+	}
+
+	/*
+	 * Compact top-k through the HeadScreen. The screen is an optional accelerator: any failure other than an invalid
+	 * request disables it for this backend (freeing its VRAM) and reports -ENOTSUP, so the caller re-runs the dense
+	 * LM head from the same hidden rows (prepare_lm_head_input only reads hidden_buf_).
+	 */
+	int final_norm_and_lm_head_topk(uint32_t n_tokens,
+					bool last_token_only,
+					uint32_t top_k,
+					CompactLogitRow *out_rows) override
+	{
+		const int rc = head_screen_topk(n_tokens, last_token_only, top_k, out_rows);
+		if (rc == 0 || rc == -ENOTSUP || rc == -EINVAL)
+			return rc;
+		std::fprintf(stderr, "cinder: HeadScreen top-k failed (%d); using the dense LM head from now on\n", rc);
+		(void)sync(); /* launches queued before the failure still read the index: drain before freeing it */
+		clear_head_screen_weights();
+		clear_head_screen_scratch();
+		return -ENOTSUP;
+	}
+
+	int head_screen_topk(uint32_t n_tokens,
+			     bool last_token_only,
+			     uint32_t top_k,
+			     CompactLogitRow *out_rows)
+	{
+		static_assert(sizeof(CompactLogitRow) == (1u + 256u + 256u) * sizeof(uint32_t));
+		static_assert(offsetof(CompactLogitRow, count) == 0u);
+		static_assert(offsetof(CompactLogitRow, ids) == sizeof(uint32_t));
+		static_assert(offsetof(CompactLogitRow, logits) ==
+			      sizeof(uint32_t) + 256u * sizeof(int32_t));
+
+		if (head_screen_mode_ == HeadScreenMode::Off || !head_screen_ready_ ||
+		    !quant_registry_.supports_matmul_blocks(lm_head_.format) ||
+		    top_k == 0u || top_k > kCompactLogitMaxK)
+			return -ENOTSUP;
+		if (!out_rows)
+			return -EINVAL;
+
+		uint32_t out_tokens = 0u;
+		void    *lm_in      = nullptr;
+		int      rc         = prepare_lm_head_input(n_tokens, last_token_only, out_tokens, lm_in);
+		if (rc != 0)
+			return rc;
+
+		const uint32_t V = cfg_.vocab_size;
+		const uint32_t K = cfg_.d_model;
+		const uint32_t B = (V + kHeadScreenBlockRows - 1u) / kHeadScreenBlockRows;
+		const uint32_t H = std::min<uint32_t>(kHeadScreenHotBlocks, B);
+
+		const size_t logits_bytes = static_cast<size_t>(out_tokens) *
+					    static_cast<size_t>(V) * sizeof(float);
+		rc = ensure_logits_buf(logits_bytes);
+		if (rc != 0)
+			return rc;
+		rc = ensure_head_screen_scratch(out_tokens, B, H);
+		if (rc != 0)
+			return rc;
+
+		rc = launch(fn_head_screen_4b_, B, out_tokens, 128u, 0u,
+			    lm_in, hs_codes4_buf_, hs_scales4_buf_, hs_enorm4_buf_,
+			    hs_bmax_buf_, hs_bub4_buf_, V, K);
+		if (rc != 0)
+			return rc;
+
+		rc = launch(fn_head_screen_mark_topk_, out_tokens, 1u, 256u, 0u,
+			    hs_bmax_buf_, hs_hot_flags_buf_, hs_hot_ids_buf_,
+			    hs_hot_cnt_buf_, B, H);
+		if (rc != 0)
+			return rc;
+
+		const HipQuantLaunchCtx lc = quant_launch_ctx();
+		rc = quant_registry_.launch_matmul_blocks(
+			lc, lm_in, out_tokens, lm_head_, hs_hot_logits_buf_, H * 128u, B,
+			hs_hot_flags_buf_, hs_hot_ids_buf_, hs_hot_cnt_buf_, H, true);
+		if (rc != 0)
+			return rc;
+
+		rc = launch(fn_head_screen_refine_2b_, B, out_tokens, 128u, 0u,
+			    lm_in, hs_codes4_buf_, hs_scales4_buf_, hs_codes2_buf_, hs_scales2_buf_,
+			    hs_enorm6_buf_, hs_bub4_buf_, hs_hot_flags_buf_, hs_hot_logits_buf_,
+			    hs_hot_cnt_buf_, hs_surv_flags_buf_, V, K, B, H, top_k);
+		if (rc != 0)
+			return rc;
+
+		rc = quant_registry_.launch_matmul_blocks(
+			lc, lm_in, out_tokens, lm_head_, logits_buf_, V, B,
+			hs_surv_flags_buf_, hs_hot_ids_buf_, hs_hot_cnt_buf_, H, false);
+		if (rc != 0)
+			return rc;
+
+		rc = launch(fn_head_screen_gather_topk_, out_tokens, 1u, 256u, 0u,
+			    logits_buf_, hs_hot_logits_buf_, hs_hot_ids_buf_, hs_hot_cnt_buf_,
+			    hs_surv_flags_buf_, hs_compact_out_buf_, V, B, H, top_k);
+		if (rc != 0)
+			return rc;
+
+		const size_t compact_bytes = static_cast<size_t>(out_tokens) * sizeof(CompactLogitRow);
+		rc = memcpy_async(out_rows, hs_compact_out_buf_, compact_bytes, kHipMemcpyDeviceToHost);
 		if (rc != 0)
 			return rc;
 
@@ -2632,7 +2886,873 @@ public:
 		return 0;
 	}
 
+	/* ------------------------------------------------------------------ */
+	/* DFlash2 block-diffusion drafter (slot 0): target taps, ring KV      */
+	/* ------------------------------------------------------------------ */
+
+	int load_dflash2_drafter(const std::string &dir, std::string *err) override
+	{
+		auto fail = [&](int rc, const std::string &msg) {
+			if (err)
+				*err = msg;
+			return rc;
+		};
+		if (!d2_kernels_ready_)
+			return fail(-ENOTSUP, "the loaded HSACO has no DFlash2 kernels (rebuild r9700_ops.hsaco)");
+		if (experts_only_ || layers_.empty())
+			return fail(-EINVAL, "DFlash2 needs a backend that owns the target trunk layers");
+
+		DFlash2ModelStore store;
+		std::string       sub_err;
+		int rc = store.open(dir, &sub_err);
+		if (rc != 0)
+			return fail(rc, "DFlash2 checkpoint '" + dir + "': " + sub_err);
+
+		HipDflash2 fresh;
+		rc = build_dflash2(store, fresh, &sub_err);
+		if (rc != 0) {
+			release_dflash2(fresh);
+			return fail(rc, sub_err);
+		}
+		release_dflash2(d2_);
+		d2_            = std::move(fresh);
+		d2_tap_layers_ = d2_.cfg.target_layer_ids;
+		d2_stage_rows_ = 0u;
+		d2_restart(0u);
+		return 0;
+	}
+
+	int set_hidden_tap_layers(const std::vector<uint32_t> &layer_ids) override
+	{
+		d2_stage_rows_ = 0u;
+		if (layer_ids.empty()) {
+			d2_tap_layers_.clear();
+			return 0;
+		}
+		if (!d2_kernels_ready_ || experts_only_ || layers_.empty())
+			return -ENOTSUP;
+		for (size_t i = 0u; i < layer_ids.size(); i++) {
+			if (layer_ids[i] < layer_start_ || layer_ids[i] >= layer_end_)
+				return -EINVAL;
+			for (size_t j = 0u; j < i; j++) {
+				if (layer_ids[j] == layer_ids[i])
+					return -EINVAL;
+			}
+		}
+		if (int src = d2_tap_layers_supported(layer_ids); src != 0)
+			return src;
+		if (d2_.loaded && layer_ids != d2_.cfg.target_layer_ids)
+			return -EINVAL;
+		d2_tap_layers_ = layer_ids;
+		return 0;
+	}
+
+	/*
+	 * Promotes the first n staged tap rows to drafter context: fc + hidden_norm, then every layer's K / V
+	 * projection, per-head K norm and RoPE, scattered into the ring. Only the newest kv_cap rows can ever be
+	 * attended, so an older backlog (a long prefill chunk) is skipped.
+	 */
+	int commit_dflash2_taps(uint32_t n_accepted_tokens) override
+	{
+		if (n_accepted_tokens > d2_stage_rows_)
+			return -EINVAL;
+		const uint32_t n = n_accepted_tokens;
+		if (n == 0u) {
+			d2_stage_rows_ = 0u;
+			return 0;
+		}
+		if (!d2_.loaded)
+			return -ENOTSUP;
+
+		const uint64_t first_pos = d2_stage_pos_;
+		/* Rows that do not continue the committed context (first commit of a slot, restored prefix, gap) restart it. */
+		if (first_pos != d2_next_pos_)
+			d2_restart(first_pos);
+		const uint32_t skip = (n > d2_.kv_cap) ? (n - d2_.kv_cap) : 0u;
+		int rc = d2_ingest(skip, n - skip, first_pos + skip);
+		if (rc != 0) {
+			(void)sync();
+			d2_restart(first_pos);
+			return rc;
+		}
+		d2_next_pos_   = first_pos + n;
+		d2_ring_lo_    = std::max<uint64_t>(d2_ring_lo_, (d2_next_pos_ > d2_.kv_cap) ? (d2_next_pos_ - d2_.kv_cap) : 0u);
+		d2_stage_rows_ = 0u;
+		return 0;
+	}
+
+	/*
+	 * One block-diffusion pass over [anchor, MASK x (B - 1)]. Only the B - 1 drafted int32 token IDs (and, on
+	 * request, the draft logits) come back to the host.
+	 */
+	int run_dflash2_draft_block(int32_t anchor_token,
+				    uint32_t pos,
+				    uint32_t max_drafts,
+				    std::vector<int32_t> &out_tokens,
+				    std::vector<float> *out_logits,
+				    std::string *err) override
+	{
+		out_tokens.clear();
+		if (out_logits)
+			out_logits->clear();
+		auto fail = [&](int rc, const char *msg) {
+			if (err)
+				*err = msg;
+			return rc;
+		};
+		if (!d2_.loaded)
+			return fail(-ENOTSUP, "no DFlash2 drafter is loaded");
+		if (anchor_token < 0 || static_cast<uint32_t>(anchor_token) >= d2_.V)
+			return fail(-EINVAL, "anchor_token out of range for DFlash2 vocab_size");
+		if (static_cast<uint64_t>(pos) + d2_.B > std::numeric_limits<uint32_t>::max())
+			return fail(-EINVAL, "DFlash2 draft position exceeds 32-bit range");
+		if (max_drafts == 0u)
+			return 0;
+		/* A draft that does not follow the committed context (restored prefix, rewind) starts from an empty one. */
+		if (pos != d2_next_pos_)
+			d2_restart(pos);
+
+		const uint32_t n_draft = d2_.B - 1u;
+		const uint32_t n_out   = std::min(max_drafts, n_draft);
+		int rc = d2_draft_pass(anchor_token, pos, out_logits);
+		if (rc != 0)
+			return fail(rc, "DFlash2 draft pass failed on the device");
+		for (uint32_t i = 0u; i < n_out; i++) {
+			if (d2_.host_out_tok[i] < 0 || static_cast<uint32_t>(d2_.host_out_tok[i]) >= d2_.V) {
+				if (out_logits)
+					out_logits->clear();
+				return fail(-ERANGE, "DFlash2 drafter produced non-finite logits");
+			}
+		}
+		out_tokens.assign(d2_.host_out_tok.begin(), d2_.host_out_tok.begin() + n_out);
+		if (out_logits)
+			out_logits->resize(static_cast<size_t>(n_out) * d2_.V);
+		return 0;
+	}
+
+	int rollback_dflash2_kv(size_t new_kv_len, std::string *err) override
+	{
+		if (!d2_.loaded)
+			return 0;
+		if (new_kv_len > d2_next_pos_) {
+			if (err)
+				*err = "cannot roll the DFlash2 context forward past its committed end";
+			return -ERANGE;
+		}
+		if (new_kv_len <= d2_ring_lo_)
+			d2_restart(new_kv_len);
+		else
+			d2_next_pos_ = new_kv_len;
+		d2_stage_rows_ = 0u;
+		return 0;
+	}
+
+	int reset_dflash2_state() override
+	{
+		d2_restart(0u);
+		d2_stage_rows_ = 0u;
+		return 0;
+	}
+
+	uint32_t dflash2_block_size() const override { return d2_.loaded ? d2_.B : 0u; }
+
 private:
+	/* ------------------------------------------------------------------ */
+	/* DFlash2 drafter internals                                          */
+	/* ------------------------------------------------------------------ */
+
+	/* The rings hold the absolute positions [d2_ring_lo_, d2_next_pos_); restarting empties them at `at`. */
+	void d2_restart(uint64_t at)
+	{
+		d2_ring_lo_  = at;
+		d2_next_pos_ = at;
+	}
+
+	void *d2_alloc(HipDflash2 &m, size_t bytes)
+	{
+		void *p = alloc_dev(bytes);
+		if (p)
+			m.allocs.push_back(p);
+		return p;
+	}
+
+	/* Optional F32 tensor: an empty source leaves the pointer null. */
+	int d2_upload_f32(HipDflash2 &m, const std::vector<float> &v, size_t expected, void *&out)
+	{
+		out = nullptr;
+		if (v.empty())
+			return 0;
+		if (v.size() != expected)
+			return -EINVAL;
+		void *p = nullptr;
+		int   rc = upload_raw_dev_rc(v.data(), v.size() * sizeof(float), p);
+		if (rc != 0)
+			return rc;
+		m.allocs.push_back(p);
+		out = p;
+		return 0;
+	}
+
+	/* [rows, cols] row-major F32 host matrix -> F16 device buffer, converted and streamed in bounded chunks. */
+	int d2_upload_f16_buf(HipDflash2 &m, const float *src, size_t rows, size_t cols, void *&out_buf)
+	{
+		out_buf = nullptr;
+		if (!src || rows == 0u || cols == 0u)
+			return -EINVAL;
+		const size_t row_bytes = cols * sizeof(uint16_t);
+		void        *buf       = d2_alloc(m, row_bytes * rows);
+		if (!buf)
+			return -ENOMEM;
+		constexpr size_t kChunkBytes   = 64u << 20;
+		const size_t     rows_per_pass = std::max<size_t>(1u, kChunkBytes / row_bytes);
+		std::vector<uint16_t> tmp(std::min(rows_per_pass, rows) * cols);
+		for (size_t r0 = 0u; r0 < rows; r0 += rows_per_pass) {
+			const size_t nr = std::min(rows_per_pass, rows - r0);
+			const float *s  = src + r0 * cols;
+			for (size_t i = 0u; i < nr * cols; i++)
+				tmp[i] = f32_to_f16(s[i]);
+			int rc = memcpy_async(ptr_add_bytes(buf, r0 * row_bytes), tmp.data(), nr * row_bytes,
+					      kHipMemcpyHostToDevice);
+			if (rc == 0)
+				rc = sync();
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
+		}
+		out_buf = buf;
+		return 0;
+	}
+
+	/* Dense F16 HipWeight of a [R, K] row-major host matrix (R output rows of K inputs). */
+	int d2_upload_f16_matrix(HipDflash2 &m, const std::vector<float> &w, uint32_t K, uint32_t R, HipWeight &out)
+	{
+		if (K == 0u || R == 0u || w.size() != static_cast<size_t>(K) * R)
+			return -EINVAL;
+		void *buf = nullptr;
+		int   rc  = d2_upload_f16_buf(m, w.data(), R, K, buf);
+		if (rc != 0)
+			return rc;
+		HipWeight hw{};
+		hw.type             = GgmlType::F16;
+		hw.n_planes         = 1u;
+		hw.K                = K;
+		hw.R                = R;
+		hw.plane_dtypes[0]  = PlaneDtype::RawBlock;
+		hw.plane_layouts[0] = PlaneLayout::RowMajor;
+		hw.row_bytes[0]     = static_cast<uint32_t>(static_cast<size_t>(K) * sizeof(uint16_t));
+		hw.plane_bytes[0]   = static_cast<size_t>(R) * hw.row_bytes[0];
+		hw.bufs[0]          = buf;
+		out                 = hw;
+		return 0;
+	}
+
+	/* Frees everything one drafter owns and resets it to the empty state. */
+	void release_dflash2(HipDflash2 &m)
+	{
+		if (!m.allocs.empty() && hip_)
+			(void)sync(); /* queued kernels may still read what is about to go */
+		for (void *&p : m.allocs)
+			free_dev(p);
+		m = HipDflash2{};
+	}
+
+	void clear_dflash2()
+	{
+		release_dflash2(d2_);
+		free_dev(d2_stage_buf_);
+		d2_stage_cap_bytes_ = 0u;
+		d2_stage_rows_      = 0u;
+		d2_stage_pos_       = 0u;
+		d2_tap_layers_.clear();
+		d2_restart(0u);
+	}
+
+	/*
+	 * Validates the checkpoint against the loaded target and the kernel limits, then uploads it. Allocation is
+	 * all-or-nothing from the caller's view: every buffer lands in m.allocs, so a failure anywhere is rolled
+	 * back by release_dflash2(m).
+	 */
+	int build_dflash2(const DFlash2ModelStore &store, HipDflash2 &m, std::string *err)
+	{
+		const DFlash2Config  &c = store.config();
+		const DFlash2Weights &w = store.weights();
+		auto fail = [&](int rc, const std::string &msg) {
+			if (err)
+				*err = msg;
+			return rc;
+		};
+
+		const uint32_t V      = cfg_.vocab_size;
+		const uint32_t H      = c.hidden_size;
+		const uint32_t n_taps = static_cast<uint32_t>(c.target_layer_ids.size());
+		if (V == 0u || H == 0u || c.intermediate_size == 0u || c.num_hidden_layers == 0u || c.num_attn_heads == 0u ||
+		    c.num_kv_heads == 0u || (c.num_attn_heads % c.num_kv_heads) != 0u || c.head_dim == 0u ||
+		    (c.head_dim & 1u) != 0u || c.head_dim > kDflash2MaxHeadDim || c.sliding_window == 0u ||
+		    c.block_size < 2u || c.block_size > kDflash2MaxBlock || n_taps == 0u || c.mask_token_id < 0 ||
+		    static_cast<uint32_t>(c.mask_token_id) >= V || !std::isfinite(c.rms_eps) || c.rms_eps <= 0.0f ||
+		    !std::isfinite(c.rope_theta) || c.rope_theta <= 0.0f)
+			return fail(-EINVAL, "DFlash2 config is invalid or outside the HIP drafter limits");
+		if (static_cast<uint64_t>(c.sliding_window) + c.block_size > kDflash2MaxKeys) {
+			return fail(-ENOTSUP, "DFlash2 sliding_window + block_size exceeds the HIP attention limit (" +
+						      std::to_string(kDflash2MaxKeys) + ")");
+		}
+		if (w.target_hidden_size != cfg_.d_model) {
+			return fail(-EINVAL, "DFlash2 target_hidden_size " + std::to_string(w.target_hidden_size) +
+						     " != target d_model " + std::to_string(cfg_.d_model));
+		}
+		for (uint32_t id : c.target_layer_ids) {
+			if (id < layer_start_ || id >= layer_end_) {
+				return fail(-EINVAL, "DFlash2 target layer " + std::to_string(id) +
+							     " is not an owned trunk layer [" + std::to_string(layer_start_) + ", " +
+							     std::to_string(layer_end_) + ")");
+			}
+		}
+		if (std::string why; d2_tap_layers_supported(c.target_layer_ids, &why) != 0)
+			return fail(-ENOTSUP, "DFlash2 target_layer_ids: " + why);
+		if (c.vocab_size != 0u && c.vocab_size != V) {
+			return fail(-EINVAL, "DFlash2 vocab_size " + std::to_string(c.vocab_size) + " != target vocab_size " +
+						     std::to_string(V));
+		}
+		const uint64_t q_dim64  = static_cast<uint64_t>(c.num_attn_heads) * c.head_dim;
+		const uint64_t kv_dim64 = static_cast<uint64_t>(c.num_kv_heads) * c.head_dim;
+		const uint64_t fc_in64  = static_cast<uint64_t>(n_taps) * w.target_hidden_size;
+		const uint64_t lim      = std::numeric_limits<uint32_t>::max();
+		if (q_dim64 > lim || kv_dim64 > lim || fc_in64 > lim || static_cast<uint64_t>(V) * H > lim * 8ull)
+			return fail(-EINVAL, "DFlash2 dimensions overflow 32-bit kernel indexing");
+		if (w.layers.size() != c.num_hidden_layers)
+			return fail(-EINVAL, "DFlash2 layer count does not match its weights");
+
+		/* DFlashGroupedConv, present on a sublayer when it ships a base kernel + kernel projection pair. */
+		bool any_conv = false;
+		for (const DFlash2LayerWeights &lw : w.layers) {
+			if (lw.attn_conv_kernel_proj_w.empty() != lw.attn_conv_base_kernel.empty() ||
+			    lw.mlp_conv_kernel_proj_w.empty() != lw.mlp_conv_base_kernel.empty())
+				return fail(-EINVAL, "DFlash2 conv base_kernel and kernel_projection must come as a pair");
+			any_conv = any_conv || !lw.attn_conv_kernel_proj_w.empty() || !lw.mlp_conv_kernel_proj_w.empty();
+		}
+		uint32_t conv_rows = 0u;
+		if (any_conv) {
+			const uint64_t rows64 = 2ull * c.conv_kernel_size * c.conv_groups();
+			if (c.conv_kernel_size == 0u || c.conv_kernel_size > c.block_size || c.conv_group_size == 0u ||
+			    rows64 > lim) {
+				return fail(-EINVAL, "DFlash2 conv_kernel_size / conv_group_size is invalid or outside the HIP "
+						     "drafter limits");
+			}
+			conv_rows = static_cast<uint32_t>(rows64);
+		}
+
+		uint32_t sel_vocab = 0u;
+		if (w.has_selector) {
+			const size_t cb = w.selector.predecessor_codebook.size();
+			if (c.selector_rank == 0u || c.selector_top_k == 0u || c.selector_top_k > kDflash2MaxTopK ||
+			    cb == 0u || cb != w.selector.successor_codebook.size() || (cb % c.selector_rank) != 0u ||
+			    w.selector.hidden_projection_w.size() != static_cast<size_t>(c.selector_rank) * H)
+				return fail(-EINVAL, "DFlash2 selector is invalid or outside the HIP drafter limits");
+			sel_vocab = static_cast<uint32_t>(cb / c.selector_rank);
+			if (sel_vocab < V)
+				return fail(-EINVAL, "DFlash2 selector codebook is smaller than the vocabulary");
+		}
+
+		/* A sidecar checkpoint without its own tables drafts through the target's embedding and lm_head. */
+		const bool same_width = (H == cfg_.d_model);
+		const bool own_embed  = !w.embed_tokens_w.empty();
+		const bool own_head   = !w.lm_head_w.empty();
+		if (!own_embed && !(has_embed_ && same_width && token_embd_.valid() && token_embd_.K == H))
+			return fail(-EINVAL, "DFlash2 checkpoint has no embed_tokens and no target embedding of its width");
+		if (!own_head && !(has_head_ && same_width && lm_head_.valid() && lm_head_.K == H && lm_head_.R == V))
+			return fail(-EINVAL, "DFlash2 checkpoint has no lm_head and no target lm_head of its width");
+		if ((own_embed && w.embed_tokens_w.size() != static_cast<size_t>(V) * H) ||
+		    (own_head && w.lm_head_w.size() != static_cast<size_t>(V) * H))
+			return fail(-EINVAL, "DFlash2 embed_tokens / lm_head size does not match vocab_size * hidden_size");
+
+		m.cfg                    = c;
+		m.cfg.target_hidden_size = w.target_hidden_size;
+		m.cfg.vocab_size         = V;
+		m.H                      = H;
+		m.I                      = c.intermediate_size;
+		m.n_head                 = c.num_attn_heads;
+		m.n_kv                   = c.num_kv_heads;
+		m.head_dim               = c.head_dim;
+		m.q_dim                  = static_cast<uint32_t>(q_dim64);
+		m.kv_dim                 = static_cast<uint32_t>(kv_dim64);
+		m.B                      = c.block_size;
+		m.V                      = V;
+		m.kv_cap                 = c.sliding_window + std::max<uint32_t>(c.block_size, 32u);
+		m.n_taps                 = n_taps;
+		m.ks                     = any_conv ? c.conv_kernel_size : 0u;
+		m.group_size             = c.conv_group_size;
+		m.has_selector           = w.has_selector;
+		m.R                      = w.has_selector ? c.selector_rank : 0u;
+		m.topk                   = w.has_selector ? std::min<uint32_t>(c.selector_top_k, V) : 1u;
+		m.own_embed              = own_embed;
+		m.own_head               = own_head;
+
+		int rc = d2_upload_f16_matrix(m, w.fc_w, static_cast<uint32_t>(fc_in64), H, m.fc);
+		if (rc == 0)
+			rc = d2_upload_f32(m, w.fc_b, H, m.fc_b);
+		if (rc == 0)
+			rc = d2_upload_f32(m, w.hidden_norm_w, H, m.hidden_norm_w);
+		if (rc == 0)
+			rc = d2_upload_f32(m, w.norm_w, H, m.norm_w);
+		if (rc != 0)
+			return fail(rc, "DFlash2: uploading the fc / norm weights failed");
+
+		const size_t ring_bytes = static_cast<size_t>(m.kv_cap) * m.kv_dim * sizeof(float);
+		m.layers.resize(c.num_hidden_layers);
+		for (uint32_t l = 0u; l < c.num_hidden_layers && rc == 0; l++) {
+			const DFlash2LayerWeights &lw = w.layers[l];
+			HipDflash2Layer           &dl = m.layers[l];
+			rc = d2_upload_f32(m, lw.input_layernorm_w, H, dl.input_ln_w);
+			if (rc == 0)
+				rc = d2_upload_f32(m, lw.post_attention_layernorm_w, H, dl.post_ln_w);
+			if (rc == 0)
+				rc = d2_upload_f16_matrix(m, lw.q_proj_w, H, m.q_dim, dl.q_proj);
+			if (rc == 0)
+				rc = d2_upload_f16_matrix(m, lw.k_proj_w, H, m.kv_dim, dl.k_proj);
+			if (rc == 0)
+				rc = d2_upload_f16_matrix(m, lw.v_proj_w, H, m.kv_dim, dl.v_proj);
+			if (rc == 0)
+				rc = d2_upload_f16_matrix(m, lw.o_proj_w, m.q_dim, H, dl.o_proj);
+			if (rc == 0)
+				rc = d2_upload_f32(m, lw.q_bias, m.q_dim, dl.q_bias);
+			if (rc == 0)
+				rc = d2_upload_f32(m, lw.k_bias, m.kv_dim, dl.k_bias);
+			if (rc == 0)
+				rc = d2_upload_f32(m, lw.v_bias, m.kv_dim, dl.v_bias);
+			if (rc == 0)
+				rc = d2_upload_f32(m, lw.o_bias, H, dl.o_bias);
+			if (rc == 0)
+				rc = d2_upload_f32(m, lw.q_norm_w, m.head_dim, dl.q_norm_w);
+			if (rc == 0)
+				rc = d2_upload_f32(m, lw.k_norm_w, m.head_dim, dl.k_norm_w);
+			if (rc == 0 && !lw.attn_conv_kernel_proj_w.empty()) {
+				rc = d2_upload_f16_matrix(m, lw.attn_conv_kernel_proj_w, H, conv_rows, dl.attn_conv_proj);
+				if (rc == 0)
+					rc = d2_upload_f32(m, lw.attn_conv_base_kernel,
+							   static_cast<size_t>(2u) * c.conv_kernel_size * H, dl.attn_conv_base);
+			}
+			if (rc == 0 && !lw.mlp_conv_kernel_proj_w.empty()) {
+				rc = d2_upload_f16_matrix(m, lw.mlp_conv_kernel_proj_w, H, conv_rows, dl.mlp_conv_proj);
+				if (rc == 0)
+					rc = d2_upload_f32(m, lw.mlp_conv_base_kernel,
+							   static_cast<size_t>(2u) * c.conv_kernel_size * H, dl.mlp_conv_base);
+			}
+			if (rc == 0)
+				rc = d2_upload_f16_matrix(m, lw.gate_proj_w, H, m.I, dl.gate_proj);
+			if (rc == 0)
+				rc = d2_upload_f16_matrix(m, lw.up_proj_w, H, m.I, dl.up_proj);
+			if (rc == 0)
+				rc = d2_upload_f16_matrix(m, lw.down_proj_w, m.I, H, dl.down_proj);
+			if (rc == 0) {
+				dl.ring_k = d2_alloc(m, ring_bytes);
+				dl.ring_v = d2_alloc(m, ring_bytes);
+				if (!dl.ring_k || !dl.ring_v)
+					rc = -ENOMEM;
+			}
+		}
+		if (rc != 0)
+			return fail(rc, "DFlash2: uploading the layer weights failed (device memory?)");
+
+		if (w.has_selector) {
+			rc = d2_upload_f16_matrix(m, w.selector.hidden_projection_w, H, m.R, m.sel_proj);
+			if (rc == 0)
+				rc = d2_upload_f16_buf(m, w.selector.predecessor_codebook.data(), sel_vocab, m.R, m.pred_cb);
+			if (rc == 0)
+				rc = d2_upload_f16_buf(m, w.selector.successor_codebook.data(), sel_vocab, m.R, m.succ_cb);
+			if (rc != 0)
+				return fail(rc, "DFlash2: uploading the selector failed");
+		}
+		if (own_embed) {
+			rc = d2_upload_f16_matrix(m, w.embed_tokens_w, H, V, m.embed);
+			if (rc != 0)
+				return fail(rc, "DFlash2: uploading embed_tokens failed");
+		}
+		if (own_head) {
+			rc = build_dflash2_head(w.lm_head_w, V, H, m);
+			if (rc != 0)
+				return fail(rc, "DFlash2: uploading lm_head failed");
+		}
+
+		const size_t B  = m.B;
+		const size_t nd = static_cast<size_t>(m.B) - 1u;
+		struct Scratch {
+			void  **slot;
+			size_t  bytes;
+		};
+		const size_t fsz = sizeof(float);
+		const Scratch scratch[] = {
+			{&m.x,          B * H * fsz},
+			{&m.xn,         B * H * fsz},
+			{&m.xc,         B * H * fsz},
+			{&m.proj,       B * H * fsz},
+			{&m.conv,       B * H * fsz},
+			{&m.out_h,      B * H * fsz},
+			{&m.q,          B * m.q_dim * fsz},
+			{&m.attn,       B * m.q_dim * fsz},
+			{&m.k,          B * m.kv_dim * fsz},
+			{&m.v,          B * m.kv_dim * fsz},
+			{&m.craw,       B * std::max<size_t>(conv_rows, 1u) * fsz},
+			{&m.gate,       B * m.I * fsz},
+			{&m.up,         B * m.I * fsz},
+			{&m.logits,     nd * V * fsz},
+			{&m.proj_h,     nd * std::max<size_t>(m.R, 1u) * fsz},
+			{&m.topk_ids,   nd * m.topk * sizeof(int32_t)},
+			{&m.topk_unary, nd * m.topk * fsz},
+			{&m.out_tok,    B * sizeof(int32_t)},
+			{&m.tok_ids,    B * sizeof(int32_t)},
+			{&m.ctx_raw,    static_cast<size_t>(kDflash2IngestChunk) * H * fsz},
+			{&m.ctx_proj,   static_cast<size_t>(kDflash2IngestChunk) * H * fsz},
+			{&m.ctx_k,      static_cast<size_t>(kDflash2IngestChunk) * m.kv_dim * fsz},
+			{&m.ctx_v,      static_cast<size_t>(kDflash2IngestChunk) * m.kv_dim * fsz},
+		};
+		for (const Scratch &s : scratch) {
+			*s.slot = d2_alloc(m, s.bytes);
+			if (!*s.slot)
+				return fail(-ENOMEM, "DFlash2: out of device memory for the drafter scratch");
+		}
+		m.loaded = true;
+		return 0;
+	}
+
+	/*
+	 * The drafter's own lm_head: scored through the 2-bit draft plane (a quarter of the 8-bit lm_head's DRAM
+	 * traffic) when head screening is allowed and the width fits, else a dense F16 matrix.
+	 */
+	int build_dflash2_head(const std::vector<float> &lm_head, uint32_t V, uint32_t H, HipDflash2 &m)
+	{
+		const bool want_2b = head_screen_mode_ != HeadScreenMode::Off && fn_head_screen_draft_2b_ &&
+				     (H % kHeadScreenGroupSize) == 0u &&
+				     (head_screen_mode_ == HeadScreenMode::On || V >= kHeadScreenMinVocab);
+		if (want_2b) {
+			HeadScreenData hs;
+			if (build_head_screen_draft2b_f32(lm_head.data(), lm_head.size(), V, H, hs) == 0 &&
+			    hs.valid_draft2b()) {
+				int rc = upload_raw_dev_rc(hs.codes2.data(), hs.codes2.size() * sizeof(uint32_t), m.head_codes2);
+				if (rc != 0)
+					return rc;
+				m.allocs.push_back(m.head_codes2);
+				rc = upload_raw_dev_rc(hs.scales2.data(), hs.scales2.size() * sizeof(uint16_t), m.head_scales2);
+				if (rc != 0)
+					return rc;
+				m.allocs.push_back(m.head_scales2);
+				m.head_2b = true;
+				return 0;
+			}
+		}
+		return d2_upload_f16_matrix(m, lm_head, H, V, m.head);
+	}
+
+	/* Tap staging holds the [n_tokens, n_taps * d_model] rows of the last captured call. */
+	int ensure_dflash2_stage(uint32_t rows)
+	{
+		const size_t need = static_cast<size_t>(rows) * d2_tap_layers_.size() * cfg_.d_model * sizeof(float);
+		if (d2_stage_buf_ && need <= d2_stage_cap_bytes_)
+			return 0;
+		int rc = sync(); /* queued ingest kernels may still read the old rows */
+		if (rc != 0)
+			return rc;
+		free_dev(d2_stage_buf_);
+		d2_stage_cap_bytes_ = 0u;
+		d2_stage_buf_       = alloc_dev(need);
+		if (!d2_stage_buf_)
+			return -ENOMEM;
+		d2_stage_cap_bytes_ = need;
+		return 0;
+	}
+
+	/*
+	 * Whether every layer of `ids` (all inside [layer_start_, layer_end_)) can be tapped on this target. A plain
+	 * trunk taps the residual after layer L. An mHC Qwen4Exp trunk taps the hc_attn readout at the entry of layer
+	 * L + 1, so that layer must be owned; other mHC variants (GLM-5) have no tap definition.
+	 */
+	int d2_tap_layers_supported(const std::vector<uint32_t> &ids, std::string *why = nullptr) const
+	{
+		if (cfg_.is_glm5() || (cfg_.has_mhc() && cfg_.mhc_variant != MhcVariant::Qwen4Exp)) {
+			if (why)
+				*why = "DFlash2 taps are only defined for plain trunks and the Qwen4Exp mHC variant";
+			return -ENOTSUP;
+		}
+		if (!cfg_.has_mhc())
+			return 0;
+		for (uint32_t id : ids) {
+			if (id + 1u >= layer_end_ || !layers_[id + 1u - layer_start_].hc_attn.valid) {
+				if (why)
+					*why = "an mHC DFlash2 tap L reads the hc_attn readout at the entry of layer L + 1, which this "
+					       "backend does not own for L = " + std::to_string(id);
+				return -ENOTSUP;
+			}
+		}
+		return 0;
+	}
+
+	/*
+	 * Decides whether this run_layer_range_slot() call is tapped: slot 0 only, and only when it spans every tap
+	 * layer (otherwise a row could not be completed). An mHC tap is read at the entry of the next layer, which
+	 * therefore has to run in this call too.
+	 */
+	int d2_tap_begin(uint32_t layer_start,
+			 uint32_t layer_end,
+			 uint32_t slot_id,
+			 uint32_t pos,
+			 uint32_t n_tokens,
+			 bool &capture)
+	{
+		capture        = false;
+		d2_stage_rows_ = 0u;
+		if (d2_tap_layers_.empty() || slot_id != 0u)
+			return 0;
+		const uint32_t tap_reach = cfg_.has_mhc() ? 1u : 0u;
+		for (uint32_t id : d2_tap_layers_) {
+			if (id < layer_start || id + tap_reach >= layer_end)
+				return 0;
+		}
+		int rc = ensure_dflash2_stage(n_tokens);
+		if (rc != 0)
+			return rc;
+		d2_stage_pos_ = pos;
+		capture       = true;
+		return 0;
+	}
+
+	/* Copies the d_model-wide [n_tokens, d_model] rows of `src` into every tap column block of tap layer `tap_layer`. */
+	int d2_capture_rows(const void *src, uint32_t n_tokens, uint32_t tap_layer) const
+	{
+		const uint32_t d      = cfg_.d_model;
+		const uint32_t n_taps = static_cast<uint32_t>(d2_tap_layers_.size());
+		for (uint32_t k = 0u; k < n_taps; k++) {
+			if (d2_tap_layers_[k] != tap_layer)
+				continue;
+			const uint32_t row_stride = n_taps * d;
+			const uint32_t col_offset = k * d;
+			const uint32_t total      = n_tokens * d;
+			int rc = launch(fn_d2_capture_tap_, (total + 255u) / 256u, 1u, 256u, 0u,
+					src, d2_stage_buf_, n_tokens, d, row_stride, col_offset);
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
+	}
+
+	/* Plain trunk: tap L is the residual stream after layer L. */
+	int d2_capture_taps(uint32_t layer, uint32_t n_tokens) const
+	{
+		return d2_capture_rows(hidden_buf_, n_tokens, layer);
+	}
+
+	/*
+	 * mHC trunk: tap L is the hc_attn readout (`mixed_out`, [n_tokens, d_model]) at the entry of layer L + 1, so the
+	 * attention-stage pre-mix x_norm_buf_ of `layer` feeds the taps listening to layer - 1.
+	 */
+	int d2_capture_mixed_taps(uint32_t layer, uint32_t n_tokens) const
+	{
+		if (layer == 0u)
+			return 0;
+		return d2_capture_rows(x_norm_buf_, n_tokens, layer - 1u);
+	}
+
+	/* In-place per-head RMSNorm (when norm_w is set) + NeoX RoPE of n_rows rows at positions pos0 + row. */
+	int d2_head_norm_rope(void *x, void *norm_w, uint32_t n_rows, uint32_t n_heads, uint32_t pos0) const
+	{
+		return launch(fn_d2_head_norm_rope_, n_heads, n_rows, 128u, 0u,
+			      x, norm_w, n_heads, d2_.head_dim, d2_.cfg.rms_eps, pos0, d2_.cfg.rope_theta);
+	}
+
+	/*
+	 * Projects staged tap rows [row0, row0 + count) into the rings: the rows continue the committed context at
+	 * absolute position abs_first. Everything is queued on the stream; nothing waits.
+	 */
+	int d2_ingest(uint32_t row0, uint32_t count, uint64_t abs_first)
+	{
+		const HipDflash2 &m          = d2_;
+		const size_t      row_floats = static_cast<size_t>(m.n_taps) * cfg_.d_model;
+		for (uint32_t off = 0u; off < count; off += kDflash2IngestChunk) {
+			const uint32_t cnt   = std::min(kDflash2IngestChunk, count - off);
+			const uint32_t first = static_cast<uint32_t>(abs_first + off);
+			void *taps = ptr_add_bytes(d2_stage_buf_, (static_cast<size_t>(row0) + off) * row_floats * sizeof(float));
+			/* Raw target residuals can exceed the FP16 range: fc takes them through the FP32 scalar kernels. */
+			int rc = launch_matmul_fp32(taps, cnt, m.fc, m.fc_b, m.ctx_raw);
+			if (rc == 0)
+				rc = launch_rmsnorm(m.ctx_raw, 0u, m.hidden_norm_w, m.ctx_proj, cnt, m.H, m.cfg.rms_eps);
+			for (size_t l = 0u; rc == 0 && l < m.layers.size(); l++) {
+				const HipDflash2Layer &dl = m.layers[l];
+				rc = launch_matmul(m.ctx_proj, cnt, dl.k_proj, dl.k_bias, m.ctx_k);
+				if (rc == 0)
+					rc = launch_matmul(m.ctx_proj, cnt, dl.v_proj, dl.v_bias, m.ctx_v);
+				if (rc == 0)
+					rc = d2_head_norm_rope(m.ctx_k, dl.k_norm_w, cnt, m.n_kv, first);
+				if (rc == 0) {
+					const uint32_t total = cnt * m.kv_dim;
+					rc = launch(fn_d2_ring_store_, (total + 255u) / 256u, 1u, 256u, 0u,
+						    m.ctx_k, m.ctx_v, dl.ring_k, dl.ring_v, cnt, m.kv_dim, first, m.kv_cap);
+				}
+			}
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
+	}
+
+	/*
+	 * One side of the draft block's DFlashGroupedConv: m.craw holds the kernel deltas of both sides (the kernel
+	 * projection of the sublayer input); `rows` [B, H] is filtered with `side` of them and the base kernel into `out`.
+	 */
+	int d2_conv_side(void *rows, void *base, uint32_t side, void *out) const
+	{
+		const HipDflash2 &m = d2_;
+		return launch(fn_d2_causal_conv_, (m.H + 255u) / 256u, m.B, 256u, 0u,
+			      rows, m.craw, base, out, m.H, m.group_size, m.ks, side);
+	}
+
+	/* Enqueues the whole draft pass and the D2H copies of its results; the caller synchronizes. */
+	int d2_enqueue_draft(int32_t anchor_token, uint32_t pos, std::vector<float> *logits_out)
+	{
+		HipDflash2    &m   = d2_;
+		const uint32_t B   = m.B;
+		const uint32_t H   = m.H;
+		const uint32_t nd  = B - 1u;
+		const uint32_t V   = m.V;
+		const uint32_t sw  = m.cfg.sliding_window;
+		const float    eps = m.cfg.rms_eps;
+		/* Attended context: the newest sliding_window ring rows, never older than the committed context. */
+		const uint64_t win_lo    = std::max<uint64_t>(d2_ring_lo_, (pos > sw) ? (pos - sw) : 0u);
+		const uint32_t win_start = static_cast<uint32_t>(win_lo);
+		const uint32_t win_len   = pos - win_start;
+
+		m.host_tok_ids.assign(B, m.cfg.mask_token_id);
+		m.host_tok_ids[0] = anchor_token;
+		int rc = memcpy_async(m.tok_ids, m.host_tok_ids.data(), static_cast<size_t>(B) * sizeof(int32_t),
+				      kHipMemcpyHostToDevice);
+		if (rc != 0)
+			return rc;
+		rc = quant_registry_.launch_embed(quant_launch_ctx(), m.own_embed ? m.embed : token_embd_, m.tok_ids,
+						  m.x, B, H, -1);
+		const uint32_t is_causal = m.cfg.is_causal ? 1u : 0u;
+		for (size_t l = 0u; rc == 0 && l < m.layers.size(); l++) {
+			const HipDflash2Layer &dl = m.layers[l];
+			/* Attention: the conv filters the normalized input (side 0) ahead of Q / K / V and the output (side 1). */
+			rc = launch_rmsnorm(m.x, 0u, dl.input_ln_w, m.xn, B, H, eps);
+			void *attn_in = m.xn;
+			if (rc == 0 && dl.attn_conv_proj.valid()) {
+				rc = launch_matmul(m.xn, B, dl.attn_conv_proj, nullptr, m.craw);
+				if (rc == 0)
+					rc = d2_conv_side(m.xn, dl.attn_conv_base, 0u, m.xc);
+				attn_in = m.xc;
+			}
+			if (rc == 0)
+				rc = launch_matmul(attn_in, B, dl.q_proj, dl.q_bias, m.q);
+			if (rc == 0)
+				rc = launch_matmul(attn_in, B, dl.k_proj, dl.k_bias, m.k);
+			if (rc == 0)
+				rc = launch_matmul(attn_in, B, dl.v_proj, dl.v_bias, m.v);
+			if (rc == 0)
+				rc = d2_head_norm_rope(m.q, dl.q_norm_w, B, m.n_head, pos);
+			if (rc == 0)
+				rc = d2_head_norm_rope(m.k, dl.k_norm_w, B, m.n_kv, pos);
+			if (rc == 0) {
+				const uint32_t attn_lds_bytes = (win_len + B) * static_cast<uint32_t>(sizeof(float));
+				rc = launch(fn_d2_attn_, m.n_head, B, 256u, attn_lds_bytes, m.q, m.k, m.v, dl.ring_k, dl.ring_v,
+					    m.attn, B, m.n_head, m.n_kv, m.head_dim, win_start, win_len, m.kv_cap, sw, is_causal);
+			}
+			if (rc == 0)
+				rc = launch_matmul(m.attn, B, dl.o_proj, dl.o_bias, m.proj);
+			void *delta = m.proj;
+			if (rc == 0 && dl.attn_conv_proj.valid()) {
+				rc = d2_conv_side(m.proj, dl.attn_conv_base, 1u, m.conv);
+				delta = m.conv;
+			}
+			if (rc == 0)
+				rc = launch_add_residual(m.x, delta, B * H);
+
+			/* MLP between the two sides of its own conv. */
+			if (rc == 0)
+				rc = launch_rmsnorm(m.x, 0u, dl.post_ln_w, m.xn, B, H, eps);
+			void *mlp_in = m.xn;
+			if (rc == 0 && dl.mlp_conv_proj.valid()) {
+				rc = launch_matmul(m.xn, B, dl.mlp_conv_proj, nullptr, m.craw);
+				if (rc == 0)
+					rc = d2_conv_side(m.xn, dl.mlp_conv_base, 0u, m.xc);
+				mlp_in = m.xc;
+			}
+			if (rc == 0)
+				rc = launch_matmul(mlp_in, B, dl.gate_proj, nullptr, m.gate);
+			if (rc == 0)
+				rc = launch_matmul(mlp_in, B, dl.up_proj, nullptr, m.up);
+			if (rc == 0)
+				rc = launch(fn_swiglu_, (B * m.I + 255u) / 256u, 1u, 256u, 0u, m.gate, m.up, m.gate, B * m.I);
+			if (rc == 0)
+				rc = launch_matmul(m.gate, B, dl.down_proj, nullptr, m.proj);
+			delta = m.proj;
+			if (rc == 0 && dl.mlp_conv_proj.valid()) {
+				rc = d2_conv_side(m.proj, dl.mlp_conv_base, 1u, m.conv);
+				delta = m.conv;
+			}
+			if (rc == 0)
+				rc = launch_add_residual(m.x, delta, B * H);
+		}
+		if (rc == 0)
+			rc = launch_rmsnorm(m.x, 0u, m.norm_w, m.out_h, B, H, eps);
+
+		/* Logits of the B - 1 mask rows (row 0 is the anchor). */
+		void *draft_rows = ptr_add_bytes(m.out_h, static_cast<size_t>(H) * sizeof(float));
+		if (rc == 0 && m.head_2b) {
+			rc = launch(fn_head_screen_draft_2b_, (V + kHeadScreenBlockRows - 1u) / kHeadScreenBlockRows, nd, 128u, 0u,
+				    draft_rows, m.head_codes2, m.head_scales2, m.logits, V, H);
+		} else if (rc == 0) {
+			rc = launch_matmul(draft_rows, nd, m.own_head ? m.head : lm_head_, nullptr, m.logits);
+		}
+		if (rc == 0 && m.has_selector)
+			rc = launch_matmul(draft_rows, nd, m.sel_proj, nullptr, m.proj_h);
+		if (rc == 0)
+			rc = launch(fn_d2_topk_, nd, 1u, 256u, 0u, m.logits, m.topk_ids, m.topk_unary, m.out_tok, V, m.topk);
+		if (rc == 0 && m.has_selector)
+			rc = launch(fn_d2_greedy_, 1u, 1u, 256u, 0u, m.topk_ids, m.topk_unary, m.proj_h, m.pred_cb,
+				    m.succ_cb, m.out_tok, anchor_token, nd, m.topk, m.R);
+
+		if (rc == 0) {
+			m.host_out_tok.assign(nd, 0);
+			rc = memcpy_async(m.host_out_tok.data(), m.out_tok, static_cast<size_t>(nd) * sizeof(int32_t),
+					  kHipMemcpyDeviceToHost);
+		}
+		if (rc == 0 && logits_out) {
+			logits_out->assign(static_cast<size_t>(nd) * V, 0.0f);
+			rc = memcpy_async(logits_out->data(), m.logits, logits_out->size() * sizeof(float),
+					  kHipMemcpyDeviceToHost);
+		}
+		return rc;
+	}
+
+	int d2_draft_pass(int32_t anchor_token, uint32_t pos, std::vector<float> *logits_out)
+	{
+		int rc = d2_enqueue_draft(anchor_token, pos, logits_out);
+		const int src = sync(); /* an error mid-queue still leaves the stream drained */
+		return (rc != 0) ? rc : src;
+	}
+
+	/* The DFlash2 drafter kernels are optional: an HSACO without them only loses the DFlash2 drafter. */
+	void resolve_dflash2_kernels()
+	{
+		static const KernelSpec kD2Specs[] = {
+			{"dflash2_capture_tap",      &HipBackend::fn_d2_capture_tap_},
+			{"dflash2_head_norm_rope",   &HipBackend::fn_d2_head_norm_rope_},
+			{"dflash2_ring_store",       &HipBackend::fn_d2_ring_store_},
+			{"dflash2_causal_conv",      &HipBackend::fn_d2_causal_conv_},
+			{"dflash2_sw_gqa_attn",      &HipBackend::fn_d2_attn_},
+			{"dflash2_selector_topk",    &HipBackend::fn_d2_topk_},
+			{"dflash2_selector_greedy",  &HipBackend::fn_d2_greedy_},
+		};
+		d2_kernels_ready_ = true;
+		for (const auto &spec : kD2Specs) {
+			hipFunction_t &fn = this->*(spec.slot);
+			if (hip_->hipModuleGetFunction(&fn, module_, spec.name) != kHipSuccess || !fn) {
+				for (const auto &cleared : kD2Specs)
+					this->*(cleared.slot) = nullptr;
+				d2_kernels_ready_ = false;
+				return;
+			}
+		}
+	}
+
 	/*
 	 * GLM-5.3 MTP block (embedded after the trunk or standalone on a [0, 0) slice): [RMSNorm(embed; enorm) | RMSNorm(h; hnorm)]
 	 * -> eh_proj, then one plain-residual DSA + MoE block with its own latent and indexer caches (no hyper-connections) and
@@ -2788,6 +3908,7 @@ private:
 		lc.ctx           = const_cast<HipBackend *>(this);
 		lc.dummy_buf     = dummy_buf_;
 		lc.matmul_path   = matmul_path_;
+		lc.fast_prefill_min_tokens = fast_prefill_min_tokens_;
 		lc.launch_kernel = &HipBackend::launch_kernel_thunk;
 		return lc;
 	}
@@ -2795,6 +3916,12 @@ private:
 	static int alloc_upload_thunk(void *ctx, const void *src, size_t nbytes, void *&out_dev)
 	{
 		return static_cast<HipBackend *>(ctx)->upload_raw_dev_rc(src, nbytes, out_dev);
+	}
+
+	static int alloc_dev_thunk(void *ctx, size_t nbytes, void *&out_dev)
+	{
+		out_dev = static_cast<HipBackend *>(ctx)->alloc_dev(nbytes);
+		return out_dev ? 0 : -ENOMEM;
 	}
 
 	static void free_dev_thunk(void *ctx, void *dev_ptr)
@@ -2812,6 +3939,7 @@ private:
 		dev_ops.ctx          = this;
 		dev_ops.alloc_upload = &HipBackend::alloc_upload_thunk;
 		dev_ops.free_dev     = &HipBackend::free_dev_thunk;
+		dev_ops.alloc_dev    = &HipBackend::alloc_dev_thunk;
 		if (quant_registry_.load_functions(this, &HipBackend::get_kernel_thunk, &dev_ops) != 0)
 			return -EINVAL;
 
@@ -2848,12 +3976,16 @@ private:
 			{"qsa_pool_keys",                     &HipBackend::fn_qsa_pool_},
 			{"qsa_select_blocks",                 &HipBackend::fn_qsa_select_},
 			{"gqa_attention_sparse",              &HipBackend::fn_gqa_attn_sparse_},
+			{"gqa_attention_sparse_splitk",       &HipBackend::fn_gqa_attn_sparse_splitk_},
 			{"ple_gate_value",                    &HipBackend::fn_ple_gate_value_},
 			{"ple_dilated_conv1d_silu",           &HipBackend::fn_ple_conv1d_},
 			{"ple_add_residual",                  &HipBackend::fn_ple_add_res_},
 			{"moe_group_tokens",                  &HipBackend::fn_moe_group_},
 			{"moe_gather_sorted_x",               &HipBackend::fn_moe_gather_},
 			{"moe_ungroup_weighted_reduce",       &HipBackend::fn_moe_ungroup_},
+			{"moe_scatter_sorted_weights",        &HipBackend::fn_moe_scatter_weights_},
+			{"moe_combine_i32_to_f32",            &HipBackend::fn_moe_combine_i32_},
+			{"moe_reset_ovf_count",               &HipBackend::fn_moe_reset_ovf_},
 			{"gqa_attention_paged_flash_d64",     &HipBackend::fn_gqa_paged_flash_d64_},
 			{"gqa_attention_paged_flash_d128",    &HipBackend::fn_gqa_paged_flash_d128_},
 			{"gqa_attention_paged_flash_d256",    &HipBackend::fn_gqa_paged_flash_d256_},
@@ -2890,6 +4022,11 @@ private:
 			{"glm5_moe_scatter_add",              &HipBackend::fn_glm5_moe_scatter_},
 			{"glm5_swiglu_limit_fused",           &HipBackend::fn_glm5_swiglu_fused_},
 			{"scope_steer_apply_row",             &HipBackend::fn_scope_steer_},
+			{"head_screen_4b",                    &HipBackend::fn_head_screen_4b_},
+			{"head_screen_mark_topk",             &HipBackend::fn_head_screen_mark_topk_},
+			{"head_screen_refine_2b",             &HipBackend::fn_head_screen_refine_2b_},
+			{"head_screen_gather_topk",           &HipBackend::fn_head_screen_gather_topk_},
+			{"head_screen_draft_2b",              &HipBackend::fn_head_screen_draft_2b_},
 		};
 		for (const auto &spec : kSpecs) {
 			if (get_kernel(spec.name, this->*(spec.slot)) != 0)
@@ -2917,7 +4054,28 @@ private:
 					     spec.name);
 				for (const auto &cleared : kGraphSpecs)
 					this->*(cleared.slot) = nullptr;
+				qsa_graph_ready_ = false;
 				return false;
+			}
+		}
+		static const KernelSpec kQsaGraphSpecs[] = {
+			{"qsa_write_raw_k_ind",             &HipBackend::fn_qsa_write_raw_ind_},
+			{"qsa_pool_keys_ind",               &HipBackend::fn_qsa_pool_ind_},
+			{"qsa_select_blocks_ind",           &HipBackend::fn_qsa_select_ind_},
+			{"gqa_attention_sparse_ind",        &HipBackend::fn_gqa_attn_sparse_ind_},
+			{"gqa_attention_sparse_splitk_ind", &HipBackend::fn_gqa_attn_sparse_splitk_ind_},
+		};
+		qsa_graph_ready_ = true;
+		for (const auto &spec : kQsaGraphSpecs) {
+			hipFunction_t &fn = this->*(spec.slot);
+			if (hip_->hipModuleGetFunction(&fn, module_, spec.name) != kHipSuccess || !fn) {
+				std::fprintf(stderr,
+					     "HipBackend: QSA graph kernel '%s' unavailable; disabling QSA HIP Graph decode\n",
+					     spec.name);
+				for (const auto &cleared : kQsaGraphSpecs)
+					this->*(cleared.slot) = nullptr;
+				qsa_graph_ready_ = false;
+				break;
 			}
 		}
 		return true;
@@ -3070,18 +4228,22 @@ private:
 	/*
 	 * A single-token decode step through a layer range replays as one graph when every kernel in it is
 	 * a static launch: graphs on, paged KV (the indirect attention kernels read block tables), no
-	 * recurrent history ring (its cursor is a host-advanced kernel argument) and no QSA or PLE layer
-	 * (their launch arguments follow the host position). MLA decode always runs eagerly: its kernels have no
-	 * indirect variants.
+	 * recurrent history ring (its cursor is a host-advanced kernel argument), and indirect QSA kernels
+	 * present whenever the range contains QSA layers. PLE layers use pre-uploaded ple_emb_buf_ and
+	 * slot-keyed conv state (static per slot when rec_history_enabled_ is false and lookup is enabled).
+	 * MLA decode always runs eagerly: its kernels have no indirect variants.
 	 */
-	bool graph_decode_eligible(uint32_t layer_start, uint32_t layer_end, uint32_t n_tokens) const
+	bool graph_decode_eligible(uint32_t layer_start, uint32_t layer_end, uint32_t n_tokens,
+				   bool batched = false) const
 	{
+		const bool lookup_disabled = scope_disable_lookup_slot() ||
+					     (batched && scope_disable_lookup_item(0u));
 		if (!graph_enabled() || n_tokens != 1u || !state_coord_.has_paged_kv() || rec_history_enabled_ ||
-		    cfg_.uses_mla())
+		    cfg_.uses_mla() || lookup_disabled)
 			return false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const HipLayerWeights &lw = layers_[l - layer_start_];
-			if (lw.has_qsa || lw.has_ple)
+			if (lw.has_qsa && !qsa_graph_ready_)
 				return false;
 		}
 		return true;
@@ -3117,19 +4279,29 @@ private:
 			   uint32_t n_tokens,
 			   uint32_t slot_id,
 			   const GraphDecodeStep *ind,
-			   bool capture_scope = false)
+			   bool capture_scope = false,
+			   bool capture_taps = false)
 	{
+		int rc = 0;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const size_t idx = l - layer_start_;
-			int rc = capture_scope
-					 ? run_instrumented_layer(l, layers_[idx], states_[idx], pos, n_tokens, slot_id,
-								  nullptr, nullptr, ind, /*capture_scope=*/true,
-								  /*batched=*/false)
-					 : run_full_layer(layers_[idx], states_[idx], pos, n_tokens, slot_id, false, ind);
+			d2_tap_mixed_live_ = capture_taps && cfg_.has_mhc();
+			d2_tap_run_layer_  = l;
+			rc = capture_scope
+				     ? run_instrumented_layer(l, layers_[idx], states_[idx], pos, n_tokens, slot_id,
+							      nullptr, nullptr, ind, /*capture_scope=*/true,
+							      /*batched=*/false)
+				     : run_full_layer(layers_[idx], states_[idx], pos, n_tokens, slot_id, false, ind);
 			if (rc != 0)
-				return rc;
+				break;
+			if (capture_taps && !cfg_.has_mhc()) {
+				rc = d2_capture_taps(l, n_tokens);
+				if (rc != 0)
+					break;
+			}
 		}
-		return 0;
+		d2_tap_mixed_live_ = false;
+		return rc;
 	}
 
 	/*
@@ -3143,16 +4315,34 @@ private:
 		if (rc != 0)
 			return rc;
 
-		const GraphDecodeStep mode{range_has_full_attn(layer_start, layer_end)
-						   ? attention_split_count(1u, pos + 1u) : 1u};
+		bool     has_dense_full_attn = false;
+		bool     has_active_qsa      = false;
+		uint32_t max_qsa_kpool       = 0u;
+		for (uint32_t l = layer_start; l < layer_end; l++) {
+			const HipLayerWeights &lw = layers_[l - layer_start_];
+			if (lw.kind != LayerKind::FullAttention)
+				continue;
+			if (lw.has_qsa && should_run_qsa_sparse(lw, pos + 1u)) {
+				has_active_qsa = true;
+				if (lw.qsa_kpool > max_qsa_kpool)
+					max_qsa_kpool = lw.qsa_kpool;
+			} else {
+				has_dense_full_attn = true;
+			}
+		}
+		const uint32_t dense_splits = has_dense_full_attn ? attention_split_count(1u, pos + 1u) : 1u;
+		const uint32_t qsa_splits   = has_active_qsa
+						      ? attention_split_count(1u, std::min<uint32_t>(pos + 1u, cfg_.indexer_top_k + max_qsa_kpool))
+						      : 1u;
+		const GraphDecodeStep mode{dense_splits, qsa_splits};
+		static_assert(kMaxSplitK <= 0xFFu, "HipGraphKey::shape packs split counts in 8-bit lanes");
 		HipGraphKey key{};
 		key.v_start     = layer_start;
 		key.v_end       = layer_end;
 		key.slot_id     = slot_id;
 		key.matmul_path = static_cast<uint32_t>(active_matmul_path());
 		key.kv_gen      = graph_gen_;
-		key.shape       = mode.n_splits;
-
+		key.shape       = mode.n_splits | (mode.qsa_n_splits << 8) | (has_active_qsa ? (1u << 16) : 0u);
 		/* A recording starts from an idle stream. */
 		if (stream_dirty_ && graph_cache_.needs_capture(key)) {
 			rc = sync();
@@ -3220,6 +4410,9 @@ private:
 			return rc;
 		rc = quant_registry_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
 						     static_cast<uint32_t>(tv.dims[1]), false);
+		if (rc != 0)
+			return rc;
+		rc = quant_registry_.prepare_format(wb.format);
 		if (rc != 0)
 			return rc;
 
@@ -3317,6 +4510,9 @@ private:
 		rc = quant_registry_.validate_bundle(wb_b, K, rows_b, false);
 		if (rc != 0)
 			return rc;
+		rc = quant_registry_.prepare_format(wb.format);
+		if (rc != 0)
+			return rc;
 
 		HipWeight tmp_a{};
 		HipWeight tmp_b{};
@@ -3411,6 +4607,9 @@ private:
 			return rc;
 		rc = quant_registry_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
 						     static_cast<uint32_t>(tv.dims[1]), true);
+		if (rc != 0)
+			return rc;
+		rc = quant_registry_.prepare_format(wb.format);
 		if (rc != 0)
 			return rc;
 
@@ -3607,12 +4806,15 @@ private:
 	void clear_weights()
 	{
 		invalidate_graphs();
+		clear_dflash2();
 		if (lm_head_aliased_) {
 			lm_head_ = HipWeight{};
 			lm_head_aliased_ = false;
 		} else {
 			release_weight(lm_head_);
 		}
+		clear_head_screen_weights();
+		clear_head_screen_scratch();
 		release_weight(token_embd_);
 		free_dev(output_norm_w_);
 		release_mhc(hc_head_);
@@ -3651,10 +4853,8 @@ private:
 		free_dev(mtp_h_buf_);
 		mtp_h_cap_           = 0u;
 
-		ple_table_data_      = nullptr;
-		ple_table_type_      = GgmlType::Unknown;
-		ple_table_rows_      = 0u;
-		ple_table_row_bytes_ = 0u;
+		ple_table_.clear();
+		ple_table_shard_scratch_.clear();
 		ple_table_scale_     = 1.0f;
 
 		free_dev(mtp_.enorm_w);
@@ -4036,6 +5236,14 @@ private:
 		free_dev(moe_tile_map_buf_);
 		free_dev(moe_tile_count_buf_);
 		free_dev(moe_sorted_x_buf_);
+		free_dev(moe_sorted_weights_buf_);
+		free_dev(moe_acc_i32_slab_.ptr);
+		free_dev(moe_ovf_log_slab_.ptr);
+		free_dev(moe_ovf_count_slab_.ptr);
+		moe_acc_i32_slab_   = {};
+		moe_ovf_log_slab_   = {};
+		moe_ovf_count_slab_ = {};
+		moe_l3_acc_dirty_   = false;
 		moe_group_n_local_ = 0u;
 		free_dev(shexp_gate_buf_);
 		free_dev(shexp_up_buf_);
@@ -4115,6 +5323,7 @@ private:
 		mtp_h_tokens_ = 0u;
 		free_dev(logits_buf_);
 		free_dev(wire_f16_buf_);
+		clear_head_screen_scratch();
 		free_dev(scope_res_buf_);
 		free_dev(scope_steer_buf_);
 		logits_cap_    = 0u;
@@ -4277,6 +5486,31 @@ private:
 			    !moe_tile_map_buf_ || !moe_tile_count_buf_ || !moe_sorted_x_buf_)
 				goto oom;
 			moe_group_n_local_ = n_local;
+			if (cfg_.d_model >= 512u) {
+				constexpr uint32_t kL3MaxTok = 32u;
+				constexpr size_t   kOvfCap   = 262144u;
+				constexpr size_t   kOvfBytes = kOvfCap * 16u; /* sizeof(HipMoeOvfEntry) */
+				const size_t       acc_bytes = static_cast<size_t>(kL3MaxTok) * cfg_.d_model * sizeof(int32_t);
+				/*
+				 * Optional slabs: any failure rolls the whole set back and grouped MoE keeps the sorted_out +
+				 * moe_ungroup_weighted_reduce path. alloc_zero_dev drains stream_ after each memset, so a
+				 * rollback never frees a slab while a memset on it is still in flight.
+				 */
+				void *sw  = alloc_dev(n_slots * sizeof(float));
+				void *acc = sw ? alloc_zero_dev(acc_bytes) : nullptr;
+				void *ovf = acc ? alloc_dev(kOvfBytes) : nullptr;
+				void *cnt = ovf ? alloc_zero_dev(sizeof(uint32_t)) : nullptr;
+				if (cnt) {
+					moe_sorted_weights_buf_ = sw;
+					moe_acc_i32_slab_       = {acc, acc_bytes, true};
+					moe_ovf_log_slab_       = {ovf, kOvfBytes, true};
+					moe_ovf_count_slab_     = {cnt, sizeof(uint32_t), true};
+				} else {
+					free_dev(sw);
+					free_dev(acc);
+					free_dev(ovf);
+				}
+			}
 		}
 
 		if (!experts_only_ && (has_any_shexp_ || (mtp_.loaded && mtp_.layer.has_shared_expert))) {
@@ -4926,9 +6160,20 @@ private:
 			    (rc = upload_f32_tensor(m.full_attn.k_norm, cfg_.head_dim, lw.attn_k_norm_w)) != 0)
 				return rc;
 			if (m.full_attn.qsa.present) {
-				if ((rc = upload_matrix_weight(*m.full_attn.qsa.idx_q, lw.idx_q)) != 0 ||
-				    (rc = upload_matrix_weight(*m.full_attn.qsa.idx_k, lw.idx_k)) != 0)
-					return rc;
+				if (m.full_attn.qsa.fused_qk) {
+					const uint64_t idx_q_out = static_cast<uint64_t>(cfg_.indexer_n_heads) *
+								   cfg_.indexer_head_dim;
+					if (idx_q_out > std::numeric_limits<uint32_t>::max())
+						return -EINVAL;
+					if ((rc = upload_matrix_split_rows(*m.full_attn.qsa.idx_qk,
+									   static_cast<uint32_t>(idx_q_out),
+									   cfg_.indexer_head_dim, lw.idx_q, lw.idx_k)) != 0)
+						return rc;
+				} else {
+					if ((rc = upload_matrix_weight(*m.full_attn.qsa.idx_q, lw.idx_q)) != 0 ||
+					    (rc = upload_matrix_weight(*m.full_attn.qsa.idx_k, lw.idx_k)) != 0)
+						return rc;
+				}
 				if (m.full_attn.qsa.idx_q_norm &&
 				    (rc = upload_f32_tensor(m.full_attn.qsa.idx_q_norm, cfg_.indexer_head_dim,
 							    lw.idx_q_norm_w)) != 0)
@@ -5036,6 +6281,21 @@ private:
 			quant_launch_ctx(), x, n_tokens, w, bias, y);
 	}
 
+	/*
+	 * FP32-activation matmul: the scalar kernel family whatever the backend's matmul path, so the inputs are never
+	 * staged through the FP16 matrix-core tiles (raw target residuals can exceed the FP16 range).
+	 */
+	int launch_matmul_fp32(void *x,
+			       uint32_t n_tokens,
+			       const HipWeight &w,
+			       void *bias,
+			       void *y) const
+	{
+		HipQuantLaunchCtx lc = quant_launch_ctx();
+		lc.matmul_path       = MatmulPath::Scalar;
+		return quant_registry_.launch_matmul(lc, x, n_tokens, w, bias, y);
+	}
+
 	int launch_add_residual(void *h, void *delta, uint32_t count) const
 	{
 		if (count == 0u)
@@ -5135,14 +6395,14 @@ private:
 			    void *mixed_out,
 			    void *inject_out) const
 	{
-		int rc = launch_mhc_rmsnorm(res_hc, x_elem_offset, hc.norm_w, mhc_xn_buf_, n_tokens);
-		if (rc != 0)
-			return rc;
-
 		uint32_t lr       = hc.low_rank;
 		uint32_t hc_mult  = cfg_.hc_mult;
 		uint32_t is_fused = hc.is_fused ? 1u : 0u;
 		uint32_t has_inj  = (inject_out != nullptr && (hc.is_fused || hc.inject.valid())) ? 1u : 0u;
+
+		int rc = launch_mhc_rmsnorm(res_hc, x_elem_offset, hc.norm_w, mhc_xn_buf_, n_tokens);
+		if (rc != 0)
+			return rc;
 
 		if (hc.is_fused) {
 			rc = launch_matmul(mhc_xn_buf_, n_tokens, hc.down_inject, nullptr, mhc_fused_buf_);
@@ -5564,6 +6824,81 @@ private:
 			      n_items, nh, hd, n_splits, has_gate);
 	}
 
+	int launch_qsa_sparse_attn(void *q_in,
+				   void *k_pool,
+				   void *v_pool,
+				   void *gate_in,
+				   void *out_buf,
+				   uint32_t n_tokens,
+				   uint32_t slot_id,
+				   uint32_t pos,
+				   uint32_t qsa_kpool,
+				   uint32_t n_sel_blk,
+				   bool has_output_gate,
+				   const GraphDecodeStep *ind = nullptr) const
+	{
+		const uint32_t nh         = cfg_.n_heads;
+		const uint32_t nkvh       = cfg_.n_kv_heads;
+		const uint32_t hd         = cfg_.head_dim;
+		const float    attn_scale = 1.0f / std::sqrtf(static_cast<float>(hd));
+		const unsigned int sh     = align16_u32(4u * static_cast<size_t>(hd) * sizeof(float));
+		const uint32_t has_gate   = has_output_gate ? 1u : 0u;
+		const uint32_t max_blks   = state_coord_.kv_pool().max_blocks_per_slot();
+		const uint32_t kv_tk      = static_cast<uint32_t>(state_coord_.kv_type_k());
+		const uint32_t kv_tv      = static_cast<uint32_t>(state_coord_.kv_type_v());
+		const uint32_t k_rb       = static_cast<uint32_t>(state_coord_.k_row_bytes());
+		const uint32_t v_rb       = static_cast<uint32_t>(state_coord_.v_row_bytes());
+		void *gate_p              = has_output_gate ? gate_in : dummy_buf_;
+
+		const uint32_t eff_attend = std::min<uint32_t>(pos + n_tokens, cfg_.indexer_top_k + qsa_kpool);
+		const uint32_t n_splits   = ind
+					    ? ind->qsa_n_splits
+					    : (fn_gqa_attn_sparse_splitk_
+						       ? attention_split_count(n_tokens, eff_attend)
+						       : 1u);
+
+		if (n_splits <= 1u) {
+			if (ind) {
+				return launch(fn_gqa_attn_sparse_ind_, nh, n_tokens, 128u, sh,
+					      q_in, k_pool, v_pool, block_table_buf_, gate_p,
+					      qsa_sel_blocks_buf_, qsa_sel_counts_buf_, out_buf,
+					      d_step_args_, n_tokens, nh, nkvh, hd,
+					      max_blks, kv_tk, kv_tv, k_rb, v_rb,
+					      has_gate, qsa_kpool, n_sel_blk, attn_scale);
+			}
+			return launch(fn_gqa_attn_sparse_, nh, n_tokens, 128u, sh,
+				      q_in, k_pool, v_pool, block_table_buf_, gate_p,
+				      qsa_sel_blocks_buf_, qsa_sel_counts_buf_, out_buf,
+				      n_tokens, nh, nkvh, hd, slot_id, pos,
+				      max_blks, kv_tk, kv_tv, k_rb, v_rb,
+				      has_gate, qsa_kpool, n_sel_blk, attn_scale);
+		}
+
+		int rc = 0;
+		if (ind) {
+			rc = launch3d(fn_gqa_attn_sparse_splitk_ind_, nh, n_tokens, n_splits, 128u, sh,
+				      q_in, k_pool, v_pool, block_table_buf_,
+				      qsa_sel_blocks_buf_, qsa_sel_counts_buf_,
+				      splitk_o_buf_, splitk_ml_buf_,
+				      d_step_args_, n_tokens, nh, nkvh, hd,
+				      max_blks, kv_tk, kv_tv, k_rb, v_rb,
+				      qsa_kpool, n_sel_blk, n_splits, attn_scale);
+		} else {
+			rc = launch3d(fn_gqa_attn_sparse_splitk_, nh, n_tokens, n_splits, 128u, sh,
+				      q_in, k_pool, v_pool, block_table_buf_,
+				      qsa_sel_blocks_buf_, qsa_sel_counts_buf_,
+				      splitk_o_buf_, splitk_ml_buf_,
+				      n_tokens, nh, nkvh, hd, slot_id, pos,
+				      max_blks, kv_tk, kv_tv, k_rb, v_rb,
+				      qsa_kpool, n_sel_blk, n_splits, attn_scale);
+		}
+		if (rc != 0)
+			return rc;
+		return launch(fn_gqa_splitk_reduce_, nh, n_tokens, 128u, 0u,
+			      splitk_o_buf_, splitk_ml_buf_, gate_p, out_buf,
+			      n_tokens, nh, hd, n_splits, has_gate);
+	}
+
 	int run_full_attention(const HipLayerWeights &lw,
 			       HipLayerState &st,
 			       uint32_t pos,
@@ -5635,19 +6970,39 @@ private:
 				return rc;
 			{
 				const uint32_t total = n_tokens * idx_hd;
-				rc = launch(fn_qsa_write_raw_, (total + 255u) / 256u, 1u, 256u, 0u,
-					    qsa_k_buf_, idx_raw_slot, n_tokens, idx_hd, pos);
+				if (ind) {
+					rc = launch(fn_qsa_write_raw_ind_, (total + 255u) / 256u, 1u, 256u, 0u,
+						    qsa_k_buf_, idx_raw_slot, d_step_args_, n_tokens, idx_hd);
+				} else {
+					rc = launch(fn_qsa_write_raw_, (total + 255u) / 256u, 1u, 256u, 0u,
+						    qsa_k_buf_, idx_raw_slot, n_tokens, idx_hd, pos);
+				}
 				if (rc != 0)
 					return rc;
 			}
 
 			if (lw.qsa_kpool > 0u) {
-				const uint32_t b_start = pos / lw.qsa_kpool;
-				const uint32_t b_end   = (pos + n_tokens) / lw.qsa_kpool;
-				if (b_end > b_start) {
-					rc = run_qsa_pool_range(lw, st, b_start, b_end, slot_id);
+				if (ind) {
+					const uint32_t idx_rdim = (cfg_.rotary_dim > 0u && cfg_.rotary_dim < idx_hd)
+								  ? cfg_.rotary_dim : idx_hd;
+					const unsigned int block = (idx_hd <= 128u) ? 128u : 256u;
+					const unsigned int sh    = align16_u32(static_cast<size_t>(idx_hd) * sizeof(float));
+					rc = launch(fn_qsa_pool_ind_, 1u, 1u, block, sh,
+						    idx_raw_slot,
+						    lw.idx_k_norm_w ? lw.idx_k_norm_w : dummy_buf_,
+						    idx_pool_slot, d_step_args_,
+						    lw.qsa_kpool, idx_hd, idx_rdim,
+						    lw.idx_k_norm_w ? 1u : 0u, cfg_.rms_eps, cfg_.rope_theta);
 					if (rc != 0)
 						return rc;
+				} else {
+					const uint32_t b_start = pos / lw.qsa_kpool;
+					const uint32_t b_end   = (pos + n_tokens) / lw.qsa_kpool;
+					if (b_end > b_start) {
+						rc = run_qsa_pool_range(lw, st, b_start, b_end, slot_id);
+						if (rc != 0)
+							return rc;
+					}
 				}
 			}
 
@@ -5665,10 +7020,8 @@ private:
 				const uint32_t idx_rdim = (cfg_.rotary_dim > 0u && cfg_.rotary_dim < idx_hd)
 							  ? cfg_.rotary_dim : idx_hd;
 				if (idx_rdim >= 2u) {
-					const uint32_t tot = n_tokens * idx_nh * (idx_rdim >> 1);
-					rc = launch(fn_rope_, (tot + 255u) / 256u, 1u, 256u, 0u,
-						    qsa_q_buf_, n_tokens, idx_nh, idx_hd, idx_rdim, pos,
-						    cfg_.rope_theta, 1u);
+					rc = launch_rope(qsa_q_buf_, n_tokens, idx_nh, idx_hd, idx_rdim, pos,
+							 1u, ind != nullptr);
 					if (rc != 0)
 						return rc;
 				}
@@ -5676,29 +7029,29 @@ private:
 				const uint32_t n_sel_blk = std::max<uint32_t>(1u, cfg_.indexer_top_k / lw.qsa_kpool);
 				const uint32_t max_blk   = static_cast<uint32_t>(
 					std::max<size_t>(1u, qsa_scores_max_blk_));
-				rc = launch(fn_qsa_select_, n_tokens, 1u, 256u, 0u,
-					    qsa_q_buf_, idx_pool_slot, qsa_scores_buf_,
-					    qsa_sel_blocks_buf_, qsa_sel_counts_buf_,
-					    n_tokens, pos, idx_nh, idx_hd, lw.qsa_kpool,
-					    cfg_.indexer_top_k, n_sel_blk, max_blk,
-					    1.0f / std::sqrtf(static_cast<float>(idx_hd)));
+				if (ind) {
+					rc = launch(fn_qsa_select_ind_, n_tokens, 1u, 256u, 0u,
+						    qsa_q_buf_, idx_pool_slot, qsa_scores_buf_,
+						    qsa_sel_blocks_buf_, qsa_sel_counts_buf_,
+						    d_step_args_, n_tokens, idx_nh, idx_hd, lw.qsa_kpool,
+						    cfg_.indexer_top_k, n_sel_blk, max_blk,
+						    1.0f / std::sqrtf(static_cast<float>(idx_hd)));
+				} else {
+					rc = launch(fn_qsa_select_, n_tokens, 1u, 256u, 0u,
+						    qsa_q_buf_, idx_pool_slot, qsa_scores_buf_,
+						    qsa_sel_blocks_buf_, qsa_sel_counts_buf_,
+						    n_tokens, pos, idx_nh, idx_hd, lw.qsa_kpool,
+						    cfg_.indexer_top_k, n_sel_blk, max_blk,
+						    1.0f / std::sqrtf(static_cast<float>(idx_hd)));
+				}
 				if (rc != 0)
 					return rc;
 
-				const unsigned int shared_bytes = align16_u32(
-					4u * static_cast<size_t>(hd) * sizeof(float));
-				rc = launch(fn_gqa_attn_sparse_, nh, n_tokens, 128u, shared_bytes,
-					    q_active, st.k_pool, st.v_pool, block_table_buf_,
-					    lw.has_output_gate ? gate_buf_ : dummy_buf_,
-					    qsa_sel_blocks_buf_, qsa_sel_counts_buf_,
-					    attn_out_buf_, n_tokens, nh, nkvh, hd, slot_id, pos,
-					    state_coord_.kv_pool().max_blocks_per_slot(),
-					    static_cast<uint32_t>(state_coord_.kv_type_k()),
-					    static_cast<uint32_t>(state_coord_.kv_type_v()),
-					    static_cast<uint32_t>(state_coord_.k_row_bytes()),
-					    static_cast<uint32_t>(state_coord_.v_row_bytes()),
-					    lw.has_output_gate ? 1u : 0u, lw.qsa_kpool, n_sel_blk,
-					    1.0f / std::sqrtf(static_cast<float>(hd)));
+				rc = launch_qsa_sparse_attn(q_active, st.k_pool, st.v_pool,
+							    gate_buf_, attn_out_buf_,
+							    n_tokens, slot_id, pos,
+							    lw.qsa_kpool, n_sel_blk,
+							    lw.has_output_gate, ind);
 				if (rc != 0)
 					return rc;
 			}
@@ -5760,10 +7113,6 @@ private:
 					   n_items, 0u, 0u, /*is_batched=*/true);
 		if (rc != 0)
 			return rc;
-
-		const float attn_scale = 1.0f / std::sqrtf(static_cast<float>(hd));
-		const unsigned int shared_bytes = align16_u32(4u * static_cast<size_t>(hd) * sizeof(float));
-		const uint32_t has_gate = lw.has_output_gate ? 1u : 0u;
 
 		bool any_sparse = false;
 		if (lw.has_qsa) {
@@ -5842,16 +7191,11 @@ private:
 						if (rc != 0)
 							return rc;
 
-						rc = launch(fn_gqa_attn_sparse_, nh, 1u, 128u, shared_bytes,
-							    qp_i, st.k_pool, st.v_pool, block_table_buf_, gp_i,
-							    qsa_sel_blocks_buf_, qsa_sel_counts_buf_, op_i,
-							    1u, nh, nkvh, hd, sid, pos_i,
-							    state_coord_.kv_pool().max_blocks_per_slot(),
-							    static_cast<uint32_t>(state_coord_.kv_type_k()),
-							    static_cast<uint32_t>(state_coord_.kv_type_v()),
-							    static_cast<uint32_t>(state_coord_.k_row_bytes()),
-							    static_cast<uint32_t>(state_coord_.v_row_bytes()),
-							    has_gate, lw.qsa_kpool, n_sel_blk, attn_scale);
+						rc = launch_qsa_sparse_attn(qp_i, st.k_pool, st.v_pool,
+									    gp_i, op_i,
+									    1u, sid, pos_i,
+									    lw.qsa_kpool, n_sel_blk,
+									    lw.has_output_gate);
 						if (rc != 0)
 							return rc;
 					} else {
@@ -6734,6 +8078,8 @@ private:
 		} else if (lw.hc_attn.valid) {
 			rc = run_mhc_pre_mix(hidden_buf_, 0u, lw.hc_attn,
 					     n_tokens, x_norm_buf_, mhc_inject_buf_);
+			if (rc == 0 && d2_tap_mixed_live_)
+				rc = d2_capture_mixed_taps(d2_tap_run_layer_, n_tokens);
 		} else {
 			rc = launch_rmsnorm(hidden_buf_, 0u, lw.attn_norm_w, x_norm_buf_,
 					    n_tokens, cfg_.d_model, cfg_.rms_eps);
@@ -6868,8 +8214,11 @@ private:
 		/* Token-grouped matrix-core path for prefill-sized batches; per-token kernels otherwise. The
 		 * per-layer veto runs before any sort / gather launch, so a layer the grouped kernels cannot
 		 * serve (e.g. mixed gate / up types) goes straight to the per-token kernels below. */
-		if (use_grouped_moe(lw, n_tokens))
-			return run_moe_grouped_experts(lw, n_tokens, out_buf, gate_w, up_w);
+		if (use_grouped_moe(lw, n_tokens)) {
+			const int grc = run_moe_grouped_experts(lw, n_tokens, out_buf, gate_w, up_w);
+			if (grc != -ENOTSUP)
+				return grc;
+		}
 
 		/* 1. Fused gate + up + SwiGLU for active local experts */
 		int rc = quant_registry_.launch_moe_gate_up(
@@ -7045,14 +8394,14 @@ private:
 		return 0;
 	}
 
-	bool moe_layer_supports_grouped(const HipLayerWeights &lw) const
+	bool moe_layer_supports_grouped(const HipLayerWeights &lw, uint32_t max_sorted_rows = 0u) const
 	{
 		if (!lw.is_moe || lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid())
 			return false;
 		const HipExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
 		const HipExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
 		return quant_registry_.supports_grouped_moe_layer(gate_w, up_w, lw.moe_fused_gate_up,
-								  lw.ffn_down_exps);
+								  lw.ffn_down_exps, max_sorted_rows);
 	}
 
 	/* True when prefill-sized MoE batches can use the token-grouped kernels (scratch is provisioned). */
@@ -7086,12 +8435,13 @@ private:
 	bool use_grouped_moe(const HipLayerWeights &lw, uint32_t n_tokens) const
 	{
 		const uint32_t n_local = lw.exp_end - lw.exp_start;
-		return n_tokens >= kMoeGroupMinTokens && n_local <= kMoeGroupMaxLocalExperts &&
-		       active_matmul_path() != MatmulPath::Scalar &&
-		       moe_tile_map_buf_ != nullptr && n_local <= moe_group_n_local_ &&
-		       static_cast<uint64_t>(n_tokens) * cfg_.n_experts_used <=
-			       std::numeric_limits<uint32_t>::max() &&
-		       moe_layer_supports_grouped(lw);
+		if (n_tokens < kMoeGroupMinTokens || n_local > kMoeGroupMaxLocalExperts ||
+		    active_matmul_path() == MatmulPath::Scalar ||
+		    moe_tile_map_buf_ == nullptr || n_local > moe_group_n_local_ ||
+		    static_cast<uint64_t>(n_tokens) * cfg_.n_experts_used >
+			    std::numeric_limits<uint32_t>::max())
+			return false;
+		return moe_layer_supports_grouped(lw, n_tokens * cfg_.n_experts_used);
 	}
 
 	/*
@@ -7108,7 +8458,8 @@ private:
 				    const HipExpertWeight &gate_w,
 				    const HipExpertWeight &up_w) const
 	{
-		const HipQuantLaunchCtx lc = quant_launch_ctx();
+		HipQuantLaunchCtx lc = quant_launch_ctx();
+		lc.forward_tokens    = n_tokens; /* the grouped launchers see routed rows; --fast-prefill gates on token rows */
 		uint32_t top_k     = cfg_.n_experts_used;
 		uint32_t d_model   = cfg_.d_model;
 		uint32_t n_local   = lw.exp_end - lw.exp_start;
@@ -7150,16 +8501,86 @@ private:
 		int rc = quant_registry_.launch_moe_grouped_gate_up(
 			lc, moe_sorted_x_buf_, gate_w, up_w, lw.moe_fused_gate_up,
 			moe_tile_map_buf_, moe_tile_count_buf_, moe_act_buf_, max_tiles, d_model,
-			cfg_.d_ff_expert);
+			cfg_.d_ff_expert, n_slots);
 		if (rc != 0)
 			return rc;
 
-		/* 4. Grouped down projection -> sorted_out (aliases moe_sorted_x_buf_) */
+		/*
+		 * 4. Grouped down projection: for M <= 32 on device-local VRAM slabs (d_model >= 512),
+		 *    offer the L3-pinned deterministic fixed-point int32/int64 atomic accumulator
+		 *    (__HIP_MEMORY_SCOPE_AGENT, strictly device-local hipMalloc VRAM). Handlers that
+		 *    consume it write directly into acc_vram and we finish with moe_combine_i32_to_f32
+		 *    + moe_reset_ovf_count; otherwise fall back to sorted_out + moe_ungroup_weighted_reduce.
+		 */
+		constexpr uint32_t kL3MaxTok = 32u;
+		const bool l3_ready = (n_tokens <= kL3MaxTok && cfg_.d_model >= 512u &&
+				       moe_sorted_weights_buf_ != nullptr &&
+				       moe_acc_i32_slab_.is_device_local_vram && moe_acc_i32_slab_.ptr != nullptr &&
+				       moe_ovf_log_slab_.is_device_local_vram && moe_ovf_log_slab_.ptr != nullptr &&
+				       moe_ovf_count_slab_.is_device_local_vram && moe_ovf_count_slab_.ptr != nullptr &&
+				       fn_moe_scatter_weights_ != nullptr &&
+				       fn_moe_combine_i32_ != nullptr &&
+				       fn_moe_reset_ovf_ != nullptr);
+		HipMoeL3AccCtx l3_ctx{};
+		bool           l3_consumed = false;
+		if (l3_ready) {
+			if (moe_l3_acc_dirty_) {
+				/* A previous combine / reset launch failed after the down kernel accumulated: drop its stale sums. */
+				rc = memset_async(moe_acc_i32_slab_.ptr, 0, moe_acc_i32_slab_.bytes);
+				if (rc == 0)
+					rc = memset_async(moe_ovf_count_slab_.ptr, 0, moe_ovf_count_slab_.bytes);
+				if (rc != 0)
+					return rc;
+				moe_l3_acc_dirty_ = false;
+			}
+			void    *slot_map = moe_tok_slot_map_buf_;
+			void    *weights  = moe_exp_weights_buf_;
+			void    *sw       = moe_sorted_weights_buf_;
+			uint32_t ns       = n_slots;
+			void    *sp[]     = { &slot_map, &weights, &sw, &ns };
+			rc = launch_kernel(fn_moe_scatter_weights_, (n_slots + 255u) / 256u, 1u, 1u,
+					   256u, 1u, 1u, 0u, sp);
+			if (rc != 0)
+				return rc;
+			l3_ctx.acc_i32              = moe_acc_i32_slab_.ptr;
+			l3_ctx.ovf_log              = moe_ovf_log_slab_.ptr;
+			l3_ctx.ovf_count            = moe_ovf_count_slab_.ptr;
+			l3_ctx.sorted_tok_idx       = moe_sorted_tok_idx_buf_;
+			l3_ctx.sorted_weights       = moe_sorted_weights_buf_;
+			l3_ctx.n_tokens             = n_tokens;
+			l3_ctx.top_k                = top_k;
+			l3_ctx.is_device_local_vram = true;
+			lc.moe_l3_acc               = &l3_ctx;
+			lc.moe_l3_acc_consumed      = &l3_consumed;
+		}
+
 		rc = quant_registry_.launch_moe_grouped_down(
 			lc, moe_act_buf_, lw.ffn_down_exps, moe_tile_map_buf_, moe_tile_count_buf_,
-			moe_sorted_x_buf_, max_tiles, cfg_.d_ff_expert, d_model);
+			moe_sorted_x_buf_, max_tiles, cfg_.d_ff_expert, d_model, n_slots);
+		/* A handler that consumed the accumulator has written into the slabs, whatever else it returned. */
+		if (l3_consumed)
+			moe_l3_acc_dirty_ = true;
 		if (rc != 0)
 			return rc;
+
+		if (l3_consumed) {
+			void *acc = moe_acc_i32_slab_.ptr;
+			void *ovf = moe_ovf_log_slab_.ptr;
+			void *cnt = moe_ovf_count_slab_.ptr;
+			void *out = out_buf;
+			void *cp[] = { &acc, &ovf, &cnt, &out, &n_tokens, &d_model };
+			rc = launch_kernel(fn_moe_combine_i32_, (d_model + 255u) / 256u, n_tokens, 1u,
+					   256u, 1u, 1u, 0u, cp);
+			if (rc != 0)
+				return rc;
+			void *rp[] = { &cnt };
+			rc = launch_kernel(fn_moe_reset_ovf_, 1u, 1u, 1u, 32u, 1u, 1u, 0u, rp);
+			if (rc != 0)
+				return rc;
+			/* Clean again only now: combine zeroed acc_i32 and the reset zeroed ovf_count. */
+			moe_l3_acc_dirty_ = false;
+			return 0;
+		}
 
 		/* 5. Deterministic weighted un-group: out[t] = sum_k w[t, k] * sorted_out[row(t, k)] */
 		void *sorted_out = moe_sorted_x_buf_;
@@ -7924,7 +9345,13 @@ private:
 	/* HIP Graph decode capture (hip_graph_cache.h) */
 	HipGraphDecodeCache graph_cache_;
 	bool                graph_ready_       = false;   /* runtime API, indirect kernels and step buffer present, no env veto */
+	bool                qsa_graph_ready_   = false;   /* indirect QSA decode kernels present in HSACO */
 	bool                graph_requested_   = true;    /* set_hip_graph_enabled (EngineOptions::enable_hip_graph) */
+	HeadScreenMode      head_screen_mode_      = HeadScreenMode::Auto;
+	uint32_t            fast_prefill_min_tokens_ = 0u;  /* EngineOptions::fast_prefill: INT8 WMMA prefill from this many rows; 0 = off */
+	bool                head_screen_ready_     = false;
+	const ModelStore   *hs_store_              = nullptr; /* staged by load_model, consumed by prepare_head_screen */
+	TensorView          hs_head_tv_{};
 	uint32_t            graph_gen_         = 0u;      /* bumped whenever a recorded graph's frozen pointers may change */
 	void               *d_step_args_       = nullptr; /* kDecodeStepArgsBufferBytes of device memory for DecodeStepArgs */
 	DecodeStepArgs      h_step_args_{};
@@ -7959,11 +9386,17 @@ private:
 	hipFunction_t fn_qsa_write_raw_     = nullptr;
 	hipFunction_t fn_qsa_pool_          = nullptr;
 	hipFunction_t fn_qsa_select_        = nullptr;
-	hipFunction_t fn_gqa_attn_sparse_   = nullptr;
+	hipFunction_t fn_gqa_attn_sparse_        = nullptr;
+	hipFunction_t fn_gqa_attn_sparse_splitk_ = nullptr;
 	hipFunction_t fn_ple_gate_value_    = nullptr;
 	hipFunction_t fn_ple_conv1d_        = nullptr;
 	hipFunction_t fn_ple_add_res_       = nullptr;
 	hipFunction_t fn_scope_steer_       = nullptr;
+	hipFunction_t fn_head_screen_4b_          = nullptr;
+	hipFunction_t fn_head_screen_mark_topk_   = nullptr;
+	hipFunction_t fn_head_screen_refine_2b_   = nullptr;
+	hipFunction_t fn_head_screen_gather_topk_ = nullptr;
+	hipFunction_t fn_head_screen_draft_2b_    = nullptr;
 	hipFunction_t fn_rope_batched_      = nullptr;
 	hipFunction_t fn_kv_write_paged_    = nullptr;
 	hipFunction_t fn_gqa_paged_         = nullptr;
@@ -7974,6 +9407,9 @@ private:
 	hipFunction_t fn_moe_group_         = nullptr;
 	hipFunction_t fn_moe_gather_        = nullptr;
 	hipFunction_t fn_moe_ungroup_       = nullptr;
+	hipFunction_t fn_moe_scatter_weights_ = nullptr;
+	hipFunction_t fn_moe_combine_i32_     = nullptr;
+	hipFunction_t fn_moe_reset_ovf_       = nullptr;
 	hipFunction_t fn_gqa_paged_flash_d64_      = nullptr;
 	hipFunction_t fn_gqa_paged_flash_d128_     = nullptr;
 	hipFunction_t fn_gqa_paged_flash_d256_     = nullptr;
@@ -7985,6 +9421,21 @@ private:
 	hipFunction_t fn_kv_write_paged_ind_       = nullptr;
 	hipFunction_t fn_gqa_paged_ind_            = nullptr;
 	hipFunction_t fn_gqa_paged_splitk_ind_     = nullptr;
+	hipFunction_t fn_qsa_write_raw_ind_           = nullptr;
+	hipFunction_t fn_qsa_pool_ind_                = nullptr;
+	hipFunction_t fn_qsa_select_ind_              = nullptr;
+	hipFunction_t fn_gqa_attn_sparse_ind_         = nullptr;
+	hipFunction_t fn_gqa_attn_sparse_splitk_ind_  = nullptr;
+
+	/* DFlash2 drafter kernels (optional, see resolve_dflash2_kernels) */
+	bool          d2_kernels_ready_      = false;
+	hipFunction_t fn_d2_capture_tap_     = nullptr;
+	hipFunction_t fn_d2_head_norm_rope_  = nullptr;
+	hipFunction_t fn_d2_ring_store_      = nullptr;
+	hipFunction_t fn_d2_causal_conv_     = nullptr;
+	hipFunction_t fn_d2_attn_            = nullptr;
+	hipFunction_t fn_d2_topk_            = nullptr;
+	hipFunction_t fn_d2_greedy_          = nullptr;
 
 	/* DeepSeek-family MLA (mla_ops.hip): rope, compressed-KV commit / gather, absorbed Split-K decode, flash prefill, routing */
 	hipFunction_t fn_mla_rope_                 = nullptr;
@@ -8034,12 +9485,10 @@ private:
 	bool        rec_history_enabled_   = false;
 	uint32_t    rec_history_max_slots_ = 0u;
 
-	/* Lazy host-mmap PLE table view */
-	const uint8_t                    *ple_table_data_      = nullptr;
-	GgmlType                          ple_table_type_      = GgmlType::Unknown;
-	uint64_t                          ple_table_rows_      = 0u;
-	size_t                            ple_table_row_bytes_ = 0u;
-	float                             ple_table_scale_     = 1.0f;
+	/* Lazy host-mmap PLE table view (single or sharded, pre-validated, NEVER uploaded to VRAM) */
+	PleShardedTable                                ple_table_;
+	std::vector<std::vector<std::vector<uint8_t>>> ple_table_shard_scratch_;
+	float                                          ple_table_scale_ = 1.0f;
 	std::vector<std::vector<int32_t>> ple_token_history_slots_;
 
 	/* VRAM weights & states */
@@ -8115,6 +9564,18 @@ private:
 	void *moe_tile_map_buf_       = nullptr; /* MoeGroupTileDesc [moe_max_group_tiles(cap, ...)] */
 	void *moe_tile_count_buf_     = nullptr; /* uint32 [1] */
 	void *moe_sorted_x_buf_       = nullptr; /* float [cap * top_k, d_model]; also sorted_out */
+	struct HipDeviceOnlySlab {
+		void  *ptr                  = nullptr;
+		size_t bytes                = 0u;
+		bool   is_device_local_vram = false;
+	};
+	void             *moe_sorted_weights_buf_ = nullptr; /* float [cap * top_k] */
+	HipDeviceOnlySlab moe_acc_i32_slab_{};               /* int32 [32, d_model] in device-local VRAM */
+	HipDeviceOnlySlab moe_ovf_log_slab_{};               /* HipMoeOvfEntry [262144] in device-local VRAM */
+	HipDeviceOnlySlab moe_ovf_count_slab_{};             /* uint32 [1] in device-local VRAM */
+	/* A down kernel accumulated into the slabs above and the combine + reset pair has not both launched since: the
+	 * slabs may hold stale sums, so the next L3 use zeroes the accumulator and the count first. */
+	mutable bool      moe_l3_acc_dirty_ = false;
 	uint32_t moe_group_n_local_   = 0u;      /* n_local the grouped scratch was sized for */
 	MatmulPath matmul_path_       = MatmulPath::Auto;
 	void *shexp_gate_buf_      = nullptr;
@@ -8143,6 +9604,199 @@ private:
 	void *logits_buf_          = nullptr;
 	void *wire_f16_buf_        = nullptr;
 	void *scope_res_buf_       = nullptr;
+	static constexpr uint32_t kHeadScreenHotBlocks = 16u;
+	static constexpr uint32_t kHeadScreenMinVocab  = 65536u;
+	void *hs_codes4_buf_       = nullptr;
+	void *hs_scales4_buf_      = nullptr;
+	void *hs_enorm4_buf_       = nullptr;
+	void *hs_codes2_buf_       = nullptr;
+	void *hs_scales2_buf_      = nullptr;
+	void *hs_enorm6_buf_       = nullptr;
+	void *hs_bmax_buf_         = nullptr;
+	void *hs_bub4_buf_         = nullptr;
+	void *hs_hot_flags_buf_    = nullptr;
+	void *hs_surv_flags_buf_   = nullptr;
+	void *hs_hot_ids_buf_      = nullptr;
+	void *hs_hot_cnt_buf_      = nullptr;
+	void *hs_hot_logits_buf_   = nullptr;
+	void *hs_compact_out_buf_  = nullptr;
+	uint32_t hs_scratch_tokens_ = 0u;
+	uint32_t hs_scratch_blocks_ = 0u;
+	uint32_t hs_scratch_hot_    = 0u;
+
+	/*
+	 * DFlash2 drafter (slot 0, solo speculative decoding): the resident drafter, the active tap layers, the tap
+	 * staging of the last captured slot-0 forward and the context the rings hold, in absolute positions.
+	 */
+	HipDflash2            d2_;
+	std::vector<uint32_t> d2_tap_layers_;           /* empty = capture off */
+	bool                  d2_tap_mixed_live_  = false; /* run_layer_loop is executing a tapped mHC layer */
+	uint32_t              d2_tap_run_layer_   = 0u;    /* the layer it is executing */
+	void                 *d2_stage_buf_       = nullptr; /* float [rows, n_taps * d_model] */
+	size_t                d2_stage_cap_bytes_ = 0u;
+	uint32_t              d2_stage_rows_      = 0u;  /* rows of the last tapped call a commit may still promote */
+	uint32_t              d2_stage_pos_       = 0u;  /* absolute position of staged row 0 */
+	uint64_t              d2_ring_lo_         = 0u;  /* oldest position still valid in the rings */
+	uint64_t              d2_next_pos_        = 0u;  /* the rings hold [d2_ring_lo_, d2_next_pos_) */
+
+	void clear_head_screen_weights()
+	{
+		head_screen_ready_ = false;
+		free_dev(hs_codes4_buf_);
+		free_dev(hs_scales4_buf_);
+		free_dev(hs_enorm4_buf_);
+		free_dev(hs_codes2_buf_);
+		free_dev(hs_scales2_buf_);
+		free_dev(hs_enorm6_buf_);
+	}
+
+	void clear_head_screen_scratch()
+	{
+		free_dev(hs_bmax_buf_);
+		free_dev(hs_bub4_buf_);
+		free_dev(hs_hot_flags_buf_);
+		free_dev(hs_surv_flags_buf_);
+		free_dev(hs_hot_ids_buf_);
+		free_dev(hs_hot_cnt_buf_);
+		free_dev(hs_hot_logits_buf_);
+		free_dev(hs_compact_out_buf_);
+		hs_scratch_tokens_ = 0u;
+		hs_scratch_blocks_ = 0u;
+		hs_scratch_hot_    = 0u;
+	}
+
+	int ensure_head_screen_scratch(uint32_t out_tokens, uint32_t B, uint32_t H)
+	{
+		if (hs_bmax_buf_ != nullptr &&
+		    out_tokens <= hs_scratch_tokens_ &&
+		    B == hs_scratch_blocks_ &&
+		    H == hs_scratch_hot_)
+			return 0;
+
+		int rc = sync();
+		if (rc != 0)
+			return rc;
+		clear_head_screen_scratch();
+
+		const size_t mb   = static_cast<size_t>(out_tokens) * static_cast<size_t>(B);
+		const size_t mh   = static_cast<size_t>(out_tokens) * static_cast<size_t>(H);
+		hs_bmax_buf_       = alloc_dev(mb * sizeof(float));
+		hs_bub4_buf_       = alloc_dev(mb * sizeof(float));
+		hs_hot_flags_buf_  = alloc_dev(mb * sizeof(uint8_t));
+		hs_surv_flags_buf_ = alloc_dev(mb * sizeof(uint8_t));
+		hs_hot_ids_buf_    = alloc_dev(mh * sizeof(uint32_t));
+		hs_hot_cnt_buf_    = alloc_dev(static_cast<size_t>(out_tokens) * sizeof(uint32_t));
+		hs_hot_logits_buf_ = alloc_dev(mh * 128u * sizeof(float));
+		hs_compact_out_buf_ = alloc_dev(static_cast<size_t>(out_tokens) * sizeof(CompactLogitRow));
+		if (!hs_bmax_buf_ || !hs_bub4_buf_ || !hs_hot_flags_buf_ || !hs_surv_flags_buf_ ||
+		    !hs_hot_ids_buf_ || !hs_hot_cnt_buf_ || !hs_hot_logits_buf_ || !hs_compact_out_buf_) {
+			clear_head_screen_scratch();
+			return -ENOMEM;
+		}
+		hs_scratch_tokens_ = out_tokens;
+		hs_scratch_blocks_ = B;
+		hs_scratch_hot_    = H;
+		return 0;
+	}
+
+	/*
+	 * load_model only records whether this backend should carry a HeadScreen index and where its LM head lives;
+	 * prepare_head_screen() builds it after the engine has placed every required allocation, so the optional index
+	 * only takes VRAM that is left over.
+	 */
+	void stage_head_screen(const ModelWeightManifest &manifest, const ModelStore &store)
+	{
+		clear_head_screen_weights();
+		hs_store_ = nullptr;
+		if (head_screen_mode_ == HeadScreenMode::Off || experts_only_ || !has_head_ || !lm_head_.valid())
+			return;
+		/* MTP-only drafter backend: it never runs the full-vocab final_norm_and_lm_head_topk. */
+		if (layers_.empty() && mtp_.loaded)
+			return;
+		if (cfg_.vocab_size == 0u || (cfg_.d_model % kHeadScreenGroupSize) != 0u)
+			return;
+		if (head_screen_mode_ == HeadScreenMode::Auto && cfg_.vocab_size < kHeadScreenMinVocab)
+			return;
+		if (!quant_registry_.supports_matmul_blocks(lm_head_.format))
+			return;
+
+		const TensorView *head_tv = (manifest.tied_lm_head && manifest.token_embd)
+					    ? manifest.token_embd
+					    : manifest.lm_head;
+		if (!head_tv)
+			return;
+		hs_head_tv_ = *head_tv;
+		hs_store_   = &store;
+	}
+
+	void prepare_head_screen(uint64_t reserve_bytes) override
+	{
+		const ModelStore *store = hs_store_;
+		hs_store_               = nullptr;
+		if (!store || head_screen_ready_ || head_screen_mode_ == HeadScreenMode::Off)
+			return;
+
+		const size_t V = static_cast<size_t>(cfg_.vocab_size);
+		const size_t K = static_cast<size_t>(cfg_.d_model);
+		const size_t est_bytes =
+			(K / 8u) * V * sizeof(uint32_t) +
+			(K / 128u) * V * sizeof(uint16_t) +
+			V * sizeof(float) +
+			(K / 16u) * V * sizeof(uint32_t) +
+			(K / 128u) * V * sizeof(uint16_t) +
+			V * sizeof(float);
+
+		/* Leave the engine's lazily allocated scratch (reserve_bytes) plus slack free; without a free-memory query
+		 * only an explicit --head-screen on builds it. */
+		size_t free_b = 0u, total_b = 0u;
+		const bool have_info = hip_ && hip_->hipMemGetInfo &&
+				       hip_->hipMemGetInfo(&free_b, &total_b) == kHipSuccess && total_b > 0u;
+		if (!have_info && head_screen_mode_ != HeadScreenMode::On)
+			return;
+		if (have_info) {
+			const size_t slack = std::min<size_t>(total_b / 4u, 2048ull << 20);
+			if (free_b < est_bytes + reserve_bytes + slack) {
+				std::fprintf(stderr,
+					     "HipBackend: skipping HeadScreen index (%zu MiB) due to VRAM headroom (%zu MiB free)\n",
+					     est_bytes >> 20, free_b >> 20);
+				return;
+			}
+		}
+
+		active_store_ = store;
+		WeightBundle head_wb{};
+		int rc = materialize_weight_bundle(hs_head_tv_, head_wb);
+		active_store_ = nullptr;
+		if (rc != 0) {
+			plane_scratch_.clear();
+			return;
+		}
+
+		HeadScreenData hs;
+		rc = build_head_screen(head_wb, cfg_.vocab_size, cfg_.d_model, hs);
+		plane_scratch_.clear();
+		plane_scratch_.shrink_to_fit();
+		if (rc != 0) {
+			std::fprintf(stderr, "HipBackend: HeadScreen build failed (rc=%d); using dense lm_head\n", rc);
+			return;
+		}
+
+		auto upload_hs = [&](const auto &vec, void *&dst) -> bool {
+			const size_t nb = vec.size() * sizeof(vec[0]);
+			return upload_raw_dev_rc(vec.data(), nb, dst) == 0;
+		};
+		if (!upload_hs(hs.codes4, hs_codes4_buf_) ||
+		    !upload_hs(hs.scales4, hs_scales4_buf_) ||
+		    !upload_hs(hs.enorm4, hs_enorm4_buf_) ||
+		    !upload_hs(hs.codes2, hs_codes2_buf_) ||
+		    !upload_hs(hs.scales2, hs_scales2_buf_) ||
+		    !upload_hs(hs.enorm6, hs_enorm6_buf_)) {
+			clear_head_screen_weights();
+			std::fprintf(stderr, "HipBackend: HeadScreen VRAM upload failed; using dense lm_head\n");
+			return;
+		}
+		head_screen_ready_ = true;
+	}
 	void *scope_steer_buf_     = nullptr;
 	size_t scope_steer_cap_    = 0u;
 	mutable std::vector<float> host_steer_buf_;

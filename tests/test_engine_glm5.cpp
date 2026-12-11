@@ -3118,6 +3118,7 @@ void test_backend_matches_textbook_oracle()
 			Rig r;
 			if (!make_rig(path, r, 64u, 1u) || !forward(r, 0u, 0u, toks.data(), kPrefill, lg))
 				return;
+			CHECK(r.be->set_hidden_tap_layers({0u}) == -ENOTSUP, "GLM-5.3 has no DFlash2 tap definition");
 			for (uint32_t p = 0u; p < kPrefill; p++)
 				if (!logits_close(lg.data() + static_cast<size_t>(p) * Vn, ref.logits[p], V.tol, name + " / prefill", p))
 					return;

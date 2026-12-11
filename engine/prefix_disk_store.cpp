@@ -633,11 +633,12 @@ int PrefixDiskStore::open(const PrefixDiskConfig &cfg,
 
 		ColdIndexEntry item;
 		std::memcpy(item.key_hash.data(), hdr.key_hash, 16u);
-		item.filename      = fname;
-		item.tokens        = std::move(tokens);
-		item.has_secondary = (hdr.flags & kCpxFlagHasSecondary) != 0u;
-		item.file_bytes    = static_cast<uint64_t>(st.st_size);
-		item.mtime_ns      = stat_mtime_ns(st);
+		item.filename        = fname;
+		item.tokens          = std::move(tokens);
+		item.has_secondary   = (hdr.flags & kCpxFlagHasSecondary) != 0u;
+		item.has_mtp_primary = hdr.pri_mtp_h_bytes != 0u;
+		item.file_bytes      = static_cast<uint64_t>(st.st_size);
+		item.mtime_ns        = stat_mtime_ns(st);
 		total_ns_bytes += item.file_bytes;
 		out_index.push_back(std::move(item));
 	}
@@ -806,12 +807,13 @@ int PrefixDiskStore::put(const std::vector<int32_t> &tokens,
 			(void)run_global_gc_locked(dst_path, out_evicted_local_filenames);
 	}
 
-	out_meta.key_hash      = key_hash;
-	out_meta.filename      = filename;
-	out_meta.tokens        = tokens;
-	out_meta.has_secondary = !secondary.empty();
-	out_meta.file_bytes    = file_bytes;
-	out_meta.mtime_ns      = mtime_ns;
+	out_meta.key_hash        = key_hash;
+	out_meta.filename        = filename;
+	out_meta.tokens          = tokens;
+	out_meta.has_secondary   = !secondary.empty();
+	out_meta.has_mtp_primary = !primary.mtp_boundary_h.empty();
+	out_meta.file_bytes      = file_bytes;
+	out_meta.mtime_ns        = mtime_ns;
 	return 0;
 }
 

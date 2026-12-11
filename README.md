@@ -179,6 +179,7 @@ All formats load natively across CPU, Metal 4, and R9700 HIP 7 with no boot-time
 | **Compressed-Tensors** | `compressed-tensors` FP8 and NVFP4 safetensors |
 | **FP4 Safetensors** | Native 4-bit floating-point safetensors (ModelOpt/HF NVFP4 and OCP MXFP4) |
 | **EXL3 Safetensors** | ExLlamaV3 (`3inst`, `mcg`, `mul1` codebooks; integer `1..8` bpw and half-bit rates) |
+| **FITQ v1.0 (`.fitq`)** | Single-file SHA-256 verified binary containers (`t2`–`t6` trellis codes, `plain8`, `int8row`/`packedrow` embeddings and sharded PLE tables, Sylvester FWHT rotations, homogeneous and mixed-expert MoE with grouped matrix-core prefill) |
 
 ## Settings
 
@@ -189,7 +190,7 @@ Common `cinder serve` options (run `cinder serve --help` or see [docs/SERVER.md]
 | `--mode <mode>` | `single-metal` | Execution mode (`auto`, `single-metal`, `single-hip`, `layer-split`, `expert-split`, `prefill-decode`, `speculative`, `single-cpu`) |
 | `--auto-policy <policy>` | `hip-first` | Auto placement policy (`hip-first`, `metal-first`, `unified-first`, `metal-only`) |
 | `--idle-release <dur>` | `off` | Release model memory into `dormant` state after inactivity (`90s`, `10m`, `1.5h`); transparently reloads on next request |
-| `--context-len <N>` | `4096` | KV cache context window per sequence (`auto` / `0` sizes to available budget) |
+| `--context-len <N>` | `4096` | KV cache context window per sequence (`auto` / `0` sizes to available budget and fails to start if nothing fits) |
 | `--kv-type <fmt>` | `f16` | Paged KV cache format (`f16`, `q8_0`, `q4_0`); override K/V individually with `--kv-type-k` / `--kv-type-v` |
 | `--kv-pool-tokens <N>` | `0` (auto) | Paged KV pool capacity per backend in tokens |
 | `--max-batch-size <N>` | `4` | Concurrent batch slots (`1..16`; `1` for `prefill-decode`) |
@@ -221,4 +222,15 @@ Supports live token telemetry (`X-Scope-Trace`), logit-lens and J-lens decoding,
 
 ## License
 
-Cinder's original source code is [MIT-licensed](LICENSE). Prebuilt distributions also include `r9700_ops.hsaco` compiled against ROCm Device Libs (`NCSA`); see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and [`LICENSES/`](LICENSES/). External GPU driver, runtime, and firmware components are provided separately by [`macrdna`](https://github.com/trozzelle/macrdna). Model weights keep their own licenses.
+Cinder's original source code is [MIT-licensed](LICENSE). The FITQ decoders are a modified port of Morrowmake's Apache-2.0 reference decoder, and the FITQ conformance vectors in the tests are CC BY 4.0. Prebuilt distributions also include `r9700_ops.hsaco` compiled against ROCm Device Libs (`NCSA`); see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and [`LICENSES/`](LICENSES/). External GPU driver, runtime, and firmware components are provided separately by [`macrdna`](https://github.com/trozzelle/macrdna). Model weights keep their own licenses.
+
+## Acknowledgments
+
+Cinder uses techniques and formats from these projects:
+
+- **[ExLlamaV3](https://github.com/turboderp-org/exllamav3)** by turboderp: the EXL3 trellis quantization format, which Cinder decodes natively.
+- **[FITQ](https://github.com/Morrowmake/fitq)** by Morrowmake: the `.fitq` container and its SWAR trellis codes.
+- **[TinyGPU](https://github.com/tinygrad/tinygrad)** from tinygrad: the Apple-signed PCIDriverKit bridge that [`macrdna`](https://github.com/trozzelle/macrdna) uses to reach the R9700.
+- **[TensorFold](https://github.com/ashhart/TensorFold)** by ashhart, through jayleaton's [Qwen4-35B-A3B R9700 recipe](https://github.com/jayleaton/qwen4-35b-a3b-tensorfold): the exact Cauchy-Schwarz vocabulary screen for the LM head, W4A8 INT8 WMMA for trellis weights, the LDS-free DPP/`permlane16` 128-point Hadamard transform, and the L3-pinned deterministic `int32` MoE combine.
+- **[RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)**: the DFlash2 block drafter for Qwen4-35B-A3B. Cinder implements its architecture and loads its weights.
+- **[radiance](https://codeberg.org/StillDeadcode/radiance)** by StillDeadcode, with spizzerp's [R9700 patches](https://github.com/Spizzerp/qwen4-35b-a3b-r9700-radiance): prompt-copy drafting next to a drafter, where a copy is accepted only when it agrees with the drafter (`--draft-hybrid-agree`).

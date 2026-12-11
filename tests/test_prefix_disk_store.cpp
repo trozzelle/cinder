@@ -586,7 +586,7 @@ void test_prefix_cache_two_tier_behaviors()
 		auto qSec = kSec;
 		qSec.push_back(77);
 		uint32_t mlen = 0u;
-		auto hit_sec = pc.find_best_match(qSec, /*is_hybrid=*/true, mlen, /*require_secondary=*/true);
+		auto hit_sec = pc.find_best_match(qSec, /*is_hybrid=*/true, mlen, PrefixEntryNeeds::Secondary);
 		assert(hit_sec != nullptr && !hit_sec->secondary_snap.empty());
 
 		/* Hybrid model (is_hybrid = true) NEVER drops shorter system-prompt anchor checkpoint (Finding #4) */
@@ -637,6 +637,71 @@ void test_prefix_cache_two_tier_behaviors()
 		assert(pc2.stats().disk_entries == 2u);
 		pc2.clear(/*include_disk=*/true);
 		assert(pc2.stats().disk_entries == 0u);
+	}
+}
+
+/*
+ * Same-GPU speculative MTP keeps the MTP rows and the boundary hidden state in the primary snapshot
+ * (PrefixEntryNeeds::MtpPrimary). Such entries must be preferred over longer target-only ones in RAM and on SSD,
+ * survive a target-only re-insert, never be superseded by a target-only extension, and keep their flag in the
+ * cold index after a restart.
+ */
+void test_prefix_cache_mtp_primary_needs()
+{
+	const auto kM = make_seq(32u, 7000);
+	auto       kT = kM;
+	for (int32_t i = 0; i < 16; ++i)
+		kT.push_back(9000 + i);
+	auto q = kT;
+	q.push_back(42);
+
+	/* RAM tier */
+	{
+		PrefixCache pc(4u, 64ull * 1024ull * 1024ull);
+		pc.insert(kM, make_synth_snap(32u, 1024u, 1u, /*with_ple_and_mtp=*/true), StateSnapshot{});
+		pc.insert(kT, make_synth_snap(48u, 1024u, 2u), StateSnapshot{});
+		uint32_t mlen = 0u;
+		auto any = pc.find_best_match(q, /*is_hybrid=*/true, mlen);
+		assert(any != nullptr && mlen == 48u);
+		auto mtp = pc.find_best_match(q, /*is_hybrid=*/true, mlen, PrefixEntryNeeds::MtpPrimary);
+		assert(mtp != nullptr && mlen == 32u && !mtp->primary_snap.mtp_boundary_h.empty());
+		assert(pc.find_best_match(q, /*is_hybrid=*/true, mlen, PrefixEntryNeeds::Secondary) == nullptr);
+
+		/* A batched target-only turn re-inserting kM keeps the MTP state. */
+		pc.insert(kM, make_synth_snap(32u, 1024u, 3u), StateSnapshot{});
+		mtp = pc.find_best_match(q, /*is_hybrid=*/true, mlen, PrefixEntryNeeds::MtpPrimary);
+		assert(mtp != nullptr && mlen == 32u && !mtp->primary_snap.mtp_boundary_h.empty());
+	}
+
+	/* SSD tier */
+	ScopedTempDir td;
+	PrefixCacheConfig cfg;
+	cfg.max_slots                  = 1u;
+	cfg.max_bytes                  = 64ull * 1024ull * 1024ull;
+	cfg.history_spacing            = 512u;
+	cfg.is_hybrid                  = false;
+	cfg.disk.dir                   = (td.path / "mtp").string();
+	cfg.disk.namespace_hash        = sha256_prefix16("ns-mtp", 6u);
+	cfg.disk.max_disk_bytes        = 64ull * 1024ull * 1024ull;
+	cfg.disk.max_daily_write_bytes = 0u;
+	{
+		PrefixCache pc(cfg);
+		assert(pc.disk_enabled());
+		pc.insert(kM, make_synth_snap(32u, 1024u, 4u, /*with_ple_and_mtp=*/true), StateSnapshot{});
+		pc.insert(kT, make_synth_snap(48u, 1024u, 5u), StateSnapshot{});
+		/* kM is evicted and NOT superseded by the target-only extension kT. */
+		assert(pc.stats().disk_writes == 1u);
+		pc.insert(make_seq(32u, 50000), make_synth_snap(32u, 1024u, 6u), StateSnapshot{});
+		assert(pc.stats().disk_writes == 2u);
+	}
+	{
+		PrefixCache pc2(cfg);
+		uint32_t mlen = 0u;
+		auto mtp = pc2.find_best_match(q, /*is_hybrid=*/false, mlen, PrefixEntryNeeds::MtpPrimary);
+		assert(mtp != nullptr && mlen == 32u && mtp->promoted_from_disk);
+		assert(!mtp->primary_snap.mtp_boundary_h.empty());
+		assert(pc2.peek_best_match_len(q, /*is_hybrid=*/false, PrefixEntryNeeds::MtpPrimary) == 32u);
+		assert(pc2.peek_best_match_len(q, /*is_hybrid=*/false) == 48u);
 	}
 }
 
@@ -701,6 +766,7 @@ int main()
 	test_corrupt_purge_enoent_root_recovery_and_symlink();
 	test_global_lru_gc_and_wear_budget();
 	test_prefix_cache_two_tier_behaviors();
+	test_prefix_cache_mtp_primary_needs();
 	test_concurrent_stress();
 	std::printf("PASS: test_prefix_disk_store\n");
 	return 0;

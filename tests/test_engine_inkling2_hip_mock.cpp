@@ -1052,7 +1052,7 @@ void test_load_failures()
 		CHECK_EQ(st()->module_load_count, 1);
 		CHECK_EQ(st()->last_stream_flags, 0x01u);
 		CHECK_EQ(st()->last_event_flags, 0x02u);
-		CHECK_EQ(st()->active_allocs, 2); /* the null-argument placeholder and the EXL3 registry scratch */
+		CHECK_EQ(st()->active_allocs, 2); /* the null-argument placeholder and EXL3 registry scratch (FITQ allocates lazily) */
 	}
 	CHECK_EQ(st()->module_unload_count, 1);
 	CHECK_EQ(st()->active_allocs, 0);
@@ -1091,7 +1091,10 @@ void test_kernel_lookups_and_rollback()
 	CHECK_EQ(seen["embed_lookup"], 1);
 	CHECK_EQ(seen["moe_grouped_gate_up_swiglu_nvfp4_wmma"], 1);
 
-	/* A failed lookup at any position rolls the whole backend back: nothing leaks. */
+	/*
+	 * A failed lookup at any position rolls the whole backend back: nothing leaks. That includes the INT8-activation
+	 * prefill kernels (`*_a8`, --fast-prefill), which are mandatory with the base symbols.
+	 */
 	for (size_t i = 0u; i < names.size(); i++) {
 		g_mock.reset_state();
 		st()->fail_get_fn_index = static_cast<int>(i);
@@ -1765,7 +1768,7 @@ void test_registry_tables_isolated_from_model_reload()
 		CHECK(be != nullptr);
 		CHECK_EQ(h.loads, 1);
 		CHECK(h.table != nullptr);
-		CHECK_EQ(st()->active_allocs, 3); /* the placeholder, the EXL3 registry scratch and the handler's table */
+		CHECK_EQ(st()->active_allocs, 3); /* the placeholder, EXL3 registry scratch, and the handler's table */
 
 		const Model &m = g_env->model;
 		CHECK(be->load_model(*m.store, m.cfg, 0u, m.cfg.n_layers, true, true) == 0);

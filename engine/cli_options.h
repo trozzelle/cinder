@@ -41,6 +41,7 @@ inline bool parse_draft_mode(const std::string &s, DraftMode &out)
 {
 	if (s == "external") { out = DraftMode::External; return true; }
 	if (s == "mtp")      { out = DraftMode::Mtp;      return true; }
+	if (s == "dflash2")  { out = DraftMode::DFlash2;  return true; }
 	return false;
 }
 
@@ -66,6 +67,14 @@ inline bool parse_matmul_path(const std::string &s, MatmulPath &out)
 	if (s == "scalar") { out = MatmulPath::Scalar; return true; }
 	if (s == "wmma")   { out = MatmulPath::Wmma;   return true; }
 	if (s == "mpp")    { out = MatmulPath::Mpp;    return true; }
+	return false;
+}
+
+inline bool parse_head_screen_mode(const std::string &s, HeadScreenMode &out)
+{
+	if (s == "auto") { out = HeadScreenMode::Auto; return true; }
+	if (s == "on")   { out = HeadScreenMode::On;   return true; }
+	if (s == "off")  { out = HeadScreenMode::Off;  return true; }
 	return false;
 }
 
@@ -131,6 +140,7 @@ struct EngineCliState {
 	bool kv_type_k_set        = false;
 	bool kv_type_v_set        = false;
 	bool prefix_cache_dir_set = false;
+	bool hybrid_agree_set     = false;
 };
 
 /*
@@ -168,6 +178,25 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		const char *v = require_arg("--mtp-model");
 		if (!v) return -1;
 		opts.mtp_model_path = v;
+		return 1;
+	}
+	if (arg == "--dflash2-model") {
+		const char *v = require_arg("--dflash2-model");
+		if (!v) return -1;
+		opts.dflash2_model_path = v;
+		return 1;
+	}
+	if (arg == "--draft-hybrid-agree") {
+		const char *v = require_arg("--draft-hybrid-agree");
+		if (!v || !parse_u32(v, opts.hybrid_draft.copy_agree_tokens)) {
+			std::fprintf(stderr, "Error: invalid --draft-hybrid-agree (expected a token count >= 0)\n");
+			return -1;
+		}
+		state.hybrid_agree_set = true;
+		return 1;
+	}
+	if (arg == "--no-prompt-copy") {
+		opts.hybrid_draft.enable_prompt_copy = false;
 		return 1;
 	}
 	if (arg == "--mode") {
@@ -295,6 +324,7 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			std::fprintf(stderr, "Error: invalid --draft-tokens\n");
 			return -1;
 		}
+		opts.draft_tokens_explicit = true;
 		return 1;
 	}
 	if (arg == "--max-tokens") {
@@ -319,10 +349,12 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--prefill-chunk") {
 		const char *v = require_arg("--prefill-chunk");
-		if (!v || !parse_u32(v, opts.prefill_chunk) || opts.prefill_chunk == 0u) {
-			std::fprintf(stderr, "Error: invalid --prefill-chunk\n");
+		if (!v || !parse_u32(v, opts.prefill_chunk)) {
+			std::fprintf(stderr, "Error: invalid --prefill-chunk (must be >= 0; 0 = auto)\n");
 			return -1;
 		}
+		/* 0 asks the engine to size the chunk itself; any positive value is used as given. */
+		opts.prefill_chunk_explicit = (opts.prefill_chunk > 0u);
 		return 1;
 	}
 	if (arg == "--prefix-cache-slots") {
@@ -451,6 +483,19 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		opts.enable_hip_graph = false;
 		return 1;
 	}
+	if (arg == "--fast-prefill") {
+		opts.fast_prefill = true;
+		return 1;
+	}
+	if (arg == "--head-screen") {
+		const char *v = require_arg("--head-screen");
+		if (!v || !parse_head_screen_mode(v, opts.head_screen)) {
+			std::fprintf(stderr, "Error: invalid --head-screen '%s' (expected auto|on|off)\n",
+				     v ? v : "");
+			return -1;
+		}
+		return 1;
+	}
 	return 0;
 }
 
@@ -463,6 +508,14 @@ inline void finalize_engine_options(EngineOptions &opts, const EngineCliState &s
 		if (!state.second_gpu_set)
 			opts.second_gpu = GpuChoice::Hip;
 	}
+	/*
+	 * Hybrid prompt-copy widens every verify pass to 17 rows, and the recurrent-state history ring with it. Same-GPU
+	 * drafting (dflash2, same-GPU mtp) takes it by default; cross-GPU speculation keeps --draft-tokens + 1 rows unless
+	 * --draft-hybrid-agree asks for prompt-copy explicitly.
+	 */
+	if (opts.mode == ExecMode::Speculative && opts.draft_mode != DraftMode::External &&
+	    opts.draft_gpu != opts.target_gpu && !state.hybrid_agree_set)
+		opts.hybrid_draft.enable_prompt_copy = false;
 }
 
 } /* namespace cinder::cli */

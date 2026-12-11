@@ -17,6 +17,7 @@
  *       * quant_fp8.hip:  native zero-copy 2-plane FP8 E4M3FN (Tiled2D/OutputVec/InputVec)
  *       * quant_fp4.hip:  native zero-copy 2-4 plane FP4 E2M1 (NVFP4 block-16 & MXFP4 block-32)
  *       * quant_exl3.hip: native zero-copy 3-plane ExLlamaV3 trellis + Hadamard (3inst/mcg/mul1)
+ *       * quant_fitq.hip: native zero-copy 2-4 plane FITQ v1.0 (packed/plain8/int8row/packedrow)
  *   - Zero-replay per-token recurrent state ring (DeltaNet + PLE)
  *   - HIP Graph decode replay: rope_apply_ind, kv_cache_write_paged_ind, gqa_attention_paged_ind and
  *       gqa_attention_paged_splitk_ind (plus the ink2_*_ind kernels of inkling2_ops.hip) read the
@@ -42,6 +43,7 @@
 #include "quant_fp8.hip"
 #include "quant_fp4.hip"
 #include "quant_exl3.hip"
+#include "quant_fitq.hip"
 #include "inkling2_ops.hip"
 
 /* The paged KV layout (KV_TYPE_*, KV_BLOCK_SIZE / KV_BLOCK_SHIFT, kv_pool_row_offset) and the F16 / Q8_0 / Q4_0 row
@@ -1906,6 +1908,76 @@ extern "C" __global__ __launch_bounds__(256) void moe_ungroup_weighted_reduce(co
 	out[static_cast<uint64_t>(t) * static_cast<uint64_t>(d_model) + col] = acc;
 }
 
+/*
+ * moe_scatter_sorted_weights: sorted_weights[tok_slot_to_sorted[s]] = expert_weights[s].
+ * Grid: (ceil(n_slots / 256), 1, 1), Block: (256, 1, 1).
+ */
+extern "C" __global__ __launch_bounds__(256) void moe_scatter_sorted_weights(
+	const uint32_t *tok_slot_to_sorted,
+	const float    *expert_weights,
+	float          *sorted_weights,
+	uint32_t        n_slots)
+{
+	const uint32_t s = blockIdx.x * blockDim.x + threadIdx.x;
+	if (s >= n_slots)
+		return;
+	const uint32_t pos = tok_slot_to_sorted[s];
+	if (pos != MOE_INVALID_SORTED_IDX)
+		sorted_weights[pos] = expert_weights[s];
+}
+
+/*
+ * moe_combine_i32_to_f32: converts L3-resident fixed-point int32 accumulator acc_vram[t, col]
+ * into out[t, col], adds the rare overflow-log entries of that column (int64 fixed-point spills and
+ * unscaled floats for NaN / +-Inf / out-of-range values, which propagate to out) and zeroes acc_vram
+ * in place for the next layer. If more than kHipMoeOvfCap spills were requested the log is incomplete and every
+ * output of the combine is NaN. ovf_count is reset by moe_reset_ovf_count once every block has read it.
+ * The int64 spills sum exactly in any order; the float entries are summed in double, which keeps the
+ * result independent of the (atomic-claim) slot order for all but extreme magnitude spreads.
+ * Grid: (ceil(d_model / 256), n_tokens, 1), Block: (256, 1, 1).
+ */
+extern "C" __global__ __launch_bounds__(256) void moe_combine_i32_to_f32(
+	int32_t              *acc_vram,
+	const HipMoeOvfEntry *ovf_log,
+	uint32_t             *ovf_count,
+	float                *out,
+	uint32_t              n_tokens,
+	uint32_t              d_model)
+{
+	const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+	const uint32_t t   = blockIdx.y;
+	if (col >= d_model || t >= n_tokens)
+		return;
+
+	const uint32_t off      = t * d_model + col;
+	int64_t        sum      = static_cast<int64_t>(acc_vram[off]);
+	double         fp_extra = 0.0;
+	acc_vram[off]           = 0;
+
+	const uint32_t n_ovf = ovf_count[0];
+	if (__builtin_expect(n_ovf != 0u, 0)) {
+		/* Spills past the cap were dropped by hip_moe_acc_add_i32_agent: poison the whole combine rather than emit finite garbage. */
+		if (n_ovf > kHipMoeOvfCap) {
+			out[off] = __int_as_float(0x7fc00000);
+			return;
+		}
+		for (uint32_t i = 0u; i < n_ovf; i++) {
+			if (ovf_log[i].off == off) {
+				sum      += ovf_log[i].val;
+				fp_extra += static_cast<double>(ovf_log[i].fp_val);
+			}
+		}
+	}
+	out[off] = static_cast<float>(static_cast<double>(sum) * kHipMoeAccInv + fp_extra);
+}
+
+/* Reset ovf_count[0] = 0 after moe_combine_i32_to_f32 finishes reading it across all blocks. */
+extern "C" __global__ __launch_bounds__(32) void moe_reset_ovf_count(uint32_t *ovf_count)
+{
+	if (threadIdx.x == 0u && blockIdx.x == 0u)
+		ovf_count[0] = 0u;
+}
+
 /* -------------------------------------------------------------------------- */
 /* 11. Qwen4Exp mHC (Low-Rank Hyper-Connections) Kernels                      */
 /* -------------------------------------------------------------------------- */
@@ -2075,11 +2147,11 @@ extern "C" __global__ __launch_bounds__(256) void mhc_mean_collapse(const float 
 /* 12. Qwen4Exp QSA (Sparse Indexer Attention) Kernels                        */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ __launch_bounds__(256) void qsa_write_raw_k(const float *k_idx,
-					   float       *idx_k_raw,
-					   uint32_t     n_tokens,
-					   uint32_t     idx_dim,
-					   uint32_t     pos)
+static __device__ __forceinline__ void qsa_write_raw_k_impl(const float *k_idx,
+							    float       *idx_k_raw,
+							    uint32_t     n_tokens,
+							    uint32_t     idx_dim,
+							    uint32_t     pos)
 {
 	const uint32_t gid   = blockIdx.x * blockDim.x + threadIdx.x;
 	const uint32_t total = n_tokens * idx_dim;
@@ -2090,22 +2162,40 @@ extern "C" __global__ __launch_bounds__(256) void qsa_write_raw_k(const float *k
 	idx_k_raw[static_cast<uint64_t>(pos + t) * static_cast<uint64_t>(idx_dim) + d] = k_idx[gid];
 }
 
+extern "C" __global__ __launch_bounds__(256) void qsa_write_raw_k(const float *k_idx,
+					   float       *idx_k_raw,
+					   uint32_t     n_tokens,
+					   uint32_t     idx_dim,
+					   uint32_t     pos)
+{
+	qsa_write_raw_k_impl(k_idx, idx_k_raw, n_tokens, idx_dim, pos);
+}
+
+extern "C" __global__ __launch_bounds__(256) void qsa_write_raw_k_ind(const float    *k_idx,
+					       float          *idx_k_raw,
+					       const uint32_t *d_step_args,
+					       uint32_t        n_tokens,
+					       uint32_t        idx_dim)
+{
+	qsa_write_raw_k_impl(k_idx, idx_k_raw, n_tokens, idx_dim, d_step_args[DECODE_STEP_ARG_POS]);
+}
+
 /*
  * qsa_pool_keys:
  *   Grid: (n_blocks, 1, 1), Block: (128, 1, 1)
  *   Dynamic shared memory: idx_dim * sizeof(float)
  */
-extern "C" __global__ __launch_bounds__(256) void qsa_pool_keys(const float *idx_k_raw,
-					 const float *k_norm_w,
-					 float       *idx_k_pool,
-					 uint32_t     b_start,
-					 uint32_t     n_blocks,
-					 uint32_t     kpool,
-					 uint32_t     idx_dim,
-					 uint32_t     idx_rdim,
-					 uint32_t     has_norm,
-					 float        eps,
-					 float        rope_theta)
+static __device__ __forceinline__ void qsa_pool_keys_impl(const float *idx_k_raw,
+							  const float *k_norm_w,
+							  float       *idx_k_pool,
+							  uint32_t     b_start,
+							  uint32_t     n_blocks,
+							  uint32_t     kpool,
+							  uint32_t     idx_dim,
+							  uint32_t     idx_rdim,
+							  uint32_t     has_norm,
+							  float        eps,
+							  float        rope_theta)
 {
 	const uint32_t bi      = blockIdx.x;
 	const uint32_t tid     = threadIdx.x;
@@ -2173,10 +2263,182 @@ extern "C" __global__ __launch_bounds__(256) void qsa_pool_keys(const float *idx
 		dst[d] = k_sh[d];
 }
 
+extern "C" __global__ __launch_bounds__(256) void qsa_pool_keys(const float *idx_k_raw,
+					 const float *k_norm_w,
+					 float       *idx_k_pool,
+					 uint32_t     b_start,
+					 uint32_t     n_blocks,
+					 uint32_t     kpool,
+					 uint32_t     idx_dim,
+					 uint32_t     idx_rdim,
+					 uint32_t     has_norm,
+					 float        eps,
+					 float        rope_theta)
+{
+	qsa_pool_keys_impl(idx_k_raw, k_norm_w, idx_k_pool, b_start, n_blocks, kpool,
+			   idx_dim, idx_rdim, has_norm, eps, rope_theta);
+}
+
+/*
+ * qsa_pool_keys_ind:
+ *   Single-token HIP Graph decode replay wrapper (Grid: (1, 1, 1)). Pools the newly completed
+ *   block pos / kpool on the 1-in-kpool step where (pos + 1) % kpool == 0; no-op otherwise.
+ */
+extern "C" __global__ __launch_bounds__(256) void qsa_pool_keys_ind(const float    *idx_k_raw,
+					     const float    *k_norm_w,
+					     float          *idx_k_pool,
+					     const uint32_t *d_step_args,
+					     uint32_t        kpool,
+					     uint32_t        idx_dim,
+					     uint32_t        idx_rdim,
+					     uint32_t        has_norm,
+					     float           eps,
+					     float           rope_theta)
+{
+	const uint32_t pos = d_step_args[DECODE_STEP_ARG_POS];
+	if (kpool == 0u || ((pos + 1u) % kpool) != 0u)
+		return;
+	qsa_pool_keys_impl(idx_k_raw, k_norm_w, idx_k_pool, pos / kpool, 1u, kpool,
+			   idx_dim, idx_rdim, has_norm, eps, rope_theta);
+}
+
 /*
  * qsa_select_blocks:
  *   Grid: (n_tokens, 1, 1), Block: (256, 1, 1)
  */
+static __device__ __forceinline__ void qsa_select_blocks_impl(const float *q_idx,
+							      const float *idx_k_pool,
+							      float       *scores_buf,
+							      uint32_t    *sel_blocks,
+							      uint32_t    *sel_counts,
+							      uint32_t     n_tokens,
+							      uint32_t     pos,
+							      uint32_t     idx_n_heads,
+							      uint32_t     idx_dim,
+							      uint32_t     kpool,
+							      uint32_t     top_k_tok,
+							      uint32_t     n_select_blocks,
+							      uint32_t     max_blocks,
+							      float        scale)
+{
+	const uint32_t t       = blockIdx.x;
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t tg_size = blockDim.x;
+
+	if (t >= n_tokens)
+		return;
+
+	const uint32_t seq_len = pos + t + 1u;
+	if (seq_len <= top_k_tok) {
+		if (tid == 0u)
+			sel_counts[t] = 0xFFFFFFFFu;
+		return;
+	}
+
+	const uint32_t n_full_blocks = seq_len / kpool;
+	const uint32_t k_sel = (n_select_blocks < n_full_blocks) ? n_select_blocks : n_full_blocks;
+	uint32_t *dst = sel_blocks + static_cast<uint64_t>(t) * static_cast<uint64_t>(n_select_blocks);
+	if (k_sel == 0u) {
+		if (tid == 0u)
+			sel_counts[t] = 0u;
+		return;
+	}
+	if (k_sel == n_full_blocks) {
+		for (uint32_t b = tid; b < n_full_blocks; b += tg_size)
+			dst[b] = b;
+		if (tid == 0u)
+			sel_counts[t] = k_sel;
+		return;
+	}
+
+	float       *sc_row = scores_buf + static_cast<uint64_t>(t) * static_cast<uint64_t>(max_blocks);
+	const float *qt     = q_idx + static_cast<uint64_t>(t) * static_cast<uint64_t>(idx_n_heads) *
+			      static_cast<uint64_t>(idx_dim);
+
+	/* 1. Compute block scores in parallel */
+	for (uint32_t b = tid; b < n_full_blocks; b += tg_size) {
+		const float *kb = idx_k_pool + static_cast<uint64_t>(b) * static_cast<uint64_t>(idx_dim);
+		float s_sum = 0.0f;
+		for (uint32_t h = 0u; h < idx_n_heads; h++) {
+			const float *qh = qt + static_cast<uint64_t>(h) * static_cast<uint64_t>(idx_dim);
+			float d_acc = 0.0f;
+			for (uint32_t d = 0u; d < idx_dim; d++)
+				d_acc = fmaf(qh[d], kb[d], d_acc);
+			if (d_acc > 0.0f)
+				s_sum += d_acc;
+		}
+		const float sc = s_sum * scale;
+		sc_row[b] = (sc == 0.0f) ? 0.0f : sc;
+	}
+	__syncthreads();
+
+	/* 2. 4-pass 256-bin LDS radix select of the k_sel-th largest score */
+	__shared__ uint32_t sh_hist[CINDER_SELECT_RADIX_BINS];
+	__shared__ uint32_t sh_warp_tot[8];
+	__shared__ uint32_t sh_pick[2];
+	uint32_t prefix = 0u;
+	uint32_t mask   = 0u;
+	uint32_t k_rem  = k_sel;
+	for (uint32_t pass = 0u; pass < 4u; pass++) {
+		const uint32_t shift = 24u - 8u * pass;
+		for (uint32_t i = tid; i < CINDER_SELECT_RADIX_BINS; i += tg_size)
+			sh_hist[i] = 0u;
+		__syncthreads();
+		for (uint32_t b = tid; b < n_full_blocks; b += tg_size) {
+			const uint32_t key = cinder_ordered_float_key(sc_row[b]);
+			if ((key & mask) == prefix)
+				atomicAdd(&sh_hist[(key >> shift) & 0xFFu], 1u);
+		}
+		__syncthreads();
+		if (tid == 0u) {
+			uint32_t cum = 0u;
+			uint32_t dig = 0u;
+			for (int dg = static_cast<int>(CINDER_SELECT_RADIX_BINS) - 1; dg >= 0; dg--) {
+				const uint32_t c = sh_hist[dg];
+				if (cum + c >= k_rem) {
+					dig = static_cast<uint32_t>(dg);
+					break;
+				}
+				cum += c;
+			}
+			sh_pick[0] = dig;
+			sh_pick[1] = k_rem - cum;
+		}
+		__syncthreads();
+		prefix |= sh_pick[0] << shift;
+		mask   |= 0xFFu << shift;
+		k_rem   = sh_pick[1];
+	}
+
+	/* 3. Ascending-order compaction via wave32 ballot + 8-warp LDS scan (4 barriers/chunk) */
+	const uint32_t wave    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_waves = tg_size >> 5;
+	uint32_t eq_before  = 0u;
+	uint32_t sel_before = 0u;
+	for (uint32_t base = 0u; base < n_full_blocks; base += tg_size) {
+		const uint32_t b     = base + tid;
+		const bool     valid = b < n_full_blocks;
+		const uint32_t key   = valid ? cinder_ordered_float_key(sc_row[b]) : 0u;
+		const bool     is_gt = valid && key > prefix;
+		const bool     is_eq = valid && key == prefix;
+
+		uint32_t       eq_total = 0u;
+		const uint32_t eq_ex    = cinder_tg_excl_scan_bit(is_eq, sh_warp_tot, wave, lane, n_waves, eq_total);
+
+		const bool     take      = is_gt || (is_eq && (eq_before + eq_ex) < k_rem);
+		uint32_t       sel_total = 0u;
+		const uint32_t sel_ex    = cinder_tg_excl_scan_bit(take, sh_warp_tot, wave, lane, n_waves, sel_total);
+
+		if (take)
+			dst[sel_before + sel_ex] = b;
+		eq_before  += eq_total;
+		sel_before += sel_total;
+	}
+	if (tid == 0u)
+		sel_counts[t] = k_sel;
+}
+
 extern "C" __global__ __launch_bounds__(256) void qsa_select_blocks(const float *q_idx,
 					     const float *idx_k_pool,
 					     float       *scores_buf,
@@ -2192,76 +2454,192 @@ extern "C" __global__ __launch_bounds__(256) void qsa_select_blocks(const float 
 					     uint32_t     max_blocks,
 					     float        scale)
 {
-	const uint32_t t       = blockIdx.x;
-	const uint32_t tid     = threadIdx.x;
-	const uint32_t tg_size = blockDim.x;
-	const uint32_t warp    = tid >> 5;
-	const uint32_t lane    = tid & 31u;
+	qsa_select_blocks_impl(q_idx, idx_k_pool, scores_buf, sel_blocks, sel_counts,
+			       n_tokens, pos, idx_n_heads, idx_dim, kpool,
+			       top_k_tok, n_select_blocks, max_blocks, scale);
+}
 
-	if (t >= n_tokens)
-		return;
+extern "C" __global__ __launch_bounds__(256) void qsa_select_blocks_ind(const float    *q_idx,
+						 const float    *idx_k_pool,
+						 float          *scores_buf,
+						 uint32_t       *sel_blocks,
+						 uint32_t       *sel_counts,
+						 const uint32_t *d_step_args,
+						 uint32_t        n_tokens,
+						 uint32_t        idx_n_heads,
+						 uint32_t        idx_dim,
+						 uint32_t        kpool,
+						 uint32_t        top_k_tok,
+						 uint32_t        n_select_blocks,
+						 uint32_t        max_blocks,
+						 float           scale)
+{
+	qsa_select_blocks_impl(q_idx, idx_k_pool, scores_buf, sel_blocks, sel_counts,
+			       n_tokens, d_step_args[DECODE_STEP_ARG_POS], idx_n_heads, idx_dim, kpool,
+			       top_k_tok, n_select_blocks, max_blocks, scale);
+}
 
-	const uint32_t seq_len = pos + t + 1u;
-	if (seq_len <= top_k_tok) {
-		if (tid == 0u)
-			sel_counts[t] = 0xFFFFFFFFu;
-		return;
+/* Map logical attended index u into its physical KV sequence position s. */
+static __device__ __forceinline__ uint32_t qsa_sparse_token_pos(uint32_t        u,
+								bool            is_dense,
+								uint32_t        sel_toks,
+								uint32_t        tail_start,
+								const uint32_t *my_blocks,
+								uint32_t        kpool,
+								bool            kpool_pow2,
+								uint32_t        kpool_shift,
+								uint32_t        kpool_mask)
+{
+	if (is_dense)
+		return u;
+	if (u < sel_toks) {
+		const uint32_t b = kpool_pow2 ? (u >> kpool_shift) : (u / kpool);
+		const uint32_t r = kpool_pow2 ? (u & kpool_mask) : (u % kpool);
+		return (kpool_pow2 ? (my_blocks[b] << kpool_shift) : (my_blocks[b] * kpool)) + r;
+	}
+	return tail_start + (u - sel_toks);
+}
+
+/*
+ * Shared sparse-GQA online-softmax accumulator over attended positions [u0, u1).
+ * Keeps Q and O in VGPRs for head_dim <= 256 (zero LDS traffic per token)
+ * and avoids integer division when kpool is a power of two.
+ */
+static __device__ __forceinline__ void gqa_sparse_range_accum(const float    *qh,
+							      const uint8_t  *k_pool,
+							      const uint8_t  *v_pool,
+							      const uint32_t *my_blocks,
+							      const uint32_t *slot_bt,
+							      float          *sh_o,
+							      float          *sh_m,
+							      float          *sh_l,
+							      bool            is_dense,
+							      uint32_t        kpool,
+							      uint32_t        sel_toks,
+							      uint32_t        tail_start,
+							      uint32_t        u0,
+							      uint32_t        u1,
+							      uint32_t        kvh,
+							      uint32_t        n_kv_heads,
+							      uint32_t        hd,
+							      uint32_t        kv_type_k,
+							      uint32_t        kv_type_v,
+							      uint32_t        k_row_bytes,
+							      uint32_t        v_row_bytes,
+							      float           scale,
+							      uint32_t        warp,
+							      uint32_t        lane,
+							      uint32_t        n_warps)
+{
+	const bool     kpool_pow2  = (kpool > 0u) && ((kpool & (kpool - 1u)) == 0u);
+	const uint32_t kpool_shift = kpool_pow2 ? static_cast<uint32_t>(__ffs(static_cast<int>(kpool)) - 1) : 0u;
+	const uint32_t kpool_mask  = kpool - 1u;
+
+	float *my_o = sh_o + warp * hd;
+	float  m_sg = -INFINITY;
+	float  l_sg = 0.0f;
+
+	if (hd <= 256u) {
+		const uint32_t n_vec     = (hd + 31u) >> 5;
+		const bool     aligned32 = ((hd & 31u) == 0u);
+		float q_reg[8];
+		float o_reg[8];
+		for (uint32_t j = 0u; j < n_vec; j++) {
+			const uint32_t idx = lane + (j << 5);
+			q_reg[j] = (aligned32 || idx < hd) ? qh[idx] : 0.0f;
+			o_reg[j] = 0.0f;
+		}
+
+		const bool f16_k = (kv_type_k == KV_TYPE_F16);
+		const bool f16_v = (kv_type_v == KV_TYPE_F16);
+
+		for (uint32_t u = u0 + warp; u < u1; u += n_warps) {
+			const uint32_t s = qsa_sparse_token_pos(u, is_dense, sel_toks, tail_start, my_blocks,
+								kpool, kpool_pow2, kpool_shift, kpool_mask);
+			const uint32_t phys       = slot_bt[s >> KV_BLOCK_SHIFT];
+			const uint32_t off_in_blk = s & (KV_BLOCK_SIZE - 1u);
+			const uint8_t *ks = k_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, k_row_bytes);
+			const uint8_t *vs = v_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, v_row_bytes);
+
+			float d_acc = 0.0f;
+			if (f16_k) {
+				const _Float16 *kh = reinterpret_cast<const _Float16 *>(ks);
+				for (uint32_t j = 0u; j < n_vec; j++) {
+					const uint32_t idx = lane + (j << 5);
+					if (aligned32 || idx < hd)
+						d_acc = fmaf(q_reg[j], static_cast<float>(kh[idx]), d_acc);
+				}
+			} else {
+				for (uint32_t j = 0u; j < n_vec; j++) {
+					const uint32_t idx = lane + (j << 5);
+					if (aligned32 || idx < hd)
+						d_acc = fmaf(q_reg[j], kv_load_elem(kv_type_k, ks, idx), d_acc);
+				}
+			}
+			const float sc = warp_sum_32(d_acc) * scale;
+
+			const float m_new = (l_sg > 0.0f) ? fmaxf(m_sg, sc) : sc;
+			const float alpha = (l_sg > 0.0f) ? expf(m_sg - m_new) : 0.0f;
+			const float w     = expf(sc - m_new);
+
+			l_sg = l_sg * alpha + w;
+			m_sg = m_new;
+
+			if (f16_v) {
+				const _Float16 *vh = reinterpret_cast<const _Float16 *>(vs);
+				for (uint32_t j = 0u; j < n_vec; j++) {
+					const uint32_t idx = lane + (j << 5);
+					if (aligned32 || idx < hd)
+						o_reg[j] = fmaf(w, static_cast<float>(vh[idx]), o_reg[j] * alpha);
+				}
+			} else {
+				for (uint32_t j = 0u; j < n_vec; j++) {
+					const uint32_t idx = lane + (j << 5);
+					if (aligned32 || idx < hd)
+						o_reg[j] = fmaf(w, kv_load_elem(kv_type_v, vs, idx), o_reg[j] * alpha);
+				}
+			}
+		}
+
+		for (uint32_t j = 0u; j < n_vec; j++) {
+			const uint32_t idx = lane + (j << 5);
+			if (aligned32 || idx < hd)
+				my_o[idx] = o_reg[j];
+		}
+	} else {
+		for (uint32_t i = lane; i < hd; i += 32u)
+			my_o[i] = 0.0f;
+
+		for (uint32_t u = u0 + warp; u < u1; u += n_warps) {
+			const uint32_t s = qsa_sparse_token_pos(u, is_dense, sel_toks, tail_start, my_blocks,
+								kpool, kpool_pow2, kpool_shift, kpool_mask);
+			const uint32_t phys       = slot_bt[s >> KV_BLOCK_SHIFT];
+			const uint32_t off_in_blk = s & (KV_BLOCK_SIZE - 1u);
+			const uint8_t *ks = k_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, k_row_bytes);
+			const uint8_t *vs = v_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, v_row_bytes);
+
+			float d_acc = 0.0f;
+			for (uint32_t i = lane; i < hd; i += 32u)
+				d_acc = fmaf(qh[i], kv_load_elem(kv_type_k, ks, i), d_acc);
+			const float sc = warp_sum_32(d_acc) * scale;
+
+			const float m_new = (l_sg > 0.0f) ? fmaxf(m_sg, sc) : sc;
+			const float alpha = (l_sg > 0.0f) ? expf(m_sg - m_new) : 0.0f;
+			const float w     = expf(sc - m_new);
+
+			l_sg = l_sg * alpha + w;
+			m_sg = m_new;
+
+			for (uint32_t i = lane; i < hd; i += 32u)
+				my_o[i] = fmaf(w, kv_load_elem(kv_type_v, vs, i), my_o[i] * alpha);
+		}
 	}
 
-	const uint32_t n_full_blocks = seq_len / kpool;
-	const uint32_t k_sel = (n_select_blocks < n_full_blocks) ? n_select_blocks : n_full_blocks;
-	float       *sc_row = scores_buf + static_cast<uint64_t>(t) * static_cast<uint64_t>(max_blocks);
-	const float *qt     = q_idx + static_cast<uint64_t>(t) * static_cast<uint64_t>(idx_n_heads) *
-			      static_cast<uint64_t>(idx_dim);
-
-	for (uint32_t b = tid; b < n_full_blocks; b += tg_size) {
-		const float *kb = idx_k_pool + static_cast<uint64_t>(b) * static_cast<uint64_t>(idx_dim);
-		float s_sum = 0.0f;
-		for (uint32_t h = 0u; h < idx_n_heads; h++) {
-			const float *qh = qt + static_cast<uint64_t>(h) * static_cast<uint64_t>(idx_dim);
-			float d_acc = 0.0f;
-			for (uint32_t d = 0u; d < idx_dim; d++)
-				d_acc = fmaf(qh[d], kb[d], d_acc);
-			if (d_acc > 0.0f)
-				s_sum += d_acc;
-		}
-		sc_row[b] = s_sum * scale;
+	if (lane == 0u) {
+		sh_m[warp] = m_sg;
+		sh_l[warp] = l_sg;
 	}
 	__syncthreads();
-
-	if (warp == 0u) {
-		uint32_t *dst = sel_blocks + static_cast<uint64_t>(t) * static_cast<uint64_t>(n_select_blocks);
-		for (uint32_t k = 0u; k < k_sel; k++) {
-			float    best_v = -INFINITY;
-			uint32_t best_b = 0xFFFFFFFFu;
-			for (uint32_t b = lane; b < n_full_blocks; b += 32u) {
-				const float v = sc_row[b];
-				if (v > best_v || (v == best_v && b < best_b)) {
-					best_v = v;
-					best_b = b;
-				}
-			}
-			for (uint32_t delta = 16u; delta > 0u; delta >>= 1) {
-				const float    ov = __shfl_down(best_v, delta, 32);
-				const uint32_t ob = __shfl_down(best_b, delta, 32);
-				if (ov > best_v || (ov == best_v && ob < best_b)) {
-					best_v = ov;
-					best_b = ob;
-				}
-			}
-			if (lane == 0u) {
-				if (best_b < n_full_blocks) {
-					sc_row[best_b] = -INFINITY;
-					dst[k] = best_b;
-				} else {
-					dst[k] = 0u;
-				}
-			}
-			__threadfence_block();
-		}
-		if (lane == 0u)
-			sel_counts[t] = k_sel;
-	}
 }
 
 /*
@@ -2269,29 +2647,29 @@ extern "C" __global__ __launch_bounds__(256) void qsa_select_blocks(const float 
  *   Grid: (n_heads, n_tokens, 1), Block: (128, 1, 1) (4 wave32 warps)
  *   Dynamic shared memory: 4 * head_dim * sizeof(float)
  */
-extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse(const float    *q,
-						const uint8_t  *k_pool,
-						const uint8_t  *v_pool,
-						const uint32_t *block_tables,
-						const float    *gate,
-						const uint32_t *sel_blocks,
-						const uint32_t *sel_counts,
-						float          *out,
-						uint32_t        n_tokens,
-						uint32_t        n_heads,
-						uint32_t        n_kv_heads,
-						uint32_t        head_dim,
-						uint32_t        slot_id,
-						uint32_t        pos,
-						uint32_t        max_blocks_per_slot,
-						uint32_t        kv_type_k,
-						uint32_t        kv_type_v,
-						uint32_t        k_row_bytes,
-						uint32_t        v_row_bytes,
-						uint32_t        has_output_gate,
-						uint32_t        kpool,
-						uint32_t        max_select_blocks,
-						float           scale)
+static __device__ __forceinline__ void gqa_attention_sparse_impl(const float    *q,
+								 const uint8_t  *k_pool,
+								 const uint8_t  *v_pool,
+								 const uint32_t *block_tables,
+								 const float    *gate,
+								 const uint32_t *sel_blocks,
+								 const uint32_t *sel_counts,
+								 float          *out,
+								 uint32_t        n_tokens,
+								 uint32_t        n_heads,
+								 uint32_t        n_kv_heads,
+								 uint32_t        head_dim,
+								 uint32_t        slot_id,
+								 uint32_t        pos,
+								 uint32_t        max_blocks_per_slot,
+								 uint32_t        kv_type_k,
+								 uint32_t        kv_type_v,
+								 uint32_t        k_row_bytes,
+								 uint32_t        v_row_bytes,
+								 uint32_t        has_output_gate,
+								 uint32_t        kpool,
+								 uint32_t        max_select_blocks,
+								 float           scale)
 {
 	const uint32_t h       = blockIdx.x;
 	const uint32_t t       = blockIdx.y;
@@ -2317,10 +2695,6 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse(const flo
 	const uint32_t *slot_bt  = block_tables +
 				   static_cast<uint64_t>(slot_id) * static_cast<uint64_t>(max_blocks_per_slot);
 
-	float *my_o = sh_o + warp * hd;
-	for (uint32_t i = lane; i < hd; i += 32u)
-		my_o[i] = 0.0f;
-
 	const uint32_t k_sel         = sel_counts[t];
 	const bool     is_dense      = (k_sel == 0xFFFFFFFFu);
 	const uint32_t n_full_blocks = seq_len / kpool;
@@ -2330,45 +2704,12 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse(const flo
 	const uint32_t total_attend  = is_dense ? seq_len : (sel_toks + tail_len);
 	const uint32_t *my_blocks    = sel_blocks + static_cast<uint64_t>(t) * static_cast<uint64_t>(max_select_blocks);
 
-	float m_sg = -INFINITY;
-	float l_sg = 0.0f;
-
-	for (uint32_t u = warp; u < total_attend; u += n_warps) {
-		uint32_t s = u;
-		if (!is_dense) {
-			if (u < sel_toks)
-				s = my_blocks[u / kpool] * kpool + (u % kpool);
-			else
-				s = tail_start + (u - sel_toks);
-		}
-		const uint32_t phys = slot_bt[s >> KV_BLOCK_SHIFT];
-		const uint32_t off_in_blk = s & (KV_BLOCK_SIZE - 1u);
-		const uint8_t *ks = k_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, k_row_bytes);
-		const uint8_t *vs = v_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, v_row_bytes);
-
-		float d_acc = 0.0f;
-		for (uint32_t i = lane; i < hd; i += 32u)
-			d_acc = fmaf(qh[i], kv_load_elem(kv_type_k, ks, i), d_acc);
-		const float sc = warp_sum_32(d_acc) * scale;
-
-		const float m_new = (l_sg > 0.0f) ? fmaxf(m_sg, sc) : sc;
-		const float alpha = (l_sg > 0.0f) ? expf(m_sg - m_new) : 0.0f;
-		const float w     = expf(sc - m_new);
-
-		l_sg = l_sg * alpha + w;
-		m_sg = m_new;
-
-		for (uint32_t i = lane; i < hd; i += 32u)
-			my_o[i] = fmaf(w, kv_load_elem(kv_type_v, vs, i), my_o[i] * alpha);
-	}
-
 	__shared__ float sh_m[4];
 	__shared__ float sh_l[4];
-	if (lane == 0u) {
-		sh_m[warp] = m_sg;
-		sh_l[warp] = l_sg;
-	}
-	__syncthreads();
+	gqa_sparse_range_accum(qh, k_pool, v_pool, my_blocks, slot_bt, sh_o, sh_m, sh_l,
+			       is_dense, kpool, sel_toks, tail_start, 0u, total_attend,
+			       kvh, n_kv_heads, hd, kv_type_k, kv_type_v,
+			       k_row_bytes, v_row_bytes, scale, warp, lane, n_warps);
 
 	bool  have_m   = false;
 	float m_global = 0.0f;
@@ -2401,6 +2742,250 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse(const flo
 			val *= sigmoid_f32(gate[q_base + i]);
 		out[q_base + i] = val;
 	}
+}
+
+extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse(const float    *q,
+						const uint8_t  *k_pool,
+						const uint8_t  *v_pool,
+						const uint32_t *block_tables,
+						const float    *gate,
+						const uint32_t *sel_blocks,
+						const uint32_t *sel_counts,
+						float          *out,
+						uint32_t        n_tokens,
+						uint32_t        n_heads,
+						uint32_t        n_kv_heads,
+						uint32_t        head_dim,
+						uint32_t        slot_id,
+						uint32_t        pos,
+						uint32_t        max_blocks_per_slot,
+						uint32_t        kv_type_k,
+						uint32_t        kv_type_v,
+						uint32_t        k_row_bytes,
+						uint32_t        v_row_bytes,
+						uint32_t        has_output_gate,
+						uint32_t        kpool,
+						uint32_t        max_select_blocks,
+						float           scale)
+{
+	gqa_attention_sparse_impl(q, k_pool, v_pool, block_tables, gate, sel_blocks, sel_counts, out,
+				  n_tokens, n_heads, n_kv_heads, head_dim, slot_id, pos,
+				  max_blocks_per_slot, kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
+				  has_output_gate, kpool, max_select_blocks, scale);
+}
+
+extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse_ind(const float    *q,
+						    const uint8_t  *k_pool,
+						    const uint8_t  *v_pool,
+						    const uint32_t *block_tables,
+						    const float    *gate,
+						    const uint32_t *sel_blocks,
+						    const uint32_t *sel_counts,
+						    float          *out,
+						    const uint32_t *d_step_args,
+						    uint32_t        n_tokens,
+						    uint32_t        n_heads,
+						    uint32_t        n_kv_heads,
+						    uint32_t        head_dim,
+						    uint32_t        max_blocks_per_slot,
+						    uint32_t        kv_type_k,
+						    uint32_t        kv_type_v,
+						    uint32_t        k_row_bytes,
+						    uint32_t        v_row_bytes,
+						    uint32_t        has_output_gate,
+						    uint32_t        kpool,
+						    uint32_t        max_select_blocks,
+						    float           scale)
+{
+	gqa_attention_sparse_impl(q, k_pool, v_pool, block_tables, gate, sel_blocks, sel_counts, out,
+				  n_tokens, n_heads, n_kv_heads, head_dim,
+				  d_step_args[DECODE_STEP_ARG_SLOT], d_step_args[DECODE_STEP_ARG_POS],
+				  max_blocks_per_slot, kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
+				  has_output_gate, kpool, max_select_blocks, scale);
+}
+
+/*
+ * gqa_attention_sparse_splitk:
+ *   Pass 1 of Split-K sparse GQA decode; pairs with gqa_splitk_reduce.
+ *   Grid: (n_heads, n_tokens, n_splits), Block: (128, 1, 1) (4 wave32 warps)
+ *   Dynamic shared memory: 4 * head_dim * sizeof(float)
+ */
+static __device__ __forceinline__ void gqa_attention_sparse_splitk_impl(
+						const float    *q,
+						const uint8_t  *k_pool,
+						const uint8_t  *v_pool,
+						const uint32_t *block_tables,
+						const uint32_t *sel_blocks,
+						const uint32_t *sel_counts,
+						float          *splitk_o,
+						float          *splitk_ml,
+						uint32_t        n_tokens,
+						uint32_t        n_heads,
+						uint32_t        n_kv_heads,
+						uint32_t        head_dim,
+						uint32_t        slot_id,
+						uint32_t        pos,
+						uint32_t        max_blocks_per_slot,
+						uint32_t        kv_type_k,
+						uint32_t        kv_type_v,
+						uint32_t        k_row_bytes,
+						uint32_t        v_row_bytes,
+						uint32_t        kpool,
+						uint32_t        max_select_blocks,
+						uint32_t        n_splits,
+						float           scale)
+{
+	const uint32_t h     = blockIdx.x;
+	const uint32_t t     = blockIdx.y;
+	const uint32_t split = blockIdx.z;
+	if (h >= n_heads || t >= n_tokens || n_splits == 0u || n_splits > 32u || split >= n_splits)
+		return;
+
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t tg_size = blockDim.x;
+	const uint32_t warp    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_warps = tg_size >> 5;
+
+	const uint32_t seq_len       = pos + t + 1u;
+	const uint32_t k_sel         = sel_counts[t];
+	const bool     is_dense      = (k_sel == 0xFFFFFFFFu);
+	const uint32_t n_full_blocks = seq_len / kpool;
+	const uint32_t tail_start    = n_full_blocks * kpool;
+	const uint32_t tail_len      = seq_len - tail_start;
+	const uint32_t sel_toks      = is_dense ? seq_len : (k_sel * kpool);
+	const uint32_t total_attend  = is_dense ? seq_len : (sel_toks + tail_len);
+
+	const uint32_t toks_per_split = (total_attend + n_splits - 1u) / n_splits;
+	const uint32_t u0             = split * toks_per_split;
+	const uint64_t split_idx      = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
+					 static_cast<uint64_t>(h)) * static_cast<uint64_t>(n_splits) +
+					static_cast<uint64_t>(split);
+
+	if (u0 >= total_attend) {
+		if (tid == 0u) {
+			splitk_ml[split_idx * 2ull]       = -INFINITY;
+			splitk_ml[split_idx * 2ull + 1ull] = 0.0f;
+		}
+		return;
+	}
+
+	const uint32_t u1        = (u0 + toks_per_split < total_attend) ? (u0 + toks_per_split) : total_attend;
+	const uint32_t hd        = head_dim;
+	const uint32_t gqa_ratio = (n_kv_heads > 0u) ? (n_heads / n_kv_heads) : 1u;
+	const uint32_t kvh       = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
+
+	const uint64_t q_base    = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
+				    static_cast<uint64_t>(h)) * static_cast<uint64_t>(hd);
+	const float   *qh        = q + q_base;
+	const uint32_t *slot_bt  = block_tables +
+				   static_cast<uint64_t>(slot_id) * static_cast<uint64_t>(max_blocks_per_slot);
+	const uint32_t *my_blocks = sel_blocks + static_cast<uint64_t>(t) * static_cast<uint64_t>(max_select_blocks);
+
+	extern __shared__ float sh_o[];
+	__shared__ float sh_m[4];
+	__shared__ float sh_l[4];
+	gqa_sparse_range_accum(qh, k_pool, v_pool, my_blocks, slot_bt, sh_o, sh_m, sh_l,
+			       is_dense, kpool, sel_toks, tail_start, u0, u1,
+			       kvh, n_kv_heads, hd, kv_type_k, kv_type_v,
+			       k_row_bytes, v_row_bytes, scale, warp, lane, n_warps);
+
+	bool  have_m   = false;
+	float m_global = -INFINITY;
+	for (uint32_t k = 0u; k < n_warps; k++) {
+		if (sh_l[k] > 0.0f) {
+			m_global = have_m ? fmaxf(m_global, sh_m[k]) : sh_m[k];
+			have_m = true;
+		}
+	}
+
+	float l_global = 0.0f;
+	float sg_scale[4];
+	for (uint32_t k = 0u; k < n_warps; k++) {
+		if (sh_l[k] > 0.0f) {
+			const float w = expf(sh_m[k] - m_global);
+			sg_scale[k] = w;
+			l_global += sh_l[k] * w;
+		} else {
+			sg_scale[k] = 0.0f;
+		}
+	}
+
+	if (tid == 0u) {
+		splitk_ml[split_idx * 2ull]       = have_m ? m_global : -INFINITY;
+		splitk_ml[split_idx * 2ull + 1ull] = l_global;
+	}
+
+	const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+	float *o_dst = splitk_o + split_idx * static_cast<uint64_t>(hd);
+	for (uint32_t i = tid; i < hd; i += tg_size) {
+		float acc = 0.0f;
+		for (uint32_t k = 0u; k < n_warps; k++)
+			acc = fmaf(sh_o[k * hd + i], sg_scale[k], acc);
+		o_dst[i] = acc * inv_l;
+	}
+}
+
+extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse_splitk(
+						const float    *q,
+						const uint8_t  *k_pool,
+						const uint8_t  *v_pool,
+						const uint32_t *block_tables,
+						const uint32_t *sel_blocks,
+						const uint32_t *sel_counts,
+						float          *splitk_o,
+						float          *splitk_ml,
+						uint32_t        n_tokens,
+						uint32_t        n_heads,
+						uint32_t        n_kv_heads,
+						uint32_t        head_dim,
+						uint32_t        slot_id,
+						uint32_t        pos,
+						uint32_t        max_blocks_per_slot,
+						uint32_t        kv_type_k,
+						uint32_t        kv_type_v,
+						uint32_t        k_row_bytes,
+						uint32_t        v_row_bytes,
+						uint32_t        kpool,
+						uint32_t        max_select_blocks,
+						uint32_t        n_splits,
+						float           scale)
+{
+	gqa_attention_sparse_splitk_impl(q, k_pool, v_pool, block_tables, sel_blocks, sel_counts,
+					 splitk_o, splitk_ml, n_tokens, n_heads, n_kv_heads, head_dim,
+					 slot_id, pos, max_blocks_per_slot, kv_type_k, kv_type_v,
+					 k_row_bytes, v_row_bytes, kpool, max_select_blocks, n_splits, scale);
+}
+
+extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse_splitk_ind(
+						const float    *q,
+						const uint8_t  *k_pool,
+						const uint8_t  *v_pool,
+						const uint32_t *block_tables,
+						const uint32_t *sel_blocks,
+						const uint32_t *sel_counts,
+						float          *splitk_o,
+						float          *splitk_ml,
+						const uint32_t *d_step_args,
+						uint32_t        n_tokens,
+						uint32_t        n_heads,
+						uint32_t        n_kv_heads,
+						uint32_t        head_dim,
+						uint32_t        max_blocks_per_slot,
+						uint32_t        kv_type_k,
+						uint32_t        kv_type_v,
+						uint32_t        k_row_bytes,
+						uint32_t        v_row_bytes,
+						uint32_t        kpool,
+						uint32_t        max_select_blocks,
+						uint32_t        n_splits,
+						float           scale)
+{
+	gqa_attention_sparse_splitk_impl(q, k_pool, v_pool, block_tables, sel_blocks, sel_counts,
+					 splitk_o, splitk_ml, n_tokens, n_heads, n_kv_heads, head_dim,
+					 d_step_args[DECODE_STEP_ARG_SLOT], d_step_args[DECODE_STEP_ARG_POS],
+					 max_blocks_per_slot, kv_type_k, kv_type_v,
+					 k_row_bytes, v_row_bytes, kpool, max_select_blocks, n_splits, scale);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2649,5 +3234,1158 @@ extern "C" __global__ __launch_bounds__(256) void scope_steer_apply_row(
 	if (has_add != 0u) {
 		for (uint32_t i = tid; i < d_model; i += tg_size)
 			row[i] += add_vec[i];
+	}
+}
+
+/* -------------------------------------------------------------------------- */
+/* HeadScreen: 2-stage exact LM head pruning + compact top-k + 2b drafter     */
+/*   All reductions use Wave32 shuffles and LDS (ZERO PCIe / global atomics). */
+/* -------------------------------------------------------------------------- */
+
+__device__ __forceinline__ uint32_t hs_f32_to_ordered_u32(float f)
+{
+	const uint32_t u    = __float_as_uint(f);
+	const uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+	return u ^ mask;
+}
+
+__device__ __forceinline__ float hs_ordered_u32_to_f32(uint32_t u)
+{
+	const uint32_t mask = (u & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+	return __uint_as_float(u ^ mask);
+}
+
+__device__ __forceinline__ void hs_eval_4b_xnorm(const float    *xm,
+						 const uint32_t *codes4,
+						 const uint16_t *scales4,
+						 uint32_t        V,
+						 uint32_t        n_groups,
+						 uint32_t        j,
+						 bool            active,
+						 float          *sh_x,
+						 float          *sh_red,
+						 float          &out_hat4,
+						 float          &out_xnorm)
+{
+	const uint32_t tid  = threadIdx.x;
+	const uint32_t warp = tid >> 5;
+	const uint32_t lane = tid & 31u;
+	float acc4     = 0.0f;
+	float xnorm_sq = 0.0f;
+
+	for (uint32_t g = 0u; g < n_groups; g++) {
+		const float xv = xm[static_cast<uint64_t>(g) * 128ull + tid];
+		sh_x[tid]      = xv;
+		xnorm_sq       = fmaf(xv, xv, xnorm_sq);
+		__syncthreads();
+
+		if (active) {
+			const float sc = f16_bits_to_f32(
+				scales4[static_cast<uint64_t>(g) * static_cast<uint64_t>(V) + j]);
+			const uint64_t cbase = static_cast<uint64_t>(g) * 16ull;
+			float g_acc = 0.0f;
+			for (uint32_t u = 0u; u < 16u; u++) {
+				const uint32_t word = codes4[(cbase + u) * static_cast<uint64_t>(V) + j];
+				const uint32_t kb   = u << 3;
+#pragma unroll
+				for (uint32_t n = 0u; n < 8u; n++) {
+					const float q = static_cast<float>((word >> (n * 4u)) & 0xFu) - 7.5f;
+					g_acc         = fmaf(sh_x[kb + n], q, g_acc);
+				}
+			}
+			acc4 = fmaf(sc, g_acc, acc4);
+		}
+		__syncthreads();
+	}
+
+	float xn_w = wave32_sum(xnorm_sq);
+	if (lane == 0u)
+		sh_red[warp] = xn_w;
+	__syncthreads();
+	if (warp == 0u) {
+		float tot = wave32_sum((lane < 4u) ? sh_red[lane] : 0.0f);
+		if (lane == 0u)
+			sh_red[4] = sqrtf(tot);
+	}
+	__syncthreads();
+	out_hat4  = acc4;
+	out_xnorm = sh_red[4];
+}
+
+extern "C" __global__ __launch_bounds__(128) void head_screen_4b(
+	const float    *X,
+	const uint32_t *codes4,
+	const uint16_t *scales4,
+	const float    *enorm4,
+	float          *bmax,
+	float          *bub4,
+	uint32_t        V,
+	uint32_t        K)
+{
+	const uint32_t b        = blockIdx.x;
+	const uint32_t m        = blockIdx.y;
+	const uint32_t tid      = threadIdx.x;
+	const uint32_t warp     = tid >> 5;
+	const uint32_t lane     = tid & 31u;
+	const uint32_t j        = (b << 7) + tid;
+	const bool     active   = (j < V);
+	const uint32_t n_groups = K >> 7;
+	const float   *xm       = X + static_cast<uint64_t>(m) * static_cast<uint64_t>(K);
+
+	__shared__ float sh_x[128];
+	__shared__ float sh_red[8];
+
+	float yhat4 = 0.0f;
+	float xnorm = 0.0f;
+	hs_eval_4b_xnorm(xm, codes4, scales4, V, n_groups, j, active, sh_x, sh_red, yhat4, xnorm);
+
+	float my_hat = -INFINITY;
+	float my_ub  = -INFINITY;
+	if (active) {
+		my_hat = yhat4;
+		my_ub  = yhat4 + ((xnorm > 0.0f) ? xnorm * enorm4[j] : 0.0f) + 1e-5f;
+	}
+
+	const float wm = wave32_max(my_hat);
+	const float wu = wave32_max(my_ub);
+	if (lane == 0u) {
+		sh_red[warp]      = wm;
+		sh_red[4u + warp] = wu;
+	}
+	__syncthreads();
+	if (warp == 0u) {
+		const float gm = wave32_max((lane < 4u) ? sh_red[lane] : -INFINITY);
+		const float gu = wave32_max((lane < 4u) ? sh_red[4u + lane] : -INFINITY);
+		if (lane == 0u) {
+			const uint64_t idx = static_cast<uint64_t>(m) * static_cast<uint64_t>(gridDim.x) + b;
+			bmax[idx]          = gm;
+			bub4[idx]          = gu;
+		}
+	}
+}
+
+extern "C" __global__ __launch_bounds__(256) void head_screen_mark_topk(
+	const float *bmax,
+	uint8_t     *hot_flags,
+	uint32_t    *hot_block_ids,
+	uint32_t    *hot_counts,
+	uint32_t     B,
+	uint32_t     H)
+{
+	const uint32_t m       = blockIdx.x;
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t warp    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_warps = blockDim.x >> 5;
+
+	uint8_t       *m_flags = hot_flags + static_cast<uint64_t>(m) * static_cast<uint64_t>(B);
+	const float   *m_bmax  = bmax + static_cast<uint64_t>(m) * static_cast<uint64_t>(B);
+	uint32_t      *m_ids   = hot_block_ids + static_cast<uint64_t>(m) * static_cast<uint64_t>(H);
+
+	for (uint32_t b = tid; b < B; b += blockDim.x)
+		m_flags[b] = 0u;
+	__syncthreads();
+
+	__shared__ float    sh_v[8];
+	__shared__ uint32_t sh_i[8];
+	__shared__ uint32_t sh_sel;
+
+	const uint32_t keep        = (H < B) ? H : B;
+	uint32_t       valid_count = 0u;
+	for (uint32_t iter = 0u; iter < keep; iter++) {
+		float    best_v = -INFINITY;
+		uint32_t best_b = 0xFFFFFFFFu;
+		for (uint32_t b = tid; b < B; b += blockDim.x) {
+			if (m_flags[b] == 0u) {
+				const float v = m_bmax[b];
+				if (v > best_v || (v == best_v && b < best_b)) {
+					best_v = v;
+					best_b = b;
+				}
+			}
+		}
+		wave32_argmax_lowidx(best_v, best_b);
+		if (lane == 0u) {
+			sh_v[warp] = best_v;
+			sh_i[warp] = best_b;
+		}
+		__syncthreads();
+
+		if (warp == 0u) {
+			float    gv = (lane < n_warps) ? sh_v[lane] : -INFINITY;
+			uint32_t gi = (lane < n_warps) ? sh_i[lane] : 0xFFFFFFFFu;
+			wave32_argmax_lowidx(gv, gi);
+			if (lane == 0u) {
+				sh_sel = gi;
+				if (gi < B) {
+					m_flags[gi] = 1u;
+					m_ids[iter] = gi;
+				}
+			}
+		}
+		__syncthreads();
+		/* Every remaining block score is NaN: nothing further is selectable. */
+		if (sh_sel >= B)
+			break;
+		valid_count++;
+	}
+
+	if (tid == 0u)
+		hot_counts[m] = valid_count;
+}
+
+extern "C" __global__ __launch_bounds__(128) void head_screen_refine_2b(
+	const float    *X,
+	const uint32_t *codes4,
+	const uint16_t *scales4,
+	const uint32_t *codes2,
+	const uint16_t *scales2,
+	const float    *enorm6,
+	const float    *bub4,
+	const uint8_t  *hot_flags,
+	const float    *hot_logits,
+	const uint32_t *hot_counts,
+	uint8_t        *surv_flags,
+	uint32_t        V,
+	uint32_t        K,
+	uint32_t        B,
+	uint32_t        H,
+	uint32_t        top_k)
+{
+	const uint32_t b     = blockIdx.x;
+	const uint32_t m     = blockIdx.y;
+	const uint32_t tid   = threadIdx.x;
+	const uint32_t warp  = tid >> 5;
+	const uint32_t lane  = tid & 31u;
+	const uint64_t b_idx = static_cast<uint64_t>(m) * static_cast<uint64_t>(B) + b;
+
+	if (b >= B)
+		return;
+	if (hot_flags[b_idx] != 0u) {
+		if (tid == 0u)
+			surv_flags[b_idx] = 0u;
+		return;
+	}
+
+	__shared__ float    sh_x[128];
+	__shared__ float    sh_red[8];
+	__shared__ uint32_t sh_cnt[4];
+	__shared__ float    sh_kth;
+
+	const uint32_t n_hot     = hot_counts[m] * 128u;
+	const float   *m_hot     = hot_logits + static_cast<uint64_t>(m) * static_cast<uint64_t>(H) * 128ull;
+
+	if (top_k <= 1u) {
+		float mx = -INFINITY;
+		for (uint32_t i = tid; i < n_hot; i += 128u) {
+			const float v = m_hot[i];
+			if (v == v && v > mx)
+				mx = v;
+		}
+		const float wm = wave32_max(mx);
+		if (lane == 0u)
+			sh_red[warp] = wm;
+		__syncthreads();
+		if (warp == 0u) {
+			const float gm = wave32_max((lane < 4u) ? sh_red[lane] : -INFINITY);
+			if (lane == 0u)
+				sh_kth = gm;
+		}
+		__syncthreads();
+	} else {
+		uint32_t local_valid = 0u;
+		for (uint32_t i = tid; i < n_hot; i += 128u) {
+			const float v = m_hot[i];
+			if (v == v && v > -INFINITY)
+				local_valid++;
+		}
+		uint32_t wv = wave32_sum(local_valid);
+		if (lane == 0u)
+			sh_cnt[warp] = wv;
+		__syncthreads();
+		if (warp == 0u) {
+			uint32_t tv = wave32_sum((lane < 4u) ? sh_cnt[lane] : 0u);
+			if (lane == 0u)
+				sh_cnt[0] = tv;
+		}
+		__syncthreads();
+		const uint32_t total_valid = sh_cnt[0];
+
+		if (total_valid < top_k) {
+			if (tid == 0u)
+				sh_kth = -INFINITY;
+			__syncthreads();
+		} else {
+			uint32_t cur = 0u;
+			for (int bit = 31; bit >= 0; --bit) {
+				const uint32_t cand = cur | (1u << static_cast<uint32_t>(bit));
+				uint32_t c = 0u;
+				for (uint32_t i = tid; i < n_hot; i += 128u) {
+					const float v = m_hot[i];
+					if (v == v && v > -INFINITY && hs_f32_to_ordered_u32(v) >= cand)
+						c++;
+				}
+				uint32_t wc = wave32_sum(c);
+				if (lane == 0u)
+					sh_cnt[warp] = wc;
+				__syncthreads();
+				if (warp == 0u) {
+					uint32_t tc = wave32_sum((lane < 4u) ? sh_cnt[lane] : 0u);
+					if (lane == 0u)
+						sh_cnt[0] = tc;
+				}
+				__syncthreads();
+				if (sh_cnt[0] >= top_k)
+					cur = cand;
+			}
+			if (tid == 0u)
+				sh_kth = hs_ordered_u32_to_f32(cur);
+			__syncthreads();
+		}
+	}
+
+	const float kth_best = sh_kth;
+	if (bub4[b_idx] < kth_best) {
+		if (tid == 0u)
+			surv_flags[b_idx] = 0u;
+		return;
+	}
+
+	const uint32_t j        = (b << 7) + tid;
+	const bool     active   = (j < V);
+	const uint32_t n_groups = K >> 7;
+	const float   *xm       = X + static_cast<uint64_t>(m) * static_cast<uint64_t>(K);
+	float          acc6     = 0.0f;
+	float          xnorm_sq = 0.0f;
+
+	for (uint32_t g = 0u; g < n_groups; g++) {
+		const float xv = xm[static_cast<uint64_t>(g) * 128ull + tid];
+		sh_x[tid]      = xv;
+		xnorm_sq       = fmaf(xv, xv, xnorm_sq);
+		__syncthreads();
+
+		if (active) {
+			const uint64_t V64 = static_cast<uint64_t>(V);
+			const uint64_t g64 = static_cast<uint64_t>(g);
+			const float    s4  = f16_bits_to_f32(scales4[g64 * V64 + j]);
+			const float    s2  = f16_bits_to_f32(scales2[g64 * V64 + j]);
+			const uint64_t c4b = g64 * 16ull;
+			const uint64_t c2b = g64 * 8ull;
+			float          g4  = 0.0f;
+			float          g2  = 0.0f;
+
+			for (uint32_t u = 0u; u < 16u; u++) {
+				const uint32_t w4 = codes4[(c4b + u) * V64 + j];
+				const uint32_t kb = u << 3;
+#pragma unroll
+				for (uint32_t n = 0u; n < 8u; n++) {
+					const float q = static_cast<float>((w4 >> (n * 4u)) & 0xFu) - 7.5f;
+					g4            = fmaf(sh_x[kb + n], q, g4);
+				}
+			}
+			for (uint32_t u = 0u; u < 8u; u++) {
+				const uint32_t w2 = codes2[(c2b + u) * V64 + j];
+				const uint32_t kb = u << 4;
+#pragma unroll
+				for (uint32_t n = 0u; n < 16u; n++) {
+					const float q = static_cast<float>((w2 >> (n * 2u)) & 0x3u) - 1.5f;
+					g2            = fmaf(sh_x[kb + n], q, g2);
+				}
+			}
+			acc6 = fmaf(s4, g4, fmaf(s2, g2, acc6));
+		}
+		__syncthreads();
+	}
+
+	float xn_w = wave32_sum(xnorm_sq);
+	if (lane == 0u)
+		sh_red[warp] = xn_w;
+	__syncthreads();
+	if (warp == 0u) {
+		float tot = wave32_sum((lane < 4u) ? sh_red[lane] : 0.0f);
+		if (lane == 0u)
+			sh_red[4] = sqrtf(tot);
+	}
+	__syncthreads();
+	const float xnorm = sh_red[4];
+
+	float my_ub = -INFINITY;
+	if (active)
+		my_ub = acc6 + ((xnorm > 0.0f) ? xnorm * enorm6[j] : 0.0f) + 1e-5f;
+
+	const float wu = wave32_max(my_ub);
+	if (lane == 0u)
+		sh_red[warp] = wu;
+	__syncthreads();
+	if (warp == 0u) {
+		const float gu = wave32_max((lane < 4u) ? sh_red[lane] : -INFINITY);
+		if (lane == 0u)
+			surv_flags[b_idx] = (gu >= kth_best) ? 1u : 0u;
+	}
+}
+
+template <typename Visitor>
+__device__ __forceinline__ void hs_visit_candidates(
+	const float    *m_logits,
+	const float    *m_hot,
+	const uint32_t *m_hot_ids,
+	uint32_t        n_hot_blocks,
+	const uint8_t  *m_surv_flags,
+	uint32_t        V,
+	uint32_t        B,
+	uint32_t       *sh_act_b,
+	uint32_t       *sh_act_cnt,
+	Visitor         visit)
+{
+	const uint32_t tid        = threadIdx.x;
+	const uint32_t n_hot_elem = n_hot_blocks * 128u;
+	for (uint32_t idx = tid; idx < n_hot_elem; idx += 256u) {
+		const uint32_t tok = m_hot_ids[idx >> 7] * 128u + (idx & 127u);
+		if (tok < V)
+			visit(tok, m_hot[idx]);
+	}
+
+	for (uint32_t b0 = 0u; b0 < B; b0 += 128u) {
+		if (tid == 0u)
+			*sh_act_cnt = 0u;
+		__syncthreads();
+
+		if (tid < 128u) {
+			const uint32_t b = b0 + tid;
+			if (b < B && m_surv_flags[b] != 0u) {
+				const uint32_t slot = lds_atomic_add_u32(sh_act_cnt, 1u);
+				sh_act_b[slot]      = b;
+			}
+		}
+		__syncthreads();
+
+		const uint32_t act = *sh_act_cnt;
+		for (uint32_t p = (tid >> 7); p < act; p += 2u) {
+			const uint32_t tok = (sh_act_b[p] << 7) + (tid & 127u);
+			if (tok < V)
+				visit(tok, m_logits[tok]);
+		}
+		__syncthreads();
+	}
+}
+
+extern "C" __global__ __launch_bounds__(256) void head_screen_gather_topk(
+	const float    *logits_full,
+	const float    *hot_logits,
+	const uint32_t *hot_block_ids,
+	const uint32_t *hot_counts,
+	const uint8_t  *surv_flags,
+	uint32_t       *out_rows_u32,
+	uint32_t        V,
+	uint32_t        B,
+	uint32_t        H,
+	uint32_t        top_k)
+{
+	const uint32_t m       = blockIdx.x;
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t warp    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_warps = 8u;
+
+	/* Matches CompactLogitRow: count (1 u32) + ids[256] (256 u32) + logits[256] (256 u32). */
+	constexpr uint32_t kRowStrideU32 = 1u + 256u + 256u;
+	uint32_t          *dst_u32       = out_rows_u32 + static_cast<uint64_t>(m) * kRowStrideU32;
+	int32_t           *dst_ids       = reinterpret_cast<int32_t *>(dst_u32 + 1u);
+	float             *dst_logits    = reinterpret_cast<float *>(dst_u32 + 1u + 256u);
+
+	const float    *m_logits     = logits_full + static_cast<uint64_t>(m) * static_cast<uint64_t>(V);
+	const float    *m_hot        = hot_logits + static_cast<uint64_t>(m) * static_cast<uint64_t>(H) * 128ull;
+	const uint32_t *m_hot_ids    = hot_block_ids + static_cast<uint64_t>(m) * static_cast<uint64_t>(H);
+	const uint32_t  n_hot_blocks = hot_counts[m];
+	const uint8_t  *m_surv_flags = surv_flags + static_cast<uint64_t>(m) * static_cast<uint64_t>(B);
+
+	__shared__ uint32_t sh_act_b[128];
+	__shared__ uint32_t sh_act_cnt;
+	__shared__ float    sh_wmax[8];
+	__shared__ uint32_t sh_widx[8];
+	__shared__ uint32_t sh_u32[8];
+	__shared__ int32_t  sh_ids[256];
+	__shared__ float    sh_vals[256];
+	__shared__ uint32_t sh_cnt;
+
+	if (top_k <= 1u) {
+		float    best_v = -INFINITY;
+		uint32_t best_t = 0xFFFFFFFFu;
+		hs_visit_candidates(m_logits, m_hot, m_hot_ids, n_hot_blocks, m_surv_flags,
+				    V, B, sh_act_b, &sh_act_cnt,
+				    [&](uint32_t tok, float v) {
+					    if (v == v && (v > best_v || (v == best_v && tok < best_t))) {
+						    best_v = v;
+						    best_t = tok;
+					    }
+				    });
+		wave32_argmax_lowidx(best_v, best_t);
+		if (lane == 0u) {
+			sh_wmax[warp] = best_v;
+			sh_widx[warp] = best_t;
+		}
+		__syncthreads();
+		if (warp == 0u) {
+			float    gv = (lane < n_warps) ? sh_wmax[lane] : -INFINITY;
+			uint32_t gt = (lane < n_warps) ? sh_widx[lane] : 0xFFFFFFFFu;
+			wave32_argmax_lowidx(gv, gt);
+			if (lane == 0u) {
+				sh_vals[0] = (gt < V) ? gv : -INFINITY;
+				sh_ids[0]  = (gt < V) ? static_cast<int32_t>(gt) : -1;
+				sh_cnt     = (gt < V) ? 1u : 0u;
+			}
+		}
+		__syncthreads();
+		const uint32_t keep = sh_cnt;
+		if (tid == 0u)
+			dst_u32[0] = keep;
+		dst_ids[tid]    = (tid < keep) ? sh_ids[tid] : -1;
+		dst_logits[tid] = (tid < keep) ? sh_vals[tid] : -INFINITY;
+		return;
+	}
+
+	const uint32_t want_k = (top_k < 256u) ? top_k : 256u;
+	uint32_t local_valid = 0u;
+	hs_visit_candidates(m_logits, m_hot, m_hot_ids, n_hot_blocks, m_surv_flags,
+			    V, B, sh_act_b, &sh_act_cnt,
+			    [&](uint32_t /*tok*/, float v) {
+				    if (v == v)
+					    local_valid++;
+			    });
+	uint32_t wv = wave32_sum(local_valid);
+	if (lane == 0u)
+		sh_u32[warp] = wv;
+	__syncthreads();
+	if (warp == 0u) {
+		uint32_t tv = wave32_sum((lane < n_warps) ? sh_u32[lane] : 0u);
+		if (lane == 0u)
+			sh_cnt = tv;
+	}
+	__syncthreads();
+	const uint32_t total_valid = sh_cnt;
+	const uint32_t keep        = (want_k < total_valid) ? want_k : total_valid;
+
+	if (keep == 0u) {
+		if (tid == 0u)
+			dst_u32[0] = 0u;
+		dst_ids[tid]    = -1;
+		dst_logits[tid] = -INFINITY;
+		return;
+	}
+
+	uint32_t cur = 0u;
+	for (int bit = 31; bit >= 0; --bit) {
+		const uint32_t cand = cur | (1u << static_cast<uint32_t>(bit));
+		uint32_t       c    = 0u;
+		hs_visit_candidates(m_logits, m_hot, m_hot_ids, n_hot_blocks, m_surv_flags,
+				    V, B, sh_act_b, &sh_act_cnt,
+				    [&](uint32_t /*tok*/, float v) {
+					    if (v == v && hs_f32_to_ordered_u32(v) >= cand)
+						    c++;
+				    });
+		uint32_t wc = wave32_sum(c);
+		if (lane == 0u)
+			sh_u32[warp] = wc;
+		__syncthreads();
+		if (warp == 0u) {
+			uint32_t tc = wave32_sum((lane < n_warps) ? sh_u32[lane] : 0u);
+			if (lane == 0u)
+				sh_cnt = tc;
+		}
+		__syncthreads();
+		if (sh_cnt >= keep)
+			cur = cand;
+	}
+	const float kth_val = hs_ordered_u32_to_f32(cur);
+
+	uint32_t l_gt = 0u;
+	uint32_t l_eq = 0u;
+	hs_visit_candidates(m_logits, m_hot, m_hot_ids, n_hot_blocks, m_surv_flags,
+			    V, B, sh_act_b, &sh_act_cnt,
+			    [&](uint32_t /*tok*/, float v) {
+				    /* Branchless: the if/else-if form is merged into a select between &l_gt and &l_eq, which spills both to scratch. */
+				    l_gt += static_cast<uint32_t>(v > kth_val);
+				    l_eq += static_cast<uint32_t>(v == kth_val);
+			    });
+	{
+		uint32_t wg = wave32_sum(l_gt);
+		uint32_t we = wave32_sum(l_eq);
+		if (lane == 0u) {
+			sh_widx[warp] = wg;
+			sh_u32[warp]  = we;
+		}
+		__syncthreads();
+		if (warp == 0u) {
+			uint32_t tg = wave32_sum((lane < n_warps) ? sh_widx[lane] : 0u);
+			uint32_t te = wave32_sum((lane < n_warps) ? sh_u32[lane] : 0u);
+			if (lane == 0u) {
+				sh_widx[0] = tg;
+				sh_u32[0]  = te;
+			}
+		}
+		__syncthreads();
+	}
+	const uint32_t gt_total = sh_widx[0];
+	const uint32_t eq_total = sh_u32[0];
+	const uint32_t eq_quota = (keep > gt_total) ? (keep - gt_total) : 0u;
+
+	uint32_t eq_max_id = V;
+	if (eq_total > eq_quota) {
+		uint32_t lo = 0u;
+		uint32_t hi = V;
+		for (uint32_t step = 0u; step < 24u && lo < hi; step++) {
+			const uint32_t mid = lo + ((hi - lo) >> 1);
+			uint32_t c_le = 0u;
+			hs_visit_candidates(m_logits, m_hot, m_hot_ids, n_hot_blocks, m_surv_flags,
+					    V, B, sh_act_b, &sh_act_cnt,
+					    [&](uint32_t tok, float v) {
+						    if (v == v && v == kth_val && tok <= mid)
+							    c_le++;
+					    });
+			uint32_t wc = wave32_sum(c_le);
+			if (lane == 0u)
+				sh_u32[warp] = wc;
+			__syncthreads();
+			if (warp == 0u) {
+				uint32_t tc = wave32_sum((lane < n_warps) ? sh_u32[lane] : 0u);
+				if (lane == 0u)
+					sh_cnt = tc;
+			}
+			__syncthreads();
+			if (sh_cnt >= eq_quota)
+				hi = mid;
+			else
+				lo = mid + 1u;
+		}
+		eq_max_id = lo;
+	}
+
+	sh_ids[tid]  = 0x7FFFFFFF;
+	sh_vals[tid] = -INFINITY;
+	if (tid == 0u)
+		sh_cnt = 0u;
+	__syncthreads();
+
+	hs_visit_candidates(m_logits, m_hot, m_hot_ids, n_hot_blocks, m_surv_flags,
+			    V, B, sh_act_b, &sh_act_cnt,
+			    [&](uint32_t tok, float v) {
+				    if (v == v && (v > kth_val ||
+						   (v == kth_val && eq_quota > 0u && tok <= eq_max_id))) {
+					    const uint32_t pos = lds_atomic_add_u32(&sh_cnt, 1u);
+					    if (pos < 256u) {
+						    sh_ids[pos]  = static_cast<int32_t>(tok);
+						    sh_vals[pos] = v;
+					    }
+				    }
+			    });
+	__syncthreads();
+
+	for (uint32_t k = 2u; k <= 256u; k <<= 1) {
+		for (uint32_t j = (k >> 1); j > 0u; j >>= 1) {
+			const uint32_t ixj = tid ^ j;
+			if (ixj > tid) {
+				const float   va = sh_vals[tid];
+				const int32_t ia = sh_ids[tid];
+				const float   vb = sh_vals[ixj];
+				const int32_t ib = sh_ids[ixj];
+				const bool a_better = (va > vb) ||
+						      (va == vb &&
+						       static_cast<uint32_t>(ia) < static_cast<uint32_t>(ib));
+				const bool want_a_first = ((tid & k) == 0u);
+				if (want_a_first ? !a_better : a_better) {
+					sh_vals[tid] = vb;
+					sh_ids[tid]  = ib;
+					sh_vals[ixj] = va;
+					sh_ids[ixj]  = ia;
+				}
+			}
+			__syncthreads();
+		}
+	}
+
+	if (tid == 0u)
+		dst_u32[0] = keep;
+	dst_ids[tid]    = (tid < keep) ? sh_ids[tid] : -1;
+	dst_logits[tid] = (tid < keep) ? sh_vals[tid] : -INFINITY;
+}
+
+extern "C" __global__ __launch_bounds__(128) void head_screen_draft_2b(
+	const float    *X,
+	const uint32_t *codes2,
+	const uint16_t *scales2,
+	float          *logits_out,
+	uint32_t        V,
+	uint32_t        K)
+{
+	const uint32_t b        = blockIdx.x;
+	const uint32_t m        = blockIdx.y;
+	const uint32_t tid      = threadIdx.x;
+	const uint32_t j        = (b << 7) + tid;
+	const bool     active   = (j < V);
+	const uint32_t n_groups = K >> 7;
+	const float   *xm       = X + static_cast<uint64_t>(m) * static_cast<uint64_t>(K);
+
+	__shared__ float sh_x[128];
+	float            acc2 = 0.0f;
+
+	for (uint32_t g = 0u; g < n_groups; g++) {
+		sh_x[tid] = xm[static_cast<uint64_t>(g) * 128ull + tid];
+		__syncthreads();
+
+		if (active) {
+			const uint64_t V64 = static_cast<uint64_t>(V);
+			const uint64_t g64 = static_cast<uint64_t>(g);
+			const float    s2  = f16_bits_to_f32(scales2[g64 * V64 + j]);
+			const uint64_t c2b = g64 * 8ull;
+			float          g2  = 0.0f;
+			for (uint32_t u = 0u; u < 8u; u++) {
+				const uint32_t w2 = codes2[(c2b + u) * V64 + j];
+				const uint32_t kb = u << 4;
+#pragma unroll
+				for (uint32_t n = 0u; n < 16u; n++) {
+					const float q = static_cast<float>((w2 >> (n * 2u)) & 0x3u) - 1.5f;
+					g2            = fmaf(sh_x[kb + n], q, g2);
+				}
+			}
+			acc2 = fmaf(s2, g2, acc2);
+		}
+		__syncthreads();
+	}
+
+	if (active)
+		logits_out[static_cast<uint64_t>(m) * static_cast<uint64_t>(V) + j] = acc2;
+}
+
+/* -------------------------------------------------------------------------- */
+/* DFlash2 block-diffusion drafter (CPU reference: engine/dflash2_model.cpp)   */
+/*                                                                            */
+/*   dflash2_capture_tap       one d_model-wide row block (a target layer's    */
+/*                             residual, or an mHC trunk's hc_attn readout)    */
+/*                             -> one tap column block of the                  */
+/*                             [n_tokens, n_taps * d] tap staging buffer       */
+/*   dflash2_head_norm_rope    per-head optional RMSNorm + NeoX RoPE (Q, K)    */
+/*   dflash2_ring_store        scatter context K / V rows into the KV ring     */
+/*   dflash2_causal_conv       one side of the linear DFlashGroupedConv        */
+/*   dflash2_sw_gqa_attn       sliding-window GQA over the ring plus the       */
+/*                             draft block (bidirectional, or rows [0, b])     */
+/*   dflash2_selector_topk     per-position top-K of the raw backbone logits   */
+/*   dflash2_selector_greedy   anchor-seeded greedy bilinear candidate walk    */
+/*                                                                            */
+/* Wave32 reductions only, no atomics. The host (HipBackend::load_dflash2_     */
+/* drafter) rejects checkpoints beyond the compile-time limits below.          */
+/* -------------------------------------------------------------------------- */
+
+constexpr uint32_t kDflash2MaxTopK = 32u;
+
+/*
+ * Tap column block of one target layer: taps[t][col_offset + c] = hidden[t][c] for a d_model-wide [n_tokens, d_model] source.
+ */
+extern "C" __global__ __launch_bounds__(256) void dflash2_capture_tap(const float *hidden,
+								      float       *taps,
+								      uint32_t     n_tokens,
+								      uint32_t     d_model,
+								      uint32_t     row_stride,
+								      uint32_t     col_offset)
+{
+	const uint64_t gid   = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	const uint64_t total = static_cast<uint64_t>(n_tokens) * d_model;
+	if (gid >= total)
+		return;
+	const uint64_t t = gid / d_model;
+	const uint64_t c = gid - t * d_model;
+	taps[t * row_stride + col_offset + c] = hidden[gid];
+}
+
+/*
+ * x[row][head][:] = rope_neox(rmsnorm(x[row][head][:], norm_w), pos0 + row), in place.
+ * norm_w may be null (no per-head norm). Grid: (n_heads, n_rows, 1), Block: (128, 1, 1); head_dim <= 256, even.
+ */
+extern "C" __global__ __launch_bounds__(128) void dflash2_head_norm_rope(float       *x,
+									  const float *norm_w,
+									  uint32_t     n_heads,
+									  uint32_t     head_dim,
+									  float        eps,
+									  uint32_t     pos0,
+									  float        rope_theta)
+{
+	const uint32_t head    = blockIdx.x;
+	const uint32_t row     = blockIdx.y;
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t warp    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_warps = blockDim.x >> 5;
+
+	float *v = x + (static_cast<uint64_t>(row) * n_heads + head) * head_dim;
+
+	__shared__ float sh_v[256];
+	__shared__ float sh_red[4];
+
+	float ss = 0.0f;
+	for (uint32_t i = tid; i < head_dim; i += blockDim.x) {
+		const float e = v[i];
+		sh_v[i]       = e;
+		ss            = fmaf(e, e, ss);
+	}
+	if (norm_w) {
+		ss = wave32_sum(ss);
+		if (lane == 0u)
+			sh_red[warp] = ss;
+		__syncthreads();
+		float total = 0.0f;
+		for (uint32_t w = 0u; w < n_warps; w++)
+			total += sh_red[w];
+		const float inv = 1.0f / sqrtf(total / static_cast<float>(head_dim) + eps);
+		for (uint32_t i = tid; i < head_dim; i += blockDim.x)
+			sh_v[i] = sh_v[i] * inv * norm_w[i];
+	}
+	__syncthreads();
+
+	const uint32_t half = head_dim >> 1;
+	const float    fpos = static_cast<float>(pos0 + row);
+	for (uint32_t i = tid; i < half; i += blockDim.x) {
+		const float freq = 1.0f / powf(rope_theta, 2.0f * static_cast<float>(i) / static_cast<float>(head_dim));
+		const float ang  = fpos * freq;
+		const float c    = cosf(ang);
+		const float s    = sinf(ang);
+		const float x0   = sh_v[i];
+		const float x1   = sh_v[i + half];
+		v[i]             = x0 * c - x1 * s;
+		v[i + half]      = x0 * s + x1 * c;
+	}
+}
+
+/* Scatter n_rows K / V rows (already RoPE'd) into the ring: absolute position p lives in slot p % kv_cap. */
+extern "C" __global__ __launch_bounds__(256) void dflash2_ring_store(const float *k_src,
+								     const float *v_src,
+								     float       *ring_k,
+								     float       *ring_v,
+								     uint32_t     n_rows,
+								     uint32_t     kv_dim,
+								     uint32_t     first_pos,
+								     uint32_t     kv_cap)
+{
+	const uint64_t gid   = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	const uint64_t total = static_cast<uint64_t>(n_rows) * kv_dim;
+	if (gid >= total)
+		return;
+	const uint32_t row  = static_cast<uint32_t>(gid / kv_dim);
+	const uint32_t col  = static_cast<uint32_t>(gid - static_cast<uint64_t>(row) * kv_dim);
+	const uint64_t slot = static_cast<uint64_t>((first_pos + row) % kv_cap);
+	const uint64_t dst  = slot * kv_dim + col;
+	ring_k[dst]         = k_src[gid];
+	ring_v[dst]         = v_src[gid];
+}
+
+/*
+ * One side of the linear DFlashGroupedConv of the draft block rows (dflash2_conv_apply in dflash2_model.cpp):
+ *   out[t][c] = sum_{k = 0 .. min(taps - 1, t)} (base[side][k][c] + coeffs[t][side][k][c / group_size]) * src[t - k][c]
+ * coeffs is the [block_rows, 2 * taps * n_groups] projection of the sublayer input (layout [side][tap][group] per
+ * row), base the [2, taps, hidden] F32 base kernel; side 0 filters the sublayer input, side 1 its output. Taps never
+ * cross the block start. Grid: (ceil(hidden / 256), block_rows, 1), Block: (256, 1, 1). Out-of-place: src != out.
+ */
+extern "C" __global__ __launch_bounds__(256) void dflash2_causal_conv(const float *src,
+								      const float *coeffs,
+								      const float *base,
+								      float       *out,
+								      uint32_t     hidden,
+								      uint32_t     group_size,
+								      uint32_t     taps,
+								      uint32_t     side)
+{
+	const uint32_t t = blockIdx.y;
+	const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+	if (c >= hidden)
+		return;
+	const uint64_t n_groups = (static_cast<uint64_t>(hidden) + group_size - 1u) / group_size;
+	const uint64_t g        = c / group_size;
+	const float   *cf       = coeffs + static_cast<uint64_t>(t) * 2ull * taps * n_groups +
+				  static_cast<uint64_t>(side) * taps * n_groups + g;
+	const float   *bs       = base + static_cast<uint64_t>(side) * taps * hidden + c;
+
+	float acc = 0.0f;
+	for (uint32_t k = 0u; k < taps && k <= t; k++) {
+		const float kernel = bs[static_cast<uint64_t>(k) * hidden] + cf[static_cast<uint64_t>(k) * n_groups];
+		acc                = fmaf(kernel, src[static_cast<uint64_t>(t - k) * hidden + c], acc);
+	}
+	out[static_cast<uint64_t>(t) * hidden + c] = acc;
+}
+
+/*
+ * Sliding-window GQA of one draft-block row b and head: keys are the ring rows of absolute positions
+ * [win_start, win_start + win_len) followed by the block rows (not cached): all block_rows of them (bidirectional) or,
+ * with is_causal != 0, only the rows [0, b]. Grid: (n_head, block_rows, 1), Block: (256, 1, 1); head_dim <= 256,
+ * Dynamic shared memory holds (win_len + block_rows) floats for the attention scores.
+ */
+extern "C" __global__ __launch_bounds__(256) void dflash2_sw_gqa_attn(const float *q,
+								     const float *k_blk,
+								     const float *v_blk,
+								     const float *ring_k,
+								     const float *ring_v,
+								     float       *out,
+								     uint32_t     block_rows,
+								     uint32_t     n_head,
+								     uint32_t     n_kv,
+								     uint32_t     head_dim,
+								     uint32_t     win_start,
+								     uint32_t     win_len,
+								     uint32_t     kv_cap,
+								     uint32_t     sliding_window,
+								     uint32_t     is_causal)
+{
+	const uint32_t head    = blockIdx.x;
+	const uint32_t b       = blockIdx.y;
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t warp    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_warps = blockDim.x >> 5;
+	const uint32_t kh      = head / (n_head / n_kv);
+	const uint32_t q_dim   = n_head * head_dim;
+	const uint32_t kv_dim  = n_kv * head_dim;
+	const uint32_t ctx_end = win_len + b + 1u;
+	const uint32_t ctx_skip = (sliding_window > 0u && ctx_end > sliding_window)
+					  ? min(win_len, ctx_end - sliding_window)
+					  : 0u;
+	const uint32_t row_win_start = win_start + ctx_skip;
+	const uint32_t row_win_len   = win_len - ctx_skip;
+	const uint32_t total   = row_win_len + ((is_causal != 0u) ? (b + 1u) : block_rows);
+
+	__shared__ float sh_q[256];
+	__shared__ float sh_red[32];
+	extern __shared__ float sh_scores[];
+	const float *qh = q + static_cast<uint64_t>(b) * q_dim + static_cast<uint64_t>(head) * head_dim;
+	for (uint32_t d = tid; d < head_dim; d += blockDim.x)
+		sh_q[d] = qh[d];
+	__syncthreads();
+
+	/* Scores: one wave per key, lanes stride the head dimension. */
+	const float scale = 1.0f / sqrtf(static_cast<float>(head_dim));
+	for (uint32_t idx = warp; idx < total; idx += n_warps) {
+		const float *kp = (idx < row_win_len)
+					  ? ring_k + static_cast<uint64_t>((row_win_start + idx) % kv_cap) * kv_dim
+					  : k_blk + static_cast<uint64_t>(idx - row_win_len) * kv_dim;
+		kp += static_cast<uint64_t>(kh) * head_dim;
+		float dot = 0.0f;
+		for (uint32_t d = lane; d < head_dim; d += 32u)
+			dot = fmaf(sh_q[d], kp[d], dot);
+		dot = wave32_sum(dot);
+		if (lane == 0u)
+			sh_scores[idx] = dot * scale;
+	}
+	__syncthreads();
+
+	float m = -INFINITY;
+	for (uint32_t idx = tid; idx < total; idx += blockDim.x)
+		m = fmaxf(m, sh_scores[idx]);
+	m = wave32_max(m);
+	if (lane == 0u)
+		sh_red[warp] = m;
+	__syncthreads();
+	float mx = sh_red[0];
+	for (uint32_t w = 1u; w < n_warps; w++)
+		mx = fmaxf(mx, sh_red[w]);
+
+	float s = 0.0f;
+	for (uint32_t idx = tid; idx < total; idx += blockDim.x) {
+		const float e = expf(sh_scores[idx] - mx);
+		sh_scores[idx] = e;
+		s += e;
+	}
+	s = wave32_sum(s);
+	if (lane == 0u)
+		sh_red[16u + warp] = s;
+	__syncthreads();
+	float denom = 0.0f;
+	for (uint32_t w = 0u; w < n_warps; w++)
+		denom += sh_red[16u + w];
+	const float inv = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+
+	if (tid < head_dim) {
+		float acc = 0.0f;
+		for (uint32_t idx = 0u; idx < total; idx++) {
+			const float *vp = (idx < row_win_len)
+						  ? ring_v + static_cast<uint64_t>((row_win_start + idx) % kv_cap) * kv_dim
+						  : v_blk + static_cast<uint64_t>(idx - row_win_len) * kv_dim;
+			acc = fmaf(sh_scores[idx], vp[static_cast<uint64_t>(kh) * head_dim + tid], acc);
+		}
+		out[static_cast<uint64_t>(b) * q_dim + static_cast<uint64_t>(head) * head_dim + tid] = acc * inv;
+	}
+}
+
+/*
+ * Per draft position: the K best tokens of the raw backbone logits by (logit descending, id ascending), written with
+ * their logit as the unary score. out_tokens[p] receives the best one (the plain argmax draft when no selector runs).
+ * Grid: (n_draft, 1, 1), Block: (256, 1, 1); K <= kDflash2MaxTopK <= V.
+ */
+extern "C" __global__ __launch_bounds__(256) void dflash2_selector_topk(const float *logits,
+									 int32_t     *topk_ids,
+									 float       *topk_unary,
+									 int32_t     *out_tokens,
+									 uint32_t     V,
+									 uint32_t     K)
+{
+	const uint32_t p       = blockIdx.x;
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t warp    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_warps = blockDim.x >> 5;
+	const float   *row     = logits + static_cast<uint64_t>(p) * V;
+
+	__shared__ float    sh_f[8];
+	__shared__ uint32_t sh_i[8];
+	__shared__ uint32_t sh_nf[8];
+	__shared__ float    sh_prev_v;
+	__shared__ uint32_t sh_prev_i;
+	__shared__ uint32_t sh_row_nf;
+
+	if (tid == 0u) {
+		sh_prev_v = INFINITY;
+		sh_prev_i = 0u;
+		sh_row_nf = 0u;
+	}
+	__syncthreads();
+
+	for (uint32_t k = 0u; k < K; k++) {
+		const float    prev_v   = sh_prev_v;
+		const uint32_t prev_i   = sh_prev_i;
+		float          best_v   = -INFINITY;
+		uint32_t       best_i   = 0xFFFFFFFFu;
+		uint32_t       local_nf = 0u;
+		for (uint32_t v = tid; v < V; v += blockDim.x) {
+			const float lg = row[v];
+			if (k == 0u && !isfinite(lg))
+				local_nf = 1u;
+			/* strictly after the previous winner in (logit descending, id ascending) order */
+			const bool after = (k == 0u) || (lg < prev_v) || (lg == prev_v && v > prev_i);
+			if (after && isfinite(lg) && (lg > best_v || (lg == best_v && v < best_i))) {
+				best_v = lg;
+				best_i = v;
+			}
+		}
+		wave32_argmax_lowidx(best_v, best_i);
+		if (k == 0u) {
+			const float nf_sum = wave32_sum(static_cast<float>(local_nf));
+			if (lane == 0u)
+				sh_nf[warp] = (nf_sum > 0.0f) ? 1u : 0u;
+		}
+		if (lane == 0u) {
+			sh_f[warp] = best_v;
+			sh_i[warp] = best_i;
+		}
+		__syncthreads();
+		if (tid == 0u) {
+			if (k == 0u) {
+				uint32_t any_nf = 0u;
+				for (uint32_t w = 0u; w < n_warps; w++)
+					any_nf |= sh_nf[w];
+				sh_row_nf = any_nf;
+			}
+			float    bv = sh_f[0];
+			uint32_t bi = sh_i[0];
+			for (uint32_t w = 1u; w < n_warps; w++) {
+				if (sh_f[w] > bv || (sh_f[w] == bv && sh_i[w] < bi)) {
+					bv = sh_f[w];
+					bi = sh_i[w];
+				}
+			}
+			const bool bad_row = (sh_row_nf != 0u) || (k == 0u && bi == 0xFFFFFFFFu);
+			if (bad_row) {
+				topk_ids[static_cast<uint64_t>(p) * K + k]   = (k == 0u) ? -1 : 0;
+				topk_unary[static_cast<uint64_t>(p) * K + k] = -INFINITY;
+				if (k == 0u)
+					out_tokens[p] = -1;
+				sh_prev_v = -INFINITY;
+				sh_prev_i = 0u;
+			} else {
+				if (bi == 0xFFFFFFFFu) {
+					bi = 0u;
+					bv = -INFINITY;
+				}
+				topk_ids[static_cast<uint64_t>(p) * K + k]   = static_cast<int32_t>(bi);
+				topk_unary[static_cast<uint64_t>(p) * K + k] = bv;
+				if (k == 0u)
+					out_tokens[p] = static_cast<int32_t>(bi);
+				sh_prev_v = bv;
+				sh_prev_i = bi;
+			}
+		}
+		__syncthreads();
+	}
+}
+
+/* sum_r pred_cb[pred_tok][r] * hp[r] * succ_cb[succ_tok][r]; every lane of the wave calls it, lane 0 holds the sum */
+__device__ __forceinline__ float dflash2_bilinear(const uint16_t *pred_cb,
+						  const uint16_t *succ_cb,
+						  const float    *hp,
+						  uint32_t        pred_tok,
+						  uint32_t        succ_tok,
+						  uint32_t        R,
+						  uint32_t        lane)
+{
+	const uint16_t *pr  = pred_cb + static_cast<uint64_t>(pred_tok) * R;
+	const uint16_t *su  = succ_cb + static_cast<uint64_t>(succ_tok) * R;
+	float           acc = 0.0f;
+	for (uint32_t r = lane; r < R; r += 32u)
+		acc += f16_bits_to_f32(pr[r]) * hp[r] * f16_bits_to_f32(su[r]);
+	return wave32_sum(acc);
+}
+
+/*
+ * Candidate selector (CandidateSelector.greedy_path): the walk is seeded with pred = anchor_token; at draft position p
+ * the candidate j maximising unary[p][j] + bilinear(pred, id[p][j]) wins (the lowest j on ties), becomes out_tokens[p]
+ * and the predecessor of position p + 1. Single workgroup. Grid: (1, 1, 1), Block: (256, 1, 1); K <= kDflash2MaxTopK.
+ */
+extern "C" __global__ __launch_bounds__(256) void dflash2_selector_greedy(const int32_t  *topk_ids,
+									   const float    *topk_unary,
+									   const float    *proj_h,
+									   const uint16_t *pred_cb,
+									   const uint16_t *succ_cb,
+									   int32_t        *out_tokens,
+									   int32_t         anchor_token,
+									   uint32_t        n_draft,
+									   uint32_t        K,
+									   uint32_t        R)
+{
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t warp    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_warps = blockDim.x >> 5;
+
+	__shared__ float    sh_score[kDflash2MaxTopK];
+	__shared__ uint32_t sh_pred;
+
+	if (tid == 0u)
+		sh_pred = static_cast<uint32_t>(anchor_token);
+	__syncthreads();
+
+	for (uint32_t p = 0u; p < n_draft; p++) {
+		const float   *hp   = proj_h + static_cast<uint64_t>(p) * R;
+		const int32_t *ids  = topk_ids + static_cast<uint64_t>(p) * K;
+		if (ids[0] < 0) {
+			if (tid == 0u)
+				out_tokens[p] = -1;
+			__syncthreads();
+			continue;
+		}
+		const uint32_t pred = sh_pred;
+		for (uint32_t j = warp; j < K; j += n_warps) {
+			const float sc = dflash2_bilinear(pred_cb, succ_cb, hp, pred, static_cast<uint32_t>(ids[j]), R, lane);
+			if (lane == 0u)
+				sh_score[j] = topk_unary[static_cast<uint64_t>(p) * K + j] + sc;
+		}
+		__syncthreads();
+		if (tid == 0u) {
+			uint32_t best_j = 0u;
+			float    best_s = -INFINITY;
+			for (uint32_t j = 0u; j < K; j++) {
+				if (sh_score[j] > best_s) {
+					best_s = sh_score[j];
+					best_j = j;
+				}
+			}
+			const int32_t tok = ids[best_j];
+			out_tokens[p]     = tok;
+			sh_pred           = static_cast<uint32_t>(tok);
+		}
+		__syncthreads();
 	}
 }

@@ -10,6 +10,9 @@
  * decode down routes to top_k-parallel + Split-K partial/reduce passes when scratch fits (falling
  * back cleanly to single-pass when scratch is absent or exceeded). Hot production (halves, codebook)
  * combinations dispatch to compile-time specialized kernels; all 27 valid combinations are supported.
+ *
+ * Matrix-core prefill stages activations as FP16 (exact). With HipQuantLaunchCtx::fast_prefill_min_tokens, forwards of at
+ * least that many rows use the lossy per-32 INT8-activation `_a8` kernels (generic geometry only).
  */
 
 #include "hip_quant_exl3.h"
@@ -175,6 +178,7 @@ int exl3_hip_load_functions(void *state,
 		{"matmul_exl3_splitk_reduce",            &Exl3HipState::fn_splitk_reduce},
 		{"moe_down_exl3_partial",                &Exl3HipState::fn_moe_down_partial},
 		{"moe_down_exl3_reduce",                 &Exl3HipState::fn_moe_down_reduce},
+		{"moe_grouped_down_exl3_wmma_acc_i32",   &Exl3HipState::fn_moe_grouped_down_acc_i32},
 	};
 	struct HotSpec {
 		const char *gemv;
@@ -214,7 +218,7 @@ int exl3_hip_load_functions(void *state,
 		},
 	};
 
-	/* All 30 symbols or none: a partial load never leaves a half-populated table behind. */
+	/* The 34 mandatory symbols (base, hot combos, `_a8` group) load all or none: no half-populated table. */
 	Exl3HipState loaded{};
 	for (const auto &sp : kBaseSpecs) {
 		const int rc = get_fn(loader_ctx, sp.name, loaded.*(sp.slot));
@@ -235,6 +239,20 @@ int exl3_hip_load_functions(void *state,
 			rc = get_fn(loader_ctx, hs.moe_gu, sk.fn_moe_gu);
 		if (rc == 0)
 			rc = get_fn(loader_ctx, hs.moe_down_partial, sk.fn_moe_down_partial);
+		if (rc != 0) {
+			exl3_hip_reset(state, dev_ops);
+			return rc;
+		}
+	}
+
+	/* INT8-activation group (--fast-prefill): mandatory with the base symbols, so a pre-INT8-suffix HSACO is refused. */
+	static const BaseSpec kA8Specs[] = {
+		{"matmul_exl3_wmma_a8",                     &Exl3HipState::fn_wmma_a8},
+		{"moe_grouped_gate_up_swiglu_exl3_wmma_a8", &Exl3HipState::fn_moe_grouped_gu_wmma_a8},
+		{"moe_grouped_down_exl3_wmma_a8",           &Exl3HipState::fn_moe_grouped_down_wmma_a8},
+	};
+	for (const auto &sp : kA8Specs) {
+		const int rc = get_fn(loader_ctx, sp.name, loaded.*(sp.slot));
 		if (rc != 0) {
 			exl3_hip_reset(state, dev_ops);
 			return rc;
@@ -441,10 +459,15 @@ int exl3_hip_launch_matmul(const void *state,
 
 	const bool    use_wmma = (route == Exl3Route::Wmma);
 	hipFunction_t fn       = nullptr;
-	if (use_wmma)
-		fn = (hot >= 0 && st.spec[hot].fn_wmma) ? st.spec[hot].fn_wmma : st.fn_wmma;
-	else
+	if (use_wmma) {
+		/* --fast-prefill takes the generic INT8 kernel (no hot-combo variants) */
+		if (hip_fast_prefill_a8(lc, n_tokens))
+			fn = st.fn_wmma_a8;
+		else
+			fn = (hot >= 0 && st.spec[hot].fn_wmma) ? st.spec[hot].fn_wmma : st.fn_wmma;
+	} else {
 		fn = (hot >= 0 && st.spec[hot].fn_gemv) ? st.spec[hot].fn_gemv : st.fn_gemv;
+	}
 	if (!fn)
 		return -EINVAL;
 
@@ -612,7 +635,8 @@ int exl3_hip_launch_moe_grouped_gate_up(const void *state,
 					void *sorted_act,
 					uint32_t max_tiles,
 					uint32_t d_model,
-					uint32_t d_ff_exp)
+					uint32_t d_ff_exp,
+					uint32_t /*max_sorted_rows*/)
 {
 	if (max_tiles == 0u || d_model == 0u || d_ff_exp == 0u)
 		return 0;
@@ -654,7 +678,9 @@ int exl3_hip_launch_moe_grouped_gate_up(const void *state,
 		&gg.trellis_stride, &gg.suh_stride, &gg.svh_stride,
 		&ug.trellis_stride, &ug.suh_stride, &ug.svh_stride
 	};
-	return lc.launch_kernel(lc.ctx, st.fn_moe_grouped_gu_wmma, exl3_blocks(d_ff_exp), max_tiles, 1u,
+	return lc.launch_kernel(lc.ctx,
+				hip_fast_prefill_a8(lc, lc.forward_tokens) ? st.fn_moe_grouped_gu_wmma_a8 : st.fn_moe_grouped_gu_wmma,
+				exl3_blocks(d_ff_exp), max_tiles, 1u,
 				kExl3Threads, 1u, 1u, 0u, params);
 }
 
@@ -667,7 +693,8 @@ int exl3_hip_launch_moe_grouped_down(const void *state,
 				     void *sorted_out,
 				     uint32_t max_tiles,
 				     uint32_t d_ff_exp,
-				     uint32_t d_model)
+				     uint32_t d_model,
+				     uint32_t /*max_sorted_rows*/)
 {
 	if (max_tiles == 0u || d_model == 0u || d_ff_exp == 0u)
 		return 0;
@@ -688,13 +715,40 @@ int exl3_hip_launch_moe_grouped_down(const void *state,
 	void *d_suh     = down.bufs[1];
 	void *d_svh     = down.bufs[2];
 
+	const bool            a8 = hip_fast_prefill_a8(lc, lc.forward_tokens);
+	const HipMoeL3AccCtx *l3 = lc.moe_l3_acc;
+	if (l3 && l3->is_device_local_vram && l3->acc_i32 && l3->ovf_log && l3->ovf_count &&
+	    l3->sorted_tok_idx && l3->sorted_weights && l3->top_k > 0u && st.fn_moe_grouped_down_acc_i32) {
+		void    *sorted_tok_idx = l3->sorted_tok_idx;
+		void    *sorted_weights = l3->sorted_weights;
+		void    *acc_vram       = l3->acc_i32;
+		void    *ovf_log        = l3->ovf_log;
+		void    *ovf_count      = l3->ovf_count;
+		uint32_t top_k          = l3->top_k;
+		void *l3_params[] = {
+			&sorted_act, &d_trellis, &d_suh, &d_svh, &tile_map, &tile_count_buf,
+			&sorted_tok_idx, &sorted_weights, &acc_vram, &ovf_log, &ovf_count,
+			&d_ff_exp, &d_model, &top_k,
+			&g.n_pad, &g.halves, &g.codebook, &g.suh_dtype, &g.svh_dtype,
+			&g.trellis_stride, &g.suh_stride, &g.svh_stride
+		};
+		const int lrc = lc.launch_kernel(lc.ctx,
+						 st.fn_moe_grouped_down_acc_i32,
+						 exl3_blocks(d_model),
+						 max_tiles, 1u, kExl3Threads, 1u, 1u, 0u, l3_params);
+		if (lrc == 0 && lc.moe_l3_acc_consumed)
+			*lc.moe_l3_acc_consumed = true;
+		return lrc;
+	}
+
 	void *params[] = {
 		&sorted_act, &d_trellis, &d_suh, &d_svh, &tile_map, &tile_count_buf, &sorted_out,
 		&d_ff_exp, &d_model,
 		&g.n_pad, &g.halves, &g.codebook, &g.suh_dtype, &g.svh_dtype,
 		&g.trellis_stride, &g.suh_stride, &g.svh_stride
 	};
-	return lc.launch_kernel(lc.ctx, st.fn_moe_grouped_down_wmma, exl3_blocks(d_model), max_tiles, 1u,
+	return lc.launch_kernel(lc.ctx, a8 ? st.fn_moe_grouped_down_wmma_a8 : st.fn_moe_grouped_down_wmma,
+				exl3_blocks(d_model), max_tiles, 1u,
 				kExl3Threads, 1u, 1u, 0u, params);
 }
 
@@ -707,7 +761,8 @@ bool exl3_hip_supports_grouped_moe_layer(const void *state,
 					 const HipExpertWeight &gate,
 					 const HipExpertWeight &up,
 					 bool fused_gate_up,
-					 const HipExpertWeight &down)
+					 const HipExpertWeight &down,
+					 uint32_t /*max_sorted_rows*/)
 {
 	const auto &st = *static_cast<const Exl3HipState *>(state);
 	if (!st.fn_moe_grouped_gu_wmma || !st.fn_moe_grouped_down_wmma)

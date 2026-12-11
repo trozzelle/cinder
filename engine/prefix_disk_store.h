@@ -75,7 +75,8 @@ struct ColdIndexEntry {
 	Digest16             key_hash{};
 	std::string          filename; /* "<32-hex>.cpx" within the active namespace dir */
 	std::vector<int32_t> tokens;
-	bool                 has_secondary = false;
+	bool                 has_secondary   = false;
+	bool                 has_mtp_primary = false; /* primary snapshot carries MTP boundary state */
 	uint64_t             file_bytes    = 0u;
 	int64_t              mtime_ns      = 0;
 };

@@ -24,6 +24,7 @@
 #include "quant_exl3.h"
 #include "quant_format.h"
 #include "quant_fp4.h"
+#include "quant_fitq.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -1302,6 +1303,54 @@ int main()
 		CHECK(reg.encode_embed(nil, emb_fp4, &emb_tok, nil, nil, 1u, 64u) == -ENOTSUP,
 		      "FP4 encode_embed must be -ENOTSUP (embeddings stay GgmlBlock)");
 
+		/* Built-in Fitq (native 2-4 plane FITQ v1.0): registration & validate_bundle() */
+		CHECK(reg.find_ops(WeightFormat::Fitq) != nullptr, "Fitq registered as a built-in Metal handler");
+		{
+			const FitqCodeSpec *t4 = fitq_code_spec(FitqCode::T4);
+			CHECK(t4 != nullptr, "FITQ T4 spec available");
+			WeightBundle wb_fitq{};
+			wb_fitq.format                  = WeightFormat::Fitq;
+			wb_fitq.ggml_type               = GgmlType::Unknown;
+			wb_fitq.n_planes                = 4u;
+			wb_fitq.bits                    = 4u;
+			wb_fitq.materialized            = false;
+			wb_fitq.format_flags            = fitq_pack_flags(FitqKind::Packed, FitqCode::T4,
+									  /*rot_in_log2=*/4u, /*rot_out_log2=*/4u,
+									  /*has_sign_in=*/true, /*has_out_signs=*/true);
+			wb_fitq.format_meta[0]          = fitq_pack_meta0(0x3D800000u, t4->W);
+			wb_fitq.planes[0].dtype         = PlaneDtype::U32;
+			wb_fitq.planes[0].layout        = PlaneLayout::Tiled2D;
+			wb_fitq.planes[0].tile_r        = kFitqTileDim;
+			wb_fitq.planes[0].tile_k        = kFitqTileDim;
+			wb_fitq.planes[0].row_bytes     = 4u * t4->W * 4u; /* K=64 -> 4 tiles */
+			wb_fitq.planes[0].nbytes        = 2u * wb_fitq.planes[0].row_bytes; /* R=32 -> 2 tile rows */
+			wb_fitq.planes[0].expert_stride = wb_fitq.planes[0].nbytes;
+			wb_fitq.planes[1].dtype         = PlaneDtype::F16;
+			wb_fitq.planes[1].layout        = PlaneLayout::OutputVec;
+			wb_fitq.planes[1].row_bytes     = 2u;
+			wb_fitq.planes[1].nbytes        = 32u * 2u;
+			wb_fitq.planes[1].expert_stride = 32u * 2u;
+			wb_fitq.planes[2].dtype         = PlaneDtype::U32;
+			wb_fitq.planes[2].layout        = PlaneLayout::InputVec;
+			wb_fitq.planes[2].row_bytes     = 0u;
+			wb_fitq.planes[2].nbytes        = 8u; /* ceil(64/32) * 4 */
+			wb_fitq.planes[2].expert_stride = 0u; /* shared sign_in */
+			wb_fitq.planes[3].dtype         = PlaneDtype::U32;
+			wb_fitq.planes[3].layout        = PlaneLayout::Tiled2D;
+			wb_fitq.planes[3].tile_r        = 32u;
+			wb_fitq.planes[3].tile_k        = 1u;
+			wb_fitq.planes[3].row_bytes     = 4u;
+			wb_fitq.planes[3].nbytes        = 4u; /* ceil(32/32) * 4 */
+			wb_fitq.planes[3].expert_stride = 4u;
+			CHECK(reg.validate_bundle(wb_fitq, 64u, 32u, false) == 0, "valid FITQ 4-plane bundle");
+			CHECK(reg.validate_bundle(wb_fitq, 64u, 32u, true) == 0, "valid FITQ 4-plane expert bundle");
+			CHECK(reg.validate_bundle(wb_fitq, 48u, 32u, false) == -EINVAL,
+			      "FITQ rejects mismatched strip row_bytes");
+			wb_fitq.planes[2].layout = PlaneLayout::RowMajor;
+			CHECK(reg.validate_bundle(wb_fitq, 64u, 32u, false) == -EINVAL,
+			      "FITQ rejects non-InputVec sign_in plane");
+		}
+
 		/* 2. register_ops() validation, duplicate rejection, and custom Tiled2D+aux dispatch */
 		CustomMetalState cst{};
 		{
@@ -1356,8 +1405,66 @@ int main()
 			mw.plane_layouts[2] = PlaneLayout::OutputVec;
 			CHECK(reg2.supports_weight(mw), "custom supports_weight passes");
 
-			/* Verify -ENOSPC when filling remaining slots (built-ins use 5 of 8) */
-			for (uint32_t slot = 0u; slot < 2u; slot++) {
+			/* Verify MetalQuantRegistry::supports_grouped_moe_layer routing, default-true, and veto forwarding */
+			{
+				const auto kGrpFmtNull = static_cast<WeightFormat>(97u);
+				const auto kGrpFmtVeto = static_cast<WeightFormat>(96u);
+				static uint32_t s_seen_rows = 0u;
+				static bool     s_veto_allow = true;
+				auto dummy_grouped_gu = [](const void *, id<MTLComputeCommandEncoder>, id<MTLBuffer>,
+							   const MetalExpertWeight &, const MetalExpertWeight &, bool,
+							   id<MTLBuffer>, id<MTLBuffer>, id<MTLBuffer>, uint32_t,
+							   uint32_t, MatmulPath, uint32_t) -> int { return 0; };
+				auto dummy_grouped_dn = [](const void *, id<MTLComputeCommandEncoder>, id<MTLBuffer>,
+							   const MetalExpertWeight &, id<MTLBuffer>, id<MTLBuffer>,
+							   id<MTLBuffer>, uint32_t, uint32_t, MatmulPath, uint32_t) -> int { return 0; };
+
+				MetalQuantOps g_null = ops;
+				g_null.format                   = kGrpFmtNull;
+				g_null.name                     = "custom_grp_default";
+				g_null.encode_moe_grouped_gate_up = dummy_grouped_gu;
+				g_null.encode_moe_grouped_down    = dummy_grouped_dn;
+				g_null.supports_grouped_moe_layer = nullptr;
+				CHECK(reg2.register_ops(g_null, &cst) == 0, "register grouped default-true ops");
+
+				MetalQuantOps g_veto = g_null;
+				g_veto.format = kGrpFmtVeto;
+				g_veto.name   = "custom_grp_veto";
+				g_veto.supports_grouped_moe_layer = [](const void *, const MetalExpertWeight &,
+								       const MetalExpertWeight &, bool,
+								       const MetalExpertWeight &,
+								       uint32_t max_rows) -> bool {
+					s_seen_rows = max_rows;
+					return s_veto_allow;
+				};
+				CHECK(reg2.register_ops(g_veto, &cst) == 0, "register grouped veto ops");
+
+				MetalExpertWeight ew_null{}, ew_veto{}, ew_unreg{};
+				ew_null.format  = kGrpFmtNull;
+				ew_veto.format  = kGrpFmtVeto;
+				ew_unreg.format = static_cast<WeightFormat>(250u);
+
+				CHECK(reg2.supports_grouped_moe_layer(ew_null, ew_null, false, ew_null, 32u),
+				      "null supports_grouped_moe_layer callback defaults to true");
+				CHECK(!reg2.supports_grouped_moe_layer(ew_unreg, ew_unreg, false, ew_unreg, 32u),
+				      "unregistered format returns false for supports_grouped_moe_layer");
+				CHECK(!reg2.supports_grouped_moe_layer(ew_null, ew_veto, false, ew_null, 32u),
+				      "mismatched gate/up format returns false for supports_grouped_moe_layer");
+				CHECK(!reg2.supports_grouped_moe_layer(ew_null, ew_null, true, ew_veto, 32u),
+				      "mismatched gate/down format returns false for supports_grouped_moe_layer");
+				s_seen_rows = 0u;
+				s_veto_allow = true;
+				CHECK(reg2.supports_grouped_moe_layer(ew_veto, ew_veto, true, ew_veto, 77u) &&
+				      s_seen_rows == 77u,
+				      "custom supports_grouped_moe_layer forwards max_sorted_rows");
+				s_veto_allow = false;
+				CHECK(!reg2.supports_grouped_moe_layer(ew_veto, ew_veto, true, ew_veto, 99u) &&
+				      s_seen_rows == 99u,
+				      "custom supports_grouped_moe_layer veto returns false");
+			}
+
+			/* Verify -ENOSPC when filling remaining slots (built-ins use 6 of 16, plus 3 custom above) */
+			for (uint32_t slot = 0u; slot < 7u; slot++) {
 				MetalQuantOps extra = ops;
 				extra.format = static_cast<WeightFormat>(100u + slot);
 				CHECK(reg2.register_ops(extra, &cst) == 0, "register up to kMaxEntries");
@@ -1366,8 +1473,8 @@ int main()
 			overflow_ops.format = static_cast<WeightFormat>(200u);
 			CHECK(reg2.register_ops(overflow_ops, &cst) == -ENOSPC, "overflow returns -ENOSPC");
 		}
-		/* Destructor invokes release_pipelines() for all 3 custom entries registered in reg2 */
-		CHECK(cst.release_calls == 3, "destructor calls release_pipelines on registered ops");
+		/* Destructor invokes release_pipelines() for all 10 custom entries registered in reg2 */
+		CHECK(cst.release_calls == 10, "destructor calls release_pipelines on registered ops");
 
 		/* 3. Balanced retain/release on MetalWeight shared InputVec buffer (when Metal device exists) */
 		id<MTLDevice> dev = MTLCreateSystemDefaultDevice();

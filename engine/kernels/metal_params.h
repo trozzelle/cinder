@@ -284,7 +284,7 @@ struct QsaSparseAttnParams {
 	cinder_u32 kv_type_v;
 	cinder_u32 k_row_bytes;
 	cinder_u32 v_row_bytes;
-	cinder_u32 pad;
+	cinder_u32 n_splits;
 };
 
 struct PleGateValueParams {
@@ -1254,6 +1254,100 @@ struct ScopeSteerParams {
 	cinder_u32 pad2;
 };
 
+/* -------------------------------------------------------------------------- */
+/* FITQ v1.0 native 2-4 plane quantization (WeightFormat::Fitq)               */
+/* -------------------------------------------------------------------------- */
+
+struct MetalFitqRotateInParams {
+	cinder_u32 n_tokens;
+	cinder_u32 K;
+	cinder_u32 rot_in;
+	cinder_u32 has_sign_in;
+};
+
+struct MetalFitqRotateOutParams {
+	cinder_u32 n_tokens;
+	cinder_u32 R;
+	cinder_u32 rot_out;
+	cinder_u32 has_bias;
+	cinder_u32 out_signs_phase;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+struct MetalFitqEmbedParams {
+	cinder_u32 n_tokens;
+	cinder_u32 d_model;
+	cinder_u32 vocab_size;
+	cinder_u32 w_row_bytes;
+	cinder_u32 code;
+	cinder_u32 row_words;
+	float      unit_f32;
+	cinder_u32 w_words;
+};
+
+struct MetalFitqMatmulParams {
+	cinder_u32 n_tokens;
+	cinder_u32 K;
+	cinder_u32 R;
+	cinder_u32 w_row_bytes;
+	cinder_u32 kind;
+	cinder_u32 code;
+	cinder_u32 rot_out;
+	cinder_u32 w_words;
+	float      unit_f32;
+	cinder_u32 has_bias;
+	cinder_u32 out_signs_phase;
+	cinder_u32 x_aligned16;
+};
+
+struct MetalFitqMoeRotateParams {
+	cinder_u64 w_exp_stride;
+	cinder_u64 si_exp_stride;
+	cinder_u32 n_tokens;
+	cinder_u32 top_k;
+	cinder_u32 K;
+	cinder_u32 tok_offset;
+	cinder_u32 exp_start;
+	cinder_u32 exp_end;
+	cinder_u32 base_flags;
+	cinder_u32 is_mixed;
+	cinder_u32 input_is_per_slot;
+	cinder_u32 out_elem_offset;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct MetalFitqMoeParams {
+	cinder_u64 g_w_stride;
+	cinder_u64 g_s_stride;
+	cinder_u64 g_so_stride;
+	cinder_u64 u_w_stride;
+	cinder_u64 u_s_stride;
+	cinder_u64 u_so_stride;
+	cinder_u32 n_tokens;
+	cinder_u32 top_k;
+	cinder_u32 K;
+	cinder_u32 R;
+	cinder_u32 tok_offset;
+	cinder_u32 exp_start;
+	cinder_u32 exp_end;
+	cinder_u32 fused_gate_up;
+	cinder_u32 g_flags;
+	cinder_u32 g_w_row_bytes;
+	cinder_u32 g_w_words;
+	float      g_unit_f32;
+	cinder_u32 u_flags;
+	cinder_u32 u_w_row_bytes;
+	cinder_u32 u_w_words;
+	float      u_unit_f32;
+	cinder_u32 up_x_elem_offset;
+	cinder_u32 x_is_per_token;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(MetalMoeTileDesc) == 16u, "MetalMoeTileDesc must stay layout-identical to MoeGroupTileDesc");
 static_assert(sizeof(MetalMoeIndirectArgs) == 32u, "MetalMoeIndirectArgs holds two 16-byte dispatch records");
@@ -1303,6 +1397,12 @@ static_assert(sizeof(Glm5DsaPoolParams) % 16u == 0u, "Glm5DsaPoolParams must be 
 static_assert(sizeof(Glm5DsaSelectParams) % 16u == 0u, "Glm5DsaSelectParams must be 16-byte multiple");
 static_assert(sizeof(Glm5DsaSparseDecodeParams) % 16u == 0u, "Glm5DsaSparseDecodeParams must be 16-byte multiple");
 static_assert(sizeof(ScopeSteerParams) % 16u == 0u, "ScopeSteerParams must be 16-byte multiple");
+static_assert(sizeof(MetalFitqRotateInParams) % 16u == 0u, "MetalFitqRotateInParams must be 16-byte multiple");
+static_assert(sizeof(MetalFitqRotateOutParams) % 16u == 0u, "MetalFitqRotateOutParams must be 16-byte multiple");
+static_assert(sizeof(MetalFitqEmbedParams) % 16u == 0u, "MetalFitqEmbedParams must be 16-byte multiple");
+static_assert(sizeof(MetalFitqMatmulParams) % 16u == 0u, "MetalFitqMatmulParams must be 16-byte multiple");
+static_assert(sizeof(MetalFitqMoeRotateParams) % 16u == 0u, "MetalFitqMoeRotateParams must be 16-byte multiple");
+static_assert(sizeof(MetalFitqMoeParams) % 16u == 0u, "MetalFitqMoeParams must be 16-byte multiple");
 #endif
 
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */
