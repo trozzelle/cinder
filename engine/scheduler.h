@@ -151,6 +151,9 @@ struct EngineOptions {
 	 */
 	bool        enable_hip_graph   = true;
 
+	/* HeadScreen 2-stage exact LM-head pruning & compact top-k handoff */
+	HeadScreenMode head_screen     = HeadScreenMode::Auto;
+
 	/* HIP paths */
 	std::string hip_lib_path;
 	std::string hsaco_path;
