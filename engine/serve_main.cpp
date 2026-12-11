@@ -250,6 +250,15 @@ int main(int argc, char **argv)
 		std::fprintf(stderr,
 			     "[cinder-serve] warning: --prefix-cache-dir has no effect without --prefix-cache-disk-mb > 0\n");
 	}
+	if (sopts.engine.prefix_cache_disk_mb > 0u) {
+		if (sopts.engine.prefix_cache_slots == 0u || sopts.engine.prefix_cache_mb == 0u) {
+			std::fprintf(stderr,
+				     "[cinder-serve] warning: --prefix-cache-disk-mb has no effect when host-RAM prefix caching is disabled (--prefix-cache-slots 0 or --prefix-cache-mb 0)\n");
+		} else if (sopts.engine.mode == ExecMode::PrefillDecode && !sopts.engine.auto_mode) {
+			std::fprintf(stderr,
+				     "[cinder-serve] warning: --prefix-cache-disk-mb is not supported in --mode prefill-decode\n");
+		}
+	}
 	if (sopts.engine.mode == ExecMode::PrefillDecode && !sopts.engine.auto_mode) {
 		if (sopts.engine.max_batch_size > 1u) {
 			std::fprintf(stderr,

@@ -60,24 +60,24 @@ cinder infer /path/to/model-with-mtp.gguf --mode speculative --draft-mode mtp \
 
 ```toml
 [router]
-prefix_cache_disk_mb = 8192        # persistent SSD prefix cache cap in MiB (0 = off, default)
+prefix_cache_disk_mb = 8192        # global SSD prefix cache cap in MiB across all models (0 = off, default)
 prefix_cache_dir = "~/.cache/cinder/prefix-cache"
 prefix_cache_disk_writes_gb = 20   # rolling 24h write cap in GiB (0 = unlimited)
-cache_history_spacing = 512        # tokens between retained checkpoints (0 = keep all)
+cache_history_spacing = 512        # tokens between retained checkpoints for pure-attention models (0 = keep all)
+shutdown_timeout = "10s"           # keep >= 6s so children finish the bounded 5s SSD flush on eviction/shutdown
 
 [[models]]
 id = "coder"
 model = "mlx-community/Qwen3-8B-4bit"
-prefix_cache_disk_mb = 2048        # per-model override
-cache_history_spacing = 1024
+cache_history_spacing = 1024       # per-model spacing override
 
 [[models]]
 id = "scratch"
 model = "mlx-community/Qwen3-8B-4bit"
-prefix_cache_disk_mb = 0           # opt this model out of the persistent cache
+prefix_cache_disk = false          # opt this model out of the persistent cache
 ```
 
-`[router]` values apply to every supervised model; `[[models]]` entries may override `prefix_cache_disk_mb` and `cache_history_spacing`, and `prefix_cache_disk_mb = 0` disables the persistent cache for that model.
+`[router]` sets the shared directory, global size cap (`prefix_cache_disk_mb`), and daily write cap for all supervised models (relative `prefix_cache_dir` paths resolve against the config file directory); `[[models]]` entries may override `cache_history_spacing` or opt out with `prefix_cache_disk = false`.
 
 ## Diagnostics (`doctor`)
 

@@ -1145,11 +1145,9 @@ void test_persistent_prefix_cache_across_dormant_and_restart(const fs::path &mod
 	};
 
 	ServerOptions so = base_opts(model);
-	so.engine.prefix_cache_disk_mb  = 32u;
-	so.engine.prefix_cache_dir      = cpx_dir.string();
-	so.engine.cache_history_spacing = 0u;
-
-	/* 1. Warm system prompt on server #1, verify zero active-turn SSD writes, then release to dormant. */
+	so.engine.prefix_cache_disk_mb = 32u;
+	so.engine.prefix_cache_dir     = cpx_dir.string();
+	/* Keep default cache_history_spacing (512): hybrid exact-boundary anchor must still persist! */
 	CinderServer srv1;
 	std::string err;
 	CHECK(start_ready(srv1, so, err), err);
@@ -1311,7 +1309,7 @@ void test_longer_ssd_prefix_upgrades_short_vram_match(const fs::path &scratch)
 	EngineOptions opts;
 	opts.model_path            = pure_dir.string();
 	opts.mode                  = g_exec_mode;
-	opts.context_len           = 256u;
+	opts.context_len           = 96u; /* 6 KV blocks total: lets filler prompts evict conv_a's unique blocks */
 	opts.max_tokens            = 2u;
 	opts.max_batch_size        = 1u;
 	opts.prefill_chunk         = 64u;
@@ -1326,13 +1324,13 @@ void test_longer_ssd_prefix_upgrades_short_vram_match(const fs::path &scratch)
 	std::string err;
 	CHECK(eng.init(opts, &err) == 0, "pure engine init failed: " + err);
 
-	/* Shared 16-token system prompt + divergent conversation A (36 tokens) & B (24 tokens) */
+	/* Shared 16-token system prompt + divergent conversation A (52 tokens) & B (24 tokens) */
 	std::vector<int32_t> sys(16u);
 	for (size_t i = 0u; i < 16u; ++i)
 		sys[i] = static_cast<int32_t>(1u + i);
 
 	std::vector<int32_t> conv_a = sys;
-	for (size_t i = 0u; i < 20u; ++i)
+	for (size_t i = 0u; i < 36u; ++i)
 		conv_a.push_back(static_cast<int32_t>(20u + (i % 10u)));
 
 	std::vector<int32_t> conv_b = sys;
@@ -1341,11 +1339,33 @@ void test_longer_ssd_prefix_upgrades_short_vram_match(const fs::path &scratch)
 
 	RunStats st{};
 	CHECK(eng.generate(conv_a, 1u, st, nullptr, &err) == 0, "conv_a failed: " + err);
-	/* Running conv_b evicts conv_a from RAM to SSD while VRAM still caches the shared 16-token sys block */
+	/* Running conv_b evicts conv_a from RAM to SSD while VRAM still holds conv_a's 3 sealed blocks (48 tokens) */
 	CHECK(eng.generate(conv_b, 1u, st, nullptr, &err) == 0, "conv_b failed: " + err);
 	CHECK(eng.prefix_cache_stats().disk_writes >= 1u, "expected conv_a to spill to SSD on RAM eviction");
 
-	/* Extending conv_a: VRAM matches 16 tokens, SSD matches >= 36 tokens -> must upgrade to SSD match! */
+	/* Sub-block delta (VRAM 48 vs SSD 52, +4 < kKvBlockSize=16): keep VRAM CoW match without a cold disk load */
+	std::vector<int32_t> conv_a_sub = conv_a;
+	conv_a_sub.push_back(41);
+	RunStats st_vram{};
+	CHECK(eng.generate(conv_a_sub, 1u, st_vram, nullptr, &err) == 0, "conv_a_sub failed: " + err);
+	CHECK(st_vram.prefix_cache_hit, "expected VRAM prefix cache hit on conv_a_sub");
+	CHECK(st_vram.cached_prompt_tokens == 48u,
+	      "expected sub-block delta to stay on 48-token VRAM hit, got " +
+		      std::to_string(st_vram.cached_prompt_tokens));
+	CHECK(eng.prefix_cache_stats().disk_hits == 0u,
+	      "expected zero disk_hits when SSD gain is below one KV block");
+
+	/* Evict conv_a's unique blocks from the 6-block VRAM pool while keeping the shared 16-token sys block hot */
+	std::vector<int32_t> conv_c = sys;
+	for (size_t i = 0u; i < 48u; ++i)
+		conv_c.push_back(static_cast<int32_t>(30u + (i % 7u)));
+	std::vector<int32_t> conv_d = sys;
+	for (size_t i = 0u; i < 48u; ++i)
+		conv_d.push_back(static_cast<int32_t>(38u + (i % 7u)));
+	CHECK(eng.generate(conv_c, 1u, st, nullptr, &err) == 0, "conv_c failed: " + err);
+	CHECK(eng.generate(conv_d, 1u, st, nullptr, &err) == 0, "conv_d failed: " + err);
+
+	/* Extending conv_a: VRAM now matches only 16 tokens (sys), SSD matches >= 52 (+36 >= 16) -> must upgrade! */
 	std::vector<int32_t> conv_a_next = conv_a;
 	conv_a_next.push_back(42);
 	RunStats st_hit{};
@@ -1369,8 +1389,101 @@ void test_longer_ssd_prefix_upgrades_short_vram_match(const fs::path &scratch)
 	      "VRAM->SSD upgraded greedy tokens diverged from uncached reference");
 	ref_eng.shutdown();
 
-	std::printf("[PASS] longer_ssd_prefix_upgrades_short_vram_match (cached=%u tokens, bit-exact greedy parity)\n",
+	std::printf("[PASS] longer_ssd_prefix_upgrades_short_vram_match (sub-block kept VRAM=48, upgraded SSD=%u tokens, bit-exact greedy parity)\n",
 		    st_hit.cached_prompt_tokens);
+}
+
+void test_late_layer_weight_divergence_and_path_independence(const fs::path &scratch)
+{
+	const fs::path model_a = scratch / "q3_base";
+	const fs::path model_b = scratch / "q3_late_lora";
+	const fs::path model_c = scratch / "q3_moved_copy";
+	const fs::path cpx_dir = scratch / "q3_fp_cpx";
+	std::error_code ec;
+	fs::remove_all(model_a, ec);
+	fs::remove_all(model_b, ec);
+	fs::remove_all(model_c, ec);
+	fs::remove_all(cpx_dir, ec);
+
+	create_tiny_pure_qwen3_dir(model_a);
+	fs::copy(model_a, model_b, fs::copy_options::recursive, ec);
+	CHECK(!ec, "copy model_a -> model_b failed");
+	fs::copy(model_a, model_c, fs::copy_options::recursive, ec);
+	CHECK(!ec, "copy model_a -> model_c failed");
+
+	/* Mutate bytes near the tail of model_b's safetensors file (layer 1 weights, keeping
+	 * identical tensor names, shapes, layer 0 weights, and exact file size). */
+	{
+		const fs::path sf = model_b / "model.safetensors";
+		const uint64_t fsz = fs::file_size(sf, ec);
+		CHECK(!ec && fsz > 256u, "unexpected model_b safetensors size");
+		std::fstream f(sf, std::ios::in | std::ios::out | std::ios::binary);
+		CHECK(f.good(), "failed to open model_b safetensors for late-layer edit");
+		f.seekg(static_cast<std::streamoff>(fsz - 16u));
+		char buf[16]{};
+		f.read(buf, sizeof(buf));
+		for (char &ch : buf)
+			ch ^= static_cast<char>(0x3Cu);
+		f.seekp(static_cast<std::streamoff>(fsz - 16u));
+		f.write(buf, sizeof(buf));
+		f.flush();
+	}
+
+	auto make_opts = [&](const fs::path &mpath) {
+		EngineOptions o;
+		o.model_path           = mpath.string();
+		o.mode                 = g_exec_mode;
+		o.context_len          = 128u;
+		o.max_tokens           = 2u;
+		o.max_batch_size       = 1u;
+		o.prefill_chunk        = 64u;
+		o.temperature          = 0.0f;
+		o.prefix_cache_slots   = 4u;
+		o.prefix_cache_mb      = 64u;
+		o.prefix_cache_disk_mb = 32u;
+		o.prefix_cache_dir     = cpx_dir.string();
+		return o;
+	};
+
+	std::vector<int32_t> prompt(24u);
+	for (size_t i = 0u; i < prompt.size(); ++i)
+		prompt[i] = static_cast<int32_t>(1u + i);
+	std::vector<int32_t> prompt_ext = prompt;
+	prompt_ext.push_back(30);
+
+	/* 1. Warm & flush model_a */
+	std::string err;
+	{
+		DualGpuEngine eng_a;
+		CHECK(eng_a.init(make_opts(model_a), &err) == 0, "eng_a init: " + err);
+		RunStats st{};
+		CHECK(eng_a.generate(prompt, 1u, st, nullptr, &err) == 0, "eng_a gen: " + err);
+		eng_a.shutdown();
+	}
+
+	/* 2. model_b (differing ONLY in late layer 1 weights) MUST NOT hit model_a's SSD cache! */
+	{
+		DualGpuEngine eng_b;
+		CHECK(eng_b.init(make_opts(model_b), &err) == 0, "eng_b init: " + err);
+		RunStats st{};
+		CHECK(eng_b.generate(prompt_ext, 1u, st, nullptr, &err) == 0, "eng_b gen: " + err);
+		CHECK(eng_b.prefix_cache_stats().disk_hits == 0u,
+		      "late-layer modified model must NOT share namespace with base model");
+		eng_b.shutdown();
+	}
+
+	/* 3. model_c (identical weights at a different path) MUST share model_a's SSD namespace! */
+	{
+		DualGpuEngine eng_c;
+		CHECK(eng_c.init(make_opts(model_c), &err) == 0, "eng_c init: " + err);
+		RunStats st{};
+		CHECK(eng_c.generate(prompt_ext, 1u, st, nullptr, &err) == 0, "eng_c gen: " + err);
+		CHECK(eng_c.prefix_cache_stats().disk_hits >= 1u && st.cached_prompt_tokens >= prompt.size(),
+		      "identical model at moved path must hit SSD prefix cache");
+		eng_c.shutdown();
+	}
+
+	std::printf("[PASS] late_layer_weight_divergence_and_path_independence (late-layer isolated, moved copy hit)\n");
 }
 
 } /* namespace */
@@ -1417,6 +1530,7 @@ int main(int argc, char **argv)
 	test_failed_reload_is_reported(model, tmp_dir);
 	test_persistent_prefix_cache_across_dormant_and_restart(model, tmp_dir);
 	test_longer_ssd_prefix_upgrades_short_vram_match(tmp_dir);
+	test_late_layer_weight_divergence_and_path_independence(tmp_dir);
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_server_idle_release: %d FAILURES\n", g_fails);

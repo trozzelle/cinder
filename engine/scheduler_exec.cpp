@@ -1505,14 +1505,14 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 				(eng_.prefix_cache_ && eng_.prefix_cache_->enabled())
 					? eng_.prefix_cache_->peek_best_match_len(prompt_ids, false, require_sec)
 					: 0u;
-			if (cached_peek <= matched_kv) {
+			if (cached_peek < matched_kv + kKvBlockSize) {
 				slot.stats.prefix_cache_hit     = true;
 				slot.stats.cached_prompt_tokens = matched_kv;
 				return matched_kv;
 			}
-			/* A longer RAM/SSD snapshot exists: keep these pinned VRAM blocks so
-			 * restore_state_snapshot_slot skips re-copying them, and fall back to
-			 * matched_kv if the cold snapshot disappears before load. */
+			/* A meaningfully longer (>= 1 KV block) RAM/SSD snapshot exists: keep these
+			 * pinned VRAM blocks so restore_state_snapshot_slot skips re-copying them,
+			 * and fall back to matched_kv if the cold snapshot disappears or fails. */
 			vram_matched_kv = matched_kv;
 			vram_pinned_pri = pri_has_kv ? matched_kv : 0u;
 			vram_pinned_sec = sec_has_kv ? matched_kv : 0u;
@@ -1615,6 +1615,18 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 	}
 
 	if (rrc != 0) {
+		if (vram_matched_kv > 0u && !is_hybrid) {
+			/* Pinned CoW blocks below vram_matched_kv were never modified by restore;
+			 * release only newly allocated blocks above them and preserve the VRAM hit. */
+			const uint32_t keep_blks = vram_matched_kv >> kKvBlockShift;
+			if (pri_has_kv && eng_.primary_->bind_thread() == 0)
+				eng_.primary_->truncate_slot_kv_blocks(slot.id, keep_blks);
+			if (sec_has_kv && eng_.secondary_->bind_thread() == 0)
+				eng_.secondary_->truncate_slot_kv_blocks(sec_sid, keep_blks);
+			slot.stats.prefix_cache_hit     = true;
+			slot.stats.cached_prompt_tokens = vram_matched_kv;
+			return vram_matched_kv;
+		}
 		/* Roll back any pinned/partial blocks cleanly (e.g. on -ENOSPC) */
 		if (eng_.primary_->bind_thread() == 0)
 			eng_.primary_->reset_slot(slot.id);

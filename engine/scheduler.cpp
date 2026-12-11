@@ -74,15 +74,17 @@ std::string expand_tilde_path(const std::string &p)
 
 /*
  * Fast, path-independent content fingerprint of a ModelStore (+ optional ModelConfig/Tokenizer).
- * Uses only format-agnostic TensorView metadata and materialize_bundle() anchor slices (ADR 0002).
+ * Samples head/middle/tail of plane 0 for every tensor using format-agnostic TensorView metadata
+ * and materialize_bundle() + weight_plane_byte_span() (ADR 0002), plus all forward-pass ModelConfig
+ * and Tokenizer fields so late-layer fine-tunes/LoRAs and config variants never collide.
  */
 Digest32 compute_store_fingerprint(const ModelStore &store,
 				   const ModelConfig *cfg,
 				   const Tokenizer *tok)
 {
 	std::vector<uint8_t> buf;
-	buf.reserve(32768u);
-	append_str(buf, "cinder:model-fp:v1");
+	buf.reserve(65536u);
+	append_str(buf, "cinder:model-fp:v2");
 	const uint64_t fsz = static_cast<uint64_t>(store.file_size());
 	const uint64_t shc = static_cast<uint64_t>(store.shard_count());
 	append_val(buf, fsz);
@@ -102,7 +104,6 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 	const uint32_t nt = static_cast<uint32_t>(tensors.size());
 	append_val(buf, nt);
 
-	uint32_t sampled = 0u;
 	std::vector<std::vector<uint8_t>> scratch;
 	for (const auto &td : tensors) {
 		append_str(buf, td.name);
@@ -117,7 +118,7 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 		append_val(buf, td.tv.dims[3]);
 		append_val(buf, tot);
 
-		if (sampled < 4u && tot > 0u) {
+		if (tot > 0u) {
 			WeightBundle wb{};
 			if (store.materialize_bundle(td.tv, scratch, wb, nullptr) == 0 &&
 			    wb.n_planes > 0u && wb.planes[0].data) {
@@ -126,9 +127,16 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 				uint64_t plane_bytes  = 0u;
 				if (weight_plane_byte_span(wb.planes[0], rows, is_exp, plane_bytes) == 0 &&
 				    plane_bytes > 0u) {
-					const size_t take = static_cast<size_t>(std::min<uint64_t>(4096u, plane_bytes));
-					append_pod(buf, wb.planes[0].data, take);
-					++sampled;
+					const uint8_t *p = wb.planes[0].data;
+					if (plane_bytes <= 192u) {
+						append_pod(buf, p, static_cast<size_t>(plane_bytes));
+					} else {
+						const uint64_t mid  = (plane_bytes / 2u) - 32u;
+						const uint64_t tail = plane_bytes - 64u;
+						append_pod(buf, p, 64u);
+						append_pod(buf, p + mid, 64u);
+						append_pod(buf, p + tail, 64u);
+					}
 				}
 			}
 		}
@@ -148,26 +156,128 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 		append_val(buf, cfg->rotary_dim);
 		append_val(buf, cfg->rms_eps);
 		append_val(buf, cfg->rope_theta);
-		const uint8_t flags = (cfg->rope_neox ? 1u : 0u) |
-				      (cfg->has_qkv_bias ? 2u : 0u) |
-				      (cfg->has_qk_norm ? 4u : 0u) |
-				      (cfg->has_attn_output_gate ? 8u : 0u);
+		const uint16_t flags =
+			(cfg->rope_neox ? 1u : 0u) |
+			(cfg->has_qkv_bias ? 2u : 0u) |
+			(cfg->has_qk_norm ? 4u : 0u) |
+			(cfg->has_attn_output_gate ? 8u : 0u) |
+			(cfg->tied_embeddings ? 16u : 0u) |
+			(cfg->ssm_gate_sigmoid ? 32u : 0u) |
+			(cfg->ssm_v_head_interleaved ? 64u : 0u) |
+			(cfg->has_shared_expert ? 128u : 0u) |
+			(cfg->expert_weights_norm ? 256u : 0u) |
+			(cfg->mla.mla_use_nope ? 512u : 0u) |
+			(cfg->mla.rope_interleave ? 1024u : 0u);
 		append_val(buf, flags);
 		append_val(buf, cfg->full_attention_interval);
+		const uint32_t nlk = static_cast<uint32_t>(cfg->layer_kinds.size());
+		append_val(buf, nlk);
+		for (LayerKind lk : cfg->layer_kinds) {
+			const uint8_t lkb = static_cast<uint8_t>(lk);
+			append_val(buf, lkb);
+		}
+		/* SSM / DeltaNet */
+		append_val(buf, cfg->ssm_conv_kernel);
+		append_val(buf, cfg->ssm_key_heads);
+		append_val(buf, cfg->ssm_val_heads);
+		append_val(buf, cfg->ssm_key_dim);
+		append_val(buf, cfg->ssm_val_dim);
+		/* MoE */
 		append_val(buf, cfg->n_experts);
 		append_val(buf, cfg->n_experts_used);
+		append_val(buf, cfg->d_ff_expert);
+		append_val(buf, cfg->d_ff_shared);
+		append_val(buf, cfg->expert_weights_scale);
+		append_val(buf, cfg->first_k_dense_replace);
+		append_val(buf, cfg->n_group);
+		append_val(buf, cfg->topk_group);
+		append_val(buf, cfg->routed_scaling_factor);
+		/* mHC / QSA / PLE */
 		append_val(buf, cfg->hc_mult);
+		append_val(buf, cfg->hc_low_rank);
+		const uint8_t mhc_v = static_cast<uint8_t>(cfg->mhc_variant);
+		append_val(buf, mhc_v);
+		append_val(buf, cfg->indexer_n_heads);
 		append_val(buf, cfg->indexer_head_dim);
+		append_val(buf, cfg->indexer_top_k);
+		append_val(buf, cfg->indexer_kpool);
+		const uint32_t ncr = static_cast<uint32_t>(cfg->compress_ratios.size());
+		append_val(buf, ncr);
+		if (!cfg->compress_ratios.empty())
+			append_pod(buf, cfg->compress_ratios.data(), cfg->compress_ratios.size() * sizeof(uint32_t));
 		append_val(buf, cfg->ple_ngram_size);
+		append_val(buf, cfg->ple_heads_per_ngram);
+		append_val(buf, cfg->ple_n_heads);
+		append_val(buf, cfg->ple_head_dim);
+		append_val(buf, cfg->ple_conv_kernel);
+		append_val(buf, cfg->ple_eos_token_id);
+		append_val(buf, cfg->ple_image_token_id);
+		const uint32_t npl = static_cast<uint32_t>(cfg->ple_layers.size());
+		append_val(buf, npl);
+		if (!cfg->ple_layers.empty())
+			append_pod(buf, cfg->ple_layers.data(), cfg->ple_layers.size() * sizeof(uint32_t));
+		if (!cfg->ple_layer_multipliers.empty())
+			append_pod(buf, cfg->ple_layer_multipliers.data(),
+				   cfg->ple_layer_multipliers.size() * sizeof(uint64_t));
+		if (!cfg->ple_head_offsets.empty())
+			append_pod(buf, cfg->ple_head_offsets.data(), cfg->ple_head_offsets.size() * sizeof(uint32_t));
+		if (!cfg->ple_head_vocab_sizes.empty())
+			append_pod(buf, cfg->ple_head_vocab_sizes.data(),
+				   cfg->ple_head_vocab_sizes.size() * sizeof(uint32_t));
+		/* MLA + YaRN */
+		append_val(buf, cfg->mla.q_lora_rank);
 		append_val(buf, cfg->mla.kv_lora_rank);
+		append_val(buf, cfg->mla.qk_nope_head_dim);
 		append_val(buf, cfg->mla.qk_rope_head_dim);
+		append_val(buf, cfg->mla.v_head_dim);
+		append_val(buf, cfg->mla.attn_scale);
 		append_val(buf, cfg->mla.rope_yarn_factor);
+		append_val(buf, cfg->mla.rope_yarn_orig_ctx);
+		append_val(buf, cfg->mla.rope_yarn_beta_fast);
+		append_val(buf, cfg->mla.rope_yarn_beta_slow);
+		append_val(buf, cfg->mla.rope_yarn_mscale);
+		/* GLM-5 KDA / DSA */
+		append_val(buf, cfg->glm5.kda.num_heads);
+		append_val(buf, cfg->glm5.kda.head_dim);
+		append_val(buf, cfg->glm5.kda.conv_kernel);
+		append_val(buf, cfg->glm5.kda.gate_lower_bound);
+		append_val(buf, cfg->glm5.dsa.n_heads);
+		append_val(buf, cfg->glm5.dsa.head_dim);
+		append_val(buf, cfg->glm5.dsa.kpool);
+		append_val(buf, cfg->glm5.dsa.topk);
+		append_val(buf, cfg->glm5.sinkhorn_iters);
+		append_val(buf, cfg->glm5.hc_eps);
+		/* Inkling 2 */
+		append_val(buf, cfg->inkling2.vocab_padded);
+		append_val(buf, cfg->inkling2.loop_start);
+		append_val(buf, cfg->inkling2.loop_end);
+		append_val(buf, cfg->inkling2.loop_passes);
+		append_val(buf, cfg->inkling2.loop_gate_rank);
+		append_val(buf, cfg->inkling2.attn_res_block);
 		append_val(buf, cfg->inkling2.sliding_window);
+		const uint32_t nswa = static_cast<uint32_t>(cfg->inkling2.swa_layers.size());
+		append_val(buf, nswa);
+		if (!cfg->inkling2.swa_layers.empty())
+			append_pod(buf, cfg->inkling2.swa_layers.data(), cfg->inkling2.swa_layers.size());
+		append_val(buf, cfg->inkling2.rel_dim);
+		append_val(buf, cfg->inkling2.rel_extent);
+		append_val(buf, cfg->inkling2.shortconv_kernel);
+		append_val(buf, cfg->inkling2.log_scale_floor);
+		append_val(buf, cfg->inkling2.log_scale_alpha);
+		append_val(buf, cfg->inkling2.qk_clip);
+		append_val(buf, cfg->inkling2.rel_clip);
+		append_val(buf, cfg->inkling2.situ_beta);
+		append_val(buf, cfg->inkling2.situ_linear_beta);
+		append_val(buf, cfg->inkling2.final_logit_softcap);
 	}
 	if (tok) {
 		append_val(buf, tok->vocab_size());
 		append_val(buf, tok->bos_id());
 		append_val(buf, tok->eos_id());
+		const uint8_t tflags = (tok->is_gpt2_bpe() ? 1u : 0u) |
+				       (tok->add_bos_default() ? 2u : 0u);
+		append_val(buf, tflags);
+		append_str(buf, tok->chat_template());
 	}
 	return sha256_bytes(buf.data(), buf.size());
 }
@@ -2302,6 +2412,13 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		pcfg.max_slots       = opts_.prefix_cache_slots;
 		pcfg.max_bytes       = opts_.prefix_cache_mb * 1024ull * 1024ull;
 		pcfg.history_spacing = opts_.cache_history_spacing;
+		/* Hybrid/recurrent, PLE, QSA/DSA, Inkling 2, and speculative topologies
+		 * require exact checkpoint boundaries — preserve anchor checkpoints. */
+		const bool all_pure_kv =
+			primary_ && primary_->is_portable_pure_kv() &&
+			(!secondary_ || secondary_->is_portable_pure_kv()) &&
+			opts_.mode != ExecMode::Speculative;
+		pcfg.is_hybrid = !all_pure_kv;
 		if (opts_.prefix_cache_disk_mb > 0u && opts_.mode != ExecMode::PrefillDecode) {
 			bool portable = false;
 			pcfg.disk.namespace_hash = compute_prefix_namespace(

@@ -934,13 +934,14 @@ void test_router_config_disk_prefix_cache()
 		      !m.cache_history_spacing.has_value());
 	}
 
-	/* [router] defaults reach explicit and discovered models; per-model values win. */
+	/* [router] defaults reach explicit and discovered models; per-model spacing overrides and
+	 * `prefix_cache_disk = false` opts a model out while keeping the disk cap global. */
 	const std::string dir = fx.td.at("ssd/prefix");
 	CHECK(fx.load("[router]\nprefix_cache_disk_mb = 2048\nprefix_cache_dir = \"" + dir +
 			      "\"\nprefix_cache_disk_writes_gb = 0\ncache_history_spacing = 1024\n" + model_a +
-			      "\n[[models]]\nid = \"b\"\nmodel = \"./m.gguf\"\nprefix_cache_disk_mb = 64\n"
+			      "\n[[models]]\nid = \"b\"\nmodel = \"./m.gguf\"\n"
 			      "cache_history_spacing = 0\n\n[[models]]\nid = \"off\"\nmodel = \"./m.gguf\"\n"
-			      "prefix_cache_disk_mb = 0\n",
+			      "prefix_cache_disk = false\n",
 		      cfg, err) == 0);
 	CHECK(cfg.prefix_cache_disk_mb == 2048u && cfg.prefix_cache_dir == dir);
 	CHECK(cfg.prefix_cache_disk_writes_gb == 0u && cfg.cache_history_spacing == 1024u);
@@ -956,14 +957,18 @@ void test_router_config_disk_prefix_cache()
 		CHECK(m->prefix_cache_disk_writes_gb && *m->prefix_cache_disk_writes_gb == 0u);
 		CHECK(m->cache_history_spacing && *m->cache_history_spacing == 1024u);
 	}
-	CHECK(b->prefix_cache_disk_mb && *b->prefix_cache_disk_mb == 64u); /* own cap, router dir / wear cap */
+	CHECK(b->prefix_cache_disk_mb && *b->prefix_cache_disk_mb == 2048u); /* global cap, own spacing */
 	CHECK_STR(b->prefix_cache_dir, dir);
 	CHECK(b->prefix_cache_disk_writes_gb && *b->prefix_cache_disk_writes_gb == 0u);
-	CHECK(b->cache_history_spacing && *b->cache_history_spacing == 0u); /* own spacing: keep all */
-	CHECK(off->prefix_cache_disk_mb && *off->prefix_cache_disk_mb == 0u); /* opted out */
+	CHECK(b->cache_history_spacing && *b->cache_history_spacing == 0u);
+	CHECK(!off->prefix_cache_disk_mb.has_value()); /* opted out via prefix_cache_disk = false */
 	CHECK(off->prefix_cache_dir.empty() && !off->prefix_cache_disk_writes_gb.has_value() &&
 	      !off->cache_history_spacing.has_value());
 
+	/* Relative prefix_cache_dir resolves against the config file directory (conf/). */
+	CHECK(fx.load("[router]\nprefix_cache_dir = \"../rel_cache\"\nprefix_cache_disk_mb = 64\n" + model_a, cfg, err) == 0);
+	CHECK_STR(cfg.prefix_cache_dir, fx.td.at("rel_cache"));
+	CHECK_STR(find_model(cfg, "a")->prefix_cache_dir, fx.td.at("rel_cache"));
 	/* Without a router directory the engine default applies; the wear cap and spacing defaults
 	 * still propagate to enabled models. */
 	CHECK(fx.load("[router]\nprefix_cache_disk_mb = 1\n" + model_a, cfg, err) == 0);
@@ -1003,11 +1008,13 @@ void test_router_config_disk_prefix_cache()
 			    "2: 'prefix_cache_disk_writes_gb' must be an integer between 0 and 4294967295");
 	expect_config_error(fx, "[router]\ncache_history_spacing = \"512\"\n", -EINVAL,
 			    "2: 'cache_history_spacing' must be an integer between 0 and 4294967295");
-	expect_config_error(fx, model_a + "prefix_cache_disk_mb = 1.5\n", -EINVAL,
-			    "4: 'prefix_cache_disk_mb' must be an integer between 0 and 4294967295");
+	expect_config_error(fx, model_a + "prefix_cache_disk = \"no\"\n", -EINVAL,
+			    "4: 'prefix_cache_disk' must be a boolean");
 	expect_config_error(fx, model_a + "cache_history_spacing = -3\n", -EINVAL,
 			    "4: 'cache_history_spacing' must be an integer between 0 and 4294967295");
-	/* The directory and wear cap are router-wide only. */
+	/* The size cap, directory, and wear cap are router-wide only. */
+	expect_config_error(fx, model_a + "prefix_cache_disk_mb = 64\n", -EINVAL,
+			    "4: unknown key 'prefix_cache_disk_mb' in [[models]]");
 	expect_config_error(fx, model_a + "prefix_cache_dir = \"/x\"\n", -EINVAL,
 			    "4: unknown key 'prefix_cache_dir' in [[models]]");
 	expect_config_error(fx, model_a + "prefix_cache_disk_writes_gb = 1\n", -EINVAL,
@@ -1015,9 +1022,9 @@ void test_router_config_disk_prefix_cache()
 
 	/* The dedicated flags cannot be smuggled through extra_args (either spelling). */
 	const std::pair<const char *, const char *> reserved[] = {
-		{"--prefix-cache-disk-mb", "prefix_cache_disk_mb"},
-		{"--prefix-cache-dir", "prefix_cache_dir"},
-		{"--prefix-cache-disk-writes-gb", "prefix_cache_disk_writes_gb"},
+		{"--prefix-cache-disk-mb", "[router] prefix_cache_disk_mb"},
+		{"--prefix-cache-dir", "[router] prefix_cache_dir"},
+		{"--prefix-cache-disk-writes-gb", "[router] prefix_cache_disk_writes_gb"},
 		{"--cache-history-spacing", "cache_history_spacing"},
 	};
 	for (const auto &r : reserved) {

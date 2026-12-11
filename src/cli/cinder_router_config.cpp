@@ -498,9 +498,9 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"-m", nullptr},
 	{"--model-alias", nullptr},
 	{"--idle-release", nullptr},
-	{"--prefix-cache-disk-mb", "prefix_cache_disk_mb"},
-	{"--prefix-cache-dir", "prefix_cache_dir"},
-	{"--prefix-cache-disk-writes-gb", "prefix_cache_disk_writes_gb"},
+	{"--prefix-cache-disk-mb", "[router] prefix_cache_disk_mb"},
+	{"--prefix-cache-dir", "[router] prefix_cache_dir"},
+	{"--prefix-cache-disk-writes-gb", "[router] prefix_cache_disk_writes_gb"},
 	{"--cache-history-spacing", "cache_history_spacing"},
 	{"--mode", "mode"},
 	{"--auto-policy", "auto_policy"},
@@ -641,7 +641,7 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	if (int rc = reject_unknown_keys(d, t,
 					 {"id", "model", "aliases", "mode", "auto_policy", "pin", "idle_ttl", "context_len",
 					  "kv_type", "kv_type_k", "kv_type_v", "max_batch_size", "prefix_cache_mb",
-					  "prefix_cache_slots", "prefix_cache_disk_mb", "cache_history_spacing", "split_layer",
+					  "prefix_cache_slots", "prefix_cache_disk", "cache_history_spacing", "split_layer",
 					  "expert_ratio", "first_gpu", "second_gpu",
 					  "prefill_gpu", "decode_gpu", "draft_model", "mtp_model", "draft_mode", "draft_tokens",
 					  "matmul_path", "reasoning_format", "default_enable_thinking", "hip_vram_budget_gb",
@@ -752,10 +752,11 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			return rc;
 		if (present)
 			m.prefix_cache_mb = u;
-		if (int rc = get_uint(d, t, "prefix_cache_disk_mb", 0, static_cast<int64_t>(UINT32_MAX), u, present))
+		bool b = false;
+		if (int rc = get_bool(d, t, "prefix_cache_disk", b, present))
 			return rc;
 		if (present)
-			m.prefix_cache_disk_mb = u;
+			m.prefix_cache_disk = b;
 		if (int rc = get_uint(d, t, "cache_history_spacing", 0, static_cast<int64_t>(UINT32_MAX), u, present))
 			return rc;
 		if (present)
@@ -863,7 +864,7 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 
 /* ---- [router] -------------------------------------------------------------------------------- */
 
-int parse_router_table(const Diag &d, const TomlTable &t, RouterConfig &cfg)
+int parse_router_table(const Diag &d, const TomlTable &t, const std::string &config_dir, RouterConfig &cfg)
 {
 	if (int rc = reject_unknown_keys(d, t,
 					 {"host", "port", "auto_policy", "discover_cache", "max_loaded", "idle_ttl",
@@ -947,6 +948,12 @@ int parse_router_table(const Diag &d, const TomlTable &t, RouterConfig &cfg)
 					      "'prefix_cache_dir' '" + shorten(dir) + "': cannot expand '~' because $HOME is not set");
 			}
 			dir = std::string(home) + dir.substr(1u);
+		} else if (dir[0] != '/') {
+			if (config_dir.empty()) {
+				return d.fail(pv->line,
+					      "'prefix_cache_dir' '" + shorten(dir) + "' must be an absolute path or start with '~/'");
+			}
+			dir = normalize_lexical(config_dir + "/" + dir);
 		}
 		cfg.prefix_cache_dir = std::move(dir);
 	}
@@ -1176,18 +1183,17 @@ int load_router_config(const std::string &toml_path,
 		return d.fail(bad->second.line, "unknown top-level key '" + bad->first +
 							   "' (expected [router] and [[models]])");
 	}
-	if (const TomlValue *rv = root.find("router")) {
-		if (!rv->is_table())
-			return d.fail(rv->line, "'router' must be a table ([router])");
-		if (int rc = parse_router_table(d, rv->table, cfg))
-			return rc;
-	}
-
 	LoadCtx ctx;
 	ctx.config_dir      = config_directory(toml_path);
 	ctx.models_dir      = models_dir;
 	ctx.allow_auto_pull = allow_auto_pull;
 
+	if (const TomlValue *rv = root.find("router")) {
+		if (!rv->is_table())
+			return d.fail(rv->line, "'router' must be a table ([router])");
+		if (int rc = parse_router_table(d, rv->table, ctx.config_dir, cfg))
+			return rc;
+	}
 	RouteLines routes;
 	if (const TomlValue *mv = root.find("models")) {
 		const bool empty_array = mv->is_array() && mv->items.empty();
@@ -1204,19 +1210,23 @@ int load_router_config(const std::string &toml_path,
 	if (cfg.discover_cache)
 		merge_cached_models(cfg, routes);
 
-	/* [router] SSD prefix-cache defaults reach every model (explicit and discovered); a model's own
-	 * `prefix_cache_disk_mb = 0` opts it out. Nothing is inherited while the cache is off. */
+	/* [router] SSD prefix-cache cap is global across the shared directory so no single model can
+	 * shrink another model's quota; individual models opt out via `prefix_cache_disk = false`. */
 	for (RouterModelConfig &m : cfg.models) {
-		if (!m.prefix_cache_disk_mb && cfg.prefix_cache_disk_mb > 0u)
-			m.prefix_cache_disk_mb = cfg.prefix_cache_disk_mb;
-		if (m.prefix_cache_disk_mb && *m.prefix_cache_disk_mb > 0u) {
-			if (m.prefix_cache_dir.empty() && !cfg.prefix_cache_dir.empty())
-				m.prefix_cache_dir = cfg.prefix_cache_dir;
-			if (!m.prefix_cache_disk_writes_gb)
-				m.prefix_cache_disk_writes_gb = cfg.prefix_cache_disk_writes_gb;
-			if (!m.cache_history_spacing)
-				m.cache_history_spacing = cfg.cache_history_spacing;
+		const bool opted_out = m.prefix_cache_disk.has_value() && !*m.prefix_cache_disk;
+		if (opted_out || cfg.prefix_cache_disk_mb == 0u) {
+			m.prefix_cache_disk_mb = std::nullopt;
+			m.prefix_cache_dir.clear();
+			m.prefix_cache_disk_writes_gb = std::nullopt;
+			m.cache_history_spacing       = std::nullopt;
+			continue;
 		}
+		m.prefix_cache_disk_mb = cfg.prefix_cache_disk_mb;
+		if (!cfg.prefix_cache_dir.empty())
+			m.prefix_cache_dir = cfg.prefix_cache_dir;
+		m.prefix_cache_disk_writes_gb = cfg.prefix_cache_disk_writes_gb;
+		if (!m.cache_history_spacing)
+			m.cache_history_spacing = cfg.cache_history_spacing;
 	}
 
 	out = std::move(cfg);
