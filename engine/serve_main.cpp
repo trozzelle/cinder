@@ -86,7 +86,8 @@ void print_usage(const char *prog)
 		"  --draft-gpu / --target-gpu  cpu | metal | hip\n"
 		"  --draft-tokens <K>          Speculative draft tokens per round (default: 4; dflash2: its block_size - 1)\n"
 		"  --draft-hybrid-agree <N>    Promote a prompt-copy continuation (up to 16 drafts) once its first N tokens agree\n"
-		"                              with the neural drafts (default: 1; 0 = whenever it is longer)\n"
+		"                              with the neural drafts (default: 1; 0 = whenever it is longer). On by default\n"
+		"                              when draft and target share a GPU; setting it enables cross-GPU use\n"
 		"  --no-prompt-copy            Disable hybrid prompt-copy lookup for mtp / dflash2 speculation\n"
 		"  --context-len <N>           KV cache context length (default: 4096)\n"
 		"  --max-tokens <N>            Default max_tokens if omitted by client (default: 512)\n"
@@ -108,6 +109,7 @@ void print_usage(const char *prog)
 		"  --matmul-path <path>        Matmul path: auto | scalar | wmma | mpp (default: auto)\n"
 		"  --no-hip-graph              Disable HIP Graph decode capture on the HIP GPU (or CINDER_NO_HIP_GRAPH=1)\n"
 		"  --head-screen <mode>        HeadScreen exact top-k LM head: auto | on | off (default: auto)\n"
+		"  --fast-prefill              Lossy 8-bit activations in R9700 EXL3 / FITQ prefill matrix kernels (default: off)\n"
 		"  --hsaco <path>              Path to r9700_ops.hsaco (or CINDER_HSACO)\n"
 		"  --help / -h                 Show this help\n",
 		prog ? prog : "cinder-serve");
@@ -276,58 +278,28 @@ int main(int argc, char **argv)
 		sopts.engine.max_batch_size = 4u;
 	}
 	if (estimate_only) {
+		std::unique_ptr<ModelStore> store;
+		ModelConfig                 cfg;
+		std::string                 ferr;
+		int frc = open_model_store(sopts.engine.model_path, store, &ferr, ModelStoreOpenMode::Metadata);
+		if (frc == 0 && !store)
+			frc = -EIO;
+		if (frc == 0)
+			frc = store->parse_model_config(cfg, &ferr);
 		ModelFootprint fp;
-		std::string ferr;
-		if (inspect_model_footprint(sopts.engine.model_path,
-					    sopts.engine.kv_type_k,
-					    sopts.engine.kv_type_v,
-					    fp, &ferr) != 0) {
-			std::fprintf(stderr, "Error: %s\n", ferr.c_str());
-			return 1;
-		}
+		if (frc == 0)
+			frc = inspect_model_footprint_store(*store, cfg, sopts.engine.kv_type_k, sopts.engine.kv_type_v, fp);
 		FitRequest freq;
-		freq.policy                = sopts.engine.auto_policy;
-		freq.mode_explicit         = !sopts.engine.auto_mode;
-		freq.explicit_mode         = static_cast<FitExecMode>(sopts.engine.mode);
-		freq.requested_context_len = sopts.engine.context_len;
-		freq.max_batch_size        = sopts.engine.max_batch_size;
-		freq.kv_type_k             = sopts.engine.kv_type_k;
-		freq.kv_type_v             = sopts.engine.kv_type_v;
-		freq.hip_vram_budget_gb    = sopts.engine.hip_vram_budget_gb;
-		freq.metal_vram_budget_gb  = sopts.engine.metal_vram_budget_gb;
-		bool need_hip_probe = sopts.engine.auto_mode
-					      ? (sopts.engine.auto_policy != AutoPolicy::MetalOnly)
-					      : false;
-		if (!sopts.engine.auto_mode) {
-			if (sopts.engine.mode == ExecMode::PrefillDecode) {
-				freq.has_first_gpu  = true;
-				freq.first_gpu      = static_cast<FitGpuChoice>(sopts.engine.prefill_gpu);
-				freq.has_second_gpu = true;
-				freq.second_gpu     = static_cast<FitGpuChoice>(sopts.engine.decode_gpu);
-			} else if (sopts.engine.mode == ExecMode::Speculative) {
-				freq.has_first_gpu  = true;
-				freq.first_gpu      = static_cast<FitGpuChoice>(sopts.engine.target_gpu);
-				freq.has_second_gpu = true;
-				freq.second_gpu     = static_cast<FitGpuChoice>(sopts.engine.draft_gpu);
-			} else {
-				freq.has_first_gpu  = true;
-				freq.first_gpu      = static_cast<FitGpuChoice>(sopts.engine.first_gpu);
-				freq.has_second_gpu = true;
-				freq.second_gpu     = static_cast<FitGpuChoice>(sopts.engine.second_gpu);
-			}
-			freq.split_layer  = sopts.engine.split_layer;
-			freq.expert_ratio = sopts.engine.expert_ratio;
-			if (sopts.engine.mode == ExecMode::SingleHip ||
-			    ((sopts.engine.mode == ExecMode::LayerSplit || sopts.engine.mode == ExecMode::ExpertSplit ||
-			      sopts.engine.mode == ExecMode::PrefillDecode || sopts.engine.mode == ExecMode::Speculative) &&
-			     (freq.first_gpu == FitGpuChoice::Hip || freq.second_gpu == FitGpuChoice::Hip))) {
-				need_hip_probe = true;
-			}
+		if (frc == 0)
+			frc = build_engine_fit_request(sopts.engine, *store, cfg, freq, &ferr);
+		if (frc != 0) {
+			std::fprintf(stderr, "Error: %s\n", ferr.empty() ? std::strerror(-frc) : ferr.c_str());
+			return 1;
 		}
 		bool     hip_online = false;
 		uint64_t hip_total  = 0u;
 		uint64_t hip_free   = 0u;
-		if (need_hip_probe)
+		if (fit_request_needs_hip(freq))
 			hip_online = probe_hip_device_vram(sopts.engine.hip_lib_path, hip_total, hip_free);
 		const HardwareProfile hw = detect_host_hardware_profile(hip_online, hip_total, hip_free, 0u);
 		const FitPlan plan = plan_model_fit(fp, hw, freq);

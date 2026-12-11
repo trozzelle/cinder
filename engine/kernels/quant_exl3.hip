@@ -458,46 +458,30 @@ __device__ __forceinline__ void exl3_decode_tile_strip_64_i8(int8_t             
 			return static_cast<float>(exl3_codebook_f16_t<CB>(st, op.codebook));
 		};
 
-		const float lo0 = decode_f32(0u), lo1 = decode_f32(1u);
-		const float lo2 = decode_f32(2u), lo3 = decode_f32(3u);
-		const float hi0 = decode_f32(4u), hi1 = decode_f32(5u);
-		const float hi2 = decode_f32(6u), hi3 = decode_f32(7u);
-
-		float amax_lo = fmaxf(fmaxf(fabsf(lo0), fabsf(lo1)), fmaxf(fabsf(lo2), fabsf(lo3)));
-		amax_lo = fmaxf(amax_lo, wave32_shfl_xor(amax_lo, 1));
-		amax_lo = fmaxf(amax_lo, wave32_shfl_xor(amax_lo, 2));
-		const float sc_lo  = amax_lo * (1.0f / 127.0f);
-		const float inv_lo = (amax_lo >= 1.0e-30f) ? (127.0f / amax_lo) : 0.0f;
-
-		float amax_hi = fmaxf(fmaxf(fabsf(hi0), fabsf(hi1)), fmaxf(fabsf(hi2), fabsf(hi3)));
-		amax_hi = fmaxf(amax_hi, wave32_shfl_xor(amax_hi, 1));
-		amax_hi = fmaxf(amax_hi, wave32_shfl_xor(amax_hi, 2));
-		const float sc_hi  = amax_hi * (1.0f / 127.0f);
-		const float inv_hi = (amax_hi >= 1.0e-30f) ? (127.0f / amax_hi) : 0.0f;
-
-		const uint32_t col_lo = nt_off * 16u + tn_lo;
-		const uint32_t col_hi = nt_off * 16u + tn_hi;
-		if ((lane & 3u) == 0u) {
-			sh_w_sc[kt_off * 64u + col_lo] = sc_lo;
-			sh_w_sc[kt_off * 64u + col_hi] = sc_hi;
-		}
-
 		auto pack2_i8 = [](float a, float b, float inv) -> uint16_t {
 			const int32_t qa = static_cast<int32_t>(fminf(fmaxf(rintf(a * inv), -127.0f), 127.0f));
 			const int32_t qb = static_cast<int32_t>(fminf(fmaxf(rintf(b * inv), -127.0f), 127.0f));
 			return static_cast<uint16_t>((qa & 0xFF) | ((qb & 0xFF) << 8));
 		};
 
-		int8_t *dst_lo = sh_W + col_lo * WMMA_I8_LDS + kt_off * 16u + tk_base;
-		int8_t *dst_hi = sh_W + col_hi * WMMA_I8_LDS + kt_off * 16u + tk_base;
-		const uint16_t p0 = pack2_i8(lo0, lo1, inv_lo);
-		const uint16_t p1 = pack2_i8(lo2, lo3, inv_lo);
-		const uint16_t p2 = pack2_i8(hi0, hi1, inv_hi);
-		const uint16_t p3 = pack2_i8(hi2, hi3, inv_hi);
-		__builtin_memcpy(dst_lo,      &p0, sizeof(p0));
-		__builtin_memcpy(dst_lo + 8u, &p1, sizeof(p1));
-		__builtin_memcpy(dst_hi,      &p2, sizeof(p2));
-		__builtin_memcpy(dst_hi + 8u, &p3, sizeof(p3));
+		/* One 8-K-wide column half (j0 = 0: column tn_lo, j0 = 4: tn_hi) at a time keeps few floats live. */
+		auto quantize_half = [&](uint32_t j0, uint32_t col) {
+			const float v0 = decode_f32(j0), v1 = decode_f32(j0 + 1u);
+			const float v2 = decode_f32(j0 + 2u), v3 = decode_f32(j0 + 3u);
+			float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+			amax = fmaxf(amax, wave32_shfl_xor(amax, 1));
+			amax = fmaxf(amax, wave32_shfl_xor(amax, 2));
+			const float inv = (amax >= 1.0e-30f) ? (127.0f / amax) : 0.0f;
+			if ((lane & 3u) == 0u)
+				sh_w_sc[kt_off * 64u + col] = amax * (1.0f / 127.0f);
+			int8_t        *dst = sh_W + col * WMMA_I8_LDS + kt_off * 16u + tk_base;
+			const uint16_t p0  = pack2_i8(v0, v1, inv);
+			const uint16_t p1  = pack2_i8(v2, v3, inv);
+			__builtin_memcpy(dst,      &p0, sizeof(p0));
+			__builtin_memcpy(dst + 8u, &p1, sizeof(p1));
+		};
+		quantize_half(0u, nt_off * 16u + tn_lo);
+		quantize_half(4u, nt_off * 16u + tn_hi);
 	}
 }
 
@@ -591,8 +575,24 @@ __device__ __forceinline__ void exl3_gemv_block_range(const float *xrow,
 
 static constexpr uint32_t EXL3_XLD_I8 = 136u; /* 128 int8 K + 8 B pad (8-byte aligned) */
 
+template <uint32_t NOP, bool A8>
+union Exl3WmmaLds;
+
+/* FP16 activations/weights (exact default). */
 template <uint32_t NOP>
-union Exl3WmmaLds {
+union Exl3WmmaLds<NOP, false> {
+	struct {
+		_Float16 x[NOP][WMMA_BM * EXL3_XLD];
+		_Float16 w[NOP][WMMA_BN * WMMA_LDS];
+	} mma;
+	float c[NOP][(WMMA_BM / 2u) * EXL3_HAD];
+};
+static_assert(sizeof(float) * (WMMA_BM / 2u) * EXL3_HAD == sizeof(_Float16) * WMMA_BM * EXL3_XLD,
+	      "the FP32 epilogue tile must exactly overlay the rotated activation tile");
+
+/* Per-32 INT8 activations/weights (lossy, --fast-prefill). */
+template <uint32_t NOP>
+union Exl3WmmaLds<NOP, true> {
 	struct {
 		int8_t x_i8[NOP][WMMA_BM * EXL3_XLD_I8];
 		float  x_sc[NOP][WMMA_BM * 4u];
@@ -601,7 +601,8 @@ union Exl3WmmaLds {
 	} mma;
 	float c[NOP][(WMMA_BM / 2u) * EXL3_HAD];
 };
-template <uint32_t NOP, uint32_t HALVES, uint32_t CB, typename Epi>
+
+template <bool A8, uint32_t NOP, uint32_t HALVES, uint32_t CB, typename Epi>
 __device__ __forceinline__ void exl3_wmma_block(const float *X,
 						uint32_t     rows_valid,
 						uint32_t     K,
@@ -610,7 +611,7 @@ __device__ __forceinline__ void exl3_wmma_block(const float *X,
 						uint32_t     n_valid,
 						const Epi   &epi)
 {
-	__shared__ Exl3WmmaLds<NOP> lds __attribute__((aligned(16)));
+	__shared__ Exl3WmmaLds<NOP, A8> lds __attribute__((aligned(16)));
 
 	const uint32_t tid  = threadIdx.x;
 	const uint32_t wave = tid >> 5;
@@ -619,9 +620,11 @@ __device__ __forceinline__ void exl3_wmma_block(const float *X,
 	const uint32_t wn   = wave & 1u;
 
 	Exl3LaneDesc desc[NOP];
+	if constexpr (!A8) {
 #pragma unroll
-	for (uint32_t o = 0u; o < NOP; o++)
-		desc[o] = exl3_make_lane_desc((HALVES != 0u) ? HALVES : op[o].halves, lane);
+		for (uint32_t o = 0u; o < NOP; o++)
+			desc[o] = exl3_make_lane_desc((HALVES != 0u) ? HALVES : op[o].halves, lane);
+	}
 
 	f32x8 c[NOP][2][2][2]; /* [operand][column half][fi][fj] */
 #pragma unroll
@@ -638,85 +641,144 @@ __device__ __forceinline__ void exl3_wmma_block(const float *X,
 	}
 
 	for (uint32_t k0 = 0u; k0 < K; k0 += EXL3_HAD) {
-		/* 1. x_rot = H_128(x . suh), dynamically quantized per 32-element sub-chunk to signed INT8 */
-		const uint32_t ks_lane = lane >> 3;
-		const uint32_t kl_lane = lane & 7u;
+		/* 1. x_rot = H_128 (x . suh) of this K chunk, 16 rows per wave */
 #pragma unroll
 		for (uint32_t o = 0u; o < NOP; o++) {
 			float sv[4];
 #pragma unroll
 			for (uint32_t i = 0u; i < 4u; i++)
 				sv[i] = read_plane_scalar_f32(op[o].suh, op[o].suh_dtype, k0 + 4u * lane + i);
-			for (uint32_t rr = 0u; rr < 16u; rr++) {
-				const uint32_t row  = wave * 16u + rr;
-				float          v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-				if (row < rows_valid) {
-					const float4 xv = *reinterpret_cast<const float4 *>(
-						X + static_cast<uint64_t>(row) * K + k0 + 4u * lane);
-					v[0] = xv.x * sv[0];
-					v[1] = xv.y * sv[1];
-					v[2] = xv.z * sv[2];
-					v[3] = xv.w * sv[3];
-					wave32_fwht_128(v);
+			if constexpr (A8) {
+				/* INT8 staging keeps 16 rows of FWHT/quantize state live next to the accumulators: unrolled it spills. */
+#pragma unroll 1
+				for (uint32_t rr = 0u; rr < 16u; rr++) {
+					const uint32_t row  = wave * 16u + rr;
+					float          v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+					if (row < rows_valid) {
+						const float4 xv = *reinterpret_cast<const float4 *>(
+							X + static_cast<uint64_t>(row) * K + k0 + 4u * lane);
+						v[0] = xv.x * sv[0];
+						v[1] = xv.y * sv[1];
+						v[2] = xv.z * sv[2];
+						v[3] = xv.w * sv[3];
+						wave32_fwht_128(v);
+					}
+					/* dynamically quantized per 32-element sub-chunk to signed INT8 */
+					const uint32_t ks_lane = lane >> 3;
+					const uint32_t kl_lane = lane & 7u;
+					float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+					amax = fmaxf(amax, wave32_shfl_xor(amax, 1));
+					amax = fmaxf(amax, wave32_shfl_xor(amax, 2));
+					amax = fmaxf(amax, wave32_shfl_xor(amax, 4));
+					const float sc  = amax * (1.0f / 127.0f);
+					const float inv = (amax >= 1.0e-30f) ? (127.0f / amax) : 0.0f;
+					if (kl_lane == 0u)
+						lds.mma.x_sc[o][row * 4u + ks_lane] = sc;
+					int32_t        dummy_sum = 0;
+					const uint32_t pk        = f32x4_to_i8_pk_and_sum(v[0], v[1], v[2], v[3], inv, dummy_sum);
+					__builtin_memcpy(lds.mma.x_i8[o] + row * EXL3_XLD_I8 + 4u * lane, &pk, sizeof(pk));
 				}
-				float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-				amax = fmaxf(amax, wave32_shfl_xor(amax, 1));
-				amax = fmaxf(amax, wave32_shfl_xor(amax, 2));
-				amax = fmaxf(amax, wave32_shfl_xor(amax, 4));
-				const float sc  = amax * (1.0f / 127.0f);
-				const float inv = (amax >= 1.0e-30f) ? (127.0f / amax) : 0.0f;
-				if (kl_lane == 0u)
-					lds.mma.x_sc[o][row * 4u + ks_lane] = sc;
-				int32_t        dummy_sum = 0;
-				const uint32_t pk        = f32x4_to_i8_pk_and_sum(v[0], v[1], v[2], v[3], inv, dummy_sum);
-				__builtin_memcpy(lds.mma.x_i8[o] + row * EXL3_XLD_I8 + 4u * lane, &pk, sizeof(pk));
+			} else {
+				for (uint32_t rr = 0u; rr < 16u; rr++) {
+					const uint32_t row  = wave * 16u + rr;
+					float          v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+					if (row < rows_valid) {
+						const float4 xv = *reinterpret_cast<const float4 *>(
+							X + static_cast<uint64_t>(row) * K + k0 + 4u * lane);
+						v[0] = xv.x * sv[0];
+						v[1] = xv.y * sv[1];
+						v[2] = xv.z * sv[2];
+						v[3] = xv.w * sv[3];
+						wave32_fwht_128(v);
+					}
+					uint16_t hbits[4];
+#pragma unroll
+					for (uint32_t i = 0u; i < 4u; i++)
+						hbits[i] = f32_to_f16_bits(v[i]);
+					__builtin_memcpy(lds.mma.x[o] + row * EXL3_XLD + 4u * lane, hbits, sizeof(hbits));
+				}
 			}
 		}
 		__syncthreads();
 
-		/* 2. Four 32-deep K steps x two 64-column halves via 383 TOPS v_wmma_i32_16x16x16_iu8 */
-		const uint32_t col_in_frag = wmma_c_col(lane);
+		/* 2. Four 32-deep K steps x two 64-column halves */
 		for (uint32_t ks = 0u; ks < 4u; ks++) {
 			const uint32_t kt = (k0 >> 4) + ks * 2u;
 #pragma unroll
 			for (uint32_t half = 0u; half < 2u; half++) {
 #pragma unroll
-				for (uint32_t o = 0u; o < NOP; o++)
-					exl3_decode_tile_strip_64_i8<HALVES, CB>(
-						lds.mma.w_i8[o], lds.mma.w_sc[o], op[o], desc[o], kt,
-						op[o].nt_off + (n0 >> 4) + half * 4u, wave, lane);
+				for (uint32_t o = 0u; o < NOP; o++) {
+					if constexpr (A8) {
+						/* The descriptor is rebuilt per call (opaque lane) instead of staying live across the K loop. */
+						uint32_t lane_o = lane;
+						asm volatile("" : "+v"(lane_o));
+						const Exl3LaneDesc d = exl3_make_lane_desc(
+							(HALVES != 0u) ? HALVES : op[o].halves, lane_o);
+						exl3_decode_tile_strip_64_i8<HALVES, CB>(
+							lds.mma.w_i8[o], lds.mma.w_sc[o], op[o], d, kt,
+							op[o].nt_off + (n0 >> 4) + half * 4u, wave, lane_o);
+					} else {
+						exl3_decode_tile_strip_64<HALVES, CB>(
+							lds.mma.w[o], op[o], desc[o], kt,
+							op[o].nt_off + (n0 >> 4) + half * 4u, wave, lane);
+					}
+				}
 				__syncthreads();
 
 #pragma unroll
 				for (uint32_t o = 0u; o < NOP; o++) {
+					if constexpr (A8) {
+						/* 383 TOPS v_wmma_i32_16x16x16_iu8; each i32 product folds into the f32 accumulators
+						 * immediately. The two sub steps run one at a time: interleaving them spills. */
+#pragma unroll 1
+						for (uint32_t sub = 0u; sub < 2u; sub++) {
+							const uint32_t kx = ks * WMMA_BK + sub * 16u;
+							const uint32_t kw = sub * 16u;
+							const i32x2 b0 = wmma_load_i8_16x16(
+								lds.mma.w_i8[o], WMMA_I8_LDS, wn * 32u, kw, lane);
+							const i32x2 b1 = wmma_load_i8_16x16(
+								lds.mma.w_i8[o], WMMA_I8_LDS, wn * 32u + 16u, kw, lane);
+							const uint32_t col_in_frag = wmma_c_col(lane);
+							const float    wsc0 = lds.mma.w_sc[o][sub * 64u + wn * 32u + col_in_frag];
+							const float    wsc1 = lds.mma.w_sc[o][sub * 64u + wn * 32u + 16u + col_in_frag];
 #pragma unroll
-					for (uint32_t sub = 0u; sub < 2u; sub++) {
-						const uint32_t kx = ks * WMMA_BK + sub * 16u;
-						const uint32_t kw = sub * 16u;
-						const i32x2    a0 = wmma_load_i8_16x16(
-							lds.mma.x_i8[o], EXL3_XLD_I8, wm * 32u, kx, lane);
-						const i32x2    a1 = wmma_load_i8_16x16(
-							lds.mma.x_i8[o], EXL3_XLD_I8, wm * 32u + 16u, kx, lane);
-						const i32x2    b0 = wmma_load_i8_16x16(
-							lds.mma.w_i8[o], WMMA_I8_LDS, wn * 32u, kw, lane);
-						const i32x2    b1 = wmma_load_i8_16x16(
-							lds.mma.w_i8[o], WMMA_I8_LDS, wn * 32u + 16u, kw, lane);
-						const float    wsc0 = lds.mma.w_sc[o][sub * 64u + wn * 32u + col_in_frag];
-						const float    wsc1 = lds.mma.w_sc[o][sub * 64u + wn * 32u + 16u + col_in_frag];
-						const i32x8    t00  = wmma_step_i8(a0, b0, wmma_zero_acc_i32());
-						const i32x8    t01  = wmma_step_i8(a0, b1, wmma_zero_acc_i32());
-						const i32x8    t10  = wmma_step_i8(a1, b0, wmma_zero_acc_i32());
-						const i32x8    t11  = wmma_step_i8(a1, b1, wmma_zero_acc_i32());
+							for (uint32_t fi = 0u; fi < 2u; fi++) {
+								const i32x2 a = wmma_load_i8_16x16(
+									lds.mma.x_i8[o], EXL3_XLD_I8, wm * 32u + fi * 16u, kx, lane);
+								float xs[8];
 #pragma unroll
-						for (uint32_t e = 0u; e < 8u; e++) {
-							const uint32_t r0  = wm * 32u + wmma_c_row(lane, e);
-							const uint32_t r1  = r0 + 16u;
-							const float    xs0 = lds.mma.x_sc[o][r0 * 4u + ks];
-							const float    xs1 = lds.mma.x_sc[o][r1 * 4u + ks];
-							c[o][half][0][0][e] = fmaf(static_cast<float>(t00[e]), xs0 * wsc0, c[o][half][0][0][e]);
-							c[o][half][0][1][e] = fmaf(static_cast<float>(t01[e]), xs0 * wsc1, c[o][half][0][1][e]);
-							c[o][half][1][0][e] = fmaf(static_cast<float>(t10[e]), xs1 * wsc0, c[o][half][1][0][e]);
-							c[o][half][1][1][e] = fmaf(static_cast<float>(t11[e]), xs1 * wsc1, c[o][half][1][1][e]);
+								for (uint32_t e = 0u; e < 8u; e++)
+									xs[e] = lds.mma.x_sc[o][(wm * 32u + fi * 16u +
+												 wmma_c_row(lane, e)) * 4u + ks];
+								const i32x8 t0 = wmma_step_i8(a, b0, wmma_zero_acc_i32());
+#pragma unroll
+								for (uint32_t e = 0u; e < 8u; e++)
+									c[o][half][fi][0][e] = fmaf(static_cast<float>(t0[e]), xs[e] * wsc0,
+												    c[o][half][fi][0][e]);
+								const i32x8 t1 = wmma_step_i8(a, b1, wmma_zero_acc_i32());
+#pragma unroll
+								for (uint32_t e = 0u; e < 8u; e++)
+									c[o][half][fi][1][e] = fmaf(static_cast<float>(t1[e]), xs[e] * wsc1,
+												    c[o][half][fi][1][e]);
+							}
+						}
+					} else {
+#pragma unroll
+						for (uint32_t sub = 0u; sub < 2u; sub++) {
+							const uint32_t kx = ks * WMMA_BK + sub * 16u;
+							const uint32_t kw = sub * 16u;
+							const f16x8    a0 = wmma_load_a_16x16<f16x8>(
+                                                                lds.mma.x[o], EXL3_XLD, wm * 32u, kx, lane);
+							const f16x8 a1 = wmma_load_a_16x16<f16x8>(
+								lds.mma.x[o], EXL3_XLD, wm * 32u + 16u, kx, lane);
+							const f16x8 b0 = wmma_load_b_16x16<f16x8>(
+								lds.mma.w[o], WMMA_LDS, wn * 32u, kw, lane);
+							const f16x8 b1 = wmma_load_b_16x16<f16x8>(
+								lds.mma.w[o], WMMA_LDS, wn * 32u + 16u, kw, lane);
+							c[o][half][0][0] = wmma_step_f16(a0, b0, c[o][half][0][0]);
+							c[o][half][0][1] = wmma_step_f16(a0, b1, c[o][half][0][1]);
+							c[o][half][1][0] = wmma_step_f16(a1, b0, c[o][half][1][0]);
+							c[o][half][1][1] = wmma_step_f16(a1, b1, c[o][half][1][1]);
 						}
 					}
 				}
@@ -872,7 +934,7 @@ __device__ __forceinline__ void matmul_exl3_gemv_splitk_impl(const float   *X,
 					      c_begin * EXL3_HAD, c_end * EXL3_HAD, n0, dst, tid);
 }
 
-template <uint32_t HALVES, uint32_t CB>
+template <bool A8, uint32_t HALVES, uint32_t CB>
 __device__ __forceinline__ void matmul_exl3_wmma_impl(const float   *X,
 						      const uint8_t *trellis,
 						      const uint8_t *suh,
@@ -899,7 +961,7 @@ __device__ __forceinline__ void matmul_exl3_wmma_impl(const float   *X,
 					   (HALVES != 0u) ? HALVES : halves,
 					   (CB < EXL3_CB_GENERIC) ? CB : codebook,
 					   suh_dtype, svh_dtype, 0u, 0u)};
-	exl3_wmma_block<1u, HALVES, CB>(X + static_cast<uint64_t>(m0) * K, rows_valid, K, op, n0, R,
+	exl3_wmma_block<A8, 1u, HALVES, CB>(X + static_cast<uint64_t>(m0) * K, rows_valid, K, op, n0, R,
 					[&](uint32_t row, uint32_t col, const float (&y)[1]) {
 						const float bv = (has_bias != 0u) ? bias[col] : 0.0f;
 						Y[static_cast<uint64_t>(m0 + row) * R + col] = y[0] + bv;
@@ -1186,7 +1248,8 @@ extern "C" __global__ __launch_bounds__(128) void moe_down_weighted_reduce_exl3(
 		out[static_cast<uint64_t>(t) * d_model + col] = acc;
 }
 
-extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_swiglu_exl3_wmma(
+template <bool A8>
+__device__ __forceinline__ void moe_grouped_gate_up_swiglu_exl3_wmma_impl(
 	const float      *sorted_x,
 	const uint8_t    *g_trellis,
 	const uint8_t    *g_suh,
@@ -1234,14 +1297,15 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_swiglu_exl
 		exl3_make_op(u_trellis, u_suh, u_svh, le, u_trellis_stride, u_suh_stride, u_svh_stride, u_n_pad,
 			     u_halves, u_codebook, u_suh_dtype, u_svh_dtype, u_nt_off, u_colo)};
 	float *const act = sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp;
-	exl3_wmma_block<2u, 0u, EXL3_CB_GENERIC>(
+	exl3_wmma_block<A8, 2u, 0u, EXL3_CB_GENERIC>(
 		sorted_x + static_cast<uint64_t>(tile.m_start) * d_model, tile.m_len, d_model, op, n0, d_ff_exp,
 		[&](uint32_t row, uint32_t col, const float (&y)[2]) {
 			act[static_cast<uint64_t>(row) * d_ff_exp + col] = silu_f32(y[0]) * y[1];
 		});
 }
 
-extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_exl3_wmma(
+template <bool A8>
+__device__ __forceinline__ void moe_grouped_down_exl3_wmma_impl(
 	const float      *sorted_act,
 	const uint8_t    *d_trellis,
 	const uint8_t    *d_suh,
@@ -1271,7 +1335,7 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_exl3_wmma(
 					   trellis_stride, suh_stride, svh_stride, n_pad, halves, codebook,
 					   suh_dtype, svh_dtype, 0u, 0u)};
 	float *const out = sorted_out + static_cast<uint64_t>(tile.m_start) * d_model;
-	exl3_wmma_block<1u, 0u, EXL3_CB_GENERIC>(
+	exl3_wmma_block<A8, 1u, 0u, EXL3_CB_GENERIC>(
 		sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp, tile.m_len, d_ff_exp, op, n0, d_model,
 		[&](uint32_t row, uint32_t col, const float (&y)[1]) {
 			out[static_cast<uint64_t>(row) * d_model + col] = y[0];
@@ -1281,9 +1345,10 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_exl3_wmma(
 /*
  * L3-pinned deterministic fixed-point int32/int64 device-local atomic EXL3 MoE down projection.
  * Accumulates weighted expert outputs directly into hipMalloc GDDR6/L3 acc_vram[tok, col] via
- * __HIP_MEMORY_SCOPE_AGENT, avoiding the sorted_out GDDR6 write/read round-trip.
+ * __HIP_MEMORY_SCOPE_AGENT, avoiding the sorted_out GDDR6 write/read round-trip. FP16 activations only: the
+ * accumulating path needs n_tokens <= 32, below the --fast-prefill threshold, so there is no `_a8` variant.
  */
-extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_exl3_wmma_acc_i32(
+__device__ __forceinline__ void moe_grouped_down_exl3_wmma_acc_i32_impl(
 	const float      *sorted_act,
 	const uint8_t    *d_trellis,
 	const uint8_t    *d_suh,
@@ -1314,19 +1379,74 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_exl3_wmma_acc
 	if (n0 >= d_model)
 		return;
 
+	/* Row -> (token, weight) staged in LDS so the epilogue holds no extra SGPR pointers across the K loop. */
+	__shared__ uint32_t sh_tok[WMMA_BM];
+	__shared__ float    sh_wt[WMMA_BM];
+	if (threadIdx.x < WMMA_BM) {
+		const bool in_tile  = threadIdx.x < tile.m_len;
+		sh_tok[threadIdx.x] = in_tile ? sorted_tok_idx[tile.m_start + threadIdx.x] : 0u;
+		sh_wt[threadIdx.x]  = in_tile ? sorted_weights[tile.m_start + threadIdx.x] : 0.0f;
+	}
 	const float  fast_lim = hip_moe_fast_lim(top_k);
 	const Exl3Op op[1]    = {exl3_make_op(d_trellis, d_suh, d_svh, static_cast<uint64_t>(tile.local_exp),
 					      trellis_stride, suh_stride, svh_stride, n_pad, halves, codebook,
 					      suh_dtype, svh_dtype, 0u, 0u)};
-	exl3_wmma_block<1u, 0u, EXL3_CB_GENERIC>(
+	exl3_wmma_block<false, 1u, 0u, EXL3_CB_GENERIC>(
 		sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp, tile.m_len, d_ff_exp, op, n0, d_model,
 		[&](uint32_t row, uint32_t col, const float (&y)[1]) {
-			const uint32_t s   = tile.m_start + row;
-			const uint32_t tok = sorted_tok_idx[s];
-			const float    wt  = sorted_weights[s];
+			const uint32_t tok = sh_tok[row];
+			const float    wt  = sh_wt[row];
 			hip_moe_acc_add_i32_agent(acc_vram, ovf_log, ovf_count,
 						  tok * d_model + col, y[0] * wt, fast_lim);
 		});
+}
+
+/* SFX "" = FP16 activations (exact default); "_a8" = per-32 INT8 activations (--fast-prefill). */
+#define DEFINE_EXL3_GROUPED_MOE_KERNELS(SFX, A8)                                                              \
+extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_swiglu_exl3_wmma##SFX(                  \
+	const float *sorted_x, const uint8_t *g_trellis, const uint8_t *g_suh, const uint8_t *g_svh,          \
+	const uint8_t *u_trellis, const uint8_t *u_suh, const uint8_t *u_svh, const HipMoeTile *tile_map,     \
+	const uint32_t *tile_count, float *sorted_act, uint32_t d_model, uint32_t d_ff_exp,                   \
+	uint32_t fused_gate_up, uint32_t g_n_pad, uint32_t g_halves, uint32_t g_codebook,                     \
+	uint32_t g_suh_dtype, uint32_t g_svh_dtype, uint32_t u_n_pad, uint32_t u_halves,                      \
+	uint32_t u_codebook, uint32_t u_suh_dtype, uint32_t u_svh_dtype, uint64_t g_trellis_stride,           \
+	uint64_t g_suh_stride, uint64_t g_svh_stride, uint64_t u_trellis_stride, uint64_t u_suh_stride,       \
+	uint64_t u_svh_stride)                                                                                \
+{                                                                                                             \
+	moe_grouped_gate_up_swiglu_exl3_wmma_impl<A8>(                                                        \
+		sorted_x, g_trellis, g_suh, g_svh, u_trellis, u_suh, u_svh, tile_map, tile_count, sorted_act,  \
+		d_model, d_ff_exp, fused_gate_up, g_n_pad, g_halves, g_codebook, g_suh_dtype, g_svh_dtype,     \
+		u_n_pad, u_halves, u_codebook, u_suh_dtype, u_svh_dtype, g_trellis_stride, g_suh_stride,       \
+		g_svh_stride, u_trellis_stride, u_suh_stride, u_svh_stride);                                   \
+}                                                                                                             \
+                                                                                                              \
+extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_exl3_wmma##SFX(                            \
+	const float *sorted_act, const uint8_t *d_trellis, const uint8_t *d_suh, const uint8_t *d_svh,        \
+	const HipMoeTile *tile_map, const uint32_t *tile_count, float *sorted_out, uint32_t d_ff_exp,         \
+	uint32_t d_model, uint32_t n_pad, uint32_t halves, uint32_t codebook, uint32_t suh_dtype,             \
+	uint32_t svh_dtype, uint64_t trellis_stride, uint64_t suh_stride, uint64_t svh_stride)                \
+{                                                                                                             \
+	moe_grouped_down_exl3_wmma_impl<A8>(sorted_act, d_trellis, d_suh, d_svh, tile_map, tile_count,        \
+					    sorted_out, d_ff_exp, d_model, n_pad, halves, codebook,           \
+					    suh_dtype, svh_dtype, trellis_stride, suh_stride, svh_stride);    \
+}
+DEFINE_EXL3_GROUPED_MOE_KERNELS(,    false)
+DEFINE_EXL3_GROUPED_MOE_KERNELS(_a8, true)
+
+#undef DEFINE_EXL3_GROUPED_MOE_KERNELS
+
+extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_exl3_wmma_acc_i32(
+	const float *sorted_act, const uint8_t *d_trellis, const uint8_t *d_suh, const uint8_t *d_svh,
+	const HipMoeTile *tile_map, const uint32_t *tile_count, const uint32_t *sorted_tok_idx,
+	const float *sorted_weights, int32_t *acc_vram, HipMoeOvfEntry *ovf_log, uint32_t *ovf_count,
+	uint32_t d_ff_exp, uint32_t d_model, uint32_t top_k, uint32_t n_pad, uint32_t halves,
+	uint32_t codebook, uint32_t suh_dtype, uint32_t svh_dtype, uint64_t trellis_stride,
+	uint64_t suh_stride, uint64_t svh_stride)
+{
+	moe_grouped_down_exl3_wmma_acc_i32_impl(
+		sorted_act, d_trellis, d_suh, d_svh, tile_map, tile_count, sorted_tok_idx, sorted_weights,
+		acc_vram, ovf_log, ovf_count, d_ff_exp, d_model, top_k, n_pad, halves, codebook, suh_dtype,
+		svh_dtype, trellis_stride, suh_stride, svh_stride);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1356,8 +1476,8 @@ extern "C" __global__ __launch_bounds__(128) void matmul_exl3_wmma##SFX(        
 	float *Y, uint32_t n_tokens, uint32_t K, uint32_t R, uint32_t n_pad, uint32_t halves,                 \
 	uint32_t codebook, uint32_t suh_dtype, uint32_t svh_dtype, uint32_t has_bias)                         \
 {                                                                                                             \
-	matmul_exl3_wmma_impl<H, CB>(X, trellis, suh, svh, bias, Y, n_tokens, K, R, n_pad, halves, codebook,  \
-				     suh_dtype, svh_dtype, has_bias);                                         \
+	matmul_exl3_wmma_impl<false, H, CB>(X, trellis, suh, svh, bias, Y, n_tokens, K, R, n_pad, halves,     \
+					    codebook, suh_dtype, svh_dtype, has_bias);                        \
 }                                                                                                             \
                                                                                                               \
 extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_exl3##SFX(                               \
@@ -1397,5 +1517,15 @@ DEFINE_EXL3_KERNEL_FAMILY(_h5_mul1, 5u, EXL3_CB_MUL1)
 DEFINE_EXL3_KERNEL_FAMILY(_h4_mcg,  4u, EXL3_CB_MCG)
 
 #undef DEFINE_EXL3_KERNEL_FAMILY
+
+/* Generic per-32 INT8-activation dense prefill (lossy, --fast-prefill); no hot-combo variants. */
+extern "C" __global__ __launch_bounds__(128) void matmul_exl3_wmma_a8(
+	const float *X, const uint8_t *trellis, const uint8_t *suh, const uint8_t *svh, const float *bias,
+	float *Y, uint32_t n_tokens, uint32_t K, uint32_t R, uint32_t n_pad, uint32_t halves,
+	uint32_t codebook, uint32_t suh_dtype, uint32_t svh_dtype, uint32_t has_bias)
+{
+	matmul_exl3_wmma_impl<true, 0u, EXL3_CB_GENERIC>(X, trellis, suh, svh, bias, Y, n_tokens, K, R, n_pad,
+							 halves, codebook, suh_dtype, svh_dtype, has_bias);
+}
 
 #endif /* CINDER_QUANT_EXL3_HIP */

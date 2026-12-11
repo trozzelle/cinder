@@ -928,6 +928,13 @@ public:
 		head_screen_mode_ = mode;
 	}
 
+	void set_fast_prefill(uint32_t min_tokens) override
+	{
+		/* Handlers take the INT8 kernels only from `min_tokens` token rows up (above any verify or batched-decode
+		 * width, chosen by the scheduler); 0 keeps FP16. */
+		fast_prefill_min_tokens_ = min_tokens;
+	}
+
 	const struct macrdna_metal_hip_fns *hip_alloc_fns() const override
 	{
 		return hip_ ? &hip_alloc_fns_ : nullptr;
@@ -1186,7 +1193,7 @@ public:
 			}
 			state_coord_.configure(std::move(geom));
 		}
-		setup_head_screen(manifest);
+		stage_head_screen(manifest, gguf);
 
 		return 0;
 
@@ -1734,10 +1741,30 @@ public:
 		return sync();
 	}
 
+	/*
+	 * Compact top-k through the HeadScreen. The screen is an optional accelerator: any failure other than an invalid
+	 * request disables it for this backend (freeing its VRAM) and reports -ENOTSUP, so the caller re-runs the dense
+	 * LM head from the same hidden rows (prepare_lm_head_input only reads hidden_buf_).
+	 */
 	int final_norm_and_lm_head_topk(uint32_t n_tokens,
 					bool last_token_only,
 					uint32_t top_k,
 					CompactLogitRow *out_rows) override
+	{
+		const int rc = head_screen_topk(n_tokens, last_token_only, top_k, out_rows);
+		if (rc == 0 || rc == -ENOTSUP || rc == -EINVAL)
+			return rc;
+		std::fprintf(stderr, "cinder: HeadScreen top-k failed (%d); using the dense LM head from now on\n", rc);
+		(void)sync(); /* launches queued before the failure still read the index: drain before freeing it */
+		clear_head_screen_weights();
+		clear_head_screen_scratch();
+		return -ENOTSUP;
+	}
+
+	int head_screen_topk(uint32_t n_tokens,
+			     bool last_token_only,
+			     uint32_t top_k,
+			     CompactLogitRow *out_rows)
 	{
 		static_assert(sizeof(CompactLogitRow) == (1u + 256u + 256u) * sizeof(uint32_t));
 		static_assert(offsetof(CompactLogitRow, count) == 0u);
@@ -3881,6 +3908,7 @@ private:
 		lc.ctx           = const_cast<HipBackend *>(this);
 		lc.dummy_buf     = dummy_buf_;
 		lc.matmul_path   = matmul_path_;
+		lc.fast_prefill_min_tokens = fast_prefill_min_tokens_;
 		lc.launch_kernel = &HipBackend::launch_kernel_thunk;
 		return lc;
 	}
@@ -3944,7 +3972,6 @@ private:
 			{"mhc_mix_gated",                     &HipBackend::fn_mhc_mix_gated_},
 			{"mhc_post_combine",                  &HipBackend::fn_mhc_post_combine_},
 			{"mhc_mean_collapse",                 &HipBackend::fn_mhc_mean_collapse_},
-			{"mhc_pre_mix_fused",                 &HipBackend::fn_mhc_pre_mix_fused_},
 			{"qsa_write_raw_k",                   &HipBackend::fn_qsa_write_raw_},
 			{"qsa_pool_keys",                     &HipBackend::fn_qsa_pool_},
 			{"qsa_select_blocks",                 &HipBackend::fn_qsa_select_},
@@ -6368,65 +6395,14 @@ private:
 			    void *mixed_out,
 			    void *inject_out) const
 	{
-		auto mhc_dense_kind = [](const HipWeight &w, uint32_t &kind_out) -> bool {
-			if (!w.valid() || w.n_planes != 1u)
-				return false;
-			if (w.type == GgmlType::F16 && w.row_bytes[0] == w.K * 2u) {
-				kind_out = 0u;
-				return true;
-			}
-			if (w.type == GgmlType::BF16 && w.row_bytes[0] == w.K * 2u) {
-				kind_out = 1u;
-				return true;
-			}
-			if (w.type == GgmlType::F32 && w.row_bytes[0] == w.K * 4u) {
-				kind_out = 2u;
-				return true;
-			}
-			return false;
-		};
-
 		uint32_t lr       = hc.low_rank;
 		uint32_t hc_mult  = cfg_.hc_mult;
 		uint32_t is_fused = hc.is_fused ? 1u : 0u;
 		uint32_t has_inj  = (inject_out != nullptr && (hc.is_fused || hc.inject.valid())) ? 1u : 0u;
 
-		uint32_t down_kind = 0u, inj_kind = 0u, up_kind = 0u;
-		constexpr size_t kMhcFusedMaxLdsBytes = 65536u;
-		const size_t fused_lds =
-			(static_cast<size_t>(hc_mult) * cfg_.d_model + lr + 32u) * sizeof(float);
-		const bool fused_ok =
-			!scope_wants_writes(n_tokens, false) &&
-			!scope_wants_writes(n_tokens, true) &&
-			fn_mhc_pre_mix_fused_ != nullptr &&
-			n_tokens > 0u && n_tokens <= 16u &&
-			hc_mult > 0u && hc_mult <= 4u &&
-			fused_lds <= kMhcFusedMaxLdsBytes &&
-			mhc_dense_kind(hc.is_fused ? hc.down_inject : hc.down, down_kind) &&
-			mhc_dense_kind(hc.up, up_kind) &&
-			(has_inj == 0u || hc.is_fused || mhc_dense_kind(hc.inject, inj_kind));
-		if (fused_ok) {
-			void    *norm_p = hc.norm_w;
-			void    *down_p = hc.is_fused ? hc.down_inject.bufs[0] : hc.down.bufs[0];
-			void    *inj_p  = (!hc.is_fused && has_inj != 0u) ? hc.inject.bufs[0] : dummy_buf_;
-			void    *up_p   = hc.up.bufs[0];
-			void    *out_inj = (has_inj != 0u && inject_out != nullptr) ? inject_out : dummy_buf_;
-			uint32_t d       = cfg_.d_model;
-			float    eps     = cfg_.rms_eps;
-			void *params[]   = {
-				&res_hc, &x_elem_offset, &norm_p, &down_p, &inj_p, &up_p,
-				&mixed_out, &out_inj, &n_tokens, &hc_mult, &d, &lr, &eps,
-				&is_fused, &has_inj, &down_kind, &inj_kind, &up_kind
-			};
-			return launch_kernel(fn_mhc_pre_mix_fused_, n_tokens, 1u, 1u,
-					     256u, 1u, 1u, static_cast<unsigned int>(fused_lds), params);
-		}
-
 		int rc = launch_mhc_rmsnorm(res_hc, x_elem_offset, hc.norm_w, mhc_xn_buf_, n_tokens);
 		if (rc != 0)
 			return rc;
-
-		/* Multi-launch fallback for prefill (n_tokens > 16) or quantized HC weights. */
 
 		if (hc.is_fused) {
 			rc = launch_matmul(mhc_xn_buf_, n_tokens, hc.down_inject, nullptr, mhc_fused_buf_);
@@ -8483,6 +8459,7 @@ private:
 				    const HipExpertWeight &up_w) const
 	{
 		HipQuantLaunchCtx lc = quant_launch_ctx();
+		lc.forward_tokens    = n_tokens; /* the grouped launchers see routed rows; --fast-prefill gates on token rows */
 		uint32_t top_k     = cfg_.n_experts_used;
 		uint32_t d_model   = cfg_.d_model;
 		uint32_t n_local   = lw.exp_end - lw.exp_start;
@@ -9371,7 +9348,10 @@ private:
 	bool                qsa_graph_ready_   = false;   /* indirect QSA decode kernels present in HSACO */
 	bool                graph_requested_   = true;    /* set_hip_graph_enabled (EngineOptions::enable_hip_graph) */
 	HeadScreenMode      head_screen_mode_      = HeadScreenMode::Auto;
+	uint32_t            fast_prefill_min_tokens_ = 0u;  /* EngineOptions::fast_prefill: INT8 WMMA prefill from this many rows; 0 = off */
 	bool                head_screen_ready_     = false;
+	const ModelStore   *hs_store_              = nullptr; /* staged by load_model, consumed by prepare_head_screen */
+	TensorView          hs_head_tv_{};
 	uint32_t            graph_gen_         = 0u;      /* bumped whenever a recorded graph's frozen pointers may change */
 	void               *d_step_args_       = nullptr; /* kDecodeStepArgsBufferBytes of device memory for DecodeStepArgs */
 	DecodeStepArgs      h_step_args_{};
@@ -9403,7 +9383,6 @@ private:
 	hipFunction_t fn_mhc_mix_gated_     = nullptr;
 	hipFunction_t fn_mhc_post_combine_  = nullptr;
 	hipFunction_t fn_mhc_mean_collapse_ = nullptr;
-	hipFunction_t fn_mhc_pre_mix_fused_ = nullptr;
 	hipFunction_t fn_qsa_write_raw_     = nullptr;
 	hipFunction_t fn_qsa_pool_          = nullptr;
 	hipFunction_t fn_qsa_select_        = nullptr;
@@ -9720,9 +9699,15 @@ private:
 		return 0;
 	}
 
-	void setup_head_screen(const ModelWeightManifest &manifest)
+	/*
+	 * load_model only records whether this backend should carry a HeadScreen index and where its LM head lives;
+	 * prepare_head_screen() builds it after the engine has placed every required allocation, so the optional index
+	 * only takes VRAM that is left over.
+	 */
+	void stage_head_screen(const ModelWeightManifest &manifest, const ModelStore &store)
 	{
 		clear_head_screen_weights();
+		hs_store_ = nullptr;
 		if (head_screen_mode_ == HeadScreenMode::Off || experts_only_ || !has_head_ || !lm_head_.valid())
 			return;
 		/* MTP-only drafter backend: it never runs the full-vocab final_norm_and_lm_head_topk. */
@@ -9740,6 +9725,16 @@ private:
 					    : manifest.lm_head;
 		if (!head_tv)
 			return;
+		hs_head_tv_ = *head_tv;
+		hs_store_   = &store;
+	}
+
+	void prepare_head_screen(uint64_t reserve_bytes) override
+	{
+		const ModelStore *store = hs_store_;
+		hs_store_               = nullptr;
+		if (!store || head_screen_ready_ || head_screen_mode_ == HeadScreenMode::Off)
+			return;
 
 		const size_t V = static_cast<size_t>(cfg_.vocab_size);
 		const size_t K = static_cast<size_t>(cfg_.d_model);
@@ -9751,26 +9746,36 @@ private:
 			(K / 128u) * V * sizeof(uint16_t) +
 			V * sizeof(float);
 
-		if (hip_ && hip_->hipMemGetInfo) {
-			size_t free_b = 0u, total_b = 0u;
-			if (hip_->hipMemGetInfo(&free_b, &total_b) == kHipSuccess && total_b > 0u) {
-				const size_t reserve = std::min<size_t>(total_b / 4u, 2048ull << 20);
-				if (free_b < est_bytes + reserve) {
-					std::fprintf(stderr,
-						     "HipBackend: skipping HeadScreen index (%zu MiB) due to VRAM headroom (%zu MiB free)\n",
-						     est_bytes >> 20, free_b >> 20);
-					return;
-				}
+		/* Leave the engine's lazily allocated scratch (reserve_bytes) plus slack free; without a free-memory query
+		 * only an explicit --head-screen on builds it. */
+		size_t free_b = 0u, total_b = 0u;
+		const bool have_info = hip_ && hip_->hipMemGetInfo &&
+				       hip_->hipMemGetInfo(&free_b, &total_b) == kHipSuccess && total_b > 0u;
+		if (!have_info && head_screen_mode_ != HeadScreenMode::On)
+			return;
+		if (have_info) {
+			const size_t slack = std::min<size_t>(total_b / 4u, 2048ull << 20);
+			if (free_b < est_bytes + reserve_bytes + slack) {
+				std::fprintf(stderr,
+					     "HipBackend: skipping HeadScreen index (%zu MiB) due to VRAM headroom (%zu MiB free)\n",
+					     est_bytes >> 20, free_b >> 20);
+				return;
 			}
 		}
 
+		active_store_ = store;
 		WeightBundle head_wb{};
-		int rc = materialize_weight_bundle(*head_tv, head_wb);
-		if (rc != 0)
+		int rc = materialize_weight_bundle(hs_head_tv_, head_wb);
+		active_store_ = nullptr;
+		if (rc != 0) {
+			plane_scratch_.clear();
 			return;
+		}
 
 		HeadScreenData hs;
 		rc = build_head_screen(head_wb, cfg_.vocab_size, cfg_.d_model, hs);
+		plane_scratch_.clear();
+		plane_scratch_.shrink_to_fit();
 		if (rc != 0) {
 			std::fprintf(stderr, "HipBackend: HeadScreen build failed (rc=%d); using dense lm_head\n", rc);
 			return;

@@ -12,9 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Hugging Face `qwen4_moe` config and loader support, PLE gather over sharded tables, and fused QSA.
   - Metal GEMV, MMA/MPP prefill, grouped MoE and QSA Split-K kernels; R9700 `gfx1201` adaptive K-split GEMV, register-only FWHT, WMMA prefill, grouped MoE and HIP Graph decode capture for QSA and PLE layers.
 - **DFlash2 speculative drafting (`--draft-mode dflash2`, `--dflash2-model`):** same-GPU block drafter on CPU and R9700 HIP that drafts from target hidden-state taps, with `gfx1201` kernels for tap capture, sliding-window attention and draft selection.
-- **Hybrid prompt-copy drafting (`--draft-hybrid-agree`, `--no-prompt-copy`):** prompt and history lookup that promotes a copied continuation of up to 16 tokens into one verify pass when it agrees with the neural drafts, for `mtp` and `dflash2`.
-- **Exact LM-head screen on R9700 HIP (`--head-screen auto|on|off`):** Cauchy-Schwarz vocabulary screening with a compact 4-bit + 2-bit index and a compact top-k logit handoff; output matches the full LM head.
-- **R9700 `gfx1201` kernel work:** LDS-free DPP/`permlane16` 128-point FWHT, INT8 WMMA W4A8 prefill for trellis weights, single-launch fused mHC, MoE prefill auto-chunking, and an L3-pinned deterministic `int32`/`int64` MoE combine.
+- **Hybrid prompt-copy drafting (`--draft-hybrid-agree`, `--no-prompt-copy`):** prompt and history lookup that promotes a copied continuation of up to 16 tokens into one verify pass when it agrees with the neural drafts, for `mtp` and `dflash2`. On by default when draft and target share a GPU; opt-in for cross-GPU speculation.
+- **Exact LM-head screen on R9700 HIP (`--head-screen auto|on|off`):** Cauchy-Schwarz vocabulary screening with a compact 4-bit + 2-bit index and a compact top-k logit handoff; output matches the full LM head. The index only uses VRAM left after weights, KV cache and prefill scratch, and a failing screen falls back to the full LM head.
+- **Fast prefill (`--fast-prefill`, R9700 HIP, opt-in, experimental):** lossy 8-bit activations in the EXL3 and FITQ matrix kernels for prompt batches of at least 64 tokens (and always wider than any verify pass or batched-decode step). The default stays on FP16 activations; on measured models the 8-bit path is currently slower.
+- **R9700 `gfx1201` kernel work:** LDS-free DPP/`permlane16` 128-point FWHT, MoE prefill auto-chunking (used only while a single request is being served), and an L3-pinned deterministic `int32`/`int64` MoE combine. Builds fail if any R9700 kernel needs scratch memory.
 - **Zero-GPU Model Fit Engine & Hardware-Aware Auto Placement (`--mode auto`, `cinder info`, `cinder models --fit`):**
   - Zero-GPU checkpoint metadata inspection (`engine/model_fit.{h,cpp}`) accounting for multi-plane weights (`TensorView::total_nbytes()`), GQA/MLA/Inkling2/QSA/DSA/DeltaNet/KDA KV and recurrent state, Apple Silicon Metal working-set budgets (`sysctlbyname`), and live AMD R9700 VRAM (`macrdna-stat --json` / quiet `probe_hip_device_vram()`).
   - Added `--mode auto`, `--auto-policy <hip-first|metal-first|unified-first|metal-only>`, and `--estimate-only` (`--json`) across `cinder-serve` and `cinder-infer`, plus `cinder info <model>` and `cinder models --fit [--json]`.
@@ -24,6 +25,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Device-Aware Multi-Model Router (`cinder serve --router`):**
   - Added a zero-dependency TOML subset parser, strict `router.toml` configuration/profile loader, `DevicePoolManager` (independent Metal and R9700 VRAM pools, atomic pre-spawn reservation, single-flight loading, per-device LRU eviction, pinning, idle TTL reaping, crash recovery), and `CinderRouterServer` HTTP/SSE reverse proxy (`src/cli/cinder_{toml,router_config,device_pool,router}.{h,cpp}`).
   - Supports OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`) and Anthropic (`/v1/messages`) forwarding with client-disconnect SSE cancellation, zero-reload `<model>:<profile>` overlays, lifecycle endpoints (`POST /v1/models/load`, `POST /v1/models/unload`, `POST /v1/memory/release`, `POST /v1/router/reload` + `SIGHUP`), `GET /v1/status`, Prometheus `GET /metrics`, and `cinder service install --router [--router-config PATH]`.
+
+### Changed
+- `--context-len auto` now fails to start with the planner's reason when no context fits, instead of falling back to the checkpoint's full context.
 
 ## [0.1.0] - 2026-12-06
 

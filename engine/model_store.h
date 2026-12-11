@@ -20,6 +20,15 @@ namespace cinder {
 
 class Tokenizer;
 
+enum class ModelStoreOpenMode : uint8_t {
+	Full     = 0, /* verify payload integrity; weights accessible */
+	/*
+	 * Config/tensor-shape probe (footprint, fit planning). Stores may skip payload hashing;
+	 * materialize_tensor()/materialize_bundle() return -EPERM and fingerprint sources are empty.
+	 */
+	Metadata = 1,
+};
+
 class ModelStore {
 public:
 	virtual ~ModelStore() = default;
@@ -75,7 +84,8 @@ public:
  */
 int open_model_store(const std::string &path,
 		     std::unique_ptr<ModelStore> &out,
-		     std::string *err = nullptr);
+		     std::string *err = nullptr,
+		     ModelStoreOpenMode mode = ModelStoreOpenMode::Full);
 
 } /* namespace cinder */
 

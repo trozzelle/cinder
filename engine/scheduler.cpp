@@ -325,7 +325,8 @@ Digest16 compute_prefix_namespace(const EngineOptions &opts,
 		 opts.mode == ExecMode::SingleMetal ||
 		 opts.mode == ExecMode::SingleHip) &&
 		primary && !secondary && !draft_store;
-	out_portable = single_full && primary->is_portable_pure_kv();
+	/* --fast-prefill KV comes from lossy INT8-activation prefill: keep it out of the shared portable namespace. */
+	out_portable = single_full && primary->is_portable_pure_kv() && !opts.fast_prefill;
 
 	const Digest32 model_fp = compute_store_fingerprint(store, &cfg, &tok);
 	std::vector<uint8_t> buf;
@@ -361,6 +362,8 @@ Digest16 compute_prefix_namespace(const EngineOptions &opts,
 		append_val(buf, kv_v);
 		append_val(buf, dm);
 		append_val(buf, wf32);
+		if (opts.fast_prefill) /* appended only when set, so default namespaces keep their existing hashes */
+			append_str(buf, "fast_prefill");
 	}
 	return sha256_prefix16(buf.data(), buf.size());
 }
@@ -922,48 +925,6 @@ uint64_t estimate_hip_resident_bytes(const ModelStore &store,
 		owned_layer_w = (owned_layer_w > off_b) ? owned_layer_w - off_b : 0u;
 	}
 	return bytes + owned_layer_w;
-}
-
-uint64_t estimate_dflash2_hip_bytes(const DFlash2Config &d2_cfg,
-				    const ModelConfig &target_cfg,
-				    const EngineOptions &opts,
-				    const std::string &dflash2_dir)
-{
-	const uint64_t H   = d2_cfg.hidden_size;
-	const uint64_t I   = d2_cfg.intermediate_size;
-	const uint64_t L   = d2_cfg.num_hidden_layers;
-	const uint64_t qd  = static_cast<uint64_t>(d2_cfg.num_attn_heads) * d2_cfg.head_dim;
-	const uint64_t kvd = static_cast<uint64_t>(d2_cfg.num_kv_heads) * d2_cfg.head_dim;
-	const uint64_t th  = (d2_cfg.target_hidden_size != 0u) ? d2_cfg.target_hidden_size : target_cfg.d_model;
-	const uint64_t nt  = d2_cfg.target_layer_ids.size();
-	const uint64_t B   = d2_cfg.block_size;
-	const uint64_t sw  = d2_cfg.sliding_window;
-	const uint64_t V   = (d2_cfg.vocab_size != 0u) ? d2_cfg.vocab_size : target_cfg.vocab_size;
-	const uint64_t kv_cap = sw + std::max<uint64_t>(B, 32ull);
-	const uint64_t chunk  = std::max<uint64_t>(opts.prefill_chunk, spec_max_verify_rows(opts));
-	/* F16 drafter projections + convs + fc + optional embed/head + selector + F32 KV rings + scratch/staging. */
-	uint64_t bytes = 0u;
-	bytes += H * (nt * th) * 2ull; /* fc */
-	bytes += L * (qd * H + 2ull * kvd * H + qd * H + 3ull * I * H) * 2ull; /* layer projections */
-	const uint64_t cg = d2_cfg.conv_groups();
-	if (d2_cfg.conv_kernel_size > 0u && cg > 0u) {
-		const uint64_t conv_per_sublayer = (2ull * d2_cfg.conv_kernel_size * cg * H +
-						    2ull * d2_cfg.conv_kernel_size * H) * 2ull;
-		bytes += L * 2ull * conv_per_sublayer;
-	}
-	bool has_embed = false, has_head = false;
-	dflash2_probe_own_tables(dflash2_dir, has_embed, has_head);
-	if (has_embed)
-		bytes += V * H * 2ull;
-	if (has_head)
-		bytes += V * H * 2ull;
-	if (d2_cfg.selector_rank > 0u)
-		bytes += (static_cast<uint64_t>(d2_cfg.selector_rank) * H + 2ull * V * d2_cfg.selector_rank) * 2ull;
-	bytes += L * 2ull * kv_cap * kvd * 4ull;                     /* ring_k + ring_v (F32) */
-	bytes += chunk * nt * th * 4ull;                             /* tap staging buffer (F32) */
-	bytes += (B > 1u ? (B - 1u) : 1ull) * V * 4ull;              /* draft logits scratch (F32) */
-	bytes += 128ull * (H + 2ull * kvd) * 4ull;                   /* ingest chunk scratch (F32) */
-	return bytes;
 }
 
 uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store,
@@ -1789,6 +1750,10 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 	}
 	b->set_hip_graph_enabled(opts_.enable_hip_graph);
 	b->set_head_screen_mode(opts_.head_screen);
+	/* The INT8 kernels must stay above every verify pass and batched decode, so only prompt chunks take them. */
+	b->set_fast_prefill(opts_.fast_prefill
+				    ? std::max({kFastPrefillMinTokens, spec_max_verify_rows(opts_) + 1u, kMaxBatchSlots + 1u})
+				    : 0u);
 	return b;
 }
 
@@ -1916,46 +1881,15 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		ModelFootprint fp;
 		inspect_model_footprint_store(*store_, cfg_, opts_.kv_type_k, opts_.kv_type_v, fp);
 		FitRequest freq;
-		freq.policy                = opts_.auto_policy;
-		freq.mode_explicit         = !opts_.auto_mode;
-		freq.explicit_mode         = static_cast<FitExecMode>(opts_.mode);
-		freq.requested_context_len = opts_.context_len;
-		freq.max_batch_size        = std::clamp(opts_.max_batch_size, 1u, kMaxBatchSlots);
-		freq.kv_type_k             = opts_.kv_type_k;
-		freq.kv_type_v             = opts_.kv_type_v;
-		freq.hip_vram_budget_gb    = opts_.hip_vram_budget_gb;
-		freq.metal_vram_budget_gb  = opts_.metal_vram_budget_gb;
-		bool need_hip_probe = opts_.auto_mode ? (opts_.auto_policy != AutoPolicy::MetalOnly) : false;
-		if (!opts_.auto_mode) {
-			if (opts_.mode == ExecMode::PrefillDecode) {
-				freq.has_first_gpu  = true;
-				freq.first_gpu      = static_cast<FitGpuChoice>(opts_.prefill_gpu);
-				freq.has_second_gpu = true;
-				freq.second_gpu     = static_cast<FitGpuChoice>(opts_.decode_gpu);
-			} else if (opts_.mode == ExecMode::Speculative) {
-				freq.has_first_gpu  = true;
-				freq.first_gpu      = static_cast<FitGpuChoice>(opts_.target_gpu);
-				freq.has_second_gpu = true;
-				freq.second_gpu     = static_cast<FitGpuChoice>(opts_.draft_gpu);
-			} else {
-				freq.has_first_gpu  = true;
-				freq.first_gpu      = static_cast<FitGpuChoice>(opts_.first_gpu);
-				freq.has_second_gpu = true;
-				freq.second_gpu     = static_cast<FitGpuChoice>(opts_.second_gpu);
-			}
-			freq.split_layer  = opts_.split_layer;
-			freq.expert_ratio = opts_.expert_ratio;
-			if (opts_.mode == ExecMode::SingleHip ||
-			    ((opts_.mode == ExecMode::LayerSplit || opts_.mode == ExecMode::ExpertSplit ||
-			      opts_.mode == ExecMode::PrefillDecode || opts_.mode == ExecMode::Speculative) &&
-			     (freq.first_gpu == FitGpuChoice::Hip || freq.second_gpu == FitGpuChoice::Hip))) {
-				need_hip_probe = true;
-			}
+		rc = build_engine_fit_request(opts_, *store_, cfg_, freq, err);
+		if (rc != 0) {
+			shutdown();
+			return rc;
 		}
 		bool     hip_avail = false;
 		uint64_t hip_total = 0u;
 		uint64_t hip_free  = 0u;
-		if (need_hip_probe)
+		if (fit_request_needs_hip(freq))
 			hip_avail = probe_hip_device_vram(opts_.hip_lib_path, hip_total, hip_free);
 		const HardwareProfile hw = detect_host_hardware_profile(hip_avail, hip_total, hip_free, 0u);
 		const FitPlan plan = plan_model_fit(fp, hw, freq);
@@ -1977,7 +1911,13 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			if (opts_.context_len == 0u)
 				opts_.context_len = plan.resolved_context_len;
 			std::fprintf(stderr, "[cinder] auto-fit: %s\n", plan.reason.c_str());
-		} else if (opts_.context_len == 0u && plan.fits && plan.resolved_context_len > 0u) {
+		} else if (opts_.context_len == 0u) {
+			/* --context-len auto: never fall back to the checkpoint's full context when sizing fails. */
+			if (!plan.fits || plan.resolved_context_len == 0u) {
+				set_err(err, "auto context sizing failed (pass an explicit --context-len): " + plan.reason);
+				shutdown();
+				return -ENOMEM;
+			}
 			opts_.context_len = plan.resolved_context_len;
 		}
 	}
@@ -2386,7 +2326,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			resolve_auto_hip_budget(opts_, hip_total_vram_bytes(opts_.target_gpu, primary_.get()));
 			const uint64_t d2_hip_bytes =
 				(opts_.target_gpu == GpuChoice::Hip)
-					? estimate_dflash2_hip_bytes(d2_cfg, cfg_, opts_, opts_.dflash2_model_path)
+					? estimate_dflash2_drafter_bytes(d2_cfg, cfg_, opts_, opts_.dflash2_model_path)
 					: 0u;
 			const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 				cfg_, opts_,
@@ -2789,6 +2729,19 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				static_cast<uint64_t>(opts_.prefix_cache_disk_writes_gb) * 1024ull * 1024ull * 1024ull;
 		}
 		prefix_cache_ = std::make_unique<PrefixCache>(pcfg);
+	}
+
+	/*
+	 * The optional HeadScreen index goes last so it only uses VRAM left after weights and KV, and leaves room for the
+	 * prefill scratch allocated on first use. An external draft model only ever runs its dense head.
+	 */
+	{
+		const uint64_t hs_reserve = estimate_scratch_vram_bytes(cfg_, opts_, /*experts_only=*/false,
+									/*has_head=*/true, opts_.context_len);
+		if (primary_)
+			primary_->prepare_head_screen(hs_reserve);
+		if (secondary_ && opts_.mode != ExecMode::Speculative)
+			secondary_->prepare_head_screen(hs_reserve);
 	}
 
 	init_exec_state();

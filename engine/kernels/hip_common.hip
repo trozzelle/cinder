@@ -234,6 +234,9 @@ __device__ __forceinline__ void wave32_argmax_lowidx(float &v, uint32_t &idx)
  * Wave32 exchange with lane (lane ^ lane_mask): every one of the 32 lanes must participate.
  * On RDNA 3/4 (gfx11/gfx12), compile-time power-of-2 XOR masks 1/2/4/8/16 compile to 1-cycle
  * VALU DPP / permlane16 / permlanex16 instructions (zero ds_bpermute / zero s_wait_dscnt).
+ * All cases use bound_ctrl = true: a lane whose source lane is inactive (exec-masked) reads 0, and no
+ * case reads inactive lanes (fetch-inactive off). Callers keep the wave converged, so this only
+ * fixes the divergent behaviour to be identical across the DPP and permlane forms.
  */
 __device__ __forceinline__ float wave32_shfl_xor(float v, int lane_mask)
 {
@@ -251,15 +254,15 @@ __device__ __forceinline__ float wave32_shfl_xor(float v, int lane_mask)
 		return __uint_as_float(r);
 	case 4:
 		r = static_cast<uint32_t>(
-			__builtin_amdgcn_permlane16(u, u, 0x32107654u, 0xba98fedcu, false, false));
+			__builtin_amdgcn_permlane16(u, u, 0x32107654u, 0xba98fedcu, false, true));
 		return __uint_as_float(r);
 	case 8:
 		r = static_cast<uint32_t>(
-			__builtin_amdgcn_permlane16(u, u, 0xfedcba98u, 0x76543210u, false, false));
+			__builtin_amdgcn_permlane16(u, u, 0xfedcba98u, 0x76543210u, false, true));
 		return __uint_as_float(r);
 	case 16:
 		r = static_cast<uint32_t>(
-			__builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false));
+			__builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, true));
 		return __uint_as_float(r);
 	default:
 		break;

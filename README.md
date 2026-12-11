@@ -190,7 +190,7 @@ Common `cinder serve` options (run `cinder serve --help` or see [docs/SERVER.md]
 | `--mode <mode>` | `single-metal` | Execution mode (`auto`, `single-metal`, `single-hip`, `layer-split`, `expert-split`, `prefill-decode`, `speculative`, `single-cpu`) |
 | `--auto-policy <policy>` | `hip-first` | Auto placement policy (`hip-first`, `metal-first`, `unified-first`, `metal-only`) |
 | `--idle-release <dur>` | `off` | Release model memory into `dormant` state after inactivity (`90s`, `10m`, `1.5h`); transparently reloads on next request |
-| `--context-len <N>` | `4096` | KV cache context window per sequence (`auto` / `0` sizes to available budget) |
+| `--context-len <N>` | `4096` | KV cache context window per sequence (`auto` / `0` sizes to available budget and fails to start if nothing fits) |
 | `--kv-type <fmt>` | `f16` | Paged KV cache format (`f16`, `q8_0`, `q4_0`); override K/V individually with `--kv-type-k` / `--kv-type-v` |
 | `--kv-pool-tokens <N>` | `0` (auto) | Paged KV pool capacity per backend in tokens |
 | `--max-batch-size <N>` | `4` | Concurrent batch slots (`1..16`; `1` for `prefill-decode`) |
@@ -222,7 +222,7 @@ Supports live token telemetry (`X-Scope-Trace`), logit-lens and J-lens decoding,
 
 ## License
 
-Cinder's original source code is [MIT-licensed](LICENSE). Prebuilt distributions also include `r9700_ops.hsaco` compiled against ROCm Device Libs (`NCSA`); see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and [`LICENSES/`](LICENSES/). External GPU driver, runtime, and firmware components are provided separately by [`macrdna`](https://github.com/trozzelle/macrdna). Model weights keep their own licenses.
+Cinder's original source code is [MIT-licensed](LICENSE). The FITQ decoders are a modified port of Morrowmake's Apache-2.0 reference decoder, and the FITQ conformance vectors in the tests are CC BY 4.0. Prebuilt distributions also include `r9700_ops.hsaco` compiled against ROCm Device Libs (`NCSA`); see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and [`LICENSES/`](LICENSES/). External GPU driver, runtime, and firmware components are provided separately by [`macrdna`](https://github.com/trozzelle/macrdna). Model weights keep their own licenses.
 
 ## Acknowledgments
 

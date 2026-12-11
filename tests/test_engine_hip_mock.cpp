@@ -96,7 +96,8 @@ int g_failures = 0;
 /*
  * Symbol-table layout of HipQuantRegistry::load_functions: every handler requests its names in
  * order, scalar kernels first, then the matrix-core (WMMA / grouped) ones.
- *   GGML 53 scalar + 51 WMMA + 17 SiTU + 17 grouped SiTU, MLX 20 + 18, FP8 5 + 6, EXL3 31, FP4 6, FITQ 17 = 245 symbols.
+ *   GGML 53 scalar + 51 WMMA + 17 SiTU + 17 grouped SiTU, MLX 20 + 18, FP8 5 + 6, EXL3 31 + 3 `_a8`, FP4 6,
+ *   FITQ 17 + 3 `_a8` = 251 symbols (every `_a8` symbol is mandatory).
  */
 constexpr size_t kSymGgmlWmma     = 53u;
 constexpr size_t kSymGgmlSitu     = 104u;
@@ -106,9 +107,11 @@ constexpr size_t kSymMlxWmma      = 159u;
 constexpr size_t kSymFp8          = 178u;
 constexpr size_t kSymFp8Wmma      = 183u;
 constexpr size_t kSymExl3         = 190u;
-constexpr size_t kSymFp4          = 221u;
-constexpr size_t kSymFitq         = 228u;
-constexpr size_t kSymTotal        = 245u;
+constexpr size_t kSymExl3A8       = 221u; /* EXL3 INT8-activation group (mandatory) */
+constexpr size_t kSymFp4          = 224u;
+constexpr size_t kSymFitq         = 231u;
+constexpr size_t kSymFitqA8       = 248u; /* FITQ INT8-activation group (mandatory) */
+constexpr size_t kSymTotal        = 251u;
 
 struct TempFile {
 	std::string path;
@@ -1220,7 +1223,7 @@ void test_hip_quant_registry()
 		CHECK(reg.launch_matmul(lc, fake_ptr(0x200u), 1u, gg_w, nullptr, fake_ptr(0x300u)) == -EINVAL);
 	}
 
-	/* Full load resolves 53 + 51 + 17 + 17 GGML, 20 + 18 MLX, 5 + 6 FP8, 30 EXL3, 6 FP4 and 16 FITQ = 239 quant symbols */
+	/* Full load resolves 53 + 51 + 17 + 17 GGML, 20 + 18 MLX, 5 + 6 FP8, 31 + 3 EXL3, 6 FP4 and 17 + 3 FITQ = 251 quant symbols */
 	MockLoader loader;
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
 	CHECK(loader.names.size() == kSymTotal);
@@ -1266,6 +1269,9 @@ void test_hip_quant_registry()
 	CHECK(loader.names[kSymExl3 + 3u] == "moe_down_weighted_reduce_exl3");
 	CHECK(loader.names[kSymExl3 + 4u] == "moe_grouped_gate_up_swiglu_exl3_wmma");
 	CHECK(loader.names[kSymExl3 + 5u] == "moe_grouped_down_exl3_wmma");
+	CHECK(loader.names[kSymExl3A8] == "matmul_exl3_wmma_a8");
+	CHECK(loader.names[kSymExl3A8 + 1u] == "moe_grouped_gate_up_swiglu_exl3_wmma_a8");
+	CHECK(loader.names[kSymExl3A8 + 2u] == "moe_grouped_down_exl3_wmma_a8");
 	CHECK(loader.names[kSymFp4] == "matmul_fp4_gemv");
 	CHECK(loader.names[kSymFp4 + 1u] == "matmul_fp4_wmma");
 	CHECK(loader.names[kSymFp4 + 2u] == "moe_gate_up_swiglu_fp4");
@@ -1290,6 +1296,9 @@ void test_hip_quant_registry()
 	CHECK(loader.names[kSymFitq + 14u] == "moe_grouped_down_fitq_wmma");
 	CHECK(loader.names[kSymFitq + 15u] == "fitq_rotate_out_grouped");
 	CHECK(loader.names[kSymFitq + 16u] == "moe_grouped_down_fitq_wmma_acc_i32");
+	CHECK(loader.names[kSymFitqA8] == "matmul_fitq_wmma_a8");
+	CHECK(loader.names[kSymFitqA8 + 1u] == "moe_grouped_gate_up_fitq_wmma_a8");
+	CHECK(loader.names[kSymFitqA8 + 2u] == "moe_grouped_down_fitq_wmma_a8");
 
 	cap.loader = &loader;
 
@@ -4775,8 +4784,15 @@ void test_hip_exl3_registry()
 		"moe_gate_up_swiglu_exl3_h4_mcg",
 		"moe_down_exl3_partial_h4_mcg",
 	};
+	static const char *const kExl3A8Symbols[3] = {
+		"matmul_exl3_wmma_a8",
+		"moe_grouped_gate_up_swiglu_exl3_wmma_a8",
+		"moe_grouped_down_exl3_wmma_a8",
+	};
 	for (size_t i = 0u; i < 31u; i++)
 		CHECK_EQ_STR(loader.names[kSymExl3 + i], kExl3Symbols[i]);
+	for (size_t i = 0u; i < 3u; i++)
+		CHECK_EQ_STR(loader.names[kSymExl3A8 + i], kExl3A8Symbols[i]);
 	{
 		std::vector<std::string> sorted = loader.names;
 		std::sort(sorted.begin(), sorted.end());
@@ -4992,6 +5008,33 @@ void test_hip_exl3_registry()
 		CHECK(cap.launches.empty());
 		CHECK(reg.launch_matmul(with_path(MatmulPath::Mpp), x_ptr, 7u, w0, nullptr, y_ptr) == 0); /* decode is never blocked */
 		CHECK(wmma_expect_launch(cap, "matmul_exl3_gemv", 2u, 7u, 128u, args0(7u)));
+
+		/* --fast-prefill: matrix-core prefill uses the generic INT8 kernel even for a hot (halves, codebook) combo;
+		 * decode shapes and an explicit Scalar request keep GEMV */
+		{
+			const HipWeight w1 = exl3_test_weight(kShapes[1], K, 256u, 0x1000u); /* 4 halves Mcg: h4_mcg */
+			auto args1 = [&](uint32_t n) -> std::vector<uint64_t> {
+				std::vector<uint64_t> a = {0xA000u, 0x1000u, 0x1100u, 0x1200u, dummy_p, 0xC000u, n, K, 256u};
+				exl3_append(a, exl3_words(w1));
+				a.push_back(0u);
+				return a;
+			};
+			HipQuantLaunchCtx fp_lc = lc;
+			fp_lc.fast_prefill_min_tokens = kFastPrefillMinTokens;
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(fp_lc, x_ptr, 64u, w1, nullptr, y_ptr) == 0);
+			CHECK(wmma_expect_launch(cap, "matmul_exl3_wmma_a8", 2u, 1u, 128u, args1(64u)));
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(fp_lc, x_ptr, 7u, w1, nullptr, y_ptr) == 0);
+			CHECK(wmma_expect_launch(cap, "matmul_exl3_gemv_h4_mcg", 2u, 7u, 128u, args1(7u)));
+			fp_lc.matmul_path = MatmulPath::Scalar;
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(fp_lc, x_ptr, 64u, w1, nullptr, y_ptr) == 0);
+			CHECK(wmma_expect_launch(cap, "matmul_exl3_gemv_h4_mcg", 2u, 64u, 128u, args1(64u)));
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc, x_ptr, 64u, w1, nullptr, y_ptr) == 0);
+			CHECK(wmma_expect_launch(cap, "matmul_exl3_wmma_h4_mcg", 2u, 1u, 128u, args1(64u)));
+		}
 
 		/* Guards: zero rows, null buffers, weights the validator rejects */
 		cap.launches.clear();
@@ -5219,6 +5262,53 @@ void test_hip_exl3_registry()
 			CHECK_EQ(cap.launches[0].gy, max_tiles);
 		}
 
+		/* --fast-prefill swaps in the INT8-activation kernels (same ABI); without it the FP16 kernels stay */
+		{
+			HipQuantLaunchCtx fp_lc = lc;
+			fp_lc.fast_prefill_min_tokens = kFastPrefillMinTokens;
+			fp_lc.forward_tokens    = kFastPrefillMinTokens;
+			cap.sig                 = kSigExl3GroupGU;
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(fp_lc, sorted_x, g, u, false, tile_map, tile_cnt, act, max_tiles,
+							     d_model, d_ff) == 0);
+			CHECK(wmma_expect_launch(cap, "moe_grouped_gate_up_swiglu_exl3_wmma_a8", d_ff / 128u, max_tiles, 128u,
+						 gu_args(g, u, false, d_ff)));
+			cap.sig = kSigExl3GroupDn;
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_down(fp_lc, act, d, tile_map, tile_cnt, out, max_tiles, d_ff, d_model) == 0);
+			CHECK(wmma_expect_launch(cap, "moe_grouped_down_exl3_wmma_a8", d_model / 128u, max_tiles, 128u,
+						 dn_args(d, d_model)));
+
+			HipMoeL3AccCtx l3{};
+			l3.acc_i32              = wmma_ptr(0xB000u);
+			l3.ovf_log              = wmma_ptr(0xC000u);
+			l3.ovf_count            = wmma_ptr(0xD000u);
+			l3.sorted_tok_idx       = wmma_ptr(0xE000u);
+			l3.sorted_weights       = wmma_ptr(0xF000u);
+			l3.n_tokens             = 8u;
+			l3.top_k                = 2u;
+			l3.is_device_local_vram = true;
+			bool consumed           = false;
+			fp_lc.moe_l3_acc          = &l3;
+			fp_lc.moe_l3_acc_consumed = &consumed;
+			cap.sig                   = "pppppppppppuuuuuuuuqqq";
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_down(fp_lc, act, d, tile_map, tile_cnt, out, max_tiles, d_ff, d_model) == 0);
+			CHECK(consumed);
+			CHECK_EQ(cap.launches.size(), 1u);
+			/* the L3 accumulating down kernel has no INT8 variant: it stays on FP16 under --fast-prefill */
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_exl3_wmma_acc_i32");
+
+			/* A verify- or decode-sized forward stays on FP16 even under --fast-prefill */
+			fp_lc.forward_tokens = kFastPrefillMinTokens - 1u;
+			cap.sig = kSigExl3GroupGU;
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(fp_lc, sorted_x, g, u, false, tile_map, tile_cnt, act, max_tiles,
+							     d_model, d_ff) == 0);
+			CHECK(wmma_expect_launch(cap, "moe_grouped_gate_up_swiglu_exl3_wmma", d_ff / 128u, max_tiles, 128u,
+						 gu_args(g, u, false, d_ff)));
+		}
+
 		/* padded d_ff = 200 (N_pad = 256), then fused gate + up and a 3-block down */
 		const HipExpertWeight g200 = exl3_test_expert(sg, d_model, 200u, 4u, 0x2000u);
 		const HipExpertWeight u200 = exl3_test_expert(su, d_model, 200u, 4u, 0x3000u);
@@ -5320,6 +5410,7 @@ void test_hip_exl3_registry()
 			if (s.fn_gemv || s.fn_wmma || s.fn_moe_gu || s.fn_moe_down || s.fn_moe_grouped_gu_wmma ||
 			    s.fn_moe_grouped_down_wmma || s.fn_gemv_splitk || s.fn_splitk_reduce ||
 			    s.fn_moe_down_partial || s.fn_moe_down_reduce || s.fn_moe_grouped_down_acc_i32 ||
+			    s.fn_wmma_a8 || s.fn_moe_grouped_gu_wmma_a8 || s.fn_moe_grouped_down_wmma_a8 ||
 			    s.scratch_dev || s.scratch_bytes != 0u)
 				return false;
 			for (uint32_t i = 0u; i < kExl3HipHotCombos; i++) {
@@ -5332,9 +5423,11 @@ void test_hip_exl3_registry()
 		Exl3HipState st{};
 		MockLoader   ok;
 		CHECK(ops.load_functions(&st, &ok, mock_get_fn, nullptr) == 0);
-		CHECK(ok.names.size() == 31u);
+		CHECK(ok.names.size() == 34u);
 		for (size_t i = 0u; i < 31u; i++)
 			CHECK_EQ_STR(ok.names[i], kExl3Symbols[i]);
+		for (size_t i = 0u; i < 3u; i++)
+			CHECK_EQ_STR(ok.names[31u + i], kExl3A8Symbols[i]);
 		auto handle = [](uintptr_t i) -> hipFunction_t { return reinterpret_cast<hipFunction_t>(i); };
 		CHECK(st.fn_gemv == handle(1u));
 		CHECK(st.fn_wmma == handle(2u));
@@ -5349,13 +5442,35 @@ void test_hip_exl3_registry()
 		CHECK(st.fn_moe_grouped_down_acc_i32 == handle(11u));
 		CHECK(st.spec[0].fn_gemv == handle(12u));
 		CHECK(st.spec[3].fn_moe_down_partial == handle(31u));
-		for (int slot = 0; slot < 31; slot++) {
+		CHECK(st.fn_wmma_a8 == handle(32u));
+		CHECK(st.fn_moe_grouped_gu_wmma_a8 == handle(33u));
+		CHECK(st.fn_moe_grouped_down_wmma_a8 == handle(34u));
+		for (int slot = 0; slot < 34; slot++) { /* the 3 `_a8` symbols (31..33) are mandatory like the rest */
 			MockLoader   fl;
 			Exl3HipState again = st; /* a previously loaded table must not survive a failed reload */
 			fl.fail_at         = slot;
 			CHECK(ops.load_functions(&again, &fl, mock_get_fn, nullptr) == -ENOENT);
 			CHECK(fl.names.size() == static_cast<size_t>(slot));
 			CHECK(empty(again));
+		}
+		/* --fast-prefill takes the INT8 kernel only for prompt-sized batches (the handles index ok.names) */
+		{
+			HipQuantLaunchCtx fp_lc = lc;
+			fp_lc.fast_prefill_min_tokens = kFastPrefillMinTokens;
+			cap.names               = &ok.names;
+			cap.sig                 = kSigExl3Dense;
+			const HipWeight w       = exl3_test_weight(kShapes[2], 256u, 256u, 0x1000u);
+			for (uint32_t n : {kFastPrefillMinTokens - 1u, 17u, 8u}) {
+				cap.launches.clear();
+				CHECK(ops.launch_matmul(&st, fp_lc, x_ptr, n, w, nullptr, y_ptr) == 0);
+				CHECK_EQ(cap.launches.size(), 1u);
+				CHECK_EQ_STR(cap.launches[0].name, "matmul_exl3_wmma");
+			}
+			cap.launches.clear();
+			CHECK(ops.launch_matmul(&st, fp_lc, x_ptr, kFastPrefillMinTokens, w, nullptr, y_ptr) == 0);
+			CHECK_EQ(cap.launches.size(), 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "matmul_exl3_wmma_a8");
+			cap.names = &loader.names;
 		}
 		ops.reset(&st, nullptr);
 		CHECK(empty(st));
@@ -6072,6 +6187,13 @@ void test_hip_fitq_registry()
 		"moe_grouped_down_fitq_wmma_acc_i32",
 	};
 
+	/* INT8-activation group (--fast-prefill), requested after the 17 base symbols (mandatory). */
+	static const char *const kFitqA8Symbols[3] = {
+		"matmul_fitq_wmma_a8",
+		"moe_grouped_gate_up_fitq_wmma_a8",
+		"moe_grouped_down_fitq_wmma_a8",
+	};
+
 	struct MockLoader {
 		std::vector<std::string> names;
 		int                      fail_at = -1;
@@ -6177,6 +6299,12 @@ void test_hip_fitq_registry()
 			sig = "pppppqq" "uu";
 		else if (name == "moe_grouped_down_fitq_wmma_acc_i32")
 			sig = "pppppppppp" "qq" "uuuuuuu";
+		else if (name == "matmul_fitq_wmma_a8")
+			sig = "pppppuuuuuuuuuu";
+		else if (name == "moe_grouped_gate_up_fitq_wmma_a8")
+			sig = "pppppppppqqqq" "uuuuuuuuuuuu";
+		else if (name == "moe_grouped_down_fitq_wmma_a8")
+			sig = "ppppppqq" "uuuuuu";
 
 		FitqLaunchRec rec;
 		rec.name   = name;
@@ -6466,19 +6594,35 @@ void test_hip_fitq_registry()
 			       !s.fn_rotate_in_grouped && !s.fn_moe_grouped_gu_wmma &&
 			       !s.fn_moe_grouped_gu_epilogue && !s.fn_moe_grouped_down_wmma &&
 			       !s.fn_rotate_out_grouped && !s.fn_moe_grouped_down_acc_i32 &&
+			       !s.fn_wmma_a8 && !s.fn_moe_grouped_gu_wmma_a8 && !s.fn_moe_grouped_down_wmma_a8 &&
 			       !s.scratch_dev && s.scratch_bytes == 0u && !s.has_dev_ops;
 		};
 		FitqHipState st{};
 		MockLoader   ok;
 		CHECK(ops.load_functions(&st, &ok, mock_get_fn, nullptr) == 0);
-		CHECK(ok.names.size() == 17u);
+		CHECK(ok.names.size() == 20u);
 		for (size_t i = 0u; i < 17u; i++)
 			CHECK_EQ_STR(ok.names[i], kFitqSymbols[i]);
+		for (size_t i = 0u; i < 3u; i++)
+			CHECK_EQ_STR(ok.names[17u + i], kFitqA8Symbols[i]);
+		auto handle = [](uintptr_t i) -> hipFunction_t { return reinterpret_cast<hipFunction_t>(i); };
+		CHECK(st.fn_wmma_a8 == handle(18u));
+		CHECK(st.fn_moe_grouped_gu_wmma_a8 == handle(19u));
+		CHECK(st.fn_moe_grouped_down_wmma_a8 == handle(20u));
 		for (int slot = 0; slot < 17; slot++) {
 			MockLoader fl;
 			fl.fail_at = slot;
 			CHECK(ops.load_functions(&st, &fl, mock_get_fn, nullptr) == -ENOENT);
 			CHECK(fitq_empty(st));
+		}
+		/* The INT8-activation group is mandatory: a missing `_a8` symbol fails the load like any base symbol */
+		for (int slot = 17; slot < 20; slot++) {
+			MockLoader   fl;
+			FitqHipState again = st;
+			fl.fail_at         = slot;
+			CHECK(ops.load_functions(&again, &fl, mock_get_fn, nullptr) == -ENOENT);
+			CHECK(fl.names.size() == static_cast<size_t>(slot));
+			CHECK(fitq_empty(again));
 		}
 		ops.reset(&st, nullptr);
 		CHECK(fitq_empty(st));
@@ -6739,6 +6883,27 @@ void test_hip_fitq_registry()
 		CHECK(cap.launches.size() == 1u);
 		CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_gemv");
 		CHECK(cap.launches[0].gy == 16u);
+
+		/* 5b1. --fast-prefill picks the INT8-activation kernel only for prompt-sized batches (>= kFastPrefillMinTokens
+		 *      rows); speculative-verify, batched-decode and decode shapes keep FP16 / GEMV */
+		{
+			HipQuantLaunchCtx lc_fast = lc;
+			lc_fast.fast_prefill_min_tokens = kFastPrefillMinTokens;
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc_fast, fptr(0x21000u), kFastPrefillMinTokens, w0, fptr(0x23000u), fptr(0x22000u)) == 0);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_wmma_a8");
+			CHECK(cap.launches[0].args[3] == uptr(0x23000u) && cap.launches[0].args[14] == 1u);
+			for (uint32_t n : {kFastPrefillMinTokens - 1u, 17u, 8u}) {
+				cap.launches.clear();
+				CHECK(reg.launch_matmul(lc_fast, fptr(0x21000u), n, w0, nullptr, fptr(0x22000u)) == 0);
+				CHECK(cap.launches.size() == 1u);
+				CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_wmma");
+			}
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc_fast, fptr(0x21000u), 4u, w0, nullptr, fptr(0x22000u)) == 0);
+			CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_gemv");
+		}
 
 		/* 5b2. Plain8, Int8Row, and PackedRow dense matmul dispatch */
 		{
@@ -7413,6 +7578,27 @@ void test_hip_fitq_registry()
 			CHECK(!consumed);
 			CHECK(cap.launches.empty());
 			cap.fail_name.clear();
+
+			/* --fast-prefill selects the INT8-activation kernels for prompt-sized forwards only; the default stays on FP16 */
+			lc_l3.fast_prefill_min_tokens = kFastPrefillMinTokens;
+			lc_l3.forward_tokens = kFastPrefillMinTokens - 1u;
+			CHECK(grouped_down(eg, &l3) == 0);
+			CHECK(consumed);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_fitq_wmma_acc_i32");
+			CHECK(grouped_down(eg, nullptr) == 0);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_fitq_wmma");
+			lc_l3.forward_tokens = kFastPrefillMinTokens;
+			CHECK(grouped_down(eg, &l3) == 0);
+			CHECK(consumed);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_fitq_wmma_acc_i32"); /* no INT8 accumulating kernel */
+			CHECK(grouped_down(eg, nullptr) == 0);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_fitq_wmma_a8");
+			lc_l3.fast_prefill_min_tokens = 0u;
+			lc_l3.forward_tokens = 0u;
 		}
 	}
 
@@ -12472,6 +12658,7 @@ void test_hip_head_screen(const std::string &mock_lib_path,
 		CHECK(hip != nullptr);
 		hip->set_head_screen_mode(HeadScreenMode::Auto);
 		CHECK(hip->load_model(small_gguf, small_cfg, 0u, small_cfg.n_layers, true, true) == 0);
+		hip->prepare_head_screen(0u);
 		CHECK(hip->alloc_state(8u) == 0);
 		int32_t tok = 1;
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
@@ -12499,8 +12686,15 @@ void test_hip_head_screen(const std::string &mock_lib_path,
 		CHECK(hip != nullptr);
 		hip->set_head_screen_mode(HeadScreenMode::Auto);
 		CHECK(hip->load_model(big_gguf, big_cfg, 0u, big_cfg.n_layers, true, true) == 0);
+		/* load_model only stages the index; nothing is uploaded until the engine calls prepare_head_screen. */
+		const int h2d_after_load = st->h2d_memcpy_count;
+		hip->prepare_head_screen(0u);
 		/* 6 uploaded HeadScreen device buffers (codes4, scales4, enorm4, codes2, scales2, enorm6). */
-		CHECK(st->h2d_memcpy_count >= 6);
+		CHECK(st->h2d_memcpy_count >= h2d_after_load + 6);
+		/* A second call is a no-op: the staged index is consumed once. */
+		const int h2d_after_build = st->h2d_memcpy_count;
+		hip->prepare_head_screen(0u);
+		CHECK(st->h2d_memcpy_count == h2d_after_build);
 		CHECK(hip->alloc_state(8u) == 0);
 
 		int32_t tok = 3;
@@ -12579,6 +12773,31 @@ void test_hip_head_screen(const std::string &mock_lib_path,
 	}
 	CHECK(get_state()->active_allocs == 0);
 
+	/* 3b. A failing HeadScreen launch disables the index and reports -ENOTSUP so the dense head runs instead */
+	{
+		reset_state();
+		mock_hip_state *st = get_state();
+		st->total_vram_bytes   = 512ULL << 20;
+		st->copy_skip_h2d_data = 1;
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		hip->set_head_screen_mode(HeadScreenMode::Auto);
+		CHECK(hip->load_model(big_gguf, big_cfg, 0u, big_cfg.n_layers, true, true) == 0);
+		hip->prepare_head_screen(0u);
+		CHECK(hip->alloc_state(8u) == 0);
+		int32_t tok = 3;
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		CHECK(hip->run_layer_range(0u, big_cfg.n_layers, 0u, 1u) == 0);
+		st->fail_launch_after = 2; /* rmsnorm and head_screen_4b launch, head_screen_mark_topk fails */
+		CompactLogitRow row{};
+		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 1u, &row) == -ENOTSUP);
+		st->fail_launch_after = -1;
+		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 1u, &row) == -ENOTSUP); /* stays disabled */
+		std::vector<float> full_logits(big_cfg.vocab_size, 0.0f);
+		CHECK(hip->final_norm_and_lm_head(1u, true, full_logits.data()) == 0);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
 	/* 4. Disabled before load_model skips upload and falls back cleanly */
 	{
 		reset_state();
@@ -12589,6 +12808,7 @@ void test_hip_head_screen(const std::string &mock_lib_path,
 		CHECK(hip != nullptr);
 		hip->set_head_screen_mode(HeadScreenMode::Off);
 		CHECK(hip->load_model(big_gguf, big_cfg, 0u, big_cfg.n_layers, true, true) == 0);
+		hip->prepare_head_screen(0u);
 		CHECK(hip->alloc_state(8u) == 0);
 		int32_t tok = 1;
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
@@ -12610,6 +12830,7 @@ void test_hip_head_screen(const std::string &mock_lib_path,
 		CHECK(hip != nullptr);
 		hip->set_head_screen_mode(HeadScreenMode::On);
 		CHECK(hip->load_model(big_gguf, big_cfg, 0u, big_cfg.n_layers, true, true) == 0);
+		hip->prepare_head_screen(0u);
 		CHECK(hip->alloc_state(8u) == 0);
 		int32_t tok = 1;
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
@@ -12639,6 +12860,7 @@ void test_hip_head_screen(const std::string &mock_lib_path,
 			CHECK(hip != nullptr);
 			hip->set_head_screen_mode(modes[mi]);
 			CHECK(hip->load_model(small_gguf, small_cfg, 0u, small_cfg.n_layers, true, true) == 0);
+			hip->prepare_head_screen(0u);
 			h2d_by_mode[mi] = st->h2d_memcpy_count;
 			CHECK(hip->alloc_state(8u) == 0);
 			int32_t tok = 1;
@@ -12682,6 +12904,7 @@ void test_hip_head_screen(const std::string &mock_lib_path,
 			sl.load_mtp = true;
 			if (hip->load_model(mtp_gguf, mtp_cfg, 0u, layer_end, true, true, sl) != 0)
 				return false;
+			hip->prepare_head_screen(0u);
 			out = st->h2d_memcpy_count;
 			return true;
 		};
@@ -13271,10 +13494,9 @@ void test_hip_dflash2(const std::string &mock_lib_path,
 /*
  * DFlash2 on an mHC (Qwen4Exp, hc_mult = 4) target: tap L is the d_model-wide hc_attn readout (mixed_out) at the entry of
  * layer L + 1, as upstream SGLang captures it. The capture kernel therefore reads the buffer the attention-stage pre-mix of
- * layer L + 1 just wrote, before that layer's FFN-stage mix: the single-launch mhc_pre_mix_fused up to 16 rows, the
- * multi-launch fallback ending in mhc_mix_gated above it. The last layer cannot be tapped; a checkpoint cut for the
- * stream-concatenated residual is refused; the draft pass never touches the hyper-connection kernels; and a sidecar
- * checkpoint drafts through the target's d_model-wide embedding and lm_head.
+ * layer L + 1 just wrote, before that layer's FFN-stage mix: the multi-launch pre-mix ending in mhc_mix_gated. The last
+ * layer cannot be tapped; a checkpoint cut for the stream-concatenated residual is refused; the draft pass never touches
+ * the hyper-connection kernels; and a sidecar checkpoint drafts through the target's d_model-wide embedding and lm_head.
  */
 void test_hip_dflash2_mhc_target(const std::string &mock_lib_path,
 				 const std::string &hsaco_path,
@@ -13288,9 +13510,6 @@ void test_hip_dflash2_mhc_target(const std::string &mock_lib_path,
 	CHECK(register_dflash2_signatures(set_sig));
 	/* xn, gate, mixed_out, n_tokens, hc_mult, d_model */
 	CHECK(set_sig("mhc_mix_gated", "pppuuu") == 0);
-	/* res_hc, x_elem_offset, norm_w, down, inject, up, mixed_out, inject_out, n_tokens, hc_mult, d_model, low_rank, eps,
-	 * is_fused, has_inject, down_kind, inject_kind, up_kind */
-	CHECK(set_sig("mhc_pre_mix_fused", "puppppppuuuufuuuuu") == 0);
 
 	TempFile tf;
 	write_minimal_qwen4exp_mhc_trunk_gguf(tf, 4u, 3u);
@@ -13312,16 +13531,13 @@ void test_hip_dflash2_mhc_target(const std::string &mock_lib_path,
 
 	/*
 	 * A slot-0 forward of `rows` prompt tokens over all three four-stream layers with both taps armed: one capture per tap
-	 * layer, of the hc_attn readout. The pre-mix is mhc_pre_mix_fused (readout = its mixed_out, argument 6) when `fused`, else
-	 * the multi-launch fallback whose last launch mhc_mix_gated writes the readout (argument 2). Either way the capture
-	 * kernel reads the very buffer the attention-stage pre-mix of layer L + 1 just wrote, and no launch of the other pre-mix
-	 * kernel is made.
+	 * layer, of the hc_attn readout. The pre-mix's last launch, mhc_mix_gated, writes the readout (argument 2), and the
+	 * capture kernel reads that very buffer right after the attention-stage pre-mix of layer L + 1.
 	 */
-	auto check_tapped_forward = [&](ComputeBackend &hip, mock_hip_state *st, uint32_t rows, bool fused) {
-		const char *mix       = fused ? "mhc_pre_mix_fused" : "mhc_mix_gated";
-		const char *other_mix = fused ? "mhc_mix_gated" : "mhc_pre_mix_fused";
-		const int   mix_args  = fused ? 18 : 6;
-		const int   out_arg   = fused ? 6 : 2;
+	auto check_tapped_forward = [&](ComputeBackend &hip, mock_hip_state *st, uint32_t rows) {
+		const char *mix       = "mhc_mix_gated";
+		const int   mix_args  = 6;
+		const int   out_arg   = 2;
 		std::vector<int32_t> prompt(rows);
 		for (uint32_t i = 0u; i < rows; i++)
 			prompt[i] = static_cast<int32_t>(1u + i % 15u);
@@ -13334,7 +13550,6 @@ void test_hip_dflash2_mhc_target(const std::string &mock_lib_path,
 		uint64_t last_mix_out = 0u;
 		for (int i = 0; i < st->launch_log_count; i++) {
 			const mock_hip_launch_record &r = st->launch_log[i];
-			CHECK(std::strcmp(r.name, other_mix) != 0);
 			if (std::strcmp(r.name, mix) == 0) {
 				CHECK_EQ(r.n_args, mix_args);
 				last_mix_out = r.args[out_arg];
@@ -13391,7 +13606,7 @@ void test_hip_dflash2_mhc_target(const std::string &mock_lib_path,
 			CHECK(hip->set_hidden_tap_layers({0u, 1u}) == 0);
 
 			/* The slot-0 forward over the four-stream target: one capture per tap layer, of the hc_attn readout. */
-			check_tapped_forward(*hip, st, 6u, /*fused=*/true);
+			check_tapped_forward(*hip, st, 6u);
 			CHECK(hip->commit_dflash2_taps(6u) == 0);
 
 			/* The draft pass runs the drafter's own plain-residual layers: no hyper-connection kernel, one D2H copy of tokens. */
@@ -13431,7 +13646,7 @@ void test_hip_dflash2_mhc_target(const std::string &mock_lib_path,
 	CHECK(get_state()->active_allocs == 0);
 	CHECK(get_state()->free_while_async_pending == 0);
 
-	/* A prefill-sized chunk (more than 16 rows) takes the multi-launch pre-mix: the taps read the readout of its mhc_mix_gated. */
+	/* A prefill-sized chunk (more than 16 rows) taps the same mhc_mix_gated readout. */
 	reset_state();
 	{
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
@@ -13441,7 +13656,7 @@ void test_hip_dflash2_mhc_target(const std::string &mock_lib_path,
 		std::string err;
 		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) == 0);
 		CHECK(hip->set_hidden_tap_layers({0u, 1u}) == 0);
-		check_tapped_forward(*hip, get_state(), 20u, /*fused=*/false);
+		check_tapped_forward(*hip, get_state(), 20u);
 	}
 	CHECK(get_state()->active_allocs == 0);
 	CHECK(get_state()->free_while_async_pending == 0);
@@ -15133,55 +15348,6 @@ void run_tests(const std::string &mock_lib_path)
 	test_hip_mla(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_glm5(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 
-	/* 18. Single-launch fused mHC pre-mix (n_tokens <= 16) vs multi-launch fallback (n_tokens > 16) */
-	{
-		TempFile mhc_tf;
-		write_minimal_qwen4exp_ple_qsa_gguf(mhc_tf, 64u);
-		GgufFile    mhc_gguf;
-		ModelConfig mhc_cfg;
-		CHECK(mhc_gguf.open(mhc_tf.path) == 0);
-		CHECK(mhc_gguf.parse_model_config(mhc_cfg) == 0);
-		reset_state();
-		auto hip = create_hip_backend(mock_lib_path, elf_hsaco.path);
-		CHECK(hip != nullptr);
-		CHECK(hip->load_model(mhc_gguf, mhc_cfg, 0u, 1u, true, true) == 0);
-		CHECK(hip->alloc_state_paged(KvPoolConfig{64u, 1u, 64u, KvCacheType::F16, KvCacheType::F16}) == 0);
-		auto *s = get_state();
-
-		/* Decode M=1: hc_attn + hc_ffn + hc_head each fuse into 1 mhc_pre_mix_fused launch. */
-		const int32_t tok1[1] = {5};
-		std::vector<float> logits(mhc_cfg.vocab_size, 0.0f);
-		s->launch_log_count = 0;
-		CHECK(hip->set_ple_tokens_slot(0u, tok1, 0u, 1u) == 0);
-		CHECK(hip->embed_tokens(tok1, 1u) == 0);
-		CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, 1u) == 0);
-		CHECK(hip->final_norm_and_lm_head(1u, true, logits.data()) == 0);
-		const auto launches_m1 = host_launches(s);
-		CHECK_EQ(count_kernel(launches_m1, "mhc_pre_mix_fused"), 3);
-		CHECK_EQ(count_kernel(launches_m1, "mhc_split_scale_silu"), 0);
-		CHECK_EQ(count_kernel(launches_m1, "mhc_mix_gated"), 0);
-
-		/* Verify M=8: still uses fused 1-launch mHC path. */
-		const int32_t tok8[8] = {5, 6, 7, 8, 9, 10, 11, 12};
-		s->launch_log_count = 0;
-		CHECK(hip->set_ple_tokens_slot(0u, tok8, 1u, 8u) == 0);
-		CHECK(hip->embed_tokens(tok8, 8u) == 0);
-		CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 1u, 8u) == 0);
-		const auto launches_m8 = host_launches(s);
-		CHECK_EQ(count_kernel(launches_m8, "mhc_pre_mix_fused"), 2);
-		CHECK_EQ(count_kernel(launches_m8, "mhc_mix_gated"), 0);
-
-		/* Prefill M=20 (> 16): falls back cleanly to multi-launch WMMA path. */
-		std::vector<int32_t> tok20(20u, 5);
-		s->launch_log_count = 0;
-		CHECK(hip->set_ple_tokens_slot(0u, tok20.data(), 9u, 20u) == 0);
-		CHECK(hip->embed_tokens(tok20.data(), 20u) == 0);
-		CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 9u, 20u) == 0);
-		const auto launches_m20 = host_launches(s);
-		CHECK_EQ(count_kernel(launches_m20, "mhc_pre_mix_fused"), 0);
-		CHECK_EQ(count_kernel(launches_m20, "mhc_mix_gated"), 2);
-	}
-
 	/* 19. L3-pinned device-local atomic MoE combine (M <= 32, d_model >= 512) vs M > 32 fallback */
 	{
 		/* Construct a 1-layer MoE GGUF with d_model=512, d_ff_exp=128, overlaid with EXL3 experts. */
@@ -15377,7 +15543,7 @@ void run_tests(const std::string &mock_lib_path)
 		auto hip = create_hip_backend(mock_lib_path, elf_hsaco.path);
 		CHECK(hip != nullptr);
 		CHECK(hip->load_model(l3_store, l3_cfg, 0u, 1u, true, true) == 0);
-		CHECK(hip->alloc_state_paged(KvPoolConfig{128u, 1u, 64u, KvCacheType::F16, KvCacheType::F16}) == 0);
+		CHECK(hip->alloc_state_paged(KvPoolConfig{128u, 1u, 128u, KvCacheType::F16, KvCacheType::F16}) == 0);
 		auto *s = get_state();
 
 		/* M=8 and M=16 (<= 32): use L3-pinned device-local atomic combine path */
@@ -15407,6 +15573,49 @@ void run_tests(const std::string &mock_lib_path)
 			CHECK_EQ(count_kernel(launches, "moe_reset_ovf_count"), 0);
 			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma"), 1);
 			CHECK_EQ(count_kernel(launches, "moe_ungroup_weighted_reduce"), 1);
+		}
+
+		/*
+		 * --fast-prefill reaches the handlers through HipBackend::set_fast_prefill: the INT8-activation grouped
+		 * kernels run only from the backend's token threshold up (token rows, not routed rows); verify and
+		 * batched-decode widths below it and the default (threshold 0) stay on the FP16 kernels.
+		 */
+		{
+			std::vector<NodeView> launches;
+			auto run_forward = [&](uint32_t m) {
+				std::vector<int32_t> toks(m, 3);
+				s->launch_log_count = 0;
+				CHECK(hip->embed_tokens(toks.data(), m) == 0);
+				CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, m) == 0);
+				launches = host_launches(s);
+			};
+			auto expect_a8 = [&](bool a8) {
+				CHECK_EQ(count_kernel(launches, "moe_grouped_gate_up_swiglu_exl3_wmma_a8"), a8 ? 1 : 0);
+				CHECK_EQ(count_kernel(launches, "moe_grouped_gate_up_swiglu_exl3_wmma"), a8 ? 0 : 1);
+				CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma_a8"), a8 ? 1 : 0);
+			};
+			hip->set_fast_prefill(kFastPrefillMinTokens);
+			for (uint32_t m : {kWmmaMinTokens, 16u, 17u, kFastPrefillMinTokens - 1u}) {
+				run_forward(m);
+				expect_a8(false);
+				CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma") +
+						 count_kernel(launches, "moe_grouped_down_exl3_wmma_acc_i32"), 1);
+			}
+			run_forward(kFastPrefillMinTokens);
+			expect_a8(true);
+			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma"), 0);
+			/* A scheduler with a wide verify window raises the threshold: 64 rows stay FP16, 100 rows take INT8 */
+			hip->set_fast_prefill(100u);
+			run_forward(kFastPrefillMinTokens);
+			expect_a8(false);
+			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma"), 1);
+			run_forward(100u);
+			expect_a8(true);
+			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma"), 0);
+			hip->set_fast_prefill(0u);
+			run_forward(100u);
+			expect_a8(false);
+			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma"), 1);
 		}
 
 		/*

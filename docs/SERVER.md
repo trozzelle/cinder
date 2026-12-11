@@ -31,13 +31,14 @@ Common server flags:
 | `--cors-origin <origins>` | `$CINDER_CORS_ORIGIN` or loopback only | Allowed CORS origin(s) for `/v1/*`: `*` or comma-separated `http(s)` origins. Never applies to `/scope/*`. |
 | `--max-batch-size <N>` | `4` (`1` for `prefill-decode`) | Concurrent batch slots (`1..16`). |
 | `--max-queue <N>` | `16` | Maximum queued HTTP requests before returning `503`. |
-| `--context-len <N>` | `4096` | KV cache context length per sequence. |
+| `--context-len <N>` | `4096` | KV cache context length per sequence. `auto` (or `0`) sizes it to the free memory and fails to start with the planner's reason if no context fits. |
 | `--kv-type <type>` | `f16` | KV cache format for K and V (`f16`, `q8_0`, `q4_0`); override individually with `--kv-type-k` / `--kv-type-v`. |
 | `--kv-pool-tokens <N>` | `0` (auto) | Paged KV pool capacity per backend in tokens. |
 | `--draft-mode <mode>` | `external` | Speculative drafter (`external`, `mtp`, `dflash2`). `dflash2` needs `--dflash2-model <dir>` and the same CPU or R9700 HIP device for `--draft-gpu` and `--target-gpu`. |
-| `--draft-hybrid-agree <N>` | `1` | Prompt-copy tokens that must agree with the neural drafts before a copied continuation (up to 16 tokens) is verified instead (`0` = any longer copy). Applies to `mtp` and `dflash2`. |
+| `--draft-hybrid-agree <N>` | `1` | Prompt-copy tokens that must agree with the neural drafts before a copied continuation (up to 16 tokens) is verified instead (`0` = any longer copy). Applies to `mtp` and `dflash2`; on by default when draft and target share a GPU, and giving the flag turns it on for cross-GPU speculation. |
 | `--no-prompt-copy` | off | Disable hybrid prompt-copy lookup for `mtp` and `dflash2` speculation. |
 | `--head-screen <mode>` | `auto` | Exact screened LM head on R9700 HIP (`auto`, `on`, `off`); `auto` enables it for vocabularies of at least 65,536 tokens. |
+| `--fast-prefill` | off | Experimental: lossy 8-bit activations in R9700 HIP EXL3 and FITQ matrix kernels for prompt batches of 64 tokens or more. Replies can differ slightly; currently slower than the default on measured models. |
 | `--prefix-cache-slots <N>` | `4` | Host-RAM prefix cache snapshots (`0` disables). |
 | `--prefix-cache-mb <M>` | `4096` | Host-RAM prefix cache cap in MiB. |
 | `--prefix-cache-disk-mb <M>` | `0` (off) | Opt-in persistent SSD prefix cache cap in MiB (`0` disables). See [Persistent SSD Prefix Cache](#persistent-ssd-prefix-cache). |
@@ -153,6 +154,8 @@ temperature = 0.6
 ```
 
 Requests targeting `coder:fast` or `qwen-coder:fast` route to the already-loaded `coder` child and overlay omitted sampling/thinking fields without reloading weights.
+
+Router models accept `draft_mode = "external"` or `"mtp"`; DFlash2 (`--draft-mode dflash2`) is not supported in `router.toml` yet, so run it with a standalone `cinder serve`. Set the drafter with the `draft_mode`, `draft_model` and `mtp_model` keys: `extra_args` cannot carry `--draft-mode`, `--draft-model`, `--mtp-model` or `--dflash2-model`. Speculative placement (`--draft-gpu`, `--target-gpu`) still goes through `extra_args`.
 
 ### Router Endpoints & Lifecycle
 

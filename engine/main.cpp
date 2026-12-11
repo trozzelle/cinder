@@ -53,7 +53,8 @@ void print_usage(const char *prog)
 		"  --target-gpu <dev>          Target GPU for speculative (default: metal)\n"
 		"  --draft-tokens <K>          Draft tokens per speculative round (default: 4; dflash2: its block_size - 1)\n"
 		"  --draft-hybrid-agree <N>    Promote a prompt-copy continuation (up to 16 drafts, one verify pass) once its first N\n"
-		"                              tokens agree with the neural drafts (default: 1; 0 = whenever it is longer)\n"
+		"                              tokens agree with the neural drafts (default: 1; 0 = whenever it is longer).\n"
+		"                              On by default when draft and target share a GPU; setting it enables cross-GPU use\n"
 		"  --no-prompt-copy            Disable hybrid prompt-copy lookup for mtp / dflash2 speculation\n\n"
 		"Prompt & Sampling:\n"
 		"  --prompt <text>             Input prompt (default: \"Hello\")\n"
@@ -86,6 +87,7 @@ void print_usage(const char *prog)
 		"  --matmul-path <path>        Matmul path: auto | scalar | wmma | mpp (default: auto)\n"
 		"  --no-hip-graph              Disable HIP Graph decode capture on the HIP GPU (or CINDER_NO_HIP_GRAPH=1)\n"
 		"  --head-screen <mode>        HeadScreen exact top-k LM head: auto | on | off (default: auto)\n"
+		"  --fast-prefill              Lossy 8-bit activations in R9700 EXL3 / FITQ prefill matrix kernels (default: off)\n"
 		"  --hsaco <path>              Path to r9700_ops.hsaco (or CINDER_HSACO)\n"
 		"  --help / -h                 Show this help message\n",
 		prog ? prog : "cinder-infer");

@@ -3478,7 +3478,6 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 		}
 	}
 
-	const uint32_t chunk_cap  = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
 	const uint32_t target_end = (!slot.checkpoint_saved && slot.ckpt_target > slot.prompt_pos)
 					    ? slot.ckpt_target
 					    : prompt_len;
@@ -3492,6 +3491,13 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 				       pending_empty() &&
 				       preempted_.empty() &&
 				       !has_external_waiters);
+	/*
+	 * An auto-sized chunk (no explicit --prefill-chunk) only runs at full size while this slot is alone: with other
+	 * streams decoding, each step interleaves one chunk and one decode step, so the default chunk bounds their wait.
+	 */
+	const uint32_t chunk_cap = (!eng_.opts_.prefill_chunk_explicit && !solo_uncontended)
+					   ? std::max<uint32_t>(1u, std::min(eng_.opts_.prefill_chunk, kDefaultPrefillChunk))
+					   : std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
 	const bool use_pd_prefill = (eng_.opts_.mode == ExecMode::PrefillDecode);
 	const bool ls_two_segments = !eng_.cfg_.is_inkling2() ||
 				     (eng_.inkling2_segments_.size() == 2u &&
@@ -4973,7 +4979,10 @@ int DualGpuEngine::ExecState::score_sequence(const std::vector<int32_t> &all_tok
 	}
 
 	const uint32_t top_k      = std::min<uint32_t>(opts.top_k, std::min<uint32_t>(10u, vocab));
-	const uint32_t chunk_cap  = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
+	/* Every scored row returns full-vocabulary logits, so an auto-sized prefill chunk is not taken here. */
+	const uint32_t chunk_cap  = eng_.opts_.prefill_chunk_explicit
+					    ? std::max<uint32_t>(1u, eng_.opts_.prefill_chunk)
+					    : std::max<uint32_t>(1u, std::min(eng_.opts_.prefill_chunk, kDefaultPrefillChunk));
 	const bool     dual_kv    = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
 	const uint32_t n_scored   = feed_len - opts.score_start_pos;
 	out.target_ids.reserve(n_scored);

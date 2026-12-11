@@ -511,7 +511,7 @@ size_t align16(size_t n)
 	return (n + 15u) & ~size_t{15u};
 }
 
-/* Read a regular non-symlink sidecar file under O_NOFOLLOW with bounded size. */
+/* Read a regular sidecar file (symlinks followed, e.g. Hugging Face cache snapshots) with bounded size. */
 int read_fitq_sidecar_file(const std::string &path,
 			   uint64_t max_bytes,
 			   bool &exists_out,
@@ -520,16 +520,13 @@ int read_fitq_sidecar_file(const std::string &path,
 {
 	exists_out = false;
 	out.clear();
-	const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+	const int fd = ::open(path.c_str(), O_RDONLY);
 	if (fd < 0) {
-		if (errno == ENOENT)
+		const int e = errno;
+		if (e == ENOENT)
 			return 0;
-		if (errno == ELOOP) {
-			set_err(err, "refusing symlink FITQ sidecar file: " + path);
-			return -EINVAL;
-		}
 		set_err(err, "failed to open FITQ sidecar file: " + path);
-		return -errno;
+		return -e;
 	}
 	exists_out = true;
 	struct stat st{};
@@ -586,6 +583,7 @@ void FitqStore::close()
 	dir_path_.clear();
 	cfg_ = ModelConfig{};
 	has_source_files_ = false;
+	payload_verified_ = false;
 	source_files_.clear();
 	recipes_.clear();
 	recipe_index_.clear();
@@ -611,6 +609,35 @@ int FitqStore::verify_source_file_if_listed(const std::string &filename,
 	return 0;
 }
 
+std::vector<std::string> FitqStore::folder_candidates(const std::string &dir_path)
+{
+	std::vector<std::string> found;
+	DIR *d = opendir(dir_path.c_str());
+	if (!d)
+		return found;
+	struct dirent *ent = nullptr;
+	while ((ent = readdir(d)) != nullptr) {
+		const std::string name(ent->d_name);
+		/* Dotfiles include AppleDouble `._x.fitq` resource forks written on exFAT/SMB volumes. */
+		if (name.empty() || name[0] == '.' || !ends_with(name, ".fitq"))
+			continue;
+		std::string full = hf_join_path(dir_path, name);
+		struct stat est{};
+		if (stat(full.c_str(), &est) != 0 || !S_ISREG(est.st_mode))
+			continue;
+		const int fd = ::open(full.c_str(), O_RDONLY);
+		if (fd < 0)
+			continue;
+		char magic[4] = {};
+		const ssize_t n = ::read(fd, magic, sizeof(magic));
+		::close(fd);
+		if (n == 4 && std::memcmp(magic, "FITQ", 4) == 0)
+			found.push_back(std::move(full));
+	}
+	closedir(d);
+	return found;
+}
+
 struct FitqStore::OpenCtx {
 	struct ParsedRecord {
 		const JsonValue::Object           *obj = nullptr;
@@ -621,6 +648,7 @@ struct FitqStore::OpenCtx {
 	};
 
 	std::string                                                  file_path;
+	bool                                                         verify_payload = true;
 	JsonValue                                                    root;
 	const JsonValue                                             *meta_v       = nullptr;
 	const JsonValue                                             *tens_v       = nullptr;
@@ -646,26 +674,9 @@ int FitqStore::open_and_map(const std::string &path, OpenCtx &ctx, std::string *
 
 	if (S_ISDIR(st.st_mode)) {
 		dir_path_ = path;
-		DIR *d = opendir(dir_path_.c_str());
-		if (!d) {
-			const int e = errno ? errno : EIO;
-			set_err(err, "failed to open FITQ directory: " + dir_path_);
-			return -e;
-		}
-		std::vector<std::string> found;
-		struct dirent *ent = nullptr;
-		while ((ent = readdir(d)) != nullptr) {
-			std::string name(ent->d_name);
-			if (!ends_with(name, ".fitq"))
-				continue;
-			std::string full = hf_join_path(dir_path_, name);
-			struct stat est{};
-			if (stat(full.c_str(), &est) == 0 && S_ISREG(est.st_mode))
-				found.push_back(std::move(full));
-		}
-		closedir(d);
+		std::vector<std::string> found = folder_candidates(dir_path_);
 		if (found.empty()) {
-			set_err(err, "no .fitq file found in directory: " + dir_path_);
+			set_err(err, "no .fitq file with FITQ magic found in directory: " + dir_path_);
 			return -ENOENT;
 		}
 		if (found.size() > 1u) {
@@ -673,7 +684,7 @@ int FitqStore::open_and_map(const std::string &path, OpenCtx &ctx, std::string *
 				     " .fitq files in " + dir_path_ + "; FORMAT.md §2 requires exactly one)");
 			return -EINVAL;
 		}
-		ctx.file_path = found[0];
+		ctx.file_path = std::move(found[0]);
 	} else if (S_ISREG(st.st_mode)) {
 		ctx.file_path = path;
 		dir_path_     = hf_parent_dir(path);
@@ -908,7 +919,9 @@ int FitqStore::parse_and_verify_header(OpenCtx &ctx, std::string *err)
 
 int FitqStore::verify_payload_parts(OpenCtx &ctx, std::string *err)
 {
-	/* ---- 3. Common record checks, payload layout & tensor_sha256 (§3.3, §4.3, §11.1) ---- */
+	/* ---- 3. Common record checks, payload layout & tensor_sha256 (§3.3, §4.3, §11.1) ----
+	 * Metadata mode keeps framing/bounds checks but skips gap bytes and tensor_sha256 (payload reads). */
+	const bool verify_payload = ctx.verify_payload;
 	const auto &tens_obj = ctx.tens_v->as_object();
 	const auto &tsha_obj = ctx.tsha_v->as_object();
 	if (tens_obj.size() != tsha_obj.size()) {
@@ -984,20 +997,23 @@ int FitqStore::verify_payload_parts(OpenCtx &ctx, std::string *err)
 					     tname + "." + pkv.first + "'");
 				return -EINVAL;
 			}
-			for (uint64_t g = cursor; g < off; g++) {
-				if (payload_ptr[g] != 0u) {
-					set_err(err, "non-zero gap byte before part '" +
-						     tname + "." + pkv.first + "'");
-					return -EINVAL;
+			if (verify_payload) {
+				for (uint64_t g = cursor; g < off; g++) {
+					if (payload_ptr[g] != 0u) {
+						set_err(err, "non-zero gap byte before part '" +
+							     tname + "." + pkv.first + "'");
+						return -EINVAL;
+					}
 				}
 			}
 			const uint8_t *pdata = payload_ptr + off;
-			sha256_update_large(tctx, pdata, static_cast<size_t>(len));
+			if (verify_payload)
+				sha256_update_large(tctx, pdata, static_cast<size_t>(len));
 			pr.parts.emplace(pkv.first, PartSlice{pdata, off, len});
 			cursor     = off + len;
 			first_part = false;
 		}
-		if (sha256_hex_finish(tctx) != sha_it->second.as_string()) {
+		if (verify_payload && sha256_hex_finish(tctx) != sha_it->second.as_string()) {
 			set_err(err, "tensor_sha256 mismatch on record '" + tname + "'");
 			return -EINVAL;
 		}
@@ -1054,7 +1070,7 @@ int FitqStore::load_model_config(OpenCtx &ctx, std::string *err)
 
 int FitqStore::index_signs_records(OpenCtx &ctx, std::string *err)
 {
-	/* ---- 5. Index and validate all `signs` records (§5.5) ---- */
+	/* ---- 5. Index and validate all `signs` records (§5.5); bit contents only when verifying payload ---- */
 	for (const auto &rkv : ctx.parsed_records) {
 		const std::string &rname        = rkv.first;
 		const OpenCtx::ParsedRecord &pr = rkv.second;
@@ -1083,7 +1099,8 @@ int FitqStore::index_signs_records(OpenCtx &ctx, std::string *err)
 		}
 		const PartSlice &bits = pr.parts.at("bits");
 		const uint64_t need_bytes = ((n + 31u) / 32u) * 4u;
-		if (bits.nbytes != need_bytes || !check_unused_sign_bits_zero(bits.data, n)) {
+		if (bits.nbytes != need_bytes ||
+		    (ctx.verify_payload && !check_unused_sign_bits_zero(bits.data, n))) {
 			set_err(err, "invalid signs bits size or non-zero unused bits on '" + rname + "'");
 			return -EINVAL;
 		}
@@ -1097,7 +1114,9 @@ int FitqStore::index_signs_records(OpenCtx &ctx, std::string *err)
 
 int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 {
-	/* ---- 6. Validate and map tensor records into canonical recipes ---- */
+	/* ---- 6. Validate and map tensor records into canonical recipes ----
+	 * Payload content checks (scales, sign/pad/BOOL bits) run only when verifying payload. */
+	const bool vp = ctx.verify_payload;
 	const auto &parsed_records    = ctx.parsed_records;
 	const auto &signs_map         = ctx.signs_map;
 	const auto &names             = ctx.names;
@@ -1170,7 +1189,7 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 		} else {
 			const uint64_t need_so = ((N + 31u) / 32u) * 4u;
 			if (so_it == pr.parts.end() || so_it->second.nbytes != need_so ||
-			    !check_unused_sign_bits_zero(so_it->second.data, N)) {
+			    (vp && !check_unused_sign_bits_zero(so_it->second.data, N))) {
 				set_err(err, "missing or invalid out_signs part on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1397,7 +1416,7 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			    st_it == pr.parts.end() || sr_it == pr.parts.end() ||
 			    st_it->second.nbytes != need_streams ||
 			    sr_it->second.nbytes != need_srow ||
-			    !check_fp16_scales_finite_nonzero(sr_it->second.data, N)) {
+			    (vp && !check_fp16_scales_finite_nonzero(sr_it->second.data, N))) {
 				set_err(err, "invalid packed parts or s_row scales on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1456,7 +1475,7 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			    !mul_u64(N, K, need_u8) ||
 			    u8_it->second.nbytes != need_u8 ||
 			    sr_it->second.nbytes != N * 2u ||
-			    !check_fp16_scales_finite_nonzero(sr_it->second.data, N)) {
+			    (vp && !check_fp16_scales_finite_nonzero(sr_it->second.data, N))) {
 				set_err(err, "invalid plain8 parts or s_row scales on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1502,7 +1521,7 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			if (pr.parts.size() != 2u || u8_it == pr.parts.end() || sc_it == pr.parts.end() ||
 			    !mul_u64(R, d, need_u8) || u8_it->second.nbytes != need_u8 ||
 			    sc_it->second.nbytes != R * 2u ||
-			    !check_fp16_scales_finite_nonzero(sc_it->second.data, R)) {
+			    (vp && !check_fp16_scales_finite_nonzero(sc_it->second.data, R))) {
 				set_err(err, "invalid int8row parts or scales on '" + rname + "'");
 				return -EINVAL;
 			}
@@ -1549,14 +1568,14 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 			    !mul_u64(R, static_cast<uint64_t>(S) * 4u, need_streams) ||
 			    st_it->second.nbytes != need_streams ||
 			    sc_it->second.nbytes != R * 2u ||
-			    !check_fp16_scales_finite_nonzero(sc_it->second.data, R)) {
+			    (vp && !check_fp16_scales_finite_nonzero(sc_it->second.data, R))) {
 				set_err(err, "invalid packedrow parts or scales on '" + rname + "'");
 				return -EINVAL;
 			}
 
 			/* Validate tail-piece zero pad bits on every row (§5.6, §11.1) */
 			const uint32_t rem = static_cast<uint32_t>(d & 255u);
-			if (rem != 0u) {
+			if (vp && rem != 0u) {
 				const uint32_t full_words = static_cast<uint32_t>(d / 256u) * spec->W;
 				const uint32_t tail_words = S - full_words;
 				uint32_t tw[48];
@@ -1621,7 +1640,7 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 				set_err(err, "invalid exact part 'data' on '" + rname + "'");
 				return -EINVAL;
 			}
-			if (dt_str == "BOOL") {
+			if (vp && dt_str == "BOOL") {
 				for (uint64_t i = 0u; i < need_bytes; i++) {
 					if (data_it->second.data[i] > 1u) {
 						set_err(err, "BOOL byte > 1 on exact record '" + rname + "'");
@@ -2008,7 +2027,7 @@ int FitqStore::reconcile_config_and_ple(OpenCtx &ctx, std::string *err)
 	return 0;
 }
 
-int FitqStore::open(const std::string &path, std::string *err)
+int FitqStore::open(const std::string &path, std::string *err, ModelStoreOpenMode mode)
 {
 	close();
 	struct OpenGuard {
@@ -2018,6 +2037,7 @@ int FitqStore::open(const std::string &path, std::string *err)
 	} guard{this};
 
 	OpenCtx ctx{};
+	ctx.verify_payload = (mode != ModelStoreOpenMode::Metadata);
 	int rc = open_and_map(path, ctx, err);
 	if (rc == 0)
 		rc = parse_and_verify_header(ctx, err);
@@ -2035,6 +2055,16 @@ int FitqStore::open(const std::string &path, std::string *err)
 		rc = reconcile_config_and_ple(ctx, err);
 	if (rc != 0)
 		return rc;
+	payload_verified_ = ctx.verify_payload;
+	if (!payload_verified_) {
+		/* Unverified payload: expose shapes and plane sizes only. */
+		for (TensorRecipe &rec : recipes_) {
+			rec.view.data = nullptr;
+			rec.view.bundle.materialized = false;
+			for (WeightPlane &pl : rec.view.bundle.planes)
+				pl.data = nullptr;
+		}
+	}
 	guard.armed = false;
 	return 0;
 }
@@ -2227,6 +2257,10 @@ int FitqStore::materialize_tensor(const TensorView &tv,
 {
 	if (!out_ptr || !out_nbytes)
 		return -EINVAL;
+	if (!payload_verified_) {
+		set_err(err, "FitqStore opened in metadata mode; weight access refused: " + tv.name);
+		return -EPERM;
+	}
 	/* ADR 0002 Invariant 3: fail fast BEFORE reserving scratch on multi-plane FITQ tensors */
 	if (tv.format == WeightFormat::Fitq) {
 		set_err(err, "FITQ tensor '" + tv.name + "' is multi-plane; use materialize_bundle()");
@@ -2256,6 +2290,10 @@ int FitqStore::materialize_bundle(const TensorView &tv,
 				  std::string *err) const
 {
 	plane_scratch.clear();
+	if (!payload_verified_) {
+		set_err(err, "FitqStore opened in metadata mode; weight access refused: " + tv.name);
+		return -EPERM;
+	}
 	auto it = recipe_index_.find(tv.name);
 	if (it == recipe_index_.end())
 		return ModelStore::materialize_bundle(tv, plane_scratch, out, err);
@@ -2275,6 +2313,8 @@ int FitqStore::materialize_bundle(const TensorView &tv,
 void FitqStore::for_each_fingerprint_source(
 	const std::function<void(const std::string &, const uint8_t *, size_t)> &fn) const
 {
+	if (!payload_verified_)
+		return;
 	auto emit = [&](const std::string &name, const uint8_t *data, size_t nbytes) {
 		if (data && nbytes > 0u)
 			fn(name, data, nbytes);

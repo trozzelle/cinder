@@ -256,6 +256,13 @@ inline const char *matmul_path_name(MatmulPath p)
 /* Below this many tokens, decode-shaped batches stay on the GEMV / scalar paths. */
 inline constexpr uint32_t kWmmaMinTokens     = 8u;
 inline constexpr uint32_t kMoeGroupMinTokens = 8u;
+/*
+ * Floor of the --fast-prefill threshold: the lossy INT8-activation kernels never run for fewer token rows than this,
+ * which is more than a batched decode (kMaxBatchSlots rows) and the default speculative verify window. Schedulers raise
+ * the threshold above wider verify passes (set_fast_prefill).
+ */
+inline constexpr uint32_t kFastPrefillMinTokens = 64u;
+static_assert(kFastPrefillMinTokens > kMaxBatchSlots, "batched decode rows must stay on FP16");
 
 /* Maximum k supported by CompactLogitRow GPU-to-CPU handoff. */
 inline constexpr uint32_t kCompactLogitMaxK = 256u;
@@ -750,6 +757,18 @@ public:
 	 */
 	virtual void set_hip_graph_enabled(bool /*enabled*/) {}
 	virtual void set_head_screen_mode(HeadScreenMode /*mode*/) {}
+	/*
+	 * Lossy INT8-activation matrix-core prefill (EngineOptions::fast_prefill) for forwards of at least `min_tokens`
+	 * token rows; 0 = off (exact FP16 activations). The scheduler passes a threshold above its widest verify pass, so
+	 * only prompt chunks take it. Backends without such kernels ignore it.
+	 */
+	virtual void set_fast_prefill(uint32_t /*min_tokens*/) {}
+	/*
+	 * Build the optional HeadScreen LM-head index staged by load_model. DualGpuEngine calls it once, after every
+	 * required allocation (weights, KV pool) exists; the backend skips it unless free VRAM still covers the index plus
+	 * `reserve_bytes` (the engine's not-yet-allocated scratch).
+	 */
+	virtual void prepare_head_screen(uint64_t /*reserve_bytes*/) {}
 
 	/*
 	 * Optional mechanistic interpretability capture & intervention seams (cinder::scope).

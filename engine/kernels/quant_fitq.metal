@@ -1,6 +1,9 @@
 /*
  * Cinder: engine/kernels/quant_fitq.metal
  *
+ * The FITQ decode is derived from the FITQ FORMAT.md section 6.6 reference decoder, Copyright 2026 Morrowmake,
+ * Apache-2.0; modified (re-expressed as Metal kernels). See THIRD_PARTY_LICENSES.md section 4.
+ *
  * Native zero-copy 2-4 plane FITQ v1.0 (WeightFormat::Fitq) Metal kernels:
  *   - Normative 7-code SWAR decoder (t2, t2p5, t3 SyAv; t3p5, t4, t5, t6
  *     split-trellis Q2/Q3) + plain8 + int8row + packedrow.

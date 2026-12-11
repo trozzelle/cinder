@@ -140,6 +140,7 @@ struct EngineCliState {
 	bool kv_type_k_set        = false;
 	bool kv_type_v_set        = false;
 	bool prefix_cache_dir_set = false;
+	bool hybrid_agree_set     = false;
 };
 
 /*
@@ -191,6 +192,7 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			std::fprintf(stderr, "Error: invalid --draft-hybrid-agree (expected a token count >= 0)\n");
 			return -1;
 		}
+		state.hybrid_agree_set = true;
 		return 1;
 	}
 	if (arg == "--no-prompt-copy") {
@@ -481,6 +483,10 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		opts.enable_hip_graph = false;
 		return 1;
 	}
+	if (arg == "--fast-prefill") {
+		opts.fast_prefill = true;
+		return 1;
+	}
 	if (arg == "--head-screen") {
 		const char *v = require_arg("--head-screen");
 		if (!v || !parse_head_screen_mode(v, opts.head_screen)) {
@@ -502,6 +508,14 @@ inline void finalize_engine_options(EngineOptions &opts, const EngineCliState &s
 		if (!state.second_gpu_set)
 			opts.second_gpu = GpuChoice::Hip;
 	}
+	/*
+	 * Hybrid prompt-copy widens every verify pass to 17 rows, and the recurrent-state history ring with it. Same-GPU
+	 * drafting (dflash2, same-GPU mtp) takes it by default; cross-GPU speculation keeps --draft-tokens + 1 rows unless
+	 * --draft-hybrid-agree asks for prompt-copy explicitly.
+	 */
+	if (opts.mode == ExecMode::Speculative && opts.draft_mode != DraftMode::External &&
+	    opts.draft_gpu != opts.target_gpu && !state.hybrid_agree_set)
+		opts.hybrid_draft.enable_prompt_copy = false;
 }
 
 } /* namespace cinder::cli */

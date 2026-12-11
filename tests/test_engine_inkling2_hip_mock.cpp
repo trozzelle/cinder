@@ -1091,7 +1091,10 @@ void test_kernel_lookups_and_rollback()
 	CHECK_EQ(seen["embed_lookup"], 1);
 	CHECK_EQ(seen["moe_grouped_gate_up_swiglu_nvfp4_wmma"], 1);
 
-	/* A failed lookup at any position rolls the whole backend back: nothing leaks. */
+	/*
+	 * A failed lookup at any position rolls the whole backend back: nothing leaks. That includes the INT8-activation
+	 * prefill kernels (`*_a8`, --fast-prefill), which are mandatory with the base symbols.
+	 */
 	for (size_t i = 0u; i < names.size(); i++) {
 		g_mock.reset_state();
 		st()->fail_get_fn_index = static_cast<int>(i);
