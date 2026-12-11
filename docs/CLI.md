@@ -44,6 +44,11 @@ cinder infer /path/to/moe-model.gguf --mode expert-split --first-gpu metal --sec
 # Cross-GPU speculative decoding with embedded or standalone native MTP drafter
 cinder infer /path/to/model-with-mtp.gguf --mode speculative --draft-mode mtp \
   --draft-gpu hip --target-gpu metal --draft-tokens 2 --prompt "Explain Thunderbolt 5." --max-tokens 128
+
+# Same-GPU speculative decoding with a DFlash2 block drafter (CPU or R9700 HIP target)
+cinder infer /path/to/Qwen4-35B-A3B --mode speculative --draft-mode dflash2 \
+  --dflash2-model /path/to/Qwen4-35B-A3B-Dflash2 --draft-gpu hip --target-gpu hip \
+  --prompt "Explain Thunderbolt 5." --max-tokens 128
 ```
 
 ### Tuning Options (`infer` and `serve`)
@@ -54,6 +59,9 @@ cinder infer /path/to/model-with-mtp.gguf --mode speculative --draft-mode mtp \
 - **HIP Graph decode capture:** Enabled by default on `single-hip` for low-overhead R9700 decode; disable with `--no-hip-graph` or `CINDER_NO_HIP_GRAPH=1`.
 - **Matrix-core & prefill kernel paths (`--matmul-path <auto|scalar|wmma|mpp>`):** `auto` routes by shape across Scalar, Metal 3.1 `simdgroup_matrix`, Metal 4 `mpp::tensor_ops::matmul2d`, and R9700 `gfx1201` Wave32 WMMA, with tiled paged FlashAttention (single-sequence prefill `>= 16` tokens) and 2-stage Chunked WY Gated DeltaNet prefill (`>= 32` tokens). `--matmul-path scalar` forces scalar attention and step-by-step DeltaNet recurrence without allocating Chunked DeltaNet scratch.
 - **Daemon fail-fast:** `single-metal` and `single-cpu` run without `macrdnad`. Any HIP or hybrid dual-GPU mode probes `macrdnad` via `macrdna-stat --json` first and fails fast with remediation instructions if the daemon is not running (override socket with `--socket`, `MACRDNA_SOCKET`, or legacy `CINDER_SOCKET`; default `/tmp/macrdnad.sock`).
+- **DFlash2 speculative drafting:** `--draft-mode dflash2 --dflash2-model <dir>` loads a `DFlash2DraftModel` checkpoint and drafts from the target's own hidden states, so `--draft-gpu` must equal `--target-gpu` and the target must be CPU or R9700 HIP (Metal has no DFlash2 path). `--draft-tokens` defaults to the drafter's `block_size - 1`.
+- **Hybrid prompt-copy drafting:** with `--draft-mode mtp` or `dflash2`, Cinder also looks for the current text earlier in the prompt and history (at least 8 matching tokens). A copied continuation of up to 16 tokens replaces the neural drafts in one verify pass once its first `--draft-hybrid-agree <N>` tokens agree with them (default `1`; `0` promotes any longer copy). `--no-prompt-copy` turns the lookup off. The lookup stands down while 4 or more requests are decoding at once.
+- **Exact LM-head screen (R9700 HIP):** `--head-screen <auto|on|off>` (default `auto`) screens the vocabulary with a compact 4-bit + 2-bit index and Cauchy-Schwarz error bounds, then computes exact logits only for rows that can still reach the top-k. Results match the full LM head. `auto` enables it for vocabularies of at least 65,536 tokens; it is skipped for constrained, penalized, logprob and Scope token-stats requests.
 - **Persistent prefix cache (`serve`):** `--prefix-cache-disk-mb <M>` (opt-in, `0` = off), `--prefix-cache-dir <path>`, `--prefix-cache-disk-writes-gb <GB>`, and `--cache-history-spacing <N>`; see [docs/SERVER.md](SERVER.md#persistent-ssd-prefix-cache).
 
 ### Router Prefix Cache Settings (`router.toml`)
