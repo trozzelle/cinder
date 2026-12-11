@@ -227,7 +227,8 @@ struct MetalQuantOps {
 					  id<MTLBuffer> sorted_act,
 					  uint32_t d_model,
 					  uint32_t d_ff_exp,
-					  MatmulPath matmul_path) = nullptr;
+					  MatmulPath matmul_path,
+					  uint32_t max_sorted_rows) = nullptr;
 
 	int (*encode_moe_grouped_down)(const void *state,
 				       id<MTLComputeCommandEncoder> enc,
@@ -238,7 +239,8 @@ struct MetalQuantOps {
 				       id<MTLBuffer> sorted_out,
 				       uint32_t d_ff_exp,
 				       uint32_t d_model,
-				       MatmulPath matmul_path) = nullptr;
+				       MatmulPath matmul_path,
+				       uint32_t max_sorted_rows) = nullptr;
 
 	/*
 	 * Optional Inkling 2 fused gate/up MoE with the SiTU activation (nullable; the registry
@@ -287,6 +289,18 @@ struct MetalQuantOps {
 					       MatmulPath matmul_path) = nullptr;
 
 	/*
+	 * Optional per-layer pre-launch veto for token-grouped MoE prefill (nullable).
+	 * Called before moe_group / moe_gather so formats with shape or scratch limits
+	 * fail fast without enqueuing wasted sort/gather/gate_up work.
+	 */
+	bool (*supports_grouped_moe_layer)(const void *state,
+					   const MetalExpertWeight &gate_w,
+					   const MetalExpertWeight &up_w,
+					   bool fused_gate_up,
+					   const MetalExpertWeight &down_w,
+					   uint32_t max_sorted_rows) = nullptr;
+
+	/*
 	 * Optional bound (nullable) on the sorted MoE rows (n_tokens * top_k) the grouped gate/up and down
 	 * encoders serve for this layer inside the handler's fixed scratch; a larger launch returns -ENOTSUP
 	 * and the layer runs per token. 0 = unbounded.
@@ -324,6 +338,11 @@ public:
 	bool supports_weight(const MetalWeight &w) const;
 	bool supports_expert_weight(const MetalExpertWeight &w) const;
 	bool supports_grouped_moe(WeightFormat fmt) const;
+	bool supports_grouped_moe_layer(const MetalExpertWeight &gate_w,
+					const MetalExpertWeight &up_w,
+					bool fused_gate_up,
+					const MetalExpertWeight &down_w,
+					uint32_t max_sorted_rows = 0u) const;
 	/* Sorted-row bound of one grouped launch pair for this layer (MetalQuantOps::max_grouped_moe_rows); 0 = unbounded. */
 	uint32_t max_grouped_moe_rows(const MetalExpertWeight &gate_w,
 				      const MetalExpertWeight &up_w,
@@ -404,7 +423,8 @@ public:
 				       id<MTLBuffer> sorted_act,
 				       uint32_t d_model,
 				       uint32_t d_ff_exp,
-				       MatmulPath matmul_path = MatmulPath::Auto) const;
+				       MatmulPath matmul_path = MatmulPath::Auto,
+				       uint32_t max_sorted_rows = 0u) const;
 
 	/* -ENOTSUP unless the weight's format registered encode_moe_grouped_gate_up_situ. */
 	int encode_moe_grouped_gate_up_situ(id<MTLComputeCommandEncoder> enc,
@@ -429,7 +449,8 @@ public:
 				    id<MTLBuffer> sorted_out,
 				    uint32_t d_ff_exp,
 				    uint32_t d_model,
-				    MatmulPath matmul_path = MatmulPath::Auto) const;
+				    MatmulPath matmul_path = MatmulPath::Auto,
+				    uint32_t max_sorted_rows = 0u) const;
 
 private:
 	struct Entry {
@@ -439,7 +460,7 @@ private:
 
 	const Entry *find_entry(WeightFormat fmt) const;
 
-	static constexpr uint32_t kMaxEntries = 8u;
+	static constexpr uint32_t kMaxEntries = 16u;
 	Entry    entries_[kMaxEntries]{};
 	uint32_t count_      = 0u;
 	void    *ggml_state_ = nullptr;

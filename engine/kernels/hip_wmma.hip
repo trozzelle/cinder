@@ -551,6 +551,41 @@ __device__ __forceinline__ void hip_wmma_gemm_block(const float *X,
  * activation tile is shared by both weight operands. load_g / load_u stage the gate and up
  * weight tiles like hip_wmma_gemm_block's load_b.
  */
+/* Shared dual-B K-loop accumulating cg = X . Bg^T and cu = X . Bu^T over one 64 x 64 tile. */
+template <typename T, typename GLoad, typename ULoad>
+__device__ __forceinline__ void hip_wmma_gemm2_accum_lds(T           *sh_A,
+							 T           *sh_Bg,
+							 T           *sh_Bu,
+							 const float *X,
+							 uint32_t     rows_valid,
+							 uint32_t     K,
+							 const GLoad &load_g,
+							 const ULoad &load_u,
+							 f32x8      (&cg)[2][2],
+							 f32x8      (&cu)[2][2],
+							 uint32_t     tid,
+							 uint32_t     wave,
+							 uint32_t     lane)
+{
+#pragma unroll
+	for (uint32_t i = 0u; i < 2u; i++) {
+#pragma unroll
+		for (uint32_t j = 0u; j < 2u; j++) {
+			cg[i][j] = wmma_zero_acc();
+			cu[i][j] = wmma_zero_acc();
+		}
+	}
+
+	for (uint32_t k0 = 0u; k0 < K; k0 += WMMA_BK) {
+		hip_wmma_load_a_tile<T>(sh_A, X, rows_valid, k0, K, tid);
+		load_g(sh_Bg, k0, tid);
+		load_u(sh_Bu, k0, tid);
+		__syncthreads();
+		hip_wmma_kstep2<T>(sh_A, sh_Bg, sh_Bu, cg, cu, wave, lane);
+		__syncthreads();
+	}
+}
+
 template <typename T, typename GLoad, typename ULoad>
 __device__ __forceinline__ void hip_wmma_gemm2_swiglu_block_lds(T           *sh_A,
 								T           *sh_Bg,
@@ -571,23 +606,8 @@ __device__ __forceinline__ void hip_wmma_gemm2_swiglu_block_lds(T           *sh_
 
 	f32x8 cg[2][2];
 	f32x8 cu[2][2];
-#pragma unroll
-	for (uint32_t i = 0u; i < 2u; i++) {
-#pragma unroll
-		for (uint32_t j = 0u; j < 2u; j++) {
-			cg[i][j] = wmma_zero_acc();
-			cu[i][j] = wmma_zero_acc();
-		}
-	}
-
-	for (uint32_t k0 = 0u; k0 < K; k0 += WMMA_BK) {
-		hip_wmma_load_a_tile<T>(sh_A, X, rows_valid, k0, K, tid);
-		load_g(sh_Bg, k0, tid);
-		load_u(sh_Bu, k0, tid);
-		__syncthreads();
-		hip_wmma_kstep2<T>(sh_A, sh_Bg, sh_Bu, cg, cu, wave, lane);
-		__syncthreads();
-	}
+	hip_wmma_gemm2_accum_lds<T>(sh_A, sh_Bg, sh_Bu, X, rows_valid, K, load_g, load_u,
+				    cg, cu, tid, wave, lane);
 	hip_wmma_epilogue_swiglu_store(Out, ldo, cg, cu, rows_valid, n0, n_valid, wave, lane);
 }
 
@@ -635,23 +655,8 @@ __device__ __forceinline__ void hip_wmma_gemm2_dual_block_lds(T           *sh_A,
 
 	f32x8 cg[2][2];
 	f32x8 cu[2][2];
-#pragma unroll
-	for (uint32_t i = 0u; i < 2u; i++) {
-#pragma unroll
-		for (uint32_t j = 0u; j < 2u; j++) {
-			cg[i][j] = wmma_zero_acc();
-			cu[i][j] = wmma_zero_acc();
-		}
-	}
-
-	for (uint32_t k0 = 0u; k0 < K; k0 += WMMA_BK) {
-		hip_wmma_load_a_tile<T>(sh_A, X, rows_valid, k0, K, tid);
-		load_g(sh_Bg, k0, tid);
-		load_u(sh_Bu, k0, tid);
-		__syncthreads();
-		hip_wmma_kstep2<T>(sh_A, sh_Bg, sh_Bu, cg, cu, wave, lane);
-		__syncthreads();
-	}
+	hip_wmma_gemm2_accum_lds<T>(sh_A, sh_Bg, sh_Bu, X, rows_valid, K, load_g, load_u,
+				    cg, cu, tid, wave, lane);
 	hip_wmma_epilogue_store(OutG, ldo, nullptr, 0u, cg, rows_valid, n0, n_valid, wave, lane);
 	hip_wmma_epilogue_store(OutU, ldo, nullptr, 0u, cu, rows_valid, n0, n_valid, wave, lane);
 }

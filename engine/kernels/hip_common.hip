@@ -428,6 +428,53 @@ __device__ __forceinline__ float kv_load_elem(uint32_t       kv_type,
 }
 
 /* -------------------------------------------------------------------------- */
+/* Shared radix-select / wave32 threadgroup scan primitives (DSA & QSA)       */
+/* -------------------------------------------------------------------------- */
+
+static constexpr uint32_t CINDER_SELECT_RADIX_BINS = 256u;
+
+/* Monotone map of a float onto uint32 (larger float, larger key); -0 equals +0 and NaN ranks lowest. */
+__device__ __forceinline__ uint32_t cinder_ordered_float_key(float v)
+{
+	uint32_t u = __float_as_uint(v);
+	if ((u & 0x7FFFFFFFu) > 0x7F800000u)
+		u = 0xFF800000u; /* NaN -> -INFINITY */
+	if (u == 0x80000000u)
+		u = 0u; /* -0.0 -> +0.0 */
+	return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+/*
+ * Exclusive prefix sum of a 0/1 predicate across a workgroup of up to 8 wave32 warps (blockDim.x <= 256,
+ * multiple of 32). Uses wave32 __ballot + __popc and an 8-word LDS table (2 barriers total).
+ */
+__device__ __forceinline__ uint32_t cinder_tg_excl_scan_bit(bool      pred,
+							    uint32_t *sh_warp_tot,
+							    uint32_t  wave,
+							    uint32_t  lane,
+							    uint32_t  n_waves,
+							    uint32_t &total)
+{
+	const uint32_t mask        = static_cast<uint32_t>(__ballot(pred ? 1 : 0));
+	const uint32_t before_mask = (1u << lane) - 1u;
+	const uint32_t in_wave_ex  = static_cast<uint32_t>(__popc(mask & before_mask));
+	const uint32_t wave_tot    = static_cast<uint32_t>(__popc(mask));
+	if (lane == 0u)
+		sh_warp_tot[wave] = wave_tot;
+	__syncthreads();
+	uint32_t off = 0u;
+	uint32_t tot = 0u;
+	for (uint32_t w = 0u; w < n_waves; w++) {
+		if (w < wave)
+			off += sh_warp_tot[w];
+		tot += sh_warp_tot[w];
+	}
+	total = tot;
+	__syncthreads();
+	return off + in_wave_ex;
+}
+
+/* -------------------------------------------------------------------------- */
 /* RDNA 4 (gfx1201) wave32 matrix-core engine shared by every kernel module   */
 /* -------------------------------------------------------------------------- */
 

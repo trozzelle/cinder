@@ -1300,4 +1300,42 @@ int resolve_model_weights(const ModelStore &store,
 	return 0;
 }
 
+int load_ple_sharded_table_from_store(const ModelStore &store,
+				      const ModelWeightManifest &manifest,
+				      uint64_t expected_head_dim,
+				      PleShardedTable &out_table,
+				      std::vector<std::vector<std::vector<uint8_t>>> &out_scratch)
+{
+	out_table.clear();
+	out_scratch.clear();
+	if (!manifest.has_ple_table)
+		return 0;
+	if (manifest.ple_table_shards.empty())
+		return -EINVAL;
+
+	const size_t n_shards = manifest.ple_table_shards.size();
+	std::vector<WeightBundle> shard_bundles(n_shards);
+	std::vector<uint64_t>     shard_rows(n_shards, 0u);
+	out_scratch.resize(n_shards);
+	for (size_t s = 0u; s < n_shards; s++) {
+		const TensorView *st = manifest.ple_table_shards[s];
+		if (!st || st->ndims < 2u || st->dims[1] == 0u) {
+			out_scratch.clear();
+			return -EINVAL;
+		}
+		int rc = store.materialize_bundle(*st, out_scratch[s], shard_bundles[s]);
+		if (rc != 0) {
+			out_scratch.clear();
+			return rc;
+		}
+		shard_rows[s] = st->dims[1];
+	}
+	int rc = out_table.init(std::move(shard_bundles), shard_rows.data(), expected_head_dim);
+	if (rc != 0) {
+		out_scratch.clear();
+		return rc;
+	}
+	return 0;
+}
+
 } /* namespace cinder */

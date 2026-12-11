@@ -24,6 +24,7 @@
 #include "backend_state_coordinator.h"
 #include "ggml_dequant.h"
 #include "glm5_model.h"
+#include "head_screen.h"
 #include "hip_graph_cache.h"
 #include "hip_quant_ops.h"
 #include "mla_model.h"
@@ -35,6 +36,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -419,7 +421,6 @@ inline uint32_t choose_split_k(uint32_t max_seq,
 struct GraphDecodeStep {
 	uint32_t n_splits     = 1u;
 	uint32_t qsa_n_splits = 1u;
-	bool     qsa_sparse   = false;
 };
 
 /* -------------------------------------------------------------------------- */
@@ -826,6 +827,11 @@ public:
 			invalidate_graphs();
 	}
 
+	void set_head_screen_mode(HeadScreenMode mode) override
+	{
+		head_screen_mode_ = mode;
+	}
+
 	const struct macrdna_metal_hip_fns *hip_alloc_fns() const override
 	{
 		return hip_ ? &hip_alloc_fns_ : nullptr;
@@ -913,23 +919,8 @@ public:
 		ple_table_scale_     = 1.0f;
 
 		if (manifest.has_ple_table) {
-			const size_t n_shards = manifest.ple_table_shards.size();
-			if (n_shards == 0u) {
-				rc = -EINVAL;
-				goto fail;
-			}
-			std::vector<WeightBundle> shards(n_shards);
-			std::vector<uint64_t> shard_rows(n_shards, 0u);
-			ple_table_shard_scratch_.resize(n_shards);
-			for (size_t s = 0u; s < n_shards; s++) {
-				const TensorView *st = manifest.ple_table_shards[s];
-				rc = gguf.materialize_bundle(*st, ple_table_shard_scratch_[s],
-							     shards[s], nullptr);
-				if (rc != 0)
-					goto fail;
-				shard_rows[s] = st->dims[1];
-			}
-			rc = ple_table_.init(std::move(shards), shard_rows.data(), cfg_.ple_head_dim);
+			rc = load_ple_sharded_table_from_store(gguf, manifest, cfg_.ple_head_dim,
+							       ple_table_, ple_table_shard_scratch_);
 			if (rc != 0)
 				goto fail;
 			ple_table_scale_ = manifest.ple_table_scale;
@@ -1099,6 +1090,7 @@ public:
 			}
 			state_coord_.configure(std::move(geom));
 		}
+		setup_head_screen(manifest);
 
 		return 0;
 
@@ -1536,11 +1528,12 @@ public:
 		return 0;
 	}
 
-	int final_norm_and_lm_head(uint32_t n_tokens,
-				   bool last_token_only,
-				   float *logits_out) override
+	int prepare_lm_head_input(uint32_t n_tokens,
+				  bool last_token_only,
+				  uint32_t &out_tokens,
+				  void *&out_lm_in)
 	{
-		if (!has_head_ || !logits_out || n_tokens == 0u || !lm_head_.valid())
+		if (!has_head_ || n_tokens == 0u || !lm_head_.valid())
 			return -EINVAL;
 		const bool glm5_head = cfg_.is_glm5();
 		if ((!cfg_.has_mhc() || glm5_head) && !output_norm_w_)
@@ -1550,16 +1543,11 @@ public:
 		if (scratch_tokens_ < n_tokens || !hidden_buf_)
 			return -EINVAL;
 
-		const uint32_t first_t    = last_token_only ? (n_tokens - 1u) : 0u;
-		const uint32_t out_tokens = last_token_only ? 1u : n_tokens;
-		const size_t logits_bytes = static_cast<size_t>(out_tokens) *
-					    cfg_.vocab_size * sizeof(float);
+		const uint32_t first_t = last_token_only ? (n_tokens - 1u) : 0u;
+		out_tokens             = last_token_only ? 1u : n_tokens;
+		out_lm_in              = x_norm_buf_;
+		int rc                 = 0;
 
-		int rc = ensure_logits_buf(logits_bytes);
-		if (rc != 0)
-			return rc;
-
-		void *lm_in = x_norm_buf_;
 		if (glm5_head) {
 			/*
 			 * GLM-5.3 head: the mean of the hc streams, RMS-normalized. With an MTP block the normalized rows of every token
@@ -1577,7 +1565,7 @@ public:
 				return rc;
 			if (h_nextn_buf_) {
 				h_nextn_tokens_ = n_tokens;
-				lm_in = ptr_add_bytes(h_nextn_buf_, static_cast<size_t>(first_t) * cfg_.d_model * sizeof(float));
+				out_lm_in = ptr_add_bytes(h_nextn_buf_, static_cast<size_t>(first_t) * cfg_.d_model * sizeof(float));
 			}
 		} else if (cfg_.has_mhc()) {
 			/* Save pre-output_hc 4-stream residual for MTP */
@@ -1600,8 +1588,8 @@ public:
 			if (rc != 0)
 				return rc;
 			h_nextn_tokens_ = n_tokens;
-			lm_in = ptr_add_bytes(h_nextn_buf_,
-					      static_cast<size_t>(first_t) * cfg_.d_model * sizeof(float));
+			out_lm_in = ptr_add_bytes(h_nextn_buf_,
+						  static_cast<size_t>(first_t) * cfg_.d_model * sizeof(float));
 		} else {
 			rc = launch_rmsnorm(hidden_buf_, first_t * cfg_.d_model,
 					    output_norm_w_, x_norm_buf_,
@@ -1609,12 +1597,116 @@ public:
 			if (rc != 0)
 				return rc;
 		}
+		return 0;
+	}
+
+	int final_norm_and_lm_head(uint32_t n_tokens,
+				   bool last_token_only,
+				   float *logits_out) override
+	{
+		if (!logits_out)
+			return -EINVAL;
+		uint32_t out_tokens = 0u;
+		void    *lm_in      = nullptr;
+		int      rc         = prepare_lm_head_input(n_tokens, last_token_only, out_tokens, lm_in);
+		if (rc != 0)
+			return rc;
+
+		const size_t logits_bytes = static_cast<size_t>(out_tokens) *
+					    cfg_.vocab_size * sizeof(float);
+		rc = ensure_logits_buf(logits_bytes);
+		if (rc != 0)
+			return rc;
 
 		rc = launch_matmul(lm_in, out_tokens, lm_head_, nullptr, logits_buf_);
 		if (rc != 0)
 			return rc;
 
 		rc = memcpy_async(logits_out, logits_buf_, logits_bytes, kHipMemcpyDeviceToHost);
+		if (rc != 0)
+			return rc;
+
+		return sync();
+	}
+
+	int final_norm_and_lm_head_topk(uint32_t n_tokens,
+					bool last_token_only,
+					uint32_t top_k,
+					CompactLogitRow *out_rows) override
+	{
+		static_assert(sizeof(CompactLogitRow) == (1u + 256u + 256u) * sizeof(uint32_t));
+		static_assert(offsetof(CompactLogitRow, count) == 0u);
+		static_assert(offsetof(CompactLogitRow, ids) == sizeof(uint32_t));
+		static_assert(offsetof(CompactLogitRow, logits) ==
+			      sizeof(uint32_t) + 256u * sizeof(int32_t));
+
+		if (head_screen_mode_ == HeadScreenMode::Off || !head_screen_ready_ ||
+		    !quant_registry_.supports_matmul_blocks(lm_head_.format) ||
+		    top_k == 0u || top_k > kCompactLogitMaxK)
+			return -ENOTSUP;
+		if (!out_rows)
+			return -EINVAL;
+
+		uint32_t out_tokens = 0u;
+		void    *lm_in      = nullptr;
+		int      rc         = prepare_lm_head_input(n_tokens, last_token_only, out_tokens, lm_in);
+		if (rc != 0)
+			return rc;
+
+		const uint32_t V = cfg_.vocab_size;
+		const uint32_t K = cfg_.d_model;
+		const uint32_t B = (V + kHeadScreenBlockRows - 1u) / kHeadScreenBlockRows;
+		const uint32_t H = std::min<uint32_t>(kHeadScreenHotBlocks, B);
+
+		const size_t logits_bytes = static_cast<size_t>(out_tokens) *
+					    static_cast<size_t>(V) * sizeof(float);
+		rc = ensure_logits_buf(logits_bytes);
+		if (rc != 0)
+			return rc;
+		rc = ensure_head_screen_scratch(out_tokens, B, H);
+		if (rc != 0)
+			return rc;
+
+		rc = launch(fn_head_screen_4b_, B, out_tokens, 128u, 0u,
+			    lm_in, hs_codes4_buf_, hs_scales4_buf_, hs_enorm4_buf_,
+			    hs_bmax_buf_, hs_bub4_buf_, V, K);
+		if (rc != 0)
+			return rc;
+
+		rc = launch(fn_head_screen_mark_topk_, out_tokens, 1u, 256u, 0u,
+			    hs_bmax_buf_, hs_hot_flags_buf_, hs_hot_ids_buf_,
+			    hs_hot_cnt_buf_, B, H);
+		if (rc != 0)
+			return rc;
+
+		const HipQuantLaunchCtx lc = quant_launch_ctx();
+		rc = quant_registry_.launch_matmul_blocks(
+			lc, lm_in, out_tokens, lm_head_, hs_hot_logits_buf_, H * 128u, B,
+			hs_hot_flags_buf_, hs_hot_ids_buf_, hs_hot_cnt_buf_, H, true);
+		if (rc != 0)
+			return rc;
+
+		rc = launch(fn_head_screen_refine_2b_, B, out_tokens, 128u, 0u,
+			    lm_in, hs_codes4_buf_, hs_scales4_buf_, hs_codes2_buf_, hs_scales2_buf_,
+			    hs_enorm6_buf_, hs_bub4_buf_, hs_hot_flags_buf_, hs_hot_logits_buf_,
+			    hs_hot_cnt_buf_, hs_surv_flags_buf_, V, K, B, H, top_k);
+		if (rc != 0)
+			return rc;
+
+		rc = quant_registry_.launch_matmul_blocks(
+			lc, lm_in, out_tokens, lm_head_, logits_buf_, V, B,
+			hs_surv_flags_buf_, hs_hot_ids_buf_, hs_hot_cnt_buf_, H, false);
+		if (rc != 0)
+			return rc;
+
+		rc = launch(fn_head_screen_gather_topk_, out_tokens, 1u, 256u, 0u,
+			    logits_buf_, hs_hot_logits_buf_, hs_hot_ids_buf_, hs_hot_cnt_buf_,
+			    hs_surv_flags_buf_, hs_compact_out_buf_, V, B, H, top_k);
+		if (rc != 0)
+			return rc;
+
+		const size_t compact_bytes = static_cast<size_t>(out_tokens) * sizeof(CompactLogitRow);
+		rc = memcpy_async(out_rows, hs_compact_out_buf_, compact_bytes, kHipMemcpyDeviceToHost);
 		if (rc != 0)
 			return rc;
 
@@ -2827,6 +2919,12 @@ private:
 		return static_cast<HipBackend *>(ctx)->upload_raw_dev_rc(src, nbytes, out_dev);
 	}
 
+	static int alloc_dev_thunk(void *ctx, size_t nbytes, void *&out_dev)
+	{
+		out_dev = static_cast<HipBackend *>(ctx)->alloc_dev(nbytes);
+		return out_dev ? 0 : -ENOMEM;
+	}
+
 	static void free_dev_thunk(void *ctx, void *dev_ptr)
 	{
 		static_cast<HipBackend *>(ctx)->free_dev(dev_ptr);
@@ -2842,6 +2940,7 @@ private:
 		dev_ops.ctx          = this;
 		dev_ops.alloc_upload = &HipBackend::alloc_upload_thunk;
 		dev_ops.free_dev     = &HipBackend::free_dev_thunk;
+		dev_ops.alloc_dev    = &HipBackend::alloc_dev_thunk;
 		if (quant_registry_.load_functions(this, &HipBackend::get_kernel_thunk, &dev_ops) != 0)
 			return -EINVAL;
 
@@ -2925,6 +3024,11 @@ private:
 			{"glm5_moe_scatter_add",              &HipBackend::fn_glm5_moe_scatter_},
 			{"glm5_swiglu_limit_fused",           &HipBackend::fn_glm5_swiglu_fused_},
 			{"scope_steer_apply_row",             &HipBackend::fn_scope_steer_},
+			{"head_screen_4b",                    &HipBackend::fn_head_screen_4b_},
+			{"head_screen_mark_topk",             &HipBackend::fn_head_screen_mark_topk_},
+			{"head_screen_refine_2b",             &HipBackend::fn_head_screen_refine_2b_},
+			{"head_screen_gather_topk",           &HipBackend::fn_head_screen_gather_topk_},
+			{"head_screen_draft_2b",              &HipBackend::fn_head_screen_draft_2b_},
 		};
 		for (const auto &spec : kSpecs) {
 			if (get_kernel(spec.name, this->*(spec.slot)) != 0)
@@ -2967,6 +3071,9 @@ private:
 		for (const auto &spec : kQsaGraphSpecs) {
 			hipFunction_t &fn = this->*(spec.slot);
 			if (hip_->hipModuleGetFunction(&fn, module_, spec.name) != kHipSuccess || !fn) {
+				std::fprintf(stderr,
+					     "HipBackend: QSA graph kernel '%s' unavailable; disabling QSA HIP Graph decode\n",
+					     spec.name);
 				for (const auto &cleared : kQsaGraphSpecs)
 					this->*(cleared.slot) = nullptr;
 				qsa_graph_ready_ = false;
@@ -3219,14 +3326,15 @@ private:
 		const uint32_t qsa_splits   = has_active_qsa
 						      ? attention_split_count(1u, std::min<uint32_t>(pos + 1u, cfg_.indexer_top_k + max_qsa_kpool))
 						      : 1u;
-		const GraphDecodeStep mode{dense_splits, qsa_splits, has_active_qsa};
+		const GraphDecodeStep mode{dense_splits, qsa_splits};
+		static_assert(kMaxSplitK <= 0xFFu, "HipGraphKey::shape packs split counts in 8-bit lanes");
 		HipGraphKey key{};
 		key.v_start     = layer_start;
 		key.v_end       = layer_end;
 		key.slot_id     = slot_id;
 		key.matmul_path = static_cast<uint32_t>(active_matmul_path());
 		key.kv_gen      = graph_gen_;
-		key.shape       = mode.n_splits | (mode.qsa_n_splits << 8) | (mode.qsa_sparse ? (1u << 16) : 0u);
+		key.shape       = mode.n_splits | (mode.qsa_n_splits << 8) | (has_active_qsa ? (1u << 16) : 0u);
 		/* A recording starts from an idle stream. */
 		if (stream_dirty_ && graph_cache_.needs_capture(key)) {
 			rc = sync();
@@ -3294,6 +3402,9 @@ private:
 			return rc;
 		rc = quant_registry_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
 						     static_cast<uint32_t>(tv.dims[1]), false);
+		if (rc != 0)
+			return rc;
+		rc = quant_registry_.prepare_format(wb.format);
 		if (rc != 0)
 			return rc;
 
@@ -3391,6 +3502,9 @@ private:
 		rc = quant_registry_.validate_bundle(wb_b, K, rows_b, false);
 		if (rc != 0)
 			return rc;
+		rc = quant_registry_.prepare_format(wb.format);
+		if (rc != 0)
+			return rc;
 
 		HipWeight tmp_a{};
 		HipWeight tmp_b{};
@@ -3485,6 +3599,9 @@ private:
 			return rc;
 		rc = quant_registry_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
 						     static_cast<uint32_t>(tv.dims[1]), true);
+		if (rc != 0)
+			return rc;
+		rc = quant_registry_.prepare_format(wb.format);
 		if (rc != 0)
 			return rc;
 
@@ -3687,6 +3804,8 @@ private:
 		} else {
 			release_weight(lm_head_);
 		}
+		clear_head_screen_weights();
+		clear_head_screen_scratch();
 		release_weight(token_embd_);
 		free_dev(output_norm_w_);
 		release_mhc(hc_head_);
@@ -4195,6 +4314,7 @@ private:
 		mtp_h_tokens_ = 0u;
 		free_dev(logits_buf_);
 		free_dev(wire_f16_buf_);
+		clear_head_screen_scratch();
 		free_dev(scope_res_buf_);
 		free_dev(scope_steer_buf_);
 		logits_cap_    = 0u;
@@ -5034,7 +5154,10 @@ private:
 				if (m.full_attn.qsa.fused_qk) {
 					const uint64_t idx_q_out = static_cast<uint64_t>(cfg_.indexer_n_heads) *
 								   cfg_.indexer_head_dim;
-					if ((rc = upload_matrix_split_rows(*m.full_attn.qsa.idx_qk, idx_q_out,
+					if (idx_q_out > std::numeric_limits<uint32_t>::max())
+						return -EINVAL;
+					if ((rc = upload_matrix_split_rows(*m.full_attn.qsa.idx_qk,
+									   static_cast<uint32_t>(idx_q_out),
 									   cfg_.indexer_head_dim, lw.idx_q, lw.idx_k)) != 0)
 						return rc;
 				} else {
@@ -7296,14 +7419,14 @@ private:
 		return 0;
 	}
 
-	bool moe_layer_supports_grouped(const HipLayerWeights &lw) const
+	bool moe_layer_supports_grouped(const HipLayerWeights &lw, uint32_t max_sorted_rows = 0u) const
 	{
 		if (!lw.is_moe || lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid())
 			return false;
 		const HipExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
 		const HipExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
 		return quant_registry_.supports_grouped_moe_layer(gate_w, up_w, lw.moe_fused_gate_up,
-								  lw.ffn_down_exps);
+								  lw.ffn_down_exps, max_sorted_rows);
 	}
 
 	/* True when prefill-sized MoE batches can use the token-grouped kernels (scratch is provisioned). */
@@ -7337,12 +7460,13 @@ private:
 	bool use_grouped_moe(const HipLayerWeights &lw, uint32_t n_tokens) const
 	{
 		const uint32_t n_local = lw.exp_end - lw.exp_start;
-		return n_tokens >= kMoeGroupMinTokens && n_local <= kMoeGroupMaxLocalExperts &&
-		       active_matmul_path() != MatmulPath::Scalar &&
-		       moe_tile_map_buf_ != nullptr && n_local <= moe_group_n_local_ &&
-		       static_cast<uint64_t>(n_tokens) * cfg_.n_experts_used <=
-			       std::numeric_limits<uint32_t>::max() &&
-		       moe_layer_supports_grouped(lw);
+		if (n_tokens < kMoeGroupMinTokens || n_local > kMoeGroupMaxLocalExperts ||
+		    active_matmul_path() == MatmulPath::Scalar ||
+		    moe_tile_map_buf_ == nullptr || n_local > moe_group_n_local_ ||
+		    static_cast<uint64_t>(n_tokens) * cfg_.n_experts_used >
+			    std::numeric_limits<uint32_t>::max())
+			return false;
+		return moe_layer_supports_grouped(lw, n_tokens * cfg_.n_experts_used);
 	}
 
 	/*
@@ -7366,7 +7490,6 @@ private:
 		uint32_t exp_start = lw.exp_start;
 		uint32_t exp_end   = lw.exp_end;
 		const uint32_t n_slots   = n_tokens * top_k;
-		lc.moe_max_sorted_rows   = n_slots;
 		const uint32_t max_tiles = moe_max_group_tiles(n_tokens, top_k, n_local, kMoeGroupTileM);
 
 		/* 1. Counting sort of (token, slot) pairs by local expert: one workgroup, LDS atomics only */
@@ -7402,7 +7525,7 @@ private:
 		int rc = quant_registry_.launch_moe_grouped_gate_up(
 			lc, moe_sorted_x_buf_, gate_w, up_w, lw.moe_fused_gate_up,
 			moe_tile_map_buf_, moe_tile_count_buf_, moe_act_buf_, max_tiles, d_model,
-			cfg_.d_ff_expert);
+			cfg_.d_ff_expert, n_slots);
 		if (rc != 0)
 			return rc;
 
@@ -7457,7 +7580,7 @@ private:
 
 		rc = quant_registry_.launch_moe_grouped_down(
 			lc, moe_act_buf_, lw.ffn_down_exps, moe_tile_map_buf_, moe_tile_count_buf_,
-			moe_sorted_x_buf_, max_tiles, cfg_.d_ff_expert, d_model);
+			moe_sorted_x_buf_, max_tiles, cfg_.d_ff_expert, d_model, n_slots);
 		/* A handler that consumed the accumulator has written into the slabs, whatever else it returned. */
 		if (l3_consumed)
 			moe_l3_acc_dirty_ = true;
@@ -8248,6 +8371,8 @@ private:
 	bool                graph_ready_       = false;   /* runtime API, indirect kernels and step buffer present, no env veto */
 	bool                qsa_graph_ready_   = false;   /* indirect QSA decode kernels present in HSACO */
 	bool                graph_requested_   = true;    /* set_hip_graph_enabled (EngineOptions::enable_hip_graph) */
+	HeadScreenMode      head_screen_mode_      = HeadScreenMode::Auto;
+	bool                head_screen_ready_     = false;
 	uint32_t            graph_gen_         = 0u;      /* bumped whenever a recorded graph's frozen pointers may change */
 	void               *d_step_args_       = nullptr; /* kDecodeStepArgsBufferBytes of device memory for DecodeStepArgs */
 	DecodeStepArgs      h_step_args_{};
@@ -8289,6 +8414,11 @@ private:
 	hipFunction_t fn_ple_conv1d_        = nullptr;
 	hipFunction_t fn_ple_add_res_       = nullptr;
 	hipFunction_t fn_scope_steer_       = nullptr;
+	hipFunction_t fn_head_screen_4b_          = nullptr;
+	hipFunction_t fn_head_screen_mark_topk_   = nullptr;
+	hipFunction_t fn_head_screen_refine_2b_   = nullptr;
+	hipFunction_t fn_head_screen_gather_topk_ = nullptr;
+	hipFunction_t fn_head_screen_draft_2b_    = nullptr;
 	hipFunction_t fn_rope_batched_      = nullptr;
 	hipFunction_t fn_kv_write_paged_    = nullptr;
 	hipFunction_t fn_gqa_paged_         = nullptr;
@@ -8486,6 +8616,158 @@ private:
 	void *logits_buf_          = nullptr;
 	void *wire_f16_buf_        = nullptr;
 	void *scope_res_buf_       = nullptr;
+	static constexpr uint32_t kHeadScreenHotBlocks = 16u;
+	static constexpr uint32_t kHeadScreenMinVocab  = 65536u;
+	void *hs_codes4_buf_       = nullptr;
+	void *hs_scales4_buf_      = nullptr;
+	void *hs_enorm4_buf_       = nullptr;
+	void *hs_codes2_buf_       = nullptr;
+	void *hs_scales2_buf_      = nullptr;
+	void *hs_enorm6_buf_       = nullptr;
+	void *hs_bmax_buf_         = nullptr;
+	void *hs_bub4_buf_         = nullptr;
+	void *hs_hot_flags_buf_    = nullptr;
+	void *hs_surv_flags_buf_   = nullptr;
+	void *hs_hot_ids_buf_      = nullptr;
+	void *hs_hot_cnt_buf_      = nullptr;
+	void *hs_hot_logits_buf_   = nullptr;
+	void *hs_compact_out_buf_  = nullptr;
+	uint32_t hs_scratch_tokens_ = 0u;
+	uint32_t hs_scratch_blocks_ = 0u;
+	uint32_t hs_scratch_hot_    = 0u;
+
+	void clear_head_screen_weights()
+	{
+		head_screen_ready_ = false;
+		free_dev(hs_codes4_buf_);
+		free_dev(hs_scales4_buf_);
+		free_dev(hs_enorm4_buf_);
+		free_dev(hs_codes2_buf_);
+		free_dev(hs_scales2_buf_);
+		free_dev(hs_enorm6_buf_);
+	}
+
+	void clear_head_screen_scratch()
+	{
+		free_dev(hs_bmax_buf_);
+		free_dev(hs_bub4_buf_);
+		free_dev(hs_hot_flags_buf_);
+		free_dev(hs_surv_flags_buf_);
+		free_dev(hs_hot_ids_buf_);
+		free_dev(hs_hot_cnt_buf_);
+		free_dev(hs_hot_logits_buf_);
+		free_dev(hs_compact_out_buf_);
+		hs_scratch_tokens_ = 0u;
+		hs_scratch_blocks_ = 0u;
+		hs_scratch_hot_    = 0u;
+	}
+
+	int ensure_head_screen_scratch(uint32_t out_tokens, uint32_t B, uint32_t H)
+	{
+		if (hs_bmax_buf_ != nullptr &&
+		    out_tokens <= hs_scratch_tokens_ &&
+		    B == hs_scratch_blocks_ &&
+		    H == hs_scratch_hot_)
+			return 0;
+
+		int rc = sync();
+		if (rc != 0)
+			return rc;
+		clear_head_screen_scratch();
+
+		const size_t mb   = static_cast<size_t>(out_tokens) * static_cast<size_t>(B);
+		const size_t mh   = static_cast<size_t>(out_tokens) * static_cast<size_t>(H);
+		hs_bmax_buf_       = alloc_dev(mb * sizeof(float));
+		hs_bub4_buf_       = alloc_dev(mb * sizeof(float));
+		hs_hot_flags_buf_  = alloc_dev(mb * sizeof(uint8_t));
+		hs_surv_flags_buf_ = alloc_dev(mb * sizeof(uint8_t));
+		hs_hot_ids_buf_    = alloc_dev(mh * sizeof(uint32_t));
+		hs_hot_cnt_buf_    = alloc_dev(static_cast<size_t>(out_tokens) * sizeof(uint32_t));
+		hs_hot_logits_buf_ = alloc_dev(mh * 128u * sizeof(float));
+		hs_compact_out_buf_ = alloc_dev(static_cast<size_t>(out_tokens) * sizeof(CompactLogitRow));
+		if (!hs_bmax_buf_ || !hs_bub4_buf_ || !hs_hot_flags_buf_ || !hs_surv_flags_buf_ ||
+		    !hs_hot_ids_buf_ || !hs_hot_cnt_buf_ || !hs_hot_logits_buf_ || !hs_compact_out_buf_) {
+			clear_head_screen_scratch();
+			return -ENOMEM;
+		}
+		hs_scratch_tokens_ = out_tokens;
+		hs_scratch_blocks_ = B;
+		hs_scratch_hot_    = H;
+		return 0;
+	}
+
+	void setup_head_screen(const ModelWeightManifest &manifest)
+	{
+		clear_head_screen_weights();
+		if (head_screen_mode_ == HeadScreenMode::Off || experts_only_ || !has_head_ || !lm_head_.valid())
+			return;
+		/* MTP-only drafter backend: it never runs the full-vocab final_norm_and_lm_head_topk. */
+		if (layers_.empty() && mtp_.loaded)
+			return;
+		if (cfg_.vocab_size == 0u || (cfg_.d_model % kHeadScreenGroupSize) != 0u)
+			return;
+		if (head_screen_mode_ == HeadScreenMode::Auto && cfg_.vocab_size < kHeadScreenMinVocab)
+			return;
+		if (!quant_registry_.supports_matmul_blocks(lm_head_.format))
+			return;
+
+		const TensorView *head_tv = (manifest.tied_lm_head && manifest.token_embd)
+					    ? manifest.token_embd
+					    : manifest.lm_head;
+		if (!head_tv)
+			return;
+
+		const size_t V = static_cast<size_t>(cfg_.vocab_size);
+		const size_t K = static_cast<size_t>(cfg_.d_model);
+		const size_t est_bytes =
+			(K / 8u) * V * sizeof(uint32_t) +
+			(K / 128u) * V * sizeof(uint16_t) +
+			V * sizeof(float) +
+			(K / 16u) * V * sizeof(uint32_t) +
+			(K / 128u) * V * sizeof(uint16_t) +
+			V * sizeof(float);
+
+		if (hip_ && hip_->hipMemGetInfo) {
+			size_t free_b = 0u, total_b = 0u;
+			if (hip_->hipMemGetInfo(&free_b, &total_b) == kHipSuccess && total_b > 0u) {
+				const size_t reserve = std::min<size_t>(total_b / 4u, 2048ull << 20);
+				if (free_b < est_bytes + reserve) {
+					std::fprintf(stderr,
+						     "HipBackend: skipping HeadScreen index (%zu MiB) due to VRAM headroom (%zu MiB free)\n",
+						     est_bytes >> 20, free_b >> 20);
+					return;
+				}
+			}
+		}
+
+		WeightBundle head_wb{};
+		int rc = materialize_weight_bundle(*head_tv, head_wb);
+		if (rc != 0)
+			return;
+
+		HeadScreenData hs;
+		rc = build_head_screen(head_wb, cfg_.vocab_size, cfg_.d_model, hs);
+		if (rc != 0) {
+			std::fprintf(stderr, "HipBackend: HeadScreen build failed (rc=%d); using dense lm_head\n", rc);
+			return;
+		}
+
+		auto upload_hs = [&](const auto &vec, void *&dst) -> bool {
+			const size_t nb = vec.size() * sizeof(vec[0]);
+			return upload_raw_dev_rc(vec.data(), nb, dst) == 0;
+		};
+		if (!upload_hs(hs.codes4, hs_codes4_buf_) ||
+		    !upload_hs(hs.scales4, hs_scales4_buf_) ||
+		    !upload_hs(hs.enorm4, hs_enorm4_buf_) ||
+		    !upload_hs(hs.codes2, hs_codes2_buf_) ||
+		    !upload_hs(hs.scales2, hs_scales2_buf_) ||
+		    !upload_hs(hs.enorm6, hs_enorm6_buf_)) {
+			clear_head_screen_weights();
+			std::fprintf(stderr, "HipBackend: HeadScreen VRAM upload failed; using dense lm_head\n");
+			return;
+		}
+		head_screen_ready_ = true;
+	}
 	void *scope_steer_buf_     = nullptr;
 	size_t scope_steer_cap_    = 0u;
 	mutable std::vector<float> host_steer_buf_;

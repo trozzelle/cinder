@@ -18,8 +18,10 @@
 namespace cinder {
 
 /* Kernel handles resolved from the HSACO by load_functions (all 16 or none) plus
- * fixed pointer-invariant bounded device scratch allocated once at load_functions()
- * time so HIP Graph decode capture and replay never allocate or free GPU memory. */
+ * fixed pointer-invariant bounded device scratch allocated lazily on first
+ * prepare_format(WeightFormat::Fitq) during load_model(), keeping 0 bytes VRAM
+ * for non-FITQ models while ensuring HIP Graph decode capture and replay never
+ * allocate or free GPU memory. */
 struct FitqHipState {
 	hipFunction_t fn_rotate_in              = nullptr; /* fitq_rotate_in */
 	hipFunction_t fn_rotate_out             = nullptr; /* fitq_rotate_out */

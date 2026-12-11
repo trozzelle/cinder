@@ -2114,6 +2114,13 @@ private:
 		return self->upload_raw(self->registry_pool_, src, nbytes, out_dev);
 	}
 
+	static int alloc_dev_thunk(void *ctx, size_t nbytes, void *&out_dev)
+	{
+		auto *self = static_cast<Inkling2HipBackend *>(ctx);
+		out_dev    = self->alloc_in(self->registry_pool_, nbytes);
+		return out_dev ? 0 : -ENOMEM;
+	}
+
 	static void free_dev_thunk(void *ctx, void *dev_ptr)
 	{
 		auto *self = static_cast<Inkling2HipBackend *>(ctx);
@@ -2138,6 +2145,7 @@ private:
 		dev_ops.ctx          = this;
 		dev_ops.alloc_upload = &Inkling2HipBackend::alloc_upload_thunk;
 		dev_ops.free_dev     = &Inkling2HipBackend::free_dev_thunk;
+		dev_ops.alloc_dev    = &Inkling2HipBackend::alloc_dev_thunk;
 		if (quant_registry_.load_functions(this, &Inkling2HipBackend::get_kernel_thunk, &dev_ops) != 0)
 			return -EINVAL;
 
@@ -2325,6 +2333,9 @@ private:
 							 static_cast<uint32_t>(tv.dims[1]), false);
 		if (rc != 0)
 			return rc;
+		rc = quant_registry_.prepare_format(wb.format);
+		if (rc != 0)
+			return rc;
 
 		size_t plane_bytes[kMaxWeightPlanes]{};
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
@@ -2384,6 +2395,9 @@ private:
 			return rc;
 		if (exp_start == exp_end)
 			return 0;
+		rc = quant_registry_.prepare_format(wb.format);
+		if (rc != 0)
+			return rc;
 
 		const uint32_t n_local = exp_end - exp_start;
 		uint64_t exp_strides[kMaxWeightPlanes]{};
@@ -3472,7 +3486,7 @@ private:
 			/* 4. Grouped down WMMA -> sorted_out (aliases s_.moe_sorted_x) */
 			rc = quant_registry_.launch_moe_grouped_down(
 				lc, act, lw.down, s_.moe_tile_map, s_.moe_tile_count,
-				s_.moe_sorted_x, max_tiles, ff, d);
+				s_.moe_sorted_x, max_tiles, ff, d, n_slots);
 			if (rc != 0)
 				return rc;
 

@@ -2831,7 +2831,7 @@ private:
 		if (rc == 0) {
 			rc = quant_reg_.encode_moe_grouped_down(
 				enc, scratch_.moe_act, lw.down, scratch_.moe_tile_map,
-				scratch_.moe_indirect, scratch_.moe_sorted_x, d_ff, d_model, path);
+				scratch_.moe_indirect, scratch_.moe_sorted_x, d_ff, d_model, path, n_rows);
 			if (rc == -ENOTSUP)
 				return false;
 		}

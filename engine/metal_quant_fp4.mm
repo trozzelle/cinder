@@ -655,7 +655,8 @@ int fp4_mtl_encode_moe_grouped_gate_up(const void *raw,
 				       id<MTLBuffer> sorted_act,
 				       uint32_t d_model,
 				       uint32_t d_ff_exp,
-				       MatmulPath matmul_path)
+				       MatmulPath matmul_path,
+				       uint32_t /*max_sorted_rows*/)
 {
 	const auto *st = static_cast<const Fp4MetalState *>(raw);
 	if (!st || enc == nil || sorted_x == nil || tile_map == nil ||
@@ -739,7 +740,8 @@ int fp4_mtl_encode_moe_grouped_down(const void *raw,
 				    id<MTLBuffer> sorted_out,
 				    uint32_t d_ff_exp,
 				    uint32_t d_model,
-				    MatmulPath matmul_path)
+				    MatmulPath matmul_path,
+				    uint32_t /*max_sorted_rows*/)
 {
 	const auto *st = static_cast<const Fp4MetalState *>(raw);
 	if (!st || enc == nil || sorted_act == nil || tile_map == nil ||

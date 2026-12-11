@@ -176,7 +176,7 @@ All formats load natively across CPU, Metal 4, and R9700 HIP 7 with no boot-time
 | **Compressed-Tensors** | `compressed-tensors` FP8 and NVFP4 safetensors |
 | **FP4 Safetensors** | Native 4-bit floating-point safetensors (ModelOpt/HF NVFP4 and OCP MXFP4) |
 | **EXL3 Safetensors** | ExLlamaV3 (`3inst`, `mcg`, `mul1` codebooks; integer `1..8` bpw and half-bit rates) |
-| **FITQ v1.0 (`.fitq`)** | Single- and multi-part SHA-256 verified binary containers (`t2`–`t6` trellis codes, `plain8`, `int8row`/`packedrow` embeddings and PLE tables, Sylvester FWHT rotations, homogeneous and mixed-expert MoE; CPU and Metal 4 verified, R9700 HIP mock-verified pending live hardware parity) |
+| **FITQ v1.0 (`.fitq`)** | Single-file SHA-256 verified binary containers (`t2`–`t6` trellis codes, `plain8`, `int8row`/`packedrow` embeddings and sharded PLE tables, Sylvester FWHT rotations, homogeneous and mixed-expert MoE with grouped matrix-core prefill) |
 
 ## Settings
 
