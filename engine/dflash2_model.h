@@ -3,9 +3,12 @@
  *
  * Native parallel block-diffusion DFlash2 drafter contracts, config.json parser,
  * SafetensorsHfArchive-backed model store (ADR 0002 compliant, zero WeightFormat::*
- * references), and CPU reference runner (target tap projection, dynamic causal
- * conv, sliding-window GQA layers with KV rollback, and rank-R top-k path
- * selector).
+ * references), and CPU reference runner. The architecture follows the published
+ * DFlash2 reference (modeling_dflash2.py of NVIDIA/Model-Optimizer, checkpoint
+ * RadixArk/Qwen4-35B-A3B-Dflash2): target tap projection, sliding-window GQA
+ * layers with KV rollback, a linear two-sided DFlashGroupedConv around every
+ * attention and MLP sublayer, and a CandidateSelector whose greedy walk is
+ * seeded by the anchor token.
  */
 #ifndef CINDER_ENGINE_DFLASH2_MODEL_H
 #define CINDER_ENGINE_DFLASH2_MODEL_H
@@ -40,6 +43,13 @@ struct DFlash2Config {
 	uint32_t              vocab_size         = 0u;
 	uint32_t              target_hidden_size = 0u;
 	std::vector<uint32_t> target_layer_ids;
+
+	/*
+	 * Block attention mask. false (default) = bidirectional: every draft row attends to the whole block; true = row b
+	 * attends to the block rows [0, b] only. The sliding-window context is always fully visible. Read from the first
+	 * non-null of dflash_config.causal, text_config.is_causal, then the top-level is_causal of config.json.
+	 */
+	bool                  is_causal          = false;
 
 	uint32_t kv_group_size() const
 	{
@@ -79,10 +89,16 @@ struct DFlash2LayerWeights {
 	std::vector<float> o_bias;                     /* optional [hidden_size] */
 	std::vector<float> q_norm_w;                   /* optional [head_dim] */
 	std::vector<float> k_norm_w;                   /* optional [head_dim] */
-	std::vector<float> attn_conv_kernel_proj_w;    /* optional [conv_groups * conv_kernel_size, hidden_size] */
-	std::vector<float> attn_conv_kernel_proj_b;    /* optional [conv_groups * conv_kernel_size] */
-	std::vector<float> mlp_conv_kernel_proj_w;     /* optional [conv_groups * conv_kernel_size, hidden_size] */
-	std::vector<float> mlp_conv_kernel_proj_b;     /* optional [conv_groups * conv_kernel_size] */
+	/*
+	 * DFlashGroupedConv around the attention (attention_conv) and the MLP (mlp_conv), each present as a pair or not at
+	 * all (empty = no convolution):
+	 *   *_conv_base_kernel:   [2, conv_kernel_size, hidden_size]; side 0 filters the sublayer input, side 1 its output
+	 *   *_conv_kernel_proj_w: [2 * conv_kernel_size * conv_groups, hidden_size]; no bias
+	 */
+	std::vector<float> attn_conv_base_kernel;
+	std::vector<float> attn_conv_kernel_proj_w;
+	std::vector<float> mlp_conv_base_kernel;
+	std::vector<float> mlp_conv_kernel_proj_w;
 	std::vector<float> gate_proj_w;                /* [intermediate_size, hidden_size] */
 	std::vector<float> up_proj_w;                  /* [intermediate_size, hidden_size] */
 	std::vector<float> down_proj_w;                /* [hidden_size, intermediate_size] */
@@ -93,6 +109,36 @@ struct DFlash2SelectorWeights {
 	std::vector<float> predecessor_codebook;       /* [vocab_size, selector_rank] */
 	std::vector<float> successor_codebook;         /* [vocab_size, selector_rank] */
 };
+
+/*
+ * DFlashGroupedConv of one draft block of `rows` consecutive positions (hidden channels in groups of group_size, the
+ * last group possibly ragged; taps never cross the block start). `dflash2_conv_coefficients` projects the sublayer input
+ * into the per-position kernel deltas of both sides, `dflash2_conv_apply` filters one side of a sublayer input (side 0)
+ * or output (side 1):
+ *
+ *   coeffs[r][s][k][g] = sum_h kernel_proj_w[(s * taps + k) * groups + g][h] * x_in[r][h]
+ *   out[t][c]          = sum_{k = 0 .. min(taps - 1, t)} (base[side][k][c] + coeffs[t][side][k][c / group_size])
+ *                                                         * x[t - k][c]
+ *
+ * Linear (no softmax). With the identity initialisation (base[side][0][c] = 1, every other tap and the projection 0)
+ * both sides return their input unchanged. groups = ceil(hidden / group_size); out must not alias x.
+ */
+void dflash2_conv_coefficients(const float *x_in,
+			       uint32_t rows,
+			       uint32_t hidden,
+			       uint32_t taps,
+			       uint32_t groups,
+			       const float *kernel_proj_w,
+			       float *coeffs);
+void dflash2_conv_apply(const float *x,
+			uint32_t rows,
+			uint32_t hidden,
+			uint32_t group_size,
+			uint32_t taps,
+			const float *base_kernel,
+			const float *coeffs,
+			uint32_t side,
+			float *out);
 
 struct DFlash2Weights {
 	uint32_t                         target_hidden_size = 0u;

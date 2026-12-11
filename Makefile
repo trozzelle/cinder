@@ -383,9 +383,9 @@ $(ASAN_DIR)/test_engine_draft_hybrid: $(ASAN_OBJ_DIR)/test_cpp_test_engine_draft
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
 
-$(ASAN_DIR)/test_engine_dflash2: $(ASAN_OBJ_DIR)/test_cpp_test_engine_dflash2.o $(ASAN_ENGINE_STORE_OBJS)
+$(ASAN_DIR)/test_engine_dflash2: $(ASAN_OBJ_DIR)/test_cpp_test_engine_dflash2.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_dflash2.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
 
 $(ASAN_DIR)/test_engine_kv_pool: $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_pool.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -394,9 +394,9 @@ $(ASAN_DIR)/test_mock_hip.dylib: tests/mock_hip.c tests/mock_hip.h
 	@mkdir -p $(ASAN_DIR)
 	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib -fsanitize=address,undefined -fno-omit-frame-pointer tests/mock_hip.c -o $@
 
-$(ASAN_DIR)/test_engine_hip_mock: $(ASAN_OBJ_DIR)/test_cpp_test_engine_hip_mock.o $(ASAN_ENGINE_HIP_OBJS) | check-macrdna-sdk
+$(ASAN_DIR)/test_engine_hip_mock: $(ASAN_OBJ_DIR)/test_cpp_test_engine_hip_mock.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_hip_mock.o $(ASAN_ENGINE_HIP_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lpthread -ldl -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_hip_mock.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
 
 $(ASAN_DIR)/test_engine_inkling2_hip_mock: $(ASAN_OBJ_DIR)/test_cpp_test_engine_inkling2_hip_mock.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -1170,10 +1170,11 @@ build/test_engine_draft_hybrid: tests/test_engine_draft_hybrid.cpp engine/draft_
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_draft_hybrid.cpp $(ENGINE_OBJ_DIR)/draft_hybrid.o -o $@
 	@echo "Built $@"
 
-build/test_engine_dflash2: tests/test_engine_dflash2.cpp engine/dflash2_model.h $(ENGINE_STORE_OBJS) | check-macrdna-sdk
+build/test_engine_dflash2: tests/test_engine_dflash2.cpp tests/mini_gguf.h engine/dflash2_model.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
 	@mkdir -p build
-	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_dflash2.cpp $(ENGINE_STORE_OBJS) \
-		$(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_dflash2.cpp $(ENGINE_CORE_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) \
+		-framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 
 build/test_engine_kv_pool: tests/test_engine_kv_pool.cpp $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
@@ -1183,7 +1184,7 @@ build/test_engine_kv_pool: tests/test_engine_kv_pool.cpp $(ENGINE_CORE_OBJS) $(E
 		-framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_batch: tests/test_engine_batch.cpp $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
+build/test_engine_batch: tests/test_engine_batch.cpp tests/mini_gguf.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_batch.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
@@ -1274,11 +1275,11 @@ build/test_mock_hip.dylib: tests/mock_hip.c tests/mock_hip.h
 	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib tests/mock_hip.c -o $@
 	@echo "Built $@"
 
-build/test_engine_hip_mock: tests/test_engine_hip_mock.cpp tests/mock_hip.h engine/artifact_paths.h $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/hip_quant_ops.o $(ENGINE_OBJ_DIR)/hip_quant_exl3.o $(ENGINE_OBJ_DIR)/hip_quant_fp4.o $(ENGINE_OBJ_DIR)/hip_quant_fitq.o $(ENGINE_OBJ_DIR)/hip_graph_cache.o $(ENGINE_OBJ_DIR)/backend_hip.o | check-macrdna-sdk
+build/test_engine_hip_mock: tests/test_engine_hip_mock.cpp tests/mock_hip.h tests/mini_gguf.h engine/artifact_paths.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
 	@mkdir -p build
-	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_hip_mock.cpp $(filter %.o,$^) \
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_hip_mock.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
-		-framework Metal -framework Foundation -lpthread -ldl -o $@
+		-framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 
 build/test_engine_inkling2_hip_mock: tests/test_engine_inkling2_hip_mock.cpp tests/mock_hip.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk

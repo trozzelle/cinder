@@ -350,6 +350,22 @@ int build_head_screen_draft2b(const WeightBundle &lm_head, uint32_t V, uint32_t 
 	return 0;
 }
 
+int build_head_screen_draft2b_f32(const float *rows, size_t n_elems, uint32_t V, uint32_t K, HeadScreenData &out)
+{
+	if (!rows || V == 0u || K == 0u || n_elems != static_cast<size_t>(V) * K)
+		return -EINVAL;
+	WeightBundle wb{};
+	wb.ggml_type           = GgmlType::F32;
+	wb.n_planes            = 1u;
+	wb.materialized        = true;
+	wb.planes[0].data      = reinterpret_cast<const uint8_t *>(rows);
+	wb.planes[0].nbytes    = n_elems * sizeof(float);
+	wb.planes[0].row_bytes = static_cast<uint32_t>(static_cast<size_t>(K) * sizeof(float));
+	wb.planes[0].dtype     = PlaneDtype::RawBlock;
+	wb.planes[0].layout    = PlaneLayout::RowMajor;
+	return build_head_screen_draft2b(wb, V, K, out);
+}
+
 int head_screen_exact_topk_cpu(const HeadScreenData &hs,
 			       const WeightBundle &lm_head,
 			       const float *x,

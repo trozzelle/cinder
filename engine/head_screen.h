@@ -79,6 +79,12 @@ int build_head_screen(const WeightBundle &lm_head, uint32_t V, uint32_t K, HeadS
 int build_head_screen_draft2b(const WeightBundle &lm_head, uint32_t V, uint32_t K, HeadScreenData &out);
 
 /*
+ * build_head_screen_draft2b() over a dense row-major FP32 matrix [V rows, K columns] held in host memory
+ * (a DFlash2 checkpoint's own lm_head).
+ */
+int build_head_screen_draft2b_f32(const float *rows, size_t n_elems, uint32_t V, uint32_t K, HeadScreenData &out);
+
+/*
  * Provably exact CPU top-k / greedy oracle matching brute-force dot_weight_row().
  */
 int head_screen_exact_topk_cpu(const HeadScreenData &hs,

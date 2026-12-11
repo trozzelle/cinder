@@ -2,9 +2,10 @@
  * Cinder: engine/dflash2_model.cpp
  *
  * DFlash2DraftModel config parser, SafetensorsHfArchive-backed loader, and
- * single-pass CPU reference runner (target tap projection, grouped dynamic
- * causal conv, sliding-window GQA layers with KV rollback, and rank-R top-k
- * candidate path selector).
+ * single-pass CPU reference runner following modeling_dflash2.py (target tap
+ * projection, a linear two-sided DFlashGroupedConv around every attention and
+ * MLP sublayer, sliding-window GQA layers with KV rollback, and the
+ * anchor-seeded greedy CandidateSelector walk).
  */
 
 #include "dflash2_model.h"
@@ -227,6 +228,28 @@ void rmsnorm_rows(const float *x,
 	}
 }
 
+/* y[r][o] = bias[o] + sum_i x[r][i] * w[o][i] for raw row-major buffers; bias may be null. */
+void linear_rows_raw(const float *x,
+		     const float *w,
+		     const float *bptr,
+		     uint32_t n_rows,
+		     uint32_t out_dim,
+		     uint32_t in_dim,
+		     float *y)
+{
+	for (uint32_t r = 0u; r < n_rows; r++) {
+		const float *xr = x + static_cast<size_t>(r) * in_dim;
+		float *yr = y + static_cast<size_t>(r) * out_dim;
+		for (uint32_t o = 0u; o < out_dim; o++) {
+			const float *wo = w + static_cast<size_t>(o) * in_dim;
+			double acc = bptr ? static_cast<double>(bptr[o]) : 0.0;
+			for (uint32_t i = 0u; i < in_dim; i++)
+				acc += static_cast<double>(xr[i]) * static_cast<double>(wo[i]);
+			yr[o] = static_cast<float>(acc);
+		}
+	}
+}
+
 void linear_rows(const float *x,
 		 const std::vector<float> &w,
 		 const std::vector<float> *bias,
@@ -236,17 +259,7 @@ void linear_rows(const float *x,
 		 float *y)
 {
 	const float *bptr = (bias && bias->size() == out_dim) ? bias->data() : nullptr;
-	for (uint32_t r = 0u; r < n_rows; r++) {
-		const float *xr = x + static_cast<size_t>(r) * in_dim;
-		float *yr = y + static_cast<size_t>(r) * out_dim;
-		for (uint32_t o = 0u; o < out_dim; o++) {
-			const float *wo = w.data() + static_cast<size_t>(o) * in_dim;
-			double acc = bptr ? static_cast<double>(bptr[o]) : 0.0;
-			for (uint32_t i = 0u; i < in_dim; i++)
-				acc += static_cast<double>(xr[i]) * static_cast<double>(wo[i]);
-			yr[o] = static_cast<float>(acc);
-		}
-	}
+	linear_rows_raw(x, w.data(), bptr, n_rows, out_dim, in_dim, y);
 }
 
 void apply_rope_neox(float *vec, uint32_t head_dim, uint32_t pos, float theta)
@@ -266,86 +279,124 @@ void apply_rope_neox(float *vec, uint32_t head_dim, uint32_t pos, float theta)
 	}
 }
 
-void apply_dynamic_causal_conv(float *x,
-			       const std::vector<float> &kernel_proj_w,
-			       const std::vector<float> &kernel_proj_b,
-			       uint32_t block_size,
-			       uint32_t hidden_size,
-			       uint32_t kernel_size,
-			       uint32_t group_size)
+std::string strip_alias_prefix(const std::string &raw_name)
 {
-	if (kernel_proj_w.empty() || kernel_size == 0u || group_size == 0u)
-		return;
-	const uint64_t n_groups64 = (static_cast<uint64_t>(hidden_size) + group_size - 1u) / group_size;
-	uint64_t proj_dim64 = 0u;
-	if (__builtin_mul_overflow(n_groups64, static_cast<uint64_t>(kernel_size), &proj_dim64) ||
-	    proj_dim64 > std::numeric_limits<uint32_t>::max())
-		return;
-	const uint32_t n_groups = static_cast<uint32_t>(n_groups64);
-	const uint32_t proj_dim = static_cast<uint32_t>(proj_dim64);
-	if (kernel_proj_w.size() != static_cast<size_t>(proj_dim) * hidden_size)
-		return;
-
-	std::vector<float> raw_k(static_cast<size_t>(block_size) * proj_dim, 0.0f);
-	linear_rows(x, kernel_proj_w,
-		    kernel_proj_b.empty() ? nullptr : &kernel_proj_b,
-		    block_size, proj_dim, hidden_size, raw_k.data());
-
-	/* Softmax-normalize dynamic kernel taps per group for bounded causal mixing. */
-	std::vector<float> dyn_w(static_cast<size_t>(block_size) * proj_dim, 0.0f);
-	for (uint32_t t = 0u; t < block_size; t++) {
-		for (uint32_t g = 0u; g < n_groups; g++) {
-			const size_t off = static_cast<size_t>(t) * proj_dim +
-					   static_cast<size_t>(g) * kernel_size;
-			float mx = raw_k[off];
-			for (uint32_t k = 1u; k < kernel_size; k++)
-				mx = std::max(mx, raw_k[off + k]);
-			float sum = 0.0f;
-			for (uint32_t k = 0u; k < kernel_size; k++) {
-				const float e = std::expf(raw_k[off + k] - mx);
-				dyn_w[off + k] = e;
-				sum += e;
-			}
-			const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-			for (uint32_t k = 0u; k < kernel_size; k++)
-				dyn_w[off + k] *= inv;
-		}
+	static constexpr const char *kPrefixes[] = {"model.", "draft_model."};
+	for (const char *pfx : kPrefixes) {
+		const size_t n = std::strlen(pfx);
+		if (raw_name.compare(0u, n, pfx) == 0)
+			return raw_name.substr(n);
 	}
-
-	std::vector<float> src(x, x + static_cast<size_t>(block_size) * hidden_size);
-	for (uint32_t t = 0u; t < block_size; t++) {
-		float *yt = x + static_cast<size_t>(t) * hidden_size;
-		const float *wt = dyn_w.data() + static_cast<size_t>(t) * proj_dim;
-		for (uint32_t c = 0u; c < hidden_size; c++) {
-			const uint32_t g = c / group_size;
-			const float *wg = wt + static_cast<size_t>(g) * kernel_size;
-			double acc = 0.0;
-			for (uint32_t k = 0u; k < kernel_size; k++) {
-				if (t < k)
-					continue;
-				const float xv = src[static_cast<size_t>(t - k) * hidden_size + c];
-				acc += static_cast<double>(wg[k]) * static_cast<double>(xv);
-			}
-			yt[c] = static_cast<float>(acc);
-		}
-	}
+	return raw_name;
 }
 
-void log_softmax_row(const float *logits, uint32_t vocab_size, std::vector<float> &out)
+/*
+ * Tensors of the DFlashGroupedConv wrappers and of the CandidateSelector under any spelling (canonical, legacy or
+ * misnamed): the loader consumes the canonical ones, every other one is a weight it would silently drop.
+ */
+bool is_conv_or_selector_tensor(const std::string &raw_name)
 {
-	out.resize(vocab_size);
-	float mx = logits[0];
-	for (uint32_t v = 1u; v < vocab_size; v++)
-		mx = std::max(mx, logits[v]);
-	double sum = 0.0;
-	for (uint32_t v = 0u; v < vocab_size; v++)
-		sum += std::exp(static_cast<double>(logits[v] - mx));
-	const float lse = mx + static_cast<float>(std::log(sum));
-	for (uint32_t v = 0u; v < vocab_size; v++)
-		out[v] = logits[v] - lse;
+	const std::string stem = strip_alias_prefix(raw_name);
+	if (stem.rfind("candidate_selector.", 0u) == 0u || stem.rfind("selector.", 0u) == 0u)
+		return true;
+	static constexpr char kLayers[] = "layers.";
+	if (stem.rfind(kLayers, 0u) != 0u)
+		return false;
+	const size_t after_index = stem.find('.', sizeof(kLayers) - 1u);
+	return after_index != std::string::npos && stem.find("conv", after_index) != std::string::npos;
+}
+
+/*
+ * One DFlashGroupedConv: base_kernel [2, taps, hidden] and kernel_projection.weight [2 * taps * groups, hidden] under
+ * `module` ("layers.N.attention_conv."). Both tensors or neither; a lone one, or a wrong shape, is refused so that a
+ * convolution is never silently dropped.
+ */
+int load_conv_pair(const std::unordered_map<std::string, SafetensorsRawTensor> &raw,
+		   const std::string &module,
+		   uint64_t hidden,
+		   uint64_t taps,
+		   uint64_t groups,
+		   std::vector<float> &base_out,
+		   std::vector<float> &proj_out,
+		   std::set<std::string> &consumed,
+		   std::string *err)
+{
+	base_out.clear();
+	proj_out.clear();
+	const SafetensorsRawTensor *base_rt = find_tensor_alias(raw, module + "base_kernel");
+	const SafetensorsRawTensor *proj_rt = find_tensor_alias(raw, module + "kernel_projection.weight");
+	if (!base_rt && !proj_rt)
+		return 0;
+	if (!base_rt || !proj_rt) {
+		set_err(err, "incomplete DFlash2 conv '" + module +
+				     "': base_kernel and kernel_projection.weight must both be present");
+		return -EINVAL;
+	}
+	if (base_rt->shape.size() != 3u || base_rt->shape[0] != 2u || base_rt->shape[1] != taps ||
+	    base_rt->shape[2] != hidden) {
+		set_err(err, "unexpected shape on DFlash2 conv tensor '" + base_rt->raw_name +
+				     "' (expected [2, conv_kernel_size, hidden_size])");
+		return -EINVAL;
+	}
+	if (proj_rt->shape.size() != 2u || proj_rt->shape[0] != 2u * taps * groups || proj_rt->shape[1] != hidden) {
+		set_err(err, "unexpected shape on DFlash2 conv tensor '" + proj_rt->raw_name +
+				     "' (expected [2 * conv_kernel_size * hidden_size / conv_group_size, hidden_size])");
+		return -EINVAL;
+	}
+	int rc = decode_raw_tensor_f32(*base_rt, base_out, err);
+	if (rc == 0)
+		rc = decode_raw_tensor_f32(*proj_rt, proj_out, err);
+	if (rc != 0) {
+		base_out.clear();
+		proj_out.clear();
+		return rc;
+	}
+	consumed.insert(base_rt->raw_name);
+	consumed.insert(proj_rt->raw_name);
+	return 0;
 }
 
 } /* namespace */
+
+void dflash2_conv_coefficients(const float *x_in,
+			       uint32_t rows,
+			       uint32_t hidden,
+			       uint32_t taps,
+			       uint32_t groups,
+			       const float *kernel_proj_w,
+			       float *coeffs)
+{
+	linear_rows_raw(x_in, kernel_proj_w, nullptr, rows, 2u * taps * groups, hidden, coeffs);
+}
+
+void dflash2_conv_apply(const float *x,
+			uint32_t rows,
+			uint32_t hidden,
+			uint32_t group_size,
+			uint32_t taps,
+			const float *base_kernel,
+			const float *coeffs,
+			uint32_t side,
+			float *out)
+{
+	const uint32_t groups    = (hidden + group_size - 1u) / group_size;
+	const size_t   row_coeff = static_cast<size_t>(2u) * taps * groups;
+	const float   *base      = base_kernel + static_cast<size_t>(side) * taps * hidden;
+	for (uint32_t t = 0u; t < rows; t++) {
+		const float   *ct    = coeffs + static_cast<size_t>(t) * row_coeff + static_cast<size_t>(side) * taps * groups;
+		const uint32_t n_tap = std::min(taps, t + 1u); /* taps never cross the block start */
+		for (uint32_t c = 0u; c < hidden; c++) {
+			const uint32_t g   = c / group_size;
+			double         acc = 0.0;
+			for (uint32_t k = 0u; k < n_tap; k++) {
+				const double kernel = static_cast<double>(base[static_cast<size_t>(k) * hidden + c]) +
+						      static_cast<double>(ct[static_cast<size_t>(k) * groups + g]);
+				acc += kernel * static_cast<double>(x[static_cast<size_t>(t - k) * hidden + c]);
+			}
+			out[static_cast<size_t>(t) * hidden + c] = static_cast<float>(acc);
+		}
+	}
+}
 
 int parse_dflash2_config_json(const JsonValue &root,
 			      DFlash2Config &out,
@@ -524,6 +575,10 @@ int parse_dflash2_config_json(const JsonValue &root,
 		if (out.conv_group_size == 0u)
 			out.conv_group_size = out.hidden_size;
 	}
+	if (out.conv_kernel_size > out.block_size) {
+		set_err(err, "DFlash2 conv_kernel_size must not exceed block_size");
+		return -EINVAL;
+	}
 
 	if (!get_u32_multi(dc, tc, &root, "selector_rank", out.selector_rank, found)) {
 		set_err(err, "DFlash2 config invalid selector_rank");
@@ -533,6 +588,69 @@ int parse_dflash2_config_json(const JsonValue &root,
 	    out.selector_top_k == 0u) {
 		set_err(err, "DFlash2 config invalid selector_top_k");
 		return -EINVAL;
+	}
+
+	/* Block attention mask: dflash_config.causal wins over the HF-style is_causal of text_config / the top level. */
+	{
+		const JsonValue *cv = dc ? dc->find("causal") : nullptr;
+		if (!cv || cv->is_null())
+			cv = tc ? tc->find("is_causal") : nullptr;
+		if (!cv || cv->is_null())
+			cv = root.find("is_causal");
+		if (cv && !cv->is_null()) {
+			if (!cv->is_bool()) {
+				set_err(err, "DFlash2 config causal / is_causal must be a boolean");
+				return -EINVAL;
+			}
+			out.is_causal = cv->as_bool();
+		}
+	}
+
+	/*
+	 * Upstream DFlash2 config knobs this runtime does not implement. Each one is accepted only at its neutral value
+	 * (absent, null, or the identity of the transform) in dflash_config, text_config and the top level, so a
+	 * checkpoint that relies on one is refused rather than silently drafted wrongly.
+	 */
+	{
+		const JsonValue *scopes[3] = {dc, tc, &root};
+		auto unsupported = [&](const char *key, const char *neutral) {
+			set_err(err, std::string("DFlash2 config ") + key + " is not supported by this runtime (only " + neutral +
+					     " is)");
+			return -ENOTSUP;
+		};
+		for (const JsonValue *sc : scopes) {
+			if (!sc || !sc->is_object())
+				continue;
+			auto is_num = [&](const char *key, double neutral) {
+				const JsonValue *v = sc->find(key);
+				return !v || v->is_null() || (v->is_number() && std::fabs(v->as_double(0.0) - neutral) <= 1e-6);
+			};
+			auto is_false = [&](const char *key) {
+				const JsonValue *v = sc->find(key);
+				return !v || v->is_null() || (v->is_bool() && !v->as_bool());
+			};
+			if (!is_num("output_multiplier", 1.0))
+				return unsupported("output_multiplier", "1.0");
+			if (!is_num("final_logit_softcapping", 0.0))
+				return unsupported("final_logit_softcapping", "null or 0");
+			if (!is_false("attention_sink_bias"))
+				return unsupported("attention_sink_bias", "false");
+			if (!is_num("attention_value_scale", 1.0))
+				return unsupported("attention_value_scale", "null or 1.0");
+			if (!is_false("use_gemma_norm"))
+				return unsupported("use_gemma_norm", "false");
+			/* sliding_window == 0 (full attention) is refused above, so only sliding layers are valid. */
+			if (const JsonValue *lt = sc->find("layer_types"); lt && !lt->is_null()) {
+				if (!lt->is_array()) {
+					set_err(err, "DFlash2 config layer_types must be an array");
+					return -EINVAL;
+				}
+				for (const JsonValue &el : lt->as_array()) {
+					if (!el.is_string() || el.as_string() != "sliding_attention")
+						return unsupported("layer_types", "sliding_attention for every layer");
+				}
+			}
+		}
 	}
 
 	if (!get_f32_multi(tc, &root, "rms_norm_eps", out.rms_eps, found) ||
@@ -701,8 +819,9 @@ int DFlash2ModelStore::open(const std::string &path, std::string *err)
 	}
 
 	/* Layers */
-	const uint64_t conv_proj_rows = static_cast<uint64_t>(cfg_.conv_groups()) *
-					cfg_.conv_kernel_size;
+	const uint64_t conv_taps   = cfg_.conv_kernel_size;
+	const uint64_t conv_groups = cfg_.conv_groups();
+	std::set<std::string> consumed; /* conv / selector tensors the loader took; see the scan below */
 	weights_.layers.resize(cfg_.num_hidden_layers);
 	for (uint32_t l = 0u; l < cfg_.num_hidden_layers; l++) {
 		const std::string pfx = "layers." + std::to_string(l) + ".";
@@ -727,52 +846,20 @@ int DFlash2ModelStore::open(const std::string &path, std::string *err)
 			return rc;
 		}
 
-		/* Optional grouped dynamic causal conv projections */
-		if (find_tensor_alias(raw, pfx + "self_attn.dynamic_conv.kernel_proj.weight")) {
-			if ((rc = load_tensor_2d(raw, pfx + "self_attn.dynamic_conv.kernel_proj.weight",
-						 conv_proj_rows, H, true, lw.attn_conv_kernel_proj_w, err)) != 0 ||
-			    (rc = load_tensor_1d(raw, pfx + "self_attn.dynamic_conv.kernel_proj.bias",
-						 conv_proj_rows, false, lw.attn_conv_kernel_proj_b, err)) != 0) {
-				close();
-				return rc;
-			}
-		} else if (find_tensor_alias(raw, pfx + "attn_conv.kernel_proj.weight")) {
-			if ((rc = load_tensor_2d(raw, pfx + "attn_conv.kernel_proj.weight",
-						 conv_proj_rows, H, true, lw.attn_conv_kernel_proj_w, err)) != 0 ||
-			    (rc = load_tensor_1d(raw, pfx + "attn_conv.kernel_proj.bias",
-						 conv_proj_rows, false, lw.attn_conv_kernel_proj_b, err)) != 0) {
-				close();
-				return rc;
-			}
-		}
-
-		if (find_tensor_alias(raw, pfx + "mlp.dynamic_conv.kernel_proj.weight")) {
-			if ((rc = load_tensor_2d(raw, pfx + "mlp.dynamic_conv.kernel_proj.weight",
-						 conv_proj_rows, H, true, lw.mlp_conv_kernel_proj_w, err)) != 0 ||
-			    (rc = load_tensor_1d(raw, pfx + "mlp.dynamic_conv.kernel_proj.bias",
-						 conv_proj_rows, false, lw.mlp_conv_kernel_proj_b, err)) != 0) {
-				close();
-				return rc;
-			}
-		} else if (find_tensor_alias(raw, pfx + "mlp_conv.kernel_proj.weight")) {
-			if ((rc = load_tensor_2d(raw, pfx + "mlp_conv.kernel_proj.weight",
-						 conv_proj_rows, H, true, lw.mlp_conv_kernel_proj_w, err)) != 0 ||
-			    (rc = load_tensor_1d(raw, pfx + "mlp_conv.kernel_proj.bias",
-						 conv_proj_rows, false, lw.mlp_conv_kernel_proj_b, err)) != 0) {
-				close();
-				return rc;
-			}
+		/* Optional DFlashGroupedConv around attention and MLP: base_kernel + kernel_projection pairs */
+		if ((rc = load_conv_pair(raw, pfx + "attention_conv.", H, conv_taps, conv_groups,
+					 lw.attn_conv_base_kernel, lw.attn_conv_kernel_proj_w, consumed, err)) != 0 ||
+		    (rc = load_conv_pair(raw, pfx + "mlp_conv.", H, conv_taps, conv_groups,
+					 lw.mlp_conv_base_kernel, lw.mlp_conv_kernel_proj_w, consumed, err)) != 0) {
+			close();
+			return rc;
 		}
 	}
 
-	/* Optional rank-R candidate path selector */
-	const SafetensorsRawTensor *sel_hp = find_tensor_alias(raw, "selector.hidden_projection.weight");
-	const SafetensorsRawTensor *sel_pr = find_tensor_alias(raw, "selector.predecessor_codebook");
-	if (!sel_pr)
-		sel_pr = find_tensor_alias(raw, "selector.predecessor_codebook.weight");
-	const SafetensorsRawTensor *sel_su = find_tensor_alias(raw, "selector.successor_codebook");
-	if (!sel_su)
-		sel_su = find_tensor_alias(raw, "selector.successor_codebook.weight");
+	/* Optional rank-R CandidateSelector: all three tensors or none */
+	const SafetensorsRawTensor *sel_hp = find_tensor_alias(raw, "candidate_selector.hidden_projection.weight");
+	const SafetensorsRawTensor *sel_pr = find_tensor_alias(raw, "candidate_selector.predecessor_codebook");
+	const SafetensorsRawTensor *sel_su = find_tensor_alias(raw, "candidate_selector.successor_codebook");
 
 	if (sel_hp || sel_pr || sel_su) {
 		if (!sel_hp || !sel_pr || !sel_su || cfg_.selector_rank == 0u) {
@@ -801,6 +888,24 @@ int DFlash2ModelStore::open(const std::string &path, std::string *err)
 			return rc;
 		}
 		weights_.has_selector = true;
+		consumed.insert(sel_hp->raw_name);
+		consumed.insert(sel_pr->raw_name);
+		consumed.insert(sel_su->raw_name);
+	}
+
+	/*
+	 * Every conv / selector tensor of the archive must have been consumed above. One published under any other name,
+	 * layer index or prefix would be dropped without a trace and the drafter would silently compute something else.
+	 */
+	for (const auto &kv : raw) {
+		if (is_conv_or_selector_tensor(kv.first) && consumed.count(kv.first) == 0u) {
+			set_err(err, "unexpected DFlash2 conv / selector tensor '" + kv.first +
+					     "' (expected layers.N.{attention_conv,mlp_conv}.{base_kernel,kernel_projection.weight} "
+					     "within num_hidden_layers, or candidate_selector.{hidden_projection.weight,"
+					     "predecessor_codebook,successor_codebook}, without duplicates)");
+			close();
+			return -EINVAL;
+		}
 	}
 
 	if (cfg_.vocab_size != 0u &&
@@ -849,6 +954,7 @@ int DFlash2CpuRunner::init(const DFlash2Config &cfg,
 	    cfg.num_kv_heads == 0u || (cfg.num_attn_heads % cfg.num_kv_heads) != 0u ||
 	    cfg.head_dim == 0u || (cfg.head_dim % 2u) != 0u ||
 	    cfg.sliding_window == 0u || cfg.block_size < 2u ||
+	    cfg.conv_kernel_size == 0u || cfg.conv_group_size == 0u || cfg.conv_kernel_size > cfg.block_size ||
 	    cfg.target_layer_ids.empty() || weights.target_hidden_size == 0u) {
 		set_err(err, "invalid DFlash2Config or target_hidden_size for DFlash2CpuRunner");
 		return -EINVAL;
@@ -869,19 +975,21 @@ int DFlash2CpuRunner::init(const DFlash2Config &cfg,
 	const size_t     I         = cfg.intermediate_size;
 	const size_t     n_taps    = cfg.target_layer_ids.size();
 	const size_t     n_groups  = cfg.conv_groups();
-	size_t q_dim = 0u, kv_dim = 0u, fc_in = 0u, proj_rows = 0u;
-	size_t fc_elems = 0u, q_elems = 0u, kv_elems = 0u, mlp_elems = 0u, proj_elems = 0u;
+	const size_t     conv_taps = cfg.conv_kernel_size;
+	size_t q_dim = 0u, kv_dim = 0u, fc_in = 0u, conv_rows = 0u, conv_base_elems = 0u;
+	size_t fc_elems = 0u, q_elems = 0u, kv_elems = 0u, mlp_elems = 0u, conv_proj_elems = 0u;
 	const bool dims_ok =
 		checked_mul(cfg.num_attn_heads, cfg.head_dim, q_dim) &&
 		checked_mul(cfg.num_kv_heads, cfg.head_dim, kv_dim) &&
 		checked_mul(n_taps, weights.target_hidden_size, fc_in) &&
-		checked_mul(n_groups, cfg.conv_kernel_size, proj_rows) &&
-		q_dim <= kMaxDim && kv_dim <= kMaxDim && fc_in <= kMaxDim && proj_rows <= kMaxDim &&
+		checked_mul(2u * conv_taps, n_groups, conv_rows) &&
+		checked_mul(2u * conv_taps, H, conv_base_elems) &&
+		q_dim <= kMaxDim && kv_dim <= kMaxDim && fc_in <= kMaxDim && conv_rows <= kMaxDim &&
 		checked_mul(H, fc_in, fc_elems) &&
 		checked_mul(q_dim, H, q_elems) &&
 		checked_mul(kv_dim, H, kv_elems) &&
 		checked_mul(I, H, mlp_elems) &&
-		checked_mul(proj_rows, H, proj_elems);
+		checked_mul(conv_rows, H, conv_proj_elems);
 	if (!dims_ok) {
 		set_err(err, "DFlash2Config dimensions overflow 32-bit kernel indexing");
 		return -EINVAL;
@@ -889,6 +997,12 @@ int DFlash2CpuRunner::init(const DFlash2Config &cfg,
 
 	auto bad_opt = [](const std::vector<float> &v, size_t n) {
 		return !v.empty() && v.size() != n;
+	};
+	/* A DFlashGroupedConv is a pair: both tensors, exactly sized, or neither. */
+	auto bad_conv = [&](const std::vector<float> &base, const std::vector<float> &proj) {
+		if (base.empty() && proj.empty())
+			return false;
+		return base.size() != conv_base_elems || proj.size() != conv_proj_elems;
 	};
 
 	if (weights.fc_w.size() != fc_elems ||
@@ -920,10 +1034,8 @@ int DFlash2CpuRunner::init(const DFlash2Config &cfg,
 		    bad_opt(lw.k_bias, kv_dim) ||
 		    bad_opt(lw.v_bias, kv_dim) ||
 		    bad_opt(lw.o_bias, H) ||
-		    bad_opt(lw.attn_conv_kernel_proj_w, proj_elems) ||
-		    bad_opt(lw.attn_conv_kernel_proj_b, proj_rows) ||
-		    bad_opt(lw.mlp_conv_kernel_proj_w, proj_elems) ||
-		    bad_opt(lw.mlp_conv_kernel_proj_b, proj_rows)) {
+		    bad_conv(lw.attn_conv_base_kernel, lw.attn_conv_kernel_proj_w) ||
+		    bad_conv(lw.mlp_conv_base_kernel, lw.mlp_conv_kernel_proj_w)) {
 			set_err(err, "DFlash2LayerWeights optional tensor size mismatch at layer " +
 					     std::to_string(l));
 			return -EINVAL;
@@ -1151,6 +1263,13 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 	std::vector<float> mlp_out(static_cast<size_t>(B) * H, 0.0f);
 	std::vector<float> scores(total_kv, 0.0f);
 
+	/* DFlashGroupedConv scratch: the per-position kernel deltas of both sides and the two filtered blocks. */
+	const uint32_t     conv_taps   = cfg_.conv_kernel_size;
+	const uint32_t     conv_groups = cfg_.conv_groups();
+	std::vector<float> conv_coeffs(static_cast<size_t>(B) * 2u * conv_taps * conv_groups, 0.0f);
+	std::vector<float> x_conv(static_cast<size_t>(B) * H, 0.0f);
+	std::vector<float> conv_out(static_cast<size_t>(B) * H, 0.0f);
+
 	/* 3. N sliding-window GQA transformer layers */
 	for (uint32_t l = 0u; l < cfg_.num_hidden_layers; l++) {
 		const DFlash2LayerWeights &lw = weights_.layers[l];
@@ -1188,13 +1307,24 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 						   : lc.v.data() + (p % kv_cap_) * kv_dim;
 		};
 
-		/* Block Q, K, V */
+		const bool attn_conv = !lw.attn_conv_kernel_proj_w.empty();
+		const bool mlp_conv  = !lw.mlp_conv_kernel_proj_w.empty();
+
+		/* Block Q, K, V of the input filtered by the attention conv (DFlashGroupedConv.prepare, side 0) */
 		rmsnorm_rows(x.data(), lw.input_layernorm_w.data(), x_norm.data(), B, H, cfg_.rms_eps);
-		linear_rows(x_norm.data(), lw.q_proj_w,
+		const float *attn_in = x_norm.data();
+		if (attn_conv) {
+			dflash2_conv_coefficients(x_norm.data(), B, H, conv_taps, conv_groups,
+						  lw.attn_conv_kernel_proj_w.data(), conv_coeffs.data());
+			dflash2_conv_apply(x_norm.data(), B, H, cfg_.conv_group_size, conv_taps,
+					   lw.attn_conv_base_kernel.data(), conv_coeffs.data(), 0u, x_conv.data());
+			attn_in = x_conv.data();
+		}
+		linear_rows(attn_in, lw.q_proj_w,
 			    lw.q_bias.empty() ? nullptr : &lw.q_bias, B, q_dim, H, q_blk.data());
-		linear_rows(x_norm.data(), lw.k_proj_w,
+		linear_rows(attn_in, lw.k_proj_w,
 			    lw.k_bias.empty() ? nullptr : &lw.k_bias, B, kv_dim, H, k_blk.data());
-		linear_rows(x_norm.data(), lw.v_proj_w,
+		linear_rows(attn_in, lw.v_proj_w,
 			    lw.v_bias.empty() ? nullptr : &lw.v_bias, B, kv_dim, H, v_blk.data());
 
 		for (uint32_t b = 0u; b < B; b++) {
@@ -1215,8 +1345,12 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 			}
 		}
 
-		/* Sliding-window GQA over cached context KV + bidirectional block KV */
+		/*
+		 * Sliding-window GQA over the cached context KV plus the block KV: the whole block (bidirectional) or,
+		 * with is_causal, only the block rows [0, b].
+		 */
 		for (uint32_t b = 0u; b < B; b++) {
+			const size_t total_b = win_len + (cfg_.is_causal ? static_cast<size_t>(b) + 1u : static_cast<size_t>(B));
 			const float *qb = q_blk.data() + static_cast<size_t>(b) * q_dim;
 			float *ob = attn_out.data() + static_cast<size_t>(b) * q_dim;
 			for (uint32_t qh = 0u; qh < n_head; qh++) {
@@ -1224,7 +1358,7 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 				const float *qh_p = qb + static_cast<size_t>(qh) * hd;
 
 				float max_s = -std::numeric_limits<float>::infinity();
-				for (size_t idx = 0u; idx < total_kv; idx++) {
+				for (size_t idx = 0u; idx < total_b; idx++) {
 					const float *k_ptr = (idx < win_len)
 								     ? ctx_k_row(win_start + idx)
 								     : k_blk.data() + (idx - win_len) * kv_dim;
@@ -1240,18 +1374,18 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 				}
 
 				double sum_exp = 0.0;
-				for (size_t idx = 0u; idx < total_kv; idx++) {
+				for (size_t idx = 0u; idx < total_b; idx++) {
 					const float e = std::expf(scores[idx] - max_s);
 					scores[idx] = e;
 					sum_exp += static_cast<double>(e);
 				}
 				const float inv_sum = (sum_exp > 0.0)
-							      ? static_cast<float>(1.0 / sum_exp)
-							      : 0.0f;
+						      ? static_cast<float>(1.0 / sum_exp)
+						      : 0.0f;
 
 				float *oh_p = ob + static_cast<size_t>(qh) * hd;
 				std::fill(oh_p, oh_p + hd, 0.0f);
-				for (size_t idx = 0u; idx < total_kv; idx++) {
+				for (size_t idx = 0u; idx < total_b; idx++) {
 					const float p = scores[idx] * inv_sum;
 					const float *v_ptr = (idx < win_len)
 								     ? ctx_v_row(win_start + idx)
@@ -1266,27 +1400,40 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 		linear_rows(attn_out.data(), lw.o_proj_w,
 			    lw.o_bias.empty() ? nullptr : &lw.o_bias,
 			    B, H, q_dim, attn_proj.data());
-		apply_dynamic_causal_conv(attn_proj.data(),
-					  lw.attn_conv_kernel_proj_w,
-					  lw.attn_conv_kernel_proj_b,
-					  B, H, cfg_.conv_kernel_size, cfg_.conv_group_size);
+		/* The same conv filters the sublayer output with the side-1 deltas of its projection (finish) */
+		const float *attn_delta = attn_proj.data();
+		if (attn_conv) {
+			dflash2_conv_apply(attn_proj.data(), B, H, cfg_.conv_group_size, conv_taps,
+					   lw.attn_conv_base_kernel.data(), conv_coeffs.data(), 1u, conv_out.data());
+			attn_delta = conv_out.data();
+		}
 		for (size_t i = 0u; i < x.size(); i++)
-			x[i] += attn_proj[i];
+			x[i] += attn_delta[i];
 
-		/* SwiGLU MLP + optional dynamic causal conv + residual */
+		/* SwiGLU MLP between the two sides of its own conv, then the residual */
 		rmsnorm_rows(x.data(), lw.post_attention_layernorm_w.data(), h_norm.data(),
 			     B, H, cfg_.rms_eps);
-		linear_rows(h_norm.data(), lw.gate_proj_w, nullptr, B, I, H, gate_buf.data());
-		linear_rows(h_norm.data(), lw.up_proj_w, nullptr, B, I, H, up_buf.data());
+		const float *mlp_in = h_norm.data();
+		if (mlp_conv) {
+			dflash2_conv_coefficients(h_norm.data(), B, H, conv_taps, conv_groups,
+						  lw.mlp_conv_kernel_proj_w.data(), conv_coeffs.data());
+			dflash2_conv_apply(h_norm.data(), B, H, cfg_.conv_group_size, conv_taps,
+					   lw.mlp_conv_base_kernel.data(), conv_coeffs.data(), 0u, x_conv.data());
+			mlp_in = x_conv.data();
+		}
+		linear_rows(mlp_in, lw.gate_proj_w, nullptr, B, I, H, gate_buf.data());
+		linear_rows(mlp_in, lw.up_proj_w, nullptr, B, I, H, up_buf.data());
 		for (size_t i = 0u; i < gate_buf.size(); i++)
 			gate_buf[i] = silu_f32(gate_buf[i]) * up_buf[i];
 		linear_rows(gate_buf.data(), lw.down_proj_w, nullptr, B, H, I, mlp_out.data());
-		apply_dynamic_causal_conv(mlp_out.data(),
-					  lw.mlp_conv_kernel_proj_w,
-					  lw.mlp_conv_kernel_proj_b,
-					  B, H, cfg_.conv_kernel_size, cfg_.conv_group_size);
+		const float *mlp_delta = mlp_out.data();
+		if (mlp_conv) {
+			dflash2_conv_apply(mlp_out.data(), B, H, cfg_.conv_group_size, conv_taps,
+					   lw.mlp_conv_base_kernel.data(), conv_coeffs.data(), 1u, conv_out.data());
+			mlp_delta = conv_out.data();
+		}
 		for (size_t i = 0u; i < x.size(); i++)
-			x[i] += mlp_out[i];
+			x[i] += mlp_delta[i];
 	}
 
 	/* 4. Final RMSNorm */
@@ -1328,7 +1475,12 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 	if (out_logits)
 		*out_logits = logits;
 
-	/* 6. Candidate path selector (Viterbi DP over top-k candidates per position) */
+	/*
+	 * 6. CandidateSelector.greedy_path: walk the draft positions in order, seeded by the anchor token. Each position
+	 * keeps its K highest raw backbone logits (descending, lower token id first on ties) and picks the candidate c
+	 * maximising logit[c] + sum_r predecessor_codebook[pred][r] * hidden_projection(h_p)[r] * successor_codebook[c][r]
+	 * (the lowest-ranked one on ties); the pick is the predecessor of the next position.
+	 */
 	out_tokens.resize(n_draft);
 	if (!weights_.has_selector || cfg_.selector_rank == 0u) {
 		for (uint32_t p = 0u; p < n_draft; p++) {
@@ -1346,84 +1498,42 @@ int DFlash2CpuRunner::draft_block(int32_t anchor_token,
 	const uint32_t R = cfg_.selector_rank;
 	const uint32_t K = std::min(cfg_.selector_top_k, V);
 
-	std::vector<std::vector<uint32_t>> topk_ids(n_draft, std::vector<uint32_t>(K, 0u));
-	std::vector<std::vector<float>>    topk_unary(n_draft, std::vector<float>(K, 0.0f));
-	std::vector<float>                 log_probs;
-	std::vector<uint32_t>              order(V);
-
-	for (uint32_t p = 0u; p < n_draft; p++) {
-		const float *row = logits.data() + static_cast<size_t>(p) * V;
-		log_softmax_row(row, V, log_probs);
-		std::iota(order.begin(), order.end(), 0u);
-		std::partial_sort(order.begin(), order.begin() + K, order.end(),
-				  [&](uint32_t a, uint32_t b) {
-					  if (log_probs[a] != log_probs[b])
-						  return log_probs[a] > log_probs[b];
-					  return a < b;
-				  });
-		for (uint32_t j = 0u; j < K; j++) {
-			topk_ids[p][j]   = order[j];
-			topk_unary[p][j] = log_probs[order[j]];
-		}
-	}
-
 	std::vector<float> proj_h(static_cast<size_t>(n_draft) * R, 0.0f);
 	linear_rows(draft_hidden, weights_.selector.hidden_projection_w, nullptr,
 		    n_draft, R, H, proj_h.data());
 
-	auto bilinear_score = [&](uint32_t pred_tok, uint32_t succ_tok, const float *hp) -> float {
-		const float *pr = weights_.selector.predecessor_codebook.data() +
-				  static_cast<size_t>(pred_tok) * R;
-		const float *su = weights_.selector.successor_codebook.data() +
-				  static_cast<size_t>(succ_tok) * R;
-		double dot = 0.0;
-		for (uint32_t r = 0u; r < R; r++)
-			dot += static_cast<double>(pr[r]) *
-			       static_cast<double>(hp[r]) *
-			       static_cast<double>(su[r]);
-		return static_cast<float>(dot);
-	};
-
-	std::vector<std::vector<float>>    dp(n_draft, std::vector<float>(K, -std::numeric_limits<float>::infinity()));
-	std::vector<std::vector<uint32_t>> backptr(n_draft, std::vector<uint32_t>(K, 0u));
-
+	std::vector<uint32_t> order(V);
 	/* anchor_token < V <= sel_vocab was validated up front; never clamped. */
-	const uint32_t anchor_u32 = static_cast<uint32_t>(anchor_token);
-	for (uint32_t j = 0u; j < K; j++) {
-		dp[0][j] = topk_unary[0][j] +
-			   bilinear_score(anchor_u32, topk_ids[0][j], proj_h.data());
-	}
+	uint32_t pred = static_cast<uint32_t>(anchor_token);
+	for (uint32_t p = 0u; p < n_draft; p++) {
+		const float *row = logits.data() + static_cast<size_t>(p) * V;
+		const float *hp  = proj_h.data() + static_cast<size_t>(p) * R;
+		std::iota(order.begin(), order.end(), 0u);
+		std::partial_sort(order.begin(), order.begin() + K, order.end(),
+				  [row](uint32_t a, uint32_t b) {
+					  if (row[a] != row[b])
+						  return row[a] > row[b];
+					  return a < b;
+				  });
 
-	for (uint32_t p = 1u; p < n_draft; p++) {
-		const float *hp = proj_h.data() + static_cast<size_t>(p) * R;
+		const float *pr = weights_.selector.predecessor_codebook.data() + static_cast<size_t>(pred) * R;
+		uint32_t best_tok   = order[0];
+		float    best_score = -std::numeric_limits<float>::infinity();
 		for (uint32_t j = 0u; j < K; j++) {
-			const uint32_t succ = topk_ids[p][j];
-			float best_s = -std::numeric_limits<float>::infinity();
-			uint32_t best_i = 0u;
-			for (uint32_t i = 0u; i < K; i++) {
-				const float cand_s = dp[p - 1u][i] +
-						     topk_unary[p][j] +
-						     bilinear_score(topk_ids[p - 1u][i], succ, hp);
-				if (cand_s > best_s) {
-					best_s = cand_s;
-					best_i = i;
-				}
+			const uint32_t tok = order[j];
+			const float *su = weights_.selector.successor_codebook.data() + static_cast<size_t>(tok) * R;
+			double transition = 0.0;
+			for (uint32_t r = 0u; r < R; r++)
+				transition += static_cast<double>(pr[r]) * static_cast<double>(hp[r]) *
+					      static_cast<double>(su[r]);
+			const float score = row[tok] + static_cast<float>(transition);
+			if (score > best_score) {
+				best_score = score;
+				best_tok   = tok;
 			}
-			dp[p][j]      = best_s;
-			backptr[p][j] = best_i;
 		}
-	}
-
-	uint32_t cur = 0u;
-	for (uint32_t j = 1u; j < K; j++) {
-		if (dp[n_draft - 1u][j] > dp[n_draft - 1u][cur])
-			cur = j;
-	}
-	for (uint32_t p = n_draft; p > 0u; p--) {
-		const uint32_t idx = p - 1u;
-		out_tokens[idx] = static_cast<int32_t>(topk_ids[idx][cur]);
-		if (idx > 0u)
-			cur = backptr[idx][cur];
+		out_tokens[p] = static_cast<int32_t>(best_tok);
+		pred          = best_tok;
 	}
 
 	return 0;
