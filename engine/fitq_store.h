@@ -53,6 +53,14 @@ public:
 			       WeightBundle &out,
 			       std::string *err = nullptr) const override;
 
+	/*
+	 * Zero-copy fingerprint sources: every raw mmap region a tensor is built from (exact tensors before their
+	 * F32 transform, and each plane of every dense or per-expert FITQ record), so prefix-cache fingerprinting
+	 * never stacks routed experts into scratch and covers all planes, not just the codes.
+	 */
+	void for_each_fingerprint_source(
+		const std::function<void(const std::string &, const uint8_t *, size_t)> &fn) const override;
+
 private:
 	enum class TransformKind : uint8_t {
 		Direct        = 0, /* zero-copy 1-plane GGML/float exact tensor */

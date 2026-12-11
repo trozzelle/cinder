@@ -40,6 +40,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -1097,6 +1098,39 @@ void test_fitq_cpu_e2e_qwen35_moe_mixed_experts_parity()
 
 	ModelConfig cfg{};
 	CHECK(s_fitq->parse_model_config(cfg, &err) == 0, err.c_str());
+
+	/*
+	 * Prefix-cache fingerprint sources are zero-copy views of the container: every region lies inside the file
+	 * bytes (never in stacked-expert scratch), each routed expert is visited per record, and all planes of a FITQ
+	 * record (codes, row scales, input signs) are covered.
+	 */
+	{
+		size_t n_src = 0u, n_expert_w = 0u, n_s_row = 0u, n_sign_in = 0u;
+		bool   all_in_file = true;
+		std::set<std::string> seen;
+		bool   unique_names = true;
+		s_fitq->for_each_fingerprint_source([&](const std::string &name, const uint8_t *p, size_t len) {
+			n_src++;
+			unique_names = seen.insert(name).second && unique_names;
+			const void *hit = memmem(bytes.data(), bytes.size(), p, len);
+			const uint8_t *h = static_cast<const uint8_t *>(hit);
+			if (!h || len == 0u)
+				all_in_file = false;
+			if (name.find("_exps.weight.e") != std::string::npos && name.size() > 2u &&
+			    name.compare(name.size() - 2u, 2u, ".w") == 0)
+				n_expert_w++;
+			if (name.size() > 6u && name.compare(name.size() - 6u, 6u, ".s_row") == 0)
+				n_s_row++;
+			if (name.size() > 8u && name.compare(name.size() - 8u, 8u, ".sign_in") == 0)
+				n_sign_in++;
+		});
+		CHECK(n_src > 0u, "FITQ store exposes fingerprint sources");
+		CHECK(all_in_file, "every FITQ fingerprint source is a view of the container bytes");
+		CHECK(unique_names, "FITQ fingerprint source names are unique");
+		CHECK(n_expert_w == 2u * NE, "each routed expert record (gate_up + down) is fingerprinted separately");
+		CHECK(n_s_row > n_expert_w, "row-scale planes of dense and expert records are fingerprinted");
+		CHECK(n_sign_in > 0u, "input-sign planes are fingerprinted");
+	}
 
 	/* Verify mixed expert bundle flags, shared sign_in stride=0 on gate_up, and per-expert down */
 	const TensorView *gu_tv = s_fitq->find_tensor("blk.0.ffn_gate_up_exps.weight");
