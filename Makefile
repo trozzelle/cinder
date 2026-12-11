@@ -108,6 +108,7 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_STORE_OBJS) \
 	$(ENGINE_OBJ_DIR)/grammar.o \
 	$(ENGINE_OBJ_DIR)/tool_call.o \
+	$(ENGINE_OBJ_DIR)/prefix_disk_store.o \
 	$(ENGINE_OBJ_DIR)/prefix_cache.o \
 	$(ENGINE_OBJ_DIR)/kv_block_pool.o \
 	$(ENGINE_OBJ_DIR)/backend_state_coordinator.o \
@@ -240,6 +241,7 @@ ASAN_ENGINE_HIP_OBJS := \
 
 ASAN_ENGINE_FULL_OBJS := \
 	$(ASAN_ENGINE_CPU_OBJS) \
+	$(ASAN_OBJ_DIR)/engine_prefix_disk_store.o \
 	$(ASAN_OBJ_DIR)/engine_prefix_cache.o \
 	$(ASAN_OBJ_DIR)/engine_grammar.o \
 	$(ASAN_OBJ_DIR)/engine_tool_call.o \
@@ -420,6 +422,10 @@ $(ASAN_DIR)/test_engine_grammar: $(ASAN_OBJ_DIR)/test_cpp_test_engine_grammar.o 
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
 
+$(ASAN_DIR)/test_prefix_disk_store: $(ASAN_OBJ_DIR)/test_cpp_test_prefix_disk_store.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_kv_block_pool.o $(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_prefix_cache.o | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_prefix_disk_store.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_kv_block_pool.o $(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_prefix_cache.o $(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
+
 $(ASAN_DIR)/test_engine_metal_quant: $(ASAN_OBJ_DIR)/test_mm_test_engine_metal_quant.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_ops.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_exl3.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_fp4.o $(ASAN_OBJ_DIR)/engine_quant_exl3.o $(ASAN_OBJ_DIR)/engine_quant_fp4.o $(ASAN_OBJ_DIR)/engine_quant_format.o $(ASAN_OBJ_DIR)/engine_ggml_dequant.o | $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -framework Metal -framework Foundation -o $@
@@ -454,6 +460,10 @@ $(ASAN_DIR)/test_engine_scope_metal: $(ASAN_OBJ_DIR)/test_mm_test_engine_scope_m
 $(ASAN_DIR)/test_engine_scope_steer_metal: $(ASAN_OBJ_DIR)/test_mm_test_engine_scope_steer_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_scope_steer_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_prefix_cache_metal: $(ASAN_OBJ_DIR)/test_mm_test_prefix_cache_metal.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_prefix_cache.o $(ASAN_METAL_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_prefix_cache_metal.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_prefix_cache.o $(ASAN_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
 $(ASAN_DIR)/test_cinder_cli: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_cli.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_doctor.o $(ASAN_OBJ_DIR)/engine_json.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
@@ -500,6 +510,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_moe_grouping \
 	$(ASAN_DIR)/test_engine_prefill_math \
 	$(ASAN_DIR)/test_engine_kv_pool \
+	$(ASAN_DIR)/test_prefix_disk_store \
 	$(ASAN_DIR)/test_mock_hip.dylib \
 	$(ASAN_DIR)/test_engine_hip_mock \
 	$(ASAN_DIR)/test_engine_inkling2_hip_mock \
@@ -533,7 +544,8 @@ ASAN_METAL_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_mla_metal \
 	$(ASAN_DIR)/test_engine_glm5_metal \
 	$(ASAN_DIR)/test_engine_scope_metal \
-	$(ASAN_DIR)/test_engine_scope_steer_metal
+	$(ASAN_DIR)/test_engine_scope_steer_metal \
+	$(ASAN_DIR)/test_prefix_cache_metal
 
 ASAN_TEST_BINS := $(ASAN_CPU_TEST_BINS) $(ASAN_METAL_TEST_BINS)
 
@@ -550,6 +562,7 @@ test-asan-cpu: check-format-seams $(ASAN_TEST_BINS)
 	./$(ASAN_DIR)/test_engine_moe_grouping
 	./$(ASAN_DIR)/test_engine_prefill_math
 	./$(ASAN_DIR)/test_engine_kv_pool --cpu-only
+	./$(ASAN_DIR)/test_prefix_disk_store
 	./$(ASAN_DIR)/test_engine_hip_mock ./$(ASAN_DIR)/test_mock_hip.dylib
 	./$(ASAN_DIR)/test_engine_inkling2_hip_mock ./$(ASAN_DIR)/test_mock_hip.dylib
 	./$(ASAN_DIR)/test_engine_scope_hip_mock ./$(ASAN_DIR)/test_mock_hip.dylib
@@ -583,6 +596,7 @@ test-asan: test-asan-cpu
 	./$(ASAN_DIR)/test_engine_glm5_metal
 	./$(ASAN_DIR)/test_engine_scope_metal
 	./$(ASAN_DIR)/test_engine_scope_steer_metal
+	./$(ASAN_DIR)/test_prefix_cache_metal
 
 
 engine: build/cinder-infer build/cinder-serve $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
@@ -811,10 +825,13 @@ $(ENGINE_OBJ_DIR)/tool_call.o: engine/tool_call.cpp engine/tool_call.h engine/gr
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/prefix_cache.o: engine/prefix_cache.cpp engine/prefix_cache.h engine/backend.h engine/scheduler.h engine/scope_types.h
+$(ENGINE_OBJ_DIR)/prefix_disk_store.o: engine/prefix_disk_store.cpp engine/prefix_disk_store.h engine/backend.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
+$(ENGINE_OBJ_DIR)/prefix_cache.o: engine/prefix_cache.cpp engine/prefix_cache.h engine/prefix_disk_store.h engine/backend.h engine/scheduler.h engine/scope_types.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 $(ENGINE_OBJ_DIR)/kv_block_pool.o: engine/kv_block_pool.cpp engine/kv_block_pool.h engine/backend.h engine/ggml_dequant.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@

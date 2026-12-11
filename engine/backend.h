@@ -146,7 +146,8 @@ inline int validate_state_snapshot_header(const StateSnapshot &snap,
 					  uint32_t &mtp_copy_out,
 					  bool restore_mtp = true,
 					  KvCacheType expected_kv_k = KvCacheType::F16,
-					  KvCacheType expected_kv_v = KvCacheType::F16)
+					  KvCacheType expected_kv_v = KvCacheType::F16,
+					  bool allow_portable_kv = false)
 {
 	copy_seq_out = 0u;
 	mtp_copy_out = 0u;
@@ -155,14 +156,16 @@ inline int validate_state_snapshot_header(const StateSnapshot &snap,
 
 	StateSnapshotHeader hdr{};
 	std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
-	if (hdr.magic != expected_magic || hdr.version != 2u ||
+	const bool portable_magic =
+		allow_portable_kv && !has_owned_recurrent && !has_mtp && !experts_only &&
+		(hdr.magic == kSnapMagicCpu || hdr.magic == kSnapMagicMetal || hdr.magic == kSnapMagicHip);
+	if ((hdr.magic != expected_magic && !portable_magic) || hdr.version != 2u ||
 	    hdr.layer_start != layer_start || hdr.layer_end != layer_end ||
 	    hdr.has_mtp != (has_mtp ? 1u : 0u) ||
 	    hdr.experts_only != (experts_only ? 1u : 0u) ||
 	    hdr.kv_type_k != static_cast<uint32_t>(expected_kv_k) ||
 	    hdr.kv_type_v != static_cast<uint32_t>(expected_kv_v))
 		return -EINVAL;
-
 	hdr_out = hdr;
 	if (experts_only)
 		return 0;
@@ -359,6 +362,7 @@ public:
 	}
 	virtual void     truncate_slot_kv_blocks(uint32_t /*slot_id*/, uint32_t /*keep_blocks*/) {}
 	virtual KvPoolStats kv_pool_stats() const { return KvPoolStats{}; }
+	virtual bool     is_portable_pure_kv() const { return false; }
 	virtual uint32_t max_slots() const { return 1u; }
 	virtual void     reset_state() = 0;
 	virtual void     reset_slot(uint32_t slot_id)
