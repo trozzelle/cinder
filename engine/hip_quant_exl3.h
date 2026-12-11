@@ -47,7 +47,7 @@ struct Exl3HipState {
 	hipFunction_t fn_moe_down_partial      = nullptr; /* moe_down_exl3_partial */
 	hipFunction_t fn_moe_down_reduce       = nullptr; /* moe_down_exl3_reduce */
 
-	/* Per-32 INT8-activation group (lossy), selected only for --fast-prefill forwards of >= kFastPrefillMinTokens rows. */
+	/* Per-32 INT8-activation group (lossy), selected only for --fast-prefill forwards of >= fast_prefill_min_tokens rows. */
 	hipFunction_t fn_wmma_a8                     = nullptr; /* matmul_exl3_wmma_a8 */
 	hipFunction_t fn_moe_grouped_gu_wmma_a8      = nullptr; /* moe_grouped_gate_up_swiglu_exl3_wmma_a8 */
 	hipFunction_t fn_moe_grouped_down_wmma_a8    = nullptr; /* moe_grouped_down_exl3_wmma_a8 */

@@ -10,7 +10,7 @@
  * Auto and Wmma for n_tokens >= kWmmaMinTokens route to RDNA 4
  * `v_wmma_f32_16x16x16_f16` (`matmul_fitq_wmma` + `fitq_rotate_out` epilogue
  * when rot_out > 1). Matrix-core prefill stages activations as FP16 (exact); with
- * HipQuantLaunchCtx::fast_prefill, forwards of at least kFastPrefillMinTokens rows run the `_a8` variants of the
+ * HipQuantLaunchCtx::fast_prefill_min_tokens, forwards of at least that many rows run the `_a8` variants of the
  * WMMA kernels (per-32 INT8 activations, lossy) instead.
  * MatmulPath::Mpp for matrix-core batches returns -ENOTSUP.
  * Embeddings support Int8Row and PackedRow (-ENOTSUP for Packed and Plain8).

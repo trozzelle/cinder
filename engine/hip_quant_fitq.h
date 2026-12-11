@@ -42,7 +42,7 @@ struct FitqHipState {
 	hipFunction_t fn_moe_grouped_down_acc_i32 = nullptr; /* moe_grouped_down_fitq_wmma_acc_i32 */
 	hipFunction_t fn_rotate_out_grouped     = nullptr; /* fitq_rotate_out_grouped */
 
-	/* Per-32 INT8-activation (lossy) variants, selected only for --fast-prefill forwards of >= kFastPrefillMinTokens rows. */
+	/* Per-32 INT8-activation (lossy) variants, selected only for --fast-prefill forwards of >= fast_prefill_min_tokens rows. */
 	hipFunction_t fn_wmma_a8                      = nullptr; /* matmul_fitq_wmma_a8 */
 	hipFunction_t fn_moe_grouped_gu_wmma_a8       = nullptr; /* moe_grouped_gate_up_fitq_wmma_a8 */
 	hipFunction_t fn_moe_grouped_down_wmma_a8     = nullptr; /* moe_grouped_down_fitq_wmma_a8 */

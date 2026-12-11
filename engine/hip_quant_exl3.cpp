@@ -11,8 +11,8 @@
  * back cleanly to single-pass when scratch is absent or exceeded). Hot production (halves, codebook)
  * combinations dispatch to compile-time specialized kernels; all 27 valid combinations are supported.
  *
- * Matrix-core prefill stages activations as FP16 (exact). With HipQuantLaunchCtx::fast_prefill, forwards of at
- * least kFastPrefillMinTokens rows use the lossy per-32 INT8-activation `_a8` kernels (generic geometry only).
+ * Matrix-core prefill stages activations as FP16 (exact). With HipQuantLaunchCtx::fast_prefill_min_tokens, forwards of at
+ * least that many rows use the lossy per-32 INT8-activation `_a8` kernels (generic geometry only).
  */
 
 #include "hip_quant_exl3.h"

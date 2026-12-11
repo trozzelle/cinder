@@ -114,27 +114,19 @@ struct HipMoeL3AccCtx {
 	bool     is_device_local_vram = false;
 };
 
-/*
- * --fast-prefill takes the lossy INT8-activation matrix-core kernels only for forwards of at least this many
- * token rows: larger than any speculative verify window (<= 17 rows) or batched-decode width
- * (kMaxBatchSlots = 16 rows), so only prompt chunks reach them. Format-agnostic.
- */
-inline constexpr uint32_t kFastPrefillMinTokens = 64u;
-static_assert(kFastPrefillMinTokens > kMaxBatchSlots + 1u, "verify and batched-decode rows must stay on FP16");
-
 struct HipQuantLaunchCtx {
 	void *ctx              = nullptr;
 	void *dummy_buf        = nullptr;
 	MatmulPath matmul_path = MatmulPath::Auto;
 	/*
-	 * EngineOptions::fast_prefill: matrix-core handlers stage activations as per-32 INT8 (lossy) for prompt-sized
-	 * forwards (>= kFastPrefillMinTokens token rows, see hip_fast_prefill_a8). false keeps FP16 activation
-	 * staging, the exact default.
+	 * EngineOptions::fast_prefill: matrix-core handlers stage activations as per-32 INT8 (lossy) for forwards of at
+	 * least this many token rows (see hip_fast_prefill_a8; the scheduler sets it above its widest verify pass and at
+	 * least kFastPrefillMinTokens). 0 keeps FP16 activation staging, the exact default.
 	 */
-	bool fast_prefill = false;
+	uint32_t fast_prefill_min_tokens = 0u;
 	/*
 	 * Token rows of the forward a grouped-MoE launch belongs to. The grouped launchers only see routed rows
-	 * (tokens * top_k), so the backend states the forward's token count here for the fast_prefill gate. 0 = unset.
+	 * (tokens * top_k), so the backend states the forward's token count here for the fast-prefill gate. 0 = unset.
 	 */
 	uint32_t forward_tokens = 0u;
 	/* Optional L3-pinned device-local VRAM atomic combine target for grouped MoE down (M <= 32). */
@@ -151,7 +143,7 @@ struct HipQuantLaunchCtx {
 /* True when a forward of `tokens` rows takes the lossy INT8-activation (`_a8`) kernels. */
 inline bool hip_fast_prefill_a8(const HipQuantLaunchCtx &lc, uint32_t tokens)
 {
-	return lc.fast_prefill && tokens >= kFastPrefillMinTokens;
+	return lc.fast_prefill_min_tokens != 0u && tokens >= lc.fast_prefill_min_tokens;
 }
 
 using HipQuantGetFn = int (*)(void *loader_ctx, const char *name, hipFunction_t &out);

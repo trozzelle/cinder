@@ -1750,7 +1750,10 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 	}
 	b->set_hip_graph_enabled(opts_.enable_hip_graph);
 	b->set_head_screen_mode(opts_.head_screen);
-	b->set_fast_prefill(opts_.fast_prefill);
+	/* The INT8 kernels must stay above every verify pass and batched decode, so only prompt chunks take them. */
+	b->set_fast_prefill(opts_.fast_prefill
+				    ? std::max({kFastPrefillMinTokens, spec_max_verify_rows(opts_) + 1u, kMaxBatchSlots + 1u})
+				    : 0u);
 	return b;
 }
 

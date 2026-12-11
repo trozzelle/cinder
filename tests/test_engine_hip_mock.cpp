@@ -5020,7 +5020,7 @@ void test_hip_exl3_registry()
 				return a;
 			};
 			HipQuantLaunchCtx fp_lc = lc;
-			fp_lc.fast_prefill      = true;
+			fp_lc.fast_prefill_min_tokens = kFastPrefillMinTokens;
 			cap.launches.clear();
 			CHECK(reg.launch_matmul(fp_lc, x_ptr, 64u, w1, nullptr, y_ptr) == 0);
 			CHECK(wmma_expect_launch(cap, "matmul_exl3_wmma_a8", 2u, 1u, 128u, args1(64u)));
@@ -5265,7 +5265,7 @@ void test_hip_exl3_registry()
 		/* --fast-prefill swaps in the INT8-activation kernels (same ABI); without it the FP16 kernels stay */
 		{
 			HipQuantLaunchCtx fp_lc = lc;
-			fp_lc.fast_prefill      = true;
+			fp_lc.fast_prefill_min_tokens = kFastPrefillMinTokens;
 			fp_lc.forward_tokens    = kFastPrefillMinTokens;
 			cap.sig                 = kSigExl3GroupGU;
 			cap.launches.clear();
@@ -5456,7 +5456,7 @@ void test_hip_exl3_registry()
 		/* --fast-prefill takes the INT8 kernel only for prompt-sized batches (the handles index ok.names) */
 		{
 			HipQuantLaunchCtx fp_lc = lc;
-			fp_lc.fast_prefill      = true;
+			fp_lc.fast_prefill_min_tokens = kFastPrefillMinTokens;
 			cap.names               = &ok.names;
 			cap.sig                 = kSigExl3Dense;
 			const HipWeight w       = exl3_test_weight(kShapes[2], 256u, 256u, 0x1000u);
@@ -6888,7 +6888,7 @@ void test_hip_fitq_registry()
 		 *      rows); speculative-verify, batched-decode and decode shapes keep FP16 / GEMV */
 		{
 			HipQuantLaunchCtx lc_fast = lc;
-			lc_fast.fast_prefill      = true;
+			lc_fast.fast_prefill_min_tokens = kFastPrefillMinTokens;
 			cap.launches.clear();
 			CHECK(reg.launch_matmul(lc_fast, fptr(0x21000u), kFastPrefillMinTokens, w0, fptr(0x23000u), fptr(0x22000u)) == 0);
 			CHECK(cap.launches.size() == 1u);
@@ -7580,7 +7580,7 @@ void test_hip_fitq_registry()
 			cap.fail_name.clear();
 
 			/* --fast-prefill selects the INT8-activation kernels for prompt-sized forwards only; the default stays on FP16 */
-			lc_l3.fast_prefill   = true;
+			lc_l3.fast_prefill_min_tokens = kFastPrefillMinTokens;
 			lc_l3.forward_tokens = kFastPrefillMinTokens - 1u;
 			CHECK(grouped_down(eg, &l3) == 0);
 			CHECK(consumed);
@@ -7597,7 +7597,7 @@ void test_hip_fitq_registry()
 			CHECK(grouped_down(eg, nullptr) == 0);
 			CHECK(cap.launches.size() == 1u);
 			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_fitq_wmma_a8");
-			lc_l3.fast_prefill   = false;
+			lc_l3.fast_prefill_min_tokens = 0u;
 			lc_l3.forward_tokens = 0u;
 		}
 	}
@@ -15543,7 +15543,7 @@ void run_tests(const std::string &mock_lib_path)
 		auto hip = create_hip_backend(mock_lib_path, elf_hsaco.path);
 		CHECK(hip != nullptr);
 		CHECK(hip->load_model(l3_store, l3_cfg, 0u, 1u, true, true) == 0);
-		CHECK(hip->alloc_state_paged(KvPoolConfig{128u, 1u, 64u, KvCacheType::F16, KvCacheType::F16}) == 0);
+		CHECK(hip->alloc_state_paged(KvPoolConfig{128u, 1u, 128u, KvCacheType::F16, KvCacheType::F16}) == 0);
 		auto *s = get_state();
 
 		/* M=8 and M=16 (<= 32): use L3-pinned device-local atomic combine path */
@@ -15577,8 +15577,8 @@ void run_tests(const std::string &mock_lib_path)
 
 		/*
 		 * --fast-prefill reaches the handlers through HipBackend::set_fast_prefill: the INT8-activation grouped
-		 * kernels run only for prompt-sized forwards (>= kFastPrefillMinTokens token rows, not routed rows); verify
-		 * and batched-decode widths (8 to 63 rows) and the default (flag off) stay on the FP16 kernels.
+		 * kernels run only from the backend's token threshold up (token rows, not routed rows); verify and
+		 * batched-decode widths below it and the default (threshold 0) stay on the FP16 kernels.
 		 */
 		{
 			std::vector<NodeView> launches;
@@ -15594,7 +15594,7 @@ void run_tests(const std::string &mock_lib_path)
 				CHECK_EQ(count_kernel(launches, "moe_grouped_gate_up_swiglu_exl3_wmma"), a8 ? 0 : 1);
 				CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma_a8"), a8 ? 1 : 0);
 			};
-			hip->set_fast_prefill(true);
+			hip->set_fast_prefill(kFastPrefillMinTokens);
 			for (uint32_t m : {kWmmaMinTokens, 16u, 17u, kFastPrefillMinTokens - 1u}) {
 				run_forward(m);
 				expect_a8(false);
@@ -15604,8 +15604,16 @@ void run_tests(const std::string &mock_lib_path)
 			run_forward(kFastPrefillMinTokens);
 			expect_a8(true);
 			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma"), 0);
-			hip->set_fast_prefill(false);
+			/* A scheduler with a wide verify window raises the threshold: 64 rows stay FP16, 100 rows take INT8 */
+			hip->set_fast_prefill(100u);
 			run_forward(kFastPrefillMinTokens);
+			expect_a8(false);
+			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma"), 1);
+			run_forward(100u);
+			expect_a8(true);
+			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma"), 0);
+			hip->set_fast_prefill(0u);
+			run_forward(100u);
 			expect_a8(false);
 			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma"), 1);
 		}

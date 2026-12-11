@@ -889,7 +889,7 @@ void test_router_config_forbidden_extra_args()
 					    "': set it with the '" + p.second + "' key instead");
 	}
 
-	/* Drafter flags cannot bypass draft_mode validation (dflash2 is refused) or the drafter's placement. */
+	/* Drafter flags cannot bypass the router's draft_mode validation (dflash2 is refused). */
 	const std::pair<const char *, const char *> drafter_keyed[] = {
 		{"--draft-mode", "draft_mode"},
 		{"--draft-model", "draft_model"},
@@ -900,11 +900,8 @@ void test_router_config_forbidden_extra_args()
 				    std::string("4: extra_args must not contain '") + p.first +
 					    "': set it with the '" + p.second + "' key instead");
 	}
-	for (const char *flag : {"--dflash2-model", "--draft-gpu", "--target-gpu"}) {
-		expect_config_error(fx, with_args(std::string("[\"") + flag + "\", \"x\"]"), -EINVAL,
-				    std::string("4: extra_args must not contain '") + flag +
-					    "': the router owns this flag");
-	}
+	expect_config_error(fx, with_args("[\"--dflash2-model\", \"x\"]"), -EINVAL,
+			    "4: extra_args must not contain '--dflash2-model': the router owns this flag");
 
 	/* Control characters (escaped, since raw ones are TOML errors) cannot smuggle a flag past the
 	 * check above - an escaped NUL is refused by the parser already. */
@@ -915,11 +912,12 @@ void test_router_config_forbidden_extra_args()
 	expect_config_error(fx, with_args("[\"--mode\\u0000x\", \"single-hip\"]"), -EINVAL,
 			    "4: NUL (\\u0000) is not allowed in strings");
 
-	/* Flags without a dedicated key pass through. */
+	/* Flags without a dedicated key pass through (speculative placement included). */
 	RouterConfig cfg;
 	std::string  err;
-	CHECK(fx.load(with_args("[\"--no-hip-graph\", \"--prefill-chunk\", \"256\", \"--wire-f32\"]"), cfg, err) == 0);
-	CHECK(cfg.models[0].extra_args.size() == 4u);
+	CHECK(fx.load(with_args("[\"--no-hip-graph\", \"--prefill-chunk\", \"256\", \"--draft-gpu\", \"metal\"]"),
+		      cfg, err) == 0);
+	CHECK(cfg.models[0].extra_args.size() == 5u);
 
 	std::printf("  [PASS] router config: router-owned and placement flags rejected in extra_args\n");
 }

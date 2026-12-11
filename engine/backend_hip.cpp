@@ -928,11 +928,11 @@ public:
 		head_screen_mode_ = mode;
 	}
 
-	void set_fast_prefill(bool enabled) override
+	void set_fast_prefill(uint32_t min_tokens) override
 	{
-		/* Prompt-sized forwards only: handlers take the INT8 kernels from kFastPrefillMinTokens token rows up,
-		 * so speculative verify and batched decode stay FP16. */
-		fast_prefill_ = enabled;
+		/* Handlers take the INT8 kernels only from `min_tokens` token rows up (above any verify or batched-decode
+		 * width, chosen by the scheduler); 0 keeps FP16. */
+		fast_prefill_min_tokens_ = min_tokens;
 	}
 
 	const struct macrdna_metal_hip_fns *hip_alloc_fns() const override
@@ -3908,7 +3908,7 @@ private:
 		lc.ctx           = const_cast<HipBackend *>(this);
 		lc.dummy_buf     = dummy_buf_;
 		lc.matmul_path   = matmul_path_;
-		lc.fast_prefill  = fast_prefill_;
+		lc.fast_prefill_min_tokens = fast_prefill_min_tokens_;
 		lc.launch_kernel = &HipBackend::launch_kernel_thunk;
 		return lc;
 	}
@@ -9348,7 +9348,7 @@ private:
 	bool                qsa_graph_ready_   = false;   /* indirect QSA decode kernels present in HSACO */
 	bool                graph_requested_   = true;    /* set_hip_graph_enabled (EngineOptions::enable_hip_graph) */
 	HeadScreenMode      head_screen_mode_      = HeadScreenMode::Auto;
-	bool                fast_prefill_          = false; /* EngineOptions::fast_prefill: INT8-activation WMMA prefill */
+	uint32_t            fast_prefill_min_tokens_ = 0u;  /* EngineOptions::fast_prefill: INT8 WMMA prefill from this many rows; 0 = off */
 	bool                head_screen_ready_     = false;
 	const ModelStore   *hs_store_              = nullptr; /* staged by load_model, consumed by prepare_head_screen */
 	TensorView          hs_head_tv_{};

@@ -136,6 +136,7 @@ jobs:
         env:
           INCLUDE_HIP: ${{ steps.meta.outputs.include_hip }}
           MACOS_MIN_VERSION: "15.0"
+          CINDER_HSACO_REQUIRE_TOOLS: "1"
         run: |
           set -euo pipefail
           NCPU="$(sysctl -n hw.ncpu)"

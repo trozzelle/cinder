@@ -520,8 +520,6 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--draft-model", "draft_model"},
 	{"--mtp-model", "mtp_model"},
 	{"--dflash2-model", nullptr},
-	{"--draft-gpu", nullptr},
-	{"--target-gpu", nullptr},
 };
 
 int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string> &out)

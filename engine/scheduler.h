@@ -188,7 +188,8 @@ struct EngineOptions {
 
 	/*
 	 * Lossy 8-bit activations in R9700 HIP matrix-core prefill (EXL3 and FITQ, --fast-prefill). Off by default:
-	 * prefill GEMMs then stage activations as FP16, matching the exactness gates. Decode is unaffected.
+	 * prefill GEMMs then stage activations as FP16, matching the exactness gates. Only prompt-sized forwards take it:
+	 * the backend threshold is kept above the widest speculative verify pass and batched decode.
 	 */
 	bool        fast_prefill       = false;
 
