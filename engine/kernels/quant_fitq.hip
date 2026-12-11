@@ -1,6 +1,9 @@
 /*
  * Cinder: engine/kernels/quant_fitq.hip
  *
+ * The FITQ decode is derived from the FITQ FORMAT.md section 6.6 reference decoder, Copyright 2026 Morrowmake,
+ * Apache-2.0; modified (re-expressed as HIP kernels). See THIRD_PARTY_LICENSES.md section 4.
+ *
  * Native zero-copy 2-4 plane FITQ v1.0 (WeightFormat::Fitq) HIP 7 kernels for
  * AMD R9700 (gfx1201, RDNA 4, Wave32):
  *   - Normative 7-code SWAR decoder (t2, t2p5, t3 SyAv; t3p5, t4, t5, t6
@@ -2523,59 +2526,15 @@ FITQ_DEFINE_MOE_GROUPED_DOWN_WMMA(moe_grouped_down_fitq_wmma_a8, true)
 /*
  * L3-pinned deterministic fixed-point int32/int64 device-local atomic FITQ MoE down projection
  * (for unrotated down weights where rot_out <= 1). Accumulates weighted outputs directly into
- * hipMalloc GDDR6/L3 acc_vram[tok, col] via __HIP_MEMORY_SCOPE_AGENT. A8 = false stages FP16
- * activations (default); A8 = true uses the per-32 INT8-activation kernels (--fast-prefill).
+ * hipMalloc GDDR6/L3 acc_vram[tok, col] via __HIP_MEMORY_SCOPE_AGENT. FP16 activations only: the
+ * accumulating path needs n_tokens <= 32, below the --fast-prefill threshold, so there is no `_a8` variant.
  */
-
-/* 64 x 64 FP16 matrix-core GEMM tile; epi(c, wave, lane) consumes the raw accumulators. */
-template <typename LoadB, typename Epi>
-__device__ __forceinline__ void fitq_wmma_gemm_block_f16_epi(
-	const float *X,
-	uint32_t     rows_valid,
-	uint32_t     K,
-	const LoadB &load_b,
-	const Epi   &epi)
-{
-	__shared__ _Float16 sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
-	__shared__ _Float16 sh_B[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
-
-	const uint32_t tid  = threadIdx.x;
-	const uint32_t wave = tid >> 5;
-	const uint32_t lane = tid & 31u;
-
-	f32x8 c[2][2] = {{wmma_zero_acc(), wmma_zero_acc()},
-			 {wmma_zero_acc(), wmma_zero_acc()}};
-	for (uint32_t k0 = 0u; k0 < K; k0 += WMMA_BK) {
-		hip_wmma_load_a_tile<_Float16>(sh_A, X, rows_valid, k0, K, tid);
-		load_b(sh_B, k0, tid);
-		__syncthreads();
-		hip_wmma_kstep<_Float16>(sh_A, sh_B, c, wave, lane);
-		__syncthreads();
-	}
-	epi(c, wave, lane);
-}
-
-template <bool A8>
-__device__ __forceinline__ void fitq_moe_grouped_down_acc_i32_impl(
-	const float      *act_rot,
-	const uint8_t    *down_w,
-	const uint16_t   *down_s,
-	const HipMoeTile *tile_map,
-	const uint32_t   *tile_count,
-	const uint32_t   *sorted_tok_idx,
-	const float      *sorted_weights,
-	int32_t          *acc_vram,
-	HipMoeOvfEntry   *ovf_log,
-	uint32_t         *ovf_count,
-	uint64_t          w_stride,
-	uint64_t          s_stride,
-	uint32_t          K,
-	uint32_t          R,
-	uint32_t          top_k,
-	uint32_t          flags,
-	uint32_t          w_row_bytes,
-	uint32_t          w_words,
-	float             unit_f32)
+extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_fitq_wmma_acc_i32(
+	const float *act_rot, const uint8_t *down_w, const uint16_t *down_s, const HipMoeTile *tile_map,
+	const uint32_t *tile_count, const uint32_t *sorted_tok_idx, const float *sorted_weights,
+	int32_t *acc_vram, HipMoeOvfEntry *ovf_log, uint32_t *ovf_count, uint64_t w_stride,
+	uint64_t s_stride, uint32_t K, uint32_t R, uint32_t top_k, uint32_t flags, uint32_t w_row_bytes,
+	uint32_t w_words, float unit_f32)
 {
 	if (blockIdx.y >= tile_count[0])
 		return;
@@ -2591,82 +2550,39 @@ __device__ __forceinline__ void fitq_moe_grouped_down_acc_i32_impl(
 	const uint16_t *ds = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(down_s) +
 								static_cast<uint64_t>(td.local_exp) * s_stride);
 
-	const bool  d_has_c  = A8 && (d.kind == FITQ_KIND_PACKED || d.kind == FITQ_KIND_PACKEDROW);
-	const float d_dc     = d_has_c ? (128.0f - fitq_centre_f32(d.code)) : 0.0f;
-	const float d_eu     = d_has_c ? d.unit_f32 : 1.0f;
 	const float fast_lim = hip_moe_fast_lim(top_k);
-	/* a_sum is nullptr when the format has no centre (or on the FP16 path): skip the correction, never read it. */
-	auto emit = [&](const f32x8 (&c)[2][2], const float *a_sum, uint32_t wave, uint32_t lane) {
-		const uint32_t wm = wave >> 1;
-		const uint32_t wn = wave & 1u;
-		const bool apply_centre = (a_sum != nullptr) && (d_dc != 0.0f);
+	hip_wmma_gemm_block_epi<_Float16>(
+		act_rot + static_cast<uint64_t>(td.m_start) * K,
+		td.m_len, K,
+		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+			fitq_wmma_load_b_tile_f16(sh_B, d.w, ds, n0, R, k0, K,
+						  d.row_bytes, d.kind, d.code, d.unit_f32, d.w_words, tid);
+		},
+		[&](const f32x8 (&c)[2][2], uint32_t wave, uint32_t lane) {
+			const uint32_t wm = wave >> 1;
+			const uint32_t wn = wave & 1u;
 #pragma unroll
-		for (uint32_t fi = 0u; fi < 2u; fi++) {
+			for (uint32_t fi = 0u; fi < 2u; fi++) {
 #pragma unroll
-			for (uint32_t fj = 0u; fj < 2u; fj++) {
-				const uint32_t col = n0 + wn * 32u + fj * 16u + wmma_c_col(lane);
-				if (col >= R)
-					continue;
-				/* The FP16 loader bakes unit * s_row into the staged weights; the INT8 one applies them here. */
-				float sc = 1.0f;
-				if constexpr (A8)
-					sc = d_eu * f16_bits_to_f32(ds[col]);
+				for (uint32_t fj = 0u; fj < 2u; fj++) {
+					const uint32_t col = n0 + wn * 32u + fj * 16u + wmma_c_col(lane);
+					if (col >= R)
+						continue;
 #pragma unroll
-				for (uint32_t e = 0u; e < 8u; e++) {
-					const uint32_t row = wm * 32u + fi * 16u + wmma_c_row(lane, e);
-					if (row < td.m_len) {
-						const uint32_t s   = td.m_start + row;
-						const uint32_t tok = sorted_tok_idx[s];
-						const float    wt  = sorted_weights[s];
-						const float    raw = apply_centre ? fmaf(a_sum[row], d_dc, c[fi][fj][e]) : c[fi][fj][e];
-						const float    val = raw * sc;
-						hip_moe_acc_add_i32_agent(acc_vram, ovf_log, ovf_count,
-									  tok * R + col, val * wt, fast_lim);
+					for (uint32_t e = 0u; e < 8u; e++) {
+						const uint32_t row = wm * 32u + fi * 16u + wmma_c_row(lane, e);
+						if (row < td.m_len) {
+							const uint32_t s   = td.m_start + row;
+							const uint32_t tok = sorted_tok_idx[s];
+							const float    wt  = sorted_weights[s];
+							hip_moe_acc_add_i32_agent(acc_vram, ovf_log, ovf_count,
+										  tok * R + col, c[fi][fj][e] * wt, fast_lim);
+						}
 					}
 				}
 			}
-		}
-	};
-	if constexpr (A8) {
-		hip_wmma_gemm_block_i8(
-			act_rot + static_cast<uint64_t>(td.m_start) * K,
-			td.m_len, K, d_has_c,
-			[&](int8_t *sh_B, uint32_t k0, uint32_t tid) {
-				fitq_wmma_load_b_tile_i8(sh_B, d.w, n0, R, k0, K,
-							 d.row_bytes, d.kind, d.code, d.w_words, tid);
-			},
-			emit);
-	} else {
-		fitq_wmma_gemm_block_f16_epi(
-			act_rot + static_cast<uint64_t>(td.m_start) * K,
-			td.m_len, K,
-			[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
-				fitq_wmma_load_b_tile_f16(sh_B, d.w, ds, n0, R, k0, K,
-							  d.row_bytes, d.kind, d.code, d.unit_f32, d.w_words, tid);
-			},
-			[&](const f32x8 (&c)[2][2], uint32_t wave, uint32_t lane) {
-				emit(c, nullptr, wave, lane);
-			});
-	}
+		});
 }
-
-#define FITQ_DEFINE_MOE_GROUPED_DOWN_ACC_I32(NAME, A8)                                                        \
-extern "C" __global__ __launch_bounds__(128) void NAME(                                                       \
-	const float *act_rot, const uint8_t *down_w, const uint16_t *down_s, const HipMoeTile *tile_map,      \
-	const uint32_t *tile_count, const uint32_t *sorted_tok_idx, const float *sorted_weights,              \
-	int32_t *acc_vram, HipMoeOvfEntry *ovf_log, uint32_t *ovf_count, uint64_t w_stride,                   \
-	uint64_t s_stride, uint32_t K, uint32_t R, uint32_t top_k, uint32_t flags, uint32_t w_row_bytes,      \
-	uint32_t w_words, float unit_f32)                                                                     \
-{                                                                                                             \
-	fitq_moe_grouped_down_acc_i32_impl<A8>(act_rot, down_w, down_s, tile_map, tile_count,                 \
-					       sorted_tok_idx, sorted_weights, acc_vram, ovf_log, ovf_count,  \
-					       w_stride, s_stride, K, R, top_k, flags, w_row_bytes, w_words,  \
-					       unit_f32);                                                     \
-}
-
-FITQ_DEFINE_MOE_GROUPED_DOWN_ACC_I32(moe_grouped_down_fitq_wmma_acc_i32, false)
-FITQ_DEFINE_MOE_GROUPED_DOWN_ACC_I32(moe_grouped_down_fitq_wmma_acc_i32_a8, true)
-#undef FITQ_DEFINE_MOE_GROUPED_DOWN_ACC_I32
 
 extern "C" __global__ __launch_bounds__(128) void fitq_rotate_out_grouped(
 	float            *sorted_out,

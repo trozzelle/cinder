@@ -930,7 +930,9 @@ public:
 
 	void set_fast_prefill(bool enabled) override
 	{
-		fast_prefill_ = enabled; /* prefill only: graph-captured decode never runs the WMMA prefill kernels */
+		/* Prompt-sized forwards only: handlers take the INT8 kernels from kFastPrefillMinTokens token rows up,
+		 * so speculative verify and batched decode stay FP16. */
+		fast_prefill_ = enabled;
 	}
 
 	const struct macrdna_metal_hip_fns *hip_alloc_fns() const override
@@ -1753,7 +1755,9 @@ public:
 		if (rc == 0 || rc == -ENOTSUP || rc == -EINVAL)
 			return rc;
 		std::fprintf(stderr, "cinder: HeadScreen top-k failed (%d); using the dense LM head from now on\n", rc);
+		(void)sync(); /* launches queued before the failure still read the index: drain before freeing it */
 		clear_head_screen_weights();
+		clear_head_screen_scratch();
 		return -ENOTSUP;
 	}
 
@@ -8455,6 +8459,7 @@ private:
 				    const HipExpertWeight &up_w) const
 	{
 		HipQuantLaunchCtx lc = quant_launch_ctx();
+		lc.forward_tokens    = n_tokens; /* the grouped launchers see routed rows; --fast-prefill gates on token rows */
 		uint32_t top_k     = cfg_.n_experts_used;
 		uint32_t d_model   = cfg_.d_model;
 		uint32_t n_local   = lw.exp_end - lw.exp_start;
@@ -9696,7 +9701,7 @@ private:
 
 	/*
 	 * load_model only records whether this backend should carry a HeadScreen index and where its LM head lives;
-	 * build_head_screen() builds it after the engine has placed every required allocation, so the optional index
+	 * prepare_head_screen() builds it after the engine has placed every required allocation, so the optional index
 	 * only takes VRAM that is left over.
 	 */
 	void stage_head_screen(const ModelWeightManifest &manifest, const ModelStore &store)

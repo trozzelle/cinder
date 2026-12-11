@@ -19,6 +19,9 @@
 
 namespace cinder {
 
+struct DFlash2Config; /* engine/dflash2_model.h */
+struct EngineOptions; /* engine/scheduler.h */
+
 /* Mirror of ExecMode / GpuChoice without pulling GPU runtime headers into zero-GPU CLI binaries. */
 enum class FitExecMode : uint32_t {
 	SingleCpu     = 0,
@@ -87,8 +90,16 @@ struct FitRequest {
 	FitGpuChoice second_gpu            = FitGpuChoice::Hip;
 	uint32_t     split_layer           = 0u;    /* 0 = auto */
 	float        expert_ratio          = 0.0f;  /* 0 = auto */
-	/* Explicit Speculative with draft GPU == target GPU: drafter bytes beyond the target (DFlash2 sidecar). */
-	uint64_t     spec_draft_extra_bytes = 0u;
+	/*
+	 * Explicit Speculative drafter, held by the draft GPU (second_gpu). With spec_draft_sized the target GPU
+	 * (first_gpu) holds the target alone and the draft GPU holds spec_draft_fixed_bytes plus
+	 * spec_draft_kv_bytes_per_token per context token (the drafter runs one slot); when both are the same GPU the
+	 * drafter adds to the target there. A caller that cannot describe the drafter leaves it unsized: a cross-GPU
+	 * plan then requires the full target on both GPUs.
+	 */
+	bool         spec_draft_sized              = false;
+	uint64_t     spec_draft_fixed_bytes        = 0u;
+	uint64_t     spec_draft_kv_bytes_per_token = 0u;
 };
 
 struct ModelFootprint {
@@ -143,6 +154,30 @@ int inspect_model_footprint(const std::string &model_path,
 FitPlan plan_model_fit(const ModelFootprint &fp,
 		       const HardwareProfile &hw,
 		       const FitRequest &req);
+
+/*
+ * The FitRequest of one engine launch, shared by DualGpuEngine::init (--mode auto, --context-len auto) and
+ * cinder-serve --estimate-only so both plan the same placement. Applies init's option defaults (prefill chunk,
+ * draft tokens, batch slots). An explicit Speculative request describes its drafter: the DFlash2 sidecar, an
+ * external draft model or separate MTP checkpoint (opened metadata-only), or the target's own MTP block.
+ */
+int build_engine_fit_request(const EngineOptions &opts,
+			     const ModelStore &store,
+			     const ModelConfig &cfg,
+			     FitRequest &out,
+			     std::string *err = nullptr);
+
+/* Planning `req` needs the R9700's VRAM size: probe it before plan_model_fit. */
+bool fit_request_needs_hip(const FitRequest &req);
+
+/*
+ * Device bytes of a DFlash2 sidecar drafter next to its target: F16 projections, convs, fc, optional own
+ * embedding / head and selector, F32 KV rings, tap staging and draft scratch.
+ */
+uint64_t estimate_dflash2_drafter_bytes(const DFlash2Config &d2_cfg,
+					const ModelConfig &target_cfg,
+					const EngineOptions &opts,
+					const std::string &dflash2_dir);
 
 std::string format_fit_plan_json(const ModelFootprint &fp,
 				 const HardwareProfile &hw,

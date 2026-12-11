@@ -1,6 +1,9 @@
 /*
  * Cinder: engine/kernels/metal4_quant_fitq.metal
  *
+ * The FITQ decode is derived from the FITQ FORMAT.md section 6.6 reference decoder, Copyright 2026 Morrowmake,
+ * Apache-2.0; modified (re-expressed as Metal kernels). See THIRD_PARTY_LICENSES.md section 4.
+ *
  * Metal 4 MetalPerformancePrimitives matmul2d kernels for native FITQ v1.0
  * (WeightFormat::Fitq: packed t2..t6 and plain8):
  *   matmul_fitq_mpp              dense 64 x 64 matrix-core prefill

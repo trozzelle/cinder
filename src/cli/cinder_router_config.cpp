@@ -516,6 +516,12 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--second-gpu", "second_gpu"},
 	{"--hip-vram-budget-gb", "hip_vram_budget_gb"},
 	{"--metal-vram-budget-gb", "metal_vram_budget_gb"},
+	{"--draft-mode", "draft_mode"},
+	{"--draft-model", "draft_model"},
+	{"--mtp-model", "mtp_model"},
+	{"--dflash2-model", nullptr},
+	{"--draft-gpu", nullptr},
+	{"--target-gpu", nullptr},
 };
 
 int parse_extra_args(const Diag &d, const TomlTable &t, std::vector<std::string> &out)

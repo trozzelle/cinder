@@ -485,6 +485,42 @@ __device__ __forceinline__ void hip_wmma_epilogue_swiglu_store(float       *Out,
 /* -------------------------------------------------------------------------- */
 
 /*
+ * One 64 x 64 tile K loop of X . B^T over staged LDS tiles (same A / load_b contract as
+ * hip_wmma_gemm_block_lds), then epi(c, wave, lane) consumes the raw 2 x 2 accumulator fragments.
+ * Contains barriers; early returns must be block-uniform and precede the call.
+ */
+template <typename T, typename BLoad, typename Epi>
+__device__ __forceinline__ void hip_wmma_gemm_block_lds_epi(T           *sh_A,
+							    T           *sh_B,
+							    const float *X,
+							    uint32_t     rows_valid,
+							    uint32_t     K,
+							    const BLoad &load_b,
+							    const Epi   &epi)
+{
+	const uint32_t tid  = threadIdx.x;
+	const uint32_t wave = tid >> 5;
+	const uint32_t lane = tid & 31u;
+
+	f32x8 c[2][2];
+#pragma unroll
+	for (uint32_t i = 0u; i < 2u; i++) {
+#pragma unroll
+		for (uint32_t j = 0u; j < 2u; j++)
+			c[i][j] = wmma_zero_acc();
+	}
+
+	for (uint32_t k0 = 0u; k0 < K; k0 += WMMA_BK) {
+		hip_wmma_load_a_tile<T>(sh_A, X, rows_valid, k0, K, tid);
+		load_b(sh_B, k0, tid);
+		__syncthreads();
+		hip_wmma_kstep<T>(sh_A, sh_B, c, wave, lane);
+		__syncthreads();
+	}
+	epi(c, wave, lane);
+}
+
+/*
  * One 64 x 64 output tile of Y = X . B^T (+ bias[n]), executed by all 128 threads of a block
  * (contains barriers; early returns must be block-uniform and precede the call).
  *   X          first row of the tile's activations (row stride K, FP32); rows_valid <= 64
@@ -506,26 +542,11 @@ __device__ __forceinline__ void hip_wmma_gemm_block_lds(T           *sh_A,
 							uint32_t     n_valid,
 							const BLoad &load_b)
 {
-	const uint32_t tid  = threadIdx.x;
-	const uint32_t wave = tid >> 5;
-	const uint32_t lane = tid & 31u;
-
-	f32x8 c[2][2];
-#pragma unroll
-	for (uint32_t i = 0u; i < 2u; i++) {
-#pragma unroll
-		for (uint32_t j = 0u; j < 2u; j++)
-			c[i][j] = wmma_zero_acc();
-	}
-
-	for (uint32_t k0 = 0u; k0 < K; k0 += WMMA_BK) {
-		hip_wmma_load_a_tile<T>(sh_A, X, rows_valid, k0, K, tid);
-		load_b(sh_B, k0, tid);
-		__syncthreads();
-		hip_wmma_kstep<T>(sh_A, sh_B, c, wave, lane);
-		__syncthreads();
-	}
-	hip_wmma_epilogue_store(Y, ldy, bias, has_bias, c, rows_valid, n0, n_valid, wave, lane);
+	hip_wmma_gemm_block_lds_epi<T>(
+		sh_A, sh_B, X, rows_valid, K, load_b,
+		[&](const f32x8 (&c)[2][2], uint32_t wave, uint32_t lane) {
+			hip_wmma_epilogue_store(Y, ldy, bias, has_bias, c, rows_valid, n0, n_valid, wave, lane);
+		});
 }
 
 template <typename T, typename BLoad>
@@ -544,6 +565,19 @@ __device__ __forceinline__ void hip_wmma_gemm_block(const float *X,
 	__shared__ T sh_B[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
 	hip_wmma_gemm_block_lds<T>(sh_A, sh_B, X, rows_valid, K, Y, ldy,
 				   bias, has_bias, n0, n_valid, load_b);
+}
+
+/* As hip_wmma_gemm_block, with a caller epilogue: epi(c, wave, lane) consumes the raw accumulators. */
+template <typename T, typename BLoad, typename Epi>
+__device__ __forceinline__ void hip_wmma_gemm_block_epi(const float *X,
+							uint32_t     rows_valid,
+							uint32_t     K,
+							const BLoad &load_b,
+							const Epi   &epi)
+{
+	__shared__ T sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ T sh_B[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	hip_wmma_gemm_block_lds_epi<T>(sh_A, sh_B, X, rows_valid, K, load_b, epi);
 }
 
 /*

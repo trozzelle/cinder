@@ -1345,9 +1345,9 @@ __device__ __forceinline__ void moe_grouped_down_exl3_wmma_impl(
 /*
  * L3-pinned deterministic fixed-point int32/int64 device-local atomic EXL3 MoE down projection.
  * Accumulates weighted expert outputs directly into hipMalloc GDDR6/L3 acc_vram[tok, col] via
- * __HIP_MEMORY_SCOPE_AGENT, avoiding the sorted_out GDDR6 write/read round-trip.
+ * __HIP_MEMORY_SCOPE_AGENT, avoiding the sorted_out GDDR6 write/read round-trip. FP16 activations only: the
+ * accumulating path needs n_tokens <= 32, below the --fast-prefill threshold, so there is no `_a8` variant.
  */
-template <bool A8>
 __device__ __forceinline__ void moe_grouped_down_exl3_wmma_acc_i32_impl(
 	const float      *sorted_act,
 	const uint8_t    *d_trellis,
@@ -1391,7 +1391,7 @@ __device__ __forceinline__ void moe_grouped_down_exl3_wmma_acc_i32_impl(
 	const Exl3Op op[1]    = {exl3_make_op(d_trellis, d_suh, d_svh, static_cast<uint64_t>(tile.local_exp),
 					      trellis_stride, suh_stride, svh_stride, n_pad, halves, codebook,
 					      suh_dtype, svh_dtype, 0u, 0u)};
-	exl3_wmma_block<A8, 1u, 0u, EXL3_CB_GENERIC>(
+	exl3_wmma_block<false, 1u, 0u, EXL3_CB_GENERIC>(
 		sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp, tile.m_len, d_ff_exp, op, n0, d_model,
 		[&](uint32_t row, uint32_t col, const float (&y)[1]) {
 			const uint32_t tok = sh_tok[row];
@@ -1429,26 +1429,25 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_exl3_wmma##SF
 	moe_grouped_down_exl3_wmma_impl<A8>(sorted_act, d_trellis, d_suh, d_svh, tile_map, tile_count,        \
 					    sorted_out, d_ff_exp, d_model, n_pad, halves, codebook,           \
 					    suh_dtype, svh_dtype, trellis_stride, suh_stride, svh_stride);    \
-}                                                                                                             \
-                                                                                                              \
-extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_exl3_wmma_acc_i32##SFX(                    \
-	const float *sorted_act, const uint8_t *d_trellis, const uint8_t *d_suh, const uint8_t *d_svh,        \
-	const HipMoeTile *tile_map, const uint32_t *tile_count, const uint32_t *sorted_tok_idx,               \
-	const float *sorted_weights, int32_t *acc_vram, HipMoeOvfEntry *ovf_log, uint32_t *ovf_count,         \
-	uint32_t d_ff_exp, uint32_t d_model, uint32_t top_k, uint32_t n_pad, uint32_t halves,                 \
-	uint32_t codebook, uint32_t suh_dtype, uint32_t svh_dtype, uint64_t trellis_stride,                   \
-	uint64_t suh_stride, uint64_t svh_stride)                                                             \
-{                                                                                                             \
-	moe_grouped_down_exl3_wmma_acc_i32_impl<A8>(                                                          \
-		sorted_act, d_trellis, d_suh, d_svh, tile_map, tile_count, sorted_tok_idx, sorted_weights,     \
-		acc_vram, ovf_log, ovf_count, d_ff_exp, d_model, top_k, n_pad, halves, codebook, suh_dtype,    \
-		svh_dtype, trellis_stride, suh_stride, svh_stride);                                            \
 }
-
 DEFINE_EXL3_GROUPED_MOE_KERNELS(,    false)
 DEFINE_EXL3_GROUPED_MOE_KERNELS(_a8, true)
 
 #undef DEFINE_EXL3_GROUPED_MOE_KERNELS
+
+extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_exl3_wmma_acc_i32(
+	const float *sorted_act, const uint8_t *d_trellis, const uint8_t *d_suh, const uint8_t *d_svh,
+	const HipMoeTile *tile_map, const uint32_t *tile_count, const uint32_t *sorted_tok_idx,
+	const float *sorted_weights, int32_t *acc_vram, HipMoeOvfEntry *ovf_log, uint32_t *ovf_count,
+	uint32_t d_ff_exp, uint32_t d_model, uint32_t top_k, uint32_t n_pad, uint32_t halves,
+	uint32_t codebook, uint32_t suh_dtype, uint32_t svh_dtype, uint64_t trellis_stride,
+	uint64_t suh_stride, uint64_t svh_stride)
+{
+	moe_grouped_down_exl3_wmma_acc_i32_impl(
+		sorted_act, d_trellis, d_suh, d_svh, tile_map, tile_count, sorted_tok_idx, sorted_weights,
+		acc_vram, ovf_log, ovf_count, d_ff_exp, d_model, top_k, n_pad, halves, codebook, suh_dtype,
+		svh_dtype, trellis_stride, suh_stride, svh_stride);
+}
 
 /* -------------------------------------------------------------------------- */
 /* Generic + hot-combo specialized entry points                               */

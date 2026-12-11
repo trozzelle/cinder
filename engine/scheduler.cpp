@@ -325,7 +325,8 @@ Digest16 compute_prefix_namespace(const EngineOptions &opts,
 		 opts.mode == ExecMode::SingleMetal ||
 		 opts.mode == ExecMode::SingleHip) &&
 		primary && !secondary && !draft_store;
-	out_portable = single_full && primary->is_portable_pure_kv();
+	/* --fast-prefill KV comes from lossy INT8-activation prefill: keep it out of the shared portable namespace. */
+	out_portable = single_full && primary->is_portable_pure_kv() && !opts.fast_prefill;
 
 	const Digest32 model_fp = compute_store_fingerprint(store, &cfg, &tok);
 	std::vector<uint8_t> buf;
@@ -361,6 +362,8 @@ Digest16 compute_prefix_namespace(const EngineOptions &opts,
 		append_val(buf, kv_v);
 		append_val(buf, dm);
 		append_val(buf, wf32);
+		if (opts.fast_prefill) /* appended only when set, so default namespaces keep their existing hashes */
+			append_str(buf, "fast_prefill");
 	}
 	return sha256_prefix16(buf.data(), buf.size());
 }
@@ -922,48 +925,6 @@ uint64_t estimate_hip_resident_bytes(const ModelStore &store,
 		owned_layer_w = (owned_layer_w > off_b) ? owned_layer_w - off_b : 0u;
 	}
 	return bytes + owned_layer_w;
-}
-
-uint64_t estimate_dflash2_hip_bytes(const DFlash2Config &d2_cfg,
-				    const ModelConfig &target_cfg,
-				    const EngineOptions &opts,
-				    const std::string &dflash2_dir)
-{
-	const uint64_t H   = d2_cfg.hidden_size;
-	const uint64_t I   = d2_cfg.intermediate_size;
-	const uint64_t L   = d2_cfg.num_hidden_layers;
-	const uint64_t qd  = static_cast<uint64_t>(d2_cfg.num_attn_heads) * d2_cfg.head_dim;
-	const uint64_t kvd = static_cast<uint64_t>(d2_cfg.num_kv_heads) * d2_cfg.head_dim;
-	const uint64_t th  = (d2_cfg.target_hidden_size != 0u) ? d2_cfg.target_hidden_size : target_cfg.d_model;
-	const uint64_t nt  = d2_cfg.target_layer_ids.size();
-	const uint64_t B   = d2_cfg.block_size;
-	const uint64_t sw  = d2_cfg.sliding_window;
-	const uint64_t V   = (d2_cfg.vocab_size != 0u) ? d2_cfg.vocab_size : target_cfg.vocab_size;
-	const uint64_t kv_cap = sw + std::max<uint64_t>(B, 32ull);
-	const uint64_t chunk  = std::max<uint64_t>(opts.prefill_chunk, spec_max_verify_rows(opts));
-	/* F16 drafter projections + convs + fc + optional embed/head + selector + F32 KV rings + scratch/staging. */
-	uint64_t bytes = 0u;
-	bytes += H * (nt * th) * 2ull; /* fc */
-	bytes += L * (qd * H + 2ull * kvd * H + qd * H + 3ull * I * H) * 2ull; /* layer projections */
-	const uint64_t cg = d2_cfg.conv_groups();
-	if (d2_cfg.conv_kernel_size > 0u && cg > 0u) {
-		const uint64_t conv_per_sublayer = (2ull * d2_cfg.conv_kernel_size * cg * H +
-						    2ull * d2_cfg.conv_kernel_size * H) * 2ull;
-		bytes += L * 2ull * conv_per_sublayer;
-	}
-	bool has_embed = false, has_head = false;
-	dflash2_probe_own_tables(dflash2_dir, has_embed, has_head);
-	if (has_embed)
-		bytes += V * H * 2ull;
-	if (has_head)
-		bytes += V * H * 2ull;
-	if (d2_cfg.selector_rank > 0u)
-		bytes += (static_cast<uint64_t>(d2_cfg.selector_rank) * H + 2ull * V * d2_cfg.selector_rank) * 2ull;
-	bytes += L * 2ull * kv_cap * kvd * 4ull;                     /* ring_k + ring_v (F32) */
-	bytes += chunk * nt * th * 4ull;                             /* tap staging buffer (F32) */
-	bytes += (B > 1u ? (B - 1u) : 1ull) * V * 4ull;              /* draft logits scratch (F32) */
-	bytes += 128ull * (H + 2ull * kvd) * 4ull;                   /* ingest chunk scratch (F32) */
-	return bytes;
 }
 
 uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store,
@@ -1917,53 +1878,15 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		ModelFootprint fp;
 		inspect_model_footprint_store(*store_, cfg_, opts_.kv_type_k, opts_.kv_type_v, fp);
 		FitRequest freq;
-		freq.policy                = opts_.auto_policy;
-		freq.mode_explicit         = !opts_.auto_mode;
-		freq.explicit_mode         = static_cast<FitExecMode>(opts_.mode);
-		freq.requested_context_len = opts_.context_len;
-		freq.max_batch_size        = std::clamp(opts_.max_batch_size, 1u, kMaxBatchSlots);
-		freq.kv_type_k             = opts_.kv_type_k;
-		freq.kv_type_v             = opts_.kv_type_v;
-		freq.hip_vram_budget_gb    = opts_.hip_vram_budget_gb;
-		freq.metal_vram_budget_gb  = opts_.metal_vram_budget_gb;
-		bool need_hip_probe = opts_.auto_mode ? (opts_.auto_policy != AutoPolicy::MetalOnly) : false;
-		if (!opts_.auto_mode) {
-			if (opts_.mode == ExecMode::PrefillDecode) {
-				freq.has_first_gpu  = true;
-				freq.first_gpu      = static_cast<FitGpuChoice>(opts_.prefill_gpu);
-				freq.has_second_gpu = true;
-				freq.second_gpu     = static_cast<FitGpuChoice>(opts_.decode_gpu);
-			} else if (opts_.mode == ExecMode::Speculative) {
-				freq.has_first_gpu  = true;
-				freq.first_gpu      = static_cast<FitGpuChoice>(opts_.target_gpu);
-				freq.has_second_gpu = true;
-				freq.second_gpu     = static_cast<FitGpuChoice>(opts_.draft_gpu);
-				if (opts_.draft_mode == DraftMode::DFlash2 && opts_.draft_gpu == opts_.target_gpu &&
-				    !opts_.dflash2_model_path.empty()) {
-					DFlash2Config d2_fit_cfg;
-					if (parse_dflash2_config(opts_.dflash2_model_path, d2_fit_cfg, nullptr) == 0)
-						freq.spec_draft_extra_bytes = estimate_dflash2_hip_bytes(
-							d2_fit_cfg, cfg_, opts_, opts_.dflash2_model_path);
-				}
-			} else {
-				freq.has_first_gpu  = true;
-				freq.first_gpu      = static_cast<FitGpuChoice>(opts_.first_gpu);
-				freq.has_second_gpu = true;
-				freq.second_gpu     = static_cast<FitGpuChoice>(opts_.second_gpu);
-			}
-			freq.split_layer  = opts_.split_layer;
-			freq.expert_ratio = opts_.expert_ratio;
-			if (opts_.mode == ExecMode::SingleHip ||
-			    ((opts_.mode == ExecMode::LayerSplit || opts_.mode == ExecMode::ExpertSplit ||
-			      opts_.mode == ExecMode::PrefillDecode || opts_.mode == ExecMode::Speculative) &&
-			     (freq.first_gpu == FitGpuChoice::Hip || freq.second_gpu == FitGpuChoice::Hip))) {
-				need_hip_probe = true;
-			}
+		rc = build_engine_fit_request(opts_, *store_, cfg_, freq, err);
+		if (rc != 0) {
+			shutdown();
+			return rc;
 		}
 		bool     hip_avail = false;
 		uint64_t hip_total = 0u;
 		uint64_t hip_free  = 0u;
-		if (need_hip_probe)
+		if (fit_request_needs_hip(freq))
 			hip_avail = probe_hip_device_vram(opts_.hip_lib_path, hip_total, hip_free);
 		const HardwareProfile hw = detect_host_hardware_profile(hip_avail, hip_total, hip_free, 0u);
 		const FitPlan plan = plan_model_fit(fp, hw, freq);
@@ -2400,7 +2323,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			resolve_auto_hip_budget(opts_, hip_total_vram_bytes(opts_.target_gpu, primary_.get()));
 			const uint64_t d2_hip_bytes =
 				(opts_.target_gpu == GpuChoice::Hip)
-					? estimate_dflash2_hip_bytes(d2_cfg, cfg_, opts_, opts_.dflash2_model_path)
+					? estimate_dflash2_drafter_bytes(d2_cfg, cfg_, opts_, opts_.dflash2_model_path)
 					: 0u;
 			const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 				cfg_, opts_,

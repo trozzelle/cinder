@@ -707,9 +707,9 @@ build/engine/r9700_ops.hsaco: $(ENGINE_HIP_KERNEL_SRCS) | check-macrdna-sdk
 	@scripts/check-hsaco-scratch.sh $@ || { rm -f $@; exit 1; }
 	@echo "Built $@ (R9700 gfx1201 HIP kernels via macrdna-hipcc)"
 
-# Fails if any non-_a8 kernel in the HSACO uses scratch (.private_segment_fixed_size > 0).
+# Fails if any kernel in the HSACO uses scratch (.private_segment_fixed_size > 0), or if the LLVM tools are missing.
 check-hsaco-scratch: build/engine/r9700_ops.hsaco
-	scripts/check-hsaco-scratch.sh build/engine/r9700_ops.hsaco
+	scripts/check-hsaco-scratch.sh --require-tools build/engine/r9700_ops.hsaco
 
 test-engine-gguf: build/test_engine_gguf
 	./build/test_engine_gguf

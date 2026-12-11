@@ -1092,13 +1092,10 @@ void test_kernel_lookups_and_rollback()
 	CHECK_EQ(seen["moe_grouped_gate_up_swiglu_nvfp4_wmma"], 1);
 
 	/*
-	 * A failed lookup at any required position rolls the whole backend back: nothing leaks. The INT8-activation
-	 * prefill kernels (`*_a8`, --fast-prefill) are an optional group whose absence leaves the FP16 kernels in place.
+	 * A failed lookup at any position rolls the whole backend back: nothing leaks. That includes the INT8-activation
+	 * prefill kernels (`*_a8`, --fast-prefill), which are mandatory with the base symbols.
 	 */
 	for (size_t i = 0u; i < names.size(); i++) {
-		const std::string &nm = names[i];
-		if (nm.size() > 3u && nm.compare(nm.size() - 3u, 3u, "_a8") == 0)
-			continue;
 		g_mock.reset_state();
 		st()->fail_get_fn_index = static_cast<int>(i);
 		CHECK(make_backend() == nullptr);

@@ -889,6 +889,23 @@ void test_router_config_forbidden_extra_args()
 					    "': set it with the '" + p.second + "' key instead");
 	}
 
+	/* Drafter flags cannot bypass draft_mode validation (dflash2 is refused) or the drafter's placement. */
+	const std::pair<const char *, const char *> drafter_keyed[] = {
+		{"--draft-mode", "draft_mode"},
+		{"--draft-model", "draft_model"},
+		{"--mtp-model", "mtp_model"},
+	};
+	for (const auto &p : drafter_keyed) {
+		expect_config_error(fx, with_args(std::string("[\"") + p.first + "=dflash2\"]"), -EINVAL,
+				    std::string("4: extra_args must not contain '") + p.first +
+					    "': set it with the '" + p.second + "' key instead");
+	}
+	for (const char *flag : {"--dflash2-model", "--draft-gpu", "--target-gpu"}) {
+		expect_config_error(fx, with_args(std::string("[\"") + flag + "\", \"x\"]"), -EINVAL,
+				    std::string("4: extra_args must not contain '") + flag +
+					    "': the router owns this flag");
+	}
+
 	/* Control characters (escaped, since raw ones are TOML errors) cannot smuggle a flag past the
 	 * check above - an escaped NUL is refused by the parser already. */
 	expect_config_error(fx, with_args("[\"--wire-f32\", \"--mode\\t\", \"single-hip\"]"), -EINVAL,
@@ -901,9 +918,8 @@ void test_router_config_forbidden_extra_args()
 	/* Flags without a dedicated key pass through. */
 	RouterConfig cfg;
 	std::string  err;
-	CHECK(fx.load(with_args("[\"--no-hip-graph\", \"--prefill-chunk\", \"256\", \"--draft-gpu\", \"metal\"]"),
-		      cfg, err) == 0);
-	CHECK(cfg.models[0].extra_args.size() == 5u);
+	CHECK(fx.load(with_args("[\"--no-hip-graph\", \"--prefill-chunk\", \"256\", \"--wire-f32\"]"), cfg, err) == 0);
+	CHECK(cfg.models[0].extra_args.size() == 4u);
 
 	std::printf("  [PASS] router config: router-owned and placement flags rejected in extra_args\n");
 }

@@ -31,8 +31,8 @@ struct Exl3HipSpecKernels {
 	hipFunction_t fn_moe_down_partial = nullptr; /* moe_down_exl3_partial_<tag> */
 };
 
-/* Kernel handles resolved from the HSACO by load_functions: 31 mandatory symbols (all or none), an optional
- * INT8-activation `_a8` group (--fast-prefill; all 4 or none, absent on an older HSACO), and bounded
+/* Kernel handles resolved from the HSACO by load_functions: 34 mandatory symbols (all or none), including the
+ * INT8-activation `_a8` group (--fast-prefill), so an older HSACO without it is refused; plus bounded
  * pre-allocated device scratch for deterministic Split-K GEMV and top_k-parallel MoE down. */
 struct Exl3HipState {
 	hipFunction_t fn_gemv                  = nullptr; /* matmul_exl3_gemv */
@@ -47,11 +47,10 @@ struct Exl3HipState {
 	hipFunction_t fn_moe_down_partial      = nullptr; /* moe_down_exl3_partial */
 	hipFunction_t fn_moe_down_reduce       = nullptr; /* moe_down_exl3_reduce */
 
-	/* Optional per-32 INT8-activation group (lossy): usable only when all four are resolved. */
+	/* Per-32 INT8-activation group (lossy), selected only for --fast-prefill forwards of >= kFastPrefillMinTokens rows. */
 	hipFunction_t fn_wmma_a8                     = nullptr; /* matmul_exl3_wmma_a8 */
 	hipFunction_t fn_moe_grouped_gu_wmma_a8      = nullptr; /* moe_grouped_gate_up_swiglu_exl3_wmma_a8 */
 	hipFunction_t fn_moe_grouped_down_wmma_a8    = nullptr; /* moe_grouped_down_exl3_wmma_a8 */
-	hipFunction_t fn_moe_grouped_down_acc_i32_a8 = nullptr; /* moe_grouped_down_exl3_wmma_acc_i32_a8 */
 
 	Exl3HipSpecKernels spec[kExl3HipHotCombos] = {};
 

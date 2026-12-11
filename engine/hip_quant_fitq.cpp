@@ -10,8 +10,8 @@
  * Auto and Wmma for n_tokens >= kWmmaMinTokens route to RDNA 4
  * `v_wmma_f32_16x16x16_f16` (`matmul_fitq_wmma` + `fitq_rotate_out` epilogue
  * when rot_out > 1). Matrix-core prefill stages activations as FP16 (exact); with
- * HipQuantLaunchCtx::fast_prefill the `_a8` variants of the WMMA kernels (per-32 INT8
- * activations, lossy) run instead when the HSACO provides them.
+ * HipQuantLaunchCtx::fast_prefill, forwards of at least kFastPrefillMinTokens rows run the `_a8` variants of the
+ * WMMA kernels (per-32 INT8 activations, lossy) instead.
  * MatmulPath::Mpp for matrix-core batches returns -ENOTSUP.
  * Embeddings support Int8Row and PackedRow (-ENOTSUP for Packed and Plain8).
  * MoE decode routes through split high-occupancy GEMV + L2-resident epilogues
@@ -64,13 +64,6 @@ unsigned int fitq_wmma_tiles(uint32_t n)
 	return (n + kFitqWmmaTile - 1u) / kFitqWmmaTile;
 }
 
-/* The lossy per-32 INT8-activation `_a8` kernels run only under --fast-prefill and only when the whole group loaded. */
-bool fitq_use_a8(const HipQuantLaunchCtx &lc, const FitqHipState &st)
-{
-	return lc.fast_prefill && st.fn_wmma_a8 && st.fn_moe_grouped_gu_wmma_a8 &&
-	       st.fn_moe_grouped_down_wmma_a8 && st.fn_moe_grouped_down_acc_i32_a8;
-}
-
 /* -------------------------------------------------------------------------- */
 /* Kernel table & fixed pointer-invariant bounded scratch lifecycle           */
 /* -------------------------------------------------------------------------- */
@@ -121,10 +114,12 @@ int fitq_hip_load_functions(void *state,
 		{"matmul_fitq_wmma_a8",                      &FitqHipState::fn_wmma_a8},
 		{"moe_grouped_gate_up_fitq_wmma_a8",         &FitqHipState::fn_moe_grouped_gu_wmma_a8},
 		{"moe_grouped_down_fitq_wmma_a8",            &FitqHipState::fn_moe_grouped_down_wmma_a8},
-		{"moe_grouped_down_fitq_wmma_acc_i32_a8",    &FitqHipState::fn_moe_grouped_down_acc_i32_a8},
 	};
 
-	/* The 17 base symbols load all or none: partial failure never leaves a half-populated table behind. */
+	/*
+	 * The 17 base symbols and the 3 INT8-activation `_a8` symbols (--fast-prefill) load all or none: partial failure
+	 * never leaves a half-populated table behind, and a pre-`_a8` HSACO (unsuffixed INT8 kernels) is refused.
+	 */
 	FitqHipState loaded{};
 	for (const auto &sp : kSpecs) {
 		const int rc = get_fn(loader_ctx, sp.name, loaded.*(sp.slot));
@@ -133,12 +128,11 @@ int fitq_hip_load_functions(void *state,
 			return rc;
 		}
 	}
-	/* Optional INT8-activation group (--fast-prefill): all 4 or none; an HSACO without it keeps the FP16 path. */
 	for (const auto &sp : kA8Specs) {
-		if (get_fn(loader_ctx, sp.name, loaded.*(sp.slot)) != 0) {
-			for (const auto &clr : kA8Specs)
-				loaded.*(clr.slot) = nullptr;
-			break;
+		const int rc = get_fn(loader_ctx, sp.name, loaded.*(sp.slot));
+		if (rc != 0) {
+			fitq_hip_reset(state, dev_ops);
+			return rc;
 		}
 	}
 
@@ -462,7 +456,7 @@ int fitq_hip_launch_matmul(const void *state,
 		return -ENOTSUP;
 
 	const bool    use_wmma = (route == FitqRoute::Wmma);
-	hipFunction_t fn_mm    = use_wmma ? (fitq_use_a8(lc, st) ? st.fn_wmma_a8 : st.fn_wmma) : st.fn_gemv;
+	hipFunction_t fn_mm    = use_wmma ? (hip_fast_prefill_a8(lc, n_tokens) ? st.fn_wmma_a8 : st.fn_wmma) : st.fn_gemv;
 	if (!fn_mm)
 		return -EINVAL;
 	if (g.rot_in > 1u && !st.fn_rotate_in)
@@ -1034,7 +1028,7 @@ int fitq_hip_launch_moe_grouped_gate_up(const void *state,
 		&ua.flags, &ua.rb, &ua.w_words, &ua.unit,
 		&up_off
 	};
-	const int mrc = lc.launch_kernel(lc.ctx, fitq_use_a8(lc, st) ? st.fn_moe_grouped_gu_wmma_a8 : st.fn_moe_grouped_gu_wmma,
+	const int mrc = lc.launch_kernel(lc.ctx, hip_fast_prefill_a8(lc, lc.forward_tokens) ? st.fn_moe_grouped_gu_wmma_a8 : st.fn_moe_grouped_gu_wmma,
 					 gu_tiles_n, max_tiles, 1u,
 					 kFitqThreads, 1u, 1u, 0u, mp);
 	if (mrc != 0 || plan.fuse_swiglu)
@@ -1109,7 +1103,7 @@ int fitq_hip_launch_moe_grouped_down(const void *state,
 
 	void *act_mm = need_rot_in ? scratch : sorted_act;
 	const HipMoeL3AccCtx *l3 = lc.moe_l3_acc;
-	const bool            a8 = fitq_use_a8(lc, st);
+	const bool            a8 = hip_fast_prefill_a8(lc, lc.forward_tokens);
 	if (!need_rot_out && l3 && l3->is_device_local_vram && l3->acc_i32 && l3->ovf_log && l3->ovf_count &&
 	    l3->sorted_tok_idx && l3->sorted_weights && l3->top_k > 0u && st.fn_moe_grouped_down_acc_i32) {
 		void    *sorted_tok_idx = l3->sorted_tok_idx;
@@ -1124,7 +1118,7 @@ int fitq_hip_launch_moe_grouped_down(const void *state,
 			&da.w_str, &da.s_str, &K, &R, &top_k, &da.flags, &da.rb, &da.w_words, &da.unit
 		};
 		const int lrc = lc.launch_kernel(lc.ctx,
-						 a8 ? st.fn_moe_grouped_down_acc_i32_a8 : st.fn_moe_grouped_down_acc_i32,
+						 st.fn_moe_grouped_down_acc_i32,
 						 dn_tiles_n, max_tiles, 1u,
 						 kFitqThreads, 1u, 1u, 0u, l3_mp);
 		if (lrc == 0 && lc.moe_l3_acc_consumed)
