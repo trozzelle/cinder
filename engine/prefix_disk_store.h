@@ -89,6 +89,7 @@ struct PrefixDiskStats {
 	uint64_t evictions          = 0u;
 	uint64_t write_budget_skips = 0u;
 	uint64_t corrupt_purges     = 0u;
+	uint64_t write_errors       = 0u;
 };
 
 /*
@@ -122,13 +123,15 @@ public:
 	 * (or `out_meta.file_bytes == 0` when oversized).
 	 * Any files evicted from the active namespace during global GC are appended
 	 * to `out_evicted_local_filenames`.
+	 * `lock_timeout_ms` bounds waits on `.gc.lock` (default 2000 ms).
 	 */
 	int put(const std::vector<int32_t> &tokens,
 		const StateSnapshot &primary,
 		const StateSnapshot &secondary,
 		ColdIndexEntry &out_meta,
 		bool &out_skipped_budget,
-		std::vector<std::string> *out_evicted_local_filenames = nullptr);
+		std::vector<std::string> *out_evicted_local_filenames = nullptr,
+		uint32_t lock_timeout_ms = 2000u);
 
 	/*
 	 * Load and verify a .cpx file from the active namespace.
@@ -142,8 +145,14 @@ public:
 		StateSnapshot &out_secondary,
 		bool &out_corrupt);
 
+	/* Best-effort mtime refresh for a backing .cpx file in the active namespace. */
+	void touch(const std::string &filename) const;
+
+	/* Best-effort unlink of a specific .cpx file in the active namespace. */
+	void remove_file(const std::string &filename) const;
+
 	/* Remove all .cpx files in the active namespace directory. */
-	int clear_namespace();
+	int clear_namespace(uint32_t lock_timeout_ms = 2000u);
 
 	PrefixDiskStats stats() const;
 
@@ -161,10 +170,9 @@ private:
 	mutable std::atomic<uint64_t> evictions_{0u};
 	mutable std::atomic<uint64_t> write_budget_skips_{0u};
 	mutable std::atomic<uint64_t> corrupt_purges_{0u};
-	std::atomic<uint64_t>         tmp_seq_{0u};
+	mutable std::atomic<uint64_t> write_errors_{0u};
 
 	int run_global_gc_locked(const std::string &protected_path,
-				 uint64_t newly_written_bytes,
 				 std::vector<std::string> *out_evicted_local);
 };
 

@@ -7,6 +7,7 @@
 #include "prefix_cache.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 
@@ -40,17 +41,40 @@ size_t compute_match_len(const std::vector<int32_t> &key_tokens,
 	return (common > best_so_far) ? common : 0u;
 }
 
+bool cold_match_meets_threshold(size_t match_len,
+				size_t candidate_tokens,
+				size_t ram_len,
+				bool is_hybrid,
+				uint32_t min_cold_match_tokens)
+{
+	if (match_len <= ram_len)
+		return false;
+	if (is_hybrid || min_cold_match_tokens == 0u)
+		return true;
+	const size_t min_abs = std::min<size_t>(min_cold_match_tokens, candidate_tokens);
+	if (match_len < min_abs)
+		return false;
+	if (ram_len > 0u && (match_len - ram_len) < min_abs)
+		return false;
+	return true;
+}
+
 } /* namespace */
 
 PrefixCache::PrefixCache(uint32_t max_slots, size_t max_bytes)
-	: max_slots_(max_slots), max_bytes_(max_bytes), history_spacing_(0u)
+	: max_slots_(max_slots),
+	  max_bytes_(max_bytes),
+	  history_spacing_(0u),
+	  min_cold_match_tokens_(16u)
 {
 }
 
 PrefixCache::PrefixCache(const PrefixCacheConfig &cfg, std::string *disk_err)
 	: max_slots_(cfg.max_slots),
 	  max_bytes_(cfg.max_bytes),
-	  history_spacing_(cfg.history_spacing)
+	  history_spacing_(cfg.history_spacing),
+	  min_cold_match_tokens_(cfg.min_cold_match_tokens),
+	  is_hybrid_(cfg.is_hybrid)
 {
 	if (!enabled() || cfg.disk.max_disk_bytes == 0u || cfg.disk.dir.empty())
 		return;
@@ -78,21 +102,23 @@ uint32_t PrefixCache::peek_best_match_len(const std::vector<int32_t> &prompt_ids
 		return 0u;
 
 	const size_t max_usable = prompt_ids.size() - 1u;
-	size_t best_len = 0u;
+	size_t ram_len = 0u;
 
 	for (const auto &slot : entries_) {
 		if (require_secondary && slot.entry->secondary_snap.empty())
 			continue;
-		const size_t m = compute_match_len(slot.entry->tokens, prompt_ids, is_hybrid, max_usable, best_len);
-		if (m > best_len)
-			best_len = m;
+		const size_t m = compute_match_len(slot.entry->tokens, prompt_ids, is_hybrid, max_usable, ram_len);
+		if (m > ram_len)
+			ram_len = m;
 	}
+	size_t best_len = ram_len;
 	if (disk_ && disk_->is_open()) {
 		for (const auto &ce : cold_index_) {
 			if (require_secondary && !ce.has_secondary)
 				continue;
 			const size_t m = compute_match_len(ce.tokens, prompt_ids, is_hybrid, max_usable, best_len);
-			if (m > best_len)
+			if (m > best_len &&
+			    cold_match_meets_threshold(m, ce.tokens.size(), ram_len, is_hybrid, min_cold_match_tokens_))
 				best_len = m;
 		}
 	}
@@ -110,120 +136,164 @@ std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
 		return nullptr;
 
 	const size_t max_usable = prompt_ids.size() - 1u;
-	std::shared_ptr<const PrefixCacheEntry> ram_entry;
-	size_t ram_len = 0u;
+	std::vector<std::string> skipped_cold;
 
-	std::string          cold_filename;
-	std::vector<int32_t> cold_tokens;
-	size_t               cold_len = 0u;
+	for (int attempt = 0; attempt < 4; ++attempt) {
+		std::shared_ptr<const PrefixCacheEntry> ram_entry;
+		size_t ram_len = 0u;
 
-	{
-		std::lock_guard<std::mutex> lk(mu_);
-		for (const auto &slot : entries_) {
-			if (require_secondary && slot.entry->secondary_snap.empty())
-				continue;
-			const size_t m = compute_match_len(slot.entry->tokens, prompt_ids, is_hybrid, max_usable, ram_len);
-			if (m > ram_len) {
-				ram_len   = m;
-				ram_entry = slot.entry;
-			}
-		}
+		std::string          cold_filename;
+		std::vector<int32_t> cold_tokens;
+		size_t               cold_len = 0u;
+		uint64_t             start_clear_gen = 0u;
+		uint64_t             start_disk_gen  = 0u;
 
-		if (disk_ && disk_->is_open()) {
-			size_t best_cold_idx = cold_index_.size();
-			size_t best_cold_len = ram_len; /* RAM wins on ties to avoid disk I/O */
-			for (size_t i = 0u; i < cold_index_.size(); ++i) {
-				if (require_secondary && !cold_index_[i].has_secondary)
-					continue;
-				const size_t m = compute_match_len(cold_index_[i].tokens, prompt_ids, is_hybrid,
-								   max_usable, best_cold_len);
-				if (m > best_cold_len) {
-					best_cold_len = m;
-					best_cold_idx = i;
-				}
-			}
-			if (best_cold_idx < cold_index_.size()) {
-				cold_filename = cold_index_[best_cold_idx].filename;
-				cold_tokens   = cold_index_[best_cold_idx].tokens;
-				cold_len      = best_cold_len;
-			}
-		}
-	}
-
-	if (cold_filename.empty()) {
-		if (!ram_entry || ram_len == 0u)
-			return nullptr;
-		out_match_len = static_cast<uint32_t>(ram_len);
-		return ram_entry;
-	}
-
-	/* Load cold candidate outside mu_ so telemetry/status calls never block on SSD I/O. */
-	StateSnapshot pri, sec;
-	bool is_corrupt = false;
-	const int grc = disk_->get(cold_filename, cold_tokens, pri, sec, is_corrupt);
-	if (grc != 0 || pri.empty() || (require_secondary && sec.empty())) {
 		{
 			std::lock_guard<std::mutex> lk(mu_);
-			erase_cold_filenames_locked({cold_filename});
+			start_clear_gen = clear_gen_;
+			start_disk_gen  = clear_disk_gen_;
+
+			for (const auto &slot : entries_) {
+				if (require_secondary && slot.entry->secondary_snap.empty())
+					continue;
+				const size_t m = compute_match_len(slot.entry->tokens, prompt_ids, is_hybrid,
+								   max_usable, ram_len);
+				if (m > ram_len) {
+					ram_len   = m;
+					ram_entry = slot.entry;
+				}
+			}
+
+			if (disk_ && disk_->is_open()) {
+				size_t best_cold_idx = cold_index_.size();
+				size_t best_cold_len = ram_len; /* RAM wins on ties to avoid disk I/O */
+				for (size_t i = 0u; i < cold_index_.size(); ++i) {
+					if (require_secondary && !cold_index_[i].has_secondary)
+						continue;
+					if (std::find(skipped_cold.begin(), skipped_cold.end(),
+						      cold_index_[i].filename) != skipped_cold.end())
+						continue;
+					const size_t m = compute_match_len(cold_index_[i].tokens, prompt_ids,
+									   is_hybrid, max_usable, best_cold_len);
+					if (m > best_cold_len &&
+					    cold_match_meets_threshold(m, cold_index_[i].tokens.size(), ram_len,
+								       is_hybrid, min_cold_match_tokens_)) {
+						best_cold_len = m;
+						best_cold_idx = i;
+					}
+				}
+				if (best_cold_idx < cold_index_.size()) {
+					cold_filename = cold_index_[best_cold_idx].filename;
+					cold_tokens   = cold_index_[best_cold_idx].tokens;
+					cold_len      = best_cold_len;
+				}
+			}
 		}
-		if (ram_entry && ram_len > 0u) {
+
+		if (cold_filename.empty()) {
+			if (!ram_entry || ram_len == 0u)
+				return nullptr;
 			out_match_len = static_cast<uint32_t>(ram_len);
 			return ram_entry;
 		}
-		return nullptr;
+
+		/* Load cold candidate outside mu_ so telemetry/status calls never block on SSD I/O. */
+		StateSnapshot pri, sec;
+		bool is_corrupt = false;
+		const int grc = disk_->get(cold_filename, cold_tokens, pri, sec, is_corrupt);
+		if (grc != 0 || pri.empty() || (require_secondary && sec.empty())) {
+			skipped_cold.push_back(cold_filename);
+			if (grc == -ENOENT || is_corrupt || (grc == 0 && (pri.empty() || (require_secondary && sec.empty())))) {
+				std::lock_guard<std::mutex> lk(mu_);
+				erase_cold_filenames_locked({cold_filename});
+			}
+			continue; /* try next-best cold candidate or fall back to RAM */
+		}
+
+		auto promoted = std::make_shared<PrefixCacheEntry>();
+		promoted->tokens             = std::move(cold_tokens);
+		promoted->primary_snap       = std::move(pri);
+		promoted->secondary_snap     = std::move(sec);
+		promoted->promoted_from_disk = true;
+
+		std::vector<std::shared_ptr<const PrefixCacheEntry>> dirty_victims;
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			if (clear_gen_ != start_clear_gen)
+				return nullptr;
+
+			const bool still_on_disk = cold_has_filename_locked(cold_filename);
+			const size_t new_bytes   = promoted->byte_size();
+			if (new_bytes <= max_bytes_) {
+				bool replaced = false;
+				for (auto &slot : entries_) {
+					if (slot.entry->tokens == promoted->tokens) {
+						cur_bytes_ -= slot.bytes;
+						slot.entry            = promoted;
+						slot.last_used_seq    = ++use_clock_;
+						slot.bytes            = new_bytes;
+						slot.dirty            = !still_on_disk;
+						slot.disk_hit_pending = true;
+						cur_bytes_ += new_bytes;
+						replaced = true;
+						break;
+					}
+				}
+				if (!replaced) {
+					entries_.push_back(Slot{promoted, ++use_clock_, new_bytes,
+								/*dirty=*/!still_on_disk,
+								/*disk_hit_pending=*/true});
+					cur_bytes_ += new_bytes;
+				}
+				evict_if_needed_locked(dirty_victims);
+			}
+		}
+
+		if (!dirty_victims.empty())
+			spill_victims(dirty_victims, start_disk_gen);
+
+		out_match_len = static_cast<uint32_t>(cold_len);
+		return promoted;
 	}
 
-	auto promoted = std::make_shared<PrefixCacheEntry>();
-	promoted->tokens         = std::move(cold_tokens);
-	promoted->primary_snap   = std::move(pri);
-	promoted->secondary_snap = std::move(sec);
-
-	std::vector<std::shared_ptr<const PrefixCacheEntry>> dirty_victims;
-	{
-		std::lock_guard<std::mutex> lk(mu_);
-		++disk_hits_;
-
-		const size_t new_bytes = promoted->byte_size();
-		if (new_bytes <= max_bytes_) {
-			bool replaced = false;
-			for (auto &slot : entries_) {
-				if (slot.entry->tokens == promoted->tokens) {
-					cur_bytes_ -= slot.bytes;
-					slot.entry         = promoted;
-					slot.last_used_seq = ++use_clock_;
-					slot.bytes         = new_bytes;
-					slot.dirty         = false;
-					cur_bytes_ += new_bytes;
-					replaced = true;
-					break;
-				}
-			}
-			if (!replaced) {
-				entries_.push_back(Slot{promoted, ++use_clock_, new_bytes, /*dirty=*/false});
-				cur_bytes_ += new_bytes;
-			}
-			evict_if_needed_locked(dirty_victims);
+	/* Exhausted cold retries; fall back to best RAM match if any. */
+	std::lock_guard<std::mutex> lk(mu_);
+	std::shared_ptr<const PrefixCacheEntry> ram_entry;
+	size_t ram_len = 0u;
+	for (const auto &slot : entries_) {
+		if (require_secondary && slot.entry->secondary_snap.empty())
+			continue;
+		const size_t m = compute_match_len(slot.entry->tokens, prompt_ids, is_hybrid, max_usable, ram_len);
+		if (m > ram_len) {
+			ram_len   = m;
+			ram_entry = slot.entry;
 		}
 	}
-
-	if (!dirty_victims.empty())
-		spill_victims(dirty_victims);
-
-	out_match_len = static_cast<uint32_t>(cold_len);
-	return promoted;
+	if (!ram_entry || ram_len == 0u)
+		return nullptr;
+	out_match_len = static_cast<uint32_t>(ram_len);
+	return ram_entry;
 }
 
 void PrefixCache::record_hit(const std::shared_ptr<const PrefixCacheEntry> &entry,
 			     uint32_t saved_tokens)
 {
 	std::lock_guard<std::mutex> lk(mu_);
+	bool counted_disk_hit = false;
 	if (entry) {
 		for (auto &slot : entries_) {
 			if (slot.entry.get() == entry.get()) {
 				slot.last_used_seq = ++use_clock_;
+				if (slot.disk_hit_pending) {
+					++disk_hits_;
+					slot.disk_hit_pending = false;
+					counted_disk_hit = true;
+				}
 				break;
 			}
 		}
+		if (!counted_disk_hit && entry->promoted_from_disk && entry->byte_size() > max_bytes_)
+			++disk_hits_;
 	}
 	hits_++;
 	saved_tokens_ += static_cast<uint64_t>(saved_tokens);
@@ -248,8 +318,10 @@ void PrefixCache::insert(std::vector<int32_t> tokens,
 	entry->secondary_snap = std::move(secondary_snap);
 
 	std::vector<std::shared_ptr<const PrefixCacheEntry>> dirty_victims;
+	uint64_t start_disk_gen = 0u;
 	{
 		std::lock_guard<std::mutex> lk(mu_);
+		start_disk_gen = clear_disk_gen_;
 		size_t new_bytes = entry->byte_size();
 
 		/* Replace existing entry with identical token prefix if already present */
@@ -263,7 +335,8 @@ void PrefixCache::insert(std::vector<int32_t> tokens,
 				}
 				if (new_bytes > max_bytes_)
 					return;
-				Slot slot{std::move(entry), ++use_clock_, new_bytes, /*dirty=*/true};
+				Slot slot{std::move(entry), ++use_clock_, new_bytes,
+					  /*dirty=*/true, /*disk_hit_pending=*/false};
 				cur_bytes_ -= entries_[i].bytes;
 				entries_[i] = std::move(slot);
 				cur_bytes_ += new_bytes;
@@ -275,7 +348,8 @@ void PrefixCache::insert(std::vector<int32_t> tokens,
 		if (new_bytes > max_bytes_)
 			return;
 
-		Slot slot{std::move(entry), ++use_clock_, new_bytes, /*dirty=*/true};
+		Slot slot{std::move(entry), ++use_clock_, new_bytes,
+			  /*dirty=*/true, /*disk_hit_pending=*/false};
 		cur_bytes_ += new_bytes;
 		entries_.push_back(std::move(slot));
 		evict_if_needed_locked(dirty_victims);
@@ -283,7 +357,7 @@ void PrefixCache::insert(std::vector<int32_t> tokens,
 
 spill_out:
 	if (!dirty_victims.empty())
-		spill_victims(dirty_victims);
+		spill_victims(dirty_victims, start_disk_gen);
 }
 
 void PrefixCache::evict_if_needed_locked(
@@ -305,9 +379,12 @@ void PrefixCache::evict_if_needed_locked(
 
 bool PrefixCache::is_superseded_locked(const std::vector<int32_t> &tokens,
 				       bool has_secondary,
-				       const PrefixCacheEntry *self_ptr) const
+				       const PrefixCacheEntry *self_ptr,
+				       bool persisted_only) const
 {
-	if (history_spacing_ == 0u || tokens.empty())
+	/* Hybrid models require exact boundary matches, so a longer checkpoint
+	 * cannot serve prompts diverging at a shorter boundary (e.g., system prompt). */
+	if (is_hybrid_ || history_spacing_ == 0u || tokens.empty())
 		return false;
 
 	auto supersedes = [&](const std::vector<int32_t> &other, bool other_has_sec) -> bool {
@@ -320,14 +397,34 @@ bool PrefixCache::is_superseded_locked(const std::vector<int32_t> &tokens,
 		return std::equal(tokens.begin(), tokens.end(), other.begin());
 	};
 
-	for (const auto &slot : entries_) {
-		if (slot.entry.get() == self_ptr)
-			continue;
-		if (supersedes(slot.entry->tokens, !slot.entry->secondary_snap.empty()))
-			return true;
+	if (!persisted_only) {
+		for (const auto &slot : entries_) {
+			if (slot.entry.get() == self_ptr)
+				continue;
+			if (supersedes(slot.entry->tokens, !slot.entry->secondary_snap.empty()))
+				return true;
+		}
 	}
 	for (const auto &ce : cold_index_) {
 		if (supersedes(ce.tokens, ce.has_secondary))
+			return true;
+	}
+	return false;
+}
+
+const ColdIndexEntry *PrefixCache::find_cold_exact_locked(const std::vector<int32_t> &tokens) const
+{
+	for (const auto &ce : cold_index_) {
+		if (ce.tokens == tokens)
+			return &ce;
+	}
+	return nullptr;
+}
+
+bool PrefixCache::cold_has_filename_locked(const std::string &filename) const
+{
+	for (const auto &ce : cold_index_) {
+		if (ce.filename == filename)
 			return true;
 	}
 	return false;
@@ -348,6 +445,17 @@ void PrefixCache::erase_cold_filenames_locked(const std::vector<std::string> &fi
 {
 	if (filenames.empty())
 		return;
+	/* Any hot RAM entry whose backing .cpx was evicted or purged is no longer
+	 * backed on SSD — mark it dirty again so future evictions or flush_to_disk()
+	 * persist it instead of dropping the hottest entry. */
+	for (const auto &ce : cold_index_) {
+		if (std::find(filenames.begin(), filenames.end(), ce.filename) == filenames.end())
+			continue;
+		for (auto &slot : entries_) {
+			if (slot.entry && slot.entry->tokens == ce.tokens)
+				slot.dirty = true;
+		}
+	}
 	cold_index_.erase(
 		std::remove_if(cold_index_.begin(), cold_index_.end(),
 			       [&](const ColdIndexEntry &ce) {
@@ -358,7 +466,8 @@ void PrefixCache::erase_cold_filenames_locked(const std::vector<std::string> &fi
 }
 
 void PrefixCache::spill_victims(
-	const std::vector<std::shared_ptr<const PrefixCacheEntry>> &victims)
+	const std::vector<std::shared_ptr<const PrefixCacheEntry>> &victims,
+	uint64_t start_disk_gen)
 {
 	if (!disk_ || !disk_->is_open() || victims.empty())
 		return;
@@ -366,10 +475,24 @@ void PrefixCache::spill_victims(
 	for (const auto &v : victims) {
 		if (!v || v->tokens.empty() || v->primary_snap.empty())
 			continue;
+		const bool has_sec = !v->secondary_snap.empty();
+		std::string existing_cold_file;
 		{
 			std::lock_guard<std::mutex> lk(mu_);
-			if (is_superseded_locked(v->tokens, !v->secondary_snap.empty(), v.get()))
+			if (clear_disk_gen_ != start_disk_gen)
+				return;
+			/* Avoid overwriting an equivalent or secondary-bearing SSD copy. */
+			if (const ColdIndexEntry *ce = find_cold_exact_locked(v->tokens)) {
+				if (!has_sec || ce->has_secondary)
+					existing_cold_file = ce->filename;
+			}
+			if (existing_cold_file.empty() &&
+			    is_superseded_locked(v->tokens, has_sec, v.get(), /*persisted_only=*/false))
 				continue;
+		}
+		if (!existing_cold_file.empty()) {
+			disk_->touch(existing_cold_file);
+			continue;
 		}
 
 		ColdIndexEntry meta{};
@@ -378,10 +501,19 @@ void PrefixCache::spill_victims(
 		const int rc = disk_->put(v->tokens, v->primary_snap, v->secondary_snap,
 					  meta, skipped_budget, &evicted_local);
 
-		std::lock_guard<std::mutex> lk(mu_);
-		erase_cold_filenames_locked(evicted_local);
-		if (rc == 0 && !skipped_budget && meta.file_bytes > 0u)
-			upsert_cold_index_locked(meta);
+		std::string remove_stale;
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			erase_cold_filenames_locked(evicted_local);
+			if (clear_disk_gen_ != start_disk_gen) {
+				if (rc == 0 && !skipped_budget && meta.file_bytes > 0u)
+					remove_stale = meta.filename;
+			} else if (rc == 0 && !skipped_budget && meta.file_bytes > 0u) {
+				upsert_cold_index_locked(meta);
+			}
+		}
+		if (!remove_stale.empty())
+			disk_->remove_file(remove_stale);
 	}
 }
 
@@ -397,13 +529,26 @@ size_t PrefixCache::flush_to_disk(uint32_t deadline_ms)
 		uint64_t                                last_used_seq = 0u;
 	};
 	std::vector<Candidate> dirty;
+	std::vector<std::string> clean_backing_files;
+	uint64_t start_disk_gen = 0u;
 	{
 		std::lock_guard<std::mutex> lk(mu_);
+		start_disk_gen = clear_disk_gen_;
 		for (const auto &slot : entries_) {
-			if (slot.dirty && slot.entry)
+			if (!slot.entry)
+				continue;
+			if (slot.dirty) {
 				dirty.push_back(Candidate{slot.entry, slot.last_used_seq});
+			} else if (const ColdIndexEntry *ce = find_cold_exact_locked(slot.entry->tokens)) {
+				clean_backing_files.push_back(ce->filename);
+			}
 		}
 	}
+
+	/* Refresh mtime on hot clean RAM entries' backing files so they stay warm in global LRU. */
+	for (const auto &fname : clean_backing_files)
+		disk_->touch(fname);
+
 	if (dirty.empty())
 		return 0u;
 
@@ -416,41 +561,73 @@ size_t PrefixCache::flush_to_disk(uint32_t deadline_ms)
 
 	size_t flushed = 0u;
 	for (const auto &cand : dirty) {
-		if (deadline_ms > 0u && SteadyClock::now() >= deadline)
-			break;
+		uint32_t lock_budget_ms = 2000u;
+		if (deadline_ms > 0u) {
+			const auto now = SteadyClock::now();
+			if (now >= deadline)
+				break;
+			const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+			lock_budget_ms = static_cast<uint32_t>(std::min<int64_t>(rem, 2000));
+		}
+
+		const bool has_sec = !cand.entry->secondary_snap.empty();
+		std::string existing_cold_file;
 		{
 			std::lock_guard<std::mutex> lk(mu_);
-			if (is_superseded_locked(cand.entry->tokens,
-						 !cand.entry->secondary_snap.empty(),
-						 cand.entry.get())) {
-				for (auto &slot : entries_) {
-					if (slot.entry.get() == cand.entry.get()) {
-						slot.dirty = false;
-						break;
+			if (clear_disk_gen_ != start_disk_gen)
+				break;
+			/* Skip redundant write / preserve existing secondary-bearing SSD file. */
+			if (const ColdIndexEntry *ce = find_cold_exact_locked(cand.entry->tokens)) {
+				if (!has_sec || ce->has_secondary) {
+					existing_cold_file = ce->filename;
+					for (auto &slot : entries_) {
+						if (slot.entry.get() == cand.entry.get()) {
+							slot.dirty = false;
+							break;
+						}
 					}
 				}
+			}
+			/* During flush, only count ALREADY-PERSISTED SSD entries as superseders, and do
+			 * NOT clear dirty on skipped entries so they can still persist if a superseder fails. */
+			if (existing_cold_file.empty() &&
+			    is_superseded_locked(cand.entry->tokens, has_sec, cand.entry.get(),
+						 /*persisted_only=*/true)) {
 				continue;
 			}
+		}
+		if (!existing_cold_file.empty()) {
+			disk_->touch(existing_cold_file);
+			continue;
 		}
 
 		ColdIndexEntry meta{};
 		bool skipped_budget = false;
 		std::vector<std::string> evicted_local;
 		const int rc = disk_->put(cand.entry->tokens, cand.entry->primary_snap,
-					  cand.entry->secondary_snap, meta, skipped_budget, &evicted_local);
+					  cand.entry->secondary_snap, meta, skipped_budget,
+					  &evicted_local, lock_budget_ms);
 
-		std::lock_guard<std::mutex> lk(mu_);
-		erase_cold_filenames_locked(evicted_local);
-		if (rc == 0 && !skipped_budget && meta.file_bytes > 0u) {
-			upsert_cold_index_locked(meta);
-			for (auto &slot : entries_) {
-				if (slot.entry.get() == cand.entry.get()) {
-					slot.dirty = false;
-					break;
+		std::string remove_stale;
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			erase_cold_filenames_locked(evicted_local);
+			if (clear_disk_gen_ != start_disk_gen) {
+				if (rc == 0 && !skipped_budget && meta.file_bytes > 0u)
+					remove_stale = meta.filename;
+			} else if (rc == 0 && !skipped_budget && meta.file_bytes > 0u) {
+				upsert_cold_index_locked(meta);
+				for (auto &slot : entries_) {
+					if (slot.entry.get() == cand.entry.get()) {
+						slot.dirty = false;
+						break;
+					}
 				}
+				++flushed;
 			}
-			++flushed;
 		}
+		if (!remove_stale.empty())
+			disk_->remove_file(remove_stale);
 	}
 	return flushed;
 }
@@ -460,9 +637,11 @@ void PrefixCache::clear(bool include_disk)
 	bool do_clear_disk = false;
 	{
 		std::lock_guard<std::mutex> lk(mu_);
+		++clear_gen_;
 		entries_.clear();
 		cur_bytes_ = 0u;
 		if (include_disk && disk_ && disk_->is_open()) {
+			++clear_disk_gen_;
 			cold_index_.clear();
 			do_clear_disk = true;
 		}

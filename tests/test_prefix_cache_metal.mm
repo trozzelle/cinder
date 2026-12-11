@@ -334,8 +334,10 @@ void test_pure_kv_cpu_to_metal_ssd_roundtrip()
 	uint32_t matched = 0u;
 	auto hit = pc2.find_best_match(full_seq, /*is_hybrid=*/false, matched);
 	assert(hit != nullptr && matched == 8u);
-	assert(pc2.stats().disk_hits == 1u);
+	assert(pc2.stats().disk_hits == 0u);
 	assert(mtl->restore_state_snapshot_slot(0u, hit->primary_snap, matched, 0u) == 0);
+	pc2.record_hit(hit, matched);
+	assert(pc2.stats().disk_hits == 1u);
 
 	std::vector<float> restored_logits(cfg.vocab_size, 0.0f);
 	assert(run_forward(*mtl, cfg.n_layers, &next_tok, 1u, matched, restored_logits.data()) == 0);

@@ -4,16 +4,20 @@
  * Offline CPU/POSIX ASan/UBSan tests for:
  *   1. Pure-KV portability contract (validate_state_snapshot_header + BackendStateCoordinator)
  *   2. PrefixDiskStore (CRC32C, SHA-256, CPX1 round-trip, 0700/0600/O_NOFOLLOW,
- *      corrupt auto-purge, ENOENT handling, cross-namespace flock global LRU GC,
- *      rolling 24h wear-budget enforcement, oversized-entry skip)
- *   3. Two-tier PrefixCache (spill-on-evict, cold SSD promotion, history spacing,
- *      secondary-snap protection, flush_to_disk + reopen, clear semantics)
+ *      corrupt auto-purge on open() & get(), identity checks, ENOENT handling,
+ *      root-deletion self-healing, cross-namespace flock global LRU GC,
+ *      atomic rolling 24h wear-budget enforcement, oversized-entry skip)
+ *   3. Two-tier PrefixCache (spill-on-evict, cold SSD promotion, re-dirty on GC eviction,
+ *      min cold match threshold, hybrid vs pure-attention history spacing,
+ *      secondary-snap preservation on SSD, record_hit() disk-hit accounting,
+ *      flush_to_disk + reopen, clear semantics, and multi-thread stress)
  */
 #include "backend.h"
 #include "backend_state_coordinator.h"
 #include "prefix_cache.h"
 #include "prefix_disk_store.h"
 
+#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
@@ -133,8 +137,10 @@ void test_portable_pure_kv_validation()
 		       128u, 0u, hdr, copy_seq, mtp_copy, true,
 		       KvCacheType::F16, KvCacheType::F16, /*allow_portable_kv=*/true) == -EINVAL);
 
-	/* Coordinator is_portable_pure_kv() checks all AuxSlice/recurrent/QSA/DSA/PLE flags */
+	/* Coordinator is_portable_pure_kv() checks all AuxSlice/recurrent/QSA/DSA/PLE/empty flags */
 	BackendStateCoordinator coord;
+	assert(!coord.is_portable_pure_kv()); /* empty geometry */
+
 	BackendStateGeometry g{};
 	g.magic = kSnapMagicCpu;
 	g.layer_start = 0u;
@@ -142,6 +148,16 @@ void test_portable_pure_kv_validation()
 	g.layers = {StateLayerDesc{LayerKind::FullAttention}, StateLayerDesc{LayerKind::FullAttention}};
 	coord.configure(g);
 	assert(coord.is_portable_pure_kv());
+
+	g.experts_only = true;
+	coord.configure(g);
+	assert(!coord.is_portable_pure_kv());
+	g.experts_only = false;
+
+	g.has_ple = true;
+	coord.configure(g);
+	assert(!coord.is_portable_pure_kv());
+	g.has_ple = false;
 
 	g.layers[1].has_qsa = true;
 	coord.configure(g);
@@ -173,7 +189,6 @@ void test_crc32c_and_sha256()
 	/* Standard CRC32C check value for ASCII "123456789" is 0xE3069283 */
 	const char *check = "123456789";
 	assert(crc32c_update(0u, check, 9u) == 0xE3069283u);
-	/* Incremental streaming equals one-shot */
 	uint32_t c = crc32c_update(0u, check, 4u);
 	c = crc32c_update(c, check + 4u, 5u);
 	assert(c == 0xE3069283u);
@@ -192,6 +207,15 @@ void test_cpx_round_trip_and_permissions()
 	cfg.namespace_hash   = sha256_prefix16("ns-test-1", 9u);
 	cfg.portable_pure_kv = true;
 	cfg.max_disk_bytes   = 16ull * 1024ull * 1024ull;
+
+	/* All-zero namespace hash is rejected */
+	{
+		PrefixDiskConfig zcfg = cfg;
+		zcfg.namespace_hash = Digest16{};
+		PrefixDiskStore zs;
+		std::vector<ColdIndexEntry> zidx;
+		assert(zs.open(zcfg, zidx) == -EINVAL);
+	}
 
 	PrefixDiskStore store1;
 	std::vector<ColdIndexEntry> idx1;
@@ -242,9 +266,18 @@ void test_cpx_round_trip_and_permissions()
 	assert(got_sec.payload == sec.payload);
 	assert(got_sec.ple_tail_tokens == sec.ple_tail_tokens);
 	assert(got_sec.mtp_boundary_h == sec.mtp_boundary_h);
+
+	/* Mismatched portable_pure_kv flag on same namespace rejects & purges */
+	PrefixDiskConfig bad_flag_cfg = cfg;
+	bad_flag_cfg.portable_pure_kv = false;
+	PrefixDiskStore store_bad;
+	std::vector<ColdIndexEntry> idx_bad;
+	assert(store_bad.open(bad_flag_cfg, idx_bad) == 0);
+	assert(idx_bad.empty());
+	assert(store_bad.stats().corrupt_purges == 1u);
 }
 
-void test_corrupt_purge_enoent_and_symlink()
+void test_corrupt_purge_enoent_root_recovery_and_symlink()
 {
 	ScopedTempDir td;
 
@@ -281,7 +314,8 @@ void test_corrupt_purge_enoent_and_symlink()
 	assert(store.put(tokens, pri, StateSnapshot{}, meta, skipped) == 0);
 
 	const std::string ns_hex = hex_encode(cfg.namespace_hash.data(), cfg.namespace_hash.size());
-	const fs::path cpx_path = fs::path(cfg.dir) / ns_hex / meta.filename;
+	const fs::path ns_dir    = fs::path(cfg.dir) / ns_hex;
+	const fs::path cpx_path  = ns_dir / meta.filename;
 
 	/* Flip one byte in the payload -> get() rejects, unlinks, increments corrupt_purges */
 	{
@@ -305,6 +339,33 @@ void test_corrupt_purge_enoent_and_symlink()
 	assert(store.get(meta.filename, tokens, gp, gs, corrupt) == -ENOENT);
 	assert(!corrupt);
 	assert(store.stats().corrupt_purges == 1u);
+
+	/* open() purges bad magic, truncated files, and wrong filename->key_hash pairs */
+	assert(store.put(tokens, pri, StateSnapshot{}, meta, skipped) == 0);
+	const fs::path renamed_cpx = ns_dir / "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.cpx";
+	fs::rename(cpx_path, renamed_cpx);
+	{
+		const fs::path trunc_cpx = ns_dir / "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.cpx";
+		int fd = ::open(trunc_cpx.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		assert(fd >= 0);
+		const char junk[32] = "CPX1_TRUNCATED";
+		assert(::write(fd, junk, sizeof(junk)) == static_cast<ssize_t>(sizeof(junk)));
+		::close(fd);
+	}
+	{
+		PrefixDiskStore reopen;
+		std::vector<ColdIndexEntry> ridx;
+		assert(reopen.open(cfg, ridx) == 0);
+		assert(ridx.empty());
+		assert(reopen.stats().corrupt_purges == 2u);
+		assert(!fs::exists(renamed_cpx));
+	}
+
+	/* Deleting cache root while wear budget is enabled self-heals on next put() */
+	fs::remove_all(cfg.dir);
+	ColdIndexEntry healed{};
+	assert(store.put(tokens, pri, StateSnapshot{}, healed, skipped) == 0);
+	assert(!skipped && healed.file_bytes > 0u);
 }
 
 void test_global_lru_gc_and_wear_budget()
@@ -349,7 +410,7 @@ void test_global_lru_gc_and_wear_budget()
 	assert(s1.put(k3, make_synth_snap(16u, 8192u, 3u), StateSnapshot{}, m3, skipped) == 0);
 	assert(s1.stats().evictions >= 1u);
 
-	/* k1 and k3 should survive, k2 evicted */
+	/* k1 and k3 survive, k2 evicted */
 	assert(s1.get(m1.filename, k1, gp, gs, corrupt) == 0);
 	assert(s1.get(m3.filename, k3, gp, gs, corrupt) == 0);
 	assert(s2.get(m2.filename, k2, gp, gs, corrupt) == -ENOENT);
@@ -360,13 +421,13 @@ void test_global_lru_gc_and_wear_budget()
 	assert(m_big.file_bytes == 0u);
 	assert(s1.get(m1.filename, k1, gp, gs, corrupt) == 0);
 
-	/* Rolling 24h wear budget enforcement */
+	/* Rolling 24h wear budget enforcement (atomic reservation) */
 	ScopedTempDir td_wear;
 	PrefixDiskConfig cfgw;
 	cfgw.dir                   = (td_wear.path / "wear").string();
 	cfgw.namespace_hash        = sha256_prefix16("ns-wear", 7u);
 	cfgw.max_disk_bytes        = 10ull * 1024ull * 1024ull;
-	cfgw.max_daily_write_bytes = 12000u; /* allows one ~8.4 KiB write, blocks the second */
+	cfgw.max_daily_write_bytes = 12000u;
 
 	PrefixDiskStore sw;
 	assert(sw.open(cfgw, idx) == 0);
@@ -385,12 +446,13 @@ void test_prefix_cache_two_tier_behaviors()
 	cfg.max_slots             = 2u;
 	cfg.max_bytes             = 64ull * 1024ull * 1024ull;
 	cfg.history_spacing       = 0u;
+	cfg.min_cold_match_tokens = 16u;
 	cfg.disk.dir              = (td.path / "cache").string();
 	cfg.disk.namespace_hash   = sha256_prefix16("ns-pc", 5u);
 	cfg.disk.max_disk_bytes   = 64ull * 1024ull * 1024ull;
 	cfg.disk.max_daily_write_bytes = 0u;
 
-	/* 1. Spill-on-evict and cold SSD promotion */
+	/* 1. Spill-on-evict, cold SSD promotion, and record_hit() disk-hit accounting */
 	{
 		PrefixCache pc(cfg);
 		assert(pc.enabled() && pc.disk_enabled());
@@ -400,11 +462,11 @@ void test_prefix_cache_two_tier_behaviors()
 		const auto kC = make_seq(16u, 3000);
 		pc.insert(kA, make_synth_snap(16u, 2048u, 1u), StateSnapshot{});
 		pc.insert(kB, make_synth_snap(16u, 2048u, 2u), StateSnapshot{});
-		assert(pc.stats().disk_writes == 0u); /* zero active-turn I/O before eviction */
+		assert(pc.stats().disk_writes == 0u);
 
 		pc.insert(kC, make_synth_snap(16u, 2048u, 3u), StateSnapshot{});
 		assert(pc.stats().entries == 2u);
-		assert(pc.stats().disk_writes == 1u); /* kA spilled */
+		assert(pc.stats().disk_writes == 1u);
 
 		auto qA = kA;
 		qA.push_back(9999);
@@ -414,42 +476,131 @@ void test_prefix_cache_two_tier_behaviors()
 		auto hit = pc.find_best_match(qA, /*is_hybrid=*/true, mlen);
 		assert(hit != nullptr && mlen == 16u);
 		assert(hit->primary_snap.payload == make_synth_snap(16u, 2048u, 1u).payload);
+		assert(pc.stats().disk_hits == 0u); /* deferred until record_hit() */
+		pc.record_hit(hit, mlen);
 		assert(pc.stats().disk_hits == 1u);
 		assert(pc.stats().disk_writes == 2u); /* kB spilled when kA promoted */
 
 		/* Second lookup hits hot RAM (disk_hits unchanged) */
 		auto hit2 = pc.find_best_match(qA, /*is_hybrid=*/true, mlen);
 		assert(hit2 != nullptr && mlen == 16u);
+		pc.record_hit(hit2, mlen);
 		assert(pc.stats().disk_hits == 1u);
 	}
 
-	/* 2. History spacing superseding + secondary_snap protection */
+	/* 2. Re-dirty hot RAM entry when GC evicts its backing .cpx file (Finding #2) */
+	{
+		ScopedTempDir td_rd;
+		PrefixCacheConfig rcfg = cfg;
+		rcfg.max_slots           = 1u;
+		rcfg.disk.dir            = (td_rd.path / "rd").string();
+		rcfg.disk.max_disk_bytes = 3500u; /* fits 1 entry (~2.2 KiB), evicts on 2nd */
+
+		const auto kA = make_seq(16u, 10);
+		const auto kB = make_seq(16u, 500);
+		{
+			PrefixCache pc(rcfg);
+			pc.insert(kA, make_synth_snap(16u, 2048u, 1u), StateSnapshot{});
+			::usleep(15000);
+			pc.insert(kB, make_synth_snap(16u, 2048u, 2u), StateSnapshot{}); /* spills kA */
+			::usleep(15000);
+
+			/* Promote kA -> spills kB -> global GC evicts kA.cpx -> kA MUST become dirty again! */
+			auto qA = kA;
+			qA.push_back(77);
+			uint32_t mlen = 0u;
+			auto hit = pc.find_best_match(qA, /*is_hybrid=*/true, mlen);
+			assert(hit != nullptr && mlen == 16u);
+			pc.record_hit(hit, mlen);
+
+			/* flush_to_disk() must persist kA (now dirty again) */
+			assert(pc.flush_to_disk(5000u) == 1u);
+		}
+		PrefixCache pc2(rcfg);
+		auto qA = kA;
+		qA.push_back(77);
+		uint32_t mlen = 0u;
+		auto hit = pc2.find_best_match(qA, /*is_hybrid=*/true, mlen);
+		assert(hit != nullptr && mlen == 16u);
+	}
+
+	/* 3. Min cold match threshold prevents loading multi-token entry for tiny partial overlap (Finding #3) */
+	{
+		ScopedTempDir td_mc;
+		PrefixCacheConfig mcfg = cfg;
+		mcfg.max_slots             = 1u;
+		mcfg.min_cold_match_tokens = 16u;
+		mcfg.disk.dir              = (td_mc.path / "mc").string();
+
+		PrefixCache pc(mcfg);
+		const auto kLong = make_seq(64u, 100);
+		pc.insert(kLong, make_synth_snap(64u, 2048u, 7u), StateSnapshot{});
+		assert(pc.flush_to_disk(5000u) == 1u);
+		pc.clear(/*include_disk=*/false);
+
+		/* Only 3 shared tokens -> below min_cold_match_tokens (16) -> must NOT read SSD */
+		std::vector<int32_t> tiny_q = {100, 101, 102, 9999, 9998};
+		assert(pc.peek_best_match_len(tiny_q, /*is_hybrid=*/false) == 0u);
+		uint32_t mlen = 0u;
+		assert(pc.find_best_match(tiny_q, /*is_hybrid=*/false, mlen) == nullptr);
+
+		/* 20 shared tokens -> >= 16 -> loads from SSD */
+		std::vector<int32_t> good_q(kLong.begin(), kLong.begin() + 20u);
+		good_q.push_back(9999);
+		assert(pc.peek_best_match_len(good_q, /*is_hybrid=*/false) == 20u);
+		auto hit = pc.find_best_match(good_q, /*is_hybrid=*/false, mlen);
+		assert(hit != nullptr && mlen == 20u);
+		pc.record_hit(hit, mlen);
+		assert(pc.stats().disk_hits == 1u);
+	}
+
+	/* 4. History spacing superseding (pure-attention vs hybrid + secondary protection) */
 	{
 		ScopedTempDir td_sp;
 		PrefixCacheConfig scfg = cfg;
 		scfg.max_slots        = 1u;
 		scfg.history_spacing  = 512u;
+		scfg.is_hybrid        = false;
 		scfg.disk.dir         = (td_sp.path / "sp").string();
 
 		PrefixCache pc(scfg);
 		pc.insert(make_seq(100u, 1), make_synth_snap(100u, 1024u, 1u), StateSnapshot{});
-		/* Extension within 512 tokens suppresses spill of len-100 */
 		pc.insert(make_seq(250u, 1), make_synth_snap(250u, 1024u, 2u), StateSnapshot{});
 		assert(pc.stats().disk_writes == 0u);
 
-		/* Extension >= 512 tokens allows len-250 checkpoint to spill */
 		pc.insert(make_seq(800u, 1), make_synth_snap(800u, 1024u, 3u), StateSnapshot{});
 		assert(pc.stats().disk_writes == 1u);
 
 		/* Entry WITH secondary_snap is NOT suppressed by a target-only longer extension */
 		pc.clear(/*include_disk=*/true);
-		pc.insert(make_seq(100u, 5000), make_synth_snap(100u, 1024u, 4u),
-			  make_synth_snap(100u, 512u, 5u));
+		const auto kSec = make_seq(100u, 5000);
+		pc.insert(kSec, make_synth_snap(100u, 1024u, 4u), make_synth_snap(100u, 512u, 5u));
 		pc.insert(make_seq(200u, 5000), make_synth_snap(200u, 1024u, 6u), StateSnapshot{});
 		assert(pc.stats().disk_writes == 2u);
+
+		/* Re-inserting kSec target-only must NOT overwrite the secondary-bearing .cpx on SSD (Finding #5) */
+		pc.insert(kSec, make_synth_snap(100u, 1024u, 4u), StateSnapshot{});
+		const uint64_t writes_before_sec_evict = pc.stats().disk_writes;
+		pc.insert(make_seq(100u, 9000), make_synth_snap(100u, 1024u, 9u), StateSnapshot{});
+		assert(pc.stats().disk_writes == writes_before_sec_evict); /* kSec spill skipped to preserve SSD secondary */
+		auto qSec = kSec;
+		qSec.push_back(77);
+		uint32_t mlen = 0u;
+		auto hit_sec = pc.find_best_match(qSec, /*is_hybrid=*/true, mlen, /*require_secondary=*/true);
+		assert(hit_sec != nullptr && !hit_sec->secondary_snap.empty());
+
+		/* Hybrid model (is_hybrid = true) NEVER drops shorter system-prompt anchor checkpoint (Finding #4) */
+		ScopedTempDir td_hyb;
+		PrefixCacheConfig hcfg = scfg;
+		hcfg.is_hybrid = true;
+		hcfg.disk.dir  = (td_hyb.path / "hyb").string();
+		PrefixCache hpc(hcfg);
+		hpc.insert(make_seq(100u, 1), make_synth_snap(100u, 1024u, 1u), StateSnapshot{});
+		hpc.insert(make_seq(250u, 1), make_synth_snap(250u, 1024u, 2u), StateSnapshot{});
+		assert(hpc.stats().disk_writes == 1u); /* len-100 anchor preserved on SSD */
 	}
 
-	/* 3. Flush on shutdown + reopen + clear() semantics */
+	/* 5. Flush on shutdown + reopen + clear() semantics */
 	{
 		ScopedTempDir td_fl;
 		PrefixCacheConfig fcfg = cfg;
@@ -465,29 +616,79 @@ void test_prefix_cache_two_tier_behaviors()
 			pc1.insert(k2, make_synth_snap(40u, 2048u, 20u), StateSnapshot{});
 			assert(pc1.stats().disk_writes == 0u);
 			assert(pc1.flush_to_disk(5000u) == 2u);
-			assert(pc1.flush_to_disk(5000u) == 0u); /* already clean */
+			assert(pc1.flush_to_disk(5000u) == 0u);
 		}
 
 		PrefixCache pc2(fcfg);
 		assert(pc2.stats().entries == 0u);
 		assert(pc2.stats().disk_entries == 2u);
 
-		/* Pure-attention partial match works against cold SSD index */
 		std::vector<int32_t> partial_q(k2.begin(), k2.begin() + 20u);
 		partial_q.push_back(77777);
 		assert(pc2.peek_best_match_len(partial_q, /*is_hybrid=*/false) == 20u);
 		uint32_t mlen = 0u;
 		auto hit = pc2.find_best_match(partial_q, /*is_hybrid=*/false, mlen);
 		assert(hit != nullptr && mlen == 20u);
+		pc2.record_hit(hit, mlen);
 		assert(pc2.stats().disk_hits == 1u);
 
-		/* clear() clears RAM only; clear(true) clears namespace on SSD too */
 		pc2.clear();
 		assert(pc2.stats().entries == 0u);
 		assert(pc2.stats().disk_entries == 2u);
 		pc2.clear(/*include_disk=*/true);
 		assert(pc2.stats().disk_entries == 0u);
 	}
+}
+
+void test_concurrent_stress()
+{
+	ScopedTempDir td;
+	PrefixCacheConfig cfg;
+	cfg.max_slots                  = 2u;
+	cfg.max_bytes                  = 1024ull * 1024ull;
+	cfg.history_spacing            = 0u;
+	cfg.disk.dir                   = (td.path / "stress").string();
+	cfg.disk.namespace_hash        = sha256_prefix16("ns-stress", 9u);
+	cfg.disk.max_disk_bytes        = 32ull * 1024ull;
+	cfg.disk.max_daily_write_bytes = 0u;
+
+	PrefixCache pc(cfg);
+	std::atomic<bool> stop{false};
+
+	std::thread writer([&]() {
+		for (int i = 0; i < 40; ++i) {
+			pc.insert(make_seq(24u, 1000 + i * 32),
+				  make_synth_snap(24u, 4096u, static_cast<uint8_t>(i)),
+				  StateSnapshot{});
+		}
+		stop.store(true, std::memory_order_release);
+	});
+	std::thread reader([&]() {
+		int iter = 0;
+		while (!stop.load(std::memory_order_acquire)) {
+			auto q = make_seq(24u, 1000 + (iter % 10) * 32);
+			q.push_back(99999);
+			uint32_t mlen = 0u;
+			auto h = pc.find_best_match(q, /*is_hybrid=*/true, mlen);
+			if (h)
+				pc.record_hit(h, mlen);
+			(void)pc.stats();
+			++iter;
+		}
+	});
+	std::thread flusher([&]() {
+		while (!stop.load(std::memory_order_acquire)) {
+			(void)pc.flush_to_disk(200u);
+			::usleep(2000);
+		}
+	});
+
+	writer.join();
+	reader.join();
+	flusher.join();
+	pc.clear(/*include_disk=*/true);
+	assert(pc.stats().entries == 0u);
+	assert(pc.stats().disk_entries == 0u);
 }
 
 } /* namespace */
@@ -497,9 +698,10 @@ int main()
 	test_portable_pure_kv_validation();
 	test_crc32c_and_sha256();
 	test_cpx_round_trip_and_permissions();
-	test_corrupt_purge_enoent_and_symlink();
+	test_corrupt_purge_enoent_root_recovery_and_symlink();
 	test_global_lru_gc_and_wear_budget();
 	test_prefix_cache_two_tier_behaviors();
+	test_concurrent_stress();
 	std::printf("PASS: test_prefix_disk_store\n");
 	return 0;
 }

@@ -26,6 +26,7 @@ struct PrefixCacheEntry {
 	std::vector<int32_t> tokens;
 	StateSnapshot        primary_snap;
 	StateSnapshot        secondary_snap;
+	bool                 promoted_from_disk = false;
 
 	size_t byte_size() const
 	{
@@ -36,9 +37,11 @@ struct PrefixCacheEntry {
 };
 
 struct PrefixCacheConfig {
-	uint32_t         max_slots       = 4u;
-	size_t           max_bytes       = 4096ull * 1024ull * 1024ull;
-	uint32_t         history_spacing = 512u; /* min token gap to keep superseded checkpoints on SSD; 0 = keep all */
+	uint32_t         max_slots             = 4u;
+	size_t           max_bytes             = 4096ull * 1024ull * 1024ull;
+	uint32_t         history_spacing       = 512u; /* min token gap to keep superseded checkpoints on SSD; 0 = keep all */
+	uint32_t         min_cold_match_tokens = 16u;  /* min partial-match length / gain over RAM before loading from SSD */
+	bool             is_hybrid             = false; /* hybrid models require exact key matches (never supersede short anchors) */
 	PrefixDiskConfig disk;
 };
 
@@ -94,8 +97,8 @@ public:
 
 	/*
 	 * Persist dirty non-superseded RAM entries to SSD (most-recently-used /
-	 * longest first) within `deadline_ms` (0 = unlimited). Returns the number
-	 * of entries written to disk.
+	 * longest first) within `deadline_ms` (0 = unlimited). Also refreshes
+	 * mtime on clean RAM entries' backing files. Returns entries written.
 	 */
 	size_t flush_to_disk(uint32_t deadline_ms = 5000u);
 
@@ -109,14 +112,19 @@ private:
 		uint64_t                                last_used_seq = 0u;
 		size_t                                  bytes         = 0u;
 		bool                                    dirty         = true;
+		bool                                    disk_hit_pending = false;
 	};
 
 	mutable std::mutex mu_;
-	uint32_t max_slots_       = 0u;
-	size_t   max_bytes_       = 0u;
-	uint32_t history_spacing_ = 512u;
-	size_t   cur_bytes_       = 0u;
-	uint64_t use_clock_       = 0u;
+	uint32_t max_slots_             = 0u;
+	size_t   max_bytes_             = 0u;
+	uint32_t history_spacing_       = 512u;
+	uint32_t min_cold_match_tokens_ = 16u;
+	bool     is_hybrid_             = false;
+	size_t   cur_bytes_             = 0u;
+	uint64_t use_clock_             = 0u;
+	uint64_t clear_gen_             = 0u;
+	uint64_t clear_disk_gen_        = 0u;
 
 	uint64_t hits_         = 0u;
 	uint64_t misses_       = 0u;
@@ -130,10 +138,14 @@ private:
 	void evict_if_needed_locked(std::vector<std::shared_ptr<const PrefixCacheEntry>> &dirty_victims);
 	bool is_superseded_locked(const std::vector<int32_t> &tokens,
 				  bool has_secondary,
-				  const PrefixCacheEntry *self_ptr) const;
+				  const PrefixCacheEntry *self_ptr,
+				  bool persisted_only) const;
+	const ColdIndexEntry *find_cold_exact_locked(const std::vector<int32_t> &tokens) const;
+	bool cold_has_filename_locked(const std::string &filename) const;
 	void upsert_cold_index_locked(const ColdIndexEntry &meta);
 	void erase_cold_filenames_locked(const std::vector<std::string> &filenames);
-	void spill_victims(const std::vector<std::shared_ptr<const PrefixCacheEntry>> &victims);
+	void spill_victims(const std::vector<std::shared_ptr<const PrefixCacheEntry>> &victims,
+			   uint64_t start_disk_gen);
 };
 
 } /* namespace cinder */

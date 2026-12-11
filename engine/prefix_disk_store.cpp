@@ -14,8 +14,10 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -34,10 +36,16 @@ namespace {
 
 constexpr uint32_t kWearMagic            = 0x31575043u; /* "CPW1" */
 constexpr uint32_t kWearVersion          = 1u;
-constexpr size_t   kWearBuckets          = 24u;
+/* 25 hourly buckets cover [now_hour - 24 .. now_hour] inclusive so the rolling
+ * window never shrinks below a full 24 hours across hour boundaries. */
+constexpr size_t   kWearBuckets          = 25u;
 constexpr uint32_t kMaxCpxTokenCount     = 16u * 1024u * 1024u;
 constexpr uint64_t kMaxCpxFileBytes      = 64ull * 1024ull * 1024ull * 1024ull;
 constexpr int64_t  kStaleTmpAgeSec       = 300;
+/* macOS read()/write() fail with EINVAL when length > INT_MAX (2 GiB - 1). */
+constexpr size_t   kMaxIoChunkBytes      = size_t{1} << 30; /* 1 GiB */
+
+std::atomic<uint64_t> g_tmp_seq{0u};
 
 struct CpxWearBucket {
 	uint64_t hour_epoch = 0u;
@@ -51,7 +59,7 @@ struct CpxWearLedger {
 	uint32_t      crc32c   = 0u;
 	uint32_t      reserved = 0u;
 };
-static_assert(sizeof(CpxWearLedger) == 400u, "CpxWearLedger v1 must be 400 bytes");
+static_assert(sizeof(CpxWearLedger) == 416u, "CpxWearLedger v1 must be 416 bytes");
 
 void set_err(std::string *err, const std::string &msg)
 {
@@ -60,20 +68,22 @@ void set_err(std::string *err, const std::string &msg)
 }
 
 #if !(defined(__aarch64__) && defined(__ARM_FEATURE_CRC32))
-const uint32_t *crc32c_table()
+std::array<uint32_t, 256> build_crc32c_table()
 {
-	static uint32_t tbl[256];
-	static bool     inited = false;
-	if (!inited) {
-		for (uint32_t i = 0u; i < 256u; ++i) {
-			uint32_t c = i;
-			for (int k = 0; k < 8; ++k)
-				c = (c & 1u) ? (0x82F63B78u ^ (c >> 1)) : (c >> 1);
-			tbl[i] = c;
-		}
-		inited = true;
+	std::array<uint32_t, 256> tbl{};
+	for (uint32_t i = 0u; i < 256u; ++i) {
+		uint32_t c = i;
+		for (int k = 0; k < 8; ++k)
+			c = (c & 1u) ? (0x82F63B78u ^ (c >> 1)) : (c >> 1);
+		tbl[i] = c;
 	}
 	return tbl;
+}
+
+const std::array<uint32_t, 256> &crc32c_table()
+{
+	static const std::array<uint32_t, 256> kTable = build_crc32c_table();
+	return kTable;
 }
 #endif
 
@@ -85,6 +95,15 @@ uint32_t compute_header_crc(const CpxFileHeader &hdr)
 uint32_t compute_wear_crc(const CpxWearLedger &w)
 {
 	return crc32c_update(0u, &w, offsetof(CpxWearLedger, crc32c));
+}
+
+bool is_zero_digest16(const Digest16 &d)
+{
+	for (uint8_t b : d) {
+		if (b != 0u)
+			return false;
+	}
+	return true;
 }
 
 bool compute_expected_body_bytes(const CpxFileHeader &hdr, uint64_t &out_body_bytes)
@@ -170,7 +189,8 @@ int read_all_fd(int fd, void *buf, size_t nbytes)
 	auto *dst = static_cast<uint8_t *>(buf);
 	size_t done = 0u;
 	while (done < nbytes) {
-		const ssize_t r = ::read(fd, dst + done, nbytes - done);
+		const size_t chunk = std::min(nbytes - done, kMaxIoChunkBytes);
+		const ssize_t r = ::read(fd, dst + done, chunk);
 		if (r < 0) {
 			if (errno == EINTR)
 				continue;
@@ -188,7 +208,8 @@ int write_all_fd(int fd, const void *buf, size_t nbytes)
 	const auto *src = static_cast<const uint8_t *>(buf);
 	size_t done = 0u;
 	while (done < nbytes) {
-		const ssize_t w = ::write(fd, src + done, nbytes - done);
+		const size_t chunk = std::min(nbytes - done, kMaxIoChunkBytes);
+		const ssize_t w = ::write(fd, src + done, chunk);
 		if (w < 0) {
 			if (errno == EINTR)
 				continue;
@@ -258,16 +279,46 @@ int ensure_private_dir(const std::string &path, std::string *err)
 	return 0;
 }
 
+/* Open a unique temporary file in `dir` with O_EXCL|O_NOFOLLOW (0600), retrying EEXIST. */
+int open_unique_temp(const std::string &dir,
+		     const char *prefix,
+		     std::string &out_path)
+{
+	const pid_t pid = ::getpid();
+	for (int attempt = 0; attempt < 16; ++attempt) {
+		const uint64_t seq = g_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
+		const std::string cand = dir + "/" + prefix + std::to_string(pid) + "." + std::to_string(seq);
+		const int fd = ::open(cand.c_str(),
+				      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+				      0600);
+		if (fd >= 0) {
+			out_path = cand;
+			return fd;
+		}
+		if (errno == EEXIST)
+			continue;
+		return -errno;
+	}
+	return -EEXIST;
+}
+
 class ScopedGcLock {
 public:
 	~ScopedGcLock() { unlock(); }
 
-	int lock(const std::string &root_dir)
+	int lock(const std::string &root_dir, uint32_t timeout_ms = 2000u)
 	{
 		const std::string lock_path = root_dir + "/.gc.lock";
-		const int fd = ::open(lock_path.c_str(),
-				      O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC,
-				      0600);
+		int fd = ::open(lock_path.c_str(),
+				O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC,
+				0600);
+		if (fd < 0 && errno == ENOENT) {
+			if (ensure_private_dir(root_dir, nullptr) == 0) {
+				fd = ::open(lock_path.c_str(),
+					    O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC,
+					    0600);
+			}
+		}
 		if (fd < 0)
 			return -errno;
 		struct stat st{};
@@ -275,15 +326,29 @@ public:
 			::close(fd);
 			return -EACCES;
 		}
-		while (::flock(fd, LOCK_EX) != 0) {
-			if (errno == EINTR)
-				continue;
+
+		const auto deadline =
+			std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+		useconds_t backoff_us = 1000u; /* 1 ms .. 20 ms */
+		for (;;) {
+			if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+				fd_ = fd;
+				return 0;
+			}
 			const int e = errno;
-			::close(fd);
-			return -e;
+			if (e == EINTR)
+				continue;
+			if (e != EWOULDBLOCK && e != EAGAIN) {
+				::close(fd);
+				return -e;
+			}
+			if (timeout_ms == 0u || std::chrono::steady_clock::now() >= deadline) {
+				::close(fd);
+				return -ETIMEDOUT;
+			}
+			::usleep(backoff_us);
+			backoff_us = std::min<useconds_t>(backoff_us * 2u, 20000u);
 		}
-		fd_ = fd;
-		return 0;
 	}
 
 	void unlock()
@@ -341,11 +406,28 @@ uint64_t wear_sum_24h(const CpxWearLedger &w, uint64_t now_hour)
 	return sum;
 }
 
-void save_wear_ledger_locked(const std::string &root_dir,
-			     CpxWearLedger &w,
-			     uint64_t now_hour,
-			     uint64_t add_bytes,
-			     std::atomic<uint64_t> &tmp_seq)
+void write_wear_ledger_atomic_locked(const std::string &root_dir, CpxWearLedger &w)
+{
+	w.magic    = kWearMagic;
+	w.version  = kWearVersion;
+	w.reserved = 0u;
+	w.crc32c   = compute_wear_crc(w);
+
+	std::string tmp_path;
+	const int fd = open_unique_temp(root_dir, ".wear.tmp.", tmp_path);
+	if (fd < 0)
+		return;
+	const int rc = write_all_fd(fd, &w, sizeof(w));
+	::close(fd);
+	const std::string dst_path = root_dir + "/.wear.bin";
+	if (rc != 0 || ::rename(tmp_path.c_str(), dst_path.c_str()) != 0)
+		(void)::unlink(tmp_path.c_str());
+}
+
+void add_wear_bytes_locked(const std::string &root_dir,
+			   CpxWearLedger &w,
+			   uint64_t now_hour,
+			   uint64_t add_bytes)
 {
 	size_t target = kWearBuckets;
 	size_t oldest = 0u;
@@ -364,23 +446,43 @@ void save_wear_ledger_locked(const std::string &root_dir,
 		w.buckets[oldest].hour_epoch = now_hour;
 		w.buckets[oldest].bytes      = add_bytes;
 	}
-	w.magic    = kWearMagic;
-	w.version  = kWearVersion;
-	w.reserved = 0u;
-	w.crc32c   = compute_wear_crc(w);
+	write_wear_ledger_atomic_locked(root_dir, w);
+}
 
-	const std::string tmp_path = root_dir + "/.wear.tmp." + std::to_string(::getpid()) + "." +
-				     std::to_string(tmp_seq.fetch_add(1u, std::memory_order_relaxed));
-	const std::string dst_path = root_dir + "/.wear.bin";
-	const int fd = ::open(tmp_path.c_str(),
-			      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-			      0600);
-	if (fd < 0)
-		return;
-	const int rc = write_all_fd(fd, &w, sizeof(w));
-	::close(fd);
-	if (rc != 0 || ::rename(tmp_path.c_str(), dst_path.c_str()) != 0)
-		(void)::unlink(tmp_path.c_str());
+void refund_wear_bytes_locked(const std::string &root_dir,
+			      uint64_t reserved_hour,
+			      uint64_t refund_bytes)
+{
+	CpxWearLedger w{};
+	load_wear_ledger_locked(root_dir, w);
+	for (auto &b : w.buckets) {
+		if (b.hour_epoch == reserved_hour) {
+			b.bytes = (b.bytes > refund_bytes) ? (b.bytes - refund_bytes) : 0u;
+			write_wear_ledger_atomic_locked(root_dir, w);
+			return;
+		}
+	}
+}
+
+bool validate_cpx_header(const CpxFileHeader &hdr,
+			 const PrefixDiskConfig &cfg,
+			 const std::string &filename,
+			 uint64_t actual_file_size,
+			 uint64_t &out_body_bytes)
+{
+	const bool portable_flag = (hdr.flags & kCpxFlagPortablePureKv) != 0u;
+	if (hdr.magic != kCpxMagic ||
+	    hdr.version != kCpxVersion ||
+	    hdr.compression != kCpxCompressionNone ||
+	    hdr.header_crc32c != compute_header_crc(hdr) ||
+	    portable_flag != cfg.portable_pure_kv ||
+	    std::memcmp(hdr.namespace_hash, cfg.namespace_hash.data(), 16u) != 0 ||
+	    !compute_expected_body_bytes(hdr, out_body_bytes) ||
+	    actual_file_size != sizeof(CpxFileHeader) + out_body_bytes) {
+		return false;
+	}
+	const std::string expected_name = hex_encode(hdr.key_hash, 16u) + ".cpx";
+	return filename == expected_name;
 }
 
 } /* namespace */
@@ -405,7 +507,7 @@ uint32_t crc32c_update(uint32_t crc, const void *data, size_t nbytes)
 		--nbytes;
 	}
 #else
-	const uint32_t *tbl = crc32c_table();
+	const auto &tbl = crc32c_table();
 	for (size_t i = 0u; i < nbytes; ++i)
 		c = tbl[(c ^ p[i]) & 0xFFu] ^ (c >> 8);
 #endif
@@ -467,8 +569,8 @@ int PrefixDiskStore::open(const PrefixDiskConfig &cfg,
 	entries_.store(0u, std::memory_order_relaxed);
 	bytes_.store(0u, std::memory_order_relaxed);
 
-	if (cfg.dir.empty() || cfg.max_disk_bytes == 0u) {
-		set_err(err, "prefix disk store disabled or empty directory");
+	if (cfg.dir.empty() || cfg.max_disk_bytes == 0u || is_zero_digest16(cfg.namespace_hash)) {
+		set_err(err, "prefix disk store disabled, empty directory, or zero namespace hash");
 		return -EINVAL;
 	}
 
@@ -495,7 +597,8 @@ int PrefixDiskStore::open(const PrefixDiskConfig &cfg,
 	while ((ent = ::readdir(dp)) != nullptr) {
 		if (!is_cpx_filename(ent->d_name))
 			continue;
-		const std::string full = ns_dir_ + "/" + ent->d_name;
+		const std::string fname(ent->d_name);
+		const std::string full = ns_dir_ + "/" + fname;
 		const int fd = ::open(full.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 		if (fd < 0)
 			continue;
@@ -507,13 +610,8 @@ int PrefixDiskStore::open(const PrefixDiskConfig &cfg,
 		CpxFileHeader hdr{};
 		uint64_t body_bytes = 0u;
 		bool valid = (read_all_fd(fd, &hdr, sizeof(hdr)) == 0) &&
-			     hdr.magic == kCpxMagic &&
-			     hdr.version == kCpxVersion &&
-			     hdr.compression == kCpxCompressionNone &&
-			     hdr.header_crc32c == compute_header_crc(hdr) &&
-			     std::memcmp(hdr.namespace_hash, cfg_.namespace_hash.data(), 16u) == 0 &&
-			     compute_expected_body_bytes(hdr, body_bytes) &&
-			     static_cast<uint64_t>(st.st_size) == sizeof(CpxFileHeader) + body_bytes;
+			     validate_cpx_header(hdr, cfg_, fname,
+						 static_cast<uint64_t>(st.st_size), body_bytes);
 
 		std::vector<int32_t> tokens;
 		if (valid) {
@@ -535,7 +633,7 @@ int PrefixDiskStore::open(const PrefixDiskConfig &cfg,
 
 		ColdIndexEntry item;
 		std::memcpy(item.key_hash.data(), hdr.key_hash, 16u);
-		item.filename      = ent->d_name;
+		item.filename      = fname;
 		item.tokens        = std::move(tokens);
 		item.has_secondary = (hdr.flags & kCpxFlagHasSecondary) != 0u;
 		item.file_bytes    = static_cast<uint64_t>(st.st_size);
@@ -556,7 +654,8 @@ int PrefixDiskStore::put(const std::vector<int32_t> &tokens,
 			 const StateSnapshot &secondary,
 			 ColdIndexEntry &out_meta,
 			 bool &out_skipped_budget,
-			 std::vector<std::string> *out_evicted_local_filenames)
+			 std::vector<std::string> *out_evicted_local_filenames,
+			 uint32_t lock_timeout_ms)
 {
 	out_meta = ColdIndexEntry{};
 	out_skipped_budget = false;
@@ -600,22 +699,40 @@ int PrefixDiskStore::put(const std::vector<int32_t> &tokens,
 	if (file_bytes > cfg_.max_disk_bytes)
 		return 0;
 
-	/* Check rolling 24h wear budget before doing any payload write I/O. */
-	if (cfg_.max_daily_write_bytes > 0u) {
+	/* Atomically reserve rolling 24h wear budget under .gc.lock before writing. */
+	uint64_t reserved_hour = 0u;
+	bool     wear_reserved = false;
+	{
 		ScopedGcLock lk;
-		if (int lrc = lk.lock(root_dir_); lrc != 0)
+		if (int lrc = lk.lock(root_dir_, lock_timeout_ms); lrc != 0) {
+			write_errors_.fetch_add(1u, std::memory_order_relaxed);
 			return lrc;
+		}
 		CpxWearLedger w{};
 		load_wear_ledger_locked(root_dir_, w);
-		const uint64_t used_24h = wear_sum_24h(w, current_epoch_hour());
-		uint64_t after = 0u;
-		if (__builtin_add_overflow(used_24h, file_bytes, &after) ||
-		    after > cfg_.max_daily_write_bytes) {
-			out_skipped_budget = true;
-			write_budget_skips_.fetch_add(1u, std::memory_order_relaxed);
-			return 0;
+		reserved_hour = current_epoch_hour();
+		if (cfg_.max_daily_write_bytes > 0u) {
+			const uint64_t used_24h = wear_sum_24h(w, reserved_hour);
+			uint64_t after = 0u;
+			if (__builtin_add_overflow(used_24h, file_bytes, &after) ||
+			    after > cfg_.max_daily_write_bytes) {
+				out_skipped_budget = true;
+				write_budget_skips_.fetch_add(1u, std::memory_order_relaxed);
+				return 0;
+			}
 		}
+		add_wear_bytes_locked(root_dir_, w, reserved_hour, file_bytes);
+		wear_reserved = true;
 	}
+
+	auto refund_on_fail = [&]() {
+		write_errors_.fetch_add(1u, std::memory_order_relaxed);
+		if (!wear_reserved)
+			return;
+		ScopedGcLock lk;
+		if (lk.lock(root_dir_, lock_timeout_ms) == 0)
+			refund_wear_bytes_locked(root_dir_, reserved_hour, file_bytes);
+	};
 
 	uint32_t body_crc = 0u;
 	body_crc = crc32c_update(body_crc, tokens.data(), tokens.size() * sizeof(int32_t));
@@ -632,21 +749,16 @@ int PrefixDiskStore::put(const std::vector<int32_t> &tokens,
 
 	const std::string filename = hex_encode(key_hash.data(), key_hash.size()) + ".cpx";
 	const std::string dst_path = ns_dir_ + "/" + filename;
-	const std::string tmp_path = ns_dir_ + "/.tmp." + std::to_string(::getpid()) + "." +
-				     std::to_string(tmp_seq_.fetch_add(1u, std::memory_order_relaxed));
-
-	int fd = ::open(tmp_path.c_str(),
-			O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-			0600);
-	if (fd < 0 && errno == ENOENT) {
-		if (ensure_private_dir(ns_dir_, nullptr) == 0) {
-			fd = ::open(tmp_path.c_str(),
-				    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-				    0600);
-		}
+	std::string tmp_path;
+	int fd = open_unique_temp(ns_dir_, ".tmp.", tmp_path);
+	if (fd == -ENOENT) {
+		if (ensure_private_dir(ns_dir_, nullptr) == 0)
+			fd = open_unique_temp(ns_dir_, ".tmp.", tmp_path);
 	}
-	if (fd < 0)
-		return -errno;
+	if (fd < 0) {
+		refund_on_fail();
+		return fd;
+	}
 
 	int wrc = write_all_fd(fd, &hdr, sizeof(hdr));
 	if (wrc == 0)
@@ -670,11 +782,13 @@ int PrefixDiskStore::put(const std::vector<int32_t> &tokens,
 
 	if (wrc != 0) {
 		(void)::unlink(tmp_path.c_str());
+		refund_on_fail();
 		return wrc;
 	}
 	if (::rename(tmp_path.c_str(), dst_path.c_str()) != 0) {
 		const int e = errno;
 		(void)::unlink(tmp_path.c_str());
+		refund_on_fail();
 		return -e;
 	}
 
@@ -688,8 +802,8 @@ int PrefixDiskStore::put(const std::vector<int32_t> &tokens,
 
 	{
 		ScopedGcLock lk;
-		if (lk.lock(root_dir_) == 0)
-			(void)run_global_gc_locked(dst_path, file_bytes, out_evicted_local_filenames);
+		if (lk.lock(root_dir_, lock_timeout_ms) == 0)
+			(void)run_global_gc_locked(dst_path, out_evicted_local_filenames);
 	}
 
 	out_meta.key_hash      = key_hash;
@@ -702,16 +816,8 @@ int PrefixDiskStore::put(const std::vector<int32_t> &tokens,
 }
 
 int PrefixDiskStore::run_global_gc_locked(const std::string &protected_path,
-					  uint64_t newly_written_bytes,
 					  std::vector<std::string> *out_evicted_local)
 {
-	/* Record wear bytes under the lock. */
-	if (newly_written_bytes > 0u) {
-		CpxWearLedger w{};
-		load_wear_ledger_locked(root_dir_, w);
-		save_wear_ledger_locked(root_dir_, w, current_epoch_hour(), newly_written_bytes, tmp_seq_);
-	}
-
 	struct DiskEntry {
 		std::string full_path;
 		std::string ns_name;
@@ -731,6 +837,16 @@ int PrefixDiskStore::run_global_gc_locked(const std::string &protected_path,
 		return -errno;
 	struct dirent *ns_ent = nullptr;
 	while ((ns_ent = ::readdir(root_dp)) != nullptr) {
+		if (std::strncmp(ns_ent->d_name, ".wear.tmp.", 10u) == 0) {
+			const std::string tpath = root_dir_ + "/" + ns_ent->d_name;
+			struct stat tst{};
+			if (::lstat(tpath.c_str(), &tst) == 0 && S_ISREG(tst.st_mode) &&
+			    tst.st_uid == my_uid && now_sec > tst.st_mtimespec.tv_sec &&
+			    (now_sec - tst.st_mtimespec.tv_sec) > kStaleTmpAgeSec) {
+				(void)::unlink(tpath.c_str());
+			}
+			continue;
+		}
 		if (!is_hex_name_32(ns_ent->d_name))
 			continue;
 		const std::string ns_name(ns_ent->d_name);
@@ -843,13 +959,7 @@ int PrefixDiskStore::get(const std::string &filename,
 	CpxFileHeader hdr{};
 	uint64_t body_bytes = 0u;
 	if (read_all_fd(fd, &hdr, sizeof(hdr)) != 0 ||
-	    hdr.magic != kCpxMagic ||
-	    hdr.version != kCpxVersion ||
-	    hdr.compression != kCpxCompressionNone ||
-	    hdr.header_crc32c != compute_header_crc(hdr) ||
-	    std::memcmp(hdr.namespace_hash, cfg_.namespace_hash.data(), 16u) != 0 ||
-	    !compute_expected_body_bytes(hdr, body_bytes) ||
-	    static_cast<uint64_t>(st.st_size) != sizeof(CpxFileHeader) + body_bytes) {
+	    !validate_cpx_header(hdr, cfg_, filename, static_cast<uint64_t>(st.st_size), body_bytes)) {
 		return fail_corrupt(-EBADMSG);
 	}
 	if (!expected_tokens.empty() && hdr.token_count != expected_tokens.size())
@@ -913,12 +1023,28 @@ int PrefixDiskStore::get(const std::string &filename,
 	return 0;
 }
 
-int PrefixDiskStore::clear_namespace()
+void PrefixDiskStore::touch(const std::string &filename) const
+{
+	if (!open_ || !is_cpx_filename(filename.c_str()))
+		return;
+	const std::string full = ns_dir_ + "/" + filename;
+	(void)::utimensat(AT_FDCWD, full.c_str(), nullptr, AT_SYMLINK_NOFOLLOW);
+}
+
+void PrefixDiskStore::remove_file(const std::string &filename) const
+{
+	if (!open_ || !is_cpx_filename(filename.c_str()))
+		return;
+	const std::string full = ns_dir_ + "/" + filename;
+	(void)::unlink(full.c_str());
+}
+
+int PrefixDiskStore::clear_namespace(uint32_t lock_timeout_ms)
 {
 	if (!open_)
 		return 0;
 	ScopedGcLock lk;
-	int lrc = lk.lock(root_dir_);
+	int lrc = lk.lock(root_dir_, lock_timeout_ms);
 	if (lrc != 0)
 		return lrc;
 
@@ -949,6 +1075,7 @@ PrefixDiskStats PrefixDiskStore::stats() const
 	s.evictions          = evictions_.load(std::memory_order_relaxed);
 	s.write_budget_skips = write_budget_skips_.load(std::memory_order_relaxed);
 	s.corrupt_purges     = corrupt_purges_.load(std::memory_order_relaxed);
+	s.write_errors       = write_errors_.load(std::memory_order_relaxed);
 	return s;
 }
 
