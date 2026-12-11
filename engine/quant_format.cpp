@@ -1,8 +1,8 @@
 /*
  * Cinder: engine/quant_format.cpp
  *
- * Built-in CPU format handlers (GgmlBlock, native 3-plane zero-copy MlxAffine,
- * and native 2-plane FP8 E4M3FN Fp8Block2D) and extensible QuantCpuOps registry.
+ * Built-in CPU format handlers (GgmlBlock, MlxAffine, Fp8Block2D, Exl3, Fp4, Fitq)
+ * and extensible QuantCpuOps registry.
  */
 
 #include "quant_format.h"
@@ -10,6 +10,7 @@
 #include "quant_exl3.h"
 #include "quant_fitq.h"
 #include "quant_fp4.h"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cmath>
@@ -1863,11 +1864,11 @@ int validate_materialized_weight_bundle(const WeightBundle &wb,
 
 void PleShardedTable::clear()
 {
-	shards.clear();
-	shard_ends.clear();
-	shard_ops.clear();
-	head_dim   = 0u;
-	total_rows = 0u;
+	shards_.clear();
+	shard_ends_.clear();
+	shard_ops_.clear();
+	head_dim_   = 0u;
+	total_rows_ = 0u;
 }
 
 int PleShardedTable::init(std::vector<WeightBundle> &&in_shards,
@@ -1894,11 +1895,11 @@ int PleShardedTable::init(std::vector<WeightBundle> &&in_shards,
 		ends[s]    = tot;
 		ops_vec[s] = ops;
 	}
-	shards     = std::move(in_shards);
-	shard_ends = std::move(ends);
-	shard_ops  = std::move(ops_vec);
-	head_dim   = expected_head_dim;
-	total_rows = tot;
+	shards_     = std::move(in_shards);
+	shard_ends_ = std::move(ends);
+	shard_ops_  = std::move(ops_vec);
+	head_dim_   = expected_head_dim;
+	total_rows_ = tot;
 	return 0;
 }
 
@@ -1913,8 +1914,8 @@ int gather_ple_ngram_embeddings_table(const ModelConfig &cfg,
 {
 	if (!table.valid() || !dst_out)
 		return -EINVAL;
-	if (table.shards.size() != table.shard_ends.size() ||
-	    table.shards.size() != table.shard_ops.size())
+	if (table.shards_.size() != table.shard_ends_.size() ||
+	    table.shards_.size() != table.shard_ops_.size())
 		return -EINVAL;
 	if (pos > tok_hist.size() || n_tokens > tok_hist.size() - pos)
 		return -EINVAL;
@@ -1924,7 +1925,7 @@ int gather_ple_ngram_embeddings_table(const ModelConfig &cfg,
 	const uint32_t n_heads = cfg.ple_n_heads;
 	const uint32_t hdim    = cfg.ple_head_dim;
 	if (ngram < 2u || h_per_n == 0u || n_heads == 0u || hdim == 0u ||
-	    static_cast<uint64_t>(hdim) != table.head_dim)
+	    static_cast<uint64_t>(hdim) != table.head_dim_)
 		return -EINVAL;
 
 	const size_t n_pl = cfg.ple_layers.empty() ? 1u : cfg.ple_layers.size();
@@ -1938,8 +1939,8 @@ int gather_ple_ngram_embeddings_table(const ModelConfig &cfg,
 	    total_bytes_u64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
 		return -EINVAL;
 
-	const size_t n_shards  = table.shards.size();
-	const uint64_t total_rows = table.total_rows;
+	const size_t n_shards  = table.shards_.size();
+	const uint64_t total_rows = table.total_rows_;
 	const bool has_eos   = (cfg.ple_eos_token_id >= 0);
 	const int32_t eos    = has_eos ? cfg.ple_eos_token_id : 0;
 	const int32_t img_id = cfg.ple_image_token_id;
@@ -2026,15 +2027,19 @@ int gather_ple_ngram_embeddings_table(const ModelConfig &cfg,
 				size_t s_idx = 0u;
 				uint64_t local_row = row;
 				if (n_shards > 1u) {
-					auto it = std::upper_bound(table.shard_ends.begin(),
-								   table.shard_ends.end(), row);
-					s_idx = static_cast<size_t>(it - table.shard_ends.begin());
-					const uint64_t s_base = (s_idx > 0u) ? table.shard_ends[s_idx - 1u] : 0u;
+					auto it = std::upper_bound(table.shard_ends_.begin(),
+								   table.shard_ends_.end(), row);
+					s_idx = static_cast<size_t>(it - table.shard_ends_.begin());
+					if (s_idx >= n_shards)
+						return -EINVAL;
+					const uint64_t s_base = (s_idx > 0u) ? table.shard_ends_[s_idx - 1u] : 0u;
 					local_row = row - s_base;
 				}
+				if (!table.shard_ops_[s_idx])
+					return -EINVAL;
 
 				float *h_dst = tok_dst + static_cast<size_t>(h_i) * hdim;
-				table.shard_ops[s_idx]->dequant_row(table.shards[s_idx], local_row, hdim, h_dst);
+				table.shard_ops_[s_idx]->dequant_row(table.shards_[s_idx], local_row, hdim, h_dst);
 				if (table_scale != 1.0f) {
 					for (uint32_t d = 0u; d < hdim; d++)
 						h_dst[d] *= table_scale;

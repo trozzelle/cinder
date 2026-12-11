@@ -13,6 +13,7 @@
 #include "quant_fitq.h"
 #include "ggml_dequant.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
@@ -189,6 +190,102 @@ void decode_rotated_row_f32(const WeightBundle &wb,
 	}
 }
 
+/*
+ * Shared plane-1 (s_row), optional sign_in, optional out_signs, and materialized
+ * non-null data checks used by both uniform and mixed-expert FITQ validation.
+ */
+int validate_fitq_aux_planes(const WeightBundle &wb,
+			     uint32_t K,
+			     uint32_t R,
+			     uint32_t rot_out,
+			     bool is_expert,
+			     uint64_t n_exp_check)
+{
+	auto expert_total_ok = [&](uint64_t stride, size_t nbytes) -> bool {
+		if (n_exp_check == 0u)
+			return true;
+		uint64_t total = 0u;
+		return !__builtin_mul_overflow(n_exp_check, stride, &total) && total <= nbytes;
+	};
+
+	/* Plane 1: s_row / scale (fp16[R]) */
+	const WeightPlane &p1 = wb.planes[1];
+	uint64_t p1_expected = 0u;
+	if (p1.dtype != PlaneDtype::F16 || p1.layout != PlaneLayout::OutputVec ||
+	    p1.row_bytes != 2u || p1.tile_row_phase != 0u)
+		return -EINVAL;
+	if (weight_plane_byte_span(p1, R, is_expert, p1_expected) != 0)
+		return -EINVAL;
+	if (is_expert && (p1.expert_stride != p1_expected || !expert_total_ok(p1.expert_stride, p1.nbytes)))
+		return -EINVAL;
+
+	/* Optional sign_in plane */
+	const uint32_t si_idx = fitq_sign_in_plane(wb.format_flags);
+	if (si_idx < kMaxWeightPlanes) {
+		const WeightPlane &ps = wb.planes[si_idx];
+		const uint64_t need_bytes = ((static_cast<uint64_t>(K) + 31u) / 32u) * 4u;
+		if (ps.dtype != PlaneDtype::U32 || ps.layout != PlaneLayout::InputVec ||
+		    ps.row_bytes != 0u || ps.tile_row_phase != 0u || ps.nbytes < need_bytes)
+			return -EINVAL;
+		if (is_expert) {
+			if (ps.expert_stride != 0u &&
+			    (ps.expert_stride != need_bytes || !expert_total_ok(ps.expert_stride, ps.nbytes)))
+				return -EINVAL;
+		} else if (ps.nbytes != need_bytes) {
+			return -EINVAL;
+		}
+	}
+
+	/* Optional out_signs plane */
+	const uint32_t so_idx = fitq_out_signs_plane(wb.format_flags);
+	if (so_idx < kMaxWeightPlanes) {
+		const WeightPlane &po = wb.planes[so_idx];
+		if (po.dtype != PlaneDtype::U32)
+			return -EINVAL;
+		if (po.layout == PlaneLayout::Tiled2D) {
+			if (po.tile_r != 32u || po.tile_k != 1u || po.row_bytes != 4u)
+				return -EINVAL;
+			if (is_expert) {
+				if (po.tile_row_phase != 0u)
+					return -EINVAL;
+			} else {
+				if (po.tile_row_phase >= 32u || (po.tile_row_phase % rot_out) != 0u)
+					return -EINVAL;
+			}
+			const uint64_t need_bytes =
+				((static_cast<uint64_t>(po.tile_row_phase) + R + 31u) / 32u) * 4u;
+			uint64_t span = 0u;
+			if (weight_plane_byte_span(po, R, is_expert, span) != 0 || span != need_bytes)
+				return -EINVAL;
+			if (is_expert &&
+			    (po.expert_stride != need_bytes || !expert_total_ok(po.expert_stride, po.nbytes)))
+				return -EINVAL;
+		} else if (po.layout == PlaneLayout::OpaqueBlob) {
+			if (po.tile_row_phase != 0u)
+				return -EINVAL;
+			const uint64_t need_bytes = ((static_cast<uint64_t>(R) + 31u) / 32u) * 4u;
+			if (po.nbytes < need_bytes)
+				return -EINVAL;
+			if (is_expert) {
+				if (po.expert_stride != need_bytes || !expert_total_ok(po.expert_stride, po.nbytes))
+					return -EINVAL;
+			} else if (po.nbytes != need_bytes) {
+				return -EINVAL;
+			}
+		} else {
+			return -EINVAL;
+		}
+	}
+
+	if (wb.materialized) {
+		for (uint32_t p = 0u; p < wb.n_planes; p++) {
+			if (!wb.planes[p].data)
+				return -EINVAL;
+		}
+	}
+	return 0;
+}
+
 /* Validate one non-mixed FitqWeight geometry (single 2D matrix or uniform expert slice). */
 int validate_uniform_planes(const WeightBundle &wb,
 			    uint32_t K,
@@ -281,80 +378,7 @@ int validate_uniform_planes(const WeightBundle &wb,
 			return -EINVAL;
 	}
 
-	/* Plane 1: s_row / scale (fp16[R]) */
-	const WeightPlane &p1 = wb.planes[1];
-	uint64_t p1_expected = 0u;
-	if (p1.dtype != PlaneDtype::F16 || p1.layout != PlaneLayout::OutputVec ||
-	    p1.row_bytes != 2u || p1.tile_row_phase != 0u)
-		return -EINVAL;
-	if (weight_plane_byte_span(p1, R, is_expert, p1_expected) != 0)
-		return -EINVAL;
-	if (is_expert && p1.expert_stride != p1_expected)
-		return -EINVAL;
-
-	/* Optional sign_in plane */
-	const uint32_t si_idx = fitq_sign_in_plane(wb.format_flags);
-	if (si_idx < kMaxWeightPlanes) {
-		const WeightPlane &ps = wb.planes[si_idx];
-		const uint64_t need_bytes = ((static_cast<uint64_t>(K) + 31u) / 32u) * 4u;
-		if (ps.dtype != PlaneDtype::U32 || ps.layout != PlaneLayout::InputVec ||
-		    ps.row_bytes != 0u || ps.tile_row_phase != 0u || ps.nbytes < need_bytes)
-			return -EINVAL;
-		if (is_expert) {
-			if (ps.expert_stride != 0u && ps.expert_stride != need_bytes)
-				return -EINVAL;
-		} else if (ps.nbytes != need_bytes) {
-			return -EINVAL;
-		}
-	}
-
-	/* Optional out_signs plane */
-	const uint32_t so_idx = fitq_out_signs_plane(wb.format_flags);
-	if (so_idx < kMaxWeightPlanes) {
-		const WeightPlane &po = wb.planes[so_idx];
-		if (po.dtype != PlaneDtype::U32)
-			return -EINVAL;
-		if (po.layout == PlaneLayout::Tiled2D) {
-			if (po.tile_r != 32u || po.tile_k != 1u || po.row_bytes != 4u)
-				return -EINVAL;
-			if (is_expert) {
-				if (po.tile_row_phase != 0u)
-					return -EINVAL;
-			} else {
-				if (po.tile_row_phase >= 32u || (po.tile_row_phase % rot_out) != 0u)
-					return -EINVAL;
-			}
-			const uint64_t need_bytes =
-				((static_cast<uint64_t>(po.tile_row_phase) + R + 31u) / 32u) * 4u;
-			uint64_t span = 0u;
-			if (weight_plane_byte_span(po, R, is_expert, span) != 0 || span != need_bytes)
-				return -EINVAL;
-			if (is_expert && po.expert_stride != need_bytes)
-				return -EINVAL;
-		} else if (po.layout == PlaneLayout::OpaqueBlob) {
-			if (po.tile_row_phase != 0u)
-				return -EINVAL;
-			const uint64_t need_bytes = ((static_cast<uint64_t>(R) + 31u) / 32u) * 4u;
-			if (po.nbytes < need_bytes)
-				return -EINVAL;
-			if (is_expert) {
-				if (po.expert_stride != need_bytes)
-					return -EINVAL;
-			} else if (po.nbytes != need_bytes) {
-				return -EINVAL;
-			}
-		} else {
-			return -EINVAL;
-		}
-	}
-
-	if (wb.materialized) {
-		for (uint32_t p = 0u; p < wb.n_planes; p++) {
-			if (!wb.planes[p].data)
-				return -EINVAL;
-		}
-	}
-	return 0;
+	return validate_fitq_aux_planes(wb, K, R, rot_out, is_expert, /*n_exp_check=*/0u);
 }
 
 int validate_mixed_expert_planes(const WeightBundle &wb, uint32_t K, uint32_t R)
@@ -377,61 +401,10 @@ int validate_mixed_expert_planes(const WeightBundle &wb, uint32_t K, uint32_t R)
 		return -EINVAL;
 	const uint64_t n_exp = p0.nbytes / p0.expert_stride;
 
-	auto expert_total_ok = [&](uint64_t stride, size_t nbytes) -> bool {
-		uint64_t total = 0u;
-		return !__builtin_mul_overflow(n_exp, stride, &total) && total <= nbytes;
-	};
-
-	/* Plane 1: s_row (fp16[R] per expert) */
-	const WeightPlane &p1 = wb.planes[1];
-	uint64_t p1_span = 0u;
-	if (p1.dtype != PlaneDtype::F16 || p1.layout != PlaneLayout::OutputVec ||
-	    p1.row_bytes != 2u || p1.tile_row_phase != 0u ||
-	    weight_plane_byte_span(p1, R, true, p1_span) != 0 || p1.expert_stride != p1_span ||
-	    !expert_total_ok(p1.expert_stride, p1.nbytes))
-		return -EINVAL;
-
-	/* Optional sign_in plane */
-	const uint32_t si_idx = fitq_sign_in_plane(wb.format_flags);
-	if (si_idx < kMaxWeightPlanes) {
-		const WeightPlane &ps = wb.planes[si_idx];
-		const uint64_t need_bytes = ((static_cast<uint64_t>(K) + 31u) / 32u) * 4u;
-		if (ps.dtype != PlaneDtype::U32 || ps.layout != PlaneLayout::InputVec ||
-		    ps.row_bytes != 0u || ps.tile_row_phase != 0u || ps.nbytes < need_bytes)
-			return -EINVAL;
-		if (ps.expert_stride != 0u &&
-		    (ps.expert_stride != need_bytes || !expert_total_ok(ps.expert_stride, ps.nbytes)))
-			return -EINVAL;
-	}
-
-	/* Optional out_signs plane */
-	const uint32_t so_idx = fitq_out_signs_plane(wb.format_flags);
-	if (so_idx < kMaxWeightPlanes) {
-		const WeightPlane &po = wb.planes[so_idx];
-		const uint64_t need_bytes = ((static_cast<uint64_t>(R) + 31u) / 32u) * 4u;
-		if (po.dtype != PlaneDtype::U32 || po.tile_row_phase != 0u)
-			return -EINVAL;
-		if (po.layout == PlaneLayout::Tiled2D) {
-			if (po.tile_r != 32u || po.tile_k != 1u || po.row_bytes != 4u)
-				return -EINVAL;
-			uint64_t span = 0u;
-			if (weight_plane_byte_span(po, R, true, span) != 0 ||
-			    span != need_bytes || po.expert_stride != need_bytes ||
-			    !expert_total_ok(po.expert_stride, po.nbytes))
-				return -EINVAL;
-		} else if (po.layout == PlaneLayout::OpaqueBlob) {
-			if (po.nbytes < need_bytes || po.expert_stride != need_bytes ||
-			    !expert_total_ok(po.expert_stride, po.nbytes))
-				return -EINVAL;
-		} else {
-			return -EINVAL;
-		}
-	}
+	const int aux_rc = validate_fitq_aux_planes(wb, K, R, /*rot_out=*/1u, /*is_expert=*/true, n_exp);
+	if (aux_rc != 0)
+		return aux_rc;
 	if (wb.materialized) {
-		for (uint32_t p = 0u; p < wb.n_planes; p++) {
-			if (!wb.planes[p].data)
-				return -EINVAL;
-		}
 		const uint64_t max_pay = p0.expert_stride - sizeof(FitqExpertMeta);
 		for (uint64_t e = 0u; e < n_exp; e++) {
 			FitqExpertMeta em{};
@@ -765,7 +738,8 @@ bool fitq_row_planes_bounds_ok(const WeightBundle &b, uint64_t row_idx, uint64_t
 
 	/* Plane 1: s_row / scale */
 	uint64_t p1_end = 0u;
-	if (b.planes[1].tile_row_phase != 0u ||
+	if (last_r == std::numeric_limits<uint64_t>::max() ||
+	    b.planes[1].tile_row_phase != 0u ||
 	    __builtin_mul_overflow(last_r + 1u, static_cast<uint64_t>(2u), &p1_end) ||
 	    p1_end > b.planes[1].nbytes)
 		return false;
@@ -1210,6 +1184,109 @@ int fitq_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is
 		return validate_mixed_expert_planes(wb, K, R);
 	}
 	return validate_uniform_planes(wb, K, R, is_expert);
+}
+
+void fitq_fill_geom(const WeightBundle &wb, uint32_t K, uint32_t R, FitqGeom &g)
+{
+	g = FitqGeom{};
+	g.K        = K;
+	g.R        = R;
+	g.is_mixed = fitq_is_mixed_expert(wb.format_flags);
+	g.si_plane = fitq_sign_in_plane(wb.format_flags);
+	g.so_plane = fitq_out_signs_plane(wb.format_flags);
+	if (g.so_plane < kMaxWeightPlanes)
+		g.so_phase = wb.planes[g.so_plane].tile_row_phase;
+
+	if (g.is_mixed) {
+		g.kind     = FitqKind::Packed;
+		g.code     = FitqCode::None;
+		g.rot_in   = 1u;
+		g.rot_out  = 1u;
+		g.w_words  = 0u;
+		g.unit_f32 = 1.0f;
+		return;
+	}
+
+	g.kind    = fitq_kind_from_flags(wb.format_flags);
+	g.code    = fitq_code_from_flags(wb.format_flags);
+	g.rot_in  = fitq_rot_in(wb.format_flags);
+	g.rot_out = fitq_rot_out(wb.format_flags);
+	if (g.kind == FitqKind::Packed || g.kind == FitqKind::PackedRow) {
+		const FitqCodeSpec *spec = fitq_code_spec(g.code);
+		g.w_words   = spec ? spec->W : 0u;
+		g.row_words = (g.kind == FitqKind::PackedRow) ? fitq_meta0_words(wb.format_meta[0]) : 0u;
+		g.unit_f32  = fitq_unit_from_bits(fitq_meta0_unit_bits(wb.format_meta[0]));
+	} else {
+		g.w_words   = 0u;
+		g.row_words = 0u;
+		g.unit_f32  = 1.0f;
+	}
+}
+
+uint32_t fitq_max_mixed_rot_in(uint32_t K)
+{
+	if (K == 0u)
+		return 1u;
+	/* Every mixed expert requires (K % rot_in) == 0 with rot_in <= 4096 a power of 2. */
+	const uint32_t pow2_div = K & (~K + 1u);
+	return (pow2_div < 4096u) ? pow2_div : 4096u;
+}
+
+void fitq_rotate_in_launch_cfg(bool is_mixed,
+			       uint32_t rot_in,
+			       uint32_t K,
+			       uint32_t &out_threads,
+			       uint32_t &out_sh_bytes,
+			       uint32_t min_sh_bytes)
+{
+	const uint32_t eff_rot = is_mixed ? fitq_max_mixed_rot_in(K) : rot_in;
+	if (eff_rot <= 128u) {
+		out_threads  = is_mixed ? 256u : 32u;
+		out_sh_bytes = min_sh_bytes;
+	} else {
+		out_threads  = is_mixed ? 256u : std::min<uint32_t>(256u, eff_rot / 4u);
+		out_sh_bytes = eff_rot * static_cast<uint32_t>(sizeof(float));
+	}
+}
+
+uint32_t fitq_moe_rotate_grid_x(const FitqGeom &g, uint32_t K)
+{
+	/* For mixed experts, use grid_x=1 (kernel loops over chunks/blocks per WG)
+	 * to avoid wasting empty WGs when experts use rot_in == K. */
+	if (g.is_mixed || g.rot_in <= 1u)
+		return 1u;
+	return (g.rot_in <= 128u) ? ((K + 127u) / 128u) : (K / g.rot_in);
+}
+
+uint32_t fitq_gemv_16row_threads(uint32_t K, uint32_t tgs_x, uint32_t tgs_y)
+{
+	return (K <= 512u && static_cast<uint64_t>(tgs_x) * tgs_y >= 256u) ? 32u : 128u;
+}
+
+uint32_t fitq_prefill_chunk_cap(uint32_t n_tokens, uint64_t max_toks, uint32_t align_tile)
+{
+	uint32_t chunk_cap = static_cast<uint32_t>(std::min<uint64_t>(n_tokens, max_toks));
+	if (align_tile > 1u && chunk_cap < n_tokens && chunk_cap > align_tile)
+		chunk_cap = (chunk_cap / align_tile) * align_tile;
+	return chunk_cap;
+}
+
+FitqMoeGateUpPlan fitq_moe_gate_up_plan(const FitqGeom &gg,
+					const FitqGeom &ug,
+					bool fused_gate_up,
+					bool same_si_buf)
+{
+	FitqMoeGateUpPlan plan{};
+	plan.need_rot_in = (gg.is_mixed && gg.si_plane < kMaxWeightPlanes) ||
+			   (ug.is_mixed && ug.si_plane < kMaxWeightPlanes) ||
+			   gg.rot_in > 1u || ug.rot_in > 1u;
+	plan.share_rot = fused_gate_up || !plan.need_rot_in;
+	if (!plan.share_rot && !gg.is_mixed && !ug.is_mixed && gg.rot_in == ug.rot_in &&
+	    gg.si_plane < kMaxWeightPlanes && ug.si_plane < kMaxWeightPlanes && same_si_buf)
+		plan.share_rot = true;
+	plan.fuse_swiglu = plan.share_rot && !gg.is_mixed && !ug.is_mixed &&
+			   gg.rot_out <= 1u && ug.rot_out <= 1u;
+	return plan;
 }
 
 const QuantCpuOps &fitq_cpu_ops()

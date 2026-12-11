@@ -25,6 +25,7 @@
 #import <mach-o/dyld.h>
 
 #include "backend.h"
+#include "fitq_test_helpers.h"
 #include "ggml_dequant.h"
 #include "json.h"
 #include "kernels/metal_params.h"
@@ -37,8 +38,6 @@
 #include "scheduler.h"
 #include "metal_ops_embedded.inc"
 
-#include <CommonCrypto/CommonDigest.h>
-
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -47,7 +46,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -58,6 +56,7 @@
 
 namespace fs = std::filesystem;
 using namespace cinder;
+using namespace cinder::fitq_test;
 
 namespace {
 
@@ -169,18 +168,6 @@ id<MTLBuffer> new_buf(id<MTLDevice> dev, const void *data, size_t bytes)
 		    : [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
 }
 
-uint16_t f32_to_f16_bits(float v)
-{
-	return f32_to_f16(v);
-}
-
-uint32_t f32_bits(float v)
-{
-	uint32_t u = 0u;
-	std::memcpy(&u, &v, sizeof(u));
-	return u;
-}
-
 float silu_ref(float v)
 {
 	return static_cast<float>(static_cast<double>(v) / (1.0 + std::exp(-static_cast<double>(v))));
@@ -268,46 +255,6 @@ struct HostFitqMatrix {
 	std::vector<uint8_t> so;
 	TensorView           tv{};
 };
-
-void fill_random_signs(std::vector<uint8_t> &dst, uint32_t n, std::mt19937 &rng)
-{
-	const size_t nw = (n + 31u) / 32u;
-	dst.assign(nw * 4u, 0u);
-	for (size_t i = 0u; i < nw; i++) {
-		uint32_t w = rng();
-		if (i + 1u == nw && (n & 31u) != 0u)
-			w &= (1u << (n & 31u)) - 1u;
-		std::memcpy(dst.data() + i * 4u, &w, 4u);
-	}
-}
-
-void clear_packedrow_tail_pad(const FitqCodeSpec &sp, uint32_t d, uint8_t *row_ptr, uint32_t S)
-{
-	const uint32_t rem = d & 255u;
-	if (rem == 0u)
-		return;
-	const uint32_t full_w  = (d / 256u) * sp.W;
-	const uint32_t n_steps = rem / 4u;
-	if (sp.f_bits != 0u) {
-		const uint32_t B_c  = n_steps * sp.kS_c;
-		const uint32_t W_c  = (B_c + 31u) / 32u;
-		const uint32_t cpad = 32u * W_c - B_c;
-		if (cpad > 0u && full_w + W_c <= S) {
-			uint8_t *p = row_ptr + static_cast<size_t>(full_w + W_c - 1u) * 4u;
-			uint32_t v = read_u32_le(p) & ~((1u << cpad) - 1u);
-			std::memcpy(p, &v, 4u);
-		}
-	} else {
-		const uint32_t B   = n_steps * sp.kS;
-		const uint32_t nw  = (B + 31u) / 32u;
-		const uint32_t pad = 32u * nw - B;
-		if (pad > 0u && full_w + nw <= S) {
-			uint8_t *p = row_ptr + static_cast<size_t>(full_w + nw - 1u) * 4u;
-			uint32_t v = read_u32_le(p) & ~((1u << pad) - 1u);
-			std::memcpy(p, &v, 4u);
-		}
-	}
-}
 
 HostFitqMatrix make_host_matrix(FitqKind kind,
 				FitqCode code,
@@ -519,6 +466,15 @@ void test_registry_and_validation(id<MTLDevice> dev,
 		return reg.encode_embed(enc, mw, &tok0, nil, out_buf, 1u, 64u);
 	}, &rc);
 	CHECK(rc == -ENOTSUP, "FITQ Packed encode_embed returns -ENOTSUP");
+
+	HostFitqMatrix hm_p8 = make_host_matrix(FitqKind::Plain8, FitqCode::None, 64u, 32u, 1u, 1u, rng);
+	MetalWeight mw_p8 = upload_metal_weight(dev, hm_p8.tv);
+	CHECK(reg.supports_weight(mw_p8), "valid 2-plane FITQ Plain8 MetalWeight accepted");
+	gpu_run(queue, [&](id<MTLComputeCommandEncoder> enc) {
+		return reg.encode_embed(enc, mw_p8, &tok0, nil, out_buf, 1u, 64u);
+	}, &rc);
+	CHECK(rc == -ENOTSUP, "FITQ Plain8 encode_embed returns -ENOTSUP");
+	mw_p8.release();
 
 	/* Mpp without Metal 4 library returns -ENOTSUP */
 	gpu_run(queue, [&](id<MTLComputeCommandEncoder> enc) {
@@ -827,7 +783,51 @@ void test_dense_matmul_parity(id<MTLDevice> dev,
 				mw.release();
 			}
 		}
+		/* Also verify dense Plain8 16-row GEMV (both 4-wave R=48 and 1-wave R=4096) */
+		for (uint32_t R : {R_4w, R_1w}) {
+			HostFitqMatrix hm = make_host_matrix(FitqKind::Plain8, FitqCode::None, K, R, 1u, 1u, rng);
+			MetalWeight mw = upload_metal_weight(dev, hm.tv);
+			std::vector<float> ref = cpu_matmul_ref(hm.tv, x, 1u, nullptr);
+			id<MTLBuffer> y_buf = new_buf(dev, nullptr, (R + kSentinelTail) * sizeof(float));
+			fill_sentinel(y_buf);
+			CHECK(gpu_run(queue, [&](id<MTLComputeCommandEncoder> enc) {
+				return reg.encode_matmul(enc, x_buf, 0u, 1u, mw, nil, dummy, y_buf, MatmulPath::Scalar);
+			}), "16-row Plain8 GEMV");
+			CHECK(written_exactly(y_buf, R), "16-row Plain8 sentinel");
+			const Err e = compare(static_cast<const float *>([y_buf contents]), ref.data(), R);
+			CHECK(e.finite && e.max_abs < 1e-4f, "16-row Plain8 parity");
+			[y_buf release];
+			mw.release();
+		}
 		[x_buf release];
+	}
+
+	/* Regression: n_tokens = 100 rotated prefill (single chunk, no 64+36 split) across Wmma and Mpp */
+	{
+		const uint32_t K = 128u, R = 64u, N = 100u;
+		HostFitqMatrix hm = make_host_matrix(FitqKind::Packed, FitqCode::T4, K, R, 128u, 32u, rng);
+		MetalWeight mw = upload_metal_weight(dev, hm.tv);
+		std::vector<float> x(static_cast<size_t>(N) * K);
+		for (float &v : x) v = xdist(rng);
+		std::vector<float> ref = cpu_matmul_ref(hm.tv, x, N, nullptr);
+		id<MTLBuffer> x_buf = new_buf(dev, x.data(), x.size() * sizeof(float));
+		std::vector<MatmulPath> p100 = {MatmulPath::Wmma};
+		if (have_mpp) p100.push_back(MatmulPath::Mpp);
+		for (MatmulPath path : p100) {
+			id<MTLBuffer> y_buf = new_buf(dev, nullptr,
+						      (static_cast<size_t>(N) * R + kSentinelTail) * sizeof(float));
+			fill_sentinel(y_buf);
+			CHECK(gpu_run(queue, [&](id<MTLComputeCommandEncoder> enc) {
+				return reg.encode_matmul(enc, x_buf, 0u, N, mw, nil, dummy, y_buf, path);
+			}), "n=100 rotated prefill encode");
+			CHECK(written_exactly(y_buf, static_cast<size_t>(N) * R), "n=100 rotated prefill sentinel");
+			const Err e = compare(static_cast<const float *>([y_buf contents]), ref.data(),
+					      static_cast<size_t>(N) * R);
+			CHECK(within(e, true), "n=100 rotated prefill parity");
+			[y_buf release];
+		}
+		[x_buf release];
+		mw.release();
 	}
 
 	/* Regression: 16-row split with rot_out=16 (tile_row_phase == 16) across Scalar/Wmma/Mpp */
@@ -876,31 +876,61 @@ void test_dense_matmul_parity(id<MTLDevice> dev,
 		mw.release();
 	}
 
-	/* Regression: unrotated FitqKind::Packed with 4-byte-aligned (non-16-byte-aligned) x_byte_offset */
+	/* Regression: 4-byte-aligned (non-16-byte-aligned) x_byte_offset across kinds, rotations & paths */
 	{
+		struct MisalignCase {
+			const char *label;
+			FitqKind    kind;
+			FitqCode    code;
+			uint32_t    rot_in;
+			uint32_t    rot_out;
+		};
+		const MisalignCase mcases[] = {
+			{"misalign_packed_unrot", FitqKind::Packed,    FitqCode::T4,   1u,  1u},
+			{"misalign_packed_rot",   FitqKind::Packed,    FitqCode::T4,  64u, 16u},
+			{"misalign_plain8",       FitqKind::Plain8,    FitqCode::None, 1u,  1u},
+			{"misalign_int8row",      FitqKind::Int8Row,   FitqCode::None, 1u,  1u},
+			{"misalign_packedrow",    FitqKind::PackedRow, FitqCode::T4,   1u,  1u},
+		};
 		const uint32_t K = 64u, R = 32u;
-		HostFitqMatrix hm = make_host_matrix(FitqKind::Packed, FitqCode::T4, K, R, 1u, 1u, rng);
-		MetalWeight mw = upload_metal_weight(dev, hm.tv);
-		CHECK(reg.supports_weight(mw), "unrotated Packed T4 must be supported");
-		std::vector<float> x_padded(1u + K, 0.0f);
-		x_padded[0] = 999.0f;
-		for (uint32_t c = 0u; c < K; c++)
-			x_padded[1u + c] = xdist(rng);
-		std::vector<float> x_slice(x_padded.begin() + 1, x_padded.end());
-		std::vector<float> ref = cpu_matmul_ref(hm.tv, x_slice, 1u, nullptr);
+		for (const MisalignCase &mc : mcases) {
+			HostFitqMatrix hm = make_host_matrix(mc.kind, mc.code, K, R, mc.rot_in, mc.rot_out, rng);
+			MetalWeight mw = upload_metal_weight(dev, hm.tv);
+			CHECK(reg.supports_weight(mw), mc.label);
 
-		id<MTLBuffer> x_buf = new_buf(dev, x_padded.data(), x_padded.size() * sizeof(float));
-		id<MTLBuffer> y_buf = new_buf(dev, nullptr, (R + kSentinelTail) * sizeof(float));
-		fill_sentinel(y_buf);
-		CHECK(gpu_run(queue, [&](id<MTLComputeCommandEncoder> enc) {
-			return reg.encode_matmul(enc, x_buf, sizeof(float), 1u, mw, nil, dummy, y_buf, MatmulPath::Scalar);
-		}), "misaligned x_byte_offset Packed Scalar encode");
-		CHECK(written_exactly(y_buf, R), "misaligned x_byte_offset sentinel tail intact");
-		const Err e = compare(static_cast<const float *>([y_buf contents]), ref.data(), R);
-		CHECK(e.finite && e.max_abs < 1e-4f, "misaligned x_byte_offset Packed Scalar parity");
-		[y_buf release];
-		[x_buf release];
-		mw.release();
+			struct MRun { uint32_t n; MatmulPath path; bool is_mc; };
+			std::vector<MRun> mruns = {
+				{1u,  MatmulPath::Scalar, false},
+				{16u, MatmulPath::Wmma,   true},
+			};
+			if (have_mpp && (mc.kind == FitqKind::Packed || mc.kind == FitqKind::Plain8))
+				mruns.push_back({16u, MatmulPath::Mpp, true});
+
+			for (const MRun &mr : mruns) {
+				std::vector<float> x_padded(1u + static_cast<size_t>(mr.n) * K, 0.0f);
+				x_padded[0] = 999.0f;
+				for (size_t i = 0u; i < static_cast<size_t>(mr.n) * K; i++)
+					x_padded[1u + i] = xdist(rng);
+				std::vector<float> x_slice(x_padded.begin() + 1, x_padded.end());
+				std::vector<float> ref = cpu_matmul_ref(hm.tv, x_slice, mr.n, nullptr);
+
+				id<MTLBuffer> x_buf = new_buf(dev, x_padded.data(), x_padded.size() * sizeof(float));
+				id<MTLBuffer> y_buf = new_buf(dev, nullptr,
+							      (static_cast<size_t>(mr.n) * R + kSentinelTail) * sizeof(float));
+				fill_sentinel(y_buf);
+				CHECK(gpu_run(queue, [&](id<MTLComputeCommandEncoder> enc) {
+					return reg.encode_matmul(enc, x_buf, sizeof(float), mr.n, mw, nil,
+								 dummy, y_buf, mr.path);
+				}), mc.label);
+				CHECK(written_exactly(y_buf, static_cast<size_t>(mr.n) * R), mc.label);
+				const Err e = compare(static_cast<const float *>([y_buf contents]), ref.data(),
+						      static_cast<size_t>(mr.n) * R);
+				CHECK(within(e, mr.is_mc), mc.label);
+				[y_buf release];
+				[x_buf release];
+			}
+			mw.release();
+		}
 	}
 
 	[dummy release];
@@ -1172,6 +1202,24 @@ void test_moe_parity(id<MTLDevice> dev,
 				{FitqKind::Plain8, FitqCode::None, 16u, 16u},
 			},
 		},
+		{
+			"separate_mixed_asymmetric_rot", false, false, 64u, 64u, 5u, 2u, 0u, 3u,
+			{
+				{FitqKind::Packed, FitqCode::T2p5, 16u, 16u},
+				{FitqKind::Packed, FitqCode::T4,   64u,  1u},
+				{FitqKind::Plain8, FitqCode::None,  1u, 32u},
+			},
+			{
+				{FitqKind::Packed, FitqCode::T3p5, 32u,  1u},
+				{FitqKind::Plain8, FitqCode::None,  1u, 16u},
+				{FitqKind::Packed, FitqCode::T5,   16u, 32u},
+			},
+			{
+				{FitqKind::Packed, FitqCode::T4,   32u, 16u},
+				{FitqKind::Plain8, FitqCode::None,  1u,  1u},
+				{FitqKind::Packed, FitqCode::T3,   16u, 32u},
+			},
+		},
 	};
 
 	for (const MoeScenario &sc : scenarios) {
@@ -1315,365 +1363,6 @@ void test_moe_parity(id<MTLDevice> dev,
 /* Test 5: End-to-end MetalBackend vs CpuRefBackend on synthetic .fitq files  */
 /* -------------------------------------------------------------------------- */
 
-struct TempDir {
-	fs::path path;
-	explicit TempDir(const char *tag)
-	{
-		path = fs::temp_directory_path() /
-		       ("cinder_fitq_metal_" + std::string(tag) + "_" + std::to_string(getpid()));
-		std::error_code ec;
-		fs::remove_all(path, ec);
-		fs::create_directories(path, ec);
-	}
-	~TempDir()
-	{
-		std::error_code ec;
-		fs::remove_all(path, ec);
-	}
-};
-
-std::string sha256_hex(const uint8_t *data, size_t len)
-{
-	uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-	CC_SHA256_CTX ctx;
-	CC_SHA256_Init(&ctx);
-	size_t off = 0u;
-	while (off < len) {
-		const CC_LONG chunk = static_cast<CC_LONG>(std::min<size_t>(len - off, 0x40000000u));
-		CC_SHA256_Update(&ctx, data + off, chunk);
-		off += chunk;
-	}
-	CC_SHA256_Final(digest, &ctx);
-	static const char kHex[] = "0123456789abcdef";
-	std::string out(64u, '0');
-	for (size_t i = 0u; i < 32u; i++) {
-		out[2u * i]     = kHex[digest[i] >> 4];
-		out[2u * i + 1] = kHex[digest[i] & 0xFu];
-	}
-	return out;
-}
-
-void write_bytes(const fs::path &p, const std::vector<uint8_t> &b)
-{
-	std::ofstream f(p, std::ios::binary | std::ios::trunc);
-	f.write(reinterpret_cast<const char *>(b.data()), static_cast<std::streamsize>(b.size()));
-}
-
-void write_text(const fs::path &p, const std::string &s)
-{
-	std::ofstream f(p, std::ios::binary | std::ios::trunc);
-	f.write(s.data(), static_cast<std::streamsize>(s.size()));
-}
-
-void json_append_escaped(std::string &out, const std::string &s)
-{
-	out.push_back('"');
-	for (unsigned char c : s) {
-		if (c == '"')       out += "\\\"";
-		else if (c == '\\') out += "\\\\";
-		else if (c == '\n') out += "\\n";
-		else if (c == '\r') out += "\\r";
-		else if (c == '\t') out += "\\t";
-		else if (c < 0x20u) {
-			char buf[8];
-			std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-			out += buf;
-		} else {
-			out.push_back(static_cast<char>(c));
-		}
-	}
-	out.push_back('"');
-}
-
-struct FitqRecSpec {
-	std::string                        kind;
-	std::string                        role;
-	std::vector<uint64_t>              shape;
-	std::map<std::string, JsonValue>   extra;
-	std::map<std::string, std::vector<uint8_t>> parts;
-};
-
-struct FitqBuilder {
-	std::map<std::string, FitqRecSpec> records;
-	std::string layers_pfx  = "model.layers.";
-	std::string experts_pfx = "mlp.experts";
-	std::string embed_name  = "model.embed_tokens.weight";
-	std::string head_name   = "lm_head.weight";
-	std::map<std::string, std::string> sidecar_files;
-
-	static std::string canonical_json(const JsonValue &v)
-	{
-		switch (v.type()) {
-		case JsonValue::Type::Null: return "null";
-		case JsonValue::Type::Bool: return v.as_bool() ? "true" : "false";
-		case JsonValue::Type::Int:  return std::to_string(v.as_int());
-		case JsonValue::Type::Number: {
-			char buf[64];
-			std::snprintf(buf, sizeof(buf), "%.17g", v.as_double());
-			std::string s(buf);
-			if (s.find('.') == std::string::npos && s.find('e') == std::string::npos &&
-			    s.find('E') == std::string::npos)
-				s += ".0";
-			return s;
-		}
-		case JsonValue::Type::String: {
-			std::string s;
-			json_append_escaped(s, v.as_string());
-			return s;
-		}
-		case JsonValue::Type::Array: {
-			std::string s = "[";
-			for (size_t i = 0u; i < v.as_array().size(); i++) {
-				if (i > 0u) s.push_back(',');
-				s += canonical_json(v.as_array()[i]);
-			}
-			s.push_back(']');
-			return s;
-		}
-		case JsonValue::Type::Object: {
-			std::string s = "{";
-			bool first = true;
-			for (const auto &kv : v.as_object()) {
-				if (!first) s.push_back(',');
-				first = false;
-				json_append_escaped(s, kv.first);
-				s.push_back(':');
-				s += canonical_json(kv.second);
-			}
-			s.push_back('}');
-			return s;
-		}
-		}
-		return "null";
-	}
-
-	void add_signs(const std::string &name, uint32_t n, uint32_t block, std::mt19937 &rng)
-	{
-		std::vector<uint8_t> bits;
-		fill_random_signs(bits, n, rng);
-		FitqRecSpec r{};
-		r.kind           = "signs";
-		r.role           = "signs";
-		r.shape          = {n};
-		r.parts["bits"]  = std::move(bits);
-		r.extra["n"]     = JsonValue(static_cast<int64_t>(n));
-		r.extra["block"] = JsonValue(static_cast<int64_t>(block));
-		records[name]    = std::move(r);
-	}
-
-	void add_exact_f32(const std::string &name, const std::string &role,
-			   const std::vector<uint64_t> &shape, const std::vector<float> &vals)
-	{
-		std::vector<uint8_t> bytes(vals.size() * 4u);
-		std::memcpy(bytes.data(), vals.data(), bytes.size());
-		FitqRecSpec r{};
-		r.kind           = "exact";
-		r.role           = role;
-		r.shape          = shape;
-		r.parts["data"]  = std::move(bytes);
-		r.extra["dtype"] = JsonValue("F32");
-		records[name]    = std::move(r);
-	}
-
-	void add_exact_i64(const std::string &name, const std::string &role,
-			   const std::vector<uint64_t> &shape, const std::vector<int64_t> &vals)
-	{
-		std::vector<uint8_t> bytes(vals.size() * 8u);
-		std::memcpy(bytes.data(), vals.data(), bytes.size());
-		FitqRecSpec r{};
-		r.kind           = "exact";
-		r.role           = role;
-		r.shape          = shape;
-		r.parts["data"]  = std::move(bytes);
-		r.extra["dtype"] = JsonValue("I64");
-		records[name]    = std::move(r);
-	}
-
-	void add_int8row(const std::string &name, const std::string &role,
-			 uint32_t R, uint32_t d, std::mt19937 &rng, float scale_base = 0.01f)
-	{
-		HostFitqMatrix hm = make_host_matrix(FitqKind::Int8Row, FitqCode::None, d, R, 1u, 1u, rng, scale_base);
-		FitqRecSpec r{};
-		r.kind           = "int8row";
-		r.role           = role;
-		r.shape          = {R, d};
-		r.parts["scale"] = std::move(hm.p1);
-		r.parts["u8"]    = std::move(hm.p0);
-		records[name]    = std::move(r);
-	}
-
-	void add_packedrow(const std::string &name, const std::string &role,
-			   const char *code_name, uint32_t R, uint32_t d,
-			   std::mt19937 &rng, float scale_base = 0.02f)
-	{
-		const FitqCodeSpec *sp = fitq_code_spec_by_name(code_name);
-		HostFitqMatrix hm = make_host_matrix(FitqKind::PackedRow, sp->code, d, R, 1u, 1u, rng, scale_base);
-		FitqRecSpec r{};
-		r.kind             = "packedrow";
-		r.role             = role;
-		r.shape            = {R, d};
-		r.parts["scale"]   = std::move(hm.p1);
-		r.parts["streams"] = std::move(hm.p0);
-		r.extra["code"]    = JsonValue(code_name);
-		r.extra["effort"]  = JsonValue("1x");
-		r.extra["unit"]    = JsonValue(0.0625);
-		r.extra["centre"]  = JsonValue(static_cast<double>(sp->centre256) / 256.0);
-		r.extra["L"]       = JsonValue(static_cast<int64_t>(sp->L));
-		r.extra["kS"]      = JsonValue(static_cast<int64_t>(sp->kS));
-		r.extra["V"]       = JsonValue(static_cast<int64_t>(4));
-		records[name]      = std::move(r);
-	}
-
-	void add_plain8(const std::string &name, const std::string &role,
-			uint32_t N, uint32_t K, uint32_t rot_in, uint32_t rot_out,
-			const std::string &si_name, std::mt19937 &rng, float scale_base = 0.005f)
-	{
-		HostFitqMatrix hm = make_host_matrix(FitqKind::Plain8, FitqCode::None, K, N, rot_in, rot_out, rng, scale_base);
-		FitqRecSpec r{};
-		r.kind           = "plain8";
-		r.role           = role;
-		r.shape          = {N, K};
-		r.parts["s_row"] = std::move(hm.p1);
-		r.parts["u8"]    = std::move(hm.p0);
-		if (rot_out > 1u)
-			r.parts["out_signs"] = std::move(hm.so);
-		r.extra["rot_in"]  = JsonValue(static_cast<int64_t>(rot_in));
-		r.extra["rot_out"] = JsonValue(static_cast<int64_t>(rot_out));
-		r.extra["sign_in"] = (rot_in > 1u) ? JsonValue(si_name) : JsonValue(nullptr);
-		records[name]      = std::move(r);
-	}
-
-	void add_packed(const std::string &name, const std::string &role,
-			const char *code_name, uint32_t N, uint32_t K,
-			uint32_t rot_in, uint32_t rot_out,
-			const std::string &si_name, std::mt19937 &rng, float scale_base = 0.02f)
-	{
-		const FitqCodeSpec *sp = fitq_code_spec_by_name(code_name);
-		HostFitqMatrix hm = make_host_matrix(FitqKind::Packed, sp->code, K, N, rot_in, rot_out, rng, scale_base);
-		FitqRecSpec r{};
-		r.kind             = "packed";
-		r.role             = role;
-		r.shape            = {N, K};
-		r.parts["s_row"]   = std::move(hm.p1);
-		r.parts["streams"] = std::move(hm.p0);
-		if (rot_out > 1u)
-			r.parts["out_signs"] = std::move(hm.so);
-		r.extra["code"]    = JsonValue(code_name);
-		r.extra["effort"]  = JsonValue("1x");
-		r.extra["unit"]    = JsonValue(0.0625);
-		r.extra["centre"]  = JsonValue(static_cast<double>(sp->centre256) / 256.0);
-		r.extra["L"]       = JsonValue(static_cast<int64_t>(sp->L));
-		r.extra["kS"]      = JsonValue(static_cast<int64_t>(sp->kS));
-		r.extra["V"]       = JsonValue(static_cast<int64_t>(4));
-		r.extra["rot_in"]  = JsonValue(static_cast<int64_t>(rot_in));
-		r.extra["rot_out"] = JsonValue(static_cast<int64_t>(rot_out));
-		r.extra["sign_in"] = (rot_in > 1u) ? JsonValue(si_name) : JsonValue(nullptr);
-		records[name]      = std::move(r);
-	}
-
-	std::vector<uint8_t> build_bytes(const fs::path &dir) const
-	{
-		std::vector<uint8_t> payload;
-		JsonValue tensors = JsonValue::make_object();
-		JsonValue tsha    = JsonValue::make_object();
-
-		for (const auto &rkv : records) {
-			const FitqRecSpec &rec = rkv.second;
-			JsonValue rj = JsonValue::make_object();
-			rj["kind"] = JsonValue(rec.kind);
-			rj["role"] = JsonValue(rec.role);
-			JsonValue sh = JsonValue::make_array();
-			for (uint64_t d : rec.shape)
-				sh.push_back(JsonValue(static_cast<int64_t>(d)));
-			rj["shape"] = std::move(sh);
-			for (const auto &ek : rec.extra)
-				rj[ek.first] = ek.second;
-
-			JsonValue pj = JsonValue::make_object();
-			std::vector<uint8_t> concat;
-			for (const auto &pkv : rec.parts) {
-				if (!payload.empty()) {
-					const size_t aligned = (payload.size() + 63u) & ~size_t{63u};
-					payload.resize(aligned, 0u);
-				}
-				const uint64_t off = payload.size();
-				const uint64_t len = pkv.second.size();
-				payload.insert(payload.end(), pkv.second.begin(), pkv.second.end());
-				concat.insert(concat.end(), pkv.second.begin(), pkv.second.end());
-				JsonValue range = JsonValue::make_array();
-				range.push_back(JsonValue(static_cast<int64_t>(off)));
-				range.push_back(JsonValue(static_cast<int64_t>(len)));
-				pj[pkv.first] = std::move(range);
-			}
-			rj["parts"]        = std::move(pj);
-			tensors[rkv.first] = std::move(rj);
-			tsha[rkv.first]    = JsonValue(sha256_hex(concat.data(), concat.size()));
-		}
-
-		JsonValue names = JsonValue::make_object();
-		names["embedding"] = JsonValue(embed_name);
-		names["experts"]   = JsonValue(experts_pfx);
-		names["head"]      = JsonValue(head_name);
-		names["layers"]    = JsonValue(layers_pfx);
-
-		JsonValue sf = JsonValue::make_object();
-		for (const auto &kv : sidecar_files) {
-			write_text(dir / kv.first, kv.second);
-			JsonValue e = JsonValue::make_object();
-			e["bytes"]  = JsonValue(static_cast<int64_t>(kv.second.size()));
-			e["sha256"] = JsonValue(sha256_hex(
-				reinterpret_cast<const uint8_t *>(kv.second.data()), kv.second.size()));
-			sf[kv.first] = std::move(e);
-		}
-
-		JsonValue meta = JsonValue::make_object();
-		meta["names"]         = std::move(names);
-		meta["partial"]       = JsonValue(nullptr);
-		meta["snapshot"]      = JsonValue("1.0");
-		meta["source_files"]  = std::move(sf);
-		meta["tensor_sha256"] = tsha;
-
-		const std::string T = canonical_json(tsha);
-		const std::string R = canonical_json(tensors);
-		const std::string w_in = "{\"tensor_sha256\":" + T + ",\"tensors\":" + R + "}";
-		meta["weights_sha256"] = JsonValue(sha256_hex(
-			reinterpret_cast<const uint8_t *>(w_in.data()), w_in.size()));
-		meta["signature"] = JsonValue(std::string(64u, '0'));
-
-		JsonValue root = JsonValue::make_object();
-		root["format"]  = JsonValue("FITQ");
-		root["meta"]    = std::move(meta);
-		root["tensors"] = std::move(tensors);
-		root["version"] = JsonValue(static_cast<int64_t>(1));
-
-		std::string hdr = canonical_json(root);
-		const std::string needle = "\"signature\":\"";
-		const size_t pos = hdr.find(needle);
-		if (pos != std::string::npos) {
-			std::string masked = hdr;
-			masked.replace(pos + needle.size(), 64u, 64u, '0');
-			const std::string sig = sha256_hex(
-				reinterpret_cast<const uint8_t *>(masked.data()), masked.size());
-			hdr.replace(pos + needle.size(), 64u, sig);
-		}
-		const size_t total_hdr = ((16u + hdr.size() + 63u) & ~size_t{63u}) - 16u;
-		hdr.append(total_hdr - hdr.size(), ' ');
-
-		std::vector<uint8_t> file;
-		file.reserve(16u + hdr.size() + payload.size());
-		file.insert(file.end(), {'F', 'I', 'T', 'Q'});
-		const uint32_t ver = 1u;
-		const uint64_t H   = hdr.size();
-		file.insert(file.end(), reinterpret_cast<const uint8_t *>(&ver),
-			    reinterpret_cast<const uint8_t *>(&ver) + 4u);
-		file.insert(file.end(), reinterpret_cast<const uint8_t *>(&H),
-			    reinterpret_cast<const uint8_t *>(&H) + 8u);
-		file.insert(file.end(), hdr.begin(), hdr.end());
-		file.insert(file.end(), payload.begin(), payload.end());
-		return file;
-	}
-};
-
 struct E2eResult {
 	std::vector<float> prefill;
 	std::vector<float> decode;
@@ -1699,16 +1388,6 @@ bool run_backend(ComputeBackend &be,
 	       be.embed_tokens(&dec_tok, 1u) == 0 &&
 	       be.run_layer_range(0u, n_layers, n, 1u) == 0 &&
 	       be.final_norm_and_lm_head(1u, true, out.decode.data()) == 0;
-}
-
-uint32_t argmax_f32(const std::vector<float> &v)
-{
-	uint32_t best = 0u;
-	for (uint32_t i = 1u; i < v.size(); i++) {
-		if (v[i] > v[best])
-			best = i;
-	}
-	return best;
 }
 
 float top2_margin(const std::vector<float> &v)
@@ -2558,6 +2237,20 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T5,   1u, 1u}),
 			std::vector<ExpertSpec>(4u, {FitqKind::Packed, FitqCode::T4,   1u, 128u}),
 		},
+		/* >32 rows per expert (48 rows/expert): diverges between BM_MMA=32 and BM_MPP=64 for MatmulPath::Auto */
+		{
+			"grouped_mpp_48rows_per_exp", true, true, 64u, 128u, 48u, 2u,
+			std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T4, 64u, 32u}),
+			{},
+			std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T3p5, 32u, 64u}),
+		},
+		/* >64 rows per expert (72 rows/expert): multi-tile MPP (64+8) vs MMA (32+32+8) */
+		{
+			"grouped_mpp_72rows_multitile", true, true, 64u, 128u, 72u, 2u,
+			std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T3, 64u, 1u}),
+			{},
+			std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T4, 1u, 1u}),
+		},
 	};
 
 	for (const GroupedScenario &sc : scenarios) {
@@ -2648,12 +2341,15 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 		MetalExpertWeight mg = upload_metal_expert(dev, g_stack.tv, 0u, E);
 		MetalExpertWeight mu = sc.fused ? MetalExpertWeight{} : upload_metal_expert(dev, u_stack.tv, 0u, E);
 		MetalExpertWeight md = upload_metal_expert(dev, d_stack.tv, 0u, E);
+		CHECK(reg.supports_grouped_moe_layer(mg, sc.fused ? mg : mu, sc.fused, md, n_slots),
+		      "supports_grouped_moe_layer must accept valid FITQ grouped scenario");
 
-		const MatmulPath paths[] = {MatmulPath::Wmma, MatmulPath::Mpp};
+		const MatmulPath paths[] = {MatmulPath::Wmma, MatmulPath::Mpp, MatmulPath::Auto};
 		for (MatmulPath path : paths) {
 			if (path == MatmulPath::Mpp && !have_mpp)
 				continue;
-			const uint32_t tile_m = (path == MatmulPath::Mpp) ? METAL_MATMUL_BM_MPP : METAL_MATMUL_BM_MMA;
+			const bool use_mpp = (path == MatmulPath::Mpp) || (path == MatmulPath::Auto && have_mpp);
+			const uint32_t tile_m = use_mpp ? METAL_MATMUL_BM_MPP : METAL_MATMUL_BM_MMA;
 			std::vector<MetalMoeTileDesc> tiles;
 			for (uint32_t e = 0u; e < E; e++) {
 				for (uint32_t m = exp_off[e]; m < exp_off[e + 1u]; m += tile_m) {
@@ -2681,14 +2377,16 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 			id<MTLCommandBuffer> cb = [queue commandBuffer];
 			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 			CHECK(reg.encode_moe_grouped_gate_up(enc, bx, mg, sc.fused ? mg : mu, sc.fused,
-							     btm, bind, bact, sc.K, sc.R_ff, path) == 0,
+							     btm, bind, bact, sc.K, sc.R_ff, path, n_slots) == 0,
 			      "encode_moe_grouped_gate_up failed");
 			CHECK(reg.encode_moe_grouped_down(enc, bact, md, btm, bind, bout,
-							  sc.R_ff, sc.K, path) == 0,
+							  sc.R_ff, sc.K, path, n_slots) == 0,
 			      "encode_moe_grouped_down failed");
 			[enc endEncoding];
 			[cb commit];
 			[cb waitUntilCompleted];
+			CHECK([cb status] == MTLCommandBufferStatusCompleted,
+			      "FITQ grouped MoE command buffer failed");
 
 			const Err ea = compare(static_cast<const float *>([bact contents]), ref_act.data(), ref_act.size());
 			const Err eo = compare(static_cast<const float *>([bout contents]), ref_out.data(), ref_out.size());
@@ -2699,13 +2397,9 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 			[bx release]; [btm release]; [bind release]; [bact release]; [bout release];
 		}
 
-		auto rel_exp = [](MetalExpertWeight &ew) {
-			for (uint32_t p = 0u; p < ew.n_planes; p++)
-				if (ew.bufs[p] != nil) [ew.bufs[p] release];
-		};
-		rel_exp(mg);
-		if (!sc.fused) rel_exp(mu);
-		rel_exp(md);
+		mg.release();
+		if (!sc.fused) mu.release();
+		md.release();
 	}
 
 	/* Seam-crossing fused gate_up (d_ff_exp=48 not divisible by 128) must return -ENOTSUP so caller falls back;
@@ -2714,21 +2408,35 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 	{
 		HostFitqExpertStack gs = make_host_expert_stack(
 			64u, 96u, std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T4, 64u, 32u}), true, rng);
+		HostFitqExpertStack ds_seam = make_host_expert_stack(
+			48u, 64u, std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T4, 16u, 32u}), true, rng);
 		HostFitqExpertStack gs128 = make_host_expert_stack(
 			128u, 256u, std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T4, 64u, 32u}), true, rng);
 		HostFitqExpertStack ds128 = make_host_expert_stack(
 			128u, 128u, std::vector<ExpertSpec>(2u, {FitqKind::Packed, FitqCode::T4, 64u, 32u}), true, rng);
-		MetalExpertWeight mg    = upload_metal_expert(dev, gs.tv, 0u, 2u);
-		MetalExpertWeight mg128 = upload_metal_expert(dev, gs128.tv, 0u, 2u);
-		MetalExpertWeight md128 = upload_metal_expert(dev, ds128.tv, 0u, 2u);
+		MetalExpertWeight mg      = upload_metal_expert(dev, gs.tv, 0u, 2u);
+		MetalExpertWeight md_seam = upload_metal_expert(dev, ds_seam.tv, 0u, 2u);
+		MetalExpertWeight mg128   = upload_metal_expert(dev, gs128.tv, 0u, 2u);
+		MetalExpertWeight md128   = upload_metal_expert(dev, ds128.tv, 0u, 2u);
 		id<MTLBuffer> bx    = new_buf(dev, nullptr, 4u * 128u * sizeof(float));
 		id<MTLBuffer> btm   = new_buf(dev, nullptr, sizeof(MetalMoeTileDesc));
-		id<MTLBuffer> bind  = new_buf(dev, nullptr, sizeof(MetalMoeIndirectArgs));
+		MetalMoeIndirectArgs zero_ind{};
+		zero_ind.gate_up[0] = 1u; zero_ind.gate_up[1] = 0u; zero_ind.gate_up[2] = 1u;
+		zero_ind.down[0]    = 1u; zero_ind.down[1]    = 0u; zero_ind.down[2]    = 1u;
+		id<MTLBuffer> bind  = new_buf(dev, &zero_ind, sizeof(zero_ind));
 		id<MTLBuffer> bact  = new_buf(dev, nullptr, 4u * 128u * sizeof(float));
 		id<MTLBuffer> tiny  = new_buf(dev, nullptr, 16u);
 		id<MTLBuffer> huge  = [dev newBufferWithLength:(68u * 1024u * 1024u)
 						       options:MTLResourceStorageModePrivate];
 		CHECK(huge != nil, "alloc private buffer for grouped scratch-cap test");
+
+		/* supports_grouped_moe_layer upfront checks (dimension-matched seam-crossing + scratch cap) */
+		CHECK(!reg.supports_grouped_moe_layer(mg, mg, true, md_seam, 4u),
+		      "supports_grouped_moe_layer must reject seam-crossing fused R_ff=48");
+		CHECK(reg.supports_grouped_moe_layer(mg128, mg128, true, md128, 4u),
+		      "supports_grouped_moe_layer must accept valid FITQ layer for 4 rows");
+		CHECK(!reg.supports_grouped_moe_layer(mg128, mg128, true, md128, 200000u),
+		      "supports_grouped_moe_layer must reject oversized max_sorted_rows exceeding 64 MiB scratch");
 
 		id<MTLCommandBuffer> cb = [queue commandBuffer];
 		id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -2790,25 +2498,44 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 							  128u, 128u, MatmulPath::Wmma) == -EINVAL,
 			      "grouped down truncated buffer must return -EINVAL");
 		}
-		/* Oversized sorted buffers exceeding kFitqMaxScratch (64 MiB) -> -ENOTSUP */
+		/* Oversized sorted buffers exceeding kFitqMaxScratch (64 MiB) -> -ENOTSUP when max_sorted_rows==0 or
+		 * explicit non-zero max_sorted_rows <= cap_rows exceeds scratch cap; max_sorted_rows > cap_rows -> -EINVAL;
+		 * sticky-fallback regression: huge buffer capacity with small explicit max_sorted_rows=4 MUST succeed. */
+		CHECK(reg.encode_moe_grouped_gate_up(enc, bx, mg128, mg128, true, btm, bind, bact,
+						     128u, 128u, MatmulPath::Wmma, 8u) == -EINVAL,
+		      "grouped gate_up max_sorted_rows > cap_rows must return -EINVAL");
+		CHECK(reg.encode_moe_grouped_down(enc, bact, md128, btm, bind, bx,
+						  128u, 128u, MatmulPath::Wmma, 8u) == -EINVAL,
+		      "grouped down max_sorted_rows > cap_rows must return -EINVAL");
 		CHECK(reg.encode_moe_grouped_gate_up(enc, huge, mg128, mg128, true, btm, bind, huge,
-						     128u, 128u, MatmulPath::Wmma) == -ENOTSUP,
-		      "grouped gate_up exceeding scratch cap must return -ENOTSUP");
+						     128u, 128u, MatmulPath::Wmma, 0u) == -ENOTSUP,
+		      "grouped gate_up exceeding scratch cap (inferred) must return -ENOTSUP");
 		CHECK(reg.encode_moe_grouped_down(enc, huge, md128, btm, bind, huge,
-						  128u, 128u, MatmulPath::Wmma) == -ENOTSUP,
-		      "grouped down exceeding scratch cap must return -ENOTSUP");
+						  128u, 128u, MatmulPath::Wmma, 0u) == -ENOTSUP,
+		      "grouped down exceeding scratch cap (inferred) must return -ENOTSUP");
+		CHECK(reg.encode_moe_grouped_gate_up(enc, huge, mg128, mg128, true, btm, bind, huge,
+						     128u, 128u, MatmulPath::Wmma, 131072u) == -ENOTSUP,
+		      "grouped gate_up explicit max_sorted_rows exceeding scratch cap must return -ENOTSUP");
+		CHECK(reg.encode_moe_grouped_down(enc, huge, md128, btm, bind, huge,
+						  128u, 128u, MatmulPath::Wmma, 135000u) == -ENOTSUP,
+		      "grouped down explicit max_sorted_rows exceeding scratch cap must return -ENOTSUP");
+		CHECK(reg.encode_moe_grouped_gate_up(enc, huge, mg128, mg128, true, btm, bind, huge,
+						     128u, 128u, MatmulPath::Wmma, 4u) == 0,
+		      "grouped gate_up with huge buffer capacity but small max_sorted_rows must succeed");
+		CHECK(reg.encode_moe_grouped_down(enc, huge, md128, btm, bind, huge,
+						  128u, 128u, MatmulPath::Wmma, 4u) == 0,
+		      "grouped down with huge buffer capacity but small max_sorted_rows must succeed");
 
 		[enc endEncoding];
 		[cb commit];
 		[cb waitUntilCompleted];
+		CHECK([cb status] == MTLCommandBufferStatusCompleted,
+		      "FITQ grouped MoE sticky-fallback command buffer failed");
 		[bx release]; [btm release]; [bind release]; [bact release]; [tiny release]; [huge release];
-		auto rel_w = [](MetalExpertWeight &ew) {
-			for (uint32_t p = 0u; p < ew.n_planes; p++)
-				if (ew.bufs[p] != nil) [ew.bufs[p] release];
-		};
-		rel_w(mg);
-		rel_w(mg128);
-		rel_w(md128);
+		mg.release();
+		md_seam.release();
+		mg128.release();
+		md128.release();
 	}
 
 	std::printf("[PASS] fitq_metal_moe_grouped_parity (Wmma%s, uniform+separate+mixed+seam-fallback, worst rel_l2=%.3e)\n",

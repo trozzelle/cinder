@@ -763,23 +763,8 @@ public:
 
 			/* Lazy mmap-backed PLE table on host (NEVER uploaded to Metal VRAM; single or sharded WeightBundle) */
 			if (manifest.has_ple_table) {
-				const size_t n_shards = manifest.ple_table_shards.size();
-				if (n_shards == 0u) {
-					rc = -EINVAL;
-					goto fail;
-				}
-				std::vector<WeightBundle> shards(n_shards);
-				std::vector<uint64_t> shard_rows(n_shards, 0u);
-				ple_table_shard_scratch_.resize(n_shards);
-				for (size_t s = 0u; s < n_shards; s++) {
-					const TensorView *st = manifest.ple_table_shards[s];
-					rc = gguf.materialize_bundle(*st, ple_table_shard_scratch_[s],
-								     shards[s], nullptr);
-					if (rc != 0)
-						goto fail;
-					shard_rows[s] = st->dims[1];
-				}
-				rc = ple_table_.init(std::move(shards), shard_rows.data(), cfg_.ple_head_dim);
+				rc = load_ple_sharded_table_from_store(gguf, manifest, cfg_.ple_head_dim,
+								       ple_table_, ple_table_shard_scratch_);
 				if (rc != 0)
 					goto fail;
 				ple_table_scale_ = manifest.ple_table_scale;
@@ -5009,7 +4994,10 @@ private:
 				if (m.full_attn.qsa.fused_qk) {
 					const uint64_t idx_q_out = static_cast<uint64_t>(cfg_.indexer_n_heads) *
 								   cfg_.indexer_head_dim;
-					if ((rc = upload_matrix_split_rows(*m.full_attn.qsa.idx_qk, idx_q_out,
+					if (idx_q_out > std::numeric_limits<uint32_t>::max())
+						return -EINVAL;
+					if ((rc = upload_matrix_split_rows(*m.full_attn.qsa.idx_qk,
+									   static_cast<uint32_t>(idx_q_out),
 									   cfg_.indexer_head_dim, lw.idx_q, lw.idx_k)) != 0)
 						return rc;
 				} else {
@@ -6694,12 +6682,11 @@ private:
 		const MetalExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
 		const MetalExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
 		const MetalExpertWeight &down_w = lw.ffn_down_exps;
-		if (!quant_reg_.supports_grouped_moe(gate_w.format) ||
-		    !quant_reg_.supports_grouped_moe(down_w.format))
-			return false;
-
 		const uint32_t tile_m = (path == MatmulPath::Mpp) ? METAL_MATMUL_BM_MPP : METAL_MATMUL_BM_MMA;
 		const uint32_t n_rows = n_tokens * top_k;
+		if (!quant_reg_.supports_grouped_moe_layer(gate_w, up_w, lw.moe_fused_gate_up,
+							   down_w, n_rows))
+			return false;
 
 		MetalMoeGroupParams gp{};
 		gp.n_tokens     = n_tokens;
@@ -6739,13 +6726,13 @@ private:
 		int rc = quant_reg_.encode_moe_grouped_gate_up(enc, moe_sorted_x_buf_, gate_w, up_w,
 							       lw.moe_fused_gate_up,
 							       moe_tile_map_buf_, moe_indirect_buf_,
-							       moe_act_buf_, d_model, d_ff_exp, path);
+							       moe_act_buf_, d_model, d_ff_exp, path, n_rows);
 		if (rc == -ENOTSUP)
 			return false;
 		if (rc == 0) {
 			rc = quant_reg_.encode_moe_grouped_down(enc, moe_act_buf_, down_w,
 								moe_tile_map_buf_, moe_indirect_buf_,
-								moe_sorted_x_buf_, d_ff_exp, d_model, path);
+								moe_sorted_x_buf_, d_ff_exp, d_model, path, n_rows);
 			if (rc == -ENOTSUP)
 				return false;
 		}

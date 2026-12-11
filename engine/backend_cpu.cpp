@@ -285,23 +285,8 @@ public:
 
 		/* Host mmap-backed lazy PLE embedding table (single or sharded format-agnostic WeightBundle) */
 		if (manifest.has_ple_table) {
-			const size_t n_shards = manifest.ple_table_shards.size();
-			if (n_shards == 0u) {
-				rc = -EINVAL;
-				goto fail;
-			}
-			std::vector<WeightBundle> shards(n_shards);
-			std::vector<uint64_t> shard_rows(n_shards, 0u);
-			for (size_t s = 0u; s < n_shards; s++) {
-				const TensorView *pt = materialize_view(store, manifest.ple_table_shards[s]);
-				if (!pt) {
-					rc = -EIO;
-					goto fail;
-				}
-				shards[s]     = weight_bundle_from_tensor_view(*pt);
-				shard_rows[s] = pt->dims[1];
-			}
-			rc = ple_table_.init(std::move(shards), shard_rows.data(), cfg_.ple_head_dim);
+			rc = load_ple_sharded_table_from_store(store, manifest, cfg_.ple_head_dim,
+							       ple_table_, ple_table_shard_scratch_);
 			if (rc != 0)
 				goto fail;
 			ple_scale_    = manifest.ple_table_scale;
@@ -2165,6 +2150,7 @@ private:
 		token_embd_ = TensorView{};
 		lm_head_    = TensorView{};
 		ple_table_.clear();
+		ple_table_shard_scratch_.clear();
 		output_norm_w_.clear();
 		mla_inv_freq_.clear();
 		output_hc_head_ = CpuHcBlock{};
@@ -4909,7 +4895,8 @@ private:
 	std::vector<float>                       mla_inv_freq_; /* RoPE pair frequencies of the MLA rotary branch */
 
 	/* PLE shared table (single or sharded, pre-validated) & per-slot token history */
-	PleShardedTable                   ple_table_;
+	PleShardedTable                                ple_table_;
+	std::vector<std::vector<std::vector<uint8_t>>> ple_table_shard_scratch_;
 	bool                              has_ple_embd_ = false;
 	float                             ple_scale_    = 1.0f;
 	std::vector<std::vector<int32_t>> slot_ple_tok_hist_;

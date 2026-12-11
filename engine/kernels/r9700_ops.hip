@@ -2446,19 +2446,19 @@ static __device__ __forceinline__ void qsa_select_blocks_impl(const float *q_idx
 	__syncthreads();
 
 	/* 2. 4-pass 256-bin LDS radix select of the k_sel-th largest score */
-	__shared__ uint32_t sh_hist[256];
-	__shared__ uint32_t sh_scan[256];
+	__shared__ uint32_t sh_hist[CINDER_SELECT_RADIX_BINS];
+	__shared__ uint32_t sh_warp_tot[8];
 	__shared__ uint32_t sh_pick[2];
 	uint32_t prefix = 0u;
 	uint32_t mask   = 0u;
 	uint32_t k_rem  = k_sel;
 	for (uint32_t pass = 0u; pass < 4u; pass++) {
 		const uint32_t shift = 24u - 8u * pass;
-		for (uint32_t i = tid; i < 256u; i += tg_size)
+		for (uint32_t i = tid; i < CINDER_SELECT_RADIX_BINS; i += tg_size)
 			sh_hist[i] = 0u;
 		__syncthreads();
 		for (uint32_t b = tid; b < n_full_blocks; b += tg_size) {
-			const uint32_t key = dsa_ordered_key(sc_row[b]);
+			const uint32_t key = cinder_ordered_float_key(sc_row[b]);
 			if ((key & mask) == prefix)
 				atomicAdd(&sh_hist[(key >> shift) & 0xFFu], 1u);
 		}
@@ -2466,7 +2466,7 @@ static __device__ __forceinline__ void qsa_select_blocks_impl(const float *q_idx
 		if (tid == 0u) {
 			uint32_t cum = 0u;
 			uint32_t dig = 0u;
-			for (int dg = 255; dg >= 0; dg--) {
+			for (int dg = static_cast<int>(CINDER_SELECT_RADIX_BINS) - 1; dg >= 0; dg--) {
 				const uint32_t c = sh_hist[dg];
 				if (cum + c >= k_rem) {
 					dig = static_cast<uint32_t>(dg);
@@ -2483,42 +2483,27 @@ static __device__ __forceinline__ void qsa_select_blocks_impl(const float *q_idx
 		k_rem   = sh_pick[1];
 	}
 
-	/* 3. Ascending-order compaction across 256-thread chunks via LDS Hillis-Steele exclusive scan */
+	/* 3. Ascending-order compaction via wave32 ballot + 8-warp LDS scan (4 barriers/chunk) */
+	const uint32_t wave    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_waves = tg_size >> 5;
 	uint32_t eq_before  = 0u;
 	uint32_t sel_before = 0u;
-	for (uint32_t base = 0u; base < n_full_blocks; base += 256u) {
+	for (uint32_t base = 0u; base < n_full_blocks; base += tg_size) {
 		const uint32_t b     = base + tid;
 		const bool     valid = b < n_full_blocks;
-		const uint32_t key   = valid ? dsa_ordered_key(sc_row[b]) : 0u;
-		const uint32_t is_gt = (valid && key > prefix) ? 1u : 0u;
-		const uint32_t is_eq = (valid && key == prefix) ? 1u : 0u;
+		const uint32_t key   = valid ? cinder_ordered_float_key(sc_row[b]) : 0u;
+		const bool     is_gt = valid && key > prefix;
+		const bool     is_eq = valid && key == prefix;
 
-		sh_scan[tid] = is_eq;
-		__syncthreads();
-		for (uint32_t off = 1u; off < 256u; off <<= 1) {
-			const uint32_t v = (tid >= off) ? sh_scan[tid - off] : 0u;
-			__syncthreads();
-			sh_scan[tid] += v;
-			__syncthreads();
-		}
-		const uint32_t eq_ex    = sh_scan[tid] - is_eq;
-		const uint32_t eq_total = sh_scan[255];
-		__syncthreads();
+		uint32_t       eq_total = 0u;
+		const uint32_t eq_ex    = cinder_tg_excl_scan_bit(is_eq, sh_warp_tot, wave, lane, n_waves, eq_total);
 
-		const uint32_t take = (is_gt != 0u || (is_eq != 0u && (eq_before + eq_ex) < k_rem)) ? 1u : 0u;
-		sh_scan[tid] = take;
-		__syncthreads();
-		for (uint32_t off = 1u; off < 256u; off <<= 1) {
-			const uint32_t v = (tid >= off) ? sh_scan[tid - off] : 0u;
-			__syncthreads();
-			sh_scan[tid] += v;
-			__syncthreads();
-		}
-		const uint32_t sel_ex    = sh_scan[tid] - take;
-		const uint32_t sel_total = sh_scan[255];
-		__syncthreads();
+		const bool     take      = is_gt || (is_eq && (eq_before + eq_ex) < k_rem);
+		uint32_t       sel_total = 0u;
+		const uint32_t sel_ex    = cinder_tg_excl_scan_bit(take, sh_warp_tot, wave, lane, n_waves, sel_total);
 
-		if (take != 0u)
+		if (take)
 			dst[sel_before + sel_ex] = b;
 		eq_before  += eq_total;
 		sel_before += sel_total;
@@ -2565,6 +2550,27 @@ extern "C" __global__ __launch_bounds__(256) void qsa_select_blocks_ind(const fl
 	qsa_select_blocks_impl(q_idx, idx_k_pool, scores_buf, sel_blocks, sel_counts,
 			       n_tokens, d_step_args[DECODE_STEP_ARG_POS], idx_n_heads, idx_dim, kpool,
 			       top_k_tok, n_select_blocks, max_blocks, scale);
+}
+
+/* Map logical attended index u into its physical KV sequence position s. */
+static __device__ __forceinline__ uint32_t qsa_sparse_token_pos(uint32_t        u,
+								bool            is_dense,
+								uint32_t        sel_toks,
+								uint32_t        tail_start,
+								const uint32_t *my_blocks,
+								uint32_t        kpool,
+								bool            kpool_pow2,
+								uint32_t        kpool_shift,
+								uint32_t        kpool_mask)
+{
+	if (is_dense)
+		return u;
+	if (u < sel_toks) {
+		const uint32_t b = kpool_pow2 ? (u >> kpool_shift) : (u / kpool);
+		const uint32_t r = kpool_pow2 ? (u & kpool_mask) : (u % kpool);
+		return (kpool_pow2 ? (my_blocks[b] << kpool_shift) : (my_blocks[b] * kpool)) + r;
+	}
+	return tail_start + (u - sel_toks);
 }
 
 /*
@@ -2621,16 +2627,8 @@ static __device__ __forceinline__ void gqa_sparse_range_accum(const float    *qh
 		const bool f16_v = (kv_type_v == KV_TYPE_F16);
 
 		for (uint32_t u = u0 + warp; u < u1; u += n_warps) {
-			uint32_t s = u;
-			if (!is_dense) {
-				if (u < sel_toks) {
-					const uint32_t b = kpool_pow2 ? (u >> kpool_shift) : (u / kpool);
-					const uint32_t r = kpool_pow2 ? (u & kpool_mask) : (u % kpool);
-					s = (kpool_pow2 ? (my_blocks[b] << kpool_shift) : (my_blocks[b] * kpool)) + r;
-				} else {
-					s = tail_start + (u - sel_toks);
-				}
-			}
+			const uint32_t s = qsa_sparse_token_pos(u, is_dense, sel_toks, tail_start, my_blocks,
+								kpool, kpool_pow2, kpool_shift, kpool_mask);
 			const uint32_t phys       = slot_bt[s >> KV_BLOCK_SHIFT];
 			const uint32_t off_in_blk = s & (KV_BLOCK_SIZE - 1u);
 			const uint8_t *ks = k_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, k_row_bytes);
@@ -2686,16 +2684,8 @@ static __device__ __forceinline__ void gqa_sparse_range_accum(const float    *qh
 			my_o[i] = 0.0f;
 
 		for (uint32_t u = u0 + warp; u < u1; u += n_warps) {
-			uint32_t s = u;
-			if (!is_dense) {
-				if (u < sel_toks) {
-					const uint32_t b = kpool_pow2 ? (u >> kpool_shift) : (u / kpool);
-					const uint32_t r = kpool_pow2 ? (u & kpool_mask) : (u % kpool);
-					s = (kpool_pow2 ? (my_blocks[b] << kpool_shift) : (my_blocks[b] * kpool)) + r;
-				} else {
-					s = tail_start + (u - sel_toks);
-				}
-			}
+			const uint32_t s = qsa_sparse_token_pos(u, is_dense, sel_toks, tail_start, my_blocks,
+								kpool, kpool_pow2, kpool_shift, kpool_mask);
 			const uint32_t phys       = slot_bt[s >> KV_BLOCK_SHIFT];
 			const uint32_t off_in_blk = s & (KV_BLOCK_SIZE - 1u);
 			const uint8_t *ks = k_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, k_row_bytes);

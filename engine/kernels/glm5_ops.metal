@@ -46,7 +46,6 @@ constant uint KDA_CHUNK         = 32u;  /* WY chunk: one token per simdgroup lan
 constant uint KDA_MAX_HEAD_DIM  = 256u; /* 8 row elements per lane */
 constant uint KDA_ROWS_PER_TG   = 4u;   /* one value row per simdgroup */
 constant uint DSA_MAX_HEAD_DIM  = 512u;
-constant uint DSA_SELECT_BINS   = 256u;
 
 static_assert(KDA_CHUNK == 32u, "the KDA chunk is the simdgroup width");
 static_assert(KDA_MAX_HEAD_DIM == 8u * 32u, "KDA register tiles hold 8 row elements per lane");
@@ -67,25 +66,6 @@ inline float glm5_tg_sum(float v, threadgroup float *red, uint sg, uint lane, ui
 	for (uint i = 0u; i < n_sg; i++)
 		s += red[i];
 	return s;
-}
-
-/* Exclusive prefix sum of one value per thread in thread order; `total` receives the sum over the threadgroup. */
-inline uint glm5_tg_excl_scan(uint v, threadgroup uint *tot, uint sg, uint lane, uint n_sg, thread uint &total)
-{
-	const uint ex = simd_prefix_exclusive_sum(v);
-	const uint sg_total = simd_sum(v);
-	threadgroup_barrier(mem_flags::mem_threadgroup);
-	if (lane == 0u)
-		tot[sg] = sg_total;
-	threadgroup_barrier(mem_flags::mem_threadgroup);
-	uint off = 0u;
-	total = 0u;
-	for (uint i = 0u; i < n_sg; i++) {
-		if (i < sg)
-			off += tot[i];
-		total += tot[i];
-	}
-	return ex + off;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -955,13 +935,6 @@ kernel void dsa_pool_blocks(device const float      *idx      [[buffer(0)]],
 	}
 }
 
-/* Order-preserving float -> uint key (larger float, larger key). */
-inline uint dsa_float_key(float s)
-{
-	const uint b = as_type<uint>(s);
-	return ((b & 0x80000000u) != 0u) ? ~b : (b | 0x80000000u);
-}
-
 /*
  * dsa_select_blocks. Grid: (n_items, 1, 1) TGs, 256 threads.
  *   q_idx [n][n_heads][hd] (RoPE applied)   w_idx [n][n_heads] raw weights (times w_scale here)
@@ -1026,7 +999,7 @@ kernel void dsa_select_blocks(device const float           *q_idx     [[buffer(0
 	threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
 	/* 2. radix select of the keep_blocks-th largest key */
-	threadgroup atomic_uint hist[DSA_SELECT_BINS];
+	threadgroup atomic_uint hist[CINDER_SELECT_RADIX_BINS];
 	threadgroup uint pick[2];
 	threadgroup uint tot[32];
 	uint prefix = 0u;
@@ -1034,11 +1007,11 @@ kernel void dsa_select_blocks(device const float           *q_idx     [[buffer(0
 	uint k_rem  = p.keep_blocks;
 	for (uint pass = 0u; pass < 4u; pass++) {
 		const uint shift = 24u - 8u * pass;
-		for (uint i = tid; i < DSA_SELECT_BINS; i += tg_size)
+		for (uint i = tid; i < CINDER_SELECT_RADIX_BINS; i += tg_size)
 			atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
 		threadgroup_barrier(mem_flags::mem_threadgroup);
 		for (uint b = tid; b < np; b += tg_size) {
-			const uint key = dsa_float_key(sc[b]);
+			const uint key = cinder_ordered_float_key(sc[b]);
 			if ((key & mask) == prefix)
 				atomic_fetch_add_explicit(&hist[(key >> shift) & 0xFFu], 1u, memory_order_relaxed);
 		}
@@ -1046,7 +1019,7 @@ kernel void dsa_select_blocks(device const float           *q_idx     [[buffer(0
 		if (tid == 0u) {
 			uint cum = 0u;
 			uint dig = 0u;
-			for (int dg = int(DSA_SELECT_BINS) - 1; dg >= 0; dg--) {
+			for (int dg = int(CINDER_SELECT_RADIX_BINS) - 1; dg >= 0; dg--) {
 				const uint c = atomic_load_explicit(&hist[dg], memory_order_relaxed);
 				if (cum + c >= k_rem) {
 					dig = uint(dg);
@@ -1071,14 +1044,14 @@ kernel void dsa_select_blocks(device const float           *q_idx     [[buffer(0
 	for (uint base = 0u; base < np; base += tg_size) {
 		const uint b     = base + tid;
 		const bool valid = b < np;
-		const uint key   = valid ? dsa_float_key(sc[b]) : 0u;
+		const uint key   = valid ? cinder_ordered_float_key(sc[b]) : 0u;
 		const bool is_gt = valid && key > prefix;
 		const bool is_eq = valid && key == prefix;
 		uint eq_total = 0u;
-		const uint eq_ex = glm5_tg_excl_scan(is_eq ? 1u : 0u, tot, sg, lane, n_sg, eq_total);
+		const uint eq_ex = cinder_tg_excl_scan(is_eq ? 1u : 0u, tot, sg, lane, n_sg, eq_total);
 		const bool take  = is_gt || (is_eq && (eq_before + eq_ex) < k_rem);
 		uint sel_total = 0u;
-		const uint sel_ex = glm5_tg_excl_scan(take ? 1u : 0u, tot, sg, lane, n_sg, sel_total);
+		const uint sel_ex = cinder_tg_excl_scan(take ? 1u : 0u, tot, sg, lane, n_sg, sel_total);
 		if (take)
 			dst[sel_before + sel_ex] = b;
 		eq_before  += eq_total;

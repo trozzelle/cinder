@@ -23,6 +23,8 @@
 
 namespace cinder {
 
+class PleShardedTable;
+
 struct WeightLoadPlan {
 	uint32_t    layer_start = 0u;
 	uint32_t    layer_end   = 0u;
@@ -308,6 +310,13 @@ int load_conv1d_f32_from_store(const ModelStore *store,
 			       uint32_t channels,
 			       std::vector<uint8_t> &scratch,
 			       std::vector<float> &out);
+
+/* Materialize and validate a single or multi-shard PLE embedding table for host gathers. */
+int load_ple_sharded_table_from_store(const ModelStore &store,
+				      const ModelWeightManifest &manifest,
+				      uint64_t expected_head_dim,
+				      PleShardedTable &out_table,
+				      std::vector<std::vector<std::vector<uint8_t>>> &out_scratch);
 
 } /* namespace cinder */
 
