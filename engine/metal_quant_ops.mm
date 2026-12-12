@@ -16,6 +16,7 @@
 #include "metal_quant_fp4.h"
 #include "metal_quant_fitq.h"
 #include "kernels/metal_params.h"
+#include "quant_format.h"
 
 #include <cerrno>
 #include <cmath>
@@ -917,46 +918,19 @@ int ggml_encode_moe_grouped_gate_up_situ(const void *raw,
 /* Built-in handler 2: WeightFormat::MlxAffine (zero-copy 3-plane)            */
 /* -------------------------------------------------------------------------- */
 
-constexpr size_t kMlxVariants = 6u;
+constexpr size_t kMlxVariants = kMlxAffineBitVariants;
 
-/* Kernel-name suffix of every (bits, group_size) variant, in mlx_variant() order. */
+/* Kernel-name suffix of every bit-width variant, in mlx_affine_bits_variant() order. */
 const char *const kMlxVariantNames[kMlxVariants] = {
-	"mlx_q4_g32", "mlx_q4_g64", "mlx_q4_g128",
-	"mlx_q8_g32", "mlx_q8_g64", "mlx_q8_g128",
+	"mlx_q2", "mlx_q3", "mlx_q4", "mlx_q5", "mlx_q6", "mlx_q8",
 };
 
-/* Index into kMlxVariantNames for a (bits, group_size) pair, or -1 when unsupported. */
-int mlx_variant(uint32_t bits, uint32_t gs)
-{
-	const int b = (bits == 4u) ? 0 : ((bits == 8u) ? 3 : -1);
-	const int g = (gs == 32u) ? 0 : ((gs == 64u) ? 1 : ((gs == 128u) ? 2 : -1));
-	return (b < 0 || g < 0) ? -1 : (b + g);
-}
-
 struct MlxMetalState {
-	id<MTLComputePipelineState> pso_embed = nil;
-
-	id<MTLComputePipelineState> pso_matmul_q4_g32  = nil;
-	id<MTLComputePipelineState> pso_matmul_q4_g64  = nil;
-	id<MTLComputePipelineState> pso_matmul_q4_g128 = nil;
-	id<MTLComputePipelineState> pso_matmul_q8_g32  = nil;
-	id<MTLComputePipelineState> pso_matmul_q8_g64  = nil;
-	id<MTLComputePipelineState> pso_matmul_q8_g128 = nil;
-
-	id<MTLComputePipelineState> pso_moe_gu_q4_g32  = nil;
-	id<MTLComputePipelineState> pso_moe_gu_q4_g64  = nil;
-	id<MTLComputePipelineState> pso_moe_gu_q4_g128 = nil;
-	id<MTLComputePipelineState> pso_moe_gu_q8_g32  = nil;
-	id<MTLComputePipelineState> pso_moe_gu_q8_g64  = nil;
-	id<MTLComputePipelineState> pso_moe_gu_q8_g128 = nil;
-	id<MTLComputePipelineState> pso_moe_gu_generic = nil;
-
-	id<MTLComputePipelineState> pso_moe_down_q4_g32  = nil;
-	id<MTLComputePipelineState> pso_moe_down_q4_g64  = nil;
-	id<MTLComputePipelineState> pso_moe_down_q4_g128 = nil;
-	id<MTLComputePipelineState> pso_moe_down_q8_g32  = nil;
-	id<MTLComputePipelineState> pso_moe_down_q8_g64  = nil;
-	id<MTLComputePipelineState> pso_moe_down_q8_g128 = nil;
+	id<MTLComputePipelineState> pso_embed                  = nil;
+	id<MTLComputePipelineState> pso_moe_gu_generic         = nil;
+	id<MTLComputePipelineState> pso_matmul[kMlxVariants]   = {};
+	id<MTLComputePipelineState> pso_moe_gu[kMlxVariants]   = {};
+	id<MTLComputePipelineState> pso_moe_down[kMlxVariants] = {};
 
 	/* Matrix-core kernels: Metal 3.1 simdgroup_matrix and (optional) Metal 4 MPP */
 	MatrixCorePsoSet mma[kMlxVariants];
@@ -964,42 +938,17 @@ struct MlxMetalState {
 	bool             have_mpp = false;
 };
 
-struct MlxPsoSpec {
-	const char *name;
-	id<MTLComputePipelineState> MlxMetalState::*slot;
-};
-
-const MlxPsoSpec kMlxPsoSpecs[] = {
-	{"embed_lookup_mlx",                     &MlxMetalState::pso_embed},
-	{"matmul_mlx_q4_g32",                    &MlxMetalState::pso_matmul_q4_g32},
-	{"matmul_mlx_q4_g64",                    &MlxMetalState::pso_matmul_q4_g64},
-	{"matmul_mlx_q4_g128",                   &MlxMetalState::pso_matmul_q4_g128},
-	{"matmul_mlx_q8_g32",                    &MlxMetalState::pso_matmul_q8_g32},
-	{"matmul_mlx_q8_g64",                    &MlxMetalState::pso_matmul_q8_g64},
-	{"matmul_mlx_q8_g128",                   &MlxMetalState::pso_matmul_q8_g128},
-	{"moe_gate_up_swiglu_mlx_q4_g32",        &MlxMetalState::pso_moe_gu_q4_g32},
-	{"moe_gate_up_swiglu_mlx_q4_g64",        &MlxMetalState::pso_moe_gu_q4_g64},
-	{"moe_gate_up_swiglu_mlx_q4_g128",       &MlxMetalState::pso_moe_gu_q4_g128},
-	{"moe_gate_up_swiglu_mlx_q8_g32",        &MlxMetalState::pso_moe_gu_q8_g32},
-	{"moe_gate_up_swiglu_mlx_q8_g64",        &MlxMetalState::pso_moe_gu_q8_g64},
-	{"moe_gate_up_swiglu_mlx_q8_g128",       &MlxMetalState::pso_moe_gu_q8_g128},
-	{"moe_gate_up_swiglu_mlx_generic",       &MlxMetalState::pso_moe_gu_generic},
-	{"moe_down_weighted_reduce_mlx_q4_g32",  &MlxMetalState::pso_moe_down_q4_g32},
-	{"moe_down_weighted_reduce_mlx_q4_g64",  &MlxMetalState::pso_moe_down_q4_g64},
-	{"moe_down_weighted_reduce_mlx_q4_g128", &MlxMetalState::pso_moe_down_q4_g128},
-	{"moe_down_weighted_reduce_mlx_q8_g32",  &MlxMetalState::pso_moe_down_q8_g32},
-	{"moe_down_weighted_reduce_mlx_q8_g64",  &MlxMetalState::pso_moe_down_q8_g64},
-	{"moe_down_weighted_reduce_mlx_q8_g128", &MlxMetalState::pso_moe_down_q8_g128},
-};
-
 void mlx_release_pipelines(void *raw)
 {
 	auto *st = static_cast<MlxMetalState *>(raw);
 	if (!st)
 		return;
-	for (const auto &spec : kMlxPsoSpecs)
-		release_pso(st->*(spec.slot));
+	release_pso(st->pso_embed);
+	release_pso(st->pso_moe_gu_generic);
 	for (size_t v = 0u; v < kMlxVariants; v++) {
+		release_pso(st->pso_matmul[v]);
+		release_pso(st->pso_moe_gu[v]);
+		release_pso(st->pso_moe_down[v]);
 		st->mma[v].release();
 		st->mpp[v].release();
 	}
@@ -1015,15 +964,22 @@ int mlx_init_pipelines(void *raw,
 	if (!st || device == nil || library == nil)
 		return -EINVAL;
 	mlx_release_pipelines(st);
-	for (const auto &spec : kMlxPsoSpecs) {
-		st->*(spec.slot) = make_pso(device, library, spec.name);
-		if (st->*(spec.slot) == nil) {
-			mlx_release_pipelines(st);
-			return -EINVAL;
-		}
+	st->pso_embed          = make_pso(device, library, "embed_lookup_mlx");
+	st->pso_moe_gu_generic = make_pso(device, library, "moe_gate_up_swiglu_mlx_generic");
+	if (st->pso_embed == nil || st->pso_moe_gu_generic == nil) {
+		mlx_release_pipelines(st);
+		return -EINVAL;
 	}
 	for (size_t v = 0u; v < kMlxVariants; v++) {
-		if (!make_matrix_core_set(device, library, kMlxVariantNames[v], "mma", st->mma[v]) ||
+		char name[128];
+		std::snprintf(name, sizeof(name), "matmul_%s", kMlxVariantNames[v]);
+		st->pso_matmul[v] = make_pso(device, library, name);
+		std::snprintf(name, sizeof(name), "moe_gate_up_swiglu_%s", kMlxVariantNames[v]);
+		st->pso_moe_gu[v] = make_pso(device, library, name);
+		std::snprintf(name, sizeof(name), "moe_down_weighted_reduce_%s", kMlxVariantNames[v]);
+		st->pso_moe_down[v] = make_pso(device, library, name);
+		if (st->pso_matmul[v] == nil || st->pso_moe_gu[v] == nil || st->pso_moe_down[v] == nil ||
+		    !make_matrix_core_set(device, library, kMlxVariantNames[v], "mma", st->mma[v]) ||
 		    (metal4_library != nil &&
 		     !make_matrix_core_set(device, metal4_library, kMlxVariantNames[v], "mpp", st->mpp[v]))) {
 			mlx_release_pipelines(st);
@@ -1034,52 +990,10 @@ int mlx_init_pipelines(void *raw,
 	return 0;
 }
 
-id<MTLComputePipelineState> mlx_matmul_pso(const MlxMetalState *st, uint32_t bits, uint32_t gs)
-{
-	if (bits == 4u) {
-		if (gs == 32u)  return st->pso_matmul_q4_g32;
-		if (gs == 64u)  return st->pso_matmul_q4_g64;
-		if (gs == 128u) return st->pso_matmul_q4_g128;
-	} else if (bits == 8u) {
-		if (gs == 32u)  return st->pso_matmul_q8_g32;
-		if (gs == 64u)  return st->pso_matmul_q8_g64;
-		if (gs == 128u) return st->pso_matmul_q8_g128;
-	}
-	return nil;
-}
-
-id<MTLComputePipelineState> mlx_moe_gu_pso(const MlxMetalState *st, uint32_t bits, uint32_t gs)
-{
-	if (bits == 4u) {
-		if (gs == 32u)  return st->pso_moe_gu_q4_g32;
-		if (gs == 64u)  return st->pso_moe_gu_q4_g64;
-		if (gs == 128u) return st->pso_moe_gu_q4_g128;
-	} else if (bits == 8u) {
-		if (gs == 32u)  return st->pso_moe_gu_q8_g32;
-		if (gs == 64u)  return st->pso_moe_gu_q8_g64;
-		if (gs == 128u) return st->pso_moe_gu_q8_g128;
-	}
-	return nil;
-}
-
-id<MTLComputePipelineState> mlx_moe_down_pso(const MlxMetalState *st, uint32_t bits, uint32_t gs)
-{
-	if (bits == 4u) {
-		if (gs == 32u)  return st->pso_moe_down_q4_g32;
-		if (gs == 64u)  return st->pso_moe_down_q4_g64;
-		if (gs == 128u) return st->pso_moe_down_q4_g128;
-	} else if (bits == 8u) {
-		if (gs == 32u)  return st->pso_moe_down_q8_g32;
-		if (gs == 64u)  return st->pso_moe_down_q8_g64;
-		if (gs == 128u) return st->pso_moe_down_q8_g128;
-	}
-	return nil;
-}
-
 bool mlx_quant_params_valid(uint32_t bits, uint32_t gs, uint32_t K)
 {
-	return (bits == 4u || bits == 8u) &&
-	       (gs == 32u || gs == 64u || gs == 128u) &&
+	return mlx_affine_bits_supported(bits) &&
+	       mlx_affine_group_size_supported(gs) &&
 	       K > 0u && (K % gs) == 0u;
 }
 
@@ -1100,7 +1014,10 @@ bool mlx_planes_geometry_valid(uint32_t bits,
 	const uint64_t eb2 = static_cast<uint64_t>(plane_dtype_bytes(dtypes[2]));
 	if (eb0 == 0u || eb1 == 0u || eb2 == 0u)
 		return false;
-	const uint64_t expected_w_rb = static_cast<uint64_t>(K / (32u / bits)) * eb0;
+	uint64_t w_words = 0u;
+	if (!mlx_affine_row_words(K, bits, w_words))
+		return false;
+	const uint64_t expected_w_rb = w_words * eb0;
 	const uint64_t n_groups      = static_cast<uint64_t>(K / gs);
 	const uint64_t expected_s_rb = n_groups * eb1;
 	const uint64_t expected_b_rb = n_groups * eb2;
@@ -1113,8 +1030,8 @@ int mlx_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_
 {
 	if (wb.n_planes != 3u || K == 0u || R == 0u)
 		return -EINVAL;
-	if (!((wb.bits == 4u || wb.bits == 8u) &&
-	      (wb.group_size == 32u || wb.group_size == 64u || wb.group_size == 128u)))
+	if (!mlx_affine_bits_supported(wb.bits) ||
+	    !mlx_affine_group_size_supported(wb.group_size))
 		return -ENOTSUP;
 
 	PlaneDtype dtypes[kMaxWeightPlanes]{};
@@ -1128,7 +1045,6 @@ int mlx_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_
 	}
 	if (!mlx_planes_geometry_valid(wb.bits, wb.group_size, K, dtypes, row_bytes))
 		return -EINVAL;
-
 	if (is_expert) {
 		for (uint32_t p = 0u; p < 3u; p++) {
 			const uint64_t eb = static_cast<uint64_t>(plane_dtype_bytes(dtypes[p]));
@@ -1151,7 +1067,9 @@ int mlx_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_
 bool mlx_supports_weight(const void *raw, const MetalWeight &w)
 {
 	const auto *st = static_cast<const MlxMetalState *>(raw);
-	return st && w.format == WeightFormat::MlxAffine && w.n_planes == 3u &&
+	const int v = mlx_affine_bits_variant(w.bits);
+	return st && v >= 0 && st->pso_matmul[v] != nil &&
+	       w.format == WeightFormat::MlxAffine && w.n_planes == 3u &&
 	       w.plane_layouts[0] == PlaneLayout::RowMajor &&
 	       w.plane_layouts[1] == PlaneLayout::RowMajor &&
 	       w.plane_layouts[2] == PlaneLayout::RowMajor &&
@@ -1159,8 +1077,7 @@ bool mlx_supports_weight(const void *raw, const MetalWeight &w)
 	       w.tile_row_phase[1] == 0u &&
 	       w.tile_row_phase[2] == 0u &&
 	       w.bufs[0] != nil && w.bufs[1] != nil && w.bufs[2] != nil &&
-	       mlx_planes_geometry_valid(w.bits, w.group_size, w.K, w.plane_dtypes, w.row_bytes) &&
-	       mlx_matmul_pso(st, w.bits, w.group_size) != nil;
+	       mlx_planes_geometry_valid(w.bits, w.group_size, w.K, w.plane_dtypes, w.row_bytes);
 }
 
 bool mlx_supports_expert_weight(const void *raw, const MetalExpertWeight &w)
@@ -1168,8 +1085,8 @@ bool mlx_supports_expert_weight(const void *raw, const MetalExpertWeight &w)
 	const auto *st = static_cast<const MlxMetalState *>(raw);
 	if (!st || w.format != WeightFormat::MlxAffine)
 		return false;
-	if (mlx_moe_down_pso(st, w.bits, w.group_size) == nil ||
-	    mlx_moe_gu_pso(st, w.bits, w.group_size) == nil)
+	const int v = mlx_affine_bits_variant(w.bits);
+	if (v < 0 || st->pso_moe_down[v] == nil || st->pso_moe_gu[v] == nil)
 		return false;
 	if (w.n_planes != 3u || w.R == 0u ||
 	    w.plane_layouts[0] != PlaneLayout::RowMajor ||
@@ -1268,15 +1185,14 @@ int mlx_encode_matmul(const void *raw,
 	if (src != 0)
 		return src;
 
+	const int v = mlx_affine_bits_variant(w.bits);
+	if (v < 0)
+		return -ENOTSUP;
 	id<MTLComputePipelineState> pso = nil;
-	if (cls == KernelClass::Scalar) {
-		pso = mlx_matmul_pso(st, w.bits, w.group_size);
-	} else {
-		const int v = mlx_variant(w.bits, w.group_size);
-		if (v < 0)
-			return -ENOTSUP;
+	if (cls == KernelClass::Scalar)
+		pso = st->pso_matmul[v];
+	else
 		pso = ((cls == KernelClass::Mpp) ? st->mpp : st->mma)[v].matmul;
-	}
 	if (pso == nil)
 		return -ENOTSUP;
 
@@ -1290,8 +1206,7 @@ int mlx_encode_matmul(const void *raw,
 	p.scale_dtype = static_cast<uint32_t>(w.plane_dtypes[1]);
 	p.bias_dtype  = static_cast<uint32_t>(w.plane_dtypes[2]);
 	p.has_bias    = (bias != nil) ? 1u : 0u;
-	p.pad         = 0u;
-
+	p.group_size  = w.group_size;
 	[enc setComputePipelineState:pso];
 	[enc setBuffer:x offset:static_cast<NSUInteger>(x_byte_offset) atIndex:0];
 	[enc setBuffer:w.bufs[0] offset:0 atIndex:1];
@@ -1378,9 +1293,11 @@ int mlx_encode_moe_gate_up(const void *raw,
 	gp.up_group_size    = u_ref.group_size;
 	gp.pad              = 0u;
 
-	const bool same_quant = (gate_w.bits == u_ref.bits && gate_w.group_size == u_ref.group_size);
-	id<MTLComputePipelineState> pso = same_quant
-					  ? mlx_moe_gu_pso(st, gate_w.bits, gate_w.group_size)
+	const int v = mlx_affine_bits_variant(gate_w.bits);
+	if (v < 0)
+		return -ENOTSUP;
+	id<MTLComputePipelineState> pso = (gate_w.bits == u_ref.bits)
+					  ? st->pso_moe_gu[v]
 					  : st->pso_moe_gu_generic;
 	if (pso == nil)
 		return -ENOTSUP;
@@ -1429,7 +1346,10 @@ int mlx_encode_moe_down(const void *raw,
 	if (down_w.K != d_ff_exp || down_w.R < d_model)
 		return -EINVAL;
 
-	id<MTLComputePipelineState> pso = mlx_moe_down_pso(st, down_w.bits, down_w.group_size);
+	const int v = mlx_affine_bits_variant(down_w.bits);
+	if (v < 0)
+		return -ENOTSUP;
+	id<MTLComputePipelineState> pso = st->pso_moe_down[v];
 	if (pso == nil)
 		return -ENOTSUP;
 
@@ -1448,7 +1368,7 @@ int mlx_encode_moe_down(const void *raw,
 	dp.down_b_row_bytes = down_w.row_bytes[2];
 	dp.scale_dtype      = static_cast<uint32_t>(down_w.plane_dtypes[1]);
 	dp.bias_dtype       = static_cast<uint32_t>(down_w.plane_dtypes[2]);
-	dp.pad              = 0u;
+	dp.group_size       = down_w.group_size;
 
 	[enc setComputePipelineState:pso];
 	[enc setBuffer:moe_act offset:0 atIndex:0];
@@ -1613,10 +1533,11 @@ int mlx_encode_moe_grouped_gate_up(const void *raw,
 		? (static_cast<uint64_t>(gate_w.R) < 2ULL * static_cast<uint64_t>(d_ff_exp))
 		: (gate_w.R < d_ff_exp || u_ref.R < d_ff_exp))
 		return -EINVAL;
-	/* One tile loader decodes both gate and up: mixed quantization stays on the per-token path. */
-	if (gate_w.bits != u_ref.bits || gate_w.group_size != u_ref.group_size)
+	/* One kernel family decodes gate and up at matching bit width (group_size may differ);
+	 * mixed bit widths stay on the per-token path. */
+	if (gate_w.bits != u_ref.bits)
 		return -ENOTSUP;
-	const int v = mlx_variant(gate_w.bits, gate_w.group_size);
+	const int v = mlx_affine_bits_variant(gate_w.bits);
 	if (v < 0)
 		return -ENOTSUP;
 
@@ -1648,6 +1569,8 @@ int mlx_encode_moe_grouped_gate_up(const void *raw,
 	gp.up_b_row_bytes   = u_ref.row_bytes[2];
 	gp.up_scale_dtype   = static_cast<uint32_t>(u_ref.plane_dtypes[1]);
 	gp.up_bias_dtype    = static_cast<uint32_t>(u_ref.plane_dtypes[2]);
+	gp.gate_group_size  = gate_w.group_size;
+	gp.up_group_size    = u_ref.group_size;
 
 	[enc setComputePipelineState:set.gate_up];
 	[enc setBuffer:sorted_x offset:0 atIndex:0];
@@ -1685,7 +1608,7 @@ int mlx_encode_moe_grouped_down(const void *raw,
 		return -EINVAL;
 	if (down_w.K != d_ff_exp || down_w.R < d_model)
 		return -EINVAL;
-	const int v = mlx_variant(down_w.bits, down_w.group_size);
+	const int v = mlx_affine_bits_variant(down_w.bits);
 	if (v < 0)
 		return -ENOTSUP;
 
@@ -1708,6 +1631,7 @@ int mlx_encode_moe_grouped_down(const void *raw,
 	gp.gate_b_row_bytes = down_w.row_bytes[2];
 	gp.gate_scale_dtype = static_cast<uint32_t>(down_w.plane_dtypes[1]);
 	gp.gate_bias_dtype  = static_cast<uint32_t>(down_w.plane_dtypes[2]);
+	gp.gate_group_size  = down_w.group_size;
 
 	[enc setComputePipelineState:set.down];
 	[enc setBuffer:sorted_act offset:0 atIndex:0];
@@ -1719,6 +1643,39 @@ int mlx_encode_moe_grouped_down(const void *raw,
 	[enc setBytes:&gp length:sizeof(gp) atIndex:6];
 	dispatch_grouped(enc, indirect_args, offsetof(MetalMoeIndirectArgs, down));
 	return 0;
+}
+
+bool mlx_supports_grouped_moe_layer(const void *raw,
+				    const MetalExpertWeight &gate_w,
+				    const MetalExpertWeight &up_w,
+				    bool fused_gate_up,
+				    const MetalExpertWeight &down_w,
+				    uint32_t /*max_sorted_rows*/)
+{
+	const auto *st = static_cast<const MlxMetalState *>(raw);
+	if (!st)
+		return false;
+	const MetalExpertWeight &u_ref = fused_gate_up ? gate_w : up_w;
+	if (!mlx_supports_expert_weight(raw, gate_w) ||
+	    (!fused_gate_up && !mlx_supports_expert_weight(raw, u_ref)) ||
+	    !mlx_supports_expert_weight(raw, down_w))
+		return false;
+	if (gate_w.n_experts == 0u || down_w.n_experts == 0u ||
+	    u_ref.n_experts != gate_w.n_experts || down_w.n_experts != gate_w.n_experts)
+		return false;
+	if (!fused_gate_up && (u_ref.K != gate_w.K || u_ref.R != gate_w.R))
+		return false;
+	const uint32_t d_ff_exp = fused_gate_up ? (gate_w.R / 2u) : gate_w.R;
+	if (d_ff_exp == 0u || (fused_gate_up && (gate_w.R & 1u) != 0u) ||
+	    down_w.K != d_ff_exp || down_w.R < gate_w.K)
+		return false;
+	if (gate_w.bits != u_ref.bits)
+		return false;
+	const int gv = mlx_affine_bits_variant(gate_w.bits);
+	const int dv = mlx_affine_bits_variant(down_w.bits);
+	return gv >= 0 && dv >= 0 &&
+	       st->mma[gv].gate_up != nil && st->mma[dv].down != nil &&
+	       (!st->have_mpp || (st->mpp[gv].gate_up != nil && st->mpp[dv].down != nil));
 }
 
 const MetalQuantOps kGgmlMetalOps = {
@@ -1753,6 +1710,9 @@ const MetalQuantOps kMlxMetalOps = {
 	&mlx_encode_moe_down,
 	&mlx_encode_moe_grouped_gate_up,
 	&mlx_encode_moe_grouped_down,
+	nullptr, /* encode_moe_gate_up_situ */
+	nullptr, /* encode_moe_grouped_gate_up_situ */
+	&mlx_supports_grouped_moe_layer,
 };
 
 /* -------------------------------------------------------------------------- */

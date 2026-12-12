@@ -1831,6 +1831,27 @@ void test_mlx_affine_mixed_precision_and_loader_edge_cases()
 			if (std::fabs(v) > 1e-6f) any_nz = true;
 		}
 		CHECK(any_nz, "mixed-precision CPU logits must be non-trivial");
+#ifndef CINDER_MLX_TEST_CPU_ONLY
+		auto mtl = create_metal_backend(nullptr);
+		CHECK(mtl && mtl->load_model(*store, mcfg, 0u, 1u, true, true) == 0 &&
+		      mtl->alloc_state(32u) == 0, "metal load mixed-precision model");
+		std::vector<float> mtl_logits(V, 0.0f);
+		CHECK(mtl->embed_tokens(toks, 4u) == 0 &&
+		      mtl->run_layer_range(0u, 1u, 0u, 4u) == 0 &&
+		      mtl->final_norm_and_lm_head(4u, true, mtl_logits.data()) == 0 &&
+		      mtl->sync() == 0,
+		      "metal forward on 2/3/5/6/8-bit mixed-precision model");
+		float max_abs = 0.0f;
+		uint32_t cpu_argmax = 0u, mtl_argmax = 0u;
+		for (uint32_t i = 0u; i < V; i++) {
+			CHECK(std::isfinite(mtl_logits[i]), "mixed-precision Metal logit must be finite");
+			max_abs = std::max(max_abs, std::fabs(logits[i] - mtl_logits[i]));
+			if (logits[i] > logits[cpu_argmax]) cpu_argmax = i;
+			if (mtl_logits[i] > mtl_logits[mtl_argmax]) mtl_argmax = i;
+		}
+		CHECK(max_abs < 5e-3f, "mixed-precision Metal vs CPU max_abs >= 5e-3");
+		CHECK(cpu_argmax == mtl_argmax, "mixed-precision Metal vs CPU argmax mismatch");
+#endif
 	}
 
 	/* 2. Collision disambiguation without per-module overrides via canonical exp_in */
