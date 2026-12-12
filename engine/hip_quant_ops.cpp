@@ -16,6 +16,8 @@
 #include "quant_format.h"
 
 #include <cerrno>
+#include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <limits>
 
@@ -187,11 +189,15 @@ bool ggml_weight_planes_valid(const HipWeight &w)
 
 bool ggml_expert_planes_valid(const HipExpertWeight &w)
 {
-	if (!w.valid() || (w.format_flags & ~kGgmlKnownFlagsMask) != 0u ||
-	    w.plane_layouts[0] != PlaneLayout::RowMajor)
+	if (w.format != WeightFormat::GgmlBlock ||
+	    (w.format_flags & ~kGgmlKnownFlagsMask) != 0u ||
+	    w.plane_layouts[0] != PlaneLayout::RowMajor ||
+	    w.K == 0u || w.R == 0u || w.row_bytes[0] == 0u)
 		return false;
 	const bool has_gs = ggml_has_global_scale(w.format_flags);
 	if (w.n_planes != (has_gs ? 2u : 1u))
+		return false;
+	if (w.n_local > 0u && !w.bufs[0])
 		return false;
 	if (has_gs) {
 		if ((w.n_local > 0u && !w.bufs[1]) ||
@@ -285,6 +291,7 @@ int ggml_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is
 	const size_t min_rb = ggml_row_nbytes(wb.ggml_type, K);
 	if (min_rb == 0u || wb.planes[0].row_bytes < min_rb)
 		return -EINVAL;
+	uint64_t exp0_stride = 0u;
 	if (is_expert) {
 		uint64_t min_str = 0u;
 		if (__builtin_mul_overflow(static_cast<uint64_t>(R),
@@ -293,6 +300,7 @@ int ggml_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is
 			return -EINVAL;
 		if (wb.planes[0].expert_stride != 0u && wb.planes[0].expert_stride < min_str)
 			return -EINVAL;
+		exp0_stride = (wb.planes[0].expert_stride != 0u) ? wb.planes[0].expert_stride : min_str;
 	}
 	if (has_gs) {
 		const WeightPlane &sp = wb.planes[1];
@@ -312,8 +320,29 @@ int ggml_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is
 			} else if (sp.expert_stride == 4u) {
 				if ((sp.nbytes % 4u) != 0u)
 					return -EINVAL;
+				if (wb.planes[0].nbytes > 0u) {
+					if (wb.planes[0].nbytes < exp0_stride ||
+					    (wb.planes[0].nbytes % exp0_stride) != 0u)
+						return -EINVAL;
+					const uint64_t n_exp = wb.planes[0].nbytes / exp0_stride;
+					uint64_t need_s = 0u;
+					if (__builtin_mul_overflow(n_exp, 4ull, &need_s) ||
+					    static_cast<uint64_t>(sp.nbytes) != need_s)
+						return -EINVAL;
+				}
 			} else {
 				return -EINVAL;
+			}
+		}
+		if (wb.materialized) {
+			if (!sp.data)
+				return -EINVAL;
+			const size_t count = sp.nbytes / sizeof(float);
+			for (size_t i = 0u; i < count; i++) {
+				float v = 0.0f;
+				std::memcpy(&v, sp.data + i * sizeof(float), sizeof(float));
+				if (!std::isfinite(v))
+					return -EINVAL;
 			}
 		}
 	}
@@ -478,6 +507,10 @@ int ggml_launch_moe_gate_up(const void *state,
 		return -EINVAL;
 	if (!ggml_type_is_pure(gate.type) || !ggml_type_is_pure(u_ref.type))
 		return -ENOTSUP;
+	if (exp_start >= exp_end)
+		return 0;
+	if (gate.n_local < (exp_end - exp_start) || u_ref.n_local < (exp_end - exp_start))
+		return -EINVAL;
 
 	void    *g_buf  = gate.bufs[0];
 	void    *u_buf  = u_ref.bufs[0];
@@ -548,6 +581,10 @@ int ggml_launch_moe_gate_up_situ(const void *state,
 		return -EINVAL;
 	if (!ggml_type_is_pure(gate_up.type))
 		return -ENOTSUP;
+	if (exp_start >= exp_end)
+		return 0;
+	if (gate_up.n_local < (exp_end - exp_start))
+		return -EINVAL;
 	const int     ti = ggml_type_index(gate_up.type);
 	hipFunction_t fn = (ti >= 0) ? st.fn_moe_gu_situ[ti] : nullptr;
 	if (!fn)
@@ -591,11 +628,13 @@ int ggml_launch_moe_down(const void *state,
 	const auto &st = *static_cast<const GgmlHipState *>(state);
 	if (!ggml_expert_planes_valid(down))
 		return -EINVAL;
+	if (exp_start < exp_end && down.n_local < (exp_end - exp_start))
+		return -EINVAL;
 	hipFunction_t fn = ggml_moe_dn_fn(st, down.type);
 	if (!fn)
 		return -EINVAL;
 
-	void    *dw     = down.bufs[0];
+	void    *dw     = down.bufs[0] ? down.bufs[0] : lc.dummy_buf;
 	uint32_t drb    = down.row_bytes[0];
 	uint64_t dstr   = down.expert_stride[0];
 	void    *d_gs   = ggml_gscale_ptr(down, lc.dummy_buf);
@@ -633,7 +672,8 @@ int ggml_launch_moe_grouped_gate_up(const void *state,
 		return -ENOTSUP;
 	const auto &st = *static_cast<const GgmlHipState *>(state);
 	const HipExpertWeight &u_ref = fused_gate_up ? gate : up;
-	if (!ggml_expert_planes_valid(gate) || !ggml_expert_planes_valid(u_ref))
+	if (!ggml_expert_planes_valid(gate) || !ggml_expert_planes_valid(u_ref) ||
+	    gate.n_local == 0u || u_ref.n_local == 0u)
 		return -EINVAL;
 	if (!ggml_type_is_pure(gate.type) || !ggml_type_is_pure(u_ref.type))
 		return -ENOTSUP;
@@ -688,8 +728,9 @@ int ggml_launch_moe_grouped_gate_up_situ(const void *state,
 	if (!grouped_moe_path_ok(lc))
 		return -ENOTSUP;
 	const auto &st = *static_cast<const GgmlHipState *>(state);
-	if (!ggml_expert_planes_valid(gate_up) || gate_up.K != d_model ||
-	    gate_up.R != 2u * d_ff_exp || !(beta > 0.0f) || !(linear_beta > 0.0f))
+	if (!ggml_expert_planes_valid(gate_up) || gate_up.n_local == 0u ||
+	    gate_up.K != d_model || gate_up.R != 2u * d_ff_exp ||
+	    !(beta > 0.0f) || !(linear_beta > 0.0f))
 		return -EINVAL;
 	if (!ggml_type_is_pure(gate_up.type))
 		return -ENOTSUP;
@@ -732,7 +773,7 @@ int ggml_launch_moe_grouped_down(const void *state,
 	if (!grouped_moe_path_ok(lc))
 		return -ENOTSUP;
 	const auto &st = *static_cast<const GgmlHipState *>(state);
-	if (!ggml_expert_planes_valid(down))
+	if (!ggml_expert_planes_valid(down) || down.n_local == 0u)
 		return -EINVAL;
 	const int     ti = ggml_type_index(down.type);
 	hipFunction_t fn = (ti >= 0) ? st.fn_moe_dn_wmma[ti] : nullptr;
