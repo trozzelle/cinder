@@ -193,14 +193,16 @@ int cmd_version(const InstallPaths &paths, const std::vector<std::string> &args)
 	}
 
 	const std::string ver = read_cinder_version(paths);
+	const std::string build_id = cinder_build_id();
 	const std::string macrdna_pfx = find_macrdna_prefix();
 
 	if (json_out) {
 		JsonValue root = JsonValue::make_object();
 		root["version"] = ver;
-		root["layout"]  = (paths.mode == LayoutMode::Installed) ? "installed" : "in-tree";
-		root["root"]    = paths.root;
-		root["exe"]     = paths.exe_path;
+		root["build_id"] = build_id;
+		root["layout"] = (paths.mode == LayoutMode::Installed) ? "installed" : "in-tree";
+		root["root"] = paths.root;
+		root["exe"] = paths.exe_path;
 		JsonValue runtimes = JsonValue::make_array();
 		InstallManifest manifest;
 		if (!paths.manifest_path.empty() &&
@@ -221,10 +223,8 @@ int cmd_version(const InstallPaths &paths, const std::vector<std::string> &args)
 		return 0;
 	}
 
-	std::printf("cinder %s (%s: %s)\n",
-		    ver.c_str(),
-		    paths.mode == LayoutMode::Installed ? "prefix" : "in-tree",
-		    paths.root.c_str());
+	std::printf("cinder %s (build %s, %s: %s)\n", ver.c_str(), build_id.c_str(),
+	            paths.mode == LayoutMode::Installed ? "prefix" : "in-tree", paths.root.c_str());
 	if (!macrdna_pfx.empty())
 		std::printf("macrdna: %s\n", macrdna_pfx.c_str());
 	return 0;

@@ -330,7 +330,7 @@ if [ "$NO_SYMLINK" -eq 0 ]; then
     *":${BIN_DIR}:"*) ;;
     *)
       printf '\nAdd %s to your PATH (for zsh, add to ~/.zshrc):\n' "$BIN_DIR"
-      printf '  export PATH="%s:$PATH"\n' "$BIN_DIR"
+      printf '  export PATH="%s:$%s"\n' "$BIN_DIR" "PATH"
       ;;
   esac
 else

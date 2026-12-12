@@ -49,18 +49,24 @@ def default_macrdna_stat_bin() -> str:
         probed = _run(probe_cmd, timeout=1.0).strip()
         if probed:
             prefixes.append(Path(probed))
-    prefixes.extend([
-        Path.home() / ".local" / "macrdna",
-        Path("/opt/macrdna"),
-        Path("/opt/homebrew/opt/macrdna/libexec"),
-        Path("/usr/local/opt/macrdna/libexec"),
-    ])
+    prefixes.extend(
+        [
+            Path.home() / ".local" / "macrdna",
+            Path("/opt/macrdna"),
+            Path("/opt/homebrew/opt/macrdna/libexec"),
+            Path("/usr/local/opt/macrdna/libexec"),
+        ]
+    )
     for pfx in prefixes:
         cand = pfx / "bin" / "macrdna-stat"
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
     found = shutil.which("macrdna-stat")
-    return found if found else str(Path.home() / ".local" / "macrdna" / "bin" / "macrdna-stat")
+    return (
+        found
+        if found
+        else str(Path.home() / ".local" / "macrdna" / "bin" / "macrdna-stat")
+    )
 
 
 # Backward-compatible alias for tests/callers.
@@ -73,7 +79,9 @@ DEFAULT_LOOM_URL = "http://127.0.0.1:18080"
 
 def _run(cmd: list[str], timeout: float = 4.0) -> str:
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, check=False
+        )
         return proc.stdout if proc.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -102,7 +110,9 @@ def parse_vm_stat(vm_text: str, total_mem_bytes: int) -> float:
 
 
 def parse_cpu_top(top_text: str) -> float:
-    matches = re.findall(r"CPU usage:\s+([0-9.]+)%\s+user,\s+([0-9.]+)%\s+sys", top_text)
+    matches = re.findall(
+        r"CPU usage:\s+([0-9.]+)%\s+user,\s+([0-9.]+)%\s+sys", top_text
+    )
     if not matches:
         return 0.0
     user_pct, sys_pct = matches[-1]
@@ -170,7 +180,9 @@ def _tb_marker_window(tb_text: str, idx: int, radius: int = 200) -> str:
     header_line = lines[start_i]
     has_section_header = is_cur_header or header_line.strip().endswith(":")
     header_indent = (
-        len(header_line) - len(header_line.lstrip()) if has_section_header else cur_indent
+        len(header_line) - len(header_line.lstrip())
+        if has_section_header
+        else cur_indent
     )
     stop_on_any = is_cur_header or header_indent < cur_indent
 
@@ -205,7 +217,9 @@ def parse_tb_and_pcie(tb_text: str, pci_text: str) -> dict[str, Any]:
                 window = _tb_marker_window(tb_text, idx, radius=200)
                 if skip_idle and "No device connected" in window:
                     continue
-                m = re.search(r"Speed:\s*(?:Up to\s+)?([0-9]+(?:\.[0-9]+)?\s*Gb/s)", window)
+                m = re.search(
+                    r"Speed:\s*(?:Up to\s+)?([0-9]+(?:\.[0-9]+)?\s*Gb/s)", window
+                )
                 tb_speed = m.group(1) if m else "TB5"
             if tb_speed:
                 break
@@ -213,7 +227,10 @@ def parse_tb_and_pcie(tb_text: str, pci_text: str) -> dict[str, Any]:
             break
 
     pcie_dev = ""
-    if re.search(r"\b0x7551\b", pci_text, re.IGNORECASE) or "Radeon AI PRO R9700" in pci_text:
+    if (
+        re.search(r"\b0x7551\b", pci_text, re.IGNORECASE)
+        or "Radeon AI PRO R9700" in pci_text
+    ):
         pcie_dev = "Radeon R9700"
     elif re.search(r"\b0x7550\b", pci_text, re.IGNORECASE):
         pcie_dev = "Radeon RX 9070"
@@ -359,7 +376,10 @@ class LoomMetricsTracker:
                 self._last_nonzero_ts = now
             elif active_reqs > 0 and self._last_nonzero_tok_s > 0:
                 tok_s = self._last_nonzero_tok_s
-            elif self._last_nonzero_tok_s > 0 and (now - self._last_nonzero_ts) <= self.tok_hold_s:
+            elif (
+                self._last_nonzero_tok_s > 0
+                and (now - self._last_nonzero_ts) <= self.tok_hold_s
+            ):
                 tok_s = self._last_nonzero_tok_s
             else:
                 self._last_nonzero_tok_s = 0.0
@@ -369,7 +389,9 @@ class LoomMetricsTracker:
         self._prev_req_dur_sum = req_dur_sum
         return tok_s
 
-    def update(self, status_obj: Any, prom_text: str | None, now: float) -> dict[str, Any]:
+    def update(
+        self, status_obj: Any, prom_text: str | None, now: float
+    ) -> dict[str, Any]:
         valid_models: list[Any] | None = None
         if isinstance(status_obj, dict) and isinstance(status_obj.get("data"), list):
             models = status_obj["data"]
@@ -463,7 +485,9 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def _refuse(self, req, fp, code, msg, headers):
         if fp is not None:
             fp.close()
-        raise urllib.error.HTTPError(req.full_url, code, f"Redirect refused: {msg}", headers, None)
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"Redirect refused: {msg}", headers, None
+        )
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         self._refuse(req, fp, code, msg, headers)
@@ -482,7 +506,9 @@ def _dns_worker() -> None:
         hostname, port, fut = _DNS_QUEUE.get()
         key = (hostname, port)
         try:
-            infos = socket.getaddrinfo(hostname, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(
+                hostname, port, socket.AF_UNSPEC, socket.SOCK_STREAM
+            )
             if not infos:
                 raise socket.gaierror(f"No address info for {hostname}")
             ip = ""
@@ -534,7 +560,9 @@ def _validate_base_url(url: str, label: str = "URL") -> str:
     cleaned = url.strip().rstrip("/")
     parsed = urllib.parse.urlparse(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError(f"Invalid {label} (must use http:// or https:// with a host): {url!r}")
+        raise ValueError(
+            f"Invalid {label} (must use http:// or https:// with a host): {url!r}"
+        )
     _ = parsed.port
     return cleaned
 
@@ -569,9 +597,13 @@ def _resolve_host_bounded(hostname: str, port: int, timeout: float = 1.5) -> str
 class DockPoster:
     """HTTP poster to Negent Console with automatic primary -> fallback failover."""
 
-    def __init__(self, primary: str, fallback: str = "", token: str = "", timeout: float = 2.0):
+    def __init__(
+        self, primary: str, fallback: str = "", token: str = "", timeout: float = 2.0
+    ):
         self.primary = _validate_base_url(primary, label="dock URL")
-        self.fallback = _validate_base_url(fallback, label="dock URL") if fallback.strip() else ""
+        self.fallback = (
+            _validate_base_url(fallback, label="dock URL") if fallback.strip() else ""
+        )
         self._parsed_urls: dict[str, urllib.parse.ParseResult] = {
             self.primary: urllib.parse.urlparse(self.primary),
         }
@@ -585,7 +617,9 @@ class DockPoster:
     def _post_url(self, base_url: str, body: dict[str, Any]) -> dict[str, Any]:
         parsed = self._parsed_urls.get(base_url)
         if parsed is None:
-            parsed = urllib.parse.urlparse(_validate_base_url(base_url, label="dock URL"))
+            parsed = urllib.parse.urlparse(
+                _validate_base_url(base_url, label="dock URL")
+            )
         scheme = parsed.scheme
         host = parsed.hostname or ""
         default_port = 443 if scheme == "https" else 80
@@ -594,11 +628,19 @@ class DockPoster:
 
         host_label = _format_host_for_url(host)
         # Keep original hostname intact for HTTPS so TLS SNI and certificate validation work.
-        connect_label = host_label if scheme == "https" else _format_host_for_url(resolved_ip)
+        connect_label = (
+            host_label if scheme == "https" else _format_host_for_url(resolved_ip)
+        )
         netloc = f"{connect_label}:{port}" if parsed.port else connect_label
-        target_url = urllib.parse.urlunparse((scheme, netloc, "/api/v1/metrics", "", "", ""))
+        target_url = urllib.parse.urlunparse(
+            (scheme, netloc, "/api/v1/metrics", "", "", "")
+        )
 
-        host_header = f"{host_label}:{port}" if (parsed.port and parsed.port != default_port) else host_label
+        host_header = (
+            f"{host_label}:{port}"
+            if (parsed.port and parsed.port != default_port)
+            else host_label
+        )
         headers = {
             "Content-Type": "application/json",
             "Host": host_header,
@@ -614,7 +656,9 @@ class DockPoster:
         with _DOCK_OPENER.open(req, timeout=self.timeout) as resp:
             return json.loads(resp.read(_MAX_DOCK_RESP_BYTES).decode("utf-8"))
 
-    def push(self, metrics: dict[str, Any], ttl_s: int = 10) -> tuple[dict[str, Any], str]:
+    def push(
+        self, metrics: dict[str, Any], ttl_s: int = 10
+    ) -> tuple[dict[str, Any], str]:
         body = {"ttl_s": ttl_s, "metrics": metrics}
         now = time.monotonic()
         # Periodically retry primary (e.g. mDNS hostname) when running on fallback IP,
@@ -638,9 +682,19 @@ class DockPoster:
                     self._last_primary_retry = now
                 self._active_url = url
                 return res, url
-            except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError) as exc:
+            except (
+                urllib.error.URLError,
+                http.client.HTTPException,
+                OSError,
+                TimeoutError,
+                ValueError,
+            ) as exc:
                 last_err = exc
-        raise last_err if last_err is not None else RuntimeError("No dock hosts configured")
+        raise (
+            last_err
+            if last_err is not None
+            else RuntimeError("No dock hosts configured")
+        )
 
 
 def _http_get_text(url: str, timeout: float = 1.5) -> str | None:
@@ -664,7 +718,9 @@ class CinderDockCollector:
         self.cinder_stat_bin = cinder_stat_bin
         self.cinder_socket = cinder_socket
         self.loom_url = (
-            _validate_base_url(loom_url, label="loom URL") if (loom_url and loom_url.strip()) else None
+            _validate_base_url(loom_url, label="loom URL")
+            if (loom_url and loom_url.strip())
+            else None
         )
         self.volume = volume
         self.topology_refresh_s = topology_refresh_s
@@ -676,7 +732,10 @@ class CinderDockCollector:
 
     def sample(self) -> dict[str, Any]:
         now = time.monotonic()
-        if self._last_topo is None or (now - self._last_topo) >= self.topology_refresh_s:
+        if (
+            self._last_topo is None
+            or (now - self._last_topo) >= self.topology_refresh_s
+        ):
             tb_txt = _run(["system_profiler", "SPThunderboltDataType"], timeout=6.0)
             pci_txt = _run(["system_profiler", "SPPCIDataType"], timeout=6.0)
             self._topo_cache = parse_tb_and_pcie(tb_txt, pci_txt)
@@ -684,8 +743,12 @@ class CinderDockCollector:
 
         metrics: dict[str, Any] = dict(self._topo_cache)
         metrics["host.mem_pct"] = parse_vm_stat(_run(["vm_stat"]), self.total_mem_bytes)
-        metrics["host.cpu_pct"] = parse_cpu_top(_run(["top", "-l", "2", "-n", "0", "-s", "0"], timeout=5.0))
-        metrics["host.disk_io_mbs"] = parse_iostat_mbs(_run(["iostat", "-d", "-c", "2", "-w", "1"], timeout=4.0))
+        metrics["host.cpu_pct"] = parse_cpu_top(
+            _run(["top", "-l", "2", "-n", "0", "-s", "0"], timeout=5.0)
+        )
+        metrics["host.disk_io_mbs"] = parse_iostat_mbs(
+            _run(["iostat", "-d", "-c", "2", "-w", "1"], timeout=4.0)
+        )
 
         vol_name, free_gb = parse_df_volume(_run(["df", "-Pk"]), self.volume)
         if vol_name:
@@ -693,7 +756,10 @@ class CinderDockCollector:
             metrics["host.disk_free_gb"] = free_gb
 
         if self.cinder_stat_bin and os.path.exists(self.cinder_stat_bin):
-            raw = _run([self.cinder_stat_bin, "--socket", self.cinder_socket, "--json"], timeout=3.0)
+            raw = _run(
+                [self.cinder_stat_bin, "--socket", self.cinder_socket, "--json"],
+                timeout=3.0,
+            )
             cinder_m = parse_cinder_stat_json(raw)
             metrics.update(cinder_m)
             if cinder_m and "host.pcie_dev" not in metrics:
@@ -716,21 +782,42 @@ class CinderDockCollector:
 
 
 def main(argv=None) -> None:
-    p = argparse.ArgumentParser(description="macOS + macrdna R9700 + cinder-serve telemetry agent for Negent Dockr.")
+    p = argparse.ArgumentParser(
+        description="macOS + macrdna R9700 + cinder-serve telemetry agent for Negent Dockr."
+    )
     p.add_argument("--host", default=os.environ.get("NEGENT_HOST", DEFAULT_HOST))
-    p.add_argument("--fallback-host", default=os.environ.get("NEGENT_FALLBACK_HOST", ""))
+    p.add_argument(
+        "--fallback-host", default=os.environ.get("NEGENT_FALLBACK_HOST", "")
+    )
     p.add_argument("--token", default=os.environ.get("NEGENT_TOKEN", ""))
     p.add_argument(
         "--socket",
-        default=os.environ.get("MACRDNA_SOCKET") or os.environ.get("CINDER_SOCKET") or DEFAULT_SOCKET,
+        default=os.environ.get("MACRDNA_SOCKET")
+        or os.environ.get("CINDER_SOCKET")
+        or DEFAULT_SOCKET,
     )
-    p.add_argument("--macrdna-stat", "--cinder-stat", dest="cinder_stat", default=default_macrdna_stat_bin())
-    p.add_argument("--loom-url", default=os.environ.get("CINDER_LOOM_URL", DEFAULT_LOOM_URL))
+    p.add_argument(
+        "--macrdna-stat",
+        "--cinder-stat",
+        dest="cinder_stat",
+        default=default_macrdna_stat_bin(),
+    )
+    p.add_argument(
+        "--loom-url", default=os.environ.get("CINDER_LOOM_URL", DEFAULT_LOOM_URL)
+    )
     p.add_argument("--interval", type=int, default=2, help="Push interval in seconds")
     p.add_argument("--ttl", type=int, default=10, help="Metric TTL in seconds")
-    p.add_argument("--volume", default=None, help="Specific /Volumes/<name> mount to monitor")
-    p.add_argument("--once", action="store_true", help="Collect and push one sample, then exit")
-    p.add_argument("--dry-run", action="store_true", help="Print collected metrics JSON without pushing")
+    p.add_argument(
+        "--volume", default=None, help="Specific /Volumes/<name> mount to monitor"
+    )
+    p.add_argument(
+        "--once", action="store_true", help="Collect and push one sample, then exit"
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print collected metrics JSON without pushing",
+    )
     args = p.parse_args(argv)
 
     collector = CinderDockCollector(
@@ -754,16 +841,26 @@ def main(argv=None) -> None:
             else:
                 res, used_url = poster.push(metrics, ttl_s=args.ttl)
                 if used_url != last_logged_url:
-                    print(f"[cinder-dock-agent] pushing telemetry to {used_url}", flush=True)
+                    print(
+                        f"[cinder-dock-agent] pushing telemetry to {used_url}",
+                        flush=True,
+                    )
                     last_logged_url = used_url
                 if args.once:
-                    print(json.dumps({"url": used_url, "metrics": metrics, "response": res}, indent=2))
+                    print(
+                        json.dumps(
+                            {"url": used_url, "metrics": metrics, "response": res},
+                            indent=2,
+                        )
+                    )
                     return
             backoff = float(max(1, args.interval))
         except Exception as exc:
             if args.once:
                 raise
-            print(f"[cinder-dock-agent] push warning: {exc}", file=sys.stderr, flush=True)
+            print(
+                f"[cinder-dock-agent] push warning: {exc}", file=sys.stderr, flush=True
+            )
             backoff = min(30.0, backoff * 2.0)
         next_tick = tick_start + backoff
         sleep_s = next_tick - time.monotonic()

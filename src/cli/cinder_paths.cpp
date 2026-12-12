@@ -489,6 +489,15 @@ std::string read_cinder_version(const InstallPaths &p)
 #endif
 }
 
+std::string cinder_build_id()
+{
+#ifdef CINDER_BUILD_ID
+	return std::string(CINDER_BUILD_ID);
+#else
+	return "nogit";
+#endif
+}
+
 std::string default_socket_path()
 {
 	if (const char *env = std::getenv("MACRDNA_SOCKET"); env && env[0] != '\0')

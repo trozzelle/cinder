@@ -1,0 +1,17 @@
+* text=auto eol=lf
+
+*.c         diff=cpp
+*.h         diff=cpp
+*.cpp       diff=cpp
+*.hpp       diff=cpp
+*.metal     diff=cpp
+*.hip       diff=cpp
+*.cuh       diff=cpp
+*.mm        diff=objc
+*.m         diff=objc
+*.py        diff=python
+*.sh        eol=lf
+*.metallib  binary
+*.hsaco     binary
+*.cubin     binary
+*.patch     -text

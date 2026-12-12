@@ -286,8 +286,9 @@ if [[ -n "$ARCHIVE" ]]; then
   while IFS= read -r -d '' e; do
     entries+=("$e")
   done < <(find "$EXTRACT_DIR" -mindepth 1 -maxdepth 1 -print0)
-  (( ${#entries[@]} == 1 )) && [[ -d "${entries[0]}" ]] ||
+  if (( ${#entries[@]} != 1 )) || [[ ! -d "${entries[0]}" ]]; then
     die "expected exactly one top-level directory in $ARCHIVE"
+  fi
   STAGE_ROOT="${entries[0]}"
   TOP_DIR="$(basename "$STAGE_ROOT")"
 else
