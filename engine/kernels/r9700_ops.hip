@@ -574,7 +574,7 @@ extern "C" __global__ __launch_bounds__(256) void kv_cache_write_paged_ind(
  * F16 maps lane l -> contiguous elements [l*E .. l*E + E - 1] via aligned 32/64/128-bit loads.
  * Q8_0 and Q4_0 map lane l -> strided elements j*32 + l with uniform 2-byte scale broadcast
  * and coalesced 32-lane byte loads across each 32-element group. */
-static constexpr uint32_t KV_TYPE_MIXED = 3u;
+static constexpr uint32_t KV_TYPE_MIXED = 0xFFu;
 
 template <uint32_t E>
 __device__ __forceinline__ void kv_load_vec_f16(const uint8_t *row, float dst[E], uint32_t lane);

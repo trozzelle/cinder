@@ -28,22 +28,8 @@ static constexpr uint32_t FP8_SCALE_TILED_2D   = 2u;
 static constexpr uint32_t FP8_GEMM_TILE_T      = 4u;
 
 /* -------------------------------------------------------------------------- */
-/* Bit-exact IEEE/OCP FP8 E4M3FN -> FP32 decoder & scale reader               */
+/* Per-group / 2D scale reader (fp8_e4m3fn_to_f32 is in hip_common.hip)       */
 /* -------------------------------------------------------------------------- */
-
-__device__ __forceinline__ float fp8_e4m3fn_to_f32(uint8_t b)
-{
-	const uint32_t s = static_cast<uint32_t>(b & 0x80u) << 24;
-	const uint32_t e = static_cast<uint32_t>((b >> 3) & 0x0Fu);
-	const uint32_t m = static_cast<uint32_t>(b & 0x07u);
-	if (e == 0u) {
-		const float val = static_cast<float>(m) * (1.0f / 512.0f);
-		return (s != 0u) ? -val : val;
-	}
-	if (e == 15u && m == 7u)
-		return __uint_as_float(s | 0x7FC00000u);
-	return __uint_as_float(s | ((e + 120u) << 23) | (m << 20));
-}
 
 __device__ __forceinline__ float fp8_load_scale(const uint8_t *scales,
 						uint32_t       scale_dtype,

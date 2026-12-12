@@ -795,32 +795,8 @@ __device__ __forceinline__ void hip_wmma_gemm2_dual_block(const float *X,
 }
 
 /* -------------------------------------------------------------------------- */
-/* OCP FP8 E4M3FN activation encoder + FP8 operand helpers                    */
+/* FP8 operand helpers (f32_to_fp8_e4m3fn is in hip_common.hip)               */
 /* -------------------------------------------------------------------------- */
-
-/*
- * Branchless FP32 -> OCP FP8 E4M3FN (bias 7, max +/-448, no infinities).
- * Round-to-nearest-even; magnitudes that round past 448 (including +/-inf)
- * saturate to 0x7E / 0xFE, so finite inputs never encode NaN. NaN inputs
- * propagate as 0x7F / 0xFF.
- */
-__device__ __forceinline__ uint8_t f32_to_fp8_e4m3fn(float v)
-{
-	const uint32_t u    = __float_as_uint(v);
-	const uint32_t sign = (u >> 24) & 0x80u;
-	const uint32_t a    = u & 0x7FFFFFFFu;
-
-	/* |v| < 2^-6: subnormal grid with spacing 2^-9 (a result of 8 is the minimum normal 0x08). */
-	const uint32_t sub = static_cast<uint32_t>(rintf(fminf(__uint_as_float(a), 1.0f) * 512.0f));
-	/* |v| >= 2^-6: round the 20 dropped mantissa bits to nearest-even, rebias exponent 127 -> 7. */
-	const uint32_t rnd = a + 0x7FFFFu + ((a >> 20) & 1u);
-	const uint32_t nrm = (rnd - 0x3C000000u) >> 20;
-
-	uint32_t code = (a < 0x3C800000u) ? sub : nrm;
-	code          = (code > 0x7Eu) ? 0x7Eu : code;
-	code          = (a > 0x7F800000u) ? 0x7Fu : code;
-	return static_cast<uint8_t>(sign | code);
-}
 
 #if CINDER_HAS_NATIVE_FP8_WMMA
 /*

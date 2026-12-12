@@ -223,6 +223,83 @@ __device__ __forceinline__ float bf16_bits_to_f32(uint16_t bits)
 	return __uint_as_float(static_cast<uint32_t>(bits) << 16);
 }
 
+/* Bit-exact round-to-nearest-even FP32 -> BF16 (matches engine/ggml_dequant.h::f32_to_bf16). */
+__device__ __forceinline__ uint16_t f32_to_bf16_bits(float v)
+{
+	const uint32_t bits = __float_as_uint(v);
+	if ((bits & 0x7FFFFFFFu) > 0x7F800000u)
+		return static_cast<uint16_t>((bits >> 16) | 0x0040u);
+	const uint32_t rounding = 0x7FFFu + ((bits >> 16) & 1u);
+	return static_cast<uint16_t>((bits + rounding) >> 16);
+}
+
+/* Bit-exact IEEE/OCP FP8 E4M3FN -> FP32 decoder (matches engine/quant_format.cpp). */
+__device__ __forceinline__ float fp8_e4m3fn_to_f32(uint8_t b)
+{
+	const uint32_t s = static_cast<uint32_t>(b & 0x80u) << 24;
+	const uint32_t e = static_cast<uint32_t>((b >> 3) & 0x0Fu);
+	const uint32_t m = static_cast<uint32_t>(b & 0x07u);
+	if (e == 0u) {
+		const float val = static_cast<float>(m) * (1.0f / 512.0f);
+		return (s != 0u) ? -val : val;
+	}
+	if (e == 15u && m == 7u)
+		return __uint_as_float(s | 0x7FC00000u);
+	return __uint_as_float(s | ((e + 120u) << 23) | (m << 20));
+}
+
+/*
+ * Branchless FP32 -> OCP FP8 E4M3FN (bias 7, max +/-448, no infinities).
+ * Round-to-nearest-even; magnitudes that round past 448 (including +/-inf)
+ * saturate to 0x7E / 0xFE, so finite inputs never encode NaN. NaN inputs
+ * propagate as 0x7F / 0xFF.
+ */
+__device__ __forceinline__ uint8_t f32_to_fp8_e4m3fn(float v)
+{
+	const uint32_t u    = __float_as_uint(v);
+	const uint32_t sign = (u >> 24) & 0x80u;
+	const uint32_t a    = u & 0x7FFFFFFFu;
+
+	const uint32_t sub = static_cast<uint32_t>(rintf(fminf(__uint_as_float(a), 1.0f) * 512.0f));
+	const uint32_t rnd = a + 0x7FFFFu + ((a >> 20) & 1u);
+	const uint32_t nrm = (rnd - 0x3C000000u) >> 20;
+
+	uint32_t code = (a < 0x3C800000u) ? sub : nrm;
+	code          = (code > 0x7Eu) ? 0x7Eu : code;
+	code          = (a > 0x7F800000u) ? 0x7Fu : code;
+	return static_cast<uint8_t>(sign | code);
+}
+
+/* KV cache FP8 encoder: NaN maps to 0x00 (+0.0) so unmasked/stale values never poison softmax; +/-Inf saturate to +/-448. */
+__device__ __forceinline__ uint8_t kv_f32_to_fp8_e4m3fn(float v)
+{
+	if ((__float_as_uint(v) & 0x7FFFFFFFu) > 0x7F800000u)
+		return 0x00u;
+	return f32_to_fp8_e4m3fn(v);
+}
+
+/* Recurrent state element load/store supporting live FP32 (is_bf16 == 0) and live BF16 (is_bf16 != 0). */
+__device__ __forceinline__ float state_load_f32(const uint8_t *base,
+						uint64_t       elem_idx,
+						uint32_t       is_bf16)
+{
+	if (is_bf16 != 0u)
+		return bf16_bits_to_f32(reinterpret_cast<const uint16_t *>(base)[elem_idx]);
+	return reinterpret_cast<const float *>(base)[elem_idx];
+}
+
+__device__ __forceinline__ void state_store_f32(uint8_t *base,
+						uint64_t elem_idx,
+						float    v,
+						uint32_t is_bf16)
+{
+	if (is_bf16 != 0u) {
+		reinterpret_cast<uint16_t *>(base)[elem_idx] = f32_to_bf16_bits(v);
+		return;
+	}
+	reinterpret_cast<float *>(base)[elem_idx] = v;
+}
+
 __device__ __forceinline__ uint16_t read_u16_le(const uint8_t *p)
 {
 	return static_cast<uint16_t>(p[0]) |
@@ -474,19 +551,61 @@ __device__ __forceinline__ void wave32_fwht_128(float v[4])
 }
 
 /* -------------------------------------------------------------------------- */
-/* Paged KV (F16 / Q8_0 / Q4_0) layout & row codecs                           */
-/*   Pool layout [block][kv_head][16 rows][row_bytes]; a row holds one head's  */
-/*   head_dim elements as F16, GGML Q8_0 (34-byte groups of 32) or GGML Q4_0   */
-/*   (18-byte groups of 32, split-half nibbles), matching quantize_kv_row.     */
-/*   Shared by the generic paged kernels (r9700_ops.hip, hip_flash_attn.hip)   */
-/*   and the Inkling 2 kernels (inkling2_ops.hip).                             */
+/* Paged KV (F16 / Q8_0 / Q4_0 / BF16 / F8_E4M3 / TQ4 / TQ3) layout & codecs  */
+/*   Pool layout [block][kv_head][16 rows][row_bytes]; matches kv_block_pool.  */
+/*   Shared by the generic paged kernels (r9700_ops.hip, hip_flash_attn.hip,   */
+/*   mla_ops.hip, glm5_ops.hip) and Inkling 2 kernels (inkling2_ops.hip).      */
 /* -------------------------------------------------------------------------- */
 
-static constexpr uint32_t KV_TYPE_F16    = 0u;
-static constexpr uint32_t KV_TYPE_Q8_0   = 1u;
-static constexpr uint32_t KV_TYPE_Q4_0   = 2u;
-static constexpr uint32_t KV_BLOCK_SIZE  = 16u;
-static constexpr uint32_t KV_BLOCK_SHIFT = 4u;
+static constexpr uint32_t KV_TYPE_F16     = 0u;
+static constexpr uint32_t KV_TYPE_Q8_0    = 1u;
+static constexpr uint32_t KV_TYPE_Q4_0    = 2u;
+static constexpr uint32_t KV_TYPE_BF16    = 3u;
+static constexpr uint32_t KV_TYPE_F8_E4M3 = 4u;
+static constexpr uint32_t KV_TYPE_TQ4     = 5u;
+static constexpr uint32_t KV_TYPE_TQ3     = 6u;
+static constexpr uint32_t KV_BLOCK_SIZE   = 16u;
+static constexpr uint32_t KV_BLOCK_SHIFT  = 4u;
+
+static constexpr uint32_t KV_TQ32_SIGN_MASK = 0x6A09E667u;
+static constexpr float    KV_TQ32_INV_SQRT  = 0.17677669529663689f;
+
+__device__ static constexpr float KV_TQ4_LUT[16] = {
+	-2.7326f, -2.0690f, -1.6180f, -1.2562f,
+	-0.9424f, -0.6568f, -0.3881f, -0.1284f,
+	+0.1284f, +0.3881f, +0.6568f, +0.9424f,
+	+1.2562f, +1.6180f, +2.0690f, +2.7326f,
+};
+
+__device__ static constexpr float KV_TQ3_LUT[8] = {
+	-2.1519f, -1.3439f, -0.7560f, -0.2451f,
+	+0.2451f, +0.7560f, +1.3439f, +2.1519f,
+};
+
+__device__ __forceinline__ bool kv_type_is_rotated(uint32_t kv_type)
+{
+	return kv_type == KV_TYPE_TQ4 || kv_type == KV_TYPE_TQ3;
+}
+
+__device__ __forceinline__ bool kv_type_uses_group32(uint32_t kv_type)
+{
+	return kv_type == KV_TYPE_Q8_0 || kv_type == KV_TYPE_Q4_0 ||
+	       kv_type == KV_TYPE_TQ4 || kv_type == KV_TYPE_TQ3;
+}
+
+__device__ __forceinline__ uint32_t kv_group_bytes(uint32_t kv_type)
+{
+	switch (kv_type) {
+	case KV_TYPE_F16:
+	case KV_TYPE_BF16:    return 64u;
+	case KV_TYPE_Q8_0:    return 34u;
+	case KV_TYPE_F8_E4M3: return 32u;
+	case KV_TYPE_Q4_0:
+	case KV_TYPE_TQ4:     return 18u;
+	case KV_TYPE_TQ3:     return 14u;
+	default:              return 64u;
+	}
+}
 
 __device__ __forceinline__ uint64_t kv_pool_row_offset(uint32_t phys_blk,
 						       uint32_t kvh,
@@ -500,8 +619,126 @@ __device__ __forceinline__ uint64_t kv_pool_row_offset(uint32_t phys_blk,
 	       static_cast<uint64_t>(off_in_blk) * static_cast<uint64_t>(row_bytes);
 }
 
-/* Pack 32 floats into F16 (64 B), Q8_0 (34 B), or Q4_0 (18 B split-half nibbles).
- * Matches CpuRefBackend::quantize_kv_row() rounding & scale math identically. */
+__device__ __forceinline__ void kv_fwht32_local(float v[32])
+{
+	for (uint32_t len = 1u; len < 32u; len <<= 1) {
+		const uint32_t step = len << 1;
+		for (uint32_t i = 0u; i < 32u; i += step) {
+			for (uint32_t j = 0u; j < len; j++) {
+				const float a = v[i + j];
+				const float b = v[i + j + len];
+				v[i + j]       = a + b;
+				v[i + j + len] = a - b;
+			}
+		}
+	}
+	for (uint32_t j = 0u; j < 32u; j++)
+		v[j] *= KV_TQ32_INV_SQRT;
+}
+
+__device__ __forceinline__ void kv_rht32_forward_local(float v[32])
+{
+	for (uint32_t j = 0u; j < 32u; j++) {
+		if (((KV_TQ32_SIGN_MASK >> j) & 1u) != 0u)
+			v[j] = -v[j];
+	}
+	kv_fwht32_local(v);
+}
+
+__device__ __forceinline__ void kv_rht32_inverse_local(float v[32])
+{
+	kv_fwht32_local(v);
+	for (uint32_t j = 0u; j < 32u; j++) {
+		if (((KV_TQ32_SIGN_MASK >> j) & 1u) != 0u)
+			v[j] = -v[j];
+	}
+}
+
+__device__ __forceinline__ float kv_fwht32_wave(float x, uint32_t lane)
+{
+#pragma unroll
+	for (int mask = 1; mask <= 16; mask <<= 1) {
+		const bool  hi   = (lane & static_cast<uint32_t>(mask)) != 0u;
+		const float peer = wave32_shfl_xor(x, mask);
+		x                = hi ? (peer - x) : (x + peer);
+	}
+	return x * KV_TQ32_INV_SQRT;
+}
+
+/* Orthonormal block-32 RHT across one wave32 (all 32 lanes must participate). */
+__device__ __forceinline__ float kv_rht32_forward_wave(float x, uint32_t lane)
+{
+	if (((KV_TQ32_SIGN_MASK >> lane) & 1u) != 0u)
+		x = -x;
+	return kv_fwht32_wave(x, lane);
+}
+
+__device__ __forceinline__ float kv_rht32_inverse_wave(float x, uint32_t lane)
+{
+	x = kv_fwht32_wave(x, lane);
+	if (((KV_TQ32_SIGN_MASK >> lane) & 1u) != 0u)
+		x = -x;
+	return x;
+}
+
+__device__ __forceinline__ uint32_t kv_tq4_quant_idx(float z)
+{
+	const float az  = fabsf(z);
+	uint32_t    mag = 0u;
+	if (az < 1.09930f) {
+		if (az < 0.52245f)
+			mag = (az < 0.25825f) ? 0u : 1u;
+		else
+			mag = (az < 0.79960f) ? 2u : 3u;
+	} else {
+		if (az < 1.84350f)
+			mag = (az < 1.43710f) ? 4u : 5u;
+		else
+			mag = (az < 2.40080f) ? 6u : 7u;
+	}
+	return (z < 0.0f) ? (7u - mag) : (8u + mag);
+}
+
+__device__ __forceinline__ uint32_t kv_tq3_quant_idx(float z)
+{
+	const float az  = fabsf(z);
+	uint32_t    mag = 0u;
+	if (az < 1.04995f)
+		mag = (az < 0.50055f) ? 0u : 1u;
+	else
+		mag = (az < 1.74790f) ? 2u : 3u;
+	return (z < 0.0f) ? (3u - mag) : (4u + mag);
+}
+
+__device__ __forceinline__ uint32_t kv_tq3_unpack_idx(const uint8_t *qs, uint32_t j)
+{
+	const uint32_t bit  = j * 3u;
+	const uint32_t bi   = bit >> 3;
+	const uint32_t sh   = bit & 7u;
+	const uint32_t pair = static_cast<uint32_t>(qs[bi]) |
+			      ((bi + 1u < 12u) ? (static_cast<uint32_t>(qs[bi + 1u]) << 8) : 0u);
+	return (pair >> sh) & 7u;
+}
+
+__device__ __forceinline__ float kv_tq_prepare_block(const float *src32, float y[32], uint8_t *dst)
+{
+	for (uint32_t j = 0u; j < 32u; j++) {
+		const float v = src32[j];
+		y[j]          = isfinite(v) ? v : 0.0f;
+	}
+	kv_rht32_forward_local(y);
+	float sum_sq = 0.0f;
+	for (uint32_t j = 0u; j < 32u; j++)
+		sum_sq = fmaf(y[j], y[j], sum_sq);
+	const float    sigma  = sqrtf(sum_sq * (1.0f / 32.0f));
+	const uint16_t d_bits = f32_to_f16_bits(sigma);
+	const float    d      = f16_bits_to_f32(d_bits);
+	write_u16_le(dst, d_bits);
+	return (d >= 1e-30f) ? (1.0f / d) : 0.0f;
+}
+
+/* Pack 32 floats into F16 (64 B), BF16 (64 B), F8_E4M3 (32 B), Q8_0 (34 B),
+ * Q4_0 (18 B), TQ4 (18 B), or TQ3 (14 B). Matches CpuRefBackend::quantize_kv_row(). */
 __device__ __forceinline__ void kv_pack_group32(uint32_t     kv_type,
 						const float *src32,
 						uint8_t     *dst)
@@ -509,6 +746,16 @@ __device__ __forceinline__ void kv_pack_group32(uint32_t     kv_type,
 	if (kv_type == KV_TYPE_F16) {
 		for (uint32_t j = 0u; j < 32u; j++)
 			write_u16_le(dst + j * 2u, f32_to_f16_bits(src32[j]));
+		return;
+	}
+	if (kv_type == KV_TYPE_BF16) {
+		for (uint32_t j = 0u; j < 32u; j++)
+			write_u16_le(dst + j * 2u, f32_to_bf16_bits(src32[j]));
+		return;
+	}
+	if (kv_type == KV_TYPE_F8_E4M3) {
+		for (uint32_t j = 0u; j < 32u; j++)
+			dst[j] = kv_f32_to_fp8_e4m3fn(src32[j]);
 		return;
 	}
 	if (kv_type == KV_TYPE_Q8_0) {
@@ -558,15 +805,48 @@ __device__ __forceinline__ void kv_pack_group32(uint32_t     kv_type,
 			const int32_t hi = !(f1 > 0.0f) ? 0 : ((f1 >= 15.0f) ? 15 : static_cast<int32_t>(f1));
 			qs[j] = static_cast<uint8_t>((lo & 0x0F) | ((hi & 0x0F) << 4));
 		}
+		return;
+	}
+	if (kv_type == KV_TYPE_TQ4) {
+		float       y[32];
+		const float id = kv_tq_prepare_block(src32, y, dst);
+		uint8_t    *qs = dst + 2u;
+		for (uint32_t j = 0u; j < 16u; j++) {
+			const uint32_t lo = kv_tq4_quant_idx(y[j] * id);
+			const uint32_t hi = kv_tq4_quant_idx(y[j + 16u] * id);
+			qs[j] = static_cast<uint8_t>((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
+		}
+		return;
+	}
+	if (kv_type == KV_TYPE_TQ3) {
+		float       y[32];
+		const float id = kv_tq_prepare_block(src32, y, dst);
+		uint8_t    *qs = dst + 2u;
+		for (uint32_t b = 0u; b < 12u; b++)
+			qs[b] = 0u;
+		for (uint32_t j = 0u; j < 32u; j++) {
+			const uint32_t idx = kv_tq3_quant_idx(y[j] * id);
+			const uint32_t bit = j * 3u;
+			const uint32_t bi  = bit >> 3;
+			const uint32_t sh  = bit & 7u;
+			qs[bi] = static_cast<uint8_t>(qs[bi] | ((idx << sh) & 0xFFu));
+			if (sh > 5u)
+				qs[bi + 1u] = static_cast<uint8_t>(qs[bi + 1u] | (idx >> (8u - sh)));
+		}
 	}
 }
 
+/* Load element `d` from a packed KV row (returns rotated-domain sc * LUT[idx] for TQ4/TQ3). */
 __device__ __forceinline__ float kv_load_elem(uint32_t       kv_type,
 					      const uint8_t *row,
 					      uint32_t       d)
 {
 	if (kv_type == KV_TYPE_F16)
 		return read_f16_le(row + static_cast<uint64_t>(d) * 2ull);
+	if (kv_type == KV_TYPE_BF16)
+		return bf16_bits_to_f32(read_u16_le(row + static_cast<uint64_t>(d) * 2ull));
+	if (kv_type == KV_TYPE_F8_E4M3)
+		return fp8_e4m3fn_to_f32(row[d]);
 	const uint32_t grp = d >> 5;
 	const uint32_t j   = d & 31u;
 	if (kv_type == KV_TYPE_Q8_0) {
@@ -581,6 +861,18 @@ __device__ __forceinline__ float kv_load_elem(uint32_t       kv_type,
 		const uint8_t b = blk[2u + (j & 15u)];
 		const uint32_t nib = (j < 16u) ? (b & 0x0Fu) : (b >> 4);
 		return sc * static_cast<float>(static_cast<int32_t>(nib) - 8);
+	}
+	if (kv_type == KV_TYPE_TQ4) {
+		const uint8_t *blk = row + static_cast<uint64_t>(grp) * 18ull;
+		const float sc = read_f16_le(blk);
+		const uint8_t b = blk[2u + (j & 15u)];
+		const uint32_t nib = (j < 16u) ? (b & 0x0Fu) : (b >> 4);
+		return sc * KV_TQ4_LUT[nib];
+	}
+	if (kv_type == KV_TYPE_TQ3) {
+		const uint8_t *blk = row + static_cast<uint64_t>(grp) * 14ull;
+		const float sc = read_f16_le(blk);
+		return sc * KV_TQ3_LUT[kv_tq3_unpack_idx(blk + 2u, j)];
 	}
 	return 0.0f;
 }
