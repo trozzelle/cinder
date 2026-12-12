@@ -394,7 +394,7 @@ jobs:
           macrdna version
 
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: cinder-${{ needs.build.outputs.version }}-macos-arm64
           path: dist
@@ -503,7 +503,7 @@ jobs:
       contents: write
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: cinder-${{ needs.build.outputs.version }}-macos-arm64
           path: dist
@@ -562,7 +562,7 @@ jobs:
 
       - name: Download rendered Homebrew formula
         if: steps.tap_auth.outputs.enabled == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: cinder-${{ needs.build.outputs.version }}-macos-arm64
           path: dist
