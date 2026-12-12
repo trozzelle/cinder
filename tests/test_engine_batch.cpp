@@ -11,8 +11,10 @@
  *     validation, and ComputeBackend base-class defaults.
  */
 #include "backend.h"
+#include "cli_options.h"
 #include "ggml_dequant.h"
 #include "gguf.h"
+#include "mini_gguf.h"
 #include "model_config.h"
 #include "sampling.h"
 #include "scheduler.h"
@@ -70,26 +72,26 @@ public:
 	~ScopedSharedBuf()
 	{
 		if (buf_)
-			(void)cinder_metal_buf_destroy(buf_);
+			(void)macrdna_metal_buf_destroy(buf_);
 		if (mctx_)
-			cinder_metal_ctx_destroy(mctx_);
+			macrdna_metal_ctx_destroy(mctx_);
 	}
 	ScopedSharedBuf(const ScopedSharedBuf &) = delete;
 	ScopedSharedBuf &operator=(const ScopedSharedBuf &) = delete;
 
 	bool init(size_t min_bytes)
 	{
-		if (cinder_metal_ctx_create(&mctx_) != 0 || !mctx_)
+		if (macrdna_metal_ctx_create(&mctx_) != 0 || !mctx_)
 			return false;
-		const size_t sz = ((std::max<size_t>(min_bytes, CINDER_METAL_PAGE_SIZE) +
-				    CINDER_METAL_PAGE_SIZE - 1u) /
-				   CINDER_METAL_PAGE_SIZE) * CINDER_METAL_PAGE_SIZE;
+		const size_t sz = ((std::max<size_t>(min_bytes, MACRDNA_METAL_PAGE_SIZE) +
+				    MACRDNA_METAL_PAGE_SIZE - 1u) /
+				   MACRDNA_METAL_PAGE_SIZE) * MACRDNA_METAL_PAGE_SIZE;
 		void *raw = nullptr;
-		if (posix_memalign(&raw, CINDER_METAL_PAGE_SIZE, sz) != 0 || !raw)
+		if (posix_memalign(&raw, MACRDNA_METAL_PAGE_SIZE, sz) != 0 || !raw)
 			return false;
 		std::memset(raw, 0, sz);
 		auto free_raw = [](void *, void *ptr, size_t) { std::free(ptr); };
-		if (cinder_metal_buf_wrap(mctx_, raw, 0u, sz, CINDER_METAL_FLAG_ALLOW_STAGED,
+		if (macrdna_metal_buf_wrap(mctx_, raw, 0u, sz, MACRDNA_METAL_FLAG_ALLOW_STAGED,
 					  free_raw, nullptr, &buf_) != 0 || !buf_) {
 			std::free(raw);
 			return false;
@@ -98,289 +100,18 @@ public:
 		return true;
 	}
 
-	cinder_metal_buf_t *buf() const { return buf_; }
+	macrdna_metal_buf_t *buf() const { return buf_; }
 	size_t size() const { return size_; }
 
 private:
-	cinder_metal_ctx_t *mctx_ = nullptr;
-	cinder_metal_buf_t *buf_  = nullptr;
+	macrdna_metal_ctx_t *mctx_ = nullptr;
+	macrdna_metal_buf_t *buf_  = nullptr;
 	size_t              size_ = 0u;
 };
 
-class MiniGgufWriter {
-public:
-	void add_u32(const std::string &k, uint32_t v)
-	{
-		Kv e{k, static_cast<uint32_t>(GgufValType::Uint32), {}};
-		e.raw.resize(4u);
-		std::memcpy(e.raw.data(), &v, 4u);
-		kvs_.push_back(std::move(e));
-	}
-	void add_f32(const std::string &k, float v)
-	{
-		Kv e{k, static_cast<uint32_t>(GgufValType::Float32), {}};
-		e.raw.resize(4u);
-		std::memcpy(e.raw.data(), &v, 4u);
-		kvs_.push_back(std::move(e));
-	}
-	void add_str(const std::string &k, const std::string &s)
-	{
-		Kv e{k, static_cast<uint32_t>(GgufValType::String), {}};
-		append_u64(e.raw, s.size());
-		e.raw.insert(e.raw.end(), s.begin(), s.end());
-		kvs_.push_back(std::move(e));
-	}
-	void add_u32_arr(const std::string &k, const std::vector<uint32_t> &v)
-	{
-		Kv e{k, static_cast<uint32_t>(GgufValType::Array), {}};
-		append_u32(e.raw, static_cast<uint32_t>(GgufValType::Uint32));
-		append_u64(e.raw, v.size());
-		for (uint32_t x : v)
-			append_u32(e.raw, x);
-		kvs_.push_back(std::move(e));
-	}
-	void add_u64_arr(const std::string &k, const std::vector<uint64_t> &v)
-	{
-		Kv e{k, static_cast<uint32_t>(GgufValType::Array), {}};
-		append_u32(e.raw, static_cast<uint32_t>(GgufValType::Uint64));
-		append_u64(e.raw, v.size());
-		for (uint64_t x : v)
-			append_u64(e.raw, x);
-		kvs_.push_back(std::move(e));
-	}
-	void add_str_arr(const std::string &k, const std::vector<std::string> &v)
-	{
-		Kv e{k, static_cast<uint32_t>(GgufValType::Array), {}};
-		append_u32(e.raw, static_cast<uint32_t>(GgufValType::String));
-		append_u64(e.raw, v.size());
-		for (const auto &s : v) {
-			append_u64(e.raw, s.size());
-			e.raw.insert(e.raw.end(), s.begin(), s.end());
-		}
-		kvs_.push_back(std::move(e));
-	}
-	void add_f32_tensor(const std::string &name,
-			    const std::vector<uint64_t> &dims,
-			    const std::vector<float> &vals)
-	{
-		T t{name, dims, static_cast<uint32_t>(GgmlType::F32),
-		    std::vector<uint8_t>(vals.size() * 4u)};
-		std::memcpy(t.bytes.data(), vals.data(), t.bytes.size());
-		tensors_.push_back(std::move(t));
-	}
-	void add_matrix_quant(const std::string &name,
-			      uint32_t cols,
-			      uint32_t rows,
-			      GgmlType qtype,
-			      const std::vector<float> &vals)
-	{
-		T t{name, {cols, rows}, static_cast<uint32_t>(qtype),
-		    quantize_matrix_2d(vals, cols, rows, qtype)};
-		tensors_.push_back(std::move(t));
-	}
-
-	static std::vector<uint8_t> quantize_matrix_2d(const std::vector<float> &src,
-						       uint32_t cols,
-						       uint32_t rows,
-						       GgmlType type)
-	{
-		const size_t row_bytes = ggml_row_nbytes(type, cols);
-		std::vector<uint8_t> out(row_bytes * rows, 0u);
-		for (uint32_t r = 0u; r < rows; r++) {
-			const float *row = src.data() + static_cast<size_t>(r) * cols;
-			uint8_t *dst     = out.data() + static_cast<size_t>(r) * row_bytes;
-			switch (type) {
-			case GgmlType::F32:
-				std::memcpy(dst, row, static_cast<size_t>(cols) * sizeof(float));
-				break;
-			case GgmlType::Q4_0: {
-				const uint32_t nb = cols / 32u;
-				for (uint32_t b = 0u; b < nb; b++) {
-					const float *x = row + b * 32u;
-					float amax = 0.0f;
-					for (int i = 0; i < 32; i++)
-						amax = std::max(amax, std::fabs(x[i]));
-					const float d  = amax / 7.0f;
-					const float id = d > 0.0f ? (1.0f / d) : 0.0f;
-					uint8_t *blk   = dst + b * 18u;
-					const uint16_t dh = f32_to_f16(d);
-					std::memcpy(blk, &dh, 2u);
-					for (int l = 0; l < 16; l++) {
-						int q0 = std::max(0, std::min(15, static_cast<int>(std::lround(x[l] * id)) + 8));
-						int q1 = std::max(0, std::min(15, static_cast<int>(std::lround(x[l + 16] * id)) + 8));
-						blk[2 + l] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
-					}
-				}
-				break;
-			}
-			case GgmlType::Q8_0: {
-				const uint32_t nb = cols / 32u;
-				for (uint32_t b = 0u; b < nb; b++) {
-					const float *x = row + b * 32u;
-					float amax = 0.0f;
-					for (int i = 0; i < 32; i++)
-						amax = std::max(amax, std::fabs(x[i]));
-					const float d  = amax / 127.0f;
-					const float id = d > 0.0f ? (1.0f / d) : 0.0f;
-					uint8_t *blk   = dst + b * 34u;
-					const uint16_t dh = f32_to_f16(d);
-					std::memcpy(blk, &dh, 2u);
-					for (int i = 0; i < 32; i++) {
-						int q = std::max(-127, std::min(127, static_cast<int>(std::lround(x[i] * id))));
-						blk[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(q));
-					}
-				}
-				break;
-			}
-			case GgmlType::Q4_K: {
-				const uint32_t nb = cols / 256u;
-				for (uint32_t b = 0u; b < nb; b++) {
-					const float *x = row + b * 256u;
-					uint8_t *blk   = dst + b * 144u;
-					float sb_scale[8], sb_min[8];
-					float max_sc = 0.0f, max_mn = 0.0f;
-					for (int sb = 0; sb < 8; sb++) {
-						const float *xs = x + sb * 32;
-						float vmin = xs[0], vmax = xs[0];
-						for (int i = 1; i < 32; i++) {
-							vmin = std::min(vmin, xs[i]);
-							vmax = std::max(vmax, xs[i]);
-						}
-						const float m = vmin < 0.0f ? -vmin : 0.0f;
-						const float s = (vmax + m) / 15.0f;
-						sb_scale[sb] = s;
-						sb_min[sb]   = m;
-						max_sc = std::max(max_sc, s);
-						max_mn = std::max(max_mn, m);
-					}
-					const float d    = max_sc / 63.0f;
-					const float dmin = max_mn / 63.0f;
-					const uint16_t dh    = f32_to_f16(d);
-					const uint16_t dminh = f32_to_f16(dmin);
-					std::memcpy(blk + 0, &dh, 2u);
-					std::memcpy(blk + 2, &dminh, 2u);
-					uint8_t qsc[8], qmn[8];
-					for (int sb = 0; sb < 8; sb++) {
-						qsc[sb] = static_cast<uint8_t>(std::min(63, std::max(0, d > 0.0f ? static_cast<int>(std::lround(sb_scale[sb] / d)) : 0)));
-						qmn[sb] = static_cast<uint8_t>(std::min(63, std::max(0, dmin > 0.0f ? static_cast<int>(std::lround(sb_min[sb] / dmin)) : 0)));
-					}
-					uint8_t *sc = blk + 4;
-					std::memset(sc, 0, 12u);
-					for (int j = 0; j < 4; j++) {
-						sc[j]     = static_cast<uint8_t>((qsc[j] & 63) | ((qsc[j + 4] >> 4) << 6));
-						sc[j + 4] = static_cast<uint8_t>((qmn[j] & 63) | ((qmn[j + 4] >> 4) << 6));
-						sc[j + 8] = static_cast<uint8_t>((qsc[j + 4] & 0xF) | ((qmn[j + 4] & 0xF) << 4));
-					}
-					uint8_t *qs = blk + 16;
-					for (int j = 0; j < 4; j++) {
-						const float d1 = d * qsc[2 * j],     m1 = dmin * qmn[2 * j];
-						const float d2 = d * qsc[2 * j + 1], m2 = dmin * qmn[2 * j + 1];
-						const float *x1 = x + (2 * j) * 32;
-						const float *x2 = x + (2 * j + 1) * 32;
-						for (int l = 0; l < 32; l++) {
-							int q1 = std::max(0, std::min(15, d1 > 0.0f ? static_cast<int>(std::lround((x1[l] + m1) / d1)) : 0));
-							int q2 = std::max(0, std::min(15, d2 > 0.0f ? static_cast<int>(std::lround((x2[l] + m2) / d2)) : 0));
-							qs[j * 32 + l] = static_cast<uint8_t>((q1 & 0xF) | ((q2 & 0xF) << 4));
-						}
-					}
-				}
-				break;
-			}
-			default:
-				std::abort();
-			}
-		}
-		return out;
-	}
-
-	bool write(const std::string &path) const
-	{
-		std::vector<uint8_t> hdr;
-		hdr.insert(hdr.end(), {'G', 'G', 'U', 'F'});
-		append_u32(hdr, 3u);
-		append_u64(hdr, tensors_.size());
-		append_u64(hdr, kvs_.size());
-		for (const auto &kv : kvs_) {
-			append_u64(hdr, kv.key.size());
-			hdr.insert(hdr.end(), kv.key.begin(), kv.key.end());
-			append_u32(hdr, kv.vtype);
-			hdr.insert(hdr.end(), kv.raw.begin(), kv.raw.end());
-		}
-		uint64_t off = 0u;
-		for (const auto &t : tensors_) {
-			append_u64(hdr, t.name.size());
-			hdr.insert(hdr.end(), t.name.begin(), t.name.end());
-			append_u32(hdr, static_cast<uint32_t>(t.dims.size()));
-			for (uint64_t d : t.dims)
-				append_u64(hdr, d);
-			append_u32(hdr, t.ggml_type);
-			append_u64(hdr, off);
-			off = (off + t.bytes.size() + 31u) & ~uint64_t(31u);
-		}
-		while ((hdr.size() & 31u) != 0u)
-			hdr.push_back(0u);
-
-		std::ofstream f(path, std::ios::binary);
-		if (!f)
-			return false;
-		f.write(reinterpret_cast<const char *>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
-		for (const auto &t : tensors_) {
-			f.write(reinterpret_cast<const char *>(t.bytes.data()),
-				static_cast<std::streamsize>(t.bytes.size()));
-			size_t pad = ((t.bytes.size() + 31u) & ~size_t(31u)) - t.bytes.size();
-			if (pad > 0u) {
-				uint8_t z[32]{};
-				f.write(reinterpret_cast<const char *>(z), static_cast<std::streamsize>(pad));
-			}
-		}
-		return f.good();
-	}
-
-private:
-	struct Kv {
-		std::string          key;
-		uint32_t             vtype;
-		std::vector<uint8_t> raw;
-	};
-	struct T {
-		std::string           name;
-		std::vector<uint64_t> dims;
-		uint32_t              ggml_type;
-		std::vector<uint8_t>  bytes;
-	};
-	static void append_u32(std::vector<uint8_t> &b, uint32_t v)
-	{
-		size_t p = b.size();
-		b.resize(p + 4u);
-		std::memcpy(b.data() + p, &v, 4u);
-	}
-	static void append_u64(std::vector<uint8_t> &b, uint64_t v)
-	{
-		size_t p = b.size();
-		b.resize(p + 8u);
-		std::memcpy(b.data() + p, &v, 8u);
-	}
-	std::vector<Kv> kvs_;
-	std::vector<T>  tensors_;
-};
-
-std::vector<float> rvec(std::mt19937 &rng, size_t n, float scale)
-{
-	std::uniform_real_distribution<float> dist(-scale, scale);
-	std::vector<float> v(n);
-	for (float &x : v)
-		x = dist(rng);
-	return v;
-}
-
-std::vector<float> nvec(std::mt19937 &rng, size_t n)
-{
-	std::uniform_real_distribution<float> dist(0.85f, 1.15f);
-	std::vector<float> v(n);
-	for (float &x : v)
-		x = dist(rng);
-	return v;
-}
+using cinder::test_synth::MiniGgufWriter;
+using cinder::test_synth::nvec;
+using cinder::test_synth::rvec;
 
 std::vector<std::string> make_vocab(uint32_t V)
 {
@@ -1289,7 +1020,7 @@ public:
 		return 0;
 	}
 	int run_layer_split_moe_begin_slot(uint32_t, uint32_t slot_id, uint32_t pos, uint32_t n, uint32_t, uint32_t,
-					   cinder_metal_buf_t *, size_t, size_t, bool,
+					   macrdna_metal_buf_t *, size_t, size_t, bool,
 					   uint32_t *out_remote_active) override
 	{
 		if (slot_id != 0u) {
@@ -1305,11 +1036,11 @@ public:
 		return 0;
 	}
 	int final_norm_and_lm_head(uint32_t, bool, float *) override { return 0; }
-	int write_hidden_to_shared(cinder_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
-	int read_hidden_from_shared(cinder_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
+	int write_hidden_to_shared(macrdna_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
+	int read_hidden_from_shared(macrdna_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
 	size_t layer_state_bytes(uint32_t, uint32_t) const override { return 0u; }
-	int export_layer_state(uint32_t, uint32_t, uint32_t, cinder_metal_buf_t *, size_t) override { return 0; }
-	int import_layer_state(uint32_t, uint32_t, uint32_t, cinder_metal_buf_t *, size_t) override { return 0; }
+	int export_layer_state(uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override { return 0; }
+	int import_layer_state(uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override { return 0; }
 	int sync() override { return 0; }
 
 	uint32_t last_alloc_seq = 0u;
@@ -1511,7 +1242,7 @@ void test_cpu_snapshot_prefix_truncation_and_nonzero_capture()
 }
 
 #ifndef CINDER_BATCH_TEST_CPU_ONLY
-void test_arch_metal(cinder_metal_ctx_t *mctx, ArchKind arch, const char *name)
+void test_arch_metal(macrdna_metal_ctx_t *mctx, ArchKind arch, const char *name)
 {
 	ScopedTempFile tmp(write_tiny_model(arch, 200u + static_cast<uint32_t>(arch)));
 	GgufFile gguf;
@@ -1538,7 +1269,7 @@ void test_arch_metal(cinder_metal_ctx_t *mctx, ArchKind arch, const char *name)
 	run_multislot_suite(label_cpu.c_str(), *ref_cpu, *bat, cfg, 1e-3f);
 }
 
-void test_metal_qsa_mixed_and_fallback(cinder_metal_ctx_t *mctx)
+void test_metal_qsa_mixed_and_fallback(macrdna_metal_ctx_t *mctx)
 {
 	/* 1. Mixed sparse+dense QSA batch (pos=0 dense, pos=1 dense, pos=4 sparse, pos=5 sparse) */
 	{
@@ -1693,7 +1424,7 @@ void test_metal_qsa_mixed_and_fallback(cinder_metal_ctx_t *mctx)
 	}
 }
 
-void test_metal_max_slots_and_pos0(cinder_metal_ctx_t *mctx)
+void test_metal_max_slots_and_pos0(macrdna_metal_ctx_t *mctx)
 {
 	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 650u));
 	GgufFile gguf;
@@ -1796,7 +1527,7 @@ void test_metal_max_slots_and_pos0(cinder_metal_ctx_t *mctx)
 		    kMaxBatchSlots, err_mtl, err_cpu);
 }
 
-void test_metal_negative_mtp_and_history(cinder_metal_ctx_t *mctx)
+void test_metal_negative_mtp_and_history(macrdna_metal_ctx_t *mctx)
 {
 	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35Moe, 700u, 2u, 2u, /*with_mtp=*/true));
 	GgufFile gguf;
@@ -1938,7 +1669,7 @@ void test_metal_negative_mtp_and_history(cinder_metal_ctx_t *mctx)
 	std::printf("[PASS] metal_negative_mtp_and_history: err_hist=%.3e\n", err_hist);
 }
 
-void test_metal_qwen4exp_snapshot_and_ple_contracts(cinder_metal_ctx_t *mctx)
+void test_metal_qwen4exp_snapshot_and_ple_contracts(macrdna_metal_ctx_t *mctx)
 {
 	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen4Exp, 755u));
 	GgufFile gguf;
@@ -2033,7 +1764,7 @@ void test_metal_qwen4exp_snapshot_and_ple_contracts(cinder_metal_ctx_t *mctx)
 		    diff_02, diff_1);
 }
 
-void test_metal_snapshot_isolation_and_expert_split(cinder_metal_ctx_t *mctx)
+void test_metal_snapshot_isolation_and_expert_split(macrdna_metal_ctx_t *mctx)
 {
 	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35Moe, 777u));
 	GgufFile gguf;
@@ -2152,7 +1883,7 @@ void test_metal_snapshot_isolation_and_expert_split(cinder_metal_ctx_t *mctx)
 		    diff_02, diff_1, max_es);
 }
 
-void test_metal_conv_k_head_dim_quant_and_realloc(cinder_metal_ctx_t *mctx)
+void test_metal_conv_k_head_dim_quant_and_realloc(macrdna_metal_ctx_t *mctx)
 {
 	/* 1. DeltaNet conv_k != 4 (conv_k=3 & conv_k=1 where conv_state==nil) + alloc_state_slots grow/shrink */
 	for (uint32_t ck : {3u, 1u}) {
@@ -2205,9 +1936,9 @@ void test_metal_conv_k_head_dim_quant_and_realloc(cinder_metal_ctx_t *mctx)
 			CHECK(bat->export_mtp_hidden(sh_a.buf(), 32768u, 1u, true) == 0 && bat->sync() == 0 &&
 			      ref_mtl->export_mtp_hidden(sh_b.buf(), 32768u, 1u, true) == 0 && ref_mtl->sync() == 0,
 			      "export_mtp_hidden after dense split begin");
-			struct cinder_metal_buf_info ia{}, ib{};
-			CHECK(cinder_metal_buf_get_info(sh_a.buf(), &ia) == 0 &&
-			      cinder_metal_buf_get_info(sh_b.buf(), &ib) == 0, "buf info");
+			struct macrdna_metal_buf_info ia{}, ib{};
+			CHECK(macrdna_metal_buf_get_info(sh_a.buf(), &ia) == 0 &&
+			      macrdna_metal_buf_get_info(sh_b.buf(), &ib) == 0, "buf info");
 			const float *pa = reinterpret_cast<const float *>(static_cast<const uint8_t *>(ia.cpu_ptr) + 32768u);
 			const float *pb = reinterpret_cast<const float *>(static_cast<const uint8_t *>(ib.cpu_ptr) + 32768u);
 			float h_err = 0.0f;
@@ -2313,7 +2044,7 @@ void test_metal_conv_k_head_dim_quant_and_realloc(cinder_metal_ctx_t *mctx)
 	}
 }
 
-void test_metal_expert_split_fp16_qwen4exp_and_edges(cinder_metal_ctx_t *mctx)
+void test_metal_expert_split_fp16_qwen4exp_and_edges(macrdna_metal_ctx_t *mctx)
 {
 	/* 1. Batched ExpertSplit with FP16 wire (wire_f32=false) on Qwen35Moe & Qwen4Exp (mHC+PLE+QSA) */
 	const struct { ArchKind arch; bool wire_f32; const char *label; float tol; } cases[] = {
@@ -2757,120 +2488,13 @@ void test_option2_hybrid_speculative_autoswitch(bool cpu_only)
 }
 
 /*
- * Write a tiny Qwen35Moe GGUF with embedded nextn MTP layer whose target and MTP
- * heads agree strongly on a deterministic non-trivial cycle while keeping non-zero
- * attention/GDN weights so MTP KV refresh (n_accepted == K) and turn-end boundary_h
- * snapshots are strictly verified against cold single-slot runs.
+ * Tiny Qwen35Moe GGUF with an embedded nextn MTP layer whose target and MTP heads agree strongly on a deterministic
+ * 4-token cycle (see write_cycle_model) while keeping non-zero attention / GDN weights, so MTP KV refresh
+ * (n_accepted == K) and turn-end boundary_h snapshots are strictly verified against cold single-slot runs.
  */
 std::string write_high_accept_mtp_model(uint32_t seed)
 {
-	std::mt19937 rng(seed);
-	constexpr uint32_t V = 48u, D = 32u, NH = 2u, NKV = 1u, HD = 16u;
-	constexpr uint32_t NE = 4u, TOPK = 2u, DFF_E = 16u, DFF_S = 16u;
-	constexpr uint32_t n_trunk = 2u;
-
-	MiniGgufWriter w;
-	w.add_str("general.architecture", "qwen35moe");
-	w.add_str("tokenizer.ggml.model", "gpt2");
-	w.add_u32("qwen35moe.vocab_size", V);
-	w.add_u32("qwen35moe.context_length", 64u);
-	w.add_u32("qwen35moe.embedding_length", D);
-	w.add_u32("qwen35moe.block_count", n_trunk + 1u);
-	w.add_u32("qwen35moe.attention.head_count", NH);
-	w.add_u32("qwen35moe.attention.head_count_kv", NKV);
-	w.add_u32("qwen35moe.attention.key_length", HD);
-	w.add_u32("qwen35moe.attention.value_length", HD);
-	w.add_u32("qwen35moe.full_attention_interval", 2u);
-	w.add_u32("qwen35moe.ssm.conv_kernel", 4u);
-	w.add_u32("qwen35moe.ssm.state_size", 8u);
-	w.add_u32("qwen35moe.ssm.group_count", 2u);
-	w.add_u32("qwen35moe.ssm.time_step_rank", 2u);
-	w.add_u32("qwen35moe.ssm.inner_size", 16u);
-	w.add_u32("qwen35moe.expert_count", NE);
-	w.add_u32("qwen35moe.expert_used_count", TOPK);
-	w.add_u32("qwen35moe.expert_feed_forward_length", DFF_E);
-	w.add_u32("qwen35moe.expert_shared_feed_forward_length", DFF_S);
-	w.add_u32("qwen35moe.nextn_predict_layers", 1u);
-	w.add_f32("qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
-	w.add_f32("qwen35moe.rope.freq_base", 10000.0f);
-	w.add_u32("qwen35moe.rope.dimension_count", HD);
-
-	std::vector<std::string> vocab(V);
-	for (uint32_t i = 0u; i < V; i++)
-		vocab[i] = "t" + std::to_string(i);
-	vocab[1] = "<|im_end|>";
-	w.add_str_arr("tokenizer.ggml.tokens", vocab);
-	w.add_u32("tokenizer.ggml.eos_token_id", 1u);
-
-	/* Strong 4-token cycle (5->6->7->8->5) in dims 0..3 so target & MTP agree (n_accepted == K),
-	 * plus small non-zero residual perturbation so KV & boundary_h errors show up in logits. */
-	std::vector<float> emb = rvec(rng, V * D, 0.05f);
-	std::vector<float> out = rvec(rng, V * D, 0.05f);
-	for (uint32_t t = 0u; t < V; t++) {
-		uint32_t c = (t >= 5u && t <= 8u) ? (t - 5u) : 0u;
-		emb[t * D + c] = 2.0f;
-	}
-	out[6u * D + 0u] = 6.0f; /* 5 -> 6 */
-	out[7u * D + 1u] = 6.0f; /* 6 -> 7 */
-	out[8u * D + 2u] = 6.0f; /* 7 -> 8 */
-	out[5u * D + 3u] = 6.0f; /* 8 -> 5 */
-
-	w.add_f32_tensor("token_embd.weight", {D, V}, emb);
-	w.add_f32_tensor("output_norm.weight", {D}, nvec(rng, D));
-	w.add_f32_tensor("output.weight", {D, V}, out);
-
-	const float s = 0.03f; /* small non-zero layer weights preserve cycle while making KV matter */
-	for (uint32_t l = 0u; l < n_trunk + 1u; l++) {
-		std::string p = "blk." + std::to_string(l) + ".";
-		w.add_f32_tensor(p + "attn_norm.weight", {D}, nvec(rng, D));
-		w.add_f32_tensor(p + "post_attention_norm.weight", {D}, nvec(rng, D));
-		const bool is_lin = (l < n_trunk) && ((l + 1u) % 2u != 0u);
-		if (is_lin) {
-			const uint32_t qkv = 48u, ssm_in = 16u, nv = 2u;
-			w.add_f32_tensor(p + "attn_qkv.weight", {D, qkv}, rvec(rng, D * qkv, s));
-			w.add_f32_tensor(p + "attn_gate.weight", {D, ssm_in}, rvec(rng, D * ssm_in, s));
-			w.add_f32_tensor(p + "ssm_alpha.weight", {D, nv}, rvec(rng, D * nv, s));
-			w.add_f32_tensor(p + "ssm_beta.weight", {D, nv}, rvec(rng, D * nv, s));
-			w.add_f32_tensor(p + "ssm_conv1d.weight", {4u, qkv}, rvec(rng, 4u * qkv, s));
-			w.add_f32_tensor(p + "ssm_dt.bias", {nv}, rvec(rng, nv, 0.1f));
-			w.add_f32_tensor(p + "ssm_a", {nv}, {-0.5f, -0.4f});
-			w.add_f32_tensor(p + "ssm_norm.weight", {8u}, nvec(rng, 8u));
-			w.add_f32_tensor(p + "ssm_out.weight", {ssm_in, D}, rvec(rng, ssm_in * D, s));
-		} else {
-			w.add_f32_tensor(p + "attn_q_norm.weight", {HD}, nvec(rng, HD));
-			w.add_f32_tensor(p + "attn_k_norm.weight", {HD}, nvec(rng, HD));
-			w.add_f32_tensor(p + "attn_q.weight", {D, 2u * NH * HD}, rvec(rng, D * 2u * NH * HD, s));
-			w.add_f32_tensor(p + "attn_k.weight", {D, NKV * HD}, rvec(rng, D * NKV * HD, s));
-			w.add_f32_tensor(p + "attn_v.weight", {D, NKV * HD}, rvec(rng, D * NKV * HD, s));
-			w.add_f32_tensor(p + "attn_output.weight", {NH * HD, D}, rvec(rng, NH * HD * D, s));
-		}
-		if (l == n_trunk) {
-			/* eh_proj: [2*D, D] -> copy e_norm (first D cols) + 0.15*h_norm (second D cols) */
-			std::vector<float> eh(2u * D * D, 0.0f);
-			for (uint32_t i = 0u; i < D; i++) {
-				eh[i * (2u * D) + i]      = 1.0f;
-				eh[i * (2u * D) + D + i]  = 0.15f;
-			}
-			w.add_f32_tensor(p + "nextn.eh_proj.weight", {2u * D, D}, eh);
-			w.add_f32_tensor(p + "nextn.enorm.weight", {D}, nvec(rng, D));
-			w.add_f32_tensor(p + "nextn.hnorm.weight", {D}, nvec(rng, D));
-			w.add_f32_tensor(p + "nextn.shared_head_norm.weight", {D}, nvec(rng, D));
-		}
-		w.add_f32_tensor(p + "ffn_gate_inp.weight", {D, NE}, rvec(rng, D * NE, 0.25f));
-		w.add_f32_tensor(p + "ffn_gate_exps.weight", {D, DFF_E, NE}, rvec(rng, D * DFF_E * NE, s));
-		w.add_f32_tensor(p + "ffn_up_exps.weight", {D, DFF_E, NE}, rvec(rng, D * DFF_E * NE, s));
-		w.add_f32_tensor(p + "ffn_down_exps.weight", {DFF_E, D, NE}, rvec(rng, DFF_E * D * NE, s));
-		w.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {D}, rvec(rng, D, 0.2f));
-		w.add_f32_tensor(p + "ffn_gate_shexp.weight", {D, DFF_S}, rvec(rng, D * DFF_S, s));
-		w.add_f32_tensor(p + "ffn_up_shexp.weight", {D, DFF_S}, rvec(rng, D * DFF_S, s));
-		w.add_f32_tensor(p + "ffn_down_shexp.weight", {DFF_S, D}, rvec(rng, DFF_S * D, s));
-	}
-
-	std::string path = "/tmp/cinder_batch_mtp_" + std::to_string(seed) + "_" +
-			   std::to_string(getpid()) + ".gguf";
-	if (!w.write(path))
-		std::abort();
-	return path;
+	return cinder::test_synth::write_cycle_model(seed, 4u, /*with_mtp=*/true, "batch_mtp");
 }
 
 void test_option2_native_mtp_and_prefix_cache(bool cpu_only)
@@ -3031,6 +2655,174 @@ void test_option2_native_mtp_and_prefix_cache(bool cpu_only)
 		    cpu_only ? "cpu" : "metal",
 		    static_cast<unsigned long long>(st1.spec_accepted),
 		    static_cast<unsigned long long>(st1.spec_drafted), err1, err2);
+}
+
+/*
+ * --draft-mode dflash2, --dflash2-model, --draft-hybrid-agree and --no-prompt-copy reach EngineOptions, and a malformed
+ * value is refused instead of silently keeping the default.
+ */
+void test_cli_dflash2_and_hybrid_flags()
+{
+	auto parse = [](std::vector<std::string> args, EngineOptions &opts) -> int {
+		std::vector<char *> argv;
+		for (std::string &a : args)
+			argv.push_back(a.data());
+		cli::EngineCliState st;
+		const int argc = static_cast<int>(argv.size());
+		for (int i = 0; i < argc; i++) {
+			const int rc = cli::try_parse_engine_flag(argc, argv.data(), i, opts, st);
+			if (rc != 1)
+				return rc;
+		}
+		return 1;
+	};
+
+	EngineOptions def{};
+	CHECK(def.draft_mode == DraftMode::External && def.dflash2_model_path.empty() &&
+	      def.hybrid_draft.enable_prompt_copy && def.hybrid_draft.copy_agree_tokens == 1u,
+	      "hybrid prompt-copy defaults: on, agree 1, no dflash2 checkpoint");
+
+	EngineOptions o{};
+	CHECK(parse({"--draft-mode", "dflash2", "--dflash2-model", "/tmp/d2_ckpt", "--draft-hybrid-agree", "3",
+		     "--no-prompt-copy"}, o) == 1,
+	      "dflash2 + hybrid flags parse");
+	CHECK(o.draft_mode == DraftMode::DFlash2 && o.dflash2_model_path == "/tmp/d2_ckpt" &&
+	      o.hybrid_draft.copy_agree_tokens == 3u && !o.hybrid_draft.enable_prompt_copy,
+	      "dflash2 + hybrid flags land in EngineOptions");
+
+	EngineOptions zero{};
+	CHECK(parse({"--draft-hybrid-agree", "0"}, zero) == 1 && zero.hybrid_draft.copy_agree_tokens == 0u &&
+	      zero.hybrid_draft.enable_prompt_copy,
+	      "--draft-hybrid-agree 0 means 'whenever the copy is longer' and keeps prompt copy on");
+
+	EngineOptions mtp{};
+	CHECK(parse({"--draft-mode", "mtp"}, mtp) == 1 && mtp.draft_mode == DraftMode::Mtp, "--draft-mode mtp still parses");
+
+	EngineOptions bad{};
+	CHECK(parse({"--draft-mode", "bogus"}, bad) == -1, "unknown --draft-mode is refused");
+	CHECK(parse({"--draft-hybrid-agree", "many"}, bad) == -1, "non-numeric --draft-hybrid-agree is refused");
+	CHECK(parse({"--draft-hybrid-agree", "-1"}, bad) == -1, "negative --draft-hybrid-agree is refused");
+	CHECK(parse({"--draft-hybrid-agree"}, bad) == -1, "--draft-hybrid-agree without a value is refused");
+	CHECK(parse({"--dflash2-model"}, bad) == -1, "--dflash2-model without a value is refused");
+	CHECK(bad.hybrid_draft.copy_agree_tokens == 1u && bad.dflash2_model_path.empty() &&
+	      bad.draft_mode == DraftMode::External,
+	      "refused flags leave EngineOptions untouched");
+
+	std::printf("[PASS] cli_dflash2_and_hybrid_flags\n");
+}
+
+/*
+ * Solo speculative MTP with the MTP block on the target backend (draft_gpu == target_gpu, no separate MTP model) plus the
+ * hybrid prompt-copy lookup. The target walks a 32-token cycle and the prompt already holds one full turn of it, so the
+ * lookup proposes the next 16 cycle tokens and one verify pass accepts them all. Greedy output must stay exactly the
+ * single-backend greedy decode, with and without the lookup, with the prompt computed from scratch and with its prefix
+ * restored from the PrefixCache (the lookup still has to see the restored tokens).
+ */
+void test_mtp_same_gpu_hybrid_prompt_copy(bool cpu_only)
+{
+	ScopedTempFile tmp(cinder::test_synth::write_cycle_model(951u, 32u, /*with_mtp=*/true, "batch_mtp_hybrid"));
+	const GpuChoice gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+	constexpr uint32_t kDraftTokens = 2u;
+	constexpr uint32_t kMaxTokens   = 20u;
+
+	std::vector<int32_t> prompt;
+	for (int32_t t = 5; t < 37; t++)
+		prompt.push_back(t); /* one full turn of the cycle ... */
+	for (int32_t t = 5; t < 14; t++)
+		prompt.push_back(t); /* ... and the start of the next one: the target continues with token 14 */
+
+	EngineOptions base{};
+	base.mode               = ExecMode::Speculative;
+	base.draft_mode         = DraftMode::Mtp;
+	base.model_path         = tmp.path();
+	base.target_gpu         = gpu;
+	base.draft_gpu          = gpu;
+	base.draft_tokens       = kDraftTokens;
+	base.wire_f32           = true;
+	base.context_len        = 64u;
+	base.prefill_chunk      = 8u;
+	base.temperature        = 0.0f;
+	base.max_batch_size     = 1u;
+	base.prefix_cache_slots = 0u;
+
+	std::string err;
+	RunStats ref{};
+	{
+		EngineOptions ro = base;
+		ro.mode = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+		DualGpuEngine reng;
+		CHECK(reng.init(ro, &err) == 0, err.c_str());
+		CHECK(reng.generate(prompt, kMaxTokens, ref, nullptr, &err) == 0, err.c_str());
+	}
+	CHECK(ref.generated_ids.size() == kMaxTokens && ref.generated_ids[0] == 14 && ref.generated_ids[1] == 15,
+	      "the cycle model must keep walking the cycle from the prompt's last token");
+
+	auto run_solo = [&](DualGpuEngine &eng, uint32_t ckpt_pos, RunStats &out) {
+		bool done = false;
+		int rc_out = -1;
+		BatchSubmitItem item{};
+		item.req.prompt_ids            = prompt;
+		item.req.max_tokens            = kMaxTokens;
+		item.req.prefix_checkpoint_pos = ckpt_pos;
+		item.on_done = [&](int rc, const RunStats &st, const std::string &) {
+			rc_out = rc;
+			out    = st;
+			done   = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(item)) == 0, "hybrid mtp submit");
+		uint32_t g = 0u;
+		while (eng.step_batch(&err) && g++ < 256u) {}
+		CHECK(done && rc_out == 0 && g < 256u, "hybrid mtp solo finished cleanly");
+	};
+
+	/* MTP only: no verify pass is wider than draft_tokens */
+	RunStats mtp_only{};
+	{
+		EngineOptions o = base;
+		o.hybrid_draft.enable_prompt_copy = false;
+		DualGpuEngine eng;
+		CHECK(eng.init(o, &err) == 0, err.c_str());
+		run_solo(eng, 0u, mtp_only);
+	}
+	CHECK(mtp_only.generated_ids == ref.generated_ids, "MTP-only tokens must match the single-backend greedy decode");
+	CHECK(mtp_only.spec_rounds > 0u && mtp_only.spec_drafted <= kDraftTokens * mtp_only.spec_rounds &&
+	      mtp_only.spec_accepted == mtp_only.spec_drafted,
+	      "MTP-only drafts stay within draft_tokens and agree with the target");
+
+	/* Hybrid: the prompt-copy window widens a round beyond draft_tokens and saves rounds */
+	RunStats hyb{};
+	RunStats hyb_hit{};
+	{
+		EngineOptions o = base;
+		o.prefix_cache_slots = 4u;
+		o.prefix_cache_mb    = 16u;
+		DualGpuEngine eng;
+		CHECK(eng.init(o, &err) == 0, err.c_str());
+		run_solo(eng, 36u, hyb);
+		CHECK(!hyb.prefix_cache_hit, "first hybrid request is a cold prefill");
+		run_solo(eng, 0u, hyb_hit);
+		CHECK(hyb_hit.prefix_cache_hit && hyb_hit.cached_prompt_tokens == 36u,
+		      "second request restores the checkpoint saved at the 36-token boundary");
+	}
+	CHECK(hyb.generated_ids == ref.generated_ids, "hybrid tokens must match the single-backend greedy decode");
+	CHECK(hyb_hit.generated_ids == ref.generated_ids,
+	      "hybrid tokens after a PrefixCache restore must match the single-backend greedy decode");
+	for (const RunStats *st : {&hyb, &hyb_hit}) {
+		CHECK(st->spec_drafted > kDraftTokens * st->spec_rounds,
+		      "some round must verify a prompt-copy window wider than draft_tokens");
+		CHECK(st->spec_accepted > kDraftTokens * st->spec_rounds && st->spec_accepted == st->spec_drafted,
+		      "the copied cycle tokens must all be accepted");
+		CHECK(st->spec_rounds < mtp_only.spec_rounds, "the prompt-copy window must save speculative rounds");
+	}
+
+	std::printf("[PASS] mtp_same_gpu_hybrid_prompt_copy (%s): rounds mtp_only=%llu hybrid=%llu restored=%llu "
+		    "accepted=%llu/%llu\n",
+		    cpu_only ? "cpu" : "metal",
+		    static_cast<unsigned long long>(mtp_only.spec_rounds),
+		    static_cast<unsigned long long>(hyb.spec_rounds),
+		    static_cast<unsigned long long>(hyb_hit.spec_rounds),
+		    static_cast<unsigned long long>(hyb.spec_accepted),
+		    static_cast<unsigned long long>(hyb.spec_drafted));
 }
 
 void test_batcher_sampling_and_boundaries(bool cpu_only)
@@ -4352,12 +4144,186 @@ void test_unified_prefill_decode_step_and_busy_guard(bool cpu_only)
 		    cpu_only ? "cpu" : "metal");
 }
 
+/* --prefill-chunk: 0 asks for auto sizing; any positive value, even the 128 default, is explicit and kept. */
+void test_cli_prefill_chunk_auto_and_explicit()
+{
+	auto parse = [](std::initializer_list<const char *> args, EngineOptions &opts) {
+		std::vector<char *> argv{const_cast<char *>("prog")};
+		for (const char *a : args)
+			argv.push_back(const_cast<char *>(a));
+		cli::EngineCliState st;
+		int                 i = 1;
+		return cli::try_parse_engine_flag(static_cast<int>(argv.size()), argv.data(), i, opts, st);
+	};
+
+	EngineOptions opts{};
+	CHECK(opts.prefill_chunk == kDefaultPrefillChunk && !opts.prefill_chunk_explicit,
+	      "an untouched chunk is the auto-sized default");
+
+	CHECK(parse({"--prefill-chunk", "256"}, opts) == 1, "positive chunk accepted");
+	CHECK(opts.prefill_chunk == 256u && opts.prefill_chunk_explicit, "a positive chunk is explicit");
+	CHECK(parse({"--prefill-chunk", "0"}, opts) == 1, "--prefill-chunk 0 (auto) accepted");
+	CHECK(opts.prefill_chunk == 0u && !opts.prefill_chunk_explicit,
+	      "0 hands the chunk size back to the engine, undoing an earlier explicit chunk");
+	CHECK(parse({"--prefill-chunk", "128"}, opts) == 1 && opts.prefill_chunk == 128u &&
+		      opts.prefill_chunk_explicit,
+	      "an explicit chunk equal to the default is not auto");
+
+	const EngineOptions kept = opts;
+	for (const char *bad : {"abc", "-1", "", "12x", "4294967296"}) {
+		EngineOptions o = kept;
+		CHECK(parse({"--prefill-chunk", bad}, o) == -1, "malformed --prefill-chunk rejected");
+		CHECK(o.prefill_chunk == kept.prefill_chunk && o.prefill_chunk_explicit == kept.prefill_chunk_explicit,
+		      "a rejected --prefill-chunk leaves the options untouched");
+	}
+	EngineOptions missing = kept;
+	CHECK(parse({"--prefill-chunk"}, missing) == -1, "--prefill-chunk without a value rejected");
+	std::printf("[PASS] cli --prefill-chunk: 0 = auto, positive = explicit, malformed rejected\n");
+}
+
+/* Auto prefill chunk resolvers: which device is sized, its ceiling, the headroom step-down and the backend clamp. */
+void test_auto_prefill_chunk_resolvers()
+{
+	ModelConfig dense{};
+	ModelConfig few_experts{};
+	few_experts.n_experts = 63u;
+	ModelConfig many_experts{};
+	many_experts.n_experts = 64u;
+
+	auto device = [](ExecMode mode, GpuChoice prefill = GpuChoice::Hip, GpuChoice decode = GpuChoice::Metal) {
+		EngineOptions o{};
+		o.mode        = mode;
+		o.prefill_gpu = prefill;
+		o.decode_gpu  = decode;
+		return auto_prefill_chunk_device(o);
+	};
+	CHECK(device(ExecMode::SingleHip) == AutoChunkDevice::Hip, "single-hip sizes the HIP chunk");
+	CHECK(device(ExecMode::SingleMetal) == AutoChunkDevice::Metal, "single-metal sizes the Metal chunk");
+	for (ExecMode m : {ExecMode::SingleCpu, ExecMode::LayerSplit, ExecMode::ExpertSplit, ExecMode::Speculative})
+		CHECK(device(m) == AutoChunkDevice::None, "other modes keep the default chunk");
+	/* prefill-decode follows the GPU that runs prefill; the decode GPU never picks the tier */
+	CHECK(device(ExecMode::PrefillDecode, GpuChoice::Hip, GpuChoice::Metal) == AutoChunkDevice::Hip,
+	      "HIP prefill GPU gets the HIP tier");
+	CHECK(device(ExecMode::PrefillDecode, GpuChoice::Hip, GpuChoice::Hip) == AutoChunkDevice::Hip,
+	      "HIP prefill + HIP decode still sizes for HIP");
+	CHECK(device(ExecMode::PrefillDecode, GpuChoice::Metal, GpuChoice::Hip) == AutoChunkDevice::Metal,
+	      "Metal prefill GPU never gets the HIP tier, even with a HIP decode GPU");
+	CHECK(device(ExecMode::PrefillDecode, GpuChoice::Metal, GpuChoice::Metal) == AutoChunkDevice::Metal,
+	      "Metal prefill GPU gets the Metal tier");
+	CHECK(device(ExecMode::PrefillDecode, GpuChoice::Cpu, GpuChoice::Metal) == AutoChunkDevice::None,
+	      "a CPU prefill GPU keeps the default chunk");
+
+	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Hip, dense) == 512u, "HIP dense ceiling");
+	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Hip, few_experts) == 512u, "HIP < 64 experts ceiling");
+	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Hip, many_experts) == 2048u, "HIP >= 64 experts ceiling");
+	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Metal, dense) == kDefaultPrefillChunk,
+	      "Metal dense keeps the default");
+	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Metal, few_experts) == kDefaultPrefillChunk,
+	      "Metal < 64 experts keeps the default");
+	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Metal, many_experts) == 512u, "Metal >= 64 experts ceiling");
+	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::None, many_experts) == kDefaultPrefillChunk,
+	      "no device, no tier");
+
+	/* Scratch grows by 100 B per token: 12800 B (256), 38400 B (512), 89600 B (1024), 192000 B (2048) over the
+	 * default chunk, and each step needs four times that much headroom. */
+	auto linear = [](uint32_t chunk) -> uint64_t { return 1000u + 100u * static_cast<uint64_t>(chunk); };
+	CHECK(fit_auto_prefill_chunk(2048u, 4u * 192000u, linear) == 2048u, "ample headroom reaches the ceiling");
+	CHECK(fit_auto_prefill_chunk(2048u, 4u * 192000u - 1u, linear) == 1024u, "one byte short of 2048 steps down");
+	CHECK(fit_auto_prefill_chunk(2048u, 4u * 89600u, linear) == 1024u, "exact fit at 1024");
+	CHECK(fit_auto_prefill_chunk(2048u, 4u * 89600u - 1u, linear) == 512u, "one byte short of 1024 steps down");
+	CHECK(fit_auto_prefill_chunk(2048u, 4u * 38400u, linear) == 512u, "exact fit at 512");
+	CHECK(fit_auto_prefill_chunk(2048u, 4u * 38400u - 1u, linear) == 256u, "one byte short of 512 steps down");
+	CHECK(fit_auto_prefill_chunk(2048u, 4u * 12800u, linear) == 256u, "exact fit at 256");
+	CHECK(fit_auto_prefill_chunk(2048u, 4u * 12800u - 1u, linear) == kDefaultPrefillChunk,
+	      "no room above the default keeps the default");
+	CHECK(fit_auto_prefill_chunk(2048u, 0u, linear) == kDefaultPrefillChunk, "no headroom keeps the default");
+	CHECK(fit_auto_prefill_chunk(512u, std::numeric_limits<uint64_t>::max(), linear) == 512u,
+	      "unbounded headroom (device reports no limit) reaches the ceiling");
+	CHECK(fit_auto_prefill_chunk(kDefaultPrefillChunk, std::numeric_limits<uint64_t>::max(), linear) ==
+		      kDefaultPrefillChunk,
+	      "a ceiling at the default leaves nothing to grow");
+	CHECK(fit_auto_prefill_chunk(2048u, 0u, [](uint32_t) -> uint64_t { return 5u; }) == 2048u,
+	      "scratch that does not grow with the chunk never limits it");
+
+	CHECK(clamp_auto_prefill_chunk(2048u, 0u) == 2048u, "0 = the backend's grouped MoE is unbounded");
+	CHECK(clamp_auto_prefill_chunk(2048u, 4096u) == 2048u, "a chunk inside the cap is kept");
+	CHECK(clamp_auto_prefill_chunk(2048u, 2048u) == 2048u, "a chunk at the cap is kept");
+	CHECK(clamp_auto_prefill_chunk(2048u, 300u) == 300u, "a larger chunk clamps to the cap");
+	CHECK(clamp_auto_prefill_chunk(2048u, 128u) == 128u, "clamp to a cap equal to the default");
+	CHECK(clamp_auto_prefill_chunk(2048u, 100u) == kDefaultPrefillChunk,
+	      "a cap below the default clamps to the default, never below");
+	CHECK(clamp_auto_prefill_chunk(kDefaultPrefillChunk, 100u) == kDefaultPrefillChunk,
+	      "the default chunk is never reduced");
+	std::printf("[PASS] auto prefill chunk resolvers: device, ceiling, headroom step-down, backend clamp\n");
+}
+
+/*
+ * DualGpuEngine::init resolves the chunk per mode: 0 and the untouched default mean auto, a chunk the caller
+ * chose is kept, and a prefill-decode engine whose prefill GPU is neither HIP nor a large-MoE Metal model keeps
+ * the default rather than inheriting the HIP tier.
+ */
+void test_auto_prefill_chunk_engine_modes(bool cpu_only)
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen3, 1501u, 2u, 2u, false, 4u, 32u));
+
+	auto resolved_chunk = [&](EngineOptions opts, uint32_t &chunk) -> bool {
+		opts.model_path         = tmp.path();
+		opts.context_len        = 128u;
+		opts.max_batch_size     = 1u;
+		opts.prefix_cache_slots = 0u;
+		DualGpuEngine eng;
+		std::string   err;
+		if (eng.init(opts, &err) != 0) {
+			std::fprintf(stderr, "[FAIL] engine init: %s\n", err.c_str());
+			return false;
+		}
+		chunk = eng.options().prefill_chunk;
+		return true;
+	};
+
+	uint32_t chunk = 0u;
+	EngineOptions cpu{};
+	cpu.mode          = ExecMode::SingleCpu;
+	cpu.prefill_chunk = 0u; /* --prefill-chunk 0 */
+	CHECK(resolved_chunk(cpu, chunk), "single-cpu init with --prefill-chunk 0");
+	CHECK(chunk == kDefaultPrefillChunk, "--prefill-chunk 0 resolves to the default, never 0");
+
+	cpu.prefill_chunk          = 64u;
+	cpu.prefill_chunk_explicit = true;
+	CHECK(resolved_chunk(cpu, chunk) && chunk == 64u, "an explicit chunk is kept");
+
+	/* prefill-decode with a CPU prefill GPU has no device to size: the default chunk, not the HIP tier */
+	EngineOptions pd{};
+	pd.mode        = ExecMode::PrefillDecode;
+	pd.prefill_gpu = GpuChoice::Cpu;
+	pd.decode_gpu  = GpuChoice::Cpu;
+	CHECK(resolved_chunk(pd, chunk), "prefill-decode (cpu, cpu) init");
+	CHECK(chunk == kDefaultPrefillChunk, "a non-HIP prefill GPU never gets the HIP chunk tier");
+
+	if (!cpu_only) {
+		/* A dense model has no Metal tier above the default, so neither Metal mode may raise the chunk. */
+		EngineOptions pd_metal = pd;
+		pd_metal.prefill_gpu   = GpuChoice::Metal;
+		pd_metal.decode_gpu    = GpuChoice::Cpu;
+		CHECK(resolved_chunk(pd_metal, chunk), "prefill-decode (metal, cpu) init");
+		CHECK(chunk == kDefaultPrefillChunk, "a Metal prefill GPU never gets the HIP chunk tier");
+
+		EngineOptions metal{};
+		metal.mode = ExecMode::SingleMetal;
+		CHECK(resolved_chunk(metal, chunk), "single-metal init");
+		CHECK(chunk == kDefaultPrefillChunk, "dense single-metal keeps the default chunk");
+	}
+	std::printf("[PASS] auto prefill chunk engine modes (%s)\n", cpu_only ? "cpu" : "metal");
+}
+
 } /* namespace */
 
 int main()
 {
 	test_sampling_edge_cases();
 	test_base_contract_defaults();
+	test_cli_prefill_chunk_auto_and_explicit();
+	test_auto_prefill_chunk_resolvers();
 	test_arch_cpu(ArchKind::Qwen3,     "cpu qwen3");
 	test_arch_cpu(ArchKind::Qwen35,    "cpu qwen35");
 	test_arch_cpu(ArchKind::Qwen35Moe, "cpu qwen35moe");
@@ -4372,6 +4338,8 @@ int main()
 	test_continuous_batcher_modes_and_cancel(/*cpu_only=*/true);
 	test_option2_hybrid_speculative_autoswitch(/*cpu_only=*/true);
 	test_option2_native_mtp_and_prefix_cache(/*cpu_only=*/true);
+	test_cli_dflash2_and_hybrid_flags();
+	test_mtp_same_gpu_hybrid_prompt_copy(/*cpu_only=*/true);
 	test_batcher_sampling_and_boundaries(/*cpu_only=*/true);
 	test_option2_concurrent_submit_waiters_and_cancel_all(/*cpu_only=*/true);
 	test_batch_cow_prefix_sharing(/*cpu_only=*/true);
@@ -4383,10 +4351,11 @@ int main()
 	test_batch_hybrid_cow_prefix_cache(/*cpu_only=*/true);
 	test_batch_speculative_cow_rejected_draft_isolation(/*cpu_only=*/true);
 	test_unified_prefill_decode_step_and_busy_guard(/*cpu_only=*/true);
+	test_auto_prefill_chunk_engine_modes(/*cpu_only=*/true);
 
 #ifndef CINDER_BATCH_TEST_CPU_ONLY
-	cinder_metal_ctx_t *mctx = nullptr;
-	if (cinder_metal_ctx_create(&mctx) != 0 || !mctx) {
+	macrdna_metal_ctx_t *mctx = nullptr;
+	if (macrdna_metal_ctx_create(&mctx) != 0 || !mctx) {
 		std::fprintf(stderr, "Failed to create Metal context\n");
 		return 1;
 	}
@@ -4401,10 +4370,11 @@ int main()
 	test_metal_snapshot_isolation_and_expert_split(mctx);
 	test_metal_conv_k_head_dim_quant_and_realloc(mctx);
 	test_metal_expert_split_fp16_qwen4exp_and_edges(mctx);
-	cinder_metal_ctx_destroy(mctx);
+	macrdna_metal_ctx_destroy(mctx);
 	test_continuous_batcher_modes_and_cancel(/*cpu_only=*/false);
 	test_option2_hybrid_speculative_autoswitch(/*cpu_only=*/false);
 	test_option2_native_mtp_and_prefix_cache(/*cpu_only=*/false);
+	test_mtp_same_gpu_hybrid_prompt_copy(/*cpu_only=*/false);
 	test_batcher_sampling_and_boundaries(/*cpu_only=*/false);
 	test_option2_concurrent_submit_waiters_and_cancel_all(/*cpu_only=*/false);
 	test_batch_cow_prefix_sharing(/*cpu_only=*/false);
@@ -4416,6 +4386,7 @@ int main()
 	test_batch_hybrid_cow_prefix_cache(/*cpu_only=*/false);
 	test_batch_speculative_cow_rejected_draft_isolation(/*cpu_only=*/false);
 	test_unified_prefill_decode_step_and_busy_guard(/*cpu_only=*/false);
+	test_auto_prefill_chunk_engine_modes(/*cpu_only=*/false);
 #endif
 
 	if (g_fails != 0) {

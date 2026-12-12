@@ -2002,41 +2002,41 @@ public:
 	~ScopedSharedBuf()
 	{
 		if (buf_)
-			(void)cinder_metal_buf_destroy(buf_);
+			(void)macrdna_metal_buf_destroy(buf_);
 		if (mctx_)
-			cinder_metal_ctx_destroy(mctx_);
+			macrdna_metal_ctx_destroy(mctx_);
 	}
 	ScopedSharedBuf(const ScopedSharedBuf &) = delete;
 	ScopedSharedBuf &operator=(const ScopedSharedBuf &) = delete;
 
 	bool init(size_t min_bytes)
 	{
-		if (cinder_metal_ctx_create(&mctx_) != 0 || !mctx_)
+		if (macrdna_metal_ctx_create(&mctx_) != 0 || !mctx_)
 			return false;
-		const size_t sz = ((std::max<size_t>(min_bytes, CINDER_METAL_PAGE_SIZE) + CINDER_METAL_PAGE_SIZE - 1u) /
-				   CINDER_METAL_PAGE_SIZE) * CINDER_METAL_PAGE_SIZE;
+		const size_t sz = ((std::max<size_t>(min_bytes, MACRDNA_METAL_PAGE_SIZE) + MACRDNA_METAL_PAGE_SIZE - 1u) /
+				   MACRDNA_METAL_PAGE_SIZE) * MACRDNA_METAL_PAGE_SIZE;
 		void *raw = nullptr;
-		if (posix_memalign(&raw, CINDER_METAL_PAGE_SIZE, sz) != 0 || !raw)
+		if (posix_memalign(&raw, MACRDNA_METAL_PAGE_SIZE, sz) != 0 || !raw)
 			return false;
 		std::memset(raw, 0, sz);
 		auto free_raw = [](void *, void *ptr, size_t) { std::free(ptr); };
-		if (cinder_metal_buf_wrap(mctx_, raw, 0u, sz, CINDER_METAL_FLAG_ALLOW_STAGED, free_raw, nullptr,
+		if (macrdna_metal_buf_wrap(mctx_, raw, 0u, sz, MACRDNA_METAL_FLAG_ALLOW_STAGED, free_raw, nullptr,
 					  &buf_) != 0 || !buf_) {
 			std::free(raw);
 			return false;
 		}
 		return true;
 	}
-	cinder_metal_buf_t *buf() const { return buf_; }
+	macrdna_metal_buf_t *buf() const { return buf_; }
 	uint8_t *host() const
 	{
-		struct cinder_metal_buf_info info{};
-		return (buf_ && cinder_metal_buf_get_info(buf_, &info) == 0) ? static_cast<uint8_t *>(info.cpu_ptr) : nullptr;
+		struct macrdna_metal_buf_info info{};
+		return (buf_ && macrdna_metal_buf_get_info(buf_, &info) == 0) ? static_cast<uint8_t *>(info.cpu_ptr) : nullptr;
 	}
 
 private:
-	cinder_metal_ctx_t *mctx_ = nullptr;
-	cinder_metal_buf_t *buf_  = nullptr;
+	macrdna_metal_ctx_t *mctx_ = nullptr;
+	macrdna_metal_buf_t *buf_  = nullptr;
 };
 
 

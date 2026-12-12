@@ -26,8 +26,8 @@
  */
 
 #include "backend.h"
-#include "cinder_metal.h"
-#include "cinder_metal_hip.h"
+#include <macrdna/metal.h>
+#include <macrdna/metal_hip.h>
 #include "cli_options.h"
 #include "hip_graph_cache.h"
 #include "hip_quant_ops.h"
@@ -904,7 +904,7 @@ size_t alloc_bytes(unsigned long long p)
 
 size_t slab_round_up(size_t bytes)
 {
-	const size_t page = CINDER_METAL_PAGE_SIZE;
+	const size_t page = MACRDNA_METAL_PAGE_SIZE;
 	return (std::max<size_t>(bytes, page) + page - 1u) / page * page;
 }
 
@@ -918,15 +918,15 @@ public:
 	/* Host-staged slab: no R9700 address, so the backend copies through its own staging buffer. */
 	bool init_host(size_t min_bytes)
 	{
-		if (cinder_metal_ctx_create(&mctx_) != 0 || !mctx_)
+		if (macrdna_metal_ctx_create(&mctx_) != 0 || !mctx_)
 			return false;
 		const size_t sz  = slab_round_up(min_bytes);
 		void        *raw = nullptr;
-		if (posix_memalign(&raw, CINDER_METAL_PAGE_SIZE, sz) != 0 || !raw)
+		if (posix_memalign(&raw, MACRDNA_METAL_PAGE_SIZE, sz) != 0 || !raw)
 			return false;
 		std::memset(raw, 0, sz);
 		auto free_raw = [](void *, void *ptr, size_t) { std::free(ptr); };
-		if (cinder_metal_buf_wrap(mctx_, raw, 0u, sz, CINDER_METAL_FLAG_ALLOW_STAGED, free_raw, nullptr,
+		if (macrdna_metal_buf_wrap(mctx_, raw, 0u, sz, MACRDNA_METAL_FLAG_ALLOW_STAGED, free_raw, nullptr,
 					  &buf_) != 0 || !buf_) {
 			std::free(raw);
 			return false;
@@ -937,15 +937,15 @@ public:
 	/* Zero-copy slab: HIP host-mapped memory with an R9700 address (under the mock it is the host pointer). */
 	bool init_hip(const ComputeBackend &be, size_t min_bytes)
 	{
-		if (cinder_metal_ctx_create(&mctx_) != 0 || !mctx_ || !be.hip_alloc_fns())
+		if (macrdna_metal_ctx_create(&mctx_) != 0 || !mctx_ || !be.hip_alloc_fns())
 			return false;
-		if (cinder_metal_hip_alloc(mctx_, be.hip_alloc_fns(), slab_round_up(min_bytes),
-					   CINDER_METAL_FLAG_ALLOW_STAGED, &buf_) != 0 || !buf_)
+		if (macrdna_metal_hip_alloc(mctx_, be.hip_alloc_fns(), slab_round_up(min_bytes),
+					   MACRDNA_METAL_FLAG_ALLOW_STAGED, &buf_) != 0 || !buf_)
 			return false;
 		return refresh();
 	}
 
-	cinder_metal_buf_t *buf() const { return buf_; }
+	macrdna_metal_buf_t *buf() const { return buf_; }
 	uint8_t            *cpu() const { return static_cast<uint8_t *>(info_.cpu_ptr); }
 	size_t              size() const { return info_.size; }
 	uint64_t            gpuva() const { return info_.r9700_gpuva; }
@@ -954,21 +954,21 @@ public:
 private:
 	bool refresh()
 	{
-		return cinder_metal_buf_get_info(buf_, &info_) == 0 && info_.cpu_ptr != nullptr;
+		return macrdna_metal_buf_get_info(buf_, &info_) == 0 && info_.cpu_ptr != nullptr;
 	}
 	void release()
 	{
 		if (buf_)
-			(void)cinder_metal_buf_destroy(buf_);
+			(void)macrdna_metal_buf_destroy(buf_);
 		if (mctx_)
-			cinder_metal_ctx_destroy(mctx_);
+			macrdna_metal_ctx_destroy(mctx_);
 		buf_  = nullptr;
 		mctx_ = nullptr;
 	}
 
-	cinder_metal_ctx_t         *mctx_ = nullptr;
-	cinder_metal_buf_t         *buf_  = nullptr;
-	struct cinder_metal_buf_info info_{};
+	macrdna_metal_ctx_t         *mctx_ = nullptr;
+	macrdna_metal_buf_t         *buf_  = nullptr;
+	struct macrdna_metal_buf_info info_{};
 };
 
 /*
@@ -1046,13 +1046,13 @@ void test_load_failures()
 		CHECK(be->kind() == BackendKind::Hip);
 		CHECK(be->device_name().find("Mock R9700 (gfx1201)") != std::string::npos);
 		/* The shared-slab allocator hooks of the layer-/expert-split transport are exposed. */
-		const struct cinder_metal_hip_fns *fns = be->hip_alloc_fns();
+		const struct macrdna_metal_hip_fns *fns = be->hip_alloc_fns();
 		CHECK(fns != nullptr && fns->host_malloc != nullptr && fns->host_get_device_pointer != nullptr &&
 		      fns->host_free != nullptr);
 		CHECK_EQ(st()->module_load_count, 1);
 		CHECK_EQ(st()->last_stream_flags, 0x01u);
 		CHECK_EQ(st()->last_event_flags, 0x02u);
-		CHECK_EQ(st()->active_allocs, 2); /* the null-argument placeholder and the EXL3 registry scratch */
+		CHECK_EQ(st()->active_allocs, 2); /* the null-argument placeholder and EXL3 registry scratch (FITQ allocates lazily) */
 	}
 	CHECK_EQ(st()->module_unload_count, 1);
 	CHECK_EQ(st()->active_allocs, 0);
@@ -1091,7 +1091,10 @@ void test_kernel_lookups_and_rollback()
 	CHECK_EQ(seen["embed_lookup"], 1);
 	CHECK_EQ(seen["moe_grouped_gate_up_swiglu_nvfp4_wmma"], 1);
 
-	/* A failed lookup at any position rolls the whole backend back: nothing leaks. */
+	/*
+	 * A failed lookup at any position rolls the whole backend back: nothing leaks. That includes the INT8-activation
+	 * prefill kernels (`*_a8`, --fast-prefill), which are mandatory with the base symbols.
+	 */
 	for (size_t i = 0u; i < names.size(); i++) {
 		g_mock.reset_state();
 		st()->fail_get_fn_index = static_cast<int>(i);
@@ -1765,7 +1768,7 @@ void test_registry_tables_isolated_from_model_reload()
 		CHECK(be != nullptr);
 		CHECK_EQ(h.loads, 1);
 		CHECK(h.table != nullptr);
-		CHECK_EQ(st()->active_allocs, 3); /* the placeholder, the EXL3 registry scratch and the handler's table */
+		CHECK_EQ(st()->active_allocs, 3); /* the placeholder, EXL3 registry scratch, and the handler's table */
 
 		const Model &m = g_env->model;
 		CHECK(be->load_model(*m.store, m.cfg, 0u, m.cfg.n_layers, true, true) == 0);
@@ -3380,7 +3383,7 @@ void test_expert_split_validation()
 	CHECK(make_expert_pair(m, 4u, 8u, 0u, 4u, false, p));
 	ComputeBackend           &prim   = *p.primary;
 	ComputeBackend           &work   = *p.worker;
-	cinder_metal_buf_t *const slab   = p.slab.buf();
+	macrdna_metal_buf_t *const slab   = p.slab.buf();
 	const size_t              sz     = p.slab.size();
 	const size_t              route_bytes =
 		sizeof(MoeRouteHeader) + static_cast<size_t>(n) * kTopK * (sizeof(int32_t) + sizeof(float));
@@ -3392,7 +3395,7 @@ void test_expert_split_validation()
 		return prim.run_layer_split_moe_begin_slot(visit, slot, pos, tokens_n, 0u, 4u, slab, in_off, route_off,
 							   f32, &active);
 	};
-	auto work_call = [&](uint32_t visit, uint32_t tokens_n, cinder_metal_buf_t *buf, size_t in_off,
+	auto work_call = [&](uint32_t visit, uint32_t tokens_n, macrdna_metal_buf_t *buf, size_t in_off,
 			     size_t route_off, size_t out_off, bool f32) {
 		return work.run_moe_experts_from_shared(visit, tokens_n, buf, in_off, route_off, out_off, f32);
 	};
@@ -3545,7 +3548,7 @@ void test_expert_split_validation()
 			ExpertPair q;
 			CHECK(make_expert_pair(two, 4u, 8u, 0u, 4u, false, q));
 			ComputeBackend           &qp   = *q.primary;
-			cinder_metal_buf_t *const qslab = q.slab.buf();
+			macrdna_metal_buf_t *const qslab = q.slab.buf();
 			auto handed_blocks = [&](uint32_t &nb_out) {
 				if (qp.write_hidden_to_shared(qslab, kBoundaryOff, n, true) != 0)
 					return false;
@@ -3606,7 +3609,7 @@ void test_expert_split_batched()
 	CHECK(make_expert_pair(m, 4u, 8u, 0u, 4u, false, p));
 	ComputeBackend           &prim = *p.primary;
 	ComputeBackend           &work = *p.worker;
-	cinder_metal_buf_t *const slab = p.slab.buf();
+	macrdna_metal_buf_t *const slab = p.slab.buf();
 	const int32_t             two[2] = {5, 9};
 	BatchItem                 items[2] = {{0u, 6u}, {1u, 2u}};
 	uint32_t                  active = 0xDEADu;
@@ -3725,7 +3728,7 @@ void test_expert_split_primary_without_experts()
 	CHECK(make_expert_pair(m, 0u, 0u, 0u, kExperts, false, p));
 	ComputeBackend           &prim = *p.primary;
 	ComputeBackend           &work = *p.worker;
-	cinder_metal_buf_t *const slab = p.slab.buf();
+	macrdna_metal_buf_t *const slab = p.slab.buf();
 	uint32_t                  active = 0u;
 	CHECK(prim.embed_tokens(toks.data(), n) == 0);
 
@@ -5516,7 +5519,7 @@ void test_expert_split_begin_write_guards()
 	ExpertPair p;
 	CHECK(make_expert_pair(m, 4u, 8u, 0u, 4u, false, p));
 	ComputeBackend           &prim = *p.primary;
-	cinder_metal_buf_t *const slab = p.slab.buf();
+	macrdna_metal_buf_t *const slab = p.slab.buf();
 	constexpr uint32_t        n    = 2u;
 	const auto                toks = tokens(n);
 	const auto                ids  = tokens(32u);

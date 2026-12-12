@@ -76,10 +76,8 @@ inline std::string join_rel(const std::string &base, const std::string &rel)
 }
 inline const char kHipLibName[] = "libamdhip64.dylib";
 inline const char kHsacoName[]  = "r9700_ops.hsaco";
-inline const char kHrxHipDir[]  = "third_party/hrx-system/build-cinder/libhrx/src/binding/hip";
-inline const char kCudaLibName[]     = "libcinder_cuda.dylib";
-inline const char kDefaultCubin[]    = "cuda_sm86_ops.cubin";
-
+inline const char kCudaLibName[]  = "libcuda.dylib";
+inline const char kDefaultCubin[] = "cuda_sm86_ops.cubin";
 } // namespace artifact_paths_detail
 
 inline ExeLayout classify_exe_dir(const std::string &raw_exe_dir)
@@ -97,7 +95,54 @@ inline ExeLayout classify_exe_dir(const std::string &raw_exe_dir)
 	return ExeLayout::Other;
 }
 
-/* Candidate libamdhip64.dylib paths in probe order; empty when exe_dir is empty. */
+/* Canonical external macrdna SDK prefix candidates (never derived from cwd). */
+inline std::vector<std::string> macrdna_prefix_candidates(const std::string &env_macrdna_home,
+							  const std::string &env_home)
+{
+	using namespace artifact_paths_detail;
+	std::vector<std::string> out;
+	auto push_unique = [&](const std::string &cand) {
+		if (cand.empty())
+			return;
+		const std::string clean = strip_trailing_slashes(cand);
+		for (const auto &cur : out) {
+			if (cur == clean)
+				return;
+		}
+		out.push_back(clean);
+	};
+	if (!env_macrdna_home.empty())
+		push_unique(env_macrdna_home);
+	if (!env_home.empty())
+		push_unique(join_rel(strip_trailing_slashes(env_home), ".local/macrdna"));
+	push_unique("/opt/macrdna");
+	push_unique("/opt/homebrew/opt/macrdna/libexec");
+	push_unique("/usr/local/opt/macrdna/libexec");
+	return out;
+}
+
+/* Candidate libamdhip64.dylib paths under external macrdna SDK prefixes. */
+inline std::vector<std::string> macrdna_hip_lib_candidates(const std::string &env_macrdna_home,
+							   const std::string &env_home)
+{
+	using namespace artifact_paths_detail;
+	std::vector<std::string> out;
+	for (const auto &pfx : macrdna_prefix_candidates(env_macrdna_home, env_home))
+		out.push_back(join_rel(pfx, std::string("lib/") + kHipLibName));
+	return out;
+}
+
+/* Environment override for libamdhip64.dylib: CINDER_HIP_LIB takes precedence over MACRDNA_HIP_LIB. */
+inline std::string resolve_env_hip_lib()
+{
+	if (const char *env = std::getenv("CINDER_HIP_LIB"); env && env[0] != '\0')
+		return std::string(env);
+	if (const char *env = std::getenv("MACRDNA_HIP_LIB"); env && env[0] != '\0')
+		return std::string(env);
+	return {};
+}
+
+/* Executable-relative candidate libamdhip64.dylib paths in probe order; empty when exe_dir is empty. */
 inline std::vector<std::string> hip_lib_candidates(const std::string &raw_exe_dir)
 {
 	using namespace artifact_paths_detail;
@@ -106,29 +151,23 @@ inline std::vector<std::string> hip_lib_candidates(const std::string &raw_exe_di
 		return out;
 	const std::string exe_dir = strip_trailing_slashes(raw_exe_dir);
 	const std::string lib = kHipLibName;
-	const std::string hrx = std::string(kHrxHipDir) + "/" + lib;
 	switch (classify_exe_dir(exe_dir)) {
 	case ExeLayout::Installed:
 		out.push_back(join_rel(exe_dir, "../../lib/" + lib));
 		break;
 	case ExeLayout::InTreeBuild:
-		out.push_back(join_rel(exe_dir, "hip/" + lib));
 		out.push_back(join_rel(exe_dir, lib));
-		out.push_back(join_rel(exe_dir, "../" + hrx));
 		break;
 	case ExeLayout::InTreeBuildSubdir:
-		out.push_back(join_rel(exe_dir, "../hip/" + lib));
-		out.push_back(join_rel(exe_dir, "../../" + hrx));
+		out.push_back(join_rel(exe_dir, "../" + lib));
 		break;
 	case ExeLayout::Other:
 		out.push_back(join_rel(exe_dir, lib));
 		out.push_back(join_rel(exe_dir, "../lib/" + lib));
-		out.push_back(join_rel(exe_dir, "hip/" + lib));
 		break;
 	}
 	return out;
 }
-
 /* Candidate Metal library paths for `filename` (e.g. "metal_ops.metallib") in probe order. */
 inline std::vector<std::string> metallib_candidates(const std::string &raw_exe_dir, const char *filename)
 {
@@ -164,7 +203,54 @@ inline std::vector<std::string> hsaco_candidates(const std::string &exe_dir)
 	return metallib_candidates(exe_dir, artifact_paths_detail::kHsacoName);
 }
 
-/* Candidate libcinder_cuda.dylib paths in probe order; empty when exe_dir is empty. */
+/* Canonical external macnv SDK prefix candidates (never derived from cwd). */
+inline std::vector<std::string> macnv_prefix_candidates(const std::string &env_macnv_home,
+							const std::string &env_home)
+{
+	using namespace artifact_paths_detail;
+	std::vector<std::string> out;
+	auto push_unique = [&](const std::string &cand) {
+		if (cand.empty())
+			return;
+		const std::string clean = strip_trailing_slashes(cand);
+		for (const auto &cur : out) {
+			if (cur == clean)
+				return;
+		}
+		out.push_back(clean);
+	};
+	if (!env_macnv_home.empty())
+		push_unique(env_macnv_home);
+	if (!env_home.empty())
+		push_unique(join_rel(strip_trailing_slashes(env_home), ".local/macnv"));
+	push_unique("/opt/macnv");
+	push_unique("/opt/homebrew/opt/macnv/libexec");
+	push_unique("/usr/local/opt/macnv/libexec");
+	return out;
+}
+
+/* Candidate libcuda.dylib paths under external macnv SDK prefixes. */
+inline std::vector<std::string> macnv_cuda_lib_candidates(const std::string &env_macnv_home,
+							  const std::string &env_home)
+{
+	using namespace artifact_paths_detail;
+	std::vector<std::string> out;
+	for (const auto &pfx : macnv_prefix_candidates(env_macnv_home, env_home))
+		out.push_back(join_rel(pfx, std::string("lib/") + kCudaLibName));
+	return out;
+}
+
+/* Environment override for libcuda.dylib: CINDER_CUDA_LIB takes precedence over MACNV_CUDA_LIB. */
+inline std::string resolve_env_cuda_lib()
+{
+	if (const char *env = std::getenv("CINDER_CUDA_LIB"); env && env[0] != '\0')
+		return std::string(env);
+	if (const char *env = std::getenv("MACNV_CUDA_LIB"); env && env[0] != '\0')
+		return std::string(env);
+	return {};
+}
+
+/* Executable-relative candidate libcuda.dylib paths in probe order; empty when exe_dir is empty. */
 inline std::vector<std::string> cuda_lib_candidates(const std::string &raw_exe_dir)
 {
 	using namespace artifact_paths_detail;

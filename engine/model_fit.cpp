@@ -1,0 +1,1282 @@
+/*
+ * Cinder: engine/model_fit.cpp
+ *
+ * Pure zero-GPU model footprint inspection and hardware-aware placement planner.
+ * Strictly format-agnostic per ADR 0002 (never references WeightFormat::*; accounts
+ * multi-plane weights via TensorView::total_nbytes()).
+ */
+#include "model_fit.h"
+
+#include "dflash2_model.h"
+#include "json.h"
+#include "inkling2_model.h"
+#include "mla_model.h"
+#include "quant_format.h"
+#include "scheduler.h" /* EngineOptions and its inline helpers only */
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <sstream>
+#include <sys/sysctl.h>
+
+namespace cinder {
+namespace {
+
+constexpr double   kHipAutoBudgetShare     = 0.875;
+constexpr float    kHipFallbackBudgetGb    = 28.0f;
+constexpr uint64_t kGiB                    = 1024ull * 1024ull * 1024ull;
+constexpr uint64_t kMiB                    = 1024ull * 1024ull;
+constexpr uint32_t kMinAutoContext         = 2048u;
+constexpr uint32_t kDefaultAutoContextCap  = 32768u;
+constexpr uint64_t kUnifiedFirstMinWeights = 8ull * kGiB;
+constexpr uint64_t kMinHipSplitBudget      = 2ull * kGiB;
+
+uint64_t sat_sub(uint64_t a, uint64_t b)
+{
+	return (a > b) ? (a - b) : 0u;
+}
+
+std::string fmt_gib(uint64_t bytes)
+{
+	char buf[48];
+	const double gib = static_cast<double>(bytes) / static_cast<double>(kGiB);
+	std::snprintf(buf, sizeof(buf), "%.2f GiB", gib);
+	return buf;
+}
+
+bool is_routed_expert_tensor_name(std::string_view name)
+{
+	return name.find("ffn_gate_exps.") != std::string_view::npos ||
+	       name.find("ffn_up_exps.") != std::string_view::npos ||
+	       name.find("ffn_gate_up_exps.") != std::string_view::npos ||
+	       name.find("ffn_down_exps.") != std::string_view::npos;
+}
+
+bool parse_blk_layer_idx(std::string_view name, uint32_t n_layers, uint32_t &out_layer)
+{
+	if (name.size() <= 4u || name.compare(0u, 4u, "blk.") != 0)
+		return false;
+	size_t pos = 4u;
+	uint32_t val = 0u;
+	bool any = false;
+	while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9') {
+		any = true;
+		val = val * 10u + static_cast<uint32_t>(name[pos] - '0');
+		if (val >= n_layers)
+			return false;
+		++pos;
+	}
+	if (!any || pos >= name.size() || name[pos] != '.')
+		return false;
+	out_layer = val;
+	return true;
+}
+
+uint32_t effective_auto_cap(const ModelFootprint &fp)
+{
+	const uint32_t native = fp.max_model_context > 0u ? fp.max_model_context : 4096u;
+	return std::min(native, kDefaultAutoContextCap);
+}
+
+uint32_t align_down_block(uint32_t tokens)
+{
+	return (tokens / kKvBlockSize) * kKvBlockSize;
+}
+
+/* Estimate total KV + recurrent state bytes for `ctx_len` tokens and `slots` batch slots. */
+uint64_t estimate_state_bytes(const ModelFootprint &fp, uint32_t ctx_len, uint32_t slots)
+{
+	const uint64_t eff_slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(slots));
+	const uint64_t kv_tokens = eff_slots * static_cast<uint64_t>(ctx_len);
+	const uint64_t kv_bytes  = kv_tokens * fp.kv_bytes_per_token;
+	const uint64_t rec_bytes = (eff_slots + 1ull) * fp.recurrent_state_per_slot;
+	return kv_bytes + rec_bytes;
+}
+
+/*
+ * Resolve context length against remaining `headroom` for KV bytes given per-token KV cost: `slots` slots of
+ * `kv_bytes_per_token_on_device` plus `extra_kv_bytes_per_ctx_token` that does not scale with slots (a drafter).
+ */
+bool size_context_for_headroom(const ModelFootprint &fp,
+			       uint32_t requested_ctx,
+			       uint32_t slots,
+			       uint64_t total_budget,
+			       uint64_t fixed_non_kv_bytes,
+			       uint64_t kv_bytes_per_token_on_device,
+			       uint32_t &out_ctx,
+			       uint64_t &out_total_bytes,
+			       uint64_t extra_kv_bytes_per_ctx_token = 0u)
+{
+	if (fixed_non_kv_bytes > total_budget)
+		return false;
+	const uint64_t avail_for_kv = total_budget - fixed_non_kv_bytes;
+	const uint64_t eff_slots    = std::max<uint64_t>(1ull, static_cast<uint64_t>(slots));
+	const uint64_t per_ctx_tok  = eff_slots * kv_bytes_per_token_on_device + extra_kv_bytes_per_ctx_token;
+
+	if (requested_ctx > 0u) {
+		const uint32_t clamped = (fp.max_model_context > 0u && requested_ctx > fp.max_model_context)
+						 ? fp.max_model_context
+						 : requested_ctx;
+		const uint64_t need_kv = static_cast<uint64_t>(clamped) * per_ctx_tok;
+		if (need_kv > avail_for_kv)
+			return false;
+		out_ctx         = clamped;
+		out_total_bytes = fixed_non_kv_bytes + need_kv;
+		return true;
+	}
+
+	const uint32_t cap = effective_auto_cap(fp);
+	if (per_ctx_tok == 0u) {
+		out_ctx         = cap;
+		out_total_bytes = fixed_non_kv_bytes;
+		return true;
+	}
+	const uint64_t max_tok = avail_for_kv / per_ctx_tok;
+	const uint32_t min_ctx = std::min(kMinAutoContext, cap);
+	if (max_tok < min_ctx)
+		return false;
+	uint32_t chosen = static_cast<uint32_t>(std::min<uint64_t>(max_tok, cap));
+	chosen = align_down_block(chosen);
+	if (chosen < min_ctx)
+		chosen = min_ctx;
+	out_ctx         = chosen;
+	out_total_bytes = fixed_non_kv_bytes + static_cast<uint64_t>(chosen) * per_ctx_tok;
+	return true;
+}
+
+bool try_single_device(const ModelFootprint &fp,
+		       const FitRequest &req,
+		       FitExecMode mode,
+		       uint64_t budget,
+		       uint64_t metal_budget,
+		       uint64_t hip_budget,
+		       FitPlan &out,
+		       uint64_t extra_fixed_bytes = 0u,
+		       uint64_t extra_kv_bytes_per_token = 0u)
+{
+	if (budget == 0u)
+		return false;
+	const uint32_t slots = std::max<uint32_t>(1u, req.max_batch_size);
+	const uint64_t fixed = fp.total_weight_bytes + extra_fixed_bytes +
+			       (static_cast<uint64_t>(slots) + 1ull) * fp.recurrent_state_per_slot +
+			       fp.runtime_overhead_bytes;
+	uint32_t ctx = 0u;
+	uint64_t total = 0u;
+	if (!size_context_for_headroom(fp, req.requested_context_len, slots, budget, fixed,
+				       fp.kv_bytes_per_token, ctx, total, extra_kv_bytes_per_token)) {
+		return false;
+	}
+
+	out                      = FitPlan{};
+	out.fits                 = true;
+	out.chosen_mode          = mode;
+	out.resolved_context_len = ctx;
+	out.metal_budget_bytes   = metal_budget;
+	out.hip_budget_bytes     = hip_budget;
+	if (mode == FitExecMode::SingleHip) {
+		out.first_gpu   = FitGpuChoice::Hip;
+		out.second_gpu  = FitGpuChoice::Metal;
+		out.hip_bytes   = total;
+		out.metal_bytes = 0u;
+	} else if (mode == FitExecMode::SingleMetal) {
+		out.first_gpu   = FitGpuChoice::Metal;
+		out.second_gpu  = FitGpuChoice::Hip;
+		out.metal_bytes = total;
+		out.hip_bytes   = 0u;
+	} else {
+		out.first_gpu   = FitGpuChoice::Cpu;
+		out.second_gpu  = FitGpuChoice::Cpu;
+		out.metal_bytes = 0u;
+		out.hip_bytes   = 0u;
+	}
+	return true;
+}
+
+bool try_expert_split(const ModelFootprint &fp,
+		      const FitRequest &req,
+		      uint64_t avail_first,
+		      uint64_t avail_second,
+		      FitGpuChoice first_gpu,
+		      FitGpuChoice second_gpu,
+		      uint64_t metal_budget,
+		      uint64_t hip_budget,
+		      FitPlan &out)
+{
+	if (!fp.is_moe || fp.routed_expert_bytes == 0u || avail_first == 0u || avail_second == 0u)
+		return false;
+	if (fp.n_experts == 1u)
+		return false;
+	if (second_gpu == FitGpuChoice::Hip && avail_second < kMinHipSplitBudget)
+		return false;
+	const uint32_t slots = std::max<uint32_t>(1u, req.max_batch_size);
+	const uint64_t second_overhead = std::min<uint64_t>(fp.runtime_overhead_bytes, 512ull * kMiB);
+	if (avail_second <= second_overhead)
+		return false;
+
+	const uint64_t second_room = avail_second - second_overhead;
+	double raw_ratio = 0.0;
+	if (req.mode_explicit && std::isfinite(req.expert_ratio) && req.expert_ratio > 0.0f) {
+		raw_ratio = std::clamp(static_cast<double>(req.expert_ratio), 0.0, 1.0);
+	} else {
+		raw_ratio = std::min(1.0, static_cast<double>(second_room) /
+						  static_cast<double>(fp.routed_expert_bytes));
+		if (raw_ratio < 0.10)
+			return false;
+	}
+
+	/* Snap ratio to whole expert granularity matching DualGpuEngine::resolve_hip_experts (cap n_experts - 1). */
+	const bool explicit_ratio = (req.mode_explicit && std::isfinite(req.expert_ratio) && req.expert_ratio > 0.0f);
+	float ratio = static_cast<float>(raw_ratio);
+	uint64_t second_exp_bytes = static_cast<uint64_t>(std::floor(raw_ratio * static_cast<double>(fp.routed_expert_bytes)));
+	if (fp.n_experts >= 2u) {
+		uint32_t sec_exps = 0u;
+		if (explicit_ratio) {
+			long rounded = std::lround(raw_ratio * static_cast<double>(fp.n_experts));
+			sec_exps = static_cast<uint32_t>(std::clamp<long>(rounded, 1l, static_cast<long>(fp.n_experts - 1u)));
+		} else {
+			sec_exps = static_cast<uint32_t>(std::floor(raw_ratio * static_cast<double>(fp.n_experts)));
+			if (sec_exps == 0u)
+				return false;
+			sec_exps = std::min(sec_exps, fp.n_experts - 1u);
+		}
+		ratio = static_cast<float>(sec_exps) / static_cast<float>(fp.n_experts);
+		second_exp_bytes = (fp.routed_expert_bytes * static_cast<uint64_t>(sec_exps)) / fp.n_experts;
+	}
+	if (second_exp_bytes > second_room)
+		return false;
+	const uint64_t first_exp_bytes = sat_sub(fp.routed_expert_bytes, second_exp_bytes);
+	const uint64_t first_fixed = fp.shared_trunk_bytes + first_exp_bytes +
+				     (static_cast<uint64_t>(slots) + 1ull) * fp.recurrent_state_per_slot +
+				     fp.runtime_overhead_bytes;
+	uint32_t ctx = 0u;
+	uint64_t first_total = 0u;
+	if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_first, first_fixed,
+				       fp.kv_bytes_per_token, ctx, first_total)) {
+		return false;
+	}
+
+	out                      = FitPlan{};
+	out.fits                 = true;
+	out.chosen_mode          = FitExecMode::ExpertSplit;
+	out.first_gpu            = first_gpu;
+	out.second_gpu           = second_gpu;
+	out.expert_ratio         = ratio;
+	out.resolved_context_len = ctx;
+	out.metal_bytes          = (first_gpu == FitGpuChoice::Metal ? first_total : 0u) +
+				   (second_gpu == FitGpuChoice::Metal ? (second_exp_bytes + second_overhead) : 0u);
+	out.hip_bytes            = (first_gpu == FitGpuChoice::Hip ? first_total : 0u) +
+				   (second_gpu == FitGpuChoice::Hip ? (second_exp_bytes + second_overhead) : 0u);
+	out.metal_budget_bytes   = metal_budget;
+	out.hip_budget_bytes     = hip_budget;
+	return true;
+}
+
+bool try_layer_split(const ModelFootprint &fp,
+		     const FitRequest &req,
+		     uint64_t avail_first,
+		     uint64_t avail_second,
+		     FitGpuChoice first_gpu,
+		     FitGpuChoice second_gpu,
+		     uint64_t metal_budget,
+		     uint64_t hip_budget,
+		     FitPlan &out)
+{
+	if (fp.n_layers < 2u || avail_first == 0u || avail_second == 0u)
+		return false;
+	if (first_gpu == FitGpuChoice::Hip && avail_first < kMinHipSplitBudget)
+		return false;
+	if (second_gpu == FitGpuChoice::Hip && avail_second < kMinHipSplitBudget)
+		return false;
+	const uint32_t slots = std::max<uint32_t>(1u, req.max_batch_size);
+	const uint64_t per_dev_overhead = fp.runtime_overhead_bytes;
+	const uint64_t sum_layers = [&]() {
+		uint64_t s = 0u;
+		for (uint64_t b : fp.per_layer_bytes)
+			s += b;
+		return s;
+	}();
+	const uint64_t non_layer_bytes = sat_sub(fp.total_weight_bytes, sum_layers);
+	/* Split non-layer weights (embed on first GPU, head on second GPU). */
+	const uint64_t embed_est = non_layer_bytes / 2u;
+	const uint64_t head_est  = sat_sub(non_layer_bytes, embed_est);
+	const uint64_t avg_layer = fp.n_layers > 0u ? (sum_layers / fp.n_layers) : 0u;
+
+	const uint32_t fixed_split = (req.mode_explicit && req.split_layer > 0u) ? req.split_layer : 0u;
+	if (fixed_split >= fp.n_layers)
+		return false;
+
+	uint32_t best_split  = 0u;
+	uint32_t best_ctx    = 0u;
+	uint64_t best_first  = 0u;
+	uint64_t best_second = 0u;
+
+	uint64_t prefix_w = 0u;
+	for (uint32_t s = 1u; s < fp.n_layers; ++s) {
+		const uint64_t lb = (s - 1u < fp.per_layer_bytes.size()) ? fp.per_layer_bytes[s - 1u] : avg_layer;
+		prefix_w += lb;
+		if (fixed_split > 0u && s != fixed_split)
+			continue;
+		const uint64_t suffix_w = sat_sub(sum_layers, prefix_w);
+
+		const double frac_first  = static_cast<double>(s) / static_cast<double>(fp.n_layers);
+		const double frac_second = 1.0 - frac_first;
+
+		const uint64_t kv_per_tok_first  = static_cast<uint64_t>(std::ceil(static_cast<double>(fp.kv_bytes_per_token) * frac_first));
+		const uint64_t kv_per_tok_second = static_cast<uint64_t>(std::ceil(static_cast<double>(fp.kv_bytes_per_token) * frac_second));
+		const uint64_t rec_first   = static_cast<uint64_t>(std::ceil(static_cast<double>((slots + 1ull) * fp.recurrent_state_per_slot) * frac_first));
+		const uint64_t rec_second  = static_cast<uint64_t>(std::ceil(static_cast<double>((slots + 1ull) * fp.recurrent_state_per_slot) * frac_second));
+
+		const uint64_t fixed_first  = embed_est + prefix_w + rec_first + per_dev_overhead;
+		const uint64_t fixed_second = head_est + suffix_w + rec_second + per_dev_overhead;
+
+		uint32_t ctx_1 = 0u, ctx_2 = 0u;
+		uint64_t tot_1 = 0u, tot_2 = 0u;
+		if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_first, fixed_first,
+					       kv_per_tok_first, ctx_1, tot_1))
+			continue;
+		if (!size_context_for_headroom(fp, req.requested_context_len, slots, avail_second, fixed_second,
+					       kv_per_tok_second, ctx_2, tot_2))
+			continue;
+
+		const uint32_t ctx = std::min(ctx_1, ctx_2);
+		const uint64_t eff_slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(slots));
+		const uint64_t adj_1 = fixed_first + static_cast<uint64_t>(ctx) * eff_slots * kv_per_tok_first;
+		const uint64_t adj_2 = fixed_second + static_cast<uint64_t>(ctx) * eff_slots * kv_per_tok_second;
+
+		/* Prefer the largest context, then maximize layers placed on the first GPU. */
+		if (ctx > best_ctx || (ctx == best_ctx && s > best_split)) {
+			best_ctx    = ctx;
+			best_split  = s;
+			best_first  = adj_1;
+			best_second = adj_2;
+		}
+	}
+
+	if (best_split == 0u)
+		return false;
+
+	out                      = FitPlan{};
+	out.fits                 = true;
+	out.chosen_mode          = FitExecMode::LayerSplit;
+	out.first_gpu            = first_gpu;
+	out.second_gpu           = second_gpu;
+	out.split_layer          = best_split;
+	out.resolved_context_len = best_ctx;
+	out.metal_bytes          = (first_gpu == FitGpuChoice::Metal ? best_first : 0u) +
+				   (second_gpu == FitGpuChoice::Metal ? best_second : 0u);
+	out.hip_bytes            = (first_gpu == FitGpuChoice::Hip ? best_first : 0u) +
+				   (second_gpu == FitGpuChoice::Hip ? best_second : 0u);
+	out.metal_budget_bytes   = metal_budget;
+	out.hip_budget_bytes     = hip_budget;
+	return true;
+}
+
+const char *fit_gpu_display_name(FitGpuChoice g)
+{
+	switch (g) {
+	case FitGpuChoice::Hip:   return "R9700";
+	case FitGpuChoice::Metal: return "Metal";
+	case FitGpuChoice::Cpu:   return "CPU";
+	}
+	return "Metal";
+}
+
+std::string build_success_reason(AutoPolicy policy, bool explicit_mode, const ModelFootprint &fp, const FitPlan &p)
+{
+	std::ostringstream os;
+	if (explicit_mode)
+		os << "explicit";
+	else
+		os << auto_policy_name(policy);
+	os << ": " << fmt_gib(fp.total_weight_bytes) << " weights, ctx " << p.resolved_context_len << " -> "
+	   << fit_exec_mode_name(p.chosen_mode);
+	auto dev_bytes_str = [&](FitGpuChoice g) -> std::string {
+		if (g == FitGpuChoice::Hip)
+			return fmt_gib(p.hip_bytes);
+		if (g == FitGpuChoice::Metal)
+			return fmt_gib(p.metal_bytes);
+		return "host RAM";
+	};
+	if (p.chosen_mode == FitExecMode::SingleHip) {
+		os << " (R9700 " << fmt_gib(p.hip_bytes) << " / " << fmt_gib(p.hip_budget_bytes) << ")";
+	} else if (p.chosen_mode == FitExecMode::SingleMetal) {
+		os << " (Metal " << fmt_gib(p.metal_bytes) << " / " << fmt_gib(p.metal_budget_bytes) << ")";
+	} else if (p.chosen_mode == FitExecMode::ExpertSplit) {
+		char pct[16];
+		std::snprintf(pct, sizeof(pct), "%.0f%%", p.expert_ratio * 100.0f);
+		os << " (" << fit_gpu_display_name(p.first_gpu) << " trunk " << dev_bytes_str(p.first_gpu);
+		if (p.first_gpu == FitGpuChoice::Metal)
+			os << " / " << fmt_gib(p.metal_budget_bytes);
+		else if (p.first_gpu == FitGpuChoice::Hip)
+			os << " / " << fmt_gib(p.hip_budget_bytes);
+		os << ", " << fit_gpu_display_name(p.second_gpu) << " " << pct << " experts " << dev_bytes_str(p.second_gpu);
+		if (p.second_gpu == FitGpuChoice::Metal)
+			os << " / " << fmt_gib(p.metal_budget_bytes);
+		else if (p.second_gpu == FitGpuChoice::Hip)
+			os << " / " << fmt_gib(p.hip_budget_bytes);
+		os << ")";
+	} else if (p.chosen_mode == FitExecMode::LayerSplit) {
+		os << " (" << fit_gpu_display_name(p.first_gpu) << " layers 0.."
+		   << (p.split_layer > 0u ? p.split_layer - 1u : 0u) << " " << dev_bytes_str(p.first_gpu)
+		   << ", " << fit_gpu_display_name(p.second_gpu) << " layers " << p.split_layer << ".."
+		   << (fp.n_layers > 0u ? fp.n_layers - 1u : 0u) << " " << dev_bytes_str(p.second_gpu) << ")";
+	}
+	return os.str();
+}
+
+void set_fit_err(std::string *err, std::string msg)
+{
+	if (err)
+		*err = std::move(msg);
+}
+
+/* Allocator slack plus activation scratch of one backend holding a model of `cfg`. */
+uint64_t runtime_overhead_bytes(const ModelConfig &cfg)
+{
+	const uint64_t act_scratch = static_cast<uint64_t>(std::max<uint32_t>(cfg.d_model, 1024u)) * 128ull * 64ull;
+	return 512ull * kMiB + act_scratch;
+}
+
+int open_drafter_store(const std::string &path,
+		       const char *what,
+		       std::unique_ptr<ModelStore> &store,
+		       ModelConfig &cfg,
+		       std::string *err)
+{
+	std::string e;
+	int rc = open_model_store(path, store, &e, ModelStoreOpenMode::Metadata);
+	if (rc == 0 && !store)
+		rc = -EIO;
+	if (rc == 0)
+		rc = store->parse_model_config(cfg, &e);
+	if (rc != 0)
+		set_fit_err(err, std::string(what) + " '" + path + "': " + e);
+	return rc;
+}
+
+/*
+ * A standalone MTP drafter backend (separate --mtp-model, or draft GPU != target GPU): the MTP block weights,
+ * selected like the engine loader (blk.<n_layers>.*, or blk.0.* in an MTP-only checkpoint, plus nextn.* / mtp.*),
+ * its own embedding, head and runtime overhead, and a one-slot FP16 MTP KV cache (+ GLM-5 DSA indexer rows).
+ */
+void describe_mtp_drafter(const ModelStore &store, const ModelConfig &cfg, FitRequest &req)
+{
+	uint32_t mtp_l = cfg.mtp_layer_idx();
+	if (!store.find_tensor("blk." + std::to_string(mtp_l) + ".nextn.eh_proj.weight") &&
+	    store.find_tensor("blk.0.nextn.eh_proj.weight")) {
+		mtp_l = 0u;
+	}
+	const std::string blk_pfx   = "blk." + std::to_string(mtp_l) + ".";
+	const std::string nextn_pfx = blk_pfx + "nextn.";
+	const bool blk_has_attn = store.find_tensor(blk_pfx + "attn_q.weight") != nullptr ||
+				  store.find_tensor(blk_pfx + "attn_kv_a_mqa.weight") != nullptr;
+	const std::string &block_pfx = blk_has_attn ? blk_pfx : nextn_pfx;
+	uint64_t weights = 0u;
+	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+		if (name.compare(0u, block_pfx.size(), block_pfx) == 0 || name.compare(0u, 6u, "nextn.") == 0 ||
+		    name.compare(0u, 4u, "mtp.") == 0 || name == "token_embd.weight" || name == "output.weight" ||
+		    name == "output_norm.weight") {
+			weights += tv.total_nbytes();
+		}
+	});
+
+	uint64_t kv_per_tok = cfg.uses_mla()
+				      ? static_cast<uint64_t>(mla_compressed_kv_row_elems(cfg.mla)) * sizeof(uint16_t)
+				      : 2ull * cfg.n_kv_heads * cfg.head_dim * sizeof(uint16_t);
+	if (cfg.is_glm5() && cfg.glm5.dsa.head_dim > 0u) {
+		const DsaIndexerParams &dp = cfg.glm5.dsa;
+		const uint64_t idx_row = static_cast<uint64_t>(dp.head_dim) * sizeof(float);
+		kv_per_tok += 2ull * idx_row;
+		if (dp.kpool > 0u)
+			kv_per_tok += (idx_row + dp.kpool - 1ull) / dp.kpool;
+	}
+	req.spec_draft_sized              = true;
+	req.spec_draft_fixed_bytes        = weights + runtime_overhead_bytes(cfg);
+	req.spec_draft_kv_bytes_per_token = kv_per_tok;
+}
+
+/* Size the drafter of an explicit Speculative launch `o` (already carrying init's defaults) into `req`. */
+int describe_spec_drafter(EngineOptions &o, const ModelStore &store, const ModelConfig &cfg, FitRequest &req,
+			  std::string *err)
+{
+	std::unique_ptr<ModelStore> draft_store;
+	ModelConfig                 draft_cfg;
+	switch (o.draft_mode) {
+	case DraftMode::DFlash2: {
+		if (o.dflash2_model_path.empty())
+			return 0; /* init refuses the launch */
+		DFlash2Config d2_cfg;
+		std::string   e;
+		if (int rc = parse_dflash2_config(o.dflash2_model_path, d2_cfg, &e); rc != 0) {
+			set_fit_err(err, "DFlash2 checkpoint '" + o.dflash2_model_path + "': " + e);
+			return rc;
+		}
+		/* As init: without an explicit --draft-tokens a round drafts the whole block. */
+		if (!o.draft_tokens_explicit && d2_cfg.block_size > 1u)
+			o.draft_tokens = d2_cfg.block_size - 1u;
+		req.spec_draft_sized       = true;
+		req.spec_draft_fixed_bytes = estimate_dflash2_drafter_bytes(d2_cfg, cfg, o, o.dflash2_model_path);
+		return 0;
+	}
+	case DraftMode::Mtp:
+		if (o.mtp_model_path.empty()) {
+			/* An embedded MTP block on the target GPU shares the target's weights (already in its footprint). */
+			if (o.draft_gpu == o.target_gpu)
+				req.spec_draft_sized = true;
+			else
+				describe_mtp_drafter(store, cfg, req);
+			return 0;
+		}
+		if (int rc = open_drafter_store(o.mtp_model_path, "MTP model", draft_store, draft_cfg, err); rc != 0)
+			return rc;
+		describe_mtp_drafter(*draft_store, draft_cfg, req);
+		return 0;
+	case DraftMode::External: {
+		if (o.draft_model_path.empty())
+			return 0; /* init refuses the launch */
+		if (int rc = open_drafter_store(o.draft_model_path, "draft model", draft_store, draft_cfg, err); rc != 0)
+			return rc;
+		/* As init: the draft KV falls back to F16 when its rows cannot hold quantized blocks. */
+		const uint32_t row_elems = draft_cfg.uses_mla()
+						   ? static_cast<uint32_t>(mla_compressed_kv_row_elems(draft_cfg.mla))
+						   : draft_cfg.head_dim;
+		const bool quant_ok = kv_type_valid_for_head_dim(KvCacheType::Q8_0, row_elems);
+		ModelFootprint dfp;
+		inspect_model_footprint_store(*draft_store, draft_cfg, quant_ok ? o.kv_type_k : KvCacheType::F16,
+					      quant_ok ? o.kv_type_v : KvCacheType::F16, dfp);
+		req.spec_draft_sized              = true;
+		req.spec_draft_fixed_bytes        = dfp.total_weight_bytes + 2ull * dfp.recurrent_state_per_slot +
+						    dfp.runtime_overhead_bytes;
+		req.spec_draft_kv_bytes_per_token = dfp.kv_bytes_per_token;
+		return 0;
+	}
+	}
+	return 0;
+}
+
+} /* namespace */
+
+bool parse_auto_policy(std::string_view s, AutoPolicy &out)
+{
+	if (s == "hip-first" || s == "egpu-first") {
+		out = AutoPolicy::HipFirst;
+		return true;
+	}
+	if (s == "metal-first") {
+		out = AutoPolicy::MetalFirst;
+		return true;
+	}
+	if (s == "unified-first") {
+		out = AutoPolicy::UnifiedFirst;
+		return true;
+	}
+	if (s == "metal-only") {
+		out = AutoPolicy::MetalOnly;
+		return true;
+	}
+	return false;
+}
+
+const char *auto_policy_name(AutoPolicy p)
+{
+	switch (p) {
+	case AutoPolicy::HipFirst:     return "hip-first";
+	case AutoPolicy::MetalFirst:   return "metal-first";
+	case AutoPolicy::UnifiedFirst: return "unified-first";
+	case AutoPolicy::MetalOnly:    return "metal-only";
+	}
+	return "hip-first";
+}
+
+const char *fit_exec_mode_name(FitExecMode m)
+{
+	switch (m) {
+	case FitExecMode::SingleCpu:     return "single-cpu";
+	case FitExecMode::SingleMetal:   return "single-metal";
+	case FitExecMode::SingleHip:     return "single-hip";
+	case FitExecMode::LayerSplit:    return "layer-split";
+	case FitExecMode::Speculative:   return "speculative";
+	case FitExecMode::PrefillDecode: return "prefill-decode";
+	case FitExecMode::ExpertSplit:   return "expert-split";
+	}
+	return "unknown";
+}
+
+const char *fit_gpu_choice_name(FitGpuChoice g)
+{
+	switch (g) {
+	case FitGpuChoice::Cpu:   return "cpu";
+	case FitGpuChoice::Metal: return "metal";
+	case FitGpuChoice::Hip:   return "hip";
+	}
+	return "metal";
+}
+
+const char *fit_arch_name(ArchKind a)
+{
+	switch (a) {
+	case ArchKind::Llama:        return "llama";
+	case ArchKind::Qwen2:        return "qwen2";
+	case ArchKind::Qwen3:        return "qwen3";
+	case ArchKind::Qwen35:       return "qwen35";
+	case ArchKind::Qwen35Moe:    return "qwen35moe";
+	case ArchKind::Qwen4Exp:     return "qwen4exp";
+	case ArchKind::Inkling2Loop: return "inkling2_loop";
+	case ArchKind::DeepSeekMla:  return "deepseek2";
+	case ArchKind::Glm5Next:     return "glm5_next";
+	}
+	return "unknown";
+}
+
+float fit_resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram_bytes)
+{
+	if (std::isfinite(requested_gb) && requested_gb > 0.0f)
+		return requested_gb;
+	if (hip_total_vram_bytes > 0u) {
+		const double gib = static_cast<double>(hip_total_vram_bytes) / static_cast<double>(kGiB);
+		return static_cast<float>(std::max(1.0, gib * kHipAutoBudgetShare));
+	}
+	return kHipFallbackBudgetGb;
+}
+
+uint64_t fit_resolve_metal_budget_bytes(float requested_gb, uint64_t recommended_ws_bytes)
+{
+	if (std::isfinite(requested_gb) && requested_gb > 0.0f) {
+		const double raw = static_cast<double>(requested_gb) * 1e9;
+		if (raw >= 0x1p64)
+			return UINT64_MAX;
+		return std::max<uint64_t>(1u, static_cast<uint64_t>(raw));
+	}
+	if (recommended_ws_bytes > 0u) {
+		const double raw = static_cast<double>(recommended_ws_bytes) * 0.90;
+		return std::max<uint64_t>(1u, static_cast<uint64_t>(raw));
+	}
+	return 0u;
+}
+
+uint64_t fit_resolve_hip_usable_bytes(float requested_gb, uint64_t hip_total_vram_bytes)
+{
+	const float bgb = fit_resolve_auto_hip_budget_gb(requested_gb, hip_total_vram_bytes);
+	const double raw = static_cast<double>(std::max(1.0f, bgb)) * 1e9 * 0.90;
+	if (raw >= 0x1p64)
+		return UINT64_MAX;
+	return std::max<uint64_t>(1u, static_cast<uint64_t>(raw));
+}
+
+HardwareProfile detect_host_hardware_profile(bool hip_available,
+					     uint64_t hip_total_bytes,
+					     uint64_t hip_free_bytes,
+					     uint64_t hip_dart_bytes,
+					     uint64_t metal_ws_override)
+{
+	HardwareProfile hw;
+	uint64_t memsize = 0u;
+	size_t len = sizeof(memsize);
+	if (::sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0)
+		hw.host_ram_bytes = memsize;
+
+	if (metal_ws_override > 0u) {
+		hw.metal_working_set_bytes = metal_ws_override;
+	} else {
+		uint64_t wired_mb = 0u;
+		size_t wlen = sizeof(wired_mb);
+		if (::sysctlbyname("iogpu.wired_limit_mb", &wired_mb, &wlen, nullptr, 0) == 0 && wired_mb > 0u) {
+			hw.metal_working_set_bytes = wired_mb * kMiB;
+		} else if (hw.host_ram_bytes > 0u) {
+			/* Matches macOS Apple Silicon default recommendedMaxWorkingSetSize heuristic. */
+			const double frac = (hw.host_ram_bytes >= 36ull * kGiB) ? 0.75 : 0.66;
+			hw.metal_working_set_bytes = static_cast<uint64_t>(
+				static_cast<double>(hw.host_ram_bytes) * frac);
+		}
+	}
+
+	hw.hip_available        = hip_available;
+	hw.hip_vram_total_bytes = hip_total_bytes;
+	hw.hip_vram_free_bytes  = hip_free_bytes;
+	hw.hip_dart_pool_bytes  = hip_dart_bytes;
+	return hw;
+}
+
+int inspect_model_footprint_store(const ModelStore &store,
+				  const ModelConfig &cfg,
+				  KvCacheType kv_k,
+				  KvCacheType kv_v,
+				  ModelFootprint &out)
+{
+	out = ModelFootprint{};
+	out.arch              = cfg.arch;
+	out.is_moe            = cfg.n_experts > 0u;
+	out.n_layers          = cfg.n_layers;
+	out.n_experts         = cfg.n_experts;
+	out.max_model_context = cfg.max_seq_len > 0u ? cfg.max_seq_len : 4096u;
+	out.per_layer_bytes.assign(cfg.n_layers, 0u);
+
+	uint64_t routed_bytes = 0u;
+	uint64_t total_bytes  = 0u;
+	std::map<std::string, uint64_t> format_bytes;
+
+	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+		const uint64_t tb = tv.total_nbytes();
+		total_bytes += tb;
+		const WeightBundle wb = weight_bundle_from_tensor_view(tv);
+		const QuantCpuOps *ops = find_quant_cpu_ops(wb.format);
+		if (ops && ops->name)
+			format_bytes[ops->name] += tb;
+		if (is_routed_expert_tensor_name(name))
+			routed_bytes += tb;
+		uint32_t layer_idx = 0u;
+		if (parse_blk_layer_idx(name, cfg.n_layers, layer_idx))
+			out.per_layer_bytes[layer_idx] += tb;
+	});
+
+	std::string dominant_fmt = "unknown";
+	uint64_t dominant_bytes = 0u;
+	for (const auto &kv : format_bytes) {
+		if (kv.second > dominant_bytes) {
+			dominant_bytes = kv.second;
+			dominant_fmt   = kv.first;
+		}
+	}
+	out.weight_format_label = std::move(dominant_fmt);
+	out.total_weight_bytes  = total_bytes;
+	out.routed_expert_bytes = routed_bytes;
+	out.shared_trunk_bytes  = sat_sub(total_bytes, routed_bytes);
+
+	/* Compute KV bytes/token and recurrent/fixed per-slot state bytes across all layers. */
+	uint64_t kv_per_tok = 0u;
+	uint64_t rec_per_slot = 0u;
+	for (uint32_t l = 0u; l < cfg.n_layers; ++l) {
+		const LayerKind kind = cfg.layer_kind(l);
+		if (cfg.is_inkling2()) {
+			const uint32_t visits = inkling2_layer_visits(cfg.inkling2, l);
+			const uint64_t row = static_cast<uint64_t>(cfg.n_kv_heads) *
+					     (kv_row_bytes(kv_k, cfg.head_dim) + kv_row_bytes(kv_v, cfg.head_dim));
+			if (inkling2_layer_uses_ring(cfg.inkling2, l)) {
+				const uint32_t win = cfg.inkling2.sliding_window;
+				const uint64_t ring_blocks = (static_cast<uint64_t>(win) + kKvBlockSize - 1ull) / kKvBlockSize + 1ull;
+				rec_per_slot += static_cast<uint64_t>(visits) * ring_blocks * kKvBlockSize * row;
+			} else {
+				kv_per_tok += static_cast<uint64_t>(visits) * row;
+			}
+			if (cfg.inkling2.shortconv_kernel > 1u) {
+				const uint64_t conv_b = static_cast<uint64_t>(inkling2_conv_channels(cfg)) *
+							static_cast<uint64_t>(cfg.inkling2.shortconv_kernel - 1u) *
+							sizeof(float);
+				rec_per_slot += static_cast<uint64_t>(visits) * conv_b;
+			}
+		} else if (layer_kind_has_kv(kind)) {
+			if (cfg.uses_mla()) {
+				const uint32_t elems = static_cast<uint32_t>(mla_compressed_kv_row_elems(cfg.mla));
+				kv_per_tok += kv_row_bytes(kv_k, elems);
+			} else {
+				kv_per_tok += static_cast<uint64_t>(cfg.n_kv_heads) *
+					      (kv_row_bytes(kv_k, cfg.head_dim) + kv_row_bytes(kv_v, cfg.head_dim));
+			}
+			const uint32_t kpool = cfg.qsa_compress_ratio(l);
+			if (kpool > 0u && cfg.indexer_head_dim > 0u) {
+				const uint64_t idx_row = static_cast<uint64_t>(cfg.indexer_head_dim) * sizeof(float);
+				kv_per_tok += idx_row + (idx_row + kpool - 1ull) / kpool;
+				rec_per_slot += idx_row;
+			}
+			if (kind == LayerKind::DsaMla && cfg.glm5.dsa.head_dim > 0u) {
+				const DsaIndexerParams &dp = cfg.glm5.dsa;
+				const uint64_t idx_row = static_cast<uint64_t>(dp.head_dim) * sizeof(float);
+				kv_per_tok += 2ull * idx_row;
+				if (dp.kpool > 0u) {
+					kv_per_tok += (idx_row + dp.kpool - 1ull) / dp.kpool;
+					rec_per_slot += 2ull * idx_row;
+				}
+			}
+		} else if (kind == LayerKind::KdaLinearAttention) {
+			rec_per_slot += (static_cast<uint64_t>(cfg.glm5.kda.conv_state_elems()) +
+					 static_cast<uint64_t>(cfg.glm5.kda.delta_state_elems())) * sizeof(float);
+		} else {
+			const uint64_t conv_hist = (cfg.ssm_conv_kernel > 1u)
+							   ? static_cast<uint64_t>(cfg.ssm_conv_kernel - 1u)
+							   : 0ull;
+			const uint64_t conv_b = static_cast<uint64_t>(cfg.ssm_qkv_dim) * conv_hist * sizeof(float);
+			const uint64_t s_b = static_cast<uint64_t>(cfg.ssm_val_heads) *
+					     cfg.ssm_key_dim * cfg.ssm_val_dim * sizeof(float);
+			rec_per_slot += conv_b + s_b;
+		}
+		if (cfg.is_ple_layer(l) && cfg.ple_conv_kernel > 1u) {
+			const uint64_t dil = std::max<uint32_t>(1u, cfg.ple_ngram_size);
+			const uint64_t hist_len = static_cast<uint64_t>(cfg.ple_conv_kernel - 1u) * dil;
+			rec_per_slot += static_cast<uint64_t>(cfg.residual_dim()) * hist_len * sizeof(float);
+		}
+	}
+
+	out.kv_bytes_per_token       = kv_per_tok;
+	out.recurrent_state_per_slot = rec_per_slot;
+	out.runtime_overhead_bytes   = runtime_overhead_bytes(cfg);
+	return 0;
+}
+
+int inspect_model_footprint(const std::string &model_path,
+			    KvCacheType kv_k,
+			    KvCacheType kv_v,
+			    ModelFootprint &out,
+			    std::string *err)
+{
+	std::unique_ptr<ModelStore> store;
+	int rc = open_model_store(model_path, store, err, ModelStoreOpenMode::Metadata);
+	if (rc != 0 || !store)
+		return rc != 0 ? rc : -EIO;
+	ModelConfig cfg;
+	rc = store->parse_model_config(cfg, err);
+	if (rc != 0)
+		return rc;
+	return inspect_model_footprint_store(*store, cfg, kv_k, kv_v, out);
+}
+
+FitPlan plan_model_fit(const ModelFootprint &fp,
+		       const HardwareProfile &hw,
+		       const FitRequest &req)
+{
+	const uint64_t metal_budget = fit_resolve_metal_budget_bytes(req.metal_vram_budget_gb,
+								     hw.metal_working_set_bytes);
+	const uint64_t hip_budget   = hw.hip_available
+					      ? fit_resolve_hip_usable_bytes(req.hip_vram_budget_gb,
+									     hw.hip_vram_total_bytes)
+					      : 0u;
+	const uint64_t avail_metal  = sat_sub(metal_budget, req.metal_locked_bytes);
+	const uint64_t avail_hip    = sat_sub(hip_budget, req.hip_locked_bytes);
+
+	FitPlan plan;
+	plan.metal_budget_bytes = metal_budget;
+	plan.hip_budget_bytes   = hip_budget;
+
+	auto fail = [&](const std::string &msg) {
+		plan.fits   = false;
+		plan.reason = msg;
+		return plan;
+	};
+
+	if (req.mode_explicit) {
+		if (req.explicit_mode == FitExecMode::SingleCpu) {
+			plan.fits                 = true;
+			plan.chosen_mode          = FitExecMode::SingleCpu;
+			plan.first_gpu            = FitGpuChoice::Cpu;
+			plan.resolved_context_len = req.requested_context_len > 0u
+							    ? req.requested_context_len
+							    : effective_auto_cap(fp);
+			plan.reason = "explicit: single-cpu";
+			return plan;
+		}
+		if (req.explicit_mode == FitExecMode::SingleMetal) {
+			if (try_single_device(fp, req, FitExecMode::SingleMetal, avail_metal,
+					      metal_budget, hip_budget, plan)) {
+				plan.reason = build_success_reason(req.policy, true, fp, plan);
+				return plan;
+			}
+			return fail("explicit single-metal: model (" + fmt_gib(fp.total_weight_bytes) +
+				    " weights + state) exceeds available Metal budget (" + fmt_gib(avail_metal) + ")");
+		}
+		if (req.explicit_mode == FitExecMode::SingleHip) {
+			if (!hw.hip_available)
+				return fail("explicit single-hip: R9700 / macrdnad unavailable");
+			if (try_single_device(fp, req, FitExecMode::SingleHip, avail_hip,
+					      metal_budget, hip_budget, plan)) {
+				plan.reason = build_success_reason(req.policy, true, fp, plan);
+				return plan;
+			}
+			return fail("explicit single-hip: model (" + fmt_gib(fp.total_weight_bytes) +
+				    " weights + state) exceeds available R9700 budget (" + fmt_gib(avail_hip) + ")");
+		}
+		auto dev_avail = [&](FitGpuChoice g) -> uint64_t {
+			if (g == FitGpuChoice::Metal)
+				return avail_metal;
+			if (g == FitGpuChoice::Hip)
+				return hw.hip_available ? avail_hip : 0u;
+			return hw.host_ram_bytes > 0u ? hw.host_ram_bytes : (256ull * kGiB);
+		};
+		auto same_device_fits = [&](const FitPlan &p) -> bool {
+			if (p.metal_bytes > 0u && p.metal_bytes > avail_metal)
+				return false;
+			if (p.hip_bytes > 0u && p.hip_bytes > avail_hip)
+				return false;
+			return true;
+		};
+		if (req.explicit_mode == FitExecMode::ExpertSplit) {
+			const FitGpuChoice fg = req.has_first_gpu ? req.first_gpu : FitGpuChoice::Metal;
+			const FitGpuChoice sg = req.has_second_gpu ? req.second_gpu : FitGpuChoice::Hip;
+			if ((fg == FitGpuChoice::Hip || sg == FitGpuChoice::Hip) && !hw.hip_available)
+				return fail("explicit expert-split: R9700 / macrdnad unavailable");
+			if (try_expert_split(fp, req, dev_avail(fg), dev_avail(sg), fg, sg,
+					     metal_budget, hip_budget, plan) &&
+			    same_device_fits(plan)) {
+				plan.reason = build_success_reason(req.policy, true, fp, plan);
+				return plan;
+			}
+			return fail(std::string("explicit expert-split: model does not fit ") +
+				    fit_gpu_choice_name(fg) + " + " + fit_gpu_choice_name(sg));
+		}
+		if (req.explicit_mode == FitExecMode::LayerSplit) {
+			const FitGpuChoice fg = req.has_first_gpu ? req.first_gpu : FitGpuChoice::Hip;
+			const FitGpuChoice sg = req.has_second_gpu ? req.second_gpu : FitGpuChoice::Metal;
+			if ((fg == FitGpuChoice::Hip || sg == FitGpuChoice::Hip) && !hw.hip_available)
+				return fail("explicit layer-split: R9700 / macrdnad unavailable");
+			if (try_layer_split(fp, req, dev_avail(fg), dev_avail(sg), fg, sg,
+					    metal_budget, hip_budget, plan) &&
+			    same_device_fits(plan)) {
+				plan.reason = build_success_reason(req.policy, true, fp, plan);
+				return plan;
+			}
+			return fail(std::string("explicit layer-split: model does not fit ") +
+				    fit_gpu_choice_name(fg) + " + " + fit_gpu_choice_name(sg));
+		}
+		/*
+		 * PrefillDecode, and Speculative across two GPUs with an unsized drafter: require the full model on both
+		 * GPUs (conservative upper bound).
+		 */
+		const FitGpuChoice fg = req.has_first_gpu ? req.first_gpu : FitGpuChoice::Hip;
+		const FitGpuChoice sg = req.has_second_gpu ? req.second_gpu : FitGpuChoice::Metal;
+		if ((fg == FitGpuChoice::Hip || sg == FitGpuChoice::Hip) && !hw.hip_available)
+			return fail(std::string("explicit ") + fit_exec_mode_name(req.explicit_mode) +
+				    ": R9700 / macrdnad unavailable");
+		const auto mode_for = [](FitGpuChoice g) {
+			return (g == FitGpuChoice::Hip) ? FitExecMode::SingleHip
+			       : (g == FitGpuChoice::Metal ? FitExecMode::SingleMetal : FitExecMode::SingleCpu);
+		};
+		/* Same-GPU speculative: one target copy plus the drafter (nothing extra for an embedded MTP block). */
+		if (req.explicit_mode == FitExecMode::Speculative && fg == sg) {
+			FitPlan p;
+			if (!try_single_device(fp, req, mode_for(fg), dev_avail(fg), metal_budget, hip_budget, p,
+					       req.spec_draft_fixed_bytes, req.spec_draft_kv_bytes_per_token))
+				return fail(std::string("explicit speculative: target + drafter do not fit ") +
+					    fit_gpu_choice_name(fg));
+			plan                      = p;
+			plan.chosen_mode          = req.explicit_mode;
+			plan.first_gpu            = fg;
+			plan.second_gpu           = sg;
+			plan.reason = build_success_reason(req.policy, true, fp, plan);
+			return plan;
+		}
+		/* Cross-GPU speculative: the target GPU holds the target alone, the draft GPU only the drafter. */
+		if (req.explicit_mode == FitExecMode::Speculative && req.spec_draft_sized) {
+			FitPlan p;
+			if (!try_single_device(fp, req, mode_for(fg), dev_avail(fg), metal_budget, hip_budget, p))
+				return fail(std::string("explicit speculative: target does not fit ") +
+					    fit_gpu_choice_name(fg));
+			uint32_t draft_ctx   = 0u;
+			uint64_t draft_bytes = 0u;
+			if (!size_context_for_headroom(fp, req.requested_context_len, 1u, dev_avail(sg),
+						       req.spec_draft_fixed_bytes, 0u, draft_ctx, draft_bytes,
+						       req.spec_draft_kv_bytes_per_token))
+				return fail(std::string("explicit speculative: drafter does not fit ") +
+					    fit_gpu_choice_name(sg));
+			if (draft_ctx < p.resolved_context_len) {
+				/* Auto context bounded by the draft GPU: size the target at the shared length. */
+				FitRequest shared            = req;
+				shared.requested_context_len = draft_ctx;
+				if (!try_single_device(fp, shared, mode_for(fg), dev_avail(fg), metal_budget, hip_budget, p))
+					return fail(std::string("explicit speculative: target does not fit ") +
+						    fit_gpu_choice_name(fg));
+			} else if (p.resolved_context_len < draft_ctx) {
+				draft_bytes = req.spec_draft_fixed_bytes +
+					      static_cast<uint64_t>(p.resolved_context_len) * req.spec_draft_kv_bytes_per_token;
+			}
+			plan             = p;
+			plan.chosen_mode = req.explicit_mode;
+			plan.first_gpu   = fg;
+			plan.second_gpu  = sg;
+			if (sg == FitGpuChoice::Hip)
+				plan.hip_bytes += draft_bytes;
+			else if (sg == FitGpuChoice::Metal)
+				plan.metal_bytes += draft_bytes;
+			plan.reason = build_success_reason(req.policy, true, fp, plan);
+			return plan;
+		}
+		FitPlan p1, p2;
+		const FitExecMode m1 = mode_for(fg);
+		const FitExecMode m2 = mode_for(sg);
+		if (try_single_device(fp, req, m1, dev_avail(fg), metal_budget, hip_budget, p1) &&
+		    try_single_device(fp, req, m2, dev_avail(sg), metal_budget, hip_budget, p2)) {
+			plan                      = FitPlan{};
+			plan.fits                 = true;
+			plan.chosen_mode          = req.explicit_mode;
+			plan.first_gpu            = fg;
+			plan.second_gpu           = sg;
+			plan.resolved_context_len = std::min(p1.resolved_context_len, p2.resolved_context_len);
+			plan.hip_bytes            = p1.hip_bytes + p2.hip_bytes;
+			plan.metal_bytes          = p1.metal_bytes + p2.metal_bytes;
+			plan.metal_budget_bytes   = metal_budget;
+			if (!same_device_fits(plan)) {
+				return fail(std::string("explicit ") + fit_exec_mode_name(req.explicit_mode) +
+					    ": combined footprint exceeds available " + fit_gpu_choice_name(fg) + " budget");
+			}
+			plan.hip_budget_bytes     = hip_budget;
+			plan.reason = build_success_reason(req.policy, true, fp, plan);
+			return plan;
+		}
+		return fail(std::string("explicit ") + fit_exec_mode_name(req.explicit_mode) +
+			    ": full model does not fit both " + fit_gpu_choice_name(fg) + " and " +
+			    fit_gpu_choice_name(sg));
+	}
+
+	auto try_dual = [&]() -> bool {
+		if (!hw.hip_available)
+			return false;
+		if (fp.is_moe && fp.routed_expert_bytes > 0u &&
+		    try_expert_split(fp, req, avail_metal, avail_hip, FitGpuChoice::Metal, FitGpuChoice::Hip,
+				     metal_budget, hip_budget, plan))
+			return true;
+		return try_layer_split(fp, req, avail_hip, avail_metal, FitGpuChoice::Hip, FitGpuChoice::Metal,
+				       metal_budget, hip_budget, plan);
+	};
+	bool ok = false;
+	switch (req.policy) {
+	case AutoPolicy::MetalOnly:
+		ok = try_single_device(fp, req, FitExecMode::SingleMetal, avail_metal,
+				       metal_budget, hip_budget, plan);
+		break;
+	case AutoPolicy::HipFirst:
+		if (hw.hip_available)
+			ok = try_single_device(fp, req, FitExecMode::SingleHip, avail_hip,
+					       metal_budget, hip_budget, plan);
+		/*
+		 * When another pinned model already occupies R9700 (hip_locked_bytes > 0), prefer a clean
+		 * SingleMetal placement if the model fits Metal wholly rather than splitting a few layers
+		 * onto the leftover R9700 sliver over TB5.
+		 */
+		if (!ok && req.hip_locked_bytes > 0u)
+			ok = try_single_device(fp, req, FitExecMode::SingleMetal, avail_metal,
+					       metal_budget, hip_budget, plan);
+		if (!ok && hw.hip_available)
+			ok = try_dual();
+		if (!ok)
+			ok = try_single_device(fp, req, FitExecMode::SingleMetal, avail_metal,
+					       metal_budget, hip_budget, plan);
+		break;
+	case AutoPolicy::MetalFirst:
+		ok = try_single_device(fp, req, FitExecMode::SingleMetal, avail_metal,
+				       metal_budget, hip_budget, plan);
+		if (!ok && hw.hip_available)
+			ok = try_single_device(fp, req, FitExecMode::SingleHip, avail_hip,
+					       metal_budget, hip_budget, plan);
+		if (!ok && hw.hip_available)
+			ok = try_dual();
+		break;
+	case AutoPolicy::UnifiedFirst:
+		if (hw.hip_available && fp.total_weight_bytes >= kUnifiedFirstMinWeights)
+			ok = try_dual();
+		if (!ok && hw.hip_available)
+			ok = try_single_device(fp, req, FitExecMode::SingleHip, avail_hip,
+					       metal_budget, hip_budget, plan);
+		if (!ok)
+			ok = try_single_device(fp, req, FitExecMode::SingleMetal, avail_metal,
+					       metal_budget, hip_budget, plan);
+		break;
+	}
+
+	if (ok) {
+		plan.reason = build_success_reason(req.policy, false, fp, plan);
+		if (!hw.hip_available && req.policy != AutoPolicy::MetalOnly &&
+		    plan.chosen_mode == FitExecMode::SingleMetal) {
+			plan.reason += " [macrdnad offline]";
+		}
+		return plan;
+	}
+
+	const uint32_t req_ctx = req.requested_context_len > 0u ? req.requested_context_len : kMinAutoContext;
+	const uint64_t est_need = fp.total_weight_bytes +
+				  estimate_state_bytes(fp, req_ctx, req.max_batch_size) +
+				  fp.runtime_overhead_bytes;
+	std::ostringstream msg;
+	msg << auto_policy_name(req.policy) << ": model needs ~" << fmt_gib(est_need)
+	    << " (" << fmt_gib(fp.total_weight_bytes) << " weights), exceeding available Metal ("
+	    << fmt_gib(avail_metal) << ")";
+	if (hw.hip_available && req.policy != AutoPolicy::MetalOnly)
+		msg << " and R9700 (" << fmt_gib(avail_hip) << ")";
+	return fail(msg.str());
+}
+
+int build_engine_fit_request(const EngineOptions &opts,
+			     const ModelStore &store,
+			     const ModelConfig &cfg,
+			     FitRequest &out,
+			     std::string *err)
+{
+	/* The option defaults DualGpuEngine::init applies before it plans. */
+	EngineOptions o = opts;
+	if (o.prefill_chunk == 0u)
+		o.prefill_chunk = kDefaultPrefillChunk;
+	if (o.draft_tokens == 0u)
+		o.draft_tokens = 4u;
+
+	out = FitRequest{};
+	out.policy                = o.auto_policy;
+	out.mode_explicit         = !o.auto_mode;
+	out.explicit_mode         = static_cast<FitExecMode>(o.mode);
+	out.requested_context_len = o.context_len;
+	out.max_batch_size        = (!o.auto_mode && o.mode == ExecMode::PrefillDecode)
+					    ? 1u
+					    : std::clamp(o.max_batch_size, 1u, kMaxBatchSlots);
+	out.kv_type_k             = o.kv_type_k;
+	out.kv_type_v             = o.kv_type_v;
+	out.hip_vram_budget_gb    = o.hip_vram_budget_gb;
+	out.metal_vram_budget_gb  = o.metal_vram_budget_gb;
+	if (o.auto_mode)
+		return 0;
+
+	GpuChoice first  = o.first_gpu;
+	GpuChoice second = o.second_gpu;
+	if (o.mode == ExecMode::PrefillDecode) {
+		first  = o.prefill_gpu;
+		second = o.decode_gpu;
+	} else if (o.mode == ExecMode::Speculative) {
+		first  = o.target_gpu;
+		second = o.draft_gpu;
+	}
+	out.has_first_gpu  = true;
+	out.first_gpu      = static_cast<FitGpuChoice>(first);
+	out.has_second_gpu = true;
+	out.second_gpu     = static_cast<FitGpuChoice>(second);
+	out.split_layer    = o.split_layer;
+	out.expert_ratio   = o.expert_ratio;
+	if (o.mode != ExecMode::Speculative)
+		return 0;
+	return describe_spec_drafter(o, store, cfg, out, err);
+}
+
+bool fit_request_needs_hip(const FitRequest &req)
+{
+	if (!req.mode_explicit)
+		return req.policy != AutoPolicy::MetalOnly;
+	switch (req.explicit_mode) {
+	case FitExecMode::SingleCpu:
+	case FitExecMode::SingleMetal:
+		return false;
+	case FitExecMode::SingleHip:
+		return true;
+	default:
+		/* Dual-GPU modes: every planner default pairs a GPU with the R9700. */
+		return !req.has_first_gpu || req.first_gpu == FitGpuChoice::Hip ||
+		       !req.has_second_gpu || req.second_gpu == FitGpuChoice::Hip;
+	}
+}
+
+uint64_t estimate_dflash2_drafter_bytes(const DFlash2Config &d2_cfg,
+					const ModelConfig &target_cfg,
+					const EngineOptions &opts,
+					const std::string &dflash2_dir)
+{
+	const uint64_t H   = d2_cfg.hidden_size;
+	const uint64_t I   = d2_cfg.intermediate_size;
+	const uint64_t L   = d2_cfg.num_hidden_layers;
+	const uint64_t qd  = static_cast<uint64_t>(d2_cfg.num_attn_heads) * d2_cfg.head_dim;
+	const uint64_t kvd = static_cast<uint64_t>(d2_cfg.num_kv_heads) * d2_cfg.head_dim;
+	const uint64_t th  = (d2_cfg.target_hidden_size != 0u) ? d2_cfg.target_hidden_size : target_cfg.d_model;
+	const uint64_t nt  = d2_cfg.target_layer_ids.size();
+	const uint64_t B   = d2_cfg.block_size;
+	const uint64_t sw  = d2_cfg.sliding_window;
+	const uint64_t V   = (d2_cfg.vocab_size != 0u) ? d2_cfg.vocab_size : target_cfg.vocab_size;
+	const uint64_t kv_cap = sw + std::max<uint64_t>(B, 32ull);
+	const uint64_t chunk  = std::max<uint64_t>(opts.prefill_chunk, spec_max_verify_rows(opts));
+	/* F16 drafter projections + convs + fc + optional embed/head + selector + F32 KV rings + scratch/staging. */
+	uint64_t bytes = 0u;
+	bytes += H * (nt * th) * 2ull; /* fc */
+	bytes += L * (qd * H + 2ull * kvd * H + qd * H + 3ull * I * H) * 2ull; /* layer projections */
+	const uint64_t cg = d2_cfg.conv_groups();
+	if (d2_cfg.conv_kernel_size > 0u && cg > 0u) {
+		const uint64_t conv_per_sublayer = (2ull * d2_cfg.conv_kernel_size * cg * H +
+						    2ull * d2_cfg.conv_kernel_size * H) * 2ull;
+		bytes += L * 2ull * conv_per_sublayer;
+	}
+	bool has_embed = false, has_head = false;
+	dflash2_probe_own_tables(dflash2_dir, has_embed, has_head);
+	if (has_embed)
+		bytes += V * H * 2ull;
+	if (has_head)
+		bytes += V * H * 2ull;
+	if (d2_cfg.selector_rank > 0u)
+		bytes += (static_cast<uint64_t>(d2_cfg.selector_rank) * H + 2ull * V * d2_cfg.selector_rank) * 2ull;
+	bytes += L * 2ull * kv_cap * kvd * 4ull;                     /* ring_k + ring_v (F32) */
+	bytes += chunk * nt * th * 4ull;                             /* tap staging buffer (F32) */
+	bytes += (B > 1u ? (B - 1u) : 1ull) * V * 4ull;              /* draft logits scratch (F32) */
+	bytes += 128ull * (H + 2ull * kvd) * 4ull;                   /* ingest chunk scratch (F32) */
+	return bytes;
+}
+
+std::string format_fit_plan_json(const ModelFootprint &fp,
+				 const HardwareProfile &hw,
+				 const FitPlan &plan)
+{
+	JsonValue root = JsonValue::make_object();
+	root["fits"]                 = plan.fits;
+	root["mode"]                 = fit_exec_mode_name(plan.chosen_mode);
+	root["first_gpu"]            = fit_gpu_choice_name(plan.first_gpu);
+	root["second_gpu"]           = fit_gpu_choice_name(plan.second_gpu);
+	root["split_layer"]          = static_cast<int64_t>(plan.split_layer);
+	root["expert_ratio"]         = static_cast<double>(plan.expert_ratio);
+	root["resolved_context_len"] = static_cast<int64_t>(plan.resolved_context_len);
+	root["metal_bytes"]          = static_cast<int64_t>(plan.metal_bytes);
+	root["hip_bytes"]            = static_cast<int64_t>(plan.hip_bytes);
+	root["metal_budget_bytes"]   = static_cast<int64_t>(plan.metal_budget_bytes);
+	root["hip_budget_bytes"]     = static_cast<int64_t>(plan.hip_budget_bytes);
+	root["reason"]               = plan.reason;
+
+	JsonValue model = JsonValue::make_object();
+	model["arch"]                     = fit_arch_name(fp.arch);
+	model["weight_format"]            = fp.weight_format_label;
+	model["is_moe"]                   = fp.is_moe;
+	model["n_layers"]                 = static_cast<int64_t>(fp.n_layers);
+	model["n_experts"]                = static_cast<int64_t>(fp.n_experts);
+	model["max_model_context"]        = static_cast<int64_t>(fp.max_model_context);
+	model["total_weight_bytes"]       = static_cast<int64_t>(fp.total_weight_bytes);
+	model["shared_trunk_bytes"]       = static_cast<int64_t>(fp.shared_trunk_bytes);
+	model["routed_expert_bytes"]      = static_cast<int64_t>(fp.routed_expert_bytes);
+	model["kv_bytes_per_token"]       = static_cast<int64_t>(fp.kv_bytes_per_token);
+	model["recurrent_state_per_slot"] = static_cast<int64_t>(fp.recurrent_state_per_slot);
+	root["model"] = std::move(model);
+
+	JsonValue hwo = JsonValue::make_object();
+	hwo["host_ram_bytes"]          = static_cast<int64_t>(hw.host_ram_bytes);
+	hwo["metal_working_set_bytes"] = static_cast<int64_t>(hw.metal_working_set_bytes);
+	hwo["hip_available"]           = hw.hip_available;
+	hwo["hip_vram_total_bytes"]    = static_cast<int64_t>(hw.hip_vram_total_bytes);
+	hwo["hip_vram_free_bytes"]     = static_cast<int64_t>(hw.hip_vram_free_bytes);
+	root["hardware"] = std::move(hwo);
+
+	return json_stringify(root);
+}
+
+std::string format_fit_plan_text(const std::string &label,
+				 const ModelFootprint &fp,
+				 const HardwareProfile &hw,
+				 const FitPlan &plan)
+{
+	std::ostringstream os;
+	os << "Model:     " << label << "\n"
+	   << "Arch:      " << fit_arch_name(fp.arch)
+	   << " (" << fp.n_layers << " layers"
+	   << (fp.is_moe ? (", MoE " + std::to_string(fp.n_experts) + " experts") : ", dense")
+	   << ", max_ctx=" << fp.max_model_context << ")\n"
+	   << "Format:    " << fp.weight_format_label << "\n"
+	   << "Weights:   " << fmt_gib(fp.total_weight_bytes);
+	if (fp.is_moe && fp.routed_expert_bytes > 0u) {
+		os << " (trunk " << fmt_gib(fp.shared_trunk_bytes)
+		   << ", routed experts " << fmt_gib(fp.routed_expert_bytes) << ")";
+	}
+	os << "\n"
+	   << "Hardware:  Metal budget " << fmt_gib(plan.metal_budget_bytes)
+	   << " | R9700 " << (hw.hip_available ? ("online, budget " + fmt_gib(plan.hip_budget_bytes)) : "offline")
+	   << "\n"
+	   << "Placement: " << (plan.fits ? "FITS" : "DOES NOT FIT");
+	if (plan.fits) {
+		os << " -> " << fit_exec_mode_name(plan.chosen_mode)
+		   << " (ctx=" << plan.resolved_context_len
+		   << ", Metal=" << fmt_gib(plan.metal_bytes)
+		   << ", R9700=" << fmt_gib(plan.hip_bytes) << ")";
+	}
+	os << "\n"
+	   << "Reason:    " << plan.reason << "\n";
+	return os.str();
+}
+
+} /* namespace cinder */

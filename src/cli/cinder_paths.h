@@ -21,16 +21,13 @@ enum class LayoutMode : uint8_t {
 struct InstallPaths {
 	LayoutMode  mode = LayoutMode::InTree;
 	std::string exe_path;
-	std::string root;         /* <prefix> in Installed mode; <repo> in InTree mode */
-	std::string bin_dir;      /* <prefix>/bin or <repo>/build */
-	std::string libexec_dir;  /* <prefix>/libexec/cinder or <repo>/build */
-	std::string lib_dir;      /* <prefix>/lib or <repo>/build */
-	std::string share_dir;    /* <prefix>/share/cinder or <repo>/build */
-	std::string vulkan_icd;   /* radeon_icd.json path */
-	std::string rocm_sysroot; /* opt/rocm-7.0.0 path */
+	std::string root;        /* <prefix> in Installed mode; <repo> in InTree mode */
+	std::string bin_dir;     /* <prefix>/bin or <repo>/build */
+	std::string libexec_dir; /* <prefix>/libexec/cinder or <repo>/build */
+	std::string lib_dir;     /* <prefix>/lib or <repo>/build */
+	std::string share_dir;   /* <prefix>/share/cinder or <repo>/build */
 	std::string manifest_path;
 };
-
 struct RuntimeRecord {
 	std::string              name;
 	std::string              version;
@@ -59,16 +56,17 @@ InstallPaths resolve_current_install_paths();
  */
 InstallPaths resolve_stable_service_paths(const InstallPaths &paths);
 
+/* Resolve external macrdna SDK prefix and tools (canonical discovery order). */
+std::string find_macrdna_prefix();
+std::string find_macrdna_stat();
+
 /* Resolve individual executables and runtime assets with environment overrides. */
 std::string find_libexec_binary(const InstallPaths &p, const std::string &name);
 std::string find_hip_library(const InstallPaths &p);
-std::string find_hsa_library(const InstallPaths &p);
 std::string find_hsaco_file(const InstallPaths &p);
-std::string find_vulkan_icd(const InstallPaths &p);
 std::string read_cinder_version(const InstallPaths &p);
 std::string default_socket_path();
 std::string default_models_dir();
-
 /* Read/write install.json. Returns 0 on success or negated errno. */
 int load_install_manifest(const std::string &path, InstallManifest &out, std::string *err = nullptr);
 int save_install_manifest(const std::string &path, const InstallManifest &m, std::string *err = nullptr);

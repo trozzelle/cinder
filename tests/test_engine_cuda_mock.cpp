@@ -358,13 +358,18 @@ void test_artifact_paths_and_cli()
 {
 	const auto libs = engine::cuda_lib_candidates("/opt/cinder/libexec/cinder");
 	CHECK(!libs.empty());
-	CHECK(libs[0] == "/opt/cinder/libexec/cinder/../../lib/libcinder_cuda.dylib");
+	CHECK(libs[0] == "/opt/cinder/libexec/cinder/../../lib/libcuda.dylib");
 
 	const auto in_tree_libs = engine::cuda_lib_candidates("/tmp/repo/build");
 	CHECK(in_tree_libs.size() >= 2u);
-	CHECK(in_tree_libs[0] == "/tmp/repo/build/lib/libcinder_cuda.dylib");
-	CHECK(in_tree_libs[1] == "/tmp/repo/build/libcinder_cuda.dylib");
+	CHECK(in_tree_libs[0] == "/tmp/repo/build/lib/libcuda.dylib");
+	CHECK(in_tree_libs[1] == "/tmp/repo/build/libcuda.dylib");
 
+	const auto macnv_libs = engine::macnv_cuda_lib_candidates("/custom/macnv", "/Users/dev");
+	CHECK(macnv_libs.size() >= 3u);
+	CHECK(macnv_libs[0] == "/custom/macnv/lib/libcuda.dylib");
+	CHECK(macnv_libs[1] == "/Users/dev/.local/macnv/lib/libcuda.dylib");
+	CHECK(macnv_libs[2] == "/opt/macnv/lib/libcuda.dylib");
 	const auto sm89 = engine::cubin_candidates("/tmp/repo/build", 8, 9);
 	CHECK(sm89.size() >= 4u);
 	CHECK(sm89[0] == "/tmp/repo/build/engine/cuda_sm89_ops.cubin");
@@ -421,21 +426,20 @@ void test_backend_contracts_and_cubin_len(const std::string &mock_path,
 	CHECK(elf_cubin.write_bytes(cubin_bytes.data(), cubin_bytes.size()));
 
 	reset_state();
-	CHECK(create_cuda_backend("/tmp/nonexistent_cinder_cuda_12345.dylib", elf_cubin.path) == nullptr);
+	CHECK(create_cuda_backend("/tmp/nonexistent_libcuda_12345.dylib", elf_cubin.path) == nullptr);
 	CHECK(create_cuda_backend(mock_path, bad_cubin.path) == nullptr);
-	CHECK(get_state()->module_load_data_ex_count == 0);
+	CHECK(get_state()->module_load_count == 0);
 
-	/* Valid ELF cubin passes exact length to cinder_cuda_module_load_data_ex */
+	/* Valid ELF cubin loads via cuModuleLoad with exact file size */
 	reset_state();
 	{
 		auto be = create_cuda_backend(mock_path, elf_cubin.path);
 		CHECK(be != nullptr);
 		CHECK(be->kind() == BackendKind::Cuda);
 		CHECK(be->hip_alloc_fns() == nullptr);
-		CHECK(get_state()->module_load_data_ex_count == 1);
+		CHECK(get_state()->module_load_count == 1);
 		CHECK(get_state()->module_load_data_count == 0);
 		CHECK(get_state()->last_module_image_len == cubin_bytes.size());
-
 		/* StateSnapshot uses kSnapMagicCuda and rejects kSnapMagicHip */
 		TempFile q3_tf;
 		write_minimal_qwen3_gguf(q3_tf);
@@ -457,7 +461,11 @@ void test_backend_contracts_and_cubin_len(const std::string &mock_path,
 		CHECK(hdr.magic == kSnapMagicCuda);
 
 		CHECK(be->restore_state_snapshot_slot(0u, snap, 1u, 0u) == 0);
+		/* Pure-KV snapshots are cross-backend portable; unknown magics fail fast. */
 		hdr.magic = kSnapMagicHip;
+		std::memcpy(snap.payload.data(), &hdr, sizeof(hdr));
+		CHECK(be->restore_state_snapshot_slot(0u, snap, 1u, 0u) == 0);
+		hdr.magic = 0xDEADBEEFu;
 		std::memcpy(snap.payload.data(), &hdr, sizeof(hdr));
 		CHECK(be->restore_state_snapshot_slot(0u, snap, 1u, 0u) == -EINVAL);
 	}
@@ -471,7 +479,7 @@ void test_backend_contracts_and_cubin_len(const std::string &mock_path,
 		CHECK(ink != nullptr);
 		CHECK(ink->kind() == BackendKind::Cuda);
 		CHECK(ink->hip_alloc_fns() == nullptr);
-		CHECK(get_state()->module_load_data_ex_count == 1);
+		CHECK(get_state()->module_load_count == 1);
 		CHECK(get_state()->last_module_image_len == cubin_bytes.size());
 	}
 	CHECK(get_state()->active_allocs == 0);

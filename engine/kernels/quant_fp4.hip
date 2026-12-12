@@ -501,4 +501,77 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_fp4_wmma(
 		});
 }
 
+
+/* -------------------------------------------------------------------------- */
+/* Sparse-block exact GEMV for HeadScreen exact verification                  */
+/*   Grid: (grid_blocks * 32, n_tokens, 1), Block: (128, 1, 1)                */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(128) void matmul_fp4_blocks(
+	const float    *X,
+	const uint8_t  *W,
+	const uint8_t  *scales,
+	const float    *global_scale,
+	float          *Y,
+	uint32_t        n_tokens,
+	uint32_t        K,
+	uint32_t        R,
+	uint32_t        w_row_bytes,
+	uint32_t        s_row_bytes,
+	uint32_t        flags,
+	uint32_t        y_stride_floats,
+	uint32_t        n_blocks,
+	const uint8_t  *block_flags,
+	const uint32_t *block_ids,
+	const uint32_t *block_counts,
+	uint32_t        max_hot_blocks,
+	uint32_t        use_ids)
+{
+	const uint32_t warp       = threadIdx.x >> 5;
+	const uint32_t lane       = threadIdx.x & 31u;
+	const uint32_t slot       = blockIdx.x >> 5;
+	const uint32_t sub        = blockIdx.x & 31u;
+	const uint32_t t          = blockIdx.y;
+	const uint32_t row_in_blk = (sub << 2) + warp;
+	if (t >= n_tokens)
+		return;
+
+	uint32_t blk     = slot;
+	uint64_t out_idx = 0ull;
+	if (use_ids != 0u) {
+		if (slot >= max_hot_blocks)
+			return;
+		out_idx = static_cast<uint64_t>(t) * static_cast<uint64_t>(y_stride_floats) +
+			  static_cast<uint64_t>(slot) * 128ull + static_cast<uint64_t>(row_in_blk);
+		if (slot >= block_counts[t]) {
+			if (lane == 0u)
+				Y[out_idx] = -INFINITY;
+			return;
+		}
+		blk = block_ids[static_cast<uint64_t>(t) * static_cast<uint64_t>(max_hot_blocks) + slot];
+	} else {
+		if (slot >= n_blocks)
+			return;
+		if (block_flags[static_cast<uint64_t>(t) * static_cast<uint64_t>(n_blocks) + slot] == 0u)
+			return;
+		out_idx = static_cast<uint64_t>(t) * static_cast<uint64_t>(y_stride_floats) +
+			  (static_cast<uint64_t>(blk) << 7) + static_cast<uint64_t>(row_in_blk);
+	}
+
+	const uint32_t r = (blk << 7) + row_in_blk;
+	if (r >= R) {
+		if (use_ids != 0u && lane == 0u)
+			Y[out_idx] = -INFINITY;
+		return;
+	}
+
+	const uint32_t is_mx  = (flags & FP4_FLAG_MXFP4) != 0u ? 1u : 0u;
+	const float    gscale = ((flags & FP4_FLAG_HAS_GLOBAL_SCALE) != 0u) ? global_scale[0] : 1.0f;
+	const float   *xt     = X + static_cast<uint64_t>(t) * static_cast<uint64_t>(K);
+	const uint8_t *w_row  = W + static_cast<uint64_t>(r) * static_cast<uint64_t>(w_row_bytes);
+	const uint8_t *s_row  = scales + static_cast<uint64_t>(r) * static_cast<uint64_t>(s_row_bytes);
+	const float    dot    = dot_fp4_wave32(xt, w_row, s_row, K, is_mx, gscale, lane);
+	if (lane == 0u)
+		Y[out_idx] = dot;
+}
 #endif /* CINDER_QUANT_FP4_HIP */

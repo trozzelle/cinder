@@ -73,12 +73,12 @@ HipGraphApi load_hip_graph_api(void *dl)
 HipGraphApi load_cuda_graph_api(void *dl)
 {
 	return load_graph_api_symbols(dl,
-				      "cinder_cuda_stream_begin_capture",
-				      "cinder_cuda_stream_end_capture",
-				      "cinder_cuda_graph_instantiate",
-				      "cinder_cuda_graph_launch",
-				      "cinder_cuda_graph_destroy",
-				      "cinder_cuda_graph_exec_destroy");
+				      "cuStreamBeginCapture_v2",
+				      "cuStreamEndCapture",
+				      "cuGraphInstantiate",
+				      "cuGraphLaunch",
+				      "cuGraphDestroy",
+				      "cuGraphExecDestroy");
 }
 
 HipGraphDecodeCache::~HipGraphDecodeCache()

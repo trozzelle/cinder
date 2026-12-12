@@ -129,24 +129,24 @@ inline void metal_mpp_gemm_store(threadgroup T        *sh_A,
 }
 
 /*
- * Grouped-MoE gate/up GEMM with the SwiGLU epilogue fused on the cooperative tensors:
- *   Y[(m0 + m) * R + n0 + n] = silu(gate[m, n]) * up[m, n]
- * (gate and up accumulators share one layout, so the product is element-wise).
+ * Shared dual-B cooperative-tensor GEMM core: computes
+ *   cG = X . Bg^T, cU = X . Bu^T
+ * over a 64 x 64 tile sharing sh_A, then hands each valid (m, n, cG, cU) to `epilogue.store`.
  */
-template <typename T, typename BLoadGate, typename BLoadUp>
-inline void metal_mpp_gemm_swiglu_store(threadgroup T        *sh_A,
-					threadgroup T        *sh_Bg,
-					threadgroup T        *sh_Bu,
-					device const float   *X,
-					uint                  m0,
-					uint                  M,
-					uint                  K,
-					thread const BLoadGate &gate,
-					thread const BLoadUp   &up,
-					device float         *Y,
-					uint                  n0,
-					uint                  R,
-					uint                  tid)
+template <typename T, typename BLoadGate, typename BLoadUp, typename Epilogue>
+inline void metal_mpp_gemm_pair_exec(threadgroup T          *sh_A,
+				     threadgroup T          *sh_Bg,
+				     threadgroup T          *sh_Bu,
+				     device const float     *X,
+				     uint                    m0,
+				     uint                    M,
+				     uint                    K,
+				     thread const BLoadGate &gate,
+				     thread const BLoadUp   &up,
+				     thread const Epilogue  &epilogue,
+				     uint                    n0,
+				     uint                    R,
+				     uint                    tid)
 {
 	using tile_t = tensor<threadgroup T, extents<int32_t, 32, 64>, tensor_inline>;
 	constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
@@ -185,9 +185,86 @@ inline void metal_mpp_gemm_swiglu_store(threadgroup T        *sh_A,
 			const uint n   = n0 + uint(idx[0]);
 			const uint m   = m0 + uint(idx[1]);
 			if (m < M && n < R)
-				Y[ulong(m) * ulong(R) + ulong(n)] = silu_f32(cG[i]) * cU[i];
+				epilogue.store(ulong(m) * ulong(R) + ulong(n), cG[i], cU[i]);
 		}
 	}
+}
+
+struct MetalMppSwigluEpilogue {
+	device float *Y;
+	inline void store(ulong off, float g, float u) const
+	{
+		Y[off] = silu_f32(g) * u;
+	}
+};
+
+struct MetalMppSituEpilogue {
+	device float *Y;
+	float         es;
+	float         beta;
+	float         linear_beta;
+	inline void store(ulong off, float g, float u) const
+	{
+		Y[off] = situ_f32(g * es, u * es, beta, linear_beta);
+	}
+};
+
+struct MetalMppPairStoreEpilogue {
+	device float *YG;
+	device float *YU;
+	inline void store(ulong off, float g, float u) const
+	{
+		YG[off] = g;
+		YU[off] = u;
+	}
+};
+
+/*
+ * Grouped-MoE gate/up GEMM with the SwiGLU epilogue fused on the cooperative tensors:
+ *   Y[(m0 + m) * R + n0 + n] = silu(gate[m, n]) * up[m, n]
+ */
+template <typename T, typename BLoadGate, typename BLoadUp>
+inline void metal_mpp_gemm_swiglu_store(threadgroup T          *sh_A,
+					threadgroup T          *sh_Bg,
+					threadgroup T          *sh_Bu,
+					device const float     *X,
+					uint                    m0,
+					uint                    M,
+					uint                    K,
+					thread const BLoadGate &gate,
+					thread const BLoadUp   &up,
+					device float           *Y,
+					uint                    n0,
+					uint                    R,
+					uint                    tid)
+{
+	MetalMppSwigluEpilogue ep{Y};
+	metal_mpp_gemm_pair_exec<T>(sh_A, sh_Bg, sh_Bu, X, m0, M, K, gate, up, ep, n0, R, tid);
+}
+
+/*
+ * Grouped-MoE gate/up GEMM with separate dual stores:
+ *   YG[(m0 + m) * R + n0 + n] = gate[m, n], YU[...] = up[m, n]
+ * (used when a follow-up epilogue applies output rotation before SwiGLU).
+ */
+template <typename T, typename BLoadGate, typename BLoadUp>
+inline void metal_mpp_gemm_pair_store(threadgroup T          *sh_A,
+				      threadgroup T          *sh_Bg,
+				      threadgroup T          *sh_Bu,
+				      device const float     *X,
+				      uint                    m0,
+				      uint                    M,
+				      uint                    K,
+				      thread const BLoadGate &gate,
+				      thread const BLoadUp   &up,
+				      device float           *YG,
+				      device float           *YU,
+				      uint                    n0,
+				      uint                    R,
+				      uint                    tid)
+{
+	MetalMppPairStoreEpilogue ep{YG, YU};
+	metal_mpp_gemm_pair_exec<T>(sh_A, sh_Bg, sh_Bu, X, m0, M, K, gate, up, ep, n0, R, tid);
 }
 
 /*
@@ -212,47 +289,8 @@ inline void metal_mpp_gemm_situ_store(threadgroup T          *sh_A,
 				      uint                    R,
 				      uint                    tid)
 {
-	using tile_t = tensor<threadgroup T, extents<int32_t, 32, 64>, tensor_inline>;
-	constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-		64, 64, 32, false, true, false,
-		mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-	mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
-
-	tile_t tA(sh_A, extents<int32_t, 32, 64>());
-	tile_t tBg(sh_Bg, extents<int32_t, 32, 64>());
-	tile_t tBu(sh_Bu, extents<int32_t, 32, 64>());
-	auto cG = op.get_destination_cooperative_tensor<tile_t, tile_t, float>();
-	auto cU = op.get_destination_cooperative_tensor<tile_t, tile_t, float>();
-
-	#pragma unroll
-	for (uint16_t i = 0; i < cG.get_capacity(); ++i) {
-		if (cG.is_valid_element(i)) {
-			cG[i] = 0.0f;
-			cU[i] = 0.0f;
-		}
-	}
-
-	for (uint k0 = 0u; k0 < K; k0 += MPP_BK) {
-		metal_mpp_load_a_tile<T>(sh_A, X, m0, k0, M, K, tid);
-		gate.load(sh_Bg, k0, tid);
-		up.load(sh_Bu, k0, tid);
-		threadgroup_barrier(mem_flags::mem_threadgroup);
-		op.run(tA, tBg, cG);
-		op.run(tA, tBu, cU);
-		threadgroup_barrier(mem_flags::mem_threadgroup);
-	}
-
-	#pragma unroll
-	for (uint16_t i = 0; i < cG.get_capacity(); ++i) {
-		if (cG.is_valid_element(i)) {
-			const auto idx = cG.get_multidimensional_index(i);
-			const uint n   = n0 + uint(idx[0]);
-			const uint m   = m0 + uint(idx[1]);
-			if (m < M && n < R)
-				Y[ulong(m) * ulong(R) + ulong(n)] =
-					situ_f32(cG[i] * es, cU[i] * es, beta, linear_beta);
-		}
-	}
+	MetalMppSituEpilogue ep{Y, es, beta, linear_beta};
+	metal_mpp_gemm_pair_exec<T>(sh_A, sh_Bg, sh_Bu, X, m0, M, K, gate, up, ep, n0, R, tid);
 }
 
 #endif /* CINDER_ENGINE_METAL4_MPP_METAL */

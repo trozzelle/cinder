@@ -42,6 +42,7 @@ inline bool parse_draft_mode(const std::string &s, DraftMode &out)
 {
 	if (s == "external") { out = DraftMode::External; return true; }
 	if (s == "mtp")      { out = DraftMode::Mtp;      return true; }
+	if (s == "dflash2")  { out = DraftMode::DFlash2;  return true; }
 	return false;
 }
 
@@ -68,6 +69,14 @@ inline bool parse_matmul_path(const std::string &s, MatmulPath &out)
 	if (s == "scalar") { out = MatmulPath::Scalar; return true; }
 	if (s == "wmma")   { out = MatmulPath::Wmma;   return true; }
 	if (s == "mpp")    { out = MatmulPath::Mpp;    return true; }
+	return false;
+}
+
+inline bool parse_head_screen_mode(const std::string &s, HeadScreenMode &out)
+{
+	if (s == "auto") { out = HeadScreenMode::Auto; return true; }
+	if (s == "on")   { out = HeadScreenMode::On;   return true; }
+	if (s == "off")  { out = HeadScreenMode::Off;  return true; }
 	return false;
 }
 
@@ -112,21 +121,34 @@ inline bool parse_f32(const char *s, float &out)
 
 inline void apply_engine_env_defaults(EngineOptions &opts)
 {
-	if (const char *env_hip = std::getenv("CINDER_HIP_LIB"))
+	if (const char *env_hip = std::getenv("CINDER_HIP_LIB"); env_hip && env_hip[0] != '\0')
 		opts.hip_lib_path = env_hip;
-	if (const char *env_hsaco = std::getenv("CINDER_HSACO"))
+	else if (const char *env_mhip = std::getenv("MACRDNA_HIP_LIB"); env_mhip && env_mhip[0] != '\0')
+		opts.hip_lib_path = env_mhip;
+	if (const char *env_hsaco = std::getenv("CINDER_HSACO"); env_hsaco && env_hsaco[0] != '\0')
 		opts.hsaco_path = env_hsaco;
-	if (const char *env_cuda = std::getenv("CINDER_CUDA_LIB"))
+	if (const char *env_cuda = std::getenv("CINDER_CUDA_LIB"); env_cuda && env_cuda[0] != '\0')
 		opts.cuda_lib_path = env_cuda;
-	if (const char *env_cubin = std::getenv("CINDER_CUBIN"))
+	else if (const char *env_mcuda = std::getenv("MACNV_CUDA_LIB"); env_mcuda && env_mcuda[0] != '\0')
+		opts.cuda_lib_path = env_mcuda;
+	if (const char *env_cubin = std::getenv("CINDER_CUBIN"); env_cubin && env_cubin[0] != '\0')
 		opts.cubin_path = env_cubin;
+	if (const char *env_pol = std::getenv("CINDER_AUTO_POLICY"); env_pol && env_pol[0] != '\0') {
+		AutoPolicy p{};
+		if (parse_auto_policy(env_pol, p))
+			opts.auto_policy = p;
+	}
+	if (const char *env_pcdir = std::getenv("CINDER_PREFIX_CACHE_DIR"); env_pcdir && env_pcdir[0] != '\0')
+		opts.prefix_cache_dir = env_pcdir;
 }
 
 struct EngineCliState {
-	bool first_gpu_set  = false;
-	bool second_gpu_set = false;
-	bool kv_type_k_set  = false;
-	bool kv_type_v_set  = false;
+	bool first_gpu_set        = false;
+	bool second_gpu_set       = false;
+	bool kv_type_k_set        = false;
+	bool kv_type_v_set        = false;
+	bool prefix_cache_dir_set = false;
+	bool hybrid_agree_set     = false;
 };
 
 /*
@@ -166,10 +188,49 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		opts.mtp_model_path = v;
 		return 1;
 	}
+	if (arg == "--dflash2-model") {
+		const char *v = require_arg("--dflash2-model");
+		if (!v) return -1;
+		opts.dflash2_model_path = v;
+		return 1;
+	}
+	if (arg == "--draft-hybrid-agree") {
+		const char *v = require_arg("--draft-hybrid-agree");
+		if (!v || !parse_u32(v, opts.hybrid_draft.copy_agree_tokens)) {
+			std::fprintf(stderr, "Error: invalid --draft-hybrid-agree (expected a token count >= 0)\n");
+			return -1;
+		}
+		state.hybrid_agree_set = true;
+		return 1;
+	}
+	if (arg == "--no-prompt-copy") {
+		opts.hybrid_draft.enable_prompt_copy = false;
+		return 1;
+	}
 	if (arg == "--mode") {
 		const char *v = require_arg("--mode");
-		if (!v || !parse_mode(v, opts.mode)) {
-			std::fprintf(stderr, "Error: invalid --mode '%s'\n", v ? v : "");
+		if (!v) {
+			std::fprintf(stderr, "Error: invalid --mode ''\n");
+			return -1;
+		}
+		if (std::strcmp(v, "auto") == 0) {
+			opts.auto_mode = true;
+			opts.mode      = ExecMode::SingleMetal;
+			return 1;
+		}
+		if (!parse_mode(v, opts.mode)) {
+			std::fprintf(stderr, "Error: invalid --mode '%s'\n", v);
+			return -1;
+		}
+		opts.auto_mode = false;
+		return 1;
+	}
+	if (arg == "--auto-policy") {
+		const char *v = require_arg("--auto-policy");
+		if (!v || !parse_auto_policy(v, opts.auto_policy)) {
+			std::fprintf(stderr,
+				     "Error: invalid --auto-policy '%s' (expected hip-first|metal-first|unified-first|metal-only)\n",
+				     v ? v : "");
 			return -1;
 		}
 		return 1;
@@ -279,6 +340,7 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			std::fprintf(stderr, "Error: invalid --draft-tokens\n");
 			return -1;
 		}
+		opts.draft_tokens_explicit = true;
 		return 1;
 	}
 	if (arg == "--max-tokens") {
@@ -291,6 +353,10 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--context-len" || arg == "--context") {
 		const char *v = require_arg(arg.c_str());
+		if (v && (std::strcmp(v, "auto") == 0 || std::strcmp(v, "0") == 0)) {
+			opts.context_len = 0u;
+			return 1;
+		}
 		if (!v || !parse_u32(v, opts.context_len) || opts.context_len == 0u) {
 			std::fprintf(stderr, "Error: invalid %s\n", arg.c_str());
 			return -1;
@@ -299,10 +365,12 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--prefill-chunk") {
 		const char *v = require_arg("--prefill-chunk");
-		if (!v || !parse_u32(v, opts.prefill_chunk) || opts.prefill_chunk == 0u) {
-			std::fprintf(stderr, "Error: invalid --prefill-chunk\n");
+		if (!v || !parse_u32(v, opts.prefill_chunk)) {
+			std::fprintf(stderr, "Error: invalid --prefill-chunk (must be >= 0; 0 = auto)\n");
 			return -1;
 		}
+		/* 0 asks the engine to size the chunk itself; any positive value is used as given. */
+		opts.prefill_chunk_explicit = (opts.prefill_chunk > 0u);
 		return 1;
 	}
 	if (arg == "--prefix-cache-slots") {
@@ -321,6 +389,42 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			return -1;
 		}
 		opts.prefix_cache_mb = mb;
+		return 1;
+	}
+	if (arg == "--prefix-cache-disk-mb") {
+		const char *v = require_arg("--prefix-cache-disk-mb");
+		uint32_t mb = 0u;
+		if (!v || !parse_u32(v, mb)) {
+			std::fprintf(stderr, "Error: invalid --prefix-cache-disk-mb\n");
+			return -1;
+		}
+		opts.prefix_cache_disk_mb = mb;
+		return 1;
+	}
+	if (arg == "--prefix-cache-dir") {
+		const char *v = require_arg("--prefix-cache-dir");
+		if (!v || v[0] == '\0') {
+			std::fprintf(stderr, "Error: invalid --prefix-cache-dir\n");
+			return -1;
+		}
+		opts.prefix_cache_dir     = v;
+		state.prefix_cache_dir_set = true;
+		return 1;
+	}
+	if (arg == "--prefix-cache-disk-writes-gb") {
+		const char *v = require_arg("--prefix-cache-disk-writes-gb");
+		if (!v || !parse_u32(v, opts.prefix_cache_disk_writes_gb)) {
+			std::fprintf(stderr, "Error: invalid --prefix-cache-disk-writes-gb\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--cache-history-spacing") {
+		const char *v = require_arg("--cache-history-spacing");
+		if (!v || !parse_u32(v, opts.cache_history_spacing)) {
+			std::fprintf(stderr, "Error: invalid --cache-history-spacing\n");
+			return -1;
+		}
 		return 1;
 	}
 	if (arg == "--kv-type") {
@@ -411,6 +515,19 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		opts.enable_cuda_graph = false;
 		return 1;
 	}
+	if (arg == "--fast-prefill") {
+		opts.fast_prefill = true;
+		return 1;
+	}
+	if (arg == "--head-screen") {
+		const char *v = require_arg("--head-screen");
+		if (!v || !parse_head_screen_mode(v, opts.head_screen)) {
+			std::fprintf(stderr, "Error: invalid --head-screen '%s' (expected auto|on|off)\n",
+				     v ? v : "");
+			return -1;
+		}
+		return 1;
+	}
 	return 0;
 }
 
@@ -423,6 +540,14 @@ inline void finalize_engine_options(EngineOptions &opts, const EngineCliState &s
 		if (!state.second_gpu_set)
 			opts.second_gpu = GpuChoice::Hip;
 	}
+	/*
+	 * Hybrid prompt-copy widens every verify pass to 17 rows, and the recurrent-state history ring with it. Same-GPU
+	 * drafting (dflash2, same-GPU mtp) takes it by default; cross-GPU speculation keeps --draft-tokens + 1 rows unless
+	 * --draft-hybrid-agree asks for prompt-copy explicitly.
+	 */
+	if (opts.mode == ExecMode::Speculative && opts.draft_mode != DraftMode::External &&
+	    opts.draft_gpu != opts.target_gpu && !state.hybrid_agree_set)
+		opts.hybrid_draft.enable_prompt_copy = false;
 }
 
 } /* namespace cinder::cli */

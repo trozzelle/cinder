@@ -1547,10 +1547,10 @@ static void test_hardening_and_telemetry()
 
 		/* MetalBackend unaligned wire_f32 byte_offset must return -EINVAL */
 		if (!g_cpu_only) {
-			cinder_metal_ctx_t *mctx = nullptr;
-			cinder_metal_buf_t *shared = nullptr;
-			if (cinder_metal_ctx_create(&mctx) != 0)
-				fail("cinder_metal_ctx_create failed");
+			macrdna_metal_ctx_t *mctx = nullptr;
+			macrdna_metal_buf_t *shared = nullptr;
+			if (macrdna_metal_ctx_create(&mctx) != 0)
+				fail("macrdna_metal_ctx_create failed");
 			auto mtl = create_metal_backend(mctx);
 			if (!mtl || mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) != 0 ||
 			    mtl->alloc_state(16u) != 0 || mtl->embed_tokens(&tok, 1u) != 0)
@@ -1565,16 +1565,16 @@ static void test_hardening_and_telemetry()
 				~AlignedGuard() { std::free(p); }
 			} raw_guard{raw};
 
-			if (cinder_metal_buf_wrap(mctx, raw, 0u, 16384u,
-						  CINDER_METAL_FLAG_FORCE_STAGED, nullptr, nullptr, &shared) != 0)
-				fail("cinder_metal_buf_wrap(16 KiB aligned, FORCE_STAGED) failed");
+			if (macrdna_metal_buf_wrap(mctx, raw, 0u, 16384u,
+						  MACRDNA_METAL_FLAG_FORCE_STAGED, nullptr, nullptr, &shared) != 0)
+				fail("macrdna_metal_buf_wrap(16 KiB aligned, FORCE_STAGED) failed");
 			if (mtl->write_hidden_to_shared(shared, 2u, 1u, true) != -EINVAL)
 				fail("MetalBackend did not reject unaligned wire_f32 byte_offset=2");
 			if (mtl->export_layer_state(0u, 0u, 1u, shared, 2u) != -EINVAL)
 				fail("MetalBackend did not reject unaligned state transfer byte_offset=2");
-			(void)cinder_metal_buf_destroy(shared);
+			(void)macrdna_metal_buf_destroy(shared);
 			mtl.reset();
-			cinder_metal_ctx_destroy(mctx);
+			macrdna_metal_ctx_destroy(mctx);
 		}
 	}
 
@@ -1881,9 +1881,9 @@ static void test_qwen35moe_all_modes()
 		if (g.open(target_sf.path, &err) != 0 || g.parse_model_config(cfg, &err) != 0)
 			fail("direct MTP open/parse failed: " + err);
 
-		cinder_metal_ctx_t *mctx = nullptr;
-		cinder_metal_buf_t *hbuf = nullptr;
-		if (cinder_metal_ctx_create(&mctx) != 0)
+		macrdna_metal_ctx_t *mctx = nullptr;
+		macrdna_metal_buf_t *hbuf = nullptr;
+		if (macrdna_metal_ctx_create(&mctx) != 0)
 			fail("direct MTP metal ctx failed");
 
 		auto cpu_b = create_cpu_backend();
@@ -1894,34 +1894,34 @@ static void test_qwen35moe_all_modes()
 		    mtl_b->load_model(g, cfg, 0u, 0u, true, true, ms) != 0 ||
 		    cpu_b->alloc_state(64u) != 0 || mtl_b->alloc_state(64u) != 0) {
 			mtl_b.reset();
-			cinder_metal_ctx_destroy(mctx);
+			macrdna_metal_ctx_destroy(mctx);
 			fail("direct MTP load/alloc failed");
 		}
 
 		const size_t n_pf = 3u;
 		const size_t h_elems = n_pf * cfg.residual_dim();
-		const size_t buf_sz = ((h_elems * sizeof(float) + CINDER_METAL_PAGE_SIZE - 1u) /
-				       CINDER_METAL_PAGE_SIZE) * CINDER_METAL_PAGE_SIZE;
+		const size_t buf_sz = ((h_elems * sizeof(float) + MACRDNA_METAL_PAGE_SIZE - 1u) /
+				       MACRDNA_METAL_PAGE_SIZE) * MACRDNA_METAL_PAGE_SIZE;
 		void *raw_h = nullptr;
-		if (posix_memalign(&raw_h, CINDER_METAL_PAGE_SIZE, buf_sz) != 0 || !raw_h) {
+		if (posix_memalign(&raw_h, MACRDNA_METAL_PAGE_SIZE, buf_sz) != 0 || !raw_h) {
 			mtl_b.reset();
-			cinder_metal_ctx_destroy(mctx);
+			macrdna_metal_ctx_destroy(mctx);
 			fail("direct MTP posix_memalign failed");
 		}
 		auto free_raw = [](void *, void *ptr, size_t) { std::free(ptr); };
-		if (cinder_metal_buf_wrap(mctx, raw_h, 0u, buf_sz, CINDER_METAL_FLAG_ALLOW_STAGED,
+		if (macrdna_metal_buf_wrap(mctx, raw_h, 0u, buf_sz, MACRDNA_METAL_FLAG_ALLOW_STAGED,
 					  free_raw, nullptr, &hbuf) != 0) {
 			std::free(raw_h);
 			mtl_b.reset();
-			cinder_metal_ctx_destroy(mctx);
+			macrdna_metal_ctx_destroy(mctx);
 			fail("direct MTP hbuf wrap failed");
 		}
-		cinder_metal_buf_info bi{};
-		cinder_metal_buf_get_info(hbuf, &bi);
+		macrdna_metal_buf_info bi{};
+		macrdna_metal_buf_get_info(hbuf, &bi);
 		std::mt19937 rng_h(999u);
 		auto h_vals = rand_vec(rng_h, static_cast<uint32_t>(h_elems), 0.4f);
 		std::memcpy(bi.cpu_ptr, h_vals.data(), h_elems * sizeof(float));
-		cinder_metal_buf_sync_to_metal(hbuf, 0u, h_elems * sizeof(float));
+		macrdna_metal_buf_sync_to_metal(hbuf, 0u, h_elems * sizeof(float));
 
 		const int32_t pf_toks[3] = {4, 15, 22};
 		const int32_t dec_tok    = 9;
@@ -1933,8 +1933,8 @@ static void test_qwen35moe_all_modes()
 		    mtl_b->run_mtp_step(pf_toks, 0u, 3u, hbuf, 0u, true, nullptr) != 0 ||
 		    mtl_b->sync() != 0) {
 			mtl_b.reset();
-			cinder_metal_buf_destroy(hbuf);
-			cinder_metal_ctx_destroy(mctx);
+			macrdna_metal_buf_destroy(hbuf);
+			macrdna_metal_ctx_destroy(mctx);
 			fail("direct MTP batched step failed");
 		}
 		/* Step 2: chained decode (n=1, h_shared=nullptr) reads last row (row 2) of mtp_h_buf_ */
@@ -1942,13 +1942,13 @@ static void test_qwen35moe_all_modes()
 		    mtl_b->run_mtp_step(&dec_tok, 3u, 1u, nullptr, 0u, true, mtl_logits.data()) != 0 ||
 		    mtl_b->sync() != 0) {
 			mtl_b.reset();
-			cinder_metal_buf_destroy(hbuf);
-			cinder_metal_ctx_destroy(mctx);
+			macrdna_metal_buf_destroy(hbuf);
+			macrdna_metal_ctx_destroy(mctx);
 			fail("direct MTP chained step failed");
 		}
 		mtl_b.reset();
-		cinder_metal_buf_destroy(hbuf);
-		cinder_metal_ctx_destroy(mctx);
+		macrdna_metal_buf_destroy(hbuf);
+		macrdna_metal_ctx_destroy(mctx);
 
 		float err_mtp = max_abs_diff(cpu_logits, mtl_logits);
 		std::printf("[PASS] qwen35moe direct run_mtp_step(batched->chained) Cpu vs Metal: max_logit_err=%.3e\n",
@@ -2946,28 +2946,28 @@ static void test_auto_placement_and_invalidation()
 		    cpu->alloc_state(32u) != 0)
 			fail("h_nextn invalidation cpu load/alloc failed");
 
-		cinder_metal_ctx_t *mctx = nullptr;
-		if (cinder_metal_ctx_create(&mctx) != 0)
-			fail("cinder_metal_ctx_create failed");
+		macrdna_metal_ctx_t *mctx = nullptr;
+		if (macrdna_metal_ctx_create(&mctx) != 0)
+			fail("macrdna_metal_ctx_create failed");
 
 		const size_t elem_bytes = cfg.residual_dim() * sizeof(float);
-		const size_t buf_sz = ((elem_bytes + CINDER_METAL_PAGE_SIZE - 1u) /
-				       CINDER_METAL_PAGE_SIZE) * CINDER_METAL_PAGE_SIZE;
+		const size_t buf_sz = ((elem_bytes + MACRDNA_METAL_PAGE_SIZE - 1u) /
+				       MACRDNA_METAL_PAGE_SIZE) * MACRDNA_METAL_PAGE_SIZE;
 		void *raw = nullptr;
-		if (posix_memalign(&raw, CINDER_METAL_PAGE_SIZE, buf_sz) != 0 || !raw) {
-			cinder_metal_ctx_destroy(mctx);
+		if (posix_memalign(&raw, MACRDNA_METAL_PAGE_SIZE, buf_sz) != 0 || !raw) {
+			macrdna_metal_ctx_destroy(mctx);
 			fail("posix_memalign failed");
 		}
-		cinder_metal_buf_t *sh = nullptr;
+		macrdna_metal_buf_t *sh = nullptr;
 		auto free_raw = [](void *, void *ptr, size_t) { std::free(ptr); };
-		if (cinder_metal_buf_wrap(mctx, raw, 0u, buf_sz, CINDER_METAL_FLAG_ALLOW_STAGED,
+		if (macrdna_metal_buf_wrap(mctx, raw, 0u, buf_sz, MACRDNA_METAL_FLAG_ALLOW_STAGED,
 					  free_raw, nullptr, &sh) != 0) {
 			std::free(raw);
-			cinder_metal_ctx_destroy(mctx);
-			fail("cinder_metal_buf_wrap failed");
+			macrdna_metal_ctx_destroy(mctx);
+			fail("macrdna_metal_buf_wrap failed");
 		}
-		cinder_metal_buf_info bi{};
-		cinder_metal_buf_get_info(sh, &bi);
+		macrdna_metal_buf_info bi{};
+		macrdna_metal_buf_get_info(sh, &bi);
 
 		const int32_t tok_a = 4;
 		const int32_t tok_b = 15;
@@ -2976,8 +2976,8 @@ static void test_auto_placement_and_invalidation()
 		    cpu->run_layer_range(0u, cfg.n_layers, 0u, 1u) != 0 ||
 		    cpu->final_norm_and_lm_head(1u, true, logits.data()) != 0 ||
 		    cpu->export_mtp_hidden(sh, 0u, 1u, true) != 0) {
-			cinder_metal_buf_destroy(sh);
-			cinder_metal_ctx_destroy(mctx);
+			macrdna_metal_buf_destroy(sh);
+			macrdna_metal_ctx_destroy(mctx);
 			fail("h_nextn step A failed");
 		}
 		std::vector<float> h_a(cfg.residual_dim());
@@ -2986,16 +2986,16 @@ static void test_auto_placement_and_invalidation()
 		/* Mutate hidden_ with a different token WITHOUT calling final_norm_and_lm_head */
 		if (cpu->embed_tokens(&tok_b, 1u) != 0 ||
 		    cpu->export_mtp_hidden(sh, 0u, 1u, true) != 0) {
-			cinder_metal_buf_destroy(sh);
-			cinder_metal_ctx_destroy(mctx);
+			macrdna_metal_buf_destroy(sh);
+			macrdna_metal_ctx_destroy(mctx);
 			fail("h_nextn step B failed");
 		}
 		std::vector<float> h_b(cfg.residual_dim());
 		std::memcpy(h_b.data(), bi.cpu_ptr, elem_bytes);
 
 		if (max_abs_diff(h_a, h_b) < 1e-4f) {
-			cinder_metal_buf_destroy(sh);
-			cinder_metal_ctx_destroy(mctx);
+			macrdna_metal_buf_destroy(sh);
+			macrdna_metal_ctx_destroy(mctx);
 			fail("CpuRefBackend export_mtp_hidden returned stale h_nextn_ after embed_tokens!");
 		}
 		std::printf("[PASS] CpuRefBackend h_nextn_tokens_ invalidated on hidden mutation\n");
@@ -3003,8 +3003,8 @@ static void test_auto_placement_and_invalidation()
 		if (!g_cpu_only) {
 			auto mtl = create_metal_backend(mctx);
 			if (!mtl) {
-				cinder_metal_buf_destroy(sh);
-				cinder_metal_ctx_destroy(mctx);
+				macrdna_metal_buf_destroy(sh);
+				macrdna_metal_ctx_destroy(mctx);
 				fail("create_metal_backend failed");
 			}
 			ExpertSlice bad_sl{};
@@ -3012,8 +3012,8 @@ static void test_auto_placement_and_invalidation()
 			bad_sl.exp_end   = 2u;
 			if (mtl->load_model(g, cfg, 0u, cfg.n_layers, true, true, bad_sl) != -EINVAL) {
 				mtl.reset();
-				cinder_metal_buf_destroy(sh);
-				cinder_metal_ctx_destroy(mctx);
+				macrdna_metal_buf_destroy(sh);
+				macrdna_metal_ctx_destroy(mctx);
 				fail("MetalBackend expected -EINVAL for exp_end < exp_start");
 			}
 			ModelConfig dense_cfg = cfg;
@@ -3022,31 +3022,31 @@ static void test_auto_placement_and_invalidation()
 			exp_only.experts_only = true;
 			if (mtl->load_model(g, dense_cfg, 0u, cfg.n_layers, false, false, exp_only) != -EINVAL) {
 				mtl.reset();
-				cinder_metal_buf_destroy(sh);
-				cinder_metal_ctx_destroy(mctx);
+				macrdna_metal_buf_destroy(sh);
+				macrdna_metal_ctx_destroy(mctx);
 				fail("MetalBackend expected -EINVAL for experts_only on non-MoE");
 			}
 			if (mtl->load_model(g, cfg, 0u, cfg.n_layers, true, true) != 0 ||
 			    mtl->alloc_state(32u) != 0 || mtl->embed_tokens(&tok_a, 1u) != 0) {
 				mtl.reset();
-				cinder_metal_buf_destroy(sh);
-				cinder_metal_ctx_destroy(mctx);
+				macrdna_metal_buf_destroy(sh);
+				macrdna_metal_ctx_destroy(mctx);
 				fail("MetalBackend wire_f32 alignment setup failed");
 			}
 			uint32_t remote_active = 0u;
 			if (mtl->run_layer_split_moe_begin(0u, 0u, 1u, 0u, 2u, sh, 2u, 2048u, true, &remote_active) != -EINVAL ||
 			    mtl->run_moe_experts_from_shared(0u, 1u, sh, 2u, 2048u, 4096u, true) != -EINVAL) {
 				mtl.reset();
-				cinder_metal_buf_destroy(sh);
-				cinder_metal_ctx_destroy(mctx);
+				macrdna_metal_buf_destroy(sh);
+				macrdna_metal_ctx_destroy(mctx);
 				fail("MetalBackend expected -EINVAL for unaligned wire_f32 MoE offset");
 			}
 			mtl.reset();
 			std::printf("[PASS] MetalBackend slice validation & 4-byte wire_f32 alignment checks\n");
 		}
 
-		cinder_metal_buf_destroy(sh);
-		cinder_metal_ctx_destroy(mctx);
+		macrdna_metal_buf_destroy(sh);
+		macrdna_metal_ctx_destroy(mctx);
 	}
 }
 

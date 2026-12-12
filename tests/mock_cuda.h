@@ -50,8 +50,8 @@ struct mock_cuda_state {
 	int    host_free_count;
 	int    memcpy_count;
 	int    memset_count;
+	int    module_load_count;
 	int    module_load_data_count;
-	int    module_load_data_ex_count;
 	int    module_unload_count;
 	size_t last_module_image_len;
 	int    get_fn_calls;

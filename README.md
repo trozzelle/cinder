@@ -7,7 +7,7 @@
 
 **Local LLM inference for Apple Silicon and Thunderbolt 5 AMD eGPUs on macOS, with SIP enabled.**
 
-Cinder is a native C++20/Metal/HIP inference engine and userspace AMD RDNA 4 runtime. It runs models directly on Apple Silicon with Metal 4 (no Python, MLX, or eGPU required), or pairs your Mac with an AMD Radeon AI PRO R9700 over Thunderbolt 5 using stock Apple-signed `TinyGPU.app` so System Integrity Protection stays enabled. Models can run on either GPU or split across both over zero-copy shared memory, served through OpenAI and Anthropic APIs with built-in mechanistic interpretability.
+Cinder is a native C++20/Metal/HIP inference engine for macOS. It runs models directly on Apple Silicon with Metal 4 (no Python, MLX, or eGPU required), or pairs your Mac with an AMD Radeon AI PRO R9700 over Thunderbolt 5 via [`macrdna`](https://github.com/trozzelle/macrdna) so System Integrity Protection stays enabled. Models can run on either GPU or split across both over zero-copy shared memory, served through OpenAI and Anthropic APIs with built-in mechanistic interpretability.
 
 [Quick start](#quick-start) · [Use the API](#use-the-api) · [Dual-GPU and eGPU](#dual-gpu-and-amd-r9700-egpu) · [Models and formats](#models-and-formats) · [Settings](#settings) · [Documentation](#documentation)
 
@@ -25,19 +25,24 @@ Requires an Apple Silicon Mac running **macOS 15.0+** with **SIP enabled**.
 curl -fsSL https://github.com/trozzelle/cinder/releases/latest/download/install.sh | sh
 ```
 
-Downloads the latest `arm64` archive, verifies `SHA256SUMS`, installs into `~/.local/cinder`, and symlinks `~/.local/bin/cinder` (add `~/.local/bin` to `PATH` if needed; pass `sh -s -- --prefix /path --version 0.1.0` to customize or `sh -s -- --dry-run` to preview).
+Downloads the latest `arm64` archive, verifies `SHA256SUMS`, ensures [`macrdna`](https://github.com/trozzelle/macrdna) is installed, stages Cinder into `~/.local/cinder`, and symlinks `~/.local/bin/cinder` (add `~/.local/bin` to `PATH` if needed; pass `sh -s -- --prefix /path --version 0.1.0` to customize or `sh -s -- --dry-run` to preview).
 
 **Homebrew:**
 
 ```sh
-curl -fSLO "https://github.com/trozzelle/cinder/releases/latest/download/cinder.rb"
-brew install --formula ./cinder.rb
+brew tap trozzelle/tap
+brew install trozzelle/tap/cinder
 ```
+
+Homebrew automatically installs `trozzelle/tap/macrdna` as a dependency.
 
 <details>
 <summary>Manual tarball install &amp; checksum verification</summary>
 
 ```sh
+# Install macrdna first (via Homebrew or https://github.com/trozzelle/macrdna/releases)
+brew install trozzelle/tap/macrdna
+
 VERSION="0.1.0"
 curl -fSLO "https://github.com/trozzelle/cinder/releases/download/v${VERSION}/cinder-${VERSION}-macos-arm64.tar.gz"
 curl -fSLO "https://github.com/trozzelle/cinder/releases/download/v${VERSION}/SHA256SUMS"
@@ -54,16 +59,16 @@ ln -sf ~/.local/cinder/bin/cinder ~/.local/bin/cinder
 <summary>Build from source (<code>./install.sh</code>)</summary>
 
 ```sh
-./install.sh                     # Core + Metal 4 + R9700 HIP 7 (auto-installs prerequisites)
-./install.sh --no-hip --no-deps  # Metal-only build (no eGPU, HIP toolchain, or TinyGPU.app)
-./install.sh --dry-run           # Preview prerequisites and planned steps
+./install.sh                  # Auto-installs macrdna if missing, builds CLI + Metal 4 + R9700 HSACO
+./install.sh --no-hip         # Skip compiling r9700_ops.hsaco (Metal-only build; still links libmacrdna_metal)
+./install.sh --dry-run        # Preview detected macrdna SDK and planned steps
 ```
 
-`./install.sh` verifies unmodified Apple-signed `TinyGPU.app` by pinned SHA-256 and `TeamIdentifier=9YG3G8543N`, stages a relocatable prefix in `~/.local/cinder`, and validates Mach-O load paths with `otool -L`.
+`./install.sh` resolves the installed `macrdna` SDK (`$MACRDNA_HOME`, `pkg-config`, Homebrew, or `~/.local/macrdna`), builds Cinder, stages a relocatable prefix in `~/.local/cinder`, and validates Mach-O load paths with `otool -L`.
 
 </details>
 
-> Installing via `install.sh` (`curl`) or Homebrew avoids macOS browser quarantine; if you download an ad-hoc signed release tarball through a browser, clear quarantine with `xattr -dr com.apple.quarantine ~/.local/cinder`. Metal-only inference works immediately. For Thunderbolt 5 AMD R9700 eGPU modes, install unmodified Apple-signed `TinyGPU.app` with `cinder runtime install tinygpu` and verify with `cinder doctor`.
+> Official release binaries are Developer ID signed (Hardened Runtime) and Apple notarized. Metal-only inference works immediately. For Thunderbolt 5 AMD R9700 eGPU modes, set up `macrdna` (including unmodified Apple-signed `TinyGPU.app` and `macrdnad`) via `macrdna setup` and verify with `cinder doctor`.
 
 ### Chat or serve
 
@@ -74,11 +79,14 @@ cinder chat mlx-community/Qwen3-8B-4bit
 # Or run a specific GGUF quant on demand:
 # cinder chat owner/model-gguf:Q4_K_M
 
-# Start a persistent HTTP server on http://127.0.0.1:18080
-cinder serve mlx-community/Qwen3-8B-4bit
+# Start a persistent HTTP server on http://127.0.0.1:18080 (with hardware-aware auto placement)
+cinder serve mlx-community/Qwen3-8B-4bit --mode auto
+
+# Or run the device-aware multi-model router across Metal and R9700 VRAM pools
+cinder serve --router --port 18080
 ```
 
-`cinder chat`, `cinder serve`, and `cinder infer` automatically download uncached Hugging Face checkpoints (`owner/repo[@rev][:quant]`) into `~/.cache/cinder/models` across MLX, GGUF, FP8, FP4, `compressed-tensors`, and EXL3 formats. Use `cinder pull` and `cinder models` to manage the cache explicitly, or opt out of auto-pull with `--no-pull` or `CINDER_NO_AUTO_PULL=1`.
+`cinder chat`, `cinder serve`, and `cinder infer` automatically download uncached Hugging Face checkpoints (`owner/repo[@rev][:quant]`) into `~/.cache/cinder/models` across MLX, GGUF, FP8, FP4, `compressed-tensors`, and EXL3 formats. Use `cinder pull`, `cinder models --fit`, and `cinder info <model>` to manage the cache and inspect hardware placement without loading weights, or opt out of auto-pull with `--no-pull` or `CINDER_NO_AUTO_PULL=1`.
 
 ## Use the API
 
@@ -101,23 +109,23 @@ The server listens on localhost without authentication by default. For LAN acces
 ```text
   cinder serve / infer / chat / scope
         │                          │
-        ▼ Metal 4 MSL              ▼ HIP 7 (gfx1201 HSACO)
-  Apple Silicon GPU  ◀── zero-copy DART slab ring ──▶  cinderd (userspace amdgpu + amdkfd)
-                                                               │ Unix socket (SCM_RIGHTS)
-                                                       TinyGPU.app (stock Apple-signed .dext, SIP on)
-                                                               │ PCIe over Thunderbolt 5
-                                                       AMD Radeon AI PRO R9700 (32 GB GDDR6)
+        ▼ Metal 4 MSL              ▼ HIP 7 (gfx1201 HSACO via macrdna libamdhip64)
+  Apple Silicon GPU  ◀── zero-copy libmacrdna_metal ──▶  macrdnad (external macrdna daemon)
+                                                                │ Unix socket (SCM_RIGHTS)
+                                                        TinyGPU.app (stock Apple-signed .dext, SIP on)
+                                                                │ PCIe over Thunderbolt 5
+                                                        AMD Radeon AI PRO R9700 (32 GB GDDR6)
 ```
 
-In Metal-only mode (`--mode single-metal`), Cinder talks directly to Metal and does not need `cinderd` or `TinyGPU.app`. With an AMD R9700 attached over Thunderbolt 5, `cinderd` runs upstream Linux `amdgpu` and `amdkfd` in userspace and shares `16 KiB`-aligned `MAP_SHARED` DART slabs directly with Metal (`MTLBuffer`) without host staging copies.
+In Metal-only mode (`--mode single-metal`), Cinder talks directly to Metal and does not need `macrdnad` or an eGPU. With an AMD R9700 attached over Thunderbolt 5, [`macrdna`](https://github.com/trozzelle/macrdna) runs upstream Linux `amdgpu` and `amdkfd` in userspace (`macrdnad`) and shares `16 KiB`-aligned `MAP_SHARED` DART slabs directly with Metal (`MTLBuffer`) via `libmacrdna_metal.dylib` without host staging copies.
 
-> **Current eGPU compatibility:** Metal-only inference works on any Apple Silicon Mac. Heterogeneous dual-GPU inference (split execution across combined memory, disaggregated prefill/decode, and speculative decoding) is supported with an **AMD Radeon AI PRO R9700 (`gfx1201`)** paired with an Apple Silicon Mac. Single-GPU NVIDIA CUDA inference (`--mode single-cuda`) is also supported on an **NVIDIA GeForce RTX 3090 (`sm_86`)** over Thunderbolt 5 via `cinderd --backend cuda` (`libtinynv`, see [docs/HARDWARE.md](docs/HARDWARE.md)). Broader AMD RDNA and NVIDIA GPU support is planned.
+> **Current eGPU compatibility:** Metal-only inference works on any Apple Silicon Mac. Today, eGPU and heterogeneous dual-GPU inference (both split execution across combined memory and disaggregated prefill/decode or speculative decoding) is supported with an **AMD Radeon AI PRO R9700 (`gfx1201`)** paired with an Apple Silicon Mac via [`macrdna`](https://github.com/trozzelle/macrdna). Single-GPU NVIDIA CUDA inference (`--mode single-cuda`) is also supported on an **NVIDIA GeForce RTX 3090 (`sm_86`)** over Thunderbolt 5 via [`macnv`](https://github.com/trozzelle/macnv) (see [docs/HARDWARE.md](docs/HARDWARE.md)). Broader AMD RDNA and NVIDIA GPU support is planned.
 
 ```sh
-cinder runtime install tinygpu  # Download & verify Apple-signed TinyGPU.app (SHA-256 + TeamIdentifier)
-cinder doctor                   # Verify SIP, TinyGPU.app, R9700 PCIe/TB5, cinderd, and install prefix
-cinder daemon                   # Run cinderd in foreground (or `cinder service install` for login startup)
-cinder status                   # Live temps, power cap, fan RPM, clocks, VRAM/GTT, and active clients
+macrdna setup    # Set up unmodified Apple-signed TinyGPU.app and macrdnad
+macrdna daemon   # Run macrdnad in foreground (or `macrdna service install` for login startup)
+macrdna status   # Live temps, power cap, fan RPM, clocks, VRAM/GTT, and active clients
+cinder doctor    # Verify host, install prefix, macrdna SDK, and macrdnad reachability
 ```
 
 Choose single-GPU or dual-GPU execution with `--mode`:
@@ -142,9 +150,9 @@ cinder serve owner/model-with-mtp --mode speculative --draft-mode mtp \
   --draft-gpu hip --target-gpu metal --draft-tokens 2
 ```
 
-Cinder also runs optional compatibility runtimes over `cinderd` — native macOS **HIP 7** (`cinder hipcc` + `libamdhip64.dylib`), **Mesa RADV Vulkan** (`llama.cpp` Vulkan), **HSA**, and **ROCm `loom-serve`** — managed via `cinder runtime` and `cinder exec` ([docs/CLI.md](docs/CLI.md)).
+Driver management, power/fan tuning, multi-device GPU scheduling (`macrdna gpu`), and optional compatibility runtimes (`hipcc`, Vulkan/RADV, HSA) are provided by [`macrdna`](https://github.com/trozzelle/macrdna).
 
-> **Hardware & OverDrive safety:** Never kill the `TinyGPU.app` DriverKit `.dext` process directly (`IOPCIFamily` panic risk); restarting `cinderd` is safe. `cinderd` enables SMU OverDrive fan/acoustic control by default (pass `--no-overdrive` to disable). Raising power caps with `cinder power set <W> --allow-over-default` or lowering fan curves increases heat and PSU draw — check your enclosure's PSU rating and monitor temps with `cinder status`. See [docs/HARDWARE.md](docs/HARDWARE.md).
+> **Hardware & OverDrive safety:** Never kill the `TinyGPU.app` DriverKit `.dext` process directly (`IOPCIFamily` panic risk); restarting `macrdnad` is safe. Manage R9700 power caps and fan curves through `macrdna power` and monitor temperatures with `macrdna status`. See [docs/HARDWARE.md](docs/HARDWARE.md).
 
 ## Models and formats
 
@@ -167,11 +175,12 @@ All formats load natively across CPU, Metal 4, R9700 HIP 7, and RTX 3090 CUDA wi
 | Format | Details |
 | --- | --- |
 | **GGUF** | Single- and multi-shard (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`–`Q6_K`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, plus Inkling 2 `NVFP4`) |
-| **MLX Safetensors** | Native 3-plane 4-bit and 8-bit affine (`group_size` 32 / 64 / 128) |
+| **MLX Safetensors** | Native 3-plane 2-, 3-, 4-, 5-, 6-, and 8-bit affine (`group_size` 32 / 64 / 128) with per-module mixed precision (including unquantized `F16`/`BF16`/`F32` modules) |
 | **FP8 Safetensors** | Hugging Face `fp8` E4M3FN (2D block-scaled `weight_scale_inv`, per-channel, per-tensor) |
 | **Compressed-Tensors** | `compressed-tensors` FP8 and NVFP4 safetensors |
 | **FP4 Safetensors** | Native 4-bit floating-point safetensors (ModelOpt/HF NVFP4 and OCP MXFP4) |
 | **EXL3 Safetensors** | ExLlamaV3 (`3inst`, `mcg`, `mul1` codebooks; integer `1..8` bpw and half-bit rates) |
+| **FITQ v1.0 (`.fitq`)** | Single-file SHA-256 verified binary containers (`t2`–`t6` trellis codes, `plain8`, `int8row`/`packedrow` embeddings and sharded PLE tables, Sylvester FWHT rotations, homogeneous and mixed-expert MoE with grouped matrix-core prefill) |
 
 ## Settings
 
@@ -179,12 +188,15 @@ Common `cinder serve` options (run `cinder serve --help` or see [docs/SERVER.md]
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `--mode <mode>` | `single-metal` | Execution mode (`single-metal`, `single-hip`, `single-cuda`, `layer-split`, `expert-split`, `prefill-decode`, `speculative`, `single-cpu`) |
-| `--context-len <N>` | `4096` | KV cache context window per sequence |
+| `--mode <mode>` | `single-metal` | Execution mode (`auto`, `single-metal`, `single-hip`, `single-cuda`, `layer-split`, `expert-split`, `prefill-decode`, `speculative`, `single-cpu`) |
+| `--auto-policy <policy>` | `hip-first` | Auto placement policy (`hip-first`, `metal-first`, `unified-first`, `metal-only`) |
+| `--idle-release <dur>` | `off` | Release model memory into `dormant` state after inactivity (`90s`, `10m`, `1.5h`); transparently reloads on next request |
+| `--context-len <N>` | `4096` | KV cache context window per sequence (`auto` / `0` sizes to available budget and fails to start if nothing fits) |
 | `--kv-type <fmt>` | `f16` | Paged KV cache format (`f16`, `q8_0`, `q4_0`); override K/V individually with `--kv-type-k` / `--kv-type-v` |
 | `--kv-pool-tokens <N>` | `0` (auto) | Paged KV pool capacity per backend in tokens |
 | `--max-batch-size <N>` | `4` | Concurrent batch slots (`1..16`; `1` for `prefill-decode`) |
 | `--prefix-cache-mb <M>` | `4096` | Host-RAM prefix cache cap in MiB (`--prefix-cache-slots 0` disables) |
+| `--prefix-cache-disk-mb <M>` | `0` (off) | Opt-in persistent SSD prefix cache cap in MiB; spills evicted host-RAM snapshots to disk so long prompts survive restarts and router model eviction (`router.toml`: `prefix_cache_disk_mb`) |
 | `--api-key <secret>` | `$CINDER_API_KEY` | Require `Authorization: Bearer` or `X-Api-Key` (prefer `$CINDER_API_KEY`) |
 | `--cors-origin <origins>` | loopback only | Explicit browser CORS origins for `/v1/*` (never applies to `/scope/*`) |
 
@@ -202,15 +214,24 @@ Supports live token telemetry (`X-Scope-Trace`), logit-lens and J-lens decoding,
 
 ## Documentation
 
-- [Server & HTTP API](docs/SERVER.md) — endpoints, auth/CORS, tool calling, JSON Schema subset, and `llama-swap` configuration.
-- [CLI, multi-GPU & runtimes](docs/CLI.md) — `cinder` commands, kernel tuning, `cinder gpu` scheduling, `cinder power`, `launchd` services, and optional runtimes (`hip`, `radv`, `hsa`, `loom-serve`).
-- [Hardware & transport](docs/HARDWARE.md) — Thunderbolt 5 limits, AMD R9700 and NVIDIA RTX 3090 profiles, OverDrive safety, dock notes, and `TinyGPU.app` transport.
+- [Server & HTTP API](docs/SERVER.md) — endpoints, multi-model router (`cinder serve --router`), idle memory release, auth/CORS, tool calling, JSON Schema subset, and `llama-swap` configuration.
+- [CLI & operations](docs/CLI.md) — `cinder` commands (`pull`, `models`, `info`, `chat`, `infer`, `serve`, `scope`, `doctor`, `service`, `logs`), auto-fit placement, kernel tuning, and `launchd` services.
+- [Hardware & transport](docs/HARDWARE.md) — Thunderbolt 5 limits, AMD R9700 and NVIDIA RTX 3090 profiles, dock notes, and `macrdna` / `macnv` transport boundaries.
 - [Cinder Scope](docs/SCOPE.md) — `/scope/api/*` reference, CLI, offline fitting/calibration jobs, and security invariants.
-- [Architecture](docs/DESIGN.md) · [AMDF / HIP 7](docs/DESIGN_AMDF.md) · [ADRs](docs/adr/) — internal design of `cinderd`, Cinder Wire v2, Metal ↔ R9700 fabric, dual-GPU engine, and weight-format encapsulation.
+- [Architecture](docs/DESIGN.md) · [ADRs](docs/adr/) — internal design of the dual-GPU inference engine, `macrdna` integration, and weight-format encapsulation.
 - [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [AGENTS.md](AGENTS.md) · [CONTEXT.md](CONTEXT.md) — building from source, tests, coding-agent conventions, and disclosure policy.
 
 ## License
 
-Cinder's original source code is [MIT-licensed](LICENSE). Prebuilt distributions and built components incorporate upstream open-source and redistributable components (`GPL-2.0-only`, `Apache-2.0 WITH LLVM-exception`, `NCSA`, `MIT`, and `LICENSE.amdgpu`); see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and [`LICENSES/`](LICENSES/). Model weights keep their own licenses.
+Cinder's original source code is [MIT-licensed](LICENSE). The FITQ decoders are a modified port of Morrowmake's Apache-2.0 reference decoder, and the FITQ conformance vectors in the tests are CC BY 4.0. Prebuilt distributions also include `r9700_ops.hsaco` compiled against ROCm Device Libs (`NCSA`); see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and [`LICENSES/`](LICENSES/). External GPU driver, runtime, and firmware components are provided separately by [`macrdna`](https://github.com/trozzelle/macrdna). Model weights keep their own licenses.
 
-Built on [mac_linuxgpu](https://github.com/lemonade-sdk/mac_linuxgpu), [macuda](https://github.com/Davinchy/macuda) (`libtinynv`), stock Apple-signed [TinyGPU.app](https://github.com/tinygrad/tinygpu_releases), [ROCm/hrx-system](https://github.com/ROCm/hrx-system), ROCm Device Libs, upstream Linux `amdgpu`/`amdkfd`, Mesa RADV, and `llama.cpp`.
+## Acknowledgments
+
+Cinder uses techniques and formats from these projects:
+
+- **[ExLlamaV3](https://github.com/turboderp-org/exllamav3)** by turboderp: the EXL3 trellis quantization format, which Cinder decodes natively.
+- **[FITQ](https://github.com/Morrowmake/fitq)** by Morrowmake: the `.fitq` container and its SWAR trellis codes.
+- **[TinyGPU](https://github.com/tinygrad/tinygrad)** from tinygrad: the Apple-signed PCIDriverKit bridge that [`macrdna`](https://github.com/trozzelle/macrdna) uses to reach the R9700.
+- **[TensorFold](https://github.com/ashhart/TensorFold)** by ashhart, through jayleaton's [Qwen4-35B-A3B R9700 recipe](https://github.com/jayleaton/qwen4-35b-a3b-tensorfold): the exact Cauchy-Schwarz vocabulary screen for the LM head, W4A8 INT8 WMMA for trellis weights, the LDS-free DPP/`permlane16` 128-point Hadamard transform, and the L3-pinned deterministic `int32` MoE combine.
+- **[RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)**: the DFlash2 block drafter for Qwen4-35B-A3B. Cinder implements its architecture and loads its weights.
+- **[radiance](https://codeberg.org/StillDeadcode/radiance)** by StillDeadcode, with spizzerp's [R9700 patches](https://github.com/Spizzerp/qwen4-35b-a3b-r9700-radiance): prompt-copy drafting next to a drafter, where a copy is accepted only when it agrees with the drafter (`--draft-hybrid-agree`).

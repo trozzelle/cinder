@@ -22,25 +22,50 @@ Common server flags:
 | --- | --- | --- |
 | `--host <addr>` | `127.0.0.1` | Listen address. Logs a startup warning if non-loopback without an API key. |
 | `--port <port>` | `18080` | Listen port. |
+| `--mode <mode>` | `single-metal` | Execution mode (`auto`, `single-hip`, `single-metal`, `layer-split`, `expert-split`, `speculative`, `prefill-decode`, `single-cpu`). |
+| `--auto-policy <policy>` | `hip-first` | Placement policy for `--mode auto` (`hip-first`, `metal-first`, `unified-first`, `metal-only`). |
+| `--estimate-only` | off | Print the zero-GPU fit plan and estimated Metal/R9700 memory footprint, then exit without loading weights. |
+| `--idle-release <dur>` | `off` | Unload weights into `dormant` state after inactivity (`off`, seconds, `90s`, `10m`, `1.5h`); transparently reloads on next request. |
+| `--port-file <path>` | unset | Atomically write the bound TCP port after `listen()` and unlink it on shutdown (useful with `--port 0`). |
 | `--api-key <secret>` | `$CINDER_API_KEY` | Require `Authorization: Bearer <key>` or `X-Api-Key: <key>` (prefer `$CINDER_API_KEY` so secrets stay out of `ps`). |
 | `--cors-origin <origins>` | `$CINDER_CORS_ORIGIN` or loopback only | Allowed CORS origin(s) for `/v1/*`: `*` or comma-separated `http(s)` origins. Never applies to `/scope/*`. |
 | `--max-batch-size <N>` | `4` (`1` for `prefill-decode`) | Concurrent batch slots (`1..16`). |
 | `--max-queue <N>` | `16` | Maximum queued HTTP requests before returning `503`. |
-| `--context-len <N>` | `4096` | KV cache context length per sequence. |
+| `--context-len <N>` | `4096` | KV cache context length per sequence. `auto` (or `0`) sizes it to the free memory and fails to start with the planner's reason if no context fits. |
 | `--kv-type <type>` | `f16` | KV cache format for K and V (`f16`, `q8_0`, `q4_0`); override individually with `--kv-type-k` / `--kv-type-v`. |
 | `--kv-pool-tokens <N>` | `0` (auto) | Paged KV pool capacity per backend in tokens. |
+| `--draft-mode <mode>` | `external` | Speculative drafter (`external`, `mtp`, `dflash2`). `dflash2` needs `--dflash2-model <dir>` and the same CPU or R9700 HIP device for `--draft-gpu` and `--target-gpu`. |
+| `--draft-hybrid-agree <N>` | `1` | Prompt-copy tokens that must agree with the neural drafts before a copied continuation (up to 16 tokens) is verified instead (`0` = any longer copy). Applies to `mtp` and `dflash2`; on by default when draft and target share a GPU, and giving the flag turns it on for cross-GPU speculation. |
+| `--no-prompt-copy` | off | Disable hybrid prompt-copy lookup for `mtp` and `dflash2` speculation. |
+| `--head-screen <mode>` | `auto` | Exact screened LM head on R9700 HIP (`auto`, `on`, `off`); `auto` enables it for vocabularies of at least 65,536 tokens. |
+| `--fast-prefill` | off | Experimental: lossy 8-bit activations in R9700 HIP EXL3 and FITQ matrix kernels for prompt batches of 64 tokens or more. Replies can differ slightly; currently slower than the default on measured models. |
 | `--prefix-cache-slots <N>` | `4` | Host-RAM prefix cache snapshots (`0` disables). |
 | `--prefix-cache-mb <M>` | `4096` | Host-RAM prefix cache cap in MiB. |
+| `--prefix-cache-disk-mb <M>` | `0` (off) | Opt-in persistent SSD prefix cache cap in MiB (`0` disables). See [Persistent SSD Prefix Cache](#persistent-ssd-prefix-cache). |
+| `--prefix-cache-dir <path>` | `$CINDER_PREFIX_CACHE_DIR` or `~/.cache/cinder/prefix-cache` | Directory for `.cpx` snapshot files (`0700` directory, `0600` files). |
+| `--prefix-cache-disk-writes-gb <GB>` | `20` | Rolling 24-hour SSD write cap in GiB (`0` = unlimited). |
+| `--cache-history-spacing <N>` | `512` | Minimum token spacing for retaining superseded checkpoints of a conversation on SSD (`0` keeps all). |
 | `--reasoning-format <fmt>` | `auto` | `<think>` reasoning parser (`auto`, `deepseek`, `none`). |
 | `--default-enable-thinking <bool>` | `true` | Default thinking toggle when omitted by client. |
 
 Run `cinder serve --help` for the complete flag list.
 
+### Persistent SSD Prefix Cache
+
+With `--prefix-cache-disk-mb <M>` greater than `0`, prefix snapshots survive process restarts and router model eviction. The cache is off by default.
+
+- **Write policy & preconditions:** Normal non-evicting turns perform zero disk I/O. Snapshots are spilled synchronously on the engine thread when evicted from the host-RAM prefix cache, cold SSD hits are read and checksum-verified on admission, and remaining dirty snapshots are flushed when the server goes dormant (`--idle-release` or `POST /v1/memory/release`) or on clean `SIGTERM` shutdown (including router model eviction) with a 5-second flush budget after GPU memory is released (checked between entries; an in-flight snapshot write runs to completion). Requires host-RAM prefix caching (`--prefix-cache-slots > 0` and `--prefix-cache-mb > 0`) and is not used in `--mode prefill-decode`. Writes stop for the rest of the rolling 24-hour window once `--prefix-cache-disk-writes-gb` is reached, and oldest entries are evicted across namespaces to stay under `--prefix-cache-disk-mb`.
+- **History spacing:** For pure-attention models (where a longer snapshot can serve shorter partial prefixes), superseded checkpoints within `--cache-history-spacing` tokens of a longer persisted checkpoint are skipped. Hybrid/recurrent, PLE, QSA/DSA, Inkling 2, and speculative topologies require exact checkpoint boundaries and retain anchor checkpoints regardless of `--cache-history-spacing`.
+- **Portability:** Single-backend, pure-attention models (no recurrent, sparse-attention, per-layer-embedding, MTP, or Inkling 2 state) share one cache namespace across Metal, R9700 HIP, and CPU, so a prompt cached on one backend is reused on another. Hybrid/recurrent models and split or speculative modes only reuse snapshots from the same model, topology, and backend.
+- **Observability:** `GET /v1/status` reports `cinder.prefix_cache.disk_enabled`, `disk_entries`, `disk_bytes`, `disk_hits`, `disk_writes`, `disk_bytes_written`, `disk_evictions`, `disk_write_budget_skips`, and `disk_corrupt_purges`. `GET /metrics` adds `cinder_serve_prefix_cache_disk_hits_total`, `cinder_serve_prefix_cache_disk_bytes`, `cinder_serve_prefix_cache_disk_writes_total`, and `cinder_serve_prefix_cache_disk_bytes_written_total`.
+- **Router:** The same settings are available as `router.toml` keys; see [docs/CLI.md](CLI.md#router-prefix-cache-settings-routertoml).
+- **Privacy:** `.cpx` files store exact prompt and generated token IDs alongside KV/recurrent state; see [SECURITY.md](../SECURITY.md).
+
 ## Endpoints
 
 | Endpoint | Description |
 | --- | --- |
-| `GET /health` | Returns `503` while loading and `200` once ready (always public). |
+| `GET /health` | Returns `503` while loading, `200` (`"status":"ok"`) once ready, or `200` (`"status":"dormant"`) after idle memory release (always public). |
 | `GET /v1/models` | OpenAI model listing. |
 | `POST /v1/chat/completions` | Streaming SSE and non-streaming chat completions (`<think>` → `reasoning_content`, `stream_options.include_usage`, `frequency_penalty`, `presence_penalty`, `logit_bias`, `logprobs`/`top_logprobs`, tool calling, structured outputs). |
 | `POST /v1/completions` | Text completions (`frequency_penalty`, `presence_penalty`, `logit_bias`, integer `logprobs`). |
@@ -48,6 +73,7 @@ Run `cinder serve --help` for the complete flag list.
 | `POST /v1/messages` | Anthropic Messages API adapter (streaming SSE and non-streaming, thinking blocks, tool definitions and `tool_use`/`tool_result` mapping). |
 | `POST /v1/responses` | Stateless OpenAI Responses API adapter (streaming SSE and non-streaming, `instructions`, multi-item `input` with `reasoning` and `function_call`/`function_call_output`, function tools, structured outputs; `previous_response_id` is not stored). |
 | `GET /v1/status` | Runtime status including `cinder.batch` and `cinder.kv_pool`. |
+| `POST /v1/memory/release` | Releases loaded model memory into `dormant` state when idle (API-key gated; returns `409` while requests are active). |
 | `GET /metrics` | Prometheus metrics (`cinder_serve_batch_size`, `cinder_serve_kv_blocks_*`, `cinder_serve_kv_shared_hits_total`, `cinder_serve_kv_preemptions_total`, `cinder_serve_constrained_requests_total`, `cinder_serve_tool_calls_total`, and more). |
 | `/scope/api/*` | Loopback-only Cinder Scope interpretability API (see [docs/SCOPE.md](SCOPE.md)). |
 
@@ -83,6 +109,65 @@ curl -s http://127.0.0.1:18080/v1/chat/completions -H 'Content-Type: application
 - **Supported JSON Schema subset:** `type` (including type arrays), `properties` / `required` / `additionalProperties`, `items` / `prefixItems` / `minItems` / `maxItems`, `enum` / `const`, `anyOf` / `oneOf` (treated as `anyOf`, up to 256 branches; sibling keywords apply to every branch), `allOf` (merged: types intersected, bounds tightened), local `$ref` (including recursive `#/$defs/...`), `nullable`, string `minLength` / `maxLength` and `pattern` (a bounded ECMA-262 regular subset with unanchored JSON Schema semantics; backreferences, lookarounds, and `\b` / `\B` are rejected), integer and `number` `minimum` / `maximum` / `exclusiveMinimum` / `exclusiveMaximum` (Draft-04 boolean and Draft-07+ numeric forms) as exact fixed-decimal bounds within ±9e15 and up to 12 fractional digits, bounded rational or decimal `multipleOf` (`p / 10^s` with `p <= 1000` and `s <= 6`), object constraints `propertyNames`, `patternProperties` (up to 8 patterns), `minProperties` / `maxProperties` (`0..32`), and `dependentRequired`, array `contains` / `minContains` / `maxContains` (`0..16`), and discriminated `if` / `then` / `else` (the `if` schema must be a discriminable object test on `properties` / `required`).
 - **Property ordering & rejection:** Properties are generated in schema order, and objects declaring `properties` allow no extra keys unless `additionalProperties` permits them. `format` and annotations are ignored. Unenforceable or over-ambiguous schemas (`uniqueItems: true`, `not`, `dependentSchemas`, `unevaluatedItems`, non-discriminable `if`/`then`/`else`, or excessive ambiguous `anyOf` branches) are rejected with `400`. Schemas that exceed the decoder's parse-state limit during generation fail with `500` (streaming ends without `[DONE]`).
 - **Speculation & batching:** Constrained requests support both solo speculative decoding (with zero-allocation grammar checkpoint rollback) and concurrent batched decode (auto-switching when concurrency `>= 2`), preserving grammar state through preemption and releasing it on completion or cancellation.
+
+## Multi-Model Router (`cinder serve --router`)
+
+`cinder serve --router` runs a native HTTP/SSE reverse proxy and supervisor managing isolated loopback `cinder-serve` child processes across independent Apple Silicon Metal and AMD R9700 HIP VRAM pools.
+
+```sh
+# Zero-config cache-backed router (discovers ~/.cache/cinder/models)
+cinder serve --router --port 18080 --auto-policy hip-first
+
+# Config-driven router with pinned models, LRU eviction, and zero-reload <model>:<profile> presets
+cinder serve --router --router-config ~/.config/cinder/router.toml --port 18080
+```
+
+### Example `router.toml`
+
+```toml
+[router]
+host = "127.0.0.1"
+port = 18080
+auto_policy = "hip-first"
+max_loaded = 4
+idle_ttl = "10m"
+discover_cache = true
+
+[[models]]
+id = "coder"
+model = "mlx-community/Qwen3-8B-4bit"
+aliases = ["qwen-coder"]
+mode = "auto"           # auto | single-hip | single-metal | layer-split | expert-split | speculative | prefill-decode | single-cpu
+auto_policy = "hip-first"
+pin = true              # preloaded at startup; exempt from LRU eviction & idle TTL
+context_len = 8192
+kv_type = "q8_0"
+
+[models.profiles.fast]
+enable_thinking = false
+temperature = 0.2
+max_tokens = 1024
+
+[models.profiles.deep]
+enable_thinking = true
+temperature = 0.6
+```
+
+Requests targeting `coder:fast` or `qwen-coder:fast` route to the already-loaded `coder` child and overlay omitted sampling/thinking fields without reloading weights.
+
+Router models accept `draft_mode = "external"` or `"mtp"`; DFlash2 (`--draft-mode dflash2`) is not supported in `router.toml` yet, so run it with a standalone `cinder serve`. Set the drafter with the `draft_mode`, `draft_model` and `mtp_model` keys: `extra_args` cannot carry `--draft-mode`, `--draft-model`, `--mtp-model` or `--dflash2-model`. Speculative placement (`--draft-gpu`, `--target-gpu`) still goes through `extra_args`.
+
+### Router Endpoints & Lifecycle
+
+- **OpenAI / Anthropic proxy:** `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/messages`, `POST /v1/responses` (transparent SSE streaming with client-disconnect cancellation, automatic lazy load, and per-device LRU eviction of idle unpinned models).
+- **Model catalog:** `GET /v1/models` lists configured models, aliases, and `<id>:<profile>` / `<alias>:<profile>` virtual entries.
+- **Lifecycle & observability (API-key gated):**
+  - `POST /v1/models/load` (`{"model":"coder"}`) — pre-warm a model on its resolved device pool.
+  - `POST /v1/models/unload` (`{"model":"coder","force":false}`) — stop and release a model's child process.
+  - `POST /v1/memory/release` (`{"device":"all"|"metal"|"hip","include_pinned":false}`) — unload idle models on the requested device scope.
+  - `POST /v1/router/reload` (or `SIGHUP`) — atomically reload `router.toml` without dropping in-flight traffic.
+  - `GET /v1/status` and `GET /metrics` — live per-device pool usage, loaded/pinned slots, active in-flight counts, and load/eviction counters.
+- **Background service:** Install as a persistent LaunchAgent via `cinder service install --router --router-config ~/.config/cinder/router.toml --port 18080`.
 
 ## Example `llama-swap` Configuration
 

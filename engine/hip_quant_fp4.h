@@ -21,6 +21,7 @@ struct Fp4HipState {
 	hipFunction_t fn_moe_down              = nullptr; /* moe_down_weighted_reduce_fp4 */
 	hipFunction_t fn_moe_grouped_gu_wmma   = nullptr; /* moe_grouped_gate_up_swiglu_fp4_wmma */
 	hipFunction_t fn_moe_grouped_down_wmma = nullptr; /* moe_grouped_down_fp4_wmma */
+	hipFunction_t fn_matmul_blocks         = nullptr; /* matmul_fp4_blocks */
 };
 
 /* Vtable for WeightFormat::Fp4; its `state` is an Fp4HipState. */

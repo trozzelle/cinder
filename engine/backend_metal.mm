@@ -10,7 +10,7 @@
  *   - GLM-5.3-Flash (glm5_next: generalized mHC + Kimi Delta Attention + DSA sparse MLA + noaux_tc MoE + MTP)
  *   - GGML types: F32, F16, BF16, Q4_0, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL
  *   - Zero-replay per-token recurrent state ring (DeltaNet + PLE)
- *   - Zero-copy Stage 2a cinder_metal_buf_t hidden, state, expert-split & MTP transfers
+ *   - Zero-copy Stage 2a macrdna_metal_buf_t hidden, state, expert-split & MTP transfers
  */
 
 #import <Foundation/Foundation.h>
@@ -546,26 +546,26 @@ public:
 			}
 		}
 		if (owns_mctx_ && mctx_) {
-			cinder_metal_ctx_destroy(mctx_);
+			macrdna_metal_ctx_destroy(mctx_);
 			mctx_ = nullptr;
 		}
 	}
 
-	int init(cinder_metal_ctx_t *mctx)
+	int init(macrdna_metal_ctx_t *mctx)
 	{
 		if (mctx) {
 			mctx_      = mctx;
 			owns_mctx_ = false;
 		} else {
-			int rc = cinder_metal_ctx_create(&mctx_);
+			int rc = macrdna_metal_ctx_create(&mctx_);
 			if (rc != 0 || !mctx_)
 				return rc != 0 ? rc : -ENODEV;
 			owns_mctx_ = true;
 		}
 
-		struct cinder_metal_device_info dinfo;
+		struct macrdna_metal_device_info dinfo;
 		std::memset(&dinfo, 0, sizeof(dinfo));
-		if (cinder_metal_get_device_info(mctx_, &dinfo) == 0) {
+		if (macrdna_metal_get_device_info(mctx_, &dinfo) == 0) {
 			recommended_working_set_bytes_ = dinfo.recommended_max_working_set_bytes;
 			max_buffer_length_             = dinfo.max_buffer_length;
 		}
@@ -574,8 +574,8 @@ public:
 		else
 			device_name_ = "Apple Silicon Metal";
 
-		void *raw_dev   = cinder_metal_ctx_mtl_device(mctx_);
-		void *raw_queue = cinder_metal_ctx_mtl_queue(mctx_);
+		void *raw_dev   = macrdna_metal_ctx_mtl_device(mctx_);
+		void *raw_queue = macrdna_metal_ctx_mtl_queue(mctx_);
 		if (!raw_dev || !raw_queue)
 			return -ENODEV;
 
@@ -599,6 +599,34 @@ public:
 	std::string device_name() const override { return device_name_; }
 	uint64_t recommended_working_set_bytes() const override { return recommended_working_set_bytes_; }
 	uint64_t max_buffer_length() const override { return max_buffer_length_; }
+
+	/*
+	 * Smallest per-layer bound of the quantized handlers' fixed grouped-MoE scratch, in tokens: above it a
+	 * layer's grouped encode returns -ENOTSUP and that layer runs token by token
+	 * (MetalQuantOps::max_grouped_moe_rows).
+	 */
+	uint32_t max_grouped_moe_prefill_tokens() const override
+	{
+		if (!moe_group_scratch_wanted())
+			return 0u;
+		uint32_t rows = 0u;
+		auto bound = [&](const MetalLayerWeights &lw) {
+			if (!lw.is_moe || lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid() ||
+			    lw.moe_gate_f16 != nil)
+				return;
+			const MetalExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
+			const MetalExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
+			const uint32_t r = quant_reg_.max_grouped_moe_rows(
+				gate_w, up_w, lw.moe_fused_gate_up, lw.ffn_down_exps, cfg_.d_model, cfg_.d_ff_expert);
+			if (r != 0u)
+				rows = (rows == 0u) ? r : std::min(rows, r);
+		};
+		for (const auto &layer : layers_)
+			bound(layer);
+		if (mtp_.loaded)
+			bound(mtp_.layer);
+		return (rows == 0u) ? 0u : std::max<uint32_t>(1u, rows / std::max<uint32_t>(1u, cfg_.n_experts_used));
+	}
 
 	/*
 	 * Auto / Scalar / Wmma are always accepted. Mpp needs the Metal 4 companion library on an
@@ -733,13 +761,13 @@ public:
 				}
 			}
 
-			/* Lazy mmap-backed PLE table on host (NEVER uploaded to Metal VRAM) */
+			/* Lazy mmap-backed PLE table on host (NEVER uploaded to Metal VRAM; single or sharded WeightBundle) */
 			if (manifest.has_ple_table) {
-				ple_table_data_      = manifest.ple_table->data;
-				ple_table_type_      = manifest.ple_table->type;
-				ple_table_row_bytes_ = static_cast<uint32_t>(manifest.ple_table_row_bytes);
-				ple_table_rows_      = manifest.ple_table->dims[1];
-				ple_table_scale_     = manifest.ple_table_scale;
+				rc = load_ple_sharded_table_from_store(gguf, manifest, cfg_.ple_head_dim,
+								       ple_table_, ple_table_shard_scratch_);
+				if (rc != 0)
+					goto fail;
+				ple_table_scale_ = manifest.ple_table_scale;
 			}
 
 			layers_.resize(manifest.layers.size());
@@ -768,6 +796,11 @@ public:
 						attn_static = std::max(
 							attn_static,
 							static_cast<size_t>([pso_gqa_attn_sparse_ staticThreadgroupMemoryLength]));
+					}
+					if (has_any_qsa_ && pso_gqa_attn_sparse_splitk_ != nil) {
+						attn_static = std::max(
+							attn_static,
+							static_cast<size_t>([pso_gqa_attn_sparse_splitk_ staticThreadgroupMemoryLength]));
 					}
 					const size_t attn_tg = attn_dyn + attn_static;
 					if (attn_tg > static_cast<size_t>(max_tg_mem)) {
@@ -902,6 +935,8 @@ public:
 	{
 		return state_coord_.kv_pool_stats();
 	}
+
+	bool is_portable_pure_kv() const override { return state_coord_.is_portable_pure_kv(); }
 
 	uint32_t max_slots() const override { return state_coord_.max_slots(); }
 
@@ -1143,7 +1178,7 @@ public:
 			return 0;
 
 		float *dst_all = static_cast<float *>([ple_emb_buf_ contents]);
-		if (!ple_table_data_ || ple_table_rows_ == 0u) {
+		if (!ple_table_.valid()) {
 			std::memset(dst_all, 0, total_floats * sizeof(float));
 			return 0;
 		}
@@ -1156,10 +1191,11 @@ public:
 				const auto &hist = ple_token_history_slots_[items[t].slot_id];
 				const uint32_t p = items[t].pos;
 				float *tok_dst = layer_dst + static_cast<size_t>(t) * emb_dim;
-				rc = gather_ple_ngram_embeddings(cfg_, hist, p, 1u,
-								 pl_idx, ple_table_type_, ple_table_data_,
-								 ple_table_rows_, ple_table_row_bytes_,
-								 ple_table_scale_, tok_dst);
+				rc = gather_ple_ngram_embeddings_table(cfg_, hist, p, 1u,
+								       pl_idx,
+								       ple_table_,
+								       ple_table_scale_,
+								       tok_dst);
 				if (rc != 0)
 					return rc;
 			}
@@ -1717,7 +1753,7 @@ public:
 		return rc;
 	}
 
-	int write_hidden_to_shared(cinder_metal_buf_t *shared,
+	int write_hidden_to_shared(macrdna_metal_buf_t *shared,
 				   size_t byte_offset,
 				   uint32_t n_tokens,
 				   bool wire_f32) override
@@ -1732,7 +1768,7 @@ public:
 						shared, byte_offset, wire_f32);
 	}
 
-	int read_hidden_from_shared(cinder_metal_buf_t *shared,
+	int read_hidden_from_shared(macrdna_metal_buf_t *shared,
 				    size_t byte_offset,
 				    uint32_t n_tokens,
 				    bool wire_f32) override
@@ -1763,7 +1799,7 @@ public:
 	int export_layer_state(uint32_t layer,
 			       uint32_t pos_start,
 			       uint32_t n_tokens,
-			       cinder_metal_buf_t *shared,
+			       macrdna_metal_buf_t *shared,
 			       size_t byte_offset) override
 	{
 		return state_coord_.transfer_layer_state(
@@ -1773,7 +1809,7 @@ public:
 	int import_layer_state(uint32_t layer,
 			       uint32_t pos_start,
 			       uint32_t n_tokens,
-			       cinder_metal_buf_t *shared,
+			       macrdna_metal_buf_t *shared,
 			       size_t byte_offset) override
 	{
 		return state_coord_.transfer_layer_state(
@@ -1807,7 +1843,7 @@ public:
 					   uint32_t n_tokens,
 					   uint32_t remote_exp_start,
 					   uint32_t remote_exp_end,
-					   cinder_metal_buf_t *shared,
+					   macrdna_metal_buf_t *shared,
 					   size_t in_offset,
 					   size_t route_offset,
 					   bool wire_f32,
@@ -1828,7 +1864,7 @@ public:
 					      uint32_t n_items,
 					      uint32_t remote_exp_start,
 					      uint32_t remote_exp_end,
-					      cinder_metal_buf_t *shared,
+					      macrdna_metal_buf_t *shared,
 					      size_t in_offset,
 					      size_t route_offset,
 					      bool wire_f32,
@@ -1857,7 +1893,7 @@ public:
 					   const SlotBatchSpec &spec,
 					   uint32_t remote_exp_start,
 					   uint32_t remote_exp_end,
-					   cinder_metal_buf_t *shared,
+					   macrdna_metal_buf_t *shared,
 					   size_t in_offset,
 					   size_t route_offset,
 					   bool wire_f32,
@@ -1871,8 +1907,8 @@ public:
 		if (states_.size() != layers_.size() || scratch_tokens_ < n_tokens || hidden_buf_ == nil)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info;
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info;
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.mtl_buffer || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
@@ -2103,7 +2139,7 @@ public:
 
 	int run_layer_split_moe_finish(uint32_t layer,
 				       uint32_t n_tokens,
-				       cinder_metal_buf_t *shared,
+				       macrdna_metal_buf_t *shared,
 				       size_t out_offset,
 				       bool has_remote,
 				       bool wire_f32) override
@@ -2120,8 +2156,8 @@ public:
 		if (has_remote) {
 			if (!shared)
 				return -EINVAL;
-			struct cinder_metal_buf_info info;
-			int rc = cinder_metal_buf_get_info(shared, &info);
+			struct macrdna_metal_buf_info info;
+			int rc = macrdna_metal_buf_get_info(shared, &info);
 			if (rc != 0 || !info.mtl_buffer)
 				return rc != 0 ? rc : -EIO;
 			const size_t out_bytes = out_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
@@ -2211,7 +2247,7 @@ public:
 
 	int run_moe_experts_from_shared(uint32_t layer,
 					uint32_t n_tokens,
-					cinder_metal_buf_t *shared,
+					macrdna_metal_buf_t *shared,
 					size_t in_offset,
 					size_t route_offset,
 					size_t out_offset,
@@ -2225,8 +2261,8 @@ public:
 		if (!lw.is_moe)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info;
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info;
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.mtl_buffer || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
@@ -2339,7 +2375,7 @@ public:
 	/* Stage 2b.2 Native MTP (nextn) draft primitives                     */
 	/* ------------------------------------------------------------------ */
 
-	int export_mtp_hidden(cinder_metal_buf_t *shared,
+	int export_mtp_hidden(macrdna_metal_buf_t *shared,
 			      size_t byte_offset,
 			      uint32_t n_tokens,
 			      bool wire_f32) override
@@ -2422,7 +2458,7 @@ public:
 	int run_mtp_step(const int32_t *token_ids,
 			 uint32_t pos,
 			 uint32_t n_tokens,
-			 cinder_metal_buf_t *h_shared,
+			 macrdna_metal_buf_t *h_shared,
 			 size_t h_offset,
 			 bool wire_f32,
 			 float *logits_out) override
@@ -2713,7 +2749,7 @@ public:
 	int run_mtp_step_glm5(const int32_t *token_ids,
 			      uint32_t pos,
 			      uint32_t n_tokens,
-			      cinder_metal_buf_t *h_shared,
+			      macrdna_metal_buf_t *h_shared,
 			      size_t h_offset,
 			      bool wire_f32,
 			      float *logits_out)
@@ -2895,6 +2931,7 @@ private:
 			{"qsa_pool_keys",                    &MetalBackend::pso_qsa_pool_},
 			{"qsa_select_blocks",                &MetalBackend::pso_qsa_select_},
 			{"gqa_attention_sparse",             &MetalBackend::pso_gqa_attn_sparse_},
+			{"gqa_attention_sparse_splitk",      &MetalBackend::pso_gqa_attn_sparse_splitk_},
 			{"ple_gate_value",                   &MetalBackend::pso_ple_gate_value_},
 			{"ple_dilated_conv1d_silu",          &MetalBackend::pso_ple_conv1d_},
 			{"ple_add_residual",                 &MetalBackend::pso_ple_add_res_},
@@ -3687,11 +3724,9 @@ private:
 		mtp_.enorm_dim = 0u;
 		mtp_.hnorm_dim = 0u;
 
-		ple_table_data_      = nullptr;
-		ple_table_type_      = GgmlType::Unknown;
-		ple_table_row_bytes_ = 0u;
-		ple_table_rows_      = 0u;
-		ple_table_scale_     = 1.0f;
+		ple_table_.clear();
+		ple_table_shard_scratch_.clear();
+		ple_table_scale_  = 1.0f;
 		state_coord_.reset_all_metadata();
 	}
 
@@ -4958,9 +4993,20 @@ private:
 			    (rc = upload_f32_tensor(m.full_attn.k_norm, cfg_.head_dim, lw.attn_k_norm_w)) != 0)
 				return rc;
 			if (m.full_attn.qsa.present) {
-				if ((rc = upload_matrix_weight(*m.full_attn.qsa.idx_q, lw.idx_q)) != 0 ||
-				    (rc = upload_matrix_weight(*m.full_attn.qsa.idx_k, lw.idx_k)) != 0)
-					return rc;
+				if (m.full_attn.qsa.fused_qk) {
+					const uint64_t idx_q_out = static_cast<uint64_t>(cfg_.indexer_n_heads) *
+								   cfg_.indexer_head_dim;
+					if (idx_q_out > std::numeric_limits<uint32_t>::max())
+						return -EINVAL;
+					if ((rc = upload_matrix_split_rows(*m.full_attn.qsa.idx_qk,
+									   static_cast<uint32_t>(idx_q_out),
+									   cfg_.indexer_head_dim, lw.idx_q, lw.idx_k)) != 0)
+						return rc;
+				} else {
+					if ((rc = upload_matrix_weight(*m.full_attn.qsa.idx_q, lw.idx_q)) != 0 ||
+					    (rc = upload_matrix_weight(*m.full_attn.qsa.idx_k, lw.idx_k)) != 0)
+						return rc;
+				}
 				if (m.full_attn.qsa.idx_q_norm &&
 				    (rc = upload_f32_tensor(m.full_attn.qsa.idx_q_norm, cfg_.indexer_head_dim,
 							    lw.idx_q_norm_w)) != 0)
@@ -5853,6 +5899,11 @@ private:
 		[enc dispatchThreadgroups:MTLSizeMake(n_tokens, 1u, 1u)
 		    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
+		const uint32_t eff_attend = std::min<uint32_t>(pos + n_tokens, cfg_.indexer_top_k + lw.qsa_kpool);
+		const uint32_t n_splits = (pso_gqa_attn_sparse_splitk_ != nil)
+					  ? choose_split_k(eff_attend, nh, n_tokens)
+					  : 1u;
+
 		QsaSparseAttnParams sap{};
 		sap.n_tokens            = n_tokens;
 		sap.n_heads             = nh;
@@ -5869,21 +5920,58 @@ private:
 		sap.kv_type_v           = static_cast<uint32_t>(state_coord_.kv_type_v());
 		sap.k_row_bytes         = static_cast<uint32_t>(state_coord_.k_row_bytes());
 		sap.v_row_bytes         = static_cast<uint32_t>(state_coord_.v_row_bytes());
-		sap.pad                 = 0u;
+		sap.n_splits            = n_splits;
 
-		[enc setComputePipelineState:pso_gqa_attn_sparse_];
+		const size_t tg_bytes = align16(4u * static_cast<size_t>(hd) * sizeof(float));
+		if (n_splits <= 1u) {
+			[enc setComputePipelineState:pso_gqa_attn_sparse_];
+			[enc setBuffer:q_active offset:q_off atIndex:0];
+			[enc setBuffer:st.k_pool offset:0 atIndex:1];
+			[enc setBuffer:st.v_pool offset:0 atIndex:2];
+			[enc setBuffer:(lw.has_output_gate ? gate_buf_ : dummy_buf_)
+				offset:(lw.has_output_gate ? q_off : 0u) atIndex:3];
+			[enc setBuffer:qsa_sel_blocks_buf_ offset:0 atIndex:4];
+			[enc setBuffer:qsa_sel_counts_buf_ offset:0 atIndex:5];
+			[enc setBuffer:block_table_buf_ offset:0 atIndex:6];
+			[enc setBuffer:attn_out_buf_ offset:q_off atIndex:7];
+			[enc setBytes:&sap length:sizeof(sap) atIndex:8];
+			[enc setThreadgroupMemoryLength:static_cast<NSUInteger>(tg_bytes) atIndex:0];
+			[enc dispatchThreadgroups:MTLSizeMake(nh, n_tokens, 1u)
+			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+			return;
+		}
+
+		/* Pass 1: Split-K sparse FlashDecoding partial softmax */
+		[enc setComputePipelineState:pso_gqa_attn_sparse_splitk_];
 		[enc setBuffer:q_active offset:q_off atIndex:0];
 		[enc setBuffer:st.k_pool offset:0 atIndex:1];
 		[enc setBuffer:st.v_pool offset:0 atIndex:2];
-		[enc setBuffer:(lw.has_output_gate ? gate_buf_ : dummy_buf_)
-			offset:(lw.has_output_gate ? q_off : 0u) atIndex:3];
-		[enc setBuffer:qsa_sel_blocks_buf_ offset:0 atIndex:4];
-		[enc setBuffer:qsa_sel_counts_buf_ offset:0 atIndex:5];
-		[enc setBuffer:block_table_buf_ offset:0 atIndex:6];
-		[enc setBuffer:attn_out_buf_ offset:q_off atIndex:7];
+		[enc setBuffer:qsa_sel_blocks_buf_ offset:0 atIndex:3];
+		[enc setBuffer:qsa_sel_counts_buf_ offset:0 atIndex:4];
+		[enc setBuffer:block_table_buf_ offset:0 atIndex:5];
+		[enc setBuffer:splitk_o_buf_ offset:0 atIndex:6];
+		[enc setBuffer:splitk_ml_buf_ offset:0 atIndex:7];
 		[enc setBytes:&sap length:sizeof(sap) atIndex:8];
-		const size_t tg_bytes = align16(4u * static_cast<size_t>(hd) * sizeof(float));
 		[enc setThreadgroupMemoryLength:static_cast<NSUInteger>(tg_bytes) atIndex:0];
+		[enc dispatchThreadgroups:MTLSizeMake(nh, n_tokens, n_splits)
+		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+		/* Pass 2: Log-sum-exp reduction across splits + optional sigmoid(gate) */
+		AttnSplitKReduceParams rp{};
+		rp.n_items         = n_tokens;
+		rp.n_heads         = nh;
+		rp.head_dim        = hd;
+		rp.n_splits        = n_splits;
+		rp.has_output_gate = lw.has_output_gate ? 1u : 0u;
+		rp.pad             = 0u;
+
+		[enc setComputePipelineState:pso_gqa_splitk_reduce_];
+		[enc setBuffer:splitk_o_buf_ offset:0 atIndex:0];
+		[enc setBuffer:splitk_ml_buf_ offset:0 atIndex:1];
+		[enc setBuffer:(lw.has_output_gate ? gate_buf_ : dummy_buf_)
+			offset:(lw.has_output_gate ? q_off : 0u) atIndex:2];
+		[enc setBuffer:attn_out_buf_ offset:q_off atIndex:3];
+		[enc setBytes:&rp length:sizeof(rp) atIndex:4];
 		[enc dispatchThreadgroups:MTLSizeMake(nh, n_tokens, 1u)
 		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 	}
@@ -6586,21 +6674,21 @@ private:
 		    n_local > moe_group_experts_cap_ ||
 		    moe_sorted_x_buf_ == nil || n_tokens > scratch_tokens_)
 			return false;
-		/* Under Auto, stay on per-token MoE until experts average >= 6 routed rows
-		 * (avoids sparse 64-row grouped tiles under-utilizing matrix cores at M=8..32).
+		/* Under Auto, stay on per-token MoE until experts average >= 4 routed rows
+		 * (engages grouped MoE at default M=128 prefill chunks on 256-expert models
+		 * while keeping small M=8..32 batches on per-token GEMV).
 		 * Explicit Wmma/Mpp keep the kMoeGroupMinTokens (8) contract for exact/perf gates. */
 		if (matmul_path_ == MatmulPath::Auto &&
-		    static_cast<uint64_t>(n_tokens) * top_k < 6ULL * n_local)
+		    static_cast<uint64_t>(n_tokens) * top_k < 4ULL * n_local)
 			return false;
 		const MetalExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
 		const MetalExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
 		const MetalExpertWeight &down_w = lw.ffn_down_exps;
-		if (!quant_reg_.supports_grouped_moe(gate_w.format) ||
-		    !quant_reg_.supports_grouped_moe(down_w.format))
-			return false;
-
 		const uint32_t tile_m = (path == MatmulPath::Mpp) ? METAL_MATMUL_BM_MPP : METAL_MATMUL_BM_MMA;
 		const uint32_t n_rows = n_tokens * top_k;
+		if (!quant_reg_.supports_grouped_moe_layer(gate_w, up_w, lw.moe_fused_gate_up,
+							   down_w, n_rows))
+			return false;
 
 		MetalMoeGroupParams gp{};
 		gp.n_tokens     = n_tokens;
@@ -6640,13 +6728,13 @@ private:
 		int rc = quant_reg_.encode_moe_grouped_gate_up(enc, moe_sorted_x_buf_, gate_w, up_w,
 							       lw.moe_fused_gate_up,
 							       moe_tile_map_buf_, moe_indirect_buf_,
-							       moe_act_buf_, d_model, d_ff_exp, path);
+							       moe_act_buf_, d_model, d_ff_exp, path, n_rows);
 		if (rc == -ENOTSUP)
 			return false;
 		if (rc == 0) {
 			rc = quant_reg_.encode_moe_grouped_down(enc, moe_act_buf_, down_w,
 								moe_tile_map_buf_, moe_indirect_buf_,
-								moe_sorted_x_buf_, d_ff_exp, d_model, path);
+								moe_sorted_x_buf_, d_ff_exp, d_model, path, n_rows);
 			if (rc == -ENOTSUP)
 				return false;
 		}
@@ -7448,13 +7536,13 @@ private:
 
 	int export_f32_buf_to_shared(id<MTLBuffer> src_buf,
 				     size_t n_elems,
-				     cinder_metal_buf_t *shared,
+				     macrdna_metal_buf_t *shared,
 				     size_t byte_offset,
 				     bool wire_f32,
 				     size_t src_elem_offset = 0u)
 	{
-		struct cinder_metal_buf_info info;
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info;
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.mtl_buffer)
 			return rc != 0 ? rc : -EIO;
 
@@ -7506,14 +7594,14 @@ private:
 		return rc;
 	}
 
-	int import_f32_buf_from_shared(cinder_metal_buf_t *shared,
+	int import_f32_buf_from_shared(macrdna_metal_buf_t *shared,
 				       size_t byte_offset,
 				       id<MTLBuffer> dst_buf,
 				       size_t n_elems,
 				       bool wire_f32)
 	{
-		struct cinder_metal_buf_info info;
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info;
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.mtl_buffer)
 			return rc != 0 ? rc : -EIO;
 
@@ -8437,7 +8525,7 @@ private:
 	/* Member fields                                                      */
 	/* ------------------------------------------------------------------ */
 
-	cinder_metal_ctx_t               *mctx_         = nullptr;
+	macrdna_metal_ctx_t               *mctx_         = nullptr;
 	bool                              owns_mctx_    = false;
 	std::string                       device_name_;
 	uint64_t                          recommended_working_set_bytes_ = 0u;
@@ -8496,7 +8584,8 @@ private:
 	id<MTLComputePipelineState> pso_qsa_write_raw_    = nil;
 	id<MTLComputePipelineState> pso_qsa_pool_         = nil;
 	id<MTLComputePipelineState> pso_qsa_select_       = nil;
-	id<MTLComputePipelineState> pso_gqa_attn_sparse_  = nil;
+	id<MTLComputePipelineState> pso_gqa_attn_sparse_        = nil;
+	id<MTLComputePipelineState> pso_gqa_attn_sparse_splitk_ = nil;
 
 	id<MTLComputePipelineState> pso_ple_gate_value_   = nil;
 	id<MTLComputePipelineState> pso_ple_conv1d_       = nil;
@@ -8605,12 +8694,10 @@ private:
 	uint32_t    mtp_h_tokens_          = 0u;
 	size_t      mtp_h_cap_             = 0u;
 
-	/* Lazy host-mmap PLE table view (NEVER uploaded to Metal) */
-	const uint8_t     *ple_table_data_      = nullptr;
-	GgmlType           ple_table_type_      = GgmlType::Unknown;
-	uint32_t           ple_table_row_bytes_ = 0u;
-	uint64_t           ple_table_rows_      = 0u;
-	float              ple_table_scale_     = 1.0f;
+	/* Lazy host-mmap PLE table view (single or sharded, pre-validated, NEVER uploaded to Metal) */
+	PleShardedTable                                ple_table_;
+	std::vector<std::vector<std::vector<uint8_t>>> ple_table_shard_scratch_;
+	float                                          ple_table_scale_ = 1.0f;
 	std::vector<std::vector<int32_t>> ple_token_history_slots_;
 
 	/* Weights & state */
@@ -8746,7 +8833,7 @@ private:
 
 } /* anonymous namespace */
 
-std::unique_ptr<ComputeBackend> create_metal_backend(cinder_metal_ctx_t *mctx)
+std::unique_ptr<ComputeBackend> create_metal_backend(macrdna_metal_ctx_t *mctx)
 {
 	auto backend = std::make_unique<MetalBackend>();
 	if (backend->init(mctx) != 0)

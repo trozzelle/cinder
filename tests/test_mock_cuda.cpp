@@ -1,8 +1,8 @@
 /*
  * Cinder: tests/test_mock_cuda.cpp
  *
- * Mock libcinder_cuda.dylib exporting every cinder_cuda_* symbol in the C ABI
- * contract for offline ASan/UBSan testing of CudaBackend, Inkling2CudaBackend,
+ * Mock macnv libcuda.dylib exporting the standard NVIDIA CUDA Driver API symbols
+ * for offline ASan/UBSan testing of CudaBackend, Inkling2CudaBackend,
  * DualGpuEngine(SingleCuda), FP8 *_wmma_f16 fallback, and CUDA Graph capture.
  */
 #include "mock_cuda.h"
@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <sys/stat.h>
 #include <vector>
 
 #define MOCK_CUDA_EXPORT __attribute__((visibility("default")))
@@ -20,6 +21,9 @@ namespace {
 
 constexpr int kMockMaxFns          = 512;
 constexpr int kMockMaxGraphHandles = 256;
+constexpr int kCuDevAttrCcMajor    = 75;
+constexpr int kCuDevAttrCcMinor    = 76;
+constexpr int kCuErrNotFound       = 500;
 
 struct MockGraph {
 	std::vector<mock_cuda_launch_record> kernels;
@@ -144,13 +148,13 @@ MOCK_CUDA_EXPORT void mock_cuda_reset_state(void)
 	init_defaults();
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_init(unsigned int flags)
+MOCK_CUDA_EXPORT int cuInit(unsigned int flags)
 {
 	(void)flags;
 	return g_st.fail_init ? 1 : 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_get_device_count(int *count)
+MOCK_CUDA_EXPORT int cuDeviceGetCount(int *count)
 {
 	if (!count)
 		return 1;
@@ -158,13 +162,30 @@ MOCK_CUDA_EXPORT int cinder_cuda_get_device_count(int *count)
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_set_device(int device)
+MOCK_CUDA_EXPORT int cuDeviceGet(int *dev, int ordinal)
 {
-	(void)device;
+	if (!dev || ordinal < 0 || ordinal >= g_st.device_count)
+		return 101;
+	*dev = ordinal;
+	return 0;
+}
+
+MOCK_CUDA_EXPORT int cuDevicePrimaryCtxRetain(void **pctx, int dev)
+{
+	(void)dev;
+	if (!pctx || g_st.fail_set_device)
+		return 1;
+	*pctx = reinterpret_cast<void *>(static_cast<uintptr_t>(0x1001u));
+	return 0;
+}
+
+MOCK_CUDA_EXPORT int cuCtxSetCurrent(void *ctx)
+{
+	(void)ctx;
 	return g_st.fail_set_device ? 1 : 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_device_get_name(char *name, int len, int device)
+MOCK_CUDA_EXPORT int cuDeviceGetName(char *name, int len, int device)
 {
 	(void)device;
 	if (!name || len <= 0)
@@ -178,17 +199,23 @@ MOCK_CUDA_EXPORT int cinder_cuda_device_get_name(char *name, int len, int device
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_device_get_cc(int *major, int *minor, int device)
+MOCK_CUDA_EXPORT int cuDeviceGetAttribute(int *pi, int attrib, int device)
 {
 	(void)device;
-	if (g_st.fail_get_cc || !major || !minor)
+	if (g_st.fail_get_cc || !pi)
 		return 1;
-	*major = g_st.cc_major;
-	*minor = g_st.cc_minor;
-	return 0;
+	if (attrib == kCuDevAttrCcMajor) {
+		*pi = g_st.cc_major;
+		return 0;
+	}
+	if (attrib == kCuDevAttrCcMinor) {
+		*pi = g_st.cc_minor;
+		return 0;
+	}
+	return 1;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_mem_get_info(size_t *free_bytes, size_t *total_bytes)
+MOCK_CUDA_EXPORT int cuMemGetInfo_v2(size_t *free_bytes, size_t *total_bytes)
 {
 	if (!free_bytes || !total_bytes || g_st.total_vram_bytes == 0ull)
 		return 1;
@@ -197,32 +224,39 @@ MOCK_CUDA_EXPORT int cinder_cuda_mem_get_info(size_t *free_bytes, size_t *total_
 	return 0;
 }
 
-MOCK_CUDA_EXPORT const char *cinder_cuda_get_error_name(int err)
+MOCK_CUDA_EXPORT int cuGetErrorName(int err, const char **pstr)
 {
+	if (!pstr)
+		return 1;
 	if (err == 0)
-		return "cudaSuccess";
-	if (err < 0)
-		return std::strerror(-err);
-	return "cudaErrorMock";
+		*pstr = "CUDA_SUCCESS";
+	else if (err == kCuErrNotFound)
+		*pstr = "CUDA_ERROR_NOT_FOUND";
+	else if (err < 0)
+		*pstr = std::strerror(-err);
+	else
+		*pstr = "CUDA_ERROR_MOCK";
+	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_malloc(void **ptr, size_t size)
+MOCK_CUDA_EXPORT int cuMemAlloc_v2(uint64_t *dptr, size_t size)
 {
-	if (!ptr)
+	if (!dptr)
 		return 1;
 	if (g_capture)
 		g_st.illegal_capture_ops++;
 	void *p = std::calloc(1u, size > 0u ? size : 16u);
 	if (!p)
 		return 2;
-	*ptr = p;
+	*dptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
 	g_st.malloc_count++;
 	g_st.active_allocs++;
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_free(void *ptr)
+MOCK_CUDA_EXPORT int cuMemFree_v2(uint64_t dptr)
 {
+	void *ptr = reinterpret_cast<void *>(static_cast<uintptr_t>(dptr));
 	if (!ptr)
 		return 0;
 	if (g_capture)
@@ -233,76 +267,91 @@ MOCK_CUDA_EXPORT int cinder_cuda_free(void *ptr)
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_host_malloc(void **ptr, size_t size, unsigned int flags)
-{
-	(void)flags;
-	if (!ptr)
-		return 1;
-	if (g_capture)
-		g_st.illegal_capture_ops++;
-	void *p = nullptr;
-	if (posix_memalign(&p, 16384u, size > 0u ? size : 16384u) != 0 || !p)
-		return 2;
-	std::memset(p, 0, size > 0u ? size : 16384u);
-	*ptr = p;
-	g_st.host_malloc_count++;
-	return 0;
-}
-
-MOCK_CUDA_EXPORT int cinder_cuda_host_get_device_pointer(void **dev_ptr, void *host_ptr, unsigned int flags)
-{
-	(void)dev_ptr;
-	(void)host_ptr;
-	(void)flags;
-	return -EOPNOTSUPP;
-}
-
-MOCK_CUDA_EXPORT int cinder_cuda_host_free(void *ptr)
-{
-	if (!ptr)
-		return 0;
-	if (g_capture)
-		g_st.illegal_capture_ops++;
-	std::free(ptr);
-	g_st.host_free_count++;
-	return 0;
-}
-
-MOCK_CUDA_EXPORT int cinder_cuda_memcpy_async(void *dst, const void *src, size_t size, int kind, void *stream)
+MOCK_CUDA_EXPORT int cuMemcpyHtoDAsync_v2(uint64_t dst, const void *src, size_t size, void *stream)
 {
 	(void)stream;
-	if (!dst || !src)
+	void *dst_ptr = reinterpret_cast<void *>(static_cast<uintptr_t>(dst));
+	if (!dst_ptr || !src)
 		return 1;
 	if (g_capture) {
-		if (kind != 3) /* only D2D is capture-safe */
-			g_st.illegal_capture_ops++;
+		g_st.illegal_capture_ops++;
 		g_st.captured_copy_nodes++;
 		return 0;
 	}
 	if (size > 0u)
-		std::memcpy(dst, src, size);
+		std::memcpy(dst_ptr, src, size);
 	g_st.memcpy_count++;
 	g_st.pending_async_ops++;
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_memset_async(void *dst, int value, size_t size, void *stream)
+MOCK_CUDA_EXPORT int cuMemcpyDtoHAsync_v2(void *dst, uint64_t src, size_t size, void *stream)
 {
 	(void)stream;
-	if (!dst)
+	const void *src_ptr = reinterpret_cast<const void *>(static_cast<uintptr_t>(src));
+	if (!dst || !src_ptr)
+		return 1;
+	if (g_capture) {
+		g_st.illegal_capture_ops++;
+		g_st.captured_copy_nodes++;
+		return 0;
+	}
+	if (size > 0u)
+		std::memcpy(dst, src_ptr, size);
+	g_st.memcpy_count++;
+	g_st.pending_async_ops++;
+	return 0;
+}
+
+MOCK_CUDA_EXPORT int cuMemcpyDtoDAsync_v2(uint64_t dst, uint64_t src, size_t size, void *stream)
+{
+	(void)stream;
+	void       *dst_ptr = reinterpret_cast<void *>(static_cast<uintptr_t>(dst));
+	const void *src_ptr = reinterpret_cast<const void *>(static_cast<uintptr_t>(src));
+	if (!dst_ptr || !src_ptr)
 		return 1;
 	if (g_capture) {
 		g_st.captured_copy_nodes++;
 		return 0;
 	}
 	if (size > 0u)
-		std::memset(dst, value, size);
+		std::memcpy(dst_ptr, src_ptr, size);
+	g_st.memcpy_count++;
+	g_st.pending_async_ops++;
+	return 0;
+}
+
+MOCK_CUDA_EXPORT int cuMemsetD8Async(uint64_t dst, unsigned char value, size_t size, void *stream)
+{
+	(void)stream;
+	void *dst_ptr = reinterpret_cast<void *>(static_cast<uintptr_t>(dst));
+	if (!dst_ptr)
+		return 1;
+	if (g_capture) {
+		g_st.captured_copy_nodes++;
+		return 0;
+	}
+	if (size > 0u)
+		std::memset(dst_ptr, value, size);
 	g_st.memset_count++;
 	g_st.pending_async_ops++;
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_module_load_data(void **module, const void *image)
+MOCK_CUDA_EXPORT int cuModuleLoad(void **module, const char *fname)
+{
+	if (!module || !fname || fname[0] == '\0' || g_st.fail_module_load)
+		return 1;
+	struct stat st{};
+	if (::stat(fname, &st) != 0 || st.st_size <= 0)
+		return 200;
+	*module = reinterpret_cast<void *>(static_cast<uintptr_t>(0xCA02u));
+	g_st.module_load_count++;
+	g_st.last_module_image_len = static_cast<size_t>(st.st_size);
+	return 0;
+}
+
+MOCK_CUDA_EXPORT int cuModuleLoadData(void **module, const void *image)
 {
 	if (!module || !image || g_st.fail_module_load)
 		return 1;
@@ -311,24 +360,14 @@ MOCK_CUDA_EXPORT int cinder_cuda_module_load_data(void **module, const void *ima
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_module_load_data_ex(void **module, const void *image, size_t image_len)
-{
-	if (!module || !image || image_len == 0u || g_st.fail_module_load)
-		return 1;
-	*module = reinterpret_cast<void *>(static_cast<uintptr_t>(0xCA02u));
-	g_st.module_load_data_ex_count++;
-	g_st.last_module_image_len = image_len;
-	return 0;
-}
-
-MOCK_CUDA_EXPORT int cinder_cuda_module_unload(void *module)
+MOCK_CUDA_EXPORT int cuModuleUnload(void *module)
 {
 	(void)module;
 	g_st.module_unload_count++;
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_module_get_function(void **fn, void *module, const char *name)
+MOCK_CUDA_EXPORT int cuModuleGetFunction(void **fn, void *module, const char *name)
 {
 	(void)module;
 	if (!fn || !name)
@@ -341,7 +380,7 @@ MOCK_CUDA_EXPORT int cinder_cuda_module_get_function(void **fn, void *module, co
 	}
 	if (should_omit_fp8_wmma_fp8(name)) {
 		*fn = nullptr;
-		return 1;
+		return kCuErrNotFound;
 	}
 	int slot = -1;
 	for (int i = 0; i < g_fn_count; i++) {
@@ -361,13 +400,13 @@ MOCK_CUDA_EXPORT int cinder_cuda_module_get_function(void **fn, void *module, co
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_module_launch_kernel(void *fn,
-						     unsigned int gx, unsigned int gy, unsigned int gz,
-						     unsigned int bx, unsigned int by, unsigned int bz,
-						     unsigned int shared_bytes,
-						     void *stream,
-						     void **kernel_params,
-						     void **extra)
+MOCK_CUDA_EXPORT int cuLaunchKernel(void *fn,
+				    unsigned int gx, unsigned int gy, unsigned int gz,
+				    unsigned int bx, unsigned int by, unsigned int bz,
+				    unsigned int shared_bytes,
+				    void *stream,
+				    void **kernel_params,
+				    void **extra)
 {
 	(void)stream;
 	(void)kernel_params;
@@ -400,7 +439,7 @@ MOCK_CUDA_EXPORT int cinder_cuda_module_launch_kernel(void *fn,
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_stream_create_with_flags(void **stream, unsigned int flags)
+MOCK_CUDA_EXPORT int cuStreamCreate(void **stream, unsigned int flags)
 {
 	(void)flags;
 	if (!stream)
@@ -409,13 +448,13 @@ MOCK_CUDA_EXPORT int cinder_cuda_stream_create_with_flags(void **stream, unsigne
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_stream_destroy(void *stream)
+MOCK_CUDA_EXPORT int cuStreamDestroy_v2(void *stream)
 {
 	(void)stream;
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_event_create_with_flags(void **event, unsigned int flags)
+MOCK_CUDA_EXPORT int cuEventCreate(void **event, unsigned int flags)
 {
 	(void)flags;
 	if (!event)
@@ -424,13 +463,13 @@ MOCK_CUDA_EXPORT int cinder_cuda_event_create_with_flags(void **event, unsigned 
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_event_destroy(void *event)
+MOCK_CUDA_EXPORT int cuEventDestroy_v2(void *event)
 {
 	(void)event;
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_event_record(void *event, void *stream)
+MOCK_CUDA_EXPORT int cuEventRecord(void *event, void *stream)
 {
 	(void)event;
 	(void)stream;
@@ -440,7 +479,7 @@ MOCK_CUDA_EXPORT int cinder_cuda_event_record(void *event, void *stream)
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_event_synchronize(void *event)
+MOCK_CUDA_EXPORT int cuEventSynchronize(void *event)
 {
 	(void)event;
 	if (g_capture)
@@ -450,7 +489,7 @@ MOCK_CUDA_EXPORT int cinder_cuda_event_synchronize(void *event)
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_stream_begin_capture(void *stream, int mode)
+MOCK_CUDA_EXPORT int cuStreamBeginCapture_v2(void *stream, int mode)
 {
 	(void)stream;
 	(void)mode;
@@ -462,7 +501,7 @@ MOCK_CUDA_EXPORT int cinder_cuda_stream_begin_capture(void *stream, int mode)
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_stream_end_capture(void *stream, void **graph)
+MOCK_CUDA_EXPORT int cuStreamEndCapture(void *stream, void **graph)
 {
 	(void)stream;
 	if (!g_capture)
@@ -485,11 +524,11 @@ MOCK_CUDA_EXPORT int cinder_cuda_stream_end_capture(void *stream, void **graph)
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_graph_instantiate(void **exec,
-						  void *graph,
-						  void *err_node,
-						  char *log,
-						  size_t log_size)
+MOCK_CUDA_EXPORT int cuGraphInstantiate(void **exec,
+					void *graph,
+					void *err_node,
+					char *log,
+					size_t log_size)
 {
 	(void)err_node;
 	(void)log;
@@ -508,7 +547,7 @@ MOCK_CUDA_EXPORT int cinder_cuda_graph_instantiate(void **exec,
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_graph_launch(void *exec, void *stream)
+MOCK_CUDA_EXPORT int cuGraphLaunch(void *exec, void *stream)
 {
 	(void)stream;
 	if (g_st.fail_graph_launch || !handle_live(g_exec_tab, exec))
@@ -520,7 +559,7 @@ MOCK_CUDA_EXPORT int cinder_cuda_graph_launch(void *exec, void *stream)
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_graph_destroy(void *graph)
+MOCK_CUDA_EXPORT int cuGraphDestroy(void *graph)
 {
 	if (!handle_take(g_graph_tab, graph)) {
 		g_st.graph_bad_destroys++;
@@ -531,7 +570,7 @@ MOCK_CUDA_EXPORT int cinder_cuda_graph_destroy(void *graph)
 	return 0;
 }
 
-MOCK_CUDA_EXPORT int cinder_cuda_graph_exec_destroy(void *exec)
+MOCK_CUDA_EXPORT int cuGraphExecDestroy(void *exec)
 {
 	if (!handle_take(g_exec_tab, exec)) {
 		g_st.graph_bad_destroys++;

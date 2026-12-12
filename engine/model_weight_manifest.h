@@ -23,6 +23,8 @@
 
 namespace cinder {
 
+class PleShardedTable;
+
 struct WeightLoadPlan {
 	uint32_t    layer_start = 0u;
 	uint32_t    layer_end   = 0u;
@@ -62,6 +64,8 @@ struct PleLayerWeightManifest {
 struct QsaWeightManifest {
 	bool              present    = false;
 	uint32_t          kpool      = 0u;
+	bool              fused_qk   = false;
+	const TensorView *idx_qk     = nullptr;
 	const TensorView *idx_q      = nullptr;
 	const TensorView *idx_k      = nullptr;
 	const TensorView *idx_q_norm = nullptr;
@@ -252,11 +256,11 @@ struct ModelWeightManifest {
 	MhcWeightManifest hc_head;
 	const TensorView *lm_head             = nullptr;
 
-	/* Host mmap-backed lazy PLE embedding table */
-	bool              has_ple_table       = false;
-	const TensorView *ple_table           = nullptr;
-	size_t            ple_table_row_bytes = 0u;
-	float             ple_table_scale     = 1.0f;
+	/* Host mmap-backed lazy PLE embedding table (single or sharded along rows) */
+	bool                            has_ple_table   = false;
+	const TensorView               *ple_table       = nullptr;
+	std::vector<const TensorView *> ple_table_shards;
+	float                           ple_table_scale = 1.0f;
 
 	std::vector<LayerWeightManifest> layers;
 	MtpWeightManifest                mtp;
@@ -306,6 +310,13 @@ int load_conv1d_f32_from_store(const ModelStore *store,
 			       uint32_t channels,
 			       std::vector<uint8_t> &scratch,
 			       std::vector<float> &out);
+
+/* Materialize and validate a single or multi-shard PLE embedding table for host gathers. */
+int load_ple_sharded_table_from_store(const ModelStore &store,
+				      const ModelWeightManifest &manifest,
+				      uint64_t expected_head_dim,
+				      PleShardedTable &out_table,
+				      std::vector<std::vector<std::vector<uint8_t>>> &out_scratch);
 
 } /* namespace cinder */
 

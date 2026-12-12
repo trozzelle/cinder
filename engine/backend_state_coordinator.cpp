@@ -9,7 +9,7 @@
 #include <cstring>
 #include <limits>
 
-#include "cinder_metal.h"
+#include <macrdna/metal.h>
 
 namespace cinder {
 
@@ -142,6 +142,18 @@ bool BackendStateCoordinator::has_owned_recurrent() const
 			return true;
 	}
 	return false;
+}
+
+bool BackendStateCoordinator::is_portable_pure_kv() const
+{
+	if (geom_.experts_only || geom_.has_mtp || geom_.has_ple || geom_.layers.empty())
+		return false;
+	for (const auto &ld : geom_.layers) {
+		if (!layer_kind_has_kv(ld.kind) || layer_kind_is_recurrent(ld.kind) ||
+		    ld.has_qsa || ld.dsa_idx_dim > 0u || ld.ple_conv_bytes > 0u)
+			return false;
+	}
+	return true;
 }
 
 int BackendStateCoordinator::alloc_state_paged(const KvPoolConfig &cfg,
@@ -417,7 +429,7 @@ int BackendStateCoordinator::transfer_layer_state(const ModelConfig &cfg,
 						  uint32_t layer,
 						  uint32_t pos_start,
 						  uint32_t n_tokens,
-						  cinder_metal_buf_t *shared,
+						  macrdna_metal_buf_t *shared,
 						  size_t byte_offset,
 						  bool is_export,
 						  DeviceStateAdapter &adapter)
@@ -429,8 +441,8 @@ int BackendStateCoordinator::transfer_layer_state(const ModelConfig &cfg,
 	if (idx >= geom_.layers.size())
 		return -EINVAL;
 
-	struct cinder_metal_buf_info info{};
-	int rc = cinder_metal_buf_get_info(shared, &info);
+	struct macrdna_metal_buf_info info{};
+	int rc = macrdna_metal_buf_get_info(shared, &info);
 	if (rc != 0)
 		return rc;
 	if (geom_.require_mtl_buffer && !info.mtl_buffer)
@@ -820,7 +832,7 @@ int BackendStateCoordinator::restore_state_snapshot_slot(uint32_t slot_id,
 		snap, geom_.magic, geom_.layer_start, geom_.layer_end,
 		geom_.has_mtp, geom_.experts_only, has_owned_recurrent(),
 		max_seq_len_, restore_seq_len, hdr, copy_seq, mtp_copy,
-		slot_id == 0u, kv_type_k_, kv_type_v_);
+		slot_id == 0u, kv_type_k_, kv_type_v_, is_portable_pure_kv());
 	if (vrc != 0)
 		return vrc;
 

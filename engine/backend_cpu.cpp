@@ -15,6 +15,7 @@
 #include "backend.h"
 #include "backend_state_coordinator.h"
 #include "cpu_parallel.h"
+#include "dflash2_model.h"
 #include "ggml_dequant.h"
 #include "glm5_model.h"
 #include "mla_model.h"
@@ -283,9 +284,12 @@ public:
 		has_embed_    = manifest.has_embed;
 		has_head_     = manifest.has_head;
 
-		/* Host mmap-backed lazy PLE embedding table */
+		/* Host mmap-backed lazy PLE embedding table (single or sharded format-agnostic WeightBundle) */
 		if (manifest.has_ple_table) {
-			ple_embd_     = *manifest.ple_table;
+			rc = load_ple_sharded_table_from_store(store, manifest, cfg_.ple_head_dim,
+							       ple_table_, ple_table_shard_scratch_);
+			if (rc != 0)
+				goto fail;
 			ple_scale_    = manifest.ple_table_scale;
 			has_ple_embd_ = true;
 		}
@@ -436,6 +440,11 @@ public:
 	KvPoolStats kv_pool_stats() const override
 	{
 		return state_coord_.kv_pool_stats();
+	}
+
+	bool is_portable_pure_kv() const override
+	{
+		return state_coord_.is_portable_pure_kv();
 	}
 
 	uint32_t max_slots() const override
@@ -650,6 +659,7 @@ public:
 			scope_prepare_step(n_tokens, /*batched=*/false);
 		if (layer_start < layer_end)
 			h_nextn_tokens_ = 0u;
+		const bool tap_capture = tap_stage_begin(layer_start, layer_end, slot_id, pos, n_tokens);
 
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const size_t idx = l - layer_start_;
@@ -663,18 +673,22 @@ public:
 				reads_ptr = attn_reads.data();
 			}
 			int rc = run_layer_attn_slot(idx, slot_id, pos, n_tokens,
-						     x_norm, block_out, inject, reads_ptr);
+						     x_norm, block_out, inject, reads_ptr, tap_capture);
 			if (rc != 0)
 				return rc;
 			run_layer_post_attn_and_ffn(l, layers_[idx], n_tokens, /*batched=*/false,
 						    x_norm, block_out, inject);
 			scope_apply_steering(l, pos, nullptr, n_tokens, /*batched=*/false);
+			if (tap_capture && !cfg_.has_mhc())
+				tap_stage_capture(l, n_tokens);
 			if (want_scope) {
 				if (reads_ptr)
 					scope_record_reads(l, reads_ptr, n_tokens, /*batched=*/false);
 				scope_record_writes_and_lens(l, h_before, n_tokens, /*batched=*/false);
 			}
 		}
+		if (tap_capture)
+			tap_stage_rows_ = n_tokens;
 
 		return 0;
 	}
@@ -885,7 +899,338 @@ public:
 		return 0;
 	}
 
-	int write_hidden_to_shared(cinder_metal_buf_t *shared,
+	/* ------------------------------------------------------------------ */
+	/* DFlash2 block-diffusion drafter (slot 0): target taps + CPU runner   */
+	/* ------------------------------------------------------------------ */
+
+	int load_dflash2_drafter(const std::string &dir, std::string *err) override
+	{
+		auto fail = [&](int rc, const std::string &msg) {
+			if (err)
+				*err = msg;
+			return rc;
+		};
+		if (experts_only_ || layers_.empty())
+			return fail(-EINVAL, "DFlash2 needs a backend that owns the target trunk layers");
+
+		DFlash2ModelStore store;
+		std::string       sub_err;
+		int rc = store.open(dir, &sub_err);
+		if (rc != 0)
+			return fail(rc, "DFlash2 checkpoint '" + dir + "': " + sub_err);
+		const DFlash2Config  &dc = store.config();
+		const DFlash2Weights &dw = store.weights();
+		if (dw.target_hidden_size != cfg_.d_model) {
+			return fail(-EINVAL, "DFlash2 target_hidden_size " + std::to_string(dw.target_hidden_size) +
+						     " != target d_model " + std::to_string(cfg_.d_model));
+		}
+		for (uint32_t id : dc.target_layer_ids) {
+			if (id < layer_start_ || id >= layer_end_) {
+				return fail(-EINVAL, "DFlash2 target layer " + std::to_string(id) +
+							     " is not an owned trunk layer [" + std::to_string(layer_start_) + ", " +
+							     std::to_string(layer_end_) + ")");
+			}
+		}
+		if (std::string why; tap_layers_supported(dc.target_layer_ids, &why) != 0)
+			return fail(-ENOTSUP, "DFlash2 target_layer_ids: " + why);
+
+		/* A sidecar checkpoint without its own tables drafts through the target's embedding and lm_head. */
+		const bool same_width       = (dc.hidden_size == cfg_.d_model);
+		const bool use_target_embed = dw.embed_tokens_w.empty();
+		const bool use_target_head  = dw.lm_head_w.empty();
+		if (use_target_embed && !(has_embed_ && same_width))
+			return fail(-EINVAL, "DFlash2 checkpoint has no embed_tokens and no target embedding of its width");
+		if (use_target_head && !(has_head_ && same_width && lm_head_.dims[0] == dc.hidden_size))
+			return fail(-EINVAL, "DFlash2 checkpoint has no lm_head and no target lm_head of its width");
+
+		DFlash2CpuRunner runner;
+		rc = runner.init(store, &sub_err, cfg_.vocab_size);
+		if (rc != 0)
+			return fail(rc, "DFlash2 init: " + sub_err);
+		if (runner.config().vocab_size != cfg_.vocab_size) {
+			return fail(-EINVAL, "DFlash2 vocab_size " + std::to_string(runner.config().vocab_size) +
+						     " != target vocab_size " + std::to_string(cfg_.vocab_size));
+		}
+
+		dflash2_runner_       = std::move(runner);
+		dflash2_target_embed_ = use_target_embed;
+		dflash2_target_head_  = use_target_head;
+		tap_layer_ids_        = dflash2_runner_.config().target_layer_ids;
+		tap_stage_rows_       = 0u;
+		dflash2_restart(0u);
+		return 0;
+	}
+
+	int set_hidden_tap_layers(const std::vector<uint32_t> &layer_ids) override
+	{
+		tap_stage_rows_ = 0u;
+		if (layer_ids.empty()) {
+			tap_layer_ids_.clear();
+			return 0;
+		}
+		if (experts_only_ || layers_.empty())
+			return -ENOTSUP;
+		for (size_t i = 0u; i < layer_ids.size(); i++) {
+			if (layer_ids[i] < layer_start_ || layer_ids[i] >= layer_end_)
+				return -EINVAL;
+			for (size_t j = 0u; j < i; j++) {
+				if (layer_ids[j] == layer_ids[i])
+					return -EINVAL;
+			}
+		}
+		if (int src = tap_layers_supported(layer_ids); src != 0)
+			return src;
+		if (dflash2_runner_.is_initialized() && layer_ids != dflash2_runner_.config().target_layer_ids)
+			return -EINVAL;
+		tap_layer_ids_ = layer_ids;
+		return 0;
+	}
+
+	int commit_dflash2_taps(uint32_t n_accepted_tokens) override
+	{
+		if (n_accepted_tokens > tap_stage_rows_)
+			return -EINVAL;
+		const uint32_t n = n_accepted_tokens;
+		if (n == 0u) {
+			tap_stage_rows_ = 0u;
+			return 0;
+		}
+		if (!dflash2_runner_.is_initialized())
+			return -ENOTSUP;
+
+		const size_t   row_dim   = tap_layer_ids_.size() * static_cast<size_t>(cfg_.d_model);
+		const uint64_t first_pos = tap_stage_pos_;
+		/* Rows that do not continue the committed context (first commit of a slot, restored prefix, gap) restart it. */
+		if (first_pos != dflash2_next_pos_)
+			dflash2_restart(first_pos);
+		tap_pending_.insert(tap_pending_.end(), tap_stage_.begin(),
+				    tap_stage_.begin() + static_cast<ptrdiff_t>(static_cast<size_t>(n) * row_dim));
+		tap_pending_rows_ += n;
+		dflash2_next_pos_ = first_pos + n;
+		tap_stage_rows_   = 0u;
+
+		/* Only the newest kv_capacity() rows can ever be attended: bound the backlog of a long prefill. */
+		const size_t cap = dflash2_runner_.kv_capacity();
+		if (tap_pending_rows_ > cap) {
+			const size_t drop = tap_pending_rows_ - cap;
+			tap_pending_.erase(tap_pending_.begin(),
+					   tap_pending_.begin() + static_cast<ptrdiff_t>(drop * row_dim));
+			tap_pending_rows_ = cap;
+			(void)dflash2_runner_.rollback_kv(0u);
+			dflash2_origin_ = dflash2_next_pos_ - cap;
+		}
+		return 0;
+	}
+
+	int run_dflash2_draft_block(int32_t anchor_token,
+				    uint32_t pos,
+				    uint32_t max_drafts,
+				    std::vector<int32_t> &out_tokens,
+				    std::vector<float> *out_logits,
+				    std::string *err) override
+	{
+		out_tokens.clear();
+		if (out_logits)
+			out_logits->clear();
+		if (!dflash2_runner_.is_initialized()) {
+			if (err)
+				*err = "no DFlash2 drafter is loaded";
+			return -ENOTSUP;
+		}
+		if (max_drafts == 0u)
+			return 0;
+		/* A draft that does not follow the committed context (restored prefix, rewind) starts from an empty one. */
+		if (pos != dflash2_next_pos_)
+			dflash2_restart(pos);
+
+		/*
+		 * The drafter runs at the width of a plain residual stream whatever the target's: an embedding row is
+		 * d_model wide (stream 0 of the hc_mult replicas embed_tokens() writes) and the lm_head, mHC targets
+		 * included, takes a d_model-wide row, here the drafter's own final-norm output.
+		 */
+		DFlash2CpuRunner::EmbedFn embed_fn;
+		if (dflash2_target_embed_) {
+			embed_fn = [this](const int32_t *toks, size_t count, float *out_h) {
+				const WeightBundle emb_b = weight_bundle_from_tensor_view(token_embd_);
+				for (size_t i = 0u; i < count; i++) {
+					dequant_weight_row(emb_b, static_cast<uint64_t>(toks[i]), cfg_.d_model,
+							   out_h + i * cfg_.d_model);
+				}
+			};
+		}
+		DFlash2CpuRunner::HeadFn head_fn;
+		if (dflash2_target_head_) {
+			head_fn = [this](const float *rows, size_t n_rows, float *logits) {
+				matmul(rows, static_cast<uint32_t>(n_rows), lm_head_, nullptr, logits);
+			};
+		}
+
+		std::vector<int32_t> tokens;
+		std::vector<float>   logits;
+		const uint32_t vpos = static_cast<uint32_t>(pos - dflash2_origin_);
+		int rc = dflash2_runner_.draft_block(anchor_token, tap_pending_.data(), tap_pending_rows_, vpos,
+						     embed_fn, head_fn, tokens, out_logits ? &logits : nullptr, err);
+		if (rc != 0)
+			return rc;
+		tap_pending_.clear();
+		tap_pending_rows_ = 0u;
+		if (tokens.size() > max_drafts)
+			tokens.resize(max_drafts);
+		if (out_logits) {
+			logits.resize(tokens.size() * static_cast<size_t>(cfg_.vocab_size));
+			*out_logits = std::move(logits);
+		}
+		out_tokens = std::move(tokens);
+		return 0;
+	}
+
+	int rollback_dflash2_kv(size_t new_kv_len, std::string *err) override
+	{
+		if (!dflash2_runner_.is_initialized())
+			return 0;
+		if (new_kv_len > dflash2_next_pos_) {
+			if (err)
+				*err = "cannot roll the DFlash2 context forward past its committed end";
+			return -ERANGE;
+		}
+		if (new_kv_len <= dflash2_origin_) {
+			dflash2_restart(new_kv_len);
+			tap_stage_rows_ = 0u;
+			return 0;
+		}
+		const size_t virt     = static_cast<size_t>(new_kv_len - dflash2_origin_);
+		const size_t ingested = dflash2_runner_.kv_len();
+		const size_t row_dim  = dflash2_runner_.config().target_layer_ids.size() *
+					static_cast<size_t>(dflash2_runner_.config().target_hidden_size);
+		if (virt < ingested) {
+			int rc = dflash2_runner_.rollback_kv(virt, err);
+			if (rc != 0)
+				return rc;
+			tap_pending_.clear();
+			tap_pending_rows_ = 0u;
+		} else {
+			tap_pending_rows_ = virt - ingested;
+			tap_pending_.resize(tap_pending_rows_ * row_dim);
+		}
+		dflash2_next_pos_ = new_kv_len;
+		tap_stage_rows_   = 0u;
+		return 0;
+	}
+
+	int reset_dflash2_state() override
+	{
+		dflash2_restart(0u);
+		tap_stage_rows_ = 0u;
+		return 0;
+	}
+
+	uint32_t dflash2_block_size() const override
+	{
+		return dflash2_runner_.is_initialized() ? dflash2_runner_.config().block_size : 0u;
+	}
+
+	/* Stage the tap rows of a slot-0 forward; only a call that spans every tap layer can produce a complete row. */
+	bool tap_stage_begin(uint32_t layer_start,
+			     uint32_t layer_end,
+			     uint32_t slot_id,
+			     uint32_t pos,
+			     uint32_t n_tokens)
+	{
+		tap_stage_rows_ = 0u;
+		if (tap_layer_ids_.empty() || slot_id != 0u)
+			return false;
+		/* An mHC tap is read at the entry of the next layer, which therefore has to run in this call too. */
+		const uint32_t tap_reach = cfg_.has_mhc() ? 1u : 0u;
+		for (uint32_t id : tap_layer_ids_) {
+			if (id < layer_start || id + tap_reach >= layer_end)
+				return false;
+		}
+		tap_stage_.resize(static_cast<size_t>(n_tokens) * tap_layer_ids_.size() * cfg_.d_model);
+		tap_stage_pos_ = pos;
+		return true;
+	}
+
+	/* Whether every layer of `ids` (all inside [layer_start_, layer_end_)) can be tapped on this target. */
+	int tap_layers_supported(const std::vector<uint32_t> &ids, std::string *why = nullptr) const
+	{
+		if (cfg_.is_glm5() || (cfg_.has_mhc() && cfg_.mhc_variant != MhcVariant::Qwen4Exp)) {
+			if (why)
+				*why = "DFlash2 taps are only defined for plain trunks and the Qwen4Exp mHC variant";
+			return -ENOTSUP;
+		}
+		if (!cfg_.has_mhc())
+			return 0;
+		for (uint32_t id : ids) {
+			if (id + 1u >= layer_end_ || !layers_[id + 1u - layer_start_].uses_mhc) {
+				if (why)
+					*why = "an mHC DFlash2 tap L reads the hc_attn readout at the entry of layer L + 1, which this "
+					       "backend does not own for L = " + std::to_string(id);
+				return -ENOTSUP;
+			}
+		}
+		return 0;
+	}
+
+	/* Store `n_tokens` d_model-wide rows (row stride d_model) into the column block of tap k. */
+	void tap_stage_store(size_t k, const float *rows, uint32_t n_tokens)
+	{
+		const size_t d      = cfg_.d_model;
+		const size_t n_taps = tap_layer_ids_.size();
+		for (uint32_t t = 0u; t < n_tokens; t++)
+			std::memcpy(tap_stage_.data() + static_cast<size_t>(t) * n_taps * d + k * d,
+				    rows + static_cast<size_t>(t) * d, d * sizeof(float));
+	}
+
+	/* Copy the residual after `layer` (a plain d_model-wide trunk) into every tap column block that listens to it. */
+	void tap_stage_capture(uint32_t layer, uint32_t n_tokens)
+	{
+		for (size_t k = 0u; k < tap_layer_ids_.size(); k++) {
+			if (tap_layer_ids_[k] == layer)
+				tap_stage_store(k, hidden_.data(), n_tokens);
+		}
+	}
+
+	/*
+	 * mHC trunk: tap L is the hc_attn readout (`mixed_out`, [n_tokens, d_model]) at the entry of layer L + 1, so the
+	 * attention-stage mix `x_norm` of layer `layer` feeds the taps listening to layer - 1.
+	 */
+	void tap_stage_capture_mixed(uint32_t layer, const float *x_norm, uint32_t n_tokens)
+	{
+		if (layer == 0u)
+			return;
+		for (size_t k = 0u; k < tap_layer_ids_.size(); k++) {
+			if (tap_layer_ids_[k] == layer - 1u)
+				tap_stage_store(k, x_norm, n_tokens);
+		}
+	}
+
+	/* Forget the drafter context and restart it at absolute position `at`. */
+	void dflash2_restart(uint64_t at)
+	{
+		if (dflash2_runner_.is_initialized())
+			(void)dflash2_runner_.rollback_kv(0u);
+		tap_pending_.clear();
+		tap_pending_rows_ = 0u;
+		dflash2_origin_   = at;
+		dflash2_next_pos_ = at;
+	}
+
+	void clear_dflash2()
+	{
+		dflash2_runner_       = DFlash2CpuRunner{};
+		dflash2_target_embed_ = false;
+		dflash2_target_head_  = false;
+		tap_layer_ids_.clear();
+		std::vector<float>().swap(tap_stage_);
+		std::vector<float>().swap(tap_pending_);
+		tap_stage_rows_   = 0u;
+		tap_stage_pos_    = 0u;
+		tap_pending_rows_ = 0u;
+		dflash2_origin_   = 0u;
+		dflash2_next_pos_ = 0u;
+	}
+
+	int write_hidden_to_shared(macrdna_metal_buf_t *shared,
 				   size_t byte_offset,
 				   uint32_t n_tokens,
 				   bool wire_f32) override
@@ -893,8 +1238,8 @@ public:
 		if (!shared || n_tokens == 0u)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info;
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info;
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
@@ -910,7 +1255,7 @@ public:
 		return 0;
 	}
 
-	int read_hidden_from_shared(cinder_metal_buf_t *shared,
+	int read_hidden_from_shared(macrdna_metal_buf_t *shared,
 				    size_t byte_offset,
 				    uint32_t n_tokens,
 				    bool wire_f32) override
@@ -918,8 +1263,8 @@ public:
 		if (!shared || n_tokens == 0u)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info;
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info;
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
@@ -943,7 +1288,7 @@ public:
 	int export_layer_state(uint32_t layer,
 			       uint32_t pos_start,
 			       uint32_t n_tokens,
-			       cinder_metal_buf_t *shared,
+			       macrdna_metal_buf_t *shared,
 			       size_t byte_offset) override
 	{
 		return state_coord_.transfer_layer_state(
@@ -953,7 +1298,7 @@ public:
 	int import_layer_state(uint32_t layer,
 			       uint32_t pos_start,
 			       uint32_t n_tokens,
-			       cinder_metal_buf_t *shared,
+			       macrdna_metal_buf_t *shared,
 			       size_t byte_offset) override
 	{
 		return state_coord_.transfer_layer_state(
@@ -987,7 +1332,7 @@ public:
 					   uint32_t n_tokens,
 					   uint32_t remote_exp_start,
 					   uint32_t remote_exp_end,
-					   cinder_metal_buf_t *shared,
+					   macrdna_metal_buf_t *shared,
 					   size_t in_offset,
 					   size_t route_offset,
 					   bool wire_f32,
@@ -1015,7 +1360,7 @@ public:
 		if (hidden_.size() < static_cast<size_t>(n_tokens) * res_dim)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info;
+		struct macrdna_metal_buf_info info;
 		int vrc = validate_split_moe_shared(shared, n_tokens, in_offset, route_offset, wire_f32, info);
 		if (vrc != 0)
 			return vrc;
@@ -1066,7 +1411,7 @@ public:
 					      uint32_t n_items,
 					      uint32_t remote_exp_start,
 					      uint32_t remote_exp_end,
-					      cinder_metal_buf_t *shared,
+					      macrdna_metal_buf_t *shared,
 					      size_t in_offset,
 					      size_t route_offset,
 					      bool wire_f32,
@@ -1099,7 +1444,7 @@ public:
 		if (hidden_.size() < static_cast<size_t>(n_items) * res_dim)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info;
+		struct macrdna_metal_buf_info info;
 		vrc = validate_split_moe_shared(shared, n_items, in_offset, route_offset, wire_f32, info);
 		if (vrc != 0)
 			return vrc;
@@ -1172,7 +1517,7 @@ public:
 
 	int run_layer_split_moe_finish(uint32_t layer,
 				       uint32_t n_tokens,
-				       cinder_metal_buf_t *shared,
+				       macrdna_metal_buf_t *shared,
 				       size_t out_offset,
 				       bool has_remote,
 				       bool wire_f32) override
@@ -1192,8 +1537,8 @@ public:
 		if (has_remote) {
 			if (!shared)
 				return -EINVAL;
-			struct cinder_metal_buf_info info;
-			int rc = cinder_metal_buf_get_info(shared, &info);
+			struct macrdna_metal_buf_info info;
+			int rc = macrdna_metal_buf_get_info(shared, &info);
 			if (rc != 0 || !info.cpu_ptr)
 				return rc != 0 ? rc : -EIO;
 
@@ -1234,7 +1579,7 @@ public:
 
 	int run_moe_experts_from_shared(uint32_t layer,
 					uint32_t n_tokens,
-					cinder_metal_buf_t *shared,
+					macrdna_metal_buf_t *shared,
 					size_t in_offset,
 					size_t route_offset,
 					size_t out_offset,
@@ -1247,8 +1592,8 @@ public:
 		if (!lw.is_moe)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info;
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info;
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
@@ -1294,7 +1639,7 @@ public:
 	/* Stage 2b.2 Native MTP (nextn) draft block primitives               */
 	/* ------------------------------------------------------------------ */
 
-	int export_mtp_hidden(cinder_metal_buf_t *shared,
+	int export_mtp_hidden(macrdna_metal_buf_t *shared,
 			      size_t byte_offset,
 			      uint32_t n_tokens,
 			      bool wire_f32) override
@@ -1302,8 +1647,8 @@ public:
 		if (!shared || experts_only_ || n_tokens == 0u)
 			return -EINVAL;
 
-		struct cinder_metal_buf_info info;
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		struct macrdna_metal_buf_info info;
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
@@ -1355,7 +1700,7 @@ public:
 	int run_mtp_step(const int32_t *token_ids,
 			 uint32_t pos,
 			 uint32_t n_tokens,
-			 cinder_metal_buf_t *h_shared,
+			 macrdna_metal_buf_t *h_shared,
 			 size_t h_offset,
 			 bool wire_f32,
 			 float *logits_out) override
@@ -1388,8 +1733,8 @@ public:
 		const size_t h_dim = res_dim;
 		std::vector<float> h_in(static_cast<size_t>(n_tokens) * h_dim);
 		if (h_shared) {
-			struct cinder_metal_buf_info info;
-			int rc = cinder_metal_buf_get_info(h_shared, &info);
+			struct macrdna_metal_buf_info info;
+			int rc = macrdna_metal_buf_get_info(h_shared, &info);
 			if (rc != 0 || !info.cpu_ptr)
 				return rc != 0 ? rc : -EIO;
 			const size_t h_bytes = h_in.size() * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
@@ -1610,7 +1955,7 @@ public:
 	int run_mtp_step_glm5(const int32_t *token_ids,
 			      uint32_t pos,
 			      uint32_t n_tokens,
-			      cinder_metal_buf_t *h_shared,
+			      macrdna_metal_buf_t *h_shared,
 			      size_t h_offset,
 			      bool wire_f32,
 			      float *logits_out)
@@ -1631,8 +1976,8 @@ public:
 
 		std::vector<float> h_in(static_cast<size_t>(n_tokens) * d);
 		if (h_shared) {
-			struct cinder_metal_buf_info info;
-			int rc = cinder_metal_buf_get_info(h_shared, &info);
+			struct macrdna_metal_buf_info info;
+			int rc = macrdna_metal_buf_get_info(h_shared, &info);
 			if (rc != 0 || !info.cpu_ptr)
 				return rc != 0 ? rc : -EIO;
 			const size_t h_bytes = h_in.size() * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
@@ -1889,7 +2234,8 @@ private:
 				std::vector<float> &x_norm,
 				std::vector<float> &block_out,
 				std::vector<float> &attn_inject,
-				float *read_shares_out = nullptr)
+				float *read_shares_out = nullptr,
+				bool tap_capture = false)
 	{
 		const auto &lw = layers_[idx];
 		auto &st = slot_states_[slot_id][idx];
@@ -1907,6 +2253,8 @@ private:
 			attn_inject.resize(static_cast<size_t>(n_tokens) * hc_inject_width());
 			layer_pre(lw, false, hidden_.data(), n_tokens, x_norm.data(), attn_inject.data(),
 				  read_shares_out);
+			if (tap_capture)
+				tap_stage_capture_mixed(static_cast<uint32_t>(layer_start_ + idx), x_norm.data(), n_tokens);
 		} else {
 			rmsnorm_rows(hidden_.data(), lw.attn_norm_w.data(), x_norm.data(),
 				     n_tokens, d, cfg_.rms_eps);
@@ -2034,14 +2382,14 @@ private:
 		}
 	}
 
-	int validate_split_moe_shared(cinder_metal_buf_t *shared,
+	int validate_split_moe_shared(macrdna_metal_buf_t *shared,
 				      uint32_t n_tokens,
 				      size_t in_offset,
 				      size_t route_offset,
 				      bool wire_f32,
-				      struct cinder_metal_buf_info &info) const
+				      struct macrdna_metal_buf_info &info) const
 	{
-		int rc = cinder_metal_buf_get_info(shared, &info);
+		int rc = macrdna_metal_buf_get_info(shared, &info);
 		if (rc != 0 || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
@@ -2068,7 +2416,7 @@ private:
 				   bool batched,
 				   uint32_t remote_exp_start,
 				   uint32_t remote_exp_end,
-				   const struct cinder_metal_buf_info &info,
+				   const struct macrdna_metal_buf_info &info,
 				   size_t in_offset,
 				   size_t route_offset,
 				   bool wire_f32,
@@ -2144,9 +2492,11 @@ private:
 
 	void clear_weights()
 	{
+		clear_dflash2();
 		token_embd_ = TensorView{};
 		lm_head_    = TensorView{};
-		ple_embd_   = TensorView{};
+		ple_table_.clear();
+		ple_table_shard_scratch_.clear();
 		output_norm_w_.clear();
 		mla_inv_freq_.clear();
 		output_hc_head_ = CpuHcBlock{};
@@ -2698,12 +3048,24 @@ private:
 				return rc;
 
 			if (m.full_attn.qsa.present) {
-				const TensorView *iq = materialize_view(store, m.full_attn.qsa.idx_q);
-				const TensorView *ik = materialize_view(store, m.full_attn.qsa.idx_k);
-				if (!iq || !ik)
-					return -EIO;
-				lw.indexer_q_proj = *iq;
-				lw.indexer_k_proj = *ik;
+				if (m.full_attn.qsa.fused_qk) {
+					const TensorView *iqk = materialize_view(store, m.full_attn.qsa.idx_qk);
+					if (!iqk)
+						return -EIO;
+					const uint64_t idx_q_out = static_cast<uint64_t>(cfg_.indexer_n_heads) *
+								   cfg_.indexer_head_dim;
+					lw.indexer_q_proj = slice_matrix_rows(*iqk, 0u, idx_q_out);
+					lw.indexer_k_proj = slice_matrix_rows(*iqk, idx_q_out, cfg_.indexer_head_dim);
+					if (lw.indexer_q_proj.ndims == 0u || lw.indexer_k_proj.ndims == 0u)
+						return -EINVAL;
+				} else {
+					const TensorView *iq = materialize_view(store, m.full_attn.qsa.idx_q);
+					const TensorView *ik = materialize_view(store, m.full_attn.qsa.idx_k);
+					if (!iq || !ik)
+						return -EIO;
+					lw.indexer_q_proj = *iq;
+					lw.indexer_k_proj = *ik;
+				}
 				if (m.full_attn.qsa.idx_q_norm) {
 					if ((rc = load_f32_vec(store, m.full_attn.qsa.idx_q_norm, lw.indexer_q_norm)) != 0)
 						return rc;
@@ -3115,15 +3477,13 @@ private:
 		const uint32_t kern    = cfg_.ple_conv_kernel;
 		const uint32_t dil     = std::max<uint32_t>(1u, ngram);
 		const uint32_t hist_len = (kern > 1u) ? ((kern - 1u) * dil) : 0u;
-		const size_t row_bytes = ggml_row_nbytes(ple_embd_.type, hdim);
-		const uint64_t ple_rows = ple_embd_.dims[1];
 
 		std::vector<float> ple_emb(static_cast<size_t>(n_tokens) * ple_in, 0.0f);
-		int rc = gather_ple_ngram_embeddings(cfg_, tok_hist, pos, n_tokens,
-						     lw.ple_idx, ple_embd_.type,
-						     ple_embd_.data, ple_rows,
-						     row_bytes, ple_scale_,
-						     ple_emb.data());
+		int rc = gather_ple_ngram_embeddings_table(cfg_, tok_hist, pos, n_tokens,
+							   lw.ple_idx,
+							   ple_table_,
+							   ple_scale_,
+							   ple_emb.data());
 		if (rc != 0)
 			return rc;
 
@@ -4880,8 +5240,9 @@ private:
 	std::vector<float>                       hidden_;
 	std::vector<float>                       mla_inv_freq_; /* RoPE pair frequencies of the MLA rotary branch */
 
-	/* PLE shared table & per-slot token history */
-	TensorView                        ple_embd_;
+	/* PLE shared table (single or sharded, pre-validated) & per-slot token history */
+	PleShardedTable                                ple_table_;
+	std::vector<std::vector<std::vector<uint8_t>>> ple_table_shard_scratch_;
 	bool                              has_ple_embd_ = false;
 	float                             ple_scale_    = 1.0f;
 	std::vector<std::vector<int32_t>> slot_ple_tok_hist_;
@@ -4918,6 +5279,19 @@ private:
 	std::vector<float>   h_nextn_;
 	uint32_t             h_nextn_tokens_ = 0u;
 	std::vector<float>   mtp_h_nextn_;
+
+	/* DFlash2 drafter: CPU reference runner, tap staging of the last slot-0 forward and the committed context */
+	DFlash2CpuRunner      dflash2_runner_;
+	bool                  dflash2_target_embed_ = false; /* no embed_tokens in the checkpoint: embed with token_embd_ */
+	bool                  dflash2_target_head_  = false; /* no lm_head in the checkpoint: project with the target's */
+	std::vector<uint32_t> tap_layer_ids_;                /* active tap layers (empty = capture off) */
+	std::vector<float>    tap_stage_;                    /* [tap_stage_rows_, n_taps * d_model] of the last captured call */
+	uint32_t              tap_stage_rows_ = 0u;
+	uint32_t              tap_stage_pos_  = 0u;          /* absolute position of staged row 0 */
+	std::vector<float>    tap_pending_;                  /* committed rows the runner has not consumed yet */
+	size_t                tap_pending_rows_ = 0u;
+	uint64_t              dflash2_origin_   = 0u;        /* absolute position of the runner's context row 0 */
+	uint64_t              dflash2_next_pos_ = 0u;        /* absolute position of the next row to commit */
 
 	std::unique_ptr<SimplePool> pool_;
 

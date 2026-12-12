@@ -3365,4 +3365,72 @@ DEFINE_GGML_WMMA_HIP(iq4_xs,  GGML_IQ4_XS)
 
 #undef DEFINE_GGML_WMMA_HIP
 
+
+/* -------------------------------------------------------------------------- */
+/* Sparse-block exact GEMV for HeadScreen exact verification                  */
+/*   Grid: (grid_blocks * 32, n_tokens, 1), Block: (128, 1, 1)                */
+/*   128 rows/block split across 32 sub-tiles * 4 wave32 warps/WG.            */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(128) void matmul_ggml_blocks(
+	const float    *X,
+	const uint8_t  *W,
+	float          *Y,
+	uint32_t        n_tokens,
+	uint32_t        K,
+	uint32_t        R,
+	uint32_t        qtype,
+	uint32_t        row_bytes,
+	uint32_t        y_stride_floats,
+	uint32_t        n_blocks,
+	const uint8_t  *block_flags,
+	const uint32_t *block_ids,
+	const uint32_t *block_counts,
+	uint32_t        max_hot_blocks,
+	uint32_t        use_ids)
+{
+	const uint32_t warp       = threadIdx.x >> 5;
+	const uint32_t lane       = threadIdx.x & 31u;
+	const uint32_t slot       = blockIdx.x >> 5;
+	const uint32_t sub        = blockIdx.x & 31u;
+	const uint32_t t          = blockIdx.y;
+	const uint32_t row_in_blk = (sub << 2) + warp;
+	if (t >= n_tokens)
+		return;
+
+	uint32_t blk     = slot;
+	uint64_t out_idx = 0ull;
+	if (use_ids != 0u) {
+		if (slot >= max_hot_blocks)
+			return;
+		out_idx = static_cast<uint64_t>(t) * static_cast<uint64_t>(y_stride_floats) +
+			  static_cast<uint64_t>(slot) * 128ull + static_cast<uint64_t>(row_in_blk);
+		if (slot >= block_counts[t]) {
+			if (lane == 0u)
+				Y[out_idx] = -INFINITY;
+			return;
+		}
+		blk = block_ids[static_cast<uint64_t>(t) * static_cast<uint64_t>(max_hot_blocks) + slot];
+	} else {
+		if (slot >= n_blocks)
+			return;
+		if (block_flags[static_cast<uint64_t>(t) * static_cast<uint64_t>(n_blocks) + slot] == 0u)
+			return;
+		out_idx = static_cast<uint64_t>(t) * static_cast<uint64_t>(y_stride_floats) +
+			  (static_cast<uint64_t>(blk) << 7) + static_cast<uint64_t>(row_in_blk);
+	}
+
+	const uint32_t r = (blk << 7) + row_in_blk;
+	if (r >= R) {
+		if (use_ids != 0u && lane == 0u)
+			Y[out_idx] = -INFINITY;
+		return;
+	}
+
+	const float   *xt  = X + static_cast<uint64_t>(t) * static_cast<uint64_t>(K);
+	const uint8_t *wr  = W + static_cast<uint64_t>(r) * static_cast<uint64_t>(row_bytes);
+	const float    dot = dot_quant_row_any(qtype, xt, wr, K, lane);
+	if (lane == 0u)
+		Y[out_idx] = dot;
+}
 #endif /* CINDER_QUANT_GGML_HIP */

@@ -49,7 +49,7 @@ struct QuantCpuOps {
 			 uint64_t ne0) = nullptr;
 };
 
-/* Lookup a registered CPU format handler (built-ins: GgmlBlock, MlxAffine, Fp8Block2D, Exl3, Fp4). */
+/* Lookup a registered CPU format handler (built-ins: GgmlBlock, MlxAffine, Fp8Block2D, Exl3, Fp4, Fitq). */
 const QuantCpuOps *find_quant_cpu_ops(WeightFormat fmt);
 
 /*
@@ -60,6 +60,75 @@ int register_quant_cpu_ops(const QuantCpuOps *ops);
 
 /* Bit-exact IEEE/OCP FP8 E4M3FN -> FP32 scalar decoder (bias 7, max ±448, 0x7F/0xFF NaN). */
 float fp8_e4m3fn_to_f32(uint8_t b);
+
+/* Shared MLX Affine (WeightFormat::MlxAffine) geometry helpers (bits in {2,3,4,5,6,8}, gs in {32,64,128}). */
+inline constexpr uint32_t kMlxAffineBitVariants = 6u;
+
+inline bool mlx_affine_bits_supported(uint32_t bits)
+{
+	return bits == 2u || bits == 3u || bits == 4u || bits == 5u || bits == 6u || bits == 8u;
+}
+
+inline bool mlx_affine_group_size_supported(uint32_t gs)
+{
+	return gs == 32u || gs == 64u || gs == 128u;
+}
+
+inline int mlx_affine_bits_variant(uint32_t bits)
+{
+	switch (bits) {
+	case 2u: return 0;
+	case 3u: return 1;
+	case 4u: return 2;
+	case 5u: return 3;
+	case 6u: return 4;
+	case 8u: return 5;
+	default: return -1;
+	}
+}
+
+inline uint32_t mlx_affine_group_shift(uint32_t gs)
+{
+	switch (gs) {
+	case 32u:  return 5u;
+	case 64u:  return 6u;
+	case 128u: return 7u;
+	default:   return 0u;
+	}
+}
+
+inline bool mlx_affine_row_words(uint64_t K, uint32_t bits, uint64_t &out_words)
+{
+	if (!mlx_affine_bits_supported(bits) || K == 0u || (K & 31u) != 0u)
+		return false;
+	return !__builtin_mul_overflow(K >> 5, static_cast<uint64_t>(bits), &out_words);
+}
+
+inline bool mlx_affine_in_dim(uint64_t w_cols, uint32_t bits, uint64_t &out_in_dim)
+{
+	if (!mlx_affine_bits_supported(bits) || w_cols == 0u)
+		return false;
+	uint64_t total_bits = 0u;
+	if (__builtin_mul_overflow(w_cols, 32ull, &total_bits))
+		return false;
+	if ((total_bits % bits) != 0u)
+		return false;
+	out_in_dim = total_bits / bits;
+	return (out_in_dim & 31u) == 0u;
+}
+
+inline bool mlx_affine_dims_match(uint64_t w_cols, uint64_t s_cols, uint32_t bits, uint32_t gs)
+{
+	if (!mlx_affine_bits_supported(bits) || !mlx_affine_group_size_supported(gs) ||
+	    w_cols == 0u || s_cols == 0u)
+		return false;
+	uint64_t in_s = 0u, lhs = 0u, rhs = 0u;
+	if (__builtin_mul_overflow(s_cols, static_cast<uint64_t>(gs), &in_s) ||
+	    __builtin_mul_overflow(w_cols, 32ull, &lhs) ||
+	    __builtin_mul_overflow(in_s, static_cast<uint64_t>(bits), &rhs))
+		return false;
+	return lhs == rhs;
+}
 
 /*
  * Return a populated WeightBundle for `tv`. If `tv.bundle.n_planes > 0`,
@@ -129,6 +198,79 @@ float dot_weight_row(const WeightBundle &b,
 		     uint64_t row_idx,
 		     const float *x,
 		     uint64_t ne0);
+
+/* Format-dispatched validation of a materialized 2D WeightBundle (planes non-null & in-bounds). */
+int validate_materialized_weight_bundle(const WeightBundle &wb,
+					uint64_t expected_in,
+					uint64_t expected_out);
+
+/*
+ * Pre-validated host-side view of a single or multi-shard PLE n-gram embedding table.
+ * Built once at load_model() time so per-token gathers perform O(log n_shards) lookup
+ * with zero redundant bundle validation or heap allocations on the hot path.
+ */
+class PleShardedTable {
+public:
+	void     clear();
+	bool     valid() const { return !shards_.empty() && total_rows_ > 0u; }
+	uint64_t head_dim() const { return head_dim_; }
+	uint64_t total_rows() const { return total_rows_; }
+	size_t   num_shards() const { return shards_.size(); }
+	int      init(std::vector<WeightBundle> &&in_shards,
+		      const uint64_t *shard_rows,
+		      uint64_t expected_head_dim);
+
+private:
+	friend int gather_ple_ngram_embeddings_table(const ModelConfig &cfg,
+						     const std::vector<int32_t> &tok_hist,
+						     uint32_t pos,
+						     uint32_t n_tokens,
+						     size_t ple_layer_idx,
+						     const PleShardedTable &table,
+						     float table_scale,
+						     float *dst_out);
+
+	std::vector<WeightBundle>        shards_;
+	std::vector<uint64_t>            shard_ends_;
+	std::vector<const QuantCpuOps *> shard_ops_;
+	uint64_t                         head_dim_   = 0u;
+	uint64_t                         total_rows_ = 0u;
+};
+
+/*
+ * Format-agnostic PLE n-gram embedding gather: hashes token history per PLE
+ * layer and head, then dequantizes each selected row via QuantCpuOps::dequant_row
+ * so GGUF, MLX, FP8, FP4, EXL3, and FITQ (int8row / packedrow) tables share one path.
+ */
+int gather_ple_ngram_embeddings_table(const ModelConfig &cfg,
+				      const std::vector<int32_t> &tok_hist,
+				      uint32_t pos,
+				      uint32_t n_tokens,
+				      size_t ple_layer_idx,
+				      const PleShardedTable &table,
+				      float table_scale,
+				      float *dst_out);
+
+int gather_ple_ngram_embeddings_sharded(const ModelConfig &cfg,
+					const std::vector<int32_t> &tok_hist,
+					uint32_t pos,
+					uint32_t n_tokens,
+					size_t ple_layer_idx,
+					const WeightBundle *shard_bundles,
+					const uint64_t *shard_rows,
+					size_t n_shards,
+					float table_scale,
+					float *dst_out);
+
+int gather_ple_ngram_embeddings_bundle(const ModelConfig &cfg,
+				       const std::vector<int32_t> &tok_hist,
+				       uint32_t pos,
+				       uint32_t n_tokens,
+				       size_t ple_layer_idx,
+				       const WeightBundle &table_bundle,
+				       uint64_t table_rows,
+				       float table_scale,
+				       float *dst_out);
 
 } /* namespace cinder */
 

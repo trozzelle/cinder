@@ -653,9 +653,9 @@ void export_engine_env_for_child(const InstallPaths &paths)
 		if (!hsaco.empty())
 			::setenv("CINDER_HSACO", hsaco.c_str(), 1);
 	}
-	if (!std::getenv("CINDER_SOCKET")) {
+	if (const char *e = std::getenv("MACRDNA_SOCKET"); !e || e[0] == '\0') {
 		std::string sock = default_socket_path();
-		::setenv("CINDER_SOCKET", sock.c_str(), 1);
+		::setenv("MACRDNA_SOCKET", sock.c_str(), 1);
 	}
 }
 
@@ -1506,7 +1506,7 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 	std::string model_id = opts.model;
 
 	if (opts.url.empty()) {
-		/* Managed mode: resolve model, check cinderd if HIP required, spawn cinder-serve. */
+		/* Managed mode: resolve model, check macrdnad if HIP required, spawn cinder-serve. */
 		bool pull_attempted = false;
 		std::string pull_err;
 		const std::string resolved_model = resolve_or_pull_model_arg(
@@ -1525,7 +1525,7 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 
 		if (engine_args_require_hip(opts.serve_args)) {
 			const std::string sock = default_socket_path();
-			int prc = probe_cinderd(sock);
+			int prc = probe_macrdnad(sock);
 			if (prc != 0) {
 				std::string msg = format_daemon_unavailable_error(sock, prc);
 				std::fwrite(msg.data(), 1u, msg.size(), stderr);

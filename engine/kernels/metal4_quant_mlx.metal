@@ -1,11 +1,12 @@
 /*
  * Cinder: engine/kernels/metal4_quant_mlx.metal
  *
- * Metal 4 MetalPerformancePrimitives matmul2d kernels for the 6 MLX Affine variants
- * (Q4 / Q8 x group size 32 / 64 / 128, F32 / F16 / BF16 scale and bias planes):
- *   matmul_mlx_{q4,q8}_g{32,64,128}_mpp                        dense
- *   moe_grouped_gate_up_swiglu_mlx_{q4,q8}_g{32,64,128}_mpp    token-grouped MoE gate/up
- *   moe_grouped_down_mlx_{q4,q8}_g{32,64,128}_mpp              token-grouped MoE down
+ * Metal 4 MetalPerformancePrimitives matmul2d kernels for the 6 MLX Affine bit-width
+ * variants (bits in {2, 3, 4, 5, 6, 8} x runtime group_size in {32, 64, 128},
+ * F32 / F16 / BF16 scale and bias planes):
+ *   matmul_mlx_q{2,3,4,5,6,8}_mpp                        dense
+ *   moe_grouped_gate_up_swiglu_mlx_q{2,3,4,5,6,8}_mpp    token-grouped MoE gate/up
+ *   moe_grouped_down_mlx_q{2,3,4,5,6,8}_mpp              token-grouped MoE down
  *
  * The 3-plane weight tile loader is the one in quant_mlx.metal (mlx_load_b_tile); with
  * CINDER_METAL4_COMPANION defined by metal4_ops.metal only that loader is compiled
@@ -19,7 +20,7 @@
 #include "quant_mlx.metal"
 
 /* B-operand provider for metal_mpp_gemm_store: 64 rows of one MLX affine weight matrix / expert slab. */
-template <uint G, bool IS_Q8, typename T>
+template <uint BITS, typename T>
 struct MetalMppMlxTile {
 	device const uint  *W_u32;      /* row 0 of the tile */
 	device const uchar *scales;
@@ -29,17 +30,18 @@ struct MetalMppMlxTile {
 	uint                b_row_bytes;
 	uint                scale_dtype;
 	uint                bias_dtype;
+	uint                group_size;
 	uint                n_valid;    /* rows of the tile that exist: 1 .. 64 */
 
 	void load(threadgroup T *sh_B, uint k0, uint tid) thread const
 	{
-		mlx_load_b_tile<G, IS_Q8, T, MPP_LD>(sh_B, W_u32, scales, biases,
-						     w_row_words, s_row_bytes, b_row_bytes,
-						     scale_dtype, bias_dtype, n_valid, k0, tid);
+		mlx_load_b_tile<BITS, T, MPP_LD>(sh_B, W_u32, scales, biases,
+						 w_row_words, s_row_bytes, b_row_bytes,
+						 scale_dtype, bias_dtype, group_size, n_valid, k0, tid);
 	}
 };
 
-template <uint G, bool IS_Q8, typename T>
+template <uint BITS, typename T>
 inline void matmul_mlx_mpp_impl(device const float       *X,
 				device const uint        *W_u32,
 				device const uchar       *scales,
@@ -56,17 +58,17 @@ inline void matmul_mlx_mpp_impl(device const float       *X,
 	const uint m0 = tgid.y * MPP_BM;
 	if (n0 >= p.R || m0 >= p.n_tokens)
 		return;
-	const MetalMppMlxTile<G, IS_Q8, T> bl{
+	const MetalMppMlxTile<BITS, T> bl{
 		W_u32  + ulong(n0) * ulong(p.w_row_words),
 		scales + ulong(n0) * ulong(p.s_row_bytes),
 		biases + ulong(n0) * ulong(p.b_row_bytes),
 		p.w_row_words, p.s_row_bytes, p.b_row_bytes, p.scale_dtype, p.bias_dtype,
-		min(MPP_BN, p.R - n0)};
+		p.group_size, min(MPP_BN, p.R - n0)};
 	metal_mpp_gemm_store<T>(sh_A, sh_B, X, m0, p.n_tokens, p.K, bl, Y, bias, p.has_bias,
 				n0, p.R, tid);
 }
 
-#define DEFINE_MATMUL_MLX_MPP_KERNEL(NAME, G, IS_Q8)                                         \
+#define DEFINE_MATMUL_MLX_MPP_KERNEL(NAME, BITS)                                             \
 kernel void NAME(device const float       *X      [[buffer(0)]],                             \
 		 device const uint        *W_u32  [[buffer(1)]],                             \
 		 device const uchar       *scales [[buffer(2)]],                             \
@@ -79,23 +81,23 @@ kernel void NAME(device const float       *X      [[buffer(0)]],                
 {                                                                                            \
 	threadgroup half sh_A[MPP_TILE_ELEMS];                                               \
 	threadgroup half sh_B[MPP_TILE_ELEMS];                                               \
-	matmul_mlx_mpp_impl<G, IS_Q8, half>(X, W_u32, scales, biases, bias, Y, p,            \
-					    sh_A, sh_B, tgid, tid);                          \
+	matmul_mlx_mpp_impl<BITS, half>(X, W_u32, scales, biases, bias, Y, p,                \
+					sh_A, sh_B, tgid, tid);                              \
 }
 
-DEFINE_MATMUL_MLX_MPP_KERNEL(matmul_mlx_q4_g32_mpp,  32u,  false)
-DEFINE_MATMUL_MLX_MPP_KERNEL(matmul_mlx_q4_g64_mpp,  64u,  false)
-DEFINE_MATMUL_MLX_MPP_KERNEL(matmul_mlx_q4_g128_mpp, 128u, false)
-DEFINE_MATMUL_MLX_MPP_KERNEL(matmul_mlx_q8_g32_mpp,  32u,  true)
-DEFINE_MATMUL_MLX_MPP_KERNEL(matmul_mlx_q8_g64_mpp,  64u,  true)
-DEFINE_MATMUL_MLX_MPP_KERNEL(matmul_mlx_q8_g128_mpp, 128u, true)
+DEFINE_MATMUL_MLX_MPP_KERNEL(matmul_mlx_q2_mpp, 2u)
+DEFINE_MATMUL_MLX_MPP_KERNEL(matmul_mlx_q3_mpp, 3u)
+DEFINE_MATMUL_MLX_MPP_KERNEL(matmul_mlx_q4_mpp, 4u)
+DEFINE_MATMUL_MLX_MPP_KERNEL(matmul_mlx_q5_mpp, 5u)
+DEFINE_MATMUL_MLX_MPP_KERNEL(matmul_mlx_q6_mpp, 6u)
+DEFINE_MATMUL_MLX_MPP_KERNEL(matmul_mlx_q8_mpp, 8u)
 
 /*
  * Token-grouped MoE GEMMs (indirect dispatch, one tile of <= 64 rows of one local
  * expert per threadgroup). The down weight rides in the gate_* fields of
  * MetalMoeGroupedMlxParams.
  */
-template <uint G, bool IS_Q8, typename T>
+template <uint BITS, typename T>
 inline void moe_grouped_gate_up_mlx_mpp_impl(device const float                *sorted_x,
 					     device const uint                 *gate_w,
 					     device const uchar                *gate_s,
@@ -118,25 +120,25 @@ inline void moe_grouped_gate_up_mlx_mpp_impl(device const float                *
 	const MetalMoeTileDesc td = tile_map[tgid.y];
 	const uint n_valid = min(MPP_BN, p.R - n0);
 	const uint ur0     = p.up_row_offset + n0;
-	const MetalMppMlxTile<G, IS_Q8, T> gate{
+	const MetalMppMlxTile<BITS, T> gate{
 		gate_w + ulong(td.local_exp) * p.gate_w_exp_words + ulong(n0) * ulong(p.gate_w_row_words),
 		gate_s + ulong(td.local_exp) * p.gate_s_exp_bytes + ulong(n0) * ulong(p.gate_s_row_bytes),
 		gate_b + ulong(td.local_exp) * p.gate_b_exp_bytes + ulong(n0) * ulong(p.gate_b_row_bytes),
 		p.gate_w_row_words, p.gate_s_row_bytes, p.gate_b_row_bytes,
-		p.gate_scale_dtype, p.gate_bias_dtype, n_valid};
-	const MetalMppMlxTile<G, IS_Q8, T> up{
+		p.gate_scale_dtype, p.gate_bias_dtype, p.gate_group_size, n_valid};
+	const MetalMppMlxTile<BITS, T> up{
 		up_w + ulong(td.local_exp) * p.up_w_exp_words + ulong(ur0) * ulong(p.up_w_row_words),
 		up_s + ulong(td.local_exp) * p.up_s_exp_bytes + ulong(ur0) * ulong(p.up_s_row_bytes),
 		up_b + ulong(td.local_exp) * p.up_b_exp_bytes + ulong(ur0) * ulong(p.up_b_row_bytes),
 		p.up_w_row_words, p.up_s_row_bytes, p.up_b_row_bytes,
-		p.up_scale_dtype, p.up_bias_dtype, n_valid};
+		p.up_scale_dtype, p.up_bias_dtype, p.up_group_size, n_valid};
 	metal_mpp_gemm_swiglu_store<T>(sh_A, sh_Bg, sh_Bu,
 				       sorted_x + ulong(td.m_start) * ulong(p.K),
 				       0u, td.m_len, p.K, gate, up,
 				       sorted_act + ulong(td.m_start) * ulong(p.R), n0, p.R, tid);
 }
 
-template <uint G, bool IS_Q8, typename T>
+template <uint BITS, typename T>
 inline void moe_grouped_down_mlx_mpp_impl(device const float                *sorted_act,
 					  device const uint                 *down_w,
 					  device const uchar                *down_s,
@@ -154,17 +156,17 @@ inline void moe_grouped_down_mlx_mpp_impl(device const float                *sor
 		return;
 	const MetalMoeTileDesc td = tile_map[tgid.y];
 	device float *Yt = sorted_out + ulong(td.m_start) * ulong(p.R);
-	const MetalMppMlxTile<G, IS_Q8, T> bl{
+	const MetalMppMlxTile<BITS, T> bl{
 		down_w + ulong(td.local_exp) * p.gate_w_exp_words + ulong(n0) * ulong(p.gate_w_row_words),
 		down_s + ulong(td.local_exp) * p.gate_s_exp_bytes + ulong(n0) * ulong(p.gate_s_row_bytes),
 		down_b + ulong(td.local_exp) * p.gate_b_exp_bytes + ulong(n0) * ulong(p.gate_b_row_bytes),
 		p.gate_w_row_words, p.gate_s_row_bytes, p.gate_b_row_bytes,
-		p.gate_scale_dtype, p.gate_bias_dtype, min(MPP_BN, p.R - n0)};
+		p.gate_scale_dtype, p.gate_bias_dtype, p.gate_group_size, min(MPP_BN, p.R - n0)};
 	metal_mpp_gemm_store<T>(sh_A, sh_B, sorted_act + ulong(td.m_start) * ulong(p.K),
 				0u, td.m_len, p.K, bl, Yt, Yt, 0u, n0, p.R, tid);
 }
 
-#define DEFINE_MOE_GROUPED_MLX_MPP_KERNELS(SUFFIX, G, IS_Q8)                                        \
+#define DEFINE_MOE_GROUPED_MLX_MPP_KERNELS(SUFFIX, BITS)                                            \
 kernel void moe_grouped_gate_up_swiglu_mlx_##SUFFIX##_mpp(                                         \
 		device const float                 *sorted_x   [[buffer(0)]],                      \
 		device const uint                  *gate_w     [[buffer(1)]],                      \
@@ -182,9 +184,9 @@ kernel void moe_grouped_gate_up_swiglu_mlx_##SUFFIX##_mpp(                      
 	threadgroup half sh_A[MPP_TILE_ELEMS];                                                      \
 	threadgroup half sh_Bg[MPP_TILE_ELEMS];                                                     \
 	threadgroup half sh_Bu[MPP_TILE_ELEMS];                                                     \
-	moe_grouped_gate_up_mlx_mpp_impl<G, IS_Q8, half>(sorted_x, gate_w, gate_s, gate_b,          \
-							 up_w, up_s, up_b, tile_map, sorted_act,    \
-							 p, sh_A, sh_Bg, sh_Bu, tgid, tid);         \
+	moe_grouped_gate_up_mlx_mpp_impl<BITS, half>(sorted_x, gate_w, gate_s, gate_b,              \
+						     up_w, up_s, up_b, tile_map, sorted_act,        \
+						     p, sh_A, sh_Bg, sh_Bu, tgid, tid);             \
 }                                                                                                   \
 kernel void moe_grouped_down_mlx_##SUFFIX##_mpp(                                                   \
 		device const float                 *sorted_act [[buffer(0)]],                      \
@@ -199,16 +201,16 @@ kernel void moe_grouped_down_mlx_##SUFFIX##_mpp(                                
 {                                                                                                   \
 	threadgroup half sh_A[MPP_TILE_ELEMS];                                                      \
 	threadgroup half sh_B[MPP_TILE_ELEMS];                                                      \
-	moe_grouped_down_mlx_mpp_impl<G, IS_Q8, half>(sorted_act, down_w, down_s, down_b,           \
-						      tile_map, sorted_out, p, sh_A, sh_B,          \
-						      tgid, tid);                                   \
+	moe_grouped_down_mlx_mpp_impl<BITS, half>(sorted_act, down_w, down_s, down_b,               \
+						  tile_map, sorted_out, p, sh_A, sh_B,              \
+						  tgid, tid);                                       \
 }
 
-DEFINE_MOE_GROUPED_MLX_MPP_KERNELS(q4_g32,  32u,  false)
-DEFINE_MOE_GROUPED_MLX_MPP_KERNELS(q4_g64,  64u,  false)
-DEFINE_MOE_GROUPED_MLX_MPP_KERNELS(q4_g128, 128u, false)
-DEFINE_MOE_GROUPED_MLX_MPP_KERNELS(q8_g32,  32u,  true)
-DEFINE_MOE_GROUPED_MLX_MPP_KERNELS(q8_g64,  64u,  true)
-DEFINE_MOE_GROUPED_MLX_MPP_KERNELS(q8_g128, 128u, true)
+DEFINE_MOE_GROUPED_MLX_MPP_KERNELS(q2, 2u)
+DEFINE_MOE_GROUPED_MLX_MPP_KERNELS(q3, 3u)
+DEFINE_MOE_GROUPED_MLX_MPP_KERNELS(q4, 4u)
+DEFINE_MOE_GROUPED_MLX_MPP_KERNELS(q5, 5u)
+DEFINE_MOE_GROUPED_MLX_MPP_KERNELS(q6, 6u)
+DEFINE_MOE_GROUPED_MLX_MPP_KERNELS(q8, 8u)
 
 #endif /* CINDER_ENGINE_METAL4_QUANT_MLX_METAL */

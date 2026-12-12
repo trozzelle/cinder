@@ -1,6 +1,6 @@
-# CLI, Multi-GPU Operations & Compatibility Runtimes
+# CLI & Operational Reference
 
-Operational reference for `cinder` CLI commands: single-shot inference, interactive chat, multi-GPU tuning, GPU workload scheduling, R9700 power management, `launchd` services, and optional GPU compatibility runtimes.
+Operational reference for `cinder` CLI commands: model management, interactive chat, single-shot inference, kernel tuning, `launchd` serving agents, and diagnostics.
 
 ## Model Cache & Interactive Chat (`pull`, `models`, `chat`)
 
@@ -15,8 +15,11 @@ cinder chat owner/model-gguf:Q4_K_M -- --mode layer-split --kv-type q8_0
 cinder pull owner/model-mlx
 cinder pull owner/model-gguf --file Q4_K_M
 
-# Inspect or remove cached models
+# Inspect cached models, check hardware fit, or remove cached entries
 cinder models
+cinder models --fit
+cinder models --fit --json
+cinder info /path/to/model.gguf --auto-policy hip-first --context-len 8192
 cinder models path owner/model-mlx
 cinder models rm owner/model-mlx
 
@@ -41,75 +44,74 @@ cinder infer /path/to/moe-model.gguf --mode expert-split --first-gpu metal --sec
 # Cross-GPU speculative decoding with embedded or standalone native MTP drafter
 cinder infer /path/to/model-with-mtp.gguf --mode speculative --draft-mode mtp \
   --draft-gpu hip --target-gpu metal --draft-tokens 2 --prompt "Explain Thunderbolt 5." --max-tokens 128
+
+# Same-GPU speculative decoding with a DFlash2 block drafter (CPU or R9700 HIP target)
+cinder infer /path/to/Qwen4-35B-A3B --mode speculative --draft-mode dflash2 \
+  --dflash2-model /path/to/Qwen4-35B-A3B-Dflash2 --draft-gpu hip --target-gpu hip \
+  --prompt "Explain Thunderbolt 5." --max-tokens 128
 ```
 
 ### Tuning Options (`infer` and `serve`)
 
+- **Zero-GPU auto-fit & placement:** `--mode auto` (paired with `--auto-policy <hip-first|metal-first|unified-first|metal-only>`) inspects checkpoint metadata and live Metal / R9700 free memory before allocating GPU buffers to pick `single-hip`, `single-metal`, `expert-split`, `layer-split`, or `single-cpu`. Pass `--estimate-only` (or run `cinder info <model>`) to print the resolved mode, layer split, and estimated Metal/R9700 footprint without loading weights.
+- **Idle VRAM release (`serve`):** `--idle-release <dur>` (e.g. `5m`, `10m`, `off`) unloads model weights into a dormant state after inactivity and transparently reloads on the next inference request; `POST /v1/memory/release` triggers immediate release on demand.
 - **Paged KV cache:** `--kv-type <f16|q8_0|q4_0>`, `--kv-type-k <type>`, `--kv-type-v <type>`, and `--kv-pool-tokens <N>` (`0` = automatic sizing).
 - **HIP Graph decode capture:** Enabled by default on `single-hip` for low-overhead R9700 decode; disable with `--no-hip-graph` or `CINDER_NO_HIP_GRAPH=1`.
 - **Matrix-core & prefill kernel paths (`--matmul-path <auto|scalar|wmma|mpp>`):** `auto` routes by shape across Scalar, Metal 3.1 `simdgroup_matrix`, Metal 4 `mpp::tensor_ops::matmul2d`, and R9700 `gfx1201` Wave32 WMMA, with tiled paged FlashAttention (single-sequence prefill `>= 16` tokens) and 2-stage Chunked WY Gated DeltaNet prefill (`>= 32` tokens). `--matmul-path scalar` forces scalar attention and step-by-step DeltaNet recurrence without allocating Chunked DeltaNet scratch.
-- **Daemon fail-fast:** `single-metal` and `single-cpu` run without `cinderd`. Any HIP or hybrid dual-GPU mode checks `cinderd` first and fails fast with remediation instructions if the daemon is not running.
+- **Fast prefill (R9700 HIP, lossy, opt-in, experimental):** `--fast-prefill` stages activations as 8-bit integers in the EXL3 and FITQ matrix-core kernels for prompt-sized batches (64 tokens or more). Speculative verify passes, batched decode and decode stay on the FP16 path. Replies can differ slightly from the default. On the models measured so far it is slower than the default (Qwen4-35B-A3B FITQ: 810 vs 1,001 prompt tok/s), so leave it off unless you are benchmarking it.
+- **Auto prefill chunk:** with `--prefill-chunk` left at its default, `single-hip`, `single-metal` and `prefill-decode` size the chunk to the free memory (up to 2,048 tokens for MoE models on the R9700). The larger chunk is only used while one request is being served; with other requests decoding, prompts are read 128 tokens at a time so their replies keep streaming.
+- **Daemon fail-fast:** `single-metal` and `single-cpu` run without `macrdnad`. Any HIP or hybrid dual-GPU mode probes `macrdnad` via `macrdna-stat --json` first and fails fast with remediation instructions if the daemon is not running (override socket with `--socket`, `MACRDNA_SOCKET`, or legacy `CINDER_SOCKET`; default `/tmp/macrdnad.sock`).
+- **DFlash2 speculative drafting:** `--draft-mode dflash2 --dflash2-model <dir>` loads a `DFlash2DraftModel` checkpoint and drafts from the target's own hidden states, so `--draft-gpu` must equal `--target-gpu` and the target must be CPU or R9700 HIP (Metal has no DFlash2 path). `--draft-tokens` defaults to the drafter's `block_size - 1`.
+- **Hybrid prompt-copy drafting:** with `--draft-mode mtp` or `dflash2`, Cinder also looks for the current text earlier in the prompt and history (at least 8 matching tokens). A copied continuation of up to 16 tokens replaces the neural drafts in one verify pass once its first `--draft-hybrid-agree <N>` tokens agree with them (default `1`; `0` promotes any longer copy). It is on by default when the drafter and the target share a GPU. Cross-GPU speculation keeps `--draft-tokens` + 1 verify rows unless `--draft-hybrid-agree` is given, because the 16-token window also grows the recurrent-state history on the target. `--no-prompt-copy` turns the lookup off. The lookup stands down while 4 or more requests are decoding at once.
+- **Exact LM-head screen (R9700 HIP):** `--head-screen <auto|on|off>` (default `auto`) screens the vocabulary with a compact 4-bit + 2-bit index and Cauchy-Schwarz error bounds, then computes exact logits only for rows that can still reach the top-k. Results match the full LM head. `auto` enables it for vocabularies of at least 65,536 tokens; it is skipped for constrained, penalized, logprob and Scope token-stats requests. The index is built after the weights and KV cache are allocated and only when the VRAM left over still covers it and the prefill scratch; if a screen kernel fails, the server falls back to the full LM head.
+- **Persistent prefix cache (`serve`):** `--prefix-cache-disk-mb <M>` (opt-in, `0` = off), `--prefix-cache-dir <path>`, `--prefix-cache-disk-writes-gb <GB>`, and `--cache-history-spacing <N>`; see [docs/SERVER.md](SERVER.md#persistent-ssd-prefix-cache).
 
-## Multi-Device GPU Scheduling (`cinder gpu`)
+### Router Prefix Cache Settings (`router.toml`)
 
-Coordinate Apple Silicon Metal and AMD R9700 workloads across terminals, scripts, and parallel worktrees without a separate scheduler daemon (state lives under `~/.cache/cinder/gpu`, overridable via `$CINDER_GPU_STATE_DIR`):
+```toml
+[router]
+prefix_cache_disk_mb = 8192        # global SSD prefix cache cap in MiB across all models (0 = off, default)
+prefix_cache_dir = "~/.cache/cinder/prefix-cache"
+prefix_cache_disk_writes_gb = 20   # rolling 24h write cap in GiB (0 = unlimited)
+cache_history_spacing = 512        # tokens between retained checkpoints for pure-attention models (0 = keep all)
+shutdown_timeout = "10s"           # allow GPU teardown plus SSD flush (no new writes start after 5s; an in-flight write finishes)
 
-```sh
-# Inspect leases, FIFO reservations, queue, history, and live cinderd telemetry
-cinder gpu status               # add --json for machine-readable output
+[[models]]
+id = "coder"
+model = "mlx-community/Qwen3-8B-4bit"
+cache_history_spacing = 1024       # per-model spacing override
 
-# Run synchronously in strict FIFO order (Metal and R9700 jobs run concurrently)
-cinder gpu run --device metal -- make exact-gate
-cinder gpu run --device r9700 -- cinder infer /path/to/model.gguf --mode single-hip --prompt "Hello"
-cinder gpu run --device both  -- cinder infer /path/to/model.gguf --mode layer-split --prompt "Hello"
-
-# Submit detached async jobs, follow logs, wait, or cancel cleanly
-JOB_ID=$(cinder gpu submit --device r9700 --label hip-check -- cinder infer /path/to/model.gguf --mode single-hip --prompt "Hello")
-cinder gpu logs "$JOB_ID" -f
-cinder gpu wait "$JOB_ID"
-cinder gpu cancel "$JOB_ID"     # terminates the full process group (--force sends SIGKILL)
-
-# Pause/resume one GPU without blocking scheduling on the other
-cinder gpu pause r9700 --reason "manual testing" --stop-services
-cinder gpu resume r9700
+[[models]]
+id = "scratch"
+model = "mlx-community/Qwen3-8B-4bit"
+prefix_cache_disk = false          # opt this model out of the persistent cache
 ```
 
-- **Strict FIFO dual-GPU reservation:** Queued `--device both` (or `all`) jobs reserve whichever GPU frees first so bursts of single-GPU jobs cannot starve dual-GPU runs.
-- **Automatic R9700 service yield:** Jobs targeting `r9700` automatically yield managed `launchd` model servers (`com.cinder.loom-serve`, `com.cinder.serve`) before running and restore them when the R9700 queue drains (pass `--no-yield` to opt out).
+`[router]` sets the shared directory, global size cap (`prefix_cache_disk_mb`), and daily write cap for all supervised models (relative `prefix_cache_dir` paths resolve against the config file directory); `[[models]]` entries may override `cache_history_spacing` or opt out with `prefix_cache_disk = false`.
 
-## R9700 Power Limit & Acoustic Management (`cinder power`)
-
-Inspect and tune the R9700 power cap and SMU OverDrive fan/acoustic limits through `cinderd`:
+## Diagnostics (`doctor`)
 
 ```sh
-cinder power [--json]                      # Show cap, limits, fan, and acoustic state
-cinder power set 250                       # Cap in watts
-cinder power set quiet|balanced|full       # Named presets
-cinder power set balanced --acoustic-limit 1800 --acoustic-target 1500 --fan-target-temp 80 --zero-rpm on
-cinder power set --fan-min-pwm 25 --zero-rpm on
-cinder power set --fan-curve 50:30,65:45,80:70 --zero-rpm off
-cinder power set 300 --allow-over-default  # Permit a cap above the VBIOS default
-cinder power set quiet --no-save           # Apply without persisting
-cinder power reset [target]                # Restore VBIOS defaults (optionally one target)
+cinder doctor         # Verify host macOS/SIP, install prefix, macrdna SDK, and macrdnad status
+cinder doctor --json  # Machine-readable check output
 ```
 
-The three SMU fan modes (auto acoustic/temp target, `--fan-min-pwm`, and `--fan-curve`) are mutually exclusive per request; `--zero-rpm on|off` can be combined with any of them. Settings save automatically to `~/.config/cinder/power.json` (override with `$CINDER_POWER_CONFIG`) and reapply when `cinderd` starts. Startup precedence is `--power-limit` > `power.json` > VBIOS defaults. `cinder daemon`, `cinderd`, and `cinder service install` accept `--power-limit <WATTS>` and `--no-overdrive` (skip OverDrive fan/acoustic control). See [docs/HARDWARE.md](HARDWARE.md) for thermal and PSU safety notes.
+`cinder doctor` reports `macrdnad` as informational (`WARN` rather than fatal) when offline so Metal-only installs pass cleanly while still highlighting when R9700 eGPU modes require `macrdna daemon` or `macrdna service install`.
 
 ## Background Services (`launchd`)
 
-Install persistent user LaunchAgents (`com.cinder.cinderd`, optional `com.cinder.serve` or `com.cinder.loom-serve`, and optional `com.cinder.dock-agent` for Negent Console v1):
+Install persistent user LaunchAgents (`com.cinder.serve` and optional `com.cinder.dock-agent` for Negent Console v1):
 
 ```sh
-# Daemon + cinder-serve (auto-starts at login)
+# cinder-serve (auto-starts at login; waits for macrdnad when --mode uses HIP)
 cinder service install --model /path/to/model.gguf --mode layer-split --port 18080
 
-# Daemon only (when driving inference interactively or via llama-swap)
-cinder service install --no-server
-
-# Daemon + loom-serve + optional Negent Dockr telemetry
-cinder service install --server loom-serve --model /path/to/loom-model \
-  --preset chat-r9700 --listen 127.0.0.1:18080 \
+# cinder-serve + optional Negent Dockr telemetry publisher
+cinder service install --model /path/to/model.gguf --mode layer-split --port 18080 \
   --dock-host http://<dock-host>.local --dock-fallback-host http://<dock-ip>
+
+# Multi-model device-aware router as a LaunchAgent
+cinder service install --router --router-config ~/.config/cinder/router.toml --port 18080
 
 cinder service status
 cinder logs -f
@@ -117,41 +119,18 @@ cinder service restart
 cinder service uninstall
 ```
 
-Store models used by `launchd` agents on internal storage rather than `/Volumes/*` to avoid headless macOS TCC external-volume prompts (`cinder service install` warns if a `/Volumes/*` path is configured).
+Store models used by `launchd` agents on internal storage rather than `/Volumes/*` to avoid headless macOS TCC external-volume prompts (`cinder service install` warns if a `/Volumes/*` path is configured). Manage the `macrdnad` LaunchAgent separately via `macrdna service`.
 
-## Optional Compatibility Runtimes (`runtime`, `exec`, `hipcc`)
+## AMD Driver, Power, Scheduling & Compatibility Runtimes (`macrdna`)
 
-Cinder can install, stage, and run optional GPU runtimes:
+Driver lifecycle, telemetry, power limits, GPU scheduling, and compatibility runtimes are owned by [`macrdna`](https://github.com/trozzelle/macrdna). Invoking legacy driver subcommands on `cinder` prints a redirect hint and exits with code `2`:
 
-- **`TinyGPU.app` (`tinygpu`):** Stock Apple-signed `TinyGPU.app` PCIDriverKit host for R9700 eGPU access with SIP enabled. Downloads a pinned binary release, verifies SHA-256 and `codesign` (`TeamIdentifier=9YG3G8543N`), and installs to `/Applications/TinyGPU.app` (or `$CINDER_TINYGPU_APP`). Works directly from prebuilt or Homebrew installs without a source checkout; not removed automatically by `cinder runtime remove` because it is a system DriverKit extension.
-- **HIP 7 (`hip`):** Native macOS `libamdhip64.dylib` + `cinder hipcc` + ROCm 7.0 header/bitcode sysroot.
-- **ROCm `loom-serve` (`loom-serve`):** Native macOS `arm64` build of `ROCm/hrx-system` (`libamdf` + `loom-serve`).
-- **Mesa RADV Vulkan (`radv`) & `llama.cpp` Vulkan (`llama-vulkan`):** `libvulkan_radeon.dylib` ICD over `cinderd`.
-- **Native HSA (`hsa`):** `libhsa-runtime64.dylib` for ROCm/HSA clients.
-- **Dock telemetry (`dock-agent`):** Optional telemetry publisher (`tools/cinder_dock_agent.py`) for Negent Console v1.
-
-```sh
-# Install Apple-signed TinyGPU.app (no source checkout required)
-cinder runtime install tinygpu
-
-# Inspect, install, or remove source-built optional runtimes in your prefix
-# (pass --source /path/to/cinder when building from a prebuilt or Homebrew prefix)
-cinder runtime list
-cinder runtime install radv llama-vulkan hsa
-# Run external commands with Cinder's GPU runtime environment auto-configured
-cinder exec vulkan -- vulkaninfo --summary
-cinder exec hip -- hrx-info
-cinder exec hsa -- ./build/test_cinder_hsa
-cinder exec loom -- amdf-info --activate --details
-```
-
-### Compiling & Running External HIP 7 Applications
-
-With the `hip` runtime installed (`./install.sh` default, `cinder runtime install hip`, or `make hip`) and an AMDGPU-capable LLVM/LLD toolchain available (`llvm@22`/`lld@22` or `llvm`/`lld`, overridable via `CINDER_CLANG` / `CINDER_LLD_BIN`), compile `gfx1201` HSACO device code objects with `cinder hipcc --genco` and run host programs via `dlopen` of `libamdhip64.dylib` and `hipModuleLoadData`:
-
-```sh
-cinder hipcc --genco --offload-arch=gfx1201 -o kernel.hsaco kernel.hip
-cinder exec hip -- ./your-hip-app [args...]
-```
-
-`cinder exec hip` locates the HIP runtime in the installed prefix (or `build/hip/` in a source checkout) and exports `CINDER_SOCKET`, `CINDER_HIP_LIB`, `CINDER_ROCM_PATH`, and `CINDER_HSACO` to the child without overwriting values already exported in your environment. Wrap large R9700 runs with `cinder gpu run --device r9700 -- ...` so managed `launchd` model servers yield cleanly before execution.
+| Task | Command |
+| --- | --- |
+| Start/manage RDNA daemon | `macrdna daemon` / `macrdna service` |
+| Live GPU telemetry | `macrdna status` / `macrdna stat` |
+| Power limits & fan curves | `macrdna power` |
+| Multi-device GPU scheduling | `macrdna gpu run --device <metal\|r9700\|both> -- <cmd...>` |
+| Install `TinyGPU.app` / runtimes | `macrdna runtime` / `macrdna setup` |
+| Run external HIP/Vulkan/HSA tools | `macrdna exec <hip\|vulkan\|hsa> -- <cmd...>` |
+| Compile `gfx1201` HSACO kernels | `macrdna hipcc` / `macrdna-hipcc` |

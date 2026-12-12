@@ -12,16 +12,17 @@
  *      against QuantCpuOps::dot_row, so a row/col transpose or fragment-lane
  *      swizzle fails with exact coordinates. Integer data makes every path
  *      bit-exact.
- *   2. Dense GEMM sweep: all 11 GGML types, all 6 MLX affine variants (F16 and
- *      BF16 scale/bias planes) and Fp8Block2D (Tiled2D [128,128], Tiled2D
- *      [64,64] with unaligned tile_row_phase = 13, OutputVec, InputVec) over
+ *   2. Dense GEMM sweep: all 11 GGML types, all 18 MLX affine (bits, group_size)
+ *      combinations (F16 and BF16 scale/bias planes) and Fp8Block2D (Tiled2D
+ *      [128,128], Tiled2D [64,64] with unaligned tile_row_phase = 13, OutputVec,
+ *      InputVec) over
  *      M in {1,4,7,8,16,17,32,64,128}, (K,R) in {(256,192),(384|512,300)} (+ an
  *      odd-K tail shape for the dtype-agnostic formats) and has_bias in {0,1}.
  *      The CPU oracle is dot_row (+ bias[r]); every output buffer carries a
  *      sentinel guard region that must stay untouched (zero OOB writes).
  *   3. End-to-end MoE prefill parity (MetalBackend / HipBackend vs CpuRefBackend)
  *      on synthetic 1-layer qwen35moe checkpoints (GGUF Q4_K / Q8_0 with
- *      separate and fused gate_up, MLX Q4_G64, FP8 Tiled2D) with balanced and
+ *      separate and fused gate_up, MLX Q4_G64 and mixed 2-8-bit, FP8 Tiled2D) with balanced and
  *      skewed routing, full and expert-split [exp_start, exp_end) slices and
  *      n_tokens in {1, 8, 16, 32} (+ {33, 65} on the skewed full-range scenario
  *      to force multi-tile experts).
@@ -81,6 +82,7 @@
 #include "model_store.h"
 #include "moe_grouping.h"
 #include "quant_exl3.h"
+#include "artifact_paths.h"
 #include "quant_format.h"
 #include "metal_ops_embedded.inc"
 
@@ -330,8 +332,8 @@ void print_help(const char *prog)
 		"                                   MoE suites; attn and deltanet select the end-to-end\n"
 		"                                   FullAttention / Gated DeltaNet parity and microbenchmark\n"
 		"                                   suites.\n"
-		"  --hip-lib <path>                 libamdhip64.dylib (or CINDER_HIP_LIB; default\n"
-		"                                   build/hip/libamdhip64.dylib)\n"
+		"  --hip-lib <path>                 libamdhip64.dylib (or CINDER_HIP_LIB / MACRDNA_HIP_LIB;\n"
+		"                                   auto-discovered from external macrdna SDK)\n"
 		"  --hsaco <path>                   r9700_ops.hsaco (or CINDER_HSACO; default\n"
 		"                                   build/engine/r9700_ops.hsaco)\n"
 		"  --json                           Machine-readable summary on stdout (progress goes to stderr)\n"
@@ -866,10 +868,9 @@ struct MlxPlanes {
 void gen_mlx_planes(uint32_t bits, uint32_t gs, PlaneDtype sdt, uint32_t K, uint32_t rows,
 		    SplitMix64 &rng, float mag, uint32_t gen_rows, MlxPlanes &out)
 {
-	const uint32_t pack     = 32u / bits;
 	const uint32_t n_groups = K / gs;
 	const size_t   eb       = plane_dtype_bytes(sdt);
-	out.w_rb = (K / pack) * 4u;
+	out.w_rb = (K >> 5) * bits * 4u;
 	out.s_rb = static_cast<uint32_t>(n_groups * eb);
 	out.w.resize(static_cast<size_t>(out.w_rb) * rows);
 	out.s.resize(static_cast<size_t>(out.s_rb) * rows);
@@ -2606,16 +2607,13 @@ private:
 	{
 		if (!lib_arg_.empty())
 			return lib_arg_;
-		if (const char *env = std::getenv("CINDER_HIP_LIB"); env && env[0] != '\0')
+		if (std::string env = engine::resolve_env_hip_lib(); !env.empty())
 			return env;
-		std::vector<std::string> c;
-		const std::string exe = executable_dir();
-		if (!exe.empty()) {
-			c.push_back(exe + "/hip/libamdhip64.dylib");
-			c.push_back(exe + "/../../lib/libamdhip64.dylib");
-			c.push_back(exe + "/libamdhip64.dylib");
-		}
-		c.push_back("build/hip/libamdhip64.dylib");
+		std::vector<std::string> c = engine::hip_lib_candidates(engine::executable_dir());
+		const char *mh   = std::getenv("MACRDNA_HOME");
+		const char *home = std::getenv("HOME");
+		auto macrdna_cands = engine::macrdna_hip_lib_candidates(mh ? mh : "", home ? home : "");
+		c.insert(c.end(), macrdna_cands.begin(), macrdna_cands.end());
 		return first_readable(c);
 	}
 
@@ -3106,7 +3104,7 @@ std::vector<DenseKind> build_dense_kinds(const Options &o)
 		}
 	}
 	if (o.want_mlx()) {
-		static const uint32_t bits_v[] = {4u, 8u};
+		static const uint32_t bits_v[] = {2u, 3u, 4u, 5u, 6u, 8u};
 		static const uint32_t gs_v[]   = {32u, 64u, 128u};
 		static const PlaneDtype dts[]  = {PlaneDtype::F16, PlaneDtype::BF16};
 		for (uint32_t bits : bits_v) {
@@ -3682,14 +3680,21 @@ void hf_common_tensors(std::vector<SfTensor> &ts, const MoeDims &d, const Struct
 	}
 }
 
-bool emit_mlx_model(const MoeDims &d, const Structured &st, uint64_t seed, const fs::path &dir)
+bool emit_mlx_model(const MoeDims &d, const Structured &st, uint64_t seed, const fs::path &dir,
+		    bool mixed_precision = false)
 {
 	SplitMix64 rng(seed);
-	const uint32_t bits = 4u, gs = 64u;
+	const uint32_t def_bits = mixed_precision ? 3u : 4u;
+	const uint32_t def_gs   = 64u;
 	std::vector<SfTensor> ts;
 	hf_common_tensors(ts, d, st, rng, 1.0f /* MLX-converted Qwen3.5 checkpoints pre-bake the +1 */);
 	const std::string p0 = "language_model.model.layers.0.";
-	auto add_q = [&](const std::string &stem, std::vector<uint64_t> lead, uint32_t rows, uint32_t K, float mag) {
+	JsonValue qcfg = JsonValue::make_object();
+	qcfg["bits"]       = static_cast<int64_t>(def_bits);
+	qcfg["group_size"] = static_cast<int64_t>(def_gs);
+	qcfg["mode"]       = "affine";
+	auto add_q = [&](const std::string &stem, std::vector<uint64_t> lead, uint32_t rows, uint32_t K, float mag,
+			 uint32_t bits, uint32_t gs) {
 		uint64_t total_rows = rows;
 		for (uint64_t l : lead)
 			total_rows *= l;
@@ -3698,7 +3703,7 @@ bool emit_mlx_model(const MoeDims &d, const Structured &st, uint64_t seed, const
 		std::vector<uint64_t> wshape = lead, sshape = lead;
 		wshape.push_back(rows);
 		sshape.push_back(rows);
-		wshape.push_back(K / (32u / bits));
+		wshape.push_back((K >> 5) * bits);
 		sshape.push_back(K / gs);
 		SfTensor w;
 		w.name = stem + ".weight"; w.dtype = "U32"; w.shape = wshape; w.bytes = std::move(mp.w);
@@ -3709,25 +3714,38 @@ bool emit_mlx_model(const MoeDims &d, const Structured &st, uint64_t seed, const
 		ts.push_back(std::move(w));
 		ts.push_back(std::move(s));
 		ts.push_back(std::move(b));
+		if (mixed_precision && (bits != def_bits || gs != def_gs)) {
+			JsonValue ov = JsonValue::make_object();
+			ov["bits"]       = static_cast<int64_t>(bits);
+			ov["group_size"] = static_cast<int64_t>(gs);
+			qcfg[stem] = std::move(ov);
+		}
 	};
-	add_q(p0 + "linear_attn.in_proj_qkv", {}, d.sqkv(), d.D, kMagAttn);
-	add_q(p0 + "linear_attn.in_proj_z", {}, d.sinn(), d.D, kMagAttn);
-	add_q(p0 + "linear_attn.in_proj_a", {}, d.SVH, d.D, kMagAttn);
-	add_q(p0 + "linear_attn.in_proj_b", {}, d.SVH, d.D, kMagAttn);
-	add_q(p0 + "linear_attn.out_proj", {}, d.D, d.sinn(), kMagAttn);
-	add_q(p0 + "mlp.switch_mlp.gate_proj", {d.NE}, d.DFF_E, d.D, kMagExp);
-	add_q(p0 + "mlp.switch_mlp.up_proj", {d.NE}, d.DFF_E, d.D, kMagExp);
-	add_q(p0 + "mlp.switch_mlp.down_proj", {d.NE}, d.D, d.DFF_E, kMagExp);
+	add_q(p0 + "linear_attn.in_proj_qkv", {}, d.sqkv(), d.D, kMagAttn,
+	      mixed_precision ? 6u : def_bits, mixed_precision ? 64u : def_gs);
+	add_q(p0 + "linear_attn.in_proj_z", {}, d.sinn(), d.D, kMagAttn,
+	      mixed_precision ? 5u : def_bits, mixed_precision ? 32u : def_gs);
+	add_q(p0 + "linear_attn.in_proj_a", {}, d.SVH, d.D, kMagAttn,
+	      mixed_precision ? 8u : def_bits, mixed_precision ? 64u : def_gs);
+	add_q(p0 + "linear_attn.in_proj_b", {}, d.SVH, d.D, kMagAttn,
+	      mixed_precision ? 4u : def_bits, mixed_precision ? 32u : def_gs);
+	add_q(p0 + "linear_attn.out_proj", {}, d.D, d.sinn(), kMagAttn,
+	      mixed_precision ? 2u : def_bits, mixed_precision ? 64u : def_gs);
+	add_q(p0 + "mlp.switch_mlp.gate_proj", {d.NE}, d.DFF_E, d.D, kMagExp,
+	      mixed_precision ? 3u : def_bits, mixed_precision ? 128u : def_gs);
+	add_q(p0 + "mlp.switch_mlp.up_proj", {d.NE}, d.DFF_E, d.D, kMagExp,
+	      mixed_precision ? 3u : def_bits, mixed_precision ? 64u : def_gs);
+	add_q(p0 + "mlp.switch_mlp.down_proj", {d.NE}, d.D, d.DFF_E, kMagExp,
+	      mixed_precision ? 5u : def_bits, mixed_precision ? 64u : def_gs);
 	if (d.shared_expert) {
-		add_q(p0 + "mlp.shared_expert.gate_proj", {}, d.DFF_S, d.D, kMagExp);
-		add_q(p0 + "mlp.shared_expert.up_proj", {}, d.DFF_S, d.D, kMagExp);
-		add_q(p0 + "mlp.shared_expert.down_proj", {}, d.D, d.DFF_S, kMagExp);
+		add_q(p0 + "mlp.shared_expert.gate_proj", {}, d.DFF_S, d.D, kMagExp,
+		      mixed_precision ? 6u : def_bits, mixed_precision ? 32u : def_gs);
+		add_q(p0 + "mlp.shared_expert.up_proj", {}, d.DFF_S, d.D, kMagExp,
+		      mixed_precision ? 5u : def_bits, mixed_precision ? 64u : def_gs);
+		add_q(p0 + "mlp.shared_expert.down_proj", {}, d.D, d.DFF_S, kMagExp,
+		      mixed_precision ? 4u : def_bits, mixed_precision ? 64u : def_gs);
 	}
 
-	JsonValue qcfg = JsonValue::make_object();
-	qcfg["bits"] = static_cast<int64_t>(bits);
-	qcfg["group_size"] = static_cast<int64_t>(gs);
-	qcfg["mode"] = "affine";
 	JsonValue root = JsonValue::make_object();
 	root["model_type"]   = "qwen3_5_moe";
 	root["quantization"] = std::move(qcfg);
@@ -4174,9 +4192,10 @@ private:
 
 struct MoeModelSpec {
 	const char *name;
-	const char *family; /* gguf | mlx | fp8 */
+	const char *family; /* gguf | mlx | fp8 | exl3 */
 	GgmlType    ex_type;
 	bool        fused;
+	bool        mixed_precision;
 };
 
 struct MoeScenario {
@@ -4306,13 +4325,14 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 {
 	/* GPU weights/KV are rebuilt per (scenario, path): set_matmul_path is applied before load_model. */
 	static const MoeModelSpec models[] = {
-		{"GGUF_Q4_K",        "gguf", GgmlType::Q4_K, false},
-		{"GGUF_Q4_K_fused",  "gguf", GgmlType::Q4_K, true},
-		{"GGUF_Q8_0",        "gguf", GgmlType::Q8_0, false},
-		{"GGUF_Q8_0_fused",  "gguf", GgmlType::Q8_0, true},
-		{"MLX_Q4_G64",       "mlx",  GgmlType::Unknown, false},
-		{"FP8_T2D[128,128]", "fp8",  GgmlType::Unknown, false},
-		{"EXL3",             "exl3", GgmlType::Unknown, false},
+		{"GGUF_Q4_K",        "gguf", GgmlType::Q4_K,    false, false},
+		{"GGUF_Q4_K_fused",  "gguf", GgmlType::Q4_K,    true,  false},
+		{"GGUF_Q8_0",        "gguf", GgmlType::Q8_0,    false, false},
+		{"GGUF_Q8_0_fused",  "gguf", GgmlType::Q8_0,    true,  false},
+		{"MLX_Q4_G64",       "mlx",  GgmlType::Unknown, false, false},
+		{"FP8_T2D[128,128]", "fp8",  GgmlType::Unknown, false, false},
+		{"EXL3",             "exl3", GgmlType::Unknown, false, false},
+		{"MLX_MIXED_Q2_Q8",  "mlx",  GgmlType::Unknown, false, true},
 	};
 	static const MoeScenario scenarios[] = {
 		{"balanced/full",   false, 0u, 0u},
@@ -4339,7 +4359,7 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 			emitted = emit_gguf_model(d, ms.ex_type, ms.fused, st, seed, model_path);
 		} else if (std::strcmp(ms.family, "mlx") == 0) {
 			model_path = td.path;
-			emitted = emit_mlx_model(d, st, seed, td.path);
+			emitted = emit_mlx_model(d, st, seed, td.path, ms.mixed_precision);
 		} else if (std::strcmp(ms.family, "exl3") == 0) {
 			model_path = td.path;
 			emitted = emit_exl3_model(d, st, seed, td.path);
@@ -5126,13 +5146,16 @@ std::vector<PerfFormat> build_perf_formats(const Options &o)
 		}
 	}
 	if (o.want_mlx()) {
-		PerfFormat f;
-		f.name   = "MLX_Q4_G64";
-		f.family = "mlx";
-		f.make   = [](uint32_t K, uint32_t R) {
-			return make_mlx_weight(4u, 64u, PlaneDtype::BF16, K, R, 0xBE17F00Eull + K, 0.3f, kGenRows);
-		};
-		v.push_back(std::move(f));
+		for (uint32_t bits : {4u, 3u, 6u}) {
+			PerfFormat f;
+			f.name   = str_printf("MLX_Q%u_G64", bits);
+			f.family = "mlx";
+			f.make   = [bits](uint32_t K, uint32_t R) {
+				return make_mlx_weight(bits, 64u, PlaneDtype::BF16, K, R,
+						       0xBE17F00Eull + K + bits * 17u, 0.3f, kGenRows);
+			};
+			v.push_back(std::move(f));
+		}
 	}
 	if (o.want_fp8()) {
 		PerfFormat f;
@@ -5718,10 +5741,12 @@ int run_gate(const Options &opt)
 		std::string err;
 		bool        skip_hip = false;
 		if (!opt.hip_must) {
-			const char *sock = std::getenv("CINDER_SOCKET");
-			const std::string sock_path = (sock && sock[0] != '\0') ? sock : "/tmp/cinderd.sock";
+			const char *sock = std::getenv("MACRDNA_SOCKET");
+			if (!sock || sock[0] == '\0')
+				sock = std::getenv("CINDER_SOCKET");
+			const std::string sock_path = (sock && sock[0] != '\0') ? sock : "/tmp/macrdnad.sock";
 			if (::access(sock_path.c_str(), F_OK) != 0) {
-				rep_skip("hip backend (cinderd socket %s not found; start cinderd or use --backend hip)",
+				rep_skip("hip backend (macrdnad socket %s not found; start macrdnad or use --backend hip)",
 					 sock_path.c_str());
 				skip_hip = true;
 			}

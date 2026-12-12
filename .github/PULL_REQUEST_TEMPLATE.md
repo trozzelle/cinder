@@ -16,5 +16,4 @@ Explicitly mark each affected backend/platform as **`verified`** (with commands/
 - [ ] `make check-format-seams` passes.
 - [ ] Relevant offline unit tests and `make test-asan-cpu` (or `make test-asan`) pass cleanly with `-Wall -Wextra -Werror`.
 - [ ] `make test-cinder-install` passes (when touching CLI, packaging, install scripts, or staged artifacts).
-- [ ] `third_party/mac_linuxgpu` remains unmodified.
 - [ ] Documentation updated where behavior, flags, or contracts changed.

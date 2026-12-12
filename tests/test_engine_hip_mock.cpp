@@ -15,19 +15,25 @@
  */
 #include "artifact_paths.h"
 #include "backend.h"
-#include "cinder_metal.h"
-#include "cinder_metal_hip.h"
+#include "cli_options.h"
+#include "head_screen.h"
+#include <macrdna/metal.h>
+#include <macrdna/metal_hip.h>
 #include "gguf.h"
 #include "hip_graph_cache.h"
 #include "hip_quant_exl3.h"
+#include "hip_quant_fitq.h"
 #include "hip_quant_fp4.h"
 #include "hip_quant_ops.h"
 #include "json.h"
+#include "mini_gguf.h"
 #include "mock_hip.h"
 #include "model_store.h"
 #include "quant_exl3.h"
+#include "quant_fitq.h"
 #include "quant_format.h"
 #include "quant_fp4.h"
+#include "scope_types.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -90,20 +96,25 @@ int g_failures = 0;
 /*
  * Symbol-table layout of HipQuantRegistry::load_functions: every handler requests its names in
  * order, scalar kernels first, then the matrix-core (WMMA / grouped) ones.
- *   GGML 53 scalar + 51 WMMA + 17 SiTU + 17 grouped SiTU + 9 decode-opt, MLX 20 + 18 + 6, FP8 5 + 6, EXL3 55, FP4 6 = 263 symbols.
+ *   GGML 53 scalar + 51 WMMA + 17 SiTU + 17 grouped SiTU + 9 decode-opt + 1 blocks,
+ *   MLX 20 + 18 + 6 + 1, FP8 5 + 6 + 1, EXL3 56 + 3 `_a8`, FP4 7,
+ *   FITQ 17 + 3 `_a8` = 291 symbols (every `_a8` symbol is mandatory).
  */
 constexpr size_t kSymGgmlWmma      = 53u;
 constexpr size_t kSymGgmlSitu      = 104u;
 constexpr size_t kSymGgmlSituWmma  = 121u;
 constexpr size_t kSymGgmlDecodeOpt = 138u;
-constexpr size_t kSymMlx           = 147u;
-constexpr size_t kSymMlxWmma       = 167u;
-constexpr size_t kSymMlxGateUp     = 185u;
-constexpr size_t kSymFp8           = 191u;
-constexpr size_t kSymFp8Wmma       = 196u;
-constexpr size_t kSymExl3          = 202u;
-constexpr size_t kSymFp4           = 257u;
-constexpr size_t kSymTotal         = 263u;
+constexpr size_t kSymMlx           = 148u;
+constexpr size_t kSymMlxWmma       = 168u;
+constexpr size_t kSymMlxGateUp     = 186u;
+constexpr size_t kSymFp8           = 193u;
+constexpr size_t kSymFp8Wmma       = 198u;
+constexpr size_t kSymExl3          = 205u;
+constexpr size_t kSymExl3A8        = 261u; /* EXL3 INT8-activation group (mandatory) */
+constexpr size_t kSymFp4           = 264u;
+constexpr size_t kSymFitq          = 271u;
+constexpr size_t kSymFitqA8        = 288u; /* FITQ INT8-activation group (mandatory) */
+constexpr size_t kSymTotal         = 291u;
 struct TempFile {
 	std::string path;
 	TempFile()
@@ -148,6 +159,7 @@ void write_minimal_qwen3_gguf(const TempFile &tf,
 			      uint32_t        d          = 32u,
 			      uint32_t        d_ff       = 64u,
 			      GgmlType        embd_type  = GgmlType::F32,
+			      uint32_t        vocab      = 16u,
 			      uint32_t        nh         = 2u,
 			      uint32_t        nkv        = 2u)
 {
@@ -172,7 +184,7 @@ void write_minimal_qwen3_gguf(const TempFile &tf,
 		push_pod(v);
 	};
 
-	const uint32_t vocab = 16, n_layers = 2;
+	const uint32_t n_layers = 2;
 
 	struct TSpec {
 		std::string name;
@@ -533,7 +545,7 @@ void write_minimal_qwen4exp_mtp_gguf(const TempFile &tf, bool bad_hc_head_norm, 
 }
 
 /* Minimal 1-layer qwen4exp GGUF with mHC (hc_mult=2), single-stream PLE conv1d, and QSA indexer */
-void write_minimal_qwen4exp_ple_qsa_gguf(const TempFile &tf, uint32_t hd = 16u)
+void write_minimal_qwen4exp_ple_qsa_gguf(const TempFile &tf, uint32_t hd = 16u, uint32_t ple_hd = 16u)
 {
 	std::vector<uint8_t> out;
 	auto push_pod = [&](auto v) {
@@ -575,7 +587,7 @@ void write_minimal_qwen4exp_ple_qsa_gguf(const TempFile &tf, uint32_t hd = 16u)
 	const uint32_t d = 32u, nh = 2u, nkv = 2u, vocab = 16u;
 	const uint32_t hc = 2u, hc_lr = 16u, hc_dim = d * hc;
 	const uint32_t idx_nh = 2u, idx_hd = 16u, idx_topk = 2u, idx_kpool = 2u;
-	const uint32_t ple_ng = 3u, ple_hpg = 2u, ple_nh = 4u, ple_hd = 16u, ple_in = ple_nh * ple_hd;
+	const uint32_t ple_ng = 3u, ple_hpg = 2u, ple_nh = 4u, ple_in = ple_nh * ple_hd;
 	const uint32_t ple_ck = 4u, ple_rows = 128u;
 	const uint32_t n_exp = 4u, top_k = 2u, d_ff_exp = 32u, d_ff_sh = 32u;
 
@@ -666,6 +678,113 @@ void write_minimal_qwen4exp_ple_qsa_gguf(const TempFile &tf, uint32_t hd = 16u)
 	add_kv_u64_arr("qwen4exp.ple.layer_multipliers", {23703573157769ull, 20109073645365ull, 8052911324071ull});
 	add_kv_u64_arr("qwen4exp.ple.head_offsets", {0ull, 31ull, 61ull, 91ull});
 	add_kv_u64_arr("qwen4exp.ple.head_vocab_sizes", {31ull, 29ull, 29ull, 31ull});
+
+	size_t rel = 0;
+	for (const auto &t : tensors) {
+		push_str(t.name);
+		push_pod(static_cast<uint32_t>(t.dims.size()));
+		for (uint64_t dim : t.dims) push_pod(dim);
+		push_pod(static_cast<uint32_t>(GgmlType::F32));
+		push_pod(static_cast<uint64_t>(rel));
+		rel = (rel + t.nbytes + 31u) & ~size_t{31u};
+	}
+	while ((out.size() % 32u) != 0u)
+		out.push_back(0);
+	out.resize(out.size() + rel, 0);
+	(void)tf.write_bytes(out.data(), out.size());
+}
+
+/*
+ * Minimal qwen4exp trunk with mHC (`hc` residual streams): n_layers full-attention layers, each with hyper-connection mixes
+ * and a routed + shared MoE FFN, d_model 32, vocabulary 16, no PLE and no QSA indexer.
+ */
+void write_minimal_qwen4exp_mhc_trunk_gguf(const TempFile &tf, uint32_t hc, uint32_t n_layers)
+{
+	std::vector<uint8_t> out;
+	auto push_pod = [&](auto v) {
+		uint8_t b[sizeof(v)];
+		std::memcpy(b, &v, sizeof(v));
+		out.insert(out.end(), b, b + sizeof(v));
+	};
+	auto push_str = [&](const std::string &s) {
+		push_pod(static_cast<uint64_t>(s.size()));
+		out.insert(out.end(), s.begin(), s.end());
+	};
+	auto add_kv_str = [&](const std::string &k, const std::string &v) {
+		push_str(k);
+		push_pod(static_cast<uint32_t>(GgufValType::String));
+		push_str(v);
+	};
+	auto add_kv_u32 = [&](const std::string &k, uint32_t v) {
+		push_str(k);
+		push_pod(static_cast<uint32_t>(GgufValType::Uint32));
+		push_pod(v);
+	};
+
+	const uint32_t d = 32u, nh = 2u, nkv = 2u, hd = 16u, vocab = 16u;
+	const uint32_t hc_lr = 16u, hc_dim = d * hc;
+	const uint32_t n_exp = 4u, top_k = 2u, d_ff_exp = 32u, d_ff_sh = 32u;
+
+	struct TSpec {
+		std::string name;
+		std::vector<uint64_t> dims;
+		size_t nbytes;
+	};
+	std::vector<TSpec> tensors;
+	auto add_t = [&](const std::string &name, std::vector<uint64_t> dims) {
+		size_t n = 1;
+		for (uint64_t v : dims) n *= static_cast<size_t>(v);
+		tensors.push_back(TSpec{name, std::move(dims), n * sizeof(float)});
+	};
+
+	add_t("token_embd.weight", {d, vocab});
+	add_t("output.weight", {d, vocab});
+	add_t("output_hc_norm.weight", {hc_dim});
+	add_t("output_hc_down.weight", {hc_dim, hc_lr});
+	add_t("output_hc_up.weight", {hc_lr, hc_dim});
+	for (uint32_t l = 0u; l < n_layers; l++) {
+		const std::string p = "blk." + std::to_string(l) + ".";
+		for (const char *site : {"hc_attn", "hc_ffn"}) {
+			const std::string h = p + site;
+			add_t(h + "_norm.weight", {hc_dim});
+			add_t(h + "_down.weight", {hc_dim, hc_lr});
+			add_t(h + "_up.weight", {hc_lr, hc_dim});
+			add_t(h + "_inject.weight", {hc_dim, hc});
+		}
+		add_t(p + "attn_q_norm.weight", {hd});
+		add_t(p + "attn_k_norm.weight", {hd});
+		add_t(p + "attn_q.weight", {d, 2u * nh * hd});
+		add_t(p + "attn_k.weight", {d, nkv * hd});
+		add_t(p + "attn_v.weight", {d, nkv * hd});
+		add_t(p + "attn_output.weight", {nh * hd, d});
+		add_t(p + "ffn_gate_inp.weight", {d, n_exp});
+		add_t(p + "ffn_gate_exps.weight", {d, d_ff_exp, n_exp});
+		add_t(p + "ffn_up_exps.weight", {d, d_ff_exp, n_exp});
+		add_t(p + "ffn_down_exps.weight", {d_ff_exp, d, n_exp});
+		add_t(p + "ffn_gate_inp_shexp.weight", {d});
+		add_t(p + "ffn_gate_shexp.weight", {d, d_ff_sh});
+		add_t(p + "ffn_up_shexp.weight", {d, d_ff_sh});
+		add_t(p + "ffn_down_shexp.weight", {d_ff_sh, d});
+	}
+
+	push_pod(static_cast<uint32_t>(0x46554747u));
+	push_pod(static_cast<uint32_t>(3u));
+	push_pod(static_cast<uint64_t>(tensors.size()));
+	push_pod(static_cast<uint64_t>(13u));
+
+	add_kv_str("general.architecture", "qwen4exp");
+	add_kv_u32("qwen4exp.block_count", n_layers);
+	add_kv_u32("qwen4exp.embedding_length", d);
+	add_kv_u32("qwen4exp.attention.head_count", nh);
+	add_kv_u32("qwen4exp.attention.head_count_kv", nkv);
+	add_kv_u32("qwen4exp.attention.key_length", hd);
+	add_kv_u32("qwen4exp.full_attention_interval", 1u);
+	add_kv_u32("qwen4exp.hyper_connection.count", hc);
+	add_kv_u32("qwen4exp.hyper_connection.low_rank", hc_lr);
+	add_kv_u32("qwen4exp.expert_count", n_exp);
+	add_kv_u32("qwen4exp.expert_used_count", top_k);
+	add_kv_u32("qwen4exp.expert_feed_forward_length", d_ff_exp);
+	add_kv_u32("qwen4exp.expert_shared_feed_forward_length", d_ff_sh);
 
 	size_t rel = 0;
 	for (const auto &t : tensors) {
@@ -815,9 +934,9 @@ void add_mlx_affine_tensor(std::vector<MlxSfTensor> &list,
 	uint64_t rows = 1u;
 	for (size_t i = 0; i + 1u < logical_shape.size(); i++)
 		rows *= logical_shape[i];
-	const uint32_t pack     = 32u / bits;
-	const uint64_t w_cols   = in_dim / pack;
+	const uint64_t w_cols   = (in_dim >> 5) * bits;
 	const uint64_t n_groups = in_dim / group_size;
+	const uint64_t w_per_g  = (group_size >> 5) * bits;
 
 	std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
 	std::vector<uint32_t> w_u32(static_cast<size_t>(rows * w_cols), 0u);
@@ -838,17 +957,18 @@ void add_mlx_affine_tensor(std::vector<MlxSfTensor> &list,
 			const float bi = lo;
 			scales_f[static_cast<size_t>(r * n_groups + g)] = sc;
 			biases_f[static_cast<size_t>(r * n_groups + g)] = bi;
-			const uint32_t w_per_g = group_size / pack;
 			for (uint32_t i = 0; i < group_size; i++) {
 				int q = static_cast<int>(std::lround((vals[i] - bi) / sc));
 				q = std::max(0, std::min(static_cast<int>(qmax), q));
-				const uint32_t w_idx = static_cast<uint32_t>(r * w_cols + g * w_per_g + (i / pack));
-				const uint32_t shift = (i % pack) * bits;
-				w_u32[w_idx] |= (static_cast<uint32_t>(q) << shift);
+				const uint64_t bit_off = static_cast<uint64_t>(i) * bits;
+				const uint64_t w_off   = r * w_cols + g * w_per_g + (bit_off >> 5);
+				const uint32_t shift   = static_cast<uint32_t>(bit_off & 31u);
+				w_u32[static_cast<size_t>(w_off)] |= (static_cast<uint32_t>(q) << shift);
+				if (shift + bits > 32u)
+					w_u32[static_cast<size_t>(w_off + 1u)] |= (static_cast<uint32_t>(q) >> (32u - shift));
 			}
 		}
 	}
-
 	auto w_shape = logical_shape;
 	w_shape.back() = w_cols;
 	auto s_shape = logical_shape;
@@ -1026,7 +1146,7 @@ void test_hip_quant_registry()
 		std::vector<uint32_t>  u32s;
 		std::vector<uint64_t>  u64s;
 		int32_t                single_tok = -1;
-		int                    mode = 0; /* 1=mlx_embed, 2=mlx_matmul, 3=mlx_moe_gu, 4=mlx_moe_gu_gen, 5=mlx_moe_dn */
+		int                    mode = 0; /* 1=mlx_embed, 2=mlx_matmul, 3=mlx_moe_gu, 4=mlx_moe_gu_gen, 5=mlx_moe_dn, 6=mlx_blocks */
 	};
 	auto capture_launch = [](void *ctx,
 				 hipFunction_t fn,
@@ -1052,12 +1172,12 @@ void test_hip_quant_registry()
 			cap.single_tok = *static_cast<const int32_t *>(params[14]);
 		} else if (cap.mode == 2) { /* matmul_mlx_* */
 			for (int i = 0; i < 6; i++) cap.ptrs.push_back(get_ptr(i));
-			for (int i = 6; i < 15; i++) cap.u32s.push_back(get_u32(i));
+			for (int i = 6; i < 16; i++) cap.u32s.push_back(get_u32(i));
 		} else if (cap.mode == 3) { /* moe_gate_up_swiglu_mlx_q* */
 			for (int i = 0; i < 9; i++) cap.ptrs.push_back(get_ptr(i));
-			for (int i = 9; i < 25; i++) cap.u32s.push_back(get_u32(i));
-			for (int i = 25; i < 31; i++) cap.u64s.push_back(get_u64(i));
-			cap.u32s.push_back(get_u32(31)); /* up_row_offset */
+			for (int i = 9; i < 27; i++) cap.u32s.push_back(get_u32(i));
+			for (int i = 27; i < 33; i++) cap.u64s.push_back(get_u64(i));
+			cap.u32s.push_back(get_u32(33)); /* up_row_offset */
 		} else if (cap.mode == 4) { /* moe_gate_up_swiglu_mlx_generic */
 			for (int i = 0; i < 9; i++) cap.ptrs.push_back(get_ptr(i));
 			for (int i = 9; i < 29; i++) cap.u32s.push_back(get_u32(i));
@@ -1065,8 +1185,13 @@ void test_hip_quant_registry()
 			cap.u32s.push_back(get_u32(35)); /* up_row_offset */
 		} else if (cap.mode == 5) { /* moe_down_weighted_reduce_mlx_q* */
 			for (int i = 0; i < 7; i++) cap.ptrs.push_back(get_ptr(i));
-			for (int i = 7; i < 18; i++) cap.u32s.push_back(get_u32(i));
-			for (int i = 18; i < 21; i++) cap.u64s.push_back(get_u64(i));
+			for (int i = 7; i < 19; i++) cap.u32s.push_back(get_u32(i));
+			for (int i = 19; i < 22; i++) cap.u64s.push_back(get_u64(i));
+		} else if (cap.mode == 6) { /* matmul_mlx_blocks */
+			for (int i = 0; i < 5; i++) cap.ptrs.push_back(get_ptr(i));
+			for (int i = 5; i < 17; i++) cap.u32s.push_back(get_u32(i));
+			for (int i = 17; i < 20; i++) cap.ptrs.push_back(get_ptr(i));
+			for (int i = 20; i < 22; i++) cap.u32s.push_back(get_u32(i));
 		}
 		return 0;
 	};
@@ -1108,7 +1233,7 @@ void test_hip_quant_registry()
 		CHECK(reg.launch_matmul(lc, fake_ptr(0x200u), 1u, gg_w, nullptr, fake_ptr(0x300u)) == -EINVAL);
 	}
 
-	/* Full load resolves 53 + 51 + 17 + 17 GGML, 20 + 18 MLX, 5 + 6 FP8, 30 EXL3 and 6 FP4 = 223 quant symbols */
+	/* Full load resolves 53 + 51 + 17 + 17 GGML, 20 + 18 MLX, 5 + 6 FP8, 31 + 3 EXL3, 6 FP4 and 17 + 3 FITQ = 251 quant symbols */
 	MockLoader loader;
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
 	CHECK(loader.names.size() == kSymTotal);
@@ -1139,29 +1264,56 @@ void test_hip_quant_registry()
 	CHECK(loader.names[kSymGgmlDecodeOpt] == "matmul_f16_narrow");
 	CHECK(loader.names[kSymGgmlDecodeOpt + 1u] == "matmul_bf16_narrow");
 	CHECK(loader.names[kSymGgmlDecodeOpt + 2u] == "matmul_gate_up_swiglu_f32");
-	CHECK(loader.names[kSymMlx - 1u] == "matmul_gate_up_swiglu_q6_k");
+	CHECK(loader.names[kSymMlx - 2u] == "matmul_gate_up_swiglu_q6_k");
+	CHECK(loader.names[kSymMlx - 1u] == "matmul_ggml_blocks");
 	CHECK(loader.names[kSymMlx] == "embed_lookup_mlx");
-	CHECK(loader.names[kSymMlxWmma] == "matmul_mlx_q4_g32_wmma");
-	CHECK(loader.names[kSymMlxGateUp] == "matmul_mlx_gate_up_swiglu_q4_g32");
-	CHECK(loader.names[kSymFp8 - 1u] == "matmul_mlx_gate_up_swiglu_q8_g128");
+	CHECK(loader.names[kSymMlxWmma] == "matmul_mlx_q2_wmma");
+	CHECK(loader.names[kSymMlxGateUp] == "matmul_mlx_gate_up_swiglu_q2");
+	CHECK(loader.names[kSymFp8 - 2u] == "matmul_mlx_gate_up_swiglu_q8");
+	CHECK(loader.names[kSymFp8 - 1u] == "matmul_mlx_blocks");
 	CHECK(loader.names[kSymFp8] == "embed_lookup_fp8");
 	CHECK(loader.names[kSymFp8 + 2u] == "matmul_fp8_gemm");
 	CHECK(loader.names[kSymFp8 + 3u] == "moe_gate_up_swiglu_fp8");
 	CHECK(loader.names[kSymFp8 + 4u] == "moe_down_weighted_reduce_fp8");
 	CHECK(loader.names[kSymFp8Wmma] == "matmul_fp8_wmma_fp8");
-	CHECK(loader.names[kSymExl3 - 1u] == "moe_grouped_down_fp8_wmma_f16");
+	CHECK(loader.names[kSymExl3 - 2u] == "moe_grouped_down_fp8_wmma_f16");
+	CHECK(loader.names[kSymExl3 - 1u] == "matmul_fp8_blocks");
 	CHECK(loader.names[kSymExl3] == "matmul_exl3_gemv");
 	CHECK(loader.names[kSymExl3 + 1u] == "matmul_exl3_wmma");
 	CHECK(loader.names[kSymExl3 + 2u] == "moe_gate_up_swiglu_exl3");
 	CHECK(loader.names[kSymExl3 + 3u] == "moe_down_weighted_reduce_exl3");
 	CHECK(loader.names[kSymExl3 + 4u] == "moe_grouped_gate_up_swiglu_exl3_wmma");
 	CHECK(loader.names[kSymExl3 + 5u] == "moe_grouped_down_exl3_wmma");
+	CHECK(loader.names[kSymExl3A8] == "matmul_exl3_wmma_a8");
+	CHECK(loader.names[kSymExl3A8 + 1u] == "moe_grouped_gate_up_swiglu_exl3_wmma_a8");
+	CHECK(loader.names[kSymExl3A8 + 2u] == "moe_grouped_down_exl3_wmma_a8");
 	CHECK(loader.names[kSymFp4] == "matmul_fp4_gemv");
 	CHECK(loader.names[kSymFp4 + 1u] == "matmul_fp4_wmma");
 	CHECK(loader.names[kSymFp4 + 2u] == "moe_gate_up_swiglu_fp4");
 	CHECK(loader.names[kSymFp4 + 3u] == "moe_down_weighted_reduce_fp4");
 	CHECK(loader.names[kSymFp4 + 4u] == "moe_grouped_gate_up_swiglu_fp4_wmma");
 	CHECK(loader.names[kSymFp4 + 5u] == "moe_grouped_down_fp4_wmma");
+	CHECK(loader.names[kSymFitq - 1u] == "matmul_fp4_blocks");
+	CHECK(loader.names[kSymFitq] == "fitq_rotate_in");
+	CHECK(loader.names[kSymFitq + 1u] == "fitq_rotate_out");
+	CHECK(loader.names[kSymFitq + 2u] == "embed_lookup_fitq_int8row");
+	CHECK(loader.names[kSymFitq + 3u] == "embed_lookup_fitq_packedrow");
+	CHECK(loader.names[kSymFitq + 4u] == "matmul_fitq_gemv");
+	CHECK(loader.names[kSymFitq + 5u] == "matmul_fitq_wmma");
+	CHECK(loader.names[kSymFitq + 6u] == "fitq_rotate_in_moe");
+	CHECK(loader.names[kSymFitq + 7u] == "moe_gate_up_gemv_fitq");
+	CHECK(loader.names[kSymFitq + 8u] == "moe_gate_up_swiglu_fitq");
+	CHECK(loader.names[kSymFitq + 9u] == "moe_down_gemv_fitq");
+	CHECK(loader.names[kSymFitq + 10u] == "moe_down_weighted_reduce_fitq");
+	CHECK(loader.names[kSymFitq + 11u] == "fitq_rotate_in_grouped");
+	CHECK(loader.names[kSymFitq + 12u] == "moe_grouped_gate_up_fitq_wmma");
+	CHECK(loader.names[kSymFitq + 13u] == "moe_grouped_gate_up_swiglu_epilogue_fitq");
+	CHECK(loader.names[kSymFitq + 14u] == "moe_grouped_down_fitq_wmma");
+	CHECK(loader.names[kSymFitq + 15u] == "fitq_rotate_out_grouped");
+	CHECK(loader.names[kSymFitq + 16u] == "moe_grouped_down_fitq_wmma_acc_i32");
+	CHECK(loader.names[kSymFitqA8] == "matmul_fitq_wmma_a8");
+	CHECK(loader.names[kSymFitqA8 + 1u] == "moe_grouped_gate_up_fitq_wmma_a8");
+	CHECK(loader.names[kSymFitqA8 + 2u] == "moe_grouped_down_fitq_wmma_a8");
 
 	cap.loader = &loader;
 
@@ -1199,7 +1351,7 @@ void test_hip_quant_registry()
 		CHECK(cap.single_tok == 7);
 	}
 
-	/* 2. All 6 matmul_mlx_q{4,8}_g{32,64,128} variants + independent scale/bias dtypes + decode/prefill */
+	/* 2. All 18 (bits, group_size) pairs across embed_lookup_mlx, matmul_mlx_q*, moe_gate_up, moe_down */
 	struct VariantSpec {
 		uint32_t    bits;
 		uint32_t    gs;
@@ -1209,13 +1361,25 @@ void test_hip_quant_registry()
 		PlaneDtype  s_dt;
 		PlaneDtype  b_dt;
 	};
-	static const VariantSpec kVariants[6] = {
-		{4u,  32u, "matmul_mlx_q4_g32",  "moe_gate_up_swiglu_mlx_q4_g32",  "moe_down_weighted_reduce_mlx_q4_g32",  PlaneDtype::F16,  PlaneDtype::BF16},
-		{4u,  64u, "matmul_mlx_q4_g64",  "moe_gate_up_swiglu_mlx_q4_g64",  "moe_down_weighted_reduce_mlx_q4_g64",  PlaneDtype::BF16, PlaneDtype::F32},
-		{4u, 128u, "matmul_mlx_q4_g128", "moe_gate_up_swiglu_mlx_q4_g128", "moe_down_weighted_reduce_mlx_q4_g128", PlaneDtype::F32,  PlaneDtype::F16},
-		{8u,  32u, "matmul_mlx_q8_g32",  "moe_gate_up_swiglu_mlx_q8_g32",  "moe_down_weighted_reduce_mlx_q8_g32",  PlaneDtype::BF16, PlaneDtype::F16},
-		{8u,  64u, "matmul_mlx_q8_g64",  "moe_gate_up_swiglu_mlx_q8_g64",  "moe_down_weighted_reduce_mlx_q8_g64",  PlaneDtype::F16,  PlaneDtype::F32},
-		{8u, 128u, "matmul_mlx_q8_g128", "moe_gate_up_swiglu_mlx_q8_g128", "moe_down_weighted_reduce_mlx_q8_g128", PlaneDtype::F32,  PlaneDtype::BF16},
+	static const VariantSpec kVariants[18] = {
+		{2u,  32u, "matmul_mlx_q2", "moe_gate_up_swiglu_mlx_q2", "moe_down_weighted_reduce_mlx_q2", PlaneDtype::F16,  PlaneDtype::BF16},
+		{2u,  64u, "matmul_mlx_q2", "moe_gate_up_swiglu_mlx_q2", "moe_down_weighted_reduce_mlx_q2", PlaneDtype::BF16, PlaneDtype::F32},
+		{2u, 128u, "matmul_mlx_q2", "moe_gate_up_swiglu_mlx_q2", "moe_down_weighted_reduce_mlx_q2", PlaneDtype::F32,  PlaneDtype::F16},
+		{3u,  32u, "matmul_mlx_q3", "moe_gate_up_swiglu_mlx_q3", "moe_down_weighted_reduce_mlx_q3", PlaneDtype::BF16, PlaneDtype::F16},
+		{3u,  64u, "matmul_mlx_q3", "moe_gate_up_swiglu_mlx_q3", "moe_down_weighted_reduce_mlx_q3", PlaneDtype::F16,  PlaneDtype::F32},
+		{3u, 128u, "matmul_mlx_q3", "moe_gate_up_swiglu_mlx_q3", "moe_down_weighted_reduce_mlx_q3", PlaneDtype::F32,  PlaneDtype::BF16},
+		{4u,  32u, "matmul_mlx_q4", "moe_gate_up_swiglu_mlx_q4", "moe_down_weighted_reduce_mlx_q4", PlaneDtype::F16,  PlaneDtype::BF16},
+		{4u,  64u, "matmul_mlx_q4", "moe_gate_up_swiglu_mlx_q4", "moe_down_weighted_reduce_mlx_q4", PlaneDtype::BF16, PlaneDtype::F32},
+		{4u, 128u, "matmul_mlx_q4", "moe_gate_up_swiglu_mlx_q4", "moe_down_weighted_reduce_mlx_q4", PlaneDtype::F32,  PlaneDtype::F16},
+		{5u,  32u, "matmul_mlx_q5", "moe_gate_up_swiglu_mlx_q5", "moe_down_weighted_reduce_mlx_q5", PlaneDtype::BF16, PlaneDtype::F16},
+		{5u,  64u, "matmul_mlx_q5", "moe_gate_up_swiglu_mlx_q5", "moe_down_weighted_reduce_mlx_q5", PlaneDtype::F16,  PlaneDtype::F32},
+		{5u, 128u, "matmul_mlx_q5", "moe_gate_up_swiglu_mlx_q5", "moe_down_weighted_reduce_mlx_q5", PlaneDtype::F32,  PlaneDtype::BF16},
+		{6u,  32u, "matmul_mlx_q6", "moe_gate_up_swiglu_mlx_q6", "moe_down_weighted_reduce_mlx_q6", PlaneDtype::F16,  PlaneDtype::BF16},
+		{6u,  64u, "matmul_mlx_q6", "moe_gate_up_swiglu_mlx_q6", "moe_down_weighted_reduce_mlx_q6", PlaneDtype::BF16, PlaneDtype::F32},
+		{6u, 128u, "matmul_mlx_q6", "moe_gate_up_swiglu_mlx_q6", "moe_down_weighted_reduce_mlx_q6", PlaneDtype::F32,  PlaneDtype::F16},
+		{8u,  32u, "matmul_mlx_q8", "moe_gate_up_swiglu_mlx_q8", "moe_down_weighted_reduce_mlx_q8", PlaneDtype::BF16, PlaneDtype::F16},
+		{8u,  64u, "matmul_mlx_q8", "moe_gate_up_swiglu_mlx_q8", "moe_down_weighted_reduce_mlx_q8", PlaneDtype::F16,  PlaneDtype::F32},
+		{8u, 128u, "matmul_mlx_q8", "moe_gate_up_swiglu_mlx_q8", "moe_down_weighted_reduce_mlx_q8", PlaneDtype::F32,  PlaneDtype::BF16},
 	};
 
 	for (const auto &vs : kVariants) {
@@ -1231,20 +1395,28 @@ void test_hip_quant_registry()
 		w.bufs[0]         = fake_ptr(0x1100u);
 		w.bufs[1]         = fake_ptr(0x1200u);
 		w.bufs[2]         = fake_ptr(0x1300u);
-		w.row_bytes[0]    = (K / (32u / vs.bits)) * 4u;
+		w.row_bytes[0]    = (K >> 5) * vs.bits * 4u;
 		w.row_bytes[1]    = (K / vs.gs) * static_cast<uint32_t>(plane_dtype_bytes(vs.s_dt));
 		w.row_bytes[2]    = (K / vs.gs) * static_cast<uint32_t>(plane_dtype_bytes(vs.b_dt));
 		w.K               = K;
 		w.R               = R;
 
+		cap.mode = 1;
+		CHECK(reg.launch_embed(lc, w, fake_ptr(0xA000u), fake_ptr(0xC000u), 2u, K, -1) == 0);
+		CHECK(cap.fn_name == "embed_lookup_mlx");
+		CHECK(cap.u32s[0] == 2u && cap.u32s[1] == K && cap.u32s[2] == vs.bits && cap.u32s[3] == vs.gs);
+		CHECK(cap.u32s[6] == w.row_bytes[0] && cap.u32s[7] == w.row_bytes[1] && cap.u32s[8] == w.row_bytes[2]);
+		CHECK(cap.single_tok == -1);
+
 		cap.mode = 2;
 		auto matmul_params_ok = [&]() -> bool {
 			return cap.ptrs[1] == 0x1100u && cap.ptrs[2] == 0x1200u && cap.ptrs[3] == 0x1300u &&
-			       cap.ptrs[4] == 0xB000u && cap.u32s[8] == 1u &&
-			       cap.u32s[3] == static_cast<uint32_t>(vs.s_dt) &&
-			       cap.u32s[4] == static_cast<uint32_t>(vs.b_dt) &&
-			       cap.u32s[5] == w.row_bytes[0] && cap.u32s[6] == w.row_bytes[1] &&
-			       cap.u32s[7] == w.row_bytes[2];
+			       cap.ptrs[4] == 0xB000u && cap.u32s[9] == 1u &&
+			       cap.u32s[3] == vs.gs &&
+			       cap.u32s[4] == static_cast<uint32_t>(vs.s_dt) &&
+			       cap.u32s[5] == static_cast<uint32_t>(vs.b_dt) &&
+			       cap.u32s[6] == w.row_bytes[0] && cap.u32s[7] == w.row_bytes[1] &&
+			       cap.u32s[8] == w.row_bytes[2];
 		};
 		/* Prefill nt=10 with bias on the explicit scalar path (nt >= kWmmaMinTokens defaults to *_wmma) */
 		HipQuantLaunchCtx lc_scalar = lc;
@@ -1263,7 +1435,8 @@ void test_hip_quant_registry()
 		/* Decode nt=1 without bias -> dummy_buf & has_bias==0 */
 		CHECK(reg.launch_matmul(lc, fake_ptr(0xA000u), 1u, w, nullptr, fake_ptr(0xC000u)) == 0);
 		CHECK(cap.fn_name == vs.matmul_name && cap.gy == 1u);
-		CHECK(cap.ptrs[4] == reinterpret_cast<uintptr_t>(&dummy_sentinel) && cap.u32s[8] == 0u);
+		CHECK(cap.ptrs[4] == reinterpret_cast<uintptr_t>(&dummy_sentinel) && cap.u32s[9] == 0u &&
+		      cap.u32s[3] == vs.gs);
 
 		/* MoE gate+up same-variant (both split and fused_gate_up) */
 		HipExpertWeight g{}, u{}, d{};
@@ -1304,10 +1477,11 @@ void test_hip_quant_registry()
 		CHECK(cap.gx == 32u && cap.gy == 4u && cap.bx == 128u);
 		CHECK(cap.ptrs[1] == 0x2100u && cap.ptrs[2] == 0x2200u && cap.ptrs[3] == 0x2300u);
 		CHECK(cap.ptrs[4] == 0x3100u && cap.ptrs[5] == 0x3200u && cap.ptrs[6] == 0x3300u);
-		CHECK(cap.u32s[6] == static_cast<uint32_t>(vs.s_dt));
-		CHECK(cap.u32s[7] == static_cast<uint32_t>(vs.b_dt));
-		CHECK(cap.u32s[8] == static_cast<uint32_t>(u.plane_dtypes[1]));
-		CHECK(cap.u32s[9] == static_cast<uint32_t>(u.plane_dtypes[2]));
+		CHECK(cap.u32s[6] == vs.gs && cap.u32s[7] == vs.gs);
+		CHECK(cap.u32s[8] == static_cast<uint32_t>(vs.s_dt));
+		CHECK(cap.u32s[9] == static_cast<uint32_t>(vs.b_dt));
+		CHECK(cap.u32s[10] == static_cast<uint32_t>(u.plane_dtypes[1]));
+		CHECK(cap.u32s[11] == static_cast<uint32_t>(u.plane_dtypes[2]));
 		CHECK(cap.u32s.back() == 0u); /* split: up_row_offset == 0 */
 
 		/* Fused gate+up sets up_row_offset == d_ff_exp and requires 2*d_ff_exp expert stride */
@@ -1319,6 +1493,7 @@ void test_hip_quant_registry()
 					     fake_ptr(0x6000u), fake_ptr(0x7000u),
 					     2u, K, 128u, 2u, 1u, 3u) == 0);
 		CHECK(cap.fn_name == vs.moe_gu_name);
+		CHECK(cap.u32s[6] == vs.gs && cap.u32s[7] == vs.gs);
 		CHECK(cap.u32s.back() == 128u);
 
 		/* MoE down */
@@ -1329,32 +1504,53 @@ void test_hip_quant_registry()
 		CHECK(cap.fn_name == vs.moe_dn_name);
 		CHECK(cap.gx == 64u && cap.gy == 2u && cap.bx == 128u);
 		CHECK(cap.ptrs[1] == 0x4100u && cap.ptrs[2] == 0x4200u && cap.ptrs[3] == 0x4300u);
-		CHECK(cap.u32s[6] == static_cast<uint32_t>(vs.s_dt));
-		CHECK(cap.u32s[7] == static_cast<uint32_t>(vs.b_dt));
+		CHECK(cap.u32s[6] == vs.gs);
+		CHECK(cap.u32s[7] == static_cast<uint32_t>(vs.s_dt));
+		CHECK(cap.u32s[8] == static_cast<uint32_t>(vs.b_dt));
 		CHECK(cap.u64s[0] == d.expert_stride[0] &&
 		      cap.u64s[1] == d.expert_stride[1] &&
 		      cap.u64s[2] == d.expert_stride[2]);
 	}
 
-	/* 3. Mixed-parameter MLX MoE gate+up (Q4_G64 + Q8_G32) dispatches to generic fallback */
+	/* 3. MLX MoE gate+up mixed-precision & matmul_mlx_blocks (3-bit & 6-bit):
+	 *    - same bits + differing group_size -> specialized moe_gate_up_swiglu_mlx_q<BITS>
+	 *    - differing bits -> moe_gate_up_swiglu_mlx_generic
+	 */
 	{
 		HipExpertWeight g{}, u{};
 		g.format = u.format = WeightFormat::MlxAffine;
 		g.n_planes = u.n_planes = 3u;
-		g.bits = 4u; g.group_size = 64u;
-		u.bits = 8u; u.group_size = 32u;
+		g.bits = 3u; g.group_size = 32u;
+		u.bits = 3u; u.group_size = 128u;
 		g.plane_dtypes[0] = u.plane_dtypes[0] = PlaneDtype::U32;
 		g.plane_dtypes[1] = PlaneDtype::F16;  g.plane_dtypes[2] = PlaneDtype::BF16;
 		u.plane_dtypes[1] = PlaneDtype::BF16; u.plane_dtypes[2] = PlaneDtype::F32;
 		g.bufs[0] = fake_ptr(0x5100u); g.bufs[1] = fake_ptr(0x5200u); g.bufs[2] = fake_ptr(0x5300u);
 		u.bufs[0] = fake_ptr(0x6100u); u.bufs[1] = fake_ptr(0x6200u); u.bufs[2] = fake_ptr(0x6300u);
+		g.row_bytes[0] = (128u >> 5) * 3u * 4u; g.row_bytes[1] = 4u * 2u; g.row_bytes[2] = 4u * 2u;
+		u.row_bytes[0] = (128u >> 5) * 3u * 4u; u.row_bytes[1] = 1u * 2u; u.row_bytes[2] = 1u * 4u;
+		for (int p = 0; p < 3; p++) {
+			g.expert_stride[p] = static_cast<uint64_t>(g.row_bytes[p]) * 64u;
+			u.expert_stride[p] = static_cast<uint64_t>(u.row_bytes[p]) * 64u;
+		}
+		g.K = u.K = 128u; g.R = u.R = 64u; g.n_local = u.n_local = 2u;
+
+		cap.mode = 3;
+		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(0x10u), g, u, false,
+					     fake_ptr(0x20u), fake_ptr(0x30u),
+					     1u, 128u, 64u, 2u, 0u, 2u) == 0);
+		CHECK(cap.fn_name == "moe_gate_up_swiglu_mlx_q3");
+		CHECK(cap.u32s[6] == 32u && cap.u32s[7] == 128u);
+
+		/* Differing bits (Q4_G64 + Q8_G32 and Q3_G32 + Q5_G64) dispatch to generic fallback */
+		g.bits = 4u; g.group_size = 64u;
+		u.bits = 8u; u.group_size = 32u;
 		g.row_bytes[0] = 64u; g.row_bytes[1] = 4u;  g.row_bytes[2] = 4u;
 		u.row_bytes[0] = 128u; u.row_bytes[1] = 8u; u.row_bytes[2] = 16u;
 		for (int p = 0; p < 3; p++) {
 			g.expert_stride[p] = static_cast<uint64_t>(g.row_bytes[p]) * 64u;
 			u.expert_stride[p] = static_cast<uint64_t>(u.row_bytes[p]) * 64u;
 		}
-		g.K = u.K = 128u; g.R = u.R = 64u; g.n_local = u.n_local = 2u;
 
 		cap.mode = 4;
 		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(0x10u), g, u, false,
@@ -1366,6 +1562,37 @@ void test_hip_quant_registry()
 		CHECK(cap.u32s[11] == static_cast<uint32_t>(PlaneDtype::BF16));
 		CHECK(cap.u32s[12] == static_cast<uint32_t>(PlaneDtype::BF16));
 		CHECK(cap.u32s[13] == static_cast<uint32_t>(PlaneDtype::F32));
+
+		/* matmul_mlx_blocks (HeadScreen) for 3-bit and 6-bit MLX lm_head */
+		for (const uint32_t blk_bits : {3u, 6u}) {
+			const uint32_t gs = (blk_bits == 3u) ? 32u : 64u;
+			HipWeight lm{};
+			lm.format          = WeightFormat::MlxAffine;
+			lm.n_planes        = 3u;
+			lm.bits            = blk_bits;
+			lm.group_size      = gs;
+			lm.plane_dtypes[0] = PlaneDtype::U32;
+			lm.plane_dtypes[1] = PlaneDtype::F16;
+			lm.plane_dtypes[2] = PlaneDtype::BF16;
+			lm.bufs[0]         = fake_ptr(0x1100u);
+			lm.bufs[1]         = fake_ptr(0x1200u);
+			lm.bufs[2]         = fake_ptr(0x1300u);
+			lm.K               = 256u;
+			lm.R               = 512u;
+			lm.row_bytes[0]    = (lm.K >> 5) * blk_bits * 4u;
+			lm.row_bytes[1]    = (lm.K / gs) * 2u;
+			lm.row_bytes[2]    = (lm.K / gs) * 2u;
+
+			cap.mode = 6;
+			CHECK(reg.launch_matmul_blocks(lc, fake_ptr(0xA000u), 2u, lm, fake_ptr(0xC000u),
+						       2048u, 4u, fake_ptr(0xD100u), fake_ptr(0xD200u),
+						       fake_ptr(0xD300u), 16u, true) == 0);
+			CHECK(cap.fn_name == "matmul_mlx_blocks");
+			CHECK(cap.gx == 16u * 32u && cap.gy == 2u && cap.bx == 128u);
+			CHECK(cap.u32s[3] == blk_bits && cap.u32s[4] == gs);
+			CHECK(cap.u32s[7] == lm.row_bytes[0]);
+			CHECK(cap.u32s[13] == 1u); /* use_ids */
+		}
 
 		/* Cross-format (GgmlBlock + MlxAffine) must fail with -ENOTSUP */
 		HipExpertWeight gg{};
@@ -1383,14 +1610,14 @@ void test_hip_quant_registry()
 	{
 		cap.mode = 0;
 		static const char *const kMlxGuNames[6] = {
-			"matmul_mlx_gate_up_swiglu_q4_g32",
-			"matmul_mlx_gate_up_swiglu_q4_g64",
-			"matmul_mlx_gate_up_swiglu_q4_g128",
-			"matmul_mlx_gate_up_swiglu_q8_g32",
-			"matmul_mlx_gate_up_swiglu_q8_g64",
-			"matmul_mlx_gate_up_swiglu_q8_g128",
+			"matmul_mlx_gate_up_swiglu_q2",
+			"matmul_mlx_gate_up_swiglu_q3",
+			"matmul_mlx_gate_up_swiglu_q4",
+			"matmul_mlx_gate_up_swiglu_q5",
+			"matmul_mlx_gate_up_swiglu_q6",
+			"matmul_mlx_gate_up_swiglu_q8",
 		};
-		for (size_t vi = 0u; vi < 6u; vi++) {
+		for (size_t vi = 0u; vi < 18u; vi++) {
 			const auto &vs = kVariants[vi];
 			const uint32_t K = 256u, R = 17u;
 			HipWeight gw{}, uw{};
@@ -1403,7 +1630,7 @@ void test_hip_quant_registry()
 			uw.plane_dtypes[1] = vs.b_dt; uw.plane_dtypes[2] = vs.s_dt;
 			gw.bufs[0] = fake_ptr(0x3100u); gw.bufs[1] = fake_ptr(0x3200u); gw.bufs[2] = fake_ptr(0x3300u);
 			uw.bufs[0] = fake_ptr(0x4100u); uw.bufs[1] = fake_ptr(0x4200u); uw.bufs[2] = fake_ptr(0x4300u);
-			gw.row_bytes[0] = uw.row_bytes[0] = (K / (32u / vs.bits)) * 4u;
+			gw.row_bytes[0] = uw.row_bytes[0] = (K / 32u) * vs.bits * 4u;
 			gw.row_bytes[1] = (K / vs.gs) * static_cast<uint32_t>(plane_dtype_bytes(vs.s_dt));
 			gw.row_bytes[2] = (K / vs.gs) * static_cast<uint32_t>(plane_dtype_bytes(vs.b_dt));
 			uw.row_bytes[1] = (K / vs.gs) * static_cast<uint32_t>(plane_dtype_bytes(vs.b_dt));
@@ -1412,7 +1639,7 @@ void test_hip_quant_registry()
 			gw.R = uw.R = R;
 
 			CHECK(reg.launch_gate_up_swiglu(lc, fake_ptr(0xA000u), 1u, gw, uw, fake_ptr(0xC000u)) == 0);
-			CHECK_EQ_STR(cap.fn_name, kMlxGuNames[vi]);
+			CHECK_EQ_STR(cap.fn_name, kMlxGuNames[vi / 3u]);
 			CHECK(cap.gx == (R + 3u) / 4u && cap.gy == 1u && cap.bx == 128u);
 
 			/* WMMA prefill (nt=8) defers to tensor cores via -ENOTSUP */
@@ -1492,6 +1719,7 @@ void test_hip_quant_registry()
 
 	/* 4. Invalid plane descriptors, dtypes, alignments, minimum widths, null pointers, and validate_bundle */
 	{
+		cap.mode = 0;
 		HipWeight bad{};
 		bad.format = WeightFormat::MlxAffine;
 		bad.n_planes = 2u; /* must be 3 */
@@ -1509,9 +1737,8 @@ void test_hip_quant_registry()
 		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad, nullptr, fake_ptr(20u)) == -EINVAL);
 
 		bad.bufs[2] = fake_ptr(3u);
-		bad.bits = 3u;
+		bad.bits = 7u; /* unsupported bit width */
 		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad, nullptr, fake_ptr(20u)) == -EINVAL);
-
 		bad.bits = 4u;
 		bad.K = 96u; /* not divisible by group_size=64 */
 		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad, nullptr, fake_ptr(20u)) == -EINVAL);
@@ -1644,18 +1871,42 @@ void test_hip_quant_registry()
 		WeightBundle wb_mlx{};
 		wb_mlx.format = WeightFormat::MlxAffine;
 		wb_mlx.n_planes = 3u;
-		wb_mlx.bits = 4u;
+		wb_mlx.planes[0].dtype = PlaneDtype::U32;
+		wb_mlx.planes[1].dtype = PlaneDtype::F32;
+		wb_mlx.planes[2].dtype = PlaneDtype::BF16;
+		for (uint32_t vb : {2u, 3u, 4u, 5u, 6u, 8u}) {
+			for (uint32_t vgs : {32u, 64u, 128u}) {
+				wb_mlx.bits = vb;
+				wb_mlx.group_size = vgs;
+				wb_mlx.planes[0].row_bytes = (128u >> 5) * vb * 4u;
+				wb_mlx.planes[1].row_bytes = (128u / vgs) * 4u;
+				wb_mlx.planes[2].row_bytes = (128u / vgs) * 2u;
+				CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == 0);
+				CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, true) == 0); /* 0 expert_stride defaults to R*row_bytes */
+			}
+		}
+		/* Truncated row_bytes[0] must fail with -EINVAL */
+		wb_mlx.bits = 3u;
 		wb_mlx.group_size = 64u;
-		wb_mlx.planes[0].dtype = PlaneDtype::U32;  wb_mlx.planes[0].row_bytes = 64u;
-		wb_mlx.planes[1].dtype = PlaneDtype::F32;  wb_mlx.planes[1].row_bytes = 8u;
-		wb_mlx.planes[2].dtype = PlaneDtype::BF16; wb_mlx.planes[2].row_bytes = 4u;
-		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == 0);
-		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, true) == 0); /* 0 expert_stride defaults to R*row_bytes */
+		wb_mlx.planes[0].row_bytes = ((128u >> 5) * 3u * 4u) - 4u;
+		wb_mlx.planes[1].row_bytes = 8u;
+		wb_mlx.planes[2].row_bytes = 4u;
+		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -EINVAL);
+		wb_mlx.planes[0].row_bytes = (128u >> 5) * 3u * 4u;
 		wb_mlx.planes[1].row_bytes = 10u; /* F32 unaligned */
 		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -EINVAL);
 		wb_mlx.planes[1].row_bytes = 8u;
-		wb_mlx.bits = 2u; /* unsupported bit width */
-		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -ENOTSUP);
+		for (uint32_t bad_bits : {1u, 7u}) {
+			wb_mlx.bits = bad_bits;
+			CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -ENOTSUP);
+		}
+		wb_mlx.bits = 4u;
+		for (uint32_t bad_gs : {16u, 256u}) {
+			wb_mlx.group_size = bad_gs;
+			CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -ENOTSUP);
+		}
+		wb_mlx.group_size = 64u;
+		wb_mlx.planes[0].row_bytes = 64u;
 
 		/* Non-RowMajor plane layout rejected by built-in GgmlBlock and MlxAffine validators */
 		wb_gg_ok.planes[0].row_bytes = 72u;
@@ -1664,7 +1915,6 @@ void test_hip_quant_registry()
 		wb_mlx.bits             = 4u;
 		wb_mlx.planes[1].layout = PlaneLayout::InputVec;
 		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -EINVAL);
-
 		/* Built-in HIP launchers reject non-RowMajor plane layouts and non-zero tile_row_phase */
 		HipWeight bad_gg{};
 		bad_gg.format           = WeightFormat::GgmlBlock;
@@ -1725,7 +1975,7 @@ void test_hip_quant_registry()
 		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(10u), fused_mlx, empty_up, true,
 					     fake_ptr(20u), fake_ptr(30u),
 					     1u, 128u, 16u, 2u, 0u, 2u) == 0);
-		CHECK(cap.fn_name == "moe_gate_up_swiglu_mlx_q4_g64");
+		CHECK(cap.fn_name == "moe_gate_up_swiglu_mlx_q4");
 		/* Confirm MLX launcher rejects non-RowMajor layout */
 		HipExpertWeight bad_mlx = fused_mlx;
 		bad_mlx.plane_layouts[1] = PlaneLayout::InputVec;
@@ -1833,7 +2083,7 @@ void test_hip_quant_registry()
 			CHECK(reg2.load_functions(&loader2, +mock_get_fn, &asym_a) == -EINVAL);
 			CHECK(reg2.load_functions(&loader2, +mock_get_fn, &asym_b) == -EINVAL);
 
-			/* Built-in EXL3 pre-allocates 1 bounded scratch + custom_ops allocates 1 LUT */
+			/* Built-in EXL3 pre-allocates 1 bounded scratch buffer + custom_ops allocates 1 LUT (FITQ allocates lazily via prepare_format) */
 			CHECK(reg2.load_functions(&loader2, +mock_get_fn, &dev_ops) == 0);
 			CHECK(custom_st.loaded == 1 && custom_st.lut_dev != nullptr &&
 			      dev_ctx.allocs == 2 && dev_ctx.frees == 0);
@@ -1954,7 +2204,7 @@ void test_hip_mlx_end_to_end(const std::string &mock_lib_path,
 		/* Exact expected 3-plane H2D byte total vs naive F32-repacked bytes */
 		auto mlx_bytes = [](uint32_t rows, uint32_t K, uint32_t bits, uint32_t gs,
 				    size_t s_elem, size_t b_elem) -> size_t {
-			const size_t w_rb = static_cast<size_t>(K / (32u / bits)) * 4u;
+			const size_t w_rb = static_cast<size_t>((K >> 5) * bits) * 4u;
 			const size_t s_rb = static_cast<size_t>(K / gs) * s_elem;
 			const size_t b_rb = static_cast<size_t>(K / gs) * b_elem;
 			return static_cast<size_t>(rows) * (w_rb + s_rb + b_rb);
@@ -2148,6 +2398,8 @@ void test_hip_mlx_end_to_end(const std::string &mock_lib_path,
 			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
 			CHECK(hip != nullptr);
 			CHECK(hip->load_model(*store, mcfg, 0u, 2u, true, true) == 0);
+			/* MLX has no fixed grouped-MoE scratch to run out of: the chunk cap stays unbounded. */
+			CHECK(hip->max_grouped_moe_prefill_tokens() == 0u);
 			CHECK(hip->alloc_state(32u) == 0);
 			const int32_t toks[4] = {2, 4, 6, 8};
 			std::vector<float> logits(V, 0.0f);
@@ -2238,13 +2490,13 @@ void test_hip_mlx_end_to_end(const std::string &mock_lib_path,
 			CHECK(worker->load_model(*store, mcfg, 0u, 2u, false, false, es) == 0);
 			CHECK(worker->alloc_state(32u) == 0);
 
-			cinder_metal_ctx_t *mctx = nullptr;
-			cinder_metal_buf_t *shared = nullptr;
-			CHECK(cinder_metal_ctx_create(&mctx) == 0);
-			CHECK(cinder_metal_hip_alloc(mctx, worker->hip_alloc_fns(), 65536u,
-						     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
-			struct cinder_metal_buf_info bi{};
-			CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+			macrdna_metal_ctx_t *mctx = nullptr;
+			macrdna_metal_buf_t *shared = nullptr;
+			CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+			CHECK(macrdna_metal_hip_alloc(mctx, worker->hip_alloc_fns(), 65536u,
+						     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+			struct macrdna_metal_buf_info bi{};
+			CHECK(macrdna_metal_buf_get_info(shared, &bi) == 0);
 			MoeRouteHeader hdr{};
 			hdr.n_tokens = 2u;
 			hdr.top_k    = mcfg.n_experts_used;
@@ -2260,19 +2512,19 @@ void test_hip_mlx_end_to_end(const std::string &mock_lib_path,
 			write_moe_route(bi.cpu_ptr, 16384u, 16u, mcfg.n_experts_used, mcfg.n_experts);
 			st->launch_log_count = 0;
 			CHECK(worker->run_moe_experts_from_shared(0u, 16u, shared, 0u, 16384u, 32768u, true) == 0);
-			CHECK(wmma_grouped_sequence_ok(st, "moe_grouped_gate_up_swiglu_mlx_q4_g64_wmma",
-						       "moe_grouped_down_mlx_q4_g64_wmma",
+			CHECK(wmma_grouped_sequence_ok(st, "moe_grouped_gate_up_swiglu_mlx_q4_wmma",
+						       "moe_grouped_down_mlx_q4_wmma",
 						       (DFF_E + 63u) / 64u, (D + 63u) / 64u, 2u, 16u,
 						       mcfg.n_experts_used, D));
 			st->launch_log_count = 0;
 			CHECK(worker->run_moe_experts_from_shared(1u, 16u, shared, 0u, 16384u, 32768u, true) == 0);
-			CHECK(wmma_grouped_sequence_ok(st, "moe_grouped_gate_up_swiglu_mlx_q8_g32_wmma",
-						       "moe_grouped_down_mlx_q8_g32_wmma",
+			CHECK(wmma_grouped_sequence_ok(st, "moe_grouped_gate_up_swiglu_mlx_q8_wmma",
+						       "moe_grouped_down_mlx_q8_wmma",
 						       (DFF_E + 63u) / 64u, (D + 63u) / 64u, 2u, 16u,
 						       mcfg.n_experts_used, D));
 
-			CHECK(cinder_metal_buf_destroy(shared) == 0);
-			cinder_metal_ctx_destroy(mctx);
+			CHECK(macrdna_metal_buf_destroy(shared) == 0);
+			macrdna_metal_ctx_destroy(mctx);
 		}
 		CHECK(get_state()->active_allocs == 0);
 
@@ -2299,21 +2551,21 @@ void test_hip_mlx_end_to_end(const std::string &mock_lib_path,
 			CHECK(st->h2d_memcpy_bytes == base_h2d_bytes);
 
 			CHECK(empty_worker->alloc_state(32u) == 0);
-			cinder_metal_ctx_t *mctx = nullptr;
-			cinder_metal_buf_t *shared = nullptr;
-			CHECK(cinder_metal_ctx_create(&mctx) == 0);
-			CHECK(cinder_metal_hip_alloc(mctx, empty_worker->hip_alloc_fns(), 65536u,
-						     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
-			struct cinder_metal_buf_info bi{};
-			CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+			macrdna_metal_ctx_t *mctx = nullptr;
+			macrdna_metal_buf_t *shared = nullptr;
+			CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+			CHECK(macrdna_metal_hip_alloc(mctx, empty_worker->hip_alloc_fns(), 65536u,
+						     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+			struct macrdna_metal_buf_info bi{};
+			CHECK(macrdna_metal_buf_get_info(shared, &bi) == 0);
 			MoeRouteHeader hdr{};
 			hdr.n_tokens = 2u;
 			hdr.top_k    = mcfg.n_experts_used;
 			std::memcpy(static_cast<uint8_t *>(bi.cpu_ptr) + 4096u, &hdr, sizeof(hdr));
 			CHECK(empty_worker->run_moe_experts_from_shared(0u, 2u, shared, 0u, 4096u, 8192u, true) == 0);
 			CHECK(empty_worker->run_moe_experts_from_shared(1u, 2u, shared, 0u, 4096u, 8192u, true) == 0);
-			CHECK(cinder_metal_buf_destroy(shared) == 0);
-			cinder_metal_ctx_destroy(mctx);
+			CHECK(macrdna_metal_buf_destroy(shared) == 0);
+			macrdna_metal_ctx_destroy(mctx);
 		}
 		CHECK(get_state()->active_allocs == 0);
 	}
@@ -3228,13 +3480,13 @@ void test_hip_fp8_end_to_end(const std::string &mock_lib_path,
 
 			CHECK(worker->load_model(*store, mcfg, 0u, 2u, false, false, es) == 0);
 			CHECK(worker->alloc_state(32u) == 0);
-			cinder_metal_ctx_t *mctx = nullptr;
-			cinder_metal_buf_t *shared = nullptr;
-			CHECK(cinder_metal_ctx_create(&mctx) == 0);
-			CHECK(cinder_metal_hip_alloc(mctx, worker->hip_alloc_fns(), 65536u,
-						     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
-			struct cinder_metal_buf_info bi{};
-			CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+			macrdna_metal_ctx_t *mctx = nullptr;
+			macrdna_metal_buf_t *shared = nullptr;
+			CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+			CHECK(macrdna_metal_hip_alloc(mctx, worker->hip_alloc_fns(), 65536u,
+						     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+			struct macrdna_metal_buf_info bi{};
+			CHECK(macrdna_metal_buf_get_info(shared, &bi) == 0);
 			MoeRouteHeader hdr{};
 			hdr.n_tokens = 2u;
 			hdr.top_k    = mcfg.n_experts_used;
@@ -3257,8 +3509,8 @@ void test_hip_fp8_end_to_end(const std::string &mock_lib_path,
 							       mcfg.n_experts_used, D));
 			}
 
-			CHECK(cinder_metal_buf_destroy(shared) == 0);
-			cinder_metal_ctx_destroy(mctx);
+			CHECK(macrdna_metal_buf_destroy(shared) == 0);
+			macrdna_metal_ctx_destroy(mctx);
 		}
 		CHECK(get_state()->active_allocs == 0);
 
@@ -3285,21 +3537,21 @@ void test_hip_fp8_end_to_end(const std::string &mock_lib_path,
 			CHECK(st->h2d_memcpy_bytes == base_h2d_bytes);
 
 			CHECK(empty_worker->alloc_state(32u) == 0);
-			cinder_metal_ctx_t *mctx = nullptr;
-			cinder_metal_buf_t *shared = nullptr;
-			CHECK(cinder_metal_ctx_create(&mctx) == 0);
-			CHECK(cinder_metal_hip_alloc(mctx, empty_worker->hip_alloc_fns(), 65536u,
-						     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
-			struct cinder_metal_buf_info bi{};
-			CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+			macrdna_metal_ctx_t *mctx = nullptr;
+			macrdna_metal_buf_t *shared = nullptr;
+			CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+			CHECK(macrdna_metal_hip_alloc(mctx, empty_worker->hip_alloc_fns(), 65536u,
+						     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+			struct macrdna_metal_buf_info bi{};
+			CHECK(macrdna_metal_buf_get_info(shared, &bi) == 0);
 			MoeRouteHeader hdr{};
 			hdr.n_tokens = 2u;
 			hdr.top_k    = mcfg.n_experts_used;
 			std::memcpy(static_cast<uint8_t *>(bi.cpu_ptr) + 4096u, &hdr, sizeof(hdr));
 			CHECK(empty_worker->run_moe_experts_from_shared(0u, 2u, shared, 0u, 4096u, 8192u, true) == 0);
 			CHECK(empty_worker->run_moe_experts_from_shared(1u, 2u, shared, 0u, 4096u, 8192u, true) == 0);
-			CHECK(cinder_metal_buf_destroy(shared) == 0);
-			cinder_metal_ctx_destroy(mctx);
+			CHECK(macrdna_metal_buf_destroy(shared) == 0);
+			macrdna_metal_ctx_destroy(mctx);
 		}
 		CHECK(get_state()->active_allocs == 0);
 	}
@@ -3443,18 +3695,18 @@ void test_hip_fp8_end_to_end(const std::string &mock_lib_path,
 constexpr const char *kSigGgmlDense  = "pppp" "uuuuu";
 constexpr const char *kSigGgmlGateUp = "pppppp" "uuuu" "qqq";
 constexpr const char *kSigGgmlDown   = "ppppp" "uuu" "q";
-constexpr const char *kSigMlxDense   = "pppppp" "uuuuuuuuu";
-constexpr const char *kSigMlxGateUp  = "pppppppppp" "uuuuuuuuuuuu" "qqqqqq" "u";
-constexpr const char *kSigMlxDown    = "ppppppp" "uuuuuuu" "qqq";
+constexpr const char *kSigMlxDense   = "pppppp" "uuuuuuuuuu";
+constexpr const char *kSigMlxGateUp  = "pppppppppp" "uuuuuuuuuuuuuu" "qqqqqq" "u";
+constexpr const char *kSigMlxDown    = "ppppppp" "uuuuuuuu" "qqq";
 constexpr const char *kSigFp8Dense   = "ppppp" "uuuuuuuuuuu";
 constexpr const char *kSigFp8GateUp  = "pppppppp" "uuuuuuuuuuuuuuu" "qqqq";
 constexpr const char *kSigFp8Down    = "pppppp" "uuuuuuuu" "qq";
 static_assert(std::char_traits<char>::length(kSigGgmlDense) == 9u &&
 	      std::char_traits<char>::length(kSigGgmlGateUp) == 13u &&
 	      std::char_traits<char>::length(kSigGgmlDown) == 9u &&
-	      std::char_traits<char>::length(kSigMlxDense) == 15u &&
-	      std::char_traits<char>::length(kSigMlxGateUp) == 29u &&
-	      std::char_traits<char>::length(kSigMlxDown) == 17u &&
+	      std::char_traits<char>::length(kSigMlxDense) == 16u &&
+	      std::char_traits<char>::length(kSigMlxGateUp) == 31u &&
+	      std::char_traits<char>::length(kSigMlxDown) == 18u &&
 	      std::char_traits<char>::length(kSigFp8Dense) == 16u &&
 	      std::char_traits<char>::length(kSigFp8GateUp) == 27u &&
 	      std::char_traits<char>::length(kSigFp8Down) == 16u,
@@ -3553,12 +3805,12 @@ struct WmmaMlxCase {
 	PlaneDtype  b_dt;
 };
 constexpr WmmaMlxCase kWmmaMlxCases[6] = {
-	{4u,  32u, "mlx_q4_g32",  PlaneDtype::F16,  PlaneDtype::BF16},
-	{4u,  64u, "mlx_q4_g64",  PlaneDtype::BF16, PlaneDtype::F32},
-	{4u, 128u, "mlx_q4_g128", PlaneDtype::F32,  PlaneDtype::F16},
-	{8u,  32u, "mlx_q8_g32",  PlaneDtype::BF16, PlaneDtype::F16},
-	{8u,  64u, "mlx_q8_g64",  PlaneDtype::F16,  PlaneDtype::F32},
-	{8u, 128u, "mlx_q8_g128", PlaneDtype::F32,  PlaneDtype::BF16},
+	{2u,  32u, "mlx_q2", PlaneDtype::F16,  PlaneDtype::BF16},
+	{3u,  64u, "mlx_q3", PlaneDtype::BF16, PlaneDtype::F32},
+	{4u, 128u, "mlx_q4", PlaneDtype::F32,  PlaneDtype::F16},
+	{5u,  32u, "mlx_q5", PlaneDtype::BF16, PlaneDtype::F16},
+	{6u,  64u, "mlx_q6", PlaneDtype::F16,  PlaneDtype::F32},
+	{8u, 128u, "mlx_q8", PlaneDtype::F32,  PlaneDtype::BF16},
 };
 
 void *wmma_ptr(uintptr_t v)
@@ -3612,7 +3864,7 @@ HipWeight wmma_mlx_weight(const WmmaMlxCase &v, uint32_t K, uint32_t R, uintptr_
 	w.plane_dtypes[2] = v.b_dt;
 	for (uint32_t p = 0u; p < 3u; p++)
 		w.bufs[p] = wmma_ptr(base + 0x100u * p);
-	w.row_bytes[0] = (K / (32u / v.bits)) * 4u;
+	w.row_bytes[0] = (K >> 5) * v.bits * 4u;
 	w.row_bytes[1] = (K / v.gs) * static_cast<uint32_t>(plane_dtype_bytes(v.s_dt));
 	w.row_bytes[2] = (K / v.gs) * static_cast<uint32_t>(plane_dtype_bytes(v.b_dt));
 	w.K            = K;
@@ -3633,7 +3885,7 @@ HipExpertWeight wmma_mlx_expert(const WmmaMlxCase &v, PlaneDtype s_dt, PlaneDtyp
 	e.plane_dtypes[2] = b_dt;
 	for (uint32_t p = 0u; p < 3u; p++)
 		e.bufs[p] = wmma_ptr(base + 0x100u * p);
-	e.row_bytes[0] = (K / (32u / v.bits)) * 4u;
+	e.row_bytes[0] = (K >> 5) * v.bits * 4u;
 	e.row_bytes[1] = (K / v.gs) * static_cast<uint32_t>(plane_dtype_bytes(s_dt));
 	e.row_bytes[2] = (K / v.gs) * static_cast<uint32_t>(plane_dtype_bytes(b_dt));
 	for (uint32_t p = 0u; p < 3u; p++)
@@ -4023,19 +4275,23 @@ void test_hip_wmma_registry()
 		return ok && cap.launches.empty();
 	};
 
-	/* 2. A load failure at ANY of the 75 *_wmma / grouped symbols or 34 SiTU symbols rolls the whole registry back */
+	/* 2. A load failure at ANY of the 75 *_wmma / grouped symbols, 34 SiTU symbols, 15 decode-opt symbols, or 3 block-matmul symbols rolls the whole registry back */
 	size_t n_wmma_slots       = 0u;
 	size_t n_situ_slots       = 0u;
 	size_t n_decode_opt_slots = 0u;
+	size_t n_block_slots      = 0u;
 	for (size_t slot = 0u; slot < kSymExl3; slot++) {
-		const bool is_wmma       = (slot >= kSymGgmlWmma && slot < kSymGgmlSitu) ||
-					   (slot >= kSymMlxWmma && slot < kSymMlxGateUp) || slot >= kSymFp8Wmma;
-		const bool is_situ       = slot >= kSymGgmlSitu && slot < kSymGgmlDecodeOpt;
-		const bool is_decode_opt = (slot >= kSymGgmlDecodeOpt && slot < kSymMlx) ||
-					   (slot >= kSymMlxGateUp && slot < kSymFp8);
-		if (!is_wmma && !is_situ && !is_decode_opt)
+		const bool is_blocks     = slot == kSymMlx - 1u || slot == kSymFp8 - 1u || slot == kSymExl3 - 1u;
+		const bool is_wmma       = !is_blocks && ((slot >= kSymGgmlWmma && slot < kSymGgmlSitu) ||
+							  (slot >= kSymMlxWmma && slot < kSymMlxGateUp) || slot >= kSymFp8Wmma);
+		const bool is_situ       = !is_blocks && (slot >= kSymGgmlSitu && slot < kSymGgmlDecodeOpt);
+		const bool is_decode_opt = !is_blocks && ((slot >= kSymGgmlDecodeOpt && slot < kSymMlx) ||
+							  (slot >= kSymMlxGateUp && slot < kSymFp8));
+		if (!is_wmma && !is_situ && !is_decode_opt && !is_blocks)
 			continue;
-		if (is_wmma)
+		if (is_blocks)
+			n_block_slots++;
+		else if (is_wmma)
 			n_wmma_slots++;
 		else if (is_situ)
 			n_situ_slots++;
@@ -4051,6 +4307,7 @@ void test_hip_wmma_registry()
 	CHECK(n_wmma_slots == 75u);
 	CHECK(n_situ_slots == 34u);
 	CHECK(n_decode_opt_slots == 15u);
+	CHECK(n_block_slots == 3u);
 	/* reset() drops every handle and a reload restores them */
 	reg.reset();
 	CHECK(all_unloaded(reg));
@@ -4098,33 +4355,37 @@ void test_hip_wmma_registry()
 		}
 	}
 
-	/* 4. MLX dense routing for all six (bits, group_size) variants */
+	/* 4. MLX dense routing for all 18 (bits, group_size) pairs */
 	{
 		const uint32_t K = 256u, R = 130u;
 		cap.sig = kSigMlxDense;
-		for (const WmmaMlxCase &v : kWmmaMlxCases) {
-			const HipWeight   w           = wmma_mlx_weight(v, K, R, 0x1000u);
-			const std::string scalar_name = std::string("matmul_") + v.tag;
-			const uint64_t    sdt         = static_cast<uint32_t>(v.s_dt);
-			const uint64_t    bdt         = static_cast<uint32_t>(v.b_dt);
-			for (uint32_t n : {1u, 7u, 8u, 64u}) {
-				const bool wmma = n >= kWmmaMinTokens;
+		for (const WmmaMlxCase &base : kWmmaMlxCases) {
+			for (const uint32_t gs : {32u, 64u, 128u}) {
+				WmmaMlxCase v = base;
+				v.gs = gs;
+				const HipWeight   w           = wmma_mlx_weight(v, K, R, 0x1000u);
+				const std::string scalar_name = std::string("matmul_") + v.tag;
+				const uint64_t    sdt         = static_cast<uint32_t>(v.s_dt);
+				const uint64_t    bdt         = static_cast<uint32_t>(v.b_dt);
+				for (uint32_t n : {1u, 7u, 8u, 64u}) {
+					const bool wmma = n >= kWmmaMinTokens;
+					cap.launches.clear();
+					CHECK(reg.launch_matmul(lc, x_ptr, n, w, wmma_ptr(0xB000u), y_ptr) == 0);
+					CHECK(wmma_expect_launch(cap, wmma ? scalar_name + "_wmma" : scalar_name,
+								 wmma ? (R + 63u) / 64u : (R + 3u) / 4u,
+								 wmma ? (n + 63u) / 64u : (n + 7u) / 8u, 128u,
+								 {0xA000u, 0x1000u, 0x1100u, 0x1200u, 0xB000u, 0xC000u, n, K, R, gs,
+								  sdt, bdt, w.row_bytes[0], w.row_bytes[1], w.row_bytes[2], 1u}));
+				}
 				cap.launches.clear();
-				CHECK(reg.launch_matmul(lc, x_ptr, n, w, wmma_ptr(0xB000u), y_ptr) == 0);
-				CHECK(wmma_expect_launch(cap, wmma ? scalar_name + "_wmma" : scalar_name,
-							 wmma ? (R + 63u) / 64u : (R + 3u) / 4u,
-							 wmma ? (n + 63u) / 64u : (n + 7u) / 8u, 128u,
-							 {0xA000u, 0x1000u, 0x1100u, 0x1200u, 0xB000u, 0xC000u, n, K, R, sdt, bdt,
-							  w.row_bytes[0], w.row_bytes[1], w.row_bytes[2], 1u}));
+				CHECK(reg.launch_matmul(with_path(MatmulPath::Scalar), x_ptr, 64u, w, nullptr, y_ptr) == 0);
+				CHECK(wmma_expect_launch(cap, scalar_name, (R + 3u) / 4u, 8u, 128u,
+							 {0xA000u, 0x1000u, 0x1100u, 0x1200u, dummy_p, 0xC000u, 64u, K, R, gs,
+							  sdt, bdt, w.row_bytes[0], w.row_bytes[1], w.row_bytes[2], 0u}));
+				cap.launches.clear();
+				CHECK(reg.launch_matmul(with_path(MatmulPath::Mpp), x_ptr, 64u, w, nullptr, y_ptr) == -ENOTSUP);
+				CHECK(cap.launches.empty());
 			}
-			cap.launches.clear();
-			CHECK(reg.launch_matmul(with_path(MatmulPath::Scalar), x_ptr, 64u, w, nullptr, y_ptr) == 0);
-			CHECK(wmma_expect_launch(cap, scalar_name, (R + 3u) / 4u, 8u, 128u,
-						 {0xA000u, 0x1000u, 0x1100u, 0x1200u, dummy_p, 0xC000u, 64u, K, R, sdt, bdt,
-						  w.row_bytes[0], w.row_bytes[1], w.row_bytes[2], 0u}));
-			cap.launches.clear();
-			CHECK(reg.launch_matmul(with_path(MatmulPath::Mpp), x_ptr, 64u, w, nullptr, y_ptr) == -ENOTSUP);
-			CHECK(cap.launches.empty());
 		}
 	}
 
@@ -4243,50 +4504,54 @@ void test_hip_wmma_registry()
 		CHECK(cap.launches.empty());
 	}
 
-	/* 7. MLX token-grouped MoE: six variants with independent scale / bias dtypes per projection */
+	/* 7. MLX token-grouped MoE: all 18 (bits, group_size) pairs + mixed gs + mismatched bits veto */
 	{
 		const uint32_t d_model = 256u, d_ff = 256u, max_tiles = 5u;
 		void *const sorted_x = wmma_ptr(0x5000u), *const tile_map = wmma_ptr(0x6000u);
 		void *const tile_cnt = wmma_ptr(0x7000u), *const act = wmma_ptr(0x8000u), *const out = wmma_ptr(0x9000u);
-		for (const WmmaMlxCase &v : kWmmaMlxCases) {
-			const HipExpertWeight g = wmma_mlx_expert(v, v.s_dt, v.b_dt, d_model, d_ff, 4u, 0x2000u);
-			const HipExpertWeight u = wmma_mlx_expert(v, v.b_dt, v.s_dt, d_model, d_ff, 4u, 0x3000u);
-			const HipExpertWeight d = wmma_mlx_expert(v, v.s_dt, v.b_dt, d_ff, d_model, 4u, 0x4000u);
-			cap.sig = kSigMlxGateUp;
-			cap.launches.clear();
-			CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, false, tile_map, tile_cnt, act,
-							     max_tiles, d_model, d_ff) == 0);
-			CHECK(wmma_expect_launch(cap, std::string("moe_grouped_gate_up_swiglu_") + v.tag + "_wmma",
-						 (d_ff + 63u) / 64u, max_tiles, 128u,
-						 {0x5000u, 0x2000u, 0x2100u, 0x2200u, 0x3000u, 0x3100u, 0x3200u,
-						  0x6000u, 0x7000u, 0x8000u, d_model, d_ff,
-						  static_cast<uint32_t>(v.s_dt), static_cast<uint32_t>(v.b_dt),
-						  static_cast<uint32_t>(v.b_dt), static_cast<uint32_t>(v.s_dt),
-						  g.row_bytes[0], g.row_bytes[1], g.row_bytes[2],
-						  u.row_bytes[0], u.row_bytes[1], u.row_bytes[2],
-						  g.expert_stride[0], g.expert_stride[1], g.expert_stride[2],
-						  u.expert_stride[0], u.expert_stride[1], u.expert_stride[2], 0u}));
-			cap.sig = kSigMlxDown;
-			cap.launches.clear();
-			CHECK(reg.launch_moe_grouped_down(lc, act, d, tile_map, tile_cnt, out, max_tiles, d_ff, d_model) == 0);
-			CHECK(wmma_expect_launch(cap, std::string("moe_grouped_down_") + v.tag + "_wmma",
-						 (d_model + 63u) / 64u, max_tiles, 128u,
-						 {0x8000u, 0x4000u, 0x4100u, 0x4200u, 0x6000u, 0x7000u, 0x9000u, d_ff, d_model,
-						  static_cast<uint32_t>(v.s_dt), static_cast<uint32_t>(v.b_dt),
-						  d.row_bytes[0], d.row_bytes[1], d.row_bytes[2],
-						  d.expert_stride[0], d.expert_stride[1], d.expert_stride[2]}));
+		for (const WmmaMlxCase &base : kWmmaMlxCases) {
+			for (const uint32_t gs : {32u, 64u, 128u}) {
+				WmmaMlxCase v = base;
+				v.gs = gs;
+				const HipExpertWeight g = wmma_mlx_expert(v, v.s_dt, v.b_dt, d_model, d_ff, 4u, 0x2000u);
+				const HipExpertWeight u = wmma_mlx_expert(v, v.b_dt, v.s_dt, d_model, d_ff, 4u, 0x3000u);
+				const HipExpertWeight d = wmma_mlx_expert(v, v.s_dt, v.b_dt, d_ff, d_model, 4u, 0x4000u);
+				cap.sig = kSigMlxGateUp;
+				cap.launches.clear();
+				CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, false, tile_map, tile_cnt, act,
+								     max_tiles, d_model, d_ff) == 0);
+				CHECK(wmma_expect_launch(cap, std::string("moe_grouped_gate_up_swiglu_") + v.tag + "_wmma",
+							 (d_ff + 63u) / 64u, max_tiles, 128u,
+							 {0x5000u, 0x2000u, 0x2100u, 0x2200u, 0x3000u, 0x3100u, 0x3200u,
+							  0x6000u, 0x7000u, 0x8000u, d_model, d_ff, gs, gs,
+							  static_cast<uint32_t>(v.s_dt), static_cast<uint32_t>(v.b_dt),
+							  static_cast<uint32_t>(v.b_dt), static_cast<uint32_t>(v.s_dt),
+							  g.row_bytes[0], g.row_bytes[1], g.row_bytes[2],
+							  u.row_bytes[0], u.row_bytes[1], u.row_bytes[2],
+							  g.expert_stride[0], g.expert_stride[1], g.expert_stride[2],
+							  u.expert_stride[0], u.expert_stride[1], u.expert_stride[2], 0u}));
+				cap.sig = kSigMlxDown;
+				cap.launches.clear();
+				CHECK(reg.launch_moe_grouped_down(lc, act, d, tile_map, tile_cnt, out, max_tiles, d_ff, d_model) == 0);
+				CHECK(wmma_expect_launch(cap, std::string("moe_grouped_down_") + v.tag + "_wmma",
+							 (d_model + 63u) / 64u, max_tiles, 128u,
+							 {0x8000u, 0x4000u, 0x4100u, 0x4200u, 0x6000u, 0x7000u, 0x9000u, d_ff, d_model,
+							  gs, static_cast<uint32_t>(v.s_dt), static_cast<uint32_t>(v.b_dt),
+							  d.row_bytes[0], d.row_bytes[1], d.row_bytes[2],
+							  d.expert_stride[0], d.expert_stride[1], d.expert_stride[2]}));
+			}
 		}
 
 		/* Fused gate+up: one tensor of 2 * d_ff rows, up half at row d_ff */
-		const WmmaMlxCase    &v  = kWmmaMlxCases[4];
+		const WmmaMlxCase    &v  = kWmmaMlxCases[5]; /* q8, gs=128 */
 		const HipExpertWeight gf = wmma_mlx_expert(v, v.s_dt, v.b_dt, d_model, 2u * d_ff, 4u, 0x2000u);
 		cap.sig = kSigMlxGateUp;
 		cap.launches.clear();
 		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, gf, gf, true, tile_map, tile_cnt, act,
 						     max_tiles, d_model, d_ff) == 0);
-		CHECK(wmma_expect_launch(cap, "moe_grouped_gate_up_swiglu_mlx_q8_g64_wmma", (d_ff + 63u) / 64u, max_tiles, 128u,
+		CHECK(wmma_expect_launch(cap, "moe_grouped_gate_up_swiglu_mlx_q8_wmma", (d_ff + 63u) / 64u, max_tiles, 128u,
 					 {0x5000u, 0x2000u, 0x2100u, 0x2200u, 0x2000u, 0x2100u, 0x2200u,
-					  0x6000u, 0x7000u, 0x8000u, d_model, d_ff,
+					  0x6000u, 0x7000u, 0x8000u, d_model, d_ff, v.gs, v.gs,
 					  static_cast<uint32_t>(v.s_dt), static_cast<uint32_t>(v.b_dt),
 					  static_cast<uint32_t>(v.s_dt), static_cast<uint32_t>(v.b_dt),
 					  gf.row_bytes[0], gf.row_bytes[1], gf.row_bytes[2],
@@ -4295,9 +4560,28 @@ void test_hip_wmma_registry()
 					  gf.expert_stride[0], gf.expert_stride[1], gf.expert_stride[2],
 					  static_cast<uint64_t>(d_ff)}));
 
-		/* Mixed (bits, group_size) gate / up have no grouped kernel (the backend falls back to per-token MoE) */
+		/* Same bits with differing group_size IS supported on grouped MoE */
+		WmmaMlxCase v3_32  = kWmmaMlxCases[1]; v3_32.gs = 32u;
+		WmmaMlxCase v3_128 = kWmmaMlxCases[1]; v3_128.gs = 128u;
+		const HipExpertWeight g3_32  = wmma_mlx_expert(v3_32, v3_32.s_dt, v3_32.b_dt, d_model, d_ff, 4u, 0x2000u);
+		const HipExpertWeight u3_128 = wmma_mlx_expert(v3_128, v3_128.b_dt, v3_128.s_dt, d_model, d_ff, 4u, 0x3000u);
+		cap.sig = kSigMlxGateUp;
+		cap.launches.clear();
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g3_32, u3_128, false, tile_map, tile_cnt, act,
+						     max_tiles, d_model, d_ff) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_grouped_gate_up_swiglu_mlx_q3_wmma", (d_ff + 63u) / 64u, max_tiles, 128u,
+					 {0x5000u, 0x2000u, 0x2100u, 0x2200u, 0x3000u, 0x3100u, 0x3200u,
+					  0x6000u, 0x7000u, 0x8000u, d_model, d_ff, 32u, 128u,
+					  static_cast<uint32_t>(v3_32.s_dt), static_cast<uint32_t>(v3_32.b_dt),
+					  static_cast<uint32_t>(v3_128.b_dt), static_cast<uint32_t>(v3_128.s_dt),
+					  g3_32.row_bytes[0], g3_32.row_bytes[1], g3_32.row_bytes[2],
+					  u3_128.row_bytes[0], u3_128.row_bytes[1], u3_128.row_bytes[2],
+					  g3_32.expert_stride[0], g3_32.expert_stride[1], g3_32.expert_stride[2],
+					  u3_128.expert_stride[0], u3_128.expert_stride[1], u3_128.expert_stride[2], 0u}));
+
+		/* Differing bits gate / up have no grouped kernel (the backend falls back to per-token MoE) */
 		const HipExpertWeight mg = wmma_mlx_expert(kWmmaMlxCases[1], kWmmaMlxCases[1].s_dt, kWmmaMlxCases[1].b_dt, d_model, d_ff, 4u, 0x2000u);
-		const HipExpertWeight mu = wmma_mlx_expert(kWmmaMlxCases[3], kWmmaMlxCases[3].s_dt, kWmmaMlxCases[3].b_dt, d_model, d_ff, 4u, 0x3000u);
+		const HipExpertWeight mu = wmma_mlx_expert(kWmmaMlxCases[5], kWmmaMlxCases[5].s_dt, kWmmaMlxCases[5].b_dt, d_model, d_ff, 4u, 0x3000u);
 		cap.launches.clear();
 		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, mg, mu, false, tile_map, tile_cnt, act,
 						     max_tiles, d_model, d_ff) == -ENOTSUP);
@@ -4451,20 +4735,23 @@ void test_hip_wmma_registry()
 		CHECK(!reg.supports_grouped_moe_layer(gq4, uq4, false, mdn));
 		CHECK(!reg.supports_grouped_moe_layer(gq4, mgu, false, dq4));
 
-		/* MLX: gate / up share one (bits, group_size); the down projection may use another variant */
+		/* MLX: gate / up share one bit width (possibly with differing group_size); down may use another variant */
 		const HipExpertWeight mup = wmma_mlx_expert(mv, mv.b_dt, mv.s_dt, d_model, d_ff, 4u, 0x3000u);
+		WmmaMlxCase mv_diff_gs = mv;
+		mv_diff_gs.gs = (mv.gs == 32u) ? 64u : 32u;
+		const HipExpertWeight mup_diff_gs = wmma_mlx_expert(mv_diff_gs, mv.b_dt, mv.s_dt, d_model, d_ff, 4u, 0x3000u);
 		const HipExpertWeight mgf = wmma_mlx_expert(mv, mv.s_dt, mv.b_dt, d_model, 2u * d_ff, 4u, 0x2000u);
-		const WmmaMlxCase    &mv8 = kWmmaMlxCases[3];
+		const WmmaMlxCase    &mv8 = kWmmaMlxCases[5];
 		const HipExpertWeight mu8 = wmma_mlx_expert(mv8, mv8.s_dt, mv8.b_dt, d_model, d_ff, 4u, 0x3000u);
 		const HipExpertWeight md8 = wmma_mlx_expert(mv8, mv8.s_dt, mv8.b_dt, d_ff, d_model, 4u, 0x4000u);
 		CHECK(reg.supports_grouped_moe_layer(mgu, mup, false, mdn));
+		CHECK(reg.supports_grouped_moe_layer(mgu, mup_diff_gs, false, mdn));
 		CHECK(reg.supports_grouped_moe_layer(mgf, mgf, true, mdn));
 		CHECK(reg.supports_grouped_moe_layer(mgu, mup, false, md8));
 		CHECK(!reg.supports_grouped_moe_layer(mgu, mu8, false, mdn));
 		HipExpertWeight mdbad = mdn;
 		mdbad.bufs[2] = nullptr;
 		CHECK(!reg.supports_grouped_moe_layer(mgu, mup, false, mdbad));
-
 		/* FP8: valid 2-plane bundles for the pair; scale tiles never veto (a misaligned tile_k uses the f16 kernel) */
 		const HipExpertWeight fgu = wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::F32, 64u, 64u, d_model, d_ff, 4u, 0x2000u);
 		const HipExpertWeight fup = wmma_fp8_expert(PlaneLayout::OutputVec, PlaneDtype::BF16, 1u, 1u, d_model, d_ff, 4u, 0x3000u);
@@ -4750,7 +5037,7 @@ void test_hip_exl3_registry()
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
 	CHECK(loader.names.size() == kSymTotal);
 	cap.names = &loader.names;
-	static const char *const kExl3Symbols[55] = {
+	static const char *const kExl3Symbols[56] = {
 		"matmul_exl3_gemv",
 		"matmul_exl3_wmma",
 		"moe_gate_up_swiglu_exl3",
@@ -4766,6 +5053,7 @@ void test_hip_exl3_registry()
 		"matmul_exl3_gate_up_swiglu",
 		"matmul_exl3_gate_up_splitk",
 		"matmul_exl3_gate_up_reduce_swiglu",
+		"moe_grouped_down_exl3_wmma_acc_i32",
 		"matmul_exl3_gemv_h8_mcg",
 		"matmul_exl3_gemv_splitk_h8_mcg",
 		"matmul_exl3_wmma_h8_mcg",
@@ -4807,8 +5095,15 @@ void test_hip_exl3_registry()
 		"matmul_exl3_gate_up_swiglu_h12_mcg",
 		"matmul_exl3_gate_up_splitk_h12_mcg",
 	};
-	for (size_t i = 0u; i < 55u; i++)
+	static const char *const kExl3A8Symbols[3] = {
+		"matmul_exl3_wmma_a8",
+		"moe_grouped_gate_up_swiglu_exl3_wmma_a8",
+		"moe_grouped_down_exl3_wmma_a8",
+	};
+	for (size_t i = 0u; i < 56u; i++)
 		CHECK_EQ_STR(loader.names[kSymExl3 + i], kExl3Symbols[i]);
+	for (size_t i = 0u; i < 3u; i++)
+		CHECK_EQ_STR(loader.names[kSymExl3A8 + i], kExl3A8Symbols[i]);
 	{
 		std::vector<std::string> sorted = loader.names;
 		std::sort(sorted.begin(), sorted.end());
@@ -5025,6 +5320,33 @@ void test_hip_exl3_registry()
 		CHECK(reg.launch_matmul(with_path(MatmulPath::Mpp), x_ptr, 7u, w0, nullptr, y_ptr) == 0); /* decode is never blocked */
 		CHECK(wmma_expect_launch(cap, "matmul_exl3_gemv", 2u, 7u, 128u, args0(7u)));
 
+		/* --fast-prefill: matrix-core prefill uses the generic INT8 kernel even for a hot (halves, codebook) combo;
+		 * decode shapes and an explicit Scalar request keep GEMV */
+		{
+			const HipWeight w1 = exl3_test_weight(kShapes[1], K, 256u, 0x1000u); /* 4 halves Mcg: h4_mcg */
+			auto args1 = [&](uint32_t n) -> std::vector<uint64_t> {
+				std::vector<uint64_t> a = {0xA000u, 0x1000u, 0x1100u, 0x1200u, dummy_p, 0xC000u, n, K, 256u};
+				exl3_append(a, exl3_words(w1));
+				a.push_back(0u);
+				return a;
+			};
+			HipQuantLaunchCtx fp_lc = lc;
+			fp_lc.fast_prefill_min_tokens = kFastPrefillMinTokens;
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(fp_lc, x_ptr, 64u, w1, nullptr, y_ptr) == 0);
+			CHECK(wmma_expect_launch(cap, "matmul_exl3_wmma_a8", 2u, 1u, 128u, args1(64u)));
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(fp_lc, x_ptr, 7u, w1, nullptr, y_ptr) == 0);
+			CHECK(wmma_expect_launch(cap, "matmul_exl3_gemv_h4_mcg", 2u, 7u, 128u, args1(7u)));
+			fp_lc.matmul_path = MatmulPath::Scalar;
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(fp_lc, x_ptr, 64u, w1, nullptr, y_ptr) == 0);
+			CHECK(wmma_expect_launch(cap, "matmul_exl3_gemv_h4_mcg", 2u, 64u, 128u, args1(64u)));
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc, x_ptr, 64u, w1, nullptr, y_ptr) == 0);
+			CHECK(wmma_expect_launch(cap, "matmul_exl3_wmma_h4_mcg", 2u, 1u, 128u, args1(64u)));
+		}
+
 		/* Guards: zero rows, null buffers, weights the validator rejects */
 		cap.launches.clear();
 		CHECK(reg.launch_matmul(lc, x_ptr, 0u, w0, nullptr, y_ptr) == 0);
@@ -5217,6 +5539,87 @@ void test_hip_exl3_registry()
 		CHECK(reg.launch_moe_grouped_down(lc, act, d, tile_map, tile_cnt, out, max_tiles, d_ff, d_model) == 0);
 		CHECK(wmma_expect_launch(cap, "moe_grouped_down_exl3_wmma", d_model / 128u, max_tiles, 128u, dn_args(d, d_model)));
 
+		/* L3-pinned device-local VRAM atomic combine: gated strictly on is_device_local_vram */
+		{
+			HipMoeL3AccCtx l3{};
+			l3.acc_i32              = wmma_ptr(0xB000u);
+			l3.ovf_log              = wmma_ptr(0xC000u);
+			l3.ovf_count            = wmma_ptr(0xD000u);
+			l3.sorted_tok_idx       = wmma_ptr(0xE000u);
+			l3.sorted_weights       = wmma_ptr(0xF000u);
+			l3.n_tokens             = 8u;
+			l3.top_k                = 2u;
+			l3.is_device_local_vram = false;
+			bool consumed = false;
+			HipQuantLaunchCtx l3_lc = lc;
+			l3_lc.moe_l3_acc          = &l3;
+			l3_lc.moe_l3_acc_consumed = &consumed;
+			cap.sig = kSigExl3GroupDn;
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_down(l3_lc, act, d, tile_map, tile_cnt, out, max_tiles, d_ff, d_model) == 0);
+			CHECK(!consumed);
+			CHECK_EQ(cap.launches.size(), 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_exl3_wmma");
+
+			l3.is_device_local_vram = true;
+			consumed = false;
+			cap.sig = "pppppppppppuuuuuuuuqqq";
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_down(l3_lc, act, d, tile_map, tile_cnt, out, max_tiles, d_ff, d_model) == 0);
+			CHECK(consumed);
+			CHECK_EQ(cap.launches.size(), 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_exl3_wmma_acc_i32");
+			CHECK_EQ(cap.launches[0].gx, d_model / 128u);
+			CHECK_EQ(cap.launches[0].gy, max_tiles);
+		}
+
+		/* --fast-prefill swaps in the INT8-activation kernels (same ABI); without it the FP16 kernels stay */
+		{
+			HipQuantLaunchCtx fp_lc = lc;
+			fp_lc.fast_prefill_min_tokens = kFastPrefillMinTokens;
+			fp_lc.forward_tokens    = kFastPrefillMinTokens;
+			cap.sig                 = kSigExl3GroupGU;
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(fp_lc, sorted_x, g, u, false, tile_map, tile_cnt, act, max_tiles,
+							     d_model, d_ff) == 0);
+			CHECK(wmma_expect_launch(cap, "moe_grouped_gate_up_swiglu_exl3_wmma_a8", d_ff / 128u, max_tiles, 128u,
+						 gu_args(g, u, false, d_ff)));
+			cap.sig = kSigExl3GroupDn;
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_down(fp_lc, act, d, tile_map, tile_cnt, out, max_tiles, d_ff, d_model) == 0);
+			CHECK(wmma_expect_launch(cap, "moe_grouped_down_exl3_wmma_a8", d_model / 128u, max_tiles, 128u,
+						 dn_args(d, d_model)));
+
+			HipMoeL3AccCtx l3{};
+			l3.acc_i32              = wmma_ptr(0xB000u);
+			l3.ovf_log              = wmma_ptr(0xC000u);
+			l3.ovf_count            = wmma_ptr(0xD000u);
+			l3.sorted_tok_idx       = wmma_ptr(0xE000u);
+			l3.sorted_weights       = wmma_ptr(0xF000u);
+			l3.n_tokens             = 8u;
+			l3.top_k                = 2u;
+			l3.is_device_local_vram = true;
+			bool consumed           = false;
+			fp_lc.moe_l3_acc          = &l3;
+			fp_lc.moe_l3_acc_consumed = &consumed;
+			cap.sig                   = "pppppppppppuuuuuuuuqqq";
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_down(fp_lc, act, d, tile_map, tile_cnt, out, max_tiles, d_ff, d_model) == 0);
+			CHECK(consumed);
+			CHECK_EQ(cap.launches.size(), 1u);
+			/* the L3 accumulating down kernel has no INT8 variant: it stays on FP16 under --fast-prefill */
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_exl3_wmma_acc_i32");
+
+			/* A verify- or decode-sized forward stays on FP16 even under --fast-prefill */
+			fp_lc.forward_tokens = kFastPrefillMinTokens - 1u;
+			cap.sig = kSigExl3GroupGU;
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(fp_lc, sorted_x, g, u, false, tile_map, tile_cnt, act, max_tiles,
+							     d_model, d_ff) == 0);
+			CHECK(wmma_expect_launch(cap, "moe_grouped_gate_up_swiglu_exl3_wmma", d_ff / 128u, max_tiles, 128u,
+						 gu_args(g, u, false, d_ff)));
+		}
+
 		/* padded d_ff = 200 (N_pad = 256), then fused gate + up and a 3-block down */
 		const HipExpertWeight g200 = exl3_test_expert(sg, d_model, 200u, 4u, 0x2000u);
 		const HipExpertWeight u200 = exl3_test_expert(su, d_model, 200u, 4u, 0x3000u);
@@ -5319,7 +5722,9 @@ void test_hip_exl3_registry()
 			    s.fn_moe_grouped_down_wmma || s.fn_gemv_splitk || s.fn_splitk_reduce ||
 			    s.fn_moe_gu_partial || s.fn_moe_gu_reduce || s.fn_moe_down_partial ||
 			    s.fn_moe_down_reduce || s.fn_gate_up_swiglu || s.fn_gate_up_splitk ||
-			    s.fn_gate_up_reduce || s.scratch_dev || s.scratch_bytes != 0u)
+			    s.fn_gate_up_reduce || s.fn_moe_grouped_down_acc_i32 ||
+			    s.fn_wmma_a8 || s.fn_moe_grouped_gu_wmma_a8 || s.fn_moe_grouped_down_wmma_a8 ||
+			    s.scratch_dev || s.scratch_bytes != 0u)
 				return false;
 			for (uint32_t i = 0u; i < kExl3HipHotCombos; i++) {
 				if (s.spec[i].fn_gemv || s.spec[i].fn_gemv_splitk || s.spec[i].fn_wmma ||
@@ -5333,9 +5738,11 @@ void test_hip_exl3_registry()
 		Exl3HipState st{};
 		MockLoader   ok;
 		CHECK(ops.load_functions(&st, &ok, mock_get_fn, nullptr) == 0);
-		CHECK(ok.names.size() == 55u);
-		for (size_t i = 0u; i < 55u; i++)
+		CHECK(ok.names.size() == 59u);
+		for (size_t i = 0u; i < 56u; i++)
 			CHECK_EQ_STR(ok.names[i], kExl3Symbols[i]);
+		for (size_t i = 0u; i < 3u; i++)
+			CHECK_EQ_STR(ok.names[56u + i], kExl3A8Symbols[i]);
 		auto handle = [](uintptr_t i) -> hipFunction_t { return reinterpret_cast<hipFunction_t>(i); };
 		CHECK(st.fn_gemv == handle(1u));
 		CHECK(st.fn_wmma == handle(2u));
@@ -5352,15 +5759,38 @@ void test_hip_exl3_registry()
 		CHECK(st.fn_gate_up_swiglu == handle(13u));
 		CHECK(st.fn_gate_up_splitk == handle(14u));
 		CHECK(st.fn_gate_up_reduce == handle(15u));
-		CHECK(st.spec[0].fn_gemv == handle(16u));
-		CHECK(st.spec[4].fn_gate_up_splitk == handle(55u));
-		for (int slot = 0; slot < 55; slot++) {
+		CHECK(st.fn_moe_grouped_down_acc_i32 == handle(16u));
+		CHECK(st.spec[0].fn_gemv == handle(17u));
+		CHECK(st.spec[4].fn_gate_up_splitk == handle(56u));
+		CHECK(st.fn_wmma_a8 == handle(57u));
+		CHECK(st.fn_moe_grouped_gu_wmma_a8 == handle(58u));
+		CHECK(st.fn_moe_grouped_down_wmma_a8 == handle(59u));
+		for (int slot = 0; slot < 59; slot++) { /* the 3 `_a8` symbols (56..58) are mandatory like the rest */
 			MockLoader   fl;
 			Exl3HipState again = st; /* a previously loaded table must not survive a failed reload */
 			fl.fail_at         = slot;
 			CHECK(ops.load_functions(&again, &fl, mock_get_fn, nullptr) == -ENOENT);
 			CHECK(fl.names.size() == static_cast<size_t>(slot));
 			CHECK(empty(again));
+		}
+		/* --fast-prefill takes the INT8 kernel only for prompt-sized batches (the handles index ok.names) */
+		{
+			HipQuantLaunchCtx fp_lc = lc;
+			fp_lc.fast_prefill_min_tokens = kFastPrefillMinTokens;
+			cap.names               = &ok.names;
+			cap.sig                 = kSigExl3Dense;
+			const HipWeight w       = exl3_test_weight(kShapes[2], 256u, 256u, 0x1000u);
+			for (uint32_t n : {kFastPrefillMinTokens - 1u, 17u, 8u}) {
+				cap.launches.clear();
+				CHECK(ops.launch_matmul(&st, fp_lc, x_ptr, n, w, nullptr, y_ptr) == 0);
+				CHECK_EQ(cap.launches.size(), 1u);
+				CHECK_EQ_STR(cap.launches[0].name, "matmul_exl3_wmma");
+			}
+			cap.launches.clear();
+			CHECK(ops.launch_matmul(&st, fp_lc, x_ptr, kFastPrefillMinTokens, w, nullptr, y_ptr) == 0);
+			CHECK_EQ(cap.launches.size(), 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "matmul_exl3_wmma_a8");
+			cap.names = &loader.names;
 		}
 		ops.reset(&st, nullptr);
 		CHECK(empty(st));
@@ -5371,6 +5801,7 @@ void test_hip_exl3_registry()
 		struct FakeDevCtx {
 			int    allocs      = 0;
 			int    frees       = 0;
+			size_t first_bytes = 0u;
 			size_t last_bytes  = 0u;
 			bool   fail_alloc  = false;
 			void  *next_ptr    = wmma_ptr(0x70000u);
@@ -5379,6 +5810,8 @@ void test_hip_exl3_registry()
 			auto &c = *static_cast<FakeDevCtx *>(raw);
 			if (c.fail_alloc || !src || nbytes == 0u)
 				return -ENOMEM;
+			if (c.allocs == 0)
+				c.first_bytes = nbytes;
 			c.allocs++;
 			c.last_bytes = nbytes;
 			out_dev      = c.next_ptr;
@@ -5398,7 +5831,8 @@ void test_hip_exl3_registry()
 		HipQuantRegistry reg_sk;
 		MockLoader       lsk;
 		CHECK(reg_sk.load_functions(&lsk, mock_get_fn, &dops) == 0);
-		CHECK(fctx.allocs == 1 && fctx.frees == 0 && fctx.last_bytes == 4u * 1024u * 1024u);
+		CHECK(fctx.allocs == 1 && fctx.frees == 0 && fctx.first_bytes == 4u * 1024u * 1024u &&
+		      fctx.last_bytes == 4u * 1024u * 1024u);
 		cap.names = &lsk.names;
 		const uint64_t scratch_p = 0x70000u;
 
@@ -5853,7 +6287,7 @@ void test_hip_fp4_registry()
 	void *const x_ptr = wmma_ptr(0xA000u);
 	void *const y_ptr = wmma_ptr(0xC000u);
 
-	/* 1. Built-in registration & exact 6 FP4 symbols */
+	/* 1. Built-in registration & exact 7 FP4 symbols */
 	HipQuantRegistry reg;
 	CHECK(reg.find(WeightFormat::Fp4) != nullptr);
 	CHECK(std::strcmp(reg.find(WeightFormat::Fp4)->name, "fp4") == 0);
@@ -5863,15 +6297,16 @@ void test_hip_fp4_registry()
 	CHECK(loader.names.size() == kSymTotal);
 	cap.names = &loader.names;
 
-	static const char *const kFp4Symbols[6] = {
+	static const char *const kFp4Symbols[7] = {
 		"matmul_fp4_gemv",
 		"matmul_fp4_wmma",
 		"moe_gate_up_swiglu_fp4",
 		"moe_down_weighted_reduce_fp4",
 		"moe_grouped_gate_up_swiglu_fp4_wmma",
 		"moe_grouped_down_fp4_wmma",
+		"matmul_fp4_blocks",
 	};
-	for (size_t i = 0u; i < 6u; i++)
+	for (size_t i = 0u; i < 7u; i++)
 		CHECK_EQ_STR(loader.names[kSymFp4 + i], kFp4Symbols[i]);
 	{
 		std::vector<std::string> sorted = loader.names;
@@ -6142,15 +6577,15 @@ void test_hip_fp4_registry()
 		CHECK(std::strcmp(ops.name, "fp4") == 0);
 		auto empty = [](const Fp4HipState &s) -> bool {
 			return !s.fn_gemv && !s.fn_wmma && !s.fn_moe_gu && !s.fn_moe_down &&
-			       !s.fn_moe_grouped_gu_wmma && !s.fn_moe_grouped_down_wmma;
+			       !s.fn_moe_grouped_gu_wmma && !s.fn_moe_grouped_down_wmma && !s.fn_matmul_blocks;
 		};
 		Fp4HipState st{};
 		MockLoader  ok;
 		CHECK(ops.load_functions(&st, &ok, mock_get_fn, nullptr) == 0);
-		CHECK(ok.names.size() == 6u);
-		for (size_t i = 0u; i < 6u; i++)
+		CHECK(ok.names.size() == 7u);
+		for (size_t i = 0u; i < 7u; i++)
 			CHECK_EQ_STR(ok.names[i], kFp4Symbols[i]);
-		for (int slot = 0; slot < 6; slot++) {
+		for (int slot = 0; slot < 7; slot++) {
 			MockLoader  fl;
 			Fp4HipState again = st;
 			fl.fail_at        = slot;
@@ -6160,6 +6595,2154 @@ void test_hip_fp4_registry()
 		ops.reset(&st, nullptr);
 		CHECK(empty(st));
 	}
+}
+
+/* Native FITQ v1.0 (Packed t2..t6, Plain8, Int8Row, PackedRow, uniform & mixed MoE) HIP handler & registry tests */
+void test_hip_fitq_registry()
+{
+	std::printf("[test_hip_fitq_registry]\n");
+
+	static const char *const kFitqSymbols[17] = {
+		"fitq_rotate_in",
+		"fitq_rotate_out",
+		"embed_lookup_fitq_int8row",
+		"embed_lookup_fitq_packedrow",
+		"matmul_fitq_gemv",
+		"matmul_fitq_wmma",
+		"fitq_rotate_in_moe",
+		"moe_gate_up_gemv_fitq",
+		"moe_gate_up_swiglu_fitq",
+		"moe_down_gemv_fitq",
+		"moe_down_weighted_reduce_fitq",
+		"fitq_rotate_in_grouped",
+		"moe_grouped_gate_up_fitq_wmma",
+		"moe_grouped_gate_up_swiglu_epilogue_fitq",
+		"moe_grouped_down_fitq_wmma",
+		"fitq_rotate_out_grouped",
+		"moe_grouped_down_fitq_wmma_acc_i32",
+	};
+
+	/* INT8-activation group (--fast-prefill), requested after the 17 base symbols (mandatory). */
+	static const char *const kFitqA8Symbols[3] = {
+		"matmul_fitq_wmma_a8",
+		"moe_grouped_gate_up_fitq_wmma_a8",
+		"moe_grouped_down_fitq_wmma_a8",
+	};
+
+	struct MockLoader {
+		std::vector<std::string> names;
+		int                      fail_at = -1;
+	};
+	auto mock_get_fn = [](void *ctx, const char *name, hipFunction_t &out) -> int {
+		auto *l = static_cast<MockLoader *>(ctx);
+		if (l->fail_at >= 0 && static_cast<int>(l->names.size()) == l->fail_at)
+			return -ENOENT;
+		l->names.emplace_back(name);
+		out = reinterpret_cast<hipFunction_t>(static_cast<uintptr_t>(l->names.size()));
+		return 0;
+	};
+
+	struct FakeDevCtx {
+		int  allocs     = 0;
+		int  dev_allocs = 0;
+		int  frees      = 0;
+		bool fail_alloc = false;
+	};
+	auto fake_alloc_upload = [](void *raw, const void *src, size_t nbytes, void *&out_dev) -> int {
+		auto *c = static_cast<FakeDevCtx *>(raw);
+		if (c->fail_alloc || !src || nbytes == 0u)
+			return -ENOMEM;
+		c->allocs++;
+		out_dev = reinterpret_cast<void *>(
+			static_cast<uintptr_t>(0xD00000u + static_cast<uintptr_t>(c->allocs) * 0x1000u));
+		return 0;
+	};
+	auto fake_alloc_dev = [](void *raw, size_t nbytes, void *&out_dev) -> int {
+		auto *c = static_cast<FakeDevCtx *>(raw);
+		if (c->fail_alloc || nbytes == 0u)
+			return -ENOMEM;
+		c->allocs++;
+		c->dev_allocs++;
+		out_dev = reinterpret_cast<void *>(
+			static_cast<uintptr_t>(0xE00000u + static_cast<uintptr_t>(c->allocs) * 0x1000u));
+		return 0;
+	};
+	auto fake_free_dev = [](void *raw, void *ptr) {
+		auto *c = static_cast<FakeDevCtx *>(raw);
+		if (ptr)
+			c->frees++;
+	};
+
+	struct FitqLaunchRec {
+		std::string           name;
+		unsigned int          gx = 0u, gy = 0u, gz = 0u;
+		unsigned int          bx = 0u, by = 0u, bz = 0u;
+		unsigned int          shared = 0u;
+		std::vector<uint64_t> args;
+	};
+	struct FitqCapture {
+		const MockLoader          *loader = nullptr;
+		std::vector<FitqLaunchRec> launches;
+		std::string                fail_name; /* a launch of this kernel fails with -EIO and is not recorded */
+	};
+	auto fitq_capture_launch = [](void *ctx,
+				      hipFunction_t fn,
+				      unsigned int gx, unsigned int gy, unsigned int gz,
+				      unsigned int bx, unsigned int by, unsigned int bz,
+				      unsigned int shared_bytes,
+				      void **params) -> int {
+		auto           &cap = *static_cast<FitqCapture *>(ctx);
+		const uintptr_t h   = reinterpret_cast<uintptr_t>(fn);
+		const std::string name =
+			(cap.loader && h >= 1u && h <= cap.loader->names.size())
+				? cap.loader->names[h - 1u]
+				: std::string("<unknown>");
+		if (!cap.fail_name.empty() && name == cap.fail_name)
+			return -EIO;
+		const char *sig = "";
+		if (name == "fitq_rotate_in")
+			sig = "pppuuuu";
+		else if (name == "fitq_rotate_out")
+			sig = "pppuuuuu";
+		else if (name == "embed_lookup_fitq_int8row")
+			sig = "ppppuuuuu";
+		else if (name == "embed_lookup_fitq_packedrow")
+			sig = "ppppuuuuuuu";
+		else if (name == "matmul_fitq_gemv")
+			sig = "pppppuuuuuuuuuu";
+		else if (name == "matmul_fitq_wmma")
+			sig = "pppppuuuuuuuuuu";
+		else if (name == "fitq_rotate_in_moe")
+			sig = "pppppqq" "uuuuuuuuuu";
+		else if (name == "moe_gate_up_gemv_fitq")
+			sig = "pppppppqqqq" "uuuuuuuuuuuuuuuuuu";
+		else if (name == "moe_gate_up_swiglu_fitq")
+			sig = "pppppppqqqq" "uuuuuuuuu";
+		else if (name == "moe_down_gemv_fitq")
+			sig = "pppppqq" "uuuuuuuuuuuu";
+		else if (name == "moe_down_weighted_reduce_fitq")
+			sig = "ppppppqq" "uuuuuuu";
+		else if (name == "fitq_rotate_in_grouped")
+			sig = "ppppppqq" "uuuu";
+		else if (name == "moe_grouped_gate_up_fitq_wmma")
+			sig = "pppppppppqqqq" "uuuuuuuuuuuu";
+		else if (name == "moe_grouped_gate_up_swiglu_epilogue_fitq")
+			sig = "ppppppppqqqq" "uuuu";
+		else if (name == "moe_grouped_down_fitq_wmma")
+			sig = "ppppppqq" "uuuuuu";
+		else if (name == "fitq_rotate_out_grouped")
+			sig = "pppppqq" "uu";
+		else if (name == "moe_grouped_down_fitq_wmma_acc_i32")
+			sig = "pppppppppp" "qq" "uuuuuuu";
+		else if (name == "matmul_fitq_wmma_a8")
+			sig = "pppppuuuuuuuuuu";
+		else if (name == "moe_grouped_gate_up_fitq_wmma_a8")
+			sig = "pppppppppqqqq" "uuuuuuuuuuuu";
+		else if (name == "moe_grouped_down_fitq_wmma_a8")
+			sig = "ppppppqq" "uuuuuu";
+
+		FitqLaunchRec rec;
+		rec.name   = name;
+		rec.gx     = gx;
+		rec.gy     = gy;
+		rec.gz     = gz;
+		rec.bx     = bx;
+		rec.by     = by;
+		rec.bz     = bz;
+		rec.shared = shared_bytes;
+		for (size_t i = 0u; sig[i] != '\0'; i++) {
+			if (sig[i] == 'p')
+				rec.args.push_back(reinterpret_cast<uintptr_t>(*static_cast<void *const *>(params[i])));
+			else if (sig[i] == 'u')
+				rec.args.push_back(*static_cast<const uint32_t *>(params[i]));
+			else
+				rec.args.push_back(*static_cast<const uint64_t *>(params[i]));
+		}
+		cap.launches.push_back(std::move(rec));
+		return 0;
+	};
+
+	auto fptr = [](uintptr_t v) -> void * { return reinterpret_cast<void *>(v); };
+	auto uptr = [](uintptr_t v) -> uint64_t { return static_cast<uint64_t>(v); };
+	auto f32_bits = [](float f) -> uint32_t {
+		uint32_t u = 0u;
+		std::memcpy(&u, &f, sizeof(u));
+		return u;
+	};
+
+	/* 1. Built-in WeightFormat::Fitq registration + kMaxEntries saturation (6 built-in + 10 custom = 16, 17th => -ENOSPC) */
+	{
+		HipQuantRegistry r;
+		const HipQuantOps *found = r.find(WeightFormat::Fitq);
+		CHECK(found != nullptr);
+		CHECK_EQ_STR(found->name, "fitq");
+		CHECK(r.supports_grouped_moe(WeightFormat::Fitq));
+
+		auto noop_load  = [](void *, void *, HipQuantGetFn, const HipQuantDeviceOps *) { return 0; };
+		auto noop_reset = [](void *, const HipQuantDeviceOps *) {};
+		auto noop_val   = [](const WeightBundle &, uint32_t, uint32_t, bool) { return 0; };
+		auto noop_emb   = [](const void *, const HipQuantLaunchCtx &, const HipWeight &, void *, void *,
+				     uint32_t, uint32_t, int32_t) { return 0; };
+		auto noop_mm    = [](const void *, const HipQuantLaunchCtx &, void *, uint32_t, const HipWeight &,
+				     void *, void *) { return 0; };
+		auto noop_gu    = [](const void *, const HipQuantLaunchCtx &, void *, const HipExpertWeight &,
+				     const HipExpertWeight &, bool, void *, void *, uint32_t, uint32_t, uint32_t,
+				     uint32_t, uint32_t, uint32_t) { return 0; };
+		auto noop_dn    = [](const void *, const HipQuantLaunchCtx &, void *, const HipExpertWeight &,
+				     void *, void *, void *, uint32_t, uint32_t, uint32_t, uint32_t,
+				     uint32_t, uint32_t) { return 0; };
+		auto make_custom = [&](WeightFormat fmt, const char *nm) {
+			HipQuantOps o{};
+			o.format = fmt;
+			o.name   = nm;
+			o.load_functions     = noop_load;
+			o.reset              = noop_reset;
+			o.validate_bundle    = noop_val;
+			o.launch_embed       = noop_emb;
+			o.launch_matmul      = noop_mm;
+			o.launch_moe_gate_up = noop_gu;
+			o.launch_moe_down    = noop_dn;
+			return o;
+		};
+		int dummy_st = 0;
+		for (uint32_t s = 0u; s < 10u; s++) {
+			CHECK(r.register_ops(make_custom(static_cast<WeightFormat>(91u + s), "custom_slot"), &dummy_st) == 0);
+		}
+		CHECK(r.register_ops(make_custom(static_cast<WeightFormat>(110u), "custom_overflow"), &dummy_st) == -ENOSPC);
+	}
+
+	/* 2. Symbol order + lazy prepare_format scratch allocation + partial-failure rollback + zero-leak reset() */
+	FakeDevCtx        dev_ctx{};
+	HipQuantDeviceOps dev_ops{&dev_ctx, fake_alloc_upload, fake_free_dev, fake_alloc_dev};
+	FitqCapture       cap{};
+	HipQuantRegistry  reg;
+	MockLoader        loader;
+
+	CHECK(reg.load_functions(&loader, mock_get_fn, &dev_ops) == 0);
+	CHECK(loader.names.size() == kSymTotal);
+	/* Only EXL3 pre-allocates at load_functions(); FITQ allocates lazily on prepare_format(Fitq) via alloc_dev */
+	CHECK(dev_ctx.allocs == 1 && dev_ctx.dev_allocs == 0 && dev_ctx.frees == 0);
+	CHECK(reg.prepare_format(WeightFormat::Fitq) == 0);
+	CHECK(dev_ctx.allocs == 2 && dev_ctx.dev_allocs == 1 && dev_ctx.frees == 0);
+	/* Second prepare_format is idempotent; Unknown returns -ENOTSUP; GgmlBlock (null hook) returns 0 */
+	CHECK(reg.prepare_format(WeightFormat::Fitq) == 0);
+	CHECK(reg.prepare_format(WeightFormat::Unknown) == -ENOTSUP);
+	CHECK(reg.prepare_format(WeightFormat::GgmlBlock) == 0);
+	CHECK(dev_ctx.allocs == 2 && dev_ctx.dev_allocs == 1 && dev_ctx.frees == 0);
+	/* HipQuantDeviceOps symmetry checks with alloc_dev */
+	{
+		HipQuantRegistry  reg_sym;
+		MockLoader        lsym;
+		FakeDevCtx        sctx{};
+		HipQuantDeviceOps bad_dev_only{&sctx, nullptr, nullptr, fake_alloc_dev};
+		CHECK(reg_sym.load_functions(&lsym, mock_get_fn, &bad_dev_only) == -EINVAL);
+		lsym.names.clear();
+		HipQuantDeviceOps ok_dev_only{&sctx, nullptr, fake_free_dev, fake_alloc_dev};
+		CHECK(reg_sym.load_functions(&lsym, mock_get_fn, &ok_dev_only) == 0);
+		CHECK(sctx.allocs == 0 && sctx.dev_allocs == 0);
+		CHECK(reg_sym.prepare_format(WeightFormat::Fitq) == 0);
+		CHECK(sctx.allocs == 1 && sctx.dev_allocs == 1);
+		reg_sym.reset();
+		CHECK(sctx.frees == 1);
+	}
+	for (size_t i = 0u; i < 16u; i++) {
+		CHECK_EQ_STR(loader.names[kSymFitq + i], kFitqSymbols[i]);
+		for (size_t j = 0u; j < i; j++)
+			CHECK(loader.names[kSymFitq + i] != loader.names[kSymFitq + j]);
+	}
+
+	auto make_fitq_packed = [&](uint32_t K, uint32_t R, FitqCode code,
+				    uint32_t ri_log2, uint32_t ro_log2,
+				    bool has_si, bool has_so) -> HipWeight {
+		const FitqCodeSpec *sp = fitq_code_spec(code);
+		const uint32_t      W  = sp ? sp->W : 32u;
+		HipWeight           w{};
+		w.format       = WeightFormat::Fitq;
+		w.type         = GgmlType::Unknown;
+		w.bits         = sp ? sp->bits_half / 2u : 4u;
+		w.format_flags = fitq_pack_flags(FitqKind::Packed, code, ri_log2, ro_log2, has_si, has_so, false);
+		w.format_meta[0] = fitq_pack_meta0(f32_bits(0.5f), W);
+		w.n_planes     = fitq_expected_n_planes(w.format_flags);
+		w.K            = K;
+		w.R            = R;
+		w.plane_layouts[0] = PlaneLayout::Tiled2D;
+		w.plane_dtypes[0]  = PlaneDtype::U32;
+		w.tile_r[0]        = 16u;
+		w.tile_k[0]        = 16u;
+		w.row_bytes[0]     = (K / 16u) * W * 4u;
+		w.plane_bytes[0]   = static_cast<size_t>(R / 16u) * w.row_bytes[0];
+		w.bufs[0]          = fptr(0x1000u);
+		w.plane_layouts[1] = PlaneLayout::OutputVec;
+		w.plane_dtypes[1]  = PlaneDtype::F16;
+		w.tile_r[1]        = 1u;
+		w.tile_k[1]        = 1u;
+		w.row_bytes[1]     = 2u;
+		w.plane_bytes[1]   = static_cast<size_t>(R) * 2u;
+		w.bufs[1]          = fptr(0x2000u);
+		const uint32_t si = fitq_sign_in_plane(w.format_flags);
+		if (si < kMaxWeightPlanes) {
+			w.plane_layouts[si] = PlaneLayout::InputVec;
+			w.plane_dtypes[si]  = PlaneDtype::U32;
+			w.tile_r[si]        = 1u;
+			w.tile_k[si]        = 1u;
+			w.plane_bytes[si]   = ((static_cast<size_t>(K) + 31u) / 32u) * 4u;
+			w.bufs[si]          = fptr(0x3000u);
+		}
+		const uint32_t so = fitq_out_signs_plane(w.format_flags);
+		if (so < kMaxWeightPlanes) {
+			w.plane_layouts[so] = PlaneLayout::Tiled2D;
+			w.plane_dtypes[so]  = PlaneDtype::U32;
+			w.tile_r[so]        = 32u;
+			w.tile_k[so]        = 1u;
+			w.row_bytes[so]     = 4u;
+			w.plane_bytes[so]   = ((static_cast<size_t>(R) + 31u) / 32u) * 4u;
+			w.bufs[so]          = fptr(0x4000u);
+		}
+		return w;
+	};
+	auto make_fitq_exp = [&](uint32_t K, uint32_t R, FitqKind kind, FitqCode code,
+				 uint32_t ri_log2, uint32_t ro_log2,
+				 bool has_si, bool has_so, bool mixed, uint32_t E) -> HipExpertWeight {
+		HipExpertWeight ew{};
+		ew.format   = WeightFormat::Fitq;
+		ew.K        = K;
+		ew.R        = R;
+		ew.n_local  = E;
+		ew.format_flags = fitq_pack_flags(kind, code, ri_log2, ro_log2, has_si, has_so, mixed);
+		ew.n_planes = fitq_expected_n_planes(ew.format_flags);
+		if (mixed) {
+			ew.plane_layouts[0] = PlaneLayout::OpaqueBlob;
+			ew.plane_dtypes[0]  = PlaneDtype::U8;
+			ew.tile_r[0]        = 1u;
+			ew.tile_k[0]        = 1u;
+			ew.expert_stride[0] = 64u + ((R / 16u) * (K / 16u) * 48u * 4u);
+			ew.plane_bytes[0]   = static_cast<size_t>(ew.expert_stride[0]) * E;
+			ew.bufs[0]          = fptr(0x5000u);
+		} else if (kind == FitqKind::Packed) {
+			const FitqCodeSpec *sp = fitq_code_spec(code);
+			const uint32_t      W  = sp ? sp->W : 32u;
+			ew.bits             = sp ? sp->bits_half / 2u : 4u;
+			ew.format_meta[0]   = fitq_pack_meta0(f32_bits(0.5f), W);
+			ew.plane_layouts[0] = PlaneLayout::Tiled2D;
+			ew.plane_dtypes[0]  = PlaneDtype::U32;
+			ew.tile_r[0]        = 16u;
+			ew.tile_k[0]        = 16u;
+			ew.row_bytes[0]     = (K / 16u) * W * 4u;
+			ew.expert_stride[0] = static_cast<uint64_t>(R / 16u) * ew.row_bytes[0];
+			ew.plane_bytes[0]   = static_cast<size_t>(ew.expert_stride[0]) * E;
+			ew.bufs[0]          = fptr(0x5000u);
+		} else {
+			ew.bits             = 8u;
+			ew.format_meta[0]   = fitq_pack_meta0(f32_bits(1.0f), 0u);
+			ew.plane_layouts[0] = PlaneLayout::RowMajor;
+			ew.plane_dtypes[0]  = PlaneDtype::U8;
+			ew.tile_r[0]        = 1u;
+			ew.tile_k[0]        = 1u;
+			ew.row_bytes[0]     = K;
+			ew.expert_stride[0] = static_cast<uint64_t>(R) * K;
+			ew.plane_bytes[0]   = static_cast<size_t>(ew.expert_stride[0]) * E;
+			ew.bufs[0]          = fptr(0x5000u);
+		}
+		ew.plane_layouts[1] = PlaneLayout::OutputVec;
+		ew.plane_dtypes[1]  = PlaneDtype::F16;
+		ew.tile_r[1]        = 1u;
+		ew.tile_k[1]        = 1u;
+		ew.row_bytes[1]     = 2u;
+		ew.expert_stride[1] = static_cast<uint64_t>(R) * 2u;
+		ew.plane_bytes[1]   = static_cast<size_t>(ew.expert_stride[1]) * E;
+		ew.bufs[1]          = fptr(0x6000u);
+		const uint32_t si = fitq_sign_in_plane(ew.format_flags);
+		if (si < kMaxWeightPlanes) {
+			ew.plane_layouts[si] = PlaneLayout::InputVec;
+			ew.plane_dtypes[si]  = PlaneDtype::U32;
+			ew.tile_r[si]        = 1u;
+			ew.tile_k[si]        = 1u;
+			ew.expert_stride[si] = ((static_cast<uint64_t>(K) + 31u) / 32u) * 4u;
+			ew.plane_bytes[si]   = static_cast<size_t>(ew.expert_stride[si]) * E;
+			ew.bufs[si]          = fptr(0x7000u);
+		}
+		const uint32_t so = fitq_out_signs_plane(ew.format_flags);
+		if (so < kMaxWeightPlanes) {
+			ew.plane_layouts[so] = PlaneLayout::Tiled2D;
+			ew.plane_dtypes[so]  = PlaneDtype::U32;
+			ew.tile_r[so]        = 32u;
+			ew.tile_k[so]        = 1u;
+			ew.row_bytes[so]     = 4u;
+			ew.expert_stride[so] = ((static_cast<uint64_t>(R) + 31u) / 32u) * 4u;
+			ew.plane_bytes[so]   = static_cast<size_t>(ew.expert_stride[so]) * E;
+			ew.bufs[so]          = fptr(0x8000u);
+		}
+		return ew;
+	};
+
+	HipQuantLaunchCtx lc{};
+	lc.ctx           = &cap;
+	lc.launch_kernel = fitq_capture_launch;
+	lc.dummy_buf     = fptr(0xDEAD0000u);
+	lc.matmul_path   = MatmulPath::Auto;
+
+	auto fitq_unloaded = [&](HipQuantRegistry &r) -> bool {
+		cap.launches.clear();
+		HipWeight       w   = make_fitq_packed(64u, 64u, FitqCode::T4, 0u, 0u, false, false);
+		HipWeight       emb = make_fitq_packed(64u, 64u, FitqCode::T4, 0u, 0u, false, false);
+		emb.format_flags     = fitq_pack_flags(FitqKind::Int8Row, FitqCode::None, 0u, 0u, false, false, false);
+		emb.format_meta[0]   = fitq_pack_meta0(f32_bits(1.0f), 0u);
+		emb.plane_layouts[0] = PlaneLayout::RowMajor;
+		emb.plane_dtypes[0]  = PlaneDtype::U8;
+		emb.tile_r[0]        = 1u;
+		emb.tile_k[0]        = 1u;
+		emb.row_bytes[0]     = 64u;
+		emb.plane_bytes[0]   = 64u * 64u;
+		HipExpertWeight fe = make_fitq_exp(64u, 64u, FitqKind::Packed, FitqCode::T4, 0u, 0u, false, false, false, 4u);
+		bool ok = true;
+		ok = ok && r.launch_embed(lc, emb, fptr(0xA000u), fptr(0xB000u), 1u, 64u, -1) < 0;
+		ok = ok && r.launch_matmul(lc, fptr(0xA000u), 1u, w, nullptr, fptr(0xB000u)) < 0;
+		ok = ok && r.launch_moe_gate_up(lc, fptr(0xA000u), fe, fe, false, fptr(0xC000u), fptr(0xD000u),
+						1u, 64u, 64u, 2u, 0u, 4u) < 0;
+		ok = ok && r.launch_moe_down(lc, fptr(0xD000u), fe, fptr(0xC000u), fptr(0xE000u), fptr(0xF000u),
+					     1u, 64u, 64u, 2u, 0u, 4u) < 0;
+		ok = ok && r.launch_moe_grouped_gate_up(lc, fptr(0xA000u), fe, fe, false, fptr(0xC000u),
+							fptr(0xD000u), fptr(0xE000u), 8u, 64u, 64u) == -EINVAL;
+		ok = ok && r.launch_moe_grouped_down(lc, fptr(0xD000u), fe, fptr(0xC000u), fptr(0xE000u),
+						     fptr(0xF000u), 8u, 64u, 64u) == -EINVAL;
+		ok = ok && !r.supports_grouped_moe_layer(fe, fe, false, fe);
+		return ok && cap.launches.empty();
+	};
+
+	for (size_t slot = kSymFitq; slot < kSymTotal; slot++) {
+		HipQuantRegistry r;
+		MockLoader       fl;
+		fl.fail_at = static_cast<int>(slot);
+		CHECK(r.load_functions(&fl, mock_get_fn, nullptr) == -ENOENT);
+		CHECK(fl.names.size() == slot);
+		CHECK(fitq_unloaded(r));
+	}
+
+	/* Direct hip_fitq_quant_ops() handler rollback + zero-leak state */
+	{
+		const HipQuantOps &ops = hip_fitq_quant_ops();
+		auto fitq_empty = [](const FitqHipState &s) -> bool {
+			return !s.fn_rotate_in && !s.fn_rotate_out && !s.fn_embed_int8row &&
+			       !s.fn_embed_packedrow && !s.fn_gemv && !s.fn_wmma &&
+			       !s.fn_rotate_in_moe && !s.fn_moe_gu_gemv && !s.fn_moe_gu &&
+			       !s.fn_moe_down_gemv && !s.fn_moe_down &&
+			       !s.fn_rotate_in_grouped && !s.fn_moe_grouped_gu_wmma &&
+			       !s.fn_moe_grouped_gu_epilogue && !s.fn_moe_grouped_down_wmma &&
+			       !s.fn_rotate_out_grouped && !s.fn_moe_grouped_down_acc_i32 &&
+			       !s.fn_wmma_a8 && !s.fn_moe_grouped_gu_wmma_a8 && !s.fn_moe_grouped_down_wmma_a8 &&
+			       !s.scratch_dev && s.scratch_bytes == 0u && !s.has_dev_ops;
+		};
+		FitqHipState st{};
+		MockLoader   ok;
+		CHECK(ops.load_functions(&st, &ok, mock_get_fn, nullptr) == 0);
+		CHECK(ok.names.size() == 20u);
+		for (size_t i = 0u; i < 17u; i++)
+			CHECK_EQ_STR(ok.names[i], kFitqSymbols[i]);
+		for (size_t i = 0u; i < 3u; i++)
+			CHECK_EQ_STR(ok.names[17u + i], kFitqA8Symbols[i]);
+		auto handle = [](uintptr_t i) -> hipFunction_t { return reinterpret_cast<hipFunction_t>(i); };
+		CHECK(st.fn_wmma_a8 == handle(18u));
+		CHECK(st.fn_moe_grouped_gu_wmma_a8 == handle(19u));
+		CHECK(st.fn_moe_grouped_down_wmma_a8 == handle(20u));
+		for (int slot = 0; slot < 17; slot++) {
+			MockLoader fl;
+			fl.fail_at = slot;
+			CHECK(ops.load_functions(&st, &fl, mock_get_fn, nullptr) == -ENOENT);
+			CHECK(fitq_empty(st));
+		}
+		/* The INT8-activation group is mandatory: a missing `_a8` symbol fails the load like any base symbol */
+		for (int slot = 17; slot < 20; slot++) {
+			MockLoader   fl;
+			FitqHipState again = st;
+			fl.fail_at         = slot;
+			CHECK(ops.load_functions(&again, &fl, mock_get_fn, nullptr) == -ENOENT);
+			CHECK(fl.names.size() == static_cast<size_t>(slot));
+			CHECK(fitq_empty(again));
+		}
+		ops.reset(&st, nullptr);
+		CHECK(fitq_empty(st));
+	}
+
+	cap.loader = &loader;
+
+	/* 3. validate_bundle coverage (Packed, Plain8, Int8Row, PackedRow, mixed-expert MoE + negative cases) */
+	{
+		auto make_plane = [](PlaneDtype dt, PlaneLayout lo, uint16_t tr, uint16_t tk,
+				     uint32_t rb, uint64_t nb, uint64_t es) -> WeightPlane {
+			WeightPlane p{};
+			p.dtype         = dt;
+			p.layout        = lo;
+			p.tile_r        = tr;
+			p.tile_k        = tk;
+			p.row_bytes     = rb;
+			p.nbytes        = static_cast<size_t>(nb);
+			p.expert_stride = es;
+			return p;
+		};
+		auto make_wb_packed = [&](uint32_t K, uint32_t R, FitqCode code,
+					  uint32_t ri_log2, uint32_t ro_log2,
+					  bool has_si, bool has_so, uint32_t E, bool is_exp) -> WeightBundle {
+			const FitqCodeSpec *sp = fitq_code_spec(code);
+			const uint32_t      W  = sp->W;
+			WeightBundle wb{};
+			wb.format        = WeightFormat::Fitq;
+			wb.ggml_type     = GgmlType::Unknown;
+			wb.materialized  = false;
+			wb.bits          = sp->bits_half / 2u;
+			wb.format_flags  = fitq_pack_flags(FitqKind::Packed, code, ri_log2, ro_log2, has_si, has_so, false);
+			wb.format_meta[0] = fitq_pack_meta0(f32_bits(0.5f), W);
+			wb.n_planes      = fitq_expected_n_planes(wb.format_flags);
+			const uint32_t rb = (K / 16u) * W * 4u;
+			const uint64_t p0_exp = static_cast<uint64_t>(R / 16u) * rb;
+			wb.planes[0] = make_plane(PlaneDtype::U32, PlaneLayout::Tiled2D, 16u, 16u, rb,
+						  p0_exp * (is_exp ? E : 1u), is_exp ? p0_exp : 0u);
+			const uint64_t p1_exp = static_cast<uint64_t>(R) * 2u;
+			wb.planes[1] = make_plane(PlaneDtype::F16, PlaneLayout::OutputVec, 1u, 1u, 2u,
+						  p1_exp * (is_exp ? E : 1u), is_exp ? p1_exp : 0u);
+			const uint32_t si = fitq_sign_in_plane(wb.format_flags);
+			if (si < kMaxWeightPlanes) {
+				const uint64_t sb = ((static_cast<uint64_t>(K) + 31u) / 32u) * 4u;
+				wb.planes[si] = make_plane(PlaneDtype::U32, PlaneLayout::InputVec, 1u, 1u, 0u,
+							   sb * (is_exp ? E : 1u), is_exp ? sb : 0u);
+			}
+			const uint32_t so = fitq_out_signs_plane(wb.format_flags);
+			if (so < kMaxWeightPlanes) {
+				const uint64_t ob = ((static_cast<uint64_t>(R) + 31u) / 32u) * 4u;
+				wb.planes[so] = make_plane(PlaneDtype::U32, PlaneLayout::Tiled2D, 32u, 1u, 4u,
+							   ob * (is_exp ? E : 1u), is_exp ? ob : 0u);
+			}
+			return wb;
+		};
+
+		/* Valid Packed (both unrotated and fully signed/rotated dense & MoE) */
+		CHECK(reg.validate_bundle(make_wb_packed(64u, 32u, FitqCode::T4, 0u, 0u, false, false, 1u, false),
+					  64u, 32u, false) == 0);
+		CHECK(reg.validate_bundle(make_wb_packed(128u, 64u, FitqCode::T3p5, 7u, 5u, true, true, 4u, true),
+					  128u, 64u, true) == 0);
+
+		/* Valid Plain8 (rot_in=64 with sign_in, rot_out=1 without out_signs) */
+		{
+			WeightBundle pl{};
+			pl.format         = WeightFormat::Fitq;
+			pl.materialized   = false;
+			pl.bits           = 8u;
+			pl.format_flags   = fitq_pack_flags(FitqKind::Plain8, FitqCode::None, 6u, 0u, true, false, false);
+			pl.format_meta[0] = fitq_pack_meta0(f32_bits(1.0f), 0u);
+			pl.n_planes       = 3u;
+			pl.planes[0]      = make_plane(PlaneDtype::U8, PlaneLayout::RowMajor, 1u, 1u, 64u, 64u * 32u, 0u);
+			pl.planes[1]      = make_plane(PlaneDtype::F16, PlaneLayout::OutputVec, 1u, 1u, 2u, 32u * 2u, 0u);
+			pl.planes[2]      = make_plane(PlaneDtype::U32, PlaneLayout::InputVec, 1u, 1u, 0u, 8u, 0u);
+			CHECK(reg.validate_bundle(pl, 64u, 32u, false) == 0);
+		}
+
+		/* Valid Int8Row & PackedRow (dense only; rejected for is_expert=true) */
+		{
+			WeightBundle i8{};
+			i8.format         = WeightFormat::Fitq;
+			i8.materialized   = false;
+			i8.bits           = 8u;
+			i8.format_flags   = fitq_pack_flags(FitqKind::Int8Row, FitqCode::None, 0u, 0u, false, false, false);
+			i8.format_meta[0] = fitq_pack_meta0(f32_bits(1.0f), 0u);
+			i8.n_planes       = 2u;
+			i8.planes[0]      = make_plane(PlaneDtype::U8, PlaneLayout::RowMajor, 1u, 1u, 96u, 96u * 12u, 0u);
+			i8.planes[1]      = make_plane(PlaneDtype::F16, PlaneLayout::OutputVec, 1u, 1u, 2u, 12u * 2u, 0u);
+			CHECK(reg.validate_bundle(i8, 96u, 12u, false) == 0);
+			CHECK(reg.validate_bundle(i8, 96u, 12u, true) == -EINVAL);
+
+			const FitqCodeSpec *sp = fitq_code_spec(FitqCode::T4);
+			const uint32_t      S  = fitq_packedrow_row_words(*sp, 64u);
+			WeightBundle        pr{};
+			pr.format         = WeightFormat::Fitq;
+			pr.materialized   = false;
+			pr.bits           = sp->bits_half / 2u;
+			pr.format_flags   = fitq_pack_flags(FitqKind::PackedRow, FitqCode::T4, 0u, 0u, false, false, false);
+			pr.format_meta[0] = fitq_pack_meta0(f32_bits(0.5f), S);
+			pr.n_planes       = 2u;
+			pr.planes[0]      = make_plane(PlaneDtype::U32, PlaneLayout::RowMajor, 1u, 1u, S * 4u,
+						       static_cast<uint64_t>(S) * 4u * 10u, 0u);
+			pr.planes[1]      = make_plane(PlaneDtype::F16, PlaneLayout::OutputVec, 1u, 1u, 2u, 10u * 2u, 0u);
+			CHECK(reg.validate_bundle(pr, 64u, 10u, false) == 0);
+			CHECK(reg.validate_bundle(pr, 64u, 10u, true) == -EINVAL);
+		}
+
+		/* Valid MixedExpert 3D MoE */
+		{
+			WeightBundle mx{};
+			mx.format       = WeightFormat::Fitq;
+			mx.materialized = false;
+			mx.format_flags = fitq_pack_flags(FitqKind::Packed, FitqCode::None, 0u, 0u, true, true, true);
+			mx.n_planes     = 4u;
+			const uint64_t exp_stride0 = 64u + 16u * 48u * 4u;
+			mx.planes[0] = make_plane(PlaneDtype::U8, PlaneLayout::OpaqueBlob, 1u, 1u, 0u,
+						  exp_stride0 * 4u, exp_stride0);
+			mx.planes[1] = make_plane(PlaneDtype::F16, PlaneLayout::OutputVec, 1u, 1u, 2u, 64u * 2u * 4u, 128u);
+			mx.planes[2] = make_plane(PlaneDtype::U32, PlaneLayout::InputVec, 1u, 1u, 0u, 8u * 4u, 8u);
+			mx.planes[3] = make_plane(PlaneDtype::U32, PlaneLayout::Tiled2D, 32u, 1u, 4u, 8u * 4u, 8u);
+			CHECK(reg.validate_bundle(mx, 64u, 64u, true) == 0);
+			CHECK(reg.validate_bundle(mx, 64u, 64u, false) == -EINVAL);
+		}
+
+		/* Invalid geometry, flags, non-zero tile_row_phase */
+		WeightBundle bad = make_wb_packed(64u, 32u, FitqCode::T4, 6u, 5u, true, true, 1u, false);
+		CHECK(reg.validate_bundle(bad, 48u, 32u, false) == -EINVAL); /* K=48 not divisible by rot_in=64 */
+		bad = make_wb_packed(64u, 32u, FitqCode::T4, 0u, 0u, false, false, 1u, false);
+		bad.planes[0].tile_row_phase = 1u;
+		CHECK(reg.validate_bundle(bad, 64u, 32u, false) == -EINVAL);
+		bad.planes[0].tile_row_phase = 0u;
+		bad.format_flags |= (1u << 16);
+		CHECK(reg.validate_bundle(bad, 64u, 32u, false) == -EINVAL);
+	}
+
+	/* 4. Embeddings: Int8Row + PackedRow (token_ids buffer & single_tok_id fast path), -ENOTSUP for Packed/Plain8 */
+	{
+		HipWeight emb_i8{};
+		emb_i8.format         = WeightFormat::Fitq;
+		emb_i8.type           = GgmlType::Unknown;
+		emb_i8.bits           = 8u;
+		emb_i8.format_flags   = fitq_pack_flags(FitqKind::Int8Row, FitqCode::None, 0u, 0u, false, false, false);
+		emb_i8.format_meta[0] = fitq_pack_meta0(f32_bits(1.0f), 0u);
+		emb_i8.n_planes       = 2u;
+		emb_i8.K              = 512u;
+		emb_i8.R              = 1000u;
+		emb_i8.plane_layouts[0] = PlaneLayout::RowMajor;
+		emb_i8.plane_dtypes[0]  = PlaneDtype::U8;
+		emb_i8.tile_r[0]        = 1u;
+		emb_i8.tile_k[0]        = 1u;
+		emb_i8.row_bytes[0]     = 512u;
+		emb_i8.plane_bytes[0]   = 512u * 1000u;
+		emb_i8.bufs[0]          = fptr(0x11000u);
+		emb_i8.plane_layouts[1] = PlaneLayout::OutputVec;
+		emb_i8.plane_dtypes[1]  = PlaneDtype::F16;
+		emb_i8.tile_r[1]        = 1u;
+		emb_i8.tile_k[1]        = 1u;
+		emb_i8.row_bytes[1]     = 2u;
+		emb_i8.plane_bytes[1]   = 1000u * 2u;
+		emb_i8.bufs[1]          = fptr(0x12000u);
+
+		cap.launches.clear();
+		CHECK(reg.launch_embed(lc, emb_i8, fptr(0xA000u), fptr(0xB000u), 3u, 512u, -1) == 0);
+		CHECK(cap.launches.size() == 1u);
+		CHECK_EQ_STR(cap.launches[0].name, "embed_lookup_fitq_int8row");
+		CHECK(cap.launches[0].gx == 2u && cap.launches[0].gy == 3u && cap.launches[0].bx == 256u);
+		CHECK(cap.launches[0].args == std::vector<uint64_t>({
+			uptr(0xA000u), uptr(0x11000u), uptr(0x12000u), uptr(0xB000u),
+			3u, 512u, 1000u, 512u, static_cast<uint32_t>(-1),
+		}));
+
+		/* single_tok_id >= 0 fast path with nullptr token_ids */
+		cap.launches.clear();
+		CHECK(reg.launch_embed(lc, emb_i8, nullptr, fptr(0xB000u), 1u, 512u, 42) == 0);
+		CHECK(cap.launches.size() == 1u);
+		CHECK(cap.launches[0].args[0] == uptr(0xDEAD0000u));
+		CHECK(cap.launches[0].args[8] == 42u);
+
+		/* PackedRow */
+		const FitqCodeSpec *sp  = fitq_code_spec(FitqCode::T4);
+		const uint32_t      S   = fitq_packedrow_row_words(*sp, 256u);
+		HipWeight           emb_pr = emb_i8;
+		emb_pr.bits             = sp->bits_half / 2u;
+		emb_pr.format_flags     = fitq_pack_flags(FitqKind::PackedRow, FitqCode::T4, 0u, 0u, false, false, false);
+		emb_pr.format_meta[0]   = fitq_pack_meta0(f32_bits(0.5f), S);
+		emb_pr.K                = 256u;
+		emb_pr.plane_dtypes[0]  = PlaneDtype::U32;
+		emb_pr.row_bytes[0]     = S * 4u;
+		emb_pr.plane_bytes[0]   = static_cast<size_t>(S) * 4u * 1000u;
+
+		cap.launches.clear();
+		CHECK(reg.launch_embed(lc, emb_pr, nullptr, fptr(0xB000u), 1u, 256u, 7) == 0);
+		CHECK(cap.launches.size() == 1u);
+		CHECK_EQ_STR(cap.launches[0].name, "embed_lookup_fitq_packedrow");
+		CHECK(cap.launches[0].gx == 1u && cap.launches[0].gy == 1u && cap.launches[0].bx == 64u);
+		CHECK(cap.launches[0].args == std::vector<uint64_t>({
+			uptr(0xDEAD0000u), uptr(0x11000u), uptr(0x12000u), uptr(0xB000u),
+			1u, 256u, 1000u, S, static_cast<uint32_t>(FitqCode::T4), f32_bits(0.5f), 7u,
+		}));
+
+		/* Packed and Plain8 embeddings return -ENOTSUP */
+		HipWeight w_pk = make_fitq_packed(64u, 112u, FitqCode::T4, 0u, 0u, false, false);
+		HipWeight w_p8 = emb_i8;
+		w_p8.K = 64u;
+		w_p8.R = 64u;
+		w_p8.row_bytes[0]   = 64u;
+		w_p8.plane_bytes[0] = 64u * 64u;
+		w_p8.plane_bytes[1] = 64u * 2u;
+		w_p8.format_flags   = fitq_pack_flags(FitqKind::Plain8, FitqCode::None, 0u, 0u, false, false, false);
+		CHECK(reg.launch_embed(lc, w_pk, fptr(0xA000u), fptr(0xB000u), 1u, 64u, -1) == -ENOTSUP);
+		CHECK(reg.launch_embed(lc, w_p8, fptr(0xA000u), fptr(0xB000u), 1u, 64u, -1) == -ENOTSUP);
+	}
+
+	/* 5. Matmul routing (unrotated, rotated, Scalar/Wmma/Auto/Mpp, phase-16 split, Plain8/Int8Row/PackedRow, fixed scratch & chunking) */
+	{
+		/* 5a. Unrotated Packed (rot_in=1, rot_out=1): 0 hot-path scratch allocs, direct matmul_fitq_gemv */
+		HipWeight w0 = make_fitq_packed(64u, 128u, FitqCode::T4, 0u, 0u, false, false);
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(lc, fptr(0x21000u), 1u, w0, nullptr, fptr(0x22000u)) == 0);
+		CHECK(dev_ctx.allocs == 2 && dev_ctx.frees == 0);
+		CHECK(cap.launches.size() == 1u);
+		CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_gemv");
+		CHECK(cap.launches[0].gx == 8u && cap.launches[0].gy == 1u && cap.launches[0].bx == 128u);
+		CHECK(cap.launches[0].args[11] == 1u); /* rot_out = 1 */
+		CHECK(cap.launches[0].args[14] == 0u); /* has_bias = 0 */
+
+		/* 5a2. Small-K high-grid Packed (K=64 <= 512, gx=256 >= 256): adaptive 1-wave (bx=32) */
+		{
+			HipWeight w_hi = make_fitq_packed(64u, 4096u, FitqCode::T4, 0u, 0u, false, false);
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 1u, w_hi, nullptr, fptr(0x22000u)) == 0);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_gemv");
+			CHECK(cap.launches[0].gx == 256u && cap.launches[0].gy == 1u && cap.launches[0].bx == 32u);
+		}
+
+		/* 5b. Unrotated n_tokens >= 8 Auto -> matmul_fitq_wmma (no fitq_rotate_out); Mpp -> -ENOTSUP; Scalar -> GEMV */
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(lc, fptr(0x21000u), 8u, w0, fptr(0x23000u), fptr(0x22000u)) == 0);
+		CHECK(cap.launches.size() == 1u);
+		CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_wmma");
+		CHECK(cap.launches[0].gx == 2u && cap.launches[0].gy == 1u && cap.launches[0].bx == 128u);
+		CHECK(cap.launches[0].args[3] == uptr(0x23000u)); /* bias */
+		CHECK(cap.launches[0].args[14] == 1u);            /* has_bias = 1 */
+
+		HipQuantLaunchCtx lc_mpp = lc;
+		lc_mpp.matmul_path = MatmulPath::Mpp;
+		CHECK(reg.launch_matmul(lc_mpp, fptr(0x21000u), 8u, w0, nullptr, fptr(0x22000u)) == -ENOTSUP);
+		/* Mpp for < kWmmaMinTokens falls through to GEMV */
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(lc_mpp, fptr(0x21000u), 4u, w0, nullptr, fptr(0x22000u)) == 0);
+		CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_gemv");
+
+		HipQuantLaunchCtx lc_scalar = lc;
+		lc_scalar.matmul_path = MatmulPath::Scalar;
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(lc_scalar, fptr(0x21000u), 16u, w0, nullptr, fptr(0x22000u)) == 0);
+		CHECK(cap.launches.size() == 1u);
+		CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_gemv");
+		CHECK(cap.launches[0].gy == 16u);
+
+		/* 5b1. --fast-prefill picks the INT8-activation kernel only for prompt-sized batches (>= kFastPrefillMinTokens
+		 *      rows); speculative-verify, batched-decode and decode shapes keep FP16 / GEMV */
+		{
+			HipQuantLaunchCtx lc_fast = lc;
+			lc_fast.fast_prefill_min_tokens = kFastPrefillMinTokens;
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc_fast, fptr(0x21000u), kFastPrefillMinTokens, w0, fptr(0x23000u), fptr(0x22000u)) == 0);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_wmma_a8");
+			CHECK(cap.launches[0].args[3] == uptr(0x23000u) && cap.launches[0].args[14] == 1u);
+			for (uint32_t n : {kFastPrefillMinTokens - 1u, 17u, 8u}) {
+				cap.launches.clear();
+				CHECK(reg.launch_matmul(lc_fast, fptr(0x21000u), n, w0, nullptr, fptr(0x22000u)) == 0);
+				CHECK(cap.launches.size() == 1u);
+				CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_wmma");
+			}
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc_fast, fptr(0x21000u), 4u, w0, nullptr, fptr(0x22000u)) == 0);
+			CHECK_EQ_STR(cap.launches[0].name, "matmul_fitq_gemv");
+		}
+
+		/* 5b2. Plain8, Int8Row, and PackedRow dense matmul dispatch */
+		{
+			HipWeight wp8{};
+			wp8.format         = WeightFormat::Fitq;
+			wp8.bits           = 8u;
+			wp8.format_flags   = fitq_pack_flags(FitqKind::Plain8, FitqCode::None, 0u, 0u, false, false, false);
+			wp8.format_meta[0] = fitq_pack_meta0(f32_bits(1.0f), 0u);
+			wp8.n_planes       = 2u;
+			wp8.K              = 64u;
+			wp8.R              = 32u;
+			wp8.plane_layouts[0] = PlaneLayout::RowMajor;
+			wp8.plane_dtypes[0]  = PlaneDtype::U8;
+			wp8.row_bytes[0]     = 64u;
+			wp8.plane_bytes[0]   = 64u * 32u;
+			wp8.bufs[0]          = fptr(0x24000u);
+			wp8.plane_layouts[1] = PlaneLayout::OutputVec;
+			wp8.plane_dtypes[1]  = PlaneDtype::F16;
+			wp8.row_bytes[1]     = 2u;
+			wp8.plane_bytes[1]   = 32u * 2u;
+			wp8.bufs[1]          = fptr(0x25000u);
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 1u, wp8, nullptr, fptr(0x22000u)) == 0);
+			CHECK(cap.launches.size() == 1u && cap.launches[0].name == "matmul_fitq_gemv" &&
+			      cap.launches[0].gx == 2u && cap.launches[0].bx == 128u &&
+			      cap.launches[0].args[9] == static_cast<uint32_t>(FitqKind::Plain8));
+
+			HipWeight wi8 = wp8;
+			wi8.format_flags = fitq_pack_flags(FitqKind::Int8Row, FitqCode::None, 0u, 0u, false, false, false);
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 8u, wi8, nullptr, fptr(0x22000u)) == 0);
+			CHECK(cap.launches.size() == 1u && cap.launches[0].name == "matmul_fitq_wmma" &&
+			      cap.launches[0].args[9] == static_cast<uint32_t>(FitqKind::Int8Row));
+
+			const FitqCodeSpec *sp3 = fitq_code_spec(FitqCode::T3p5);
+			const uint32_t      S3  = fitq_packedrow_row_words(*sp3, 64u);
+			HipWeight           wpr = wp8;
+			wpr.bits             = sp3->bits_half / 2u;
+			wpr.format_flags     = fitq_pack_flags(FitqKind::PackedRow, FitqCode::T3p5, 0u, 0u, false, false, false);
+			wpr.format_meta[0]   = fitq_pack_meta0(f32_bits(0.5f), S3);
+			wpr.plane_dtypes[0]  = PlaneDtype::U32;
+			wpr.row_bytes[0]     = S3 * 4u;
+			wpr.plane_bytes[0]   = static_cast<size_t>(S3) * 4u * 32u;
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 1u, wpr, nullptr, fptr(0x22000u)) == 0);
+			CHECK(cap.launches.size() == 1u && cap.launches[0].args[9] == static_cast<uint32_t>(FitqKind::PackedRow));
+		}
+
+		/* 5b3. Dynamic LDS sizing for rot_in=256 and rot_in=4096 + fitq_max_mixed_rot_in() + n_tokens=100 single chunk */
+		{
+			CHECK(fitq_max_mixed_rot_in(5120u) == 1024u);
+			CHECK(fitq_max_mixed_rot_in(640u) == 128u);
+
+			HipWeight w256 = make_fitq_packed(512u, 64u, FitqCode::T4, 8u, 0u, true, false);
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 1u, w256, nullptr, fptr(0x22000u)) == 0);
+			CHECK(cap.launches.size() == 2u && cap.launches[0].name == "fitq_rotate_in");
+			CHECK(cap.launches[0].gx == 2u && cap.launches[0].bx == 64u && cap.launches[0].shared == 256u * 4u);
+
+			HipWeight w4096 = make_fitq_packed(4096u, 64u, FitqCode::T4, 12u, 0u, true, false);
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 1u, w4096, nullptr, fptr(0x22000u)) == 0);
+			CHECK(cap.launches.size() == 2u && cap.launches[0].name == "fitq_rotate_in");
+			CHECK(cap.launches[0].gx == 1u && cap.launches[0].bx == 256u && cap.launches[0].shared == 4096u * 4u);
+
+			/* n_tokens=100 fits in 16 MiB scratch at K=512 (max_toks=8192) -> single WMMA chunk (no 64+36 split) */
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 100u, w256, nullptr, fptr(0x22000u)) == 0);
+			CHECK(cap.launches.size() == 2u);
+			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in");
+			CHECK(cap.launches[0].gy == 100u);
+			CHECK_EQ_STR(cap.launches[1].name, "matmul_fitq_wmma");
+			CHECK(cap.launches[1].gy == 2u);
+		}
+
+		/* 5c. Rotated (rot_in=64, rot_out=32, sign_in + out_signs): uses fixed scratch (0 hot-path allocs/frees) */
+		HipWeight wr = make_fitq_packed(128u, 64u, FitqCode::T5, 6u, 5u, true, true);
+
+		/* Without dev_ops or when alloc_upload fails during load_functions: unrotated works, rotated => -ENOMEM */
+		{
+			const HipQuantOps &ops = hip_fitq_quant_ops();
+			FitqHipState       no_dev_st{};
+			MockLoader         nl;
+			CHECK(ops.load_functions(&no_dev_st, &nl, mock_get_fn, nullptr) == 0);
+			CHECK(ops.launch_matmul(&no_dev_st, lc, fptr(0x21000u), 1u, w0, nullptr, fptr(0x22000u)) == 0);
+			CHECK(ops.launch_matmul(&no_dev_st, lc, fptr(0x21000u), 1u, wr, nullptr, fptr(0x22000u)) == -ENOMEM);
+			ops.reset(&no_dev_st, nullptr);
+
+			FakeDevCtx        fail_ctx{};
+			fail_ctx.fail_alloc = true;
+			HipQuantDeviceOps fail_ops{&fail_ctx, fake_alloc_upload, fake_free_dev, fake_alloc_dev};
+			MockLoader        fl2;
+			CHECK(ops.load_functions(&no_dev_st, &fl2, mock_get_fn, &fail_ops) == 0);
+			CHECK(ops.prepare_format(&no_dev_st, &fail_ops) == -ENOMEM);
+			CHECK(no_dev_st.scratch_dev == nullptr && no_dev_st.scratch_bytes == 0u);
+			CHECK(ops.launch_matmul(&no_dev_st, lc, fptr(0x21000u), 1u, w0, nullptr, fptr(0x22000u)) == 0);
+			CHECK(ops.launch_matmul(&no_dev_st, lc, fptr(0x21000u), 1u, wr, nullptr, fptr(0x22000u)) == -ENOMEM);
+			CHECK(fail_ctx.allocs == 0 && fail_ctx.frees == 0);
+			ops.reset(&no_dev_st, &fail_ops);
+
+			/* Fallback to alloc_upload when alloc_dev is null */
+			FakeDevCtx        fb_ctx{};
+			HipQuantDeviceOps fb_ops{&fb_ctx, fake_alloc_upload, fake_free_dev, nullptr};
+			MockLoader        fl3;
+			CHECK(ops.load_functions(&no_dev_st, &fl3, mock_get_fn, &fb_ops) == 0);
+			CHECK(fb_ctx.allocs == 0);
+			CHECK(ops.prepare_format(&no_dev_st, &fb_ops) == 0);
+			CHECK(fb_ctx.allocs == 1 && fb_ctx.dev_allocs == 0 && no_dev_st.scratch_dev != nullptr);
+			ops.reset(&no_dev_st, &fb_ops);
+			CHECK(fb_ctx.frees == 1);
+		}
+
+		/* 5c2. Row-split 2D matrix with rot_out=16 and out_signs tile_row_phase=16 (both GEMV and WMMA+rotate_out) */
+		{
+			HipWeight w_ph = make_fitq_packed(64u, 16u, FitqCode::T4, 6u, 4u, true, true);
+			const uint32_t so = fitq_out_signs_plane(w_ph.format_flags);
+			w_ph.tile_row_phase[so] = 16u; /* phase=16, R=16 -> ceil((16+16)/32)*4 = 4 bytes */
+			w_ph.plane_bytes[so]    = 4u;
+
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 1u, w_ph, nullptr, fptr(0x22000u)) == 0);
+			CHECK(cap.launches.size() == 3u);
+			CHECK_EQ_STR(cap.launches[1].name, "matmul_fitq_gemv");
+			CHECK_EQ_STR(cap.launches[2].name, "fitq_rotate_out");
+			CHECK(cap.launches[2].args[7] == 16u); /* out_signs_phase == 16 */
+
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 8u, w_ph, fptr(0x23000u), fptr(0x22000u)) == 0);
+			CHECK(cap.launches.size() == 3u);
+			CHECK_EQ_STR(cap.launches[2].name, "fitq_rotate_out");
+			CHECK(cap.launches[2].args[7] == 16u); /* out_signs_phase == 16 */
+
+			/* Non-zero phase on plane 0 is still rejected by fitq_validate_bundle */
+			HipWeight w_bad_ph = w_ph;
+			w_bad_ph.tile_row_phase[0] = 1u;
+			CHECK(reg.launch_matmul(lc, fptr(0x21000u), 1u, w_bad_ph, nullptr, fptr(0x22000u)) == -EINVAL);
+		}
+
+		/* Decode (n_tokens=2): fitq_rotate_in -> matmul_fitq_gemv (gx=R/16=4, bx=128) -> fitq_rotate_out */
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(lc, fptr(0x21000u), 2u, wr, nullptr, fptr(0x22000u)) == 0);
+		CHECK(dev_ctx.allocs == 2 && dev_ctx.frees == 0); /* fixed scratch reused: 0 hot-path allocs */
+		CHECK(cap.launches.size() == 3u);
+		CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in");
+		CHECK(cap.launches[0].gx == 1u && cap.launches[0].gy == 2u && cap.launches[0].bx == 32u);
+		CHECK(cap.launches[0].args[6] == 1u); /* has_sign_in */
+		const uint64_t fixed_scratch_ptr = cap.launches[0].args[2];
+		CHECK_EQ_STR(cap.launches[1].name, "matmul_fitq_gemv");
+		CHECK(cap.launches[1].gx == 4u && cap.launches[1].gy == 2u && cap.launches[1].bx == 128u);
+		CHECK(cap.launches[1].args[11] == 32u); /* rot_out */
+		CHECK(cap.launches[1].args[14] == 0u);  /* has_bias */
+		CHECK_EQ_STR(cap.launches[2].name, "fitq_rotate_out");
+		CHECK(cap.launches[2].gx == 1u && cap.launches[2].gy == 2u && cap.launches[2].bx == 32u);
+		/* Prefill (n_tokens=16): reuses exact same fixed scratch pointer (HIP Graph pointer invariance) */
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(lc, fptr(0x21000u), 16u, wr, fptr(0x23000u), fptr(0x22000u)) == 0);
+		CHECK(dev_ctx.allocs == 2 && dev_ctx.frees == 0);
+		CHECK(cap.launches.size() == 3u);
+		CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in");
+		CHECK(cap.launches[0].args[2] == fixed_scratch_ptr);
+		CHECK_EQ_STR(cap.launches[1].name, "matmul_fitq_wmma");
+		CHECK(cap.launches[1].args[11] == 32u); /* rot_out=32 tells matmul_fitq_wmma to defer bias */
+		CHECK(cap.launches[1].args[14] == 1u);
+		CHECK_EQ_STR(cap.launches[2].name, "fitq_rotate_out");
+		CHECK(cap.launches[2].gx == 1u && cap.launches[2].gy == 16u && cap.launches[2].bx == 32u);
+		CHECK(cap.launches[2].args[2] == uptr(0x23000u)); /* bias applied in rotate_out */
+		CHECK(cap.launches[2].args[5] == 32u);            /* rot_out */
+		CHECK(cap.launches[2].args[6] == 1u);             /* has_bias */
+		CHECK(cap.launches[2].args[7] == 0u);             /* out_signs_phase */
+
+		/* 5d. Token chunking when n_tokens * K * 4 > 16 MiB:
+		 * K=16384 => 64 KiB/token => chunk_cap = 256; n_tokens=512 splits into 2 chunks x 3 kernels = 6 launches */
+		HipWeight w_big = make_fitq_packed(16384u, 128u, FitqCode::T4, 6u, 5u, true, true);
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(lc, fptr(0x30000000u), 512u, w_big, nullptr, fptr(0x40000000u)) == 0);
+		CHECK(dev_ctx.allocs == 2 && dev_ctx.frees == 0); /* zero reallocation during chunking */
+		CHECK(cap.launches.size() == 6u);
+		CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in");
+		CHECK(cap.launches[0].args[2] == fixed_scratch_ptr);
+		CHECK_EQ_STR(cap.launches[1].name, "matmul_fitq_wmma");
+		CHECK_EQ_STR(cap.launches[2].name, "fitq_rotate_out");
+		CHECK_EQ_STR(cap.launches[3].name, "fitq_rotate_in");
+		CHECK(cap.launches[3].args[2] == fixed_scratch_ptr);
+		CHECK_EQ_STR(cap.launches[4].name, "matmul_fitq_wmma");
+		CHECK_EQ_STR(cap.launches[5].name, "fitq_rotate_out");
+		/* Chunk 0 starts at X+0, Y+0 with 256 tokens; Chunk 1 offsets X by 256*16384*4 and Y by 256*128*4 */
+		CHECK(cap.launches[0].args[0] == uptr(0x30000000u));
+		CHECK(cap.launches[0].args[3] == 256u);
+		CHECK(cap.launches[3].args[0] == uptr(0x30000000u) + 256ull * 16384ull * 4ull);
+		CHECK(cap.launches[3].args[3] == 256u);
+		CHECK(cap.launches[5].args[0] == uptr(0x40000000u) + 256ull * 128ull * 4ull);
+	}
+
+	/* 6. MoE Gate+Up & Down (uniform unrotated, uniform rotated fused & separate, mixed-expert) */
+	{
+		/* 6a. Uniform unrotated (rot_in=1): 0 extra rotation launches */
+		HipExpertWeight eg = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::T4, 0u, 0u, false, false, false, 4u);
+		HipExpertWeight empty_up{};
+		empty_up.format = WeightFormat::Unknown;
+
+		HipExpertWeight eg_fused = make_fitq_exp(128u, 256u, FitqKind::Packed, FitqCode::T4, 0u, 0u, false, false, false, 4u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), eg_fused, empty_up, true,
+					     fptr(0x60000u), fptr(0x70000u),
+					     2u, 128u, 128u, 2u, 0u, 4u) == 0);
+		CHECK(cap.launches.size() == 2u);
+		CHECK_EQ_STR(cap.launches[0].name, "moe_gate_up_gemv_fitq");
+		CHECK(cap.launches[0].gx == 16u && cap.launches[0].gy == 4u && cap.launches[0].bx == 128u);
+		CHECK(cap.launches[0].args[18] == 1u); /* fused_gate_up = 1 */
+		CHECK(cap.launches[0].args[28] == 1u); /* x_is_per_token = 1 */
+		CHECK_EQ_STR(cap.launches[1].name, "moe_gate_up_swiglu_fitq");
+		CHECK(cap.launches[1].gx == 1u && cap.launches[1].gy == 4u && cap.launches[1].bx == 32u);
+		CHECK(cap.launches[1].args[17] == 1u); /* fused_gate_up = 1 */
+
+		HipExpertWeight ed = make_fitq_exp(128u, 128u, FitqKind::Plain8, FitqCode::None, 0u, 0u, false, false, false, 4u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_down(lc, fptr(0x70000u), ed, fptr(0x60000u), fptr(0x80000u), fptr(0x90000u),
+					  2u, 128u, 128u, 2u, 0u, 4u) == 0);
+		CHECK(cap.launches.size() == 2u);
+		CHECK_EQ_STR(cap.launches[0].name, "moe_down_gemv_fitq");
+		CHECK(cap.launches[0].gx == 8u && cap.launches[0].gy == 4u && cap.launches[0].bx == 128u);
+		CHECK(cap.launches[0].args[18] == 1u); /* act_is_global_tk = 1 */
+		CHECK_EQ_STR(cap.launches[1].name, "moe_down_weighted_reduce_fitq");
+		CHECK(cap.launches[1].gx == 1u && cap.launches[1].gy == 2u && cap.launches[1].bx == 32u);
+
+		/* 6a2. Small-K high-grid MoE down (K=512 <= 512, gx=128, gy=8 -> 1024 >= 256): adaptive 1-wave (bx=32) */
+		{
+			HipExpertWeight ed_hi = make_fitq_exp(512u, 2048u, FitqKind::Packed, FitqCode::T4, 0u, 0u, false, false, false, 8u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_down(lc, fptr(0x70000u), ed_hi, fptr(0x60000u), fptr(0x80000u), fptr(0x90000u),
+						  1u, 2048u, 512u, 8u, 0u, 8u) == 0);
+			CHECK(cap.launches.size() == 2u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_down_gemv_fitq");
+			CHECK(cap.launches[0].gx == 128u && cap.launches[0].gy == 8u && cap.launches[0].bx == 32u);
+		}
+		/* 6b. Uniform rotated fused (rot_in=64, rot_out=32): rotate_in_moe -> gemv -> swiglu epilogue */
+		HipExpertWeight eg_rot = make_fitq_exp(128u, 256u, FitqKind::Packed, FitqCode::T4, 6u, 5u, true, true, false, 4u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
+					     fptr(0x60000u), fptr(0x70000u),
+					     2u, 128u, 128u, 2u, 0u, 4u) == 0);
+		CHECK(cap.launches.size() == 3u);
+		CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_moe");
+		CHECK(cap.launches[0].gx == 1u && cap.launches[0].gy == 4u && cap.launches[0].bx == 32u);
+		CHECK(cap.launches[0].args[14] == 0u); /* is_mixed = 0 */
+		CHECK_EQ_STR(cap.launches[1].name, "moe_gate_up_gemv_fitq");
+		CHECK(cap.launches[1].args[27] == 0u); /* up_x_elem_offset = 0 (shared) */
+		CHECK(cap.launches[1].args[28] == 0u); /* x_is_per_token = 0 */
+		CHECK_EQ_STR(cap.launches[2].name, "moe_gate_up_swiglu_fitq");
+		CHECK(cap.launches[2].args[17] == 1u); /* fused = 1 */
+
+		/* 6c. Separate rotated gate & up with distinct sign_in -> 2 rotate_in_moe + gemv + swiglu */
+		HipExpertWeight g_sep = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::T4, 6u, 0u, true, false, false, 4u);
+		HipExpertWeight u_sep = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::T5, 7u, 0u, true, false, false, 4u);
+		u_sep.bufs[2] = fptr(0x7500u); /* different sign_in plane */
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), g_sep, u_sep, false,
+					     fptr(0x60000u), fptr(0x70000u),
+					     2u, 128u, 128u, 2u, 0u, 4u) == 0);
+		CHECK(cap.launches.size() == 4u);
+		CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_moe");
+		CHECK(cap.launches[0].args[16] == 0u);
+		CHECK_EQ_STR(cap.launches[1].name, "fitq_rotate_in_moe");
+		CHECK(cap.launches[1].args[16] == 2u * 2u * 128u); /* up_x_elem_offset */
+		CHECK_EQ_STR(cap.launches[2].name, "moe_gate_up_gemv_fitq");
+		CHECK(cap.launches[2].args[18] == 0u); /* fused = 0 */
+		CHECK(cap.launches[2].args[27] == 2u * 2u * 128u);
+		CHECK_EQ_STR(cap.launches[3].name, "moe_gate_up_swiglu_fitq");
+		CHECK(cap.launches[3].args[17] == 0u); /* fused = 0 */
+
+		/* 6c2. Separate rotated gate & up SHARING sign_in (share_rot == true -> 1 rotate launch, up_off == 0) */
+		{
+			HipExpertWeight u_shared = g_sep; /* identical rot_in, bufs[si], expert_stride[si] */
+			cap.launches.clear();
+			CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), g_sep, u_shared, false,
+						     fptr(0x60000u), fptr(0x70000u),
+						     2u, 128u, 128u, 2u, 0u, 4u) == 0);
+			CHECK(cap.launches.size() == 3u);
+			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_moe");
+			CHECK_EQ_STR(cap.launches[1].name, "moe_gate_up_gemv_fitq");
+			CHECK(cap.launches[1].args[27] == 0u); /* shared rotated scratch */
+			CHECK_EQ_STR(cap.launches[2].name, "moe_gate_up_swiglu_fitq");
+		}
+
+		/* 6d. Mixed-expert MoE gate+up & down (rotated + unrotated zero-rotate fast path) */
+		HipExpertWeight mx_g = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::None, 0u, 0u, true, true, true, 4u);
+		HipExpertWeight mx_u = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::None, 0u, 0u, true, true, true, 4u);
+		mx_u.bufs[2] = fptr(0x7900u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), mx_g, mx_u, false,
+					     fptr(0x60000u), fptr(0x70000u),
+					     2u, 128u, 128u, 2u, 0u, 4u) == 0);
+		CHECK(cap.launches.size() == 4u);
+		CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_moe");
+		CHECK(cap.launches[0].gx == 1u && cap.launches[0].args[14] == 1u); /* is_mixed = 1, grid_x = 1 */
+		CHECK_EQ_STR(cap.launches[1].name, "fitq_rotate_in_moe");
+		CHECK(cap.launches[1].gx == 1u && cap.launches[1].args[14] == 1u);
+		CHECK_EQ_STR(cap.launches[2].name, "moe_gate_up_gemv_fitq");
+		CHECK_EQ_STR(cap.launches[3].name, "moe_gate_up_swiglu_fitq");
+
+		HipExpertWeight mx_d = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::None, 0u, 0u, true, false, true, 4u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_down(lc, fptr(0x70000u), mx_d, fptr(0x60000u), fptr(0x80000u), fptr(0x90000u),
+					  2u, 128u, 128u, 2u, 0u, 4u) == 0);
+		CHECK(cap.launches.size() == 3u);
+		CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_moe");
+		CHECK(cap.launches[0].gx == 1u && cap.launches[0].args[14] == 1u); /* is_mixed */
+		CHECK(cap.launches[0].args[15] == 1u); /* input_is_per_slot = 1 */
+		CHECK_EQ_STR(cap.launches[1].name, "moe_down_gemv_fitq");
+		CHECK(cap.launches[1].args[18] == 0u); /* act_is_global_tk = 0 */
+		CHECK_EQ_STR(cap.launches[2].name, "moe_down_weighted_reduce_fitq");
+
+		/* Unrotated mixed-expert (has_si == false) bypasses fitq_rotate_in_moe;
+		 * mixed-expert K=640 (max_mixed_rot_in=128 -> shared=0) vs K=5120 (max_mixed_rot_in=1024 -> shared=4096). */
+		{
+			HipExpertWeight mx_k640 =
+				make_fitq_exp(640u, 256u, FitqKind::Packed, FitqCode::None, 0u, 0u, true, false, true, 4u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), mx_k640, empty_up, true,
+						     fptr(0x60000u), fptr(0x70000u),
+						     1u, 640u, 128u, 2u, 0u, 4u) == 0);
+			CHECK(cap.launches[0].name == "fitq_rotate_in_moe" && cap.launches[0].shared == 0u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), mx_k640, empty_up, true,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     2u, 640u, 128u, 16u) == 0);
+			CHECK(cap.launches[0].name == "fitq_rotate_in_grouped" && cap.launches[0].shared == 0u);
+
+			HipExpertWeight mx_k5120 =
+				make_fitq_exp(5120u, 256u, FitqKind::Packed, FitqCode::None, 0u, 0u, true, false, true, 4u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), mx_k5120, empty_up, true,
+						     fptr(0x60000u), fptr(0x70000u),
+						     1u, 5120u, 128u, 2u, 0u, 4u) == 0);
+			CHECK(cap.launches[0].name == "fitq_rotate_in_moe" && cap.launches[0].shared == 1024u * 4u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), mx_k5120, empty_up, true,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     2u, 5120u, 128u, 16u) == 0);
+			CHECK(cap.launches[0].name == "fitq_rotate_in_grouped" && cap.launches[0].shared == 1024u * 4u);
+		}
+		{
+			HipExpertWeight mx_unrot_gu =
+				make_fitq_exp(128u, 256u, FitqKind::Packed, FitqCode::None, 0u, 0u, false, true, true, 4u);
+			HipExpertWeight mx_unrot_dn =
+				make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::None, 0u, 0u, false, true, true, 4u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), mx_unrot_gu, empty_up, true,
+						     fptr(0x60000u), fptr(0x70000u),
+						     2u, 128u, 128u, 2u, 0u, 4u) == 0);
+			CHECK(cap.launches.size() == 2u && cap.launches[0].name == "moe_gate_up_gemv_fitq" &&
+			      cap.launches[0].args[28] == 1u && /* x_is_per_token = 1 */
+			      cap.launches[1].name == "moe_gate_up_swiglu_fitq");
+
+			cap.launches.clear();
+			CHECK(reg.launch_moe_down(lc, fptr(0x70000u), mx_unrot_dn, fptr(0x60000u), fptr(0x80000u),
+						  fptr(0x90000u), 2u, 128u, 128u, 2u, 0u, 4u) == 0);
+			CHECK(cap.launches.size() == 2u && cap.launches[0].name == "moe_down_gemv_fitq" &&
+			      cap.launches[0].args[18] == 1u && /* act_is_global_tk = 1 */
+			      cap.launches[1].name == "moe_down_weighted_reduce_fitq");
+		}
+
+		/* 6e. MoE token chunking over fixed 16 MiB scratch + top_k==0 & invalid exp_start/exp_end */
+		{
+			/* K=4096, R=128, top_k=8, fused (halves=1) => per_tok = 128 KiB rot + 8 KiB raw = 136 KiB
+			 * => chunk_cap = (16 MiB - 256 B) / 136 KiB = 120; 160 tokens => 2 chunks x 3 kernels = 6 launches */
+			HipExpertWeight eg_big =
+				make_fitq_exp(4096u, 256u, FitqKind::Packed, FitqCode::T4, 6u, 5u, true, true, false, 4u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), eg_big, empty_up, true,
+						     fptr(0x60000u), fptr(0x70000u),
+						     160u, 4096u, 128u, 8u, 0u, 4u) == 0);
+			CHECK(cap.launches.size() == 6u); /* 2 chunks x (rotate_in_moe + gemv + swiglu) */
+			CHECK(cap.launches[0].args[7] == 120u && cap.launches[0].args[10] == 0u);   /* chunk=120, tok_off=0 */
+			CHECK(cap.launches[3].args[7] == 40u  && cap.launches[3].args[10] == 120u); /* chunk=40, tok_off=120 */
+
+			/* top_k == 0 or exp_start == exp_end on down zeros directly without scratch; bad exp range => -EINVAL */
+			cap.launches.clear();
+			CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
+						     fptr(0x60000u), fptr(0x70000u),
+						     2u, 128u, 128u, 0u, 0u, 4u) == 0);
+			CHECK(cap.launches.empty());
+			CHECK(reg.launch_moe_down(lc, fptr(0x70000u), mx_d, fptr(0x60000u), fptr(0x80000u),
+						  fptr(0x90000u), 2u, 128u, 128u, 0u, 0u, 4u) == 0);
+			CHECK(cap.launches.size() == 1u && cap.launches[0].name == "moe_down_weighted_reduce_fitq");
+			cap.launches.clear();
+			CHECK(reg.launch_moe_down(lc, fptr(0x70000u), mx_d, fptr(0x60000u), fptr(0x80000u),
+						  fptr(0x90000u), 2u, 128u, 128u, 2u, 2u, 2u) == 0);
+			CHECK(cap.launches.size() == 1u && cap.launches[0].name == "moe_down_weighted_reduce_fitq");
+			/* Verify exp_start == exp_end succeeds even without scratch allocation */
+			{
+				const HipQuantOps &ops = hip_fitq_quant_ops();
+				FitqHipState       ns{};
+				MockLoader         nl;
+				CHECK(ops.load_functions(&ns, &nl, mock_get_fn, nullptr) == 0);
+				cap.launches.clear();
+				CHECK(ops.launch_moe_down(&ns, lc, fptr(0x70000u), mx_d, fptr(0x60000u),
+							  fptr(0x80000u), fptr(0x90000u),
+							  2u, 128u, 128u, 2u, 2u, 2u) == 0);
+				CHECK(cap.launches.size() == 1u);
+				ops.reset(&ns, nullptr);
+			}
+			CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
+						     fptr(0x60000u), fptr(0x70000u),
+						     2u, 128u, 128u, 2u, 5u, 4u) == -EINVAL);
+			CHECK(reg.launch_moe_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
+						     fptr(0x60000u), fptr(0x70000u),
+						     2u, 128u, 128u, 2u, 0u, 5u) == -EINVAL);
+			CHECK(reg.launch_moe_down(lc, fptr(0x70000u), mx_d, fptr(0x60000u), fptr(0x80000u),
+						  fptr(0x90000u), 2u, 128u, 128u, 2u, 0u, 5u) == -EINVAL);
+		}
+
+		/* 6f. Token-grouped MoE prefill (WMMA): supports_grouped_moe_layer, uniform + mixed dispatch,
+		 * fused seam-crossing (R % 256 != 0) & scratch-exceeded -ENOTSUP fallback */
+		CHECK(reg.supports_grouped_moe_layer(eg_rot, empty_up, true, mx_d, 64u));
+		CHECK(reg.supports_grouped_moe_layer(mx_g, mx_u, false, mx_d, 64u));
+		/* Oversized max_sorted_rows vetoed up front by supports_grouped_moe_layer (both gate_up and down scratch) */
+		CHECK(!reg.supports_grouped_moe_layer(eg_rot, empty_up, true, mx_d, 65536u));
+		CHECK(!reg.supports_grouped_moe_layer(eg, eg, false, mx_d, 65536u));
+		/* Separate unrotated gate/up + unrotated down needs zero scratch -> supported even with no scratch */
+		{
+			const HipQuantOps &ops = hip_fitq_quant_ops();
+			FitqHipState       ns{};
+			MockLoader         nl;
+			CHECK(ops.load_functions(&ns, &nl, mock_get_fn, nullptr) == 0);
+			CHECK(ops.supports_grouped_moe_layer(&ns, eg, eg, false, ed, 64u));
+			CHECK(!ops.supports_grouped_moe_layer(&ns, eg_rot, empty_up, true, ed, 64u));
+			ops.reset(&ns, nullptr);
+		}
+		{
+			HipExpertWeight eg_seam = make_fitq_exp(128u, 96u, FitqKind::Packed, FitqCode::T4, 6u, 5u, true, true, false, 4u);
+			HipExpertWeight ed_seam = make_fitq_exp(48u, 128u, FitqKind::Packed, FitqCode::T4, 4u, 5u, true, true, false, 4u);
+			CHECK(!reg.supports_grouped_moe_layer(eg_seam, empty_up, true, ed_seam, 64u));
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_seam, empty_up, true,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     4u, 128u, 48u, 64u) == -ENOTSUP);
+
+			/* Uniform fused rotated grouped gate_up: rotate_in_grouped (gx=min(max_rows,64)) -> wmma -> swiglu epilogue */
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     4u, 128u, 128u, 64u) == 0);
+			CHECK(cap.launches.size() == 3u);
+			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_grouped");
+			CHECK(cap.launches[0].gx == 64u && cap.launches[0].gy == 4u && cap.launches[0].bx == 32u);
+			CHECK(cap.launches[1].gx == 2u && cap.launches[1].gy == 4u && cap.launches[1].bx == 128u);
+			CHECK_EQ_STR(cap.launches[2].name, "moe_grouped_gate_up_swiglu_epilogue_fitq");
+			CHECK(cap.launches[2].gx == 1u && cap.launches[2].gy == 4u && cap.launches[2].bx == 128u);
+
+			/* Small max_sorted_rows=4 -> rot_gx=4 (not oversized); large max_sorted_rows=200 -> rot_gx capped at 64 */
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     2u, 128u, 128u, 4u) == 0);
+			CHECK(cap.launches[0].name == "fitq_rotate_in_grouped" && cap.launches[0].gx == 4u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     8u, 128u, 128u, 200u) == 0);
+			CHECK(cap.launches[0].name == "fitq_rotate_in_grouped" && cap.launches[0].gx == 64u);
+
+			/* Unrotated uniform grouped gate_up: fused SwiGLU skips rotate_in_grouped & epilogue */
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg, eg, false,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     4u, 128u, 128u, 64u) == 0);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_gate_up_fitq_wmma");
+
+			/* Rotated-in / unrotated-out uniform fused grouped gate_up: rotate_in_grouped -> fused WMMA SwiGLU */
+			HipExpertWeight eg_rin_only = make_fitq_exp(128u, 256u, FitqKind::Packed, FitqCode::T4, 6u, 0u, true, false, false, 4u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_rin_only, empty_up, true,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     4u, 128u, 128u, 64u) == 0);
+			CHECK(cap.launches.size() == 2u);
+			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_grouped");
+			CHECK_EQ_STR(cap.launches[1].name, "moe_grouped_gate_up_fitq_wmma");
+
+			/* Mixed rotated grouped down: rotate_in_grouped -> wmma -> rotate_out_grouped */
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_down(lc, fptr(0x70000u), mx_d,
+							  fptr(0x60000u), fptr(0x61000u), fptr(0x80000u),
+							  4u, 128u, 128u, 64u) == 0);
+			CHECK(cap.launches.size() == 3u);
+			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_grouped");
+			CHECK(cap.launches[0].gx == 64u);
+			CHECK_EQ_STR(cap.launches[1].name, "moe_grouped_down_fitq_wmma");
+			CHECK_EQ_STR(cap.launches[2].name, "fitq_rotate_out_grouped");
+
+			/* Separate gate/up with distinct rot_in (!share_rot): two rotate_in_grouped passes + non-zero up_off */
+			HipExpertWeight eg_rot1 = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::T4, 6u, 5u, true, true, false, 4u);
+			HipExpertWeight eu_rot2 = make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::T5, 5u, 4u, true, true, false, 4u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_rot1, eu_rot2, false,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     4u, 128u, 128u, 64u) == 0);
+			CHECK(cap.launches.size() == 4u);
+			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_grouped");
+			CHECK(cap.launches[0].args[11] == 0u);          /* gate out_elem_offset == 0 */
+			CHECK_EQ_STR(cap.launches[1].name, "fitq_rotate_in_grouped");
+			CHECK(cap.launches[1].args[11] == 64u * 128u);  /* up out_elem_offset == max_rows * K */
+			CHECK_EQ_STR(cap.launches[2].name, "moe_grouped_gate_up_fitq_wmma");
+			CHECK(cap.launches[2].args[24] == 64u * 128u);  /* up_x_elem_offset == max_rows * K */
+			CHECK_EQ_STR(cap.launches[3].name, "moe_grouped_gate_up_swiglu_epilogue_fitq");
+
+			/* Scalar and Mpp paths return -ENOTSUP for grouped WMMA */
+			for (MatmulPath bad_path : {MatmulPath::Scalar, MatmulPath::Mpp}) {
+				HipQuantLaunchCtx lc_bad = lc;
+				lc_bad.matmul_path = bad_path;
+				CHECK(reg.launch_moe_grouped_gate_up(lc_bad, fptr(0x50000u), eg_rot, empty_up, true,
+								     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+								     4u, 128u, 128u, 64u) == -ENOTSUP);
+				CHECK(reg.launch_moe_grouped_down(lc_bad, fptr(0x70000u), mx_d,
+								  fptr(0x60000u), fptr(0x61000u), fptr(0x80000u),
+								  4u, 128u, 128u, 64u) == -ENOTSUP);
+			}
+
+			/* Oversized sorted rows exceeding 16 MiB fixed scratch returns -ENOTSUP (per-token fallback) */
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     1024u, 128u, 128u, 65536u) == -ENOTSUP);
+			CHECK(reg.launch_moe_grouped_down(lc, fptr(0x70000u), mx_d,
+							  fptr(0x60000u), fptr(0x61000u), fptr(0x80000u),
+							  1024u, 128u, 128u, 65536u) == -ENOTSUP);
+
+			/*
+			 * Row bound handed to the scheduler (HipQuantRegistry::max_grouped_moe_rows). eg_rot is fused and
+			 * rotated in and out, so SwiGLU cannot fuse: per sorted row one rotated copy plus the raw up
+			 * projection, 128 * 4 B each, inside the 16 MiB scratch less its 255 B alignment reserve. mx_d's
+			 * rotated down input needs 128 * 4 B per row. The launches take the bound as their explicit
+			 * max_sorted_rows and the per-layer veto accepts every row count up to it.
+			 */
+			constexpr uint32_t kUsableScratch = 16u * 1024u * 1024u - 255u;
+			const uint32_t     gu_bound       = reg.max_grouped_moe_rows(eg_rot, empty_up, true, mx_d, 128u, 128u);
+			CHECK(gu_bound == kUsableScratch / (2u * 128u * 4u)); /* 16383 */
+			CHECK(reg.supports_grouped_moe_layer(eg_rot, empty_up, true, mx_d, gu_bound));
+			CHECK(!reg.supports_grouped_moe_layer(eg_rot, empty_up, true, mx_d, 2u * gu_bound));
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     4u, 128u, 128u, gu_bound) == 0);
+			CHECK(reg.launch_moe_grouped_down(lc, fptr(0x70000u), mx_d,
+							  fptr(0x60000u), fptr(0x61000u), fptr(0x80000u),
+							  4u, 128u, 128u, gu_bound) == 0);
+			CHECK(cap.launches.size() == 6u); /* rotate + wmma + epilogue, then rotate + wmma + rotate_out */
+			CHECK(reg.launch_moe_grouped_gate_up(lc, fptr(0x50000u), eg_rot, empty_up, true,
+							     fptr(0x60000u), fptr(0x61000u), fptr(0x70000u),
+							     4u, 128u, 128u, 2u * gu_bound) == -ENOTSUP);
+
+			/* Only the down input rotates here, so the down side sets the bound. */
+			const uint32_t dn_bound = reg.max_grouped_moe_rows(eg, eg, false, mx_d, 128u, 128u);
+			CHECK(dn_bound == kUsableScratch / (128u * 4u)); /* 32767 */
+			CHECK(reg.supports_grouped_moe_layer(eg, eg, false, mx_d, dn_bound));
+			CHECK(!reg.supports_grouped_moe_layer(eg, eg, false, mx_d, 2u * dn_bound));
+			CHECK(reg.launch_moe_grouped_down(lc, fptr(0x70000u), mx_d,
+							  fptr(0x60000u), fptr(0x61000u), fptr(0x80000u),
+							  4u, 128u, 128u, dn_bound) == 0);
+			CHECK(reg.launch_moe_grouped_down(lc, fptr(0x70000u), mx_d,
+							  fptr(0x60000u), fptr(0x61000u), fptr(0x80000u),
+							  4u, 128u, 128u, 2u * dn_bound) == -ENOTSUP);
+
+			/* Nothing rotates through scratch and SwiGLU fuses into the GEMM epilogue: unbounded */
+			CHECK(reg.max_grouped_moe_rows(eg, eg, false, ed, 128u, 128u) == 0u);
+			/* A layer the grouped path vetoes (fused R % 128 != 0) has no bound to report */
+			CHECK(reg.max_grouped_moe_rows(eg_seam, empty_up, true, mx_d, 128u, 48u) == 0u);
+		}
+		CHECK(reg.supports_grouped_moe_layer(eg, eg, false, ed, 64u));
+
+		/*
+		 * 6g. L3-pinned deterministic combine offered through HipQuantLaunchCtx::moe_l3_acc (the backend does so for
+		 * M <= 32 on device-local VRAM slabs). A FITQ down weight takes it only when nothing rotates its output; the
+		 * accumulating kernel writes straight into the slabs (sorted_out is not an argument) and the handler reports
+		 * consumption only after a successful launch. Every other case keeps the sorted_out launch sequence.
+		 */
+		{
+			HipMoeL3AccCtx l3{};
+			l3.acc_i32              = fptr(0xA0000u);
+			l3.ovf_log              = fptr(0xA1000u);
+			l3.ovf_count            = fptr(0xA2000u);
+			l3.sorted_tok_idx       = fptr(0xA3000u);
+			l3.sorted_weights       = fptr(0xA4000u);
+			l3.n_tokens             = 4u;
+			l3.top_k                = 2u;
+			l3.is_device_local_vram = true;
+
+			bool              consumed = false;
+			HipQuantLaunchCtx lc_l3    = lc;
+			lc_l3.moe_l3_acc_consumed  = &consumed;
+			auto grouped_down = [&](const HipExpertWeight &d, const HipMoeL3AccCtx *ctx) -> int {
+				consumed         = false;
+				lc_l3.moe_l3_acc = ctx;
+				cap.launches.clear();
+				return reg.launch_moe_grouped_down(lc_l3, fptr(0x70000u), d, fptr(0x60000u), fptr(0x61000u),
+								   fptr(0x80000u), 4u, 128u, 128u, 64u);
+			};
+
+			/* No context offered: the ordinary launch */
+			CHECK(grouped_down(eg, nullptr) == 0);
+			CHECK(!consumed);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_fitq_wmma");
+
+			/* Not attested as device-local VRAM (host-mapped memory would need PCIe atomics): never taken */
+			l3.is_device_local_vram = false;
+			CHECK(grouped_down(eg, &l3) == 0);
+			CHECK(!consumed);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_fitq_wmma");
+			l3.is_device_local_vram = true;
+
+			/* Unrotated output on device-local VRAM: one accumulating launch. Packed has a centre, Plain8 has none
+			 * (the kernel then gets a_sum == nullptr). */
+			for (const HipExpertWeight *d : {&eg, &ed}) {
+				CHECK(grouped_down(*d, &l3) == 0);
+				CHECK(consumed);
+				CHECK(cap.launches.size() == 1u);
+				const FitqLaunchRec &rec = cap.launches[0];
+				CHECK_EQ_STR(rec.name, "moe_grouped_down_fitq_wmma_acc_i32");
+				CHECK(rec.gx == 2u && rec.gy == 4u && rec.gz == 1u && rec.bx == 128u);
+				CHECK(rec.args.size() == 19u);
+				CHECK(rec.args[0] == uptr(0x70000u)); /* act_rot: sorted_act itself, nothing rotates in */
+				CHECK(rec.args[3] == uptr(0x60000u) && rec.args[4] == uptr(0x61000u)); /* tile_map, tile_count */
+				CHECK(rec.args[5] == uptr(0xA3000u) && rec.args[6] == uptr(0xA4000u)); /* sorted_tok_idx, weights */
+				CHECK(rec.args[7] == uptr(0xA0000u) && rec.args[8] == uptr(0xA1000u) &&
+				      rec.args[9] == uptr(0xA2000u)); /* acc_i32, ovf_log, ovf_count */
+				CHECK(rec.args[12] == 128u && rec.args[13] == 128u && rec.args[14] == 2u); /* K, R, top_k */
+				for (uint64_t a : rec.args)
+					CHECK(a != uptr(0x80000u)); /* sorted_out is never an argument */
+			}
+
+			/* Rotated input, unrotated output: the rotated scratch feeds the accumulating kernel */
+			CHECK(grouped_down(g_sep, &l3) == 0);
+			CHECK(consumed);
+			CHECK(cap.launches.size() == 2u);
+			CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_grouped");
+			CHECK_EQ_STR(cap.launches[1].name, "moe_grouped_down_fitq_wmma_acc_i32");
+			CHECK(cap.launches[1].args[0] == cap.launches[0].args[5] && cap.launches[1].args[0] != uptr(0x70000u));
+
+			/* A rotated output (mixed experts, or a uniform rot_out > 1) still needs sorted_out + rotate_out */
+			HipExpertWeight dn_rot =
+				make_fitq_exp(128u, 128u, FitqKind::Packed, FitqCode::T4, 6u, 5u, true, true, false, 4u);
+			for (const HipExpertWeight *d : {&mx_d, &dn_rot}) {
+				CHECK(grouped_down(*d, &l3) == 0);
+				CHECK(!consumed);
+				CHECK(cap.launches.size() == 3u);
+				CHECK_EQ_STR(cap.launches[0].name, "fitq_rotate_in_grouped");
+				CHECK_EQ_STR(cap.launches[1].name, "moe_grouped_down_fitq_wmma");
+				CHECK_EQ_STR(cap.launches[2].name, "fitq_rotate_out_grouped");
+			}
+
+			/* A missing buffer or top_k == 0 keeps the ordinary launch: the kernel would dereference it */
+			for (int field = 0; field < 6; field++) {
+				HipMoeL3AccCtx bad = l3;
+				switch (field) {
+				case 0: bad.acc_i32        = nullptr; break;
+				case 1: bad.ovf_log        = nullptr; break;
+				case 2: bad.ovf_count      = nullptr; break;
+				case 3: bad.sorted_tok_idx = nullptr; break;
+				case 4: bad.sorted_weights = nullptr; break;
+				default: bad.top_k         = 0u;      break;
+				}
+				CHECK(grouped_down(eg, &bad) == 0);
+				CHECK(!consumed);
+				CHECK(cap.launches.size() == 1u);
+				CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_fitq_wmma");
+			}
+
+			/* A failed accumulating launch is not consumption: the caller must not combine untouched slabs */
+			cap.fail_name = "moe_grouped_down_fitq_wmma_acc_i32";
+			CHECK(grouped_down(eg, &l3) == -EIO);
+			CHECK(!consumed);
+			CHECK(cap.launches.empty());
+			cap.fail_name.clear();
+
+			/* --fast-prefill selects the INT8-activation kernels for prompt-sized forwards only; the default stays on FP16 */
+			lc_l3.fast_prefill_min_tokens = kFastPrefillMinTokens;
+			lc_l3.forward_tokens = kFastPrefillMinTokens - 1u;
+			CHECK(grouped_down(eg, &l3) == 0);
+			CHECK(consumed);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_fitq_wmma_acc_i32");
+			CHECK(grouped_down(eg, nullptr) == 0);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_fitq_wmma");
+			lc_l3.forward_tokens = kFastPrefillMinTokens;
+			CHECK(grouped_down(eg, &l3) == 0);
+			CHECK(consumed);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_fitq_wmma_acc_i32"); /* no INT8 accumulating kernel */
+			CHECK(grouped_down(eg, nullptr) == 0);
+			CHECK(cap.launches.size() == 1u);
+			CHECK_EQ_STR(cap.launches[0].name, "moe_grouped_down_fitq_wmma_a8");
+			lc_l3.fast_prefill_min_tokens = 0u;
+			lc_l3.forward_tokens = 0u;
+		}
+	}
+
+	/* 7. Reloading with live scratch frees existing scratch via its owning dev_ops; final reset leaks zero allocs */
+	{
+		/* Direct cross-context reload: prior scratch freed via original dev_ops, not new dev_ops */
+		const HipQuantOps &ops = hip_fitq_quant_ops();
+		FitqHipState       cross_st{};
+		FakeDevCtx         ctx_a{}, ctx_b{};
+		HipQuantDeviceOps  ops_a{&ctx_a, fake_alloc_upload, fake_free_dev, fake_alloc_dev};
+		HipQuantDeviceOps  ops_b{&ctx_b, fake_alloc_upload, fake_free_dev, fake_alloc_dev};
+		MockLoader         la, lb;
+		CHECK(ops.load_functions(&cross_st, &la, mock_get_fn, &ops_a) == 0);
+		CHECK(ctx_a.allocs == 0 && ctx_a.frees == 0);
+		CHECK(ops.prepare_format(&cross_st, &ops_a) == 0);
+		CHECK(ctx_a.allocs == 1 && ctx_a.dev_allocs == 1 && ctx_a.frees == 0 && ctx_b.allocs == 0);
+		CHECK(ops.load_functions(&cross_st, &lb, mock_get_fn, &ops_b) == 0);
+		CHECK(ctx_a.allocs == 1 && ctx_a.frees == 1 && ctx_b.allocs == 0 && ctx_b.frees == 0);
+		CHECK(ops.prepare_format(&cross_st, &ops_b) == 0);
+		CHECK(ctx_b.allocs == 1 && ctx_b.dev_allocs == 1 && ctx_b.frees == 0);
+		ops.reset(&cross_st, nullptr);
+		CHECK(ctx_b.allocs == 1 && ctx_b.frees == 1);
+
+		loader.names.clear();
+		CHECK(reg.load_functions(&loader, mock_get_fn, &dev_ops) == 0);
+		CHECK(dev_ctx.allocs == 3 && dev_ctx.frees == 2); /* EXL3 re-allocated; FITQ freed & deferred */
+		CHECK(reg.prepare_format(WeightFormat::Fitq) == 0);
+		CHECK(dev_ctx.allocs == 4 && dev_ctx.frees == 2);
+		reg.reset();
+		CHECK(dev_ctx.allocs == 4 && dev_ctx.frees == 4);
+		reg.reset();
+		CHECK(dev_ctx.allocs == 4 && dev_ctx.frees == 4);
+	}
+}
+
+void test_hip_fitq_ple_end_to_end(const std::string &mock_lib_path,
+				  const std::string &hsaco_path,
+				  mock_hip_state *(*get_state)(),
+				  void (*reset_state)())
+{
+	std::printf("[test_hip_fitq_ple_end_to_end]\n");
+
+	/* Build a 1-layer qwen4exp GGUF with ple_hd=32 so PackedRow(T4) (K % 32 == 0) is valid. */
+	TempFile base_tf;
+	write_minimal_qwen4exp_ple_qsa_gguf(base_tf, 64u, 32u);
+	GgufFile base_gguf;
+	ModelConfig cfg{};
+	CHECK(base_gguf.open(base_tf.path) == 0);
+	CHECK(base_gguf.parse_model_config(cfg) == 0);
+	CHECK(cfg.ple_head_dim == 32u);
+
+	const uint32_t K = cfg.ple_head_dim;
+	const uint32_t R = 128u;
+	const FitqCodeSpec *spec = fitq_code_spec(FitqCode::T4);
+	CHECK(spec != nullptr);
+	const uint32_t S = fitq_packedrow_row_words(*spec, K);
+	CHECK(S > 0u);
+
+	/* Construct a valid 2-plane FITQ PackedRow(T4) PLE table + F32 scalar scale = 1.5f. */
+	std::vector<uint8_t> ple_words(static_cast<size_t>(R) * S * 4u, 0u);
+	std::vector<uint8_t> ple_scales(static_cast<size_t>(R) * 2u, 0u);
+	for (uint32_t r = 0u; r < R; r++) {
+		for (uint32_t w = 0u; w < S; w++) {
+			const uint32_t v = 0x5A3C1973u ^ (r * 0x9E3779B9u + w * 17u);
+			std::memcpy(ple_words.data() + (static_cast<size_t>(r) * S + w) * 4u, &v, 4u);
+		}
+		const uint16_t s16 = hip_test_f32_to_f16(0.25f + 0.01f * static_cast<float>(r & 7u));
+		std::memcpy(ple_scales.data() + static_cast<size_t>(r) * 2u, &s16, 2u);
+	}
+	const float ple_scale_val = 1.5f;
+	std::vector<uint8_t> ple_scale_bytes(sizeof(float));
+	std::memcpy(ple_scale_bytes.data(), &ple_scale_val, sizeof(float));
+
+	uint32_t unit_bits = 0u;
+	const float unit_f = 0.5f;
+	std::memcpy(&unit_bits, &unit_f, 4u);
+
+	class FitqPleOverlayStore final : public ModelStore {
+	public:
+		FitqPleOverlayStore(const GgufFile &base,
+				    uint32_t K_in,
+				    uint32_t R_in,
+				    uint32_t S_in,
+				    uint32_t unit_bits_in,
+				    const std::vector<uint8_t> &words,
+				    const std::vector<uint8_t> &scales,
+				    const std::vector<uint8_t> &scalar_scale,
+				    bool corrupt_ple,
+				    bool corrupt_post_mat = false)
+			: base_(base), words_(words), scales_(scales), scalar_scale_(scalar_scale),
+			  corrupt_post_mat_(corrupt_post_mat)
+		{
+			const FitqCodeSpec *sp = fitq_code_spec(FitqCode::T4);
+			ple_tv_.name    = "per_layer_token_embd.weight";
+			ple_tv_.format  = WeightFormat::Fitq;
+			ple_tv_.type    = GgmlType::Unknown;
+			ple_tv_.ndims   = 2u;
+			ple_tv_.dims[0] = K_in;
+			ple_tv_.dims[1] = R_in;
+			ple_tv_.dims[2] = 1u;
+			ple_tv_.dims[3] = 1u;
+			ple_tv_.bundle.format = WeightFormat::Fitq;
+			ple_tv_.bundle.ggml_type = GgmlType::Unknown;
+			ple_tv_.bundle.bits = sp ? (sp->bits_half / 2u) : 4u;
+			ple_tv_.bundle.format_flags = fitq_pack_flags(
+				FitqKind::PackedRow, FitqCode::T4, 0u, 0u, false, false, false);
+			ple_tv_.bundle.format_meta[0] = fitq_pack_meta0(unit_bits_in, corrupt_ple ? (S_in + 1u) : S_in);
+			ple_tv_.bundle.n_planes = 2u;
+			ple_tv_.bundle.materialized = false;
+			ple_tv_.bundle.planes[0].dtype     = PlaneDtype::U32;
+			ple_tv_.bundle.planes[0].layout    = PlaneLayout::RowMajor;
+			ple_tv_.bundle.planes[0].tile_r    = 1u;
+			ple_tv_.bundle.planes[0].tile_k    = 1u;
+			ple_tv_.bundle.planes[0].row_bytes = S_in * 4u;
+			ple_tv_.bundle.planes[0].nbytes    = words_.size();
+			ple_tv_.bundle.planes[1].dtype     = PlaneDtype::F16;
+			ple_tv_.bundle.planes[1].layout    = PlaneLayout::OutputVec;
+			ple_tv_.bundle.planes[1].tile_r    = 1u;
+			ple_tv_.bundle.planes[1].tile_k    = 1u;
+			ple_tv_.bundle.planes[1].row_bytes = 2u;
+			ple_tv_.bundle.planes[1].nbytes    = scales_.size();
+
+			scale_tv_.name    = "per_layer_token_embd.scale";
+			scale_tv_.format  = WeightFormat::GgmlBlock;
+			scale_tv_.type    = GgmlType::F32;
+			scale_tv_.ndims   = 1u;
+			scale_tv_.dims[0] = 1u;
+			scale_tv_.dims[1] = 1u;
+			scale_tv_.dims[2] = 1u;
+			scale_tv_.dims[3] = 1u;
+			scale_tv_.data    = scalar_scale_.data();
+			scale_tv_.nbytes  = scalar_scale_.size();
+			scale_tv_.bundle.format = WeightFormat::GgmlBlock;
+			scale_tv_.bundle.ggml_type = GgmlType::F32;
+			scale_tv_.bundle.n_planes = 1u;
+			scale_tv_.bundle.materialized = true;
+			scale_tv_.bundle.planes[0].data = scalar_scale_.data();
+			scale_tv_.bundle.planes[0].nbytes = scalar_scale_.size();
+			scale_tv_.bundle.planes[0].dtype = PlaneDtype::F32;
+			scale_tv_.bundle.planes[0].layout = PlaneLayout::RowMajor;
+			scale_tv_.bundle.planes[0].row_bytes = 4u;
+		}
+
+		bool is_open() const override { return base_.is_open(); }
+		size_t file_size() const override { return base_.file_size(); }
+		size_t shard_count() const override { return base_.shard_count(); }
+
+		const TensorView *find_tensor(const std::string &name) const override
+		{
+			if (name == "per_layer_token_embd.weight")
+				return &ple_tv_;
+			if (name == "per_layer_token_embd.scale")
+				return &scale_tv_;
+			return base_.find_tensor(name);
+		}
+		void for_each_tensor(
+			const std::function<void(const std::string &, const TensorView &)> &fn) const override
+		{
+			base_.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+				if (name == "per_layer_token_embd.weight")
+					fn(name, ple_tv_);
+				else
+					fn(name, tv);
+			});
+			fn(scale_tv_.name, scale_tv_);
+		}
+		int parse_model_config(ModelConfig &out, std::string *err = nullptr) const override
+		{
+			return base_.parse_model_config(out, err);
+		}
+		int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override
+		{
+			return base_.load_tokenizer(tok, err);
+		}
+		int materialize_tensor(const TensorView &tv,
+				       std::vector<uint8_t> &scratch,
+				       const uint8_t **out_ptr,
+				       size_t *out_nbytes,
+				       std::string *err = nullptr) const override
+		{
+			if (tv.name == "per_layer_token_embd.weight")
+				return -ENOTSUP;
+			if (tv.name == "per_layer_token_embd.scale") {
+				*out_ptr = scalar_scale_.data();
+				*out_nbytes = scalar_scale_.size();
+				return 0;
+			}
+			return base_.materialize_tensor(tv, scratch, out_ptr, out_nbytes, err);
+		}
+		int materialize_bundle(const TensorView &tv,
+				       std::vector<std::vector<uint8_t>> &plane_scratch,
+				       WeightBundle &out,
+				       std::string *err = nullptr) const override
+		{
+			if (tv.name == "per_layer_token_embd.weight") {
+				/* Populate plane_scratch to exercise HipBackend::ple_table_scratch_ lifetime. */
+				plane_scratch.clear();
+				plane_scratch.push_back(words_);
+				plane_scratch.push_back(scales_);
+				out = ple_tv_.bundle;
+				out.materialized = !corrupt_post_mat_;
+				out.planes[0].data = plane_scratch[0].data();
+				out.planes[1].data = plane_scratch[1].data();
+				return 0;
+			}
+			if (tv.name == "per_layer_token_embd.scale") {
+				plane_scratch.clear();
+				out = scale_tv_.bundle;
+				return 0;
+			}
+			return base_.materialize_bundle(tv, plane_scratch, out, err);
+		}
+
+	private:
+		const GgufFile &base_;
+		std::vector<uint8_t> words_;
+		std::vector<uint8_t> scales_;
+		std::vector<uint8_t> scalar_scale_;
+		bool corrupt_post_mat_ = false;
+		TensorView ple_tv_{};
+		TensorView scale_tv_{};
+	};
+
+	/* Negative: malformed pre- and post-materialization FITQ PLE bundles are rejected with zero leaks */
+	reset_state();
+	{
+		FitqPleOverlayStore bad_store(base_gguf, K, R, S, unit_bits,
+					      ple_words, ple_scales, ple_scale_bytes, /*corrupt_ple=*/true);
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(bad_store, cfg, 0u, 1u, true, true) == -EINVAL);
+	}
+	CHECK(get_state()->active_allocs == 0);
+	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
+
+	reset_state();
+	{
+		FitqPleOverlayStore bad_post(base_gguf, K, R, S, unit_bits,
+					     ple_words, ple_scales, ple_scale_bytes,
+					     /*corrupt_ple=*/false, /*corrupt_post_mat=*/true);
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(bad_post, cfg, 0u, 1u, true, true) == -EINVAL);
+	}
+	CHECK(get_state()->active_allocs == 0);
+	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
+
+	/* Positive: FITQ PackedRow(T4) PLE table + scale=1.5f loads, runs single-slot & batched, cleans up */
+	reset_state();
+	{
+		FitqPleOverlayStore store(base_gguf, K, R, S, unit_bits,
+					  ple_words, ple_scales, ple_scale_bytes, /*corrupt_ple=*/false);
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(store, cfg, 0u, 1u, true, true) == 0);
+
+		KvPoolConfig kv_cfg{64u, 2u, 32u, KvCacheType::F16, KvCacheType::F16};
+		CHECK(hip->alloc_state_paged(kv_cfg) == 0);
+
+		mock_hip_state *st = get_state();
+		const int32_t prompt[4] = {3, 5, 7, 9};
+		const int h2d_before = st->h2d_memcpy_count;
+		const size_t h2d_bytes_before = st->h2d_memcpy_bytes;
+		CHECK(hip->set_ple_tokens_slot(0u, prompt, 0u, 4u) == 0);
+		/* set_ple_tokens_slot() gathers from FITQ PackedRow PLE table and uploads 4 * ple_in * 4 bytes H2D */
+		CHECK(st->h2d_memcpy_count > h2d_before);
+		CHECK(st->h2d_memcpy_bytes == h2d_bytes_before + 4u * 4u * K * sizeof(float));
+		CHECK(hip->embed_tokens(prompt, 4u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, 4u) == 0);
+
+		/* Batched decode step with FITQ PLE table */
+		const BatchItem batch[2] = {{0u, 4u}, {1u, 0u}};
+		const int32_t btoks[2] = {11, 13};
+		CHECK(hip->set_ple_tokens_batched(batch, btoks, 2u) == 0);
+		CHECK(hip->embed_tokens(btoks, 2u) == 0);
+		CHECK(hip->run_layer_range_batched(0u, 1u, batch, 2u) == 0);
+	}
+	CHECK(get_state()->active_allocs == 0);
+	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
+
+	/* Sharded FITQ PackedRow PLE (4 shards) + rotated FITQ Packed fused QSA blk.0.indexer.qk_proj.weight */
+	{
+		class ShardedPleFusedQsaStore final : public ModelStore {
+		public:
+			ShardedPleFusedQsaStore(const GgufFile &base,
+						const ModelConfig &mcfg,
+						uint32_t K_in,
+						uint32_t S_in,
+						uint32_t unit_bits_in,
+						const std::vector<uint8_t> &words,
+						const std::vector<uint8_t> &scales,
+						bool skip_shard_2,
+						uint32_t qk_rot_out_log2 = 4u /* rot_out=16 divides 32 and 16 */)
+				: base_(base), skip_shard_2_(skip_shard_2)
+			{
+				const uint32_t shard_rows[4] = {33u, 31u, 35u, 29u};
+				const FitqCodeSpec *sp = fitq_code_spec(FitqCode::T4);
+				uint32_t r_off = 0u;
+				for (uint32_t s = 0u; s < 4u; s++) {
+					const uint32_t nr = shard_rows[s];
+					const size_t w_off = static_cast<size_t>(r_off) * S_in * 4u;
+					const size_t w_len = static_cast<size_t>(nr) * S_in * 4u;
+					const size_t s_off = static_cast<size_t>(r_off) * 2u;
+					const size_t s_len = static_cast<size_t>(nr) * 2u;
+					shard_words_[s].assign(words.begin() + static_cast<ptrdiff_t>(w_off),
+							       words.begin() + static_cast<ptrdiff_t>(w_off + w_len));
+					shard_scales_[s].assign(scales.begin() + static_cast<ptrdiff_t>(s_off),
+								scales.begin() + static_cast<ptrdiff_t>(s_off + s_len));
+					TensorView &tv = shard_tv_[s];
+					tv.name    = "per_layer_token_embd.shard." + std::to_string(s) + ".weight";
+					tv.format  = WeightFormat::Fitq;
+					tv.type    = GgmlType::Unknown;
+					tv.ndims   = 2u;
+					tv.dims[0] = K_in;
+					tv.dims[1] = nr;
+					tv.dims[2] = 1u;
+					tv.dims[3] = 1u;
+					tv.bundle.format       = WeightFormat::Fitq;
+					tv.bundle.ggml_type    = GgmlType::Unknown;
+					tv.bundle.bits         = sp ? (sp->bits_half / 2u) : 4u;
+					tv.bundle.format_flags = fitq_pack_flags(
+						FitqKind::PackedRow, FitqCode::T4, 0u, 0u, false, false, false);
+					tv.bundle.format_meta[0] = fitq_pack_meta0(unit_bits_in, S_in);
+					tv.bundle.n_planes       = 2u;
+					tv.bundle.materialized   = false;
+					tv.bundle.planes[0]      = {nullptr, w_len, S_in * 4u, 0u,
+								    PlaneDtype::U32, PlaneLayout::RowMajor, 1u, 1u, 0u};
+					tv.bundle.planes[1]      = {nullptr, s_len, 2u, 0u,
+								    PlaneDtype::F16, PlaneLayout::OutputVec, 1u, 1u, 0u};
+					r_off += nr;
+				}
+				/* Build 4-plane rotated FITQ Packed T4 fused QSA blk.0.indexer.qk_proj.weight [d=32, R=48] */
+				const uint64_t qk_rows = static_cast<uint64_t>(mcfg.indexer_n_heads) * mcfg.indexer_head_dim +
+							 mcfg.indexer_head_dim;
+				const uint32_t qk_k = mcfg.d_model;
+				const uint32_t W = sp ? sp->W : 32u;
+				const uint32_t row_bytes0 = (qk_k / 16u) * W * 4u;
+				const size_t p0_bytes = static_cast<size_t>(qk_rows / 16u) * row_bytes0;
+				const size_t p1_bytes = static_cast<size_t>(qk_rows) * 2u;
+				const size_t p2_bytes = static_cast<size_t>((qk_k + 31u) / 32u) * 4u;
+				const size_t p3_bytes = static_cast<size_t>((qk_rows + 31u) / 32u) * 4u;
+				qk_p0_.assign(p0_bytes, 0x5Au);
+				qk_p1_.resize(p1_bytes, 0u);
+				for (uint64_t r = 0u; r < qk_rows; r++) {
+					const uint16_t s16 = hip_test_f32_to_f16(0.125f);
+					std::memcpy(qk_p1_.data() + r * 2u, &s16, 2u);
+				}
+				qk_p2_.assign(p2_bytes, 0xA5u);
+				qk_p3_.assign(p3_bytes, 0x0Fu);
+				if ((qk_rows & 31u) != 0u) {
+					uint32_t last = 0u;
+					std::memcpy(&last, qk_p3_.data() + p3_bytes - 4u, 4u);
+					last &= (1u << (qk_rows & 31u)) - 1u;
+					std::memcpy(qk_p3_.data() + p3_bytes - 4u, &last, 4u);
+				}
+				qk_tv_.name    = "blk.0.indexer.qk_proj.weight";
+				qk_tv_.format  = WeightFormat::Fitq;
+				qk_tv_.type    = GgmlType::Unknown;
+				qk_tv_.ndims   = 2u;
+				qk_tv_.dims[0] = qk_k;
+				qk_tv_.dims[1] = qk_rows;
+				qk_tv_.dims[2] = 1u;
+				qk_tv_.dims[3] = 1u;
+				qk_tv_.bundle.format       = WeightFormat::Fitq;
+				qk_tv_.bundle.ggml_type    = GgmlType::Unknown;
+				qk_tv_.bundle.bits         = sp ? (sp->bits_half / 2u) : 4u;
+				qk_tv_.bundle.format_flags = fitq_pack_flags(
+					FitqKind::Packed, FitqCode::T4, 5u /* rot_in=32 */, qk_rot_out_log2,
+					true, true, false);
+				qk_tv_.bundle.format_meta[0] = fitq_pack_meta0(unit_bits_in, W);
+				qk_tv_.bundle.n_planes       = 4u;
+				qk_tv_.bundle.materialized   = true;
+				qk_tv_.bundle.planes[0]      = {qk_p0_.data(), p0_bytes, row_bytes0, 0u,
+								PlaneDtype::U32, PlaneLayout::Tiled2D, 16u, 16u, 0u};
+				qk_tv_.bundle.planes[1]      = {qk_p1_.data(), p1_bytes, 2u, 0u,
+								PlaneDtype::F16, PlaneLayout::OutputVec, 1u, 1u, 0u};
+				qk_tv_.bundle.planes[2]      = {qk_p2_.data(), p2_bytes, 0u, 0u,
+								PlaneDtype::U32, PlaneLayout::InputVec, 1u, 1u, 0u};
+				qk_tv_.bundle.planes[3]      = {qk_p3_.data(), p3_bytes, 4u, 0u,
+								PlaneDtype::U32, PlaneLayout::Tiled2D, 32u, 1u, 0u};
+			}
+
+			bool is_open() const override { return base_.is_open(); }
+			size_t file_size() const override { return base_.file_size(); }
+			size_t shard_count() const override { return base_.shard_count(); }
+
+			const TensorView *find_tensor(const std::string &name) const override
+			{
+				if (name == "per_layer_token_embd.weight" ||
+				    name == "blk.0.indexer.q_proj.weight" ||
+				    name == "blk.0.indexer.k_proj.weight")
+					return nullptr;
+				if (name == qk_tv_.name)
+					return &qk_tv_;
+				for (uint32_t s = 0u; s < 4u; s++) {
+					if (skip_shard_2_ && s == 2u)
+						continue;
+					if (name == shard_tv_[s].name)
+						return &shard_tv_[s];
+				}
+				return base_.find_tensor(name);
+			}
+			void for_each_tensor(
+				const std::function<void(const std::string &, const TensorView &)> &fn) const override
+			{
+				base_.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+					if (name == "per_layer_token_embd.weight" ||
+					    name == "blk.0.indexer.q_proj.weight" ||
+					    name == "blk.0.indexer.k_proj.weight")
+						return;
+					fn(name, tv);
+				});
+				fn(qk_tv_.name, qk_tv_);
+				for (uint32_t s = 0u; s < 4u; s++) {
+					if (skip_shard_2_ && s == 2u)
+						continue;
+					fn(shard_tv_[s].name, shard_tv_[s]);
+				}
+			}
+			int parse_model_config(ModelConfig &out, std::string *err = nullptr) const override
+			{
+				return base_.parse_model_config(out, err);
+			}
+			int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override
+			{
+				return base_.load_tokenizer(tok, err);
+			}
+			int materialize_tensor(const TensorView &tv,
+					       std::vector<uint8_t> &scratch,
+					       const uint8_t **out_ptr,
+					       size_t *out_nbytes,
+					       std::string *err = nullptr) const override
+			{
+				if (tv.format == WeightFormat::Fitq)
+					return -ENOTSUP;
+				return base_.materialize_tensor(tv, scratch, out_ptr, out_nbytes, err);
+			}
+			int materialize_bundle(const TensorView &tv,
+					       std::vector<std::vector<uint8_t>> &plane_scratch,
+					       WeightBundle &out,
+					       std::string *err = nullptr) const override
+			{
+				for (uint32_t s = 0u; s < 4u; s++) {
+					if (tv.name == shard_tv_[s].name) {
+						plane_scratch.clear();
+						plane_scratch.push_back(shard_words_[s]);
+						plane_scratch.push_back(shard_scales_[s]);
+						out = shard_tv_[s].bundle;
+						out.materialized = true;
+						out.planes[0].data = plane_scratch[0].data();
+						out.planes[1].data = plane_scratch[1].data();
+						return 0;
+					}
+				}
+				if (tv.name == qk_tv_.name) {
+					plane_scratch.clear();
+					out = qk_tv_.bundle;
+					return 0;
+				}
+				return base_.materialize_bundle(tv, plane_scratch, out, err);
+			}
+
+		private:
+			const GgufFile &base_;
+			bool skip_shard_2_ = false;
+			std::vector<uint8_t> shard_words_[4];
+			std::vector<uint8_t> shard_scales_[4];
+			TensorView shard_tv_[4]{};
+			std::vector<uint8_t> qk_p0_;
+			std::vector<uint8_t> qk_p1_;
+			std::vector<uint8_t> qk_p2_;
+			std::vector<uint8_t> qk_p3_;
+			TensorView qk_tv_{};
+		};
+
+		/* Non-contiguous shard gap (0,1,3 without 2) must fail manifest validation cleanly */
+		reset_state();
+		{
+			ShardedPleFusedQsaStore gap_store(base_gguf, cfg, K, S, unit_bits,
+							  ple_words, ple_scales, /*skip_shard_2=*/true);
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK(hip->load_model(gap_store, cfg, 0u, 1u, true, true) == -EINVAL);
+		}
+		CHECK(get_state()->active_allocs == 0);
+		CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
+
+		/* Rotated FITQ fused QSA with rot_out=32 not dividing idx_k rows (16) must fail cleanly */
+		reset_state();
+		{
+			ShardedPleFusedQsaStore bad_ro(base_gguf, cfg, K, S, unit_bits,
+						       ple_words, ple_scales, /*skip_shard_2=*/false,
+						       /*qk_rot_out_log2=*/5u /* rot_out=32 */);
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK(hip->load_model(bad_ro, cfg, 0u, 1u, true, true) == -EINVAL);
+		}
+		CHECK(get_state()->active_allocs == 0);
+		CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
+
+		/* Valid 4-shard FITQ PLE + rotated FITQ Packed fused QSA loads, runs, zero leaks */
+		reset_state();
+		{
+			ShardedPleFusedQsaStore sh_store(base_gguf, cfg, K, S, unit_bits,
+							 ple_words, ple_scales, /*skip_shard_2=*/false);
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK(hip->load_model(sh_store, cfg, 0u, 1u, true, true) == 0);
+
+			KvPoolConfig kv_cfg{64u, 2u, 32u, KvCacheType::F16, KvCacheType::F16};
+			CHECK(hip->alloc_state_paged(kv_cfg) == 0);
+
+			mock_hip_state *st = get_state();
+			const int32_t prompt[4] = {3, 5, 7, 9};
+			const size_t h2d_bytes_before = st->h2d_memcpy_bytes;
+			CHECK(hip->set_ple_tokens_slot(0u, prompt, 0u, 4u) == 0);
+			CHECK(st->h2d_memcpy_bytes == h2d_bytes_before + 4u * 4u * K * sizeof(float));
+			CHECK(hip->embed_tokens(prompt, 4u) == 0);
+			CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, 4u) == 0);
+
+			const BatchItem batch[2] = {{0u, 4u}, {1u, 0u}};
+			const int32_t btoks[2] = {11, 13};
+			CHECK(hip->set_ple_tokens_batched(batch, btoks, 2u) == 0);
+			CHECK(hip->embed_tokens(btoks, 2u) == 0);
+			CHECK(hip->run_layer_range_batched(0u, 1u, batch, 2u) == 0);
+		}
+		CHECK(get_state()->active_allocs == 0);
+		CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
+	}
+}
+
+/*
+ * HipBackend::max_grouped_moe_prefill_tokens() over a real load_model: the mini qwen4exp MoE (d_model 32, 4 routed
+ * experts, top_k 2, d_ff_expert 32) with FITQ Packed(T4) experts and input rotation. Gate and up are separate device
+ * tensors, so each sorted row rotates two copies plus a raw up row through the 16 MiB grouped scratch; the down
+ * input rotates one copy.
+ */
+void test_hip_fitq_moe_chunk_cap(const std::string &mock_lib_path,
+				 const std::string &hsaco_path,
+				 mock_hip_state *(*get_state)(),
+				 void (*reset_state)())
+{
+	std::printf("[test_hip_fitq_moe_chunk_cap]\n");
+
+	TempFile base_tf;
+	write_minimal_qwen4exp_ple_qsa_gguf(base_tf);
+	GgufFile    base_gguf;
+	ModelConfig cfg{};
+	CHECK(base_gguf.open(base_tf.path) == 0);
+	CHECK(base_gguf.parse_model_config(cfg) == 0);
+	CHECK(cfg.d_model == 32u && cfg.n_experts == 4u && cfg.n_experts_used == 2u && cfg.d_ff_expert == 32u);
+
+	constexpr uint32_t  kDim     = 32u;
+	constexpr uint32_t  kExperts = 4u;
+	const FitqCodeSpec *spec     = fitq_code_spec(FitqCode::T4);
+	CHECK(spec != nullptr);
+	uint32_t    unit_bits = 0u;
+	const float unit      = 0.5f;
+	std::memcpy(&unit_bits, &unit, sizeof(unit_bits));
+	const uint32_t flags = fitq_pack_flags(FitqKind::Packed, FitqCode::T4, /*rot_in_log2=*/5u,
+					       /*rot_out_log2=*/0u, /*has_si=*/true, /*has_so=*/false,
+					       /*mixed=*/false);
+	const uint32_t si_plane = fitq_sign_in_plane(flags);
+	CHECK(si_plane < kMaxWeightPlanes);
+
+	/* One [kDim x kDim x kExperts] FITQ expert tensor: tiled weights, F16 row scales, input sign vector. */
+	auto make_view = [&](const std::string &name) {
+		TensorView tv;
+		tv.name    = name;
+		tv.format  = WeightFormat::Fitq;
+		tv.type    = GgmlType::Unknown;
+		tv.ndims   = 3u;
+		tv.dims[0] = kDim;
+		tv.dims[1] = kDim;
+		tv.dims[2] = kExperts;
+		WeightBundle &b  = tv.bundle;
+		b.format         = WeightFormat::Fitq;
+		b.ggml_type      = GgmlType::Unknown;
+		b.bits           = spec->bits_half / 2u;
+		b.format_flags   = flags;
+		b.format_meta[0] = fitq_pack_meta0(unit_bits, spec->W);
+		b.n_planes       = fitq_expected_n_planes(flags);
+		b.materialized   = false;
+		WeightPlane &w   = b.planes[0];
+		w.dtype          = PlaneDtype::U32;
+		w.layout         = PlaneLayout::Tiled2D;
+		w.tile_r         = 16u;
+		w.tile_k         = 16u;
+		w.row_bytes      = (kDim / 16u) * spec->W * 4u;
+		w.expert_stride  = static_cast<uint64_t>(kDim / 16u) * w.row_bytes;
+		w.nbytes         = static_cast<size_t>(w.expert_stride) * kExperts;
+		WeightPlane &s   = b.planes[1];
+		s.dtype          = PlaneDtype::F16;
+		s.layout         = PlaneLayout::OutputVec;
+		s.tile_r         = 1u;
+		s.tile_k         = 1u;
+		s.row_bytes      = 2u;
+		s.expert_stride  = static_cast<uint64_t>(kDim) * 2u;
+		s.nbytes         = static_cast<size_t>(s.expert_stride) * kExperts;
+		WeightPlane &si  = b.planes[si_plane];
+		si.dtype         = PlaneDtype::U32;
+		si.layout        = PlaneLayout::InputVec;
+		si.tile_r        = 1u;
+		si.tile_k        = 1u;
+		si.expert_stride = ((static_cast<uint64_t>(kDim) + 31u) / 32u) * 4u;
+		si.nbytes        = static_cast<size_t>(si.expert_stride) * kExperts;
+		return tv;
+	};
+
+	class FitqExpertOverlayStore final : public ModelStore {
+	public:
+		FitqExpertOverlayStore(const GgufFile &base, std::vector<TensorView> views)
+			: base_(base), views_(std::move(views))
+		{
+		}
+
+		bool is_open() const override { return base_.is_open(); }
+		size_t file_size() const override { return base_.file_size(); }
+		size_t shard_count() const override { return base_.shard_count(); }
+
+		const TensorView *find_tensor(const std::string &name) const override
+		{
+			if (const TensorView *tv = overlay(name))
+				return tv;
+			return base_.find_tensor(name);
+		}
+		void for_each_tensor(
+			const std::function<void(const std::string &, const TensorView &)> &fn) const override
+		{
+			base_.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+				const TensorView *o = overlay(name);
+				fn(name, o ? *o : tv);
+			});
+		}
+		int parse_model_config(ModelConfig &out, std::string *err = nullptr) const override
+		{
+			return base_.parse_model_config(out, err);
+		}
+		int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override
+		{
+			return base_.load_tokenizer(tok, err);
+		}
+		int materialize_tensor(const TensorView &tv,
+				       std::vector<uint8_t> &scratch,
+				       const uint8_t **out_ptr,
+				       size_t *out_nbytes,
+				       std::string *err = nullptr) const override
+		{
+			if (overlay(tv.name))
+				return -ENOTSUP;
+			return base_.materialize_tensor(tv, scratch, out_ptr, out_nbytes, err);
+		}
+		int materialize_bundle(const TensorView &tv,
+				       std::vector<std::vector<uint8_t>> &plane_scratch,
+				       WeightBundle &out,
+				       std::string *err = nullptr) const override
+		{
+			const TensorView *o = overlay(tv.name);
+			if (!o)
+				return base_.materialize_bundle(tv, plane_scratch, out, err);
+			plane_scratch.assign(o->bundle.n_planes, std::vector<uint8_t>());
+			out              = o->bundle;
+			out.materialized = true;
+			for (uint32_t p = 0u; p < o->bundle.n_planes; p++) {
+				plane_scratch[p].assign(o->bundle.planes[p].nbytes, 0u);
+				out.planes[p].data = plane_scratch[p].data();
+			}
+			return 0;
+		}
+
+	private:
+		const TensorView *overlay(const std::string &name) const
+		{
+			for (const TensorView &v : views_) {
+				if (v.name == name)
+					return &v;
+			}
+			return nullptr;
+		}
+
+		const GgufFile         &base_;
+		std::vector<TensorView> views_;
+	};
+
+	std::vector<TensorView> views;
+	views.push_back(make_view("blk.0.ffn_gate_exps.weight"));
+	views.push_back(make_view("blk.0.ffn_up_exps.weight"));
+	views.push_back(make_view("blk.0.ffn_down_exps.weight"));
+
+	reset_state();
+	{
+		FitqExpertOverlayStore store(base_gguf, std::move(views));
+		auto                   hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->max_grouped_moe_prefill_tokens() == 0u); /* nothing loaded: no grouped MoE layer to bound */
+		CHECK(hip->load_model(store, cfg, 0u, 1u, true, true) == 0);
+
+		constexpr uint32_t kUsableScratch = 16u * 1024u * 1024u - 255u;
+		const uint32_t     gate_up_row    = 2u * kDim * 4u + kDim * 4u; /* two rotated copies + raw up row */
+		const uint32_t     down_row       = kDim * 4u;
+		const uint32_t     rows = std::min(kUsableScratch / gate_up_row, kUsableScratch / down_row);
+		CHECK(rows == 43690u);
+		CHECK(hip->max_grouped_moe_prefill_tokens() == rows / cfg.n_experts_used); /* 21845 */
+
+		CHECK(hip->set_matmul_path(MatmulPath::Scalar) == 0);
+		CHECK(hip->max_grouped_moe_prefill_tokens() == 0u); /* the scalar path never groups: nothing to bound */
+	}
+	CHECK(get_state()->active_allocs == 0);
+	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
 }
 
 void add_hip_test_nvfp4_2d(std::vector<MlxSfTensor> &list,
@@ -6610,8 +9193,8 @@ void test_hip_fp4_end_to_end(const std::string &mock_lib_path,
 /* An experts-only HipBackend over a MoE GGUF plus a CPU-visible zero-copy shared slot (route table + activations). */
 struct WmmaMoeWorker {
 	std::unique_ptr<ComputeBackend> hip; /* declared first, so it is destroyed after the shared slot */
-	cinder_metal_ctx_t             *mctx   = nullptr;
-	cinder_metal_buf_t             *shared = nullptr;
+	macrdna_metal_ctx_t             *mctx   = nullptr;
+	macrdna_metal_buf_t             *shared = nullptr;
 	void                           *cpu    = nullptr;
 
 	WmmaMoeWorker() = default;
@@ -6620,9 +9203,9 @@ struct WmmaMoeWorker {
 	~WmmaMoeWorker()
 	{
 		if (shared)
-			(void)cinder_metal_buf_destroy(shared);
+			(void)macrdna_metal_buf_destroy(shared);
 		if (mctx)
-			cinder_metal_ctx_destroy(mctx);
+			macrdna_metal_ctx_destroy(mctx);
 	}
 };
 
@@ -6648,12 +9231,12 @@ bool wmma_open_moe_worker(WmmaMoeWorker &w,
 	sl.experts_only = true;
 	if (w.hip->load_model(gguf, cfg, 0u, cfg.n_layers, false, false, sl) != 0 || w.hip->alloc_state(32u) != 0)
 		return false;
-	if (cinder_metal_ctx_create(&w.mctx) != 0 ||
-	    cinder_metal_hip_alloc(w.mctx, w.hip->hip_alloc_fns(), kWmmaSharedBytes,
-				   CINDER_METAL_FLAG_ALLOW_STAGED, &w.shared) != 0)
+	if (macrdna_metal_ctx_create(&w.mctx) != 0 ||
+	    macrdna_metal_hip_alloc(w.mctx, w.hip->hip_alloc_fns(), kWmmaSharedBytes,
+				   MACRDNA_METAL_FLAG_ALLOW_STAGED, &w.shared) != 0)
 		return false;
-	struct cinder_metal_buf_info bi{};
-	if (cinder_metal_buf_get_info(w.shared, &bi) != 0)
+	struct macrdna_metal_buf_info bi{};
+	if (macrdna_metal_buf_get_info(w.shared, &bi) != 0)
 		return false;
 	w.cpu = bi.cpu_ptr;
 	return w.cpu != nullptr;
@@ -6708,19 +9291,37 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 	}
 	CHECK(get_state()->active_allocs == 0);
 
-	/* 2. Every kernel symbol is required: a missing one (any of the 223 quant symbols, including the
+	/* 2. Every kernel symbol is required: a missing one (any of the 232 quant symbols, including the
 	 *    *_wmma / grouped ones, the 34 SiTU ones and the 30 EXL3 ones, or the three MoE grouping kernels) fails creation with the module unloaded */
 	reset_state();
 	int n_symbols = 0;
+	std::vector<std::string> symbol_names;
 	{
+		void *mock = dlopen(mock_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+		CHECK(mock != nullptr);
+		auto function_name = reinterpret_cast<const char *(*)(int)>(dlsym(mock, "mock_hip_function_name"));
+		CHECK(function_name != nullptr);
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
 		CHECK(hip != nullptr);
 		n_symbols = get_state()->get_fn_calls;
+		for (int k = 0; k < n_symbols; k++)
+			symbol_names.emplace_back(function_name(k));
 	}
 	CHECK(n_symbols > static_cast<int>(kSymTotal) + 3);
 	for (int k = 0; k < n_symbols; k++) {
 		reset_state();
 		get_state()->fail_get_fn_index = k;
+		if (symbol_names[static_cast<size_t>(k)].rfind("dflash2_", 0) == 0) {
+			/* The DFlash2 drafter kernels are optional: a missing one only disables the DFlash2 drafter. */
+			auto be_no_d2 = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(be_no_d2 != nullptr);
+			std::string d2_err;
+			CHECK_EQ(be_no_d2->load_dflash2_drafter("/nonexistent", &d2_err), -ENOTSUP);
+			CHECK_EQ(be_no_d2->set_hidden_tap_layers({0u}), -ENOTSUP);
+			be_no_d2.reset();
+			CHECK(get_state()->active_allocs == 0);
+			continue;
+		}
 		CHECK(create_hip_backend(mock_lib_path, hsaco_path) == nullptr);
 		CHECK(get_state()->module_load_count == 1);
 		CHECK(get_state()->module_unload_count == 1);
@@ -7958,7 +10559,7 @@ struct GraphDecodeFixture {
 
 	bool open(uint32_t head_dim = 64u, uint32_t nh = 2u, uint32_t nkv = 2u)
 	{
-		write_minimal_qwen3_gguf(model_file, head_dim, GgmlType::F32, 32u, 64u, GgmlType::F32, nh, nkv);
+		write_minimal_qwen3_gguf(model_file, head_dim, GgmlType::F32, 32u, 64u, GgmlType::F32, 16u, nh, nkv);
 		return gguf.open(model_file.path) == 0 && gguf.parse_model_config(cfg) == 0;
 	}
 
@@ -8004,7 +10605,12 @@ bool register_graph_signatures(void *mock)
 	       set_signature("kv_cache_write_paged_ind", "ppppppuuuuuuuuu") == 0 &&
 	       set_signature("gqa_attention_paged_ind", "pppppppuuuuuuuuuuf") == 0 &&
 	       set_signature("gqa_attention_paged_splitk_ind", "pppppppuuuuuuuuuuf") == 0 &&
-	       set_signature("gqa_attention_paged_splitk_gqa_ind", "pppppppuuuuuuuuuuf") == 0;
+	       set_signature("gqa_attention_paged_splitk_gqa_ind", "pppppppuuuuuuuuuuf") == 0 &&
+	       set_signature("qsa_write_raw_k_ind", "pppuu") == 0 &&
+	       set_signature("qsa_pool_keys_ind", "ppppuuuuff") == 0 &&
+	       set_signature("qsa_select_blocks_ind", "ppppppuuuuuuuf") == 0 &&
+	       set_signature("gqa_attention_sparse_ind", "pppppppppuuuuuuuuuuuuf") == 0 &&
+	       set_signature("gqa_attention_sparse_splitk_ind", "pppppppppuuuuuuuuuuuuf") == 0;
 }
 
 /* Argument index of d_step_args in the indirect kernels registered above. */
@@ -8701,18 +11307,24 @@ void test_hip_graph_disabled_and_ineligible(const std::string &mock_lib_path,
 
 	/* 2. An HSACO without the indirect decode kernels: graphs are off, inference runs on the eager kernels. */
 	reset_state();
-	std::vector<int> ind_slots;
+	std::vector<int> core_ind_slots;
+	std::vector<int> qsa_ind_slots;
 	{
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
 		CHECK(hip != nullptr);
 		for (int i = 0; i < s->get_fn_calls; i++) {
 			const std::string nm = function_name(i);
-			if (legacy_kernel_name(nm) != nm)
-				ind_slots.push_back(i);
+			if (legacy_kernel_name(nm) != nm) {
+				if (nm.rfind("qsa_", 0) == 0 || nm.rfind("gqa_attention_sparse", 0) == 0)
+					qsa_ind_slots.push_back(i);
+				else
+					core_ind_slots.push_back(i);
+			}
 		}
 	}
-	CHECK_EQ(ind_slots.size(), 5u); /* rope, KV write, attention, Split-K attention, GQA Split-K attention */
-	for (int slot : ind_slots) {
+	CHECK_EQ(core_ind_slots.size(), 5u); /* rope, KV write, attention, Split-K attention, GQA Split-K attention */
+	CHECK_EQ(qsa_ind_slots.size(), 5u);  /* qsa write/pool/select, sparse attn, sparse Split-K attn */
+	for (int slot : core_ind_slots) {
 		reset_state();
 		s->fail_get_fn_index = slot;
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
@@ -8754,7 +11366,11 @@ void test_hip_graph_disabled_and_ineligible(const std::string &mock_lib_path,
 		CHECK_EQ(s->captures, 1);
 	}
 
-	/* 5. QSA layers pick blocks and write indexer keys from the host position: they are never captured. */
+	/*
+	 * 5. QSA + PLE layers capture via indirect QSA decode kernels: dense steps (pos + 1 <= indexer_top_k)
+	 *    share one captured graph, crossing indexer_top_k captures a sparse-mode graph that replays on
+	 *    subsequent tokens, and missing any indirect QSA kernel falls back to eager decode cleanly.
+	 */
 	TempFile qsa_tf;
 	write_minimal_qwen4exp_ple_qsa_gguf(qsa_tf, 64u);
 	GgufFile    qsa_gguf;
@@ -8768,15 +11384,102 @@ void test_hip_graph_disabled_and_ineligible(const std::string &mock_lib_path,
 		CHECK(hip->load_model(qsa_gguf, qsa_cfg, 0u, 1u, true, true) == 0);
 		CHECK(hip->alloc_state_paged(KvPoolConfig{64u, 1u, 64u, KvCacheType::F16, KvCacheType::F16}) == 0);
 		const int32_t tok = 5;
+		/* pos = 0, 1: end_pos <= indexer_top_k (2) -> dense QSA graph (capture once, replay once). */
 		for (uint32_t pos = 0u; pos < 2u; pos++) {
 			s->launch_log_count = 0;
+			s->graph_node_log_count = 0;
 			CHECK(hip->set_ple_tokens_slot(0u, &tok, pos, 1u) == 0);
 			CHECK(hip->embed_tokens(&tok, 1u) == 0);
 			CHECK(hip->run_layer_range_slot(0u, 1u, 0u, pos, 1u) == 0);
-			CHECK_EQ(s->capture_begin_calls, 0);
-			CHECK_EQ(count_kernel(host_launches(s), "qsa_write_raw_k"), 1);
-			CHECK_EQ(count_kernel(host_launches(s), "rope_apply_ind"), 0);
+			CHECK_EQ(s->captures, 1);
+			CHECK_EQ(s->graph_launches, static_cast<int>(pos + 1u));
+			if (pos == 0u) {
+				const auto nodes = graph_nodes(s);
+				CHECK_EQ(count_kernel(nodes, "qsa_write_raw_k_ind"), 1);
+				CHECK_EQ(count_kernel(nodes, "qsa_pool_keys_ind"), 1);
+				CHECK_EQ(count_kernel(nodes, "qsa_select_blocks_ind"), 0);
+				CHECK_EQ(count_kernel(nodes, "rope_apply_ind"), 2);
+			} else {
+				CHECK_EQ(count_kernel(host_launches(s), "qsa_write_raw_k"), 0);
+			}
 		}
+		/* pos = 2, 3: end_pos > indexer_top_k (2) -> sparse QSA graph (capture once, replay once). */
+		for (uint32_t pos = 2u; pos < 4u; pos++) {
+			s->launch_log_count = 0;
+			s->graph_node_log_count = 0;
+			CHECK(hip->set_ple_tokens_slot(0u, &tok, pos, 1u) == 0);
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			CHECK(hip->run_layer_range_slot(0u, 1u, 0u, pos, 1u) == 0);
+			CHECK_EQ(s->captures, 2);
+			CHECK_EQ(s->graph_launches, static_cast<int>(pos + 1u));
+			if (pos == 2u) {
+				const auto nodes = graph_nodes(s);
+				CHECK_EQ(count_kernel(nodes, "qsa_write_raw_k_ind"), 1);
+				CHECK_EQ(count_kernel(nodes, "qsa_pool_keys_ind"), 1);
+				CHECK_EQ(count_kernel(nodes, "qsa_select_blocks_ind"), 1);
+				CHECK_EQ(count_kernel(nodes, "rope_apply_ind"), 3);
+				CHECK_EQ(count_kernel(nodes, "gqa_attention_sparse_ind") +
+					 count_kernel(nodes, "gqa_attention_sparse_splitk_ind"), 1);
+			}
+		}
+		/* Scope disable_lookup disables HIP Graph capture for both slot and 1-item batched decode. */
+		{
+			cinder::scope::ScopePlan no_lookup{};
+			no_lookup.disable_lookup = true;
+			const int prev_captures = s->captures;
+			const int prev_launches = s->graph_launches;
+
+			hip->set_scope_context(&no_lookup, nullptr);
+			s->launch_log_count = 0;
+			CHECK(hip->set_ple_tokens_slot(0u, &tok, 4u, 1u) == 0);
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 4u, 1u) == 0);
+			CHECK_EQ(s->captures, prev_captures);
+			CHECK_EQ(s->graph_launches, prev_launches);
+			CHECK_EQ(count_kernel(host_launches(s), "qsa_write_raw_k"), 1);
+
+			hip->set_scope_context(nullptr, nullptr);
+			const cinder::scope::ScopePlan *bplans[1] = {&no_lookup};
+			cinder::scope::ScopeStepCapture *bcaps[1] = {nullptr};
+			hip->set_scope_context_batched(bplans, bcaps, 1u);
+			const BatchItem item{0u, 5u};
+			s->launch_log_count = 0;
+			CHECK(hip->set_ple_tokens_batched(&item, &tok, 1u) == 0);
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			CHECK(hip->run_layer_range_batched(0u, 1u, &item, 1u) == 0);
+			CHECK_EQ(s->captures, prev_captures);
+			CHECK_EQ(s->graph_launches, prev_launches);
+			CHECK_EQ(count_kernel(host_launches(s), "qsa_write_raw_k"), 1);
+
+			hip->set_scope_context_batched(nullptr, nullptr, 0u);
+			const BatchItem item_ok{0u, 6u};
+			s->launch_log_count = 0;
+			CHECK(hip->set_ple_tokens_batched(&item_ok, &tok, 1u) == 0);
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			CHECK(hip->run_layer_range_batched(0u, 1u, &item_ok, 1u) == 0);
+			CHECK_EQ(s->captures, prev_captures);
+			CHECK_EQ(s->graph_launches, prev_launches + 1);
+		}
+		CHECK(hip->sync() == 0);
+	}
+	CHECK_EQ(s->active_allocs, 0);
+
+	/* Missing any indirect QSA kernel leaves QSA layers eager while keeping non-QSA graphs working. */
+	for (int slot : qsa_ind_slots) {
+		reset_state();
+		s->fail_get_fn_index = slot;
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(qsa_gguf, qsa_cfg, 0u, 1u, true, true) == 0);
+		CHECK(hip->alloc_state_paged(KvPoolConfig{64u, 1u, 64u, KvCacheType::F16, KvCacheType::F16}) == 0);
+		const int32_t tok = 5;
+		s->launch_log_count = 0;
+		CHECK(hip->set_ple_tokens_slot(0u, &tok, 0u, 1u) == 0);
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, 1u) == 0);
+		CHECK_EQ(s->capture_begin_calls, 0);
+		CHECK_EQ(count_kernel(host_launches(s), "qsa_write_raw_k"), 1);
+		CHECK_EQ(count_kernel(host_launches(s), "rope_apply_ind"), 0);
 		CHECK(hip->sync() == 0);
 	}
 	CHECK_EQ(s->active_allocs, 0);
@@ -9335,10 +12038,10 @@ void test_hip_mla(const std::string &mock_lib_path,
 		CHECK(worker->load_model(mtp_gguf, mtp_cfg, 0u, mtp_cfg.n_layers, false, false, worker_sl) == 0);
 		CHECK(worker->alloc_state(64u) == 0);
 
-		cinder_metal_ctx_t *mctx   = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, trunk->hip_alloc_fns(), 65536u, CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx   = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, trunk->hip_alloc_fns(), 65536u, MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 		mock_hip_state *st = get_state();
 
 		const int32_t toks2[2] = {1, 2};
@@ -9352,8 +12055,8 @@ void test_hip_mla(const std::string &mock_lib_path,
 		CHECK(trunk->run_layer_split_moe_local(1u, 2u) == 0);
 		CHECK(trunk->run_layer_split_moe_finish(1u, 2u, shared, 8192u, false, true) == 0);
 
-		struct cinder_metal_buf_info bi{};
-		CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+		struct macrdna_metal_buf_info bi{};
+		CHECK(macrdna_metal_buf_get_info(shared, &bi) == 0);
 		MoeRouteHeader hdr{};
 		hdr.n_tokens = 2u;
 		hdr.top_k    = mtp_cfg.n_experts_used;
@@ -9370,8 +12073,8 @@ void test_hip_mla(const std::string &mock_lib_path,
 
 		StateSnapshot msnap;
 		const int     snap_rc = trunk->capture_state_snapshot_slot(0u, 2u, 2u, msnap);
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 		CHECK(snap_rc == 0);
 		/* K plane only (no V plane): 2 trunk layers x 2 tokens + 1 MTP layer x 2 tokens, one latent F16 row each */
 		CHECK_EQ(msnap.payload.size(),
@@ -9390,17 +12093,17 @@ void test_hip_mla(const std::string &mock_lib_path,
 		CHECK(mtp_only->load_model(mtp_gguf, mtp_cfg, 0u, 0u, true, true, mtp_sl) == 0);
 		CHECK(mtp_only->alloc_state(64u) == 0);
 
-		cinder_metal_ctx_t *mctx   = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, mtp_only->hip_alloc_fns(), 65536u, CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx   = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, mtp_only->hip_alloc_fns(), 65536u, MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 		mock_hip_state *st = get_state();
 		const int32_t   tok = 3;
 		std::vector<float> logits(mtp_cfg.vocab_size, 0.0f);
 		st->launch_log_count = 0;
 		const int step_rc = mtp_only->run_mtp_step(&tok, 0u, 1u, shared, 0u, true, logits.data());
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 		CHECK_EQ(step_rc, 0);
 		CHECK(s1b_all_launches(st, "mla_absorb_q_proj", 1, H, 1u, 128u));
 		CHECK_EQ(s1b_count(st, "mla_decode_splitk_p2"), 1);
@@ -9426,17 +12129,17 @@ void test_hip_mla(const std::string &mock_lib_path,
 		CHECK(hip->load_model(mtp_gguf, limited, 0u, 0u, true, true, empty_trunk) == 0);
 		CHECK(hip->alloc_state(64u) == 0);
 
-		cinder_metal_ctx_t *mctx   = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u, CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx   = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u, MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 		mock_hip_state *   st  = get_state();
 		const int32_t      tok = 3;
 		std::vector<float> logits(mtp_cfg.vocab_size, 0.0f);
 		st->launch_log_count = 0;
 		const int step_rc = hip->run_mtp_step(&tok, 0u, 1u, shared, 0u, true, logits.data());
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 		CHECK_EQ(step_rc, 0);
 		const int gathers = s1b_count(st, "glm5_moe_gather_rows");
 		CHECK(gathers >= 1);
@@ -9763,6 +12466,8 @@ void test_hip_glm5(const std::string &mock_lib_path,
 		CHECK(hip != nullptr);
 		CHECK(hip->load_model(*store, cfg, 0u, cfg.n_layers, true, true) == 0);
 		CHECK(hip->alloc_state_slots(128u, 4u) == 0);
+		/* DFlash2 taps are only defined for plain trunks and the Qwen4Exp mHC variant: a GLM-5 mHC trunk is refused. */
+		CHECK(hip->set_hidden_tap_layers({0u, 1u}) == -ENOTSUP);
 		mock_hip_state *st = get_state();
 
 		/* 80-token prefill of slot 0: mHC around all 8 sublayers; chunked WY KDA; DSA with the first 65 tokens dense
@@ -10004,10 +12709,10 @@ void test_hip_glm5(const std::string &mock_lib_path,
 		CHECK(trunk != nullptr);
 		CHECK(trunk->load_model(*store, cfg, 0u, cfg.n_layers, true, true, mtp_slice) == 0);
 		CHECK(trunk->alloc_state(128u) == 0);
-		cinder_metal_ctx_t *mctx   = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, trunk->hip_alloc_fns(), 65536u, CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx   = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, trunk->hip_alloc_fns(), 65536u, MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 		mock_hip_state *st = get_state();
 		CHECK(trunk->embed_tokens(toks.data(), 70u) == 0);
 		CHECK(trunk->run_layer_range(0u, cfg.n_layers, 0u, 70u) == 0);
@@ -10016,8 +12721,8 @@ void test_hip_glm5(const std::string &mock_lib_path,
 		const int step_rc = trunk->run_mtp_step(toks.data(), 0u, 70u, shared, 0u, true, nullptr);
 		StateSnapshot msnap;
 		const int     snap_rc = trunk->capture_state_snapshot_slot(0u, 70u, 70u, msnap);
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 		CHECK_EQ(step_rc, 0);
 		CHECK_EQ(s1b_count(st, "glm5_hc_pre"), 0); /* the MTP block has no hyper-connections */
 		const mock_hip_launch_record *mc = mla_find(st, "mla_kv_commit");
@@ -10040,10 +12745,10 @@ void test_hip_glm5(const std::string &mock_lib_path,
 		CHECK(mtp_only != nullptr);
 		CHECK(mtp_only->load_model(*store, cfg, 0u, 0u, true, true, mtp_slice) == 0);
 		CHECK(mtp_only->alloc_state(128u) == 0);
-		cinder_metal_ctx_t *mctx   = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, mtp_only->hip_alloc_fns(), 65536u, CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx   = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, mtp_only->hip_alloc_fns(), 65536u, MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 		mock_hip_state *   st = get_state();
 		std::vector<float> logits(static_cast<size_t>(70u) * cfg.vocab_size, 0.0f); /* [n_tokens][vocab] */
 		st->launch_log_count = 0;
@@ -10056,8 +12761,8 @@ void test_hip_glm5(const std::string &mock_lib_path,
 		CHECK_EQ(s1b_count(st, "dsa_index_score"), 0);
 		st->launch_log_count = 0;
 		const int long_rc = mtp_only->run_mtp_step(toks.data(), 0u, 70u, shared, 0u, true, logits.data());
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 		CHECK_EQ(long_rc, 0);
 		CHECK_EQ(s1b_count(st, "dsa_index_score"), 1);
 		const mock_hip_launch_record *sp1 = mla_find(st, "mla_decode_sparse_splitk_p1");
@@ -10244,20 +12949,63 @@ void test_artifact_path_layouts()
 		     join_paths(engine::metallib_candidates(kInstalled, "metal_ops.metallib")));
 	CHECK(engine::classify_exe_dir("/tmp/myrepo/build/asan/deeper") == ExeLayout::Other);
 	CHECK(engine::classify_exe_dir("/tmp/myrepo/rebuild") == ExeLayout::Other);
-	const std::string hrx =
-		"third_party/hrx-system/build-cinder/libhrx/src/binding/hip/libamdhip64.dylib";
-
 	CHECK_EQ_STR(join_paths(engine::hip_lib_candidates(kInstalled)),
 		     kInstalled + "/../../lib/libamdhip64.dylib\n");
 	CHECK_EQ_STR(join_paths(engine::hip_lib_candidates(kBuild)),
-		     kBuild + "/hip/libamdhip64.dylib\n" + kBuild + "/libamdhip64.dylib\n" + kBuild +
-			     "/../" + hrx + "\n");
+		     kBuild + "/libamdhip64.dylib\n");
 	CHECK_EQ_STR(join_paths(engine::hip_lib_candidates(kAsan)),
-		     kAsan + "/../hip/libamdhip64.dylib\n" + kAsan + "/../../" + hrx + "\n");
+		     kAsan + "/../libamdhip64.dylib\n");
 	CHECK_EQ_STR(join_paths(engine::hip_lib_candidates(kOther)),
-		     kOther + "/libamdhip64.dylib\n" + kOther + "/../lib/libamdhip64.dylib\n" + kOther +
-			     "/hip/libamdhip64.dylib\n");
+		     kOther + "/libamdhip64.dylib\n" + kOther + "/../lib/libamdhip64.dylib\n");
 
+	/* External macrdna SDK prefix and libamdhip64.dylib candidate ordering */
+	CHECK_EQ_STR(join_paths(engine::macrdna_prefix_candidates("/custom/macrdna/", "/Users/tester/")),
+		     "/custom/macrdna\n"
+		     "/Users/tester/.local/macrdna\n"
+		     "/opt/macrdna\n"
+		     "/opt/homebrew/opt/macrdna/libexec\n"
+		     "/usr/local/opt/macrdna/libexec\n");
+	CHECK_EQ_STR(join_paths(engine::macrdna_prefix_candidates("", "/Users/tester")),
+		     "/Users/tester/.local/macrdna\n"
+		     "/opt/macrdna\n"
+		     "/opt/homebrew/opt/macrdna/libexec\n"
+		     "/usr/local/opt/macrdna/libexec\n");
+	CHECK_EQ_STR(join_paths(engine::macrdna_prefix_candidates("/opt/macrdna", "")),
+		     "/opt/macrdna\n"
+		     "/opt/homebrew/opt/macrdna/libexec\n"
+		     "/usr/local/opt/macrdna/libexec\n");
+	CHECK_EQ_STR(join_paths(engine::macrdna_hip_lib_candidates("/custom/macrdna", "")),
+		     "/custom/macrdna/lib/libamdhip64.dylib\n"
+		     "/opt/macrdna/lib/libamdhip64.dylib\n"
+		     "/opt/homebrew/opt/macrdna/libexec/lib/libamdhip64.dylib\n"
+		     "/usr/local/opt/macrdna/libexec/lib/libamdhip64.dylib\n");
+
+	/* Environment override precedence: CINDER_HIP_LIB > MACRDNA_HIP_LIB */
+	{
+		const char *prev_cinder = std::getenv("CINDER_HIP_LIB");
+		const char *prev_macrdna = std::getenv("MACRDNA_HIP_LIB");
+		const std::string saved_cinder = prev_cinder ? prev_cinder : "";
+		const std::string saved_macrdna = prev_macrdna ? prev_macrdna : "";
+		const bool had_cinder = (prev_cinder != nullptr);
+		const bool had_macrdna = (prev_macrdna != nullptr);
+
+		::unsetenv("CINDER_HIP_LIB");
+		::unsetenv("MACRDNA_HIP_LIB");
+		CHECK_EQ_STR(engine::resolve_env_hip_lib(), "");
+		::setenv("MACRDNA_HIP_LIB", "/opt/macrdna/lib/libamdhip64.dylib", 1);
+		CHECK_EQ_STR(engine::resolve_env_hip_lib(), "/opt/macrdna/lib/libamdhip64.dylib");
+		::setenv("CINDER_HIP_LIB", "/custom/libamdhip64.dylib", 1);
+		CHECK_EQ_STR(engine::resolve_env_hip_lib(), "/custom/libamdhip64.dylib");
+
+		if (had_cinder)
+			::setenv("CINDER_HIP_LIB", saved_cinder.c_str(), 1);
+		else
+			::unsetenv("CINDER_HIP_LIB");
+		if (had_macrdna)
+			::setenv("MACRDNA_HIP_LIB", saved_macrdna.c_str(), 1);
+		else
+			::unsetenv("MACRDNA_HIP_LIB");
+	}
 	CHECK_EQ_STR(join_paths(engine::hsaco_candidates(kInstalled)),
 		     kInstalled + "/../../share/cinder/r9700_ops.hsaco\n");
 	CHECK_EQ_STR(join_paths(engine::hsaco_candidates(kBuild)),
@@ -10456,6 +13204,1360 @@ void test_hip_chunked_h2d_upload(const std::string &mock_lib_path,
 	std::printf("  [PASS] HipBackend weight planes upload in <= 128 MiB synchronized chunks\n");
 }
 
+void test_hip_head_screen(const std::string &mock_lib_path,
+			  const std::string &hsaco_path,
+			  mock_hip_state *(*get_state)(),
+			  void (*reset_state)())
+{
+	/* 1. Registry supports_matmul_blocks & launch_matmul_blocks validation/dispatch */
+	{
+		struct MockLoader { std::vector<std::string> names; } loader;
+		auto mock_get_fn = [](void *ctx, const char *name, hipFunction_t &out) -> int {
+			auto *l = static_cast<MockLoader *>(ctx);
+			l->names.emplace_back(name);
+			out = reinterpret_cast<hipFunction_t>(static_cast<uintptr_t>(l->names.size()));
+			return 0;
+		};
+		HipQuantRegistry reg;
+		CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
+		CHECK(reg.supports_matmul_blocks(WeightFormat::GgmlBlock));
+		CHECK(reg.supports_matmul_blocks(WeightFormat::MlxAffine));
+		CHECK(reg.supports_matmul_blocks(WeightFormat::Fp8Block2D));
+		CHECK(reg.supports_matmul_blocks(WeightFormat::Fp4));
+		CHECK(!reg.supports_matmul_blocks(WeightFormat::Exl3));
+		CHECK(!reg.supports_matmul_blocks(WeightFormat::Fitq));
+
+		struct Cap {
+			struct Rec { hipFunction_t fn; unsigned int gx, gy, bx; } last{};
+			int count = 0;
+		} cap;
+		HipQuantLaunchCtx lc{};
+		lc.ctx       = &cap;
+		lc.dummy_buf = reinterpret_cast<void *>(0xD000u);
+		lc.launch_kernel = [](void *ctx, hipFunction_t fn,
+				      unsigned int gx, unsigned int gy, unsigned int /*gz*/,
+				      unsigned int bx, unsigned int /*by*/, unsigned int /*bz*/,
+				      unsigned int /*shmem*/, void ** /*params*/) -> int {
+			auto *c = static_cast<Cap *>(ctx);
+			c->last = Cap::Rec{fn, gx, gy, bx};
+			c->count++;
+			return 0;
+		};
+
+		HipWeight gw{};
+		gw.format       = WeightFormat::GgmlBlock;
+		gw.type         = GgmlType::F16;
+		gw.n_planes     = 1u;
+		gw.K            = 128u;
+		gw.R            = 512u;
+		gw.bufs[0]      = reinterpret_cast<void *>(0x10000u);
+		gw.row_bytes[0] = 256u;
+		gw.plane_layouts[0] = PlaneLayout::RowMajor;
+		gw.plane_dtypes[0]  = PlaneDtype::F16;
+
+		void *x_p   = reinterpret_cast<void *>(0x20000u);
+		void *y_p   = reinterpret_cast<void *>(0x30000u);
+		void *flg_p = reinterpret_cast<void *>(0x40000u);
+		void *ids_p = reinterpret_cast<void *>(0x50000u);
+		void *cnt_p = reinterpret_cast<void *>(0x60000u);
+		CHECK(reg.launch_matmul_blocks(lc, x_p, 2u, gw, y_p, 2048u, 4u, flg_p, ids_p, cnt_p, 16u, true) == 0);
+		CHECK(cap.count == 1);
+		CHECK(cap.last.gx == 16u * 32u);
+		CHECK(cap.last.gy == 2u);
+		CHECK(cap.last.bx == 128u);
+
+		CHECK(reg.launch_matmul_blocks(lc, x_p, 3u, gw, y_p, 512u, 4u, flg_p, ids_p, cnt_p, 16u, false) == 0);
+		CHECK(cap.count == 2);
+		CHECK(cap.last.gx == 4u * 32u);
+		CHECK(cap.last.gy == 3u);
+		CHECK(cap.last.bx == 128u);
+
+		CHECK(reg.launch_matmul_blocks(lc, x_p, 1u, gw, y_p, 512u, 4u, flg_p, nullptr, cnt_p, 16u, true) == -EINVAL);
+		CHECK(reg.launch_matmul_blocks(lc, x_p, 1u, gw, y_p, 512u, 4u, nullptr, ids_p, cnt_p, 16u, false) == -EINVAL);
+
+		HipWeight exl = gw;
+		exl.format = WeightFormat::Exl3;
+		CHECK(reg.launch_matmul_blocks(lc, x_p, 1u, exl, y_p, 512u, 4u, flg_p, ids_p, cnt_p, 16u, false) == -ENOTSUP);
+	}
+
+	/* 2. Small-vocab model skips HeadScreen and returns -ENOTSUP */
+	{
+		reset_state();
+		get_state()->total_vram_bytes = 512ULL << 20;
+		TempFile small_tf;
+		write_minimal_qwen3_gguf(small_tf, 16u, GgmlType::F16, 128u, 256u, GgmlType::F16, 16u);
+		GgufFile small_gguf;
+		ModelConfig small_cfg;
+		CHECK(small_gguf.open(small_tf.path) == 0);
+		CHECK(small_gguf.parse_model_config(small_cfg) == 0);
+
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		hip->set_head_screen_mode(HeadScreenMode::Auto);
+		CHECK(hip->load_model(small_gguf, small_cfg, 0u, small_cfg.n_layers, true, true) == 0);
+		hip->prepare_head_screen(0u);
+		CHECK(hip->alloc_state(8u) == 0);
+		int32_t tok = 1;
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		CHECK(hip->run_layer_range(0u, small_cfg.n_layers, 0u, 1u) == 0);
+		CompactLogitRow row{};
+		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 1u, &row) == -ENOTSUP);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 3. Large-vocab (V=65536, K=128) uploads index, runs 2-stage kernels & copies only CompactLogitRow */
+	TempFile big_tf;
+	write_minimal_qwen3_gguf(big_tf, 64u, GgmlType::F16, 128u, 256u, GgmlType::F16, 65536u);
+	GgufFile big_gguf;
+	ModelConfig big_cfg;
+	CHECK(big_gguf.open(big_tf.path) == 0);
+	CHECK(big_gguf.parse_model_config(big_cfg) == 0);
+	CHECK(big_cfg.vocab_size == 65536u);
+
+	{
+		reset_state();
+		mock_hip_state *st = get_state();
+		st->total_vram_bytes   = 512ULL << 20;
+		st->copy_skip_h2d_data = 1;
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		hip->set_head_screen_mode(HeadScreenMode::Auto);
+		CHECK(hip->load_model(big_gguf, big_cfg, 0u, big_cfg.n_layers, true, true) == 0);
+		/* load_model only stages the index; nothing is uploaded until the engine calls prepare_head_screen. */
+		const int h2d_after_load = st->h2d_memcpy_count;
+		hip->prepare_head_screen(0u);
+		/* 6 uploaded HeadScreen device buffers (codes4, scales4, enorm4, codes2, scales2, enorm6). */
+		CHECK(st->h2d_memcpy_count >= h2d_after_load + 6);
+		/* A second call is a no-op: the staged index is consumed once. */
+		const int h2d_after_build = st->h2d_memcpy_count;
+		hip->prepare_head_screen(0u);
+		CHECK(st->h2d_memcpy_count == h2d_after_build);
+		CHECK(hip->alloc_state(8u) == 0);
+
+		int32_t tok = 3;
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		CHECK(hip->run_layer_range(0u, big_cfg.n_layers, 0u, 1u) == 0);
+		st->launch_log_count = 0;
+		st->copy_log_count   = 0;
+		CompactLogitRow row{};
+		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 1u, &row) == 0);
+
+		/* Assert exact 2-stage kernel pipeline: rmsnorm -> 4b -> mark_topk -> matmul_blocks(ids)
+		 * -> refine_2b -> matmul_blocks(flags) -> gather_topk. */
+		CHECK(st->launch_log_count == 7);
+		CHECK(std::string(st->launch_log[0].name) == "rmsnorm");
+		CHECK(std::string(st->launch_log[1].name) == "head_screen_4b");
+		CHECK(st->launch_log[1].gx == 512u);
+		CHECK(st->launch_log[1].gy == 1u);
+		CHECK(st->launch_log[1].bx == 128u);
+		CHECK(std::string(st->launch_log[2].name) == "head_screen_mark_topk");
+		CHECK(st->launch_log[2].gx == 1u);
+		CHECK(st->launch_log[2].bx == 256u);
+		CHECK(std::string(st->launch_log[3].name) == "matmul_ggml_blocks");
+		CHECK(st->launch_log[3].gx == 16u * 32u);
+		CHECK(st->launch_log[3].gy == 1u);
+		CHECK(st->launch_log[3].bx == 128u);
+		CHECK(std::string(st->launch_log[4].name) == "head_screen_refine_2b");
+		CHECK(st->launch_log[4].gx == 512u);
+		CHECK(st->launch_log[4].gy == 1u);
+		CHECK(std::string(st->launch_log[5].name) == "matmul_ggml_blocks");
+		CHECK(st->launch_log[5].gx == 512u * 32u);
+		CHECK(st->launch_log[5].gy == 1u);
+		CHECK(std::string(st->launch_log[6].name) == "head_screen_gather_topk");
+		CHECK(st->launch_log[6].gx == 1u);
+		CHECK(st->launch_log[6].bx == 256u);
+
+		/* Assert ONLY 1 D2H copy of sizeof(CompactLogitRow) bytes occurred (not 65536*4). */
+		int d2h_cnt = 0;
+		size_t d2h_bytes = 0u;
+		for (int c = 0; c < st->copy_log_count; c++) {
+			if (st->copy_log[c].kind == MOCK_HIP_COPY_D2H) {
+				d2h_cnt++;
+				d2h_bytes += st->copy_log[c].bytes;
+			}
+		}
+		CHECK(d2h_cnt == 1);
+		CHECK(d2h_bytes == sizeof(CompactLogitRow));
+
+		/* Multi-token verify path (n_tokens=2, last_token_only=false, top_k=40). */
+		int32_t toks2[2] = {4, 5};
+		CHECK(hip->embed_tokens(toks2, 2u) == 0);
+		CHECK(hip->run_layer_range(0u, big_cfg.n_layers, 1u, 2u) == 0);
+		st->launch_log_count = 0;
+		st->copy_log_count   = 0;
+		CompactLogitRow rows2[2]{};
+		CHECK(hip->final_norm_and_lm_head_topk(2u, false, 40u, rows2) == 0);
+		CHECK(st->launch_log_count == 7);
+		CHECK(st->launch_log[1].gy == 2u);
+		CHECK(st->launch_log[2].gx == 2u);
+		CHECK(st->launch_log[6].gx == 2u);
+		d2h_cnt   = 0;
+		d2h_bytes = 0u;
+		for (int c = 0; c < st->copy_log_count; c++) {
+			if (st->copy_log[c].kind == MOCK_HIP_COPY_D2H) {
+				d2h_cnt++;
+				d2h_bytes += st->copy_log[c].bytes;
+			}
+		}
+		CHECK(d2h_cnt == 1);
+		CHECK(d2h_bytes == 2u * sizeof(CompactLogitRow));
+
+		/* Invalid top_k & runtime disable fallbacks. */
+		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 0u, &row) == -ENOTSUP);
+		CHECK(hip->final_norm_and_lm_head_topk(1u, true, kCompactLogitMaxK + 1u, &row) == -ENOTSUP);
+		hip->set_head_screen_mode(HeadScreenMode::Off);
+		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 1u, &row) == -ENOTSUP);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 3b. A failing HeadScreen launch disables the index and reports -ENOTSUP so the dense head runs instead */
+	{
+		reset_state();
+		mock_hip_state *st = get_state();
+		st->total_vram_bytes   = 512ULL << 20;
+		st->copy_skip_h2d_data = 1;
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		hip->set_head_screen_mode(HeadScreenMode::Auto);
+		CHECK(hip->load_model(big_gguf, big_cfg, 0u, big_cfg.n_layers, true, true) == 0);
+		hip->prepare_head_screen(0u);
+		CHECK(hip->alloc_state(8u) == 0);
+		int32_t tok = 3;
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		CHECK(hip->run_layer_range(0u, big_cfg.n_layers, 0u, 1u) == 0);
+		st->fail_launch_after = 2; /* rmsnorm and head_screen_4b launch, head_screen_mark_topk fails */
+		CompactLogitRow row{};
+		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 1u, &row) == -ENOTSUP);
+		st->fail_launch_after = -1;
+		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 1u, &row) == -ENOTSUP); /* stays disabled */
+		std::vector<float> full_logits(big_cfg.vocab_size, 0.0f);
+		CHECK(hip->final_norm_and_lm_head(1u, true, full_logits.data()) == 0);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 4. Disabled before load_model skips upload and falls back cleanly */
+	{
+		reset_state();
+		mock_hip_state *st = get_state();
+		st->total_vram_bytes   = 512ULL << 20;
+		st->copy_skip_h2d_data = 1;
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		hip->set_head_screen_mode(HeadScreenMode::Off);
+		CHECK(hip->load_model(big_gguf, big_cfg, 0u, big_cfg.n_layers, true, true) == 0);
+		hip->prepare_head_screen(0u);
+		CHECK(hip->alloc_state(8u) == 0);
+		int32_t tok = 1;
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		CHECK(hip->run_layer_range(0u, big_cfg.n_layers, 0u, 1u) == 0);
+		CompactLogitRow row{};
+		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 1u, &row) == -ENOTSUP);
+		std::vector<float> full_logits(big_cfg.vocab_size, 0.0f);
+		CHECK(hip->final_norm_and_lm_head(1u, true, full_logits.data()) == 0);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 5. Insufficient VRAM headroom skips HeadScreen without failing load_model */
+	{
+		reset_state();
+		mock_hip_state *st = get_state();
+		st->total_vram_bytes   = 8ULL << 20; /* < est (~6.75 MiB) + reserve (2 MiB) */
+		st->copy_skip_h2d_data = 1;
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		hip->set_head_screen_mode(HeadScreenMode::On);
+		CHECK(hip->load_model(big_gguf, big_cfg, 0u, big_cfg.n_layers, true, true) == 0);
+		hip->prepare_head_screen(0u);
+		CHECK(hip->alloc_state(8u) == 0);
+		int32_t tok = 1;
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		CHECK(hip->run_layer_range(0u, big_cfg.n_layers, 0u, 1u) == 0);
+		CompactLogitRow row{};
+		CHECK(hip->final_norm_and_lm_head_topk(1u, true, 1u, &row) == -ENOTSUP);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 5b. HeadScreenMode::On builds and uses the index below the 64k auto threshold; Auto skips it */
+	{
+		TempFile small_tf;
+		write_minimal_qwen3_gguf(small_tf, 16u, GgmlType::F16, 128u, 256u, GgmlType::F16, 16u);
+		GgufFile small_gguf;
+		ModelConfig small_cfg;
+		CHECK(small_gguf.open(small_tf.path) == 0);
+		CHECK(small_gguf.parse_model_config(small_cfg) == 0);
+
+		int h2d_by_mode[3] = {0, 0, 0};
+		const HeadScreenMode modes[3] = {HeadScreenMode::Auto, HeadScreenMode::Off, HeadScreenMode::On};
+		for (int mi = 0; mi < 3; mi++) {
+			reset_state();
+			mock_hip_state *st = get_state();
+			st->total_vram_bytes   = 512ULL << 20;
+			st->copy_skip_h2d_data = 1;
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			hip->set_head_screen_mode(modes[mi]);
+			CHECK(hip->load_model(small_gguf, small_cfg, 0u, small_cfg.n_layers, true, true) == 0);
+			hip->prepare_head_screen(0u);
+			h2d_by_mode[mi] = st->h2d_memcpy_count;
+			CHECK(hip->alloc_state(8u) == 0);
+			int32_t tok = 1;
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			CHECK(hip->run_layer_range(0u, small_cfg.n_layers, 0u, 1u) == 0);
+			CompactLogitRow row{};
+			const int       rc = hip->final_norm_and_lm_head_topk(1u, true, 1u, &row);
+			if (modes[mi] == HeadScreenMode::On)
+				CHECK(rc == 0);
+			else
+				CHECK(rc == -ENOTSUP);
+		}
+		CHECK(h2d_by_mode[0] == h2d_by_mode[1]);        /* Auto == Off below 64k: no HeadScreen upload */
+		CHECK(h2d_by_mode[2] >= h2d_by_mode[1] + 6);    /* On uploads the six HeadScreen buffers */
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 5c. An MTP-only drafter backend (no trunk layers) never uploads a HeadScreen index, even with mode On */
+	{
+		MlaGgufSpec mtp_spec;
+		mtp_spec.mtp = true;
+		mtp_spec.D   = 128u; /* HeadScreen needs d_model % 128 == 0 */
+		TempFile mtp_tf;
+		write_minimal_deepseek2_gguf(mtp_tf, mtp_spec);
+		GgufFile    mtp_gguf;
+		ModelConfig mtp_cfg;
+		CHECK(mtp_gguf.open(mtp_tf.path) == 0);
+		CHECK(mtp_gguf.parse_model_config(mtp_cfg) == 0);
+		CHECK(mtp_cfg.d_model == 128u);
+
+		auto h2d_count = [&](HeadScreenMode mode, uint32_t layer_end, int &out) -> bool {
+			reset_state();
+			mock_hip_state *st = get_state();
+			st->total_vram_bytes   = 512ULL << 20;
+			st->copy_skip_h2d_data = 1;
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			if (!hip)
+				return false;
+			hip->set_head_screen_mode(mode);
+			ExpertSlice sl{};
+			sl.load_mtp = true;
+			if (hip->load_model(mtp_gguf, mtp_cfg, 0u, layer_end, true, true, sl) != 0)
+				return false;
+			hip->prepare_head_screen(0u);
+			out = st->h2d_memcpy_count;
+			return true;
+		};
+		int trunk_on = 0, trunk_off = 0, mtp_on = 0, mtp_off = 0;
+		CHECK(h2d_count(HeadScreenMode::On, mtp_cfg.n_layers, trunk_on));
+		CHECK(h2d_count(HeadScreenMode::Off, mtp_cfg.n_layers, trunk_off));
+		CHECK(h2d_count(HeadScreenMode::On, 0u, mtp_on));
+		CHECK(h2d_count(HeadScreenMode::Off, 0u, mtp_off));
+		CHECK(trunk_on >= trunk_off + 6); /* control: the trunk backend does upload the index */
+		CHECK(mtp_on == mtp_off);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 6. CLI flag parsing for --head-screen auto|on|off */
+	{
+		EngineOptions opts;
+		CHECK(opts.head_screen == HeadScreenMode::Auto);
+		cli::EngineCliState cli_st;
+		const char *argv_on[]   = {"prog", "--head-screen", "on"};
+		const char *argv_off[]  = {"prog", "--head-screen", "off"};
+		const char *argv_auto[] = {"prog", "--head-screen", "auto"};
+		const char *argv_bad[]  = {"prog", "--head-screen", "bogus"};
+		int idx = 1;
+		CHECK(cli::try_parse_engine_flag(3, const_cast<char **>(argv_on), idx, opts, cli_st) == 1);
+		CHECK(opts.head_screen == HeadScreenMode::On);
+		idx = 1;
+		CHECK(cli::try_parse_engine_flag(3, const_cast<char **>(argv_off), idx, opts, cli_st) == 1);
+		CHECK(opts.head_screen == HeadScreenMode::Off);
+		idx = 1;
+		CHECK(cli::try_parse_engine_flag(3, const_cast<char **>(argv_auto), idx, opts, cli_st) == 1);
+		CHECK(opts.head_screen == HeadScreenMode::Auto);
+		idx = 1;
+		CHECK(cli::try_parse_engine_flag(3, const_cast<char **>(argv_bad), idx, opts, cli_st) == -1);
+	}
+}
+
+/* Variations of the synthetic DFlash2DraftModel checkpoint written below. */
+struct Dflash2CkptSpec {
+	std::string prefix    = "model."; /* of the backbone tensors; "" = the bare names of the published checkpoint */
+	bool        is_causal = false;    /* top-level "is_causal" of config.json */
+	bool        sidecar   = false;    /* no embed_tokens, lm_head or candidate_selector: the target's embedding and head draft */
+	std::string omit;                 /* one tensor (by its full name) left out of the file */
+};
+
+/*
+ * Synthetic DFlash2DraftModel checkpoint in the layout of RadixArk/Qwen4-35B-A3B-Dflash2: 2 layers, hidden 32, block 8,
+ * sliding window 8, a linear two-sided DFlashGroupedConv around every attention and MLP (attention_conv / mlp_conv:
+ * base_kernel [2, taps, H] + kernel_projection [2 * taps * groups, H], BF16), a rank-16 candidate_selector and mask token
+ * 15, cut for a target of residual width `target_d` and vocabulary `vocab` (>= 16) that taps `layer_ids` (`n_taps` of them).
+ */
+void write_dflash2_checkpoint(const fs::path &dir,
+			      uint32_t target_d,
+			      uint32_t vocab,
+			      const std::string &layer_ids,
+			      uint32_t n_taps,
+			      const Dflash2CkptSpec &spec = Dflash2CkptSpec{})
+{
+	const uint32_t H = 32u, I = 64u, L = 2u, n_heads = 4u, n_kv = 2u, hd = 8u;
+	const uint32_t conv_k = 2u, conv_g = 8u, sel_r = 16u, sel_k = 4u, B = 8u, sw = 8u;
+	const uint32_t q_dim = n_heads * hd, kv_dim = n_kv * hd, cg = H / conv_g;
+	write_mlx_text(dir / "config.json",
+		       "{\n"
+		       "  \"architectures\": [\"DFlash2DraftModel\"],\n"
+		       "  \"model_type\": \"dflash2\",\n" +
+		       std::string(spec.is_causal ? "  \"is_causal\": true,\n" : "") +
+		       (spec.sidecar ? std::string() : "  \"vocab_size\": " + std::to_string(vocab) + ",\n") +
+		       "  \"hidden_size\": " + std::to_string(H) + ",\n"
+		       "  \"intermediate_size\": " + std::to_string(I) + ",\n"
+		       "  \"num_hidden_layers\": " + std::to_string(L) + ",\n"
+		       "  \"num_attention_heads\": " + std::to_string(n_heads) + ",\n"
+		       "  \"num_key_value_heads\": " + std::to_string(n_kv) + ",\n"
+		       "  \"head_dim\": " + std::to_string(hd) + ",\n"
+		       "  \"sliding_window\": " + std::to_string(sw) + ",\n"
+		       "  \"block_size\": " + std::to_string(B) + ",\n"
+		       "  \"rms_norm_eps\": 1e-6,\n"
+		       "  \"rope_theta\": 10000.0,\n"
+		       "  \"dflash_config\": {\n"
+		       "    \"target_layer_ids\": " + layer_ids + ",\n"
+		       "    \"target_hidden_size\": " + std::to_string(target_d) + ",\n"
+		       "    \"mask_token_id\": 15,\n"
+		       "    \"conv_kernel_size\": " + std::to_string(conv_k) + ",\n"
+		       "    \"conv_group_size\": " + std::to_string(conv_g) + ",\n"
+		       "    \"selector_rank\": " + std::to_string(sel_r) + ",\n"
+		       "    \"selector_top_k\": " + std::to_string(sel_k) + "\n"
+		       "  }\n"
+		       "}\n");
+
+	auto det = [](size_t n, uint32_t seed, float scale) {
+		std::vector<float> out(n);
+		uint64_t s = 0x9E3779B97F4A7C15ull ^ seed;
+		for (size_t i = 0u; i < n; i++) {
+			s = s * 6364136223846793005ull + 1442695040888963407ull;
+			out[i] = static_cast<float>(static_cast<int32_t>((s >> 40) & 0xFFu) - 128) * (scale / 128.0f);
+		}
+		return out;
+	};
+	std::vector<MlxSfTensor> ts;
+	/* `bare` names a tensor the published checkpoint stores without the "model." prefix (lm_head, candidate_selector). */
+	auto add = [&](const std::string &stem, std::vector<uint64_t> shape, const std::vector<float> &v,
+		       const std::string &dtype = "F32", bool bare = false) {
+		const std::string name = (bare ? std::string() : spec.prefix) + stem;
+		if (name != spec.omit)
+			add_mlx_float_tensor(ts, name, shape, v, dtype);
+	};
+	add("fc.weight", {H, static_cast<uint64_t>(n_taps) * target_d},
+	    det(static_cast<size_t>(H) * n_taps * target_d, 1u, 0.2f), "BF16");
+	add("hidden_norm.weight", {H}, std::vector<float>(H, 1.0f));
+	add("norm.weight", {H}, std::vector<float>(H, 1.0f));
+	if (!spec.sidecar) {
+		add("embed_tokens.weight", {vocab, H}, det(static_cast<size_t>(vocab) * H, 2u, 0.4f));
+		add("lm_head.weight", {vocab, H}, det(static_cast<size_t>(vocab) * H, 3u, 0.3f), "F32", true);
+	}
+	for (uint32_t l = 0u; l < L; l++) {
+		const std::string pfx  = "layers." + std::to_string(l) + ".";
+		const uint32_t    base = 100u * (l + 1u);
+		add(pfx + "input_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+		add(pfx + "post_attention_layernorm.weight", {H}, std::vector<float>(H, 1.0f));
+		add(pfx + "self_attn.q_proj.weight", {q_dim, H}, det(static_cast<size_t>(q_dim) * H, base + 1u, 0.2f));
+		add(pfx + "self_attn.k_proj.weight", {kv_dim, H}, det(static_cast<size_t>(kv_dim) * H, base + 2u, 0.2f));
+		add(pfx + "self_attn.v_proj.weight", {kv_dim, H}, det(static_cast<size_t>(kv_dim) * H, base + 3u, 0.2f));
+		add(pfx + "self_attn.o_proj.weight", {H, q_dim}, det(static_cast<size_t>(H) * q_dim, base + 4u, 0.2f));
+		add(pfx + "self_attn.q_norm.weight", {hd}, std::vector<float>(hd, 1.0f));
+		add(pfx + "self_attn.k_norm.weight", {hd}, std::vector<float>(hd, 1.0f));
+		add(pfx + "mlp.gate_proj.weight", {I, H}, det(static_cast<size_t>(I) * H, base + 6u, 0.2f));
+		add(pfx + "mlp.up_proj.weight", {I, H}, det(static_cast<size_t>(I) * H, base + 7u, 0.2f));
+		add(pfx + "mlp.down_proj.weight", {H, I}, det(static_cast<size_t>(H) * I, base + 8u, 0.2f));
+		for (const char *conv : {"attention_conv", "mlp_conv"}) {
+			const bool         attn = (conv[0] == 'a');
+			std::vector<float> base_kernel =
+				det(static_cast<size_t>(2u) * conv_k * H, base + (attn ? 10u : 11u), 0.2f);
+			for (uint32_t side = 0u; side < 2u; side++) {
+				for (uint32_t c = 0u; c < H; c++)
+					base_kernel[(static_cast<size_t>(side) * conv_k) * H + c] += 1.0f; /* identity at tap 0 */
+			}
+			add(pfx + conv + ".base_kernel", {2u, conv_k, H}, base_kernel, "BF16");
+			add(pfx + conv + ".kernel_projection.weight", {static_cast<uint64_t>(2u) * conv_k * cg, H},
+			    det(static_cast<size_t>(2u) * conv_k * cg * H, base + (attn ? 5u : 9u), 0.2f), "BF16");
+		}
+	}
+	if (!spec.sidecar) {
+		add("candidate_selector.hidden_projection.weight", {sel_r, H},
+		    det(static_cast<size_t>(sel_r) * H, 501u, 0.2f), "BF16", true);
+		add("candidate_selector.predecessor_codebook", {vocab, sel_r},
+		    det(static_cast<size_t>(vocab) * sel_r, 502u, 0.3f), "BF16", true);
+		add("candidate_selector.successor_codebook", {vocab, sel_r},
+		    det(static_cast<size_t>(vocab) * sel_r, 503u, 0.3f), "BF16", true);
+	}
+	write_mlx_safetensors(dir / "model.safetensors", ts);
+}
+
+/* Parameter lists of the seven DFlash2 kernels, in order: p pointer, u uint32_t, i int32_t, f float. */
+struct Dflash2KernelSig {
+	const char *name;
+	const char *sig;
+};
+const Dflash2KernelSig kDflash2Sigs[] = {
+	/* hidden, taps, n_tokens, d_model, row_stride, col_offset */
+	{"dflash2_capture_tap", "ppuuuu"},
+	/* x, norm_w, n_heads, head_dim, eps, pos0, rope_theta */
+	{"dflash2_head_norm_rope", "ppuufuf"},
+	/* k_src, v_src, ring_k, ring_v, n_rows, kv_dim, first_pos, kv_cap */
+	{"dflash2_ring_store", "ppppuuuu"},
+	/* src, coeffs, base, out, hidden, group_size, taps, side */
+	{"dflash2_causal_conv", "ppppuuuu"},
+	/* q, k_blk, v_blk, ring_k, ring_v, out, block_rows, n_head, n_kv, head_dim, win_start, win_len, kv_cap, sliding_window, is_causal */
+	{"dflash2_sw_gqa_attn", "ppppppuuuuuuuuu"},
+	/* logits, topk_ids, topk_unary, out_tokens, V, K */
+	{"dflash2_selector_topk", "ppppuu"},
+	/* topk_ids, topk_unary, proj_h, pred_cb, succ_cb, out_tokens, anchor_token, n_draft, K, R */
+	{"dflash2_selector_greedy", "ppppppiuuu"},
+};
+
+/* Registers all seven signatures: every DFlash2 launch of the mock log then decodes its arguments. */
+bool register_dflash2_signatures(int (*set_sig)(const char *, const char *))
+{
+	for (const Dflash2KernelSig &k : kDflash2Sigs) {
+		if (set_sig(k.name, k.sig) != 0)
+			return false;
+	}
+	return true;
+}
+
+/* True when the log holds DFlash2 launches and every one of them decoded through its registered signature. */
+bool dflash2_launches_decode(const mock_hip_state *st)
+{
+	int seen = 0;
+	for (int i = 0; i < st->launch_log_count; i++) {
+		const mock_hip_launch_record &r = st->launch_log[i];
+		if (std::strncmp(r.name, "dflash2_", 8u) != 0)
+			continue;
+		int want = -1;
+		for (const Dflash2KernelSig &k : kDflash2Sigs) {
+			if (std::strcmp(k.name, r.name) == 0)
+				want = static_cast<int>(std::strlen(k.sig));
+		}
+		if (want < 0 || r.n_args != want)
+			return false;
+		seen++;
+	}
+	return seen > 0;
+}
+
+/* Launch records of one kernel, in launch order. */
+std::vector<mock_hip_launch_record> launches_of(const mock_hip_state *st, const char *name)
+{
+	std::vector<mock_hip_launch_record> out;
+	for (int i = 0; i < st->launch_log_count; i++) {
+		if (std::strcmp(st->launch_log[i].name, name) == 0)
+			out.push_back(st->launch_log[i]);
+	}
+	return out;
+}
+
+/* Index of the first launch named `name` in the log, -1 when there is none. */
+int first_launch(const mock_hip_state *st, const char *name)
+{
+	for (int i = 0; i < st->launch_log_count; i++) {
+		if (std::strcmp(st->launch_log[i].name, name) == 0)
+			return i;
+	}
+	return -1;
+}
+
+/* Requested size of the newest device allocation at `ptr` (a pointer launch argument), 0 when the log has none. */
+size_t alloc_bytes_of(const mock_hip_state *st, unsigned long long ptr)
+{
+	for (int i = st->alloc_log_count - 1; i >= 0; i--) {
+		if (reinterpret_cast<uintptr_t>(st->alloc_log[i].ptr) == static_cast<uintptr_t>(ptr))
+			return st->alloc_log[i].bytes;
+	}
+	return 0u;
+}
+
+/* The bit pattern the mock records for a float launch argument. */
+unsigned long long f32_arg_bits(float f)
+{
+	uint32_t u = 0u;
+	std::memcpy(&u, &f, sizeof(u));
+	return u;
+}
+
+/*
+ * HipBackend DFlash2 drafter: checkpoints that do not fit the target (or ship half a conv or selector) are refused before any
+ * device allocation, a drafter that runs out of device memory part-way through the upload rolls every buffer back (and a
+ * failed reload keeps the loaded drafter), tap capture launches one capture kernel per tap layer into the right column block
+ * of a slot-0 forward that spans all of them, commit ingests the staged rows without leaving the device (fc over the raw
+ * residual taps through the FP32 kernel), the draft pass launches the seven DFlash2 kernels with the arguments they expect
+ * (the two sides of the linear conv, the block mask, the anchor-seeded greedy walk) and only the (B - 1) int32 draft token
+ * IDs come back to the host.
+ */
+void test_hip_dflash2(const std::string &mock_lib_path,
+		      const std::string &hsaco_path,
+		      mock_hip_state *(*get_state)(),
+		      void (*reset_state)())
+{
+	void *mock = dlopen(mock_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	CHECK(mock != nullptr);
+	auto set_sig = reinterpret_cast<int (*)(const char *, const char *)>(dlsym(mock, "mock_hip_set_signature"));
+	CHECK(set_sig != nullptr);
+	CHECK(register_dflash2_signatures(set_sig));
+
+	TempFile tf;
+	write_minimal_qwen3_gguf(tf, 16u, GgmlType::F32, 32u, 64u, GgmlType::F32, 16u);
+	GgufFile    gguf;
+	ModelConfig cfg;
+	CHECK(gguf.open(tf.path) == 0);
+	CHECK(gguf.parse_model_config(cfg) == 0);
+	CHECK_EQ(cfg.n_layers, 2);
+	CHECK_EQ(cfg.d_model, 32);
+	CHECK_EQ(cfg.vocab_size, 16);
+
+	Dflash2CkptSpec published, causal_spec, half_conv_spec, half_selector_spec;
+	published.prefix        = "";
+	causal_spec.is_causal   = true;
+	half_conv_spec.omit     = "model.layers.1.mlp_conv.base_kernel";
+	half_selector_spec.omit = "candidate_selector.successor_codebook";
+
+	TempDir ckpt("d2_ok"), causal("d2_causal"), wide("d2_wide"), bad_layer("d2_layer"), big_vocab("d2_vocab"),
+		half_conv("d2_half_conv"), half_selector("d2_half_sel");
+	write_dflash2_checkpoint(ckpt.path, 32u, 16u, "[0, 1]", 2u, published);
+	write_dflash2_checkpoint(causal.path, 32u, 16u, "[0, 1]", 2u, causal_spec);
+	write_dflash2_checkpoint(wide.path, 24u, 16u, "[0, 1]", 2u);
+	write_dflash2_checkpoint(bad_layer.path, 32u, 16u, "[0, 5]", 2u);
+	write_dflash2_checkpoint(big_vocab.path, 32u, 32u, "[0, 1]", 2u);
+	write_dflash2_checkpoint(half_conv.path, 32u, 16u, "[0, 1]", 2u, half_conv_spec);
+	write_dflash2_checkpoint(half_selector.path, 32u, 16u, "[0, 1]", 2u, half_selector_spec);
+
+	reset_state();
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state(32u) == 0);
+		mock_hip_state *st = get_state();
+
+		std::string          err;
+		std::vector<int32_t> toks;
+		CHECK_EQ(hip->dflash2_block_size(), 0);
+		CHECK(hip->run_dflash2_draft_block(1, 0u, 3u, toks, nullptr, &err) == -ENOTSUP);
+
+		/* A checkpoint that does not fit the target, or ships half a conv or selector, is refused before any device allocation. */
+		const int base_allocs  = st->active_allocs;
+		const int base_mallocs = st->malloc_count;
+		CHECK(hip->load_dflash2_drafter(wide.path.string(), &err) == -EINVAL &&
+		      err.find("target_hidden_size") != std::string::npos);
+		CHECK(hip->load_dflash2_drafter(bad_layer.path.string(), &err) == -EINVAL &&
+		      err.find("layer") != std::string::npos);
+		CHECK(hip->load_dflash2_drafter(big_vocab.path.string(), &err) == -EINVAL &&
+		      err.find("vocab_size") != std::string::npos);
+		CHECK(hip->load_dflash2_drafter(half_conv.path.string(), &err) == -EINVAL &&
+		      err.find("conv") != std::string::npos);
+		CHECK(hip->load_dflash2_drafter(half_selector.path.string(), &err) == -EINVAL &&
+		      err.find("selector") != std::string::npos);
+		CHECK(hip->load_dflash2_drafter("/nonexistent/dflash2", &err) != 0);
+		CHECK_EQ(st->malloc_count, base_mallocs);
+		CHECK_EQ(hip->dflash2_block_size(), 0);
+
+		/* Device memory runs out after n successful allocations: every n rolls back to the pre-load state. */
+		int ok_after = -1;
+		for (int n = 0; n < 2048; n++) {
+			st->fail_malloc_after = n;
+			const int rc = hip->load_dflash2_drafter(ckpt.path.string(), &err);
+			st->fail_malloc_after = -1;
+			if (rc == 0) {
+				ok_after = n;
+				break;
+			}
+			CHECK_EQ(rc, -ENOMEM);
+			CHECK_EQ(st->active_allocs, base_allocs);
+			CHECK_EQ(hip->dflash2_block_size(), 0);
+		}
+		CHECK(ok_after > 40); /* weights, rings and scratch of both layers, convs, selector, embedding and head */
+		CHECK_EQ(hip->dflash2_block_size(), 8);
+		const int with_drafter = st->active_allocs;
+		CHECK(with_drafter > base_allocs);
+
+		/* Reloading replaces the drafter; a reload that runs out of memory keeps the loaded one. */
+		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) == 0);
+		CHECK_EQ(st->active_allocs, with_drafter);
+		st->fail_malloc_after = 3;
+		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) == -ENOMEM);
+		st->fail_malloc_after = -1;
+		CHECK_EQ(st->active_allocs, with_drafter);
+		CHECK_EQ(hip->dflash2_block_size(), 8);
+
+		CHECK(hip->set_hidden_tap_layers({0u, 7u}) == -EINVAL);
+		CHECK(hip->set_hidden_tap_layers({1u, 1u}) == -EINVAL);
+		CHECK(hip->set_hidden_tap_layers({0u}) == -EINVAL);
+		CHECK(hip->set_hidden_tap_layers({0u, 1u}) == 0);
+
+		auto count_launches = [&](const char *name) {
+			int n = 0;
+			for (int i = 0; i < st->launch_log_count; i++) {
+				if (std::strcmp(st->launch_log[i].name, name) == 0)
+					n++;
+			}
+			return n;
+		};
+
+		/* A slot-0 forward over both tap layers: one capture kernel per tap into its own column block. */
+		const std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6};
+		st->launch_log_count = 0;
+		st->alloc_log_count  = 0;
+		CHECK(hip->embed_tokens(prompt.data(), 6u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 2u, 0u, 0u, 6u) == 0);
+		CHECK(hip->sync() == 0);
+		int taps = 0;
+		for (int i = 0; i < st->launch_log_count; i++) {
+			const mock_hip_launch_record &r = st->launch_log[i];
+			if (std::strcmp(r.name, "dflash2_capture_tap") != 0)
+				continue;
+			CHECK_EQ(r.n_args, 6);
+			CHECK(r.args[0] != 0u && r.args[1] != 0u && r.args[0] != r.args[1]);
+			CHECK_EQ(r.args[2], 6);              /* rows */
+			CHECK_EQ(r.args[3], 32);             /* d_model */
+			CHECK_EQ(r.args[4], 64);             /* row stride: n_taps * d_model */
+			CHECK_EQ(r.args[5], taps * 32);      /* column block of tap k */
+			CHECK_EQ(alloc_bytes_of(st, r.args[1]), 6 * 2 * 32 * 4); /* staging: [rows, n_taps * d_model] floats */
+			taps++;
+		}
+		CHECK_EQ(taps, 2);
+		CHECK(dflash2_launches_decode(st));
+
+		/* Commit ingests the staged rows on the device: one ring store per layer, no host transfer. */
+		CHECK(hip->commit_dflash2_taps(7u) == -EINVAL);
+		st->launch_log_count = 0;
+		st->copy_log_count   = 0;
+		CHECK(hip->commit_dflash2_taps(6u) == 0);
+		CHECK_EQ(count_launches("dflash2_ring_store"), 2);
+		CHECK_EQ(st->copy_log_count, 0);
+		CHECK(dflash2_launches_decode(st));
+		for (const mock_hip_launch_record &r : launches_of(st, "dflash2_ring_store")) {
+			CHECK_EQ(r.n_args, 8);
+			CHECK_EQ(r.args[4], 6);              /* rows */
+			CHECK_EQ(r.args[5], 16);             /* kv_dim: n_kv * head_dim */
+			CHECK_EQ(r.args[6], 0);              /* first absolute position */
+			CHECK_EQ(r.args[7], 40);             /* ring capacity: sliding_window + max(block_size, 32) */
+		}
+		const std::vector<mock_hip_launch_record> ctx_rope = launches_of(st, "dflash2_head_norm_rope");
+		CHECK_EQ(ctx_rope.size(), 2);            /* K of the context rows, one per layer */
+		for (const mock_hip_launch_record &r : ctx_rope) {
+			CHECK_EQ(r.n_args, 7);
+			CHECK_EQ(r.gx, 2);                   /* n_kv heads */
+			CHECK_EQ(r.gy, 6);                   /* context rows */
+			CHECK_EQ(r.args[2], 2);              /* n_heads */
+			CHECK_EQ(r.args[3], 8);              /* head_dim */
+			CHECK_EQ(r.args[4], f32_arg_bits(1e-6f));
+			CHECK_EQ(r.args[5], 0);              /* absolute position of the first context row */
+			CHECK_EQ(r.args[6], f32_arg_bits(10000.0f));
+		}
+		CHECK(hip->commit_dflash2_taps(1u) == -EINVAL); /* a commit consumes the staging area */
+
+		/* The draft pass: only the (B - 1) token IDs travel back (plus the logits when asked for). */
+		st->launch_log_count = 0;
+		st->copy_log_count   = 0;
+		CHECK(hip->run_dflash2_draft_block(3, 6u, 5u, toks, nullptr, &err) == 0);
+		CHECK_EQ(toks.size(), 5);
+		int    d2h_copies = 0;
+		size_t d2h_bytes  = 0u;
+		for (int i = 0; i < st->copy_log_count; i++) {
+			if (st->copy_log[i].kind == MOCK_HIP_COPY_D2H) {
+				d2h_copies++;
+				d2h_bytes += st->copy_log[i].bytes;
+			}
+		}
+		CHECK_EQ(d2h_copies, 1);
+		CHECK_EQ(d2h_bytes, 7u * sizeof(int32_t));
+		CHECK_EQ(count_launches("dflash2_sw_gqa_attn"), 2);
+		CHECK_EQ(count_launches("dflash2_selector_topk"), 1);
+		CHECK_EQ(count_launches("dflash2_selector_greedy"), 1);
+		CHECK_EQ(count_launches("dflash2_selector_viterbi"), 0);
+		CHECK(dflash2_launches_decode(st));
+
+		/* Linear two-sided DFlashGroupedConv: attention and MLP of each layer filter their input (side 0), then their output (side 1). */
+		const std::vector<mock_hip_launch_record> convs = launches_of(st, "dflash2_causal_conv");
+		CHECK_EQ(convs.size(), 8);
+		for (size_t i = 0u; i < convs.size(); i++) {
+			CHECK_EQ(convs[i].n_args, 8);
+			CHECK_EQ(convs[i].gx, 1);            /* ceil(hidden / 256) */
+			CHECK_EQ(convs[i].gy, 8);            /* one row per block position */
+			CHECK(convs[i].args[0] != convs[i].args[3]); /* out of place */
+			CHECK_EQ(convs[i].args[1], convs[0].args[1]); /* every launch reads the same kernel-delta projection */
+			CHECK_EQ(convs[i].args[4], 32);      /* hidden */
+			CHECK_EQ(convs[i].args[5], 8);       /* group_size */
+			CHECK_EQ(convs[i].args[6], 2);       /* taps */
+			CHECK_EQ(convs[i].args[7], i % 2u);  /* side */
+		}
+		CHECK_EQ(convs[0].args[2], convs[1].args[2]); /* both sides of one sublayer share its base kernel */
+		CHECK_EQ(convs[2].args[2], convs[3].args[2]);
+		CHECK(convs[0].args[2] != convs[2].args[2]);  /* attention_conv and mlp_conv have their own */
+		CHECK(convs[0].args[2] != convs[4].args[2]);  /* and so does every layer */
+
+		const std::vector<mock_hip_launch_record> ropes = launches_of(st, "dflash2_head_norm_rope");
+		CHECK_EQ(ropes.size(), 4);               /* Q and K of the block rows, per layer */
+		for (size_t i = 0u; i < ropes.size(); i++) {
+			CHECK_EQ(ropes[i].n_args, 7);
+			CHECK_EQ(ropes[i].gx, (i % 2u == 0u) ? 4 : 2); /* Q heads, then K heads */
+			CHECK_EQ(ropes[i].gy, 8);
+			CHECK_EQ(ropes[i].args[3], 8);
+			CHECK_EQ(ropes[i].args[5], 6);       /* the block starts at the draft position */
+		}
+
+		/* Block mask: bidirectional (is_causal 0) here; the window is the whole committed context (6 rows). */
+		const std::vector<mock_hip_launch_record> attn = launches_of(st, "dflash2_sw_gqa_attn");
+		for (const mock_hip_launch_record &r : attn) {
+			CHECK_EQ(r.n_args, 15);
+			CHECK_EQ(r.gx, 4);                   /* head */
+			CHECK_EQ(r.gy, 8);                   /* block row */
+			CHECK_EQ(r.shared, (6u + 8u) * sizeof(float));
+			CHECK_EQ(r.args[6], 8);              /* block_rows */
+			CHECK_EQ(r.args[7], 4);              /* n_head */
+			CHECK_EQ(r.args[8], 2);              /* n_kv */
+			CHECK_EQ(r.args[9], 8);              /* head_dim */
+			CHECK_EQ(r.args[10], 0);             /* win_start */
+			CHECK_EQ(r.args[11], 6);             /* win_len */
+			CHECK_EQ(r.args[12], 40);            /* kv_cap */
+			CHECK_EQ(r.args[13], 8);             /* sliding_window */
+			CHECK_EQ(r.args[14], 0);             /* is_causal */
+		}
+
+		/* Raw backbone logits -> top-K per position -> the walk seeded with the anchor token. */
+		const std::vector<mock_hip_launch_record> topk   = launches_of(st, "dflash2_selector_topk");
+		const std::vector<mock_hip_launch_record> greedy = launches_of(st, "dflash2_selector_greedy");
+		CHECK_EQ(topk.size(), 1);
+		CHECK_EQ(greedy.size(), 1);
+		CHECK(first_launch(st, "dflash2_selector_topk") < first_launch(st, "dflash2_selector_greedy"));
+		CHECK_EQ(topk[0].n_args, 6);
+		CHECK_EQ(topk[0].gx, 7);                 /* one workgroup per drafted position */
+		CHECK_EQ(topk[0].args[4], 16);           /* V */
+		CHECK_EQ(topk[0].args[5], 4);            /* K = selector_top_k */
+		CHECK_EQ(greedy[0].n_args, 10);
+		CHECK_EQ(greedy[0].gx, 1);               /* one workgroup walks the positions in order */
+		CHECK_EQ(greedy[0].args[0], topk[0].args[1]); /* the walk reads the ids and the unary scores top-K wrote */
+		CHECK_EQ(greedy[0].args[1], topk[0].args[2]);
+		CHECK_EQ(greedy[0].args[5], topk[0].args[3]); /* and overwrites the unary-argmax drafts in place */
+		CHECK_EQ(greedy[0].args[6], 3);          /* anchor_token */
+		CHECK_EQ(greedy[0].args[7], 7);          /* n_draft = block_size - 1 */
+		CHECK_EQ(greedy[0].args[8], 4);          /* K */
+		CHECK_EQ(greedy[0].args[9], 16);         /* selector_rank */
+
+		std::vector<float> logits;
+		st->copy_log_count = 0;
+		CHECK(hip->run_dflash2_draft_block(3, 6u, 5u, toks, &logits, &err) == 0);
+		CHECK_EQ(logits.size(), 5u * 16u);
+		d2h_copies = 0;
+		d2h_bytes  = 0u;
+		for (int i = 0; i < st->copy_log_count; i++) {
+			if (st->copy_log[i].kind == MOCK_HIP_COPY_D2H) {
+				d2h_copies++;
+				d2h_bytes += st->copy_log[i].bytes;
+			}
+		}
+		CHECK_EQ(d2h_copies, 2);
+		CHECK_EQ(d2h_bytes, 7u * sizeof(int32_t) + 7u * 16u * sizeof(float));
+		CHECK(hip->run_dflash2_draft_block(16, 6u, 5u, toks, nullptr, &err) == -EINVAL); /* anchor outside the vocabulary */
+
+		/* Rewinding past the committed end is refused, rewinding inside it is not. */
+		CHECK(hip->rollback_dflash2_kv(10u, &err) == -ERANGE);
+		CHECK(hip->rollback_dflash2_kv(4u, &err) == 0);
+		CHECK(hip->reset_dflash2_state() == 0);
+
+		/* A forward that does not span every tap layer stages nothing. */
+		CHECK(hip->run_layer_range_slot(0u, 2u, 0u, 0u, 6u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, 6u) == 0);
+		CHECK_EQ(count_launches("dflash2_capture_tap"), 0);
+		CHECK(hip->commit_dflash2_taps(1u) == -EINVAL);
+
+		/* Out of device memory while growing the staging area fails the forward and leaves the backend usable. */
+		const std::vector<int32_t> longer = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+		CHECK(hip->embed_tokens(longer.data(), 15u) == 0);
+		st->fail_malloc_after = 0;
+		CHECK_EQ(hip->run_layer_range_slot(0u, 2u, 0u, 0u, 15u), -ENOMEM);
+		st->fail_malloc_after = -1;
+		CHECK(hip->embed_tokens(longer.data(), 15u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 2u, 0u, 0u, 15u) == 0);
+
+		/*
+		 * fc projects the raw target residuals, which can exceed the FP16 range: it takes the FP32 scalar kernel even
+		 * when 15 rows would send a projection to the FP16 matrix cores (the K / V projections of the same rows do).
+		 */
+		st->launch_log_count = 0;
+		CHECK(hip->commit_dflash2_taps(15u) == 0);
+		std::string first_matmul;
+		bool        wmma_projection = false;
+		for (int i = 0; i < st->launch_log_count; i++) {
+			const std::string nm = st->launch_log[i].name;
+			if (nm.rfind("matmul_", 0u) != 0u)
+				continue;
+			if (first_matmul.empty())
+				first_matmul = nm;
+			wmma_projection = wmma_projection || nm == "matmul_f16_wmma";
+		}
+		CHECK_EQ_STR(first_matmul, "matmul_f16");
+		CHECK(wmma_projection);
+
+		/* Capture off keeps the drafter resident but stages nothing. */
+		CHECK(hip->set_hidden_tap_layers({}) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->embed_tokens(prompt.data(), 6u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 2u, 0u, 0u, 6u) == 0);
+		CHECK_EQ(count_launches("dflash2_capture_tap"), 0);
+		CHECK(hip->commit_dflash2_taps(1u) == -EINVAL);
+		CHECK_EQ(hip->dflash2_block_size(), 8);
+
+		/* A causal checkpoint (is_causal in config.json) reaches the attention kernel as is_causal = 1. */
+		CHECK(hip->load_dflash2_drafter(causal.path.string(), &err) == 0);
+		CHECK(hip->set_hidden_tap_layers({0u, 1u}) == 0);
+		CHECK(hip->embed_tokens(prompt.data(), 6u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 2u, 0u, 0u, 6u) == 0);
+		CHECK(hip->commit_dflash2_taps(6u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_dflash2_draft_block(3, 6u, 5u, toks, nullptr, &err) == 0);
+		const std::vector<mock_hip_launch_record> causal_attn = launches_of(st, "dflash2_sw_gqa_attn");
+		CHECK_EQ(causal_attn.size(), 2);
+		for (const mock_hip_launch_record &r : causal_attn) {
+			CHECK_EQ(r.n_args, 15);
+			CHECK_EQ(r.shared, (6u + 8u) * sizeof(float));
+			CHECK_EQ(r.args[13], 8);
+			CHECK_EQ(r.args[14], 1);
+		}
+	}
+	CHECK(get_state()->active_allocs == 0);
+	CHECK(get_state()->free_while_async_pending == 0);
+}
+
+/*
+ * DFlash2 on an mHC (Qwen4Exp, hc_mult = 4) target: tap L is the d_model-wide hc_attn readout (mixed_out) at the entry of
+ * layer L + 1, as upstream SGLang captures it. The capture kernel therefore reads the buffer the attention-stage pre-mix of
+ * layer L + 1 just wrote, before that layer's FFN-stage mix: the multi-launch pre-mix ending in mhc_mix_gated. The last
+ * layer cannot be tapped; a checkpoint cut for the stream-concatenated residual is refused; the draft pass never touches
+ * the hyper-connection kernels; and a sidecar checkpoint drafts through the target's d_model-wide embedding and lm_head.
+ */
+void test_hip_dflash2_mhc_target(const std::string &mock_lib_path,
+				 const std::string &hsaco_path,
+				 mock_hip_state *(*get_state)(),
+				 void (*reset_state)())
+{
+	void *mock = dlopen(mock_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	CHECK(mock != nullptr);
+	auto set_sig = reinterpret_cast<int (*)(const char *, const char *)>(dlsym(mock, "mock_hip_set_signature"));
+	CHECK(set_sig != nullptr);
+	CHECK(register_dflash2_signatures(set_sig));
+	/* xn, gate, mixed_out, n_tokens, hc_mult, d_model */
+	CHECK(set_sig("mhc_mix_gated", "pppuuu") == 0);
+
+	TempFile tf;
+	write_minimal_qwen4exp_mhc_trunk_gguf(tf, 4u, 3u);
+	GgufFile    gguf;
+	ModelConfig cfg;
+	CHECK(gguf.open(tf.path) == 0);
+	CHECK(gguf.parse_model_config(cfg) == 0);
+	CHECK_EQ(cfg.hc_mult, 4);
+	CHECK_EQ(cfg.n_layers, 3);
+	CHECK_EQ(cfg.d_model, 32);
+	CHECK_EQ(cfg.vocab_size, 16);
+
+	Dflash2CkptSpec sidecar_spec;
+	sidecar_spec.sidecar = true;
+	TempDir ckpt("d2_mhc_ok"), sidecar("d2_mhc_side"), stream_wide("d2_mhc_wide");
+	write_dflash2_checkpoint(ckpt.path, 32u, 16u, "[0, 1]", 2u);
+	write_dflash2_checkpoint(sidecar.path, 32u, 16u, "[0, 1]", 2u, sidecar_spec);
+	write_dflash2_checkpoint(stream_wide.path, 128u, 16u, "[0, 1]", 2u); /* the 4 * d_model stream concatenation */
+
+	/*
+	 * A slot-0 forward of `rows` prompt tokens over all three four-stream layers with both taps armed: one capture per tap
+	 * layer, of the hc_attn readout. The pre-mix's last launch, mhc_mix_gated, writes the readout (argument 2), and the
+	 * capture kernel reads that very buffer right after the attention-stage pre-mix of layer L + 1.
+	 */
+	auto check_tapped_forward = [&](ComputeBackend &hip, mock_hip_state *st, uint32_t rows) {
+		const char *mix       = "mhc_mix_gated";
+		const int   mix_args  = 6;
+		const int   out_arg   = 2;
+		std::vector<int32_t> prompt(rows);
+		for (uint32_t i = 0u; i < rows; i++)
+			prompt[i] = static_cast<int32_t>(1u + i % 15u);
+		st->launch_log_count = 0;
+		CHECK(hip.embed_tokens(prompt.data(), rows) == 0);
+		CHECK(hip.run_layer_range_slot(0u, 3u, 0u, 0u, rows) == 0);
+		CHECK(hip.sync() == 0);
+		int      taps         = 0;
+		int      mixes        = 0; /* pre-mix launches so far: [attn0, ffn0, attn1, ffn1, attn2, ffn2] */
+		uint64_t last_mix_out = 0u;
+		for (int i = 0; i < st->launch_log_count; i++) {
+			const mock_hip_launch_record &r = st->launch_log[i];
+			if (std::strcmp(r.name, mix) == 0) {
+				CHECK_EQ(r.n_args, mix_args);
+				last_mix_out = r.args[out_arg];
+				mixes++;
+				continue;
+			}
+			if (std::strcmp(r.name, "dflash2_capture_tap") != 0)
+				continue;
+			CHECK_EQ(r.n_args, 6);
+			CHECK_EQ(mixes, 2 * (taps + 1) + 1); /* right after the hc_attn mix of layer L + 1 (L = taps) */
+			CHECK(last_mix_out != 0u && r.args[0] == last_mix_out); /* the readout buffer itself, not the stream residual */
+			CHECK_EQ(r.gx, (rows * 32u + 255u) / 256u); /* one thread per tap element: rows * 32 */
+			CHECK_EQ(r.args[2], rows);       /* rows */
+			CHECK_EQ(r.args[3], 32);         /* d_model: a tap is one plain residual wide */
+			CHECK_EQ(r.args[4], 64);         /* row stride: n_taps * d_model */
+			CHECK_EQ(r.args[5], taps * 32);  /* column block of tap k */
+			CHECK_EQ(alloc_bytes_of(st, r.args[1]), rows * 2 * 32 * 4); /* staging: d_model wide, not hc_mult * d_model */
+			taps++;
+		}
+		CHECK_EQ(mixes, 6);
+		CHECK_EQ(taps, 2);
+		CHECK(dflash2_launches_decode(st));
+	};
+
+	reset_state();
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state(32u) == 0);
+		mock_hip_state *st = get_state();
+
+		std::string          err;
+		std::vector<int32_t> toks;
+		CHECK(hip->load_dflash2_drafter(stream_wide.path.string(), &err) == -EINVAL &&
+		      err.find("target_hidden_size") != std::string::npos);
+		CHECK_EQ(hip->dflash2_block_size(), 0);
+
+		auto count_launches = [&](const char *name) {
+			int n = 0;
+			for (int i = 0; i < st->launch_log_count; i++) {
+				if (std::strcmp(st->launch_log[i].name, name) == 0)
+					n++;
+			}
+			return n;
+		};
+
+		const std::string          dirs[] = {ckpt.path.string(), sidecar.path.string()};
+		for (int variant = 0; variant < 2; variant++) {
+			CHECK(hip->load_dflash2_drafter(dirs[variant], &err) == 0);
+			CHECK_EQ(hip->dflash2_block_size(), 8);
+			CHECK(hip->set_hidden_tap_layers({0u, 2u}) == -ENOTSUP); /* layer 2 is the last: no layer 3 readout */
+			CHECK(hip->set_hidden_tap_layers({0u, 7u}) == -EINVAL);
+			CHECK(hip->set_hidden_tap_layers({0u, 1u}) == 0);
+
+			/* The slot-0 forward over the four-stream target: one capture per tap layer, of the hc_attn readout. */
+			check_tapped_forward(*hip, st, 6u);
+			CHECK(hip->commit_dflash2_taps(6u) == 0);
+
+			/* The draft pass runs the drafter's own plain-residual layers: no hyper-connection kernel, one D2H copy of tokens. */
+			st->launch_log_count = 0;
+			st->copy_log_count   = 0;
+			CHECK(hip->run_dflash2_draft_block(3, 6u, 5u, toks, nullptr, &err) == 0);
+			CHECK_EQ(toks.size(), 5);
+			CHECK(dflash2_launches_decode(st));
+			for (int i = 0; i < st->launch_log_count; i++) {
+				const std::string nm = st->launch_log[i].name;
+				CHECK(nm.rfind("mhc_", 0u) != 0u);
+				CHECK(nm.rfind("glm5_hc_", 0u) != 0u);
+			}
+			int    d2h_copies = 0;
+			size_t d2h_bytes  = 0u;
+			for (int i = 0; i < st->copy_log_count; i++) {
+				if (st->copy_log[i].kind == MOCK_HIP_COPY_D2H) {
+					d2h_copies++;
+					d2h_bytes += st->copy_log[i].bytes;
+				}
+			}
+			CHECK_EQ(d2h_copies, 1);
+			CHECK_EQ(d2h_bytes, 7u * sizeof(int32_t));
+			CHECK_EQ(count_launches("dflash2_causal_conv"), 8);
+			CHECK_EQ(count_launches("dflash2_sw_gqa_attn"), 2);
+			CHECK_EQ(count_launches("dflash2_selector_topk"), 1);
+			const std::vector<mock_hip_launch_record> topk = launches_of(st, "dflash2_selector_topk");
+			if (variant == 0) {
+				CHECK_EQ(count_launches("dflash2_selector_greedy"), 1);
+				CHECK_EQ(topk[0].args[5], 4);    /* K = selector_top_k */
+			} else {
+				CHECK_EQ(count_launches("dflash2_selector_greedy"), 0); /* no selector: the unary argmax drafts */
+				CHECK_EQ(topk[0].args[5], 1);    /* K = 1 */
+			}
+		}
+	}
+	CHECK(get_state()->active_allocs == 0);
+	CHECK(get_state()->free_while_async_pending == 0);
+
+	/* A prefill-sized chunk (more than 16 rows) taps the same mhc_mix_gated readout. */
+	reset_state();
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state(32u) == 0);
+		std::string err;
+		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) == 0);
+		CHECK(hip->set_hidden_tap_layers({0u, 1u}) == 0);
+		check_tapped_forward(*hip, get_state(), 20u);
+	}
+	CHECK(get_state()->active_allocs == 0);
+	CHECK(get_state()->free_while_async_pending == 0);
+}
+
+/*
+ * Speculative MTP with draft_gpu == target_gpu == HIP and no separate MTP checkpoint: the embedded MTP block loads next to the
+ * trunk on ONE HipBackend (one HSACO module, no second upload of the trunk, embedding and head) and the engine serves a
+ * request through it. A separate MTP checkpoint keeps two backends and uploads more.
+ */
+void test_hip_same_gpu_mtp_engine(const std::string &mock_lib_path,
+				  const std::string &hsaco_path,
+				  mock_hip_state *(*get_state)(),
+				  void (*reset_state)())
+{
+	struct Unlink {
+		std::string path;
+		~Unlink() { ::unlink(path.c_str()); }
+	} model{cinder::test_synth::write_cycle_model(971u, 8u, /*with_mtp=*/true, "hip_mock_mtp")};
+
+	EngineOptions o{};
+	o.mode               = ExecMode::Speculative;
+	o.draft_mode         = DraftMode::Mtp;
+	o.model_path         = model.path;
+	o.target_gpu         = GpuChoice::Hip;
+	o.draft_gpu          = GpuChoice::Hip;
+	o.hip_lib_path       = mock_lib_path;
+	o.hsaco_path         = hsaco_path;
+	o.draft_tokens       = 2u;
+	o.context_len        = 64u;
+	o.prefill_chunk      = 8u;
+	o.wire_f32           = true;
+	o.max_batch_size     = 1u;
+	o.prefix_cache_slots = 0u;
+	o.matmul_path        = MatmulPath::Scalar;
+
+	std::string err;
+	size_t      one_backend_h2d     = 0u;
+	int         one_backend_mallocs = 0;
+	reset_state();
+	{
+		DualGpuEngine eng;
+		CHECK(eng.init(o, &err) == 0);
+		mock_hip_state *st = get_state();
+		CHECK_EQ(st->module_load_count, 1);
+		CHECK(st->active_allocs > 0);
+		one_backend_h2d     = st->h2d_memcpy_bytes;
+		one_backend_mallocs = st->malloc_count;
+
+		std::vector<int32_t> prompt;
+		for (int32_t t = 5; t < 13; t++)
+			prompt.push_back(t);
+		RunStats stats{};
+		CHECK(eng.generate(prompt, 6u, stats, nullptr, &err) == 0);
+		CHECK(stats.generated_tokens == 6u && stats.spec_rounds > 0u);
+		CHECK_EQ(st->module_load_count, 1);
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
+	CHECK_EQ(get_state()->module_unload_count, 1);
+	CHECK_EQ(get_state()->free_while_async_pending, 0);
+
+	reset_state();
+	{
+		EngineOptions sep = o;
+		sep.mtp_model_path = model.path;
+		DualGpuEngine eng;
+		CHECK(eng.init(sep, &err) == 0);
+		mock_hip_state *st = get_state();
+		CHECK_EQ(st->module_load_count, 2);
+		CHECK(st->h2d_memcpy_bytes > one_backend_h2d);
+		CHECK(st->malloc_count > one_backend_mallocs);
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
+}
+
+/*
+ * Edge cases for HIP DFlash2: ring wrap & skip (> kv_cap), chunked ingest (> 128 rows), position-gap restart,
+ * rollback at/below ring watermark, upload/ingest/draft fault injection with stream drain & zero leaks, eager
+ * (non-captured) tapped 1-token forward under HIP Graph mode, and DualGpuEngine DraftMode::DFlash2 on HIP.
+ */
+void test_hip_dflash2_edge_cases_and_engine(const std::string &mock_lib_path,
+					    const std::string &hsaco_path,
+					    mock_hip_state *(*get_state)(),
+					    void (*reset_state)())
+{
+	void *mock = dlopen(mock_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	CHECK(mock != nullptr);
+	auto set_sig = reinterpret_cast<int (*)(const char *, const char *)>(dlsym(mock, "mock_hip_set_signature"));
+	CHECK(set_sig != nullptr);
+
+	TempFile q3_tf;
+	write_minimal_qwen3_gguf(q3_tf, 16u, GgmlType::F16);
+	GgufFile    q3_gguf;
+	ModelConfig q3_cfg;
+	CHECK(q3_gguf.open(q3_tf.path) == 0);
+	CHECK(q3_gguf.parse_model_config(q3_cfg) == 0);
+
+	TempDir ckpt("dflash2_edge");
+	write_dflash2_checkpoint(ckpt.path, q3_cfg.d_model, q3_cfg.vocab_size, "[0, 1]", 2u);
+
+	/* 1. Upload memcpy failure cleans up every allocation cleanly. */
+	reset_state();
+	CHECK(register_dflash2_signatures(set_sig));
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(q3_gguf, q3_cfg, 0u, q3_cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state(256u) == 0);
+		mock_hip_state *st = get_state();
+		st->fail_memcpy_after = 2;
+		std::string err;
+		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) != 0);
+		st->fail_memcpy_after = -1;
+		CHECK_EQ(hip->dflash2_block_size(), 0u);
+		/* Subsequent clean load succeeds on the same backend. */
+		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) == 0);
+		CHECK_EQ(hip->dflash2_block_size(), 8u);
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
+	CHECK_EQ(get_state()->free_while_async_pending, 0);
+
+	/* 2. Ring wrap, win_start > 0, commit > kv_cap (skip path), chunked ingest (>128), restart, rollback & faults. */
+	reset_state();
+	CHECK(register_dflash2_signatures(set_sig));
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(q3_gguf, q3_cfg, 0u, q3_cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state(256u) == 0);
+		std::string err;
+		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) == 0);
+		CHECK(hip->set_hidden_tap_layers({0u, 1u}) == 0);
+		mock_hip_state *st = get_state();
+
+		/* Ingest 140 rows (> kv_cap=40 and > 128-row chunk size) in one commit -> skip path + win_start > 0. */
+		std::vector<int32_t> long_prompt(140u, 1);
+		CHECK(hip->embed_tokens(long_prompt.data(), 140u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, q3_cfg.n_layers, 0u, 0u, 140u) == 0);
+		CHECK(hip->sync() == 0);
+		CHECK(hip->commit_dflash2_taps(140u) == 0);
+
+		std::vector<int32_t> toks;
+		st->launch_log_count = 0;
+		CHECK(hip->run_dflash2_draft_block(2, 140u, 4u, toks, nullptr, &err) == 0);
+		CHECK_EQ(toks.size(), 4u);
+		const auto attn = launches_of(st, "dflash2_sw_gqa_attn");
+		CHECK_EQ(attn.size(), 2u);
+		for (const auto &r : attn) {
+			CHECK_EQ(r.args[10], 132); /* win_start = 140 - 8 */
+			CHECK_EQ(r.args[11], 8);   /* win_len = sliding_window */
+			CHECK_EQ(r.shared, (8u + 8u) * sizeof(float));
+		}
+
+		/* Rollback below ring_lo (100) restarts context cleanly; next draft sees win_len = 0. */
+		CHECK(hip->rollback_dflash2_kv(50u, &err) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_dflash2_draft_block(2, 50u, 4u, toks, nullptr, &err) == 0);
+		const auto attn_rb = launches_of(st, "dflash2_sw_gqa_attn");
+		CHECK_EQ(attn_rb.size(), 2u);
+		CHECK_EQ(attn_rb[0].args[10], 50);
+		CHECK_EQ(attn_rb[0].args[11], 0);
+		CHECK_EQ(attn_rb[0].shared, 8u * sizeof(float));
+
+		/* Position-gap restart: draft at pos=90 after committed pos=50 restarts context to win_len = 0. */
+		st->launch_log_count = 0;
+		CHECK(hip->run_dflash2_draft_block(2, 90u, 4u, toks, nullptr, &err) == 0);
+		const auto attn_gap = launches_of(st, "dflash2_sw_gqa_attn");
+		CHECK_EQ(attn_gap.size(), 2u);
+		CHECK_EQ(attn_gap[0].args[10], 90);
+		CHECK_EQ(attn_gap[0].args[11], 0);
+
+		/* Fault injection: ingest launch failure restarts ring, then next draft recovers cleanly. */
+		std::vector<int32_t> chunk4 = {1, 2, 3, 4};
+		CHECK(hip->embed_tokens(chunk4.data(), 4u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, q3_cfg.n_layers, 0u, 90u, 4u) == 0);
+		CHECK(hip->sync() == 0);
+		st->fail_launch_after = 1;
+		CHECK(hip->commit_dflash2_taps(4u) != 0);
+		st->fail_launch_after = -1;
+		CHECK_EQ(st->pending_async_ops, 0);
+
+		/* Fault injection: mid-queue draft failure drains stream, leaves toks empty, and next draft succeeds. */
+		st->fail_launch_after = 3;
+		CHECK(hip->run_dflash2_draft_block(2, 94u, 4u, toks, nullptr, &err) != 0);
+		CHECK(toks.empty());
+		CHECK_EQ(st->pending_async_ops, 0);
+		st->fail_launch_after = -1;
+		CHECK(hip->run_dflash2_draft_block(2, 94u, 4u, toks, nullptr, &err) == 0);
+		CHECK_EQ(toks.size(), 4u);
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
+	CHECK_EQ(get_state()->free_while_async_pending, 0);
+
+	/* 3. Tapped 1-token slot-0 forward stays eager (zero HIP Graph captures) even when graph capture is enabled. */
+	::unsetenv(kHipGraphDisableEnv);
+	reset_state();
+	CHECK(register_dflash2_signatures(set_sig));
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(q3_gguf, q3_cfg, 0u, q3_cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state(32u) == 0);
+		std::string err;
+		CHECK(hip->load_dflash2_drafter(ckpt.path.string(), &err) == 0);
+		CHECK(hip->set_hidden_tap_layers({0u, 1u}) == 0);
+		const int32_t tok = 3;
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, q3_cfg.n_layers, 0u, 0u, 1u) == 0);
+		CHECK(hip->sync() == 0);
+		CHECK_EQ(get_state()->captures, 0);
+		CHECK_EQ(get_state()->illegal_capture_ops, 0);
+		CHECK(hip->commit_dflash2_taps(1u) == 0);
+	}
+	::setenv(kHipGraphDisableEnv, "1", 1);
+	CHECK_EQ(get_state()->active_allocs, 0);
+
+	/* 4. Engine-level DualGpuEngine run with DraftMode::DFlash2 on GpuChoice::Hip. */
+	struct Unlink {
+		std::string path;
+		~Unlink() { ::unlink(path.c_str()); }
+	} model{cinder::test_synth::write_cycle_model(973u, 8u, /*with_mtp=*/false, "hip_mock_d2_eng")};
+	GgufFile    eng_gguf;
+	ModelConfig eng_cfg;
+	CHECK(eng_gguf.open(model.path) == 0 && eng_gguf.parse_model_config(eng_cfg) == 0);
+	TempDir eng_ckpt("dflash2_hip_eng");
+	write_dflash2_checkpoint(eng_ckpt.path, eng_cfg.d_model, eng_cfg.vocab_size, "[0, 1]", 2u);
+
+	EngineOptions o{};
+	o.mode               = ExecMode::Speculative;
+	o.draft_mode         = DraftMode::DFlash2;
+	o.model_path         = model.path;
+	o.dflash2_model_path = eng_ckpt.path.string();
+	o.target_gpu         = GpuChoice::Hip;
+	o.draft_gpu          = GpuChoice::Hip;
+	o.hip_lib_path       = mock_lib_path;
+	o.hsaco_path         = hsaco_path;
+	o.context_len        = 64u;
+	o.prefill_chunk      = 8u;
+	o.max_batch_size     = 2u; /* exercises resolve_auto_kv_pool_tokens with DFlash2 HIP VRAM estimate */
+	o.prefix_cache_slots = 0u;
+	o.matmul_path        = MatmulPath::Scalar;
+
+	reset_state();
+	CHECK(register_dflash2_signatures(set_sig));
+	{
+		std::string   err;
+		DualGpuEngine eng;
+		CHECK(eng.init(o, &err) == 0);
+		mock_hip_state *st = get_state();
+		CHECK_EQ(st->module_load_count, 1);
+		std::vector<int32_t> prompt = {5, 6, 7, 8, 9, 10};
+		RunStats stats{};
+		CHECK(eng.generate(prompt, 6u, stats, nullptr, &err) == 0);
+		CHECK(stats.generated_tokens == 6u && stats.spec_rounds > 0u);
+		CHECK_EQ(st->module_load_count, 1);
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
+	CHECK_EQ(get_state()->module_unload_count, 1);
+	CHECK_EQ(get_state()->free_while_async_pending, 0);
+
+	dlclose(mock);
+}
+
+
 void run_tests(const std::string &mock_lib_path)
 {
 	test_artifact_path_layouts();
@@ -10627,11 +14729,11 @@ void run_tests(const std::string &mock_lib_path)
 		CHECK(hip->sync() == 0);
 		CHECK(st->event_sync_count == syncs_after_lm);
 
-		cinder_metal_ctx_t *mctx = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
-					     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
+					     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 		CHECK(hip->write_hidden_to_shared(shared, 0u, 1u, false) == 0);
 		CHECK(hip->read_hidden_from_shared(shared, 0u, 1u, false) == 0);
 		CHECK(hip->export_layer_state(0u, 0u, 1u, shared, 0u) == 0);
@@ -10647,9 +14749,9 @@ void run_tests(const std::string &mock_lib_path)
 		void *host_raw = nullptr;
 		CHECK(posix_memalign(&host_raw, 16384u, 65536u) == 0 && host_raw != nullptr);
 		std::memset(host_raw, 0, 65536u);
-		cinder_metal_buf_t *host_shared = nullptr;
-		CHECK(cinder_metal_buf_wrap(mctx, host_raw, 0u, 65536u,
-					    CINDER_METAL_FLAG_ALLOW_STAGED,
+		macrdna_metal_buf_t *host_shared = nullptr;
+		CHECK(macrdna_metal_buf_wrap(mctx, host_raw, 0u, 65536u,
+					    MACRDNA_METAL_FLAG_ALLOW_STAGED,
 					    nullptr, nullptr, &host_shared) == 0);
 		CHECK(hip->write_hidden_to_shared(host_shared, 0u, 1u, false) == 0);
 		CHECK(hip->read_hidden_from_shared(host_shared, 0u, 1u, false) == 0);
@@ -10660,10 +14762,10 @@ void run_tests(const std::string &mock_lib_path)
 		CHECK(st->pending_async_ops == 0);
 		st->fail_launch_after = -1;
 
-		CHECK(cinder_metal_buf_destroy(host_shared) == 0);
+		CHECK(macrdna_metal_buf_destroy(host_shared) == 0);
 		std::free(host_raw);
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 	}
 
 	/* 9. Qwen3.5 LinearAttention (alloc OOM, snapshot/rollback, linear state transfer, LDS guard) */
@@ -10694,15 +14796,15 @@ void run_tests(const std::string &mock_lib_path)
 		CHECK(hip->snapshot_recurrent_state() == 0);
 		CHECK(hip->rollback_recurrent_state() == 0);
 
-		cinder_metal_ctx_t *mctx = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
-					     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
+					     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 		CHECK(hip->export_layer_state(0u, 0u, 1u, shared, 0u) == 0);
 		CHECK(hip->import_layer_state(0u, 0u, 1u, shared, 0u) == 0);
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 
 		/* LDS guard rejects oversized FullAttention head_dim and LinearAttention dims > 64 KiB */
 		ModelConfig bad_lds_cfg = cfg;
@@ -10740,11 +14842,11 @@ void run_tests(const std::string &mock_lib_path)
 		CHECK(hip_worker->load_model(moe_gguf, moe_cfg, 0u, moe_cfg.n_layers, false, false, worker_sl) == 0);
 		CHECK(hip_worker->alloc_state(32u) == 0);
 
-		cinder_metal_ctx_t *mctx = nullptr;
-		cinder_metal_buf_t *shared = nullptr;
-		CHECK(cinder_metal_ctx_create(&mctx) == 0);
-		CHECK(cinder_metal_hip_alloc(mctx, hip_trunk->hip_alloc_fns(), 65536u,
-					     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		macrdna_metal_ctx_t *mctx = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+		CHECK(macrdna_metal_hip_alloc(mctx, hip_trunk->hip_alloc_fns(), 65536u,
+					     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 
 		/* 4-byte wire_f32 alignment check rejects unaligned byte offsets */
 		const int32_t toks[2] = {1, 2};
@@ -10757,8 +14859,8 @@ void run_tests(const std::string &mock_lib_path)
 		CHECK(hip_trunk->run_layer_split_moe_finish(0u, 2u, shared, 8192u, false, true) == 0);
 
 		/* Worker unaligned wire_f32 rejected; valid route header executes cleanly */
-		struct cinder_metal_buf_info bi{};
-		CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+		struct macrdna_metal_buf_info bi{};
+		CHECK(macrdna_metal_buf_get_info(shared, &bi) == 0);
 		MoeRouteHeader hdr{};
 		hdr.n_tokens = 2u;
 		hdr.top_k    = moe_cfg.n_experts_used;
@@ -10778,8 +14880,8 @@ void run_tests(const std::string &mock_lib_path)
 		const int32_t dec_tok = 3;
 		CHECK(hip_trunk->run_mtp_step(&dec_tok, 2u, 1u, nullptr, 0u, true, logits.data()) == 0);
 
-		CHECK(cinder_metal_buf_destroy(shared) == 0);
-		cinder_metal_ctx_destroy(mctx);
+		CHECK(macrdna_metal_buf_destroy(shared) == 0);
+		macrdna_metal_ctx_destroy(mctx);
 
 		/* Standalone qwen4exp MTP: output_norm fallback succeeds; malformed output_hc_norm returns -EINVAL;
 		 * oversized standalone MTP head_dim rejected by post-load LDS check */
@@ -10936,11 +15038,11 @@ void run_tests(const std::string &mock_lib_path)
 
 			/* Dense-layer (!lw.is_moe) split-MoE begin returns 0 and zeros out_remote_active */
 			{
-				cinder_metal_ctx_t *dmctx = nullptr;
-				cinder_metal_buf_t *dshared = nullptr;
-				CHECK(cinder_metal_ctx_create(&dmctx) == 0);
-				CHECK(cinder_metal_hip_alloc(dmctx, hip->hip_alloc_fns(), 65536u,
-							     CINDER_METAL_FLAG_ALLOW_STAGED, &dshared) == 0);
+				macrdna_metal_ctx_t *dmctx = nullptr;
+				macrdna_metal_buf_t *dshared = nullptr;
+				CHECK(macrdna_metal_ctx_create(&dmctx) == 0);
+				CHECK(macrdna_metal_hip_alloc(dmctx, hip->hip_alloc_fns(), 65536u,
+							     MACRDNA_METAL_FLAG_ALLOW_STAGED, &dshared) == 0);
 
 				uint32_t dense_remote = 77u;
 				CHECK(hip->run_layer_split_moe_begin_slot(
@@ -10953,8 +15055,8 @@ void run_tests(const std::string &mock_lib_path)
 					      1u, dense_split_items, 2u, 0u, 2u, dshared, 0u, 4096u, true, &dense_remote) == 0);
 				CHECK(dense_remote == 0u);
 
-				CHECK(cinder_metal_buf_destroy(dshared) == 0);
-				cinder_metal_ctx_destroy(dmctx);
+				CHECK(macrdna_metal_buf_destroy(dshared) == 0);
+				macrdna_metal_ctx_destroy(dmctx);
 			}
 
 			/* Slot-specific capture & restore on slot 0 and slot 2 (Linear + FullAttention) */
@@ -11039,11 +15141,11 @@ void run_tests(const std::string &mock_lib_path)
 			CHECK(hip_worker->capture_state_snapshot_slot(2u, 2u, 0u, wsnap) == 0);
 			CHECK(hip_worker->restore_state_snapshot_slot(2u, wsnap) == 0);
 
-			cinder_metal_ctx_t *mctx = nullptr;
-			cinder_metal_buf_t *shared = nullptr;
-			CHECK(cinder_metal_ctx_create(&mctx) == 0);
-			CHECK(cinder_metal_hip_alloc(mctx, hip_trunk->hip_alloc_fns(), 65536u,
-						     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+			macrdna_metal_ctx_t *mctx = nullptr;
+			macrdna_metal_buf_t *shared = nullptr;
+			CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+			CHECK(macrdna_metal_hip_alloc(mctx, hip_trunk->hip_alloc_fns(), 65536u,
+						     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
 
 			const int32_t toks[2] = {1, 2};
 			CHECK(hip_trunk->embed_tokens(toks, 2u) == 0);
@@ -11112,8 +15214,8 @@ void run_tests(const std::string &mock_lib_path)
 			hip_trunk->reset_slot(0u);
 			CHECK(hip_trunk->run_mtp_step(&dec_tok, 5u, 1u, nullptr, 0u, true, logits.data()) == -EINVAL);
 
-			CHECK(cinder_metal_buf_destroy(shared) == 0);
-			cinder_metal_ctx_destroy(mctx);
+			CHECK(macrdna_metal_buf_destroy(shared) == 0);
+			macrdna_metal_ctx_destroy(mctx);
 		}
 		CHECK(get_state()->active_allocs == 0);
 
@@ -11431,13 +15533,13 @@ void run_tests(const std::string &mock_lib_path)
 			/* 12f. Paged PrefillDecode export_layer_state / import_layer_state across 2 blocks + partial slice */
 			KvPoolConfig xfer_cfg{64u, 2u, 64u, KvCacheType::Q8_0, KvCacheType::Q4_0};
 			CHECK(hip->alloc_state_paged(xfer_cfg) == 0);
-			cinder_metal_ctx_t *mctx = nullptr;
-			cinder_metal_buf_t *shared = nullptr;
-			CHECK(cinder_metal_ctx_create(&mctx) == 0);
-			CHECK(cinder_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
-						     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
-			struct cinder_metal_buf_info bi{};
-			CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+			macrdna_metal_ctx_t *mctx = nullptr;
+			macrdna_metal_buf_t *shared = nullptr;
+			CHECK(macrdna_metal_ctx_create(&mctx) == 0);
+			CHECK(macrdna_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
+						     MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+			struct macrdna_metal_buf_info bi{};
+			CHECK(macrdna_metal_buf_get_info(shared, &bi) == 0);
 
 			/* Exporting unallocated blocks fails with -EINVAL */
 			CHECK(hip->export_layer_state(0u, 0u, 20u, shared, 0u) == -EINVAL);
@@ -11498,8 +15600,8 @@ void run_tests(const std::string &mock_lib_path)
 			/* Uncommitted block 1 [16..20) remains writable */
 			CHECK(hip->import_layer_state(0u, 16u, 4u, shared, 0u) == 0);
 
-			CHECK(cinder_metal_buf_destroy(shared) == 0);
-			cinder_metal_ctx_destroy(mctx);
+			CHECK(macrdna_metal_buf_destroy(shared) == 0);
+			macrdna_metal_ctx_destroy(mctx);
 		}
 		CHECK(get_state()->active_allocs == 0);
 
@@ -11711,11 +15813,11 @@ void run_tests(const std::string &mock_lib_path)
 
 				/* ExpertSplit begin on hybrid layer 0 (LinearAttention) with has_paged_kv_ == true:
 				 * MUST reject -ENOSPC and CoW -EINVAL BEFORE launching any LinearAttention kernels! */
-				cinder_metal_ctx_t *hmctx = nullptr;
-				cinder_metal_buf_t *hshared = nullptr;
-				CHECK(cinder_metal_ctx_create(&hmctx) == 0);
-				CHECK(cinder_metal_hip_alloc(hmctx, hip->hip_alloc_fns(), 65536u,
-							     CINDER_METAL_FLAG_ALLOW_STAGED, &hshared) == 0);
+				macrdna_metal_ctx_t *hmctx = nullptr;
+				macrdna_metal_buf_t *hshared = nullptr;
+				CHECK(macrdna_metal_ctx_create(&hmctx) == 0);
+				CHECK(macrdna_metal_hip_alloc(hmctx, hip->hip_alloc_fns(), 65536u,
+							     MACRDNA_METAL_FLAG_ALLOW_STAGED, &hshared) == 0);
 				uint32_t rem_act = 99u;
 				const int launches_before = st->launch_count;
 				const int32_t t1 = 1;
@@ -11736,8 +15838,8 @@ void run_tests(const std::string &mock_lib_path)
 				CHECK(hip->run_layer_split_moe_begin_slot(0u, 0u, 16u, 1u, 0u, 2u,
 									  hshared, 0u, 4096u, true, &rem_act) == -EINVAL);
 				CHECK(st->launch_count == launches_b2);
-				CHECK(cinder_metal_buf_destroy(hshared) == 0);
-				cinder_metal_ctx_destroy(hmctx);
+				CHECK(macrdna_metal_buf_destroy(hshared) == 0);
+				macrdna_metal_ctx_destroy(hmctx);
 			}
 
 			/* Mismatched KV type snapshot rejected cleanly with -EINVAL */
@@ -11796,11 +15898,11 @@ void run_tests(const std::string &mock_lib_path)
 			CHECK(hip->kv_pool_stats().free_blocks == 0u);
 
 			/* ExpertSplit MoE begin_slot & begin_batched on full pool -> atomic -ENOSPC BEFORE PLE/attention! */
-			cinder_metal_ctx_t *qmctx = nullptr;
-			cinder_metal_buf_t *qshared = nullptr;
-			CHECK(cinder_metal_ctx_create(&qmctx) == 0);
-			CHECK(cinder_metal_hip_alloc(qmctx, hip->hip_alloc_fns(), 65536u,
-						     CINDER_METAL_FLAG_ALLOW_STAGED, &qshared) == 0);
+			macrdna_metal_ctx_t *qmctx = nullptr;
+			macrdna_metal_buf_t *qshared = nullptr;
+			CHECK(macrdna_metal_ctx_create(&qmctx) == 0);
+			CHECK(macrdna_metal_hip_alloc(qmctx, hip->hip_alloc_fns(), 65536u,
+						     MACRDNA_METAL_FLAG_ALLOW_STAGED, &qshared) == 0);
 			uint32_t remote_active = 99u;
 			const int32_t one_tok = 5;
 			CHECK(hip->set_ple_tokens_slot(2u, &one_tok, 0u, 1u) == 0);
@@ -11829,11 +15931,12 @@ void run_tests(const std::string &mock_lib_path)
 								     qshared, 0u, 4096u, true, &remote_active) == 0);
 			CHECK(qst->launch_gqa_sparse == 2);
 
-			CHECK(cinder_metal_buf_destroy(qshared) == 0);
-			cinder_metal_ctx_destroy(qmctx);
+			CHECK(macrdna_metal_buf_destroy(qshared) == 0);
+			macrdna_metal_ctx_destroy(qmctx);
 		}
 		CHECK(get_state()->active_allocs == 0);
 	}
+
 
 	/* 13. Direct HipQuantRegistry vtable/dispatch + native 3-plane MLX Affine HipBackend tests */
 	test_hip_quant_registry();
@@ -11874,10 +15977,472 @@ void run_tests(const std::string &mock_lib_path)
 	test_hip_fp4_registry();
 	test_hip_fp4_end_to_end(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 
+	/* 17. Native FITQ v1.0 (t2..t6, plain8, int8row, packedrow, rotated & mixed-expert MoE) HIP registry & PLE E2E */
+	test_hip_fitq_registry();
+	test_hip_fitq_ple_end_to_end(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+	test_hip_fitq_moe_chunk_cap(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+
 	/* 17. DeepSeek-family MLA: compressed latent KV, absorbed / decompressed attention, noaux_tc routing, MTP */
 	test_hip_mla(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_glm5(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 
+	/* 19. L3-pinned device-local atomic MoE combine (M <= 32, d_model >= 512) vs M > 32 fallback */
+	{
+		/* Construct a 1-layer MoE GGUF with d_model=512, d_ff_exp=128, overlaid with EXL3 experts. */
+		TempFile l3_tf;
+		{
+			std::vector<uint8_t> out;
+			auto push_pod = [&](auto v) {
+				uint8_t b[sizeof(v)];
+				std::memcpy(b, &v, sizeof(v));
+				out.insert(out.end(), b, b + sizeof(v));
+			};
+			auto push_str = [&](const std::string &s) {
+				push_pod(static_cast<uint64_t>(s.size()));
+				out.insert(out.end(), s.begin(), s.end());
+			};
+			auto add_kv_str = [&](const std::string &k, const std::string &v) {
+				push_str(k);
+				push_pod(static_cast<uint32_t>(GgufValType::String));
+				push_str(v);
+			};
+			auto add_kv_u32 = [&](const std::string &k, uint32_t v) {
+				push_str(k);
+				push_pod(static_cast<uint32_t>(GgufValType::Uint32));
+				push_pod(v);
+			};
+			const uint32_t d = 512u, nh = 8u, nkv = 2u, hd = 64u, vocab = 16u;
+			const uint32_t n_layers = 1u, n_exp = 4u, top_k = 2u, d_ff_exp = 128u, d_ff_sh = 128u;
+			struct TSpec {
+				std::string           name;
+				std::vector<uint64_t> dims;
+				size_t                nbytes;
+				GgmlType              type;
+			};
+			std::vector<TSpec> tensors;
+			auto add_t = [&](const std::string &name, std::vector<uint64_t> dims,
+					 GgmlType type = GgmlType::F32) {
+				size_t n = 1u;
+				for (uint64_t v : dims)
+					n *= static_cast<size_t>(v);
+				tensors.push_back(TSpec{name, std::move(dims), n * ggml_type_size(type), type});
+			};
+			add_t("token_embd.weight", {d, vocab});
+			add_t("output_norm.weight", {d});
+			add_t("output.weight", {d, vocab});
+			add_t("blk.0.attn_norm.weight", {d});
+			add_t("blk.0.post_attention_norm.weight", {d});
+			add_t("blk.0.attn_q.weight", {d, nh * hd});
+			add_t("blk.0.attn_k.weight", {d, nkv * hd});
+			add_t("blk.0.attn_v.weight", {d, nkv * hd});
+			add_t("blk.0.attn_output.weight", {nh * hd, d});
+			add_t("blk.0.ffn_gate_inp.weight", {d, n_exp});
+			add_t("blk.0.ffn_gate_exps.weight", {d, d_ff_exp, n_exp});
+			add_t("blk.0.ffn_up_exps.weight", {d, d_ff_exp, n_exp});
+			add_t("blk.0.ffn_down_exps.weight", {d_ff_exp, d, n_exp});
+			add_t("blk.0.ffn_gate_shexp.weight", {d, d_ff_sh});
+			add_t("blk.0.ffn_up_shexp.weight", {d, d_ff_sh});
+			add_t("blk.0.ffn_down_shexp.weight", {d_ff_sh, d});
+
+			push_pod(static_cast<uint32_t>(0x46554747u));
+			push_pod(static_cast<uint32_t>(3u));
+			push_pod(static_cast<uint64_t>(tensors.size()));
+			push_pod(static_cast<uint64_t>(12u));
+			add_kv_str("general.architecture", "qwen35moe");
+			add_kv_u32("qwen35moe.block_count", n_layers);
+			add_kv_u32("qwen35moe.embedding_length", d);
+			add_kv_u32("qwen35moe.attention.head_count", nh);
+			add_kv_u32("qwen35moe.attention.head_count_kv", nkv);
+			add_kv_u32("qwen35moe.attention.key_length", hd);
+			add_kv_u32("qwen35moe.full_attention_interval", 1u);
+			add_kv_u32("qwen35moe.context_length", 128u);
+			add_kv_u32("qwen35moe.expert_count", n_exp);
+			add_kv_u32("qwen35moe.expert_used_count", top_k);
+			add_kv_u32("qwen35moe.expert_feed_forward_length", d_ff_exp);
+			add_kv_u32("qwen35moe.expert_shared_feed_forward_length", d_ff_sh);
+			uint64_t off = 0u;
+			for (const auto &ts : tensors) {
+				push_str(ts.name);
+				push_pod(static_cast<uint32_t>(ts.dims.size()));
+				for (uint64_t dv : ts.dims)
+					push_pod(dv);
+				push_pod(static_cast<uint32_t>(ts.type));
+				push_pod(off);
+				off = (off + ts.nbytes + 31u) & ~uint64_t(31u);
+			}
+			while (out.size() % 32u != 0u)
+				out.push_back(0u);
+			out.resize(out.size() + static_cast<size_t>(off), 0u);
+			FILE *f = std::fopen(l3_tf.path.c_str(), "wb");
+			CHECK(f != nullptr);
+			CHECK(std::fwrite(out.data(), 1u, out.size(), f) == out.size());
+			std::fclose(f);
+		}
+		GgufFile l3_gguf;
+		ModelConfig l3_cfg{};
+		CHECK(l3_gguf.open(l3_tf.path) == 0);
+		CHECK(l3_gguf.parse_model_config(l3_cfg) == 0);
+		CHECK_EQ(l3_cfg.d_model, 512u);
+
+		class Exl3MoeOverlayStore final : public ModelStore {
+		public:
+			explicit Exl3MoeOverlayStore(const GgufFile &base) : base_(base)
+			{
+				make_exl3_exp("blk.0.ffn_gate_exps.weight", 512u, 128u, 4u, gate_tv_, gate_p0_, gate_p1_, gate_p2_);
+				make_exl3_exp("blk.0.ffn_up_exps.weight",   512u, 128u, 4u, up_tv_,   up_p0_,   up_p1_,   up_p2_);
+				make_exl3_exp("blk.0.ffn_down_exps.weight", 128u, 512u, 4u, down_tv_, down_p0_, down_p1_, down_p2_);
+			}
+			bool   is_open() const override { return base_.is_open(); }
+			size_t file_size() const override { return base_.file_size(); }
+			size_t shard_count() const override { return base_.shard_count(); }
+			const TensorView *find_tensor(const std::string &name) const override
+			{
+				if (name == gate_tv_.name) return &gate_tv_;
+				if (name == up_tv_.name)   return &up_tv_;
+				if (name == down_tv_.name) return &down_tv_;
+				return base_.find_tensor(name);
+			}
+			void for_each_tensor(
+				const std::function<void(const std::string &, const TensorView &)> &fn) const override
+			{
+				base_.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+					if (name == gate_tv_.name) fn(name, gate_tv_);
+					else if (name == up_tv_.name) fn(name, up_tv_);
+					else if (name == down_tv_.name) fn(name, down_tv_);
+					else fn(name, tv);
+				});
+			}
+			int parse_model_config(ModelConfig &out, std::string *err = nullptr) const override
+			{
+				return base_.parse_model_config(out, err);
+			}
+			int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override
+			{
+				return base_.load_tokenizer(tok, err);
+			}
+			int materialize_tensor(const TensorView &tv,
+					       std::vector<uint8_t> &scratch,
+					       const uint8_t **out_ptr,
+					       size_t *out_nbytes,
+					       std::string *err = nullptr) const override
+			{
+				if (&tv == &gate_tv_ || &tv == &up_tv_ || &tv == &down_tv_)
+					return -ENOTSUP;
+				return base_.materialize_tensor(tv, scratch, out_ptr, out_nbytes, err);
+			}
+			int materialize_bundle(const TensorView &tv,
+					       std::vector<std::vector<uint8_t>> &plane_scratch,
+					       WeightBundle &out,
+					       std::string *err = nullptr) const override
+			{
+				if (&tv == &gate_tv_ || &tv == &up_tv_ || &tv == &down_tv_) {
+					plane_scratch.clear();
+					out = tv.bundle;
+					out.materialized = true;
+					return 0;
+				}
+				return base_.materialize_bundle(tv, plane_scratch, out, err);
+			}
+		private:
+			static void make_exl3_exp(const char *name, uint32_t K, uint32_t R, uint32_t E,
+						  TensorView &tv,
+						  std::vector<uint8_t> &p0,
+						  std::vector<uint8_t> &p1,
+						  std::vector<uint8_t> &p2)
+			{
+				const Exl3Shape sh{8u, Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::F16};
+				WeightBundle wb = exl3_test_bundle(sh, K, R, exl3_pad128(R), E, false);
+				p0.assign(wb.planes[0].nbytes, 0u);
+				p1.assign(wb.planes[1].nbytes, 0u);
+				p2.assign(wb.planes[2].nbytes, 0u);
+				wb.planes[0].data = p0.data();
+				wb.planes[1].data = p1.data();
+				wb.planes[2].data = p2.data();
+				wb.materialized   = true;
+				tv.name           = name;
+				tv.format         = WeightFormat::Exl3;
+				tv.type           = GgmlType::Unknown;
+				tv.ndims          = 3u;
+				tv.dims[0]        = K;
+				tv.dims[1]        = R;
+				tv.dims[2]        = E;
+				tv.dims[3]        = 1u;
+				tv.bundle         = wb;
+			}
+			const GgufFile      &base_;
+			TensorView           gate_tv_{}, up_tv_{}, down_tv_{};
+			std::vector<uint8_t> gate_p0_, gate_p1_, gate_p2_;
+			std::vector<uint8_t> up_p0_,   up_p1_,   up_p2_;
+			std::vector<uint8_t> down_p0_, down_p1_, down_p2_;
+		};
+
+		Exl3MoeOverlayStore l3_store(l3_gguf);
+		reset_state();
+		auto hip = create_hip_backend(mock_lib_path, elf_hsaco.path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(l3_store, l3_cfg, 0u, 1u, true, true) == 0);
+		CHECK(hip->alloc_state_paged(KvPoolConfig{128u, 1u, 128u, KvCacheType::F16, KvCacheType::F16}) == 0);
+		auto *s = get_state();
+
+		/* M=8 and M=16 (<= 32): use L3-pinned device-local atomic combine path */
+		for (uint32_t m : {8u, 16u}) {
+			std::vector<int32_t> toks(m, 3);
+			s->launch_log_count = 0;
+			CHECK(hip->embed_tokens(toks.data(), m) == 0);
+			CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, m) == 0);
+			const auto launches = host_launches(s);
+			CHECK_EQ(count_kernel(launches, "moe_scatter_sorted_weights"), 1);
+			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma_acc_i32"), 1);
+			CHECK_EQ(count_kernel(launches, "moe_combine_i32_to_f32"), 1);
+			CHECK_EQ(count_kernel(launches, "moe_reset_ovf_count"), 1);
+			CHECK_EQ(count_kernel(launches, "moe_ungroup_weighted_reduce"), 0);
+		}
+
+		/* M=64 (> 32): falls back to standard sorted_out + moe_ungroup_weighted_reduce */
+		{
+			std::vector<int32_t> toks(64u, 3);
+			s->launch_log_count = 0;
+			CHECK(hip->embed_tokens(toks.data(), 64u) == 0);
+			CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, 64u) == 0);
+			const auto launches = host_launches(s);
+			CHECK_EQ(count_kernel(launches, "moe_scatter_sorted_weights"), 0);
+			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma_acc_i32"), 0);
+			CHECK_EQ(count_kernel(launches, "moe_combine_i32_to_f32"), 0);
+			CHECK_EQ(count_kernel(launches, "moe_reset_ovf_count"), 0);
+			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma"), 1);
+			CHECK_EQ(count_kernel(launches, "moe_ungroup_weighted_reduce"), 1);
+		}
+
+		/*
+		 * --fast-prefill reaches the handlers through HipBackend::set_fast_prefill: the INT8-activation grouped
+		 * kernels run only from the backend's token threshold up (token rows, not routed rows); verify and
+		 * batched-decode widths below it and the default (threshold 0) stay on the FP16 kernels.
+		 */
+		{
+			std::vector<NodeView> launches;
+			auto run_forward = [&](uint32_t m) {
+				std::vector<int32_t> toks(m, 3);
+				s->launch_log_count = 0;
+				CHECK(hip->embed_tokens(toks.data(), m) == 0);
+				CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, m) == 0);
+				launches = host_launches(s);
+			};
+			auto expect_a8 = [&](bool a8) {
+				CHECK_EQ(count_kernel(launches, "moe_grouped_gate_up_swiglu_exl3_wmma_a8"), a8 ? 1 : 0);
+				CHECK_EQ(count_kernel(launches, "moe_grouped_gate_up_swiglu_exl3_wmma"), a8 ? 0 : 1);
+				CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma_a8"), a8 ? 1 : 0);
+			};
+			hip->set_fast_prefill(kFastPrefillMinTokens);
+			for (uint32_t m : {kWmmaMinTokens, 16u, 17u, kFastPrefillMinTokens - 1u}) {
+				run_forward(m);
+				expect_a8(false);
+				CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma") +
+						 count_kernel(launches, "moe_grouped_down_exl3_wmma_acc_i32"), 1);
+			}
+			run_forward(kFastPrefillMinTokens);
+			expect_a8(true);
+			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma"), 0);
+			/* A scheduler with a wide verify window raises the threshold: 64 rows stay FP16, 100 rows take INT8 */
+			hip->set_fast_prefill(100u);
+			run_forward(kFastPrefillMinTokens);
+			expect_a8(false);
+			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma"), 1);
+			run_forward(100u);
+			expect_a8(true);
+			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma"), 0);
+			hip->set_fast_prefill(0u);
+			run_forward(100u);
+			expect_a8(false);
+			CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma"), 1);
+		}
+
+		/*
+		 * Failure paths of the L3 slabs. The mock never runs a kernel, so the dirty-slab scenarios plant the partial
+		 * sums a failed combine would leave behind. Every scenario runs on a fresh backend over a freshly reset mock.
+		 */
+		hip.reset();
+		CHECK_EQ(s->active_allocs, 0);
+		auto set_signature =
+			reinterpret_cast<int (*)(const char *, const char *)>(dlsym(dl, "mock_hip_set_signature"));
+		CHECK(set_signature != nullptr);
+		/* moe_combine_i32_to_f32(acc, ovf_log, ovf_count, out, n_tokens, d_model) exposes the slab pointers */
+		CHECK(set_signature("moe_combine_i32_to_f32", "ppppuu") == 0);
+
+		const std::vector<int32_t> toks8(8u, 3);
+		auto make_l3_backend = [&]() -> std::unique_ptr<ComputeBackend> {
+			reset_state();
+			auto b = create_hip_backend(mock_lib_path, elf_hsaco.path);
+			if (b && (b->load_model(l3_store, l3_cfg, 0u, 1u, true, true) != 0 ||
+				  b->alloc_state_paged(KvPoolConfig{128u, 1u, 64u, KvCacheType::F16, KvCacheType::F16}) != 0))
+				b.reset();
+			return b;
+		};
+
+		/* Calibration: the first scratch growth allocates the sorted weights, the int32 accumulator, the 4 MiB
+		 * overflow log and the overflow count back to back, and zeroes only the accumulator and the count. */
+		int i_ovf = -1;
+		{
+			auto cal = make_l3_backend();
+			CHECK(cal != nullptr);
+			s->alloc_log_count = 0;
+			s->memset_count    = 0;
+			CHECK(cal->embed_tokens(toks8.data(), 8u) == 0);
+			for (int i = 0; i < s->alloc_log_count; i++) {
+				if (s->alloc_log[i].bytes == 4194304u)
+					i_ovf = i;
+			}
+			CHECK(i_ovf >= 3 && i_ovf + 1 < s->alloc_log_count);
+			CHECK_EQ(s->alloc_log[i_ovf - 2].bytes, 128u * 2u * sizeof(float));    /* cap * top_k weights */
+			CHECK_EQ(s->alloc_log[i_ovf - 1].bytes, 32u * 512u * sizeof(int32_t)); /* 32 tokens x d_model */
+			CHECK_EQ(s->alloc_log[i_ovf + 1].bytes, sizeof(uint32_t));
+			CHECK_EQ(s->memset_count, 2);
+		}
+		CHECK_EQ(s->active_allocs, 0);
+
+		/* An allocation failure at every point around the slabs fails the scratch growth cleanly: the slab zeroing
+		 * memsets are drained before any slab is freed, and nothing leaks. */
+		for (int k = i_ovf - 3; k <= i_ovf + 3; k++) {
+			{
+				auto b = make_l3_backend();
+				CHECK(b != nullptr);
+				s->free_while_async_pending = 0;
+				s->fail_malloc_after        = k;
+				const int rc                = b->embed_tokens(toks8.data(), 8u);
+				s->fail_malloc_after        = -1;
+				CHECK_EQ(rc, -ENOMEM);
+				CHECK_EQ(s->free_while_async_pending, 0);
+				CHECK(b->sync() == 0);
+				CHECK_EQ(s->pending_async_ops, 0);
+			}
+			CHECK_EQ(s->active_allocs, 0);
+		}
+
+		/* A failed zeroing memset disables the optional slabs (none is freed while a memset on it is in flight) and
+		 * grouped MoE keeps the sorted_out path. f = 0 fails the accumulator memset, f = 1 the count memset that
+		 * follows the accumulator's. */
+		for (int f : {0, 1}) {
+			{
+				auto b = make_l3_backend();
+				CHECK(b != nullptr);
+				s->free_while_async_pending = 0;
+				s->fail_memset_after        = f;
+				CHECK(b->embed_tokens(toks8.data(), 8u) == 0);
+				s->fail_memset_after        = -1;
+				CHECK_EQ(s->free_while_async_pending, 0);
+				s->launch_log_count = 0;
+				CHECK(b->run_layer_range_slot(0u, 1u, 0u, 0u, 8u) == 0);
+				const auto launches = host_launches(s);
+				CHECK_EQ(count_kernel(launches, "moe_scatter_sorted_weights"), 0);
+				CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma_acc_i32"), 0);
+				CHECK_EQ(count_kernel(launches, "moe_combine_i32_to_f32"), 0);
+				CHECK_EQ(count_kernel(launches, "moe_grouped_down_exl3_wmma"), 1);
+				CHECK_EQ(count_kernel(launches, "moe_ungroup_weighted_reduce"), 1);
+				CHECK(b->sync() == 0);
+			}
+			CHECK_EQ(s->active_allocs, 0);
+		}
+
+		/* A combine or reset launch that fails after the down kernel accumulated leaves stale partial sums in the
+		 * slabs. The next grouped MoE call zeroes the accumulator and the count before accumulating again; a clean
+		 * call issues no such memsets. */
+		{
+			auto b = make_l3_backend();
+			CHECK(b != nullptr);
+			/* embed + one MoE layer of 8 tokens; the mock failures are armed for the layer only */
+			auto run8 = [&](int fail_launch_at, int fail_memset_at) -> int {
+				int rc = b->embed_tokens(toks8.data(), 8u);
+				if (rc != 0)
+					return rc;
+				s->launch_log_count  = 0;
+				s->fail_launch_after = fail_launch_at;
+				s->fail_memset_after = fail_memset_at;
+				rc                   = b->run_layer_range_slot(0u, 1u, 0u, 0u, 8u);
+				s->fail_launch_after = -1;
+				s->fail_memset_after = -1;
+				return rc;
+			};
+
+			CHECK(run8(-1, -1) == 0); /* warm-up: later runs repeat the steady-state launch sequence */
+			CHECK(run8(-1, -1) == 0);
+			const auto ref = host_launches(s);
+			int        i_comb = -1;
+			for (size_t i = 0u; i < ref.size(); i++) {
+				if (ref[i].name == "moe_combine_i32_to_f32")
+					i_comb = static_cast<int>(i);
+			}
+			CHECK(i_comb >= 0 && static_cast<size_t>(i_comb) + 1u < ref.size());
+			CHECK_EQ_STR(ref[i_comb + 1].name, "moe_reset_ovf_count");
+			CHECK_EQ(ref[i_comb].n_args, 6);
+			auto *acc = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(ref[i_comb].a[0]));
+			auto *cnt = reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(ref[i_comb].a[2]));
+			constexpr size_t kAccBytes = 32u * 512u * sizeof(int32_t);
+			auto slabs_zero = [&]() -> bool {
+				for (size_t i = 0u; i < kAccBytes; i++) {
+					if (acc[i] != 0u)
+						return false;
+				}
+				return *cnt == 0u;
+			};
+			auto plant_partial_sums = [&]() {
+				std::memset(acc, 0x5A, kAccBytes);
+				*cnt = 7u;
+			};
+
+			/* A clean call re-zeroes nothing: combine and reset leave the slabs clean on their own */
+			int before = s->memset_count;
+			CHECK(run8(-1, -1) == 0);
+			const int clean_memsets = s->memset_count - before;
+			CHECK_EQ(host_launches(s).size(), ref.size());
+			CHECK(slabs_zero());
+
+			/* The combine launch fails: the down kernel already accumulated */
+			CHECK(run8(i_comb, -1) != 0);
+			plant_partial_sums();
+			before = s->memset_count;
+			CHECK(run8(-1, -1) == 0);
+			CHECK_EQ(s->memset_count - before, clean_memsets + 2); /* accumulator and count, once */
+			CHECK(slabs_zero());
+
+			/* Recovered: the dirty flag is cleared, so the next call issues no recovery memsets */
+			plant_partial_sums();
+			before = s->memset_count;
+			CHECK(run8(-1, -1) == 0);
+			CHECK_EQ(s->memset_count - before, clean_memsets);
+			CHECK(!slabs_zero());
+			std::memset(acc, 0, kAccBytes);
+			*cnt = 0u;
+
+			/* The reset launch fails after a successful combine: the count is stale, and the call zeroes both */
+			CHECK(run8(i_comb + 1, -1) != 0);
+			plant_partial_sums();
+			before = s->memset_count;
+			CHECK(run8(-1, -1) == 0);
+			CHECK_EQ(s->memset_count - before, clean_memsets + 2);
+			CHECK(slabs_zero());
+
+			/* A failing recovery memset fails the call instead of accumulating onto stale sums, and the slabs stay
+			 * dirty until a later call zeroes them */
+			CHECK(run8(i_comb, -1) != 0);
+			plant_partial_sums();
+			CHECK(run8(-1, 0) != 0);
+			CHECK(!slabs_zero());
+			before = s->memset_count;
+			CHECK(run8(-1, -1) == 0);
+			CHECK_EQ(s->memset_count - before, clean_memsets + 2);
+			CHECK(slabs_zero());
+		}
+		CHECK_EQ(s->active_allocs, 0);
+	}
+
+
+	/* 20. HeadScreen 2-stage exact LM head pruning & compact top-k handoff */
+	test_hip_head_screen(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+
+	/* 19. DFlash2 drafter on the HipBackend and same-GPU speculative MTP through DualGpuEngine */
+	test_hip_dflash2(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+	test_hip_dflash2_mhc_target(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+	test_hip_dflash2_edge_cases_and_engine(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+	test_hip_same_gpu_mtp_engine(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	/* Verify zero VRAM and host leaks on teardown */
 	CHECK(get_state()->active_allocs == 0);
 	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);

@@ -11,6 +11,7 @@
  *   metal4_quant_fp8.metal   matmul_fp8_mpp + grouped MoE (Fp8Block2D)
  *   metal4_quant_exl3.metal  matmul_exl3_mpp + grouped MoE (native EXL3 trellis + Hadamard)
  *   metal4_quant_fp4.metal   matmul_fp4_mpp + grouped MoE (NVFP4 & OCP MXFP4)
+ *   metal4_quant_fitq.metal  matmul_fitq_mpp + grouped MoE (native FITQ v1.0)
  *
  * Everything else (norms, attention, MoE routing and token grouping, scalar kernels)
  * stays in metal_ops.metallib. CINDER_METAL4_COMPANION makes quant_<fmt>.metal expose
@@ -30,3 +31,4 @@ using namespace metal;
 #include "metal4_quant_fp8.metal"
 #include "metal4_quant_exl3.metal"
 #include "metal4_quant_fp4.metal"
+#include "metal4_quant_fitq.metal"

@@ -29,9 +29,9 @@ RAW_STR_START_RE = re.compile(r'(?:u8|u|U|L)?R"([^\s()\\]{0,16})\(')
 
 CORE_QUANT_PAT = re.compile(
     r"\b(?:DEFINE_MATMUL_|DEFINE_MOE_"
-    r"|matmul_(?:q[4568]_|iq4_|mlx_|exl|awq|gptq|fp8|paro)"
-    r"|embed_lookup_(?:mlx|exl|awq|gptq|fp8|paro)"
-    r"|moe_(?:gate_up_swiglu|down_weighted_reduce)_(?:q[4568]_|iq4_|mlx_|exl|awq|gptq|fp8|paro))"
+    r"|matmul_(?:q[4568]_|iq4_|mlx_|exl|awq|gptq|fp8|fp4|fitq|paro)"
+    r"|embed_lookup_(?:mlx|exl|awq|gptq|fp8|fp4|fitq|paro)"
+    r"|moe_(?:gate_up_swiglu|down_weighted_reduce)_(?:q[4568]_|iq4_|mlx_|exl|awq|gptq|fp8|fp4|fitq|paro))"
 )
 
 MLX_IN_GGML_PAT = re.compile(
@@ -44,7 +44,7 @@ GGML_IN_MLX_PAT = re.compile(
 )
 
 NON_GGUF_ENUM_NAME_RE = re.compile(
-    r"^(?:MLX|EXL\d*|FP8|AWQ|GPTQ|PARO(?:QUANT)?)(?:_|$)", re.I
+    r"^(?:MLX|EXL\d*|FP8|FP4|FITQ|AWQ|GPTQ|PARO(?:QUANT)?)(?:_|$)", re.I
 )
 
 # Explicit allowlist of format-owning basenames directly under engine/ that may
@@ -55,6 +55,8 @@ WEIGHT_FORMAT_ALLOWLIST_PATTERNS = (
     "gguf.cpp",
     "ggml_dequant.h",
     "ggml_dequant.cpp",
+    "fitq_store.h",
+    "fitq_store.cpp",
     "*_safetensors.h",
     "*_safetensors.cpp",
     "quant_format.h",
@@ -771,22 +773,37 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         "engine/scheduler_exec.cpp",
         "engine/backend_metal.mm",
         "engine/backend_hip.cpp",
+        "engine/model_fit.cpp",
     ):
         src = read_rel(rel)
         if src:
             errors.extend(check_scheduler_total_nbytes(rel, src))
 
-    # 4. Format loader header isolation (covers gguf, safetensors_hf, and all *_safetensors.{h,cpp}).
+    # 4. Format loader header isolation (covers gguf, hf_config, fitq_store, safetensors_hf, and all *_safetensors.{h,cpp}).
     fixed_include_rules = {
-        "engine/gguf.h": (["safetensors_hf.h", "*_safetensors.h"], set()),
-        "engine/gguf.cpp": (["safetensors_hf.h", "*_safetensors.h"], set()),
-        "engine/safetensors_hf.h": (["gguf.h", "*_safetensors.h"], set()),
-        "engine/safetensors_hf.cpp": (["gguf.h", "*_safetensors.h"], set()),
+        "engine/gguf.h": (["safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
+        "engine/gguf.cpp": (["safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
+        "engine/hf_config.h": (["gguf.h", "safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
+        "engine/hf_config.cpp": (["gguf.h", "safetensors_hf.h", "*_safetensors.h", "fitq_store.h"], set()),
+        "engine/safetensors_hf.h": (["gguf.h", "*_safetensors.h", "fitq_store.h"], set()),
+        "engine/safetensors_hf.cpp": (["gguf.h", "*_safetensors.h", "fitq_store.h"], set()),
     }
     for rel, (forbidden, allow) in fixed_include_rules.items():
         src = read_rel(rel)
         if src:
             errors.extend(check_forbidden_includes(rel, src, forbidden, allow))
+
+    for rel in ("engine/fitq_store.h", "engine/fitq_store.cpp"):
+        p = root / rel
+        if p.is_file():
+            errors.extend(
+                check_forbidden_includes(
+                    rel,
+                    p.read_text(encoding="utf-8"),
+                    ["gguf.h", "safetensors_hf.h", "*_safetensors.h"],
+                    allow=set(),
+                )
+            )
 
     for path in sorted((root / "engine").glob("*_safetensors.*")):
         if path.is_file() and path.suffix in (".h", ".cpp"):
@@ -796,11 +813,10 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
                 check_forbidden_includes(
                     rel,
                     path.read_text(encoding="utf-8"),
-                    ["gguf.h", "*_safetensors.h"],
+                    ["gguf.h", "*_safetensors.h", "fitq_store.h"],
                     allow={own_hdr},
                 )
             )
-
     # 5. Modular per-format GPU kernels, cross-include isolation, and build wiring.
     metal_ops_src = read_rel("engine/kernels/metal_ops.metal")
     hip_ops_src = read_rel("engine/kernels/r9700_ops.hip")
@@ -841,6 +857,11 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         if makefile_src
         else set()
     )
+    makefile_hip_srcs = (
+        extract_makefile_var_items(makefile_src, "ENGINE_HIP_KERNEL_SRCS")
+        if makefile_src
+        else set()
+    )
 
     kernels_dir = root / "engine/kernels"
     for path in sorted(kernels_dir.glob("quant_*.metal")):
@@ -858,6 +879,8 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         errors.extend(check_forbidden_includes(rel, src, ["quant_*.hip"]))
         if path.name not in hip_ops_includes:
             errors.append(f"{rel}: not #included by engine/kernels/r9700_ops.hip")
+        if makefile_src and rel not in makefile_hip_srcs:
+            errors.append(f"{rel}: missing from ENGINE_HIP_KERNEL_SRCS in Makefile")
 
     for path in sorted([*kernels_dir.glob("*.hip"), *kernels_dir.glob("*.cuh")]):
         if path.name == "hip_wmma.hip":
@@ -883,9 +906,12 @@ def run_self_tests() -> None:
     assert is_weight_format_allowed("engine/hip_quant_ops.cpp")
     assert is_weight_format_allowed("engine/hip_quant_fp8.cpp")
     assert is_weight_format_allowed("engine/exl3_safetensors.cpp")
+    assert is_weight_format_allowed("engine/fitq_store.h")
+    assert is_weight_format_allowed("engine/fitq_store.cpp")
     assert not is_weight_format_allowed("engine/backend_metal.mm")
     assert not is_weight_format_allowed("engine/backend_hip.cpp")
     assert not is_weight_format_allowed("engine/safetensors_hf.cpp")
+    assert not is_weight_format_allowed("engine/hf_config.cpp")
     assert not is_weight_format_allowed("engine/model_store.cpp")
     assert not is_weight_format_allowed("engine/server.cpp")
     assert not is_weight_format_allowed("engine/new_core_module.cpp")
@@ -902,7 +928,7 @@ def run_self_tests() -> None:
     # 2. Pure GgmlType check: forward decl, names (EXL3/FP8/PAROQUANT/MLX), auto-increment, non-literal expressions.
     assert check_ggml_type_pure("mc.h", "enum class GgmlType : uint32_t;\nenum class GgmlType : uint32_t { F32 = 0, BF16 = 30, Unknown = 0xFFFFFFFFu };") == []
     assert len(check_ggml_type_pure("mc.h", "enum class GgmlType : uint32_t { F32 = 0, MLX_Q4_G32 = 100 };")) == 2
-    assert len(check_ggml_type_pure("mc.h", "enum class GgmlType : uint32_t { F32 = 0, EXL3_B4 = 40, FP8_E4M3 = 41, PAROQUANT_Q4 = 42 };")) == 3
+    assert len(check_ggml_type_pure("mc.h", "enum class GgmlType : uint32_t { F32 = 0, EXL3_B4 = 40, FP8_E4M3 = 41, FITQ_T4 = 42, PAROQUANT_Q4 = 43 };")) == 4
     assert len(check_ggml_type_pure("mc.h", "enum class GgmlType : uint32_t { F32 = 99, IMPLICIT_100 };")) == 1
     assert len(check_ggml_type_pure("mc.h", "enum class GgmlType : uint32_t { F32 = 0, EXPR = (50 + 50) };")) == 1
     assert check_no_legacy_mlx_ggml_refs("a.cpp", "// GgmlType::MLX_Q4_G32\n") == []
@@ -914,13 +940,14 @@ def run_self_tests() -> None:
 
     # 4. Cross-loader & cross-kernel include check (quotes, angle brackets, relative paths, own header allowlist).
     assert check_forbidden_includes("mlx_safetensors.cpp", '#include "mlx_safetensors.h"\n// #include <gguf.h>\n', ["gguf.h", "*_safetensors.h"], {"mlx_safetensors.h"}) == []
-    assert len(check_forbidden_includes("mlx_safetensors.cpp", '#include <gguf.h>\n#include "./exl3_safetensors.h"\n', ["gguf.h", "*_safetensors.h"], {"mlx_safetensors.h"})) == 2
+    assert len(check_forbidden_includes("mlx_safetensors.cpp", '#include <gguf.h>\n#include "./exl3_safetensors.h"\n#include "fitq_store.h"\n', ["gguf.h", "*_safetensors.h", "fitq_store.h"], {"mlx_safetensors.h"})) == 3
+    assert len(check_forbidden_includes("fitq_store.cpp", '#include "safetensors_hf.h"\n', ["gguf.h", "safetensors_hf.h", "*_safetensors.h"], set())) == 1
     assert len(check_forbidden_includes("quant_exl3.metal", '#include "quant_mlx.metal"\n', ["quant_*.metal"])) == 1
     assert check_forbidden_includes("quant_exl3.metal", '#include "metal_common.metal"\n', ["quant_*.metal"]) == []
 
     # 5. Kernel modularity, local quoted includes, and Makefile wiring parser.
     assert check_kernel_modularity("k.metal", "// matmul_mlx_q4_g64\n", CORE_QUANT_PAT, "x") == []
-    assert len(check_kernel_modularity("k.metal", "kernel void matmul_fp8_e4m3() {}\nkernel void moe_gate_up_swiglu_awq() {}\nkernel void embed_lookup_exl3() {}\n", CORE_QUANT_PAT, "x")) == 3
+    assert len(check_kernel_modularity("k.metal", "kernel void matmul_fp8_e4m3() {}\nkernel void moe_gate_up_swiglu_awq() {}\nkernel void embed_lookup_exl3() {}\nkernel void matmul_fitq_gemv() {}\n", CORE_QUANT_PAT, "x")) == 4
     assert len(check_kernel_modularity("quant_ggml.hip", "void matmul_mlx_q4_g64() {}\nvoid moe_gate_up_swiglu_mlx_q4_g64() {}\nvoid embed_lookup_mlx() {}\n", MLX_IN_GGML_PAT, "x")) == 3
     assert len(check_kernel_modularity("quant_mlx.hip", "void matmul_q4_k() {}\nvoid moe_gate_up_swiglu_q4_0() {}\nvoid embed_lookup() {}\n", GGML_IN_MLX_PAT, "x")) == 3
     assert check_kernel_modularity("quant_mlx.hip", "void embed_lookup_mlx() {}\n", GGML_IN_MLX_PAT, "x") == []
@@ -982,6 +1009,12 @@ def run_self_tests() -> None:
     assert len(check_no_raw_hip_shuffles("quant_exl3.hip", "v = __shfl_up(v, 1, 32);\nv = __shfl_up_sync(0xffffffffu, v, 1, 32);\n")) == 2
 
     # 6. Metal 4 companion seam + shared matrix-core primitive owners (temp-tree fixtures).
+    assert check_forbidden_includes(
+        "engine/hf_config.cpp",
+        '#include "fitq_store.h"\n#include "safetensors_hf.h"\n',
+        ["gguf.h", "safetensors_hf.h", "*_safetensors.h", "fitq_store.h"],
+        set(),
+    )
     run_metal4_self_tests()
     run_cuda_self_tests()
 
