@@ -11,6 +11,7 @@ class Cinder < Formula
   depends_on macos: :sequoia
   depends_on arch: :arm64
   depends_on "trozzelle/tap/macrdna"
+  preserve_rpath
 
   def install
     libexec.install Dir["*"]
@@ -34,5 +35,7 @@ class Cinder < Formula
   test do
     assert_match version.to_s, shell_output("#{bin}/cinder --version")
     assert_match "Usage: cinder doctor", shell_output("#{bin}/cinder doctor --help")
+    assert_match "Usage:", shell_output("#{libexec}/libexec/cinder/cinder-infer --help")
+    assert_match "Usage:", shell_output("#{libexec}/libexec/cinder/cinder-serve --help")
   end
 end

@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+    font-size: 13px;
+    line-height: 1.5;
+    margin: 12px 16px;
+  }
+  h1 { font-size: 17px; margin: 0 0 10px 0; }
+  code, pre {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+  }
+  pre {
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: rgba(128, 128, 128, 0.14);
+    overflow-x: auto;
+  }
+</style>
+</head>
+<body>
+  <h1>Cinder @VERSION@ is installed</h1>
+  <p>Open a <strong>new Terminal window</strong> and run Apple Silicon Metal inference immediately (ensure <code>macrdna</code> is installed for <code>libmacrdna_metal.dylib</code>):</p>
+  <pre>cinder chat mlx-community/Qwen3-8B-4bit
+cinder serve mlx-community/Qwen3-8B-4bit</pre>
+  <p>For Thunderbolt 5 AMD RDNA eGPU modes (SIP stays enabled):</p>
+  <pre>macrdna setup
+cinder doctor</pre>
+  <p>Check your installed version and detected runtime anytime with <code>cinder version</code>.</p>
+</body>
+</html>

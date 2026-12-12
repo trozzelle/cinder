@@ -25,7 +25,7 @@ Requires an Apple Silicon Mac running **macOS 15.0+** with **SIP enabled**.
 curl -fsSL https://github.com/trozzelle/cinder/releases/latest/download/install.sh | sh
 ```
 
-Downloads the latest `arm64` archive, verifies `SHA256SUMS`, ensures [`macrdna`](https://github.com/trozzelle/macrdna) is installed, stages Cinder into `~/.local/cinder`, and symlinks `~/.local/bin/cinder` (add `~/.local/bin` to `PATH` if needed; pass `sh -s -- --prefix /path --version 0.1.0` to customize or `sh -s -- --dry-run` to preview).
+Downloads the latest `arm64` archive, verifies `SHA256SUMS`, ensures [`macrdna`](https://github.com/trozzelle/macrdna) is installed, stages Cinder into `~/.local/cinder`, and symlinks `~/.local/bin/cinder` (add `~/.local/bin` to `PATH` if needed; pass `sh -s -- --prefix /path --version 0.2.0` to customize or `sh -s -- --dry-run` to preview).
 
 **Homebrew:**
 
@@ -36,6 +36,10 @@ brew install trozzelle/tap/cinder
 
 Homebrew automatically installs `trozzelle/tap/macrdna` as a dependency.
 
+**macOS Installer (`.pkg`):**
+
+Download `cinder-0.2.0-macos-arm64.pkg` from [GitHub Releases](https://github.com/trozzelle/cinder/releases) to install into `/opt/cinder` and register `/opt/cinder/bin` via `/etc/paths.d/cinder` (ensure `macrdna` is installed for `libmacrdna_metal.dylib`).
+
 <details>
 <summary>Manual tarball install &amp; checksum verification</summary>
 
@@ -43,7 +47,7 @@ Homebrew automatically installs `trozzelle/tap/macrdna` as a dependency.
 # Install macrdna first (via Homebrew or https://github.com/trozzelle/macrdna/releases)
 brew install trozzelle/tap/macrdna
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 curl -fSLO "https://github.com/trozzelle/cinder/releases/download/v${VERSION}/cinder-${VERSION}-macos-arm64.tar.gz"
 curl -fSLO "https://github.com/trozzelle/cinder/releases/download/v${VERSION}/SHA256SUMS"
 shasum -a 256 -c SHA256SUMS --ignore-missing
@@ -54,7 +58,6 @@ ln -sf ~/.local/cinder/bin/cinder ~/.local/bin/cinder
 ```
 
 </details>
-
 <details>
 <summary>Build from source (<code>./install.sh</code>)</summary>
 

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (SemVer, e.g. 0.2.0; leading v is stripped)'
+        description: 'Release version (SemVer, e.g. 0.1.0; leading v is stripped)'
         required: true
         type: string
       dry_run:
@@ -37,6 +37,9 @@ jobs:
     name: Build macOS arm64 release archive
     runs-on: macos-26
     timeout-minutes: 60
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -46,9 +49,14 @@ jobs:
       include_hip: ${{ steps.meta.outputs.include_hip }}
       signed: ${{ steps.sign.outputs.signed }}
       notarized: ${{ steps.sign.outputs.notarized }}
+      team_id: ${{ steps.sign.outputs.team_id }}
+      pkg_signed: ${{ steps.pkg.outputs.pkg_signed }}
+      pkg_notarized: ${{ steps.pkg.outputs.pkg_notarized }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Derive and validate release metadata
         id: meta
@@ -134,13 +142,14 @@ jobs:
 
       - name: Build release binaries
         env:
+          VERSION: ${{ steps.meta.outputs.version }}
           INCLUDE_HIP: ${{ steps.meta.outputs.include_hip }}
           MACOS_MIN_VERSION: "15.0"
           CINDER_HSACO_REQUIRE_TOOLS: "1"
         run: |
           set -euo pipefail
           NCPU="$(sysctl -n hw.ncpu)"
-          make -j"$NCPU" cli engine serve MACOS_MIN_VERSION="$MACOS_MIN_VERSION"
+          make -j"$NCPU" cli engine serve CINDER_VERSION="$VERSION" MACOS_MIN_VERSION="$MACOS_MIN_VERSION"
           if [[ "$INCLUDE_HIP" == "true" ]]; then
             make engine-hsaco MACOS_MIN_VERSION="$MACOS_MIN_VERSION"
           fi
@@ -210,31 +219,42 @@ jobs:
           done
 
           (cd /tmp && "$EXTRACTED/bin/cinder" --version | grep -qF "$VERSION")
+          (cd /tmp && "$EXTRACTED/bin/cinder" version --json | grep -qF '"build_id"')
           (cd /tmp && "$EXTRACTED/bin/cinder" doctor --help | grep -qF "Usage: cinder doctor")
           (cd /tmp && "$EXTRACTED/libexec/cinder/cinder-infer" --help >/dev/null)
           (cd /tmp && "$EXTRACTED/libexec/cinder/cinder-serve" --help >/dev/null)
 
           make test-cinder-install
+
       - name: Sign and notarize release archive
         id: sign
         env:
           VERSION: ${{ steps.meta.outputs.version }}
+          SHOULD_PUBLISH: ${{ steps.meta.outputs.should_publish }}
           CERT_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_BASE64 }}
           CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
           SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          INSTALLER_IDENTITY: ${{ secrets.APPLE_INSTALLER_IDENTITY }}
           NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
           NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
           if [[ -z "$CERT_P12_BASE64" ]]; then
-            if [[ -n "$CERT_PASSWORD" || -n "$SIGNING_IDENTITY" || -n "$NOTARY_KEY_BASE64" || -n "$NOTARY_KEY_ID" || -n "$NOTARY_ISSUER_ID" ]]; then
+            if [[ -n "$CERT_PASSWORD" || -n "$SIGNING_IDENTITY" || -n "$INSTALLER_IDENTITY" || -n "$NOTARY_KEY_BASE64" || -n "$NOTARY_KEY_ID" || -n "$NOTARY_ISSUER_ID" ]]; then
               echo "error: partial Apple signing/notarization secrets configured without APPLE_DEVELOPER_ID_CERT_P12_BASE64" >&2
               exit 1
             fi
-            echo "Apple Developer signing secrets not configured; release archive remains ad-hoc signed."
-            echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "notarized=false" >> "$GITHUB_OUTPUT"
+            if [[ "$SHOULD_PUBLISH" == "true" ]]; then
+              echo "error: publishing a release requires Apple Developer ID signing and notarization secrets" >&2
+              exit 1
+            fi
+            echo "Apple Developer signing secrets not configured; dry-run archive remains ad-hoc signed."
+            {
+              echo "signed=false"
+              echo "notarized=false"
+              echo "team_id="
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -250,6 +270,9 @@ jobs:
               exit 1
             fi
             DO_NOTARIZE=1
+          elif [[ "$SHOULD_PUBLISH" == "true" ]]; then
+            echo "error: publishing a release requires APPLE_NOTARY_KEY_BASE64 and APPLE_NOTARY_KEY_ID" >&2
+            exit 1
           fi
 
           SIGN_TMP="$(mktemp -d "${TMPDIR:-/tmp}/cinder-sign.XXXXXX")"
@@ -283,8 +306,8 @@ jobs:
           fi
 
           security import "$P12_PATH" -k "$KC_PATH" -P "$CERT_PASSWORD" \
-            -T /usr/bin/codesign -T /usr/bin/security
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC_PATH"
+            -T /usr/bin/codesign -T /usr/bin/security -T /usr/bin/productbuild -T /usr/bin/productsign
+          security set-key-partition-list -S apple-tool:,apple:,codesign:,productsign: -s -k "$KC_PASS" "$KC_PATH"
           rm -f "$P12_PATH"
 
           RESOLVED_IDENTITY="$SIGNING_IDENTITY"
@@ -300,9 +323,20 @@ jobs:
             RESOLVED_IDENTITY="${IDENTITIES[0]}"
           fi
 
+          # Pin the signing team: "Developer ID Application: Name (TEAMID)".
+          TEAM_ID=""
+          team_re='\(([A-Z0-9]{10})\)$'
+          if [[ "$RESOLVED_IDENTITY" =~ $team_re ]]; then
+            TEAM_ID="${BASH_REMATCH[1]}"
+          else
+            echo "error: cannot derive the Team ID from signing identity '$RESOLVED_IDENTITY'" >&2
+            exit 1
+          fi
+
           SIGN_ARGS=(
             --archive "dist/cinder-${VERSION}-macos-arm64.tar.gz"
             --identity "$RESOLVED_IDENTITY"
+            --team-id "$TEAM_ID"
             --keychain "$KC_PATH"
             --entitlements packaging/macos/entitlements.plist
           )
@@ -322,13 +356,89 @@ jobs:
           fi
 
           bash scripts/sign-release.sh "${SIGN_ARGS[@]}"
-          rm -f "${NOTARY_KEY_PATH:-}"
-          echo "signed=true" >> "$GITHUB_OUTPUT"
-          if (( DO_NOTARIZE )); then
-            echo "notarized=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "notarized=false" >> "$GITHUB_OUTPUT"
+          if [[ -n "$NOTARY_KEY_PATH" ]]; then
+            echo "CINDER_NOTARY_KEY_PATH=$NOTARY_KEY_PATH" >> "$GITHUB_ENV"
           fi
+          {
+            echo "signed=true"
+            echo "team_id=${TEAM_ID}"
+            if (( DO_NOTARIZE )); then
+              echo "notarized=true"
+            else
+              echo "notarized=false"
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build, sign, and notarize macOS .pkg installer
+        id: pkg
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          SHOULD_PUBLISH: ${{ steps.meta.outputs.should_publish }}
+          INSTALLER_IDENTITY: ${{ secrets.APPLE_INSTALLER_IDENTITY }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          PKG_PATH="dist/cinder-${VERSION}-macos-arm64.pkg"
+          PKG_ARGS=(
+            --archive "dist/cinder-${VERSION}-macos-arm64.tar.gz"
+            --version "$VERSION"
+            --output "$PKG_PATH"
+          )
+          RESOLVED_INSTALLER_ID="$INSTALLER_IDENTITY"
+          if [[ -n "$RESOLVED_INSTALLER_ID" ]]; then
+            if [[ -z "${CINDER_SIGN_KEYCHAIN:-}" || ! -f "$CINDER_SIGN_KEYCHAIN" ]]; then
+              echo "error: APPLE_INSTALLER_IDENTITY is set but signing keychain is unavailable (configure APPLE_DEVELOPER_ID_CERT_P12_BASE64)" >&2
+              exit 1
+            fi
+            if ! security find-identity -v "$CINDER_SIGN_KEYCHAIN" | grep -Fq "\"${RESOLVED_INSTALLER_ID}\""; then
+              echo "error: APPLE_INSTALLER_IDENTITY '${RESOLVED_INSTALLER_ID}' not found in signing keychain (check APPLE_DEVELOPER_ID_CERT_P12_BASE64)" >&2
+              exit 1
+            fi
+          elif [[ -n "${CINDER_SIGN_KEYCHAIN:-}" && -f "$CINDER_SIGN_KEYCHAIN" ]]; then
+            INSTALLER_IDS=()
+            while IFS= read -r line; do
+              [[ -n "$line" ]] && INSTALLER_IDS+=("$line")
+            done < <(security find-identity -v "$CINDER_SIGN_KEYCHAIN" | sed -n 's/.*"\(Developer ID Installer:[^"]*\)".*/\1/p')
+            if (( ${#INSTALLER_IDS[@]} == 1 )); then
+              RESOLVED_INSTALLER_ID="${INSTALLER_IDS[0]}"
+            elif (( ${#INSTALLER_IDS[@]} > 1 )); then
+              echo "error: expected 1 Developer ID Installer identity in keychain, found ${#INSTALLER_IDS[@]} (set APPLE_INSTALLER_IDENTITY explicitly)" >&2
+              exit 1
+            else
+              echo "No Developer ID Installer identity found in signing keychain; building unsigned .pkg."
+            fi
+          fi
+
+          PKG_SIGNED="false"
+          PKG_NOTARIZED="false"
+          if [[ -n "$RESOLVED_INSTALLER_ID" ]]; then
+            PKG_ARGS+=(--sign-identity "$RESOLVED_INSTALLER_ID")
+            if [[ -n "${CINDER_SIGN_KEYCHAIN:-}" && -f "$CINDER_SIGN_KEYCHAIN" ]]; then
+              PKG_ARGS+=(--keychain "$CINDER_SIGN_KEYCHAIN")
+            fi
+            PKG_SIGNED="true"
+            if [[ -n "${CINDER_NOTARY_KEY_PATH:-}" && -f "$CINDER_NOTARY_KEY_PATH" && -n "$NOTARY_KEY_ID" ]]; then
+              PKG_ARGS+=(
+                --notarize
+                --notary-key "$CINDER_NOTARY_KEY_PATH"
+                --notary-key-id "$NOTARY_KEY_ID"
+              )
+              if [[ -n "$NOTARY_ISSUER_ID" ]]; then
+                PKG_ARGS+=(--notary-issuer "$NOTARY_ISSUER_ID")
+              fi
+              PKG_NOTARIZED="true"
+            fi
+          fi
+
+          if [[ "$SHOULD_PUBLISH" == "true" && ( "$PKG_SIGNED" != "true" || "$PKG_NOTARIZED" != "true" ) ]]; then
+            echo "error: publishing a release requires a Developer ID Installer signed and notarized .pkg (configure APPLE_INSTALLER_IDENTITY or a Developer ID Installer certificate in APPLE_DEVELOPER_ID_CERT_P12_BASE64)" >&2
+            exit 1
+          fi
+
+          bash scripts/build-pkg.sh "${PKG_ARGS[@]}"
+          echo "pkg_signed=${PKG_SIGNED}" >> "$GITHUB_OUTPUT"
+          echo "pkg_notarized=${PKG_NOTARIZED}" >> "$GITHUB_OUTPUT"
 
       - name: Clean up ephemeral signing keychain
         if: always() && env.CINDER_SIGN_TMP_DIR != ''
@@ -352,6 +462,7 @@ jobs:
             --template packaging/homebrew/cinder.rb.in \
             --repo "$GITHUB_REPO" \
             --output dist/cinder.rb
+          ruby -c dist/cinder.rb
           sed \
             -e "s|@VERSION@|${VERSION}|g" \
             -e "s|@GITHUB_REPO@|${GITHUB_REPO}|g" \
@@ -362,16 +473,18 @@ jobs:
             echo "error: unreplaced placeholder in dist/install.sh" >&2
             exit 1
           fi
-          (cd dist && shasum -a 256 cinder.rb install.sh >> SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+          (cd dist && shasum -a 256 "cinder-${VERSION}-macos-arm64.tar.gz" "cinder-${VERSION}-macos-arm64.pkg" install.sh > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
           echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cinder-${{ steps.meta.outputs.version }}-macos-arm64
           path: |
             dist/cinder-${{ steps.meta.outputs.version }}-macos-arm64.tar.gz
             dist/cinder-${{ steps.meta.outputs.version }}-macos-arm64.tar.gz.sha256
+            dist/cinder-${{ steps.meta.outputs.version }}-macos-arm64.pkg
+            dist/cinder-${{ steps.meta.outputs.version }}-macos-arm64.pkg.sha256
             dist/SHA256SUMS
             dist/cinder.rb
             dist/install.sh
@@ -383,10 +496,15 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 20
     env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
       VERSION: ${{ needs.build.outputs.version }}
       INCLUDE_HIP: ${{ needs.build.outputs.include_hip }}
       MACOS_MIN_VERSION: "15.0"
       SIGNED: ${{ needs.build.outputs.signed }}
+      TEAM_ID: ${{ needs.build.outputs.team_id }}
+      PKG_SIGNED: ${{ needs.build.outputs.pkg_signed }}
+      PKG_NOTARIZED: ${{ needs.build.outputs.pkg_notarized }}
     steps:
       - name: Install external macrdna SDK (latest release)
         run: |
@@ -394,7 +512,7 @@ jobs:
           macrdna version
 
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cinder-${{ needs.build.outputs.version }}-macos-arm64
           path: dist
@@ -407,7 +525,7 @@ jobs:
           mkdir -p verify
           tar -xzf "dist/cinder-${VERSION}-macos-arm64.tar.gz" -C verify
 
-      - name: Verify deployment target and relocatability of every Mach-O
+      - name: Verify deployment target, relocatability, and signatures of every Mach-O
         run: |
           set -euo pipefail
           EXTRACTED="$PWD/verify/cinder-${VERSION}-macos-arm64"
@@ -432,11 +550,88 @@ jobs:
               echo "error: non-relocatable otool -L in $f: $bad" >&2
               exit 1
             fi
+            is_lib=0
+            if file -b -- "$f" | grep -q 'dynamically linked shared library'; then
+              is_lib=1
+              dylib_id="$(otool -D "$f" | sed -n '2p')"
+              if [[ "$dylib_id" != @rpath/* ]]; then
+                echo "error: non-@rpath install name in $f: ${dylib_id:-unset}" >&2
+                exit 1
+              fi
+            fi
+            rpaths="$(otool -l "$f" | awk '/cmd LC_RPATH/ {r = 1; next} r && $1 == "path" {print $2; r = 0}')"
+            if [[ -n "$rpaths" ]]; then
+              bad_rpath="$(grep -v -E '^(@loader_path/\.\./\.\./lib|/opt/homebrew/opt/macrdna/libexec/lib|/opt/macrdna/lib)$' <<<"$rpaths" || true)"
+              if [[ -n "$bad_rpath" ]]; then
+                echo "error: unexpected LC_RPATH in $f: $bad_rpath" >&2
+                exit 1
+              fi
+              is_exec=0
+              if file -b -- "$f" | grep -q 'executable'; then
+                is_exec=1
+              fi
+              dup_rpath="$(awk -v dir="$(dirname "$f")" -v is_exec="$is_exec" '
+                function norm(p,    n, i, out, seg, stack, sp) {
+                  out = (substr(p, 1, 1) == "/" ? "/" : "")
+                  n = split(p, seg, "/")
+                  sp = 0
+                  for (i = 1; i <= n; i++) {
+                    if (seg[i] == "" || seg[i] == ".") continue
+                    if (seg[i] == "..") {
+                      if (sp > 0 && stack[sp] != "..") sp--
+                      else if (out == "") stack[++sp] = ".."
+                    } else {
+                      stack[++sp] = seg[i]
+                    }
+                  }
+                  for (i = 1; i <= sp; i++) {
+                    out = (i == 1 ? out stack[i] : out "/" stack[i])
+                  }
+                  return (out == "" ? "." : out)
+                }
+                {
+                  p = $0
+                  if (p == "@loader_path" || index(p, "@loader_path/") == 1) {
+                    p = norm(dir substr(p, length("@loader_path") + 1))
+                  } else if (is_exec && (p == "@executable_path" || index(p, "@executable_path/") == 1)) {
+                    p = norm(dir substr(p, length("@executable_path") + 1))
+                  } else if (substr(p, 1, 1) == "/") {
+                    p = norm(p)
+                  }
+                  if (seen[p]++) print p
+                }
+              ' <<<"$rpaths")"
+              if [[ -n "$dup_rpath" ]]; then
+                echo "error: duplicate resolved LC_RPATH in $f: $dup_rpath" >&2
+                exit 1
+              fi
+            fi
             codesign --verify --strict --verbose=2 -- "$f" 2>/dev/null
+            ents="$(codesign -d --entitlements - --xml -- "$f" 2>/dev/null)"
+            if grep -qE 'com\.apple\.security\.get-task-allow' <<<"$ents"; then
+              echo "error: $f carries forbidden get-task-allow entitlement" >&2
+              exit 1
+            fi
+            if (( is_lib )); then
+              if grep -qE 'com\.apple\.security\.cs\.' <<<"$ents"; then
+                echo "error: library $f carries a Hardened Runtime exception entitlement" >&2
+                exit 1
+              fi
+            else
+              bad_cs="$(grep -oE 'com\.apple\.security\.cs\.[A-Za-z0-9._-]+' <<<"$ents" | grep -vx 'com\.apple\.security\.cs\.disable-library-validation' || true)"
+              if [[ -n "$bad_cs" ]]; then
+                echo "error: $f carries unexpected Hardened Runtime exception entitlement(s): $bad_cs" >&2
+                exit 1
+              fi
+            fi
             if [[ "${SIGNED:-false}" == "true" ]]; then
               cs_info="$(codesign -dvv -- "$f" 2>&1)"
               grep -q '^Authority=Developer ID Application:' <<<"$cs_info" || {
                 echo "error: $f missing Developer ID Application authority" >&2
+                exit 1
+              }
+              grep -qx "TeamIdentifier=${TEAM_ID}" <<<"$cs_info" || {
+                echo "error: $f missing TeamIdentifier=${TEAM_ID}" >&2
                 exit 1
               }
               grep -qE '^CodeDirectory .*flags=.*\(runtime\)' <<<"$cs_info" || {
@@ -454,14 +649,19 @@ jobs:
           for metallib in metal_ops.metallib metal4_ops.metallib; do
             test -s "$EXTRACTED/share/cinder/$metallib"
           done
+          if [[ "$INCLUDE_HIP" == "true" ]]; then
+            test -s "$EXTRACTED/share/cinder/r9700_ops.hsaco"
+          fi
           for lic in LICENSE THIRD_PARTY_LICENSES.md NCSA-ROCm-Device-Libs.txt Apache-2.0.txt NOTICE-FITQ.txt; do
             test -s "$EXTRACTED/share/cinder/licenses/$lic"
           done
+
       - name: Smoke test on macOS 15
         run: |
           set -euo pipefail
           EXTRACTED="$PWD/verify/cinder-${VERSION}-macos-arm64"
           (cd /tmp && "$EXTRACTED/bin/cinder" --version | grep -qF "$VERSION")
+          (cd /tmp && "$EXTRACTED/bin/cinder" version --json | grep -qF '"build_id"')
           (cd /tmp && "$EXTRACTED/bin/cinder" doctor --help | grep -qF "Usage: cinder doctor")
           (cd /tmp && "$EXTRACTED/libexec/cinder/cinder-infer" --help >/dev/null)
           (cd /tmp && "$EXTRACTED/libexec/cinder/cinder-serve" --help >/dev/null)
@@ -471,6 +671,8 @@ jobs:
             sh dist/install.sh --no-deps --prefix "$INST_TMP/prefix" --bin-dir "$INST_TMP/bin"
           (cd /tmp && "$INST_TMP/bin/cinder" --version | grep -qF "$VERSION")
           (cd /tmp && "$INST_TMP/prefix/libexec/cinder/cinder-infer" --help >/dev/null)
+          (cd /tmp && "$INST_TMP/prefix/libexec/cinder/cinder-serve" --help >/dev/null)
+
       - name: Load metal_ops.metallib when a Metal device is available
         run: |
           set -euo pipefail
@@ -483,15 +685,45 @@ jobs:
               id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
               if (!dev) { puts("no Metal device on this runner; skipping metallib load"); return 0; }
               NSError *err = nil;
-              id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&err];
-              if (!lib) { fprintf(stderr, "metallib load failed: %s\n", err.localizedDescription.UTF8String); return 1; }
-              printf("loaded %s: %lu functions\n", argv[1], (unsigned long)lib.functionNames.count);
+              id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:
+                [NSString stringWithUTF8String:argv[1]]] error:&err];
+              if (!lib) { fprintf(stderr, "metallib load failed: %s\n", [[err localizedDescription] UTF8String]); return 1; }
+              printf("loaded %lu Metal functions on %s\n", (unsigned long)[[lib functionNames] count], [[dev name] UTF8String]);
             }
             return 0;
           }
           EOF
-          clang -fobjc-arc -framework Foundation -framework Metal metallib_probe.m -o metallib_probe
+          clang -fobjc-arc metallib_probe.m -framework Foundation -framework Metal -o metallib_probe
           ./metallib_probe "$EXTRACTED/share/cinder/metal_ops.metallib"
+
+      - name: Verify macOS .pkg installer payload and signature on macOS 15
+        run: |
+          set -euo pipefail
+          PKG="dist/cinder-${VERSION}-macos-arm64.pkg"
+          test -f "$PKG"
+          (cd dist && shasum -a 256 -c "$(basename "${PKG}.sha256")")
+          if [[ "${PKG_SIGNED:-false}" == "true" ]]; then
+            pkgutil --check-signature "$PKG"
+          fi
+          if [[ "${PKG_NOTARIZED:-false}" == "true" ]]; then
+            xcrun stapler validate -v "$PKG"
+          fi
+          EXPAND_DIR="$PWD/verify-pkg"
+          rm -rf "$EXPAND_DIR"
+          pkgutil --expand-full "$PKG" "$EXPAND_DIR"
+          grep -q 'hostArchitectures="arm64"' "$EXPAND_DIR/Distribution"
+          grep -q 'min="15.0"' "$EXPAND_DIR/Distribution"
+          PAYLOAD="$EXPAND_DIR/cinder-core-${VERSION}.pkg/Payload"
+          test -x "$PAYLOAD/opt/cinder/bin/cinder"
+          test -x "$PAYLOAD/opt/cinder/libexec/cinder/cinder-infer"
+          test -x "$PAYLOAD/opt/cinder/libexec/cinder/cinder-serve"
+          test "$(cat "$PAYLOAD/etc/paths.d/cinder")" = "/opt/cinder/bin"
+          codesign --verify --strict "$PAYLOAD/opt/cinder/bin/cinder"
+          if [[ "${SIGNED:-false}" == "true" ]]; then
+            pkg_cs_info="$(codesign -dvv "$PAYLOAD/opt/cinder/bin/cinder" 2>&1)"
+            grep -q '^Authority=Developer ID Application:' <<<"$pkg_cs_info"
+            grep -qx "TeamIdentifier=${TEAM_ID}" <<<"$pkg_cs_info"
+          fi
 
   publish-release:
     name: Publish GitHub Release
@@ -502,8 +734,21 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Require Developer ID signed and notarized artifacts
+        env:
+          SIGNED: ${{ needs.build.outputs.signed }}
+          NOTARIZED: ${{ needs.build.outputs.notarized }}
+          PKG_SIGNED: ${{ needs.build.outputs.pkg_signed }}
+          PKG_NOTARIZED: ${{ needs.build.outputs.pkg_notarized }}
+        run: |
+          set -euo pipefail
+          if [[ "$SIGNED" != "true" || "$NOTARIZED" != "true" || "$PKG_SIGNED" != "true" || "$PKG_NOTARIZED" != "true" ]]; then
+            echo "error: refusing to publish: signed=$SIGNED notarized=$NOTARIZED pkg_signed=$PKG_SIGNED pkg_notarized=$PKG_NOTARIZED" >&2
+            exit 1
+          fi
+
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cinder-${{ needs.build.outputs.version }}-macos-arm64
           path: dist
@@ -521,8 +766,9 @@ jobs:
           ASSETS=(
             "dist/cinder-${VERSION}-macos-arm64.tar.gz"
             "dist/cinder-${VERSION}-macos-arm64.tar.gz.sha256"
+            "dist/cinder-${VERSION}-macos-arm64.pkg"
+            "dist/cinder-${VERSION}-macos-arm64.pkg.sha256"
             "dist/SHA256SUMS"
-            "dist/cinder.rb"
             "dist/install.sh"
           )
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -562,18 +808,19 @@ jobs:
 
       - name: Download rendered Homebrew formula
         if: steps.tap_auth.outputs.enabled == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cinder-${{ needs.build.outputs.version }}-macos-arm64
           path: dist
 
       - name: Checkout Homebrew tap repository
         if: steps.tap_auth.outputs.enabled == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ vars.HOMEBREW_TAP_REPO }}
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: tap-repo
+          persist-credentials: false
 
       - name: Update Formula/cinder.rb and open PR
         if: steps.tap_auth.outputs.enabled == 'true'
@@ -585,25 +832,37 @@ jobs:
         run: |
           set -euo pipefail
           cd tap-repo
+          # The checkout keeps no credentials; pass the token only to the fetch and push.
+          TAP_AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${TAP_AUTH}"
+          tap_git() {
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${TAP_AUTH}" "$@"
+          }
           BRANCH="cinder/${TAG}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git checkout -B "$BRANCH"
+          tap_git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>/dev/null || true
+          REMOTE_OID="$(git rev-parse --verify "refs/remotes/origin/${BRANCH}" 2>/dev/null || true)"
+          if [[ -n "$REMOTE_OID" ]]; then
+            git checkout -B "$BRANCH" "refs/remotes/origin/${BRANCH}"
+          else
+            git checkout -B "$BRANCH"
+          fi
           mkdir -p Formula
           cp ../dist/cinder.rb Formula/cinder.rb
 
           if git diff --quiet -- Formula/cinder.rb && [[ -z "$(git ls-files --others --exclude-standard Formula/cinder.rb)" ]]; then
-            echo "Formula/cinder.rb is already up to date for ${TAG}."
-            exit 0
+            if [[ -z "$REMOTE_OID" ]]; then
+              echo "Formula/cinder.rb is already up to date on default branch for ${TAG}."
+              exit 0
+            fi
+            echo "Formula/cinder.rb is already up to date on ${BRANCH}."
+          else
+            git add Formula/cinder.rb
+            git commit -m "cinder ${VERSION}"
+            tap_git push --force-with-lease="refs/heads/${BRANCH}:${REMOTE_OID}" origin "HEAD:${BRANCH}"
           fi
-
-          git add Formula/cinder.rb
-          git commit -m "cinder ${VERSION}"
-          git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>/dev/null || true
-          REMOTE_OID="$(git rev-parse --verify "refs/remotes/origin/${BRANCH}" 2>/dev/null || true)"
-          git push --force-with-lease="refs/heads/${BRANCH}:${REMOTE_OID}" origin "HEAD:${BRANCH}"
-
           if gh pr list --repo "$TAP_REPO" --head "$BRANCH" --state open --json number --jq 'length' | grep -q '^0$'; then
             gh pr create \
               --repo "$TAP_REPO" \

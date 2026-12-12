@@ -247,6 +247,12 @@ install:
 	bash scripts/install-prefix.sh $(if $(PREFIX),--prefix "$(PREFIX)") $(if $(BIN_DIR),--bin-dir "$(BIN_DIR)") $(if $(NO_HIP),--no-hip) $(if $(NO_DEPS),--no-deps) $(if $(NO_SYMLINK),--no-symlink) $(if $(VERSION),--version "$(VERSION)")
 dist:
 	bash scripts/install-prefix.sh --dist-dir "$(if $(DIST_DIR),$(DIST_DIR),dist)" $(if $(VERSION),--version "$(VERSION)") $(if $(NO_HIP),--no-hip) $(if $(NO_DEPS),--no-deps) $(if $(STAGE_EXISTING),--stage-existing)
+.PHONY: pkg
+pkg: dist
+	bash scripts/build-pkg.sh \
+		--archive "$(if $(DIST_DIR),$(DIST_DIR),dist)/cinder-$(CINDER_VERSION)-macos-arm64.tar.gz" \
+		--version "$(CINDER_VERSION)" \
+		--output "$(if $(DIST_DIR),$(DIST_DIR),dist)/cinder-$(CINDER_VERSION)-macos-arm64.pkg"
 check-format-seams:
 	bash scripts/check-format-seams.sh --self-test
 ASAN_DIR         ?= build/asan

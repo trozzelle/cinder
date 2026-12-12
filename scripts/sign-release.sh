@@ -5,7 +5,7 @@
 # Usage:
 #   Sign (and optionally notarize) a release tarball in place:
 #     scripts/sign-release.sh --archive dist/cinder-0.1.0-macos-arm64.tar.gz \
-#       --identity "Developer ID Application: Name (TEAMID)" \
+#       --identity "Developer ID Application: Name (TEAMID)" [--team-id TEAMID] \
 #       [--entitlements packaging/macos/entitlements.plist] \
 #       [--keychain /path/to/signing.keychain-db] \
 #       [--notarize --notary-key /path/to/AuthKey.p8 --notary-key-id ID [--notary-issuer UUID]]
@@ -16,7 +16,7 @@
 #
 #   Verify every Mach-O in a staged directory:
 #     scripts/sign-release.sh --verify-dir /path/to/cinder-0.1.0-macos-arm64 \
-#       [--require-developer-id]
+#       [--require-developer-id [--team-id TEAMID]]
 #
 # Environment overrides (for offline unit tests):
 #   CINDER_CODESIGN_BIN   Path to codesign executable (default: /usr/bin/codesign)
@@ -36,6 +36,7 @@ VERIFY_DIR=""
 IDENTITY=""
 KEYCHAIN=""
 ENTITLEMENTS="$ROOT_DIR/packaging/macos/entitlements.plist"
+TEAM_ID=""
 NOTARIZE=0
 NOTARY_KEY=""
 NOTARY_KEY_ID=""
@@ -49,7 +50,7 @@ usage() {
 Usage:
   scripts/sign-release.sh --archive <tar.gz> --identity <id> [options]
   scripts/sign-release.sh --dir <staged-dir> --identity <id> [options]
-  scripts/sign-release.sh --verify-dir <staged-dir> [--require-developer-id]
+  scripts/sign-release.sh --verify-dir <staged-dir> [--require-developer-id [--team-id <id>]]
 
 Options:
   --archive <path>         Release .tar.gz to extract, sign, optionally notarize, and repack in place
@@ -58,6 +59,7 @@ Options:
   --identity <string>      Developer ID Application signing identity
   --keychain <path>        Keychain containing the signing identity
   --entitlements <plist>   Entitlements plist for Mach-O executables (default: packaging/macos/entitlements.plist)
+  --team-id <id>           Require TeamIdentifier=<id> (10 characters) on every Developer ID signature
   --notarize               Submit signed payload to Apple notarytool (--wait)
   --notary-key <path>      App Store Connect API key (.p8) for notarytool
   --notary-key-id <id>     App Store Connect API Key ID
@@ -110,6 +112,11 @@ while [[ $# -gt 0 ]]; do
       ENTITLEMENTS="$2"
       shift 2
       ;;
+    --team-id)
+      [[ $# -ge 2 ]] || die "--team-id requires a value"
+      TEAM_ID="$2"
+      shift 2
+      ;;
     --notarize)
       NOTARIZE=1
       shift
@@ -158,6 +165,12 @@ mode_count=0
 [[ -n "$TARGET_DIR" ]] && mode_count=$((mode_count + 1))
 [[ -n "$VERIFY_DIR" ]] && mode_count=$((mode_count + 1))
 (( mode_count == 1 )) || die "specify exactly one of --archive, --dir, or --verify-dir"
+if [[ -n "$TEAM_ID" ]]; then
+  [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || die "invalid --team-id '$TEAM_ID' (expected 10 uppercase letters or digits)"
+  if [[ -n "$VERIFY_DIR" ]] && (( ! REQUIRE_DEV_ID )); then
+    die "--team-id requires --require-developer-id with --verify-dir"
+  fi
+fi
 
 is_macho() {
   local f="$1"
@@ -187,14 +200,34 @@ collect_macho_files() {
 verify_one_macho() {
   local f="$1"
   local require_dev_id="$2"
-  local info
+  local is_library="$3"
+  local info ents bad_cs
   "$CODESIGN_BIN" --verify --strict --verbose=2 -- "$f" 2>/dev/null ||
     die "codesign --verify failed for $f"
+  ents="$("$CODESIGN_BIN" -d --entitlements - --xml -- "$f" 2>/dev/null)" ||
+    die "codesign could not read the entitlements of $f"
+  if grep -qE 'com\.apple\.security\.get-task-allow' <<<"$ents"; then
+    die "$f carries forbidden get-task-allow entitlement"
+  fi
+  if (( is_library )); then
+    if grep -qE 'com\.apple\.security\.cs\.' <<<"$ents"; then
+      die "library $f carries a Hardened Runtime exception entitlement"
+    fi
+  else
+    bad_cs="$(grep -oE 'com\.apple\.security\.cs\.[A-Za-z0-9._-]+' <<<"$ents" | grep -vx 'com\.apple\.security\.cs\.disable-library-validation' || true)"
+    if [[ -n "$bad_cs" ]]; then
+      die "$f carries unexpected Hardened Runtime exception entitlement(s): $bad_cs"
+    fi
+  fi
   if (( require_dev_id )); then
     info="$("$CODESIGN_BIN" -dvv -- "$f" 2>&1)" ||
       die "codesign -dvv failed for $f"
     grep -q '^Authority=Developer ID Application:' <<<"$info" ||
       die "$f is not signed with a Developer ID Application certificate"
+    if [[ -n "$TEAM_ID" ]]; then
+      grep -qx "TeamIdentifier=${TEAM_ID}" <<<"$info" ||
+        die "$f is not signed by TeamIdentifier=${TEAM_ID}"
+    fi
     grep -qE '^CodeDirectory .*flags=.*\(runtime\)' <<<"$info" ||
       die "$f is missing Hardened Runtime flag"
     grep -q '^Timestamp=' <<<"$info" ||
@@ -214,17 +247,17 @@ verify_macho_tree() {
   local f
   if (( ${#DYLIBS[@]} > 0 )); then
     for f in "${DYLIBS[@]}"; do
-      verify_one_macho "$f" "$require_dev_id"
+      verify_one_macho "$f" "$require_dev_id" 1
     done
   fi
   if (( ${#EXECUTABLES[@]} > 0 )); then
     for f in "${EXECUTABLES[@]}"; do
-      verify_one_macho "$f" "$require_dev_id"
+      verify_one_macho "$f" "$require_dev_id" 0
     done
   fi
 
   if (( require_dev_id )); then
-    step "Verified $total Mach-O files (Developer ID Application, Hardened Runtime, Timestamp)"
+    step "Verified $total Mach-O files (Developer ID Application${TEAM_ID:+ $TEAM_ID}, Hardened Runtime, Timestamp)"
   else
     step "Verified $total Mach-O files (strict codesign)"
   fi

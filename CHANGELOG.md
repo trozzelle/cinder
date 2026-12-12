@@ -6,7 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
 ### Added
+- **CI/CD, Fuzzing, Coverage, Build Identity, and macOS `.pkg` Release Pipeline:**
+  - Added SHA-pinned GitHub Actions with `persist-credentials: false`, Dependabot for `github-actions`, `.clang-format`, `.editorconfig`, `.gitattributes`, `.pre-commit-config.yaml`, and `.github/ISSUE_TEMPLATE/config.yml`.
+  - Added `make lint` (`shellcheck`, `ruff`, `actionlint`, `lychee`), `make format` / `make format-check` (`git-clang-format` + `ruff format`), `make coverage` (`llvm-cov`), and `make fuzz` with four portable libFuzzer + ASan/UBSan harnesses (`tests/fuzz/{fuzz_json,fuzz_toml,fuzz_jinja,fuzz_grammar}.cpp`) plus standalone replay fallback, wired into a new `ubuntu-24.04` `lint` CI job alongside Conventional Commits PR title checks.
+  - Added `CINDER_BUILD_ID` (`build_id` in `cinder version` and `cinder version --json`), pure-Make allowlist validation for `CINDER_VERSION` and `CINDER_BUILD_ID`, and `-Wl,-headerpad_max_install_names` on release link targets.
+  - Added signed, notarized, and stapled macOS `.pkg` installer builds (`scripts/build-pkg.sh`, `packaging/macos/pkg/`, `make pkg`) targeting `/opt/cinder` and `/etc/paths.d/cinder`, fail-closed Developer ID signing and `TeamIdentifier` pinning on published releases, Homebrew `preserve_rpath` and unique resolved `LC_RPATH` enforcement, and hardened `scripts/install-release.sh` prefix safety (physical-path, case-insensitive, and `-ef` protected-directory refusal, source-checkout/non-Cinder-dir refusal, `zsh` `emulate sh` guard, `curl` timeouts, and signal-safe rollback).
 - **Native Jinja2 Chat Template Engine & Expanded Tool-Call Parsers (`--chat-template-file`, `--tool-call-parser`, `chat_template_kwargs`):**
   - Added a zero-dependency C++20 taint-tracking Jinja2 compiler and evaluator (`engine/jinja.{h,cpp}`) wired into `Tokenizer::format_messages()` and `Tokenizer::format_chat_prompt()`, keeping client `messages`, `tools`, and `chat_template_kwargs` strictly non-special so untrusted inputs cannot forge control token IDs.
   - Added `--chat-template-file <path>` (fail-fast compile at startup, HTTP `400` on template `raise_exception`), automatic embedded checkpoint `chat_template` compilation with one-time fallback warning to built-in renderers, and full `chat_template_kwargs` passthrough on `/v1/chat/completions`.

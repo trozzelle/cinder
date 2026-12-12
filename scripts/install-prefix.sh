@@ -249,9 +249,17 @@ if (( ! IS_DIST )) && [[ -n "$MACRDNA_PREFIX" ]] &&
 fi
 
 # ---------------------------------------------------------------------------
-# Phase 3: Verify Mach-O relocatability (zero build-host absolute paths)
+# Phase 3: Verify Mach-O relocatability, unique LC_RPATHs, and deployment target
 # ---------------------------------------------------------------------------
-step "Verifying Mach-O relocatability"
+version_le() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    split(a, x, "."); split(b, y, ".")
+    if (x[1] + 0 != y[1] + 0) exit !(x[1] + 0 < y[1] + 0)
+    exit !(x[2] + 0 <= y[2] + 0)
+  }'
+}
+
+step "Verifying Mach-O relocatability and deployment target (macOS ${MACOS_MIN_VERSION})"
 for bin in \
   "$PREFIX/bin/cinder" \
   "$PREFIX/libexec/cinder/cinder-infer" \
@@ -261,12 +269,61 @@ for bin in \
   if [[ -n "$bad_deps" ]]; then
     die "non-relocatable otool -L dependency in $bin: $bad_deps"
   fi
-  bad_rpaths="$(otool -l "$bin" | awk '/cmd LC_RPATH/{f=1} f && $1=="path"{print $2; f=0}' | grep -v -E '^(@loader_path/\.\./\.\./lib|/opt/homebrew/opt/macrdna/libexec/lib|/opt/macrdna/lib)$' || true)"
-  if [[ -n "$bad_rpaths" ]]; then
-    die "unexpected LC_RPATH in $bin: $bad_rpaths"
+  if file -b -- "$bin" | grep -q 'dynamically linked shared library'; then
+    dylib_id="$(otool -D "$bin" | sed -n '2p')"
+    [[ "$dylib_id" == @rpath/* ]] || die "non-@rpath install name in $bin: ${dylib_id:-unset}"
+  fi
+  rpaths="$(otool -l "$bin" | awk '/cmd LC_RPATH/{f=1} f && $1=="path"{print $2; f=0}')"
+  if [[ -n "$rpaths" ]]; then
+    bad_rpaths="$(grep -v -E '^(@loader_path/\.\./\.\./lib|/opt/homebrew/opt/macrdna/libexec/lib|/opt/macrdna/lib)$' <<<"$rpaths" || true)"
+    if [[ -n "$bad_rpaths" ]]; then
+      die "unexpected LC_RPATH in $bin: $bad_rpaths"
+    fi
+    bin_dir="$(dirname "$bin")"
+    is_exec=0
+    if file -b -- "$bin" | grep -q 'executable'; then
+      is_exec=1
+    fi
+    dup_rpaths="$(awk -v dir="$bin_dir" -v is_exec="$is_exec" '
+      function norm(p,    n, i, out, seg, stack, sp) {
+        out = (substr(p, 1, 1) == "/" ? "/" : "")
+        n = split(p, seg, "/")
+        sp = 0
+        for (i = 1; i <= n; i++) {
+          if (seg[i] == "" || seg[i] == ".") continue
+          if (seg[i] == "..") {
+            if (sp > 0 && stack[sp] != "..") sp--
+            else if (out == "") stack[++sp] = ".."
+          } else {
+            stack[++sp] = seg[i]
+          }
+        }
+        for (i = 1; i <= sp; i++) {
+          out = (i == 1 ? out stack[i] : out "/" stack[i])
+        }
+        return (out == "" ? "." : out)
+      }
+      {
+        p = $0
+        if (p == "@loader_path" || index(p, "@loader_path/") == 1) {
+          p = norm(dir substr(p, length("@loader_path") + 1))
+        } else if (is_exec && (p == "@executable_path" || index(p, "@executable_path/") == 1)) {
+          p = norm(dir substr(p, length("@executable_path") + 1))
+        } else if (substr(p, 1, 1) == "/") {
+          p = norm(p)
+        }
+        if (seen[p]++) print p
+      }
+    ' <<<"$rpaths")"
+    if [[ -n "$dup_rpaths" ]]; then
+      die "duplicate resolved LC_RPATH in $bin: $dup_rpaths"
+    fi
+  fi
+  minos="$(otool -l "$bin" | awk '/LC_BUILD_VERSION/{f=1} f && $1=="minos"{print $2; exit}')"
+  if [[ -z "$minos" ]] || ! version_le "$minos" "$MACOS_MIN_VERSION"; then
+    die "$bin minos is '${minos:-unset}', above macOS $MACOS_MIN_VERSION"
   fi
 done
-
 # ---------------------------------------------------------------------------
 # Phase 4: Write install.json manifest
 # ---------------------------------------------------------------------------
