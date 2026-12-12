@@ -175,7 +175,8 @@ inline void metal_mma_write_tile(threadgroup const float *sh_C,
 				 uint                     n0,
 				 uint                     M,
 				 uint                     R,
-				 uint                     tid)
+				 uint                     tid,
+				 float                    out_scale = 1.0f)
 {
 	const uint c = tid & 63u;
 	const uint r = tid >> 6;
@@ -188,11 +189,11 @@ inline void metal_mma_write_tile(threadgroup const float *sh_C,
 		const uint rr = r + i * 2u;
 		const uint m  = m0 + rr;
 		if (m < M)
-			Y[ulong(m) * ulong(R) + ulong(n)] = sh_C[rr * MMA_BN + c] + bv;
+			Y[ulong(m) * ulong(R) + ulong(n)] = sh_C[rr * MMA_BN + c] * out_scale + bv;
 	}
 }
 
-/* Dense epilogue: Y[m, n] = acc[m, n] + bias[n] (bounds checked). */
+/* Dense epilogue: Y[m, n] = acc[m, n] * out_scale + bias[n] (bounds checked). */
 inline void metal_mma_epilogue_store(threadgroup float                    *sh_C,
 				     device float                         *Y,
 				     device const float                   *bias,
@@ -204,13 +205,14 @@ inline void metal_mma_epilogue_store(threadgroup float                    *sh_C,
 				     uint                                  R,
 				     uint                                  sg_m,
 				     uint                                  sg_n,
-				     uint                                  tid)
+				     uint                                  tid,
+				     float                                 out_scale = 1.0f)
 {
 	/* every simdgroup must finish reading sh_A / sh_B before sh_C aliases them */
 	threadgroup_barrier(mem_flags::mem_threadgroup);
 	metal_mma_stage_acc(sh_C, acc, sg_m, sg_n);
 	threadgroup_barrier(mem_flags::mem_threadgroup);
-	metal_mma_write_tile(sh_C, Y, bias, has_bias, m0, n0, M, R, tid);
+	metal_mma_write_tile(sh_C, Y, bias, has_bias, m0, n0, M, R, tid, out_scale);
 }
 
 /*
@@ -228,7 +230,9 @@ inline void metal_mma_epilogue_swiglu_store(threadgroup float                   
 					    uint                                  R,
 					    uint                                  sg_m,
 					    uint                                  sg_n,
-					    uint                                  tid)
+					    uint                                  tid,
+					    float                                 g_scale = 1.0f,
+					    float                                 u_scale = 1.0f)
 {
 	#pragma unroll
 	for (uint i = 0u; i < 2u; i++) {
@@ -236,8 +240,8 @@ inline void metal_mma_epilogue_swiglu_store(threadgroup float                   
 		for (uint j = 0u; j < 4u; j++) {
 			thread auto &g = acc_gate[i][j].thread_elements();
 			thread auto &u = acc_up[i][j].thread_elements();
-			g[0] = silu_f32(g[0]) * u[0];
-			g[1] = silu_f32(g[1]) * u[1];
+			g[0] = silu_f32(g[0] * g_scale) * (u[0] * u_scale);
+			g[1] = silu_f32(g[1] * g_scale) * (u[1] * u_scale);
 		}
 	}
 	threadgroup_barrier(mem_flags::mem_threadgroup);
