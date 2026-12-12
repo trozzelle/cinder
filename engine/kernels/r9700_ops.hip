@@ -432,6 +432,22 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention(const float    *
 /* -------------------------------------------------------------------------- */
 /* 5b. Stage 2b.4 Paged KV Write, Paged GQA & Adaptive Split-K FlashDecoding  */
 /* -------------------------------------------------------------------------- */
+__device__ __forceinline__ void kv_store_scalar_elem(uint32_t kv_type,
+						      uint8_t *row,
+						      uint32_t d,
+						      float    v)
+{
+	if (kv_type == KV_TYPE_F16) {
+		write_u16_le(row + static_cast<uint64_t>(d) * 2ull, f32_to_f16_bits(v));
+		return;
+	}
+	if (kv_type == KV_TYPE_BF16) {
+		write_u16_le(row + static_cast<uint64_t>(d) * 2ull, f32_to_bf16_bits(v));
+		return;
+	}
+	if (kv_type == KV_TYPE_F8_E4M3)
+		row[d] = kv_f32_to_fp8_e4m3fn(v);
+}
 
 __device__ __forceinline__ void kv_cache_write_paged_impl(
 	const float    *k_in,
@@ -478,11 +494,8 @@ __device__ __forceinline__ void kv_cache_write_paged_impl(
 		const uint64_t src_off = (static_cast<uint64_t>(tok) * static_cast<uint64_t>(n_kv_heads) +
 					  static_cast<uint64_t>(kvh)) * static_cast<uint64_t>(head_dim) +
 					 static_cast<uint64_t>(grp) * 32ull;
-		const uint64_t k_grp_bytes = (kv_type_k == KV_TYPE_F16) ? 64ull
-					     : ((kv_type_k == KV_TYPE_Q8_0) ? 34ull : 18ull);
-		const uint64_t v_grp_bytes = (kv_type_v == KV_TYPE_F16) ? 64ull
-					     : ((kv_type_v == KV_TYPE_Q8_0) ? 34ull : 18ull);
-
+		const uint64_t k_grp_bytes = static_cast<uint64_t>(kv_group_bytes(kv_type_k));
+		const uint64_t v_grp_bytes = static_cast<uint64_t>(kv_group_bytes(kv_type_v));
 		const uint64_t k_dst = kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, k_row_bytes) +
 				       static_cast<uint64_t>(grp) * k_grp_bytes;
 		const uint64_t v_dst = kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, v_row_bytes) +
@@ -493,7 +506,7 @@ __device__ __forceinline__ void kv_cache_write_paged_impl(
 		return;
 	}
 
-	/* F16-only element-per-thread fallback when head_dim % 32 != 0 */
+	/* Element-per-thread path for non-group32 formats (F16, BF16, F8_E4M3) */
 	const uint64_t stride = static_cast<uint64_t>(n_kv_heads) * static_cast<uint64_t>(head_dim);
 	const uint64_t total  = static_cast<uint64_t>(n_tokens) * stride;
 	if (gid >= total)
@@ -510,12 +523,10 @@ __device__ __forceinline__ void kv_cache_write_paged_impl(
 					   static_cast<uint64_t>(pos >> KV_BLOCK_SHIFT)];
 	const uint32_t off_in_blk = pos & (KV_BLOCK_SIZE - 1u);
 
-	const uint64_t k_dst = kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, k_row_bytes) +
-			       static_cast<uint64_t>(d) * 2ull;
-	const uint64_t v_dst = kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, v_row_bytes) +
-			       static_cast<uint64_t>(d) * 2ull;
-	write_u16_le(k_pool + k_dst, f32_to_f16_bits(k_in[gid]));
-	write_u16_le(v_pool + v_dst, f32_to_f16_bits(v_in[gid]));
+	uint8_t *k_row = k_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, k_row_bytes);
+	uint8_t *v_row = v_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, v_row_bytes);
+	kv_store_scalar_elem(kv_type_k, k_row, d, k_in[gid]);
+	kv_store_scalar_elem(kv_type_v, v_row, d, v_in[gid]);
 }
 
 extern "C" __global__ __launch_bounds__(256) void kv_cache_write_paged(
@@ -638,25 +649,148 @@ __device__ __forceinline__ void kv_load_vec_q4(const uint8_t *row, float dst[E],
 	}
 }
 
+template <uint32_t E>
+__device__ __forceinline__ void kv_load_vec_bf16(const uint8_t *row, float dst[E], uint32_t lane);
+
+template <>
+__device__ __forceinline__ void kv_load_vec_bf16<2u>(const uint8_t *row, float dst[2], uint32_t lane)
+{
+	const uint32_t w = reinterpret_cast<const uint32_t *>(row)[lane];
+	dst[0] = bf16_bits_to_f32(static_cast<uint16_t>(w & 0xFFFFu));
+	dst[1] = bf16_bits_to_f32(static_cast<uint16_t>(w >> 16));
+}
+
+template <>
+__device__ __forceinline__ void kv_load_vec_bf16<4u>(const uint8_t *row, float dst[4], uint32_t lane)
+{
+	const uint2 w = reinterpret_cast<const uint2 *>(row)[lane];
+	dst[0] = bf16_bits_to_f32(static_cast<uint16_t>(w.x & 0xFFFFu));
+	dst[1] = bf16_bits_to_f32(static_cast<uint16_t>(w.x >> 16));
+	dst[2] = bf16_bits_to_f32(static_cast<uint16_t>(w.y & 0xFFFFu));
+	dst[3] = bf16_bits_to_f32(static_cast<uint16_t>(w.y >> 16));
+}
+
+template <>
+__device__ __forceinline__ void kv_load_vec_bf16<8u>(const uint8_t *row, float dst[8], uint32_t lane)
+{
+	const uint4 w = reinterpret_cast<const uint4 *>(row)[lane];
+	dst[0] = bf16_bits_to_f32(static_cast<uint16_t>(w.x & 0xFFFFu));
+	dst[1] = bf16_bits_to_f32(static_cast<uint16_t>(w.x >> 16));
+	dst[2] = bf16_bits_to_f32(static_cast<uint16_t>(w.y & 0xFFFFu));
+	dst[3] = bf16_bits_to_f32(static_cast<uint16_t>(w.y >> 16));
+	dst[4] = bf16_bits_to_f32(static_cast<uint16_t>(w.z & 0xFFFFu));
+	dst[5] = bf16_bits_to_f32(static_cast<uint16_t>(w.z >> 16));
+	dst[6] = bf16_bits_to_f32(static_cast<uint16_t>(w.w & 0xFFFFu));
+	dst[7] = bf16_bits_to_f32(static_cast<uint16_t>(w.w >> 16));
+}
+
+template <uint32_t E>
+__device__ __forceinline__ void kv_load_vec_f8(const uint8_t *row, float dst[E], uint32_t lane);
+
+template <>
+__device__ __forceinline__ void kv_load_vec_f8<2u>(const uint8_t *row, float dst[2], uint32_t lane)
+{
+	const uint16_t w = reinterpret_cast<const uint16_t *>(row)[lane];
+	dst[0] = fp8_e4m3fn_to_f32(static_cast<uint8_t>(w & 0xFFu));
+	dst[1] = fp8_e4m3fn_to_f32(static_cast<uint8_t>(w >> 8));
+}
+
+template <>
+__device__ __forceinline__ void kv_load_vec_f8<4u>(const uint8_t *row, float dst[4], uint32_t lane)
+{
+	const uint32_t w = reinterpret_cast<const uint32_t *>(row)[lane];
+	dst[0] = fp8_e4m3fn_to_f32(static_cast<uint8_t>(w & 0xFFu));
+	dst[1] = fp8_e4m3fn_to_f32(static_cast<uint8_t>((w >> 8) & 0xFFu));
+	dst[2] = fp8_e4m3fn_to_f32(static_cast<uint8_t>((w >> 16) & 0xFFu));
+	dst[3] = fp8_e4m3fn_to_f32(static_cast<uint8_t>(w >> 24));
+}
+
+template <>
+__device__ __forceinline__ void kv_load_vec_f8<8u>(const uint8_t *row, float dst[8], uint32_t lane)
+{
+	const uint2 w = reinterpret_cast<const uint2 *>(row)[lane];
+	dst[0] = fp8_e4m3fn_to_f32(static_cast<uint8_t>(w.x & 0xFFu));
+	dst[1] = fp8_e4m3fn_to_f32(static_cast<uint8_t>((w.x >> 8) & 0xFFu));
+	dst[2] = fp8_e4m3fn_to_f32(static_cast<uint8_t>((w.x >> 16) & 0xFFu));
+	dst[3] = fp8_e4m3fn_to_f32(static_cast<uint8_t>(w.x >> 24));
+	dst[4] = fp8_e4m3fn_to_f32(static_cast<uint8_t>(w.y & 0xFFu));
+	dst[5] = fp8_e4m3fn_to_f32(static_cast<uint8_t>((w.y >> 8) & 0xFFu));
+	dst[6] = fp8_e4m3fn_to_f32(static_cast<uint8_t>((w.y >> 16) & 0xFFu));
+	dst[7] = fp8_e4m3fn_to_f32(static_cast<uint8_t>(w.y >> 24));
+}
+
+template <uint32_t E>
+__device__ __forceinline__ void kv_load_vec_tq4(const uint8_t *row, float dst[E], uint32_t lane)
+{
+	const uint32_t byte_idx = 2u + (lane & 15u);
+	const bool     hi       = (lane >= 16u);
+#pragma unroll
+	for (uint32_t g = 0u; g < E; g++) {
+		const uint8_t *blk = row + static_cast<uint64_t>(g) * 18ull;
+		const float    sc  = f16_bits_to_f32(*reinterpret_cast<const uint16_t *>(blk));
+		const uint8_t  b   = blk[byte_idx];
+		const uint32_t nib = hi ? (b >> 4) : (b & 0x0Fu);
+		dst[g]             = sc * kv_tq4_centroid(nib);
+	}
+}
+
+template <uint32_t E>
+__device__ __forceinline__ void kv_load_vec_tq3(const uint8_t *row, float dst[E], uint32_t lane)
+{
+	const uint32_t bit    = lane * 3u;
+	const uint32_t bi     = bit >> 3;
+	const uint32_t sh     = bit & 7u;
+	const bool     has_hi = (bi + 1u < 12u);
+#pragma unroll
+	for (uint32_t g = 0u; g < E; g++) {
+		const uint8_t *blk  = row + static_cast<uint64_t>(g) * 14ull;
+		const float    sc   = f16_bits_to_f32(*reinterpret_cast<const uint16_t *>(blk));
+		const uint8_t *qs   = blk + 2u;
+		const uint32_t pair = static_cast<uint32_t>(qs[bi]) |
+				      (has_hi ? (static_cast<uint32_t>(qs[bi + 1u]) << 8) : 0u);
+		dst[g]              = sc * kv_tq3_centroid((pair >> sh) & 7u);
+	}
+}
+
 template <uint32_t E, uint32_t KV_T>
 __device__ __forceinline__ void kv_load_vec_t(uint32_t rt_kv_type, const uint8_t *row, float dst[E], uint32_t lane)
 {
 	if constexpr (KV_T == KV_TYPE_F16) {
 		(void)rt_kv_type;
 		kv_load_vec_f16<E>(row, dst, lane);
+	} else if constexpr (KV_T == KV_TYPE_BF16) {
+		(void)rt_kv_type;
+		kv_load_vec_bf16<E>(row, dst, lane);
+	} else if constexpr (KV_T == KV_TYPE_F8_E4M3) {
+		(void)rt_kv_type;
+		kv_load_vec_f8<E>(row, dst, lane);
 	} else if constexpr (KV_T == KV_TYPE_Q8_0) {
 		(void)rt_kv_type;
 		kv_load_vec_q8<E>(row, dst, lane);
 	} else if constexpr (KV_T == KV_TYPE_Q4_0) {
 		(void)rt_kv_type;
 		kv_load_vec_q4<E>(row, dst, lane);
+	} else if constexpr (KV_T == KV_TYPE_TQ4) {
+		(void)rt_kv_type;
+		kv_load_vec_tq4<E>(row, dst, lane);
+	} else if constexpr (KV_T == KV_TYPE_TQ3) {
+		(void)rt_kv_type;
+		kv_load_vec_tq3<E>(row, dst, lane);
 	} else {
 		if (rt_kv_type == KV_TYPE_F16) {
 			kv_load_vec_f16<E>(row, dst, lane);
+		} else if (rt_kv_type == KV_TYPE_BF16) {
+			kv_load_vec_bf16<E>(row, dst, lane);
+		} else if (rt_kv_type == KV_TYPE_F8_E4M3) {
+			kv_load_vec_f8<E>(row, dst, lane);
 		} else if (rt_kv_type == KV_TYPE_Q8_0) {
 			kv_load_vec_q8<E>(row, dst, lane);
 		} else if (rt_kv_type == KV_TYPE_Q4_0) {
 			kv_load_vec_q4<E>(row, dst, lane);
+		} else if (rt_kv_type == KV_TYPE_TQ4) {
+			kv_load_vec_tq4<E>(row, dst, lane);
+		} else if (rt_kv_type == KV_TYPE_TQ3) {
+			kv_load_vec_tq3<E>(row, dst, lane);
 		} else {
 #pragma unroll
 			for (uint32_t j = 0u; j < E; j++)
@@ -668,7 +802,7 @@ __device__ __forceinline__ void kv_load_vec_t(uint32_t rt_kv_type, const uint8_t
 template <uint32_t E>
 __device__ __forceinline__ void q_load_vec(const float *qh, float dst[E], uint32_t kv_type_k, float sc, uint32_t lane)
 {
-	if (kv_type_k == KV_TYPE_F16) {
+	if (!kv_type_uses_group32(kv_type_k)) {
 		if constexpr (E == 2u) {
 			const float2 v = reinterpret_cast<const float2 *>(qh)[lane];
 			dst[0] = v.x * sc;
@@ -692,9 +826,14 @@ __device__ __forceinline__ void q_load_vec(const float *qh, float dst[E], uint32
 			dst[7] = v1.w * sc;
 		}
 	} else {
+		const bool rot = kv_type_is_rotated(kv_type_k);
 #pragma unroll
-		for (uint32_t j = 0u; j < E; j++)
-			dst[j] = qh[j * 32u + lane] * sc;
+		for (uint32_t j = 0u; j < E; j++) {
+			float v = qh[j * 32u + lane] * sc;
+			if (rot)
+				v = kv_rht32_forward_wave(v, lane);
+			dst[j] = v;
+		}
 	}
 }
 
@@ -781,11 +920,11 @@ __device__ __forceinline__ void gqa_paged_block_range_vec(const float    *qh,
 		}
 	}
 
-	const bool v_is_f16 = (KV_V == KV_TYPE_MIXED) ? (kv_type_v == KV_TYPE_F16) : (KV_V == KV_TYPE_F16);
-	float     *my_o     = sh_o + warp * HD;
+	const bool v_is_contig = !kv_type_uses_group32((KV_V == KV_TYPE_MIXED) ? kv_type_v : KV_V);
+	float     *my_o        = sh_o + warp * HD;
 #pragma unroll
 	for (uint32_t j = 0u; j < E; j++) {
-		const uint32_t d = v_is_f16 ? (lane * E + j) : (j * 32u + lane);
+		const uint32_t d = v_is_contig ? (lane * E + j) : (j * 32u + lane);
 		my_o[d]          = o_reg[j];
 	}
 
@@ -848,6 +987,16 @@ __device__ __forceinline__ void gqa_paged_block_range_vec_dispatch(const float  
 			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1,
 			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale, have_m_out, m_global_out,
 			l_global_out, sg_scale_out);
+	} else if (kv_type_k == KV_TYPE_BF16 && kv_type_v == KV_TYPE_BF16) {
+		gqa_paged_block_range_vec<E, KV_TYPE_BF16, KV_TYPE_BF16>(
+			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1,
+			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale, have_m_out, m_global_out,
+			l_global_out, sg_scale_out);
+	} else if (kv_type_k == KV_TYPE_F8_E4M3 && kv_type_v == KV_TYPE_F8_E4M3) {
+		gqa_paged_block_range_vec<E, KV_TYPE_F8_E4M3, KV_TYPE_F8_E4M3>(
+			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1,
+			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale, have_m_out, m_global_out,
+			l_global_out, sg_scale_out);
 	} else if (kv_type_k == KV_TYPE_Q8_0 && kv_type_v == KV_TYPE_Q8_0) {
 		gqa_paged_block_range_vec<E, KV_TYPE_Q8_0, KV_TYPE_Q8_0>(
 			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1,
@@ -855,6 +1004,16 @@ __device__ __forceinline__ void gqa_paged_block_range_vec_dispatch(const float  
 			l_global_out, sg_scale_out);
 	} else if (kv_type_k == KV_TYPE_Q4_0 && kv_type_v == KV_TYPE_Q4_0) {
 		gqa_paged_block_range_vec<E, KV_TYPE_Q4_0, KV_TYPE_Q4_0>(
+			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1,
+			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale, have_m_out, m_global_out,
+			l_global_out, sg_scale_out);
+	} else if (kv_type_k == KV_TYPE_TQ4 && kv_type_v == KV_TYPE_TQ4) {
+		gqa_paged_block_range_vec<E, KV_TYPE_TQ4, KV_TYPE_TQ4>(
+			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1,
+			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale, have_m_out, m_global_out,
+			l_global_out, sg_scale_out);
+	} else if (kv_type_k == KV_TYPE_TQ3 && kv_type_v == KV_TYPE_TQ3) {
+		gqa_paged_block_range_vec<E, KV_TYPE_TQ3, KV_TYPE_TQ3>(
 			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1,
 			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale, have_m_out, m_global_out,
 			l_global_out, sg_scale_out);
@@ -922,6 +1081,14 @@ __device__ __forceinline__ void gqa_paged_block_range(const float    *qh,
 	const uint32_t lane    = tid & 31u;
 	const uint32_t n_warps = blockDim.x >> 5;
 
+	const bool     rot_k = kv_type_is_rotated(kv_type_k) && ((head_dim & 31u) == 0u);
+	const uint32_t n_grp = head_dim >> 5;
+	float          q_rot[16];
+	if (rot_k && n_grp <= 16u) {
+		for (uint32_t g = 0u; g < n_grp; g++)
+			q_rot[g] = kv_rht32_forward_wave(qh[(g << 5) + lane], lane);
+	}
+
 	float *my_o = sh_o + warp * head_dim;
 	for (uint32_t i = lane; i < head_dim; i += 32u)
 		my_o[i] = 0.0f;
@@ -948,8 +1115,17 @@ __device__ __forceinline__ void gqa_paged_block_range(const float    *qh,
 			const uint8_t *vs = v_blk + static_cast<uint64_t>(off) * static_cast<uint64_t>(v_row_bytes);
 
 			float dot = 0.0f;
-			for (uint32_t i = lane; i < head_dim; i += 32u)
-				dot = fmaf(qh[i], kv_load_elem(kv_type_k, ks, i), dot);
+			if (rot_k) {
+				for (uint32_t g = 0u; g < n_grp; g++) {
+					const uint32_t idx = (g << 5) + lane;
+					const float    qv  = (n_grp <= 16u) ? q_rot[g]
+									    : kv_rht32_forward_wave(qh[idx], lane);
+					dot = fmaf(qv, kv_load_elem(kv_type_k, ks, idx), dot);
+				}
+			} else {
+				for (uint32_t i = lane; i < head_dim; i += 32u)
+					dot = fmaf(qh[i], kv_load_elem(kv_type_k, ks, i), dot);
+			}
 			const float sc = warp_sum_32(dot) * scale;
 
 			const float m_new = (l_sg > 0.0f) ? fmaxf(m_sg, sc) : sc;
@@ -1044,12 +1220,16 @@ __device__ __forceinline__ void gqa_attention_paged_head(const float    *q,
 			      kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale,
 			      have_m, m_global, l_global, sg_scale);
 
-	const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+	const uint32_t lane  = tid & 31u;
+	const bool     rot_v = kv_type_is_rotated(kv_type_v) && ((head_dim & 31u) == 0u);
+	const float    inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
 	for (uint32_t i = tid; i < head_dim; i += tg_size) {
 		float acc = 0.0f;
 		for (uint32_t k = 0u; k < n_warps; k++)
 			acc = fmaf(sh_o[k * head_dim + i], sg_scale[k], acc);
 		float val = acc * inv_l;
+		if (rot_v)
+			val = kv_rht32_inverse_wave(val, lane);
 		if (has_output_gate != 0u)
 			val *= sigmoid_f32(gate[q_base + i]);
 		out[q_base + i] = val;
@@ -1440,8 +1620,8 @@ __device__ __forceinline__ void gqa_paged_splitk_gqa_core(const float    *q,
 	/* Finish all sh_q reads before reusing sh_buf as 4 * HD partial reduction buffer sh_o. */
 	__syncthreads();
 
-	const bool v_is_f16 = (KV_V == KV_TYPE_MIXED) ? (kv_type_v == KV_TYPE_F16) : (KV_V == KV_TYPE_F16);
-	float     *my_o     = sh_buf + warp * HD;
+	const bool v_is_contig = !kv_type_uses_group32((KV_V == KV_TYPE_MIXED) ? kv_type_v : KV_V);
+	float     *my_o        = sh_buf + warp * HD;
 
 #pragma unroll
 	for (uint32_t g = 0u; g < MAX_GQ; g++) {
@@ -1449,7 +1629,7 @@ __device__ __forceinline__ void gqa_paged_splitk_gqa_core(const float    *q,
 			break;
 #pragma unroll
 		for (uint32_t j = 0u; j < E; j++) {
-			const uint32_t d = v_is_f16 ? (lane * E + j) : (j * 32u + lane);
+			const uint32_t d = v_is_contig ? (lane * E + j) : (j * 32u + lane);
 			my_o[d]          = o_reg[g][j];
 		}
 		if (lane == 0u) {
@@ -1717,7 +1897,8 @@ extern "C" __global__ __launch_bounds__(128) void gqa_splitk_reduce(
 	uint32_t     n_heads,
 	uint32_t     head_dim,
 	uint32_t     n_splits,
-	uint32_t     has_output_gate)
+	uint32_t     has_output_gate,
+	uint32_t     kv_type_v)
 {
 	const uint32_t h = blockIdx.x;
 	const uint32_t t = blockIdx.y;
@@ -1725,6 +1906,7 @@ extern "C" __global__ __launch_bounds__(128) void gqa_splitk_reduce(
 		return;
 
 	const uint32_t tid     = threadIdx.x;
+	const uint32_t lane    = tid & 31u;
 	const uint32_t tg_size = blockDim.x;
 	const uint32_t ns      = n_splits;
 
@@ -1765,6 +1947,7 @@ extern "C" __global__ __launch_bounds__(128) void gqa_splitk_reduce(
 	__syncthreads();
 
 	const float inv_l = sh_l[0];
+	const bool  rot_v = kv_type_is_rotated(kv_type_v) && ((head_dim & 31u) == 0u);
 	const uint64_t q_base = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
 				 static_cast<uint64_t>(h)) * static_cast<uint64_t>(head_dim);
 
@@ -1780,6 +1963,8 @@ extern "C" __global__ __launch_bounds__(128) void gqa_splitk_reduce(
 			}
 		}
 		float val = acc * inv_l;
+		if (rot_v)
+			val = kv_rht32_inverse_wave(val, lane);
 		if (has_output_gate != 0u)
 			val *= sigmoid_f32(gate[q_base + d]);
 		out[q_base + d] = val;
@@ -3445,7 +3630,10 @@ static __device__ __forceinline__ void gqa_sparse_range_accum(const float    *qh
 			q_reg[j] = (aligned32 || idx < hd) ? qh[idx] : 0.0f;
 			o_reg[j] = 0.0f;
 		}
-
+		if (kv_type_is_rotated(kv_type_k) && aligned32) {
+			for (uint32_t j = 0u; j < n_vec; j++)
+				q_reg[j] = kv_rht32_forward_wave(q_reg[j], lane);
+		}
 		const bool f16_k = (kv_type_k == KV_TYPE_F16);
 		const bool f16_v = (kv_type_v == KV_TYPE_F16);
 
@@ -3503,6 +3691,13 @@ static __device__ __forceinline__ void gqa_sparse_range_accum(const float    *qh
 				my_o[idx] = o_reg[j];
 		}
 	} else {
+		const bool     rot_k = kv_type_is_rotated(kv_type_k) && ((hd & 31u) == 0u);
+		const uint32_t n_grp = hd >> 5;
+		float          q_rot[16];
+		if (rot_k && n_grp <= 16u) {
+			for (uint32_t g = 0u; g < n_grp; g++)
+				q_rot[g] = kv_rht32_forward_wave(qh[(g << 5) + lane], lane);
+		}
 		for (uint32_t i = lane; i < hd; i += 32u)
 			my_o[i] = 0.0f;
 
@@ -3515,8 +3710,17 @@ static __device__ __forceinline__ void gqa_sparse_range_accum(const float    *qh
 			const uint8_t *vs = v_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, v_row_bytes);
 
 			float d_acc = 0.0f;
-			for (uint32_t i = lane; i < hd; i += 32u)
-				d_acc = fmaf(qh[i], kv_load_elem(kv_type_k, ks, i), d_acc);
+			if (rot_k) {
+				for (uint32_t g = 0u; g < n_grp; g++) {
+					const uint32_t idx = (g << 5) + lane;
+					const float    qv  = (n_grp <= 16u) ? q_rot[g]
+									    : kv_rht32_forward_wave(qh[idx], lane);
+					d_acc = fmaf(qv, kv_load_elem(kv_type_k, ks, idx), d_acc);
+				}
+			} else {
+				for (uint32_t i = lane; i < hd; i += 32u)
+					d_acc = fmaf(qh[i], kv_load_elem(kv_type_k, ks, i), d_acc);
+			}
 			const float sc = warp_sum_32(d_acc) * scale;
 
 			const float m_new = (l_sg > 0.0f) ? fmaxf(m_sg, sc) : sc;
@@ -3629,12 +3833,14 @@ static __device__ __forceinline__ void gqa_attention_sparse_impl(const float    
 		}
 	}
 	const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
-
+	const bool rot_v = kv_type_is_rotated(kv_type_v) && ((hd & 31u) == 0u);
 	for (uint32_t i = tid; i < hd; i += tg_size) {
 		float acc = 0.0f;
 		for (uint32_t k = 0u; k < n_warps; k++)
 			acc = fmaf(sh_sparse_o[k * hd + i], sg_scale[k], acc);
 		float val = acc * inv_l;
+		if (rot_v)
+			val = kv_rht32_inverse_wave(val, lane);
 		if (has_output_gate != 0u)
 			val *= sigmoid_f32(gate[q_base + i]);
 		out[q_base + i] = val;

@@ -103,6 +103,33 @@ __device__ __forceinline__ void fa_stage_q_tile(gpu_f16     *sh_Q,
 	}
 }
 
+template <uint32_t D>
+__device__ __forceinline__ void fa_stage_q_tile_rotated(gpu_f16     *sh_Q,
+							const float *q,
+							uint32_t     q0,
+							uint32_t     n_items,
+							uint32_t     n_heads,
+							uint32_t     h,
+							uint32_t     wave,
+							uint32_t     lane)
+{
+	constexpr uint32_t LD  = D + 8u;
+	constexpr uint32_t N_G = D / 32u;
+#pragma unroll 1
+	for (uint32_t r = wave; r < FA_BR; r += 4u) {
+		const uint32_t t    = q0 + r;
+		const bool     ok   = (t < n_items);
+		const uint64_t base = (static_cast<uint64_t>(ok ? t : 0u) * static_cast<uint64_t>(n_heads) +
+				       static_cast<uint64_t>(h)) * static_cast<uint64_t>(D);
+#pragma unroll 1
+		for (uint32_t g = 0u; g < N_G; g++) {
+			float v = ok ? q[base + (g << 5) + lane] : 0.0f;
+			v       = kv_rht32_forward_wave(v, lane);
+			sh_Q[r * LD + (g << 5) + lane] = gpu_f16_from_f32(v);
+		}
+	}
+}
+
 /*
  * Cooperatively dequantize one 16-key paged KV block of head kvh (phys = physical block id) into
  * LDS as FP16. Rows >= n_valid (positions past the tile's last query, possibly never-written pool
@@ -127,7 +154,7 @@ __device__ __forceinline__ void fa_stage_kv_rows(gpu_f16       *sh,
 	constexpr uint32_t HALF_D = D / 2u;
 	constexpr uint32_t ITERS  = (FA_BC * HALF_D) / FA_THREADS; /* D / 16 */
 	const uint32_t     last   = n_valid - 1u;                  /* n_valid >= 1 */
-#pragma unroll
+#pragma unroll 4
 	for (uint32_t i = 0u; i < ITERS; i++) {
 		const uint32_t pair = tid + i * FA_THREADS;
 		const uint32_t k    = pair / HALF_D;         /* key row inside the block */
@@ -136,8 +163,69 @@ __device__ __forceinline__ void fa_stage_kv_rows(gpu_f16       *sh,
 								n_kv_heads, row_bytes);
 		const float l0 = kv_load_elem(KV_TYPE, row, d);
 		const float l1 = kv_load_elem(KV_TYPE, row, d + 1u);
-		const float v0 = (k < n_valid) ? l0 : 0.0f;
-		const float v1 = (k < n_valid) ? l1 : 0.0f;
+		float v0 = (k < n_valid) ? l0 : 0.0f;
+		float v1 = (k < n_valid) ? l1 : 0.0f;
+		if constexpr (KV_TYPE == KV_TYPE_BF16) {
+			if (v0 > 65504.0f)
+				v0 = 65504.0f;
+			else if (v0 < -65504.0f)
+				v0 = -65504.0f;
+			if (v1 > 65504.0f)
+				v1 = 65504.0f;
+			else if (v1 < -65504.0f)
+				v1 = -65504.0f;
+		}
+		if constexpr (TRANSPOSED) {
+			sh[d * FA_P_LD + k]        = gpu_f16_from_f32(v0);
+			sh[(d + 1u) * FA_P_LD + k] = gpu_f16_from_f32(v1);
+		} else {
+			const uint32_t pk = wmma_pack2<gpu_f16>(v0, v1);
+			gpu_memcpy(sh + k * (D + 8u) + d, &pk, sizeof(pk));
+		}
+	}
+}
+
+template <uint32_t D, bool TRANSPOSED>
+__device__ __forceinline__ void fa_stage_kv_rows_rt(gpu_f16       *sh,
+						    const uint8_t *pool,
+						    uint32_t       phys,
+						    uint32_t       kvh,
+						    uint32_t       n_kv_heads,
+						    uint32_t       kv_type,
+						    uint32_t       row_bytes,
+						    uint32_t       n_valid,
+						    uint32_t       tid)
+{
+	constexpr uint32_t HALF_D  = D / 2u;
+	constexpr uint32_t ITERS   = (FA_BC * HALF_D) / FA_THREADS;
+	const uint32_t     last    = n_valid - 1u;
+	const bool         is_bf16 = (kv_type == KV_TYPE_BF16);
+#pragma unroll 1
+	for (uint32_t i = 0u; i < ITERS; i++) {
+		const uint32_t pair = tid + i * FA_THREADS;
+		const uint32_t k    = pair / HALF_D;
+		const uint32_t d    = (pair % HALF_D) * 2u;
+		const uint8_t *row  = pool + kv_pool_row_offset(phys, kvh, (k < n_valid) ? k : last,
+								n_kv_heads, row_bytes);
+		float l0 = 0.0f;
+		float l1 = 0.0f;
+		if (kv_type == KV_TYPE_BF16 || kv_type == KV_TYPE_F8_E4M3 ||
+		    kv_type == KV_TYPE_TQ4 || kv_type == KV_TYPE_TQ3) {
+			l0 = kv_load_elem(kv_type, row, d);
+			l1 = kv_load_elem(kv_type, row, d + 1u);
+		}
+		float v0 = (k < n_valid) ? l0 : 0.0f;
+		float v1 = (k < n_valid) ? l1 : 0.0f;
+		if (is_bf16) {
+			if (v0 > 65504.0f)
+				v0 = 65504.0f;
+			else if (v0 < -65504.0f)
+				v0 = -65504.0f;
+			if (v1 > 65504.0f)
+				v1 = 65504.0f;
+			else if (v1 < -65504.0f)
+				v1 = -65504.0f;
+		}
 		if constexpr (TRANSPOSED) {
 			sh[d * FA_P_LD + k]        = gpu_f16_from_f32(v0);
 			sh[(d + 1u) * FA_P_LD + k] = gpu_f16_from_f32(v1);
@@ -170,8 +258,8 @@ __device__ __forceinline__ void fa_stage_kv_block(gpu_f16       *sh,
 		fa_stage_kv_rows<D, TRANSPOSED, KV_TYPE_Q4_0>(sh, pool, phys, kvh, n_kv_heads, row_bytes,
 							      n_valid, tid);
 	else
-		fa_stage_kv_rows<D, TRANSPOSED, FA_KV_TYPE_NONE>(sh, pool, phys, kvh, n_kv_heads, row_bytes,
-								 n_valid, tid);
+		fa_stage_kv_rows_rt<D, TRANSPOSED>(sh, pool, phys, kvh, n_kv_heads, kv_type, row_bytes,
+						   n_valid, tid);
 }
 
 template <uint32_t D>
@@ -231,7 +319,10 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 				    ((wave_row0 + 15u < valid_q - 1u) ? (wave_row0 + 15u) : (valid_q - 1u));
 	const uint32_t wave_q_min = pos_base + q0 + wave_row0;
 
-	fa_stage_q_tile<D>(sh_Q, q, q0, n_items, n_heads, h, tid);
+	if (kv_type_is_rotated(kv_type_k))
+		fa_stage_q_tile_rotated<D>(sh_Q, q, q0, n_items, n_heads, h, wave, lane);
+	else
+		fa_stage_q_tile<D>(sh_Q, q, q0, n_items, n_heads, h, tid);
 
 	f32x8 o[N_DT];
 	float m_reg[8];
@@ -309,6 +400,7 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 	}
 
 	/* Epilogue: normalize by the softmax denominator, apply the optional sigmoid output gate. */
+	const bool rot_v = kv_type_is_rotated(kv_type_v);
 #pragma unroll
 	for (uint32_t e = 0u; e < 8u; e++) {
 		const uint32_t t = q0 + wave_row0 + wmma_c_row(lane, e);
@@ -322,9 +414,27 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 		for (uint32_t dt = 0u; dt < N_DT; dt++) {
 			const uint64_t idx = q_base + static_cast<uint64_t>(dt * 16u + col);
 			float val = o[dt][e] * inv_l;
-			if (has_output_gate != 0u)
+			if (!rot_v && has_output_gate != 0u)
 				val *= sigmoid_f32(gate[idx]);
 			out[idx] = val;
+		}
+	}
+	if (rot_v) {
+#pragma unroll 1
+		for (uint32_t r = 0u; r < 16u; r++) {
+			const uint32_t t = q0 + wave_row0 + r;
+			if (t >= n_items)
+				break;
+			const uint64_t q_base = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
+						 static_cast<uint64_t>(h)) * static_cast<uint64_t>(D);
+#pragma unroll 1
+			for (uint32_t g = 0u; g < N_DT / 2u; g++) {
+				const uint64_t idx = q_base + static_cast<uint64_t>((g << 5) + lane);
+				float val = kv_rht32_inverse_wave(out[idx], lane);
+				if (has_output_gate != 0u)
+					val *= sigmoid_f32(gate[idx]);
+				out[idx] = val;
+			}
 		}
 	}
 }

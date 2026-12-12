@@ -7059,7 +7059,10 @@ private:
 	{
 		const uint32_t nkvh        = cfg_.n_kv_heads;
 		const uint32_t hd          = cfg_.head_dim;
-		const uint32_t use_group32 = ((hd % 32u) == 0u) ? 1u : 0u;
+		const uint32_t use_group32 = (kv_type_uses_group32(state_coord_.kv_type_k()) ||
+					      kv_type_uses_group32(state_coord_.kv_type_v()))
+						     ? 1u
+						     : 0u;
 		const uint64_t total       = (use_group32 != 0u)
 						     ? (static_cast<uint64_t>(n_tokens) * nkvh * (hd >> 5))
 						     : (static_cast<uint64_t>(n_tokens) * nkvh * hd);
@@ -7195,7 +7198,7 @@ private:
 			return rc;
 		return launch(fn_gqa_splitk_reduce_, nh, n_items, 128u, 0u,
 			      splitk_o_buf_, splitk_ml_buf_, gate_p, out_buf,
-			      n_items, nh, hd, n_splits, has_gate);
+			      n_items, nh, hd, n_splits, has_gate, kv_tv);
 	}
 
 	int launch_qsa_sparse_attn(void *q_in,
@@ -7270,7 +7273,7 @@ private:
 			return rc;
 		return launch(fn_gqa_splitk_reduce_, nh, n_tokens, 128u, 0u,
 			      splitk_o_buf_, splitk_ml_buf_, gate_p, out_buf,
-			      n_tokens, nh, hd, n_splits, has_gate);
+			      n_tokens, nh, hd, n_splits, has_gate, kv_tv);
 	}
 
 	int run_full_attention(const HipLayerWeights &lw,
@@ -7983,7 +7986,8 @@ private:
 				      view.row_bytes, batched ? 1u : 0u, contiguous ? 1u : 0u, ns, p.attn_scale);
 			if (rc != 0)
 				return rc;
-			rc = launch(fn_mla_p2_, H, n, 128u, 0u, splitk_o_buf_, splitk_ml_buf_, mla_olat_buf_, n, H, kvl, ns);
+			rc = launch(fn_mla_p2_, H, n, 128u, 0u, splitk_o_buf_, splitk_ml_buf_, mla_olat_buf_,
+				    n, H, kvl, ns, view.kv_type);
 			if (rc != 0)
 				return rc;
 			rc = launch3d(fn_mla_absorb_o_, H, n, (dv + 15u) / 16u, 128u, 0u,
@@ -8364,7 +8368,8 @@ private:
 					      kpool, keep, p.attn_scale);
 			if (rc == 0)
 				rc = launch(fn_mla_sparse_p2_, H, m, 128u, 0u,
-					    splitk_o_buf_, splitk_ml_buf_, mla_olat_buf_, m, H, kvl, ns);
+					    splitk_o_buf_, splitk_ml_buf_, mla_olat_buf_,
+					    m, H, kvl, ns, view.kv_type);
 			if (rc == 0)
 				rc = launch3d(fn_mla_absorb_o_, H, m, (dv + 15u) / 16u, 128u, 0u,
 					      mla_olat_buf_, w_kvb, attn_c, m, H, nope, dv, kvl);
@@ -9391,8 +9396,12 @@ private:
 	int alloc_device_state(const DeviceStateAllocPlan &plan,
 			       const KvBlockPool &initial_pool) override
 	{
-		if (plan.kv_type_k > KvCacheType::Q4_0 || plan.kv_type_v > KvCacheType::Q4_0 ||
-		    plan.live_state_format != RecurrentStateFormat::Fp32)
+		if (!kv_type_is_valid(plan.kv_type_k) || !kv_type_is_valid(plan.kv_type_v))
+			return -EINVAL;
+		if (cfg_.uses_mla() && kv_type_is_rotated(plan.kv_type_k) &&
+		    ((cfg_.mla.kv_lora_rank % 32u) != 0u || (cfg_.mla.rope_dim() % 32u) != 0u))
+			return -EINVAL;
+		if (plan.live_state_format != RecurrentStateFormat::Fp32)
 			return -ENOTSUP;
 		/* A standalone MLA MTP block has no trunk layers, hence no paged KV, yet still decodes through the Split-K scratch. */
 		const bool want_splitk = plan.has_paged_kv || (cfg_.uses_mla() && mtp_.loaded);

@@ -1367,6 +1367,20 @@ extern "C" __global__ __launch_bounds__(128) void mla_decode_sparse_splitk_p1(co
 		const uint32_t i = lane + 32u * r;
 		qp[r] = (i < rope_dim) ? qp_row[i] : 0.0f;
 	}
+	if (kv_type_is_rotated(kv_type) && ((kv_lora & 31u) == 0u) && ((rope_dim & 31u) == 0u)) {
+		const uint32_t n_kr = (kv_lora + 31u) >> 5;
+#pragma unroll
+		for (uint32_t r = 0u; r < MLA_KVL_REGS; r++) {
+			if (r < n_kr)
+				qa[r] = kv_rht32_forward_wave(qa[r], lane);
+		}
+		const uint32_t n_rr = rope_dim >> 5;
+#pragma unroll
+		for (uint32_t r = 0u; r < MLA_ROPE_REGS; r++) {
+			if (r < n_rr)
+				qp[r] = kv_rht32_forward_wave(qp[r], lane);
+		}
+	}
 
 	float m_sg = -INFINITY;
 	float l_sg = 0.0f;
@@ -1460,7 +1474,8 @@ extern "C" __global__ __launch_bounds__(128) void mla_decode_sparse_splitk_p2(co
 									      uint32_t     n_items,
 									      uint32_t     n_heads,
 									      uint32_t     kv_lora,
-									      uint32_t     n_splits)
+									      uint32_t     n_splits,
+									      uint32_t     kv_type)
 {
 	const uint32_t h = blockIdx.x;
 	const uint32_t t = blockIdx.y;
@@ -1468,6 +1483,7 @@ extern "C" __global__ __launch_bounds__(128) void mla_decode_sparse_splitk_p2(co
 		return; /* block-uniform */
 
 	const uint32_t tid     = threadIdx.x;
+	const uint32_t lane    = tid & 31u;
 	const uint32_t tg_size = blockDim.x;
 
 	__shared__ float sh_m[32];
@@ -1506,6 +1522,7 @@ extern "C" __global__ __launch_bounds__(128) void mla_decode_sparse_splitk_p2(co
 	__syncthreads();
 
 	const float    inv_l  = sh_l[0];
+	const bool     rot    = kv_type_is_rotated(kv_type) && ((kv_lora & 31u) == 0u);
 	const uint64_t o_base = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) + h) *
 				static_cast<uint64_t>(kv_lora);
 	for (uint32_t j = tid; j < kv_lora; j += tg_size) {
@@ -1515,7 +1532,10 @@ extern "C" __global__ __launch_bounds__(128) void mla_decode_sparse_splitk_p2(co
 			if (w > 0.0f)
 				acc = fmaf(splitk_o[(ml_base + static_cast<uint64_t>(s)) * static_cast<uint64_t>(kv_lora) + j], w, acc);
 		}
-		o_lat[o_base + j] = acc * inv_l;
+		float val = acc * inv_l;
+		if (rot)
+			val = kv_rht32_inverse_wave(val, lane);
+		o_lat[o_base + j] = val;
 	}
 }
 

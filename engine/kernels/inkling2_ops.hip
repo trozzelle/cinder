@@ -406,8 +406,6 @@ __device__ __forceinline__ uint32_t ink2_phys_block(const uint32_t *table,
 /* Element d of one cache row; F16 rows are read as halves directly (they are 2-byte aligned). */
 __device__ __forceinline__ float ink2_kv_elem(uint32_t kv_type, const uint8_t *row, uint32_t d)
 {
-	if (kv_type == KV_TYPE_F16)
-		return f16_bits_to_f32(reinterpret_cast<const uint16_t *>(row)[d]);
 	return kv_load_elem(kv_type, row, d);
 }
 
@@ -434,16 +432,35 @@ __device__ __forceinline__ void ink2_store_kv_row(uint32_t kv_type,
 		}
 		return;
 	}
+	if (kv_type == KV_TYPE_BF16) {
+		uint16_t *h = reinterpret_cast<uint16_t *>(dst);
+#pragma unroll
+		for (uint32_t e = 0u; e < INK2_MAX_HD / 32u; e++) {
+			const uint32_t i = lane + 32u * e;
+			if (i < len)
+				h[i] = f32_to_bf16_bits(x[e]);
+		}
+		return;
+	}
+	if (kv_type == KV_TYPE_F8_E4M3) {
+#pragma unroll
+		for (uint32_t e = 0u; e < INK2_MAX_HD / 32u; e++) {
+			const uint32_t i = lane + 32u * e;
+			if (i < len)
+				dst[i] = kv_f32_to_fp8_e4m3fn(x[e]);
+		}
+		return;
+	}
 
 	const uint32_t n_groups = len >> 5;
-	const bool     q8       = (kv_type == KV_TYPE_Q8_0);
+	const uint64_t grp_bytes = static_cast<uint64_t>(kv_group_bytes(kv_type));
 #pragma unroll
 	for (uint32_t e = 0u; e < INK2_MAX_HD / 32u; e++) {
 		if (e >= n_groups)
 			continue;
-		uint8_t    *blk = dst + static_cast<uint64_t>(e) * (q8 ? 34u : 18u);
+		uint8_t    *blk = dst + static_cast<uint64_t>(e) * grp_bytes;
 		const float v   = x[e];
-		if (q8) {
+		if (kv_type == KV_TYPE_Q8_0) {
 			const float amax = wave32_shfl(wave32_max(fabsf(v)), 0);
 			const float d    = amax / 127.0f;
 			const float id   = (fabsf(d) >= 1e-30f) ? (1.0f / d) : 0.0f;
@@ -460,7 +477,7 @@ __device__ __forceinline__ void ink2_store_kv_row(uint32_t kv_type,
 			reinterpret_cast<int8_t *>(blk + 2u)[lane] = static_cast<int8_t>(qv);
 			if (lane == 0u)
 				write_u16_le(blk, f32_to_f16_bits(d));
-		} else {
+		} else if (kv_type == KV_TYPE_Q4_0) {
 			/* The scale follows the signed element of largest magnitude (the lowest lane on a tie). */
 			float    key = fabsf(v);
 			uint32_t at  = lane;
@@ -478,6 +495,50 @@ __device__ __forceinline__ void ink2_store_kv_row(uint32_t kv_type,
 			}
 			if (lane == 0u)
 				write_u16_le(blk, f32_to_f16_bits(d));
+		} else {
+			/* TQ4 / TQ3: wave32 RHT32 + block RMS scale + Lloyd-Max codebook. */
+			const float y = kv_rht32_forward_wave(isfinite(v) ? v : 0.0f, lane);
+			const float sum_sq = wave32_sum_all(y * y);
+			const float sigma  = sqrtf(sum_sq * (1.0f / 32.0f));
+			const uint16_t d_bits = f32_to_f16_bits(sigma);
+			const float    d      = f16_bits_to_f32(d_bits);
+			const float    id     = (d >= 1e-30f) ? (1.0f / d) : 0.0f;
+			const float    z      = y * id;
+			if (kv_type == KV_TYPE_TQ4) {
+				const uint32_t idx_lo = kv_tq4_quant_idx(z);
+				const uint32_t idx_hi = gpu_shfl_xor(idx_lo, 16);
+				if (lane < 16u)
+					blk[2u + lane] = static_cast<uint8_t>((idx_lo & 0x0Fu) | ((idx_hi & 0x0Fu) << 4));
+				if (lane == 0u)
+					write_u16_le(blk, d_bits);
+			} else {
+				const uint32_t idx         = kv_tq3_quant_idx(z);
+				const uint32_t bit         = lane * 3u;
+				const uint32_t word_idx    = bit >> 5;
+				const uint32_t bit_in_word = bit & 31u;
+				uint32_t c0 = (word_idx == 0u) ? (idx << bit_in_word) : 0u;
+				uint32_t c1 = (word_idx == 1u)
+						      ? (idx << bit_in_word)
+						      : ((word_idx == 0u && bit_in_word > 29u) ? (idx >> (32u - bit_in_word)) : 0u);
+				uint32_t c2 = (word_idx == 2u)
+						      ? (idx << bit_in_word)
+						      : ((word_idx == 1u && bit_in_word > 29u) ? (idx >> (32u - bit_in_word)) : 0u);
+#pragma unroll
+				for (int mask = 16; mask > 0; mask >>= 1) {
+					c0 |= gpu_shfl_xor(c0, mask);
+					c1 |= gpu_shfl_xor(c1, mask);
+					c2 |= gpu_shfl_xor(c2, mask);
+				}
+				if (lane == 0u) {
+					write_u16_le(blk, d_bits);
+					write_u16_le(blk + 2u, static_cast<uint16_t>(c0 & 0xFFFFu));
+					write_u16_le(blk + 4u, static_cast<uint16_t>(c0 >> 16));
+					write_u16_le(blk + 6u, static_cast<uint16_t>(c1 & 0xFFFFu));
+					write_u16_le(blk + 8u, static_cast<uint16_t>(c1 >> 16));
+					write_u16_le(blk + 10u, static_cast<uint16_t>(c2 & 0xFFFFu));
+					write_u16_le(blk + 12u, static_cast<uint16_t>(c2 >> 16));
+				}
+			}
 		}
 	}
 }
@@ -844,6 +905,14 @@ __device__ __forceinline__ void ink2_attention_impl(const float    *q,
 		qreg[e] = (i < head_dim) ? qh[i] : 0.0f;
 		acc[e]  = 0.0f;
 	}
+	if (kv_type_is_rotated(kv_type_k) && ((head_dim & 31u) == 0u)) {
+		const uint32_t n_groups = head_dim >> 5;
+#pragma unroll
+		for (uint32_t e = 0u; e < INK2_MAX_HD / 32u; e++) {
+			if (e < n_groups)
+				qreg[e] = kv_rht32_forward_wave(qreg[e], lane);
+		}
+	}
 
 	/* Wave 0 seeds the softmax with the sink logit (a key without a value). */
 	float m = -INFINITY;
@@ -910,9 +979,13 @@ __device__ __forceinline__ void ink2_attention_impl(const float    *q,
 	const float L  = sh_l[0] * f0 + sh_l[1] * f1 + sh_l[2] * f2 + sh_l[3] * f3;
 	float *orow = out + static_cast<uint64_t>(t) * qd + static_cast<uint64_t>(h) * head_dim;
 	const float *grow = gate + static_cast<uint64_t>(t) * qd + static_cast<uint64_t>(h) * head_dim;
+	const bool rot_v = kv_type_is_rotated(kv_type_v) && ((head_dim & 31u) == 0u);
 	for (uint32_t i = tid; i < head_dim; i += blockDim.x) {
 		const float o = sh_acc[0][i] * f0 + sh_acc[1][i] * f1 + sh_acc[2][i] * f2 + sh_acc[3][i] * f3;
-		orow[i] = (o / L) * sigmoid_f32(grow[i]);
+		float val = o / L;
+		if (rot_v)
+			val = kv_rht32_inverse_wave(val, lane);
+		orow[i] = val * sigmoid_f32(grow[i]);
 	}
 }
 
@@ -1008,6 +1081,32 @@ extern "C" __global__ __launch_bounds__(256) void ink2_kv_commit(const uint8_t  
 								 uint32_t        first,
 								 uint32_t        n_write)
 {
+	if (((k_row_bytes | v_row_bytes) & 1u) != 0u) {
+		const uint32_t bytes   = (k_row_bytes > v_row_bytes) ? k_row_bytes : v_row_bytes;
+		const uint64_t per_tok = static_cast<uint64_t>(n_kv_heads) * bytes;
+		const uint64_t gid     = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+		if (gid >= static_cast<uint64_t>(n_write) * per_tok)
+			return;
+		const uint32_t tt   = first + static_cast<uint32_t>(gid / per_tok);
+		const uint32_t rem  = static_cast<uint32_t>(gid % per_tok);
+		const uint32_t g    = rem / bytes;
+		const uint32_t b    = rem % bytes;
+		const uint32_t p    = pos + tt;
+		const uint32_t phys = ink2_phys_block(table, ring_blocks, ring_base, p);
+		const uint32_t off  = p & (KV_BLOCK_SIZE - 1u);
+		const uint64_t src  = static_cast<uint64_t>(tt) * n_kv_heads + g;
+		if (b < k_row_bytes) {
+			const uint8_t *s = k_staged + src * k_row_bytes;
+			uint8_t       *d = k_cache + kv_pool_row_offset(phys, g, off, n_kv_heads, k_row_bytes);
+			d[b] = s[b];
+		}
+		if (b < v_row_bytes) {
+			const uint8_t *s = v_staged + src * v_row_bytes;
+			uint8_t       *d = v_cache + kv_pool_row_offset(phys, g, off, n_kv_heads, v_row_bytes);
+			d[b] = s[b];
+		}
+		return;
+	}
 	const uint32_t k_words = k_row_bytes >> 1;
 	const uint32_t v_words = v_row_bytes >> 1;
 	const uint32_t words   = (k_words > v_words) ? k_words : v_words;
