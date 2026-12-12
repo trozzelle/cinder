@@ -517,6 +517,88 @@ void append_python_float(std::string &out, double d)
 	std::snprintf(ebuf, sizeof(ebuf), "e%c%02d", exp10 < 0 ? '-' : '+', exp10 < 0 ? -exp10 : exp10);
 	out.append(ebuf);
 }
+void append_escaped_python(std::string &out, std::string_view s, bool ensure_ascii)
+{
+	if (!ensure_ascii) {
+		json_append_escaped(out, s);
+		return;
+	}
+	out.push_back('"');
+	for (size_t i = 0; i < s.size();) {
+		const unsigned char c = static_cast<unsigned char>(s[i]);
+		if (c < 0x80u) {
+			switch (c) {
+			case '"':  out.append("\\\""); break;
+			case '\\': out.append("\\\\"); break;
+			case '\b': out.append("\\b"); break;
+			case '\f': out.append("\\f"); break;
+			case '\n': out.append("\\n"); break;
+			case '\r': out.append("\\r"); break;
+			case '\t': out.append("\\t"); break;
+			default:
+				if (c < 0x20u) {
+					char buf[8];
+					std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+					out.append(buf);
+				} else {
+					out.push_back(static_cast<char>(c));
+				}
+				break;
+			}
+			i++;
+			continue;
+		}
+		/* Decode UTF-8 scalar value; invalid bytes fall back to \u00XX. */
+		uint32_t cp = 0u;
+		size_t   n  = 0u;
+		if ((c & 0xE0u) == 0xC0u && i + 1u < s.size()) {
+			const unsigned char b1 = static_cast<unsigned char>(s[i + 1u]);
+			if ((b1 & 0xC0u) == 0x80u) {
+				cp = ((c & 0x1Fu) << 6) | (b1 & 0x3Fu);
+				if (cp >= 0x80u)
+					n = 2u;
+			}
+		} else if ((c & 0xF0u) == 0xE0u && i + 2u < s.size()) {
+			const unsigned char b1 = static_cast<unsigned char>(s[i + 1u]);
+			const unsigned char b2 = static_cast<unsigned char>(s[i + 2u]);
+			if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+				cp = ((c & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+				if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu))
+					n = 3u;
+			}
+		} else if ((c & 0xF8u) == 0xF0u && i + 3u < s.size()) {
+			const unsigned char b1 = static_cast<unsigned char>(s[i + 1u]);
+			const unsigned char b2 = static_cast<unsigned char>(s[i + 2u]);
+			const unsigned char b3 = static_cast<unsigned char>(s[i + 3u]);
+			if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+				cp = ((c & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) | ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+				if (cp >= 0x10000u && cp <= 0x10FFFFu)
+					n = 4u;
+			}
+		}
+		if (n == 0u) {
+			char buf[8];
+			std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+			out.append(buf);
+			i++;
+		} else if (cp <= 0xFFFFu) {
+			char buf[8];
+			std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(cp));
+			out.append(buf);
+			i += n;
+		} else {
+			const uint32_t u  = cp - 0x10000u;
+			const uint32_t hi = 0xD800u + (u >> 10);
+			const uint32_t lo = 0xDC00u + (u & 0x3FFu);
+			char buf[16];
+			std::snprintf(buf, sizeof(buf), "\\u%04x\\u%04x",
+				      static_cast<unsigned>(hi), static_cast<unsigned>(lo));
+			out.append(buf);
+			i += n;
+		}
+	}
+	out.push_back('"');
+}
 
 void dumps_python_into(std::string &out, const JsonValue &v, const JsonDumpsOptions &o, int level)
 {
@@ -529,6 +611,9 @@ void dumps_python_into(std::string &out, const JsonValue &v, const JsonDumpsOpti
 	switch (v.type()) {
 	case JsonValue::Type::Number:
 		append_python_float(out, v.as_double());
+		break;
+	case JsonValue::Type::String:
+		append_escaped_python(out, v.as_string(), o.ensure_ascii);
 		break;
 	case JsonValue::Type::Array: {
 		const auto &arr = v.as_array();
@@ -550,7 +635,15 @@ void dumps_python_into(std::string &out, const JsonValue &v, const JsonDumpsOpti
 		break;
 	}
 	case JsonValue::Type::Object: {
-		const auto keys = v.ordered_keys();
+		std::vector<const std::string *> keys;
+		if (o.sort_keys) {
+			const auto &obj = v.as_object();
+			keys.reserve(obj.size());
+			for (const auto &kv : obj)
+				keys.push_back(&kv.first);
+		} else {
+			keys = v.ordered_keys();
+		}
 		if (keys.empty()) {
 			out.append("{}");
 			break;
@@ -563,7 +656,7 @@ void dumps_python_into(std::string &out, const JsonValue &v, const JsonDumpsOpti
 			first = false;
 			if (o.indent >= 0)
 				newline_indent(level + 1);
-			json_append_escaped(out, *k);
+			append_escaped_python(out, *k, o.ensure_ascii);
 			out.append(key_sep);
 			dumps_python_into(out, *v.find(*k), o, level + 1);
 		}

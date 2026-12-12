@@ -158,8 +158,10 @@ std::string json_stringify(const JsonValue &v);
  * indentation, Python float repr.
  */
 struct JsonDumpsOptions {
-	int  indent  = -1; /* < 0: single line */
-	bool compact = false; /* true: "," / ":" separators (Python separators=(",", ":")) */
+	int  indent       = -1;    /* < 0: single line */
+	bool compact      = false; /* true: "," / ":" separators (Python separators=(",", ":")) */
+	bool sort_keys    = false; /* true: lexicographical UTF-8 key order (Python sort_keys=True) */
+	bool ensure_ascii = false; /* true: escape non-ASCII code points as \uXXXX / surrogate pairs */
 };
 std::string json_dumps_python(const JsonValue &v, const JsonDumpsOptions &opts = {});
 

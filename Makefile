@@ -130,6 +130,7 @@ ENGINE_STORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/mla_model.o \
 	$(ENGINE_OBJ_DIR)/glm5_model.o \
 	$(ENGINE_OBJ_DIR)/dflash2_model.o \
+	$(ENGINE_OBJ_DIR)/jinja.o \
 	$(ENGINE_OBJ_DIR)/tokenizer.o \
 	$(ENGINE_OBJ_DIR)/head_screen.o \
 	$(ENGINE_OBJ_DIR)/model_fit.o
@@ -251,6 +252,7 @@ ASAN_ENGINE_STORE_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_mla_model.o \
 	$(ASAN_OBJ_DIR)/engine_glm5_model.o \
 	$(ASAN_OBJ_DIR)/engine_dflash2_model.o \
+	$(ASAN_OBJ_DIR)/engine_jinja.o \
 	$(ASAN_OBJ_DIR)/engine_tokenizer.o \
 	$(ASAN_OBJ_DIR)/engine_head_screen.o \
 	$(ASAN_OBJ_DIR)/engine_model_fit.o
@@ -473,6 +475,9 @@ $(ASAN_DIR)/test_scope_server: $(ASAN_OBJ_DIR)/test_cpp_test_scope_server.o $(AS
 $(ASAN_DIR)/test_engine_grammar: $(ASAN_OBJ_DIR)/test_cpp_test_engine_grammar.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_grammar.o $(ASAN_OBJ_DIR)/engine_tool_call.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
+$(ASAN_DIR)/test_engine_jinja: $(ASAN_OBJ_DIR)/test_cpp_test_engine_jinja.o $(ASAN_ENGINE_STORE_OBJS)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
 
 $(ASAN_DIR)/test_prefix_disk_store: $(ASAN_OBJ_DIR)/test_cpp_test_prefix_disk_store.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_kv_block_pool.o $(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_prefix_cache.o | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -588,6 +593,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_scope_live \
 	$(ASAN_DIR)/test_scope_server \
 	$(ASAN_DIR)/test_engine_grammar \
+	$(ASAN_DIR)/test_engine_jinja \
 	$(ASAN_DIR)/test_cinder_cli \
 	$(ASAN_DIR)/test_cinder_models_chat \
 	$(ASAN_DIR)/test_cinder_service_runtime \
@@ -645,6 +651,7 @@ test-asan-cpu: check-format-seams $(ASAN_TEST_BINS)
 	./$(ASAN_DIR)/test_scope_live
 	./$(ASAN_DIR)/test_scope_server
 	./$(ASAN_DIR)/test_engine_grammar
+	./$(ASAN_DIR)/test_engine_jinja
 	./$(ASAN_DIR)/test_cinder_cli
 	./$(ASAN_DIR)/test_cinder_models_chat
 	./$(ASAN_DIR)/test_cinder_service_runtime
@@ -848,6 +855,9 @@ test-server-idle-release: build/test_server_idle_release
 test-engine-grammar: build/test_engine_grammar
 	./build/test_engine_grammar
 
+test-engine-jinja: build/test_engine_jinja
+	./build/test_engine_jinja
+
 $(ENGINE_OBJ_DIR)/json.o: engine/json.cpp engine/json.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
@@ -914,7 +924,10 @@ $(ENGINE_OBJ_DIR)/compressed_tensors_safetensors.o: engine/compressed_tensors_sa
 $(ENGINE_OBJ_DIR)/model_store.o: engine/model_store.cpp engine/model_store.h engine/gguf.h engine/fitq_store.h engine/hf_config.h engine/mlx_safetensors.h engine/fp8_safetensors.h engine/fp4_safetensors.h engine/exl3_safetensors.h engine/compressed_tensors_safetensors.h engine/safetensors_hf.h engine/quant_format.h engine/json.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
-$(ENGINE_OBJ_DIR)/tokenizer.o: engine/tokenizer.cpp engine/tokenizer.h engine/gguf.h engine/json.h engine/model_config.h
+$(ENGINE_OBJ_DIR)/jinja.o: engine/jinja.cpp engine/jinja.h engine/json.h engine/tokenizer.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+$(ENGINE_OBJ_DIR)/tokenizer.o: engine/tokenizer.cpp engine/tokenizer.h engine/jinja.h engine/gguf.h engine/json.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 $(ENGINE_OBJ_DIR)/model_fit.o: engine/model_fit.cpp engine/model_fit.h engine/kv_block_pool.h engine/model_config.h engine/model_store.h engine/quant_format.h engine/mla_model.h engine/json.h
@@ -1359,6 +1372,11 @@ build/test_scope_server: tests/test_scope_server.cpp tests/inkling2_synth.h $(EN
 build/test_engine_grammar: tests/test_engine_grammar.cpp tests/test_engine_grammar_golden.inc $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/grammar.o $(ENGINE_OBJ_DIR)/tool_call.o
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_grammar.cpp $(filter %.o,$^) -o $@
+	@echo "Built $@"
+
+build/test_engine_jinja: tests/test_engine_jinja.cpp $(ENGINE_STORE_OBJS)
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_jinja.cpp $(filter %.o,$^) -o $@
 	@echo "Built $@"
 
 build/test_mock_hip.dylib: tests/mock_hip.c tests/mock_hip.h
