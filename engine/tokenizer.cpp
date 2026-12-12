@@ -1656,8 +1656,8 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 		return llama3_chat_tokens ? ToolCallFormat::Llama3Json : ToolCallFormat::None;
 	case ArchKind::Inkling2Loop:
 		return ToolCallFormat::Inkling2;
-	case ArchKind::Glm5Next: /* tool-call format wired when GlmXml parser lands */
-		return ToolCallFormat::None;
+	case ArchKind::Glm5Next:
+		return ToolCallFormat::GlmXml;
 	case ArchKind::DeepSeekMla: /* tool-call format depends on checkpoint template/vocab */
 		return ToolCallFormat::None;
 	}

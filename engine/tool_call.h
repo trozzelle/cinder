@@ -42,6 +42,36 @@ enum class ToolChoiceMode : uint8_t {
 	Function = 3,
 };
 
+enum class ToolFormatVariant : uint8_t {
+	Default     = 0,
+	MistralV11  = 1, /* [TOOL_CALLS]NAME[ARGS]{...} */
+	DeepSeekV31 = 2, /* <｜tool▁call▁begin｜>NAME<｜tool▁sep｜>{...}<｜tool▁call▁end｜> */
+};
+
+struct ResolvedToolFormat {
+	ToolCallFormat    format  = ToolCallFormat::None;
+	ToolFormatVariant variant = ToolFormatVariant::Default;
+};
+
+/*
+ * Parse a --tool-call-parser CLI string (case-insensitive, '-' and '_' equivalent).
+ * Accepts "auto" (sets *is_auto = true, out = ToolCallFormat::None) and all 11 format names
+ * ("none", "hermes", "qwen_xml", "llama3", "llama3_json", "inkling2", "inkling2_json",
+ * "glm_xml", "kimi_k2", "mistral", "deepseek", "gemma", "minimax").
+ */
+bool parse_tool_call_format_name(std::string_view name, ToolCallFormat &out, bool *is_auto = nullptr);
+
+/*
+ * Resolve tool-call format & wire dialect from:
+ *   1. Explicit CLI parser_override (anything other than empty / "auto")
+ *   2. Active chat_template markers (most specific first)
+ *   3. Tokenizer special-token markers and ArchKind fallback
+ */
+ResolvedToolFormat resolve_tool_call_format(std::string_view parser_override,
+					    std::string_view chat_template,
+					    const Tokenizer &tokenizer,
+					    ArchKind arch);
+
 struct ToolChoice {
 	ToolChoiceMode mode = ToolChoiceMode::Auto;
 	std::string    name; /* Function mode */
@@ -137,6 +167,10 @@ private:
 	void record_calls(const std::vector<ParsedToolCall> &calls, std::vector<ParsedToolCall> &out_calls);
 	void drain(std::string &out_content, std::vector<ParsedToolCall> &out_calls, bool final);
 	void drain_inkling2(std::string &out_content, std::vector<ParsedToolCall> &out_calls, bool final);
+	void drain_delimited_calls(std::string_view sec_open, std::string_view sec_close,
+				   std::string_view call_open, std::string_view call_close,
+				   std::string &out_content, std::vector<ParsedToolCall> &out_calls, bool final);
+	void drain_mistral(std::string &out_content, std::vector<ParsedToolCall> &out_calls, bool final);
 	/* Inkling 2: advance the payload scan to the end of its JSON object; false when it cannot be an object. */
 	bool scan_inkling2_payload();
 	bool parse_inkling2(const std::string &name, std::string_view json, std::vector<ParsedToolCall> &out_calls) const;
@@ -145,11 +179,18 @@ private:
 	bool parse_hermes(const std::string &body, std::vector<ParsedToolCall> &out_calls) const;
 	/* clean (optional) is cleared when a parameter value was never closed. */
 	bool parse_qwen_xml(const std::string &body, std::vector<ParsedToolCall> &out_calls, bool *clean = nullptr) const;
+	bool parse_glm_xml(const std::string &body, std::vector<ParsedToolCall> &out_calls, bool *clean = nullptr) const;
+	bool parse_kimi_k2(const std::string &body, std::vector<ParsedToolCall> &out_calls) const;
+	bool parse_deepseek(const std::string &body, std::vector<ParsedToolCall> &out_calls) const;
+	bool parse_gemma(const std::string &body, std::vector<ParsedToolCall> &out_calls) const;
+	bool parse_minimax(const std::string &body, std::vector<ParsedToolCall> &out_calls, bool *clean = nullptr) const;
 	bool parse_llama3(const std::string &body, std::vector<ParsedToolCall> &out_calls) const;
-	/* Qwen XML: is the parameter typed as JSON (non-string), so its value ends outside JSON strings? */
+	/* XML formats: is the parameter typed as JSON (non-string), so its value ends outside JSON strings? */
 	bool param_json_typed(const ToolFunction *fn, const std::string &key) const;
-	/* Qwen XML: does pos fall inside an open parameter value of the block body? */
+	/* Qwen / GLM / MiniMax XML: does pos fall inside an open parameter value of the block body? */
 	bool xml_inside_parameter(const std::string &body, size_t pos) const;
+	bool glm_xml_inside_value(const std::string &body, size_t pos) const;
+	bool minimax_inside_parameter(const std::string &body, size_t pos) const;
 };
 
 /* Unique OpenAI-style tool call id ("call_" + 24 hex chars). */
@@ -158,8 +199,9 @@ std::string make_tool_call_id();
 /* ---- Forced-call grammars ----------------------------------------------- */
 
 struct ToolGrammarSpec {
-	ToolCallFormat                   fmt   = ToolCallFormat::None;
-	const std::vector<ToolFunction> *tools = nullptr;
+	ToolCallFormat                   fmt     = ToolCallFormat::None;
+	ToolFormatVariant                variant = ToolFormatVariant::Default;
+	const std::vector<ToolFunction> *tools   = nullptr;
 	ToolChoice                       choice;
 	bool                             parallel = true;
 	/* Also allow a JSON answer instead of tool calls (tool_choice "auto" + response_format). */
