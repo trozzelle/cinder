@@ -61,6 +61,75 @@ int register_quant_cpu_ops(const QuantCpuOps *ops);
 /* Bit-exact IEEE/OCP FP8 E4M3FN -> FP32 scalar decoder (bias 7, max ±448, 0x7F/0xFF NaN). */
 float fp8_e4m3fn_to_f32(uint8_t b);
 
+/* Shared MLX Affine (WeightFormat::MlxAffine) geometry helpers (bits in {2,3,4,5,6,8}, gs in {32,64,128}). */
+inline constexpr uint32_t kMlxAffineBitVariants = 6u;
+
+inline bool mlx_affine_bits_supported(uint32_t bits)
+{
+	return bits == 2u || bits == 3u || bits == 4u || bits == 5u || bits == 6u || bits == 8u;
+}
+
+inline bool mlx_affine_group_size_supported(uint32_t gs)
+{
+	return gs == 32u || gs == 64u || gs == 128u;
+}
+
+inline int mlx_affine_bits_variant(uint32_t bits)
+{
+	switch (bits) {
+	case 2u: return 0;
+	case 3u: return 1;
+	case 4u: return 2;
+	case 5u: return 3;
+	case 6u: return 4;
+	case 8u: return 5;
+	default: return -1;
+	}
+}
+
+inline uint32_t mlx_affine_group_shift(uint32_t gs)
+{
+	switch (gs) {
+	case 32u:  return 5u;
+	case 64u:  return 6u;
+	case 128u: return 7u;
+	default:   return 0u;
+	}
+}
+
+inline bool mlx_affine_row_words(uint64_t K, uint32_t bits, uint64_t &out_words)
+{
+	if (!mlx_affine_bits_supported(bits) || K == 0u || (K & 31u) != 0u)
+		return false;
+	return !__builtin_mul_overflow(K >> 5, static_cast<uint64_t>(bits), &out_words);
+}
+
+inline bool mlx_affine_in_dim(uint64_t w_cols, uint32_t bits, uint64_t &out_in_dim)
+{
+	if (!mlx_affine_bits_supported(bits) || w_cols == 0u)
+		return false;
+	uint64_t total_bits = 0u;
+	if (__builtin_mul_overflow(w_cols, 32ull, &total_bits))
+		return false;
+	if ((total_bits % bits) != 0u)
+		return false;
+	out_in_dim = total_bits / bits;
+	return (out_in_dim & 31u) == 0u;
+}
+
+inline bool mlx_affine_dims_match(uint64_t w_cols, uint64_t s_cols, uint32_t bits, uint32_t gs)
+{
+	if (!mlx_affine_bits_supported(bits) || !mlx_affine_group_size_supported(gs) ||
+	    w_cols == 0u || s_cols == 0u)
+		return false;
+	uint64_t in_s = 0u, lhs = 0u, rhs = 0u;
+	if (__builtin_mul_overflow(s_cols, static_cast<uint64_t>(gs), &in_s) ||
+	    __builtin_mul_overflow(w_cols, 32ull, &lhs) ||
+	    __builtin_mul_overflow(in_s, static_cast<uint64_t>(bits), &rhs))
+		return false;
+	return lhs == rhs;
+}
+
 /*
  * Return a populated WeightBundle for `tv`. If `tv.bundle.n_planes > 0`,
  * returns `tv.bundle` directly; otherwise promotes a legacy 1-plane GGML

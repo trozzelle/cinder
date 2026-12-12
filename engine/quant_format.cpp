@@ -537,7 +537,7 @@ float ggml_dot_row(const WeightBundle &b,
 
 /* -------------------------------------------------------------------------- */
 /* Built-in handler 2: WeightFormat::MlxAffine (native zero-copy 3 planes)    */
-/*   planes[0]: packed U32 weights  [R, K / (32/bits)]                        */
+/*   planes[0]: packed U32 weights  [R, (K / 32) * bits]                      */
 /*   planes[1]: native F16/BF16/F32 scales [R, K / group_size]                */
 /*   planes[2]: native F16/BF16/F32 biases [R, K / group_size]                */
 /* -------------------------------------------------------------------------- */
@@ -551,8 +551,8 @@ bool mlx_row_planes_bounds_ok(const WeightBundle &b,
 {
 	if (b.format != WeightFormat::MlxAffine || !b.materialized || b.n_planes != 3u)
 		return false;
-	if ((b.bits != 4u && b.bits != 8u) ||
-	    (b.group_size != 32u && b.group_size != 64u && b.group_size != 128u))
+	if (!mlx_affine_bits_supported(b.bits) ||
+	    !mlx_affine_group_size_supported(b.group_size))
 		return false;
 	if (ne0 == 0u || (ne0 % b.group_size) != 0u)
 		return false;
@@ -561,12 +561,13 @@ bool mlx_row_planes_bounds_ok(const WeightBundle &b,
 	    !plane_dtype_is_float(b.planes[2].dtype))
 		return false;
 
-	const uint64_t pack   = 32u / b.bits;
-	const uint64_t w_need = (ne0 / pack) * 4u;
+	uint64_t w_words = 0u, w_need = 0u;
+	if (!mlx_affine_row_words(ne0, b.bits, w_words) ||
+	    !checked_mul_u64(w_words, 4u, w_need))
+		return false;
 	const uint64_t nb     = ne0 / b.group_size;
 	const uint64_t s_need = nb * plane_dtype_bytes(b.planes[1].dtype);
 	const uint64_t b_need = nb * plane_dtype_bytes(b.planes[2].dtype);
-
 	return plane_row_bounds_ok(b.planes[0], row_idx, w_need, w_off) &&
 	       plane_row_bounds_ok(b.planes[1], row_idx, s_need, s_off) &&
 	       plane_row_bounds_ok(b.planes[2], row_idx, b_need, bi_off);
@@ -581,19 +582,17 @@ bool mlx_bundle_geometry_valid(const WeightBundle &b,
 		return false;
 	if (require_materialized && !b.materialized)
 		return false;
-	if ((b.bits != 4u && b.bits != 8u) ||
-	    (b.group_size != 32u && b.group_size != 64u && b.group_size != 128u))
+	if (!mlx_affine_bits_supported(b.bits) ||
+	    !mlx_affine_group_size_supported(b.group_size))
 		return false;
 	if (expected_in == 0u || (expected_in % b.group_size) != 0u)
 		return false;
 
-	const uint64_t pack = 32u / b.bits;
-	if ((expected_in % pack) != 0u)
+	uint64_t w_words = 0u, expected_w_rb = 0u;
+	if (!mlx_affine_row_words(expected_in, b.bits, w_words) ||
+	    !checked_mul_u64(w_words, 4u, expected_w_rb))
 		return false;
-
-	const uint64_t expected_w_rb = (expected_in / pack) * 4u;
-	const uint64_t n_groups      = expected_in / b.group_size;
-
+	const uint64_t n_groups = expected_in / b.group_size;
 	if (b.planes[0].dtype != PlaneDtype::U32 ||
 	    !plane_dtype_is_float(b.planes[1].dtype) ||
 	    !plane_dtype_is_float(b.planes[2].dtype))
@@ -744,6 +743,96 @@ int mlx_slice_expert(const TensorView &t3d,
 	return 0;
 }
 
+template <uint32_t BITS>
+void mlx_dequant_row_bits(const uint8_t *w_row,
+			  const uint8_t *s_row,
+			  const uint8_t *bi_row,
+			  PlaneDtype s_dt,
+			  PlaneDtype bi_dt,
+			  uint32_t gs,
+			  uint64_t nb,
+			  float *out)
+{
+	constexpr uint32_t kMask = (1u << BITS) - 1u;
+	constexpr bool     kPow2 = (BITS & (BITS - 1u)) == 0u;
+	const uint32_t chunks_per_g = gs >> 5;
+	const uint32_t words_per_g  = chunks_per_g * BITS;
+
+	for (uint64_t g = 0; g < nb; g++) {
+		const float sc    = read_plane_scalar_f32(s_row, s_dt, static_cast<size_t>(g));
+		const float bi    = read_plane_scalar_f32(bi_row, bi_dt, static_cast<size_t>(g));
+		const uint8_t *wg = w_row + static_cast<size_t>(g * words_per_g) * 4u;
+		float *dst_g      = out + g * gs;
+		for (uint32_t c = 0u; c < chunks_per_g; c++) {
+			const uint8_t *wc = wg + static_cast<size_t>(c * BITS) * 4u;
+			float *dst        = dst_g + c * 32u;
+			uint32_t cw[BITS];
+			for (uint32_t wi = 0u; wi < BITS; wi++)
+				cw[wi] = read_u32_le(wc + wi * 4u);
+			for (uint32_t j = 0u; j < 32u; j++) {
+				const uint32_t bit_off = j * BITS;
+				const uint32_t wi      = bit_off >> 5;
+				const uint32_t sh      = bit_off & 31u;
+				uint32_t q = cw[wi] >> sh;
+				if constexpr (!kPow2) {
+					if (sh + BITS > 32u)
+						q |= cw[wi + 1u] << (32u - sh);
+				}
+				q &= kMask;
+				dst[j] = std::fmaf(static_cast<float>(q), sc, bi);
+			}
+		}
+	}
+}
+
+template <uint32_t BITS>
+float mlx_dot_row_bits(const uint8_t *w_row,
+		       const uint8_t *s_row,
+		       const uint8_t *bi_row,
+		       PlaneDtype s_dt,
+		       PlaneDtype bi_dt,
+		       uint32_t gs,
+		       uint64_t nb,
+		       const float *x)
+{
+	constexpr uint32_t kMask = (1u << BITS) - 1u;
+	constexpr bool     kPow2 = (BITS & (BITS - 1u)) == 0u;
+	const uint32_t chunks_per_g = gs >> 5;
+	const uint32_t words_per_g  = chunks_per_g * BITS;
+	float sum = 0.0f;
+
+	for (uint64_t g = 0; g < nb; g++) {
+		const float sc    = read_plane_scalar_f32(s_row, s_dt, static_cast<size_t>(g));
+		const float bi    = read_plane_scalar_f32(bi_row, bi_dt, static_cast<size_t>(g));
+		const uint8_t *wg = w_row + static_cast<size_t>(g * words_per_g) * 4u;
+		const float *xb   = x + g * gs;
+		float acc_q = 0.0f;
+		float acc_x = 0.0f;
+		for (uint32_t c = 0u; c < chunks_per_g; c++) {
+			const uint8_t *wc = wg + static_cast<size_t>(c * BITS) * 4u;
+			const float *xc   = xb + c * 32u;
+			uint32_t cw[BITS];
+			for (uint32_t wi = 0u; wi < BITS; wi++)
+				cw[wi] = read_u32_le(wc + wi * 4u);
+			for (uint32_t j = 0u; j < 32u; j++) {
+				const uint32_t bit_off = j * BITS;
+				const uint32_t wi      = bit_off >> 5;
+				const uint32_t sh      = bit_off & 31u;
+				uint32_t q = cw[wi] >> sh;
+				if constexpr (!kPow2) {
+					if (sh + BITS > 32u)
+						q |= cw[wi + 1u] << (32u - sh);
+				}
+				q &= kMask;
+				acc_q += xc[j] * static_cast<float>(q);
+				acc_x += xc[j];
+			}
+		}
+		sum += sc * acc_q + bi * acc_x;
+	}
+	return sum;
+}
+
 void mlx_dequant_row(const WeightBundle &b,
 		     uint64_t row_idx,
 		     uint64_t ne0,
@@ -764,36 +853,14 @@ void mlx_dequant_row(const WeightBundle &b,
 	const PlaneDtype s_dt  = b.planes[1].dtype;
 	const PlaneDtype bi_dt = b.planes[2].dtype;
 
-	if (b.bits == 4u) {
-		const uint32_t n_words = gs / 8u;
-		for (uint64_t g = 0; g < nb; g++) {
-			const float sc = read_plane_scalar_f32(s_row, s_dt, static_cast<size_t>(g));
-			const float bi = read_plane_scalar_f32(bi_row, bi_dt, static_cast<size_t>(g));
-			const uint8_t *wg = w_row + static_cast<size_t>(g * n_words) * 4u;
-			float *dst = out + g * gs;
-			for (uint32_t w = 0; w < n_words; w++) {
-				const uint32_t word = read_u32_le(wg + w * 4u);
-				for (uint32_t j = 0; j < 8u; j++) {
-					const uint32_t q = (word >> (j * 4u)) & 0xFu;
-					dst[w * 8u + j] = std::fmaf(static_cast<float>(q), sc, bi);
-				}
-			}
-		}
-	} else {
-		const uint32_t n_words = gs / 4u;
-		for (uint64_t g = 0; g < nb; g++) {
-			const float sc = read_plane_scalar_f32(s_row, s_dt, static_cast<size_t>(g));
-			const float bi = read_plane_scalar_f32(bi_row, bi_dt, static_cast<size_t>(g));
-			const uint8_t *wg = w_row + static_cast<size_t>(g * n_words) * 4u;
-			float *dst = out + g * gs;
-			for (uint32_t w = 0; w < n_words; w++) {
-				const uint32_t word = read_u32_le(wg + w * 4u);
-				for (uint32_t j = 0; j < 4u; j++) {
-					const uint32_t q = (word >> (j * 8u)) & 0xFFu;
-					dst[w * 4u + j] = std::fmaf(static_cast<float>(q), sc, bi);
-				}
-			}
-		}
+	switch (b.bits) {
+	case 2u: mlx_dequant_row_bits<2u>(w_row, s_row, bi_row, s_dt, bi_dt, gs, nb, out); break;
+	case 3u: mlx_dequant_row_bits<3u>(w_row, s_row, bi_row, s_dt, bi_dt, gs, nb, out); break;
+	case 4u: mlx_dequant_row_bits<4u>(w_row, s_row, bi_row, s_dt, bi_dt, gs, nb, out); break;
+	case 5u: mlx_dequant_row_bits<5u>(w_row, s_row, bi_row, s_dt, bi_dt, gs, nb, out); break;
+	case 6u: mlx_dequant_row_bits<6u>(w_row, s_row, bi_row, s_dt, bi_dt, gs, nb, out); break;
+	case 8u: mlx_dequant_row_bits<8u>(w_row, s_row, bi_row, s_dt, bi_dt, gs, nb, out); break;
+	default: std::memset(out, 0, static_cast<size_t>(ne0) * sizeof(float)); break;
 	}
 }
 
@@ -815,50 +882,16 @@ float mlx_dot_row(const WeightBundle &b,
 	const uint8_t *bi_row  = b.planes[2].data + bi_off;
 	const PlaneDtype s_dt  = b.planes[1].dtype;
 	const PlaneDtype bi_dt = b.planes[2].dtype;
-	float sum = 0.0f;
 
-	if (b.bits == 4u) {
-		const uint32_t n_words = gs / 8u;
-		for (uint64_t g = 0; g < nb; g++) {
-			const float sc = read_plane_scalar_f32(s_row, s_dt, static_cast<size_t>(g));
-			const float bi = read_plane_scalar_f32(bi_row, bi_dt, static_cast<size_t>(g));
-			const uint8_t *wg = w_row + static_cast<size_t>(g * n_words) * 4u;
-			const float *xb = x + g * gs;
-			float acc_q = 0.0f;
-			float acc_x = 0.0f;
-			for (uint32_t w = 0; w < n_words; w++) {
-				const uint32_t word = read_u32_le(wg + w * 4u);
-				const float *xw = xb + w * 8u;
-				for (uint32_t j = 0; j < 8u; j++) {
-					const uint32_t q = (word >> (j * 4u)) & 0xFu;
-					acc_q += xw[j] * static_cast<float>(q);
-					acc_x += xw[j];
-				}
-			}
-			sum += sc * acc_q + bi * acc_x;
-		}
-	} else {
-		const uint32_t n_words = gs / 4u;
-		for (uint64_t g = 0; g < nb; g++) {
-			const float sc = read_plane_scalar_f32(s_row, s_dt, static_cast<size_t>(g));
-			const float bi = read_plane_scalar_f32(bi_row, bi_dt, static_cast<size_t>(g));
-			const uint8_t *wg = w_row + static_cast<size_t>(g * n_words) * 4u;
-			const float *xb = x + g * gs;
-			float acc_q = 0.0f;
-			float acc_x = 0.0f;
-			for (uint32_t w = 0; w < n_words; w++) {
-				const uint32_t word = read_u32_le(wg + w * 4u);
-				const float *xw = xb + w * 4u;
-				for (uint32_t j = 0; j < 4u; j++) {
-					const uint32_t q = (word >> (j * 8u)) & 0xFFu;
-					acc_q += xw[j] * static_cast<float>(q);
-					acc_x += xw[j];
-				}
-			}
-			sum += sc * acc_q + bi * acc_x;
-		}
+	switch (b.bits) {
+	case 2u: return mlx_dot_row_bits<2u>(w_row, s_row, bi_row, s_dt, bi_dt, gs, nb, x);
+	case 3u: return mlx_dot_row_bits<3u>(w_row, s_row, bi_row, s_dt, bi_dt, gs, nb, x);
+	case 4u: return mlx_dot_row_bits<4u>(w_row, s_row, bi_row, s_dt, bi_dt, gs, nb, x);
+	case 5u: return mlx_dot_row_bits<5u>(w_row, s_row, bi_row, s_dt, bi_dt, gs, nb, x);
+	case 6u: return mlx_dot_row_bits<6u>(w_row, s_row, bi_row, s_dt, bi_dt, gs, nb, x);
+	case 8u: return mlx_dot_row_bits<8u>(w_row, s_row, bi_row, s_dt, bi_dt, gs, nb, x);
+	default: return 0.0f;
 	}
-	return sum;
 }
 
 /* -------------------------------------------------------------------------- */
