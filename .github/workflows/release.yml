@@ -48,7 +48,7 @@ jobs:
       notarized: ${{ steps.sign.outputs.notarized }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Derive and validate release metadata
         id: meta
@@ -569,7 +569,7 @@ jobs:
 
       - name: Checkout Homebrew tap repository
         if: steps.tap_auth.outputs.enabled == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ vars.HOMEBREW_TAP_REPO }}
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
