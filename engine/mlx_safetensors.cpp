@@ -79,56 +79,80 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 	uint32_t def_group = 64u;
 	bool has_def_bits = false;
 	bool has_def_group = false;
-	bool invalid_def_quant = false;
+	bool invalid_def_bits = false;
+	bool invalid_def_group = false;
 	std::vector<const JsonValue *> qcfgs;
 	auto collect_qcfgs = [&](const JsonValue *obj) {
 		if (!obj || !obj->is_object())
 			return;
 		for (const char *key : {"quantization", "quantization_config"}) {
-			if (const JsonValue *q = obj->find(key); q && q->is_object() && !q->as_object().empty())
-				qcfgs.push_back(q);
+			const JsonValue *q = obj->find(key);
+			if (!q || !q->is_object() || q->as_object().empty())
+				continue;
+			const JsonValue *qm = q->find("quant_method");
+			if (qm && qm->is_string() && !qm->as_string().empty() &&
+			    qm->as_string() != "affine" && qm->as_string() != "mlx")
+				continue;
+			qcfgs.push_back(q);
 		}
 	};
 	collect_qcfgs(&config_json);
 	if (const JsonValue *tc = config_json.find("text_config"); tc && tc->is_object())
 		collect_qcfgs(tc);
 
+	auto validate_mode_field = [&](const JsonValue *obj, const std::string &ctx) -> int {
+		if (!obj || !obj->is_object())
+			return 0;
+		const JsonValue *mv = obj->find("mode");
+		if (!mv || mv->is_null())
+			return 0;
+		if (!mv->is_string()) {
+			set_err(err, "invalid non-string MLX quantization mode" + ctx);
+			return -EINVAL;
+		}
+		if (!mv->as_string().empty() && mv->as_string() != "affine") {
+			set_err(err, "unsupported MLX quantization mode '" + mv->as_string() + "'" + ctx);
+			return -ENOTSUP;
+		}
+		return 0;
+	};
+
 	bool qcfg_is_mlx_affine = false;
 	for (const JsonValue *qcfg : qcfgs) {
-		if (const JsonValue *mv = qcfg->find("mode"); mv && mv->is_string() && !mv->as_string().empty()) {
-			if (mv->as_string() != "affine") {
-				set_err(err, "unsupported MLX quantization mode '" + mv->as_string() + "'");
-				return -ENOTSUP;
-			}
-		}
+		if (int mrc = validate_mode_field(qcfg, ""); mrc != 0)
+			return mrc;
 		const JsonValue *bv = qcfg->find("bits");
 		const JsonValue *gv = qcfg->find("group_size");
-		const JsonValue *qm = qcfg->find("quant_method");
-		const bool non_mlx_method = (qm && qm->is_string() && !qm->as_string().empty() &&
-					     qm->as_string() != "affine" &&
-					     qm->as_string() != "mlx");
-		if (non_mlx_method)
-			continue;
-		if (bv && bv->is_number()) {
-			const int64_t b_raw = bv->as_int(-1);
-			if (b_raw > 0 && mlx_affine_bits_supported(static_cast<uint32_t>(b_raw))) {
-				if (!has_def_bits) {
-					def_bits = static_cast<uint32_t>(b_raw);
-					has_def_bits = true;
+		if (bv && !bv->is_null()) {
+			if (!has_def_bits && !invalid_def_bits) {
+				if (bv->is_int()) {
+					const int64_t b_raw = bv->as_int(-1);
+					if (b_raw > 0 && b_raw <= static_cast<int64_t>(UINT32_MAX) &&
+					    mlx_affine_bits_supported(static_cast<uint32_t>(b_raw))) {
+						def_bits = static_cast<uint32_t>(b_raw);
+						has_def_bits = true;
+					} else {
+						invalid_def_bits = true;
+					}
+				} else {
+					invalid_def_bits = true;
 				}
-			} else {
-				invalid_def_quant = true;
 			}
 		}
-		if (gv && gv->is_number()) {
-			const int64_t g_raw = gv->as_int(-1);
-			if (g_raw > 0 && mlx_affine_group_size_supported(static_cast<uint32_t>(g_raw))) {
-				if (!has_def_group) {
-					def_group = static_cast<uint32_t>(g_raw);
-					has_def_group = true;
+		if (gv && !gv->is_null()) {
+			if (!has_def_group && !invalid_def_group) {
+				if (gv->is_int()) {
+					const int64_t g_raw = gv->as_int(-1);
+					if (g_raw > 0 && g_raw <= static_cast<int64_t>(UINT32_MAX) &&
+					    mlx_affine_group_size_supported(static_cast<uint32_t>(g_raw))) {
+						def_group = static_cast<uint32_t>(g_raw);
+						has_def_group = true;
+					} else {
+						invalid_def_group = true;
+					}
+				} else {
+					invalid_def_group = true;
 				}
-			} else {
-				invalid_def_quant = true;
 			}
 		}
 	}
@@ -152,15 +176,16 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 
 	auto find_module_override = [&](const std::string &raw_stem) -> const JsonValue * {
 		const std::string stripped = hf_strip_prefix(raw_stem);
-		const std::string candidates[5] = {
+		const std::string candidates[6] = {
 			raw_stem,
 			"model." + stripped,
 			stripped,
 			"language_model.model." + stripped,
+			"model.language_model." + stripped,
 			"language_model." + stripped,
 		};
-		for (const std::string &cand : candidates) {
-			for (const JsonValue *qcfg : qcfgs) {
+		for (const JsonValue *qcfg : qcfgs) {
+			for (const std::string &cand : candidates) {
 				if (const JsonValue *ov = qcfg->find(cand); ov && !ov->is_null())
 					return ov;
 			}
@@ -197,27 +222,32 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 
 		/* Priority 1: explicit per-module override in quantization / quantization_config */
 		if (ov && ov->is_object()) {
-			if (const JsonValue *mv = ov->find("mode"); mv && mv->is_string() && !mv->as_string().empty()) {
-				if (mv->as_string() != "affine") {
-					set_err(err, "unsupported MLX quantization mode '" + mv->as_string() +
-						     "' on '" + raw_name + "'");
-					return -ENOTSUP;
-				}
-			}
+			if (int mrc = validate_mode_field(ov, " on '" + raw_name + "'"); mrc != 0)
+				return mrc;
 			bool has_ob = false, has_og = false;
 			uint32_t ob = def_bits, og = def_group;
-			if (const JsonValue *b = ov->find("bits"); b && b->is_number()) {
+			if (const JsonValue *b = ov->find("bits"); b && !b->is_null()) {
+				if (!b->is_int()) {
+					set_err(err, "invalid non-integer MLX bits override on '" + raw_name + "'");
+					return -EINVAL;
+				}
 				const int64_t b_raw = b->as_int(-1);
-				if (b_raw <= 0 || !mlx_affine_bits_supported(static_cast<uint32_t>(b_raw))) {
+				if (b_raw <= 0 || b_raw > static_cast<int64_t>(UINT32_MAX) ||
+				    !mlx_affine_bits_supported(static_cast<uint32_t>(b_raw))) {
 					set_err(err, "unsupported MLX bits override on '" + raw_name + "'");
 					return -ENOTSUP;
 				}
 				ob = static_cast<uint32_t>(b_raw);
 				has_ob = true;
 			}
-			if (const JsonValue *g = ov->find("group_size"); g && g->is_number()) {
+			if (const JsonValue *g = ov->find("group_size"); g && !g->is_null()) {
+				if (!g->is_int()) {
+					set_err(err, "invalid non-integer MLX group_size override on '" + raw_name + "'");
+					return -EINVAL;
+				}
 				const int64_t g_raw = g->as_int(-1);
-				if (g_raw <= 0 || !mlx_affine_group_size_supported(static_cast<uint32_t>(g_raw))) {
+				if (g_raw <= 0 || g_raw > static_cast<int64_t>(UINT32_MAX) ||
+				    !mlx_affine_group_size_supported(static_cast<uint32_t>(g_raw))) {
 					set_err(err, "unsupported MLX group_size override on '" + raw_name + "'");
 					return -ENOTSUP;
 				}
@@ -241,6 +271,11 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 				return 0;
 			}
 			if (has_ob) {
+				if (invalid_def_group) {
+					set_err(err, "unsupported MLX default group_size inherited by '" +
+						     raw_name + "'");
+					return -ENOTSUP;
+				}
 				if (has_def_group && mlx_affine_dims_match(w_cols, s_cols, ob, def_group) &&
 				    exp_in_ok(def_group)) {
 					out_bits = ob;
@@ -264,6 +299,11 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 				return 0;
 			}
 			if (has_og) {
+				if (invalid_def_bits) {
+					set_err(err, "unsupported MLX default bits inherited by '" +
+						     raw_name + "'");
+					return -ENOTSUP;
+				}
 				if (has_def_bits && mlx_affine_dims_match(w_cols, s_cols, def_bits, og) &&
 				    exp_in_ok(og)) {
 					out_bits = def_bits;
@@ -291,6 +331,12 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			}
 		}
 
+		/* Reject unsupported top-level default before inferring from tensor shape */
+		if (invalid_def_bits || invalid_def_group) {
+			set_err(err, "unsupported MLX default (bits, group_size) on '" + raw_name + "'");
+			return -ENOTSUP;
+		}
+
 		/* Priority 2: canonical expected input dimension uniquely determines (bits, group_size) */
 		if (exp_in > 0u) {
 			uint64_t w_bits = 0u;
@@ -316,10 +362,6 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			out_bits = def_bits;
 			out_group = def_group;
 			return 0;
-		}
-		if (invalid_def_quant) {
-			set_err(err, "unsupported MLX default (bits, group_size) on '" + raw_name + "'");
-			return -ENOTSUP;
 		}
 
 		/* Priority 4: partial default match before full scan */
@@ -387,6 +429,11 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 
 		/* Case 1: Native 3-plane MLX Affine quantized weight */
 		if (has_suf && raw_suf == "weight" && rt.dtype == PlaneDtype::U32) {
+			/* Check per-module mode before requiring 3-plane .biases / float .scales (e.g., 2-tensor mxfp4/nvfp4) */
+			if (mod_ov && mod_ov->is_object()) {
+				if (int mrc = validate_mode_field(mod_ov, " on '" + raw_name + "'"); mrc != 0)
+					return mrc;
+			}
 			auto it_s = raw_tensors.find(raw_stem + ".scales");
 			auto it_b = raw_tensors.find(raw_stem + ".biases");
 			if (it_s == raw_tensors.end() || it_b == raw_tensors.end()) {

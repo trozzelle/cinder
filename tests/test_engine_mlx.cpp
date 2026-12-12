@@ -1965,6 +1965,139 @@ void test_mlx_affine_mixed_precision_and_loader_edge_cases()
 		q["model.layers.0.self_attn.q_proj"] = false;
 		make_minimal_bad_store("cinder_mlx_false_u32_", q, 4u, 64u, -EINVAL);
 	}
+	/* Round 1 regression tests: 2-tensor non-affine mode (-ENOTSUP), invalid top-level defaults, overflow/float bits, non-MLX config ignore, model.language_model. prefix */
+	{
+		/* 2-tensor (U32 weight + U8 scales, NO .biases) per-module mode="mxfp4" must fail with -ENOTSUP, not -EINVAL */
+		TempDir td("cinder_mlx_2tensor_mxfp4_");
+		const uint32_t D = 128u, V = 32u;
+		JsonValue cfg = JsonValue::make_object();
+		cfg["model_type"] = "qwen3";
+		cfg["hidden_size"] = static_cast<int64_t>(D);
+		cfg["intermediate_size"] = static_cast<int64_t>(D);
+		cfg["num_hidden_layers"] = static_cast<int64_t>(1);
+		cfg["num_attention_heads"] = static_cast<int64_t>(4);
+		cfg["num_key_value_heads"] = static_cast<int64_t>(4);
+		cfg["head_dim"] = static_cast<int64_t>(32);
+		cfg["vocab_size"] = static_cast<int64_t>(V);
+		JsonValue q = JsonValue::make_object();
+		q["bits"] = static_cast<int64_t>(4); q["group_size"] = static_cast<int64_t>(64); q["mode"] = "affine";
+		JsonValue ov = JsonValue::make_object();
+		ov["bits"] = static_cast<int64_t>(4); ov["group_size"] = static_cast<int64_t>(32); ov["mode"] = "mxfp4";
+		q["model.layers.0.self_attn.q_proj"] = std::move(ov);
+		cfg["quantization"] = std::move(q);
+		write_text(td.path / "config.json", json_stringify(cfg));
+		write_tiny_hf_tokenizer(td.path, V);
+		std::vector<SfTensor> ts;
+		SfTensor wt;
+		wt.name = "model.layers.0.self_attn.q_proj.weight"; wt.dtype = "U32"; wt.shape = {D, D / 8u};
+		wt.bytes.assign(D * (D / 8u) * 4u, 0u);
+		SfTensor sc;
+		sc.name = "model.layers.0.self_attn.q_proj.scales"; sc.dtype = "U8"; sc.shape = {D, D / 32u};
+		sc.bytes.assign(D * (D / 32u), 127u);
+		ts.push_back(std::move(wt));
+		ts.push_back(std::move(sc));
+		write_safetensors_file(td.path / "model.safetensors", ts);
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == -ENOTSUP,
+		      "2-tensor mxfp4 per-module override must return -ENOTSUP before .biases check");
+	}
+	{
+		/* Standalone invalid top-level bits=7 must NOT be bypassed by Priority 2 (exp_in > 0) */
+		JsonValue q = JsonValue::make_object();
+		q["bits"] = static_cast<int64_t>(7); q["group_size"] = static_cast<int64_t>(64);
+		make_minimal_bad_store("cinder_mlx_invalid_def_bits_", q, 4u, 64u, -ENOTSUP);
+	}
+	{
+		/* Partial group_size-only override inheriting invalid top-level bits=7 must return -ENOTSUP */
+		JsonValue q = JsonValue::make_object();
+		q["bits"] = static_cast<int64_t>(7); q["group_size"] = static_cast<int64_t>(64);
+		JsonValue ov = JsonValue::make_object();
+		ov["group_size"] = static_cast<int64_t>(32);
+		q["model.layers.0.self_attn.q_proj"] = std::move(ov);
+		make_minimal_bad_store("cinder_mlx_partial_invalid_def_bits_", q, 4u, 32u, -ENOTSUP);
+	}
+	{
+		/* 64->32 wraparound bits ((1LL<<32)+4) and fractional bits (4.5) must be rejected */
+		JsonValue q1 = JsonValue::make_object();
+		q1["bits"] = static_cast<int64_t>(4); q1["group_size"] = static_cast<int64_t>(64);
+		JsonValue ov1 = JsonValue::make_object();
+		ov1["bits"] = (static_cast<int64_t>(1) << 32) + 4; ov1["group_size"] = static_cast<int64_t>(64);
+		q1["model.layers.0.self_attn.q_proj"] = std::move(ov1);
+		make_minimal_bad_store("cinder_mlx_u32_wrap_bits_", q1, 4u, 64u, -ENOTSUP);
+
+		JsonValue q2 = JsonValue::make_object();
+		q2["bits"] = static_cast<int64_t>(4); q2["group_size"] = static_cast<int64_t>(64);
+		JsonValue ov2 = JsonValue::make_object();
+		ov2["bits"] = 4.5; ov2["group_size"] = static_cast<int64_t>(64);
+		q2["model.layers.0.self_attn.q_proj"] = std::move(ov2);
+		make_minimal_bad_store("cinder_mlx_float_bits_", q2, 4u, 64u, -EINVAL);
+	}
+	{
+		/* Non-MLX quantization_config carrying a non-affine mode must be ignored on unquantized checkpoint */
+		TempDir td("cinder_mlx_non_mlx_qcfg_mode_");
+		const uint32_t D = 128u, V = 32u;
+		JsonValue cfg = JsonValue::make_object();
+		cfg["model_type"] = "qwen3";
+		cfg["hidden_size"] = static_cast<int64_t>(D);
+		cfg["intermediate_size"] = static_cast<int64_t>(D);
+		cfg["num_hidden_layers"] = static_cast<int64_t>(1);
+		cfg["num_attention_heads"] = static_cast<int64_t>(4);
+		cfg["num_key_value_heads"] = static_cast<int64_t>(4);
+		cfg["head_dim"] = static_cast<int64_t>(32);
+		cfg["vocab_size"] = static_cast<int64_t>(V);
+		JsonValue q = JsonValue::make_object();
+		q["quant_method"] = "custom_external";
+		q["mode"] = "non_affine_custom";
+		cfg["quantization_config"] = std::move(q);
+		write_text(td.path / "config.json", json_stringify(cfg));
+		write_tiny_hf_tokenizer(td.path, V);
+		std::vector<SfTensor> ts;
+		add_f32_tensor(ts, "model.layers.0.self_attn.q_proj.weight", {D, D}, std::vector<float>(D * D, 0.01f), "BF16");
+		write_safetensors_file(td.path / "model.safetensors", ts);
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == 0,
+		      ("non-MLX quantization_config mode should be ignored: " + err).c_str());
+	}
+	{
+		/* model.language_model.* override key resolves properly and primary quantization beats quantization_config */
+		TempDir td("cinder_mlx_mlm_prefix_");
+		const uint32_t D = 128u, V = 32u;
+		std::mt19937 rng(9009u);
+		JsonValue cfg = JsonValue::make_object();
+		cfg["model_type"] = "qwen3";
+		cfg["hidden_size"] = static_cast<int64_t>(D);
+		cfg["intermediate_size"] = static_cast<int64_t>(D);
+		cfg["num_hidden_layers"] = static_cast<int64_t>(1);
+		cfg["num_attention_heads"] = static_cast<int64_t>(4);
+		cfg["num_key_value_heads"] = static_cast<int64_t>(4);
+		cfg["head_dim"] = static_cast<int64_t>(32);
+		cfg["vocab_size"] = static_cast<int64_t>(V);
+		JsonValue q1 = JsonValue::make_object();
+		q1["bits"] = static_cast<int64_t>(4); q1["group_size"] = static_cast<int64_t>(64);
+		JsonValue ov1 = JsonValue::make_object();
+		ov1["bits"] = static_cast<int64_t>(5); ov1["group_size"] = static_cast<int64_t>(32);
+		q1["model.language_model.layers.0.self_attn.q_proj"] = std::move(ov1);
+		cfg["quantization"] = std::move(q1);
+		JsonValue q2 = JsonValue::make_object();
+		JsonValue ov2 = JsonValue::make_object();
+		ov2["bits"] = static_cast<int64_t>(7); ov2["group_size"] = static_cast<int64_t>(64); /* would fail if q2 won */
+		q2["language_model.model.layers.0.self_attn.q_proj"] = std::move(ov2);
+		cfg["quantization_config"] = std::move(q2);
+		write_text(td.path / "config.json", json_stringify(cfg));
+		write_tiny_hf_tokenizer(td.path, V);
+		std::vector<SfTensor> ts;
+		add_mlx_quant_tensor(ts, "language_model.model.layers.0.self_attn.q_proj", {D, D}, 5u, 32u, "BF16", rng);
+		write_safetensors_file(td.path / "model.safetensors", ts);
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == 0,
+		      ("model.language_model. override in primary quantization failed: " + err).c_str());
+		const TensorView *qv = store->find_tensor("blk.0.attn_q.weight");
+		CHECK(qv && qv->bundle.bits == 5u && qv->bundle.group_size == 32u,
+		      "model.language_model. override should resolve (5, 32)");
+	}
 
 	std::printf("[PASS] mlx_affine_mixed_precision_and_loader_edge_cases (2/3/5/6/8-bit + false + collisions + fail-fast ok)\n");
 }
