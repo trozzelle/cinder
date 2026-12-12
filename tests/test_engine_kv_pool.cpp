@@ -24,6 +24,7 @@
 #include "gguf.h"
 #include "kv_block_pool.h"
 #include "model_config.h"
+#include "quant_format.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -1756,7 +1757,8 @@ void test_backend_state_coordinator_with_fake_adapter()
 			v_pool.assign(plan.v_pool_bytes, 0u);
 			qsa_idx.assign(plan.max_slots, std::vector<uint8_t>(plan.max_seq_len * 8u * sizeof(float), 0u));
 			conv_st.assign(plan.max_slots, std::vector<uint8_t>(64u, 0u));
-			delta_s.assign(plan.max_slots, std::vector<uint8_t>(128u, 0u));
+			delta_s.assign(plan.max_slots,
+				       std::vector<uint8_t>(recurrent_state_bytes(plan.live_state_format, 32u), 0u));
 			ple_l0.assign(plan.max_slots, std::vector<uint8_t>(32u, 0u));
 			ple_l1.assign(plan.max_slots, std::vector<uint8_t>(32u, 0u));
 			mtp_k.assign(plan.max_seq_len * 2u * 32u * sizeof(uint16_t), 0u);
@@ -1858,7 +1860,7 @@ void test_backend_state_coordinator_with_fake_adapter()
 	geom.require_4b_align = true;
 	geom.layers = {
 		StateLayerDesc{LayerKind::FullAttention, true, 4u, 0u, 0u, 32u},
-		StateLayerDesc{LayerKind::LinearAttention, false, 0u, 64u, 128u, 32u},
+		StateLayerDesc{LayerKind::LinearAttention, false, 0u, 64u, 32u, 32u},
 	};
 	coord.configure(geom);
 
@@ -3127,6 +3129,536 @@ void test_metal_cow_safety_restore_atomicity_and_split_moe(macrdna_metal_ctx_t *
 	std::printf("[PASS] test_metal_cow_safety_restore_atomicity_and_split_moe\n");
 }
 
+void test_kv_types_extended_metadata_and_codecs()
+{
+	CHECK(std::strcmp(kv_cache_type_name(KvCacheType::BF16), "bf16") == 0, "BF16 name");
+	CHECK(std::strcmp(kv_cache_type_name(KvCacheType::F8_E4M3), "f8_e4m3") == 0, "F8_E4M3 name");
+	CHECK(std::strcmp(kv_cache_type_name(KvCacheType::TQ4), "tq4") == 0, "TQ4 name");
+	CHECK(std::strcmp(kv_cache_type_name(KvCacheType::TQ3), "tq3") == 0, "TQ3 name");
+
+	CHECK(!kv_type_is_rotated(KvCacheType::F16) && !kv_type_is_rotated(KvCacheType::BF16) &&
+	      !kv_type_is_rotated(KvCacheType::F8_E4M3) && !kv_type_is_rotated(KvCacheType::Q8_0) &&
+	      !kv_type_is_rotated(KvCacheType::Q4_0), "non-rotated types");
+	CHECK(kv_type_is_rotated(KvCacheType::TQ4) && kv_type_is_rotated(KvCacheType::TQ3), "rotated types");
+	CHECK(!kv_type_uses_group32(KvCacheType::F16) && !kv_type_uses_group32(KvCacheType::BF16) &&
+	      !kv_type_uses_group32(KvCacheType::F8_E4M3), "element-wise types");
+	CHECK(kv_type_uses_group32(KvCacheType::Q8_0) && kv_type_uses_group32(KvCacheType::Q4_0) &&
+	      kv_type_uses_group32(KvCacheType::TQ4) && kv_type_uses_group32(KvCacheType::TQ3), "group32 types");
+
+	CHECK(kv_type_valid_for_head_dim(KvCacheType::BF16, 48u), "BF16 allows head_dim=48");
+	CHECK(kv_type_valid_for_head_dim(KvCacheType::F8_E4M3, 48u), "F8_E4M3 allows head_dim=48");
+	CHECK(!kv_type_valid_for_head_dim(KvCacheType::TQ4, 48u), "TQ4 requires head_dim%32==0");
+	CHECK(!kv_type_valid_for_head_dim(KvCacheType::TQ3, 48u), "TQ3 requires head_dim%32==0");
+	CHECK(kv_type_valid_for_head_dim(KvCacheType::TQ4, 96u) &&
+	      kv_type_valid_for_head_dim(KvCacheType::TQ3, 96u), "TQ4/TQ3 allow head_dim=96");
+
+	CHECK(kv_row_bytes(KvCacheType::BF16, 128u) == 256u, "BF16 row bytes");
+	CHECK(kv_row_bytes(KvCacheType::F8_E4M3, 128u) == 128u, "F8_E4M3 row bytes");
+	CHECK(kv_row_bytes(KvCacheType::TQ4, 128u) == 72u, "TQ4 row bytes");
+	CHECK(kv_row_bytes(KvCacheType::TQ3, 128u) == 56u, "TQ3 row bytes");
+
+	CHECK(recurrent_state_format_is_valid_live(RecurrentStateFormat::Fp32) &&
+	      recurrent_state_format_is_valid_live(RecurrentStateFormat::Bf16) &&
+	      !recurrent_state_format_is_valid_live(RecurrentStateFormat::Q8_0), "live state format validity");
+	CHECK(recurrent_state_format_is_valid_cached(RecurrentStateFormat::Fp32) &&
+	      recurrent_state_format_is_valid_cached(RecurrentStateFormat::Bf16) &&
+	      recurrent_state_format_is_valid_cached(RecurrentStateFormat::Q8_0), "cached state format validity");
+	CHECK(recurrent_state_bytes(RecurrentStateFormat::Fp32, 64u) == 256u &&
+	      recurrent_state_bytes(RecurrentStateFormat::Bf16, 64u) == 128u &&
+	      recurrent_state_bytes(RecurrentStateFormat::Q8_0, 64u) == 68u, "recurrent_state_bytes");
+	CHECK(!recurrent_state_valid_for_elems(RecurrentStateFormat::Q8_0, 48u), "Q8_0 requires elems%32==0");
+
+	/* 1. RHT32 exact orthonormality */
+	float q[64], k[64], qr[64], kr[64];
+	double dot_orig = 0.0;
+	for (uint32_t i = 0u; i < 64u; i++) {
+		q[i] = std::sin(static_cast<float>(i) * 0.37f) * 2.5f + (i == 3u ? 17.0f : 0.0f);
+		k[i] = std::cos(static_cast<float>(i) * 0.23f) * 1.8f + (i == 0u ? -25.0f : 0.0f);
+		qr[i] = q[i];
+		kr[i] = k[i];
+		dot_orig += static_cast<double>(q[i]) * static_cast<double>(k[i]);
+	}
+	kv_rht32_forward(qr, 64u);
+	kv_rht32_forward(kr, 64u);
+	double dot_rot = 0.0;
+	for (uint32_t i = 0u; i < 64u; i++)
+		dot_rot += static_cast<double>(qr[i]) * static_cast<double>(kr[i]);
+	CHECK(std::fabs(dot_orig - dot_rot) < 1e-3, "RHT32 preserves inner product");
+
+	float inv[64];
+	std::memcpy(inv, kr, sizeof(inv));
+	kv_rht32_inverse(inv, 64u);
+	float max_inv_err = 0.0f;
+	for (uint32_t i = 0u; i < 64u; i++)
+		max_inv_err = std::max(max_inv_err, std::fabs(inv[i] - k[i]));
+	CHECK(max_inv_err < 1e-4f, "RHT32 inverse round-trip exact");
+
+	/* 2. BF16 preserves values > 65504 without FP16 overflow */
+	float big[32];
+	for (uint32_t i = 0u; i < 32u; i++)
+		big[i] = (i == 0u) ? 100000.0f : ((i == 1u) ? -120000.0f : static_cast<float>(i) * 0.25f);
+	std::vector<uint8_t> buf(kv_row_bytes(KvCacheType::BF16, 32u));
+	quantize_kv_row(KvCacheType::BF16, big, buf.data(), 32u);
+	float dec[32];
+	dequantize_kv_row(KvCacheType::BF16, buf.data(), dec, 32u);
+	CHECK(std::isfinite(dec[0]) && std::fabs(dec[0] - 100000.0f) < 512.0f &&
+	      std::isfinite(dec[1]) && std::fabs(dec[1] + 120000.0f) < 512.0f,
+	      "BF16 preserves large dynamic range");
+
+	/* 3. F8_E4M3 saturates >448 and +/-Inf, maps NaN -> 0.0, preserves min subnormal */
+	float edge[32] = {};
+	edge[0] = 500.0f;
+	edge[1] = -999.0f;
+	edge[2] = std::numeric_limits<float>::infinity();
+	edge[3] = -std::numeric_limits<float>::infinity();
+	edge[4] = std::numeric_limits<float>::quiet_NaN();
+	edge[5] = 0.001953125f;
+	buf.resize(kv_row_bytes(KvCacheType::F8_E4M3, 32u));
+	quantize_kv_row(KvCacheType::F8_E4M3, edge, buf.data(), 32u);
+	dequantize_kv_row(KvCacheType::F8_E4M3, buf.data(), dec, 32u);
+	CHECK(dec[0] == 448.0f && dec[1] == -448.0f && dec[2] == 448.0f && dec[3] == -448.0f &&
+	      dec[4] == 0.0f && !std::isnan(dec[4]) && std::fabs(dec[5] - 0.001953125f) < 1e-6f,
+	      "F8_E4M3 edge cases");
+
+	/* 4. Rotated dot/axpy matches explicit dequantize_kv_row across all 7 formats */
+	const KvCacheType all_types[] = {
+		KvCacheType::F16, KvCacheType::Q8_0, KvCacheType::Q4_0,
+		KvCacheType::BF16, KvCacheType::F8_E4M3, KvCacheType::TQ4, KvCacheType::TQ3,
+	};
+	for (KvCacheType t : all_types) {
+		std::vector<uint8_t> row(kv_row_bytes(t, 64u));
+		quantize_kv_row(t, k, row.data(), 64u);
+		float dec64[64];
+		dequantize_kv_row(t, row.data(), dec64, 64u);
+		float ref_dot = 0.0f;
+		for (uint32_t i = 0u; i < 64u; i++)
+			ref_dot += q[i] * dec64[i];
+		const float d_unrot = dot_kv_row(t, row.data(), q, 64u);
+		const float d_rot   = dot_kv_row_rotated(t, row.data(), kv_type_is_rotated(t) ? qr : q, 64u);
+		CHECK(std::fabs(d_unrot - ref_dot) < 1e-3f && std::fabs(d_rot - ref_dot) < 1e-3f,
+		      "dot_kv_row_rotated matches dequantize_kv_row");
+
+		float acc_rot[64] = {};
+		axpy_kv_row_rotated(t, row.data(), 0.75f, acc_rot, 64u);
+		if (kv_type_is_rotated(t))
+			kv_rht32_inverse(acc_rot, 64u);
+		float max_axpy = 0.0f;
+		for (uint32_t i = 0u; i < 64u; i++)
+			max_axpy = std::max(max_axpy, std::fabs(acc_rot[i] - 0.75f * dec64[i]));
+		CHECK(max_axpy < 1e-3f, "axpy_kv_row_rotated + inverse RHT32 matches dequantize_kv_row");
+	}
+
+	/* 5. TQ4 beats Q4_0 MSE on realistic K/V vector with normal channels + outliers */
+	float outlier[64];
+	for (uint32_t i = 0u; i < 64u; i++)
+		outlier[i] = std::sin(static_cast<float>(i) * 0.7f) * 1.2f +
+			     std::cos(static_cast<float>(i) * 1.9f) * 0.8f;
+	outlier[5]  = 12.0f;
+	outlier[19] = -9.5f;
+	outlier[37] = -14.0f;
+	outlier[51] = 10.5f;
+	std::vector<uint8_t> r_q4(kv_row_bytes(KvCacheType::Q4_0, 64u));
+	std::vector<uint8_t> r_tq4(kv_row_bytes(KvCacheType::TQ4, 64u));
+	quantize_kv_row(KvCacheType::Q4_0, outlier, r_q4.data(), 64u);
+	quantize_kv_row(KvCacheType::TQ4, outlier, r_tq4.data(), 64u);
+	float d_q4[64], d_tq4[64];
+	dequantize_kv_row(KvCacheType::Q4_0, r_q4.data(), d_q4, 64u);
+	dequantize_kv_row(KvCacheType::TQ4, r_tq4.data(), d_tq4, 64u);
+	double mse_q4 = 0.0, mse_tq4 = 0.0;
+	for (uint32_t i = 0u; i < 64u; i++) {
+		const double e0 = static_cast<double>(d_q4[i]) - static_cast<double>(outlier[i]);
+		const double e1 = static_cast<double>(d_tq4[i]) - static_cast<double>(outlier[i]);
+		mse_q4  += e0 * e0;
+		mse_tq4 += e1 * e1;
+	}
+	std::printf("  [info] outlier MSE: Q4_0=%.4f TQ4=%.4f (ratio=%.2fx)\n",
+		    mse_q4 / 64.0, mse_tq4 / 64.0, mse_q4 / std::max(mse_tq4, 1e-12));
+	CHECK(mse_tq4 < mse_q4 * 0.65, "TQ4 beats Q4_0 MSE on heavy-outlier vector");
+
+	/* 6. Zero-vector and TQ3 all-32-lanes bit-packing check */
+	float zeros[32] = {};
+	for (KvCacheType t : {KvCacheType::TQ4, KvCacheType::TQ3}) {
+		std::vector<uint8_t> zrow(kv_row_bytes(t, 32u), 0xFFu);
+		quantize_kv_row(t, zeros, zrow.data(), 32u);
+		dequantize_kv_row(t, zrow.data(), dec, 32u);
+		bool all_zero = true;
+		for (uint32_t i = 0u; i < 32u; i++)
+			all_zero &= (dec[i] == 0.0f);
+		CHECK(all_zero, "TQ4/TQ3 zero-vector guard");
+	}
+
+	/* 7. Direct f32_to_fp8_e4m3fn RNE & special-value checks (no FE_INVALID on NaN) */
+	{
+		const float qnan = std::numeric_limits<float>::quiet_NaN();
+		const float inf  = std::numeric_limits<float>::infinity();
+		CHECK(f32_to_fp8_e4m3fn(qnan) == 0x7Fu &&
+		      f32_to_fp8_e4m3fn(-qnan) == 0xFFu,
+		      "f32_to_fp8_e4m3fn preserves signed NaN");
+		CHECK(f32_to_fp8_e4m3fn(inf) == 0x7Eu &&
+		      f32_to_fp8_e4m3fn(-inf) == 0xFEu,
+		      "f32_to_fp8_e4m3fn saturates +/-Inf to +/-448");
+		CHECK(f32_to_fp8_e4m3fn(0.0f) == 0x00u &&
+		      f32_to_fp8_e4m3fn(-0.0f) == 0x80u,
+		      "f32_to_fp8_e4m3fn preserves signed zero");
+		/* Subnormal RNE ties: 1/1024 -> 0, 1.5/512 -> 2, 6.5/512 -> 6, 7.5/512 -> 8 (min normal) */
+		CHECK(f32_to_fp8_e4m3fn(1.0f / 1024.0f) == 0x00u &&
+		      f32_to_fp8_e4m3fn(1.5f / 512.0f) == 0x02u &&
+		      f32_to_fp8_e4m3fn(6.5f / 512.0f) == 0x06u &&
+		      f32_to_fp8_e4m3fn(7.5f / 512.0f) == 0x08u,
+		      "f32_to_fp8_e4m3fn subnormal RNE ties");
+		/* Normal tie to 448 (0x7E) and saturation past 448 */
+		CHECK(f32_to_fp8_e4m3fn(432.0f) == 0x7Eu &&
+		      f32_to_fp8_e4m3fn(464.0f) == 0x7Eu &&
+		      f32_to_fp8_e4m3fn(-464.0f) == 0xFEu,
+		      "f32_to_fp8_e4m3fn normal RNE and saturation ties");
+	}
+
+	/* 8. TQ4/TQ3 large-finite (> 65504) and FLT_MAX inputs stay finite (never encode FP16 +Inf) */
+	{
+		float huge1[32], huge2[32];
+		for (uint32_t i = 0u; i < 32u; i++) {
+			huge1[i] = (i & 1u) ? -120000.0f : 100000.0f;
+			huge2[i] = (i & 1u) ? -std::numeric_limits<float>::max()
+					    : std::numeric_limits<float>::max();
+		}
+		float q_rot[32];
+		for (uint32_t i = 0u; i < 32u; i++)
+			q_rot[i] = (i & 1u) ? -0.5f : 0.5f;
+		for (const float *vec : {huge1, huge2}) {
+			for (KvCacheType t : {KvCacheType::TQ4, KvCacheType::TQ3}) {
+				std::vector<uint8_t> hrow(kv_row_bytes(t, 32u));
+				quantize_kv_row(t, vec, hrow.data(), 32u);
+				const uint16_t d_bits = static_cast<uint16_t>(hrow[0] | (hrow[1] << 8));
+				CHECK(d_bits <= 0x7BFFu, "TQ4/TQ3 scale clamped to finite FP16");
+				dequantize_kv_row(t, hrow.data(), dec, 32u);
+				bool all_fin = true;
+				for (uint32_t i = 0u; i < 32u; i++)
+					all_fin &= std::isfinite(dec[i]);
+				CHECK(all_fin, "TQ4/TQ3 dequant finite on huge inputs");
+				CHECK(std::isfinite(dot_kv_row_rotated(t, hrow.data(), q_rot, 32u)),
+				      "TQ4/TQ3 dot finite on huge inputs");
+				float acc[32] = {};
+				axpy_kv_row_rotated(t, hrow.data(), 0.0f, acc, 32u);
+				bool acc_fin = true;
+				for (uint32_t i = 0u; i < 32u; i++)
+					acc_fin &= std::isfinite(acc[i]);
+				CHECK(acc_fin, "TQ4/TQ3 zero-weight axpy produces no NaN on huge inputs");
+			}
+		}
+	}
+
+	std::printf("[PASS] test_kv_types_extended_metadata_and_codecs\n");
+}
+
+void test_coordinator_recurrent_state_v3_and_codec()
+{
+	class SmallFakeAdapter final : public DeviceStateAdapter {
+	public:
+		size_t                            s_elems = 64u;
+		std::vector<uint8_t>              k_pool;
+		std::vector<uint8_t>              v_pool;
+		std::vector<std::vector<uint8_t>> conv_st;
+		std::vector<std::vector<uint8_t>> delta_s;
+
+		int alloc_device_state(const DeviceStateAllocPlan &plan,
+				       const KvBlockPool & /*initial_pool*/) override
+		{
+			k_pool.assign(plan.k_pool_bytes, 0u);
+			v_pool.assign(plan.v_pool_bytes, 0u);
+			conv_st.assign(plan.max_slots, std::vector<uint8_t>(32u, 0u));
+			delta_s.assign(plan.max_slots,
+				       std::vector<uint8_t>(recurrent_state_bytes(plan.live_state_format, s_elems), 0u));
+			return 0;
+		}
+		void reset_slot_non_kv(uint32_t slot_id, bool /*do_sync*/) override
+		{
+			if (slot_id < conv_st.size()) {
+				std::fill(conv_st[slot_id].begin(), conv_st[slot_id].end(), 0u);
+				std::fill(delta_s[slot_id].begin(), delta_s[slot_id].end(), 0u);
+			}
+		}
+		void reset_all_non_kv() override
+		{
+			for (uint32_t s = 0u; s < conv_st.size(); s++)
+				reset_slot_non_kv(s, false);
+		}
+		int transfer_batch(const StateTransferBatch &batch) override
+		{
+			for (const auto &op : batch.ops) {
+				if (op.kind == StateTransferKind::KvRange) {
+					transfer_kv_range_direct(batch, op, k_pool.data(), v_pool.data());
+				} else if (op.kind == StateTransferKind::AuxSlice) {
+					auto *vec = (op.aux_kind == StateAuxKind::ConvState)
+							    ? &conv_st[op.slot_id]
+							    : &delta_s[op.slot_id];
+					if (!op.host_ptr || op.dev_byte_offset + op.bytes > vec->size())
+						return -EINVAL;
+					if (batch.is_read)
+						std::memcpy(op.host_ptr, vec->data() + op.dev_byte_offset, op.bytes);
+					else
+						std::memcpy(vec->data() + op.dev_byte_offset, op.host_ptr, op.bytes);
+				}
+			}
+			return 0;
+		}
+		void capture_ple_history(uint32_t, uint32_t, std::vector<int32_t> &) const override {}
+		void restore_ple_history(uint32_t, uint32_t, const std::vector<int32_t> &) override {}
+	};
+
+	BackendStateGeometry geom{};
+	geom.magic       = kSnapMagicCpu;
+	geom.layer_start = 0u;
+	geom.layer_end   = 2u;
+	geom.n_kv_heads  = 1u;
+	geom.head_dim    = 32u;
+	geom.layers      = {
+		StateLayerDesc{LayerKind::FullAttention, false, 0u, 0u, 0u, 0u},
+		StateLayerDesc{LayerKind::LinearAttention, false, 0u, 32u, 64u, 0u},
+	};
+
+	SmallFakeAdapter fake;
+	BackendStateCoordinator coord;
+	coord.configure(geom);
+
+	/* Invalid live Q8_0 rejected */
+	CHECK(coord.alloc_state_paged({32u, 2u, 0u, KvCacheType::F16, KvCacheType::F16,
+				       RecurrentStateFormat::Q8_0, RecurrentStateFormat::Q8_0}, fake) == -EINVAL,
+	      "coord rejects Q8_0 live recurrent state");
+
+	/* Non-multiple-of-32 s_elems rejected for cached Q8_0 */
+	BackendStateGeometry bad_geom = geom;
+	bad_geom.layers[1].s_elems = 48u;
+	BackendStateCoordinator bad_coord;
+	bad_coord.configure(bad_geom);
+	CHECK(bad_coord.alloc_state_paged({32u, 2u, 0u, KvCacheType::F16, KvCacheType::F16,
+					   RecurrentStateFormat::Fp32, RecurrentStateFormat::Q8_0}, fake) == -EINVAL,
+	      "coord rejects s_elems%32!=0 with cached Q8_0");
+
+	std::vector<float> ref_s(64u);
+	for (size_t i = 0u; i < 64u; i++)
+		ref_s[i] = std::sin(static_cast<float>(i) * 0.41f) * 3.0f;
+
+	const RecurrentStateFormat lives[2]   = {RecurrentStateFormat::Fp32, RecurrentStateFormat::Bf16};
+	const RecurrentStateFormat cacheds[3] = {RecurrentStateFormat::Fp32, RecurrentStateFormat::Bf16,
+						 RecurrentStateFormat::Q8_0};
+
+	StateSnapshot v2_fp32_snap;
+	for (RecurrentStateFormat live : lives) {
+		for (RecurrentStateFormat cached : cacheds) {
+			CHECK(coord.alloc_state_paged({32u, 2u, 0u, KvCacheType::TQ4, KvCacheType::TQ3,
+						       live, cached}, fake) == 0,
+			      "alloc 6-pair live x cached");
+			CHECK(coord.layer_live_s_bytes(1u) == recurrent_state_bytes(live, 64u) &&
+			      coord.layer_cached_s_bytes(1u) == recurrent_state_bytes(cached, 64u),
+			      "layer live/cached s_bytes exact");
+
+			/* Seed slot 0 delta_s */
+			convert_recurrent_state(RecurrentStateFormat::Fp32,
+						reinterpret_cast<const uint8_t *>(ref_s.data()),
+						live, fake.delta_s[0].data(), 64u);
+			StateSnapshot snap;
+			CHECK(coord.capture_state_snapshot_slot(0u, 0u, 0u, snap, fake) == 0,
+			      "capture recurrent snapshot");
+
+			StateSnapshotHeader hdr{};
+			std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
+			const uint32_t exp_ver = (cached == RecurrentStateFormat::Fp32) ? 2u : 3u;
+			const size_t   exp_hdr = (cached == RecurrentStateFormat::Fp32) ? 40u : 48u;
+			const size_t   exp_len = exp_hdr + 32u + recurrent_state_bytes(cached, 64u);
+			CHECK(hdr.version == exp_ver && snap.payload.size() == exp_len,
+			      "snapshot version and compressed payload size exact");
+			if (live == RecurrentStateFormat::Fp32 && cached == RecurrentStateFormat::Fp32)
+				v2_fp32_snap = snap;
+
+			/* Restore into slot 1 and verify accuracy */
+			CHECK(coord.restore_state_snapshot_slot(1u, snap, 0u, 0u, fake) == 0,
+			      "restore recurrent snapshot into slot 1");
+			std::vector<float> got(64u);
+			convert_recurrent_state(live, fake.delta_s[1].data(),
+						RecurrentStateFormat::Fp32,
+						reinterpret_cast<uint8_t *>(got.data()), 64u);
+			const float tol = (cached == RecurrentStateFormat::Q8_0) ? 0.04f
+					  : ((live == RecurrentStateFormat::Bf16 || cached == RecurrentStateFormat::Bf16)
+						     ? 0.03f
+						     : 0.0f);
+			CHECK(max_abs_diff(got, ref_s) <= tol, "restored recurrent state within precision tolerance");
+
+			/* Truncated v3 / mismatched state_format rejected with zero mutation of slot 1 */
+			if (cached != RecurrentStateFormat::Fp32) {
+				const std::vector<uint8_t> before = fake.delta_s[1];
+				StateSnapshot bad = snap;
+				bad.payload.pop_back();
+				CHECK(coord.restore_state_snapshot_slot(1u, bad, 0u, 0u, fake) == -EINVAL &&
+				      fake.delta_s[1] == before,
+				      "truncated v3 snapshot rejected without mutation");
+
+				StateSnapshot wrong_fmt = snap;
+				StateSnapshotHeaderV3Ext ext{static_cast<uint32_t>(RecurrentStateFormat::Fp32), 0u};
+				std::memcpy(wrong_fmt.payload.data() + sizeof(StateSnapshotHeader), &ext, sizeof(ext));
+				CHECK(coord.restore_state_snapshot_slot(1u, wrong_fmt, 0u, 0u, fake) == -EINVAL &&
+				      fake.delta_s[1] == before,
+				      "mismatched v3 state_format rejected without mutation");
+			}
+		}
+	}
+
+	/* Legacy v2 Fp32 snapshot restores cleanly into live=Bf16, cached=Fp32 */
+	CHECK(coord.alloc_state_paged({32u, 2u, 0u, KvCacheType::TQ4, KvCacheType::TQ3,
+				       RecurrentStateFormat::Bf16, RecurrentStateFormat::Fp32}, fake) == 0 &&
+	      coord.restore_state_snapshot_slot(0u, v2_fp32_snap, 0u, 0u, fake) == 0,
+	      "legacy v2 Fp32 snapshot restores into live Bf16 backend");
+
+
+	/* Odd non-zero seq_len misaligned DeltaS payload offset (50 B/tok * 3 = 150 B, mod 4 == 2) */
+	{
+		for (RecurrentStateFormat live : {RecurrentStateFormat::Bf16, RecurrentStateFormat::Fp32}) {
+			const RecurrentStateFormat cached = (live == RecurrentStateFormat::Bf16)
+								    ? RecurrentStateFormat::Fp32
+								    : RecurrentStateFormat::Bf16;
+			CHECK(coord.alloc_state_paged({32u, 2u, 0u, KvCacheType::F8_E4M3, KvCacheType::TQ4,
+						       live, cached}, fake) == 0,
+			      "alloc asymmetric KV for odd seq_len alignment check");
+			CHECK(coord.ensure_writable_slot_blocks(0u, 0u, 3u) == 0, "reserve 3 tokens slot 0");
+			convert_recurrent_state(RecurrentStateFormat::Fp32,
+						reinterpret_cast<const uint8_t *>(ref_s.data()),
+						live, fake.delta_s[0].data(), 64u);
+			/* Self-copy no-op guard */
+			convert_recurrent_state(live, fake.delta_s[0].data(),
+						live, fake.delta_s[0].data(), 64u);
+			StateSnapshot misaligned_snap;
+			CHECK(coord.capture_state_snapshot_slot(0u, 3u, 0u, misaligned_snap, fake) == 0,
+			      "capture odd seq_len misaligned DeltaS offset");
+			CHECK(coord.restore_state_snapshot_slot(1u, misaligned_snap, 0u, 0u, fake) == 0,
+			      "restore odd seq_len misaligned DeltaS offset");
+			std::vector<float> got(64u);
+			convert_recurrent_state(live, fake.delta_s[1].data(),
+						RecurrentStateFormat::Fp32,
+						reinterpret_cast<uint8_t *>(got.data()), 64u);
+			CHECK(max_abs_diff(got, ref_s) <= 0.03f,
+			      "odd seq_len misaligned Fp32<->Bf16 snapshot round-trip accurate");
+		}
+	}
+
+	/* validate_state_snapshot_header rejects v3 for v2-only / non-recurrent / FP32 callers */
+	{
+		CHECK(coord.alloc_state_paged({32u, 2u, 0u, KvCacheType::TQ4, KvCacheType::TQ3,
+					       RecurrentStateFormat::Bf16, RecurrentStateFormat::Bf16}, fake) == 0,
+		      "alloc v3 bf16");
+		StateSnapshot v3_snap;
+		CHECK(coord.capture_state_snapshot_slot(0u, 0u, 0u, v3_snap, fake) == 0, "capture v3 bf16");
+		StateSnapshotHeader hdr{};
+		uint32_t            copy_seq  = 0u;
+		uint32_t            mtp_copy  = 0u;
+		size_t              hdr_bytes = 0u;
+		/* Null header_bytes_out rejected */
+		CHECK(validate_state_snapshot_header(v3_snap, kSnapMagicCpu, 0u, 2u, false, false, true,
+						     32u, 0u, hdr, copy_seq, mtp_copy, false,
+						     KvCacheType::TQ4, KvCacheType::TQ3,
+						     false, RecurrentStateFormat::Bf16, nullptr) == -EINVAL,
+		      "v3 rejected when header_bytes_out is null");
+		/* Non-recurrent caller rejected */
+		CHECK(validate_state_snapshot_header(v3_snap, kSnapMagicCpu, 0u, 2u, false, false, false,
+						     32u, 0u, hdr, copy_seq, mtp_copy, false,
+						     KvCacheType::TQ4, KvCacheType::TQ3,
+						     false, RecurrentStateFormat::Bf16, &hdr_bytes) == -EINVAL,
+		      "v3 rejected when has_owned_recurrent is false");
+		/* FP32 expected_state_fmt rejected even if extension bytes zeroed */
+		StateSnapshot v3_zero = v3_snap;
+		StateSnapshotHeaderV3Ext zero_ext{0u, 0u};
+		std::memcpy(v3_zero.payload.data() + sizeof(StateSnapshotHeader), &zero_ext, sizeof(zero_ext));
+		CHECK(validate_state_snapshot_header(v3_zero, kSnapMagicCpu, 0u, 2u, false, false, true,
+						     32u, 0u, hdr, copy_seq, mtp_copy, false,
+						     KvCacheType::TQ4, KvCacheType::TQ3,
+						     false, RecurrentStateFormat::Fp32, &hdr_bytes) == -EINVAL,
+		      "v3 rejected when expected_state_fmt is Fp32");
+	}
+	std::printf("[PASS] test_coordinator_recurrent_state_v3_and_codec\n");
+}
+
+void test_cpu_extended_kv_and_live_bf16_recurrent()
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 777u, 64u));
+	GgufFile gguf;
+	std::string err;
+	CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+	ModelConfig cfg;
+	CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+	std::vector<int32_t> prompt(24u);
+	for (uint32_t i = 0u; i < 24u; i++)
+		prompt[i] = static_cast<int32_t>(3u + (i * 7u) % (cfg.vocab_size - 4u));
+	const int32_t dec_toks[3] = {9, 13, 21};
+
+	auto run_combo = [&](KvCacheType kt, KvCacheType vt,
+			     RecurrentStateFormat live_s, RecurrentStateFormat cached_s,
+			     std::vector<float> &out_logits, bool check_snap_and_hist) {
+		auto be = create_cpu_backend();
+		CHECK(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0, "load cpu qwen35");
+		CHECK(be->alloc_state_paged({64u, 2u, 128u, kt, vt, live_s, cached_s}) == 0, "alloc cpu combo");
+		CHECK(be->embed_tokens(prompt.data(), static_cast<uint32_t>(prompt.size())) == 0 &&
+		      be->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, static_cast<uint32_t>(prompt.size())) == 0,
+		      "prefill combo");
+		if (check_snap_and_hist) {
+			StateSnapshot snap;
+			CHECK(be->capture_state_snapshot_slot(0u, static_cast<uint32_t>(prompt.size()), 0u, snap) == 0 &&
+			      be->restore_state_snapshot_slot(1u, snap, static_cast<uint32_t>(prompt.size()), 0u) == 0,
+			      "snapshot capture/restore with compressed recurrent state");
+			/* Exercise history ring commit + snapshot/rollback on slot 0 */
+			CHECK(be->snapshot_recurrent_state() == 0, "snapshot_recurrent_state bf16");
+			CHECK(be->set_recurrent_history_mode(true, 4u) == 0, "enable hist ring bf16");
+			CHECK(be->embed_tokens(dec_toks, 3u) == 0 &&
+			      be->run_layer_range_slot(0u, cfg.n_layers, 0u, 24u, 3u) == 0 &&
+			      be->commit_recurrent_slot(0u) == 0 &&
+			      be->set_recurrent_history_mode(false, 0u) == 0,
+			      "history ring commit slot 0 bf16");
+			CHECK(be->rollback_recurrent_state() == 0, "rollback_recurrent_state bf16");
+		}
+		out_logits.assign(cfg.vocab_size, 0.0f);
+		CHECK(be->embed_tokens(&dec_toks[0], 1u) == 0 &&
+		      be->run_layer_range_slot(0u, cfg.n_layers, 0u, 24u, 1u) == 0 &&
+		      be->final_norm_and_lm_head(1u, true, out_logits.data()) == 0,
+		      "decode combo");
+	};
+
+	std::vector<float> ref_logits;
+	run_combo(KvCacheType::F16, KvCacheType::F16,
+		  RecurrentStateFormat::Fp32, RecurrentStateFormat::Fp32, ref_logits, false);
+
+	const struct Combo {
+		KvCacheType          kt;
+		KvCacheType          vt;
+		RecurrentStateFormat live_s;
+		RecurrentStateFormat cached_s;
+		float                max_diff_tol;
+		bool                 check_snap;
+	} combos[] = {
+		{KvCacheType::BF16,    KvCacheType::BF16,    RecurrentStateFormat::Fp32, RecurrentStateFormat::Fp32, 0.05f, false},
+		{KvCacheType::F8_E4M3, KvCacheType::F8_E4M3, RecurrentStateFormat::Fp32, RecurrentStateFormat::Fp32, 0.10f, false},
+		{KvCacheType::TQ4,     KvCacheType::TQ4,     RecurrentStateFormat::Fp32, RecurrentStateFormat::Fp32, 0.18f, false},
+		{KvCacheType::TQ3,     KvCacheType::TQ3,     RecurrentStateFormat::Fp32, RecurrentStateFormat::Fp32, 0.35f, false},
+		{KvCacheType::Q8_0,    KvCacheType::TQ4,     RecurrentStateFormat::Bf16, RecurrentStateFormat::Q8_0, 0.18f, true},
+		{KvCacheType::F8_E4M3, KvCacheType::TQ3,     RecurrentStateFormat::Bf16, RecurrentStateFormat::Bf16, 0.35f, true},
+	};
+
+	for (const auto &c : combos) {
+		std::vector<float> lg;
+		run_combo(c.kt, c.vt, c.live_s, c.cached_s, lg, c.check_snap);
+		bool all_fin = true;
+		for (float v : lg)
+			all_fin &= std::isfinite(v);
+		const float err_v = max_abs_diff(lg, ref_logits);
+		std::printf("  [info] cpu combo k=%s v=%s live=%s cached=%s max_diff=%.4e (tol=%.4e)\n",
+			    kv_cache_type_name(c.kt), kv_cache_type_name(c.vt),
+			    recurrent_state_format_name(c.live_s),
+			    recurrent_state_format_name(c.cached_s),
+			    err_v, c.max_diff_tol);
+		CHECK(all_fin && err_v <= c.max_diff_tol,
+		      "CPU extended KV + live Bf16/cached Q8_0 logits match F16/Fp32 reference");
+	}
+
+	std::printf("[PASS] test_cpu_extended_kv_and_live_bf16_recurrent\n");
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char **argv)
@@ -3161,6 +3693,9 @@ int main(int argc, char **argv)
 	test_cpu_cow_protection_restore_atomicity_and_alloc_compat();
 	test_backend_defaults_and_snapshot_v2_validation();
 	test_backend_state_coordinator_with_fake_adapter();
+	test_kv_types_extended_metadata_and_codecs();
+	test_coordinator_recurrent_state_v3_and_codec();
+	test_cpu_extended_kv_and_live_bf16_recurrent();
 
 	if (!cpu_only) {
 		macrdna_metal_ctx_t *mctx = nullptr;

@@ -649,6 +649,12 @@ void test_rejections()
 	kv.kv_type_k = static_cast<KvCacheType>(7u);
 	CHECK(be->alloc_state_paged(kv) == -EINVAL, "unknown KV type is rejected");
 	kv.kv_type_k = KvCacheType::F16;
+	kv.live_state_format = RecurrentStateFormat::Q8_0;
+	CHECK(be->alloc_state_paged(kv) == -EINVAL, "invalid live recurrent format is rejected");
+	kv.live_state_format = RecurrentStateFormat::Fp32;
+	kv.cached_state_format = static_cast<RecurrentStateFormat>(99u);
+	CHECK(be->alloc_state_paged(kv) == -EINVAL, "unknown cached recurrent format is rejected");
+	kv.cached_state_format = RecurrentStateFormat::Fp32;
 	CHECK(be->alloc_state_paged(kv) == 0, "F16 KV");
 	const int32_t tok0 = 3;
 	CHECK(be->embed_tokens(&tok0, 1u) == 0, "embed on partial primary");
@@ -2115,6 +2121,11 @@ void test_quantized_kv_tracks_f16()
 		{"q8_0", KvCacheType::Q8_0, KvCacheType::Q8_0, 0.08, 0.90},
 		{"k=q8_0 v=q4_0", KvCacheType::Q8_0, KvCacheType::Q4_0, 0.65, 0.40},
 		{"q4_0", KvCacheType::Q4_0, KvCacheType::Q4_0, 0.65, 0.40},
+		{"bf16", KvCacheType::BF16, KvCacheType::BF16, 0.05, 0.95},
+		{"f8_e4m3", KvCacheType::F8_E4M3, KvCacheType::F8_E4M3, 0.25, 0.70},
+		{"tq4", KvCacheType::TQ4, KvCacheType::TQ4, 0.55, 0.45},
+		{"tq3", KvCacheType::TQ3, KvCacheType::TQ3, 0.85, 0.25},
+		{"k=q8_0 v=tq4", KvCacheType::Q8_0, KvCacheType::TQ4, 0.45, 0.55},
 	};
 	constexpr size_t kCases = sizeof(cases) / sizeof(cases[0]);
 	constexpr uint32_t kSeedCount = 6u, kTokens = 13u;

@@ -860,7 +860,9 @@ public:
 	{
 		if (!model_loaded_)
 			return -EINVAL;
-		if (kv.max_seq_len == 0u || kv.max_slots == 0u || kv.max_slots > kMaxBatchSlots)
+		if (kv.max_seq_len == 0u || kv.max_slots == 0u || kv.max_slots > kMaxBatchSlots ||
+		    !recurrent_state_format_is_valid_live(kv.live_state_format) ||
+		    !recurrent_state_format_is_valid_cached(kv.cached_state_format))
 			return -EINVAL;
 
 		/* Configure aside: a rejected request (a KV type the head dimension cannot hold) keeps the current state and graphs. */
@@ -869,6 +871,8 @@ public:
 			const int crc = fresh.configure(cfg_, schedule_, layer_start_, layer_end_, kv);
 			if (crc != 0)
 				return crc;
+			if (kv.kv_type_k > KvCacheType::Q4_0 || kv.kv_type_v > KvCacheType::Q4_0)
+				return -ENOTSUP;
 		}
 		int rc = bind_thread();
 		if (rc != 0)

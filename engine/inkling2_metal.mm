@@ -625,7 +625,9 @@ public:
 	{
 		if (schedule_.empty())
 			return -EINVAL;
-		if (kv.max_seq_len == 0u || kv.max_slots == 0u || kv.max_slots > kMaxBatchSlots)
+		if (kv.max_seq_len == 0u || kv.max_slots == 0u || kv.max_slots > kMaxBatchSlots ||
+		    !recurrent_state_format_is_valid_live(kv.live_state_format) ||
+		    !recurrent_state_format_is_valid_cached(kv.cached_state_format))
 			return -EINVAL;
 
 		(void)sync();
@@ -643,7 +645,8 @@ public:
 		int rc = fresh.configure(cfg_, schedule_, layer_start_, layer_end_, kv);
 		if (rc != 0)
 			return rc;
-
+		if (kv.kv_type_k > KvCacheType::Q4_0 || kv.kv_type_v > KvCacheType::Q4_0)
+			return -ENOTSUP;
 		const size_t conv_bytes = fresh.conv_bytes();
 		@autoreleasepool {
 			clear_state();

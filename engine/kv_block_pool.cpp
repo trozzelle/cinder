@@ -8,6 +8,7 @@
 #include "kv_block_pool.h"
 #include "backend.h"
 #include "ggml_dequant.h"
+#include "quant_format.h"
 
 #include <algorithm>
 #include <cmath>
@@ -25,7 +26,102 @@ inline uint64_t splitmix64(uint64_t x)
 	return x ^ (x >> 31);
 }
 
+inline uint8_t kv_f32_to_fp8_e4m3fn(float v)
+{
+	if (std::isnan(v))
+		return 0x00u;
+	return f32_to_fp8_e4m3fn(v);
+}
+
+inline void fwht32_inplace(float v[32])
+{
+	for (uint32_t len = 1u; len < 32u; len <<= 1) {
+		const uint32_t step = len << 1;
+		for (uint32_t i = 0u; i < 32u; i += step) {
+			for (uint32_t j = 0u; j < len; j++) {
+				const float a = v[i + j];
+				const float b = v[i + j + len];
+				v[i + j]       = a + b;
+				v[i + j + len] = a - b;
+			}
+		}
+	}
+	for (uint32_t j = 0u; j < 32u; j++)
+		v[j] *= kTq32InvSqrt;
+}
+
+inline void rht32_forward_block(float v[32])
+{
+	for (uint32_t j = 0u; j < 32u; j++) {
+		if (((kTq32SignMask >> j) & 1u) != 0u)
+			v[j] = -v[j];
+	}
+	fwht32_inplace(v);
+}
+
+inline void rht32_inverse_block(float v[32])
+{
+	fwht32_inplace(v);
+	for (uint32_t j = 0u; j < 32u; j++) {
+		if (((kTq32SignMask >> j) & 1u) != 0u)
+			v[j] = -v[j];
+	}
+}
+
+inline uint8_t tq4_quant_idx(float z)
+{
+	const float az = std::fabs(z);
+	uint8_t mag = 0u;
+	if (az < 1.09930f) {
+		if (az < 0.52245f)
+			mag = (az < 0.25825f) ? 0u : 1u;
+		else
+			mag = (az < 0.79960f) ? 2u : 3u;
+	} else {
+		if (az < 1.84350f)
+			mag = (az < 1.43710f) ? 4u : 5u;
+		else
+			mag = (az < 2.40080f) ? 6u : 7u;
+	}
+	return (z < 0.0f) ? static_cast<uint8_t>(7u - mag) : static_cast<uint8_t>(8u + mag);
+}
+
+inline uint8_t tq3_quant_idx(float z)
+{
+	const float az = std::fabs(z);
+	uint8_t mag = 0u;
+	if (az < 1.04995f)
+		mag = (az < 0.50055f) ? 0u : 1u;
+	else
+		mag = (az < 1.74790f) ? 2u : 3u;
+	return (z < 0.0f) ? static_cast<uint8_t>(3u - mag) : static_cast<uint8_t>(4u + mag);
+}
+
+inline uint8_t tq3_unpack_idx(const uint8_t *qs, uint32_t j)
+{
+	const uint32_t bit = j * 3u;
+	const uint32_t bi  = bit >> 3;
+	const uint32_t sh  = bit & 7u;
+	const uint32_t pair = static_cast<uint32_t>(qs[bi]) |
+			      ((bi + 1u < 12u) ? (static_cast<uint32_t>(qs[bi + 1u]) << 8) : 0u);
+	return static_cast<uint8_t>((pair >> sh) & 7u);
+}
+
 } /* anonymous namespace */
+
+void kv_rht32_forward(float *v, uint32_t n)
+{
+	const uint32_t ng = n / 32u;
+	for (uint32_t g = 0u; g < ng; g++)
+		rht32_forward_block(v + static_cast<size_t>(g) * 32u);
+}
+
+void kv_rht32_inverse(float *v, uint32_t n)
+{
+	const uint32_t ng = n / 32u;
+	for (uint32_t g = 0u; g < ng; g++)
+		rht32_inverse_block(v + static_cast<size_t>(g) * 32u);
+}
 
 void quantize_kv_row(KvCacheType t, const float *src, uint8_t *dst, uint32_t hd)
 {
@@ -33,6 +129,16 @@ void quantize_kv_row(KvCacheType t, const float *src, uint8_t *dst, uint32_t hd)
 	case KvCacheType::F16:
 		for (uint32_t i = 0u; i < hd; i++)
 			write_u16_le(dst + static_cast<size_t>(i) * 2u, f32_to_f16(src[i]));
+		return;
+
+	case KvCacheType::BF16:
+		for (uint32_t i = 0u; i < hd; i++)
+			write_u16_le(dst + static_cast<size_t>(i) * 2u, f32_to_bf16(src[i]));
+		return;
+
+	case KvCacheType::F8_E4M3:
+		for (uint32_t i = 0u; i < hd; i++)
+			dst[i] = kv_f32_to_fp8_e4m3fn(src[i]);
 		return;
 
 	case KvCacheType::Q8_0: {
@@ -93,16 +199,173 @@ void quantize_kv_row(KvCacheType t, const float *src, uint8_t *dst, uint32_t hd)
 		}
 		return;
 	}
+
+	case KvCacheType::TQ4: {
+		const uint32_t ng = hd / 32u;
+		for (uint32_t g = 0u; g < ng; g++) {
+			float y[32];
+			for (uint32_t j = 0u; j < 32u; j++) {
+				const float v = src[static_cast<size_t>(g) * 32u + j];
+				y[j] = std::isfinite(v) ? v : 0.0f;
+			}
+			rht32_forward_block(y);
+			float sum_sq = 0.0f;
+			for (uint32_t j = 0u; j < 32u; j++) {
+				if (!std::isfinite(y[j]))
+					y[j] = 0.0f;
+				sum_sq += y[j] * y[j];
+			}
+			const float    sigma  = std::sqrt(sum_sq * (1.0f / 32.0f));
+			const uint16_t d_bits = std::isnan(sigma) ? 0u
+						: (!(sigma < 65504.0f) ? 0x7BFFu : f32_to_f16(sigma));
+			const float    d      = f16_to_f32(d_bits);
+			const float    id     = (d >= 1e-30f) ? (1.0f / d) : 0.0f;
+			uint8_t *blk = dst + static_cast<size_t>(g) * 18u;
+			write_u16_le(blk, d_bits);
+			uint8_t *qs = blk + 2u;
+			for (uint32_t j = 0u; j < 16u; j++) {
+				const uint8_t lo = tq4_quant_idx(y[j] * id);
+				const uint8_t hi = tq4_quant_idx(y[j + 16u] * id);
+				qs[j] = static_cast<uint8_t>((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
+			}
+		}
+		return;
+	}
+
+	case KvCacheType::TQ3: {
+		const uint32_t ng = hd / 32u;
+		for (uint32_t g = 0u; g < ng; g++) {
+			float y[32];
+			for (uint32_t j = 0u; j < 32u; j++) {
+				const float v = src[static_cast<size_t>(g) * 32u + j];
+				y[j] = std::isfinite(v) ? v : 0.0f;
+			}
+			rht32_forward_block(y);
+			float sum_sq = 0.0f;
+			for (uint32_t j = 0u; j < 32u; j++) {
+				if (!std::isfinite(y[j]))
+					y[j] = 0.0f;
+				sum_sq += y[j] * y[j];
+			}
+			const float    sigma  = std::sqrt(sum_sq * (1.0f / 32.0f));
+			const uint16_t d_bits = std::isnan(sigma) ? 0u
+						: (!(sigma < 65504.0f) ? 0x7BFFu : f32_to_f16(sigma));
+			const float    d      = f16_to_f32(d_bits);
+			const float    id     = (d >= 1e-30f) ? (1.0f / d) : 0.0f;
+			uint8_t *blk = dst + static_cast<size_t>(g) * 14u;
+			write_u16_le(blk, d_bits);
+			uint8_t *qs = blk + 2u;
+			std::memset(qs, 0, 12u);
+			for (uint32_t j = 0u; j < 32u; j++) {
+				const uint32_t idx = tq3_quant_idx(y[j] * id);
+				const uint32_t bit = j * 3u;
+				const uint32_t bi  = bit >> 3;
+				const uint32_t sh  = bit & 7u;
+				qs[bi] = static_cast<uint8_t>(qs[bi] | ((idx << sh) & 0xFFu));
+				if (sh > 5u)
+					qs[bi + 1u] = static_cast<uint8_t>(qs[bi + 1u] | (idx >> (8u - sh)));
+			}
+		}
+		return;
+	}
 	}
 }
 
-float dot_kv_row(KvCacheType t, const uint8_t *row, const float *q, uint32_t hd)
+void dequantize_kv_row(KvCacheType t, const uint8_t *row, float *dst, uint32_t hd)
+{
+	switch (t) {
+	case KvCacheType::F16:
+		for (uint32_t i = 0u; i < hd; i++)
+			dst[i] = f16_to_f32(read_u16_le(row + static_cast<size_t>(i) * 2u));
+		return;
+
+	case KvCacheType::BF16:
+		for (uint32_t i = 0u; i < hd; i++)
+			dst[i] = bf16_to_f32(read_u16_le(row + static_cast<size_t>(i) * 2u));
+		return;
+
+	case KvCacheType::F8_E4M3:
+		for (uint32_t i = 0u; i < hd; i++)
+			dst[i] = fp8_e4m3fn_to_f32(row[i]);
+		return;
+
+	case KvCacheType::Q8_0: {
+		const uint32_t ng = hd / 32u;
+		for (uint32_t g = 0u; g < ng; g++) {
+			const uint8_t *blk = row + static_cast<size_t>(g) * 34u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const auto *qs = reinterpret_cast<const int8_t *>(blk + 2u);
+			float *out = dst + static_cast<size_t>(g) * 32u;
+			for (uint32_t j = 0u; j < 32u; j++)
+				out[j] = d * static_cast<float>(qs[j]);
+		}
+		return;
+	}
+
+	case KvCacheType::Q4_0: {
+		const uint32_t ng = hd / 32u;
+		for (uint32_t g = 0u; g < ng; g++) {
+			const uint8_t *blk = row + static_cast<size_t>(g) * 18u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const uint8_t *qs = blk + 2u;
+			float *out = dst + static_cast<size_t>(g) * 32u;
+			for (uint32_t j = 0u; j < 16u; j++) {
+				out[j]       = d * static_cast<float>(static_cast<int>(qs[j] & 0x0Fu) - 8);
+				out[j + 16u] = d * static_cast<float>(static_cast<int>(qs[j] >> 4) - 8);
+			}
+		}
+		return;
+	}
+
+	case KvCacheType::TQ4: {
+		const uint32_t ng = hd / 32u;
+		for (uint32_t g = 0u; g < ng; g++) {
+			const uint8_t *blk = row + static_cast<size_t>(g) * 18u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const uint8_t *qs = blk + 2u;
+			float *out = dst + static_cast<size_t>(g) * 32u;
+			for (uint32_t j = 0u; j < 16u; j++) {
+				out[j]       = d * kTq4Centroids[qs[j] & 0x0Fu];
+				out[j + 16u] = d * kTq4Centroids[qs[j] >> 4];
+			}
+			rht32_inverse_block(out);
+		}
+		return;
+	}
+
+	case KvCacheType::TQ3: {
+		const uint32_t ng = hd / 32u;
+		for (uint32_t g = 0u; g < ng; g++) {
+			const uint8_t *blk = row + static_cast<size_t>(g) * 14u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const uint8_t *qs = blk + 2u;
+			float *out = dst + static_cast<size_t>(g) * 32u;
+			for (uint32_t j = 0u; j < 32u; j++)
+				out[j] = d * kTq3Centroids[tq3_unpack_idx(qs, j)];
+			rht32_inverse_block(out);
+		}
+		return;
+	}
+	}
+}
+
+float dot_kv_row_rotated(KvCacheType t, const uint8_t *row, const float *q_rot, uint32_t hd)
 {
 	float sum = 0.0f;
 	switch (t) {
 	case KvCacheType::F16:
 		for (uint32_t i = 0u; i < hd; i++)
-			sum += q[i] * f16_to_f32(read_u16_le(row + static_cast<size_t>(i) * 2u));
+			sum += q_rot[i] * f16_to_f32(read_u16_le(row + static_cast<size_t>(i) * 2u));
+		return sum;
+
+	case KvCacheType::BF16:
+		for (uint32_t i = 0u; i < hd; i++)
+			sum += q_rot[i] * bf16_to_f32(read_u16_le(row + static_cast<size_t>(i) * 2u));
+		return sum;
+
+	case KvCacheType::F8_E4M3:
+		for (uint32_t i = 0u; i < hd; i++)
+			sum += q_rot[i] * fp8_e4m3fn_to_f32(row[i]);
 		return sum;
 
 	case KvCacheType::Q8_0: {
@@ -111,7 +374,7 @@ float dot_kv_row(KvCacheType t, const uint8_t *row, const float *q, uint32_t hd)
 			const uint8_t *blk = row + static_cast<size_t>(g) * 34u;
 			const float d = f16_to_f32(read_u16_le(blk));
 			const auto *qs = reinterpret_cast<const int8_t *>(blk + 2u);
-			const float *qg = q + static_cast<size_t>(g) * 32u;
+			const float *qg = q_rot + static_cast<size_t>(g) * 32u;
 			float bsum = 0.0f;
 			for (uint32_t j = 0u; j < 32u; j++)
 				bsum += qg[j] * static_cast<float>(qs[j]);
@@ -126,7 +389,7 @@ float dot_kv_row(KvCacheType t, const uint8_t *row, const float *q, uint32_t hd)
 			const uint8_t *blk = row + static_cast<size_t>(g) * 18u;
 			const float d = f16_to_f32(read_u16_le(blk));
 			const uint8_t *qs = blk + 2u;
-			const float *qg = q + static_cast<size_t>(g) * 32u;
+			const float *qg = q_rot + static_cast<size_t>(g) * 32u;
 			float bsum = 0.0f;
 			for (uint32_t j = 0u; j < 16u; j++) {
 				const int q0 = static_cast<int>(qs[j] & 0x0Fu) - 8;
@@ -138,16 +401,58 @@ float dot_kv_row(KvCacheType t, const uint8_t *row, const float *q, uint32_t hd)
 		}
 		return sum;
 	}
+
+	case KvCacheType::TQ4: {
+		const uint32_t ng = hd / 32u;
+		for (uint32_t g = 0u; g < ng; g++) {
+			const uint8_t *blk = row + static_cast<size_t>(g) * 18u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const uint8_t *qs = blk + 2u;
+			const float *qg = q_rot + static_cast<size_t>(g) * 32u;
+			float bsum = 0.0f;
+			for (uint32_t j = 0u; j < 16u; j++) {
+				bsum += qg[j] * kTq4Centroids[qs[j] & 0x0Fu] +
+					qg[j + 16u] * kTq4Centroids[qs[j] >> 4];
+			}
+			sum += d * bsum;
+		}
+		return sum;
+	}
+
+	case KvCacheType::TQ3: {
+		const uint32_t ng = hd / 32u;
+		for (uint32_t g = 0u; g < ng; g++) {
+			const uint8_t *blk = row + static_cast<size_t>(g) * 14u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const uint8_t *qs = blk + 2u;
+			const float *qg = q_rot + static_cast<size_t>(g) * 32u;
+			float bsum = 0.0f;
+			for (uint32_t j = 0u; j < 32u; j++)
+				bsum += qg[j] * kTq3Centroids[tq3_unpack_idx(qs, j)];
+			sum += d * bsum;
+		}
+		return sum;
+	}
 	}
 	return 0.0f;
 }
 
-void axpy_kv_row(KvCacheType t, const uint8_t *row, float w, float *acc, uint32_t hd)
+void axpy_kv_row_rotated(KvCacheType t, const uint8_t *row, float w, float *acc_rot, uint32_t hd)
 {
 	switch (t) {
 	case KvCacheType::F16:
 		for (uint32_t i = 0u; i < hd; i++)
-			acc[i] += w * f16_to_f32(read_u16_le(row + static_cast<size_t>(i) * 2u));
+			acc_rot[i] += w * f16_to_f32(read_u16_le(row + static_cast<size_t>(i) * 2u));
+		return;
+
+	case KvCacheType::BF16:
+		for (uint32_t i = 0u; i < hd; i++)
+			acc_rot[i] += w * bf16_to_f32(read_u16_le(row + static_cast<size_t>(i) * 2u));
+		return;
+
+	case KvCacheType::F8_E4M3:
+		for (uint32_t i = 0u; i < hd; i++)
+			acc_rot[i] += w * fp8_e4m3fn_to_f32(row[i]);
 		return;
 
 	case KvCacheType::Q8_0: {
@@ -156,7 +461,7 @@ void axpy_kv_row(KvCacheType t, const uint8_t *row, float w, float *acc, uint32_
 			const uint8_t *blk = row + static_cast<size_t>(g) * 34u;
 			const float wd = w * f16_to_f32(read_u16_le(blk));
 			const auto *qs = reinterpret_cast<const int8_t *>(blk + 2u);
-			float *ag = acc + static_cast<size_t>(g) * 32u;
+			float *ag = acc_rot + static_cast<size_t>(g) * 32u;
 			for (uint32_t j = 0u; j < 32u; j++)
 				ag[j] += wd * static_cast<float>(qs[j]);
 		}
@@ -169,7 +474,7 @@ void axpy_kv_row(KvCacheType t, const uint8_t *row, float w, float *acc, uint32_
 			const uint8_t *blk = row + static_cast<size_t>(g) * 18u;
 			const float wd = w * f16_to_f32(read_u16_le(blk));
 			const uint8_t *qs = blk + 2u;
-			float *ag = acc + static_cast<size_t>(g) * 32u;
+			float *ag = acc_rot + static_cast<size_t>(g) * 32u;
 			for (uint32_t j = 0u; j < 16u; j++) {
 				const int q0 = static_cast<int>(qs[j] & 0x0Fu) - 8;
 				const int q1 = static_cast<int>(qs[j] >> 4) - 8;
@@ -179,9 +484,69 @@ void axpy_kv_row(KvCacheType t, const uint8_t *row, float w, float *acc, uint32_
 		}
 		return;
 	}
+
+	case KvCacheType::TQ4: {
+		const uint32_t ng = hd / 32u;
+		for (uint32_t g = 0u; g < ng; g++) {
+			const uint8_t *blk = row + static_cast<size_t>(g) * 18u;
+			const float wd = w * f16_to_f32(read_u16_le(blk));
+			const uint8_t *qs = blk + 2u;
+			float *ag = acc_rot + static_cast<size_t>(g) * 32u;
+			for (uint32_t j = 0u; j < 16u; j++) {
+				ag[j]       += wd * kTq4Centroids[qs[j] & 0x0Fu];
+				ag[j + 16u] += wd * kTq4Centroids[qs[j] >> 4];
+			}
+		}
+		return;
+	}
+
+	case KvCacheType::TQ3: {
+		const uint32_t ng = hd / 32u;
+		for (uint32_t g = 0u; g < ng; g++) {
+			const uint8_t *blk = row + static_cast<size_t>(g) * 14u;
+			const float wd = w * f16_to_f32(read_u16_le(blk));
+			const uint8_t *qs = blk + 2u;
+			float *ag = acc_rot + static_cast<size_t>(g) * 32u;
+			for (uint32_t j = 0u; j < 32u; j++)
+				ag[j] += wd * kTq3Centroids[tq3_unpack_idx(qs, j)];
+		}
+		return;
+	}
 	}
 }
 
+float dot_kv_row(KvCacheType t, const uint8_t *row, const float *q, uint32_t hd)
+{
+	if (!kv_type_is_rotated(t))
+		return dot_kv_row_rotated(t, row, q, hd);
+	float sum = 0.0f;
+	const uint32_t ng = hd / 32u;
+	const size_t blk_bytes = (t == KvCacheType::TQ4) ? 18u : 14u;
+	for (uint32_t g = 0u; g < ng; g++) {
+		float qr[32];
+		std::memcpy(qr, q + static_cast<size_t>(g) * 32u, sizeof(qr));
+		rht32_forward_block(qr);
+		sum += dot_kv_row_rotated(t, row + static_cast<size_t>(g) * blk_bytes, qr, 32u);
+	}
+	return sum;
+}
+
+void axpy_kv_row(KvCacheType t, const uint8_t *row, float w, float *acc, uint32_t hd)
+{
+	if (!kv_type_is_rotated(t)) {
+		axpy_kv_row_rotated(t, row, w, acc, hd);
+		return;
+	}
+	const uint32_t ng = hd / 32u;
+	const size_t blk_bytes = (t == KvCacheType::TQ4) ? 18u : 14u;
+	for (uint32_t g = 0u; g < ng; g++) {
+		float dec[32];
+		dequantize_kv_row(t, row + static_cast<size_t>(g) * blk_bytes, dec, 32u);
+		float *ag = acc + static_cast<size_t>(g) * 32u;
+		for (uint32_t j = 0u; j < 32u; j++)
+			ag[j] += w * dec[j];
+	}
+}
 uint64_t hash_kv_block(uint64_t parent_hash, const int32_t *tokens_16)
 {
 	uint64_t h = splitmix64(parent_hash ^ kKvHashSeed);

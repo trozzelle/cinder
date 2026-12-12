@@ -220,20 +220,20 @@ struct CpuLayerState {
 	std::vector<float> dsa_pool;        /* [max_seq_len / kpool + 1][head_dim] */
 	uint32_t           dsa_pooled = 0u; /* leading complete blocks of dsa_pool that are current */
 
-	/* LinearAttention FP32 rolling conv1d + DeltaNet S state */
-	std::vector<float> conv_state;      /* [ssm_qkv_dim, ssm_conv_kernel - 1] */
-	std::vector<float> delta_s;         /* [ssm_val_heads, ssm_key_dim, ssm_val_dim] */
-	std::vector<float> snap_conv_state;
-	std::vector<float> snap_delta_s;
+	/* LinearAttention / KDA rolling conv1d (FP32) + DeltaNet/KDA S state (FP32 or BF16 bytes) */
+	std::vector<float>   conv_state;      /* [ssm_qkv_dim, ssm_conv_kernel - 1] */
+	std::vector<uint8_t> delta_s;         /* recurrent_state_bytes(live_fmt, s_elems) */
+	std::vector<float>   snap_conv_state;
+	std::vector<uint8_t> snap_delta_s;
 
 	/* PLE dilated causal conv1d rolling state */
 	std::vector<float> ple_conv_state;      /* [hc_dim, (ple_conv_kernel - 1) * ple_ngram_size] */
 	std::vector<float> snap_ple_conv_state;
 
 	/* Zero-replay per-token recurrent state ring (K + 1 slots) */
-	std::vector<std::vector<float>> hist_conv_state;
-	std::vector<std::vector<float>> hist_delta_s;
-	std::vector<std::vector<float>> hist_ple_conv;
+	std::vector<std::vector<float>>   hist_conv_state;
+	std::vector<std::vector<uint8_t>> hist_delta_s;
+	std::vector<std::vector<float>>   hist_ple_conv;
 	uint32_t hist_ssm_cursor = 0u;
 	uint32_t hist_ple_cursor = 0u;
 };
@@ -373,10 +373,10 @@ public:
 					ld.qsa_kpool = lw.qsa_kpool;
 					if (lw.kind == LayerKind::LinearAttention) {
 						ld.conv_bytes = conv_b;
-						ld.s_bytes    = s_b;
+						ld.s_elems    = s_b / sizeof(float);
 					} else if (lw.kind == LayerKind::KdaLinearAttention) {
 						ld.conv_bytes = cfg_.glm5.kda.conv_state_elems() * sizeof(float);
-						ld.s_bytes    = cfg_.glm5.kda.delta_state_elems() * sizeof(float);
+						ld.s_elems    = cfg_.glm5.kda.delta_state_elems();
 					} else if (lw.kind == LayerKind::DsaMla) {
 						ld.dsa_idx_dim = cfg_.glm5.dsa.head_dim;
 					}
@@ -518,7 +518,7 @@ public:
 			}
 			if (layer_kind_is_recurrent(layers_[idx].kind)) {
 				st.hist_conv_state.assign(max_slots, std::vector<float>(st.conv_state.size(), 0.0f));
-				st.hist_delta_s.assign(max_slots, std::vector<float>(st.delta_s.size(), 0.0f));
+				st.hist_delta_s.assign(max_slots, std::vector<uint8_t>(st.delta_s.size(), 0u));
 			}
 			if (layers_[idx].has_ple) {
 				st.hist_ple_conv.assign(max_slots, std::vector<float>(st.ple_conv_state.size(), 0.0f));
@@ -2068,13 +2068,14 @@ private:
 			if (!experts_only_) {
 				for (size_t idx = 0; idx < layers_.size(); idx++)
 					alloc_layer_state(layers_[idx], slot_states_[s][idx],
-							  max_seq_len_, s == 0u, false);
+							  max_seq_len_, s == 0u, false,
+							  plan.live_state_format);
 			}
 		}
 
 		if (has_mtp_)
-			alloc_layer_state(mtp_layer_, mtp_state_, max_seq_len_, false, true);
-
+			alloc_layer_state(mtp_layer_, mtp_state_, max_seq_len_, false, true,
+					  plan.live_state_format);
 		if (recurrent_history_enabled_ && recurrent_history_slots_ > 0u)
 			(void)set_recurrent_history_mode(true, recurrent_history_slots_);
 
@@ -2144,8 +2145,8 @@ private:
 						dev_cap = st.conv_state.size() * sizeof(float);
 						break;
 					case StateAuxKind::DeltaS:
-						dev_ptr = reinterpret_cast<uint8_t *>(st.delta_s.data());
-						dev_cap = st.delta_s.size() * sizeof(float);
+						dev_ptr = st.delta_s.data();
+						dev_cap = st.delta_s.size();
 						break;
 					case StateAuxKind::PleConv:
 						dev_ptr = reinterpret_cast<uint8_t *>(st.ple_conv_state.data());
@@ -3178,7 +3179,8 @@ private:
 			       CpuLayerState &st,
 			       uint32_t max_seq,
 			       bool alloc_snapshots,
-			       bool alloc_contiguous_kv) const
+			       bool alloc_contiguous_kv,
+			       RecurrentStateFormat live_state_fmt = RecurrentStateFormat::Fp32) const
 	{
 		if (layer_kind_has_kv(lw.kind)) {
 			if (alloc_contiguous_kv) {
@@ -3216,11 +3218,12 @@ private:
 			const size_t s_elems = kda ? cfg_.glm5.kda.delta_state_elems()
 						   : static_cast<size_t>(cfg_.ssm_val_heads) *
 							     cfg_.ssm_key_dim * cfg_.ssm_val_dim;
+			const size_t s_bytes = recurrent_state_bytes(live_state_fmt, s_elems);
 			st.conv_state.assign(conv_elems, 0.0f);
-			st.delta_s.assign(s_elems, 0.0f);
+			st.delta_s.assign(s_bytes, 0u);
 			if (alloc_snapshots) {
 				st.snap_conv_state.assign(conv_elems, 0.0f);
-				st.snap_delta_s.assign(s_elems, 0.0f);
+				st.snap_delta_s.assign(s_bytes, 0u);
 			} else {
 				st.snap_conv_state.clear();
 				st.snap_delta_s.clear();
@@ -3253,9 +3256,9 @@ private:
 		std::fill(st.dsa_pool.begin(), st.dsa_pool.end(), 0.0f);
 		st.dsa_pooled = 0u;
 		std::fill(st.conv_state.begin(), st.conv_state.end(), 0.0f);
-		std::fill(st.delta_s.begin(), st.delta_s.end(), 0.0f);
+		std::fill(st.delta_s.begin(), st.delta_s.end(), uint8_t{0});
 		std::fill(st.snap_conv_state.begin(), st.snap_conv_state.end(), 0.0f);
-		std::fill(st.snap_delta_s.begin(), st.snap_delta_s.end(), 0.0f);
+		std::fill(st.snap_delta_s.begin(), st.snap_delta_s.end(), uint8_t{0});
 		std::fill(st.ple_conv_state.begin(), st.ple_conv_state.end(), 0.0f);
 		std::fill(st.snap_ple_conv_state.begin(), st.snap_ple_conv_state.end(), 0.0f);
 		st.hist_ssm_cursor = 0u;
@@ -3793,7 +3796,7 @@ private:
 			if (phys_blk == kInvalidKvBlock)
 				return -EINVAL;
 			const uint64_t k_off = kv_pool_row_offset(phys_blk, 0u, s & (kKvBlockSize - 1u), 1u, k_rb);
-			axpy_kv_row(kv_tk, pk.k_pool.data() + k_off, 1.0f, latent.data() + static_cast<size_t>(s) * row, row);
+			dequantize_kv_row(kv_tk, pk.k_pool.data() + k_off, latent.data() + static_cast<size_t>(s) * row, row);
 		}
 		return 0;
 	}
@@ -4030,7 +4033,10 @@ private:
 		const KdaParams &kp = cfg_.glm5.kda;
 		const uint32_t W = kp.width(), H = kp.num_heads, hd = kp.head_dim, K = kp.conv_kernel;
 		const size_t   hist = kp.conv_hist();
-		if (st.conv_state.size() != kp.conv_state_elems() || st.delta_s.size() != kp.delta_state_elems())
+		const RecurrentStateFormat s_fmt = state_coord_.live_state_format();
+		const size_t   s_elems = kp.delta_state_elems();
+		if (st.conv_state.size() != kp.conv_state_elems() ||
+		    st.delta_s.size() != recurrent_state_bytes(s_fmt, s_elems))
 			return -EINVAL;
 
 		std::vector<float> raw[3];
@@ -4067,6 +4073,19 @@ private:
 		const float q_scale = 1.0f / std::sqrt(static_cast<float>(hd));
 		std::vector<float> y(static_cast<size_t>(n_tokens) * W);
 
+		const bool s_is_bf16 = (s_fmt == RecurrentStateFormat::Bf16);
+		std::vector<float> s_f32_buf;
+		float *s_ptr = nullptr;
+		if (s_is_bf16) {
+			s_f32_buf.resize(s_elems);
+			convert_recurrent_state(RecurrentStateFormat::Bf16, st.delta_s.data(),
+						RecurrentStateFormat::Fp32,
+						reinterpret_cast<uint8_t *>(s_f32_buf.data()), s_elems);
+			s_ptr = s_f32_buf.data();
+		} else {
+			s_ptr = reinterpret_cast<float *>(st.delta_s.data());
+		}
+
 		if (n_tokens >= kMlaDecompressMinTokens && !record_history) {
 			std::vector<float> q(static_cast<size_t>(n_tokens) * W), k(q.size()), v(q.size());
 			conv_stream(0u, n_tokens, raw[0].data(), q.data());
@@ -4077,7 +4096,12 @@ private:
 				kda_l2norm_heads_cpu(k.data() + static_cast<size_t>(t) * W, H, hd, 1e-6f, 1.0f);
 			}
 			kda_chunk_wy_ref_cpu(kKdaChunkSize, q.data(), k.data(), v.data(), g_log.data(), beta.data(),
-					     st.delta_s.data(), y.data(), n_tokens, H, hd);
+					     s_ptr, y.data(), n_tokens, H, hd);
+			if (s_is_bf16) {
+				convert_recurrent_state(RecurrentStateFormat::Fp32,
+							reinterpret_cast<const uint8_t *>(s_f32_buf.data()),
+							RecurrentStateFormat::Bf16, st.delta_s.data(), s_elems);
+			}
 		} else {
 			std::vector<float> q(W), k(W), v(W);
 			for (uint32_t t = 0u; t < n_tokens; t++) {
@@ -4087,8 +4111,19 @@ private:
 				kda_l2norm_heads_cpu(q.data(), H, hd, 1e-6f, q_scale);
 				kda_l2norm_heads_cpu(k.data(), H, hd, 1e-6f, 1.0f);
 				kda_step_ref_cpu(q.data(), k.data(), v.data(), g_log.data() + static_cast<size_t>(t) * W,
-						 beta.data() + static_cast<size_t>(t) * H, st.delta_s.data(),
+						 beta.data() + static_cast<size_t>(t) * H, s_ptr,
 						 y.data() + static_cast<size_t>(t) * W, H, hd);
+				if (s_is_bf16) {
+					convert_recurrent_state(RecurrentStateFormat::Fp32,
+								reinterpret_cast<const uint8_t *>(s_f32_buf.data()),
+								RecurrentStateFormat::Bf16, st.delta_s.data(), s_elems);
+					if (t + 1u < n_tokens) {
+						convert_recurrent_state(RecurrentStateFormat::Bf16, st.delta_s.data(),
+									RecurrentStateFormat::Fp32,
+									reinterpret_cast<uint8_t *>(s_f32_buf.data()),
+									s_elems);
+					}
+				}
 				if (record_history) {
 					const uint32_t slot = st.hist_ssm_cursor;
 					if (slot < st.hist_conv_state.size()) {
@@ -4099,7 +4134,6 @@ private:
 				}
 			}
 		}
-
 		std::vector<float> gated(static_cast<size_t>(n_tokens) * W);
 		for (uint32_t t = 0u; t < n_tokens; t++)
 			kda_output_gate_cpu(y.data() + static_cast<size_t>(t) * W, g_raw.data() + static_cast<size_t>(t) * W,
@@ -4292,10 +4326,21 @@ private:
 
 			const uint32_t n_attend = use_sparse ? static_cast<uint32_t>(selected_pos.size()) : seq_len;
 			scores.resize(n_attend);
+			const bool k_rot = kv_type_is_rotated(kv_tk);
+			const bool v_rot = kv_type_is_rotated(kv_tv);
+			std::vector<float> q_rot_buf;
+			if (k_rot)
+				q_rot_buf.resize(hd);
 
 			for (uint32_t h = 0; h < nh; h++) {
 				const uint32_t kvh = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
 				const float *qh = q_buf.data() + (static_cast<size_t>(t) * nh + h) * hd;
+				const float *qh_use = qh;
+				if (k_rot) {
+					std::memcpy(q_rot_buf.data(), qh, static_cast<size_t>(hd) * sizeof(float));
+					kv_rht32_forward(q_rot_buf.data(), hd);
+					qh_use = q_rot_buf.data();
+				}
 
 				float max_s = -std::numeric_limits<float>::infinity();
 				for (uint32_t idx_s = 0; idx_s < n_attend; idx_s++) {
@@ -4306,7 +4351,7 @@ private:
 					const uint32_t off_in_blk = s & (kKvBlockSize - 1u);
 					const uint64_t k_off = kv_pool_row_offset(
 						phys_blk, kvh, off_in_blk, nkvh, k_rb);
-					const float sc = dot_kv_row(kv_tk, pk.k_pool.data() + k_off, qh, hd) * scale;
+					const float sc = dot_kv_row_rotated(kv_tk, pk.k_pool.data() + k_off, qh_use, hd) * scale;
 					scores[idx_s] = sc;
 					if (sc > max_s)
 						max_s = sc;
@@ -4329,8 +4374,10 @@ private:
 					const uint32_t off_in_blk = s & (kKvBlockSize - 1u);
 					const uint64_t v_off = kv_pool_row_offset(
 						phys_blk, kvh, off_in_blk, nkvh, v_rb);
-					axpy_kv_row(kv_tv, pk.v_pool.data() + v_off, p, oh, hd);
+					axpy_kv_row_rotated(kv_tv, pk.v_pool.data() + v_off, p, oh, hd);
 				}
+				if (v_rot)
+					kv_rht32_inverse(oh, hd);
 
 				if (lw.has_output_gate) {
 					const float *gh = gate_buf.data() +
@@ -4645,6 +4692,13 @@ private:
 			}
 
 			/* 4. Per-head Gated DeltaNet recurrent update + gated RMSNorm */
+			const RecurrentStateFormat s_fmt = state_coord_.live_state_format();
+			const bool s_is_bf16 = (s_fmt == RecurrentStateFormat::Bf16);
+			const size_t s_head_elems = static_cast<size_t>(k_dim) * v_dim;
+			std::vector<float> s_head_f32;
+			if (s_is_bf16)
+				s_head_f32.resize(s_head_elems);
+
 			for (uint32_t vh = 0; vh < v_heads; vh++) {
 				const uint32_t kh_rep = (k_heads > 0u && v_heads >= k_heads) ? (v_heads / k_heads) : 1u;
 				const uint32_t kh     = (k_heads > 0u)
@@ -4659,10 +4713,20 @@ private:
 				const float decay = std::expf(lw.ssm_a[vh] * sp);
 				const float beta  = sigmoid_f32(b_t[vh]);
 
-				float *S = st.delta_s.data() +
-					   static_cast<size_t>(vh) * k_dim * v_dim;
+				float *S = nullptr;
+				uint8_t *s_raw_head = st.delta_s.data() +
+						      recurrent_state_bytes(s_fmt, static_cast<size_t>(vh) * s_head_elems);
+				if (s_is_bf16) {
+					convert_recurrent_state(RecurrentStateFormat::Bf16, s_raw_head,
+								RecurrentStateFormat::Fp32,
+								reinterpret_cast<uint8_t *>(s_head_f32.data()),
+								s_head_elems);
+					S = s_head_f32.data();
+				} else {
+					S = reinterpret_cast<float *>(s_raw_head);
+				}
 
-				for (size_t idx = 0; idx < static_cast<size_t>(k_dim) * v_dim; idx++)
+				for (size_t idx = 0; idx < s_head_elems; idx++)
 					S[idx] *= decay;
 
 				for (uint32_t j = 0; j < v_dim; j++) {
@@ -4684,6 +4748,13 @@ private:
 					for (uint32_t i = 0; i < k_dim; i++)
 						s += S[static_cast<size_t>(i) * v_dim + j] * qh[i];
 					y_head[j] = s;
+				}
+
+				if (s_is_bf16) {
+					convert_recurrent_state(RecurrentStateFormat::Fp32,
+								reinterpret_cast<const uint8_t *>(s_head_f32.data()),
+								RecurrentStateFormat::Bf16, s_raw_head,
+								s_head_elems);
 				}
 
 				float *yo = y_out.data() + static_cast<size_t>(t) * inner_dim +
@@ -4709,7 +4780,6 @@ private:
 				st.hist_ssm_cursor = slot + 1u;
 			}
 		}
-
 		matmul(y_out.data(), n_tokens, lw.ssm_out, nullptr, out_proj);
 		return 0;
 	}

@@ -217,7 +217,9 @@ public:
 	{
 		if (schedule_.empty())
 			return -EINVAL;
-		if (kv.max_seq_len == 0u || kv.max_slots == 0u || kv.max_slots > kMaxBatchSlots)
+		if (kv.max_seq_len == 0u || kv.max_slots == 0u || kv.max_slots > kMaxBatchSlots ||
+		    !recurrent_state_format_is_valid_live(kv.live_state_format) ||
+		    !recurrent_state_format_is_valid_cached(kv.cached_state_format))
 			return -EINVAL;
 
 		if (experts_only_) {
@@ -1842,9 +1844,20 @@ private:
 			const uint32_t j0 = (window > 0u && p + 1u > window) ? p + 1u - window : 0u;
 			const uint32_t nk = p + 1u - j0;
 			sc.resize(nk);
+			const bool k_rot = kv_type_is_rotated(kt);
+			const bool v_rot = kv_type_is_rotated(vt);
+			std::vector<float> q_rot_buf;
+			if (k_rot)
+				q_rot_buf.resize(hd);
 			for (uint32_t h = 0u; h < H; h++) {
 				const uint32_t g = h / (H / Hkv);
 				const float *qh = q.data() + static_cast<size_t>(t) * qd + static_cast<size_t>(h) * hd;
+				const float *qh_use = qh;
+				if (k_rot) {
+					std::memcpy(q_rot_buf.data(), qh, static_cast<size_t>(hd) * sizeof(float));
+					kv_rht32_forward(q_rot_buf.data(), hd);
+					qh_use = q_rot_buf.data();
+				}
 				const float *rh = rel.data() + (static_cast<size_t>(t) * H + h) * R;
 				const float s_logit = sink[static_cast<size_t>(t) * H + h];
 				float m = s_logit;
@@ -1852,7 +1865,7 @@ private:
 					const uint32_t blk = kv_.phys_block(visit, c.slot, j);
 					const uint8_t *krow = vk.k.data() + kv_pool_row_offset(blk, g, j & (kKvBlockSize - 1u),
 											Hkv, k_rb);
-					float s = dot_kv_row(kt, krow, qh, hd) * scale;
+					float s = dot_kv_row_rotated(kt, krow, qh_use, hd) * scale;
 					const uint32_t dist = p - j;
 					if (dist < lw.rel_extent)
 						s += dot_f32(lw.rel_bias.data() + static_cast<size_t>(dist) * R, rh, R);
@@ -1870,8 +1883,10 @@ private:
 					const uint32_t blk = kv_.phys_block(visit, c.slot, j);
 					const uint8_t *vrow = vk.v.data() + kv_pool_row_offset(blk, g, j & (kKvBlockSize - 1u),
 											Hkv, v_rb);
-					axpy_kv_row(vt, vrow, pj, oh, hd);
+					axpy_kv_row_rotated(vt, vrow, pj, oh, hd);
 				}
+				if (v_rot)
+					kv_rht32_inverse(oh, hd);
 			}
 		}
 		for (size_t i = 0u; i < att.size(); i++)

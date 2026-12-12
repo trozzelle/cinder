@@ -589,7 +589,9 @@ int Inkling2KvState::configure(const ModelConfig &cfg,
 	if (!cfg.is_inkling2() || schedule.empty() || layer_start > layer_end || layer_end > cfg.n_layers ||
 	    cfg.n_kv_heads == 0u || cfg.head_dim == 0u || ik.shortconv_kernel < 2u || kv.max_seq_len == 0u ||
 	    kv.max_slots == 0u || kv.max_slots > kMaxBatchSlots ||
-	    !kv_types_fit(cfg, kv.kv_type_k, kv.kv_type_v))
+	    !kv_types_fit(cfg, kv.kv_type_k, kv.kv_type_v) ||
+	    !recurrent_state_format_is_valid_live(kv.live_state_format) ||
+	    !recurrent_state_format_is_valid_cached(kv.cached_state_format))
 		return -EINVAL;
 
 	std::vector<Inkling2VisitKv> visits(schedule.size());

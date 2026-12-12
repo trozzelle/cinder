@@ -87,7 +87,8 @@ inline int validate_batch_items(const BatchItem *items,
 
 /*
  * Shared binary header written at the start of StateSnapshot::payload across
- * CpuRefBackend, MetalBackend, and HipBackend (v2: Stage 2b.4 KV quant types).
+ * CpuRefBackend, MetalBackend, and HipBackend (v2: Stage 2b.4 KV quant types;
+ * v3: optional 8-byte StateSnapshotHeaderV3Ext for compressed recurrent state).
  */
 struct StateSnapshotHeader {
 	uint32_t magic;
@@ -103,6 +104,11 @@ struct StateSnapshotHeader {
 };
 static_assert(sizeof(StateSnapshotHeader) == 40u, "StateSnapshotHeader v2 must be 40 bytes");
 
+struct StateSnapshotHeaderV3Ext {
+	uint32_t state_format;
+	uint32_t reserved;
+};
+static_assert(sizeof(StateSnapshotHeaderV3Ext) == 8u, "StateSnapshotHeaderV3Ext must be 8 bytes");
 inline constexpr uint32_t kSnapMagicCpu   = 0x43534E50u; /* "CSNP" */
 inline constexpr uint32_t kSnapMagicMetal = 0x4D534E50u; /* "MSNP" */
 inline constexpr uint32_t kSnapMagicHip   = 0x48534E50u; /* "HSNP" */
@@ -149,10 +155,14 @@ inline int validate_state_snapshot_header(const StateSnapshot &snap,
 					  bool restore_mtp = true,
 					  KvCacheType expected_kv_k = KvCacheType::F16,
 					  KvCacheType expected_kv_v = KvCacheType::F16,
-					  bool allow_portable_kv = false)
+					  bool allow_portable_kv = false,
+					  RecurrentStateFormat expected_state_fmt = RecurrentStateFormat::Fp32,
+					  size_t *header_bytes_out = nullptr)
 {
 	copy_seq_out = 0u;
 	mtp_copy_out = 0u;
+	if (header_bytes_out)
+		*header_bytes_out = 0u;
 	if (snap.payload.size() < sizeof(StateSnapshotHeader))
 		return -EINVAL;
 
@@ -162,17 +172,39 @@ inline int validate_state_snapshot_header(const StateSnapshot &snap,
 		allow_portable_kv && !has_owned_recurrent && !has_mtp && !experts_only &&
 		(hdr.magic == kSnapMagicCpu || hdr.magic == kSnapMagicMetal ||
 		 hdr.magic == kSnapMagicHip || hdr.magic == kSnapMagicCuda);
-	if ((hdr.magic != expected_magic && !portable_magic) || hdr.version != 2u ||
+	if ((hdr.magic != expected_magic && !portable_magic) ||
 	    hdr.layer_start != layer_start || hdr.layer_end != layer_end ||
 	    hdr.has_mtp != (has_mtp ? 1u : 0u) ||
 	    hdr.experts_only != (experts_only ? 1u : 0u) ||
 	    hdr.kv_type_k != static_cast<uint32_t>(expected_kv_k) ||
 	    hdr.kv_type_v != static_cast<uint32_t>(expected_kv_v))
 		return -EINVAL;
+
+	size_t hdr_bytes = sizeof(StateSnapshotHeader);
+	if (hdr.version == 2u) {
+		if (expected_state_fmt != RecurrentStateFormat::Fp32)
+			return -EINVAL;
+	} else if (hdr.version == 3u) {
+		if (!header_bytes_out || !has_owned_recurrent ||
+		    expected_state_fmt == RecurrentStateFormat::Fp32)
+			return -EINVAL;
+		hdr_bytes = sizeof(StateSnapshotHeader) + sizeof(StateSnapshotHeaderV3Ext);
+		if (snap.payload.size() < hdr_bytes)
+			return -EINVAL;
+		StateSnapshotHeaderV3Ext ext{};
+		std::memcpy(&ext, snap.payload.data() + sizeof(StateSnapshotHeader), sizeof(ext));
+		if (ext.reserved != 0u ||
+		    ext.state_format != static_cast<uint32_t>(expected_state_fmt))
+			return -EINVAL;
+	} else {
+		return -EINVAL;
+	}
+
 	hdr_out = hdr;
+	if (header_bytes_out)
+		*header_bytes_out = hdr_bytes;
 	if (experts_only)
 		return 0;
-
 	uint32_t copy_seq = 0u;
 	uint32_t mtp_copy = 0u;
 	if (hdr.seq_len > 0u) {
