@@ -346,7 +346,7 @@ struct MlxMatmulParams {
 	cinder_u32 scale_dtype;
 	cinder_u32 bias_dtype;
 	cinder_u32 has_bias;
-	cinder_u32 pad;
+	cinder_u32 group_size;
 };
 
 struct MlxMoeGateUpParams {
@@ -395,7 +395,7 @@ struct MlxMoeDownParams {
 	cinder_u32 down_b_row_bytes;
 	cinder_u32 scale_dtype;
 	cinder_u32 bias_dtype;
-	cinder_u32 pad;
+	cinder_u32 group_size;
 };
 
 struct MetalFp8EmbedParams {
@@ -541,8 +541,8 @@ struct MetalMoeGroupedMlxParams {
 	cinder_u32 up_b_row_bytes;
 	cinder_u32 up_scale_dtype;
 	cinder_u32 up_bias_dtype;
-	cinder_u32 pad;
-	cinder_u32 pad1;
+	cinder_u32 gate_group_size;
+	cinder_u32 up_group_size;
 	cinder_u32 pad2;
 };
 

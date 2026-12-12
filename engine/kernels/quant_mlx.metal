@@ -2,14 +2,34 @@
  * Cinder: engine/kernels/quant_mlx.metal
  *
  * Native zero-copy 3-plane MLX Affine Metal 4 MSL kernels:
- *   - Plane 0: W_u32  (device const uint *)  packed 4-bit or 8-bit weights
+ *   - Plane 0: W_u32  (device const uint *)  packed 2/3/4/5/6/8-bit weights
  *   - Plane 1: scales (device const uchar *) native F32 / F16 / BF16 per-group scales
  *   - Plane 2: biases (device const uchar *) native F32 / F16 / BF16 per-group biases
  *
- * Supports independent scale_dtype and bias_dtype across Q4/Q8 and group sizes 32/64/128.
+ * Supports independent scale_dtype and bias_dtype across bits in {2,3,4,5,6,8}
+ * and group sizes in {32,64,128}.
  */
 #ifndef CINDER_ENGINE_QUANT_MLX_METAL
 #define CINDER_ENGINE_QUANT_MLX_METAL
+
+/*
+ * Unpack element `idx` in [0..31] from a 32-element MLX Affine chunk (`BITS` uint32 words)
+ * stored as a contiguous little-endian bitstream.
+ */
+template <uint BITS>
+inline uint mlx_unpack_32(device const uint *w32, uint idx)
+{
+	constexpr uint kMask = (1u << BITS) - 1u;
+	const uint bit_off   = idx * BITS;
+	const uint wi        = bit_off >> 5;
+	const uint sh        = bit_off & 31u;
+	uint q = w32[wi] >> sh;
+	if (BITS == 3u || BITS == 5u || BITS == 6u) {
+		if (sh + BITS > 32u)
+			q |= w32[wi + 1u] << (32u - sh);
+	}
+	return q & kMask;
+}
 
 /* -------------------------------------------------------------------------- */
 /* Cooperative [64 x 32] 3-plane weight tile loader (matrix-core GEMM B)      */
@@ -23,7 +43,7 @@
 /* CINDER_METAL4_COMPANION so only this loader is pulled in.                   */
 /* -------------------------------------------------------------------------- */
 
-template <uint G, bool IS_Q8, typename T_TILE, uint LD>
+template <uint BITS, typename T_TILE, uint LD>
 inline void mlx_load_b_tile(threadgroup T_TILE *sh_B,
 			    device const uint  *W_u32,
 			    device const uchar *scales,
@@ -33,6 +53,7 @@ inline void mlx_load_b_tile(threadgroup T_TILE *sh_B,
 			    uint                b_row_bytes,
 			    uint                scale_dtype,
 			    uint                bias_dtype,
+			    uint                group_size,
 			    uint                n_valid,
 			    uint                k0,
 			    uint                tid)
@@ -44,26 +65,78 @@ inline void mlx_load_b_tile(threadgroup T_TILE *sh_B,
 		device const uint  *w_row = W_u32  + ulong(n) * ulong(w_row_words);
 		device const uchar *s_row = scales + ulong(n) * ulong(s_row_bytes);
 		device const uchar *b_row = biases + ulong(n) * ulong(b_row_bytes);
-		const uint g    = k0 / G;
+		const uint g    = k0 / group_size;
 		const float sc  = read_plane_scalar_f32(s_row, scale_dtype, ulong(g));
 		const float bi  = read_plane_scalar_f32(b_row, bias_dtype,  ulong(g));
-		if (IS_Q8) {
-			device const uint *wp = w_row + (k0 >> 2) + h * 4u;
+		device const uint *w32 = w_row + ulong(k0 >> 5) * ulong(BITS);
+		if (BITS == 2u) {
+			const uint w = w32[h];
+			#pragma unroll
+			for (uint j = 0u; j < 16u; j++)
+				v[j] = fma(float((w >> (2u * j)) & 0x3u), sc, bi);
+		} else if (BITS == 3u) {
+			const uint w0 = w32[h];
+			const uint w1 = w32[h + 1u];
+			const uint base_bit = h * 16u;
+			#pragma unroll
+			for (uint j = 0u; j < 16u; j++) {
+				const uint bo = base_bit + j * 3u;
+				const uint sh = bo & 31u;
+				uint q = (bo < 32u ? w0 : w1) >> sh;
+				if (bo < 32u && sh + 3u > 32u)
+					q |= w1 << (32u - sh);
+				v[j] = fma(float(q & 0x7u), sc, bi);
+			}
+		} else if (BITS == 4u) {
+			const uint w0 = w32[h * 2u];
+			const uint w1 = w32[h * 2u + 1u];
+			#pragma unroll
+			for (uint j = 0u; j < 8u; j++) {
+				v[j]      = fma(float((w0 >> (4u * j)) & 0xFu), sc, bi);
+				v[8u + j] = fma(float((w1 >> (4u * j)) & 0xFu), sc, bi);
+			}
+		} else if (BITS == 5u) {
+			const uint w0 = w32[h * 2u];
+			const uint w1 = w32[h * 2u + 1u];
+			const uint w2 = w32[h * 2u + 2u];
+			const uint base_bit = h * 16u;
+			#pragma unroll
+			for (uint j = 0u; j < 16u; j++) {
+				const uint bo = base_bit + j * 5u;
+				const uint wi = bo >> 5;
+				const uint sh = bo & 31u;
+				const uint lo = (wi == 0u) ? w0 : ((wi == 1u) ? w1 : w2);
+				uint q = lo >> sh;
+				if (sh + 5u > 32u) {
+					const uint hi = (wi == 0u) ? w1 : w2;
+					q |= hi << (32u - sh);
+				}
+				v[j] = fma(float(q & 0x1Fu), sc, bi);
+			}
+		} else if (BITS == 6u) {
+			const uint w0 = w32[h * 3u];
+			const uint w1 = w32[h * 3u + 1u];
+			const uint w2 = w32[h * 3u + 2u];
+			#pragma unroll
+			for (uint j = 0u; j < 16u; j++) {
+				const uint bo = j * 6u;
+				const uint wi = bo >> 5;
+				const uint sh = bo & 31u;
+				const uint lo = (wi == 0u) ? w0 : ((wi == 1u) ? w1 : w2);
+				uint q = lo >> sh;
+				if (sh + 6u > 32u) {
+					const uint hi = (wi == 0u) ? w1 : w2;
+					q |= hi << (32u - sh);
+				}
+				v[j] = fma(float(q & 0x3Fu), sc, bi);
+			}
+		} else { /* BITS == 8u */
 			#pragma unroll
 			for (uint wi = 0u; wi < 4u; wi++) {
-				const uint w = wp[wi];
+				const uint w = w32[h * 4u + wi];
 				#pragma unroll
 				for (uint b = 0u; b < 4u; b++)
 					v[wi * 4u + b] = fma(float((w >> (8u * b)) & 0xFFu), sc, bi);
-			}
-		} else {
-			device const uint *wp = w_row + (k0 >> 3) + h * 2u;
-			#pragma unroll
-			for (uint wi = 0u; wi < 2u; wi++) {
-				const uint w = wp[wi];
-				#pragma unroll
-				for (uint b = 0u; b < 8u; b++)
-					v[wi * 8u + b] = fma(float((w >> (4u * b)) & 0xFu), sc, bi);
 			}
 		}
 	} else {
@@ -83,70 +156,33 @@ inline void mlx_load_b_tile(threadgroup T_TILE *sh_B,
 /* Vectorized simdgroup dot-product primitives (32 lanes -> scalar sum)       */
 /* -------------------------------------------------------------------------- */
 
-template <uint G>
-inline float dot_mlx_3plane_q4_simd(device const float *x,
-				    device const uint  *w_row,
-				    device const uchar *s_row,
-				    device const uchar *b_row,
-				    uint scale_dtype,
-				    uint bias_dtype,
-				    uint K,
-				    uint lane)
+template <uint BITS>
+inline float dot_mlx_3plane_bits_simd(device const float *x,
+				      device const uint  *w_row,
+				      device const uchar *s_row,
+				      device const uchar *b_row,
+				      uint scale_dtype,
+				      uint bias_dtype,
+				      uint group_size,
+				      uint K,
+				      uint lane)
 {
-	const uint nb             = K / G;
-	const uint words_per_grp  = G >> 3;
-	const uint elems_per_lane = G >> 5;
+	const uint nb            = K / group_size;
+	const uint chunks        = group_size >> 5;
+	const uint words_per_grp = chunks * BITS;
 	float sum = 0.0f;
 
 	for (uint b = 0u; b < nb; b++) {
 		const float sc = read_plane_scalar_f32(s_row, scale_dtype, ulong(b));
 		const float bi = read_plane_scalar_f32(b_row, bias_dtype,  ulong(b));
 		device const uint  *wg = w_row + ulong(b) * ulong(words_per_grp);
-		device const float *xb = x + ulong(b) * ulong(G);
+		device const float *xb = x + ulong(b) * ulong(group_size);
 
 		float acc_q = 0.0f;
 		float acc_x = 0.0f;
-		for (uint e = 0u; e < elems_per_lane; e++) {
-			const uint i  = e * 32u + lane;
-			const uint w  = wg[i >> 3];
-			const uint q  = (w >> ((i & 7u) * 4u)) & 0xFu;
-			const float xv = xb[i];
-			acc_q = fma(xv, float(q), acc_q);
-			acc_x += xv;
-		}
-		sum = fma(sc, acc_q, fma(bi, acc_x, sum));
-	}
-	return simd_sum(sum);
-}
-
-template <uint G>
-inline float dot_mlx_3plane_q8_simd(device const float *x,
-				    device const uint  *w_row,
-				    device const uchar *s_row,
-				    device const uchar *b_row,
-				    uint scale_dtype,
-				    uint bias_dtype,
-				    uint K,
-				    uint lane)
-{
-	const uint nb             = K / G;
-	const uint words_per_grp  = G >> 2;
-	const uint elems_per_lane = G >> 5;
-	float sum = 0.0f;
-
-	for (uint b = 0u; b < nb; b++) {
-		const float sc = read_plane_scalar_f32(s_row, scale_dtype, ulong(b));
-		const float bi = read_plane_scalar_f32(b_row, bias_dtype,  ulong(b));
-		device const uint  *wg = w_row + ulong(b) * ulong(words_per_grp);
-		device const float *xb = x + ulong(b) * ulong(G);
-
-		float acc_q = 0.0f;
-		float acc_x = 0.0f;
-		for (uint e = 0u; e < elems_per_lane; e++) {
-			const uint i  = e * 32u + lane;
-			const uint w  = wg[i >> 2];
-			const uint q  = (w >> ((i & 3u) * 8u)) & 0xFFu;
-			const float xv = xb[i];
+		for (uint c = 0u; c < chunks; c++) {
+			const uint q   = mlx_unpack_32<BITS>(wg + ulong(c) * ulong(BITS), lane);
+			const float xv = xb[c * 32u + lane];
 			acc_q = fma(xv, float(q), acc_q);
 			acc_x += xv;
 		}
@@ -166,22 +202,48 @@ inline float dot_mlx_3plane_any(uint bits,
 				uint K,
 				uint lane)
 {
-	if (bits == 4u) {
-		if (group_size == 32u)  return dot_mlx_3plane_q4_simd<32u>(x, w_row, s_row, b_row, scale_dtype, bias_dtype, K, lane);
-		if (group_size == 64u)  return dot_mlx_3plane_q4_simd<64u>(x, w_row, s_row, b_row, scale_dtype, bias_dtype, K, lane);
-		if (group_size == 128u) return dot_mlx_3plane_q4_simd<128u>(x, w_row, s_row, b_row, scale_dtype, bias_dtype, K, lane);
-	} else if (bits == 8u) {
-		if (group_size == 32u)  return dot_mlx_3plane_q8_simd<32u>(x, w_row, s_row, b_row, scale_dtype, bias_dtype, K, lane);
-		if (group_size == 64u)  return dot_mlx_3plane_q8_simd<64u>(x, w_row, s_row, b_row, scale_dtype, bias_dtype, K, lane);
-		if (group_size == 128u) return dot_mlx_3plane_q8_simd<128u>(x, w_row, s_row, b_row, scale_dtype, bias_dtype, K, lane);
+	switch (bits) {
+	case 2u: return dot_mlx_3plane_bits_simd<2u>(x, w_row, s_row, b_row, scale_dtype, bias_dtype, group_size, K, lane);
+	case 3u: return dot_mlx_3plane_bits_simd<3u>(x, w_row, s_row, b_row, scale_dtype, bias_dtype, group_size, K, lane);
+	case 4u: return dot_mlx_3plane_bits_simd<4u>(x, w_row, s_row, b_row, scale_dtype, bias_dtype, group_size, K, lane);
+	case 5u: return dot_mlx_3plane_bits_simd<5u>(x, w_row, s_row, b_row, scale_dtype, bias_dtype, group_size, K, lane);
+	case 6u: return dot_mlx_3plane_bits_simd<6u>(x, w_row, s_row, b_row, scale_dtype, bias_dtype, group_size, K, lane);
+	case 8u: return dot_mlx_3plane_bits_simd<8u>(x, w_row, s_row, b_row, scale_dtype, bias_dtype, group_size, K, lane);
+	default: return 0.0f;
 	}
-	return 0.0f;
 }
 
 /* -------------------------------------------------------------------------- */
 /* 1. embed_lookup_mlx: zero-copy 3-plane embedding lookup                    */
 /*    Grid: (n_tokens, 1, 1) threadgroups, 256 threads per threadgroup        */
 /* -------------------------------------------------------------------------- */
+
+template <uint BITS>
+inline void embed_lookup_mlx_bits(device const uint  *w_row,
+				  device const uchar *s_row,
+				  device const uchar *b_row,
+				  device float       *dst,
+				  uint d,
+				  uint G,
+				  uint scale_dtype,
+				  uint bias_dtype,
+				  uint sg,
+				  uint lane,
+				  uint n_sg)
+{
+	const uint nb            = d / G;
+	const uint chunks        = G >> 5;
+	const uint words_per_grp = chunks * BITS;
+	for (uint b = sg; b < nb; b += n_sg) {
+		const float sc = read_plane_scalar_f32(s_row, scale_dtype, ulong(b));
+		const float bi = read_plane_scalar_f32(b_row, bias_dtype,  ulong(b));
+		device const uint *wg = w_row + ulong(b) * ulong(words_per_grp);
+		for (uint c = 0u; c < chunks; c++) {
+			const uint q = mlx_unpack_32<BITS>(wg + ulong(c) * ulong(BITS), lane);
+			dst[ulong(b) * ulong(G) + ulong(c * 32u + lane)] = fma(float(q), sc, bi);
+		}
+	}
+}
 
 kernel void embed_lookup_mlx(device const uint      *W_u32     [[buffer(0)]],
 			     device const uchar     *scales    [[buffer(1)]],
@@ -207,51 +269,32 @@ kernel void embed_lookup_mlx(device const uint      *W_u32     [[buffer(0)]],
 	const uint d = p.d_model;
 	const uint G = p.group_size;
 
-	if (G == 0u || (d % G) != 0u) {
+	if ((G != 32u && G != 64u && G != 128u) || (d % G) != 0u) {
 		for (uint i = tid; i < d; i += tg_size)
 			dst[i] = 0.0f;
 		return;
 	}
 
-	const uint nb = d / G;
-	if (p.bits == 4u) {
-		const uint words_per_grp = G >> 3;
-		for (uint b = sg; b < nb; b += n_sg) {
-			const float sc = read_plane_scalar_f32(s_row, p.scale_dtype, ulong(b));
-			const float bi = read_plane_scalar_f32(b_row, p.bias_dtype,  ulong(b));
-			device const uint *wg = w_row + ulong(b) * ulong(words_per_grp);
-			for (uint i = lane; i < G; i += 32u) {
-				const uint q = (wg[i >> 3] >> ((i & 7u) * 4u)) & 0xFu;
-				dst[b * G + i] = fma(float(q), sc, bi);
-			}
-		}
+	switch (p.bits) {
+	case 2u: embed_lookup_mlx_bits<2u>(w_row, s_row, b_row, dst, d, G, p.scale_dtype, p.bias_dtype, sg, lane, n_sg); return;
+	case 3u: embed_lookup_mlx_bits<3u>(w_row, s_row, b_row, dst, d, G, p.scale_dtype, p.bias_dtype, sg, lane, n_sg); return;
+	case 4u: embed_lookup_mlx_bits<4u>(w_row, s_row, b_row, dst, d, G, p.scale_dtype, p.bias_dtype, sg, lane, n_sg); return;
+	case 5u: embed_lookup_mlx_bits<5u>(w_row, s_row, b_row, dst, d, G, p.scale_dtype, p.bias_dtype, sg, lane, n_sg); return;
+	case 6u: embed_lookup_mlx_bits<6u>(w_row, s_row, b_row, dst, d, G, p.scale_dtype, p.bias_dtype, sg, lane, n_sg); return;
+	case 8u: embed_lookup_mlx_bits<8u>(w_row, s_row, b_row, dst, d, G, p.scale_dtype, p.bias_dtype, sg, lane, n_sg); return;
+	default:
+		for (uint i = tid; i < d; i += tg_size)
+			dst[i] = 0.0f;
 		return;
 	}
-
-	if (p.bits == 8u) {
-		const uint words_per_grp = G >> 2;
-		for (uint b = sg; b < nb; b += n_sg) {
-			const float sc = read_plane_scalar_f32(s_row, p.scale_dtype, ulong(b));
-			const float bi = read_plane_scalar_f32(b_row, p.bias_dtype,  ulong(b));
-			device const uint *wg = w_row + ulong(b) * ulong(words_per_grp);
-			for (uint i = lane; i < G; i += 32u) {
-				const uint q = (wg[i >> 2] >> ((i & 3u) * 8u)) & 0xFFu;
-				dst[b * G + i] = fma(float(q), sc, bi);
-			}
-		}
-		return;
-	}
-
-	for (uint i = tid; i < d; i += tg_size)
-		dst[i] = 0.0f;
 }
 
 /* -------------------------------------------------------------------------- */
-/* 2. matmul_mlx_q{4,8}_g{32,64,128}: 3-plane decode (nt==1) & 4-tok prefill  */
+/* 2. matmul_mlx_q{2,3,4,5,6,8}: 3-plane decode (nt==1) & 4-tok prefill       */
 /*    Grid: (ceil(R / 4), ceil(n_tokens / 4), 1) TGs, 128 threads             */
 /* -------------------------------------------------------------------------- */
 
-template <uint G, bool IS_Q8>
+template <uint BITS>
 inline void matmul_mlx_3plane_impl(device const float       *X,
 				   device const uint        *W_u32,
 				   device const uchar       *scales,
@@ -276,9 +319,9 @@ inline void matmul_mlx_3plane_impl(device const float       *X,
 
 	if (nt == 1u) {
 		device const float *xt = X + ulong(t0) * ulong(p.K);
-		const float s = IS_Q8
-			? dot_mlx_3plane_q8_simd<G>(xt, w_row, s_row, b_row, p.scale_dtype, p.bias_dtype, p.K, lane)
-			: dot_mlx_3plane_q4_simd<G>(xt, w_row, s_row, b_row, p.scale_dtype, p.bias_dtype, p.K, lane);
+		const float s = dot_mlx_3plane_bits_simd<BITS>(xt, w_row, s_row, b_row,
+							       p.scale_dtype, p.bias_dtype,
+							       p.group_size, p.K, lane);
 		if (lane == 0u)
 			Y[ulong(t0) * ulong(p.R) + ulong(r)] = s + bv;
 		return;
@@ -290,9 +333,10 @@ inline void matmul_mlx_3plane_impl(device const float       *X,
 	device const float *x2 = X + ulong(t0 + (nt > 2u ? 2u : 0u)) * K64;
 	device const float *x3 = X + ulong(t0 + (nt > 3u ? 3u : 0u)) * K64;
 
-	const uint nb             = p.K / G;
-	const uint words_per_grp  = IS_Q8 ? (G >> 2) : (G >> 3);
-	const uint elems_per_lane = G >> 5;
+	const uint G             = p.group_size;
+	const uint nb            = p.K / G;
+	const uint chunks        = G >> 5;
+	const uint words_per_grp = chunks * BITS;
 
 	float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
 	for (uint b = 0u; b < nb; b++) {
@@ -301,30 +345,14 @@ inline void matmul_mlx_3plane_impl(device const float       *X,
 		device const uint *wg = w_row + ulong(b) * ulong(words_per_grp);
 		const ulong b_off = ulong(b) * ulong(G);
 
-		if (IS_Q8) {
-			for (uint e = 0u; e < elems_per_lane; e++) {
-				const uint i  = e * 32u + lane;
-				const uint w  = wg[i >> 2];
-				const uint q  = (w >> ((i & 3u) * 8u)) & 0xFFu;
-				const float wf = fma(sc, float(q), bi);
-				const ulong idx = b_off + ulong(i);
-				s0 = fma(x0[idx], wf, s0);
-				s1 = fma(x1[idx], wf, s1);
-				s2 = fma(x2[idx], wf, s2);
-				s3 = fma(x3[idx], wf, s3);
-			}
-		} else {
-			for (uint e = 0u; e < elems_per_lane; e++) {
-				const uint i  = e * 32u + lane;
-				const uint w  = wg[i >> 3];
-				const uint q  = (w >> ((i & 7u) * 4u)) & 0xFu;
-				const float wf = fma(sc, float(q), bi);
-				const ulong idx = b_off + ulong(i);
-				s0 = fma(x0[idx], wf, s0);
-				s1 = fma(x1[idx], wf, s1);
-				s2 = fma(x2[idx], wf, s2);
-				s3 = fma(x3[idx], wf, s3);
-			}
+		for (uint c = 0u; c < chunks; c++) {
+			const uint q    = mlx_unpack_32<BITS>(wg + ulong(c) * ulong(BITS), lane);
+			const float wf  = fma(sc, float(q), bi);
+			const ulong idx = b_off + ulong(c * 32u + lane);
+			s0 = fma(x0[idx], wf, s0);
+			s1 = fma(x1[idx], wf, s1);
+			s2 = fma(x2[idx], wf, s2);
+			s3 = fma(x3[idx], wf, s3);
 		}
 	}
 
@@ -337,36 +365,36 @@ inline void matmul_mlx_3plane_impl(device const float       *X,
 	}
 }
 
-#define DEFINE_MATMUL_MLX_KERNEL(NAME, G, IS_Q8)                                       \
-kernel void NAME(device const float       *X      [[buffer(0)]],                       \
-		 device const uint        *W_u32  [[buffer(1)]],                       \
-		 device const uchar       *scales [[buffer(2)]],                       \
-		 device const uchar       *biases [[buffer(3)]],                       \
-		 device const float       *bias   [[buffer(4)]],                       \
-		 device float             *Y      [[buffer(5)]],                       \
-		 constant MlxMatmulParams &p      [[buffer(6)]],                       \
-		 uint2 tgid                       [[threadgroup_position_in_grid]],    \
-		 uint  sg                         [[simdgroup_index_in_threadgroup]],  \
-		 uint  lane                       [[thread_index_in_simdgroup]],       \
-		 uint  n_sg                       [[simdgroups_per_threadgroup]])      \
-{                                                                                      \
-	matmul_mlx_3plane_impl<G, IS_Q8>(X, W_u32, scales, biases, bias, Y, p,         \
-					 tgid, sg, lane, n_sg);                        \
+#define DEFINE_MATMUL_MLX_KERNEL(NAME, BITS)                                                   \
+kernel void NAME(device const float       *X      [[buffer(0)]],                               \
+		 device const uint        *W_u32  [[buffer(1)]],                               \
+		 device const uchar       *scales [[buffer(2)]],                               \
+		 device const uchar       *biases [[buffer(3)]],                               \
+		 device const float       *bias   [[buffer(4)]],                               \
+		 device float             *Y      [[buffer(5)]],                               \
+		 constant MlxMatmulParams &p      [[buffer(6)]],                               \
+		 uint2 tgid                       [[threadgroup_position_in_grid]],            \
+		 uint  sg                         [[simdgroup_index_in_threadgroup]],          \
+		 uint  lane                       [[thread_index_in_simdgroup]],               \
+		 uint  n_sg                       [[simdgroups_per_threadgroup]])              \
+{                                                                                              \
+	matmul_mlx_3plane_impl<BITS>(X, W_u32, scales, biases, bias, Y, p,                     \
+				     tgid, sg, lane, n_sg);                                    \
 }
 
-DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q4_g32,  32u,  false)
-DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q4_g64,  64u,  false)
-DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q4_g128, 128u, false)
-DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q8_g32,  32u,  true)
-DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q8_g64,  64u,  true)
-DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q8_g128, 128u, true)
+DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q2, 2u)
+DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q3, 3u)
+DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q4, 4u)
+DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q5, 5u)
+DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q6, 6u)
+DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q8, 8u)
 
 /* -------------------------------------------------------------------------- */
 /* 3. moe_gate_up_swiglu_mlx_*: 3-plane fused or split gate+up+SwiGLU         */
 /*    Grid: (ceil(d_ff_exp / 4), n_tokens * top_k, 1), 128 threads            */
 /* -------------------------------------------------------------------------- */
 
-template <uint G, bool IS_Q8>
+template <uint BITS>
 inline void moe_gate_up_swiglu_mlx_impl(device const float          *X,
 					device const uint           *gate_w,
 					device const uchar          *gate_s,
@@ -395,7 +423,7 @@ inline void moe_gate_up_swiglu_mlx_impl(device const float          *X,
 	const uint t  = tk / p.top_k;
 	const uint ur = r + p.up_row_offset;
 
-	device const float *xt    = X      + ulong(t) * ulong(p.d_model);
+	device const float *xt     = X      + ulong(t) * ulong(p.d_model);
 	device const uint  *grow_w = gate_w + ulong(le) * p.gate_w_exp_words + ulong(r)  * ulong(p.gate_w_row_words);
 	device const uchar *grow_s = gate_s + ulong(le) * p.gate_s_exp_bytes + ulong(r)  * ulong(p.gate_s_row_bytes);
 	device const uchar *grow_b = gate_b + ulong(le) * p.gate_b_exp_bytes + ulong(r)  * ulong(p.gate_b_row_bytes);
@@ -403,17 +431,17 @@ inline void moe_gate_up_swiglu_mlx_impl(device const float          *X,
 	device const uchar *urow_s = up_s   + ulong(le) * p.up_s_exp_bytes   + ulong(ur) * ulong(p.up_s_row_bytes);
 	device const uchar *urow_b = up_b   + ulong(le) * p.up_b_exp_bytes   + ulong(ur) * ulong(p.up_b_row_bytes);
 
-	const float g = IS_Q8
-		? dot_mlx_3plane_q8_simd<G>(xt, grow_w, grow_s, grow_b, p.gate_scale_dtype, p.gate_bias_dtype, p.d_model, lane)
-		: dot_mlx_3plane_q4_simd<G>(xt, grow_w, grow_s, grow_b, p.gate_scale_dtype, p.gate_bias_dtype, p.d_model, lane);
-	const float u = IS_Q8
-		? dot_mlx_3plane_q8_simd<G>(xt, urow_w, urow_s, urow_b, p.up_scale_dtype,   p.up_bias_dtype,   p.d_model, lane)
-		: dot_mlx_3plane_q4_simd<G>(xt, urow_w, urow_s, urow_b, p.up_scale_dtype,   p.up_bias_dtype,   p.d_model, lane);
+	const float g = dot_mlx_3plane_bits_simd<BITS>(xt, grow_w, grow_s, grow_b,
+						       p.gate_scale_dtype, p.gate_bias_dtype,
+						       p.gate_group_size, p.d_model, lane);
+	const float u = dot_mlx_3plane_bits_simd<BITS>(xt, urow_w, urow_s, urow_b,
+						       p.up_scale_dtype, p.up_bias_dtype,
+						       p.up_group_size, p.d_model, lane);
 	if (lane == 0u)
 		moe_act[ulong(tk) * ulong(p.d_ff_exp) + ulong(r)] = silu_f32(g) * u;
 }
 
-#define DEFINE_MOE_GATE_UP_MLX_KERNEL(NAME, G, IS_Q8)                                         \
+#define DEFINE_MOE_GATE_UP_MLX_KERNEL(NAME, BITS)                                              \
 kernel void NAME(device const float          *X          [[buffer(0)]],                       \
 		 device const uint           *gate_w     [[buffer(1)]],                       \
 		 device const uchar          *gate_s     [[buffer(2)]],                       \
@@ -428,19 +456,19 @@ kernel void NAME(device const float          *X          [[buffer(0)]],         
 		 uint  sg                                [[simdgroup_index_in_threadgroup]],  \
 		 uint  lane                              [[thread_index_in_simdgroup]],       \
 		 uint  n_sg                              [[simdgroups_per_threadgroup]])      \
-{                                                                                             \
-	moe_gate_up_swiglu_mlx_impl<G, IS_Q8>(X, gate_w, gate_s, gate_b, up_w, up_s, up_b,    \
-					      expert_ids, moe_act, p, tgid, sg, lane, n_sg);  \
+{                                                                                              \
+	moe_gate_up_swiglu_mlx_impl<BITS>(X, gate_w, gate_s, gate_b, up_w, up_s, up_b,         \
+					  expert_ids, moe_act, p, tgid, sg, lane, n_sg);       \
 }
 
-DEFINE_MOE_GATE_UP_MLX_KERNEL(moe_gate_up_swiglu_mlx_q4_g32,  32u,  false)
-DEFINE_MOE_GATE_UP_MLX_KERNEL(moe_gate_up_swiglu_mlx_q4_g64,  64u,  false)
-DEFINE_MOE_GATE_UP_MLX_KERNEL(moe_gate_up_swiglu_mlx_q4_g128, 128u, false)
-DEFINE_MOE_GATE_UP_MLX_KERNEL(moe_gate_up_swiglu_mlx_q8_g32,  32u,  true)
-DEFINE_MOE_GATE_UP_MLX_KERNEL(moe_gate_up_swiglu_mlx_q8_g64,  64u,  true)
-DEFINE_MOE_GATE_UP_MLX_KERNEL(moe_gate_up_swiglu_mlx_q8_g128, 128u, true)
+DEFINE_MOE_GATE_UP_MLX_KERNEL(moe_gate_up_swiglu_mlx_q2, 2u)
+DEFINE_MOE_GATE_UP_MLX_KERNEL(moe_gate_up_swiglu_mlx_q3, 3u)
+DEFINE_MOE_GATE_UP_MLX_KERNEL(moe_gate_up_swiglu_mlx_q4, 4u)
+DEFINE_MOE_GATE_UP_MLX_KERNEL(moe_gate_up_swiglu_mlx_q5, 5u)
+DEFINE_MOE_GATE_UP_MLX_KERNEL(moe_gate_up_swiglu_mlx_q6, 6u)
+DEFINE_MOE_GATE_UP_MLX_KERNEL(moe_gate_up_swiglu_mlx_q8, 8u)
 
-/* Fallback when split MLX gate_exps and up_exps differ in (bits, group_size) */
+/* Fallback when split MLX gate_exps and up_exps differ in bit width */
 kernel void moe_gate_up_swiglu_mlx_generic(device const float          *X          [[buffer(0)]],
 					   device const uint           *gate_w     [[buffer(1)]],
 					   device const uchar          *gate_s     [[buffer(2)]],
@@ -492,7 +520,7 @@ kernel void moe_gate_up_swiglu_mlx_generic(device const float          *X       
 /*    Grid: (ceil(d_model / 4), n_tokens, 1), 128 threads                     */
 /* -------------------------------------------------------------------------- */
 
-template <uint G, bool IS_Q8>
+template <uint BITS>
 inline void moe_down_weighted_reduce_mlx_impl(device const float        *moe_act,
 					      device const uint         *down_w,
 					      device const uchar        *down_s,
@@ -522,16 +550,16 @@ inline void moe_down_weighted_reduce_mlx_impl(device const float        *moe_act
 		device const uint  *drow_w = down_w + ulong(le) * p.down_w_exp_words + ulong(r) * ulong(p.down_w_row_words);
 		device const uchar *drow_s = down_s + ulong(le) * p.down_s_exp_bytes + ulong(r) * ulong(p.down_s_row_bytes);
 		device const uchar *drow_b = down_b + ulong(le) * p.down_b_exp_bytes + ulong(r) * ulong(p.down_b_row_bytes);
-		const float dv = IS_Q8
-			? dot_mlx_3plane_q8_simd<G>(act, drow_w, drow_s, drow_b, p.scale_dtype, p.bias_dtype, p.d_ff_exp, lane)
-			: dot_mlx_3plane_q4_simd<G>(act, drow_w, drow_s, drow_b, p.scale_dtype, p.bias_dtype, p.d_ff_exp, lane);
+		const float dv = dot_mlx_3plane_bits_simd<BITS>(act, drow_w, drow_s, drow_b,
+								p.scale_dtype, p.bias_dtype,
+								p.group_size, p.d_ff_exp, lane);
 		acc = fma(dv, expert_weights[tk], acc);
 	}
 	if (lane == 0u)
 		out[ulong(t) * ulong(p.d_model) + ulong(r)] = acc;
 }
 
-#define DEFINE_MOE_DOWN_MLX_KERNEL(NAME, G, IS_Q8)                                             \
+#define DEFINE_MOE_DOWN_MLX_KERNEL(NAME, BITS)                                                 \
 kernel void NAME(device const float        *moe_act        [[buffer(0)]],                      \
 		 device const uint         *down_w         [[buffer(1)]],                      \
 		 device const uchar        *down_s         [[buffer(2)]],                      \
@@ -545,26 +573,26 @@ kernel void NAME(device const float        *moe_act        [[buffer(0)]],       
 		 uint  lane                                [[thread_index_in_simdgroup]],      \
 		 uint  n_sg                                [[simdgroups_per_threadgroup]])     \
 {                                                                                              \
-	moe_down_weighted_reduce_mlx_impl<G, IS_Q8>(moe_act, down_w, down_s, down_b,           \
-						    expert_ids, expert_weights, out, p,        \
-						    tgid, sg, lane, n_sg);                     \
+	moe_down_weighted_reduce_mlx_impl<BITS>(moe_act, down_w, down_s, down_b,               \
+						expert_ids, expert_weights, out, p,            \
+						tgid, sg, lane, n_sg);                         \
 }
 
-DEFINE_MOE_DOWN_MLX_KERNEL(moe_down_weighted_reduce_mlx_q4_g32,  32u,  false)
-DEFINE_MOE_DOWN_MLX_KERNEL(moe_down_weighted_reduce_mlx_q4_g64,  64u,  false)
-DEFINE_MOE_DOWN_MLX_KERNEL(moe_down_weighted_reduce_mlx_q4_g128, 128u, false)
-DEFINE_MOE_DOWN_MLX_KERNEL(moe_down_weighted_reduce_mlx_q8_g32,  32u,  true)
-DEFINE_MOE_DOWN_MLX_KERNEL(moe_down_weighted_reduce_mlx_q8_g64,  64u,  true)
-DEFINE_MOE_DOWN_MLX_KERNEL(moe_down_weighted_reduce_mlx_q8_g128, 128u, true)
+DEFINE_MOE_DOWN_MLX_KERNEL(moe_down_weighted_reduce_mlx_q2, 2u)
+DEFINE_MOE_DOWN_MLX_KERNEL(moe_down_weighted_reduce_mlx_q3, 3u)
+DEFINE_MOE_DOWN_MLX_KERNEL(moe_down_weighted_reduce_mlx_q4, 4u)
+DEFINE_MOE_DOWN_MLX_KERNEL(moe_down_weighted_reduce_mlx_q5, 5u)
+DEFINE_MOE_DOWN_MLX_KERNEL(moe_down_weighted_reduce_mlx_q6, 6u)
+DEFINE_MOE_DOWN_MLX_KERNEL(moe_down_weighted_reduce_mlx_q8, 8u)
 
 /* -------------------------------------------------------------------------- */
-/* Metal 3.1 simdgroup_matrix GEMM: matmul_mlx_{q4,q8}_g{32,64,128}_mma        */
+/* Metal 3.1 simdgroup_matrix GEMM: matmul_mlx_q{2,3,4,5,6,8}_mma             */
 /*   Grid: (ceil(R / 64), ceil(n_tokens / 32), 1) TGs, 128 threads             */
 /*   Same buffer bindings as the scalar matmul_mlx_* kernels; selected for     */
 /*   n_tokens >= kWmmaMinTokens.                                               */
 /* -------------------------------------------------------------------------- */
 
-template <uint G, bool IS_Q8, typename T_MMA>
+template <uint BITS, typename T_MMA>
 inline void matmul_mlx_mma_impl(device const float       *X,
 				device const uint        *W_u32,
 				device const uchar       *scales,
@@ -595,9 +623,10 @@ inline void matmul_mlx_mma_impl(device const float       *X,
 	metal_mma_zero_acc(acc);
 	for (uint k0 = 0u; k0 < p.K; k0 += MMA_BK) {
 		metal_mma_load_a_tile<T_MMA>(sh_A, X, m0, k0, p.n_tokens, p.K, tid);
-		mlx_load_b_tile<G, IS_Q8, T_MMA, MMA_LD>(sh_B, Wt, St, Bt,
-							 p.w_row_words, p.s_row_bytes, p.b_row_bytes,
-							 p.scale_dtype, p.bias_dtype, n_valid, k0, tid);
+		mlx_load_b_tile<BITS, T_MMA, MMA_LD>(sh_B, Wt, St, Bt,
+						     p.w_row_words, p.s_row_bytes, p.b_row_bytes,
+						     p.scale_dtype, p.bias_dtype, p.group_size,
+						     n_valid, k0, tid);
 		threadgroup_barrier(mem_flags::mem_threadgroup);
 		metal_mma_kstep<T_MMA>(sh_A, sh_B, acc, sg_m, sg_n);
 		threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -606,7 +635,7 @@ inline void matmul_mlx_mma_impl(device const float       *X,
 				 sg_m, sg_n, tid);
 }
 
-#define DEFINE_MATMUL_MLX_MMA_KERNEL(NAME, G, IS_Q8)                                         \
+#define DEFINE_MATMUL_MLX_MMA_KERNEL(NAME, BITS)                                             \
 kernel void NAME(device const float       *X      [[buffer(0)]],                             \
 		 device const uint        *W_u32  [[buffer(1)]],                             \
 		 device const uchar       *scales [[buffer(2)]],                             \
@@ -619,16 +648,16 @@ kernel void NAME(device const float       *X      [[buffer(0)]],                
 		 uint  sg                         [[simdgroup_index_in_threadgroup]])        \
 {                                                                                            \
 	threadgroup float sh_mem[MMA_SMEM_FLOATS];                                           \
-	matmul_mlx_mma_impl<G, IS_Q8, half>(X, W_u32, scales, biases, bias, Y, p, sh_mem,    \
-					    tgid, tid, sg);                                  \
+	matmul_mlx_mma_impl<BITS, half>(X, W_u32, scales, biases, bias, Y, p, sh_mem,        \
+					tgid, tid, sg);                                      \
 }
 
-DEFINE_MATMUL_MLX_MMA_KERNEL(matmul_mlx_q4_g32_mma,  32u,  false)
-DEFINE_MATMUL_MLX_MMA_KERNEL(matmul_mlx_q4_g64_mma,  64u,  false)
-DEFINE_MATMUL_MLX_MMA_KERNEL(matmul_mlx_q4_g128_mma, 128u, false)
-DEFINE_MATMUL_MLX_MMA_KERNEL(matmul_mlx_q8_g32_mma,  32u,  true)
-DEFINE_MATMUL_MLX_MMA_KERNEL(matmul_mlx_q8_g64_mma,  64u,  true)
-DEFINE_MATMUL_MLX_MMA_KERNEL(matmul_mlx_q8_g128_mma, 128u, true)
+DEFINE_MATMUL_MLX_MMA_KERNEL(matmul_mlx_q2_mma, 2u)
+DEFINE_MATMUL_MLX_MMA_KERNEL(matmul_mlx_q3_mma, 3u)
+DEFINE_MATMUL_MLX_MMA_KERNEL(matmul_mlx_q4_mma, 4u)
+DEFINE_MATMUL_MLX_MMA_KERNEL(matmul_mlx_q5_mma, 5u)
+DEFINE_MATMUL_MLX_MMA_KERNEL(matmul_mlx_q6_mma, 6u)
+DEFINE_MATMUL_MLX_MMA_KERNEL(matmul_mlx_q8_mma, 8u)
 
 /* -------------------------------------------------------------------------- */
 /* Token-grouped MoE GEMMs (indirect dispatch, one tile of <= 32 rows of one   */
@@ -638,7 +667,7 @@ DEFINE_MATMUL_MLX_MMA_KERNEL(matmul_mlx_q8_g128_mma, 128u, true)
 /* The down weight rides in the gate_* fields of MetalMoeGroupedMlxParams.     */
 /* -------------------------------------------------------------------------- */
 
-template <uint G, bool IS_Q8, typename T_MMA>
+template <uint BITS, typename T_MMA>
 inline void moe_grouped_gate_up_mlx_mma_impl(device const float                *sorted_x,
 					     device const uint                 *gate_w,
 					     device const uchar                *gate_s,
@@ -680,12 +709,14 @@ inline void moe_grouped_gate_up_mlx_mma_impl(device const float                *
 	metal_mma_zero_acc(acc_u);
 	for (uint k0 = 0u; k0 < p.K; k0 += MMA_BK) {
 		metal_mma_load_a_tile<T_MMA>(sh_A, Xt, 0u, k0, td.m_len, p.K, tid);
-		mlx_load_b_tile<G, IS_Q8, T_MMA, MMA_LD>(sh_Bg, Gw, Gs, Gb,
-							 p.gate_w_row_words, p.gate_s_row_bytes, p.gate_b_row_bytes,
-							 p.gate_scale_dtype, p.gate_bias_dtype, n_valid, k0, tid);
-		mlx_load_b_tile<G, IS_Q8, T_MMA, MMA_LD>(sh_Bu, Uw, Us, Ub,
-							 p.up_w_row_words, p.up_s_row_bytes, p.up_b_row_bytes,
-							 p.up_scale_dtype, p.up_bias_dtype, n_valid, k0, tid);
+		mlx_load_b_tile<BITS, T_MMA, MMA_LD>(sh_Bg, Gw, Gs, Gb,
+						     p.gate_w_row_words, p.gate_s_row_bytes, p.gate_b_row_bytes,
+						     p.gate_scale_dtype, p.gate_bias_dtype, p.gate_group_size,
+						     n_valid, k0, tid);
+		mlx_load_b_tile<BITS, T_MMA, MMA_LD>(sh_Bu, Uw, Us, Ub,
+						     p.up_w_row_words, p.up_s_row_bytes, p.up_b_row_bytes,
+						     p.up_scale_dtype, p.up_bias_dtype, p.up_group_size,
+						     n_valid, k0, tid);
 		threadgroup_barrier(mem_flags::mem_threadgroup);
 		metal_mma_kstep2<T_MMA>(sh_A, sh_Bg, sh_Bu, acc_g, acc_u, sg_m, sg_n);
 		threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -694,7 +725,7 @@ inline void moe_grouped_gate_up_mlx_mma_impl(device const float                *
 					acc_g, acc_u, 0u, n0, td.m_len, p.R, sg_m, sg_n, tid);
 }
 
-template <uint G, bool IS_Q8, typename T_MMA>
+template <uint BITS, typename T_MMA>
 inline void moe_grouped_down_mlx_mma_impl(device const float                *sorted_act,
 					  device const uint                 *down_w,
 					  device const uchar                *down_s,
@@ -726,9 +757,10 @@ inline void moe_grouped_down_mlx_mma_impl(device const float                *sor
 	metal_mma_zero_acc(acc);
 	for (uint k0 = 0u; k0 < p.K; k0 += MMA_BK) {
 		metal_mma_load_a_tile<T_MMA>(sh_A, Xt, 0u, k0, td.m_len, p.K, tid);
-		mlx_load_b_tile<G, IS_Q8, T_MMA, MMA_LD>(sh_B, Dw, Ds, Db,
-							 p.gate_w_row_words, p.gate_s_row_bytes, p.gate_b_row_bytes,
-							 p.gate_scale_dtype, p.gate_bias_dtype, n_valid, k0, tid);
+		mlx_load_b_tile<BITS, T_MMA, MMA_LD>(sh_B, Dw, Ds, Db,
+						     p.gate_w_row_words, p.gate_s_row_bytes, p.gate_b_row_bytes,
+						     p.gate_scale_dtype, p.gate_bias_dtype, p.gate_group_size,
+						     n_valid, k0, tid);
 		threadgroup_barrier(mem_flags::mem_threadgroup);
 		metal_mma_kstep<T_MMA>(sh_A, sh_B, acc, sg_m, sg_n);
 		threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -737,7 +769,7 @@ inline void moe_grouped_down_mlx_mma_impl(device const float                *sor
 				 acc, 0u, n0, td.m_len, p.R, sg_m, sg_n, tid);
 }
 
-#define DEFINE_MOE_GROUPED_MLX_MMA_KERNELS(SUFFIX, G, IS_Q8)                                         \
+#define DEFINE_MOE_GROUPED_MLX_MMA_KERNELS(SUFFIX, BITS)                                             \
 kernel void moe_grouped_gate_up_swiglu_mlx_##SUFFIX##_mma(                                          \
 		device const float                 *sorted_x   [[buffer(0)]],                       \
 		device const uint                  *gate_w     [[buffer(1)]],                       \
@@ -754,9 +786,9 @@ kernel void moe_grouped_gate_up_swiglu_mlx_##SUFFIX##_mma(                      
 		uint  sg                                        [[simdgroup_index_in_threadgroup]]) \
 {                                                                                                    \
 	threadgroup float sh_mem[MMA_SMEM_GATE_UP_FLOATS];                                           \
-	moe_grouped_gate_up_mlx_mma_impl<G, IS_Q8, half>(sorted_x, gate_w, gate_s, gate_b,           \
-							 up_w, up_s, up_b, tile_map, sorted_act,     \
-							 p, sh_mem, tgid, tid, sg);                  \
+	moe_grouped_gate_up_mlx_mma_impl<BITS, half>(sorted_x, gate_w, gate_s, gate_b,               \
+						     up_w, up_s, up_b, tile_map, sorted_act,         \
+						     p, sh_mem, tgid, tid, sg);                      \
 }                                                                                                    \
 kernel void moe_grouped_down_mlx_##SUFFIX##_mma(                                                    \
 		device const float                 *sorted_act [[buffer(0)]],                       \
@@ -771,16 +803,16 @@ kernel void moe_grouped_down_mlx_##SUFFIX##_mma(                                
 		uint  sg                                        [[simdgroup_index_in_threadgroup]]) \
 {                                                                                                    \
 	threadgroup float sh_mem[MMA_SMEM_FLOATS];                                                   \
-	moe_grouped_down_mlx_mma_impl<G, IS_Q8, half>(sorted_act, down_w, down_s, down_b,            \
-						      tile_map, sorted_out, p, sh_mem, tgid, tid, sg); \
+	moe_grouped_down_mlx_mma_impl<BITS, half>(sorted_act, down_w, down_s, down_b,                \
+						  tile_map, sorted_out, p, sh_mem, tgid, tid, sg);   \
 }
 
-DEFINE_MOE_GROUPED_MLX_MMA_KERNELS(q4_g32,  32u,  false)
-DEFINE_MOE_GROUPED_MLX_MMA_KERNELS(q4_g64,  64u,  false)
-DEFINE_MOE_GROUPED_MLX_MMA_KERNELS(q4_g128, 128u, false)
-DEFINE_MOE_GROUPED_MLX_MMA_KERNELS(q8_g32,  32u,  true)
-DEFINE_MOE_GROUPED_MLX_MMA_KERNELS(q8_g64,  64u,  true)
-DEFINE_MOE_GROUPED_MLX_MMA_KERNELS(q8_g128, 128u, true)
+DEFINE_MOE_GROUPED_MLX_MMA_KERNELS(q2, 2u)
+DEFINE_MOE_GROUPED_MLX_MMA_KERNELS(q3, 3u)
+DEFINE_MOE_GROUPED_MLX_MMA_KERNELS(q4, 4u)
+DEFINE_MOE_GROUPED_MLX_MMA_KERNELS(q5, 5u)
+DEFINE_MOE_GROUPED_MLX_MMA_KERNELS(q6, 6u)
+DEFINE_MOE_GROUPED_MLX_MMA_KERNELS(q8, 8u)
 
 #endif /* CINDER_METAL4_COMPANION */
 

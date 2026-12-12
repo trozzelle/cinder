@@ -1086,6 +1086,713 @@ void run_low_bit_parity(id<MTLDevice> dev)
 				test_moe_grouped_down(env, sp);
 			}
 			test_moe_mixed_types(env);
+			/* Live Metal parity for MLX Affine across all 18 (bits, group_size) variants */
+			auto run_mlx_parity = [&]() {
+				struct MlxQuantSpec {
+					uint32_t   bits;
+					uint32_t   gs;
+					PlaneDtype scale_dt;
+					PlaneDtype bias_dt;
+					char       name[32];
+				};
+				auto write_mlx_scalar = [](uint8_t *dst, size_t idx, PlaneDtype dt, float v) {
+					if (dt == PlaneDtype::F32) {
+						std::memcpy(dst + idx * 4u, &v, 4u);
+					} else if (dt == PlaneDtype::F16) {
+						write_u16_le(dst + idx * 2u, f32_to_f16(v));
+					} else {
+						write_u16_le(dst + idx * 2u, f32_to_bf16(v));
+					}
+				};
+				struct HostMlxQuant {
+					const MlxQuantSpec     *spec = nullptr;
+					uint32_t                K = 0u, R = 0u, E = 1u;
+					size_t                  w_rb = 0u, s_rb = 0u, b_rb = 0u;
+					std::vector<uint32_t>   w_words;
+					std::vector<uint8_t>    s_bytes;
+					std::vector<uint8_t>    b_bytes;
+					std::vector<float>      dq;
+
+					size_t exp_stride_0() const { return static_cast<size_t>(R) * w_rb; }
+					size_t exp_stride_1() const { return static_cast<size_t>(R) * s_rb; }
+					size_t exp_stride_2() const { return static_cast<size_t>(R) * b_rb; }
+
+					WeightBundle bundle(uint32_t expert) const
+					{
+						WeightBundle wb{};
+						wb.format     = WeightFormat::MlxAffine;
+						wb.ggml_type  = GgmlType::Unknown;
+						wb.n_planes   = 3u;
+						wb.bits       = spec->bits;
+						wb.group_size = spec->gs;
+						wb.planes[0] = WeightPlane{
+							reinterpret_cast<const uint8_t *>(w_words.data()) +
+								static_cast<size_t>(expert) * exp_stride_0(),
+							exp_stride_0(), static_cast<uint32_t>(w_rb), exp_stride_0(),
+							PlaneDtype::U32, PlaneLayout::RowMajor};
+						wb.planes[1] = WeightPlane{
+							s_bytes.data() + static_cast<size_t>(expert) * exp_stride_1(),
+							exp_stride_1(), static_cast<uint32_t>(s_rb), exp_stride_1(),
+							spec->scale_dt, PlaneLayout::RowMajor};
+						wb.planes[2] = WeightPlane{
+							b_bytes.data() + static_cast<size_t>(expert) * exp_stride_2(),
+							exp_stride_2(), static_cast<uint32_t>(b_rb), exp_stride_2(),
+							spec->bias_dt, PlaneLayout::RowMajor};
+						return wb;
+					}
+
+					void init(const MlxQuantSpec &sp, uint32_t k, uint32_t r, uint32_t experts,
+						  std::mt19937 &rng,
+						  const decltype(write_mlx_scalar) &wr)
+					{
+						spec = &sp;
+						K    = k;
+						R    = r;
+						E    = experts;
+						uint64_t w_cols = 0u;
+						(void)mlx_affine_row_words(K, sp.bits, w_cols);
+						w_rb = static_cast<size_t>(w_cols) * sizeof(uint32_t);
+						const uint32_t n_grp = K / sp.gs;
+						s_rb = static_cast<size_t>(n_grp) * plane_dtype_bytes(sp.scale_dt);
+						b_rb = static_cast<size_t>(n_grp) * plane_dtype_bytes(sp.bias_dt);
+
+						w_words.resize(static_cast<size_t>(E) * R * static_cast<size_t>(w_cols));
+						for (uint32_t &w : w_words)
+							w = static_cast<uint32_t>(rng());
+						s_bytes.resize(static_cast<size_t>(E) * R * s_rb);
+						b_bytes.resize(static_cast<size_t>(E) * R * b_rb);
+
+						const uint32_t qmax = (1u << sp.bits) - 1u;
+						const double qstd = std::sqrt(
+							(static_cast<double>(qmax + 1u) * (qmax + 1u) - 1.0) / 12.0);
+						const float base_sc = static_cast<float>(kTargetRms / qstd);
+						std::uniform_real_distribution<float> mag(0.5f, 1.5f);
+						std::uniform_real_distribution<float> bj(-0.01f, 0.01f);
+						const size_t tot_g = static_cast<size_t>(E) * R * n_grp;
+						for (size_t g = 0u; g < tot_g; g++) {
+							float sc = base_sc * mag(rng);
+							if ((rng() & 3u) == 0u)
+								sc = -sc;
+							const float bi = -sc * 0.5f * static_cast<float>(qmax) + bj(rng);
+							wr(s_bytes.data(), g, sp.scale_dt, sc);
+							wr(b_bytes.data(), g, sp.bias_dt, bi);
+						}
+						dq.assign(static_cast<size_t>(E) * R * K, 0.0f);
+						for (uint32_t e = 0u; e < E; e++) {
+							const WeightBundle wb = bundle(e);
+							for (uint32_t row_i = 0u; row_i < R; row_i++)
+								dequant_weight_row(wb, row_i, K,
+										   dq.data() +
+											   (static_cast<size_t>(e) * R + row_i) * K);
+						}
+					}
+
+					const float *row(uint32_t r, uint32_t e = 0u) const
+					{
+						return dq.data() + (static_cast<size_t>(e) * R + r) * K;
+					}
+
+					MetalWeight to_weight(id<MTLDevice> d) const
+					{
+						MetalWeight w;
+						w.format           = WeightFormat::MlxAffine;
+						w.type             = GgmlType::Unknown;
+						w.n_planes         = 3u;
+						w.bits             = spec->bits;
+						w.group_size       = spec->gs;
+						w.K                = K;
+						w.R                = R;
+						w.row_bytes[0]     = static_cast<uint32_t>(w_rb);
+						w.row_bytes[1]     = static_cast<uint32_t>(s_rb);
+						w.row_bytes[2]     = static_cast<uint32_t>(b_rb);
+						w.plane_dtypes[0]  = PlaneDtype::U32;
+						w.plane_dtypes[1]  = spec->scale_dt;
+						w.plane_dtypes[2]  = spec->bias_dt;
+						w.plane_layouts[0] = PlaneLayout::RowMajor;
+						w.plane_layouts[1] = PlaneLayout::RowMajor;
+						w.plane_layouts[2] = PlaneLayout::RowMajor;
+						w.plane_bytes[0]   = exp_stride_0();
+						w.plane_bytes[1]   = exp_stride_1();
+						w.plane_bytes[2]   = exp_stride_2();
+						w.bufs[0]          = new_buf(d, w_words.data(), exp_stride_0());
+						w.bufs[1]          = new_buf(d, s_bytes.data(), exp_stride_1());
+						w.bufs[2]          = new_buf(d, b_bytes.data(), exp_stride_2());
+						return w;
+					}
+
+					MetalExpertWeight to_experts(id<MTLDevice> d, uint32_t first, uint32_t count) const
+					{
+						MetalExpertWeight w;
+						w.format           = WeightFormat::MlxAffine;
+						w.type             = GgmlType::Unknown;
+						w.n_planes         = 3u;
+						w.bits             = spec->bits;
+						w.group_size       = spec->gs;
+						w.K                = K;
+						w.R                = R;
+						w.n_experts        = count;
+						w.row_bytes[0]     = static_cast<uint32_t>(w_rb);
+						w.row_bytes[1]     = static_cast<uint32_t>(s_rb);
+						w.row_bytes[2]     = static_cast<uint32_t>(b_rb);
+						w.plane_dtypes[0]  = PlaneDtype::U32;
+						w.plane_dtypes[1]  = spec->scale_dt;
+						w.plane_dtypes[2]  = spec->bias_dt;
+						w.plane_layouts[0] = PlaneLayout::RowMajor;
+						w.plane_layouts[1] = PlaneLayout::RowMajor;
+						w.plane_layouts[2] = PlaneLayout::RowMajor;
+						w.expert_stride[0] = exp_stride_0();
+						w.expert_stride[1] = exp_stride_1();
+						w.expert_stride[2] = exp_stride_2();
+						w.plane_bytes[0]   = exp_stride_0() * count;
+						w.plane_bytes[1]   = exp_stride_1() * count;
+						w.plane_bytes[2]   = exp_stride_2() * count;
+						w.bufs[0]          = new_buf(
+							d,
+							reinterpret_cast<const uint8_t *>(w_words.data()) +
+								static_cast<size_t>(first) * exp_stride_0(),
+							exp_stride_0() * count);
+						w.bufs[1]          = new_buf(
+							d, s_bytes.data() + static_cast<size_t>(first) * exp_stride_1(),
+							exp_stride_1() * count);
+						w.bufs[2]          = new_buf(
+							d, b_bytes.data() + static_cast<size_t>(first) * exp_stride_2(),
+							exp_stride_2() * count);
+						return w;
+					}
+				};
+
+				auto within_mlx = [&](const Err &e, bool mc) {
+					return e.finite && e.max_abs < 2e-3 && within(e, mc);
+				};
+
+				const uint32_t kBits[6]   = {2u, 3u, 4u, 5u, 6u, 8u};
+				const uint32_t kGs[3]     = {32u, 64u, 128u};
+				const PlaneDtype kDts[3]  = {PlaneDtype::F16, PlaneDtype::BF16, PlaneDtype::F32};
+				const char *kDtNames[3]   = {"F16", "BF16", "F32"};
+				double worst_scalar = 0.0, worst_mc = 0.0;
+
+				for (uint32_t bi = 0u; bi < 6u; bi++) {
+					for (uint32_t gi = 0u; gi < 3u; gi++) {
+						const uint32_t idx = bi * 3u + gi;
+						const uint32_t si  = (idx / 3u) % 3u;
+						const uint32_t bdi = idx % 3u;
+						MlxQuantSpec sp{};
+						sp.bits     = kBits[bi];
+						sp.gs       = kGs[gi];
+						sp.scale_dt = kDts[si];
+						sp.bias_dt  = kDts[bdi];
+						std::snprintf(sp.name, sizeof(sp.name), "q%u_g%u_%s_%s",
+							      sp.bits, sp.gs, kDtNames[si], kDtNames[bdi]);
+						std::mt19937 rng(0xA1F0u + idx * 97u);
+
+						/* 1. embed_lookup_mlx (inline + buffer token IDs) */
+						{
+							const uint32_t K = 256u, V = 24u, n = 12u;
+							HostMlxQuant h;
+							h.init(sp, K, V, 1u, rng, write_mlx_scalar);
+							MetalWeight w = h.to_weight(env.dev);
+							REQUIRE_T(env.reg->supports_weight(w), sp, "MLX embed weight supported");
+							std::vector<int32_t> ids(n);
+							for (int32_t &id : ids)
+								id = static_cast<int32_t>(rng() % V);
+							std::vector<float> ref(static_cast<size_t>(n) * K);
+							for (uint32_t t = 0u; t < n; t++)
+								std::memcpy(ref.data() + static_cast<size_t>(t) * K,
+									    h.row(static_cast<uint32_t>(ids[t])),
+									    K * sizeof(float));
+							id<MTLBuffer> ids_buf = new_buf(env.dev, ids.data(),
+											ids.size() * sizeof(int32_t));
+							id<MTLBuffer> out     = new_buf(
+								env.dev, nullptr, (ref.size() + kSentinelTail) * sizeof(float));
+							for (int fb = 0; fb < 2; fb++) {
+								fill_sentinel(out);
+								int rc = -1;
+								const bool ok = gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+									return env.reg->encode_embed(
+										enc, w, fb ? nullptr : ids.data(),
+										fb ? ids_buf : nil, out, n, K);
+								}, &rc);
+								REQUIRE_T(ok && rc == 0, sp, "MLX embed completed");
+								REQUIRE_T(written_exactly(out, ref.size()), sp,
+									  "MLX embed wrote exact bounds");
+								const Err e = compare(static_cast<const float *>([out contents]),
+										      ref.data(), ref.size());
+								REQUIRE_T(e.finite && e.max_abs <= kDecodeMaxAbs, sp,
+									  "MLX embed matches CPU");
+							}
+							[ids_buf release];
+							[out release];
+							w.release();
+						}
+
+						/* 2. Dense matmul: nt=1 scalar, nt=4 scalar, nt=48 Wmma & Mpp */
+						{
+							struct Shape { uint32_t K, R; };
+							const Shape shapes[] = {{256u, 70u}, {384u, 131u}};
+							struct Run { uint32_t n; MatmulPath path; bool mc; };
+							std::vector<Run> runs = {
+								{ 1u, MatmulPath::Scalar, false},
+								{ 4u, MatmulPath::Scalar, false},
+								{48u, MatmulPath::Wmma,   true },
+							};
+							if (env.have_mpp)
+								runs.push_back({48u, MatmulPath::Mpp, true});
+							id<MTLBuffer> dummy = new_buf(env.dev, nullptr, 64u);
+							for (const Shape &sh : shapes) {
+								HostMlxQuant h;
+								h.init(sp, sh.K, sh.R, 1u, rng, write_mlx_scalar);
+								MetalWeight w = h.to_weight(env.dev);
+								REQUIRE_T(env.reg->supports_weight(w), sp, "MLX dense supported");
+								const std::vector<float> x = random_floats(
+									rng, static_cast<size_t>(48u + 1u) * sh.K, 1.0f);
+								const std::vector<float> bias = random_floats(rng, sh.R, 1.0f);
+								id<MTLBuffer> x_buf = new_buf(env.dev, x.data(),
+											      x.size() * sizeof(float));
+								id<MTLBuffer> b_buf = new_buf(env.dev, bias.data(),
+											      bias.size() * sizeof(float));
+								id<MTLBuffer> y_buf = new_buf(
+									env.dev, nullptr,
+									(static_cast<size_t>(48u) * sh.R + kSentinelTail) * sizeof(float));
+								for (const Run &run : runs) {
+									for (int wb = 0; wb < 2; wb++) {
+										const uint32_t x_row0 = wb ? 1u : 0u;
+										const size_t n_out    = static_cast<size_t>(run.n) * sh.R;
+										fill_sentinel(y_buf);
+										int rc = -1;
+										const bool ok = gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+											return env.reg->encode_matmul(
+												enc, x_buf,
+												static_cast<size_t>(x_row0) * sh.K * sizeof(float),
+												run.n, w, wb ? b_buf : nil, dummy, y_buf, run.path);
+										}, &rc);
+										REQUIRE_T(ok && rc == 0, sp, "MLX matmul completed");
+										REQUIRE_T(written_exactly(y_buf, n_out), sp,
+											  "MLX matmul wrote exact bounds");
+										const std::vector<float> ref = ref_matmul(
+											x.data() + static_cast<size_t>(x_row0) * sh.K,
+											run.n, h.dq.data(), sh.R, sh.K,
+											wb ? bias.data() : nullptr);
+										const Err e = compare(
+											static_cast<const float *>([y_buf contents]),
+											ref.data(), n_out);
+										double &worst = run.mc ? worst_mc : worst_scalar;
+										worst = std::max(worst, e.max_abs);
+										if (!within_mlx(e, run.mc))
+											std::fprintf(stderr,
+												     "  %s matmul n=%u path=%s bias=%d: max_abs=%.3e rel_l2=%.3e\n",
+												     sp.name, run.n, matmul_path_name(run.path),
+												     wb, e.max_abs, e.rel_l2);
+										REQUIRE_T(within_mlx(e, run.mc), sp, "MLX matmul matches CPU");
+									}
+								}
+								[x_buf release];
+								[b_buf release];
+								[y_buf release];
+								w.release();
+							}
+							[dummy release];
+						}
+
+						/* 3. Per-token MoE gate_up (separate + fused) & moe_down */
+						{
+							const uint32_t K = 256u, DFF = 128u, E = 4u, exp_start = 1u, exp_end = 3u;
+							const uint32_t n_tokens = 3u, top_k = 2u, n_local = exp_end - exp_start;
+							const std::vector<int32_t> ids = {0, 1, 2, 1, 0, 3};
+							const std::vector<float>   wts = {0.6f, 0.4f, 0.7f, 0.3f, 0.5f, 0.5f};
+							const std::vector<float>   x   = random_floats(
+								rng, static_cast<size_t>(n_tokens) * K, 1.0f);
+							HostMlxQuant hg, hu, hgu, hd;
+							hg.init(sp, K, DFF, E, rng, write_mlx_scalar);
+							hu.init(sp, K, DFF, E, rng, write_mlx_scalar);
+							hgu.init(sp, K, 2u * DFF, E, rng, write_mlx_scalar);
+							hd.init(sp, DFF, K, E, rng, write_mlx_scalar);
+							MetalExpertWeight mg  = hg.to_experts(env.dev, exp_start, n_local);
+							MetalExpertWeight mu  = hu.to_experts(env.dev, exp_start, n_local);
+							MetalExpertWeight mgu = hgu.to_experts(env.dev, exp_start, n_local);
+							MetalExpertWeight md  = hd.to_experts(env.dev, exp_start, n_local);
+							MetalExpertWeight none{};
+							REQUIRE_T(env.reg->supports_expert_weight(mg) &&
+								  env.reg->supports_expert_weight(mu) &&
+								  env.reg->supports_expert_weight(mgu) &&
+								  env.reg->supports_expert_weight(md),
+								  sp, "MLX expert weights supported");
+							id<MTLBuffer> x_buf   = new_buf(env.dev, x.data(), x.size() * sizeof(float));
+							id<MTLBuffer> eid_buf = new_buf(env.dev, ids.data(), ids.size() * sizeof(int32_t));
+							id<MTLBuffer> ew_buf  = new_buf(env.dev, wts.data(), wts.size() * sizeof(float));
+							const size_t n_act    = static_cast<size_t>(n_tokens) * top_k * DFF;
+							const size_t n_out    = static_cast<size_t>(n_tokens) * K;
+							id<MTLBuffer> act_buf = new_buf(env.dev, nullptr,
+											(n_act + kSentinelTail) * sizeof(float));
+							id<MTLBuffer> out_buf = new_buf(env.dev, nullptr,
+											(n_out + kSentinelTail) * sizeof(float));
+							for (int fused = 0; fused < 2; fused++) {
+								std::memset([act_buf contents], 0, [act_buf length]);
+								fill_sentinel(out_buf);
+								int rc_gu = -1, rc_dn = -1;
+								const bool ok = gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+									rc_gu = env.reg->encode_moe_gate_up(
+										enc, x_buf, fused ? mgu : mg, fused ? none : mu,
+										fused != 0, eid_buf, act_buf, n_tokens, top_k,
+										K, DFF, exp_start, exp_end);
+									if (rc_gu != 0)
+										return rc_gu;
+									rc_dn = env.reg->encode_moe_down(
+										enc, act_buf, md, eid_buf, ew_buf, out_buf,
+										n_tokens, top_k, DFF, K, exp_start, exp_end);
+									return rc_dn;
+								}, nullptr);
+								REQUIRE_T(ok && rc_gu == 0 && rc_dn == 0, sp, "MLX MoE decode completed");
+								REQUIRE_T(written_exactly(out_buf, n_out), sp, "MLX MoE down exact bounds");
+								std::vector<float> ref_act(n_act, 0.0f);
+								std::vector<float> ref_out(n_out, 0.0f);
+								for (uint32_t t = 0u; t < n_tokens; t++) {
+									const float *xt = x.data() + static_cast<size_t>(t) * K;
+									for (uint32_t s = 0u; s < top_k; s++) {
+										const uint32_t tk = t * top_k + s;
+										const int32_t eid = ids[tk];
+										if (eid < static_cast<int32_t>(exp_start) ||
+										    eid >= static_cast<int32_t>(exp_end))
+											continue;
+										const uint32_t e = static_cast<uint32_t>(eid);
+										for (uint32_t r = 0u; r < DFF; r++) {
+											const float *gr = fused ? hgu.row(r, e) : hg.row(r, e);
+											const float *ur = fused ? hgu.row(DFF + r, e) : hu.row(r, e);
+											const float g = static_cast<float>(dot_ref(gr, xt, K));
+											const float u = static_cast<float>(dot_ref(ur, xt, K));
+											ref_act[static_cast<size_t>(tk) * DFF + r] = silu_ref(g) * u;
+										}
+										for (uint32_t r = 0u; r < K; r++) {
+											const float dv = static_cast<float>(dot_ref(
+												hd.row(r, e),
+												ref_act.data() + static_cast<size_t>(tk) * DFF,
+												DFF));
+											ref_out[static_cast<size_t>(t) * K + r] += wts[tk] * dv;
+										}
+									}
+								}
+								const Err eo = compare(static_cast<const float *>([out_buf contents]),
+										       ref_out.data(), n_out);
+								worst_scalar = std::max(worst_scalar, eo.max_abs);
+								REQUIRE_T(within_mlx(eo, false), sp, "MLX MoE decode matches CPU");
+							}
+							[x_buf release];
+							[eid_buf release];
+							[ew_buf release];
+							[act_buf release];
+							[out_buf release];
+							mg.release();
+							mu.release();
+							mgu.release();
+							md.release();
+						}
+
+						/* 4. Grouped MoE gate_up & down (Wmma & Mpp) */
+						{
+							const uint32_t E = 4u, exp_start = 1u, exp_end = 3u;
+							const uint32_t n_tokens = 160u, top_k = 2u, n_local = exp_end - exp_start;
+							const uint32_t K = 256u, d_ff = 128u, R = 260u;
+							std::vector<int32_t> ids(static_cast<size_t>(n_tokens) * top_k);
+							for (int32_t &id : ids)
+								id = static_cast<int32_t>(rng() % E);
+							HostMlxQuant hg, hu, hgu, hd;
+							hg.init(sp, K, d_ff, E, rng, write_mlx_scalar);
+							hu.init(sp, K, d_ff, E, rng, write_mlx_scalar);
+							hgu.init(sp, K, 2u * d_ff, E, rng, write_mlx_scalar);
+							hd.init(sp, d_ff, R, E, rng, write_mlx_scalar);
+							MetalExpertWeight mg  = hg.to_experts(env.dev, exp_start, n_local);
+							MetalExpertWeight mu  = hu.to_experts(env.dev, exp_start, n_local);
+							MetalExpertWeight mgu = hgu.to_experts(env.dev, exp_start, n_local);
+							MetalExpertWeight md  = hd.to_experts(env.dev, exp_start, n_local);
+							MetalExpertWeight none{};
+							REQUIRE_T(env.reg->supports_grouped_moe_layer(mg, mu, false, md, n_tokens * top_k),
+								  sp, "MLX grouped MoE supported");
+							MoeGroupCpuResult g0;
+							REQUIRE_T(moe_group_tokens_cpu(ids.data(), n_tokens, top_k, exp_start, exp_end,
+										       METAL_MATMUL_BM_MMA, g0) == 0,
+								  sp, "grouped tokens oracle");
+							const uint32_t rows = g0.total_routed;
+							const std::vector<float> sx  = random_floats(rng, static_cast<size_t>(rows) * K, 1.0f);
+							const std::vector<float> act = random_floats(rng, static_cast<size_t>(rows) * d_ff, 1.0f);
+							const size_t n_act = static_cast<size_t>(rows) * d_ff;
+							const size_t n_out = static_cast<size_t>(rows) * R;
+							std::vector<float> ref_sep(n_act, 0.0f), ref_fus(n_act, 0.0f), ref_dn(n_out, 0.0f);
+							for (uint32_t le = 0u; le < n_local; le++) {
+								const uint32_t e = exp_start + le;
+								for (uint32_t i = g0.expert_offsets[le]; i < g0.expert_offsets[le + 1u]; i++) {
+									const float *xi = sx.data() + static_cast<size_t>(i) * K;
+									for (uint32_t c = 0u; c < d_ff; c++) {
+										const float gs_v = static_cast<float>(dot_ref(hg.row(c, e), xi, K));
+										const float us_v = static_cast<float>(dot_ref(hu.row(c, e), xi, K));
+										ref_sep[static_cast<size_t>(i) * d_ff + c] = silu_ref(gs_v) * us_v;
+										const float gf_v = static_cast<float>(dot_ref(hgu.row(c, e), xi, K));
+										const float uf_v = static_cast<float>(dot_ref(hgu.row(d_ff + c, e), xi, K));
+										ref_fus[static_cast<size_t>(i) * d_ff + c] = silu_ref(gf_v) * uf_v;
+									}
+									const float *ai = act.data() + static_cast<size_t>(i) * d_ff;
+									for (uint32_t c = 0u; c < R; c++)
+										ref_dn[static_cast<size_t>(i) * R + c] =
+											static_cast<float>(dot_ref(hd.row(c, e), ai, d_ff));
+								}
+							}
+							for (const GroupedPath &gp : grouped_paths(env.have_mpp)) {
+								MoeGroupCpuResult g;
+								REQUIRE_T(moe_group_tokens_cpu(ids.data(), n_tokens, top_k, exp_start, exp_end,
+											       gp.tile_m, g) == 0,
+									  sp, "grouped tokens per-path oracle");
+								std::vector<MetalMoeTileDesc> tiles(g.tile_map.size());
+								std::memcpy(tiles.data(), g.tile_map.data(),
+									    tiles.size() * sizeof(MetalMoeTileDesc));
+								MetalMoeIndirectArgs ia{};
+								ia.gate_up[0] = (d_ff + METAL_MATMUL_BN - 1u) / METAL_MATMUL_BN;
+								ia.gate_up[1] = static_cast<uint32_t>(tiles.size());
+								ia.gate_up[2] = 1u;
+								ia.down[0]    = (R + METAL_MATMUL_BN - 1u) / METAL_MATMUL_BN;
+								ia.down[1]    = static_cast<uint32_t>(tiles.size());
+								ia.down[2]    = 1u;
+								id<MTLBuffer> sx_buf  = new_buf(env.dev, sx.data(), sx.size() * sizeof(float));
+								id<MTLBuffer> ai_buf  = new_buf(env.dev, act.data(), act.size() * sizeof(float));
+								id<MTLBuffer> tm_buf  = new_buf(env.dev, tiles.data(),
+												tiles.size() * sizeof(MetalMoeTileDesc));
+								id<MTLBuffer> ia_buf  = new_buf(env.dev, &ia, sizeof(ia));
+								id<MTLBuffer> act_buf = new_buf(env.dev, nullptr,
+												(n_act + kSentinelTail) * sizeof(float));
+								id<MTLBuffer> out_buf = new_buf(env.dev, nullptr,
+												(n_out + kSentinelTail) * sizeof(float));
+								for (int fused = 0; fused < 2; fused++) {
+									fill_sentinel(act_buf);
+									int rc = -1;
+									const bool ok = gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+										return env.reg->encode_moe_grouped_gate_up(
+											enc, sx_buf, fused ? mgu : mg, fused ? none : mu,
+											fused != 0, tm_buf, ia_buf, act_buf, K, d_ff,
+											gp.path);
+									}, &rc);
+									REQUIRE_T(ok && rc == 0, sp, "MLX grouped gate_up completed");
+									REQUIRE_T(written_exactly(act_buf, n_act), sp,
+										  "MLX grouped gate_up exact bounds");
+									const Err ea = compare(static_cast<const float *>([act_buf contents]),
+											       fused ? ref_fus.data() : ref_sep.data(), n_act);
+									worst_mc = std::max(worst_mc, ea.max_abs);
+									REQUIRE_T(within_mlx(ea, true), sp, "MLX grouped gate_up matches CPU");
+								}
+								fill_sentinel(out_buf);
+								int rc_dn = -1;
+								const bool ok_dn = gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+									return env.reg->encode_moe_grouped_down(
+										enc, ai_buf, md, tm_buf, ia_buf, out_buf, d_ff, R, gp.path);
+								}, &rc_dn);
+								REQUIRE_T(ok_dn && rc_dn == 0, sp, "MLX grouped down completed");
+								REQUIRE_T(written_exactly(out_buf, n_out), sp,
+									  "MLX grouped down exact bounds");
+								const Err ed = compare(static_cast<const float *>([out_buf contents]),
+										       ref_dn.data(), n_out);
+								worst_mc = std::max(worst_mc, ed.max_abs);
+								REQUIRE_T(within_mlx(ed, true), sp, "MLX grouped down matches CPU");
+								[sx_buf release];
+								[ai_buf release];
+								[tm_buf release];
+								[ia_buf release];
+								[act_buf release];
+								[out_buf release];
+							}
+							mg.release();
+							mu.release();
+							mgu.release();
+							md.release();
+						}
+					}
+				}
+				std::printf("[PASS] MLX Affine 18 variants ({2,3,4,5,6,8}-bit x {32,64,128}, F16/BF16/F32) "
+					    "embed/dense/MoE/grouped parity (scalar=%.3e, mc=%.3e)\n",
+					    worst_scalar, worst_mc);
+
+				/* 5. Mixed-precision MoE: same bits + different gs vs different bits */
+				{
+					const uint32_t K = 256u, d_ff = 128u, E = 2u;
+					const uint32_t n_tokens = 96u, top_k = 1u;
+					std::mt19937 rng(0x5A1Eu);
+					std::vector<int32_t> ids(n_tokens);
+					for (uint32_t t = 0u; t < n_tokens; t++)
+						ids[t] = static_cast<int32_t>(t % E);
+					const std::vector<float> x = random_floats(rng, static_cast<size_t>(n_tokens) * K, 1.0f);
+
+					/* 5a. Same bits, different group_size (gate=32, up=128) across all 6 bit widths */
+					for (uint32_t bits : kBits) {
+						MlxQuantSpec gs_sp{bits, 32u, PlaneDtype::F16, PlaneDtype::BF16, "same_bits_g32"};
+						MlxQuantSpec us_sp{bits, 128u, PlaneDtype::BF16, PlaneDtype::F32, "same_bits_g128"};
+						MlxQuantSpec ds_sp{bits, 64u, PlaneDtype::F16, PlaneDtype::F16, "same_bits_g64"};
+						HostMlxQuant hg, hu, hd;
+						hg.init(gs_sp, K, d_ff, E, rng, write_mlx_scalar);
+						hu.init(us_sp, K, d_ff, E, rng, write_mlx_scalar);
+						hd.init(ds_sp, d_ff, K, E, rng, write_mlx_scalar);
+						MetalExpertWeight mg = hg.to_experts(env.dev, 0u, E);
+						MetalExpertWeight mu = hu.to_experts(env.dev, 0u, E);
+						MetalExpertWeight md = hd.to_experts(env.dev, 0u, E);
+						REQUIRE_T(env.reg->supports_grouped_moe_layer(mg, mu, false, md, n_tokens),
+							  gs_sp, "same-bits diff-gs must be accepted by grouped MoE");
+
+						/* Per-token gate_up */
+						id<MTLBuffer> x_buf   = new_buf(env.dev, x.data(), x.size() * sizeof(float));
+						id<MTLBuffer> eid_buf = new_buf(env.dev, ids.data(), ids.size() * sizeof(int32_t));
+						const size_t n_act    = static_cast<size_t>(n_tokens) * d_ff;
+						id<MTLBuffer> act_buf = new_buf(env.dev, nullptr,
+										(n_act + kSentinelTail) * sizeof(float));
+						fill_sentinel(act_buf);
+						int rc_pt = -1;
+						const bool ok_pt = gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+							return env.reg->encode_moe_gate_up(enc, x_buf, mg, mu, false, eid_buf, act_buf,
+											   n_tokens, top_k, K, d_ff, 0u, E);
+						}, &rc_pt);
+						REQUIRE_T(ok_pt && rc_pt == 0, gs_sp, "same-bits diff-gs per-token gate_up");
+						std::vector<float> ref_pt(n_act, 0.0f);
+						for (uint32_t t = 0u; t < n_tokens; t++) {
+							const uint32_t e = static_cast<uint32_t>(ids[t]);
+							const float *xt  = x.data() + static_cast<size_t>(t) * K;
+							for (uint32_t r = 0u; r < d_ff; r++) {
+								const float gv = static_cast<float>(dot_ref(hg.row(r, e), xt, K));
+								const float uv = static_cast<float>(dot_ref(hu.row(r, e), xt, K));
+								ref_pt[static_cast<size_t>(t) * d_ff + r] = silu_ref(gv) * uv;
+							}
+						}
+						const Err e_pt = compare(static_cast<const float *>([act_buf contents]),
+									 ref_pt.data(), n_act);
+						REQUIRE_T(within_mlx(e_pt, false), gs_sp, "same-bits diff-gs per-token matches CPU");
+
+						/* Grouped gate_up across Wmma & Mpp */
+						for (const GroupedPath &gp : grouped_paths(env.have_mpp)) {
+							MoeGroupCpuResult g;
+							REQUIRE_T(moe_group_tokens_cpu(ids.data(), n_tokens, top_k, 0u, E, gp.tile_m, g) == 0,
+								  gs_sp, "same-bits diff-gs grouping");
+							std::vector<MetalMoeTileDesc> tiles(g.tile_map.size());
+							std::memcpy(tiles.data(), g.tile_map.data(),
+								    tiles.size() * sizeof(MetalMoeTileDesc));
+							std::vector<float> sx(static_cast<size_t>(g.total_routed) * K);
+							std::vector<float> ref_grp(static_cast<size_t>(g.total_routed) * d_ff);
+							for (uint32_t le = 0u; le < E; le++) {
+								for (uint32_t i = g.expert_offsets[le]; i < g.expert_offsets[le + 1u]; i++) {
+									const uint32_t orig_t = g.sorted_tok_idx[i];
+									const float *xt       = x.data() + static_cast<size_t>(orig_t) * K;
+									std::memcpy(sx.data() + static_cast<size_t>(i) * K, xt,
+										    K * sizeof(float));
+									for (uint32_t c = 0u; c < d_ff; c++) {
+										const float gv = static_cast<float>(dot_ref(hg.row(c, le), xt, K));
+										const float uv = static_cast<float>(dot_ref(hu.row(c, le), xt, K));
+										ref_grp[static_cast<size_t>(i) * d_ff + c] = silu_ref(gv) * uv;
+									}
+								}
+							}
+							MetalMoeIndirectArgs ia{};
+							ia.gate_up[0] = (d_ff + METAL_MATMUL_BN - 1u) / METAL_MATMUL_BN;
+							ia.gate_up[1] = static_cast<uint32_t>(tiles.size());
+							ia.gate_up[2] = 1u;
+							id<MTLBuffer> sx_buf = new_buf(env.dev, sx.data(), sx.size() * sizeof(float));
+							id<MTLBuffer> tm_buf = new_buf(env.dev, tiles.data(),
+										       tiles.size() * sizeof(MetalMoeTileDesc));
+							id<MTLBuffer> ia_buf = new_buf(env.dev, &ia, sizeof(ia));
+							fill_sentinel(act_buf);
+							int rc_g = -1;
+							const bool ok_g = gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+								return env.reg->encode_moe_grouped_gate_up(
+									enc, sx_buf, mg, mu, false, tm_buf, ia_buf, act_buf,
+									K, d_ff, gp.path);
+							}, &rc_g);
+							REQUIRE_T(ok_g && rc_g == 0, gs_sp, "same-bits diff-gs grouped gate_up");
+							const Err e_g = compare(static_cast<const float *>([act_buf contents]),
+										ref_grp.data(), ref_grp.size());
+							REQUIRE_T(within_mlx(e_g, true), gs_sp, "same-bits diff-gs grouped matches CPU");
+							[sx_buf release];
+							[tm_buf release];
+							[ia_buf release];
+						}
+						[x_buf release];
+						[eid_buf release];
+						[act_buf release];
+						mg.release();
+						mu.release();
+						md.release();
+					}
+
+					/* 5b. Different bits: generic per-token succeeds, grouped MoE vetoes with -ENOTSUP */
+					const struct { uint32_t gb, gg, ub, ug; } kDiffPairs[] = {
+						{2u, 64u, 5u, 32u},
+						{3u, 128u, 6u, 64u},
+						{8u, 32u, 4u, 128u},
+					};
+					for (const auto &dp : kDiffPairs) {
+						MlxQuantSpec gs_sp{dp.gb, dp.gg, PlaneDtype::F16, PlaneDtype::BF16, "diff_bits_g"};
+						MlxQuantSpec us_sp{dp.ub, dp.ug, PlaneDtype::F32, PlaneDtype::F16, "diff_bits_u"};
+						HostMlxQuant hg, hu;
+						hg.init(gs_sp, K, d_ff, E, rng, write_mlx_scalar);
+						hu.init(us_sp, K, d_ff, E, rng, write_mlx_scalar);
+						MetalExpertWeight mg = hg.to_experts(env.dev, 0u, E);
+						MetalExpertWeight mu = hu.to_experts(env.dev, 0u, E);
+						REQUIRE_T(!env.reg->supports_grouped_moe_layer(mg, mu, false, mg, n_tokens),
+							  gs_sp, "diff-bits must veto grouped MoE");
+						id<MTLBuffer> x_buf   = new_buf(env.dev, x.data(), x.size() * sizeof(float));
+						id<MTLBuffer> eid_buf = new_buf(env.dev, ids.data(), ids.size() * sizeof(int32_t));
+						id<MTLBuffer> tm_buf  = new_buf(env.dev, nullptr, sizeof(MetalMoeTileDesc));
+						id<MTLBuffer> ia_buf  = new_buf(env.dev, nullptr, sizeof(MetalMoeIndirectArgs));
+						const size_t n_act    = static_cast<size_t>(n_tokens) * d_ff;
+						id<MTLBuffer> act_buf = new_buf(env.dev, nullptr,
+										(n_act + kSentinelTail) * sizeof(float));
+						int rc_veto = 0;
+						gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+							return env.reg->encode_moe_grouped_gate_up(
+								enc, x_buf, mg, mu, false, tm_buf, ia_buf, act_buf,
+								K, d_ff, MatmulPath::Wmma);
+						}, &rc_veto);
+						REQUIRE_T(rc_veto == -ENOTSUP, gs_sp, "diff-bits grouped gate_up returns -ENOTSUP");
+						fill_sentinel(act_buf);
+						int rc_gen = -1;
+						const bool ok_gen = gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+							return env.reg->encode_moe_gate_up(enc, x_buf, mg, mu, false, eid_buf,
+											   act_buf, n_tokens, top_k, K, d_ff, 0u, E);
+						}, &rc_gen);
+						REQUIRE_T(ok_gen && rc_gen == 0, gs_sp, "diff-bits generic per-token gate_up");
+						std::vector<float> ref_gen(n_act, 0.0f);
+						for (uint32_t t = 0u; t < n_tokens; t++) {
+							const uint32_t e = static_cast<uint32_t>(ids[t]);
+							const float *xt  = x.data() + static_cast<size_t>(t) * K;
+							for (uint32_t r = 0u; r < d_ff; r++) {
+								const float gv = static_cast<float>(dot_ref(hg.row(r, e), xt, K));
+								const float uv = static_cast<float>(dot_ref(hu.row(r, e), xt, K));
+								ref_gen[static_cast<size_t>(t) * d_ff + r] = silu_ref(gv) * uv;
+							}
+						}
+						const Err e_gen = compare(static_cast<const float *>([act_buf contents]),
+									  ref_gen.data(), n_act);
+						REQUIRE_T(within_mlx(e_gen, false), gs_sp, "diff-bits generic matches CPU");
+						[x_buf release];
+						[eid_buf release];
+						[tm_buf release];
+						[ia_buf release];
+						[act_buf release];
+						mg.release();
+						mu.release();
+					}
+
+					/* 5c. Negative live supports_weight / supports_expert_weight rejections */
+					{
+						MlxQuantSpec valid_sp{5u, 64u, PlaneDtype::F16, PlaneDtype::F16, "neg_base"};
+						HostMlxQuant h;
+						h.init(valid_sp, 128u, 16u, 1u, rng, write_mlx_scalar);
+						MetalWeight w_bad = h.to_weight(env.dev);
+						REQUIRE_T(env.reg->supports_weight(w_bad), valid_sp, "baseline valid MLX weight");
+						w_bad.bits = 7u;
+						REQUIRE_T(!env.reg->supports_weight(w_bad), valid_sp, "rejects bits=7");
+						w_bad.bits = 5u;
+						w_bad.group_size = 16u;
+						REQUIRE_T(!env.reg->supports_weight(w_bad), valid_sp, "rejects gs=16");
+						w_bad.group_size = 64u;
+						w_bad.row_bytes[0] -= 4u;
+						REQUIRE_T(!env.reg->supports_weight(w_bad), valid_sp, "rejects short row_bytes[0]");
+						w_bad.release();
+					}
+				}
+				std::printf("[PASS] MLX Affine mixed-precision MoE (same-bits diff-gs grouped, "
+					    "diff-bits generic + veto, negative checks)\n");
+			};
+			run_mlx_parity();
 		}
 	}
 	if (queue != nil)
@@ -1137,6 +1844,27 @@ int main()
 			      "low-bit GGML rejects a row_bytes shorter than the K/256 super-blocks");
 		}
 
+		/* Validate all 18 MLX Affine (bits, group_size) variants + negative rejections */
+		for (uint32_t bits : {2u, 3u, 4u, 5u, 6u, 8u}) {
+			for (uint32_t gs : {32u, 64u, 128u}) {
+				uint64_t w_words = 0u;
+				CHECK(mlx_affine_row_words(256u, bits, w_words), "mlx_affine_row_words");
+				WeightBundle wb_v{};
+				wb_v.format              = WeightFormat::MlxAffine;
+				wb_v.n_planes            = 3u;
+				wb_v.bits                = bits;
+				wb_v.group_size          = gs;
+				wb_v.planes[0].dtype     = PlaneDtype::U32;
+				wb_v.planes[0].row_bytes = static_cast<uint32_t>(w_words * 4u);
+				wb_v.planes[1].dtype     = PlaneDtype::F16;
+				wb_v.planes[1].row_bytes = (256u / gs) * 2u;
+				wb_v.planes[2].dtype     = PlaneDtype::BF16;
+				wb_v.planes[2].row_bytes = (256u / gs) * 2u;
+				CHECK(reg.validate_bundle(wb_v, 256u, 16u, false) == 0, "valid MLX bundle");
+				CHECK(reg.validate_bundle(wb_v, 256u, 16u, true) == 0, "valid MLX expert bundle");
+			}
+		}
+
 		WeightBundle wb_mlx{};
 		wb_mlx.format              = WeightFormat::MlxAffine;
 		wb_mlx.n_planes            = 3u;
@@ -1145,8 +1873,6 @@ int main()
 		wb_mlx.planes[0].dtype     = PlaneDtype::U32;  wb_mlx.planes[0].row_bytes = 64u;
 		wb_mlx.planes[1].dtype     = PlaneDtype::F16;  wb_mlx.planes[1].row_bytes = 4u;
 		wb_mlx.planes[2].dtype     = PlaneDtype::BF16; wb_mlx.planes[2].row_bytes = 4u;
-		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == 0, "valid MLX bundle");
-		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, true) == 0, "valid MLX expert bundle");
 
 		wb_mlx.planes[1].layout = PlaneLayout::InputVec;
 		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -EINVAL,
@@ -1156,10 +1882,25 @@ int main()
 		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -EINVAL,
 		      "MLX rejects unaligned F16 scale row_bytes");
 		wb_mlx.planes[1].row_bytes = 4u;
-		wb_mlx.bits                = 2u;
+		wb_mlx.planes[0].row_bytes = 60u; /* shorter than (128 >> 5) * 4 * 4 = 64 */
+		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -EINVAL,
+		      "MLX rejects short weight row_bytes");
+		wb_mlx.planes[0].row_bytes = 64u;
+		CHECK(reg.validate_bundle(wb_mlx, 96u, 16u, false) == -EINVAL,
+		      "MLX rejects K not divisible by group_size");
+		wb_mlx.bits                = 1u;
 		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -ENOTSUP,
-		      "MLX rejects unsupported bit width");
-
+		      "MLX rejects unsupported bits=1");
+		wb_mlx.bits                = 7u;
+		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -ENOTSUP,
+		      "MLX rejects unsupported bits=7");
+		wb_mlx.bits                = 5u;
+		wb_mlx.group_size          = 16u;
+		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -ENOTSUP,
+		      "MLX rejects unsupported group_size=16");
+		wb_mlx.group_size          = 256u;
+		CHECK(reg.validate_bundle(wb_mlx, 256u, 16u, false) == -ENOTSUP,
+		      "MLX rejects unsupported group_size=256");
 		/* Built-in Fp8Block2D validate_bundle() & tile_row_phase guards */
 		WeightBundle wb_fp8{};
 		wb_fp8.format                  = WeightFormat::Fp8Block2D;
@@ -1190,6 +1931,7 @@ int main()
 		CHECK(reg.validate_bundle(wb_gg, 128u, 16u, false) == -EINVAL,
 		      "GGML rejects non-zero tile_row_phase");
 		wb_mlx.bits                     = 4u;
+		wb_mlx.group_size               = 64u;
 		wb_mlx.planes[1].tile_row_phase = 1u;
 		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -EINVAL,
 		      "MLX rejects non-zero tile_row_phase");
