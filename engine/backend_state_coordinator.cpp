@@ -119,21 +119,25 @@ void convert_recurrent_state(RecurrentStateFormat src_fmt,
 	if (n_elems == 0u || !src || !dst)
 		return;
 	if (src_fmt == dst_fmt) {
-		std::memcpy(dst, src, recurrent_state_bytes(src_fmt, n_elems));
+		if (src != dst)
+			std::memcpy(dst, src, recurrent_state_bytes(src_fmt, n_elems));
 		return;
 	}
 
-	/* Fast direct pairs without intermediate buffer allocation when possible. */
+	/* Fast direct pairs without intermediate buffer allocation; memcpy avoids misaligned float UB. */
 	if (src_fmt == RecurrentStateFormat::Fp32 && dst_fmt == RecurrentStateFormat::Bf16) {
-		const auto *sp = reinterpret_cast<const float *>(src);
-		for (size_t i = 0u; i < n_elems; i++)
-			write_u16_le(dst + i * 2u, f32_to_bf16(sp[i]));
+		for (size_t i = 0u; i < n_elems; i++) {
+			float v = 0.0f;
+			std::memcpy(&v, src + i * sizeof(float), sizeof(float));
+			write_u16_le(dst + i * 2u, f32_to_bf16(v));
+		}
 		return;
 	}
 	if (src_fmt == RecurrentStateFormat::Bf16 && dst_fmt == RecurrentStateFormat::Fp32) {
-		auto *dp = reinterpret_cast<float *>(dst);
-		for (size_t i = 0u; i < n_elems; i++)
-			dp[i] = bf16_to_f32(read_u16_le(src + i * 2u));
+		for (size_t i = 0u; i < n_elems; i++) {
+			const float v = bf16_to_f32(read_u16_le(src + i * 2u));
+			std::memcpy(dst + i * sizeof(float), &v, sizeof(float));
+		}
 		return;
 	}
 

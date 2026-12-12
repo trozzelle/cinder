@@ -24,6 +24,7 @@
 #include "gguf.h"
 #include "kv_block_pool.h"
 #include "model_config.h"
+#include "quant_format.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -3286,6 +3287,66 @@ void test_kv_types_extended_metadata_and_codecs()
 		CHECK(all_zero, "TQ4/TQ3 zero-vector guard");
 	}
 
+	/* 7. Direct f32_to_fp8_e4m3fn RNE & special-value checks (no FE_INVALID on NaN) */
+	{
+		const float qnan = std::numeric_limits<float>::quiet_NaN();
+		const float inf  = std::numeric_limits<float>::infinity();
+		CHECK(f32_to_fp8_e4m3fn(qnan) == 0x7Fu &&
+		      f32_to_fp8_e4m3fn(-qnan) == 0xFFu,
+		      "f32_to_fp8_e4m3fn preserves signed NaN");
+		CHECK(f32_to_fp8_e4m3fn(inf) == 0x7Eu &&
+		      f32_to_fp8_e4m3fn(-inf) == 0xFEu,
+		      "f32_to_fp8_e4m3fn saturates +/-Inf to +/-448");
+		CHECK(f32_to_fp8_e4m3fn(0.0f) == 0x00u &&
+		      f32_to_fp8_e4m3fn(-0.0f) == 0x80u,
+		      "f32_to_fp8_e4m3fn preserves signed zero");
+		/* Subnormal RNE ties: 1/1024 -> 0, 1.5/512 -> 2, 6.5/512 -> 6, 7.5/512 -> 8 (min normal) */
+		CHECK(f32_to_fp8_e4m3fn(1.0f / 1024.0f) == 0x00u &&
+		      f32_to_fp8_e4m3fn(1.5f / 512.0f) == 0x02u &&
+		      f32_to_fp8_e4m3fn(6.5f / 512.0f) == 0x06u &&
+		      f32_to_fp8_e4m3fn(7.5f / 512.0f) == 0x08u,
+		      "f32_to_fp8_e4m3fn subnormal RNE ties");
+		/* Normal tie to 448 (0x7E) and saturation past 448 */
+		CHECK(f32_to_fp8_e4m3fn(432.0f) == 0x7Eu &&
+		      f32_to_fp8_e4m3fn(464.0f) == 0x7Eu &&
+		      f32_to_fp8_e4m3fn(-464.0f) == 0xFEu,
+		      "f32_to_fp8_e4m3fn normal RNE and saturation ties");
+	}
+
+	/* 8. TQ4/TQ3 large-finite (> 65504) and FLT_MAX inputs stay finite (never encode FP16 +Inf) */
+	{
+		float huge1[32], huge2[32];
+		for (uint32_t i = 0u; i < 32u; i++) {
+			huge1[i] = (i & 1u) ? -120000.0f : 100000.0f;
+			huge2[i] = (i & 1u) ? -std::numeric_limits<float>::max()
+					    : std::numeric_limits<float>::max();
+		}
+		float q_rot[32];
+		for (uint32_t i = 0u; i < 32u; i++)
+			q_rot[i] = (i & 1u) ? -0.5f : 0.5f;
+		for (const float *vec : {huge1, huge2}) {
+			for (KvCacheType t : {KvCacheType::TQ4, KvCacheType::TQ3}) {
+				std::vector<uint8_t> hrow(kv_row_bytes(t, 32u));
+				quantize_kv_row(t, vec, hrow.data(), 32u);
+				const uint16_t d_bits = static_cast<uint16_t>(hrow[0] | (hrow[1] << 8));
+				CHECK(d_bits <= 0x7BFFu, "TQ4/TQ3 scale clamped to finite FP16");
+				dequantize_kv_row(t, hrow.data(), dec, 32u);
+				bool all_fin = true;
+				for (uint32_t i = 0u; i < 32u; i++)
+					all_fin &= std::isfinite(dec[i]);
+				CHECK(all_fin, "TQ4/TQ3 dequant finite on huge inputs");
+				CHECK(std::isfinite(dot_kv_row_rotated(t, hrow.data(), q_rot, 32u)),
+				      "TQ4/TQ3 dot finite on huge inputs");
+				float acc[32] = {};
+				axpy_kv_row_rotated(t, hrow.data(), 0.0f, acc, 32u);
+				bool acc_fin = true;
+				for (uint32_t i = 0u; i < 32u; i++)
+					acc_fin &= std::isfinite(acc[i]);
+				CHECK(acc_fin, "TQ4/TQ3 zero-weight axpy produces no NaN on huge inputs");
+			}
+		}
+	}
+
 	std::printf("[PASS] test_kv_types_extended_metadata_and_codecs\n");
 }
 
@@ -3447,6 +3508,70 @@ void test_coordinator_recurrent_state_v3_and_codec()
 	      coord.restore_state_snapshot_slot(0u, v2_fp32_snap, 0u, 0u, fake) == 0,
 	      "legacy v2 Fp32 snapshot restores into live Bf16 backend");
 
+
+	/* Odd non-zero seq_len misaligned DeltaS payload offset (50 B/tok * 3 = 150 B, mod 4 == 2) */
+	{
+		for (RecurrentStateFormat live : {RecurrentStateFormat::Bf16, RecurrentStateFormat::Fp32}) {
+			const RecurrentStateFormat cached = (live == RecurrentStateFormat::Bf16)
+								    ? RecurrentStateFormat::Fp32
+								    : RecurrentStateFormat::Bf16;
+			CHECK(coord.alloc_state_paged({32u, 2u, 0u, KvCacheType::F8_E4M3, KvCacheType::TQ4,
+						       live, cached}, fake) == 0,
+			      "alloc asymmetric KV for odd seq_len alignment check");
+			CHECK(coord.ensure_writable_slot_blocks(0u, 0u, 3u) == 0, "reserve 3 tokens slot 0");
+			convert_recurrent_state(RecurrentStateFormat::Fp32,
+						reinterpret_cast<const uint8_t *>(ref_s.data()),
+						live, fake.delta_s[0].data(), 64u);
+			/* Self-copy no-op guard */
+			convert_recurrent_state(live, fake.delta_s[0].data(),
+						live, fake.delta_s[0].data(), 64u);
+			StateSnapshot misaligned_snap;
+			CHECK(coord.capture_state_snapshot_slot(0u, 3u, 0u, misaligned_snap, fake) == 0,
+			      "capture odd seq_len misaligned DeltaS offset");
+			CHECK(coord.restore_state_snapshot_slot(1u, misaligned_snap, 0u, 0u, fake) == 0,
+			      "restore odd seq_len misaligned DeltaS offset");
+			std::vector<float> got(64u);
+			convert_recurrent_state(live, fake.delta_s[1].data(),
+						RecurrentStateFormat::Fp32,
+						reinterpret_cast<uint8_t *>(got.data()), 64u);
+			CHECK(max_abs_diff(got, ref_s) <= 0.03f,
+			      "odd seq_len misaligned Fp32<->Bf16 snapshot round-trip accurate");
+		}
+	}
+
+	/* validate_state_snapshot_header rejects v3 for v2-only / non-recurrent / FP32 callers */
+	{
+		CHECK(coord.alloc_state_paged({32u, 2u, 0u, KvCacheType::TQ4, KvCacheType::TQ3,
+					       RecurrentStateFormat::Bf16, RecurrentStateFormat::Bf16}, fake) == 0,
+		      "alloc v3 bf16");
+		StateSnapshot v3_snap;
+		CHECK(coord.capture_state_snapshot_slot(0u, 0u, 0u, v3_snap, fake) == 0, "capture v3 bf16");
+		StateSnapshotHeader hdr{};
+		uint32_t            copy_seq  = 0u;
+		uint32_t            mtp_copy  = 0u;
+		size_t              hdr_bytes = 0u;
+		/* Null header_bytes_out rejected */
+		CHECK(validate_state_snapshot_header(v3_snap, kSnapMagicCpu, 0u, 2u, false, false, true,
+						     32u, 0u, hdr, copy_seq, mtp_copy, false,
+						     KvCacheType::TQ4, KvCacheType::TQ3,
+						     false, RecurrentStateFormat::Bf16, nullptr) == -EINVAL,
+		      "v3 rejected when header_bytes_out is null");
+		/* Non-recurrent caller rejected */
+		CHECK(validate_state_snapshot_header(v3_snap, kSnapMagicCpu, 0u, 2u, false, false, false,
+						     32u, 0u, hdr, copy_seq, mtp_copy, false,
+						     KvCacheType::TQ4, KvCacheType::TQ3,
+						     false, RecurrentStateFormat::Bf16, &hdr_bytes) == -EINVAL,
+		      "v3 rejected when has_owned_recurrent is false");
+		/* FP32 expected_state_fmt rejected even if extension bytes zeroed */
+		StateSnapshot v3_zero = v3_snap;
+		StateSnapshotHeaderV3Ext zero_ext{0u, 0u};
+		std::memcpy(v3_zero.payload.data() + sizeof(StateSnapshotHeader), &zero_ext, sizeof(zero_ext));
+		CHECK(validate_state_snapshot_header(v3_zero, kSnapMagicCpu, 0u, 2u, false, false, true,
+						     32u, 0u, hdr, copy_seq, mtp_copy, false,
+						     KvCacheType::TQ4, KvCacheType::TQ3,
+						     false, RecurrentStateFormat::Fp32, &hdr_bytes) == -EINVAL,
+		      "v3 rejected when expected_state_fmt is Fp32");
+	}
 	std::printf("[PASS] test_coordinator_recurrent_state_v3_and_codec\n");
 }
 

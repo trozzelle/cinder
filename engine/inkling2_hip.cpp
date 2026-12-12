@@ -860,7 +860,9 @@ public:
 	{
 		if (!model_loaded_)
 			return -EINVAL;
-		if (kv.max_seq_len == 0u || kv.max_slots == 0u || kv.max_slots > kMaxBatchSlots)
+		if (kv.max_seq_len == 0u || kv.max_slots == 0u || kv.max_slots > kMaxBatchSlots ||
+		    !recurrent_state_format_is_valid_live(kv.live_state_format) ||
+		    !recurrent_state_format_is_valid_cached(kv.cached_state_format))
 			return -EINVAL;
 
 		/* Configure aside: a rejected request (a KV type the head dimension cannot hold) keeps the current state and graphs. */

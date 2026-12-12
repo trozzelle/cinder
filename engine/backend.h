@@ -185,6 +185,9 @@ inline int validate_state_snapshot_header(const StateSnapshot &snap,
 		if (expected_state_fmt != RecurrentStateFormat::Fp32)
 			return -EINVAL;
 	} else if (hdr.version == 3u) {
+		if (!header_bytes_out || !has_owned_recurrent ||
+		    expected_state_fmt == RecurrentStateFormat::Fp32)
+			return -EINVAL;
 		hdr_bytes = sizeof(StateSnapshotHeader) + sizeof(StateSnapshotHeaderV3Ext);
 		if (snap.payload.size() < hdr_bytes)
 			return -EINVAL;

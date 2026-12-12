@@ -210,12 +210,16 @@ void quantize_kv_row(KvCacheType t, const float *src, uint8_t *dst, uint32_t hd)
 			}
 			rht32_forward_block(y);
 			float sum_sq = 0.0f;
-			for (uint32_t j = 0u; j < 32u; j++)
+			for (uint32_t j = 0u; j < 32u; j++) {
+				if (!std::isfinite(y[j]))
+					y[j] = 0.0f;
 				sum_sq += y[j] * y[j];
-			const float sigma = std::sqrt(sum_sq * (1.0f / 32.0f));
-			const uint16_t d_bits = f32_to_f16(sigma);
-			const float d = f16_to_f32(d_bits);
-			const float id = (d >= 1e-30f) ? (1.0f / d) : 0.0f;
+			}
+			const float    sigma  = std::sqrt(sum_sq * (1.0f / 32.0f));
+			const uint16_t d_bits = std::isnan(sigma) ? 0u
+						: (!(sigma < 65504.0f) ? 0x7BFFu : f32_to_f16(sigma));
+			const float    d      = f16_to_f32(d_bits);
+			const float    id     = (d >= 1e-30f) ? (1.0f / d) : 0.0f;
 			uint8_t *blk = dst + static_cast<size_t>(g) * 18u;
 			write_u16_le(blk, d_bits);
 			uint8_t *qs = blk + 2u;
@@ -238,12 +242,16 @@ void quantize_kv_row(KvCacheType t, const float *src, uint8_t *dst, uint32_t hd)
 			}
 			rht32_forward_block(y);
 			float sum_sq = 0.0f;
-			for (uint32_t j = 0u; j < 32u; j++)
+			for (uint32_t j = 0u; j < 32u; j++) {
+				if (!std::isfinite(y[j]))
+					y[j] = 0.0f;
 				sum_sq += y[j] * y[j];
-			const float sigma = std::sqrt(sum_sq * (1.0f / 32.0f));
-			const uint16_t d_bits = f32_to_f16(sigma);
-			const float d = f16_to_f32(d_bits);
-			const float id = (d >= 1e-30f) ? (1.0f / d) : 0.0f;
+			}
+			const float    sigma  = std::sqrt(sum_sq * (1.0f / 32.0f));
+			const uint16_t d_bits = std::isnan(sigma) ? 0u
+						: (!(sigma < 65504.0f) ? 0x7BFFu : f32_to_f16(sigma));
+			const float    d      = f16_to_f32(d_bits);
+			const float    id     = (d >= 1e-30f) ? (1.0f / d) : 0.0f;
 			uint8_t *blk = dst + static_cast<size_t>(g) * 14u;
 			write_u16_le(blk, d_bits);
 			uint8_t *qs = blk + 2u;

@@ -649,6 +649,12 @@ void test_rejections()
 	kv.kv_type_k = static_cast<KvCacheType>(7u);
 	CHECK(be->alloc_state_paged(kv) == -EINVAL, "unknown KV type is rejected");
 	kv.kv_type_k = KvCacheType::F16;
+	kv.live_state_format = RecurrentStateFormat::Q8_0;
+	CHECK(be->alloc_state_paged(kv) == -EINVAL, "invalid live recurrent format is rejected");
+	kv.live_state_format = RecurrentStateFormat::Fp32;
+	kv.cached_state_format = static_cast<RecurrentStateFormat>(99u);
+	CHECK(be->alloc_state_paged(kv) == -EINVAL, "unknown cached recurrent format is rejected");
+	kv.cached_state_format = RecurrentStateFormat::Fp32;
 	CHECK(be->alloc_state_paged(kv) == 0, "F16 KV");
 	const int32_t tok0 = 3;
 	CHECK(be->embed_tokens(&tok0, 1u) == 0, "embed on partial primary");
