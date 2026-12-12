@@ -14,6 +14,15 @@
 
 namespace cinder {
 
+/* Optional WeightBundle::format_flags bitmask for WeightFormat::GgmlBlock. */
+inline constexpr uint32_t kGgmlFlagHasGlobalScale = 1u << 0;
+inline constexpr uint32_t kGgmlKnownFlagsMask     = kGgmlFlagHasGlobalScale;
+
+inline bool ggml_has_global_scale(uint32_t format_flags)
+{
+	return (format_flags & kGgmlFlagHasGlobalScale) != 0u;
+}
+
 struct QuantCpuOps {
 	WeightFormat format = WeightFormat::Unknown;
 	const char  *name   = nullptr;
