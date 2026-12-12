@@ -2179,9 +2179,9 @@ __device__ __forceinline__ void deltanet_recurrence_norm_step(const float *qkv_c
 							      const float *ssm_dt_bias,
 							      const float *ssm_a,
 							      const float *ssm_norm_w,
-							      float       *delta_s_head,
+							      uint8_t     *delta_s_head,
 							      float       *y_out,
-							      float       *hist_s_head,
+							      uint8_t     *hist_s_head,
 							      float       *q_sh,
 							      float       *k_sh,
 							      float       *y_sh,
@@ -2199,7 +2199,8 @@ __device__ __forceinline__ void deltanet_recurrence_norm_step(const float *qkv_c
 							      float        q_scale,
 							      float        rms_eps,
 							      uint32_t     gate_sigmoid,
-							      bool         rec)
+							      bool         rec,
+							      uint32_t     state_is_bf16)
 {
 	const uint32_t tid     = threadIdx.x;
 	const uint32_t tg_size = blockDim.x;
@@ -2266,36 +2267,46 @@ __device__ __forceinline__ void deltanet_recurrence_norm_step(const float *qkv_c
 	float y_ss = 0.0f;
 	const uint64_t vd = static_cast<uint64_t>(v_dim);
 	for (uint32_t j = tid; j < v_dim; j += tg_size) {
-		float *scol = delta_s_head + static_cast<uint64_t>(j);
-		float pred_raw = 0.0f;
-		uint32_t i = 0u;
+		const uint64_t j_off    = static_cast<uint64_t>(j);
+		float          pred_raw = 0.0f;
+		uint32_t       i        = 0u;
 		for (; i < k_dim4; i += 4u) {
-			pred_raw = fmaf(scol[static_cast<uint64_t>(i + 0u) * vd], k_sh[i + 0u], pred_raw);
-			pred_raw = fmaf(scol[static_cast<uint64_t>(i + 1u) * vd], k_sh[i + 1u], pred_raw);
-			pred_raw = fmaf(scol[static_cast<uint64_t>(i + 2u) * vd], k_sh[i + 2u], pred_raw);
-			pred_raw = fmaf(scol[static_cast<uint64_t>(i + 3u) * vd], k_sh[i + 3u], pred_raw);
+			pred_raw = fmaf(state_load_f32(delta_s_head, static_cast<uint64_t>(i + 0u) * vd + j_off, state_is_bf16),
+					k_sh[i + 0u], pred_raw);
+			pred_raw = fmaf(state_load_f32(delta_s_head, static_cast<uint64_t>(i + 1u) * vd + j_off, state_is_bf16),
+					k_sh[i + 1u], pred_raw);
+			pred_raw = fmaf(state_load_f32(delta_s_head, static_cast<uint64_t>(i + 2u) * vd + j_off, state_is_bf16),
+					k_sh[i + 2u], pred_raw);
+			pred_raw = fmaf(state_load_f32(delta_s_head, static_cast<uint64_t>(i + 3u) * vd + j_off, state_is_bf16),
+					k_sh[i + 3u], pred_raw);
 		}
 		for (; i < k_dim; i++)
-			pred_raw = fmaf(scol[static_cast<uint64_t>(i) * vd], k_sh[i], pred_raw);
+			pred_raw = fmaf(state_load_f32(delta_s_head, static_cast<uint64_t>(i) * vd + j_off, state_is_bf16),
+					k_sh[i], pred_raw);
 
 		const float pred  = pred_raw * decay;
 		const float delta = beta * (vh_in[j] - pred);
-		float y_val = 0.0f;
-		float *hcol = (kSupportHistory && rec) ? (hist_s_head + static_cast<uint64_t>(j)) : scol;
+		float       y_val = 0.0f;
 
 		i = 0u;
 		for (; i < k_dim4; i += 4u) {
-			const uint64_t o0 = static_cast<uint64_t>(i + 0u) * vd;
-			const uint64_t o1 = static_cast<uint64_t>(i + 1u) * vd;
-			const uint64_t o2 = static_cast<uint64_t>(i + 2u) * vd;
-			const uint64_t o3 = static_cast<uint64_t>(i + 3u) * vd;
-			const float sn0 = fmaf(scol[o0], decay, k_sh[i + 0u] * delta);
-			const float sn1 = fmaf(scol[o1], decay, k_sh[i + 1u] * delta);
-			const float sn2 = fmaf(scol[o2], decay, k_sh[i + 2u] * delta);
-			const float sn3 = fmaf(scol[o3], decay, k_sh[i + 3u] * delta);
-			scol[o0] = sn0; scol[o1] = sn1; scol[o2] = sn2; scol[o3] = sn3;
+			const uint64_t o0  = static_cast<uint64_t>(i + 0u) * vd + j_off;
+			const uint64_t o1  = static_cast<uint64_t>(i + 1u) * vd + j_off;
+			const uint64_t o2  = static_cast<uint64_t>(i + 2u) * vd + j_off;
+			const uint64_t o3  = static_cast<uint64_t>(i + 3u) * vd + j_off;
+			const float    sn0 = fmaf(state_load_f32(delta_s_head, o0, state_is_bf16), decay, k_sh[i + 0u] * delta);
+			const float    sn1 = fmaf(state_load_f32(delta_s_head, o1, state_is_bf16), decay, k_sh[i + 1u] * delta);
+			const float    sn2 = fmaf(state_load_f32(delta_s_head, o2, state_is_bf16), decay, k_sh[i + 2u] * delta);
+			const float    sn3 = fmaf(state_load_f32(delta_s_head, o3, state_is_bf16), decay, k_sh[i + 3u] * delta);
+			state_store_f32(delta_s_head, o0, sn0, state_is_bf16);
+			state_store_f32(delta_s_head, o1, sn1, state_is_bf16);
+			state_store_f32(delta_s_head, o2, sn2, state_is_bf16);
+			state_store_f32(delta_s_head, o3, sn3, state_is_bf16);
 			if (kSupportHistory && rec) {
-				hcol[o0] = sn0; hcol[o1] = sn1; hcol[o2] = sn2; hcol[o3] = sn3;
+				state_store_f32(hist_s_head, o0, sn0, state_is_bf16);
+				state_store_f32(hist_s_head, o1, sn1, state_is_bf16);
+				state_store_f32(hist_s_head, o2, sn2, state_is_bf16);
+				state_store_f32(hist_s_head, o3, sn3, state_is_bf16);
 			}
 			y_val = fmaf(sn0, q_sh[i + 0u], y_val);
 			y_val = fmaf(sn1, q_sh[i + 1u], y_val);
@@ -2303,17 +2314,16 @@ __device__ __forceinline__ void deltanet_recurrence_norm_step(const float *qkv_c
 			y_val = fmaf(sn3, q_sh[i + 3u], y_val);
 		}
 		for (; i < k_dim; i++) {
-			const uint64_t oi = static_cast<uint64_t>(i) * vd;
-			const float sn = fmaf(scol[oi], decay, k_sh[i] * delta);
-			scol[oi] = sn;
+			const uint64_t oi = static_cast<uint64_t>(i) * vd + j_off;
+			const float    sn = fmaf(state_load_f32(delta_s_head, oi, state_is_bf16), decay, k_sh[i] * delta);
+			state_store_f32(delta_s_head, oi, sn, state_is_bf16);
 			if (kSupportHistory && rec)
-				hcol[oi] = sn;
+				state_store_f32(hist_s_head, oi, sn, state_is_bf16);
 			y_val = fmaf(sn, q_sh[i], y_val);
 		}
 		y_sh[j] = y_val;
 		y_ss = fmaf(y_val, y_val, y_ss);
 	}
-
 	/* 4. Per-head RMSNorm with ssm_norm_w and SiLU(z) or Sigmoid(z) gating */
 	y_ss = wave32_sum(y_ss);
 	if (lane == 0u)
@@ -2345,9 +2355,9 @@ extern "C" __global__ __launch_bounds__(128) void deltanet_recurrence_norm(const
 						    const float *ssm_dt_bias,
 						    const float *ssm_a,
 						    const float *ssm_norm_w,
-						    float       *delta_s,
+						    uint8_t     *delta_s,
 						    float       *y_out,
-						    float       *hist_s,
+						    uint8_t     *hist_s,
 						    uint32_t     n_tokens,
 						    uint32_t     qkv_dim,
 						    uint32_t     inner_dim,
@@ -2360,7 +2370,8 @@ extern "C" __global__ __launch_bounds__(128) void deltanet_recurrence_norm(const
 						    uint32_t     record_history,
 						    uint32_t     max_hist_slots,
 						    uint32_t     hist_slot_offset,
-						    uint32_t     v_head_interleaved)
+						    uint32_t     v_head_interleaved,
+						    uint32_t     state_is_bf16)
 {
 	const uint32_t vh = blockIdx.x;
 	if (vh >= v_heads)
@@ -2374,27 +2385,29 @@ extern "C" __global__ __launch_bounds__(128) void deltanet_recurrence_norm(const
 	__shared__ float sh_red0[32];
 	__shared__ float sh_red1[32];
 
-	const uint32_t qk_total    = k_heads * k_dim;
-	const uint32_t kh_rep      = (k_heads > 0u && v_heads >= k_heads) ? (v_heads / k_heads) : 1u;
-	const uint32_t kh          = (k_heads > 0u)
+	const uint32_t qk_total     = k_heads * k_dim;
+	const uint32_t kh_rep       = (k_heads > 0u && v_heads >= k_heads) ? (v_heads / k_heads) : 1u;
+	const uint32_t kh           = (k_heads > 0u)
 		? ((v_head_interleaved != 0u) ? ((vh / kh_rep) % k_heads) : (vh % k_heads))
 		: 0u;
-	const float    q_scale     = rsqrtf(static_cast<float>(k_dim));
-	const uint64_t head_s_size = static_cast<uint64_t>(k_dim) * static_cast<uint64_t>(v_dim);
-	const uint64_t s_base      = static_cast<uint64_t>(vh) * head_s_size;
-	const uint64_t slot_s_size = static_cast<uint64_t>(v_heads) * head_s_size;
+	const float    q_scale      = rsqrtf(static_cast<float>(k_dim));
+	const uint64_t elem_bytes   = (state_is_bf16 != 0u) ? 2ull : 4ull;
+	const uint64_t head_s_bytes = static_cast<uint64_t>(k_dim) * static_cast<uint64_t>(v_dim) * elem_bytes;
+	const uint64_t slot_s_bytes = static_cast<uint64_t>(v_heads) * head_s_bytes;
 
 	for (uint32_t t = 0u; t < n_tokens; t++) {
 		const uint32_t slot = hist_slot_offset + t;
 		const bool rec = (record_history != 0u && slot < max_hist_slots);
-		float *hist_s_head = rec ? (hist_s + static_cast<uint64_t>(slot) * slot_s_size + s_base)
-					 : nullptr;
+		uint8_t *hist_s_head = rec ? (hist_s + static_cast<uint64_t>(slot) * slot_s_bytes +
+					      static_cast<uint64_t>(vh) * head_s_bytes)
+					   : nullptr;
 
 		deltanet_recurrence_norm_step<true>(
 			qkv_conv, z_all, a_all, b_all, ssm_dt_bias, ssm_a, ssm_norm_w,
-			delta_s + s_base, y_out, hist_s_head, q_sh, k_sh, y_sh, sh_red0, sh_red1,
+			delta_s + static_cast<uint64_t>(vh) * head_s_bytes, y_out, hist_s_head,
+			q_sh, k_sh, y_sh, sh_red0, sh_red1,
 			t, vh, kh, qkv_dim, inner_dim, qk_total, v_heads, k_dim, v_dim,
-			q_scale, rms_eps, gate_sigmoid, rec);
+			q_scale, rms_eps, gate_sigmoid, rec, state_is_bf16);
 		__syncthreads();
 	}
 }
@@ -2406,7 +2419,7 @@ extern "C" __global__ __launch_bounds__(128) void deltanet_recurrence_norm_batch
 							    const float    *ssm_dt_bias,
 							    const float    *ssm_a,
 							    const float    *ssm_norm_w,
-							    float          *delta_s,
+							    uint8_t        *delta_s,
 							    float          *y_out,
 							    const uint32_t *slot_ids,
 							    uint32_t        n_items,
@@ -2418,7 +2431,8 @@ extern "C" __global__ __launch_bounds__(128) void deltanet_recurrence_norm_batch
 							    uint32_t        v_dim,
 							    float           rms_eps,
 							    uint32_t        gate_sigmoid,
-							    uint32_t        v_head_interleaved)
+							    uint32_t        v_head_interleaved,
+							    uint32_t        state_is_bf16)
 {
 	const uint32_t vh = blockIdx.x;
 	const uint32_t t  = blockIdx.y;
@@ -2433,22 +2447,23 @@ extern "C" __global__ __launch_bounds__(128) void deltanet_recurrence_norm_batch
 	__shared__ float sh_red0[32];
 	__shared__ float sh_red1[32];
 
-	const uint32_t qk_total    = k_heads * k_dim;
-	const uint32_t kh_rep      = (k_heads > 0u && v_heads >= k_heads) ? (v_heads / k_heads) : 1u;
-	const uint32_t kh          = (k_heads > 0u)
+	const uint32_t qk_total     = k_heads * k_dim;
+	const uint32_t kh_rep       = (k_heads > 0u && v_heads >= k_heads) ? (v_heads / k_heads) : 1u;
+	const uint32_t kh           = (k_heads > 0u)
 		? ((v_head_interleaved != 0u) ? ((vh / kh_rep) % k_heads) : (vh % k_heads))
 		: 0u;
-	const float    q_scale     = rsqrtf(static_cast<float>(k_dim));
-	const uint64_t head_s_size = static_cast<uint64_t>(k_dim) * static_cast<uint64_t>(v_dim);
-	const uint64_t slot_s_size = static_cast<uint64_t>(v_heads) * head_s_size;
-	const uint64_t s_base      = static_cast<uint64_t>(slot_ids[t]) * slot_s_size +
-				     static_cast<uint64_t>(vh) * head_s_size;
+	const float    q_scale      = rsqrtf(static_cast<float>(k_dim));
+	const uint64_t elem_bytes   = (state_is_bf16 != 0u) ? 2ull : 4ull;
+	const uint64_t head_s_bytes = static_cast<uint64_t>(k_dim) * static_cast<uint64_t>(v_dim) * elem_bytes;
+	const uint64_t slot_s_bytes = static_cast<uint64_t>(v_heads) * head_s_bytes;
+	const uint64_t s_base_bytes = static_cast<uint64_t>(slot_ids[t]) * slot_s_bytes +
+				      static_cast<uint64_t>(vh) * head_s_bytes;
 
 	deltanet_recurrence_norm_step<false>(
 		qkv_conv, z_all, a_all, b_all, ssm_dt_bias, ssm_a, ssm_norm_w,
-		delta_s + s_base, y_out, nullptr, q_sh, k_sh, y_sh, sh_red0, sh_red1,
+		delta_s + s_base_bytes, y_out, nullptr, q_sh, k_sh, y_sh, sh_red0, sh_red1,
 		t, vh, kh, qkv_dim, inner_dim, qk_total, v_heads, k_dim, v_dim,
-		q_scale, rms_eps, gate_sigmoid, false);
+		q_scale, rms_eps, gate_sigmoid, false, state_is_bf16);
 }
 
 /* Stage 1B: chunked WY DeltaNet prefill (2-stage on-chip state); self-contained on hip_common.hip. */

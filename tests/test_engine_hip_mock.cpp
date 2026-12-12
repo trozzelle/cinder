@@ -12648,16 +12648,16 @@ void test_hip_glm5(const std::string &mock_lib_path,
 		{"glm5_hc_post", "pppuuu"},
 		{"kda_decay_gate", "ppppuuuf"},
 		{"kda_conv_silu", "ppppppuuuuuuuuu"},
-		{"kda_decode_step", "pppppppppuuuuuuuuff"},
+		{"kda_decode_step", "pppppppppuuuuuuuuffu"},
 		{"kda_chunk_wy_prep", "pppppppppppuuuuff"},
-		{"kda_chunk_wy_state", "ppppppppuuuuu"},
+		{"kda_chunk_wy_state", "ppppppppuuuuuu"},
 		{"kda_o_norm_gate", "pppuuuf"},
 		{"dsa_k_norm_rope_commit", "ppppppppuuuuuuuuuuf"},
 		{"dsa_kpool_compress", "pppuuuu"},
 		{"dsa_index_score", "ppppppuuuuuuuuuuf"},
 		{"dsa_topk_select", "ppppuuuuuu"},
 		{"mla_decode_sparse_splitk_p1", "ppppppppppuuuuuuuuuuuuuuuuf"},
-		{"mla_decode_sparse_splitk_p2", "pppuuuu"},
+		{"mla_decode_sparse_splitk_p2", "pppuuuuu"},
 		{"glm5_moe_gather_rows", "pppuu"},
 		{"glm5_moe_scatter_add", "ppppuu"},
 		{"glm5_swiglu_limit_fused", "ppuuf"},
@@ -14817,6 +14817,241 @@ void test_hip_dflash2_edge_cases_and_engine(const std::string &mock_lib_path,
 	dlclose(mock);
 }
 
+void test_hip_kv_recurrent_compression(const std::string &mock_lib_path,
+				       const std::string &hsaco_path,
+				       mock_hip_state *(*get_state)(),
+				       void (*reset_state)())
+{
+	void *mock = dlopen(mock_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	CHECK(mock != nullptr);
+	auto set_sig = reinterpret_cast<int (*)(const char *, const char *)>(dlsym(mock, "mock_hip_set_signature"));
+	CHECK(set_sig != nullptr);
+	CHECK(set_sig("gqa_splitk_reduce", "ppppuuuuuu") == 0);
+	CHECK(set_sig("mla_decode_splitk_p2", "pppuuuuu") == 0);
+	CHECK(set_sig("mla_decode_sparse_splitk_p2", "pppuuuuu") == 0);
+	CHECK(set_sig("deltanet_chunk_state_out_k64", "pppppppuuuuu") == 0);
+	CHECK(set_sig("deltanet_recurrence_norm", "ppppppppppuuuuuuufuuuuuu") == 0);
+	CHECK(set_sig("deltanet_recurrence_norm_batched", "ppppppppppuuuuuuufuuu") == 0);
+	CHECK(set_sig("kda_decode_step", "pppppppppuuuuuuuuffu") == 0);
+	CHECK(set_sig("kda_chunk_wy_state", "ppppppppuuuuuu") == 0);
+
+	/* 1. Non-32-aligned head_dim (48): BF16 & F8_E4M3 accepted, TQ4 & TQ3 rejected with -EINVAL */
+	{
+		TempFile tf48;
+		write_minimal_qwen3_gguf(tf48, 48u);
+		GgufFile    g48;
+		ModelConfig c48;
+		CHECK(g48.open(tf48.path) == 0);
+		CHECK(g48.parse_model_config(c48) == 0);
+		reset_state();
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(g48, c48, 0u, c48.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state_paged(KvPoolConfig{64u, 2u, 64u, KvCacheType::TQ4, KvCacheType::F16}) == -EINVAL);
+		CHECK(hip->alloc_state_paged(KvPoolConfig{64u, 2u, 64u, KvCacheType::F16, KvCacheType::TQ3}) == -EINVAL);
+		for (KvCacheType kt : {KvCacheType::BF16, KvCacheType::F8_E4M3}) {
+			CHECK(hip->alloc_state_paged(KvPoolConfig{64u, 2u, 64u, kt, kt}) == 0);
+			const size_t exp_bytes = 6u * c48.n_kv_heads * 2u * kv_row_bytes(kt, 48u);
+			CHECK(hip->layer_state_bytes(0u, 6u) == exp_bytes);
+		}
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 2. All 7 KV types + rotated TQ4/TQ3 Split-K reduce kv_type_v argument on Qwen3 (hd=64) */
+	{
+		TempFile tf64;
+		write_minimal_qwen3_gguf(tf64, 64u);
+		GgufFile    g64;
+		ModelConfig c64;
+		CHECK(g64.open(tf64.path) == 0);
+		CHECK(g64.parse_model_config(c64) == 0);
+		reset_state();
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(g64, c64, 0u, c64.n_layers, true, true) == 0);
+		const KvCacheType all7[7] = {
+			KvCacheType::F16, KvCacheType::Q8_0, KvCacheType::Q4_0,
+			KvCacheType::BF16, KvCacheType::F8_E4M3, KvCacheType::TQ4, KvCacheType::TQ3,
+		};
+		for (KvCacheType kt : all7) {
+			CHECK(hip->alloc_state_paged(KvPoolConfig{64u, 2u, 64u, kt, kt}) == 0);
+			const KvPoolStats ks = hip->kv_pool_stats();
+			CHECK(ks.kv_type_k == kt && ks.kv_type_v == kt);
+			CHECK(hip->layer_state_bytes(0u, 8u) == 8u * c64.n_kv_heads * 2u * kv_row_bytes(kt, 64u));
+		}
+		CHECK(hip->alloc_state_paged(KvPoolConfig{768u, 1u, 768u, KvCacheType::TQ4, KvCacheType::TQ3}) == 0);
+		const int32_t tok = 1;
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		mock_hip_state *st = get_state();
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range_slot(0u, c64.n_layers, 0u, 520u, 1u) == 0);
+		const mock_hip_launch_record *red = mla_find(st, "gqa_splitk_reduce");
+		CHECK(red != nullptr);
+		CHECK_EQ(red->n_args, 10);
+		CHECK_EQ(red->args[9], static_cast<unsigned>(KvCacheType::TQ3));
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 3. MLA with BF16 / F8_E4M3 / TQ4 / TQ3 verifies mla_decode_splitk_p2 kv_type arg */
+	{
+		MlaGgufSpec bad_spec;
+		TempFile    tf_bad;
+		write_minimal_deepseek2_gguf(tf_bad, bad_spec);
+		GgufFile    g_bad;
+		ModelConfig c_bad;
+		CHECK(g_bad.open(tf_bad.path) == 0);
+		CHECK(g_bad.parse_model_config(c_bad) == 0);
+		reset_state();
+		{
+			auto hip_bad = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip_bad != nullptr);
+			CHECK(hip_bad->load_model(g_bad, c_bad, 0u, c_bad.n_layers, true, true) == 0);
+			CHECK(hip_bad->alloc_state_paged(KvPoolConfig{64u, 2u, 64u, KvCacheType::TQ4, KvCacheType::TQ4}) == -EINVAL);
+			CHECK(hip_bad->alloc_state_paged(KvPoolConfig{64u, 2u, 64u, KvCacheType::TQ3, KvCacheType::TQ3}) == -EINVAL);
+		}
+
+		MlaGgufSpec spec;
+		spec.kvl  = 64u;
+		spec.rope = 32u;
+		TempFile    tf;
+		write_minimal_deepseek2_gguf(tf, spec);
+		GgufFile    g;
+		ModelConfig c;
+		CHECK(g.open(tf.path) == 0);
+		CHECK(g.parse_model_config(c) == 0);
+		reset_state();
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(g, c, 0u, c.n_layers, true, true) == 0);
+		for (KvCacheType kt : {KvCacheType::BF16, KvCacheType::F8_E4M3, KvCacheType::TQ4, KvCacheType::TQ3}) {
+			CHECK(hip->alloc_state_paged(KvPoolConfig{64u, 2u, 64u, kt, kt}) == 0);
+			const int32_t tok = 1;
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			mock_hip_state *st = get_state();
+			st->launch_log_count = 0;
+			CHECK(hip->run_layer_range(0u, c.n_layers, 16u, 1u) == 0);
+			const mock_hip_launch_record *p2 = mla_find(st, "mla_decode_splitk_p2");
+			CHECK(p2 != nullptr);
+			CHECK_EQ(p2->n_args, 8);
+			CHECK_EQ(p2->args[7], static_cast<unsigned>(kt));
+		}
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 4. Live BF16 + Cached Q8_0 GDN state & TQ4/TQ3 KV: state_is_bf16=1 args + compressed snapshot round-trip */
+	{
+		TempFile tf;
+		write_minimal_qwen35_gguf(tf, 64u, 64u, 32u);
+		GgufFile    g;
+		ModelConfig c;
+		CHECK(g.open(tf.path) == 0);
+		CHECK(g.parse_model_config(c) == 0);
+		reset_state();
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(g, c, 0u, c.n_layers, true, true) == 0);
+		mock_hip_state *st = get_state();
+
+		const KvPoolConfig bf16_cfg{
+			128u, 2u, 256u, KvCacheType::TQ4, KvCacheType::TQ3,
+			RecurrentStateFormat::Bf16, RecurrentStateFormat::Q8_0,
+		};
+		CHECK(hip->alloc_state_paged(bf16_cfg) == 0);
+		/* Invalid live recurrent state format rejected with -EINVAL */
+		KvPoolConfig bad_live = bf16_cfg;
+		bad_live.live_state_format = RecurrentStateFormat::Q8_0;
+		CHECK(hip->alloc_state_paged(bad_live) == -EINVAL);
+		CHECK(hip->alloc_state_paged(bf16_cfg) == 0);
+
+		/* Chunked prefill (32 tokens) -> deltanet_chunk_state_out_k64 state_is_bf16=1 */
+		const std::vector<int32_t> tok32(32u, 2);
+		CHECK(hip->embed_tokens(tok32.data(), 32u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range_slot(0u, c.n_layers, 0u, 0u, 32u) == 0);
+		const mock_hip_launch_record *cs = mla_find(st, "deltanet_chunk_state_out_k64");
+		CHECK(cs != nullptr);
+		CHECK_EQ(cs->n_args, 12);
+		CHECK_EQ(cs->args[11], 1u);
+
+		/* Single-token decode -> deltanet_recurrence_norm state_is_bf16=1 */
+		const int32_t one = 3;
+		CHECK(hip->embed_tokens(&one, 1u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range_slot(0u, c.n_layers, 0u, 32u, 1u) == 0);
+		const mock_hip_launch_record *rn = mla_find(st, "deltanet_recurrence_norm");
+		CHECK(rn != nullptr);
+		CHECK_EQ(rn->n_args, 24);
+		CHECK_EQ(rn->args[23], 1u);
+
+		/* Batched decode -> deltanet_recurrence_norm_batched state_is_bf16=1 */
+		const BatchItem items[2] = {{0u, 33u}, {1u, 0u}};
+		const int32_t   btoks[2] = {4, 5};
+		CHECK(hip->reserve_batch_kv_blocks(items, 2u) == 0);
+		CHECK(hip->embed_tokens(btoks, 2u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range_batched(0u, c.n_layers, items, 2u) == 0);
+		const mock_hip_launch_record *rb = mla_find(st, "deltanet_recurrence_norm_batched");
+		CHECK(rb != nullptr);
+		CHECK_EQ(rb->n_args, 21);
+		CHECK_EQ(rb->args[20], 1u);
+
+		/* Snapshot capture/restore with Q8_0 cached recurrent state & TQ4/TQ3 KV */
+		StateSnapshot snap;
+		CHECK(hip->capture_state_snapshot_slot(0u, 34u, 0u, snap) == 0);
+		StateSnapshotHeader      hdr{};
+		StateSnapshotHeaderV3Ext ext{};
+		CHECK(snap.payload.size() >= sizeof(hdr) + sizeof(ext));
+		std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
+		std::memcpy(&ext, snap.payload.data() + sizeof(hdr), sizeof(ext));
+		CHECK(hdr.magic == kSnapMagicHip && hdr.version == 3u);
+		CHECK(ext.state_format == static_cast<uint32_t>(RecurrentStateFormat::Q8_0) &&
+		      ext.reserved == 0u);
+		CHECK(hdr.kv_type_k == static_cast<uint32_t>(KvCacheType::TQ4));
+		CHECK(hdr.kv_type_v == static_cast<uint32_t>(KvCacheType::TQ3));
+		CHECK(hip->restore_state_snapshot_slot(1u, snap, 34u, 0u) == 0);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 5. Live BF16 KDA + F8_E4M3 MLA in GLM5: kda_chunk_wy_state, kda_decode_step, mla_decode_sparse_splitk_p2 */
+	{
+		const Glm5HipSpec spec;
+		TempDir           td("glm5_kvrec");
+		CHECK(!td.path.empty());
+		write_glm5_hip_checkpoint(td.path, spec);
+		std::unique_ptr<ModelStore> store;
+		std::string                 err;
+		CHECK(open_model_store(td.path.string(), store, &err) == 0);
+		ModelConfig cfg;
+		CHECK(store->parse_model_config(cfg, &err) == 0);
+		reset_state();
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(*store, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state_paged(KvPoolConfig{
+			128u, 2u, 256u, KvCacheType::F8_E4M3, KvCacheType::F8_E4M3,
+			RecurrentStateFormat::Bf16, RecurrentStateFormat::Bf16,
+		}) == 0);
+		mock_hip_state *st = get_state();
+		std::vector<int32_t> tok80(80u, 1);
+		CHECK(hip->embed_tokens(tok80.data(), 80u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range(0u, cfg.n_layers, 0u, 80u) == 0);
+		const mock_hip_launch_record *ks = mla_find(st, "kda_chunk_wy_state");
+		CHECK(ks != nullptr && ks->n_args == 14 && ks->args[13] == 1u);
+		const int32_t one = 2;
+		CHECK(hip->embed_tokens(&one, 1u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range(0u, cfg.n_layers, 80u, 1u) == 0);
+		const mock_hip_launch_record *kd = mla_find(st, "kda_decode_step");
+		CHECK(kd != nullptr && kd->n_args == 20 && kd->args[19] == 1u);
+		const mock_hip_launch_record *sp2 = mla_find(st, "mla_decode_sparse_splitk_p2");
+		CHECK(sp2 != nullptr && sp2->n_args == 8 && sp2->args[7] == static_cast<unsigned>(KvCacheType::F8_E4M3));
+	}
+	CHECK(get_state()->active_allocs == 0);
+	dlclose(mock);
+	std::printf("  [PASS] Tier 1D KV (7 formats) & live BF16 GDN/KDA recurrent state launch/snapshot checks\n");
+}
+
 
 void run_tests(const std::string &mock_lib_path)
 {
@@ -16703,6 +16938,7 @@ void run_tests(const std::string &mock_lib_path)
 	test_hip_dflash2_mhc_target(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_dflash2_edge_cases_and_engine(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_same_gpu_mtp_engine(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+	test_hip_kv_recurrent_compression(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	/* Verify zero VRAM and host leaks on teardown */
 	CHECK(get_state()->active_allocs == 0);
 	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);

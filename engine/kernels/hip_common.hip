@@ -259,14 +259,15 @@ __device__ __forceinline__ uint8_t f32_to_fp8_e4m3fn(float v)
 	const uint32_t u    = __float_as_uint(v);
 	const uint32_t sign = (u >> 24) & 0x80u;
 	const uint32_t a    = u & 0x7FFFFFFFu;
-
-	const uint32_t sub = static_cast<uint32_t>(rintf(fminf(__uint_as_float(a), 1.0f) * 512.0f));
-	const uint32_t rnd = a + 0x7FFFFu + ((a >> 20) & 1u);
-	const uint32_t nrm = (rnd - 0x3C000000u) >> 20;
-
-	uint32_t code = (a < 0x3C800000u) ? sub : nrm;
-	code          = (code > 0x7Eu) ? 0x7Eu : code;
-	code          = (a > 0x7F800000u) ? 0x7Fu : code;
+	if (a > 0x7F800000u)
+		return static_cast<uint8_t>(sign | 0x7Fu);
+	if (a < 0x3C800000u) {
+		const uint32_t sub = static_cast<uint32_t>(rintf(__uint_as_float(a) * 512.0f));
+		return static_cast<uint8_t>(sign | sub);
+	}
+	const uint32_t rnd  = a + 0x7FFFFu + ((a >> 20) & 1u);
+	const uint32_t nrm  = (rnd - 0x3C000000u) >> 20;
+	const uint32_t code = (nrm > 0x7Eu) ? 0x7Eu : nrm;
 	return static_cast<uint8_t>(sign | code);
 }
 
@@ -720,6 +721,30 @@ __device__ __forceinline__ uint32_t kv_tq3_unpack_idx(const uint8_t *qs, uint32_
 	return (pair >> sh) & 7u;
 }
 
+__device__ __forceinline__ float kv_tq4_centroid(uint32_t idx)
+{
+	const uint32_t neg = (idx < 8u) ? 0x80000000u : 0u;
+	const uint32_t m   = (idx < 8u) ? (7u - idx) : (idx - 8u);
+	const float    a01 = (m & 1u) ? 0.3881f : 0.1284f;
+	const float    a23 = (m & 1u) ? 0.9424f : 0.6568f;
+	const float    a45 = (m & 1u) ? 1.6180f : 1.2562f;
+	const float    a67 = (m & 1u) ? 2.7326f : 2.0690f;
+	const float    lo  = (m & 2u) ? a23 : a01;
+	const float    hi  = (m & 2u) ? a67 : a45;
+	const float    mag = (m & 4u) ? hi : lo;
+	return __uint_as_float(__float_as_uint(mag) ^ neg);
+}
+
+__device__ __forceinline__ float kv_tq3_centroid(uint32_t idx)
+{
+	const uint32_t neg = (idx < 4u) ? 0x80000000u : 0u;
+	const uint32_t m   = (idx < 4u) ? (3u - idx) : (idx - 4u);
+	const float    lo  = (m & 1u) ? 0.7560f : 0.2451f;
+	const float    hi  = (m & 1u) ? 2.1519f : 1.3439f;
+	const float    mag = (m & 2u) ? hi : lo;
+	return __uint_as_float(__float_as_uint(mag) ^ neg);
+}
+
 __device__ __forceinline__ float kv_tq_prepare_block(const float *src32, float y[32], uint8_t *dst)
 {
 	for (uint32_t j = 0u; j < 32u; j++) {
@@ -728,10 +753,14 @@ __device__ __forceinline__ float kv_tq_prepare_block(const float *src32, float y
 	}
 	kv_rht32_forward_local(y);
 	float sum_sq = 0.0f;
-	for (uint32_t j = 0u; j < 32u; j++)
+	for (uint32_t j = 0u; j < 32u; j++) {
+		if (!isfinite(y[j]))
+			y[j] = 0.0f;
 		sum_sq = fmaf(y[j], y[j], sum_sq);
+	}
 	const float    sigma  = sqrtf(sum_sq * (1.0f / 32.0f));
-	const uint16_t d_bits = f32_to_f16_bits(sigma);
+	const uint16_t d_bits = isnan(sigma) ? 0u
+				: (!(sigma < 65504.0f) ? 0x7BFFu : f32_to_f16_bits(sigma));
 	const float    d      = f16_bits_to_f32(d_bits);
 	write_u16_le(dst, d_bits);
 	return (d >= 1e-30f) ? (1.0f / d) : 0.0f;
@@ -867,12 +896,12 @@ __device__ __forceinline__ float kv_load_elem(uint32_t       kv_type,
 		const float sc = read_f16_le(blk);
 		const uint8_t b = blk[2u + (j & 15u)];
 		const uint32_t nib = (j < 16u) ? (b & 0x0Fu) : (b >> 4);
-		return sc * KV_TQ4_LUT[nib];
+		return sc * kv_tq4_centroid(nib);
 	}
 	if (kv_type == KV_TYPE_TQ3) {
 		const uint8_t *blk = row + static_cast<uint64_t>(grp) * 14ull;
 		const float sc = read_f16_le(blk);
-		return sc * KV_TQ3_LUT[kv_tq3_unpack_idx(blk + 2u, j)];
+		return sc * kv_tq3_centroid(kv_tq3_unpack_idx(blk + 2u, j));
 	}
 	return 0.0f;
 }

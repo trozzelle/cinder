@@ -429,9 +429,9 @@ extern "C" __global__ __launch_bounds__(128) void kda_decode_step(const float   
 								  const float    *v_conv,
 								  const float    *g_log,
 								  const float    *beta,
-								  float          *state,
+								  uint8_t        *state,
 								  float          *y,
-								  float          *hist_s,
+								  uint8_t        *hist_s,
 								  const uint32_t *slot_ids,
 								  uint32_t        n_items,
 								  uint32_t        n_heads,
@@ -442,21 +442,23 @@ extern "C" __global__ __launch_bounds__(128) void kda_decode_step(const float   
 								  uint32_t        max_hist_slots,
 								  uint32_t        hist_slot_offset,
 								  float           q_scale,
-								  float           eps)
+								  float           eps,
+								  uint32_t        state_is_bf16)
 {
 	const uint32_t h = blockIdx.x;
 	if (h >= n_heads || head_dim == 0u || head_dim > KDA_MAX_HD || blockDim.x != 128u)
 		return; /* block-uniform */
 
-	const uint32_t tid     = threadIdx.x;
-	const uint32_t warp    = tid >> 5;
-	const uint32_t lane    = tid & 31u;
-	const uint32_t width   = n_heads * head_dim;
-	const uint64_t head_sz = static_cast<uint64_t>(head_dim) * static_cast<uint64_t>(head_dim);
-	const uint64_t slot_sz = static_cast<uint64_t>(n_heads) * head_sz;
-	const uint32_t slot    = (is_batched != 0u) ? slot_ids[blockIdx.y] : slot_id;
-	float         *S       = state + static_cast<uint64_t>(slot) * slot_sz + static_cast<uint64_t>(h) * head_sz;
-
+	const uint32_t tid        = threadIdx.x;
+	const uint32_t warp       = tid >> 5;
+	const uint32_t lane       = tid & 31u;
+	const uint32_t width      = n_heads * head_dim;
+	const uint64_t elem_bytes = (state_is_bf16 != 0u) ? 2ull : 4ull;
+	const uint64_t head_sz    = static_cast<uint64_t>(head_dim) * static_cast<uint64_t>(head_dim);
+	const uint64_t slot_sz    = static_cast<uint64_t>(n_heads) * head_sz;
+	const uint32_t slot       = (is_batched != 0u) ? slot_ids[blockIdx.y] : slot_id;
+	uint8_t       *S          = state + (static_cast<uint64_t>(slot) * slot_sz +
+					     static_cast<uint64_t>(h) * head_sz) * elem_bytes;
 	__shared__ float sh_q[KDA_MAX_HD];
 	__shared__ float sh_k[KDA_MAX_HD];
 	__shared__ float sh_dec[KDA_MAX_HD];
@@ -497,7 +499,8 @@ extern "C" __global__ __launch_bounds__(128) void kda_decode_step(const float   
 		const float b = beta[static_cast<uint64_t>(t) * n_heads + h];
 		const uint32_t hslot = hist_slot_offset + t;
 		const bool     rec   = (is_batched == 0u && record_history != 0u && hslot < max_hist_slots);
-		float *H = rec ? (hist_s + static_cast<uint64_t>(hslot) * slot_sz + static_cast<uint64_t>(h) * head_sz) : nullptr;
+		uint8_t *H = rec ? (hist_s + (static_cast<uint64_t>(hslot) * slot_sz +
+					      static_cast<uint64_t>(h) * head_sz) * elem_bytes) : nullptr;
 
 		for (uint32_t r = warp; r < head_dim; r += 4u) { /* wave-uniform */
 			float sd[4];
@@ -505,7 +508,9 @@ extern "C" __global__ __launch_bounds__(128) void kda_decode_step(const float   
 #pragma unroll
 			for (uint32_t i = 0u; i < 4u; i++) {
 				const uint32_t d = lane + 32u * i;
-				sd[i] = (d < head_dim) ? S[static_cast<uint64_t>(r) * head_dim + d] * sh_dec[d] : 0.0f;
+				sd[i] = (d < head_dim)
+						? state_load_f32(S, static_cast<uint64_t>(r) * head_dim + d, state_is_bf16) * sh_dec[d]
+						: 0.0f;
 				kvp   = fmaf(sd[i], (d < head_dim) ? sh_k[d] : 0.0f, kvp);
 			}
 			const float kv    = wave32_sum_all(kvp);
@@ -515,10 +520,11 @@ extern "C" __global__ __launch_bounds__(128) void kda_decode_step(const float   
 			for (uint32_t i = 0u; i < 4u; i++) {
 				const uint32_t d = lane + 32u * i;
 				if (d < head_dim) {
-					const float sn = fmaf(delta, sh_k[d], sd[i]);
-					S[static_cast<uint64_t>(r) * head_dim + d] = sn;
+					const float    sn  = fmaf(delta, sh_k[d], sd[i]);
+					const uint64_t idx = static_cast<uint64_t>(r) * head_dim + d;
+					state_store_f32(S, idx, sn, state_is_bf16);
 					if (rec)
-						H[static_cast<uint64_t>(r) * head_dim + d] = sn;
+						state_store_f32(H, idx, sn, state_is_bf16);
 					yp = fmaf(sn, sh_q[d], yp);
 				}
 			}
@@ -708,13 +714,14 @@ extern "C" __global__ __launch_bounds__(128) void kda_chunk_wy_state(const float
 								     const float *kd_in,
 								     const float *aq_in,
 								     const float *gl_in,
-								     float       *state,
+								     uint8_t     *state,
 								     float       *y,
 								     uint32_t     n_tokens,
 								     uint32_t     n_chunks,
 								     uint32_t     n_heads,
 								     uint32_t     head_dim,
-								     uint32_t     slot_id)
+								     uint32_t     slot_id,
+								     uint32_t     state_is_bf16)
 {
 	const uint32_t h  = blockIdx.x;
 	const uint32_t r0 = blockIdx.y * KDA_STATE_TILE_R;
@@ -726,20 +733,23 @@ extern "C" __global__ __launch_bounds__(128) void kda_chunk_wy_state(const float
 	__shared__ float sh_Aq[KDA_CHUNK * KDA_A_LDS];
 	__shared__ float sh_D[KDA_CHUNK * (KDA_STATE_TILE_R + 1u)];
 
-	const uint32_t tid     = threadIdx.x;
-	const uint32_t tr      = tid & 15u; /* value row of the tile for the Delta / y phases */
-	const uint32_t tt      = tid >> 4;  /* token phase 0..7 */
-	const uint32_t width   = n_heads * head_dim;
-	const uint64_t head_sz = static_cast<uint64_t>(head_dim) * static_cast<uint64_t>(head_dim);
-	const uint64_t head_tok = static_cast<uint64_t>(h) * static_cast<uint64_t>(n_tokens);
-	float         *S        = state + static_cast<uint64_t>(slot_id) * static_cast<uint64_t>(n_heads) * head_sz +
-				  static_cast<uint64_t>(h) * head_sz;
-	const uint32_t n_rows   = (head_dim - r0 < KDA_STATE_TILE_R) ? (head_dim - r0) : KDA_STATE_TILE_R;
+	const uint32_t tid        = threadIdx.x;
+	const uint32_t tr         = tid & 15u; /* value row of the tile for the Delta / y phases */
+	const uint32_t tt         = tid >> 4;  /* token phase 0..7 */
+	const uint32_t width      = n_heads * head_dim;
+	const uint64_t elem_bytes = (state_is_bf16 != 0u) ? 2ull : 4ull;
+	const uint64_t head_sz    = static_cast<uint64_t>(head_dim) * static_cast<uint64_t>(head_dim);
+	const uint64_t head_tok   = static_cast<uint64_t>(h) * static_cast<uint64_t>(n_tokens);
+	uint8_t       *S          = state + (static_cast<uint64_t>(slot_id) * static_cast<uint64_t>(n_heads) * head_sz +
+					     static_cast<uint64_t>(h) * head_sz) * elem_bytes;
+	const uint32_t n_rows     = (head_dim - r0 < KDA_STATE_TILE_R) ? (head_dim - r0) : KDA_STATE_TILE_R;
 
 	for (uint32_t idx = tid; idx < KDA_STATE_TILE_R * head_dim; idx += 128u) {
 		const uint32_t r = idx / head_dim;
 		const uint32_t d = idx % head_dim;
-		sh_S[r * KDA_HD_LDS + d] = (r < n_rows) ? S[static_cast<uint64_t>(r0 + r) * head_dim + d] : 0.0f;
+		sh_S[r * KDA_HD_LDS + d] = (r < n_rows)
+						   ? state_load_f32(S, static_cast<uint64_t>(r0 + r) * head_dim + d, state_is_bf16)
+						   : 0.0f;
 	}
 	__syncthreads();
 
@@ -814,7 +824,7 @@ extern "C" __global__ __launch_bounds__(128) void kda_chunk_wy_state(const float
 	for (uint32_t idx = tid; idx < n_rows * head_dim; idx += 128u) {
 		const uint32_t r = idx / head_dim;
 		const uint32_t d = idx % head_dim;
-		S[static_cast<uint64_t>(r0 + r) * head_dim + d] = sh_S[r * KDA_HD_LDS + d];
+		state_store_f32(S, static_cast<uint64_t>(r0 + r) * head_dim + d, sh_S[r * KDA_HD_LDS + d], state_is_bf16);
 	}
 }
 

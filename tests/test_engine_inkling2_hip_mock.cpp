@@ -2315,7 +2315,11 @@ void test_rejections()
 	const int state_mallocs = st()->malloc_count;
 	KvPoolConfig kv = kv_cfg(2u, KvCacheType::Q8_0);
 	CHECK(be->alloc_state_paged(kv) == -EINVAL);
+	kv = kv_cfg(2u, KvCacheType::TQ4, KvCacheType::F16);
+	CHECK(be->alloc_state_paged(kv) == -EINVAL);
 	kv = kv_cfg(2u, KvCacheType::F16, KvCacheType::Q4_0);
+	CHECK(be->alloc_state_paged(kv) == -EINVAL);
+	kv = kv_cfg(2u, KvCacheType::F16, KvCacheType::TQ3);
 	CHECK(be->alloc_state_paged(kv) == -EINVAL);
 	kv = kv_cfg(2u, KvCacheType::Q4_0, KvCacheType::Q8_0);
 	CHECK(be->alloc_state_paged(kv) == -EINVAL);
@@ -2329,6 +2333,9 @@ void test_rejections()
 	kv = kv_cfg(2u);
 	kv.max_seq_len = 0u;
 	CHECK(be->alloc_state_paged(kv) == -EINVAL);
+	CHECK(be->alloc_state_paged(kv_cfg(2u)) == 0);
+	CHECK(be->alloc_state_paged(kv_cfg(2u, KvCacheType::BF16)) == 0);
+	CHECK(be->alloc_state_paged(kv_cfg(2u, KvCacheType::F8_E4M3)) == 0);
 	CHECK(be->alloc_state_paged(kv_cfg(2u)) == 0);
 	CHECK_EQ(be->max_slots(), 2u);
 
@@ -5106,6 +5113,11 @@ const KvTypeCase kKvTypeCases[] = {
 	{"q4_0", KvCacheType::Q4_0, KvCacheType::Q4_0},
 	{"k=q8_0 v=q4_0", KvCacheType::Q8_0, KvCacheType::Q4_0},
 	{"k=f16 v=q8_0", KvCacheType::F16, KvCacheType::Q8_0},
+	{"bf16", KvCacheType::BF16, KvCacheType::BF16},
+	{"f8_e4m3", KvCacheType::F8_E4M3, KvCacheType::F8_E4M3},
+	{"tq4", KvCacheType::TQ4, KvCacheType::TQ4},
+	{"tq3", KvCacheType::TQ3, KvCacheType::TQ3},
+	{"k=tq4 v=tq3", KvCacheType::TQ4, KvCacheType::TQ3},
 };
 constexpr size_t kKvTypeCaseCount = sizeof(kKvTypeCases) / sizeof(kKvTypeCases[0]);
 
@@ -5829,6 +5841,27 @@ void test_graph_paged_kv_table_and_types()
 		CHECK_EQ(a->a[attn_ind::RowV], q.row_v());
 	}
 
+	KvCtx tq = c;
+	tq.k     = KvCacheType::TQ4;
+	tq.v     = KvCacheType::TQ3;
+	CHECK(be->alloc_state_paged(tq.cfg()) == 0);
+	CHECK_EQ(s->live_graph_execs, 0);
+	st()->graph_node_log_count = 0;
+	CHECK_EQ(decode_token(*be, 0u, 0u), 0);
+	CHECK_EQ(s->captures, 4);
+	const auto tq_nodes = graph_nodes();
+	const auto tq_atts  = by_name(tq_nodes, "ink2_attention_ind");
+	CHECK_EQ(tq_atts.size(), kVisits);
+	for (const Launch *a : tq_atts) {
+		CHECK_EQ(a->a[attn_ind::TypeK], static_cast<unsigned>(KvCacheType::TQ4));
+		CHECK_EQ(a->a[attn_ind::TypeV], static_cast<unsigned>(KvCacheType::TQ3));
+		CHECK_EQ(a->a[attn_ind::RowK], tq.row_k());
+		CHECK_EQ(a->a[attn_ind::RowV], tq.row_v());
+	}
+	CHECK(be->alloc_state_paged(q.cfg()) == 0);
+	CHECK_EQ(decode_token(*be, 0u, 0u), 0);
+	CHECK_EQ(s->captures, 5);
+
 	/* A rejected reallocation changes nothing: the recorded graph replays. */
 	KvPoolConfig bad = q.cfg();
 	bad.kv_type_v    = static_cast<KvCacheType>(7u);
@@ -5836,7 +5869,7 @@ void test_graph_paged_kv_table_and_types()
 	CHECK_EQ(s->live_graph_execs, 1);
 	const int replays = s->graph_launches;
 	CHECK_EQ(decode_token(*be, 0u, 1u), 0);
-	CHECK_EQ(s->captures, 3);
+	CHECK_EQ(s->captures, 5);
 	CHECK_EQ(s->graph_launches, replays + 1);
 	CHECK_EQ(s->illegal_capture_ops, 0);
 	be.reset();

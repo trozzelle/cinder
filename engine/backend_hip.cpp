@@ -5384,7 +5384,8 @@ private:
 			      uint32_t max_seq, uint32_t max_slots = 1u,
 			      bool is_mtp = false,
 			      size_t k_pool_bytes = 0u,
-			      size_t v_pool_bytes = 0u)
+			      size_t v_pool_bytes = 0u,
+			      RecurrentStateFormat live_state_fmt = RecurrentStateFormat::Fp32)
 	{
 		const size_t ns = static_cast<size_t>(max_slots);
 		if (layer_kind_has_kv(lw.kind)) {
@@ -5454,17 +5455,19 @@ private:
 				st.dsa_pooled.assign(ns, 0u);
 			}
 		} else {
+			size_t s_elems = 0u;
 			if (lw.kind == LayerKind::KdaLinearAttention) {
 				st.conv_bytes = cfg_.glm5.kda.conv_state_elems() * sizeof(float);
-				st.s_bytes    = cfg_.glm5.kda.delta_state_elems() * sizeof(float);
+				s_elems       = cfg_.glm5.kda.delta_state_elems();
 			} else {
 				const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
 							 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
 							 : 0u;
 				st.conv_bytes = static_cast<size_t>(cfg_.ssm_qkv_dim) * conv_hist * sizeof(float);
-				st.s_bytes    = static_cast<size_t>(cfg_.ssm_val_heads) *
-						cfg_.ssm_key_dim * cfg_.ssm_val_dim * sizeof(float);
+				s_elems       = static_cast<size_t>(cfg_.ssm_val_heads) *
+						cfg_.ssm_key_dim * cfg_.ssm_val_dim;
 			}
+			st.s_bytes = (s_elems > 0u) ? recurrent_state_bytes(live_state_fmt, s_elems) : 0u;
 			if (st.conv_bytes > 0u) {
 				const size_t total_conv = ns * st.conv_bytes;
 				st.conv_state      = alloc_dev(total_conv);
@@ -7658,8 +7661,9 @@ private:
 		/* Gated DeltaNet recurrence + per-head RMSNorm + SiLU(z) / Sigmoid(z) gate */
 		{
 			void *delta_s_slot = slot_ptr(st.delta_s, slot_id, st.s_bytes);
-			const uint32_t g_sig  = cfg_.ssm_gate_sigmoid ? 1u : 0u;
-			const uint32_t vh_int = cfg_.ssm_v_head_interleaved ? 1u : 0u;
+			const uint32_t g_sig         = cfg_.ssm_gate_sigmoid ? 1u : 0u;
+			const uint32_t vh_int        = cfg_.ssm_v_head_interleaved ? 1u : 0u;
+			const uint32_t state_is_bf16 = (state_coord_.live_state_format() == RecurrentStateFormat::Bf16) ? 1u : 0u;
 			if (deltanet_chunk_dispatch_ok(n_tokens, rec_h != 0u)) {
 				/* 2-stage on-chip-state Chunked WY prefill (single sequence, no per-token history). */
 				const uint32_t v_heads  = cfg_.ssm_val_heads;
@@ -7678,7 +7682,7 @@ private:
 					    v_heads, cfg_.ssm_val_dim / kDeltaNetTileV, 128u, 0u,
 					    dn_q_norm_buf_, dn_k_norm_buf_, dn_w_buf_, dn_u_buf_, dn_g_cum_buf_,
 					    delta_s_slot, dn_y_raw_buf_,
-					    n_tokens, v_heads, cfg_.ssm_val_dim, n_chunks);
+					    n_tokens, v_heads, cfg_.ssm_val_dim, n_chunks, state_is_bf16);
 				if (rc != 0)
 					return rc;
 				rc = launch(fn_deltanet_rms_norm_gate_, v_heads, n_tokens, 128u, 0u,
@@ -7698,7 +7702,7 @@ private:
 					    n_tokens, cfg_.ssm_qkv_dim, cfg_.ssm_inner_dim,
 					    cfg_.ssm_key_heads, cfg_.ssm_val_heads,
 					    cfg_.ssm_key_dim, cfg_.ssm_val_dim, cfg_.rms_eps,
-					    g_sig, rec_h, max_sl, sl_off, vh_int);
+					    g_sig, rec_h, max_sl, sl_off, vh_int, state_is_bf16);
 				if (rc != 0)
 					return rc;
 			}
@@ -7742,14 +7746,15 @@ private:
 			const unsigned int shared_bytes = align16_u32(
 				(2u * static_cast<size_t>(cfg_.ssm_key_dim) +
 				 static_cast<size_t>(cfg_.ssm_val_dim)) * sizeof(float));
-			const uint32_t g_sig  = cfg_.ssm_gate_sigmoid ? 1u : 0u;
-			const uint32_t vh_int = cfg_.ssm_v_head_interleaved ? 1u : 0u;
+			const uint32_t g_sig         = cfg_.ssm_gate_sigmoid ? 1u : 0u;
+			const uint32_t vh_int        = cfg_.ssm_v_head_interleaved ? 1u : 0u;
+			const uint32_t state_is_bf16 = (state_coord_.live_state_format() == RecurrentStateFormat::Bf16) ? 1u : 0u;
 			rc = launch(fn_deltanet_batched_, cfg_.ssm_val_heads, n_items, 128u, shared_bytes,
 				    lin_qkv_conv_buf_, lin_z_buf_, lin_a_buf_, lin_b_buf_,
 				    lw.ssm_dt_bias, lw.ssm_a, lw.ssm_norm_w, st.delta_s, lin_y_buf_,
 				    batch_slots_buf_, n_items, cfg_.ssm_qkv_dim, cfg_.ssm_inner_dim,
 				    cfg_.ssm_key_heads, cfg_.ssm_val_heads,
-				    cfg_.ssm_key_dim, cfg_.ssm_val_dim, cfg_.rms_eps, g_sig, vh_int);
+				    cfg_.ssm_key_dim, cfg_.ssm_val_dim, cfg_.rms_eps, g_sig, vh_int, state_is_bf16);
 			if (rc != 0)
 				return rc;
 		}
@@ -8186,6 +8191,7 @@ private:
 			if (rc != 0)
 				return rc;
 
+			const uint32_t state_is_bf16 = (state_coord_.live_state_format() == RecurrentStateFormat::Bf16) ? 1u : 0u;
 			if (!batched && !rec && m >= kMlaDecompressMinTokens) {
 				const uint32_t n_chunks = (m + kKdaChunkSize - 1u) / kKdaChunkSize;
 				rc = launch(fn_kda_wy_prep_, n_chunks, H, 256u, 0u,
@@ -8195,11 +8201,12 @@ private:
 				if (rc == 0)
 					rc = launch(fn_kda_wy_state_, H, (hd + 15u) / 16u, 128u, 0u,
 						    kda_w_buf_, kda_u_buf_, kda_qd_buf_, kda_kd_buf_, kda_aq_buf_, kda_gl_buf_,
-						    st.delta_s, kda_y_buf_, m, n_chunks, H, hd, slot_id);
+						    st.delta_s, kda_y_buf_, m, n_chunks, H, hd, slot_id, state_is_bf16);
 			} else {
 				rc = launch(fn_kda_decode_step_, H, batched ? m : 1u, 128u, 0u,
 					    kda_conv_buf_, conv_k, conv_v, kda_f_buf_, kda_b_buf_, st.delta_s, kda_y_buf_,
-					    hist_s, slots, m, H, hd, slot_id, b_flag, rec_h, max_sl, sl_off + t0, q_scale, eps);
+					    hist_s, slots, m, H, hd, slot_id, b_flag, rec_h, max_sl, sl_off + t0,
+					    q_scale, eps, state_is_bf16);
 			}
 			if (rc != 0)
 				return rc;
@@ -9401,8 +9408,8 @@ private:
 		if (cfg_.uses_mla() && kv_type_is_rotated(plan.kv_type_k) &&
 		    ((cfg_.mla.kv_lora_rank % 32u) != 0u || (cfg_.mla.rope_dim() % 32u) != 0u))
 			return -EINVAL;
-		if (plan.live_state_format != RecurrentStateFormat::Fp32)
-			return -ENOTSUP;
+		if (!recurrent_state_format_is_valid_live(plan.live_state_format))
+			return -EINVAL;
 		/* A standalone MLA MTP block has no trunk layers, hence no paged KV, yet still decodes through the Split-K scratch. */
 		const bool want_splitk = plan.has_paged_kv || (cfg_.uses_mla() && mtp_.loaded);
 		size_t bt_bytes        = 0u;
@@ -9484,14 +9491,15 @@ private:
 		states_.resize(layers_.size());
 		for (size_t idx = 0; idx < layers_.size(); idx++) {
 			rc = alloc_layer_state(layers_[idx], states_[idx], max_seq_len_, max_slots_,
-					       /*is_mtp=*/false, plan.k_pool_bytes, plan.v_pool_bytes);
+					       /*is_mtp=*/false, plan.k_pool_bytes, plan.v_pool_bytes,
+					       plan.live_state_format);
 			if (rc != 0)
 				goto fail;
 		}
 
 		if (mtp_.loaded) {
 			rc = alloc_layer_state(mtp_.layer, mtp_state_, max_seq_len_, 1u,
-					       /*is_mtp=*/true, 0u, 0u);
+					       /*is_mtp=*/true, 0u, 0u, plan.live_state_format);
 			if (rc != 0)
 				goto fail;
 		}
