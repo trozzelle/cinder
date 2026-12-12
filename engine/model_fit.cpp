@@ -545,10 +545,11 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore &store, const Model
 		const uint32_t row_elems = draft_cfg.uses_mla()
 						   ? static_cast<uint32_t>(mla_compressed_kv_row_elems(draft_cfg.mla))
 						   : draft_cfg.head_dim;
-		const bool quant_ok = kv_type_valid_for_head_dim(KvCacheType::Q8_0, row_elems);
+		const bool quant_ok = kv_type_valid_for_head_dim(o.kv_type_k, row_elems) &&
+				      (draft_cfg.uses_mla() || kv_type_valid_for_head_dim(o.kv_type_v, row_elems));
 		ModelFootprint dfp;
 		inspect_model_footprint_store(*draft_store, draft_cfg, quant_ok ? o.kv_type_k : KvCacheType::F16,
-					      quant_ok ? o.kv_type_v : KvCacheType::F16, dfp);
+					      quant_ok ? o.kv_type_v : KvCacheType::F16, dfp, o.state_format);
 		req.spec_draft_sized              = true;
 		req.spec_draft_fixed_bytes        = dfp.total_weight_bytes + 2ull * dfp.recurrent_state_per_slot +
 						    dfp.runtime_overhead_bytes;
@@ -706,7 +707,8 @@ int inspect_model_footprint_store(const ModelStore &store,
 				  const ModelConfig &cfg,
 				  KvCacheType kv_k,
 				  KvCacheType kv_v,
-				  ModelFootprint &out)
+				  ModelFootprint &out,
+				  RecurrentStateFormat live_state_format)
 {
 	out = ModelFootprint{};
 	out.arch              = cfg.arch;
@@ -793,15 +795,18 @@ int inspect_model_footprint_store(const ModelStore &store,
 				}
 			}
 		} else if (kind == LayerKind::KdaLinearAttention) {
-			rec_per_slot += (static_cast<uint64_t>(cfg.glm5.kda.conv_state_elems()) +
-					 static_cast<uint64_t>(cfg.glm5.kda.delta_state_elems())) * sizeof(float);
+			rec_per_slot += static_cast<uint64_t>(cfg.glm5.kda.conv_state_elems()) * sizeof(float) +
+					static_cast<uint64_t>(recurrent_state_bytes(live_state_format,
+										    cfg.glm5.kda.delta_state_elems()));
 		} else {
 			const uint64_t conv_hist = (cfg.ssm_conv_kernel > 1u)
 							   ? static_cast<uint64_t>(cfg.ssm_conv_kernel - 1u)
 							   : 0ull;
 			const uint64_t conv_b = static_cast<uint64_t>(cfg.ssm_qkv_dim) * conv_hist * sizeof(float);
-			const uint64_t s_b = static_cast<uint64_t>(cfg.ssm_val_heads) *
-					     cfg.ssm_key_dim * cfg.ssm_val_dim * sizeof(float);
+			const size_t   s_elems = static_cast<size_t>(cfg.ssm_val_heads) *
+						 static_cast<size_t>(cfg.ssm_key_dim) *
+						 static_cast<size_t>(cfg.ssm_val_dim);
+			const uint64_t s_b = static_cast<uint64_t>(recurrent_state_bytes(live_state_format, s_elems));
 			rec_per_slot += conv_b + s_b;
 		}
 		if (cfg.is_ple_layer(l) && cfg.ple_conv_kernel > 1u) {
@@ -821,7 +826,8 @@ int inspect_model_footprint(const std::string &model_path,
 			    KvCacheType kv_k,
 			    KvCacheType kv_v,
 			    ModelFootprint &out,
-			    std::string *err)
+			    std::string *err,
+			    RecurrentStateFormat live_state_format)
 {
 	std::unique_ptr<ModelStore> store;
 	int rc = open_model_store(model_path, store, err, ModelStoreOpenMode::Metadata);
@@ -831,7 +837,7 @@ int inspect_model_footprint(const std::string &model_path,
 	rc = store->parse_model_config(cfg, err);
 	if (rc != 0)
 		return rc;
-	return inspect_model_footprint_store(*store, cfg, kv_k, kv_v, out);
+	return inspect_model_footprint_store(*store, cfg, kv_k, kv_v, out, live_state_format);
 }
 
 FitPlan plan_model_fit(const ModelFootprint &fp,

@@ -192,7 +192,9 @@ Common `cinder serve` options (run `cinder serve --help` or see [docs/SERVER.md]
 | `--auto-policy <policy>` | `hip-first` | Auto placement policy (`hip-first`, `metal-first`, `unified-first`, `metal-only`) |
 | `--idle-release <dur>` | `off` | Release model memory into `dormant` state after inactivity (`90s`, `10m`, `1.5h`); transparently reloads on next request |
 | `--context-len <N>` | `4096` | KV cache context window per sequence (`auto` / `0` sizes to available budget and fails to start if nothing fits) |
-| `--kv-type <fmt>` | `f16` | Paged KV cache format (`f16`, `q8_0`, `q4_0`); override K/V individually with `--kv-type-k` / `--kv-type-v` |
+| `--kv-type <fmt>` | `f16` | Paged KV cache format (`f16`, `bf16`, `f8_e4m3`/`fp8`, `q8_0`, `q4_0`, `tq4`, `tq3`); override K/V individually with `--kv-type-k` / `--kv-type-v` |
+| `--state-format <fmt>` | `fp32` | Live GDN/KDA recurrent state format (`fp32`, `bf16`; halves live recurrent VRAM) |
+| `--cached-state-format <fmt>` | `auto` | Cached snapshot recurrent state format (`auto`, `fp32`, `bf16`, `q8_0`; ~3.8x smaller `.cpx`/RAM snapshots) |
 | `--kv-pool-tokens <N>` | `0` (auto) | Paged KV pool capacity per backend in tokens |
 | `--max-batch-size <N>` | `4` | Concurrent batch slots (`1..16`; `1` for `prefill-decode`) |
 | `--prefix-cache-mb <M>` | `4096` | Host-RAM prefix cache cap in MiB (`--prefix-cache-slots 0` disables) |

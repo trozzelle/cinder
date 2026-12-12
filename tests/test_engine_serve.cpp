@@ -2053,6 +2053,9 @@ void test_serve_kv_pool_quant_and_enospc(const fs::path &model_dir, bool cpu_onl
 		CHECK(kv->find("preemptions") && kv->find("preemptions")->as_int(-1) == 0, "preemptions==0");
 		CHECK(kv->find("kv_type_k") && kv->find("kv_type_k")->as_string() == "q8_0", "kv_type_k==q8_0");
 		CHECK(kv->find("kv_type_v") && kv->find("kv_type_v")->as_string() == "q8_0", "kv_type_v==q8_0");
+		CHECK(kv->find("state_format") && kv->find("state_format")->as_string() == "fp32", "state_format==fp32");
+		CHECK(kv->find("cached_state_format") && kv->find("cached_state_format")->as_string() == "fp32",
+		      "cached_state_format==fp32");
 	}
 
 	/* 2. Validate /metrics emits all 5 cinder_serve_kv_* lines */

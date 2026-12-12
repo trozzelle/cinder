@@ -57,9 +57,30 @@ inline bool parse_gpu(const std::string &s, GpuChoice &out)
 
 inline bool parse_kv_type(const std::string &s, KvCacheType &out)
 {
-	if (s == "f16")  { out = KvCacheType::F16;  return true; }
-	if (s == "q8_0") { out = KvCacheType::Q8_0; return true; }
-	if (s == "q4_0") { out = KvCacheType::Q4_0; return true; }
+	if (s == "f16")                     { out = KvCacheType::F16;     return true; }
+	if (s == "bf16")                    { out = KvCacheType::BF16;    return true; }
+	if (s == "f8_e4m3" || s == "fp8")   { out = KvCacheType::F8_E4M3; return true; }
+	if (s == "q8_0")                    { out = KvCacheType::Q8_0;    return true; }
+	if (s == "q4_0")                    { out = KvCacheType::Q4_0;    return true; }
+	if (s == "tq4")                     { out = KvCacheType::TQ4;     return true; }
+	if (s == "tq3")                     { out = KvCacheType::TQ3;     return true; }
+	return false;
+}
+
+inline bool parse_live_state_format(const std::string &s, RecurrentStateFormat &out)
+{
+	if (s == "fp32") { out = RecurrentStateFormat::Fp32; return true; }
+	if (s == "bf16") { out = RecurrentStateFormat::Bf16; return true; }
+	return false;
+}
+
+inline bool parse_cached_state_format(const std::string &s, RecurrentStateFormat &out, bool &is_auto)
+{
+	is_auto = false;
+	if (s == "auto") { is_auto = true; return true; }
+	if (s == "fp32") { out = RecurrentStateFormat::Fp32; return true; }
+	if (s == "bf16") { out = RecurrentStateFormat::Bf16; return true; }
+	if (s == "q8_0") { out = RecurrentStateFormat::Q8_0; return true; }
 	return false;
 }
 
@@ -431,7 +452,8 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		const char *v = require_arg("--kv-type");
 		KvCacheType t{};
 		if (!v || !parse_kv_type(v, t)) {
-			std::fprintf(stderr, "Error: invalid --kv-type '%s' (expected f16|q8_0|q4_0)\n", v ? v : "");
+			std::fprintf(stderr, "Error: invalid --kv-type '%s' (expected f16|bf16|f8_e4m3|fp8|q8_0|q4_0|tq4|tq3)\n",
+				     v ? v : "");
 			return -1;
 		}
 		if (!state.kv_type_k_set)
@@ -443,7 +465,8 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	if (arg == "--kv-type-k") {
 		const char *v = require_arg("--kv-type-k");
 		if (!v || !parse_kv_type(v, opts.kv_type_k)) {
-			std::fprintf(stderr, "Error: invalid --kv-type-k '%s' (expected f16|q8_0|q4_0)\n", v ? v : "");
+			std::fprintf(stderr, "Error: invalid --kv-type-k '%s' (expected f16|bf16|f8_e4m3|fp8|q8_0|q4_0|tq4|tq3)\n",
+				     v ? v : "");
 			return -1;
 		}
 		state.kv_type_k_set = true;
@@ -452,10 +475,34 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	if (arg == "--kv-type-v") {
 		const char *v = require_arg("--kv-type-v");
 		if (!v || !parse_kv_type(v, opts.kv_type_v)) {
-			std::fprintf(stderr, "Error: invalid --kv-type-v '%s' (expected f16|q8_0|q4_0)\n", v ? v : "");
+			std::fprintf(stderr, "Error: invalid --kv-type-v '%s' (expected f16|bf16|f8_e4m3|fp8|q8_0|q4_0|tq4|tq3)\n",
+				     v ? v : "");
 			return -1;
 		}
 		state.kv_type_v_set = true;
+		return 1;
+	}
+	if (arg == "--state-format") {
+		const char *v = require_arg("--state-format");
+		if (!v || !parse_live_state_format(v, opts.state_format)) {
+			std::fprintf(stderr, "Error: invalid --state-format '%s' (expected fp32|bf16)\n",
+				     v ? v : "");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--cached-state-format") {
+		const char *v = require_arg("--cached-state-format");
+		RecurrentStateFormat fmt = opts.cached_state_format;
+		bool                 is_auto = false;
+		if (!v || !parse_cached_state_format(v, fmt, is_auto)) {
+			std::fprintf(stderr, "Error: invalid --cached-state-format '%s' (expected auto|fp32|bf16|q8_0)\n",
+				     v ? v : "");
+			return -1;
+		}
+		opts.cached_state_format_auto = is_auto;
+		if (!is_auto)
+			opts.cached_state_format = fmt;
 		return 1;
 	}
 	if (arg == "--kv-pool-tokens") {

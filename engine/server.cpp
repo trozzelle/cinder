@@ -2597,6 +2597,8 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	kv["preemptions"]       = static_cast<int64_t>(kvs.preemptions);
 	kv["kv_type_k"]         = kv_cache_type_name(kvs.pool.kv_type_k);
 	kv["kv_type_v"]         = kv_cache_type_name(kvs.pool.kv_type_v);
+	kv["state_format"]        = recurrent_state_format_name(opts_.engine.state_format);
+	kv["cached_state_format"] = recurrent_state_format_name(opts_.engine.resolved_cached_state_format());
 
 	JsonValue cobj = JsonValue::make_object();
 	cobj["registration"] = reg;

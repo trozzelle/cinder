@@ -2868,9 +2868,14 @@ static void test_auto_placement_and_invalidation()
 			/* CLI flag parsing for --kv-type, --kv-type-k, --kv-type-v, --kv-pool-tokens */
 			KvCacheType parsed{};
 			if (!cli::parse_kv_type("f16", parsed) || parsed != KvCacheType::F16 ||
+			    !cli::parse_kv_type("bf16", parsed) || parsed != KvCacheType::BF16 ||
+			    !cli::parse_kv_type("f8_e4m3", parsed) || parsed != KvCacheType::F8_E4M3 ||
+			    !cli::parse_kv_type("fp8", parsed) || parsed != KvCacheType::F8_E4M3 ||
 			    !cli::parse_kv_type("q8_0", parsed) || parsed != KvCacheType::Q8_0 ||
 			    !cli::parse_kv_type("q4_0", parsed) || parsed != KvCacheType::Q4_0 ||
-			    cli::parse_kv_type("fp8", parsed) || cli::parse_kv_type("", parsed)) {
+			    !cli::parse_kv_type("tq4", parsed) || parsed != KvCacheType::TQ4 ||
+			    !cli::parse_kv_type("tq3", parsed) || parsed != KvCacheType::TQ3 ||
+			    cli::parse_kv_type("fp4", parsed) || cli::parse_kv_type("", parsed)) {
 				fail("cli::parse_kv_type validation failed");
 			}
 

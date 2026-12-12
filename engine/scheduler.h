@@ -173,6 +173,15 @@ struct EngineOptions {
 	KvCacheType kv_type_k          = KvCacheType::F16;
 	KvCacheType kv_type_v          = KvCacheType::F16;
 	uint32_t    kv_pool_tokens     = 0u;    /* 0 = auto */
+	/* Tier 1D Part 2 Recurrent state compression options (GDN / KDA delta_s) */
+	RecurrentStateFormat state_format             = RecurrentStateFormat::Fp32;
+	RecurrentStateFormat cached_state_format      = RecurrentStateFormat::Fp32;
+	bool                 cached_state_format_auto = true;
+
+	RecurrentStateFormat resolved_cached_state_format() const
+	{
+		return cached_state_format_auto ? state_format : cached_state_format;
+	}
 
 	/* Matrix-core GEMM path selection (applied to every created backend) */
 	MatmulPath  matmul_path        = MatmulPath::Auto;

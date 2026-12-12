@@ -701,6 +701,125 @@ void test_speculative_drafter_sizing()
 	std::printf("  [PASS] speculative fit: drafter sized per device; estimate and init share the FitRequest\n");
 }
 
+void test_kv_and_recurrent_state_compression_cli_and_fit()
+{
+	/* 1. CLI parsing for extended KV formats and live/cached recurrent state formats */
+	{
+		EngineOptions opts;
+		cli::EngineCliState st;
+		char a0[] = "cinder-serve";
+		char a1[] = "--kv-type";
+		char a2[] = "fp8";
+		char a3[] = "--state-format";
+		char a4[] = "bf16";
+		char *argv[] = {a0, a1, a2, a3, a4};
+		for (int i = 1; i < 5; ++i)
+			assert(cli::try_parse_engine_flag(5, argv, i, opts, st) == 1);
+		assert(opts.kv_type_k == KvCacheType::F8_E4M3);
+		assert(opts.kv_type_v == KvCacheType::F8_E4M3);
+		assert(opts.state_format == RecurrentStateFormat::Bf16);
+		assert(opts.cached_state_format_auto);
+		assert(opts.resolved_cached_state_format() == RecurrentStateFormat::Bf16);
+	}
+	{
+		EngineOptions opts;
+		cli::EngineCliState st;
+		char a0[] = "cinder-serve";
+		char a1[] = "--kv-type-k";
+		char a2[] = "q8_0";
+		char a3[] = "--kv-type-v";
+		char a4[] = "tq4";
+		char a5[] = "--state-format";
+		char a6[] = "bf16";
+		char a7[] = "--cached-state-format";
+		char a8[] = "q8_0";
+		char *argv[] = {a0, a1, a2, a3, a4, a5, a6, a7, a8};
+		for (int i = 1; i < 9; ++i)
+			assert(cli::try_parse_engine_flag(9, argv, i, opts, st) == 1);
+		assert(opts.kv_type_k == KvCacheType::Q8_0);
+		assert(opts.kv_type_v == KvCacheType::TQ4);
+		assert(opts.state_format == RecurrentStateFormat::Bf16);
+		assert(!opts.cached_state_format_auto);
+		assert(opts.resolved_cached_state_format() == RecurrentStateFormat::Q8_0);
+
+		/* Switching back to --cached-state-format auto tracks --state-format */
+		char b0[] = "cinder-serve", b1[] = "--cached-state-format", b2[] = "auto";
+		char *bargv[] = {b0, b1, b2};
+		int bi = 1;
+		assert(cli::try_parse_engine_flag(3, bargv, bi, opts, st) == 1);
+		assert(opts.cached_state_format_auto);
+		assert(opts.resolved_cached_state_format() == RecurrentStateFormat::Bf16);
+	}
+	{
+		/* Reject --state-format q8_0 (cached-only) and unknown --kv-type */
+		EngineOptions opts;
+		cli::EngineCliState st;
+		char a0[] = "cinder-serve", a1[] = "--state-format", a2[] = "q8_0";
+		char *argv1[] = {a0, a1, a2};
+		int i = 1;
+		assert(cli::try_parse_engine_flag(3, argv1, i, opts, st) == -1);
+		char b1[] = "--kv-type", b2[] = "tq2";
+		char *argv2[] = {a0, b1, b2};
+		i = 1;
+		assert(cli::try_parse_engine_flag(3, argv2, i, opts, st) == -1);
+	}
+
+	/* 2. inspect_model_footprint_store KV bytes/token + BF16 recurrent state sizing */
+	FakeStore   store = make_target_store();
+	ModelConfig hcfg;
+	hcfg.arch                 = ArchKind::Qwen35;
+	hcfg.n_layers             = 4u; /* 3 LinearAttention + 1 FullAttention */
+	hcfg.d_model              = 256u;
+	hcfg.n_heads              = 4u;
+	hcfg.n_kv_heads           = 2u;
+	hcfg.head_dim             = 128u;
+	hcfg.max_seq_len          = 4096u;
+	hcfg.full_attention_interval = 4u;
+	hcfg.layer_kinds = {
+		LayerKind::LinearAttention, LayerKind::LinearAttention,
+		LayerKind::LinearAttention, LayerKind::FullAttention,
+	};
+	hcfg.ssm_conv_kernel      = 4u;
+	hcfg.ssm_qkv_dim          = 384u;
+	hcfg.ssm_key_heads        = 2u;
+	hcfg.ssm_val_heads        = 4u;
+	hcfg.ssm_key_dim          = 64u;
+	hcfg.ssm_val_dim          = 64u;
+
+	const KvCacheType kvs[7] = {
+		KvCacheType::F16, KvCacheType::BF16, KvCacheType::F8_E4M3,
+		KvCacheType::Q8_0, KvCacheType::Q4_0, KvCacheType::TQ4, KvCacheType::TQ3,
+	};
+	const uint64_t expected_kv[7] = {
+		2ull * (256u + 256u), /* F16 */
+		2ull * (256u + 256u), /* BF16 */
+		2ull * (128u + 128u), /* F8_E4M3 */
+		2ull * (136u + 136u), /* Q8_0 */
+		2ull * (72u + 72u),   /* Q4_0 */
+		2ull * (72u + 72u),   /* TQ4 */
+		2ull * (56u + 56u),   /* TQ3 */
+	};
+	for (size_t k = 0u; k < 7u; k++) {
+		ModelFootprint fp;
+		assert(inspect_model_footprint_store(store, hcfg, kvs[k], kvs[k], fp) == 0);
+		assert(fp.kv_bytes_per_token == expected_kv[k]);
+	}
+
+	/* BF16 live state halves delta_s bytes per slot while keeping conv_state FP32 */
+	ModelFootprint fp_f32, fp_bf16;
+	assert(inspect_model_footprint_store(store, hcfg, KvCacheType::TQ4, KvCacheType::TQ3, fp_f32,
+					     RecurrentStateFormat::Fp32) == 0);
+	assert(inspect_model_footprint_store(store, hcfg, KvCacheType::TQ4, KvCacheType::TQ3, fp_bf16,
+					     RecurrentStateFormat::Bf16) == 0);
+	const uint64_t conv_per_layer = static_cast<uint64_t>(hcfg.ssm_qkv_dim) * 3ull * sizeof(float);
+	const uint64_t s_elems        = static_cast<uint64_t>(hcfg.ssm_val_heads) * hcfg.ssm_key_dim * hcfg.ssm_val_dim;
+	assert(fp_f32.recurrent_state_per_slot == 3ull * (conv_per_layer + s_elems * 4ull));
+	assert(fp_bf16.recurrent_state_per_slot == 3ull * (conv_per_layer + s_elems * 2ull));
+	assert(fp_f32.kv_bytes_per_token == 2ull * (72u + 56u));
+	assert(fp_bf16.kv_bytes_per_token == fp_f32.kv_bytes_per_token);
+	std::printf("  [PASS] KV & recurrent state compression CLI parsing and model_fit accounting\n");
+}
+
 } /* namespace */
 
 int main()
@@ -713,6 +832,7 @@ int main()
 	test_cli_auto_mode_and_daemon_check();
 	test_round1_regressions();
 	test_speculative_drafter_sizing();
+	test_kv_and_recurrent_state_compression_cli_and_fit();
 	std::printf("[PASS] test_model_fit: all auto-fit and placement policy checks passed\n");
 	return 0;
 }

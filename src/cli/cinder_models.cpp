@@ -877,7 +877,7 @@ void print_info_usage()
 		"  --auto-policy <p>      hip-first | metal-first | unified-first | metal-only\n"
 		"  --mode <mode>          Evaluate an explicit mode instead of auto placement\n"
 		"  --context-len <N|auto> Context length (default: auto)\n"
-		"  --kv-type <f16|q8_0|q4_0> KV cache format (default: f16)\n"
+		"  --kv-type <type>          KV cache format: f16|bf16|f8_e4m3|fp8|q8_0|q4_0|tq4|tq3 (default: f16)\n"
 		"  --max-batch-size <N>   Concurrent batch slots (default: 4)\n"
 		"  --dir <path>           Override local model cache directory\n"
 		"  --json                 Output machine-readable JSON\n"
@@ -2143,9 +2143,13 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 		} else if (a == "--kv-type" && i + 1u < args.size()) {
 			const std::string &v = args[++i];
 			cinder::KvCacheType kv{};
-			if (v == "f16")       kv = cinder::KvCacheType::F16;
-			else if (v == "q8_0") kv = cinder::KvCacheType::Q8_0;
-			else if (v == "q4_0") kv = cinder::KvCacheType::Q4_0;
+			if (v == "f16")                          kv = cinder::KvCacheType::F16;
+			else if (v == "bf16")                    kv = cinder::KvCacheType::BF16;
+			else if (v == "f8_e4m3" || v == "fp8")   kv = cinder::KvCacheType::F8_E4M3;
+			else if (v == "q8_0")                    kv = cinder::KvCacheType::Q8_0;
+			else if (v == "q4_0")                    kv = cinder::KvCacheType::Q4_0;
+			else if (v == "tq4")                     kv = cinder::KvCacheType::TQ4;
+			else if (v == "tq3")                     kv = cinder::KvCacheType::TQ3;
 			else {
 				std::fprintf(stderr, "cinder info: invalid --kv-type '%s'\n", v.c_str());
 				return 2;
