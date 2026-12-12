@@ -76,6 +76,8 @@ inline std::string join_rel(const std::string &base, const std::string &rel)
 }
 inline const char kHipLibName[] = "libamdhip64.dylib";
 inline const char kHsacoName[]  = "r9700_ops.hsaco";
+inline const char kCudaLibName[]  = "libcuda.dylib";
+inline const char kDefaultCubin[] = "cuda_sm86_ops.cubin";
 } // namespace artifact_paths_detail
 
 inline ExeLayout classify_exe_dir(const std::string &raw_exe_dir)
@@ -199,6 +201,104 @@ inline std::vector<std::string> metallib_candidates(const std::string &raw_exe_d
 inline std::vector<std::string> hsaco_candidates(const std::string &exe_dir)
 {
 	return metallib_candidates(exe_dir, artifact_paths_detail::kHsacoName);
+}
+
+/* Canonical external macnv SDK prefix candidates (never derived from cwd). */
+inline std::vector<std::string> macnv_prefix_candidates(const std::string &env_macnv_home,
+							const std::string &env_home)
+{
+	using namespace artifact_paths_detail;
+	std::vector<std::string> out;
+	auto push_unique = [&](const std::string &cand) {
+		if (cand.empty())
+			return;
+		const std::string clean = strip_trailing_slashes(cand);
+		for (const auto &cur : out) {
+			if (cur == clean)
+				return;
+		}
+		out.push_back(clean);
+	};
+	if (!env_macnv_home.empty())
+		push_unique(env_macnv_home);
+	if (!env_home.empty())
+		push_unique(join_rel(strip_trailing_slashes(env_home), ".local/macnv"));
+	push_unique("/opt/macnv");
+	push_unique("/opt/homebrew/opt/macnv/libexec");
+	push_unique("/usr/local/opt/macnv/libexec");
+	return out;
+}
+
+/* Candidate libcuda.dylib paths under external macnv SDK prefixes. */
+inline std::vector<std::string> macnv_cuda_lib_candidates(const std::string &env_macnv_home,
+							  const std::string &env_home)
+{
+	using namespace artifact_paths_detail;
+	std::vector<std::string> out;
+	for (const auto &pfx : macnv_prefix_candidates(env_macnv_home, env_home))
+		out.push_back(join_rel(pfx, std::string("lib/") + kCudaLibName));
+	return out;
+}
+
+/* Environment override for libcuda.dylib: CINDER_CUDA_LIB takes precedence over MACNV_CUDA_LIB. */
+inline std::string resolve_env_cuda_lib()
+{
+	if (const char *env = std::getenv("CINDER_CUDA_LIB"); env && env[0] != '\0')
+		return std::string(env);
+	if (const char *env = std::getenv("MACNV_CUDA_LIB"); env && env[0] != '\0')
+		return std::string(env);
+	return {};
+}
+
+/* Executable-relative candidate libcuda.dylib paths in probe order; empty when exe_dir is empty. */
+inline std::vector<std::string> cuda_lib_candidates(const std::string &raw_exe_dir)
+{
+	using namespace artifact_paths_detail;
+	std::vector<std::string> out;
+	if (raw_exe_dir.empty())
+		return out;
+	const std::string exe_dir = strip_trailing_slashes(raw_exe_dir);
+	const std::string lib = kCudaLibName;
+	switch (classify_exe_dir(exe_dir)) {
+	case ExeLayout::Installed:
+		out.push_back(join_rel(exe_dir, "../../lib/" + lib));
+		break;
+	case ExeLayout::InTreeBuild:
+		out.push_back(join_rel(exe_dir, "lib/" + lib));
+		out.push_back(join_rel(exe_dir, lib));
+		break;
+	case ExeLayout::InTreeBuildSubdir:
+		out.push_back(join_rel(exe_dir, "../lib/" + lib));
+		out.push_back(join_rel(exe_dir, "../" + lib));
+		break;
+	case ExeLayout::Other:
+		out.push_back(join_rel(exe_dir, lib));
+		out.push_back(join_rel(exe_dir, "../lib/" + lib));
+		out.push_back(join_rel(exe_dir, "lib/" + lib));
+		break;
+	}
+	return out;
+}
+
+/* Candidate cuda_sm<XY>_ops.cubin paths in probe order, falling back to cuda_sm86_ops.cubin. */
+inline std::vector<std::string> cubin_candidates(const std::string &exe_dir,
+						 int cc_major = 8,
+						 int cc_minor = 6)
+{
+	using namespace artifact_paths_detail;
+	std::vector<std::string> out;
+	if (exe_dir.empty())
+		return out;
+	if (cc_major > 0 && cc_minor >= 0 && cc_major <= 99 && cc_minor <= 9 &&
+	    !(cc_major == 8 && cc_minor == 6)) {
+		char sm_name[64];
+		std::snprintf(sm_name, sizeof(sm_name), "cuda_sm%d%d_ops.cubin", cc_major, cc_minor);
+		std::vector<std::string> primary = metallib_candidates(exe_dir, sm_name);
+		out.insert(out.end(), primary.begin(), primary.end());
+	}
+	std::vector<std::string> fallback = metallib_candidates(exe_dir, kDefaultCubin);
+	out.insert(out.end(), fallback.begin(), fallback.end());
+	return out;
 }
 
 /* First readable candidate, or empty when none exists. */

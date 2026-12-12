@@ -127,7 +127,17 @@ struct GgmlHipState {
 	/* SiTU gate+up (Inkling 2) kernels indexed by ggml_type_index() */
 	hipFunction_t fn_moe_gu_situ[kGgmlWmmaTypes]      = {};
 	hipFunction_t fn_moe_gu_situ_wmma[kGgmlWmmaTypes] = {};
-	hipFunction_t fn_matmul_blocks = nullptr;
+	/* Narrow-R multi-warp FP16/BF16 decode + fused dense gate+up+SwiGLU decode */
+	hipFunction_t fn_matmul_f16_narrow   = nullptr;
+	hipFunction_t fn_matmul_bf16_narrow  = nullptr;
+	hipFunction_t fn_gate_up_f32         = nullptr;
+	hipFunction_t fn_gate_up_f16         = nullptr;
+	hipFunction_t fn_gate_up_bf16        = nullptr;
+	hipFunction_t fn_gate_up_q4_0        = nullptr;
+	hipFunction_t fn_gate_up_q8_0        = nullptr;
+	hipFunction_t fn_gate_up_q4_k        = nullptr;
+	hipFunction_t fn_gate_up_q6_k        = nullptr;
+	hipFunction_t fn_matmul_blocks       = nullptr;
 };
 
 bool ggml_type_is_pure(GgmlType t)
@@ -386,8 +396,20 @@ int ggml_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn,
 		if (rc != 0)
 			return rc;
 	}
-	{
-		int rc = get_fn(loader_ctx, "matmul_ggml_blocks", st.fn_matmul_blocks);
+	static const Spec kDecodeOptSpecs[] = {
+		{"matmul_f16_narrow",          &GgmlHipState::fn_matmul_f16_narrow},
+		{"matmul_bf16_narrow",         &GgmlHipState::fn_matmul_bf16_narrow},
+		{"matmul_gate_up_swiglu_f32",  &GgmlHipState::fn_gate_up_f32},
+		{"matmul_gate_up_swiglu_f16",  &GgmlHipState::fn_gate_up_f16},
+		{"matmul_gate_up_swiglu_bf16", &GgmlHipState::fn_gate_up_bf16},
+		{"matmul_gate_up_swiglu_q4_0", &GgmlHipState::fn_gate_up_q4_0},
+		{"matmul_gate_up_swiglu_q8_0", &GgmlHipState::fn_gate_up_q8_0},
+		{"matmul_gate_up_swiglu_q4_k", &GgmlHipState::fn_gate_up_q4_k},
+		{"matmul_gate_up_swiglu_q6_k", &GgmlHipState::fn_gate_up_q6_k},
+		{"matmul_ggml_blocks",         &GgmlHipState::fn_matmul_blocks},
+	};
+	for (const auto &sp : kDecodeOptSpecs) {
+		int rc = get_fn(loader_ctx, sp.name, st.*(sp.slot));
 		if (rc != 0)
 			return rc;
 	}
@@ -493,9 +515,70 @@ int ggml_launch_matmul(const void *state,
 	if (use_wmma)
 		return lc.launch_kernel(lc.ctx, fn, wmma_tiles(w.R), wmma_tiles(n_tokens), 1u,
 					128u, 1u, 1u, 0u, params);
+	if (n_tokens == 1u && w.R <= 512u && w.K >= 512u && (w.K & 7u) == 0u) {
+		hipFunction_t fn_narrow = (w.type == GgmlType::BF16) ? st.fn_matmul_bf16_narrow
+					: (w.type == GgmlType::F16)  ? st.fn_matmul_f16_narrow
+								     : nullptr;
+		if (fn_narrow)
+			return lc.launch_kernel(lc.ctx, fn_narrow, w.R, 1u, 1u, 128u, 1u, 1u, 0u, params);
+	}
 	const unsigned int row_blocks = (w.R + 3u) / 4u;
 	const unsigned int tok_blocks = (n_tokens + 7u) / 8u;
 	return lc.launch_kernel(lc.ctx, fn, row_blocks, tok_blocks, 1u, 128u, 1u, 1u, 0u, params);
+}
+
+hipFunction_t ggml_gate_up_fn(const GgmlHipState &st, GgmlType t)
+{
+	switch (t) {
+	case GgmlType::F32:  return st.fn_gate_up_f32;
+	case GgmlType::F16:  return st.fn_gate_up_f16;
+	case GgmlType::BF16: return st.fn_gate_up_bf16;
+	case GgmlType::Q4_0: return st.fn_gate_up_q4_0;
+	case GgmlType::Q8_0: return st.fn_gate_up_q8_0;
+	case GgmlType::Q4_K: return st.fn_gate_up_q4_k;
+	case GgmlType::Q6_K: return st.fn_gate_up_q6_k;
+	default:             return nullptr;
+	}
+}
+
+int ggml_launch_gate_up_swiglu(const void *state,
+			       const HipQuantLaunchCtx &lc,
+			       void *x,
+			       uint32_t n_tokens,
+			       const HipWeight &gate,
+			       const HipWeight &up,
+			       void *out)
+{
+	if (n_tokens == 0u || gate.R == 0u || gate.K == 0u)
+		return 0;
+	if (!x || !out)
+		return -EINVAL;
+	if (gate.K != up.K || gate.R != up.R)
+		return -EINVAL;
+	if (gate.n_planes != 1u || up.n_planes != 1u ||
+	    gate.plane_layouts[0] != PlaneLayout::RowMajor ||
+	    up.plane_layouts[0] != PlaneLayout::RowMajor ||
+	    gate.tile_row_phase[0] != 0u || up.tile_row_phase[0] != 0u ||
+	    !gate.valid() || !up.valid())
+		return -EINVAL;
+	if (route_matmul(lc, n_tokens) != MatmulRoute::Scalar)
+		return -ENOTSUP;
+	if (gate.type != up.type)
+		return -ENOTSUP;
+	const auto &st = *static_cast<const GgmlHipState *>(state);
+	hipFunction_t fn = ggml_gate_up_fn(st, gate.type);
+	if (!fn)
+		return -ENOTSUP;
+
+	void    *g_buf = gate.bufs[0];
+	void    *u_buf = up.bufs[0];
+	uint32_t K     = gate.K;
+	uint32_t R     = gate.R;
+	uint32_t g_rb  = gate.row_bytes[0];
+	uint32_t u_rb  = up.row_bytes[0];
+	void *params[] = { &x, &g_buf, &u_buf, &out, &n_tokens, &K, &R, &g_rb, &u_rb };
+	const unsigned int row_blocks = (gate.R + 3u) / 4u;
+	return lc.launch_kernel(lc.ctx, fn, row_blocks, n_tokens, 1u, 128u, 1u, 1u, 0u, params);
 }
 
 int ggml_launch_matmul_blocks(const void *state,
@@ -891,7 +974,8 @@ struct MlxHipState {
 	hipFunction_t fn_matmul_wmma[kMlxWmmaVariants] = {};
 	hipFunction_t fn_moe_gu_wmma[kMlxWmmaVariants] = {};
 	hipFunction_t fn_moe_dn_wmma[kMlxWmmaVariants] = {};
-	hipFunction_t fn_matmul_blocks                = nullptr;
+	hipFunction_t fn_gate_up_swiglu[kMlxAffineBitVariants] = {};
+	hipFunction_t fn_matmul_blocks                         = nullptr;
 };
 
 bool mlx_planes_valid(uint32_t n_planes,
@@ -1057,6 +1141,18 @@ int mlx_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn,
 		if ((rc = get_fn(loader_ctx, kMoeDnWmmaNames[i], st.fn_moe_dn_wmma[i])) != 0)
 			return rc;
 	}
+	static const char *const kGateUpNames[kMlxAffineBitVariants] = {
+		"matmul_mlx_gate_up_swiglu_q2",
+		"matmul_mlx_gate_up_swiglu_q3",
+		"matmul_mlx_gate_up_swiglu_q4",
+		"matmul_mlx_gate_up_swiglu_q5",
+		"matmul_mlx_gate_up_swiglu_q6",
+		"matmul_mlx_gate_up_swiglu_q8",
+	};
+	for (uint32_t i = 0u; i < kMlxAffineBitVariants; i++) {
+		if ((rc = get_fn(loader_ctx, kGateUpNames[i], st.fn_gate_up_swiglu[i])) != 0)
+			return rc;
+	}
 	if ((rc = get_fn(loader_ctx, "matmul_mlx_blocks", st.fn_matmul_blocks)) != 0)
 		return rc;
 	return 0;
@@ -1170,6 +1266,74 @@ int mlx_launch_matmul(const void *state,
 	const unsigned int tok_blocks = (n_tokens + 7u) / 8u;
 	return lc.launch_kernel(lc.ctx, fn, row_blocks, tok_blocks, 1u,
 				128u, 1u, 1u, 0u, params);
+}
+
+int mlx_launch_gate_up_swiglu(const void *state,
+			      const HipQuantLaunchCtx &lc,
+			      void *x,
+			      uint32_t n_tokens,
+			      const HipWeight &gate,
+			      const HipWeight &up,
+			      void *out)
+{
+	if (n_tokens == 0u || gate.R == 0u || gate.K == 0u)
+		return 0;
+	if (!x || !out)
+		return -EINVAL;
+	if (gate.K != up.K || gate.R != up.R)
+		return -EINVAL;
+	if (!gate.valid() || !up.valid() ||
+	    gate.plane_layouts[0] != PlaneLayout::RowMajor ||
+	    gate.plane_layouts[1] != PlaneLayout::RowMajor ||
+	    gate.plane_layouts[2] != PlaneLayout::RowMajor ||
+	    up.plane_layouts[0] != PlaneLayout::RowMajor ||
+	    up.plane_layouts[1] != PlaneLayout::RowMajor ||
+	    up.plane_layouts[2] != PlaneLayout::RowMajor ||
+	    gate.tile_row_phase[0] != 0u || gate.tile_row_phase[1] != 0u || gate.tile_row_phase[2] != 0u ||
+	    up.tile_row_phase[0] != 0u || up.tile_row_phase[1] != 0u || up.tile_row_phase[2] != 0u ||
+	    !mlx_planes_valid(gate.n_planes, gate.bits, gate.group_size, gate.K, gate.R,
+			      gate.plane_dtypes, gate.row_bytes, nullptr) ||
+	    !mlx_planes_valid(up.n_planes, up.bits, up.group_size, up.K, up.R,
+			      up.plane_dtypes, up.row_bytes, nullptr))
+		return -EINVAL;
+	if (route_matmul(lc, n_tokens) != MatmulRoute::Scalar)
+		return -ENOTSUP;
+	if (gate.bits != up.bits || gate.group_size != up.group_size)
+		return -ENOTSUP;
+	const auto &st = *static_cast<const MlxHipState *>(state);
+	const int   v  = mlx_affine_bits_variant(gate.bits);
+	hipFunction_t fn = (v >= 0) ? st.fn_gate_up_swiglu[v] : nullptr;
+	if (!fn)
+		return -ENOTSUP;
+
+	void    *gw         = gate.bufs[0];
+	void    *gs         = gate.bufs[1];
+	void    *gb         = gate.bufs[2];
+	void    *uw         = up.bufs[0];
+	void    *us         = up.bufs[1];
+	void    *ub         = up.bufs[2];
+	uint32_t K          = gate.K;
+	uint32_t R          = gate.R;
+	uint32_t group_size = gate.group_size;
+	uint32_t gs_dt      = static_cast<uint32_t>(gate.plane_dtypes[1]);
+	uint32_t gb_dt      = static_cast<uint32_t>(gate.plane_dtypes[2]);
+	uint32_t us_dt      = static_cast<uint32_t>(up.plane_dtypes[1]);
+	uint32_t ub_dt      = static_cast<uint32_t>(up.plane_dtypes[2]);
+	uint32_t gw_rb      = gate.row_bytes[0];
+	uint32_t gs_rb      = gate.row_bytes[1];
+	uint32_t gb_rb      = gate.row_bytes[2];
+	uint32_t uw_rb      = up.row_bytes[0];
+	uint32_t us_rb      = up.row_bytes[1];
+	uint32_t ub_rb      = up.row_bytes[2];
+
+	void *params[] = {
+		&x, &gw, &gs, &gb, &uw, &us, &ub, &out,
+		&n_tokens, &K, &R, &group_size,
+		&gs_dt, &gb_dt, &us_dt, &ub_dt,
+		&gw_rb, &gs_rb, &gb_rb, &uw_rb, &us_rb, &ub_rb
+	};
+	const unsigned int row_blocks = (gate.R + 3u) / 4u;
+	return lc.launch_kernel(lc.ctx, fn, row_blocks, n_tokens, 1u, 128u, 1u, 1u, 0u, params);
 }
 
 int mlx_launch_matmul_blocks(const void *state,
@@ -1599,47 +1763,58 @@ bool fp8_wmma_native_ok(uint32_t scale_layout, uint32_t tile_k)
 	return scale_layout != kScaleTiled2D || (tile_k % 16u) == 0u;
 }
 
-/* Grouped gate/up kernel for a gate / up scale pair (native only when both operands are eligible). */
+/* Grouped gate/up kernel for a gate / up scale pair (native only when loaded and both operands are eligible). */
 hipFunction_t fp8_grouped_gate_up_fn(const Fp8HipState &st,
 				     uint32_t g_scale_layout, uint32_t g_tile_k,
 				     uint32_t u_scale_layout, uint32_t u_tile_k)
 {
-	return (fp8_wmma_native_ok(g_scale_layout, g_tile_k) &&
+	return (st.fn_moe_gu_wmma_fp8 != nullptr &&
+		fp8_wmma_native_ok(g_scale_layout, g_tile_k) &&
 		fp8_wmma_native_ok(u_scale_layout, u_tile_k))
 		       ? st.fn_moe_gu_wmma_fp8 : st.fn_moe_gu_wmma_f16;
 }
 
 hipFunction_t fp8_grouped_down_fn(const Fp8HipState &st, uint32_t scale_layout, uint32_t tile_k)
 {
-	return fp8_wmma_native_ok(scale_layout, tile_k) ? st.fn_moe_dn_wmma_fp8 : st.fn_moe_dn_wmma_f16;
+	return (st.fn_moe_dn_wmma_fp8 != nullptr && fp8_wmma_native_ok(scale_layout, tile_k))
+		       ? st.fn_moe_dn_wmma_fp8 : st.fn_moe_dn_wmma_f16;
 }
 
 int fp8_hip_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn,
-			   const HipQuantDeviceOps * /*dev_ops*/)
+			   const HipQuantDeviceOps *dev_ops)
 {
 	auto &st = *static_cast<Fp8HipState *>(state);
 	struct Spec {
 		const char *name;
 		hipFunction_t Fp8HipState::*slot;
+		bool optional;
 	};
 	static const Spec kSpecs[] = {
-		{"embed_lookup_fp8",             &Fp8HipState::fn_embed},
-		{"matmul_fp8_gemv",              &Fp8HipState::fn_gemv},
-		{"matmul_fp8_gemm",              &Fp8HipState::fn_gemm},
-		{"moe_gate_up_swiglu_fp8",       &Fp8HipState::fn_moe_gu},
-		{"moe_down_weighted_reduce_fp8", &Fp8HipState::fn_moe_dn},
-		{"matmul_fp8_wmma_fp8",                     &Fp8HipState::fn_gemm_wmma_fp8},
-		{"matmul_fp8_wmma_f16",                     &Fp8HipState::fn_gemm_wmma_f16},
-		{"moe_grouped_gate_up_swiglu_fp8_wmma_fp8", &Fp8HipState::fn_moe_gu_wmma_fp8},
-		{"moe_grouped_gate_up_swiglu_fp8_wmma_f16", &Fp8HipState::fn_moe_gu_wmma_f16},
-		{"moe_grouped_down_fp8_wmma_fp8",           &Fp8HipState::fn_moe_dn_wmma_fp8},
-		{"moe_grouped_down_fp8_wmma_f16",           &Fp8HipState::fn_moe_dn_wmma_f16},
-		{"matmul_fp8_blocks",                       &Fp8HipState::fn_matmul_blocks},
+		{"embed_lookup_fp8",             &Fp8HipState::fn_embed,  false},
+		{"matmul_fp8_gemv",              &Fp8HipState::fn_gemv,   false},
+		{"matmul_fp8_gemm",              &Fp8HipState::fn_gemm,   false},
+		{"moe_gate_up_swiglu_fp8",       &Fp8HipState::fn_moe_gu, false},
+		{"moe_down_weighted_reduce_fp8", &Fp8HipState::fn_moe_dn, false},
+		{"matmul_fp8_wmma_fp8",                     &Fp8HipState::fn_gemm_wmma_fp8,   true},
+		{"matmul_fp8_wmma_f16",                     &Fp8HipState::fn_gemm_wmma_f16,   false},
+		{"moe_grouped_gate_up_swiglu_fp8_wmma_fp8", &Fp8HipState::fn_moe_gu_wmma_fp8, true},
+		{"moe_grouped_gate_up_swiglu_fp8_wmma_f16", &Fp8HipState::fn_moe_gu_wmma_f16, false},
+		{"moe_grouped_down_fp8_wmma_fp8",           &Fp8HipState::fn_moe_dn_wmma_fp8, true},
+		{"moe_grouped_down_fp8_wmma_f16",           &Fp8HipState::fn_moe_dn_wmma_f16, false},
+		{"matmul_fp8_blocks",                       &Fp8HipState::fn_matmul_blocks,   false},
 	};
 	for (const auto &sp : kSpecs) {
-		int rc = get_fn(loader_ctx, sp.name, st.*(sp.slot));
-		if (rc != 0)
+		const HipQuantGetFn lookup =
+			(sp.optional && dev_ops && dev_ops->get_optional_fn) ? dev_ops->get_optional_fn : get_fn;
+		void *ctx = (sp.optional && dev_ops && dev_ops->get_optional_fn) ? dev_ops->ctx : loader_ctx;
+		int rc = lookup(ctx, sp.name, st.*(sp.slot));
+		if (rc != 0) {
+			if (sp.optional && rc == -ENOTSUP) {
+				st.*(sp.slot) = nullptr;
+				continue;
+			}
 			return rc;
+		}
 	}
 	return 0;
 }
@@ -1923,7 +2098,7 @@ int fp8_hip_launch_matmul(const void *state,
 	const bool    use_wmma = (route == MatmulRoute::Wmma);
 	const bool    use_gemv = !use_wmma && (n_tokens == 1u);
 	hipFunction_t fn       = use_wmma
-				 ? (fp8_wmma_native_ok(scale_layout, tile_k)
+				 ? ((st.fn_gemm_wmma_fp8 != nullptr && fp8_wmma_native_ok(scale_layout, tile_k))
 				    ? st.fn_gemm_wmma_fp8 : st.fn_gemm_wmma_f16)
 				 : (use_gemv ? st.fn_gemv : st.fn_gemm);
 	if (!fn)
@@ -2312,6 +2487,7 @@ const HipQuantOps kGgmlHipOps = {
 	nullptr,
 	nullptr,
 	&ggml_launch_matmul_blocks,
+	&ggml_launch_gate_up_swiglu,
 };
 
 const HipQuantOps kMlxHipOps = {
@@ -2333,6 +2509,7 @@ const HipQuantOps kMlxHipOps = {
 	nullptr,
 	nullptr,
 	&mlx_launch_matmul_blocks,
+	&mlx_launch_gate_up_swiglu,
 };
 
 const HipQuantOps kFp8HipOps = {
@@ -2581,6 +2758,23 @@ int HipQuantRegistry::launch_matmul(const HipQuantLaunchCtx &lc,
 	if (!e)
 		return -ENOTSUP;
 	return e->ops.launch_matmul(e->state, lc, x, n_tokens, w, bias, y);
+}
+
+int HipQuantRegistry::launch_gate_up_swiglu(const HipQuantLaunchCtx &lc,
+					    void *x,
+					    uint32_t n_tokens,
+					    const HipWeight &gate,
+					    const HipWeight &up,
+					    void *out) const
+{
+	if (!lc.launch_kernel)
+		return -EINVAL;
+	if (gate.format != up.format)
+		return -ENOTSUP;
+	const auto *e = impl_->lookup(gate.format);
+	if (!e || !e->ops.launch_gate_up_swiglu)
+		return -ENOTSUP;
+	return e->ops.launch_gate_up_swiglu(e->state, lc, x, n_tokens, gate, up, out);
 }
 
 bool HipQuantRegistry::supports_matmul_blocks(WeightFormat fmt) const

@@ -29,6 +29,26 @@ MACRDNA_METAL_CFLAGS  := -I$(MACRDNA_INC_DIR)
 MACRDNA_METAL_LDFLAGS := -L$(MACRDNA_LIB_DIR) -lmacrdna_metal -Wl,-rpath,$(MACRDNA_LIB_DIR)
 MACRDNA_HIPCC         := $(MACRDNA_PREFIX)/bin/macrdna-hipcc
 
+# Optional external macnv SDK discovery (MACNV_HOME -> pkg-config -> macnv sdk prefix -> standard prefixes)
+MACNV_PREFIX ?= $(shell \
+	h="$${MACNV_HOME%/}"; \
+	if [ -n "$$h" ] && [ -f "$$h/lib/libcuda.dylib" ]; then \
+		printf '%s' "$$h"; \
+	elif p=$$(pkg-config --variable=prefix macnv-cuda 2>/dev/null) && p="$${p%/}" && [ -n "$$p" ] && [ -f "$$p/lib/libcuda.dylib" ]; then \
+		printf '%s' "$$p"; \
+	elif p=$$(macnv sdk prefix 2>/dev/null) && p="$${p%/}" && [ -n "$$p" ] && [ -f "$$p/lib/libcuda.dylib" ]; then \
+		printf '%s' "$$p"; \
+	else \
+		for cand in "$$HOME/.local/macnv" /opt/macnv /opt/homebrew/opt/macnv/libexec /usr/local/opt/macnv/libexec; do \
+			if [ -f "$$cand/lib/libcuda.dylib" ]; then \
+				printf '%s' "$$cand"; \
+				break; \
+			fi; \
+		done; \
+	fi)
+MACNV_NVCC := $(MACNV_PREFIX)/bin/macnv-nvcc
+MACNV_STAT := $(MACNV_PREFIX)/bin/macnv-stat
+
 CINDER_MOD_CFLAGS := $(MACOS_MIN_FLAG) -std=gnu11 -Wall -Wextra -Werror -O2 -g -Isrc
 
 # cinder-infer (Stage 2b.1 dual-GPU GGUF inference engine)
@@ -402,6 +422,14 @@ $(ASAN_DIR)/test_engine_scope_hip_mock: $(ASAN_OBJ_DIR)/test_cpp_test_engine_sco
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_scope_hip_mock.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
 
+$(ASAN_DIR)/test_mock_cuda.dylib: tests/test_mock_cuda.cpp tests/mock_cuda.h
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) -fPIC -dynamiclib -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_mock_cuda.cpp -o $@
+
+$(ASAN_DIR)/test_engine_cuda_mock: $(ASAN_OBJ_DIR)/test_cpp_test_engine_cuda_mock.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_cuda_mock.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_engine_batch: $(ASAN_OBJ_DIR)/test_cpp_test_engine_batch.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_batch.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
@@ -547,6 +575,8 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_hip_mock \
 	$(ASAN_DIR)/test_engine_inkling2_hip_mock \
 	$(ASAN_DIR)/test_engine_scope_hip_mock \
+	$(ASAN_DIR)/test_mock_cuda.dylib \
+	$(ASAN_DIR)/test_engine_cuda_mock \
 	$(ASAN_DIR)/test_engine_batch \
 	$(ASAN_DIR)/test_engine_scope \
 	$(ASAN_DIR)/test_scope_store \
@@ -603,6 +633,7 @@ test-asan-cpu: check-format-seams $(ASAN_TEST_BINS)
 	./$(ASAN_DIR)/test_engine_hip_mock ./$(ASAN_DIR)/test_mock_hip.dylib
 	./$(ASAN_DIR)/test_engine_inkling2_hip_mock ./$(ASAN_DIR)/test_mock_hip.dylib
 	./$(ASAN_DIR)/test_engine_scope_hip_mock ./$(ASAN_DIR)/test_mock_hip.dylib
+	./$(ASAN_DIR)/test_engine_cuda_mock ./$(ASAN_DIR)/test_mock_cuda.dylib
 	./$(ASAN_DIR)/test_engine_batch
 	./$(ASAN_DIR)/test_engine_scope
 	./$(ASAN_DIR)/test_scope_store
@@ -804,6 +835,9 @@ test-engine-inkling2-hip-mock: build/test_engine_inkling2_hip_mock build/test_mo
 
 test-engine-scope-hip-mock: build/test_engine_scope_hip_mock build/test_mock_hip.dylib
 	./build/test_engine_scope_hip_mock ./build/test_mock_hip.dylib
+
+test-engine-cuda-mock: build/test_engine_cuda_mock build/test_mock_cuda.dylib
+	./build/test_engine_cuda_mock ./build/test_mock_cuda.dylib
 
 test-engine-serve: build/test_engine_serve
 	./build/test_engine_serve
@@ -1351,6 +1385,17 @@ build/test_engine_scope_hip_mock: tests/test_engine_scope_hip_mock.cpp tests/moc
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_scope_hip_mock.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
 		-framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
+
+build/test_mock_cuda.dylib: tests/test_mock_cuda.cpp tests/mock_cuda.h
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) -fPIC -dynamiclib tests/test_mock_cuda.cpp -o $@
+	@echo "Built $@"
+
+build/test_engine_cuda_mock: tests/test_engine_cuda_mock.cpp tests/mock_cuda.h engine/artifact_paths.h $(ENGINE_CORE_OBJS) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_cuda_mock.cpp $(ENGINE_CORE_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) \
+		-framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 .PHONY: FORCE
 $(CINDER_VERSION_STAMP): FORCE
@@ -1429,3 +1474,6 @@ test-model-fit: build/test_model_fit
 
 clean:
 	rm -rf build
+
+# Optional NVIDIA CUDA kernel build rules (via external macnv SDK)
+-include mk/engine_cubin.mk

@@ -1,0 +1,788 @@
+/*
+ * Cinder: tests/test_engine_cuda_mock.cpp
+ *
+ * Offline ASan/UBSan tests for NVIDIA CUDA runtime wiring using test_mock_cuda.dylib:
+ *   1. artifact_paths: cuda_lib_candidates() and cubin_candidates()
+ *   2. BackendKind::Cuda, kSnapMagicCuda, module_load_data_ex exact length, ELF check
+ *   3. Inkling 2 create_inkling2_cuda_backend()
+ *   4. ExecMode::SingleCuda via DualGpuEngine (generate, prefix cache, embed_sequence)
+ *   5. CUDA Graph capture/replay, enable_cuda_graph=false, and CINDER_NO_CUDA_GRAPH=1
+ *   6. FP8 *_wmma_fp8 absent (sm_86) cleanly falls back to *_wmma_f16 (dense + grouped MoE)
+ *   7. Dual-GPU modes with GpuChoice::Cuda cleanly return -ENOTSUP
+ */
+#include "artifact_paths.h"
+#include "backend.h"
+#include "cli_options.h"
+#include "gguf.h"
+#include "hip_graph_cache.h"
+#include "json.h"
+#include "mock_cuda.h"
+#include "model_store.h"
+#include "scheduler.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <filesystem>
+#include <memory>
+#include <random>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+using namespace cinder;
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond)                                                                          \
+	do {                                                                                 \
+		if (!(cond)) {                                                               \
+			std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+			g_failures++;                                                        \
+			return;                                                              \
+		}                                                                            \
+	} while (0)
+
+struct TempFile {
+	std::string path;
+	TempFile()
+	{
+		char tmpl[] = "/tmp/cinder_cuda_mock_XXXXXX";
+		int fd = ::mkstemp(tmpl);
+		if (fd >= 0) {
+			::close(fd);
+			path = tmpl;
+		}
+	}
+	~TempFile()
+	{
+		if (!path.empty())
+			::unlink(path.c_str());
+	}
+	bool write_bytes(const void *data, size_t n) const
+	{
+		int fd = ::open(path.c_str(), O_WRONLY | O_TRUNC);
+		if (fd < 0)
+			return false;
+		size_t off = 0u;
+		while (off < n) {
+			ssize_t w = ::write(fd, static_cast<const uint8_t *>(data) + off, n - off);
+			if (w <= 0) {
+				::close(fd);
+				return false;
+			}
+			off += static_cast<size_t>(w);
+		}
+		::close(fd);
+		return true;
+	}
+};
+
+struct TempDir {
+	std::filesystem::path path;
+	explicit TempDir(const char *tag)
+	{
+		std::string tmpl = std::string("/tmp/cinder_cuda_") + tag + "_XXXXXX";
+		std::vector<char> buf(tmpl.begin(), tmpl.end());
+		buf.push_back('\0');
+		char *res = ::mkdtemp(buf.data());
+		if (res)
+			path = res;
+	}
+	~TempDir()
+	{
+		if (!path.empty()) {
+			std::error_code ec;
+			std::filesystem::remove_all(path, ec);
+		}
+	}
+};
+
+std::vector<uint8_t> make_mock_elf_cubin(size_t total_len)
+{
+	std::vector<uint8_t> bytes(total_len, 0u);
+	if (bytes.size() >= 4u) {
+		bytes[0] = 0x7Fu;
+		bytes[1] = 'E';
+		bytes[2] = 'L';
+		bytes[3] = 'F';
+	}
+	return bytes;
+}
+
+void write_minimal_qwen3_gguf(const TempFile &tf,
+			      uint32_t hd = 16u,
+			      uint32_t d = 32u,
+			      uint32_t d_ff = 64u)
+{
+	std::vector<uint8_t> out;
+	auto push_pod = [&](auto v) {
+		uint8_t b[sizeof(v)];
+		std::memcpy(b, &v, sizeof(v));
+		out.insert(out.end(), b, b + sizeof(v));
+	};
+	auto push_str = [&](const std::string &s) {
+		push_pod(static_cast<uint64_t>(s.size()));
+		out.insert(out.end(), s.begin(), s.end());
+	};
+	auto add_kv_str = [&](const std::string &k, const std::string &v) {
+		push_str(k);
+		push_pod(static_cast<uint32_t>(GgufValType::String));
+		push_str(v);
+	};
+	auto add_kv_u32 = [&](const std::string &k, uint32_t v) {
+		push_str(k);
+		push_pod(static_cast<uint32_t>(GgufValType::Uint32));
+		push_pod(v);
+	};
+	auto add_kv_str_arr = [&](const std::string &k, const std::vector<std::string> &vals) {
+		push_str(k);
+		push_pod(static_cast<uint32_t>(GgufValType::Array));
+		push_pod(static_cast<uint32_t>(GgufValType::String));
+		push_pod(static_cast<uint64_t>(vals.size()));
+		for (const auto &v : vals)
+			push_str(v);
+	};
+
+	const uint32_t nh = 2u, nkv = 2u, vocab = 16u, n_layers = 2u;
+	std::vector<std::string> tokens(vocab);
+	for (uint32_t i = 0u; i < vocab; i++)
+		tokens[i] = "t" + std::to_string(i);
+
+	struct TSpec {
+		std::string name;
+		std::vector<uint64_t> dims;
+		size_t nbytes;
+	};
+	std::vector<TSpec> tensors;
+	auto add_t = [&](const std::string &name, std::vector<uint64_t> dims) {
+		size_t n = 1u;
+		for (uint64_t v : dims)
+			n *= static_cast<size_t>(v);
+		tensors.push_back(TSpec{name, std::move(dims), n * sizeof(float)});
+	};
+	add_t("token_embd.weight", {d, vocab});
+	add_t("output_norm.weight", {d});
+	for (uint32_t l = 0u; l < n_layers; l++) {
+		std::string p = "blk." + std::to_string(l) + ".";
+		add_t(p + "attn_norm.weight", {d});
+		add_t(p + "ffn_norm.weight", {d});
+		add_t(p + "attn_q.weight", {d, nh * hd});
+		add_t(p + "attn_k.weight", {d, nkv * hd});
+		add_t(p + "attn_v.weight", {d, nkv * hd});
+		add_t(p + "attn_output.weight", {nh * hd, d});
+		add_t(p + "ffn_gate.weight", {d, d_ff});
+		add_t(p + "ffn_up.weight", {d, d_ff});
+		add_t(p + "ffn_down.weight", {d_ff, d});
+	}
+
+	push_pod(static_cast<uint32_t>(0x46554747u));
+	push_pod(static_cast<uint32_t>(3u));
+	push_pod(static_cast<uint64_t>(tensors.size()));
+	push_pod(static_cast<uint64_t>(10u));
+
+	add_kv_str("general.architecture", "qwen3");
+	add_kv_u32("qwen3.block_count", n_layers);
+	add_kv_u32("qwen3.embedding_length", d);
+	add_kv_u32("qwen3.feed_forward_length", d_ff);
+	add_kv_u32("qwen3.attention.head_count", nh);
+	add_kv_u32("qwen3.attention.head_count_kv", nkv);
+	add_kv_u32("qwen3.attention.key_length", hd);
+	add_kv_str("tokenizer.ggml.model", "gpt2");
+	add_kv_str_arr("tokenizer.ggml.tokens", tokens);
+	add_kv_u32("tokenizer.ggml.eos_token_id", 15u);
+
+	size_t rel = 0u;
+	for (const auto &t : tensors) {
+		push_str(t.name);
+		push_pod(static_cast<uint32_t>(t.dims.size()));
+		for (uint64_t dim : t.dims)
+			push_pod(dim);
+		push_pod(static_cast<uint32_t>(GgmlType::F32));
+		push_pod(static_cast<uint64_t>(rel));
+		rel = (rel + t.nbytes + 31u) & ~size_t{31u};
+	}
+	while ((out.size() % 32u) != 0u)
+		out.push_back(0u);
+	out.resize(out.size() + rel, 0u);
+	(void)tf.write_bytes(out.data(), out.size());
+}
+
+struct SfTensor {
+	std::string name;
+	std::string dtype;
+	std::vector<uint64_t> shape;
+	std::vector<uint8_t> data;
+};
+
+void write_text_file(const std::filesystem::path &p, const std::string &s)
+{
+	FILE *f = std::fopen(p.c_str(), "wb");
+	if (f) {
+		std::fwrite(s.data(), 1u, s.size(), f);
+		std::fclose(f);
+	}
+}
+
+void write_tiny_tokenizer(const std::filesystem::path &dir, uint32_t vocab)
+{
+	JsonValue tok = JsonValue::make_object();
+	tok["version"] = "1.0";
+	JsonValue model = JsonValue::make_object();
+	model["type"] = "BPE";
+	JsonValue vmap = JsonValue::make_object();
+	for (uint32_t i = 0u; i < vocab; i++)
+		vmap["t" + std::to_string(i)] = static_cast<int64_t>(i);
+	model["vocab"] = std::move(vmap);
+	model["merges"] = JsonValue::make_array();
+	tok["model"] = std::move(model);
+	write_text_file(dir / "tokenizer.json", json_stringify(tok));
+
+	JsonValue tc = JsonValue::make_object();
+	tc["eos_token"] = "t" + std::to_string(vocab - 1u);
+	write_text_file(dir / "tokenizer_config.json", json_stringify(tc));
+}
+
+void write_safetensors(const std::filesystem::path &p, const std::vector<SfTensor> &ts)
+{
+	JsonValue hdr = JsonValue::make_object();
+	uint64_t off = 0u;
+	for (const auto &t : ts) {
+		JsonValue entry = JsonValue::make_object();
+		entry["dtype"] = t.dtype;
+		JsonValue sh = JsonValue::make_array();
+		for (uint64_t d : t.shape)
+			sh.push_back(static_cast<int64_t>(d));
+		entry["shape"] = std::move(sh);
+		JsonValue offs = JsonValue::make_array();
+		offs.push_back(static_cast<int64_t>(off));
+		off += t.data.size();
+		offs.push_back(static_cast<int64_t>(off));
+		entry["data_offsets"] = std::move(offs);
+		hdr[t.name] = std::move(entry);
+	}
+	std::string hstr = json_stringify(hdr);
+	while ((hstr.size() % 8u) != 0u)
+		hstr.push_back(' ');
+
+	FILE *f = std::fopen(p.c_str(), "wb");
+	if (!f)
+		return;
+	uint64_t hlen = hstr.size();
+	std::fwrite(&hlen, sizeof(hlen), 1u, f);
+	std::fwrite(hstr.data(), 1u, hstr.size(), f);
+	for (const auto &t : ts)
+		std::fwrite(t.data.data(), 1u, t.data.size(), f);
+	std::fclose(f);
+}
+
+void add_f32_tensor(std::vector<SfTensor> &ts,
+		    const std::string &name,
+		    std::vector<uint64_t> shape,
+		    const std::vector<float> &vals)
+{
+	SfTensor t;
+	t.name  = name;
+	t.dtype = "F32";
+	t.shape = std::move(shape);
+	t.data.resize(vals.size() * sizeof(float));
+	std::memcpy(t.data.data(), vals.data(), t.data.size());
+	ts.push_back(std::move(t));
+}
+
+void add_fp8_2d(std::vector<SfTensor> &ts,
+		const std::string &base,
+		uint32_t R,
+		uint32_t K,
+		uint32_t tr,
+		uint32_t tk,
+		std::mt19937 &rng)
+{
+	SfTensor w;
+	w.name  = base + ".weight";
+	w.dtype = "F8_E4M3";
+	w.shape = {R, K};
+	w.data.resize(static_cast<size_t>(R) * K);
+	for (auto &b : w.data)
+		b = static_cast<uint8_t>((rng() & 0x3Fu) | 0x20u);
+	ts.push_back(std::move(w));
+
+	const uint32_t sr = (R + tr - 1u) / tr;
+	const uint32_t sk = (K + tk - 1u) / tk;
+	std::vector<float> sc(static_cast<size_t>(sr) * sk, 0.25f);
+	add_f32_tensor(ts, base + ".weight_scale_inv", {sr, sk}, sc);
+}
+
+void add_fp8_3d(std::vector<SfTensor> &ts,
+		const std::string &base,
+		uint32_t E,
+		uint32_t R,
+		uint32_t K,
+		uint32_t tr,
+		uint32_t tk,
+		std::mt19937 &rng)
+{
+	SfTensor w;
+	w.name  = base + ".weight";
+	w.dtype = "F8_E4M3";
+	w.shape = {E, R, K};
+	w.data.resize(static_cast<size_t>(E) * R * K);
+	for (auto &b : w.data)
+		b = static_cast<uint8_t>((rng() & 0x3Fu) | 0x20u);
+	ts.push_back(std::move(w));
+
+	const uint32_t sr = (R + tr - 1u) / tr;
+	const uint32_t sk = (K + tk - 1u) / tk;
+	std::vector<float> sc(static_cast<size_t>(E) * sr * sk, 0.25f);
+	add_f32_tensor(ts, base + ".weight_scale_inv", {E, sr, sk}, sc);
+}
+
+bool has_launch_named(const mock_cuda_state *st, const char *name)
+{
+	for (int i = 0; i < st->launch_log_count; i++) {
+		if (std::strcmp(st->launch_log[i].name, name) == 0)
+			return true;
+	}
+	return false;
+}
+
+void test_artifact_paths_and_cli()
+{
+	const auto libs = engine::cuda_lib_candidates("/opt/cinder/libexec/cinder");
+	CHECK(!libs.empty());
+	CHECK(libs[0] == "/opt/cinder/libexec/cinder/../../lib/libcuda.dylib");
+
+	const auto in_tree_libs = engine::cuda_lib_candidates("/tmp/repo/build");
+	CHECK(in_tree_libs.size() >= 2u);
+	CHECK(in_tree_libs[0] == "/tmp/repo/build/lib/libcuda.dylib");
+	CHECK(in_tree_libs[1] == "/tmp/repo/build/libcuda.dylib");
+
+	const auto macnv_libs = engine::macnv_cuda_lib_candidates("/custom/macnv", "/Users/dev");
+	CHECK(macnv_libs.size() >= 3u);
+	CHECK(macnv_libs[0] == "/custom/macnv/lib/libcuda.dylib");
+	CHECK(macnv_libs[1] == "/Users/dev/.local/macnv/lib/libcuda.dylib");
+	CHECK(macnv_libs[2] == "/opt/macnv/lib/libcuda.dylib");
+	const auto sm89 = engine::cubin_candidates("/tmp/repo/build", 8, 9);
+	CHECK(sm89.size() >= 4u);
+	CHECK(sm89[0] == "/tmp/repo/build/engine/cuda_sm89_ops.cubin");
+	CHECK(sm89[2] == "/tmp/repo/build/engine/cuda_sm86_ops.cubin");
+
+	const auto inst86 = engine::cubin_candidates("/opt/cinder/libexec/cinder", 8, 6);
+	CHECK(inst86.size() == 1u);
+	CHECK(inst86[0] == "/opt/cinder/libexec/cinder/../../share/cinder/cuda_sm86_ops.cubin");
+
+	ExecMode mode = ExecMode::SingleCpu;
+	CHECK(cli::parse_mode("single-cuda", mode) && mode == ExecMode::SingleCuda);
+	mode = ExecMode::SingleCpu;
+	CHECK(cli::parse_mode("cuda", mode) && mode == ExecMode::SingleCuda);
+	CHECK(std::strcmp(cli::mode_name(ExecMode::SingleCuda), "single-cuda") == 0);
+
+	EngineOptions opts;
+	cli::EngineCliState state;
+	const char *argv_storage[] = {
+		"cinder-infer",
+		"--mode", "single-cuda",
+		"--cuda-lib", "/tmp/lib.dylib",
+		"--cubin", "/tmp/ops.cubin",
+		"--cuda-vram-budget-gb", "18.5",
+		"--no-cuda-graph",
+	};
+	constexpr int kArgc = static_cast<int>(sizeof(argv_storage) / sizeof(argv_storage[0]));
+	char *argv[kArgc];
+	for (int i = 0; i < kArgc; i++)
+		argv[i] = const_cast<char *>(argv_storage[i]);
+	for (int i = 1; i < kArgc; i++)
+		CHECK(cli::try_parse_engine_flag(kArgc, argv, i, opts, state) == 1);
+	CHECK(opts.mode == ExecMode::SingleCuda);
+	CHECK(opts.cuda_lib_path == "/tmp/lib.dylib");
+	CHECK(opts.cubin_path == "/tmp/ops.cubin");
+	CHECK(std::fabs(opts.cuda_vram_budget_gb - 18.5f) < 1e-4f);
+	CHECK(!opts.enable_cuda_graph);
+
+	constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+	CHECK(std::fabs(resolve_auto_cuda_budget_gb(0.0f, 0u) - 21.0f) < 1e-4f);
+	CHECK(std::fabs(resolve_auto_cuda_budget_gb(0.0f, 24ull * kGiB) - 21.0f) < 1e-4f);
+	CHECK(std::fabs(resolve_auto_cuda_budget_gb(12.0f, 24ull * kGiB) - 12.0f) < 1e-4f);
+}
+
+void test_backend_contracts_and_cubin_len(const std::string &mock_path,
+					  mock_cuda_state *(*get_state)(),
+					  void (*reset_state)())
+{
+	TempFile bad_cubin;
+	const char garbage[] = "not an ELF cubin";
+	CHECK(bad_cubin.write_bytes(garbage, sizeof(garbage)));
+
+	TempFile elf_cubin;
+	const std::vector<uint8_t> cubin_bytes = make_mock_elf_cubin(4233u);
+	CHECK(elf_cubin.write_bytes(cubin_bytes.data(), cubin_bytes.size()));
+
+	reset_state();
+	CHECK(create_cuda_backend("/tmp/nonexistent_libcuda_12345.dylib", elf_cubin.path) == nullptr);
+	CHECK(create_cuda_backend(mock_path, bad_cubin.path) == nullptr);
+	CHECK(get_state()->module_load_count == 0);
+
+	/* Valid ELF cubin loads via cuModuleLoad with exact file size */
+	reset_state();
+	{
+		auto be = create_cuda_backend(mock_path, elf_cubin.path);
+		CHECK(be != nullptr);
+		CHECK(be->kind() == BackendKind::Cuda);
+		CHECK(be->hip_alloc_fns() == nullptr);
+		CHECK(get_state()->module_load_count == 1);
+		CHECK(get_state()->module_load_data_count == 0);
+		CHECK(get_state()->last_module_image_len == cubin_bytes.size());
+		/* StateSnapshot uses kSnapMagicCuda and rejects kSnapMagicHip */
+		TempFile q3_tf;
+		write_minimal_qwen3_gguf(q3_tf);
+		GgufFile gguf;
+		ModelConfig cfg;
+		CHECK(gguf.open(q3_tf.path) == 0);
+		CHECK(gguf.parse_model_config(cfg) == 0);
+		CHECK(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(be->alloc_state(32u) == 0);
+
+		const int32_t tok = 1;
+		CHECK(be->embed_tokens(&tok, 1u) == 0);
+		CHECK(be->run_layer_range(0u, cfg.n_layers, 0u, 1u) == 0);
+		StateSnapshot snap;
+		CHECK(be->capture_state_snapshot_slot(0u, 1u, 0u, snap) == 0);
+		CHECK(snap.payload.size() >= sizeof(StateSnapshotHeader));
+		StateSnapshotHeader hdr{};
+		std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
+		CHECK(hdr.magic == kSnapMagicCuda);
+
+		CHECK(be->restore_state_snapshot_slot(0u, snap, 1u, 0u) == 0);
+		/* Pure-KV snapshots are cross-backend portable; unknown magics fail fast. */
+		hdr.magic = kSnapMagicHip;
+		std::memcpy(snap.payload.data(), &hdr, sizeof(hdr));
+		CHECK(be->restore_state_snapshot_slot(0u, snap, 1u, 0u) == 0);
+		hdr.magic = 0xDEADBEEFu;
+		std::memcpy(snap.payload.data(), &hdr, sizeof(hdr));
+		CHECK(be->restore_state_snapshot_slot(0u, snap, 1u, 0u) == -EINVAL);
+	}
+	CHECK(get_state()->active_allocs == 0);
+	CHECK(get_state()->module_unload_count == 1);
+
+	/* Inkling 2 CUDA backend */
+	reset_state();
+	{
+		auto ink = create_inkling2_cuda_backend(mock_path, elf_cubin.path);
+		CHECK(ink != nullptr);
+		CHECK(ink->kind() == BackendKind::Cuda);
+		CHECK(ink->hip_alloc_fns() == nullptr);
+		CHECK(get_state()->module_load_count == 1);
+		CHECK(get_state()->last_module_image_len == cubin_bytes.size());
+	}
+	CHECK(get_state()->active_allocs == 0);
+	CHECK(get_state()->module_unload_count == 1);
+}
+
+void test_scheduler_single_cuda_and_graphs(const std::string &mock_path,
+					   mock_cuda_state *(*get_state)(),
+					   void (*reset_state)())
+{
+	TempFile elf_cubin;
+	const std::vector<uint8_t> cubin_bytes = make_mock_elf_cubin(2048u);
+	CHECK(elf_cubin.write_bytes(cubin_bytes.data(), cubin_bytes.size()));
+
+	TempFile q3_tf;
+	write_minimal_qwen3_gguf(q3_tf);
+
+	/* 1. SingleCuda via DualGpuEngine with CUDA Graph capture/replay */
+	reset_state();
+	get_state()->total_vram_bytes = 24ull * 1024ull * 1024ull * 1024ull;
+	{
+		DualGpuEngine eng;
+		EngineOptions opts;
+		opts.mode               = ExecMode::SingleCuda;
+		opts.model_path         = q3_tf.path;
+		opts.cuda_lib_path      = mock_path;
+		opts.cubin_path         = elf_cubin.path;
+		opts.context_len        = 64u;
+		opts.max_tokens         = 4u;
+		opts.enable_cuda_graph  = true;
+		opts.prefix_cache_slots = 2u;
+
+		std::string err;
+		CHECK(eng.init(opts, &err) == 0);
+		CHECK(eng.options().mode == ExecMode::SingleCuda);
+		CHECK(std::fabs(eng.options().cuda_vram_budget_gb - 21.0f) < 1e-4f);
+
+		RunStats st1;
+		CHECK(eng.generate({1, 2, 3}, 4u, st1, nullptr, &err) == 0);
+		CHECK(st1.generated_tokens == 4u);
+		CHECK(get_state()->captures >= 1);
+		CHECK(get_state()->graph_launches >= 2);
+		CHECK(get_state()->illegal_capture_ops == 0);
+
+		/* Second prompt with shared prefix exercises kSnapMagicCuda snapshot restore */
+		RunStats st2;
+		CHECK(eng.generate({1, 2, 3, 4}, 2u, st2, nullptr, &err) == 0);
+		CHECK(st2.prefix_cache_hit);
+		CHECK(st2.generated_tokens == 2u);
+
+		/* Embeddings work on SingleCuda */
+		std::vector<float> emb;
+		CHECK(eng.embed_sequence({1, 2, 3}, EmbedPoolMode::Mean, true, emb, &err) == 0);
+		CHECK(emb.size() == eng.config().d_model);
+	}
+	CHECK(get_state()->active_allocs == 0);
+	CHECK(get_state()->live_graphs == 0);
+	CHECK(get_state()->live_graph_execs == 0);
+
+	/* 2. enable_cuda_graph = false disables capture */
+	reset_state();
+	{
+		DualGpuEngine eng;
+		EngineOptions opts;
+		opts.mode               = ExecMode::SingleCuda;
+		opts.model_path         = q3_tf.path;
+		opts.cuda_lib_path      = mock_path;
+		opts.cubin_path         = elf_cubin.path;
+		opts.context_len        = 64u;
+		opts.enable_cuda_graph  = false;
+		opts.prefix_cache_slots = 0u;
+
+		std::string err;
+		CHECK(eng.init(opts, &err) == 0);
+		RunStats st;
+		CHECK(eng.generate({1, 2, 3}, 4u, st, nullptr, &err) == 0);
+		CHECK(get_state()->captures == 0);
+		CHECK(get_state()->graph_launches == 0);
+		CHECK(get_state()->launch_count > 0);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 3. CINDER_NO_CUDA_GRAPH=1 disables capture at backend creation */
+	reset_state();
+	::setenv(kCudaGraphDisableEnv, "1", 1);
+	CHECK(cuda_graph_disabled_by_env());
+	{
+		DualGpuEngine eng;
+		EngineOptions opts;
+		opts.mode               = ExecMode::SingleCuda;
+		opts.model_path         = q3_tf.path;
+		opts.cuda_lib_path      = mock_path;
+		opts.cubin_path         = elf_cubin.path;
+		opts.context_len        = 64u;
+		opts.enable_cuda_graph  = true;
+		opts.prefix_cache_slots = 0u;
+
+		std::string err;
+		CHECK(eng.init(opts, &err) == 0);
+		RunStats st;
+		CHECK(eng.generate({1, 2, 3}, 4u, st, nullptr, &err) == 0);
+		CHECK(get_state()->captures == 0);
+		CHECK(get_state()->graph_launches == 0);
+		CHECK(get_state()->launch_count > 0);
+	}
+	::unsetenv(kCudaGraphDisableEnv);
+	CHECK(!cuda_graph_disabled_by_env());
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 4. Dual-GPU modes with GpuChoice::Cuda cleanly return -ENOTSUP */
+	{
+		struct DualCase {
+			ExecMode  mode;
+			GpuChoice a;
+			GpuChoice b;
+		};
+		const DualCase cases[] = {
+			{ExecMode::LayerSplit,    GpuChoice::Cuda,  GpuChoice::Metal},
+			{ExecMode::LayerSplit,    GpuChoice::Metal, GpuChoice::Cuda},
+			{ExecMode::ExpertSplit,   GpuChoice::Cuda,  GpuChoice::Metal},
+			{ExecMode::ExpertSplit,   GpuChoice::Metal, GpuChoice::Cuda},
+			{ExecMode::PrefillDecode, GpuChoice::Cuda,  GpuChoice::Metal},
+			{ExecMode::PrefillDecode, GpuChoice::Metal, GpuChoice::Cuda},
+			{ExecMode::Speculative,   GpuChoice::Cuda,  GpuChoice::Metal},
+			{ExecMode::Speculative,   GpuChoice::Metal, GpuChoice::Cuda},
+		};
+		for (const auto &c : cases) {
+			DualGpuEngine eng;
+			EngineOptions opts;
+			opts.mode          = c.mode;
+			opts.model_path    = q3_tf.path;
+			opts.cuda_lib_path = mock_path;
+			opts.cubin_path    = elf_cubin.path;
+			opts.first_gpu     = c.a;
+			opts.second_gpu    = c.b;
+			opts.prefill_gpu   = c.a;
+			opts.decode_gpu    = c.b;
+			opts.draft_gpu     = c.a;
+			opts.target_gpu    = c.b;
+			std::string err;
+			CHECK(eng.init(opts, &err) == -ENOTSUP);
+			CHECK(!err.empty());
+		}
+	}
+}
+
+void test_fp8_wmma_f16_fallback(const std::string &mock_path,
+				mock_cuda_state *(*get_state)(),
+				void (*reset_state)())
+{
+	TempFile elf_cubin;
+	const std::vector<uint8_t> cubin_bytes = make_mock_elf_cubin(2048u);
+	CHECK(elf_cubin.write_bytes(cubin_bytes.data(), cubin_bytes.size()));
+
+	/* Minimal 1-layer Qwen3.5-MoE FP8 checkpoint with block_size=[64,64] (tile_k % 16 == 0,
+	 * which uses *_wmma_fp8 when present and falls back to *_wmma_f16 when absent). */
+	const uint32_t V = 32u, D = 128u, NH = 4u, NKV = 2u, HD = 32u;
+	const uint32_t NE = 4u, NK = 2u, DFF_E = 64u, DFF_S = 64u;
+	const uint32_t TR = 64u, TK = 64u;
+
+	TempDir td("fp8_moe_fb");
+	CHECK(!td.path.empty());
+	std::mt19937 rng(4242u);
+
+	JsonValue tc = JsonValue::make_object();
+	tc["model_type"]                      = "qwen3_5_moe_text";
+	tc["vocab_size"]                      = static_cast<int64_t>(V);
+	tc["num_hidden_layers"]               = 1;
+	tc["hidden_size"]                     = static_cast<int64_t>(D);
+	tc["num_attention_heads"]             = static_cast<int64_t>(NH);
+	tc["num_key_value_heads"]             = static_cast<int64_t>(NKV);
+	tc["head_dim"]                        = static_cast<int64_t>(HD);
+	tc["rms_norm_eps"]                    = 1e-6;
+	tc["tie_word_embeddings"]             = true;
+	tc["attn_output_gate"]                = true;
+	tc["full_attention_interval"]         = 1;
+	tc["num_experts"]                     = static_cast<int64_t>(NE);
+	tc["num_experts_per_tok"]             = static_cast<int64_t>(NK);
+	tc["moe_intermediate_size"]           = static_cast<int64_t>(DFF_E);
+	tc["shared_expert_intermediate_size"] = static_cast<int64_t>(DFF_S);
+	JsonValue lt = JsonValue::make_array();
+	lt.push_back("full_attention");
+	tc["layer_types"] = std::move(lt);
+
+	JsonValue qcfg = JsonValue::make_object();
+	qcfg["quant_method"] = "fp8";
+	qcfg["fmt"] = "e4m3";
+	JsonValue wbs = JsonValue::make_array();
+	wbs.push_back(static_cast<int64_t>(TR));
+	wbs.push_back(static_cast<int64_t>(TK));
+	qcfg["weight_block_size"] = std::move(wbs);
+
+	JsonValue root = JsonValue::make_object();
+	root["model_type"]          = "qwen3_5_moe";
+	root["quantization_config"] = std::move(qcfg);
+	root["text_config"]         = std::move(tc);
+	write_text_file(td.path / "config.json", json_stringify(root));
+	write_tiny_tokenizer(td.path, V);
+
+	std::vector<SfTensor> ts;
+	add_f32_tensor(ts, "language_model.model.embed_tokens.weight", {V, D}, std::vector<float>(V * D, 0.05f));
+	add_f32_tensor(ts, "language_model.model.norm.weight", {D}, std::vector<float>(D, 1.0f));
+	const std::string p0 = "language_model.model.layers.0.";
+	add_f32_tensor(ts, p0 + "input_layernorm.weight", {D}, std::vector<float>(D, 1.0f));
+	add_f32_tensor(ts, p0 + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 1.0f));
+	add_f32_tensor(ts, p0 + "self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+	add_f32_tensor(ts, p0 + "self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+	add_fp8_2d(ts, p0 + "self_attn.q_proj", 2u * NH * HD, D, TR, TK, rng);
+	add_fp8_2d(ts, p0 + "self_attn.k_proj", NKV * HD, D, TR, TK, rng);
+	add_fp8_2d(ts, p0 + "self_attn.v_proj", NKV * HD, D, TR, TK, rng);
+	add_fp8_2d(ts, p0 + "self_attn.o_proj", D, NH * HD, TR, TK, rng);
+	add_f32_tensor(ts, p0 + "mlp.gate.weight", {NE, D}, std::vector<float>(NE * D, 0.02f));
+	add_fp8_3d(ts, p0 + "mlp.switch_mlp.gate_proj", NE, DFF_E, D, TR, TK, rng);
+	add_fp8_3d(ts, p0 + "mlp.switch_mlp.up_proj", NE, DFF_E, D, TR, TK, rng);
+	add_fp8_3d(ts, p0 + "mlp.switch_mlp.down_proj", NE, D, DFF_E, TR, TK, rng);
+	add_f32_tensor(ts, p0 + "mlp.shared_expert_gate.weight", {1u, D}, std::vector<float>(D, 0.01f));
+	add_fp8_2d(ts, p0 + "mlp.shared_expert.gate_proj", DFF_S, D, TR, TK, rng);
+	add_fp8_2d(ts, p0 + "mlp.shared_expert.up_proj", DFF_S, D, TR, TK, rng);
+	add_fp8_2d(ts, p0 + "mlp.shared_expert.down_proj", D, DFF_S, TR, TK, rng);
+	write_safetensors(td.path / "model.safetensors", ts);
+
+	std::unique_ptr<ModelStore> store;
+	std::string err;
+	CHECK(open_model_store(td.path.string(), store, &err) == 0);
+	ModelConfig mcfg;
+	CHECK(store->parse_model_config(mcfg, &err) == 0);
+
+	/* Simulate sm_86: omit matmul_fp8_wmma_fp8 & moe_grouped_*_fp8_wmma_fp8 */
+	reset_state();
+	get_state()->omit_fp8_wmma_fp8 = 1;
+	{
+		auto be = create_cuda_backend(mock_path, elf_cubin.path);
+		CHECK(be != nullptr);
+		CHECK(be->load_model(*store, mcfg, 0u, 1u, true, true) == 0);
+		CHECK(be->alloc_state(32u) == 0);
+
+		const int32_t toks[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+		std::vector<float> logits(V, 0.0f);
+		CHECK(be->embed_tokens(toks, 8u) == 0);
+		CHECK(be->run_layer_range(0u, 1u, 0u, 8u) == 0);
+		CHECK(be->final_norm_and_lm_head(8u, true, logits.data()) == 0);
+		CHECK(be->sync() == 0);
+
+		const mock_cuda_state *st = get_state();
+		CHECK(has_launch_named(st, "matmul_fp8_wmma_f16"));
+		CHECK(has_launch_named(st, "moe_grouped_gate_up_swiglu_fp8_wmma_f16"));
+		CHECK(has_launch_named(st, "moe_grouped_down_fp8_wmma_f16"));
+		CHECK(!has_launch_named(st, "matmul_fp8_wmma_fp8"));
+		CHECK(!has_launch_named(st, "moe_grouped_gate_up_swiglu_fp8_wmma_fp8"));
+		CHECK(!has_launch_named(st, "moe_grouped_down_fp8_wmma_fp8"));
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* Transport / OOM errors on optional *_wmma_fp8 must fail fast, NOT silently fall back. */
+	for (int err_code : {-EIO, -ENOMEM, -EPIPE}) {
+		reset_state();
+		mock_cuda_state *st = get_state();
+		std::snprintf(st->fail_get_fn_name, sizeof(st->fail_get_fn_name), "%s", "matmul_fp8_wmma_fp8");
+		st->fail_get_fn_err = err_code;
+		CHECK(create_cuda_backend(mock_path, elf_cubin.path) == nullptr);
+		CHECK(st->active_allocs == 0);
+		CHECK(create_inkling2_cuda_backend(mock_path, elf_cubin.path) == nullptr);
+		CHECK(st->active_allocs == 0);
+	}
+
+	/* Missing required kernels ("rmsnorm" / quant kernels) must fail fast too. */
+	for (const char *req_name : {"rmsnorm", "matmul_fp8_wmma_f16"}) {
+		reset_state();
+		mock_cuda_state *st = get_state();
+		std::snprintf(st->fail_get_fn_name, sizeof(st->fail_get_fn_name), "%s", req_name);
+		st->fail_get_fn_err = -ENOENT;
+		CHECK(create_cuda_backend(mock_path, elf_cubin.path) == nullptr);
+		CHECK(st->active_allocs == 0);
+	}
+}
+
+void run_tests(const std::string &mock_path)
+{
+	void *dl = dlopen(mock_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	CHECK(dl != nullptr);
+	auto get_state = reinterpret_cast<mock_cuda_state *(*)()>(dlsym(dl, "mock_cuda_get_state"));
+	auto reset_state = reinterpret_cast<void (*)()>(dlsym(dl, "mock_cuda_reset_state"));
+	CHECK(get_state != nullptr && reset_state != nullptr);
+
+	test_artifact_paths_and_cli();
+	test_backend_contracts_and_cubin_len(mock_path, get_state, reset_state);
+	test_scheduler_single_cuda_and_graphs(mock_path, get_state, reset_state);
+	test_fp8_wmma_f16_fallback(mock_path, get_state, reset_state);
+
+	if (g_failures == 0) {
+		std::printf("[PASS] test_engine_cuda_mock: all CUDA backend, scheduler, graph, FP8 f16 fallback, and dual-GPU rejection checks passed\n");
+	}
+}
+
+} /* namespace */
+
+int main(int argc, char **argv)
+{
+	std::string mock_path = (argc > 1) ? argv[1] : "./build/test_mock_cuda.dylib";
+	run_tests(mock_path);
+	if (g_failures > 0) {
+		std::fprintf(stderr, "test_engine_cuda_mock: %d FAILED\n", g_failures);
+		return 1;
+	}
+	return 0;
+}

@@ -15,7 +15,9 @@ Platform constraints, supported GPU hardware, Thunderbolt 5 enclosure notes, and
 
 > **macOS `launchd` note:** When running Cinder as a background `launchd` LaunchAgent, store model files on internal storage rather than `/Volumes/*` to avoid headless macOS TCC external-volume permission prompts.
 
-## 2. Supported eGPU: AMD Radeon AI PRO R9700
+## 2. Supported eGPUs
+
+### AMD Radeon AI PRO R9700 (RDNA 4, `gfx1201`)
 
 | Property | Specification |
 |---|---|
@@ -23,6 +25,22 @@ Platform constraints, supported GPU hardware, Thunderbolt 5 enclosure notes, and
 | Compute | 64 CUs (4,096 SPs), 128 RDNA 4 AI Accelerators (WMMA FP16/BF16/FP8/INT8) |
 | Memory | 32 GB GDDR6 (256-bit, 640 GB/s) + 64 MB Infinity Cache |
 | PCIe BAR Roles | BAR0: `256 MiB` VRAM aperture; BAR2: queue doorbells; BAR5: MMIO / HDP registers |
+
+### NVIDIA GeForce RTX 3090 (Ampere, `sm_86`)
+
+| Property | Specification |
+|---|---|
+| PCI ID | `10de:2204` (GA102 / Ampere / **`sm_86`**) |
+| Compute | 82 SMs (10,496 CUDA cores), 328 3rd-gen Tensor Cores (`mma.sync.aligned.m16n8k16` FP16/BF16) |
+| Memory | 24 GB GDDR6X (384-bit, 936 GB/s; ~24,270 MiB usable after GSP firmware carveout) |
+| Userspace Driver | External [`macnv`](https://github.com/trozzelle/macnv) (`macnvd` over unmodified `TinyGPU.app`) |
+| Client Runtime & Kernels | `libcuda.dylib` (from `macnv`) + `build/engine/cuda_sm86_ops.cubin` |
+
+#### NVIDIA Runtime & Kernel Compilation (`macnv`)
+
+- Install and set up [`macnv`](https://github.com/trozzelle/macnv) (`macnv setup`, which fetches SHA-256 verified NVIDIA GSP firmware and registers the SDK prefix).
+- Compile Cinder's dual-target kernel tree to a `sm_86` cubin with `make engine-cubin CUDA_ARCH=sm_86` (invoking `macnv-nvcc` via a local container runtime or optional `MACNV_NVCC_SSH=user@host`).
+- Run single-GPU CUDA inference with `cinder-infer --mode single-cuda` or `cinder-serve --mode single-cuda` (CUDA Graph decode capture is enabled by default; pass `--no-cuda-graph` or `CINDER_NO_CUDA_GRAPH=1` to disable). Coordinate live RTX 3090 jobs with `macnv gpu run --device cuda -- ...`.
 
 ## 3. Thunderbolt 5 Dock Notes (`Negent Dockr`)
 

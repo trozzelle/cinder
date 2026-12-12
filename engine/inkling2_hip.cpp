@@ -59,9 +59,14 @@ constexpr int          kHipMemcpyDeviceToHost   = 2;
 constexpr int          kHipMemcpyDeviceToDevice = 3;
 constexpr unsigned int kHipStreamNonBlocking    = 1u;
 constexpr unsigned int kHipEventDisableTiming   = 2u;
+constexpr int          kCuDevAttrCcMajor        = 75;
+constexpr int          kCuDevAttrCcMinor        = 76;
 
 struct HipApi {
-	void *dl = nullptr;
+	void *dl       = nullptr;
+	bool  is_cuda  = false;
+	int   cuda_dev = 0;
+	void *cuda_ctx = nullptr;
 
 	hipError_t (*hipInit)(unsigned int) = nullptr;
 	hipError_t (*hipGetDeviceCount)(int *) = nullptr;
@@ -75,6 +80,7 @@ struct HipApi {
 	hipError_t (*hipHostMalloc)(void **, size_t, unsigned int) = nullptr;
 	hipError_t (*hipHostGetDevicePointer)(void **, void *, unsigned int) = nullptr;
 	hipError_t (*hipHostFree)(void *) = nullptr;
+
 	hipError_t (*hipMemcpyAsync)(void *, const void *, size_t, int, hipStream_t) = nullptr;
 	hipError_t (*hipMemsetAsync)(void *, int, size_t, hipStream_t) = nullptr;
 
@@ -95,17 +101,219 @@ struct HipApi {
 	hipError_t (*hipEventRecord)(hipEvent_t, hipStream_t) = nullptr;
 	hipError_t (*hipEventSynchronize)(hipEvent_t) = nullptr;
 
-	/* Optional (an older runtime may lack them): HIP Graph capture and replay. */
+	/* Standard NVIDIA CUDA Driver API (macnv libcuda.dylib) typed entry points */
+	hipError_t (*cuDeviceGet)(int *, int) = nullptr;
+	hipError_t (*cuDevicePrimaryCtxRetain)(void **, int) = nullptr;
+	hipError_t (*cuCtxSetCurrent)(void *) = nullptr;
+	hipError_t (*cuDeviceGetAttribute)(int *, int, int) = nullptr;
+	hipError_t (*cuGetErrorName)(hipError_t, const char **) = nullptr;
+	hipError_t (*cuMemAlloc)(uint64_t *, size_t) = nullptr;
+	hipError_t (*cuMemFree)(uint64_t) = nullptr;
+	hipError_t (*cuMemcpyHtoDAsync)(uint64_t, const void *, size_t, hipStream_t) = nullptr;
+	hipError_t (*cuMemcpyDtoHAsync)(void *, uint64_t, size_t, hipStream_t) = nullptr;
+	hipError_t (*cuMemcpyDtoDAsync)(uint64_t, uint64_t, size_t, hipStream_t) = nullptr;
+	hipError_t (*cuMemsetD8Async)(uint64_t, unsigned char, size_t, hipStream_t) = nullptr;
+	hipError_t (*cuModuleLoad)(hipModule_t *, const char *) = nullptr;
+
+	/* Optional (an older runtime may lack them): HIP/CUDA Graph capture and replay. */
 	HipGraphApi graph;
+
+	hipError_t activate_device_0()
+	{
+		if (!is_cuda)
+			return hipSetDevice(0);
+		if (!cuda_ctx) {
+			hipError_t rc = cuDeviceGet(&cuda_dev, 0);
+			if (rc != kHipSuccess)
+				return rc;
+			rc = cuDevicePrimaryCtxRetain(&cuda_ctx, cuda_dev);
+			if (rc != kHipSuccess)
+				return rc;
+		}
+		return cuCtxSetCurrent(cuda_ctx);
+	}
+
+	hipError_t bind_current_thread() const
+	{
+		if (!is_cuda)
+			return hipSetDevice ? hipSetDevice(0) : -ENODEV;
+		return (cuCtxSetCurrent && cuda_ctx) ? cuCtxSetCurrent(cuda_ctx) : -ENODEV;
+	}
+
+	bool query_cc(int &maj, int &min) const
+	{
+		if (!is_cuda || !cuDeviceGetAttribute)
+			return false;
+		int a = 0, b = 0;
+		if (cuDeviceGetAttribute(&a, kCuDevAttrCcMajor, cuda_dev) != kHipSuccess ||
+		    cuDeviceGetAttribute(&b, kCuDevAttrCcMinor, cuda_dev) != kHipSuccess ||
+		    a <= 0 || b < 0)
+			return false;
+		maj = a;
+		min = b;
+		return true;
+	}
+
+	hipError_t malloc_dev(void **ptr, size_t bytes) const
+	{
+		if (!is_cuda)
+			return hipMalloc(ptr, bytes);
+		uint64_t dptr = 0u;
+		const hipError_t rc = cuMemAlloc(&dptr, bytes);
+		if (rc == kHipSuccess && ptr)
+			*ptr = reinterpret_cast<void *>(static_cast<uintptr_t>(dptr));
+		return rc;
+	}
+
+	hipError_t free_dev(void *ptr) const
+	{
+		if (!is_cuda)
+			return hipFree(ptr);
+		return cuMemFree(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr)));
+	}
+
+	hipError_t memcpy_async(void *dst, const void *src, size_t bytes, int kind, hipStream_t s) const
+	{
+		if (!is_cuda)
+			return hipMemcpyAsync(dst, src, bytes, kind, s);
+		switch (kind) {
+		case kHipMemcpyHostToDevice:
+			return cuMemcpyHtoDAsync(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst)), src, bytes, s);
+		case kHipMemcpyDeviceToHost:
+			return cuMemcpyDtoHAsync(dst, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src)), bytes, s);
+		case kHipMemcpyDeviceToDevice:
+			return cuMemcpyDtoDAsync(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst)),
+						 static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src)), bytes, s);
+		default:
+			return 1;
+		}
+	}
+
+	hipError_t memset_async(void *dst, int value, size_t bytes, hipStream_t s) const
+	{
+		if (!is_cuda)
+			return hipMemsetAsync(dst, value, bytes, s);
+		return cuMemsetD8Async(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst)),
+				       static_cast<unsigned char>(value & 0xFF), bytes, s);
+	}
 };
 
-template <typename FnPtr>
-bool load_sym(void *dl, const char *name, FnPtr &out, bool required = true)
+struct GpuRuntimeSpec {
+	BackendKind kind;
+	uint32_t    snap_magic;
+	const char *tag;
+	const char *default_device_name;
+	const char *lib_name;
+	const char *lib_env;
+	const char *lib_flag;
+	const char *code_name;
+	const char *code_env;
+	const char *code_flag;
+	const char *graph_label;
+	bool        require_elf_only;
+	bool (*graph_disabled_by_env)();
+	HipGraphApi (*load_graph_api)(void *);
+	std::vector<std::string> (*lib_candidates)(const std::string &);
+
+	const char *sym_init;
+	const char *sym_get_device_count;
+	const char *sym_set_device;
+	const char *sym_device_get_name;
+	const char *sym_mem_get_info;
+	const char *sym_module_unload;
+	const char *sym_module_get_function;
+	const char *sym_module_launch_kernel;
+	const char *sym_stream_create_with_flags;
+	const char *sym_stream_destroy;
+	const char *sym_event_create_with_flags;
+	const char *sym_event_destroy;
+	const char *sym_event_record;
+	const char *sym_event_synchronize;
+};
+
+const GpuRuntimeSpec &hip_runtime_spec()
 {
+	static const GpuRuntimeSpec kSpec{
+		BackendKind::Hip,
+		kSnapMagicHip,
+		"Inkling2HipBackend",
+		"AMD GPU (HIP)",
+		"libamdhip64.dylib",
+		"CINDER_HIP_LIB",
+		"--hip-lib",
+		"r9700_ops.hsaco",
+		"CINDER_HSACO",
+		"--hsaco",
+		"HIP Graph",
+		false,
+		&hip_graph_disabled_by_env,
+		&load_hip_graph_api,
+		&engine::hip_lib_candidates,
+		"hipInit",
+		"hipGetDeviceCount",
+		"hipSetDevice",
+		"hipDeviceGetName",
+		"hipMemGetInfo",
+		"hipModuleUnload",
+		"hipModuleGetFunction",
+		"hipModuleLaunchKernel",
+		"hipStreamCreateWithFlags",
+		"hipStreamDestroy",
+		"hipEventCreateWithFlags",
+		"hipEventDestroy",
+		"hipEventRecord",
+		"hipEventSynchronize",
+	};
+	return kSpec;
+}
+
+const GpuRuntimeSpec &cuda_runtime_spec()
+{
+	static const GpuRuntimeSpec kSpec{
+		BackendKind::Cuda,
+		kSnapMagicCuda,
+		"Inkling2CudaBackend",
+		"NVIDIA GPU (CUDA)",
+		"libcuda.dylib",
+		"CINDER_CUDA_LIB",
+		"--cuda-lib",
+		"cuda_sm86_ops.cubin",
+		"CINDER_CUBIN",
+		"--cubin",
+		"CUDA Graph",
+		true,
+		&cuda_graph_disabled_by_env,
+		&load_cuda_graph_api,
+		&engine::cuda_lib_candidates,
+		"cuInit",
+		"cuDeviceGetCount",
+		"cuCtxSetCurrent",
+		"cuDeviceGetName",
+		"cuMemGetInfo_v2",
+		"cuModuleUnload",
+		"cuModuleGetFunction",
+		"cuLaunchKernel",
+		"cuStreamCreate",
+		"cuStreamDestroy_v2",
+		"cuEventCreate",
+		"cuEventDestroy_v2",
+		"cuEventRecord",
+		"cuEventSynchronize",
+	};
+	return kSpec;
+}
+
+template <typename FnPtr>
+bool load_sym(void *dl, const char *tag, const char *name, FnPtr &out, bool required = true)
+{
+	if (!name) {
+		out = nullptr;
+		return !required;
+	}
 	void *sym = dlsym(dl, name);
 	if (!sym) {
 		if (required)
-			std::fprintf(stderr, "Inkling2HipBackend: missing HIP symbol '%s'\n", name);
+			std::fprintf(stderr, "%s: missing symbol '%s'\n", tag, name);
 		out = nullptr;
 		return !required;
 	}
@@ -114,13 +322,24 @@ bool load_sym(void *dl, const char *name, FnPtr &out, bool required = true)
 }
 
 /* An explicit path is used verbatim (never falls back to a different library). */
-std::string resolve_hip_lib_path(const std::string &explicit_path)
+std::string resolve_runtime_lib_path(const GpuRuntimeSpec &spec, const std::string &explicit_path)
 {
 	if (!explicit_path.empty())
 		return explicit_path;
+	if (spec.kind == BackendKind::Cuda) {
+		if (std::string env = engine::resolve_env_cuda_lib(); !env.empty())
+			return env;
+		if (std::string rel = engine::first_readable(spec.lib_candidates(engine::executable_dir()));
+		    !rel.empty())
+			return rel;
+		const char *macnv_home = std::getenv("MACNV_HOME");
+		const char *home       = std::getenv("HOME");
+		return engine::first_readable(engine::macnv_cuda_lib_candidates(
+			macnv_home ? macnv_home : "", home ? home : ""));
+	}
 	if (std::string env = engine::resolve_env_hip_lib(); !env.empty())
 		return env;
-	if (std::string rel = engine::first_readable(engine::hip_lib_candidates(engine::executable_dir()));
+	if (std::string rel = engine::first_readable(spec.lib_candidates(engine::executable_dir()));
 	    !rel.empty())
 		return rel;
 	const char *macrdna_home = std::getenv("MACRDNA_HOME");
@@ -129,30 +348,42 @@ std::string resolve_hip_lib_path(const std::string &explicit_path)
 		macrdna_home ? macrdna_home : "", home ? home : ""));
 }
 
-std::string resolve_hsaco_path(const std::string &explicit_path)
+std::string resolve_code_object_path(const GpuRuntimeSpec &spec,
+				     const HipApi &api,
+				     const std::string &explicit_path)
 {
 	if (!explicit_path.empty())
 		return explicit_path;
-	if (const char *env = std::getenv("CINDER_HSACO"); env && env[0] != '\0')
+	if (const char *env = std::getenv(spec.code_env); env && env[0] != '\0')
 		return std::string(env);
 
+	if (spec.kind == BackendKind::Cuda) {
+		int cc_major = 8;
+		int cc_minor = 6;
+		int maj = 0, min = 0;
+		if (api.query_cc(maj, min)) {
+			cc_major = maj;
+			cc_minor = min;
+		}
+		return engine::first_readable(
+			engine::cubin_candidates(engine::executable_dir(), cc_major, cc_minor));
+	}
 	return engine::first_readable(engine::hsaco_candidates(engine::executable_dir()));
 }
 
 bool read_binary_file(const std::string &path, std::vector<uint8_t> &out)
 {
-	constexpr std::streamoff kMaxHsacoBytes = 64 * 1024 * 1024;
+	constexpr std::streamoff kMaxCodeBytes = 64 * 1024 * 1024;
 	std::ifstream ifs(path, std::ios::in | std::ios::binary | std::ios::ate);
 	if (!ifs.is_open())
 		return false;
 	const std::streamoff sz = ifs.tellg();
-	if (sz <= 0 || sz > kMaxHsacoBytes)
+	if (sz <= 0 || sz > kMaxCodeBytes)
 		return false;
 	out.resize(static_cast<size_t>(sz));
 	ifs.seekg(0, std::ios::beg);
 	return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
 }
-
 /* -------------------------------------------------------------------------- */
 /* Kernel contract constants (engine/kernels/inkling2_ops.hip)                */
 /* -------------------------------------------------------------------------- */
@@ -284,7 +515,7 @@ struct HipScratch {
 
 class Inkling2HipBackend final : public ComputeBackend {
 public:
-	Inkling2HipBackend() = default;
+	explicit Inkling2HipBackend(const GpuRuntimeSpec &spec = hip_runtime_spec()) : spec_(spec) {}
 
 	~Inkling2HipBackend() override
 	{
@@ -319,51 +550,72 @@ public:
 		}
 	}
 
-	int init(const std::string &hip_lib_path, const std::string &hsaco_path, const HipQuantOps *extra_ops,
+	int init(const std::string &lib_path, const std::string &code_path, const HipQuantOps *extra_ops,
 		 void *extra_state)
 	{
 		extra_ops_   = extra_ops;
 		extra_state_ = extra_state;
-		std::string resolved = resolve_hip_lib_path(hip_lib_path);
+		std::string resolved = resolve_runtime_lib_path(spec_, lib_path);
 		if (resolved.empty()) {
 			std::fprintf(stderr,
-				     "Inkling2HipBackend: could not locate libamdhip64.dylib "
-				     "(install macrdna, pass --hip-lib, or set CINDER_HIP_LIB / MACRDNA_HIP_LIB / MACRDNA_HOME)\n");
+				     "%s: could not locate %s (install %s, pass %s, or set %s / %s / %s)\n",
+				     spec_.tag, spec_.lib_name,
+				     (spec_.kind == BackendKind::Cuda) ? "macnv" : "macrdna",
+				     spec_.lib_flag, spec_.lib_env,
+				     (spec_.kind == BackendKind::Cuda) ? "MACNV_CUDA_LIB" : "MACRDNA_HIP_LIB",
+				     (spec_.kind == BackendKind::Cuda) ? "MACNV_HOME" : "MACRDNA_HOME");
 			return -ENODEV;
 		}
 		void *dl = dlopen(resolved.c_str(), RTLD_NOW | RTLD_LOCAL);
 		if (!dl) {
-			std::fprintf(stderr, "Inkling2HipBackend: dlopen(%s) failed: %s\n",
-				     resolved.c_str(), dlerror());
+			std::fprintf(stderr, "%s: dlopen(%s) failed: %s\n",
+				     spec_.tag, resolved.c_str(), dlerror());
 			return -ENODEV;
 		}
 
 		HipApi api{};
-		api.dl = dl;
+		api.dl      = dl;
+		api.is_cuda = (spec_.kind == BackendKind::Cuda);
 		bool ok = true;
-		ok &= load_sym(dl, "hipInit",                  api.hipInit);
-		ok &= load_sym(dl, "hipGetDeviceCount",        api.hipGetDeviceCount);
-		ok &= load_sym(dl, "hipSetDevice",             api.hipSetDevice);
-		ok &= load_sym(dl, "hipDeviceGetName",         api.hipDeviceGetName);
-		(void)load_sym(dl, "hipGetErrorName",          api.hipGetErrorName, false);
-		(void)load_sym(dl, "hipMemGetInfo",            api.hipMemGetInfo, false);
-		ok &= load_sym(dl, "hipMalloc",                api.hipMalloc);
-		ok &= load_sym(dl, "hipFree",                  api.hipFree);
-		ok &= load_sym(dl, "hipHostMalloc",            api.hipHostMalloc);
-		ok &= load_sym(dl, "hipHostGetDevicePointer",  api.hipHostGetDevicePointer);
-		ok &= load_sym(dl, "hipHostFree",              api.hipHostFree);
-		ok &= load_sym(dl, "hipMemcpyAsync",           api.hipMemcpyAsync);
-		ok &= load_sym(dl, "hipMemsetAsync",           api.hipMemsetAsync);
-		ok &= load_sym(dl, "hipModuleLoadData",        api.hipModuleLoadData);
-		ok &= load_sym(dl, "hipModuleUnload",          api.hipModuleUnload);
-		ok &= load_sym(dl, "hipModuleGetFunction",     api.hipModuleGetFunction);
-		ok &= load_sym(dl, "hipModuleLaunchKernel",    api.hipModuleLaunchKernel);
-		ok &= load_sym(dl, "hipStreamCreateWithFlags", api.hipStreamCreateWithFlags);
-		ok &= load_sym(dl, "hipStreamDestroy",         api.hipStreamDestroy);
-		ok &= load_sym(dl, "hipEventCreateWithFlags",  api.hipEventCreateWithFlags);
-		ok &= load_sym(dl, "hipEventDestroy",          api.hipEventDestroy);
-		ok &= load_sym(dl, "hipEventRecord",           api.hipEventRecord);
-		ok &= load_sym(dl, "hipEventSynchronize",      api.hipEventSynchronize);
+		ok &= load_sym(dl, spec_.tag, spec_.sym_init,                     api.hipInit);
+		ok &= load_sym(dl, spec_.tag, spec_.sym_get_device_count,         api.hipGetDeviceCount);
+		ok &= load_sym(dl, spec_.tag, spec_.sym_device_get_name,          api.hipDeviceGetName);
+		(void)load_sym(dl, spec_.tag, spec_.sym_mem_get_info,             api.hipMemGetInfo, false);
+		ok &= load_sym(dl, spec_.tag, spec_.sym_module_unload,            api.hipModuleUnload);
+		ok &= load_sym(dl, spec_.tag, spec_.sym_module_get_function,      api.hipModuleGetFunction);
+		ok &= load_sym(dl, spec_.tag, spec_.sym_module_launch_kernel,     api.hipModuleLaunchKernel);
+		ok &= load_sym(dl, spec_.tag, spec_.sym_stream_create_with_flags, api.hipStreamCreateWithFlags);
+		ok &= load_sym(dl, spec_.tag, spec_.sym_stream_destroy,           api.hipStreamDestroy);
+		ok &= load_sym(dl, spec_.tag, spec_.sym_event_create_with_flags,  api.hipEventCreateWithFlags);
+		ok &= load_sym(dl, spec_.tag, spec_.sym_event_destroy,            api.hipEventDestroy);
+		ok &= load_sym(dl, spec_.tag, spec_.sym_event_record,             api.hipEventRecord);
+		ok &= load_sym(dl, spec_.tag, spec_.sym_event_synchronize,        api.hipEventSynchronize);
+		if (api.is_cuda) {
+			ok &= load_sym(dl, spec_.tag, "cuDeviceGet",              api.cuDeviceGet);
+			ok &= load_sym(dl, spec_.tag, "cuDevicePrimaryCtxRetain", api.cuDevicePrimaryCtxRetain);
+			ok &= load_sym(dl, spec_.tag, "cuCtxSetCurrent",          api.cuCtxSetCurrent);
+			(void)load_sym(dl, spec_.tag, "cuDeviceGetAttribute",     api.cuDeviceGetAttribute, false);
+			(void)load_sym(dl, spec_.tag, "cuGetErrorName",           api.cuGetErrorName, false);
+			ok &= load_sym(dl, spec_.tag, "cuMemAlloc_v2",            api.cuMemAlloc);
+			ok &= load_sym(dl, spec_.tag, "cuMemFree_v2",             api.cuMemFree);
+			ok &= load_sym(dl, spec_.tag, "cuMemcpyHtoDAsync_v2",     api.cuMemcpyHtoDAsync);
+			ok &= load_sym(dl, spec_.tag, "cuMemcpyDtoHAsync_v2",     api.cuMemcpyDtoHAsync);
+			ok &= load_sym(dl, spec_.tag, "cuMemcpyDtoDAsync_v2",     api.cuMemcpyDtoDAsync);
+			ok &= load_sym(dl, spec_.tag, "cuMemsetD8Async",          api.cuMemsetD8Async);
+			ok &= load_sym(dl, spec_.tag, "cuModuleLoad",             api.cuModuleLoad);
+			(void)load_sym(dl, spec_.tag, "cuModuleLoadData",         api.hipModuleLoadData, false);
+		} else {
+			ok &= load_sym(dl, spec_.tag, "hipSetDevice",             api.hipSetDevice);
+			(void)load_sym(dl, spec_.tag, "hipGetErrorName",          api.hipGetErrorName, false);
+			ok &= load_sym(dl, spec_.tag, "hipMalloc",                api.hipMalloc);
+			ok &= load_sym(dl, spec_.tag, "hipFree",                  api.hipFree);
+			ok &= load_sym(dl, spec_.tag, "hipHostMalloc",            api.hipHostMalloc);
+			ok &= load_sym(dl, spec_.tag, "hipHostGetDevicePointer",  api.hipHostGetDevicePointer);
+			ok &= load_sym(dl, spec_.tag, "hipHostFree",              api.hipHostFree);
+			ok &= load_sym(dl, spec_.tag, "hipMemcpyAsync",           api.hipMemcpyAsync);
+			ok &= load_sym(dl, spec_.tag, "hipMemsetAsync",           api.hipMemsetAsync);
+			ok &= load_sym(dl, spec_.tag, "hipModuleLoadData",        api.hipModuleLoadData);
+		}
 		if (!ok) {
 			dlclose(dl);
 			return -ENODEV;
@@ -372,85 +624,92 @@ public:
 		/* From here on the library stays loaded (see the destructor). */
 		hipError_t hrc = api.hipInit(0u);
 		if (hrc != kHipSuccess) {
-			std::fprintf(stderr, "Inkling2HipBackend: hipInit(0) failed: %d (%s)\n",
-				     hrc, err_name(api, hrc));
+			std::fprintf(stderr, "%s: %s(0) failed: %d (%s)\n",
+				     spec_.tag, spec_.sym_init, hrc, err_name(api, hrc));
 			return -ENODEV;
 		}
 		int count = 0;
 		hrc = api.hipGetDeviceCount(&count);
 		if (hrc != kHipSuccess || count < 1) {
-			std::fprintf(stderr, "Inkling2HipBackend: hipGetDeviceCount failed: rc=%d count=%d\n",
-				     hrc, count);
+			std::fprintf(stderr, "%s: %s failed: rc=%d count=%d\n",
+				     spec_.tag, spec_.sym_get_device_count, hrc, count);
 			return -ENODEV;
 		}
-		hrc = api.hipSetDevice(0);
+		hrc = api.activate_device_0();
 		if (hrc != kHipSuccess) {
-			std::fprintf(stderr, "Inkling2HipBackend: hipSetDevice(0) failed: %d (%s)\n",
-				     hrc, err_name(api, hrc));
+			std::fprintf(stderr, "%s: %s(0) failed: %d (%s)\n",
+				     spec_.tag, spec_.sym_set_device, hrc, err_name(api, hrc));
 			return -EIO;
 		}
 		char name[128];
 		std::memset(name, 0, sizeof(name));
-		if (api.hipDeviceGetName(name, static_cast<int>(sizeof(name)), 0) == kHipSuccess &&
+		if (api.hipDeviceGetName(name, static_cast<int>(sizeof(name)), api.is_cuda ? api.cuda_dev : 0) == kHipSuccess &&
 		    name[0] != '\0')
 			device_name_ = name;
 		else
-			device_name_ = "AMD GPU (HIP)";
+			device_name_ = spec_.default_device_name;
 		if (api.hipMemGetInfo) {
 			size_t free_b = 0u, total_b = 0u;
 			if (api.hipMemGetInfo(&free_b, &total_b) == kHipSuccess)
 				total_vram_bytes_ = static_cast<uint64_t>(total_b);
 		}
-		api.graph = load_hip_graph_api(dl);
+		api.graph = spec_.load_graph_api(dl);
 		api_ = api;
-		hip_alloc_fns_.host_malloc             = api_.hipHostMalloc;
-		hip_alloc_fns_.host_get_device_pointer = api_.hipHostGetDevicePointer;
-		hip_alloc_fns_.host_free               = api_.hipHostFree;
-
+		if (spec_.kind == BackendKind::Hip) {
+			hip_alloc_fns_.host_malloc             = api_.hipHostMalloc;
+			hip_alloc_fns_.host_get_device_pointer = api_.hipHostGetDevicePointer;
+			hip_alloc_fns_.host_free               = api_.hipHostFree;
+		}
 		hrc = api_.hipStreamCreateWithFlags(&stream_, kHipStreamNonBlocking);
 		if (hrc != kHipSuccess || !stream_) {
-			std::fprintf(stderr, "Inkling2HipBackend: hipStreamCreateWithFlags failed: %d (%s)\n",
-				     hrc, err_name(api_, hrc));
+			std::fprintf(stderr, "%s: %s failed: %d (%s)\n",
+				     spec_.tag, spec_.sym_stream_create_with_flags, hrc, err_name(api_, hrc));
 			stream_ = nullptr;
 			return -EIO;
 		}
 		hrc = api_.hipEventCreateWithFlags(&sync_ev_, kHipEventDisableTiming);
 		if (hrc != kHipSuccess || !sync_ev_) {
-			std::fprintf(stderr, "Inkling2HipBackend: hipEventCreateWithFlags failed: %d (%s)\n",
-				     hrc, err_name(api_, hrc));
+			std::fprintf(stderr, "%s: %s failed: %d (%s)\n",
+				     spec_.tag, spec_.sym_event_create_with_flags, hrc, err_name(api_, hrc));
 			sync_ev_ = nullptr;
 			return -EIO;
 		}
 
-		const std::string resolved_hsaco = resolve_hsaco_path(hsaco_path);
-		if (resolved_hsaco.empty()) {
+		const std::string resolved_code = resolve_code_object_path(spec_, api_, code_path);
+		if (resolved_code.empty()) {
 			std::fprintf(stderr,
-				     "Inkling2HipBackend: could not locate r9700_ops.hsaco "
-				     "(pass --hsaco or set CINDER_HSACO)\n");
+				     "%s: could not locate %s (pass %s or set %s)\n",
+				     spec_.tag, spec_.code_name, spec_.code_flag, spec_.code_env);
 			return -ENOENT;
 		}
-		std::vector<uint8_t> hsaco_bytes;
-		if (!read_binary_file(resolved_hsaco, hsaco_bytes)) {
-			std::fprintf(stderr, "Inkling2HipBackend: failed reading HSACO '%s'\n",
-				     resolved_hsaco.c_str());
+		std::vector<uint8_t> code_bytes;
+		if (!read_binary_file(resolved_code, code_bytes)) {
+			std::fprintf(stderr, "%s: failed reading code object '%s'\n",
+				     spec_.tag, resolved_code.c_str());
 			return -ENOENT;
 		}
-		const bool is_elf = hsaco_bytes.size() >= 64u && hsaco_bytes[0] == 0x7Fu &&
-				    hsaco_bytes[1] == 'E' && hsaco_bytes[2] == 'L' && hsaco_bytes[3] == 'F';
+		const bool is_elf = code_bytes.size() >= 64u && code_bytes[0] == 0x7Fu &&
+				    code_bytes[1] == 'E' && code_bytes[2] == 'L' && code_bytes[3] == 'F';
 		const bool is_clang_bundle =
-			hsaco_bytes.size() >= 64u &&
-			std::memcmp(hsaco_bytes.data(), "__CLANG_OFFLOAD_BUNDLE__", 24u) == 0;
-		const bool is_ccob = hsaco_bytes.size() >= 24u && std::memcmp(hsaco_bytes.data(), "CCOB", 4u) == 0;
+			!spec_.require_elf_only &&
+			code_bytes.size() >= 64u &&
+			std::memcmp(code_bytes.data(), "__CLANG_OFFLOAD_BUNDLE__", 24u) == 0;
+		const bool is_ccob = !spec_.require_elf_only &&
+				     code_bytes.size() >= 24u &&
+				     std::memcmp(code_bytes.data(), "CCOB", 4u) == 0;
 		if (!is_elf && !is_clang_bundle && !is_ccob) {
 			std::fprintf(stderr,
-				     "Inkling2HipBackend: invalid HSACO/offload-bundle header (%zu bytes) in '%s'\n",
-				     hsaco_bytes.size(), resolved_hsaco.c_str());
+				     "%s: invalid code-object header (%zu bytes) in '%s'\n",
+				     spec_.tag, code_bytes.size(), resolved_code.c_str());
 			return -EINVAL;
 		}
-		hrc = api_.hipModuleLoadData(&module_, hsaco_bytes.data());
+		if (api_.is_cuda && api_.cuModuleLoad)
+			hrc = api_.cuModuleLoad(&module_, resolved_code.c_str());
+		else
+			hrc = api_.hipModuleLoadData(&module_, code_bytes.data());
 		if (hrc != kHipSuccess || !module_) {
-			std::fprintf(stderr, "Inkling2HipBackend: hipModuleLoadData(%s) failed: %d (%s)\n",
-				     resolved_hsaco.c_str(), hrc, err_name(api_, hrc));
+			std::fprintf(stderr, "%s: module load(%s) failed: %d (%s)\n",
+				     spec_.tag, resolved_code.c_str(), hrc, err_name(api_, hrc));
 			module_ = nullptr;
 			return -EINVAL;
 		}
@@ -464,10 +723,10 @@ public:
 			return -ENOMEM;
 
 		/*
-		 * HIP Graph decode capture is optional: a runtime or HSACO without it, or a failed buffer, just
+		 * Graph decode capture is optional: a runtime or code object without it, or a failed buffer, just
 		 * leaves decode eager. The DecodeStepArgs buffer stays the last allocation of creation.
 		 */
-		if (!hip_graph_disabled_by_env() && api_.graph.available() && resolve_graph_kernels()) {
+		if (!spec_.graph_disabled_by_env() && api_.graph.available() && resolve_graph_kernels()) {
 			d_step_args_ = alloc_zero(persist_pool_, kDecodeStepArgsBufferBytes);
 			if (d_step_args_) {
 				graph_cache_.init(api_.graph);
@@ -477,7 +736,7 @@ public:
 		return 0;
 	}
 
-	BackendKind kind() const override { return BackendKind::Hip; }
+	BackendKind kind() const override { return spec_.kind; }
 	std::string device_name() const override { return device_name_ + " (Inkling 2)"; }
 	uint64_t total_vram_bytes() const override { return total_vram_bytes_; }
 
@@ -511,17 +770,17 @@ public:
 
 	const struct macrdna_metal_hip_fns *hip_alloc_fns() const override
 	{
-		return api_.dl ? &hip_alloc_fns_ : nullptr;
+		return (spec_.kind == BackendKind::Hip && api_.dl) ? &hip_alloc_fns_ : nullptr;
 	}
 
 	int bind_thread() override
 	{
-		if (!api_.dl || !api_.hipSetDevice)
+		if (!api_.dl)
 			return -ENODEV;
-		const hipError_t hrc = api_.hipSetDevice(0);
+		const hipError_t hrc = api_.bind_current_thread();
 		if (hrc != kHipSuccess) {
-			std::fprintf(stderr, "Inkling2HipBackend: bind_thread hipSetDevice(0) failed: %d (%s)\n",
-				     hrc, err_name(api_, hrc));
+			std::fprintf(stderr, "%s: bind_thread %s(0) failed: %d (%s)\n",
+				     spec_.tag, spec_.sym_set_device, hrc, err_name(api_, hrc));
 			return -EIO;
 		}
 		return 0;
@@ -727,7 +986,7 @@ public:
 		if (!model_loaded_ || experts_only_ || slot_id >= slots_.size())
 			return -EINVAL;
 		Inkling2SnapshotPlan plan;
-		int rc = kv_.plan_capture(slot_id, seq_len, kSnapMagicHip, plan);
+		int rc = kv_.plan_capture(slot_id, seq_len, spec_.snap_magic, plan);
 		if (rc != 0)
 			return rc;
 		rc = bind_thread();
@@ -764,7 +1023,7 @@ public:
 			return -EINVAL;
 		/* The pool bookkeeping is host-side and the device copies queue behind the forwards already submitted. */
 		Inkling2SnapshotPlan plan;
-		int rc = kv_.begin_restore(slot_id, snap, kSnapMagicHip, restore_seq_len, skip_kv_blocks, plan);
+		int rc = kv_.begin_restore(slot_id, snap, spec_.snap_magic, restore_seq_len, skip_kv_blocks, plan);
 		if (rc != 0)
 			return rc;
 		rc = bind_thread();
@@ -1816,12 +2075,16 @@ private:
 
 	static const char *err_name(const HipApi &api, hipError_t err)
 	{
-		if (api.hipGetErrorName) {
+		if (api.is_cuda && api.cuGetErrorName) {
+			const char *s = nullptr;
+			if (api.cuGetErrorName(err, &s) == kHipSuccess && s)
+				return s;
+		} else if (api.hipGetErrorName) {
 			const char *s = api.hipGetErrorName(err);
 			if (s)
 				return s;
 		}
-		return "hipError";
+		return "gpuError";
 	}
 
 	/* Every device allocation belongs to exactly one pool so a failed phase frees all of it. */
@@ -1830,7 +2093,7 @@ private:
 		if (bytes == 0u)
 			bytes = 16u;
 		void *ptr = nullptr;
-		const hipError_t hrc = api_.hipMalloc(&ptr, bytes);
+		const hipError_t hrc = api_.malloc_dev(&ptr, bytes);
 		if (hrc != kHipSuccess || !ptr) {
 			std::fprintf(stderr, "Inkling2HipBackend: hipMalloc(%zu) failed: %d (%s)\n",
 				     bytes, hrc, err_name(api_, hrc));
@@ -1861,7 +2124,7 @@ private:
 			return;
 		(void)sync();
 		for (void *p : pool.ptrs)
-			(void)api_.hipFree(p);
+			(void)api_.free_dev(p);
 		pool.ptrs.clear();
 	}
 
@@ -1875,14 +2138,14 @@ private:
 			return;
 		(void)sync(); /* teardown-only drain: a failed one is dropped like in free_pool() */
 		pool.ptrs.erase(it);
-		(void)api_.hipFree(ptr);
+		(void)api_.free_dev(ptr);
 	}
 
 	int memcpy_async(void *dst, const void *src, size_t bytes, int kind) const
 	{
 		if (bytes == 0u)
 			return 0;
-		const hipError_t hrc = api_.hipMemcpyAsync(dst, src, bytes, kind, stream_);
+		const hipError_t hrc = api_.memcpy_async(dst, src, bytes, kind, stream_);
 		if (hrc != kHipSuccess) {
 			std::fprintf(stderr, "Inkling2HipBackend: hipMemcpyAsync(bytes=%zu, kind=%d) failed: %d (%s)\n",
 				     bytes, kind, hrc, err_name(api_, hrc));
@@ -1896,7 +2159,7 @@ private:
 	{
 		if (bytes == 0u)
 			return 0;
-		const hipError_t hrc = api_.hipMemsetAsync(dst, value, bytes, stream_);
+		const hipError_t hrc = api_.memset_async(dst, value, bytes, stream_);
 		if (hrc != kHipSuccess) {
 			std::fprintf(stderr, "Inkling2HipBackend: hipMemsetAsync(bytes=%zu) failed: %d (%s)\n",
 				     bytes, hrc, err_name(api_, hrc));
@@ -2076,13 +2339,25 @@ private:
 		graph_cache_.invalidate_all();
 	}
 
-	int get_kernel(const char *name, hipFunction_t &out)
+	static bool is_cuda_symbol_missing(hipError_t hrc, hipFunction_t fn)
+	{
+		if (hrc == kHipSuccess && !fn)
+			return true;
+		return hrc == -ENOENT || hrc == -EINVAL || hrc == -ENOTSUP || hrc == -EOPNOTSUPP ||
+		       hrc == 1 || hrc == 500;
+	}
+
+	int get_kernel(const char *name, hipFunction_t &out, bool optional = false)
 	{
 		const hipError_t hrc = api_.hipModuleGetFunction(&out, module_, name);
 		if (hrc != kHipSuccess || !out) {
-			std::fprintf(stderr, "Inkling2HipBackend: hipModuleGetFunction('%s') failed: %d (%s)\n",
-				     name, hrc, err_name(api_, hrc));
 			out = nullptr;
+			if (optional && spec_.kind == BackendKind::Cuda && is_cuda_symbol_missing(hrc, out))
+				return -ENOTSUP;
+			std::fprintf(stderr, "%s: %s('%s') failed: %d (%s)\n",
+				     spec_.tag, spec_.sym_module_get_function, name, hrc, err_name(api_, hrc));
+			if (hrc < 0 && hrc != -ENOTSUP)
+				return hrc;
 			return -EINVAL;
 		}
 		return 0;
@@ -2090,7 +2365,12 @@ private:
 
 	static int get_kernel_thunk(void *ctx, const char *name, hipFunction_t &out)
 	{
-		return static_cast<Inkling2HipBackend *>(ctx)->get_kernel(name, out);
+		return static_cast<Inkling2HipBackend *>(ctx)->get_kernel(name, out, false);
+	}
+
+	static int get_optional_kernel_thunk(void *ctx, const char *name, hipFunction_t &out)
+	{
+		return static_cast<Inkling2HipBackend *>(ctx)->get_kernel(name, out, true);
 	}
 
 	static int launch_kernel_thunk(void *ctx,
@@ -2142,12 +2422,14 @@ private:
 		if (extra_ops_ && quant_registry_.register_ops(*extra_ops_, extra_state_) != 0)
 			return -EINVAL;
 		HipQuantDeviceOps dev_ops{};
-		dev_ops.ctx          = this;
-		dev_ops.alloc_upload = &Inkling2HipBackend::alloc_upload_thunk;
-		dev_ops.free_dev     = &Inkling2HipBackend::free_dev_thunk;
-		dev_ops.alloc_dev    = &Inkling2HipBackend::alloc_dev_thunk;
-		if (quant_registry_.load_functions(this, &Inkling2HipBackend::get_kernel_thunk, &dev_ops) != 0)
-			return -EINVAL;
+		dev_ops.ctx             = this;
+		dev_ops.alloc_upload    = &Inkling2HipBackend::alloc_upload_thunk;
+		dev_ops.free_dev        = &Inkling2HipBackend::free_dev_thunk;
+		dev_ops.alloc_dev       = &Inkling2HipBackend::alloc_dev_thunk;
+		dev_ops.get_optional_fn = &Inkling2HipBackend::get_optional_kernel_thunk;
+		const int qrc = quant_registry_.load_functions(this, &Inkling2HipBackend::get_kernel_thunk, &dev_ops);
+		if (qrc != 0)
+			return qrc;
 
 		struct KernelSpec {
 			const char *name;
@@ -2177,8 +2459,9 @@ private:
 			{"scope_steer_apply_row",        &Inkling2HipBackend::fn_scope_steer_},
 		};
 		for (const auto &spec : kSpecs) {
-			if (get_kernel(spec.name, this->*(spec.slot)) != 0)
-				return -EINVAL;
+			const int krc = get_kernel(spec.name, this->*(spec.slot));
+			if (krc != 0)
+				return krc;
 		}
 		return 0;
 	}
@@ -2201,8 +2484,8 @@ private:
 			hipFunction_t &fn = this->*(spec.slot);
 			if (api_.hipModuleGetFunction(&fn, module_, spec.name) != kHipSuccess || !fn) {
 				std::fprintf(stderr,
-					     "Inkling2HipBackend: HSACO has no '%s'; HIP Graph decode capture disabled\n",
-					     spec.name);
+					     "%s: code object has no '%s'; %s decode capture disabled\n",
+					     spec_.tag, spec.name, spec_.graph_label);
 				for (const auto &cleared : kGraphSpecs)
 					this->*(cleared.slot) = nullptr;
 				return false;
@@ -3998,6 +4281,7 @@ private:
 	/* State                                                              */
 	/* ------------------------------------------------------------------ */
 
+	GpuRuntimeSpec spec_;
 	HipApi        api_{};
 	struct macrdna_metal_hip_fns hip_alloc_fns_{};
 	std::string   device_name_;
@@ -4501,6 +4785,17 @@ std::unique_ptr<ComputeBackend> create_inkling2_hip_backend(const std::string &h
 {
 	auto backend = std::make_unique<Inkling2HipBackend>();
 	if (backend->init(hip_lib_path, hsaco_path, extra_ops, extra_state) != 0)
+		return nullptr;
+	return backend;
+}
+
+std::unique_ptr<ComputeBackend> create_inkling2_cuda_backend(const std::string &cuda_lib_path,
+							     const std::string &cubin_path,
+							     const HipQuantOps *extra_ops,
+							     void *extra_state)
+{
+	auto backend = std::make_unique<Inkling2HipBackend>(cuda_runtime_spec());
+	if (backend->init(cuda_lib_path, cubin_path, extra_ops, extra_state) != 0)
 		return nullptr;
 	return backend;
 }

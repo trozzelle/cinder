@@ -410,6 +410,26 @@ __device__ __forceinline__ float dot_quant_row_wave32<GGML_F32>(const float   *x
 	return wave32_sum(sum);
 }
 
+__device__ __forceinline__ void f16_u32_to_f32_pair(uint32_t w, float &f0, float &f1)
+{
+#ifdef __CUDACC__
+	__half2 h2;
+	gpu_memcpy(&h2, &w, sizeof(h2));
+	const float2 p = __half22float2(h2);
+	f0 = p.x;
+	f1 = p.y;
+#else
+	f0 = f16_bits_to_f32(static_cast<uint16_t>(w & 0xFFFFu));
+	f1 = f16_bits_to_f32(static_cast<uint16_t>(w >> 16));
+#endif
+}
+
+__device__ __forceinline__ void bf16_u32_to_f32_pair(uint32_t w, float &f0, float &f1)
+{
+	f0 = __uint_as_float(w << 16);
+	f1 = __uint_as_float(w & 0xFFFF0000u);
+}
+
 template <>
 __device__ __forceinline__ float dot_quant_row_wave32<GGML_F16>(const float   *x,
 								const uint8_t *wr,
@@ -418,7 +438,27 @@ __device__ __forceinline__ float dot_quant_row_wave32<GGML_F16>(const float   *x
 {
 	const uint16_t *wh = reinterpret_cast<const uint16_t *>(wr);
 	float sum = 0.0f;
-	if ((K & 3u) == 0u) {
+	if ((K & 7u) == 0u && ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(wr)) & 15u) == 0u) {
+		const uint32_t K8 = K >> 3;
+		const float4  *x4 = reinterpret_cast<const float4 *>(x);
+		const uint4   *w8 = reinterpret_cast<const uint4 *>(wr);
+		float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+		for (uint32_t i = lane; i < K8; i += 32u) {
+			const uint4  wv = w8[i];
+			const float4 x0 = x4[2u * i];
+			const float4 x1 = x4[2u * i + 1u];
+			float a0, a1, a2, a3, b0, b1, b2, b3;
+			f16_u32_to_f32_pair(wv.x, a0, a1);
+			f16_u32_to_f32_pair(wv.y, a2, a3);
+			f16_u32_to_f32_pair(wv.z, b0, b1);
+			f16_u32_to_f32_pair(wv.w, b2, b3);
+			s0 = fmaf(x0.x, a0, fmaf(x1.x, b0, s0));
+			s1 = fmaf(x0.y, a1, fmaf(x1.y, b1, s1));
+			s2 = fmaf(x0.z, a2, fmaf(x1.z, b2, s2));
+			s3 = fmaf(x0.w, a3, fmaf(x1.w, b3, s3));
+		}
+		sum = (s0 + s1) + (s2 + s3);
+	} else if ((K & 3u) == 0u) {
 		const uint32_t K4 = K >> 2;
 		const float4  *x4 = reinterpret_cast<const float4 *>(x);
 		const ushort4 *w4 = reinterpret_cast<const ushort4 *>(wh);
@@ -447,7 +487,27 @@ __device__ __forceinline__ float dot_quant_row_wave32<GGML_BF16>(const float   *
 {
 	const uint16_t *wb = reinterpret_cast<const uint16_t *>(wr);
 	float sum = 0.0f;
-	if ((K & 3u) == 0u) {
+	if ((K & 7u) == 0u && ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(wr)) & 15u) == 0u) {
+		const uint32_t K8 = K >> 3;
+		const float4  *x4 = reinterpret_cast<const float4 *>(x);
+		const uint4   *w8 = reinterpret_cast<const uint4 *>(wr);
+		float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+		for (uint32_t i = lane; i < K8; i += 32u) {
+			const uint4  wv = w8[i];
+			const float4 x0 = x4[2u * i];
+			const float4 x1 = x4[2u * i + 1u];
+			float a0, a1, a2, a3, b0, b1, b2, b3;
+			bf16_u32_to_f32_pair(wv.x, a0, a1);
+			bf16_u32_to_f32_pair(wv.y, a2, a3);
+			bf16_u32_to_f32_pair(wv.z, b0, b1);
+			bf16_u32_to_f32_pair(wv.w, b2, b3);
+			s0 = fmaf(x0.x, a0, fmaf(x1.x, b0, s0));
+			s1 = fmaf(x0.y, a1, fmaf(x1.y, b1, s1));
+			s2 = fmaf(x0.z, a2, fmaf(x1.z, b2, s2));
+			s3 = fmaf(x0.w, a3, fmaf(x1.w, b3, s3));
+		}
+		sum = (s0 + s1) + (s2 + s3);
+	} else if ((K & 3u) == 0u) {
 		const uint32_t K4 = K >> 2;
 		const float4  *x4 = reinterpret_cast<const float4 *>(x);
 		const ushort4 *w4 = reinterpret_cast<const ushort4 *>(wb);
@@ -466,6 +526,71 @@ __device__ __forceinline__ float dot_quant_row_wave32<GGML_BF16>(const float   *
 			sum = fmaf(x[i], bf16_bits_to_f32(wb[i]), sum);
 	}
 	return wave32_sum(sum);
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void dot_fp16_pair_wave32(const float   *x,
+						     const uint8_t *gr,
+						     const uint8_t *ur,
+						     uint32_t       K,
+						     uint32_t       lane,
+						     float         &g_out,
+						     float         &u_out)
+{
+	if ((K & 7u) == 0u &&
+	    ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(gr) | reinterpret_cast<uintptr_t>(ur)) & 15u) == 0u) {
+		const uint32_t K8 = K >> 3;
+		const float4  *x4 = reinterpret_cast<const float4 *>(x);
+		const uint4   *gw = reinterpret_cast<const uint4 *>(gr);
+		const uint4   *uw = reinterpret_cast<const uint4 *>(ur);
+		float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+		float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+		for (uint32_t i = lane; i < K8; i += 32u) {
+			const float4 x0  = x4[2u * i];
+			const float4 x1  = x4[2u * i + 1u];
+			const uint4  gv  = gw[i];
+			const uint4  uv  = uw[i];
+			float ga0, ga1, ga2, ga3, gb0, gb1, gb2, gb3;
+			float ua0, ua1, ua2, ua3, ub0, ub1, ub2, ub3;
+			if constexpr (IS_BF16) {
+				bf16_u32_to_f32_pair(gv.x, ga0, ga1);
+				bf16_u32_to_f32_pair(gv.y, ga2, ga3);
+				bf16_u32_to_f32_pair(gv.z, gb0, gb1);
+				bf16_u32_to_f32_pair(gv.w, gb2, gb3);
+				bf16_u32_to_f32_pair(uv.x, ua0, ua1);
+				bf16_u32_to_f32_pair(uv.y, ua2, ua3);
+				bf16_u32_to_f32_pair(uv.z, ub0, ub1);
+				bf16_u32_to_f32_pair(uv.w, ub2, ub3);
+			} else {
+				f16_u32_to_f32_pair(gv.x, ga0, ga1);
+				f16_u32_to_f32_pair(gv.y, ga2, ga3);
+				f16_u32_to_f32_pair(gv.z, gb0, gb1);
+				f16_u32_to_f32_pair(gv.w, gb2, gb3);
+				f16_u32_to_f32_pair(uv.x, ua0, ua1);
+				f16_u32_to_f32_pair(uv.y, ua2, ua3);
+				f16_u32_to_f32_pair(uv.z, ub0, ub1);
+				f16_u32_to_f32_pair(uv.w, ub2, ub3);
+			}
+			g0 = fmaf(x0.x, ga0, fmaf(x1.x, gb0, g0));
+			g1 = fmaf(x0.y, ga1, fmaf(x1.y, gb1, g1));
+			g2 = fmaf(x0.z, ga2, fmaf(x1.z, gb2, g2));
+			g3 = fmaf(x0.w, ga3, fmaf(x1.w, gb3, g3));
+			u0 = fmaf(x0.x, ua0, fmaf(x1.x, ub0, u0));
+			u1 = fmaf(x0.y, ua1, fmaf(x1.y, ub1, u1));
+			u2 = fmaf(x0.z, ua2, fmaf(x1.z, ub2, u2));
+			u3 = fmaf(x0.w, ua3, fmaf(x1.w, ub3, u3));
+		}
+		g_out = wave32_sum((g0 + g1) + (g2 + g3));
+		u_out = wave32_sum((u0 + u1) + (u2 + u3));
+		return;
+	}
+	if constexpr (IS_BF16) {
+		g_out = dot_quant_row_wave32<GGML_BF16>(x, gr, K, lane);
+		u_out = dot_quant_row_wave32<GGML_BF16>(x, ur, K, lane);
+	} else {
+		g_out = dot_quant_row_wave32<GGML_F16>(x, gr, K, lane);
+		u_out = dot_quant_row_wave32<GGML_F16>(x, ur, K, lane);
+	}
 }
 
 template <>
@@ -1319,6 +1444,164 @@ extern "C" __global__ __launch_bounds__(128) void matmul_bf16(const float   *X,
 		}
 	}
 }
+
+/* Multi-warp-per-row narrow-R single-token decode (Grid: (R, 1, 1), Block: (128, 1, 1)). */
+template <bool IS_BF16>
+__device__ __forceinline__ void matmul_fp16_narrow_impl(const float   *X,
+							const uint8_t *W,
+							const float   *bias,
+							float         *Y,
+							uint32_t       K,
+							uint32_t       R,
+							uint32_t       row_bytes,
+							uint32_t       has_bias)
+{
+	const uint32_t r = blockIdx.x;
+	if (r >= R)
+		return;
+	const uint32_t tid  = threadIdx.x;
+	const uint32_t warp = tid >> 5;
+	const uint32_t lane = tid & 31u;
+	const uint8_t *wraw = W + static_cast<uint64_t>(r) * static_cast<uint64_t>(row_bytes);
+
+	float sum = 0.0f;
+	if ((K & 7u) == 0u && ((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(wraw)) & 15u) == 0u) {
+		const uint32_t K8 = K >> 3;
+		const float4  *x4 = reinterpret_cast<const float4 *>(X);
+		const uint4   *w8 = reinterpret_cast<const uint4 *>(wraw);
+		float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+		for (uint32_t i = tid; i < K8; i += 128u) {
+			const uint4  wv = w8[i];
+			const float4 x0 = x4[2u * i];
+			const float4 x1 = x4[2u * i + 1u];
+			float a0, a1, a2, a3, b0, b1, b2, b3;
+			if constexpr (IS_BF16) {
+				bf16_u32_to_f32_pair(wv.x, a0, a1);
+				bf16_u32_to_f32_pair(wv.y, a2, a3);
+				bf16_u32_to_f32_pair(wv.z, b0, b1);
+				bf16_u32_to_f32_pair(wv.w, b2, b3);
+			} else {
+				f16_u32_to_f32_pair(wv.x, a0, a1);
+				f16_u32_to_f32_pair(wv.y, a2, a3);
+				f16_u32_to_f32_pair(wv.z, b0, b1);
+				f16_u32_to_f32_pair(wv.w, b2, b3);
+			}
+			s0 = fmaf(x0.x, a0, fmaf(x1.x, b0, s0));
+			s1 = fmaf(x0.y, a1, fmaf(x1.y, b1, s1));
+			s2 = fmaf(x0.z, a2, fmaf(x1.z, b2, s2));
+			s3 = fmaf(x0.w, a3, fmaf(x1.w, b3, s3));
+		}
+		sum = (s0 + s1) + (s2 + s3);
+	} else {
+		const uint16_t *w16 = reinterpret_cast<const uint16_t *>(wraw);
+		for (uint32_t i = tid; i < K; i += 128u) {
+			const float wv = IS_BF16 ? bf16_bits_to_f32(w16[i]) : f16_bits_to_f32(w16[i]);
+			sum = fmaf(X[i], wv, sum);
+		}
+	}
+
+	sum = wave32_sum(sum);
+	__shared__ float sh_warp[4];
+	if (lane == 0u)
+		sh_warp[warp] = sum;
+	__syncthreads();
+	if (tid == 0u) {
+		float total = (sh_warp[0] + sh_warp[1]) + (sh_warp[2] + sh_warp[3]);
+		if (has_bias != 0u)
+			total += bias[r];
+		Y[r] = total;
+	}
+}
+
+extern "C" __global__ __launch_bounds__(128) void matmul_f16_narrow(const float   *X,
+								    const uint8_t *W,
+								    const float   *bias,
+								    float         *Y,
+								    uint32_t       n_tokens,
+								    uint32_t       K,
+								    uint32_t       R,
+								    uint32_t       row_bytes,
+								    uint32_t       has_bias)
+{
+	(void)n_tokens;
+	matmul_fp16_narrow_impl<false>(X, W, bias, Y, K, R, row_bytes, has_bias);
+}
+
+extern "C" __global__ __launch_bounds__(128) void matmul_bf16_narrow(const float   *X,
+								     const uint8_t *W,
+								     const float   *bias,
+								     float         *Y,
+								     uint32_t       n_tokens,
+								     uint32_t       K,
+								     uint32_t       R,
+								     uint32_t       row_bytes,
+								     uint32_t       has_bias)
+{
+	(void)n_tokens;
+	matmul_fp16_narrow_impl<true>(X, W, bias, Y, K, R, row_bytes, has_bias);
+}
+
+/* Fused dense gate + up + SwiGLU decode (Grid: (ceil(R / 4), n_tokens, 1), Block: (128, 1, 1)). */
+template <uint32_t QTYPE>
+__device__ __forceinline__ void matmul_gate_up_swiglu_impl(const float   *X,
+							   const uint8_t *gate_w,
+							   const uint8_t *up_w,
+							   float         *Y,
+							   uint32_t       n_tokens,
+							   uint32_t       K,
+							   uint32_t       R,
+							   uint32_t       gate_row_bytes,
+							   uint32_t       up_row_bytes)
+{
+	const uint32_t warp    = threadIdx.x >> 5;
+	const uint32_t lane    = threadIdx.x & 31u;
+	const uint32_t n_warps = blockDim.x >> 5;
+	const uint32_t r       = blockIdx.x * n_warps + warp;
+	const uint32_t t       = blockIdx.y;
+	if (r >= R || t >= n_tokens)
+		return;
+
+	const float   *xt   = X + static_cast<uint64_t>(t) * static_cast<uint64_t>(K);
+	const uint8_t *grow = gate_w + static_cast<uint64_t>(r) * static_cast<uint64_t>(gate_row_bytes);
+	const uint8_t *urow = up_w   + static_cast<uint64_t>(r) * static_cast<uint64_t>(up_row_bytes);
+
+	float g, u;
+	if constexpr (QTYPE == GGML_BF16) {
+		dot_fp16_pair_wave32<true>(xt, grow, urow, K, lane, g, u);
+	} else if constexpr (QTYPE == GGML_F16) {
+		dot_fp16_pair_wave32<false>(xt, grow, urow, K, lane, g, u);
+	} else {
+		g = dot_quant_row_wave32<QTYPE>(xt, grow, K, lane);
+		u = dot_quant_row_wave32<QTYPE>(xt, urow, K, lane);
+	}
+	if (lane == 0u)
+		Y[static_cast<uint64_t>(t) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = silu_f32(g) * u;
+}
+
+#define DEFINE_MATMUL_GATE_UP_SWIGLU_HIP(NAME, QTYPE)                               \
+extern "C" __global__ __launch_bounds__(128) void NAME(const float   *X,            \
+						       const uint8_t *gate_w,       \
+						       const uint8_t *up_w,         \
+						       float         *Y,            \
+						       uint32_t       n_tokens,     \
+						       uint32_t       K,            \
+						       uint32_t       R,            \
+						       uint32_t       gate_row_bytes,\
+						       uint32_t       up_row_bytes) \
+{                                                                                   \
+	matmul_gate_up_swiglu_impl<QTYPE>(X, gate_w, up_w, Y, n_tokens, K, R,       \
+					  gate_row_bytes, up_row_bytes);            \
+}
+
+DEFINE_MATMUL_GATE_UP_SWIGLU_HIP(matmul_gate_up_swiglu_f32,  GGML_F32)
+DEFINE_MATMUL_GATE_UP_SWIGLU_HIP(matmul_gate_up_swiglu_f16,  GGML_F16)
+DEFINE_MATMUL_GATE_UP_SWIGLU_HIP(matmul_gate_up_swiglu_bf16, GGML_BF16)
+DEFINE_MATMUL_GATE_UP_SWIGLU_HIP(matmul_gate_up_swiglu_q4_0, GGML_Q4_0)
+DEFINE_MATMUL_GATE_UP_SWIGLU_HIP(matmul_gate_up_swiglu_q8_0, GGML_Q8_0)
+DEFINE_MATMUL_GATE_UP_SWIGLU_HIP(matmul_gate_up_swiglu_q4_k, GGML_Q4_K)
+DEFINE_MATMUL_GATE_UP_SWIGLU_HIP(matmul_gate_up_swiglu_q6_k, GGML_Q6_K)
+
+#undef DEFINE_MATMUL_GATE_UP_SWIGLU_HIP
 
 extern "C" __global__ __launch_bounds__(128) void matmul_q4_0(const float   *X,
 				       const uint8_t *W,
@@ -2191,8 +2474,15 @@ __device__ __forceinline__ void moe_gate_up_swiglu_impl(const float   *X,
 	const uint8_t *urow = up_w + up_base_offset + static_cast<uint64_t>(le) * up_exp_stride +
 			      static_cast<uint64_t>(r) * static_cast<uint64_t>(up_row_bytes);
 
-	const float g = dot_quant_row_wave32<QTYPE>(xt, grow, d_model, lane);
-	const float u = dot_quant_row_wave32<QTYPE>(xt, urow, d_model, lane);
+	float g, u;
+	if constexpr (QTYPE == GGML_BF16) {
+		dot_fp16_pair_wave32<true>(xt, grow, urow, d_model, lane, g, u);
+	} else if constexpr (QTYPE == GGML_F16) {
+		dot_fp16_pair_wave32<false>(xt, grow, urow, d_model, lane, g, u);
+	} else {
+		g = dot_quant_row_wave32<QTYPE>(xt, grow, d_model, lane);
+		u = dot_quant_row_wave32<QTYPE>(xt, urow, d_model, lane);
+	}
 	if (lane == 0u)
 		moe_act[static_cast<uint64_t>(tk) * static_cast<uint64_t>(d_ff_exp) + static_cast<uint64_t>(r)] =
 			silu_f32(g) * u;
@@ -2487,11 +2777,11 @@ DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_iq4_xs,  GGML_IQ4_XS)
 
 template <uint32_t QTYPE>
 struct GgmlWmmaElem {
-	typedef _Float16 type;
+	typedef gpu_f16 type;
 };
 template <>
 struct GgmlWmmaElem<GGML_BF16> {
-	typedef __bf16 type;
+	typedef gpu_bf16 type;
 };
 
 /* 16 consecutive u16 elements at p, of which `avail` are valid; the rest read as 0. */
@@ -2851,15 +3141,12 @@ __device__ __forceinline__ void ggml_wmma_epilogue_situ_store(float       *Out,
 	const uint32_t wn = wave & 1u;
 #pragma unroll
 	for (uint32_t fi = 0u; fi < 2u; fi++) {
-#pragma unroll
 		for (uint32_t fj = 0u; fj < 2u; fj++) {
-			const uint32_t col = n0 + wn * 32u + fj * 16u + wmma_c_col(lane);
-			if (col >= n_valid)
-				continue;
 #pragma unroll
 			for (uint32_t e = 0u; e < 8u; e++) {
+				const uint32_t col = n0 + wn * 32u + fj * 16u + wmma_c_col(lane, e);
 				const uint32_t row = wm * 32u + fi * 16u + wmma_c_row(lane, e);
-				if (row < rows_valid) {
+				if (col < n_valid && row < rows_valid) {
 					const float g = cg[fi][fj][e] * expert_scale;
 					const float u = cu[fi][fj][e] * expert_scale;
 					const float a = beta * tanhf(g / beta) * sigmoid_f32(g);

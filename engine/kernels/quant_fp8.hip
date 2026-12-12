@@ -514,7 +514,7 @@ extern "C" __global__ __launch_bounds__(128) void moe_down_weighted_reduce_fp8(
  * row_off + n0 + row (row_off = d_ff_exp selects the up half of a fused gate+up tensor). Tiled2D
  * scales are resolved per (row, k / tile_k), so any tile_r / tile_k / tile_row_phase is exact.
  */
-__device__ __forceinline__ void fp8_wmma_load_b_tile_f16(_Float16      *sh_B,
+__device__ __forceinline__ void fp8_wmma_load_b_tile_f16(gpu_f16       *sh_B,
 							 const uint8_t *W,
 							 const uint8_t *scales,
 							 uint32_t       scale_dtype,
@@ -533,11 +533,11 @@ __device__ __forceinline__ void fp8_wmma_load_b_tile_f16(_Float16      *sh_B,
 {
 	const uint32_t row = tid >> 1;
 	const uint32_t kh  = tid & 1u;
-	_Float16      *dst = sh_B + row * WMMA_LDS + kh * 16u;
+	gpu_f16       *dst = sh_B + row * WMMA_LDS + kh * 16u;
 	const uint32_t n   = n0 + row;
 	const uint32_t kb  = k0 + kh * 16u;
 	if (n >= n_valid || kb >= K) {
-		wmma_zero16<_Float16>(dst);
+		wmma_zero16<gpu_f16>(dst);
 		return;
 	}
 	const uint32_t wrow  = n + row_off;
@@ -568,9 +568,10 @@ __device__ __forceinline__ void fp8_wmma_load_b_tile_f16(_Float16      *sh_B,
 		}
 		v[e] = fp8_e4m3fn_to_f32(wr[k]) * sc;
 	}
-	wmma_store_f32x16<_Float16>(dst, v);
+	wmma_store_f32x16<gpu_f16>(dst, v);
 }
 
+#if CINDER_HAS_NATIVE_FP8_WMMA
 /*
  * Native FP8 weight tile: raw E4M3FN bytes of B[n0 .. n0 + 64) x [k0, k0 + 32) as
  * sh_B8[64][WMMA_LDS]; bytes with k >= k_end (end of the scale block or of K) are zero (+0).
@@ -606,7 +607,7 @@ __device__ __forceinline__ void fp8_wmma_load_b_tile_fp8(uint8_t       *sh_B8,
 			}
 		}
 	}
-	__builtin_memcpy(sh_B8 + row * WMMA_LDS + kh * 16u, pk, sizeof(pk));
+	gpu_memcpy(sh_B8 + row * WMMA_LDS + kh * 16u, pk, sizeof(pk));
 }
 
 __device__ __forceinline__ uint32_t fp8_wmma_gcd(uint32_t a, uint32_t b)
@@ -680,7 +681,7 @@ __device__ __forceinline__ void fp8_wmma_col_scales(float         (&sw)[2],
 	const uint32_t wn = wave & 1u;
 #pragma unroll
 	for (uint32_t fj = 0u; fj < 2u; fj++) {
-		const uint32_t n = n0 + wn * 32u + fj * 16u + wmma_c_col(lane);
+		const uint32_t n = n0 + wn * 32u + fj * 16u + wmma_c_col(lane, 0u);
 		sw[fj]           = (n < n_valid)
 				   ? fp8_load_scale(scales, scale_dtype, scale_layout, n + row_off, blk,
 						    scale_row_elems, tile_r, tile_row_phase)
@@ -812,6 +813,7 @@ __device__ __forceinline__ void matmul_fp8_wmma_fp8_impl(const float   *X,
 	hip_wmma_epilogue_store(Y + static_cast<uint64_t>(m0) * R, R, bias, has_bias, c_total, rows_valid,
 				n0, R, wave, lane);
 }
+#endif /* CINDER_HAS_NATIVE_FP8_WMMA */
 
 __device__ __forceinline__ void matmul_fp8_wmma_f16_impl(const float   *X,
 							 const uint8_t *W,
@@ -835,9 +837,9 @@ __device__ __forceinline__ void matmul_fp8_wmma_f16_impl(const float   *X,
 	if (n0 >= R || m0 >= n_tokens)
 		return;
 	const uint32_t rows_valid = (n_tokens - m0 < WMMA_BM) ? (n_tokens - m0) : WMMA_BM;
-	hip_wmma_gemm_block<_Float16>(X + static_cast<uint64_t>(m0) * K, rows_valid, K,
-				      Y + static_cast<uint64_t>(m0) * R, R, bias, has_bias, n0, R,
-				      [&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+	hip_wmma_gemm_block<gpu_f16>(X + static_cast<uint64_t>(m0) * K, rows_valid, K,
+				     Y + static_cast<uint64_t>(m0) * R, R, bias, has_bias, n0, R,
+				     [&](gpu_f16 *sh_B, uint32_t k0, uint32_t tid) {
 					      fp8_wmma_load_b_tile_f16(sh_B, W, scales, scale_dtype,
 								       scale_layout, w_row_bytes, tile_r,
 								       tile_k, scale_row_elems,
@@ -845,6 +847,7 @@ __device__ __forceinline__ void matmul_fp8_wmma_f16_impl(const float   *X,
 				      });
 }
 
+#if CINDER_HAS_NATIVE_FP8_WMMA
 __device__ __forceinline__ void moe_grouped_gate_up_fp8_wmma_fp8_impl(const float      *sorted_x,
 								      const uint8_t    *g_w,
 								      const uint8_t    *g_s,
@@ -980,6 +983,7 @@ __device__ __forceinline__ void moe_grouped_gate_up_fp8_wmma_fp8_impl(const floa
 	hip_wmma_epilogue_swiglu_store(sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp, d_ff_exp,
 				       cg_total, cu_total, rows_valid, n0, d_ff_exp, wave, lane);
 }
+#endif /* CINDER_HAS_NATIVE_FP8_WMMA */
 
 __device__ __forceinline__ void moe_grouped_gate_up_fp8_wmma_f16_impl(const float      *sorted_x,
 								      const uint8_t    *g_w,
@@ -1021,21 +1025,22 @@ __device__ __forceinline__ void moe_grouped_gate_up_fp8_wmma_f16_impl(const floa
 	const uint8_t *uw        = u_w + le * u_w_exp_stride;
 	const uint8_t *us        = u_s + le * u_s_exp_stride;
 	const uint32_t u_row_off = (fused_gate_up != 0u) ? d_ff_exp : 0u;
-	hip_wmma_gemm2_swiglu_block<_Float16>(
+	hip_wmma_gemm2_swiglu_block<gpu_f16>(
 		sorted_x + static_cast<uint64_t>(tile.m_start) * d_model, tile.m_len, d_model,
 		sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp, d_ff_exp, n0, d_ff_exp,
-		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+		[&](gpu_f16 *sh_B, uint32_t k0, uint32_t tid) {
 			fp8_wmma_load_b_tile_f16(sh_B, gw, gs, g_scale_dtype, g_scale_layout, g_w_row_bytes,
 						 g_tile_r, g_tile_k, g_scale_row_elems, 0u, 0u, n0,
 						 d_ff_exp, k0, d_model, tid);
 		},
-		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+		[&](gpu_f16 *sh_B, uint32_t k0, uint32_t tid) {
 			fp8_wmma_load_b_tile_f16(sh_B, uw, us, u_scale_dtype, u_scale_layout, u_w_row_bytes,
 						 u_tile_r, u_tile_k, u_scale_row_elems, 0u, u_row_off, n0,
 						 d_ff_exp, k0, d_model, tid);
 		});
 }
 
+#if CINDER_HAS_NATIVE_FP8_WMMA
 __device__ __forceinline__ void moe_grouped_down_fp8_wmma_fp8_impl(const float      *sorted_act,
 								   const uint8_t    *d_w,
 								   const uint8_t    *d_s,
@@ -1133,6 +1138,7 @@ __device__ __forceinline__ void moe_grouped_down_fp8_wmma_fp8_impl(const float  
 	hip_wmma_epilogue_store(sorted_out + static_cast<uint64_t>(tile.m_start) * d_model, d_model, nullptr,
 				0u, c_total, rows_valid, n0, d_model, wave, lane);
 }
+#endif /* CINDER_HAS_NATIVE_FP8_WMMA */
 
 __device__ __forceinline__ void moe_grouped_down_fp8_wmma_f16_impl(const float      *sorted_act,
 								   const uint8_t    *d_w,
@@ -1160,11 +1166,11 @@ __device__ __forceinline__ void moe_grouped_down_fp8_wmma_f16_impl(const float  
 	const uint64_t le = static_cast<uint64_t>(tile.local_exp);
 	const uint8_t *dw = d_w + le * w_exp_stride;
 	const uint8_t *ds = d_s + le * s_exp_stride;
-	hip_wmma_gemm_block<_Float16>(
+	hip_wmma_gemm_block<gpu_f16>(
 		sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp, tile.m_len, d_ff_exp,
 		sorted_out + static_cast<uint64_t>(tile.m_start) * d_model, d_model, nullptr, 0u, n0,
 		d_model,
-		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+		[&](gpu_f16 *sh_B, uint32_t k0, uint32_t tid) {
 			fp8_wmma_load_b_tile_f16(sh_B, dw, ds, scale_dtype, scale_layout, w_row_bytes, tile_r,
 						 tile_k, scale_row_elems, 0u, 0u, n0, d_model, k0, d_ff_exp,
 						 tid);
@@ -1252,11 +1258,17 @@ extern "C" __global__ __launch_bounds__(128) void NAME(const float      *sorted_
 	     w_exp_stride, s_exp_stride);                                                   \
 }
 
+#if CINDER_HAS_NATIVE_FP8_WMMA
 DEFINE_FP8_WMMA_MATMUL_HIP(matmul_fp8_wmma_fp8, matmul_fp8_wmma_fp8_impl)
+#endif
 DEFINE_FP8_WMMA_MATMUL_HIP(matmul_fp8_wmma_f16, matmul_fp8_wmma_f16_impl)
+#if CINDER_HAS_NATIVE_FP8_WMMA
 DEFINE_FP8_WMMA_GATE_UP_HIP(moe_grouped_gate_up_swiglu_fp8_wmma_fp8, moe_grouped_gate_up_fp8_wmma_fp8_impl)
+#endif
 DEFINE_FP8_WMMA_GATE_UP_HIP(moe_grouped_gate_up_swiglu_fp8_wmma_f16, moe_grouped_gate_up_fp8_wmma_f16_impl)
+#if CINDER_HAS_NATIVE_FP8_WMMA
 DEFINE_FP8_WMMA_DOWN_HIP(moe_grouped_down_fp8_wmma_fp8, moe_grouped_down_fp8_wmma_fp8_impl)
+#endif
 DEFINE_FP8_WMMA_DOWN_HIP(moe_grouped_down_fp8_wmma_f16, moe_grouped_down_fp8_wmma_f16_impl)
 
 #undef DEFINE_FP8_WMMA_MATMUL_HIP

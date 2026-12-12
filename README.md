@@ -119,7 +119,7 @@ The server listens on localhost without authentication by default. For LAN acces
 
 In Metal-only mode (`--mode single-metal`), Cinder talks directly to Metal and does not need `macrdnad` or an eGPU. With an AMD R9700 attached over Thunderbolt 5, [`macrdna`](https://github.com/trozzelle/macrdna) runs upstream Linux `amdgpu` and `amdkfd` in userspace (`macrdnad`) and shares `16 KiB`-aligned `MAP_SHARED` DART slabs directly with Metal (`MTLBuffer`) via `libmacrdna_metal.dylib` without host staging copies.
 
-> **Current eGPU compatibility:** Metal-only inference works on any Apple Silicon Mac. Today, eGPU and heterogeneous dual-GPU inference (both split execution across combined memory and disaggregated prefill/decode or speculative decoding) is supported with an **AMD Radeon AI PRO R9700 (`gfx1201`)** paired with an Apple Silicon Mac via `macrdna`.
+> **Current eGPU compatibility:** Metal-only inference works on any Apple Silicon Mac. Today, eGPU and heterogeneous dual-GPU inference (both split execution across combined memory and disaggregated prefill/decode or speculative decoding) is supported with an **AMD Radeon AI PRO R9700 (`gfx1201`)** paired with an Apple Silicon Mac via [`macrdna`](https://github.com/trozzelle/macrdna). Single-GPU NVIDIA CUDA inference (`--mode single-cuda`) is also supported on an **NVIDIA GeForce RTX 3090 (`sm_86`)** over Thunderbolt 5 via [`macnv`](https://github.com/trozzelle/macnv) (see [docs/HARDWARE.md](docs/HARDWARE.md)). Broader AMD RDNA and NVIDIA GPU support is planned.
 
 ```sh
 macrdna setup    # Set up unmodified Apple-signed TinyGPU.app and macrdnad
@@ -134,6 +134,7 @@ Choose single-GPU or dual-GPU execution with `--mode`:
 | --- | --- | --- |
 | `single-metal` | Apple Silicon | Default on any Mac; no eGPU required |
 | `single-hip` | AMD R9700 | Models fitting in 32 GB GDDR6 with HIP Graph decode |
+| `single-cuda` | NVIDIA RTX 3090 | Models fitting in 24 GB GDDR6X with Ampere Tensor Cores & CUDA Graph decode |
 | `layer-split` | Metal + R9700 | Models larger than one GPU's memory (auto VRAM-aware split) |
 | `expert-split` | Metal + R9700 | MoE models with shared trunk on Metal and routed experts on R9700 |
 | `prefill-decode` | Metal + R9700 | Disaggregated prompt prefill and token decode across both GPUs |
@@ -169,7 +170,7 @@ Driver management, power/fan tuning, multi-device GPU scheduling (`macrdna gpu`)
 
 ### Weight formats
 
-All formats load natively across CPU, Metal 4, and R9700 HIP 7 with no boot-time repacking:
+All formats load natively across CPU, Metal 4, R9700 HIP 7, and RTX 3090 CUDA with no boot-time repacking:
 
 | Format | Details |
 | --- | --- |
@@ -187,7 +188,7 @@ Common `cinder serve` options (run `cinder serve --help` or see [docs/SERVER.md]
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `--mode <mode>` | `single-metal` | Execution mode (`auto`, `single-metal`, `single-hip`, `layer-split`, `expert-split`, `prefill-decode`, `speculative`, `single-cpu`) |
+| `--mode <mode>` | `single-metal` | Execution mode (`auto`, `single-metal`, `single-hip`, `single-cuda`, `layer-split`, `expert-split`, `prefill-decode`, `speculative`, `single-cpu`) |
 | `--auto-policy <policy>` | `hip-first` | Auto placement policy (`hip-first`, `metal-first`, `unified-first`, `metal-only`) |
 | `--idle-release <dur>` | `off` | Release model memory into `dormant` state after inactivity (`90s`, `10m`, `1.5h`); transparently reloads on next request |
 | `--context-len <N>` | `4096` | KV cache context window per sequence (`auto` / `0` sizes to available budget and fails to start if nothing fits) |
@@ -215,7 +216,7 @@ Supports live token telemetry (`X-Scope-Trace`), logit-lens and J-lens decoding,
 
 - [Server & HTTP API](docs/SERVER.md) — endpoints, multi-model router (`cinder serve --router`), idle memory release, auth/CORS, tool calling, JSON Schema subset, and `llama-swap` configuration.
 - [CLI & operations](docs/CLI.md) — `cinder` commands (`pull`, `models`, `info`, `chat`, `infer`, `serve`, `scope`, `doctor`, `service`, `logs`), auto-fit placement, kernel tuning, and `launchd` services.
-- [Hardware & transport](docs/HARDWARE.md) — Thunderbolt 5 limits, R9700 profile, dock notes, and `macrdna` transport boundary.
+- [Hardware & transport](docs/HARDWARE.md) — Thunderbolt 5 limits, AMD R9700 and NVIDIA RTX 3090 profiles, dock notes, and `macrdna` / `macnv` transport boundaries.
 - [Cinder Scope](docs/SCOPE.md) — `/scope/api/*` reference, CLI, offline fitting/calibration jobs, and security invariants.
 - [Architecture](docs/DESIGN.md) · [ADRs](docs/adr/) — internal design of the dual-GPU inference engine, `macrdna` integration, and weight-format encapsulation.
 - [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [AGENTS.md](AGENTS.md) · [CONTEXT.md](CONTEXT.md) — building from source, tests, coding-agent conventions, and disclosure policy.

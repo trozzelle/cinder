@@ -13,13 +13,13 @@ Prebuilt Cinder binary distributions (`cinder-<version>-macos-arm64.tar.gz`) inc
 
 ---
 
-## 2. External Dependency: `macrdna` (Not Bundled in Cinder Release Tarballs)
+## 2. External Dependencies: `macrdna` & `macnv` (Not Bundled in Cinder Release Tarballs)
 
-Cinder depends on [`trozzelle/macrdna`](https://github.com/trozzelle/macrdna) as an external runtime and build SDK:
+Cinder depends on external GPU runtime SDKs installed separately from Cinder release tarballs:
 
-- **Shared Metal fabric:** `cinder-infer` and `cinder-serve` link dynamically against `macrdna`'s `libmacrdna_metal.dylib` (`@rpath/libmacrdna_metal.dylib`).
-- **AMD R9700 HIP 7 execution:** When running HIP or dual-GPU topologies, Cinder loads `libamdhip64.dylib` from `macrdna` at runtime and queries `macrdnad` via `macrdna-stat --json`.
-- **Separate licensing:** `macrdna` (including `macrdnad`, `libamdhip64.dylib`, AMD GPU microcode firmware, and unmodified Apple-signed `TinyGPU.app`) is installed and distributed separately under its own licenses and binary distribution notices. Cinder release tarballs do **not** bundle `macrdna` binaries, GPL kernel drivers, or AMD firmware blobs.
+- **[`trozzelle/macrdna`](https://github.com/trozzelle/macrdna) (AMD RDNA 4 / shared Metal fabric):** `cinder-infer` and `cinder-serve` link dynamically against `libmacrdna_metal.dylib` (`@rpath/libmacrdna_metal.dylib`), load `libamdhip64.dylib` dynamically for AMD R9700 HIP 7 / dual-GPU topologies, and query `macrdnad` via `macrdna-stat --json`.
+- **[`trozzelle/macnv`](https://github.com/trozzelle/macnv) (optional NVIDIA CUDA backend):** When running `--mode single-cuda`, Cinder loads `libcuda.dylib` from `macnv` dynamically at runtime and compiles `.cubin` kernel objects with `macnv-nvcc`.
+- **Separate licensing:** `macrdna` (`macrdnad`, `libamdhip64.dylib`, AMD GPU firmware), `macnv` (`macnvd`, `libcuda.dylib`, `macnv-nvcc`, NVIDIA GSP firmware), and unmodified Apple-signed `TinyGPU.app` are installed and distributed separately under their own licenses and binary distribution notices. Cinder release tarballs do **not** bundle GPU daemon binaries, GPL kernel drivers, or GPU firmware blobs.
 
 ---
 

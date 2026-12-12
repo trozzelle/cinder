@@ -10,10 +10,161 @@
 #ifndef CINDER_HIP_COMMON_HIP
 #define CINDER_HIP_COMMON_HIP
 
+#ifdef __CUDACC__
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+
+/* Native FP8 m16n8k16 WMMA is HIP/gfx1201-only for now; CUDA routes FP8 through *_wmma_f16. */
+#define CINDER_HAS_NATIVE_FP8_WMMA 0
+
+using gpu_f16  = __half;
+using gpu_bf16 = __nv_bfloat16;
+
+#define gpu_memcpy memcpy
+
+__device__ __forceinline__ gpu_f16 gpu_f16_from_f32(float v)
+{
+	return __float2half_rn(v);
+}
+
+__device__ __forceinline__ float gpu_f16_to_f32(gpu_f16 h)
+{
+	return __half2float(h);
+}
+
+__device__ __forceinline__ gpu_f16 gpu_f16_from_bits(uint16_t b)
+{
+	return __ushort_as_half(b);
+}
+
+/*
+ * Work around a ptxas 12.8 codegen bug where cvt.rn.{f16,bf16}.f32 feeding a
+ * byte store (st.global.u8, e.g. write_u16_le) is miscompiled into
+ * F2I.U8.F16.TRUNC.NTZ (numeric float-to-u8 truncation) instead of storing the
+ * low 8 raw bits. A mov.b16 barrier breaks ptxas's float-type tracking with
+ * zero extra SASS instructions.
+ */
+__device__ __forceinline__ uint16_t gpu_f16_to_bits(gpu_f16 h)
+{
+	uint16_t bits;
+	asm("mov.b16 %0, %1;" : "=h"(bits) : "h"(__half_as_ushort(h)));
+	return bits;
+}
+
+__device__ __forceinline__ gpu_f16 gpu_f16_add(gpu_f16 a, gpu_f16 b)
+{
+	return __hadd(a, b);
+}
+
+__device__ __forceinline__ gpu_bf16 gpu_bf16_from_f32(float v)
+{
+	return __float2bfloat16(v);
+}
+
+__device__ __forceinline__ uint16_t gpu_bf16_to_bits(gpu_bf16 h)
+{
+	uint16_t bits;
+	asm("mov.b16 %0, %1;" : "=h"(bits) : "h"(__bfloat16_as_ushort(h)));
+	return bits;
+}
+
+__device__ __forceinline__ gpu_bf16 gpu_bf16_from_bits(uint16_t b)
+{
+	return __ushort_as_bfloat16(b);
+}
+
+template <typename T>
+__device__ __forceinline__ T gpu_shfl(T v, int src)
+{
+	return __shfl_sync(0xffffffffu, v, src, 32);
+}
+
+template <typename T>
+__device__ __forceinline__ T gpu_shfl_down(T v, int delta)
+{
+	return __shfl_down_sync(0xffffffffu, v, delta, 32);
+}
+
+template <typename T>
+__device__ __forceinline__ T gpu_shfl_xor(T v, int mask)
+{
+	return __shfl_xor_sync(0xffffffffu, v, mask, 32);
+}
+#else
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <math.h>
 #include <stdint.h>
+
+#define CINDER_HAS_NATIVE_FP8_WMMA 1
+
+using gpu_f16  = _Float16;
+using gpu_bf16 = __bf16;
+
+#define gpu_memcpy __builtin_memcpy
+
+__device__ __forceinline__ gpu_f16 gpu_f16_from_f32(float v)
+{
+	return static_cast<_Float16>(v);
+}
+
+__device__ __forceinline__ float gpu_f16_to_f32(gpu_f16 h)
+{
+	return static_cast<float>(h);
+}
+
+__device__ __forceinline__ gpu_f16 gpu_f16_from_bits(uint16_t b)
+{
+	return __builtin_bit_cast(_Float16, b);
+}
+
+__device__ __forceinline__ uint16_t gpu_f16_to_bits(gpu_f16 h)
+{
+	return __builtin_bit_cast(uint16_t, h);
+}
+
+__device__ __forceinline__ gpu_f16 gpu_f16_add(gpu_f16 a, gpu_f16 b)
+{
+	return a + b;
+}
+
+__device__ __forceinline__ gpu_bf16 gpu_bf16_from_f32(float v)
+{
+	return static_cast<__bf16>(v);
+}
+
+__device__ __forceinline__ uint16_t gpu_bf16_to_bits(gpu_bf16 h)
+{
+	return __builtin_bit_cast(uint16_t, h);
+}
+
+__device__ __forceinline__ gpu_bf16 gpu_bf16_from_bits(uint16_t b)
+{
+	return __builtin_bit_cast(__bf16, b);
+}
+
+template <typename T>
+__device__ __forceinline__ T gpu_shfl(T v, int src)
+{
+	return __shfl(v, src, 32);
+}
+
+template <typename T>
+__device__ __forceinline__ T gpu_shfl_down(T v, int delta)
+{
+	return __shfl_down(v, delta, 32);
+}
+
+template <typename T>
+__device__ __forceinline__ T gpu_shfl_xor(T v, int mask)
+{
+	return __shfl_xor(v, mask, 32);
+}
+#endif
 
 /* -------------------------------------------------------------------------- */
 /* GGML type ID constants & PlaneDtype scalar tags                            */
@@ -60,7 +211,11 @@ __device__ __forceinline__ float f16_bits_to_f32(uint16_t bits)
 
 __device__ __forceinline__ uint16_t f32_to_f16_bits(float v)
 {
+#ifdef __CUDACC__
+	return gpu_f16_to_bits(__float2half_rn(v));
+#else
 	return __half_as_ushort(__float2half_rn(v));
+#endif
 }
 
 __device__ __forceinline__ float bf16_bits_to_f32(uint16_t bits)
@@ -166,11 +321,11 @@ __device__ __forceinline__ float softplus_f32(float x)
 /* Wave32 reduction: valid in lane 0 */
 __device__ __forceinline__ float wave32_sum(float v)
 {
-	v += __shfl_down(v, 16, 32);
-	v += __shfl_down(v,  8, 32);
-	v += __shfl_down(v,  4, 32);
-	v += __shfl_down(v,  2, 32);
-	v += __shfl_down(v,  1, 32);
+	v += gpu_shfl_down(v, 16);
+	v += gpu_shfl_down(v,  8);
+	v += gpu_shfl_down(v,  4);
+	v += gpu_shfl_down(v,  2);
+	v += gpu_shfl_down(v,  1);
 	return v;
 }
 
@@ -178,42 +333,42 @@ __device__ __forceinline__ float wave32_sum(float v)
 __device__ __forceinline__ float wave32_sum_all(float v)
 {
 	v = wave32_sum(v);
-	return __shfl(v, 0, 32);
+	return gpu_shfl(v, 0);
 }
 
-/* Wave32 4-lane butterfly reduction (lanes 4*r + 0..3 sum into all 4 lanes via __shfl_xor) */
+/* Wave32 4-lane butterfly reduction (lanes 4*r + 0..3 sum into all 4 lanes via gpu_shfl_xor) */
 __device__ __forceinline__ float wave32_sum4(float v)
 {
-	v += __shfl_xor(v, 2, 32);
-	v += __shfl_xor(v, 1, 32);
+	v += gpu_shfl_xor(v, 2);
+	v += gpu_shfl_xor(v, 1);
 	return v;
 }
 
-/* Wave32 butterfly reduction via __shfl_xor (all 32 lanes receive the sum) */
+/* Wave32 butterfly reduction via gpu_shfl_xor (all 32 lanes receive the sum) */
 __device__ __forceinline__ float warp_sum_32(float v)
 {
-	v += __shfl_xor(v, 16, 32);
-	v += __shfl_xor(v,  8, 32);
-	v += __shfl_xor(v,  4, 32);
-	v += __shfl_xor(v,  2, 32);
-	v += __shfl_xor(v,  1, 32);
+	v += gpu_shfl_xor(v, 16);
+	v += gpu_shfl_xor(v,  8);
+	v += gpu_shfl_xor(v,  4);
+	v += gpu_shfl_xor(v,  2);
+	v += gpu_shfl_xor(v,  1);
 	return v;
 }
 
 /* Wave32 max: valid in lane 0 */
 __device__ __forceinline__ float wave32_max(float v)
 {
-	v = fmaxf(v, __shfl_down(v, 16, 32));
-	v = fmaxf(v, __shfl_down(v,  8, 32));
-	v = fmaxf(v, __shfl_down(v,  4, 32));
-	v = fmaxf(v, __shfl_down(v,  2, 32));
-	v = fmaxf(v, __shfl_down(v,  1, 32));
+	v = fmaxf(v, gpu_shfl_down(v, 16));
+	v = fmaxf(v, gpu_shfl_down(v,  8));
+	v = fmaxf(v, gpu_shfl_down(v,  4));
+	v = fmaxf(v, gpu_shfl_down(v,  2));
+	v = fmaxf(v, gpu_shfl_down(v,  1));
 	return v;
 }
 
 /*
  * Wave32 (value, index) argmax with a lowest-index tie-break: every lane passes its candidate and every
- * lane receives the wave's winner (butterfly over __shfl_xor). For finite keys the comparator is
+ * lane receives the wave's winner (butterfly over gpu_shfl_xor). For finite keys the comparator is
  * associative, so the winner is the first maximum of an ascending-index scan. All 32 lanes must call it
  * together.
  */
@@ -221,8 +376,8 @@ __device__ __forceinline__ void wave32_argmax_lowidx(float &v, uint32_t &idx)
 {
 #pragma unroll
 	for (int mask = 16; mask > 0; mask >>= 1) {
-		const float    ov = __shfl_xor(v, mask, 32);
-		const uint32_t oi = __shfl_xor(idx, mask, 32);
+		const float    ov = gpu_shfl_xor(v, mask);
+		const uint32_t oi = gpu_shfl_xor(idx, mask);
 		if (ov > v || (ov == v && oi < idx)) {
 			v   = ov;
 			idx = oi;
@@ -240,7 +395,7 @@ __device__ __forceinline__ void wave32_argmax_lowidx(float &v, uint32_t &idx)
  */
 __device__ __forceinline__ float wave32_shfl_xor(float v, int lane_mask)
 {
-#if defined(__GFX11__) || defined(__GFX12__)
+#if !defined(__CUDACC__) && (defined(__GFX11__) || defined(__GFX12__))
 	const uint32_t u = __float_as_uint(v);
 	uint32_t       r;
 	switch (lane_mask) {
@@ -268,18 +423,18 @@ __device__ __forceinline__ float wave32_shfl_xor(float v, int lane_mask)
 		break;
 	}
 #endif
-	return __shfl_xor(v, lane_mask, 32);
+	return gpu_shfl_xor(v, lane_mask);
 }
 
 /* Wave32 arbitrary lane read: every one of the 32 lanes must participate */
 __device__ __forceinline__ uint32_t wave32_shfl(uint32_t v, int src_lane)
 {
-	return static_cast<uint32_t>(__shfl(static_cast<int>(v), src_lane, 32));
+	return static_cast<uint32_t>(gpu_shfl(static_cast<int>(v), src_lane));
 }
 
 __device__ __forceinline__ float wave32_shfl(float v, int src_lane)
 {
-	return __shfl(v, src_lane, 32);
+	return gpu_shfl(v, src_lane);
 }
 
 /*
@@ -458,7 +613,11 @@ __device__ __forceinline__ uint32_t cinder_tg_excl_scan_bit(bool      pred,
 							    uint32_t  n_waves,
 							    uint32_t &total)
 {
+#ifdef __CUDACC__
+	const uint32_t mask        = __ballot_sync(0xFFFFFFFFu, pred ? 1 : 0);
+#else
 	const uint32_t mask        = static_cast<uint32_t>(__ballot(pred ? 1 : 0));
+#endif
 	const uint32_t before_mask = (1u << lane) - 1u;
 	const uint32_t in_wave_ex  = static_cast<uint32_t>(__popc(mask & before_mask));
 	const uint32_t wave_tot    = static_cast<uint32_t>(__popc(mask));
