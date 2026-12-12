@@ -475,6 +475,10 @@ void test_commit_kernel(const Gpu &g)
 		{"paged Q8_0, batched", KvCacheType::Q8_0, 32u, 0u, true, true},
 		{"paged Q4_0, single-slot", KvCacheType::Q4_0, 64u, 32u, true, false},
 		{"contiguous FP16 (MTP cache)", KvCacheType::F16, 32u, 8u, false, false},
+		{"paged BF16 RoPE, single-slot", KvCacheType::BF16, 32u, 8u, true, false},
+		{"paged F8_E4M3 RoPE, batched", KvCacheType::F8_E4M3, 32u, 8u, true, true},
+		{"paged TQ4, single-slot", KvCacheType::TQ4, 64u, 32u, true, false},
+		{"paged TQ3, batched", KvCacheType::TQ3, 64u, 32u, true, true},
 	};
 	for (const Case &c : cases) {
 		const uint32_t row = c.kvl + c.rope;
@@ -686,6 +690,10 @@ void test_decode_splitk(const Gpu &g)
 		{"Q4_0 RoPE single-slot chunk", KvCacheType::Q4_0, 64u, 32u, true, false},
 		{"F16 kv_lora 512 (full lane width), rope 64", KvCacheType::F16, 512u, 64u, true, true},
 		{"contiguous FP16 cache (MTP block)", KvCacheType::F16, 40u, 8u, false, false},
+		{"BF16 RoPE single-slot chunk", KvCacheType::BF16, 40u, 8u, true, false},
+		{"F8_E4M3 RoPE batched", KvCacheType::F8_E4M3, 40u, 8u, true, true},
+		{"TQ4 RoPE batched", KvCacheType::TQ4, 64u, 32u, true, true},
+		{"TQ3 RoPE single-slot chunk", KvCacheType::TQ3, 64u, 32u, true, false},
 	};
 	const uint32_t H = 5u, nope = 12u;
 	for (const Case &c : cases) {
@@ -779,6 +787,7 @@ void test_decode_splitk(const Gpu &g)
 			rp.n_heads  = H;
 			rp.kv_lora  = c.kvl;
 			rp.n_splits = n_splits;
+			rp.kv_type  = kv_type;
 			CHECK(run_gpu(g, [&](id<MTLComputeCommandEncoder> enc) {
 				[enc setComputePipelineState:p1.get()];
 				[enc setBuffer:bqa.get() offset:0 atIndex:0];
@@ -851,6 +860,10 @@ void test_prefill_flash(const Gpu &g)
 		{"DeepSeek geometry nope 128 / rope 64 / v 128 (n=17)", KvCacheType::F16, 2u, 128u, 64u, 128u, 96u, 17u, 3u},
 		{"GLM geometry qk 256 / v 256 (n=10)", KvCacheType::F16, 2u, 192u, 64u, 256u, 64u, 10u, 6u},
 		{"single query (n=1, pos0=70)", KvCacheType::F16, 4u, 16u, 8u, 16u, 32u, 1u, 70u},
+		{"BF16 latent, qk 48 / v 32 (n=20, pos0=15)", KvCacheType::BF16, 4u, 16u, 32u, 32u, 32u, 20u, 15u},
+		{"F8_E4M3 latent, qk 48 / v 32 (n=20, pos0=15)", KvCacheType::F8_E4M3, 4u, 16u, 32u, 32u, 32u, 20u, 15u},
+		{"TQ4 latent, qk 48 / v 32 (n=33, pos0=31)", KvCacheType::TQ4, 4u, 16u, 32u, 32u, 64u, 33u, 31u},
+		{"TQ3 latent, qk 48 / v 32 (n=33, pos0=31)", KvCacheType::TQ3, 4u, 16u, 32u, 32u, 64u, 33u, 31u},
 	};
 	for (const Case &c : cases) {
 		const uint32_t total = c.pos0 + c.n, row = c.kvl + c.rope, dq = c.nope + c.rope, ncols = c.H * (c.nope + c.v);
@@ -2678,6 +2691,31 @@ void test_kv_cache_types_and_limits()
 	q8.kv_type_v   = KvCacheType::Q4_0; /* there is no V cache: any valid type is accepted and unused */
 	CHECK(rd.be->alloc_state_paged(q8) == -EINVAL, "Q8_0 over a 40-element row is rejected");
 
+	/* A 64-element row where kv_lora (48) and rope (16) straddle a 32-element boundary rejects rotated TQ4/TQ3. */
+	{
+		SynthCfg straddle;
+		straddle.mtp  = false;
+		straddle.kvl  = 48u;
+		straddle.rope = 16u;
+		const SynthModel ms = gen_model(straddle, 6604u, QuantKind::None);
+		std::string ps;
+		if (!materialize(ms, true, QuantKind::None, false, td, "straddle", ps))
+			return;
+		Rig rs;
+		if (open_rig(ps, rs, true, MatmulPath::Scalar) != Open::Ok)
+			return;
+		KvPoolConfig kv{};
+		kv.max_seq_len = 64u;
+		kv.max_slots   = 1u;
+		kv.kv_type_k   = KvCacheType::Q8_0;
+		kv.kv_type_v   = KvCacheType::F16;
+		CHECK(rs.be->alloc_state_paged(kv) == 0, "Q8_0 accepted on 48+16=64 MLA row");
+		kv.kv_type_k = KvCacheType::TQ4;
+		CHECK(rs.be->alloc_state_paged(kv) == -ENOTSUP, "TQ4 rejected on unaligned 48+16 MLA split");
+		kv.kv_type_k = KvCacheType::TQ3;
+		CHECK(rs.be->alloc_state_paged(kv) == -ENOTSUP, "TQ3 rejected on unaligned 48+16 MLA split");
+	}
+
 	/* A latent row wider than the kernels' register tiles is refused up front, not mis-executed. */
 	SynthCfg wide;
 	wide.mtp = false;
@@ -2723,6 +2761,53 @@ void test_kv_cache_types_and_limits()
 #endif
 	std::printf("  [PASS] latent KV cache row-width validation, unsupported MLA geometry and threadgroup-memory limit\n");
 }
+
+#ifndef CINDER_LIVE_HIP_TEST
+void test_metal_extended_kv_types()
+{
+	TempDir td("ext_kv");
+	SynthCfg c;
+	c.kvl  = 64u;
+	c.rope = 32u;
+	c.nope = 32u;
+	c.v    = 32u;
+	c.mtp  = false;
+	const SynthModel m = gen_model(c, 6610u, QuantKind::None);
+	std::string path;
+	if (!materialize(m, true, QuantKind::None, false, td, "extkv", path))
+		return;
+	const std::vector<int32_t> toks = rand_tokens(6611u, 20u, c.vocab);
+	const KvCacheType kts[] = {KvCacheType::BF16, KvCacheType::F8_E4M3, KvCacheType::TQ4, KvCacheType::TQ3};
+	for (KvCacheType kt : kts) {
+		std::vector<float> ref;
+		uint32_t vocab = 0u;
+		if (!cpu_reference(path, toks, kt, 64u, {}, ref, vocab))
+			return;
+		for (MatmulPath mp : {MatmulPath::Scalar, MatmulPath::Auto}) {
+			Rig r;
+			const Open o = open_rig(path, r, true, mp);
+			if (o == Open::Skip)
+				continue;
+			if (o == Open::Fail || !alloc_rig(r, 64u, 1u, kt))
+				return;
+			std::vector<float> lg;
+			if (!forward(r, 0u, 0u, toks.data(), 14u, lg))
+				return;
+			const double tol = (mp == MatmulPath::Scalar) ? 2e-2 : 3e-2;
+			const std::string tag = std::string("MLA ") + kv_cache_type_name(kt) + " [" + matmul_path_name(mp) + "]";
+			if (!logits_match(lg.data() + static_cast<size_t>(13u) * vocab,
+					  ref.data() + static_cast<size_t>(13u) * vocab, vocab, tol, tag + " / prefill", 13u))
+				return;
+			for (uint32_t p = 14u; p < 20u; p++) {
+				if (!forward(r, 0u, p, &toks[p], 1u, lg) ||
+				    !logits_match(lg.data(), ref.data() + static_cast<size_t>(p) * vocab, vocab, tol, tag + " / decode", p))
+					return;
+			}
+		}
+	}
+	std::printf("  [PASS] MetalBackend MLA == CpuRefBackend across BF16 / F8_E4M3 / TQ4 / TQ3\n");
+}
+#endif
 
 /* ------------------------------------------------------------------------ */
 /* DualGpuEngine: Metal + CPU topologies over synthetic MLA checkpoints      */
@@ -3348,6 +3433,9 @@ int main()
 	test_layer_state_transfer();
 	test_long_context_split_k();
 	test_kv_cache_types_and_limits();
+#ifndef CINDER_LIVE_HIP_TEST
+	test_metal_extended_kv_types();
+#endif
 	test_engine_metal_cpu_topologies();
 	test_engine_metal_cpu_batched_slots();
 	test_engine_metal_cpu_prefix_sharing();

@@ -162,14 +162,23 @@ kernel void mla_kv_commit(device const float      *kv_raw       [[buffer(0)]],
 	device const uint *bt  = block_tables + ulong(sid) * ulong(p.max_blocks_per_slot);
 	device uchar      *dst = mla_row_dst(pool, bt, pos, p.row_bytes, p.is_paged);
 
-	if (p.kv_type == KV_TYPE_F16) {
-		device half *dh = (device half *)dst;
-		for (uint i = tid; i < p.row_elems; i += MLA_THREADS)
-			dh[i] = half(stg[i]);
+	if (!kv_type_uses_group32(p.kv_type)) {
+		if (p.kv_type == KV_TYPE_F16) {
+			device half *dh = (device half *)dst;
+			for (uint i = tid; i < p.row_elems; i += MLA_THREADS)
+				dh[i] = half(stg[i]);
+		} else if (p.kv_type == KV_TYPE_BF16) {
+			device ushort *db = (device ushort *)dst;
+			for (uint i = tid; i < p.row_elems; i += MLA_THREADS)
+				db[i] = f32_to_bf16_bits(stg[i]);
+		} else {
+			for (uint i = tid; i < p.row_elems; i += MLA_THREADS)
+				dst[i] = kv_f32_to_fp8_e4m3fn(stg[i]);
+		}
 		return;
 	}
 	const uint  n_groups = p.row_elems >> 5;
-	const ulong gstride  = (p.kv_type == KV_TYPE_Q8_0) ? 34ul : 18ul;
+	const ulong gstride  = ulong(kv_group_bytes(p.kv_type));
 	for (uint g = tid; g < n_groups; g += MLA_THREADS)
 		kv_pack_group32(p.kv_type, stg + ulong(g) * 32ul, dst + ulong(g) * gstride);
 }
@@ -370,15 +379,36 @@ kernel void mla_decode_splitk_p1(device const float       *q_abs        [[buffer
 		qp[i] = (d < p.rope_dim) ? qp_g[d] : 0.0f;
 	}
 
+	if (kv_type_is_rotated(p.kv_type)) {
+		#pragma unroll
+		for (uint i = 0u; i < MLA_LANE_A; i++) {
+			if (32u * i < kvl)
+				qa[i] = kv_rht32_forward_wave(qa[i], lane);
+		}
+		#pragma unroll
+		for (uint i = 0u; i < MLA_LANE_R; i++) {
+			if (32u * i < p.rope_dim)
+				qp[i] = kv_rht32_forward_wave(qp[i], lane);
+		}
+	}
+
 	device const uint *bt = block_tables + ulong(sid) * ulong(p.max_blocks_per_slot);
 	float m_sg = 0.0f;
 	float l_sg = 0.0f;
 	if (p.kv_type == KV_TYPE_F16)
 		mla_decode_blocks<KV_TYPE_F16>(pool, bt, p, seq_len, b0, b1, qa, qp, o, m_sg, l_sg, sg, lane);
+	else if (p.kv_type == KV_TYPE_BF16)
+		mla_decode_blocks<KV_TYPE_BF16>(pool, bt, p, seq_len, b0, b1, qa, qp, o, m_sg, l_sg, sg, lane);
+	else if (p.kv_type == KV_TYPE_F8_E4M3)
+		mla_decode_blocks<KV_TYPE_F8_E4M3>(pool, bt, p, seq_len, b0, b1, qa, qp, o, m_sg, l_sg, sg, lane);
 	else if (p.kv_type == KV_TYPE_Q8_0)
 		mla_decode_blocks<KV_TYPE_Q8_0>(pool, bt, p, seq_len, b0, b1, qa, qp, o, m_sg, l_sg, sg, lane);
-	else
+	else if (p.kv_type == KV_TYPE_Q4_0)
 		mla_decode_blocks<KV_TYPE_Q4_0>(pool, bt, p, seq_len, b0, b1, qa, qp, o, m_sg, l_sg, sg, lane);
+	else if (p.kv_type == KV_TYPE_TQ4)
+		mla_decode_blocks<KV_TYPE_TQ4>(pool, bt, p, seq_len, b0, b1, qa, qp, o, m_sg, l_sg, sg, lane);
+	else
+		mla_decode_blocks<KV_TYPE_TQ3>(pool, bt, p, seq_len, b0, b1, qa, qp, o, m_sg, l_sg, sg, lane);
 
 	threadgroup float tg_m[MLA_NSG];
 	threadgroup float tg_l[MLA_NSG];
@@ -432,7 +462,9 @@ kernel void mla_decode_splitk_p2(device const float            *o_part  [[buffer
 				 device float                  *o_lat   [[buffer(2)]],
 				 constant MlaDecodeReduceParams &p      [[buffer(3)]],
 				 uint2 tgid                             [[threadgroup_position_in_grid]],
-				 uint  tid                              [[thread_index_in_threadgroup]])
+				 uint  tid                              [[thread_index_in_threadgroup]],
+				 uint  sg                               [[simdgroup_index_in_threadgroup]],
+				 uint  lane                             [[thread_index_in_simdgroup]])
 {
 	const uint h = tgid.x;
 	const uint t = tgid.y;
@@ -470,13 +502,26 @@ kernel void mla_decode_splitk_p2(device const float            *o_part  [[buffer
 	}
 	const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
 
-	for (uint d = tid; d < kvl; d += MLA_THREADS) {
-		float acc = 0.0f;
-		for (uint s = 0u; s < n_splits; s++) {
-			if (w_s[s] > 0.0f)
-				acc = fma(o_part[(ml_base + ulong(s)) * ulong(kvl) + ulong(d)], w_s[s], acc);
+	if (kv_type_is_rotated(p.kv_type)) {
+		const uint n_grp = kvl >> 5;
+		for (uint g = sg; g < n_grp; g += MLA_NSG) {
+			const uint d = (g << 5) + lane;
+			float acc = 0.0f;
+			for (uint s = 0u; s < n_splits; s++) {
+				if (w_s[s] > 0.0f)
+					acc = fma(o_part[(ml_base + ulong(s)) * ulong(kvl) + ulong(d)], w_s[s], acc);
+			}
+			o_lat[head_idx * ulong(kvl) + ulong(d)] = kv_rht32_inverse_wave(acc * inv_l, lane);
 		}
-		o_lat[head_idx * ulong(kvl) + ulong(d)] = acc * inv_l;
+	} else {
+		for (uint d = tid; d < kvl; d += MLA_THREADS) {
+			float acc = 0.0f;
+			for (uint s = 0u; s < n_splits; s++) {
+				if (w_s[s] > 0.0f)
+					acc = fma(o_part[(ml_base + ulong(s)) * ulong(kvl) + ulong(d)], w_s[s], acc);
+			}
+			o_lat[head_idx * ulong(kvl) + ulong(d)] = acc * inv_l;
+		}
 	}
 }
 
@@ -510,6 +555,10 @@ inline void mla_load_latent_tile(threadgroup half     *sh_A,
 		float v = 0.0f;
 		if (m < M && k < K)
 			v = kv_load_elem(kv_type, mla_row_src(pool, bt, m, row_bytes, is_paged), k);
+		if (kv_type_is_rotated(kv_type))
+			v = kv_rht32_inverse_wave(v, c);
+		else if (kv_type == KV_TYPE_BF16)
+			v = clamp(v, -65504.0f, 65504.0f);
 		sh_A[rr * MMA_LD + c] = half(v);
 	}
 }
@@ -660,6 +709,21 @@ kernel void mla_prefill_flash(device const float       *q            [[buffer(0)
 			sh_Q[r * ldq + d] = half(v);
 		}
 	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (kv_type_is_rotated(p.kv_type)) {
+		const uint n_rgrp = rope >> 5;
+		const uint total_chunks = FA_BR * n_rgrp;
+		for (uint chunk = sg; chunk < total_chunks; chunk += FA_NSG) {
+			const uint r_q  = chunk / n_rgrp;
+			const uint g_q  = chunk % n_rgrp;
+			const uint d_pe = (g_q << 5) + lane;
+			float v = 0.0f;
+			if (q0 + r_q < p.n_tokens)
+				v = q[ulong(q0 + r_q) * q_row_stride + q_head_off + ulong(nope + d_pe)];
+			v = kv_rht32_forward_wave(v, lane);
+			sh_Q[r_q * ldq + nope + d_pe] = half(v);
+		}
+	}
 	if (tid < FA_BR) {
 		sh_m[tid] = -INFINITY;
 		sh_l[tid] = 0.0f;
@@ -687,8 +751,12 @@ kernel void mla_prefill_flash(device const float       *q            [[buffer(0)
 				half v = half(0.0f);
 				if (vis && d < nope)
 					v = kv_row[d];
-				else if (vis && d < dq)
-					v = half(kv_load_elem(p.kv_type, lat, p.kv_lora + (d - nope)));
+				else if (vis && d < dq) {
+					float kv_v = kv_load_elem(p.kv_type, lat, p.kv_lora + (d - nope));
+					if (p.kv_type == KV_TYPE_BF16)
+						kv_v = clamp(kv_v, -65504.0f, 65504.0f);
+					v = half(kv_v);
+				}
 				sh_KV[j * ldk + d] = v;
 			}
 		}

@@ -15,21 +15,6 @@ constant uint FP8_SCALE_INPUT_VEC  = 0u;
 constant uint FP8_SCALE_OUTPUT_VEC = 1u;
 constant uint FP8_SCALE_TILED_2D   = 2u;
 
-/* Bit-exact IEEE/OCP FP8 E4M3FN -> FP32 decode (bias 7, max ±448.0, 0x7F/0xFF NaN). */
-inline float fp8_e4m3fn_to_f32(uchar b)
-{
-	const uint s = uint(b & 0x80u) << 24;
-	const uint e = uint((b >> 3) & 0x0Fu);
-	const uint m = uint(b & 0x07u);
-	if (e == 0u) {
-		const float val = float(m) * (1.0f / 512.0f);
-		return as_type<float>(as_type<uint>(val) | s);
-	}
-	if (e == 15u && m == 7u)
-		return as_type<float>(s | 0x7FC00000u);
-	return as_type<float>(s | ((e + 120u) << 23) | (m << 20));
-}
-
 inline float fp8_load_scale(device const uchar *scales,
 			    uint scale_dtype,
 			    uint scale_layout,

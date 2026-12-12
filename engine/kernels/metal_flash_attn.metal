@@ -67,9 +67,12 @@ static_assert(FA_BR == FA_NSG * 8u && FA_THREADS == FA_NSG * 32u,
  */
 template <uint D>
 struct FlashAttnTg {
-	half   sh_Q[FA_BR * (D + FA_PAD)];
-	half   sh_KV[FA_BC * (D + FA_PAD)];
+	union {
+		half  sh_Q[FA_BR * (D + FA_PAD)];
+		float sh_O_rot[FA_NSG * 8u * 32u];
+	};
 	float4 sh_S[FA_BR * FA_BC / 4u];
+	half   sh_KV[FA_BC * (D + FA_PAD)];
 	half4  sh_P[FA_BR * FA_BC / 4u];
 	float  sh_o_fix[FA_NSG * 64u];
 	float  sh_m[FA_BR];
@@ -111,6 +114,8 @@ inline void flash_attn_stage_kv(threadgroup half     *sh_KV,
 			device const uchar *row =
 				pool + kv_pool_row_offset(phys, kvh, j, n_kv_heads, row_bytes);
 			v = kv_load_elem(kv_type, row, d);
+			if (kv_type == KV_TYPE_BF16)
+				v = clamp(v, -65504.0f, 65504.0f);
 		}
 		sh_KV[j * (D + FA_PAD) + d] = half(v);
 	}
@@ -158,15 +163,30 @@ inline void gqa_attention_paged_flash_impl(device const float         *q,
 	/* Q[q0 + r, h, d] -> sh_Q[r, d] (half), zero for rows past the last query token. */
 	const ulong q_row_stride = ulong(p.n_heads) * ulong(D);
 	const ulong head_off     = ulong(h) * ulong(D);
-	#pragma unroll
-	for (uint i = 0u; i < (FA_BR * D) / FA_THREADS; i++) {
-		const uint idx = tid + i * FA_THREADS;
-		const uint r   = idx / D;
-		const uint d   = idx % D;
-		float v = 0.0f;
-		if (q0 + r < p.n_items)
-			v = q[ulong(q0 + r) * q_row_stride + head_off + ulong(d)];
-		sh_Q[r * FA_LD + d] = half(v);
+	if (kv_type_is_rotated(p.kv_type_k)) {
+		constexpr uint N_GRP        = D / 32u;
+		constexpr uint TOTAL_CHUNKS = FA_BR * N_GRP;
+		for (uint chunk = sg; chunk < TOTAL_CHUNKS; chunk += FA_NSG) {
+			const uint r = chunk / N_GRP;
+			const uint g = chunk % N_GRP;
+			const uint d = g * 32u + lane;
+			float v = 0.0f;
+			if (q0 + r < p.n_items)
+				v = q[ulong(q0 + r) * q_row_stride + head_off + ulong(d)];
+			v = kv_rht32_forward_wave(v, lane);
+			sh_Q[r * FA_LD + d] = half(v);
+		}
+	} else {
+		#pragma unroll
+		for (uint i = 0u; i < (FA_BR * D) / FA_THREADS; i++) {
+			const uint idx = tid + i * FA_THREADS;
+			const uint r   = idx / D;
+			const uint d   = idx % D;
+			float v = 0.0f;
+			if (q0 + r < p.n_items)
+				v = q[ulong(q0 + r) * q_row_stride + head_off + ulong(d)];
+			sh_Q[r * FA_LD + d] = half(v);
+		}
 	}
 
 	if (tid < FA_BR) {
@@ -311,24 +331,48 @@ inline void gqa_attention_paged_flash_impl(device const float         *q,
 	const ulong col    = head_off + ulong(lane & 7u);
 	const ulong off_lo = ulong(q0 + r_lo) * q_row_stride + col;
 	const ulong off_hi = ulong(q0 + r_hi) * q_row_stride + col;
-	#pragma unroll
-	for (uint t = 0u; t < NT; t++) {
-		simdgroup_store(o[t], o_fix, 8u);
-		simdgroup_barrier(mem_flags::mem_threadgroup);
-		float v_lo = o_fix[lane] * inv_lo;
-		float v_hi = o_fix[lane + 32u] * inv_hi;
-		const ulong dcol = ulong(t * 8u);
-		if (ok_lo) {
-			if (gated)
-				v_lo *= sigmoid_f32(gate[off_lo + dcol]);
-			out[off_lo + dcol] = v_lo;
+	if (kv_type_is_rotated(p.kv_type_v)) {
+		constexpr uint N_GRP = D / 32u;
+		threadgroup float *o_grp = tg.sh_O_rot + sg * 256u;
+		for (uint g = 0u; g < N_GRP; g++) {
+			#pragma unroll
+			for (uint k = 0u; k < 4u; k++)
+				simdgroup_store(o[g * 4u + k], o_grp + k * 8u, 32u);
+			simdgroup_barrier(mem_flags::mem_threadgroup);
+			for (uint rr_o = 0u; rr_o < 8u; rr_o++) {
+				const uint row = sg * 8u + rr_o;
+				if (q0 + row >= p.n_items)
+					continue;
+				const float l_row   = tg.sh_l[row];
+				const float inv_row = (l_row > 0.0f) ? (1.0f / l_row) : 0.0f;
+				float val = kv_rht32_inverse_wave(o_grp[rr_o * 32u + lane] * inv_row, lane);
+				const ulong off = ulong(q0 + row) * q_row_stride + head_off + ulong(g * 32u + lane);
+				if (gated)
+					val *= sigmoid_f32(gate[off]);
+				out[off] = val;
+			}
+			simdgroup_barrier(mem_flags::mem_threadgroup);
 		}
-		if (ok_hi) {
-			if (gated)
-				v_hi *= sigmoid_f32(gate[off_hi + dcol]);
-			out[off_hi + dcol] = v_hi;
+	} else {
+		#pragma unroll
+		for (uint t = 0u; t < NT; t++) {
+			simdgroup_store(o[t], o_fix, 8u);
+			simdgroup_barrier(mem_flags::mem_threadgroup);
+			float v_lo = o_fix[lane] * inv_lo;
+			float v_hi = o_fix[lane + 32u] * inv_hi;
+			const ulong dcol = ulong(t * 8u);
+			if (ok_lo) {
+				if (gated)
+					v_lo *= sigmoid_f32(gate[off_lo + dcol]);
+				out[off_lo + dcol] = v_lo;
+			}
+			if (ok_hi) {
+				if (gated)
+					v_hi *= sigmoid_f32(gate[off_hi + dcol]);
+				out[off_hi + dcol] = v_hi;
+			}
+			simdgroup_barrier(mem_flags::mem_threadgroup);
 		}
-		simdgroup_barrier(mem_flags::mem_threadgroup);
 	}
 }
 

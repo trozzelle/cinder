@@ -436,9 +436,11 @@ inline void kda_step_row(device const float        *q,
 			 device const float        *v,
 			 device const float        *g_log,
 			 device const float        *beta,
-			 device float              *S,
+			 device uchar              *state,
+			 ulong                      s_base,
 			 device float              *y,
-			 device float              *hist_row,
+			 device uchar              *hist_s,
+			 ulong                      hist_base,
 			 constant Glm5KdaStepParams &p,
 			 uint                       h,
 			 uint                       r,
@@ -454,7 +456,7 @@ inline void kda_step_row(device const float        *q,
 	#pragma unroll
 	for (uint i = 0u; i < N; i++) {
 		const uint d = lane + 32u * i;
-		s[i] = (d < hd) ? S[d] : 0.0f;
+		s[i] = (d < hd) ? state_load_f32(state, s_base + ulong(d), p.state_is_bf16) : 0.0f;
 	}
 	for (uint tt = 0u; tt < p.n_tokens; tt++) {
 		const ulong t   = (p.is_batched != 0u) ? ulong(item) : ulong(tt);
@@ -493,16 +495,21 @@ inline void kda_step_row(device const float        *q,
 		const float yv = simd_sum(y_part);
 		if (lane == 0u)
 			y[off + r] = yv;
+		if (p.state_is_bf16 != 0u) {
+			#pragma unroll
+			for (uint i = 0u; i < N; i++)
+				s[i] = bf16_bits_to_f32(f32_to_bf16_bits(s[i]));
+		}
 
 		if (p.record_history != 0u) {
 			const uint slot = p.hist_slot_offset + tt;
 			if (slot < p.max_hist_slots) {
-				device float *hs = hist_row + ulong(slot) * hist_slot_stride;
+				const ulong h_row = hist_base + ulong(slot) * hist_slot_stride;
 				#pragma unroll
 				for (uint i = 0u; i < N; i++) {
 					const uint d = lane + 32u * i;
 					if (d < hd)
-						hs[d] = s[i];
+						state_store_f32(hist_s, h_row + ulong(d), s[i], p.state_is_bf16);
 				}
 			}
 		}
@@ -511,7 +518,7 @@ inline void kda_step_row(device const float        *q,
 	for (uint i = 0u; i < N; i++) {
 		const uint d = lane + 32u * i;
 		if (d < hd)
-			S[d] = s[i];
+			state_store_f32(state, s_base + ulong(d), s[i], p.state_is_bf16);
 	}
 }
 
@@ -527,9 +534,9 @@ kernel void kda_decode_step(device const float        *q         [[buffer(0)]],
 			    device const float        *v         [[buffer(2)]],
 			    device const float        *g_log     [[buffer(3)]],
 			    device const float        *beta      [[buffer(4)]],
-			    device float              *state     [[buffer(5)]],
+			    device uchar              *state     [[buffer(5)]],
 			    device float              *y         [[buffer(6)]],
-			    device float              *hist_s    [[buffer(7)]],
+			    device uchar              *hist_s    [[buffer(7)]],
 			    constant uint             *slot_ids  [[buffer(8)]],
 			    constant Glm5KdaStepParams &p        [[buffer(9)]],
 			    uint3 tgid                           [[threadgroup_position_in_grid]],
@@ -546,18 +553,17 @@ kernel void kda_decode_step(device const float        *q         [[buffer(0)]],
 	const ulong head_s = ulong(hd) * ulong(hd);
 	const ulong slot_s = ulong(p.n_heads) * head_s;
 	const ulong row    = ulong(h) * head_s + ulong(r) * ulong(hd);
-	device float *S = state + ((p.is_batched != 0u) ? ulong(slot_ids[it]) * slot_s : 0ul) + row;
-	device float *hist_row = hist_s + row;
+	const ulong s_base = ((p.is_batched != 0u) ? ulong(slot_ids[it]) * slot_s : 0ul) + row;
 
 	const uint dpl = (hd + 31u) >> 5;
 	if (dpl <= 1u)
-		kda_step_row<1>(q, k, v, g_log, beta, S, y, hist_row, p, h, r, it, slot_s, lane);
+		kda_step_row<1>(q, k, v, g_log, beta, state, s_base, y, hist_s, row, p, h, r, it, slot_s, lane);
 	else if (dpl <= 2u)
-		kda_step_row<2>(q, k, v, g_log, beta, S, y, hist_row, p, h, r, it, slot_s, lane);
+		kda_step_row<2>(q, k, v, g_log, beta, state, s_base, y, hist_s, row, p, h, r, it, slot_s, lane);
 	else if (dpl <= 4u)
-		kda_step_row<4>(q, k, v, g_log, beta, S, y, hist_row, p, h, r, it, slot_s, lane);
+		kda_step_row<4>(q, k, v, g_log, beta, state, s_base, y, hist_s, row, p, h, r, it, slot_s, lane);
 	else
-		kda_step_row<8>(q, k, v, g_log, beta, S, y, hist_row, p, h, r, it, slot_s, lane);
+		kda_step_row<8>(q, k, v, g_log, beta, state, s_base, y, hist_s, row, p, h, r, it, slot_s, lane);
 }
 
 /*
@@ -690,7 +696,8 @@ inline void kda_chunk_row(device const float        *wm,
 			  device const float        *kh,
 			  device const float        *aq,
 			  device const float        *dend,
-			  device float              *S,
+			  device uchar              *state,
+			  ulong                      s_base,
 			  device float              *y,
 			  constant Glm5KdaChunkParams &p,
 			  uint                       h,
@@ -706,7 +713,7 @@ inline void kda_chunk_row(device const float        *wm,
 	#pragma unroll
 	for (uint i = 0u; i < N; i++) {
 		const uint d = lane + 32u * i;
-		s[i] = (d < hd) ? S[d] : 0.0f;
+		s[i] = (d < hd) ? state_load_f32(state, s_base + ulong(d), p.state_is_bf16) : 0.0f;
 	}
 
 	for (uint chunk = 0u; chunk < p.n_chunks; chunk++) {
@@ -774,7 +781,7 @@ inline void kda_chunk_row(device const float        *wm,
 	for (uint i = 0u; i < N; i++) {
 		const uint d = lane + 32u * i;
 		if (d < hd)
-			S[d] = s[i];
+			state_store_f32(state, s_base + ulong(d), s[i], p.state_is_bf16);
 	}
 }
 
@@ -784,7 +791,7 @@ kernel void kda_chunk_wy_state_out(device const float         *wm    [[buffer(0)
 				   device const float         *kh    [[buffer(3)]],
 				   device const float         *aq    [[buffer(4)]],
 				   device const float         *dend  [[buffer(5)]],
-				   device float               *state [[buffer(6)]],
+				   device uchar               *state [[buffer(6)]],
 				   device float               *y     [[buffer(7)]],
 				   constant Glm5KdaChunkParams &p    [[buffer(8)]],
 				   uint2 tgid                        [[threadgroup_position_in_grid]],
@@ -796,17 +803,17 @@ kernel void kda_chunk_wy_state_out(device const float         *wm    [[buffer(0)
 	const uint h  = tgid.y;
 	if (hd == 0u || hd > KDA_MAX_HEAD_DIM || r >= hd || h >= p.n_heads)
 		return;
-	device float *S = state + ulong(h) * ulong(hd) * ulong(hd) + ulong(r) * ulong(hd);
+	const ulong s_base = ulong(h) * ulong(hd) * ulong(hd) + ulong(r) * ulong(hd);
 
 	const uint dpl = (hd + 31u) >> 5;
 	if (dpl <= 1u)
-		kda_chunk_row<1>(wm, um, qt, kh, aq, dend, S, y, p, h, r, lane);
+		kda_chunk_row<1>(wm, um, qt, kh, aq, dend, state, s_base, y, p, h, r, lane);
 	else if (dpl <= 2u)
-		kda_chunk_row<2>(wm, um, qt, kh, aq, dend, S, y, p, h, r, lane);
+		kda_chunk_row<2>(wm, um, qt, kh, aq, dend, state, s_base, y, p, h, r, lane);
 	else if (dpl <= 4u)
-		kda_chunk_row<4>(wm, um, qt, kh, aq, dend, S, y, p, h, r, lane);
+		kda_chunk_row<4>(wm, um, qt, kh, aq, dend, state, s_base, y, p, h, r, lane);
 	else
-		kda_chunk_row<8>(wm, um, qt, kh, aq, dend, S, y, p, h, r, lane);
+		kda_chunk_row<8>(wm, um, qt, kh, aq, dend, state, s_base, y, p, h, r, lane);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1186,16 +1193,37 @@ kernel void mla_decode_sparse_splitk_p1(device const float                *q_abs
 		qp[i] = (d < p.rope_dim) ? qp_g[d] : 0.0f;
 	}
 
+	if (kv_type_is_rotated(p.kv_type)) {
+		#pragma unroll
+		for (uint i = 0u; i < MLA_LANE_A; i++) {
+			if (32u * i < kvl)
+				qa[i] = kv_rht32_forward_wave(qa[i], lane);
+		}
+		#pragma unroll
+		for (uint i = 0u; i < MLA_LANE_R; i++) {
+			if (32u * i < p.rope_dim)
+				qp[i] = kv_rht32_forward_wave(qp[i], lane);
+		}
+	}
+
 	device const uint *bt     = block_tables + ulong(sid) * ulong(p.max_blocks_per_slot);
 	device const uint *blocks = sel_blocks + ulong(t) * ulong(p.keep_blocks);
 	float m_sg = 0.0f;
 	float l_sg = 0.0f;
 	if (p.kv_type == KV_TYPE_F16)
 		dsa_decode_rows<KV_TYPE_F16>(pool, bt, p, blocks, dense, k_sel, tail_start, u0, u1, qa, qp, o, m_sg, l_sg, sg, lane);
+	else if (p.kv_type == KV_TYPE_BF16)
+		dsa_decode_rows<KV_TYPE_BF16>(pool, bt, p, blocks, dense, k_sel, tail_start, u0, u1, qa, qp, o, m_sg, l_sg, sg, lane);
+	else if (p.kv_type == KV_TYPE_F8_E4M3)
+		dsa_decode_rows<KV_TYPE_F8_E4M3>(pool, bt, p, blocks, dense, k_sel, tail_start, u0, u1, qa, qp, o, m_sg, l_sg, sg, lane);
 	else if (p.kv_type == KV_TYPE_Q8_0)
 		dsa_decode_rows<KV_TYPE_Q8_0>(pool, bt, p, blocks, dense, k_sel, tail_start, u0, u1, qa, qp, o, m_sg, l_sg, sg, lane);
-	else
+	else if (p.kv_type == KV_TYPE_Q4_0)
 		dsa_decode_rows<KV_TYPE_Q4_0>(pool, bt, p, blocks, dense, k_sel, tail_start, u0, u1, qa, qp, o, m_sg, l_sg, sg, lane);
+	else if (p.kv_type == KV_TYPE_TQ4)
+		dsa_decode_rows<KV_TYPE_TQ4>(pool, bt, p, blocks, dense, k_sel, tail_start, u0, u1, qa, qp, o, m_sg, l_sg, sg, lane);
+	else
+		dsa_decode_rows<KV_TYPE_TQ3>(pool, bt, p, blocks, dense, k_sel, tail_start, u0, u1, qa, qp, o, m_sg, l_sg, sg, lane);
 
 	threadgroup float tg_m[MLA_NSG];
 	threadgroup float tg_l[MLA_NSG];

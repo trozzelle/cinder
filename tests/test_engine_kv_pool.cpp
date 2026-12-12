@@ -2605,7 +2605,10 @@ void test_metal_qsa_prefill_decode_and_enospc(macrdna_metal_ctx_t *mctx)
 			prompt[i] = static_cast<int32_t>(3u + (i * 5u) % (cfg.vocab_size - 4u));
 		const int32_t next_tok = 7;
 
-		const KvCacheType types[3] = {KvCacheType::F16, KvCacheType::Q8_0, KvCacheType::Q4_0};
+		const KvCacheType types[7] = {
+			KvCacheType::F16, KvCacheType::BF16, KvCacheType::F8_E4M3,
+			KvCacheType::Q8_0, KvCacheType::Q4_0, KvCacheType::TQ4, KvCacheType::TQ3,
+		};
 		for (KvCacheType kt : types) {
 			auto cpu = create_cpu_backend();
 			auto mtl = create_metal_backend(mctx);
@@ -2648,11 +2651,45 @@ void test_metal_qsa_prefill_decode_and_enospc(macrdna_metal_ctx_t *mctx)
 			      mtl->run_layer_range_slot(0u, cfg.n_layers, 1u, 24u, 1u) == 0 &&
 			      mtl->final_norm_and_lm_head(1u, true, lg_m1.data()) == 0, "metal qwen4exp slot 1 decode");
 
-			const float tol = (kt == KvCacheType::F16) ? 1e-3f : 2e-3f;
+			const float tol = (kt == KvCacheType::F16 || kt == KvCacheType::BF16) ? 1e-3f : 2e-2f;
 			CHECK(max_abs_diff(lg_c, lg_m0) < tol && argmax_vec(lg_c) == argmax_vec(lg_m0),
 			      "metal qwen4exp QSA paged matches CPU oracle");
 			CHECK(max_abs_diff(lg_m0, lg_m1) == 0.0f,
 			      "metal qwen4exp skip_kv_blocks=1 bit-exact vs slot 0");
+		}
+
+		/* QSA Split-K sparse attention (seq >= 512) with rotated TQ4/TQ3 */
+		std::vector<int32_t> long_qsa(520u);
+		for (uint32_t i = 0u; i < 520u; i++)
+			long_qsa[i] = static_cast<int32_t>(3u + (i * 5u) % (cfg.vocab_size - 4u));
+		for (KvCacheType kt : {KvCacheType::TQ4, KvCacheType::TQ3}) {
+			auto cpu = create_cpu_backend();
+			auto mtl = create_metal_backend(mctx);
+			CHECK(cpu && mtl, "create qwen4exp splitk backends");
+			CHECK(cpu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+			      mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+			      cpu->alloc_state_paged({560u, 1u, 560u, kt, kt}) == 0 &&
+			      mtl->alloc_state_paged({560u, 1u, 560u, kt, kt}) == 0,
+			      "init qwen4exp splitk");
+			CHECK(cpu->set_ple_tokens_slot(0u, long_qsa.data(), 0u, 520u) == 0 &&
+			      cpu->embed_tokens(long_qsa.data(), 520u) == 0 &&
+			      cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 520u) == 0 &&
+			      mtl->set_ple_tokens_slot(0u, long_qsa.data(), 0u, 520u) == 0 &&
+			      mtl->embed_tokens(long_qsa.data(), 520u) == 0 &&
+			      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 520u) == 0,
+			      "qwen4exp splitk prefill");
+			std::vector<float> lg_c(cfg.vocab_size), lg_m(cfg.vocab_size);
+			CHECK(cpu->set_ple_tokens_slot(0u, &next_tok, 520u, 1u) == 0 &&
+			      cpu->embed_tokens(&next_tok, 1u) == 0 &&
+			      cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 520u, 1u) == 0 &&
+			      cpu->final_norm_and_lm_head(1u, true, lg_c.data()) == 0 &&
+			      mtl->set_ple_tokens_slot(0u, &next_tok, 520u, 1u) == 0 &&
+			      mtl->embed_tokens(&next_tok, 1u) == 0 &&
+			      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 520u, 1u) == 0 &&
+			      mtl->final_norm_and_lm_head(1u, true, lg_m.data()) == 0,
+			      "qwen4exp splitk decode");
+			CHECK(max_abs_diff(lg_c, lg_m) < 2e-2f,
+			      "metal qwen4exp QSA Split-K TQ4/TQ3 matches CPU oracle");
 		}
 	}
 

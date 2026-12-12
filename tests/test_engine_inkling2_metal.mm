@@ -2706,8 +2706,15 @@ void test_metal_quantized_kv_parity()
 		KvCacheType k, v;
 		float       tol;
 	};
-	const Fmt fmts[] = {{"q8_0", KvCacheType::Q8_0, KvCacheType::Q8_0, 2e-2f},
+	const Fmt fmts[] = {{"bf16", KvCacheType::BF16, KvCacheType::BF16, 1e-2f},
+			    {"f8_e4m3", KvCacheType::F8_E4M3, KvCacheType::F8_E4M3, 3e-2f},
+			    {"q8_0", KvCacheType::Q8_0, KvCacheType::Q8_0, 2e-2f},
 			    {"q4_0", KvCacheType::Q4_0, KvCacheType::Q4_0, 5e-2f},
+			    {"tq4", KvCacheType::TQ4, KvCacheType::TQ4, 5e-2f},
+			    {"tq3", KvCacheType::TQ3, KvCacheType::TQ3, 8e-2f},
+			    {"k=q8_0 v=tq4", KvCacheType::Q8_0, KvCacheType::TQ4, 5e-2f},
+			    {"k=f8_e4m3 v=tq3", KvCacheType::F8_E4M3, KvCacheType::TQ3, 8e-2f},
+			    {"k=bf16 v=tq4", KvCacheType::BF16, KvCacheType::TQ4, 5e-2f},
 			    {"k=q8_0 v=q4_0", KvCacheType::Q8_0, KvCacheType::Q4_0, 5e-2f},
 			    {"k=f16 v=q8_0", KvCacheType::F16, KvCacheType::Q8_0, 2e-2f}};
 	constexpr uint32_t kTokens = 20u;
@@ -2750,7 +2757,7 @@ void test_metal_quantized_kv_parity()
 			    f.name, agree, kNumSeeds, static_cast<double>(f.tol), static_cast<double>(worst_agreeing));
 		CHECK(agree >= kMatrixCoreMinAgree, "Metal quantized KV matches the CPU backend on most seeds");
 	}
-	std::printf("  [PASS] Metal paged Q8_0 / Q4_0 / mixed KV decode + chunked prefill == CPU backend\n");
+	std::printf("  [PASS] Metal paged BF16 / F8_E4M3 / Q8_0 / Q4_0 / TQ4 / TQ3 / mixed KV decode + chunked prefill == CPU backend\n");
 }
 
 void test_metal_cow_prefix_snapshots()
@@ -2758,7 +2765,8 @@ void test_metal_cow_prefix_snapshots()
 	const std::string p = tmp_path("cow");
 	CHECK(!write_model(p, 53u, false, kPasses, false, 1e-6f, kHd32).empty(), "write model");
 	const std::vector<int32_t> ids = lcg_ids(48u, 9u);
-	const KvCacheType kts[] = {KvCacheType::F16, KvCacheType::Q8_0, KvCacheType::Q4_0};
+	const KvCacheType kts[] = {KvCacheType::F16, KvCacheType::BF16, KvCacheType::F8_E4M3,
+				   KvCacheType::Q8_0, KvCacheType::Q4_0, KvCacheType::TQ4, KvCacheType::TQ3};
 
 	for (KvCacheType kt : kts) {
 		KvPoolConfig kv{};
@@ -2841,7 +2849,7 @@ void test_metal_cow_prefix_snapshots()
 		CHECK(be.sync() == 0, "sync");
 	}
 	unlink(p.c_str());
-	std::printf("  [PASS] Metal CoW block sharing + state snapshots (F16 / Q8_0 / Q4_0, cold + shared restore)\n");
+	std::printf("  [PASS] Metal CoW block sharing + state snapshots (all 7 KV formats, cold + shared restore)\n");
 }
 
 } /* namespace */

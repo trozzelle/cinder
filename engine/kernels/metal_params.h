@@ -118,7 +118,7 @@ struct AttnSplitKReduceParams {
 	cinder_u32 head_dim;
 	cinder_u32 n_splits;
 	cinder_u32 has_output_gate;
-	cinder_u32 pad;
+	cinder_u32 kv_type_v;
 };
 
 struct ElemParams {
@@ -148,6 +148,7 @@ struct DeltaNetParams {
 	cinder_u32 max_hist_slots;
 	cinder_u32 hist_slot_offset;
 	cinder_u32 v_head_interleaved;
+	cinder_u32 state_is_bf16;
 };
 
 struct DeltaNetChunkParams {
@@ -162,6 +163,7 @@ struct DeltaNetChunkParams {
 	cinder_u32 gate_sigmoid;
 	cinder_u32 n_chunks;
 	cinder_u32 v_head_interleaved;
+	cinder_u32 state_is_bf16;
 };
 
 struct CastWireParams {
@@ -1022,6 +1024,10 @@ struct MlaDecodeReduceParams {
 	cinder_u32 n_heads;
 	cinder_u32 kv_lora;
 	cinder_u32 n_splits;
+	cinder_u32 kv_type;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
 };
 
 /* mla_decompress_kv: kvb[s][n] = sum_j c_kv[s][j] * W_kvb[n][j] for s < total (FP16 output). */
@@ -1163,6 +1169,10 @@ struct Glm5KdaStepParams {
 	cinder_u32 record_history;
 	cinder_u32 max_hist_slots;
 	cinder_u32 hist_slot_offset;
+	cinder_u32 state_is_bf16;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
 };
 
 /* kda_chunk_wy_prep / kda_chunk_wy_state_out: exact chunked (C = 32) WY form of the recurrence. */
@@ -1171,6 +1181,10 @@ struct Glm5KdaChunkParams {
 	cinder_u32 n_heads;
 	cinder_u32 head_dim;
 	cinder_u32 n_chunks;
+	cinder_u32 state_is_bf16;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
 };
 
 /* kda_output_gate: out = rmsnorm(y; o_norm) * sigmoid(g_raw) per head, in place over y. */

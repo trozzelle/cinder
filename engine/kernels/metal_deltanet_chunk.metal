@@ -447,7 +447,7 @@ inline void deltanet_chunk_state_out_impl(device const float          *dn_q_norm
 					  device const float          *dn_w,
 					  device const float          *dn_u,
 					  device const float          *dn_g_cum,
-					  device float                *delta_s,
+					  device uchar                *delta_s,
 					  device float                *dn_y_raw,
 					  constant DeltaNetChunkParams &p,
 					  threadgroup float           *sh_S,
@@ -471,12 +471,14 @@ inline void deltanet_chunk_state_out_impl(device const float          *dn_q_norm
 	const bool  v_ok    = (v0 + col32 < p.v_dim);
 	const ulong v_dim_u = ulong(p.v_dim);
 	const ulong head_tok_base = ulong(vh) * ulong(p.n_tokens);
-	device float *s_head = delta_s + ulong(vh) * ulong(K_DIM) * v_dim_u + ulong(v0);
+	const ulong s_head_elem = ulong(vh) * ulong(K_DIM) * v_dim_u + ulong(v0);
 
 	/* Load recurrent state slice S[K_DIM x 32] ONCE before chunk loop. */
 	#pragma unroll
 	for (uint r = row4; r < K_DIM; r += 4u) {
-		sh_S[r * DN_TILE_V + col32] = v_ok ? s_head[ulong(r) * v_dim_u + ulong(col32)] : 0.0f;
+		sh_S[r * DN_TILE_V + col32] = v_ok
+			? state_load_f32(delta_s, s_head_elem + ulong(r) * v_dim_u + ulong(col32), p.state_is_bf16)
+			: 0.0f;
 	}
 	threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -657,11 +659,12 @@ inline void deltanet_chunk_state_out_impl(device const float          *dn_q_norm
 		}
 	}
 
-	/* Store final FP32 recurrent state slice back to delta_s ONCE. */
+	/* Store final recurrent state slice back to delta_s ONCE. */
 	if (v_ok) {
 		#pragma unroll
 		for (uint r = row4; r < K_DIM; r += 4u) {
-			s_head[ulong(r) * v_dim_u + ulong(col32)] = sh_S[r * DN_TILE_V + col32];
+			state_store_f32(delta_s, s_head_elem + ulong(r) * v_dim_u + ulong(col32),
+					sh_S[r * DN_TILE_V + col32], p.state_is_bf16);
 		}
 	}
 }
@@ -671,7 +674,7 @@ kernel void deltanet_chunk_state_out_k64(device const float          *dn_q_norm 
 					 device const float          *dn_w      [[buffer(2)]],
 					 device const float          *dn_u      [[buffer(3)]],
 					 device const float          *dn_g_cum  [[buffer(4)]],
-					 device float                *delta_s   [[buffer(5)]],
+					 device uchar                *delta_s   [[buffer(5)]],
 					 device float                *dn_y_raw  [[buffer(6)]],
 					 constant DeltaNetChunkParams &p        [[buffer(7)]],
 					 uint2                        tgid      [[threadgroup_position_in_grid]],
@@ -695,7 +698,7 @@ kernel void deltanet_chunk_state_out_k128(device const float          *dn_q_norm
 					  device const float          *dn_w      [[buffer(2)]],
 					  device const float          *dn_u      [[buffer(3)]],
 					  device const float          *dn_g_cum  [[buffer(4)]],
-					  device float                *delta_s   [[buffer(5)]],
+					  device uchar                *delta_s   [[buffer(5)]],
 					  device float                *dn_y_raw  [[buffer(6)]],
 					  constant DeltaNetChunkParams &p        [[buffer(7)]],
 					  uint2                        tgid      [[threadgroup_position_in_grid]],

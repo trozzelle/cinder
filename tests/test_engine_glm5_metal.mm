@@ -673,80 +673,138 @@ void test_kda_decode_step(const Gpu &g)
 		{"head_dim 256 (8 elements per lane), single slot", 256u, 1u, 3u, false},
 		{"head_dim 48 (partial lane), batched slots", 48u, 2u, 4u, true},
 	};
-	for (const Case &c : cases) {
-		const KdaStream s = make_kda_stream(1000u + c.hd * 7u + c.n, c.n, c.H, c.hd);
-		const size_t W = static_cast<size_t>(c.H) * c.hd, SS = static_cast<size_t>(c.H) * c.hd * c.hd;
-		std::mt19937 rng(2000u + c.hd);
-		const uint32_t n_slots = c.batched ? 5u : 1u;
-		const uint32_t slots[4] = {3u, 0u, 4u, 1u};
-		std::vector<float> state = rand_vec(rng, static_cast<size_t>(n_slots) * SS, 0.4f);
-
-		std::vector<float> ref_state = state, ref_y(static_cast<size_t>(c.n) * W, 0.0f);
-		std::vector<std::vector<float>> ref_hist;
-		if (c.batched) {
-			for (uint32_t i = 0u; i < c.n; i++)
-				kda_step_ref_cpu(s.q.data() + i * W, s.k.data() + i * W, s.v.data() + i * W, s.g.data() + i * W, s.beta.data() + static_cast<size_t>(i) * c.H,
-						 ref_state.data() + static_cast<size_t>(slots[i]) * SS, ref_y.data() + i * W, c.H, c.hd);
-		} else {
-			for (uint32_t t = 0u; t < c.n; t++) {
-				kda_step_ref_cpu(s.q.data() + t * W, s.k.data() + t * W, s.v.data() + t * W, s.g.data() + t * W, s.beta.data() + static_cast<size_t>(t) * c.H,
-						 ref_state.data(), ref_y.data() + t * W, c.H, c.hd);
-				ref_hist.push_back(ref_state);
+	for (const uint32_t is_bf16 : {0u, 1u}) {
+		for (const Case &c : cases) {
+			const KdaStream s = make_kda_stream(1000u + c.hd * 7u + c.n, c.n, c.H, c.hd);
+			const size_t W = static_cast<size_t>(c.H) * c.hd, SS = static_cast<size_t>(c.H) * c.hd * c.hd;
+			std::mt19937 rng(2000u + c.hd);
+			const uint32_t n_slots = c.batched ? 5u : 1u;
+			const uint32_t slots[4] = {3u, 0u, 4u, 1u};
+			std::vector<float> state = rand_vec(rng, static_cast<size_t>(n_slots) * SS, 0.4f);
+			if (is_bf16 != 0u) {
+				for (float &x : state)
+					x = bf16_to_f32(f32_to_bf16(x));
 			}
-		}
 
-		Buf bq = upload_vec(g, s.q), bk = upload_vec(g, s.k), bv = upload_vec(g, s.v), bg = upload_vec(g, s.g), bb = upload_vec(g, s.beta);
-		Buf bs = upload_vec(g, state), by = alloc_buf(g, static_cast<size_t>(c.n) * W * 4u, 0xFFu);
-		const uint32_t hist_slots = c.n + 1u, hist_off = 1u;
-		Buf bh = alloc_buf(g, static_cast<size_t>(hist_slots) * SS * 4u, 0u);
-		Glm5KdaStepParams sp{};
-		sp.n_tokens         = c.batched ? 1u : c.n;
-		sp.n_items          = c.batched ? c.n : 1u;
-		sp.n_heads          = c.H;
-		sp.head_dim         = c.hd;
-		sp.is_batched       = c.batched ? 1u : 0u;
-		sp.record_history   = c.batched ? 0u : 1u;
-		sp.max_hist_slots   = hist_slots;
-		sp.hist_slot_offset = hist_off;
-		CHECK(run_gpu(g, [&](id<MTLComputeCommandEncoder> enc) {
-			[enc setComputePipelineState:step.get()];
-			[enc setBuffer:bq.get() offset:0 atIndex:0];
-			[enc setBuffer:bk.get() offset:0 atIndex:1];
-			[enc setBuffer:bv.get() offset:0 atIndex:2];
-			[enc setBuffer:bg.get() offset:0 atIndex:3];
-			[enc setBuffer:bb.get() offset:0 atIndex:4];
-			[enc setBuffer:bs.get() offset:0 atIndex:5];
-			[enc setBuffer:by.get() offset:0 atIndex:6];
-			[enc setBuffer:bh.get() offset:0 atIndex:7];
-			[enc setBytes:slots length:sizeof(slots) atIndex:8];
-			[enc setBytes:&sp length:sizeof(sp) atIndex:9];
-			[enc dispatchThreadgroups:MTLSizeMake((c.hd + 3u) / 4u, c.H, sp.n_items) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-			return 0;
-		}), "kda_decode_step runs");
-		const std::string tag = std::string("kda_decode_step / ") + c.name;
-		if (!close_vec(by.read<float>(ref_y.size()), ref_y, 1e-4, tag + " y") ||
-		    !close_vec(bs.read<float>(state.size()), ref_state, 1e-4, tag + " state"))
-			return;
-		if (!c.batched) {
-			const std::vector<float> got_hist = bh.read<float>(static_cast<size_t>(hist_slots) * SS);
-			for (uint32_t t = 0u; t < c.n; t++) {
-				std::vector<float> got(got_hist.begin() + static_cast<size_t>(hist_off + t) * SS,
-						       got_hist.begin() + static_cast<size_t>(hist_off + t + 1u) * SS);
-				if (!close_vec(got, ref_hist[t], 1e-4, tag + " history slot " + std::to_string(t)))
-					return;
+			std::vector<float> ref_state = state, ref_y(static_cast<size_t>(c.n) * W, 0.0f);
+			std::vector<std::vector<float>> ref_hist;
+			if (c.batched) {
+				for (uint32_t i = 0u; i < c.n; i++) {
+					float *sp_slot = ref_state.data() + static_cast<size_t>(slots[i]) * SS;
+					kda_step_ref_cpu(s.q.data() + i * W, s.k.data() + i * W, s.v.data() + i * W, s.g.data() + i * W,
+							 s.beta.data() + static_cast<size_t>(i) * c.H,
+							 sp_slot, ref_y.data() + i * W, c.H, c.hd);
+					if (is_bf16 != 0u) {
+						for (size_t j = 0u; j < SS; j++)
+							sp_slot[j] = bf16_to_f32(f32_to_bf16(sp_slot[j]));
+					}
+				}
+			} else {
+				for (uint32_t t = 0u; t < c.n; t++) {
+					kda_step_ref_cpu(s.q.data() + t * W, s.k.data() + t * W, s.v.data() + t * W, s.g.data() + t * W,
+							 s.beta.data() + static_cast<size_t>(t) * c.H,
+							 ref_state.data(), ref_y.data() + t * W, c.H, c.hd);
+					if (is_bf16 != 0u) {
+						for (float &x : ref_state)
+							x = bf16_to_f32(f32_to_bf16(x));
+					}
+					ref_hist.push_back(ref_state);
+				}
+			}
+
+			Buf bq = upload_vec(g, s.q), bk = upload_vec(g, s.k), bv = upload_vec(g, s.v), bg = upload_vec(g, s.g), bb = upload_vec(g, s.beta);
+			Buf bs;
+			if (is_bf16 != 0u) {
+				std::vector<uint16_t> s16(state.size());
+				for (size_t i = 0u; i < state.size(); i++)
+					s16[i] = f32_to_bf16(state[i]);
+				bs = upload_vec(g, s16);
+			} else {
+				bs = upload_vec(g, state);
+			}
+			Buf by = alloc_buf(g, static_cast<size_t>(c.n) * W * 4u, 0xFFu);
+			const uint32_t hist_slots = c.n + 1u, hist_off = 1u;
+			const size_t hist_elem_bytes = (is_bf16 != 0u) ? 2u : 4u;
+			Buf bh = alloc_buf(g, static_cast<size_t>(hist_slots) * SS * hist_elem_bytes, 0u);
+			Glm5KdaStepParams sp{};
+			sp.n_tokens         = c.batched ? 1u : c.n;
+			sp.n_items          = c.batched ? c.n : 1u;
+			sp.n_heads          = c.H;
+			sp.head_dim         = c.hd;
+			sp.is_batched       = c.batched ? 1u : 0u;
+			sp.record_history   = c.batched ? 0u : 1u;
+			sp.max_hist_slots   = hist_slots;
+			sp.hist_slot_offset = hist_off;
+			sp.state_is_bf16    = is_bf16;
+			CHECK(run_gpu(g, [&](id<MTLComputeCommandEncoder> enc) {
+				[enc setComputePipelineState:step.get()];
+				[enc setBuffer:bq.get() offset:0 atIndex:0];
+				[enc setBuffer:bk.get() offset:0 atIndex:1];
+				[enc setBuffer:bv.get() offset:0 atIndex:2];
+				[enc setBuffer:bg.get() offset:0 atIndex:3];
+				[enc setBuffer:bb.get() offset:0 atIndex:4];
+				[enc setBuffer:bs.get() offset:0 atIndex:5];
+				[enc setBuffer:by.get() offset:0 atIndex:6];
+				[enc setBuffer:bh.get() offset:0 atIndex:7];
+				[enc setBytes:slots length:sizeof(slots) atIndex:8];
+				[enc setBytes:&sp length:sizeof(sp) atIndex:9];
+				[enc dispatchThreadgroups:MTLSizeMake((c.hd + 3u) / 4u, c.H, sp.n_items) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+				return 0;
+			}), "kda_decode_step runs");
+			const std::string tag = std::string("kda_decode_step") + (is_bf16 ? " [bf16] / " : " / ") + c.name;
+			std::vector<float> got_state;
+			if (is_bf16 != 0u) {
+				const std::vector<uint16_t> s16 = bs.read<uint16_t>(state.size());
+				got_state.resize(s16.size());
+				for (size_t i = 0u; i < s16.size(); i++)
+					got_state[i] = bf16_to_f32(s16[i]);
+			} else {
+				got_state = bs.read<float>(state.size());
+			}
+			/* BF16 has 7 mantissa bits: a single exp/fma rounding tie-flip is 1 BF16 ULP (~1e-3). */
+			const double state_tol = (is_bf16 != 0u) ? 2e-3 : 1e-4;
+			const double y_tol     = (is_bf16 != 0u) ? 5e-4 : 1e-4;
+			if (!close_vec(by.read<float>(ref_y.size()), ref_y, y_tol, tag + " y") ||
+			    !close_vec(got_state, ref_state, state_tol, tag + " state"))
+				return;
+			if (!c.batched) {
+				std::vector<float> got_hist;
+				if (is_bf16 != 0u) {
+					const std::vector<uint16_t> h16 = bh.read<uint16_t>(static_cast<size_t>(hist_slots) * SS);
+					got_hist.resize(h16.size());
+					for (size_t i = 0u; i < h16.size(); i++)
+						got_hist[i] = bf16_to_f32(h16[i]);
+				} else {
+					got_hist = bh.read<float>(static_cast<size_t>(hist_slots) * SS);
+				}
+				for (uint32_t t = 0u; t < c.n; t++) {
+					std::vector<float> got(got_hist.begin() + static_cast<size_t>(hist_off + t) * SS,
+							       got_hist.begin() + static_cast<size_t>(hist_off + t + 1u) * SS);
+					if (!close_vec(got, ref_hist[t], state_tol, tag + " history slot " + std::to_string(t)))
+						return;
+				}
 			}
 		}
 	}
-	std::printf("  [PASS] kda_decode_step (head_dim 32-256, multi-token, batched slots, history ring)\n");
+	std::printf("  [PASS] kda_decode_step (fp32 + bf16 state, head_dim 32-256, multi-token, batched slots, history ring)\n");
 }
 
 /* Runs the chunked WY kernels over `s` with the carried `state`; returns y. */
-bool run_kda_chunks(const Gpu &g, const Pso &prep, const Pso &out, const KdaStream &s, std::vector<float> &state, std::vector<float> &y)
+bool run_kda_chunks(const Gpu &g, const Pso &prep, const Pso &out, const KdaStream &s,
+		    std::vector<float> &state, std::vector<float> &y, uint32_t is_bf16 = 0u)
 {
 	const uint32_t n = s.n, H = s.H, hd = s.hd, n_chunks = (n + 31u) / 32u;
 	const size_t W = static_cast<size_t>(H) * hd;
 	Buf bq = upload_vec(g, s.q), bk = upload_vec(g, s.k), bv = upload_vec(g, s.v), bg = upload_vec(g, s.g), bb = upload_vec(g, s.beta);
-	Buf bs = upload_vec(g, state);
+	Buf bs;
+	if (is_bf16 != 0u) {
+		std::vector<uint16_t> s16(state.size());
+		for (size_t i = 0u; i < state.size(); i++)
+			s16[i] = f32_to_bf16(state[i]);
+		bs = upload_vec(g, s16);
+	} else {
+		bs = upload_vec(g, state);
+	}
 	Buf by = alloc_buf(g, static_cast<size_t>(n) * W * 4u, 0xFFu);
 	Buf gc = alloc_buf(g, static_cast<size_t>(n) * W * 4u, 0xFFu), wm = alloc_buf(g, static_cast<size_t>(n) * W * 4u, 0xFFu);
 	Buf um = alloc_buf(g, static_cast<size_t>(n) * W * 4u, 0xFFu), qt = alloc_buf(g, static_cast<size_t>(n) * W * 4u, 0xFFu);
@@ -754,10 +812,11 @@ bool run_kda_chunks(const Gpu &g, const Pso &prep, const Pso &out, const KdaStre
 	Buf aq = alloc_buf(g, static_cast<size_t>(n_chunks) * H * 32u * 32u * 4u, 0xFFu);
 	Buf dend = alloc_buf(g, static_cast<size_t>(n_chunks) * W * 4u, 0xFFu);
 	Glm5KdaChunkParams cp{};
-	cp.n_tokens = n;
-	cp.n_heads  = H;
-	cp.head_dim = hd;
-	cp.n_chunks = n_chunks;
+	cp.n_tokens      = n;
+	cp.n_heads       = H;
+	cp.head_dim      = hd;
+	cp.n_chunks      = n_chunks;
+	cp.state_is_bf16 = is_bf16;
 	const bool ok = run_gpu(g, [&](id<MTLComputeCommandEncoder> enc) {
 		[enc setComputePipelineState:prep.get()];
 		[enc setBuffer:bq.get() offset:0 atIndex:0];
@@ -789,8 +848,14 @@ bool run_kda_chunks(const Gpu &g, const Pso &prep, const Pso &out, const KdaStre
 	});
 	if (!ok)
 		return false;
-	y     = by.read<float>(static_cast<size_t>(n) * W);
-	state = bs.read<float>(state.size());
+	y = by.read<float>(static_cast<size_t>(n) * W);
+	if (is_bf16 != 0u) {
+		const std::vector<uint16_t> s16 = bs.read<uint16_t>(state.size());
+		for (size_t i = 0u; i < s16.size(); i++)
+			state[i] = bf16_to_f32(s16[i]);
+	} else {
+		state = bs.read<float>(state.size());
+	}
 	return true;
 }
 
@@ -808,21 +873,33 @@ void test_kda_chunk_wy(const Gpu &g)
 		{64u, 3u, 64u, 1u},
 		{256u, 1u, 33u, 9u},
 	};
-	for (const Case &c : cases) {
-		const size_t W = static_cast<size_t>(c.H) * c.hd, SS = static_cast<size_t>(c.H) * c.hd * c.hd;
-		std::mt19937 rng(4000u + c.hd + c.n1);
-		std::vector<float> state = rand_vec(rng, SS, 0.4f), ref_state = state;
-		/* Two consecutive calls: the state carried by the first is the second's S0. */
-		for (int call = 0; call < 2; call++) {
-			const uint32_t n = call == 0 ? c.n1 : c.n2;
-			const KdaStream s = make_kda_stream(5000u + c.hd + n + static_cast<uint32_t>(call) * 11u, n, c.H, c.hd);
-			std::vector<float> ref_y(static_cast<size_t>(n) * W, 0.0f), got_y;
-			kda_chunk_wy_ref_cpu(kKdaChunkSize, s.q.data(), s.k.data(), s.v.data(), s.g.data(), s.beta.data(), ref_state.data(), ref_y.data(), n,
-					     c.H, c.hd);
-			CHECK(run_kda_chunks(g, prep, out, s, state, got_y), "kda chunk kernels run");
-			const std::string tag = "kda_chunk_wy (head_dim " + std::to_string(c.hd) + ", call " + std::to_string(call) + ", " + std::to_string(n) + " tokens)";
-			if (!close_vec(got_y, ref_y, 2e-4, tag + " y") || !close_vec(state, ref_state, 2e-4, tag + " state"))
-				return;
+	for (const uint32_t is_bf16 : {0u, 1u}) {
+		for (const Case &c : cases) {
+			const size_t W = static_cast<size_t>(c.H) * c.hd, SS = static_cast<size_t>(c.H) * c.hd * c.hd;
+			std::mt19937 rng(4000u + c.hd + c.n1);
+			std::vector<float> state = rand_vec(rng, SS, 0.4f);
+			if (is_bf16 != 0u) {
+				for (float &x : state)
+					x = bf16_to_f32(f32_to_bf16(x));
+			}
+			std::vector<float> ref_state = state;
+			/* Two consecutive calls: the state carried by the first is the second's S0. */
+			for (int call = 0; call < 2; call++) {
+				const uint32_t n = call == 0 ? c.n1 : c.n2;
+				const KdaStream s = make_kda_stream(5000u + c.hd + n + static_cast<uint32_t>(call) * 11u, n, c.H, c.hd);
+				std::vector<float> ref_y(static_cast<size_t>(n) * W, 0.0f), got_y;
+				kda_chunk_wy_ref_cpu(kKdaChunkSize, s.q.data(), s.k.data(), s.v.data(), s.g.data(), s.beta.data(), ref_state.data(), ref_y.data(), n,
+						     c.H, c.hd);
+				if (is_bf16 != 0u) {
+					for (float &x : ref_state)
+						x = bf16_to_f32(f32_to_bf16(x));
+				}
+				CHECK(run_kda_chunks(g, prep, out, s, state, got_y, is_bf16), "kda chunk kernels run");
+				const std::string tag = std::string("kda_chunk_wy") + (is_bf16 ? " [bf16]" : "") + " (head_dim " + std::to_string(c.hd) + ", call " + std::to_string(call) + ", " + std::to_string(n) + " tokens)";
+				const double tol = (is_bf16 != 0u) ? 5e-3 : 2e-4;
+				if (!close_vec(got_y, ref_y, tol, tag + " y") || !close_vec(state, ref_state, tol, tag + " state"))
+					return;
+			}
 		}
 	}
 	/* The chunked form and the step recurrence are the same function. */
@@ -1209,6 +1286,10 @@ void test_dsa_sparse_decode(const Gpu &g)
 		{"Q8_0 NoPE kpool 1 keep 6, batched", KvCacheType::Q8_0, 64u, 0u, 1u, 6u, true},
 		{"Q4_0 RoPE 32 kpool 3 keep 5, single slot", KvCacheType::Q4_0, 64u, 32u, 3u, 5u, false},
 		{"F16 kv_lora 512 (full lane width) kpool 4 keep 24, batched", KvCacheType::F16, 512u, 0u, 4u, 24u, true},
+		{"BF16 NoPE kpool 2 keep 8, single slot", KvCacheType::BF16, 32u, 0u, 2u, 8u, false},
+		{"F8_E4M3 RoPE 8 kpool 4 keep 4, batched", KvCacheType::F8_E4M3, 40u, 8u, 4u, 4u, true},
+		{"TQ4 RoPE 32 kpool 3 keep 5, single slot", KvCacheType::TQ4, 64u, 32u, 3u, 5u, false},
+		{"TQ3 RoPE 32 kpool 2 keep 6, batched", KvCacheType::TQ3, 64u, 32u, 2u, 6u, true},
 	};
 	const uint32_t H = 3u, nope = 12u;
 	for (const Case &c : cases) {
@@ -1311,6 +1392,7 @@ void test_dsa_sparse_decode(const Gpu &g)
 			rp.n_heads  = H;
 			rp.kv_lora  = c.kvl;
 			rp.n_splits = n_splits;
+			rp.kv_type  = static_cast<uint32_t>(c.type);
 			CHECK(run_gpu(g, [&](id<MTLComputeCommandEncoder> enc) {
 				[enc setComputePipelineState:p1.get()];
 				[enc setBuffer:bqa.get() offset:0 atIndex:0];
@@ -2956,6 +3038,121 @@ void test_e2e_kv_cache_types()
 	std::printf("  [PASS] latent KV cache types (F16, Q8_0) under the DSA path and row-width validation\n");
 }
 
+#ifndef CINDER_LIVE_HIP_TEST
+void test_e2e_extended_kv_and_bf16_kda()
+{
+	TempDir td("ext_kv_kda");
+	SynthCfg cfg = sparse_cfg(2u, 8u);
+	cfg.rope = 32u; /* kvl 32 + rope 32 = 64 (% 32 == 0) */
+	cfg.mtp  = false;
+	const SynthModel m = gen_model(cfg, 5910u, QuantKind::None);
+	std::string path;
+	if (!materialize(m, QuantKind::None, td, "glm5_ext", path))
+		return;
+	const std::vector<int32_t> toks = rand_tokens(5911u, 40u, cfg.vocab);
+
+	/* 1. DSA across BF16 / F8_E4M3 / TQ4 / TQ3 + live BF16 KDA state (chunked prefill + decode). */
+	struct Combo {
+		const char          *name;
+		KvCacheType          kv;
+		RecurrentStateFormat live_s;
+		RecurrentStateFormat cached_s;
+		double               tol_scalar;
+		double               tol_auto;
+	};
+	const Combo combos[] = {
+		{"bf16 + fp32",           KvCacheType::BF16,    RecurrentStateFormat::Fp32, RecurrentStateFormat::Fp32, 3e-3, 8e-3},
+		{"f8_e4m3 + bf16",        KvCacheType::F8_E4M3, RecurrentStateFormat::Bf16, RecurrentStateFormat::Bf16, 1e-2, 2e-2},
+		{"tq4 + bf16/q8_0",       KvCacheType::TQ4,     RecurrentStateFormat::Bf16, RecurrentStateFormat::Q8_0, 2e-2, 3e-2},
+		{"tq3 + bf16/q8_0",       KvCacheType::TQ3,     RecurrentStateFormat::Bf16, RecurrentStateFormat::Q8_0, 3e-2, 5e-2},
+	};
+	for (const Combo &c : combos) {
+		KvPoolConfig kv{};
+		kv.max_seq_len         = 96u;
+		kv.max_slots           = 2u;
+		kv.kv_type_k           = c.kv;
+		kv.kv_type_v           = c.kv;
+		kv.live_state_format   = c.live_s;
+		kv.cached_state_format = c.cached_s;
+
+		std::vector<float> cpu_prefill, cpu_dec;
+		{
+			Rig rc;
+			if (open_rig(path, Dev::Cpu, MatmulPath::Scalar, rc) != 0)
+				return;
+			CHECK(rc.be->alloc_state_paged(kv) == 0, "CPU alloc extended KV+KDA state");
+			if (!forward(rc, 0u, 0u, toks.data(), 36u, cpu_prefill) ||
+			    !forward(rc, 0u, 36u, toks.data() + 36u, 4u, cpu_dec))
+				return;
+		}
+		for (const PathCase &pc : metal_paths()) {
+			Rig rm;
+			if (open_rig(path, Dev::Metal, pc.mp, rm) != 0)
+				return;
+			CHECK(rm.be->alloc_state_paged(kv) == 0, "Metal alloc extended KV+KDA state");
+			std::vector<float> mp_pre, mp_dec;
+			if (!forward(rm, 0u, 0u, toks.data(), 36u, mp_pre) ||
+			    !forward(rm, 0u, 36u, toks.data() + 36u, 4u, mp_dec))
+				return;
+			const double tol = (pc.mp == MatmulPath::Scalar) ? c.tol_scalar : c.tol_auto;
+			if (!logits_match(mp_pre.data() + static_cast<size_t>(35u) * cfg.vocab,
+					  cpu_prefill.data() + static_cast<size_t>(35u) * cfg.vocab,
+					  cfg.vocab, tol, std::string(c.name) + " prefill / " + pc.name) ||
+			    !logits_match(mp_dec.data() + static_cast<size_t>(3u) * cfg.vocab,
+					  cpu_dec.data() + static_cast<size_t>(3u) * cfg.vocab,
+					  cfg.vocab, tol, std::string(c.name) + " decode / " + pc.name))
+				return;
+		}
+	}
+
+	/* 2. KDA live=bf16 speculative history ring + v3 Q8_0 snapshot restore on Metal. */
+	KvPoolConfig kv_rec{};
+	kv_rec.max_seq_len         = 96u;
+	kv_rec.max_slots           = 2u;
+	kv_rec.kv_type_k           = KvCacheType::TQ4;
+	kv_rec.kv_type_v           = KvCacheType::TQ4;
+	kv_rec.live_state_format   = RecurrentStateFormat::Bf16;
+	kv_rec.cached_state_format = RecurrentStateFormat::Q8_0;
+	Rig r;
+	if (open_rig(path, Dev::Metal, MatmulPath::Scalar, r) != 0)
+		return;
+	CHECK(r.be->alloc_state_paged(kv_rec) == 0, "Metal alloc live=bf16 cached=q8_0");
+	std::vector<float> lg;
+	CHECK(forward(r, 0u, 0u, toks.data(), 10u, lg), "prefill 10");
+	CHECK(r.be->snapshot_recurrent_state() == 0, "snapshot_recurrent_state");
+	CHECK(r.be->set_recurrent_history_mode(true, 6u) == 0, "set_recurrent_history_mode");
+	std::vector<float> draft_lg;
+	CHECK(forward(r, 0u, 10u, toks.data() + 10u, 3u, draft_lg), "draft 3");
+	CHECK(r.be->commit_recurrent_slot(1u) == 0, "commit_recurrent_slot(1)");
+	CHECK(r.be->set_recurrent_history_mode(false, 0u) == 0, "disable history");
+	std::vector<float> cont_hist;
+	CHECK(forward(r, 0u, 12u, &toks[12], 1u, cont_hist), "continue after commit(1)");
+
+	CHECK(r.be->rollback_recurrent_state() == 0, "rollback_recurrent_state");
+	std::vector<float> cont_rep;
+	CHECK(forward(r, 0u, 10u, &toks[10], 1u, lg), "replay tok 10");
+	CHECK(forward(r, 0u, 11u, &toks[11], 1u, lg), "replay tok 11");
+	CHECK(forward(r, 0u, 12u, &toks[12], 1u, cont_rep), "replay tok 12");
+	CHECK(max_abs_diff(cont_hist.data(), cont_rep.data(), cfg.vocab) < 1e-4f,
+	      "KDA live=bf16 multi-step history commit(1) == rollback + 1-by-1 replay");
+
+	StateSnapshot snap;
+	CHECK(r.be->capture_state_snapshot_slot(0u, 13u, 0u, snap) == 0, "capture v3 Q8_0 KDA snapshot");
+	StateSnapshotHeader hdr{};
+	std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
+	CHECK(hdr.version == 3u && hdr.magic == kSnapMagicMetal, "v3 Metal snapshot header");
+	CHECK(r.be->restore_state_snapshot_slot(1u, snap, 13u, 0u) == 0, "restore v3 Q8_0 snapshot to slot 1");
+	std::vector<float> s0_lg, s1_lg;
+	CHECK(forward(r, 0u, 13u, &toks[13], 1u, s0_lg) &&
+	      forward(r, 1u, 13u, &toks[13], 1u, s1_lg), "decode slot 0 and restored slot 1");
+	const float q8_diff = max_abs_diff(s0_lg.data(), s1_lg.data(), cfg.vocab);
+	std::printf("  GLM-5 live=bf16 cached=q8_0 KDA+TQ4 snapshot restore diff=%.5f\n", q8_diff);
+	CHECK(logits_match(s1_lg.data(), s0_lg.data(), cfg.vocab, 3e-2, "restored v3 Q8_0 KDA+TQ4 slot stays close to live slot"),
+	      "restored v3 Q8_0 KDA+TQ4 slot stays close to live slot");
+	std::printf("  [PASS] Metal GLM-5 extended KV (BF16/F8_E4M3/TQ4/TQ3) + live BF16 / cached Q8_0 KDA parity\n");
+}
+#endif
+
 /* ------------------------------------------------------------------------- */
 /* DualGpuEngine Metal+CPU integration: topologies, batching, cache, embeds  */
 /* ------------------------------------------------------------------------- */
@@ -3594,6 +3791,9 @@ int main()
 		test_e2e_embedded_and_standalone_mtp();
 		test_e2e_mtp_hidden_export_windows();
 		test_e2e_kv_cache_types();
+#ifndef CINDER_LIVE_HIP_TEST
+		test_e2e_extended_kv_and_bf16_kda();
+#endif
 		test_engine_metal_cpu_topologies();
 		test_engine_metal_cpu_batched_slots();
 		test_engine_metal_cpu_prefix_cache();
