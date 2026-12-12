@@ -1494,6 +1494,25 @@ float fp8_e4m3fn_to_f32(uint8_t b)
 	return out;
 }
 
+uint8_t f32_to_fp8_e4m3fn(float v)
+{
+	uint32_t u = 0u;
+	std::memcpy(&u, &v, sizeof(u));
+	const uint32_t sign = (u >> 24) & 0x80u;
+	const uint32_t a    = u & 0x7FFFFFFFu;
+
+	float af = 0.0f;
+	std::memcpy(&af, &a, sizeof(af));
+	const uint32_t sub = static_cast<uint32_t>(std::lrintf(std::min(af, 1.0f) * 512.0f));
+	const uint32_t rnd = a + 0x7FFFFu + ((a >> 20) & 1u);
+	const uint32_t nrm = (rnd - 0x3C000000u) >> 20;
+
+	uint32_t code = (a < 0x3C800000u) ? sub : nrm;
+	code          = (code > 0x7Eu) ? 0x7Eu : code;
+	code          = (a > 0x7F800000u) ? 0x7Fu : code;
+	return static_cast<uint8_t>(sign | code);
+}
+
 const QuantCpuOps *find_quant_cpu_ops(WeightFormat fmt)
 {
 	if (fmt == WeightFormat::GgmlBlock)

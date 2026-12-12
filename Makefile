@@ -936,11 +936,11 @@ $(ENGINE_OBJ_DIR)/prefix_disk_store.o: engine/prefix_disk_store.cpp engine/prefi
 $(ENGINE_OBJ_DIR)/prefix_cache.o: engine/prefix_cache.cpp engine/prefix_cache.h engine/prefix_disk_store.h engine/backend.h engine/scheduler.h engine/scope_types.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
-$(ENGINE_OBJ_DIR)/kv_block_pool.o: engine/kv_block_pool.cpp engine/kv_block_pool.h engine/backend.h engine/ggml_dequant.h
+$(ENGINE_OBJ_DIR)/kv_block_pool.o: engine/kv_block_pool.cpp engine/kv_block_pool.h engine/backend.h engine/ggml_dequant.h engine/quant_format.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/backend_state_coordinator.o: engine/backend_state_coordinator.cpp engine/backend_state_coordinator.h engine/kv_block_pool.h engine/backend.h engine/model_config.h
+$(ENGINE_OBJ_DIR)/backend_state_coordinator.o: engine/backend_state_coordinator.cpp engine/backend_state_coordinator.h engine/kv_block_pool.h engine/backend.h engine/model_config.h engine/ggml_dequant.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 

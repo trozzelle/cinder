@@ -869,6 +869,8 @@ public:
 			const int crc = fresh.configure(cfg_, schedule_, layer_start_, layer_end_, kv);
 			if (crc != 0)
 				return crc;
+			if (kv.kv_type_k > KvCacheType::Q4_0 || kv.kv_type_v > KvCacheType::Q4_0)
+				return -ENOTSUP;
 		}
 		int rc = bind_thread();
 		if (rc != 0)

@@ -3609,7 +3609,49 @@ void test_backend_kv_cache_types()
 	CHECK(d > 1e-6f, "quantizing the cache changes the result");
 	CHECK(d < 0.3f, "a Q8_0 latent cache stays close to the F16 cache");
 
-	/* A 40-element row (kv_lora 32 + rope 8) cannot use Q8_0 blocks. */
+	/* Extended KV formats (BF16, F8_E4M3, TQ4, TQ3) + live Bf16 / cached Q8_0 KDA state. */
+	const struct {
+		KvCacheType          kt;
+		RecurrentStateFormat live_s;
+		RecurrentStateFormat cached_s;
+		float                tol;
+		const char          *name;
+	} ext_cases[] = {
+		{KvCacheType::BF16,    RecurrentStateFormat::Bf16, RecurrentStateFormat::Bf16, 0.10f, "DSA BF16 + KDA Bf16"},
+		{KvCacheType::F8_E4M3, RecurrentStateFormat::Bf16, RecurrentStateFormat::Q8_0, 3.00f, "DSA F8_E4M3 + KDA Bf16/Q8_0"},
+		{KvCacheType::TQ4,     RecurrentStateFormat::Bf16, RecurrentStateFormat::Q8_0, 4.50f, "DSA TQ4 + KDA Bf16/Q8_0"},
+		{KvCacheType::TQ3,     RecurrentStateFormat::Fp32, RecurrentStateFormat::Q8_0, 7.50f, "DSA TQ3 + KDA Fp32/Q8_0"},
+	};
+	for (const auto &ec : ext_cases) {
+		KvPoolConfig kc{};
+		kc.max_seq_len         = 64u;
+		kc.max_slots           = 2u;
+		kc.kv_type_k           = ec.kt;
+		kc.kv_type_v           = ec.kt;
+		kc.live_state_format   = ec.live_s;
+		kc.cached_state_format = ec.cached_s;
+		Rig re;
+		if (!open_rig(pn, re))
+			return;
+		CHECK(re.be->alloc_state_paged(kc) == 0, ec.name);
+		std::vector<float> le;
+		if (!forward(re, 0u, 0u, toks.data(), 12u, le))
+			return;
+		const float ed = max_abs_diff(le.data(), lf.data(), le.size());
+		std::printf("  [info] %s max_abs_diff=%.4e (tol=%.4e)\n", ec.name, ed, ec.tol);
+		CHECK(ed < ec.tol, ec.name);
+		StateSnapshot snap;
+		CHECK(re.be->capture_state_snapshot_slot(0u, 12u, 0u, snap) == 0 &&
+		      re.be->restore_state_snapshot_slot(1u, snap, 12u, 0u) == 0,
+		      "GLM-5 compressed KDA snapshot capture/restore");
+		std::vector<float> d0, d1;
+		if (!forward(re, 0u, 12u, &toks[12], 1u, d0) || !forward(re, 1u, 12u, &toks[12], 1u, d1))
+			return;
+		CHECK(max_abs_diff(d0.data(), d1.data(), nope.vocab) < 0.15f,
+		      "GLM-5 restored compressed KDA decode tracks live slot");
+	}
+
+	/* A 40-element row (kv_lora 32 + rope 8) cannot use Q8_0/TQ4/TQ3 blocks, but accepts BF16/F8_E4M3. */
 	SynthCfg roped = sparse_cfg(2u, 8u);
 	roped.rope = 8u;
 	roped.mtp = false;
@@ -3621,7 +3663,10 @@ void test_backend_kv_cache_types()
 	if (!open_rig(pr, rr))
 		return;
 	CHECK(rr.be->alloc_state_paged(q8) == -EINVAL, "Q8_0 over a 40-element row is rejected");
-	std::printf("[PASS] latent KV cache types (F16, Q8_0) under the DSA path and row-width validation\n");
+	KvPoolConfig bf16_cfg = q8;
+	bf16_cfg.kv_type_k = KvCacheType::BF16;
+	CHECK(rr.be->alloc_state_paged(bf16_cfg) == 0, "BF16 over a 40-element row is accepted");
+	std::printf("[PASS] latent KV cache types + compressed KDA recurrent state under DSA path\n");
 }
 
 /* ------------------------------------------------------------------------- */

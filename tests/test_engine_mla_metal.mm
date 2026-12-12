@@ -553,9 +553,13 @@ void test_commit_kernel(const Gpu &g)
 				for (uint32_t j = gi * 32u; j < std::min(row, gi * 32u + 32u); j++) {
 					double quantum = 0.0;
 					switch (static_cast<KvCacheType>(kv_type)) {
-					case KvCacheType::F16:  quantum = 2.5e-3 * std::fabs(ref[j]) + 1e-6; break;
-					case KvCacheType::Q8_0: quantum = amax / 127.0 * 1.25 + 1e-6; break;
-					case KvCacheType::Q4_0: quantum = amax / 8.0 * 1.25 + 1e-6; break;
+					case KvCacheType::F16:     quantum = 2.5e-3 * std::fabs(ref[j]) + 1e-6; break;
+					case KvCacheType::BF16:    quantum = 1.6e-2 * std::fabs(ref[j]) + 1e-6; break;
+					case KvCacheType::F8_E4M3: quantum = 1.5e-1 * std::fabs(ref[j]) + 1e-3; break;
+					case KvCacheType::Q8_0:    quantum = amax / 127.0 * 1.25 + 1e-6; break;
+					case KvCacheType::Q4_0:
+					case KvCacheType::TQ4:     quantum = amax / 8.0 * 1.25 + 1e-6; break;
+					case KvCacheType::TQ3:     quantum = amax / 4.0 * 1.25 + 1e-6; break;
 					}
 					if (std::fabs(got[j] - want[j]) > quantum) {
 						std::fprintf(stderr, "[FAIL] mla_kv_commit '%s': token %u element %u: %.6f vs %.6f (limit %.3e)\n",

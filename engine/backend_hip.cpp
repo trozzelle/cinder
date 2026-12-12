@@ -1446,10 +1446,10 @@ public:
 					ld.qsa_kpool = lw.qsa_kpool;
 					if (lw.kind == LayerKind::LinearAttention) {
 						ld.conv_bytes = conv_b;
-						ld.s_bytes    = s_b;
+						ld.s_elems    = s_b / sizeof(float);
 					} else if (lw.kind == LayerKind::KdaLinearAttention) {
 						ld.conv_bytes = cfg_.glm5.kda.conv_state_elems() * sizeof(float);
-						ld.s_bytes    = cfg_.glm5.kda.delta_state_elems() * sizeof(float);
+						ld.s_elems    = cfg_.glm5.kda.delta_state_elems();
 					} else if (lw.kind == LayerKind::DsaMla) {
 						ld.dsa_idx_dim = cfg_.glm5.dsa.head_dim;
 					}
@@ -9391,6 +9391,9 @@ private:
 	int alloc_device_state(const DeviceStateAllocPlan &plan,
 			       const KvBlockPool &initial_pool) override
 	{
+		if (plan.kv_type_k > KvCacheType::Q4_0 || plan.kv_type_v > KvCacheType::Q4_0 ||
+		    plan.live_state_format != RecurrentStateFormat::Fp32)
+			return -ENOTSUP;
 		/* A standalone MLA MTP block has no trunk layers, hence no paged KV, yet still decodes through the Split-K scratch. */
 		const bool want_splitk = plan.has_paged_kv || (cfg_.uses_mla() && mtp_.loaded);
 		size_t bt_bytes        = 0u;

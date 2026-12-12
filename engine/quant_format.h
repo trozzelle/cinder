@@ -69,6 +69,8 @@ int register_quant_cpu_ops(const QuantCpuOps *ops);
 
 /* Bit-exact IEEE/OCP FP8 E4M3FN -> FP32 scalar decoder (bias 7, max ±448, 0x7F/0xFF NaN). */
 float fp8_e4m3fn_to_f32(uint8_t b);
+/* Bit-exact IEEE/OCP FP32 -> FP8 E4M3FN encoder (RNE, saturating +/-448, NaN -> 0x7F/0xFF). */
+uint8_t f32_to_fp8_e4m3fn(float v);
 
 /* Shared MLX Affine (WeightFormat::MlxAffine) geometry helpers (bits in {2,3,4,5,6,8}, gs in {32,64,128}). */
 inline constexpr uint32_t kMlxAffineBitVariants = 6u;

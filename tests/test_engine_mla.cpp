@@ -2857,17 +2857,40 @@ void test_backend_kv_cache_types()
 	CHECK(rq.be->alloc_state_paged(q8) == 0, "Q8_0 latent cache over a 32-element row");
 	CHECK(rf.be->alloc_state(64u) == 0, "F16 latent cache");
 	const std::vector<int32_t> toks = rand_tokens(66u, 11u, nope.vocab);
-	std::vector<float> lq, lf;
-	if (!forward(rq, 0u, 0u, toks.data(), 10u, lq) || !forward(rf, 0u, 0u, toks.data(), 10u, lf))
+	std::vector<float> lq, lf_pre, lf_dec;
+	if (!forward(rq, 0u, 0u, toks.data(), 10u, lq) || !forward(rf, 0u, 0u, toks.data(), 10u, lf_pre))
 		return;
-	const float d = max_abs_diff(lq.data(), lf.data(), lq.size());
+	const float d = max_abs_diff(lq.data(), lf_pre.data(), lq.size());
 	CHECK(d > 1e-6f, "quantizing the cache changes the result");
 	CHECK(d < 0.25f, "Q8_0 latent cache stays close to the F16 cache");
-	if (!forward(rq, 0u, 10u, &toks[10], 1u, lq) || !forward(rf, 0u, 10u, &toks[10], 1u, lf))
+	if (!forward(rq, 0u, 10u, &toks[10], 1u, lq) || !forward(rf, 0u, 10u, &toks[10], 1u, lf_dec))
 		return;
-	CHECK(max_abs_diff(lq.data(), lf.data(), nope.vocab) < 0.25f, "absorbed decode over a Q8_0 cache");
+	CHECK(max_abs_diff(lq.data(), lf_dec.data(), nope.vocab) < 0.25f, "absorbed decode over a Q8_0 cache");
 
-	/* A 40-element row (kv_lora 32 + rope 8) cannot use Q8_0 blocks. */
+	/* Extended KV formats (BF16, F8_E4M3, TQ4, TQ3) over a 32-element latent row. */
+	const struct { KvCacheType t; float tol; const char *name; } ext_cases[] = {
+		{KvCacheType::BF16,    0.15f, "BF16 latent cache"},
+		{KvCacheType::F8_E4M3, 0.75f, "F8_E4M3 latent cache"},
+		{KvCacheType::TQ4,     1.50f, "TQ4 latent cache"},
+		{KvCacheType::TQ3,     2.50f, "TQ3 latent cache"},
+	};
+	for (const auto &ec : ext_cases) {
+		KvPoolConfig kc = q8;
+		kc.kv_type_k = ec.t;
+		kc.kv_type_v = ec.t;
+		Rig re;
+		if (!open_rig(pn, re))
+			return;
+		CHECK(re.be->alloc_state_paged(kc) == 0, ec.name);
+		std::vector<float> le;
+		if (!forward(re, 0u, 0u, toks.data(), 10u, le))
+			return;
+		CHECK(max_abs_diff(le.data(), lf_pre.data(), le.size()) < ec.tol, ec.name);
+		if (!forward(re, 0u, 10u, &toks[10], 1u, le))
+			return;
+		CHECK(max_abs_diff(le.data(), lf_dec.data(), nope.vocab) < ec.tol, ec.name);
+	}
+	/* A 40-element row (kv_lora 32 + rope 8) accepts BF16/F8_E4M3 but rejects block-32 Q8_0/TQ4/TQ3. */
 	SynthCfg dflt;
 	dflt.mtp = false;
 	const SynthModel md = gen_model(dflt, 6601u, QuantKind::None);
@@ -2878,7 +2901,13 @@ void test_backend_kv_cache_types()
 	if (!open_rig(pd, rd))
 		return;
 	CHECK(rd.be->alloc_state_paged(q8) == -EINVAL, "Q8_0 over a 40-element row is rejected");
-	std::printf("[PASS] latent KV cache types (F16, Q8_0) and row-width validation\n");
+	KvPoolConfig tq4_cfg = q8;
+	tq4_cfg.kv_type_k = KvCacheType::TQ4;
+	CHECK(rd.be->alloc_state_paged(tq4_cfg) == -EINVAL, "TQ4 over a 40-element row is rejected");
+	KvPoolConfig fp8_cfg = q8;
+	fp8_cfg.kv_type_k = KvCacheType::F8_E4M3;
+	CHECK(rd.be->alloc_state_paged(fp8_cfg) == 0, "F8_E4M3 over a 40-element row is accepted");
+	std::printf("[PASS] latent KV cache types (F16, Q8_0, BF16, F8_E4M3, TQ4, TQ3) and row-width validation\n");
 }
 
 void test_backend_prefix_cache_over_latent_blocks()

@@ -769,12 +769,7 @@ uint32_t blocks_for(uint32_t tokens) { return (tokens + 15u) / 16u; }
 /* Bytes of one head's row: F16, GGML Q8_0 (34 B per 32 elements) or Q4_0 (18 B per 32 elements). */
 uint32_t row_bytes_of(KvCacheType t, uint32_t hd)
 {
-	switch (t) {
-	case KvCacheType::F16:  return hd * 2u;
-	case KvCacheType::Q8_0: return hd / 32u * 34u;
-	case KvCacheType::Q4_0: return hd / 32u * 18u;
-	}
-	return 0u;
+	return static_cast<uint32_t>(kv_row_bytes(t, hd));
 }
 
 /*
@@ -2326,7 +2321,7 @@ void test_rejections()
 	CHECK(be->alloc_state_paged(kv) == -EINVAL);
 	kv = kv_cfg(2u, static_cast<KvCacheType>(7u));
 	CHECK(be->alloc_state_paged(kv) == -EINVAL);
-	kv = kv_cfg(2u, KvCacheType::F16, static_cast<KvCacheType>(3u));
+	kv = kv_cfg(2u, KvCacheType::F16, static_cast<KvCacheType>(8u));
 	CHECK(be->alloc_state_paged(kv) == -EINVAL);
 	CHECK_EQ(st()->malloc_count, state_mallocs);
 	CHECK(be->alloc_state_paged(kv_cfg(0u)) == -EINVAL);

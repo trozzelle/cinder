@@ -22,7 +22,7 @@ struct StateLayerDesc {
 	bool      has_qsa        = false;
 	uint32_t  qsa_kpool      = 0u;
 	size_t    conv_bytes     = 0u; /* LinearAttention conv1d state bytes per slot */
-	size_t    s_bytes        = 0u; /* LinearAttention DeltaNet S state bytes per slot */
+	size_t    s_elems        = 0u; /* LinearAttention / KDA DeltaNet S state element count per slot */
 	size_t    ple_conv_bytes = 0u; /* PLE conv1d state bytes per slot (0 if none) */
 	uint32_t  dsa_idx_dim    = 0u; /* DsaMla: per-token indexer row of 2 * dsa_idx_dim floats ([key | pool gate]) */
 };
@@ -47,18 +47,19 @@ struct BackendStateGeometry {
 
 /* Validated sizing plan handed to DeviceStateAdapter::alloc_device_state(). */
 struct DeviceStateAllocPlan {
-	uint32_t    max_seq_len  = 0u;
-	uint32_t    max_slots    = 0u;
-	uint32_t    num_blocks   = 0u; /* 0 when !has_paged_kv */
-	bool        has_paged_kv = false;
-	KvCacheType kv_type_k    = KvCacheType::F16;
-	KvCacheType kv_type_v    = KvCacheType::F16;
-	size_t      k_row_bytes  = 0u;
-	size_t      v_row_bytes  = 0u;
-	size_t      k_pool_bytes = 0u;
-	size_t      v_pool_bytes = 0u;
+	uint32_t             max_seq_len         = 0u;
+	uint32_t             max_slots           = 0u;
+	uint32_t             num_blocks          = 0u; /* 0 when !has_paged_kv */
+	bool                 has_paged_kv        = false;
+	KvCacheType          kv_type_k           = KvCacheType::F16;
+	KvCacheType          kv_type_v           = KvCacheType::F16;
+	RecurrentStateFormat live_state_format   = RecurrentStateFormat::Fp32;
+	RecurrentStateFormat cached_state_format = RecurrentStateFormat::Fp32;
+	size_t               k_row_bytes         = 0u;
+	size_t               v_row_bytes         = 0u;
+	size_t               k_pool_bytes        = 0u;
+	size_t               v_pool_bytes        = 0u;
 };
-
 enum class StateAuxKind : uint8_t {
 	QsaIdxK   = 0,
 	ConvState = 1,
@@ -169,6 +170,13 @@ void unpack_kv_stage_to_host(const StateTransferBatch &batch,
 			     const uint8_t *k_stage_base,
 			     const uint8_t *v_stage_base);
 
+/* Shared host codec converting DeltaNet / KDA state S between Fp32, Bf16, and block-32 Q8_0. */
+void convert_recurrent_state(RecurrentStateFormat src_fmt,
+			     const uint8_t *src,
+			     RecurrentStateFormat dst_fmt,
+			     uint8_t *dst,
+			     size_t n_elems);
+
 /*
  * Deep stateful module owning KvBlockPool, CoW write-guards, StateSnapshot v2
  * framing, and PrefillDecode layer-state export/import across all backends.
@@ -231,30 +239,37 @@ public:
 	const KvBlockPool &kv_pool() const { return kv_pool_; }
 	const BackendStateGeometry &geometry() const { return geom_; }
 
-	bool        is_allocated() const { return allocated_; }
-	bool        has_paged_kv() const { return has_paged_kv_; }
-	bool        is_portable_pure_kv() const;
-	uint32_t    max_seq_len() const { return max_seq_len_; }
-	uint32_t    max_slots() const { return max_slots_ > 0u ? max_slots_ : 1u; }
-	uint32_t    allocated_slots() const { return max_slots_; }
-	KvCacheType kv_type_k() const { return kv_type_k_; }
-	KvCacheType kv_type_v() const { return kv_type_v_; }
-	size_t      k_row_bytes() const { return k_row_bytes_; }
-	size_t      v_row_bytes() const { return v_row_bytes_; }
+	bool                 is_allocated() const { return allocated_; }
+	bool                 has_paged_kv() const { return has_paged_kv_; }
+	bool                 is_portable_pure_kv() const;
+	uint32_t             max_seq_len() const { return max_seq_len_; }
+	uint32_t             max_slots() const { return max_slots_ > 0u ? max_slots_ : 1u; }
+	uint32_t             allocated_slots() const { return max_slots_; }
+	KvCacheType          kv_type_k() const { return kv_type_k_; }
+	KvCacheType          kv_type_v() const { return kv_type_v_; }
+	RecurrentStateFormat live_state_format() const { return live_state_format_; }
+	RecurrentStateFormat cached_state_format() const { return cached_state_format_; }
+	size_t               k_row_bytes() const { return k_row_bytes_; }
+	size_t               v_row_bytes() const { return v_row_bytes_; }
+	size_t               layer_live_s_bytes(size_t local_layer) const;
+	size_t               layer_cached_s_bytes(size_t local_layer) const;
 
 private:
 	bool has_owned_recurrent() const;
+	bool has_owned_delta_s() const;
 
 	BackendStateGeometry geom_{};
 	KvBlockPool          kv_pool_{};
-	bool                 allocated_    = false;
-	bool                 has_paged_kv_ = false;
-	uint32_t             max_seq_len_  = 0u;
-	uint32_t             max_slots_    = 0u;
-	KvCacheType          kv_type_k_    = KvCacheType::F16;
-	KvCacheType          kv_type_v_    = KvCacheType::F16;
-	size_t               k_row_bytes_  = 0u;
-	size_t               v_row_bytes_  = 0u;
+	bool                 allocated_           = false;
+	bool                 has_paged_kv_        = false;
+	uint32_t             max_seq_len_         = 0u;
+	uint32_t             max_slots_           = 0u;
+	KvCacheType          kv_type_k_           = KvCacheType::F16;
+	KvCacheType          kv_type_v_           = KvCacheType::F16;
+	RecurrentStateFormat live_state_format_   = RecurrentStateFormat::Fp32;
+	RecurrentStateFormat cached_state_format_ = RecurrentStateFormat::Fp32;
+	size_t               k_row_bytes_         = 0u;
+	size_t               v_row_bytes_         = 0u;
 };
 
 } /* namespace cinder */

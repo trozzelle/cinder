@@ -2115,6 +2115,11 @@ void test_quantized_kv_tracks_f16()
 		{"q8_0", KvCacheType::Q8_0, KvCacheType::Q8_0, 0.08, 0.90},
 		{"k=q8_0 v=q4_0", KvCacheType::Q8_0, KvCacheType::Q4_0, 0.65, 0.40},
 		{"q4_0", KvCacheType::Q4_0, KvCacheType::Q4_0, 0.65, 0.40},
+		{"bf16", KvCacheType::BF16, KvCacheType::BF16, 0.05, 0.95},
+		{"f8_e4m3", KvCacheType::F8_E4M3, KvCacheType::F8_E4M3, 0.25, 0.70},
+		{"tq4", KvCacheType::TQ4, KvCacheType::TQ4, 0.55, 0.45},
+		{"tq3", KvCacheType::TQ3, KvCacheType::TQ3, 0.85, 0.25},
+		{"k=q8_0 v=tq4", KvCacheType::Q8_0, KvCacheType::TQ4, 0.45, 0.55},
 	};
 	constexpr size_t kCases = sizeof(cases) / sizeof(cases[0]);
 	constexpr uint32_t kSeedCount = 6u, kTokens = 13u;
