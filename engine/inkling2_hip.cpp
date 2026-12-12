@@ -133,6 +133,13 @@ struct HipApi {
 		return cuCtxSetCurrent(cuda_ctx);
 	}
 
+	hipError_t bind_current_thread() const
+	{
+		if (!is_cuda)
+			return hipSetDevice ? hipSetDevice(0) : -ENODEV;
+		return (cuCtxSetCurrent && cuda_ctx) ? cuCtxSetCurrent(cuda_ctx) : -ENODEV;
+	}
+
 	bool query_cc(int &maj, int &min) const
 	{
 		if (!is_cuda || !cuDeviceGetAttribute)
@@ -770,7 +777,7 @@ public:
 	{
 		if (!api_.dl)
 			return -ENODEV;
-		const hipError_t hrc = api_.activate_device_0();
+		const hipError_t hrc = api_.bind_current_thread();
 		if (hrc != kHipSuccess) {
 			std::fprintf(stderr, "%s: bind_thread %s(0) failed: %d (%s)\n",
 				     spec_.tag, spec_.sym_set_device, hrc, err_name(api_, hrc));

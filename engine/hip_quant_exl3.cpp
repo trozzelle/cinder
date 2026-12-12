@@ -503,8 +503,8 @@ int exl3_hip_launch_matmul(const void *state,
 	const bool    use_wmma = (route == Exl3Route::Wmma);
 	hipFunction_t fn       = nullptr;
 	if (use_wmma) {
-		/* --fast-prefill takes the generic INT8 kernel (no hot-combo variants) */
-		if (hip_fast_prefill_a8(lc, n_tokens))
+		/* --fast-prefill takes the generic INT8 kernel when loaded (R9700 HIP; CUDA falls back to FP16 WMMA). */
+		if (hip_fast_prefill_a8(lc, n_tokens) && st.fn_wmma_a8)
 			fn = st.fn_wmma_a8;
 		else
 			fn = (hot >= 0 && st.spec[hot].fn_wmma) ? st.spec[hot].fn_wmma : st.fn_wmma;
@@ -842,8 +842,9 @@ int exl3_hip_launch_moe_grouped_gate_up(const void *state,
 		&gg.trellis_stride, &gg.suh_stride, &gg.svh_stride,
 		&ug.trellis_stride, &ug.suh_stride, &ug.svh_stride
 	};
+	const bool a8 = hip_fast_prefill_a8(lc, lc.forward_tokens) && st.fn_moe_grouped_gu_wmma_a8;
 	return lc.launch_kernel(lc.ctx,
-				hip_fast_prefill_a8(lc, lc.forward_tokens) ? st.fn_moe_grouped_gu_wmma_a8 : st.fn_moe_grouped_gu_wmma,
+				a8 ? st.fn_moe_grouped_gu_wmma_a8 : st.fn_moe_grouped_gu_wmma,
 				exl3_blocks(d_ff_exp), max_tiles, 1u,
 				kExl3Threads, 1u, 1u, 0u, params);
 }
@@ -879,7 +880,7 @@ int exl3_hip_launch_moe_grouped_down(const void *state,
 	void *d_suh     = down.bufs[1];
 	void *d_svh     = down.bufs[2];
 
-	const bool            a8 = hip_fast_prefill_a8(lc, lc.forward_tokens);
+	const bool            a8 = hip_fast_prefill_a8(lc, lc.forward_tokens) && st.fn_moe_grouped_down_wmma_a8;
 	const HipMoeL3AccCtx *l3 = lc.moe_l3_acc;
 	if (l3 && l3->is_device_local_vram && l3->acc_i32 && l3->ovf_log && l3->ovf_count &&
 	    l3->sorted_tok_idx && l3->sorted_weights && l3->top_k > 0u && st.fn_moe_grouped_down_acc_i32) {

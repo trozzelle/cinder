@@ -105,6 +105,18 @@ bool should_omit_fp8_wmma_fp8(const char *name)
 	       std::strcmp(name, "moe_grouped_down_fp8_wmma_fp8") == 0;
 }
 
+bool is_rdna4_only_a8_symbol(const char *name)
+{
+	if (!name)
+		return false;
+	return std::strcmp(name, "matmul_exl3_wmma_a8") == 0 ||
+	       std::strcmp(name, "moe_grouped_gate_up_swiglu_exl3_wmma_a8") == 0 ||
+	       std::strcmp(name, "moe_grouped_down_exl3_wmma_a8") == 0 ||
+	       std::strcmp(name, "matmul_fitq_wmma_a8") == 0 ||
+	       std::strcmp(name, "moe_grouped_gate_up_fitq_wmma_a8") == 0 ||
+	       std::strcmp(name, "moe_grouped_down_fitq_wmma_a8") == 0;
+}
+
 void record_launch(mock_cuda_launch_record *log,
 		   int *count,
 		   int cap,
@@ -378,7 +390,7 @@ MOCK_CUDA_EXPORT int cuModuleGetFunction(void **fn, void *module, const char *na
 		*fn = nullptr;
 		return g_st.fail_get_fn_err != 0 ? g_st.fail_get_fn_err : -EIO;
 	}
-	if (should_omit_fp8_wmma_fp8(name)) {
+	if (should_omit_fp8_wmma_fp8(name) || is_rdna4_only_a8_symbol(name)) {
 		*fn = nullptr;
 		return kCuErrNotFound;
 	}

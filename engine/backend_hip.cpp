@@ -140,6 +140,13 @@ struct HipApi {
 		return cuCtxSetCurrent(cuda_ctx);
 	}
 
+	hipError_t bind_current_thread() const
+	{
+		if (!is_cuda)
+			return hipSetDevice ? hipSetDevice(0) : -ENODEV;
+		return (cuCtxSetCurrent && cuda_ctx) ? cuCtxSetCurrent(cuda_ctx) : -ENODEV;
+	}
+
 	bool query_cc(int &maj, int &min) const
 	{
 		if (!is_cuda || !cuDeviceGetAttribute)
@@ -1024,7 +1031,7 @@ public:
 		if (!hip_)
 			return -ENODEV;
 
-		hipError_t hrc = const_cast<HipApi *>(hip_)->activate_device_0();
+		hipError_t hrc = hip_->bind_current_thread();
 		if (hrc != kHipSuccess) {
 			std::fprintf(stderr, "%s: %s(0) failed: %d (%s)\n",
 				     spec_.tag, spec_.sym_set_device, hrc, hip_err_str(hip_, hrc));
@@ -1204,7 +1211,7 @@ public:
 	{
 		if (!hip_)
 			return -ENODEV;
-		hipError_t hrc = const_cast<HipApi *>(hip_)->activate_device_0();
+		hipError_t hrc = hip_->bind_current_thread();
 		if (hrc != kHipSuccess) {
 			std::fprintf(stderr, "%s: bind_thread %s(0) failed: %d (%s)\n",
 				     spec_.tag, spec_.sym_set_device, hrc, hip_err_str(hip_, hrc));

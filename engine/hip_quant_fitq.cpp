@@ -463,7 +463,7 @@ int fitq_hip_launch_matmul(const void *state,
 		return -ENOTSUP;
 
 	const bool    use_wmma = (route == FitqRoute::Wmma);
-	hipFunction_t fn_mm    = use_wmma ? (hip_fast_prefill_a8(lc, n_tokens) ? st.fn_wmma_a8 : st.fn_wmma) : st.fn_gemv;
+	hipFunction_t fn_mm    = use_wmma ? ((hip_fast_prefill_a8(lc, n_tokens) && st.fn_wmma_a8) ? st.fn_wmma_a8 : st.fn_wmma) : st.fn_gemv;
 	if (!fn_mm)
 		return -EINVAL;
 	if (g.rot_in > 1u && !st.fn_rotate_in)
@@ -1035,7 +1035,8 @@ int fitq_hip_launch_moe_grouped_gate_up(const void *state,
 		&ua.flags, &ua.rb, &ua.w_words, &ua.unit,
 		&up_off
 	};
-	const int mrc = lc.launch_kernel(lc.ctx, hip_fast_prefill_a8(lc, lc.forward_tokens) ? st.fn_moe_grouped_gu_wmma_a8 : st.fn_moe_grouped_gu_wmma,
+	const bool a8 = hip_fast_prefill_a8(lc, lc.forward_tokens) && st.fn_moe_grouped_gu_wmma_a8;
+	const int mrc = lc.launch_kernel(lc.ctx, a8 ? st.fn_moe_grouped_gu_wmma_a8 : st.fn_moe_grouped_gu_wmma,
 					 gu_tiles_n, max_tiles, 1u,
 					 kFitqThreads, 1u, 1u, 0u, mp);
 	if (mrc != 0 || plan.fuse_swiglu)
@@ -1110,7 +1111,7 @@ int fitq_hip_launch_moe_grouped_down(const void *state,
 
 	void *act_mm = need_rot_in ? scratch : sorted_act;
 	const HipMoeL3AccCtx *l3 = lc.moe_l3_acc;
-	const bool            a8 = hip_fast_prefill_a8(lc, lc.forward_tokens);
+	const bool            a8 = hip_fast_prefill_a8(lc, lc.forward_tokens) && st.fn_moe_grouped_down_wmma_a8;
 	if (!need_rot_out && l3 && l3->is_device_local_vram && l3->acc_i32 && l3->ovf_log && l3->ovf_count &&
 	    l3->sorted_tok_idx && l3->sorted_weights && l3->top_k > 0u && st.fn_moe_grouped_down_acc_i32) {
 		void    *sorted_tok_idx = l3->sorted_tok_idx;
