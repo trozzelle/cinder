@@ -8,24 +8,32 @@
 #ifndef CINDER_ENGINE_METAL_COMMON_METAL
 #define CINDER_ENGINE_METAL_COMMON_METAL
 
-constant uint GGML_F32    = 0u;
-constant uint GGML_F16    = 1u;
-constant uint GGML_Q4_0   = 2u;
-constant uint GGML_Q5_0   = 6u;
-constant uint GGML_Q5_1   = 7u;
-constant uint GGML_Q8_0   = 8u;
-constant uint GGML_Q2_K   = 10u;
-constant uint GGML_Q3_K   = 11u;
-constant uint GGML_Q4_K   = 12u;
-constant uint GGML_Q5_K   = 13u;
-constant uint GGML_Q6_K   = 14u;
+constant uint GGML_F32     = 0u;
+constant uint GGML_F16     = 1u;
+constant uint GGML_Q4_0    = 2u;
+constant uint GGML_Q4_1    = 3u;
+constant uint GGML_Q5_0    = 6u;
+constant uint GGML_Q5_1    = 7u;
+constant uint GGML_Q8_0    = 8u;
+constant uint GGML_Q2_K    = 10u;
+constant uint GGML_Q3_K    = 11u;
+constant uint GGML_Q4_K    = 12u;
+constant uint GGML_Q5_K    = 13u;
+constant uint GGML_Q6_K    = 14u;
+constant uint GGML_IQ2_XXS = 16u;
+constant uint GGML_IQ2_XS  = 17u;
 constant uint GGML_IQ3_XXS = 18u;
-constant uint GGML_IQ4_NL = 20u;
-constant uint GGML_IQ3_S  = 21u;
-constant uint GGML_IQ4_XS = 23u;
-constant uint GGML_BF16   = 30u;
-constant uint GGML_NVFP4  = 40u;
-
+constant uint GGML_IQ1_S   = 19u;
+constant uint GGML_IQ4_NL  = 20u;
+constant uint GGML_IQ3_S   = 21u;
+constant uint GGML_IQ2_S   = 22u;
+constant uint GGML_IQ4_XS  = 23u;
+constant uint GGML_IQ1_M   = 29u;
+constant uint GGML_BF16    = 30u;
+constant uint GGML_TQ1_0   = 34u;
+constant uint GGML_TQ2_0   = 35u;
+constant uint GGML_MXFP4   = 39u;
+constant uint GGML_NVFP4   = 40u;
 constant uint PLANE_F32   = 1u;
 constant uint PLANE_F16   = 2u;
 constant uint PLANE_BF16  = 3u;
@@ -55,6 +63,13 @@ inline float ue4m3_to_f32(uint x)
 	if (e == 0u)
 		return float(m) * 0.0009765625f; /* m * 2^-9 * 0.5 */
 	return as_type<float>(((e + 119u) << 23) | (m << 20)); /* (1 + m / 8) * 2^(e - 7) * 0.5 */
+}
+
+/* Upstream ggml E8M0 half-scale (0.5 * 2^(x - 127)) matching kvalues_nvfp4 (2 * E2M1). */
+inline float ggml_e8m0_to_fp32_half(uint x)
+{
+	const uint bits = (x < 2u) ? (0x00200000u << x) : ((x - 1u) << 23);
+	return as_type<float>(bits);
 }
 
 inline float f16_bits_to_f32(ushort bits)
