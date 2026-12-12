@@ -62,6 +62,7 @@ struct ServerOptions {
 	std::string     api_key;     /* optional shared secret for Authorization: Bearer / X-Api-Key */
 	uint32_t        idle_release_sec        = 0u; /* release the engine after this many idle seconds; the next request reloads it; 0 = never (--idle-release) */
 	std::string     port_file;   /* write the bound port here once the socket listens, remove it on stop() (--port-file) */
+	std::string     tool_call_parser        = "auto"; /* auto | none | hermes | qwen_xml | llama3 | inkling2 | glm_xml | kimi_k2 | mistral | deepseek | gemma | minimax */
 };
 
 /*
@@ -186,6 +187,8 @@ private:
 	std::condition_variable  phase_cv_;
 	std::string              init_error_;
 	std::string              resolved_fit_reason_;
+	std::string              resolved_chat_template_source_;
+	std::string              resolved_tool_call_parser_;
 
 	DualGpuEngine            engine_;
 	std::thread              worker_thread_;

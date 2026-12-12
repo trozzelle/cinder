@@ -1938,6 +1938,13 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		shutdown();
 		return rc;
 	}
+	if (!opts_.chat_template_file.empty()) {
+		rc = tok_.load_chat_template_file(opts_.chat_template_file, err);
+		if (rc != 0) {
+			shutdown();
+			return rc;
+		}
+	}
 
 	fit_reason_.clear();
 	if (opts_.auto_mode || opts_.context_len == 0u) {

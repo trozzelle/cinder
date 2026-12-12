@@ -207,6 +207,8 @@ struct EngineOptions {
 	bool        enable_cuda_graph   = true;
 	std::string cuda_lib_path;
 	std::string cubin_path;
+	/* Optional explicit Jinja2 chat template file (--chat-template-file). */
+	std::string chat_template_file;
 };
 
 /*
