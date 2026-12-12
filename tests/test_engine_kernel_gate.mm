@@ -2298,7 +2298,10 @@ public:
 				      MatmulPath path,
 				      std::vector<float> &out_act) override
 	{
-		if (exp_end <= exp_start || exp_end > n_experts)
+		if (exp_end <= exp_start || exp_end > n_experts || gscale.size() < exp_end ||
+		    x.size() < static_cast<size_t>(n_tokens) * d_model ||
+		    expert_ids.size() < static_cast<size_t>(n_tokens) * top_k ||
+		    out_act.size() < static_cast<size_t>(n_tokens) * top_k * d_ff_exp)
 			return -EINVAL;
 		const size_t rb   = ggml_row_nbytes(t, d_model);
 		const size_t estr = rb * (2u * d_ff_exp);
@@ -2847,7 +2850,10 @@ public:
 				      MatmulPath path,
 				      std::vector<float> &out_act) override
 	{
-		if (exp_end <= exp_start || exp_end > n_experts)
+		if (exp_end <= exp_start || exp_end > n_experts || gscale.size() < exp_end ||
+		    x.size() < static_cast<size_t>(n_tokens) * d_model ||
+		    expert_ids.size() < static_cast<size_t>(n_tokens) * top_k ||
+		    out_act.size() < static_cast<size_t>(n_tokens) * top_k * d_ff_exp)
 			return -EINVAL;
 		const size_t rb   = ggml_row_nbytes(t, d_model);
 		const size_t estr = rb * (2u * d_ff_exp);
@@ -5086,37 +5092,51 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 										    wbytes.data(), wbytes.size(), x, gscale,
 										    eids, sc.n_tok, kTopK, kBeta, kLBeta,
 										    pl.path, got);
+					double max_abs = 0.0, ref_max = 0.0, rel = 0.0;
+					uint32_t n_fail = 0u;
 					if (rc != 0) {
+						n_fail = 1u;
 						rep_fail("%s moe SiTU_%s %-6s path=%-6s: dispatch failed rc=%d",
 							 be.name(), ggml_name(t), sc.tag, matmul_path_name(pl.path), rc);
-						continue;
-					}
-					double max_abs = 0.0, ref_max = 0.0;
-					bool finite = true, sentinel_ok = true;
-					for (size_t i = 0u; i < ref.size(); i++) {
-						if (ref[i] == kSentinel) {
-							if (got[i] != kSentinel)
-								sentinel_ok = false;
-							continue;
-						}
-						if (!std::isfinite(got[i])) {
-							finite = false;
-							continue;
-						}
-						max_abs = std::max(max_abs, std::fabs(static_cast<double>(got[i]) - ref[i]));
-						ref_max = std::max(ref_max, std::fabs(static_cast<double>(ref[i])));
-					}
-					const double rel = max_abs / std::max(ref_max, 1e-6);
-					const double ceil_rel = (pl.path == MatmulPath::Scalar) ? 5e-4 : 2e-2;
-					if (finite && sentinel_ok && rel <= ceil_rel) {
-						rep_pass("%s moe SiTU_%-7s %-6s path=%-6s max_abs=%.2e rel=%.2e (ref_max=%.2f)",
-							 be.name(), ggml_name(t), sc.tag, matmul_path_name(pl.path),
-							 max_abs, rel, ref_max);
 					} else {
-						rep_fail("%s moe SiTU_%-7s %-6s path=%-6s FAILED: finite=%d sentinel=%d max_abs=%.3e rel=%.3e (ceil %.1e)",
-							 be.name(), ggml_name(t), sc.tag, matmul_path_name(pl.path),
-							 finite ? 1 : 0, sentinel_ok ? 1 : 0, max_abs, rel, ceil_rel);
+						bool finite = true, sentinel_ok = true;
+						for (size_t i = 0u; i < ref.size(); i++) {
+							if (ref[i] == kSentinel) {
+								if (got[i] != kSentinel)
+									sentinel_ok = false;
+								continue;
+							}
+							if (!std::isfinite(got[i])) {
+								finite = false;
+								continue;
+							}
+							max_abs = std::max(max_abs, std::fabs(static_cast<double>(got[i]) - ref[i]));
+							ref_max = std::max(ref_max, std::fabs(static_cast<double>(ref[i])));
+						}
+						rel = max_abs / std::max(ref_max, 1e-6);
+						const double ceil_rel = (pl.path == MatmulPath::Scalar) ? 5e-4 : 2e-2;
+						if (finite && sentinel_ok && rel <= ceil_rel) {
+							rep_pass("%s moe SiTU_%-7s %-6s path=%-6s max_abs=%.2e rel=%.2e (ref_max=%.2f)",
+								 be.name(), ggml_name(t), sc.tag, matmul_path_name(pl.path),
+								 max_abs, rel, ref_max);
+						} else {
+							n_fail = 1u;
+							rep_fail("%s moe SiTU_%-7s %-6s path=%-6s FAILED: finite=%d sentinel=%d max_abs=%.3e rel=%.3e (ceil %.1e)",
+								 be.name(), ggml_name(t), sc.tag, matmul_path_name(pl.path),
+								 finite ? 1 : 0, sentinel_ok ? 1 : 0, max_abs, rel, ceil_rel);
+						}
 					}
+					JsonValue rec = JsonValue::make_object();
+					rec["backend"]  = be.name();
+					rec["suite"]    = "moe_situ";
+					rec["kind"]     = std::string("SiTU_") + ggml_name(t) + " " + sc.tag;
+					rec["family"]   = "gguf";
+					rec["path"]     = matmul_path_name(pl.path);
+					rec["cases"]    = jint(1);
+					rec["failures"] = jint(n_fail);
+					rec["max_abs"]  = jnum(max_abs);
+					rec["max_rel"]  = jnum(rel);
+					g_rep.exact.push_back(std::move(rec));
 				}
 			}
 		}
