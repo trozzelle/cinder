@@ -1378,7 +1378,6 @@ extern "C" __global__ __launch_bounds__(128) void mla_decode_sparse_splitk_p1(co
 		qp[r] = (i < rope_dim) ? qp_row[i] : 0.0f;
 	}
 	if (kv_type_is_rotated(kv_type) && ((kv_lora & 31u) == 0u) && ((rope_dim & 31u) == 0u)) {
-		const uint32_t n_kr = (kv_lora + 31u) >> 5;
 #pragma unroll
 		for (uint32_t r = 0u; r < MLA_KVL_REGS; r++) {
 			if (r < n_kr)

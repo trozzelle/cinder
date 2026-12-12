@@ -571,18 +571,6 @@ static constexpr uint32_t KV_BLOCK_SHIFT  = 4u;
 static constexpr uint32_t KV_TQ32_SIGN_MASK = 0x6A09E667u;
 static constexpr float    KV_TQ32_INV_SQRT  = 0.17677669529663689f;
 
-__device__ static constexpr float KV_TQ4_LUT[16] = {
-	-2.7326f, -2.0690f, -1.6180f, -1.2562f,
-	-0.9424f, -0.6568f, -0.3881f, -0.1284f,
-	+0.1284f, +0.3881f, +0.6568f, +0.9424f,
-	+1.2562f, +1.6180f, +2.0690f, +2.7326f,
-};
-
-__device__ static constexpr float KV_TQ3_LUT[8] = {
-	-2.1519f, -1.3439f, -0.7560f, -0.2451f,
-	+0.2451f, +0.7560f, +1.3439f, +2.1519f,
-};
-
 __device__ __forceinline__ bool kv_type_is_rotated(uint32_t kv_type)
 {
 	return kv_type == KV_TYPE_TQ4 || kv_type == KV_TYPE_TQ3;

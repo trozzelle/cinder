@@ -497,10 +497,13 @@ __device__ __forceinline__ void ink2_store_kv_row(uint32_t kv_type,
 				write_u16_le(blk, f32_to_f16_bits(d));
 		} else {
 			/* TQ4 / TQ3: wave32 RHT32 + block RMS scale + Lloyd-Max codebook. */
-			const float y = kv_rht32_forward_wave(isfinite(v) ? v : 0.0f, lane);
-			const float sum_sq = wave32_sum_all(y * y);
-			const float sigma  = sqrtf(sum_sq * (1.0f / 32.0f));
-			const uint16_t d_bits = f32_to_f16_bits(sigma);
+			float y = kv_rht32_forward_wave(isfinite(v) ? v : 0.0f, lane);
+			if (!isfinite(y))
+				y = 0.0f;
+			const float    sum_sq = wave32_sum_all(y * y);
+			const float    sigma  = sqrtf(sum_sq * (1.0f / 32.0f));
+			const uint16_t d_bits = isnan(sigma) ? 0u
+						: (!(sigma < 65504.0f) ? 0x7BFFu : f32_to_f16_bits(sigma));
 			const float    d      = f16_bits_to_f32(d_bits);
 			const float    id     = (d >= 1e-30f) ? (1.0f / d) : 0.0f;
 			const float    z      = y * id;

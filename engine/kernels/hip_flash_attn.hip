@@ -56,9 +56,6 @@ static constexpr uint32_t FA_P_LD    = 20u;  /* sh_P / V_t row stride: 16 keys +
 #endif
 static constexpr uint32_t FA_THREADS = 128u; /* 4 wave32s                                          */
 
-/* Pseudo KV format for an unrecognized kv_type: every element decodes to 0 (kv_load_elem fallthrough). */
-static constexpr uint32_t FA_KV_TYPE_NONE = 0xFFFFFFFFu;
-
 static_assert(FA_BC == KV_BLOCK_SIZE, "FlashAttention key tile must equal the paged KV block size");
 static_assert(FA_BC == 16u, "one P @ V WMMA k-step must cover exactly one KV block");
 static_assert(FA_BR == (FA_THREADS >> 5) * 16u, "each wave32 owns 16 query rows");
@@ -165,16 +162,6 @@ __device__ __forceinline__ void fa_stage_kv_rows(gpu_f16       *sh,
 		const float l1 = kv_load_elem(KV_TYPE, row, d + 1u);
 		float v0 = (k < n_valid) ? l0 : 0.0f;
 		float v1 = (k < n_valid) ? l1 : 0.0f;
-		if constexpr (KV_TYPE == KV_TYPE_BF16) {
-			if (v0 > 65504.0f)
-				v0 = 65504.0f;
-			else if (v0 < -65504.0f)
-				v0 = -65504.0f;
-			if (v1 > 65504.0f)
-				v1 = 65504.0f;
-			else if (v1 < -65504.0f)
-				v1 = -65504.0f;
-		}
 		if constexpr (TRANSPOSED) {
 			sh[d * FA_P_LD + k]        = gpu_f16_from_f32(v0);
 			sh[(d + 1u) * FA_P_LD + k] = gpu_f16_from_f32(v1);
@@ -401,40 +388,67 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 
 	/* Epilogue: normalize by the softmax denominator, apply the optional sigmoid output gate. */
 	const bool rot_v = kv_type_is_rotated(kv_type_v);
+	if (!rot_v) {
 #pragma unroll
-	for (uint32_t e = 0u; e < 8u; e++) {
-		const uint32_t t = q0 + wave_row0 + wmma_c_row(lane, e);
-		if (t >= n_items)
-			continue;
-		const uint32_t col    = wmma_c_col(lane, e);
-		const float    inv_l  = (l_reg[e] > 0.0f) ? (1.0f / l_reg[e]) : 0.0f;
-		const uint64_t q_base = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
-					 static_cast<uint64_t>(h)) * static_cast<uint64_t>(D);
-#pragma unroll
-		for (uint32_t dt = 0u; dt < N_DT; dt++) {
-			const uint64_t idx = q_base + static_cast<uint64_t>(dt * 16u + col);
-			float val = o[dt][e] * inv_l;
-			if (!rot_v && has_output_gate != 0u)
-				val *= sigmoid_f32(gate[idx]);
-			out[idx] = val;
-		}
-	}
-	if (rot_v) {
-#pragma unroll 1
-		for (uint32_t r = 0u; r < 16u; r++) {
-			const uint32_t t = q0 + wave_row0 + r;
+		for (uint32_t e = 0u; e < 8u; e++) {
+			const uint32_t t = q0 + wave_row0 + wmma_c_row(lane, e);
 			if (t >= n_items)
-				break;
+				continue;
+			const uint32_t col    = wmma_c_col(lane, e);
+			const float    inv_l  = (l_reg[e] > 0.0f) ? (1.0f / l_reg[e]) : 0.0f;
 			const uint64_t q_base = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
 						 static_cast<uint64_t>(h)) * static_cast<uint64_t>(D);
-#pragma unroll 1
-			for (uint32_t g = 0u; g < N_DT / 2u; g++) {
-				const uint64_t idx = q_base + static_cast<uint64_t>((g << 5) + lane);
-				float val = kv_rht32_inverse_wave(out[idx], lane);
+#pragma unroll
+			for (uint32_t dt = 0u; dt < N_DT; dt++) {
+				const uint64_t idx = q_base + static_cast<uint64_t>(dt * 16u + col);
+				float val = o[dt][e] * inv_l;
 				if (has_output_gate != 0u)
 					val *= sigmoid_f32(gate[idx]);
 				out[idx] = val;
 			}
+		}
+	} else {
+		/*
+		 * sh_Q (FA_BR * (D + 8) halfs = 32 * (D + 8) floats, 16-byte aligned) is dead after
+		 * the final __syncthreads() above. Stage 8 rows per wave (32 * D floats across 4 waves)
+		 * in two uniform passes so cross-lane inverse RHT32 reads synchronized LDS instead of
+		 * unsynchronized global memory.
+		 */
+		float *sh_O = reinterpret_cast<float *>(sh_Q) + wave * (8u * D);
+		for (uint32_t half = 0u; half < 2u; half++) {
+			const uint32_t r_base = half * 8u;
+#pragma unroll
+			for (uint32_t e = 0u; e < 8u; e++) {
+				const uint32_t r = wmma_c_row(lane, e);
+				if ((r >> 3) != half || (q0 + wave_row0 + r) >= n_items)
+					continue;
+				const uint32_t col   = wmma_c_col(lane, e);
+				const float    inv_l = (l_reg[e] > 0.0f) ? (1.0f / l_reg[e]) : 0.0f;
+				float         *orow  = sh_O + (r & 7u) * D;
+#pragma unroll
+				for (uint32_t dt = 0u; dt < N_DT; dt++)
+					orow[dt * 16u + col] = o[dt][e] * inv_l;
+			}
+			__syncthreads();
+#pragma unroll 1
+			for (uint32_t lr = 0u; lr < 8u; lr++) {
+				const uint32_t t = q0 + wave_row0 + r_base + lr;
+				if (t >= n_items)
+					break;
+				const float   *orow   = sh_O + lr * D;
+				const uint64_t q_base = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
+							 static_cast<uint64_t>(h)) * static_cast<uint64_t>(D);
+#pragma unroll 1
+				for (uint32_t g = 0u; g < N_DT / 2u; g++) {
+					const uint32_t d   = (g << 5) + lane;
+					const uint64_t idx = q_base + static_cast<uint64_t>(d);
+					float val = kv_rht32_inverse_wave(orow[d], lane);
+					if (has_output_gate != 0u)
+						val *= sigmoid_f32(gate[idx]);
+					out[idx] = val;
+				}
+			}
+			__syncthreads();
 		}
 	}
 }
