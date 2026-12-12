@@ -1168,6 +1168,8 @@ int ManagedServeProcess::start(const InstallPaths &paths,
 	}
 
 	if (child == 0) {
+		if (cfg.isolate_process_group)
+			(void)::setpgid(0, 0);
 		const int devnull = ::open("/dev/null", O_RDONLY);
 		if (devnull >= 0) {
 			(void)::dup2(devnull, STDIN_FILENO);
@@ -1186,6 +1188,8 @@ int ManagedServeProcess::start(const InstallPaths &paths,
 	}
 
 	::close(log_fd);
+	if (cfg.isolate_process_group)
+		(void)::setpgid(child, child);
 	pid_  = child;
 	port_ = chosen_port;
 
