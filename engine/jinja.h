@@ -46,8 +46,8 @@ class JinjaTemplate {
 public:
 	JinjaTemplate();
 	~JinjaTemplate();
-	JinjaTemplate(const JinjaTemplate &) = delete;
-	JinjaTemplate &operator=(const JinjaTemplate &) = delete;
+	JinjaTemplate(const JinjaTemplate &);
+	JinjaTemplate &operator=(const JinjaTemplate &);
 	JinjaTemplate(JinjaTemplate &&) noexcept;
 	JinjaTemplate &operator=(JinjaTemplate &&) noexcept;
 

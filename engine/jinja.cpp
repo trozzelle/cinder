@@ -4259,9 +4259,11 @@ struct JinjaTemplate::Program {
 	std::vector<StmtPtr> stmts;
 };
 
-JinjaTemplate::JinjaTemplate()                                  = default;
-JinjaTemplate::~JinjaTemplate()                                 = default;
-JinjaTemplate::JinjaTemplate(JinjaTemplate &&) noexcept         = default;
+JinjaTemplate::JinjaTemplate()                                    = default;
+JinjaTemplate::~JinjaTemplate()                                   = default;
+JinjaTemplate::JinjaTemplate(const JinjaTemplate &)               = default;
+JinjaTemplate &JinjaTemplate::operator=(const JinjaTemplate &)    = default;
+JinjaTemplate::JinjaTemplate(JinjaTemplate &&) noexcept           = default;
 JinjaTemplate &JinjaTemplate::operator=(JinjaTemplate &&) noexcept = default;
 
 bool JinjaTemplate::valid() const { return prog_ != nullptr; }
