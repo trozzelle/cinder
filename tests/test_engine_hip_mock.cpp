@@ -930,9 +930,9 @@ void add_mlx_affine_tensor(std::vector<MlxSfTensor> &list,
 	uint64_t rows = 1u;
 	for (size_t i = 0; i + 1u < logical_shape.size(); i++)
 		rows *= logical_shape[i];
-	const uint32_t pack     = 32u / bits;
-	const uint64_t w_cols   = in_dim / pack;
+	const uint64_t w_cols   = (in_dim >> 5) * bits;
 	const uint64_t n_groups = in_dim / group_size;
+	const uint64_t w_per_g  = (group_size >> 5) * bits;
 
 	std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
 	std::vector<uint32_t> w_u32(static_cast<size_t>(rows * w_cols), 0u);
@@ -953,17 +953,18 @@ void add_mlx_affine_tensor(std::vector<MlxSfTensor> &list,
 			const float bi = lo;
 			scales_f[static_cast<size_t>(r * n_groups + g)] = sc;
 			biases_f[static_cast<size_t>(r * n_groups + g)] = bi;
-			const uint32_t w_per_g = group_size / pack;
 			for (uint32_t i = 0; i < group_size; i++) {
 				int q = static_cast<int>(std::lround((vals[i] - bi) / sc));
 				q = std::max(0, std::min(static_cast<int>(qmax), q));
-				const uint32_t w_idx = static_cast<uint32_t>(r * w_cols + g * w_per_g + (i / pack));
-				const uint32_t shift = (i % pack) * bits;
-				w_u32[w_idx] |= (static_cast<uint32_t>(q) << shift);
+				const uint64_t bit_off = static_cast<uint64_t>(i) * bits;
+				const uint64_t w_off   = r * w_cols + g * w_per_g + (bit_off >> 5);
+				const uint32_t shift   = static_cast<uint32_t>(bit_off & 31u);
+				w_u32[static_cast<size_t>(w_off)] |= (static_cast<uint32_t>(q) << shift);
+				if (shift + bits > 32u)
+					w_u32[static_cast<size_t>(w_off + 1u)] |= (static_cast<uint32_t>(q) >> (32u - shift));
 			}
 		}
 	}
-
 	auto w_shape = logical_shape;
 	w_shape.back() = w_cols;
 	auto s_shape = logical_shape;
@@ -1141,7 +1142,7 @@ void test_hip_quant_registry()
 		std::vector<uint32_t>  u32s;
 		std::vector<uint64_t>  u64s;
 		int32_t                single_tok = -1;
-		int                    mode = 0; /* 1=mlx_embed, 2=mlx_matmul, 3=mlx_moe_gu, 4=mlx_moe_gu_gen, 5=mlx_moe_dn */
+		int                    mode = 0; /* 1=mlx_embed, 2=mlx_matmul, 3=mlx_moe_gu, 4=mlx_moe_gu_gen, 5=mlx_moe_dn, 6=mlx_blocks */
 	};
 	auto capture_launch = [](void *ctx,
 				 hipFunction_t fn,
@@ -1167,12 +1168,12 @@ void test_hip_quant_registry()
 			cap.single_tok = *static_cast<const int32_t *>(params[14]);
 		} else if (cap.mode == 2) { /* matmul_mlx_* */
 			for (int i = 0; i < 6; i++) cap.ptrs.push_back(get_ptr(i));
-			for (int i = 6; i < 15; i++) cap.u32s.push_back(get_u32(i));
+			for (int i = 6; i < 16; i++) cap.u32s.push_back(get_u32(i));
 		} else if (cap.mode == 3) { /* moe_gate_up_swiglu_mlx_q* */
 			for (int i = 0; i < 9; i++) cap.ptrs.push_back(get_ptr(i));
-			for (int i = 9; i < 25; i++) cap.u32s.push_back(get_u32(i));
-			for (int i = 25; i < 31; i++) cap.u64s.push_back(get_u64(i));
-			cap.u32s.push_back(get_u32(31)); /* up_row_offset */
+			for (int i = 9; i < 27; i++) cap.u32s.push_back(get_u32(i));
+			for (int i = 27; i < 33; i++) cap.u64s.push_back(get_u64(i));
+			cap.u32s.push_back(get_u32(33)); /* up_row_offset */
 		} else if (cap.mode == 4) { /* moe_gate_up_swiglu_mlx_generic */
 			for (int i = 0; i < 9; i++) cap.ptrs.push_back(get_ptr(i));
 			for (int i = 9; i < 29; i++) cap.u32s.push_back(get_u32(i));
@@ -1180,8 +1181,13 @@ void test_hip_quant_registry()
 			cap.u32s.push_back(get_u32(35)); /* up_row_offset */
 		} else if (cap.mode == 5) { /* moe_down_weighted_reduce_mlx_q* */
 			for (int i = 0; i < 7; i++) cap.ptrs.push_back(get_ptr(i));
-			for (int i = 7; i < 18; i++) cap.u32s.push_back(get_u32(i));
-			for (int i = 18; i < 21; i++) cap.u64s.push_back(get_u64(i));
+			for (int i = 7; i < 19; i++) cap.u32s.push_back(get_u32(i));
+			for (int i = 19; i < 22; i++) cap.u64s.push_back(get_u64(i));
+		} else if (cap.mode == 6) { /* matmul_mlx_blocks */
+			for (int i = 0; i < 5; i++) cap.ptrs.push_back(get_ptr(i));
+			for (int i = 5; i < 17; i++) cap.u32s.push_back(get_u32(i));
+			for (int i = 17; i < 20; i++) cap.ptrs.push_back(get_ptr(i));
+			for (int i = 20; i < 22; i++) cap.u32s.push_back(get_u32(i));
 		}
 		return 0;
 	};
@@ -1253,7 +1259,7 @@ void test_hip_quant_registry()
 	CHECK(loader.names[kSymMlx - 2u] == "moe_grouped_gate_up_situ_iq4_xs_wmma");
 	CHECK(loader.names[kSymMlx - 1u] == "matmul_ggml_blocks");
 	CHECK(loader.names[kSymMlx] == "embed_lookup_mlx");
-	CHECK(loader.names[kSymMlxWmma] == "matmul_mlx_q4_g32_wmma");
+	CHECK(loader.names[kSymMlxWmma] == "matmul_mlx_q2_wmma");
 	CHECK(loader.names[kSymFp8 - 1u] == "matmul_mlx_blocks");
 	CHECK(loader.names[kSymFp8] == "embed_lookup_fp8");
 	CHECK(loader.names[kSymFp8 + 1u] == "matmul_fp8_gemv");
@@ -1336,7 +1342,7 @@ void test_hip_quant_registry()
 		CHECK(cap.single_tok == 7);
 	}
 
-	/* 2. All 6 matmul_mlx_q{4,8}_g{32,64,128} variants + independent scale/bias dtypes + decode/prefill */
+	/* 2. All 18 (bits, group_size) pairs across embed_lookup_mlx, matmul_mlx_q*, moe_gate_up, moe_down */
 	struct VariantSpec {
 		uint32_t    bits;
 		uint32_t    gs;
@@ -1346,13 +1352,25 @@ void test_hip_quant_registry()
 		PlaneDtype  s_dt;
 		PlaneDtype  b_dt;
 	};
-	static const VariantSpec kVariants[6] = {
-		{4u,  32u, "matmul_mlx_q4_g32",  "moe_gate_up_swiglu_mlx_q4_g32",  "moe_down_weighted_reduce_mlx_q4_g32",  PlaneDtype::F16,  PlaneDtype::BF16},
-		{4u,  64u, "matmul_mlx_q4_g64",  "moe_gate_up_swiglu_mlx_q4_g64",  "moe_down_weighted_reduce_mlx_q4_g64",  PlaneDtype::BF16, PlaneDtype::F32},
-		{4u, 128u, "matmul_mlx_q4_g128", "moe_gate_up_swiglu_mlx_q4_g128", "moe_down_weighted_reduce_mlx_q4_g128", PlaneDtype::F32,  PlaneDtype::F16},
-		{8u,  32u, "matmul_mlx_q8_g32",  "moe_gate_up_swiglu_mlx_q8_g32",  "moe_down_weighted_reduce_mlx_q8_g32",  PlaneDtype::BF16, PlaneDtype::F16},
-		{8u,  64u, "matmul_mlx_q8_g64",  "moe_gate_up_swiglu_mlx_q8_g64",  "moe_down_weighted_reduce_mlx_q8_g64",  PlaneDtype::F16,  PlaneDtype::F32},
-		{8u, 128u, "matmul_mlx_q8_g128", "moe_gate_up_swiglu_mlx_q8_g128", "moe_down_weighted_reduce_mlx_q8_g128", PlaneDtype::F32,  PlaneDtype::BF16},
+	static const VariantSpec kVariants[18] = {
+		{2u,  32u, "matmul_mlx_q2", "moe_gate_up_swiglu_mlx_q2", "moe_down_weighted_reduce_mlx_q2", PlaneDtype::F16,  PlaneDtype::BF16},
+		{2u,  64u, "matmul_mlx_q2", "moe_gate_up_swiglu_mlx_q2", "moe_down_weighted_reduce_mlx_q2", PlaneDtype::BF16, PlaneDtype::F32},
+		{2u, 128u, "matmul_mlx_q2", "moe_gate_up_swiglu_mlx_q2", "moe_down_weighted_reduce_mlx_q2", PlaneDtype::F32,  PlaneDtype::F16},
+		{3u,  32u, "matmul_mlx_q3", "moe_gate_up_swiglu_mlx_q3", "moe_down_weighted_reduce_mlx_q3", PlaneDtype::BF16, PlaneDtype::F16},
+		{3u,  64u, "matmul_mlx_q3", "moe_gate_up_swiglu_mlx_q3", "moe_down_weighted_reduce_mlx_q3", PlaneDtype::F16,  PlaneDtype::F32},
+		{3u, 128u, "matmul_mlx_q3", "moe_gate_up_swiglu_mlx_q3", "moe_down_weighted_reduce_mlx_q3", PlaneDtype::F32,  PlaneDtype::BF16},
+		{4u,  32u, "matmul_mlx_q4", "moe_gate_up_swiglu_mlx_q4", "moe_down_weighted_reduce_mlx_q4", PlaneDtype::F16,  PlaneDtype::BF16},
+		{4u,  64u, "matmul_mlx_q4", "moe_gate_up_swiglu_mlx_q4", "moe_down_weighted_reduce_mlx_q4", PlaneDtype::BF16, PlaneDtype::F32},
+		{4u, 128u, "matmul_mlx_q4", "moe_gate_up_swiglu_mlx_q4", "moe_down_weighted_reduce_mlx_q4", PlaneDtype::F32,  PlaneDtype::F16},
+		{5u,  32u, "matmul_mlx_q5", "moe_gate_up_swiglu_mlx_q5", "moe_down_weighted_reduce_mlx_q5", PlaneDtype::BF16, PlaneDtype::F16},
+		{5u,  64u, "matmul_mlx_q5", "moe_gate_up_swiglu_mlx_q5", "moe_down_weighted_reduce_mlx_q5", PlaneDtype::F16,  PlaneDtype::F32},
+		{5u, 128u, "matmul_mlx_q5", "moe_gate_up_swiglu_mlx_q5", "moe_down_weighted_reduce_mlx_q5", PlaneDtype::F32,  PlaneDtype::BF16},
+		{6u,  32u, "matmul_mlx_q6", "moe_gate_up_swiglu_mlx_q6", "moe_down_weighted_reduce_mlx_q6", PlaneDtype::F16,  PlaneDtype::BF16},
+		{6u,  64u, "matmul_mlx_q6", "moe_gate_up_swiglu_mlx_q6", "moe_down_weighted_reduce_mlx_q6", PlaneDtype::BF16, PlaneDtype::F32},
+		{6u, 128u, "matmul_mlx_q6", "moe_gate_up_swiglu_mlx_q6", "moe_down_weighted_reduce_mlx_q6", PlaneDtype::F32,  PlaneDtype::F16},
+		{8u,  32u, "matmul_mlx_q8", "moe_gate_up_swiglu_mlx_q8", "moe_down_weighted_reduce_mlx_q8", PlaneDtype::BF16, PlaneDtype::F16},
+		{8u,  64u, "matmul_mlx_q8", "moe_gate_up_swiglu_mlx_q8", "moe_down_weighted_reduce_mlx_q8", PlaneDtype::F16,  PlaneDtype::F32},
+		{8u, 128u, "matmul_mlx_q8", "moe_gate_up_swiglu_mlx_q8", "moe_down_weighted_reduce_mlx_q8", PlaneDtype::F32,  PlaneDtype::BF16},
 	};
 
 	for (const auto &vs : kVariants) {
@@ -1368,20 +1386,28 @@ void test_hip_quant_registry()
 		w.bufs[0]         = fake_ptr(0x1100u);
 		w.bufs[1]         = fake_ptr(0x1200u);
 		w.bufs[2]         = fake_ptr(0x1300u);
-		w.row_bytes[0]    = (K / (32u / vs.bits)) * 4u;
+		w.row_bytes[0]    = (K >> 5) * vs.bits * 4u;
 		w.row_bytes[1]    = (K / vs.gs) * static_cast<uint32_t>(plane_dtype_bytes(vs.s_dt));
 		w.row_bytes[2]    = (K / vs.gs) * static_cast<uint32_t>(plane_dtype_bytes(vs.b_dt));
 		w.K               = K;
 		w.R               = R;
 
+		cap.mode = 1;
+		CHECK(reg.launch_embed(lc, w, fake_ptr(0xA000u), fake_ptr(0xC000u), 2u, K, -1) == 0);
+		CHECK(cap.fn_name == "embed_lookup_mlx");
+		CHECK(cap.u32s[0] == 2u && cap.u32s[1] == K && cap.u32s[2] == vs.bits && cap.u32s[3] == vs.gs);
+		CHECK(cap.u32s[6] == w.row_bytes[0] && cap.u32s[7] == w.row_bytes[1] && cap.u32s[8] == w.row_bytes[2]);
+		CHECK(cap.single_tok == -1);
+
 		cap.mode = 2;
 		auto matmul_params_ok = [&]() -> bool {
 			return cap.ptrs[1] == 0x1100u && cap.ptrs[2] == 0x1200u && cap.ptrs[3] == 0x1300u &&
-			       cap.ptrs[4] == 0xB000u && cap.u32s[8] == 1u &&
-			       cap.u32s[3] == static_cast<uint32_t>(vs.s_dt) &&
-			       cap.u32s[4] == static_cast<uint32_t>(vs.b_dt) &&
-			       cap.u32s[5] == w.row_bytes[0] && cap.u32s[6] == w.row_bytes[1] &&
-			       cap.u32s[7] == w.row_bytes[2];
+			       cap.ptrs[4] == 0xB000u && cap.u32s[9] == 1u &&
+			       cap.u32s[3] == vs.gs &&
+			       cap.u32s[4] == static_cast<uint32_t>(vs.s_dt) &&
+			       cap.u32s[5] == static_cast<uint32_t>(vs.b_dt) &&
+			       cap.u32s[6] == w.row_bytes[0] && cap.u32s[7] == w.row_bytes[1] &&
+			       cap.u32s[8] == w.row_bytes[2];
 		};
 		/* Prefill nt=10 with bias on the explicit scalar path (nt >= kWmmaMinTokens defaults to *_wmma) */
 		HipQuantLaunchCtx lc_scalar = lc;
@@ -1400,7 +1426,8 @@ void test_hip_quant_registry()
 		/* Decode nt=1 without bias -> dummy_buf & has_bias==0 */
 		CHECK(reg.launch_matmul(lc, fake_ptr(0xA000u), 1u, w, nullptr, fake_ptr(0xC000u)) == 0);
 		CHECK(cap.fn_name == vs.matmul_name && cap.gy == 1u);
-		CHECK(cap.ptrs[4] == reinterpret_cast<uintptr_t>(&dummy_sentinel) && cap.u32s[8] == 0u);
+		CHECK(cap.ptrs[4] == reinterpret_cast<uintptr_t>(&dummy_sentinel) && cap.u32s[9] == 0u &&
+		      cap.u32s[3] == vs.gs);
 
 		/* MoE gate+up same-variant (both split and fused_gate_up) */
 		HipExpertWeight g{}, u{}, d{};
@@ -1441,10 +1468,11 @@ void test_hip_quant_registry()
 		CHECK(cap.gx == 32u && cap.gy == 4u && cap.bx == 128u);
 		CHECK(cap.ptrs[1] == 0x2100u && cap.ptrs[2] == 0x2200u && cap.ptrs[3] == 0x2300u);
 		CHECK(cap.ptrs[4] == 0x3100u && cap.ptrs[5] == 0x3200u && cap.ptrs[6] == 0x3300u);
-		CHECK(cap.u32s[6] == static_cast<uint32_t>(vs.s_dt));
-		CHECK(cap.u32s[7] == static_cast<uint32_t>(vs.b_dt));
-		CHECK(cap.u32s[8] == static_cast<uint32_t>(u.plane_dtypes[1]));
-		CHECK(cap.u32s[9] == static_cast<uint32_t>(u.plane_dtypes[2]));
+		CHECK(cap.u32s[6] == vs.gs && cap.u32s[7] == vs.gs);
+		CHECK(cap.u32s[8] == static_cast<uint32_t>(vs.s_dt));
+		CHECK(cap.u32s[9] == static_cast<uint32_t>(vs.b_dt));
+		CHECK(cap.u32s[10] == static_cast<uint32_t>(u.plane_dtypes[1]));
+		CHECK(cap.u32s[11] == static_cast<uint32_t>(u.plane_dtypes[2]));
 		CHECK(cap.u32s.back() == 0u); /* split: up_row_offset == 0 */
 
 		/* Fused gate+up sets up_row_offset == d_ff_exp and requires 2*d_ff_exp expert stride */
@@ -1456,6 +1484,7 @@ void test_hip_quant_registry()
 					     fake_ptr(0x6000u), fake_ptr(0x7000u),
 					     2u, K, 128u, 2u, 1u, 3u) == 0);
 		CHECK(cap.fn_name == vs.moe_gu_name);
+		CHECK(cap.u32s[6] == vs.gs && cap.u32s[7] == vs.gs);
 		CHECK(cap.u32s.back() == 128u);
 
 		/* MoE down */
@@ -1466,32 +1495,53 @@ void test_hip_quant_registry()
 		CHECK(cap.fn_name == vs.moe_dn_name);
 		CHECK(cap.gx == 64u && cap.gy == 2u && cap.bx == 128u);
 		CHECK(cap.ptrs[1] == 0x4100u && cap.ptrs[2] == 0x4200u && cap.ptrs[3] == 0x4300u);
-		CHECK(cap.u32s[6] == static_cast<uint32_t>(vs.s_dt));
-		CHECK(cap.u32s[7] == static_cast<uint32_t>(vs.b_dt));
+		CHECK(cap.u32s[6] == vs.gs);
+		CHECK(cap.u32s[7] == static_cast<uint32_t>(vs.s_dt));
+		CHECK(cap.u32s[8] == static_cast<uint32_t>(vs.b_dt));
 		CHECK(cap.u64s[0] == d.expert_stride[0] &&
 		      cap.u64s[1] == d.expert_stride[1] &&
 		      cap.u64s[2] == d.expert_stride[2]);
 	}
 
-	/* 3. Mixed-parameter MLX MoE gate+up (Q4_G64 + Q8_G32) dispatches to generic fallback */
+	/* 3. MLX MoE gate+up mixed-precision & matmul_mlx_blocks (3-bit & 6-bit):
+	 *    - same bits + differing group_size -> specialized moe_gate_up_swiglu_mlx_q<BITS>
+	 *    - differing bits -> moe_gate_up_swiglu_mlx_generic
+	 */
 	{
 		HipExpertWeight g{}, u{};
 		g.format = u.format = WeightFormat::MlxAffine;
 		g.n_planes = u.n_planes = 3u;
-		g.bits = 4u; g.group_size = 64u;
-		u.bits = 8u; u.group_size = 32u;
+		g.bits = 3u; g.group_size = 32u;
+		u.bits = 3u; u.group_size = 128u;
 		g.plane_dtypes[0] = u.plane_dtypes[0] = PlaneDtype::U32;
 		g.plane_dtypes[1] = PlaneDtype::F16;  g.plane_dtypes[2] = PlaneDtype::BF16;
 		u.plane_dtypes[1] = PlaneDtype::BF16; u.plane_dtypes[2] = PlaneDtype::F32;
 		g.bufs[0] = fake_ptr(0x5100u); g.bufs[1] = fake_ptr(0x5200u); g.bufs[2] = fake_ptr(0x5300u);
 		u.bufs[0] = fake_ptr(0x6100u); u.bufs[1] = fake_ptr(0x6200u); u.bufs[2] = fake_ptr(0x6300u);
+		g.row_bytes[0] = (128u >> 5) * 3u * 4u; g.row_bytes[1] = 4u * 2u; g.row_bytes[2] = 4u * 2u;
+		u.row_bytes[0] = (128u >> 5) * 3u * 4u; u.row_bytes[1] = 1u * 2u; u.row_bytes[2] = 1u * 4u;
+		for (int p = 0; p < 3; p++) {
+			g.expert_stride[p] = static_cast<uint64_t>(g.row_bytes[p]) * 64u;
+			u.expert_stride[p] = static_cast<uint64_t>(u.row_bytes[p]) * 64u;
+		}
+		g.K = u.K = 128u; g.R = u.R = 64u; g.n_local = u.n_local = 2u;
+
+		cap.mode = 3;
+		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(0x10u), g, u, false,
+					     fake_ptr(0x20u), fake_ptr(0x30u),
+					     1u, 128u, 64u, 2u, 0u, 2u) == 0);
+		CHECK(cap.fn_name == "moe_gate_up_swiglu_mlx_q3");
+		CHECK(cap.u32s[6] == 32u && cap.u32s[7] == 128u);
+
+		/* Differing bits (Q4_G64 + Q8_G32 and Q3_G32 + Q5_G64) dispatch to generic fallback */
+		g.bits = 4u; g.group_size = 64u;
+		u.bits = 8u; u.group_size = 32u;
 		g.row_bytes[0] = 64u; g.row_bytes[1] = 4u;  g.row_bytes[2] = 4u;
 		u.row_bytes[0] = 128u; u.row_bytes[1] = 8u; u.row_bytes[2] = 16u;
 		for (int p = 0; p < 3; p++) {
 			g.expert_stride[p] = static_cast<uint64_t>(g.row_bytes[p]) * 64u;
 			u.expert_stride[p] = static_cast<uint64_t>(u.row_bytes[p]) * 64u;
 		}
-		g.K = u.K = 128u; g.R = u.R = 64u; g.n_local = u.n_local = 2u;
 
 		cap.mode = 4;
 		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(0x10u), g, u, false,
@@ -1503,6 +1553,37 @@ void test_hip_quant_registry()
 		CHECK(cap.u32s[11] == static_cast<uint32_t>(PlaneDtype::BF16));
 		CHECK(cap.u32s[12] == static_cast<uint32_t>(PlaneDtype::BF16));
 		CHECK(cap.u32s[13] == static_cast<uint32_t>(PlaneDtype::F32));
+
+		/* matmul_mlx_blocks (HeadScreen) for 3-bit and 6-bit MLX lm_head */
+		for (const uint32_t blk_bits : {3u, 6u}) {
+			const uint32_t gs = (blk_bits == 3u) ? 32u : 64u;
+			HipWeight lm{};
+			lm.format          = WeightFormat::MlxAffine;
+			lm.n_planes        = 3u;
+			lm.bits            = blk_bits;
+			lm.group_size      = gs;
+			lm.plane_dtypes[0] = PlaneDtype::U32;
+			lm.plane_dtypes[1] = PlaneDtype::F16;
+			lm.plane_dtypes[2] = PlaneDtype::BF16;
+			lm.bufs[0]         = fake_ptr(0x1100u);
+			lm.bufs[1]         = fake_ptr(0x1200u);
+			lm.bufs[2]         = fake_ptr(0x1300u);
+			lm.K               = 256u;
+			lm.R               = 512u;
+			lm.row_bytes[0]    = (lm.K >> 5) * blk_bits * 4u;
+			lm.row_bytes[1]    = (lm.K / gs) * 2u;
+			lm.row_bytes[2]    = (lm.K / gs) * 2u;
+
+			cap.mode = 6;
+			CHECK(reg.launch_matmul_blocks(lc, fake_ptr(0xA000u), 2u, lm, fake_ptr(0xC000u),
+						       2048u, 4u, fake_ptr(0xD100u), fake_ptr(0xD200u),
+						       fake_ptr(0xD300u), 16u, true) == 0);
+			CHECK(cap.fn_name == "matmul_mlx_blocks");
+			CHECK(cap.gx == 16u * 32u && cap.gy == 2u && cap.bx == 128u);
+			CHECK(cap.u32s[3] == blk_bits && cap.u32s[4] == gs);
+			CHECK(cap.u32s[7] == lm.row_bytes[0]);
+			CHECK(cap.u32s[13] == 1u); /* use_ids */
+		}
 
 		/* Cross-format (GgmlBlock + MlxAffine) must fail with -ENOTSUP */
 		HipExpertWeight gg{};
@@ -1518,6 +1599,7 @@ void test_hip_quant_registry()
 
 	/* 4. Invalid plane descriptors, dtypes, alignments, minimum widths, null pointers, and validate_bundle */
 	{
+		cap.mode = 0;
 		HipWeight bad{};
 		bad.format = WeightFormat::MlxAffine;
 		bad.n_planes = 2u; /* must be 3 */
@@ -1535,9 +1617,8 @@ void test_hip_quant_registry()
 		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad, nullptr, fake_ptr(20u)) == -EINVAL);
 
 		bad.bufs[2] = fake_ptr(3u);
-		bad.bits = 3u;
+		bad.bits = 7u; /* unsupported bit width */
 		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad, nullptr, fake_ptr(20u)) == -EINVAL);
-
 		bad.bits = 4u;
 		bad.K = 96u; /* not divisible by group_size=64 */
 		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad, nullptr, fake_ptr(20u)) == -EINVAL);
@@ -1670,18 +1751,42 @@ void test_hip_quant_registry()
 		WeightBundle wb_mlx{};
 		wb_mlx.format = WeightFormat::MlxAffine;
 		wb_mlx.n_planes = 3u;
-		wb_mlx.bits = 4u;
+		wb_mlx.planes[0].dtype = PlaneDtype::U32;
+		wb_mlx.planes[1].dtype = PlaneDtype::F32;
+		wb_mlx.planes[2].dtype = PlaneDtype::BF16;
+		for (uint32_t vb : {2u, 3u, 4u, 5u, 6u, 8u}) {
+			for (uint32_t vgs : {32u, 64u, 128u}) {
+				wb_mlx.bits = vb;
+				wb_mlx.group_size = vgs;
+				wb_mlx.planes[0].row_bytes = (128u >> 5) * vb * 4u;
+				wb_mlx.planes[1].row_bytes = (128u / vgs) * 4u;
+				wb_mlx.planes[2].row_bytes = (128u / vgs) * 2u;
+				CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == 0);
+				CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, true) == 0); /* 0 expert_stride defaults to R*row_bytes */
+			}
+		}
+		/* Truncated row_bytes[0] must fail with -EINVAL */
+		wb_mlx.bits = 3u;
 		wb_mlx.group_size = 64u;
-		wb_mlx.planes[0].dtype = PlaneDtype::U32;  wb_mlx.planes[0].row_bytes = 64u;
-		wb_mlx.planes[1].dtype = PlaneDtype::F32;  wb_mlx.planes[1].row_bytes = 8u;
-		wb_mlx.planes[2].dtype = PlaneDtype::BF16; wb_mlx.planes[2].row_bytes = 4u;
-		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == 0);
-		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, true) == 0); /* 0 expert_stride defaults to R*row_bytes */
+		wb_mlx.planes[0].row_bytes = ((128u >> 5) * 3u * 4u) - 4u;
+		wb_mlx.planes[1].row_bytes = 8u;
+		wb_mlx.planes[2].row_bytes = 4u;
+		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -EINVAL);
+		wb_mlx.planes[0].row_bytes = (128u >> 5) * 3u * 4u;
 		wb_mlx.planes[1].row_bytes = 10u; /* F32 unaligned */
 		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -EINVAL);
 		wb_mlx.planes[1].row_bytes = 8u;
-		wb_mlx.bits = 2u; /* unsupported bit width */
-		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -ENOTSUP);
+		for (uint32_t bad_bits : {1u, 7u}) {
+			wb_mlx.bits = bad_bits;
+			CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -ENOTSUP);
+		}
+		wb_mlx.bits = 4u;
+		for (uint32_t bad_gs : {16u, 256u}) {
+			wb_mlx.group_size = bad_gs;
+			CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -ENOTSUP);
+		}
+		wb_mlx.group_size = 64u;
+		wb_mlx.planes[0].row_bytes = 64u;
 
 		/* Non-RowMajor plane layout rejected by built-in GgmlBlock and MlxAffine validators */
 		wb_gg_ok.planes[0].row_bytes = 72u;
@@ -1690,7 +1795,6 @@ void test_hip_quant_registry()
 		wb_mlx.bits             = 4u;
 		wb_mlx.planes[1].layout = PlaneLayout::InputVec;
 		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -EINVAL);
-
 		/* Built-in HIP launchers reject non-RowMajor plane layouts and non-zero tile_row_phase */
 		HipWeight bad_gg{};
 		bad_gg.format           = WeightFormat::GgmlBlock;
@@ -1751,7 +1855,7 @@ void test_hip_quant_registry()
 		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(10u), fused_mlx, empty_up, true,
 					     fake_ptr(20u), fake_ptr(30u),
 					     1u, 128u, 16u, 2u, 0u, 2u) == 0);
-		CHECK(cap.fn_name == "moe_gate_up_swiglu_mlx_q4_g64");
+		CHECK(cap.fn_name == "moe_gate_up_swiglu_mlx_q4");
 		/* Confirm MLX launcher rejects non-RowMajor layout */
 		HipExpertWeight bad_mlx = fused_mlx;
 		bad_mlx.plane_layouts[1] = PlaneLayout::InputVec;
@@ -1980,7 +2084,7 @@ void test_hip_mlx_end_to_end(const std::string &mock_lib_path,
 		/* Exact expected 3-plane H2D byte total vs naive F32-repacked bytes */
 		auto mlx_bytes = [](uint32_t rows, uint32_t K, uint32_t bits, uint32_t gs,
 				    size_t s_elem, size_t b_elem) -> size_t {
-			const size_t w_rb = static_cast<size_t>(K / (32u / bits)) * 4u;
+			const size_t w_rb = static_cast<size_t>((K >> 5) * bits) * 4u;
 			const size_t s_rb = static_cast<size_t>(K / gs) * s_elem;
 			const size_t b_rb = static_cast<size_t>(K / gs) * b_elem;
 			return static_cast<size_t>(rows) * (w_rb + s_rb + b_rb);
@@ -2270,14 +2374,14 @@ void test_hip_mlx_end_to_end(const std::string &mock_lib_path,
 			write_moe_route(bi.cpu_ptr, 16384u, 16u, mcfg.n_experts_used, mcfg.n_experts);
 			st->launch_log_count = 0;
 			CHECK(worker->run_moe_experts_from_shared(0u, 16u, shared, 0u, 16384u, 32768u, true) == 0);
-			CHECK(wmma_grouped_sequence_ok(st, "moe_grouped_gate_up_swiglu_mlx_q4_g64_wmma",
-						       "moe_grouped_down_mlx_q4_g64_wmma",
+			CHECK(wmma_grouped_sequence_ok(st, "moe_grouped_gate_up_swiglu_mlx_q4_wmma",
+						       "moe_grouped_down_mlx_q4_wmma",
 						       (DFF_E + 63u) / 64u, (D + 63u) / 64u, 2u, 16u,
 						       mcfg.n_experts_used, D));
 			st->launch_log_count = 0;
 			CHECK(worker->run_moe_experts_from_shared(1u, 16u, shared, 0u, 16384u, 32768u, true) == 0);
-			CHECK(wmma_grouped_sequence_ok(st, "moe_grouped_gate_up_swiglu_mlx_q8_g32_wmma",
-						       "moe_grouped_down_mlx_q8_g32_wmma",
+			CHECK(wmma_grouped_sequence_ok(st, "moe_grouped_gate_up_swiglu_mlx_q8_wmma",
+						       "moe_grouped_down_mlx_q8_wmma",
 						       (DFF_E + 63u) / 64u, (D + 63u) / 64u, 2u, 16u,
 						       mcfg.n_experts_used, D));
 
@@ -3453,18 +3557,18 @@ void test_hip_fp8_end_to_end(const std::string &mock_lib_path,
 constexpr const char *kSigGgmlDense  = "pppp" "uuuuu";
 constexpr const char *kSigGgmlGateUp = "pppppp" "uuuu" "qqq";
 constexpr const char *kSigGgmlDown   = "ppppp" "uuu" "q";
-constexpr const char *kSigMlxDense   = "pppppp" "uuuuuuuuu";
-constexpr const char *kSigMlxGateUp  = "pppppppppp" "uuuuuuuuuuuu" "qqqqqq" "u";
-constexpr const char *kSigMlxDown    = "ppppppp" "uuuuuuu" "qqq";
+constexpr const char *kSigMlxDense   = "pppppp" "uuuuuuuuuu";
+constexpr const char *kSigMlxGateUp  = "pppppppppp" "uuuuuuuuuuuuuu" "qqqqqq" "u";
+constexpr const char *kSigMlxDown    = "ppppppp" "uuuuuuuu" "qqq";
 constexpr const char *kSigFp8Dense   = "ppppp" "uuuuuuuuuuu";
 constexpr const char *kSigFp8GateUp  = "pppppppp" "uuuuuuuuuuuuuuu" "qqqq";
 constexpr const char *kSigFp8Down    = "pppppp" "uuuuuuuu" "qq";
 static_assert(std::char_traits<char>::length(kSigGgmlDense) == 9u &&
 	      std::char_traits<char>::length(kSigGgmlGateUp) == 13u &&
 	      std::char_traits<char>::length(kSigGgmlDown) == 9u &&
-	      std::char_traits<char>::length(kSigMlxDense) == 15u &&
-	      std::char_traits<char>::length(kSigMlxGateUp) == 29u &&
-	      std::char_traits<char>::length(kSigMlxDown) == 17u &&
+	      std::char_traits<char>::length(kSigMlxDense) == 16u &&
+	      std::char_traits<char>::length(kSigMlxGateUp) == 31u &&
+	      std::char_traits<char>::length(kSigMlxDown) == 18u &&
 	      std::char_traits<char>::length(kSigFp8Dense) == 16u &&
 	      std::char_traits<char>::length(kSigFp8GateUp) == 27u &&
 	      std::char_traits<char>::length(kSigFp8Down) == 16u,
@@ -3563,12 +3667,12 @@ struct WmmaMlxCase {
 	PlaneDtype  b_dt;
 };
 constexpr WmmaMlxCase kWmmaMlxCases[6] = {
-	{4u,  32u, "mlx_q4_g32",  PlaneDtype::F16,  PlaneDtype::BF16},
-	{4u,  64u, "mlx_q4_g64",  PlaneDtype::BF16, PlaneDtype::F32},
-	{4u, 128u, "mlx_q4_g128", PlaneDtype::F32,  PlaneDtype::F16},
-	{8u,  32u, "mlx_q8_g32",  PlaneDtype::BF16, PlaneDtype::F16},
-	{8u,  64u, "mlx_q8_g64",  PlaneDtype::F16,  PlaneDtype::F32},
-	{8u, 128u, "mlx_q8_g128", PlaneDtype::F32,  PlaneDtype::BF16},
+	{2u,  32u, "mlx_q2", PlaneDtype::F16,  PlaneDtype::BF16},
+	{3u,  64u, "mlx_q3", PlaneDtype::BF16, PlaneDtype::F32},
+	{4u, 128u, "mlx_q4", PlaneDtype::F32,  PlaneDtype::F16},
+	{5u,  32u, "mlx_q5", PlaneDtype::BF16, PlaneDtype::F16},
+	{6u,  64u, "mlx_q6", PlaneDtype::F16,  PlaneDtype::F32},
+	{8u, 128u, "mlx_q8", PlaneDtype::F32,  PlaneDtype::BF16},
 };
 
 void *wmma_ptr(uintptr_t v)
@@ -3622,7 +3726,7 @@ HipWeight wmma_mlx_weight(const WmmaMlxCase &v, uint32_t K, uint32_t R, uintptr_
 	w.plane_dtypes[2] = v.b_dt;
 	for (uint32_t p = 0u; p < 3u; p++)
 		w.bufs[p] = wmma_ptr(base + 0x100u * p);
-	w.row_bytes[0] = (K / (32u / v.bits)) * 4u;
+	w.row_bytes[0] = (K >> 5) * v.bits * 4u;
 	w.row_bytes[1] = (K / v.gs) * static_cast<uint32_t>(plane_dtype_bytes(v.s_dt));
 	w.row_bytes[2] = (K / v.gs) * static_cast<uint32_t>(plane_dtype_bytes(v.b_dt));
 	w.K            = K;
@@ -3643,7 +3747,7 @@ HipExpertWeight wmma_mlx_expert(const WmmaMlxCase &v, PlaneDtype s_dt, PlaneDtyp
 	e.plane_dtypes[2] = b_dt;
 	for (uint32_t p = 0u; p < 3u; p++)
 		e.bufs[p] = wmma_ptr(base + 0x100u * p);
-	e.row_bytes[0] = (K / (32u / v.bits)) * 4u;
+	e.row_bytes[0] = (K >> 5) * v.bits * 4u;
 	e.row_bytes[1] = (K / v.gs) * static_cast<uint32_t>(plane_dtype_bytes(s_dt));
 	e.row_bytes[2] = (K / v.gs) * static_cast<uint32_t>(plane_dtype_bytes(b_dt));
 	for (uint32_t p = 0u; p < 3u; p++)
@@ -4099,33 +4203,37 @@ void test_hip_wmma_registry()
 		}
 	}
 
-	/* 4. MLX dense routing for all six (bits, group_size) variants */
+	/* 4. MLX dense routing for all 18 (bits, group_size) pairs */
 	{
 		const uint32_t K = 256u, R = 130u;
 		cap.sig = kSigMlxDense;
-		for (const WmmaMlxCase &v : kWmmaMlxCases) {
-			const HipWeight   w           = wmma_mlx_weight(v, K, R, 0x1000u);
-			const std::string scalar_name = std::string("matmul_") + v.tag;
-			const uint64_t    sdt         = static_cast<uint32_t>(v.s_dt);
-			const uint64_t    bdt         = static_cast<uint32_t>(v.b_dt);
-			for (uint32_t n : {1u, 7u, 8u, 64u}) {
-				const bool wmma = n >= kWmmaMinTokens;
+		for (const WmmaMlxCase &base : kWmmaMlxCases) {
+			for (const uint32_t gs : {32u, 64u, 128u}) {
+				WmmaMlxCase v = base;
+				v.gs = gs;
+				const HipWeight   w           = wmma_mlx_weight(v, K, R, 0x1000u);
+				const std::string scalar_name = std::string("matmul_") + v.tag;
+				const uint64_t    sdt         = static_cast<uint32_t>(v.s_dt);
+				const uint64_t    bdt         = static_cast<uint32_t>(v.b_dt);
+				for (uint32_t n : {1u, 7u, 8u, 64u}) {
+					const bool wmma = n >= kWmmaMinTokens;
+					cap.launches.clear();
+					CHECK(reg.launch_matmul(lc, x_ptr, n, w, wmma_ptr(0xB000u), y_ptr) == 0);
+					CHECK(wmma_expect_launch(cap, wmma ? scalar_name + "_wmma" : scalar_name,
+								 wmma ? (R + 63u) / 64u : (R + 3u) / 4u,
+								 wmma ? (n + 63u) / 64u : (n + 7u) / 8u, 128u,
+								 {0xA000u, 0x1000u, 0x1100u, 0x1200u, 0xB000u, 0xC000u, n, K, R, gs,
+								  sdt, bdt, w.row_bytes[0], w.row_bytes[1], w.row_bytes[2], 1u}));
+				}
 				cap.launches.clear();
-				CHECK(reg.launch_matmul(lc, x_ptr, n, w, wmma_ptr(0xB000u), y_ptr) == 0);
-				CHECK(wmma_expect_launch(cap, wmma ? scalar_name + "_wmma" : scalar_name,
-							 wmma ? (R + 63u) / 64u : (R + 3u) / 4u,
-							 wmma ? (n + 63u) / 64u : (n + 7u) / 8u, 128u,
-							 {0xA000u, 0x1000u, 0x1100u, 0x1200u, 0xB000u, 0xC000u, n, K, R, sdt, bdt,
-							  w.row_bytes[0], w.row_bytes[1], w.row_bytes[2], 1u}));
+				CHECK(reg.launch_matmul(with_path(MatmulPath::Scalar), x_ptr, 64u, w, nullptr, y_ptr) == 0);
+				CHECK(wmma_expect_launch(cap, scalar_name, (R + 3u) / 4u, 8u, 128u,
+							 {0xA000u, 0x1000u, 0x1100u, 0x1200u, dummy_p, 0xC000u, 64u, K, R, gs,
+							  sdt, bdt, w.row_bytes[0], w.row_bytes[1], w.row_bytes[2], 0u}));
+				cap.launches.clear();
+				CHECK(reg.launch_matmul(with_path(MatmulPath::Mpp), x_ptr, 64u, w, nullptr, y_ptr) == -ENOTSUP);
+				CHECK(cap.launches.empty());
 			}
-			cap.launches.clear();
-			CHECK(reg.launch_matmul(with_path(MatmulPath::Scalar), x_ptr, 64u, w, nullptr, y_ptr) == 0);
-			CHECK(wmma_expect_launch(cap, scalar_name, (R + 3u) / 4u, 8u, 128u,
-						 {0xA000u, 0x1000u, 0x1100u, 0x1200u, dummy_p, 0xC000u, 64u, K, R, sdt, bdt,
-						  w.row_bytes[0], w.row_bytes[1], w.row_bytes[2], 0u}));
-			cap.launches.clear();
-			CHECK(reg.launch_matmul(with_path(MatmulPath::Mpp), x_ptr, 64u, w, nullptr, y_ptr) == -ENOTSUP);
-			CHECK(cap.launches.empty());
 		}
 	}
 
@@ -4244,50 +4352,54 @@ void test_hip_wmma_registry()
 		CHECK(cap.launches.empty());
 	}
 
-	/* 7. MLX token-grouped MoE: six variants with independent scale / bias dtypes per projection */
+	/* 7. MLX token-grouped MoE: all 18 (bits, group_size) pairs + mixed gs + mismatched bits veto */
 	{
 		const uint32_t d_model = 256u, d_ff = 256u, max_tiles = 5u;
 		void *const sorted_x = wmma_ptr(0x5000u), *const tile_map = wmma_ptr(0x6000u);
 		void *const tile_cnt = wmma_ptr(0x7000u), *const act = wmma_ptr(0x8000u), *const out = wmma_ptr(0x9000u);
-		for (const WmmaMlxCase &v : kWmmaMlxCases) {
-			const HipExpertWeight g = wmma_mlx_expert(v, v.s_dt, v.b_dt, d_model, d_ff, 4u, 0x2000u);
-			const HipExpertWeight u = wmma_mlx_expert(v, v.b_dt, v.s_dt, d_model, d_ff, 4u, 0x3000u);
-			const HipExpertWeight d = wmma_mlx_expert(v, v.s_dt, v.b_dt, d_ff, d_model, 4u, 0x4000u);
-			cap.sig = kSigMlxGateUp;
-			cap.launches.clear();
-			CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, false, tile_map, tile_cnt, act,
-							     max_tiles, d_model, d_ff) == 0);
-			CHECK(wmma_expect_launch(cap, std::string("moe_grouped_gate_up_swiglu_") + v.tag + "_wmma",
-						 (d_ff + 63u) / 64u, max_tiles, 128u,
-						 {0x5000u, 0x2000u, 0x2100u, 0x2200u, 0x3000u, 0x3100u, 0x3200u,
-						  0x6000u, 0x7000u, 0x8000u, d_model, d_ff,
-						  static_cast<uint32_t>(v.s_dt), static_cast<uint32_t>(v.b_dt),
-						  static_cast<uint32_t>(v.b_dt), static_cast<uint32_t>(v.s_dt),
-						  g.row_bytes[0], g.row_bytes[1], g.row_bytes[2],
-						  u.row_bytes[0], u.row_bytes[1], u.row_bytes[2],
-						  g.expert_stride[0], g.expert_stride[1], g.expert_stride[2],
-						  u.expert_stride[0], u.expert_stride[1], u.expert_stride[2], 0u}));
-			cap.sig = kSigMlxDown;
-			cap.launches.clear();
-			CHECK(reg.launch_moe_grouped_down(lc, act, d, tile_map, tile_cnt, out, max_tiles, d_ff, d_model) == 0);
-			CHECK(wmma_expect_launch(cap, std::string("moe_grouped_down_") + v.tag + "_wmma",
-						 (d_model + 63u) / 64u, max_tiles, 128u,
-						 {0x8000u, 0x4000u, 0x4100u, 0x4200u, 0x6000u, 0x7000u, 0x9000u, d_ff, d_model,
-						  static_cast<uint32_t>(v.s_dt), static_cast<uint32_t>(v.b_dt),
-						  d.row_bytes[0], d.row_bytes[1], d.row_bytes[2],
-						  d.expert_stride[0], d.expert_stride[1], d.expert_stride[2]}));
+		for (const WmmaMlxCase &base : kWmmaMlxCases) {
+			for (const uint32_t gs : {32u, 64u, 128u}) {
+				WmmaMlxCase v = base;
+				v.gs = gs;
+				const HipExpertWeight g = wmma_mlx_expert(v, v.s_dt, v.b_dt, d_model, d_ff, 4u, 0x2000u);
+				const HipExpertWeight u = wmma_mlx_expert(v, v.b_dt, v.s_dt, d_model, d_ff, 4u, 0x3000u);
+				const HipExpertWeight d = wmma_mlx_expert(v, v.s_dt, v.b_dt, d_ff, d_model, 4u, 0x4000u);
+				cap.sig = kSigMlxGateUp;
+				cap.launches.clear();
+				CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, false, tile_map, tile_cnt, act,
+								     max_tiles, d_model, d_ff) == 0);
+				CHECK(wmma_expect_launch(cap, std::string("moe_grouped_gate_up_swiglu_") + v.tag + "_wmma",
+							 (d_ff + 63u) / 64u, max_tiles, 128u,
+							 {0x5000u, 0x2000u, 0x2100u, 0x2200u, 0x3000u, 0x3100u, 0x3200u,
+							  0x6000u, 0x7000u, 0x8000u, d_model, d_ff, gs, gs,
+							  static_cast<uint32_t>(v.s_dt), static_cast<uint32_t>(v.b_dt),
+							  static_cast<uint32_t>(v.b_dt), static_cast<uint32_t>(v.s_dt),
+							  g.row_bytes[0], g.row_bytes[1], g.row_bytes[2],
+							  u.row_bytes[0], u.row_bytes[1], u.row_bytes[2],
+							  g.expert_stride[0], g.expert_stride[1], g.expert_stride[2],
+							  u.expert_stride[0], u.expert_stride[1], u.expert_stride[2], 0u}));
+				cap.sig = kSigMlxDown;
+				cap.launches.clear();
+				CHECK(reg.launch_moe_grouped_down(lc, act, d, tile_map, tile_cnt, out, max_tiles, d_ff, d_model) == 0);
+				CHECK(wmma_expect_launch(cap, std::string("moe_grouped_down_") + v.tag + "_wmma",
+							 (d_model + 63u) / 64u, max_tiles, 128u,
+							 {0x8000u, 0x4000u, 0x4100u, 0x4200u, 0x6000u, 0x7000u, 0x9000u, d_ff, d_model,
+							  gs, static_cast<uint32_t>(v.s_dt), static_cast<uint32_t>(v.b_dt),
+							  d.row_bytes[0], d.row_bytes[1], d.row_bytes[2],
+							  d.expert_stride[0], d.expert_stride[1], d.expert_stride[2]}));
+			}
 		}
 
 		/* Fused gate+up: one tensor of 2 * d_ff rows, up half at row d_ff */
-		const WmmaMlxCase    &v  = kWmmaMlxCases[4];
+		const WmmaMlxCase    &v  = kWmmaMlxCases[5]; /* q8, gs=128 */
 		const HipExpertWeight gf = wmma_mlx_expert(v, v.s_dt, v.b_dt, d_model, 2u * d_ff, 4u, 0x2000u);
 		cap.sig = kSigMlxGateUp;
 		cap.launches.clear();
 		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, gf, gf, true, tile_map, tile_cnt, act,
 						     max_tiles, d_model, d_ff) == 0);
-		CHECK(wmma_expect_launch(cap, "moe_grouped_gate_up_swiglu_mlx_q8_g64_wmma", (d_ff + 63u) / 64u, max_tiles, 128u,
+		CHECK(wmma_expect_launch(cap, "moe_grouped_gate_up_swiglu_mlx_q8_wmma", (d_ff + 63u) / 64u, max_tiles, 128u,
 					 {0x5000u, 0x2000u, 0x2100u, 0x2200u, 0x2000u, 0x2100u, 0x2200u,
-					  0x6000u, 0x7000u, 0x8000u, d_model, d_ff,
+					  0x6000u, 0x7000u, 0x8000u, d_model, d_ff, v.gs, v.gs,
 					  static_cast<uint32_t>(v.s_dt), static_cast<uint32_t>(v.b_dt),
 					  static_cast<uint32_t>(v.s_dt), static_cast<uint32_t>(v.b_dt),
 					  gf.row_bytes[0], gf.row_bytes[1], gf.row_bytes[2],
@@ -4296,9 +4408,28 @@ void test_hip_wmma_registry()
 					  gf.expert_stride[0], gf.expert_stride[1], gf.expert_stride[2],
 					  static_cast<uint64_t>(d_ff)}));
 
-		/* Mixed (bits, group_size) gate / up have no grouped kernel (the backend falls back to per-token MoE) */
+		/* Same bits with differing group_size IS supported on grouped MoE */
+		WmmaMlxCase v3_32  = kWmmaMlxCases[1]; v3_32.gs = 32u;
+		WmmaMlxCase v3_128 = kWmmaMlxCases[1]; v3_128.gs = 128u;
+		const HipExpertWeight g3_32  = wmma_mlx_expert(v3_32, v3_32.s_dt, v3_32.b_dt, d_model, d_ff, 4u, 0x2000u);
+		const HipExpertWeight u3_128 = wmma_mlx_expert(v3_128, v3_128.b_dt, v3_128.s_dt, d_model, d_ff, 4u, 0x3000u);
+		cap.sig = kSigMlxGateUp;
+		cap.launches.clear();
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g3_32, u3_128, false, tile_map, tile_cnt, act,
+						     max_tiles, d_model, d_ff) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_grouped_gate_up_swiglu_mlx_q3_wmma", (d_ff + 63u) / 64u, max_tiles, 128u,
+					 {0x5000u, 0x2000u, 0x2100u, 0x2200u, 0x3000u, 0x3100u, 0x3200u,
+					  0x6000u, 0x7000u, 0x8000u, d_model, d_ff, 32u, 128u,
+					  static_cast<uint32_t>(v3_32.s_dt), static_cast<uint32_t>(v3_32.b_dt),
+					  static_cast<uint32_t>(v3_128.b_dt), static_cast<uint32_t>(v3_128.s_dt),
+					  g3_32.row_bytes[0], g3_32.row_bytes[1], g3_32.row_bytes[2],
+					  u3_128.row_bytes[0], u3_128.row_bytes[1], u3_128.row_bytes[2],
+					  g3_32.expert_stride[0], g3_32.expert_stride[1], g3_32.expert_stride[2],
+					  u3_128.expert_stride[0], u3_128.expert_stride[1], u3_128.expert_stride[2], 0u}));
+
+		/* Differing bits gate / up have no grouped kernel (the backend falls back to per-token MoE) */
 		const HipExpertWeight mg = wmma_mlx_expert(kWmmaMlxCases[1], kWmmaMlxCases[1].s_dt, kWmmaMlxCases[1].b_dt, d_model, d_ff, 4u, 0x2000u);
-		const HipExpertWeight mu = wmma_mlx_expert(kWmmaMlxCases[3], kWmmaMlxCases[3].s_dt, kWmmaMlxCases[3].b_dt, d_model, d_ff, 4u, 0x3000u);
+		const HipExpertWeight mu = wmma_mlx_expert(kWmmaMlxCases[5], kWmmaMlxCases[5].s_dt, kWmmaMlxCases[5].b_dt, d_model, d_ff, 4u, 0x3000u);
 		cap.launches.clear();
 		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, mg, mu, false, tile_map, tile_cnt, act,
 						     max_tiles, d_model, d_ff) == -ENOTSUP);
@@ -4452,20 +4583,23 @@ void test_hip_wmma_registry()
 		CHECK(!reg.supports_grouped_moe_layer(gq4, uq4, false, mdn));
 		CHECK(!reg.supports_grouped_moe_layer(gq4, mgu, false, dq4));
 
-		/* MLX: gate / up share one (bits, group_size); the down projection may use another variant */
+		/* MLX: gate / up share one bit width (possibly with differing group_size); down may use another variant */
 		const HipExpertWeight mup = wmma_mlx_expert(mv, mv.b_dt, mv.s_dt, d_model, d_ff, 4u, 0x3000u);
+		WmmaMlxCase mv_diff_gs = mv;
+		mv_diff_gs.gs = (mv.gs == 32u) ? 64u : 32u;
+		const HipExpertWeight mup_diff_gs = wmma_mlx_expert(mv_diff_gs, mv.b_dt, mv.s_dt, d_model, d_ff, 4u, 0x3000u);
 		const HipExpertWeight mgf = wmma_mlx_expert(mv, mv.s_dt, mv.b_dt, d_model, 2u * d_ff, 4u, 0x2000u);
-		const WmmaMlxCase    &mv8 = kWmmaMlxCases[3];
+		const WmmaMlxCase    &mv8 = kWmmaMlxCases[5];
 		const HipExpertWeight mu8 = wmma_mlx_expert(mv8, mv8.s_dt, mv8.b_dt, d_model, d_ff, 4u, 0x3000u);
 		const HipExpertWeight md8 = wmma_mlx_expert(mv8, mv8.s_dt, mv8.b_dt, d_ff, d_model, 4u, 0x4000u);
 		CHECK(reg.supports_grouped_moe_layer(mgu, mup, false, mdn));
+		CHECK(reg.supports_grouped_moe_layer(mgu, mup_diff_gs, false, mdn));
 		CHECK(reg.supports_grouped_moe_layer(mgf, mgf, true, mdn));
 		CHECK(reg.supports_grouped_moe_layer(mgu, mup, false, md8));
 		CHECK(!reg.supports_grouped_moe_layer(mgu, mu8, false, mdn));
 		HipExpertWeight mdbad = mdn;
 		mdbad.bufs[2] = nullptr;
 		CHECK(!reg.supports_grouped_moe_layer(mgu, mup, false, mdbad));
-
 		/* FP8: valid 2-plane bundles for the pair; scale tiles never veto (a misaligned tile_k uses the f16 kernel) */
 		const HipExpertWeight fgu = wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::F32, 64u, 64u, d_model, d_ff, 4u, 0x2000u);
 		const HipExpertWeight fup = wmma_fp8_expert(PlaneLayout::OutputVec, PlaneDtype::BF16, 1u, 1u, d_model, d_ff, 4u, 0x3000u);

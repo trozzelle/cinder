@@ -13,6 +13,7 @@
 #include "hip_quant_exl3.h"
 #include "hip_quant_fitq.h"
 #include "hip_quant_fp4.h"
+#include "quant_format.h"
 
 #include <cerrno>
 #include <cstdint>
@@ -28,7 +29,7 @@ namespace {
 /* Output tile edge of every *_wmma kernel (WMMA_BM / WMMA_BN in hip_wmma.hip). */
 constexpr uint32_t kWmmaTile        = 64u;
 constexpr uint32_t kGgmlWmmaTypes   = 17u;
-constexpr uint32_t kMlxWmmaVariants = 6u;
+constexpr uint32_t kMlxWmmaVariants = kMlxAffineBitVariants;
 
 enum class MatmulRoute { Scalar, Wmma, Unsupported };
 
@@ -881,10 +882,10 @@ bool ggml_supports_grouped_moe_situ_layer(const void *state,
 
 struct MlxHipState {
 	hipFunction_t fn_embed          = nullptr;
-	hipFunction_t fn_matmul[6]      = {}; /* q4_g{32,64,128}, q8_g{32,64,128} */
-	hipFunction_t fn_moe_gu[6]      = {};
+	hipFunction_t fn_matmul[kMlxAffineBitVariants]      = {}; /* q{2,3,4,5,6,8} */
+	hipFunction_t fn_moe_gu[kMlxAffineBitVariants]      = {};
 	hipFunction_t fn_moe_gu_generic = nullptr;
-	hipFunction_t fn_moe_dn[6]      = {};
+	hipFunction_t fn_moe_dn[kMlxAffineBitVariants]      = {};
 
 	/* Matrix-core (WMMA) kernels in the same variant order as fn_matmul */
 	hipFunction_t fn_matmul_wmma[kMlxWmmaVariants] = {};
@@ -892,25 +893,6 @@ struct MlxHipState {
 	hipFunction_t fn_moe_dn_wmma[kMlxWmmaVariants] = {};
 	hipFunction_t fn_matmul_blocks                = nullptr;
 };
-
-int mlx_variant_index(uint32_t bits, uint32_t group_size)
-{
-	int g_idx = -1;
-	if (group_size == 32u)
-		g_idx = 0;
-	else if (group_size == 64u)
-		g_idx = 1;
-	else if (group_size == 128u)
-		g_idx = 2;
-	else
-		return -1;
-
-	if (bits == 4u)
-		return g_idx;
-	if (bits == 8u)
-		return 3 + g_idx;
-	return -1;
-}
 
 bool mlx_planes_valid(uint32_t n_planes,
 		      uint32_t bits,
@@ -923,7 +905,7 @@ bool mlx_planes_valid(uint32_t n_planes,
 {
 	if (n_planes != 3u)
 		return false;
-	if (mlx_variant_index(bits, group_size) < 0)
+	if (!mlx_affine_bits_supported(bits) || !mlx_affine_group_size_supported(group_size))
 		return false;
 	if (K == 0u || (K % group_size) != 0u)
 		return false;
@@ -932,11 +914,14 @@ bool mlx_planes_valid(uint32_t n_planes,
 	    !plane_dtype_is_float(dtypes[2]))
 		return false;
 
-	const uint64_t pack     = static_cast<uint64_t>(32u / bits);
+	uint64_t w_words = 0u;
+	uint64_t min_rb0 = 0u;
+	if (!mlx_affine_row_words(K, bits, w_words) ||
+	    __builtin_mul_overflow(w_words, 4ull, &min_rb0))
+		return false;
 	const uint64_t s_bytes  = static_cast<uint64_t>(plane_dtype_bytes(dtypes[1]));
 	const uint64_t b_bytes  = static_cast<uint64_t>(plane_dtype_bytes(dtypes[2]));
 	const uint64_t n_groups = static_cast<uint64_t>(K / group_size);
-	const uint64_t min_rb0  = static_cast<uint64_t>(K / pack) * 4ull;
 	const uint64_t min_rb1  = n_groups * s_bytes;
 	const uint64_t min_rb2  = n_groups * b_bytes;
 	if (s_bytes == 0u || b_bytes == 0u)
@@ -967,7 +952,7 @@ int mlx_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_
 {
 	if (wb.n_planes != 3u || K == 0u || R == 0u)
 		return -EINVAL;
-	if (mlx_variant_index(wb.bits, wb.group_size) < 0)
+	if (!mlx_affine_bits_supported(wb.bits) || !mlx_affine_group_size_supported(wb.group_size))
 		return -ENOTSUP;
 
 	PlaneDtype dtypes[3];
@@ -999,55 +984,54 @@ int mlx_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn,
 		       const HipQuantDeviceOps * /*dev_ops*/)
 {
 	auto &st = *static_cast<MlxHipState *>(state);
-	static const char *const kMatmulNames[6] = {
-		"matmul_mlx_q4_g32",
-		"matmul_mlx_q4_g64",
-		"matmul_mlx_q4_g128",
-		"matmul_mlx_q8_g32",
-		"matmul_mlx_q8_g64",
-		"matmul_mlx_q8_g128",
+	static const char *const kMatmulNames[kMlxAffineBitVariants] = {
+		"matmul_mlx_q2",
+		"matmul_mlx_q3",
+		"matmul_mlx_q4",
+		"matmul_mlx_q5",
+		"matmul_mlx_q6",
+		"matmul_mlx_q8",
 	};
-	static const char *const kMoeGuNames[6] = {
-		"moe_gate_up_swiglu_mlx_q4_g32",
-		"moe_gate_up_swiglu_mlx_q4_g64",
-		"moe_gate_up_swiglu_mlx_q4_g128",
-		"moe_gate_up_swiglu_mlx_q8_g32",
-		"moe_gate_up_swiglu_mlx_q8_g64",
-		"moe_gate_up_swiglu_mlx_q8_g128",
+	static const char *const kMoeGuNames[kMlxAffineBitVariants] = {
+		"moe_gate_up_swiglu_mlx_q2",
+		"moe_gate_up_swiglu_mlx_q3",
+		"moe_gate_up_swiglu_mlx_q4",
+		"moe_gate_up_swiglu_mlx_q5",
+		"moe_gate_up_swiglu_mlx_q6",
+		"moe_gate_up_swiglu_mlx_q8",
 	};
-	static const char *const kMoeDnNames[6] = {
-		"moe_down_weighted_reduce_mlx_q4_g32",
-		"moe_down_weighted_reduce_mlx_q4_g64",
-		"moe_down_weighted_reduce_mlx_q4_g128",
-		"moe_down_weighted_reduce_mlx_q8_g32",
-		"moe_down_weighted_reduce_mlx_q8_g64",
-		"moe_down_weighted_reduce_mlx_q8_g128",
+	static const char *const kMoeDnNames[kMlxAffineBitVariants] = {
+		"moe_down_weighted_reduce_mlx_q2",
+		"moe_down_weighted_reduce_mlx_q3",
+		"moe_down_weighted_reduce_mlx_q4",
+		"moe_down_weighted_reduce_mlx_q5",
+		"moe_down_weighted_reduce_mlx_q6",
+		"moe_down_weighted_reduce_mlx_q8",
 	};
 	static const char *const kMatmulWmmaNames[kMlxWmmaVariants] = {
-		"matmul_mlx_q4_g32_wmma",
-		"matmul_mlx_q4_g64_wmma",
-		"matmul_mlx_q4_g128_wmma",
-		"matmul_mlx_q8_g32_wmma",
-		"matmul_mlx_q8_g64_wmma",
-		"matmul_mlx_q8_g128_wmma",
+		"matmul_mlx_q2_wmma",
+		"matmul_mlx_q3_wmma",
+		"matmul_mlx_q4_wmma",
+		"matmul_mlx_q5_wmma",
+		"matmul_mlx_q6_wmma",
+		"matmul_mlx_q8_wmma",
 	};
 	static const char *const kMoeGuWmmaNames[kMlxWmmaVariants] = {
-		"moe_grouped_gate_up_swiglu_mlx_q4_g32_wmma",
-		"moe_grouped_gate_up_swiglu_mlx_q4_g64_wmma",
-		"moe_grouped_gate_up_swiglu_mlx_q4_g128_wmma",
-		"moe_grouped_gate_up_swiglu_mlx_q8_g32_wmma",
-		"moe_grouped_gate_up_swiglu_mlx_q8_g64_wmma",
-		"moe_grouped_gate_up_swiglu_mlx_q8_g128_wmma",
+		"moe_grouped_gate_up_swiglu_mlx_q2_wmma",
+		"moe_grouped_gate_up_swiglu_mlx_q3_wmma",
+		"moe_grouped_gate_up_swiglu_mlx_q4_wmma",
+		"moe_grouped_gate_up_swiglu_mlx_q5_wmma",
+		"moe_grouped_gate_up_swiglu_mlx_q6_wmma",
+		"moe_grouped_gate_up_swiglu_mlx_q8_wmma",
 	};
 	static const char *const kMoeDnWmmaNames[kMlxWmmaVariants] = {
-		"moe_grouped_down_mlx_q4_g32_wmma",
-		"moe_grouped_down_mlx_q4_g64_wmma",
-		"moe_grouped_down_mlx_q4_g128_wmma",
-		"moe_grouped_down_mlx_q8_g32_wmma",
-		"moe_grouped_down_mlx_q8_g64_wmma",
-		"moe_grouped_down_mlx_q8_g128_wmma",
+		"moe_grouped_down_mlx_q2_wmma",
+		"moe_grouped_down_mlx_q3_wmma",
+		"moe_grouped_down_mlx_q4_wmma",
+		"moe_grouped_down_mlx_q5_wmma",
+		"moe_grouped_down_mlx_q6_wmma",
+		"moe_grouped_down_mlx_q8_wmma",
 	};
-
 	int rc = get_fn(loader_ctx, "embed_lookup_mlx", st.fn_embed);
 	if (rc != 0)
 		return rc;
@@ -1151,7 +1135,7 @@ int mlx_launch_matmul(const void *state,
 	    !mlx_planes_valid(w.n_planes, w.bits, w.group_size, w.K, w.R,
 			      w.plane_dtypes, w.row_bytes, nullptr))
 		return -EINVAL;
-	const int v = mlx_variant_index(w.bits, w.group_size);
+	const int v = mlx_affine_bits_variant(w.bits);
 	const MatmulRoute route = route_matmul(lc, n_tokens);
 	if (route == MatmulRoute::Unsupported)
 		return -ENOTSUP;
@@ -1166,6 +1150,7 @@ int mlx_launch_matmul(const void *state,
 	void    *bias_p      = bias ? bias : lc.dummy_buf;
 	uint32_t K           = w.K;
 	uint32_t R           = w.R;
+	uint32_t group_size  = w.group_size;
 	uint32_t scale_dtype = static_cast<uint32_t>(w.plane_dtypes[1]);
 	uint32_t bias_dtype  = static_cast<uint32_t>(w.plane_dtypes[2]);
 	uint32_t w_rb        = w.row_bytes[0];
@@ -1175,7 +1160,7 @@ int mlx_launch_matmul(const void *state,
 
 	void *params[] = {
 		&x, &w_buf, &s_buf, &b_buf, &bias_p, &y,
-		&n_tokens, &K, &R, &scale_dtype, &bias_dtype,
+		&n_tokens, &K, &R, &group_size, &scale_dtype, &bias_dtype,
 		&w_rb, &s_rb, &b_rb, &has_bias
 	};
 	if (use_wmma)
@@ -1318,13 +1303,16 @@ int mlx_launch_moe_gate_up(const void *state,
 	uint32_t up_off   = fused_gate_up ? d_ff_exp : 0u;
 	const unsigned int row_blocks = (d_ff_exp + 3u) / 4u;
 
-	if (gate.bits == u_ref.bits && gate.group_size == u_ref.group_size) {
-		const int v = mlx_variant_index(gate.bits, gate.group_size);
+	uint32_t g_gs = gate.group_size;
+	uint32_t u_gs = u_ref.group_size;
+	if (gate.bits == u_ref.bits) {
+		const int v = mlx_affine_bits_variant(gate.bits);
 		if (v < 0 || !st.fn_moe_gu[v])
 			return -ENOTSUP;
 		void *params[] = {
 			&x, &gw, &gs, &gb, &uw, &us, &ub, &expert_ids, &moe_act,
 			&n_tokens, &d_model, &d_ff_exp, &top_k, &exp_start, &exp_end,
+			&g_gs, &u_gs,
 			&gs_dt, &gb_dt, &us_dt, &ub_dt,
 			&gw_rb, &gs_rb, &gb_rb, &uw_rb, &us_rb, &ub_rb,
 			&gw_str, &gs_str, &gb_str, &uw_str, &us_str, &ub_str,
@@ -1337,9 +1325,7 @@ int mlx_launch_moe_gate_up(const void *state,
 	if (!st.fn_moe_gu_generic)
 		return -ENOTSUP;
 	uint32_t g_bits = gate.bits;
-	uint32_t g_gs   = gate.group_size;
 	uint32_t u_bits = u_ref.bits;
-	uint32_t u_gs   = u_ref.group_size;
 	void *params[] = {
 		&x, &gw, &gs, &gb, &uw, &us, &ub, &expert_ids, &moe_act,
 		&n_tokens, &d_model, &d_ff_exp, &top_k, &exp_start, &exp_end,
@@ -1379,13 +1365,14 @@ int mlx_launch_moe_down(const void *state,
 	    !mlx_planes_valid(down.n_planes, down.bits, down.group_size, d_ff_exp, d_model,
 			      down.plane_dtypes, down.row_bytes, down.expert_stride))
 		return -EINVAL;
-	const int v = mlx_variant_index(down.bits, down.group_size);
+	const int v = mlx_affine_bits_variant(down.bits);
 	if (v < 0 || !st.fn_moe_dn[v])
 		return -ENOTSUP;
 
 	void    *dw          = down.bufs[0];
 	void    *ds          = down.bufs[1];
 	void    *db          = down.bufs[2];
+	uint32_t group_size  = down.group_size;
 	uint32_t scale_dtype = static_cast<uint32_t>(down.plane_dtypes[1]);
 	uint32_t bias_dtype  = static_cast<uint32_t>(down.plane_dtypes[2]);
 	uint32_t w_rb        = down.row_bytes[0];
@@ -1399,7 +1386,7 @@ int mlx_launch_moe_down(const void *state,
 	void *params[] = {
 		&moe_act, &dw, &ds, &db, &expert_ids, &expert_weights, &out,
 		&n_tokens, &d_model, &d_ff_exp, &top_k, &exp_start, &exp_end,
-		&scale_dtype, &bias_dtype, &w_rb, &s_rb, &b_rb,
+		&group_size, &scale_dtype, &bias_dtype, &w_rb, &s_rb, &b_rb,
 		&w_str, &s_str, &b_str
 	};
 	return lc.launch_kernel(lc.ctx, st.fn_moe_dn[v], row_blocks, n_tokens, 1u,
@@ -1446,10 +1433,10 @@ int mlx_launch_moe_grouped_gate_up(const void *state,
 	    !mlx_planes_valid(u_ref.n_planes, u_ref.bits, u_ref.group_size, d_model, req_rows,
 			      u_ref.plane_dtypes, u_ref.row_bytes, u_ref.expert_stride))
 		return -EINVAL;
-	/* Mixed (bits, group_size) gate / up pairs have no grouped kernel; mlx_supports_grouped_moe_layer vetoes such layers first. */
-	if (gate.bits != u_ref.bits || gate.group_size != u_ref.group_size)
+	/* Mixed bit-width gate / up pairs have no grouped kernel; mlx_supports_grouped_moe_layer vetoes such layers first. */
+	if (gate.bits != u_ref.bits)
 		return -ENOTSUP;
-	const int     v  = mlx_variant_index(gate.bits, gate.group_size);
+	const int     v  = mlx_affine_bits_variant(gate.bits);
 	hipFunction_t fn = (v >= 0) ? st.fn_moe_gu_wmma[v] : nullptr;
 	if (!fn)
 		return -ENOTSUP;
@@ -1460,6 +1447,8 @@ int mlx_launch_moe_grouped_gate_up(const void *state,
 	void    *uw     = u_ref.bufs[0];
 	void    *us     = u_ref.bufs[1];
 	void    *ub     = u_ref.bufs[2];
+	uint32_t g_gs   = gate.group_size;
+	uint32_t u_gs   = u_ref.group_size;
 	uint32_t gs_dt  = static_cast<uint32_t>(gate.plane_dtypes[1]);
 	uint32_t gb_dt  = static_cast<uint32_t>(gate.plane_dtypes[2]);
 	uint32_t us_dt  = static_cast<uint32_t>(u_ref.plane_dtypes[1]);
@@ -1481,6 +1470,7 @@ int mlx_launch_moe_grouped_gate_up(const void *state,
 	void *params[] = {
 		&sorted_x, &gw, &gs, &gb, &uw, &us, &ub, &tile_map, &tile_count_buf, &sorted_act,
 		&d_model, &d_ff_exp,
+		&g_gs, &u_gs,
 		&gs_dt, &gb_dt, &us_dt, &ub_dt,
 		&gw_rb, &gs_rb, &gb_rb, &uw_rb, &us_rb, &ub_rb,
 		&gw_str, &gs_str, &gb_str, &uw_str, &us_str, &ub_str,
@@ -1515,7 +1505,7 @@ int mlx_launch_moe_grouped_down(const void *state,
 	    !mlx_planes_valid(down.n_planes, down.bits, down.group_size, d_ff_exp, d_model,
 			      down.plane_dtypes, down.row_bytes, down.expert_stride))
 		return -EINVAL;
-	const int     v  = mlx_variant_index(down.bits, down.group_size);
+	const int     v  = mlx_affine_bits_variant(down.bits);
 	hipFunction_t fn = (v >= 0) ? st.fn_moe_dn_wmma[v] : nullptr;
 	if (!fn)
 		return -ENOTSUP;
@@ -1523,6 +1513,7 @@ int mlx_launch_moe_grouped_down(const void *state,
 	void    *dw          = down.bufs[0];
 	void    *ds          = down.bufs[1];
 	void    *db          = down.bufs[2];
+	uint32_t group_size  = down.group_size;
 	uint32_t scale_dtype = static_cast<uint32_t>(down.plane_dtypes[1]);
 	uint32_t bias_dtype  = static_cast<uint32_t>(down.plane_dtypes[2]);
 	uint32_t w_rb        = down.row_bytes[0];
@@ -1535,16 +1526,16 @@ int mlx_launch_moe_grouped_down(const void *state,
 	void *params[] = {
 		&sorted_act, &dw, &ds, &db, &tile_map, &tile_count_buf, &sorted_out,
 		&d_ff_exp, &d_model,
-		&scale_dtype, &bias_dtype, &w_rb, &s_rb, &b_rb,
+		&group_size, &scale_dtype, &bias_dtype, &w_rb, &s_rb, &b_rb,
 		&w_str, &s_str, &b_str
 	};
 	return lc.launch_kernel(lc.ctx, fn, wmma_tiles(d_model), max_tiles, 1u, 128u, 1u, 1u, 0u, params);
 }
 
 /*
- * Per-layer grouped-MoE gate for MLX experts: gate / up share one (bits, group_size) variant,
- * every projection is a valid 3-plane RowMajor bundle for its own shape, and the matching grouped
- * kernels are loaded. Mirrors mlx_launch_moe_grouped_gate_up / _down.
+ * Per-layer grouped-MoE gate for MLX experts: gate / up share one bit width (possibly with different
+ * group_size values), every projection is a valid 3-plane RowMajor bundle for its own shape, and the
+ * matching grouped kernels are loaded. Mirrors mlx_launch_moe_grouped_gate_up / _down.
  */
 bool mlx_supports_grouped_moe_layer(const void *state,
 				    const HipExpertWeight &gate,
@@ -1566,10 +1557,10 @@ bool mlx_supports_grouped_moe_layer(const void *state,
 				      w->plane_dtypes, w->row_bytes, w->expert_stride))
 			return false;
 	}
-	if (gate.bits != u_ref.bits || gate.group_size != u_ref.group_size)
+	if (gate.bits != u_ref.bits)
 		return false;
-	const int gv = mlx_variant_index(gate.bits, gate.group_size);
-	const int dv = mlx_variant_index(down.bits, down.group_size);
+	const int gv = mlx_affine_bits_variant(gate.bits);
+	const int dv = mlx_affine_bits_variant(down.bits);
 	return gv >= 0 && dv >= 0 && st.fn_moe_gu_wmma[gv] && st.fn_moe_dn_wmma[dv];
 }
 

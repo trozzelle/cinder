@@ -3,18 +3,18 @@
  *
  * Native zero-copy 3-plane MLX Affine HIP 7 kernels for AMD R9700 (gfx1201, Wave32):
  *   Reads raw safetensors planes directly without CPU repacking:
- *     - plane 0: W_u32  (const uint32_t *) packed little-endian 4-bit / 8-bit weights
+ *     - plane 0: W_u32  (const uint32_t *) packed little-endian 2/3/4/5/6/8-bit weights
  *     - plane 1: scales (const uint8_t  *) native F16 / BF16 / F32 per-group scales
  *     - plane 2: biases (const uint8_t  *) native F16 / BF16 / F32 per-group biases
  *   Supports independent scale_dtype and bias_dtype, group sizes 32 / 64 / 128,
- *   and 4-bit / 8-bit quantization across:
+ *   and 2/3/4/5/6/8-bit quantization across:
  *     - embed_lookup_mlx
- *     - matmul_mlx_q{4,8}_g{32,64,128}
- *     - moe_gate_up_swiglu_mlx_q{4,8}_g{32,64,128} + moe_gate_up_swiglu_mlx_generic
- *     - moe_down_weighted_reduce_mlx_q{4,8}_g{32,64,128}
- *     - matmul_mlx_q{4,8}_g{32,64,128}_wmma (n_tokens >= 8, RDNA 4 WMMA tiles)
- *     - moe_grouped_gate_up_swiglu_mlx_q{4,8}_g{32,64,128}_wmma (token-grouped MoE)
- *     - moe_grouped_down_mlx_q{4,8}_g{32,64,128}_wmma
+ *     - matmul_mlx_q{2,3,4,5,6,8}
+ *     - moe_gate_up_swiglu_mlx_q{2,3,4,5,6,8} + moe_gate_up_swiglu_mlx_generic
+ *     - moe_down_weighted_reduce_mlx_q{2,3,4,5,6,8}
+ *     - matmul_mlx_q{2,3,4,5,6,8}_wmma (n_tokens >= 8, RDNA 4 WMMA tiles)
+ *     - moe_grouped_gate_up_swiglu_mlx_q{2,3,4,5,6,8}_wmma (token-grouped MoE)
+ *     - moe_grouped_down_mlx_q{2,3,4,5,6,8}_wmma
  */
 #ifndef CINDER_QUANT_MLX_HIP
 #define CINDER_QUANT_MLX_HIP
@@ -25,70 +25,48 @@
 /* Wave32 3-plane MLX Affine dot-product primitives (valid in lane 0)         */
 /* -------------------------------------------------------------------------- */
 
-template <uint32_t G>
-__device__ __forceinline__ float dot_mlx_3plane_q4_wave32(const float    *x,
-							  const uint32_t *w_row,
-							  const uint8_t  *s_row,
-							  const uint8_t  *b_row,
-							  uint32_t        K,
-							  uint32_t        scale_dtype,
-							  uint32_t        bias_dtype,
-							  uint32_t        lane)
+template <uint32_t BITS>
+__device__ __forceinline__ uint32_t mlx_unpack_32(const uint32_t *w32, uint32_t idx)
 {
-	const uint32_t nb             = K / G;
-	const uint32_t words_per_g    = G >> 3;
-	const uint32_t elems_per_lane = G >> 5;
-	float sum = 0.0f;
-
-	for (uint32_t g = 0u; g < nb; g++) {
-		const float sc = read_plane_scalar_f32(s_row, scale_dtype, static_cast<uint64_t>(g));
-		const float bi = read_plane_scalar_f32(b_row, bias_dtype, static_cast<uint64_t>(g));
-		const uint32_t *wg = w_row + static_cast<uint64_t>(g) * static_cast<uint64_t>(words_per_g);
-		const float    *xb = x     + static_cast<uint64_t>(g) * static_cast<uint64_t>(G);
-
-		float acc_q = 0.0f;
-		float acc_x = 0.0f;
-		for (uint32_t e = 0u; e < elems_per_lane; e++) {
-			const uint32_t i = e * 32u + lane;
-			const uint32_t w = wg[i >> 3];
-			const uint32_t q = (w >> ((i & 7u) * 4u)) & 0xFu;
-			const float xv = xb[i];
-			acc_q = fmaf(xv, static_cast<float>(q), acc_q);
-			acc_x += xv;
-		}
-		sum = fmaf(sc, acc_q, fmaf(bi, acc_x, sum));
+	constexpr uint32_t kMask = (1u << BITS) - 1u;
+	const uint32_t bit_off = idx * BITS;
+	const uint32_t wi      = bit_off >> 5;
+	const uint32_t sh      = bit_off & 31u;
+	uint32_t q = w32[wi] >> sh;
+	if constexpr (BITS == 3u || BITS == 5u || BITS == 6u) {
+		if (sh + BITS > 32u)
+			q |= w32[wi + 1u] << (32u - sh);
 	}
-	return wave32_sum(sum);
+	return q & kMask;
 }
 
-template <uint32_t G>
-__device__ __forceinline__ float dot_mlx_3plane_q8_wave32(const float    *x,
-							  const uint32_t *w_row,
-							  const uint8_t  *s_row,
-							  const uint8_t  *b_row,
-							  uint32_t        K,
-							  uint32_t        scale_dtype,
-							  uint32_t        bias_dtype,
-							  uint32_t        lane)
+template <uint32_t BITS>
+__device__ __forceinline__ float dot_mlx_3plane_bits_wave32(const float    *x,
+							    const uint32_t *w_row,
+							    const uint8_t  *s_row,
+							    const uint8_t  *b_row,
+							    uint32_t        K,
+							    uint32_t        group_size,
+							    uint32_t        scale_dtype,
+							    uint32_t        bias_dtype,
+							    uint32_t        lane)
 {
-	const uint32_t nb             = K / G;
-	const uint32_t words_per_g    = G >> 2;
-	const uint32_t elems_per_lane = G >> 5;
+	const uint32_t nb           = K / group_size;
+	const uint32_t chunks_per_g = group_size >> 5;
+	const uint32_t words_per_g  = chunks_per_g * BITS;
 	float sum = 0.0f;
 
 	for (uint32_t g = 0u; g < nb; g++) {
 		const float sc = read_plane_scalar_f32(s_row, scale_dtype, static_cast<uint64_t>(g));
 		const float bi = read_plane_scalar_f32(b_row, bias_dtype, static_cast<uint64_t>(g));
 		const uint32_t *wg = w_row + static_cast<uint64_t>(g) * static_cast<uint64_t>(words_per_g);
-		const float    *xb = x     + static_cast<uint64_t>(g) * static_cast<uint64_t>(G);
+		const float    *xb = x     + static_cast<uint64_t>(g) * static_cast<uint64_t>(group_size);
 
 		float acc_q = 0.0f;
 		float acc_x = 0.0f;
-		for (uint32_t e = 0u; e < elems_per_lane; e++) {
-			const uint32_t i = e * 32u + lane;
-			const uint32_t w = wg[i >> 2];
-			const uint32_t q = (w >> ((i & 3u) * 8u)) & 0xFFu;
-			const float xv = xb[i];
+		for (uint32_t c = 0u; c < chunks_per_g; c++) {
+			const uint32_t q  = mlx_unpack_32<BITS>(wg + static_cast<uint64_t>(c) * BITS, lane);
+			const float    xv = xb[c * 32u + lane];
 			acc_q = fmaf(xv, static_cast<float>(q), acc_q);
 			acc_x += xv;
 		}
@@ -108,28 +86,51 @@ __device__ __forceinline__ float dot_mlx_3plane_any_wave32(uint32_t        bits,
 							   uint32_t        bias_dtype,
 							   uint32_t        lane)
 {
-	if (bits == 4u) {
-		if (group_size == 32u)
-			return dot_mlx_3plane_q4_wave32<32u>(x, w_row, s_row, b_row, K, scale_dtype, bias_dtype, lane);
-		if (group_size == 64u)
-			return dot_mlx_3plane_q4_wave32<64u>(x, w_row, s_row, b_row, K, scale_dtype, bias_dtype, lane);
-		if (group_size == 128u)
-			return dot_mlx_3plane_q4_wave32<128u>(x, w_row, s_row, b_row, K, scale_dtype, bias_dtype, lane);
-	} else if (bits == 8u) {
-		if (group_size == 32u)
-			return dot_mlx_3plane_q8_wave32<32u>(x, w_row, s_row, b_row, K, scale_dtype, bias_dtype, lane);
-		if (group_size == 64u)
-			return dot_mlx_3plane_q8_wave32<64u>(x, w_row, s_row, b_row, K, scale_dtype, bias_dtype, lane);
-		if (group_size == 128u)
-			return dot_mlx_3plane_q8_wave32<128u>(x, w_row, s_row, b_row, K, scale_dtype, bias_dtype, lane);
+	if (group_size != 32u && group_size != 64u && group_size != 128u)
+		return 0.0f;
+	switch (bits) {
+	case 2u: return dot_mlx_3plane_bits_wave32<2u>(x, w_row, s_row, b_row, K, group_size, scale_dtype, bias_dtype, lane);
+	case 3u: return dot_mlx_3plane_bits_wave32<3u>(x, w_row, s_row, b_row, K, group_size, scale_dtype, bias_dtype, lane);
+	case 4u: return dot_mlx_3plane_bits_wave32<4u>(x, w_row, s_row, b_row, K, group_size, scale_dtype, bias_dtype, lane);
+	case 5u: return dot_mlx_3plane_bits_wave32<5u>(x, w_row, s_row, b_row, K, group_size, scale_dtype, bias_dtype, lane);
+	case 6u: return dot_mlx_3plane_bits_wave32<6u>(x, w_row, s_row, b_row, K, group_size, scale_dtype, bias_dtype, lane);
+	case 8u: return dot_mlx_3plane_bits_wave32<8u>(x, w_row, s_row, b_row, K, group_size, scale_dtype, bias_dtype, lane);
+	default: return 0.0f;
 	}
-	return 0.0f;
 }
 
 /* -------------------------------------------------------------------------- */
 /* 1. embed_lookup_mlx: 3-plane MLX Affine embedding lookup -> FP32 [T, D]    */
 /*    Grid: (n_tokens, 1, 1), Block: (256, 1, 1) (8 wave32 warps)             */
 /* -------------------------------------------------------------------------- */
+
+template <uint32_t BITS>
+__device__ __forceinline__ void embed_lookup_mlx_bits(const uint32_t *w_row,
+						      const uint8_t  *s_row,
+						      const uint8_t  *b_row,
+						      float          *dst,
+						      uint32_t        d_model,
+						      uint32_t        group_size,
+						      uint32_t        scale_dtype,
+						      uint32_t        bias_dtype,
+						      uint32_t        warp,
+						      uint32_t        lane,
+						      uint32_t        n_warps)
+{
+	const uint32_t nb           = d_model / group_size;
+	const uint32_t chunks_per_g = group_size >> 5;
+	const uint32_t words_per_g  = chunks_per_g * BITS;
+
+	for (uint32_t g = warp; g < nb; g += n_warps) {
+		const float sc = read_plane_scalar_f32(s_row, scale_dtype, static_cast<uint64_t>(g));
+		const float bi = read_plane_scalar_f32(b_row, bias_dtype, static_cast<uint64_t>(g));
+		const uint32_t *wg = w_row + static_cast<uint64_t>(g) * static_cast<uint64_t>(words_per_g);
+		for (uint32_t c = 0u; c < chunks_per_g; c++) {
+			const uint32_t q = mlx_unpack_32<BITS>(wg + static_cast<uint64_t>(c) * BITS, lane);
+			dst[g * group_size + c * 32u + lane] = fmaf(static_cast<float>(q), sc, bi);
+		}
+	}
+}
 
 extern "C" __global__ __launch_bounds__(256) void embed_lookup_mlx(const uint32_t *W_u32,
 								   const uint8_t  *scales,
@@ -158,7 +159,7 @@ extern "C" __global__ __launch_bounds__(256) void embed_lookup_mlx(const uint32_
 		return;
 
 	float *dst = out + static_cast<uint64_t>(tgid) * static_cast<uint64_t>(d_model);
-	if ((bits != 4u && bits != 8u) ||
+	if ((bits != 2u && bits != 3u && bits != 4u && bits != 5u && bits != 6u && bits != 8u) ||
 	    (group_size != 32u && group_size != 64u && group_size != 128u)) {
 		for (uint32_t i = tid; i < d_model; i += tg_size)
 			dst[i] = 0.0f;
@@ -171,55 +172,43 @@ extern "C" __global__ __launch_bounds__(256) void embed_lookup_mlx(const uint32_
 	const uint32_t *w_row = W_u32  + ((static_cast<uint64_t>(tok) * static_cast<uint64_t>(w_row_bytes)) >> 2);
 	const uint8_t  *s_row = scales + static_cast<uint64_t>(tok) * static_cast<uint64_t>(s_row_bytes);
 	const uint8_t  *b_row = biases + static_cast<uint64_t>(tok) * static_cast<uint64_t>(b_row_bytes);
-	const uint32_t  nb    = d_model / group_size;
 
-	if (bits == 4u) {
-		const uint32_t words_per_g = group_size >> 3;
-		for (uint32_t g = warp; g < nb; g += n_warps) {
-			const float sc = read_plane_scalar_f32(s_row, scale_dtype, static_cast<uint64_t>(g));
-			const float bi = read_plane_scalar_f32(b_row, bias_dtype, static_cast<uint64_t>(g));
-			const uint32_t *wg = w_row + static_cast<uint64_t>(g) * static_cast<uint64_t>(words_per_g);
-			for (uint32_t i = lane; i < group_size; i += 32u) {
-				const uint32_t q = (wg[i >> 3] >> ((i & 7u) * 4u)) & 0xFu;
-				dst[g * group_size + i] = fmaf(static_cast<float>(q), sc, bi);
-			}
-		}
-	} else {
-		const uint32_t words_per_g = group_size >> 2;
-		for (uint32_t g = warp; g < nb; g += n_warps) {
-			const float sc = read_plane_scalar_f32(s_row, scale_dtype, static_cast<uint64_t>(g));
-			const float bi = read_plane_scalar_f32(b_row, bias_dtype, static_cast<uint64_t>(g));
-			const uint32_t *wg = w_row + static_cast<uint64_t>(g) * static_cast<uint64_t>(words_per_g);
-			for (uint32_t i = lane; i < group_size; i += 32u) {
-				const uint32_t q = (wg[i >> 2] >> ((i & 3u) * 8u)) & 0xFFu;
-				dst[g * group_size + i] = fmaf(static_cast<float>(q), sc, bi);
-			}
-		}
+	switch (bits) {
+	case 2u: embed_lookup_mlx_bits<2u>(w_row, s_row, b_row, dst, d_model, group_size, scale_dtype, bias_dtype, warp, lane, n_warps); break;
+	case 3u: embed_lookup_mlx_bits<3u>(w_row, s_row, b_row, dst, d_model, group_size, scale_dtype, bias_dtype, warp, lane, n_warps); break;
+	case 4u: embed_lookup_mlx_bits<4u>(w_row, s_row, b_row, dst, d_model, group_size, scale_dtype, bias_dtype, warp, lane, n_warps); break;
+	case 5u: embed_lookup_mlx_bits<5u>(w_row, s_row, b_row, dst, d_model, group_size, scale_dtype, bias_dtype, warp, lane, n_warps); break;
+	case 6u: embed_lookup_mlx_bits<6u>(w_row, s_row, b_row, dst, d_model, group_size, scale_dtype, bias_dtype, warp, lane, n_warps); break;
+	case 8u: embed_lookup_mlx_bits<8u>(w_row, s_row, b_row, dst, d_model, group_size, scale_dtype, bias_dtype, warp, lane, n_warps); break;
+	default: break;
 	}
 }
 
 /* -------------------------------------------------------------------------- */
-/* 2. matmul_mlx_q{4,8}_g{32,64,128}: 3-plane decode + 8-token tiled prefill  */
+/* 2. matmul_mlx_q{2,3,4,5,6,8}: 3-plane decode + 8-token tiled prefill      */
 /*    Grid: (ceil(R / 4), ceil(n_tokens / 8), 1), Block: (128, 1, 1)          */
 /* -------------------------------------------------------------------------- */
 
-template <uint32_t G, bool IS_Q8>
-__device__ __forceinline__ void matmul_mlx_3plane_impl(const float    *X,
-						       const uint32_t *W_u32,
-						       const uint8_t  *scales,
-						       const uint8_t  *biases,
-						       const float    *bias,
-						       float          *Y,
-						       uint32_t        n_tokens,
-						       uint32_t        K,
-						       uint32_t        R,
-						       uint32_t        scale_dtype,
-						       uint32_t        bias_dtype,
-						       uint32_t        w_row_bytes,
-						       uint32_t        s_row_bytes,
-						       uint32_t        b_row_bytes,
-						       uint32_t        has_bias)
+template <uint32_t BITS>
+__device__ __forceinline__ void matmul_mlx_3plane_hip_impl(const float    *X,
+							   const uint32_t *W_u32,
+							   const uint8_t  *scales,
+							   const uint8_t  *biases,
+							   const float    *bias,
+							   float          *Y,
+							   uint32_t        n_tokens,
+							   uint32_t        K,
+							   uint32_t        R,
+							   uint32_t        group_size,
+							   uint32_t        scale_dtype,
+							   uint32_t        bias_dtype,
+							   uint32_t        w_row_bytes,
+							   uint32_t        s_row_bytes,
+							   uint32_t        b_row_bytes,
+							   uint32_t        has_bias)
 {
+	if (group_size != 32u && group_size != 64u && group_size != 128u)
+		return;
 	const uint32_t n_sg = blockDim.x >> 5;
 	const uint32_t sg   = threadIdx.x >> 5;
 	const uint32_t lane = threadIdx.x & 31u;
@@ -236,50 +225,33 @@ __device__ __forceinline__ void matmul_mlx_3plane_impl(const float    *X,
 
 	if (nt == 1u) {
 		const float *xt = X + static_cast<uint64_t>(t0) * static_cast<uint64_t>(K);
-		const float s = IS_Q8
-			? dot_mlx_3plane_q8_wave32<G>(xt, w_row, s_row, b_row, K, scale_dtype, bias_dtype, lane)
-			: dot_mlx_3plane_q4_wave32<G>(xt, w_row, s_row, b_row, K, scale_dtype, bias_dtype, lane);
+		const float s = dot_mlx_3plane_bits_wave32<BITS>(xt, w_row, s_row, b_row, K, group_size, scale_dtype, bias_dtype, lane);
 		if (lane == 0u)
 			Y[static_cast<uint64_t>(t0) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = s + bv;
 		return;
 	}
 
-	const uint64_t K64            = static_cast<uint64_t>(K);
-	const float   *xbase          = X + static_cast<uint64_t>(t0) * K64;
-	const uint32_t nb             = K / G;
-	const uint32_t words_per_g    = IS_Q8 ? (G >> 2) : (G >> 3);
-	const uint32_t elems_per_lane = G >> 5;
+	const uint64_t K64          = static_cast<uint64_t>(K);
+	const float   *xbase        = X + static_cast<uint64_t>(t0) * K64;
+	const uint32_t nb           = K / group_size;
+	const uint32_t chunks_per_g = group_size >> 5;
+	const uint32_t words_per_g  = chunks_per_g * BITS;
 
 	float sum[MATMUL_TILE_T] = {0, 0, 0, 0, 0, 0, 0, 0};
 	for (uint32_t g = 0u; g < nb; g++) {
 		const float sc = read_plane_scalar_f32(s_row, scale_dtype, static_cast<uint64_t>(g));
 		const float bi = read_plane_scalar_f32(b_row, bias_dtype, static_cast<uint64_t>(g));
 		const uint32_t *wg    = w_row + static_cast<uint64_t>(g) * static_cast<uint64_t>(words_per_g);
-		const uint64_t  g_off = static_cast<uint64_t>(g) * static_cast<uint64_t>(G);
+		const uint64_t  g_off = static_cast<uint64_t>(g) * static_cast<uint64_t>(group_size);
 
-		if (IS_Q8) {
-			for (uint32_t e = 0u; e < elems_per_lane; e++) {
-				const uint32_t i = e * 32u + lane;
-				const uint32_t q = (wg[i >> 2] >> ((i & 3u) * 8u)) & 0xFFu;
-				const float wf = fmaf(sc, static_cast<float>(q), bi);
-				const uint64_t idx = g_off + static_cast<uint64_t>(i);
+		for (uint32_t c = 0u; c < chunks_per_g; c++) {
+			const uint32_t q   = mlx_unpack_32<BITS>(wg + static_cast<uint64_t>(c) * BITS, lane);
+			const float    wf  = fmaf(sc, static_cast<float>(q), bi);
+			const uint64_t idx = g_off + static_cast<uint64_t>(c * 32u + lane);
 #pragma unroll
-				for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
-					if (ti < nt)
-						sum[ti] = fmaf(xbase[static_cast<uint64_t>(ti) * K64 + idx], wf, sum[ti]);
-				}
-			}
-		} else {
-			for (uint32_t e = 0u; e < elems_per_lane; e++) {
-				const uint32_t i = e * 32u + lane;
-				const uint32_t q = (wg[i >> 3] >> ((i & 7u) * 4u)) & 0xFu;
-				const float wf = fmaf(sc, static_cast<float>(q), bi);
-				const uint64_t idx = g_off + static_cast<uint64_t>(i);
-#pragma unroll
-				for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
-					if (ti < nt)
-						sum[ti] = fmaf(xbase[static_cast<uint64_t>(ti) * K64 + idx], wf, sum[ti]);
-				}
+			for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+				if (ti < nt)
+					sum[ti] = fmaf(xbase[static_cast<uint64_t>(ti) * K64 + idx], wf, sum[ti]);
 			}
 		}
 	}
@@ -294,7 +266,7 @@ __device__ __forceinline__ void matmul_mlx_3plane_impl(const float    *X,
 	}
 }
 
-#define DEFINE_MATMUL_MLX_3PLANE_HIP(NAME, G, IS_Q8)                                \
+#define DEFINE_MATMUL_MLX_3PLANE_HIP(NAME, BITS)                                    \
 extern "C" __global__ __launch_bounds__(128) void NAME(const float    *X,           \
 						       const uint32_t *W_u32,       \
 						       const uint8_t  *scales,      \
@@ -304,6 +276,7 @@ extern "C" __global__ __launch_bounds__(128) void NAME(const float    *X,       
 						       uint32_t        n_tokens,    \
 						       uint32_t        K,           \
 						       uint32_t        R,           \
+						       uint32_t        group_size,  \
 						       uint32_t        scale_dtype, \
 						       uint32_t        bias_dtype,  \
 						       uint32_t        w_row_bytes, \
@@ -311,18 +284,18 @@ extern "C" __global__ __launch_bounds__(128) void NAME(const float    *X,       
 						       uint32_t        b_row_bytes, \
 						       uint32_t        has_bias)    \
 {                                                                                   \
-	matmul_mlx_3plane_impl<G, IS_Q8>(X, W_u32, scales, biases, bias, Y,         \
-					 n_tokens, K, R, scale_dtype, bias_dtype,   \
-					 w_row_bytes, s_row_bytes, b_row_bytes,     \
-					 has_bias);                                 \
+	matmul_mlx_3plane_hip_impl<BITS>(X, W_u32, scales, biases, bias, Y,         \
+					 n_tokens, K, R, group_size, scale_dtype,   \
+					 bias_dtype, w_row_bytes, s_row_bytes,      \
+					 b_row_bytes, has_bias);                    \
 }
 
-DEFINE_MATMUL_MLX_3PLANE_HIP(matmul_mlx_q4_g32,  32u,  false)
-DEFINE_MATMUL_MLX_3PLANE_HIP(matmul_mlx_q4_g64,  64u,  false)
-DEFINE_MATMUL_MLX_3PLANE_HIP(matmul_mlx_q4_g128, 128u, false)
-DEFINE_MATMUL_MLX_3PLANE_HIP(matmul_mlx_q8_g32,  32u,  true)
-DEFINE_MATMUL_MLX_3PLANE_HIP(matmul_mlx_q8_g64,  64u,  true)
-DEFINE_MATMUL_MLX_3PLANE_HIP(matmul_mlx_q8_g128, 128u, true)
+DEFINE_MATMUL_MLX_3PLANE_HIP(matmul_mlx_q2, 2u)
+DEFINE_MATMUL_MLX_3PLANE_HIP(matmul_mlx_q3, 3u)
+DEFINE_MATMUL_MLX_3PLANE_HIP(matmul_mlx_q4, 4u)
+DEFINE_MATMUL_MLX_3PLANE_HIP(matmul_mlx_q5, 5u)
+DEFINE_MATMUL_MLX_3PLANE_HIP(matmul_mlx_q6, 6u)
+DEFINE_MATMUL_MLX_3PLANE_HIP(matmul_mlx_q8, 8u)
 
 #undef DEFINE_MATMUL_MLX_3PLANE_HIP
 
@@ -331,40 +304,45 @@ DEFINE_MATMUL_MLX_3PLANE_HIP(matmul_mlx_q8_g128, 128u, true)
 /*    Grid: (ceil(d_ff_exp / 4), n_tokens * top_k, 1), Block: (128, 1, 1)     */
 /* -------------------------------------------------------------------------- */
 
-template <uint32_t G, bool IS_Q8>
-__device__ __forceinline__ void moe_gate_up_swiglu_mlx_impl(const float    *X,
-							    const uint32_t *g_w,
-							    const uint8_t  *g_s,
-							    const uint8_t  *g_b,
-							    const uint32_t *u_w,
-							    const uint8_t  *u_s,
-							    const uint8_t  *u_b,
-							    const int32_t  *expert_ids,
-							    float          *moe_act,
-							    uint32_t        n_tokens,
-							    uint32_t        d_model,
-							    uint32_t        d_ff_exp,
-							    uint32_t        top_k,
-							    uint32_t        exp_start,
-							    uint32_t        exp_end,
-							    uint32_t        g_scale_dtype,
-							    uint32_t        g_bias_dtype,
-							    uint32_t        u_scale_dtype,
-							    uint32_t        u_bias_dtype,
-							    uint32_t        g_w_row_bytes,
-							    uint32_t        g_s_row_bytes,
-							    uint32_t        g_b_row_bytes,
-							    uint32_t        u_w_row_bytes,
-							    uint32_t        u_s_row_bytes,
-							    uint32_t        u_b_row_bytes,
-							    uint64_t        g_w_exp_stride,
-							    uint64_t        g_s_exp_stride,
-							    uint64_t        g_b_exp_stride,
-							    uint64_t        u_w_exp_stride,
-							    uint64_t        u_s_exp_stride,
-							    uint64_t        u_b_exp_stride,
-							    uint32_t        up_row_offset)
+template <uint32_t BITS>
+__device__ __forceinline__ void moe_gate_up_swiglu_mlx_hip_impl(const float    *X,
+								const uint32_t *g_w,
+								const uint8_t  *g_s,
+								const uint8_t  *g_b,
+								const uint32_t *u_w,
+								const uint8_t  *u_s,
+								const uint8_t  *u_b,
+								const int32_t  *expert_ids,
+								float          *moe_act,
+								uint32_t        n_tokens,
+								uint32_t        d_model,
+								uint32_t        d_ff_exp,
+								uint32_t        top_k,
+								uint32_t        exp_start,
+								uint32_t        exp_end,
+								uint32_t        gate_group_size,
+								uint32_t        up_group_size,
+								uint32_t        g_scale_dtype,
+								uint32_t        g_bias_dtype,
+								uint32_t        u_scale_dtype,
+								uint32_t        u_bias_dtype,
+								uint32_t        g_w_row_bytes,
+								uint32_t        g_s_row_bytes,
+								uint32_t        g_b_row_bytes,
+								uint32_t        u_w_row_bytes,
+								uint32_t        u_s_row_bytes,
+								uint32_t        u_b_row_bytes,
+								uint64_t        g_w_exp_stride,
+								uint64_t        g_s_exp_stride,
+								uint64_t        g_b_exp_stride,
+								uint64_t        u_w_exp_stride,
+								uint64_t        u_s_exp_stride,
+								uint64_t        u_b_exp_stride,
+								uint32_t        up_row_offset)
 {
+	if ((gate_group_size != 32u && gate_group_size != 64u && gate_group_size != 128u) ||
+	    (up_group_size   != 32u && up_group_size   != 64u && up_group_size   != 128u))
+		return;
 	const uint32_t warp    = threadIdx.x >> 5;
 	const uint32_t lane    = threadIdx.x & 31u;
 	const uint32_t n_warps = blockDim.x >> 5;
@@ -391,70 +369,69 @@ __device__ __forceinline__ void moe_gate_up_swiglu_mlx_impl(const float    *X,
 	const uint8_t  *us_row = u_s +   le * u_s_exp_stride + ur * static_cast<uint64_t>(u_s_row_bytes);
 	const uint8_t  *ub_row = u_b +   le * u_b_exp_stride + ur * static_cast<uint64_t>(u_b_row_bytes);
 
-	const float g = IS_Q8
-		? dot_mlx_3plane_q8_wave32<G>(xt, gw_row, gs_row, gb_row, d_model, g_scale_dtype, g_bias_dtype, lane)
-		: dot_mlx_3plane_q4_wave32<G>(xt, gw_row, gs_row, gb_row, d_model, g_scale_dtype, g_bias_dtype, lane);
-	const float u = IS_Q8
-		? dot_mlx_3plane_q8_wave32<G>(xt, uw_row, us_row, ub_row, d_model, u_scale_dtype, u_bias_dtype, lane)
-		: dot_mlx_3plane_q4_wave32<G>(xt, uw_row, us_row, ub_row, d_model, u_scale_dtype, u_bias_dtype, lane);
+	const float g = dot_mlx_3plane_bits_wave32<BITS>(xt, gw_row, gs_row, gb_row, d_model, gate_group_size, g_scale_dtype, g_bias_dtype, lane);
+	const float u = dot_mlx_3plane_bits_wave32<BITS>(xt, uw_row, us_row, ub_row, d_model, up_group_size,   u_scale_dtype, u_bias_dtype, lane);
 	if (lane == 0u)
 		moe_act[static_cast<uint64_t>(tk) * static_cast<uint64_t>(d_ff_exp) + gr] = silu_f32(g) * u;
 }
 
-#define DEFINE_MOE_GATE_UP_MLX_HIP(NAME, G, IS_Q8)                                    \
-extern "C" __global__ __launch_bounds__(128) void NAME(const float    *X,             \
-						       const uint32_t *g_w,           \
-						       const uint8_t  *g_s,           \
-						       const uint8_t  *g_b,           \
-						       const uint32_t *u_w,           \
-						       const uint8_t  *u_s,           \
-						       const uint8_t  *u_b,           \
-						       const int32_t  *expert_ids,    \
-						       float          *moe_act,       \
-						       uint32_t        n_tokens,      \
-						       uint32_t        d_model,       \
-						       uint32_t        d_ff_exp,      \
-						       uint32_t        top_k,         \
-						       uint32_t        exp_start,     \
-						       uint32_t        exp_end,       \
-						       uint32_t        g_scale_dtype, \
-						       uint32_t        g_bias_dtype,  \
-						       uint32_t        u_scale_dtype, \
-						       uint32_t        u_bias_dtype,  \
-						       uint32_t        g_w_row_bytes, \
-						       uint32_t        g_s_row_bytes, \
-						       uint32_t        g_b_row_bytes, \
-						       uint32_t        u_w_row_bytes, \
-						       uint32_t        u_s_row_bytes, \
-						       uint32_t        u_b_row_bytes, \
-						       uint64_t        g_w_exp_stride,\
-						       uint64_t        g_s_exp_stride,\
-						       uint64_t        g_b_exp_stride,\
-						       uint64_t        u_w_exp_stride,\
-						       uint64_t        u_s_exp_stride,\
-						       uint64_t        u_b_exp_stride,\
-						       uint32_t        up_row_offset) \
-{                                                                                     \
-	moe_gate_up_swiglu_mlx_impl<G, IS_Q8>(X, g_w, g_s, g_b, u_w, u_s, u_b,        \
-					      expert_ids, moe_act, n_tokens,          \
-					      d_model, d_ff_exp, top_k, exp_start,    \
-					      exp_end, g_scale_dtype, g_bias_dtype,   \
-					      u_scale_dtype, u_bias_dtype,            \
-					      g_w_row_bytes, g_s_row_bytes,           \
-					      g_b_row_bytes, u_w_row_bytes,           \
-					      u_s_row_bytes, u_b_row_bytes,           \
-					      g_w_exp_stride, g_s_exp_stride,         \
-					      g_b_exp_stride, u_w_exp_stride,         \
-					      u_s_exp_stride, u_b_exp_stride,         \
-					      up_row_offset);                         \
+#define DEFINE_MOE_GATE_UP_MLX_HIP(NAME, BITS)                                          \
+extern "C" __global__ __launch_bounds__(128) void NAME(const float    *X,               \
+						       const uint32_t *g_w,             \
+						       const uint8_t  *g_s,             \
+						       const uint8_t  *g_b,             \
+						       const uint32_t *u_w,             \
+						       const uint8_t  *u_s,             \
+						       const uint8_t  *u_b,             \
+						       const int32_t  *expert_ids,      \
+						       float          *moe_act,         \
+						       uint32_t        n_tokens,        \
+						       uint32_t        d_model,         \
+						       uint32_t        d_ff_exp,        \
+						       uint32_t        top_k,           \
+						       uint32_t        exp_start,       \
+						       uint32_t        exp_end,         \
+						       uint32_t        gate_group_size, \
+						       uint32_t        up_group_size,   \
+						       uint32_t        g_scale_dtype,   \
+						       uint32_t        g_bias_dtype,    \
+						       uint32_t        u_scale_dtype,   \
+						       uint32_t        u_bias_dtype,    \
+						       uint32_t        g_w_row_bytes,   \
+						       uint32_t        g_s_row_bytes,   \
+						       uint32_t        g_b_row_bytes,   \
+						       uint32_t        u_w_row_bytes,   \
+						       uint32_t        u_s_row_bytes,   \
+						       uint32_t        u_b_row_bytes,   \
+						       uint64_t        g_w_exp_stride,  \
+						       uint64_t        g_s_exp_stride,  \
+						       uint64_t        g_b_exp_stride,  \
+						       uint64_t        u_w_exp_stride,  \
+						       uint64_t        u_s_exp_stride,  \
+						       uint64_t        u_b_exp_stride,  \
+						       uint32_t        up_row_offset)   \
+{                                                                                       \
+	moe_gate_up_swiglu_mlx_hip_impl<BITS>(X, g_w, g_s, g_b, u_w, u_s, u_b,          \
+					      expert_ids, moe_act, n_tokens,            \
+					      d_model, d_ff_exp, top_k, exp_start,      \
+					      exp_end, gate_group_size, up_group_size,  \
+					      g_scale_dtype, g_bias_dtype,              \
+					      u_scale_dtype, u_bias_dtype,              \
+					      g_w_row_bytes, g_s_row_bytes,             \
+					      g_b_row_bytes, u_w_row_bytes,             \
+					      u_s_row_bytes, u_b_row_bytes,             \
+					      g_w_exp_stride, g_s_exp_stride,           \
+					      g_b_exp_stride, u_w_exp_stride,           \
+					      u_s_exp_stride, u_b_exp_stride,           \
+					      up_row_offset);                           \
 }
 
-DEFINE_MOE_GATE_UP_MLX_HIP(moe_gate_up_swiglu_mlx_q4_g32,  32u,  false)
-DEFINE_MOE_GATE_UP_MLX_HIP(moe_gate_up_swiglu_mlx_q4_g64,  64u,  false)
-DEFINE_MOE_GATE_UP_MLX_HIP(moe_gate_up_swiglu_mlx_q4_g128, 128u, false)
-DEFINE_MOE_GATE_UP_MLX_HIP(moe_gate_up_swiglu_mlx_q8_g32,  32u,  true)
-DEFINE_MOE_GATE_UP_MLX_HIP(moe_gate_up_swiglu_mlx_q8_g64,  64u,  true)
-DEFINE_MOE_GATE_UP_MLX_HIP(moe_gate_up_swiglu_mlx_q8_g128, 128u, true)
+DEFINE_MOE_GATE_UP_MLX_HIP(moe_gate_up_swiglu_mlx_q2, 2u)
+DEFINE_MOE_GATE_UP_MLX_HIP(moe_gate_up_swiglu_mlx_q3, 3u)
+DEFINE_MOE_GATE_UP_MLX_HIP(moe_gate_up_swiglu_mlx_q4, 4u)
+DEFINE_MOE_GATE_UP_MLX_HIP(moe_gate_up_swiglu_mlx_q5, 5u)
+DEFINE_MOE_GATE_UP_MLX_HIP(moe_gate_up_swiglu_mlx_q6, 6u)
+DEFINE_MOE_GATE_UP_MLX_HIP(moe_gate_up_swiglu_mlx_q8, 8u)
 
 #undef DEFINE_MOE_GATE_UP_MLX_HIP
 
@@ -536,29 +513,32 @@ extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_mlx_generic
 /*    Grid: (ceil(d_model / 4), n_tokens, 1), Block: (128, 1, 1)              */
 /* -------------------------------------------------------------------------- */
 
-template <uint32_t G, bool IS_Q8>
-__device__ __forceinline__ void moe_down_weighted_reduce_mlx_impl(const float    *moe_act,
-								  const uint32_t *d_w,
-								  const uint8_t  *d_s,
-								  const uint8_t  *d_b,
-								  const int32_t  *expert_ids,
-								  const float    *expert_weights,
-								  float          *out,
-								  uint32_t        n_tokens,
-								  uint32_t        d_model,
-								  uint32_t        d_ff_exp,
-								  uint32_t        top_k,
-								  uint32_t        exp_start,
-								  uint32_t        exp_end,
-								  uint32_t        scale_dtype,
-								  uint32_t        bias_dtype,
-								  uint32_t        w_row_bytes,
-								  uint32_t        s_row_bytes,
-								  uint32_t        b_row_bytes,
-								  uint64_t        w_exp_stride,
-								  uint64_t        s_exp_stride,
-								  uint64_t        b_exp_stride)
+template <uint32_t BITS>
+__device__ __forceinline__ void moe_down_weighted_reduce_mlx_hip_impl(const float    *moe_act,
+								      const uint32_t *d_w,
+								      const uint8_t  *d_s,
+								      const uint8_t  *d_b,
+								      const int32_t  *expert_ids,
+								      const float    *expert_weights,
+								      float          *out,
+								      uint32_t        n_tokens,
+								      uint32_t        d_model,
+								      uint32_t        d_ff_exp,
+								      uint32_t        top_k,
+								      uint32_t        exp_start,
+								      uint32_t        exp_end,
+								      uint32_t        group_size,
+								      uint32_t        scale_dtype,
+								      uint32_t        bias_dtype,
+								      uint32_t        w_row_bytes,
+								      uint32_t        s_row_bytes,
+								      uint32_t        b_row_bytes,
+								      uint64_t        w_exp_stride,
+								      uint64_t        s_exp_stride,
+								      uint64_t        b_exp_stride)
 {
+	if (group_size != 32u && group_size != 64u && group_size != 128u)
+		return;
 	const uint32_t warp    = threadIdx.x >> 5;
 	const uint32_t lane    = threadIdx.x & 31u;
 	const uint32_t n_warps = blockDim.x >> 5;
@@ -579,16 +559,14 @@ __device__ __forceinline__ void moe_down_weighted_reduce_mlx_impl(const float   
 		const uint32_t *dw_row = d_w + ((le * w_exp_stride + r64 * static_cast<uint64_t>(w_row_bytes)) >> 2);
 		const uint8_t  *ds_row = d_s +   le * s_exp_stride + r64 * static_cast<uint64_t>(s_row_bytes);
 		const uint8_t  *db_row = d_b +   le * b_exp_stride + r64 * static_cast<uint64_t>(b_row_bytes);
-		const float dv = IS_Q8
-			? dot_mlx_3plane_q8_wave32<G>(act, dw_row, ds_row, db_row, d_ff_exp, scale_dtype, bias_dtype, lane)
-			: dot_mlx_3plane_q4_wave32<G>(act, dw_row, ds_row, db_row, d_ff_exp, scale_dtype, bias_dtype, lane);
+		const float dv = dot_mlx_3plane_bits_wave32<BITS>(act, dw_row, ds_row, db_row, d_ff_exp, group_size, scale_dtype, bias_dtype, lane);
 		acc = fmaf(dv, expert_weights[tk], acc);
 	}
 	if (lane == 0u)
 		out[static_cast<uint64_t>(t) * static_cast<uint64_t>(d_model) + r64] = acc;
 }
 
-#define DEFINE_MOE_DOWN_MLX_HIP(NAME, G, IS_Q8)                                       \
+#define DEFINE_MOE_DOWN_MLX_HIP(NAME, BITS)                                           \
 extern "C" __global__ __launch_bounds__(128) void NAME(const float    *moe_act,       \
 						       const uint32_t *d_w,           \
 						       const uint8_t  *d_s,           \
@@ -602,6 +580,7 @@ extern "C" __global__ __launch_bounds__(128) void NAME(const float    *moe_act, 
 						       uint32_t        top_k,         \
 						       uint32_t        exp_start,     \
 						       uint32_t        exp_end,       \
+						       uint32_t        group_size,    \
 						       uint32_t        scale_dtype,   \
 						       uint32_t        bias_dtype,    \
 						       uint32_t        w_row_bytes,   \
@@ -611,30 +590,31 @@ extern "C" __global__ __launch_bounds__(128) void NAME(const float    *moe_act, 
 						       uint64_t        s_exp_stride,  \
 						       uint64_t        b_exp_stride)  \
 {                                                                                     \
-	moe_down_weighted_reduce_mlx_impl<G, IS_Q8>(moe_act, d_w, d_s, d_b,           \
+	moe_down_weighted_reduce_mlx_hip_impl<BITS>(moe_act, d_w, d_s, d_b,           \
 						    expert_ids, expert_weights, out,  \
 						    n_tokens, d_model, d_ff_exp,      \
 						    top_k, exp_start, exp_end,        \
-						    scale_dtype, bias_dtype,          \
-						    w_row_bytes, s_row_bytes,         \
-						    b_row_bytes, w_exp_stride,        \
-						    s_exp_stride, b_exp_stride);      \
+						    group_size, scale_dtype,          \
+						    bias_dtype, w_row_bytes,          \
+						    s_row_bytes, b_row_bytes,         \
+						    w_exp_stride, s_exp_stride,       \
+						    b_exp_stride);                    \
 }
 
-DEFINE_MOE_DOWN_MLX_HIP(moe_down_weighted_reduce_mlx_q4_g32,  32u,  false)
-DEFINE_MOE_DOWN_MLX_HIP(moe_down_weighted_reduce_mlx_q4_g64,  64u,  false)
-DEFINE_MOE_DOWN_MLX_HIP(moe_down_weighted_reduce_mlx_q4_g128, 128u, false)
-DEFINE_MOE_DOWN_MLX_HIP(moe_down_weighted_reduce_mlx_q8_g32,  32u,  true)
-DEFINE_MOE_DOWN_MLX_HIP(moe_down_weighted_reduce_mlx_q8_g64,  64u,  true)
-DEFINE_MOE_DOWN_MLX_HIP(moe_down_weighted_reduce_mlx_q8_g128, 128u, true)
+DEFINE_MOE_DOWN_MLX_HIP(moe_down_weighted_reduce_mlx_q2, 2u)
+DEFINE_MOE_DOWN_MLX_HIP(moe_down_weighted_reduce_mlx_q3, 3u)
+DEFINE_MOE_DOWN_MLX_HIP(moe_down_weighted_reduce_mlx_q4, 4u)
+DEFINE_MOE_DOWN_MLX_HIP(moe_down_weighted_reduce_mlx_q5, 5u)
+DEFINE_MOE_DOWN_MLX_HIP(moe_down_weighted_reduce_mlx_q6, 6u)
+DEFINE_MOE_DOWN_MLX_HIP(moe_down_weighted_reduce_mlx_q8, 8u)
 
 #undef DEFINE_MOE_DOWN_MLX_HIP
 
 /* -------------------------------------------------------------------------- */
 /* 5. Matrix-core (WMMA) dense GEMM + token-grouped MoE kernels (6 variants)  */
-/*    matmul_mlx_q{4,8}_g{32,64,128}_wmma,                                    */
-/*    moe_grouped_gate_up_swiglu_mlx_q{4,8}_g{32,64,128}_wmma and             */
-/*    moe_grouped_down_mlx_q{4,8}_g{32,64,128}_wmma on 64 x 64 x 32 tiles     */
+/*    matmul_mlx_q{2,3,4,5,6,8}_wmma,                                         */
+/*    moe_grouped_gate_up_swiglu_mlx_q{2,3,4,5,6,8}_wmma and                  */
+/*    moe_grouped_down_mlx_q{2,3,4,5,6,8}_wmma on 64 x 64 x 32 tiles          */
 /*    (128 threads = 4 wave32s). Weights decode as scale * q + bias into f16  */
 /*    LDS tiles feeding v_wmma_f32_16x16x16_f16 with FP32 accumulation.       */
 /* -------------------------------------------------------------------------- */
@@ -642,10 +622,10 @@ DEFINE_MOE_DOWN_MLX_HIP(moe_down_weighted_reduce_mlx_q8_g128, 128u, true)
 /*
  * Stage B[n0 .. n0 + 64) x [k0, k0 + 32) of one MLX Affine matrix as sh_B[64][WMMA_LDS] (f16).
  * Thread (row = tid >> 1, kh = tid & 1) decodes elements [k0 + 16 * kh, +16) of weight row
- * row_off + n0 + row: w = scale[g] * q + bias[g], g = k / G. G is a multiple of 32 and K % G == 0,
- * so a BK step never straddles a group. Rows >= n_valid are zero.
+ * row_off + n0 + row: w = scale[g] * q + bias[g], g = k / group_size. group_size is in {32, 64, 128}
+ * and K % group_size == 0, so a BK step never straddles a group. Rows >= n_valid are zero.
  */
-template <uint32_t G, bool IS_Q8>
+template <uint32_t BITS>
 __device__ __forceinline__ void mlx_wmma_load_b_tile(_Float16       *sh_B,
 						     const uint32_t *w_u32,
 						     const uint8_t  *scales,
@@ -653,6 +633,7 @@ __device__ __forceinline__ void mlx_wmma_load_b_tile(_Float16       *sh_B,
 						     uint32_t        w_row_bytes,
 						     uint32_t        s_row_bytes,
 						     uint32_t        b_row_bytes,
+						     uint32_t        group_size,
 						     uint32_t        scale_dtype,
 						     uint32_t        bias_dtype,
 						     uint32_t        row_off,
@@ -671,36 +652,91 @@ __device__ __forceinline__ void mlx_wmma_load_b_tile(_Float16       *sh_B,
 		wmma_zero16<_Float16>(dst);
 		return;
 	}
-	const uint64_t  nr = static_cast<uint64_t>(n) + static_cast<uint64_t>(row_off);
-	const uint32_t *wr = w_u32 + ((nr * static_cast<uint64_t>(w_row_bytes)) >> 2);
-	const float     sc = read_plane_scalar_f32(scales + nr * static_cast<uint64_t>(s_row_bytes),
-						   scale_dtype, static_cast<uint64_t>(kb / G));
-	const float     bi = read_plane_scalar_f32(biases + nr * static_cast<uint64_t>(b_row_bytes),
-						   bias_dtype, static_cast<uint64_t>(kb / G));
+	const uint64_t  nr  = static_cast<uint64_t>(n) + static_cast<uint64_t>(row_off);
+	const uint32_t *wr  = w_u32 + ((nr * static_cast<uint64_t>(w_row_bytes)) >> 2);
+	const uint32_t  g   = kb / group_size;
+	const float     sc  = read_plane_scalar_f32(scales + nr * static_cast<uint64_t>(s_row_bytes),
+						    scale_dtype, static_cast<uint64_t>(g));
+	const float     bi  = read_plane_scalar_f32(biases + nr * static_cast<uint64_t>(b_row_bytes),
+						    bias_dtype, static_cast<uint64_t>(g));
+	const uint32_t *w32 = wr + static_cast<uint64_t>(k0 >> 5) * BITS;
 	float v[16];
-	if (IS_Q8) {
-		const uint32_t *wp = wr + (kb >> 2);
+	if constexpr (BITS == 2u) {
+		const uint32_t w = w32[kh];
 #pragma unroll
-		for (uint32_t j = 0u; j < 4u; j++) {
-			const uint32_t wd = wp[j];
+		for (uint32_t j = 0u; j < 16u; j++)
+			v[j] = fmaf(sc, static_cast<float>((w >> (2u * j)) & 0x3u), bi);
+	} else if constexpr (BITS == 3u) {
+		const uint32_t w0       = w32[kh];
+		const uint32_t w1       = w32[kh + 1u];
+		const uint32_t base_bit = kh * 16u;
+#pragma unroll
+		for (uint32_t j = 0u; j < 16u; j++) {
+			const uint32_t bo = base_bit + j * 3u;
+			const uint32_t wi = bo >> 5;
+			const uint32_t sh = bo & 31u;
+			uint32_t q = ((wi == 0u) ? w0 : w1) >> sh;
+			if (sh + 3u > 32u)
+				q |= w1 << (32u - sh);
+			v[j] = fmaf(sc, static_cast<float>(q & 0x7u), bi);
+		}
+	} else if constexpr (BITS == 4u) {
+		const uint32_t w0 = w32[kh * 2u];
+		const uint32_t w1 = w32[kh * 2u + 1u];
+#pragma unroll
+		for (uint32_t b = 0u; b < 8u; b++)
+			v[b] = fmaf(sc, static_cast<float>((w0 >> (4u * b)) & 0xFu), bi);
+#pragma unroll
+		for (uint32_t b = 0u; b < 8u; b++)
+			v[8u + b] = fmaf(sc, static_cast<float>((w1 >> (4u * b)) & 0xFu), bi);
+	} else if constexpr (BITS == 5u) {
+		const uint32_t w0       = w32[kh * 2u];
+		const uint32_t w1       = w32[kh * 2u + 1u];
+		const uint32_t w2       = w32[kh * 2u + 2u];
+		const uint32_t base_bit = kh * 16u;
+#pragma unroll
+		for (uint32_t j = 0u; j < 16u; j++) {
+			const uint32_t bo = base_bit + j * 5u;
+			const uint32_t wi = bo >> 5;
+			const uint32_t sh = bo & 31u;
+			const uint32_t lo = (wi == 0u) ? w0 : ((wi == 1u) ? w1 : w2);
+			uint32_t q = lo >> sh;
+			if (sh + 5u > 32u) {
+				const uint32_t hi = (wi == 0u) ? w1 : w2;
+				q |= hi << (32u - sh);
+			}
+			v[j] = fmaf(sc, static_cast<float>(q & 0x1Fu), bi);
+		}
+	} else if constexpr (BITS == 6u) {
+		const uint32_t w0 = w32[kh * 3u];
+		const uint32_t w1 = w32[kh * 3u + 1u];
+		const uint32_t w2 = w32[kh * 3u + 2u];
+#pragma unroll
+		for (uint32_t j = 0u; j < 16u; j++) {
+			const uint32_t bo = j * 6u;
+			const uint32_t wi = bo >> 5;
+			const uint32_t sh = bo & 31u;
+			const uint32_t lo = (wi == 0u) ? w0 : ((wi == 1u) ? w1 : w2);
+			uint32_t q = lo >> sh;
+			if (sh + 6u > 32u) {
+				const uint32_t hi = (wi == 0u) ? w1 : w2;
+				q |= hi << (32u - sh);
+			}
+			v[j] = fmaf(sc, static_cast<float>(q & 0x3Fu), bi);
+		}
+	} else { /* BITS == 8u */
+#pragma unroll
+		for (uint32_t wi = 0u; wi < 4u; wi++) {
+			const uint32_t w = w32[kh * 4u + wi];
 #pragma unroll
 			for (uint32_t b = 0u; b < 4u; b++)
-				v[4u * j + b] = fmaf(sc, static_cast<float>((wd >> (8u * b)) & 0xFFu), bi);
-		}
-	} else {
-		const uint32_t *wp = wr + (kb >> 3);
-#pragma unroll
-		for (uint32_t j = 0u; j < 2u; j++) {
-			const uint32_t wd = wp[j];
-#pragma unroll
-			for (uint32_t b = 0u; b < 8u; b++)
-				v[8u * j + b] = fmaf(sc, static_cast<float>((wd >> (4u * b)) & 0xFu), bi);
+				v[4u * wi + b] = fmaf(sc, static_cast<float>((w >> (8u * b)) & 0xFFu), bi);
 		}
 	}
 	wmma_store_f32x16<_Float16>(dst, v);
 }
 
-template <uint32_t G, bool IS_Q8>
+template <uint32_t BITS>
 __device__ __forceinline__ void matmul_mlx_wmma_impl(const float    *X,
 						     const uint32_t *W_u32,
 						     const uint8_t  *scales,
@@ -710,6 +746,7 @@ __device__ __forceinline__ void matmul_mlx_wmma_impl(const float    *X,
 						     uint32_t        n_tokens,
 						     uint32_t        K,
 						     uint32_t        R,
+						     uint32_t        group_size,
 						     uint32_t        scale_dtype,
 						     uint32_t        bias_dtype,
 						     uint32_t        w_row_bytes,
@@ -717,6 +754,8 @@ __device__ __forceinline__ void matmul_mlx_wmma_impl(const float    *X,
 						     uint32_t        b_row_bytes,
 						     uint32_t        has_bias)
 {
+	if (group_size != 32u && group_size != 64u && group_size != 128u)
+		return;
 	const uint32_t n0 = blockIdx.x * WMMA_BN;
 	const uint32_t m0 = blockIdx.y * WMMA_BM;
 	if (n0 >= R || m0 >= n_tokens)
@@ -725,14 +764,14 @@ __device__ __forceinline__ void matmul_mlx_wmma_impl(const float    *X,
 	hip_wmma_gemm_block<_Float16>(X + static_cast<uint64_t>(m0) * K, rows_valid, K,
 				      Y + static_cast<uint64_t>(m0) * R, R, bias, has_bias, n0, R,
 				      [&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
-					      mlx_wmma_load_b_tile<G, IS_Q8>(
+					      mlx_wmma_load_b_tile<BITS>(
 						      sh_B, W_u32, scales, biases, w_row_bytes,
-						      s_row_bytes, b_row_bytes, scale_dtype, bias_dtype,
-						      0u, n0, R, k0, K, tid);
+						      s_row_bytes, b_row_bytes, group_size,
+						      scale_dtype, bias_dtype, 0u, n0, R, k0, K, tid);
 				      });
 }
 
-template <uint32_t G, bool IS_Q8>
+template <uint32_t BITS>
 __device__ __forceinline__ void moe_grouped_gate_up_mlx_wmma_impl(const float      *sorted_x,
 								  const uint32_t   *g_w,
 								  const uint8_t    *g_s,
@@ -745,6 +784,8 @@ __device__ __forceinline__ void moe_grouped_gate_up_mlx_wmma_impl(const float   
 								  float            *sorted_act,
 								  uint32_t          d_model,
 								  uint32_t          d_ff_exp,
+								  uint32_t          gate_group_size,
+								  uint32_t          up_group_size,
 								  uint32_t          g_scale_dtype,
 								  uint32_t          g_bias_dtype,
 								  uint32_t          u_scale_dtype,
@@ -763,6 +804,9 @@ __device__ __forceinline__ void moe_grouped_gate_up_mlx_wmma_impl(const float   
 								  uint64_t          u_b_exp_stride,
 								  uint32_t          up_row_offset)
 {
+	if ((gate_group_size != 32u && gate_group_size != 64u && gate_group_size != 128u) ||
+	    (up_group_size   != 32u && up_group_size   != 64u && up_group_size   != 128u))
+		return;
 	if (blockIdx.y >= tile_count[0])
 		return;
 	const HipMoeTile tile = tile_map[blockIdx.y];
@@ -780,18 +824,18 @@ __device__ __forceinline__ void moe_grouped_gate_up_mlx_wmma_impl(const float   
 		sorted_x + static_cast<uint64_t>(tile.m_start) * d_model, tile.m_len, d_model,
 		sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp, d_ff_exp, n0, d_ff_exp,
 		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
-			mlx_wmma_load_b_tile<G, IS_Q8>(sh_B, gw, gs, gb, g_w_row_bytes, g_s_row_bytes,
-						       g_b_row_bytes, g_scale_dtype, g_bias_dtype, 0u,
-						       n0, d_ff_exp, k0, d_model, tid);
+			mlx_wmma_load_b_tile<BITS>(sh_B, gw, gs, gb, g_w_row_bytes, g_s_row_bytes,
+						   g_b_row_bytes, gate_group_size, g_scale_dtype,
+						   g_bias_dtype, 0u, n0, d_ff_exp, k0, d_model, tid);
 		},
 		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
-			mlx_wmma_load_b_tile<G, IS_Q8>(sh_B, uw, us, ub, u_w_row_bytes, u_s_row_bytes,
-						       u_b_row_bytes, u_scale_dtype, u_bias_dtype,
-						       up_row_offset, n0, d_ff_exp, k0, d_model, tid);
+			mlx_wmma_load_b_tile<BITS>(sh_B, uw, us, ub, u_w_row_bytes, u_s_row_bytes,
+						   u_b_row_bytes, up_group_size, u_scale_dtype,
+						   u_bias_dtype, up_row_offset, n0, d_ff_exp, k0, d_model, tid);
 		});
 }
 
-template <uint32_t G, bool IS_Q8>
+template <uint32_t BITS>
 __device__ __forceinline__ void moe_grouped_down_mlx_wmma_impl(const float      *sorted_act,
 							       const uint32_t   *d_w,
 							       const uint8_t    *d_s,
@@ -801,6 +845,7 @@ __device__ __forceinline__ void moe_grouped_down_mlx_wmma_impl(const float      
 							       float            *sorted_out,
 							       uint32_t          d_ff_exp,
 							       uint32_t          d_model,
+							       uint32_t          group_size,
 							       uint32_t          scale_dtype,
 							       uint32_t          bias_dtype,
 							       uint32_t          w_row_bytes,
@@ -810,6 +855,8 @@ __device__ __forceinline__ void moe_grouped_down_mlx_wmma_impl(const float      
 							       uint64_t          s_exp_stride,
 							       uint64_t          b_exp_stride)
 {
+	if (group_size != 32u && group_size != 64u && group_size != 128u)
+		return;
 	if (blockIdx.y >= tile_count[0])
 		return;
 	const HipMoeTile tile = tile_map[blockIdx.y];
@@ -825,13 +872,13 @@ __device__ __forceinline__ void moe_grouped_down_mlx_wmma_impl(const float      
 		sorted_out + static_cast<uint64_t>(tile.m_start) * d_model, d_model, nullptr, 0u,
 		n0, d_model,
 		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
-			mlx_wmma_load_b_tile<G, IS_Q8>(sh_B, dw, ds, db, w_row_bytes, s_row_bytes,
-						       b_row_bytes, scale_dtype, bias_dtype, 0u,
-						       n0, d_model, k0, d_ff_exp, tid);
+			mlx_wmma_load_b_tile<BITS>(sh_B, dw, ds, db, w_row_bytes, s_row_bytes,
+						   b_row_bytes, group_size, scale_dtype,
+						   bias_dtype, 0u, n0, d_model, k0, d_ff_exp, tid);
 		});
 }
 
-#define DEFINE_MLX_WMMA_HIP(VARIANT, G, IS_Q8)                                              \
+#define DEFINE_MLX_WMMA_HIP(VARIANT, BITS)                                                  \
 extern "C" __global__ __launch_bounds__(128) void matmul_mlx_##VARIANT##_wmma(              \
 	const float    *X,                                                                  \
 	const uint32_t *W_u32,                                                              \
@@ -842,6 +889,7 @@ extern "C" __global__ __launch_bounds__(128) void matmul_mlx_##VARIANT##_wmma(  
 	uint32_t        n_tokens,                                                           \
 	uint32_t        K,                                                                  \
 	uint32_t        R,                                                                  \
+	uint32_t        group_size,                                                         \
 	uint32_t        scale_dtype,                                                        \
 	uint32_t        bias_dtype,                                                         \
 	uint32_t        w_row_bytes,                                                        \
@@ -849,9 +897,9 @@ extern "C" __global__ __launch_bounds__(128) void matmul_mlx_##VARIANT##_wmma(  
 	uint32_t        b_row_bytes,                                                        \
 	uint32_t        has_bias)                                                           \
 {                                                                                           \
-	matmul_mlx_wmma_impl<G, IS_Q8>(X, W_u32, scales, biases, bias, Y, n_tokens, K, R,   \
-				       scale_dtype, bias_dtype, w_row_bytes, s_row_bytes,   \
-				       b_row_bytes, has_bias);                              \
+	matmul_mlx_wmma_impl<BITS>(X, W_u32, scales, biases, bias, Y, n_tokens, K, R,       \
+				   group_size, scale_dtype, bias_dtype, w_row_bytes,        \
+				   s_row_bytes, b_row_bytes, has_bias);                     \
 }                                                                                           \
 extern "C" __global__ __launch_bounds__(128) void                                           \
 moe_grouped_gate_up_swiglu_mlx_##VARIANT##_wmma(const float      *sorted_x,                 \
@@ -866,6 +914,8 @@ moe_grouped_gate_up_swiglu_mlx_##VARIANT##_wmma(const float      *sorted_x,     
 						float            *sorted_act,               \
 						uint32_t          d_model,                  \
 						uint32_t          d_ff_exp,                 \
+						uint32_t          gate_group_size,          \
+						uint32_t          up_group_size,            \
 						uint32_t          g_scale_dtype,            \
 						uint32_t          g_bias_dtype,             \
 						uint32_t          u_scale_dtype,            \
@@ -884,12 +934,13 @@ moe_grouped_gate_up_swiglu_mlx_##VARIANT##_wmma(const float      *sorted_x,     
 						uint64_t          u_b_exp_stride,           \
 						uint32_t          up_row_offset)            \
 {                                                                                           \
-	moe_grouped_gate_up_mlx_wmma_impl<G, IS_Q8>(                                        \
+	moe_grouped_gate_up_mlx_wmma_impl<BITS>(                                            \
 		sorted_x, g_w, g_s, g_b, u_w, u_s, u_b, tile_map, tile_count, sorted_act,   \
-		d_model, d_ff_exp, g_scale_dtype, g_bias_dtype, u_scale_dtype, u_bias_dtype, \
-		g_w_row_bytes, g_s_row_bytes, g_b_row_bytes, u_w_row_bytes, u_s_row_bytes,  \
-		u_b_row_bytes, g_w_exp_stride, g_s_exp_stride, g_b_exp_stride,              \
-		u_w_exp_stride, u_s_exp_stride, u_b_exp_stride, up_row_offset);             \
+		d_model, d_ff_exp, gate_group_size, up_group_size, g_scale_dtype,           \
+		g_bias_dtype, u_scale_dtype, u_bias_dtype, g_w_row_bytes, g_s_row_bytes,    \
+		g_b_row_bytes, u_w_row_bytes, u_s_row_bytes, u_b_row_bytes, g_w_exp_stride, \
+		g_s_exp_stride, g_b_exp_stride, u_w_exp_stride, u_s_exp_stride,             \
+		u_b_exp_stride, up_row_offset);                                             \
 }                                                                                           \
 extern "C" __global__ __launch_bounds__(128) void                                           \
 moe_grouped_down_mlx_##VARIANT##_wmma(const float      *sorted_act,                         \
@@ -901,6 +952,7 @@ moe_grouped_down_mlx_##VARIANT##_wmma(const float      *sorted_act,             
 				      float            *sorted_out,                         \
 				      uint32_t          d_ff_exp,                           \
 				      uint32_t          d_model,                            \
+				      uint32_t          group_size,                         \
 				      uint32_t          scale_dtype,                        \
 				      uint32_t          bias_dtype,                         \
 				      uint32_t          w_row_bytes,                        \
@@ -910,18 +962,18 @@ moe_grouped_down_mlx_##VARIANT##_wmma(const float      *sorted_act,             
 				      uint64_t          s_exp_stride,                       \
 				      uint64_t          b_exp_stride)                       \
 {                                                                                           \
-	moe_grouped_down_mlx_wmma_impl<G, IS_Q8>(                                           \
+	moe_grouped_down_mlx_wmma_impl<BITS>(                                               \
 		sorted_act, d_w, d_s, d_b, tile_map, tile_count, sorted_out, d_ff_exp,      \
-		d_model, scale_dtype, bias_dtype, w_row_bytes, s_row_bytes, b_row_bytes,    \
-		w_exp_stride, s_exp_stride, b_exp_stride);                                  \
+		d_model, group_size, scale_dtype, bias_dtype, w_row_bytes, s_row_bytes,     \
+		b_row_bytes, w_exp_stride, s_exp_stride, b_exp_stride);                     \
 }
 
-DEFINE_MLX_WMMA_HIP(q4_g32,  32u,  false)
-DEFINE_MLX_WMMA_HIP(q4_g64,  64u,  false)
-DEFINE_MLX_WMMA_HIP(q4_g128, 128u, false)
-DEFINE_MLX_WMMA_HIP(q8_g32,  32u,  true)
-DEFINE_MLX_WMMA_HIP(q8_g64,  64u,  true)
-DEFINE_MLX_WMMA_HIP(q8_g128, 128u, true)
+DEFINE_MLX_WMMA_HIP(q2, 2u)
+DEFINE_MLX_WMMA_HIP(q3, 3u)
+DEFINE_MLX_WMMA_HIP(q4, 4u)
+DEFINE_MLX_WMMA_HIP(q5, 5u)
+DEFINE_MLX_WMMA_HIP(q6, 6u)
+DEFINE_MLX_WMMA_HIP(q8, 8u)
 
 #undef DEFINE_MLX_WMMA_HIP
 
