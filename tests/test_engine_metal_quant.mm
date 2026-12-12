@@ -587,7 +587,9 @@ void test_embed_codebook_sweep(const ParityEnv &env, const QuantSpec &sp)
 void test_dense(const ParityEnv &env, const QuantSpec &sp)
 {
 	struct Shape { uint32_t K, R; };
-	const Shape shapes[] = {{256u, 70u}, {512u, 131u}, {768u, 195u}};
+	std::vector<Shape> shapes = {{256u, 70u}, {512u, 131u}, {768u, 195u}};
+	if (ggml_block_size(sp.type) == 32u)
+		shapes.push_back({160u, 70u}); /* nb = 5: exercises < 4-block tail loops */
 	struct Run { uint32_t n; MatmulPath path; bool mc; };
 	std::vector<Run> runs = {
 		{ 1u, MatmulPath::Auto,   false}, /* GEMV */
@@ -1213,19 +1215,22 @@ void test_global_scale_parity(const ParityEnv &env)
 		id<MTLBuffer> act_buf = new_buf(env.dev, nullptr, (n_act_dec + kSentinelTail) * sizeof(float));
 		id<MTLBuffer> out_buf = new_buf(env.dev, nullptr, (n_out_dec + kSentinelTail) * sizeof(float));
 
-		/* Decode: generic mixed (scaled gate + unscaled up), separate same-type, fused SwiGLU, fused SiTU, down */
-		for (int mode = 0; mode < 4; mode++) {
+		/* Decode: generic mixed (scaled+unscaled, scaled+shared), separate same-type, fused SwiGLU, fused SiTU, down */
+		for (int mode = 0; mode < 5; mode++) {
 			std::memset([act_buf contents], 0, [act_buf length]);
 			fill_sentinel(out_buf);
-			int rc1 = -1, rc2 = -1;
+			int rc1 = -1, rc2 = -1, rc_run = -1;
 			const bool ok = gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
 				if (mode == 0) {
 					rc1 = env.reg->encode_moe_gate_up(enc, x_buf, mg, mu_noscale, false, eid_buf,
 									  act_buf, dec_tok, top_k, K, DFF, exp_start, exp_end);
 				} else if (mode == 1) {
-					rc1 = env.reg->encode_moe_gate_up(enc, x_buf, mg, mu_same, false, eid_buf,
+					rc1 = env.reg->encode_moe_gate_up(enc, x_buf, mg, mu, false, eid_buf,
 									  act_buf, dec_tok, top_k, K, DFF, exp_start, exp_end);
 				} else if (mode == 2) {
+					rc1 = env.reg->encode_moe_gate_up(enc, x_buf, mg, mu_same, false, eid_buf,
+									  act_buf, dec_tok, top_k, K, DFF, exp_start, exp_end);
+				} else if (mode == 3) {
 					rc1 = env.reg->encode_moe_gate_up(enc, x_buf, mgu, none, true, eid_buf,
 									  act_buf, dec_tok, top_k, K, DFF, exp_start, exp_end);
 				} else {
@@ -1238,8 +1243,8 @@ void test_global_scale_parity(const ParityEnv &env)
 				rc2 = env.reg->encode_moe_down(enc, act_buf, md, eid_buf, ew_buf, out_buf,
 							       dec_tok, top_k, DFF, K, exp_start, exp_end);
 				return rc2;
-			}, &rc1);
-			REQUIRE_T(ok && rc1 == 0 && rc2 == 0, sp_blk, "2-plane MoE decode completed");
+			}, &rc_run);
+			REQUIRE_T(ok && rc_run == 0 && rc1 == 0 && rc2 == 0, sp_blk, "2-plane MoE decode completed");
 			std::vector<float> ref_act(n_act_dec, 0.0f);
 			std::vector<float> ref_out(n_out_dec, 0.0f);
 			for (uint32_t tk = 0u; tk < dec_tok * top_k; tk++) {
@@ -1250,17 +1255,17 @@ void test_global_scale_parity(const ParityEnv &env)
 				const float *xt = x.data() + static_cast<size_t>(tk / top_k) * K;
 				float *act = ref_act.data() + static_cast<size_t>(tk) * DFF;
 				for (uint32_t r = 0u; r < DFF; r++) {
-					const float *grow = (mode <= 1) ? hg.row(r, e) : hgu.row(r, e);
-					const float *urow = (mode == 0) ? hu.row(r, e)
-							  : (mode == 1) ? hu_same.row(r, e)
+					const float *grow = (mode <= 2) ? hg.row(r, e) : hgu.row(r, e);
+					const float *urow = (mode <= 1) ? hu.row(r, e)
+							  : (mode == 2) ? hu_same.row(r, e)
 									: hgu.row(DFF + r, e);
-					const float gs = (mode <= 1) ? g_scales[e] : gu_scales[e];
+					const float gs = (mode <= 2) ? g_scales[e] : gu_scales[e];
 					const float us = (mode == 0) ? 1.0f
-							 : (mode == 1) ? u_scale_shared
+							 : (mode <= 2) ? u_scale_shared
 								       : gu_scales[e];
 					const float g = static_cast<float>(dot_ref(grow, xt, K)) * gs;
 					const float u = static_cast<float>(dot_ref(urow, xt, K)) * us;
-					act[r] = (mode == 3) ? situ_ref(g * situ_scale[e], u * situ_scale[e], beta, lbeta)
+					act[r] = (mode == 4) ? situ_ref(g * situ_scale[e], u * situ_scale[e], beta, lbeta)
 							     : silu_ref(g) * u;
 				}
 				for (uint32_t r = 0u; r < K; r++)
@@ -1364,6 +1369,38 @@ void test_global_scale_parity(const ParityEnv &env)
 					REQUIRE_T(within(e_dn, true), sp_blk, "2-plane grouped down matches CPU");
 					[act_dn_buf release];
 				}
+			}
+			/* Mixed-type grouped veto and zero-expert / nil-scale guard */
+			{
+				int rc_veto = 0;
+				gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+					return env.reg->encode_moe_grouped_gate_up(
+						enc, sx_buf, mg, mu, false, tm_buf, ia_buf, gact_buf,
+						K, DFF, gp.path);
+				}, &rc_veto);
+				REQUIRE_T(rc_veto == -ENOTSUP, sp_blk, "2-plane mixed-type grouped gate_up returns -ENOTSUP");
+
+				MetalExpertWeight bad_gu = mg;
+				bad_gu.n_experts = 0u;
+				bad_gu.bufs[1]   = nil;
+				int rc_bad_gu = 0;
+				gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+					return env.reg->encode_moe_grouped_gate_up(
+						enc, sx_buf, bad_gu, mu_same, false, tm_buf, ia_buf, gact_buf,
+						K, DFF, gp.path);
+				}, &rc_bad_gu);
+				REQUIRE_T(rc_bad_gu == -EINVAL, sp_blk, "grouped gate_up rejects n_experts == 0 / nil scale plane");
+
+				MetalExpertWeight bad_dn = md;
+				bad_dn.n_experts = 0u;
+				bad_dn.bufs[1]   = nil;
+				int rc_bad_dn = 0;
+				gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+					return env.reg->encode_moe_grouped_down(
+						enc, gact_buf, bad_dn, tm_buf, ia_buf, gout_buf,
+						DFF, K, gp.path);
+				}, &rc_bad_dn);
+				REQUIRE_T(rc_bad_dn == -EINVAL, sp_blk, "grouped down rejects n_experts == 0 / nil scale plane");
 			}
 			[sx_buf release];
 			[tm_buf release];
@@ -2260,6 +2297,7 @@ int main()
 			wb_gs.ggml_type               = GgmlType::Q4_1;
 			wb_gs.n_planes                = 2u;
 			wb_gs.format_flags            = kGgmlFlagHasGlobalScale;
+			wb_gs.materialized            = false;
 			wb_gs.planes[0].dtype         = PlaneDtype::RawBlock;
 			wb_gs.planes[0].layout        = PlaneLayout::RowMajor;
 			wb_gs.planes[0].row_bytes     = static_cast<uint32_t>(ggml_row_nbytes(GgmlType::Q4_1, 256u));
@@ -2291,6 +2329,25 @@ int main()
 			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, false) == -EINVAL, "flag=0 requires 1 plane");
 			wb_gs.format_flags            = kGgmlFlagHasGlobalScale | (1u << 7);
 			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, false) == -EINVAL, "rejects unknown format_flags");
+			wb_gs.format_flags            = kGgmlFlagHasGlobalScale;
+			wb_gs.materialized            = true;
+			wb_gs.planes[1].data          = nullptr;
+			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, false) == -EINVAL,
+			      "materialized 2-plane rejects null scale data");
+			const float valid_scale = 0.25f;
+			wb_gs.planes[1].data    = reinterpret_cast<const uint8_t *>(&valid_scale);
+			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, false) == 0,
+			      "materialized 2-plane accepts finite scale");
+			const float nan_scale = std::numeric_limits<float>::quiet_NaN();
+			wb_gs.planes[1].data  = reinterpret_cast<const uint8_t *>(&nan_scale);
+			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, false) == -EINVAL,
+			      "materialized 2-plane rejects NaN scale");
+			const float exp_scales[4] = {1.0f, 2.0f, std::numeric_limits<float>::infinity(), 4.0f};
+			wb_gs.planes[1].expert_stride = 4u;
+			wb_gs.planes[1].nbytes        = sizeof(exp_scales);
+			wb_gs.planes[1].data          = reinterpret_cast<const uint8_t *>(exp_scales);
+			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, true) == -EINVAL,
+			      "materialized 3D per-expert rejects Inf scale");
 		}
 
 		/* Validate all 18 MLX Affine (bits, group_size) variants + negative rejections */
