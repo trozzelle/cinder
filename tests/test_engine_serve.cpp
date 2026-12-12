@@ -8042,8 +8042,8 @@ void test_serve_chat_template_and_tool_parser(const fs::path &tmp_dir, const fs:
 		CHECK(cobj && cobj->is_object(), "/v1/status cinder object");
 		const JsonValue *src = cobj->find("chat_template_source");
 		const JsonValue *par = cobj->find("tool_call_parser");
-		CHECK(src && src->is_string() && (src->as_string() == "builtin" || src->as_string() == "checkpoint"),
-		      "default chat_template_source present: " + http_body(st_resp));
+		CHECK(src && src->is_string() && src->as_string() == "builtin",
+		      "default chat_template_source is builtin: " + http_body(st_resp));
 		CHECK(par && par->is_string() && par->as_string() == "hermes",
 		      "default qwen3 tool_call_parser is hermes: " + http_body(st_resp));
 		srv.stop();
@@ -8057,6 +8057,7 @@ void test_serve_chat_template_and_tool_parser(const fs::path &tmp_dir, const fs:
 			os << "{%- if custom_tag is defined and custom_tag == 'reject' -%}"
 			   << "{{ raise_exception('rejected by custom template') }}"
 			   << "{%- endif -%}"
+			   << "{%- if enable_thinking is defined and enable_thinking is false -%}NO_THINK_MARKER\n{%- endif -%}"
 			   << "{%- for m in messages -%}"
 			   << "{{ m.role }}:"
 			   << "{%- if custom_tag is defined -%}({{ custom_tag }}){%- endif -%}"
@@ -8067,6 +8068,7 @@ void test_serve_chat_template_and_tool_parser(const fs::path &tmp_dir, const fs:
 		ServerOptions so = constrained_server_opts(q3_json_dir, "custom-glm");
 		so.engine.chat_template_file = tpl_path.string();
 		so.tool_call_parser          = "glm_xml";
+		so.default_enable_thinking   = false;
 		CinderServer srv;
 		std::string  err;
 		CHECK(srv.start(so, &err) == 0 && srv.wait_ready(15000u, &err) == 0, err.c_str());
@@ -8130,6 +8132,34 @@ void test_serve_chat_template_and_tool_parser(const fs::path &tmp_dir, const fs:
 			      "non-object chat_template_kwargs returns 400: " + resp);
 		}
 
+		/* Non-boolean chat_template_kwargs.enable_thinking rejected with 400; null inherits server default. */
+		{
+			const std::string bad_str =
+				R"({"model":"custom-glm","messages":[{"role":"user","content":"hi"}],)"
+				R"("chat_template_kwargs":{"enable_thinking":"false"},"max_tokens":1})";
+			const std::string r1 = post_chat(port, bad_str);
+			CHECK(r1.rfind("HTTP/1.1 400 ", 0u) == 0u &&
+				      r1.find("enable_thinking") != std::string::npos,
+			      "string enable_thinking returns 400: " + r1);
+
+			const std::string bad_int =
+				R"({"model":"custom-glm","messages":[{"role":"user","content":"hi"}],)"
+				R"("chat_template_kwargs":{"enable_thinking":0},"max_tokens":1})";
+			const std::string r2 = post_chat(port, bad_int);
+			CHECK(r2.rfind("HTTP/1.1 400 ", 0u) == 0u &&
+				      r2.find("enable_thinking") != std::string::npos,
+			      "integer enable_thinking returns 400: " + r2);
+
+			const std::string null_et =
+				R"({"model":"custom-glm","messages":[{"role":"user","content":"hi"}],)"
+				R"("chat_template_kwargs":{"enable_thinking":null},"temperature":0,"max_tokens":1})";
+			const std::string r3 = post_chat(port, null_et);
+			CHECK(r3.find("200 OK") != std::string::npos, "null enable_thinking succeeds: " + http_body(r3));
+			JsonValue j3 = parse_resp_json(r3);
+			CHECK(j3.find("usage")->find("prompt_tokens")->as_int(0) == base_ptok,
+			      "null enable_thinking normalizes to default boolean false (same prompt_tokens as base)");
+		}
+
 		/* Forced tool calling works end-to-end under --tool-call-parser glm_xml. */
 		{
 			const std::string body =
@@ -8149,6 +8179,34 @@ void test_serve_chat_template_and_tool_parser(const fs::path &tmp_dir, const fs:
 			      "glm_xml override produces schema-valid tool_calls: " + http_body(resp));
 		}
 
+		srv.stop();
+	}
+
+	/* 5b. Embedded tokenizer_config.json chat_template reports chat_template_source == "embedded". */
+	{
+		const fs::path emb_dir = tmp_dir / "q3_embedded_tpl";
+		fs::remove_all(emb_dir);
+		fs::copy(q3_json_dir, emb_dir, fs::copy_options::recursive);
+		{
+			JsonValue cfg = JsonValue::make_object();
+			if (fs::exists(emb_dir / "tokenizer_config.json")) {
+				std::ifstream is(emb_dir / "tokenizer_config.json", std::ios::binary);
+				std::string   cfg_s((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
+				CHECK(json_parse(cfg_s, cfg) == 0 && cfg.is_object(), "parse copied tokenizer_config.json");
+			}
+			cfg["chat_template"] = "{%- for m in messages -%}{{ m.role }}:{{ m.content }}\n{%- endfor -%}";
+			std::ofstream os(emb_dir / "tokenizer_config.json", std::ios::binary | std::ios::trunc);
+			os << json_stringify(cfg);
+		}
+		ServerOptions so = constrained_server_opts(emb_dir, "emb-tpl");
+		CinderServer  srv;
+		std::string   err;
+		CHECK(srv.start(so, &err) == 0 && srv.wait_ready(15000u, &err) == 0, err.c_str());
+		const std::string st_resp = http_request(srv.bound_port(), "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		JsonValue         sj      = parse_resp_json(st_resp);
+		const JsonValue  *cobj    = sj.find("data")->as_array()[0].find("cinder");
+		CHECK(cobj->find("chat_template_source")->as_string() == "embedded",
+		      "embedded chat_template reports chat_template_source == embedded: " + http_body(st_resp));
 		srv.stop();
 	}
 

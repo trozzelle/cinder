@@ -3633,15 +3633,26 @@ void CinderServer::handle_chat_completions(int fd,
 			include_usage = iu->as_bool(false);
 	}
 
-	bool enable_thinking = opts_.default_enable_thinking;
+	bool             enable_thinking = opts_.default_enable_thinking;
+	JsonValue        ctk_norm;
 	const JsonValue *ctk = j.find("chat_template_kwargs");
 	if (ctk && !ctk->is_null()) {
 		if (!ctk->is_object()) {
 			send_json_error(fd, 400, "'chat_template_kwargs' must be an object");
 			return;
 		}
-		if (const JsonValue *et = ctk->find("enable_thinking"); et && et->is_bool())
-			enable_thinking = et->as_bool(enable_thinking);
+		if (const JsonValue *et = ctk->find("enable_thinking")) {
+			if (et->is_bool()) {
+				enable_thinking = et->as_bool(enable_thinking);
+			} else if (et->is_null()) {
+				ctk_norm                    = *ctk;
+				ctk_norm["enable_thinking"] = enable_thinking;
+				ctk                         = &ctk_norm;
+			} else {
+				send_json_error(fd, 400, "'chat_template_kwargs.enable_thinking' must be a boolean");
+				return;
+			}
+		}
 	} else {
 		ctk = nullptr;
 	}

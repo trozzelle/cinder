@@ -90,8 +90,8 @@ With `--prefix-cache-disk-mb <M>` greater than `0`, prefix snapshots survive pro
   1. `--chat-template-file <path>` — compiled eagerly at startup; unreadable files or syntax errors fail startup immediately, and runtime `raise_exception(...)` calls return HTTP `400`.
   2. Embedded checkpoint `chat_template` (GGUF `tokenizer.chat_template` or Hugging Face `tokenizer_config.json`) — compiled eagerly when the template references `messages`; if compilation or runtime evaluation fails, Cinder logs a one-time warning and falls back to the built-in architecture renderer.
   3. Built-in per-architecture renderer (`qwen2`/`qwen3`/`qwen35`/`qwen4exp`, `llama`, `deepseek2`, `glm5_next`, `inkling2_loop`).
-- **`chat_template_kwargs`:** `POST /v1/chat/completions` accepts a JSON object in `chat_template_kwargs` and forwards every key (such as `enable_thinking` or custom model template flags) directly into the Jinja2 template context. Non-object values return HTTP `400`.
-- **Observability:** `GET /v1/status` reports `cinder.chat_template_source` (`"file"`, `"checkpoint"`, or `"builtin"`) and `cinder.tool_call_parser`.
+- **`chat_template_kwargs`:** `POST /v1/chat/completions` accepts a JSON object in `chat_template_kwargs` and forwards every key (such as `enable_thinking` or custom model template flags) directly into the Jinja2 template context. Non-object values and non-boolean (non-null) `enable_thinking` values return HTTP `400`; `enable_thinking: null` inherits the server default.
+- **Observability:** `GET /v1/status` reports `cinder.chat_template_source` (`"file"`, `"embedded"`, or `"builtin"`) and `cinder.tool_call_parser`.
 
 ## Tool Calling & Structured Outputs
 
@@ -116,7 +116,7 @@ curl -s http://127.0.0.1:18080/v1/chat/completions -H 'Content-Type: application
   - `glm-xml` (`<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`)
   - `kimi-k2` (`<|tool_calls_section_begin|><|tool_call_begin|>functions.NAME:0<|tool_call_argument_begin|>{…}<|tool_call_end|><|tool_calls_section_end|>`)
   - `mistral` (v3 `[TOOL_CALLS] [{…}]` and v11 `[TOOL_CALLS]NAME[ARGS]{…}` with single-token `[TOOL_CALLS]` / `[ARGS]` framing)
-  - `deepseek` (V3 `<｜tool▁calls▁begin｜>…function<｜tool▁sep｜>NAME\n```json\n{…}\n```…` and V3.1 `<｜tool▁sep｜>NAME<｜tool▁call▁value｜>{…}`)
+  - `deepseek` (V3 `<｜tool▁calls▁begin｜>…function<｜tool▁sep｜>NAME\n```json\n{…}\n```…` and V3.1 `<｜tool▁call▁begin｜>NAME<｜tool▁sep｜>{…}<｜tool▁call▁end｜>`)
   - `gemma` (`<start_function_call>call:NAME{k:<escape>v<escape>}<end_function_call>`)
   - `minimax` (`<minimax:tool_call><invoke name="NAME"><parameter name="K">V</parameter></invoke></minimax:tool_call>`)
   Tool definitions, assistant `tool_calls` history, and `tool` role results are rendered by the active Jinja2 template (or the model's built-in renderer). Generated calls are returned as `message.tool_calls` with `finish_reason: "tool_calls"`; when streaming, each call arrives as one complete `delta.tool_calls` entry once it closes.
