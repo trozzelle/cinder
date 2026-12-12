@@ -275,9 +275,13 @@ bool parse_mode_name(const std::string &s, bool &is_auto, FitExecMode &m)
 
 bool parse_kv_name(const std::string &s, KvCacheType &out)
 {
-	if (s == "f16")  { out = KvCacheType::F16;  return true; }
-	if (s == "q8_0") { out = KvCacheType::Q8_0; return true; }
-	if (s == "q4_0") { out = KvCacheType::Q4_0; return true; }
+	if (s == "f16")                   { out = KvCacheType::F16;     return true; }
+	if (s == "bf16")                  { out = KvCacheType::BF16;    return true; }
+	if (s == "f8_e4m3" || s == "fp8") { out = KvCacheType::F8_E4M3; return true; }
+	if (s == "q8_0")                  { out = KvCacheType::Q8_0;    return true; }
+	if (s == "q4_0")                  { out = KvCacheType::Q4_0;    return true; }
+	if (s == "tq4")                   { out = KvCacheType::TQ4;     return true; }
+	if (s == "tq3")                   { out = KvCacheType::TQ3;     return true; }
 	return false;
 }
 
@@ -731,11 +735,11 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		bool        has_both = false;
 		bool        has_k    = false;
 		bool        has_v    = false;
-		if (int rc = get_enum(d, t, "kv_type", "f16, q8_0 or q4_0", parse_kv_name, both, has_both))
+		if (int rc = get_enum(d, t, "kv_type", "f16, bf16, f8_e4m3, fp8, q8_0, q4_0, tq4 or tq3", parse_kv_name, both, has_both))
 			return rc;
-		if (int rc = get_enum(d, t, "kv_type_k", "f16, q8_0 or q4_0", parse_kv_name, k, has_k))
+		if (int rc = get_enum(d, t, "kv_type_k", "f16, bf16, f8_e4m3, fp8, q8_0, q4_0, tq4 or tq3", parse_kv_name, k, has_k))
 			return rc;
-		if (int rc = get_enum(d, t, "kv_type_v", "f16, q8_0 or q4_0", parse_kv_name, v, has_v))
+		if (int rc = get_enum(d, t, "kv_type_v", "f16, bf16, f8_e4m3, fp8, q8_0, q4_0, tq4 or tq3", parse_kv_name, v, has_v))
 			return rc;
 		if (has_k)
 			m.kv_type_k = k;

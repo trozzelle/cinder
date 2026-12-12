@@ -143,13 +143,15 @@ int inspect_model_footprint_store(const ModelStore &store,
 				  const ModelConfig &cfg,
 				  KvCacheType kv_k,
 				  KvCacheType kv_v,
-				  ModelFootprint &out);
+				  ModelFootprint &out,
+				  RecurrentStateFormat live_state_format = RecurrentStateFormat::Fp32);
 
 int inspect_model_footprint(const std::string &model_path,
 			    KvCacheType kv_k,
 			    KvCacheType kv_v,
 			    ModelFootprint &out,
-			    std::string *err = nullptr);
+			    std::string *err = nullptr,
+			    RecurrentStateFormat live_state_format = RecurrentStateFormat::Fp32);
 
 FitPlan plan_model_fit(const ModelFootprint &fp,
 		       const HardwareProfile &hw,

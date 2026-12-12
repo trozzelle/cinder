@@ -2053,6 +2053,9 @@ void test_serve_kv_pool_quant_and_enospc(const fs::path &model_dir, bool cpu_onl
 		CHECK(kv->find("preemptions") && kv->find("preemptions")->as_int(-1) == 0, "preemptions==0");
 		CHECK(kv->find("kv_type_k") && kv->find("kv_type_k")->as_string() == "q8_0", "kv_type_k==q8_0");
 		CHECK(kv->find("kv_type_v") && kv->find("kv_type_v")->as_string() == "q8_0", "kv_type_v==q8_0");
+		CHECK(kv->find("state_format") && kv->find("state_format")->as_string() == "fp32", "state_format==fp32");
+		CHECK(kv->find("cached_state_format") && kv->find("cached_state_format")->as_string() == "fp32",
+		      "cached_state_format==fp32");
 	}
 
 	/* 2. Validate /metrics emits all 5 cinder_serve_kv_* lines */
@@ -2109,6 +2112,94 @@ void test_serve_kv_pool_quant_and_enospc(const fs::path &model_dir, bool cpu_onl
 	srv.stop();
 	std::printf("[PASS] serve_kv_pool_quant_and_enospc (%s): /v1/status + /metrics + Q8_0 SSE + 400 -ENOSPC ok\n",
 		    cpu_only ? "cpu" : "metal");
+}
+
+void test_cpx_recurrent_namespace_isolation_and_validation(const fs::path &tmp_dir,
+							   const fs::path &q3_dir,
+							   const fs::path &q35_dir)
+{
+	/* 1. Upfront -EINVAL rejection of invalid live/cached recurrent state formats before weight load. */
+	{
+		EngineOptions bad{};
+		bad.mode         = ExecMode::SingleCpu;
+		bad.model_path   = q35_dir.string();
+		bad.state_format = RecurrentStateFormat::Q8_0;
+		DualGpuEngine eng;
+		std::string   err;
+		CHECK(eng.init(bad, &err) == -EINVAL, "DualGpuEngine::init rejects Q8_0 live state_format");
+		bad.state_format             = RecurrentStateFormat::Fp32;
+		bad.cached_state_format_auto = false;
+		bad.cached_state_format      = static_cast<RecurrentStateFormat>(99u);
+		CHECK(eng.init(bad, &err) == -EINVAL, "DualGpuEngine::init rejects unknown cached_state_format");
+	}
+
+	std::vector<int32_t> prompt(16u);
+	for (size_t i = 0u; i < prompt.size(); ++i)
+		prompt[i] = static_cast<int32_t>(1u + i);
+
+	auto run_and_get_ns = [&](const fs::path &model_dir, const fs::path &cache_dir,
+				  ExecMode mode, RecurrentStateFormat live_sf,
+				  RecurrentStateFormat cached_sf, std::string &out_ns) {
+		out_ns.clear();
+		std::error_code ec;
+		fs::remove_all(cache_dir, ec);
+		EngineOptions o{};
+		o.mode                     = mode;
+		o.first_gpu                = GpuChoice::Cpu;
+		o.second_gpu               = GpuChoice::Cpu;
+		o.model_path               = model_dir.string();
+		o.context_len              = 64u;
+		o.max_tokens               = 2u;
+		o.max_batch_size           = 1u;
+		o.prefill_chunk            = 32u;
+		o.temperature              = 0.0f;
+		o.prefix_cache_slots       = 2u;
+		o.prefix_cache_mb          = 16u;
+		o.prefix_cache_disk_mb     = 16u;
+		o.prefix_cache_dir         = cache_dir.string();
+		o.state_format             = live_sf;
+		o.cached_state_format_auto = false;
+		o.cached_state_format      = cached_sf;
+		DualGpuEngine eng;
+		std::string   err;
+		CHECK(eng.init(o, &err) == 0, err.c_str());
+		RunStats rs{};
+		CHECK(eng.generate(prompt, 1u, rs, nullptr, &err) == 0, err.c_str());
+		eng.shutdown();
+		for (const auto &entry : fs::directory_iterator(cache_dir, ec)) {
+			if (entry.is_directory()) {
+				out_ns = entry.path().filename().string();
+				return;
+			}
+		}
+	};
+
+	/* 2. Hybrid GDN model isolates all four (live, cached) combinations into distinct .cpx namespaces. */
+	const fs::path cdir = tmp_dir / "cpx_rec_ns";
+	std::string ns_f32_f32, ns_bf16_f32, ns_f32_q8, ns_bf16_q8;
+	run_and_get_ns(q35_dir, cdir, ExecMode::SingleCpu, RecurrentStateFormat::Fp32, RecurrentStateFormat::Fp32,
+		       ns_f32_f32);
+	run_and_get_ns(q35_dir, cdir, ExecMode::SingleCpu, RecurrentStateFormat::Bf16, RecurrentStateFormat::Fp32,
+		       ns_bf16_f32);
+	run_and_get_ns(q35_dir, cdir, ExecMode::SingleCpu, RecurrentStateFormat::Fp32, RecurrentStateFormat::Q8_0,
+		       ns_f32_q8);
+	run_and_get_ns(q35_dir, cdir, ExecMode::SingleCpu, RecurrentStateFormat::Bf16, RecurrentStateFormat::Q8_0,
+		       ns_bf16_q8);
+	CHECK(!ns_f32_f32.empty() && !ns_bf16_f32.empty() && !ns_f32_q8.empty() && !ns_bf16_q8.empty(),
+	      "hybrid .cpx namespaces created");
+	CHECK(ns_f32_f32 != ns_bf16_f32 && ns_f32_f32 != ns_f32_q8 && ns_f32_f32 != ns_bf16_q8 &&
+	      ns_bf16_f32 != ns_f32_q8 && ns_bf16_f32 != ns_bf16_q8 && ns_f32_q8 != ns_bf16_q8,
+	      "hybrid GDN isolates all (live, cached) state format combinations");
+
+	/* 3. Pure-attention strict-mode model (LayerSplit) ignores recurrent state flags (same namespace). */
+	std::string ns_pure_f32, ns_pure_q8;
+	run_and_get_ns(q3_dir, cdir, ExecMode::LayerSplit, RecurrentStateFormat::Fp32, RecurrentStateFormat::Fp32,
+		       ns_pure_f32);
+	run_and_get_ns(q3_dir, cdir, ExecMode::LayerSplit, RecurrentStateFormat::Bf16, RecurrentStateFormat::Q8_0,
+		       ns_pure_q8);
+	CHECK(!ns_pure_f32.empty() && ns_pure_f32 == ns_pure_q8,
+	      "non-recurrent strict-mode model shares .cpx namespace regardless of recurrent state flags");
+	std::printf("[PASS] cpx_recurrent_namespace_isolation_and_validation\n");
 }
 
 void test_serve_single_slot_kv_pool_cap_and_cleanup(const fs::path &model_dir, bool cpu_only)
@@ -8276,6 +8367,7 @@ int main(int argc, char **argv)
 	test_batched_backpressure_and_queued_cancel(q35_dir);
 	test_batched_stop_under_active_load(q35_dir);
 	test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/true);
+	test_cpx_recurrent_namespace_isolation_and_validation(tmp_dir, q3_json_dir, q35_dir);
 	test_serve_single_slot_kv_pool_cap_and_cleanup(q35_dir, /*cpu_only=*/true);
 	test_serve_structured_outputs(q3_json_dir);
 	test_serve_tool_calls(q3_json_dir, q35_json_dir);

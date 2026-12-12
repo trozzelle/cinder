@@ -104,9 +104,11 @@ void print_usage(const char *prog)
 		"  --prefix-cache-dir <path>   Persistent prefix cache dir (default: $CINDER_PREFIX_CACHE_DIR or ~/.cache/cinder/prefix-cache)\n"
 		"  --prefix-cache-disk-writes-gb <GB>  Rolling 24h SSD write-wear cap in GiB (0 = unlimited, default: 20)\n"
 		"  --cache-history-spacing <N> Min token spacing for superseded SSD checkpoints (0 = keep all, default: 512)\n"
-		"  --kv-type <type>            KV cache format for K and V: f16 | q8_0 | q4_0 (default: f16)\n"
-		"  --kv-type-k <type>          Override K cache format: f16 | q8_0 | q4_0\n"
-		"  --kv-type-v <type>          Override V cache format: f16 | q8_0 | q4_0\n"
+		"  --kv-type <type>            KV cache format for K and V: f16 | bf16 | f8_e4m3 | fp8 | q8_0 | q4_0 | tq4 | tq3 (default: f16)\n"
+		"  --kv-type-k <type>          Override K cache format: f16 | bf16 | f8_e4m3 | fp8 | q8_0 | q4_0 | tq4 | tq3\n"
+		"  --kv-type-v <type>          Override V cache format: f16 | bf16 | f8_e4m3 | fp8 | q8_0 | q4_0 | tq4 | tq3\n"
+		"  --state-format <fmt>        Live recurrent state format (GDN/KDA): fp32 | bf16 (default: fp32)\n"
+		"  --cached-state-format <fmt> Cached snapshot recurrent state format: auto | fp32 | bf16 | q8_0 (default: auto)\n"
 		"  --kv-pool-tokens <N>        Paged KV pool capacity per backend in tokens (0 = auto)\n"
 		"  --wire-f32                  Use FP32 over TB5 shared ring instead of FP16\n"
 		"  --force-staged              Force staged copy baseline (A/B test)\n"
@@ -305,7 +307,8 @@ int main(int argc, char **argv)
 			frc = store->parse_model_config(cfg, &ferr);
 		ModelFootprint fp;
 		if (frc == 0)
-			frc = inspect_model_footprint_store(*store, cfg, sopts.engine.kv_type_k, sopts.engine.kv_type_v, fp);
+			frc = inspect_model_footprint_store(*store, cfg, sopts.engine.kv_type_k, sopts.engine.kv_type_v,
+							    fp, sopts.engine.state_format);
 		FitRequest freq;
 		if (frc == 0)
 			frc = build_engine_fit_request(sopts.engine, *store, cfg, freq, &ferr);

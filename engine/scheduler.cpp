@@ -318,6 +318,7 @@ Digest16 compute_prefix_namespace(const EngineOptions &opts,
 				  const ComputeBackend *secondary,
 				  uint32_t resolved_split_layer,
 				  uint32_t resolved_hip_experts,
+				  bool has_recurrent_delta_s,
 				  bool &out_portable)
 {
 	const bool single_full =
@@ -364,6 +365,13 @@ Digest16 compute_prefix_namespace(const EngineOptions &opts,
 		append_val(buf, wf32);
 		if (opts.fast_prefill) /* appended only when set, so default namespaces keep their existing hashes */
 			append_str(buf, "fast_prefill");
+		if (has_recurrent_delta_s) {
+			if (opts.state_format != RecurrentStateFormat::Fp32)
+				append_str(buf, std::string("live_state:") + recurrent_state_format_name(opts.state_format));
+			const RecurrentStateFormat cached_sf = opts.resolved_cached_state_format();
+			if (cached_sf != RecurrentStateFormat::Fp32)
+				append_str(buf, std::string("state:") + recurrent_state_format_name(cached_sf));
+		}
 	}
 	return sha256_prefix16(buf.data(), buf.size());
 }
@@ -575,6 +583,45 @@ bool kv_types_fit_model(const ModelConfig &cfg, const EngineOptions &opts)
 	       kv_type_valid_for_head_dim(opts.kv_type_v, cfg.head_dim);
 }
 
+bool model_has_recurrent_delta_s(const ModelConfig &cfg)
+{
+	if (cfg.is_inkling2())
+		return false;
+	for (uint32_t l = 0u; l < cfg.n_layers; ++l) {
+		const LayerKind k = cfg.layer_kind(l);
+		if (k == LayerKind::LinearAttention || k == LayerKind::KdaLinearAttention)
+			return true;
+	}
+	return false;
+}
+
+bool state_formats_fit_model(const ModelConfig &cfg, const EngineOptions &opts)
+{
+	const RecurrentStateFormat live_sf   = opts.state_format;
+	const RecurrentStateFormat cached_sf = opts.resolved_cached_state_format();
+	if (!recurrent_state_format_is_valid_live(live_sf) ||
+	    !recurrent_state_format_is_valid_cached(cached_sf))
+		return false;
+	if (cfg.is_inkling2())
+		return true;
+	for (uint32_t l = 0u; l < cfg.n_layers; ++l) {
+		const LayerKind k = cfg.layer_kind(l);
+		size_t s_elems = 0u;
+		if (k == LayerKind::KdaLinearAttention) {
+			s_elems = cfg.glm5.kda.delta_state_elems();
+		} else if (k == LayerKind::LinearAttention) {
+			s_elems = static_cast<size_t>(cfg.ssm_val_heads) *
+				  static_cast<size_t>(cfg.ssm_key_dim) *
+				  static_cast<size_t>(cfg.ssm_val_dim);
+		}
+		if (s_elems > 0u &&
+		    (!recurrent_state_valid_for_elems(live_sf, s_elems) ||
+		     !recurrent_state_valid_for_elems(cached_sf, s_elems)))
+			return false;
+	}
+	return true;
+}
+
 uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 					 uint32_t layer,
 					 uint32_t ctx_len,
@@ -645,7 +692,8 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 	} else if (kind == LayerKind::KdaLinearAttention) {
 		/* KDA conv + delta-rule S state: live (n_slots x) + slot-0 snapshot (1x) + slot-0 history ring */
 		const uint64_t conv_bytes = static_cast<uint64_t>(cfg.glm5.kda.conv_state_elems()) * sizeof(float);
-		const uint64_t s_bytes    = static_cast<uint64_t>(cfg.glm5.kda.delta_state_elems()) * sizeof(float);
+		const uint64_t s_bytes    = static_cast<uint64_t>(
+			recurrent_state_bytes(opts.state_format, cfg.glm5.kda.delta_state_elems()));
 		bytes += (slots + 1ull + static_cast<uint64_t>(hist_slots)) * (conv_bytes + s_bytes);
 	} else {
 		/* DeltaNet conv + S state: live (n_slots x) + slot-0 snapshot (1x) + slot-0 history ring */
@@ -654,8 +702,10 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 					   : 0ull;
 		const uint64_t conv_bytes = static_cast<uint64_t>(cfg.ssm_qkv_dim) *
 					    conv_hist * sizeof(float);
-		const uint64_t s_bytes = static_cast<uint64_t>(cfg.ssm_val_heads) *
-					 cfg.ssm_key_dim * cfg.ssm_val_dim * sizeof(float);
+		const size_t   s_elems    = static_cast<size_t>(cfg.ssm_val_heads) *
+					    static_cast<size_t>(cfg.ssm_key_dim) *
+					    static_cast<size_t>(cfg.ssm_val_dim);
+		const uint64_t s_bytes    = static_cast<uint64_t>(recurrent_state_bytes(opts.state_format, s_elems));
 		bytes += (slots + 1ull + static_cast<uint64_t>(hist_slots)) * (conv_bytes + s_bytes);
 	}
 
@@ -1901,6 +1951,18 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		set_err(err, "expert_ratio must be finite and in [0, 1]");
 		return -EINVAL;
 	}
+	if (!kv_type_is_valid(opts_.kv_type_k) || !kv_type_is_valid(opts_.kv_type_v)) {
+		set_err(err, "invalid KV cache type");
+		return -EINVAL;
+	}
+	if (!recurrent_state_format_is_valid_live(opts_.state_format)) {
+		set_err(err, "invalid live recurrent state_format (expected fp32 or bf16)");
+		return -EINVAL;
+	}
+	if (!recurrent_state_format_is_valid_cached(opts_.resolved_cached_state_format())) {
+		set_err(err, "invalid cached_state_format (expected fp32, bf16 or q8_0)");
+		return -EINVAL;
+	}
 	if (opts_.prefill_chunk == 0u)
 		opts_.prefill_chunk = kDefaultPrefillChunk;
 	if (opts_.draft_tokens == 0u)
@@ -1946,10 +2008,24 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		}
 	}
 
+	if (!kv_types_fit_model(cfg_, opts_)) {
+		set_err(err, cfg_.uses_mla()
+				     ? "quantized KV cache (q8_0/q4_0/tq4/tq3) requires the compressed MLA row "
+				       "(kv_lora_rank + qk_rope_head_dim) to be a multiple of 32 elements"
+				     : "quantized KV cache (q8_0/q4_0/tq4/tq3) requires head_dim % 32 == 0");
+		shutdown();
+		return -EINVAL;
+	}
+	if (!state_formats_fit_model(cfg_, opts_)) {
+		set_err(err, "cached recurrent state format (q8_0) requires recurrent state element count % 32 == 0");
+		shutdown();
+		return -EINVAL;
+	}
+
 	fit_reason_.clear();
 	if (opts_.auto_mode || opts_.context_len == 0u) {
 		ModelFootprint fp;
-		inspect_model_footprint_store(*store_, cfg_, opts_.kv_type_k, opts_.kv_type_v, fp);
+		inspect_model_footprint_store(*store_, cfg_, opts_.kv_type_k, opts_.kv_type_v, fp, opts_.state_format);
 		FitRequest freq;
 		rc = build_engine_fit_request(opts_, *store_, cfg_, freq, err);
 		if (rc != 0) {
@@ -1999,14 +2075,6 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 
 	effective_slots_     = effective_batch_slots(opts_);
 	opts_.max_batch_size = effective_slots_;
-	if (!kv_types_fit_model(cfg_, opts_)) {
-		set_err(err, cfg_.uses_mla()
-				     ? "quantized KV cache (q8_0/q4_0) requires the compressed MLA row "
-				       "(kv_lora_rank + qk_rope_head_dim) to be a multiple of 32 elements"
-				     : "quantized KV cache (q8_0/q4_0) requires head_dim % 32 == 0");
-		shutdown();
-		return -EINVAL;
-	}
 
 	/*
 	 * Inkling 2 supports single-backend modes plus visit-aware LayerSplit and
@@ -2091,7 +2159,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				clamp_auto_prefill_chunk(opts_.prefill_chunk, primary_->max_grouped_moe_prefill_tokens());
 		}
 		const KvPoolConfig kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
-					  opts_.kv_type_k, opts_.kv_type_v};
+					  opts_.kv_type_k, opts_.kv_type_v,
+					  opts_.state_format, opts_.resolved_cached_state_format()};
 		rc = primary_->alloc_state_paged(kv_cfg);
 		if (rc != 0) {
 			set_err(err, "primary alloc_state_paged failed (" + std::to_string(rc) + ")");
@@ -2187,7 +2256,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		}
 
 		const KvPoolConfig kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
-					  opts_.kv_type_k, opts_.kv_type_v};
+					  opts_.kv_type_k, opts_.kv_type_v,
+					  opts_.state_format, opts_.resolved_cached_state_format()};
 		rc = primary_->alloc_state_paged(kv_cfg);
 		if (rc == 0)
 			rc = secondary_->alloc_state_paged(kv_cfg);
@@ -2322,7 +2392,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		}
 
 		const KvPoolConfig kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
-					  opts_.kv_type_k, opts_.kv_type_v};
+					  opts_.kv_type_k, opts_.kv_type_v,
+					  opts_.state_format, opts_.resolved_cached_state_format()};
 		rc = primary_->alloc_state_paged(kv_cfg);
 		if (rc == 0)
 			rc = secondary_->alloc_state(opts_.context_len);
@@ -2423,7 +2494,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				return rc;
 			}
 			const KvPoolConfig d2_kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
-						     opts_.kv_type_k, opts_.kv_type_v};
+						     opts_.kv_type_k, opts_.kv_type_v,
+						     opts_.state_format, opts_.resolved_cached_state_format()};
 			rc = primary_->alloc_state_paged(d2_kv_cfg);
 			if (rc != 0) {
 				set_err(err, "speculative DFlash2 alloc_state_paged failed (" + std::to_string(rc) + ")");
@@ -2549,7 +2621,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			}
 
 			const KvPoolConfig kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
-						  opts_.kv_type_k, opts_.kv_type_v};
+						  opts_.kv_type_k, opts_.kv_type_v,
+						  opts_.state_format, opts_.resolved_cached_state_format()};
 			rc = primary_->alloc_state_paged(kv_cfg);
 			if (rc == 0 && secondary_)
 				rc = secondary_->alloc_state(opts_.context_len);
@@ -2623,12 +2696,15 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
 						    opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true),
 			opts_.target_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
-		const bool draft_quant_ok =
-			kv_type_valid_for_head_dim(KvCacheType::Q8_0, kv_cache_row_elems(draft_cfg_));
-		EngineOptions draft_opts = opts_;
+		const bool draft_quant_ok = kv_types_fit_model(draft_cfg_, opts_);
+		EngineOptions draft_opts  = opts_;
 		if (!draft_quant_ok) {
 			draft_opts.kv_type_k = KvCacheType::F16;
 			draft_opts.kv_type_v = KvCacheType::F16;
+		}
+		if (!state_formats_fit_model(draft_cfg_, draft_opts)) {
+			draft_opts.cached_state_format_auto = false;
+			draft_opts.cached_state_format      = draft_opts.state_format;
 		}
 		const uint32_t draft_pool_tokens = clamp_kv_pool_to_buffer_limit(
 			draft_cfg_, draft_opts, opts_.context_len,
@@ -2667,9 +2743,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		}
 
 		const KvPoolConfig target_kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
-						 opts_.kv_type_k, opts_.kv_type_v};
+						 opts_.kv_type_k, opts_.kv_type_v,
+						 opts_.state_format, opts_.resolved_cached_state_format()};
 		const KvPoolConfig draft_kv_cfg{opts_.context_len, 1u, draft_pool_tokens,
-						draft_opts.kv_type_k, draft_opts.kv_type_v};
+						draft_opts.kv_type_k, draft_opts.kv_type_v,
+						draft_opts.state_format, draft_opts.resolved_cached_state_format()};
 		rc = primary_->alloc_state_paged(target_kv_cfg);
 		if (rc == 0)
 			rc = secondary_->alloc_state_paged(draft_kv_cfg);
@@ -2751,7 +2829,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		}
 
 		const KvPoolConfig pd_kv_cfg{opts_.context_len, 1u, pd_pool_tokens,
-					     opts_.kv_type_k, opts_.kv_type_v};
+					     opts_.kv_type_k, opts_.kv_type_v,
+					     opts_.state_format, opts_.resolved_cached_state_format()};
 		rc = primary_->alloc_state_paged(pd_kv_cfg);
 		if (rc == 0)
 			rc = secondary_->alloc_state_paged(pd_kv_cfg);
@@ -2796,10 +2875,14 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		pcfg.is_hybrid = !all_pure_kv;
 		if (opts_.prefix_cache_disk_mb > 0u && opts_.mode != ExecMode::PrefillDecode) {
 			bool portable = false;
+			const bool has_rec_delta_s =
+				model_has_recurrent_delta_s(cfg_) ||
+				(opts_.mode == ExecMode::Speculative && opts_.draft_mode == DraftMode::External &&
+				 draft_store_ != nullptr && model_has_recurrent_delta_s(draft_cfg_));
 			pcfg.disk.namespace_hash = compute_prefix_namespace(
 				opts_, cfg_, *store_, draft_store_.get(), tok_,
 				primary_.get(), secondary_.get(),
-				resolved_split_layer_, resolved_hip_experts_, portable);
+				resolved_split_layer_, resolved_hip_experts_, has_rec_delta_s, portable);
 			pcfg.disk.portable_pure_kv = portable;
 			pcfg.disk.dir = opts_.prefix_cache_dir.empty()
 						? default_prefix_cache_dir()

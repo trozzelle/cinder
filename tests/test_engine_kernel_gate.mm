@@ -73,6 +73,7 @@
 #import <Metal/Metal.h>
 
 #include "backend.h"
+#include "backend_state_coordinator.h"
 #include "ggml_dequant.h"
 #include "gguf.h"
 #include "hip_quant_ops.h"
@@ -5330,11 +5331,41 @@ int synth_run(ComputeBackend &be, const ModelConfig &cfg, const SynthSeq &seq, u
 			rc = be.capture_state_snapshot_slot(st.slot, st.pos + st.n, 0u, snap);
 			if (rc != 0)
 				return rc;
-			const size_t hdr = sizeof(StateSnapshotHeader);
-			if (snap.payload.size() <= hdr || ((snap.payload.size() - hdr) % sizeof(float)) != 0u)
+			if (snap.payload.size() < sizeof(StateSnapshotHeader))
 				return -EINVAL;
-			o.state.resize((snap.payload.size() - hdr) / sizeof(float));
-			std::memcpy(o.state.data(), snap.payload.data() + hdr, o.state.size() * sizeof(float));
+			StateSnapshotHeader shdr{};
+			std::memcpy(&shdr, snap.payload.data(), sizeof(shdr));
+			if (shdr.version == 2u) {
+				const size_t hdr = sizeof(StateSnapshotHeader);
+				if (snap.payload.size() <= hdr || ((snap.payload.size() - hdr) % sizeof(float)) != 0u)
+					return -EINVAL;
+				o.state.resize((snap.payload.size() - hdr) / sizeof(float));
+				std::memcpy(o.state.data(), snap.payload.data() + hdr, o.state.size() * sizeof(float));
+			} else if (shdr.version == 3u) {
+				const size_t hdr = sizeof(StateSnapshotHeader) + sizeof(StateSnapshotHeaderV3Ext);
+				if (snap.payload.size() <= hdr)
+					return -EINVAL;
+				StateSnapshotHeaderV3Ext ext{};
+				std::memcpy(&ext, snap.payload.data() + sizeof(StateSnapshotHeader), sizeof(ext));
+				const auto fmt = static_cast<RecurrentStateFormat>(ext.state_format);
+				if (!recurrent_state_format_is_valid_cached(fmt))
+					return -EINVAL;
+				const size_t conv_hist  = (cfg.ssm_conv_kernel > 1u) ? (cfg.ssm_conv_kernel - 1u) : 0u;
+				const size_t conv_elems = static_cast<size_t>(cfg.ssm_qkv_dim) * conv_hist;
+				const size_t conv_bytes = conv_elems * sizeof(float);
+				const size_t s_elems    = static_cast<size_t>(cfg.ssm_val_heads) * cfg.ssm_key_dim * cfg.ssm_val_dim;
+				const size_t s_bytes    = recurrent_state_bytes(fmt, s_elems);
+				if (snap.payload.size() != hdr + conv_bytes + s_bytes)
+					return -EINVAL;
+				o.state.resize(conv_elems + s_elems);
+				if (conv_bytes > 0u)
+					std::memcpy(o.state.data(), snap.payload.data() + hdr, conv_bytes);
+				convert_recurrent_state(fmt, snap.payload.data() + hdr + conv_bytes,
+							RecurrentStateFormat::Fp32,
+							reinterpret_cast<uint8_t *>(o.state.data() + conv_elems), s_elems);
+			} else {
+				return -EINVAL;
+			}
 		}
 		o.valid = true;
 	}
@@ -5348,14 +5379,17 @@ struct SynthAgg {
 
 /* Compares every populated step against the CPU reference; returns the failed comparisons. */
 uint32_t synth_compare(const char *bn, const char *label, MatmulPath path, const SynthSeq &seq,
-		       const std::vector<StepOut> &ref, const std::vector<StepOut> &got, uint32_t V, SynthAgg &agg)
+		       const std::vector<StepOut> &ref, const std::vector<StepOut> &got, uint32_t V, SynthAgg &agg,
+		       bool compressed_kv_or_state = false)
 {
-	const bool   scalar  = (path == MatmulPath::Scalar);
-	const double tol_abs = scalar ? 5e-3 : 2e-2;
-	const double tol_cos = scalar ? 0.99999 : 0.9999;
-	uint32_t     nfail   = 0u;
+	const bool   scalar       = (path == MatmulPath::Scalar);
+	const double tol_abs      = compressed_kv_or_state ? (scalar ? 2e-2 : 5e-2) : (scalar ? 5e-3 : 2e-2);
+	const double tol_cos      = compressed_kv_or_state ? (scalar ? 0.9998 : 0.999) : (scalar ? 0.99999 : 0.9999);
+	const double state_abs_ok = compressed_kv_or_state ? 5e-2 : tol_abs;
+	const double state_cos_ok = compressed_kv_or_state ? 0.999 : tol_cos;
+	uint32_t     nfail        = 0u;
 	auto check = [&](const char *what, size_t step, const std::vector<float> &r, const std::vector<float> &x,
-			 uint32_t ntok, uint32_t width, double &w_abs, double &w_cos) {
+			 uint32_t ntok, uint32_t width, double &w_abs, double &w_cos, double max_abs_ceil, double min_cos_floor) {
 		agg.compares++;
 		if (r.size() != x.size() || r.size() != static_cast<size_t>(ntok) * width) {
 			nfail++;
@@ -5366,12 +5400,12 @@ uint32_t synth_compare(const char *bn, const char *label, MatmulPath path, const
 		const LogitCmp lc = compare_logits(r, x, ntok, width);
 		w_abs = std::max(w_abs, lc.max_abs);
 		w_cos = std::min(w_cos, lc.cos_min);
-		if (!(lc.finite && lc.max_abs <= tol_abs && lc.cos_min >= tol_cos)) {
+		if (!(lc.finite && lc.max_abs <= max_abs_ceil && lc.cos_min >= min_cos_floor)) {
 			nfail++;
 			rep_detail("%s %s path=%s seq '%s' step %zu: %s %s max_abs=%.3e (ceil %.1e) at token %u, "
 				   "min cosine=%.7f (floor %.5f), |ref|max=%.3g",
 				   bn, label, matmul_path_name(path), seq.name.c_str(), step, what,
-				   lc.finite ? "mismatch:" : "NaN/Inf:", lc.max_abs, tol_abs, lc.worst_tok, lc.cos_min, tol_cos,
+				   lc.finite ? "mismatch:" : "NaN/Inf:", lc.max_abs, max_abs_ceil, lc.worst_tok, lc.cos_min, min_cos_floor,
 				   lc.max_logit);
 		}
 	};
@@ -5386,7 +5420,7 @@ uint32_t synth_compare(const char *bn, const char *label, MatmulPath path, const
 				   seq.name.c_str(), i);
 			continue;
 		}
-		check("logits", i, ref[i].logits, got[i].logits, n, V, agg.abs, agg.cos);
+		check("logits", i, ref[i].logits, got[i].logits, n, V, agg.abs, agg.cos, tol_abs, tol_cos);
 		for (float f : ref[i].logits)
 			agg.max_logit = std::max(agg.max_logit, static_cast<double>(std::fabs(f)));
 		if (!ref[i].state.empty()) {
@@ -5400,7 +5434,7 @@ uint32_t synth_compare(const char *bn, const char *label, MatmulPath path, const
 					   matmul_path_name(path), seq.name.c_str(), i);
 			}
 			check("state", i, ref[i].state, got[i].state, 1u, static_cast<uint32_t>(ref[i].state.size()),
-			      agg.state_abs, agg.state_cos);
+			      agg.state_abs, agg.state_cos, state_abs_ok, state_cos_ok);
 		}
 	}
 	agg.failures += nfail;
@@ -5499,7 +5533,11 @@ void run_synth_case(GpuBackendOps &be, const Options &opt, const std::vector<Pat
 					   matmul_path_name(pl.path), sc.seqs[i].name.c_str(), rc);
 				continue;
 			}
-			n_fail += synth_compare(be.name(), sc.label.c_str(), pl.path, sc.seqs[i], ref[i], got, cfg.vocab_size, agg);
+			const bool compressed = kv_type_is_rotated(sc.pool.kv_type_k) || kv_type_is_rotated(sc.pool.kv_type_v) ||
+						sc.pool.kv_type_k == KvCacheType::F8_E4M3 || sc.pool.kv_type_v == KvCacheType::F8_E4M3 ||
+						sc.pool.live_state_format != RecurrentStateFormat::Fp32 ||
+						sc.pool.cached_state_format != RecurrentStateFormat::Fp32;
+			n_fail += synth_compare(be.name(), sc.label.c_str(), pl.path, sc.seqs[i], ref[i], got, cfg.vocab_size, agg, compressed);
 		}
 		if (n_fail == 0u) {
 			rep_pass("%s %-9s %-52s path=%-6s %zu seqs max_abs=%.2e min_cos=%.7f |logit|<=%.2f%s", be.name(), suite,
@@ -5573,9 +5611,12 @@ void run_attn_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathP
 {
 	struct KvPair { KvCacheType k, v; };
 	static const KvPair kv_all[] = {
-		{KvCacheType::F16,  KvCacheType::F16},  {KvCacheType::F16,  KvCacheType::Q8_0}, {KvCacheType::F16,  KvCacheType::Q4_0},
-		{KvCacheType::Q8_0, KvCacheType::F16},  {KvCacheType::Q8_0, KvCacheType::Q8_0}, {KvCacheType::Q8_0, KvCacheType::Q4_0},
-		{KvCacheType::Q4_0, KvCacheType::F16},  {KvCacheType::Q4_0, KvCacheType::Q8_0}, {KvCacheType::Q4_0, KvCacheType::Q4_0},
+		{KvCacheType::F16,     KvCacheType::F16},     {KvCacheType::F16,     KvCacheType::Q8_0},    {KvCacheType::F16,     KvCacheType::Q4_0},
+		{KvCacheType::Q8_0,    KvCacheType::F16},     {KvCacheType::Q8_0,    KvCacheType::Q8_0},    {KvCacheType::Q8_0,    KvCacheType::Q4_0},
+		{KvCacheType::Q4_0,    KvCacheType::F16},     {KvCacheType::Q4_0,    KvCacheType::Q8_0},    {KvCacheType::Q4_0,    KvCacheType::Q4_0},
+		{KvCacheType::BF16,    KvCacheType::BF16},    {KvCacheType::F8_E4M3, KvCacheType::F8_E4M3},
+		{KvCacheType::TQ4,     KvCacheType::TQ4},     {KvCacheType::TQ3,     KvCacheType::TQ3},
+		{KvCacheType::Q8_0,    KvCacheType::TQ4},     {KvCacheType::F8_E4M3, KvCacheType::TQ3},
 	};
 	static const KvPair kv_two[] = {
 		{KvCacheType::F16,  KvCacheType::F16},
@@ -5674,6 +5715,30 @@ void run_deltanet_e2e(GpuBackendOps &be, const Options &opt, const std::vector<P
 		sc.seqs.push_back(chunk_seq("multi-chunk+decode 33->65->1", {33u, 65u, 1u}));
 		sc.seqs.push_back(single_shot_seq(128u));
 		run_synth_case(be, opt, plans, "deltanet", sc, seed++, explicit_failed);
+	}
+	/* Exercise live BF16 recurrent state with BF16 and Q8_0 cached v3 snapshots. */
+	for (RecurrentStateFormat cached_fmt : {RecurrentStateFormat::Bf16, RecurrentStateFormat::Q8_0}) {
+		for (uint32_t kd : k_dims) {
+			SynthCase sc;
+			sc.spec.linear = true;
+			sc.spec.SKH = 2u;
+			sc.spec.SVH = 4u;
+			sc.spec.SKD = kd;
+			sc.spec.SVD = 128u;
+			sc.spec.ssm_a0 = -0.02f;
+			sc.spec.ssm_a_step = -0.01f;
+			sc.spec.ctx = 512u;
+			sc.pool.max_seq_len         = 512u;
+			sc.pool.max_slots           = 1u;
+			sc.pool.live_state_format   = RecurrentStateFormat::Bf16;
+			sc.pool.cached_state_format = cached_fmt;
+			sc.want_state = true;
+			sc.label = str_printf("qwen35 kh/vh=2/4 kd=%u vd=128 live=bf16 cached=%s",
+					      kd, recurrent_state_format_name(cached_fmt));
+			sc.seqs.push_back(chunk_seq("multi-chunk+decode 33->65->1", {33u, 65u, 1u}));
+			sc.seqs.push_back(single_shot_seq(256u));
+			run_synth_case(be, opt, plans, "deltanet", sc, seed++, explicit_failed);
+		}
 	}
 }
 

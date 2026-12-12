@@ -756,6 +756,62 @@ void test_concurrent_stress()
 	assert(pc.stats().disk_entries == 0u);
 }
 
+void test_v3_recurrent_state_cpx_round_trip()
+{
+	ScopedTempDir td;
+	const std::vector<int32_t> toks = make_seq(32u, 42);
+
+	/* Build two v3 snapshots (Bf16 and Q8_0 cached state) in distinct namespaces and verify round-trip + isolation. */
+	const char *ns_labels[2] = {"ns-rec-state:bf16", "ns-rec-state:q8_0"};
+	const RecurrentStateFormat fmts[2] = {RecurrentStateFormat::Bf16, RecurrentStateFormat::Q8_0};
+	std::vector<uint8_t> saved_payloads[2];
+
+	for (int k = 0; k < 2; k++) {
+		PrefixDiskConfig cfg;
+		cfg.dir              = (td.path / "v3cache").string();
+		cfg.namespace_hash   = sha256_prefix16(ns_labels[k], std::strlen(ns_labels[k]));
+		cfg.portable_pure_kv = false;
+		cfg.max_disk_bytes   = 16ull * 1024ull * 1024ull;
+
+		PrefixDiskStore store;
+		std::vector<ColdIndexEntry> idx;
+		assert(store.open(cfg, idx) == 0);
+		assert(idx.empty()); /* distinct namespace must not see prior format's entries */
+
+		StateSnapshot snap;
+		snap.seq_len = 32u;
+		StateSnapshotHeader hdr{};
+		hdr.magic     = kSnapMagicCpu;
+		hdr.version   = 3u;
+		hdr.seq_len   = 32u;
+		hdr.kv_type_k = static_cast<uint32_t>(KvCacheType::TQ4);
+		hdr.kv_type_v = static_cast<uint32_t>(KvCacheType::TQ3);
+		StateSnapshotHeaderV3Ext ext{};
+		ext.state_format = static_cast<uint32_t>(fmts[k]);
+		ext.reserved     = 0u;
+		snap.payload.resize(sizeof(hdr) + sizeof(ext) + 256u);
+		std::memcpy(snap.payload.data(), &hdr, sizeof(hdr));
+		std::memcpy(snap.payload.data() + sizeof(hdr), &ext, sizeof(ext));
+		for (size_t i = 0u; i < 256u; i++)
+			snap.payload[sizeof(hdr) + sizeof(ext) + i] = static_cast<uint8_t>((i * 7u + k * 53u) & 0xFFu);
+		saved_payloads[k] = snap.payload;
+
+		ColdIndexEntry entry{};
+		bool           skipped = false;
+		assert(store.put(toks, snap, StateSnapshot{}, entry, skipped) == 0 && !skipped);
+
+		StateSnapshot got_p, got_s;
+		bool          corrupt = false;
+		assert(store.get(entry.filename, toks, got_p, got_s, corrupt) == 0 && !corrupt);
+		assert(got_p.payload == saved_payloads[k]);
+		StateSnapshotHeader      gh{};
+		StateSnapshotHeaderV3Ext ge{};
+		std::memcpy(&gh, got_p.payload.data(), sizeof(gh));
+		std::memcpy(&ge, got_p.payload.data() + sizeof(gh), sizeof(ge));
+		assert(gh.version == 3u && ge.state_format == static_cast<uint32_t>(fmts[k]));
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -768,6 +824,7 @@ int main()
 	test_prefix_cache_two_tier_behaviors();
 	test_prefix_cache_mtp_primary_needs();
 	test_concurrent_stress();
+	test_v3_recurrent_state_cpx_round_trip();
 	std::printf("PASS: test_prefix_disk_store\n");
 	return 0;
 }
