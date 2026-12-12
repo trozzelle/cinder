@@ -205,7 +205,9 @@ CLI_ALL_OBJS := \
 	$(CLI_OBJ_DIR)/cinder_router.o \
 	$(CLI_OBJ_DIR)/cinder_chat.o \
 	$(CLI_OBJ_DIR)/cinder_service.o \
-	$(CLI_OBJ_DIR)/cinder_scope.o
+	$(CLI_OBJ_DIR)/cinder_scope.o \
+	$(CLI_OBJ_DIR)/cinder_power.o \
+	$(CLI_OBJ_DIR)/cinder_http_client.o
 .PHONY: all cli check-hsaco-scratch test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-install install dist check-format-seams check-macrdna-sdk test-asan-cpu test-asan engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-fitq test-engine-fitq-metal test-engine-head-screen test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-dflash2 test-engine-mla-metal test-engine-glm5-metal test-engine-mla-hip test-engine-glm5-hip test-engine-moe-grouping test-engine-prefill-math test-engine-draft-hybrid test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-grammar exact-gate perf-gate clean test-server-idle-release
 
 all: cli engine serve test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-fitq test-engine-fitq-metal test-engine-head-screen test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-dflash2 test-engine-mla-metal test-engine-glm5-metal test-engine-moe-grouping test-engine-prefill-math test-engine-draft-hybrid test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-grammar
@@ -217,6 +219,8 @@ test-cinder-models-chat: build/test_cinder_models_chat
 	./build/test_cinder_models_chat
 test-cinder-service-runtime: build/test_cinder_service_runtime
 	./build/test_cinder_service_runtime
+test-cinder-http-client: build/test_cinder_http_client
+	./build/test_cinder_http_client
 test-cinder-install:
 	bash tests/test_cinder_install.sh
 install:
@@ -551,6 +555,10 @@ $(ASAN_DIR)/test_model_fit: $(ASAN_OBJ_DIR)/test_cpp_test_model_fit.o $(ASAN_OBJ
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 
+$(ASAN_DIR)/test_cinder_http_client: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_http_client.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_power.o $(ASAN_OBJ_DIR)/cli_cinder_http_client.o $(ASAN_OBJ_DIR)/engine_json.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -framework IOKit -framework CoreFoundation -lpthread -o $@
+
 -include $(wildcard $(ASAN_OBJ_DIR)/*.d)
 
 ASAN_CPU_TEST_BINS := \
@@ -595,7 +603,8 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_device_pool \
 	$(ASAN_DIR)/test_cinder_router \
 	$(ASAN_DIR)/test_cinder_scope_cli \
-	$(ASAN_DIR)/test_model_fit
+	$(ASAN_DIR)/test_model_fit \
+	$(ASAN_DIR)/test_cinder_http_client
 
 ASAN_METAL_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_metal_quant \
@@ -653,6 +662,7 @@ test-asan-cpu: check-format-seams $(ASAN_TEST_BINS)
 	./$(ASAN_DIR)/test_cinder_router
 	./$(ASAN_DIR)/test_cinder_scope_cli
 	./$(ASAN_DIR)/test_model_fit
+	./$(ASAN_DIR)/test_cinder_http_client
 
 test-asan: test-asan-cpu
 	./$(ASAN_DIR)/test_engine_metal_quant
@@ -1425,7 +1435,7 @@ $(CLI_OBJ_DIR)/%.o: src/cli/%.cpp
 -include $(wildcard $(CLI_OBJ_DIR)/*.d)
 build/cinder: $(CLI_ALL_OBJS) $(CLI_OBJ_DIR)/cinder_main.o $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/scope_lens.o $(ENGINE_OBJ_DIR)/scope_store.o
 	@mkdir -p build
-	$(CXX) $(CLI_CXXFLAGS) $(CLI_ALL_OBJS) $(CLI_OBJ_DIR)/cinder_main.o $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/scope_lens.o $(ENGINE_OBJ_DIR)/scope_store.o -framework Accelerate -lsqlite3 -lpthread -o $@
+	$(CXX) $(CLI_CXXFLAGS) $(CLI_ALL_OBJS) $(CLI_OBJ_DIR)/cinder_main.o $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/scope_lens.o $(ENGINE_OBJ_DIR)/scope_store.o -framework Accelerate -framework IOKit -framework CoreFoundation -lsqlite3 -lpthread -o $@
 	@echo "Built $@"
 
 build/test_cinder_cli: tests/test_cinder_cli.cpp $(CLI_CORE_OBJS) $(ENGINE_OBJ_DIR)/json.o
@@ -1471,6 +1481,11 @@ build/test_model_fit: tests/test_model_fit.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(C
 	@echo "Built $@"
 test-model-fit: build/test_model_fit
 	./build/test_model_fit
+
+build/test_cinder_http_client: tests/test_cinder_http_client.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_power.o $(CLI_OBJ_DIR)/cinder_http_client.o $(ENGINE_OBJ_DIR)/json.o
+	@mkdir -p build
+	$(CXX) $(CLI_CXXFLAGS) $^ -framework IOKit -framework CoreFoundation -lpthread -o $@
+	@echo "Built $@"
 
 clean:
 	rm -rf build
