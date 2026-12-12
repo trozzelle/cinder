@@ -2,6 +2,7 @@ CC ?= clang
 CXX ?= clang++
 MACOS_MIN_VERSION ?= 15.0
 MACOS_MIN_FLAG := -mmacosx-version-min=$(MACOS_MIN_VERSION)
+MACOS_HEADERPAD_FLAG := -Wl,-headerpad_max_install_names
 MACOSX_DEPLOYMENT_TARGET ?= $(MACOS_MIN_VERSION)
 export MACOSX_DEPLOYMENT_TARGET
 
@@ -179,18 +180,29 @@ ENGINE_SERVER_OBJS := \
 ENGINE_DEPS := $(ENGINE_CORE_OBJS:.o=.d) $(ENGINE_SERVER_OBJS:.o=.d) $(ENGINE_OBJ_DIR)/main.d $(ENGINE_OBJ_DIR)/serve_main.d
 
 # Unified native C++20 cinder CLI
-CINDER_GIT_VERSION := $(shell git describe --tags --always 2>/dev/null | sed 's/^v//')
-CINDER_VERSION ?= $(if $(CINDER_GIT_VERSION),$(CINDER_GIT_VERSION),0.1.0-dev)
+CINDER_GIT_VERSION := $(shell git describe --tags --always 2>/dev/null | sed -E 's/^v([0-9])/\1/')
+_CINDER_DEFAULT_VERSION := $(if $(CINDER_GIT_VERSION),$(CINDER_GIT_VERSION),0.1.0-dev)
+_CINDER_DEFAULT_BUILD_ID := $(shell git describe --always --dirty 2>/dev/null || echo nogit)
+ifeq ($(origin CINDER_VERSION),undefined)
+ifeq ($(origin VERSION),undefined)
+CINDER_VERSION := $(_CINDER_DEFAULT_VERSION)
+else
+CINDER_VERSION := $(VERSION)
+endif
+endif
+ifeq ($(origin CINDER_BUILD_ID),undefined)
+CINDER_BUILD_ID := $(_CINDER_DEFAULT_BUILD_ID)
+endif
 _CINDER_VER_OK_CHARS := 0 1 2 3 4 5 6 7 8 9 a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H I J K L M N O P Q R S T U V W X Y Z . _ + -
-_CINDER_VER_CHECK := $(CINDER_VERSION)
-$(foreach _c,$(_CINDER_VER_OK_CHARS),$(eval _CINDER_VER_CHECK := $(subst $(_c),,$(_CINDER_VER_CHECK))))
-ifneq ($(strip $(_CINDER_VER_CHECK)),)
-$(error Invalid CINDER_VERSION '$(CINDER_VERSION)': allowed characters are [0-9A-Za-z._+-])
-endif
-ifneq ($(words $(CINDER_VERSION)),1)
-$(error Invalid CINDER_VERSION '$(CINDER_VERSION)': must be a single non-empty token)
-endif
-CINDER_VERSION_FLAG := -DCINDER_VERSION_STRING=\"$(CINDER_VERSION)\"
+_CINDER_COMMA := ,
+# Pure-Make recursive allowlist stripper (no $(eval), no shell invocation).
+_cinder_strip_ok = $(if $(2),$(call _cinder_strip_ok,$(subst $(firstword $(2)),,$(1)),$(wordlist 2,$(words $(2)),$(2))),$(1))
+define _cinder_validate_token
+$(if $(findstring $$,$(value $(1)))$(findstring $(_CINDER_COMMA),$(value $(1))),$(error Invalid $(1): allowed characters are [0-9A-Za-z._+-]))$(if $(filter 1,$(words $($(1)))),,$(error Invalid $(1): must be a single non-empty token))$(if $(subst $(strip $($(1))),,$($(1))),$(error Invalid $(1): whitespace and newlines are not allowed))$(if $(call _cinder_strip_ok,$($(1)),$(_CINDER_VER_OK_CHARS)),$(error Invalid $(1) '$($(1))': allowed characters are [0-9A-Za-z._+-]))
+endef
+$(strip $(call _cinder_validate_token,CINDER_VERSION))
+$(strip $(call _cinder_validate_token,CINDER_BUILD_ID))
+CINDER_VERSION_FLAG := -DCINDER_VERSION_STRING=\"$(CINDER_VERSION)\" -DCINDER_BUILD_ID=\"$(CINDER_BUILD_ID)\"
 CINDER_VERSION_STAMP := build/cli/version.stamp
 CLI_OBJ_DIR := build/cli/obj
 CLI_CXXFLAGS := $(MACOS_MIN_FLAG) -std=c++20 -O2 -g -Wall -Wextra -Werror -Isrc -Iengine
@@ -237,11 +249,13 @@ dist:
 	bash scripts/install-prefix.sh --dist-dir "$(if $(DIST_DIR),$(DIST_DIR),dist)" $(if $(VERSION),--version "$(VERSION)") $(if $(NO_HIP),--no-hip) $(if $(NO_DEPS),--no-deps) $(if $(STAGE_EXISTING),--stage-existing)
 check-format-seams:
 	bash scripts/check-format-seams.sh --self-test
-ASAN_DIR         := build/asan
+ASAN_DIR         ?= build/asan
 ASAN_OBJ_DIR     := $(ASAN_DIR)/obj
-ASAN_CXXFLAGS    := $(MACOS_MIN_FLAG) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Iengine -MMD -MP $(MACRDNA_METAL_CFLAGS)
+ASAN_SAN_FLAGS   ?= -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+ASAN_SAN_LDFLAGS ?= -fsanitize=address,undefined
+ASAN_CXXFLAGS    := $(MACOS_MIN_FLAG) -std=c++20 -Wall -Wextra -Werror $(ASAN_SAN_FLAGS) -Isrc -Iengine -MMD -MP $(MACRDNA_METAL_CFLAGS)
 ASAN_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -Ibuild/engine
-ASAN_LDFLAGS     := $(MACOS_MIN_FLAG) -fsanitize=address,undefined
+ASAN_LDFLAGS     := $(MACOS_MIN_FLAG) $(ASAN_SAN_LDFLAGS)
 
 ASAN_ENGINE_STORE_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_json.o \
@@ -422,8 +436,7 @@ $(ASAN_DIR)/test_engine_kv_pool: $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_pool.o 
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_pool.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
 $(ASAN_DIR)/test_mock_hip.dylib: tests/mock_hip.c tests/mock_hip.h
 	@mkdir -p $(ASAN_DIR)
-	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib -fsanitize=address,undefined -fno-omit-frame-pointer tests/mock_hip.c -o $@
-
+	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib $(ASAN_SAN_FLAGS) tests/mock_hip.c -o $@
 $(ASAN_DIR)/test_engine_hip_mock: $(ASAN_OBJ_DIR)/test_cpp_test_engine_hip_mock.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_hip_mock.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
@@ -438,8 +451,7 @@ $(ASAN_DIR)/test_engine_scope_hip_mock: $(ASAN_OBJ_DIR)/test_cpp_test_engine_sco
 
 $(ASAN_DIR)/test_mock_cuda.dylib: tests/test_mock_cuda.cpp tests/mock_cuda.h
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ENGINE_CXXFLAGS) -fPIC -dynamiclib -fsanitize=address,undefined -fno-omit-frame-pointer tests/test_mock_cuda.cpp -o $@
-
+	$(CXX) $(ENGINE_CXXFLAGS) -fPIC -dynamiclib $(ASAN_SAN_FLAGS) tests/test_mock_cuda.cpp -o $@
 $(ASAN_DIR)/test_engine_cuda_mock: $(ASAN_OBJ_DIR)/test_cpp_test_engine_cuda_mock.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_cuda_mock.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
@@ -645,7 +657,12 @@ ASAN_METAL_TEST_BINS := \
 
 ASAN_TEST_BINS := $(ASAN_CPU_TEST_BINS) $(ASAN_METAL_TEST_BINS)
 
-test-asan-cpu: check-format-seams $(ASAN_TEST_BINS)
+.PHONY: test-asan-cpu-bins run-asan-cpu-tests
+test-asan-cpu-bins: $(ASAN_CPU_TEST_BINS)
+
+test-asan-cpu: check-format-seams $(ASAN_TEST_BINS) run-asan-cpu-tests
+
+run-asan-cpu-tests: $(ASAN_CPU_TEST_BINS)
 	./$(ASAN_DIR)/test_engine_gguf
 	./$(ASAN_DIR)/test_engine_mlx
 	./$(ASAN_DIR)/test_engine_fp8
@@ -1140,14 +1157,14 @@ $(ENGINE_OBJ_DIR)/serve_main.o: engine/serve_main.cpp engine/cli_options.h engin
 build/cinder-infer: $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/scope_store.o $(ENGINE_OBJ_DIR)/scope_steer.o $(ENGINE_OBJ_DIR)/main.o | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/scope_store.o $(ENGINE_OBJ_DIR)/scope_steer.o $(ENGINE_OBJ_DIR)/main.o \
-		$(MACRDNA_METAL_LDFLAGS) -Wl,-rpath,@executable_path/../../lib \
+		$(MACRDNA_METAL_LDFLAGS) -Wl,-rpath,@executable_path/../../lib $(MACOS_HEADERPAD_FLAG) \
 		-framework Metal -framework Foundation -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
 	@echo "Built $@"
 
 build/cinder-serve: $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(ENGINE_OBJ_DIR)/serve_main.o | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(ENGINE_OBJ_DIR)/serve_main.o \
-		$(MACRDNA_METAL_LDFLAGS) -Wl,-rpath,@executable_path/../../lib \
+		$(MACRDNA_METAL_LDFLAGS) -Wl,-rpath,@executable_path/../../lib $(MACOS_HEADERPAD_FLAG) \
 		-framework Metal -framework Foundation -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
 	@echo "Built $@"
 build/test_engine_gguf: tests/test_engine_gguf.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/backend_cpu.o | check-macrdna-sdk
@@ -1451,7 +1468,7 @@ build/test_engine_cuda_mock: tests/test_engine_cuda_mock.cpp tests/mock_cuda.h e
 .PHONY: FORCE
 $(CINDER_VERSION_STAMP): FORCE
 	@mkdir -p $(dir $@)
-	@if ! printf '%s\n' '$(CINDER_VERSION)' | cmp -s - $@ 2>/dev/null; then \
+	@if ! printf '%s %s\n' '$(CINDER_VERSION)' '$(CINDER_BUILD_ID)' | cmp -s - $@ 2>/dev/null; then \
 		max_m=0; \
 		for f in $@ $(CLI_OBJ_DIR)/cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o build/cinder build/test_cinder_cli $(ASAN_DIR)/test_cinder_cli; do \
 			if [ -e "$$f" ]; then \
@@ -1464,7 +1481,7 @@ $(CINDER_VERSION_STAMP): FORCE
 			sleep 0.1; \
 			n=$$((n + 1)); \
 		done; \
-		printf '%s\n' '$(CINDER_VERSION)' > $@; \
+		printf '%s %s\n' '$(CINDER_VERSION)' '$(CINDER_BUILD_ID)' > $@; \
 	fi
 $(CLI_OBJ_DIR)/cinder_paths.o: src/cli/cinder_paths.cpp $(CINDER_VERSION_STAMP)
 	@mkdir -p $(CLI_OBJ_DIR)
@@ -1476,7 +1493,7 @@ $(CLI_OBJ_DIR)/%.o: src/cli/%.cpp
 -include $(wildcard $(CLI_OBJ_DIR)/*.d)
 build/cinder: $(CLI_ALL_OBJS) $(CLI_OBJ_DIR)/cinder_main.o $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/scope_lens.o $(ENGINE_OBJ_DIR)/scope_store.o
 	@mkdir -p build
-	$(CXX) $(CLI_CXXFLAGS) $(CLI_ALL_OBJS) $(CLI_OBJ_DIR)/cinder_main.o $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/scope_lens.o $(ENGINE_OBJ_DIR)/scope_store.o -framework Accelerate -framework IOKit -framework CoreFoundation -lsqlite3 -lpthread -o $@
+	$(CXX) $(CLI_CXXFLAGS) $(CLI_ALL_OBJS) $(CLI_OBJ_DIR)/cinder_main.o $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/scope_lens.o $(ENGINE_OBJ_DIR)/scope_store.o $(MACOS_HEADERPAD_FLAG) -framework Accelerate -framework IOKit -framework CoreFoundation -lsqlite3 -lpthread -o $@
 	@echo "Built $@"
 
 build/test_cinder_cli: tests/test_cinder_cli.cpp $(CLI_CORE_OBJS) $(ENGINE_OBJ_DIR)/json.o
@@ -1540,6 +1557,181 @@ build/test_cinder_launch: tests/test_cinder_launch.cpp $(CLI_OBJ_DIR)/cinder_pat
 
 clean:
 	rm -rf build
+
+# ---------------------------------------------------------------------------
+# Source coverage of the headless CPU test suite (llvm-cov)
+# ---------------------------------------------------------------------------
+
+COV_DIR := build/cov
+COV_FLAGS := -fprofile-instr-generate -fcoverage-mapping
+LLVM_PROFDATA ?= $(or $(shell xcrun --find llvm-profdata 2>/dev/null),$(shell command -v llvm-profdata 2>/dev/null),llvm-profdata)
+LLVM_COV ?= $(or $(shell xcrun --find llvm-cov 2>/dev/null),$(shell command -v llvm-cov 2>/dev/null),llvm-cov)
+
+.PHONY: coverage
+coverage:
+	@command -v "$(LLVM_PROFDATA)" >/dev/null 2>&1 || { echo "error: llvm-profdata not found" >&2; exit 1; }
+	@command -v "$(LLVM_COV)" >/dev/null 2>&1 || { echo "error: llvm-cov not found" >&2; exit 1; }
+	@rm -rf "$(COV_DIR)"
+	@$(MAKE) --no-print-directory -j"$$(sysctl -n hw.ncpu 2>/dev/null || echo 4)" \
+		ASAN_DIR="$(COV_DIR)" \
+		ASAN_SAN_FLAGS="-O0 -g $(COV_FLAGS)" \
+		ASAN_SAN_LDFLAGS="$(COV_FLAGS)" \
+		test-asan-cpu-bins
+	@LLVM_PROFILE_FILE="$(COV_DIR)/prof-%p-%m.profraw" \
+		$(MAKE) --no-print-directory \
+		ASAN_DIR="$(COV_DIR)" \
+		ASAN_SAN_FLAGS="-O0 -g $(COV_FLAGS)" \
+		ASAN_SAN_LDFLAGS="$(COV_FLAGS)" \
+		run-asan-cpu-tests
+	@"$(LLVM_PROFDATA)" merge -sparse "$(COV_DIR)"/*.profraw -o "$(COV_DIR)/coverage.profdata"
+	@objs=""; first=""; \
+	for obj in $(filter-out %.dylib,$(patsubst $(ASAN_DIR)/%,$(COV_DIR)/%,$(ASAN_CPU_TEST_BINS))); do \
+		if [ -z "$$first" ]; then first="$$obj"; else objs="$$objs -object $$obj"; fi; \
+	done; \
+	"$(LLVM_COV)" report "$$first" $$objs \
+		-instr-profile="$(COV_DIR)/coverage.profdata" \
+		-ignore-filename-regex='(^|/)(tests|third_party)/'
+
+# ---------------------------------------------------------------------------
+# Fuzzing (libFuzzer + ASan/UBSan; standalone replay when libFuzzer is unavailable)
+# ---------------------------------------------------------------------------
+
+UNAME_S := $(shell uname -s)
+FUZZ_DIR := build/fuzz
+FUZZ_SECONDS ?= 10
+FUZZ_CXX ?= $(or $(firstword $(wildcard /opt/homebrew/opt/llvm@22/bin/clang++ /opt/homebrew/opt/llvm/bin/clang++ /usr/local/opt/llvm@22/bin/clang++ /usr/local/opt/llvm/bin/clang++)),clang++)
+FUZZ_OS_FLAGS := $(if $(filter Darwin,$(UNAME_S)),$(MACOS_MIN_FLAG),-D_GNU_SOURCE)
+FUZZ_CXXFLAGS := $(FUZZ_OS_FLAGS) -std=c++20 -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -Isrc -Iengine
+FUZZ_BINS := $(FUZZ_DIR)/fuzz_json $(FUZZ_DIR)/fuzz_toml $(FUZZ_DIR)/fuzz_jinja $(FUZZ_DIR)/fuzz_grammar
+
+# $(call fuzz_build,<compiler + flags>,<sources and libraries>)
+# Builds a libFuzzer target, or a standalone ASan/UBSan replay binary (marked by
+# <target>.standalone) when the compiler ships no libFuzzer runtime.
+define fuzz_build
+@mkdir -p $(@D)
+@rm -f $@ $@.standalone
+@if $(1) -fsanitize=fuzzer,address,undefined $(2) -o $@ 2>/dev/null; then \
+	echo "built libFuzzer target $@"; \
+else \
+	$(1) -DCINDER_FUZZ_STANDALONE -fsanitize=address,undefined $(2) -o $@ && touch $@.standalone && \
+	echo "built standalone ASan/UBSan fuzz target $@ (no libFuzzer in $(firstword $(1)))"; \
+fi
+endef
+
+$(FUZZ_DIR)/fuzz_json: tests/fuzz/fuzz_json.cpp engine/json.cpp engine/json.h
+	$(call fuzz_build,$(FUZZ_CXX) $(FUZZ_CXXFLAGS),tests/fuzz/fuzz_json.cpp engine/json.cpp)
+
+$(FUZZ_DIR)/fuzz_toml: tests/fuzz/fuzz_toml.cpp src/cli/cinder_toml.cpp src/cli/cinder_toml.h
+	$(call fuzz_build,$(FUZZ_CXX) $(FUZZ_CXXFLAGS),tests/fuzz/fuzz_toml.cpp src/cli/cinder_toml.cpp)
+
+$(FUZZ_DIR)/fuzz_jinja: tests/fuzz/fuzz_jinja.cpp engine/jinja.cpp engine/jinja.h engine/json.cpp engine/json.h engine/tokenizer.h
+	$(call fuzz_build,$(FUZZ_CXX) $(FUZZ_CXXFLAGS),tests/fuzz/fuzz_jinja.cpp engine/jinja.cpp engine/json.cpp)
+
+$(FUZZ_DIR)/fuzz_grammar: tests/fuzz/fuzz_grammar.cpp engine/grammar.cpp engine/grammar.h engine/json.cpp engine/json.h engine/tokenizer.h
+	$(call fuzz_build,$(FUZZ_CXX) $(FUZZ_CXXFLAGS),tests/fuzz/fuzz_grammar.cpp engine/grammar.cpp engine/json.cpp)
+
+.PHONY: fuzz
+fuzz: $(FUZZ_BINS)
+	@for bin in $(FUZZ_BINS); do \
+		if [ -e "$$bin.standalone" ]; then \
+			echo "==> $$bin (standalone replay corpus)"; \
+			./$$bin || exit 1; \
+		else \
+			echo "==> $$bin (-max_total_time=$(FUZZ_SECONDS))"; \
+			./$$bin -max_total_time=$(FUZZ_SECONDS) -artifact_prefix="$(FUZZ_DIR)/" -print_final_stats=1 || exit 1; \
+		fi; \
+	done
+
+# ---------------------------------------------------------------------------
+# Linting and formatting
+# ---------------------------------------------------------------------------
+
+SHELLCHECK ?= shellcheck
+ACTIONLINT ?= actionlint
+RUFF ?= ruff
+LYCHEE ?= lychee
+CLANG_FORMAT ?= $(or $(shell command -v clang-format 2>/dev/null),$(firstword $(wildcard /opt/homebrew/opt/llvm@22/bin/clang-format /opt/homebrew/opt/llvm/bin/clang-format /usr/local/opt/llvm@22/bin/clang-format /usr/local/opt/llvm/bin/clang-format)),clang-format)
+GIT_CLANG_FORMAT ?= $(or $(shell command -v git-clang-format 2>/dev/null),$(firstword $(wildcard /opt/homebrew/opt/llvm@22/bin/git-clang-format /opt/homebrew/opt/llvm/bin/git-clang-format /usr/local/opt/llvm@22/bin/git-clang-format /usr/local/opt/llvm/bin/git-clang-format)),git-clang-format)
+FORMAT_BASE ?=
+FORMAT_ALL ?= 0
+
+LINT_SH_FILES := install.sh $(sort $(wildcard scripts/*.sh tests/*.sh))
+LINT_PY_FILES := $(sort $(wildcard tools/*.py tests/*.py))
+FORMAT_CPP_PATHSPEC := src engine tests ':(exclude)third_party'
+FORMAT_CPP_EXTS := c,h,cpp,hpp,cc,mm,m
+FORMAT_CPP_REGEX := \.(c|h|cpp|hpp|cc|mm|m)$$
+
+# Resolve the git-clang-format base: FORMAT_BASE, else merge-base with origin/main or main.
+format_base_sh = ref="$(FORMAT_BASE)"; if [ -z "$$ref" ]; then if git rev-parse --verify -q origin/main >/dev/null; then ref="origin/main"; elif git rev-parse --verify -q main >/dev/null; then ref="main"; else ref="HEAD~1"; fi; fi; base=$$(git merge-base HEAD "$$ref" 2>/dev/null || echo "$$ref")
+
+.PHONY: lint-sh lint-py lint-ci lint-docs lint format format-check
+lint-sh:
+	@command -v "$(SHELLCHECK)" >/dev/null 2>&1 || { echo "error: shellcheck not found (brew install shellcheck)" >&2; exit 1; }
+	@echo "==> shellcheck ($(words $(LINT_SH_FILES)) scripts)"
+	@"$(SHELLCHECK)" $(LINT_SH_FILES)
+
+lint-py:
+	@command -v "$(RUFF)" >/dev/null 2>&1 || { echo "error: ruff not found (brew install ruff)" >&2; exit 1; }
+	@echo "==> ruff ($(LINT_PY_FILES))"
+	@"$(RUFF)" check $(LINT_PY_FILES)
+	@"$(RUFF)" format --check $(LINT_PY_FILES)
+
+lint-ci:
+	@command -v "$(ACTIONLINT)" >/dev/null 2>&1 || { echo "error: actionlint not found (brew install actionlint)" >&2; exit 1; }
+	@echo "==> actionlint"
+	@"$(ACTIONLINT)"
+
+lint-docs:
+	@command -v "$(LYCHEE)" >/dev/null 2>&1 || { echo "error: lychee not found (brew install lychee)" >&2; exit 1; }
+	@echo "==> lychee (markdown links)"
+	@git ls-files -- '*.md' | xargs "$(LYCHEE)" --offline --no-progress --include-fragments
+
+lint: lint-sh lint-py lint-ci lint-docs
+
+format:
+	@command -v "$(CLANG_FORMAT)" >/dev/null 2>&1 || { echo "error: clang-format not found (brew install llvm@22 or clang-format)" >&2; exit 1; }
+	@if [ "$(FORMAT_ALL)" = "1" ]; then \
+		files=$$(git ls-files -- $(FORMAT_CPP_PATHSPEC) | grep -E '$(FORMAT_CPP_REGEX)'); \
+		[ -z "$$files" ] || printf '%s\n' "$$files" | xargs "$(CLANG_FORMAT)" -i; \
+	else \
+		command -v "$(GIT_CLANG_FORMAT)" >/dev/null 2>&1 || { echo "error: git-clang-format not found (brew install llvm@22 or clang-format)" >&2; exit 1; }; \
+		$(format_base_sh); \
+		if ! git rev-parse --verify -q "$$base^{commit}" >/dev/null; then \
+			echo "==> git-clang-format skipped (base ref '$$base' unavailable)"; \
+		else \
+			rc=0; \
+			"$(GIT_CLANG_FORMAT)" --binary "$(CLANG_FORMAT)" --force --extensions "$(FORMAT_CPP_EXTS)" "$$base" -- $(FORMAT_CPP_PATHSPEC) || rc=$$?; \
+			[ $$rc -eq 0 ] || [ $$rc -eq 1 ] || exit $$rc; \
+		fi; \
+	fi
+	@if command -v "$(RUFF)" >/dev/null 2>&1; then "$(RUFF)" format $(LINT_PY_FILES); fi
+
+format-check:
+	@command -v "$(CLANG_FORMAT)" >/dev/null 2>&1 || { echo "error: clang-format not found (brew install llvm@22 or clang-format)" >&2; exit 1; }
+	@if [ "$(FORMAT_ALL)" = "1" ]; then \
+		echo "==> clang-format --dry-run --Werror (all tracked C/C++/Objective-C++ files)"; \
+		files=$$(git ls-files -- $(FORMAT_CPP_PATHSPEC) | grep -E '$(FORMAT_CPP_REGEX)'); \
+		[ -z "$$files" ] || printf '%s\n' "$$files" | xargs "$(CLANG_FORMAT)" --dry-run --Werror; \
+	else \
+		command -v "$(GIT_CLANG_FORMAT)" >/dev/null 2>&1 || { echo "error: git-clang-format not found (brew install llvm@22 or clang-format)" >&2; exit 1; }; \
+		$(format_base_sh); \
+		if ! git rev-parse --verify -q "$$base^{commit}" >/dev/null; then \
+			echo "==> git-clang-format skipped (base ref '$$base' unavailable)"; \
+		else \
+			echo "==> git-clang-format --diff $$base"; \
+			out=$$("$(GIT_CLANG_FORMAT)" --binary "$(CLANG_FORMAT)" --diff --extensions "$(FORMAT_CPP_EXTS)" "$$base" -- $(FORMAT_CPP_PATHSPEC)); \
+			rc=$$?; \
+			if [ $$rc -ne 0 ] && [ $$rc -ne 1 ]; then printf '%s\n' "$$out"; exit $$rc; fi; \
+			if printf '%s\n' "$$out" | grep -q '^diff --git '; then \
+				printf '%s\n' "$$out"; \
+				echo "error: C/C++ formatting mismatch; run 'make format' to fix" >&2; \
+				exit 1; \
+			fi; \
+		fi; \
+	fi
+	@command -v "$(RUFF)" >/dev/null 2>&1 || { echo "error: ruff not found (brew install ruff)" >&2; exit 1; }
+	@echo "==> ruff format --check ($(LINT_PY_FILES))"
+	@"$(RUFF)" format --check $(LINT_PY_FILES)
 
 # Optional NVIDIA CUDA kernel build rules (via external macnv SDK)
 -include mk/engine_cubin.mk

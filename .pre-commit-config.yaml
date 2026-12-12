@@ -1,0 +1,39 @@
+# Opt-in pre-commit configuration mirroring `make lint` and `make format-check`.
+# Install locally with: pre-commit install
+repos:
+  - repo: local
+    hooks:
+      - id: shellcheck
+        name: shellcheck (make lint-sh)
+        entry: make lint-sh
+        language: system
+        types: [shell]
+        pass_filenames: false
+
+      - id: ruff
+        name: ruff (make lint-py)
+        entry: make lint-py
+        language: system
+        types: [python]
+        pass_filenames: false
+
+      - id: actionlint
+        name: actionlint (make lint-ci)
+        entry: make lint-ci
+        language: system
+        files: ^\.github/workflows/.*\.ya?ml$
+        pass_filenames: false
+
+      - id: lychee
+        name: lychee (make lint-docs)
+        entry: make lint-docs
+        language: system
+        types: [markdown]
+        pass_filenames: false
+
+      - id: format-check
+        name: clang-format & ruff format (make format-check)
+        entry: make format-check
+        language: system
+        types_or: [c, c++, objective-c, objective-c++, python]
+        pass_filenames: false

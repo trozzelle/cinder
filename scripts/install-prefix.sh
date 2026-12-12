@@ -24,7 +24,6 @@ PREFIX="${CINDER_HOME:-$HOME/.local/cinder}"
 BIN_DIR="$HOME/.local/bin"
 CREATE_SYMLINK=1
 WITH_HIP=1
-NO_DEPS=0
 STAGE_EXISTING=0
 DIST_DIR=""
 VERSION=""
@@ -59,7 +58,7 @@ while [[ $# -gt 0 ]]; do
     --bin-dir)        require_arg "$1" $#; BIN_DIR="$2"; shift 2 ;;
     --no-symlink)     CREATE_SYMLINK=0; shift ;;
     --no-hip)         WITH_HIP=0; shift ;;
-    --no-deps)        NO_DEPS=1; shift ;;
+    --no-deps)        shift ;; # accepted for CLI compatibility with install.sh / Makefile
     --stage-existing) STAGE_EXISTING=1; shift ;;
     --dist-dir)       require_arg "$1" $#; DIST_DIR="$2"; shift 2 ;;
     --version)        require_arg "$1" $#; VERSION="$2"; shift 2 ;;

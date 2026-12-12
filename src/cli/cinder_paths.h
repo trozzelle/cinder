@@ -65,6 +65,7 @@ std::string find_libexec_binary(const InstallPaths &p, const std::string &name);
 std::string find_hip_library(const InstallPaths &p);
 std::string find_hsaco_file(const InstallPaths &p);
 std::string read_cinder_version(const InstallPaths &p);
+std::string cinder_build_id();
 std::string default_socket_path();
 std::string default_models_dir();
 /* Read/write install.json. Returns 0 on success or negated errno. */

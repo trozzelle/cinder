@@ -16,13 +16,80 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    name: Lint and format check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check PR title follows Conventional Commits
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          re='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .+$'
+          if [[ ! "$PR_TITLE" =~ $re ]]; then
+            echo "error: PR title must follow Conventional Commits (<type>(<scope>): <summary>), got: '$PR_TITLE'" >&2
+            exit 1
+          fi
+
+      - name: Install lint, format, and fuzz tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck clang clang-format
+          pipx install ruff==0.15.14
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          LYCHEE_VER="0.24.2"
+          LYCHEE_SHA256="1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a"
+          LYCHEE_TGZ="$(mktemp "${TMPDIR:-/tmp}/lychee.XXXXXX.tar.gz")"
+          curl -fsSL "https://github.com/lycheeverse/lychee/releases/download/lychee-v${LYCHEE_VER}/lychee-x86_64-unknown-linux-gnu.tar.gz" -o "$LYCHEE_TGZ"
+          printf '%s  %s\n' "$LYCHEE_SHA256" "$LYCHEE_TGZ" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf "$LYCHEE_TGZ" -C "$HOME/.local/bin" --strip-components=1 lychee-x86_64-unknown-linux-gnu/lychee
+          rm -f "$LYCHEE_TGZ"
+          printf '%s\n' "$HOME/.local/bin" "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Run shell, Python, workflow, and Markdown linters
+        run: make lint
+
+      - name: Check formatting on changed lines
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" ]]; then
+            base="$PR_BASE_SHA"
+          elif [[ -n "$PUSH_BEFORE_SHA" && "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
+            base="$PUSH_BEFORE_SHA"
+          else
+            base="HEAD~1"
+          fi
+          make format-check FORMAT_BASE="$base"
+
+      - name: Run libFuzzer smoke tests
+        run: make fuzz FUZZ_SECONDS=10
+
   macos-arm64:
     name: macOS arm64 offline CI
     runs-on: macos-15
     timeout-minutes: 45
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Print host and toolchain versions
         run: |

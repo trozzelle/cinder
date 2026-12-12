@@ -175,6 +175,13 @@ void test_prefix_resolution_and_manifest()
 		assert(find_hip_library(inst) == fake_sdk + "/lib/libamdhip64.dylib");
 	}
 
+	/* 7. Compiled-in build ID is non-empty and whitespace-free */
+	{
+		const std::string bid = cinder_build_id();
+		assert(!bid.empty());
+		assert(bid.find_first_of(" \t\r\n") == std::string::npos);
+	}
+
 	rm_rf(tmp);
 	std::printf("  [PASS] prefix resolution, manifest round-trip, socket & macrdna SDK discovery\n");
 }
