@@ -685,15 +685,17 @@ void test_rejections()
 	CHECK(rerr.find("blk.2.loop_v_ctrl_forget.weight") != std::string::npos,
 	      "the error names the first missing tensor");
 
-	/* Output-scale companions on dense matrices are rejected, not ignored. */
-	const std::string sq = tmp_path("rej_scaled");
+	/* Output-scale companions on dense matrices are attached natively as plane 1 and supported. */
+	const std::string sq = tmp_path("ok_scaled");
 	CHECK(!write_model(sq, 5u, false, kPasses, true).empty(), "write scaled model");
 	Loaded scaled;
 	CHECK(open_model_store(sq, scaled.store, &err) == 0, "open scaled");
 	CHECK(scaled.store->parse_model_config(scaled.cfg, &err) == 0, "parse scaled");
+	const TensorView *wq_s = scaled.store->find_tensor("blk.0.attn_q.weight");
+	CHECK(wq_s != nullptr && wq_s->bundle.n_planes == 2u, "scaled dense matrix has 2-plane bundle");
 	auto be3 = create_inkling2_cpu_backend();
-	CHECK(be3->load_model(*scaled.store, scaled.cfg, 0u, kLayers, true, true) == -ENOTSUP,
-	      "scaled dense matrices are rejected");
+	CHECK(be3->load_model(*scaled.store, scaled.cfg, 0u, kLayers, true, true) == 0,
+	      "scaled dense matrices load cleanly via native 2-plane bundle");
 	unlink(sq.c_str());
 
 	/* An oversized loop count is rejected before any schedule is built. */

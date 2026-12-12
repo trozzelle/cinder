@@ -7,6 +7,8 @@
  * checkpoints.
  */
 #include "gguf.h"
+#include "ggml_dequant.h"
+#include "quant_format.h"
 #include "mla_model.h"
 #include "tokenizer.h"
 
@@ -405,6 +407,7 @@ GgmlType decode_ggml_type(uint32_t raw)
 	case 0:  return GgmlType::F32;
 	case 1:  return GgmlType::F16;
 	case 2:  return GgmlType::Q4_0;
+	case 3:  return GgmlType::Q4_1;
 	case 6:  return GgmlType::Q5_0;
 	case 7:  return GgmlType::Q5_1;
 	case 8:  return GgmlType::Q8_0;
@@ -413,11 +416,19 @@ GgmlType decode_ggml_type(uint32_t raw)
 	case 12: return GgmlType::Q4_K;
 	case 13: return GgmlType::Q5_K;
 	case 14: return GgmlType::Q6_K;
+	case 16: return GgmlType::IQ2_XXS;
+	case 17: return GgmlType::IQ2_XS;
 	case 18: return GgmlType::IQ3_XXS;
+	case 19: return GgmlType::IQ1_S;
 	case 20: return GgmlType::IQ4_NL;
 	case 21: return GgmlType::IQ3_S;
+	case 22: return GgmlType::IQ2_S;
 	case 23: return GgmlType::IQ4_XS;
+	case 29: return GgmlType::IQ1_M;
 	case 30: return GgmlType::BF16;
+	case 34: return GgmlType::TQ1_0;
+	case 35: return GgmlType::TQ2_0;
+	case 39: return GgmlType::MXFP4;
 	case 40: return GgmlType::NVFP4;
 	default: return GgmlType::Unknown;
 	}
@@ -440,7 +451,6 @@ bool raw_ggml_row_nbytes(uint32_t raw, uint64_t ne0, size_t &out_bytes)
 		ts = ggml_type_size(known);
 	} else {
 		switch (raw) {
-		case 3:  bs = 32;  ts = 20;  break; /* Q4_1 */
 		case 9:  bs = 32;  ts = 36;  break; /* Q8_1 */
 		case 15: bs = 256; ts = 292; break; /* Q8_K */
 		case 24: bs = 1;   ts = 1;   break; /* I8 */
@@ -642,6 +652,7 @@ void GgufFile::close()
 	meta_.clear();
 	tensors_.clear();
 	tensor_index_.clear();
+	scale_companion_index_.clear();
 }
 
 int GgufFile::open_single_shard(const std::string &path,
@@ -913,8 +924,12 @@ int GgufFile::open(const std::string &path, std::string *err)
 		split_count = shard_info.shard_total;
 	}
 
-	if (split_count <= 1u)
-		return 0;
+	if (split_count <= 1u) {
+		rc = link_scale_companions(err);
+		if (rc != 0)
+			close();
+		return rc;
+	}
 
 	if (!has_shard_name) {
 		set_err(err, "multi-shard GGUF (split.count=" + std::to_string(split_count) +
@@ -979,6 +994,144 @@ int GgufFile::open(const std::string &path, std::string *err)
 		}
 	}
 
+	rc = link_scale_companions(err);
+	if (rc != 0) {
+		close();
+		return rc;
+	}
+	return 0;
+}
+
+namespace {
+
+bool ends_with(const std::string &s, const char *suffix)
+{
+	const size_t n = std::strlen(suffix);
+	return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+bool is_ple_embd_weight_name(const std::string &name)
+{
+	return name == "per_layer_token_embd.weight" ||
+	       name == "per_layer_tok_embd.weight";
+}
+
+bool is_ple_embd_scale_name(const std::string &name)
+{
+	return name == "per_layer_token_embd.scale" ||
+	       name == "per_layer_tok_embd.scale";
+}
+
+bool is_inkling2_owned_expert_weight(const std::string &name)
+{
+	return name.rfind("blk.", 0) == 0 &&
+	       (ends_with(name, ".ffn_gate_up_exps.weight") ||
+		ends_with(name, ".ffn_down_exps.weight"));
+}
+
+int decode_gguf_scale_values(const TensorView &stv,
+			     uint64_t expected_experts,
+			     bool is_3d,
+			     bool require_positive,
+			     std::vector<float> &out_vals,
+			     std::string *err)
+{
+	if (stv.type != GgmlType::F32 &&
+	    stv.type != GgmlType::F16 &&
+	    stv.type != GgmlType::BF16) {
+		set_err(err, "unsupported dtype for companion scale tensor '" + stv.name + "'");
+		return -ENOTSUP;
+	}
+	const uint64_t ne = stv.nelements();
+	const bool shape_ok = is_3d ? (ne == 1u || ne == expected_experts) : (ne == 1u);
+	if (!shape_ok || ne == 0u || !stv.data) {
+		set_err(err, "invalid shape for companion scale tensor '" + stv.name + "'");
+		return -EINVAL;
+	}
+	out_vals.resize(static_cast<size_t>(ne));
+	dequantize_row(stv.type, stv.data, ne, out_vals.data());
+	for (float v : out_vals) {
+		if (!std::isfinite(v) || (require_positive && !(v > 0.0f))) {
+			set_err(err, "invalid value in companion scale tensor '" + stv.name + "'");
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
+} /* namespace */
+
+int GgufFile::link_scale_companions(std::string *err)
+{
+	scale_companion_index_.clear();
+	std::string arch;
+	get_string("general.architecture", arch);
+	const bool is_inkling2 = (arch == "inkling2_loop");
+
+	std::vector<float> vals;
+	for (TensorView &tv : tensors_) {
+		if (tv.ndims != 2u && tv.ndims != 3u)
+			continue;
+		if (!ends_with(tv.name, ".weight") || is_ple_embd_weight_name(tv.name))
+			continue;
+		const std::string stem = tv.name.substr(0, tv.name.size() - 7u);
+		const bool is_3d = (tv.ndims == 3u);
+		const uint64_t exp_count = is_3d ? tv.dims[2] : 1u;
+
+		/* Validate optional <stem>.input_scale (calibration scalar, unused by FP32/FP16 activations). */
+		auto it_in = tensor_index_.find(stem + ".input_scale");
+		if (it_in != tensor_index_.end()) {
+			int rc = decode_gguf_scale_values(tensors_[it_in->second], exp_count, is_3d,
+							  /*require_positive=*/true, vals, err);
+			if (rc != 0)
+				return rc;
+		}
+
+		auto it_sc = tensor_index_.find(stem + ".scale");
+		if (it_sc == tensor_index_.end())
+			continue;
+
+		const TensorView &stv = tensors_[it_sc->second];
+		int rc = decode_gguf_scale_values(stv, exp_count, is_3d,
+						  /*require_positive=*/false, vals, err);
+		if (rc != 0)
+			return rc;
+
+		/* Inkling 2 owns ffn_gate_up_exps.scale and ffn_down_exps.scale separately. */
+		if (is_inkling2 && is_inkling2_owned_expert_weight(tv.name)) {
+			if (stv.nelements() != exp_count) {
+				set_err(err, "invalid shape for Inkling 2 expert scale tensor '" + stv.name + "'");
+				return -EINVAL;
+			}
+			continue;
+		}
+
+		WeightBundle wb = weight_bundle_from_tensor_view(tv);
+		if (wb.n_planes != 1u) {
+			set_err(err, "cannot attach companion scale to '" + tv.name + "'");
+			return -EINVAL;
+		}
+		wb.n_planes     = 2u;
+		wb.format_flags = kGgmlFlagHasGlobalScale;
+		wb.planes[1]    = WeightPlane{};
+		wb.planes[1].dtype          = PlaneDtype::F32;
+		wb.planes[1].layout         = PlaneLayout::InputVec;
+		wb.planes[1].row_bytes      = 0u;
+		wb.planes[1].nbytes         = static_cast<size_t>(stv.nelements() * 4u);
+		wb.planes[1].expert_stride  = (is_3d && stv.nelements() == exp_count) ? 4u : 0u;
+		wb.planes[1].tile_r         = 1u;
+		wb.planes[1].tile_k         = 1u;
+		wb.planes[1].tile_row_phase = 0u;
+		if (stv.type == GgmlType::F32) {
+			wb.planes[1].data = stv.data;
+			wb.materialized   = true;
+		} else {
+			wb.planes[1].data = nullptr;
+			wb.materialized   = false;
+			scale_companion_index_[tv.name] = it_sc->second;
+		}
+		tv.bundle = wb;
+	}
 	return 0;
 }
 
@@ -1940,20 +2093,26 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		return -EINVAL;
 	}
 	for (const TensorView &tv : tensors_) {
+		if (ends_with(tv.name, ".scale") || ends_with(tv.name, ".input_scale")) {
+			if (!is_ple_embd_scale_name(tv.name)) {
+				const size_t suf_len = ends_with(tv.name, ".input_scale") ? 12u : 6u;
+				const std::string wname = tv.name.substr(0, tv.name.size() - suf_len) + ".weight";
+				auto it_w = tensor_index_.find(wname);
+				if (it_w == tensor_index_.end() ||
+				    is_ple_embd_weight_name(wname) ||
+				    (tensors_[it_w->second].ndims != 2u &&
+				     tensors_[it_w->second].ndims != 3u)) {
+					set_err(err, "unhandled companion scale tensor '" + tv.name +
+						     "' without matching 2D/3D weight '" + wname + "'");
+					return -ENOTSUP;
+				}
+			}
+		}
 		if (!is_model_tensor_name(tv.name, total_blocks))
 			continue;
 		if (!ggml_type_supported(tv.type)) {
 			set_err(err, "unsupported GGML quant type for model tensor '" +
 				     tv.name + "'");
-			return -ENOTSUP;
-		}
-		/*
-		 * NVFP4 checkpoints carry per-tensor output / input scale companions;
-		 * only the Inkling 2 loader applies them (and rejects the rest).
-		 */
-		if (tv.type == GgmlType::NVFP4 && !out.is_inkling2()) {
-			set_err(err, "NVFP4 model tensor '" + tv.name +
-				     "' is only supported for inkling2_loop");
 			return -ENOTSUP;
 		}
 	}
@@ -1972,6 +2131,11 @@ int GgufFile::materialize_tensor(const TensorView &tv,
 				 size_t *out_nbytes,
 				 std::string *err) const
 {
+	if (tv.bundle.n_planes > 1u) {
+		set_err(err, "multi-plane GGUF tensor '" + tv.name +
+			     "' requires materialize_bundle()");
+		return -ENOTSUP;
+	}
 	if (!tv.data || tv.nbytes == 0u || !out_ptr || !out_nbytes) {
 		set_err(err, "invalid tensor view in GgufFile::materialize_tensor");
 		return -EINVAL;
@@ -1979,6 +2143,54 @@ int GgufFile::materialize_tensor(const TensorView &tv,
 	*out_ptr = tv.data;
 	*out_nbytes = tv.nbytes;
 	return 0;
+}
+
+int GgufFile::materialize_bundle(const TensorView &tv,
+				 std::vector<std::vector<uint8_t>> &plane_scratch,
+				 WeightBundle &out,
+				 std::string *err) const
+{
+	plane_scratch.clear();
+	if (tv.bundle.n_planes == 0u) {
+		if (!tv.data || tv.nbytes == 0u) {
+			set_err(err, "invalid tensor view in GgufFile::materialize_bundle");
+			return -EINVAL;
+		}
+		out = weight_bundle_from_tensor_view(tv);
+		if (out.n_planes == 0u) {
+			out.format           = tv.format;
+			out.ggml_type        = tv.type;
+			out.materialized     = true;
+			out.n_planes         = 1u;
+			out.planes[0].data   = tv.data;
+			out.planes[0].nbytes = tv.nbytes;
+			out.planes[0].dtype  = PlaneDtype::RawBlock;
+		}
+		return 0;
+	}
+	if (tv.bundle.materialized) {
+		out = tv.bundle;
+		return 0;
+	}
+	if (tv.bundle.n_planes == 2u && ggml_has_global_scale(tv.bundle.format_flags)) {
+		auto it = scale_companion_index_.find(tv.name);
+		if (it == scale_companion_index_.end() || it->second >= tensors_.size()) {
+			set_err(err, "missing companion scale source for '" + tv.name + "'");
+			return -ENOENT;
+		}
+		const TensorView &stv = tensors_[it->second];
+		const uint64_t ne = stv.nelements();
+		std::vector<uint8_t> buf(static_cast<size_t>(ne * 4u));
+		dequantize_row(stv.type, stv.data, ne, reinterpret_cast<float *>(buf.data()));
+		plane_scratch.push_back(std::move(buf));
+		out = tv.bundle;
+		out.planes[1].data   = plane_scratch[0].data();
+		out.planes[1].nbytes = plane_scratch[0].size();
+		out.materialized     = true;
+		return 0;
+	}
+	set_err(err, "unsupported unmaterialized GGUF bundle '" + tv.name + "'");
+	return -EINVAL;
 }
 
 } /* namespace cinder */

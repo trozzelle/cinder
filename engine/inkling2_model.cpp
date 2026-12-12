@@ -44,9 +44,7 @@ public:
 	{
 		if (rc_ != 0)
 			return rc_;
-		/* Output / input scale companions are not applied to dense matrices. */
-		if (has_companion(name, "scale") || has_companion(name, "input_scale"))
-			return fail(-ENOTSUP, "inkling2: scaled matrix '" + name + "' is not supported");
+		/* Optional companion .scale / .input_scale is linked natively into WeightBundle. */
 		const TensorView *tv = find(name);
 		if (!tv || materialize(*tv, dst) != 0)
 			return rc_;
@@ -61,8 +59,7 @@ public:
 	{
 		if (rc_ != 0)
 			return rc_;
-		if (has_companion(name, "input_scale"))
-			return fail(-ENOTSUP, "inkling2: input-scaled experts '" + name + "' are not supported");
+		/* Optional companion .input_scale is validated by the GGUF loader. */
 		const TensorView *tv = find(name);
 		if (!tv || materialize(*tv, dst) != 0)
 			return rc_;
@@ -119,17 +116,6 @@ private:
 		if (!tv)
 			fail(-ENOENT, "inkling2: missing tensor '" + name + "'");
 		return tv;
-	}
-
-	/* "<stem>.weight" -> does "<stem>.<suffix>" exist? */
-	bool has_companion(const std::string &name, const char *suffix) const
-	{
-		const std::string kWeight = ".weight";
-		if (name.size() <= kWeight.size() ||
-		    name.compare(name.size() - kWeight.size(), kWeight.size(), kWeight) != 0)
-			return false;
-		return store_.find_tensor(name.substr(0, name.size() - kWeight.size()) + "." + suffix) !=
-		       nullptr;
 	}
 
 	int materialize(const TensorView &tv, TensorView &dst)
