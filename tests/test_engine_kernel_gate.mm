@@ -12,16 +12,17 @@
  *      against QuantCpuOps::dot_row, so a row/col transpose or fragment-lane
  *      swizzle fails with exact coordinates. Integer data makes every path
  *      bit-exact.
- *   2. Dense GEMM sweep: all 11 GGML types, all 6 MLX affine variants (F16 and
- *      BF16 scale/bias planes) and Fp8Block2D (Tiled2D [128,128], Tiled2D
- *      [64,64] with unaligned tile_row_phase = 13, OutputVec, InputVec) over
+ *   2. Dense GEMM sweep: all 11 GGML types, all 18 MLX affine (bits, group_size)
+ *      combinations (F16 and BF16 scale/bias planes) and Fp8Block2D (Tiled2D
+ *      [128,128], Tiled2D [64,64] with unaligned tile_row_phase = 13, OutputVec,
+ *      InputVec) over
  *      M in {1,4,7,8,16,17,32,64,128}, (K,R) in {(256,192),(384|512,300)} (+ an
  *      odd-K tail shape for the dtype-agnostic formats) and has_bias in {0,1}.
  *      The CPU oracle is dot_row (+ bias[r]); every output buffer carries a
  *      sentinel guard region that must stay untouched (zero OOB writes).
  *   3. End-to-end MoE prefill parity (MetalBackend / HipBackend vs CpuRefBackend)
  *      on synthetic 1-layer qwen35moe checkpoints (GGUF Q4_K / Q8_0 with
- *      separate and fused gate_up, MLX Q4_G64, FP8 Tiled2D) with balanced and
+ *      separate and fused gate_up, MLX Q4_G64 and mixed 2-8-bit, FP8 Tiled2D) with balanced and
  *      skewed routing, full and expert-split [exp_start, exp_end) slices and
  *      n_tokens in {1, 8, 16, 32} (+ {33, 65} on the skewed full-range scenario
  *      to force multi-tile experts).
@@ -4191,9 +4192,10 @@ private:
 
 struct MoeModelSpec {
 	const char *name;
-	const char *family; /* gguf | mlx | fp8 */
+	const char *family; /* gguf | mlx | fp8 | exl3 */
 	GgmlType    ex_type;
 	bool        fused;
+	bool        mixed_precision;
 };
 
 struct MoeScenario {
@@ -4323,14 +4325,14 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 {
 	/* GPU weights/KV are rebuilt per (scenario, path): set_matmul_path is applied before load_model. */
 	static const MoeModelSpec models[] = {
-		{"GGUF_Q4_K",        "gguf", GgmlType::Q4_K, false},
-		{"GGUF_Q4_K_fused",  "gguf", GgmlType::Q4_K, true},
-		{"GGUF_Q8_0",        "gguf", GgmlType::Q8_0, false},
-		{"GGUF_Q8_0_fused",  "gguf", GgmlType::Q8_0, true},
-		{"MLX_Q4_G64",       "mlx",  GgmlType::Unknown, false},
-		{"MLX_MIXED_Q2_Q8",  "mlx",  GgmlType::Unknown, true},
-		{"FP8_T2D[128,128]", "fp8",  GgmlType::Unknown, false},
-		{"EXL3",             "exl3", GgmlType::Unknown, false},
+		{"GGUF_Q4_K",        "gguf", GgmlType::Q4_K,    false, false},
+		{"GGUF_Q4_K_fused",  "gguf", GgmlType::Q4_K,    true,  false},
+		{"GGUF_Q8_0",        "gguf", GgmlType::Q8_0,    false, false},
+		{"GGUF_Q8_0_fused",  "gguf", GgmlType::Q8_0,    true,  false},
+		{"MLX_Q4_G64",       "mlx",  GgmlType::Unknown, false, false},
+		{"FP8_T2D[128,128]", "fp8",  GgmlType::Unknown, false, false},
+		{"EXL3",             "exl3", GgmlType::Unknown, false, false},
+		{"MLX_MIXED_Q2_Q8",  "mlx",  GgmlType::Unknown, false, true},
 	};
 	static const MoeScenario scenarios[] = {
 		{"balanced/full",   false, 0u, 0u},
@@ -4357,7 +4359,7 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 			emitted = emit_gguf_model(d, ms.ex_type, ms.fused, st, seed, model_path);
 		} else if (std::strcmp(ms.family, "mlx") == 0) {
 			model_path = td.path;
-			emitted = emit_mlx_model(d, st, seed, td.path, ms.fused);
+			emitted = emit_mlx_model(d, st, seed, td.path, ms.mixed_precision);
 		} else if (std::strcmp(ms.family, "exl3") == 0) {
 			model_path = td.path;
 			emitted = emit_exl3_model(d, st, seed, td.path);
