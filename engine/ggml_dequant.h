@@ -158,6 +158,16 @@ inline float ue4m3_to_f32(uint8_t x)
 	return raw * 0.5f;
 }
 
+/* Upstream ggml E8M0 half-scale (0.5 * 2^(x - 127)) matching kvalues_nvfp4 (2 * E2M1). */
+inline float ggml_e8m0_to_fp32_half(uint8_t x)
+{
+	const uint32_t bits = (x < 2u) ? (0x00200000u << x)
+				       : (static_cast<uint32_t>(x - 1u) << 23);
+	float out = 0.0f;
+	std::memcpy(&out, &bits, sizeof(out));
+	return out;
+}
+
 inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t &d, uint8_t &m)
 {
 	if (j < 4) {
