@@ -54,6 +54,7 @@ enum class GgmlType : uint32_t {
 	F32         = 0,
 	F16         = 1,
 	Q4_0        = 2,
+	Q4_1        = 3,  /* 32-element block, 20 B */
 	Q5_0        = 6,
 	Q5_1        = 7,
 	Q8_0        = 8,
@@ -62,11 +63,19 @@ enum class GgmlType : uint32_t {
 	Q4_K        = 12,
 	Q5_K        = 13,
 	Q6_K        = 14,
+	IQ2_XXS     = 16, /* 256-element super-block, 66 B */
+	IQ2_XS      = 17, /* 256-element super-block, 74 B */
 	IQ3_XXS     = 18, /* 256-element super-block, 98 B */
+	IQ1_S       = 19, /* 256-element super-block, 50 B */
 	IQ4_NL      = 20, /* Used on qwen4exp lazy-gathered PLE table */
 	IQ3_S       = 21, /* 256-element super-block, 110 B */
+	IQ2_S       = 22, /* 256-element super-block, 82 B */
 	IQ4_XS      = 23, /* 256-element super-block, 136 B */
+	IQ1_M       = 29, /* 256-element super-block, 56 B */
 	BF16        = 30,
+	TQ1_0       = 34, /* 256-element ternary super-block, 54 B */
+	TQ2_0       = 35, /* 256-element ternary super-block, 66 B */
+	MXFP4       = 39, /* Upstream ggml MXFP4: 32-element block, 1 E8M0 scale + 16 B split-half E2M1 nibbles */
 	NVFP4       = 40, /* Upstream ggml NVFP4: 64-element blocks, 4 UE4M3 sub-block scales + 32 B E2M1 nibbles */
 	Unknown     = 0xFFFFFFFFu,
 };
@@ -78,18 +87,27 @@ inline uint32_t ggml_block_size(GgmlType t)
 	case GgmlType::F16:
 	case GgmlType::BF16:        return 1u;
 	case GgmlType::Q4_0:
+	case GgmlType::Q4_1:
 	case GgmlType::Q5_0:
 	case GgmlType::Q5_1:
 	case GgmlType::Q8_0:
-	case GgmlType::IQ4_NL:      return 32u;
+	case GgmlType::IQ4_NL:
+	case GgmlType::MXFP4:       return 32u;
 	case GgmlType::Q2_K:
 	case GgmlType::Q3_K:
 	case GgmlType::Q4_K:
 	case GgmlType::Q5_K:
 	case GgmlType::Q6_K:
+	case GgmlType::IQ2_XXS:
+	case GgmlType::IQ2_XS:
 	case GgmlType::IQ3_XXS:
+	case GgmlType::IQ1_S:
 	case GgmlType::IQ3_S:
-	case GgmlType::IQ4_XS:      return 256u;
+	case GgmlType::IQ2_S:
+	case GgmlType::IQ4_XS:
+	case GgmlType::IQ1_M:
+	case GgmlType::TQ1_0:
+	case GgmlType::TQ2_0:       return 256u;
 	case GgmlType::NVFP4:       return 64u;
 	default:                    return 0u;
 	}
@@ -102,6 +120,7 @@ inline size_t ggml_type_size(GgmlType t)
 	case GgmlType::F16:         return 2u;
 	case GgmlType::BF16:        return 2u;
 	case GgmlType::Q4_0:        return 18u;  /* fp16 d + 16 B nibbles */
+	case GgmlType::Q4_1:        return 20u;  /* fp16 d, m + 16 B nibbles */
 	case GgmlType::Q5_0:        return 22u;  /* fp16 d + 4 B qh + 16 B qs */
 	case GgmlType::Q5_1:        return 24u;  /* fp16 d, m + 4 B qh + 16 B qs */
 	case GgmlType::Q8_0:        return 34u;  /* fp16 d + 32 B int8 */
@@ -110,10 +129,18 @@ inline size_t ggml_type_size(GgmlType t)
 	case GgmlType::Q4_K:        return 144u; /* fp16 d, dmin + 12 B scales + 128 B qs */
 	case GgmlType::Q5_K:        return 176u; /* fp16 d, dmin + 12 B scales + 32 B qh + 128 B qs */
 	case GgmlType::Q6_K:        return 210u; /* 128 B ql + 64 B qh + 16 B scales + fp16 d */
+	case GgmlType::IQ2_XXS:     return 66u;  /* fp16 d + 64 B grid indices, signs, and scales */
+	case GgmlType::IQ2_XS:      return 74u;  /* fp16 d + 64 B grid indices and signs + 8 B scales */
 	case GgmlType::IQ3_XXS:     return 98u;  /* fp16 d + 64 B grid indices + 32 B scales and signs */
+	case GgmlType::IQ1_S:       return 50u;  /* fp16 d + 32 B qs + 16 B qh */
 	case GgmlType::IQ4_NL:      return 18u;  /* fp16 d + 16 B nibbles (16-entry non-linear LUT) */
 	case GgmlType::IQ3_S:       return 110u; /* fp16 d + 64 B qs + 8 B qh + 32 B signs + 4 B scales */
+	case GgmlType::IQ2_S:       return 82u;  /* fp16 d + 64 B qs/signs + 8 B qh + 8 B scales */
 	case GgmlType::IQ4_XS:      return 136u; /* fp16 d + u16 scales_h + 4 B scales_l + 128 B nibbles */
+	case GgmlType::IQ1_M:       return 56u;  /* 32 B qs + 16 B qh + 8 B packed scales and fp16 d */
+	case GgmlType::TQ1_0:       return 54u;  /* 48 B base-3 qs + 4 B qh + fp16 d */
+	case GgmlType::TQ2_0:       return 66u;  /* 64 B 2-bit ternary qs + fp16 d */
+	case GgmlType::MXFP4:       return 17u;  /* 1 B E8M0 scale + 16 B split-half E2M1 nibbles */
 	case GgmlType::NVFP4:       return 36u;  /* 4 B UE4M3 scales (one per 16 elements) + 32 B E2M1 nibbles */
 	default:                    return 0u;
 	}
@@ -126,6 +153,7 @@ inline bool ggml_type_supported(GgmlType t)
 	case GgmlType::F16:
 	case GgmlType::BF16:
 	case GgmlType::Q4_0:
+	case GgmlType::Q4_1:
 	case GgmlType::Q5_0:
 	case GgmlType::Q5_1:
 	case GgmlType::Q8_0:
@@ -134,10 +162,18 @@ inline bool ggml_type_supported(GgmlType t)
 	case GgmlType::Q4_K:
 	case GgmlType::Q5_K:
 	case GgmlType::Q6_K:
+	case GgmlType::IQ2_XXS:
+	case GgmlType::IQ2_XS:
 	case GgmlType::IQ3_XXS:
+	case GgmlType::IQ1_S:
 	case GgmlType::IQ4_NL:
 	case GgmlType::IQ3_S:
+	case GgmlType::IQ2_S:
 	case GgmlType::IQ4_XS:
+	case GgmlType::IQ1_M:
+	case GgmlType::TQ1_0:
+	case GgmlType::TQ2_0:
+	case GgmlType::MXFP4:
 	case GgmlType::NVFP4:
 		return true;
 	default:
@@ -157,7 +193,7 @@ inline size_t ggml_row_nbytes(GgmlType t, uint64_t ne0)
 inline constexpr uint32_t kMaxWeightPlanes = 4u;
 
 enum class WeightFormat : uint32_t {
-	GgmlBlock  = 0, /* 1-plane 1D GGML block layout (F32..IQ4_XS, BF16, NVFP4) */
+	GgmlBlock  = 0, /* 1-2 plane 1D GGML block layout (26 types + optional F32 companion .scale plane) */
 	MlxAffine  = 1, /* 3-plane native MLX affine: [0]=U32 weight, [1]=scales, [2]=biases */
 	Fp8Block2D = 2, /* 2-plane native FP8 E4M3FN: [0]=F8E4M3 weights, [1]=Tiled2D/OutputVec/InputVec float scales */
 	Exl3       = 3, /* 3-plane native EXL3: [0]=I16 trellis OpaqueBlob, [1]=suh InputVec, [2]=svh OutputVec/Tiled2D */

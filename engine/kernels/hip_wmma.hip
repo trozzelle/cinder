@@ -229,7 +229,8 @@ __device__ __forceinline__ void wmma_store_c_16x16(float       *dst,
 						   uint32_t     cols_valid,
 						   const float *bias,
 						   const f32x8 &c,
-						   uint32_t     lane)
+						   uint32_t     lane,
+						   float        out_scale = 1.0f)
 {
 #pragma unroll
 	for (uint32_t e = 0u; e < 8u; e++) {
@@ -237,7 +238,7 @@ __device__ __forceinline__ void wmma_store_c_16x16(float       *dst,
 		const uint32_t row = row_base + wmma_c_row(lane, e);
 		if (col < cols_valid && row < rows_valid) {
 			const float bv = (bias != nullptr) ? bias[col] : 0.0f;
-			dst[static_cast<uint64_t>(row) * ld + col] = c[e] + bv;
+			dst[static_cast<uint64_t>(row) * ld + col] = c[e] * out_scale + bv;
 		}
 	}
 }
@@ -502,7 +503,8 @@ __device__ __forceinline__ void hip_wmma_epilogue_store(float       *Y,
 							uint32_t     n0,
 							uint32_t     n_valid,
 							uint32_t     wave,
-							uint32_t     lane)
+							uint32_t     lane,
+							float        out_scale = 1.0f)
 {
 	const uint32_t wm = wave >> 1;
 	const uint32_t wn = wave & 1u;
@@ -512,12 +514,12 @@ __device__ __forceinline__ void hip_wmma_epilogue_store(float       *Y,
 		for (uint32_t fj = 0u; fj < 2u; fj++) {
 			wmma_store_c_16x16(Y, ldy, wm * 32u + fi * 16u, n0 + wn * 32u + fj * 16u,
 					   rows_valid, n_valid,
-					   (has_bias != 0u) ? bias : nullptr, c[fi][fj], lane);
+					   (has_bias != 0u) ? bias : nullptr, c[fi][fj], lane, out_scale);
 		}
 	}
 }
 
-/* Fused SwiGLU epilogue: Out[m][n] = silu(gate[m][n]) * up[m][n] (grouped MoE gate + up). */
+/* Fused SwiGLU epilogue: Out[m][n] = silu(gate[m][n] * g_scale) * (up[m][n] * u_scale) (grouped MoE gate + up). */
 __device__ __forceinline__ void hip_wmma_epilogue_swiglu_store(float       *Out,
 							       uint32_t     ldo,
 							       const f32x8 (&cg)[2][2],
@@ -526,7 +528,9 @@ __device__ __forceinline__ void hip_wmma_epilogue_swiglu_store(float       *Out,
 							       uint32_t     n0,
 							       uint32_t     n_valid,
 							       uint32_t     wave,
-							       uint32_t     lane)
+							       uint32_t     lane,
+							       float        g_scale = 1.0f,
+							       float        u_scale = 1.0f)
 {
 	const uint32_t wm = wave >> 1;
 	const uint32_t wn = wave & 1u;
@@ -538,9 +542,11 @@ __device__ __forceinline__ void hip_wmma_epilogue_swiglu_store(float       *Out,
 			for (uint32_t e = 0u; e < 8u; e++) {
 				const uint32_t col = n0 + wn * 32u + fj * 16u + wmma_c_col(lane, e);
 				const uint32_t row = wm * 32u + fi * 16u + wmma_c_row(lane, e);
-				if (col < n_valid && row < rows_valid)
-					Out[static_cast<uint64_t>(row) * ldo + col] =
-						silu_f32(cg[fi][fj][e]) * cu[fi][fj][e];
+				if (col < n_valid && row < rows_valid) {
+					const float g = cg[fi][fj][e] * g_scale;
+					const float u = cu[fi][fj][e] * u_scale;
+					Out[static_cast<uint64_t>(row) * ldo + col] = silu_f32(g) * u;
+				}
 			}
 		}
 	}
@@ -606,12 +612,14 @@ __device__ __forceinline__ void hip_wmma_gemm_block_lds(T           *sh_A,
 							uint32_t     has_bias,
 							uint32_t     n0,
 							uint32_t     n_valid,
-							const BLoad &load_b)
+							const BLoad &load_b,
+							float        out_scale = 1.0f)
 {
 	hip_wmma_gemm_block_lds_epi<T>(
 		sh_A, sh_B, X, rows_valid, K, load_b,
 		[&](const f32x8 (&c)[2][2], uint32_t wave, uint32_t lane) {
-			hip_wmma_epilogue_store(Y, ldy, bias, has_bias, c, rows_valid, n0, n_valid, wave, lane);
+			hip_wmma_epilogue_store(Y, ldy, bias, has_bias, c, rows_valid, n0, n_valid,
+						wave, lane, out_scale);
 		});
 }
 
@@ -625,12 +633,13 @@ __device__ __forceinline__ void hip_wmma_gemm_block(const float *X,
 						    uint32_t     has_bias,
 						    uint32_t     n0,
 						    uint32_t     n_valid,
-						    const BLoad &load_b)
+						    const BLoad &load_b,
+						    float        out_scale = 1.0f)
 {
 	__shared__ T sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
 	__shared__ T sh_B[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
 	hip_wmma_gemm_block_lds<T>(sh_A, sh_B, X, rows_valid, K, Y, ldy,
-				   bias, has_bias, n0, n_valid, load_b);
+				   bias, has_bias, n0, n_valid, load_b, out_scale);
 }
 
 /* As hip_wmma_gemm_block, with a caller epilogue: epi(c, wave, lane) consumes the raw accumulators. */
@@ -698,7 +707,9 @@ __device__ __forceinline__ void hip_wmma_gemm2_swiglu_block_lds(T           *sh_
 								uint32_t     n0,
 								uint32_t     n_valid,
 								const GLoad &load_g,
-								const ULoad &load_u)
+								const ULoad &load_u,
+								float        g_scale = 1.0f,
+								float        u_scale = 1.0f)
 {
 	const uint32_t tid  = threadIdx.x;
 	const uint32_t wave = tid >> 5;
@@ -708,7 +719,8 @@ __device__ __forceinline__ void hip_wmma_gemm2_swiglu_block_lds(T           *sh_
 	f32x8 cu[2][2];
 	hip_wmma_gemm2_accum_lds<T>(sh_A, sh_Bg, sh_Bu, X, rows_valid, K, load_g, load_u,
 				    cg, cu, tid, wave, lane);
-	hip_wmma_epilogue_swiglu_store(Out, ldo, cg, cu, rows_valid, n0, n_valid, wave, lane);
+	hip_wmma_epilogue_swiglu_store(Out, ldo, cg, cu, rows_valid, n0, n_valid, wave, lane,
+				       g_scale, u_scale);
 }
 
 template <typename T, typename GLoad, typename ULoad>
@@ -720,13 +732,15 @@ __device__ __forceinline__ void hip_wmma_gemm2_swiglu_block(const float *X,
 							    uint32_t     n0,
 							    uint32_t     n_valid,
 							    const GLoad &load_g,
-							    const ULoad &load_u)
+							    const ULoad &load_u,
+							    float        g_scale = 1.0f,
+							    float        u_scale = 1.0f)
 {
 	__shared__ T sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
 	__shared__ T sh_Bg[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
 	__shared__ T sh_Bu[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
 	hip_wmma_gemm2_swiglu_block_lds<T>(sh_A, sh_Bg, sh_Bu, X, rows_valid, K, Out, ldo,
-					   n0, n_valid, load_g, load_u);
+					   n0, n_valid, load_g, load_u, g_scale, u_scale);
 }
 
 /*

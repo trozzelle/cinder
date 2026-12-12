@@ -89,7 +89,8 @@ inline void metal_mpp_gemm_store(threadgroup T        *sh_A,
 				 uint                  has_bias,
 				 uint                  n0,
 				 uint                  R,
-				 uint                  tid)
+				 uint                  tid,
+				 float                 out_scale = 1.0f)
 {
 	using tile_t = tensor<threadgroup T, extents<int32_t, 32, 64>, tensor_inline>;
 	constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
@@ -123,7 +124,7 @@ inline void metal_mpp_gemm_store(threadgroup T        *sh_A,
 			const uint m   = m0 + uint(idx[1]);
 			if (m < M && n < R)
 				Y[ulong(m) * ulong(R) + ulong(n)] =
-					cT[i] + ((has_bias != 0u) ? bias[n] : 0.0f);
+					cT[i] * out_scale + ((has_bias != 0u) ? bias[n] : 0.0f);
 		}
 	}
 }
@@ -192,9 +193,11 @@ inline void metal_mpp_gemm_pair_exec(threadgroup T          *sh_A,
 
 struct MetalMppSwigluEpilogue {
 	device float *Y;
+	float         g_scale;
+	float         u_scale;
 	inline void store(ulong off, float g, float u) const
 	{
-		Y[off] = silu_f32(g) * u;
+		Y[off] = silu_f32(g * g_scale) * (u * u_scale);
 	}
 };
 
@@ -236,9 +239,11 @@ inline void metal_mpp_gemm_swiglu_store(threadgroup T          *sh_A,
 					device float           *Y,
 					uint                    n0,
 					uint                    R,
-					uint                    tid)
+					uint                    tid,
+					float                   g_scale = 1.0f,
+					float                   u_scale = 1.0f)
 {
-	MetalMppSwigluEpilogue ep{Y};
+	MetalMppSwigluEpilogue ep{Y, g_scale, u_scale};
 	metal_mpp_gemm_pair_exec<T>(sh_A, sh_Bg, sh_Bu, X, m0, M, K, gate, up, ep, n0, R, tid);
 }
 

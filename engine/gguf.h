@@ -100,6 +100,11 @@ public:
 			       size_t *out_nbytes,
 			       std::string *err = nullptr) const override;
 
+	int materialize_bundle(const TensorView &tv,
+			       std::vector<std::vector<uint8_t>> &plane_scratch,
+			       WeightBundle &out,
+			       std::string *err = nullptr) const override;
+
 private:
 	struct ShardMapping {
 		int      fd     = -1;
@@ -115,10 +120,12 @@ private:
 	std::unordered_map<std::string, GgufMetaEntry> meta_;
 	std::vector<TensorView>                        tensors_;
 	std::unordered_map<std::string, size_t>        tensor_index_;
+	std::unordered_map<std::string, size_t>        scale_companion_index_;
 
 	int open_single_shard(const std::string &path,
 			      bool load_metadata,
 			      std::string *err);
+	int link_scale_companions(std::string *err);
 };
 
 } /* namespace cinder */

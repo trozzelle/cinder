@@ -64,8 +64,70 @@ bool plane_row_bounds_ok(const WeightPlane &pl,
 }
 
 /* -------------------------------------------------------------------------- */
-/* Built-in handler 1: WeightFormat::GgmlBlock (1-plane 1D GGML row blocks)   */
+/* Built-in handler 1: WeightFormat::GgmlBlock (1-2 plane 1D GGML row blocks) */
 /* -------------------------------------------------------------------------- */
+
+int ggml_validate_scale_plane(const WeightBundle &b,
+			      uint64_t expected_experts,
+			      bool is_expert)
+{
+	if ((b.format_flags & ~kGgmlKnownFlagsMask) != 0u)
+		return -EINVAL;
+	const bool has_s = ggml_has_global_scale(b.format_flags);
+	const uint32_t expected_planes = has_s ? 2u : 1u;
+	if (b.n_planes != expected_planes)
+		return -EINVAL;
+	if (!has_s)
+		return 0;
+
+	const WeightPlane &sp = b.planes[1];
+	if (sp.dtype != PlaneDtype::F32 ||
+	    sp.layout != PlaneLayout::InputVec ||
+	    sp.row_bytes != 0u ||
+	    sp.tile_row_phase != 0u)
+		return -EINVAL;
+
+	uint64_t count = 1u;
+	if (!is_expert) {
+		if (sp.nbytes != 4u || sp.expert_stride != 0u)
+			return -EINVAL;
+	} else {
+		if (sp.expert_stride == 0u) {
+			if (sp.nbytes != 4u)
+				return -EINVAL;
+			count = 1u;
+		} else if (sp.expert_stride == 4u) {
+			uint64_t need = 0u;
+			if (!checked_mul_u64(expected_experts, 4u, need) || sp.nbytes != need)
+				return -EINVAL;
+			count = expected_experts;
+		} else {
+			return -EINVAL;
+		}
+	}
+
+	if (b.materialized) {
+		if (!sp.data)
+			return -EINVAL;
+		for (uint64_t i = 0u; i < count; i++) {
+			const float v = read_plane_scalar_f32(sp.data, PlaneDtype::F32,
+							      static_cast<size_t>(i));
+			if (!std::isfinite(v))
+				return -EINVAL;
+		}
+	}
+	return 0;
+}
+
+inline float ggml_read_global_scale(const WeightBundle &b)
+{
+	if (!ggml_has_global_scale(b.format_flags))
+		return 1.0f;
+	if (b.n_planes < 2u || !b.planes[1].data || b.planes[1].nbytes < 4u ||
+	    b.planes[1].dtype != PlaneDtype::F32)
+		return 0.0f;
+	return read_plane_scalar_f32(b.planes[1].data, PlaneDtype::F32, 0u);
+}
 
 int ggml_validate_matrix(const TensorView &tv,
 			 uint64_t expected_in,
@@ -82,14 +144,14 @@ int ggml_validate_matrix(const TensorView &tv,
 		return -EINVAL;
 
 	if (tv.bundle.n_planes > 0u) {
-		if (tv.bundle.format != WeightFormat::GgmlBlock || tv.bundle.n_planes != 1u ||
+		if (tv.bundle.format != WeightFormat::GgmlBlock ||
 		    tv.bundle.planes[0].layout != PlaneLayout::RowMajor ||
 		    tv.bundle.planes[0].row_bytes != row_bytes ||
 		    total_bytes > tv.bundle.planes[0].nbytes)
 			return -EINVAL;
 		if (tv.bundle.materialized && !tv.bundle.planes[0].data)
 			return -EINVAL;
-		return 0;
+		return ggml_validate_scale_plane(tv.bundle, 1u, /*is_expert=*/false);
 	}
 	if (!tv.data || total_bytes > tv.nbytes)
 		return -EINVAL;
@@ -116,7 +178,7 @@ int ggml_validate_expert(const TensorView &tv,
 		return -EINVAL;
 
 	if (tv.bundle.n_planes > 0u) {
-		if (tv.bundle.format != WeightFormat::GgmlBlock || tv.bundle.n_planes != 1u ||
+		if (tv.bundle.format != WeightFormat::GgmlBlock ||
 		    tv.bundle.planes[0].layout != PlaneLayout::RowMajor ||
 		    tv.bundle.planes[0].row_bytes != row_bytes ||
 		    tv.bundle.planes[0].expert_stride != exp_bytes ||
@@ -124,7 +186,7 @@ int ggml_validate_expert(const TensorView &tv,
 			return -EINVAL;
 		if (tv.bundle.materialized && !tv.bundle.planes[0].data)
 			return -EINVAL;
-		return 0;
+		return ggml_validate_scale_plane(tv.bundle, expected_experts, /*is_expert=*/true);
 	}
 	if (!tv.data || total_bytes > tv.nbytes)
 		return -EINVAL;
@@ -137,8 +199,8 @@ int ggml_slice_rows(const TensorView &mat,
 		    TensorView &out)
 {
 	const WeightBundle b = weight_bundle_from_tensor_view(mat);
-	if (b.format != WeightFormat::GgmlBlock || !b.materialized ||
-	    b.n_planes != 1u || !b.planes[0].data)
+	if (b.format != WeightFormat::GgmlBlock || !b.materialized || !b.planes[0].data ||
+	    ggml_validate_scale_plane(b, 1u, /*is_expert=*/false) != 0)
 		return -EINVAL;
 	if (mat.ndims < 2u || row_off > mat.dims[1] || n_rows > mat.dims[1] - row_off)
 		return -EINVAL;
@@ -176,10 +238,10 @@ int ggml_slice_expert(const TensorView &t3d,
 		      TensorView &out)
 {
 	const WeightBundle b = weight_bundle_from_tensor_view(t3d);
-	if (b.format != WeightFormat::GgmlBlock || !b.materialized ||
-	    b.n_planes != 1u || !b.planes[0].data)
-		return -EINVAL;
 	if (t3d.ndims < 3u || expert_idx >= t3d.dims[2])
+		return -EINVAL;
+	if (b.format != WeightFormat::GgmlBlock || !b.materialized || !b.planes[0].data ||
+	    ggml_validate_scale_plane(b, t3d.dims[2], /*is_expert=*/true) != 0)
 		return -EINVAL;
 	const uint64_t R    = t3d.dims[1];
 	const uint64_t rows = (n_rows > 0u) ? n_rows : R;
@@ -215,6 +277,16 @@ int ggml_slice_expert(const TensorView &t3d,
 	res.bundle.planes[0].data          = res.data;
 	res.bundle.planes[0].nbytes        = res.nbytes;
 	res.bundle.planes[0].expert_stride = static_cast<uint64_t>(res.nbytes);
+	if (ggml_has_global_scale(b.format_flags)) {
+		const uint64_t s_off = (b.planes[1].expert_stride > 0u)
+					       ? static_cast<uint64_t>(expert_idx) * b.planes[1].expert_stride
+					       : 0u;
+		if (s_off + 4u > b.planes[1].nbytes)
+			return -EINVAL;
+		res.bundle.planes[1].data          = b.planes[1].data + static_cast<size_t>(s_off);
+		res.bundle.planes[1].nbytes        = 4u;
+		res.bundle.planes[1].expert_stride = 0u;
+	}
 	out = std::move(res);
 	return 0;
 }
@@ -235,13 +307,18 @@ void ggml_dequant_row(const WeightBundle &b,
 		return;
 	}
 	dequantize_row(b.ggml_type, b.planes[0].data + row_off, ne0, out);
+	if (ggml_has_global_scale(b.format_flags)) {
+		const float gs = ggml_read_global_scale(b);
+		for (uint64_t i = 0u; i < ne0; i++)
+			out[i] *= gs;
+	}
 }
 
 /*
- * Q2_K / Q3_K / IQ3_XXS / IQ3_S / IQ4_XS rows: decode one 256-element
- * super-block at a time and dot it with the matching activations.
- * dequantize_row() stays the single source of truth for their layouts, so
- * dot_weight_row() == dot(dequant_weight_row(), x) by construction.
+ * Super-block rows (256-element blocks: Q2_K, Q3_K, IQ2_*, IQ3_*, IQ1_*, IQ4_XS,
+ * TQ1_0, TQ2_0): decode one 256-element super-block at a time and dot it with
+ * the matching activations. dequantize_row() stays the single source of truth
+ * for their layouts, so dot_weight_row() == dot(dequant_weight_row(), x).
  */
 float dot_super_block_row(GgmlType type, const uint8_t *row_ptr, uint64_t ne0, const float *x)
 {
@@ -261,24 +338,14 @@ float dot_super_block_row(GgmlType type, const uint8_t *row_ptr, uint64_t ne0, c
 	return sum;
 }
 
-float ggml_dot_row(const WeightBundle &b,
-		   uint64_t row_idx,
-		   const float *x,
-		   uint64_t ne0)
+float ggml_dot_row_raw(GgmlType type,
+		       const uint8_t *row_ptr,
+		       const float *x,
+		       uint64_t ne0)
 {
-	if (!x || ne0 == 0u)
-		return 0.0f;
-	const size_t need = ggml_row_nbytes(b.ggml_type, ne0);
-	size_t row_off = 0u;
-	if (b.format != WeightFormat::GgmlBlock || !b.materialized ||
-	    b.n_planes < 1u || need == 0u ||
-	    !plane_row_bounds_ok(b.planes[0], row_idx, need, row_off))
-		return 0.0f;
-
-	const uint8_t *row_ptr = b.planes[0].data + row_off;
 	float sum = 0.0f;
-
-	switch (b.ggml_type) {
+	switch (type) {
+	/* cases below */
 	case GgmlType::F32: {
 		for (uint64_t i = 0; i < ne0; i++) {
 			float w = 0.0f;
@@ -523,16 +590,79 @@ float ggml_dot_row(const WeightBundle &b,
 		return sum;
 	}
 
+	case GgmlType::Q4_1: {
+		const uint64_t nb = ne0 / 32u;
+		for (uint64_t blk_i = 0; blk_i < nb; blk_i++) {
+			const uint8_t *blk = row_ptr + blk_i * 20u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const float m = f16_to_f32(read_u16_le(blk + 2u));
+			const uint8_t *qs = blk + 4u;
+			const float *xb = x + blk_i * 32u;
+			float bsum = 0.0f;
+			float xsum = 0.0f;
+			for (int l = 0; l < 16; l++) {
+				const float x0 = xb[l];
+				const float x1 = xb[l + 16];
+				bsum += x0 * static_cast<float>(qs[l] & 0x0Fu);
+				bsum += x1 * static_cast<float>(qs[l] >> 4);
+				xsum += x0 + x1;
+			}
+			sum += d * bsum + m * xsum;
+		}
+		return sum;
+	}
+
+	case GgmlType::MXFP4: {
+		const uint64_t nb = ne0 / 32u;
+		for (uint64_t blk_i = 0; blk_i < nb; blk_i++) {
+			const uint8_t *blk = row_ptr + blk_i * 17u;
+			const float d = ggml_e8m0_to_fp32_half(blk[0]);
+			const uint8_t *qs = blk + 1u;
+			const float *xb = x + blk_i * 32u;
+			float bsum = 0.0f;
+			for (int l = 0; l < 16; l++) {
+				bsum += xb[l]      * static_cast<float>(kvalues_nvfp4[qs[l] & 0x0Fu]);
+				bsum += xb[l + 16] * static_cast<float>(kvalues_nvfp4[qs[l] >> 4]);
+			}
+			sum += d * bsum;
+		}
+		return sum;
+	}
+
 	case GgmlType::Q2_K:
 	case GgmlType::Q3_K:
+	case GgmlType::IQ2_XXS:
+	case GgmlType::IQ2_XS:
 	case GgmlType::IQ3_XXS:
+	case GgmlType::IQ1_S:
 	case GgmlType::IQ3_S:
+	case GgmlType::IQ2_S:
 	case GgmlType::IQ4_XS:
-		return dot_super_block_row(b.ggml_type, row_ptr, ne0, x);
+	case GgmlType::IQ1_M:
+	case GgmlType::TQ1_0:
+	case GgmlType::TQ2_0:
+		return dot_super_block_row(type, row_ptr, ne0, x);
 
 	default:
 		return 0.0f;
 	}
+}
+
+float ggml_dot_row(const WeightBundle &b,
+		   uint64_t row_idx,
+		   const float *x,
+		   uint64_t ne0)
+{
+	if (!x || ne0 == 0u)
+		return 0.0f;
+	const size_t need = ggml_row_nbytes(b.ggml_type, ne0);
+	size_t row_off = 0u;
+	if (b.format != WeightFormat::GgmlBlock || !b.materialized ||
+	    b.n_planes < 1u || need == 0u ||
+	    !plane_row_bounds_ok(b.planes[0], row_idx, need, row_off))
+		return 0.0f;
+	const float raw = ggml_dot_row_raw(b.ggml_type, b.planes[0].data + row_off, x, ne0);
+	return raw * ggml_read_global_scale(b);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1459,6 +1589,29 @@ int load_weight_f32(const TensorView *tv, std::vector<float> &out)
 		if (rb == 0u || !checked_mul_u64(nrows, static_cast<uint64_t>(rb), need) ||
 		    need > wb.planes[0].nbytes || !wb.planes[0].data)
 			return -EINVAL;
+		if (ggml_has_global_scale(wb.format_flags)) {
+			if (tv->ndims == 3u) {
+				if (ggml_validate_expert(*tv, ne0, tv->dims[1], tv->dims[2]) != 0)
+					return -EINVAL;
+				out.resize(static_cast<size_t>(nelements));
+				const uint64_t R = tv->dims[1];
+				const uint32_t E = static_cast<uint32_t>(tv->dims[2]);
+				for (uint32_t e = 0u; e < E; e++) {
+					TensorView exp_tv{};
+					int rc = ggml_slice_expert(*tv, e, 0u, R, exp_tv);
+					if (rc != 0)
+						return rc;
+					float *dst = out.data() + static_cast<size_t>(e) * static_cast<size_t>(R * ne0);
+					for (uint64_t r = 0u; r < R; r++)
+						ggml_dequant_row(exp_tv.bundle, r, ne0, dst + r * ne0);
+				}
+				return 0;
+			}
+			if (ggml_validate_scale_plane(wb, 1u, /*is_expert=*/false) != 0)
+				return -EINVAL;
+		} else if (wb.n_planes != 1u || wb.format_flags != 0u) {
+			return -EINVAL;
+		}
 	} else if (wb.format == WeightFormat::MlxAffine) {
 		if (!mlx_bundle_geometry_valid(wb, ne0, nrows, true))
 			return -EINVAL;

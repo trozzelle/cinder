@@ -815,8 +815,8 @@ void test_corrupt_and_truncated_gguf()
 		b.add_u32("llama.feed_forward_length", 512);
 		b.add_u32("llama.attention.head_count", 4);
 		b.add_tensor("token_embd.weight", cinder::GgmlType::F16, {256, 16});
-		/* Q4_1 (raw_type=3): block_size=32, type_size=20 -> 8 blocks per 256-wide row */
-		b.add_raw_tensor("blk.0.attn_q.weight", 3u, {256, 256}, 160u, 0x77);
+		/* Q8_1 (raw_type=9): block_size=32, type_size=36 -> 8 blocks per 256-wide row */
+		b.add_raw_tensor("blk.0.attn_q.weight", 9u, {256, 256}, 288u, 0x77);
 		TempFile tf;
 		CHECK(tf.write_all(b.build()));
 		CHECK_EQ(gguf.open(tf.path, &err), 0);
@@ -2241,10 +2241,9 @@ void test_nvfp4_gguf_tensor_parse()
 	CHECK_EQ(static_cast<uint32_t>(up->type), 40u);
 	CHECK_EQ(up->nbytes, static_cast<size_t>(36 * 3));
 
-	/* NVFP4 scale companions are only applied by the inkling2_loop loader. */
+	/* General GGUF NVFP4 (without unhandled companions) is now accepted on all architectures. */
 	cinder::ModelConfig cfg;
-	CHECK_EQ(gguf.parse_model_config(cfg, &err), -ENOTSUP);
-	CHECK(err.find("NVFP4") != std::string::npos);
+	CHECK_EQ(gguf.parse_model_config(cfg, &err), 0);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2809,9 +2808,8 @@ void test_kiq_type_contract()
 		CHECK_EQ(cinder::ggml_row_nbytes(t.type, 384), static_cast<size_t>(0));
 	}
 
-	/* Neighbouring upstream IDs without a codec must stay unsupported:
-	 * Q4_1, Q8_1, Q8_K, IQ2_XXS, IQ2_XS, IQ1_S, IQ2_S, IQ1_M, TQ1_0, TQ2_0, MXFP4. */
-	const uint32_t unsupported[] = {3u, 9u, 15u, 16u, 17u, 19u, 22u, 29u, 34u, 35u, 39u};
+	/* Neighbouring upstream IDs without a codec must stay unsupported: Q8_1 (9), Q8_K (15). */
+	const uint32_t unsupported[] = {9u, 15u};
 	for (uint32_t raw : unsupported)
 		CHECK(!cinder::ggml_type_supported(static_cast<cinder::GgmlType>(raw)));
 }
@@ -3642,6 +3640,447 @@ void test_inkling2_chat_format()
 	}
 }
 
+void test_gguf_9_new_quants_and_golden_hashes()
+{
+	struct Case {
+		cinder::GgmlType type;
+		uint32_t         raw_id;
+		uint32_t         bs;
+		size_t           ts;
+		uint64_t         expected_hash;
+	};
+	const Case cases[] = {
+		{cinder::GgmlType::Q4_1,    3u,  32u,  20u, 0xa2feec3b5b38cfe6ull},
+		{cinder::GgmlType::MXFP4,   39u, 32u,  17u, 0x2829363bb845d969ull},
+		{cinder::GgmlType::IQ2_XXS, 16u, 256u, 66u, 0x918ec303b5a67638ull},
+		{cinder::GgmlType::IQ2_XS,  17u, 256u, 74u, 0x336dd9e975184d00ull},
+		{cinder::GgmlType::IQ2_S,   22u, 256u, 82u, 0x3527c9acc42aacf6ull},
+		{cinder::GgmlType::IQ1_S,   19u, 256u, 50u, 0xfac83b79e3380e33ull},
+		{cinder::GgmlType::IQ1_M,   29u, 256u, 56u, 0x0c49c81bfbef1bb5ull},
+		{cinder::GgmlType::TQ1_0,   34u, 256u, 54u, 0x7b280de4a1ad15c8ull},
+		{cinder::GgmlType::TQ2_0,   35u, 256u, 66u, 0x351d4afb5ef90625ull},
+	};
+
+	/* Verify E8M0 half-scale helper boundaries. */
+	CHECK(cinder::ggml_e8m0_to_fp32_half(0u) == std::ldexp(1.0f, -128));
+	CHECK(cinder::ggml_e8m0_to_fp32_half(1u) == std::ldexp(1.0f, -127));
+	CHECK(cinder::ggml_e8m0_to_fp32_half(2u) == std::ldexp(1.0f, -126));
+	CHECK(cinder::ggml_e8m0_to_fp32_half(127u) == 0.5f);
+	CHECK(cinder::ggml_e8m0_to_fp32_half(128u) == 1.0f);
+
+	const uint16_t kScales[] = {0x3800u, 0xbc00u, 0x3555u, 0x3c00u, 0xb200u, 0x3e00u, 0x2c00u, 0x3a00u};
+	constexpr uint32_t kNe0 = 512u;
+	std::vector<float> x(kNe0);
+	for (uint32_t i = 0u; i < kNe0; i++)
+		x[i] = 0.01f * static_cast<float>(static_cast<int>(i % 19u) - 9);
+
+	for (size_t ci = 0u; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+		const Case &c = cases[ci];
+		CHECK_EQ(static_cast<uint32_t>(c.type), c.raw_id);
+		CHECK(cinder::ggml_type_supported(c.type));
+		CHECK_EQ(cinder::ggml_block_size(c.type), c.bs);
+		CHECK_EQ(cinder::ggml_type_size(c.type), c.ts);
+		CHECK_EQ(cinder::ggml_row_nbytes(c.type, kNe0), (kNe0 / c.bs) * c.ts);
+		CHECK_EQ(cinder::ggml_row_nbytes(c.type, c.bs + 1u), 0u);
+
+		const uint32_t nb = kNe0 / c.bs;
+		std::vector<uint8_t> bytes(nb * c.ts);
+		uint64_t rng = (0xC1D300u + static_cast<uint64_t>(c.type)) ^ 0x9e3779b97f4a7c15ull;
+		for (size_t i = 0u; i < bytes.size(); i++) {
+			rng ^= rng >> 12;
+			rng ^= rng << 25;
+			rng ^= rng >> 27;
+			bytes[i] = static_cast<uint8_t>((rng * 0x2545f4914f6cdd1dull) >> 56);
+		}
+		for (uint32_t b = 0u; b < nb; b++) {
+			uint8_t *blk = bytes.data() + b * c.ts;
+			const uint16_t d = kScales[(b + ci) % 8u];
+			const uint16_t m = kScales[(b + ci + 3u) % 8u];
+			if (c.type == cinder::GgmlType::Q4_1) {
+				cinder::write_u16_le(blk + 0u, d);
+				cinder::write_u16_le(blk + 2u, m);
+			} else if (c.type == cinder::GgmlType::MXFP4) {
+				static const uint8_t exps[8] = {0u, 1u, 2u, 120u, 127u, 128u, 132u, 200u};
+				blk[0] = exps[b % 8u];
+			} else if (c.type == cinder::GgmlType::TQ1_0) {
+				cinder::write_u16_le(blk + 52u, d);
+			} else if (c.type == cinder::GgmlType::TQ2_0) {
+				cinder::write_u16_le(blk + 64u, d);
+			} else if (c.type == cinder::GgmlType::IQ1_M) {
+				for (int k = 0; k < 4; k++) {
+					uint16_t sw = cinder::read_u16_le(blk + 48u + 2u * k);
+					sw = static_cast<uint16_t>((sw & 0x0FFFu) | (((d >> (4 * k)) & 0xFu) << 12));
+					cinder::write_u16_le(blk + 48u + 2u * k, sw);
+				}
+			} else {
+				cinder::write_u16_le(blk + 0u, d);
+			}
+		}
+
+		std::vector<float> out(kNe0, 0.0f);
+		cinder::dequantize_row(c.type, bytes.data(), kNe0, out.data());
+		const uint64_t got_hash = kiq_fnv1a64(reinterpret_cast<const uint8_t *>(out.data()),
+						      out.size() * sizeof(float));
+		CHECK_EQ(got_hash, c.expected_hash);
+
+		/* Verify dot_weight_row matches dot(dequant_weight_row, x), unscaled and scaled. */
+		cinder::TensorView tv{};
+		tv.name   = "w";
+		tv.format = cinder::WeightFormat::GgmlBlock;
+		tv.type   = c.type;
+		tv.ndims  = 2u;
+		tv.dims[0] = kNe0;
+		tv.dims[1] = 1u;
+		tv.data   = bytes.data();
+		tv.nbytes = bytes.size();
+		cinder::WeightBundle wb = cinder::weight_bundle_from_tensor_view(tv);
+		float ref_dot = 0.0f;
+		for (uint32_t i = 0u; i < kNe0; i++)
+			ref_dot += out[i] * x[i];
+		const float got_dot = cinder::dot_weight_row(wb, 0u, x.data(), kNe0);
+		const float tol = 1e-4f * std::max(1.0f, std::fabs(ref_dot));
+		CHECK(std::fabs(got_dot - ref_dot) <= tol);
+
+		/* Attach 2-plane global scale and verify both dequant_weight_row and dot_weight_row. */
+		const float gscale = 0.000125f;
+		uint8_t sbytes[4];
+		std::memcpy(sbytes, &gscale, 4u);
+		wb.n_planes     = 2u;
+		wb.format_flags = cinder::kGgmlFlagHasGlobalScale;
+		wb.planes[1].data          = sbytes;
+		wb.planes[1].nbytes        = 4u;
+		wb.planes[1].dtype         = cinder::PlaneDtype::F32;
+		wb.planes[1].layout        = cinder::PlaneLayout::InputVec;
+		wb.planes[1].row_bytes     = 0u;
+		wb.planes[1].expert_stride = 0u;
+		tv.bundle = wb;
+		CHECK_EQ(cinder::validate_weight_matrix(&tv, kNe0, 1u), 0);
+		std::vector<float> sout(kNe0, 0.0f);
+		cinder::dequant_weight_row(wb, 0u, kNe0, sout.data());
+		for (uint32_t i = 0u; i < kNe0; i++)
+			CHECK(std::fabs(sout[i] - out[i] * gscale) <= 1e-6f * std::max(1.0f, std::fabs(out[i] * gscale)));
+		const float sdot = cinder::dot_weight_row(wb, 0u, x.data(), kNe0);
+		CHECK(std::fabs(sdot - ref_dot * gscale) <= 1e-4f * std::max(1e-6f, std::fabs(ref_dot * gscale)));
+	}
+}
+
+void test_gguf_companion_scale_and_input_scale()
+{
+	/* 1. 2-plane GgmlBlock validation, row slicing, and 3D expert slicing (per-expert + shared). */
+	{
+		constexpr uint64_t K = 64u, R = 4u, E = 3u;
+		const size_t rb = cinder::ggml_row_nbytes(cinder::GgmlType::NVFP4, K);
+		std::vector<uint8_t> raw(rb * R * E, 0u);
+		for (size_t i = 0u; i < raw.size(); i++)
+			raw[i] = static_cast<uint8_t>((i * 17u + 3u) & 0x3Fu);
+		const float escales[E] = {0.25f, -0.5f, 0.00025f};
+
+		cinder::TensorView t3d{};
+		t3d.name   = "blk.0.ffn_gate_exps.weight";
+		t3d.format = cinder::WeightFormat::GgmlBlock;
+		t3d.type   = cinder::GgmlType::NVFP4;
+		t3d.ndims  = 3u;
+		t3d.dims[0] = K;
+		t3d.dims[1] = R;
+		t3d.dims[2] = E;
+		t3d.data   = raw.data();
+		t3d.nbytes = raw.size();
+		t3d.bundle = cinder::weight_bundle_from_tensor_view(t3d);
+		t3d.bundle.n_planes                = 2u;
+		t3d.bundle.format_flags            = cinder::kGgmlFlagHasGlobalScale;
+		t3d.bundle.planes[1].data          = reinterpret_cast<const uint8_t *>(escales);
+		t3d.bundle.planes[1].nbytes        = sizeof(escales);
+		t3d.bundle.planes[1].dtype         = cinder::PlaneDtype::F32;
+		t3d.bundle.planes[1].layout        = cinder::PlaneLayout::InputVec;
+		t3d.bundle.planes[1].expert_stride = 4u;
+
+		CHECK_EQ(cinder::validate_weight_expert(&t3d, K, R, E), 0);
+		CHECK_EQ(t3d.total_nbytes(), static_cast<uint64_t>(raw.size() + sizeof(escales)));
+
+		/* Malformed plane 1 variants must fail validation. */
+		cinder::TensorView bad = t3d;
+		bad.bundle.format_flags = 0u; /* n_planes==2 without flag */
+		CHECK_EQ(cinder::validate_weight_expert(&bad, K, R, E), -EINVAL);
+		bad = t3d;
+		bad.bundle.format_flags = 1u << 7; /* unknown flag */
+		CHECK_EQ(cinder::validate_weight_expert(&bad, K, R, E), -EINVAL);
+		bad = t3d;
+		bad.bundle.planes[1].layout = cinder::PlaneLayout::RowMajor;
+		CHECK_EQ(cinder::validate_weight_expert(&bad, K, R, E), -EINVAL);
+		const float nan_s[E] = {1.0f, std::numeric_limits<float>::quiet_NaN(), 1.0f};
+		bad = t3d;
+		bad.bundle.planes[1].data = reinterpret_cast<const uint8_t *>(nan_s);
+		CHECK_EQ(cinder::validate_weight_expert(&bad, K, R, E), -EINVAL);
+
+		/* Expert slice + row slice preserve exact per-expert scale. */
+		cinder::TensorView exp1{};
+		CHECK_EQ(cinder::slice_weight_expert_2d(t3d, 1u, 1u, 2u, exp1), 0);
+		CHECK_EQ(exp1.bundle.n_planes, 2u);
+		CHECK_EQ(exp1.bundle.planes[1].nbytes, 4u);
+		CHECK_EQ(exp1.bundle.planes[1].expert_stride, 0u);
+		float got_s = 0.0f;
+		std::memcpy(&got_s, exp1.bundle.planes[1].data, 4u);
+		CHECK(got_s == escales[1]);
+
+		cinder::TensorView sub{};
+		CHECK_EQ(cinder::slice_weight_rows(exp1, 1u, 1u, sub), 0);
+		CHECK_EQ(sub.bundle.n_planes, 2u);
+		std::memcpy(&got_s, sub.bundle.planes[1].data, 4u);
+		CHECK(got_s == escales[1]);
+
+		/* load_weight_f32 on scaled 3D expert stack applies each expert's distinct scale. */
+		std::vector<float> full_f32;
+		CHECK_EQ(cinder::load_weight_f32(&t3d, full_f32), 0);
+		CHECK_EQ(full_f32.size(), static_cast<size_t>(K * R * E));
+		std::vector<float> row_ref(K, 0.0f);
+		cinder::dequant_weight_row(exp1.bundle, 0u, K, row_ref.data());
+		for (uint64_t i = 0u; i < K; i++)
+			CHECK(full_f32[(1u * R + 1u) * K + i] == row_ref[i]);
+	}
+
+	/* 2. Synthetic Llama GGUF with NVFP4 + F32 .scale + F16 .scale + valid .input_scale. */
+	{
+		GgufBuilder b;
+		b.add_string("general.architecture", "llama");
+		b.add_u32("llama.block_count", 1u);
+		b.add_u32("llama.embedding_length", 64u);
+		b.add_u32("llama.feed_forward_length", 64u);
+		b.add_u32("llama.attention.head_count", 2u);
+		b.add_u32("llama.attention.head_count_kv", 2u);
+		b.add_u32("llama.context_length", 32u);
+		b.add_f32("llama.attention.layer_norm_rms_epsilon", 1e-5f);
+
+		std::vector<uint8_t> nv_w(36u * 64u, 0x24u);
+		for (size_t i = 0u; i < 64u; i++) {
+			nv_w[i * 36u + 0u] = 0x38u;
+			nv_w[i * 36u + 1u] = 0x38u;
+			nv_w[i * 36u + 2u] = 0x38u;
+			nv_w[i * 36u + 3u] = 0x38u;
+		}
+		const float f32_scale = 0.25f;
+		std::vector<uint8_t> f32_scale_bytes(4u);
+		std::memcpy(f32_scale_bytes.data(), &f32_scale, 4u);
+
+		const uint16_t f16_scale = cinder::f32_to_f16(0.5f);
+		std::vector<uint8_t> f16_scale_bytes(2u);
+		cinder::write_u16_le(f16_scale_bytes.data(), f16_scale);
+
+		const float in_scale = 12.5f;
+		std::vector<uint8_t> in_scale_bytes(4u);
+		std::memcpy(in_scale_bytes.data(), &in_scale, 4u);
+
+		b.add_tensor_bytes("token_embd.weight", cinder::GgmlType::F32, {64u, 8u},
+				   std::vector<uint8_t>(64u * 8u * 4u, 0u));
+		b.add_tensor_bytes("blk.0.attn_q.weight", cinder::GgmlType::NVFP4, {64u, 64u}, nv_w);
+		b.add_tensor_bytes("blk.0.attn_q.scale", cinder::GgmlType::F32, {1u}, f32_scale_bytes);
+		b.add_tensor_bytes("blk.0.attn_q.input_scale", cinder::GgmlType::F32, {1u}, in_scale_bytes);
+		b.add_tensor_bytes("blk.0.attn_k.weight", cinder::GgmlType::NVFP4, {64u, 64u}, nv_w);
+		b.add_tensor_bytes("blk.0.attn_k.scale", cinder::GgmlType::F16, {1u}, f16_scale_bytes);
+
+		/* Also verify per_layer_token_embd.weight keeps its architectural scale unattached. */
+		b.add_tensor_bytes("per_layer_token_embd.weight", cinder::GgmlType::NVFP4, {64u, 8u},
+				   std::vector<uint8_t>(36u * 8u, 0x24u));
+		b.add_tensor_bytes("per_layer_token_embd.scale", cinder::GgmlType::F32, {1u}, f32_scale_bytes);
+
+		TempFile tf;
+		CHECK(tf.write_all(b.build()));
+		cinder::GgufFile gguf;
+		std::string err;
+		CHECK_EQ(gguf.open(tf.path, &err), 0);
+		cinder::ModelConfig cfg;
+		CHECK_EQ(gguf.parse_model_config(cfg, &err), 0);
+
+		const cinder::TensorView *wq = gguf.find_tensor("blk.0.attn_q.weight");
+		CHECK(wq != nullptr);
+		CHECK_EQ(wq->bundle.n_planes, 2u);
+		CHECK(cinder::ggml_has_global_scale(wq->bundle.format_flags));
+		CHECK(wq->bundle.materialized);
+
+		/* ADR-0002 Invariant 3: materialize_tensor() fails fast with -ENOTSUP on 2-plane tensors. */
+		std::vector<uint8_t> sc;
+		const uint8_t *ptr = nullptr;
+		size_t nb = 0u;
+		CHECK_EQ(gguf.materialize_tensor(*wq, sc, &ptr, &nb, &err), -ENOTSUP);
+
+		std::vector<std::vector<uint8_t>> pscratch;
+		cinder::WeightBundle wqb{};
+		CHECK_EQ(gguf.materialize_bundle(*wq, pscratch, wqb, &err), 0);
+		CHECK(wqb.materialized);
+		CHECK(pscratch.empty()); /* F32 scale is zero-copy */
+		float s0 = 0.0f;
+		std::memcpy(&s0, wqb.planes[1].data, 4u);
+		CHECK(s0 == 0.25f);
+
+		/* F16 scale companion materializes via scratch conversion to F32. */
+		const cinder::TensorView *wk = gguf.find_tensor("blk.0.attn_k.weight");
+		CHECK(wk != nullptr);
+		CHECK_EQ(wk->bundle.n_planes, 2u);
+		CHECK(!wk->bundle.materialized);
+		cinder::WeightBundle wkb{};
+		CHECK_EQ(gguf.materialize_bundle(*wk, pscratch, wkb, &err), 0);
+		CHECK(wkb.materialized);
+		CHECK_EQ(pscratch.size(), 1u);
+		std::memcpy(&s0, wkb.planes[1].data, 4u);
+		CHECK(s0 == 0.5f);
+
+		/* PLE table excludes architectural .scale from plane 1 attachment. */
+		const cinder::TensorView *ple = gguf.find_tensor("per_layer_token_embd.weight");
+		CHECK(ple != nullptr);
+		CHECK_EQ(ple->bundle.n_planes, 0u);
+	}
+
+	/* 3. Negative checks: non-positive input_scale and orphan output.scale rejected. */
+	{
+		GgufBuilder b;
+		b.add_string("general.architecture", "llama");
+		b.add_u32("llama.block_count", 1u);
+		b.add_u32("llama.embedding_length", 64u);
+		b.add_u32("llama.feed_forward_length", 64u);
+		b.add_u32("llama.attention.head_count", 2u);
+		b.add_u32("llama.attention.head_count_kv", 2u);
+		b.add_u32("llama.context_length", 32u);
+		b.add_f32("llama.attention.layer_norm_rms_epsilon", 1e-5f);
+		const float bad_in = 0.0f;
+		std::vector<uint8_t> bad_in_bytes(4u);
+		std::memcpy(bad_in_bytes.data(), &bad_in, 4u);
+		b.add_tensor_bytes("blk.0.attn_q.weight", cinder::GgmlType::NVFP4, {64u, 64u},
+				   std::vector<uint8_t>(36u * 64u, 0x10u));
+		b.add_tensor_bytes("blk.0.attn_q.input_scale", cinder::GgmlType::F32, {1u}, bad_in_bytes);
+		TempFile tf;
+		CHECK(tf.write_all(b.build()));
+		cinder::GgufFile gguf;
+		std::string err;
+		CHECK_EQ(gguf.open(tf.path, &err), -EINVAL);
+	}
+	{
+		GgufBuilder b;
+		b.add_string("general.architecture", "llama");
+		b.add_u32("llama.block_count", 1u);
+		b.add_u32("llama.embedding_length", 64u);
+		b.add_u32("llama.feed_forward_length", 64u);
+		b.add_u32("llama.attention.head_count", 2u);
+		b.add_u32("llama.attention.head_count_kv", 2u);
+		b.add_u32("llama.context_length", 32u);
+		b.add_f32("llama.attention.layer_norm_rms_epsilon", 1e-5f);
+		const float s = 0.5f;
+		std::vector<uint8_t> sb(4u);
+		std::memcpy(sb.data(), &s, 4u);
+		/* Orphan output.scale without output.weight (tied LM head) must be rejected. */
+		b.add_tensor_bytes("token_embd.weight", cinder::GgmlType::F32, {64u, 8u},
+				   std::vector<uint8_t>(64u * 8u * 4u, 0u));
+		b.add_tensor_bytes("output.scale", cinder::GgmlType::F32, {1u}, sb);
+		TempFile tf;
+		CHECK(tf.write_all(b.build()));
+		cinder::GgufFile gguf;
+		std::string err;
+		CHECK_EQ(gguf.open(tf.path, &err), 0);
+		cinder::ModelConfig cfg;
+		CHECK_EQ(gguf.parse_model_config(cfg, &err), -ENOTSUP);
+	}
+	/* Round 1 regressions:
+	 * (1) load_tensor_f32 / load_conv1d_weight_f32 apply 2-plane companion .scale and reject unmaterialized scales.
+	 * (2) Unhandled top-level 1D .scale (e.g., token_embd_norm.scale) and PLE .input_scale are rejected (-ENOTSUP).
+	 * (3) Inkling 2 expert .scale with NaN fails fast in GgufFile::open() (-EINVAL). */
+	{
+		GgufBuilder b;
+		b.add_string("general.architecture", "llama");
+		const float conv_vals[8] = {1.0f, -2.0f, 3.0f, -4.0f, 5.0f, -6.0f, 7.0f, -8.0f};
+		std::vector<uint8_t> cb(sizeof(conv_vals));
+		std::memcpy(cb.data(), conv_vals, sizeof(conv_vals));
+		const float s = 0.25f;
+		std::vector<uint8_t> sb(4u);
+		std::memcpy(sb.data(), &s, 4u);
+		b.add_tensor_bytes("blk.0.ssm_conv1d.weight", cinder::GgmlType::F32, {4u, 2u}, cb);
+		b.add_tensor_bytes("blk.0.ssm_conv1d.scale", cinder::GgmlType::F32, {1u}, sb);
+		std::vector<uint8_t> s_f16(2u);
+		cinder::write_u16_le(s_f16.data(), cinder::f32_to_f16(0.5f));
+		b.add_tensor_bytes("blk.0.ple_conv1d.weight", cinder::GgmlType::F32, {4u, 2u}, cb);
+		b.add_tensor_bytes("blk.0.ple_conv1d.scale", cinder::GgmlType::F16, {1u}, s_f16);
+		TempFile tf;
+		CHECK(tf.write_all(b.build()));
+		cinder::GgufFile gguf;
+		std::string err;
+		CHECK_EQ(gguf.open(tf.path, &err), 0);
+		const cinder::TensorView *c0 = gguf.find_tensor("blk.0.ssm_conv1d.weight");
+		CHECK(c0 != nullptr && c0->bundle.n_planes == 2u);
+		std::vector<float> loaded;
+		CHECK_EQ(cinder::load_conv1d_weight_f32(c0, 4u, 2u, loaded), 0);
+		CHECK_EQ(loaded.size(), 8u);
+		for (size_t i = 0u; i < 8u; i++)
+			CHECK(std::fabs(loaded[i] - conv_vals[i] * s) < 1e-6f);
+		const cinder::TensorView *c1 = gguf.find_tensor("blk.0.ple_conv1d.weight");
+		CHECK(c1 != nullptr && !c1->bundle.materialized);
+		CHECK_EQ(cinder::load_tensor_f32(c1, loaded), -EINVAL);
+	}
+	{
+		GgufBuilder b;
+		b.add_string("general.architecture", "llama");
+		b.add_u32("llama.block_count", 1u);
+		b.add_u32("llama.embedding_length", 64u);
+		b.add_u32("llama.feed_forward_length", 64u);
+		b.add_u32("llama.attention.head_count", 2u);
+		b.add_u32("llama.attention.head_count_kv", 2u);
+		b.add_u32("llama.context_length", 32u);
+		b.add_f32("llama.attention.layer_norm_rms_epsilon", 1e-5f);
+		const float s = 0.5f;
+		std::vector<uint8_t> sb(4u);
+		std::memcpy(sb.data(), &s, 4u);
+		b.add_tensor_bytes("token_embd.weight", cinder::GgmlType::F32, {64u, 8u},
+				   std::vector<uint8_t>(64u * 8u * 4u, 0u));
+		b.add_tensor_bytes("token_embd_norm.weight", cinder::GgmlType::F32, {64u},
+				   std::vector<uint8_t>(64u * 4u, 0u));
+		b.add_tensor_bytes("token_embd_norm.scale", cinder::GgmlType::F32, {1u}, sb);
+		TempFile tf;
+		CHECK(tf.write_all(b.build()));
+		cinder::GgufFile gguf;
+		std::string err;
+		CHECK_EQ(gguf.open(tf.path, &err), 0);
+		cinder::ModelConfig cfg;
+		CHECK_EQ(gguf.parse_model_config(cfg, &err), -ENOTSUP);
+	}
+	{
+		GgufBuilder b;
+		b.add_string("general.architecture", "llama");
+		b.add_u32("llama.block_count", 1u);
+		b.add_u32("llama.embedding_length", 64u);
+		b.add_u32("llama.feed_forward_length", 64u);
+		b.add_u32("llama.attention.head_count", 2u);
+		b.add_u32("llama.attention.head_count_kv", 2u);
+		b.add_u32("llama.context_length", 32u);
+		b.add_f32("llama.attention.layer_norm_rms_epsilon", 1e-5f);
+		const float s = 0.5f;
+		std::vector<uint8_t> sb(4u);
+		std::memcpy(sb.data(), &s, 4u);
+		b.add_tensor_bytes("token_embd.weight", cinder::GgmlType::F32, {64u, 8u},
+				   std::vector<uint8_t>(64u * 8u * 4u, 0u));
+		b.add_tensor_bytes("per_layer_token_embd.weight", cinder::GgmlType::F32, {64u, 8u},
+				   std::vector<uint8_t>(64u * 8u * 4u, 0u));
+		b.add_tensor_bytes("per_layer_token_embd.input_scale", cinder::GgmlType::F32, {1u}, sb);
+		TempFile tf;
+		CHECK(tf.write_all(b.build()));
+		cinder::GgufFile gguf;
+		std::string err;
+		CHECK_EQ(gguf.open(tf.path, &err), 0);
+		cinder::ModelConfig cfg;
+		CHECK_EQ(gguf.parse_model_config(cfg, &err), -ENOTSUP);
+	}
+	{
+		GgufBuilder b;
+		b.add_string("general.architecture", "inkling2_loop");
+		const float bad_scales[2] = {1.0f, std::numeric_limits<float>::quiet_NaN()};
+		std::vector<uint8_t> sb(sizeof(bad_scales));
+		std::memcpy(sb.data(), bad_scales, sizeof(bad_scales));
+		b.add_tensor_bytes("blk.0.ffn_gate_up_exps.weight", cinder::GgmlType::F32, {32u, 16u, 2u},
+				   std::vector<uint8_t>(32u * 16u * 2u * 4u, 0u));
+		b.add_tensor_bytes("blk.0.ffn_gate_up_exps.scale", cinder::GgmlType::F32, {2u}, sb);
+		TempFile tf;
+		CHECK(tf.write_all(b.build()));
+		cinder::GgufFile gguf;
+		std::string err;
+		CHECK_EQ(gguf.open(tf.path, &err), -EINVAL);
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -3676,6 +4115,8 @@ int main()
 	test_o200k_pretokenizer_non_ascii();
 	test_inkling2_ignore_merges();
 	test_inkling2_chat_format();
+	test_gguf_9_new_quants_and_golden_hashes();
+	test_gguf_companion_scale_and_input_scale();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_gguf: %d FAILED\n", g_failures);
