@@ -78,6 +78,7 @@
 #include "hip_quant_ops.h"
 #include "json.h"
 #include "metal_quant_ops.h"
+#include "kernels/metal_params.h"
 #include "model_config.h"
 #include "model_store.h"
 #include "moe_grouping.h"
@@ -708,26 +709,41 @@ int finalize_view(HostWeight &w)
 const char *ggml_name(GgmlType t)
 {
 	switch (t) {
-	case GgmlType::F32:    return "F32";
-	case GgmlType::F16:    return "F16";
-	case GgmlType::BF16:   return "BF16";
-	case GgmlType::Q4_0:   return "Q4_0";
-	case GgmlType::Q5_0:   return "Q5_0";
-	case GgmlType::Q5_1:   return "Q5_1";
-	case GgmlType::Q8_0:   return "Q8_0";
-	case GgmlType::Q4_K:   return "Q4_K";
-	case GgmlType::Q5_K:   return "Q5_K";
-	case GgmlType::Q6_K:   return "Q6_K";
-	case GgmlType::IQ4_NL: return "IQ4_NL";
-	default:               return "?";
+	case GgmlType::F32:     return "F32";
+	case GgmlType::F16:     return "F16";
+	case GgmlType::BF16:    return "BF16";
+	case GgmlType::Q4_0:    return "Q4_0";
+	case GgmlType::Q4_1:    return "Q4_1";
+	case GgmlType::Q5_0:    return "Q5_0";
+	case GgmlType::Q5_1:    return "Q5_1";
+	case GgmlType::Q8_0:    return "Q8_0";
+	case GgmlType::Q2_K:    return "Q2_K";
+	case GgmlType::Q3_K:    return "Q3_K";
+	case GgmlType::Q4_K:    return "Q4_K";
+	case GgmlType::Q5_K:    return "Q5_K";
+	case GgmlType::Q6_K:    return "Q6_K";
+	case GgmlType::IQ1_S:   return "IQ1_S";
+	case GgmlType::IQ1_M:   return "IQ1_M";
+	case GgmlType::IQ2_XXS: return "IQ2_XXS";
+	case GgmlType::IQ2_XS:  return "IQ2_XS";
+	case GgmlType::IQ2_S:   return "IQ2_S";
+	case GgmlType::IQ3_XXS: return "IQ3_XXS";
+	case GgmlType::IQ3_S:   return "IQ3_S";
+	case GgmlType::IQ4_NL:  return "IQ4_NL";
+	case GgmlType::IQ4_XS:  return "IQ4_XS";
+	case GgmlType::TQ1_0:   return "TQ1_0";
+	case GgmlType::TQ2_0:   return "TQ2_0";
+	case GgmlType::MXFP4:   return "MXFP4";
+	case GgmlType::NVFP4:   return "NVFP4";
+	default:                return "?";
 	}
 }
 
 /*
  * Fill `rows` rows of GGML type `t` (K elements each) with random block payloads
- * and bounded fp16 scales so that |dequantized value| <= ~mag. Quant payload bits
- * are fully random, which exercises every nibble / high-bit / sub-block scale
- * packing path of the decoders.
+ * and bounded scales so that |dequantized value| <= ~mag. Quant payload bits
+ * are fully random (or valid ternary codes for TQ1_0/TQ2_0), which exercises
+ * every nibble / high-bit / sub-block scale / codebook path of the decoders.
  */
 void fill_ggml_rows(GgmlType t, uint32_t K, uint32_t rows, SplitMix64 &rng, float mag, uint8_t *dst)
 {
@@ -758,6 +774,10 @@ void fill_ggml_rows(GgmlType t, uint32_t K, uint32_t rows, SplitMix64 &rng, floa
 				write_u16_le(blk, f32_to_f16(rng.uniform(0.4f, 1.0f) * mag /
 							     (t == GgmlType::Q4_0 ? 8.0f : 127.0f)));
 				break;
+			case GgmlType::Q4_1:
+				write_u16_le(blk + 0, f32_to_f16(rng.uniform(0.4f, 1.0f) * mag / 16.0f));
+				write_u16_le(blk + 2, f32_to_f16(-rng.uniform(0.3f, 0.8f) * mag));
+				break;
 			case GgmlType::Q5_0:
 				write_u16_le(blk, f32_to_f16(rng.uniform(0.4f, 1.0f) * mag / 16.0f));
 				break;
@@ -767,6 +787,28 @@ void fill_ggml_rows(GgmlType t, uint32_t K, uint32_t rows, SplitMix64 &rng, floa
 				break;
 			case GgmlType::Q8_0:
 				write_u16_le(blk, f32_to_f16(rng.uniform(0.4f, 1.0f) * mag / 127.0f));
+				break;
+			case GgmlType::MXFP4: {
+				const int base_exp = 128 + static_cast<int>(std::floor(
+					std::log2(std::max(mag / 12.0f, 1e-6f))));
+				const int e = std::clamp(base_exp - static_cast<int>(rng.below(4u)), 96, 134);
+				blk[0] = static_cast<uint8_t>(e);
+				break;
+			}
+			case GgmlType::NVFP4: {
+				/* Valid finite UE4M3 sub-block scales (avoid 0x00 and NaN 0x7F). */
+				const uint32_t lo = (mag <= 0.15f) ? 0x04u : 0x08u;
+				const uint32_t hi = (mag <= 0.15f) ? 0x1Cu : 0x28u;
+				for (uint32_t s = 0u; s < 4u; s++)
+					blk[s] = static_cast<uint8_t>(lo + rng.below(hi - lo + 1u));
+				break;
+			}
+			case GgmlType::Q2_K:
+				write_u16_le(blk + 80, f32_to_f16(rng.uniform(0.3f, 1.0f) * mag / (15.0f * 3.0f)));
+				write_u16_le(blk + 82, f32_to_f16(rng.uniform(0.05f, 0.4f) * mag / 15.0f));
+				break;
+			case GgmlType::Q3_K:
+				write_u16_le(blk + 108, f32_to_f16(rng.uniform(0.3f, 1.0f) * mag / 128.0f));
 				break;
 			case GgmlType::Q4_K:
 				write_u16_le(blk + 0, f32_to_f16(rng.uniform(0.3f, 1.0f) * mag / (63.0f * 15.0f)));
@@ -782,6 +824,47 @@ void fill_ggml_rows(GgmlType t, uint32_t K, uint32_t rows, SplitMix64 &rng, floa
 					blk[192u + s] = static_cast<uint8_t>(static_cast<int8_t>(
 						static_cast<int32_t>(rng.below(64u)) - 32));
 				write_u16_le(blk + 208, f32_to_f16(rng.uniform(0.3f, 1.0f) * mag / 1024.0f));
+				break;
+			case GgmlType::IQ2_XXS:
+			case GgmlType::IQ2_XS:
+			case GgmlType::IQ2_S:
+				write_u16_le(blk + 0, f32_to_f16(rng.uniform(0.3f, 1.0f) * mag / 300.0f));
+				break;
+			case GgmlType::IQ3_XXS:
+				write_u16_le(blk + 0, f32_to_f16(rng.uniform(0.3f, 1.0f) * mag / 128.0f));
+				break;
+			case GgmlType::IQ3_S:
+				write_u16_le(blk + 0, f32_to_f16(rng.uniform(0.3f, 1.0f) * mag / 512.0f));
+				break;
+			case GgmlType::IQ4_XS:
+				write_u16_le(blk + 0, f32_to_f16(rng.uniform(0.3f, 1.0f) * mag / 4096.0f));
+				break;
+			case GgmlType::IQ1_S:
+				write_u16_le(blk + 0, f32_to_f16(rng.uniform(0.3f, 1.0f) * mag / 18.0f));
+				break;
+			case GgmlType::IQ1_M: {
+				const uint16_t d_u16 = f32_to_f16(rng.uniform(0.3f, 1.0f) * mag / 18.0f);
+				for (uint32_t k = 0u; k < 4u; k++) {
+					uint16_t sc = static_cast<uint16_t>(read_u16_le(blk + 48u + 2u * k) & 0x0FFFu);
+					sc = static_cast<uint16_t>(sc | (((d_u16 >> (4u * k)) & 0x000Fu) << 12));
+					write_u16_le(blk + 48u + 2u * k, sc);
+				}
+				break;
+			}
+			case GgmlType::TQ1_0:
+				for (uint32_t i = 0u; i < 52u; i++)
+					blk[i] = static_cast<uint8_t>(rng.below(243u));
+				write_u16_le(blk + 52, f32_to_f16(rng.uniform(0.3f, 1.0f) * mag));
+				break;
+			case GgmlType::TQ2_0:
+				for (uint32_t i = 0u; i < 64u; i++) {
+					const uint32_t t0 = rng.below(3u);
+					const uint32_t t1 = rng.below(3u);
+					const uint32_t t2 = rng.below(3u);
+					const uint32_t t3 = rng.below(3u);
+					blk[i] = static_cast<uint8_t>(t0 | (t1 << 2) | (t2 << 4) | (t3 << 6));
+				}
+				write_u16_le(blk + 64, f32_to_f16(rng.uniform(0.3f, 1.0f) * mag));
 				break;
 			default:
 				break;
@@ -818,6 +901,20 @@ std::unique_ptr<HostWeight> make_ggml_weight(GgmlType t, uint32_t K, uint32_t R,
 	return (finalize_view(*w) == 0) ? std::move(w) : nullptr;
 }
 
+std::unique_ptr<HostWeight> make_ggml_scaled_weight(GgmlType t, uint32_t K, uint32_t R, uint64_t seed,
+						    float mag, float global_scale, const char *suffix = "_SCALED")
+{
+	auto w = make_ggml_weight(t, K, R, seed, mag);
+	if (!w)
+		return nullptr;
+	w->name += suffix;
+	w->bytes[1].resize(sizeof(float));
+	std::memcpy(w->bytes[1].data(), &global_scale, sizeof(float));
+	w->full.n_planes     = 2u;
+	w->full.format_flags = kGgmlFlagHasGlobalScale;
+	wire_plane(*w, 1u, 0u, 0u, PlaneDtype::F32, PlaneLayout::InputVec, 1u, 1u);
+	return (finalize_view(*w) == 0) ? std::move(w) : nullptr;
+}
 /* GGML F32/F16/BF16 matrix from explicit float values (R x K row-major). */
 std::unique_ptr<HostWeight> make_ggml_float_weight(GgmlType t, uint32_t K, uint32_t R,
 						   const std::vector<float> &vals)
@@ -1942,6 +2039,18 @@ public:
 
 	virtual std::unique_ptr<ComputeBackend> make_backend() = 0;
 
+	/* Direct Inkling 2 SiTU fused gate+up MoE dispatch (scalar or grouped matrix-core). */
+	virtual int moe_gate_up_situ_dispatch(GgmlType t, uint32_t d_model, uint32_t d_ff_exp,
+					      uint32_t n_experts, uint32_t exp_start, uint32_t exp_end,
+					      const uint8_t *weight_bytes, size_t weight_nbytes,
+					      const std::vector<float> &x,
+					      const std::vector<float> &gscale,
+					      const std::vector<int32_t> &expert_ids,
+					      uint32_t n_tokens, uint32_t top_k,
+					      float beta, float linear_beta,
+					      MatmulPath path,
+					      std::vector<float> &out_act) = 0;
+
 	/* Direct registry dispatch of a tiny matmul on `p`: 0, -ENOTSUP, or another negative errno. */
 	int probe_registry(MatmulPath p)
 	{
@@ -2177,6 +2286,149 @@ public:
 	}
 
 	std::unique_ptr<ComputeBackend> make_backend() override { return create_metal_backend(nullptr); }
+
+	int moe_gate_up_situ_dispatch(GgmlType t, uint32_t d_model, uint32_t d_ff_exp,
+				      uint32_t n_experts, uint32_t exp_start, uint32_t exp_end,
+				      const uint8_t *weight_bytes, size_t weight_nbytes,
+				      const std::vector<float> &x,
+				      const std::vector<float> &gscale,
+				      const std::vector<int32_t> &expert_ids,
+				      uint32_t n_tokens, uint32_t top_k,
+				      float beta, float linear_beta,
+				      MatmulPath path,
+				      std::vector<float> &out_act) override
+	{
+		if (exp_end <= exp_start || exp_end > n_experts)
+			return -EINVAL;
+		const size_t rb   = ggml_row_nbytes(t, d_model);
+		const size_t estr = rb * (2u * d_ff_exp);
+		if (rb == 0u || static_cast<size_t>(n_experts) * estr > weight_nbytes)
+			return -EINVAL;
+		const uint32_t n_local = exp_end - exp_start;
+		MetalExpertWeight wgu{};
+		wgu.format           = WeightFormat::GgmlBlock;
+		wgu.type             = t;
+		wgu.n_planes         = 1u;
+		wgu.K                = d_model;
+		wgu.R                = 2u * d_ff_exp;
+		wgu.n_experts        = n_local;
+		wgu.plane_dtypes[0]  = PlaneDtype::RawBlock;
+		wgu.plane_layouts[0] = PlaneLayout::RowMajor;
+		wgu.row_bytes[0]     = static_cast<uint32_t>(rb);
+		wgu.expert_stride[0] = estr;
+		wgu.plane_bytes[0]   = static_cast<size_t>(n_local) * estr;
+		wgu.tile_r[0]        = 1u;
+		wgu.tile_k[0]        = 1u;
+		wgu.bufs[0]          = [dev_ newBufferWithBytes:(weight_bytes + static_cast<size_t>(exp_start) * estr)
+							 length:static_cast<NSUInteger>(wgu.plane_bytes[0])
+							options:MTLResourceStorageModeShared];
+		if (wgu.bufs[0] == nil)
+			return -ENOMEM;
+		id<MTLBuffer> sb = [dev_ newBufferWithBytes:gscale.data()
+						     length:static_cast<NSUInteger>(gscale.size() * sizeof(float))
+						    options:MTLResourceStorageModeShared];
+		if (sb == nil) {
+			wgu.release();
+			return -ENOMEM;
+		}
+
+		int rc = 0;
+		if (path == MatmulPath::Scalar) {
+			id<MTLBuffer> xb = [dev_ newBufferWithBytes:x.data()
+							     length:static_cast<NSUInteger>(x.size() * sizeof(float))
+							    options:MTLResourceStorageModeShared];
+			id<MTLBuffer> ib = [dev_ newBufferWithBytes:expert_ids.data()
+							     length:static_cast<NSUInteger>(expert_ids.size() * sizeof(int32_t))
+							    options:MTLResourceStorageModeShared];
+			id<MTLBuffer> ab = [dev_ newBufferWithBytes:out_act.data()
+							     length:static_cast<NSUInteger>(out_act.size() * sizeof(float))
+							    options:MTLResourceStorageModeShared];
+			if (xb == nil || ib == nil || ab == nil) {
+				rc = -ENOMEM;
+			} else {
+				@autoreleasepool {
+					id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+					id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+					rc = reg_.encode_moe_gate_up_situ(enc, xb, wgu, sb, ib, ab,
+									  n_tokens, top_k, d_model, d_ff_exp,
+									  exp_start, exp_end, beta, linear_beta);
+					[enc endEncoding];
+					[cb commit];
+					[cb waitUntilCompleted];
+					if (rc == 0 && [cb status] != MTLCommandBufferStatusCompleted)
+						rc = -EIO;
+				}
+				if (rc == 0)
+					std::memcpy(out_act.data(), [ab contents], out_act.size() * sizeof(float));
+			}
+			if (xb != nil) [xb release];
+			if (ib != nil) [ib release];
+			if (ab != nil) [ab release];
+		} else {
+			const uint32_t tile_m = (path == MatmulPath::Mpp) ? METAL_MATMUL_BM_MPP : METAL_MATMUL_BM_MMA;
+			MoeGroupCpuResult grp;
+			rc = moe_group_tokens_cpu(expert_ids.data(), n_tokens, top_k, exp_start, exp_end, tile_m, grp);
+			if (rc == 0 && grp.total_routed > 0u) {
+				std::vector<float> sx(static_cast<size_t>(grp.total_routed) * d_model);
+				for (uint32_t r = 0u; r < grp.total_routed; r++) {
+					const uint32_t tok = grp.sorted_tok_idx[r];
+					std::memcpy(sx.data() + static_cast<size_t>(r) * d_model,
+						    x.data() + static_cast<size_t>(tok) * d_model,
+						    static_cast<size_t>(d_model) * sizeof(float));
+				}
+				MetalMoeIndirectArgs ind{};
+				ind.gate_up[0] = (d_ff_exp + METAL_MATMUL_BN - 1u) / METAL_MATMUL_BN;
+				ind.gate_up[1] = static_cast<uint32_t>(grp.tile_map.size());
+				ind.gate_up[2] = 1u;
+				id<MTLBuffer> sxb  = [dev_ newBufferWithBytes:sx.data()
+								      length:static_cast<NSUInteger>(sx.size() * sizeof(float))
+								     options:MTLResourceStorageModeShared];
+				id<MTLBuffer> tmb  = [dev_ newBufferWithBytes:grp.tile_map.data()
+								      length:static_cast<NSUInteger>(grp.tile_map.size() * sizeof(MoeGroupTileDesc))
+								     options:MTLResourceStorageModeShared];
+				id<MTLBuffer> indb = [dev_ newBufferWithBytes:&ind
+								      length:sizeof(ind)
+								     options:MTLResourceStorageModeShared];
+				id<MTLBuffer> sab  = [dev_ newBufferWithLength:static_cast<NSUInteger>(
+										       static_cast<size_t>(grp.total_routed) * d_ff_exp * sizeof(float))
+								       options:MTLResourceStorageModeShared];
+				if (sxb == nil || tmb == nil || indb == nil || sab == nil) {
+					rc = -ENOMEM;
+				} else {
+					@autoreleasepool {
+						id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+						id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+						rc = reg_.encode_moe_grouped_gate_up_situ(enc, sxb, wgu, sb, tmb, indb, sab,
+											  d_model, d_ff_exp, exp_start,
+											  beta, linear_beta, path);
+						[enc endEncoding];
+						[cb commit];
+						[cb waitUntilCompleted];
+						if (rc == 0 && [cb status] != MTLCommandBufferStatusCompleted)
+							rc = -EIO;
+					}
+					if (rc == 0) {
+						const float *sa = static_cast<const float *>([sab contents]);
+						for (uint32_t s = 0u; s < n_tokens * top_k; s++) {
+							const uint32_t sr = grp.tok_slot_to_sorted[s];
+							if (sr == kMoeInvalidSortedIdx)
+								continue;
+							std::memcpy(out_act.data() + static_cast<size_t>(s) * d_ff_exp,
+								    sa + static_cast<size_t>(sr) * d_ff_exp,
+								    static_cast<size_t>(d_ff_exp) * sizeof(float));
+						}
+					}
+				}
+				if (sxb != nil)  [sxb release];
+				if (tmb != nil)  [tmb release];
+				if (indb != nil) [indb release];
+				if (sab != nil)  [sab release];
+			}
+		}
+		[sb release];
+		wgu.release();
+		return rc;
+	}
 
 private:
 	void shutdown()
@@ -2582,6 +2834,126 @@ public:
 	std::unique_ptr<ComputeBackend> make_backend() override
 	{
 		return create_hip_backend(lib_path_, hsaco_path_);
+	}
+
+	int moe_gate_up_situ_dispatch(GgmlType t, uint32_t d_model, uint32_t d_ff_exp,
+				      uint32_t n_experts, uint32_t exp_start, uint32_t exp_end,
+				      const uint8_t *weight_bytes, size_t weight_nbytes,
+				      const std::vector<float> &x,
+				      const std::vector<float> &gscale,
+				      const std::vector<int32_t> &expert_ids,
+				      uint32_t n_tokens, uint32_t top_k,
+				      float beta, float linear_beta,
+				      MatmulPath path,
+				      std::vector<float> &out_act) override
+	{
+		if (exp_end <= exp_start || exp_end > n_experts)
+			return -EINVAL;
+		const size_t rb   = ggml_row_nbytes(t, d_model);
+		const size_t estr = rb * (2u * d_ff_exp);
+		if (rb == 0u || static_cast<size_t>(n_experts) * estr > weight_nbytes)
+			return -EINVAL;
+		struct AutoDev {
+			const HipDyn *api = nullptr;
+			void         *ptr = nullptr;
+			~AutoDev() { if (api && ptr) api->hipFree(ptr); }
+		};
+		auto upload_raw = [&](const void *src, size_t bytes, AutoDev &dst) -> bool {
+			dst.api = &api_;
+			dst.ptr = dev_alloc(bytes);
+			if (!dst.ptr)
+				return false;
+			return bytes == 0u || api_.hipMemcpy(dst.ptr, src, bytes, kHipMemcpyH2D) == kHipSuccess;
+		};
+
+		const uint32_t n_local = exp_end - exp_start;
+		AutoDev dw_buf, ds_buf;
+		if (!upload_raw(weight_bytes + static_cast<size_t>(exp_start) * estr,
+				static_cast<size_t>(n_local) * estr, dw_buf) ||
+		    !upload_raw(gscale.data(), gscale.size() * sizeof(float), ds_buf))
+			return -ENOMEM;
+
+		HipExpertWeight wgu{};
+		wgu.format           = WeightFormat::GgmlBlock;
+		wgu.type             = t;
+		wgu.n_planes         = 1u;
+		wgu.K                = d_model;
+		wgu.R                = 2u * d_ff_exp;
+		wgu.n_local          = n_local;
+		wgu.bufs[0]          = dw_buf.ptr;
+		wgu.plane_dtypes[0]  = PlaneDtype::RawBlock;
+		wgu.plane_layouts[0] = PlaneLayout::RowMajor;
+		wgu.row_bytes[0]     = static_cast<uint32_t>(rb);
+		wgu.expert_stride[0] = estr;
+		wgu.plane_bytes[0]   = static_cast<size_t>(n_local) * estr;
+		wgu.tile_r[0]        = 1u;
+		wgu.tile_k[0]        = 1u;
+
+		HipQuantLaunchCtx lc{};
+		lc.ctx           = this;
+		lc.dummy_buf     = dummy_;
+		lc.matmul_path   = path;
+		lc.launch_kernel = &HipOps::launch_thunk;
+
+		if (path == MatmulPath::Scalar) {
+			AutoDev dx_buf, di_buf, da_buf;
+			if (!upload_raw(x.data(), x.size() * sizeof(float), dx_buf) ||
+			    !upload_raw(expert_ids.data(), expert_ids.size() * sizeof(int32_t), di_buf) ||
+			    !upload_raw(out_act.data(), out_act.size() * sizeof(float), da_buf))
+				return -ENOMEM;
+			const int rc = reg_.launch_moe_gate_up_situ(lc, dx_buf.ptr, wgu, di_buf.ptr, ds_buf.ptr,
+								    da_buf.ptr, n_tokens, d_model, d_ff_exp, top_k,
+								    exp_start, exp_end, beta, linear_beta);
+			if (rc != 0)
+				return rc;
+			if (api_.hipStreamSynchronize(stream_) != kHipSuccess)
+				return -EIO;
+			if (api_.hipMemcpy(out_act.data(), da_buf.ptr, out_act.size() * sizeof(float),
+					   kHipMemcpyD2H) != kHipSuccess)
+				return -EIO;
+			return 0;
+		}
+
+		MoeGroupCpuResult grp;
+		int rc = moe_group_tokens_cpu(expert_ids.data(), n_tokens, top_k, exp_start, exp_end, 64u, grp);
+		if (rc != 0 || grp.total_routed == 0u)
+			return rc;
+		std::vector<float> sx(static_cast<size_t>(grp.total_routed) * d_model);
+		for (uint32_t r = 0u; r < grp.total_routed; r++) {
+			const uint32_t tok = grp.sorted_tok_idx[r];
+			std::memcpy(sx.data() + static_cast<size_t>(r) * d_model,
+				    x.data() + static_cast<size_t>(tok) * d_model,
+				    static_cast<size_t>(d_model) * sizeof(float));
+		}
+		const uint32_t n_tiles = static_cast<uint32_t>(grp.tile_map.size());
+		AutoDev dsx_buf, dtm_buf, dtc_buf, dsa_buf;
+		if (!upload_raw(sx.data(), sx.size() * sizeof(float), dsx_buf) ||
+		    !upload_raw(grp.tile_map.data(), grp.tile_map.size() * sizeof(MoeGroupTileDesc), dtm_buf) ||
+		    !upload_raw(&n_tiles, sizeof(n_tiles), dtc_buf))
+			return -ENOMEM;
+		dsa_buf.api = &api_;
+		dsa_buf.ptr = dev_alloc(static_cast<size_t>(grp.total_routed) * d_ff_exp * sizeof(float));
+		if (!dsa_buf.ptr)
+			return -ENOMEM;
+		rc = reg_.launch_moe_grouped_gate_up_situ(lc, dsx_buf.ptr, wgu, ds_buf.ptr, dtm_buf.ptr, dtc_buf.ptr,
+							  dsa_buf.ptr, n_tiles, d_model, d_ff_exp, exp_start,
+							  beta, linear_beta);
+		if (rc != 0)
+			return rc;
+		if (api_.hipStreamSynchronize(stream_) != kHipSuccess)
+			return -EIO;
+		std::vector<float> sa(static_cast<size_t>(grp.total_routed) * d_ff_exp);
+		if (api_.hipMemcpy(sa.data(), dsa_buf.ptr, sa.size() * sizeof(float), kHipMemcpyD2H) != kHipSuccess)
+			return -EIO;
+		for (uint32_t s = 0u; s < n_tokens * top_k; s++) {
+			const uint32_t sr = grp.tok_slot_to_sorted[s];
+			if (sr == kMoeInvalidSortedIdx)
+				continue;
+			std::memcpy(out_act.data() + static_cast<size_t>(s) * d_ff_exp,
+				    sa.data() + static_cast<size_t>(sr) * d_ff_exp,
+				    static_cast<size_t>(d_ff_exp) * sizeof(float));
+		}
+		return 0;
 	}
 
 private:
@@ -3087,19 +3459,48 @@ std::vector<DenseKind> build_dense_kinds(const Options &o)
 {
 	std::vector<DenseKind> v;
 	if (o.want_ggml()) {
-		static const GgmlType types[] = {GgmlType::F32,  GgmlType::F16,  GgmlType::BF16, GgmlType::Q4_0,
-						 GgmlType::Q5_0, GgmlType::Q5_1, GgmlType::Q8_0, GgmlType::Q4_K,
-						 GgmlType::Q5_K, GgmlType::Q6_K, GgmlType::IQ4_NL};
+		static const GgmlType types[] = {
+			GgmlType::F32,     GgmlType::F16,     GgmlType::BF16,
+			GgmlType::Q4_0,    GgmlType::Q4_1,    GgmlType::Q5_0,    GgmlType::Q5_1,    GgmlType::Q8_0,
+			GgmlType::Q2_K,    GgmlType::Q3_K,    GgmlType::Q4_K,    GgmlType::Q5_K,    GgmlType::Q6_K,
+			GgmlType::IQ1_S,   GgmlType::IQ1_M,   GgmlType::IQ2_XXS, GgmlType::IQ2_XS,  GgmlType::IQ2_S,
+			GgmlType::IQ3_XXS, GgmlType::IQ3_S,   GgmlType::IQ4_NL,  GgmlType::IQ4_XS,
+			GgmlType::TQ1_0,   GgmlType::TQ2_0,
+			GgmlType::MXFP4,   GgmlType::NVFP4,
+		};
 		for (GgmlType t : types) {
 			DenseKind k;
 			k.name   = ggml_name(t);
 			k.family = "ggml";
-			const bool kquant = (t == GgmlType::Q4_K || t == GgmlType::Q5_K || t == GgmlType::Q6_K);
-			const bool plain  = (t == GgmlType::F32 || t == GgmlType::F16 || t == GgmlType::BF16);
-			k.shapes = {{256u, 192u}, {kquant ? 512u : 384u, 300u}};
+			const uint32_t bs = ggml_block_size(t);
+			const bool plain  = (bs == 1u);
+			const bool super  = (bs == 256u);
+			k.shapes = {{256u, 192u}, {super ? 512u : 384u, 300u}};
 			if (plain)
 				k.shapes.push_back({195u, 131u}); /* odd K: K-tail / unaligned-vector coverage */
 			k.make = [t](uint32_t K, uint32_t R, uint64_t seed) { return make_ggml_weight(t, K, R, seed, 0.3f); };
+			v.push_back(std::move(k));
+		}
+		/* 2-plane GGML companion .scale dense coverage (subnormal-sensitive, negative, and K-quant scales). */
+		struct ScaledSpec {
+			GgmlType    type;
+			float       scale;
+			const char *name;
+		};
+		static const ScaledSpec scaled[] = {
+			{GgmlType::NVFP4,  1e-4f,   "NVFP4_SCALED"},
+			{GgmlType::TQ1_0, -0.375f,  "TQ1_0_SCALED"},
+			{GgmlType::Q4_K,   0.015f,  "Q4_K_SCALED"},
+		};
+		for (const ScaledSpec &sc : scaled) {
+			DenseKind k;
+			k.name   = sc.name;
+			k.family = "ggml";
+			const bool super = (ggml_block_size(sc.type) == 256u);
+			k.shapes = {{256u, 192u}, {super ? 512u : 384u, 300u}};
+			k.make   = [sc](uint32_t K, uint32_t R, uint64_t seed) {
+				return make_ggml_scaled_weight(sc.type, K, R, seed, 0.3f, sc.scale);
+			};
 			v.push_back(std::move(k));
 		}
 	}
@@ -3378,6 +3779,13 @@ public:
 		std::memcpy(b.data(), vals.data(), b.size());
 		tensor(name, GgmlType::F32, std::move(dims), std::move(b));
 	}
+	void tensor_f16(const std::string &name, std::vector<uint64_t> dims, const std::vector<float> &vals)
+	{
+		std::vector<uint8_t> b(vals.size() * 2u);
+		for (size_t i = 0u; i < vals.size(); i++)
+			write_u16_le(b.data() + i * 2u, f32_to_f16(vals[i]));
+		tensor(name, GgmlType::F16, std::move(dims), std::move(b));
+	}
 
 	bool write(const fs::path &path) const
 	{
@@ -3475,9 +3883,15 @@ std::vector<float> filled(size_t n, float v)
 	return std::vector<float>(n, v);
 }
 
-/* Qwen3.5-MoE GGUF: 1 linear-attention layer + routed experts (+ optional shared expert). */
+enum class MoeScaleMode : uint8_t {
+	None,
+	PerExpertF32, /* F32 [NE] companion .scale on expert tensors + F32 [1] .input_scale */
+	SharedF16,    /* F16 [1] companion .scale on expert tensors + dense attn_qkv.scale */
+};
+
+/* Qwen3.5-MoE GGUF: 1 linear-attention layer + routed experts (+ optional shared expert & .scale). */
 bool emit_gguf_model(const MoeDims &d, GgmlType ex_type, bool fused, const Structured &st, uint64_t seed,
-		     const fs::path &path)
+		     const fs::path &path, MoeScaleMode scale_mode = MoeScaleMode::None)
 {
 	SplitMix64 rng(seed);
 	GgufBuilder g;
@@ -3547,6 +3961,31 @@ bool emit_gguf_model(const MoeDims &d, GgmlType ex_type, bool fused, const Struc
 		g.tensor(p + "ffn_up_exps.weight", ex_type, {D, F, NE}, ggml_rows(ex_type, d.D, d.DFF_E * d.NE, rng, kMagExp));
 	}
 	g.tensor(p + "ffn_down_exps.weight", ex_type, {F, D, NE}, ggml_rows(ex_type, d.DFF_E, d.D * d.NE, rng, kMagExp));
+	if (scale_mode == MoeScaleMode::PerExpertF32) {
+		std::vector<float> exp_s(d.NE), down_s(d.NE);
+		for (uint32_t e = 0u; e < d.NE; e++) {
+			const float sign = (e & 1u) ? -1.0f : 1.0f;
+			exp_s[e]  = sign * (0.25f + 0.12f * static_cast<float>(e));
+			down_s[e] = -sign * (0.30f + 0.09f * static_cast<float>(e));
+		}
+		if (fused) {
+			g.tensor_f32(p + "ffn_gate_up_exps.scale", {NE}, exp_s);
+			g.tensor_f32(p + "ffn_gate_up_exps.input_scale", {1u}, {0.5f});
+		} else {
+			g.tensor_f32(p + "ffn_gate_exps.scale", {NE}, exp_s);
+			g.tensor_f32(p + "ffn_up_exps.scale", {NE}, exp_s);
+		}
+		g.tensor_f32(p + "ffn_down_exps.scale", {NE}, down_s);
+	} else if (scale_mode == MoeScaleMode::SharedF16) {
+		g.tensor_f16(p + "attn_qkv.scale", {1u}, {-0.625f});
+		if (fused) {
+			g.tensor_f16(p + "ffn_gate_up_exps.scale", {1u}, {0.375f});
+		} else {
+			g.tensor_f16(p + "ffn_gate_exps.scale", {1u}, {0.375f});
+			g.tensor_f16(p + "ffn_up_exps.scale", {1u}, {-0.5f});
+		}
+		g.tensor_f16(p + "ffn_down_exps.scale", {1u}, {0.75f});
+	}
 	if (d.shared_expert) {
 		std::vector<float> sg(D);
 		for (float &v : sg)
@@ -4191,11 +4630,12 @@ private:
 /* -------------------------------------------------------------------------- */
 
 struct MoeModelSpec {
-	const char *name;
-	const char *family; /* gguf | mlx | fp8 | exl3 */
-	GgmlType    ex_type;
-	bool        fused;
-	bool        mixed_precision;
+	const char  *name;
+	const char  *family; /* gguf | mlx | fp8 | exl3 */
+	GgmlType     ex_type;
+	bool         fused;
+	bool         mixed_precision;
+	MoeScaleMode scale_mode;
 };
 
 struct MoeScenario {
@@ -4325,14 +4765,24 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 {
 	/* GPU weights/KV are rebuilt per (scenario, path): set_matmul_path is applied before load_model. */
 	static const MoeModelSpec models[] = {
-		{"GGUF_Q4_K",        "gguf", GgmlType::Q4_K,    false, false},
-		{"GGUF_Q4_K_fused",  "gguf", GgmlType::Q4_K,    true,  false},
-		{"GGUF_Q8_0",        "gguf", GgmlType::Q8_0,    false, false},
-		{"GGUF_Q8_0_fused",  "gguf", GgmlType::Q8_0,    true,  false},
-		{"MLX_Q4_G64",       "mlx",  GgmlType::Unknown, false, false},
-		{"FP8_T2D[128,128]", "fp8",  GgmlType::Unknown, false, false},
-		{"EXL3",             "exl3", GgmlType::Unknown, false, false},
-		{"MLX_MIXED_Q2_Q8",  "mlx",  GgmlType::Unknown, false, true},
+		{"GGUF_Q4_K",             "gguf", GgmlType::Q4_K,    false, false, MoeScaleMode::None},
+		{"GGUF_Q4_K_fused",       "gguf", GgmlType::Q4_K,    true,  false, MoeScaleMode::None},
+		{"GGUF_Q8_0",             "gguf", GgmlType::Q8_0,    false, false, MoeScaleMode::None},
+		{"GGUF_Q8_0_fused",       "gguf", GgmlType::Q8_0,    true,  false, MoeScaleMode::None},
+		{"GGUF_Q4_1",             "gguf", GgmlType::Q4_1,    false, false, MoeScaleMode::None},
+		{"GGUF_MXFP4_fused",      "gguf", GgmlType::MXFP4,   true,  false, MoeScaleMode::None},
+		{"GGUF_IQ2_XXS",          "gguf", GgmlType::IQ2_XXS, false, false, MoeScaleMode::None},
+		{"GGUF_IQ1_S_fused",      "gguf", GgmlType::IQ1_S,   true,  false, MoeScaleMode::None},
+		{"GGUF_IQ1_M",            "gguf", GgmlType::IQ1_M,   false, false, MoeScaleMode::None},
+		{"GGUF_TQ1_0_fused",      "gguf", GgmlType::TQ1_0,   true,  false, MoeScaleMode::None},
+		{"GGUF_TQ2_0",            "gguf", GgmlType::TQ2_0,   false, false, MoeScaleMode::None},
+		{"GGUF_NVFP4_fused",      "gguf", GgmlType::NVFP4,   true,  false, MoeScaleMode::None},
+		{"GGUF_NVFP4_SCALED_EXP", "gguf", GgmlType::NVFP4,   true,  false, MoeScaleMode::PerExpertF32},
+		{"GGUF_TQ1_0_SCALED_SH",  "gguf", GgmlType::TQ1_0,   false, false, MoeScaleMode::SharedF16},
+		{"MLX_Q4_G64",            "mlx",  GgmlType::Unknown, false, false, MoeScaleMode::None},
+		{"FP8_T2D[128,128]",      "fp8",  GgmlType::Unknown, false, false, MoeScaleMode::None},
+		{"EXL3",                  "exl3", GgmlType::Unknown, false, false, MoeScaleMode::None},
+		{"MLX_MIXED_Q2_Q8",       "mlx",  GgmlType::Unknown, false, true,  MoeScaleMode::None},
 	};
 	static const MoeScenario scenarios[] = {
 		{"balanced/full",   false, 0u, 0u},
@@ -4356,7 +4806,7 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 		const uint64_t seed = 0xE2E00000ull + mi * 7919ull;
 		if (std::strcmp(ms.family, "gguf") == 0) {
 			model_path = td.path / "model.gguf";
-			emitted = emit_gguf_model(d, ms.ex_type, ms.fused, st, seed, model_path);
+			emitted = emit_gguf_model(d, ms.ex_type, ms.fused, st, seed, model_path, ms.scale_mode);
 		} else if (std::strcmp(ms.family, "mlx") == 0) {
 			model_path = td.path;
 			emitted = emit_mlx_model(d, st, seed, td.path, ms.mixed_precision);
@@ -4564,6 +5014,110 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 				rec["max_abs"]  = jnum(worst_abs);
 				rec["min_cosine"] = jnum(worst_cos);
 				g_rep.exact.push_back(std::move(rec));
+			}
+		}
+	}
+
+	if (!exl3_suite) {
+		/* Inkling 2 SiTU fused gate+up MoE parity (scalar + grouped matrix-core) with per-expert scales. */
+		auto situ_fn = [](float g, float u, float beta, float lbeta) -> float {
+			const float a = beta * std::tanh(g / beta) * (1.0f / (1.0f + std::exp(-g)));
+			const float b = lbeta * std::tanh(u / lbeta);
+			return a * b;
+		};
+		static const GgmlType situ_types[] = {
+			GgmlType::NVFP4, GgmlType::MXFP4, GgmlType::IQ2_XXS, GgmlType::TQ1_0
+		};
+		constexpr uint32_t kE = 6u, kTopK = 2u, kD = 256u, kFf = 128u;
+		constexpr float kBeta = 4.0f, kLBeta = 25.0f, kSentinel = 12345.0f;
+		struct SituCfg { const char *tag; uint32_t n_tok; uint32_t es; uint32_t ee; };
+		static const SituCfg cfgs[] = {
+			{"full",   16u, 0u, kE},
+			{"[1,4)",  16u, 1u, 4u},
+		};
+		for (size_t ti = 0u; ti < std::size(situ_types); ti++) {
+			const GgmlType t = situ_types[ti];
+			SplitMix64 rng(0x51700000ull + ti * 1337ull);
+			const size_t rb   = ggml_row_nbytes(t, kD);
+			const size_t estr = rb * (2u * kFf);
+			std::vector<uint8_t> wbytes(kE * estr);
+			fill_ggml_rows(t, kD, 2u * kFf * kE, rng, 0.2f, wbytes.data());
+			std::vector<float> gscale(kE);
+			for (uint32_t e = 0u; e < kE; e++)
+				gscale[e] = ((e & 1u) ? -1.0f : 1.0f) * (0.4f + 0.15f * static_cast<float>(e));
+			for (const SituCfg &sc : cfgs) {
+				std::vector<float> x(static_cast<size_t>(sc.n_tok) * kD);
+				for (float &v : x)
+					v = rng.uniform(-1.0f, 1.0f);
+				std::vector<int32_t> eids(static_cast<size_t>(sc.n_tok) * kTopK);
+				for (uint32_t tok = 0u; tok < sc.n_tok; tok++) {
+					eids[tok * kTopK + 0u] = static_cast<int32_t>(tok % kE);
+					eids[tok * kTopK + 1u] = (tok == sc.n_tok - 1u) ? -1 : static_cast<int32_t>((tok + 2u) % kE);
+				}
+				std::vector<float> ref(static_cast<size_t>(sc.n_tok) * kTopK * kFf, kSentinel);
+				std::vector<float> row_f(kD);
+				for (uint32_t tok = 0u; tok < sc.n_tok; tok++) {
+					const float *xt = x.data() + static_cast<size_t>(tok) * kD;
+					for (uint32_t k = 0u; k < kTopK; k++) {
+						const int32_t e = eids[tok * kTopK + k];
+						if (e < 0 || static_cast<uint32_t>(e) < sc.es || static_cast<uint32_t>(e) >= sc.ee)
+							continue;
+						const uint8_t *ebase = wbytes.data() + static_cast<size_t>(e) * estr;
+						float *dst = ref.data() + (static_cast<size_t>(tok) * kTopK + k) * kFf;
+						for (uint32_t j = 0u; j < kFf; j++) {
+							dequantize_row(t, ebase + static_cast<size_t>(j) * rb, kD, row_f.data());
+							double dg = 0.0;
+							for (uint32_t c = 0u; c < kD; c++)
+								dg += static_cast<double>(row_f[c]) * xt[c];
+							dequantize_row(t, ebase + static_cast<size_t>(kFf + j) * rb, kD, row_f.data());
+							double du = 0.0;
+							for (uint32_t c = 0u; c < kD; c++)
+								du += static_cast<double>(row_f[c]) * xt[c];
+							dst[j] = situ_fn(static_cast<float>(dg) * gscale[e],
+									 static_cast<float>(du) * gscale[e], kBeta, kLBeta);
+						}
+					}
+				}
+				for (const PathPlan &pl : plans) {
+					if (!pl.run)
+						continue;
+					std::vector<float> got(ref.size(), kSentinel);
+					const int rc = be.moe_gate_up_situ_dispatch(t, kD, kFf, kE, sc.es, sc.ee,
+										    wbytes.data(), wbytes.size(), x, gscale,
+										    eids, sc.n_tok, kTopK, kBeta, kLBeta,
+										    pl.path, got);
+					if (rc != 0) {
+						rep_fail("%s moe SiTU_%s %-6s path=%-6s: dispatch failed rc=%d",
+							 be.name(), ggml_name(t), sc.tag, matmul_path_name(pl.path), rc);
+						continue;
+					}
+					double max_abs = 0.0, ref_max = 0.0;
+					bool finite = true, sentinel_ok = true;
+					for (size_t i = 0u; i < ref.size(); i++) {
+						if (ref[i] == kSentinel) {
+							if (got[i] != kSentinel)
+								sentinel_ok = false;
+							continue;
+						}
+						if (!std::isfinite(got[i])) {
+							finite = false;
+							continue;
+						}
+						max_abs = std::max(max_abs, std::fabs(static_cast<double>(got[i]) - ref[i]));
+						ref_max = std::max(ref_max, std::fabs(static_cast<double>(ref[i])));
+					}
+					const double rel = max_abs / std::max(ref_max, 1e-6);
+					const double ceil_rel = (pl.path == MatmulPath::Scalar) ? 5e-4 : 2e-2;
+					if (finite && sentinel_ok && rel <= ceil_rel) {
+						rep_pass("%s moe SiTU_%-7s %-6s path=%-6s max_abs=%.2e rel=%.2e (ref_max=%.2f)",
+							 be.name(), ggml_name(t), sc.tag, matmul_path_name(pl.path),
+							 max_abs, rel, ref_max);
+					} else {
+						rep_fail("%s moe SiTU_%-7s %-6s path=%-6s FAILED: finite=%d sentinel=%d max_abs=%.3e rel=%.3e (ceil %.1e)",
+							 be.name(), ggml_name(t), sc.tag, matmul_path_name(pl.path),
+							 finite ? 1 : 0, sentinel_ok ? 1 : 0, max_abs, rel, ceil_rel);
+					}
+				}
 			}
 		}
 	}
