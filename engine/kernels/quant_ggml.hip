@@ -3427,7 +3427,7 @@ DEFINE_MATMUL_GGML_SUPER_HIP(matmul_tq2_0,   GGML_TQ2_0)
 #undef DEFINE_MATMUL_GGML_SUPER_HIP
 
 /* -------------------------------------------------------------------------- */
-/* 3. MoE Expert Gate+Up SwiGLU & Down Weighted Reduce (all 17 GGML types)    */
+/* 3. MoE Expert Gate+Up SwiGLU & Down Weighted Reduce (all 26 GGML types)    */
 /* -------------------------------------------------------------------------- */
 
 /*
@@ -3823,7 +3823,7 @@ DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_tq2_0,   GGML_TQ2_0)
 #undef DEFINE_MOE_DOWN_HIP
 
 /* -------------------------------------------------------------------------- */
-/* 4. Matrix-core (WMMA) dense GEMM + token-grouped MoE kernels (17 types)    */
+/* 4. Matrix-core (WMMA) dense GEMM + token-grouped MoE kernels (26 types)    */
 /*    matmul_<type>_wmma, moe_grouped_gate_up_swiglu_<type>_wmma,             */
 /*    moe_grouped_gate_up_situ_<type>_wmma and moe_grouped_down_<type>_wmma   */
 /*    on 64 x 64 x 32 tiles with 128 threads (4 wave32s). BF16 weights run    */

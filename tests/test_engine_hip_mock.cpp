@@ -4899,6 +4899,7 @@ void test_hip_ggml_superblock_registry()
 		wb.ggml_type              = GgmlType::MXFP4;
 		wb.n_planes               = 2u;
 		wb.format_flags           = kGgmlFlagHasGlobalScale;
+		wb.materialized           = false;
 		wb.planes[0].layout       = PlaneLayout::RowMajor;
 		wb.planes[0].dtype        = PlaneDtype::RawBlock;
 		wb.planes[0].row_bytes    = static_cast<uint32_t>(ggml_row_nbytes(GgmlType::MXFP4, d_model));
@@ -4916,6 +4917,25 @@ void test_hip_ggml_superblock_registry()
 		CHECK_EQ(reg.validate_bundle(wb, d_model, 70u, true), -EINVAL);
 		wb.format_flags = kGgmlFlagHasGlobalScale;
 		wb.planes[1].layout = PlaneLayout::RowMajor;
+		CHECK_EQ(reg.validate_bundle(wb, d_model, 70u, true), -EINVAL);
+		wb.planes[1].layout        = PlaneLayout::InputVec;
+		wb.planes[1].expert_stride = 4u;
+		wb.planes[0].nbytes        = static_cast<size_t>(wb.planes[0].row_bytes) * 70u * 4u;
+		wb.planes[1].nbytes        = 8u; /* truncated for 4 experts */
+		CHECK_EQ(reg.validate_bundle(wb, d_model, 70u, true), -EINVAL);
+		wb.planes[1].nbytes        = 16u;
+		CHECK_EQ(reg.validate_bundle(wb, d_model, 70u, true), 0);
+		wb.materialized            = true;
+		wb.planes[1].data          = nullptr;
+		CHECK_EQ(reg.validate_bundle(wb, d_model, 70u, true), -EINVAL);
+		const float ok_sc[4] = {1.0f, 0.5f, 2.0f, 0.25f};
+		wb.planes[1].data    = reinterpret_cast<const uint8_t *>(ok_sc);
+		CHECK_EQ(reg.validate_bundle(wb, d_model, 70u, true), 0);
+		const float nan_sc[4] = {1.0f, std::numeric_limits<float>::quiet_NaN(), 2.0f, 0.25f};
+		wb.planes[1].data     = reinterpret_cast<const uint8_t *>(nan_sc);
+		CHECK_EQ(reg.validate_bundle(wb, d_model, 70u, true), -EINVAL);
+		const float inf_sc[4] = {1.0f, 0.5f, std::numeric_limits<float>::infinity(), 0.25f};
+		wb.planes[1].data     = reinterpret_cast<const uint8_t *>(inf_sc);
 		CHECK_EQ(reg.validate_bundle(wb, d_model, 70u, true), -EINVAL);
 
 		void *tmap_ptr = reinterpret_cast<void *>(0xA000u);
@@ -5000,6 +5020,79 @@ void test_hip_ggml_superblock_registry()
 						 {0x5000u, 0x1000u, 0x9000u, 1u, d_model, 70u, c.id, sw.row_bytes[0],
 						  128u, 1u, 0xC000u, reinterpret_cast<uint64_t>(lc.dummy_buf),
 						  reinterpret_cast<uint64_t>(lc.dummy_buf), 0u, 0u, 0xD100u, 1u}));
+		}
+		/* Scaled SiTU (decode + grouped WMMA), mixed-type scaled generic MoE, and zero-expert guards */
+		{
+			static constexpr const char *kSigSituGs    = "ppppp" "uuuuuuu" "qquu" "puq";
+			static constexpr const char *kSigGrpSituGs = "pppppp" "uuuu" "qquu" "puq";
+			static constexpr const char *kSigGenGUGs   = "ppppp" "uuuuuuuuuu" "qqq" "puqpuq";
+			auto f32_bits = [](float v) -> uint64_t {
+				uint32_t u = 0u;
+				std::memcpy(&u, &v, sizeof(u));
+				return u;
+			};
+			void *es_ptr = reinterpret_cast<void *>(0xE100u);
+			HipExpertWeight s_situ = wmma_ggml_expert(GgmlType::Q4_1, d_model, 2u * d_ff, 4u, 0x2200u);
+			s_situ.n_planes         = 2u;
+			s_situ.format_flags     = kGgmlFlagHasGlobalScale;
+			s_situ.bufs[1]          = reinterpret_cast<void *>(0xD500u);
+			s_situ.plane_dtypes[1]  = PlaneDtype::F32;
+			s_situ.plane_layouts[1] = PlaneLayout::InputVec;
+			s_situ.row_bytes[1]     = 0u;
+			s_situ.expert_stride[1] = 4u;
+			HipExpertWeight s_dn = make_scaled_e(GgmlType::Q4_1, 0x4400u, 0xD600u, 4u);
+			CHECK(reg.supports_grouped_moe_situ_layer(s_situ, s_dn));
+
+			cap.sig = kSigSituGs;
+			cap.launches.clear();
+			const uint64_t uoff_situ = static_cast<uint64_t>(d_ff) * static_cast<uint64_t>(s_situ.row_bytes[0]);
+			CHECK_EQ(reg.launch_moe_gate_up_situ(lc, x_ptr, s_situ, ids_ptr, es_ptr, act_ptr, n_tok,
+							     d_model, d_ff, top_k, exp_start, exp_end, 4.0f, 25.0f), 0);
+			CHECK(wmma_expect_launch(cap, "moe_gate_up_situ_q4_1", (d_ff + 3u) / 4u, n_tok * top_k, 128u,
+						 {0x5000u, 0x2200u, 0x6000u, 0xE100u, 0x8000u, n_tok, d_model, d_ff, top_k,
+						  exp_start, exp_end, s_situ.row_bytes[0], s_situ.expert_stride[0], uoff_situ,
+						  f32_bits(4.0f), f32_bits(25.0f), 0xD500u, 1u, 4u}));
+
+			cap.sig = kSigGrpSituGs;
+			cap.launches.clear();
+			CHECK_EQ(reg.launch_moe_grouped_gate_up_situ(lc, x_ptr, s_situ, es_ptr, tmap_ptr, tcnt_ptr,
+								     act_ptr, 4u, d_model, d_ff, exp_start, 4.0f, 25.0f), 0);
+			CHECK(wmma_expect_launch(cap, "moe_grouped_gate_up_situ_q4_1_wmma", (d_ff + 63u) / 64u, 4u, 128u,
+						 {0x5000u, 0x2200u, 0xE100u, 0xA000u, 0xB000u, 0x8000u, d_model, d_ff,
+						  exp_start, s_situ.row_bytes[0], s_situ.expert_stride[0], uoff_situ,
+						  f32_bits(4.0f), f32_bits(25.0f), 0xD500u, 1u, 4u}));
+
+			/* Mixed-type generic MoE: scaled Q4_1 gate + unscaled MXFP4 up */
+			HipExpertWeight g_sc = make_scaled_e(GgmlType::Q4_1, 0x2000u, 0xD200u, 4u);
+			HipExpertWeight u_plain = wmma_ggml_expert(GgmlType::MXFP4, d_model, d_ff, 4u, 0x3000u);
+			cap.sig = kSigGenGUGs;
+			cap.launches.clear();
+			CHECK_EQ(reg.launch_moe_gate_up(lc, x_ptr, g_sc, u_plain, false, ids_ptr, act_ptr, n_tok,
+							d_model, d_ff, top_k, exp_start, exp_end), 0);
+			CHECK(wmma_expect_launch(cap, "moe_gate_up_swiglu_generic", (d_ff + 3u) / 4u, n_tok * top_k, 128u,
+						 {0x5000u, 0x2000u, 0x3000u, 0x6000u, 0x8000u, n_tok, d_model, d_ff, top_k,
+						  exp_start, exp_end, 3u, 39u, g_sc.row_bytes[0], u_plain.row_bytes[0],
+						  g_sc.expert_stride[0], u_plain.expert_stride[0], 0u,
+						  0xD200u, 1u, 4u, reinterpret_cast<uint64_t>(lc.dummy_buf), 0u, 0u}));
+
+			/* Zero-expert slice (n_local == 0): valid descriptor, rejected by grouped launches, safe down zeroing */
+			HipExpertWeight empty_e = g_sc;
+			empty_e.n_local = 0u;
+			empty_e.bufs[0] = nullptr;
+			empty_e.bufs[1] = nullptr;
+			CHECK(reg.supports_grouped_moe_layer(empty_e, empty_e, false, empty_e, 64u));
+			CHECK_EQ(reg.launch_moe_grouped_gate_up(lc, x_ptr, empty_e, empty_e, false, tmap_ptr, tcnt_ptr,
+								act_ptr, 4u, d_model, d_ff, 64u), -EINVAL);
+			CHECK_EQ(reg.launch_moe_grouped_down(lc, act_ptr, empty_e, tmap_ptr, tcnt_ptr,
+							     out_ptr, 4u, d_ff, d_model, 64u), -EINVAL);
+			cap.sig = kSigMoeDnGs;
+			cap.launches.clear();
+			CHECK_EQ(reg.launch_moe_down(lc, act_ptr, empty_e, ids_ptr, wt_ptr, out_ptr, n_tok,
+						     d_model, d_ff, top_k, 2u, 2u), 0);
+			CHECK(wmma_expect_launch(cap, "moe_down_weighted_reduce_q4_1", (d_model + 3u) / 4u, n_tok, 128u,
+						 {0x8000u, reinterpret_cast<uint64_t>(lc.dummy_buf), 0x6000u, 0x7000u,
+						  0x9000u, n_tok, d_model, d_ff, top_k, 2u, 2u, empty_e.row_bytes[0],
+						  empty_e.expert_stride[0], reinterpret_cast<uint64_t>(lc.dummy_buf), 1u, 4u}));
 		}
 		lc.matmul_path = MatmulPath::Auto;
 		std::printf("  [PASS] 9 new GGML quant types + 2-plane global scale across embed/dense/MoE/grouped/HeadScreen\n");
