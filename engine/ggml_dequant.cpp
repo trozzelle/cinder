@@ -1532,36 +1532,16 @@ void dequantize_row(GgmlType type, const uint8_t *row_ptr, uint64_t ne0, float *
 
 int load_tensor_f32(const TensorView *tv, std::vector<float> &out)
 {
-	if (!tv || tv->format != WeightFormat::GgmlBlock || !tv->data || !ggml_type_supported(tv->type))
+	if (!tv || tv->format != WeightFormat::GgmlBlock)
 		return -EINVAL;
-	const uint64_t ne0 = tv->dims[0];
-	const uint64_t nelements = tv->nelements();
-	if (ne0 == 0u || (nelements % ne0) != 0u)
-		return -EINVAL;
-	const size_t row_bytes = ggml_row_nbytes(tv->type, ne0);
-	const uint64_t nrows = nelements / ne0;
-	if (row_bytes == 0u || nrows * row_bytes > tv->nbytes)
-		return -EINVAL;
-
-	out.resize(static_cast<size_t>(nelements));
-	for (uint64_t r = 0; r < nrows; r++)
-		dequantize_row(tv->type, tv->data + r * row_bytes, ne0, out.data() + r * ne0);
-	return 0;
+	return load_weight_f32(tv, out);
 }
 
 int validate_matrix_tensor(const TensorView *tv, uint64_t expected_in, uint64_t expected_out)
 {
-	if (!tv || !tv->data || !ggml_type_supported(tv->type))
+	if (!tv || tv->format != WeightFormat::GgmlBlock)
 		return -EINVAL;
-	if (tv->ndims < 2u || tv->dims[0] != expected_in || tv->dims[1] != expected_out)
-		return -EINVAL;
-	const size_t row_bytes = ggml_row_nbytes(tv->type, tv->dims[0]);
-	uint64_t total_bytes = 0u;
-	if (row_bytes == 0u ||
-	    __builtin_mul_overflow(tv->dims[1], static_cast<uint64_t>(row_bytes), &total_bytes) ||
-	    total_bytes > tv->nbytes)
-		return -EINVAL;
-	return 0;
+	return validate_weight_matrix(tv, expected_in, expected_out);
 }
 
 int validate_expert_tensor(const TensorView *tv,
@@ -1569,22 +1549,9 @@ int validate_expert_tensor(const TensorView *tv,
 			   uint64_t expected_out,
 			   uint64_t expected_experts)
 {
-	if (!tv || !tv->data || !ggml_type_supported(tv->type))
+	if (!tv || tv->format != WeightFormat::GgmlBlock)
 		return -EINVAL;
-	if (tv->ndims < 3u ||
-	    tv->dims[0] != expected_in ||
-	    tv->dims[1] != expected_out ||
-	    tv->dims[2] != expected_experts)
-		return -EINVAL;
-	const size_t row_bytes = ggml_row_nbytes(tv->type, expected_in);
-	uint64_t exp_bytes = 0u;
-	uint64_t total_bytes = 0u;
-	if (row_bytes == 0u ||
-	    __builtin_mul_overflow(expected_out, static_cast<uint64_t>(row_bytes), &exp_bytes) ||
-	    __builtin_mul_overflow(exp_bytes, expected_experts, &total_bytes) ||
-	    total_bytes > tv->nbytes)
-		return -EINVAL;
-	return 0;
+	return validate_weight_expert(tv, expected_in, expected_out, expected_experts);
 }
 
 int load_conv1d_weight_f32(const TensorView *conv,

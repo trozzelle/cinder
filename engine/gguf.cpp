@@ -1087,10 +1087,6 @@ int GgufFile::link_scale_companions(std::string *err)
 				return rc;
 		}
 
-		/* Inkling 2 owns ffn_gate_up_exps.scale and ffn_down_exps.scale separately. */
-		if (is_inkling2 && is_inkling2_owned_expert_weight(tv.name))
-			continue;
-
 		auto it_sc = tensor_index_.find(stem + ".scale");
 		if (it_sc == tensor_index_.end())
 			continue;
@@ -1100,6 +1096,15 @@ int GgufFile::link_scale_companions(std::string *err)
 						  /*require_positive=*/false, vals, err);
 		if (rc != 0)
 			return rc;
+
+		/* Inkling 2 owns ffn_gate_up_exps.scale and ffn_down_exps.scale separately. */
+		if (is_inkling2 && is_inkling2_owned_expert_weight(tv.name)) {
+			if (stv.nelements() != exp_count) {
+				set_err(err, "invalid shape for Inkling 2 expert scale tensor '" + stv.name + "'");
+				return -EINVAL;
+			}
+			continue;
+		}
 
 		WeightBundle wb = weight_bundle_from_tensor_view(tv);
 		if (wb.n_planes != 1u) {
@@ -2092,15 +2097,14 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			if (!is_ple_embd_scale_name(tv.name)) {
 				const size_t suf_len = ends_with(tv.name, ".input_scale") ? 12u : 6u;
 				const std::string wname = tv.name.substr(0, tv.name.size() - suf_len) + ".weight";
-				if (is_model_tensor_name(wname, total_blocks)) {
-					auto it_w = tensor_index_.find(wname);
-					if (it_w == tensor_index_.end() ||
-					    (tensors_[it_w->second].ndims != 2u &&
-					     tensors_[it_w->second].ndims != 3u)) {
-						set_err(err, "unhandled companion scale tensor '" + tv.name +
-							     "' without matching 2D/3D weight '" + wname + "'");
-						return -ENOTSUP;
-					}
+				auto it_w = tensor_index_.find(wname);
+				if (it_w == tensor_index_.end() ||
+				    is_ple_embd_weight_name(wname) ||
+				    (tensors_[it_w->second].ndims != 2u &&
+				     tensors_[it_w->second].ndims != 3u)) {
+					set_err(err, "unhandled companion scale tensor '" + tv.name +
+						     "' without matching 2D/3D weight '" + wname + "'");
+					return -ENOTSUP;
 				}
 			}
 		}
