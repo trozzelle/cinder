@@ -1,0 +1,379 @@
+/*
+ * Cinder CLI unit tests: tests/test_cinder_bench.cpp
+ *
+ * Offline tests for `cinder bench`: arg parsing, matrix grouping, synthetic
+ * prompt generation (cold nonce vs warm prefix), [cinder-infer] stderr parser,
+ * ScalarStats math, mock-driver suite execution (warmups, concurrency, errors,
+ * cancellation), and Markdown/JSON/CSV + --baseline round-trip formatting.
+ */
+
+#include "cli/cinder_bench.h"
+#include "json.h"
+
+#include <cassert>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+using namespace cinder::cli;
+
+namespace {
+
+bool approx(double a, double b, double eps = 1e-3)
+{
+	return std::fabs(a - b) <= eps;
+}
+
+void test_parse_bench_args_defaults_and_sweeps()
+{
+	BenchOptions opts;
+	std::string err;
+	const int rc = parse_bench_args(
+		{"mlx-community/Qwen3-8B-4bit",
+		 "-p", "512,2048,512",
+		 "-n", "64,128",
+		 "-c", "1,4,1",
+		 "--mode", "single-metal,single-hip,single-metal",
+		 "--kv-type", "f16,q8_0",
+		 "--warmup", "2",
+		 "-r", "5",
+		 "--seed", "99",
+		 "--warm-prefix",
+		 "--no-keep-awake",
+		 "--format=json",
+		 "-o", "/tmp/out.json",
+		 "--baseline", "/tmp/base.json",
+		 "--", "--fast-prefill", "--split-layer", "20"},
+		opts, err);
+	assert(rc == 0);
+	assert(opts.model == "mlx-community/Qwen3-8B-4bit");
+	assert(opts.prompt_tokens == (std::vector<uint32_t>{512u, 2048u}));
+	assert(opts.gen_tokens == (std::vector<uint32_t>{64u, 128u}));
+	assert(opts.concurrencies == (std::vector<uint32_t>{1u, 4u}));
+	assert(opts.modes == (std::vector<std::string>{"single-metal", "single-hip"}));
+	assert(opts.kv_types == (std::vector<std::string>{"f16", "q8_0"}));
+	assert(opts.warmup == 2u);
+	assert(opts.repeats == 5u);
+	assert(opts.seed == 99u);
+	assert(opts.warm_prefix);
+	assert(!opts.keep_awake);
+	assert(opts.format == BenchOutputFormat::Json);
+	assert(opts.output_path == "/tmp/out.json");
+	assert(opts.baseline_path == "/tmp/base.json");
+	assert(opts.extra_args == (std::vector<std::string>{"--fast-prefill", "--split-layer", "20"}));
+}
+
+void test_parse_bench_args_validation_errors()
+{
+	auto expect_fail = [](const std::vector<std::string> &args) {
+		BenchOptions opts;
+		std::string err;
+		const int rc = parse_bench_args(args, opts, err);
+		assert(rc == -EINVAL);
+		assert(!err.empty());
+	};
+
+	expect_fail({});
+	expect_fail({"--driver", "infer", "--url", "http://127.0.0.1:18080"});
+	expect_fail({"m.gguf", "--driver", "infer", "-c", "2"});
+	expect_fail({"--url", "http://127.0.0.1:18080", "--mode", "single-metal"});
+	expect_fail({"--url", "http://127.0.0.1:18080", "--kv-type", "q8_0"});
+	expect_fail({"--url", "https://example.com"});
+	expect_fail({"m.gguf", "-p", "0"});
+	expect_fail({"m.gguf", "-n", "0"});
+	expect_fail({"m.gguf", "-c", "0"});
+	expect_fail({"m.gguf", "-r", "0"});
+	expect_fail({"m.gguf", "--mode", "quantum-gpu"});
+	expect_fail({"m.gguf", "--kv-type", "int2"});
+	expect_fail({"m.gguf", "--format", "yaml"});
+	expect_fail({"m.gguf", "--unknown-flag"});
+
+	/* --url without model is valid and normalizes mode/kv_type. */
+	BenchOptions url_opts;
+	std::string err;
+	assert(parse_bench_args({"--url", "http://127.0.0.1:18080"}, url_opts, err) == 0);
+	assert(url_opts.modes == (std::vector<std::string>{"remote"}));
+	assert(url_opts.kv_types == (std::vector<std::string>{"-"}));
+}
+
+void test_matrix_expansion_and_context_len()
+{
+	BenchOptions opts;
+	opts.modes         = {"single-metal", "single-hip"};
+	opts.kv_types      = {"f16", "q8_0"};
+	opts.prompt_tokens = {512u, 4096u};
+	opts.gen_tokens    = {128u};
+	opts.concurrencies = {1u, 4u};
+
+	assert(resolve_bench_context_len(opts) == 4096u + 128u + 256u);
+	opts.context_len = 8192u;
+	assert(resolve_bench_context_len(opts) == 8192u);
+
+	const auto cells = expand_bench_cells(opts);
+	assert(cells.size() == 16u);
+	/* First 4 cells must all be (single-metal, f16). */
+	for (size_t i = 0u; i < 4u; ++i) {
+		assert(cells[i].mode == "single-metal");
+		assert(cells[i].kv_type == "f16");
+	}
+	/* Next 4 cells must all be (single-metal, q8_0). */
+	for (size_t i = 4u; i < 8u; ++i) {
+		assert(cells[i].mode == "single-metal");
+		assert(cells[i].kv_type == "q8_0");
+	}
+	/* Last 4 cells must all be (single-hip, q8_0). */
+	for (size_t i = 12u; i < 16u; ++i) {
+		assert(cells[i].mode == "single-hip");
+		assert(cells[i].kv_type == "q8_0");
+	}
+}
+
+void test_prompt_generation_cold_vs_warm()
+{
+	const std::string c0 = build_synthetic_prompt_estimated(512u, 4.0, 42u, false, 0u, 0u);
+	const std::string c1 = build_synthetic_prompt_estimated(512u, 4.0, 42u, false, 1u, 0u);
+	const std::string c2 = build_synthetic_prompt_estimated(512u, 4.0, 42u, false, 1u, 1u);
+	assert(c0 != c1);
+	assert(c1 != c2);
+	assert(c0.rfind("[bench run 42-0-0] ", 0u) == 0u);
+	assert(c1.rfind("[bench run 42-1-0] ", 0u) == 0u);
+	assert(c2.rfind("[bench run 42-1-1] ", 0u) == 0u);
+
+	const std::string w0 = build_synthetic_prompt_estimated(512u, 4.0, 42u, true, 0u, 0u);
+	const std::string w1 = build_synthetic_prompt_estimated(512u, 4.0, 42u, true, 5u, 3u);
+	assert(w0 == w1);
+	assert(w0.rfind("[bench warm 42] ", 0u) == 0u);
+
+	const std::string longer = build_synthetic_prompt_estimated(2048u, 4.0, 42u, false, 0u, 0u);
+	assert(longer.size() > c0.size() * 3u);
+}
+
+void test_parse_cinder_infer_stats_line()
+{
+	const std::string stderr_sample =
+		"[engine] loading weights...\n"
+		"[cinder-infer] mode=layer-split arch=qwen35moe prompt_tokens=512 generated_tokens=128 "
+		"prefill_tok_s=1420.50 decode_tok_s=88.25 handoff_us=42.3 "
+		"state_transfer_ms=1.75 spec_accept_rate=0.625 spec_zero_replay=true "
+		"expert_split_active=12 expert_split_skip=4 zero_copy=true\n";
+
+	ParsedInferStats st;
+	assert(parse_cinder_infer_stats_line(stderr_sample, st) == 0);
+	assert(st.mode == "layer-split");
+	assert(st.arch == "qwen35moe");
+	assert(st.prompt_tokens == 512u);
+	assert(st.generated_tokens == 128u);
+	assert(approx(st.prefill_tok_s, 1420.5));
+	assert(approx(st.decode_tok_s, 88.25));
+	assert(approx(st.handoff_us, 42.3));
+	assert(approx(st.state_transfer_ms, 1.75));
+	assert(approx(st.spec_accept_rate, 0.625));
+	assert(st.zero_copy);
+
+	ParsedInferStats bad;
+	assert(parse_cinder_infer_stats_line("no stats here\n", bad) == -ENOENT);
+	assert(parse_cinder_infer_stats_line("[cinder-infer] prompt_tokens=10\n", bad) == -EIO);
+}
+
+void test_scalar_stats_math()
+{
+	const ScalarStats one = compute_scalar_stats({42.5});
+	assert(approx(one.mean, 42.5));
+	assert(approx(one.stddev, 0.0));
+	assert(approx(one.p50, 42.5));
+	assert(approx(one.p95, 42.5));
+	assert(approx(one.min, 42.5));
+	assert(approx(one.max, 42.5));
+
+	/* Sorted: 10, 20, 30, 40, 50 -> mean=30, sample stddev=sqrt(250)=15.8114, p50=30, p95=48 */
+	const ScalarStats five = compute_scalar_stats({50.0, 10.0, 40.0, 20.0, 30.0});
+	assert(approx(five.mean, 30.0));
+	assert(approx(five.stddev, std::sqrt(250.0), 1e-4));
+	assert(approx(five.min, 10.0));
+	assert(approx(five.max, 50.0));
+	assert(approx(five.p50, 30.0));
+	assert(approx(five.p95, 48.0));
+}
+
+class MockBenchDriver : public BenchDriver {
+public:
+	int prepare_calls = 0;
+	int finish_calls  = 0;
+	int iter_calls    = 0;
+	bool fail_second_mode = false;
+	std::vector<std::vector<std::string>> seen_prompts;
+
+	int prepare_cell(const std::string &mode,
+			 const std::string & /*kv_type*/,
+			 uint32_t /*max_concurrency*/,
+			 uint32_t /*context_len*/,
+			 BenchCellContext &ctx,
+			 std::string *err) override
+	{
+		++prepare_calls;
+		if (fail_second_mode && mode == "single-hip") {
+			if (err)
+				*err = "simulated OOM";
+			return -ENOMEM;
+		}
+		ctx.resolved_mode   = (mode == "auto") ? "single-metal" : mode;
+		ctx.active_model_id = "mock-model";
+		ctx.has_zero_copy   = true;
+		ctx.zero_copy       = true;
+		return 0;
+	}
+
+	int run_iteration(const BenchRequest &req,
+			  BenchIterationResult &out,
+			  std::string * /*err*/) override
+	{
+		++iter_calls;
+		seen_prompts.push_back(req.prompts);
+		out.requests.clear();
+		for (uint32_t w = 0u; w < req.concurrency; ++w) {
+			BenchSingleSample s;
+			s.prompt_tokens = req.target_prompt_tokens;
+			s.gen_tokens    = req.target_gen_tokens;
+			/* Warmup iteration 0 returns huge outlier so we prove warmup is excluded. */
+			const double mult = (req.iteration_index == 0u) ? 100.0 : 1.0;
+			s.ttft_ms       = 100.0 * mult;
+			s.prefill_tok_s = 2000.0 / mult;
+			s.decode_tok_s  = 100.0 / mult;
+			out.requests.push_back(s);
+		}
+		out.wall_ms          = 1000.0;
+		out.agg_decode_tok_s = 100.0 * static_cast<double>(req.concurrency);
+		return 0;
+	}
+
+	void finish_cell() override { ++finish_calls; }
+};
+
+void test_mock_driver_suite_stats_errors_and_cancel()
+{
+	BenchOptions opts;
+	opts.model         = "mock";
+	opts.modes         = {"auto", "single-hip"};
+	opts.kv_types      = {"f16"};
+	opts.prompt_tokens = {256u};
+	opts.gen_tokens    = {64u};
+	opts.concurrencies = {1u, 2u};
+	opts.warmup        = 1u;
+	opts.repeats       = 2u;
+
+	MockBenchDriver driver;
+	driver.fail_second_mode = true;
+	BenchReport report;
+	volatile sig_atomic_t cancel = 0;
+
+	const int rc = run_benchmark_suite(opts, driver, nullptr, &cancel, nullptr, report);
+	assert(rc == 1); /* second mode errored */
+	assert(driver.prepare_calls == 2);
+	assert(driver.finish_calls == 2);
+	/* Mode 0 ran 2 cells * (1 warmup + 2 repeats) = 6 iterations. */
+	assert(driver.iter_calls == 6);
+	assert(report.results.size() == 4u);
+
+	/* Cell 0: auto (resolved single-metal), c=1 */
+	assert(report.results[0].status == "ok");
+	assert(report.results[0].mode == "auto");
+	assert(report.results[0].resolved_mode == "single-metal");
+	assert(approx(report.results[0].ttft_ms.mean, 100.0));
+	assert(approx(report.results[0].decode_tok_s.mean, 100.0));
+	assert(approx(report.results[0].agg_decode_tok_s.mean, 100.0));
+
+	/* Cell 1: c=2 must have received 2 distinct cold prompts per iteration. */
+	assert(report.results[1].status == "ok");
+	assert(approx(report.results[1].agg_decode_tok_s.mean, 200.0));
+	assert(driver.seen_prompts[4].size() == 2u);
+	assert(driver.seen_prompts[4][0] != driver.seen_prompts[4][1]);
+
+	/* Cells 2 & 3: single-hip failed during prepare_cell. */
+	assert(report.results[2].status == "error");
+	assert(report.results[2].error == "simulated OOM");
+	assert(report.results[3].status == "error");
+
+	/* Cancellation returns 130 immediately. */
+	cancel = 1;
+	MockBenchDriver cancel_driver;
+	BenchReport cancel_report;
+	assert(run_benchmark_suite(opts, cancel_driver, nullptr, &cancel, nullptr, cancel_report) == 130);
+	assert(cancel_driver.prepare_calls == 0);
+}
+
+void test_formatters_and_baseline_round_trip()
+{
+	BenchReport base;
+	base.cinder_version = "0.1.0";
+	base.timestamp_utc  = "2026-12-12T12:00:00Z";
+	base.model.id       = "test-model";
+	base.host.cpu       = "Apple M4 Max";
+	base.host.ram_bytes = 128ull * 1024ull * 1024ull * 1024ull;
+
+	BenchCellResult r0;
+	r0.mode                      = "single-metal";
+	r0.resolved_mode             = "single-metal";
+	r0.kv_type                   = "f16";
+	r0.target_prompt_tokens      = 512u;
+	r0.target_gen_tokens         = 128u;
+	r0.concurrency               = 1u;
+	r0.actual_prompt_tokens_mean = 512.0;
+	r0.actual_gen_tokens_mean    = 128.0;
+	r0.ttft_ms                   = {100.0, 2.0, 100.0, 102.0, 98.0, 102.0};
+	r0.prefill_tok_s             = {2000.0, 20.0, 2000.0, 2020.0, 1980.0, 2020.0};
+	r0.decode_tok_s              = {100.0, 1.0, 100.0, 101.0, 99.0, 101.0};
+	r0.agg_decode_tok_s          = r0.decode_tok_s;
+	base.results.push_back(r0);
+
+	const std::string json_str = format_bench_json(base);
+	std::vector<BaselineEntry> parsed_base;
+	std::string err;
+	assert(load_bench_baseline_json(json_str, parsed_base, &err) == 0);
+	assert(parsed_base.size() == 1u);
+
+	/* New run: 25% faster decode, 20% lower TTFT, plus early-EOS second row (unmatched). */
+	BenchReport cur = base;
+	cur.results[0].ttft_ms.mean       = 80.0;
+	cur.results[0].prefill_tok_s.mean = 2500.0;
+	cur.results[0].decode_tok_s.mean  = 125.0;
+
+	BenchCellResult r1 = r0;
+	r1.target_prompt_tokens   = 2048u;
+	r1.actual_gen_tokens_mean = 42.0; /* early EOS: >5% drift from 128 */
+	cur.results.push_back(r1);
+
+	apply_bench_baseline(cur, parsed_base);
+	assert(cur.results[0].baseline.matched);
+	assert(approx(cur.results[0].baseline.prefill_pct, 25.0));
+	assert(approx(cur.results[0].baseline.decode_pct, 25.0));
+	assert(approx(cur.results[0].baseline.ttft_pct, -20.0));
+	assert(!cur.results[1].baseline.matched);
+
+	const std::string md = format_bench_markdown(cur);
+	assert(md.find("| Mode") != std::string::npos);
+	assert(md.find("+25.0%") != std::string::npos);
+	assert(md.find("128 (42)") != std::string::npos);
+
+	const std::string csv = format_bench_csv(cur);
+	assert(csv.find("mode,resolved_mode,kv_type") == 0u);
+	assert(csv.find("single-metal,single-metal,f16,512,128,1,false") != std::string::npos);
+}
+
+} /* namespace */
+
+int main()
+{
+	test_parse_bench_args_defaults_and_sweeps();
+	test_parse_bench_args_validation_errors();
+	test_matrix_expansion_and_context_len();
+	test_prompt_generation_cold_vs_warm();
+	test_parse_cinder_infer_stats_line();
+	test_scalar_stats_math();
+	test_mock_driver_suite_stats_errors_and_cancel();
+	test_formatters_and_baseline_round_trip();
+	std::printf("test_cinder_bench: ALL PASSED\n");
+	return 0;
+}
