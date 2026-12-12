@@ -321,6 +321,72 @@ void test_managed_serve_crash_fast_fail()
 	assert(err.find("simulated startup failure") != std::string::npos);
 }
 
+void test_http_post_sse_truncated_chunked_and_missing_done()
+{
+	/* Truncated chunked stream (closed before 0\r\n\r\n terminator) -> -ECONNRESET. */
+	{
+		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+			const std::string c1 = "data: {\"ok\":1}\n\n";
+			char hex[32];
+			std::snprintf(hex, sizeof(hex), "%zx", c1.size());
+			const std::string resp =
+				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n" +
+				std::string(hex) + "\r\n" + c1 + "\r\n"; /* missing 0\r\n\r\n */
+			write_all(cfd, resp);
+		});
+		int status = 0;
+		std::string err;
+		const int rc = http_post_sse(srv.url("/sse"), "{}", HttpRequestOptions{}, status,
+					     [](std::string_view) { return true; }, &err);
+		assert(rc == -ECONNRESET);
+		assert(status == 200);
+	}
+
+	/* Content-Length satisfied but missing [DONE] marker -> -ECONNRESET. */
+	{
+		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+			const std::string sse = "data: {\"ok\":1}\n\n";
+			const std::string resp =
+				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
+				std::to_string(sse.size()) + "\r\nConnection: close\r\n\r\n" + sse;
+			write_all(cfd, resp);
+		});
+		int status = 0;
+		std::string err;
+		const int rc = http_post_sse(srv.url("/sse"), "{}", HttpRequestOptions{}, status,
+					     [](std::string_view) { return true; }, &err);
+		assert(rc == -ECONNRESET);
+	}
+
+	/* Mid-stream SSE cancellation -> -ECANCELED. */
+	{
+		std::atomic<bool> release_srv{false};
+		MockTcpServer srv([&](int cfd, const std::string & /*req*/) {
+			const std::string hdr =
+				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+				"data: {\"n\":1}\n\n";
+			write_all(cfd, hdr);
+			while (!release_srv.load())
+				::usleep(10000);
+		});
+		volatile sig_atomic_t cancel = 0;
+		HttpRequestOptions opts;
+		opts.timeout_ms  = 5000;
+		opts.cancel_flag = &cancel;
+		std::thread killer([&]() {
+			::usleep(80000);
+			cancel = 1;
+		});
+		int status = 0;
+		std::string err;
+		const int rc = http_post_sse(srv.url("/sse"), "{}", opts, status,
+					     [](std::string_view) { return true; }, &err);
+		release_srv.store(true);
+		killer.join();
+		assert(rc == -ECANCELED);
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -333,6 +399,7 @@ int main()
 	test_timeout_and_cancel();
 	test_keep_awake_guard_raii();
 	test_managed_serve_crash_fast_fail();
+	test_http_post_sse_truncated_chunked_and_missing_done();
 	std::printf("test_cinder_http_client: ALL PASSED\n");
 	return 0;
 }

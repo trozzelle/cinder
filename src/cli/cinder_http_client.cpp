@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+extern char **environ;
 
 namespace cinder::cli {
 namespace {
@@ -258,7 +259,16 @@ int connect_tcp(const ParsedUrl &u,
 			continue;
 		}
 
-		const int pr = poll_fd_until(fd, POLLOUT, deadline, cancel_flag, err);
+		const Clock::time_point attempt_deadline =
+			(ai->ai_next != nullptr)
+				? std::min(deadline, Clock::now() + std::chrono::seconds(3))
+				: deadline;
+		const int pr = poll_fd_until(fd, POLLOUT, attempt_deadline, cancel_flag, err);
+		if (pr == -ETIMEDOUT && ai->ai_next != nullptr && Clock::now() < deadline) {
+			last_errno = ETIMEDOUT;
+			::close(fd);
+			continue;
+		}
 		if (pr != 0) {
 			::close(fd);
 			::freeaddrinfo(res);
@@ -292,7 +302,11 @@ int send_all(int fd,
 		const int pr = poll_fd_until(fd, POLLOUT, deadline, cancel_flag, err);
 		if (pr != 0)
 			return pr;
+#if defined(MSG_NOSIGNAL) && !defined(SO_NOSIGPIPE)
+		const ssize_t n = ::send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL);
+#else
 		const ssize_t n = ::send(fd, data.data() + off, data.size() - off, 0);
+#endif
 		if (n < 0) {
 			if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
 				continue;
@@ -402,10 +416,15 @@ int read_headers_poll(int fd,
 		}
 		raw.append(buf, static_cast<size_t>(n));
 
-		size_t sep     = raw.find("\r\n\r\n");
-		size_t sep_len = 4u;
-		if (sep == std::string::npos) {
-			sep     = raw.find("\n\n");
+		const size_t crlf = raw.find("\r\n\r\n");
+		const size_t lflf = raw.find("\n\n");
+		size_t sep     = std::string::npos;
+		size_t sep_len = 0u;
+		if (crlf != std::string::npos && (lflf == std::string::npos || crlf <= lflf)) {
+			sep     = crlf;
+			sep_len = 4u;
+		} else if (lflf != std::string::npos) {
+			sep     = lflf;
 			sep_len = 2u;
 		}
 		if (sep != std::string::npos) {
@@ -534,13 +553,22 @@ private:
 
 class SseFrameParser {
 public:
+	static constexpr size_t kMaxLineBytes = 1024u * 1024u;
+
 	bool done() const { return done_; }
+	bool saw_done_marker() const { return saw_done_; }
+	bool stopped_by_callback() const { return callback_stopped_; }
+	bool overflowed() const { return overflowed_; }
 
 	bool feed(std::string_view bytes,
 		  const std::function<bool(std::string_view)> &on_event)
 	{
-		if (done_)
+		if (done_ || overflowed_)
 			return false;
+		if (line_buf_.size() + bytes.size() > kMaxLineBytes) {
+			overflowed_ = true;
+			return false;
+		}
 		line_buf_.append(bytes.data(), bytes.size());
 		while (!done_) {
 			const size_t nl = line_buf_.find('\n');
@@ -558,7 +586,7 @@ public:
 
 	void finish(const std::function<bool(std::string_view)> &on_event)
 	{
-		if (done_)
+		if (done_ || overflowed_)
 			return;
 		if (!line_buf_.empty()) {
 			if (line_buf_.back() == '\r')
@@ -586,6 +614,10 @@ private:
 			std::string_view payload(line.data() + kData.size(), line.size() - kData.size());
 			if (!payload.empty() && payload[0] == ' ')
 				payload.remove_prefix(1u);
+			if (event_data_.size() + payload.size() + 1u > kMaxLineBytes) {
+				overflowed_ = true;
+				return false;
+			}
 			if (has_data_)
 				event_data_.push_back('\n');
 			event_data_.append(payload.data(), payload.size());
@@ -600,11 +632,13 @@ private:
 		event_data_.clear();
 		has_data_ = false;
 		if (payload == "[DONE]") {
-			done_ = true;
+			saw_done_ = true;
+			done_     = true;
 			return false;
 		}
 		if (!on_event(payload)) {
-			done_ = true;
+			callback_stopped_ = true;
+			done_             = true;
 			return false;
 		}
 		return true;
@@ -612,8 +646,11 @@ private:
 
 	std::string line_buf_;
 	std::string event_data_;
-	bool        has_data_ = false;
-	bool        done_     = false;
+	bool        has_data_         = false;
+	bool        done_             = false;
+	bool        saw_done_         = false;
+	bool        callback_stopped_ = false;
+	bool        overflowed_       = false;
 };
 
 bool valid_header_token(std::string_view s)
@@ -842,24 +879,6 @@ int pick_ephemeral_loopback_port(uint16_t &out_port, std::string *err)
 	return 0;
 }
 
-void export_engine_env_for_child(const InstallPaths &paths)
-{
-	if (const char *env = std::getenv("CINDER_HIP_LIB"); !env || env[0] == '\0') {
-		const std::string hip = find_hip_library(paths);
-		if (!hip.empty())
-			::setenv("CINDER_HIP_LIB", hip.c_str(), 1);
-	}
-	if (const char *env = std::getenv("CINDER_HSACO"); !env || env[0] == '\0') {
-		const std::string hsaco = find_hsaco_file(paths);
-		if (!hsaco.empty())
-			::setenv("CINDER_HSACO", hsaco.c_str(), 1);
-	}
-	if (const char *env = std::getenv("MACRDNA_SOCKET"); !env || env[0] == '\0') {
-		const std::string sock = default_socket_path();
-		::setenv("MACRDNA_SOCKET", sock.c_str(), 1);
-	}
-}
-
 } /* namespace */
 
 int http_get(const std::string &url,
@@ -921,11 +940,20 @@ int http_post_sse(const std::string &url,
 
 	out_status = hdrs.status;
 	if (hdrs.status < 200 || hdrs.status >= 300) {
-		std::string err_body;
-		std::string ignore_err;
-		const auto err_deadline = std::min(deadline, Clock::now() + std::chrono::milliseconds(2000));
-		(void)read_buffered_body(sock.fd, hdrs, leftover, err_deadline, opts.cancel_flag,
-					 4096u, err_body, &ignore_err);
+		std::string err_body = leftover.substr(0u, 4096u);
+		if (err_body.size() < 4096u) {
+			const auto err_deadline = std::min(deadline, Clock::now() + std::chrono::milliseconds(1000));
+			char ebuf[1024];
+			while (err_body.size() < 4096u) {
+				std::string ignore;
+				if (poll_fd_until(sock.fd, POLLIN, err_deadline, opts.cancel_flag, &ignore) != 0)
+					break;
+				const ssize_t n = ::recv(sock.fd, ebuf, std::min(sizeof(ebuf), 4096u - err_body.size()), 0);
+				if (n <= 0)
+					break;
+				err_body.append(ebuf, static_cast<size_t>(n));
+			}
+		}
 		std::string msg = "HTTP " + std::to_string(hdrs.status);
 		const std::string trimmed = trim_ws(err_body);
 		if (!trimmed.empty())
@@ -946,6 +974,10 @@ int http_post_sse(const std::string &url,
 					return sse.feed(decoded, on_event);
 				},
 				err);
+			if (sse.overflowed()) {
+				set_err(err, "SSE event line exceeds 1 MiB limit");
+				return -EPROTO;
+			}
 			if (cr < 0)
 				return cr;
 			return (cr > 0 || sse.done() || chunked.done()) ? 1 : 0;
@@ -961,6 +993,10 @@ int http_post_sse(const std::string &url,
 		}
 		if (!slice.empty())
 			(void)sse.feed(slice, on_event);
+		if (sse.overflowed()) {
+			set_err(err, "SSE event line exceeds 1 MiB limit");
+			return -EPROTO;
+		}
 		if (sse.done())
 			return 1;
 		if (hdrs.has_content_length && content_read >= hdrs.content_length)
@@ -968,18 +1004,17 @@ int http_post_sse(const std::string &url,
 		return 0;
 	};
 
+	bool stream_complete = false;
 	if (!leftover.empty()) {
 		const int fr = feed_payload(leftover);
 		if (fr < 0)
 			return fr;
-		if (fr > 0) {
-			sse.finish(on_event);
-			return 0;
-		}
+		if (fr > 0)
+			stream_complete = true;
 	}
 
 	char buf[8192];
-	while (!sse.done()) {
+	while (!stream_complete && !sse.done()) {
 		const int pr = poll_fd_until(sock.fd, POLLIN, deadline, opts.cancel_flag, err);
 		if (pr != 0)
 			return pr;
@@ -995,12 +1030,29 @@ int http_post_sse(const std::string &url,
 		const int fr = feed_payload(std::string_view(buf, static_cast<size_t>(n)));
 		if (fr < 0)
 			return fr;
-		if (fr > 0)
+		if (fr > 0) {
+			stream_complete = true;
 			break;
+		}
 	}
 
 	sse.finish(on_event);
-	return 0;
+	if (sse.overflowed()) {
+		set_err(err, "SSE event line exceeds 1 MiB limit");
+		return -EPROTO;
+	}
+	if (sse.stopped_by_callback() || sse.saw_done_marker())
+		return 0;
+	if (hdrs.chunked && !chunked.done()) {
+		set_err(err, "SSE stream closed before chunked terminator");
+		return -ECONNRESET;
+	}
+	if (hdrs.has_content_length && content_read < hdrs.content_length) {
+		set_err(err, "SSE stream closed before Content-Length satisfied");
+		return -ECONNRESET;
+	}
+	set_err(err, "SSE stream ended without [DONE] marker");
+	return -ECONNRESET;
 }
 
 ManagedServeProcess::~ManagedServeProcess()
@@ -1048,6 +1100,53 @@ int ManagedServeProcess::start(const InstallPaths &paths,
 	for (const auto &a : cfg.extra_args)
 		argv_strs.push_back(a);
 
+	/* Prepare argv and envp in the parent so the child performs only async-signal-safe calls. */
+	std::vector<char *> cargv;
+	cargv.reserve(argv_strs.size() + 1u);
+	for (auto &s : argv_strs)
+		cargv.push_back(s.data());
+	cargv.push_back(nullptr);
+
+	std::vector<std::string> env_strs;
+	bool has_hip_lib = false;
+	bool has_hsaco   = false;
+	bool has_sock    = false;
+	if (environ != nullptr) {
+		for (char **ep = environ; *ep != nullptr; ++ep) {
+			const std::string_view kv(*ep);
+			/* Strip CINDER_API_KEY so an ephemeral loopback managed server never mismatches a remote key. */
+			if (kv.rfind("CINDER_API_KEY=", 0u) == 0u)
+				continue;
+			if (kv.rfind("CINDER_HIP_LIB=", 0u) == 0u && kv.size() > 15u)
+				has_hip_lib = true;
+			else if (kv.rfind("CINDER_HSACO=", 0u) == 0u && kv.size() > 13u)
+				has_hsaco = true;
+			else if (kv.rfind("MACRDNA_SOCKET=", 0u) == 0u && kv.size() > 15u)
+				has_sock = true;
+			env_strs.emplace_back(kv);
+		}
+	}
+	if (!has_hip_lib) {
+		const std::string hip = find_hip_library(paths);
+		if (!hip.empty())
+			env_strs.push_back("CINDER_HIP_LIB=" + hip);
+	}
+	if (!has_hsaco) {
+		const std::string hsaco = find_hsaco_file(paths);
+		if (!hsaco.empty())
+			env_strs.push_back("CINDER_HSACO=" + hsaco);
+	}
+	if (!has_sock) {
+		const std::string sock = default_socket_path();
+		if (!sock.empty())
+			env_strs.push_back("MACRDNA_SOCKET=" + sock);
+	}
+	std::vector<char *> cenvp;
+	cenvp.reserve(env_strs.size() + 1u);
+	for (auto &s : env_strs)
+		cenvp.push_back(s.data());
+	cenvp.push_back(nullptr);
+
 	const pid_t child = ::fork();
 	if (child < 0) {
 		const int e = errno;
@@ -1070,17 +1169,9 @@ int ManagedServeProcess::start(const InstallPaths &paths,
 		if (log_fd > STDERR_FILENO)
 			::close(log_fd);
 
-		export_engine_env_for_child(paths);
-
-		std::vector<char *> cargv;
-		cargv.reserve(argv_strs.size() + 1u);
-		for (auto &s : argv_strs)
-			cargv.push_back(s.data());
-		cargv.push_back(nullptr);
-		::execv(bin.c_str(), cargv.data());
-		const int e = errno;
-		const std::string msg = "cinder: failed to exec " + bin + ": " + std::strerror(e) + "\n";
-		(void)::write(STDERR_FILENO, msg.data(), msg.size());
+		::execve(bin.c_str(), cargv.data(), cenvp.data());
+		static constexpr char kFail[] = "cinder: execve failed\n";
+		(void)::write(STDERR_FILENO, kFail, sizeof(kFail) - 1u);
 		::_exit(127);
 	}
 
@@ -1144,7 +1235,7 @@ void ManagedServeProcess::stop()
 		for (int i = 0; i < 60; ++i) {
 			int st = 0;
 			const pid_t w = ::waitpid(pid_, &st, WNOHANG);
-			if (w == pid_ || w < 0) {
+			if (w == pid_ || (w < 0 && errno == ECHILD)) {
 				pid_ = -1;
 				break;
 			}
@@ -1173,16 +1264,20 @@ std::string ManagedServeProcess::base_url() const
 
 std::string ManagedServeProcess::read_log_tail(size_t max_bytes) const
 {
-	if (log_path_.empty())
+	if (log_path_.empty() || max_bytes == 0u)
 		return {};
-	std::ifstream ifs(log_path_);
+	std::ifstream ifs(log_path_, std::ios::in | std::ios::binary | std::ios::ate);
 	if (!ifs.is_open())
 		return {};
-	std::ostringstream oss;
-	oss << ifs.rdbuf();
-	const std::string s = oss.str();
-	if (s.size() > max_bytes)
-		return s.substr(s.size() - max_bytes);
+	const std::streamoff end_pos = ifs.tellg();
+	if (end_pos <= 0)
+		return {};
+	const std::streamoff take  = std::min<std::streamoff>(end_pos, static_cast<std::streamoff>(max_bytes));
+	const std::streamoff start = end_pos - take;
+	ifs.seekg(start, std::ios::beg);
+	std::string s(static_cast<size_t>(take), '\0');
+	ifs.read(s.data(), take);
+	s.resize(static_cast<size_t>(ifs.gcount()));
 	return s;
 }
 

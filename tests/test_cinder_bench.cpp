@@ -142,21 +142,23 @@ void test_matrix_expansion_and_context_len()
 
 void test_prompt_generation_cold_vs_warm()
 {
-	const std::string c0 = build_synthetic_prompt_estimated(512u, 4.0, 42u, false, 0u, 0u);
-	const std::string c1 = build_synthetic_prompt_estimated(512u, 4.0, 42u, false, 1u, 0u);
-	const std::string c2 = build_synthetic_prompt_estimated(512u, 4.0, 42u, false, 1u, 1u);
+	const std::string c0 = build_synthetic_prompt_estimated(512u, 4.0, 42u, false, 1u, 0u);
+	const std::string c1 = build_synthetic_prompt_estimated(512u, 4.0, 42u, false, 2u, 0u);
+	const std::string c2 = build_synthetic_prompt_estimated(512u, 4.0, 42u, false, 2u, 1u);
 	assert(c0 != c1);
 	assert(c1 != c2);
-	assert(c0.rfind("[bench run 42-0-0] ", 0u) == 0u);
-	assert(c1.rfind("[bench run 42-1-0] ", 0u) == 0u);
-	assert(c2.rfind("[bench run 42-1-1] ", 0u) == 0u);
+	/* Varying nonce_seq leads at byte 0 so token 0 differs across calls. */
+	assert(c0.rfind("1-0-42 [bench] ", 0u) == 0u);
+	assert(c1.rfind("2-0-42 [bench] ", 0u) == 0u);
+	assert(c2.rfind("2-1-42 [bench] ", 0u) == 0u);
+	assert(c0[0] != c1[0]);
 
-	const std::string w0 = build_synthetic_prompt_estimated(512u, 4.0, 42u, true, 0u, 0u);
+	const std::string w0 = build_synthetic_prompt_estimated(512u, 4.0, 42u, true, 1u, 0u);
 	const std::string w1 = build_synthetic_prompt_estimated(512u, 4.0, 42u, true, 5u, 3u);
 	assert(w0 == w1);
 	assert(w0.rfind("[bench warm 42] ", 0u) == 0u);
 
-	const std::string longer = build_synthetic_prompt_estimated(2048u, 4.0, 42u, false, 0u, 0u);
+	const std::string longer = build_synthetic_prompt_estimated(2048u, 4.0, 42u, false, 1u, 0u);
 	assert(longer.size() > c0.size() * 3u);
 }
 
@@ -605,6 +607,117 @@ void test_infer_bench_driver_fake_binary()
 	assert(md.find("Spec Acc") != std::string::npos);
 }
 
+void test_iteration_failure_recovery_error_diagnostics_and_csv_escaping()
+{
+	class FlakyDriver : public BenchDriver {
+	public:
+		int prepare_calls = 0;
+		int finish_calls  = 0;
+		int fail_once     = 1;
+
+		int prepare_cell(const std::string &mode, const std::string &, uint32_t, uint32_t,
+				 BenchCellContext &ctx, std::string *) override
+		{
+			++prepare_calls;
+			ctx.resolved_mode   = mode;
+			ctx.active_model_id = "flaky";
+			return 0;
+		}
+
+		int run_iteration(const BenchRequest &req, BenchIterationResult &out, std::string *err) override
+		{
+			if (req.target_prompt_tokens == 128u && fail_once > 0) {
+				--fail_once;
+				if (err)
+					*err = "crash, \"OOM\" mid-run";
+				return -ECONNRESET;
+			}
+			BenchSingleSample s;
+			s.prompt_tokens = req.target_prompt_tokens;
+			s.gen_tokens    = req.target_gen_tokens;
+			s.ttft_ms       = 50.0;
+			s.prefill_tok_s = 1000.0;
+			s.decode_tok_s  = 80.0;
+			out.requests.push_back(s);
+			out.wall_ms          = 500.0;
+			out.agg_decode_tok_s = 64.0;
+			return 0;
+		}
+
+		void finish_cell() override { ++finish_calls; }
+	};
+
+	BenchOptions opts;
+	opts.model         = "flaky";
+	opts.modes         = {"single-metal"};
+	opts.kv_types      = {"f16"};
+	opts.prompt_tokens = {128u, 256u};
+	opts.gen_tokens    = {32u};
+	opts.concurrencies = {1u};
+	opts.warmup        = 0u;
+	opts.repeats       = 1u;
+
+	FlakyDriver drv;
+	BenchReport report;
+	std::vector<std::string> logs;
+	volatile sig_atomic_t cancel = 0;
+	const int rc = run_benchmark_suite(opts, drv, nullptr, &cancel,
+					   [&](std::string_view m) { logs.emplace_back(m); },
+					   report);
+	assert(rc == 1);
+	/* Cell 0 failed -> finish_cell + re-prepare_cell before Cell 1! */
+	assert(drv.prepare_calls == 2);
+	assert(drv.finish_calls == 2);
+	assert(report.results.size() == 2u);
+	assert(report.results[0].status == "error");
+	assert(report.results[1].status == "ok");
+	bool saw_err_log = false;
+	for (const auto &l : logs) {
+		if (l.rfind("ERROR ", 0u) == 0u && l.find("OOM") != std::string::npos)
+			saw_err_log = true;
+	}
+	assert(saw_err_log);
+
+	/* CSV quoting for comma + double quotes in error string. */
+	const std::string csv = format_bench_csv(report);
+	assert(csv.find("\"crash, \"\"OOM\"\" mid-run\"") != std::string::npos);
+
+	/* Reject explicit --context-len smaller than max(p) + max(n), and timeout overflow. */
+	BenchOptions bad;
+	std::string perr;
+	assert(parse_bench_args({"m.gguf", "-p", "1024", "-n", "256", "--context-len", "512"}, bad, perr) == -EINVAL);
+	assert(parse_bench_args({"m.gguf", "--request-timeout", "9999999"}, bad, perr) == -EINVAL);
+}
+
+void test_serve_bench_driver_sse_error_and_empty_stream()
+{
+	MultiConnMockServer srv([&](int cfd, const std::string &req) {
+		if (req.rfind("GET /v1/models ", 0u) == 0u) {
+			send_http(cfd, 200, "application/json", R"({"object":"list","data":[{"id":"err-m"}]})");
+		} else if (req.rfind("POST /v1/completions ", 0u) == 0u) {
+			const std::string sse =
+				"data: {\"error\":{\"message\":\"context overflow\"}}\n\n"
+				"data: [DONE]\n\n";
+			send_http(cfd, 200, "text/event-stream", sse);
+		} else {
+			send_http(cfd, 404, "application/json", R"({"error":"not found"})");
+		}
+	});
+
+	BenchOptions opts;
+	std::string err;
+	assert(parse_bench_args({"--url", srv.base_url(), "-p", "32", "-n", "8", "--warmup", "0", "-r", "1"},
+				opts, err) == 0);
+	InstallPaths paths;
+	volatile sig_atomic_t cancel = 0;
+	auto driver = create_serve_bench_driver(paths, opts, "", &cancel);
+	BenchReport report;
+	assert(run_benchmark_suite(opts, *driver, nullptr, &cancel, nullptr, report) == 1);
+	assert(report.results.size() == 1u);
+	assert(report.results[0].status == "error");
+	assert(report.results[0].error.find("context overflow") != std::string::npos);
+}
+
 } /* namespace */
 
 int main()
@@ -620,6 +733,8 @@ int main()
 	test_serve_bench_driver_completions_and_concurrency();
 	test_serve_bench_driver_chat_fallback_on_404();
 	test_infer_bench_driver_fake_binary();
+	test_iteration_failure_recovery_error_diagnostics_and_csv_escaping();
+	test_serve_bench_driver_sse_error_and_empty_stream();
 	std::printf("test_cinder_bench: ALL PASSED\n");
 	return 0;
 }

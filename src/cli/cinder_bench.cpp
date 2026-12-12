@@ -33,6 +33,7 @@
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
+extern char **environ;
 
 namespace cinder::cli {
 namespace {
@@ -167,12 +168,13 @@ bool parse_u32_csv(const char *flag,
 	return true;
 }
 
-std::string prompt_prefix(uint64_t seed, bool warm_prefix, uint32_t iter_idx, uint32_t worker_idx)
+std::string prompt_prefix(uint64_t seed, bool warm_prefix, uint64_t nonce_seq, uint32_t worker_idx)
 {
 	if (warm_prefix)
 		return "[bench warm " + std::to_string(seed) + "] ";
-	return "[bench run " + std::to_string(seed) + "-" + std::to_string(iter_idx) + "-" +
-	       std::to_string(worker_idx) + "] ";
+	/* Put varying nonce_seq + worker_idx first so token 0 differs across cells, repeats, and runs. */
+	return std::to_string(nonce_seq) + "-" + std::to_string(worker_idx) + "-" +
+	       std::to_string(seed) + " [bench] ";
 }
 
 const std::vector<std::string_view> &corpus_words()
@@ -500,15 +502,17 @@ int parse_bench_args(const std::vector<std::string> &args, BenchOptions &out, st
 		} else if (match_flag(arg, "--startup-timeout")) {
 			if (!take_value(i, arg, "--startup-timeout", val))
 				return -EINVAL;
-			if (!parse_u32_strict(val, out.startup_timeout_sec) || out.startup_timeout_sec == 0u) {
-				err = "invalid --startup-timeout '" + val + "'";
+			if (!parse_u32_strict(val, out.startup_timeout_sec) ||
+			    out.startup_timeout_sec == 0u || out.startup_timeout_sec > 3600u) {
+				err = "invalid --startup-timeout '" + val + "' (expected 1..3600)";
 				return -EINVAL;
 			}
 		} else if (match_flag(arg, "--request-timeout")) {
 			if (!take_value(i, arg, "--request-timeout", val))
 				return -EINVAL;
-			if (!parse_u32_strict(val, out.request_timeout_sec) || out.request_timeout_sec == 0u) {
-				err = "invalid --request-timeout '" + val + "'";
+			if (!parse_u32_strict(val, out.request_timeout_sec) ||
+			    out.request_timeout_sec == 0u || out.request_timeout_sec > 86400u) {
+				err = "invalid --request-timeout '" + val + "' (expected 1..86400)";
 				return -EINVAL;
 			}
 		} else if (match_flag(arg, "--format")) {
@@ -583,6 +587,21 @@ int parse_bench_args(const std::vector<std::string> &args, BenchOptions &out, st
 		out.modes    = {"remote"};
 		out.kv_types = {"-"};
 	}
+	if (out.context_len > 0u) {
+		uint32_t max_p = 0u;
+		uint32_t max_n = 0u;
+		for (uint32_t p : out.prompt_tokens)
+			max_p = std::max(max_p, p);
+		for (uint32_t n : out.gen_tokens)
+			max_n = std::max(max_n, n);
+		if (static_cast<uint64_t>(out.context_len) <
+		    static_cast<uint64_t>(max_p) + static_cast<uint64_t>(max_n)) {
+			err = "--context-len (" + std::to_string(out.context_len) +
+			      ") is smaller than max prompt + gen tokens (" +
+			      std::to_string(static_cast<uint64_t>(max_p) + static_cast<uint64_t>(max_n)) + ")";
+			return -EINVAL;
+		}
+	}
 
 	return 0;
 }
@@ -630,11 +649,11 @@ std::string build_synthetic_prompt_estimated(uint32_t target_tokens,
 					     double chars_per_token,
 					     uint64_t seed,
 					     bool warm_prefix,
-					     uint32_t iter_idx,
+					     uint64_t nonce_seq,
 					     uint32_t worker_idx)
 {
 	const double cpt = std::clamp(chars_per_token, 1.5, 8.0);
-	const std::string pfx = prompt_prefix(seed, warm_prefix, iter_idx, worker_idx);
+	const std::string pfx = prompt_prefix(seed, warm_prefix, nonce_seq, worker_idx);
 	const double target_chars = static_cast<double>(std::max<uint32_t>(target_tokens, 1u)) * cpt;
 	const bool use_tail = target_chars > static_cast<double>(pfx.size() + kContinuationTail.size() + 16u);
 	const double overhead = static_cast<double>(pfx.size() + (use_tail ? kContinuationTail.size() : 0u));
@@ -664,12 +683,11 @@ std::string build_synthetic_prompt_exact(const cinder::Tokenizer &tok,
 					 uint32_t target_tokens,
 					 uint64_t seed,
 					 bool warm_prefix,
-					 uint32_t iter_idx,
+					 uint64_t nonce_seq,
 					 uint32_t worker_idx)
 {
 	const uint32_t want = std::max<uint32_t>(target_tokens, 1u);
-	const std::string pfx = prompt_prefix(seed, warm_prefix, iter_idx, worker_idx);
-
+	const std::string pfx = prompt_prefix(seed, warm_prefix, nonce_seq, worker_idx);
 	auto count_toks = [&](const std::string &s) -> size_t {
 		return tok.encode(s, false).size();
 	};
@@ -847,6 +865,16 @@ int run_benchmark_suite(const BenchOptions &opts,
 	bool remote_calibrated = false;
 
 	size_t idx = 0u;
+	uint64_t global_nonce_seq = 1u;
+	if (!opts.url.empty()) {
+		/* Salt --url cold nonces with wall time + pid so consecutive runs don't hit warm remote cache. */
+		const uint64_t now_us = static_cast<uint64_t>(
+			std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::system_clock::now().time_since_epoch())
+				.count());
+		global_nonce_seq = ((now_us ^ (static_cast<uint64_t>(::getpid()) << 16u)) & 0xffffffffull) * 1000ull + 1ull;
+	}
+
 	while (idx < cells.size()) {
 		if (cancel_flag && *cancel_flag)
 			return 130;
@@ -867,13 +895,16 @@ int run_benchmark_suite(const BenchOptions &opts,
 
 		BenchCellContext ctx;
 		std::string prep_err;
-		const int prc = driver.prepare_cell(group_mode, group_kv, max_c, context_len, ctx, &prep_err);
+		int prc = driver.prepare_cell(group_mode, group_kv, max_c, context_len, ctx, &prep_err);
 		if (prc == -ECANCELED || (cancel_flag && *cancel_flag)) {
 			driver.finish_cell();
 			return 130;
 		}
 		if (prc != 0) {
 			any_error = true;
+			const std::string msg = prep_err.empty() ? "cell setup failed" : prep_err;
+			if (progress_cb)
+				progress_cb("ERROR mode=" + group_mode + " kv=" + group_kv + ": " + msg);
 			for (size_t k = idx; k < group_end; ++k) {
 				BenchCellResult res;
 				res.mode                 = cells[k].mode;
@@ -884,7 +915,7 @@ int run_benchmark_suite(const BenchOptions &opts,
 				res.concurrency          = cells[k].concurrency;
 				res.warm_prefix          = opts.warm_prefix;
 				res.status               = "error";
-				res.error                = prep_err.empty() ? "cell setup failed" : prep_err;
+				res.error                = msg;
 				report.results.push_back(std::move(res));
 			}
 			driver.finish_cell();
@@ -908,11 +939,44 @@ int run_benchmark_suite(const BenchOptions &opts,
 		if (!ctx.active_model_id.empty() && report.model.id.empty())
 			report.model.id = ctx.active_model_id;
 
+		bool need_reprepare = false;
+
 		for (size_t k = idx; k < group_end; ++k) {
 			if (cancel_flag && *cancel_flag)
 				return 130;
 
 			const BenchCellSpec &cell = cells[k];
+			if (need_reprepare) {
+				/* Previous cell failed; tear down and re-prepare before attempting next cell. */
+				driver.finish_cell();
+				ctx = BenchCellContext{};
+				prep_err.clear();
+				prc = driver.prepare_cell(group_mode, group_kv, max_c, context_len, ctx, &prep_err);
+				if (prc == -ECANCELED || (cancel_flag && *cancel_flag))
+					return 130;
+				if (prc != 0) {
+					any_error = true;
+					const std::string msg = prep_err.empty() ? "server recovery failed" : prep_err;
+					if (progress_cb)
+						progress_cb("ERROR mode=" + group_mode + " kv=" + group_kv + ": " + msg);
+					for (size_t j = k; j < group_end; ++j) {
+						BenchCellResult er;
+						er.mode                 = cells[j].mode;
+						er.resolved_mode        = cells[j].mode;
+						er.kv_type              = cells[j].kv_type;
+						er.target_prompt_tokens = cells[j].prompt_tokens;
+						er.target_gen_tokens    = cells[j].gen_tokens;
+						er.concurrency          = cells[j].concurrency;
+						er.warm_prefix          = opts.warm_prefix;
+						er.status               = "error";
+						er.error                = msg;
+						report.results.push_back(std::move(er));
+					}
+					break;
+				}
+				need_reprepare = false;
+			}
+
 			BenchCellResult res;
 			res.mode = (group_mode == "remote" && !ctx.resolved_mode.empty())
 					   ? ctx.resolved_mode
@@ -948,15 +1012,16 @@ int run_benchmark_suite(const BenchOptions &opts,
 				req.warm_prefix          = opts.warm_prefix;
 				req.iteration_index      = iter_idx;
 				req.prompts.reserve(cell.concurrency);
+				const uint64_t seq = global_nonce_seq++;
 				for (uint32_t w = 0u; w < cell.concurrency; ++w) {
 					if (local_tok != nullptr) {
 						req.prompts.push_back(build_synthetic_prompt_exact(
 							*local_tok, cell.prompt_tokens, opts.seed,
-							opts.warm_prefix, iter_idx, w));
+							opts.warm_prefix, seq, w));
 					} else {
 						req.prompts.push_back(build_synthetic_prompt_estimated(
 							cell.prompt_tokens, remote_chars_per_token, opts.seed,
-							opts.warm_prefix, iter_idx, w));
+							opts.warm_prefix, seq, w));
 					}
 				}
 				return req;
@@ -979,7 +1044,9 @@ int run_benchmark_suite(const BenchOptions &opts,
 					break;
 				}
 				if (local_tok == nullptr && !remote_calibrated &&
-				    !wout.requests.empty() && wout.requests[0].prompt_tokens > 0u &&
+				    !wout.requests.empty() &&
+				    wout.requests[0].prompt_tokens_from_usage &&
+				    wout.requests[0].prompt_tokens >= 32u &&
 				    !wreq.prompts.empty()) {
 					const double measured = static_cast<double>(wreq.prompts[0].size()) /
 								static_cast<double>(wout.requests[0].prompt_tokens);
@@ -989,9 +1056,16 @@ int run_benchmark_suite(const BenchOptions &opts,
 			}
 
 			if (cell_failed) {
-				any_error  = true;
-				res.status = "error";
-				res.error  = iter_err.empty() ? "warmup iteration failed" : iter_err;
+				any_error      = true;
+				need_reprepare = true;
+				res.status     = "error";
+				res.error      = iter_err.empty() ? "warmup iteration failed" : iter_err;
+				if (progress_cb) {
+					progress_cb("ERROR mode=" + res.resolved_mode + " p=" +
+						    std::to_string(cell.prompt_tokens) + " n=" +
+						    std::to_string(cell.gen_tokens) + " c=" +
+						    std::to_string(cell.concurrency) + ": " + res.error);
+				}
 				report.results.push_back(std::move(res));
 				continue;
 			}
@@ -1021,13 +1095,18 @@ int run_benchmark_suite(const BenchOptions &opts,
 				for (const auto &s : mout.requests) {
 					prompt_tok_vals.push_back(static_cast<double>(s.prompt_tokens));
 					gen_tok_vals.push_back(static_cast<double>(s.gen_tokens));
-					ttft_vals.push_back(s.ttft_ms);
-					prefill_vals.push_back(s.prefill_tok_s);
-					decode_vals.push_back(s.decode_tok_s);
+					if (s.ttft_ms > 0.0)
+						ttft_vals.push_back(s.ttft_ms);
+					if (s.prefill_tok_s > 0.0)
+						prefill_vals.push_back(s.prefill_tok_s);
+					if (s.decode_tok_s > 0.0)
+						decode_vals.push_back(s.decode_tok_s);
 					if (s.has_infer_metrics) {
 						res.has_infer_metrics = true;
 						res.has_zero_copy     = true;
 						res.zero_copy         = s.zero_copy;
+						if (!s.infer_mode.empty())
+							res.resolved_mode = s.infer_mode;
 						handoff_vals.push_back(s.handoff_us);
 						state_vals.push_back(s.state_transfer_ms);
 						spec_vals.push_back(s.spec_accept_rate);
@@ -1035,18 +1114,19 @@ int run_benchmark_suite(const BenchOptions &opts,
 				}
 				if (mout.agg_decode_tok_s > 0.0)
 					agg_vals.push_back(mout.agg_decode_tok_s);
-				else if (!mout.requests.empty()) {
-					double sum_d = 0.0;
-					for (const auto &s : mout.requests)
-						sum_d += s.decode_tok_s;
-					agg_vals.push_back(sum_d);
-				}
 			}
 
 			if (cell_failed) {
-				any_error  = true;
-				res.status = "error";
-				res.error  = iter_err.empty() ? "measured iteration failed" : iter_err;
+				any_error      = true;
+				need_reprepare = true;
+				res.status     = "error";
+				res.error      = iter_err.empty() ? "measured iteration failed" : iter_err;
+				if (progress_cb) {
+					progress_cb("ERROR mode=" + res.resolved_mode + " p=" +
+						    std::to_string(cell.prompt_tokens) + " n=" +
+						    std::to_string(cell.gen_tokens) + " c=" +
+						    std::to_string(cell.concurrency) + ": " + res.error);
+				}
 				report.results.push_back(std::move(res));
 				continue;
 			}
@@ -1143,15 +1223,18 @@ void apply_bench_baseline(BenchReport &report, const std::vector<BaselineEntry> 
 		for (const auto &b : baseline) {
 			if (b.key == k) {
 				r.baseline.matched = true;
-				if (b.prefill_tok_s_mean > 0.0) {
+				if (b.prefill_tok_s_mean > 0.0 && r.prefill_tok_s.mean > 0.0) {
+					r.baseline.has_prefill = true;
 					r.baseline.prefill_pct =
 						(r.prefill_tok_s.mean - b.prefill_tok_s_mean) / b.prefill_tok_s_mean * 100.0;
 				}
-				if (b.decode_tok_s_mean > 0.0) {
+				if (b.decode_tok_s_mean > 0.0 && r.decode_tok_s.mean > 0.0) {
+					r.baseline.has_decode = true;
 					r.baseline.decode_pct =
 						(r.decode_tok_s.mean - b.decode_tok_s_mean) / b.decode_tok_s_mean * 100.0;
 				}
-				if (b.ttft_ms_mean > 0.0) {
+				if (b.ttft_ms_mean > 0.0 && r.ttft_ms.mean > 0.0) {
+					r.baseline.has_ttft = true;
 					r.baseline.ttft_pct =
 						(r.ttft_ms.mean - b.ttft_ms_mean) / b.ttft_ms_mean * 100.0;
 				}
@@ -1342,8 +1425,8 @@ std::string format_bench_markdown(const BenchReport &report)
 				row.push_back(r.has_infer_metrics ? fmt_fixed(r.spec_accept_rate.mean, 3) : "-");
 			}
 			if (show_base) {
-				row.push_back(fmt_delta_pct(r.baseline.matched, r.baseline.prefill_pct));
-				row.push_back(fmt_delta_pct(r.baseline.matched, r.baseline.decode_pct));
+				row.push_back(fmt_delta_pct(r.baseline.has_prefill, r.baseline.prefill_pct));
+				row.push_back(fmt_delta_pct(r.baseline.has_decode, r.baseline.decode_pct));
 			}
 		}
 		rows.push_back(std::move(row));
@@ -1588,10 +1671,16 @@ public:
 			probe_status_endpoint(base_url_, opts_.api_key, cancel_flag_, ctx);
 			if (ctx.resolved_mode.empty())
 				ctx.resolved_mode = "remote";
-			DaemonTelemetry dt;
-			if (probe_macrdnad(default_socket_path(), &dt, 1000) == 0) {
-				ctx.has_gpu_telemetry = true;
-				ctx.gpu_telemetry     = dt;
+			const bool is_loopback =
+				base_url_.rfind("http://127.0.0.1", 0u) == 0u ||
+				base_url_.rfind("http://localhost", 0u) == 0u ||
+				base_url_.rfind("http://[::1]", 0u) == 0u;
+			if (is_loopback) {
+				DaemonTelemetry dt;
+				if (probe_macrdnad(default_socket_path(), &dt, 1000) == 0) {
+					ctx.has_gpu_telemetry = true;
+					ctx.gpu_telemetry     = dt;
+				}
 			}
 			return 0;
 		}
@@ -1635,10 +1724,10 @@ public:
 			return rc;
 
 		base_url_ = proc_.base_url();
-		probe_status_endpoint(base_url_, opts_.api_key, cancel_flag_, ctx);
+		probe_status_endpoint(base_url_, "", cancel_flag_, ctx);
 		if (ctx.active_model_id.empty()) {
 			std::string ignore;
-			(void)probe_first_model_id(base_url_, opts_.api_key, cancel_flag_, ctx.active_model_id, &ignore);
+			(void)probe_first_model_id(base_url_, "", cancel_flag_, ctx.active_model_id, &ignore);
 		}
 		if (ctx.active_model_id.empty())
 			ctx.active_model_id = opts_.model;
@@ -1667,8 +1756,11 @@ public:
 			const auto t1 = BenchClock::now();
 			if (rc != 0)
 				return rc;
-			out.wall_ms          = std::chrono::duration<double, std::milli>(t1 - t0).count();
-			out.agg_decode_tok_s = out.requests[0].decode_tok_s;
+			out.wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+			out.agg_decode_tok_s = (out.wall_ms > 0.0 && out.requests[0].gen_tokens > 0u)
+						       ? (static_cast<double>(out.requests[0].gen_tokens) /
+							  (out.wall_ms / 1000.0))
+						       : 0.0;
 			return 0;
 		}
 
@@ -1802,7 +1894,7 @@ private:
 
 		HttpRequestOptions hopts;
 		hopts.timeout_ms   = static_cast<int>(opts_.request_timeout_sec * 1000u);
-		hopts.bearer_token = opts_.api_key;
+		hopts.bearer_token = attach_mode_ ? opts_.api_key : std::string();
 		hopts.cancel_flag  = cancel_flag_;
 
 		bool                   got_first        = false;
@@ -1812,6 +1904,7 @@ private:
 		bool                   has_usage_gen    = false;
 		uint32_t               usage_prompt     = 0u;
 		uint32_t               usage_gen        = 0u;
+		std::string            sse_error;
 
 		const auto t0 = BenchClock::now();
 		const int rc = http_post_sse(
@@ -1820,6 +1913,17 @@ private:
 				JsonValue j;
 				if (json_parse(std::string(ev), j) != 0 || !j.is_object())
 					return true;
+				if (const JsonValue *eobj = j.find("error"); eobj && !eobj->is_null()) {
+					if (eobj->is_object()) {
+						if (const JsonValue *m = eobj->find("message"); m && m->is_string())
+							sse_error = m->as_string();
+					} else if (eobj->is_string()) {
+						sse_error = eobj->as_string();
+					}
+					if (sse_error.empty())
+						sse_error = "server reported error inside SSE stream";
+					return false;
+				}
 				if (const JsonValue *choices = j.find("choices");
 				    choices && choices->is_array() && !choices->as_array().empty()) {
 					const JsonValue &ch = choices->as_array()[0];
@@ -1868,17 +1972,26 @@ private:
 			},
 			err);
 		const auto t_end = BenchClock::now();
+		if (!sse_error.empty()) {
+			set_err(err, sse_error);
+			return -EIO;
+		}
 		if (rc != 0)
 			return rc;
+		if (!got_first && chunk_tokens == 0u && (!has_usage_gen || usage_gen == 0u)) {
+			set_err(err, "SSE stream completed with no generated tokens");
+			return -EIO;
+		}
 
 		if (!got_first)
 			t_first = t_end;
 
 		out = BenchSingleSample{};
-		out.prompt_tokens = has_usage_prompt ? usage_prompt : target_prompt_tokens;
-		out.gen_tokens    = has_usage_gen ? usage_gen : chunk_tokens;
-		out.ttft_ms       = std::chrono::duration<double, std::milli>(t_first - t0).count();
-		out.total_ms      = std::chrono::duration<double, std::milli>(t_end - t0).count();
+		out.prompt_tokens            = has_usage_prompt ? usage_prompt : target_prompt_tokens;
+		out.prompt_tokens_from_usage = has_usage_prompt;
+		out.gen_tokens               = has_usage_gen ? usage_gen : chunk_tokens;
+		out.ttft_ms                  = std::chrono::duration<double, std::milli>(t_first - t0).count();
+		out.total_ms                 = std::chrono::duration<double, std::milli>(t_end - t0).count();
 		if (out.ttft_ms > 0.0 && out.prompt_tokens > 0u)
 			out.prefill_tok_s = static_cast<double>(out.prompt_tokens) / (out.ttft_ms / 1000.0);
 		const double decode_s = std::chrono::duration<double>(t_end - t_first).count();
@@ -1917,22 +2030,40 @@ private:
 	std::atomic<bool>            use_chat_fallback_{false};
 };
 
-void export_engine_env_for_infer(const InstallPaths &paths)
+std::vector<std::string> build_engine_child_env(const InstallPaths &paths)
 {
-	if (const char *env = std::getenv("CINDER_HIP_LIB"); !env || env[0] == '\0') {
+	std::vector<std::string> env_strs;
+	bool has_hip_lib = false;
+	bool has_hsaco   = false;
+	bool has_sock    = false;
+	if (environ != nullptr) {
+		for (char **ep = environ; *ep != nullptr; ++ep) {
+			const std::string_view kv(*ep);
+			if (kv.rfind("CINDER_HIP_LIB=", 0u) == 0u && kv.size() > 15u)
+				has_hip_lib = true;
+			else if (kv.rfind("CINDER_HSACO=", 0u) == 0u && kv.size() > 13u)
+				has_hsaco = true;
+			else if (kv.rfind("MACRDNA_SOCKET=", 0u) == 0u && kv.size() > 15u)
+				has_sock = true;
+			env_strs.emplace_back(kv);
+		}
+	}
+	if (!has_hip_lib) {
 		const std::string hip = find_hip_library(paths);
 		if (!hip.empty())
-			::setenv("CINDER_HIP_LIB", hip.c_str(), 1);
+			env_strs.push_back("CINDER_HIP_LIB=" + hip);
 	}
-	if (const char *env = std::getenv("CINDER_HSACO"); !env || env[0] == '\0') {
+	if (!has_hsaco) {
 		const std::string hsaco = find_hsaco_file(paths);
 		if (!hsaco.empty())
-			::setenv("CINDER_HSACO", hsaco.c_str(), 1);
+			env_strs.push_back("CINDER_HSACO=" + hsaco);
 	}
-	if (const char *env = std::getenv("MACRDNA_SOCKET"); !env || env[0] == '\0') {
+	if (!has_sock) {
 		const std::string sock = default_socket_path();
-		::setenv("MACRDNA_SOCKET", sock.c_str(), 1);
+		if (!sock.empty())
+			env_strs.push_back("MACRDNA_SOCKET=" + sock);
 	}
+	return env_strs;
 }
 
 class InferBenchDriver final : public BenchDriver {
@@ -1995,6 +2126,10 @@ public:
 						? find_libexec_binary(paths_, "cinder-infer")
 						: infer_bin_override_;
 		const std::string prompt = req.prompts.empty() ? std::string("Hello") : req.prompts[0];
+		if (prompt.size() > 256u * 1024u) {
+			set_err(err, "prompt exceeds --driver infer argv size limit (256 KiB); use --driver serve for long prompts");
+			return -E2BIG;
+		}
 
 		std::vector<std::string> argv_strs = {
 			bin,
@@ -2010,6 +2145,20 @@ public:
 		};
 		for (const auto &a : opts_.extra_args)
 			argv_strs.push_back(a);
+
+		/* Prepare argv and envp in the parent so the child performs only async-signal-safe calls. */
+		std::vector<char *> cargv;
+		cargv.reserve(argv_strs.size() + 1u);
+		for (auto &s : argv_strs)
+			cargv.push_back(s.data());
+		cargv.push_back(nullptr);
+
+		std::vector<std::string> env_strs = build_engine_child_env(paths_);
+		std::vector<char *> cenvp;
+		cenvp.reserve(env_strs.size() + 1u);
+		for (auto &s : env_strs)
+			cenvp.push_back(s.data());
+		cenvp.push_back(nullptr);
 
 		int pipefd[2] = {-1, -1};
 		if (::pipe(pipefd) != 0) {
@@ -2040,13 +2189,9 @@ public:
 			if (pipefd[1] > STDERR_FILENO)
 				::close(pipefd[1]);
 
-			export_engine_env_for_infer(paths_);
-			std::vector<char *> cargv;
-			cargv.reserve(argv_strs.size() + 1u);
-			for (auto &s : argv_strs)
-				cargv.push_back(s.data());
-			cargv.push_back(nullptr);
-			::execv(bin.c_str(), cargv.data());
+			::execve(bin.c_str(), cargv.data(), cenvp.data());
+			static constexpr char kFail[] = "cinder-infer: execve failed\n";
+			(void)::write(STDERR_FILENO, kFail, sizeof(kFail) - 1u);
 			::_exit(127);
 		}
 
@@ -2099,8 +2244,9 @@ public:
 				continue;
 			const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
 			if (n > 0) {
-				if (captured.size() < 256u * 1024u)
-					captured.append(buf, static_cast<size_t>(n));
+				captured.append(buf, static_cast<size_t>(n));
+				if (captured.size() > 512u * 1024u)
+					captured.erase(0u, captured.size() - 256u * 1024u);
 			} else if (n == 0) {
 				eof = true;
 			} else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
@@ -2142,6 +2288,7 @@ public:
 					      : 0.0;
 		s.total_ms          = std::chrono::duration<double, std::milli>(t1 - t0).count();
 		s.has_infer_metrics = true;
+		s.infer_mode        = pst.mode;
 		s.handoff_us        = pst.handoff_us;
 		s.state_transfer_ms = pst.state_transfer_ms;
 		s.spec_accept_rate  = pst.spec_accept_rate;
@@ -2174,7 +2321,14 @@ void on_bench_signal(int /*sig*/)
 struct BenchSignalGuard {
 	struct sigaction old_int{};
 	struct sigaction old_term{};
-	bool             installed = false;
+	struct sigaction old_hup{};
+	struct sigaction old_quit{};
+	struct sigaction old_pipe{};
+	bool             has_int  = false;
+	bool             has_term = false;
+	bool             has_hup  = false;
+	bool             has_quit = false;
+	bool             has_pipe = false;
 
 	BenchSignalGuard()
 	{
@@ -2183,18 +2337,29 @@ struct BenchSignalGuard {
 		sa.sa_handler = on_bench_signal;
 		sigemptyset(&sa.sa_mask);
 		sa.sa_flags = 0;
-		if (::sigaction(SIGINT, &sa, &old_int) == 0 &&
-		    ::sigaction(SIGTERM, &sa, &old_term) == 0) {
-			installed = true;
-		}
+		has_int  = (::sigaction(SIGINT, &sa, &old_int) == 0);
+		has_term = (::sigaction(SIGTERM, &sa, &old_term) == 0);
+		has_hup  = (::sigaction(SIGHUP, &sa, &old_hup) == 0);
+		has_quit = (::sigaction(SIGQUIT, &sa, &old_quit) == 0);
+		struct sigaction ign{};
+		ign.sa_handler = SIG_IGN;
+		sigemptyset(&ign.sa_mask);
+		ign.sa_flags = 0;
+		has_pipe = (::sigaction(SIGPIPE, &ign, &old_pipe) == 0);
 	}
 
 	~BenchSignalGuard()
 	{
-		if (installed) {
+		if (has_int)
 			(void)::sigaction(SIGINT, &old_int, nullptr);
+		if (has_term)
 			(void)::sigaction(SIGTERM, &old_term, nullptr);
-		}
+		if (has_hup)
+			(void)::sigaction(SIGHUP, &old_hup, nullptr);
+		if (has_quit)
+			(void)::sigaction(SIGQUIT, &old_quit, nullptr);
+		if (has_pipe)
+			(void)::sigaction(SIGPIPE, &old_pipe, nullptr);
 	}
 };
 
@@ -2317,9 +2482,14 @@ int cmd_bench(const InstallPaths &paths, const std::vector<std::string> &args)
 	BenchReport report;
 	report.timestamp_utc  = format_utc_now();
 	report.cinder_version = read_cinder_version(paths);
-	report.host           = probe_host_info();
-	report.model.id       = opts.model;
-
+	const bool local_target =
+		opts.url.empty() ||
+		opts.url.rfind("http://127.0.0.1", 0u) == 0u ||
+		opts.url.rfind("http://localhost", 0u) == 0u ||
+		opts.url.rfind("http://[::1]", 0u) == 0u;
+	if (local_target)
+		report.host = probe_host_info();
+	report.model.id = opts.model;
 	std::string resolved_model_path;
 	std::unique_ptr<cinder::Tokenizer> local_tok;
 
@@ -2368,11 +2538,19 @@ int cmd_bench(const InstallPaths &paths, const std::vector<std::string> &args)
 			: create_serve_bench_driver(paths, opts, resolved_model_path, &g_bench_cancel);
 
 	auto progress = [&](std::string_view msg) {
-		if (!opts.quiet)
+		const bool is_err = msg.rfind("ERROR ", 0u) == 0u;
+		if (!opts.quiet || is_err)
 			std::fprintf(stderr, "[cinder bench] %.*s\n", static_cast<int>(msg.size()), msg.data());
 	};
 
-	const int rc = run_benchmark_suite(opts, *driver, local_tok.get(), &g_bench_cancel, progress, report);
+	int rc = 1;
+	try {
+		rc = run_benchmark_suite(opts, *driver, local_tok.get(), &g_bench_cancel, progress, report);
+	} catch (const std::exception &e) {
+		driver->finish_cell();
+		std::fprintf(stderr, "cinder bench: unexpected error: %s\n", e.what());
+		return 1;
+	}
 	if (!opts.baseline_path.empty())
 		apply_bench_baseline(report, baseline);
 
@@ -2387,7 +2565,8 @@ int cmd_bench(const InstallPaths &paths, const std::vector<std::string> &args)
 		std::fwrite(formatted.data(), 1u, formatted.size(), stdout);
 		std::fflush(stdout);
 	}
-
+	if (rc == 130)
+		std::fprintf(stderr, "[cinder bench] cancelled\n");
 	if (!opts.output_path.empty() && rc != 130) {
 		std::ofstream ofs(opts.output_path, std::ios::out | std::ios::trunc);
 		if (!ofs.is_open() || !(ofs << formatted) || !ofs.flush()) {

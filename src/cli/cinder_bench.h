@@ -88,17 +88,19 @@ struct BenchRequest {
 };
 
 struct BenchSingleSample {
-	uint32_t prompt_tokens     = 0u;
-	uint32_t gen_tokens        = 0u;
-	double   ttft_ms           = 0.0;
-	double   total_ms          = 0.0;
-	double   prefill_tok_s     = 0.0;
-	double   decode_tok_s      = 0.0;
-	bool     has_infer_metrics = false;
-	double   handoff_us        = 0.0;
-	double   state_transfer_ms = 0.0;
-	double   spec_accept_rate  = 0.0;
-	bool     zero_copy         = false;
+	uint32_t    prompt_tokens           = 0u;
+	uint32_t    gen_tokens              = 0u;
+	bool        prompt_tokens_from_usage = false;
+	double      ttft_ms                 = 0.0;
+	double      total_ms                = 0.0;
+	double      prefill_tok_s           = 0.0;
+	double      decode_tok_s            = 0.0;
+	bool        has_infer_metrics       = false;
+	std::string infer_mode;
+	double      handoff_us              = 0.0;
+	double      state_transfer_ms       = 0.0;
+	double      spec_accept_rate        = 0.0;
+	bool        zero_copy               = false;
 };
 
 struct BenchIterationResult {
@@ -164,6 +166,9 @@ struct BaselineEntry {
 
 struct BaselineDelta {
 	bool   matched     = false;
+	bool   has_prefill = false;
+	bool   has_decode  = false;
+	bool   has_ttft    = false;
 	double prefill_pct = 0.0;
 	double decode_pct  = 0.0;
 	double ttft_pct    = 0.0;
@@ -250,14 +255,14 @@ std::string build_synthetic_prompt_estimated(uint32_t target_tokens,
 					     double chars_per_token,
 					     uint64_t seed,
 					     bool warm_prefix,
-					     uint32_t iter_idx,
+					     uint64_t nonce_seq,
 					     uint32_t worker_idx);
 
 std::string build_synthetic_prompt_exact(const cinder::Tokenizer &tok,
 					 uint32_t target_tokens,
 					 uint64_t seed,
 					 bool warm_prefix,
-					 uint32_t iter_idx,
+					 uint64_t nonce_seq,
 					 uint32_t worker_idx);
 
 /* Parse structured `[cinder-infer] ...` line from cinder-infer stderr output. */
