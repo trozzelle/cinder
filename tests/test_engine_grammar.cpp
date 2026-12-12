@@ -4320,6 +4320,373 @@ void test_scoped_constraint_checkpoint()
 	std::printf("[PASS] scoped_constraint_checkpoint (explicit restore, error return, exception)\n");
 }
 
+void test_expanded_tool_call_formats()
+{
+	/* 1. CLI name parsing */
+	{
+		ToolCallFormat fmt = ToolCallFormat::None;
+		bool is_auto       = false;
+		CHECK(parse_tool_call_format_name("auto", fmt, &is_auto) && is_auto, "auto parses");
+		CHECK(parse_tool_call_format_name("GLM-XML", fmt, &is_auto) && !is_auto && fmt == ToolCallFormat::GlmXml, "glm-xml");
+		CHECK(parse_tool_call_format_name("kimi_k2", fmt) && fmt == ToolCallFormat::KimiK2, "kimi_k2");
+		CHECK(parse_tool_call_format_name("mistral", fmt) && fmt == ToolCallFormat::Mistral, "mistral");
+		CHECK(parse_tool_call_format_name("deepseek", fmt) && fmt == ToolCallFormat::DeepSeek, "deepseek");
+		CHECK(parse_tool_call_format_name("gemma", fmt) && fmt == ToolCallFormat::Gemma, "gemma");
+		CHECK(parse_tool_call_format_name("minimax", fmt) && fmt == ToolCallFormat::MiniMax, "minimax");
+		CHECK(parse_tool_call_format_name("none", fmt) && fmt == ToolCallFormat::None, "none");
+		CHECK(!parse_tool_call_format_name("bogus_parser", fmt), "unknown rejected");
+	}
+
+	/* 2. resolve_tool_call_format priority: CLI override > template markers > vocab > ArchKind */
+	{
+		Tokenizer empty_tok;
+		auto r = resolve_tool_call_format("auto", "<tool_call>fn<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>",
+						  empty_tok, ArchKind::Qwen3);
+		CHECK(r.format == ToolCallFormat::GlmXml, "GLM <arg_key> beats generic <tool_call>");
+
+		r = resolve_tool_call_format("auto", "<minimax:tool_call><invoke name='x'></invoke></minimax:tool_call>",
+					     empty_tok, ArchKind::Llama);
+		CHECK(r.format == ToolCallFormat::MiniMax, "MiniMax marker");
+
+		r = resolve_tool_call_format("auto", "<|tool_calls_section_begin|><|tool_call_begin|>",
+					     empty_tok, ArchKind::DeepSeekMla);
+		CHECK(r.format == ToolCallFormat::KimiK2, "Kimi K2 marker");
+
+		r = resolve_tool_call_format("auto",
+					     "<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "begin\xef\xbd\x9c>"
+					     "function<\xef\xbd\x9c" "tool\xe2\x96\x81" "sep\xef\xbd\x9c>",
+					     empty_tok, ArchKind::DeepSeekMla);
+		CHECK(r.format == ToolCallFormat::DeepSeek && r.variant == ToolFormatVariant::Default, "DeepSeek V3 marker");
+
+		r = resolve_tool_call_format("auto",
+					     "<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "begin\xef\xbd\x9c>"
+					     "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>",
+					     empty_tok, ArchKind::DeepSeekMla);
+		CHECK(r.format == ToolCallFormat::DeepSeek && r.variant == ToolFormatVariant::DeepSeekV31, "DeepSeek V3.1 marker");
+
+		r = resolve_tool_call_format("auto", "[TOOL_CALLS][]", empty_tok, ArchKind::Llama);
+		CHECK(r.format == ToolCallFormat::Mistral && r.variant == ToolFormatVariant::Default, "Mistral v3 marker");
+
+		r = resolve_tool_call_format("auto", "[TOOL_CALLS]fn[ARGS]{}", empty_tok, ArchKind::Llama);
+		CHECK(r.format == ToolCallFormat::Mistral && r.variant == ToolFormatVariant::MistralV11, "Mistral v11 marker");
+
+		r = resolve_tool_call_format("auto", "<start_function_call>call:f{}<end_function_call>",
+					     empty_tok, ArchKind::Llama);
+		CHECK(r.format == ToolCallFormat::Gemma, "Gemma marker");
+
+		r = resolve_tool_call_format("none", "<tool_call>", empty_tok, ArchKind::Qwen3);
+		CHECK(r.format == ToolCallFormat::None, "CLI none override beats template & arch");
+
+		r = resolve_tool_call_format("auto", "", empty_tok, ArchKind::Glm5Next);
+		CHECK(r.format == ToolCallFormat::GlmXml, "Glm5Next arch fallback");
+	}
+
+	/* Shared tool definitions for parser + grammar round-trip tests */
+	JsonValue tools_json;
+	CHECK(json_parse(R"([
+		{"type":"function","function":{
+			"name":"get_weather",
+			"parameters":{
+				"type":"object",
+				"properties":{
+					"city":{"type":"string"},
+					"days":{"type":"integer"},
+					"metric":{"type":"boolean"}
+				},
+				"required":["city","days"]
+			}
+		}},
+		{"type":"function","function":{
+			"name":"ping",
+			"parameters":{"type":"object","properties":{},"additionalProperties":false}
+		}}
+	])", tools_json) == 0, "parse expanded tools JSON");
+	std::vector<ToolFunction> tools;
+	std::string err;
+	CHECK(parse_tools(tools_json, tools, &err) == 0, "validate expanded tools");
+
+	auto stream_1byte = [&](ToolCallFormat fmt, std::string_view input, bool well_formed,
+				std::string &out_content, std::vector<ParsedToolCall> &out_calls) {
+		ToolCallStreamParser p(fmt, &tools);
+		p.set_well_formed(well_formed);
+		out_content.clear();
+		out_calls.clear();
+		for (char c : input)
+			p.feed(std::string_view(&c, 1u), out_content, out_calls);
+		p.finish(out_content, out_calls);
+	};
+
+	/* 3. Streaming 1-byte parsing + parallel calls + malformed recovery across all 6 formats */
+	{
+		std::string content;
+		std::vector<ParsedToolCall> calls;
+
+		/* GLM XML (single + parallel + schema coercion + unclosed recovery) */
+		stream_1byte(ToolCallFormat::GlmXml,
+			     "Checking...\n<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>NYC</arg_value>\n"
+			     "<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n"
+			     "<arg_key>metric</arg_key>\n<arg_value>true</arg_value>\n</tool_call>\n"
+			     "<tool_call>ping\n</tool_call>",
+			     false, content, calls);
+		CHECK(content == "Checking...\n", "GLM leading text");
+		CHECK(calls.size() == 2u && calls[0].name == "get_weather" &&
+		      calls[0].arguments == R"({"city":"NYC","days":3,"metric":true})" &&
+		      calls[1].name == "ping" && calls[1].arguments == "{}", "GLM parallel + coercion");
+
+		stream_1byte(ToolCallFormat::GlmXml,
+			     "<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Boston<arg_key>days</arg_key><arg_value>2</tool_call>",
+			     false, content, calls);
+		CHECK(calls.size() == 1u && calls[0].arguments == R"({"city":"Boston","days":2})", "GLM unclosed recovery");
+
+		/* Kimi K2 (prefix + index + bare name + parallel) */
+		stream_1byte(ToolCallFormat::KimiK2,
+			     "Sure!<|tool_calls_section_begin|>"
+			     "<|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{\"city\":\"Paris\",\"days\":5}<|tool_call_end|>"
+			     "<|tool_call_begin|>ping<|tool_call_argument_begin|>{}<|tool_call_end|>"
+			     "<|tool_calls_section_end|>",
+			     false, content, calls);
+		CHECK(content == "Sure!", "Kimi K2 leading text");
+		CHECK(calls.size() == 2u && calls[0].name == "get_weather" &&
+		      calls[0].arguments == R"({"city":"Paris","days":5})" &&
+		      calls[1].name == "ping" && calls[1].arguments == "{}", "Kimi K2 parallel");
+
+		/* Mistral v3 JSON array + v11 [ARGS] */
+		stream_1byte(ToolCallFormat::Mistral,
+			     "Look:[TOOL_CALLS] [{\"name\":\"get_weather\",\"arguments\":{\"city\":\"LA\",\"days\":1}},{\"name\":\"ping\",\"arguments\":{}}]",
+			     false, content, calls);
+		CHECK(content == "Look:", "Mistral v3 text");
+		CHECK(calls.size() == 2u && calls[0].name == "get_weather" && calls[1].name == "ping", "Mistral v3 array");
+
+		stream_1byte(ToolCallFormat::Mistral,
+			     "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"SF\",\"days\":2}[TOOL_CALLS]ping[ARGS]{}",
+			     false, content, calls);
+		CHECK(content.empty() && calls.size() == 2u &&
+		      calls[0].arguments == R"({"city":"SF","days":2})" && calls[1].name == "ping", "Mistral v11 [ARGS]");
+
+		/* DeepSeek V3 fenced + V3.1 compact */
+		const std::string ds_cb = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "begin\xef\xbd\x9c>";
+		const std::string ds_ce = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "end\xef\xbd\x9c>";
+		const std::string ds_b  = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>";
+		const std::string ds_e  = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>";
+		const std::string ds_s  = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "sep\xef\xbd\x9c>";
+		stream_1byte(ToolCallFormat::DeepSeek,
+			     "Ok " + ds_cb + ds_b + "function" + ds_s + "get_weather\n```json\n{\"city\":\"Tokyo\",\"days\":4}\n```" + ds_e + ds_ce,
+			     false, content, calls);
+		CHECK(content == "Ok ", "DeepSeek V3 text");
+		CHECK(calls.size() == 1u && calls[0].name == "get_weather" &&
+		      calls[0].arguments == R"({"city":"Tokyo","days":4})", "DeepSeek V3 fenced");
+
+		stream_1byte(ToolCallFormat::DeepSeek,
+			     ds_cb + ds_b + "get_weather" + ds_s + "{\"city\":\"Rome\",\"days\":2}" + ds_e + ds_ce,
+			     false, content, calls);
+		CHECK(calls.size() == 1u && calls[0].name == "get_weather" &&
+		      calls[0].arguments == R"({"city":"Rome","days":2})", "DeepSeek V3.1 compact");
+
+		/* Gemma <escape> syntax (including embedded quotes, nested objects/arrays & closing tag inside <escape>) */
+		stream_1byte(ToolCallFormat::Gemma,
+			     "Calling:<start_function_call>call:get_weather{city:<escape>New \"York\" <end_function_call><escape>,days:7,metric:false}<end_function_call>"
+			     "<start_function_call>call:ping{}<end_function_call>",
+			     false, content, calls);
+		CHECK(content == "Calling:", "Gemma text");
+		CHECK(calls.size() == 2u && calls[0].name == "get_weather" &&
+		      calls[0].arguments == R"({"city":"New \"York\" <end_function_call>","days":7,"metric":false})" &&
+		      calls[1].name == "ping" && calls[1].arguments == "{}", "Gemma <escape> + nested closing tag");
+
+		/* MiniMax XML (multiple invokes + schema coercion) */
+		stream_1byte(ToolCallFormat::MiniMax,
+			     "Hi\n<minimax:tool_call>\n<invoke name=\"get_weather\">\n"
+			     "<parameter name=\"city\">Seattle</parameter>\n"
+			     "<parameter name=\"days\">6</parameter>\n"
+			     "<parameter name=\"metric\">true</parameter>\n"
+			     "</invoke>\n<invoke name='ping'></invoke>\n</minimax:tool_call>",
+			     false, content, calls);
+		CHECK(content == "Hi\n", "MiniMax text");
+		CHECK(calls.size() == 2u && calls[0].name == "get_weather" &&
+		      calls[0].arguments == R"({"city":"Seattle","days":6,"metric":true})" &&
+		      calls[1].name == "ping" && calls[1].arguments == "{}", "MiniMax multi-invoke");
+
+		/* Malformed payload falls back to plain content */
+		stream_1byte(ToolCallFormat::Mistral, "[TOOL_CALLS][not json", false, content, calls);
+		CHECK(calls.empty() && content == "[TOOL_CALLS][not json", "Mistral malformed fallback");
+	}
+
+	/* 4. Forced CFG grammars: accept valid + round-trip parse + reject invalid for all 6 new formats (+ variants) */
+	struct GrammarCase {
+		ToolCallFormat    fmt;
+		ToolFormatVariant var;
+		std::string       valid_parallel;
+		std::string       invalid_missing_req;
+		std::string       invalid_wrong_fn;
+	};
+	const std::string ds_cb = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "begin\xef\xbd\x9c>";
+	const std::string ds_ce = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "end\xef\xbd\x9c>";
+	const std::string ds_b  = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>";
+	const std::string ds_e  = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>";
+	const std::string ds_s  = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "sep\xef\xbd\x9c>";
+
+	const std::vector<GrammarCase> cases = {
+		{ToolCallFormat::GlmXml, ToolFormatVariant::Default,
+		 "<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>NYC</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n</tool_call>\n<tool_call>ping\n</tool_call>",
+		 "<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>NYC</arg_value>\n</tool_call>",
+		 "<tool_call>other\n</tool_call>"},
+		{ToolCallFormat::KimiK2, ToolFormatVariant::Default,
+		 "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{\"city\":\"NYC\",\"days\":3}<|tool_call_end|><|tool_call_begin|>functions.ping:1<|tool_call_argument_begin|>{}<|tool_call_end|><|tool_calls_section_end|>",
+		 "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>{\"city\":\"NYC\"}<|tool_call_end|><|tool_calls_section_end|>",
+		 "<|tool_calls_section_begin|><|tool_call_begin|>functions.bad:0<|tool_call_argument_begin|>{}<|tool_call_end|><|tool_calls_section_end|>"},
+		{ToolCallFormat::Mistral, ToolFormatVariant::Default,
+		 "[TOOL_CALLS][{\"name\": \"get_weather\", \"arguments\": {\"city\":\"NYC\",\"days\":3}}, {\"name\": \"ping\", \"arguments\": {}}]",
+		 "[TOOL_CALLS][{\"name\": \"get_weather\", \"arguments\": {\"city\":\"NYC\"}}]",
+		 "[TOOL_CALLS][{\"name\": \"nope\", \"arguments\": {}}]"},
+		{ToolCallFormat::Mistral, ToolFormatVariant::MistralV11,
+		 "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"NYC\",\"days\":3}[TOOL_CALLS]ping[ARGS]{}",
+		 "[TOOL_CALLS]get_weather[ARGS]{\"city\":\"NYC\"}",
+		 "[TOOL_CALLS]nope[ARGS]{}"},
+		{ToolCallFormat::DeepSeek, ToolFormatVariant::Default,
+		 ds_cb + ds_b + "function" + ds_s + "get_weather\n```json\n{\"city\":\"NYC\",\"days\":3}\n```" + ds_e + "\n" +
+		 ds_b + "function" + ds_s + "ping\n```json\n{}\n```" + ds_e + ds_ce,
+		 ds_cb + ds_b + "function" + ds_s + "get_weather\n```json\n{\"city\":\"NYC\"}\n```" + ds_e + ds_ce,
+		 ds_cb + ds_b + "function" + ds_s + "nope\n```json\n{}\n```" + ds_e + ds_ce},
+		{ToolCallFormat::DeepSeek, ToolFormatVariant::DeepSeekV31,
+		 ds_cb + ds_b + "get_weather" + ds_s + "{\"city\":\"NYC\",\"days\":3}" + ds_e +
+		 ds_b + "ping" + ds_s + "{}" + ds_e + ds_ce,
+		 ds_cb + ds_b + "get_weather" + ds_s + "{\"city\":\"NYC\"}" + ds_e + ds_ce,
+		 ds_cb + ds_b + "nope" + ds_s + "{}" + ds_e + ds_ce},
+		{ToolCallFormat::Gemma, ToolFormatVariant::Default,
+		 "<start_function_call>call:get_weather{city:<escape>NYC<escape>,days:3}<end_function_call><start_function_call>call:ping{}<end_function_call>",
+		 "<start_function_call>call:get_weather{city:<escape>NYC<escape>}<end_function_call>",
+		 "<start_function_call>call:nope{}<end_function_call>"},
+		{ToolCallFormat::MiniMax, ToolFormatVariant::Default,
+		 "<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">NYC</parameter>\n<parameter name=\"days\">3</parameter>\n</invoke>\n<invoke name=\"ping\">\n</invoke>\n</minimax:tool_call>",
+		 "<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">NYC</parameter>\n</invoke>\n</minimax:tool_call>",
+		 "<minimax:tool_call>\n<invoke name=\"nope\">\n</invoke>\n</minimax:tool_call>"},
+	};
+
+	for (const GrammarCase &gc : cases) {
+		ToolGrammarSpec spec;
+		spec.fmt                = gc.fmt;
+		spec.variant            = gc.var;
+		spec.tools              = &tools;
+		spec.choice.mode        = ToolChoiceMode::Required;
+		spec.parallel           = true;
+		spec.allow_json_content = true;
+
+		auto g = std::make_shared<Grammar>();
+		CHECK(build_tool_call_grammar(spec, *g, &err) == 0, "build grammar for expanded format");
+		CHECK(exact_match(g, gc.valid_parallel), "grammar accepts valid parallel call");
+		CHECK(exact_match(g, "{\"answer\":42}"), "grammar allows JSON content when allow_json_content=true");
+		CHECK(!exact_match(g, gc.invalid_missing_req), "grammar rejects missing required param");
+		CHECK(!exact_match(g, gc.invalid_wrong_fn), "grammar rejects undeclared function");
+
+		/* Round-trip the grammar-accepted output back through ToolCallStreamParser! */
+		std::string rt_content;
+		std::vector<ParsedToolCall> rt_calls;
+		stream_1byte(gc.fmt, gc.valid_parallel, true, rt_content, rt_calls);
+		CHECK(rt_content.empty() && rt_calls.size() == 2u &&
+		      rt_calls[0].name == "get_weather" &&
+		      rt_calls[0].arguments == R"({"city":"NYC","days":3})" &&
+		      rt_calls[1].name == "ping" && rt_calls[1].arguments == "{}",
+		      "round-trip grammar output through ToolCallStreamParser");
+
+		/* JSON content answer passes through as plain content under well_formed mode */
+		stream_1byte(gc.fmt, "{\"answer\":42}", true, rt_content, rt_calls);
+		CHECK(rt_calls.empty() && rt_content == "{\"answer\":42}", "well_formed JSON answer passes through");
+
+		/* Non-parallel rejects 2 calls */
+		spec.parallel           = false;
+		spec.allow_json_content = false;
+		auto g_single = std::make_shared<Grammar>();
+		CHECK(build_tool_call_grammar(spec, *g_single, &err) == 0, "build single-call grammar");
+		CHECK(!exact_match(g_single, gc.valid_parallel), "single-call grammar rejects parallel calls");
+	}
+
+	/* 5. TokenConstraint mask test: single-token tool delimiters stay unmasked via TokenTrie::build(tok) */
+	{
+		char td_tmpl[] = "/tmp/cinder_tool_tok_XXXXXX";
+		char *td_p     = ::mkdtemp(td_tmpl);
+		CHECK(td_p != nullptr, "mkdtemp for token mask test");
+		if (td_p) {
+			const std::string dir(td_p);
+			JsonValue vocab = JsonValue::make_object();
+			int32_t   id    = 0;
+			for (int c = 32; c < 127; c++) {
+				std::string s(1u, static_cast<char>(c));
+				if (c == ' ')
+					s = "\xc4\xa0";
+				vocab[s] = id++;
+			}
+			vocab["\xc4\x8a"] = id++;
+			const std::vector<std::string> specials = {
+				"<|eos|>",
+				"<|tool_calls_section_begin|>",
+				"<|tool_call_begin|>",
+				"<|tool_call_argument_begin|>",
+				"<|tool_call_end|>",
+				"<|tool_calls_section_end|>",
+				"[TOOL_CALLS]",
+				"[ARGS]",
+				ds_cb, ds_ce, ds_b, ds_e, ds_s,
+				"<start_function_call>",
+				"<end_function_call>",
+				"<escape>",
+			};
+			JsonValue added = JsonValue::make_array();
+			for (const std::string &sp : specials) {
+				JsonValue at  = JsonValue::make_object();
+				at["id"]      = id;
+				at["content"] = sp;
+				at["special"] = true;
+				vocab[sp]     = id++;
+				added.push_back(std::move(at));
+			}
+			JsonValue model = JsonValue::make_object();
+			model["type"]   = "BPE";
+			model["vocab"]  = std::move(vocab);
+			model["merges"] = JsonValue::make_array();
+			JsonValue root  = JsonValue::make_object();
+			root["model"]        = std::move(model);
+			root["added_tokens"] = std::move(added);
+			{
+				FILE *f = std::fopen((dir + "/tokenizer.json").c_str(), "wb");
+				const std::string js = json_stringify(root);
+				if (f) { std::fwrite(js.data(), 1u, js.size(), f); std::fclose(f); }
+				FILE *c = std::fopen((dir + "/tokenizer_config.json").c_str(), "wb");
+				const char *cfg = R"({"eos_token":"<|eos|>"})";
+				if (c) { std::fwrite(cfg, 1u, std::strlen(cfg), c); std::fclose(c); }
+			}
+			Tokenizer tok;
+			CHECK(tok.load_from_hf_json(dir, &err) == 0, "load synthetic tool-marker tokenizer");
+			const auto trie = TokenTrie::build(tok);
+
+			auto check_first_token_allowed = [&](ToolCallFormat fmt, ToolFormatVariant var, const std::string &marker) {
+				ToolGrammarSpec sp;
+				sp.fmt         = fmt;
+				sp.variant     = var;
+				sp.tools       = &tools;
+				sp.choice.mode = ToolChoiceMode::Required;
+				auto g         = std::make_shared<Grammar>();
+				CHECK(build_tool_call_grammar(sp, *g, &err) == 0, "build grammar for mask check");
+				GrammarConstraint gc(g, trie);
+				std::vector<float> logits(tok.vocab_size(), 0.0f);
+				gc.mask_logits(logits.data(), tok.vocab_size());
+				const auto enc = tok.encode(marker, false, true);
+				CHECK(enc.size() == 1u && std::isfinite(logits[static_cast<size_t>(enc[0])]),
+				      "single-token tool delimiter must remain unmasked");
+			};
+			check_first_token_allowed(ToolCallFormat::KimiK2, ToolFormatVariant::Default, "<|tool_calls_section_begin|>");
+			check_first_token_allowed(ToolCallFormat::Mistral, ToolFormatVariant::Default, "[TOOL_CALLS]");
+			check_first_token_allowed(ToolCallFormat::Mistral, ToolFormatVariant::MistralV11, "[TOOL_CALLS]");
+			check_first_token_allowed(ToolCallFormat::DeepSeek, ToolFormatVariant::Default, ds_cb);
+			check_first_token_allowed(ToolCallFormat::Gemma, ToolFormatVariant::Default, "<start_function_call>");
+
+			std::remove((dir + "/tokenizer.json").c_str());
+			std::remove((dir + "/tokenizer_config.json").c_str());
+			::rmdir(dir.c_str());
+		}
+	}
+
+	std::printf("[PASS] expanded_tool_call_formats (6 new formats + MistralV11 + DeepSeekV31 parsers & CFG grammars)\n");
+}
+
 } /* namespace */
 
 int main()
@@ -4363,6 +4730,7 @@ int main()
 	test_constraint_checkpoint_rollback();
 	test_matcher_checkpoint_across_arena_compaction();
 	test_scoped_constraint_checkpoint();
+	test_expanded_tool_call_formats();
 	test_mask_latency_bench();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_grammar: %d FAILURES\n", g_fails);

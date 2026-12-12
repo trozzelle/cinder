@@ -4,8 +4,7 @@
  * OpenAI tool-calling validation, chat-template pieces, output parsing and
  * forced-call grammars for the Hermes JSON, Qwen XML, Llama 3.x JSON and Inkling 2 JSON formats.
  */
-#include "tool_call.h"
-
+#include "tool_call_internal.h"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -17,7 +16,7 @@
 
 namespace cinder {
 
-namespace {
+namespace tool_call_detail {
 
 void set_err(std::string *err, const std::string &msg)
 {
@@ -37,7 +36,7 @@ std::string_view trim_view(std::string_view s)
 	return s.substr(a, b - a);
 }
 
-bool tool_name_char(char c)
+static bool tool_name_char(char c)
 {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
 }
@@ -67,9 +66,6 @@ bool parse_ordered(std::string_view text, JsonValue &out)
 	return json_parse(text, out, nullptr, po) == 0;
 }
 
-constexpr std::string_view kXmlParamTerm  = "\n</parameter>\n";
-constexpr std::string_view kXmlParamClose = "</parameter>";
-
 const ToolFunction *find_tool(const std::vector<ToolFunction> *tools, const std::string &name)
 {
 	if (!tools)
@@ -81,8 +77,116 @@ const ToolFunction *find_tool(const std::vector<ToolFunction> *tools, const std:
 	return nullptr;
 }
 
-} /* namespace */
+} /* namespace tool_call_detail */
 
+using namespace tool_call_detail;
+
+bool parse_tool_call_format_name(std::string_view name, ToolCallFormat &out, bool *is_auto)
+{
+	if (is_auto)
+		*is_auto = false;
+	std::string norm;
+	norm.reserve(name.size());
+	for (char c : trim_view(name)) {
+		if (c == '-')
+			norm.push_back('_');
+		else
+			norm.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+	}
+	if (norm == "auto") {
+		out = ToolCallFormat::None;
+		if (is_auto)
+			*is_auto = true;
+		return true;
+	}
+	if (norm == "none")                                   { out = ToolCallFormat::None;       return true; }
+	if (norm == "hermes")                                 { out = ToolCallFormat::Hermes;     return true; }
+	if (norm == "qwen_xml" || norm == "qwen")             { out = ToolCallFormat::QwenXml;    return true; }
+	if (norm == "llama3" || norm == "llama3_json")        { out = ToolCallFormat::Llama3Json; return true; }
+	if (norm == "inkling2" || norm == "inkling2_json")    { out = ToolCallFormat::Inkling2;   return true; }
+	if (norm == "glm_xml" || norm == "glm")               { out = ToolCallFormat::GlmXml;     return true; }
+	if (norm == "kimi_k2" || norm == "kimi")              { out = ToolCallFormat::KimiK2;     return true; }
+	if (norm == "mistral")                                { out = ToolCallFormat::Mistral;    return true; }
+	if (norm == "deepseek")                               { out = ToolCallFormat::DeepSeek;   return true; }
+	if (norm == "gemma")                                  { out = ToolCallFormat::Gemma;      return true; }
+	if (norm == "minimax")                                { out = ToolCallFormat::MiniMax;    return true; }
+	return false;
+}
+
+ResolvedToolFormat resolve_tool_call_format(std::string_view parser_override,
+					    std::string_view chat_template,
+					    const Tokenizer &tokenizer,
+					    ArchKind arch)
+{
+	static constexpr std::string_view kDsCallsBegin =
+		"<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "begin\xef\xbd\x9c>";
+	static constexpr std::string_view kDsFnSep =
+		"function<\xef\xbd\x9c" "tool\xe2\x96\x81" "sep\xef\xbd\x9c>";
+
+	auto detect_variant = [&](ToolCallFormat fmt) -> ToolFormatVariant {
+		if (fmt == ToolCallFormat::Mistral) {
+			if (chat_template.find("[ARGS]") != std::string_view::npos ||
+			    tokenizer.has_special_token("[ARGS]"))
+				return ToolFormatVariant::MistralV11;
+		} else if (fmt == ToolCallFormat::DeepSeek) {
+			if (!chat_template.empty() && chat_template.find(kDsFnSep) == std::string_view::npos)
+				return ToolFormatVariant::DeepSeekV31;
+		}
+		return ToolFormatVariant::Default;
+	};
+
+	/* 1. Explicit CLI override */
+	if (!trim_view(parser_override).empty()) {
+		ToolCallFormat parsed = ToolCallFormat::None;
+		bool           is_auto = false;
+		if (parse_tool_call_format_name(parser_override, parsed, &is_auto) && !is_auto)
+			return ResolvedToolFormat{parsed, detect_variant(parsed)};
+	}
+
+	/* 2. Active chat_template marker scan (most specific first) */
+	if (!chat_template.empty()) {
+		ToolCallFormat detected = ToolCallFormat::None;
+		if (chat_template.find("<|content_invoke_tool_json|>") != std::string_view::npos)
+			detected = ToolCallFormat::Inkling2;
+		else if (chat_template.find("<minimax:tool_call>") != std::string_view::npos)
+			detected = ToolCallFormat::MiniMax;
+		else if (chat_template.find("<|tool_calls_section_begin|>") != std::string_view::npos)
+			detected = ToolCallFormat::KimiK2;
+		else if (chat_template.find(kDsCallsBegin) != std::string_view::npos)
+			detected = ToolCallFormat::DeepSeek;
+		else if (chat_template.find("<start_function_call>") != std::string_view::npos)
+			detected = ToolCallFormat::Gemma;
+		else if (chat_template.find("[TOOL_CALLS]") != std::string_view::npos)
+			detected = ToolCallFormat::Mistral;
+		else if (chat_template.find("<arg_key>") != std::string_view::npos)
+			detected = ToolCallFormat::GlmXml;
+		else if (chat_template.find("<function=") != std::string_view::npos &&
+			 chat_template.find("<parameter=") != std::string_view::npos)
+			detected = ToolCallFormat::QwenXml;
+		else if (chat_template.find("<tool_call>") != std::string_view::npos)
+			detected = ToolCallFormat::Hermes;
+		else if (chat_template.find("<|python_tag|>") != std::string_view::npos ||
+			 (chat_template.find("<|start_header_id|>") != std::string_view::npos &&
+			  chat_template.find("ipython") != std::string_view::npos))
+			detected = ToolCallFormat::Llama3Json;
+
+		if (detected != ToolCallFormat::None)
+			return ResolvedToolFormat{detected, detect_variant(detected)};
+	}
+
+	/* 3. Vocabulary special-token fallback, then ArchKind */
+	if (tokenizer.has_special_token("<|tool_calls_section_begin|>"))
+		return ResolvedToolFormat{ToolCallFormat::KimiK2, ToolFormatVariant::Default};
+	if (tokenizer.has_special_token(kDsCallsBegin))
+		return ResolvedToolFormat{ToolCallFormat::DeepSeek, detect_variant(ToolCallFormat::DeepSeek)};
+	if (tokenizer.has_special_token("[TOOL_CALLS]"))
+		return ResolvedToolFormat{ToolCallFormat::Mistral, detect_variant(ToolCallFormat::Mistral)};
+	if (tokenizer.has_special_token("<start_function_call>"))
+		return ResolvedToolFormat{ToolCallFormat::Gemma, ToolFormatVariant::Default};
+
+	const ToolCallFormat arch_fmt = tool_call_format_for(arch, tokenizer.has_llama3_chat_tokens());
+	return ResolvedToolFormat{arch_fmt, detect_variant(arch_fmt)};
+}
 int parse_tools(const JsonValue &tools, std::vector<ToolFunction> &out, std::string *err)
 {
 	out.clear();
@@ -273,13 +377,16 @@ size_t partial_tag_suffix(std::string_view buf, std::string_view tag)
 	}
 	return 0u;
 }
+} /* namespace */
+
+namespace tool_call_detail {
 
 /*
  * Resolve local $ref chains and merge allOf / $ref-with-siblings into one
  * schema object owned by c.
  */
 int xml_resolve_schema(JsonSchemaCompiler &c, const JsonValue &schema, const JsonValue *&out,
-		       std::string *err = nullptr)
+		       std::string *err)
 {
 	out = c.resolve(schema);
 	if (!out) {
@@ -465,9 +572,7 @@ JsonValue convert_xml_param(const std::string &raw, const JsonValue *schema, Jso
 	}
 	return JsonValue(raw);
 }
-
-} /* namespace */
-
+} /* namespace tool_call_detail */
 bool ToolCallStreamParser::parse_hermes(const std::string &body, std::vector<ParsedToolCall> &out_calls) const
 {
 	JsonValue v;
@@ -741,6 +846,482 @@ bool ToolCallStreamParser::parse_llama3(const std::string &body, std::vector<Par
 	return true;
 }
 
+bool ToolCallStreamParser::parse_glm_xml(const std::string &body, std::vector<ParsedToolCall> &out_calls,
+					 bool *clean) const
+{
+	if (clean)
+		*clean = true;
+	std::string_view sv = trim_view(body);
+	if (sv.empty())
+		return false;
+	size_t name_end = sv.find_first_of("\r\n<");
+	std::string name(trim_view(name_end == std::string_view::npos ? sv : sv.substr(0u, name_end)));
+	if (name.empty() || name.find('>') != std::string::npos || name.find('<') != std::string::npos)
+		return false;
+
+	const ToolFunction *fn = find_tool(tools_, name);
+	GrammarBuilder      scratch;
+	const JsonValue     empty_params = JsonValue::make_object();
+	JsonSchemaCompiler  compiler(scratch, fn ? fn->parameters : empty_params);
+	const JsonValue    *proot = nullptr;
+	if (fn && xml_resolve_schema(compiler, fn->parameters, proot) != 0)
+		proot = nullptr;
+	const JsonValue *props = (proot && proot->is_object()) ? proot->find("properties") : nullptr;
+
+	JsonValue args = JsonValue::make_object();
+	size_t    pos  = (name_end == std::string_view::npos) ? sv.size() : name_end;
+	static constexpr std::string_view kKeyOpen = "<arg_key>", kKeyClose = "</arg_key>";
+	static constexpr std::string_view kValOpen = "<arg_value>", kValClose = "</arg_value>";
+
+	while (pos < sv.size()) {
+		const size_t ko = sv.find(kKeyOpen, pos);
+		if (ko == std::string_view::npos)
+			break;
+		const size_t kc = sv.find(kKeyClose, ko + kKeyOpen.size());
+		if (kc == std::string_view::npos)
+			return false;
+		const std::string key(trim_view(sv.substr(ko + kKeyOpen.size(), kc - (ko + kKeyOpen.size()))));
+		if (key.empty())
+			return false;
+		const size_t vo = sv.find(kValOpen, kc + kKeyClose.size());
+		if (vo == std::string_view::npos)
+			return false;
+		const size_t vs = vo + kValOpen.size();
+		size_t       vc = sv.find(kValClose, vs);
+		size_t       next_pos = sv.size();
+		if (vc == std::string_view::npos) {
+			if (well_formed_)
+				return false;
+			if (clean)
+				*clean = false;
+			const size_t next_key = sv.find(kKeyOpen, vs);
+			vc       = (next_key == std::string_view::npos) ? sv.size() : next_key;
+			next_pos = vc;
+		} else {
+			next_pos = vc + kValClose.size();
+		}
+		std::string raw(sv.substr(vs, vc - vs));
+		if (!raw.empty() && raw.front() == '\n')
+			raw.erase(0u, 1u);
+		if (!raw.empty() && raw.back() == '\n')
+			raw.pop_back();
+		const JsonValue *ps = props ? props->find(key) : nullptr;
+		args[key]           = convert_xml_param(raw, ps, fn ? &compiler : nullptr);
+		pos                 = next_pos;
+	}
+	out_calls.push_back(ParsedToolCall{std::move(name), dumps_compact(args)});
+	return true;
+}
+
+bool ToolCallStreamParser::parse_kimi_k2(const std::string &body, std::vector<ParsedToolCall> &out_calls) const
+{
+	static constexpr std::string_view kArgBegin = "<|tool_call_argument_begin|>";
+	const size_t sep = body.find(kArgBegin);
+	if (sep == std::string::npos)
+		return false;
+	std::string_view ident = trim_view(std::string_view(body).substr(0u, sep));
+	static constexpr std::string_view kFnPrefix = "functions.";
+	if (ident.size() > kFnPrefix.size() && ident.substr(0u, kFnPrefix.size()) == kFnPrefix)
+		ident.remove_prefix(kFnPrefix.size());
+	const size_t colon = ident.rfind(':');
+	if (colon != std::string_view::npos) {
+		bool all_digits = (colon + 1u < ident.size());
+		for (size_t i = colon + 1u; i < ident.size(); i++) {
+			if (!std::isdigit(static_cast<unsigned char>(ident[i]))) {
+				all_digits = false;
+				break;
+			}
+		}
+		if (all_digits)
+			ident = ident.substr(0u, colon);
+	}
+	const std::string name(trim_view(ident));
+	if (name.empty())
+		return false;
+	const std::string_view payload = trim_view(std::string_view(body).substr(sep + kArgBegin.size()));
+	if (payload.empty()) {
+		out_calls.push_back(ParsedToolCall{name, "{}"});
+		return true;
+	}
+	JsonValue args;
+	if (!parse_ordered(payload, args) || !args.is_object())
+		return false;
+	out_calls.push_back(ParsedToolCall{name, dumps_compact(args)});
+	return true;
+}
+
+bool ToolCallStreamParser::parse_deepseek(const std::string &body, std::vector<ParsedToolCall> &out_calls) const
+{
+	static constexpr std::string_view kDsSep = "<\xef\xbd\x9c" "tool\xe2\x96\x81" "sep\xef\xbd\x9c>";
+	const size_t sep = body.find(kDsSep);
+	if (sep == std::string::npos)
+		return false;
+	const std::string_view head = trim_view(std::string_view(body).substr(0u, sep));
+	std::string_view       tail = trim_view(std::string_view(body).substr(sep + kDsSep.size()));
+	std::string            name;
+	if (head == "function") {
+		const size_t nl = tail.find('\n');
+		if (nl == std::string_view::npos)
+			return false;
+		name = std::string(trim_view(tail.substr(0u, nl)));
+		tail = trim_view(tail.substr(nl + 1u));
+	} else {
+		name = std::string(head);
+	}
+	if (name.empty())
+		return false;
+	/* Strip optional ```json ... ``` markdown fence. */
+	if (tail.size() >= 3u && tail.substr(0u, 3u) == "```") {
+		const size_t nl = tail.find('\n');
+		if (nl != std::string_view::npos) {
+			tail = tail.substr(nl + 1u);
+			const size_t end_fence = tail.rfind("```");
+			if (end_fence != std::string_view::npos)
+				tail = tail.substr(0u, end_fence);
+			tail = trim_view(tail);
+		}
+	}
+	if (tail.empty()) {
+		out_calls.push_back(ParsedToolCall{std::move(name), "{}"});
+		return true;
+	}
+	JsonValue args;
+	if (!parse_ordered(tail, args) || !args.is_object())
+		return false;
+	out_calls.push_back(ParsedToolCall{std::move(name), dumps_compact(args)});
+	return true;
+}
+
+namespace {
+
+class GemmaValueParser {
+public:
+	explicit GemmaValueParser(std::string_view s) : s_(s) {}
+
+	bool parse_object_root(JsonValue &out)
+	{
+		skip_ws();
+		if (!parse_object(out, 0u))
+			return false;
+		skip_ws();
+		return pos_ == s_.size();
+	}
+
+private:
+	static constexpr std::string_view kEsc = "<escape>";
+	std::string_view s_;
+	size_t           pos_ = 0u;
+
+	void skip_ws()
+	{
+		while (pos_ < s_.size() && is_ws(s_[pos_]))
+			pos_++;
+	}
+
+	bool parse_escape_string(std::string &out)
+	{
+		if (pos_ + kEsc.size() > s_.size() || s_.substr(pos_, kEsc.size()) != kEsc)
+			return false;
+		pos_ += kEsc.size();
+		const size_t end = s_.find(kEsc, pos_);
+		if (end == std::string_view::npos)
+			return false;
+		out.assign(s_.substr(pos_, end - pos_));
+		pos_ = end + kEsc.size();
+		return true;
+	}
+
+	bool parse_json_string(std::string &out)
+	{
+		if (pos_ >= s_.size() || s_[pos_] != '"')
+			return false;
+		const size_t start = pos_;
+		bool esc = false;
+		pos_++;
+		while (pos_ < s_.size()) {
+			const char c = s_[pos_++];
+			if (esc) {
+				esc = false;
+			} else if (c == '\\') {
+				esc = true;
+			} else if (c == '"') {
+				JsonValue v;
+				if (!parse_ordered(s_.substr(start, pos_ - start), v) || !v.is_string())
+					return false;
+				out = v.as_string();
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool parse_value(JsonValue &out, uint32_t depth)
+	{
+		if (depth > 32u)
+			return false;
+		skip_ws();
+		if (pos_ >= s_.size())
+			return false;
+		if (s_.substr(pos_, kEsc.size()) == kEsc) {
+			std::string str;
+			if (!parse_escape_string(str))
+				return false;
+			out = JsonValue(std::move(str));
+			return true;
+		}
+		if (s_[pos_] == '"') {
+			std::string str;
+			if (!parse_json_string(str))
+				return false;
+			out = JsonValue(std::move(str));
+			return true;
+		}
+		if (s_[pos_] == '{')
+			return parse_object(out, depth + 1u);
+		if (s_[pos_] == '[') {
+			pos_++;
+			JsonValue arr = JsonValue::make_array();
+			skip_ws();
+			if (pos_ < s_.size() && s_[pos_] == ']') {
+				pos_++;
+				out = std::move(arr);
+				return true;
+			}
+			for (;;) {
+				JsonValue elem;
+				if (!parse_value(elem, depth + 1u))
+					return false;
+				arr.push_back(std::move(elem));
+				skip_ws();
+				if (pos_ < s_.size() && s_[pos_] == ',') {
+					pos_++;
+					continue;
+				}
+				if (pos_ < s_.size() && s_[pos_] == ']') {
+					pos_++;
+					out = std::move(arr);
+					return true;
+				}
+				return false;
+			}
+		}
+		if (s_.substr(pos_, 4u) == "true")  { pos_ += 4u; out = JsonValue(true);    return true; }
+		if (s_.substr(pos_, 5u) == "false") { pos_ += 5u; out = JsonValue(false);   return true; }
+		if (s_.substr(pos_, 4u) == "null")  { pos_ += 4u; out = JsonValue(nullptr); return true; }
+		/* Number */
+		const size_t start = pos_;
+		if (s_[pos_] == '-')
+			pos_++;
+		while (pos_ < s_.size() && (std::isdigit(static_cast<unsigned char>(s_[pos_])) ||
+					    s_[pos_] == '.' || s_[pos_] == 'e' || s_[pos_] == 'E' ||
+					    s_[pos_] == '+' || s_[pos_] == '-')) {
+			if ((s_[pos_] == '+' || s_[pos_] == '-') && pos_ > start &&
+			    s_[pos_ - 1u] != 'e' && s_[pos_ - 1u] != 'E')
+				break;
+			pos_++;
+		}
+		return pos_ > start && parse_ordered(s_.substr(start, pos_ - start), out) && out.is_number();
+	}
+
+	bool parse_object(JsonValue &out, uint32_t depth)
+	{
+		if (depth > 32u || pos_ >= s_.size() || s_[pos_] != '{')
+			return false;
+		pos_++;
+		JsonValue obj = JsonValue::make_object();
+		skip_ws();
+		if (pos_ < s_.size() && s_[pos_] == '}') {
+			pos_++;
+			out = std::move(obj);
+			return true;
+		}
+		for (;;) {
+			skip_ws();
+			std::string key;
+			if (pos_ < s_.size() && s_[pos_] == '"') {
+				if (!parse_json_string(key))
+					return false;
+			} else if (pos_ + kEsc.size() <= s_.size() && s_.substr(pos_, kEsc.size()) == kEsc) {
+				if (!parse_escape_string(key))
+					return false;
+			} else {
+				const size_t ks = pos_;
+				while (pos_ < s_.size() && (std::isalnum(static_cast<unsigned char>(s_[pos_])) ||
+							    s_[pos_] == '_' || s_[pos_] == '-' || s_[pos_] == '.'))
+					pos_++;
+				if (pos_ == ks)
+					return false;
+				key.assign(s_.substr(ks, pos_ - ks));
+			}
+			skip_ws();
+			if (pos_ >= s_.size() || s_[pos_] != ':')
+				return false;
+			pos_++;
+			JsonValue val;
+			if (!parse_value(val, depth + 1u))
+				return false;
+			obj[key] = std::move(val);
+			skip_ws();
+			if (pos_ < s_.size() && s_[pos_] == ',') {
+				pos_++;
+				continue;
+			}
+			if (pos_ < s_.size() && s_[pos_] == '}') {
+				pos_++;
+				out = std::move(obj);
+				return true;
+			}
+			return false;
+		}
+	}
+};
+
+bool gemma_inside_escape(const std::string &body, size_t pos)
+{
+	static constexpr std::string_view kEsc = "<escape>";
+	bool   in_esc = false;
+	size_t cur    = 0u;
+	while (cur < pos) {
+		const size_t hit = body.find(kEsc, cur);
+		if (hit == std::string::npos || hit >= pos)
+			break;
+		in_esc = !in_esc;
+		cur    = hit + kEsc.size();
+	}
+	return in_esc;
+}
+
+bool parse_xml_attr(std::string_view tag_attrs, std::string_view attr_name, std::string &out)
+{
+	size_t pos = 0u;
+	while (pos < tag_attrs.size()) {
+		while (pos < tag_attrs.size() && is_ws(tag_attrs[pos]))
+			pos++;
+		const size_t ks = pos;
+		while (pos < tag_attrs.size() && tag_attrs[pos] != '=' && !is_ws(tag_attrs[pos]))
+			pos++;
+		const std::string_view key = tag_attrs.substr(ks, pos - ks);
+		while (pos < tag_attrs.size() && is_ws(tag_attrs[pos]))
+			pos++;
+		if (pos >= tag_attrs.size() || tag_attrs[pos] != '=')
+			break;
+		pos++;
+		while (pos < tag_attrs.size() && is_ws(tag_attrs[pos]))
+			pos++;
+		if (pos >= tag_attrs.size())
+			break;
+		std::string_view val;
+		if (tag_attrs[pos] == '"' || tag_attrs[pos] == '\'') {
+			const char q = tag_attrs[pos++];
+			const size_t vs = pos;
+			const size_t ve = tag_attrs.find(q, pos);
+			if (ve == std::string_view::npos)
+				return false;
+			val = tag_attrs.substr(vs, ve - vs);
+			pos = ve + 1u;
+		} else {
+			const size_t vs = pos;
+			while (pos < tag_attrs.size() && !is_ws(tag_attrs[pos]))
+				pos++;
+			val = tag_attrs.substr(vs, pos - vs);
+		}
+		if (key == attr_name) {
+			out.assign(val);
+			return true;
+		}
+	}
+	return false;
+}
+
+} /* namespace */
+
+bool ToolCallStreamParser::parse_gemma(const std::string &body, std::vector<ParsedToolCall> &out_calls) const
+{
+	std::string_view sv = trim_view(body);
+	if (sv.size() >= 5u && sv.substr(0u, 5u) == "call:")
+		sv.remove_prefix(5u);
+	sv = trim_view(sv);
+	const size_t lb = sv.find('{');
+	if (lb == std::string_view::npos)
+		return false;
+	const std::string name(trim_view(sv.substr(0u, lb)));
+	if (name.empty())
+		return false;
+	const std::string_view obj_sv = trim_view(sv.substr(lb));
+	JsonValue args;
+	GemmaValueParser gp(obj_sv);
+	if (!gp.parse_object_root(args)) {
+		if (!parse_ordered(obj_sv, args) || !args.is_object())
+			return false;
+	}
+	out_calls.push_back(ParsedToolCall{name, dumps_compact(args)});
+	return true;
+}
+
+bool ToolCallStreamParser::parse_minimax(const std::string &body, std::vector<ParsedToolCall> &out_calls) const
+{
+	std::string_view sv = body;
+	size_t           pos = 0u;
+	size_t           added = 0u;
+	static constexpr std::string_view kInvOpen = "<invoke", kInvClose = "</invoke>";
+	static constexpr std::string_view kParOpen = "<parameter", kParClose = "</parameter>";
+	while (pos < sv.size()) {
+		const size_t io = sv.find(kInvOpen, pos);
+		if (io == std::string_view::npos)
+			break;
+		const size_t igt = sv.find('>', io + kInvOpen.size());
+		if (igt == std::string_view::npos)
+			return false;
+		std::string name;
+		if (!parse_xml_attr(sv.substr(io + kInvOpen.size(), igt - (io + kInvOpen.size())), "name", name) ||
+		    name.empty())
+			return false;
+		const size_t ic = sv.find(kInvClose, igt + 1u);
+		if (ic == std::string_view::npos)
+			return false;
+
+		const ToolFunction *fn = find_tool(tools_, name);
+		GrammarBuilder      scratch;
+		const JsonValue     empty_params = JsonValue::make_object();
+		JsonSchemaCompiler  compiler(scratch, fn ? fn->parameters : empty_params);
+		const JsonValue    *proot = nullptr;
+		if (fn && xml_resolve_schema(compiler, fn->parameters, proot) != 0)
+			proot = nullptr;
+		const JsonValue *props = (proot && proot->is_object()) ? proot->find("properties") : nullptr;
+
+		JsonValue        args  = JsonValue::make_object();
+		std::string_view inner = sv.substr(igt + 1u, ic - (igt + 1u));
+		size_t           ppos  = 0u;
+		while (ppos < inner.size()) {
+			const size_t po = inner.find(kParOpen, ppos);
+			if (po == std::string_view::npos)
+				break;
+			const size_t pgt = inner.find('>', po + kParOpen.size());
+			if (pgt == std::string_view::npos)
+				return false;
+			std::string key;
+			if (!parse_xml_attr(inner.substr(po + kParOpen.size(), pgt - (po + kParOpen.size())), "name", key) ||
+			    key.empty())
+				return false;
+			const size_t pc = inner.find(kParClose, pgt + 1u);
+			if (pc == std::string_view::npos)
+				return false;
+			std::string raw(inner.substr(pgt + 1u, pc - (pgt + 1u)));
+			if (!raw.empty() && raw.front() == '\n')
+				raw.erase(0u, 1u);
+			if (!raw.empty() && raw.back() == '\n')
+				raw.pop_back();
+			const JsonValue *ps = props ? props->find(key) : nullptr;
+			args[key]           = convert_xml_param(raw, ps, fn ? &compiler : nullptr);
+			ppos                = pc + kParClose.size();
+		}
+		out_calls.push_back(ParsedToolCall{std::move(name), dumps_compact(args)});
+		added++;
+		pos = ic + kInvClose.size();
+	}
+	return added > 0u;
+}
+
 bool ToolCallStreamParser::parse_block(const std::string &open, const std::string &body,
 				       std::vector<ParsedToolCall> &out_calls, bool *clean) const
 {
@@ -758,7 +1339,283 @@ bool ToolCallStreamParser::parse_block(const std::string &open, const std::strin
 			inner.resize(fe);
 		return parse_qwen_xml(inner, out_calls, clean);
 	}
+	if (fmt_ == ToolCallFormat::GlmXml)
+		return parse_glm_xml(body, out_calls, clean);
+	if (fmt_ == ToolCallFormat::KimiK2)
+		return parse_kimi_k2(body, out_calls);
+	if (fmt_ == ToolCallFormat::DeepSeek)
+		return parse_deepseek(body, out_calls);
+	if (fmt_ == ToolCallFormat::Gemma)
+		return parse_gemma(body, out_calls);
+	if (fmt_ == ToolCallFormat::MiniMax)
+		return parse_minimax(body, out_calls);
 	return false;
+}
+
+void ToolCallStreamParser::drain_delimited_calls(std::string_view sec_open, std::string_view sec_close,
+						 std::string_view call_open, std::string_view call_close,
+						 std::string &out_content, std::vector<ParsedToolCall> &out_calls,
+						 bool final)
+{
+	auto emit_text = [&](std::string_view t) { emit_content(t, out_content); };
+	if (well_formed_ && leading_ws_only_ && state_ == State::Text) {
+		const size_t first = pending_.find_first_not_of(" \t\r\n");
+		if (first == std::string::npos) {
+			if (!final)
+				return;
+		} else {
+			const std::string_view rest = std::string_view(pending_).substr(first);
+			if (!final && rest.size() < sec_open.size() && sec_open.substr(0u, rest.size()) == rest)
+				return;
+			leading_ws_only_ = false;
+			answer_text_     = rest.substr(0u, sec_open.size()) != sec_open;
+		}
+	}
+	if (answer_text_) {
+		emit_text(pending_);
+		pending_.clear();
+		return;
+	}
+	for (;;) {
+		if (state_ == State::Text) {
+			const size_t p_sec_o = pending_.find(sec_open);
+			const size_t p_sec_c = pending_.find(sec_close);
+			const size_t p_call  = pending_.find(call_open);
+			const size_t best    = std::min({p_sec_o, p_sec_c, p_call});
+			if (best == std::string::npos) {
+				size_t hold = 0u;
+				if (!final) {
+					hold = std::max({partial_tag_suffix(pending_, sec_open),
+							 partial_tag_suffix(pending_, sec_close),
+							 partial_tag_suffix(pending_, call_open)});
+				}
+				emit_text(std::string_view(pending_).substr(0u, pending_.size() - hold));
+				pending_.erase(0u, pending_.size() - hold);
+				return;
+			}
+			emit_text(std::string_view(pending_).substr(0u, best));
+			if (best == p_sec_o) {
+				pending_.erase(0u, best + sec_open.size());
+				holding_ws_ = true;
+				continue;
+			}
+			if (best == p_sec_c) {
+				pending_.erase(0u, best + sec_close.size());
+				holding_ws_ = true;
+				continue;
+			}
+			block_open_.assign(call_open);
+			block_close_.assign(call_close);
+			block_.clear();
+			pending_.erase(0u, best + call_open.size());
+			state_ = State::InBlock;
+			continue;
+		}
+		/* InBlock */
+		const size_t scan_from = block_.size() >= block_close_.size() ? block_.size() - block_close_.size() + 1u : 0u;
+		block_.append(pending_);
+		pending_.clear();
+		size_t ce = block_.find(block_close_, scan_from);
+		while (ce != std::string::npos && inside_json_string(block_, ce))
+			ce = block_.find(block_close_, ce + 1u);
+		if (ce == std::string::npos && !final)
+			return;
+		const size_t cut    = ce == std::string::npos ? block_.size() : ce;
+		const size_t resume = ce == std::string::npos ? block_.size() : ce + block_close_.size();
+		const bool   closed = ce != std::string::npos;
+		std::vector<ParsedToolCall> calls;
+		const bool ok = parse_block(block_open_, block_.substr(0u, cut), calls, nullptr);
+		pending_      = block_.substr(resume);
+		const std::string body = block_.substr(0u, cut);
+		block_.clear();
+		state_ = State::Text;
+		if (ok)
+			record_calls(calls, out_calls);
+		else
+			emit_text(block_open_ + body + (closed ? block_close_ : std::string()));
+	}
+}
+
+void ToolCallStreamParser::drain_mistral(std::string &out_content, std::vector<ParsedToolCall> &out_calls, bool final)
+{
+	static constexpr std::string_view kTag  = "[TOOL_CALLS]";
+	static constexpr std::string_view kArgs = "[ARGS]";
+	auto emit_text = [&](std::string_view t) { emit_content(t, out_content); };
+
+	if (well_formed_ && leading_ws_only_ && state_ == State::Text) {
+		const size_t first = pending_.find_first_not_of(" \t\r\n");
+		if (first == std::string::npos) {
+			if (!final)
+				return;
+		} else {
+			const std::string_view rest = std::string_view(pending_).substr(first);
+			if (!final && rest.size() < kTag.size() && kTag.substr(0u, rest.size()) == rest)
+				return;
+			leading_ws_only_ = false;
+			answer_text_     = rest.substr(0u, kTag.size()) != kTag;
+		}
+	}
+	if (answer_text_) {
+		emit_text(pending_);
+		pending_.clear();
+		return;
+	}
+
+	auto scan_balanced = [](std::string_view s, size_t start, char open_c, char close_c) -> size_t {
+		if (start >= s.size() || s[start] != open_c)
+			return std::string_view::npos;
+		uint32_t depth  = 0u;
+		bool     in_str = false;
+		bool     esc    = false;
+		for (size_t i = start; i < s.size(); i++) {
+			const char c = s[i];
+			if (in_str) {
+				if (esc)          esc = false;
+				else if (c == '\\') esc = true;
+				else if (c == '"')  in_str = false;
+				continue;
+			}
+			if (c == '"') {
+				in_str = true;
+			} else if (c == open_c) {
+				depth++;
+			} else if (c == close_c) {
+				if (--depth == 0u)
+					return i + 1u;
+			}
+		}
+		return std::string_view::npos;
+	};
+
+	for (;;) {
+		if (state_ == State::Text) {
+			const size_t at = pending_.find(kTag);
+			if (at == std::string::npos) {
+				const size_t hold = final ? 0u : partial_tag_suffix(pending_, kTag);
+				emit_text(std::string_view(pending_).substr(0u, pending_.size() - hold));
+				pending_.erase(0u, pending_.size() - hold);
+				return;
+			}
+			emit_text(std::string_view(pending_).substr(0u, at));
+			pending_.erase(0u, at + kTag.size());
+			block_.clear();
+			state_ = State::InBlock;
+			continue;
+		}
+		/* InBlock: right after [TOOL_CALLS] */
+		block_.append(pending_);
+		pending_.clear();
+		size_t first = 0u;
+		while (first < block_.size() && is_ws(block_[first]))
+			first++;
+		if (first == block_.size()) {
+			if (!final)
+				return;
+			emit_text(std::string(kTag) + block_);
+			block_.clear();
+			state_ = State::Text;
+			return;
+		}
+		if (block_[first] == '[') {
+			/* Mistral v3/v7 JSON array payload */
+			const size_t end = scan_balanced(block_, first, '[', ']');
+			if (end == std::string_view::npos) {
+				if (!final)
+					return;
+				emit_text(std::string(kTag) + block_);
+				block_.clear();
+				state_ = State::Text;
+				return;
+			}
+			JsonValue arr;
+			std::vector<ParsedToolCall> calls;
+			bool ok = parse_ordered(std::string_view(block_).substr(first, end - first), arr) &&
+				  arr.is_array() && !arr.as_array().empty();
+			if (ok) {
+				for (const JsonValue &item : arr.as_array()) {
+					if (!item.is_object()) {
+						ok = false;
+						break;
+					}
+					const JsonValue *nm   = item.find("name");
+					const JsonValue *args = item.find("arguments");
+					if (!args)
+						args = item.find("parameters");
+					if (!nm || !nm->is_string() || nm->as_string().empty()) {
+						ok = false;
+						break;
+					}
+					ParsedToolCall c;
+					c.name = nm->as_string();
+					if (!args || args->is_null())
+						c.arguments = "{}";
+					else if (args->is_object())
+						c.arguments = dumps_compact(*args);
+					else if (args->is_string())
+						c.arguments = args->as_string();
+					else {
+						ok = false;
+						break;
+					}
+					calls.push_back(std::move(c));
+				}
+			}
+			pending_ = block_.substr(end);
+			const std::string consumed = block_.substr(0u, end);
+			block_.clear();
+			state_ = State::Text;
+			if (ok)
+				record_calls(calls, out_calls);
+			else
+				emit_text(std::string(kTag) + consumed);
+			continue;
+		}
+		/* Mistral v11: NAME[ARGS]{...} */
+		const size_t ap = block_.find(kArgs, first);
+		if (ap == std::string::npos) {
+			if (!final)
+				return;
+			emit_text(std::string(kTag) + block_);
+			block_.clear();
+			state_ = State::Text;
+			return;
+		}
+		const std::string name(trim_view(std::string_view(block_).substr(first, ap - first)));
+		size_t            obj_start = ap + kArgs.size();
+		while (obj_start < block_.size() && is_ws(block_[obj_start]))
+			obj_start++;
+		if (obj_start == block_.size()) {
+			if (!final)
+				return;
+			emit_text(std::string(kTag) + block_);
+			block_.clear();
+			state_ = State::Text;
+			return;
+		}
+		const size_t end = scan_balanced(block_, obj_start, '{', '}');
+		if (end == std::string_view::npos) {
+			if (!final)
+				return;
+			emit_text(std::string(kTag) + block_);
+			block_.clear();
+			state_ = State::Text;
+			return;
+		}
+		JsonValue args;
+		bool ok = !name.empty() &&
+			  parse_ordered(std::string_view(block_).substr(obj_start, end - obj_start), args) &&
+			  args.is_object();
+		pending_ = block_.substr(end);
+		const std::string consumed = block_.substr(0u, end);
+		block_.clear();
+		state_ = State::Text;
+		if (ok) {
+			std::vector<ParsedToolCall> calls{ParsedToolCall{name, dumps_compact(args)}};
+			record_calls(calls, out_calls);
+		} else {
+			emit_text(std::string(kTag) + consumed);
+		}
+	}
 }
 
 void ToolCallStreamParser::drain(std::string &out_content, std::vector<ParsedToolCall> &out_calls, bool final)
@@ -767,14 +1624,39 @@ void ToolCallStreamParser::drain(std::string &out_content, std::vector<ParsedToo
 		drain_inkling2(out_content, out_calls, final);
 		return;
 	}
+	if (fmt_ == ToolCallFormat::KimiK2) {
+		drain_delimited_calls("<|tool_calls_section_begin|>", "<|tool_calls_section_end|>",
+				      "<|tool_call_begin|>", "<|tool_call_end|>",
+				      out_content, out_calls, final);
+		return;
+	}
+	if (fmt_ == ToolCallFormat::DeepSeek) {
+		static constexpr std::string_view kDsCallsBegin =
+			"<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "begin\xef\xbd\x9c>";
+		static constexpr std::string_view kDsCallsEnd =
+			"<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "end\xef\xbd\x9c>";
+		static constexpr std::string_view kDsCallBegin =
+			"<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>";
+		static constexpr std::string_view kDsCallEnd =
+			"<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>";
+		drain_delimited_calls(kDsCallsBegin, kDsCallsEnd, kDsCallBegin, kDsCallEnd,
+				      out_content, out_calls, final);
+		return;
+	}
+	if (fmt_ == ToolCallFormat::Mistral) {
+		drain_mistral(out_content, out_calls, final);
+		return;
+	}
 	auto emit_text = [&](std::string_view t) { emit_content(t, out_content); };
 	auto call_done = [&](std::vector<ParsedToolCall> &calls) { record_calls(calls, out_calls); };
-	/* A closing tag inside a JSON string or an open XML parameter value is part of the value. */
+	/* A closing tag inside a JSON string, XML parameter value, or Gemma <escape> string is part of the value. */
 	auto real_close = [&](size_t ce) {
 		if (fmt_ == ToolCallFormat::Hermes)
 			return !inside_json_string(block_, ce);
 		if (fmt_ == ToolCallFormat::QwenXml)
 			return !xml_inside_parameter(block_, ce);
+		if (fmt_ == ToolCallFormat::Gemma)
+			return !gemma_inside_escape(block_, ce);
 		return true;
 	};
 
@@ -839,13 +1721,20 @@ void ToolCallStreamParser::drain(std::string &out_content, std::vector<ParsedToo
 		return;
 	}
 
-	if (fmt_ != ToolCallFormat::Hermes && fmt_ != ToolCallFormat::QwenXml) {
+	std::string_view kToolOpen  = "<tool_call>";
+	std::string_view kToolClose = "</tool_call>";
+	if (fmt_ == ToolCallFormat::Gemma) {
+		kToolOpen  = "<start_function_call>";
+		kToolClose = "<end_function_call>";
+	} else if (fmt_ == ToolCallFormat::MiniMax) {
+		kToolOpen  = "<minimax:tool_call>";
+		kToolClose = "</minimax:tool_call>";
+	} else if (fmt_ != ToolCallFormat::Hermes && fmt_ != ToolCallFormat::QwenXml &&
+		   fmt_ != ToolCallFormat::GlmXml) {
 		out_content.append(pending_);
 		pending_.clear();
 		return;
 	}
-
-	static constexpr std::string_view kToolOpen = "<tool_call>", kToolClose = "</tool_call>";
 	static constexpr std::string_view kFnOpen = "<function=", kFnClose = "</function>";
 	/*
 	 * Under a grammar the answer is either tool calls, which start with <tool_call>, or one JSON
@@ -1186,493 +2075,4 @@ void ToolCallStreamParser::finish(std::string &out_content, std::vector<ParsedTo
 		out_content.append(hold_ws_);
 	hold_ws_.clear();
 }
-
-/* ------------------------------------------------------------------------ */
-/* Forced-call grammars                                                     */
-/* ------------------------------------------------------------------------ */
-
-namespace {
-
-int xml_consecutive_optional_check(size_t run, std::string *err)
-{
-	if (run > JsonSchemaCompiler::kMaxSchemaAlternatives) {
-		set_err(err, "more than 256 consecutive optional parameters are not supported");
-		return -ENOTSUP;
-	}
-	return 0;
-}
-
-bool xml_has_unsupported_key(const std::string &k, const JsonValue &v)
-{
-	if (k == "not" || k == "dependentSchemas" || k == "dependencies" ||
-	    k == "unevaluatedItems" || k == "$dynamicRef" || k == "$recursiveRef")
-		return true;
-	if (k == "uniqueItems")
-		return v.as_bool(false);
-	if (k == "unevaluatedProperties")
-		return v.is_object();
-	return false;
-}
-
-bool has_string_assertions(const JsonValue &s)
-{
-	return s.find("pattern") || s.find("minLength") || s.find("maxLength");
-}
-int parse_xml_string_bounds(const JsonValue &s, int64_t &min_len, int64_t &max_len, std::string *err)
-{
-	min_len = 0;
-	max_len = -1;
-	if (const JsonValue *v = s.find("minLength")) {
-		if (!v->is_number() || v->as_int(-1) < 0) {
-			set_err(err, "'minLength' must be a non-negative integer");
-			return -EINVAL;
-		}
-		min_len = v->as_int(0);
-	}
-	if (const JsonValue *v = s.find("maxLength")) {
-		if (!v->is_number() || v->as_int(-1) < 0) {
-			set_err(err, "'maxLength' must be a non-negative integer");
-			return -EINVAL;
-		}
-		max_len = v->as_int(0);
-	}
-	if (max_len >= 0 && max_len < min_len) {
-		set_err(err, "'maxLength' is smaller than 'minLength'");
-		return -EINVAL;
-	}
-	if (min_len > 4096 || max_len > 4096) {
-		set_err(err, "string length bounds above 4096 are not supported");
-		return -ENOTSUP;
-	}
-	return 0;
-}
-
-/* Raw (unescaped) string value with min..max code points, then the parameter terminator. */
-int xml_bounded_string(GrammarBuilder &b, const JsonValue &s, GrammarBuilder::Seq &out, std::string *err)
-{
-	int64_t min_len = 0, max_len = -1;
-	int rc = parse_xml_string_bounds(s, min_len, max_len, err);
-	if (rc != 0)
-		return rc;
-	/* '<' is excluded so a bounded value can never contain the closing tag. */
-	ByteSet ascii;
-	ascii.set('\t');
-	ascii.set('\n');
-	ascii.set('\r');
-	ascii.set_range(0x20, 0x7E);
-	ascii.w['<' >> 6] &= ~(uint64_t{1} << ('<' & 63));
-	ByteSet cont, l2, l3, l4;
-	cont.set_range(0x80, 0xBF);
-	l2.set_range(0xC2, 0xDF);
-	l3.set_range(0xE0, 0xEF);
-	l4.set_range(0xF0, 0xF4);
-	const uint32_t unit = b.alt_rule({{b.chars(ascii)},
-					  {b.chars(l2), b.chars(cont)},
-					  {b.chars(l3), b.chars(cont), b.chars(cont)},
-					  {b.chars(l4), b.chars(cont), b.chars(cont), b.chars(cont)}});
-	const uint32_t umax = max_len < 0 ? kGrammarRepInf : static_cast<uint32_t>(max_len);
-	out.push_back(GrammarBuilder::ref(
-		b.repeat_rule({GrammarBuilder::ref(unit)}, {}, static_cast<uint32_t>(min_len), umax)));
-	b.append_literal(out, kXmlParamTerm);
-	return 0;
-}
-
-int xml_value_seq(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &schema,
-		  GrammarBuilder::Seq &out, std::string *err)
-{
-	const JsonValue *s = nullptr;
-	if (int rc = xml_resolve_schema(c, schema, s, err); rc != 0)
-		return rc;
-	/* Free text ends at the first closing tag, exactly where the parser ends it. */
-	auto free_text = [&]() {
-		out.push_back(b.until(kXmlParamClose));
-		b.append_literal(out, "\n");
-		return 0;
-	};
-	auto json_then_term = [&](const JsonValue &sub) {
-		uint32_t r = 0u;
-		int rc = c.compile(sub, r);
-		if (rc != 0) {
-			set_err(err, c.error());
-			return rc;
-		}
-		out.push_back(GrammarBuilder::ref(r));
-		b.append_literal(out, kXmlParamTerm);
-		return 0;
-	};
-	if (!s->is_object()) {
-		if (s->is_bool() && !s->as_bool()) {
-			set_err(err, "schema 'false' can never be satisfied");
-			return -EINVAL;
-		}
-		return free_text();
-	}
-	for (const std::string *k : s->ordered_keys()) {
-		if (xml_has_unsupported_key(*k, *s->find(*k))) {
-			set_err(err, "unsupported JSON schema keyword '" + *k + "'");
-			return -ENOTSUP;
-		}
-	}
-	/* enum / const: raw literals (strings as-is, other values as compact JSON), exactly as the parser reads them. */
-	if (s->find("enum") || s->find("const")) {
-		if (s->find("if") && (s->find("then") || s->find("else"))) {
-			set_err(err, "conditional 'if'/'then'/'else' on parameter is not supported for this model's tool-call format");
-			return -ENOTSUP;
-		}
-		std::vector<const JsonValue *> vals;
-		if (const JsonValue *cv = s->find("const"))
-			vals.push_back(cv);
-		if (const JsonValue *en = s->find("enum")) {
-			if (!en->is_array() || en->as_array().empty()) {
-				set_err(err, "'enum' must be a non-empty array");
-				return -EINVAL;
-			}
-			if (s->find("const")) {
-				std::vector<const JsonValue *> inter;
-				for (const JsonValue *v : vals)
-					for (const JsonValue &ev : en->as_array())
-						if (dumps_compact(*v) == dumps_compact(ev)) {
-							inter.push_back(v);
-							break;
-						}
-				vals = std::move(inter);
-			} else {
-				for (const JsonValue &v : en->as_array())
-					vals.push_back(&v);
-			}
-		}
-		std::vector<std::string> lits;
-		for (const JsonValue *v : vals)
-			lits.push_back(xml_literal(*v) + std::string(kXmlParamTerm));
-		if (s->find("nullable") && s->find("nullable")->as_bool(false))
-			lits.push_back("null" + std::string(kXmlParamTerm));
-		if (lits.empty()) {
-			set_err(err, "no 'enum'/'const' value matches the declared constraints");
-			return -EINVAL;
-		}
-		out.push_back(GrammarBuilder::ref(b.literal_set_rule(std::move(lits))));
-		return 0;
-	}
-	const std::vector<std::string> types = xml_schema_types(c, s);
-	auto has = [&](const char *t) { return std::find(types.begin(), types.end(), t) != types.end(); };
-	if (types.empty()) {
-		if (has_string_assertions(*s) || (s->find("if") && (s->find("then") || s->find("else")))) {
-			set_err(err, "untyped parameter assertions are not supported for this model's tool-call format");
-			return -ENOTSUP;
-		}
-		return free_text(); /* no type information: the parser keeps the raw text */
-	}
-	if (has("string")) {
-		if (s->find("if") && (s->find("then") || s->find("else"))) {
-			set_err(err, "conditional 'if'/'then'/'else' on string parameter is not supported for this model's tool-call format");
-			return -ENOTSUP;
-		}
-		/* Strings are rendered raw, so the value is free text (the parser keeps it as a string). */
-		const JsonValue *t = s->find("type");
-		if (t && t->is_string() && t->as_string() == "string" && !s->find("anyOf") && !s->find("oneOf")) {
-			if (const JsonValue *pat = s->find("pattern")) {
-				if (!pat->is_string()) {
-					set_err(err, "'pattern' must be a string");
-					return -EINVAL;
-				}
-				int64_t min_len = 0, max_len = -1;
-				int rc = parse_xml_string_bounds(*s, min_len, max_len, err);
-				if (rc != 0)
-					return rc;
-				RegexCompileOptions ropts;
-				ropts.json_string      = false;
-				ropts.anchored         = false;
-				ropts.min_length       = min_len;
-				ropts.max_length       = max_len;
-				ropts.forbid_substring = std::string(kXmlParamClose);
-				uint32_t rule = 0u;
-				rc = compile_regex_rule(b, pat->as_string(), ropts, rule, err);
-				if (rc != 0)
-					return rc;
-				out.push_back(GrammarBuilder::ref(rule));
-				b.append_literal(out, kXmlParamTerm);
-				return 0;
-			}
-			if (s->find("minLength") || s->find("maxLength"))
-				return xml_bounded_string(b, *s, out, err);
-			return free_text();
-		}
-		bool asserted = has_string_assertions(*s);
-		for (const char *k : {"anyOf", "oneOf"}) {
-			if (const JsonValue *alts = s->find(k); alts && alts->is_array()) {
-				for (const JsonValue &a : alts->as_array()) {
-					const JsonValue *ra = c.resolve(a);
-					if (!ra) {
-						set_err(err, c.error().empty() ? "unresolvable $ref in tool parameters" : c.error());
-						return -EINVAL;
-					}
-					if (ra->is_object() && (ra->find("allOf") || ra->find("$ref"))) {
-						bool bu = false;
-						int rc = c.merge_all_of(*ra, ra, &bu);
-						if (rc != 0 && !bu) {
-							set_err(err, c.error());
-							return rc;
-						}
-						if (bu)
-							continue;
-					}
-					asserted = asserted || (ra && ra->is_object() && has_string_assertions(*ra));
-				}
-			}
-		}
-		if (asserted) {
-			set_err(err, "string assertions inside a union are not supported for this model's tool-call format");
-			return -ENOTSUP;
-		}
-		return free_text();
-	}
-	if (types.size() == 1u && types[0] == "boolean") {
-		std::vector<std::string> lits;
-		for (const char *lit : {"true", "false", "True", "False"})
-			lits.push_back(std::string(lit) + std::string(kXmlParamTerm));
-		out.push_back(GrammarBuilder::ref(b.literal_set_rule(std::move(lits))));
-		return 0;
-	}
-	return json_then_term(*s);
-}
-
-int xml_params_rule(GrammarBuilder &b, const ToolFunction &fn, int64_t &out_rule, std::string *err)
-{
-	JsonSchemaCompiler c(b, fn.parameters);
-	const JsonValue *root = nullptr;
-	if (int rc = xml_resolve_schema(c, fn.parameters, root, err); rc != 0)
-		return rc;
-	if (root->is_bool()) {
-		if (!root->as_bool()) {
-			set_err(err, "schema 'false' can never be satisfied");
-			return -EINVAL;
-		}
-	} else if (!root->is_object()) {
-		set_err(err, "tool parameters must be a JSON schema object");
-		return -EINVAL;
-	} else {
-		if (const JsonValue *t = root->find("type")) {
-			bool has_obj = false;
-			if (t->is_string()) {
-				has_obj = (t->as_string() == "object");
-			} else if (t->is_array()) {
-				for (const JsonValue &tv : t->as_array()) {
-					if (!tv.is_string()) {
-						set_err(err, "'type' array entries must be strings");
-						return -EINVAL;
-					}
-					if (tv.as_string() == "object")
-						has_obj = true;
-				}
-			} else {
-				set_err(err, "'type' must be a string or array");
-				return -EINVAL;
-			}
-			if (!has_obj) {
-				set_err(err, "tool parameters schema must admit 'object'");
-				return -EINVAL;
-			}
-		}
-		for (const std::string *k : root->ordered_keys()) {
-			const JsonValue &v = *root->find(*k);
-			if (xml_has_unsupported_key(*k, v)) {
-				set_err(err, "unsupported JSON schema keyword '" + *k + "'");
-				return -ENOTSUP;
-			}
-			if (*k == "dependentRequired" || *k == "minProperties" || *k == "maxProperties" ||
-			    *k == "patternProperties" || *k == "propertyNames" || *k == "anyOf" || *k == "oneOf" ||
-			    (*k == "if" && (root->find("then") || root->find("else")))) {
-				set_err(err, "root keyword '" + *k + "' is not supported for this model's tool-call format");
-				return -ENOTSUP;
-			}
-		}
-	}
-
-	std::vector<std::string> required;
-	if (root->is_object()) {
-		if (const JsonValue *req = root->find("required")) {
-			if (!req->is_array()) {
-				set_err(err, "'required' must be an array");
-				return -EINVAL;
-			}
-			for (const JsonValue &r : req->as_array()) {
-				if (!r.is_string()) {
-					set_err(err, "'required' entries must be strings");
-					return -EINVAL;
-				}
-				if (std::find(required.begin(), required.end(), r.as_string()) == required.end())
-					required.push_back(r.as_string());
-			}
-		}
-	}
-	const JsonValue *props = root->is_object() ? root->find("properties") : nullptr;
-	if (props && !props->is_object()) {
-		set_err(err, "'properties' must be an object");
-		return -EINVAL;
-	}
-	if (!props || props->as_object().empty()) {
-		if (!required.empty()) {
-			set_err(err, "required property '" + required[0] + "' is not declared in 'properties'");
-			return -ENOTSUP;
-		}
-		if (root->is_object()) {
-			if (const JsonValue *ap = root->find("additionalProperties")) {
-				if (ap->is_bool() && !ap->as_bool()) {
-					out_rule = -1;
-					return 0;
-				}
-				if (ap->is_object()) {
-					set_err(err, "root 'additionalProperties' schema without 'properties' is not supported for this model's tool-call format");
-					return -ENOTSUP;
-				}
-			}
-		}
-		ByteSet name;
-		name.set_range('a', 'z');
-		name.set_range('A', 'Z');
-		name.set_range('0', '9');
-		name.set('_');
-		name.set('-');
-		name.set('.');
-		GrammarBuilder::Seq item = b.literal("<parameter=");
-		item.push_back(b.rep(name, 1u, 64u));
-		b.append_literal(item, ">\n");
-		item.push_back(b.until(kXmlParamClose));
-		b.append_literal(item, "\n");
-		out_rule = b.repeat_rule(item, {}, 0u, kGrammarRepInf);
-		return 0;
-	}
-	for (const std::string &r : required) {
-		if (!props->find(r)) {
-			set_err(err, "required property '" + r + "' is not declared in 'properties'");
-			return -ENOTSUP;
-		}
-	}
-	const auto keys = props->ordered_keys();
-	size_t run = 0u;
-	for (const std::string *k : keys) {
-		run = std::find(required.begin(), required.end(), *k) != required.end() ? 0u : run + 1u;
-		if (int rc = xml_consecutive_optional_check(run, err); rc != 0)
-			return rc;
-	}
-	int64_t next = -1;
-	for (size_t ii = keys.size(); ii-- > 0;) {
-		const std::string &k = *keys[ii];
-		GrammarBuilder::Seq s = b.literal("<parameter=" + k + ">\n");
-		int rc = xml_value_seq(b, c, *props->find(k), s, err);
-		if (rc != 0)
-			return rc;
-		if (next >= 0)
-			s.push_back(GrammarBuilder::ref(static_cast<uint32_t>(next)));
-		const uint32_t r = b.add_rule();
-		b.add_alt(r, std::move(s));
-		if (std::find(required.begin(), required.end(), k) == required.end()) {
-			GrammarBuilder::Seq skip;
-			if (next >= 0)
-				skip.push_back(GrammarBuilder::ref(static_cast<uint32_t>(next)));
-			b.add_alt(r, std::move(skip));
-		}
-		next = r;
-	}
-	out_rule = next;
-	return 0;
-}
-
-} /* namespace */
-
-int build_tool_call_grammar(const ToolGrammarSpec &spec, Grammar &out, std::string *err)
-{
-	if (spec.fmt == ToolCallFormat::None) {
-		set_err(err, "this model has no supported tool-calling format");
-		return -ENOTSUP;
-	}
-	if (!spec.tools || spec.tools->empty()) {
-		set_err(err, "no tools to call");
-		return -EINVAL;
-	}
-	GrammarBuilder b;
-	std::vector<GrammarBuilder::Seq> call_alts;
-	for (const ToolFunction &fn : *spec.tools) {
-		if (spec.choice.mode == ToolChoiceMode::Function && fn.name != spec.choice.name)
-			continue;
-		GrammarBuilder::Seq s;
-		if (spec.fmt == ToolCallFormat::QwenXml) {
-			int64_t params = -1;
-			int rc = xml_params_rule(b, fn, params, err);
-			if (rc != 0) {
-				if (err)
-					*err = "tool '" + fn.name + "': " + *err;
-				return rc;
-			}
-			s = b.literal("<tool_call>\n<function=" + fn.name + ">\n");
-			if (params >= 0)
-				s.push_back(GrammarBuilder::ref(static_cast<uint32_t>(params)));
-			b.append_literal(s, "</function>\n</tool_call>");
-		} else {
-			uint32_t args = 0u;
-			if (fn.has_parameters) {
-				/* Arguments must be a JSON object whatever the schema's root allows. */
-				JsonValue parts = JsonValue::make_array();
-				parts.push_back(fn.parameters);
-				JsonValue obj = JsonValue::make_object();
-				obj["type"] = "object";
-				parts.push_back(std::move(obj));
-				JsonValue wrapped = JsonValue::make_object();
-				wrapped["allOf"]  = std::move(parts);
-				JsonSchemaCompiler c(b, fn.parameters);
-				int rc = c.compile(wrapped, args);
-				if (rc != 0) {
-					set_err(err, "tool '" + fn.name + "': " + c.error());
-					return rc;
-				}
-			} else {
-				args = b.json_object_rule();
-			}
-			if (spec.fmt == ToolCallFormat::Hermes) {
-				s = b.literal("<tool_call>\n{\"name\": \"" + fn.name + "\", \"arguments\": ");
-				s.push_back(GrammarBuilder::ref(args));
-				b.append_literal(s, "}\n</tool_call>");
-			} else if (spec.fmt == ToolCallFormat::Inkling2) {
-				s = b.literal("<|message_model|>" + fn.name + "<|content_invoke_tool_json|>{\"name\":\"" + fn.name +
-					      "\",\"args\":");
-				s.push_back(GrammarBuilder::ref(args));
-				b.append_literal(s, "}<|end_message|>");
-			} else {
-				s = b.literal("{\"name\": \"" + fn.name + "\", \"parameters\": ");
-				s.push_back(GrammarBuilder::ref(args));
-				b.append_literal(s, "}");
-			}
-		}
-		call_alts.push_back(std::move(s));
-	}
-	if (call_alts.empty()) {
-		set_err(err, "tool_choice names unknown function '" + spec.choice.name + "'");
-		return -EINVAL;
-	}
-	const uint32_t call = b.alt_rule(std::move(call_alts));
-	uint32_t calls = call;
-	if (spec.parallel && spec.fmt != ToolCallFormat::Llama3Json) {
-		/* Inkling 2 writes its calls back to back; the other families separate them with a line break. */
-		const GrammarBuilder::Seq sep = spec.fmt == ToolCallFormat::Inkling2 ? GrammarBuilder::Seq{} : b.literal("\n");
-		calls = b.repeat_rule({GrammarBuilder::ref(call)}, sep, 1u, kGrammarRepInf);
-	}
-
-	uint32_t answer = calls;
-	if (spec.allow_json_content) {
-		uint32_t content = 0u;
-		if (spec.content_schema) {
-			JsonSchemaCompiler c(b, *spec.content_schema);
-			int rc = c.compile(*spec.content_schema, content);
-			if (rc != 0) {
-				set_err(err, c.error());
-				return rc;
-			}
-		} else {
-			content = b.json_object_rule();
-		}
-		answer = b.alt_rule({{GrammarBuilder::ref(calls)}, {GrammarBuilder::ref(content)}});
-	}
-	return finish_grammar_root(b, answer, spec.root, out, err);
-}
-
 } /* namespace cinder */
