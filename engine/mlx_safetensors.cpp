@@ -55,13 +55,6 @@ float read_scalar_f32(const uint8_t *p, PlaneDtype dt, size_t idx)
 		return bf16_to_f32(read_u16_le(p + idx * 2u));
 	return 0.0f;
 }
-
-bool mlx_quant_params_supported(uint32_t bits, uint32_t group_size)
-{
-	return (bits == 4u || bits == 8u) &&
-	       (group_size == 32u || group_size == 64u || group_size == 128u);
-}
-
 } /* namespace */
 
 MlxSafetensorsStore::~MlxSafetensorsStore()
@@ -84,40 +77,88 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 
 	uint32_t def_bits = 4u;
 	uint32_t def_group = 64u;
-	auto find_qcfg = [](const JsonValue *obj) -> const JsonValue * {
+	bool has_def_bits = false;
+	bool has_def_group = false;
+	bool invalid_def_bits = false;
+	bool invalid_def_group = false;
+	std::vector<const JsonValue *> qcfgs;
+	auto collect_qcfgs = [&](const JsonValue *obj) {
 		if (!obj || !obj->is_object())
-			return nullptr;
+			return;
 		for (const char *key : {"quantization", "quantization_config"}) {
-			if (const JsonValue *q = obj->find(key); q && q->is_object() && !q->as_object().empty())
-				return q;
+			const JsonValue *q = obj->find(key);
+			if (!q || !q->is_object() || q->as_object().empty())
+				continue;
+			const JsonValue *qm = q->find("quant_method");
+			if (qm && qm->is_string() && !qm->as_string().empty() &&
+			    qm->as_string() != "affine" && qm->as_string() != "mlx")
+				continue;
+			qcfgs.push_back(q);
 		}
-		return nullptr;
 	};
-	const JsonValue *qcfg = find_qcfg(&config_json);
-	if (!qcfg) {
-		if (const JsonValue *tc = config_json.find("text_config"); tc && tc->is_object())
-			qcfg = find_qcfg(tc);
-	}
+	collect_qcfgs(&config_json);
+	if (const JsonValue *tc = config_json.find("text_config"); tc && tc->is_object())
+		collect_qcfgs(tc);
+
+	auto validate_mode_field = [&](const JsonValue *obj, const std::string &ctx) -> int {
+		if (!obj || !obj->is_object())
+			return 0;
+		const JsonValue *mv = obj->find("mode");
+		if (!mv || mv->is_null())
+			return 0;
+		if (!mv->is_string()) {
+			set_err(err, "invalid non-string MLX quantization mode" + ctx);
+			return -EINVAL;
+		}
+		if (!mv->as_string().empty() && mv->as_string() != "affine") {
+			set_err(err, "unsupported MLX quantization mode '" + mv->as_string() + "'" + ctx);
+			return -ENOTSUP;
+		}
+		return 0;
+	};
 
 	bool qcfg_is_mlx_affine = false;
-	if (qcfg && qcfg->is_object()) {
+	for (const JsonValue *qcfg : qcfgs) {
+		if (int mrc = validate_mode_field(qcfg, ""); mrc != 0)
+			return mrc;
 		const JsonValue *bv = qcfg->find("bits");
 		const JsonValue *gv = qcfg->find("group_size");
-		const JsonValue *qm = qcfg->find("quant_method");
-		const bool non_mlx_method = (qm && qm->is_string() &&
-					     qm->as_string() != "affine" &&
-					     qm->as_string() != "mlx");
-		if (!non_mlx_method && bv && bv->is_number() && gv && gv->is_number()) {
-			const int64_t b_raw = bv->as_int(-1);
-			const int64_t g_raw = gv->as_int(-1);
-			if ((b_raw == 4 || b_raw == 8) &&
-			    (g_raw == 32 || g_raw == 64 || g_raw == 128)) {
-				qcfg_is_mlx_affine = true;
-				def_bits = static_cast<uint32_t>(b_raw);
-				def_group = static_cast<uint32_t>(g_raw);
+		if (bv && !bv->is_null()) {
+			if (!has_def_bits && !invalid_def_bits) {
+				if (bv->is_int()) {
+					const int64_t b_raw = bv->as_int(-1);
+					if (b_raw > 0 && b_raw <= static_cast<int64_t>(UINT32_MAX) &&
+					    mlx_affine_bits_supported(static_cast<uint32_t>(b_raw))) {
+						def_bits = static_cast<uint32_t>(b_raw);
+						has_def_bits = true;
+					} else {
+						invalid_def_bits = true;
+					}
+				} else {
+					invalid_def_bits = true;
+				}
+			}
+		}
+		if (gv && !gv->is_null()) {
+			if (!has_def_group && !invalid_def_group) {
+				if (gv->is_int()) {
+					const int64_t g_raw = gv->as_int(-1);
+					if (g_raw > 0 && g_raw <= static_cast<int64_t>(UINT32_MAX) &&
+					    mlx_affine_group_size_supported(static_cast<uint32_t>(g_raw))) {
+						def_group = static_cast<uint32_t>(g_raw);
+						has_def_group = true;
+					} else {
+						invalid_def_group = true;
+					}
+				} else {
+					invalid_def_group = true;
+				}
 			}
 		}
 	}
+	if (has_def_bits && has_def_group)
+		qcfg_is_mlx_affine = true;
+
 	bool has_mlx_affine_tensors = false;
 	for (const auto &kv : raw_tensors) {
 		if (ends_with(kv.first, ".biases")) {
@@ -133,86 +174,232 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 	}
 	const bool has_mlx_quant = qcfg_is_mlx_affine || has_mlx_affine_tensors;
 
-	auto infer_quant = [&](const std::string &raw_stem,
+	auto find_module_override = [&](const std::string &raw_stem) -> const JsonValue * {
+		const std::string stripped = hf_strip_prefix(raw_stem);
+		const std::string candidates[6] = {
+			raw_stem,
+			"model." + stripped,
+			stripped,
+			"language_model.model." + stripped,
+			"model.language_model." + stripped,
+			"language_model." + stripped,
+		};
+		for (const JsonValue *qcfg : qcfgs) {
+			for (const std::string &cand : candidates) {
+				if (const JsonValue *ov = qcfg->find(cand); ov && !ov->is_null())
+					return ov;
+			}
+		}
+		return nullptr;
+	};
+
+	auto infer_quant = [&](const std::string &raw_name,
+			       const std::string &raw_stem,
 			       const std::string &canon,
 			       const SafetensorsRawTensor &w,
 			       const SafetensorsRawTensor &sc,
+			       const JsonValue *ov,
 			       uint32_t &out_bits,
-			       uint32_t &out_group) -> bool {
-		if (w.shape.size() < 2u || sc.shape.size() != w.shape.size())
-			return false;
+			       uint32_t &out_group) -> int {
+		if (w.shape.size() < 2u || sc.shape.size() != w.shape.size()) {
+			set_err(err, "unsupported MLX affine quant shape on '" + raw_name + "'");
+			return -EINVAL;
+		}
 		for (size_t i = 0; i + 1u < w.shape.size(); i++) {
-			if (sc.shape[i] != w.shape[i])
-				return false;
-		}
-		uint64_t w_cols = w.shape.back();
-		uint64_t s_cols = sc.shape.back();
-		if (w_cols == 0u || s_cols == 0u)
-			return false;
-
-		auto dims_match = [&](uint32_t b, uint32_t g) -> bool {
-			uint64_t in_w = 0u, in_s = 0u;
-			return checked_mul_u64(w_cols, static_cast<uint64_t>(32u / b), in_w) &&
-			       checked_mul_u64(s_cols, static_cast<uint64_t>(g), in_s) &&
-			       in_w == in_s;
-		};
-
-		if (qcfg && qcfg->is_object()) {
-			const JsonValue *ov = qcfg->find(raw_stem);
-			if (!ov) {
-				std::string stripped_stem = hf_strip_prefix(raw_stem);
-				ov = qcfg->find(stripped_stem);
-				if (!ov)
-					ov = qcfg->find("model." + stripped_stem);
+			if (sc.shape[i] != w.shape[i]) {
+				set_err(err, "mismatched .weight/.scales shape on '" + raw_name + "'");
+				return -EINVAL;
 			}
-			if (ov && ov->is_object()) {
-				uint32_t ob = def_bits, og = def_group;
-				if (const JsonValue *b = ov->find("bits"); b && b->is_number())
-					ob = static_cast<uint32_t>(b->as_int(def_bits));
-				if (const JsonValue *g = ov->find("group_size"); g && g->is_number())
-					og = static_cast<uint32_t>(g->as_int(def_group));
-				if ((ob == 4u || ob == 8u) && (og == 32u || og == 64u || og == 128u) &&
-				    dims_match(ob, og)) {
-					out_bits = ob;
-					out_group = og;
-					return true;
+		}
+		const uint64_t w_cols = w.shape.back();
+		const uint64_t s_cols = sc.shape.back();
+		if (w_cols == 0u || s_cols == 0u) {
+			set_err(err, "zero-width MLX affine tensor '" + raw_name + "'");
+			return -EINVAL;
+		}
+
+		const uint64_t exp_in = hf_expected_in_dim_for_canonical(canon, cfg);
+
+		/* Priority 1: explicit per-module override in quantization / quantization_config */
+		if (ov && ov->is_object()) {
+			if (int mrc = validate_mode_field(ov, " on '" + raw_name + "'"); mrc != 0)
+				return mrc;
+			bool has_ob = false, has_og = false;
+			uint32_t ob = def_bits, og = def_group;
+			if (const JsonValue *b = ov->find("bits"); b && !b->is_null()) {
+				if (!b->is_int()) {
+					set_err(err, "invalid non-integer MLX bits override on '" + raw_name + "'");
+					return -EINVAL;
 				}
+				const int64_t b_raw = b->as_int(-1);
+				if (b_raw <= 0 || b_raw > static_cast<int64_t>(UINT32_MAX) ||
+				    !mlx_affine_bits_supported(static_cast<uint32_t>(b_raw))) {
+					set_err(err, "unsupported MLX bits override on '" + raw_name + "'");
+					return -ENOTSUP;
+				}
+				ob = static_cast<uint32_t>(b_raw);
+				has_ob = true;
+			}
+			if (const JsonValue *g = ov->find("group_size"); g && !g->is_null()) {
+				if (!g->is_int()) {
+					set_err(err, "invalid non-integer MLX group_size override on '" + raw_name + "'");
+					return -EINVAL;
+				}
+				const int64_t g_raw = g->as_int(-1);
+				if (g_raw <= 0 || g_raw > static_cast<int64_t>(UINT32_MAX) ||
+				    !mlx_affine_group_size_supported(static_cast<uint32_t>(g_raw))) {
+					set_err(err, "unsupported MLX group_size override on '" + raw_name + "'");
+					return -ENOTSUP;
+				}
+				og = static_cast<uint32_t>(g_raw);
+				has_og = true;
+			}
+			auto exp_in_ok = [&](uint32_t g_val) -> bool {
+				uint64_t in_s = 0u;
+				return exp_in == 0u ||
+				       (checked_mul_u64(s_cols, static_cast<uint64_t>(g_val), in_s) &&
+					in_s == exp_in);
+			};
+			if (has_ob && has_og) {
+				if (!mlx_affine_dims_match(w_cols, s_cols, ob, og) || !exp_in_ok(og)) {
+					set_err(err, "MLX override (bits, group_size) conflicts with shape on '" +
+						     raw_name + "'");
+					return -EINVAL;
+				}
+				out_bits = ob;
+				out_group = og;
+				return 0;
+			}
+			if (has_ob) {
+				if (invalid_def_group) {
+					set_err(err, "unsupported MLX default group_size inherited by '" +
+						     raw_name + "'");
+					return -ENOTSUP;
+				}
+				if (has_def_group && mlx_affine_dims_match(w_cols, s_cols, ob, def_group) &&
+				    exp_in_ok(def_group)) {
+					out_bits = ob;
+					out_group = def_group;
+					return 0;
+				}
+				uint64_t in_dim = 0u;
+				if (!mlx_affine_in_dim(w_cols, ob, in_dim) || (in_dim % s_cols) != 0u ||
+				    (exp_in > 0u && in_dim != exp_in)) {
+					set_err(err, "MLX bits override conflicts with shape on '" + raw_name + "'");
+					return -EINVAL;
+				}
+				const uint64_t solved_g = in_dim / s_cols;
+				if (solved_g > UINT32_MAX ||
+				    !mlx_affine_group_size_supported(static_cast<uint32_t>(solved_g))) {
+					set_err(err, "unsupported MLX group_size on '" + raw_name + "'");
+					return -ENOTSUP;
+				}
+				out_bits = ob;
+				out_group = static_cast<uint32_t>(solved_g);
+				return 0;
+			}
+			if (has_og) {
+				if (invalid_def_bits) {
+					set_err(err, "unsupported MLX default bits inherited by '" +
+						     raw_name + "'");
+					return -ENOTSUP;
+				}
+				if (has_def_bits && mlx_affine_dims_match(w_cols, s_cols, def_bits, og) &&
+				    exp_in_ok(og)) {
+					out_bits = def_bits;
+					out_group = og;
+					return 0;
+				}
+				uint64_t in_dim = 0u, w_bits = 0u;
+				if (!checked_mul_u64(s_cols, static_cast<uint64_t>(og), in_dim) ||
+				    !checked_mul_u64(w_cols, 32ull, w_bits) ||
+				    in_dim == 0u || (w_bits % in_dim) != 0u ||
+				    (exp_in > 0u && in_dim != exp_in)) {
+					set_err(err, "MLX group_size override conflicts with shape on '" +
+						     raw_name + "'");
+					return -EINVAL;
+				}
+				const uint64_t solved_b = w_bits / in_dim;
+				if (solved_b > UINT32_MAX ||
+				    !mlx_affine_bits_supported(static_cast<uint32_t>(solved_b))) {
+					set_err(err, "unsupported MLX bits on '" + raw_name + "'");
+					return -ENOTSUP;
+				}
+				out_bits = static_cast<uint32_t>(solved_b);
+				out_group = og;
+				return 0;
 			}
 		}
 
-		uint64_t exp_in = hf_expected_in_dim_for_canonical(canon, cfg);
-		if (exp_in > 0u && (exp_in % w_cols) == 0u && (exp_in % s_cols) == 0u) {
-			uint64_t pack = exp_in / w_cols;
-			uint64_t gs   = exp_in / s_cols;
-			if ((pack == 8u || pack == 4u) && (gs == 32u || gs == 64u || gs == 128u)) {
-				out_bits  = static_cast<uint32_t>(32u / pack);
-				out_group = static_cast<uint32_t>(gs);
-				return true;
+		/* Reject unsupported top-level default before inferring from tensor shape */
+		if (invalid_def_bits || invalid_def_group) {
+			set_err(err, "unsupported MLX default (bits, group_size) on '" + raw_name + "'");
+			return -ENOTSUP;
+		}
+
+		/* Priority 2: canonical expected input dimension uniquely determines (bits, group_size) */
+		if (exp_in > 0u) {
+			uint64_t w_bits = 0u;
+			if (checked_mul_u64(w_cols, 32ull, w_bits) &&
+			    (w_bits % exp_in) == 0u && (exp_in % s_cols) == 0u) {
+				const uint64_t b = w_bits / exp_in;
+				const uint64_t g = exp_in / s_cols;
+				if (b <= UINT32_MAX && g <= UINT32_MAX &&
+				    mlx_affine_bits_supported(static_cast<uint32_t>(b)) &&
+				    mlx_affine_group_size_supported(static_cast<uint32_t>(g))) {
+					out_bits = static_cast<uint32_t>(b);
+					out_group = static_cast<uint32_t>(g);
+					return 0;
+				}
+				set_err(err, "unsupported MLX (bits, group_size) on '" + raw_name + "'");
+				return -ENOTSUP;
 			}
 		}
 
-		if ((def_bits == 4u || def_bits == 8u) &&
-		    (def_group == 32u || def_group == 64u || def_group == 128u) &&
-		    dims_match(def_bits, def_group)) {
+		/* Priority 3: valid top-level default (def_bits, def_group) */
+		if (has_def_bits && has_def_group &&
+		    mlx_affine_dims_match(w_cols, s_cols, def_bits, def_group)) {
 			out_bits = def_bits;
 			out_group = def_group;
-			return true;
+			return 0;
 		}
 
-		const uint32_t kBits[] = {4u, 8u};
+		/* Priority 4: partial default match before full scan */
+		const uint32_t kBits[] = {4u, 8u, 6u, 3u, 5u, 2u};
 		const uint32_t kGroups[] = {64u, 32u, 128u};
-		for (uint32_t b : kBits) {
-			for (uint32_t g : kGroups) {
-				if (dims_match(b, g)) {
+		if (has_def_group) {
+			for (uint32_t b : kBits) {
+				if (mlx_affine_dims_match(w_cols, s_cols, b, def_group)) {
 					out_bits = b;
-					out_group = g;
-					return true;
+					out_group = def_group;
+					return 0;
 				}
 			}
 		}
-		return false;
-	};
+		if (has_def_bits) {
+			for (uint32_t g : kGroups) {
+				if (mlx_affine_dims_match(w_cols, s_cols, def_bits, g)) {
+					out_bits = def_bits;
+					out_group = g;
+					return 0;
+				}
+			}
+		}
 
+		/* Priority 5: fallback scan when neither config nor expected input dim applies */
+		for (uint32_t b : kBits) {
+			for (uint32_t g : kGroups) {
+				if (mlx_affine_dims_match(w_cols, s_cols, b, g)) {
+					out_bits = b;
+					out_group = g;
+					return 0;
+				}
+			}
+		}
+		(void)raw_stem;
+		set_err(err, "unsupported MLX affine quant shape on '" + raw_name + "'");
+		return -EINVAL;
+	};
 	struct ExpertKey {
 		uint32_t    layer;
 		std::string kind;
@@ -234,8 +421,19 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		std::string raw_stem, raw_suf;
 		bool has_suf = hf_split_quant_suffix(raw_name, raw_stem, raw_suf);
 
+		const JsonValue *mod_ov = has_suf ? find_module_override(raw_stem) : nullptr;
+		if (mod_ov && mod_ov->is_bool() && !mod_ov->as_bool() && rt.dtype == PlaneDtype::U32) {
+			set_err(err, "MLX module '" + raw_name + "' is marked unquantized (false) but has U32 weight");
+			return -EINVAL;
+		}
+
 		/* Case 1: Native 3-plane MLX Affine quantized weight */
 		if (has_suf && raw_suf == "weight" && rt.dtype == PlaneDtype::U32) {
+			/* Check per-module mode before requiring 3-plane .biases / float .scales (e.g., 2-tensor mxfp4/nvfp4) */
+			if (mod_ov && mod_ov->is_object()) {
+				if (int mrc = validate_mode_field(mod_ov, " on '" + raw_name + "'"); mrc != 0)
+					return mrc;
+			}
 			auto it_s = raw_tensors.find(raw_stem + ".scales");
 			auto it_b = raw_tensors.find(raw_stem + ".biases");
 			if (it_s == raw_tensors.end() || it_b == raw_tensors.end()) {
@@ -252,14 +450,9 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 				return -EINVAL;
 			}
 			uint32_t bits = 0, gs = 0;
-			if (!infer_quant(raw_stem, canon, rt, it_s->second, bits, gs)) {
-				set_err(err, "unsupported MLX affine quant shape on '" + raw_name + "'");
-				return -EINVAL;
-			}
-			if (!mlx_quant_params_supported(bits, gs)) {
-				set_err(err, "unsupported MLX (bits, group_size) on '" + raw_name + "'");
-				return -ENOTSUP;
-			}
+			int qrc = infer_quant(raw_name, raw_stem, canon, rt, it_s->second, mod_ov, bits, gs);
+			if (qrc != 0)
+				return qrc;
 			rec.transform  = TransformKind::MlxAffine;
 			rec.scales     = it_s->second;
 			rec.biases     = it_b->second;
@@ -267,7 +460,7 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			rec.group_size = gs;
 
 			uint64_t in_dim = 0u;
-			if (!checked_mul_u64(rt.shape.back(), static_cast<uint64_t>(32u / bits), in_dim)) {
+			if (!mlx_affine_in_dim(rt.shape.back(), bits, in_dim)) {
 				set_err(err, "quantized input dim overflow on '" + raw_name + "'");
 				return -EINVAL;
 			}
