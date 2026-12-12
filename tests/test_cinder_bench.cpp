@@ -16,6 +16,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <arpa/inet.h>
+#include <atomic>
+#include <cstring>
+#include <functional>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace cinder::cli;
@@ -362,6 +371,240 @@ void test_formatters_and_baseline_round_trip()
 	assert(csv.find("single-metal,single-metal,f16,512,128,1,false") != std::string::npos);
 }
 
+struct MultiConnMockServer {
+	int      listen_fd = -1;
+	uint16_t port      = 0u;
+	std::atomic<bool> stop{false};
+	std::thread       accept_thread;
+	std::function<void(int, const std::string &)> handler;
+
+	MultiConnMockServer(std::function<void(int, const std::string &)> h) : handler(std::move(h))
+	{
+		listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+		assert(listen_fd >= 0);
+		int one = 1;
+		(void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		struct sockaddr_in addr{};
+		addr.sin_family      = AF_INET;
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		addr.sin_port        = htons(0);
+		assert(::bind(listen_fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+		socklen_t len = sizeof(addr);
+		assert(::getsockname(listen_fd, reinterpret_cast<struct sockaddr *>(&addr), &len) == 0);
+		port = ntohs(addr.sin_port);
+		assert(::listen(listen_fd, 16) == 0);
+
+		accept_thread = std::thread([this]() {
+			std::vector<std::thread> conns;
+			while (!stop.load()) {
+				const int cfd = ::accept(listen_fd, nullptr, nullptr);
+				if (cfd < 0)
+					break;
+				conns.emplace_back([this, cfd]() {
+					std::string req;
+					char buf[4096];
+					size_t header_end  = std::string::npos;
+					size_t content_len = 0u;
+					while (true) {
+						const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+						if (n <= 0)
+							break;
+						req.append(buf, static_cast<size_t>(n));
+						if (header_end == std::string::npos) {
+							header_end = req.find("\r\n\r\n");
+							if (header_end != std::string::npos) {
+								const std::string hdrs = req.substr(0u, header_end);
+								const size_t cl = hdrs.find("Content-Length:");
+								if (cl != std::string::npos)
+									content_len = static_cast<size_t>(std::strtoull(hdrs.c_str() + cl + 15, nullptr, 10));
+							}
+						}
+						if (header_end != std::string::npos && req.size() >= header_end + 4u + content_len)
+							break;
+					}
+					handler(cfd, req);
+					::close(cfd);
+				});
+			}
+			for (auto &t : conns)
+				t.join();
+		});
+	}
+
+	~MultiConnMockServer()
+	{
+		stop.store(true);
+		if (listen_fd >= 0) {
+			::shutdown(listen_fd, SHUT_RDWR);
+			::close(listen_fd);
+		}
+		if (accept_thread.joinable())
+			accept_thread.join();
+	}
+
+	std::string base_url() const
+	{
+		return "http://127.0.0.1:" + std::to_string(port);
+	}
+};
+
+void send_http(int fd, int status, const char *ctype, const std::string &body)
+{
+	const std::string hdr =
+		"HTTP/1.1 " + std::to_string(status) + " OK\r\nContent-Type: " + ctype +
+		"\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+	size_t off = 0u;
+	while (off < hdr.size()) {
+		const ssize_t n = ::send(fd, hdr.data() + off, hdr.size() - off, 0);
+		if (n <= 0)
+			break;
+		off += static_cast<size_t>(n);
+	}
+}
+
+void test_serve_bench_driver_completions_and_concurrency()
+{
+	std::atomic<int> auth_hits{0};
+	MultiConnMockServer srv([&](int cfd, const std::string &req) {
+		if (req.find("Authorization: Bearer tok-xyz\r\n") != std::string::npos)
+			auth_hits.fetch_add(1);
+		if (req.rfind("GET /v1/models ", 0u) == 0u) {
+			send_http(cfd, 200, "application/json", R"({"object":"list","data":[{"id":"demo-7b"}]})");
+		} else if (req.rfind("GET /v1/status ", 0u) == 0u) {
+			send_http(cfd, 200, "application/json",
+				  R"({"object":"list","data":[{"id":"demo-7b","cinder":{"mode":"single-metal","zero_copy":true}}]})");
+		} else if (req.rfind("POST /v1/completions ", 0u) == 0u) {
+			const std::string sse =
+				"data: {\"choices\":[{\"text\":\"A\"}]}\n\n"
+				"data: {\"choices\":[{\"text\":\"B\"}]}\n\n"
+				"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":16}}\n\n"
+				"data: [DONE]\n\n";
+			const std::string hdr =
+				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
+				std::to_string(sse.size()) + "\r\nConnection: close\r\n\r\n";
+			size_t off = 0u;
+			while (off < hdr.size()) {
+				const ssize_t n = ::send(cfd, hdr.data() + off, hdr.size() - off, 0);
+				if (n <= 0)
+					return;
+				off += static_cast<size_t>(n);
+			}
+			const size_t split = sse.find("{\"choices\":[{\"text\":\"B\"}]}");
+			(void)::send(cfd, sse.data(), split, 0);
+			::usleep(10000);
+			(void)::send(cfd, sse.data() + split, sse.size() - split, 0);
+		} else {
+			send_http(cfd, 404, "application/json", R"({"error":"unknown"})");
+		}
+	});
+
+	BenchOptions opts;
+	std::string err;
+	assert(parse_bench_args({"--url", srv.base_url(), "--api-key", "tok-xyz",
+				 "-p", "64", "-n", "16", "-c", "3", "--warmup", "1", "-r", "1"},
+				opts, err) == 0);
+
+	InstallPaths paths;
+	volatile sig_atomic_t cancel = 0;
+	auto driver = create_serve_bench_driver(paths, opts, "", &cancel);
+	BenchReport report;
+	const int rc = run_benchmark_suite(opts, *driver, nullptr, &cancel, nullptr, report);
+	assert(rc == 0);
+	assert(report.model.id == "demo-7b");
+	assert(report.results.size() == 1u);
+	assert(report.results[0].mode == "single-metal");
+	assert(report.results[0].resolved_mode == "single-metal");
+	assert(report.results[0].zero_copy);
+	assert(approx(report.results[0].actual_prompt_tokens_mean, 64.0));
+	assert(approx(report.results[0].actual_gen_tokens_mean, 16.0));
+	assert(report.results[0].ttft_ms.mean > 0.0);
+	assert(report.results[0].decode_tok_s.mean > 0.0);
+	assert(report.results[0].agg_decode_tok_s.mean > 0.0);
+	assert(auth_hits.load() >= 6);
+}
+
+void test_serve_bench_driver_chat_fallback_on_404()
+{
+	std::atomic<int> comp_hits{0};
+	std::atomic<int> chat_hits{0};
+	MultiConnMockServer srv([&](int cfd, const std::string &req) {
+		if (req.rfind("GET /v1/models ", 0u) == 0u) {
+			send_http(cfd, 200, "application/json", R"({"object":"list","data":[{"id":"chat-only"}]})");
+		} else if (req.rfind("POST /v1/completions ", 0u) == 0u) {
+			comp_hits.fetch_add(1);
+			send_http(cfd, 404, "application/json", R"({"error":"completions unsupported"})");
+		} else if (req.rfind("POST /v1/chat/completions ", 0u) == 0u) {
+			chat_hits.fetch_add(1);
+			const std::string sse =
+				"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n"
+				"data: {\"choices\":[{\"delta\":{\"content\":\" there\"}}]}\n\n"
+				"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":32,\"completion_tokens\":8}}\n\n"
+				"data: [DONE]\n\n";
+			send_http(cfd, 200, "text/event-stream", sse);
+		} else {
+			send_http(cfd, 404, "application/json", R"({"error":"not found"})");
+		}
+	});
+
+	BenchOptions opts;
+	std::string err;
+	assert(parse_bench_args({"--url", srv.base_url(), "-p", "32", "-n", "8", "--warmup", "0", "-r", "2"},
+				opts, err) == 0);
+
+	InstallPaths paths;
+	volatile sig_atomic_t cancel = 0;
+	auto driver = create_serve_bench_driver(paths, opts, "", &cancel);
+	BenchReport report;
+	assert(run_benchmark_suite(opts, *driver, nullptr, &cancel, nullptr, report) == 0);
+	assert(comp_hits.load() == 1); /* cached fallback after first 404 */
+	assert(chat_hits.load() == 2);
+	assert(report.results[0].mode == "remote");
+	assert(approx(report.results[0].actual_gen_tokens_mean, 8.0));
+}
+
+void test_infer_bench_driver_fake_binary()
+{
+	char tmpl[] = "/tmp/cinder_fake_infer_XXXXXX";
+	const int fd = ::mkstemp(tmpl);
+	assert(fd >= 0);
+	const std::string script =
+		"#!/bin/sh\n"
+		"echo \"[cinder-infer] mode=layer-split arch=qwen3 prompt_tokens=128 generated_tokens=32 "
+		"prefill_tok_s=1280.00 decode_tok_s=64.50 handoff_us=35.2 state_transfer_ms=1.10 "
+		"spec_accept_rate=0.500 spec_zero_replay=false expert_split_active=0 expert_split_skip=0 "
+		"zero_copy=true\" >&2\n"
+		"exit 0\n";
+	assert(::write(fd, script.data(), script.size()) == static_cast<ssize_t>(script.size()));
+	::close(fd);
+	assert(::chmod(tmpl, 0755) == 0);
+
+	BenchOptions opts;
+	std::string err;
+	assert(parse_bench_args({"fake.gguf", "--driver", "infer", "--mode", "layer-split",
+				 "-p", "128", "-n", "32", "--warmup", "0", "-r", "2"},
+				opts, err) == 0);
+
+	InstallPaths paths;
+	volatile sig_atomic_t cancel = 0;
+	auto driver = create_infer_bench_driver(paths, opts, "fake.gguf", &cancel, tmpl);
+	BenchReport report;
+	const int rc = run_benchmark_suite(opts, *driver, nullptr, &cancel, nullptr, report);
+	::unlink(tmpl);
+
+	assert(rc == 0);
+	assert(report.results.size() == 1u);
+	assert(report.results[0].has_infer_metrics);
+	assert(report.results[0].zero_copy);
+	assert(approx(report.results[0].prefill_tok_s.mean, 1280.0));
+	assert(approx(report.results[0].decode_tok_s.mean, 64.5));
+	assert(approx(report.results[0].handoff_us.mean, 35.2));
+	assert(approx(report.results[0].state_transfer_ms.mean, 1.1));
+	assert(approx(report.results[0].spec_accept_rate.mean, 0.5));
+	const std::string md = format_bench_markdown(report);
+	assert(md.find("Handoff (us)") != std::string::npos);
+	assert(md.find("Spec Acc") != std::string::npos);
+}
+
 } /* namespace */
 
 int main()
@@ -374,6 +617,9 @@ int main()
 	test_scalar_stats_math();
 	test_mock_driver_suite_stats_errors_and_cancel();
 	test_formatters_and_baseline_round_trip();
+	test_serve_bench_driver_completions_and_concurrency();
+	test_serve_bench_driver_chat_fallback_on_404();
+	test_infer_bench_driver_fake_binary();
 	std::printf("test_cinder_bench: ALL PASSED\n");
 	return 0;
 }

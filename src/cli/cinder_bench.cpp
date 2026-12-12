@@ -17,11 +17,22 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <ctime>
+#include <fcntl.h>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
+#include <poll.h>
 #include <sstream>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 namespace cinder::cli {
 namespace {
@@ -1440,27 +1451,953 @@ std::string format_bench_csv(const BenchReport &report)
 	return oss.str();
 }
 
-std::unique_ptr<BenchDriver> create_serve_bench_driver(const InstallPaths & /*paths*/,
-						       const BenchOptions & /*opts*/,
-						       const std::string & /*resolved_model_path*/,
-						       const volatile sig_atomic_t * /*cancel_flag*/,
-						       const std::string & /*server_bin_override*/)
+namespace {
+
+using BenchClock = std::chrono::steady_clock;
+
+std::string normalize_base_url(std::string url)
 {
-	return nullptr;
+	while (!url.empty() && url.back() == '/')
+		url.pop_back();
+	constexpr std::string_view kV1 = "/v1";
+	if (url.size() > kV1.size() && url.compare(url.size() - kV1.size(), kV1.size(), kV1) == 0)
+		url.resize(url.size() - kV1.size());
+	return url;
 }
 
-std::unique_ptr<BenchDriver> create_infer_bench_driver(const InstallPaths & /*paths*/,
-						       const BenchOptions & /*opts*/,
-						       const std::string & /*resolved_model_path*/,
-						       const volatile sig_atomic_t * /*cancel_flag*/,
-						       const std::string & /*infer_bin_override*/)
+void probe_status_endpoint(const std::string &base_url,
+			   const std::string &api_key,
+			   const volatile sig_atomic_t *cancel_flag,
+			   BenchCellContext &ctx)
 {
-	return nullptr;
+	HttpRequestOptions hopts;
+	hopts.timeout_ms   = 5000;
+	hopts.bearer_token = api_key;
+	hopts.cancel_flag  = cancel_flag;
+	HttpResponse resp;
+	if (http_get(base_url + "/v1/status", hopts, resp) != 0 || resp.status != 200)
+		return;
+	JsonValue root;
+	if (json_parse(resp.body, root) != 0 || !root.is_object())
+		return;
+	const JsonValue *data = root.find("data");
+	if (!data || !data->is_array() || data->as_array().empty())
+		return;
+	const JsonValue &item = data->as_array()[0];
+	if (!item.is_object())
+		return;
+	if (ctx.active_model_id.empty()) {
+		if (const JsonValue *id = item.find("id"); id && id->is_string() && !id->as_string().empty())
+			ctx.active_model_id = id->as_string();
+	}
+	const JsonValue *cobj = item.find("cinder");
+	if (!cobj || !cobj->is_object())
+		return;
+	if (const JsonValue *m = cobj->find("mode"); m && m->is_string() && !m->as_string().empty())
+		ctx.resolved_mode = m->as_string();
+	if (const JsonValue *fr = cobj->find("fit_reason"); fr && fr->is_string())
+		ctx.fit_reason = fr->as_string();
+	if (const JsonValue *zc = cobj->find("zero_copy"); zc && zc->is_bool()) {
+		ctx.has_zero_copy = true;
+		ctx.zero_copy     = zc->as_bool(false);
+	}
 }
 
-int cmd_bench(const InstallPaths & /*paths*/, const std::vector<std::string> & /*args*/)
+int probe_first_model_id(const std::string &base_url,
+			 const std::string &api_key,
+			 const volatile sig_atomic_t *cancel_flag,
+			 std::string &out_id,
+			 std::string *err)
 {
-	return 1;
+	HttpRequestOptions hopts;
+	hopts.timeout_ms   = 10000;
+	hopts.bearer_token = api_key;
+	hopts.cancel_flag  = cancel_flag;
+	HttpResponse resp;
+	const int rc = http_get(base_url + "/v1/models", hopts, resp, err);
+	if (rc != 0)
+		return rc;
+	if (resp.status < 200 || resp.status >= 300) {
+		set_err(err, "GET /v1/models returned HTTP " + std::to_string(resp.status));
+		return -EIO;
+	}
+	JsonValue root;
+	std::string perr;
+	if (json_parse(resp.body, root, &perr) != 0 || !root.is_object()) {
+		set_err(err, "invalid JSON from GET /v1/models" + (perr.empty() ? std::string() : (": " + perr)));
+		return -EIO;
+	}
+	const JsonValue *data = root.find("data");
+	if (!data || !data->is_array() || data->as_array().empty()) {
+		set_err(err, "GET /v1/models returned no models (pass --model <id> explicitly)");
+		return -ENOENT;
+	}
+	const JsonValue &first = data->as_array()[0];
+	if (!first.is_object()) {
+		set_err(err, "malformed entry in GET /v1/models");
+		return -EIO;
+	}
+	const JsonValue *id = first.find("id");
+	if (!id || !id->is_string() || id->as_string().empty()) {
+		set_err(err, "model entry in GET /v1/models missing 'id'");
+		return -EIO;
+	}
+	out_id = id->as_string();
+	return 0;
+}
+
+class ServeBenchDriver final : public BenchDriver {
+public:
+	ServeBenchDriver(const InstallPaths &paths,
+			 const BenchOptions &opts,
+			 const std::string &resolved_model_path,
+			 const volatile sig_atomic_t *cancel_flag,
+			 const std::string &server_bin_override)
+		: paths_(paths),
+		  opts_(opts),
+		  resolved_model_path_(resolved_model_path),
+		  cancel_flag_(cancel_flag),
+		  server_bin_override_(server_bin_override),
+		  attach_mode_(!opts.url.empty())
+	{
+		if (attach_mode_)
+			base_url_ = normalize_base_url(opts.url);
+	}
+
+	~ServeBenchDriver() override { finish_cell(); }
+
+	int prepare_cell(const std::string &mode,
+			 const std::string &kv_type,
+			 uint32_t max_concurrency,
+			 uint32_t context_len,
+			 BenchCellContext &ctx,
+			 std::string *err) override
+	{
+		finish_cell();
+		ctx = BenchCellContext{};
+		use_chat_fallback_.store(false, std::memory_order_relaxed);
+
+		if (attach_mode_) {
+			ctx.active_model_id = opts_.model;
+			if (ctx.active_model_id.empty()) {
+				const int mrc = probe_first_model_id(
+					base_url_, opts_.api_key, cancel_flag_, ctx.active_model_id, err);
+				if (mrc != 0)
+					return mrc;
+			}
+			probe_status_endpoint(base_url_, opts_.api_key, cancel_flag_, ctx);
+			if (ctx.resolved_mode.empty())
+				ctx.resolved_mode = "remote";
+			DaemonTelemetry dt;
+			if (probe_macrdnad(default_socket_path(), &dt, 1000) == 0) {
+				ctx.has_gpu_telemetry = true;
+				ctx.gpu_telemetry     = dt;
+			}
+			return 0;
+		}
+
+		std::vector<std::string> serve_args;
+		serve_args.push_back("--mode");
+		serve_args.push_back(mode);
+		serve_args.push_back("--kv-type");
+		serve_args.push_back(kv_type);
+		serve_args.push_back("--context-len");
+		serve_args.push_back(std::to_string(context_len));
+		if (!opts_.warm_prefix) {
+			serve_args.push_back("--prefix-cache-slots");
+			serve_args.push_back("0");
+		}
+		if (max_concurrency > 1u) {
+			serve_args.push_back("--max-batch-size");
+			serve_args.push_back(std::to_string(std::min<uint32_t>(16u, max_concurrency)));
+		}
+		for (const auto &a : opts_.extra_args)
+			serve_args.push_back(a);
+
+		if (server_bin_override_.empty() && engine_args_require_hip(serve_args)) {
+			const std::string sock = default_socket_path();
+			const int drc = probe_macrdnad(sock);
+			if (drc != 0) {
+				set_err(err, trim_ws(format_daemon_unavailable_error(sock, drc)));
+				return drc;
+			}
+		}
+
+		ManagedServeConfig scfg;
+		scfg.model_path          = resolved_model_path_;
+		scfg.extra_args          = std::move(serve_args);
+		scfg.startup_timeout_sec = opts_.startup_timeout_sec;
+		scfg.cancel_flag         = cancel_flag_;
+		scfg.server_bin_override = server_bin_override_;
+
+		const int rc = proc_.start(paths_, scfg, err);
+		if (rc != 0)
+			return rc;
+
+		base_url_ = proc_.base_url();
+		probe_status_endpoint(base_url_, opts_.api_key, cancel_flag_, ctx);
+		if (ctx.active_model_id.empty()) {
+			std::string ignore;
+			(void)probe_first_model_id(base_url_, opts_.api_key, cancel_flag_, ctx.active_model_id, &ignore);
+		}
+		if (ctx.active_model_id.empty())
+			ctx.active_model_id = opts_.model;
+
+		DaemonTelemetry dt;
+		if (probe_macrdnad(default_socket_path(), &dt, 1000) == 0) {
+			ctx.has_gpu_telemetry = true;
+			ctx.gpu_telemetry     = dt;
+		}
+		return 0;
+	}
+
+	int run_iteration(const BenchRequest &req,
+			  BenchIterationResult &out,
+			  std::string *err) override
+	{
+		out = BenchIterationResult{};
+		const uint32_t conc = std::max<uint32_t>(1u, req.concurrency);
+		out.requests.resize(conc);
+
+		if (conc == 1u) {
+			const std::string prompt = req.prompts.empty() ? std::string("Hello") : req.prompts[0];
+			const auto t0 = BenchClock::now();
+			const int rc = run_one_request(req.model_id, prompt, req.target_prompt_tokens,
+						       req.target_gen_tokens, req.seed, out.requests[0], err);
+			const auto t1 = BenchClock::now();
+			if (rc != 0)
+				return rc;
+			out.wall_ms          = std::chrono::duration<double, std::milli>(t1 - t0).count();
+			out.agg_decode_tok_s = out.requests[0].decode_tok_s;
+			return 0;
+		}
+
+		std::mutex              mu;
+		std::condition_variable cv_ready;
+		std::condition_variable cv_go;
+		uint32_t                ready_count = 0u;
+		bool                    go          = false;
+
+		std::vector<int>         rcs(conc, 0);
+		std::vector<std::string> errs(conc);
+		std::vector<std::thread> threads;
+		threads.reserve(conc);
+
+		for (uint32_t w = 0u; w < conc; ++w) {
+			threads.emplace_back([&, w]() {
+				{
+					std::unique_lock<std::mutex> lk(mu);
+					++ready_count;
+					if (ready_count == conc)
+						cv_ready.notify_one();
+					cv_go.wait(lk, [&]() { return go; });
+				}
+				const std::string prompt = (w < req.prompts.size()) ? req.prompts[w] : std::string("Hello");
+				rcs[w] = run_one_request(req.model_id, prompt, req.target_prompt_tokens,
+							 req.target_gen_tokens, req.seed + w, out.requests[w], &errs[w]);
+			});
+		}
+
+		{
+			std::unique_lock<std::mutex> lk(mu);
+			cv_ready.wait(lk, [&]() { return ready_count == conc; });
+		}
+		const auto batch_t0 = BenchClock::now();
+		{
+			std::lock_guard<std::mutex> lk(mu);
+			go = true;
+		}
+		cv_go.notify_all();
+
+		for (auto &t : threads)
+			t.join();
+		const auto batch_t1 = BenchClock::now();
+
+		for (uint32_t w = 0u; w < conc; ++w) {
+			if (rcs[w] == -ECANCELED) {
+				set_err(err, errs[w].empty() ? "request cancelled" : errs[w]);
+				return -ECANCELED;
+			}
+		}
+		for (uint32_t w = 0u; w < conc; ++w) {
+			if (rcs[w] != 0) {
+				set_err(err, errs[w].empty() ? "concurrent request failed" : errs[w]);
+				return rcs[w];
+			}
+		}
+
+		out.wall_ms = std::chrono::duration<double, std::milli>(batch_t1 - batch_t0).count();
+		uint64_t total_gen = 0u;
+		for (const auto &s : out.requests)
+			total_gen += s.gen_tokens;
+		out.agg_decode_tok_s = (out.wall_ms > 0.0 && total_gen > 0u)
+					       ? (static_cast<double>(total_gen) / (out.wall_ms / 1000.0))
+					       : 0.0;
+		return 0;
+	}
+
+	void finish_cell() override
+	{
+		if (!attach_mode_) {
+			proc_.stop();
+			base_url_.clear();
+		}
+	}
+
+private:
+	std::string build_completions_body(const std::string &model_id,
+					   const std::string &prompt,
+					   uint32_t max_tokens,
+					   uint64_t seed) const
+	{
+		JsonValue root      = JsonValue::make_object();
+		root["model"]       = model_id.empty() ? std::string("default") : model_id;
+		root["prompt"]      = prompt;
+		root["max_tokens"]  = static_cast<int64_t>(max_tokens);
+		root["temperature"] = 0.0;
+		root["seed"]        = static_cast<int64_t>(seed);
+		root["stream"]      = true;
+		JsonValue so        = JsonValue::make_object();
+		so["include_usage"] = true;
+		root["stream_options"] = std::move(so);
+		return json_stringify(root);
+	}
+
+	std::string build_chat_body(const std::string &model_id,
+				    const std::string &prompt,
+				    uint32_t max_tokens,
+				    uint64_t seed) const
+	{
+		JsonValue root      = JsonValue::make_object();
+		root["model"]       = model_id.empty() ? std::string("default") : model_id;
+		JsonValue msgs      = JsonValue::make_array();
+		JsonValue umsg      = JsonValue::make_object();
+		umsg["role"]        = "user";
+		umsg["content"]     = prompt;
+		msgs.push_back(std::move(umsg));
+		root["messages"]    = std::move(msgs);
+		root["max_tokens"]  = static_cast<int64_t>(max_tokens);
+		root["temperature"] = 0.0;
+		root["seed"]        = static_cast<int64_t>(seed);
+		root["stream"]      = true;
+		JsonValue so        = JsonValue::make_object();
+		so["include_usage"] = true;
+		root["stream_options"] = std::move(so);
+		return json_stringify(root);
+	}
+
+	int execute_sse(bool use_chat,
+			const std::string &model_id,
+			const std::string &prompt,
+			uint32_t target_prompt_tokens,
+			uint32_t max_tokens,
+			uint64_t seed,
+			int &http_status,
+			BenchSingleSample &out,
+			std::string *err) const
+	{
+		const std::string url  = base_url_ + (use_chat ? "/v1/chat/completions" : "/v1/completions");
+		const std::string body = use_chat ? build_chat_body(model_id, prompt, max_tokens, seed)
+						  : build_completions_body(model_id, prompt, max_tokens, seed);
+
+		HttpRequestOptions hopts;
+		hopts.timeout_ms   = static_cast<int>(opts_.request_timeout_sec * 1000u);
+		hopts.bearer_token = opts_.api_key;
+		hopts.cancel_flag  = cancel_flag_;
+
+		bool                   got_first        = false;
+		BenchClock::time_point t_first{};
+		uint32_t               chunk_tokens     = 0u;
+		bool                   has_usage_prompt = false;
+		bool                   has_usage_gen    = false;
+		uint32_t               usage_prompt     = 0u;
+		uint32_t               usage_gen        = 0u;
+
+		const auto t0 = BenchClock::now();
+		const int rc = http_post_sse(
+			url, body, hopts, http_status,
+			[&](std::string_view ev) -> bool {
+				JsonValue j;
+				if (json_parse(std::string(ev), j) != 0 || !j.is_object())
+					return true;
+				if (const JsonValue *choices = j.find("choices");
+				    choices && choices->is_array() && !choices->as_array().empty()) {
+					const JsonValue &ch = choices->as_array()[0];
+					if (ch.is_object()) {
+						bool has_piece = false;
+						if (const JsonValue *txt = ch.find("text");
+						    txt && txt->is_string() && !txt->as_string().empty()) {
+							has_piece = true;
+						}
+						if (const JsonValue *delta = ch.find("delta"); delta && delta->is_object()) {
+							if (const JsonValue *c = delta->find("content");
+							    c && c->is_string() && !c->as_string().empty()) {
+								has_piece = true;
+							}
+							if (const JsonValue *rc_v = delta->find("reasoning_content");
+							    rc_v && rc_v->is_string() && !rc_v->as_string().empty()) {
+								has_piece = true;
+							}
+						}
+						if (has_piece) {
+							if (!got_first) {
+								t_first   = BenchClock::now();
+								got_first = true;
+							}
+							++chunk_tokens;
+						}
+					}
+				}
+				if (const JsonValue *usage = j.find("usage"); usage && usage->is_object()) {
+					if (const JsonValue *pt = usage->find("prompt_tokens"); pt && pt->is_number()) {
+						const int64_t v = pt->as_int(0);
+						if (v > 0) {
+							has_usage_prompt = true;
+							usage_prompt     = static_cast<uint32_t>(v);
+						}
+					}
+					if (const JsonValue *ct = usage->find("completion_tokens"); ct && ct->is_number()) {
+						const int64_t v = ct->as_int(0);
+						if (v >= 0) {
+							has_usage_gen = true;
+							usage_gen     = static_cast<uint32_t>(v);
+						}
+					}
+				}
+				return true;
+			},
+			err);
+		const auto t_end = BenchClock::now();
+		if (rc != 0)
+			return rc;
+
+		if (!got_first)
+			t_first = t_end;
+
+		out = BenchSingleSample{};
+		out.prompt_tokens = has_usage_prompt ? usage_prompt : target_prompt_tokens;
+		out.gen_tokens    = has_usage_gen ? usage_gen : chunk_tokens;
+		out.ttft_ms       = std::chrono::duration<double, std::milli>(t_first - t0).count();
+		out.total_ms      = std::chrono::duration<double, std::milli>(t_end - t0).count();
+		if (out.ttft_ms > 0.0 && out.prompt_tokens > 0u)
+			out.prefill_tok_s = static_cast<double>(out.prompt_tokens) / (out.ttft_ms / 1000.0);
+		const double decode_s = std::chrono::duration<double>(t_end - t_first).count();
+		if (out.gen_tokens > 1u && decode_s > 0.0)
+			out.decode_tok_s = static_cast<double>(out.gen_tokens - 1u) / decode_s;
+		return 0;
+	}
+
+	int run_one_request(const std::string &model_id,
+			    const std::string &prompt,
+			    uint32_t target_prompt_tokens,
+			    uint32_t max_tokens,
+			    uint64_t seed,
+			    BenchSingleSample &out,
+			    std::string *err)
+	{
+		int status = 0;
+		const bool use_chat = use_chat_fallback_.load(std::memory_order_acquire);
+		int rc = execute_sse(use_chat, model_id, prompt, target_prompt_tokens, max_tokens, seed, status, out, err);
+		if (rc != 0 && !use_chat && (status == 404 || status == 405)) {
+			use_chat_fallback_.store(true, std::memory_order_release);
+			status = 0;
+			rc = execute_sse(true, model_id, prompt, target_prompt_tokens, max_tokens, seed, status, out, err);
+		}
+		return rc;
+	}
+
+	InstallPaths                 paths_;
+	BenchOptions                 opts_;
+	std::string                  resolved_model_path_;
+	const volatile sig_atomic_t *cancel_flag_ = nullptr;
+	std::string                  server_bin_override_;
+	bool                         attach_mode_ = false;
+	ManagedServeProcess          proc_;
+	std::string                  base_url_;
+	std::atomic<bool>            use_chat_fallback_{false};
+};
+
+void export_engine_env_for_infer(const InstallPaths &paths)
+{
+	if (const char *env = std::getenv("CINDER_HIP_LIB"); !env || env[0] == '\0') {
+		const std::string hip = find_hip_library(paths);
+		if (!hip.empty())
+			::setenv("CINDER_HIP_LIB", hip.c_str(), 1);
+	}
+	if (const char *env = std::getenv("CINDER_HSACO"); !env || env[0] == '\0') {
+		const std::string hsaco = find_hsaco_file(paths);
+		if (!hsaco.empty())
+			::setenv("CINDER_HSACO", hsaco.c_str(), 1);
+	}
+	if (const char *env = std::getenv("MACRDNA_SOCKET"); !env || env[0] == '\0') {
+		const std::string sock = default_socket_path();
+		::setenv("MACRDNA_SOCKET", sock.c_str(), 1);
+	}
+}
+
+class InferBenchDriver final : public BenchDriver {
+public:
+	InferBenchDriver(const InstallPaths &paths,
+			 const BenchOptions &opts,
+			 const std::string &resolved_model_path,
+			 const volatile sig_atomic_t *cancel_flag,
+			 const std::string &infer_bin_override)
+		: paths_(paths),
+		  opts_(opts),
+		  resolved_model_path_(resolved_model_path),
+		  cancel_flag_(cancel_flag),
+		  infer_bin_override_(infer_bin_override)
+	{
+	}
+
+	int prepare_cell(const std::string &mode,
+			 const std::string &kv_type,
+			 uint32_t /*max_concurrency*/,
+			 uint32_t context_len,
+			 BenchCellContext &ctx,
+			 std::string *err) override
+	{
+		ctx          = BenchCellContext{};
+		context_len_ = context_len;
+		const std::string bin = infer_bin_override_.empty()
+						? find_libexec_binary(paths_, "cinder-infer")
+						: infer_bin_override_;
+		if (::access(bin.c_str(), X_OK) != 0) {
+			set_err(err, "cinder-infer executable not found or not executable: " + bin);
+			return -ENOENT;
+		}
+
+		std::vector<std::string> probe_args = {"--mode", mode, "--kv-type", kv_type};
+		for (const auto &a : opts_.extra_args)
+			probe_args.push_back(a);
+		if (infer_bin_override_.empty() && engine_args_require_hip(probe_args)) {
+			const std::string sock = default_socket_path();
+			const int drc = probe_macrdnad(sock);
+			if (drc != 0) {
+				set_err(err, trim_ws(format_daemon_unavailable_error(sock, drc)));
+				return drc;
+			}
+		}
+		DaemonTelemetry dt;
+		if (probe_macrdnad(default_socket_path(), &dt, 1000) == 0) {
+			ctx.has_gpu_telemetry = true;
+			ctx.gpu_telemetry     = dt;
+		}
+		return 0;
+	}
+
+	int run_iteration(const BenchRequest &req,
+			  BenchIterationResult &out,
+			  std::string *err) override
+	{
+		out = BenchIterationResult{};
+		const std::string bin = infer_bin_override_.empty()
+						? find_libexec_binary(paths_, "cinder-infer")
+						: infer_bin_override_;
+		const std::string prompt = req.prompts.empty() ? std::string("Hello") : req.prompts[0];
+
+		std::vector<std::string> argv_strs = {
+			bin,
+			"--model", resolved_model_path_,
+			"--mode", req.mode,
+			"--kv-type", req.kv_type,
+			"--context-len", std::to_string(context_len_),
+			"--max-tokens", std::to_string(req.target_gen_tokens),
+			"--temp", "0",
+			"--seed", std::to_string(req.seed),
+			"--no-chat",
+			"--prompt", prompt,
+		};
+		for (const auto &a : opts_.extra_args)
+			argv_strs.push_back(a);
+
+		int pipefd[2] = {-1, -1};
+		if (::pipe(pipefd) != 0) {
+			set_err(err, std::string("pipe() failed: ") + std::strerror(errno));
+			return -errno;
+		}
+
+		const auto t0 = BenchClock::now();
+		const pid_t child = ::fork();
+		if (child < 0) {
+			const int e = errno;
+			::close(pipefd[0]);
+			::close(pipefd[1]);
+			set_err(err, std::string("fork() failed: ") + std::strerror(e));
+			return -e;
+		}
+
+		if (child == 0) {
+			::close(pipefd[0]);
+			const int devnull = ::open("/dev/null", O_RDWR);
+			if (devnull >= 0) {
+				(void)::dup2(devnull, STDIN_FILENO);
+				(void)::dup2(devnull, STDOUT_FILENO);
+				if (devnull > STDERR_FILENO)
+					::close(devnull);
+			}
+			(void)::dup2(pipefd[1], STDERR_FILENO);
+			if (pipefd[1] > STDERR_FILENO)
+				::close(pipefd[1]);
+
+			export_engine_env_for_infer(paths_);
+			std::vector<char *> cargv;
+			cargv.reserve(argv_strs.size() + 1u);
+			for (auto &s : argv_strs)
+				cargv.push_back(s.data());
+			cargv.push_back(nullptr);
+			::execv(bin.c_str(), cargv.data());
+			::_exit(127);
+		}
+
+		::close(pipefd[1]);
+		const int fl = ::fcntl(pipefd[0], F_GETFL, 0);
+		if (fl >= 0)
+			(void)::fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
+
+		auto kill_and_reap = [&]() {
+			::kill(child, SIGTERM);
+			for (int i = 0; i < 20; ++i) {
+				int st = 0;
+				if (::waitpid(child, &st, WNOHANG) == child)
+					return;
+				::usleep(50000);
+			}
+			::kill(child, SIGKILL);
+			int st = 0;
+			while (::waitpid(child, &st, 0) < 0 && errno == EINTR) {}
+		};
+
+		const auto deadline = BenchClock::now() + std::chrono::seconds(opts_.request_timeout_sec);
+		std::string captured;
+		char buf[4096];
+		bool eof = false;
+
+		while (!eof) {
+			if (cancel_flag_ && *cancel_flag_) {
+				::close(pipefd[0]);
+				kill_and_reap();
+				set_err(err, "cancelled during cinder-infer");
+				return -ECANCELED;
+			}
+			if (BenchClock::now() >= deadline) {
+				::close(pipefd[0]);
+				kill_and_reap();
+				set_err(err, "cinder-infer timed out after " + std::to_string(opts_.request_timeout_sec) + "s");
+				return -ETIMEDOUT;
+			}
+			struct pollfd pfd{};
+			pfd.fd     = pipefd[0];
+			pfd.events = POLLIN;
+			const int pr = ::poll(&pfd, 1, 50);
+			if (pr < 0) {
+				if (errno == EINTR)
+					continue;
+				break;
+			}
+			if (pr == 0)
+				continue;
+			const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+			if (n > 0) {
+				if (captured.size() < 256u * 1024u)
+					captured.append(buf, static_cast<size_t>(n));
+			} else if (n == 0) {
+				eof = true;
+			} else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+				break;
+			}
+		}
+		::close(pipefd[0]);
+
+		int status = 0;
+		while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+		const auto t1 = BenchClock::now();
+
+		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+			std::string msg = "cinder-infer failed";
+			if (WIFEXITED(status))
+				msg += " (exit code " + std::to_string(WEXITSTATUS(status)) + ")";
+			else if (WIFSIGNALED(status))
+				msg += " (signal " + std::to_string(WTERMSIG(status)) + ")";
+			const std::string tail = trim_ws(captured);
+			if (!tail.empty())
+				msg += ": " + tail.substr(tail.size() > 512u ? tail.size() - 512u : 0u);
+			set_err(err, msg);
+			return -EIO;
+		}
+
+		ParsedInferStats pst;
+		if (parse_cinder_infer_stats_line(captured, pst) != 0) {
+			set_err(err, "failed to parse [cinder-infer] stats line from stderr");
+			return -EIO;
+		}
+
+		BenchSingleSample s;
+		s.prompt_tokens     = pst.prompt_tokens;
+		s.gen_tokens        = pst.generated_tokens;
+		s.prefill_tok_s     = pst.prefill_tok_s;
+		s.decode_tok_s      = pst.decode_tok_s;
+		s.ttft_ms           = (pst.prefill_tok_s > 0.0 && pst.prompt_tokens > 0u)
+					      ? (static_cast<double>(pst.prompt_tokens) / pst.prefill_tok_s * 1000.0)
+					      : 0.0;
+		s.total_ms          = std::chrono::duration<double, std::milli>(t1 - t0).count();
+		s.has_infer_metrics = true;
+		s.handoff_us        = pst.handoff_us;
+		s.state_transfer_ms = pst.state_transfer_ms;
+		s.spec_accept_rate  = pst.spec_accept_rate;
+		s.zero_copy         = pst.zero_copy;
+
+		out.requests.push_back(s);
+		out.wall_ms          = s.total_ms;
+		out.agg_decode_tok_s = s.decode_tok_s;
+		return 0;
+	}
+
+	void finish_cell() override {}
+
+private:
+	InstallPaths                 paths_;
+	BenchOptions                 opts_;
+	std::string                  resolved_model_path_;
+	const volatile sig_atomic_t *cancel_flag_ = nullptr;
+	std::string                  infer_bin_override_;
+	uint32_t                     context_len_ = 2048u;
+};
+
+volatile sig_atomic_t g_bench_cancel = 0;
+
+void on_bench_signal(int /*sig*/)
+{
+	g_bench_cancel = 1;
+}
+
+struct BenchSignalGuard {
+	struct sigaction old_int{};
+	struct sigaction old_term{};
+	bool             installed = false;
+
+	BenchSignalGuard()
+	{
+		g_bench_cancel = 0;
+		struct sigaction sa{};
+		sa.sa_handler = on_bench_signal;
+		sigemptyset(&sa.sa_mask);
+		sa.sa_flags = 0;
+		if (::sigaction(SIGINT, &sa, &old_int) == 0 &&
+		    ::sigaction(SIGTERM, &sa, &old_term) == 0) {
+			installed = true;
+		}
+	}
+
+	~BenchSignalGuard()
+	{
+		if (installed) {
+			(void)::sigaction(SIGINT, &old_int, nullptr);
+			(void)::sigaction(SIGTERM, &old_term, nullptr);
+		}
+	}
+};
+
+BenchHostInfo probe_host_info()
+{
+	BenchHostInfo info;
+#ifdef __APPLE__
+	char cpu_buf[256] = {};
+	size_t cpu_len    = sizeof(cpu_buf) - 1u;
+	if (::sysctlbyname("machdep.cpu.brand_string", cpu_buf, &cpu_len, nullptr, 0) == 0 && cpu_len > 0u) {
+		cpu_buf[std::min(cpu_len, sizeof(cpu_buf) - 1u)] = '\0';
+		info.cpu = trim_ws(cpu_buf);
+	}
+	uint64_t mem = 0u;
+	size_t mem_len = sizeof(mem);
+	if (::sysctlbyname("hw.memsize", &mem, &mem_len, nullptr, 0) == 0)
+		info.ram_bytes = mem;
+#endif
+	return info;
+}
+
+std::string format_utc_now()
+{
+	const std::time_t now = std::time(nullptr);
+	struct tm utc{};
+	::gmtime_r(&now, &utc);
+	char buf[32] = {};
+	std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &utc);
+	return std::string(buf);
+}
+
+void print_bench_usage()
+{
+	std::printf(
+		"Usage:\n"
+		"  cinder bench <MODEL> [options] [-- <extra cinder-serve / cinder-infer flags>]\n"
+		"  cinder bench --url <http://host:port> [--model <id>] [options]\n"
+		"\n"
+		"Target & Driver:\n"
+		"  -m, --model <MODEL>          Local checkpoint path, cached model ID, or HF repo ref\n"
+		"  --url <http://host:port>     Attach to a running Cinder or OpenAI-compatible server\n"
+		"  --api-key <key>              Bearer token (default: $CINDER_API_KEY)\n"
+		"  --driver <serve|infer>       Execution driver (default: serve)\n"
+		"  --no-pull                    Never auto-pull an uncached HF model reference\n"
+		"\n"
+		"Sweep Matrix (comma-separated lists):\n"
+		"  --mode <list>                Engine modes (default: auto; managed mode only)\n"
+		"  --kv-type <list>             KV cache formats: f16, q8_0, q4_0 (default: f16)\n"
+		"  -p, --prompt-tokens <list>   Prompt token lengths (default: 512)\n"
+		"  -n, --gen-tokens <list>      Generated token lengths (default: 128)\n"
+		"  -c, --concurrency <list>     Parallel request counts 1..64 (default: 1; serve driver)\n"
+		"\n"
+		"Execution & Reporting:\n"
+		"  --warmup <N>                 Warmup iterations per cell (default: 1)\n"
+		"  -r, --repeats <N>            Measured repeats per cell (default: 3)\n"
+		"  --context-len <N>            Explicit context length (default: auto)\n"
+		"  --seed <N>                   RNG seed (default: 42)\n"
+		"  --warm-prefix                Reuse identical prefix across repeats to benchmark prefix cache\n"
+		"  --startup-timeout <sec>      Managed server startup timeout (default: 120)\n"
+		"  --request-timeout <sec>      Per-request timeout (default: 300)\n"
+		"  --keep-awake / --no-keep-awake  Prevent macOS idle sleep during sweeps (default: on)\n"
+		"  --format <md|json|csv>       Output format (default: md)\n"
+		"  -o, --output <path>          Write formatted report to file in addition to stdout\n"
+		"  --baseline <prev.json>       Compare against a prior cinder.bench/v1 JSON file\n"
+		"  -q, --quiet                  Suppress progress output on stderr\n"
+		"  -h, --help                   Show this help message\n");
+}
+
+} /* namespace */
+
+std::unique_ptr<BenchDriver> create_serve_bench_driver(const InstallPaths &paths,
+						       const BenchOptions &opts,
+						       const std::string &resolved_model_path,
+						       const volatile sig_atomic_t *cancel_flag,
+						       const std::string &server_bin_override)
+{
+	return std::make_unique<ServeBenchDriver>(paths, opts, resolved_model_path, cancel_flag, server_bin_override);
+}
+
+std::unique_ptr<BenchDriver> create_infer_bench_driver(const InstallPaths &paths,
+						       const BenchOptions &opts,
+						       const std::string &resolved_model_path,
+						       const volatile sig_atomic_t *cancel_flag,
+						       const std::string &infer_bin_override)
+{
+	return std::make_unique<InferBenchDriver>(paths, opts, resolved_model_path, cancel_flag, infer_bin_override);
+}
+
+int cmd_bench(const InstallPaths &paths, const std::vector<std::string> &args)
+{
+	BenchOptions opts;
+	std::string perr;
+	if (parse_bench_args(args, opts, perr) != 0) {
+		std::fprintf(stderr, "cinder bench: %s\nRun 'cinder bench --help' for usage.\n", perr.c_str());
+		return 2;
+	}
+	if (opts.help) {
+		print_bench_usage();
+		return 0;
+	}
+
+	/* Pre-validate --baseline before loading any model weights. */
+	std::vector<BaselineEntry> baseline;
+	if (!opts.baseline_path.empty()) {
+		std::ifstream bfs(opts.baseline_path);
+		if (!bfs.is_open()) {
+			std::fprintf(stderr, "cinder bench: cannot read baseline file '%s'\n",
+				     opts.baseline_path.c_str());
+			return 2;
+		}
+		std::ostringstream bss;
+		bss << bfs.rdbuf();
+		std::string berr;
+		if (load_bench_baseline_json(bss.str(), baseline, &berr) != 0) {
+			std::fprintf(stderr, "cinder bench: %s\n", berr.c_str());
+			return 2;
+		}
+	}
+
+	BenchReport report;
+	report.timestamp_utc  = format_utc_now();
+	report.cinder_version = read_cinder_version(paths);
+	report.host           = probe_host_info();
+	report.model.id       = opts.model;
+
+	std::string resolved_model_path;
+	std::unique_ptr<cinder::Tokenizer> local_tok;
+
+	if (opts.url.empty()) {
+		bool pull_attempted = false;
+		std::string rerr;
+		resolved_model_path = resolve_or_pull_model_arg(
+			paths, opts.model, default_models_dir(), !opts.no_pull, &pull_attempted, &rerr);
+		if (resolved_model_path.empty()) {
+			if (pull_attempted && !rerr.empty()) {
+				std::fprintf(stderr, "cinder bench: %s\n", rerr.c_str());
+			} else {
+				std::fprintf(stderr, "cinder bench: model not found: %s\n", opts.model.c_str());
+			}
+			return 1;
+		}
+		report.model.path = resolved_model_path;
+
+		/* Metadata-only store probe for architecture, size, and exact-token prompt calibration. */
+		std::unique_ptr<cinder::ModelStore> store;
+		std::string serr;
+		if (cinder::open_model_store(resolved_model_path, store, &serr,
+					     cinder::ModelStoreOpenMode::Metadata) == 0 && store) {
+			report.model.file_size_bytes = store->file_size();
+			cinder::ModelConfig cfg;
+			if (store->parse_model_config(cfg) == 0 && !cfg.arch_name.empty())
+				report.model.arch = cfg.arch_name;
+			auto tok = std::make_unique<cinder::Tokenizer>();
+			if (store->load_tokenizer(*tok) == 0)
+				local_tok = std::move(tok);
+		}
+	}
+
+	BenchSignalGuard sig_guard;
+	KeepAwakeGuard   keep_awake;
+	if (opts.keep_awake) {
+		std::string kerr;
+		if (!keep_awake.acquire("cinder bench sweep", &kerr) && !opts.quiet) {
+			std::fprintf(stderr, "[cinder bench] warning: keep-awake unavailable (%s)\n", kerr.c_str());
+		}
+	}
+
+	std::unique_ptr<BenchDriver> driver =
+		(opts.driver == BenchDriverKind::Infer)
+			? create_infer_bench_driver(paths, opts, resolved_model_path, &g_bench_cancel)
+			: create_serve_bench_driver(paths, opts, resolved_model_path, &g_bench_cancel);
+
+	auto progress = [&](std::string_view msg) {
+		if (!opts.quiet)
+			std::fprintf(stderr, "[cinder bench] %.*s\n", static_cast<int>(msg.size()), msg.data());
+	};
+
+	const int rc = run_benchmark_suite(opts, *driver, local_tok.get(), &g_bench_cancel, progress, report);
+	if (!opts.baseline_path.empty())
+		apply_bench_baseline(report, baseline);
+
+	std::string formatted;
+	switch (opts.format) {
+	case BenchOutputFormat::Markdown: formatted = format_bench_markdown(report); break;
+	case BenchOutputFormat::Json:     formatted = format_bench_json(report); break;
+	case BenchOutputFormat::Csv:      formatted = format_bench_csv(report); break;
+	}
+
+	if (!report.results.empty()) {
+		std::fwrite(formatted.data(), 1u, formatted.size(), stdout);
+		std::fflush(stdout);
+	}
+
+	if (!opts.output_path.empty() && rc != 130) {
+		std::ofstream ofs(opts.output_path, std::ios::out | std::ios::trunc);
+		if (!ofs.is_open() || !(ofs << formatted) || !ofs.flush()) {
+			std::fprintf(stderr, "cinder bench: failed to write report to '%s'\n",
+				     opts.output_path.c_str());
+			return 1;
+		}
+	}
+
+	return rc;
 }
 
 } /* namespace cinder::cli */
