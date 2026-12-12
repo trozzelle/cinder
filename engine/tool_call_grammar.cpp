@@ -532,8 +532,10 @@ std::string gemma_literal(const JsonValue &v)
 	return dumps_compact(v);
 }
 
+constexpr size_t kGemmaMaxCompileVisits = 4096u;
+
 int gemma_value_rule(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &schema,
-		     uint32_t &out_rule, std::string *err, uint32_t depth);
+		     uint32_t &out_rule, std::string *err, uint32_t depth, size_t &visits);
 
 uint32_t gemma_any_value_rule(GrammarBuilder &b, uint32_t depth = 0u)
 {
@@ -585,15 +587,34 @@ uint32_t gemma_any_value_rule(GrammarBuilder &b, uint32_t depth = 0u)
 }
 
 int gemma_object_rule(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &schema,
-		      uint32_t &out_rule, std::string *err, uint32_t depth)
+		      uint32_t &out_rule, std::string *err, uint32_t depth, size_t &visits)
 {
 	if (depth > 16u) {
 		set_err(err, "Gemma tool schema nesting exceeds depth limit");
 		return -ENOTSUP;
 	}
+	if (++visits > kGemmaMaxCompileVisits || b.over_budget()) {
+		set_err(err, "Gemma tool schema exceeded grammar compilation budget");
+		return -ENOTSUP;
+	}
 	const JsonValue *root = nullptr;
 	if (int rc = xml_resolve_schema(c, schema, root, err); rc != 0)
 		return rc;
+	if (root->is_object()) {
+		for (const std::string *k : root->ordered_keys()) {
+			const JsonValue &v = *root->find(*k);
+			if (xml_has_unsupported_key(*k, v)) {
+				set_err(err, "unsupported JSON schema keyword '" + *k + "'");
+				return -ENOTSUP;
+			}
+			if (*k == "dependentRequired" || *k == "minProperties" || *k == "maxProperties" ||
+			    *k == "patternProperties" || *k == "propertyNames" || *k == "anyOf" || *k == "oneOf" ||
+			    *k == "if") {
+				set_err(err, "object keyword '" + *k + "' is not supported in Gemma tool schemas");
+				return -ENOTSUP;
+			}
+		}
+	}
 	std::vector<std::string> required;
 	if (root->is_object()) {
 		if (const JsonValue *req = root->find("required"); req && req->is_array()) {
@@ -654,7 +675,7 @@ int gemma_object_rule(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue 
 		if (int rc = xml_consecutive_optional_check(opt_run, err); rc != 0)
 			return rc;
 		uint32_t vr = 0u;
-		int rc = gemma_value_rule(b, c, *props->find(*k), vr, err, depth + 1u);
+		int rc = gemma_value_rule(b, c, *props->find(*k), vr, err, depth + 1u, visits);
 		if (rc != 0)
 			return rc;
 		val_rules.push_back(vr);
@@ -702,10 +723,14 @@ int gemma_object_rule(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue 
 }
 
 int gemma_value_rule(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &schema,
-		     uint32_t &out_rule, std::string *err, uint32_t depth)
+		     uint32_t &out_rule, std::string *err, uint32_t depth, size_t &visits)
 {
 	if (depth > 32u) {
 		set_err(err, "Gemma schema nesting depth exceeded");
+		return -ENOTSUP;
+	}
+	if (++visits > kGemmaMaxCompileVisits || b.over_budget()) {
+		set_err(err, "Gemma tool schema exceeded grammar compilation budget");
 		return -ENOTSUP;
 	}
 	const JsonValue *s = nullptr;
@@ -719,15 +744,12 @@ int gemma_value_rule(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &
 		out_rule = gemma_any_value_rule(b, 0u);
 		return 0;
 	}
-	for (const char *unsup : {"not", "if", "dependentSchemas", "unevaluatedItems"}) {
-		if (s->find(unsup)) {
-			set_err(err, std::string("schema keyword '") + unsup + "' is not supported in Gemma tool schemas");
+	for (const std::string *k : s->ordered_keys()) {
+		const JsonValue &v = *s->find(*k);
+		if (xml_has_unsupported_key(*k, v) || *k == "if") {
+			set_err(err, "unsupported JSON schema keyword '" + *k + "' in Gemma tool schemas");
 			return -ENOTSUP;
 		}
-	}
-	if (const JsonValue *ui = s->find("uniqueItems"); ui && ui->is_bool() && ui->as_bool()) {
-		set_err(err, "schema keyword 'uniqueItems: true' is not supported in Gemma tool schemas");
-		return -ENOTSUP;
 	}
 	if (s->find("enum") || s->find("const")) {
 		std::vector<const JsonValue *> vals;
@@ -762,7 +784,23 @@ int gemma_value_rule(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &
 		out_rule = b.literal_set_rule(std::move(lits));
 		return 0;
 	}
+	if (s->find("anyOf") && s->find("oneOf")) {
+		set_err(err, "combining 'anyOf' and 'oneOf' is not supported in Gemma tool schemas");
+		return -ENOTSUP;
+	}
 	if (const JsonValue *u = s->find("anyOf") ? s->find("anyOf") : s->find("oneOf")) {
+		auto is_annotation_key = [](std::string_view k) {
+			return k == "anyOf" || k == "oneOf" || k == "nullable" || k == "title" ||
+			       k == "description" || k == "default" || k == "examples" || k == "$comment" ||
+			       k == "$defs" || k == "definitions" || k == "$schema" || k == "$id" ||
+			       k == "readOnly" || k == "writeOnly" || k == "deprecated" || k == "format";
+		};
+		for (const std::string *k : s->ordered_keys()) {
+			if (!is_annotation_key(*k)) {
+				set_err(err, "sibling keyword '" + *k + "' alongside 'anyOf'/'oneOf' is not supported in Gemma tool schemas");
+				return -ENOTSUP;
+			}
+		}
 		if (!u->is_array() || u->as_array().empty()) {
 			set_err(err, "anyOf/oneOf must be a non-empty array");
 			return -EINVAL;
@@ -774,7 +812,7 @@ int gemma_value_rule(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &
 		std::vector<GrammarBuilder::Seq> ualts;
 		for (const JsonValue &br : u->as_array()) {
 			uint32_t br_r = 0u;
-			int rc = gemma_value_rule(b, c, br, br_r, err, depth + 1u);
+			int rc = gemma_value_rule(b, c, br, br_r, err, depth + 1u, visits);
 			if (rc != 0)
 				return rc;
 			ualts.push_back({GrammarBuilder::ref(br_r)});
@@ -831,14 +869,14 @@ int gemma_value_rule(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &
 			alts.push_back({GrammarBuilder::ref(r)});
 		} else if (t == "object") {
 			uint32_t r = 0u;
-			int rc     = gemma_object_rule(b, c, *s, r, err, depth + 1u);
+			int rc     = gemma_object_rule(b, c, *s, r, err, depth + 1u, visits);
 			if (rc != 0)
 				return rc;
 			alts.push_back({GrammarBuilder::ref(r)});
 		} else if (t == "array") {
 			uint32_t item_r = gemma_any_value_rule(b, 0u);
 			if (const JsonValue *it = s->find("items")) {
-				int rc = gemma_value_rule(b, c, *it, item_r, err, depth + 1u);
+				int rc = gemma_value_rule(b, c, *it, item_r, err, depth + 1u, visits);
 				if (rc != 0)
 					return rc;
 			}
@@ -976,8 +1014,9 @@ int build_tool_call_grammar(const ToolGrammarSpec &spec, Grammar &out, std::stri
 			b.append_literal(s, "</invoke>");
 		} else if (spec.fmt == ToolCallFormat::Gemma) {
 			JsonSchemaCompiler c(b, fn.parameters);
-			uint32_t obj_r = 0u;
-			int rc = gemma_object_rule(b, c, fn.parameters, obj_r, err, 0u);
+			uint32_t obj_r  = 0u;
+			size_t   visits = 0u;
+			int rc = gemma_object_rule(b, c, fn.parameters, obj_r, err, 0u, visits);
 			if (rc != 0) {
 				if (err)
 					*err = "tool '" + fn.name + "': " + *err;

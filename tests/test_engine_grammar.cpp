@@ -4868,6 +4868,27 @@ void test_expanded_tool_call_review_regressions()
 				 -EINVAL, "Gemma rejects disjoint const/enum");
 		expect_gemma_err(R"({"type":"object","properties":{"a":{"not":{"type":"string"}}}})",
 				 -ENOTSUP, "Gemma rejects unsupported 'not' keyword");
+		expect_gemma_err(R"({"type":"object","not":{"required":["a"]},"properties":{"a":{"type":"string"}}})",
+				 -ENOTSUP, "Gemma rejects root-level 'not' keyword");
+		expect_gemma_err(R"({"type":"object","oneOf":[{"required":["a"]},{"required":["b"]}],"properties":{"a":{"type":"string"},"b":{"type":"string"}}})",
+				 -ENOTSUP, "Gemma rejects root-level 'oneOf' keyword");
+		expect_gemma_err(R"({"type":"object","properties":{"a":{"type":"integer","anyOf":[{"minimum":0}]}}})",
+				 -ENOTSUP, "Gemma rejects assertion sibling alongside anyOf");
+		expect_gemma_err(R"({"type":"object","properties":{"a":{"anyOf":[{"type":"string"}],"oneOf":[{"type":"integer"}]}}})",
+				 -ENOTSUP, "Gemma rejects combining anyOf and oneOf");
+		/* Exponential 2^20 chained $defs anyOf fan-out must terminate quickly with -ENOTSUP. */
+		{
+			std::string defs = R"({"d0":{"type":"null"})";
+			for (int i = 1; i <= 20; i++) {
+				defs += ",\"d" + std::to_string(i) + "\":{\"anyOf\":[{\"$ref\":\"#/$defs/d" +
+					std::to_string(i - 1) + "\"},{\"$ref\":\"#/$defs/d" +
+					std::to_string(i - 1) + "\"}]}";
+			}
+			defs += "}";
+			expect_gemma_err(R"({"type":"object","$defs":)" + defs +
+						 R"(,"properties":{"x":{"$ref":"#/$defs/d20"}}})",
+					 -ENOTSUP, "Gemma rejects exponential 2^20 $defs anyOf fan-out");
+		}
 	}
 
 	/* 4. DeepSeek V3.1 tool named "function", unclosed fence with ``` in string, and variant tightening. */
