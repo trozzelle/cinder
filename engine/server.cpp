@@ -1559,6 +1559,13 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 		set_err(err, "invalid --api-key / $CINDER_API_KEY (must contain printable non-whitespace ASCII characters)");
 		return -EINVAL;
 	}
+	if (!opts_.tool_call_parser.empty() && opts_.tool_call_parser != "auto") {
+		ToolCallFormat parsed_fmt = ToolCallFormat::None;
+		if (!parse_tool_call_format_name(opts_.tool_call_parser, parsed_fmt)) {
+			set_err(err, "invalid --tool-call-parser '" + opts_.tool_call_parser + "'");
+			return -EINVAL;
+		}
+	}
 	model_alias_ = opts_.model_alias.empty()
 		       ? engine::derive_default_model_alias(opts_.engine.model_path)
 		       : opts_.model_alias;
