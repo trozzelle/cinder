@@ -761,8 +761,9 @@ void test_kda_decode_step(const Gpu &g)
 			} else {
 				got_state = bs.read<float>(state.size());
 			}
-			const double state_tol = (is_bf16 != 0u) ? 5e-3 : 1e-4;
-			const double y_tol     = (is_bf16 != 0u) ? 5e-3 : 1e-4;
+			/* BF16 has 7 mantissa bits: a single exp/fma rounding tie-flip is 1 BF16 ULP (~1e-3). */
+			const double state_tol = (is_bf16 != 0u) ? 2e-3 : 1e-4;
+			const double y_tol     = (is_bf16 != 0u) ? 5e-4 : 1e-4;
 			if (!close_vec(by.read<float>(ref_y.size()), ref_y, y_tol, tag + " y") ||
 			    !close_vec(got_state, ref_state, state_tol, tag + " state"))
 				return;
@@ -3122,27 +3123,28 @@ void test_e2e_extended_kv_and_bf16_kda()
 	CHECK(r.be->set_recurrent_history_mode(true, 6u) == 0, "set_recurrent_history_mode");
 	std::vector<float> draft_lg;
 	CHECK(forward(r, 0u, 10u, toks.data() + 10u, 3u, draft_lg), "draft 3");
-	CHECK(r.be->commit_recurrent_slot(0u) == 0, "commit_recurrent_slot(0)");
+	CHECK(r.be->commit_recurrent_slot(1u) == 0, "commit_recurrent_slot(1)");
 	CHECK(r.be->set_recurrent_history_mode(false, 0u) == 0, "disable history");
 	std::vector<float> cont_hist;
-	CHECK(forward(r, 0u, 11u, &toks[11], 1u, cont_hist), "continue after commit");
+	CHECK(forward(r, 0u, 12u, &toks[12], 1u, cont_hist), "continue after commit(1)");
 
 	CHECK(r.be->rollback_recurrent_state() == 0, "rollback_recurrent_state");
 	std::vector<float> cont_rep;
 	CHECK(forward(r, 0u, 10u, &toks[10], 1u, lg), "replay tok 10");
-	CHECK(forward(r, 0u, 11u, &toks[11], 1u, cont_rep), "replay tok 11");
+	CHECK(forward(r, 0u, 11u, &toks[11], 1u, lg), "replay tok 11");
+	CHECK(forward(r, 0u, 12u, &toks[12], 1u, cont_rep), "replay tok 12");
 	CHECK(max_abs_diff(cont_hist.data(), cont_rep.data(), cfg.vocab) < 1e-4f,
-	      "KDA live=bf16 history commit == rollback + replay");
+	      "KDA live=bf16 multi-step history commit(1) == rollback + 1-by-1 replay");
 
 	StateSnapshot snap;
-	CHECK(r.be->capture_state_snapshot_slot(0u, 12u, 0u, snap) == 0, "capture v3 Q8_0 KDA snapshot");
+	CHECK(r.be->capture_state_snapshot_slot(0u, 13u, 0u, snap) == 0, "capture v3 Q8_0 KDA snapshot");
 	StateSnapshotHeader hdr{};
 	std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
 	CHECK(hdr.version == 3u && hdr.magic == kSnapMagicMetal, "v3 Metal snapshot header");
-	CHECK(r.be->restore_state_snapshot_slot(1u, snap, 12u, 0u) == 0, "restore v3 Q8_0 snapshot to slot 1");
+	CHECK(r.be->restore_state_snapshot_slot(1u, snap, 13u, 0u) == 0, "restore v3 Q8_0 snapshot to slot 1");
 	std::vector<float> s0_lg, s1_lg;
-	CHECK(forward(r, 0u, 12u, &toks[12], 1u, s0_lg) &&
-	      forward(r, 1u, 12u, &toks[12], 1u, s1_lg), "decode slot 0 and restored slot 1");
+	CHECK(forward(r, 0u, 13u, &toks[13], 1u, s0_lg) &&
+	      forward(r, 1u, 13u, &toks[13], 1u, s1_lg), "decode slot 0 and restored slot 1");
 	const float q8_diff = max_abs_diff(s0_lg.data(), s1_lg.data(), cfg.vocab);
 	std::printf("  GLM-5 live=bf16 cached=q8_0 KDA+TQ4 snapshot restore diff=%.5f\n", q8_diff);
 	CHECK(logits_match(s1_lg.data(), s0_lg.data(), cfg.vocab, 3e-2, "restored v3 Q8_0 KDA+TQ4 slot stays close to live slot"),

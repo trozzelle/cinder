@@ -358,6 +358,18 @@ inline ulong kv_pool_row_offset(uint phys_blk,
 	       ulong(off_in_blk) * ulong(row_bytes);
 }
 
+inline ushort kv_tq_scale_f16_bits(float sum_sq)
+{
+	const float mean_sq = sum_sq * (1.0f / 32.0f);
+	const uint  bits    = as_type<uint>(mean_sq) & 0x7FFFFFFFu;
+	if (bits > 0x7F800000u)
+		return ushort(0u);
+	if (bits == 0x7F800000u)
+		return ushort(0x7BFFu);
+	const float sigma = precise::sqrt(mean_sq);
+	return (sigma >= 65504.0f) ? ushort(0x7BFFu) : as_type<ushort>(half(sigma));
+}
+
 inline void kv_pack_group32(uint kv_type,
 			    device const float *src32,
 			    device uchar *dst)
@@ -437,9 +449,7 @@ inline void kv_pack_group32(uint kv_type,
 				y[j] = 0.0f;
 			sum_sq += y[j] * y[j];
 		}
-		const float  sigma  = sqrt(sum_sq * (1.0f / 32.0f));
-		const ushort d_bits = isnan(sigma) ? ushort(0u)
-				      : (!(sigma < 65504.0f) ? ushort(0x7BFFu) : as_type<ushort>(half(sigma)));
+		const ushort d_bits = kv_tq_scale_f16_bits(sum_sq);
 		const half   dh     = as_type<half>(d_bits);
 		const float  d      = float(dh);
 		const float  id     = (d >= 1e-30f) ? precise::divide(1.0f, d) : 0.0f;
@@ -466,9 +476,7 @@ inline void kv_pack_group32(uint kv_type,
 			y[j] = 0.0f;
 		sum_sq += y[j] * y[j];
 	}
-	const float  sigma  = sqrt(sum_sq * (1.0f / 32.0f));
-	const ushort d_bits = isnan(sigma) ? ushort(0u)
-			      : (!(sigma < 65504.0f) ? ushort(0x7BFFu) : as_type<ushort>(half(sigma)));
+	const ushort d_bits = kv_tq_scale_f16_bits(sum_sq);
 	const half   dh     = as_type<half>(d_bits);
 	const float  d      = float(dh);
 	const float  id     = (d >= 1e-30f) ? precise::divide(1.0f, d) : 0.0f;

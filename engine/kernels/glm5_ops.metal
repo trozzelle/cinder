@@ -495,6 +495,11 @@ inline void kda_step_row(device const float        *q,
 		const float yv = simd_sum(y_part);
 		if (lane == 0u)
 			y[off + r] = yv;
+		if (p.state_is_bf16 != 0u) {
+			#pragma unroll
+			for (uint i = 0u; i < N; i++)
+				s[i] = bf16_bits_to_f32(f32_to_bf16_bits(s[i]));
+		}
 
 		if (p.record_history != 0u) {
 			const uint slot = p.hist_slot_offset + tt;

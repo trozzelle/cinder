@@ -7728,6 +7728,9 @@ private:
 	int alloc_device_state(const DeviceStateAllocPlan &plan,
 			       const KvBlockPool &initial_pool) override
 	{
+		if (cfg_.uses_mla() && !experts_only_ && kv_type_is_rotated(plan.kv_type_k) &&
+		    ((cfg_.mla.kv_lora_rank % 32u) != 0u || (cfg_.mla.rope_dim() % 32u) != 0u))
+			return -ENOTSUP;
 		uint32_t splitk_cap_items = 0u;
 		size_t   splitk_o_bytes   = 0u;
 		size_t   splitk_ml_bytes  = 0u;

@@ -2691,6 +2691,31 @@ void test_kv_cache_types_and_limits()
 	q8.kv_type_v   = KvCacheType::Q4_0; /* there is no V cache: any valid type is accepted and unused */
 	CHECK(rd.be->alloc_state_paged(q8) == -EINVAL, "Q8_0 over a 40-element row is rejected");
 
+	/* A 64-element row where kv_lora (48) and rope (16) straddle a 32-element boundary rejects rotated TQ4/TQ3. */
+	{
+		SynthCfg straddle;
+		straddle.mtp  = false;
+		straddle.kvl  = 48u;
+		straddle.rope = 16u;
+		const SynthModel ms = gen_model(straddle, 6604u, QuantKind::None);
+		std::string ps;
+		if (!materialize(ms, true, QuantKind::None, false, td, "straddle", ps))
+			return;
+		Rig rs;
+		if (open_rig(ps, rs, true, MatmulPath::Scalar) != Open::Ok)
+			return;
+		KvPoolConfig kv{};
+		kv.max_seq_len = 64u;
+		kv.max_slots   = 1u;
+		kv.kv_type_k   = KvCacheType::Q8_0;
+		kv.kv_type_v   = KvCacheType::F16;
+		CHECK(rs.be->alloc_state_paged(kv) == 0, "Q8_0 accepted on 48+16=64 MLA row");
+		kv.kv_type_k = KvCacheType::TQ4;
+		CHECK(rs.be->alloc_state_paged(kv) == -ENOTSUP, "TQ4 rejected on unaligned 48+16 MLA split");
+		kv.kv_type_k = KvCacheType::TQ3;
+		CHECK(rs.be->alloc_state_paged(kv) == -ENOTSUP, "TQ3 rejected on unaligned 48+16 MLA split");
+	}
+
 	/* A latent row wider than the kernels' register tiles is refused up front, not mis-executed. */
 	SynthCfg wide;
 	wide.mtp = false;
