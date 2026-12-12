@@ -174,6 +174,15 @@ const QuantSpec kLowBitSpecs[] = {
 	{GgmlType::IQ3_XXS, "IQ3_XXS", {0u, kNoScale}},
 	{GgmlType::IQ3_S,   "IQ3_S",   {0u, kNoScale}},
 	{GgmlType::IQ4_XS,  "IQ4_XS",  {0u, kNoScale}},
+	{GgmlType::Q4_1,    "Q4_1",    {0u, 2u}},        /* d, m */
+	{GgmlType::IQ2_XXS, "IQ2_XXS", {0u, kNoScale}},
+	{GgmlType::IQ2_XS,  "IQ2_XS",  {0u, kNoScale}},
+	{GgmlType::IQ1_S,   "IQ1_S",   {0u, kNoScale}},
+	{GgmlType::IQ2_S,   "IQ2_S",   {0u, kNoScale}},
+	{GgmlType::IQ1_M,   "IQ1_M",   {kNoScale, kNoScale}}, /* split d in scales[0..3] */
+	{GgmlType::TQ1_0,   "TQ1_0",   {52u, kNoScale}},
+	{GgmlType::TQ2_0,   "TQ2_0",   {64u, kNoScale}},
+	{GgmlType::MXFP4,   "MXFP4",   {kNoScale, kNoScale}}, /* E8M0 at byte 0 */
 };
 
 struct Err {
@@ -334,6 +343,38 @@ struct HostQuant {
 		std::uniform_real_distribution<float> mag(0.5f, 1.5f);
 		const size_t blk      = ggml_type_size(spec->type);
 		const size_t n_blocks = bytes.size() / blk;
+		if (spec->type == GgmlType::MXFP4) {
+			for (size_t b = 0u; b < n_blocks; b++) {
+				float v = base;
+				if (jitter)
+					v *= mag(rng);
+				const float av = std::max(std::fabs(v), 1e-6f);
+				int e = static_cast<int>(std::lround(std::log2(2.0f * av))) + 127;
+				e = std::clamp(e, 110, 140);
+				bytes[b * blk] = static_cast<uint8_t>(e);
+			}
+			return;
+		}
+		if (spec->type == GgmlType::IQ1_M) {
+			for (size_t b = 0u; b < n_blocks; b++) {
+				float v = base;
+				if (jitter) {
+					v *= mag(rng);
+					if ((rng() & 3u) == 0u)
+						v = -v;
+				}
+				const uint16_t d16 = f32_to_f16(v);
+				uint8_t *scp = bytes.data() + b * blk + 48u;
+				for (uint32_t i = 0u; i < 4u; i++) {
+					uint16_t sw = static_cast<uint16_t>(scp[2u * i]) |
+						      (static_cast<uint16_t>(scp[2u * i + 1u]) << 8);
+					sw = static_cast<uint16_t>((sw & 0x0FFFu) |
+								   (((d16 >> (4u * i)) & 0x000Fu) << 12));
+					write_u16_le(scp + 2u * i, sw);
+				}
+			}
+			return;
+		}
 		for (size_t b = 0u; b < n_blocks; b++) {
 			for (const uint32_t off : spec->scale_off) {
 				if (off == kNoScale)
@@ -546,7 +587,9 @@ void test_embed_codebook_sweep(const ParityEnv &env, const QuantSpec &sp)
 void test_dense(const ParityEnv &env, const QuantSpec &sp)
 {
 	struct Shape { uint32_t K, R; };
-	const Shape shapes[] = {{256u, 70u}, {512u, 131u}, {768u, 195u}};
+	std::vector<Shape> shapes = {{256u, 70u}, {512u, 131u}, {768u, 195u}};
+	if (ggml_block_size(sp.type) == 32u)
+		shapes.push_back({160u, 70u}); /* nb = 5: exercises < 4-block tail loops */
 	struct Run { uint32_t n; MatmulPath path; bool mc; };
 	std::vector<Run> runs = {
 		{ 1u, MatmulPath::Auto,   false}, /* GEMV */
@@ -983,6 +1026,407 @@ void test_moe_grouped_down(const ParityEnv &env, const QuantSpec &sp)
 		    env.have_mpp ? " + MPP" : "", worst);
 }
 
+MetalWeight attach_global_scale_2d(id<MTLDevice> dev, MetalWeight w, float gs)
+{
+	w.format_flags       = kGgmlFlagHasGlobalScale;
+	w.n_planes           = 2u;
+	w.plane_dtypes[1]    = PlaneDtype::F32;
+	w.plane_layouts[1]   = PlaneLayout::InputVec;
+	w.row_bytes[1]       = 0u;
+	w.plane_bytes[1]     = sizeof(float);
+	w.tile_row_phase[1]  = 0u;
+	w.bufs[1]            = new_buf(dev, &gs, sizeof(float));
+	return w;
+}
+
+MetalExpertWeight attach_global_scale_3d(id<MTLDevice> dev,
+					 MetalExpertWeight w,
+					 const float *scales,
+					 bool per_expert)
+{
+	w.format_flags     = kGgmlFlagHasGlobalScale;
+	w.n_planes         = 2u;
+	w.plane_dtypes[1]  = PlaneDtype::F32;
+	w.plane_layouts[1] = PlaneLayout::InputVec;
+	w.row_bytes[1]     = 0u;
+	w.expert_stride[1] = per_expert ? sizeof(float) : 0u;
+	w.plane_bytes[1]   = per_expert ? static_cast<size_t>(w.n_experts) * sizeof(float) : sizeof(float);
+	w.bufs[1]          = (w.n_experts > 0u) ? new_buf(dev, scales, w.plane_bytes[1]) : nil;
+	return w;
+}
+
+void test_global_scale_parity(const ParityEnv &env)
+{
+	const QuantSpec &sp_blk = kLowBitSpecs[5];  /* Q4_1 */
+	const QuantSpec &sp_sup = kLowBitSpecs[10]; /* IQ1_M */
+	const QuantSpec &sp_mx  = kLowBitSpecs[13]; /* MXFP4 */
+	std::mt19937 rng(0x65CA1E01u);
+
+	/* 1. embed_lookup with 2-plane global scale */
+	{
+		const uint32_t K = 512u, V = 16u, n = 8u;
+		const float gs = 1.25e-4f;
+		HostQuant h;
+		h.init(sp_blk, K, V, 1u, rng);
+		MetalWeight w = attach_global_scale_2d(env.dev, h.to_weight(env.dev), gs);
+		REQUIRE_T(env.reg->supports_weight(w), sp_blk, "2-plane embed weight is supported");
+		std::vector<int32_t> ids = {0, 3, 7, 15, 2, 9, 11, 1};
+		std::vector<float> ref(static_cast<size_t>(n) * K);
+		for (uint32_t t = 0u; t < n; t++) {
+			const float *row = h.row(static_cast<uint32_t>(ids[t]));
+			for (uint32_t k = 0u; k < K; k++)
+				ref[static_cast<size_t>(t) * K + k] = row[k] * gs;
+		}
+		id<MTLBuffer> ids_buf = new_buf(env.dev, ids.data(), ids.size() * sizeof(int32_t));
+		id<MTLBuffer> out     = new_buf(env.dev, nullptr, (ref.size() + kSentinelTail) * sizeof(float));
+		fill_sentinel(out);
+		int rc = -1;
+		const bool ok = gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+			return env.reg->encode_embed(enc, w, nullptr, ids_buf, out, n, K);
+		}, &rc);
+		REQUIRE_T(ok && rc == 0, sp_blk, "2-plane embed_lookup completed");
+		REQUIRE_T(written_exactly(out, ref.size()), sp_blk, "2-plane embed_lookup bounds");
+		const Err e = compare(static_cast<const float *>([out contents]), ref.data(), ref.size());
+		REQUIRE_T(e.finite && e.max_abs <= kDecodeMaxAbs, sp_blk, "2-plane embed_lookup matches CPU");
+		[ids_buf release];
+		[out release];
+		w.release();
+	}
+
+	/* 2. Dense GEMV/GEMM (Scalar, MMA, MPP) with small global scale (1e-5f, would underflow half if pre-scaled) + unscaled bias */
+	id<MTLBuffer> dummy = new_buf(env.dev, nullptr, 64u);
+	for (const QuantSpec *sp : {&sp_blk, &sp_sup, &sp_mx}) {
+		const uint32_t K = 512u, R = 131u;
+		const float gs = 1.5e-5f;
+		HostQuant h;
+		h.init(*sp, K, R, 1u, rng);
+		MetalWeight w = attach_global_scale_2d(env.dev, h.to_weight(env.dev), gs);
+		REQUIRE_T(env.reg->supports_weight(w), *sp, "2-plane dense weight is supported");
+
+		std::vector<float> scaled_dq(h.dq.size());
+		for (size_t i = 0u; i < scaled_dq.size(); i++)
+			scaled_dq[i] = h.dq[i] * gs;
+
+		const uint32_t max_tok = env.have_mpp ? 65u : 33u;
+		const std::vector<float> x    = random_floats(rng, static_cast<size_t>(max_tok) * K, 1.0f);
+		const std::vector<float> bias = random_floats(rng, R, 0.25f);
+		id<MTLBuffer> x_buf = new_buf(env.dev, x.data(), x.size() * sizeof(float));
+		id<MTLBuffer> b_buf = new_buf(env.dev, bias.data(), bias.size() * sizeof(float));
+		id<MTLBuffer> y_buf = new_buf(env.dev, nullptr, (static_cast<size_t>(max_tok) * R + kSentinelTail) * sizeof(float));
+
+		struct GsRun { uint32_t n; MatmulPath path; bool mc; };
+		std::vector<GsRun> runs = {
+			{ 1u, MatmulPath::Scalar, false},
+			{ 5u, MatmulPath::Scalar, false},
+			{ 8u, MatmulPath::Wmma,   true },
+			{32u, MatmulPath::Wmma,   true },
+		};
+		if (env.have_mpp) {
+			runs.push_back({ 8u, MatmulPath::Mpp, true});
+			runs.push_back({65u, MatmulPath::Mpp, true});
+		}
+		for (const GsRun &run : runs) {
+			for (int with_bias = 0; with_bias < 2; with_bias++) {
+				const size_t n_out = static_cast<size_t>(run.n) * R;
+				fill_sentinel(y_buf);
+				int rc = -1;
+				const bool ok = gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+					return env.reg->encode_matmul(enc, x_buf, 0u, run.n, w,
+								      with_bias ? b_buf : nil, dummy, y_buf, run.path);
+				}, &rc);
+				REQUIRE_T(ok && rc == 0, *sp, "2-plane matmul completed");
+				REQUIRE_T(written_exactly(y_buf, n_out), *sp, "2-plane matmul bounds");
+				const std::vector<float> ref = ref_matmul(x.data(), run.n, scaled_dq.data(), R, K,
+									  with_bias ? bias.data() : nullptr);
+				const Err e = compare(static_cast<const float *>([y_buf contents]), ref.data(), n_out);
+				if (!within(e, run.mc))
+					std::fprintf(stderr, "  2-plane %s n=%u path=%s bias=%d: max_abs=%.3e rel_l2=%.3e\n",
+						     sp->name, run.n, matmul_path_name(run.path), with_bias, e.max_abs, e.rel_l2);
+				REQUIRE_T(within(e, run.mc), *sp, "2-plane matmul matches CPU");
+			}
+		}
+		[x_buf release];
+		[b_buf release];
+		[y_buf release];
+		w.release();
+	}
+	[dummy release];
+
+	/* 3. MoE decode + grouped prefill with shared & per-expert 2-plane global scale */
+	{
+		const uint32_t K = 256u, DFF = 128u, E = 5u, exp_start = 1u, exp_end = 4u;
+		const uint32_t n_local = exp_end - exp_start;
+		const uint32_t n_tokens = 160u, top_k = 2u;
+		const float beta = 4.0f, lbeta = 25.0f;
+
+		std::vector<int32_t> ids(static_cast<size_t>(n_tokens) * top_k);
+		std::vector<float>   wts(static_cast<size_t>(n_tokens) * top_k);
+		for (size_t i = 0u; i < ids.size(); i++) {
+			ids[i] = static_cast<int32_t>((i * 3u + 1u) % E);
+			wts[i] = 0.25f + 0.5f * static_cast<float>(rng() & 255u) / 255.0f;
+		}
+		const std::vector<float> x = random_floats(rng, static_cast<size_t>(n_tokens) * K, 1.0f);
+		std::vector<float> situ_scale(E);
+		for (float &s : situ_scale)
+			s = 0.8f + 0.4f * static_cast<float>(rng() & 255u) / 255.0f;
+
+		const float g_scales[E]  = {1.1e-4f, 2.3e-4f, 3.7e-4f, 1.9e-4f, 2.9e-4f}; /* per-expert */
+		const float u_scale_shared = 4.1e-4f;                                        /* shared */
+		const float gu_scales[E] = {3.0e-4f, 1.7e-4f, 4.5e-4f, 2.8e-4f, 1.3e-4f}; /* per-expert */
+		const float d_scales[E]  = {2.2e-4f, 3.1e-4f, 1.6e-4f, 4.4e-4f, 2.7e-4f}; /* per-expert */
+
+		HostQuant hg, hu, hgu, hd;
+		hg.init(sp_blk, K, DFF, E, rng);
+		hu.init(sp_mx, K, DFF, E, rng);
+		hgu.init(sp_sup, K, 2u * DFF, E, rng);
+		hd.init(sp_blk, DFF, K, E, rng);
+
+		/* Separate MoE: gate=Q4_1 (per-expert gs), up=MXFP4 (shared gs) -> exercises generic + grouped veto */
+		MetalExpertWeight mg = attach_global_scale_3d(env.dev, hg.to_experts(env.dev, exp_start, n_local),
+							      g_scales + exp_start, true);
+		MetalExpertWeight mu = attach_global_scale_3d(env.dev, hu.to_experts(env.dev, exp_start, n_local),
+							      &u_scale_shared, false);
+		/* Same-type separate MoE for grouped gate_up: gate & up both Q4_1 with per-expert + shared gs */
+		HostQuant hu_same;
+		hu_same.init(sp_blk, K, DFF, E, rng);
+		MetalExpertWeight mu_same = attach_global_scale_3d(env.dev, hu_same.to_experts(env.dev, exp_start, n_local),
+								   &u_scale_shared, false);
+		/* Fused SwiGLU & SiTU: IQ1_M with per-expert gs */
+		MetalExpertWeight mgu = attach_global_scale_3d(env.dev, hgu.to_experts(env.dev, exp_start, n_local),
+							       gu_scales + exp_start, true);
+		/* Down: Q4_1 with per-expert gs */
+		MetalExpertWeight md = attach_global_scale_3d(env.dev, hd.to_experts(env.dev, exp_start, n_local),
+							      d_scales + exp_start, true);
+		/* Unscaled up expert for mixed scaled/unscaled decode test */
+		MetalExpertWeight mu_noscale = hu.to_experts(env.dev, exp_start, n_local);
+		MetalExpertWeight none{};
+
+		REQUIRE_T(env.reg->supports_expert_weight(mg) && env.reg->supports_expert_weight(mu) &&
+			  env.reg->supports_expert_weight(mgu) && env.reg->supports_expert_weight(md),
+			  sp_blk, "2-plane expert weights supported");
+
+		id<MTLBuffer> x_buf   = new_buf(env.dev, x.data(), x.size() * sizeof(float));
+		id<MTLBuffer> eid_buf = new_buf(env.dev, ids.data(), ids.size() * sizeof(int32_t));
+		id<MTLBuffer> ew_buf  = new_buf(env.dev, wts.data(), wts.size() * sizeof(float));
+		id<MTLBuffer> ss_buf  = new_buf(env.dev, situ_scale.data(), situ_scale.size() * sizeof(float));
+		const uint32_t dec_tok = 4u;
+		const size_t n_act_dec = static_cast<size_t>(dec_tok) * top_k * DFF;
+		const size_t n_out_dec = static_cast<size_t>(dec_tok) * K;
+		id<MTLBuffer> act_buf = new_buf(env.dev, nullptr, (n_act_dec + kSentinelTail) * sizeof(float));
+		id<MTLBuffer> out_buf = new_buf(env.dev, nullptr, (n_out_dec + kSentinelTail) * sizeof(float));
+
+		/* Decode: generic mixed (scaled+unscaled, scaled+shared), separate same-type, fused SwiGLU, fused SiTU, down */
+		for (int mode = 0; mode < 5; mode++) {
+			std::memset([act_buf contents], 0, [act_buf length]);
+			fill_sentinel(out_buf);
+			int rc1 = -1, rc2 = -1, rc_run = -1;
+			const bool ok = gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+				if (mode == 0) {
+					rc1 = env.reg->encode_moe_gate_up(enc, x_buf, mg, mu_noscale, false, eid_buf,
+									  act_buf, dec_tok, top_k, K, DFF, exp_start, exp_end);
+				} else if (mode == 1) {
+					rc1 = env.reg->encode_moe_gate_up(enc, x_buf, mg, mu, false, eid_buf,
+									  act_buf, dec_tok, top_k, K, DFF, exp_start, exp_end);
+				} else if (mode == 2) {
+					rc1 = env.reg->encode_moe_gate_up(enc, x_buf, mg, mu_same, false, eid_buf,
+									  act_buf, dec_tok, top_k, K, DFF, exp_start, exp_end);
+				} else if (mode == 3) {
+					rc1 = env.reg->encode_moe_gate_up(enc, x_buf, mgu, none, true, eid_buf,
+									  act_buf, dec_tok, top_k, K, DFF, exp_start, exp_end);
+				} else {
+					rc1 = env.reg->encode_moe_gate_up_situ(enc, x_buf, mgu, ss_buf, eid_buf,
+									       act_buf, dec_tok, top_k, K, DFF,
+									       exp_start, exp_end, beta, lbeta);
+				}
+				if (rc1 != 0)
+					return rc1;
+				rc2 = env.reg->encode_moe_down(enc, act_buf, md, eid_buf, ew_buf, out_buf,
+							       dec_tok, top_k, DFF, K, exp_start, exp_end);
+				return rc2;
+			}, &rc_run);
+			REQUIRE_T(ok && rc_run == 0 && rc1 == 0 && rc2 == 0, sp_blk, "2-plane MoE decode completed");
+			std::vector<float> ref_act(n_act_dec, 0.0f);
+			std::vector<float> ref_out(n_out_dec, 0.0f);
+			for (uint32_t tk = 0u; tk < dec_tok * top_k; tk++) {
+				const int32_t eid = ids[tk];
+				if (eid < static_cast<int32_t>(exp_start) || eid >= static_cast<int32_t>(exp_end))
+					continue;
+				const uint32_t e = static_cast<uint32_t>(eid);
+				const float *xt = x.data() + static_cast<size_t>(tk / top_k) * K;
+				float *act = ref_act.data() + static_cast<size_t>(tk) * DFF;
+				for (uint32_t r = 0u; r < DFF; r++) {
+					const float *grow = (mode <= 2) ? hg.row(r, e) : hgu.row(r, e);
+					const float *urow = (mode <= 1) ? hu.row(r, e)
+							  : (mode == 2) ? hu_same.row(r, e)
+									: hgu.row(DFF + r, e);
+					const float gs = (mode <= 2) ? g_scales[e] : gu_scales[e];
+					const float us = (mode == 0) ? 1.0f
+							 : (mode <= 2) ? u_scale_shared
+								       : gu_scales[e];
+					const float g = static_cast<float>(dot_ref(grow, xt, K)) * gs;
+					const float u = static_cast<float>(dot_ref(urow, xt, K)) * us;
+					act[r] = (mode == 4) ? situ_ref(g * situ_scale[e], u * situ_scale[e], beta, lbeta)
+							     : silu_ref(g) * u;
+				}
+				for (uint32_t r = 0u; r < K; r++)
+					ref_out[static_cast<size_t>(tk / top_k) * K + r] +=
+						wts[tk] * (static_cast<float>(dot_ref(hd.row(r, e), act, DFF)) * d_scales[e]);
+			}
+			const Err ea = compare(static_cast<const float *>([act_buf contents]), ref_act.data(), n_act_dec);
+			const Err eo = compare(static_cast<const float *>([out_buf contents]), ref_out.data(), n_out_dec);
+			REQUIRE_T(within(ea, false) && within(eo, false), sp_blk, "2-plane MoE decode matches CPU");
+		}
+
+		/* Grouped MoE prefill (MMA + MPP): separate SwiGLU, fused SwiGLU, fused SiTU, down */
+		for (const GroupedPath &gp : grouped_paths(env.have_mpp)) {
+			MoeGroupCpuResult g;
+			REQUIRE_T(moe_group_tokens_cpu(ids.data(), n_tokens, top_k, exp_start, exp_end, gp.tile_m, g) == 0,
+				  sp_blk, "2-plane grouped host oracle");
+			const uint32_t rows = g.total_routed;
+			std::vector<float> sx(static_cast<size_t>(rows) * K);
+			for (uint32_t le = 0u; le < n_local; le++) {
+				for (uint32_t i = g.expert_offsets[le]; i < g.expert_offsets[le + 1u]; i++) {
+					const uint32_t orig_t = g.sorted_tok_idx[i] / top_k;
+					std::memcpy(sx.data() + static_cast<size_t>(i) * K,
+						    x.data() + static_cast<size_t>(orig_t) * K, K * sizeof(float));
+				}
+			}
+			std::vector<MetalMoeTileDesc> tiles(g.tile_map.size());
+			std::memcpy(tiles.data(), g.tile_map.data(), tiles.size() * sizeof(MetalMoeTileDesc));
+			MetalMoeIndirectArgs ia{};
+			ia.gate_up[0] = (DFF + METAL_MATMUL_BN - 1u) / METAL_MATMUL_BN;
+			ia.gate_up[1] = static_cast<uint32_t>(tiles.size());
+			ia.gate_up[2] = 1u;
+			ia.down[0]    = (K + METAL_MATMUL_BN - 1u) / METAL_MATMUL_BN;
+			ia.down[1]    = static_cast<uint32_t>(tiles.size());
+			ia.down[2]    = 1u;
+
+			id<MTLBuffer> sx_buf   = new_buf(env.dev, sx.data(), sx.size() * sizeof(float));
+			id<MTLBuffer> tm_buf   = new_buf(env.dev, tiles.data(), tiles.size() * sizeof(MetalMoeTileDesc));
+			id<MTLBuffer> ia_buf   = new_buf(env.dev, &ia, sizeof(ia));
+			id<MTLBuffer> gact_buf = new_buf(env.dev, nullptr, (static_cast<size_t>(rows) * DFF + kSentinelTail) * sizeof(float));
+			id<MTLBuffer> gout_buf = new_buf(env.dev, nullptr, (static_cast<size_t>(rows) * K + kSentinelTail) * sizeof(float));
+
+			for (int mode = 0; mode < 3; mode++) {
+				fill_sentinel(gact_buf);
+				int rc = -1;
+				const bool ok = gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+					if (mode == 2)
+						return env.reg->encode_moe_grouped_gate_up_situ(
+							enc, sx_buf, mgu, ss_buf, tm_buf, ia_buf, gact_buf,
+							K, DFF, exp_start, beta, lbeta, gp.path);
+					return env.reg->encode_moe_grouped_gate_up(
+						enc, sx_buf, mode == 1 ? mgu : mg, mode == 1 ? none : mu_same,
+						mode == 1, tm_buf, ia_buf, gact_buf, K, DFF, gp.path);
+				}, &rc);
+				REQUIRE_T(ok && rc == 0, sp_blk, "2-plane grouped gate_up completed");
+				std::vector<float> ref_gact(static_cast<size_t>(rows) * DFF);
+				for (uint32_t le = 0u; le < n_local; le++) {
+					const uint32_t e = exp_start + le;
+					for (uint32_t i = g.expert_offsets[le]; i < g.expert_offsets[le + 1u]; i++) {
+						const float *xi = sx.data() + static_cast<size_t>(i) * K;
+						for (uint32_t c = 0u; c < DFF; c++) {
+							const float *grow = (mode == 0) ? hg.row(c, e) : hgu.row(c, e);
+							const float *urow = (mode == 0) ? hu_same.row(c, e) : hgu.row(DFF + c, e);
+							const float gs = (mode == 0) ? g_scales[e] : gu_scales[e];
+							const float us = (mode == 0) ? u_scale_shared : gu_scales[e];
+							const float gv = static_cast<float>(dot_ref(grow, xi, K)) * gs;
+							const float uv = static_cast<float>(dot_ref(urow, xi, K)) * us;
+							ref_gact[static_cast<size_t>(i) * DFF + c] =
+								(mode == 2) ? situ_ref(gv * situ_scale[e], uv * situ_scale[e], beta, lbeta)
+									    : silu_ref(gv) * uv;
+						}
+					}
+				}
+				const Err e_gu = compare(static_cast<const float *>([gact_buf contents]),
+							 ref_gact.data(), ref_gact.size());
+				REQUIRE_T(within(e_gu, true), sp_blk, "2-plane grouped gate_up matches CPU");
+
+				if (mode == 0) {
+					const std::vector<float> act_dn =
+						random_floats(rng, static_cast<size_t>(rows) * DFF, 1.0f);
+					id<MTLBuffer> act_dn_buf =
+						new_buf(env.dev, act_dn.data(), act_dn.size() * sizeof(float));
+					fill_sentinel(gout_buf);
+					int rc_dn = -1;
+					const bool ok_dn = gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+						return env.reg->encode_moe_grouped_down(enc, act_dn_buf, md, tm_buf, ia_buf,
+											  gout_buf, DFF, K, gp.path);
+					}, &rc_dn);
+					REQUIRE_T(ok_dn && rc_dn == 0, sp_blk, "2-plane grouped down completed");
+					std::vector<float> ref_gout(static_cast<size_t>(rows) * K);
+					for (uint32_t le = 0u; le < n_local; le++) {
+						const uint32_t e = exp_start + le;
+						for (uint32_t i = g.expert_offsets[le]; i < g.expert_offsets[le + 1u]; i++) {
+							const float *ai = act_dn.data() + static_cast<size_t>(i) * DFF;
+							for (uint32_t c = 0u; c < K; c++)
+								ref_gout[static_cast<size_t>(i) * K + c] =
+									static_cast<float>(dot_ref(hd.row(c, e), ai, DFF)) * d_scales[e];
+						}
+					}
+					const Err e_dn = compare(static_cast<const float *>([gout_buf contents]),
+								 ref_gout.data(), ref_gout.size());
+					REQUIRE_T(within(e_dn, true), sp_blk, "2-plane grouped down matches CPU");
+					[act_dn_buf release];
+				}
+			}
+			/* Mixed-type grouped veto and zero-expert / nil-scale guard */
+			{
+				int rc_veto = 0;
+				gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+					return env.reg->encode_moe_grouped_gate_up(
+						enc, sx_buf, mg, mu, false, tm_buf, ia_buf, gact_buf,
+						K, DFF, gp.path);
+				}, &rc_veto);
+				REQUIRE_T(rc_veto == -ENOTSUP, sp_blk, "2-plane mixed-type grouped gate_up returns -ENOTSUP");
+
+				MetalExpertWeight bad_gu = mg;
+				bad_gu.n_experts = 0u;
+				bad_gu.bufs[1]   = nil;
+				int rc_bad_gu = 0;
+				gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+					return env.reg->encode_moe_grouped_gate_up(
+						enc, sx_buf, bad_gu, mu_same, false, tm_buf, ia_buf, gact_buf,
+						K, DFF, gp.path);
+				}, &rc_bad_gu);
+				REQUIRE_T(rc_bad_gu == -EINVAL, sp_blk, "grouped gate_up rejects n_experts == 0 / nil scale plane");
+
+				MetalExpertWeight bad_dn = md;
+				bad_dn.n_experts = 0u;
+				bad_dn.bufs[1]   = nil;
+				int rc_bad_dn = 0;
+				gpu_run(env.queue, [&](id<MTLComputeCommandEncoder> enc) {
+					return env.reg->encode_moe_grouped_down(
+						enc, gact_buf, bad_dn, tm_buf, ia_buf, gout_buf,
+						DFF, K, gp.path);
+				}, &rc_bad_dn);
+				REQUIRE_T(rc_bad_dn == -EINVAL, sp_blk, "grouped down rejects n_experts == 0 / nil scale plane");
+			}
+			[sx_buf release];
+			[tm_buf release];
+			[ia_buf release];
+			[gact_buf release];
+			[gout_buf release];
+		}
+
+		[x_buf release];
+		[eid_buf release];
+		[ew_buf release];
+		[ss_buf release];
+		[act_buf release];
+		[out_buf release];
+		mg.release();
+		mu.release();
+		mu_same.release();
+		mu_noscale.release();
+		mgu.release();
+		md.release();
+	}
+
+	std::printf("[PASS] GGML 2-plane global scale parity (embed, dense Scalar/MMA%s, MoE decode + grouped shared/per-expert)\n",
+		    env.have_mpp ? "/MPP" : "");
+}
+
 /* ------------------------------- library setup ------------------------------- */
 
 std::string executable_dir()
@@ -1086,6 +1530,7 @@ void run_low_bit_parity(id<MTLDevice> dev)
 				test_moe_grouped_down(env, sp);
 			}
 			test_moe_mixed_types(env);
+			test_global_scale_parity(env);
 			/* Live Metal parity for MLX Affine across all 18 (bits, group_size) variants */
 			auto run_mlx_parity = [&]() {
 				struct MlxQuantSpec {
@@ -1837,11 +2282,72 @@ int main()
 			wb_lb.planes[0].row_bytes = static_cast<uint32_t>(ggml_row_nbytes(sp.type, 512u));
 			CHECK(reg.validate_bundle(wb_lb, 512u, 16u, false) == 0, sp.name);
 			CHECK(reg.validate_bundle(wb_lb, 512u, 16u, true) == 0, sp.name);
-			CHECK(reg.validate_bundle(wb_lb, 384u, 16u, false) == -EINVAL,
-			      "low-bit GGML rejects K % 256 != 0");
+			const uint32_t bad_k = static_cast<uint32_t>(512u - ggml_block_size(sp.type) / 2u);
+			CHECK(reg.validate_bundle(wb_lb, bad_k, 16u, false) == -EINVAL,
+			      "GGML rejects K not divisible by block size");
 			wb_lb.planes[0].row_bytes -= 1u;
 			CHECK(reg.validate_bundle(wb_lb, 512u, 16u, false) == -EINVAL,
 			      "low-bit GGML rejects a row_bytes shorter than the K/256 super-blocks");
+		}
+
+		/* 2-plane global scale validation (2D + 3D shared/per-expert + negative guards) */
+		{
+			WeightBundle wb_gs{};
+			wb_gs.format                  = WeightFormat::GgmlBlock;
+			wb_gs.ggml_type               = GgmlType::Q4_1;
+			wb_gs.n_planes                = 2u;
+			wb_gs.format_flags            = kGgmlFlagHasGlobalScale;
+			wb_gs.materialized            = false;
+			wb_gs.planes[0].dtype         = PlaneDtype::RawBlock;
+			wb_gs.planes[0].layout        = PlaneLayout::RowMajor;
+			wb_gs.planes[0].row_bytes     = static_cast<uint32_t>(ggml_row_nbytes(GgmlType::Q4_1, 256u));
+			wb_gs.planes[1].dtype         = PlaneDtype::F32;
+			wb_gs.planes[1].layout        = PlaneLayout::InputVec;
+			wb_gs.planes[1].row_bytes     = 0u;
+			wb_gs.planes[1].nbytes        = 4u;
+			wb_gs.planes[1].expert_stride = 0u;
+			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, false) == 0, "valid 2D 2-plane GgmlBlock");
+			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, true) == 0, "valid 3D shared 2-plane GgmlBlock");
+			wb_gs.planes[1].expert_stride = 4u;
+			wb_gs.planes[1].nbytes        = 16u;
+			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, true) == 0, "valid 3D per-expert 2-plane GgmlBlock");
+			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, false) == -EINVAL, "2D rejects non-zero scale expert_stride");
+			wb_gs.planes[1].expert_stride = 0u;
+			wb_gs.planes[1].nbytes        = 8u;
+			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, false) == -EINVAL, "2D rejects scale nbytes != 4");
+			wb_gs.planes[1].nbytes        = 4u;
+			wb_gs.planes[1].dtype         = PlaneDtype::F16;
+			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, false) == -EINVAL, "rejects non-F32 scale plane");
+			wb_gs.planes[1].dtype         = PlaneDtype::F32;
+			wb_gs.planes[1].layout        = PlaneLayout::RowMajor;
+			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, false) == -EINVAL, "rejects non-InputVec scale plane");
+			wb_gs.planes[1].layout        = PlaneLayout::InputVec;
+			wb_gs.n_planes                = 1u;
+			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, false) == -EINVAL, "kGgmlFlagHasGlobalScale requires 2 planes");
+			wb_gs.n_planes                = 2u;
+			wb_gs.format_flags            = 0u;
+			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, false) == -EINVAL, "flag=0 requires 1 plane");
+			wb_gs.format_flags            = kGgmlFlagHasGlobalScale | (1u << 7);
+			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, false) == -EINVAL, "rejects unknown format_flags");
+			wb_gs.format_flags            = kGgmlFlagHasGlobalScale;
+			wb_gs.materialized            = true;
+			wb_gs.planes[1].data          = nullptr;
+			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, false) == -EINVAL,
+			      "materialized 2-plane rejects null scale data");
+			const float valid_scale = 0.25f;
+			wb_gs.planes[1].data    = reinterpret_cast<const uint8_t *>(&valid_scale);
+			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, false) == 0,
+			      "materialized 2-plane accepts finite scale");
+			const float nan_scale = std::numeric_limits<float>::quiet_NaN();
+			wb_gs.planes[1].data  = reinterpret_cast<const uint8_t *>(&nan_scale);
+			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, false) == -EINVAL,
+			      "materialized 2-plane rejects NaN scale");
+			const float exp_scales[4] = {1.0f, 2.0f, std::numeric_limits<float>::infinity(), 4.0f};
+			wb_gs.planes[1].expert_stride = 4u;
+			wb_gs.planes[1].nbytes        = sizeof(exp_scales);
+			wb_gs.planes[1].data          = reinterpret_cast<const uint8_t *>(exp_scales);
+			CHECK(reg.validate_bundle(wb_gs, 256u, 16u, true) == -EINVAL,
+			      "materialized 3D per-expert rejects Inf scale");
 		}
 
 		/* Validate all 18 MLX Affine (bits, group_size) variants + negative rejections */
