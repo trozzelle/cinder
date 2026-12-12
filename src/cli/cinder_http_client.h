@@ -65,6 +65,9 @@ struct ManagedServeConfig {
 	const volatile sig_atomic_t *cancel_flag         = nullptr;
 	/* Optional override for the executable path (defaults to find_libexec_binary(paths, "cinder-serve")). */
 	std::string                  server_bin_override;
+	/* When true, place the child cinder-serve process in its own process group (setpgid(0,0))
+	 * so interactive terminal SIGINT (Ctrl-C) does not terminate the managed server. */
+	bool                         isolate_process_group = false;
 };
 
 class ManagedServeProcess {

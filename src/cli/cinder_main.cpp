@@ -10,6 +10,7 @@
 #include "cli/cinder_chat.h"
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_doctor.h"
+#include "cli/cinder_launch.h"
 #include "cli/cinder_models.h"
 #include "cli/cinder_paths.h"
 #include "cli/cinder_router.h"
@@ -41,6 +42,7 @@ void print_usage()
 		"  chat    <MODEL|--url U> ...   Interactive streaming chat (managed server or --url)\n"
 		"  infer   [MODEL] [flags...]    Run single-shot / parity CLI inference\n"
 		"  bench   <MODEL|--url U> ...   Benchmark prefill/decode throughput across modes & lengths\n"
+		"  launch  <agent> [MODEL] ...   Launch Claude Code, Codex, OpenCode, Pi, or OMP against Cinder\n"
 		"  scope   <subcmd> [...]        Cinder Scope: status, switch, traces, experts, import, concept, jlens, jobs\n"
 		"\n"
 		"Models:\n"
@@ -317,6 +319,8 @@ int main(int argc, char **argv)
 		return cmd_engine_passthrough(paths, "cinder-infer", sub_args);
 	if (cmd == "bench")
 		return cmd_bench(paths, sub_args);
+	if (cmd == "launch")
+		return cmd_launch(paths, sub_args);
 	if (cmd == "scope")
 		return cmd_scope(paths, sub_args);
 	if (cmd == "pull")

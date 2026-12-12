@@ -123,6 +123,35 @@ cinder bench /path/to/model --mode single-hip -p 512 -n 128 -- --head-screen on 
 - **Metrics & concurrency:** In `serve` mode, `Decode (tok/s)` measures per-request inter-token decode rate after TTFT while `Agg (tok/s)` (`agg_decode_tok_s`) measures end-to-end generated tokens over batch wall time (including prefill); in `infer` mode, `Agg (tok/s)` mirrors `Decode (tok/s)`. Mixed `-c` sweeps size the managed server's batch slots and queue for `max(c)` across the sweep.
 - **Baseline comparison:** `--baseline <prev.json>` matches rows on `(mode, kv_type, prompt_tokens, gen_tokens, concurrency, warm_prefix)` and displays percentage deltas (`dPP`, `dTG`).
 
+## Coding-Agent Launchers (`launch`)
+
+`cinder launch` configures and launches coding agents against a local or remote Cinder server without modifying global agent config files (`~/.claude`, `~/.codex`, `~/.config/opencode`, `~/.pi`, `~/.omp`).
+
+By default it uses **smart attach-first** discovery: if a local `cinder serve` or `cinder serve --router` is already listening on `http://127.0.0.1:18080` and serves the requested model (or no model was passed), it attaches directly; otherwise, when `<MODEL>` is supplied, it spawns an ephemeral `cinder-serve` for the session and shuts it down cleanly when the agent exits.
+
+```sh
+# Attach to a running `cinder serve` / `cinder serve --router` on 127.0.0.1:18080
+cinder launch claude
+cinder launch codex coder
+cinder launch opencode --url http://127.0.0.1:18080 --model coder
+cinder launch pi --url http://127.0.0.1:18080
+cinder launch omp --url http://127.0.0.1:18080
+
+# Auto-spawn a temporary managed server for a local or cached model
+cinder launch claude mlx-community/Qwen3-8B-4bit --mode single-metal -- -p "Summarize this repo"
+
+# Print POSIX shell exports for eval, or wrap any custom command
+eval "$(cinder launch env --url http://127.0.0.1:18080)"
+cinder launch exec --url http://127.0.0.1:18080 -- python3 my_agent.py
+
+# Preview resolved URL, model, env vars, and argv without spawning
+cinder launch codex --url http://127.0.0.1:18080 --model coder --dry-run
+```
+
+- **Targets:** `claude` (Anthropic `/v1/messages`, scrubbing inherited Bedrock/Vertex/Foundry override vars), `codex` (OpenAI `/v1/responses`), `opencode` (ephemeral `OPENCODE_CONFIG_CONTENT` provider), `pi` / `omp` (ephemeral `-e <temp-dir>/cinder-provider.js` extension registering provider `"cinder"` via env-referenced `OPENAI_API_KEY`, keeping user settings, extensions, profiles, and session history intact), `env`, and `exec`.
+- **Flags:** `--url`, `-m/--model`, `--api-key` (default `$CINDER_API_KEY`), `--managed`, `--mode`, `--kv-type`, `--context-len`, `--serve-arg`, `--startup-timeout`, `--print-env` (unsupported with `pi`/`omp`, which require an ephemeral `-e` extension file), `--dry-run` (redacts non-placeholder API keys), `--no-pull`, and `-- <agent args...>`.
+- **Exit codes:** `0` on success, `1` on runtime/probe/server failure, `2` on invalid arguments or unsupported `--print-env` combinations, `127` when the target binary is not found or fails to exec, and `128 + signal` when terminated by a signal.
+
 ## Diagnostics (`doctor`)
 
 ```sh
