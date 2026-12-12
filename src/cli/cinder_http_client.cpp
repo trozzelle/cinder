@@ -940,15 +940,18 @@ int http_post_sse(const std::string &url,
 
 	out_status = hdrs.status;
 	if (hdrs.status < 200 || hdrs.status >= 300) {
-		std::string err_body = leftover.substr(0u, 4096u);
-		if (err_body.size() < 4096u) {
+		const size_t cap = hdrs.has_content_length
+					   ? std::min<size_t>(4096u, hdrs.content_length)
+					   : 4096u;
+		std::string err_body = leftover.substr(0u, cap);
+		if (err_body.size() < cap) {
 			const auto err_deadline = std::min(deadline, Clock::now() + std::chrono::milliseconds(1000));
 			char ebuf[1024];
-			while (err_body.size() < 4096u) {
+			while (err_body.size() < cap) {
 				std::string ignore;
 				if (poll_fd_until(sock.fd, POLLIN, err_deadline, opts.cancel_flag, &ignore) != 0)
 					break;
-				const ssize_t n = ::recv(sock.fd, ebuf, std::min(sizeof(ebuf), 4096u - err_body.size()), 0);
+				const ssize_t n = ::recv(sock.fd, ebuf, std::min(sizeof(ebuf), cap - err_body.size()), 0);
 				if (n <= 0)
 					break;
 				err_body.append(ebuf, static_cast<size_t>(n));
@@ -1117,12 +1120,19 @@ int ManagedServeProcess::start(const InstallPaths &paths,
 			/* Strip CINDER_API_KEY so an ephemeral loopback managed server never mismatches a remote key. */
 			if (kv.rfind("CINDER_API_KEY=", 0u) == 0u)
 				continue;
-			if (kv.rfind("CINDER_HIP_LIB=", 0u) == 0u && kv.size() > 15u)
+			if (kv.rfind("CINDER_HIP_LIB=", 0u) == 0u) {
+				if (kv.size() == 15u)
+					continue;
 				has_hip_lib = true;
-			else if (kv.rfind("CINDER_HSACO=", 0u) == 0u && kv.size() > 13u)
+			} else if (kv.rfind("CINDER_HSACO=", 0u) == 0u) {
+				if (kv.size() == 13u)
+					continue;
 				has_hsaco = true;
-			else if (kv.rfind("MACRDNA_SOCKET=", 0u) == 0u && kv.size() > 15u)
+			} else if (kv.rfind("MACRDNA_SOCKET=", 0u) == 0u) {
+				if (kv.size() == 15u)
+					continue;
 				has_sock = true;
+			}
 			env_strs.emplace_back(kv);
 		}
 	}

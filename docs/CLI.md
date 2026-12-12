@@ -119,6 +119,7 @@ cinder bench /path/to/model --mode single-hip -p 512 -n 128 -- --head-screen on 
 ```
 
 - **Output formats:** `--format md` (aligned Markdown table, default), `--format json` (`cinder.bench/v1` schema with mean/stddev/p50/p95/min/max and host/GPU telemetry), and `--format csv`. Pass `-o <path>` to write the formatted report to a file in addition to stdout.
+- **Metrics & concurrency:** In `serve` mode, `Decode (tok/s)` measures per-request inter-token decode rate after TTFT while `Agg (tok/s)` (`agg_decode_tok_s`) measures end-to-end generated tokens over batch wall time (including prefill); in `infer` mode, `Agg (tok/s)` mirrors `Decode (tok/s)`. Mixed `-c` sweeps size the managed server's batch slots and queue for `max(c)` across the sweep.
 - **Baseline comparison:** `--baseline <prev.json>` matches rows on `(mode, kv_type, prompt_tokens, gen_tokens, concurrency, warm_prefix)` and displays percentage deltas (`dPP`, `dTG`).
 
 ## Diagnostics (`doctor`)

@@ -1308,10 +1308,10 @@ std::string format_bench_json(const BenchReport &report)
 			item["infer_metrics"]   = std::move(im);
 		}
 		if (r.baseline.matched) {
-			JsonValue bd       = JsonValue::make_object();
-			bd["prefill_pct"]  = r.baseline.prefill_pct;
-			bd["decode_pct"]   = r.baseline.decode_pct;
-			bd["ttft_pct"]     = r.baseline.ttft_pct;
+			JsonValue bd      = JsonValue::make_object();
+			bd["prefill_pct"] = r.baseline.has_prefill ? JsonValue(r.baseline.prefill_pct) : JsonValue(nullptr);
+			bd["decode_pct"]  = r.baseline.has_decode  ? JsonValue(r.baseline.decode_pct)  : JsonValue(nullptr);
+			bd["ttft_pct"]    = r.baseline.has_ttft    ? JsonValue(r.baseline.ttft_pct)    : JsonValue(nullptr);
 			item["baseline_delta"] = std::move(bd);
 		}
 		item["status"] = r.status;
@@ -1525,9 +1525,9 @@ std::string format_bench_csv(const BenchReport &report)
 		    << (r.has_infer_metrics ? fmt_fixed(r.handoff_us.mean, 3) : "") << ","
 		    << (r.has_infer_metrics ? fmt_fixed(r.state_transfer_ms.mean, 3) : "") << ","
 		    << (r.has_infer_metrics ? fmt_fixed(r.spec_accept_rate.mean, 4) : "") << ","
-		    << (r.baseline.matched ? fmt_fixed(r.baseline.prefill_pct, 2) : "") << ","
-		    << (r.baseline.matched ? fmt_fixed(r.baseline.decode_pct, 2) : "") << ","
-		    << (r.baseline.matched ? fmt_fixed(r.baseline.ttft_pct, 2) : "") << ","
+		    << (r.baseline.has_prefill ? fmt_fixed(r.baseline.prefill_pct, 2) : "") << ","
+		    << (r.baseline.has_decode  ? fmt_fixed(r.baseline.decode_pct, 2)  : "") << ","
+		    << (r.baseline.has_ttft    ? fmt_fixed(r.baseline.ttft_pct, 2)    : "") << ","
 		    << csv_escape(r.status) << ","
 		    << csv_escape(r.error) << "\n";
 	}
@@ -1700,6 +1700,10 @@ public:
 			serve_args.push_back("--max-batch-size");
 			serve_args.push_back(std::to_string(std::min<uint32_t>(16u, max_concurrency)));
 		}
+		if (max_concurrency > 16u) {
+			serve_args.push_back("--max-queue");
+			serve_args.push_back(std::to_string(max_concurrency));
+		}
 		for (const auto &a : opts_.extra_args)
 			serve_args.push_back(a);
 
@@ -1748,14 +1752,25 @@ public:
 		const uint32_t conc = std::max<uint32_t>(1u, req.concurrency);
 		out.requests.resize(conc);
 
+		auto attach_managed_log = [&](std::string *e) {
+			if (!e || attach_mode_)
+				return;
+			const std::string tail = trim_ws(proc_.read_log_tail(512u));
+			if (!tail.empty())
+				*e += " (server log: " + tail + ")";
+		};
+
 		if (conc == 1u) {
 			const std::string prompt = req.prompts.empty() ? std::string("Hello") : req.prompts[0];
 			const auto t0 = BenchClock::now();
 			const int rc = run_one_request(req.model_id, prompt, req.target_prompt_tokens,
 						       req.target_gen_tokens, req.seed, out.requests[0], err);
 			const auto t1 = BenchClock::now();
-			if (rc != 0)
+			if (rc != 0) {
+				if (rc != -ECANCELED)
+					attach_managed_log(err);
 				return rc;
+			}
 			out.wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 			out.agg_decode_tok_s = (out.wall_ms > 0.0 && out.requests[0].gen_tokens > 0u)
 						       ? (static_cast<double>(out.requests[0].gen_tokens) /
@@ -1814,6 +1829,7 @@ public:
 		for (uint32_t w = 0u; w < conc; ++w) {
 			if (rcs[w] != 0) {
 				set_err(err, errs[w].empty() ? "concurrent request failed" : errs[w]);
+				attach_managed_log(err);
 				return rcs[w];
 			}
 		}
@@ -2039,12 +2055,19 @@ std::vector<std::string> build_engine_child_env(const InstallPaths &paths)
 	if (environ != nullptr) {
 		for (char **ep = environ; *ep != nullptr; ++ep) {
 			const std::string_view kv(*ep);
-			if (kv.rfind("CINDER_HIP_LIB=", 0u) == 0u && kv.size() > 15u)
+			if (kv.rfind("CINDER_HIP_LIB=", 0u) == 0u) {
+				if (kv.size() == 15u)
+					continue;
 				has_hip_lib = true;
-			else if (kv.rfind("CINDER_HSACO=", 0u) == 0u && kv.size() > 13u)
+			} else if (kv.rfind("CINDER_HSACO=", 0u) == 0u) {
+				if (kv.size() == 13u)
+					continue;
 				has_hsaco = true;
-			else if (kv.rfind("MACRDNA_SOCKET=", 0u) == 0u && kv.size() > 15u)
+			} else if (kv.rfind("MACRDNA_SOCKET=", 0u) == 0u) {
+				if (kv.size() == 15u)
+					continue;
 				has_sock = true;
+			}
 			env_strs.emplace_back(kv);
 		}
 	}

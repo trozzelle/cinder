@@ -691,31 +691,101 @@ void test_iteration_failure_recovery_error_diagnostics_and_csv_escaping()
 
 void test_serve_bench_driver_sse_error_and_empty_stream()
 {
-	MultiConnMockServer srv([&](int cfd, const std::string &req) {
-		if (req.rfind("GET /v1/models ", 0u) == 0u) {
-			send_http(cfd, 200, "application/json", R"({"object":"list","data":[{"id":"err-m"}]})");
-		} else if (req.rfind("POST /v1/completions ", 0u) == 0u) {
-			const std::string sse =
-				"data: {\"error\":{\"message\":\"context overflow\"}}\n\n"
-				"data: [DONE]\n\n";
-			send_http(cfd, 200, "text/event-stream", sse);
-		} else {
-			send_http(cfd, 404, "application/json", R"({"error":"not found"})");
-		}
-	});
+	/* 1. In-stream JSON error object under HTTP 200. */
+	{
+		MultiConnMockServer srv([&](int cfd, const std::string &req) {
+			if (req.rfind("GET /v1/models ", 0u) == 0u) {
+				send_http(cfd, 200, "application/json", R"({"object":"list","data":[{"id":"err-m"}]})");
+			} else if (req.rfind("POST /v1/completions ", 0u) == 0u) {
+				const std::string sse =
+					"data: {\"error\":{\"message\":\"context overflow\"}}\n\n"
+					"data: [DONE]\n\n";
+				send_http(cfd, 200, "text/event-stream", sse);
+			} else {
+				send_http(cfd, 404, "application/json", R"({"error":"not found"})");
+			}
+		});
 
-	BenchOptions opts;
-	std::string err;
-	assert(parse_bench_args({"--url", srv.base_url(), "-p", "32", "-n", "8", "--warmup", "0", "-r", "1"},
-				opts, err) == 0);
-	InstallPaths paths;
-	volatile sig_atomic_t cancel = 0;
-	auto driver = create_serve_bench_driver(paths, opts, "", &cancel);
-	BenchReport report;
-	assert(run_benchmark_suite(opts, *driver, nullptr, &cancel, nullptr, report) == 1);
-	assert(report.results.size() == 1u);
-	assert(report.results[0].status == "error");
-	assert(report.results[0].error.find("context overflow") != std::string::npos);
+		BenchOptions opts;
+		std::string err;
+		assert(parse_bench_args({"--url", srv.base_url(), "-p", "32", "-n", "8", "--warmup", "0", "-r", "1"},
+					opts, err) == 0);
+		InstallPaths paths;
+		volatile sig_atomic_t cancel = 0;
+		auto driver = create_serve_bench_driver(paths, opts, "", &cancel);
+		BenchReport report;
+		assert(run_benchmark_suite(opts, *driver, nullptr, &cancel, nullptr, report) == 1);
+		assert(report.results.size() == 1u);
+		assert(report.results[0].status == "error");
+		assert(report.results[0].error.find("context overflow") != std::string::npos);
+	}
+
+	/* 2. Empty SSE stream ([DONE] with zero generated tokens) -> error. */
+	{
+		MultiConnMockServer srv([&](int cfd, const std::string &req) {
+			if (req.rfind("GET /v1/models ", 0u) == 0u) {
+				send_http(cfd, 200, "application/json", R"({"object":"list","data":[{"id":"empty-m"}]})");
+			} else if (req.rfind("POST /v1/completions ", 0u) == 0u) {
+				send_http(cfd, 200, "text/event-stream", "data: [DONE]\n\n");
+			} else {
+				send_http(cfd, 404, "application/json", R"({"error":"not found"})");
+			}
+		});
+
+		BenchOptions opts;
+		std::string err;
+		assert(parse_bench_args({"--url", srv.base_url(), "-p", "32", "-n", "8", "--warmup", "0", "-r", "1"},
+					opts, err) == 0);
+		InstallPaths paths;
+		volatile sig_atomic_t cancel = 0;
+		auto driver = create_serve_bench_driver(paths, opts, "", &cancel);
+		BenchReport report;
+		assert(run_benchmark_suite(opts, *driver, nullptr, &cancel, nullptr, report) == 1);
+		assert(report.results.size() == 1u);
+		assert(report.results[0].status == "error");
+		assert(report.results[0].error.find("no generated tokens") != std::string::npos);
+	}
+
+	/* 3. Managed server receives --max-queue N when -c > 16. */
+	{
+		char arg_log[] = "/tmp/cinder_bench_argv_XXXXXX";
+		const int afd = ::mkstemp(arg_log);
+		assert(afd >= 0);
+		::close(afd);
+
+		char fake_srv[] = "/tmp/cinder_fake_serve_q_XXXXXX";
+		const int sfd = ::mkstemp(fake_srv);
+		assert(sfd >= 0);
+		const std::string script =
+			"#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + std::string(arg_log) + "'\nexit 3\n";
+		assert(::write(sfd, script.data(), script.size()) == static_cast<ssize_t>(script.size()));
+		::close(sfd);
+		assert(::chmod(fake_srv, 0755) == 0);
+
+		BenchOptions opts;
+		std::string err;
+		assert(parse_bench_args({"fake.gguf", "--mode", "single-metal", "-c", "1,24", "--warmup", "0", "-r", "1"},
+					opts, err) == 0);
+		InstallPaths paths;
+		volatile sig_atomic_t cancel = 0;
+		auto driver = create_serve_bench_driver(paths, opts, "fake.gguf", &cancel, fake_srv);
+		BenchCellContext ctx;
+		std::string perr;
+		const int prc = driver->prepare_cell("single-metal", "f16", 24u, 2048u, ctx, &perr);
+		assert(prc != 0);
+
+		FILE *f = std::fopen(arg_log, "r");
+		assert(f != nullptr);
+		std::string dumped;
+		char b[256];
+		while (std::fgets(b, sizeof(b), f) != nullptr)
+			dumped += b;
+		std::fclose(f);
+		::unlink(arg_log);
+		::unlink(fake_srv);
+		assert(dumped.find("--max-batch-size\n16\n") != std::string::npos);
+		assert(dumped.find("--max-queue\n24\n") != std::string::npos);
+	}
 }
 
 } /* namespace */
