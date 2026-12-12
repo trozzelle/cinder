@@ -764,8 +764,8 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 			if (has_full_attention_layers(cfg)) {
 				/* Split-K FlashDecoding scratch (splitk_o_buf_ + splitk_ml_buf_) */
 				const uint64_t n_slots = static_cast<uint64_t>(effective_batch_slots(opts));
-				constexpr uint64_t kMaxSplitK = 32ull;
-				bytes += n_slots * static_cast<uint64_t>(cfg.n_heads) * kMaxSplitK *
+				constexpr uint64_t kMaxGqaSplitK = 64ull;
+				bytes += n_slots * static_cast<uint64_t>(cfg.n_heads) * kMaxGqaSplitK *
 					 (static_cast<uint64_t>(cfg.head_dim) + 2ull) * sizeof(float);
 			}
 		}
@@ -845,12 +845,23 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 
 /* Two-stage scaling: 0.875 * GiB gives 28.0 for 32 GiB; resolve_hip_budget_bytes then applies its 0.90 * 1e9
  * usable share, preserving the exact legacy 32 GiB split. */
-constexpr float  kHipFallbackBudgetGb = 28.0f;
+/* Share of the reported HIP VRAM an auto budget claims, and the budget used when the runtime reports none. */
+constexpr double kHipAutoBudgetShare   = 0.875;
+constexpr float  kHipFallbackBudgetGb  = 28.0f;
+constexpr float  kCudaFallbackBudgetGb = 21.0f;
 
 /* HIP VRAM reported by `b` when `choice` selects HIP; 0 otherwise or when the runtime cannot say. */
 uint64_t hip_total_vram_bytes(GpuChoice choice, const ComputeBackend *b)
 {
 	return (choice == GpuChoice::Hip && b) ? b->total_vram_bytes() : 0u;
+}
+
+/* Discrete GPU VRAM reported by `b` when `choice` selects HIP or CUDA; 0 otherwise. */
+uint64_t discrete_total_vram_bytes(GpuChoice choice, const ComputeBackend *b)
+{
+	return ((choice == GpuChoice::Hip || choice == GpuChoice::Cuda) && b)
+		       ? b->total_vram_bytes()
+		       : 0u;
 }
 
 /*
@@ -862,13 +873,22 @@ void resolve_auto_hip_budget(EngineOptions &opts, uint64_t hip_total_bytes)
 	opts.hip_vram_budget_gb = resolve_auto_hip_budget_gb(opts.hip_vram_budget_gb, hip_total_bytes);
 }
 
-double resolve_hip_budget_bytes(const EngineOptions &opts)
+double resolve_discrete_budget_bytes(const EngineOptions &opts, bool is_cuda)
 {
 	const float budget_gb =
-		(std::isfinite(opts.hip_vram_budget_gb) && opts.hip_vram_budget_gb > 0.0f)
-			? opts.hip_vram_budget_gb
-			: kHipFallbackBudgetGb;
+		is_cuda
+			? ((std::isfinite(opts.cuda_vram_budget_gb) && opts.cuda_vram_budget_gb > 0.0f)
+				   ? opts.cuda_vram_budget_gb
+				   : kCudaFallbackBudgetGb)
+			: ((std::isfinite(opts.hip_vram_budget_gb) && opts.hip_vram_budget_gb > 0.0f)
+				   ? opts.hip_vram_budget_gb
+				   : kHipFallbackBudgetGb);
 	return static_cast<double>(std::max(1.0f, budget_gb)) * 1e9 * 0.90;
+}
+
+double resolve_hip_budget_bytes(const EngineOptions &opts)
+{
+	return resolve_discrete_budget_bytes(opts, false);
 }
 
 /* Layers of [layer_start, layer_end) whose K / V live in the paged pool (Inkling 2: every full-attention visit). */
@@ -959,7 +979,8 @@ uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store,
 							    hip_has_head, hip_offloaded_experts);
 			const uint64_t per_block_bytes = n_hip_full * static_cast<uint64_t>(kKvBlockSize) *
 							 kv_pool_token_bytes(cfg, opts);
-			const double budget_bytes = resolve_hip_budget_bytes(opts);
+			const double budget_bytes = resolve_discrete_budget_bytes(
+				opts, opts.mode == ExecMode::SingleCuda);
 			const uint64_t floor_tokens = std::max<uint64_t>(
 				static_cast<uint64_t>(ctx_len), slots * 256ull);
 			if (per_block_bytes > 0u) {
@@ -1279,9 +1300,25 @@ static_assert(static_cast<uint32_t>(FitGpuChoice::Cpu)          == static_cast<u
 static_assert(static_cast<uint32_t>(FitGpuChoice::Metal)        == static_cast<uint32_t>(GpuChoice::Metal));
 static_assert(static_cast<uint32_t>(FitGpuChoice::Hip)          == static_cast<uint32_t>(GpuChoice::Hip));
 
+float resolve_auto_discrete_budget_gb(float requested_gb,
+				      uint64_t total_vram_bytes,
+				      float fallback_gb)
+{
+	if (requested_gb > 0.0f)
+		return requested_gb;
+	if (total_vram_bytes == 0u)
+		return fallback_gb;
+	return static_cast<float>(static_cast<double>(total_vram_bytes) / (1024.0 * 1024.0 * 1024.0) *
+				  kHipAutoBudgetShare);
+}
+
 float resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram_bytes)
 {
 	return fit_resolve_auto_hip_budget_gb(requested_gb, hip_total_vram_bytes);
+}
+float resolve_auto_cuda_budget_gb(float requested_gb, uint64_t cuda_total_vram_bytes)
+{
+	return resolve_auto_discrete_budget_gb(requested_gb, cuda_total_vram_bytes, kCudaFallbackBudgetGb);
 }
 
 uint64_t resolve_metal_budget_bytes(float requested_gb, uint64_t recommended_ws_bytes)
@@ -1732,6 +1769,13 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 		if (!b)
 			set_err(err, "create_hip_backend returned null");
 		break;
+	case GpuChoice::Cuda:
+		b = cfg_.is_inkling2() ? create_inkling2_cuda_backend(opts_.cuda_lib_path, opts_.cubin_path)
+				       : create_cuda_backend(opts_.cuda_lib_path, opts_.cubin_path);
+		if (!b)
+			set_err(err, "create_cuda_backend returned null");
+		break;
+
 
 	default:
 		set_err(err, "unknown GpuChoice");
@@ -1748,7 +1792,7 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 				     std::to_string(rc) + ")");
 		return nullptr;
 	}
-	b->set_hip_graph_enabled(opts_.enable_hip_graph);
+	b->set_hip_graph_enabled(choice == GpuChoice::Cuda ? opts_.enable_cuda_graph : opts_.enable_hip_graph);
 	b->set_head_screen_mode(opts_.head_screen);
 	/* The INT8 kernels must stay above every verify pass and batched decode, so only prompt chunks take them. */
 	b->set_fast_prefill(opts_.fast_prefill
@@ -1844,6 +1888,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		set_err(err, "hip_vram_budget_gb must be finite and >= 0 (0 = auto)");
 		return -EINVAL;
 	}
+	if (!std::isfinite(opts_.cuda_vram_budget_gb) || opts_.cuda_vram_budget_gb < 0.0f) {
+		set_err(err, "cuda_vram_budget_gb must be finite and >= 0 (0 = auto)");
+		return -EINVAL;
+	}
 	if (!std::isfinite(opts_.metal_vram_budget_gb) || opts_.metal_vram_budget_gb < 0.0f) {
 		set_err(err, "metal_vram_budget_gb must be finite and >= 0 (0 = auto)");
 		return -EINVAL;
@@ -1857,6 +1905,21 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		opts_.prefill_chunk = kDefaultPrefillChunk;
 	if (opts_.draft_tokens == 0u)
 		opts_.draft_tokens = 4u;
+
+	const bool cuda_in_dual_mode =
+		(opts_.mode == ExecMode::LayerSplit &&
+		 (opts_.first_gpu == GpuChoice::Cuda || opts_.second_gpu == GpuChoice::Cuda)) ||
+		(opts_.mode == ExecMode::ExpertSplit &&
+		 (opts_.first_gpu == GpuChoice::Cuda || opts_.second_gpu == GpuChoice::Cuda)) ||
+		(opts_.mode == ExecMode::PrefillDecode &&
+		 (opts_.prefill_gpu == GpuChoice::Cuda || opts_.decode_gpu == GpuChoice::Cuda)) ||
+		(opts_.mode == ExecMode::Speculative &&
+		 (opts_.draft_gpu == GpuChoice::Cuda || opts_.target_gpu == GpuChoice::Cuda));
+	if (cuda_in_dual_mode) {
+		set_err(err, std::string("CUDA backend supports single-cuda mode only; ") +
+				     exec_mode_name(opts_.mode) + " is unsupported");
+		return -ENOTSUP;
+	}
 
 	int rc = open_model_store(opts_.model_path, store_, err);
 	if (rc != 0 || !store_) {
@@ -1945,11 +2008,12 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	const bool inkling2_topology_ok = opts_.mode == ExecMode::SingleCpu ||
 					  opts_.mode == ExecMode::SingleMetal ||
 					  opts_.mode == ExecMode::SingleHip ||
+					  opts_.mode == ExecMode::SingleCuda ||
 					  opts_.mode == ExecMode::LayerSplit ||
 					  opts_.mode == ExecMode::ExpertSplit;
 	if (cfg_.is_inkling2() && !inkling2_topology_ok) {
 		set_err(err, std::string("inkling2_loop supports only single-cpu, single-metal, single-hip, "
-					 "layer-split and expert-split (requested ") +
+					 "single-cuda, layer-split and expert-split (requested ") +
 				     exec_mode_name(opts_.mode) + ")");
 		shutdown();
 		return -ENOTSUP;
@@ -1965,23 +2029,33 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	switch (opts_.mode) {
 	case ExecMode::SingleCpu:
 	case ExecMode::SingleMetal:
-	case ExecMode::SingleHip: {
+	case ExecMode::SingleHip:
+	case ExecMode::SingleCuda: {
 		GpuChoice choice = GpuChoice::Cpu;
 		if (opts_.mode == ExecMode::SingleMetal)
 			choice = GpuChoice::Metal;
 		else if (opts_.mode == ExecMode::SingleHip)
 			choice = GpuChoice::Hip;
+		else if (opts_.mode == ExecMode::SingleCuda)
+			choice = GpuChoice::Cuda;
 
 		primary_ = make_backend(choice, err);
 		if (!primary_) {
 			shutdown();
 			return -EIO;
 		}
-		resolve_auto_hip_budget(opts_, hip_total_vram_bytes(choice, primary_.get()));
+		if (choice == GpuChoice::Cuda) {
+			opts_.cuda_vram_budget_gb = resolve_auto_cuda_budget_gb(
+				opts_.cuda_vram_budget_gb,
+				discrete_total_vram_bytes(choice, primary_.get()));
+		} else {
+			resolve_auto_hip_budget(opts_, hip_total_vram_bytes(choice, primary_.get()));
+		}
+		const bool discrete_owns = (choice == GpuChoice::Hip || choice == GpuChoice::Cuda);
 		const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 			cfg_, opts_,
 			resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
-						    choice == GpuChoice::Hip, 0u, cfg_.n_layers, true, true),
+						    discrete_owns, 0u, cfg_.n_layers, true, true),
 			choice == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
 		if (auto_chunk) {
 			opts_.prefill_chunk = resolve_auto_prefill_chunk(

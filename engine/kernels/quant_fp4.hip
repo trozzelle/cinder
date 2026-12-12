@@ -76,7 +76,7 @@ __device__ __forceinline__ float fp4_load_expert_gscale(const uint8_t *gscale_bu
 		return 1.0f;
 	const uint8_t *p = gscale_buf + local_exp * gscale_exp_stride;
 	float          v = 0.0f;
-	__builtin_memcpy(&v, p, sizeof(v));
+	gpu_memcpy(&v, p, sizeof(v));
 	return v;
 }
 
@@ -180,7 +180,7 @@ extern "C" __global__ __launch_bounds__(128) void matmul_fp4_gemv(
  * [k0 + 16 * kh, +16) of weight row (row_off + n0 + row), which always lie inside one single
  * NVFP4 (block-16) or MXFP4 (block-32) scale block.
  */
-__device__ __forceinline__ void fp4_wmma_load_b_tile_f16(_Float16      *sh_B,
+__device__ __forceinline__ void fp4_wmma_load_b_tile_f16(gpu_f16       *sh_B,
 							 const uint8_t *W,
 							 const uint8_t *scales,
 							 uint32_t       w_row_bytes,
@@ -196,11 +196,11 @@ __device__ __forceinline__ void fp4_wmma_load_b_tile_f16(_Float16      *sh_B,
 {
 	const uint32_t row = tid >> 1;
 	const uint32_t kh  = tid & 1u;
-	_Float16      *dst = sh_B + row * WMMA_LDS + kh * 16u;
+	gpu_f16       *dst = sh_B + row * WMMA_LDS + kh * 16u;
 	const uint32_t n   = n0 + row;
 	const uint32_t kb  = k0 + kh * 16u;
 	if (n >= n_valid || kb >= K) {
-		wmma_zero16<_Float16>(dst);
+		wmma_zero16<gpu_f16>(dst);
 		return;
 	}
 
@@ -216,9 +216,9 @@ __device__ __forceinline__ void fp4_wmma_load_b_tile_f16(_Float16      *sh_B,
 		const uint8_t byte = wp[j];
 		const float   v0   = fp4_e2m1_decode(byte & 0x0Fu) * sc;
 		const float   v1   = fp4_e2m1_decode(byte >> 4) * sc;
-		pk[j]              = wmma_pack2<_Float16>(v0, v1);
+		pk[j]              = wmma_pack2<gpu_f16>(v0, v1);
 	}
-	wmma_store_pk16<_Float16>(dst, pk);
+	wmma_store_pk16<gpu_f16>(dst, pk);
 }
 
 extern "C" __global__ __launch_bounds__(128) void matmul_fp4_wmma(
@@ -245,12 +245,12 @@ extern "C" __global__ __launch_bounds__(128) void matmul_fp4_wmma(
 	const uint32_t is_mx      = (flags & FP4_FLAG_MXFP4) != 0u ? 1u : 0u;
 	const float    gscale     = ((flags & FP4_FLAG_HAS_GLOBAL_SCALE) != 0u) ? global_scale[0] : 1.0f;
 
-	hip_wmma_gemm_block<_Float16>(
+	hip_wmma_gemm_block<gpu_f16>(
 		X + static_cast<uint64_t>(m0) * static_cast<uint64_t>(K),
 		rows_valid, K,
 		Y + static_cast<uint64_t>(m0) * static_cast<uint64_t>(R), R,
 		bias, has_bias, n0, R,
-		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+		[&](gpu_f16 *sh_B, uint32_t k0, uint32_t tid) {
 			fp4_wmma_load_b_tile_f16(sh_B, W, scales, w_row_bytes, s_row_bytes,
 						 is_mx, gscale, 0u, n0, R, k0, K, tid);
 		});
@@ -439,16 +439,16 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_swiglu_fp4
 	const float    u_gsc     = fp4_load_expert_gscale(u_gs, u_flags & FP4_FLAG_HAS_GLOBAL_SCALE,
 							  u_gs_exp_stride, le);
 
-	hip_wmma_gemm2_swiglu_block<_Float16>(
+	hip_wmma_gemm2_swiglu_block<gpu_f16>(
 		sorted_x + static_cast<uint64_t>(tile.m_start) * static_cast<uint64_t>(d_model),
 		tile.m_len, d_model,
 		sorted_act + static_cast<uint64_t>(tile.m_start) * static_cast<uint64_t>(d_ff_exp),
 		d_ff_exp, n0, d_ff_exp,
-		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+		[&](gpu_f16 *sh_B, uint32_t k0, uint32_t tid) {
 			fp4_wmma_load_b_tile_f16(sh_B, gw, gs, g_w_row_bytes, g_s_row_bytes,
 						 g_is_mx, g_gsc, 0u, n0, d_ff_exp, k0, d_model, tid);
 		},
-		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+		[&](gpu_f16 *sh_B, uint32_t k0, uint32_t tid) {
 			fp4_wmma_load_b_tile_f16(sh_B, uw, us, u_w_row_bytes, u_s_row_bytes,
 						 u_is_mx, u_gsc, u_row_off, n0, d_ff_exp, k0, d_model, tid);
 		});
@@ -490,12 +490,12 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_fp4_wmma(
 	const float    gsc   = fp4_load_expert_gscale(d_gs, flags & FP4_FLAG_HAS_GLOBAL_SCALE,
 						      gs_exp_stride, le);
 
-	hip_wmma_gemm_block<_Float16>(
+	hip_wmma_gemm_block<gpu_f16>(
 		sorted_act + static_cast<uint64_t>(tile.m_start) * static_cast<uint64_t>(d_ff_exp),
 		tile.m_len, d_ff_exp,
 		sorted_out + static_cast<uint64_t>(tile.m_start) * static_cast<uint64_t>(d_model),
 		d_model, nullptr, 0u, n0, d_model,
-		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+		[&](gpu_f16 *sh_B, uint32_t k0, uint32_t tid) {
 			fp4_wmma_load_b_tile_f16(sh_B, dw, ds, w_row_bytes, s_row_bytes,
 						 is_mx, gsc, 0u, n0, d_model, k0, d_ff_exp, tid);
 		});

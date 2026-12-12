@@ -13,13 +13,21 @@
 
 namespace cinder {
 
-bool hip_graph_disabled_by_env()
+namespace {
+
+bool env_flag_set(const char *name)
 {
-	const char *v = std::getenv(kHipGraphDisableEnv);
+	const char *v = std::getenv(name);
 	return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
-HipGraphApi load_hip_graph_api(void *dl)
+HipGraphApi load_graph_api_symbols(void *dl,
+				   const char *s_begin,
+				   const char *s_end,
+				   const char *s_instantiate,
+				   const char *s_launch,
+				   const char *s_destroy,
+				   const char *s_exec_destroy)
 {
 	HipGraphApi api;
 	if (dl == nullptr)
@@ -30,13 +38,47 @@ HipGraphApi load_hip_graph_api(void *dl)
 		fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(dl, name));
 		ok &= fn != nullptr;
 	};
-	sym(api.stream_begin_capture, "hipStreamBeginCapture");
-	sym(api.stream_end_capture, "hipStreamEndCapture");
-	sym(api.graph_instantiate, "hipGraphInstantiate");
-	sym(api.graph_launch, "hipGraphLaunch");
-	sym(api.graph_destroy, "hipGraphDestroy");
-	sym(api.graph_exec_destroy, "hipGraphExecDestroy");
+	sym(api.stream_begin_capture, s_begin);
+	sym(api.stream_end_capture, s_end);
+	sym(api.graph_instantiate, s_instantiate);
+	sym(api.graph_launch, s_launch);
+	sym(api.graph_destroy, s_destroy);
+	sym(api.graph_exec_destroy, s_exec_destroy);
 	return ok ? api : HipGraphApi{};
+}
+
+} /* namespace */
+
+bool hip_graph_disabled_by_env()
+{
+	return env_flag_set(kHipGraphDisableEnv);
+}
+
+bool cuda_graph_disabled_by_env()
+{
+	return env_flag_set(kCudaGraphDisableEnv);
+}
+
+HipGraphApi load_hip_graph_api(void *dl)
+{
+	return load_graph_api_symbols(dl,
+				      "hipStreamBeginCapture",
+				      "hipStreamEndCapture",
+				      "hipGraphInstantiate",
+				      "hipGraphLaunch",
+				      "hipGraphDestroy",
+				      "hipGraphExecDestroy");
+}
+
+HipGraphApi load_cuda_graph_api(void *dl)
+{
+	return load_graph_api_symbols(dl,
+				      "cuStreamBeginCapture_v2",
+				      "cuStreamEndCapture",
+				      "cuGraphInstantiate",
+				      "cuGraphLaunch",
+				      "cuGraphDestroy",
+				      "cuGraphExecDestroy");
 }
 
 HipGraphDecodeCache::~HipGraphDecodeCache()

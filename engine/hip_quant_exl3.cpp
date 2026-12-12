@@ -71,6 +71,8 @@ int exl3_hot_combo_index(uint32_t halves, uint32_t codebook)
 		return 2;
 	if (halves == 4u && codebook == static_cast<uint32_t>(Exl3Codebook::Mcg))
 		return 3;
+	if (halves == 12u && codebook == static_cast<uint32_t>(Exl3Codebook::Mcg))
+		return 4;
 	return -1;
 }
 
@@ -176,8 +178,13 @@ int exl3_hip_load_functions(void *state,
 		{"moe_grouped_down_exl3_wmma",           &Exl3HipState::fn_moe_grouped_down_wmma},
 		{"matmul_exl3_gemv_splitk",              &Exl3HipState::fn_gemv_splitk},
 		{"matmul_exl3_splitk_reduce",            &Exl3HipState::fn_splitk_reduce},
+		{"moe_gate_up_exl3_partial",             &Exl3HipState::fn_moe_gu_partial},
+		{"moe_gate_up_exl3_reduce_swiglu",       &Exl3HipState::fn_moe_gu_reduce},
 		{"moe_down_exl3_partial",                &Exl3HipState::fn_moe_down_partial},
 		{"moe_down_exl3_reduce",                 &Exl3HipState::fn_moe_down_reduce},
+		{"matmul_exl3_gate_up_swiglu",           &Exl3HipState::fn_gate_up_swiglu},
+		{"matmul_exl3_gate_up_splitk",           &Exl3HipState::fn_gate_up_splitk},
+		{"matmul_exl3_gate_up_reduce_swiglu",    &Exl3HipState::fn_gate_up_reduce},
 		{"moe_grouped_down_exl3_wmma_acc_i32",   &Exl3HipState::fn_moe_grouped_down_acc_i32},
 	};
 	struct HotSpec {
@@ -185,7 +192,10 @@ int exl3_hip_load_functions(void *state,
 		const char *gemv_splitk;
 		const char *wmma;
 		const char *moe_gu;
+		const char *moe_gu_partial;
 		const char *moe_down_partial;
+		const char *gate_up_swiglu;
+		const char *gate_up_splitk;
 	};
 	static const HotSpec kHotSpecs[kExl3HipHotCombos] = {
 		{
@@ -193,32 +203,54 @@ int exl3_hip_load_functions(void *state,
 			"matmul_exl3_gemv_splitk_h8_mcg",
 			"matmul_exl3_wmma_h8_mcg",
 			"moe_gate_up_swiglu_exl3_h8_mcg",
+			"moe_gate_up_exl3_partial_h8_mcg",
 			"moe_down_exl3_partial_h8_mcg",
+			"matmul_exl3_gate_up_swiglu_h8_mcg",
+			"matmul_exl3_gate_up_splitk_h8_mcg",
 		},
 		{
 			"matmul_exl3_gemv_h6_mcg",
 			"matmul_exl3_gemv_splitk_h6_mcg",
 			"matmul_exl3_wmma_h6_mcg",
 			"moe_gate_up_swiglu_exl3_h6_mcg",
+			"moe_gate_up_exl3_partial_h6_mcg",
 			"moe_down_exl3_partial_h6_mcg",
+			"matmul_exl3_gate_up_swiglu_h6_mcg",
+			"matmul_exl3_gate_up_splitk_h6_mcg",
 		},
 		{
 			"matmul_exl3_gemv_h5_mul1",
 			"matmul_exl3_gemv_splitk_h5_mul1",
 			"matmul_exl3_wmma_h5_mul1",
 			"moe_gate_up_swiglu_exl3_h5_mul1",
+			"moe_gate_up_exl3_partial_h5_mul1",
 			"moe_down_exl3_partial_h5_mul1",
+			"matmul_exl3_gate_up_swiglu_h5_mul1",
+			"matmul_exl3_gate_up_splitk_h5_mul1",
 		},
 		{
 			"matmul_exl3_gemv_h4_mcg",
 			"matmul_exl3_gemv_splitk_h4_mcg",
 			"matmul_exl3_wmma_h4_mcg",
 			"moe_gate_up_swiglu_exl3_h4_mcg",
+			"moe_gate_up_exl3_partial_h4_mcg",
 			"moe_down_exl3_partial_h4_mcg",
+			"matmul_exl3_gate_up_swiglu_h4_mcg",
+			"matmul_exl3_gate_up_splitk_h4_mcg",
+		},
+		{
+			"matmul_exl3_gemv_h12_mcg",
+			"matmul_exl3_gemv_splitk_h12_mcg",
+			"matmul_exl3_wmma_h12_mcg",
+			"moe_gate_up_swiglu_exl3_h12_mcg",
+			"moe_gate_up_exl3_partial_h12_mcg",
+			"moe_down_exl3_partial_h12_mcg",
+			"matmul_exl3_gate_up_swiglu_h12_mcg",
+			"matmul_exl3_gate_up_splitk_h12_mcg",
 		},
 	};
 
-	/* The 34 mandatory symbols (base, hot combos, `_a8` group) load all or none: no half-populated table. */
+	/* Mandatory symbols (base + hot combos) load all or none: no half-populated table. */
 	Exl3HipState loaded{};
 	for (const auto &sp : kBaseSpecs) {
 		const int rc = get_fn(loader_ctx, sp.name, loaded.*(sp.slot));
@@ -238,27 +270,38 @@ int exl3_hip_load_functions(void *state,
 		if (rc == 0)
 			rc = get_fn(loader_ctx, hs.moe_gu, sk.fn_moe_gu);
 		if (rc == 0)
+			rc = get_fn(loader_ctx, hs.moe_gu_partial, sk.fn_moe_gu_partial);
+		if (rc == 0)
 			rc = get_fn(loader_ctx, hs.moe_down_partial, sk.fn_moe_down_partial);
+		if (rc == 0)
+			rc = get_fn(loader_ctx, hs.gate_up_swiglu, sk.fn_gate_up_swiglu);
+		if (rc == 0)
+			rc = get_fn(loader_ctx, hs.gate_up_splitk, sk.fn_gate_up_splitk);
 		if (rc != 0) {
 			exl3_hip_reset(state, dev_ops);
 			return rc;
 		}
 	}
-
-	/* INT8-activation group (--fast-prefill): mandatory with the base symbols, so a pre-INT8-suffix HSACO is refused. */
+	/* INT8-activation group (--fast-prefill): mandatory on R9700 HIP; optional when get_optional_fn is set (CUDA). */
 	static const BaseSpec kA8Specs[] = {
 		{"matmul_exl3_wmma_a8",                     &Exl3HipState::fn_wmma_a8},
 		{"moe_grouped_gate_up_swiglu_exl3_wmma_a8", &Exl3HipState::fn_moe_grouped_gu_wmma_a8},
 		{"moe_grouped_down_exl3_wmma_a8",           &Exl3HipState::fn_moe_grouped_down_wmma_a8},
 	};
+	const HipQuantGetFn a8_lookup =
+		(dev_ops && dev_ops->get_optional_fn) ? dev_ops->get_optional_fn : get_fn;
+	void *a8_ctx = (dev_ops && dev_ops->get_optional_fn) ? dev_ops->ctx : loader_ctx;
 	for (const auto &sp : kA8Specs) {
-		const int rc = get_fn(loader_ctx, sp.name, loaded.*(sp.slot));
+		const int rc = a8_lookup(a8_ctx, sp.name, loaded.*(sp.slot));
 		if (rc != 0) {
+			if (dev_ops && dev_ops->get_optional_fn && rc == -ENOTSUP) {
+				loaded.*(sp.slot) = nullptr;
+				continue;
+			}
 			exl3_hip_reset(state, dev_ops);
 			return rc;
 		}
 	}
-
 	/* Release any previous scratch before allocating a fresh bounded scratch buffer. */
 	exl3_hip_reset(state, dev_ops);
 	if (dev_ops && dev_ops->alloc_upload && dev_ops->free_dev) {
@@ -460,8 +503,8 @@ int exl3_hip_launch_matmul(const void *state,
 	const bool    use_wmma = (route == Exl3Route::Wmma);
 	hipFunction_t fn       = nullptr;
 	if (use_wmma) {
-		/* --fast-prefill takes the generic INT8 kernel (no hot-combo variants) */
-		if (hip_fast_prefill_a8(lc, n_tokens))
+		/* --fast-prefill takes the generic INT8 kernel when loaded (R9700 HIP; CUDA falls back to FP16 WMMA). */
+		if (hip_fast_prefill_a8(lc, n_tokens) && st.fn_wmma_a8)
 			fn = st.fn_wmma_a8;
 		else
 			fn = (hot >= 0 && st.spec[hot].fn_wmma) ? st.spec[hot].fn_wmma : st.fn_wmma;
@@ -477,6 +520,92 @@ int exl3_hip_launch_matmul(const void *state,
 	};
 	const unsigned int gy = use_wmma ? exl3_wmma_row_tiles(n_tokens) : n_tokens;
 	return lc.launch_kernel(lc.ctx, fn, gx, gy, 1u, kExl3Threads, 1u, 1u, 0u, params);
+}
+
+int exl3_hip_launch_gate_up_swiglu(const void *state,
+				   const HipQuantLaunchCtx &lc,
+				   void *x,
+				   uint32_t n_tokens,
+				   const HipWeight &gate,
+				   const HipWeight &up,
+				   void *out)
+{
+	if (n_tokens == 0u || gate.R == 0u || gate.K == 0u)
+		return 0;
+	if (!x || !out)
+		return -EINVAL;
+	if (gate.K != up.K || gate.R != up.R)
+		return -EINVAL;
+	if (exl3_route_matmul(lc, n_tokens) != Exl3Route::Gemv)
+		return -ENOTSUP;
+
+	const auto &st = *static_cast<const Exl3HipState *>(state);
+	if (!st.fn_gate_up_swiglu && (!st.fn_gate_up_splitk || !st.fn_gate_up_reduce))
+		return -ENOTSUP;
+
+	Exl3Geom gg, ug;
+	int      rc = exl3_check_matrix(gate, gg);
+	if (rc == 0)
+		rc = exl3_check_matrix(up, ug);
+	if (rc != 0)
+		return rc;
+	if (gg.n_pad != ug.n_pad)
+		return -EINVAL;
+
+	int hot = -1;
+	if (gg.halves == ug.halves && gg.codebook == ug.codebook)
+		hot = exl3_hot_combo_index(gg.halves, gg.codebook);
+
+	const unsigned int gx = gg.n_pad / kExl3Cols;
+	void *g_trellis = gate.bufs[0];
+	void *g_suh     = gate.bufs[1];
+	void *g_svh     = gate.bufs[2];
+	void *u_trellis = up.bufs[0];
+	void *u_suh     = up.bufs[1];
+	void *u_svh     = up.bufs[2];
+	uint32_t K      = gate.K;
+	uint32_t R      = gate.R;
+
+	if (st.scratch_dev && st.fn_gate_up_splitk && st.fn_gate_up_reduce &&
+	    gg.n_pad <= std::numeric_limits<uint32_t>::max() / 2u) {
+		uint32_t split_k = exl3_pick_split_k(gx, n_tokens, K, 2u * gg.n_pad, st.scratch_bytes);
+		if (split_k >= 2u) {
+			hipFunction_t fn_sk = (hot >= 0 && st.spec[hot].fn_gate_up_splitk)
+						      ? st.spec[hot].fn_gate_up_splitk
+						      : st.fn_gate_up_splitk;
+			void *partial = st.scratch_dev;
+			void *p1[]    = {
+				&x, &g_trellis, &g_suh, &u_trellis, &u_suh, &partial,
+				&n_tokens, &K, &gg.n_pad,
+				&gg.halves, &gg.codebook, &gg.suh_dtype,
+				&ug.halves, &ug.codebook, &ug.suh_dtype, &split_k
+			};
+			const int rc1 = lc.launch_kernel(lc.ctx, fn_sk, gx, n_tokens, split_k,
+							 kExl3Threads, 1u, 1u, 0u, p1);
+			if (rc1 != 0)
+				return rc1;
+
+			void *p2[] = {
+				&partial, &g_svh, &u_svh, &out,
+				&n_tokens, &R, &gg.n_pad, &gg.svh_dtype, &ug.svh_dtype, &split_k
+			};
+			return lc.launch_kernel(lc.ctx, st.fn_gate_up_reduce, gx, n_tokens, 1u,
+						kExl3ReduceThreads, 1u, 1u, 0u, p2);
+		}
+	}
+
+	if (!st.fn_gate_up_swiglu)
+		return -ENOTSUP;
+	hipFunction_t fn = (hot >= 0 && st.spec[hot].fn_gate_up_swiglu)
+				   ? st.spec[hot].fn_gate_up_swiglu
+				   : st.fn_gate_up_swiglu;
+	void *params[] = {
+		&x, &g_trellis, &g_suh, &g_svh, &u_trellis, &u_suh, &u_svh, &out,
+		&n_tokens, &K, &R, &gg.n_pad,
+		&gg.halves, &gg.codebook, &gg.suh_dtype, &gg.svh_dtype,
+		&ug.halves, &ug.codebook, &ug.suh_dtype, &ug.svh_dtype
+	};
+	return lc.launch_kernel(lc.ctx, fn, gx, n_tokens, 1u, kExl3Threads, 1u, 1u, 0u, params);
 }
 
 int exl3_hip_launch_moe_gate_up(const void *state,
@@ -523,16 +652,51 @@ int exl3_hip_launch_moe_gate_up(const void *state,
 	int hot = -1;
 	if (gg.halves == ug.halves && gg.codebook == ug.codebook)
 		hot = exl3_hot_combo_index(gg.halves, gg.codebook);
+
+	void              *g_trellis   = gate.bufs[0];
+	void              *g_suh       = gate.bufs[1];
+	void              *g_svh       = gate.bufs[2];
+	void              *u_trellis   = u_ref.bufs[0];
+	void              *u_suh       = u_ref.bufs[1];
+	void              *u_svh       = u_ref.bufs[2];
+	uint32_t           fused_u32   = fused_gate_up ? 1u : 0u;
+	const unsigned int gx          = exl3_blocks(d_ff_exp);
+	const uint32_t     total_slots = n_tokens * top_k;
+	const uint32_t     out_pad     = gx * kExl3Cols;
+
+	/* Split-K two-pass MoE gate+up when bounded scratch fits and base grid under-fills the GPU. */
+	if (st.scratch_dev && st.fn_moe_gu_partial && st.fn_moe_gu_reduce &&
+	    out_pad <= std::numeric_limits<uint32_t>::max() / 2u) {
+		uint32_t split_k = exl3_pick_split_k(gx, total_slots, d_model, 2u * out_pad, st.scratch_bytes);
+		if (split_k >= 2u) {
+			hipFunction_t fn_part = (hot >= 0 && st.spec[hot].fn_moe_gu_partial)
+							? st.spec[hot].fn_moe_gu_partial
+							: st.fn_moe_gu_partial;
+			void *partial = st.scratch_dev;
+			void *p1[]    = {
+				&x, &g_trellis, &g_suh, &u_trellis, &u_suh, &expert_ids, &partial,
+				&n_tokens, &d_model, &d_ff_exp, &top_k, &exp_start, &exp_end, &fused_u32,
+				&gg.n_pad, &gg.halves, &gg.codebook, &gg.suh_dtype,
+				&ug.n_pad, &ug.halves, &ug.codebook, &ug.suh_dtype, &split_k,
+				&gg.trellis_stride, &gg.suh_stride, &ug.trellis_stride, &ug.suh_stride
+			};
+			const int rc1 = lc.launch_kernel(lc.ctx, fn_part, gx, total_slots, split_k,
+							 kExl3Threads, 1u, 1u, 0u, p1);
+			if (rc1 != 0)
+				return rc1;
+
+			void *p2[] = {
+				&partial, &g_svh, &u_svh, &expert_ids, &moe_act,
+				&n_tokens, &d_ff_exp, &top_k, &exp_start, &exp_end, &fused_u32,
+				&gg.svh_dtype, &ug.svh_dtype, &split_k,
+				&gg.svh_stride, &ug.svh_stride
+			};
+			return lc.launch_kernel(lc.ctx, st.fn_moe_gu_reduce, gx, total_slots, 1u,
+						kExl3ReduceThreads, 1u, 1u, 0u, p2);
+		}
+	}
+
 	hipFunction_t fn = (hot >= 0 && st.spec[hot].fn_moe_gu) ? st.spec[hot].fn_moe_gu : st.fn_moe_gu;
-
-	void    *g_trellis = gate.bufs[0];
-	void    *g_suh     = gate.bufs[1];
-	void    *g_svh     = gate.bufs[2];
-	void    *u_trellis = u_ref.bufs[0];
-	void    *u_suh     = u_ref.bufs[1];
-	void    *u_svh     = u_ref.bufs[2];
-	uint32_t fused_u32 = fused_gate_up ? 1u : 0u;
-
 	void *params[] = {
 		&x, &g_trellis, &g_suh, &g_svh, &u_trellis, &u_suh, &u_svh, &expert_ids, &moe_act,
 		&n_tokens, &d_model, &d_ff_exp, &top_k, &exp_start, &exp_end, &fused_u32,
@@ -541,7 +705,7 @@ int exl3_hip_launch_moe_gate_up(const void *state,
 		&gg.trellis_stride, &gg.suh_stride, &gg.svh_stride,
 		&ug.trellis_stride, &ug.suh_stride, &ug.svh_stride
 	};
-	return lc.launch_kernel(lc.ctx, fn, exl3_blocks(d_ff_exp), n_tokens * top_k, 1u,
+	return lc.launch_kernel(lc.ctx, fn, gx, total_slots, 1u,
 				kExl3Threads, 1u, 1u, 0u, params);
 }
 
@@ -678,8 +842,9 @@ int exl3_hip_launch_moe_grouped_gate_up(const void *state,
 		&gg.trellis_stride, &gg.suh_stride, &gg.svh_stride,
 		&ug.trellis_stride, &ug.suh_stride, &ug.svh_stride
 	};
+	const bool a8 = hip_fast_prefill_a8(lc, lc.forward_tokens) && st.fn_moe_grouped_gu_wmma_a8;
 	return lc.launch_kernel(lc.ctx,
-				hip_fast_prefill_a8(lc, lc.forward_tokens) ? st.fn_moe_grouped_gu_wmma_a8 : st.fn_moe_grouped_gu_wmma,
+				a8 ? st.fn_moe_grouped_gu_wmma_a8 : st.fn_moe_grouped_gu_wmma,
 				exl3_blocks(d_ff_exp), max_tiles, 1u,
 				kExl3Threads, 1u, 1u, 0u, params);
 }
@@ -715,7 +880,7 @@ int exl3_hip_launch_moe_grouped_down(const void *state,
 	void *d_suh     = down.bufs[1];
 	void *d_svh     = down.bufs[2];
 
-	const bool            a8 = hip_fast_prefill_a8(lc, lc.forward_tokens);
+	const bool            a8 = hip_fast_prefill_a8(lc, lc.forward_tokens) && st.fn_moe_grouped_down_wmma_a8;
 	const HipMoeL3AccCtx *l3 = lc.moe_l3_acc;
 	if (l3 && l3->is_device_local_vram && l3->acc_i32 && l3->ovf_log && l3->ovf_count &&
 	    l3->sorted_tok_idx && l3->sorted_weights && l3->top_k > 0u && st.fn_moe_grouped_down_acc_i32) {
@@ -802,6 +967,12 @@ const HipQuantOps kExl3HipOps = {
 	&exl3_hip_launch_moe_grouped_down,
 	&exl3_hip_supports_grouped_moe_layer,
 	nullptr,
+	nullptr,
+	nullptr,
+	nullptr,
+	nullptr,
+	nullptr,
+	&exl3_hip_launch_gate_up_swiglu,
 };
 
 } /* namespace */

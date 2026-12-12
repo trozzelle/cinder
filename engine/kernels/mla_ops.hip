@@ -675,16 +675,15 @@ extern "C" __global__ __launch_bounds__(128) void mla_prefill_flash(const float 
 	const uint32_t n_dt  = dv_pad >> 4;
 	const uint32_t kv_ld = nope + v_dim; /* floats per (key, head) of kvb */
 
-	__shared__ _Float16 sh_Q[FA_BR * MLA_FA_LDQ] __attribute__((aligned(16)));
-	__shared__ _Float16 sh_KV[(MLA_FA_MAX_DV * FA_P_LD > FA_BC * MLA_FA_LDQ) ? (MLA_FA_MAX_DV * FA_P_LD)
+	__shared__ gpu_f16 sh_Q[FA_BR * MLA_FA_LDQ] __attribute__((aligned(16)));
+	__shared__ gpu_f16 sh_KV[(MLA_FA_MAX_DV * FA_P_LD > FA_BC * MLA_FA_LDQ) ? (MLA_FA_MAX_DV * FA_P_LD)
 										 : (FA_BC * MLA_FA_LDQ)]
 		__attribute__((aligned(16)));
-	__shared__ _Float16 sh_P[FA_BR * FA_P_LD] __attribute__((aligned(16)));
+	__shared__ gpu_f16 sh_P[FA_BR * FA_P_LD] __attribute__((aligned(16)));
 
 	const uint32_t tid  = threadIdx.x;
 	const uint32_t wave = tid >> 5;
 	const uint32_t lane = tid & 31u;
-	const uint32_t col  = wmma_c_col(lane);
 
 	/* Causal extent of this tile inside the chunk: key blocks 0 .. n_blk - 1 hold every key any row can see. */
 	const uint32_t valid_q = (n_items - q0 < FA_BR) ? (n_items - q0) : FA_BR;
@@ -712,7 +711,7 @@ extern "C" __global__ __launch_bounds__(128) void mla_prefill_flash(const float 
 		float          v = 0.0f;
 		if (t < n_items && d < dq)
 			v = q[(static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) + h) * static_cast<uint64_t>(dq) + d];
-		sh_Q[r * MLA_FA_LDQ + d] = static_cast<_Float16>(v);
+		sh_Q[r * MLA_FA_LDQ + d] = gpu_f16_from_f32(v);
 	}
 
 	/* Running state: fresh, or the carried (m, l, O) of the previous key chunk. */
@@ -738,7 +737,7 @@ extern "C" __global__ __launch_bounds__(128) void mla_prefill_flash(const float 
 			l_reg[e] = ml[row * 2ull + 1ull];
 #pragma unroll
 			for (uint32_t dt = 0u; dt < MLA_FA_MAX_DT; dt++) {
-				const uint32_t d = dt * 16u + col;
+				const uint32_t d = dt * 16u + wmma_c_col(lane, e);
 				if (dt < n_dt && d < v_dim)
 					o[dt][e] = out[row * static_cast<uint64_t>(v_dim) + d];
 			}
@@ -765,7 +764,7 @@ extern "C" __global__ __launch_bounds__(128) void mla_prefill_flash(const float 
 				v = (d < nope) ? kvb[(key * static_cast<uint64_t>(n_heads) + h) * static_cast<uint64_t>(kv_ld) + d]
 					       : kpe[key * static_cast<uint64_t>(rope_dim) + (d - nope)];
 			}
-			sh_KV[k * MLA_FA_LDQ + d] = static_cast<_Float16>(v);
+			sh_KV[k * MLA_FA_LDQ + d] = gpu_f16_from_f32(v);
 		}
 		__syncthreads();
 
@@ -779,28 +778,22 @@ extern "C" __global__ __launch_bounds__(128) void mla_prefill_flash(const float 
 			/* Blocks reaching past the wave's first row, or the end of the chunk, need the mask. */
 			const bool masked = ((kv_abs + (FA_BC - 1u)) > wave_q_min) || (n_rows < FA_BC);
 
-			/* 3-4. Mask, then half-wave online softmax entirely in registers. */
+			/* 3-4. Mask, then warp-row online softmax entirely in registers. */
+			f32x8 sv;
 #pragma unroll
 			for (uint32_t e = 0u; e < 8u; e++) {
 				const uint32_t row = wave_row0 + wmma_c_row(lane, e);
-				float          sv  = s[e] * scale;
+				const uint32_t col = wmma_c_col(lane, e);
+				float          v   = s[e] * scale;
 				if (masked) {
 					const uint32_t t = q0 + row;
 					if (col >= n_rows || kv_abs + col > pos_base + t || t >= n_items)
-						sv = -INFINITY;
+						v = -INFINITY;
 				}
-				const float m_blk = fa_halfwave_max(sv);
-				const float m_new = fmaxf(m_reg[e], m_blk);
-				const float alpha = (l_reg[e] > 0.0f) ? expf(m_reg[e] - m_new) : 0.0f;
-				const float p_val = (sv > -1e30f) ? expf(sv - m_new) : 0.0f;
-				const float l_blk = fa_halfwave_sum(p_val);
-				l_reg[e] = l_reg[e] * alpha + l_blk;
-				m_reg[e] = m_new;
-#pragma unroll
-				for (uint32_t dt = 0u; dt < MLA_FA_MAX_DT; dt++)
-					o[dt][e] *= alpha;
-				sh_P[row * FA_P_LD + col] = static_cast<_Float16>(p_val);
+				sv[e] = v;
 			}
+			wmma_flash_softmax_16x16<MLA_FA_MAX_DT>(sv, m_reg, l_reg, o, n_dt,
+								sh_P + wave_row0 * FA_P_LD, FA_P_LD, lane);
 		}
 
 		/* 5. K reads are done everywhere: restage V transposed over sh_KV. This barrier also publishes sh_P to
@@ -814,7 +807,7 @@ extern "C" __global__ __launch_bounds__(128) void mla_prefill_flash(const float 
 				const uint64_t key = static_cast<uint64_t>(blk_off) + k;
 				v = kvb[(key * static_cast<uint64_t>(n_heads) + h) * static_cast<uint64_t>(kv_ld) + nope + d];
 			}
-			sh_KV[d * FA_P_LD + k] = static_cast<_Float16>(v);
+			sh_KV[d * FA_P_LD + k] = gpu_f16_from_f32(v);
 		}
 		__syncthreads();
 
@@ -840,6 +833,7 @@ extern "C" __global__ __launch_bounds__(128) void mla_prefill_flash(const float 
 		const uint32_t t = q0 + wave_row0 + wmma_c_row(lane, e);
 		if (t >= n_items)
 			continue;
+		const uint32_t col = wmma_c_col(lane, e);
 		const uint64_t row = static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) + h;
 		if (is_last == 0u && col == 0u) {
 			ml[row * 2ull]        = m_reg[e];

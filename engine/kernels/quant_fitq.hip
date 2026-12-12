@@ -189,12 +189,12 @@ __device__ __forceinline__ FitqHipT5FinePlan fitq_t5_fine_plan(uint32_t step)
 	return p;
 }
 
-__device__ __forceinline__ void fitq_store_u8x4_f16(_Float16 *dst, uint32_t qw, float sc, float bc)
+__device__ __forceinline__ void fitq_store_u8x4_f16(gpu_f16 *dst, uint32_t qw, float sc, float bc)
 {
 	uint2 pk;
-	pk.x = wmma_pack2<_Float16>(fmaf(static_cast<float>(qw & 0xFFu), sc, bc),
+	pk.x = wmma_pack2<gpu_f16>(fmaf(static_cast<float>(qw & 0xFFu), sc, bc),
 				    fmaf(static_cast<float>((qw >> 8) & 0xFFu), sc, bc));
-	pk.y = wmma_pack2<_Float16>(fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc),
+	pk.y = wmma_pack2<gpu_f16>(fmaf(static_cast<float>((qw >> 16) & 0xFFu), sc, bc),
 				    fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc));
 	__builtin_memcpy(dst, &pk, sizeof(pk));
 }
@@ -1173,7 +1173,7 @@ extern "C" __global__ __launch_bounds__(128) void matmul_fitq_gemv(
  */
 template <uint32_t CODE>
 __device__ __forceinline__ void fitq_wmma_load_b_tile_packed_f16(
-	_Float16       *sh_B,
+	gpu_f16        *sh_B,
 	const uint8_t  *W,
 	const uint16_t *s_row,
 	uint32_t        n0,
@@ -1230,7 +1230,7 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_packed_f16(
 		for (uint32_t it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
 			const uint32_t rr  = rr0 + (it << 4);
 			const uint32_t r   = n0 + rr;
-			_Float16      *dst = sh_B + rr * WMMA_LDS + c0;
+			gpu_f16       *dst = sh_B + rr * WMMA_LDS + c0;
 			if (r >= R) {
 				const uint2 z = make_uint2(0u, 0u);
 				__builtin_memcpy(dst, &z, sizeof(z));
@@ -1256,7 +1256,7 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_packed_f16(
 		for (uint32_t it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
 			const uint32_t rr  = rr0 + (it << 4);
 			const uint32_t r   = n0 + rr;
-			_Float16      *dst = sh_B + rr * WMMA_LDS + c0;
+			gpu_f16       *dst = sh_B + rr * WMMA_LDS + c0;
 			if (r >= R) {
 				const uint2 z = make_uint2(0u, 0u);
 				__builtin_memcpy(dst, &z, sizeof(z));
@@ -1290,7 +1290,7 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_packed_f16(
 			for (uint32_t it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
 				const uint32_t rr  = rr0 + (it << 4);
 				const uint32_t r   = n0 + rr;
-				_Float16      *dst = sh_B + rr * WMMA_LDS + c0;
+				gpu_f16       *dst = sh_B + rr * WMMA_LDS + c0;
 				if (r >= R) {
 					const uint2 z = make_uint2(0u, 0u);
 					__builtin_memcpy(dst, &z, sizeof(z));
@@ -1311,7 +1311,7 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_packed_f16(
 			for (uint32_t it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
 				const uint32_t rr  = rr0 + (it << 4);
 				const uint32_t r   = n0 + rr;
-				_Float16      *dst = sh_B + rr * WMMA_LDS + c0;
+				gpu_f16       *dst = sh_B + rr * WMMA_LDS + c0;
 				if (r >= R) {
 					const uint2 z = make_uint2(0u, 0u);
 					__builtin_memcpy(dst, &z, sizeof(z));
@@ -1335,7 +1335,7 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_packed_f16(
 			for (uint32_t it = 0u; it < 4u; it++, tp_bytes += w_row_bytes) {
 				const uint32_t rr  = rr0 + (it << 4);
 				const uint32_t r   = n0 + rr;
-				_Float16      *dst = sh_B + rr * WMMA_LDS + c0;
+				gpu_f16       *dst = sh_B + rr * WMMA_LDS + c0;
 				if (r >= R) {
 					const uint2 z = make_uint2(0u, 0u);
 					__builtin_memcpy(dst, &z, sizeof(z));
@@ -1355,7 +1355,7 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_packed_f16(
 }
 
 __device__ __forceinline__ void fitq_wmma_load_b_tile_f16(
-	_Float16       *sh_B,
+	gpu_f16        *sh_B,
 	const uint8_t  *W,
 	const uint16_t *s_row,
 	uint32_t        n0,
@@ -1391,7 +1391,7 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_f16(
 		const uint32_t r  = n0 + rr;
 		const uint32_t c0 = cg * 4u;
 		const uint32_t k  = k0 + c0;
-		_Float16      *dst = sh_B + rr * WMMA_LDS + c0;
+		gpu_f16       *dst = sh_B + rr * WMMA_LDS + c0;
 		if (r >= R || k >= K) {
 			const uint2 z = make_uint2(0u, 0u);
 			__builtin_memcpy(dst, &z, sizeof(z));
@@ -1438,12 +1438,13 @@ __device__ __forceinline__ void fitq_wmma_load_b_tile_f16(
 			v3 = fmaf(static_cast<float>((qw >> 24) & 0xFFu), sc, bc);
 		}
 		uint2 pk;
-		pk.x = wmma_pack2<_Float16>(v0, v1);
-		pk.y = wmma_pack2<_Float16>(v2, v3);
+		pk.x = wmma_pack2<gpu_f16>(v0, v1);
+		pk.y = wmma_pack2<gpu_f16>(v2, v3);
 		__builtin_memcpy(dst, &pk, sizeof(pk));
 	}
 }
 
+#if CINDER_HAS_NATIVE_I8_WMMA
 /*
  * INT8 B-tile loader for RDNA 4 v_wmma_i32_16x16x16_iu8 (383 TOPS), used by the `_a8` kernels
  * (--fast-prefill): weights decode exactly, activations are per-32 INT8 (lossy).
@@ -1567,6 +1568,7 @@ __device__ __forceinline__ void fitq_wmma_epilogue_store_i8(
 		}
 	}
 }
+#endif /* CINDER_HAS_NATIVE_I8_WMMA */
 
 /* A8 = false stages FP16 activations (default); A8 = true uses per-32 INT8 activations (--fast-prefill). */
 template <bool A8>
@@ -1596,6 +1598,7 @@ __device__ __forceinline__ void fitq_matmul_wmma_impl(
 	/* When rot_out > 1, bias is deferred to the fitq_rotate_out epilogue. */
 	const uint32_t add_bias_now = (rot_out <= 1u) ? has_bias : 0u;
 
+#if CINDER_HAS_NATIVE_I8_WMMA
 	if constexpr (A8) {
 		const bool  has_centre   = (kind == FITQ_KIND_PACKED || kind == FITQ_KIND_PACKEDROW);
 		const float delta_centre = has_centre ? (128.0f - fitq_centre_f32(code)) : 0.0f;
@@ -1612,13 +1615,15 @@ __device__ __forceinline__ void fitq_matmul_wmma_impl(
 					Y + static_cast<uint64_t>(m0) * R, R, s_row, bias, add_bias_now,
 					eff_unit, delta_centre, c, sh_a_sum, rows_valid, n0, R, wave, lane);
 			});
-	} else {
-		hip_wmma_gemm_block<_Float16>(
+	} else
+#endif
+	{
+		hip_wmma_gemm_block<gpu_f16>(
 			X_rot + static_cast<uint64_t>(m0) * K,
 			rows_valid, K,
 			Y + static_cast<uint64_t>(m0) * R, R,
 			bias, add_bias_now, n0, R,
-			[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+			[&](gpu_f16 *sh_B, uint32_t k0, uint32_t tid) {
 				fitq_wmma_load_b_tile_f16(sh_B, W, s_row, n0, R, k0, K,
 							  w_row_bytes, kind, code, unit_f32, w_words, tid);
 			});
@@ -1636,7 +1641,9 @@ extern "C" __global__ __launch_bounds__(128) void NAME(                         
 }
 
 FITQ_DEFINE_MATMUL_WMMA(matmul_fitq_wmma, false)
+#if CINDER_HAS_NATIVE_I8_WMMA
 FITQ_DEFINE_MATMUL_WMMA(matmul_fitq_wmma_a8, true)
+#endif
 #undef FITQ_DEFINE_MATMUL_WMMA
 
 /* -------------------------------------------------------------------------- */
@@ -2237,6 +2244,7 @@ __device__ __forceinline__ void fitq_moe_grouped_gate_up_wmma_impl(
 				 ((u_flags & FITQ_FLAG_MIXED_EXP) == 0u) &&
 				 (g.rot_out <= 1u) && (u.rot_out <= 1u);
 
+#if CINDER_HAS_NATIVE_I8_WMMA
 	if constexpr (A8) {
 		__shared__ int8_t sh_A[WMMA_BM * WMMA_I8_LDS] __attribute__((aligned(16)));
 		__shared__ int8_t sh_Bg[WMMA_BN * WMMA_I8_LDS] __attribute__((aligned(16)));
@@ -2331,36 +2339,38 @@ __device__ __forceinline__ void fitq_moe_grouped_gate_up_wmma_impl(
 				fitq_wmma_epilogue_store_i8(dst_u, R, us_off, nullptr, 0u, u_eu, u_dc,
 							    cu, a_sum, td.m_len, n0, R, wave, lane);
 			});
-	} else {
-		__shared__ _Float16 sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
-		__shared__ _Float16 sh_Bg[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
-		__shared__ _Float16 sh_Bu[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	} else
+#endif
+	{
+		__shared__ gpu_f16 sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
+		__shared__ gpu_f16 sh_Bg[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+		__shared__ gpu_f16 sh_Bu[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
 
-		auto load_g = [&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+		auto load_g = [&](gpu_f16 *sh_B, uint32_t k0, uint32_t tid) {
 			fitq_wmma_load_b_tile_f16(sh_B, g.w, gs, n0, R, k0, K,
 						  g.row_bytes, g.kind, g.code, g.unit_f32, g.w_words, tid);
 		};
-		auto load_u = [&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+		auto load_u = [&](gpu_f16 *sh_B, uint32_t k0, uint32_t tid) {
 			fitq_wmma_load_b_tile_f16(sh_B, u.w, us, ur0, u_row_lim, k0, K,
 						  u.row_bytes, u.kind, u.code, u.unit_f32, u.w_words, tid);
 		};
 
 		if (fuse_swiglu) {
-			hip_wmma_gemm2_swiglu_block_lds<_Float16>(
+			hip_wmma_gemm2_swiglu_block_lds<gpu_f16>(
 				sh_A, sh_Bg, sh_Bu, Xg, td.m_len, K, dst_g, R, n0, R, load_g, load_u);
 			return;
 		}
 		if (up_x_elem_offset == 0u) {
-			hip_wmma_gemm2_dual_block_lds<_Float16>(
+			hip_wmma_gemm2_dual_block_lds<gpu_f16>(
 				sh_A, sh_Bg, sh_Bu, Xg, td.m_len, K, dst_g, dst_u, R, n0, R, load_g, load_u);
 			return;
 		}
 
 		const float *Xu = X_rot + static_cast<uint64_t>(up_x_elem_offset) + static_cast<uint64_t>(td.m_start) * K;
-		hip_wmma_gemm_block_lds<_Float16>(
+		hip_wmma_gemm_block_lds<gpu_f16>(
 			sh_A, sh_Bg, Xg, td.m_len, K, dst_g, R, nullptr, 0u, n0, R, load_g);
 		__syncthreads();
-		hip_wmma_gemm_block_lds<_Float16>(
+		hip_wmma_gemm_block_lds<gpu_f16>(
 			sh_A, sh_Bu, Xu, td.m_len, K, dst_u, R, nullptr, 0u, n0, R, load_u);
 	}
 }
@@ -2382,7 +2392,9 @@ extern "C" __global__ __launch_bounds__(128) void NAME(                         
 }
 
 FITQ_DEFINE_MOE_GROUPED_GATE_UP_WMMA(moe_grouped_gate_up_fitq_wmma, false)
+#if CINDER_HAS_NATIVE_I8_WMMA
 FITQ_DEFINE_MOE_GROUPED_GATE_UP_WMMA(moe_grouped_gate_up_fitq_wmma_a8, true)
+#endif
 #undef FITQ_DEFINE_MOE_GROUPED_GATE_UP_WMMA
 
 extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_swiglu_epilogue_fitq(
@@ -2479,6 +2491,7 @@ __device__ __forceinline__ void fitq_moe_grouped_down_wmma_impl(
 	const uint16_t *ds = reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(down_s) +
 								static_cast<uint64_t>(td.local_exp) * s_stride);
 
+#if CINDER_HAS_NATIVE_I8_WMMA
 	if constexpr (A8) {
 		const bool  d_has_c = (d.kind == FITQ_KIND_PACKED || d.kind == FITQ_KIND_PACKEDROW);
 		const float d_dc    = d_has_c ? (128.0f - fitq_centre_f32(d.code)) : 0.0f;
@@ -2495,13 +2508,15 @@ __device__ __forceinline__ void fitq_moe_grouped_down_wmma_impl(
 					sorted_out + static_cast<uint64_t>(td.m_start) * R, R, ds,
 					nullptr, 0u, d_eu, d_dc, c, a_sum, td.m_len, n0, R, wave, lane);
 			});
-	} else {
-		hip_wmma_gemm_block<_Float16>(
+	} else
+#endif
+	{
+		hip_wmma_gemm_block<gpu_f16>(
 			act_rot + static_cast<uint64_t>(td.m_start) * K,
 			td.m_len, K,
 			sorted_out + static_cast<uint64_t>(td.m_start) * R, R,
 			nullptr, 0u, n0, R,
-			[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+			[&](gpu_f16 *sh_B, uint32_t k0, uint32_t tid) {
 				fitq_wmma_load_b_tile_f16(sh_B, d.w, ds, n0, R, k0, K,
 							  d.row_bytes, d.kind, d.code, d.unit_f32, d.w_words, tid);
 			});
@@ -2520,7 +2535,9 @@ extern "C" __global__ __launch_bounds__(128) void NAME(                         
 }
 
 FITQ_DEFINE_MOE_GROUPED_DOWN_WMMA(moe_grouped_down_fitq_wmma, false)
+#if CINDER_HAS_NATIVE_I8_WMMA
 FITQ_DEFINE_MOE_GROUPED_DOWN_WMMA(moe_grouped_down_fitq_wmma_a8, true)
+#endif
 #undef FITQ_DEFINE_MOE_GROUPED_DOWN_WMMA
 
 /*
@@ -2551,10 +2568,10 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_fitq_wmma_acc
 								static_cast<uint64_t>(td.local_exp) * s_stride);
 
 	const float fast_lim = hip_moe_fast_lim(top_k);
-	hip_wmma_gemm_block_epi<_Float16>(
+	hip_wmma_gemm_block_epi<gpu_f16>(
 		act_rot + static_cast<uint64_t>(td.m_start) * K,
 		td.m_len, K,
-		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+		[&](gpu_f16 *sh_B, uint32_t k0, uint32_t tid) {
 			fitq_wmma_load_b_tile_f16(sh_B, d.w, ds, n0, R, k0, K,
 						  d.row_bytes, d.kind, d.code, d.unit_f32, d.w_words, tid);
 		},
@@ -2565,13 +2582,11 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_fitq_wmma_acc
 			for (uint32_t fi = 0u; fi < 2u; fi++) {
 #pragma unroll
 				for (uint32_t fj = 0u; fj < 2u; fj++) {
-					const uint32_t col = n0 + wn * 32u + fj * 16u + wmma_c_col(lane);
-					if (col >= R)
-						continue;
 #pragma unroll
 					for (uint32_t e = 0u; e < 8u; e++) {
+						const uint32_t col = n0 + wn * 32u + fj * 16u + wmma_c_col(lane, e);
 						const uint32_t row = wm * 32u + fi * 16u + wmma_c_row(lane, e);
-						if (row < td.m_len) {
+						if (col < R && row < td.m_len) {
 							const uint32_t s   = td.m_start + row;
 							const uint32_t tok = sorted_tok_idx[s];
 							const float    wt  = sorted_weights[s];

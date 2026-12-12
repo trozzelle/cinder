@@ -49,7 +49,11 @@
 
 static constexpr uint32_t FA_BR      = 64u;  /* query rows per workgroup (4 waves x 16)            */
 static constexpr uint32_t FA_BC      = 16u;  /* keys per step == one physical paged KV block       */
+#ifdef __CUDACC__
+static constexpr uint32_t FA_P_LD    = 24u;  /* sh_P / V_t row stride: 16 keys + 8 element pad     */
+#else
 static constexpr uint32_t FA_P_LD    = 20u;  /* sh_P / V_t row stride: 16 keys + 4 element pad     */
+#endif
 static constexpr uint32_t FA_THREADS = 128u; /* 4 wave32s                                          */
 
 /* Pseudo KV format for an unrecognized kv_type: every element decodes to 0 (kv_load_elem fallthrough). */
@@ -59,24 +63,6 @@ static_assert(FA_BC == KV_BLOCK_SIZE, "FlashAttention key tile must equal the pa
 static_assert(FA_BC == 16u, "one P @ V WMMA k-step must cover exactly one KV block");
 static_assert(FA_BR == (FA_THREADS >> 5) * 16u, "each wave32 owns 16 query rows");
 
-/* Half-wave (16-lane) reductions: valid for a WMMA C/D row, which lives in one half-wave. */
-__device__ __forceinline__ float fa_halfwave_max(float v)
-{
-	v = fmaxf(v, __shfl_xor(v, 8, 32));
-	v = fmaxf(v, __shfl_xor(v, 4, 32));
-	v = fmaxf(v, __shfl_xor(v, 2, 32));
-	v = fmaxf(v, __shfl_xor(v, 1, 32));
-	return v;
-}
-
-__device__ __forceinline__ float fa_halfwave_sum(float v)
-{
-	v += __shfl_xor(v, 8, 32);
-	v += __shfl_xor(v, 4, 32);
-	v += __shfl_xor(v, 2, 32);
-	v += __shfl_xor(v, 1, 32);
-	return v;
-}
 
 /*
  * Stage the 64-row Q tile of head h as FP16: sh_Q[r][d] = Q[q0 + r, h, d]. Rows past n_items are
@@ -84,7 +70,7 @@ __device__ __forceinline__ float fa_halfwave_sum(float v)
  * reload the last valid row and are then zeroed) so the whole unrolled batch is in flight at once.
  */
 template <uint32_t D>
-__device__ __forceinline__ void fa_stage_q_tile(_Float16    *sh_Q,
+__device__ __forceinline__ void fa_stage_q_tile(gpu_f16     *sh_Q,
 						const float *q,
 						uint32_t     q0,
 						uint32_t     n_items,
@@ -111,9 +97,9 @@ __device__ __forceinline__ void fa_stage_q_tile(_Float16    *sh_Q,
 		const float  v2 = ok ? f.z : 0.0f;
 		const float  v3 = ok ? f.w : 0.0f;
 		uint2 w;
-		w.x = wmma_pack2<_Float16>(v0, v1);
-		w.y = wmma_pack2<_Float16>(v2, v3);
-		__builtin_memcpy(sh_Q + r * LD + 4u * c, &w, sizeof(w));
+		w.x = wmma_pack2<gpu_f16>(v0, v1);
+		w.y = wmma_pack2<gpu_f16>(v2, v3);
+		gpu_memcpy(sh_Q + r * LD + 4u * c, &w, sizeof(w));
 	}
 }
 
@@ -129,7 +115,7 @@ __device__ __forceinline__ void fa_stage_q_tile(_Float16    *sh_Q,
  * zeroed), so every global load of the unrolled batch is issued before the first one is consumed.
  */
 template <uint32_t D, bool TRANSPOSED, uint32_t KV_TYPE>
-__device__ __forceinline__ void fa_stage_kv_rows(_Float16      *sh,
+__device__ __forceinline__ void fa_stage_kv_rows(gpu_f16       *sh,
 						 const uint8_t *pool,
 						 uint32_t       phys,
 						 uint32_t       kvh,
@@ -153,18 +139,18 @@ __device__ __forceinline__ void fa_stage_kv_rows(_Float16      *sh,
 		const float v0 = (k < n_valid) ? l0 : 0.0f;
 		const float v1 = (k < n_valid) ? l1 : 0.0f;
 		if constexpr (TRANSPOSED) {
-			sh[d * FA_P_LD + k]        = static_cast<_Float16>(v0);
-			sh[(d + 1u) * FA_P_LD + k] = static_cast<_Float16>(v1);
+			sh[d * FA_P_LD + k]        = gpu_f16_from_f32(v0);
+			sh[(d + 1u) * FA_P_LD + k] = gpu_f16_from_f32(v1);
 		} else {
-			const uint32_t pk = wmma_pack2<_Float16>(v0, v1);
-			__builtin_memcpy(sh + k * (D + 8u) + d, &pk, sizeof(pk));
+			const uint32_t pk = wmma_pack2<gpu_f16>(v0, v1);
+			gpu_memcpy(sh + k * (D + 8u) + d, &pk, sizeof(pk));
 		}
 	}
 }
 
 /* Runtime kv_type (kernel argument, uniform) -> compile-time format specialization of the stager. */
 template <uint32_t D, bool TRANSPOSED>
-__device__ __forceinline__ void fa_stage_kv_block(_Float16      *sh,
+__device__ __forceinline__ void fa_stage_kv_block(gpu_f16       *sh,
 						  const uint8_t *pool,
 						  uint32_t       phys,
 						  uint32_t       kvh,
@@ -217,15 +203,14 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 	if (h >= n_heads || q0 >= n_items)
 		return; /* block-uniform: precedes every barrier */
 
-	__shared__ _Float16 sh_Q[FA_BR * FA_LD] __attribute__((aligned(16)));
-	__shared__ _Float16 sh_KV[(D * FA_P_LD > FA_BC * FA_LD) ? (D * FA_P_LD) : (FA_BC * FA_LD)]
+	__shared__ gpu_f16 sh_Q[FA_BR * FA_LD] __attribute__((aligned(16)));
+	__shared__ gpu_f16 sh_KV[(D * FA_P_LD > FA_BC * FA_LD) ? (D * FA_P_LD) : (FA_BC * FA_LD)]
 		__attribute__((aligned(16)));
-	__shared__ _Float16 sh_P[FA_BR * FA_P_LD] __attribute__((aligned(16)));
+	__shared__ gpu_f16 sh_P[FA_BR * FA_P_LD] __attribute__((aligned(16)));
 
 	const uint32_t tid  = threadIdx.x;
 	const uint32_t wave = tid >> 5;
 	const uint32_t lane = tid & 31u;
-	const uint32_t col  = wmma_c_col(lane);
 
 	const uint32_t gqa_ratio = (n_kv_heads > 0u) ? (n_heads / n_kv_heads) : 1u;
 	const uint32_t kvh       = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
@@ -284,28 +269,22 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 			/* Only blocks reaching past the wave's first row need the causal / tail mask. */
 			const bool masked = (kv_start + (FA_BC - 1u)) > wave_q_min;
 
-			/* 3-4. Mask, then half-wave online softmax entirely in registers. */
+			/* 3-4. Mask, then warp-row online softmax entirely in registers. */
+			f32x8 sv;
 #pragma unroll
 			for (uint32_t e = 0u; e < 8u; e++) {
 				const uint32_t row = wave_row0 + wmma_c_row(lane, e);
-				float sv = s[e] * scale;
+				const uint32_t col = wmma_c_col(lane, e);
+				float          v   = s[e] * scale;
 				if (masked) {
 					const uint32_t t = q0 + row;
 					if (kv_start + col > pos_base + t || t >= n_items)
-						sv = -INFINITY;
+						v = -INFINITY;
 				}
-				const float m_blk = fa_halfwave_max(sv);
-				const float m_new = fmaxf(m_reg[e], m_blk);
-				const float alpha = (l_reg[e] > 0.0f) ? expf(m_reg[e] - m_new) : 0.0f;
-				const float p_val = (sv > -1e30f) ? expf(sv - m_new) : 0.0f;
-				const float l_blk = fa_halfwave_sum(p_val);
-				l_reg[e] = l_reg[e] * alpha + l_blk;
-				m_reg[e] = m_new;
-#pragma unroll
-				for (uint32_t dt = 0u; dt < N_DT; dt++)
-					o[dt][e] *= alpha;
-				sh_P[row * FA_P_LD + col] = static_cast<_Float16>(p_val);
+				sv[e] = v;
 			}
+			wmma_flash_softmax_16x16<N_DT>(sv, m_reg, l_reg, o, N_DT,
+						       sh_P + wave_row0 * FA_P_LD, FA_P_LD, lane);
 		}
 
 		/* 5. K reads are done everywhere: restage V transposed over sh_KV. This barrier also
@@ -335,6 +314,7 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 		const uint32_t t = q0 + wave_row0 + wmma_c_row(lane, e);
 		if (t >= n_items)
 			continue;
+		const uint32_t col    = wmma_c_col(lane, e);
 		const float    inv_l  = (l_reg[e] > 0.0f) ? (1.0f / l_reg[e]) : 0.0f;
 		const uint64_t q_base = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
 					 static_cast<uint64_t>(h)) * static_cast<uint64_t>(D);

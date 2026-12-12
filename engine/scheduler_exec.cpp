@@ -3568,7 +3568,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 		switch (eng_.opts_.mode) {
 		case ExecMode::SingleCpu:
 		case ExecMode::SingleMetal:
-		case ExecMode::SingleHip: {
+		case ExecMode::SingleHip:
+		case ExecMode::SingleCuda: {
 			ScopedBackendScope p_scope(eng_.primary_.get(), pf_scope_plan, pf_scope_cap_ptr);
 			if (eng_.cfg_.has_ple() && !pf_skip_ple)
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
@@ -4320,6 +4321,7 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 	case ExecMode::SingleCpu:
 	case ExecMode::SingleMetal:
 	case ExecMode::SingleHip:
+	case ExecMode::SingleCuda:
 	case ExecMode::Speculative: {
 		ScopedBackendScope p_scope(any_dec_scope ? eng_.primary_.get() : nullptr,
 					   dec_plans, dec_cap_ptrs, B);
@@ -4575,6 +4577,7 @@ int DualGpuEngine::ExecState::run_embed_chunk(const int32_t *ids,
 	case ExecMode::SingleCpu:
 	case ExecMode::SingleMetal:
 	case ExecMode::SingleHip:
+	case ExecMode::SingleCuda:
 	case ExecMode::Speculative:    /* the target model; the draft side is never touched */
 	case ExecMode::PrefillDecode:  /* the prefill GPU holds the whole model */
 		if (eng_.cfg_.has_ple())
@@ -4846,6 +4849,7 @@ int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids,
 	case ExecMode::SingleCpu:
 	case ExecMode::SingleMetal:
 	case ExecMode::SingleHip:
+	case ExecMode::SingleCuda:
 	case ExecMode::Speculative:
 	case ExecMode::PrefillDecode:
 		if (eng_.cfg_.has_ple() && !skip_ple)

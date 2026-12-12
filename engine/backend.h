@@ -35,6 +35,7 @@ enum class BackendKind : uint32_t {
 	Cpu   = 0,
 	Metal = 1,
 	Hip   = 2,
+	Cuda  = 3,
 };
 
 inline constexpr uint32_t kMaxBatchSlots = 16u;
@@ -105,6 +106,7 @@ static_assert(sizeof(StateSnapshotHeader) == 40u, "StateSnapshotHeader v2 must b
 inline constexpr uint32_t kSnapMagicCpu   = 0x43534E50u; /* "CSNP" */
 inline constexpr uint32_t kSnapMagicMetal = 0x4D534E50u; /* "MSNP" */
 inline constexpr uint32_t kSnapMagicHip   = 0x48534E50u; /* "HSNP" */
+inline constexpr uint32_t kSnapMagicCuda  = 0x43554441u; /* "CUDA" */
 
 /*
  * Host-RAM serialized snapshot of a backend's owned KV cache + recurrent
@@ -158,7 +160,8 @@ inline int validate_state_snapshot_header(const StateSnapshot &snap,
 	std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
 	const bool portable_magic =
 		allow_portable_kv && !has_owned_recurrent && !has_mtp && !experts_only &&
-		(hdr.magic == kSnapMagicCpu || hdr.magic == kSnapMagicMetal || hdr.magic == kSnapMagicHip);
+		(hdr.magic == kSnapMagicCpu || hdr.magic == kSnapMagicMetal ||
+		 hdr.magic == kSnapMagicHip || hdr.magic == kSnapMagicCuda);
 	if ((hdr.magic != expected_magic && !portable_magic) || hdr.version != 2u ||
 	    hdr.layer_start != layer_start || hdr.layer_end != layer_end ||
 	    hdr.has_mtp != (has_mtp ? 1u : 0u) ||
@@ -900,6 +903,23 @@ std::unique_ptr<ComputeBackend> create_inkling2_hip_backend(const std::string &h
 bool probe_hip_device_vram(const std::string &hip_lib_path,
 			   uint64_t &out_total_bytes,
 			   uint64_t &out_free_bytes);
+
+/*
+ * NVIDIA CUDA backend over macnv's libcuda.dylib + precompiled cubin. `extra_ops` optionally registers
+ * one more weight-format handler next to the built-in ones before the kernels load; the caller keeps it,
+ * and `extra_state`, alive for the backend's lifetime.
+ */
+std::unique_ptr<ComputeBackend> create_cuda_backend(const std::string &cuda_lib_path,
+						    const std::string &cubin_path,
+						    const HipQuantOps *extra_ops = nullptr,
+						    void *extra_state = nullptr);
+/*
+ * Inkling 2 (inkling2_loop) NVIDIA CUDA backend (single-cuda topology).
+ */
+std::unique_ptr<ComputeBackend> create_inkling2_cuda_backend(const std::string &cuda_lib_path,
+							     const std::string &cubin_path,
+							     const HipQuantOps *extra_ops = nullptr,
+							     void *extra_state = nullptr);
 
 } /* namespace cinder */
 

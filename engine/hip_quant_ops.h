@@ -95,8 +95,8 @@ struct HipQuantDeviceOps {
 	void (*free_dev)(void *ctx, void *dev_ptr)                                      = nullptr;
 	/* Optional uninitialized device allocation (avoids host zero buffer + H2D copy). */
 	int  (*alloc_dev)(void *ctx, size_t nbytes, void *&out_dev)                     = nullptr;
+	int  (*get_optional_fn)(void *ctx, const char *name, hipFunction_t &out)        = nullptr;
 };
-
 
 /*
  * Device-local VRAM L3-pinned deterministic fixed-point int32/int64 MoE combine context.
@@ -340,6 +340,18 @@ struct HipQuantOps {
 				    const void *block_counts,
 				    uint32_t max_hot_blocks,
 				    bool use_ids) = nullptr;
+
+	/*
+	 * Optional fused dense gate + up + SwiGLU projection (nullable; returns -ENOTSUP when null or
+	 * ineligible for the current route). Computes out[t, r] = silu((x @ gate^T)[t, r]) * (x @ up^T)[t, r].
+	 */
+	int (*launch_gate_up_swiglu)(const void *state,
+				     const HipQuantLaunchCtx &lc,
+				     void *x,
+				     uint32_t n_tokens,
+				     const HipWeight &gate,
+				     const HipWeight &up,
+				     void *out) = nullptr;
 };
 
 class HipQuantRegistry {
@@ -391,6 +403,12 @@ public:
 			  const HipWeight &w,
 			  void *bias,
 			  void *y) const;
+	int launch_gate_up_swiglu(const HipQuantLaunchCtx &lc,
+				  void *x,
+				  uint32_t n_tokens,
+				  const HipWeight &gate,
+				  const HipWeight &up,
+				  void *out) const;
 	bool supports_matmul_blocks(WeightFormat fmt) const;
 	int launch_matmul_blocks(const HipQuantLaunchCtx &lc,
 				 void *x,

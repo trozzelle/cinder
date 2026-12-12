@@ -66,6 +66,7 @@ enum class ExecMode : uint32_t {
 	Speculative   = 4,
 	PrefillDecode = 5,
 	ExpertSplit   = 6, /* Stage 2b.2 heterogeneous MoE expert-split */
+	SingleCuda    = 7,
 };
 
 inline const char *exec_mode_name(ExecMode m)
@@ -78,6 +79,7 @@ inline const char *exec_mode_name(ExecMode m)
 	case ExecMode::ExpertSplit:   return "expert-split";
 	case ExecMode::Speculative:   return "speculative";
 	case ExecMode::PrefillDecode: return "prefill-decode";
+	case ExecMode::SingleCuda:    return "single-cuda";
 	}
 	return "unknown";
 }
@@ -196,6 +198,15 @@ struct EngineOptions {
 	/* HIP paths */
 	std::string hip_lib_path;
 	std::string hsaco_path;
+	/*
+	 * CUDA Graph decode capture and runtime options (applied to single-cuda backends).
+	 * `false` (--no-cuda-graph) disables capture for this engine; CINDER_NO_CUDA_GRAPH=1
+	 * disables capture for every CUDA backend created in the process.
+	 */
+	float       cuda_vram_budget_gb = 0.0f; /* CUDA VRAM cap (GB) for KV pool sizing; 0 = auto (87.5% of reported VRAM, 21.0 if unreported) */
+	bool        enable_cuda_graph   = true;
+	std::string cuda_lib_path;
+	std::string cubin_path;
 };
 
 /*
@@ -336,6 +347,7 @@ using ScopeTokenCallback   = std::function<void(const scope::ScopeTokenEvent &ev
  * (GiB), or 28.0 when the runtime reports none (hip_total_vram_bytes == 0).
  */
 float resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram_bytes);
+float resolve_auto_cuda_budget_gb(float requested_gb, uint64_t cuda_total_vram_bytes);
 
 /*
  * Metal working-set budget in bytes for the placement preflight: `requested_gb` (GB) when finite and > 0,

@@ -220,6 +220,10 @@ fi
 if (( WITH_HIP )) && [[ -f "$ROOT/build/engine/r9700_ops.hsaco" ]]; then
   stage_file hip "$ROOT/build/engine/r9700_ops.hsaco" "share/cinder/r9700_ops.hsaco"
 fi
+for cubin in "$ROOT"/build/engine/cuda_sm*_ops.cubin; do
+  [[ -f "$cubin" ]] || continue
+  stage_file cuda "$cubin" "share/cinder/$(basename "$cubin")"
+done
 
 # Licenses
 stage_file core "$ROOT/LICENSE" "share/cinder/licenses/LICENSE"
