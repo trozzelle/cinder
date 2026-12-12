@@ -447,10 +447,69 @@ int xml_params_rule(GrammarBuilder &b, const ToolFunction &fn, const XmlParamSty
 
 constexpr std::string_view kGemmaEsc = "<escape>";
 
+bool gemma_is_bare_key(std::string_view k)
+{
+	if (k.empty())
+		return false;
+	for (char ch : k) {
+		const unsigned char uc = static_cast<unsigned char>(ch);
+		if (!(std::isalnum(uc) || ch == '_' || ch == '-' || ch == '.'))
+			return false;
+	}
+	return true;
+}
+
+std::string gemma_encode_string(std::string_view s)
+{
+	if (s.find(kGemmaEsc) == std::string_view::npos)
+		return std::string(kGemmaEsc) + std::string(s) + std::string(kGemmaEsc);
+	return dumps_compact(JsonValue(std::string(s)));
+}
+
+std::string gemma_encode_key(std::string_view k)
+{
+	return gemma_is_bare_key(k) ? std::string(k) : gemma_encode_string(k);
+}
+
+bool gemma_json_equal(const JsonValue &a, const JsonValue &b)
+{
+	if (a.is_number() && b.is_number())
+		return a.as_double() == b.as_double();
+	if (a.type() != b.type())
+		return false;
+	switch (a.type()) {
+	case JsonValue::Type::Null:   return true;
+	case JsonValue::Type::Bool:   return a.as_bool() == b.as_bool();
+	case JsonValue::Type::String: return a.as_string() == b.as_string();
+	case JsonValue::Type::Array: {
+		const auto &aa = a.as_array(), &ba = b.as_array();
+		if (aa.size() != ba.size())
+			return false;
+		for (size_t i = 0u; i < aa.size(); i++)
+			if (!gemma_json_equal(aa[i], ba[i]))
+				return false;
+		return true;
+	}
+	case JsonValue::Type::Object: {
+		const auto &ao = a.as_object(), &bo = b.as_object();
+		if (ao.size() != bo.size())
+			return false;
+		for (const auto &kv : ao) {
+			const JsonValue *bv = b.find(kv.first);
+			if (!bv || !gemma_json_equal(kv.second, *bv))
+				return false;
+		}
+		return true;
+	}
+	default:
+		return false;
+	}
+}
+
 std::string gemma_literal(const JsonValue &v)
 {
 	if (v.is_string())
-		return std::string(kGemmaEsc) + v.as_string() + std::string(kGemmaEsc);
+		return gemma_encode_string(v.as_string());
 	if (v.is_array()) {
 		std::string out = "[";
 		for (size_t i = 0u; i < v.as_array().size(); i++) {
@@ -466,7 +525,7 @@ std::string gemma_literal(const JsonValue &v)
 		for (size_t i = 0u; i < keys.size(); i++) {
 			if (i > 0u)
 				out += ",";
-			out += *keys[i] + ":" + gemma_literal(*v.find(*keys[i]));
+			out += gemma_encode_key(*keys[i]) + ":" + gemma_literal(*v.find(*keys[i]));
 		}
 		return out + "}";
 	}
@@ -577,18 +636,29 @@ int gemma_object_rule(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue 
 		return 0;
 	}
 
+	for (const std::string &r : required) {
+		if (!props->find(r)) {
+			set_err(err, "required property '" + r + "' is not declared in 'properties'");
+			return -ENOTSUP;
+		}
+	}
 	const auto keys = props->ordered_keys();
 	std::vector<uint32_t> val_rules;
 	std::vector<bool>     is_req;
 	val_rules.reserve(keys.size());
 	is_req.reserve(keys.size());
+	size_t opt_run = 0u;
 	for (const std::string *k : keys) {
+		const bool req_k = std::find(required.begin(), required.end(), *k) != required.end();
+		opt_run = req_k ? 0u : opt_run + 1u;
+		if (int rc = xml_consecutive_optional_check(opt_run, err); rc != 0)
+			return rc;
 		uint32_t vr = 0u;
 		int rc = gemma_value_rule(b, c, *props->find(*k), vr, err, depth + 1u);
 		if (rc != 0)
 			return rc;
 		val_rules.push_back(vr);
-		is_req.push_back(std::find(required.begin(), required.end(), *k) != required.end());
+		is_req.push_back(req_k);
 	}
 
 	/* Build comma-separated property sequence handling required & optional properties cleanly. */
@@ -599,19 +669,19 @@ int gemma_object_rule(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue 
 	uint32_t next_from_empty    = tail_empty; /* no comma yet */
 
 	for (size_t ii = keys.size(); ii-- > 0u;) {
-		const std::string &k = *keys[ii];
-		const uint32_t     vr = val_rules[ii];
+		const std::string enc_k = gemma_encode_key(*keys[ii]);
+		const uint32_t    vr    = val_rules[ii];
 
 		const uint32_t r_after = b.add_rule();
 		const uint32_t r_empty = b.add_rule();
 
 		/* Present branch: with leading ',' for r_after, without for r_empty. */
-		GrammarBuilder::Seq s_after = b.literal("," + k + ":");
+		GrammarBuilder::Seq s_after = b.literal("," + enc_k + ":");
 		s_after.push_back(GrammarBuilder::ref(vr));
 		s_after.push_back(GrammarBuilder::ref(next_after_present));
 		b.add_alt(r_after, std::move(s_after));
 
-		GrammarBuilder::Seq s_empty = b.literal(k + ":");
+		GrammarBuilder::Seq s_empty = b.literal(enc_k + ":");
 		s_empty.push_back(GrammarBuilder::ref(vr));
 		s_empty.push_back(GrammarBuilder::ref(next_after_present));
 		b.add_alt(r_empty, std::move(s_empty));
@@ -623,7 +693,6 @@ int gemma_object_rule(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue 
 		next_after_present = r_after;
 		next_from_empty    = r_empty;
 	}
-
 	GrammarBuilder::Seq obj = b.literal("{");
 	obj.push_back(GrammarBuilder::ref(next_from_empty));
 	b.append_literal(obj, "}");
@@ -635,6 +704,10 @@ int gemma_object_rule(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue 
 int gemma_value_rule(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &schema,
 		     uint32_t &out_rule, std::string *err, uint32_t depth)
 {
+	if (depth > 32u) {
+		set_err(err, "Gemma schema nesting depth exceeded");
+		return -ENOTSUP;
+	}
 	const JsonValue *s = nullptr;
 	if (int rc = xml_resolve_schema(c, schema, s, err); rc != 0)
 		return rc;
@@ -646,11 +719,34 @@ int gemma_value_rule(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &
 		out_rule = gemma_any_value_rule(b, 0u);
 		return 0;
 	}
+	for (const char *unsup : {"not", "if", "dependentSchemas", "unevaluatedItems"}) {
+		if (s->find(unsup)) {
+			set_err(err, std::string("schema keyword '") + unsup + "' is not supported in Gemma tool schemas");
+			return -ENOTSUP;
+		}
+	}
+	if (const JsonValue *ui = s->find("uniqueItems"); ui && ui->is_bool() && ui->as_bool()) {
+		set_err(err, "schema keyword 'uniqueItems: true' is not supported in Gemma tool schemas");
+		return -ENOTSUP;
+	}
 	if (s->find("enum") || s->find("const")) {
 		std::vector<const JsonValue *> vals;
-		if (const JsonValue *cv = s->find("const"))
+		const JsonValue *cv = s->find("const");
+		const JsonValue *en = s->find("enum");
+		if (en && !en->is_array()) {
+			set_err(err, "'enum' must be an array");
+			return -EINVAL;
+		}
+		if (cv && en) {
+			for (const JsonValue &v : en->as_array()) {
+				if (gemma_json_equal(*cv, v)) {
+					vals.push_back(cv);
+					break;
+				}
+			}
+		} else if (cv) {
 			vals.push_back(cv);
-		if (const JsonValue *en = s->find("enum"); en && en->is_array()) {
+		} else if (en) {
 			for (const JsonValue &v : en->as_array())
 				vals.push_back(&v);
 		}
@@ -664,6 +760,28 @@ int gemma_value_rule(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &
 			return -EINVAL;
 		}
 		out_rule = b.literal_set_rule(std::move(lits));
+		return 0;
+	}
+	if (const JsonValue *u = s->find("anyOf") ? s->find("anyOf") : s->find("oneOf")) {
+		if (!u->is_array() || u->as_array().empty()) {
+			set_err(err, "anyOf/oneOf must be a non-empty array");
+			return -EINVAL;
+		}
+		if (u->as_array().size() > 256u) {
+			set_err(err, "anyOf/oneOf exceeds 256 branches");
+			return -ENOTSUP;
+		}
+		std::vector<GrammarBuilder::Seq> ualts;
+		for (const JsonValue &br : u->as_array()) {
+			uint32_t br_r = 0u;
+			int rc = gemma_value_rule(b, c, br, br_r, err, depth + 1u);
+			if (rc != 0)
+				return rc;
+			ualts.push_back({GrammarBuilder::ref(br_r)});
+		}
+		if (s->find("nullable") && s->find("nullable")->as_bool(false))
+			ualts.push_back(b.literal("null"));
+		out_rule = b.alt_rule(std::move(ualts));
 		return 0;
 	}
 
@@ -725,10 +843,30 @@ int gemma_value_rule(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &
 					return rc;
 			}
 			uint32_t min_it = 0u, max_it = kGrammarRepInf;
-			if (const JsonValue *mi = s->find("minItems"); mi && mi->is_number() && mi->as_int(0) >= 0)
-				min_it = static_cast<uint32_t>(mi->as_int(0));
-			if (const JsonValue *mx = s->find("maxItems"); mx && mx->is_number() && mx->as_int(0) >= 0)
-				max_it = static_cast<uint32_t>(mx->as_int(0));
+			auto parse_item_bound = [&](const char *k, uint32_t &dst) -> int {
+				const JsonValue *bv = s->find(k);
+				if (!bv)
+					return 0;
+				if (!bv->is_number()) {
+					set_err(err, std::string("'") + k + "' must be a non-negative integer");
+					return -EINVAL;
+				}
+				const double d = bv->as_double();
+				if (!std::isfinite(d) || d < 0.0 || std::floor(d) != d || d > 4096.0) {
+					set_err(err, std::string("'") + k + "' must be an integer in [0, 4096]");
+					return -EINVAL;
+				}
+				dst = static_cast<uint32_t>(d);
+				return 0;
+			};
+			if (int rc = parse_item_bound("minItems", min_it); rc != 0)
+				return rc;
+			if (int rc = parse_item_bound("maxItems", max_it); rc != 0)
+				return rc;
+			if (max_it != kGrammarRepInf && max_it < min_it) {
+				set_err(err, "'maxItems' must be >= 'minItems'");
+				return -EINVAL;
+			}
 			const uint32_t body = b.repeat_rule({GrammarBuilder::ref(item_r)}, b.literal(","), min_it, max_it);
 			GrammarBuilder::Seq seq = b.literal("[");
 			seq.push_back(GrammarBuilder::ref(body));

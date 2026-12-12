@@ -744,8 +744,8 @@ void test_review_regressions()
 		CHECK_EQ(tok_moved.format_messages(ArchKind::Qwen3, {ChatMessage{"user", "ok"}}, true, false, ids), 0);
 		CHECK(!ids.empty());
 
-		/* Glm5Next stays ToolCallFormat::None in PR 1 until GlmXml parser/grammar lands. */
-		CHECK_EQ(tool_call_format_for(ArchKind::Glm5Next, false), ToolCallFormat::None);
+		/* Glm5Next maps to GlmXml once GlmXml parser/grammar exist. */
+		CHECK_EQ(tool_call_format_for(ArchKind::Glm5Next, false), ToolCallFormat::GlmXml);
 	}
 }
 

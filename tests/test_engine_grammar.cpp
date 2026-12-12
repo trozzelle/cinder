@@ -4687,6 +4687,282 @@ void test_expanded_tool_call_formats()
 	std::printf("[PASS] expanded_tool_call_formats (6 new formats + MistralV11 + DeepSeekV31 parsers & CFG grammars)\n");
 }
 
+void test_expanded_tool_call_review_regressions()
+{
+	auto parse_json = [](std::string_view s) -> JsonValue {
+		JsonValue        v;
+		std::string      err;
+		JsonParseOptions po;
+		po.preserve_key_order = true;
+		if (json_parse(s, v, &err, po) != 0)
+			g_fails++;
+		return v;
+	};
+	auto make_tools = [&](std::string_view json_s) -> std::vector<ToolFunction> {
+		std::vector<ToolFunction> out;
+		std::string err;
+		if (parse_tools(parse_json(json_s), out, &err) != 0)
+			g_fails++;
+		return out;
+	};
+	auto stream_parse = [](ToolCallFormat fmt, const std::vector<ToolFunction> &tools, std::string_view text,
+			       bool well_formed, std::string &out_content, std::vector<ParsedToolCall> &out_calls) {
+		ToolCallStreamParser p(fmt, &tools);
+		p.set_well_formed(well_formed);
+		out_content.clear();
+		out_calls.clear();
+		for (size_t i = 0u; i < text.size(); i++)
+			p.feed(text.substr(i, 1u), out_content, out_calls);
+		p.finish(out_content, out_calls);
+	};
+
+	/* 1. GLM XML & MiniMax embedded closing tags + JSON-typed parameters (CFG + streaming round-trip). */
+	{
+		const auto tools = make_tools(R"([{
+			"type": "function",
+			"function": {
+				"name": "emit",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"msg": {"type": "string"},
+						"meta": {"type": "object", "properties": {"tag": {"type": "string"}}, "required": ["tag"]}
+					},
+					"required": ["msg", "meta"]
+				}
+			}
+		}])");
+		std::string content;
+		std::vector<ParsedToolCall> calls;
+
+		const std::string glm_payload =
+			"<tool_call>emit"
+			"<arg_key>msg</arg_key><arg_value>has </tool_call> inside</arg_value>"
+			"<arg_key>meta</arg_key><arg_value>{\"tag\":\"</arg_value></tool_call>\"}</arg_value>"
+			"</tool_call>";
+		stream_parse(ToolCallFormat::GlmXml, tools, glm_payload, true, content, calls);
+		CHECK(calls.size() == 1u && calls[0].name == "emit" && content.empty(),
+		      "GLM XML embedded </tool_call> and JSON </arg_value> parse cleanly");
+		if (calls.size() == 1u) {
+			JsonValue a = parse_json(calls[0].arguments);
+			CHECK(a.find("msg")->as_string() == "has </tool_call> inside", "GLM XML msg preserved");
+			CHECK(a.find("meta")->is_object() &&
+				      a.find("meta")->find("tag")->as_string() == "</arg_value></tool_call>",
+			      "GLM XML JSON meta preserved");
+		}
+
+		const std::string mm_payload =
+			"<minimax:tool_call><invoke name=\"emit\">"
+			"<parameter name=\"msg\">contains </invoke> and </minimax:tool_call></parameter>"
+			"<parameter name=\"meta\">{\"tag\":\"</parameter></invoke></minimax:tool_call>\"}</parameter>"
+			"</invoke></minimax:tool_call>";
+		stream_parse(ToolCallFormat::MiniMax, tools, mm_payload, true, content, calls);
+		CHECK(calls.size() == 1u && calls[0].name == "emit" && content.empty(),
+		      "MiniMax embedded </invoke>, </minimax:tool_call>, and JSON </parameter> parse cleanly");
+		if (calls.size() == 1u) {
+			JsonValue a = parse_json(calls[0].arguments);
+			CHECK(a.find("msg")->as_string() == "contains </invoke> and </minimax:tool_call>",
+			      "MiniMax msg preserved");
+			CHECK(a.find("meta")->is_object() &&
+				      a.find("meta")->find("tag")->as_string() == "</parameter></invoke></minimax:tool_call>",
+			      "MiniMax JSON meta preserved");
+		}
+	}
+
+	/* 2. Mistral v11 prose / malformed recovery preserves subsequent valid calls. */
+	{
+		const auto tools = make_tools(R"([{"type":"function","function":{"name":"ping","parameters":{"type":"object"}}}])");
+		std::string content;
+		std::vector<ParsedToolCall> calls;
+
+		stream_parse(ToolCallFormat::Mistral, tools,
+			     "Note: [TOOL_CALLS] starts calls.\n[TOOL_CALLS]ping[ARGS]{}",
+			     false, content, calls);
+		CHECK(calls.size() == 1u && calls[0].name == "ping" &&
+			      content.find("starts calls.") != std::string::npos,
+		      "Mistral v11 prose [TOOL_CALLS] does not swallow subsequent valid call");
+
+		stream_parse(ToolCallFormat::Mistral, tools,
+			     "[TOOL_CALLS]bad[ARGS]123[TOOL_CALLS]ping[ARGS]{}",
+			     false, content, calls);
+		CHECK(calls.size() == 1u && calls[0].name == "ping" &&
+			      content.find("bad[ARGS]123") != std::string::npos,
+		      "Mistral v11 malformed non-object [ARGS] restores buffer and parses later valid call");
+	}
+
+	/* 3. Gemma CFG schema compiler: non-identifier keys, <escape> in literals, array bounds, required, const/enum, anyOf. */
+	{
+		const auto tools = make_tools(R"([{
+			"type": "function",
+			"function": {
+				"name": "gemma_edge",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"a/b": {"const": "x<escape>y", "enum": ["x<escape>y", "other"]},
+						"x y": {"anyOf": [{"type": "string"}, {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}]},
+						"arr": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "maxItems": 2}
+					},
+					"required": ["a/b", "x y", "arr"]
+				}
+			}
+		}])");
+		ToolGrammarSpec spec;
+		spec.fmt                       = ToolCallFormat::Gemma;
+		spec.tools                     = &tools;
+		spec.choice.mode               = ToolChoiceMode::Function;
+		spec.choice.name               = "gemma_edge";
+		spec.parallel                  = false;
+		spec.root.optional_block_open  = "<think>";
+		spec.root.optional_block_close = "</think>";
+		auto g = std::make_shared<Grammar>();
+		std::string err;
+		CHECK(build_tool_call_grammar(spec, *g, &err) == 0, ("Gemma edge schema compiles: " + err).c_str());
+
+		const std::string sample =
+			"<think>plan</think><start_function_call>call:gemma_edge{"
+			"<escape>a/b<escape>:\"x<escape>y\","
+			"<escape>x y<escape>:{n:7},"
+			"arr:[1,2]}<end_function_call>";
+		CHECK(exact_match(g, sample), "Gemma edge CFG accepts quoted keys, <escape> literal, anyOf object, and <think>");
+		CHECK(!exact_match(g, "<start_function_call>call:gemma_edge{"
+				      "<escape>a/b<escape>:\"x<escape>y\","
+				      "<escape>x y<escape>:{n:7},"
+				      "arr:[]}<end_function_call>"),
+		      "Gemma edge CFG rejects arr violating minItems=1");
+
+		/* Strip <think>...</think> as server ReasoningStreamParser does, then verify parser round-trip. */
+		const std::string call_only = sample.substr(sample.find("<start_function_call>"));
+		std::string content;
+		std::vector<ParsedToolCall> calls;
+		stream_parse(ToolCallFormat::Gemma, tools, call_only, true, content, calls);
+		CHECK(calls.size() == 1u && calls[0].name == "gemma_edge", "Gemma edge call round-trips through parser");
+		if (calls.size() == 1u) {
+			JsonValue a = parse_json(calls[0].arguments);
+			CHECK(a.find("a/b") && a.find("a/b")->as_string() == "x<escape>y", "Gemma non-ident key + <escape> literal");
+			CHECK(a.find("x y") && a.find("x y")->is_object() && a.find("x y")->find("n")->as_int() == 7,
+			      "Gemma anyOf object branch parsed");
+		}
+
+		/* Negative schema validations in Gemma compiler. */
+		auto expect_gemma_err = [&](std::string_view schema_s, int want_rc, const char *label) {
+			const auto t = make_tools(std::string(R"([{"type":"function","function":{"name":"f","parameters":)") +
+						  std::string(schema_s) + "}}]");
+			ToolGrammarSpec sp;
+			sp.fmt         = ToolCallFormat::Gemma;
+			sp.tools       = &t;
+			sp.choice.mode = ToolChoiceMode::Required;
+			Grammar     gg;
+			std::string e;
+			CHECK(build_tool_call_grammar(sp, gg, &e) == want_rc, label);
+		};
+		expect_gemma_err(R"({"type":"object","properties":{"a":{"type":"array","minItems":-1}}})",
+				 -EINVAL, "Gemma rejects negative minItems");
+		expect_gemma_err(R"({"type":"object","properties":{"a":{"type":"array","maxItems":5000}}})",
+				 -EINVAL, "Gemma rejects maxItems > 4096");
+		expect_gemma_err(R"({"type":"object","properties":{"a":{"type":"array","minItems":3,"maxItems":1}}})",
+				 -EINVAL, "Gemma rejects maxItems < minItems");
+		expect_gemma_err(R"({"type":"object","properties":{"a":{"type":"string"}},"required":["missing"]})",
+				 -ENOTSUP, "Gemma rejects undeclared required property");
+		expect_gemma_err(R"({"type":"object","properties":{"a":{"const":"x","enum":["y"]}}})",
+				 -EINVAL, "Gemma rejects disjoint const/enum");
+		expect_gemma_err(R"({"type":"object","properties":{"a":{"not":{"type":"string"}}}})",
+				 -ENOTSUP, "Gemma rejects unsupported 'not' keyword");
+	}
+
+	/* 4. DeepSeek V3.1 tool named "function", unclosed fence with ``` in string, and variant tightening. */
+	{
+		const auto tools = make_tools(R"([{"type":"function","function":{"name":"function","parameters":{"type":"object","properties":{"code":{"type":"string"}}}}}])");
+		std::string content;
+		std::vector<ParsedToolCall> calls;
+		const std::string ds_v31_fn =
+			"<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "begin\xef\xbd\x9c>"
+			"<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>"
+			"function<\xef\xbd\x9c" "tool\xe2\x96\x81" "sep\xef\xbd\x9c>{\"code\":\"ok\"}"
+			"<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>"
+			"<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "end\xef\xbd\x9c>";
+		stream_parse(ToolCallFormat::DeepSeek, tools, ds_v31_fn, true, content, calls);
+		CHECK(calls.size() == 1u && calls[0].name == "function",
+		      "DeepSeek V3.1 tool literally named 'function' parses cleanly");
+
+		const std::string ds_unclosed_fence =
+			"<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "begin\xef\xbd\x9c>"
+			"<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>"
+			"function<\xef\xbd\x9c" "tool\xe2\x96\x81" "sep\xef\xbd\x9c>function\n```json\n{\"code\":\"a ``` b\"}"
+			"<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>"
+			"<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "end\xef\xbd\x9c>";
+		stream_parse(ToolCallFormat::DeepSeek, tools, ds_unclosed_fence, false, content, calls);
+		CHECK(calls.size() == 1u && parse_json(calls[0].arguments).find("code")->as_string() == "a ``` b",
+		      "DeepSeek unclosed fence does not truncate at ``` inside JSON string");
+
+		Tokenizer empty_tok;
+		const std::string ds_v3_dyn_tpl =
+			"<\xef\xbd\x9c" "tool\xe2\x96\x81" "calls\xe2\x96\x81" "begin\xef\xbd\x9c>"
+			"{{ tool['type'] }}<\xef\xbd\x9c" "tool\xe2\x96\x81" "sep\xef\xbd\x9c>\n```json\n";
+		const ResolvedToolFormat r_v3 =
+			resolve_tool_call_format("auto", ds_v3_dyn_tpl, empty_tok, ArchKind::DeepSeekMla);
+		CHECK(r_v3.format == ToolCallFormat::DeepSeek && r_v3.variant == ToolFormatVariant::Default,
+		      "DeepSeek V3 dynamic template with ```json stays Default variant");
+		const ResolvedToolFormat r_override =
+			resolve_tool_call_format("deepseek", "custom template without ds markers", empty_tok, ArchKind::Qwen3);
+		CHECK(r_override.format == ToolCallFormat::DeepSeek && r_override.variant == ToolFormatVariant::Default,
+		      "--tool-call-parser deepseek with unrelated template stays Default variant");
+		CHECK(tool_call_format_for(ArchKind::Glm5Next, false) == ToolCallFormat::GlmXml,
+		      "Glm5Next maps to GlmXml once GlmXml parser/grammar exist");
+	}
+
+	/* 5. Vocabulary fallback for <minimax:tool_call> and <arg_key>, plus Kimi K2 skipped_close_ recovery. */
+	{
+		char dir_tmpl[] = "/tmp/cinder_tool_vocab_XXXXXX";
+		char *td_p      = ::mkdtemp(dir_tmpl);
+		CHECK(td_p != nullptr, "mkdtemp for vocab fallback test");
+		if (td_p) {
+			const std::string dir(td_p);
+			auto write_tok = [&](const char *extra_tok) {
+				std::ofstream os(dir + "/tokenizer.json");
+				os << R"({"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"b":1,")" << extra_tok
+				   << R"(":2},"merges":[]},"added_tokens":[{"id":2,"content":")" << extra_tok
+				   << R"(","special":true}]})";
+				std::ofstream cfg(dir + "/tokenizer_config.json");
+				cfg << "{}";
+			};
+			write_tok("<minimax:tool_call>");
+			Tokenizer mm_tok;
+			std::string err;
+			CHECK(mm_tok.load_from_hf_json(dir, &err) == 0, err.c_str());
+			CHECK(resolve_tool_call_format("auto", "", mm_tok, ArchKind::DeepSeekMla).format == ToolCallFormat::MiniMax,
+			      "vocab fallback detects MiniMax from <minimax:tool_call>");
+
+			write_tok("<arg_key>");
+			Tokenizer glm_tok;
+			CHECK(glm_tok.load_from_hf_json(dir, &err) == 0, err.c_str());
+			CHECK(resolve_tool_call_format("auto", "", glm_tok, ArchKind::DeepSeekMla).format == ToolCallFormat::GlmXml,
+			      "vocab fallback detects GlmXml from <arg_key>");
+
+			std::remove((dir + "/tokenizer.json").c_str());
+			std::remove((dir + "/tokenizer_config.json").c_str());
+			::rmdir(dir.c_str());
+		}
+
+		/* Kimi K2 unclosed quote recovery in drain_delimited_calls recovers subsequent valid call. */
+		const auto tools = make_tools(R"([{"type":"function","function":{"name":"ok_fn","parameters":{"type":"object"}}}])");
+		std::string content;
+		std::vector<ParsedToolCall> calls;
+		const std::string kimi_malformed =
+			"<|tool_calls_section_begin|>"
+			"<|tool_call_begin|>functions.bad:0<|tool_call_argument_begin|>{\"unclosed\":\"str<|tool_call_end|>"
+			"<|tool_call_begin|>functions.ok_fn:1<|tool_call_argument_begin|>{}<|tool_call_end|>\n   "
+			"<|tool_calls_section_end|>after";
+		stream_parse(ToolCallFormat::KimiK2, tools, kimi_malformed, false, content, calls);
+		CHECK(calls.size() == 1u && calls[0].name == "ok_fn" &&
+			      content.find("after") != std::string::npos &&
+			      content.find("\n   after") == std::string::npos,
+		      "Kimi K2 skipped_close_ recovers subsequent valid call and drops internal section whitespace");
+	}
+
+	std::printf("[PASS] expanded_tool_call_review_regressions\n");
+}
+
 } /* namespace */
 
 int main()
@@ -4731,6 +5007,7 @@ int main()
 	test_matcher_checkpoint_across_arena_compaction();
 	test_scoped_constraint_checkpoint();
 	test_expanded_tool_call_formats();
+	test_expanded_tool_call_review_regressions();
 	test_mask_latency_bench();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_grammar: %d FAILURES\n", g_fails);

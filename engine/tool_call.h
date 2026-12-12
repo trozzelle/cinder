@@ -183,12 +183,14 @@ private:
 	bool parse_kimi_k2(const std::string &body, std::vector<ParsedToolCall> &out_calls) const;
 	bool parse_deepseek(const std::string &body, std::vector<ParsedToolCall> &out_calls) const;
 	bool parse_gemma(const std::string &body, std::vector<ParsedToolCall> &out_calls) const;
-	bool parse_minimax(const std::string &body, std::vector<ParsedToolCall> &out_calls) const;
+	bool parse_minimax(const std::string &body, std::vector<ParsedToolCall> &out_calls, bool *clean = nullptr) const;
 	bool parse_llama3(const std::string &body, std::vector<ParsedToolCall> &out_calls) const;
-	/* Qwen XML: is the parameter typed as JSON (non-string), so its value ends outside JSON strings? */
+	/* XML formats: is the parameter typed as JSON (non-string), so its value ends outside JSON strings? */
 	bool param_json_typed(const ToolFunction *fn, const std::string &key) const;
-	/* Qwen XML: does pos fall inside an open parameter value of the block body? */
+	/* Qwen / GLM / MiniMax XML: does pos fall inside an open parameter value of the block body? */
 	bool xml_inside_parameter(const std::string &body, size_t pos) const;
+	bool glm_xml_inside_value(const std::string &body, size_t pos) const;
+	bool minimax_inside_parameter(const std::string &body, size_t pos) const;
 };
 
 /* Unique OpenAI-style tool call id ("call_" + 24 hex chars). */
