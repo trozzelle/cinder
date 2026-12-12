@@ -335,10 +335,19 @@ inline uint ink2_phys_block(device const uint *table, uint ring_blocks, uint rin
  */
 inline void ink2_store_kv_row(uint kv_type, device float *x, float f, device uchar *dst, uint hd, uint lane)
 {
-	if (kv_type == KV_TYPE_F16) {
-		device half *h = (device half *)dst;
-		for (uint i = lane; i < hd; i += 32u)
-			h[i] = half(x[i] * f);
+	if (!kv_type_uses_group32(kv_type)) {
+		if (kv_type == KV_TYPE_F16) {
+			device half *h = (device half *)dst;
+			for (uint i = lane; i < hd; i += 32u)
+				h[i] = half(x[i] * f);
+		} else if (kv_type == KV_TYPE_BF16) {
+			device ushort *b = (device ushort *)dst;
+			for (uint i = lane; i < hd; i += 32u)
+				b[i] = f32_to_bf16_bits(x[i] * f);
+		} else {
+			for (uint i = lane; i < hd; i += 32u)
+				dst[i] = kv_f32_to_fp8_e4m3fn(x[i] * f);
+		}
 		return;
 	}
 	for (uint i = lane; i < hd; i += 32u)
@@ -566,8 +575,16 @@ kernel void ink2_attention(device const float *q        [[buffer(0)]],
 		const uint pa = p.pos + t;
 		const uint j0 = (p.window > 0u && pa + 1u > p.window) ? pa + 1u - p.window : 0u;
 
-		for (uint i = lane; i < hd; i += 32u)
-			qs[sg][i] = q[(ulong(t) * p.H + h) * hd + i];
+		if (kv_type_is_rotated(p.kv_type_k)) {
+			const uint ng = hd >> 5;
+			for (uint grp = 0u; grp < ng; grp++) {
+				const uint i = (grp << 5) + lane;
+				qs[sg][i] = kv_rht32_forward_wave(q[(ulong(t) * p.H + h) * hd + i], lane);
+			}
+		} else {
+			for (uint i = lane; i < hd; i += 32u)
+				qs[sg][i] = q[(ulong(t) * p.H + h) * hd + i];
+		}
 		for (uint r = lane; r < R; r += 32u)
 			rs[sg][r] = rel[(ulong(t) * p.H + h) * R + r];
 		simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -675,11 +692,27 @@ kernel void ink2_attention(device const float *q        [[buffer(0)]],
 
 	device float *o = att + (ulong(t) * p.H + h) * hd;
 	device const float *gt = gate + (ulong(t) * p.H + h) * hd;
-	for (uint c = 0u; c < INK2_ATT_MAX_VPL; c++) {
-		const uint di = 4u * (lane + 32u * c);
-		if (di < hd) {
-			const float4 g4 = *(device const float4 *)(gt + di);
-			*(device float4 *)(o + di) = (acc[c] / l) * (1.0f / (1.0f + precise::exp(-g4)));
+	if (kv_type_is_rotated(p.kv_type_v)) {
+		simdgroup_barrier(mem_flags::mem_threadgroup);
+		for (uint c = 0u; c < INK2_ATT_MAX_VPL; c++) {
+			const uint di = 4u * (lane + 32u * c);
+			if (di < hd)
+				*(threadgroup float4 *)&qs[sg][di] = acc[c] / l;
+		}
+		simdgroup_barrier(mem_flags::mem_threadgroup);
+		const uint ng = hd >> 5;
+		for (uint grp = 0u; grp < ng; grp++) {
+			const uint i = (grp << 5) + lane;
+			const float val = kv_rht32_inverse_wave(qs[sg][i], lane);
+			o[i] = val * (1.0f / (1.0f + precise::exp(-gt[i])));
+		}
+	} else {
+		for (uint c = 0u; c < INK2_ATT_MAX_VPL; c++) {
+			const uint di = 4u * (lane + 32u * c);
+			if (di < hd) {
+				const float4 g4 = *(device const float4 *)(gt + di);
+				*(device float4 *)(o + di) = (acc[c] / l) * (1.0f / (1.0f + precise::exp(-g4)));
+			}
 		}
 	}
 }

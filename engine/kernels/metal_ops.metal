@@ -213,17 +213,15 @@ kernel void kv_cache_write_paged(device const float          *k_in         [[buf
 				      ulong(grp) * 32ul;
 		const ulong k_row_off = kv_pool_row_offset(phys, kvh, off_in_blk, p.n_kv_heads, p.k_row_bytes);
 		const ulong v_row_off = kv_pool_row_offset(phys, kvh, off_in_blk, p.n_kv_heads, p.v_row_bytes);
-		const ulong k_gstride = (p.kv_type_k == KV_TYPE_F16) ? 64ul
-					: ((p.kv_type_k == KV_TYPE_Q8_0) ? 34ul : 18ul);
-		const ulong v_gstride = (p.kv_type_v == KV_TYPE_F16) ? 64ul
-					: ((p.kv_type_v == KV_TYPE_Q8_0) ? 34ul : 18ul);
+		const ulong k_gstride = ulong(kv_group_bytes(p.kv_type_k));
+		const ulong v_gstride = ulong(kv_group_bytes(p.kv_type_v));
 
 		kv_pack_group32(p.kv_type_k, k_in + src_off, k_pool + k_row_off + ulong(grp) * k_gstride);
 		kv_pack_group32(p.kv_type_v, v_in + src_off, v_pool + v_row_off + ulong(grp) * v_gstride);
 		return;
 	}
 
-	/* F16-only element-per-thread fallback for head_dim % 32 != 0 */
+	/* Element-per-thread path (F16, BF16, F8_E4M3) for any head_dim > 0 */
 	const uint stride_e = p.n_kv_heads * p.head_dim;
 	const uint total    = p.n_tokens * stride_e;
 	if (gid >= total)
@@ -240,8 +238,21 @@ kernel void kv_cache_write_paged(device const float          *k_in         [[buf
 
 	const ulong k_row_off = kv_pool_row_offset(phys, kvh, off_in_blk, p.n_kv_heads, p.k_row_bytes);
 	const ulong v_row_off = kv_pool_row_offset(phys, kvh, off_in_blk, p.n_kv_heads, p.v_row_bytes);
-	((device half *)(k_pool + k_row_off))[d] = half(k_in[gid]);
-	((device half *)(v_pool + v_row_off))[d] = half(v_in[gid]);
+	const float kv = k_in[gid];
+	if (p.kv_type_k == KV_TYPE_F16)
+		((device half *)(k_pool + k_row_off))[d] = half(kv);
+	else if (p.kv_type_k == KV_TYPE_BF16)
+		((device ushort *)(k_pool + k_row_off))[d] = f32_to_bf16_bits(kv);
+	else
+		(k_pool + k_row_off)[d] = kv_f32_to_fp8_e4m3fn(kv);
+
+	const float vv = v_in[gid];
+	if (p.kv_type_v == KV_TYPE_F16)
+		((device half *)(v_pool + v_row_off))[d] = half(vv);
+	else if (p.kv_type_v == KV_TYPE_BF16)
+		((device ushort *)(v_pool + v_row_off))[d] = f32_to_bf16_bits(vv);
+	else
+		(v_pool + v_row_off)[d] = kv_f32_to_fp8_e4m3fn(vv);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -407,33 +418,85 @@ inline void gqa_paged_block_range_accum(device const float   *qh,
 
 	const ulong k_blk_stride = ulong(KV_BLOCK_SIZE) * ulong(k_row_bytes);
 	const ulong v_blk_stride = ulong(KV_BLOCK_SIZE) * ulong(v_row_bytes);
+	const bool  rot_k        = kv_type_is_rotated(kv_type_k);
 
-	for (uint b = b0; b < b1; b++) {
-		const uint phys = bt[b];
-		const uint blk_start = b << 4;
-		const uint blk_len = min(KV_BLOCK_SIZE, seq_len - blk_start);
-		const ulong head_blk_idx = ulong(phys) * ulong(n_kv_heads) + ulong(kvh);
-		device const uchar *k_blk = k_pool + head_blk_idx * k_blk_stride;
-		device const uchar *v_blk = v_pool + head_blk_idx * v_blk_stride;
+	if (hd <= 512u) {
+		const uint n_vec     = (hd + 31u) >> 5;
+		const bool aligned32 = ((hd & 31u) == 0u);
+		float q_reg[16];
+		for (uint j = 0u; j < n_vec; j++) {
+			const uint idx = lane + (j << 5);
+			float qv = (aligned32 || idx < hd) ? qh[idx] : 0.0f;
+			if (rot_k)
+				qv = kv_rht32_forward_wave(qv, lane);
+			q_reg[j] = qv;
+		}
+		for (uint b = b0; b < b1; b++) {
+			const uint phys = bt[b];
+			const uint blk_start = b << 4;
+			const uint blk_len = min(KV_BLOCK_SIZE, seq_len - blk_start);
+			const ulong head_blk_idx = ulong(phys) * ulong(n_kv_heads) + ulong(kvh);
+			device const uchar *k_blk = k_pool + head_blk_idx * k_blk_stride;
+			device const uchar *v_blk = v_pool + head_blk_idx * v_blk_stride;
 
-		for (uint off = sg; off < blk_len; off += n_sg) {
-			device const uchar *ks = k_blk + ulong(off) * ulong(k_row_bytes);
-			device const uchar *vs = v_blk + ulong(off) * ulong(v_row_bytes);
+			for (uint off = sg; off < blk_len; off += n_sg) {
+				device const uchar *ks = k_blk + ulong(off) * ulong(k_row_bytes);
+				device const uchar *vs = v_blk + ulong(off) * ulong(v_row_bytes);
 
-			float d_acc = 0.0f;
-			for (uint i = lane; i < hd; i += 32u)
-				d_acc = fma(qh[i], kv_load_elem(kv_type_k, ks, i), d_acc);
-			const float sc = simd_sum(d_acc) * scale;
+				float d_acc = 0.0f;
+				for (uint j = 0u; j < n_vec; j++) {
+					const uint idx = lane + (j << 5);
+					if (aligned32 || idx < hd)
+						d_acc = fma(q_reg[j], kv_load_elem(kv_type_k, ks, idx), d_acc);
+				}
+				const float sc = simd_sum(d_acc) * scale;
 
-			const float m_new = (l_sg > 0.0f) ? max(m_sg, sc) : sc;
-			const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
-			const float w     = exp(sc - m_new);
+				const float m_new = (l_sg > 0.0f) ? max(m_sg, sc) : sc;
+				const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+				const float w     = exp(sc - m_new);
 
-			l_sg = l_sg * alpha + w;
-			m_sg = m_new;
+				l_sg = l_sg * alpha + w;
+				m_sg = m_new;
 
-			for (uint i = lane; i < hd; i += 32u)
-				my_o[i] = fma(w, kv_load_elem(kv_type_v, vs, i), my_o[i] * alpha);
+				for (uint j = 0u; j < n_vec; j++) {
+					const uint idx = lane + (j << 5);
+					if (aligned32 || idx < hd)
+						my_o[idx] = fma(w, kv_load_elem(kv_type_v, vs, idx), my_o[idx] * alpha);
+				}
+			}
+		}
+	} else {
+		for (uint b = b0; b < b1; b++) {
+			const uint phys = bt[b];
+			const uint blk_start = b << 4;
+			const uint blk_len = min(KV_BLOCK_SIZE, seq_len - blk_start);
+			const ulong head_blk_idx = ulong(phys) * ulong(n_kv_heads) + ulong(kvh);
+			device const uchar *k_blk = k_pool + head_blk_idx * k_blk_stride;
+			device const uchar *v_blk = v_pool + head_blk_idx * v_blk_stride;
+
+			for (uint off = sg; off < blk_len; off += n_sg) {
+				device const uchar *ks = k_blk + ulong(off) * ulong(k_row_bytes);
+				device const uchar *vs = v_blk + ulong(off) * ulong(v_row_bytes);
+
+				float d_acc = 0.0f;
+				for (uint i = lane; i < hd; i += 32u) {
+					float qv = qh[i];
+					if (rot_k)
+						qv = kv_rht32_forward_wave(qv, lane);
+					d_acc = fma(qv, kv_load_elem(kv_type_k, ks, i), d_acc);
+				}
+				const float sc = simd_sum(d_acc) * scale;
+
+				const float m_new = (l_sg > 0.0f) ? max(m_sg, sc) : sc;
+				const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+				const float w     = exp(sc - m_new);
+
+				l_sg = l_sg * alpha + w;
+				m_sg = m_new;
+
+				for (uint i = lane; i < hd; i += 32u)
+					my_o[i] = fma(w, kv_load_elem(kv_type_v, vs, i), my_o[i] * alpha);
+			}
 		}
 	}
 
@@ -508,14 +571,28 @@ kernel void gqa_attention_paged(device const float      *q            [[buffer(0
 	}
 	const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
 
-	for (uint i = tid; i < hd; i += tg_size) {
-		float acc = 0.0f;
-		for (uint k = 0u; k < n_sg; k++)
-			acc = fma(tg_o[k * hd + i], sg_scale[k], acc);
-		float val = acc * inv_l;
-		if (p.has_output_gate != 0u)
-			val *= sigmoid_f32(gate[q_base + ulong(i)]);
-		out[q_base + ulong(i)] = val;
+	if (kv_type_is_rotated(p.kv_type_v)) {
+		const uint n_grp = hd >> 5;
+		for (uint g = sg; g < n_grp; g += n_sg) {
+			const uint i = (g << 5) + lane;
+			float acc = 0.0f;
+			for (uint k = 0u; k < n_sg; k++)
+				acc = fma(tg_o[k * hd + i], sg_scale[k], acc);
+			float val = kv_rht32_inverse_wave(acc * inv_l, lane);
+			if (p.has_output_gate != 0u)
+				val *= sigmoid_f32(gate[q_base + ulong(i)]);
+			out[q_base + ulong(i)] = val;
+		}
+	} else {
+		for (uint i = tid; i < hd; i += tg_size) {
+			float acc = 0.0f;
+			for (uint k = 0u; k < n_sg; k++)
+				acc = fma(tg_o[k * hd + i], sg_scale[k], acc);
+			float val = acc * inv_l;
+			if (p.has_output_gate != 0u)
+				val *= sigmoid_f32(gate[q_base + ulong(i)]);
+			out[q_base + ulong(i)] = val;
+		}
 	}
 }
 
@@ -614,7 +691,10 @@ kernel void gqa_splitk_reduce(device const float             *o_in  [[buffer(0)]
 			      constant AttnSplitKReduceParams &p    [[buffer(4)]],
 			      uint2 tgid                            [[threadgroup_position_in_grid]],
 			      uint  tid                             [[thread_index_in_threadgroup]],
-			      uint2 tg_size2                        [[threads_per_threadgroup]])
+			      uint2 tg_size2                        [[threads_per_threadgroup]],
+			      uint  sg                              [[simdgroup_index_in_threadgroup]],
+			      uint  lane                            [[thread_index_in_simdgroup]],
+			      uint  n_sg                            [[simdgroups_per_threadgroup]])
 {
 	const uint h = tgid.x;
 	const uint t = tgid.y;
@@ -655,18 +735,36 @@ kernel void gqa_splitk_reduce(device const float             *o_in  [[buffer(0)]
 	const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
 	const ulong q_base = head_idx * ulong(hd);
 
-	for (uint d = tid; d < hd; d += tg_size) {
-		float acc = 0.0f;
-		for (uint s = 0u; s < n_splits; s++) {
-			if (w_s[s] > 0.0f) {
-				const ulong o_off = (ml_base + ulong(s)) * ulong(hd) + ulong(d);
-				acc = fma(o_in[o_off], w_s[s], acc);
+	if (kv_type_is_rotated(p.kv_type_v)) {
+		const uint n_grp = hd >> 5;
+		for (uint g = sg; g < n_grp; g += n_sg) {
+			const uint d = (g << 5) + lane;
+			float acc = 0.0f;
+			for (uint s = 0u; s < n_splits; s++) {
+				if (w_s[s] > 0.0f) {
+					const ulong o_off = (ml_base + ulong(s)) * ulong(hd) + ulong(d);
+					acc = fma(o_in[o_off], w_s[s], acc);
+				}
 			}
+			float val = kv_rht32_inverse_wave(acc * inv_l, lane);
+			if (p.has_output_gate != 0u)
+				val *= sigmoid_f32(gate[q_base + ulong(d)]);
+			out[q_base + ulong(d)] = val;
 		}
-		float val = acc * inv_l;
-		if (p.has_output_gate != 0u)
-			val *= sigmoid_f32(gate[q_base + ulong(d)]);
-		out[q_base + ulong(d)] = val;
+	} else {
+		for (uint d = tid; d < hd; d += tg_size) {
+			float acc = 0.0f;
+			for (uint s = 0u; s < n_splits; s++) {
+				if (w_s[s] > 0.0f) {
+					const ulong o_off = (ml_base + ulong(s)) * ulong(hd) + ulong(d);
+					acc = fma(o_in[o_off], w_s[s], acc);
+				}
+			}
+			float val = acc * inv_l;
+			if (p.has_output_gate != 0u)
+				val *= sigmoid_f32(gate[q_base + ulong(d)]);
+			out[q_base + ulong(d)] = val;
+		}
 	}
 }
 
@@ -856,9 +954,11 @@ inline void deltanet_recurrence_step(device const float      *qkv_conv,
 				     device const float      *ssm_dt_bias,
 				     device const float      *ssm_a,
 				     device const float      *ssm_norm_w,
-				     device float            *delta_s_head,
+				     device uchar            *delta_s,
+				     ulong                    delta_s_head_elem,
 				     device float            *y_out,
-				     device float            *hist_s_head,
+				     device uchar            *hist_s,
+				     ulong                    hist_s_head_elem,
 				     constant DeltaNetParams &p,
 				     threadgroup float       *tg_mem,
 				     threadgroup float       *tg_red0,
@@ -938,22 +1038,22 @@ inline void deltanet_recurrence_step(device const float      *qkv_conv,
 	float y_ss = 0.0f;
 	const ulong vd = ulong(p.v_dim);
 	for (uint j = tid; j < p.v_dim; j += tg_size) {
-		device float *scol = delta_s_head + ulong(j);
+		const ulong s_col_elem = delta_s_head_elem + ulong(j);
 		float pred_raw = 0.0f;
 		uint i = 0u;
 		for (; i < k_dim4; i += 4u) {
-			pred_raw = fma(scol[ulong(i + 0u) * vd], k_sh[i + 0u], pred_raw);
-			pred_raw = fma(scol[ulong(i + 1u) * vd], k_sh[i + 1u], pred_raw);
-			pred_raw = fma(scol[ulong(i + 2u) * vd], k_sh[i + 2u], pred_raw);
-			pred_raw = fma(scol[ulong(i + 3u) * vd], k_sh[i + 3u], pred_raw);
+			pred_raw = fma(state_load_f32(delta_s, s_col_elem + ulong(i + 0u) * vd, p.state_is_bf16), k_sh[i + 0u], pred_raw);
+			pred_raw = fma(state_load_f32(delta_s, s_col_elem + ulong(i + 1u) * vd, p.state_is_bf16), k_sh[i + 1u], pred_raw);
+			pred_raw = fma(state_load_f32(delta_s, s_col_elem + ulong(i + 2u) * vd, p.state_is_bf16), k_sh[i + 2u], pred_raw);
+			pred_raw = fma(state_load_f32(delta_s, s_col_elem + ulong(i + 3u) * vd, p.state_is_bf16), k_sh[i + 3u], pred_raw);
 		}
 		for (; i < p.k_dim; i++)
-			pred_raw = fma(scol[ulong(i) * vd], k_sh[i], pred_raw);
+			pred_raw = fma(state_load_f32(delta_s, s_col_elem + ulong(i) * vd, p.state_is_bf16), k_sh[i], pred_raw);
 
 		const float pred  = pred_raw * decay;
 		const float delta = beta * (vh_in[j] - pred);
 		float y_val = 0.0f;
-		device float *hcol = (RECORD_HISTORY && rec) ? (hist_s_head + ulong(j)) : scol;
+		const ulong h_col_elem = (RECORD_HISTORY && rec) ? (hist_s_head_elem + ulong(j)) : 0ul;
 
 		i = 0u;
 		for (; i < k_dim4; i += 4u) {
@@ -961,13 +1061,19 @@ inline void deltanet_recurrence_step(device const float      *qkv_conv,
 			const ulong o1 = ulong(i + 1u) * vd;
 			const ulong o2 = ulong(i + 2u) * vd;
 			const ulong o3 = ulong(i + 3u) * vd;
-			const float sn0 = fma(scol[o0], decay, k_sh[i + 0u] * delta);
-			const float sn1 = fma(scol[o1], decay, k_sh[i + 1u] * delta);
-			const float sn2 = fma(scol[o2], decay, k_sh[i + 2u] * delta);
-			const float sn3 = fma(scol[o3], decay, k_sh[i + 3u] * delta);
-			scol[o0] = sn0; scol[o1] = sn1; scol[o2] = sn2; scol[o3] = sn3;
+			const float sn0 = fma(state_load_f32(delta_s, s_col_elem + o0, p.state_is_bf16), decay, k_sh[i + 0u] * delta);
+			const float sn1 = fma(state_load_f32(delta_s, s_col_elem + o1, p.state_is_bf16), decay, k_sh[i + 1u] * delta);
+			const float sn2 = fma(state_load_f32(delta_s, s_col_elem + o2, p.state_is_bf16), decay, k_sh[i + 2u] * delta);
+			const float sn3 = fma(state_load_f32(delta_s, s_col_elem + o3, p.state_is_bf16), decay, k_sh[i + 3u] * delta);
+			state_store_f32(delta_s, s_col_elem + o0, sn0, p.state_is_bf16);
+			state_store_f32(delta_s, s_col_elem + o1, sn1, p.state_is_bf16);
+			state_store_f32(delta_s, s_col_elem + o2, sn2, p.state_is_bf16);
+			state_store_f32(delta_s, s_col_elem + o3, sn3, p.state_is_bf16);
 			if (RECORD_HISTORY && rec) {
-				hcol[o0] = sn0; hcol[o1] = sn1; hcol[o2] = sn2; hcol[o3] = sn3;
+				state_store_f32(hist_s, h_col_elem + o0, sn0, p.state_is_bf16);
+				state_store_f32(hist_s, h_col_elem + o1, sn1, p.state_is_bf16);
+				state_store_f32(hist_s, h_col_elem + o2, sn2, p.state_is_bf16);
+				state_store_f32(hist_s, h_col_elem + o3, sn3, p.state_is_bf16);
 			}
 			y_val = fma(sn0, q_sh[i + 0u], y_val);
 			y_val = fma(sn1, q_sh[i + 1u], y_val);
@@ -976,10 +1082,10 @@ inline void deltanet_recurrence_step(device const float      *qkv_conv,
 		}
 		for (; i < p.k_dim; i++) {
 			const ulong oi = ulong(i) * vd;
-			const float sn = fma(scol[oi], decay, k_sh[i] * delta);
-			scol[oi] = sn;
+			const float sn = fma(state_load_f32(delta_s, s_col_elem + oi, p.state_is_bf16), decay, k_sh[i] * delta);
+			state_store_f32(delta_s, s_col_elem + oi, sn, p.state_is_bf16);
 			if (RECORD_HISTORY && rec)
-				hcol[oi] = sn;
+				state_store_f32(hist_s, h_col_elem + oi, sn, p.state_is_bf16);
 			y_val = fma(sn, q_sh[i], y_val);
 		}
 		y_sh[j] = y_val;
@@ -1016,10 +1122,10 @@ kernel void deltanet_recurrence_norm(device const float    *qkv_conv    [[buffer
 				     device const float    *ssm_dt_bias [[buffer(4)]],
 				     device const float    *ssm_a       [[buffer(5)]],
 				     device const float    *ssm_norm_w  [[buffer(6)]],
-				     device float          *delta_s     [[buffer(7)]],
+				     device uchar          *delta_s     [[buffer(7)]],
 				     device float          *y_out       [[buffer(8)]],
 				     constant DeltaNetParams &p         [[buffer(9)]],
-				     device float          *hist_s      [[buffer(10)]],
+				     device uchar          *hist_s      [[buffer(10)]],
 				     threadgroup float     *tg_mem      [[threadgroup(0)]],
 				     uint vh                            [[threadgroup_position_in_grid]],
 				     uint tid                           [[thread_index_in_threadgroup]],
@@ -1037,14 +1143,12 @@ kernel void deltanet_recurrence_norm(device const float    *qkv_conv    [[buffer
 	const ulong head_s_size = ulong(p.k_dim) * ulong(p.v_dim);
 	const ulong s_base      = ulong(vh) * head_s_size;
 	const ulong slot_s_size = ulong(p.v_heads) * head_s_size;
-	device float *delta_s_head = delta_s + s_base;
-
 	for (uint t = 0u; t < p.n_tokens; t++) {
 		const uint slot = p.hist_slot_offset + t;
 		const bool rec  = (p.record_history != 0u && slot < p.max_hist_slots);
-		device float *hist_s_head = rec ? (hist_s + ulong(slot) * slot_s_size + s_base) : delta_s_head;
+		const ulong hist_s_head_elem = rec ? (ulong(slot) * slot_s_size + s_base) : s_base;
 		deltanet_recurrence_step<true>(qkv_conv, z_all, a_all, b_all, ssm_dt_bias, ssm_a, ssm_norm_w,
-					       delta_s_head, y_out, hist_s_head, p,
+					       delta_s, s_base, y_out, rec ? hist_s : delta_s, hist_s_head_elem, p,
 					       tg_mem, tg_red0, tg_red1, vh, t, rec,
 					       tid, tg_size, sg, lane, n_sg);
 		threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1058,7 +1162,7 @@ kernel void deltanet_recurrence_norm_batched(device const float      *qkv_conv  
 					     device const float      *ssm_dt_bias [[buffer(4)]],
 					     device const float      *ssm_a       [[buffer(5)]],
 					     device const float      *ssm_norm_w  [[buffer(6)]],
-					     device float            *delta_s     [[buffer(7)]],
+					     device uchar            *delta_s     [[buffer(7)]],
 					     device float            *y_out       [[buffer(8)]],
 					     constant DeltaNetParams &p           [[buffer(9)]],
 					     constant uint           *slot_ids    [[buffer(10)]],
@@ -1080,10 +1184,10 @@ kernel void deltanet_recurrence_norm_batched(device const float      *qkv_conv  
 
 	const ulong head_s_size = ulong(p.k_dim) * ulong(p.v_dim);
 	const ulong slot_s_size = ulong(p.v_heads) * head_s_size;
-	device float *delta_s_head = delta_s + ulong(slot_ids[t]) * slot_s_size + ulong(vh) * head_s_size;
+	const ulong s_head_elem = ulong(slot_ids[t]) * slot_s_size + ulong(vh) * head_s_size;
 
 	deltanet_recurrence_step<false>(qkv_conv, z_all, a_all, b_all, ssm_dt_bias, ssm_a, ssm_norm_w,
-					delta_s_head, y_out, delta_s_head, p,
+					delta_s, s_head_elem, y_out, delta_s, s_head_elem, p,
 					tg_mem, tg_red0, tg_red1, vh, t, false,
 					tid, tg_size2.x * tg_size2.y, sg, lane, n_sg);
 }
@@ -1950,6 +2054,7 @@ inline void gqa_sparse_range_accum(device const float *qh,
 	float m_sg = 0.0f;
 	float l_sg = 0.0f;
 
+	const bool rot_k = kv_type_is_rotated(kv_type_k);
 	if (hd <= 256u) {
 		const uint n_vec = (hd + 31u) >> 5;
 		const bool aligned32 = ((hd & 31u) == 0u);
@@ -1957,10 +2062,12 @@ inline void gqa_sparse_range_accum(device const float *qh,
 		float o_reg[8];
 		for (uint j = 0u; j < n_vec; j++) {
 			const uint idx = lane + (j << 5);
-			q_reg[j] = (aligned32 || idx < hd) ? qh[idx] : 0.0f;
+			float qv = (aligned32 || idx < hd) ? qh[idx] : 0.0f;
+			if (rot_k)
+				qv = kv_rht32_forward_wave(qv, lane);
+			q_reg[j] = qv;
 			o_reg[j] = 0.0f;
 		}
-
 		const bool f16_k = (kv_type_k == KV_TYPE_F16);
 		const bool f16_v = (kv_type_v == KV_TYPE_F16);
 
@@ -2030,8 +2137,12 @@ inline void gqa_sparse_range_accum(device const float *qh,
 			device const uchar *vs = v_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, v_row_bytes);
 
 			float d_acc = 0.0f;
-			for (uint i = lane; i < hd; i += 32u)
-				d_acc = fma(qh[i], kv_load_elem(kv_type_k, ks, i), d_acc);
+			for (uint i = lane; i < hd; i += 32u) {
+				float qv = qh[i];
+				if (rot_k)
+					qv = kv_rht32_forward_wave(qv, lane);
+				d_acc = fma(qv, kv_load_elem(kv_type_k, ks, i), d_acc);
+			}
 			const float sc = simd_sum(d_acc) * scale;
 
 			const float m_new = (l_sg > 0.0f) ? max(m_sg, sc) : sc;
@@ -2128,14 +2239,28 @@ kernel void gqa_attention_sparse(device const float          *q            [[buf
 	}
 	const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
 
-	for (uint i = tid; i < hd; i += tg_size) {
-		float acc = 0.0f;
-		for (uint k = 0u; k < n_sg; k++)
-			acc = fma(tg_o[k * hd + i], sg_scale[k], acc);
-		float val = acc * inv_l;
-		if (p.has_output_gate != 0u)
-			val *= sigmoid_f32(gate[q_base + i]);
-		out[q_base + i] = val;
+	if (kv_type_is_rotated(p.kv_type_v)) {
+		const uint n_grp = hd >> 5;
+		for (uint g = sg; g < n_grp; g += n_sg) {
+			const uint i = (g << 5) + lane;
+			float acc = 0.0f;
+			for (uint k = 0u; k < n_sg; k++)
+				acc = fma(tg_o[k * hd + i], sg_scale[k], acc);
+			float val = kv_rht32_inverse_wave(acc * inv_l, lane);
+			if (p.has_output_gate != 0u)
+				val *= sigmoid_f32(gate[q_base + i]);
+			out[q_base + i] = val;
+		}
+	} else {
+		for (uint i = tid; i < hd; i += tg_size) {
+			float acc = 0.0f;
+			for (uint k = 0u; k < n_sg; k++)
+				acc = fma(tg_o[k * hd + i], sg_scale[k], acc);
+			float val = acc * inv_l;
+			if (p.has_output_gate != 0u)
+				val *= sigmoid_f32(gate[q_base + i]);
+			out[q_base + i] = val;
+		}
 	}
 }
 

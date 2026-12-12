@@ -3897,7 +3897,8 @@ private:
 			      uint32_t n_slots = 1u,
 			      bool is_paged = true,
 			      size_t k_pool_bytes = 0u,
-			      size_t v_pool_bytes = 0u)
+			      size_t v_pool_bytes = 0u,
+			      RecurrentStateFormat live_state_format = RecurrentStateFormat::Fp32)
 	{
 		const size_t ns = static_cast<size_t>(n_slots);
 		if (layer_kind_has_kv(lw.kind)) {
@@ -3964,9 +3965,10 @@ private:
 						 : 0u;
 			const size_t conv_bytes = kda ? cfg_.glm5.kda.conv_state_elems() * sizeof(float)
 						      : static_cast<size_t>(cfg_.ssm_qkv_dim) * conv_hist * sizeof(float);
-			const size_t s_bytes = kda ? cfg_.glm5.kda.delta_state_elems() * sizeof(float)
+			const size_t s_elems = kda ? cfg_.glm5.kda.delta_state_elems()
 						   : static_cast<size_t>(cfg_.ssm_val_heads) *
-							     cfg_.ssm_key_dim * cfg_.ssm_val_dim * sizeof(float);
+							     cfg_.ssm_key_dim * cfg_.ssm_val_dim;
+			const size_t s_bytes = recurrent_state_bytes(live_state_format, s_elems);
 			st.conv_bytes = conv_bytes;
 			st.s_bytes    = s_bytes;
 			if (conv_bytes > 0u) {
@@ -5846,7 +5848,7 @@ private:
 		rp.head_dim        = hd;
 		rp.n_splits        = n_splits;
 		rp.has_output_gate = lw.has_output_gate ? 1u : 0u;
-		rp.pad             = 0u;
+		rp.kv_type_v       = static_cast<uint32_t>(state_coord_.kv_type_v());
 
 		[enc setComputePipelineState:pso_gqa_splitk_reduce_];
 		[enc setBuffer:splitk_o_buf_ offset:0 atIndex:0];
@@ -5963,7 +5965,7 @@ private:
 		rp.head_dim        = hd;
 		rp.n_splits        = n_splits;
 		rp.has_output_gate = lw.has_output_gate ? 1u : 0u;
-		rp.pad             = 0u;
+		rp.kv_type_v       = static_cast<uint32_t>(state_coord_.kv_type_v());
 
 		[enc setComputePipelineState:pso_gqa_splitk_reduce_];
 		[enc setBuffer:splitk_o_buf_ offset:0 atIndex:0];
@@ -6023,7 +6025,8 @@ private:
 
 		const NSUInteger meta_bytes = static_cast<NSUInteger>(n_tokens) * sizeof(uint32_t);
 		if (is_paged) {
-			const bool use_group32 = ((hd % 32u) == 0u);
+			const bool use_group32 = kv_type_uses_group32(state_coord_.kv_type_k()) ||
+						 kv_type_uses_group32(state_coord_.kv_type_v());
 			KvWritePagedParams kp{};
 			kp.n_tokens            = n_tokens;
 			kp.n_kv_heads          = nkvh;
@@ -6217,6 +6220,8 @@ private:
 			cp.gate_sigmoid = cfg_.ssm_gate_sigmoid ? 1u : 0u;
 			cp.n_chunks     = n_chunks;
 			cp.v_head_interleaved = cfg_.ssm_v_head_interleaved ? 1u : 0u;
+			cp.state_is_bf16 =
+				(state_coord_.live_state_format() == RecurrentStateFormat::Bf16) ? 1u : 0u;
 			const MTLSize tg128 = MTLSizeMake(128u, 1u, 1u);
 
 			/* 1. L2-norm Q/K, cumulative decay, exact WY factors W and U */
@@ -6274,6 +6279,8 @@ private:
 			dp.max_hist_slots   = rec_hist ? rec_history_max_slots_ : 0u;
 			dp.hist_slot_offset = rec_hist ? ssm_hist_off : 0u;
 			dp.v_head_interleaved = cfg_.ssm_v_head_interleaved ? 1u : 0u;
+			dp.state_is_bf16 =
+				(state_coord_.live_state_format() == RecurrentStateFormat::Bf16) ? 1u : 0u;
 
 			[enc setComputePipelineState:(batched ? pso_deltanet_batched_ : pso_deltanet_)];
 			[enc setBuffer:lin_qkv_conv_buf_ offset:0 atIndex:0];
@@ -6409,7 +6416,9 @@ private:
 				kc.n_tokens = wn;
 				kc.n_heads  = H;
 				kc.head_dim = hd;
-				kc.n_chunks = (wn + kKdaChunkSize - 1u) / kKdaChunkSize;
+				kc.n_chunks      = (wn + kKdaChunkSize - 1u) / kKdaChunkSize;
+				kc.state_is_bf16 =
+					(state_coord_.live_state_format() == RecurrentStateFormat::Bf16) ? 1u : 0u;
 				const NSUInteger w_off = static_cast<NSUInteger>(w0) * W * sizeof(float);
 				const NSUInteger b_off = static_cast<NSUInteger>(w0) * H * sizeof(float);
 
@@ -6451,6 +6460,8 @@ private:
 			sp.record_history   = rec_s ? 1u : 0u;
 			sp.max_hist_slots   = rec_hist ? rec_history_max_slots_ : 0u;
 			sp.hist_slot_offset = rec_hist ? st.hist_ssm_cursor : 0u;
+			sp.state_is_bf16    =
+				(state_coord_.live_state_format() == RecurrentStateFormat::Bf16) ? 1u : 0u;
 			[enc setComputePipelineState:pso_kda_step_];
 			[enc setBuffer:kda_q_buf_ offset:0 atIndex:0];
 			[enc setBuffer:kda_k_buf_ offset:0 atIndex:1];
@@ -7121,6 +7132,7 @@ private:
 			rp.n_heads  = H;
 			rp.kv_lora  = kvl;
 			rp.n_splits = n_splits;
+			rp.kv_type  = cv.kv_type;
 			[enc setComputePipelineState:pso_mla_decode_p2_];
 			[enc setBuffer:splitk_o_buf_ offset:0 atIndex:0];
 			[enc setBuffer:splitk_ml_buf_ offset:0 atIndex:1];
@@ -7716,9 +7728,6 @@ private:
 	int alloc_device_state(const DeviceStateAllocPlan &plan,
 			       const KvBlockPool &initial_pool) override
 	{
-		if (plan.kv_type_k > KvCacheType::Q4_0 || plan.kv_type_v > KvCacheType::Q4_0 ||
-		    plan.live_state_format != RecurrentStateFormat::Fp32)
-			return -ENOTSUP;
 		uint32_t splitk_cap_items = 0u;
 		size_t   splitk_o_bytes   = 0u;
 		size_t   splitk_ml_bytes  = 0u;
@@ -7808,7 +7817,8 @@ private:
 					int rc = alloc_layer_state(layers_[idx], states_[idx],
 								   max_seq_len_, max_slots_,
 								   /*is_paged=*/true,
-								   plan.k_pool_bytes, plan.v_pool_bytes);
+								   plan.k_pool_bytes, plan.v_pool_bytes,
+								   plan.live_state_format);
 					if (rc != 0) {
 						clear_state();
 						return rc;
@@ -7819,7 +7829,8 @@ private:
 			if (mtp_.loaded) {
 				int rc = alloc_layer_state(mtp_.layer, mtp_state_,
 							   max_seq_len_, 1u,
-							   /*is_paged=*/false, 0u, 0u);
+							   /*is_paged=*/false, 0u, 0u,
+							   plan.live_state_format);
 				if (rc != 0) {
 					clear_state();
 					return rc;
