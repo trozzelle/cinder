@@ -15,7 +15,7 @@ This ADR defines the **binding architectural contract** for adding new weight fo
 ## Contract Invariants (Non-Negotiable)
 
 ### 1. Keep `GgmlType` Strictly Pure GGUF
-- `enum class GgmlType` (`engine/model_config.h`) MUST contain **only** upstream GGUF v2/v3 numeric IDs (`F32`, `F16`, `Q4_0`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `BF16`, `NVFP4`, `Unknown`). Upstream block types that need companion tensors (NVFP4 `<name>.scale` / `<name>.input_scale`) are accepted only by loaders that apply or reject those companions.
+- `enum class GgmlType` (`engine/model_config.h`) MUST contain **only** upstream GGUF v2/v3 numeric IDs (`F32`, `F16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ1_S`, `IQ4_NL`, `IQ3_S`, `IQ2_S`, `IQ4_XS`, `IQ1_M`, `BF16`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`, `Unknown`). Upstream block types paired with companion `<stem>.scale` tensors expose the global scale natively as optional plane 1 (`kGgmlFlagHasGlobalScale`, `PlaneLayout::InputVec`, `PlaneDtype::F32`, scalar `[1]` or per-expert `[E]`) inside `WeightFormat::GgmlBlock`, while `<stem>.input_scale` calibration tensors are validated on load and orphan companions are rejected.
 - Non-GGUF formats MUST NOT add private `GgmlType` IDs (no `>= 100` entries). They identify themselves with a distinct `WeightFormat` enumerator and set `TensorView::type = GgmlType::Unknown` and `WeightBundle::ggml_type = GgmlType::Unknown`.
 - Format-specific parameters travel in `WeightBundle` (`bits`, `group_size`, `format_flags`, `format_meta[2]`) and `WeightPlane` (`dtype`, `layout`, `row_bytes`, `expert_stride`, `tile_r`, `tile_k`).
 
@@ -41,7 +41,7 @@ This ADR defines the **binding architectural contract** for adding new weight fo
   - `InputVec`: 1D per-input-feature auxiliary vector `[K]` (`row_bytes = 0`), shared verbatim across row splits (and across experts when `expert_stride == 0`, or per-expert when `expert_stride > 0`, e.g., EXL3 `suh`).
   - `OutputVec`: 1D per-output-row auxiliary vector `[R]` (`row_bytes = elem_bytes`), sliced per row on row splits (e.g., EXL3 `svh`).
   - `OpaqueBlob`: Format-owned blob of `nbytes` (or `expert_stride` per expert); generic row-split returns `-ENOTSUP`.
-- Built-in format validators and launchers MUST enforce their expected `PlaneLayout` (e.g., `RowMajor` on `GgmlBlock` and `MlxAffine`) so malformed planes fail fast before GPU upload or kernel launch.
+- Built-in format validators and launchers MUST enforce their expected `PlaneLayout` (e.g., `RowMajor` on plane 0 of `GgmlBlock` — plus optional `InputVec` `F32` global scale on plane 1 when `kGgmlFlagHasGlobalScale` is set — and `RowMajor` on `MlxAffine`) so malformed planes fail fast before GPU upload or kernel launch.
 - Multi-plane formats MUST NOT repack into 1D host buffers on boot inside `ModelStore::materialize_tensor()`. Calling `materialize_tensor()` on a multi-plane format MUST fail fast with `-ENOTSUP` **before** reserving host scratch (including for `StackedExperts`).
 
 ### 4. Account for All Planes in VRAM & Placement Estimation
