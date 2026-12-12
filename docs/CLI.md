@@ -4,7 +4,7 @@ Operational reference for `cinder` CLI commands: model management, interactive c
 
 ## Model Cache & Interactive Chat (`pull`, `models`, `chat`)
 
-`cinder chat`, `cinder serve`, and `cinder infer` accept either a local model path or a Hugging Face repo spec (`owner/repo[@rev][:quant]`) and automatically pull uncached models into `~/.cache/cinder/models` (override via `$CINDER_MODELS_DIR`; opt out with `--no-pull` or `CINDER_NO_AUTO_PULL=1`).
+`cinder chat`, `cinder serve`, `cinder infer`, and `cinder bench` accept either a local model path or a Hugging Face repo spec (`owner/repo[@rev][:quant]`) and automatically pull uncached models into `~/.cache/cinder/models` (override via `$CINDER_MODELS_DIR`; opt out with `--no-pull` or `CINDER_NO_AUTO_PULL=1`).
 
 ```sh
 # Interactive streaming chat (auto-pulls if uncached and manages a loopback cinder-serve)
@@ -88,6 +88,39 @@ prefix_cache_disk = false          # opt this model out of the persistent cache
 ```
 
 `[router]` sets the shared directory, global size cap (`prefix_cache_disk_mb`), and daily write cap for all supervised models (relative `prefix_cache_dir` paths resolve against the config file directory); `[[models]]` entries may override `cache_history_spacing` or opt out with `prefix_cache_disk = false`.
+
+## Benchmarking (`bench`)
+
+`cinder bench` runs standardized prefill/decode throughput and latency sweeps across execution modes, KV cache formats, prompt/generation lengths, and concurrency levels. By default it spawns one ephemeral `cinder-serve` per `(mode, kv-type)` group so weights load once across all sweep points, isolates cold prefill with a unique per-request prefix nonce, and holds a macOS `IOPMAssertion` to prevent idle sleep (`--no-keep-awake` to disable).
+
+```sh
+# Prompt-length sweep on auto-selected mode (Markdown table output)
+cinder bench mlx-community/Qwen3-8B-4bit -p 512,2048,8192 -n 128 -r 3
+
+# Compare execution modes and KV cache formats side-by-side
+cinder bench /path/to/model.gguf --mode single-metal,single-hip,layer-split --kv-type f16,q8_0 -p 512 -n 128
+
+# Concurrent batch throughput sweep and warm prefix-cache TTFT
+cinder bench /path/to/model.gguf --mode single-hip -p 2048 -n 128 -c 1,4
+cinder bench /path/to/model.gguf --mode single-hip -p 4096 -n 64 --warm-prefix
+
+# Save a cinder.bench/v1 JSON baseline and diff a later run against it
+cinder bench /path/to/model.gguf --mode single-metal -p 512,2048 -n 128 --format json -o baseline.json
+cinder bench /path/to/model.gguf --mode single-metal -p 512,2048 -n 128 --baseline baseline.json
+
+# Attach to a running cinder serve, --router, or any OpenAI-compatible HTTP endpoint
+cinder bench --url http://127.0.0.1:18080 -p 512,2048 -n 128 -c 1,4
+
+# Capture dual-GPU internal metrics (handoff_us, state_transfer_ms, spec_accept_rate) via cinder-infer
+cinder bench /path/to/model.gguf --driver infer --mode layer-split -p 512 -n 128
+
+# Forward extra engine flags after `--`
+cinder bench /path/to/model --mode single-hip -p 512 -n 128 -- --head-screen on --fast-prefill
+```
+
+- **Output formats:** `--format md` (aligned Markdown table, default), `--format json` (`cinder.bench/v1` schema with mean/stddev/p50/p95/min/max and host/GPU telemetry), and `--format csv`. Pass `-o <path>` to write the formatted report to a file in addition to stdout.
+- **Metrics & concurrency:** In `serve` mode, `Decode (tok/s)` measures per-request inter-token decode rate after TTFT while `Agg (tok/s)` (`agg_decode_tok_s`) measures end-to-end generated tokens over batch wall time (including prefill); in `infer` mode, `Agg (tok/s)` mirrors `Decode (tok/s)`. Mixed `-c` sweeps size the managed server's batch slots and queue for `max(c)` across the sweep.
+- **Baseline comparison:** `--baseline <prev.json>` matches rows on `(mode, kv_type, prompt_tokens, gen_tokens, concurrency, warm_prefix)` and displays percentage deltas (`dPP`, `dTG`).
 
 ## Diagnostics (`doctor`)
 

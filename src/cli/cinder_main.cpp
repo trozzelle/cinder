@@ -6,6 +6,7 @@
  * mechanistic interpretability suite (powered by external macrdna).
  */
 
+#include "cli/cinder_bench.h"
 #include "cli/cinder_chat.h"
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_doctor.h"
@@ -39,6 +40,7 @@ void print_usage()
 		"  serve   [MODEL|--router] ...  Start OpenAI/Anthropic HTTP/SSE server (single-model or --router)\n"
 		"  chat    <MODEL|--url U> ...   Interactive streaming chat (managed server or --url)\n"
 		"  infer   [MODEL] [flags...]    Run single-shot / parity CLI inference\n"
+		"  bench   <MODEL|--url U> ...   Benchmark prefill/decode throughput across modes & lengths\n"
 		"  scope   <subcmd> [...]        Cinder Scope: status, switch, traces, experts, import, concept, jlens, jobs\n"
 		"\n"
 		"Models:\n"
@@ -313,6 +315,8 @@ int main(int argc, char **argv)
 		return cmd_chat(paths, sub_args);
 	if (cmd == "infer")
 		return cmd_engine_passthrough(paths, "cinder-infer", sub_args);
+	if (cmd == "bench")
+		return cmd_bench(paths, sub_args);
 	if (cmd == "scope")
 		return cmd_scope(paths, sub_args);
 	if (cmd == "pull")

@@ -1,0 +1,97 @@
+/*
+ * Cinder CLI: src/cli/cinder_http_client.h
+ *
+ * Shared zero-dependency POSIX HTTP/1.1 client (GET, POST JSON, POST SSE with
+ * optional Bearer auth, timeouts, and cancellation) plus RAII ManagedServeProcess
+ * for spawning ephemeral loopback `cinder-serve` instances.
+ */
+#ifndef CINDER_CLI_HTTP_CLIENT_H
+#define CINDER_CLI_HTTP_CLIENT_H
+
+#include "cli/cinder_paths.h"
+
+#include <csignal>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <sys/types.h>
+#include <vector>
+
+namespace cinder::cli {
+
+struct HttpRequestOptions {
+	int                          timeout_ms   = 30000;
+	std::string                  bearer_token;
+	const volatile sig_atomic_t *cancel_flag  = nullptr;
+};
+
+struct HttpResponse {
+	int         status = 0;
+	std::string body;
+};
+
+int http_get(const std::string &url,
+	     const HttpRequestOptions &opts,
+	     HttpResponse &out,
+	     std::string *err = nullptr);
+
+int http_post_json(const std::string &url,
+		   const std::string &json_body,
+		   const HttpRequestOptions &opts,
+		   HttpResponse &out,
+		   std::string *err = nullptr);
+
+/*
+ * Streams Server-Sent Events from POST `url`. Invokes `on_event` once per
+ * complete SSE `data:` payload. Stops cleanly on `[DONE]` or when `on_event`
+ * returns false. Sets `out_status` whenever HTTP response headers were parsed.
+ * Returns 0 on HTTP 2xx stream completion, -EIO on non-2xx HTTP status (with
+ * response body excerpt in *err when provided), -ETIMEDOUT on timeout,
+ * -ECANCELED on cancellation, or negated errno on transport/protocol error.
+ */
+int http_post_sse(const std::string &url,
+		  const std::string &json_body,
+		  const HttpRequestOptions &opts,
+		  int &out_status,
+		  const std::function<bool(std::string_view event_data)> &on_event,
+		  std::string *err = nullptr);
+
+struct ManagedServeConfig {
+	std::string                  model_path;
+	std::vector<std::string>     extra_args;
+	uint32_t                     startup_timeout_sec = 120u;
+	const volatile sig_atomic_t *cancel_flag         = nullptr;
+	/* Optional override for the executable path (defaults to find_libexec_binary(paths, "cinder-serve")). */
+	std::string                  server_bin_override;
+};
+
+class ManagedServeProcess {
+public:
+	ManagedServeProcess() = default;
+	~ManagedServeProcess();
+
+	ManagedServeProcess(const ManagedServeProcess &)            = delete;
+	ManagedServeProcess &operator=(const ManagedServeProcess &) = delete;
+
+	int start(const InstallPaths &paths,
+		  const ManagedServeConfig &cfg,
+		  std::string *err = nullptr);
+
+	void stop();
+
+	bool        running() const { return pid_ > 0; }
+	uint16_t    port() const { return port_; }
+	std::string base_url() const;
+	std::string read_log_tail(size_t max_bytes = 2048u) const;
+
+private:
+	pid_t       pid_  = -1;
+	uint16_t    port_ = 0u;
+	std::string log_path_;
+};
+
+} /* namespace cinder::cli */
+
+#endif /* CINDER_CLI_HTTP_CLIENT_H */
