@@ -21,6 +21,10 @@ struct EmbedParams {
 	cinder_u32 d_model;
 	cinder_u32 row_bytes;
 	cinder_u32 ggml_type;
+	cinder_u32 has_scale;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
 };
 
 struct RmsNormParams {
@@ -36,6 +40,9 @@ struct MatmulParams {
 	cinder_u32 R;
 	cinder_u32 row_bytes;
 	cinder_u32 has_bias;
+	cinder_u32 has_scale;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
 };
 
 struct SplitQGateParams {
@@ -185,6 +192,10 @@ struct MoeGateUpParams {
 	cinder_u32 exp_end;
 	cinder_u32 gate_type;
 	cinder_u32 up_type;
+	cinder_u32 g_has_scale;
+	cinder_u32 g_scale_stride_elems; /* 0 = shared scalar, 1 = per-expert float */
+	cinder_u32 u_has_scale;
+	cinder_u32 u_scale_stride_elems; /* 0 = shared scalar, 1 = per-expert float */
 };
 
 struct MoeDownParams {
@@ -196,6 +207,8 @@ struct MoeDownParams {
 	cinder_u32 down_row_bytes;
 	cinder_u32 exp_start;
 	cinder_u32 exp_end;
+	cinder_u32 has_scale;
+	cinder_u32 scale_stride_elems; /* 0 = shared scalar, 1 = per-expert float */
 	cinder_u32 pad;
 };
 
@@ -517,6 +530,10 @@ struct MetalMoeGroupedGgmlParams {
 	cinder_u32 R;              /* output columns:   d_ff_exp (gate/up) or d_model (down) */
 	cinder_u32 gate_row_bytes;
 	cinder_u32 up_row_bytes;
+	cinder_u32 g_has_scale;          /* also used by moe_grouped_down_* */
+	cinder_u32 g_scale_stride_elems; /* 0 = shared scalar, 1 = per-expert float */
+	cinder_u32 u_has_scale;
+	cinder_u32 u_scale_stride_elems; /* 0 = shared scalar, 1 = per-expert float */
 	cinder_u32 pad0;
 	cinder_u32 pad1;
 };
@@ -830,10 +847,10 @@ struct MoeGateUpSituParams {
 	cinder_u32 exp_start;
 	cinder_u32 exp_end;
 	cinder_u32 pad0;
-	float      beta;           /* gate softcap */
-	float      linear_beta;    /* up softcap */
-	cinder_u32 pad1;
-	cinder_u32 pad2;
+	float      beta;                 /* gate softcap */
+	float      linear_beta;          /* up softcap */
+	cinder_u32 has_w_scale;
+	cinder_u32 w_scale_stride_elems; /* 0 = shared scalar, 1 = per-expert float */
 };
 
 
@@ -917,10 +934,10 @@ struct MetalMoeGroupedGgmlSituParams {
 	cinder_u32 R;              /* d_ff_exp */
 	cinder_u32 row_bytes;
 	cinder_u32 exp_start;      /* global expert id of local_exp == 0 (indexes gu_scale) */
-	float      beta;           /* gate softcap */
-	float      linear_beta;    /* up softcap */
-	cinder_u32 pad0;
-	cinder_u32 pad1;
+	float      beta;                 /* gate softcap */
+	float      linear_beta;          /* up softcap */
+	cinder_u32 has_w_scale;
+	cinder_u32 w_scale_stride_elems; /* 0 = shared scalar, 1 = per-expert float */
 };
 
 /* -------------------------------------------------------------------------- */
@@ -1351,6 +1368,10 @@ struct MetalFitqMoeParams {
 #ifndef __METAL_VERSION__
 static_assert(sizeof(MetalMoeTileDesc) == 16u, "MetalMoeTileDesc must stay layout-identical to MoeGroupTileDesc");
 static_assert(sizeof(MetalMoeIndirectArgs) == 32u, "MetalMoeIndirectArgs holds two 16-byte dispatch records");
+static_assert(sizeof(EmbedParams) % 16u == 0u, "EmbedParams must be 16-byte multiple");
+static_assert(sizeof(MatmulParams) % 16u == 0u, "MatmulParams must be 16-byte multiple");
+static_assert(sizeof(MoeGateUpParams) % 16u == 0u, "MoeGateUpParams must be 16-byte multiple");
+static_assert(sizeof(MoeDownParams) % 16u == 0u, "MoeDownParams must be 16-byte multiple");
 static_assert(sizeof(MetalMoeGroupParams) % 16u == 0u, "MetalMoeGroupParams must be 16-byte multiple");
 static_assert(sizeof(MetalMoeGatherParams) % 16u == 0u, "MetalMoeGatherParams must be 16-byte multiple");
 static_assert(sizeof(MetalMoeGroupedGgmlParams) % 16u == 0u, "MetalMoeGroupedGgmlParams must be 16-byte multiple");
