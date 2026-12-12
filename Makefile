@@ -1199,7 +1199,7 @@ build/test_engine_glm5_hip: tests/test_engine_glm5_metal.mm $(ENGINE_CORE_OBJS) 
 		-framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_kernel_gate: tests/test_engine_kernel_gate.mm engine/moe_grouping.h engine/backend.h engine/metal_quant_ops.h engine/hip_quant_ops.h engine/quant_format.h engine/quant_exl3.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+build/test_engine_kernel_gate: tests/test_engine_kernel_gate.mm engine/moe_grouping.h engine/backend.h engine/metal_quant_ops.h engine/hip_quant_ops.h engine/kernels/metal_params.h engine/quant_format.h engine/quant_exl3.h $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL_EMBED) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_OBJCXXFLAGS) tests/test_engine_kernel_gate.mm $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
