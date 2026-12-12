@@ -817,6 +817,11 @@ void test_kv_and_recurrent_state_compression_cli_and_fit()
 	assert(fp_bf16.recurrent_state_per_slot == 3ull * (conv_per_layer + s_elems * 2ull));
 	assert(fp_f32.kv_bytes_per_token == 2ull * (72u + 56u));
 	assert(fp_bf16.kv_bytes_per_token == fp_f32.kv_bytes_per_token);
+	/* Invalid live state formats are rejected with -EINVAL */
+	assert(inspect_model_footprint_store(store, hcfg, KvCacheType::F16, KvCacheType::F16, fp_f32,
+					     RecurrentStateFormat::Q8_0) == -EINVAL);
+	assert(inspect_model_footprint_store(store, hcfg, KvCacheType::F16, KvCacheType::F16, fp_f32,
+					     static_cast<RecurrentStateFormat>(99u)) == -EINVAL);
 	std::printf("  [PASS] KV & recurrent state compression CLI parsing and model_fit accounting\n");
 }
 

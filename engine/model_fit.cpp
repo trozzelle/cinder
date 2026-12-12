@@ -710,6 +710,9 @@ int inspect_model_footprint_store(const ModelStore &store,
 				  ModelFootprint &out,
 				  RecurrentStateFormat live_state_format)
 {
+	if (!kv_type_is_valid(kv_k) || !kv_type_is_valid(kv_v) ||
+	    !recurrent_state_format_is_valid_live(live_state_format))
+		return -EINVAL;
 	out = ModelFootprint{};
 	out.arch              = cfg.arch;
 	out.is_moe            = cfg.n_experts > 0u;
