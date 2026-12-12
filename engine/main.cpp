@@ -62,6 +62,7 @@ void print_usage(const char *prog)
 		"  --system <text>             Optional system prompt for chat template\n"
 		"  --no-chat / --raw           Pass prompt directly without chat template\n"
 		"  --chat                      Wrap prompt in model chat template (default)\n"
+		"  --chat-template-file <path> Override chat template with an explicit Jinja2 file\n"
 		"  --max-tokens <N>            Max generated tokens (default: 64)\n"
 		"  --context-len <N>           Context / KV cache length (default: 2048)\n"
 		"  --prefill-chunk <N>         Prefill chunk size in tokens (0 = auto, default: sized to the free VRAM\n"
@@ -239,11 +240,23 @@ int main(int argc, char **argv)
 	const ModelConfig &cfg = engine.config();
 	const Tokenizer &tok = engine.tokenizer();
 
-	std::string formatted = use_chat
-					? tok.format_chat_prompt(cfg.arch, prompt, system_prompt)
-					: prompt;
-	const bool add_bos = tok.should_add_bos(formatted);
-	std::vector<int32_t> prompt_ids = tok.encode(formatted, add_bos);
+	std::vector<int32_t> prompt_ids;
+	if (use_chat) {
+		std::vector<ChatMessage> msgs;
+		if (!system_prompt.empty())
+			msgs.push_back(ChatMessage{"system", system_prompt});
+		msgs.push_back(ChatMessage{"user", prompt});
+		std::string terr;
+		if (tok.format_messages(cfg.arch, msgs, true, true, prompt_ids, nullptr, nullptr, nullptr, &terr) != 0) {
+			std::fprintf(stderr, "Error formatting chat prompt: %s\n",
+				     terr.empty() ? "template evaluation failed" : terr.c_str());
+			engine.shutdown();
+			return 1;
+		}
+	} else {
+		const bool add_bos = tok.should_add_bos(prompt);
+		prompt_ids = tok.encode(prompt, add_bos);
+	}
 	if (prompt_ids.empty()) {
 		std::fprintf(stderr, "Error: prompt tokenized to 0 tokens\n");
 		engine.shutdown();

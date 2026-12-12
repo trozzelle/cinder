@@ -67,12 +67,12 @@ With `--prefix-cache-disk-mb <M>` greater than `0`, prefix snapshots survive pro
 | --- | --- |
 | `GET /health` | Returns `503` while loading, `200` (`"status":"ok"`) once ready, or `200` (`"status":"dormant"`) after idle memory release (always public). |
 | `GET /v1/models` | OpenAI model listing. |
-| `POST /v1/chat/completions` | Streaming SSE and non-streaming chat completions (`<think>` → `reasoning_content`, `stream_options.include_usage`, `frequency_penalty`, `presence_penalty`, `logit_bias`, `logprobs`/`top_logprobs`, tool calling, structured outputs). |
+| `POST /v1/chat/completions` | Streaming SSE and non-streaming chat completions (`<think>` → `reasoning_content`, `stream_options.include_usage`, `chat_template_kwargs`, `frequency_penalty`, `presence_penalty`, `logit_bias`, `logprobs`/`top_logprobs`, tool calling, structured outputs). |
 | `POST /v1/completions` | Text completions (`frequency_penalty`, `presence_penalty`, `logit_bias`, integer `logprobs`). |
 | `POST /v1/embeddings` | Single or batched (up to 64) string or token-ID embeddings across all backends and execution modes (`mean`/`last` pooling, optional Matryoshka `dimensions`, `float`/`base64` encoding). |
 | `POST /v1/messages` | Anthropic Messages API adapter (streaming SSE and non-streaming, thinking blocks, tool definitions and `tool_use`/`tool_result` mapping). |
 | `POST /v1/responses` | Stateless OpenAI Responses API adapter (streaming SSE and non-streaming, `instructions`, multi-item `input` with `reasoning` and `function_call`/`function_call_output`, function tools, structured outputs; `previous_response_id` is not stored). |
-| `GET /v1/status` | Runtime status including `cinder.batch` and `cinder.kv_pool`. |
+| `GET /v1/status` | Runtime status including `cinder.batch`, `cinder.kv_pool`, `cinder.chat_template_source`, and `cinder.tool_call_parser`. |
 | `POST /v1/memory/release` | Releases loaded model memory into `dormant` state when idle (API-key gated; returns `409` while requests are active). |
 | `GET /metrics` | Prometheus metrics (`cinder_serve_batch_size`, `cinder_serve_kv_blocks_*`, `cinder_serve_kv_shared_hits_total`, `cinder_serve_kv_preemptions_total`, `cinder_serve_constrained_requests_total`, `cinder_serve_tool_calls_total`, and more). |
 | `/scope/api/*` | Loopback-only Cinder Scope interpretability API (see [docs/SCOPE.md](SCOPE.md)). |
@@ -81,6 +81,17 @@ With `--prefix-cache-disk-mb <M>` greater than `0`, prefix snapshots survive pro
 
 - **API keys:** When `CINDER_API_KEY` or `--api-key` is configured, all `/v1/*` endpoints and `/metrics` require a matching key via `Authorization: Bearer <key>` or `X-Api-Key: <key>` (checked in constant time). `GET /health` and CORS `OPTIONS` preflights remain accessible without a key.
 - **CORS & DNS rebinding:** Wildcard CORS is off by default. Loopback listeners only allow loopback browser origins unless `--cors-origin` is set, reject non-loopback `Host` headers, block cross-origin/cross-site browser `POST` requests without explicit CORS opt-in, and reject duplicate `Host`, `Origin`, or `Sec-Fetch-Site` headers (`400 Bad Request`). See [SECURITY.md](../SECURITY.md).
+
+## Chat Templates (Jinja2)
+
+`cinder-serve` and `cinder-infer` include a native C++20 Jinja2 chat-template engine with strict taint tracking so untrusted client inputs (`messages`, `tools`, `chat_template_kwargs`) are always encoded as ordinary text and can never forge special/control token IDs.
+
+- **Resolution precedence:**
+  1. `--chat-template-file <path>` — compiled eagerly at startup; unreadable files or syntax errors fail startup immediately, and runtime `raise_exception(...)` calls return HTTP `400`.
+  2. Embedded checkpoint `chat_template` (GGUF `tokenizer.chat_template` or Hugging Face `tokenizer_config.json`) — compiled eagerly when the template references `messages`; if compilation or runtime evaluation fails, Cinder logs a one-time warning and falls back to the built-in architecture renderer.
+  3. Built-in per-architecture renderer (`qwen2`/`qwen3`/`qwen35`/`qwen4exp`, `llama`, `deepseek2`, `glm5_next`, `inkling2_loop`).
+- **`chat_template_kwargs`:** `POST /v1/chat/completions` accepts a JSON object in `chat_template_kwargs` and forwards every key (such as `enable_thinking` or custom model template flags) directly into the Jinja2 template context. Non-object values and non-boolean (non-null) `enable_thinking` values return HTTP `400`; `enable_thinking: null` inherits the server default.
+- **Observability:** `GET /v1/status` reports `cinder.chat_template_source` (`"file"`, `"embedded"`, or `"builtin"`) and `cinder.tool_call_parser`.
 
 ## Tool Calling & Structured Outputs
 
@@ -97,9 +108,20 @@ curl -s http://127.0.0.1:18080/v1/chat/completions -H 'Content-Type: application
 
 ### Tool-Call Formats & Parsing
 
-- **Native chat templates:** Tool-call framing matches each model family: Hermes JSON `<tool_call>` blocks for `qwen2` / `qwen3`, Qwen XML `<tool_call><function=…><parameter=…>` blocks for `qwen35` / `qwen35moe` / `qwen4exp`, Llama 3.x JSON calls for Llama 3 vocabularies, and `<|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{…}}<|end_message|>` messages for `inkling2_loop`. Tool definitions, assistant `tool_calls` history, and `tool` role results are rendered in the model's native format (for Inkling 2: one `tool_declare` system message with compact, key-sorted specs ahead of the system messages, sorted top-level call arguments, and tool results named after the call they answer or by their own `name`). Generated calls are returned as `message.tool_calls` with `finish_reason: "tool_calls"`; when streaming, each call arrives as one complete `delta.tool_calls` entry once it closes.
-- **`tool_choice: "auto"`:** Lets the model decide and parses calls from its output with malformed-output recovery: an unclosed Qwen XML parameter value ends at the next line starting with `<parameter=`, `<function=`, or `<tool_call>` (outside a JSON string for JSON-typed parameters), and an Inkling 2 call missing `<|end_message|>` is still parsed while invalid JSON or mismatched function names stay in `content`. With `"auto"` plus `response_format`, Hermes and Qwen XML replies not starting with `<tool_call>` return JSON content; Llama 3 replies parse as a call only when matching `{"name": "<tool>", "parameters": {…}}` with a declared tool and no trailing text; Inkling 2 replies not starting with `<|message_model|>` return JSON content.
-- **`tool_choice: "required"` & named functions:** Constrain decoding via grammar so every emitted call satisfies the function's `parameters` schema. In Qwen XML format, string parameters are written raw: `minLength`/`maxLength` are enforced (bounded values cannot contain `<`), `pattern` runs over raw UTF-8/ASCII bytes without allowing `</parameter>`, and `if`/`then`/`else` on a string parameter returns `400`.
+- **Native chat templates & auto-detection:** Cinder auto-detects the tool-call format from the active chat template, tokenizer vocabulary, and model architecture (overridable via `--tool-call-parser <auto|none|hermes|qwen_xml|llama3|inkling2|glm_xml|kimi_k2|mistral|deepseek|gemma|minimax>`). Supported formats:
+  - `hermes` (`<tool_call>{"name":…,"arguments":{…}}</tool_call>`)
+  - `qwen-xml` (`<tool_call><function=…><parameter=…>…</parameter></function></tool_call>`)
+  - `llama3-json` (`{"name":…,"parameters":{…}}`)
+  - `inkling2-json` (`<|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{…}}<|end_message|>`)
+  - `glm-xml` (`<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`)
+  - `kimi-k2` (`<|tool_calls_section_begin|><|tool_call_begin|>functions.NAME:0<|tool_call_argument_begin|>{…}<|tool_call_end|><|tool_calls_section_end|>`)
+  - `mistral` (v3 `[TOOL_CALLS] [{…}]` and v11 `[TOOL_CALLS]NAME[ARGS]{…}` with single-token `[TOOL_CALLS]` / `[ARGS]` framing)
+  - `deepseek` (V3 `<｜tool▁calls▁begin｜>…function<｜tool▁sep｜>NAME\n```json\n{…}\n```…` and V3.1 `<｜tool▁call▁begin｜>NAME<｜tool▁sep｜>{…}<｜tool▁call▁end｜>`)
+  - `gemma` (`<start_function_call>call:NAME{k:<escape>v<escape>}<end_function_call>`)
+  - `minimax` (`<minimax:tool_call><invoke name="NAME"><parameter name="K">V</parameter></invoke></minimax:tool_call>`)
+  Tool definitions, assistant `tool_calls` history, and `tool` role results are rendered by the active Jinja2 template (or the model's built-in renderer). Generated calls are returned as `message.tool_calls` with `finish_reason: "tool_calls"`; when streaming, each call arrives as one complete `delta.tool_calls` entry once it closes.
+- **`tool_choice: "auto"`:** Lets the model decide and parses calls incrementally across streaming chunks with malformed-output recovery across all 10 formats (for example: unclosed Qwen/GLM/MiniMax XML tags, Inkling 2 calls missing `<|end_message|>`, and Gemma `<escape>` value unescaping). With `"auto"` plus `response_format`, replies not starting with the active format's opening sentinel return JSON content; Llama 3 replies parse as a call only when matching `{"name": "<tool>", "parameters": {…}}` with a declared tool and no trailing text.
+- **`tool_choice: "required"` & named functions:** Constrain decoding via CFG grammar across all 10 formats so every emitted call satisfies the function's `parameters` schema, exempting format-owned special framing tokens (`<|message_model|>`, `<|tool_calls_section_begin|>`, `[TOOL_CALLS]`, `[ARGS]`, `<｜tool▁*｜>`, `<start_function_call>`, `<escape>`, etc.) in the grammar token trie. In XML/tag-delimited formats (`qwen-xml`, `glm-xml`, `minimax`), string parameters are written raw (`minLength`/`maxLength` and `pattern` are enforced; `if`/`then`/`else` on a string parameter returns `400`).
 - **`tool_choice: "none"`:** Omits tool definitions from the prompt.
 - **Inkling 2 framing:** `<|message_model|>`, `<|content_invoke_tool_json|>`, and `<|end_message|>` are emitted as single chat-marker tokens, parallel calls follow back to back, forced replies open directly with the call, and replies are not split into `reasoning_content`.
 

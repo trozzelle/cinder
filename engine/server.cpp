@@ -995,7 +995,8 @@ JsonValue tool_call_json(const ParsedToolCall &c, const std::string &id, int64_t
  * response_format. out stays empty when the request is unconstrained. root
  * carries the optional reasoning block that may precede the answer.
  */
-int build_request_grammar(bool tools_active, ToolCallFormat fmt, const std::vector<ToolFunction> &tools,
+int build_request_grammar(bool tools_active, ToolCallFormat fmt, ToolFormatVariant variant,
+			  const std::vector<ToolFunction> &tools,
 			  const ToolChoice &choice, bool parallel, const ResponseFormat &rf,
 			  const GrammarRootOptions &root, std::shared_ptr<const Grammar> &out, std::string &err)
 {
@@ -1010,6 +1011,7 @@ int build_request_grammar(bool tools_active, ToolCallFormat fmt, const std::vect
 	if (tools_active) {
 		ToolGrammarSpec spec;
 		spec.fmt                = fmt;
+		spec.variant            = variant;
 		spec.tools              = &tools;
 		spec.choice             = choice;
 		spec.parallel           = parallel;
@@ -1557,6 +1559,13 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 		set_err(err, "invalid --api-key / $CINDER_API_KEY (must contain printable non-whitespace ASCII characters)");
 		return -EINVAL;
 	}
+	if (!opts_.tool_call_parser.empty() && opts_.tool_call_parser != "auto") {
+		ToolCallFormat parsed_fmt = ToolCallFormat::None;
+		if (!parse_tool_call_format_name(opts_.tool_call_parser, parsed_fmt)) {
+			set_err(err, "invalid --tool-call-parser '" + opts_.tool_call_parser + "'");
+			return -EINVAL;
+		}
+	}
 	model_alias_ = opts_.model_alias.empty()
 		       ? engine::derive_default_model_alias(opts_.engine.model_path)
 		       : opts_.model_alias;
@@ -1643,6 +1652,8 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 	phase_.store(Phase::Loading, std::memory_order_release);
 	resolved_mode_.store(opts_.engine.mode, std::memory_order_release);
 	resolved_fit_reason_.clear();
+	resolved_chat_template_source_.clear();
+	resolved_tool_call_parser_.clear();
 	init_error_.clear();
 	reloading_.store(false, std::memory_order_release);
 	zero_copy_.store(false, std::memory_order_release);
@@ -2011,8 +2022,13 @@ int CinderServer::init_engine_and_scope(std::string *err)
 	}
 	if (rc == 0) {
 		resolved_mode_.store(engine_.options().mode, std::memory_order_release);
+		const ResolvedToolFormat rtf = resolve_tool_call_format(
+			opts_.tool_call_parser, engine_.tokenizer().chat_template(),
+			engine_.tokenizer(), engine_.config().arch);
 		std::lock_guard<std::mutex> lk(phase_mu_);
-		resolved_fit_reason_ = engine_.fit_reason();
+		resolved_fit_reason_           = engine_.fit_reason();
+		resolved_chat_template_source_ = chat_template_source_name(engine_.tokenizer().chat_template_source());
+		resolved_tool_call_parser_     = tool_call_format_name(rtf.format);
 	}
 	zero_copy_.store(rc == 0 && engine_.is_zero_copy(), std::memory_order_release);
 	return rc;
@@ -2589,6 +2605,10 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 		std::lock_guard<std::mutex> lk(phase_mu_);
 		if (!resolved_fit_reason_.empty())
 			cobj["fit_reason"] = resolved_fit_reason_;
+		if (!resolved_chat_template_source_.empty())
+			cobj["chat_template_source"] = resolved_chat_template_source_;
+		if (!resolved_tool_call_parser_.empty())
+			cobj["tool_call_parser"] = resolved_tool_call_parser_;
 	}
 	cobj["zero_copy"]    = engine_resident && zero_copy_.load(std::memory_order_acquire);
 	cobj["status"]       = std::move(st);
@@ -2951,8 +2971,11 @@ struct CinderServer::PreparedAdapterJob {
 int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapterJob &out, std::string &err)
 {
 	out.split_reasoning = reasoning_enabled_for_model() && spec.enable_thinking;
-	out.tool_format     = tool_call_format_for(engine_.config().arch, engine_.tokenizer().has_llama3_chat_tokens());
-	out.tools_active    = !spec.tools->empty() && spec.tool_choice.mode != ToolChoiceMode::None;
+	const ResolvedToolFormat resolved_tool = resolve_tool_call_format(
+		opts_.tool_call_parser, engine_.tokenizer().chat_template(),
+		engine_.tokenizer(), engine_.config().arch);
+	out.tool_format  = resolved_tool.format;
+	out.tools_active = !spec.tools->empty() && spec.tool_choice.mode != ToolChoiceMode::None;
 	if (out.tools_active && out.tool_format == ToolCallFormat::None) {
 		err = "tool calling is not supported for this model's chat template";
 		return 400;
@@ -2965,7 +2988,8 @@ int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapte
 		root_opts.optional_block_close = "</think>";
 	}
 	std::shared_ptr<const Grammar> grammar;
-	if (build_request_grammar(out.tools_active, out.tool_format, *spec.tools, spec.tool_choice, spec.parallel_tool_calls,
+	if (build_request_grammar(out.tools_active, out.tool_format, resolved_tool.variant,
+				  *spec.tools, spec.tool_choice, spec.parallel_tool_calls,
 				  spec.format, root_opts, grammar, err) != 0)
 		return 400;
 	if (grammar)
@@ -2981,8 +3005,13 @@ int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapte
 		job->req.stop_strings = *spec.stop_sequences;
 
 	uint32_t sys_prefix_len = 0u;
-	engine_.tokenizer().format_messages(engine_.config().arch, *spec.messages, true, spec.enable_thinking,
-					    job->req.prompt_ids, &sys_prefix_len, out.tools_active ? spec.chat_tools : nullptr);
+	if (engine_.tokenizer().format_messages(engine_.config().arch, *spec.messages, true, spec.enable_thinking,
+						job->req.prompt_ids, &sys_prefix_len,
+						out.tools_active ? spec.chat_tools : nullptr, nullptr, &err) != 0) {
+		if (err.empty())
+			err = "failed to render chat template";
+		return 400;
+	}
 	job->req.prefix_checkpoint_pos = sys_prefix_len;
 	if (job->req.prompt_ids.empty()) {
 		err = "formatted prompt is empty";
@@ -3604,10 +3633,28 @@ void CinderServer::handle_chat_completions(int fd,
 			include_usage = iu->as_bool(false);
 	}
 
-	bool enable_thinking = opts_.default_enable_thinking;
-	if (const JsonValue *ctk = j.find("chat_template_kwargs"); ctk && ctk->is_object()) {
-		if (const JsonValue *et = ctk->find("enable_thinking"); et && et->is_bool())
-			enable_thinking = et->as_bool(enable_thinking);
+	bool             enable_thinking = opts_.default_enable_thinking;
+	JsonValue        ctk_norm;
+	const JsonValue *ctk = j.find("chat_template_kwargs");
+	if (ctk && !ctk->is_null()) {
+		if (!ctk->is_object()) {
+			send_json_error(fd, 400, "'chat_template_kwargs' must be an object");
+			return;
+		}
+		if (const JsonValue *et = ctk->find("enable_thinking")) {
+			if (et->is_bool()) {
+				enable_thinking = et->as_bool(enable_thinking);
+			} else if (et->is_null()) {
+				ctk_norm                    = *ctk;
+				ctk_norm["enable_thinking"] = enable_thinking;
+				ctk                         = &ctk_norm;
+			} else {
+				send_json_error(fd, 400, "'chat_template_kwargs.enable_thinking' must be a boolean");
+				return;
+			}
+		}
+	} else {
+		ctk = nullptr;
 	}
 	const bool split_reason = reasoning_enabled_for_model() && enable_thinking;
 
@@ -3631,8 +3678,10 @@ void CinderServer::handle_chat_completions(int fd,
 		}
 		parallel_calls = pv->as_bool(true);
 	}
-	const ToolCallFormat tool_fmt =
-		tool_call_format_for(engine_.config().arch, engine_.tokenizer().has_llama3_chat_tokens());
+	const ResolvedToolFormat resolved_tool = resolve_tool_call_format(
+		opts_.tool_call_parser, engine_.tokenizer().chat_template(),
+		engine_.tokenizer(), engine_.config().arch);
+	const ToolCallFormat tool_fmt = resolved_tool.format;
 	const bool tools_active = !tools.empty() && choice.mode != ToolChoiceMode::None;
 	if (tools_active && tool_fmt == ToolCallFormat::None) {
 		send_json_error(fd, 400, "tool calling is not supported for this model's chat template");
@@ -3656,7 +3705,8 @@ void CinderServer::handle_chat_completions(int fd,
 		root_opts.optional_block_close = "</think>";
 	}
 	std::shared_ptr<const Grammar> grammar;
-	if (build_request_grammar(tools_active, tool_fmt, tools, choice, parallel_calls, rfmt, root_opts, grammar, perr) != 0) {
+	if (build_request_grammar(tools_active, tool_fmt, resolved_tool.variant,
+				  tools, choice, parallel_calls, rfmt, root_opts, grammar, perr) != 0) {
 		send_json_error(fd, 400, perr);
 		return;
 	}
@@ -3673,9 +3723,12 @@ void CinderServer::handle_chat_completions(int fd,
 	}
 
 	uint32_t sys_prefix_len = 0u;
-	engine_.tokenizer().format_messages(
-		engine_.config().arch, messages, true, enable_thinking,
-		job->req.prompt_ids, &sys_prefix_len, tools_active ? tools_v : nullptr);
+	if (engine_.tokenizer().format_messages(
+		    engine_.config().arch, messages, true, enable_thinking,
+		    job->req.prompt_ids, &sys_prefix_len, tools_active ? tools_v : nullptr, ctk, &perr) != 0) {
+		send_json_error(fd, 400, perr.empty() ? "failed to render chat template" : perr);
+		return;
+	}
 	job->req.prefix_checkpoint_pos = sys_prefix_len;
 
 	if (job->req.prompt_ids.empty()) {

@@ -8,6 +8,7 @@
 #include "server.h"
 #include "model_fit.h"
 #include "backend.h"
+#include "tool_call.h"
 
 #include <cerrno>
 #include <csignal>
@@ -64,7 +65,10 @@ void print_usage(const char *prog)
 		"  --max-queue <N>             Max queued HTTP requests before 503 (default: 16)\n"
 		"  --max-batch-size <N>        Concurrent batch slots 1..16 (default: 4; 1 for prefill-decode)\n"
 		"  --reasoning-format <fmt>    auto | deepseek | none (default: auto)\n"
-		"  --default-enable-thinking <bool>  true | false (default: true)\n\n"
+		"  --default-enable-thinking <bool>  true | false (default: true)\n"
+		"  --chat-template-file <path> Override chat template with an explicit Jinja2 file\n"
+		"  --tool-call-parser <fmt>    auto | none | hermes | qwen_xml | llama3 | inkling2 |\n"
+		"                              glm_xml | kimi_k2 | mistral | deepseek | gemma | minimax (default: auto)\n\n"
 		"Model & Dual-GPU Options:\n"
 		"  --model <path>              GGUF file or safetensors directory (MLX/FP8/NVFP4/compressed-tensors/EXL3) (required)\n"
 		"  --draft-model <path>        External draft model path (speculative mode)\n"
@@ -237,6 +241,15 @@ int main(int argc, char **argv)
 				std::fprintf(stderr, "Error: invalid --default-enable-thinking\n");
 				return 2;
 			}
+		} else if (a == "--tool-call-parser") {
+			const char *v = req_arg(i, "--tool-call-parser");
+			if (!v) return 2;
+			ToolCallFormat parsed = ToolCallFormat::None;
+			if (!parse_tool_call_format_name(v, parsed)) {
+				std::fprintf(stderr, "Error: invalid --tool-call-parser '%s'\n", v);
+				return 2;
+			}
+			sopts.tool_call_parser = v;
 		} else if (a == "--estimate-only") {
 			estimate_only = true;
 		} else if (a == "--json") {

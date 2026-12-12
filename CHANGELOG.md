@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **Native Jinja2 Chat Template Engine & Expanded Tool-Call Parsers (`--chat-template-file`, `--tool-call-parser`, `chat_template_kwargs`):**
+  - Added a zero-dependency C++20 taint-tracking Jinja2 compiler and evaluator (`engine/jinja.{h,cpp}`) wired into `Tokenizer::format_messages()` and `Tokenizer::format_chat_prompt()`, keeping client `messages`, `tools`, and `chat_template_kwargs` strictly non-special so untrusted inputs cannot forge control token IDs.
+  - Added `--chat-template-file <path>` (fail-fast compile at startup, HTTP `400` on template `raise_exception`), automatic embedded checkpoint `chat_template` compilation with one-time fallback warning to built-in renderers, and full `chat_template_kwargs` passthrough on `/v1/chat/completions`.
+  - Expanded streaming tool-call parsing (`tool_choice: "auto"`) and forced CFG grammars (`tool_choice: "required"` / named function) to 10 formats by adding `glm-xml`, `kimi-k2`, `mistral` (v3 & v11 `[ARGS]`), `deepseek` (V3 & V3.1), `gemma` (`<escape>` syntax), and `minimax`, with automatic template/vocabulary detection, `--tool-call-parser` override, and `chat_template_source` / `tool_call_parser` reporting in `GET /v1/status`.
 - **Native FITQ v1.0 (`.fitq`) checkpoints on CPU, Metal 3.1 / Metal 4 and R9700 HIP:**
   - Single-file `mmap` container loader with SHA-256 header, tensor and weights verification; all seven SWAR trellis codes (`t2`–`t6`), `plain8`, `int8row`/`packedrow` embeddings and sharded PLE tables, exposed as native multi-plane weight bundles.
   - Hugging Face `qwen4_moe` config and loader support, PLE gather over sharded tables, and fused QSA.

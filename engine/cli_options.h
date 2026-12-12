@@ -528,6 +528,12 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		}
 		return 1;
 	}
+	if (arg == "--chat-template-file") {
+		const char *v = require_arg("--chat-template-file");
+		if (!v) return -1;
+		opts.chat_template_file = v;
+		return 1;
+	}
 	return 0;
 }
 
