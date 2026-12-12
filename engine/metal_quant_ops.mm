@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <memory>
 
@@ -394,6 +395,17 @@ int ggml_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is
 					return -EINVAL;
 			} else {
 				return -EINVAL;
+			}
+		}
+		if (wb.materialized) {
+			if (!sp.data)
+				return -EINVAL;
+			const size_t count = sp.nbytes / sizeof(float);
+			for (size_t i = 0u; i < count; i++) {
+				float v = 0.0f;
+				std::memcpy(&v, sp.data + i * sizeof(float), sizeof(float));
+				if (!std::isfinite(v))
+					return -EINVAL;
 			}
 		}
 	}
@@ -1360,7 +1372,8 @@ int ggml_encode_moe_grouped_gate_up(const void *raw,
 	const MetalExpertWeight &u_ref = fused_gate_up ? gate_w : up_w;
 	if (!ggml_supports_expert_weight(raw, gate_w) || !ggml_supports_expert_weight(raw, u_ref))
 		return -EINVAL;
-	if (gate_w.bufs[0] == nil || u_ref.bufs[0] == nil)
+	if (gate_w.bufs[0] == nil || u_ref.bufs[0] == nil ||
+	    gate_w.n_experts == 0u || u_ref.n_experts == 0u)
 		return -EINVAL;
 	if (gate_w.K != d_model || u_ref.K != d_model)
 		return -EINVAL;
@@ -1429,7 +1442,8 @@ int ggml_encode_moe_grouped_down(const void *raw,
 	if (!st || enc == nil || sorted_act == nil || tile_map == nil || indirect_args == nil ||
 	    sorted_out == nil || d_ff_exp == 0u || d_model == 0u)
 		return -EINVAL;
-	if (!ggml_supports_expert_weight(raw, down_w) || down_w.bufs[0] == nil)
+	if (!ggml_supports_expert_weight(raw, down_w) || down_w.bufs[0] == nil ||
+	    down_w.n_experts == 0u)
 		return -EINVAL;
 	if (down_w.K != d_ff_exp || down_w.R < d_model)
 		return -EINVAL;
