@@ -600,39 +600,65 @@ void append_escaped_python(std::string &out, std::string_view s, bool ensure_asc
 	out.push_back('"');
 }
 
-void dumps_python_into(std::string &out, const JsonValue &v, const JsonDumpsOptions &o, int level)
+bool dumps_python_into(std::string &out, const JsonValue &v, const JsonDumpsOptions &o, int level)
 {
+	auto check_cap = [&](size_t add) -> bool {
+		if (o.max_bytes == 0u)
+			return true;
+		return out.size() <= o.max_bytes && add <= o.max_bytes - out.size();
+	};
 	const char *item_sep = o.compact ? "," : ", ";
 	const char *key_sep  = o.compact ? ":" : ": ";
-	auto newline_indent = [&](int lvl) {
+	auto newline_indent = [&](int lvl) -> bool {
+		const size_t ind = o.indent > 0 ? static_cast<size_t>(o.indent) : 0u;
+		const size_t lv  = lvl > 0 ? static_cast<size_t>(lvl) : 0u;
+		if (ind > 0u && lv > (SIZE_MAX - 1u) / ind)
+			return false;
+		const size_t spaces = ind * lv;
+		if (!check_cap(1u + spaces))
+			return false;
 		out.push_back('\n');
-		out.append(static_cast<size_t>(o.indent) * static_cast<size_t>(lvl), ' ');
+		out.append(spaces, ' ');
+		return true;
 	};
 	switch (v.type()) {
 	case JsonValue::Type::Number:
 		append_python_float(out, v.as_double());
-		break;
+		return check_cap(0u);
 	case JsonValue::Type::String:
+		if (o.max_bytes > 0u && !check_cap(v.as_string().size() + 2u))
+			return false;
 		append_escaped_python(out, v.as_string(), o.ensure_ascii);
-		break;
+		return check_cap(0u);
 	case JsonValue::Type::Array: {
 		const auto &arr = v.as_array();
 		if (arr.empty()) {
+			if (!check_cap(2u))
+				return false;
 			out.append("[]");
-			break;
+			return true;
 		}
+		if (!check_cap(1u))
+			return false;
 		out.push_back('[');
 		for (size_t i = 0; i < arr.size(); i++) {
-			if (i > 0)
-				out.append(o.indent >= 0 ? "," : item_sep);
-			if (o.indent >= 0)
-				newline_indent(level + 1);
-			dumps_python_into(out, arr[i], o, level + 1);
+			if (i > 0) {
+				const char *sep = o.indent >= 0 ? "," : item_sep;
+				if (!check_cap(std::strlen(sep)))
+					return false;
+				out.append(sep);
+			}
+			if (o.indent >= 0 && !newline_indent(level + 1))
+				return false;
+			if (!dumps_python_into(out, arr[i], o, level + 1))
+				return false;
 		}
-		if (o.indent >= 0)
-			newline_indent(level);
+		if (o.indent >= 0 && !newline_indent(level))
+			return false;
+		if (!check_cap(1u))
+			return false;
 		out.push_back(']');
-		break;
+		return true;
 	}
 	case JsonValue::Type::Object: {
 		std::vector<const std::string *> keys;
@@ -645,39 +671,64 @@ void dumps_python_into(std::string &out, const JsonValue &v, const JsonDumpsOpti
 			keys = v.ordered_keys();
 		}
 		if (keys.empty()) {
+			if (!check_cap(2u))
+				return false;
 			out.append("{}");
-			break;
+			return true;
 		}
+		if (!check_cap(1u))
+			return false;
 		out.push_back('{');
 		bool first = true;
 		for (const std::string *k : keys) {
-			if (!first)
-				out.append(o.indent >= 0 ? "," : item_sep);
+			if (!first) {
+				const char *sep = o.indent >= 0 ? "," : item_sep;
+				if (!check_cap(std::strlen(sep)))
+					return false;
+				out.append(sep);
+			}
 			first = false;
-			if (o.indent >= 0)
-				newline_indent(level + 1);
+			if (o.indent >= 0 && !newline_indent(level + 1))
+				return false;
+			if (o.max_bytes > 0u && !check_cap(k->size() + 2u))
+				return false;
 			append_escaped_python(out, *k, o.ensure_ascii);
+			if (!check_cap(std::strlen(key_sep)))
+				return false;
 			out.append(key_sep);
-			dumps_python_into(out, *v.find(*k), o, level + 1);
+			if (!dumps_python_into(out, *v.find(*k), o, level + 1))
+				return false;
 		}
-		if (o.indent >= 0)
-			newline_indent(level);
+		if (o.indent >= 0 && !newline_indent(level))
+			return false;
+		if (!check_cap(1u))
+			return false;
 		out.push_back('}');
-		break;
+		return true;
 	}
 	default:
 		stringify_into(out, v);
-		break;
+		return check_cap(0u);
 	}
 }
 
 } /* namespace */
 
+int json_dumps_python(const JsonValue &v, const JsonDumpsOptions &opts, std::string &out)
+{
+	out.clear();
+	out.reserve(128);
+	if (!dumps_python_into(out, v, opts, 0)) {
+		out.clear();
+		return -E2BIG;
+	}
+	return 0;
+}
+
 std::string json_dumps_python(const JsonValue &v, const JsonDumpsOptions &opts)
 {
 	std::string out;
-	out.reserve(128);
-	dumps_python_into(out, v, opts, 0);
+	(void)json_dumps_python(v, opts, out);
 	return out;
 }
 

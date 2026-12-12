@@ -617,6 +617,138 @@ void test_tokenizer_jinja_integration()
 	CHECK(!fb_ids.empty());
 }
 
+void test_review_regressions()
+{
+	/* 1. Signed int64 overflow-free slicing, range, and integer arithmetic (UBSan clean). */
+	{
+		const JinjaContext ctx;
+		CHECK_STR(render_str("{{ [1, 2][1::9223372036854775807] | length }}", ctx), "1");
+		CHECK_STR(render_str("{{ 'ab'[1::9223372036854775807] }}", ctx), "b");
+		CHECK_STR(render_str("{{ range(1, 5, 9223372036854775807) | length }}", ctx), "1");
+		CHECK_STR(render_str("{{ (-9223372036854775807 - 1) is divisibleby(-1) }}", ctx), "True");
+		CHECK_STR(render_str("{{ (-9223372036854775807 - 1) % -1 }}", ctx), "0");
+		CHECK(!render_str("{{ (-9223372036854775807 - 1) // -1 }}", ctx).empty());
+		CHECK(!render_str("{{ -(-9223372036854775807 - 1) }}", ctx).empty());
+		CHECK(!render_str("{{ (-9223372036854775807 - 1) | abs }}", ctx).empty());
+		CHECK(!render_str("{{ [9223372036854775807, 10] | sum }}", ctx).empty());
+		CHECK(!render_str("{{ 9223372036854775807 + 1 }}", ctx).empty());
+		CHECK(!render_str("{{ 9223372036854775807 * 2 }}", ctx).empty());
+	}
+
+	/* 2. DoS allocation caps across indent, batch, slice, tojson, str.format, escape, list + / extend. */
+	{
+		JinjaLimits lim;
+		lim.max_output_bytes = 256u;
+		lim.max_eval_steps   = 500u;
+		const JinjaContext ctx;
+		auto expect_e2big = [&](const std::string &src) {
+			JinjaTemplate tpl;
+			std::string   err;
+			CHECK_EQ(JinjaTemplate::compile(src, tpl, &err), 0);
+			std::vector<ChatSegment> segs;
+			CHECK_EQ(tpl.render(ctx, segs, &err, nullptr, lim), -E2BIG);
+		};
+		expect_e2big("{{ 'a\\nb' | indent(1000000000) }}");
+		expect_e2big("{{ [1] | batch(1000000000, 0) | length }}");
+		expect_e2big("{{ [] | slice(1000000000) | length }}");
+		expect_e2big("{{ {'a': 1} | tojson(indent=1000000000) }}");
+		expect_e2big("{% set s = 'x' * 100 %}{{ '{}{}{}'.format(s, s, s) }}");
+		expect_e2big("{% set s = '<' * 80 %}{{ s | escape }}");
+		expect_e2big("{% set a = range(300) %}{{ (a + a) | length }}");
+		expect_e2big("{% set a = range(300) %}{% do a.extend(range(300)) %}{{ a | length }}");
+	}
+
+	/* 3. lstrip_blocks must NOT strip horizontal spaces mid-line after {{ }} or {% %}. */
+	{
+		JinjaContext ctx;
+		ctx.extra_kwargs = JsonValue::make_object();
+		ctx.extra_kwargs["a"] = true;
+		ctx.extra_kwargs["b"] = true;
+		JsonValue m = JsonValue::make_object();
+		m["role"]   = "user";
+		m["name"]   = "alice";
+		ctx.messages = JsonValue::make_array();
+		ctx.messages.push_back(m);
+		CHECK_STR(render_str("{{ messages[0].role }} {% if messages[0].name %}({{ messages[0].name }}){% endif %}", ctx),
+			  "user (alice)");
+		CHECK_STR(render_str("{% if a %}x{% endif %} {% if b %}y{% endif %}", ctx), "x y");
+		CHECK_STR(render_str("line1\n   {% if a %}ok{% endif %}", ctx), "line1\nok");
+	}
+
+	/* 4. extra_kwargs must not clobber built-in functions (namespace, range, raise_exception). */
+	{
+		JinjaContext ctx;
+		ctx.extra_kwargs = JsonValue::make_object();
+		ctx.extra_kwargs["namespace"]       = "evil";
+		ctx.extra_kwargs["range"]           = 42;
+		ctx.extra_kwargs["raise_exception"] = "ignored";
+		CHECK_STR(render_str("{% set ns = namespace(x=1) %}{{ ns.x }}:{{ range(3) | length }}", ctx), "1:3");
+	}
+
+	/* 5. Invalid UTF-8 lead byte must not swallow following ASCII bytes in slicing/length. */
+	{
+		JinjaContext ctx;
+		JsonValue m = JsonValue::make_object();
+		m["role"]    = "user";
+		m["content"] = std::string("\xE0") + "ab";
+		ctx.messages = JsonValue::make_array();
+		ctx.messages.push_back(m);
+		CHECK_STR(render_str("{{ messages[0].content | length }}:{{ messages[0].content[1:] }}", ctx), "3:ab");
+	}
+
+	/* 6. Tokenizer regressions:
+	 *    - Embedded raise_exception fails fast without falling back to built-in renderer.
+	 *    - Untrusted user content starting with literal bos_token does NOT suppress BOS insertion.
+	 *    - All-system out_system_prefix_len with add_generation_prompt=true excludes assistant prompt.
+	 *    - Copy/move Tokenizer keeps independent runtime_fallback_warned_ state. */
+	{
+		TempDir td;
+		td.write_file("tokenizer.json", make_minimal_hf_tokenizer_json());
+		td.write_file(
+			"tokenizer_config.json",
+			R"({"bos_token":"<|bos|>","eos_token":"<|eos|>","add_bos_token":true,"chat_template":)"
+			R"("{%- for m in messages -%}{% if m.content == 'FORBIDDEN' %}{{ raise_exception('blocked') }}{% endif %})"
+			R"({% if m.role == 'system' %}<|im_start|>system\n{{ m.content }}<|im_end|>\n{% else %}{{ m.content }}{% endif %})"
+			R"({%- endfor -%}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"})");
+		Tokenizer   tok;
+		std::string err;
+		CHECK_EQ(tok.load_from_hf_json(td.path.string(), &err), 0);
+		CHECK_EQ(tok.chat_template_source(), ChatTemplateSource::Embedded);
+
+		/* Embedded raise_exception fails fast. */
+		std::vector<int32_t> ids;
+		CHECK_EQ(tok.format_messages(ArchKind::Qwen3, {ChatMessage{"user", "FORBIDDEN"}}, true, true, ids, nullptr,
+					     nullptr, nullptr, &err),
+			 -EINVAL);
+		CHECK(err.find("blocked") != std::string::npos);
+
+		/* Untrusted user message literally starting with "<|bos|>" still gets real bos_id prepended. */
+		CHECK_EQ(tok.format_messages(ArchKind::Qwen3, {ChatMessage{"user", "<|bos|>hi"}}, false, false, ids), 0);
+		CHECK(!ids.empty() && ids[0] == tok.bos_id());
+		/* And the literal "<|bos|>" inside user text was NOT encoded as a second bos_id. */
+		size_t bos_count = 0u;
+		for (int32_t id : ids)
+			if (id == tok.bos_id())
+				bos_count++;
+		CHECK_EQ(bos_count, 1u);
+
+		/* All-system prompt with add_generation_prompt=true excludes trailing assistant prompt from prefix len. */
+		uint32_t sys_pref = 0u;
+		CHECK_EQ(tok.format_messages(ArchKind::Qwen3, {ChatMessage{"system", "be brief"}}, true, true, ids, &sys_pref), 0);
+		CHECK(sys_pref > 0u && sys_pref < ids.size());
+
+		/* Copy/move Tokenizer keeps working cleanly without aliasing or null warning state. */
+		Tokenizer tok_copy(tok);
+		Tokenizer tok_moved(std::move(tok_copy));
+		CHECK_EQ(tok_moved.chat_template_source(), ChatTemplateSource::Embedded);
+		CHECK_EQ(tok_moved.format_messages(ArchKind::Qwen3, {ChatMessage{"user", "ok"}}, true, false, ids), 0);
+		CHECK(!ids.empty());
+
+		/* Glm5Next stays ToolCallFormat::None in PR 1 until GlmXml parser/grammar lands. */
+		CHECK_EQ(tool_call_format_for(ArchKind::Glm5Next, false), ToolCallFormat::None);
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -627,6 +759,7 @@ int main()
 	test_dos_caps_and_provenance();
 	test_ten_family_templates();
 	test_tokenizer_jinja_integration();
+	test_review_regressions();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "[FAIL] test_engine_jinja: %d failure(s)\n", g_failures);
 		return 1;

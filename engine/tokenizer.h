@@ -94,7 +94,10 @@ std::vector<std::string> pretokenize_o200k(const std::string &seg);
 class Tokenizer {
 public:
 	Tokenizer() = default;
-
+	Tokenizer(const Tokenizer &other);
+	Tokenizer &operator=(const Tokenizer &other);
+	Tokenizer(Tokenizer &&) noexcept = default;
+	Tokenizer &operator=(Tokenizer &&) noexcept = default;
 	int load_from_gguf(const GgufFile &gguf, std::string *err = nullptr);
 	int load_from_hf_json(const std::string &dir_path, std::string *err = nullptr);
 	/* Load and compile an explicit Jinja2 chat template file (--chat-template-file, max 1 MiB). */
@@ -199,7 +202,8 @@ private:
 				  const JsonValue *tools,
 				  const JsonValue *extra_kwargs,
 				  std::vector<ChatSegment> &out,
-				  std::string *err) const;
+				  std::string *err,
+				  bool *out_raised = nullptr) const;
 	void encode_segments(const std::vector<ChatSegment> &segs,
 			     size_t sys_segments,
 			     std::vector<int32_t> &out_ids,

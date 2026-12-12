@@ -222,22 +222,61 @@ struct JinjaStr {
 /* UTF-8 codepoint byte offsets for Python-accurate string indexing/slicing. */
 std::vector<size_t> utf8_codepoint_offsets(std::string_view s)
 {
+	auto is_cont = [](unsigned char b) { return (b & 0xC0u) == 0x80u; };
 	std::vector<size_t> offs;
 	offs.reserve(s.size() + 1u);
 	for (size_t i = 0u; i < s.size();) {
 		offs.push_back(i);
 		const unsigned char c = static_cast<unsigned char>(s[i]);
 		size_t adv = 1u;
-		if ((c & 0xE0u) == 0xC0u && i + 1u < s.size())
+		if (c >= 0xC2u && c <= 0xDFu && i + 1u < s.size() &&
+		    is_cont(static_cast<unsigned char>(s[i + 1u]))) {
 			adv = 2u;
-		else if ((c & 0xF0u) == 0xE0u && i + 2u < s.size())
-			adv = 3u;
-		else if ((c & 0xF8u) == 0xF0u && i + 3u < s.size())
-			adv = 4u;
+		} else if (c >= 0xE0u && c <= 0xEFu && i + 2u < s.size() &&
+			   is_cont(static_cast<unsigned char>(s[i + 1u])) &&
+			   is_cont(static_cast<unsigned char>(s[i + 2u]))) {
+			const unsigned char b1 = static_cast<unsigned char>(s[i + 1u]);
+			const bool valid_e0    = (c != 0xE0u || b1 >= 0xA0u);
+			const bool not_surrog  = (c != 0xEDu || b1 < 0xA0u);
+			if (valid_e0 && not_surrog)
+				adv = 3u;
+		} else if (c >= 0xF0u && c <= 0xF4u && i + 3u < s.size() &&
+			   is_cont(static_cast<unsigned char>(s[i + 1u])) &&
+			   is_cont(static_cast<unsigned char>(s[i + 2u])) &&
+			   is_cont(static_cast<unsigned char>(s[i + 3u]))) {
+			const unsigned char b1 = static_cast<unsigned char>(s[i + 1u]);
+			const bool valid_f0    = (c != 0xF0u || b1 >= 0x90u);
+			const bool valid_f4    = (c != 0xF4u || b1 <= 0x8Fu);
+			if (valid_f0 && valid_f4)
+				adv = 4u;
+		}
 		i += adv;
 	}
 	offs.push_back(s.size());
 	return offs;
+}
+
+/* Overflow-free signed int64 step advance toward bound; returns false when loop ends. */
+bool safe_advance_step(int64_t &i, int64_t step, int64_t bound)
+{
+	if (step > 0) {
+		if (i >= bound)
+			return false;
+		const uint64_t dist  = static_cast<uint64_t>(bound) - static_cast<uint64_t>(i);
+		const uint64_t ustep = static_cast<uint64_t>(step);
+		if (ustep >= dist)
+			return false;
+		i = static_cast<int64_t>(static_cast<uint64_t>(i) + ustep);
+		return true;
+	}
+	if (i <= bound)
+		return false;
+	const uint64_t dist  = static_cast<uint64_t>(i) - static_cast<uint64_t>(bound);
+	const uint64_t ustep = 0ull - static_cast<uint64_t>(step);
+	if (ustep >= dist)
+		return false;
+	i = static_cast<int64_t>(static_cast<uint64_t>(i) - ustep);
+	return true;
 }
 
 /* ======================================================================== */
@@ -479,8 +518,16 @@ int lex_template(std::string_view src, std::vector<TplChunk> &chunks, std::strin
 					chunks.pop_back();
 			}
 		} else if (next_c == '%' || next_c == '#') {
-			/* HF default lstrip_blocks=True on {% ... %} and {# ... #} (unless '+' used). */
-			if (!(open + 2u < src.size() && src[open + 2u] == '+') &&
+			/* HF default lstrip_blocks=True on {% ... %} and {# ... #} (unless '+' used),
+			 * strictly when the tag is preceded only by spaces/tabs since line start in src. */
+			bool line_leading_only = true;
+			size_t scan = open;
+			while (scan > 0u && (src[scan - 1u] == ' ' || src[scan - 1u] == '\t'))
+				scan--;
+			if (scan > 0u && src[scan - 1u] != '\n')
+				line_leading_only = false;
+			if (line_leading_only &&
+			    !(open + 2u < src.size() && src[open + 2u] == '+') &&
 			    !chunks.empty() && chunks.back().kind == TplChunk::Kind::Text) {
 				lstrip_line_spaces_at_end(chunks.back().body);
 				if (chunks.back().body.empty())
@@ -2193,7 +2240,11 @@ public:
 	    : limits_(limits), err_(err), raised_exc_(raised_exc)
 	{
 		scopes_.emplace_back();
-		/* Register globals */
+		register_builtins();
+	}
+
+	void register_builtins()
+	{
 		auto &g = scopes_.front();
 		g["range"]           = JinjaVal::make_builtin("range");
 		g["dict"]            = JinjaVal::make_builtin("dict");
@@ -2206,7 +2257,6 @@ public:
 	}
 
 	void set_global(const std::string &name, JinjaVal v) { scopes_.front()[name] = std::move(v); }
-
 	int run(const std::vector<StmtPtr> &stmts, std::vector<ChatSegment> &out)
 	{
 		JinjaStr buf;
@@ -2747,12 +2797,15 @@ private:
 				const int64_t n = static_cast<int64_t>(obj.list->size());
 				int64_t a = 0, b = 0;
 				compute_bounds(n, a, b);
-				if (step > 0) {
-					for (int64_t i = a; i < b; i += step)
+				if (step > 0 ? a < b : a > b) {
+					int64_t i = a;
+					for (;;) {
+						if (!tick())
+							return false;
 						res.push_back((*obj.list)[static_cast<size_t>(i)]);
-				} else {
-					for (int64_t i = a; i > b; i += step)
-						res.push_back((*obj.list)[static_cast<size_t>(i)]);
+						if (!safe_advance_step(i, step, b))
+							break;
+					}
 				}
 			}
 			out = (obj.kind == JinjaVal::Kind::Tuple) ? JinjaVal::make_tuple(std::move(res))
@@ -2776,17 +2829,20 @@ private:
 				return true;
 			}
 			JinjaStr res;
-			if (step > 0) {
-				for (int64_t i = a; i < b; i += step) {
+			if (step > 0 ? a < b : a > b) {
+				int64_t i = a;
+				for (;;) {
+					if (!tick())
+						return false;
 					const size_t ba = offs[static_cast<size_t>(i)];
 					const size_t bb = offs[static_cast<size_t>(i + 1)];
 					res.append(obj.str.slice_bytes(ba, bb - ba));
-				}
-			} else {
-				for (int64_t i = a; i > b; i += step) {
-					const size_t ba = offs[static_cast<size_t>(i)];
-					const size_t bb = offs[static_cast<size_t>(i + 1)];
-					res.append(obj.str.slice_bytes(ba, bb - ba));
+					if (res.byte_size() > limits_.max_output_bytes) {
+						fail(-E2BIG, "string slice exceeded max_output_bytes");
+						return false;
+					}
+					if (!safe_advance_step(i, step, b))
+						break;
 				}
 			}
 			out = JinjaVal::make_string(std::move(res));
@@ -2841,6 +2897,10 @@ private:
 		if (name == "divisibleby") {
 			if (args.empty() || v.kind != JinjaVal::Kind::Int || args[0].kind != JinjaVal::Kind::Int || args[0].ival == 0) {
 				res = false;
+				return true;
+			}
+			if (v.ival == std::numeric_limits<int64_t>::min() && args[0].ival == -1) {
+				res = true;
 				return true;
 			}
 			res = (v.ival % args[0].ival) == 0;
@@ -2970,10 +3030,15 @@ private:
 				return false;
 			}
 			std::vector<JinjaVal> res;
-			for (int64_t i = start; (step > 0 ? i < stop : i > stop); i += step) {
-				if (!tick())
-					return false;
-				res.push_back(JinjaVal::make_int(i));
+			if (step > 0 ? start < stop : start > stop) {
+				int64_t i = start;
+				for (;;) {
+					if (!tick())
+						return false;
+					res.push_back(JinjaVal::make_int(i));
+					if (!safe_advance_step(i, step, stop))
+						break;
+				}
 			}
 			out = JinjaVal::make_list(std::move(res));
 			return true;
@@ -3254,17 +3319,29 @@ private:
 					const size_t lb = f.find('{', p);
 					if (lb == std::string::npos) {
 						res.append(s.slice_bytes(p, f.size() - p));
+						if (res.byte_size() > limits_.max_output_bytes) {
+							fail(-E2BIG, "str.format() exceeded max_output_bytes");
+							return false;
+						}
 						break;
 					}
 					res.append(s.slice_bytes(p, lb - p));
 					if (lb + 1u < f.size() && f[lb + 1u] == '{') {
 						res.append(s.slice_bytes(lb, 1u));
 						p = lb + 2u;
+						if (res.byte_size() > limits_.max_output_bytes) {
+							fail(-E2BIG, "str.format() exceeded max_output_bytes");
+							return false;
+						}
 						continue;
 					}
 					const size_t rb = f.find('}', lb + 1u);
 					if (rb == std::string::npos) {
 						res.append(s.slice_bytes(lb, f.size() - lb));
+						if (res.byte_size() > limits_.max_output_bytes) {
+							fail(-E2BIG, "str.format() exceeded max_output_bytes");
+							return false;
+						}
 						break;
 					}
 					const std::string spec = f.substr(lb + 1u, rb - lb - 1u);
@@ -3277,6 +3354,10 @@ private:
 							res.append(val_to_str(pos[ix]));
 					} else if (const JinjaVal *kv = find_kw(kw, spec)) {
 						res.append(val_to_str(*kv));
+					}
+					if (res.byte_size() > limits_.max_output_bytes) {
+						fail(-E2BIG, "str.format() exceeded max_output_bytes");
+						return false;
 					}
 					p = rb + 1u;
 				}
@@ -3378,8 +3459,18 @@ private:
 			if (m == "extend" && recv.kind == JinjaVal::Kind::List) {
 				if (!pos.empty()) {
 					std::vector<JinjaVal> seq;
-					if (to_sequence(pos[0], seq))
-						recv.list->insert(recv.list->end(), seq.begin(), seq.end());
+					if (to_sequence(pos[0], seq)) {
+						if (seq.size() > limits_.max_eval_steps ||
+						    recv.list->size() > limits_.max_eval_steps - seq.size()) {
+							fail(-E2BIG, "list.extend() exceeded item limit");
+							return false;
+						}
+						for (const JinjaVal &item : seq) {
+							if (!tick())
+								return false;
+							recv.list->push_back(item);
+						}
+					}
 				}
 				out = JinjaVal::make_none();
 				return true;
@@ -3458,11 +3549,19 @@ private:
 	{
 		if (name == "tojson") {
 			JsonDumpsOptions opts;
-			if (!pos.empty() && pos[0].kind == JinjaVal::Kind::Int)
-				opts.indent = static_cast<int>(pos[0].ival);
+			auto set_indent = [&](int64_t iv) -> bool {
+				if (iv > 1024) {
+					fail(-E2BIG, "tojson indent width exceeded limit");
+					return false;
+				}
+				opts.indent = (iv < 0) ? -1 : static_cast<int>(iv);
+				return true;
+			};
+			if (!pos.empty() && pos[0].kind == JinjaVal::Kind::Int && !set_indent(pos[0].ival))
+				return false;
 			if (const JinjaVal *iv = find_kw(kw, "indent")) {
-				if (iv->kind == JinjaVal::Kind::Int)
-					opts.indent = static_cast<int>(iv->ival);
+				if (iv->kind == JinjaVal::Kind::Int && !set_indent(iv->ival))
+					return false;
 			}
 			if (const JinjaVal *sk = find_kw(kw, "sort_keys"))
 				opts.sort_keys = sk->is_truthy();
@@ -3475,12 +3574,18 @@ private:
 				    val_to_str((*sp->list)[1]).flat() == ":")
 					opts.compact = true;
 			}
+			opts.max_bytes = limits_.max_output_bytes;
 			bool any_untrusted = false;
 			const JsonValue jv = to_json_val(v, any_untrusted);
 			/* Always mark tojson output untrusted (special = false) to guarantee
 			 * serialized data can never inject special/control token IDs. */
 			(void)any_untrusted;
-			out = JinjaVal::make_string(json_dumps_python(jv, opts), false);
+			std::string dumped;
+			if (json_dumps_python(jv, opts, dumped) != 0) {
+				fail(-E2BIG, "tojson output exceeded max_output_bytes");
+				return false;
+			}
+			out = JinjaVal::make_string(std::move(dumped), false);
 			return true;
 		}
 		if (name == "trim") {
@@ -3773,9 +3878,16 @@ private:
 			return true;
 		}
 		if (name == "abs") {
-			if (v.kind == JinjaVal::Kind::Int)        out = JinjaVal::make_int(v.ival < 0 ? -v.ival : v.ival);
-			else if (v.kind == JinjaVal::Kind::Float) out = JinjaVal::make_float(std::fabs(v.fval));
-			else                                      out = v;
+			if (v.kind == JinjaVal::Kind::Int) {
+				if (v.ival == std::numeric_limits<int64_t>::min())
+					out = JinjaVal::make_float(-static_cast<double>(v.ival));
+				else
+					out = JinjaVal::make_int(v.ival < 0 ? -v.ival : v.ival);
+			} else if (v.kind == JinjaVal::Kind::Float) {
+				out = JinjaVal::make_float(std::fabs(v.fval));
+			} else {
+				out = v;
+			}
 			return true;
 		}
 		if (name == "items") {
@@ -3791,27 +3903,47 @@ private:
 		if (name == "indent") {
 			JinjaStr prefix("    ", true);
 			if (!pos.empty()) {
-				if (pos[0].kind == JinjaVal::Kind::Int)
-					prefix = JinjaStr(std::string(static_cast<size_t>(std::max<int64_t>(0, pos[0].ival)), ' '), true);
-				else if (pos[0].kind == JinjaVal::Kind::String)
+				if (pos[0].kind == JinjaVal::Kind::Int) {
+					const int64_t w = std::max<int64_t>(0, pos[0].ival);
+					if (static_cast<uint64_t>(w) > limits_.max_output_bytes) {
+						fail(-E2BIG, "indent width exceeded max_output_bytes");
+						return false;
+					}
+					prefix = JinjaStr(std::string(static_cast<size_t>(w), ' '), true);
+				} else if (pos[0].kind == JinjaVal::Kind::String) {
 					prefix = pos[0].str;
+				}
 			}
 			bool first = (pos.size() >= 2u) ? pos[1].is_truthy() : false;
 			bool blank = (pos.size() >= 3u) ? pos[2].is_truthy() : false;
 			if (const JinjaVal *fv = find_kw(kw, "first")) first = fv->is_truthy();
 			if (const JinjaVal *bv = find_kw(kw, "blank")) blank = bv->is_truthy();
-			const JinjaStr s   = val_to_str(v);
+			const JinjaStr s    = val_to_str(v);
 			const std::string f = s.flat();
 			JinjaStr res;
-			size_t p     = 0u;
-			size_t lnum  = 0u;
+			size_t p    = 0u;
+			size_t lnum = 0u;
 			while (p < f.size()) {
+				if (!tick())
+					return false;
 				const size_t nl   = f.find('\n', p);
 				const size_t end  = (nl == std::string::npos) ? f.size() : (nl + 1u);
 				const bool is_emp = (nl == p) || (end == p);
-				if ((lnum > 0u || first) && (!is_emp || blank))
+				if ((lnum > 0u || first) && (!is_emp || blank)) {
+					if (prefix.byte_size() > limits_.max_output_bytes ||
+					    res.byte_size() > limits_.max_output_bytes - prefix.byte_size()) {
+						fail(-E2BIG, "indent filter exceeded max_output_bytes");
+						return false;
+					}
 					res.append(prefix);
-				res.append(s.slice_bytes(p, end - p));
+				}
+				const size_t seg_len = end - p;
+				if (seg_len > limits_.max_output_bytes ||
+				    res.byte_size() > limits_.max_output_bytes - seg_len) {
+					fail(-E2BIG, "indent filter exceeded max_output_bytes");
+					return false;
+				}
+				res.append(s.slice_bytes(p, seg_len));
 				p = end;
 				lnum++;
 			}
@@ -3837,6 +3969,11 @@ private:
 					case '"':  esc += "&#34;"; break;
 					case '\'': esc += "&#39;"; break;
 					default:   esc.push_back(c); break;
+					}
+					if (esc.size() > limits_.max_output_bytes ||
+					    res.byte_size() > limits_.max_output_bytes - esc.size()) {
+						fail(-E2BIG, "escape filter exceeded max_output_bytes");
+						return false;
 					}
 				}
 				res.append(esc, seg.special);
@@ -3876,7 +4013,11 @@ private:
 					acc += e.fval;
 				} else if (e.kind == JinjaVal::Kind::Int) {
 					acc += static_cast<double>(e.ival);
-					iacc += e.ival;
+					int64_t next = 0;
+					if (!is_float && __builtin_add_overflow(iacc, e.ival, &next))
+						is_float = true;
+					else if (!is_float)
+						iacc = next;
 				}
 			}
 			out = is_float ? JinjaVal::make_float(acc) : JinjaVal::make_int(iacc);
@@ -3888,22 +4029,57 @@ private:
 			const int64_t n = pos.empty() ? 1 : std::max<int64_t>(1, pos[0].ival);
 			std::vector<JinjaVal> groups;
 			if (name == "batch") {
-				for (size_t i = 0u; i < seq.size(); i += static_cast<size_t>(n)) {
+				const size_t step = (static_cast<uint64_t>(n) > limits_.max_eval_steps && pos.size() >= 2u)
+							    ? 0u
+							    : static_cast<size_t>(std::min<uint64_t>(
+								      static_cast<uint64_t>(n),
+								      static_cast<uint64_t>(std::numeric_limits<size_t>::max())));
+				if (step == 0u) {
+					fail(-E2BIG, "batch filter exceeded item limit");
+					return false;
+				}
+				size_t total_items = 0u;
+				for (size_t i = 0u; i < seq.size();) {
+					if (!tick())
+						return false;
+					const size_t take = std::min(seq.size() - i, step);
 					std::vector<JinjaVal> g;
-					for (size_t j = i; j < std::min(seq.size(), i + static_cast<size_t>(n)); j++)
-						g.push_back(seq[j]);
+					g.reserve(pos.size() >= 2u ? step : take);
+					for (size_t j = 0u; j < take; j++) {
+						if (!tick())
+							return false;
+						g.push_back(seq[i + j]);
+						if (++total_items > limits_.max_eval_steps) {
+							fail(-E2BIG, "batch filter exceeded item limit");
+							return false;
+						}
+					}
 					if (pos.size() >= 2u) {
-						while (g.size() < static_cast<size_t>(n))
+						while (g.size() < step) {
+							if (!tick())
+								return false;
 							g.push_back(pos[1]);
+							if (++total_items > limits_.max_eval_steps) {
+								fail(-E2BIG, "batch filter exceeded item limit");
+								return false;
+							}
+						}
 					}
 					groups.push_back(JinjaVal::make_list(std::move(g)));
+					i += take;
 				}
 			} else {
+				if (static_cast<uint64_t>(n) > limits_.max_eval_steps) {
+					fail(-E2BIG, "slice filter exceeded group limit");
+					return false;
+				}
 				const size_t slices = static_cast<size_t>(n);
 				const size_t per    = seq.size() / slices;
 				const size_t rem    = seq.size() % slices;
 				size_t off          = 0u;
 				for (size_t s = 0u; s < slices; s++) {
+					if (!tick())
+						return false;
 					const size_t take = per + (s < rem ? 1u : 0u);
 					std::vector<JinjaVal> g(seq.begin() + static_cast<ptrdiff_t>(off),
 								seq.begin() + static_cast<ptrdiff_t>(off + take));
@@ -3961,8 +4137,12 @@ private:
 			if (e->sval == "not") {
 				out = JinjaVal::make_bool(!v.is_truthy());
 			} else if (e->sval == "-") {
-				if (v.kind == JinjaVal::Kind::Float) out = JinjaVal::make_float(-v.fval);
-				else                                 out = JinjaVal::make_int(-v.ival);
+				if (v.kind == JinjaVal::Kind::Float)
+					out = JinjaVal::make_float(-v.fval);
+				else if (v.ival == std::numeric_limits<int64_t>::min())
+					out = JinjaVal::make_float(-static_cast<double>(v.ival));
+				else
+					out = JinjaVal::make_int(-v.ival);
 			} else {
 				out = std::move(v);
 			}
@@ -4037,24 +4217,52 @@ private:
 					return true;
 				}
 				if (l.kind == JinjaVal::Kind::List && r.kind == JinjaVal::Kind::List) {
-					std::vector<JinjaVal> items = l.list ? *l.list : std::vector<JinjaVal>{};
-					if (r.list)
-						items.insert(items.end(), r.list->begin(), r.list->end());
+					const size_t lsz = l.list ? l.list->size() : 0u;
+					const size_t rsz = r.list ? r.list->size() : 0u;
+					if (lsz > limits_.max_eval_steps || rsz > limits_.max_eval_steps - lsz) {
+						fail(-E2BIG, "list concatenation exceeded item limit");
+						return false;
+					}
+					std::vector<JinjaVal> items;
+					items.reserve(lsz + rsz);
+					if (l.list) {
+						for (const JinjaVal &it : *l.list) {
+							if (!tick())
+								return false;
+							items.push_back(it);
+						}
+					}
+					if (r.list) {
+						for (const JinjaVal &it : *r.list) {
+							if (!tick())
+								return false;
+							items.push_back(it);
+						}
+					}
 					out = JinjaVal::make_list(std::move(items));
 					return true;
 				}
 				if (l.kind == JinjaVal::Kind::Int && r.kind == JinjaVal::Kind::Int) {
-					out = JinjaVal::make_int(l.ival + r.ival);
+					int64_t sum = 0;
+					if (__builtin_add_overflow(l.ival, r.ival, &sum))
+						out = JinjaVal::make_float(static_cast<double>(l.ival) + static_cast<double>(r.ival));
+					else
+						out = JinjaVal::make_int(sum);
 					return true;
 				}
 				out = JinjaVal::make_float(l.as_double() + r.as_double());
 				return true;
 			}
 			if (e->sval == "-") {
-				if (l.kind == JinjaVal::Kind::Int && r.kind == JinjaVal::Kind::Int)
-					out = JinjaVal::make_int(l.ival - r.ival);
-				else
+				if (l.kind == JinjaVal::Kind::Int && r.kind == JinjaVal::Kind::Int) {
+					int64_t diff = 0;
+					if (__builtin_sub_overflow(l.ival, r.ival, &diff))
+						out = JinjaVal::make_float(static_cast<double>(l.ival) - static_cast<double>(r.ival));
+					else
+						out = JinjaVal::make_int(diff);
+				} else {
 					out = JinjaVal::make_float(l.as_double() - r.as_double());
+				}
 				return true;
 			}
 			if (e->sval == "*") {
@@ -4066,15 +4274,23 @@ private:
 						return false;
 					}
 					JinjaStr res;
-					for (int64_t i = 0; i < cnt; i++)
+					for (int64_t i = 0; i < cnt; i++) {
+						if (!tick())
+							return false;
 						res.append(l.str);
+					}
 					out = JinjaVal::make_string(std::move(res));
 					return true;
 				}
-				if (l.kind == JinjaVal::Kind::Int && r.kind == JinjaVal::Kind::Int)
-					out = JinjaVal::make_int(l.ival * r.ival);
-				else
+				if (l.kind == JinjaVal::Kind::Int && r.kind == JinjaVal::Kind::Int) {
+					int64_t prod = 0;
+					if (__builtin_mul_overflow(l.ival, r.ival, &prod))
+						out = JinjaVal::make_float(static_cast<double>(l.ival) * static_cast<double>(r.ival));
+					else
+						out = JinjaVal::make_int(prod);
+				} else {
 					out = JinjaVal::make_float(l.as_double() * r.as_double());
+				}
 				return true;
 			}
 			if (e->sval == "/") {
@@ -4092,11 +4308,15 @@ private:
 						fail(-EINVAL, "integer division by zero in Jinja expression");
 						return false;
 					}
-					int64_t q = l.ival / r.ival;
-					int64_t rem = l.ival % r.ival;
-					if (rem != 0 && ((rem < 0) != (r.ival < 0)))
-						q--;
-					out = JinjaVal::make_int(q);
+					if (l.ival == std::numeric_limits<int64_t>::min() && r.ival == -1) {
+						out = JinjaVal::make_float(-static_cast<double>(l.ival));
+					} else {
+						int64_t q   = l.ival / r.ival;
+						int64_t rem = l.ival % r.ival;
+						if (rem != 0 && ((rem < 0) != (r.ival < 0)))
+							q--;
+						out = JinjaVal::make_int(q);
+					}
 				} else {
 					const double rv = r.as_double();
 					if (rv == 0.0) {
@@ -4113,10 +4333,14 @@ private:
 						fail(-EINVAL, "modulo by zero in Jinja expression");
 						return false;
 					}
-					int64_t rem = l.ival % r.ival;
-					if (rem != 0 && ((rem < 0) != (r.ival < 0)))
-						rem += r.ival;
-					out = JinjaVal::make_int(rem);
+					if (l.ival == std::numeric_limits<int64_t>::min() && r.ival == -1) {
+						out = JinjaVal::make_int(0);
+					} else {
+						int64_t rem = l.ival % r.ival;
+						if (rem != 0 && ((rem < 0) != (r.ival < 0)))
+							rem += r.ival;
+						out = JinjaVal::make_int(rem);
+					}
 				} else {
 					const double rv = r.as_double();
 					if (rv == 0.0) {
@@ -4308,7 +4532,8 @@ int JinjaTemplate::render(const JinjaContext &ctx,
 
 	Evaluator ev(limits, err, out_raised_exception);
 
-	/* Extra kwargs first (untrusted), then core variables unless explicitly overridden by extra_kwargs. */
+	/* Extra kwargs first (untrusted), then re-register built-ins and core variables so client
+	 * chat_template_kwargs can never clobber built-ins or trusted template globals. */
 	if (ctx.extra_kwargs.is_object()) {
 		for (const std::string *k : ctx.extra_kwargs.ordered_keys()) {
 			const JsonValue *v = ctx.extra_kwargs.find(*k);
@@ -4316,6 +4541,7 @@ int JinjaTemplate::render(const JinjaContext &ctx,
 				ev.set_global(*k, from_json_untrusted(*v));
 		}
 	}
+	ev.register_builtins();
 
 	ev.set_global("messages", ctx.messages.is_array() ? from_json_untrusted(ctx.messages) : JinjaVal::make_list());
 	if (ctx.tools.is_array() && !ctx.tools.as_array().empty())

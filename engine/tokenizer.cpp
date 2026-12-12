@@ -444,6 +444,55 @@ bool template_renders_json_scalar_args(const std::string &tmpl)
 }
 
 } /* namespace */
+Tokenizer::Tokenizer(const Tokenizer &other)
+    : vocab_(other.vocab_),
+      scores_(other.scores_),
+      token_types_(other.token_types_),
+      token_to_id_(other.token_to_id_),
+      merge_ranks_(other.merge_ranks_),
+      special_tokens_(other.special_tokens_),
+      special_list_(other.special_list_),
+      eos_ids_(other.eos_ids_),
+      bos_id_(other.bos_id_),
+      eos_id_(other.eos_id_),
+      is_gpt2_(other.is_gpt2_),
+      pre_o200k_(other.pre_o200k_),
+      add_bos_default_(other.add_bos_default_),
+      chat_template_(other.chat_template_),
+      compiled_template_(other.compiled_template_),
+      template_source_(other.template_source_),
+      runtime_fallback_warned_(std::make_shared<std::atomic<bool>>(false)),
+      qwen_xml_json_scalars_(other.qwen_xml_json_scalars_),
+      special_start_(other.special_start_)
+{
+}
+
+Tokenizer &Tokenizer::operator=(const Tokenizer &other)
+{
+	if (this == &other)
+		return *this;
+	vocab_                   = other.vocab_;
+	scores_                  = other.scores_;
+	token_types_             = other.token_types_;
+	token_to_id_             = other.token_to_id_;
+	merge_ranks_             = other.merge_ranks_;
+	special_tokens_          = other.special_tokens_;
+	special_list_            = other.special_list_;
+	eos_ids_                 = other.eos_ids_;
+	bos_id_                  = other.bos_id_;
+	eos_id_                  = other.eos_id_;
+	is_gpt2_                 = other.is_gpt2_;
+	pre_o200k_               = other.pre_o200k_;
+	add_bos_default_         = other.add_bos_default_;
+	chat_template_           = other.chat_template_;
+	compiled_template_       = other.compiled_template_;
+	template_source_         = other.template_source_;
+	runtime_fallback_warned_ = std::make_shared<std::atomic<bool>>(false);
+	qwen_xml_json_scalars_   = other.qwen_xml_json_scalars_;
+	special_start_           = other.special_start_;
+	return *this;
+}
+
 
 void Tokenizer::set_chat_template(std::string tmpl)
 {
@@ -451,8 +500,7 @@ void Tokenizer::set_chat_template(std::string tmpl)
 	qwen_xml_json_scalars_ = template_renders_json_scalar_args(chat_template_);
 	compiled_template_     = JinjaTemplate();
 	template_source_       = ChatTemplateSource::Builtin;
-	if (runtime_fallback_warned_)
-		runtime_fallback_warned_->store(false, std::memory_order_relaxed);
+	runtime_fallback_warned_ = std::make_shared<std::atomic<bool>>(false);
 	if (chat_template_.empty() || chat_template_.find("messages") == std::string::npos)
 		return;
 	std::string cerr;
@@ -519,8 +567,7 @@ int Tokenizer::load_chat_template_file(const std::string &path, std::string *err
 	qwen_xml_json_scalars_ = template_renders_json_scalar_args(chat_template_);
 	compiled_template_     = std::move(compiled);
 	template_source_       = ChatTemplateSource::File;
-	if (runtime_fallback_warned_)
-		runtime_fallback_warned_->store(false, std::memory_order_relaxed);
+	runtime_fallback_warned_ = std::make_shared<std::atomic<bool>>(false);
 	return 0;
 }
 void Tokenizer::index_special_tokens()
@@ -1609,8 +1656,8 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 		return llama3_chat_tokens ? ToolCallFormat::Llama3Json : ToolCallFormat::None;
 	case ArchKind::Inkling2Loop:
 		return ToolCallFormat::Inkling2;
-	case ArchKind::Glm5Next:
-		return ToolCallFormat::GlmXml;
+	case ArchKind::Glm5Next: /* tool-call format wired when GlmXml parser lands */
+		return ToolCallFormat::None;
 	case ArchKind::DeepSeekMla: /* tool-call format depends on checkpoint template/vocab */
 		return ToolCallFormat::None;
 	}
@@ -2281,7 +2328,8 @@ int Tokenizer::render_messages_jinja(const std::vector<ChatMessage> &messages,
 				     const JsonValue *tools,
 				     const JsonValue *extra_kwargs,
 				     std::vector<ChatSegment> &out,
-				     std::string *err) const
+				     std::string *err,
+				     bool *out_raised) const
 {
 	JinjaContext ctx;
 	ctx.add_generation_prompt = add_generation_prompt;
@@ -2335,10 +2383,13 @@ int Tokenizer::render_messages_jinja(const std::vector<ChatMessage> &messages,
 
 	bool raised = false;
 	int rc = compiled_template_.render(ctx, out, err, &raised);
+	if (out_raised)
+		*out_raised = raised;
 	if (rc != 0)
 		return rc;
 
-	/* BOS deduplication: prepend bos_id_ once when add_bos_default_ is active and template omitted bos_token. */
+	/* BOS deduplication: prepend bos_id_ once when add_bos_default_ is active and template omitted bos_token.
+	 * Only trusted (special == true) segments or bos_id_ can satisfy the leading BOS check. */
 	if (add_bos_default_ && bos_id_ >= 0 && static_cast<size_t>(bos_id_) < vocab_.size()) {
 		const std::string &bos_tok = vocab_[static_cast<size_t>(bos_id_)];
 		std::string        prefix;
@@ -2346,6 +2397,13 @@ int Tokenizer::render_messages_jinja(const std::vector<ChatMessage> &messages,
 			if (s.token == bos_id_) {
 				prefix = bos_tok;
 				break;
+			}
+			if (s.token >= 0)
+				break;
+			if (!s.special) {
+				if (!s.text.empty())
+					break;
+				continue;
 			}
 			prefix += s.text;
 			if (prefix.size() >= bos_tok.size())
@@ -2480,8 +2538,9 @@ int Tokenizer::format_messages(ArchKind arch,
 	if (compiled_template_.valid()) {
 		std::vector<ChatSegment> segs;
 		std::string              rerr;
+		bool                     raised = false;
 		int rc = render_messages_jinja(messages, add_generation_prompt, enable_thinking,
-					       tools, extra_kwargs, segs, &rerr);
+					       tools, extra_kwargs, segs, &rerr, &raised);
 		if (rc == 0) {
 			std::vector<size_t> boundaries;
 			encode_segments(segs, 0u, out_ids, nullptr,
@@ -2491,7 +2550,7 @@ int Tokenizer::format_messages(ArchKind arch,
 				while (sys_end < messages.size() && messages[sys_end].role == "system")
 					sys_end++;
 				const bool has_tools = tools && tools->is_array() && !tools->as_array().empty();
-				if (sys_end == messages.size() && (sys_end > 0u || has_tools)) {
+				if (sys_end == messages.size() && !add_generation_prompt && (sys_end > 0u || has_tools)) {
 					*out_system_prefix_len = static_cast<uint32_t>(out_ids.size());
 				} else if (sys_end > 0u || has_tools) {
 					std::vector<ChatMessage> probe_msgs(messages.begin(),
@@ -2525,7 +2584,7 @@ int Tokenizer::format_messages(ArchKind arch,
 			}
 			return 0;
 		}
-		if (template_source_ == ChatTemplateSource::File) {
+		if (template_source_ == ChatTemplateSource::File || raised || rc == -E2BIG) {
 			if (err)
 				*err = rerr;
 			return rc;
