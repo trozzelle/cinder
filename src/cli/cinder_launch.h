@@ -39,6 +39,7 @@ struct LaunchOptions {
 	bool                     managed             = false;
 	std::string              mode;
 	std::string              kv_type;
+	bool                     context_len_explicit = false;
 	uint32_t                 context_len         = 0u;
 	std::vector<std::string> serve_args;
 	uint32_t                 startup_timeout_sec = 120u;
@@ -119,6 +120,10 @@ int resolve_launch_endpoint(const LaunchOptions &opts,
 LaunchPlan build_launch_plan(const LaunchOptions &opts,
 			     const LaunchEndpoint &endpoint,
 			     const std::string &temp_dir_placeholder = "<temp-dir>");
+/* Build the argument list forwarded to a managed `cinder-serve` instance (defaults to
+ * `--context-len auto` unless `--context-len` or a `--serve-arg` context flag was given). */
+std::vector<std::string> build_managed_serve_args(const LaunchOptions &opts);
+
 
 /* POSIX-safe single-quoted shell escaping. */
 std::string shell_quote_posix(std::string_view value);

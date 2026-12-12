@@ -665,7 +665,7 @@ std::string format_managed_only_flags_list(const LaunchOptions &opts)
 		flags.push_back("--mode");
 	if (!opts.kv_type.empty())
 		flags.push_back("--kv-type");
-	if (opts.context_len > 0u)
+	if (opts.context_len > 0u || opts.context_len_explicit)
 		flags.push_back("--context-len");
 	if (!opts.serve_args.empty())
 		flags.push_back("--serve-arg");
@@ -744,12 +744,12 @@ int execute_launch_plan_supervised_impl(const LaunchPlan &plan,
 
 	/* Capture current dispositions (for restoring after child exits) and determine true pre-launch
 	 * dispositions (for restoring inside child and respecting inherited SIG_IGN / nohup). */
-	struct sigaction cur_int{}, cur_quit{}, cur_term{}, cur_hup{};
+	struct sigaction cur_int{}, cur_quit{}, cur_tstp{}, cur_term{}, cur_hup{};
 	const bool has_int  = (::sigaction(SIGINT, nullptr, &cur_int) == 0);
 	const bool has_quit = (::sigaction(SIGQUIT, nullptr, &cur_quit) == 0);
+	const bool has_tstp = (::sigaction(SIGTSTP, nullptr, &cur_tstp) == 0);
 	const bool has_term = (::sigaction(SIGTERM, nullptr, &cur_term) == 0);
 	const bool has_hup  = (::sigaction(SIGHUP, nullptr, &cur_hup) == 0);
-
 	const struct sigaction &child_int  = (saved_orig_signals && saved_orig_signals->has_int)  ? saved_orig_signals->old_int  : cur_int;
 	const struct sigaction &child_quit = (saved_orig_signals && saved_orig_signals->has_quit) ? saved_orig_signals->old_quit : cur_quit;
 	const struct sigaction &child_term = (saved_orig_signals && saved_orig_signals->has_term) ? saved_orig_signals->old_term : cur_term;
@@ -779,6 +779,7 @@ int execute_launch_plan_supervised_impl(const LaunchPlan &plan,
 
 	if (has_int)  (void)::sigaction(SIGINT, &ign, nullptr);
 	if (has_quit) (void)::sigaction(SIGQUIT, &ign, nullptr);
+	if (has_tstp) (void)::sigaction(SIGTSTP, &ign, nullptr);
 	if (has_term && !(child_has_term && is_sig_ignored(child_term)))
 		(void)::sigaction(SIGTERM, &fwd, nullptr);
 	if (has_hup && !(child_has_hup && is_sig_ignored(child_hup)))
@@ -790,10 +791,19 @@ int execute_launch_plan_supervised_impl(const LaunchPlan &plan,
 		g_launch_child_pid = -1;
 		if (has_int)  (void)::sigaction(SIGINT, &cur_int, nullptr);
 		if (has_quit) (void)::sigaction(SIGQUIT, &cur_quit, nullptr);
+		if (has_tstp) (void)::sigaction(SIGTSTP, &cur_tstp, nullptr);
 		if (has_term) (void)::sigaction(SIGTERM, &cur_term, nullptr);
 		if (has_hup)  (void)::sigaction(SIGHUP, &cur_hup, nullptr);
 		(void)::sigprocmask(SIG_SETMASK, &old_mask, nullptr);
 	};
+
+	if (saved_orig_signals && g_launch_startup_cancel != 0) {
+		::close(err_pipe[0]);
+		::close(err_pipe[1]);
+		restore_signals();
+		const int sig = static_cast<int>(g_launch_startup_signal);
+		return (sig > 0) ? (128 + sig) : 130;
+	}
 
 	const pid_t child = ::fork();
 	if (child < 0) {
@@ -809,6 +819,7 @@ int execute_launch_plan_supervised_impl(const LaunchPlan &plan,
 		::close(err_pipe[0]);
 		if (child_has_int)  (void)::sigaction(SIGINT, &child_int, nullptr);
 		if (child_has_quit) (void)::sigaction(SIGQUIT, &child_quit, nullptr);
+		if (has_tstp)       (void)::sigaction(SIGTSTP, &cur_tstp, nullptr);
 		if (child_has_term) (void)::sigaction(SIGTERM, &child_term, nullptr);
 		if (child_has_hup)  (void)::sigaction(SIGHUP, &child_hup, nullptr);
 		if (saved_orig_signals && saved_orig_signals->has_pipe)
@@ -852,6 +863,11 @@ int execute_launch_plan_supervised_impl(const LaunchPlan &plan,
 	std::chrono::steady_clock::time_point kill_deadline{};
 
 	while (true) {
+		if (g_launch_term_signal != 0 && !term_escalation_started) {
+			term_escalation_started = true;
+			kill_deadline = std::chrono::steady_clock::now() +
+					std::chrono::milliseconds(kTermGraceMs);
+		}
 		const int wflags = term_escalation_started ? WNOHANG : WUNTRACED;
 		const pid_t w = ::waitpid(child, &status, wflags);
 		if (w == child) {
@@ -927,7 +943,7 @@ void print_launch_usage()
 		"Managed Server Options (when spawning cinder-serve):\n"
 		"  --mode <mode>                Engine execution mode (auto, single-metal, single-hip, ...)\n"
 		"  --kv-type <type>             KV cache format (f16 | q8_0 | q4_0)\n"
-		"  --context-len <N>            Context / KV cache length\n"
+		"  --context-len <N|auto>       Context / KV cache length (default: auto for managed)\n"
 		"  --serve-arg <arg>            Extra flag forwarded to cinder-serve (repeatable)\n"
 		"  --startup-timeout <sec>      Managed server readiness timeout (default: 120)\n"
 		"\n"
@@ -1082,9 +1098,14 @@ int parse_launch_args(const std::vector<std::string> &args, LaunchOptions &out, 
 		} else if (match_flag(arg, "--context-len")) {
 			if (!take_value(i, arg, "--context-len", val))
 				return -EINVAL;
-			if (!parse_u32_strict(val, out.context_len) || out.context_len == 0u) {
-				err = "invalid --context-len '" + val + "' (expected positive integer)";
+			if (val == "auto") {
+				out.context_len          = 0u;
+				out.context_len_explicit = true;
+			} else if (!parse_u32_strict(val, out.context_len) || out.context_len == 0u) {
+				err = "invalid --context-len '" + val + "' (expected positive integer or 'auto')";
 				return -EINVAL;
+			} else {
+				out.context_len_explicit = true;
 			}
 		} else if (match_flag(arg, "--serve-arg")) {
 			if (!take_value(i, arg, "--serve-arg", val))
@@ -1262,7 +1283,7 @@ int resolve_launch_endpoint(const LaunchOptions &opts,
 		const int prc = probe_launch_models(out.base_url, opts.api_key, 3000,
 						    out.available_models, &perr, &http_status);
 		if (opts.model.empty()) {
-			if (prc == -EACCES) {
+			if (prc == -EACCES && http_status > 0) {
 				set_err(err, out.base_url + "/v1/models rejected authentication (HTTP " +
 					     std::to_string(http_status) +
 					     "); pass --api-key <key> or set CINDER_API_KEY");
@@ -1278,7 +1299,7 @@ int resolve_launch_endpoint(const LaunchOptions &opts,
 			}
 			out.model_id = out.available_models[0].id;
 		} else {
-			if (prc == -EACCES) {
+			if (prc == -EACCES && http_status > 0) {
 				set_err(err, out.base_url + "/v1/models rejected authentication (HTTP " +
 					     std::to_string(http_status) +
 					     "); pass --api-key <key> or set CINDER_API_KEY");
@@ -1327,7 +1348,7 @@ int resolve_launch_endpoint(const LaunchOptions &opts,
 
 	/* Distinguish auth failures, timeouts, and other errors from "no server listening" (-ECONNREFUSED)
 	 * so a key-protected or busy running server never triggers a duplicate managed model load. */
-	if (prc == -EACCES) {
+	if (prc == -EACCES && http_status > 0) {
 		set_err(err, "Cinder server at " + probe_url + " rejected authentication (HTTP " +
 			     std::to_string(http_status) +
 			     "); pass --api-key <key> or set CINDER_API_KEY (or pass --managed to start a separate server)");
@@ -1497,6 +1518,7 @@ LaunchPlan build_launch_plan(const LaunchOptions &opts,
 		add_env("OPENAI_MODEL", plan.model_id);
 		add_env("ANTHROPIC_BASE_URL", plan.base_url);
 		add_env("ANTHROPIC_AUTH_TOKEN", api_key);
+		add_env("ANTHROPIC_API_KEY", api_key);
 		add_env("ANTHROPIC_MODEL", plan.model_id);
 		if (opts.target == LaunchTarget::Exec && !opts.extra_args.empty()) {
 			plan.binary = opts.extra_args[0];
@@ -1611,6 +1633,39 @@ int execute_launch_plan_supervised(const LaunchPlan &plan,
 	return execute_launch_plan_supervised_impl(plan, resolved_binary, err, nullptr);
 }
 
+std::vector<std::string> build_managed_serve_args(const LaunchOptions &opts)
+{
+	auto has_ctx_override = [](const std::vector<std::string> &args) {
+		for (const auto &a : args) {
+			if (a == "--context-len" || a == "--context" ||
+			    a.rfind("--context-len=", 0u) == 0u || a.rfind("--context=", 0u) == 0u) {
+				return true;
+			}
+		}
+		return false;
+	};
+
+	std::vector<std::string> serve_args;
+	if (!opts.mode.empty()) {
+		serve_args.push_back("--mode");
+		serve_args.push_back(opts.mode);
+	}
+	if (!opts.kv_type.empty()) {
+		serve_args.push_back("--kv-type");
+		serve_args.push_back(opts.kv_type);
+	}
+	if (opts.context_len > 0u) {
+		serve_args.push_back("--context-len");
+		serve_args.push_back(std::to_string(opts.context_len));
+	} else if (!has_ctx_override(opts.serve_args)) {
+		serve_args.push_back("--context-len");
+		serve_args.push_back("auto");
+	}
+	for (const auto &a : opts.serve_args)
+		serve_args.push_back(a);
+	return serve_args;
+}
+
 int cmd_launch(const InstallPaths &paths, const std::vector<std::string> &args)
 {
 	LaunchOptions opts;
@@ -1689,21 +1744,7 @@ int cmd_launch(const InstallPaths &paths, const std::vector<std::string> &args)
 			return 1;
 		}
 
-		std::vector<std::string> serve_args;
-		if (!opts.mode.empty()) {
-			serve_args.push_back("--mode");
-			serve_args.push_back(opts.mode);
-		}
-		if (!opts.kv_type.empty()) {
-			serve_args.push_back("--kv-type");
-			serve_args.push_back(opts.kv_type);
-		}
-		if (opts.context_len > 0u) {
-			serve_args.push_back("--context-len");
-			serve_args.push_back(std::to_string(opts.context_len));
-		}
-		for (const auto &a : opts.serve_args)
-			serve_args.push_back(a);
+		std::vector<std::string> serve_args = build_managed_serve_args(opts);
 
 		if (engine_args_require_hip(serve_args)) {
 			const std::string sock = default_socket_path();

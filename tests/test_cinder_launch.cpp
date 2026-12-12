@@ -200,6 +200,22 @@ void test_parse_launch_args_and_url_validation()
 	assert(opts.serve_args == (std::vector<std::string>{"--fast-prefill"}));
 	assert(opts.startup_timeout_sec == 60u);
 
+	/* `--context-len auto` and managed server arg defaults. */
+	assert(parse_launch_args({"claude", "m.gguf", "--managed", "--context-len", "auto"}, opts, err) == 0);
+	assert(opts.context_len == 0u);
+	assert(opts.context_len_explicit);
+	assert(build_managed_serve_args(opts) == (std::vector<std::string>{"--context-len", "auto"}));
+
+	assert(parse_launch_args({"claude", "m.gguf", "--managed", "--mode", "single-metal"}, opts, err) == 0);
+	assert(build_managed_serve_args(opts) == (std::vector<std::string>{
+		"--mode", "single-metal", "--context-len", "auto"}));
+
+	assert(parse_launch_args({"claude", "m.gguf", "--managed", "--context-len", "16384"}, opts, err) == 0);
+	assert(build_managed_serve_args(opts) == (std::vector<std::string>{"--context-len", "16384"}));
+
+	assert(parse_launch_args({"claude", "m.gguf", "--managed", "--serve-arg", "--context=12288"}, opts, err) == 0);
+	assert(build_managed_serve_args(opts) == (std::vector<std::string>{"--context=12288"}));
+
 	auto expect_fail = [](const std::vector<std::string> &args) {
 		LaunchOptions o;
 		std::string e;
@@ -386,6 +402,8 @@ void test_build_launch_plans_all_targets()
 		assert(sh.find("export OPENAI_BASE_URL='http://127.0.0.1:18080/v1'\n") != std::string::npos);
 		assert(sh.find("export ANTHROPIC_BASE_URL='http://127.0.0.1:18080'\n") != std::string::npos);
 		assert(sh.find("export OPENAI_API_KEY='k'\\''with'\\''quotes'\n") != std::string::npos);
+		assert(sh.find("export ANTHROPIC_API_KEY='k'\\''with'\\''quotes'\n") != std::string::npos);
+		assert(find_env(ep_plan, "ANTHROPIC_API_KEY") == "k'with'quotes");
 		const std::string dr = format_launch_dry_run(ep_plan);
 		assert(dr.find("Target:   env\n") != std::string::npos);
 		assert(dr.find("Model:    qwen3-coder\n") != std::string::npos);
@@ -395,7 +413,7 @@ void test_build_launch_plans_all_targets()
 
 void test_smart_attach_first_endpoint_resolution()
 {
-	/* Synthetic local cache dir for testing H1 alias resolution without touching host cache. */
+	/* Synthetic local cache dir for testing alias resolution without touching host cache. */
 	char cache_tmpl[] = "/tmp/cinder_launch_cache_XXXXXX";
 	char *cdir = ::mkdtemp(cache_tmpl);
 	assert(cdir != nullptr);
@@ -451,7 +469,7 @@ void test_smart_attach_first_endpoint_resolution()
 		assert(ep.model_id == "coder:thinking");
 	}
 
-	/* 3. Unlisted suffix (`coder:typo`) does NOT false-match `coder` (M5) -> falls back to managed with info. */
+	/* 3. Unlisted suffix (`coder:typo`) does NOT false-match `coder` -> falls back to managed with info. */
 	{
 		LaunchOptions opts;
 		opts.target  = LaunchTarget::Codex;
@@ -465,7 +483,7 @@ void test_smart_attach_first_endpoint_resolution()
 		assert(!ep.info.empty());
 	}
 
-	/* 4. Cached HF ref (`acme/demo-model`) matches plain `cinder serve` alias (`acme--demo-model`) (H1). */
+	/* 4. Cached HF ref (`acme/demo-model`) matches plain `cinder serve` alias (`acme--demo-model`). */
 	{
 		LaunchOptions opts;
 		opts.target  = LaunchTarget::Claude;
@@ -479,7 +497,7 @@ void test_smart_attach_first_endpoint_resolution()
 		assert(ep.model_id == "acme--demo-model");
 	}
 
-	/* 5. Local GGUF file path matches plain `cinder serve` leaf alias (`local-test.gguf`) (H1). */
+	/* 5. Local GGUF file path matches plain `cinder serve` leaf alias (`local-test.gguf`). */
 	{
 		LaunchOptions opts;
 		opts.target  = LaunchTarget::Claude;
@@ -519,7 +537,7 @@ void test_smart_attach_first_endpoint_resolution()
 		assert(!ep.warning.empty());
 	}
 
-	/* 8. Explicit --url pointing to dead port: live launch fails (M3); --dry-run warns. */
+	/* 8. Explicit --url pointing to dead port: live launch fails; --dry-run warns. */
 	{
 		LaunchOptions opts;
 		opts.target = LaunchTarget::Claude;
@@ -544,7 +562,7 @@ void test_smart_attach_first_endpoint_resolution()
 		assert(err.find("no running Cinder server") != std::string::npos);
 	}
 
-	/* 10. HTTP 401 on default probe -> fails with -EACCES, never falls back to managed (H2). */
+	/* 10. HTTP 401 on default probe -> fails with -EACCES, never falls back to managed. */
 	{
 		MockModelsServer auth_srv(R"({"error":"unauthorized"})", "", 401);
 		LaunchOptions opts;
@@ -562,7 +580,7 @@ void test_smart_attach_first_endpoint_resolution()
 		assert(resolve_launch_endpoint(opts, "http://127.0.0.1:1", ep, &err, models_dir) == -EACCES);
 	}
 
-	/* 11. Timeout on default probe -> fails with -ETIMEDOUT, never falls back to managed (H2). */
+	/* 11. Timeout on default probe -> fails with -ETIMEDOUT, never falls back to managed. */
 	{
 		MockModelsServer slow_srv(R"({"object":"list","data":[]})", "", 200, 2000);
 		LaunchOptions opts;
@@ -593,7 +611,7 @@ void test_path_lookup_and_supervised_execution_cleanup()
 	assert(find_executable_in_path("fake-agent", bin_dir.c_str()).empty());
 	assert(::rmdir(sub_dir.c_str()) == 0);
 
-	/* External sentinel file to verify recursive cleanup never follows symlinks (H4). */
+	/* External sentinel file to verify recursive cleanup never follows symlinks. */
 	const std::string ext_sentinel = bin_dir + "/outside-sentinel.txt";
 	{
 		std::ofstream sf(ext_sentinel);
@@ -601,7 +619,7 @@ void test_path_lookup_and_supervised_execution_cleanup()
 		sf << "must-survive";
 	}
 
-	/* Pre-set inherited env vars to verify override + unset behavior (L5). */
+	/* Pre-set inherited env vars to verify override + unset behavior. */
 	::setenv("OPENAI_BASE_URL", "http://old.invalid/v1", 1);
 	::setenv("CINDER_TEST_UNSET_ME", "should-be-gone", 1);
 
@@ -667,7 +685,7 @@ void test_path_lookup_and_supervised_execution_cleanup()
 	/* Confirm external symlink target was NOT deleted. */
 	assert(::stat(ext_sentinel.c_str(), &st) == 0);
 
-	/* Exec failure returns 127 with detailed errno message via CLOEXEC pipe (L3). */
+	/* Exec failure returns 127 with detailed errno message via CLOEXEC pipe. */
 	{
 		LaunchPlan bad;
 		bad.argv = {bin_dir + "/nonexistent-bin"};
@@ -704,7 +722,7 @@ void test_signal_forwarding_and_nohup_preservation()
 		assert(WEXITSTATUS(st) == 128 + SIGTERM);
 	}
 
-	/* 2. Inherited SIG_IGN for SIGHUP (nohup) is preserved in both parent and child (M6). */
+	/* 2. Inherited SIG_IGN for SIGHUP (nohup) is preserved in both parent and child. */
 	{
 		char dir_tmpl[] = "/tmp/cinder_launch_nohup_XXXXXX";
 		char *tdir = ::mkdtemp(dir_tmpl);
