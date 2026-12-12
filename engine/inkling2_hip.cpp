@@ -871,8 +871,7 @@ public:
 			const int crc = fresh.configure(cfg_, schedule_, layer_start_, layer_end_, kv);
 			if (crc != 0)
 				return crc;
-			if (kv.kv_type_k > KvCacheType::Q4_0 || kv.kv_type_v > KvCacheType::Q4_0)
-				return -ENOTSUP;
+			/* All 7 KvCacheType formats are validated above by Inkling2KvState::configure(). */
 		}
 		int rc = bind_thread();
 		if (rc != 0)
@@ -4060,8 +4059,8 @@ private:
 			const uint32_t keep    = (ring != 0u) ? ring * kKvBlockSize : n;
 			const uint32_t first   = (n > keep) ? (n - keep) : 0u;
 			const uint32_t n_write = n - first;
-			const uint32_t words   = std::max(krb, vrb) / 2u;
-			rc = launch(fn_kv_commit_, grid_for(static_cast<uint64_t>(n_write) * Hkv * words, kEltBlock), 1u,
+			const uint32_t units   = ((krb | vrb) & 1u) ? std::max(krb, vrb) : (std::max(krb, vrb) / 2u);
+			rc = launch(fn_kv_commit_, grid_for(static_cast<uint64_t>(n_write) * Hkv * units, kEltBlock), 1u,
 				    kEltBlock, static_cast<const uint8_t *>(kstage), static_cast<const uint8_t *>(vstage),
 				    kcache, vcache, table, Hkv, krb, vrb, ring, ring_base, pos, first, n_write);
 			if (rc != 0)

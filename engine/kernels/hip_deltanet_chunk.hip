@@ -295,12 +295,13 @@ __device__ __forceinline__ void deltanet_chunk_state_out_impl(
 	const float *dn_w,
 	const float *dn_u,
 	const float *dn_g_cum,
-	float       *delta_s,
+	uint8_t     *delta_s,
 	float       *dn_y_raw,
 	uint32_t     n_tokens,
 	uint32_t     v_heads,
 	uint32_t     v_dim,
-	uint32_t     n_chunks)
+	uint32_t     n_chunks,
+	uint32_t     state_is_bf16)
 {
 	const uint32_t vh = blockIdx.x;
 	const uint32_t v0 = blockIdx.y * DN_CHUNK_BV;
@@ -332,7 +333,7 @@ __device__ __forceinline__ void deltanet_chunk_state_out_impl(
 		const uint32_t k = idx >> 5;
 		const uint32_t j = idx & 31u;
 		sh_S[idx] = (v0 + j < v_dim)
-				    ? delta_s[head_s_base + static_cast<uint64_t>(k) * v_dim + (v0 + j)]
+				    ? state_load_f32(delta_s, head_s_base + static_cast<uint64_t>(k) * v_dim + (v0 + j), state_is_bf16)
 				    : 0.0f;
 	}
 	__syncthreads();
@@ -506,7 +507,7 @@ __device__ __forceinline__ void deltanet_chunk_state_out_impl(
 		const uint32_t k = idx >> 5;
 		const uint32_t j = idx & 31u;
 		if (v0 + j < v_dim)
-			delta_s[head_s_base + static_cast<uint64_t>(k) * v_dim + (v0 + j)] = sh_S[idx];
+			state_store_f32(delta_s, head_s_base + static_cast<uint64_t>(k) * v_dim + (v0 + j), sh_S[idx], state_is_bf16);
 	}
 }
 
@@ -516,15 +517,16 @@ extern "C" __global__ __launch_bounds__(128) void deltanet_chunk_state_out_k64(
 	const float *dn_w,
 	const float *dn_u,
 	const float *dn_g_cum,
-	float       *delta_s,
+	uint8_t     *delta_s,
 	float       *dn_y_raw,
 	uint32_t     n_tokens,
 	uint32_t     v_heads,
 	uint32_t     v_dim,
-	uint32_t     n_chunks)
+	uint32_t     n_chunks,
+	uint32_t     state_is_bf16)
 {
 	deltanet_chunk_state_out_impl<64u>(dn_q_norm, dn_k_norm, dn_w, dn_u, dn_g_cum,
-					   delta_s, dn_y_raw, n_tokens, v_heads, v_dim, n_chunks);
+					   delta_s, dn_y_raw, n_tokens, v_heads, v_dim, n_chunks, state_is_bf16);
 }
 
 extern "C" __global__ __launch_bounds__(128) void deltanet_chunk_state_out_k128(
@@ -533,15 +535,16 @@ extern "C" __global__ __launch_bounds__(128) void deltanet_chunk_state_out_k128(
 	const float *dn_w,
 	const float *dn_u,
 	const float *dn_g_cum,
-	float       *delta_s,
+	uint8_t     *delta_s,
 	float       *dn_y_raw,
 	uint32_t     n_tokens,
 	uint32_t     v_heads,
 	uint32_t     v_dim,
-	uint32_t     n_chunks)
+	uint32_t     n_chunks,
+	uint32_t     state_is_bf16)
 {
 	deltanet_chunk_state_out_impl<128u>(dn_q_norm, dn_k_norm, dn_w, dn_u, dn_g_cum,
-					    delta_s, dn_y_raw, n_tokens, v_heads, v_dim, n_chunks);
+					    delta_s, dn_y_raw, n_tokens, v_heads, v_dim, n_chunks, state_is_bf16);
 }
 
 /* -------------------------------------------------------------------------- */

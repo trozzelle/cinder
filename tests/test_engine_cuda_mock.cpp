@@ -756,6 +756,85 @@ void test_fp8_wmma_f16_fallback(const std::string &mock_path,
 	}
 }
 
+void test_cuda_kv_recurrent_compression(const std::string &mock_path,
+					mock_cuda_state *(*get_state)(),
+					void (*reset_state)())
+{
+	TempFile elf_cubin;
+	const std::vector<uint8_t> cubin_bytes = make_mock_elf_cubin(2048u);
+	CHECK(elf_cubin.write_bytes(cubin_bytes.data(), cubin_bytes.size()));
+
+	TempFile q3_tf;
+	write_minimal_qwen3_gguf(q3_tf, 64u, 128u, 256u);
+	GgufFile    gguf;
+	ModelConfig cfg;
+	CHECK(gguf.open(q3_tf.path) == 0);
+	CHECK(gguf.parse_model_config(cfg) == 0);
+
+	/* 1. All 4 new KV formats + mixed TQ4/TQ3 allocate & run on CUDA mock */
+	reset_state();
+	{
+		auto cu = create_cuda_backend(mock_path, elf_cubin.path);
+		CHECK(cu != nullptr);
+		CHECK(cu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+		for (KvCacheType kt : {KvCacheType::BF16, KvCacheType::F8_E4M3, KvCacheType::TQ4, KvCacheType::TQ3}) {
+			CHECK(cu->alloc_state_paged(KvPoolConfig{64u, 2u, 64u, kt, kt}) == 0);
+			const KvPoolStats ks = cu->kv_pool_stats();
+			CHECK(ks.kv_type_k == kt && ks.kv_type_v == kt);
+			CHECK(cu->layer_state_bytes(0u, 8u) == 8u * cfg.n_kv_heads * 2u * kv_row_bytes(kt, 64u));
+		}
+		CHECK(cu->alloc_state_paged(KvPoolConfig{
+			64u, 2u, 64u, KvCacheType::TQ4, KvCacheType::TQ3,
+			RecurrentStateFormat::Bf16, RecurrentStateFormat::Q8_0,
+		}) == 0);
+		const std::vector<int32_t> prompt = {1, 2, 3, 4};
+		CHECK(cu->embed_tokens(prompt.data(), 4u) == 0);
+		CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 4u) == 0);
+		const int32_t dec = 5;
+		CHECK(cu->embed_tokens(&dec, 1u) == 0);
+		CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, 4u, 1u) == 0);
+
+		StateSnapshot snap;
+		CHECK(cu->capture_state_snapshot_slot(0u, 5u, 0u, snap) == 0);
+		StateSnapshotHeader hdr{};
+		CHECK(snap.payload.size() >= sizeof(hdr));
+		std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
+		CHECK(hdr.magic == kSnapMagicCuda && hdr.version == 2u);
+		CHECK(hdr.kv_type_k == static_cast<uint32_t>(KvCacheType::TQ4));
+		CHECK(hdr.kv_type_v == static_cast<uint32_t>(KvCacheType::TQ3));
+		CHECK(cu->restore_state_snapshot_slot(1u, snap, 5u, 0u) == 0);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 2. CUDA Graph capture/replay over TQ4/TQ3 KV cache via DualGpuEngine */
+	reset_state();
+	get_state()->total_vram_bytes = 24ull * 1024ull * 1024ull * 1024ull;
+	::unsetenv(kCudaGraphDisableEnv);
+	{
+		DualGpuEngine eng;
+		EngineOptions opts;
+		opts.mode               = ExecMode::SingleCuda;
+		opts.model_path         = q3_tf.path;
+		opts.cuda_lib_path      = mock_path;
+		opts.cubin_path         = elf_cubin.path;
+		opts.context_len        = 64u;
+		opts.max_tokens         = 4u;
+		opts.enable_cuda_graph  = true;
+		opts.kv_type_k          = KvCacheType::TQ4;
+		opts.kv_type_v          = KvCacheType::TQ3;
+		std::string err;
+		CHECK(eng.init(opts, &err) == 0);
+		RunStats st;
+		CHECK(eng.generate({1, 2, 3}, 4u, st, nullptr, &err) == 0);
+		CHECK(st.generated_tokens == 4u);
+		CHECK(get_state()->captures >= 1);
+		CHECK(get_state()->graph_launches >= 2);
+		CHECK(get_state()->illegal_capture_ops == 0);
+	}
+	CHECK(get_state()->active_allocs == 0);
+	CHECK(get_state()->live_graph_execs == 0);
+}
+
 void run_tests(const std::string &mock_path)
 {
 	void *dl = dlopen(mock_path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -768,6 +847,7 @@ void run_tests(const std::string &mock_path)
 	test_backend_contracts_and_cubin_len(mock_path, get_state, reset_state);
 	test_scheduler_single_cuda_and_graphs(mock_path, get_state, reset_state);
 	test_fp8_wmma_f16_fallback(mock_path, get_state, reset_state);
+	test_cuda_kv_recurrent_compression(mock_path, get_state, reset_state);
 
 	if (g_failures == 0) {
 		std::printf("[PASS] test_engine_cuda_mock: all CUDA backend, scheduler, graph, FP8 f16 fallback, and dual-GPU rejection checks passed\n");

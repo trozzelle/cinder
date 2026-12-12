@@ -232,7 +232,17 @@ extern "C" __global__ __launch_bounds__(256) void mla_kv_commit(const float    *
 			write_u16_le(dst + static_cast<uint64_t>(i) * 2ull, f32_to_f16_bits(sh_row[i]));
 		return;
 	}
-	const uint64_t grp_bytes = (kv_type == KV_TYPE_Q8_0) ? 34ull : 18ull;
+	if (kv_type == KV_TYPE_BF16) {
+		for (uint32_t i = tid; i < row_elems; i += tg_size)
+			write_u16_le(dst + static_cast<uint64_t>(i) * 2ull, f32_to_bf16_bits(sh_row[i]));
+		return;
+	}
+	if (kv_type == KV_TYPE_F8_E4M3) {
+		for (uint32_t i = tid; i < row_elems; i += tg_size)
+			dst[i] = kv_f32_to_fp8_e4m3fn(sh_row[i]);
+		return;
+	}
+	const uint64_t grp_bytes = static_cast<uint64_t>(kv_group_bytes(kv_type));
 	for (uint32_t g = tid; g < (row_elems >> 5); g += tg_size)
 		kv_pack_group32(kv_type, sh_row + g * 32u, dst + static_cast<uint64_t>(g) * grp_bytes);
 }
@@ -271,6 +281,23 @@ extern "C" __global__ __launch_bounds__(256) void mla_gather_latent(const uint8_
 				  static_cast<uint64_t>(pos & (KV_BLOCK_SIZE - 1u)) * static_cast<uint64_t>(k_row_bytes);
 
 	const uint32_t row_elems = kv_lora + rope_dim;
+	if (kv_type_is_rotated(kv_type) && ((row_elems & 31u) == 0u)) {
+		const uint32_t tid      = threadIdx.x;
+		const uint32_t warp     = tid >> 5;
+		const uint32_t lane     = tid & 31u;
+		const uint32_t n_warps  = blockDim.x >> 5;
+		const uint32_t n_groups = row_elems >> 5;
+		for (uint32_t g = warp; g < n_groups; g += n_warps) {
+			const uint32_t d = (g << 5) + lane;
+			float v = kv_load_elem(kv_type, row, d);
+			v = kv_rht32_inverse_wave(v, lane);
+			if (d < kv_lora)
+				ckv_out[static_cast<uint64_t>(key) * static_cast<uint64_t>(kv_lora) + d] = v;
+			else
+				kpe_out[static_cast<uint64_t>(key) * static_cast<uint64_t>(rope_dim) + (d - kv_lora)] = v;
+		}
+		return;
+	}
 	for (uint32_t d = threadIdx.x; d < row_elems; d += blockDim.x) {
 		const float v = kv_load_elem(kv_type, row, d);
 		if (d < kv_lora)
@@ -461,6 +488,19 @@ extern "C" __global__ __launch_bounds__(128) void mla_decode_splitk_p1(const flo
 		const uint32_t i = lane + 32u * r;
 		qp[r] = (i < rope_dim) ? qp_row[i] : 0.0f;
 	}
+	if (kv_type_is_rotated(kv_type) && ((kv_lora & 31u) == 0u) && ((rope_dim & 31u) == 0u)) {
+#pragma unroll
+		for (uint32_t r = 0u; r < MLA_KVL_REGS; r++) {
+			if (r < n_kr)
+				qa[r] = kv_rht32_forward_wave(qa[r], lane);
+		}
+		const uint32_t n_rr = rope_dim >> 5;
+#pragma unroll
+		for (uint32_t r = 0u; r < MLA_ROPE_REGS; r++) {
+			if (r < n_rr)
+				qp[r] = kv_rht32_forward_wave(qp[r], lane);
+		}
+	}
 
 	float m_sg = -INFINITY;
 	float l_sg = 0.0f;
@@ -557,7 +597,8 @@ extern "C" __global__ __launch_bounds__(128) void mla_decode_splitk_p2(const flo
 								       uint32_t     n_items,
 								       uint32_t     n_heads,
 								       uint32_t     kv_lora,
-								       uint32_t     n_splits)
+								       uint32_t     n_splits,
+								       uint32_t     kv_type)
 {
 	const uint32_t h = blockIdx.x;
 	const uint32_t t = blockIdx.y;
@@ -565,6 +606,7 @@ extern "C" __global__ __launch_bounds__(128) void mla_decode_splitk_p2(const flo
 		return;
 
 	const uint32_t tid     = threadIdx.x;
+	const uint32_t lane    = tid & 31u;
 	const uint32_t tg_size = blockDim.x;
 	const uint32_t ns      = n_splits;
 
@@ -605,6 +647,7 @@ extern "C" __global__ __launch_bounds__(128) void mla_decode_splitk_p2(const flo
 	__syncthreads();
 
 	const float    inv_l  = sh_l[0];
+	const bool     rot    = kv_type_is_rotated(kv_type) && ((kv_lora & 31u) == 0u);
 	const uint64_t o_base = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) + h) *
 				static_cast<uint64_t>(kv_lora);
 	for (uint32_t j = tid; j < kv_lora; j += tg_size) {
@@ -615,7 +658,10 @@ extern "C" __global__ __launch_bounds__(128) void mla_decode_splitk_p2(const flo
 				acc = fmaf(splitk_o[(ml_base + static_cast<uint64_t>(s)) * static_cast<uint64_t>(kv_lora) + j],
 					   w, acc);
 		}
-		o_lat[o_base + j] = acc * inv_l;
+		float val = acc * inv_l;
+		if (rot)
+			val = kv_rht32_inverse_wave(val, lane);
+		o_lat[o_base + j] = val;
 	}
 }
 
