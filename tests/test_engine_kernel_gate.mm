@@ -867,10 +867,9 @@ struct MlxPlanes {
 void gen_mlx_planes(uint32_t bits, uint32_t gs, PlaneDtype sdt, uint32_t K, uint32_t rows,
 		    SplitMix64 &rng, float mag, uint32_t gen_rows, MlxPlanes &out)
 {
-	const uint32_t pack     = 32u / bits;
 	const uint32_t n_groups = K / gs;
 	const size_t   eb       = plane_dtype_bytes(sdt);
-	out.w_rb = (K / pack) * 4u;
+	out.w_rb = (K >> 5) * bits * 4u;
 	out.s_rb = static_cast<uint32_t>(n_groups * eb);
 	out.w.resize(static_cast<size_t>(out.w_rb) * rows);
 	out.s.resize(static_cast<size_t>(out.s_rb) * rows);
@@ -3104,7 +3103,7 @@ std::vector<DenseKind> build_dense_kinds(const Options &o)
 		}
 	}
 	if (o.want_mlx()) {
-		static const uint32_t bits_v[] = {4u, 8u};
+		static const uint32_t bits_v[] = {2u, 3u, 4u, 5u, 6u, 8u};
 		static const uint32_t gs_v[]   = {32u, 64u, 128u};
 		static const PlaneDtype dts[]  = {PlaneDtype::F16, PlaneDtype::BF16};
 		for (uint32_t bits : bits_v) {
@@ -3680,14 +3679,21 @@ void hf_common_tensors(std::vector<SfTensor> &ts, const MoeDims &d, const Struct
 	}
 }
 
-bool emit_mlx_model(const MoeDims &d, const Structured &st, uint64_t seed, const fs::path &dir)
+bool emit_mlx_model(const MoeDims &d, const Structured &st, uint64_t seed, const fs::path &dir,
+		    bool mixed_precision = false)
 {
 	SplitMix64 rng(seed);
-	const uint32_t bits = 4u, gs = 64u;
+	const uint32_t def_bits = mixed_precision ? 3u : 4u;
+	const uint32_t def_gs   = 64u;
 	std::vector<SfTensor> ts;
 	hf_common_tensors(ts, d, st, rng, 1.0f /* MLX-converted Qwen3.5 checkpoints pre-bake the +1 */);
 	const std::string p0 = "language_model.model.layers.0.";
-	auto add_q = [&](const std::string &stem, std::vector<uint64_t> lead, uint32_t rows, uint32_t K, float mag) {
+	JsonValue qcfg = JsonValue::make_object();
+	qcfg["bits"]       = static_cast<int64_t>(def_bits);
+	qcfg["group_size"] = static_cast<int64_t>(def_gs);
+	qcfg["mode"]       = "affine";
+	auto add_q = [&](const std::string &stem, std::vector<uint64_t> lead, uint32_t rows, uint32_t K, float mag,
+			 uint32_t bits, uint32_t gs) {
 		uint64_t total_rows = rows;
 		for (uint64_t l : lead)
 			total_rows *= l;
@@ -3696,7 +3702,7 @@ bool emit_mlx_model(const MoeDims &d, const Structured &st, uint64_t seed, const
 		std::vector<uint64_t> wshape = lead, sshape = lead;
 		wshape.push_back(rows);
 		sshape.push_back(rows);
-		wshape.push_back(K / (32u / bits));
+		wshape.push_back((K >> 5) * bits);
 		sshape.push_back(K / gs);
 		SfTensor w;
 		w.name = stem + ".weight"; w.dtype = "U32"; w.shape = wshape; w.bytes = std::move(mp.w);
@@ -3707,25 +3713,38 @@ bool emit_mlx_model(const MoeDims &d, const Structured &st, uint64_t seed, const
 		ts.push_back(std::move(w));
 		ts.push_back(std::move(s));
 		ts.push_back(std::move(b));
+		if (mixed_precision && (bits != def_bits || gs != def_gs)) {
+			JsonValue ov = JsonValue::make_object();
+			ov["bits"]       = static_cast<int64_t>(bits);
+			ov["group_size"] = static_cast<int64_t>(gs);
+			qcfg[stem] = std::move(ov);
+		}
 	};
-	add_q(p0 + "linear_attn.in_proj_qkv", {}, d.sqkv(), d.D, kMagAttn);
-	add_q(p0 + "linear_attn.in_proj_z", {}, d.sinn(), d.D, kMagAttn);
-	add_q(p0 + "linear_attn.in_proj_a", {}, d.SVH, d.D, kMagAttn);
-	add_q(p0 + "linear_attn.in_proj_b", {}, d.SVH, d.D, kMagAttn);
-	add_q(p0 + "linear_attn.out_proj", {}, d.D, d.sinn(), kMagAttn);
-	add_q(p0 + "mlp.switch_mlp.gate_proj", {d.NE}, d.DFF_E, d.D, kMagExp);
-	add_q(p0 + "mlp.switch_mlp.up_proj", {d.NE}, d.DFF_E, d.D, kMagExp);
-	add_q(p0 + "mlp.switch_mlp.down_proj", {d.NE}, d.D, d.DFF_E, kMagExp);
+	add_q(p0 + "linear_attn.in_proj_qkv", {}, d.sqkv(), d.D, kMagAttn,
+	      mixed_precision ? 6u : def_bits, mixed_precision ? 64u : def_gs);
+	add_q(p0 + "linear_attn.in_proj_z", {}, d.sinn(), d.D, kMagAttn,
+	      mixed_precision ? 5u : def_bits, mixed_precision ? 32u : def_gs);
+	add_q(p0 + "linear_attn.in_proj_a", {}, d.SVH, d.D, kMagAttn,
+	      mixed_precision ? 8u : def_bits, mixed_precision ? 64u : def_gs);
+	add_q(p0 + "linear_attn.in_proj_b", {}, d.SVH, d.D, kMagAttn,
+	      mixed_precision ? 4u : def_bits, mixed_precision ? 32u : def_gs);
+	add_q(p0 + "linear_attn.out_proj", {}, d.D, d.sinn(), kMagAttn,
+	      mixed_precision ? 2u : def_bits, mixed_precision ? 64u : def_gs);
+	add_q(p0 + "mlp.switch_mlp.gate_proj", {d.NE}, d.DFF_E, d.D, kMagExp,
+	      mixed_precision ? 3u : def_bits, mixed_precision ? 128u : def_gs);
+	add_q(p0 + "mlp.switch_mlp.up_proj", {d.NE}, d.DFF_E, d.D, kMagExp,
+	      mixed_precision ? 3u : def_bits, mixed_precision ? 64u : def_gs);
+	add_q(p0 + "mlp.switch_mlp.down_proj", {d.NE}, d.D, d.DFF_E, kMagExp,
+	      mixed_precision ? 5u : def_bits, mixed_precision ? 64u : def_gs);
 	if (d.shared_expert) {
-		add_q(p0 + "mlp.shared_expert.gate_proj", {}, d.DFF_S, d.D, kMagExp);
-		add_q(p0 + "mlp.shared_expert.up_proj", {}, d.DFF_S, d.D, kMagExp);
-		add_q(p0 + "mlp.shared_expert.down_proj", {}, d.D, d.DFF_S, kMagExp);
+		add_q(p0 + "mlp.shared_expert.gate_proj", {}, d.DFF_S, d.D, kMagExp,
+		      mixed_precision ? 6u : def_bits, mixed_precision ? 32u : def_gs);
+		add_q(p0 + "mlp.shared_expert.up_proj", {}, d.DFF_S, d.D, kMagExp,
+		      mixed_precision ? 5u : def_bits, mixed_precision ? 64u : def_gs);
+		add_q(p0 + "mlp.shared_expert.down_proj", {}, d.D, d.DFF_S, kMagExp,
+		      mixed_precision ? 4u : def_bits, mixed_precision ? 64u : def_gs);
 	}
 
-	JsonValue qcfg = JsonValue::make_object();
-	qcfg["bits"] = static_cast<int64_t>(bits);
-	qcfg["group_size"] = static_cast<int64_t>(gs);
-	qcfg["mode"] = "affine";
 	JsonValue root = JsonValue::make_object();
 	root["model_type"]   = "qwen3_5_moe";
 	root["quantization"] = std::move(qcfg);
@@ -4309,6 +4328,7 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 		{"GGUF_Q8_0",        "gguf", GgmlType::Q8_0, false},
 		{"GGUF_Q8_0_fused",  "gguf", GgmlType::Q8_0, true},
 		{"MLX_Q4_G64",       "mlx",  GgmlType::Unknown, false},
+		{"MLX_MIXED_Q2_Q8",  "mlx",  GgmlType::Unknown, true},
 		{"FP8_T2D[128,128]", "fp8",  GgmlType::Unknown, false},
 		{"EXL3",             "exl3", GgmlType::Unknown, false},
 	};
@@ -4337,7 +4357,7 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 			emitted = emit_gguf_model(d, ms.ex_type, ms.fused, st, seed, model_path);
 		} else if (std::strcmp(ms.family, "mlx") == 0) {
 			model_path = td.path;
-			emitted = emit_mlx_model(d, st, seed, td.path);
+			emitted = emit_mlx_model(d, st, seed, td.path, ms.fused);
 		} else if (std::strcmp(ms.family, "exl3") == 0) {
 			model_path = td.path;
 			emitted = emit_exl3_model(d, st, seed, td.path);
@@ -5124,13 +5144,16 @@ std::vector<PerfFormat> build_perf_formats(const Options &o)
 		}
 	}
 	if (o.want_mlx()) {
-		PerfFormat f;
-		f.name   = "MLX_Q4_G64";
-		f.family = "mlx";
-		f.make   = [](uint32_t K, uint32_t R) {
-			return make_mlx_weight(4u, 64u, PlaneDtype::BF16, K, R, 0xBE17F00Eull + K, 0.3f, kGenRows);
-		};
-		v.push_back(std::move(f));
+		for (uint32_t bits : {4u, 3u, 6u}) {
+			PerfFormat f;
+			f.name   = str_printf("MLX_Q%u_G64", bits);
+			f.family = "mlx";
+			f.make   = [bits](uint32_t K, uint32_t R) {
+				return make_mlx_weight(bits, 64u, PlaneDtype::BF16, K, R,
+						       0xBE17F00Eull + K + bits * 17u, 0.3f, kGenRows);
+			};
+			v.push_back(std::move(f));
+		}
 	}
 	if (o.want_fp8()) {
 		PerfFormat f;
