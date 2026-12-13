@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Generalized Per-Layer Sliding Window Attention (Bounded Ring KV Storage):**
+  - Lifted sliding-window attention into first-class per-layer `ModelConfig` metadata (`sliding_window`, `layer_sliding_windows`) with fixed per-slot ring buffers (`swa_ring_blocks_for()`) across CPU, Metal 3.1/4, and R9700 HIP 7 / CUDA for all 7 KV cache formats (`F16`, `BF16`, `F8_E4M3`, `Q8_0`, `Q4_0`, `TQ4`, `TQ3`), including paged decode, batched decode, Split-K FlashDecoding, tiled FlashAttention prefill, and HIP Graph decode capture.
+  - Added bounded `StateSnapshot` (`min(seq_len, W)` rows per SWA layer) support for host-RAM `PrefixCache`, `.cpx` `PrefixDiskStore`, `LayerSplit`, and `PrefillDecode`, runtime `-EINVAL` chunk-span guards, and bounded ring VRAM accounting in `model_fit`.
+- **Generalized RoPE Scaling (`engine/rope_math.{h,cpp}`):**
+  - Added precomputed inverse-frequency tables and attention scaling (`mscale`) supporting `None`, `Linear`, `Llama 3`, and `YaRN` RoPE scaling plus optional SWA-local base frequency (`rope_theta_local`), consumed directly by CPU, Metal, and HIP/CUDA RoPE kernels.
+- **Mistral, Ministral, Mixtral & `qwen3moe` GGUF Support:**
+  - Added `qwen3moe` GGUF loading (`ArchKind::Qwen3` with NeoX RoPE) and first-class `ArchKind::Mistral` support across GGUF (`mistral3`, `ministral`, `ministral3`) and Hugging Face safetensors (`mistral`, `mistral3`, `ministral`, `ministral3`, `mixtral` including `block_sparse_moe` / `switch_mlp` weight mapping) with built-in `[INST] ... [/INST]` fallback formatting and Mistral tool-call parser auto-detection; legacy `llama`-tagged Mistral/Mixtral GGUFs inherit per-layer SWA and MoE on the `Llama` path.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added
