@@ -295,6 +295,7 @@ private:
 	uint64_t                phase_epoch_       = 0u;    /* bumped on every phase change, so a waiter never misses an A-B-A change */
 	std::atomic<bool>       reloading_{false};          /* Loading is the reload after Dormant (requests wait for it), not the first load */
 	std::atomic<bool>       zero_copy_{false};          /* engine_.is_zero_copy() of the resident engine, readable without a lease */
+	std::atomic<bool>       vision_capable_{false};     /* engine_.has_vision() latched on load, survives dormancy for HTTP body cap */
 	std::atomic<int64_t>    last_activity_ns_{0};       /* steady clock: the last request, job or lease start or finish */
 
 	/* Active HTTP client handler threads & sockets */

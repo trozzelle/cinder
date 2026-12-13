@@ -34,7 +34,7 @@ namespace cinder::cli {
 namespace {
 
 constexpr size_t kMaxHeaderBytes      = 64u * 1024u;
-constexpr size_t kMaxRequestBodyBytes = 64u * 1024u * 1024u;
+constexpr size_t kMaxRequestBodyBytes = 128u * 1024u * 1024u; /* room for base64 images, PDFs, and 64+ MiB videos */
 constexpr size_t kMaxChunkLineBytes   = 128u;
 
 uint32_t saturate_sec_to_ms(uint32_t sec)

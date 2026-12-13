@@ -860,6 +860,8 @@ void print_chat_usage()
 		"  --tool-choice <mode>       auto | required | none | <function name> (requires --tools)\n"
 		"  --image <path>             Attach an image or PDF (PNG, JPEG, WebP, GIF, HEIC, PDF) to the first\n"
 		"                             message; repeatable (vision-capable models only)\n"
+		"  --video <path>             Attach a video or animated GIF (MP4, MOV, M4V, WebM, GIF) to the first\n"
+		"                             message; repeatable (vision-capable models only)\n"
 		"  --stats                    Print prefill/decode tok/s and token counts after each reply (stderr)\n"
 		"  --startup-timeout <sec>    Max seconds to wait for managed cinder-serve /health (default: 120)\n"
 		"  --no-pull                  Do not auto-pull an uncached owner/repo[@rev][:quant] model\n"
@@ -871,6 +873,7 @@ void print_chat_usage()
 		"  /clear                     Clear conversation history\n"
 		"  /system <text>             Update system prompt (omit text to clear)\n"
 		"  /image <path>              Attach an image or PDF to the next message\n"
+		"  /video <path>              Attach a video or animated GIF to the next message\n"
 		"  /bye                       Exit chat (or press Ctrl-D)\n");
 }
 
@@ -882,6 +885,7 @@ void print_repl_help()
 		"  /clear           Reset conversation history\n"
 		"  /system <text>   Set system prompt (or '/system' with no text to clear)\n"
 		"  /image <path>    Attach an image or PDF to the next message\n"
+		"  /video <path>    Attach a video or animated GIF to the next message\n"
 		"  /bye             Exit (also /exit, /quit, or Ctrl-D)\n"
 		"  Ctrl-C           Cancel the active streaming response\n");
 }
@@ -914,6 +918,69 @@ int encode_image_file_as_data_uri(const std::string &path, std::string &out_uri,
 	const std::string mime = detect_image_mime(bytes, path);
 	if (mime.empty()) {
 		err = "unsupported image type (expected PNG, JPEG, WebP, GIF, HEIC or PDF): " + path;
+		return -EINVAL;
+	}
+	out_uri = "data:" + mime + ";base64," +
+		  base64_encode_bytes(reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size());
+	return 0;
+}
+
+static std::string detect_video_mime(const std::string &bytes, const std::string &path)
+{
+	const auto *p = reinterpret_cast<const unsigned char *>(bytes.data());
+	const size_t n = bytes.size();
+	if (n >= 6u && (std::memcmp(p, "GIF87a", 6u) == 0 || std::memcmp(p, "GIF89a", 6u) == 0))
+		return "image/gif";
+	if (n >= 4u && p[0] == 0x1Au && p[1] == 0x45u && p[2] == 0xDFu && p[3] == 0xA3u)
+		return "video/webm";
+	if (n >= 12u && std::memcmp(p + 4, "ftyp", 4u) == 0) {
+		if (std::memcmp(p + 8, "qt  ", 4u) == 0)
+			return "video/quicktime";
+		return "video/mp4";
+	}
+	const size_t dot = path.rfind('.');
+	if (dot != std::string::npos) {
+		std::string ext = path.substr(dot + 1u);
+		for (char &c : ext)
+			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		if (ext == "mp4" || ext == "m4v")
+			return "video/mp4";
+		if (ext == "mov")
+			return "video/quicktime";
+		if (ext == "webm")
+			return "video/webm";
+		if (ext == "gif")
+			return "image/gif";
+	}
+	return {};
+}
+
+int encode_video_file_as_data_uri(const std::string &path, std::string &out_uri, std::string &err)
+{
+	out_uri.clear();
+	std::ifstream f(path, std::ios::binary | std::ios::ate);
+	if (!f) {
+		err = "cannot open video file: " + path;
+		return -ENOENT;
+	}
+	const std::streamoff size = f.tellg();
+	if (size <= 0) {
+		err = "cannot read video file: " + path;
+		return -EIO;
+	}
+	if (static_cast<uint64_t>(size) > kChatMaxVideoFileBytes) {
+		err = "video file is larger than 64 MiB: " + path;
+		return -EFBIG;
+	}
+	std::string bytes(static_cast<size_t>(size), '\0');
+	f.seekg(0, std::ios::beg);
+	if (!f.read(bytes.data(), size)) {
+		err = "cannot read video file: " + path;
+		return -EIO;
+	}
+	const std::string mime = detect_video_mime(bytes, path);
+	if (mime.empty()) {
+		err = "unsupported video type (expected MP4, MOV, M4V, WebM, or GIF): " + path;
 		return -EINVAL;
 	}
 	out_uri = "data:" + mime + ";base64," +
@@ -992,7 +1059,7 @@ std::string build_chat_request_json(const std::string &model_id,
 	for (const auto &m : history) {
 		JsonValue jm = JsonValue::make_object();
 		jm["role"] = m.role;
-		if (m.role == "user" && !m.image_data_uris.empty()) {
+		if (m.role == "user" && (!m.image_data_uris.empty() || !m.video_data_uris.empty())) {
 			JsonValue parts = JsonValue::make_array();
 			for (const auto &uri : m.image_data_uris) {
 				JsonValue part = JsonValue::make_object();
@@ -1008,6 +1075,14 @@ std::string build_chat_request_json(const std::string &model_id,
 					part["type"]      = "image_url";
 					part["image_url"] = std::move(img);
 				}
+				parts.push_back(std::move(part));
+			}
+			for (const auto &uri : m.video_data_uris) {
+				JsonValue part = JsonValue::make_object();
+				JsonValue vid  = JsonValue::make_object();
+				vid["url"]        = uri;
+				part["type"]      = "video_url";
+				part["video_url"] = std::move(vid);
 				parts.push_back(std::move(part));
 			}
 			JsonValue text = JsonValue::make_object();
@@ -1179,6 +1254,19 @@ int parse_chat_args(const std::vector<std::string> &args, ChatOptions &out, std:
 				return -EINVAL;
 			}
 			out.images.push_back(std::move(raw));
+		} else if (a == "--video" || a.rfind("--video=", 0u) == 0u) {
+			std::string raw;
+			if (a == "--video") {
+				if (!need_val(i, "--video", raw))
+					return -EINVAL;
+			} else {
+				raw = a.substr(8u);
+			}
+			if (raw.empty()) {
+				err = "--video requires a non-empty path";
+				return -EINVAL;
+			}
+			out.videos.push_back(std::move(raw));
 		} else if (a == "--stats") {
 			out.show_stats = true;
 		} else if (a == "--show-thinking") {
@@ -1632,7 +1720,7 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 		return 0;
 	}
 
-	/* Encode --image files up front so a bad path fails before any server is started. */
+	/* Encode --image and --video files up front so a bad path fails before any server is started. */
 	std::vector<std::string> pending_images;
 	for (const auto &img : opts.images) {
 		std::string uri;
@@ -1641,6 +1729,15 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 			return 2;
 		}
 		pending_images.push_back(std::move(uri));
+	}
+	std::vector<std::string> pending_videos;
+	for (const auto &vid : opts.videos) {
+		std::string uri;
+		if (encode_video_file_as_data_uri(vid, uri, err) != 0) {
+			std::fprintf(stderr, "cinder chat: %s\n", err.c_str());
+			return 2;
+		}
+		pending_videos.push_back(std::move(uri));
 	}
 
 	std::signal(SIGPIPE, SIG_IGN);
@@ -1839,7 +1936,7 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 			if (prompt.empty())
 				return 0;
 		}
-		history.push_back(ChatMessage{"user", prompt, std::move(pending_images)});
+		history.push_back(ChatMessage{"user", prompt, std::move(pending_images), std::move(pending_videos)});
 		const std::string req_json = build_chat_request_json(model_id, opts, system_prompt, history);
 
 		std::string reply;
@@ -1946,6 +2043,22 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 				     pending_images.size());
 			continue;
 		}
+		if (trimmed == "/video" || trimmed.rfind("/video ", 0u) == 0u) {
+			const std::string path = trim_ws(std::string_view(trimmed).substr(6u));
+			if (path.empty()) {
+				std::fprintf(stderr, "Usage: /video <path>\n");
+				continue;
+			}
+			std::string uri, verr;
+			if (encode_video_file_as_data_uri(path, uri, verr) != 0) {
+				std::fprintf(stderr, "cinder chat: %s\n", verr.c_str());
+				continue;
+			}
+			pending_videos.push_back(std::move(uri));
+			std::fprintf(stderr, "Attached video %s (%zu queued for the next message).\n", path.c_str(),
+				     pending_videos.size());
+			continue;
+		}
 		if (trimmed == "/system" || trimmed.rfind("/system ", 0u) == 0u) {
 			system_prompt = (trimmed.size() > 8u) ? trim_ws(trimmed.substr(8u)) : "";
 			if (system_prompt.empty())
@@ -1955,8 +2068,9 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 			continue;
 		}
 
-		history.push_back(ChatMessage{"user", trimmed, std::move(pending_images)});
+		history.push_back(ChatMessage{"user", trimmed, std::move(pending_images), std::move(pending_videos)});
 		pending_images.clear();
+		pending_videos.clear();
 		const std::string req_json = build_chat_request_json(model_id, opts, system_prompt, history);
 
 		std::string assistant_reply;

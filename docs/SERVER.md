@@ -105,7 +105,7 @@ Cinder runs dedicated embedding and reranker checkpoints natively across CPU, Ap
 
 ## Vision, Images & PDFs
 
-Vision-language models (Qwen-VL Qwen3 / 3.5 / 3.6 / 3.8 / 4, Pixtral / Ministral, Gemma 3 / 4, and LLaVA-SigLIP) accept images (PNG, JPEG, WebP, GIF, HEIC) and PDFs. Vision weights are read from Safetensors checkpoints and FITQ files directly, or from a GGUF multimodal projector supplied with `--mmproj <path>`. Sending media to a model without a vision encoder returns `400`. `GET /v1/models` and `GET /v1/status` report `vision`, `vision_arch`, `vision_device`, and `vision_memory_mb`.
+Vision-language models (Qwen-VL Qwen3 / 3.5 / 3.6 / 3.8 / 4, Pixtral / Ministral, Gemma 3 / 4, and LLaVA-SigLIP) accept images (PNG, JPEG, WebP, GIF, HEIC), PDFs, and videos (MP4, MOV, M4V, WebM where supported by macOS media frameworks, and animated GIF). Vision weights are read from Safetensors checkpoints and FITQ files directly, or from a GGUF multimodal projector supplied with `--mmproj <path>`. Sending media to a model without a vision encoder returns `400`. `GET /v1/models` and `GET /v1/status` report `vision`, `video`, `vision_arch`, `vision_device`, and `vision_memory_mb`.
 
 ### Flags
 
@@ -116,7 +116,10 @@ Vision-language models (Qwen-VL Qwen3 / 3.5 / 3.6 / 3.8 / 4, Pixtral / Ministral
 | `--no-vision` | Ignore vision weights and serve text only. |
 | `--vision-cache-mb <N>` | Encoded-image cache size (default `512`; `0` disables). |
 | `--max-pdf-pages <N>`, `--pdf-dpi <N>` | PDF page limit (default `16`) and rasterization resolution (default `150`). |
-| `--allow-image-urls` | Allow `http(s)` image URLs (default off). |
+| `--allow-image-urls` | Allow `http(s)` image and video URLs (default off). |
+| `--video-fps <F>` | Default video frame sampling rate in FPS, `0.1..30.0` (default `1.0`). |
+| `--max-video-frames <N>` | Maximum frames sampled per video, `1..128` (default `32`). |
+| `--max-video-bytes <N>` | Maximum raw video payload size in bytes, `1 MiB..256 MiB` (default `64 MiB`). |
 
 ### Request formats
 
@@ -127,11 +130,18 @@ curl http://127.0.0.1:18080/v1/chat/completions -H 'Content-Type: application/js
     {"type": "text", "text": "Summarize this document."},
     {"type": "file", "file": {"filename": "doc.pdf", "file_data": "data:application/pdf;base64,<BASE64>"}}]}]}'
 
-# OpenAI Responses: input_image / input_file
+# OpenAI Chat Completions: video_url parts (data: URIs or http(s) with --allow-image-urls)
+curl http://127.0.0.1:18080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": [
+    {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,<BASE64>", "fps": 1.0, "max_frames": 16}},
+    {"type": "text", "text": "Summarize what happens in this clip."}]}]}'
+
+# OpenAI Responses: input_image / input_video / input_file
 curl http://127.0.0.1:18080/v1/responses -H 'Content-Type: application/json' -d '{
   "input": [{"role": "user", "content": [
     {"type": "input_text", "text": "What is shown here?"},
-    {"type": "input_image", "image_url": "data:image/jpeg;base64,<BASE64>"}]}]}'
+    {"type": "input_image", "image_url": "data:image/jpeg;base64,<BASE64>"},
+    {"type": "input_video", "video_url": "data:video/mp4;base64,<BASE64>", "fps": 1.0}]}]}'
 
 # Anthropic Messages: image and document blocks (also accepted by /v1/messages/count_tokens)
 curl http://127.0.0.1:18080/v1/messages -H 'Content-Type: application/json' -d '{
@@ -150,13 +160,14 @@ curl http://127.0.0.1:18080/api/chat -d '{
 ### Security and limits
 
 - **Remote URLs are off by default.** With `--allow-image-urls`, fetches are guarded against SSRF: loopback, private, link-local, and other non-public addresses are rejected. Without it, `http(s)` image URLs return `400` and only `data:` URIs are accepted.
-- **Body cap:** request bodies are limited to 64 MiB (the router applies the same limit); oversized bodies return `413`. Each media item is limited to 32 MiB, and a request may carry at most 32 images or pages.
+- **Body cap & limits:** `cinder-serve` scales its HTTP body limit dynamically from `--max-video-bytes` (`max(64 MiB, ceil(max_video_bytes * 4/3) + 4 MiB)`); `cinder serve --router` proxies bodies up to 128 MiB. Oversized bodies return `413`. Each image/PDF item is limited to 32 MiB (max 32 images/pages per request), each video to `--max-video-bytes` (default 64 MiB, max 4 native videos per request), and total decoded pixels across images and video frames are capped at 64 MP. Videos in `system` messages are rejected with `400`.
+- **Per-family video encoding:** Qwen3-VL / Qwen3.5 / Qwen3.6 models pack sampled frames into `temporal_patch_size = 2` tubelets encoded in one batched ViT call and framed with upstream `<{t:.1f} seconds>` interleaved timestamps; Pixtral and SigLIP / Gemma 3 models expand sampled video frames into sequential image spans automatically.
 - Corrupt files, unsupported types, and exceeded limits return `400` with a descriptive message.
-- Images are content-hashed, so repeated turns that reference the same image reuse the RAM and SSD prefix cache.
+- Images and videos are content-hashed, so repeated turns that reference the same media reuse the RAM and SSD prefix cache.
 
 ### Terminal chat
 
-`cinder chat --image <path>` (repeatable) attaches images or PDFs to the first message, and `/image <path>` in the interactive prompt queues a file for the next message. Files are limited to 32 MiB.
+`cinder chat --image <path>` (repeatable, up to 32 MiB) attaches images or PDFs and `--video <path>` (repeatable, up to 64 MiB) attaches videos or animated GIFs to the first message; `/image <path>` and `/video <path>` queue files interactively for the next message.
 
 ## Authentication & Browser-Origin Security
 
@@ -287,12 +298,15 @@ id = "vision"
 model = "owner/vision-model-gguf:Q4_K_M"
 mmproj = "mmproj.gguf"        # GGUF projector; relative paths resolve against the router.toml directory
 vision_gpu = "metal"          # auto | metal | hip | cpu | disabled
-allow_image_urls = false      # permit http(s) image URLs (SSRF-guarded)
+allow_image_urls = false      # permit http(s) image and video URLs (SSRF-guarded)
 max_pdf_pages = 16            # 1..32
 pdf_dpi = 150                 # 72..300
+video_fps = 1.0               # 0.1..30.0
+max_video_frames = 32         # 1..128
+max_video_bytes = 67108864    # 1 MiB..256 MiB
 ```
 
-The router budgets the vision encoder on the Metal working set (or R9700 VRAM with `vision_gpu = "hip"`) when placing the model, and proxies request bodies up to 64 MiB so base64 images and PDFs pass through. `extra_args` cannot carry `--mmproj`, `--vision-gpu`, `--no-vision`, `--allow-image-urls`, `--max-pdf-pages`, or `--pdf-dpi`.
+The router budgets the vision encoder on the Metal working set (or R9700 VRAM with `vision_gpu = "hip"`) when placing the model, and proxies request bodies up to 128 MiB so base64 images, PDFs, and videos pass through. `extra_args` cannot carry `--mmproj`, `--vision-gpu`, `--no-vision`, `--allow-image-urls`, `--max-pdf-pages`, `--pdf-dpi`, `--video-fps`, `--max-video-frames`, or `--max-video-bytes`.
 
 Router models accept `draft_mode = "external"` or `"mtp"`; DFlash2 (`--draft-mode dflash2`) is not supported in `router.toml` yet, so run it with a standalone `cinder serve`. Set the drafter with the `draft_mode`, `draft_model` and `mtp_model` keys: `extra_args` cannot carry `--draft-mode`, `--draft-model`, `--mtp-model` or `--dflash2-model`. Speculative placement (`--draft-gpu`, `--target-gpu`) still goes through `extra_args`.
 

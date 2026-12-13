@@ -38,6 +38,7 @@ struct ChatOptions {
 	bool                     show_stats       = false;  /* --stats */
 	bool                     no_pull          = false;  /* --no-pull: never auto-pull an uncached model */
 	std::vector<std::string> images;           /* --image <path> (repeatable): image/PDF files attached to the first user turn */
+	std::vector<std::string> videos;           /* --video <path> (repeatable): video/GIF files attached to the first user turn */
 	bool                     help             = false;
 	std::vector<std::string> serve_args;       /* flags after -- */
 };
@@ -48,14 +49,21 @@ struct ChatMessage {
 	std::string role;
 	std::string content;
 	std::vector<std::string> image_data_uris = {}; /* user messages only: data: URIs of attached images/PDFs */
+	std::vector<std::string> video_data_uris = {}; /* user messages only: data: URIs of attached videos/GIFs */
 };
 
 /* Maximum raw size of one --image / /image file. */
 constexpr uint64_t kChatMaxImageFileBytes = 32u * 1024u * 1024u;
+/* Maximum raw size of one --video / /video file. */
+constexpr uint64_t kChatMaxVideoFileBytes = 64u * 1024u * 1024u;
 
 /* Read `path`, detect PNG/JPEG/WebP/GIF/HEIC/PDF (magic bytes, then extension) and produce a
  * `data:<mime>;base64,...` URI. Returns 0, or a negative errno with a message in `err`. */
 int encode_image_file_as_data_uri(const std::string &path, std::string &out_uri, std::string &err);
+
+/* Read `path`, detect MP4/MOV/M4V/WebM/GIF (magic bytes, then extension) and produce a
+ * `data:<mime>;base64,...` URI. Returns 0, or a negative errno with a message in `err`. */
+int encode_video_file_as_data_uri(const std::string &path, std::string &out_uri, std::string &err);
 
 /* Build the streaming POST /v1/chat/completions body (response_format, tools, tool_choice and
  * stream_options.include_usage are emitted only when the corresponding options are set). */

@@ -144,6 +144,19 @@ inline bool parse_f32(const char *s, float &out)
 	return true;
 }
 
+inline bool parse_f64(const char *s, double &out)
+{
+	if (!s || *s == '\0')
+		return false;
+	char *end = nullptr;
+	errno = 0;
+	double v = std::strtod(s, &end);
+	if (errno != 0 || end == s || *end != '\0' || !std::isfinite(v))
+		return false;
+	out = v;
+	return true;
+}
+
 inline bool parse_i32(const char *s, int32_t &out)
 {
 	if (!s || *s == '\0')
@@ -169,7 +182,10 @@ inline const char *vision_usage_text()
 	       "  --vision-cache-mb <N>       Host RAM cap for the encoded-image embedding cache in MiB (default: 512)\n"
 	       "  --max-pdf-pages <N>         Max PDF pages rasterized per document, 1..32 (default: 16)\n"
 	       "  --pdf-dpi <N>               PDF rasterization DPI, 72..300 (default: 150)\n"
-	       "  --allow-image-urls          Let the HTTP server fetch http(s) image URLs (default: off; SSRF-guarded)\n";
+	       "  --allow-image-urls          Let the HTTP server fetch http(s) image/video URLs (default: off; SSRF-guarded)\n"
+	       "  --video-fps <F>             Default video frame sampling rate in FPS, 0.1..30.0 (default: 1.0)\n"
+	       "  --max-video-frames <N>      Max frames sampled per video, 1..128 (default: 32)\n"
+	       "  --max-video-bytes <N>       Max raw video payload bytes, 1 MiB..256 MiB (default: 67108864)\n";
 }
 
 inline void apply_engine_env_defaults(EngineOptions &opts)
@@ -778,6 +794,38 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--allow-image-urls") {
 		opts.allow_image_urls = true;
+		return 1;
+	}
+	if (arg == "--video-fps") {
+		const char *v = require_arg("--video-fps");
+		double fps = 0.0;
+		if (!v || !parse_f64(v, fps) || !std::isfinite(fps) || fps < 0.1 || fps > 30.0) {
+			std::fprintf(stderr, "Error: invalid --video-fps (must be in 0.1..30.0)\n");
+			return -1;
+		}
+		opts.video_fps = fps;
+		return 1;
+	}
+	if (arg == "--max-video-frames") {
+		const char *v = require_arg("--max-video-frames");
+		uint32_t mf = 0u;
+		if (!v || !parse_u32(v, mf) || mf < 1u || mf > 128u) {
+			std::fprintf(stderr, "Error: invalid --max-video-frames (must be in 1..128)\n");
+			return -1;
+		}
+		opts.max_video_frames = mf;
+		return 1;
+	}
+	if (arg == "--max-video-bytes") {
+		const char *v = require_arg("--max-video-bytes");
+		uint64_t mb = 0u;
+		constexpr uint64_t kMinVideoBytes = 1024ull * 1024ull;
+		constexpr uint64_t kMaxVideoBytes = 256ull * 1024ull * 1024ull;
+		if (!v || !parse_u64(v, mb) || mb < kMinVideoBytes || mb > kMaxVideoBytes) {
+			std::fprintf(stderr, "Error: invalid --max-video-bytes (must be in 1048576..268435456)\n");
+			return -1;
+		}
+		opts.max_video_bytes = static_cast<size_t>(mb);
 		return 1;
 	}
 	if (arg == "--pd-min-prompt-tokens") {

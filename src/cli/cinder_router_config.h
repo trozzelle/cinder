@@ -111,6 +111,9 @@ struct RouterModelConfig {
 	std::optional<bool>         allow_image_urls;
 	std::optional<uint32_t>     max_pdf_pages;    /* 1..32 */
 	std::optional<uint32_t>     pdf_dpi;          /* 72..300 */
+	std::optional<double>       video_fps;        /* 0.1..30.0 */
+	std::optional<uint32_t>     max_video_frames; /* 1..128 */
+	std::optional<uint32_t>     max_video_bytes;  /* 1 MiB..256 MiB */
 	std::string                 mtp_model;
 	std::string                 mtp_model_path;
 	std::string                 draft_mode;       /* "" | "external" | "mtp" */
