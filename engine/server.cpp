@@ -5181,10 +5181,10 @@ void CinderServer::list_ollama_models(std::vector<OllamaModelEntry> &out, bool r
 	OllamaModelEntry m;
 	m.name = model_alias_;
 	m.size = model_disk_bytes(opts_.engine.model_path);
-	struct stat st{};
-	const int64_t mtime_s = ::stat(opts_.engine.model_path.c_str(), &st) == 0
-	                                ? static_cast<int64_t>(st.st_mtime)
-	                                : static_cast<int64_t>(std::time(nullptr));
+	struct stat st = {};
+	int64_t mtime_s = static_cast<int64_t>(std::time(nullptr));
+	if (::stat(opts_.engine.model_path.c_str(), &st) == 0)
+		mtime_s = static_cast<int64_t>(st.st_mtime);
 	m.modified_at = format_ollama_timestamp(mtime_s * 1000000000);
 	std::string family;
 	if (resident) {
@@ -5196,9 +5196,10 @@ void CinderServer::list_ollama_models(std::vector<OllamaModelEntry> &out, bool r
 	}
 	m.details = ollama_details(opts_.engine.model_path, family);
 	if (resident) {
-		m.size_vram = resolved_mode_.load(std::memory_order_acquire) == ExecMode::SingleCpu
-		                      ? 0
-		                      : m.size;
+		if (resolved_mode_.load(std::memory_order_acquire) == ExecMode::SingleCpu)
+			m.size_vram = 0;
+		else
+			m.size_vram = m.size;
 		m.context_length = static_cast<int64_t>(engine_.options().context_len);
 	}
 	out.push_back(std::move(m));
@@ -5389,9 +5390,10 @@ void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g)
 	bool strict = opts_.strict_thinking;
 	if (g.think.present) {
 		if (!g.think.enabled || !g.think.effort.empty()) {
-			const ReasoningEffortResolution r = resolve_reasoning_effort(
-				g.think.enabled ? std::string_view(g.think.effort)
-				                : std::string_view("none"));
+			const std::string_view effort = g.think.enabled
+			                                        ? std::string_view(g.think.effort)
+			                                        : std::string_view("none");
+			const ReasoningEffortResolution r = resolve_reasoning_effort(effort);
 			enable = r.enable_thinking;
 			budget = r.budget_tokens;
 			strict = r.strict_thinking;
@@ -5548,10 +5550,8 @@ void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g)
 	OllamaChunk &done =
 		whole; /* streamed: nothing was collected, so this is just the closing line */
 	done.done = true;
-	done.done_reason =
-		std::strcmp(compute_finish_reason(job->req, st, engine_.tokenizer()), "length") == 0
-	                ? "length"
-	                : "stop";
+	const char *fin = compute_finish_reason(job->req, st, engine_.tokenizer());
+	done.done_reason = (std::strcmp(fin, "length") == 0) ? "length" : "stop";
 	done.timings.total_duration = ns_since(g.t_start);
 	done.timings.load_duration = g.load_ns;
 	done.timings.prompt_eval_count = st.prompt_tokens;

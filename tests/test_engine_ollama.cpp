@@ -452,7 +452,7 @@ std::string http_request(uint16_t port, const std::string &raw_req)
 	int fd = ::socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0)
 		return "";
-	struct sockaddr_in sa{};
+	struct sockaddr_in sa = {};
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons(port);
 	inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
@@ -679,9 +679,9 @@ void test_ollama_chat_generate_parity(const fs::path &tmp)
 	              str_is(nm->find("content"), "hi") && str_is(nm->find("thinking"), "t") &&
 	              n.find("done")->as_bool(false) && str_is(n.find("done_reason"), "stop"),
 	      "non-streamed chat: " + http_body(rn));
-	const std::string created = n.find("created_at") && n.find("created_at")->is_string()
-	                                    ? n.find("created_at")->as_string()
-	                                    : "";
+	std::string created;
+	if (const JsonValue *ca = n.find("created_at"); ca && ca->is_string())
+		created = ca->as_string();
 	CHECK(created.size() == 30u && created.back() == 'Z' && created[10] == 'T',
 	      "created_at is RFC 3339 UTC: " + created);
 	CHECK(int_or(n.find("eval_count")) > 0 && int_or(n.find("prompt_eval_count")) > 0 &&
@@ -694,7 +694,7 @@ void test_ollama_chat_generate_parity(const fs::path &tmp)
 	/* the same request streamed (ollama's default): the lines add up to the non-streamed message */
 	const std::string rs =
 		post(port, "/api/chat",
-		     R"({"model":"mine",)" + msgs + R"(,"options":{"temperature":0}})");
+	             R"({"model":"mine",)" + msgs + R"(,"options":{"temperature":0}})");
 	const Ndjson s1 = read_ndjson(rs, true);
 	CHECK(s1.ok, s1.why);
 	CHECK(s1.content == "hi" && s1.thinking == "t",
@@ -722,7 +722,7 @@ void test_ollama_chat_generate_parity(const fs::path &tmp)
 	/* /api/generate: chat template wrapped prompt, then raw */
 	const std::string gn =
 		post(port, "/api/generate",
-		     R"({"model":"mine","prompt":"hello","system":"be brief","stream":false})");
+	             R"({"model":"mine","prompt":"hello","system":"be brief","stream":false})");
 	const JsonValue g = resp_json(gn);
 	CHECK(has(gn, "200 OK") && str_is(g.find("response"), "hi") &&
 	              str_is(g.find("thinking"), "t") && !g.find("message") &&
@@ -731,8 +731,8 @@ void test_ollama_chat_generate_parity(const fs::path &tmp)
 	      "non-streamed generate: " + http_body(gn));
 	const Ndjson gs =
 		read_ndjson(post(port, "/api/generate",
-		                 R"({"model":"mine","prompt":"hello","system":"be brief"})"),
-		            false);
+	                         R"({"model":"mine","prompt":"hello","system":"be brief"})"),
+	                    false);
 	CHECK(gs.ok, gs.why);
 	CHECK(gs.content == "hi" && gs.thinking == "t" &&
 	              int_or(gs.lines.back().find("eval_count")) == int_or(g.find("eval_count")),
@@ -748,7 +748,7 @@ void test_ollama_chat_generate_parity(const fs::path &tmp)
 	/* num_predict caps the reply and reports length */
 	const JsonValue cap =
 		resp_json(post(port, "/api/generate",
-		               R"({"prompt":"hello","stream":false,"options":{"num_predict":2}})"));
+	                       R"({"prompt":"hello","stream":false,"options":{"num_predict":2}})"));
 	CHECK(str_is(cap.find("done_reason"), "length") && int_or(cap.find("eval_count")) == 2,
 	      "num_predict: " + json_stringify(cap));
 
@@ -792,7 +792,7 @@ void test_ollama_think_control(const fs::path &tmp)
 		      "think:false must never open a think block: " + http_body(off));
 		const JsonValue gj =
 			resp_json(post(s.port, "/api/generate",
-			               R"({"prompt":"hello","stream":false,"think":false})"));
+		                       R"({"prompt":"hello","stream":false,"think":false})"));
 		CHECK(gj.is_object() && !has(json_stringify(gj), "<think>") && !gj.find("thinking"),
 		      "generate think:false: " + json_stringify(gj));
 		CHECK(is_ollama_error(post(s.port, "/api/chat", base + R"(,"think":"extreme"})"),
@@ -815,7 +815,7 @@ void test_ollama_think_control(const fs::path &tmp)
 		      "the thinking budget forces </think> after one token: " + json_stringify(j));
 		const Ndjson st = read_ndjson(
 			post(s.port, "/api/chat",
-			     R"({"messages":[{"role":"user","content":"hello"}],"think":true})"),
+		             R"({"messages":[{"role":"user","content":"hello"}],"think":true})"),
 			true);
 		CHECK(st.ok && st.thinking == "a" && st.content == "hi",
 		      "streamed budget: " + st.why + " '" + st.thinking + "' '" + st.content + "'");
@@ -832,7 +832,7 @@ void test_ollama_think_control(const fs::path &tmp)
 		      "strict server");
 		const std::string r =
 			post(s.port, "/api/chat",
-			     R"({"messages":[{"role":"user","content":"hello"}],"stream":false})");
+		             R"({"messages":[{"role":"user","content":"hello"}],"stream":false})");
 		const JsonValue j = resp_json(r);
 		CHECK(has(r, "200 OK") && j.is_object() && !has(http_body(r), "<think>") &&
 		              !j.find("message")->find("thinking"),
@@ -882,7 +882,7 @@ void test_ollama_tools(const fs::path &tmp)
 	/* tools on /api/generate do not exist; a malformed tool is a 400 envelope */
 	CHECK(is_ollama_error(
 		      post(s.port, "/api/chat",
-		           R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"bad name"}}]})"),
+	                   R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"bad name"}}]})"),
 		      "400 Bad Request", "name"),
 	      "invalid tool");
 	std::printf("[PASS] ollama_tools (object arguments, stream == non-stream, tool history, "
@@ -932,8 +932,8 @@ void test_ollama_format(const fs::path &tmp)
 
 	CHECK(is_ollama_error(
 		      post(s.port, "/api/chat",
-		           "{" + msgs +
-		                   R"(,"format":{"type":"array","uniqueItems":true},"stream":false})"),
+	                   "{" + msgs +
+	                           R"(,"format":{"type":"array","uniqueItems":true},"stream":false})"),
 		      "400 Bad Request", "uniqueItems"),
 	      "an unsupported schema is a 400 envelope");
 	std::printf("[PASS] ollama_format (JSON Schema, json, generate, streamed == non-streamed, "
@@ -965,7 +965,7 @@ void test_ollama_options_wire(const fs::path &tmp)
 	/* a stop sequence ends the reply early and is not part of it */
 	const JsonValue stp = resp_json(
 		post(s.port, "/api/generate",
-		     R"({"prompt":"x","stream":false,"think":false,"options":{"stop":["r"]}})"));
+	             R"({"prompt":"x","stream":false,"think":false,"options":{"stop":["r"]}})"));
 	CHECK(stp.is_object() && str_is(stp.find("response"), "wo") &&
 	              str_is(stp.find("done_reason"), "stop"),
 	      "stop sequence: " + json_stringify(stp));
@@ -1192,13 +1192,13 @@ void test_ollama_auth_and_limits(const fs::path &tmp)
 	/* DNS-rebinding guard and cross-site POST guard use the same envelope */
 	CHECK(is_ollama_error(
 		      http_request(port,
-		                   "GET /api/tags HTTP/1.1\r\nHost: evil.example\r\nAuthorization: "
-		                   "Bearer s3cret-key\r\n\r\n"),
+	                           "GET /api/tags HTTP/1.1\r\nHost: evil.example\r\nAuthorization: "
+	                           "Bearer s3cret-key\r\n\r\n"),
 		      "403", "Host"),
 	      "non-loopback Host");
 	CHECK(is_ollama_error(
 		      post(port, "/api/chat", chat,
-		           "Authorization: Bearer s3cret-key\r\nOrigin: https://evil.example\r\n"),
+	                   "Authorization: Bearer s3cret-key\r\nOrigin: https://evil.example\r\n"),
 		      "403"),
 	      "cross-origin POST");
 	/* oversized bodies are 413 envelopes */
@@ -1229,14 +1229,14 @@ void test_ollama_cors_and_disconnect(const fs::path &tmp)
 		const std::string m = get(port, "/metrics");
 		const std::string key = "\ncinder_serve_active_requests ";
 		const size_t p = m.find(key);
-		return p == std::string::npos
-			       ? -1
-			       : std::strtol(m.c_str() + p + key.size(), nullptr, 10);
+		if (p == std::string::npos)
+			return -1;
+		return std::strtol(m.c_str() + p + key.size(), nullptr, 10);
 	};
 	for (int i = 0; i < 3; i++) {
 		int fd = ::socket(AF_INET, SOCK_STREAM, 0);
 		CHECK(fd >= 0, "socket");
-		struct sockaddr_in sa{};
+		struct sockaddr_in sa = {};
 		sa.sin_family = AF_INET;
 		sa.sin_port = htons(port);
 		inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
