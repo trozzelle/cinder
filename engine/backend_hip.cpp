@@ -1370,6 +1370,18 @@ public:
 			}
 		}
 
+		/* MRoPE axis LUT: also on shards without full-attention layers, so set_mrope_positions() accepts them. */
+		if (!experts_only_ && !cfg_.uses_mla() && !cfg_.is_inkling2() && cfg_.has_mrope()) {
+			const uint32_t rdim = (cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
+			if (rdim >= 2u) {
+				std::vector<uint8_t> lut;
+				vision_build_mrope_axis_lut(cfg_.mrope, rdim, lut);
+				rc = upload_raw_dev_rc(lut.data(), lut.size(), mrope_axis_lut_buf_);
+				if (rc != 0)
+					goto fail;
+			}
+		}
+
 		/* Generalized RoPE (None / Linear / Llama 3 / YaRN) inverse-frequency tables, shared with CpuRefBackend. */
 		if (!experts_only_ && !cfg_.uses_mla() && !cfg_.is_inkling2() &&
 		    (has_any_full_ || (mtp_.loaded && mtp_.layer.kind == LayerKind::FullAttention))) {
@@ -1382,13 +1394,6 @@ public:
 				rc = upload_raw_dev_rc(tbl.data(), tbl.size() * sizeof(float), d_rope_inv_freq_);
 				if (rc != 0)
 					goto fail;
-				if (cfg_.has_mrope()) {
-					std::vector<uint8_t> lut;
-					vision_build_mrope_axis_lut(cfg_.mrope, rdim, lut);
-					rc = upload_raw_dev_rc(lut.data(), lut.size(), mrope_axis_lut_buf_);
-					if (rc != 0)
-						goto fail;
-				}
 				if (cfg_.rope_theta_local > 0.0f) {
 					float local_ms = 1.0f;
 					rc = compute_rope_inv_freq(rdim, cfg_.rope_theta_local, RopeScalingParams{}, tbl, local_ms);
@@ -2589,8 +2594,11 @@ public:
 					       uint32_t restore_seq_len = 0u,
 					       uint32_t skip_kv_blocks = 0u) override
 	{
-		return state_coord_.restore_state_snapshot_prefix_slot(
+		const int rc = state_coord_.restore_state_snapshot_prefix_slot(
 			slot_id, snap, restore_seq_len, skip_kv_blocks, *this);
+		if (rc == 0)
+			set_slot_mrope_delta(slot_id, snap.mrope_delta);
+		return rc;
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -2609,11 +2617,23 @@ public:
 					   bool wire_f32,
 					   uint32_t *out_remote_active) override
 	{
-		return run_layer_split_moe_begin_impl(layer, slot_id, pos, n_tokens,
-						      nullptr,
-						      remote_exp_start, remote_exp_end,
-						      shared, in_offset, route_offset,
-						      wire_f32, out_remote_active);
+		/* Pending multimodal inputs must match this chunk; any error drops them. */
+		int rc = 0;
+		if (pending_mrope_tokens_ != 0u && pending_mrope_tokens_ != n_tokens)
+			rc = -EINVAL;
+		for (const auto &ds : pending_deepstack_) {
+			if (ds.second.n_tokens > n_tokens)
+				rc = -EINVAL;
+		}
+		if (rc == 0)
+			rc = run_layer_split_moe_begin_impl(layer, slot_id, pos, n_tokens,
+							    nullptr,
+							    remote_exp_start, remote_exp_end,
+							    shared, in_offset, route_offset,
+							    wire_f32, out_remote_active);
+		if (rc != 0)
+			clear_pending_multimodal();
+		return rc;
 	}
 
 	int run_layer_split_moe_begin_batched(uint32_t layer,
@@ -2629,6 +2649,8 @@ public:
 	{
 		if (out_remote_active)
 			*out_remote_active = 0u;
+		/* Multimodal inputs are single-slot only; never leak them into a batched step. */
+		clear_pending_multimodal();
 		if (n_items == 0u)
 			return 0;
 		if (!items)
@@ -2860,6 +2882,17 @@ public:
 				       bool has_remote,
 				       bool wire_f32) override
 	{
+		/* Multimodal inputs end with the last layer of the range or with any error. */
+		struct MmFinishGuard {
+			HipBackend *self;
+			uint32_t    layer;
+			bool        ok = false;
+			~MmFinishGuard()
+			{
+				if (!ok || layer + 1u >= self->layer_end_)
+					self->clear_pending_multimodal();
+			}
+		} mm_guard{this, layer};
 		if (experts_only_ || n_tokens == 0u)
 			return -EINVAL;
 		if (layer < layer_start_ || layer >= layer_end_)
@@ -2929,6 +2962,8 @@ public:
 		}
 
 		int rc = run_post_ffn_residual(lw, n_tokens, proj_buf_);
+		if (rc == 0 && !pending_deepstack_.empty())
+			rc = apply_deepstack(layer, n_tokens);
 		if (rc == 0) {
 			rc = scope_apply_steering(layer, split_pos_,
 						  split_batched_ ? split_batch_items_.data() : nullptr,
@@ -2950,6 +2985,7 @@ public:
 			split_batched_ = false;
 			split_pos_ = 0u;
 			split_batch_items_.clear();
+			mm_guard.ok = true;
 		}
 		return rc;
 	}
@@ -4860,7 +4896,7 @@ private:
 			}
 			if (rc != 0)
 				break;
-			if (!pending_deepstack_.empty()) {
+			if (!capture_scope && !pending_deepstack_.empty()) {
 				rc = apply_deepstack(l, n_tokens);
 				if (rc != 0)
 					break;
@@ -9645,6 +9681,12 @@ private:
 					 batch_slots, batch_positions, false, ind, &scope_ctx);
 		if (rc != 0)
 			return rc;
+		/* DeepStack lands before steering and capture, so they observe the post-DeepStack residual. */
+		if (!pending_deepstack_.empty()) {
+			rc = apply_deepstack(layer, n_tokens);
+			if (rc != 0)
+				return rc;
+		}
 		rc = scope_apply_steering_positions(layer, pos, batch_positions, n_tokens, batched);
 		if (rc != 0)
 			return rc;
@@ -10008,6 +10050,8 @@ private:
 	void reset_slot_non_kv(uint32_t slot_id, bool do_sync) override
 	{
 		(void)bind_thread();
+		if (slot_id < slot_mrope_delta_.size())
+			slot_mrope_delta_[slot_id] = 0;
 		for (auto &st : states_)
 			reset_layer_state_slot(st, slot_id);
 		if (slot_id == 0u && mtp_.loaded)

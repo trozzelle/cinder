@@ -7,7 +7,8 @@
  * row counts, so a Qwen3-VL grid such as 14 x 18 = 252 patches needs no padding:
  *
  *   vision_gemm_f16          C[M, N] = A[M, K] (FP32) x B[N, K]^T (FP16 weights) (+ bias[N]); the shared
- *                            64 x 64 x 32 WMMA driver of hip_wmma.hip with FP32 accumulation
+ *                            64 x 64 x 32 WMMA driver of hip_wmma.hip; both operands are staged as FP16
+ *                            (the FP32 activations are converted on load) with FP32 accumulation
  *   vision_layernorm         per-row LayerNorm (optional weight / bias)
  *   vision_rmsnorm           per-row RMSNorm (optional weight, optional Gemma `1 + weight`)
  *   vision_rope_2d           2D rotary embedding of the Q and K slices of a fused [N, 3 * D] QKV buffer;

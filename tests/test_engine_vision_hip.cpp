@@ -584,6 +584,44 @@ static void mock_vision_case(const MockCtx &mc, VisionCase &c)
 	}
 }
 
+/* SigLIP projector RMSNorm offset flag and vision_feature_layer block count reach the device kernels. */
+static void mock_siglip_variants(const MockCtx &mc)
+{
+	std::printf("[mock] HipVisionBackend siglip soft_emb_norm_offset / vision_feature_layer\n");
+	mock_hip_state *s = mc.get_state();
+	struct Variant {
+		bool    offset_applied;
+		int32_t feature_layer;
+		int     blocks;
+		int     add_one;
+	};
+	for (const Variant v : {Variant{false, -1, 2, 1}, Variant{true, -1, 2, 0}, Variant{false, -2, 1, 1},
+				Variant{true, -2, 1, 0}, Variant{false, 1, 1, 1}}) {
+		auto c = make_siglip_case();
+		c->vc.soft_emb_norm_offset_applied = v.offset_applied;
+		c->vc.vision_feature_layer         = v.feature_layer;
+		std::string err;
+		auto        cpu = create_cpu_vision_backend();
+		REQUIRE(cpu->load(c->st, c->vc, &err) == 0);
+		VisionOutput ref;
+		REQUIRE(cpu->encode(c->prep, ref, &err) == 0);
+
+		mc.reset_state();
+		mc.set_signature("vision_rmsnorm", "pppuufu");
+		auto hip = create_hip_vision_backend();
+		REQUIRE(hip->load(c->st, c->vc, &err) == 0);
+		s->launch_log_count = 0;
+		VisionOutput out;
+		REQUIRE(hip->encode(c->prep, out, &err) == 0);
+		CHECK_EQ(count_launches(s, "vision_flash_attn_bidir"), v.blocks);
+		const int r = first_launch(s, "vision_rmsnorm");
+		REQUIRE(r >= 0);
+		CHECK_EQ(s->launch_log[r].n_args, 7);
+		CHECK_EQ(s->launch_log[r].args[6], static_cast<unsigned long long>(v.add_one));
+		CHECK(out.embeddings.size() == ref.embeddings.size());
+	}
+}
+
 static void test_mock_vision(const MockCtx &mc)
 {
 	::setenv("CINDER_HIP_LIB", mc.path.c_str(), 1);
@@ -597,6 +635,7 @@ static void test_mock_vision(const MockCtx &mc)
 	mock_vision_case(mc, *qwen);
 	mock_vision_case(mc, *pixtral);
 	mock_vision_case(mc, *siglip);
+	mock_siglip_variants(mc);
 
 	/* Missing code object / runtime library are reported, not fatal. */
 	{
@@ -919,6 +958,11 @@ static void mock_hipbackend_eager(const MockCtx &mc, const std::string &hsaco)
 		CHECK_EQ(hip->slot_mrope_delta(1u), -5);
 		REQUIRE(hip->restore_state_snapshot_slot(0u, snap, 4u) == 0);
 		CHECK_EQ(hip->slot_mrope_delta(0u), -3);
+		/* The prefix restore keeps the delta too. */
+		hip->reset_slot(0u);
+		CHECK_EQ(hip->slot_mrope_delta(0u), 0);
+		REQUIRE(hip->restore_state_snapshot_prefix_slot(0u, snap, 4u) == 0);
+		CHECK_EQ(hip->slot_mrope_delta(0u), -3);
 		hip->reset_state();
 		CHECK_EQ(hip->slot_mrope_delta(0u), 0);
 		CHECK_EQ(hip->slot_mrope_delta(1u), 0);
@@ -936,6 +980,106 @@ static void mock_hipbackend_eager(const MockCtx &mc, const std::string &hsaco)
 		REQUIRE(hip->inject_token_embeddings(8u, P.rows.data(), P.emb.data(), 4u) == 0);
 		s->launch_log_count = 0;
 		REQUIRE(hip->run_layer_range_slot(0u, mm::kLayers, 0u, 0u, 8u) == 0);
+		CHECK_EQ(count_launches(s, "rope_apply_mrope"), 0);
+	}
+	CHECK_EQ(s->active_allocs, 0);
+}
+
+/* A shard holding only the DeltaNet layer of a hybrid MRoPE model has no full-attention layer, yet must accept
+ * MRoPE coordinates (and drop them after the chunk) like CpuRefBackend. */
+static std::unique_ptr<SyntheticStore> make_deltanet_mrope_llm()
+{
+	auto st = std::make_unique<SyntheticStore>();
+	ModelConfig &cfg = st->model_cfg;
+	const uint32_t d = 32u, d_ff = 64u, nh = 2u, nkv = 2u, hd = 16u, vocab = 16u;
+	const uint32_t kh = 2u, vh = 4u, kd = 8u, vd = 8u, conv_k = 4u;
+	const uint32_t inner = vh * vd, qkv_dim = 2u * kh * kd + inner;
+	cfg.arch                   = ArchKind::Qwen35;
+	cfg.arch_name              = "qwen35";
+	cfg.vocab_size             = vocab;
+	cfg.n_layers               = 2u;
+	cfg.d_model                = d;
+	cfg.d_ff                   = d_ff;
+	cfg.n_heads                = nh;
+	cfg.n_kv_heads             = nkv;
+	cfg.head_dim               = hd;
+	cfg.rotary_dim             = hd;
+	cfg.max_seq_len            = 64u;
+	cfg.rope_theta             = 10000.0f;
+	cfg.rope_neox              = true;
+	cfg.full_attention_interval = 2u;
+	cfg.layer_kinds            = {LayerKind::LinearAttention, LayerKind::FullAttention};
+	cfg.ssm_conv_kernel        = conv_k;
+	cfg.ssm_key_heads          = kh;
+	cfg.ssm_val_heads          = vh;
+	cfg.ssm_key_dim            = kd;
+	cfg.ssm_val_dim            = vd;
+	cfg.ssm_qkv_dim            = qkv_dim;
+	cfg.ssm_inner_dim          = inner;
+	cfg.mrope.enabled          = true;
+	cfg.mrope.interleaved      = true;
+	cfg.mrope.section[0]       = 4u;
+	cfg.mrope.section[1]       = 2u;
+	cfg.mrope.section[2]       = 2u;
+	uint32_t seed = 1200u;
+	auto add = [&](const std::string &n, std::vector<uint64_t> dims, float sc = 0.05f) {
+		size_t cnt = 1u;
+		for (uint64_t x : dims)
+			cnt *= x;
+		st->add_f32(n, std::move(dims), det_weights(cnt, seed++, sc));
+	};
+	add("token_embd.weight", {d, vocab}, 0.5f);
+	add("output_norm.weight", {d});
+	add("output.weight", {d, vocab});
+	add("blk.0.attn_norm.weight", {d});
+	add("blk.0.post_attention_norm.weight", {d});
+	add("blk.0.attn_qkv.weight", {d, qkv_dim});
+	add("blk.0.attn_gate.weight", {d, inner});
+	add("blk.0.ssm_alpha.weight", {d, vh});
+	add("blk.0.ssm_beta.weight", {d, vh});
+	add("blk.0.ssm_dt.bias", {vh});
+	add("blk.0.ssm_a", {vh});
+	add("blk.0.ssm_conv1d.weight", {conv_k, qkv_dim});
+	add("blk.0.ssm_norm.weight", {vd});
+	add("blk.0.ssm_out.weight", {inner, d});
+	add("blk.0.ffn_gate.weight", {d, d_ff});
+	add("blk.0.ffn_up.weight", {d, d_ff});
+	add("blk.0.ffn_down.weight", {d_ff, d});
+	add("blk.1.attn_norm.weight", {d});
+	add("blk.1.post_attention_norm.weight", {d});
+	add("blk.1.attn_q.weight", {d, 2u * nh * hd});
+	add("blk.1.attn_k.weight", {d, nkv * hd});
+	add("blk.1.attn_v.weight", {d, nkv * hd});
+	add("blk.1.attn_output.weight", {nh * hd, d});
+	add("blk.1.attn_q_norm.weight", {hd});
+	add("blk.1.attn_k_norm.weight", {hd});
+	add("blk.1.ffn_gate.weight", {d, d_ff});
+	add("blk.1.ffn_up.weight", {d, d_ff});
+	add("blk.1.ffn_down.weight", {d_ff, d});
+	return st;
+}
+
+static void mock_hipbackend_deltanet_shard(const MockCtx &mc, const std::string &hsaco)
+{
+	std::printf("[mock] HipBackend DeltaNet-only shard set_mrope_positions\n");
+	mock_hip_state *s = mc.get_state();
+	ScopedGraphEnv graphs_off("1");
+	mc.reset_state();
+	auto st = make_deltanet_mrope_llm();
+	{
+		auto hip = create_hip_backend(mc.path, hsaco);
+		REQUIRE(hip != nullptr);
+		/* Layer range [0, 1): the DeltaNet layer alone. */
+		REQUIRE(hip->load_model(*st, st->model_cfg, 0u, 1u, true, true) == 0);
+		REQUIRE(hip->alloc_state(64u) == 0);
+		const int32_t pos[12] = {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3};
+		const int32_t toks[4] = {1, 2, 3, 4};
+		CHECK(hip->set_mrope_positions(nullptr, 4u) == -EINVAL);
+		REQUIRE(hip->set_mrope_positions(pos, 4u) == 0);
+		REQUIRE(hip->embed_tokens(toks, 4u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, 1u, 0u, 0u, 2u) == -EINVAL); /* coordinates cover 4 tokens, not 2 */
+		REQUIRE(hip->set_mrope_positions(pos, 4u) == 0);
+		REQUIRE(hip->run_layer_range_slot(0u, 1u, 0u, 0u, 4u) == 0);
 		CHECK_EQ(count_launches(s, "rope_apply_mrope"), 0);
 	}
 	CHECK_EQ(s->active_allocs, 0);
@@ -1055,6 +1199,7 @@ static void test_mock_hipbackend(const MockCtx &mc)
 	mc.set_signature("inject_hidden_rows", "pppuuu");
 	mc.set_signature("add_hidden_rows", "pppuuu");
 	mock_hipbackend_eager(mc, hsaco);
+	mock_hipbackend_deltanet_shard(mc, hsaco);
 	mock_hipbackend_graph(mc, hsaco);
 	::unlink(hsaco.c_str());
 }

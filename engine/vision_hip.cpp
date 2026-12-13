@@ -6,8 +6,8 @@
  * CINDER_HIP_LIB / CINDER_HSACO first, then the executable-relative and macrdna locations), uploads the
  * canonical vision.* weights once (linear matrices as FP16, biases / norms / tables as FP32), and runs the
  * forward pass on an owned stream with the vision_* kernels of engine/kernels/vision_ops.hip. The math
- * follows CpuVisionBackend (engine/vision_cpu.cpp) op for op; only the matrix products run on FP16 weights
- * with FP32 accumulation.
+ * follows CpuVisionBackend (engine/vision_cpu.cpp) op for op; only the matrix products differ: the WMMA
+ * GEMM stages both the FP16 weights and the FP32 activations (converted to FP16 in LDS) and accumulates in FP32.
  *
  * Scratch activations are sized to the patch count of each image and kept for reuse; load() / unload() and
  * the destructor release every device allocation, the module, the event and the stream.
@@ -865,7 +865,15 @@ private:
 			return fail(err, rc, "kernel launch failed");
 
 		const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
-		for (uint32_t L = 0u; rc == 0 && L < cfg.depth; L++) {
+		/* HF hidden_states[vision_feature_layer]: index 0 is the embeddings, depth the last block (same as CPU). */
+		uint32_t effective_depth = cfg.depth;
+		if (cfg.vision_feature_layer < -1) {
+			const int64_t e = static_cast<int64_t>(cfg.depth) + 1 + cfg.vision_feature_layer;
+			effective_depth = static_cast<uint32_t>(std::clamp<int64_t>(e, 1, cfg.depth));
+		} else if (cfg.vision_feature_layer >= 1) {
+			effective_depth = std::min<uint32_t>(cfg.depth, static_cast<uint32_t>(cfg.vision_feature_layer));
+		}
+		for (uint32_t L = 0u; rc == 0 && L < effective_depth; L++) {
 			const DevBlock &b = blocks_[L];
 			rc = norm(x, b.ln1_w, b.ln1_b, tmp, Nu, Du);
 			if (rc == 0)
@@ -960,7 +968,8 @@ private:
 			if (rc == 0)
 				rc = launch(fn_.rmsnorm, static_cast<uint32_t>(out_rows), 1u, 256u,
 					    static_cast<const void *>(tmp), static_cast<const void *>(soft_emb_norm_w_.p),
-					    h(scratch_.proj), static_cast<uint32_t>(out_rows), Du, cfg.norm_eps, 1u);
+					    h(scratch_.proj), static_cast<uint32_t>(out_rows), Du, cfg.norm_eps,
+					    cfg.soft_emb_norm_offset_applied ? 0u : 1u);
 			if (rc == 0)
 				rc = gemm(h(scratch_.proj), input_proj_, DevVec{}, out_dev, static_cast<uint32_t>(out_rows));
 			out.grid_h = g.grid_h / pool_k;
