@@ -93,7 +93,7 @@ cinder serve --router --port 18080
 
 ## Use the API
 
-`cinder serve` exposes OpenAI Chat Completions (`/v1/chat/completions`), Completions (`/v1/completions`), Embeddings (`/v1/embeddings`), Responses (`/v1/responses`), Models (`/v1/models`), Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`), Ollama (`/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/ps`, `/api/show`, `/api/version`), tokenizer utilities (`/tokenize`, `/detokenize`), plus `/health`, `/v1/status`, and Prometheus `/metrics`.
+`cinder serve` exposes OpenAI Chat Completions (`/v1/chat/completions`), Completions (`/v1/completions`), Embeddings (`/v1/embeddings`), Reranking (`/v1/rerank`, `/rerank`), Responses (`/v1/responses`), Models (`/v1/models`), Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`), Ollama (`/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/ps`, `/api/show`, `/api/version`), tokenizer utilities (`/tokenize`, `/detokenize`), plus `/health`, `/v1/status`, and Prometheus `/metrics`.
 
 ```sh
 curl http://127.0.0.1:18080/v1/chat/completions \
@@ -103,7 +103,7 @@ curl http://127.0.0.1:18080/v1/chat/completions \
   }'
 ```
 
-Point any OpenAI-, Anthropic-, or Ollama-compatible client or coding agent at `http://127.0.0.1:18080`. The server supports SSE and NDJSON streaming with prefill keep-alives, `<think>` reasoning extraction with enforced token budgets, extended samplers (`min_p`, `typical_p`, `repeat_penalty`, `XTC`, `DRY`), continuous batching (up to 16 slots), paged quantized KV cache with Copy-on-Write prefix sharing, and grammar-constrained tool calling and JSON Schema structured outputs.
+Point any OpenAI-, Anthropic-, Cohere/Jina rerank-, or Ollama-compatible client or coding agent at `http://127.0.0.1:18080`. The server supports dedicated embedding and reranker families (BERT, XLM-RoBERTa/BGE-M3, ModernBERT, EmbeddingGemma, Qwen3-Embedding, and Qwen3-Reranker with auto-Metal router co-residency), SSE and NDJSON streaming with prefill keep-alives, `<think>` reasoning extraction with enforced token budgets, extended samplers (`min_p`, `typical_p`, `repeat_penalty`, `XTC`, `DRY`), continuous batching (up to 16 slots), paged quantized KV cache with Copy-on-Write prefix sharing, and grammar-constrained tool calling and JSON Schema structured outputs.
 
 The server listens on localhost without authentication by default. For LAN access, set `CINDER_API_KEY` (or `--api-key`) and configure `--cors-origin` as needed. See [docs/SERVER.md](docs/SERVER.md) for endpoints, auth/CORS, schema limits, and `llama-swap` configuration.
 
