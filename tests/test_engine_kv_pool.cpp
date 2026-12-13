@@ -1173,12 +1173,28 @@ void test_state_snapshot_prefix_slice_restore()
 		CHECK(max_abs_diff(lg_ref, lg_peer) == 0.0f,
 		      "cross-backend prefix-slice restore matches exact restore bit-for-bit");
 
-		/* Verify part_be [0, 1) hidden output matches full_ref layer 0 -> layer 1 handoff */
-		ScopedSharedBuf hbuf;
-		CHECK(hbuf.init(64u * 1024u), "hbuf");
+		/* Verify part_be [0, 1) hidden output matches full_ref layer 0 bit-for-bit */
+		ScopedSharedBuf hbuf_part, hbuf_ref;
+		CHECK(hbuf_part.init(64u * 1024u) && hbuf_ref.init(64u * 1024u), "hbuf");
+		auto ref_l0 = create_cpu_backend();
+		CHECK(ref_l0->load_model(gguf, cfg, 0u, 2u, true, true) == 0 &&
+		      ref_l0->alloc_state_paged(kv_cfg) == 0 &&
+		      ref_l0->restore_state_snapshot_slot(0u, full_snap, 20u, 0u) == 0, "ref_l0 exact restore");
 		CHECK(part_be->embed_tokens(&next_tok, 1u) == 0 &&
 		      part_be->run_layer_range_slot(0u, 1u, 0u, 20u, 1u) == 0 &&
-		      part_be->write_hidden_to_shared(hbuf.buf(), 0u, 1u, true) == 0, "part_be layer 0");
+		      part_be->write_hidden_to_shared(hbuf_part.buf(), 0u, 1u, true) == 0, "part_be layer 0");
+		CHECK(ref_l0->embed_tokens(&next_tok, 1u) == 0 &&
+		      ref_l0->run_layer_range_slot(0u, 1u, 0u, 20u, 1u) == 0 &&
+		      ref_l0->write_hidden_to_shared(hbuf_ref.buf(), 0u, 1u, true) == 0, "ref_l0 layer 0");
+		struct macrdna_metal_buf_info ip{}, ir{};
+		CHECK(macrdna_metal_buf_get_info(hbuf_part.buf(), &ip) == 0 && ip.cpu_ptr != nullptr &&
+		      macrdna_metal_buf_get_info(hbuf_ref.buf(), &ir) == 0 && ir.cpu_ptr != nullptr, "hbuf info");
+		const float *hp = static_cast<const float *>(ip.cpu_ptr);
+		const float *hr = static_cast<const float *>(ir.cpu_ptr);
+		std::vector<float> v_part(hp, hp + cfg.residual_dim());
+		std::vector<float> v_ref(hr, hr + cfg.residual_dim());
+		CHECK(max_abs_diff(v_part, v_ref) == 0.0f,
+		      "part_be [0, 1) hidden output matches full_ref layer 0 bit-for-bit");
 		/* Also verify negative checks: non-zero layer_start rejected, truncated payload rejected */
 		CHECK(tail_be->restore_state_snapshot_prefix_slot(0u, xbe_snap, 20u, 0u) == -EINVAL,
 		      "non-zero layer_start backend rejected by prefix-slice restore");
@@ -1226,6 +1242,24 @@ void test_state_snapshot_prefix_slice_restore()
 		      "pin block 0 on part_l");
 		CHECK(part_l->restore_state_snapshot_prefix_slot(0u, lsnap, 20u, 1u) == 0,
 		      "prefix-slice restore with skip_kv_blocks=1");
+		/* Verify part_l layer-0 hidden output after skip_kv_blocks=1 restore matches full_l bit-for-bit */
+		ScopedSharedBuf lbuf_part, lbuf_ref;
+		CHECK(lbuf_part.init(64u * 1024u) && lbuf_ref.init(64u * 1024u), "lbuf");
+		CHECK(part_l->embed_tokens(&next_tok, 1u) == 0 &&
+		      part_l->run_layer_range_slot(0u, 1u, 0u, 20u, 1u) == 0 &&
+		      part_l->write_hidden_to_shared(lbuf_part.buf(), 0u, 1u, true) == 0, "part_l step");
+		CHECK(full_l->embed_tokens(&next_tok, 1u) == 0 &&
+		      full_l->run_layer_range_slot(0u, 1u, 0u, 20u, 1u) == 0 &&
+		      full_l->write_hidden_to_shared(lbuf_ref.buf(), 0u, 1u, true) == 0, "full_l step");
+		struct macrdna_metal_buf_info ilp{}, ilr{};
+		CHECK(macrdna_metal_buf_get_info(lbuf_part.buf(), &ilp) == 0 && ilp.cpu_ptr != nullptr &&
+		      macrdna_metal_buf_get_info(lbuf_ref.buf(), &ilr) == 0 && ilr.cpu_ptr != nullptr, "lbuf info");
+		const float *lp = static_cast<const float *>(ilp.cpu_ptr);
+		const float *lr = static_cast<const float *>(ilr.cpu_ptr);
+		std::vector<float> vl_part(lp, lp + cfg_l.residual_dim());
+		std::vector<float> vl_ref(lr, lr + cfg_l.residual_dim());
+		CHECK(max_abs_diff(vl_part, vl_ref) == 0.0f,
+		      "pure-KV skip_kv_blocks=1 prefix-slice restore matches full_l bit-for-bit");
 	}
 
 	std::printf("[PASS] test_state_snapshot_prefix_slice_restore (v2/v3 cross-backend + skip_kv_blocks)\n");

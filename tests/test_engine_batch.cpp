@@ -4982,6 +4982,72 @@ void test_prefill_decode_prefix_cache_and_short_bypass()
 		std::filesystem::remove_all(cache_dir, ec);
 	}
 
+	/* 4. Scope-isolated steered checkpointed request in PrefillDecode must neither reuse nor pollute primary CoW */
+	{
+		ScopedTempFile tmp_q3(write_tiny_model(ArchKind::Qwen3, 42425u));
+		std::string err;
+		std::vector<int32_t> p(40u);
+		for (size_t i = 0; i < p.size(); i++)
+			p[i] = static_cast<int32_t>(3u + (i * 5u + 1u) % 36u);
+
+		auto plan = std::make_shared<scope::ScopePlan>();
+		plan->steer_signature = 0xCAFEBABEu;
+		scope::SteerOp op{};
+		op.layer = 0u;
+		op.add_vec.assign(64u, 3.5f); /* d_model = 4 * 16 = 64 */
+		plan->steer_ops.push_back(std::move(op));
+
+		EngineOptions ro{};
+		ro.mode = ExecMode::SingleCpu;
+		ro.model_path = tmp_q3.path();
+		ro.context_len = 128u;
+		ro.prefill_chunk = 32u;
+		ro.temperature = 0.0f;
+		ro.prefix_cache_slots = 0u;
+		DualGpuEngine re;
+		CHECK(re.init(ro, &err) == 0, err.c_str());
+		RunStats ref_plain{}, ref_steered{};
+		CHECK(re.generate(p, 4u, ref_plain, nullptr, &err) == 0, err.c_str());
+		GenerateRequest sreq{};
+		sreq.prompt_ids            = p;
+		sreq.max_tokens            = 4u;
+		sreq.prefix_checkpoint_pos = 16u;
+		sreq.scope_plan            = plan;
+		CHECK(re.generate(sreq, ref_steered, nullptr, &err) == 0, err.c_str());
+		CHECK(ref_steered.generated_ids != ref_plain.generated_ids,
+		      "steering dose must perturb reference output to prove isolation");
+
+		EngineOptions opts{};
+		opts.mode                 = ExecMode::PrefillDecode;
+		opts.model_path           = tmp_q3.path();
+		opts.prefill_gpu          = GpuChoice::Cpu;
+		opts.decode_gpu           = GpuChoice::Cpu;
+		opts.context_len          = 128u;
+		opts.prefill_chunk        = 32u;
+		opts.temperature          = 0.0f;
+		opts.prefix_cache_slots   = 4u;
+		opts.prefix_cache_mb      = 64u;
+		opts.pd_min_prompt_tokens = 20u; /* segment 1 [0,16) local on secondary_, segment 2 [16,40) offloaded */
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+
+		/* First: steered checkpointed request on cold primary -> must match steered ref & not pollute primary CoW */
+		RunStats st_steered1{}, st_plain{}, st_steered2{};
+		CHECK(eng.generate(sreq, st_steered1, nullptr, &err) == 0, err.c_str());
+		CHECK(st_steered1.generated_ids == ref_steered.generated_ids,
+		      "PD steered checkpointed request (cold) must match steered SingleCpu");
+
+		/* Second: plain request on same prompt -> must match plain ref (not corrupted by steered blocks!) */
+		CHECK(eng.generate(p, 4u, st_plain, nullptr, &err) == 0, err.c_str());
+		CHECK(st_plain.generated_ids == ref_plain.generated_ids,
+		      "PD plain request after steered request must match unsteered SingleCpu");
+
+		/* Third: steered checkpointed request with warm unsteered primary CoW -> must NOT pin unsteered blocks */
+		CHECK(eng.generate(sreq, st_steered2, nullptr, &err) == 0, err.c_str());
+		CHECK(st_steered2.generated_ids == ref_steered.generated_ids,
+		      "PD steered checkpointed request (warm) must match steered SingleCpu");
+	}
+
 	std::printf("[PASS] test_prefill_decode_prefix_cache_and_short_bypass\n");
 }
 

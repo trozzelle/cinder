@@ -2965,23 +2965,26 @@ int DualGpuEngine::ExecState::prepare_primary_prefix_from_secondary(SlotCtx &slo
 
 	const auto &prompt_ids = slot.item.req.prompt_ids;
 	const bool is_hybrid   = is_slot_hybrid(/*solo_spec=*/false);
+	const bool isolate     = (slot.item.req.scope_plan &&
+				  slot.item.req.scope_plan->isolates_prefix_cache());
 	const bool pri_has_kv  = (eng_.primary_->kv_pool_stats().total_blocks > 0u);
+	const bool share_cow   = pri_has_kv && !isolate;
 	const uint32_t full_limit = cached_len & ~(kKvBlockSize - 1u);
 	uint32_t pri_cow = 0u;
-	if (pri_has_kv && full_limit > 0u)
+	if (share_cow && full_limit > 0u)
 		(void)eng_.primary_->match_and_pin_prefix_blocks(0u, prompt_ids.data(), full_limit, pri_cow);
 
 	/* Fast path (a): pure-KV and primary_ already has all [0, cached_len) blocks in VRAM CoW */
-	if (!is_hybrid && pri_cow == cached_len)
+	if (!is_hybrid && share_cow && pri_cow == cached_len)
 		return 0;
 
 	/* Fast path (b): restore [0, k_layers) directly from matched RAM/SSD snapshot (zero extra copy) */
-	if (slot.pd_prefix_entry && slot.pd_prefix_entry->primary_snap.seq_len >= cached_len) {
+	if (!isolate && slot.pd_prefix_entry && slot.pd_prefix_entry->primary_snap.seq_len >= cached_len) {
 		rc = eng_.primary_->restore_state_snapshot_prefix_slot(
 			0u, slot.pd_prefix_entry->primary_snap, cached_len,
-			pri_has_kv ? (pri_cow >> kKvBlockShift) : 0u);
+			share_cow ? (pri_cow >> kKvBlockShift) : 0u);
 		if (rc == 0) {
-			if (pri_has_kv && full_limit > pri_cow)
+			if (share_cow && full_limit > pri_cow)
 				(void)eng_.primary_->commit_full_kv_blocks(
 					0u, prompt_ids.data(), pri_cow, full_limit - pri_cow);
 			return 0;
@@ -3003,12 +3006,12 @@ int DualGpuEngine::ExecState::prepare_primary_prefix_from_secondary(SlotCtx &slo
 			rc = eng_.primary_->bind_thread();
 		if (rc == 0)
 			rc = eng_.primary_->restore_state_snapshot_prefix_slot(
-				0u, tmp_snap, cached_len, pri_has_kv ? (pri_cow >> kKvBlockShift) : 0u);
+				0u, tmp_snap, cached_len, share_cow ? (pri_cow >> kKvBlockShift) : 0u);
 		if (rc != 0) {
 			set_err(err, "disagg primary hybrid prefix capture/restore failed (" + std::to_string(rc) + ")");
 			return rc;
 		}
-		if (pri_has_kv && full_limit > pri_cow)
+		if (share_cow && full_limit > pri_cow)
 			(void)eng_.primary_->commit_full_kv_blocks(
 				0u, prompt_ids.data(), pri_cow, full_limit - pri_cow);
 		return 0;
@@ -3058,7 +3061,7 @@ int DualGpuEngine::ExecState::prepare_primary_prefix_from_secondary(SlotCtx &slo
 			p += n;
 		}
 	}
-	if (pri_has_kv && full_limit > pri_cow)
+	if (share_cow && full_limit > pri_cow)
 		(void)eng_.primary_->commit_full_kv_blocks(
 			0u, prompt_ids.data(), pri_cow, full_limit - pri_cow);
 	return 0;
@@ -3764,9 +3767,10 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 					is_external && slot.speculative_eligible &&
 					slot.id == 0u && eng_.secondary_ != nullptr &&
 					solo_uncontended);
+	const uint32_t local_chunk_cap = use_pd_local ? std::min(chunk_cap, kDefaultPrefillChunk) : chunk_cap;
 	const uint32_t n = (use_pd_remote || use_ls_solo_pipe || use_spec_ext_solo)
 				   ? (target_end - p)
-				   : std::min(chunk_cap, target_end - p);
+				   : std::min(local_chunk_cap, target_end - p);
 	const bool is_last_chunk = (p + n == prompt_len);
 
 	/* Atomically reserve paged KV blocks across primary (+ secondary in LayerSplit) or secondary (disagg) */
