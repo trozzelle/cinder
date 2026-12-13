@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <random>
@@ -4316,6 +4317,387 @@ void test_auto_prefill_chunk_engine_modes(bool cpu_only)
 	std::printf("[PASS] auto prefill chunk engine modes (%s)\n", cpu_only ? "cpu" : "metal");
 }
 
+class ScopedTempDir
+{
+public:
+	explicit ScopedTempDir(std::filesystem::path p) : path_(std::move(p))
+	{
+		std::error_code ec;
+		std::filesystem::remove_all(path_, ec);
+		std::filesystem::create_directories(path_, ec);
+	}
+	~ScopedTempDir()
+	{
+		std::error_code ec;
+		if (!path_.empty())
+			std::filesystem::remove_all(path_, ec);
+	}
+	ScopedTempDir(const ScopedTempDir &) = delete;
+	ScopedTempDir &operator=(const ScopedTempDir &) = delete;
+	std::string string() const
+	{
+		return path_.string();
+	}
+
+private:
+	std::filesystem::path path_;
+};
+
+bool swa_env_enabled(const char *name)
+{
+	const char *v = std::getenv(name);
+	return v && v[0] && std::strcmp(v, "0") != 0;
+}
+
+std::string write_tiny_swa_model(uint32_t seed, const std::vector<uint32_t> &layer_windows,
+                                 bool yarn_rope)
+{
+	const uint32_t NL = static_cast<uint32_t>(layer_windows.size());
+	const uint32_t NH = 4u;
+	const uint32_t NKV = 2u;
+	const uint32_t HD = 32u;
+	const uint32_t D = NH * HD;
+	const uint32_t FF = D;
+	const uint32_t V = 48u;
+	std::mt19937 rng(seed);
+	MiniGgufWriter w;
+	const float s = 1.0f / std::sqrt(static_cast<float>(D));
+
+	const std::string a = yarn_rope ? "ministral3" : "mistral3";
+	const std::string p = a + ".";
+	w.add_str("general.architecture", a);
+	w.add_u32(p + "block_count", NL);
+	w.add_u32(p + "embedding_length", D);
+	w.add_u32(p + "feed_forward_length", FF);
+	w.add_u32(p + "attention.head_count", NH);
+	w.add_u32(p + "attention.head_count_kv", NKV);
+	w.add_u32(p + "attention.key_length", HD);
+	w.add_u32(p + "context_length", 256u);
+	w.add_f32(p + "attention.layer_norm_rms_epsilon", 1e-5f);
+	w.add_f32(p + "rope.freq_base", yarn_rope ? 1000000.0f : 10000.0f);
+	w.add_u32_arr(p + "attention.sliding_window", layer_windows);
+	if (yarn_rope) {
+		w.add_str(p + "rope.scaling.type", "yarn");
+		w.add_f32(p + "rope.scaling.factor", 4.0f);
+		w.add_u32(p + "rope.scaling.original_context_length", 64u);
+		w.add_f32(p + "rope.scaling.yarn_log_multiplier", 0.1f);
+	}
+	w.add_str("tokenizer.ggml.model", "gpt2");
+	w.add_str_arr("tokenizer.ggml.tokens", make_vocab(V));
+	w.add_u32("tokenizer.ggml.eos_token_id", 1u);
+
+	w.add_f32_tensor("token_embd.weight", {D, V}, rvec(rng, D * V, 0.25f));
+	w.add_f32_tensor("output_norm.weight", {D}, nvec(rng, D));
+	w.add_f32_tensor("output.weight", {D, V}, rvec(rng, D * V, s * 1.5f));
+	for (uint32_t l = 0u; l < NL; l++) {
+		const std::string blk = "blk." + std::to_string(l) + ".";
+		w.add_f32_tensor(blk + "attn_norm.weight", {D}, nvec(rng, D));
+		w.add_f32_tensor(blk + "ffn_norm.weight", {D}, nvec(rng, D));
+		w.add_f32_tensor(blk + "attn_q.weight", {D, NH * HD}, rvec(rng, D * NH * HD, s));
+		w.add_f32_tensor(blk + "attn_k.weight", {D, NKV * HD}, rvec(rng, D * NKV * HD, s));
+		w.add_f32_tensor(blk + "attn_v.weight", {D, NKV * HD}, rvec(rng, D * NKV * HD, s));
+		w.add_f32_tensor(blk + "attn_output.weight", {NH * HD, D},
+		                 rvec(rng, NH * HD * D, s));
+		w.add_f32_tensor(blk + "ffn_gate.weight", {D, FF}, rvec(rng, D * FF, s));
+		w.add_f32_tensor(blk + "ffn_up.weight", {D, FF}, rvec(rng, D * FF, s));
+		w.add_f32_tensor(blk + "ffn_down.weight", {FF, D}, rvec(rng, FF * D, s * 1.5f));
+	}
+
+	char tmpl[96];
+	std::snprintf(tmpl, sizeof(tmpl), "/tmp/cinder_swa_batch_%u_%d_XXXXXX", seed, getpid());
+	int fd = mkstemp(tmpl);
+	if (fd < 0)
+		return "";
+	close(fd);
+	std::string path(tmpl);
+	if (!w.write(path))
+		return "";
+	return path;
+}
+
+void test_batch_swa_layersplit_and_prefill_decode(bool cpu_only)
+{
+	const GpuChoice peer_gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+	const ExecMode ref_mode = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+
+	bool use_hip = false;
+	if (!cpu_only &&
+	    (swa_env_enabled("CINDER_TEST_HIP") || swa_env_enabled("CINDER_REQUIRE_HIP"))) {
+		const char *hip_lib = std::getenv("CINDER_HIP_LIB");
+		const char *hsaco = std::getenv("CINDER_HSACO");
+		auto probe = create_hip_backend(hip_lib ? hip_lib : "", hsaco ? hsaco : "");
+		if (!probe) {
+			if (swa_env_enabled("CINDER_REQUIRE_HIP")) {
+				CHECK(false, "CINDER_REQUIRE_HIP=1 set but no live R9700 HIP "
+				             "device is available");
+			}
+			std::printf("[SKIP] batch SWA R9700 dual-GPU checks (no live R9700 "
+			            "attached)\n");
+		} else {
+			use_hip = true;
+		}
+	}
+
+	struct Case {
+		const char *label;
+		uint32_t seed;
+		std::vector<uint32_t> windows;
+		bool yarn;
+	};
+	const Case cases[] = {
+		{"pure-swa", 6101u, {16u, 16u, 16u, 16u}, false},
+		{"hybrid-swa-yarn", 6102u, {16u, 0u, 16u, 0u}, true},
+	};
+
+	/* Two distinct prompts of length 52 (> 3 * W = 48) for concurrent batched LayerSplit & PD. */
+	std::vector<int32_t> prompts[2];
+	for (int r = 0; r < 2; r++) {
+		prompts[r].resize(52u);
+		for (uint32_t i = 0u; i < 52u; i++)
+			prompts[r][i] = static_cast<int32_t>(
+				2u + ((i * (5u + 2u * r) + 3u + r * 7u) % 44u));
+	}
+	constexpr uint32_t kGen = 6u;
+
+	for (const Case &c : cases) {
+		ScopedTempFile tmp(write_tiny_swa_model(c.seed, c.windows, c.yarn));
+		CHECK(!tmp.path().empty(), "write tiny SWA model");
+
+		std::vector<int32_t> ref_ids[2];
+		{
+			EngineOptions ro{};
+			ro.mode = ref_mode;
+			ro.model_path = tmp.path();
+			ro.context_len = 256u;
+			ro.prefill_chunk = 16u;
+			ro.prefill_chunk_explicit = true;
+			ro.temperature = 0.0f;
+			ro.prefix_cache_slots = 0u;
+			DualGpuEngine reng;
+			std::string err;
+			CHECK(reng.init(ro, &err) == 0, err.c_str());
+			for (int r = 0; r < 2; r++) {
+				RunStats st{};
+				CHECK(reng.generate(prompts[r], kGen, st, nullptr, &err) == 0,
+				      err.c_str());
+				ref_ids[r] = st.generated_ids;
+			}
+		}
+
+		/* 1. Batched LayerSplit (peer_gpu + Cpu) */
+		auto run_layersplit = [&](GpuChoice first, GpuChoice second, const char *tag) {
+			EngineOptions bo{};
+			bo.mode = ExecMode::LayerSplit;
+			bo.model_path = tmp.path();
+			bo.split_layer = 2u;
+			bo.first_gpu = first;
+			bo.second_gpu = second;
+			bo.wire_f32 = true;
+			bo.context_len = 256u;
+			bo.prefill_chunk = 16u;
+			bo.prefill_chunk_explicit = true;
+			bo.max_batch_size = 2u;
+			bo.temperature = 0.0f;
+			bo.prefix_cache_slots = 0u;
+
+			DualGpuEngine eng;
+			std::string err;
+			CHECK(eng.init(bo, &err) == 0, err.c_str());
+			RunStats sts[2];
+			bool done[2] = {false, false};
+			for (int r = 0; r < 2; r++) {
+				BatchSubmitItem item{};
+				item.req.prompt_ids = prompts[r];
+				item.req.max_tokens = kGen;
+				item.on_done = [&, r](int rc, const RunStats &st,
+				                      const std::string &) {
+					CHECK(rc == 0, tag);
+					sts[r] = st;
+					done[r] = true;
+				};
+				CHECK(eng.submit_batch_request(std::move(item)) == 0, tag);
+			}
+			uint32_t guard = 0u;
+			while (eng.step_batch(&err) && guard++ < 512u) {}
+			CHECK(done[0] && done[1], tag);
+			CHECK(sts[0].generated_ids == ref_ids[0], tag);
+			CHECK(sts[1].generated_ids == ref_ids[1], tag);
+			CHECK(eng.kv_pool_stats().pool.used_blocks == 0u, tag);
+		};
+
+		run_layersplit(peer_gpu, GpuChoice::Cpu, "SWA batched LayerSplit(peer+Cpu)");
+		if (use_hip)
+			run_layersplit(GpuChoice::Metal, GpuChoice::Hip,
+			               "SWA batched LayerSplit(Metal+Hip)");
+
+		/* 2. PrefillDecode with SWA ring state transfer past 3 * W */
+		auto run_pd = [&](GpuChoice prefill, GpuChoice decode, const char *tag) {
+			EngineOptions po{};
+			po.mode = ExecMode::PrefillDecode;
+			po.model_path = tmp.path();
+			po.prefill_gpu = prefill;
+			po.decode_gpu = decode;
+			po.context_len = 256u;
+			po.prefill_chunk = 16u;
+			po.prefill_chunk_explicit = true;
+			po.temperature = 0.0f;
+			po.prefix_cache_slots = 0u;
+
+			DualGpuEngine eng;
+			std::string err;
+			CHECK(eng.init(po, &err) == 0, err.c_str());
+			RunStats st{};
+			CHECK(eng.generate(prompts[0], kGen, st, nullptr, &err) == 0, err.c_str());
+			CHECK(st.generated_ids == ref_ids[0], tag);
+			CHECK(st.state_transfer_bytes > 0u, tag);
+		};
+
+		run_pd(GpuChoice::Cpu, peer_gpu, "SWA PrefillDecode(Cpu->peer)");
+		run_pd(peer_gpu, GpuChoice::Cpu, "SWA PrefillDecode(peer->Cpu)");
+		if (use_hip)
+			run_pd(GpuChoice::Hip, GpuChoice::Metal, "SWA PrefillDecode(Hip->Metal)");
+	}
+
+	std::printf("[PASS] batch_swa_layersplit_and_prefill_decode (%s%s)\n",
+	            cpu_only ? "cpu" : "metal", use_hip ? "+hip" : "");
+}
+
+void test_batch_swa_prefix_cache_and_disk_store(bool cpu_only)
+{
+	const ExecMode mode = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+
+	struct Case {
+		const char *label;
+		uint32_t seed;
+		std::vector<uint32_t> windows;
+		bool yarn;
+	};
+	const Case cases[] = {
+		{"pure-swa", 6201u, {16u, 16u, 16u, 16u}, false},
+		{"hybrid-swa-yarn", 6202u, {16u, 0u, 16u, 0u}, true},
+	};
+
+	/* Shared 40-token prefix (> 2 * W = 32), divergent 8-token tails, plus unrelated filler prompt C. */
+	std::vector<int32_t> shared(40u);
+	for (uint32_t i = 0u; i < 40u; i++)
+		shared[i] = static_cast<int32_t>(2u + ((i * 3u + 1u) % 40u));
+	std::vector<int32_t> prompt_a = shared;
+	std::vector<int32_t> prompt_b = shared;
+	for (uint32_t i = 0u; i < 8u; i++) {
+		prompt_a.push_back(static_cast<int32_t>(10u + i));
+		prompt_b.push_back(static_cast<int32_t>(26u + i));
+	}
+	std::vector<int32_t> prompt_c(44u);
+	for (uint32_t i = 0u; i < 44u; i++)
+		prompt_c[i] = static_cast<int32_t>(2u + ((i * 7u + 19u) % 40u));
+	constexpr uint32_t kGen = 6u;
+
+	for (const Case &c : cases) {
+		ScopedTempFile tmp(write_tiny_swa_model(c.seed, c.windows, c.yarn));
+		CHECK(!tmp.path().empty(), "write tiny SWA cache model");
+		ScopedTempDir disk_dir(std::filesystem::temp_directory_path() /
+		                       ("cinder_swa_cpx_" + std::to_string(c.seed) + "_" +
+		                        std::to_string(getpid()) + (cpu_only ? "_cpu" : "_mtl")));
+
+		auto run_req = [](DualGpuEngine &eng, const std::vector<int32_t> &prompt,
+		                  uint32_t ckpt, RunStats &out, std::string &err) -> int {
+			GenerateRequest req{};
+			req.prompt_ids = prompt;
+			req.max_tokens = kGen;
+			req.prefix_checkpoint_pos = ckpt;
+			req.temperature = 0.0f;
+			return eng.generate(req, out, nullptr, &err);
+		};
+
+		/* 1. Uncached reference on prompt_b */
+		std::vector<int32_t> ref_b;
+		{
+			EngineOptions ro{};
+			ro.mode = mode;
+			ro.model_path = tmp.path();
+			ro.context_len = 128u;
+			ro.prefill_chunk = 16u;
+			ro.prefill_chunk_explicit = true;
+			ro.temperature = 0.0f;
+			ro.prefix_cache_slots = 0u;
+			DualGpuEngine reng;
+			std::string err;
+			CHECK(reng.init(ro, &err) == 0, err.c_str());
+			RunStats st{};
+			CHECK(run_req(reng, prompt_b, 0u, st, err) == 0, err.c_str());
+			ref_b = st.generated_ids;
+		}
+
+		/* 2. Host-RAM PrefixCache hit past 2 * W + eviction spill to PrefixDiskStore */
+		{
+			EngineOptions co{};
+			co.mode = mode;
+			co.model_path = tmp.path();
+			co.context_len = 128u;
+			co.prefill_chunk = 16u;
+			co.prefill_chunk_explicit = true;
+			co.max_batch_size = 2u;
+			co.temperature = 0.0f;
+			co.prefix_cache_slots = 1u;
+			co.prefix_cache_mb = 32u;
+			co.prefix_cache_disk_mb = 16u;
+			co.prefix_cache_dir = disk_dir.string();
+			co.cache_history_spacing = 0u;
+
+			DualGpuEngine eng;
+			std::string err;
+			CHECK(eng.init(co, &err) == 0, err.c_str());
+
+			RunStats st_a{}, st_b_ram{}, st_c{};
+			CHECK(run_req(eng, prompt_a, 40u, st_a, err) == 0, err.c_str());
+			CHECK(run_req(eng, prompt_b, 40u, st_b_ram, err) == 0, err.c_str());
+			CHECK(st_b_ram.prefix_cache_hit && st_b_ram.cached_prompt_tokens == 40u,
+			      "SWA RAM PrefixCache hit at 40 tokens (> 2 * W)");
+			CHECK(st_b_ram.generated_ids == ref_b, "SWA RAM PrefixCache greedy parity");
+
+			/* Unrelated prompt_c evicts the 1-slot RAM entry to PrefixDiskStore (.cpx) */
+			CHECK(run_req(eng, prompt_c, 40u, st_c, err) == 0, err.c_str());
+			CHECK(eng.prefix_cache_stats().disk_writes >= 1u,
+			      "SWA RAM eviction must spill snapshot to PrefixDiskStore");
+			eng.shutdown();
+		}
+
+		/* 3. Cold restore from PrefixDiskStore in a fresh DualGpuEngine (0 VRAM / 0 RAM cache) */
+		{
+			EngineOptions do_opts{};
+			do_opts.mode = mode;
+			do_opts.model_path = tmp.path();
+			do_opts.context_len = 128u;
+			do_opts.prefill_chunk = 16u;
+			do_opts.prefill_chunk_explicit = true;
+			do_opts.max_batch_size = 2u;
+			do_opts.temperature = 0.0f;
+			do_opts.prefix_cache_slots = 2u;
+			do_opts.prefix_cache_mb = 32u;
+			do_opts.prefix_cache_disk_mb = 16u;
+			do_opts.prefix_cache_dir = disk_dir.string();
+			do_opts.cache_history_spacing = 0u;
+
+			DualGpuEngine eng;
+			std::string err;
+			CHECK(eng.init(do_opts, &err) == 0, err.c_str());
+			RunStats st_b_disk{};
+			CHECK(run_req(eng, prompt_b, 40u, st_b_disk, err) == 0, err.c_str());
+			CHECK(st_b_disk.prefix_cache_hit && st_b_disk.cached_prompt_tokens == 40u,
+			      "SWA PrefixDiskStore cold restore hit at 40 tokens (> 2 * W)");
+			CHECK(eng.prefix_cache_stats().disk_hits >= 1u,
+			      "SWA PrefixDiskStore must record disk_hits >= 1");
+			CHECK(st_b_disk.generated_ids == ref_b,
+			      "SWA PrefixDiskStore cold restore greedy parity");
+			eng.shutdown();
+		}
+	}
+
+	std::printf("[PASS] batch_swa_prefix_cache_and_disk_store (%s): pure + hybrid RAM & SSD "
+	            "restore ok\n",
+	            cpu_only ? "cpu" : "metal");
+}
+
 } /* namespace */
 
 int main()
@@ -4352,7 +4734,8 @@ int main()
 	test_batch_speculative_cow_rejected_draft_isolation(/*cpu_only=*/true);
 	test_unified_prefill_decode_step_and_busy_guard(/*cpu_only=*/true);
 	test_auto_prefill_chunk_engine_modes(/*cpu_only=*/true);
-
+	test_batch_swa_layersplit_and_prefill_decode(/*cpu_only=*/true);
+	test_batch_swa_prefix_cache_and_disk_store(/*cpu_only=*/true);
 #ifndef CINDER_BATCH_TEST_CPU_ONLY
 	macrdna_metal_ctx_t *mctx = nullptr;
 	if (macrdna_metal_ctx_create(&mctx) != 0 || !mctx) {
@@ -4387,6 +4770,8 @@ int main()
 	test_batch_speculative_cow_rejected_draft_isolation(/*cpu_only=*/false);
 	test_unified_prefill_decode_step_and_busy_guard(/*cpu_only=*/false);
 	test_auto_prefill_chunk_engine_modes(/*cpu_only=*/false);
+	test_batch_swa_layersplit_and_prefill_decode(/*cpu_only=*/false);
+	test_batch_swa_prefix_cache_and_disk_store(/*cpu_only=*/false);
 #endif
 
 	if (g_fails != 0) {

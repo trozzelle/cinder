@@ -53,6 +53,14 @@ using namespace cinder;
 namespace {
 
 bool g_cpu_only = false;
+bool g_try_hip = false;
+bool g_require_hip = false;
+
+static bool env_enabled(const char *name)
+{
+	const char *v = std::getenv(name);
+	return v && v[0] && std::strcmp(v, "0") != 0;
+}
 
 struct ScopedFile {
 	std::string path;
@@ -3346,13 +3354,350 @@ static void test_constrained_speculative_parity()
 	}
 }
 
+static bool probe_live_hip_if_enabled()
+{
+	if (g_cpu_only || (!g_try_hip && !g_require_hip))
+		return false;
+	const char *hip_lib = std::getenv("CINDER_HIP_LIB");
+	const char *hsaco = std::getenv("CINDER_HSACO");
+	auto probe = create_hip_backend(hip_lib ? hip_lib : "", hsaco ? hsaco : "");
+	if (!probe) {
+		if (g_require_hip)
+			fail("CINDER_REQUIRE_HIP=1 set but no live R9700 HIP device is available");
+		std::printf("[SKIP] R9700 HIP parity checks (no live R9700 attached)\n");
+		return false;
+	}
+	return true;
+}
+struct SwaParityModelSpec {
+	std::string arch;
+	std::string tag;
+	uint32_t n_layers = 2u;
+	uint32_t d_model = 128u;
+	uint32_t d_ff = 128u;
+	uint32_t n_heads = 4u;
+	uint32_t n_kv = 2u;
+	uint32_t head_dim = 32u;
+	uint32_t vocab = 64u;
+	uint32_t seed = 900u;
+	GgmlType qtype = GgmlType::Q8_0;
+	uint32_t sliding_window = 0u;
+	std::vector<uint32_t> layer_windows;
+	bool yarn_rope = false;
+	bool has_qk_norm = false;
+	uint32_t n_experts = 0u;
+	uint32_t n_experts_used = 0u;
+};
+
+static std::string write_synthetic_swa_or_moe_gguf(const SwaParityModelSpec &sp)
+{
+	std::mt19937 rng(sp.seed);
+	SyntheticGgufWriter w;
+	const std::string p = sp.arch + ".";
+
+	w.add_string("general.architecture", sp.arch);
+	w.add_u32(p + "block_count", sp.n_layers);
+	w.add_u32(p + "embedding_length", sp.d_model);
+	if (sp.n_experts > 0u) {
+		w.add_u32(p + "expert_count", sp.n_experts);
+		w.add_u32(p + "expert_used_count", sp.n_experts_used);
+		w.add_u32(p + "expert_feed_forward_length", sp.d_ff);
+	} else {
+		w.add_u32(p + "feed_forward_length", sp.d_ff);
+	}
+	w.add_u32(p + "attention.head_count", sp.n_heads);
+	w.add_u32(p + "attention.head_count_kv", sp.n_kv);
+	w.add_u32(p + "attention.key_length", sp.head_dim);
+	w.add_u32(p + "context_length", 256u);
+	w.add_f32(p + "attention.layer_norm_rms_epsilon", 1e-5f);
+	w.add_f32(p + "rope.freq_base", sp.yarn_rope ? 1000000.0f : 10000.0f);
+	if (!sp.layer_windows.empty())
+		w.add_u32_array(p + "attention.sliding_window", sp.layer_windows);
+	else if (sp.sliding_window > 0u)
+		w.add_u32(p + "attention.sliding_window", sp.sliding_window);
+	if (sp.yarn_rope) {
+		w.add_string(p + "rope.scaling.type", "yarn");
+		w.add_f32(p + "rope.scaling.factor", 4.0f);
+		w.add_u32(p + "rope.scaling.original_context_length", 64u);
+		w.add_f32(p + "rope.scaling.yarn_log_multiplier", 0.1f);
+	}
+	w.add_string("tokenizer.ggml.model", "gpt2");
+	w.add_string_array("tokenizer.ggml.tokens", make_vocab(sp.vocab));
+	w.add_u32("tokenizer.ggml.eos_token_id", 1u);
+
+	const float s = 1.0f / std::sqrt(static_cast<float>(sp.d_model));
+	w.add_matrix_quant("token_embd.weight", sp.d_model, sp.vocab, sp.qtype,
+	                   rand_vec(rng, sp.d_model * sp.vocab, 0.25f));
+	w.add_tensor_f32("output_norm.weight", {sp.d_model}, norm_vec(rng, sp.d_model));
+	w.add_matrix_quant("output.weight", sp.d_model, sp.vocab, sp.qtype,
+	                   rand_vec(rng, sp.d_model * sp.vocab, s * 1.5f));
+
+	for (uint32_t l = 0u; l < sp.n_layers; l++) {
+		const std::string blk = "blk." + std::to_string(l) + ".";
+		w.add_tensor_f32(blk + "attn_norm.weight", {sp.d_model}, norm_vec(rng, sp.d_model));
+		w.add_tensor_f32(blk + "ffn_norm.weight", {sp.d_model}, norm_vec(rng, sp.d_model));
+		w.add_matrix_quant(blk + "attn_q.weight", sp.d_model, sp.n_heads * sp.head_dim,
+		                   sp.qtype,
+		                   rand_vec(rng, sp.d_model * sp.n_heads * sp.head_dim, s));
+		w.add_matrix_quant(blk + "attn_k.weight", sp.d_model, sp.n_kv * sp.head_dim,
+		                   sp.qtype, rand_vec(rng, sp.d_model * sp.n_kv * sp.head_dim, s));
+		w.add_matrix_quant(blk + "attn_v.weight", sp.d_model, sp.n_kv * sp.head_dim,
+		                   sp.qtype, rand_vec(rng, sp.d_model * sp.n_kv * sp.head_dim, s));
+		w.add_matrix_quant(blk + "attn_output.weight", sp.n_heads * sp.head_dim, sp.d_model,
+		                   sp.qtype,
+		                   rand_vec(rng, sp.n_heads * sp.head_dim * sp.d_model, s));
+		if (sp.has_qk_norm) {
+			w.add_tensor_f32(blk + "attn_q_norm.weight", {sp.head_dim},
+			                 norm_vec(rng, sp.head_dim));
+			w.add_tensor_f32(blk + "attn_k_norm.weight", {sp.head_dim},
+			                 norm_vec(rng, sp.head_dim));
+		}
+		if (sp.n_experts > 0u) {
+			w.add_matrix_quant(blk + "ffn_gate_inp.weight", sp.d_model, sp.n_experts,
+			                   GgmlType::F32,
+			                   rand_vec(rng, sp.d_model * sp.n_experts, 0.25f));
+			w.add_tensor_3d_quant(
+				blk + "ffn_gate_exps.weight", sp.d_model, sp.d_ff, sp.n_experts,
+				sp.qtype, rand_vec(rng, sp.d_model * sp.d_ff * sp.n_experts, s));
+			w.add_tensor_3d_quant(
+				blk + "ffn_up_exps.weight", sp.d_model, sp.d_ff, sp.n_experts,
+				sp.qtype, rand_vec(rng, sp.d_model * sp.d_ff * sp.n_experts, s));
+			w.add_tensor_3d_quant(
+				blk + "ffn_down_exps.weight", sp.d_ff, sp.d_model, sp.n_experts,
+				sp.qtype,
+				rand_vec(rng, sp.d_ff * sp.d_model * sp.n_experts, s * 1.5f));
+		} else {
+			w.add_matrix_quant(blk + "ffn_gate.weight", sp.d_model, sp.d_ff, sp.qtype,
+			                   rand_vec(rng, sp.d_model * sp.d_ff, s));
+			w.add_matrix_quant(blk + "ffn_up.weight", sp.d_model, sp.d_ff, sp.qtype,
+			                   rand_vec(rng, sp.d_model * sp.d_ff, s));
+			w.add_matrix_quant(blk + "ffn_down.weight", sp.d_ff, sp.d_model, sp.qtype,
+			                   rand_vec(rng, sp.d_ff * sp.d_model, s * 1.5f));
+		}
+	}
+
+	std::string path = next_temp_gguf_path(sp.tag + "_" + std::to_string(sp.seed));
+	if (!w.write(path))
+		fail("failed writing synthetic GGUF: " + path);
+	return path;
+}
+
+static void test_swa_rope_mistral_and_qwen3moe_parity()
+{
+	const bool use_hip = probe_live_hip_if_enabled();
+	const GpuChoice peer_gpu = g_cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+
+	auto make_prompt = [](uint32_t len, uint32_t stride) {
+		std::vector<int32_t> p(len);
+		for (uint32_t i = 0u; i < len; i++)
+			p[i] = static_cast<int32_t>(2u + ((i * stride + 5u) % 60u));
+		return p;
+	};
+
+	auto verify_case = [&](const SwaParityModelSpec &sp, const std::vector<int32_t> &prompt,
+	                       uint32_t prefill_chunk, uint32_t split_layer,
+	                       bool check_expert_split) {
+		ScopedFile sf(write_synthetic_swa_or_moe_gguf(sp));
+
+		EngineOptions base{};
+		base.model_path = sf.path;
+		base.context_len = 256u;
+		base.max_tokens = 6u;
+		base.prefill_chunk = prefill_chunk;
+		base.prefill_chunk_explicit = true;
+		base.temperature = 0.0f;
+		base.dump_logits = true;
+		base.prefix_cache_slots = 0u;
+
+		EngineOptions cpu_opts = base;
+		cpu_opts.mode = ExecMode::SingleCpu;
+		RunStats cpu_st{};
+		run_engine_or_fail(cpu_opts, prompt, cpu_st, sp.tag + " SingleCpu");
+
+		RunStats ref_st = cpu_st;
+		if (!g_cpu_only) {
+			EngineOptions mtl_opts = base;
+			mtl_opts.mode = ExecMode::SingleMetal;
+			run_engine_or_fail(mtl_opts, prompt, ref_st, sp.tag + " SingleMetal");
+			const float err_m = max_abs_diff(cpu_st.last_logits, ref_st.last_logits);
+			std::printf("[PASS] %s SingleCpu vs SingleMetal: max_logit_err=%.3e "
+			            "seq=%zu+%u\n",
+			            sp.tag.c_str(), err_m, prompt.size(), ref_st.generated_tokens);
+			if (!tokens_equal(cpu_st.generated_ids, ref_st.generated_ids) ||
+			    err_m >= 2e-3f)
+				fail(sp.tag + " SingleCpu vs SingleMetal mismatch: " +
+				     std::to_string(err_m));
+		}
+
+		/* LayerSplit (wire FP32 & FP16) across Cpu + peer_gpu */
+		for (bool wire_f32 : {true, false}) {
+			EngineOptions ls = base;
+			ls.mode = ExecMode::LayerSplit;
+			ls.split_layer = split_layer;
+			ls.first_gpu = GpuChoice::Cpu;
+			ls.second_gpu = peer_gpu;
+			ls.wire_f32 = wire_f32;
+			RunStats ls_st{};
+			run_engine_or_fail(
+				ls, prompt, ls_st,
+				sp.tag + (wire_f32 ? " LayerSplit(f32)" : " LayerSplit(f16)"));
+			const float err_ls = max_abs_diff(ref_st.last_logits, ls_st.last_logits);
+			const float tol = wire_f32 ? 2e-3f : 8e-3f;
+			if (!tokens_equal(ref_st.generated_ids, ls_st.generated_ids) ||
+			    err_ls >= tol)
+				fail(sp.tag + " LayerSplit mismatch: " + std::to_string(err_ls));
+			if (ls_st.handoff_count == 0u)
+				fail(sp.tag + " LayerSplit expected handoff_count > 0");
+		}
+		std::printf("[PASS] %s LayerSplit(Cpu+%s, f32/f16)\n", sp.tag.c_str(),
+		            g_cpu_only ? "Cpu" : "Metal");
+
+		/* PrefillDecode (both directions, exercising SWA ring state transfer past 3*W) */
+		for (int dir = 0; dir < 2; dir++) {
+			EngineOptions pd = base;
+			pd.mode = ExecMode::PrefillDecode;
+			pd.prefill_gpu = (dir == 0) ? GpuChoice::Cpu : peer_gpu;
+			pd.decode_gpu = (dir == 0) ? peer_gpu : GpuChoice::Cpu;
+			RunStats pd_st{};
+			run_engine_or_fail(
+				pd, prompt, pd_st,
+				sp.tag + (dir == 0 ? " PD(Cpu->peer)" : " PD(peer->Cpu)"));
+			const float err_pd = max_abs_diff(ref_st.last_logits, pd_st.last_logits);
+			if (!tokens_equal(ref_st.generated_ids, pd_st.generated_ids) ||
+			    err_pd >= 2e-3f)
+				fail(sp.tag + " PrefillDecode mismatch: " + std::to_string(err_pd));
+			if (pd_st.state_transfer_bytes == 0u)
+				fail(sp.tag + " PrefillDecode expected state_transfer_bytes > 0");
+		}
+		std::printf("[PASS] %s PrefillDecode(Cpu<->%s)\n", sp.tag.c_str(),
+		            g_cpu_only ? "Cpu" : "Metal");
+
+		if (check_expert_split) {
+			EngineOptions es = base;
+			es.mode = ExecMode::ExpertSplit;
+			es.first_gpu = peer_gpu;
+			es.second_gpu = GpuChoice::Cpu;
+			es.wire_f32 = true;
+			RunStats es_st{};
+			run_engine_or_fail(es, prompt, es_st, sp.tag + " ExpertSplit");
+			const float err_es = max_abs_diff(ref_st.last_logits, es_st.last_logits);
+			if (!tokens_equal(ref_st.generated_ids, es_st.generated_ids) ||
+			    err_es >= 2e-3f)
+				fail(sp.tag + " ExpertSplit mismatch: " + std::to_string(err_es));
+			if (es_st.expert_split_active_layers == 0u)
+				fail(sp.tag + " ExpertSplit expected active layers > 0");
+			std::printf("[PASS] %s ExpertSplit(%s+Cpu): max_logit_err=%.3e\n",
+			            sp.tag.c_str(), g_cpu_only ? "Cpu" : "Metal", err_es);
+		}
+
+		if (use_hip) {
+			EngineOptions hip_opts = base;
+			hip_opts.mode = ExecMode::SingleHip;
+			RunStats hip_st{};
+			run_engine_or_fail(hip_opts, prompt, hip_st, sp.tag + " SingleHip");
+			const float err_h = max_abs_diff(cpu_st.last_logits, hip_st.last_logits);
+			if (!tokens_equal(cpu_st.generated_ids, hip_st.generated_ids) ||
+			    err_h >= 2e-3f)
+				fail(sp.tag +
+				     " SingleHip vs SingleCpu mismatch: " + std::to_string(err_h));
+
+			EngineOptions ls_mh = base;
+			ls_mh.mode = ExecMode::LayerSplit;
+			ls_mh.split_layer = split_layer;
+			ls_mh.first_gpu = GpuChoice::Metal;
+			ls_mh.second_gpu = GpuChoice::Hip;
+			ls_mh.wire_f32 = true;
+			RunStats ls_mh_st{};
+			run_engine_or_fail(ls_mh, prompt, ls_mh_st,
+			                   sp.tag + " LayerSplit(Metal+Hip)");
+			const float err_mh = max_abs_diff(cpu_st.last_logits, ls_mh_st.last_logits);
+			if (!tokens_equal(cpu_st.generated_ids, ls_mh_st.generated_ids) ||
+			    err_mh >= 2e-3f)
+				fail(sp.tag +
+				     " LayerSplit(Metal+Hip) mismatch: " + std::to_string(err_mh));
+
+			EngineOptions pd_hm = base;
+			pd_hm.mode = ExecMode::PrefillDecode;
+			pd_hm.prefill_gpu = GpuChoice::Hip;
+			pd_hm.decode_gpu = GpuChoice::Metal;
+			RunStats pd_hm_st{};
+			run_engine_or_fail(pd_hm, prompt, pd_hm_st,
+			                   sp.tag + " PrefillDecode(Hip->Metal)");
+			const float err_hm = max_abs_diff(cpu_st.last_logits, pd_hm_st.last_logits);
+			if (!tokens_equal(cpu_st.generated_ids, pd_hm_st.generated_ids) ||
+			    err_hm >= 2e-3f)
+				fail(sp.tag + " PrefillDecode(Hip->Metal) mismatch: " +
+				     std::to_string(err_hm));
+			if (pd_hm_st.state_transfer_bytes == 0u)
+				fail(sp.tag + " PrefillDecode(Hip->Metal) expected "
+				              "state_transfer_bytes > 0");
+			std::printf("[PASS] %s R9700 HIP parity (SingleHip=%.3e, LayerSplit=%.3e, "
+			            "PD=%.3e)\n",
+			            sp.tag.c_str(), err_h, err_mh, err_hm);
+		}
+	};
+
+	/* 1. Mistral pure-SWA ring wraparound: W = 16, prompt = 59 (> 3 * W = 48), chunk = 12 */
+	{
+		SwaParityModelSpec sp{};
+		sp.arch = "mistral3";
+		sp.tag = "mistral_swa_ring";
+		sp.n_layers = 2u;
+		sp.sliding_window = 16u;
+		sp.seed = 9101u;
+		verify_case(sp, make_prompt(59u, 7u), 12u, 1u, false);
+	}
+
+	/* 2. Ministral hybrid SWA + Full + YaRN: layers = {16, 16, 0, 16}, prompt = 55 (> 3 * W) */
+	{
+		SwaParityModelSpec sp{};
+		sp.arch = "ministral3";
+		sp.tag = "ministral_hybrid_yarn";
+		sp.n_layers = 4u;
+		sp.layer_windows = {16u, 16u, 0u, 16u};
+		sp.yarn_rope = true;
+		sp.seed = 9102u;
+		verify_case(sp, make_prompt(55u, 11u), 16u, 2u, false);
+	}
+
+	/* 3. Mixtral MoE (llama GGUF with expert_count + sliding_window = 16, prompt = 53 > 3 * W) */
+	{
+		SwaParityModelSpec sp{};
+		sp.arch = "llama";
+		sp.tag = "mixtral_moe_swa";
+		sp.n_layers = 2u;
+		sp.sliding_window = 16u;
+		sp.n_experts = 4u;
+		sp.n_experts_used = 2u;
+		sp.seed = 9103u;
+		verify_case(sp, make_prompt(53u, 13u), 16u, 1u, true);
+	}
+
+	/* 4. Qwen3-MoE GGUF (general.architecture = "qwen3moe", QK-norm + NeoX RoPE + MoE) */
+	{
+		SwaParityModelSpec sp{};
+		sp.arch = "qwen3moe";
+		sp.tag = "qwen3moe_gguf";
+		sp.n_layers = 2u;
+		sp.has_qk_norm = true;
+		sp.n_experts = 4u;
+		sp.n_experts_used = 2u;
+		sp.seed = 9104u;
+		verify_case(sp, make_prompt(24u, 5u), 8u, 1u, true);
+	}
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
 {
+	g_try_hip = env_enabled("CINDER_TEST_HIP");
+	g_require_hip = env_enabled("CINDER_REQUIRE_HIP");
 	for (int i = 1; i < argc; i++) {
 		if (std::strcmp(argv[i], "--cpu-only") == 0)
 			g_cpu_only = true;
+		else if (std::strcmp(argv[i], "--hip") == 0)
+			g_try_hip = true;
 	}
 	try {
 		test_qwen3_all_quants();
@@ -3363,6 +3708,7 @@ int main(int argc, char **argv)
 		test_constrained_speculative_parity();
 		test_qwen4exp_all_modes();
 		test_auto_placement_and_invalidation();
+		test_swa_rope_mistral_and_qwen3moe_parity();
 	} catch (const std::exception &e) {
 		std::fprintf(stderr, "FAIL: %s\n", e.what());
 		return 1;

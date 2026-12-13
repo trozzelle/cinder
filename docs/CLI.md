@@ -51,6 +51,20 @@ cinder infer /path/to/Qwen4-35B-A3B --mode speculative --draft-mode dflash2 \
   --prompt "Explain Thunderbolt 5." --max-tokens 128
 ```
 
+### Supported Model Architectures & Formats
+
+| Family | GGUF `general.architecture` | HF / Safetensors `model_type` | Attention, RoPE & MoE Highlights |
+| --- | --- | --- | --- |
+| Llama | `llama` | `llama` | Interleaved RoPE, `Linear` / `Llama 3` / `YaRN` RoPE scaling, GQA |
+| Mistral / Ministral / Mixtral | `mistral3`, `ministral`, `ministral3`, `llama` (with SWA / MoE) | `mistral`, `mistral3`, `ministral`, `ministral3`, `mixtral` | Per-layer bounded-ring SWA (pure & hybrid SWA + full), `YaRN` / `Linear` RoPE scaling, Mixtral `block_sparse_moe` / `switch_mlp`, `[INST]` fallback & Mistral tool parser |
+| Qwen 2 / Qwen 3 / Qwen3-MoE | `qwen2`, `qwen3`, `qwen3moe` | `qwen2`, `qwen3`, `qwen3_moe` | NeoX RoPE, QKV bias (`qwen2`), QK-norm (`qwen3`/`qwen3moe`), routed MoE (`qwen3moe`) |
+| Qwen 3.5 / 3.5-MoE / Qwen4 | `qwen35`, `qwen35moe`, `qwen4exp` | `qwen3_5`, `qwen3_5_moe`, `qwen4_moe` | Hybrid Gated DeltaNet + gated FullAttention, routed + shared MoE, `mHC` + QSA + PLE (`qwen4exp`), native MTP |
+| DeepSeek / GLM-4.7 / Kimi-K2 | `deepseek2` | `deepseek_v2`, `deepseek_v3`, `kimi_k2`, `glm4_moe_lite`, `glm4_moe` (MLA) | Compressed-latent MLA, YaRN / NoPE, `noaux_tc` / group-limited MoE, native MTP |
+| GLM-5.3-Flash | — | `glm5_next`, `glm5_next_text` | Generalized `mHC`, hybrid Kimi Delta Attention + DSA-MLA, `noaux_tc` MoE, native MTP |
+| Inkling 2 Mini | `inkling2_loop` | — | Looped shared-weight core, visit-scheduled SWA ring, SiTU MoE |
+
+Supported checkpoint formats across model families: single/multi-shard GGUF (26 `GgmlType` codecs including `MXFP4` / `NVFP4`), MLX Affine safetensors, HF FP8 E4M3FN, `compressed-tensors` FP8 & NVFP4, native NVFP4 / MXFP4 safetensors, ExLlamaV3 (`EXL3`), and native FITQ v1.0 (`.fitq`).
+
 ### Tuning Options (`infer` and `serve`)
 
 - **Zero-GPU auto-fit & placement:** `--mode auto` (paired with `--auto-policy <hip-first|metal-first|unified-first|metal-only>`) inspects checkpoint metadata and live Metal / R9700 free memory before allocating GPU buffers to pick `single-hip`, `single-metal`, `expert-split`, `layer-split`, or `single-cpu`. Pass `--estimate-only` (or run `cinder info <model>`) to print the resolved mode, layer split, and estimated Metal/R9700 footprint without loading weights.
