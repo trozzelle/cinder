@@ -210,6 +210,7 @@ struct CpuLayerWeights {
 	TensorView ffn_gate_up;
 	TensorView ffn_down;
 	std::vector<float> ffn_gate_up_bias;
+	std::vector<float> ffn_gate_bias;
 	std::vector<float> ffn_up_bias;
 	std::vector<float> ffn_down_bias;
 	/* MoE FFN (when is_moe) */
@@ -500,19 +501,29 @@ public:
 
 	int alloc_state_paged(const KvPoolConfig &cfg) override
 	{
-		if (cfg_.rope_scaling.type == RopeScalingType::LongRope && !cfg_.uses_mla() &&
-		    !cfg_.is_inkling2() && cfg_.encoder.use_rope) {
+		std::vector<float> new_inv_freq;
+		float new_mscale = rope_mscale_;
+		bool refresh_longrope = false;
+		if (cfg.max_seq_len > 0u && cfg_.rope_scaling.type == RopeScalingType::LongRope &&
+		    !cfg_.uses_mla() && !cfg_.is_inkling2() &&
+		    (!cfg_.is_bidirectional() || cfg_.encoder.use_rope)) {
 			const uint32_t rdim =
 				(cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
 			if (rdim >= 2u) {
 				int rrc = compute_rope_inv_freq(rdim, cfg_.rope_theta,
-				                                cfg_.rope_scaling, rope_inv_freq_,
-				                                rope_mscale_, cfg.max_seq_len);
+				                                cfg_.rope_scaling, new_inv_freq,
+				                                new_mscale, cfg.max_seq_len);
 				if (rrc != 0)
 					return rrc;
+				refresh_longrope = true;
 			}
 		}
-		return state_coord_.alloc_state_paged(cfg, *this);
+		const int rc = state_coord_.alloc_state_paged(cfg, *this);
+		if (rc == 0 && refresh_longrope) {
+			rope_inv_freq_ = std::move(new_inv_freq);
+			rope_mscale_ = new_mscale;
+		}
+		return rc;
 	}
 
 	bool can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const override
@@ -3929,6 +3940,10 @@ private:
 					return -EIO;
 				lw.ffn_gate = *fg;
 			}
+			if (m.dense_ffn.gate_bias &&
+			    (rc = load_f32_vec(store, m.dense_ffn.gate_bias, lw.ffn_gate_bias)) !=
+			            0)
+				return rc;
 			if (m.dense_ffn.up_bias &&
 			    (rc = load_f32_vec(store, m.dense_ffn.up_bias, lw.ffn_up_bias)) != 0)
 				return rc;
@@ -5683,7 +5698,7 @@ private:
 			}
 		} else {
 			std::vector<float> up(n_ff);
-			matmul(x_norm, n_tokens, lw.ffn_gate, nullptr, gate.data());
+			matmul(x_norm, n_tokens, lw.ffn_gate, &lw.ffn_gate_bias, gate.data());
 			matmul(x_norm, n_tokens, lw.ffn_up, &lw.ffn_up_bias, up.data());
 			if (cfg_.ffn_act == FfnActivation::GeGluTanh) {
 				for (size_t i = 0; i < n_ff; i++)

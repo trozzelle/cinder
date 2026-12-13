@@ -187,8 +187,11 @@ int compute_rope_inv_freq(uint32_t rotary_dim, float rope_theta, const RopeScali
 			const uint32_t max_pos = (scaling.longrope_max_pos > 0u)
 			                                 ? scaling.longrope_max_pos
 			                                 : eff_ctx;
-			const double scale = static_cast<double>(max_pos) /
-			                     static_cast<double>(scaling.orig_ctx);
+			const double ratio_scale = static_cast<double>(max_pos) /
+			                           static_cast<double>(scaling.orig_ctx);
+			const double scale = (scaling.factor > 1.0f)
+			                             ? static_cast<double>(scaling.factor)
+			                             : ratio_scale;
 			if (scale > 1.0 && scaling.orig_ctx > 1u) {
 				mscale_out = static_cast<float>(std::sqrt(
 					1.0 + std::log(scale) / std::log(static_cast<double>(

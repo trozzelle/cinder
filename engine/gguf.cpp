@@ -2364,6 +2364,12 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			}
 		}
 
+		if (out.arch == ArchKind::Phi3 && out.layer_sliding_windows.empty() &&
+		    out.max_seq_len > 0u && out.sliding_window >= out.max_seq_len) {
+			/* Phi-3.5 / Phi-4-mini ship sentinel sliding_window >= max_seq_len for full attention. */
+			out.sliding_window = 0u;
+		}
+
 		/* Generalized RoPE scaling (Linear / Llama 3 / YaRN / LongRoPE) */
 		std::string rs_type;
 		const bool has_rs_type = get_string(p + "rope.scaling.type", rs_type) &&

@@ -266,6 +266,18 @@ void test_longrope_math()
 	      "LongRoPE explicit attention_factor succeeds");
 	CHECK(std::fabs(ms_short - 1.25f) < 1e-6f, "LongRoPE explicit attention_factor wins");
 
+	/* Explicit factor > 1.0 drives mscale even when longrope_max_pos == orig_ctx. */
+	RopeScalingParams rs_factor = rs;
+	rs_factor.attention_factor = 0.0f;
+	rs_factor.longrope_max_pos = rs_factor.orig_ctx;
+	rs_factor.factor = 8.0f;
+	CHECK(compute_rope_inv_freq(8u, 10000.0f, rs_factor, inv_short, ms_short, 2048u) == 0,
+	      "LongRoPE explicit scaling.factor succeeds");
+	const float expect_factor_ms =
+		static_cast<float>(std::sqrt(1.0 + std::log(8.0) / std::log(4096.0)));
+	CHECK(std::fabs(ms_short - expect_factor_ms) < 1e-6f,
+	      "LongRoPE scaling.factor > 1.0 drives mscale");
+
 	/* Empty short_factors defaults to 1.0. */
 	RopeScalingParams rs_long_only = rs;
 	rs_long_only.attention_factor = 0.0f;
@@ -351,6 +363,25 @@ void test_hf_phi4_parsing_and_mapping()
 	CHECK(hf_map_to_canonical("layers.0.mlp.gate_up_proj.bias", cfg, canon) &&
 	              canon == "blk.0.ffn_gate_up.bias",
 	      "map mlp.gate_up_proj.bias");
+	CHECK(hf_map_to_canonical("layers.0.mlp.gate_proj.bias", cfg, canon) &&
+	              canon == "blk.0.ffn_gate.bias",
+	      "map mlp.gate_proj.bias");
+
+	/* Sentinel sliding_window >= max_position_embeddings clamps to 0 (full causal attention). */
+	JsonValue sentinel_root = root;
+	sentinel_root["sliding_window"] = 262144;
+	ModelConfig sentinel_cfg;
+	CHECK(hf_parse_model_config_json(sentinel_root, sentinel_cfg, &err) == 0 &&
+	              sentinel_cfg.sliding_window == 0u && !sentinel_cfg.has_any_swa(),
+	      "HF Phi3 clamps sentinel sliding_window >= max_seq_len to 0");
+
+	/* Omitted original_max_position_embeddings falls back to max_position_embeddings. */
+	JsonValue no_orig_root = root;
+	no_orig_root.as_object().erase("original_max_position_embeddings");
+	ModelConfig no_orig_cfg;
+	CHECK(hf_parse_model_config_json(no_orig_root, no_orig_cfg, &err) == 0 &&
+	              no_orig_cfg.rope_scaling.orig_ctx == 131072u,
+	      "HF LongRoPE falls back orig_ctx to max_position_embeddings when omitted");
 
 	/* Accept model_type == "phi4" and rope_scaling.type == "su". */
 	JsonValue phi4_root = root;
@@ -444,6 +475,8 @@ struct SyntheticPhiWeights {
 		w.add_u32("phi3.rope.dimension_count", rotary_dim);
 		w.add_f32("phi3.attention.layer_norm_rms_epsilon", 1e-5f);
 		w.add_f32("phi3.rope.freq_base", 10000.0f);
+		w.add_u32("phi3.attention.sliding_window",
+		          max_seq * 2u); /* sentinel >= max_seq -> clamped to 0 */
 		w.add_u32("phi3.rope.scaling.original_context_length", orig_ctx);
 		w.add_str("tokenizer.ggml.model", "gpt2");
 		std::vector<std::string> toks(vocab);
@@ -492,16 +525,21 @@ struct SyntheticPhiWeights {
 			w.add_f32_tensor_vals(p + "attn_output.bias", {d_model}, lw.bo);
 
 			if (fused) {
-				/* GGUF phi3 convention: fused 2*d_ff rows in ffn_up.weight (no ffn_gate). */
+				/* GGUF phi3 convention: fused 2*d_ff rows in ffn_up.{weight,bias} (no ffn_gate). */
 				std::vector<float> gu;
 				gu.insert(gu.end(), lw.wg.begin(), lw.wg.end());
 				gu.insert(gu.end(), lw.wu.begin(), lw.wu.end());
 				w.add_f32_tensor_vals(p + "ffn_up.weight", {d_model, 2u * d_ff},
 				                      gu);
+				w.add_f32_tensor_vals(p + "ffn_up.bias", {2u * d_ff}, lw.bgu);
 			} else {
 				w.add_f32_tensor_vals(p + "ffn_gate.weight", {d_model, d_ff},
 				                      lw.wg);
 				w.add_f32_tensor_vals(p + "ffn_up.weight", {d_model, d_ff}, lw.wu);
+				std::vector<float> bg(lw.bgu.begin(), lw.bgu.begin() + d_ff);
+				std::vector<float> bu(lw.bgu.begin() + d_ff, lw.bgu.end());
+				w.add_f32_tensor_vals(p + "ffn_gate.bias", {d_ff}, bg);
+				w.add_f32_tensor_vals(p + "ffn_up.bias", {d_ff}, bu);
 			}
 			w.add_f32_tensor_vals(p + "ffn_down.weight", {d_ff, d_model}, lw.wd);
 			w.add_f32_tensor_vals(p + "ffn_down.bias", {d_model}, lw.bd);
@@ -571,6 +609,7 @@ struct SyntheticPhiWeights {
 			gu.insert(gu.end(), lw.wg.begin(), lw.wg.end());
 			gu.insert(gu.end(), lw.wu.begin(), lw.wu.end());
 			ts.push_back({p + "mlp.gate_up_proj.weight", {{2u * d_ff, d_model}, gu}});
+			ts.push_back({p + "mlp.gate_up_proj.bias", {{2u * d_ff}, lw.bgu}});
 			ts.push_back({p + "mlp.down_proj.weight", {{d_model, d_ff}, lw.wd}});
 			ts.push_back({p + "mlp.down_proj.bias", {{d_model}, lw.bd}});
 		}
@@ -655,6 +694,8 @@ void test_gguf_hf_cpu_equivalence()
 		CHECK(gf.parse_model_config(gcfg, &err) == 0, "parse fused GGUF config");
 		CHECK(gcfg.arch == ArchKind::Phi3, "GGUF arch == Phi3");
 		CHECK(gcfg.rope_neox, "GGUF Phi3 rope_neox == true");
+		CHECK(gcfg.sliding_window == 0u && !gcfg.has_any_swa(),
+		      "GGUF Phi3 clamps sentinel sliding_window >= max_seq_len to 0");
 		CHECK(gcfg.rotary_dim == w.rotary_dim, "GGUF Phi3 rotary_dim matches");
 		CHECK(gcfg.rope_scaling.type == RopeScalingType::LongRope,
 		      "GGUF Phi3 LongRoPE detected from rope_factors tensors");
@@ -756,6 +797,36 @@ void test_gguf_hf_cpu_equivalence()
 		CHECK(max_abs_diff(l0, logits_fused_long) < 1e-4f,
 		      "batched slot 0 matches solo prefill");
 		CHECK(max_abs_diff(l0, l1) < 1e-6f, "restored slot 1 matches slot 0");
+
+		/* Verify rejected alloc_state_paged preserves active short-regime LongRoPE table. */
+		KvPoolConfig kv_short{16u,
+		                      1u,
+		                      0u,
+		                      KvCacheType::F16,
+		                      KvCacheType::F16,
+		                      RecurrentStateFormat::Fp32,
+		                      RecurrentStateFormat::Fp32,
+		                      8u};
+		CHECK(cpu->alloc_state_paged(kv_short) == 0, "switch single backend to short");
+		KvPoolConfig kv_bad = kv_short;
+		kv_bad.max_seq_len = 0u;
+		CHECK(cpu->alloc_state_paged(kv_bad) == -EINVAL,
+		      "reject alloc_state_paged with max_seq_len == 0");
+		for (uint32_t p = 0u; p < prompt.size(); p++) {
+			BatchItem cur{0u, p};
+			CHECK(cpu->reserve_batch_kv_blocks(&cur, 1u) == 0, "reserve after reject");
+		}
+		CHECK(cpu->embed_tokens(prompt.data(), static_cast<uint32_t>(prompt.size())) == 0,
+		      "embed after reject");
+		CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u,
+		                                static_cast<uint32_t>(prompt.size())) == 0,
+		      "fwd after reject");
+		std::vector<float> l_after_reject(cfg.vocab_size);
+		CHECK(cpu->final_norm_and_lm_head(static_cast<uint32_t>(prompt.size()), true,
+		                                  l_after_reject.data()) == 0,
+		      "lm_head after reject");
+		CHECK(max_abs_diff(l_after_reject, logits_fused_short) < 1e-6f,
+		      "rejected alloc_state_paged preserved short-regime LongRoPE table");
 	}
 
 	/* Cleanup temp files. */

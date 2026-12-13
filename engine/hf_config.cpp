@@ -772,6 +772,10 @@ bool hf_map_to_canonical(const std::string &stripped,
 		return true;
 	}
 	if (sub == "mlp.gate_proj.weight") { out_canon = pfx + "ffn_gate.weight"; return true; }
+	if (sub == "mlp.gate_proj.bias") {
+		out_canon = pfx + "ffn_gate.bias";
+		return true;
+	}
 	if (sub == "mlp.up_proj.weight")   { out_canon = pfx + "ffn_up.weight"; return true; }
 	if (sub == "mlp.up_proj.bias") {
 		out_canon = pfx + "ffn_up.bias";
@@ -1424,6 +1428,11 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 				}
 			}
 		}
+		if (out_cfg.arch == ArchKind::Phi3 && out_cfg.layer_sliding_windows.empty() &&
+		    out_cfg.max_seq_len > 0u && out_cfg.sliding_window >= out_cfg.max_seq_len) {
+			/* Phi-3.5 / Phi-4-mini ship sentinel sliding_window >= max_seq_len for full attention. */
+			out_cfg.sliding_window = 0u;
+		}
 		if (out_cfg.arch == ArchKind::Gemma) {
 			if (out_cfg.d_model > 0u)
 				out_cfg.embed_scale =
@@ -1570,6 +1579,10 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 				                 out_cfg.rope_scaling.orig_ctx)) {
 					get_u32_any(tc, rt, "original_max_position_embeddings",
 					            out_cfg.rope_scaling.orig_ctx);
+				}
+				if (out_cfg.rope_scaling.type == RopeScalingType::LongRope &&
+				    out_cfg.rope_scaling.orig_ctx == 0u) {
+					out_cfg.rope_scaling.orig_ctx = out_cfg.max_seq_len;
 				}
 				get_f32_any(rs, nullptr, "low_freq_factor",
 				            out_cfg.rope_scaling.low_freq_factor);

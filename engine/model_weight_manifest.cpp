@@ -1052,6 +1052,11 @@ int resolve_layer_weights(const ModelStore &store,
 			return -EINVAL;
 		lw.dense_ffn.gate = fg;
 		lw.dense_ffn.up = fu;
+		if (const TensorView *fgb = store.find_tensor(pfx + "ffn_gate.bias")) {
+			if (validate_f32_vector_tensor(fgb, d_ff) != 0)
+				return -EINVAL;
+			lw.dense_ffn.gate_bias = fgb;
+		}
 		if (const TensorView *fub = store.find_tensor(pfx + "ffn_up.bias")) {
 			if (validate_f32_vector_tensor(fub, d_ff) != 0)
 				return -EINVAL;

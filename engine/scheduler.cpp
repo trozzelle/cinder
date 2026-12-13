@@ -353,17 +353,12 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 	return sha256_bytes(buf.data(), buf.size());
 }
 
-Digest16 compute_prefix_namespace(const EngineOptions &opts,
-				  const ModelConfig &cfg,
-				  const ModelStore &store,
-				  const ModelStore *draft_store,
-				  const Tokenizer &tok,
-				  const ComputeBackend *primary,
-				  const ComputeBackend *secondary,
-				  uint32_t resolved_split_layer,
-				  uint32_t resolved_hip_experts,
-				  bool has_recurrent_delta_s,
-				  bool &out_portable)
+Digest16 compute_prefix_namespace(const EngineOptions &opts, const ModelConfig &cfg,
+                                  const ModelStore &store, const ModelStore *draft_store,
+                                  const ModelConfig *draft_cfg, const Tokenizer &tok,
+                                  const ComputeBackend *primary, const ComputeBackend *secondary,
+                                  uint32_t resolved_split_layer, uint32_t resolved_hip_experts,
+                                  bool has_recurrent_delta_s, bool &out_portable)
 {
 	const bool single_full =
 		(opts.mode == ExecMode::SingleCpu ||
@@ -399,7 +394,8 @@ Digest16 compute_prefix_namespace(const EngineOptions &opts,
 		append_str(buf, "cpx1:strict");
 		append_pod(buf, model_fp.data(), model_fp.size());
 		if (draft_store) {
-			const Digest32 draft_fp = compute_store_fingerprint(*draft_store, nullptr, nullptr);
+			const Digest32 draft_fp =
+				compute_store_fingerprint(*draft_store, draft_cfg, nullptr);
 			append_pod(buf, draft_fp.data(), draft_fp.size());
 		}
 		const uint32_t mode = static_cast<uint32_t>(opts.mode);
@@ -426,6 +422,15 @@ Digest16 compute_prefix_namespace(const EngineOptions &opts,
 											    : 0u;
 			append_str(buf, "longrope");
 			append_val(buf, lr_long);
+		}
+		if (draft_store && draft_cfg &&
+		    draft_cfg->rope_scaling.type == RopeScalingType::LongRope) {
+			const uint8_t dlr_long =
+				rope_longrope_uses_long(draft_cfg->rope_scaling, opts.context_len)
+					? 1u
+					: 0u;
+			append_str(buf, "draft_longrope");
+			append_val(buf, dlr_long);
 		}
 		if (has_recurrent_delta_s) {
 			if (opts.state_format != RecurrentStateFormat::Fp32)
@@ -3478,10 +3483,15 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				model_has_recurrent_delta_s(cfg_) ||
 				(opts_.mode == ExecMode::Speculative && opts_.draft_mode == DraftMode::External &&
 				 draft_store_ != nullptr && model_has_recurrent_delta_s(draft_cfg_));
+			const ModelConfig *dcfg =
+				(opts_.mode == ExecMode::Speculative &&
+			         opts_.draft_mode == DraftMode::External && draft_store_ != nullptr)
+					? &draft_cfg_
+					: nullptr;
 			pcfg.disk.namespace_hash = compute_prefix_namespace(
-				opts_, cfg_, *store_, draft_store_.get(), tok_,
-				primary_.get(), secondary_.get(),
-				resolved_split_layer_, resolved_hip_experts_, has_rec_delta_s, portable);
+				opts_, cfg_, *store_, draft_store_.get(), dcfg, tok_,
+				primary_.get(), secondary_.get(), resolved_split_layer_,
+				resolved_hip_experts_, has_rec_delta_s, portable);
 			pcfg.disk.portable_pure_kv = portable;
 			pcfg.disk.dir = opts_.prefix_cache_dir.empty()
 						? default_prefix_cache_dir()
