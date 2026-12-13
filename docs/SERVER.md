@@ -22,7 +22,7 @@ Common server flags:
 | --- | --- | --- |
 | `--host <addr>` | `127.0.0.1` | Listen address. Logs a startup warning if non-loopback without an API key. |
 | `--port <port>` | `18080` | Listen port. |
-| `--mode <mode>` | `single-metal` | Execution mode (`auto`, `single-hip`, `single-metal`, `layer-split`, `expert-split`, `speculative`, `prefill-decode`, `prefill-accel`, `single-cpu`). |
+| `--mode <mode>` | `single-metal` | Execution mode (`auto`, `single-hip`, `single-metal`, `single-cuda`, `layer-split`, `expert-split`, `speculative`, `prefill-decode`, `prefill-accel`, `single-cpu`). |
 | `--auto-policy <policy>` | `hip-first` | Placement policy for `--mode auto` (`hip-first`, `metal-first`, `unified-first`, `metal-only`). |
 | `--estimate-only` | off | Print the zero-GPU fit plan and estimated Metal/R9700 memory footprint, then exit without loading weights. |
 | `--idle-release <dur>` | `off` | Unload weights into `dormant` state after inactivity (`off`, seconds, `90s`, `10m`, `1.5h`); transparently reloads on next request. |
