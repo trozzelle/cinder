@@ -10,12 +10,15 @@
 #include "gguf.h"
 #include "hf_config.h"
 #include "json.h"
+#include "kv_block_pool.h"
+#include "model_fit.h"
 #include "model_config.h"
 #include "model_store.h"
 #include "model_weight_manifest.h"
 #include "rope_math.h"
 #include "scheduler.h"
 #include "tokenizer.h"
+#include "tool_call.h"
 
 #include <cerrno>
 #include <cmath>
@@ -1618,6 +1621,162 @@ void test_gemma_cpu_oracle()
 	}
 }
 
+void test_gemma_model_fit_and_tool_call()
+{
+	/* 1. model_fit bounded SWA ring sizing for Gemma 2 (1:1 SWA/full) and Gemma 3 (5:1 SWA/full) */
+	class EmptyStore : public ModelStore
+	{
+	public:
+		bool is_open() const override
+		{
+			return true;
+		}
+		size_t file_size() const override
+		{
+			return 0u;
+		}
+		size_t shard_count() const override
+		{
+			return 1u;
+		}
+		int parse_model_config(ModelConfig &, std::string *) const override
+		{
+			return -ENOTSUP;
+		}
+		int load_tokenizer(Tokenizer &, std::string *) const override
+		{
+			return -ENOTSUP;
+		}
+		const TensorView *find_tensor(const std::string &) const override
+		{
+			return nullptr;
+		}
+		void for_each_tensor(const std::function<void(const std::string &,
+		                                              const TensorView &)> &) const override
+		{
+		}
+		int materialize_tensor(const TensorView &, std::vector<uint8_t> &, const uint8_t **,
+		                       size_t *, std::string *) const override
+		{
+			return -ENOTSUP;
+		}
+	};
+	EmptyStore store;
+
+	/* Gemma 2 27B: 46 layers, alternating 23 SWA (W=4096) + 23 full */
+	{
+		ModelConfig g2{};
+		g2.arch = ArchKind::Gemma;
+		g2.n_layers = 46u;
+		g2.d_model = 4608u;
+		g2.d_ff = 36864u;
+		g2.n_heads = 32u;
+		g2.n_kv_heads = 16u;
+		g2.head_dim = 128u;
+		g2.max_seq_len = 8192u;
+		g2.sliding_window = 4096u;
+		g2.layer_sliding_windows.resize(46u, 0u);
+		for (uint32_t l = 0u; l < 46u; l++)
+			g2.layer_sliding_windows[l] = ((l & 1u) == 0u) ? 4096u : 0u;
+
+		ModelFootprint fp{};
+		CHECK(inspect_model_footprint_store(store, g2, KvCacheType::F16, KvCacheType::F16,
+		                                    fp) == 0,
+		      "model_fit Gemma 2 27B footprint succeeds");
+		const uint64_t row_bytes = 16ull * (256ull + 256ull);
+		CHECK(fp.kv_bytes_per_token == 23ull * row_bytes,
+		      "Gemma 2 27B charges kv_bytes_per_token only for 23 full-attention layers");
+		const uint64_t exp_rblks = KvBlockPool::swa_ring_blocks_for(4096u, 8192u, 512u);
+		CHECK(exp_rblks == 289u && exp_rblks < KvBlockPool::blocks_for_tokens(8192u),
+		      "Gemma 2 27B SWA ring bounded at 289 blocks (< 512 full-context blocks)");
+		CHECK(fp.recurrent_state_per_slot == 23ull * exp_rblks * kKvBlockSize * row_bytes,
+		      "Gemma 2 27B bounds 23 SWA layers in recurrent_state_per_slot");
+	}
+
+	/* Gemma 3 27B: 62 layers, 5:1 SWA (52 SWA W=1024 + 10 full), 128K context */
+	{
+		ModelConfig g3{};
+		g3.arch = ArchKind::Gemma;
+		g3.n_layers = 62u;
+		g3.d_model = 5376u;
+		g3.d_ff = 21504u;
+		g3.n_heads = 32u;
+		g3.n_kv_heads = 16u;
+		g3.head_dim = 128u;
+		g3.max_seq_len = 131072u;
+		g3.sliding_window = 1024u;
+		g3.layer_sliding_windows.resize(62u, 0u);
+		uint64_t n_full = 0u, n_swa = 0u;
+		for (uint32_t l = 0u; l < 62u; l++) {
+			const bool is_full = (((l + 1u) % 6u) == 0u);
+			g3.layer_sliding_windows[l] = is_full ? 0u : 1024u;
+			if (is_full)
+				n_full++;
+			else
+				n_swa++;
+		}
+		CHECK(n_full == 10u && n_swa == 52u,
+		      "Gemma 3 27B 62-layer 5:1 split = 52 SWA + 10 full");
+
+		ModelFootprint fp{};
+		CHECK(inspect_model_footprint_store(store, g3, KvCacheType::F16, KvCacheType::F16,
+		                                    fp) == 0,
+		      "model_fit Gemma 3 27B footprint succeeds");
+		const uint64_t row_bytes = 16ull * (256ull + 256ull);
+		CHECK(fp.kv_bytes_per_token == n_full * row_bytes,
+		      "Gemma 3 27B charges kv_bytes_per_token only for 10 full-attention layers");
+		const uint64_t exp_rblks = KvBlockPool::swa_ring_blocks_for(1024u, 131072u, 512u);
+		CHECK(exp_rblks == 97u && exp_rblks < KvBlockPool::blocks_for_tokens(131072u),
+		      "Gemma 3 27B SWA ring bounded at 97 blocks (< 8192 full-context blocks)");
+		CHECK(fp.recurrent_state_per_slot == n_swa * exp_rblks * kKvBlockSize * row_bytes,
+		      "Gemma 3 27B bounds 52 SWA layers in recurrent_state_per_slot");
+	}
+
+	/* 2. Gemma <start_function_call> tool-call auto-detection & incremental parser round-trip */
+	{
+		Tokenizer tok;
+		const ResolvedToolFormat rf =
+			resolve_tool_call_format("auto", "", tok, ArchKind::Gemma);
+		CHECK(rf.format == ToolCallFormat::Gemma,
+		      "resolve_tool_call_format auto-selects Gemma for ArchKind::Gemma");
+
+		std::vector<ToolFunction> tools;
+		ToolFunction tf{};
+		tf.name = "get_weather";
+		tf.description = "Fetch current weather";
+		tools.push_back(tf);
+
+		ToolCallStreamParser parser(rf.format, &tools);
+		const std::string stream =
+			"<start_function_call>call:get_weather{city:<escape>Paris, FR<escape>,"
+			"units:<escape>celsius<escape>}<end_function_call>";
+		std::string content;
+		std::vector<ParsedToolCall> calls;
+		for (size_t off = 0u; off < stream.size(); off += 7u) {
+			const size_t n = std::min<size_t>(7u, stream.size() - off);
+			parser.feed(std::string_view(stream.data() + off, n), content, calls);
+		}
+		parser.finish(content, calls);
+
+		CHECK(parser.saw_tool_call(), "Gemma parser saw tool call");
+		CHECK(content.empty(), "Gemma tool call emits no spurious prose content");
+		CHECK(calls.size() == 1u && calls[0].name == "get_weather",
+		      "Gemma tool call name parsed");
+		if (calls.size() == 1u) {
+			JsonValue args;
+			CHECK(json_parse(calls[0].arguments, args, nullptr) == 0 &&
+			              args.is_object(),
+			      "Gemma tool call arguments valid JSON object");
+			const JsonValue *city = args.find("city");
+			const JsonValue *units = args.find("units");
+			CHECK(city && city->is_string() && city->as_string() == "Paris, FR",
+			      "Gemma <escape> city unescaped");
+			CHECK(units && units->is_string() && units->as_string() == "celsius",
+			      "Gemma <escape> units unescaped");
+		}
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -1627,6 +1786,7 @@ int main()
 	test_gemma_gguf_loaders();
 	test_gemma_tokenizer();
 	test_gemma_cpu_oracle();
+	test_gemma_model_fit_and_tool_call();
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_gemma: %d failure(s)\n", g_failures);
 		return 1;
