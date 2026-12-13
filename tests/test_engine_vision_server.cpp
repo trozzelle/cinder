@@ -1974,6 +1974,12 @@ void test_model_fit_from_checkpoint(const VlmFixture &fx)
 	REQUIRE(inspect_model_footprint(fx.model_dir.string(), KvCacheType::F16, KvCacheType::F16, fp, &err) == 0);
 	CHECK(!fp.has_vision && fp.vision_bytes == 0u);
 	CHECK(fp.total_weight_bytes > 0u);
+	/* MetadataOnlyStore must forward has_vision_weights() and parse_vision_config() for embedded/mmproj vision. */
+	std::unique_ptr<ModelStore> meta_vis;
+	REQUIRE(open_model_store(fx.mmproj, meta_vis, &err, ModelStoreOpenMode::Metadata) == 0);
+	CHECK(meta_vis->has_vision_weights());
+	VisionConfig mvcfg;
+	CHECK(meta_vis->parse_vision_config(mvcfg, &err) == 0 && mvcfg.valid());
 }
 
 bool has_flag(const std::vector<std::string> &a, const std::string &f)

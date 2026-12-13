@@ -306,6 +306,8 @@ int decode_images(const JsonValue &arr, const std::string &where, MediaSink &med
 		if (media.images.size() + decoded.size() > media.max_images)
 			return reject(err, "too many images/pages in one request (at most " +
 			                           std::to_string(media.max_images) + ")");
+		if (!vision_decoded_pixels_within_budget(media.images, decoded))
+			return reject(err, "total decoded image pixels in request exceed 64 MP limit");
 		for (DecodedImage &im : decoded) {
 			media.images.push_back(std::move(im));
 			media.details.push_back(VisionDetailLevel::Auto);
