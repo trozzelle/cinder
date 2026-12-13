@@ -750,6 +750,8 @@ const char *fit_arch_name(ArchKind a)
 	case ArchKind::Glm5Next:     return "glm5_next";
 	case ArchKind::Mistral:
 		return "mistral";
+	case ArchKind::Gemma:
+		return "gemma";
 	}
 	return "unknown";
 }

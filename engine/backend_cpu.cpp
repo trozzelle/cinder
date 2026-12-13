@@ -55,6 +55,21 @@ inline float sigmoid_f32(float x)
 	return 1.0f / (1.0f + std::expf(-x));
 }
 
+inline float gelu_tanh_f32(float x)
+{
+	constexpr float kSqrt2OverPi = 0.7978845608028654f;
+	constexpr float kCoeff = 0.044715f;
+	return 0.5f * x * (1.0f + std::tanh(kSqrt2OverPi * (x + kCoeff * x * x * x)));
+}
+
+inline void apply_logit_softcap(float *data, size_t count, float cap)
+{
+	if (cap <= 0.0f)
+		return;
+	for (size_t i = 0; i < count; i++)
+		data[i] = cap * std::tanh(data[i] / cap);
+}
+
 inline TensorView expert_slice_2d(const TensorView &t3d,
 				  uint32_t expert_idx,
 				  uint64_t row_off = 0u,
@@ -96,7 +111,9 @@ struct CpuLayerWeights {
 
 	/* Standard RMSNorm weights (when !uses_mhc) */
 	std::vector<float> attn_norm_w;
+	std::vector<float> attn_post_norm_w;
 	std::vector<float> ffn_norm_w;
+	std::vector<float> ffn_post_norm_w;
 
 	/* mHC weights (when uses_mhc) */
 	CpuHcBlock hc_attn;
@@ -649,6 +666,10 @@ public:
 				return -EINVAL;
 			float *dst0 = hidden_.data() + static_cast<size_t>(t) * res_dim;
 			dequant_weight_row(emb_b, static_cast<uint64_t>(id), d, dst0);
+			if (cfg_.embed_scale != 1.0f) {
+				for (size_t i = 0; i < d; i++)
+					dst0[i] *= cfg_.embed_scale;
+			}
 			for (size_t c = 1; c < hc; c++)
 				std::memcpy(dst0 + c * d, dst0, d * sizeof(float));
 		}
@@ -934,6 +955,8 @@ public:
 		}
 
 		matmul(normed.data(), out_tokens, lm_head_, nullptr, logits_out);
+		apply_logit_softcap(logits_out, static_cast<size_t>(out_tokens) * cfg_.vocab_size,
+		                    cfg_.final_logit_softcap);
 		return 0;
 	}
 
@@ -1032,6 +1055,8 @@ public:
 		rmsnorm_rows(d_model_rows, output_norm_w_.data(), normed.data(),
 			     n_rows, d, cfg_.rms_eps);
 		matmul(normed.data(), n_rows, lm_head_, nullptr, logits_out);
+		apply_logit_softcap(logits_out, static_cast<size_t>(n_rows) * cfg_.vocab_size,
+		                    cfg_.final_logit_softcap);
 		return 0;
 	}
 
@@ -2573,6 +2598,10 @@ private:
 		if (lw.uses_mhc) {
 			layer_post(hidden_.data(), block_out.data(), inject.data(), n_tokens);
 		} else {
+			if (cfg_.has_post_norms && !lw.attn_post_norm_w.empty()) {
+				rmsnorm_rows(block_out.data(), lw.attn_post_norm_w.data(),
+				             block_out.data(), n_tokens, d, cfg_.rms_eps);
+			}
 			for (size_t i = 0; i < block_out.size(); i++)
 				hidden_[i] += block_out[i];
 		}
@@ -2600,6 +2629,10 @@ private:
 		if (lw.uses_mhc) {
 			layer_post(hidden_.data(), block_out.data(), inject.data(), n_tokens);
 		} else {
+			if (cfg_.has_post_norms && !lw.ffn_post_norm_w.empty()) {
+				rmsnorm_rows(block_out.data(), lw.ffn_post_norm_w.data(),
+				             block_out.data(), n_tokens, d, cfg_.rms_eps);
+			}
 			for (size_t i = 0; i < block_out.size(); i++)
 				hidden_[i] += block_out[i];
 		}
@@ -3282,6 +3315,12 @@ private:
 		} else {
 			if ((rc = load_f32_vec(store, m.attn_norm, lw.attn_norm_w)) != 0 ||
 			    (rc = load_f32_vec(store, m.ffn_norm, lw.ffn_norm_w)) != 0)
+				return rc;
+			if (m.attn_post_norm &&
+			    (rc = load_f32_vec(store, m.attn_post_norm, lw.attn_post_norm_w)) != 0)
+				return rc;
+			if (m.ffn_post_norm &&
+			    (rc = load_f32_vec(store, m.ffn_post_norm, lw.ffn_post_norm_w)) != 0)
 				return rc;
 		}
 
@@ -4569,7 +4608,7 @@ private:
 		std::vector<float> scores;
 		std::vector<uint32_t> selected_pos;
 		std::vector<std::pair<float, uint32_t>> blk_scores;
-		const float scale = 1.0f / std::sqrtf(static_cast<float>(hd));
+		const float scale = cfg_.effective_attn_scale();
 		const uint32_t gqa_ratio = (nkvh > 0u) ? (nh / nkvh) : 1u;
 
 		for (uint32_t t = 0; t < n_tokens; t++) {
@@ -4670,7 +4709,13 @@ private:
 					const uint32_t off_in_blk = s & (kKvBlockSize - 1u);
 					const uint64_t k_off = kv_pool_row_offset(
 						phys_blk, kvh, off_in_blk, nkvh, k_rb);
-					const float sc = dot_kv_row_rotated(kv_tk, pk.k_pool.data() + k_off, qh_use, hd) * scale;
+					float sc =
+						dot_kv_row_rotated(kv_tk, pk.k_pool.data() + k_off,
+					                           qh_use, hd) *
+						scale;
+					if (cfg_.attn_logit_softcap > 0.0f)
+						sc = cfg_.attn_logit_softcap *
+						     std::tanh(sc / cfg_.attn_logit_softcap);
 					scores[idx_s] = sc;
 					if (sc > max_s)
 						max_s = sc;
@@ -4816,7 +4861,7 @@ private:
 		std::vector<float> scores;
 		std::vector<uint32_t> selected_pos;
 		std::vector<std::pair<float, uint32_t>> blk_scores;
-		const float scale = 1.0f / std::sqrtf(static_cast<float>(hd));
+		const float scale = cfg_.effective_attn_scale();
 		const uint32_t gqa_ratio = (nkvh > 0u) ? (nh / nkvh) : 1u;
 
 		for (uint32_t t = 0; t < n_tokens; t++) {
@@ -4894,7 +4939,10 @@ private:
 					float dot = 0.0f;
 					for (uint32_t i = 0; i < hd; i++)
 						dot += qh[i] * f16_to_f32(ks[i]);
-					const float sc = dot * scale;
+					float sc = dot * scale;
+					if (cfg_.attn_logit_softcap > 0.0f)
+						sc = cfg_.attn_logit_softcap *
+						     std::tanh(sc / cfg_.attn_logit_softcap);
 					scores[idx_s] = sc;
 					if (sc > max_s)
 						max_s = sc;
@@ -5126,11 +5174,16 @@ private:
 		matmul(x_norm, n_tokens, lw.ffn_gate, nullptr, gate.data());
 		matmul(x_norm, n_tokens, lw.ffn_up,   nullptr, up.data());
 
-		/* GLM-5.3 clamps its dense SwiGLU like the experts' (swiglu_limit). */
+		/* GLM-5.3 clamps its dense SwiGLU like the experts' (swiglu_limit); Gemma uses GeGLU tanh. */
 		const bool clamp = cfg_.is_glm5() && cfg_.swiglu_limit > 0.0f;
-		for (size_t i = 0; i < n_ff; i++)
-			gate[i] = clamp ? mla_swiglu(gate[i], up[i], cfg_.swiglu_limit) : silu_f32(gate[i]) * up[i];
-
+		if (cfg_.ffn_act == FfnActivation::GeGluTanh) {
+			for (size_t i = 0; i < n_ff; i++)
+				gate[i] = gelu_tanh_f32(gate[i]) * up[i];
+		} else {
+			for (size_t i = 0; i < n_ff; i++)
+				gate[i] = clamp ? mla_swiglu(gate[i], up[i], cfg_.swiglu_limit)
+				                : silu_f32(gate[i]) * up[i];
+		}
 		matmul(gate.data(), n_tokens, lw.ffn_down, nullptr, out_ffn);
 	}
 

@@ -1620,6 +1620,9 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	} else if (out.arch_name == "mistral3" || out.arch_name == "ministral" ||
 	           out.arch_name == "ministral3") {
 		out.arch = ArchKind::Mistral;
+	} else if (out.arch_name == "gemma" || out.arch_name == "gemma2" ||
+	           out.arch_name == "gemma3") {
+		out.arch = ArchKind::Gemma;
 	} else {
 		set_err(err, "unsupported general.architecture '" + out.arch_name + "'");
 		return -ENOTSUP;
@@ -1818,11 +1821,9 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			out.image_token_id = tid;
 	}
 
-	out.rope_neox = (out.arch == ArchKind::Qwen2 ||
-			 out.arch == ArchKind::Qwen3 ||
-			 out.arch == ArchKind::Qwen35 ||
-			 out.arch == ArchKind::Qwen35Moe ||
-			 out.arch == ArchKind::Qwen4Exp);
+	out.rope_neox = (out.arch == ArchKind::Qwen2 || out.arch == ArchKind::Qwen3 ||
+	                 out.arch == ArchKind::Qwen35 || out.arch == ArchKind::Qwen35Moe ||
+	                 out.arch == ArchKind::Qwen4Exp || out.arch == ArchKind::Gemma);
 
 	if (const TensorView *emb = find_tensor("token_embd.weight");
 	    emb && emb->ndims >= 2 &&
@@ -2206,6 +2207,84 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			set_err(err, "position-dependent attention temperature scaling ('" + p +
 			                     "attention.temperature_scale') is not yet supported");
 			return -ENOTSUP;
+		}
+		if (out.arch == ArchKind::Gemma) {
+			out.embed_scale = std::sqrt(static_cast<float>(out.d_model));
+			out.ffn_act = FfnActivation::GeGluTanh;
+			const bool has_gemma_post_norms =
+				(find_tensor("blk.0.attn_post_norm.weight") != nullptr ||
+			         find_tensor("blk.0.post_attention_norm.weight") != nullptr) &&
+				(find_tensor("blk.0.ffn_post_norm.weight") != nullptr ||
+			         find_tensor("blk.0.post_ffw_norm.weight") != nullptr);
+			out.has_post_norms = (out.arch_name != "gemma") || has_gemma_post_norms;
+
+			if (get_f32(p + "attn_logit_softcapping", out.attn_logit_softcap)) {
+				if (!std::isfinite(out.attn_logit_softcap) ||
+				    out.attn_logit_softcap < 0.0f) {
+					set_err(err, "invalid negative or non-finite '" + p +
+					                     "attn_logit_softcapping'");
+					return -EINVAL;
+				}
+			}
+			if (get_f32(p + "final_logit_softcapping", out.final_logit_softcap)) {
+				if (!std::isfinite(out.final_logit_softcap) ||
+				    out.final_logit_softcap < 0.0f) {
+					set_err(err, "invalid negative or non-finite '" + p +
+					                     "final_logit_softcapping'");
+					return -EINVAL;
+				}
+			}
+			if (get_f32(p + "rope.freq_base_swa", out.rope_theta_local)) {
+				if (!std::isfinite(out.rope_theta_local) ||
+				    out.rope_theta_local < 0.0f) {
+					set_err(err, "invalid negative or non-finite '" + p +
+					                     "rope.freq_base_swa'");
+					return -EINVAL;
+				}
+			}
+
+			if (out.sliding_window > 0u && out.layer_sliding_windows.empty()) {
+				if (out.arch_name == "gemma2") {
+					out.layer_sliding_windows.resize(out.n_layers, 0u);
+					for (uint32_t l = 0u; l < out.n_layers; l++)
+						out.layer_sliding_windows[l] =
+							((l & 1u) == 0u) ? out.sliding_window : 0u;
+				} else if (out.arch_name == "gemma3") {
+					out.layer_sliding_windows.resize(out.n_layers, 0u);
+					for (uint32_t l = 0u; l < out.n_layers; l++)
+						out.layer_sliding_windows[l] =
+							(((l + 1u) % 6u) == 0u)
+								? 0u
+								: out.sliding_window;
+				}
+			}
+			if (out.arch_name == "gemma3" && out.has_any_swa() &&
+			    out.rope_theta_local == 0.0f)
+				out.rope_theta_local = 10000.0f;
+
+			float explicit_scale = 0.0f;
+			float qpas = 0.0f;
+			if (get_f32(p + "attention.scale", explicit_scale)) {
+				if (!std::isfinite(explicit_scale) || explicit_scale <= 0.0f) {
+					set_err(err, "invalid non-positive or non-finite '" + p +
+					                     "attention.scale'");
+					return -EINVAL;
+				}
+				out.attn_scale_override = explicit_scale;
+			} else if (get_f32(p + "attention.query_pre_attn_scalar", qpas)) {
+				if (!std::isfinite(qpas) || qpas <= 0.0f) {
+					set_err(err, "invalid non-positive or non-finite '" + p +
+					                     "attention.query_pre_attn_scalar'");
+					return -EINVAL;
+				}
+				out.attn_scale_override = 1.0f / std::sqrt(qpas);
+			} else if (out.arch_name == "gemma2" && out.d_model == 4608u &&
+			           out.n_heads == 32u && out.head_dim == 128u) {
+				out.attn_scale_override = 1.0f / std::sqrt(144.0f);
+			} else if (out.arch_name == "gemma3" && out.d_model == 5376u &&
+			           out.n_heads == 32u && out.head_dim == 128u) {
+				out.attn_scale_override = 1.0f / std::sqrt(168.0f);
+			}
 		}
 	}
 

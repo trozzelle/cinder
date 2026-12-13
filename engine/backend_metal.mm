@@ -676,6 +676,14 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
+		if (cfg.embed_scale != 1.0f || cfg.has_post_norms ||
+		    cfg.ffn_act != FfnActivation::SwiGlu || cfg.attn_scale_override > 0.0f ||
+		    cfg.attn_logit_softcap > 0.0f || cfg.final_logit_softcap > 0.0f) {
+			std::fprintf(stderr,
+			             "MetalBackend: Gemma model capabilities are not yet supported "
+			             "on this backend\n");
+			return -ENOTSUP;
+		}
 		if (!slice.experts_only) {
 			for (uint32_t l = layer_start; l < layer_end && l < cfg.n_layers; l++) {
 				if (cfg.qsa_compress_ratio(l) > 0u &&
