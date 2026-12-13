@@ -2270,7 +2270,7 @@ private:
 			if (rc != 0)
 				return rc;
 		}
-		h_step_args_ = DecodeStepArgs{pos, pos + 1u, slot_id, 0u};
+		h_step_args_ = DecodeStepArgs{pos, pos + 1u, slot_id, 0u, pos};
 		int rc = memcpy_async(d_step_args_, &h_step_args_, sizeof(h_step_args_), kHipMemcpyHostToDevice);
 		if (rc != 0)
 			return rc;
