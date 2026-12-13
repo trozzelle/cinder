@@ -101,6 +101,8 @@ struct VisionConfig {
 	uint32_t mm_tokens_per_image     = 0u; /* e.g. 256 for Gemma 3 (16x16 post avg-pool) */
 	uint64_t min_pixels              = 0u; /* Qwen3Vl shortest_edge (default 65536) */
 	uint64_t max_pixels              = 0u; /* Qwen3Vl longest_edge (default 16777216) */
+	uint64_t video_min_pixels        = 0u; /* Qwen3Vl video_processor shortest_edge (default 4096) */
+	uint64_t video_max_pixels        = 0u; /* Qwen3Vl video_processor longest_edge (default 25165824) */
 
 	float rope_theta = 10000.0f;
 	float norm_eps   = 1e-6f;
@@ -113,6 +115,7 @@ struct VisionConfig {
 
 	/* Optional multimodal framing token IDs (-1 when unset). */
 	int32_t image_token_id        = -1;
+	int32_t video_token_id        = -1;
 	int32_t vision_start_token_id = -1;
 	int32_t vision_end_token_id   = -1;
 	int32_t image_break_token_id  = -1;
@@ -148,13 +151,21 @@ struct VisionConfig {
  * token sequence. Used for visual embedding injection, 3D MRoPE, and collision-free
  * multimodal PrefixCache key construction.
  */
+inline bool vision_uses_native_video(const VisionConfig &cfg)
+{
+	return cfg.arch == VisionArch::Qwen3Vl && cfg.temporal_patch_size > 1u;
+}
+
 struct VisionImageSpan {
 	uint32_t token_offset = 0u; /* First visual placeholder token index in prompt_ids */
 	uint32_t n_tokens     = 0u; /* Number of visual embeddings injected (may be < span if Pixtral breaks) */
-	uint32_t grid_t       = 1u; /* Post-merge temporal count (1 for still images) */
+	uint32_t grid_t       = 1u; /* Post-merge temporal count (1 for images and per-slice Qwen3-VL video spans) */
 	uint32_t grid_h       = 0u; /* Post-merge height (merged_h) */
 	uint32_t grid_w       = 0u; /* Post-merge width (merged_w) */
-	uint32_t image_index  = 0u; /* Index into GenerateRequest::images */
+	uint32_t image_index  = 0u; /* Index into GenerateRequest::images (when !is_video) */
+	bool     is_video     = false; /* True for native temporal video slices (Qwen3-VL) */
+	uint32_t video_index  = 0u; /* Index into GenerateRequest::videos (when is_video) */
+	uint32_t slice_offset = 0u; /* Row offset into batched VisionOutput (ti * merged_h * merged_w) */
 	/* Optional per-embedding prompt offsets when visual tokens are non-contiguous (e.g. Pixtral IMG_BREAK). */
 	std::vector<uint32_t> explicit_token_offsets;
 };

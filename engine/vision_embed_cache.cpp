@@ -38,6 +38,13 @@ size_t VisionEmbedCache::KeyHash::operator()(const VisionEmbedCacheKey &k) const
 	h = fnv_mix(h, k.model_fp.data(), k.model_fp.size());
 	h = fnv_mix(h, k.image_sha256.data(), k.image_sha256.size());
 	h ^= (static_cast<uint64_t>(k.resized_w) << 32) | k.resized_h;
+	const uint8_t gt_le[4] = {
+		static_cast<uint8_t>(k.grid_t & 0xFFu),
+		static_cast<uint8_t>((k.grid_t >> 8) & 0xFFu),
+		static_cast<uint8_t>((k.grid_t >> 16) & 0xFFu),
+		static_cast<uint8_t>((k.grid_t >> 24) & 0xFFu),
+	};
+	h = fnv_mix(h, gt_le, sizeof(gt_le));
 	return static_cast<size_t>(final_mix(h));
 }
 

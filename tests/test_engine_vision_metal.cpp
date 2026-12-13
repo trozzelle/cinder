@@ -390,6 +390,39 @@ static void test_vision_qwen3vl()
 		populate_qwen_projector(st, vc);
 		run_vision_parity("qwen3vl 2x6x8 depth10", st, vc, make_prep(vc, 2u, 6u, 8u, 1002u), 2u, {make_prep(vc, 2u, 8u, 12u, 2002u)});
 	}
+	/* Video temporal grid (3 slices of 6 x 8) batched vs independent per-slice Metal parity. */
+	{
+		SyntheticVisionStore st;
+		VisionConfig         vc = qwen_cfg(3u, {0u, 2u});
+		st.vis_cfg = vc;
+		st.has_vis = true;
+		populate_vit_blocks(st, vc, false);
+		populate_qwen_projector(st, vc);
+		const PreprocessedImage batched = make_prep(vc, 3u, 6u, 8u, 1004u);
+		run_vision_parity("qwen3vl video 3x6x8", st, vc, batched, 2u, {});
+		if (!g_skip_metal) {
+			auto mtl = create_metal_vision_backend();
+			std::string err;
+			CHECKF(mtl && mtl->load(st, vc, &err) == 0, "video 3x6x8 metal load: %s", err.c_str());
+			VisionOutput bout;
+			CHECKF(mtl && mtl->encode(batched, bout, &err) == 0, "video 3x6x8 metal encode: %s", err.c_str());
+			const size_t sp = static_cast<size_t>(6u) * 8u * batched.patch_dim;
+			const size_t so = static_cast<size_t>(3u) * 4u * vc.out_hidden_size;
+			for (uint32_t ti = 0u; ti < 3u; ++ti) {
+				PreprocessedImage one = batched;
+				one.geom.grid_t = 1u;
+				one.geom.n_patches = 48u;
+				one.geom.n_visual_tokens = 12u;
+				one.patches.assign(batched.patches.begin() + ti * sp,
+						   batched.patches.begin() + (ti + 1u) * sp);
+				VisionOutput sout;
+				CHECKF(mtl->encode(one, sout, &err) == 0, "video slice metal encode: %s", err.c_str());
+				std::vector<float> bslice(bout.embeddings.begin() + ti * so,
+							  bout.embeddings.begin() + (ti + 1u) * so);
+				expect_parity("qwen3vl video slice " + std::to_string(ti), bslice, sout.embeddings);
+			}
+		}
+	}
 	/* Single merge block (2 x 2 patches). */
 	{
 		SyntheticVisionStore st;

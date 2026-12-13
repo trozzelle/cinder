@@ -1915,17 +1915,40 @@ int hf_parse_vision_config(const std::string &dir_path,
 	/* Preprocessor sidecar overrides defaults; vision_config below is authoritative. */
 	{
 		JsonValue   pp_root;
+		JsonValue   proc_root;
 		std::string raw;
 		const JsonValue *pp = nullptr;
+		const JsonValue *vp = nullptr;
+		if (!dir_path.empty() &&
+		    hf_read_file_string(hf_join_path(dir_path, "processor_config.json"), raw) &&
+		    json_parse(raw, proc_root, nullptr) == 0 && proc_root.is_object()) {
+			if (const JsonValue *vpo = proc_root.find("video_processor"); vpo && vpo->is_object())
+				vp = vpo;
+		}
+		raw.clear();
 		if (!dir_path.empty() &&
 		    hf_read_file_string(hf_join_path(dir_path, "preprocessor_config.json"), raw) &&
 		    json_parse(raw, pp_root, nullptr) == 0 && pp_root.is_object()) {
 			pp = &pp_root;
-		} else if (!dir_path.empty() &&
-			   hf_read_file_string(hf_join_path(dir_path, "processor_config.json"), raw) &&
-			   json_parse(raw, pp_root, nullptr) == 0 && pp_root.is_object()) {
-			if (const JsonValue *ip = pp_root.find("image_processor"); ip && ip->is_object())
+		} else if (proc_root.is_object()) {
+			if (const JsonValue *ip = proc_root.find("image_processor"); ip && ip->is_object())
 				pp = ip;
+		}
+		if (vp && out_cfg.arch == VisionArch::Qwen3Vl) {
+			uint32_t u = 0u;
+			if (get_u32_any(vp, nullptr, "temporal_patch_size", u) && u > 0u)
+				out_cfg.temporal_patch_size = u;
+			const JsonValue *vsz = vp->find("size");
+			if (vsz && vsz->is_object()) {
+				if (const JsonValue *v = vsz->find("shortest_edge"); v && v->is_number() && v->as_int(0) > 0)
+					out_cfg.video_min_pixels = static_cast<uint64_t>(v->as_int(0));
+				if (const JsonValue *v = vsz->find("longest_edge"); v && v->is_number() && v->as_int(0) > 0)
+					out_cfg.video_max_pixels = static_cast<uint64_t>(v->as_int(0));
+			}
+			if (const JsonValue *v = vp->find("min_pixels"); v && v->is_number() && v->as_int(0) > 0)
+				out_cfg.video_min_pixels = static_cast<uint64_t>(v->as_int(0));
+			if (const JsonValue *v = vp->find("max_pixels"); v && v->is_number() && v->as_int(0) > 0)
+				out_cfg.video_max_pixels = static_cast<uint64_t>(v->as_int(0));
 		}
 		if (pp) {
 			json_f32x3(pp, "image_mean", out_cfg.image_mean);
@@ -2055,6 +2078,8 @@ int hf_parse_vision_config(const std::string &dir_path,
 
 	if (!json_i32_any(rt, tc, "image_token_id", out_cfg.image_token_id))
 		json_i32_any(rt, tc, "image_token_index", out_cfg.image_token_id);
+	if (!json_i32_any(rt, tc, "video_token_id", out_cfg.video_token_id))
+		json_i32_any(rt, tc, "video_token_index", out_cfg.video_token_id);
 	json_i32_any(rt, tc, "vision_start_token_id", out_cfg.vision_start_token_id);
 	json_i32_any(rt, tc, "vision_end_token_id", out_cfg.vision_end_token_id);
 	json_i32_any(vc, rt, "image_break_token_id", out_cfg.image_break_token_id);

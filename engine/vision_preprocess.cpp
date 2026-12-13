@@ -6,6 +6,8 @@
  */
 #include "vision_preprocess.h"
 
+#include <CommonCrypto/CommonDigest.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -312,6 +314,230 @@ int vision_preprocess_image(const VisionConfig &cfg, const DecodedImage &img,
 			for (uint32_t c = 0u; c < g.grid_w; ++c)
 				pack_patch(&out.patches[idx++ * out.patch_dim], r, c);
 	}
+	return 0;
+}
+
+void vision_compute_video_sha256(DecodedVideo &vid)
+{
+	const uint32_t n = static_cast<uint32_t>(vid.frames.size());
+	const uint8_t hdr[4] = {
+		static_cast<uint8_t>(n & 0xFFu),
+		static_cast<uint8_t>((n >> 8) & 0xFFu),
+		static_cast<uint8_t>((n >> 16) & 0xFFu),
+		static_cast<uint8_t>((n >> 24) & 0xFFu),
+	};
+	CC_SHA256_CTX ctx;
+	CC_SHA256_Init(&ctx);
+	CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
+	for (const DecodedImage &f : vid.frames)
+		CC_SHA256_Update(&ctx, f.sha256.data(), static_cast<CC_LONG>(f.sha256.size()));
+	CC_SHA256_Final(vid.sha256.data(), &ctx);
+}
+
+std::vector<double> vision_plan_video_sample_times(double duration_sec,
+						   double source_fps,
+						   uint32_t total_frames,
+						   double target_fps,
+						   uint32_t min_frames,
+						   uint32_t max_frames)
+{
+	if (!std::isfinite(target_fps) || target_fps <= 0.0)
+		target_fps = 1.0;
+	target_fps = std::clamp(target_fps, 0.1, 30.0);
+	max_frames = std::max<uint32_t>(max_frames, 1u);
+	min_frames = std::clamp<uint32_t>(min_frames, 1u, max_frames);
+
+	if (!std::isfinite(duration_sec) || duration_sec <= 0.0)
+		return {0.0};
+
+	const double desired_f = std::floor(duration_sec * target_fps);
+	const uint32_t desired = (desired_f >= static_cast<double>(max_frames))
+					 ? max_frames
+					 : static_cast<uint32_t>(std::max(0.0, desired_f));
+	uint32_t n = std::clamp<uint32_t>(desired, min_frames, max_frames);
+	if (total_frames > 0u)
+		n = std::min<uint32_t>(n, total_frames);
+	if (n <= 1u)
+		return {0.0};
+
+	double end_t = duration_sec;
+	if (std::isfinite(source_fps) && source_fps > 0.0)
+		end_t = std::max(0.0, duration_sec - 0.5 / source_fps);
+
+	std::vector<double> out(n);
+	for (uint32_t i = 0u; i < n; ++i)
+		out[i] = end_t * static_cast<double>(i) / static_cast<double>(n - 1u);
+	return out;
+}
+
+std::vector<double> vision_video_slice_timestamps(const std::vector<double> &frame_timestamps,
+						  uint32_t temporal_patch_size)
+{
+	if (frame_timestamps.empty())
+		return {};
+	const uint32_t T = std::max<uint32_t>(temporal_patch_size, 1u);
+	const size_t   n = frame_timestamps.size();
+	const size_t   t_bar = ((n + T - 1u) / T) * T;
+	const size_t   grid_t = t_bar / T;
+	std::vector<double> out(grid_t, 0.0);
+	for (size_t gt = 0u; gt < grid_t; ++gt) {
+		const double t0 = frame_timestamps[std::min<size_t>(gt * T, n - 1u)];
+		const double t1 = frame_timestamps[std::min<size_t>(gt * T + T - 1u, n - 1u)];
+		const double avg = 0.5 * (t0 + t1);
+		out[gt] = (std::isfinite(avg) && avg > 0.0) ? avg : 0.0;
+	}
+	return out;
+}
+
+int vision_compute_video_grid(const VisionConfig &cfg,
+			      uint32_t n_frames,
+			      uint32_t src_w,
+			      uint32_t src_h,
+			      VisionDetailLevel detail,
+			      VisionGridGeometry &out,
+			      std::string *err)
+{
+	out = VisionGridGeometry{};
+	if (cfg.arch != VisionArch::Qwen3Vl)
+		return fail(err, "native temporal video grid requires Qwen3-VL vision architecture");
+	if (n_frames == 0u)
+		return fail(err, "empty video");
+	if (src_w == 0u || src_h == 0u)
+		return fail(err, "empty video frame");
+	if (cfg.patch_size == 0u || cfg.spatial_merge_size == 0u || cfg.temporal_patch_size == 0u)
+		return fail(err, "invalid vision config: patch_size/spatial_merge_size/temporal_patch_size");
+
+	const uint32_t P = cfg.patch_size;
+	const uint32_t m = cfg.spatial_merge_size;
+	const uint32_t T = cfg.temporal_patch_size;
+	const uint32_t factor = P * m;
+	const uint64_t t_bar = std::max<uint64_t>(T, ((static_cast<uint64_t>(n_frames) + T - 1u) / T) * T);
+	const uint64_t grid_t_u64 = t_bar / T;
+	if (grid_t_u64 == 0u || grid_t_u64 > 0xffffffffull)
+		return fail(err, "invalid video temporal grid");
+
+	double h = static_cast<double>(src_h);
+	double w = static_cast<double>(src_w);
+	if (std::max(h, w) / std::min(h, w) > 200.0)
+		return fail(err, "absolute aspect ratio must be smaller than 200");
+	if (h < factor || w < factor) {
+		const double scale = std::max(static_cast<double>(factor) / h, static_cast<double>(factor) / w);
+		h = std::floor(h * scale);
+		w = std::floor(w * scale);
+	}
+
+	const uint64_t min_px = cfg.video_min_pixels ? cfg.video_min_pixels : 4096ull;
+	const uint64_t max_px_total = cfg.video_max_pixels ? cfg.video_max_pixels : 25165824ull;
+	const uint64_t max_video_tokens = (detail == VisionDetailLevel::Low) ? 256ull : 768ull;
+	const uint64_t frame_cap = max_video_tokens * static_cast<uint64_t>(factor) * factor;
+	const uint64_t min_frame_px = static_cast<uint64_t>(std::llround(static_cast<double>(min_px) * 1.05));
+	const uint64_t pixels_per_frame =
+		std::max<uint64_t>(std::min<uint64_t>(frame_cap, max_px_total / t_bar), min_frame_px);
+	const uint64_t effective_max_px = pixels_per_frame * t_bar;
+
+	uint64_t hb = std::max<uint64_t>(factor, round_to_factor(h, factor));
+	uint64_t wb = std::max<uint64_t>(factor, round_to_factor(w, factor));
+	if (t_bar * hb * wb > effective_max_px) {
+		const double beta = std::sqrt((static_cast<double>(t_bar) * h * w) / static_cast<double>(effective_max_px));
+		hb = std::max<uint64_t>(factor, static_cast<uint64_t>(std::floor(h / beta / factor)) * factor);
+		wb = std::max<uint64_t>(factor, static_cast<uint64_t>(std::floor(w / beta / factor)) * factor);
+	} else if (t_bar * hb * wb < min_px) {
+		const double beta = std::sqrt(static_cast<double>(min_px) / (static_cast<double>(t_bar) * h * w));
+		hb = std::max<uint64_t>(factor, static_cast<uint64_t>(std::ceil(h * beta / factor)) * factor);
+		wb = std::max<uint64_t>(factor, static_cast<uint64_t>(std::ceil(w * beta / factor)) * factor);
+	}
+	if (hb > 0xffffffffull || wb > 0xffffffffull)
+		return fail(err, "resized video frame too large");
+
+	out.resized_h = static_cast<uint32_t>(hb);
+	out.resized_w = static_cast<uint32_t>(wb);
+	out.grid_t    = static_cast<uint32_t>(grid_t_u64);
+	out.grid_h    = out.resized_h / P;
+	out.grid_w    = out.resized_w / P;
+	out.merged_h  = out.grid_h / m;
+	out.merged_w  = out.grid_w / m;
+	if (out.grid_h == 0u || out.grid_w == 0u || out.merged_h == 0u || out.merged_w == 0u)
+		return fail(err, "degenerate video vision grid");
+
+	const uint64_t n_patches = static_cast<uint64_t>(out.grid_t) * out.grid_h * out.grid_w;
+	const uint64_t n_vis     = static_cast<uint64_t>(out.grid_t) * out.merged_h * out.merged_w;
+	if (n_patches > 0xffffffffull || n_vis > 0xffffffffull)
+		return fail(err, "video patch grid overflow");
+	out.n_patches       = static_cast<uint32_t>(n_patches);
+	out.n_visual_tokens = static_cast<uint32_t>(n_vis);
+	out.n_prompt_tokens = out.n_visual_tokens;
+	return 0;
+}
+
+int vision_preprocess_video(const VisionConfig &cfg,
+			    const DecodedVideo &video,
+			    VisionDetailLevel detail,
+			    PreprocessedImage &out,
+			    std::string *err)
+{
+	out = PreprocessedImage{};
+	if (video.frames.empty())
+		return fail(err, "empty video");
+	if (cfg.in_channels != 3u)
+		return fail(err, "vision preprocessing requires in_channels == 3");
+
+	const uint32_t src_w = video.frames[0].width;
+	const uint32_t src_h = video.frames[0].height;
+	if (src_w == 0u || src_h == 0u)
+		return fail(err, "malformed video frame");
+	const size_t expected_rgb = static_cast<size_t>(src_w) * src_h * 3u;
+	for (const DecodedImage &f : video.frames) {
+		if (f.width != src_w || f.height != src_h || f.rgb.size() != expected_rgb)
+			return fail(err, "video frames must have uniform dimensions and valid RGB8 buffers");
+	}
+
+	const uint32_t n_frames = static_cast<uint32_t>(video.frames.size());
+	int rc = vision_compute_video_grid(cfg, n_frames, src_w, src_h, detail, out.geom, err);
+	if (rc != 0)
+		return rc;
+
+	const VisionGridGeometry &g = out.geom;
+	const uint32_t P = cfg.patch_size;
+	const uint32_t T = cfg.temporal_patch_size;
+	const uint32_t m = cfg.spatial_merge_size;
+	out.patch_dim    = 3u * T * P * P;
+	out.image_sha256 = video.sha256;
+
+	std::vector<std::vector<uint8_t>> resized(n_frames);
+	for (uint32_t fi = 0u; fi < n_frames; ++fi) {
+		resize_rgb8(video.frames[fi].rgb.data(), src_w, src_h, g.resized_w, g.resized_h,
+			    cfg.use_bilinear_resize, resized[fi]);
+	}
+
+	out.patches.assign(static_cast<size_t>(g.n_patches) * out.patch_dim, 0.0f);
+
+	auto pack_patch = [&](float *dst, uint32_t gt, uint32_t prow, uint32_t pcol) {
+		for (int c = 0; c < 3; ++c) {
+			const float mean = cfg.image_mean[c];
+			const float stdv = cfg.image_std[c] != 0.0f ? cfg.image_std[c] : 1.0f;
+			for (uint32_t t = 0u; t < T; ++t) {
+				const uint32_t fi = std::min<uint32_t>(gt * T + t, n_frames - 1u);
+				const uint8_t *fpx = resized[fi].data();
+				for (uint32_t py = 0u; py < P; ++py) {
+					const size_t row_off = static_cast<size_t>(prow * P + py) * g.resized_w;
+					for (uint32_t pxx = 0u; pxx < P; ++pxx) {
+						const float v = static_cast<float>(
+							fpx[(row_off + pcol * P + pxx) * 3u + c]);
+						*dst++ = (v / 255.0f - mean) / stdv;
+					}
+				}
+			}
+		}
+	};
+
+	size_t idx = 0u;
+	for (uint32_t gt = 0u; gt < g.grid_t; ++gt)
+		for (uint32_t bh = 0u; bh < g.merged_h; ++bh)
+			for (uint32_t bw = 0u; bw < g.merged_w; ++bw)
+				for (uint32_t mh = 0u; mh < m; ++mh)
+					for (uint32_t mw = 0u; mw < m; ++mw)
+						pack_patch(&out.patches[idx++ * out.patch_dim], gt,
+							   bh * m + mh, bw * m + mw);
 	return 0;
 }
 

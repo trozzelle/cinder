@@ -2251,6 +2251,17 @@ int Tokenizer::expand_multimodal_prompt(const VisionConfig &vcfg,
 					std::vector<VisionImageSpan> &out_spans,
 					std::string *err) const
 {
+	return expand_multimodal_prompt(vcfg, geoms, {}, raw_ids, out_ids, out_spans, err);
+}
+
+int Tokenizer::expand_multimodal_prompt(const VisionConfig &vcfg,
+					const std::vector<VisionGridGeometry> &image_geoms,
+					const std::vector<VideoPromptSpec> &video_specs,
+					const std::vector<int32_t> &raw_ids,
+					std::vector<int32_t> &out_ids,
+					std::vector<VisionImageSpan> &out_spans,
+					std::string *err) const
+{
 	auto fail = [&](const std::string &msg) {
 		if (err)
 			*err = msg;
@@ -2283,8 +2294,18 @@ int Tokenizer::expand_multimodal_prompt(const VisionConfig &vcfg,
 		if (image_id < 0)
 			image_id = first_of({"<image>"});
 	}
-	if (image_id < 0)
+	if (!image_geoms.empty() && image_id < 0)
 		return fail("vision: image placeholder token not found in vocabulary");
+
+	int32_t video_id = vcfg.video_token_id;
+	if (video_id < 0 && vcfg.arch == VisionArch::Qwen3Vl)
+		video_id = first_of({"<|video_pad|>"});
+	if (!video_specs.empty()) {
+		if (video_id < 0)
+			return fail("vision: video placeholder token not found in vocabulary");
+		if (video_id == image_id)
+			return fail("vision: video placeholder token collides with image placeholder token");
+	}
 
 	int32_t break_id = -1;
 	int32_t end_id   = -1;
@@ -2292,6 +2313,13 @@ int Tokenizer::expand_multimodal_prompt(const VisionConfig &vcfg,
 		break_id = vcfg.image_break_token_id >= 0 ? vcfg.image_break_token_id : first_of({"[IMG_BREAK]"});
 		end_id   = vcfg.image_end_token_id >= 0 ? vcfg.image_end_token_id : first_of({"[IMG_END]"});
 	}
+
+	const int32_t vis_start_id = vcfg.vision_start_token_id >= 0
+					     ? vcfg.vision_start_token_id
+					     : find_special_token_id("<|vision_start|>");
+	const int32_t vis_end_id   = vcfg.vision_end_token_id >= 0
+					     ? vcfg.vision_end_token_id
+					     : find_special_token_id("<|vision_end|>");
 
 	/*
 	 * The official Gemma 3 chat template emits a bare <start_of_image> per image; the placeholder run and
@@ -2311,56 +2339,111 @@ int Tokenizer::expand_multimodal_prompt(const VisionConfig &vcfg,
 		       (i + 1u >= raw_ids.size() || raw_ids[i + 1u] != image_id);
 	};
 
-	size_t n_placeholders = 0u;
-	for (size_t i = 0u; i < raw_ids.size(); i++)
-		if (raw_ids[i] == image_id || is_bare_start(i))
-			n_placeholders++;
-	if (n_placeholders != geoms.size())
-		return fail("vision: prompt has " + std::to_string(n_placeholders) +
-			    " image placeholders but " + std::to_string(geoms.size()) + " images supplied");
+	size_t n_img_placeholders = 0u;
+	size_t n_vid_placeholders = 0u;
+	for (size_t i = 0u; i < raw_ids.size(); i++) {
+		if (image_id >= 0 && (raw_ids[i] == image_id || is_bare_start(i)))
+			n_img_placeholders++;
+		else if (video_id >= 0 && raw_ids[i] == video_id)
+			n_vid_placeholders++;
+	}
+	if (n_img_placeholders != image_geoms.size())
+		return fail("vision: prompt has " + std::to_string(n_img_placeholders) +
+			    " image placeholders but " + std::to_string(image_geoms.size()) + " images supplied");
+	if (n_vid_placeholders != video_specs.size())
+		return fail("vision: prompt has " + std::to_string(n_vid_placeholders) +
+			    " video placeholders but " + std::to_string(video_specs.size()) + " videos supplied");
+	for (const VideoPromptSpec &vs : video_specs) {
+		if (vs.geom.grid_t == 0u || vs.geom.merged_h == 0u || vs.geom.merged_w == 0u)
+			return fail("vision: video spec has empty grid");
+		if (vs.slice_timestamps_sec.size() != vs.geom.grid_t)
+			return fail("vision: video slice timestamp count does not match grid_t");
+	}
 
 	out_ids.clear();
 	out_spans.clear();
-	out_spans.reserve(geoms.size());
+	out_spans.reserve(image_geoms.size() + video_specs.size());
 	out_ids.reserve(raw_ids.size());
 	size_t img_idx = 0u;
+	size_t vid_idx = 0u;
 	for (size_t i = 0u; i < raw_ids.size(); i++) {
 		const int32_t t          = raw_ids[i];
 		const bool    bare_start = is_bare_start(i);
-		if (t != image_id && !bare_start) {
+		const bool    is_img     = (image_id >= 0) && (t == image_id || bare_start);
+		const bool    is_vid     = (!is_img && video_id >= 0 && t == video_id);
+		if (!is_img && !is_vid) {
 			out_ids.push_back(t);
 			continue;
 		}
-		const VisionGridGeometry &g = geoms[img_idx];
-		VisionImageSpan span;
-		if (bare_start)
-			out_ids.push_back(t);
-		span.token_offset = static_cast<uint32_t>(out_ids.size());
-		span.grid_t       = g.grid_t;
-		span.grid_h       = g.merged_h;
-		span.grid_w       = g.merged_w;
-		span.image_index  = static_cast<uint32_t>(img_idx);
-		if (vcfg.arch == VisionArch::Pixtral && break_id >= 0) {
-			span.n_tokens = g.merged_h * g.merged_w;
-			span.explicit_token_offsets.reserve(span.n_tokens);
-			for (uint32_t r = 0u; r < g.merged_h; r++) {
-				for (uint32_t col = 0u; col < g.merged_w; col++) {
-					span.explicit_token_offsets.push_back(static_cast<uint32_t>(out_ids.size()));
-					out_ids.push_back(image_id);
+		if (is_img) {
+			const VisionGridGeometry &g = image_geoms[img_idx];
+			VisionImageSpan span;
+			if (bare_start)
+				out_ids.push_back(t);
+			span.token_offset = static_cast<uint32_t>(out_ids.size());
+			span.grid_t       = g.grid_t;
+			span.grid_h       = g.merged_h;
+			span.grid_w       = g.merged_w;
+			span.image_index  = static_cast<uint32_t>(img_idx);
+			if (vcfg.arch == VisionArch::Pixtral && break_id >= 0) {
+				span.n_tokens = g.merged_h * g.merged_w;
+				span.explicit_token_offsets.reserve(span.n_tokens);
+				for (uint32_t r = 0u; r < g.merged_h; r++) {
+					for (uint32_t col = 0u; col < g.merged_w; col++) {
+						span.explicit_token_offsets.push_back(static_cast<uint32_t>(out_ids.size()));
+						out_ids.push_back(image_id);
+					}
+					const bool last = (r + 1u == g.merged_h);
+					out_ids.push_back(last ? (end_id >= 0 ? end_id : break_id) : break_id);
 				}
-				const bool last = (r + 1u == g.merged_h);
-				out_ids.push_back(last ? (end_id >= 0 ? end_id : break_id) : break_id);
+				if (!span.explicit_token_offsets.empty())
+					span.token_offset = span.explicit_token_offsets.front();
+			} else {
+				span.n_tokens = g.n_visual_tokens;
+				out_ids.insert(out_ids.end(), g.n_visual_tokens, image_id);
 			}
-			if (!span.explicit_token_offsets.empty())
-				span.token_offset = span.explicit_token_offsets.front();
+			if (bare_start && end_id >= 0 && (i + 1u >= raw_ids.size() || raw_ids[i + 1u] != end_id))
+				out_ids.push_back(end_id);
+			out_spans.push_back(std::move(span));
+			img_idx++;
 		} else {
-			span.n_tokens = g.n_visual_tokens;
-			out_ids.insert(out_ids.end(), g.n_visual_tokens, image_id);
+			const VideoPromptSpec &vs = video_specs[vid_idx];
+			const VisionGridGeometry &g = vs.geom;
+			const uint32_t frame_seqlen = g.merged_h * g.merged_w;
+			/* Collapse chat template's outer `<|vision_start|><|video_pad|><|vision_end|>` wrapper. */
+			bool skip_trailing_end = false;
+			if (vis_start_id >= 0 && vis_end_id >= 0 && !out_ids.empty() &&
+			    out_ids.back() == vis_start_id && i + 1u < raw_ids.size() &&
+			    raw_ids[i + 1u] == vis_end_id) {
+				out_ids.pop_back();
+				skip_trailing_end = true;
+			}
+			for (uint32_t ti = 0u; ti < g.grid_t; ti++) {
+				const double ts = std::max(0.0, vs.slice_timestamps_sec[ti]);
+				char ts_buf[64];
+				std::snprintf(ts_buf, sizeof(ts_buf), "<%.1f seconds>", ts);
+				const std::vector<int32_t> ts_ids = encode(ts_buf, /*add_bos=*/false, /*parse_special=*/false);
+				out_ids.insert(out_ids.end(), ts_ids.begin(), ts_ids.end());
+				if (vis_start_id >= 0)
+					out_ids.push_back(vis_start_id);
+				VisionImageSpan span;
+				span.token_offset = static_cast<uint32_t>(out_ids.size());
+				span.n_tokens     = frame_seqlen;
+				span.grid_t       = 1u;
+				span.grid_h       = g.merged_h;
+				span.grid_w       = g.merged_w;
+				span.is_video     = true;
+				span.video_index  = static_cast<uint32_t>(vid_idx);
+				span.slice_offset = ti * frame_seqlen;
+				out_ids.insert(out_ids.end(), frame_seqlen, video_id);
+				if (vis_end_id >= 0)
+					out_ids.push_back(vis_end_id);
+				out_spans.push_back(std::move(span));
+			}
+			if (skip_trailing_end)
+				i++;
+			vid_idx++;
 		}
-		if (bare_start && end_id >= 0 && (i + 1u >= raw_ids.size() || raw_ids[i + 1u] != end_id))
-			out_ids.push_back(end_id);
-		out_spans.push_back(std::move(span));
-		img_idx++;
 	}
 	return 0;
 }
@@ -2829,6 +2912,14 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 			return "<image>";
 		return std::string();
 	};
+	auto video_marker = [&]() -> std::string {
+		if (has_special_token("<|vision_start|>") && has_special_token("<|video_pad|>") &&
+		    has_special_token("<|vision_end|>"))
+			return "<|vision_start|><|video_pad|><|vision_end|>";
+		if (has_special_token("<|video_pad|>"))
+			return "<|video_pad|>";
+		return image_marker();
+	};
 	auto emit_content = [&](const ChatMessage &m) {
 		if (m.parts.empty()) {
 			usr(m.content);
@@ -2837,6 +2928,8 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 		for (const ChatContentPart &p : m.parts) {
 			if (p.kind == ChatContentPart::Kind::Image)
 				lit(image_marker());
+			else if (p.kind == ChatContentPart::Kind::Video)
+				lit(video_marker());
 			else
 				usr(p.text);
 		}
@@ -3047,6 +3140,8 @@ int Tokenizer::render_messages_jinja(const std::vector<ChatMessage> &messages,
 				JsonValue o = JsonValue::make_object();
 				if (p.kind == ChatContentPart::Kind::Image) {
 					o["type"] = std::string("image");
+				} else if (p.kind == ChatContentPart::Kind::Video) {
+					o["type"] = std::string("video");
 				} else {
 					o["type"] = std::string("text");
 					o["text"] = p.text;

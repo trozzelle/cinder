@@ -67,10 +67,17 @@ struct ChatToolCall {
 
 /* One ordered piece of multimodal message content. */
 struct ChatContentPart {
-	enum class Kind : uint8_t { Text = 0u, Image = 1u };
+	enum class Kind : uint8_t { Text = 0u, Image = 1u, Video = 2u };
 	Kind        kind = Kind::Text;
 	std::string text;
 	size_t      image_index = 0u;
+	size_t      video_index = 0u;
+};
+
+/* Per-video expansion descriptor for Tokenizer::expand_multimodal_prompt(). */
+struct VideoPromptSpec {
+	VisionGridGeometry  geom;
+	std::vector<double> slice_timestamps_sec; /* length == geom.grid_t */
 };
 
 struct ChatMessage {
@@ -207,6 +214,19 @@ public:
 	 */
 	int expand_multimodal_prompt(const VisionConfig &vcfg,
 				     const std::vector<VisionGridGeometry> &geoms,
+				     const std::vector<int32_t> &raw_ids,
+				     std::vector<int32_t> &out_ids,
+				     std::vector<VisionImageSpan> &out_spans,
+				     std::string *err = nullptr) const;
+	/*
+	 * Interleaved image + video expansion. For Qwen3-VL video placeholders, collapses
+	 * `<|vision_start|><|video_pad|><|vision_end|>` into grid_t timestamped blocks
+	 * `<{t:.1f} seconds><|vision_start|><|video_pad|>*N<|vision_end|>`, recording one
+	 * VisionImageSpan per temporal slice with slice_offset into the batched VisionOutput.
+	 */
+	int expand_multimodal_prompt(const VisionConfig &vcfg,
+				     const std::vector<VisionGridGeometry> &image_geoms,
+				     const std::vector<VideoPromptSpec> &video_specs,
 				     const std::vector<int32_t> &raw_ids,
 				     std::vector<int32_t> &out_ids,
 				     std::vector<VisionImageSpan> &out_spans,
