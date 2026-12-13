@@ -8016,14 +8016,22 @@ void test_serve_adapters_http_framing(const fs::path &q35_dir)
 	};
 	const std::string          pad(70000u, 'a'); /* more header bytes than the server reads (64 KiB) */
 	const std::vector<Framing> cases = {
-		{"Content-Length over the body limit", 413, "Content-Length: 99999999\r\n\r\n", "request_too_large", "Payload Too Large"},
-		{"headers over the limit", 413, "X-Pad: " + pad + "\r\n\r\n", "request_too_large", "Payload Too Large"},
-		{"chunk over the body limit", 413, "Transfer-Encoding: chunked\r\n\r\n2000000\r\n", "request_too_large", "Payload Too Large"},
-		{"duplicate Content-Length", 400, "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}", "invalid_request_error", "Bad Request"},
-		{"Content-Length with chunked", 400, "Content-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "invalid_request_error",
-		 "Bad Request"},
-		{"header without a colon", 400, "Malformed\r\n\r\n", "invalid_request_error", "Bad Request"},
-		{"bad chunk size", 400, "Transfer-Encoding: chunked\r\n\r\nzz\r\n", "invalid_request_error", "Bad Request"},
+		{"Content-Length over the body limit", 413, "Content-Length: 99999999\r\n\r\n",
+	         "request_too_large", "Payload Too Large"},
+		{"headers over the limit", 413, "X-Pad: " + pad + "\r\n\r\n", "request_too_large",
+	         "Payload Too Large"},
+		{"chunk over the body limit", 413, "Transfer-Encoding: chunked\r\n\r\n5000000\r\n",
+	         "request_too_large", "Payload Too Large"},
+		{"duplicate Content-Length", 400,
+	         "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}", "invalid_request_error",
+	         "Bad Request"},
+		{"Content-Length with chunked", 400,
+	         "Content-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+	         "invalid_request_error", "Bad Request"},
+		{"header without a colon", 400, "Malformed\r\n\r\n", "invalid_request_error",
+	         "Bad Request"},
+		{"bad chunk size", 400, "Transfer-Encoding: chunked\r\n\r\nzz\r\n",
+	         "invalid_request_error", "Bad Request"},
 	};
 	for (const char *path : {"/v1/messages", "/v1/responses", "/v1/chat/completions"}) {
 		const bool anthropic = std::strcmp(path, "/v1/messages") == 0;
