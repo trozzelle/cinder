@@ -118,10 +118,8 @@ std::vector<uint8_t> make_mock_elf_cubin(size_t total_len)
 	return bytes;
 }
 
-void write_minimal_qwen3_gguf(const TempFile &tf,
-			      uint32_t hd = 16u,
-			      uint32_t d = 32u,
-			      uint32_t d_ff = 64u)
+void write_minimal_qwen3_gguf(const TempFile &tf, uint32_t hd = 16u, uint32_t d = 32u,
+                              uint32_t d_ff = 64u, uint32_t gemma_norms = 0u)
 {
 	std::vector<uint8_t> out;
 	auto push_pod = [&](auto v) {
@@ -182,6 +180,14 @@ void write_minimal_qwen3_gguf(const TempFile &tf,
 		add_t(p + "ffn_gate.weight", {d, d_ff});
 		add_t(p + "ffn_up.weight", {d, d_ff});
 		add_t(p + "ffn_down.weight", {d_ff, d});
+		if ((gemma_norms & 1u) != 0u) { /* Gemma 2/3 post-attention and post-FFN norms */
+			add_t(p + "attn_post_norm.weight", {d});
+			add_t(p + "ffn_post_norm.weight", {d});
+		}
+		if ((gemma_norms & 2u) != 0u) { /* Gemma 3 QK-norm */
+			add_t(p + "attn_q_norm.weight", {hd});
+			add_t(p + "attn_k_norm.weight", {hd});
+		}
 	}
 
 	push_pod(static_cast<uint32_t>(0x46554747u));
@@ -835,6 +841,76 @@ void test_cuda_kv_recurrent_compression(const std::string &mock_path,
 	CHECK(get_state()->live_graph_execs == 0);
 }
 
+int count_cuda_launches(const mock_cuda_state *s, const char *name)
+{
+	int n = 0;
+	for (int i = 0; i < s->launch_log_count; i++) {
+		if (std::strcmp(s->launch_log[i].name, name) == 0)
+			n++;
+	}
+	return n;
+}
+
+/* Gemma 2 / Gemma 3 on CudaBackend: vec_scale, geglu_mul and logit_softcap resolve and run through decode + prefill. */
+void test_cuda_gemma_2_3_smoke(const std::string &mock_path, mock_cuda_state *(*get_state)(),
+                               void (*reset_state)())
+{
+	TempFile elf_cubin;
+	const std::vector<uint8_t> cubin_bytes = make_mock_elf_cubin(2048u);
+	CHECK(elf_cubin.write_bytes(cubin_bytes.data(), cubin_bytes.size()));
+	::setenv(kCudaGraphDisableEnv, "1", 1);
+
+	for (const bool gemma3 : {false, true}) {
+		TempFile tf;
+		write_minimal_qwen3_gguf(tf, 16u, 32u, 64u, gemma3 ? 3u : 1u);
+		GgufFile gguf;
+		ModelConfig cfg;
+		CHECK(gguf.open(tf.path) == 0);
+		CHECK(gguf.parse_model_config(cfg) == 0);
+		cfg.arch = ArchKind::Gemma;
+		cfg.embed_scale = std::sqrt(static_cast<float>(cfg.d_model));
+		cfg.has_post_norms = true;
+		cfg.has_qk_norm = gemma3;
+		cfg.ffn_act = FfnActivation::GeGluTanh;
+		cfg.rope_neox = true;
+		cfg.attn_scale_override = 1.0f / std::sqrt(12.0f);
+		cfg.attn_logit_softcap = gemma3 ? 0.0f : 50.0f;
+		cfg.final_logit_softcap = gemma3 ? 0.0f : 30.0f;
+
+		reset_state();
+		mock_cuda_state *st = get_state();
+		{
+			auto cu = create_cuda_backend(mock_path, elf_cubin.path);
+			CHECK(cu != nullptr);
+			CHECK(cu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+			CHECK(cu->alloc_state_paged(KvPoolConfig{64u, 2u, 64u, KvCacheType::F16,
+			                                         KvCacheType::F16}) == 0);
+
+			st->launch_log_count = 0;
+			const std::vector<int32_t> prompt = {1, 2, 3, 4, 5};
+			std::vector<float> logits(cfg.vocab_size, 0.0f);
+			CHECK(cu->embed_tokens(prompt.data(), 5u) == 0);
+			CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 5u) == 0);
+			CHECK(cu->final_norm_and_lm_head(5u, true, logits.data()) == 0);
+			const int32_t dec = 6;
+			CHECK(cu->embed_tokens(&dec, 1u) == 0);
+			CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, 5u, 1u) == 0);
+			CHECK(cu->final_norm_and_lm_head(1u, true, logits.data()) == 0);
+			std::vector<float> hidden(cfg.d_model, 0.0f);
+			CHECK(cu->extract_last_hidden(1u, hidden.data()) == 0);
+
+			CHECK(count_cuda_launches(st, "vec_scale") == 2);
+			CHECK(count_cuda_launches(st, "geglu_mul") ==
+			      2 * static_cast<int>(cfg.n_layers));
+			CHECK(count_cuda_launches(st, "swiglu_mul") == 0);
+			/* Final soft-cap runs once per lm head (Gemma 2) and never for extract_last_hidden. */
+			CHECK(count_cuda_launches(st, "logit_softcap") == (gemma3 ? 0 : 2));
+		}
+		CHECK(st->active_allocs == 0);
+	}
+	::unsetenv(kCudaGraphDisableEnv);
+}
+
 void run_tests(const std::string &mock_path)
 {
 	void *dl = dlopen(mock_path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -848,6 +924,7 @@ void run_tests(const std::string &mock_path)
 	test_scheduler_single_cuda_and_graphs(mock_path, get_state, reset_state);
 	test_fp8_wmma_f16_fallback(mock_path, get_state, reset_state);
 	test_cuda_kv_recurrent_compression(mock_path, get_state, reset_state);
+	test_cuda_gemma_2_3_smoke(mock_path, get_state, reset_state);
 
 	if (g_failures == 0) {
 		std::printf("[PASS] test_engine_cuda_mock: all CUDA backend, scheduler, graph, FP8 f16 fallback, and dual-GPU rejection checks passed\n");

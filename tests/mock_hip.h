@@ -91,6 +91,9 @@ struct mock_hip_state {
 	int          launch_gqa_sparse;
 	int          launch_kv_write_legacy;
 	int          launch_gqa_legacy;
+	int launch_vec_scale;
+	int launch_geglu_mul;
+	int launch_logit_softcap;
 	unsigned int last_splitk_gz;
 	int          event_record_count;
 	int          event_sync_count;
