@@ -186,7 +186,12 @@ public:
 		}
 		cfg_ = w.cfg;
 		pos_embed_host_ = std::move(w.pos_embed_w);
-		build_rope_inv_freq();
+		rc = build_rope_inv_freq();
+		if (rc != 0) {
+			unload();
+			set_err(err, "failed to allocate vision RoPE table");
+			return rc;
+		}
 		if (!cfg_.deepstack_visual_indexes.empty() && mergers_ds_.size() != cfg_.deepstack_visual_indexes.size()) {
 			unload();
 			set_err(err, "deepstack merger count mismatch");
@@ -511,15 +516,15 @@ private:
 	}
 
 	/* inv_freq[half_hd] mirroring build_rope_tables() in vision_cpu.cpp (double-precision pow). */
-	void build_rope_inv_freq()
+	int build_rope_inv_freq()
 	{
 		if (cfg_.arch == VisionArch::SigLip)
-			return;
+			return 0;
 		const size_t hd   = cfg_.head_dim();
 		const size_t half = hd / 2u;
 		const size_t q    = half / 2u;
 		if (half == 0u || hd % 4u != 0u)
-			return;
+			return 0;
 		std::vector<float> inv(half);
 		if (cfg_.arch == VisionArch::Pixtral) {
 			for (size_t i = 0u; i < q; i++) {
@@ -541,8 +546,10 @@ private:
 							     length:static_cast<NSUInteger>(inv.size() * sizeof(float))
 							    options:MTLResourceStorageModeShared];
 		}
-		if (rope_inv_buf_ != nil)
-			weight_bytes_ += inv.size() * sizeof(float);
+		if (rope_inv_buf_ == nil)
+			return -ENOMEM;
+		weight_bytes_ += inv.size() * sizeof(float);
+		return 0;
 	}
 
 	/* ---------------------------------------------------------------- */
@@ -911,7 +918,16 @@ private:
 		std::vector<std::pair<uint32_t, id<MTLBuffer>>> deepstack; /* (merger index, Frame-owned buffer) */
 		const uint32_t mm = cfg.spatial_merge_size * cfg.spatial_merge_size;
 
-		for (uint32_t L = 0u; L < cfg.depth; L++) {
+		/* HF hidden_states[vision_feature_layer]: index 0 is the embeddings, depth the last block. */
+		uint32_t effective_depth = cfg.depth;
+		if (cfg.vision_feature_layer < -1) {
+			const int64_t e = static_cast<int64_t>(cfg.depth) + 1 + cfg.vision_feature_layer;
+			effective_depth = static_cast<uint32_t>(std::clamp<int64_t>(e, 1, cfg.depth));
+		} else if (cfg.vision_feature_layer >= 1) {
+			effective_depth = std::min<uint32_t>(cfg.depth, static_cast<uint32_t>(cfg.vision_feature_layer));
+		}
+
+		for (uint32_t L = 0u; L < effective_depth; L++) {
 			const DevBlock &b = blocks_[L];
 			enc = cmd.begin();
 			if (enc == nil)
@@ -979,7 +995,7 @@ private:
 				}
 			}
 
-			if ((L + 1u) % kBlocksPerCommandBuffer == 0u && L + 1u < cfg.depth)
+			if ((L + 1u) % kBlocksPerCommandBuffer == 0u && L + 1u < effective_depth)
 				cmd.flush();
 		}
 
@@ -1045,7 +1061,8 @@ private:
 			[enc setBuffer:pooled offset:0 atIndex:1];
 			[enc setBytes:&pp length:sizeof(pp) atIndex:2];
 			dispatch_1d(enc, psos_.pool, Np * D);
-			rmsnorm(enc, pooled, soft_emb_norm_, normed, static_cast<uint32_t>(Np), D32, true);
+			rmsnorm(enc, pooled, soft_emb_norm_, normed, static_cast<uint32_t>(Np), D32,
+				 !cfg.soft_emb_norm_offset_applied);
 			gemm(enc, normed, input_proj_, DevVec{}, result, static_cast<uint32_t>(Np));
 			n_out      = Np;
 			out.grid_h = oh;

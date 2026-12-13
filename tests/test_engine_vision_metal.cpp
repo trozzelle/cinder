@@ -10,6 +10,8 @@
  *      and a dense hyper-connection model (hc_mult = 4): inject_token_embeddings,
  *      set_deepstack_embeddings, 3D interleaved MRoPE prefill, multi-step decode with
  *      mrope_delta < 0, batched decode, and StateSnapshot capture / restore.
+ *   3. Scope-capture DeepStack ordering, scalar RoPE with mrope_delta crossing zero, duplicate
+ *      row-index rejection, and split-MoE primitives with MRoPE + DeepStack (pending-input cleanup).
  *
  * Set CINDER_TEST_SKIP_METAL=1 to run only the CPU halves (fixture validation without a GPU).
  */
@@ -18,6 +20,7 @@
 #include "model_config.h"
 #include "model_store.h"
 #include "quant_format.h"
+#include "scope_types.h"
 #include "vision_backend.h"
 #include "vision_config.h"
 #include "vision_preprocess.h"
@@ -32,6 +35,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <unistd.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -255,7 +259,7 @@ static PreprocessedImage make_prep(const VisionConfig &vc, uint32_t gt, uint32_t
 /* Encodes with the CPU and Metal backends and checks every output tensor. */
 static void run_vision_parity(const std::string &label, const SyntheticVisionStore &st,
 			      const VisionConfig &vc, const PreprocessedImage &prep,
-			      size_t expect_deepstack)
+			      size_t expect_deepstack, const std::vector<PreprocessedImage> &larger = {})
 {
 	std::string err;
 	auto cpu = create_cpu_vision_backend();
@@ -293,10 +297,24 @@ static void run_vision_parity(const std::string &label, const SyntheticVisionSto
 			      ref.deepstack[i].second);
 	}
 
-	/* A second encode on a different grid reuses (and may regrow) the scratch buffers. */
+	/* Re-encoding the same grid is bit-identical. */
 	VisionOutput again;
 	CHECK(mtl->encode(prep, again, &err) == 0);
 	CHECK(max_abs_diff(again.embeddings, got.embeddings) == 0.0);
+
+	/* A different, larger grid regrows the scratch buffers and must still match the CPU. */
+	for (const PreprocessedImage &prep2 : larger) {
+		VisionOutput ref2, got2;
+		CHECKF(cpu->encode(prep2, ref2, &err) == 0, "%s: cpu encode (grid 2): %s", label.c_str(), err.c_str());
+		CHECKF(mtl->encode(prep2, got2, &err) == 0, "%s: metal encode (grid 2): %s", label.c_str(), err.c_str());
+		CHECK(prep2.geom.n_patches > prep.geom.n_patches);
+		CHECKF(got2.n_tokens == ref2.n_tokens && got2.d_model == ref2.d_model, "%s: grid 2 shape", label.c_str());
+		expect_parity(label + " grid2 embeddings", got2.embeddings, ref2.embeddings);
+		CHECKF(got2.deepstack.size() == ref2.deepstack.size(), "%s: grid 2 deepstack count", label.c_str());
+		for (size_t i = 0; i < std::min(got2.deepstack.size(), ref2.deepstack.size()); i++)
+			expect_parity(label + " grid2 deepstack[" + std::to_string(i) + "]", got2.deepstack[i].second,
+				      ref2.deepstack[i].second);
+	}
 
 	mtl->unload();
 	CHECK(mtl->memory_bytes() == 0u);
@@ -357,7 +375,8 @@ static void test_vision_qwen3vl()
 		st.has_vis = true;
 		populate_vit_blocks(st, vc, false);
 		populate_qwen_projector(st, vc);
-		run_vision_parity("qwen3vl 14x18", st, vc, make_prep(vc, 1u, 14u, 18u, 1001u), 2u);
+		run_vision_parity("qwen3vl 14x18", st, vc, make_prep(vc, 1u, 14u, 18u, 1001u), 2u,
+				  {make_prep(vc, 1u, 18u, 22u, 2001u)});
 	}
 	/* Temporal grid (2 segments of 6 x 8) with depth 10: three command-buffer chunks, DeepStack on blocks 3 and 9. */
 	{
@@ -369,7 +388,7 @@ static void test_vision_qwen3vl()
 		st.has_vis = true;
 		populate_vit_blocks(st, vc, true);
 		populate_qwen_projector(st, vc);
-		run_vision_parity("qwen3vl 2x6x8 depth10", st, vc, make_prep(vc, 2u, 6u, 8u, 1002u), 2u);
+		run_vision_parity("qwen3vl 2x6x8 depth10", st, vc, make_prep(vc, 2u, 6u, 8u, 1002u), 2u, {make_prep(vc, 2u, 8u, 12u, 2002u)});
 	}
 	/* Single merge block (2 x 2 patches). */
 	{
@@ -379,7 +398,7 @@ static void test_vision_qwen3vl()
 		st.has_vis = true;
 		populate_vit_blocks(st, vc, false);
 		populate_qwen_projector(st, vc);
-		run_vision_parity("qwen3vl 2x2", st, vc, make_prep(vc, 1u, 2u, 2u, 1003u), 0u);
+		run_vision_parity("qwen3vl 2x2", st, vc, make_prep(vc, 1u, 2u, 2u, 1003u), 0u, {make_prep(vc, 1u, 6u, 4u, 2003u)});
 	}
 }
 
@@ -420,14 +439,16 @@ static void test_vision_pixtral()
 		st.add_f32("vision.merger.fc2.bias", {20u}, det_weights(20u, 604u));
 		run_vision_parity(merger ? "pixtral 14x18 + patch merger" : "pixtral 6x10",
 				  st, vc, merger ? make_prep(vc, 1u, 14u, 18u, 1004u) : make_prep(vc, 1u, 6u, 10u, 1005u),
-				  0u);
+				  0u,
+				  {merger ? make_prep(vc, 1u, 18u, 22u, 2004u) : make_prep(vc, 1u, 10u, 14u, 2005u)});
 	}
 }
 
 static void test_vision_siglip()
 {
 	/* Gemma SigLIP: 8x8 grid -> 2x2 average pool -> (1 + w) RMSNorm -> input_proj (4x4 = 16 tokens). */
-	{
+	/* soft_emb_norm_offset_applied = true: the checkpoint already baked the +1 into the weight. */
+	for (const bool offset_applied : {false, true}) {
 		SyntheticVisionStore st;
 		VisionConfig         vc;
 		vc.arch                    = VisionArch::SigLip;
@@ -436,7 +457,8 @@ static void test_vision_siglip()
 		vc.pos_embed_kind          = VisionPosEmbedKind::Learned2DBicubic;
 		vc.projector_kind          = VisionProjectorKind::SigLipAvgPoolRms;
 		vc.has_post_norm           = true;
-		vc.depth                   = 2u;
+		vc.depth                   = 3u;
+		vc.soft_emb_norm_offset_applied = offset_applied;
 		vc.hidden_size             = 24u;
 		vc.intermediate_size       = 40u;
 		vc.out_hidden_size         = 20u;
@@ -453,10 +475,12 @@ static void test_vision_siglip()
 		const uint32_t D = vc.hidden_size;
 		st.add_f32("vision.merger.soft_emb_norm.weight", {D}, det_weights(D, 700u, 0.2f));
 		st.add_f32("vision.merger.input_proj.weight", {D, 20u}, det_weights(D * 20u, 701u));
-		run_vision_parity("siglip avgpool-rms 8x8", st, vc, make_prep(vc, 1u, 8u, 8u, 1006u), 0u);
+		run_vision_parity(offset_applied ? "siglip avgpool-rms 8x8 offset-applied" : "siglip avgpool-rms 8x8", st, vc,
+				  make_prep(vc, 1u, 8u, 8u, 1006u), 0u, {make_prep(vc, 1u, 12u, 12u, 2006u)});
 	}
 	/* LLaVA-SigLIP: no pooling, FC1 -> exact GELU -> FC2 over every patch (6 x 10 = 60). */
-	{
+	/* vision_feature_layer: -1 = all blocks; -2 = penultimate hidden state; 1 = first block only. */
+	for (const int32_t feature_layer : {-1, -2, 1}) {
 		SyntheticVisionStore st;
 		VisionConfig         vc;
 		vc.arch                    = VisionArch::SigLip;
@@ -465,7 +489,8 @@ static void test_vision_siglip()
 		vc.pos_embed_kind          = VisionPosEmbedKind::Learned2DBicubic;
 		vc.projector_kind          = VisionProjectorKind::Mlp2LayerGelu;
 		vc.has_post_norm           = false;
-		vc.depth                   = 2u;
+		vc.depth                   = 3u;
+		vc.vision_feature_layer    = feature_layer;
 		vc.hidden_size             = 24u;
 		vc.intermediate_size       = 40u;
 		vc.out_hidden_size         = 20u;
@@ -483,7 +508,8 @@ static void test_vision_siglip()
 		st.add_f32("vision.merger.fc1.bias", {36u}, det_weights(36u, 711u));
 		st.add_f32("vision.merger.fc2.weight", {36u, 20u}, det_weights(36u * 20u, 712u));
 		st.add_f32("vision.merger.fc2.bias", {20u}, det_weights(20u, 713u));
-		run_vision_parity("siglip mlp2-gelu 6x10", st, vc, make_prep(vc, 1u, 6u, 10u, 1007u), 0u);
+		run_vision_parity("siglip mlp2-gelu 6x10 feature_layer=" + std::to_string(feature_layer), st, vc,
+				  make_prep(vc, 1u, 6u, 10u, 1007u), 0u, {make_prep(vc, 1u, 8u, 14u, 2007u)});
 	}
 }
 
@@ -639,6 +665,7 @@ struct LlmTrace {
 	int32_t                         snap_delta    = 99;
 	int32_t                         restored_delta = 99;
 	int32_t                         reset_delta   = 99;
+	int32_t                         prefix_delta  = 99;
 };
 
 #define STEP(cond, what)                                                                           \
@@ -656,7 +683,7 @@ struct LlmTrace {
  * snapshot -> restore into slot 1 -> decode, batched decode over both slots, slot reset.
  */
 static bool run_llm_scenario(ComputeBackend &be, const ModelStore &st, const ModelConfig &cfg,
-			     bool multimodal, LlmTrace &tr)
+			     bool multimodal, LlmTrace &tr, const scope::ScopePlan *plan = nullptr)
 {
 	const uint32_t L = cfg.n_layers;
 	const uint32_t V = cfg.vocab_size;
@@ -706,9 +733,22 @@ static bool run_llm_scenario(ComputeBackend &be, const ModelStore &st, const Mod
 		     "set_deepstack_embeddings(last)");
 		STEP(be.set_mrope_positions(pos3.data(), n) == 0, "set_mrope_positions");
 	}
-	STEP(be.run_layer_range_slot(0u, L, 0u, 0u, n) == 0, "prefill");
+	/* A scope plan with capture flags selects the per-layer command-buffer path (DeepStack before steering). */
+	scope::ScopeStepCapture cap;
+	if (plan)
+		be.set_scope_context(plan, &cap);
+	const int prefill_rc = be.run_layer_range_slot(0u, L, 0u, 0u, n);
+	if (plan)
+		be.set_scope_context(nullptr, nullptr);
+	STEP(prefill_rc == 0, "prefill");
 	STEP(be.final_norm_and_lm_head(n, true, row.data()) == 0, "prefill logits");
 	push("prefill");
+
+	/* The multimodal inputs were consumed: a plain text chunk on another slot must not see MRoPE or DeepStack. */
+	STEP(be.embed_tokens(toks, n) == 0, "text chunk embed");
+	STEP(be.run_layer_range_slot(0u, L, 1u, 0u, n) == 0, "text chunk after multimodal");
+	STEP(be.final_norm_and_lm_head(n, true, row.data()) == 0, "text chunk logits");
+	push("text chunk after multimodal");
 
 	/* Transient inputs must not leak into the next chunk: a second text-only prefill chunk is plain RoPE. */
 	be.set_slot_mrope_delta(0u, delta);
@@ -749,6 +789,11 @@ static bool run_llm_scenario(ComputeBackend &be, const ModelStore &st, const Mod
 		push("batched slot 1");
 	}
 
+	/* A prefix restore also carries the snapshot MRoPE delta. */
+	be.set_slot_mrope_delta(1u, 0);
+	STEP(be.restore_state_snapshot_prefix_slot(1u, snap, n, 0u) == 0, "restore_state_snapshot_prefix_slot");
+	tr.prefix_delta = be.slot_mrope_delta(1u);
+
 	be.reset_slot(0u);
 	tr.reset_delta = be.slot_mrope_delta(0u);
 	return true;
@@ -776,6 +821,8 @@ static void compare_traces(const std::string &label, const LlmTrace &mtl, const 
 		       label.c_str(), who, t->snap_delta, expect_delta);
 		CHECKF(t->restored_delta == expect_delta, "%s %s: restored slot mrope_delta %d != %d",
 		       label.c_str(), who, t->restored_delta, expect_delta);
+		CHECKF(t->prefix_delta == expect_delta, "%s %s: prefix-restored slot mrope_delta %d != %d",
+		       label.c_str(), who, t->prefix_delta, expect_delta);
 		CHECKF(t->reset_delta == 0, "%s %s: reset_slot did not zero mrope_delta (%d)", label.c_str(), who,
 		       t->reset_delta);
 	}
@@ -836,6 +883,283 @@ static void test_llm_hooks(bool mhc)
 	       "%s: multimodal prefill logits equal text-only logits", tag.c_str());
 }
 
+/* ---- Scope-capture ordering, scalar RoPE clamping, duplicate rows, split-MoE ----------------- */
+
+/* Multimodal prefill through the per-layer scope-capture path with a layer-0 steer: DeepStack must land before steering. */
+static void test_scope_capture_order(bool mhc)
+{
+	const std::string tag = std::string("scope-capture ") + (mhc ? "hc_mult=4" : "hc_mult=1");
+	const ModelConfig cfg = llm_cfg(mhc);
+	SyntheticLlmStore st(cfg, mhc ? 5353u : 5252u);
+
+	scope::ScopePlan plan;
+	plan.flags = scope::kScopeCaptureWrites;
+	scope::SteerOp op;
+	op.layer   = 0u;
+	op.add_vec = det_weights(cfg.d_model, 777u, 0.4f);
+	plan.steer_ops.push_back(op);
+
+	LlmTrace cpu_tr;
+	auto     cpu = create_cpu_backend();
+	CHECK(cpu != nullptr);
+	if (!cpu)
+		return;
+	CHECKF(run_llm_scenario(*cpu, st, cfg, true, cpu_tr, &plan), "%s: cpu scenario", tag.c_str());
+	if (g_skip_metal)
+		return;
+	auto mtl = create_metal_backend(nullptr);
+	CHECK(mtl != nullptr);
+	if (!mtl)
+		return;
+	LlmTrace mtl_tr;
+	CHECKF(run_llm_scenario(*mtl, st, cfg, true, mtl_tr, &plan), "%s: metal scenario", tag.c_str());
+	if (mtl_tr.logits.empty() || cpu_tr.logits.empty())
+		return;
+	compare_traces(tag, mtl_tr, cpu_tr, cpu_tr.mrope_delta);
+}
+
+/* Scalar RoPE with a negative mrope_delta on a multi-token chunk that crosses position zero. */
+static bool run_neg_delta_scenario(ComputeBackend &be, const ModelStore &st, const ModelConfig &cfg,
+				   std::vector<float> &out)
+{
+	const uint32_t L = cfg.n_layers;
+	const uint32_t V = cfg.vocab_size;
+	STEP(be.load_model(st, cfg, 0u, L, true, true) == 0, "load_model");
+	KvPoolConfig kv{};
+	kv.max_seq_len   = 64u;
+	kv.max_slots     = 1u;
+	kv.prefill_chunk = 16u;
+	STEP(be.alloc_state_paged(kv) == 0, "alloc_state_paged");
+	be.set_slot_mrope_delta(0u, -2);
+
+	const int32_t toks[4] = {5, 17, 29, 41};
+	std::vector<float> logits(static_cast<size_t>(4u) * V);
+	STEP(be.embed_tokens(toks, 4u) == 0, "embed");
+	STEP(be.run_layer_range_slot(0u, L, 0u, 0u, 4u) == 0, "prefill pos=0 n=4 delta=-2");
+	STEP(be.final_norm_and_lm_head(4u, false, logits.data()) == 0, "prefill logits");
+	out = logits;
+
+	/* Decode after the crossing: kv position 4 has rope position 2. */
+	const int32_t tok = 7;
+	std::vector<float> row(V);
+	STEP(be.embed_tokens(&tok, 1u) == 0, "decode embed");
+	STEP(be.run_layer_range_slot(0u, L, 0u, 4u, 1u) == 0, "decode");
+	STEP(be.final_norm_and_lm_head(1u, true, row.data()) == 0, "decode logits");
+	out.insert(out.end(), row.begin(), row.end());
+	return true;
+}
+
+static void test_negative_delta_crossing_zero()
+{
+	const ModelConfig cfg = llm_cfg(false);
+	SyntheticLlmStore st(cfg, 6161u);
+	std::vector<float> cpu_out, mtl_out;
+	auto cpu = create_cpu_backend();
+	CHECK(cpu != nullptr);
+	if (!cpu)
+		return;
+	CHECK(run_neg_delta_scenario(*cpu, st, cfg, cpu_out));
+	if (g_skip_metal)
+		return;
+	auto mtl = create_metal_backend(nullptr);
+	CHECK(mtl != nullptr);
+	if (!mtl)
+		return;
+	CHECK(run_neg_delta_scenario(*mtl, st, cfg, mtl_out));
+	if (!cpu_out.empty() && !mtl_out.empty())
+		expect_parity("scalar rope delta=-2 crossing zero", mtl_out, cpu_out);
+}
+
+static void test_duplicate_row_indices()
+{
+	if (g_skip_metal)
+		return;
+	const ModelConfig cfg = llm_cfg(false);
+	SyntheticLlmStore st(cfg, 7171u);
+	auto mtl = create_metal_backend(nullptr);
+	CHECK(mtl != nullptr);
+	if (!mtl)
+		return;
+	KvPoolConfig kv{};
+	kv.max_seq_len   = 64u;
+	kv.max_slots     = 1u;
+	kv.prefill_chunk = 16u;
+	CHECK(mtl->load_model(st, cfg, 0u, cfg.n_layers, true, true) == 0);
+	CHECK(mtl->alloc_state_paged(kv) == 0);
+	const int32_t toks[6] = {1, 2, 3, 4, 5, 6};
+	CHECK(mtl->embed_tokens(toks, 6u) == 0);
+	const std::vector<float> emb = det_weights(3u * cfg.d_model, 321u);
+	const uint32_t dup[3]   = {1u, 4u, 1u};
+	const uint32_t uniq[3]  = {1u, 4u, 2u};
+	const uint32_t range[3] = {1u, 4u, 6u};
+	CHECK(mtl->inject_token_embeddings(6u, dup, emb.data(), 3u) == -EINVAL);
+	CHECK(mtl->inject_token_embeddings(6u, range, emb.data(), 3u) == -EINVAL);
+	CHECK(mtl->set_deepstack_embeddings(0u, 6u, dup, emb.data(), 3u) == -EINVAL);
+	CHECK(mtl->set_deepstack_embeddings(0u, 6u, range, emb.data(), 3u) == -EINVAL);
+	CHECK(mtl->inject_token_embeddings(6u, uniq, emb.data(), 3u) == 0);
+	CHECK(mtl->set_deepstack_embeddings(0u, 6u, uniq, emb.data(), 3u) == 0);
+	/* A rejected set leaves nothing staged for the layer; the chunk still runs. */
+	CHECK(mtl->set_deepstack_embeddings(1u, 6u, dup, emb.data(), 3u) == -EINVAL);
+	CHECK(mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 6u) == 0);
+}
+
+class SharedWireBuf {
+public:
+	SharedWireBuf() = default;
+	~SharedWireBuf()
+	{
+		if (buf_)
+			(void)macrdna_metal_buf_destroy(buf_);
+		if (ctx_)
+			macrdna_metal_ctx_destroy(ctx_);
+	}
+	SharedWireBuf(const SharedWireBuf &)            = delete;
+	SharedWireBuf &operator=(const SharedWireBuf &) = delete;
+
+	bool init(size_t min_bytes)
+	{
+		if (macrdna_metal_ctx_create(&ctx_) != 0 || !ctx_)
+			return false;
+		const size_t sz = ((std::max<size_t>(min_bytes, MACRDNA_METAL_PAGE_SIZE) + MACRDNA_METAL_PAGE_SIZE - 1u) /
+				   MACRDNA_METAL_PAGE_SIZE) * MACRDNA_METAL_PAGE_SIZE;
+		void *raw = nullptr;
+		if (posix_memalign(&raw, MACRDNA_METAL_PAGE_SIZE, sz) != 0 || !raw)
+			return false;
+		std::memset(raw, 0, sz);
+		auto free_raw = [](void *, void *ptr, size_t) { std::free(ptr); };
+		if (macrdna_metal_buf_wrap(ctx_, raw, 0u, sz, MACRDNA_METAL_FLAG_ALLOW_STAGED, free_raw, nullptr, &buf_) != 0 ||
+		    !buf_) {
+			std::free(raw);
+			return false;
+		}
+		return true;
+	}
+	macrdna_metal_buf_t *buf() const { return buf_; }
+
+private:
+	macrdna_metal_ctx_t *ctx_ = nullptr;
+	macrdna_metal_buf_t *buf_ = nullptr;
+};
+
+struct SplitTrace {
+	std::vector<float> mm_logits;
+	std::vector<float> text_logits;
+	std::vector<float> after_mismatch_logits;
+	int                mismatch_rc = 0;
+};
+
+/* One full layer sweep through the split-MoE primitives (dense layers: local body + finish, no remote experts). */
+static bool split_sweep(ComputeBackend &be, const ModelConfig &cfg, SharedWireBuf &sh, uint32_t slot,
+			uint32_t pos, uint32_t n)
+{
+	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+		uint32_t rem = 0u;
+		if (be.run_layer_split_moe_begin_slot(l, slot, pos, n, 0u, 0u, sh.buf(), 0u, 16384u, true, &rem) != 0)
+			return false;
+		if (be.run_layer_split_moe_local(l, n) != 0 ||
+		    be.run_layer_split_moe_finish(l, n, sh.buf(), 32768u, rem > 0u, true) != 0)
+			return false;
+	}
+	return true;
+}
+
+static bool run_split_scenario(ComputeBackend &be, const ModelStore &st, const ModelConfig &cfg, SplitTrace &tr)
+{
+	const uint32_t L = cfg.n_layers;
+	const uint32_t V = cfg.vocab_size;
+	const uint32_t d = cfg.d_model;
+	STEP(be.load_model(st, cfg, 0u, L, true, true) == 0, "load_model");
+	KvPoolConfig kv{};
+	kv.max_seq_len   = 64u;
+	kv.max_slots     = 2u;
+	kv.prefill_chunk = 16u;
+	STEP(be.alloc_state_paged(kv) == 0, "alloc_state_paged");
+	SharedWireBuf sh;
+	STEP(sh.init(1u << 16), "shared buffer");
+
+	const uint32_t n = 12u;
+	int32_t toks[12];
+	for (uint32_t i = 0; i < n; i++)
+		toks[i] = static_cast<int32_t>((i * 11u + 3u) % V);
+	const uint32_t vis_rows[6] = {2u, 3u, 4u, 5u, 6u, 7u};
+	std::vector<VisionImageSpan> spans(1);
+	spans[0].token_offset = 2u;
+	spans[0].n_tokens     = 6u;
+	spans[0].grid_t       = 1u;
+	spans[0].grid_h       = 2u;
+	spans[0].grid_w       = 3u;
+	std::vector<int32_t> pos3;
+	int32_t              delta = 0;
+	std::string          err;
+	STEP(vision_build_mrope_positions(n, spans, pos3, delta, &err) == 0, "vision_build_mrope_positions");
+	const std::vector<float> vis_emb = det_weights(6u * d, 900u, 0.25f);
+	const std::vector<float> ds0_emb = det_weights(6u * d, 901u, 0.10f);
+	const std::vector<float> ds1_emb = det_weights(6u * d, 902u, 0.10f);
+
+	std::vector<float> row(V);
+	STEP(be.embed_tokens(toks, n) == 0, "embed_tokens");
+	STEP(be.inject_token_embeddings(n, vis_rows, vis_emb.data(), 6u) == 0, "inject_token_embeddings");
+	STEP(be.set_deepstack_embeddings(0u, n, vis_rows, ds0_emb.data(), 6u) == 0, "set_deepstack_embeddings(0)");
+	STEP(be.set_deepstack_embeddings(L - 1u, n, vis_rows, ds1_emb.data(), 6u) == 0,
+	     "set_deepstack_embeddings(last)");
+	STEP(be.set_mrope_positions(pos3.data(), n) == 0, "set_mrope_positions");
+	STEP(split_sweep(be, cfg, sh, 0u, 0u, n), "multimodal split prefill");
+	STEP(be.final_norm_and_lm_head(n, true, row.data()) == 0, "prefill logits");
+	tr.mm_logits = row;
+
+	/* The last layer's finish consumed the pending MRoPE / DeepStack: a text chunk on slot 1 is plain. */
+	STEP(be.embed_tokens(toks, n) == 0, "text embed");
+	STEP(split_sweep(be, cfg, sh, 1u, 0u, n), "text split prefill");
+	STEP(be.final_norm_and_lm_head(n, true, row.data()) == 0, "text logits");
+	tr.text_logits = row;
+
+	/* MRoPE positions for 12 tokens but an 8-token chunk: rejected, and the stale inputs are dropped. */
+	STEP(be.set_mrope_positions(pos3.data(), n) == 0, "set_mrope_positions (mismatch)");
+	STEP(be.set_deepstack_embeddings(0u, n, vis_rows, ds0_emb.data(), 6u) == 0, "set_deepstack (mismatch)");
+	STEP(be.embed_tokens(toks, 8u) == 0, "embed 8");
+	{
+		uint32_t rem = 0u;
+		tr.mismatch_rc = be.run_layer_split_moe_begin_slot(0u, 0u, n, 8u, 0u, 0u, sh.buf(), 0u, 16384u, true, &rem);
+	}
+	STEP(be.embed_tokens(toks, 8u) == 0, "embed 8 again");
+	STEP(split_sweep(be, cfg, sh, 0u, n, 8u), "text split chunk after mismatch");
+	STEP(be.final_norm_and_lm_head(8u, true, row.data()) == 0, "post-mismatch logits");
+	tr.after_mismatch_logits = row;
+	return true;
+}
+
+static void test_split_moe_multimodal(bool mhc)
+{
+	const std::string tag = std::string("split-moe ") + (mhc ? "hc_mult=4" : "hc_mult=1");
+	const ModelConfig cfg = llm_cfg(mhc);
+	SyntheticLlmStore st(cfg, mhc ? 8383u : 8282u);
+
+	SplitTrace cpu_tr;
+	auto       cpu = create_cpu_backend();
+	CHECK(cpu != nullptr);
+	if (!cpu)
+		return;
+	CHECKF(run_split_scenario(*cpu, st, cfg, cpu_tr), "%s: cpu scenario", tag.c_str());
+	CHECKF(cpu_tr.mismatch_rc == -EINVAL, "%s: cpu mismatch rc %d", tag.c_str(), cpu_tr.mismatch_rc);
+	if (g_skip_metal)
+		return;
+
+	auto mtl = create_metal_backend(nullptr);
+	CHECK(mtl != nullptr);
+	if (!mtl)
+		return;
+	SplitTrace mtl_tr;
+	CHECKF(run_split_scenario(*mtl, st, cfg, mtl_tr), "%s: metal scenario", tag.c_str());
+	CHECKF(mtl_tr.mismatch_rc == -EINVAL, "%s: metal mismatch rc %d", tag.c_str(), mtl_tr.mismatch_rc);
+	if (mtl_tr.mm_logits.empty() || mtl_tr.after_mismatch_logits.empty() || cpu_tr.mm_logits.empty() ||
+	    cpu_tr.after_mismatch_logits.empty())
+		return;
+	expect_parity(tag + " multimodal prefill", mtl_tr.mm_logits, cpu_tr.mm_logits);
+	expect_parity(tag + " text chunk after multimodal", mtl_tr.text_logits, cpu_tr.text_logits);
+	expect_parity(tag + " chunk after mismatch", mtl_tr.after_mismatch_logits, cpu_tr.after_mismatch_logits);
+	CHECKF(max_abs_diff(mtl_tr.mm_logits, mtl_tr.text_logits) > 1e-3, "%s: hooks were no-ops", tag.c_str());
+}
+
 int main()
 {
 	const char *skip = std::getenv("CINDER_TEST_SKIP_METAL");
@@ -846,6 +1170,12 @@ int main()
 	test_vision_siglip();
 	test_llm_hooks(false);
 	test_llm_hooks(true);
+	test_scope_capture_order(false);
+	test_scope_capture_order(true);
+	test_negative_delta_crossing_zero();
+	test_duplicate_row_indices();
+	test_split_moe_multimodal(false);
+	test_split_moe_multimodal(true);
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_vision_metal: %d failure(s)\n", g_failures);

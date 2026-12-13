@@ -1016,14 +1016,11 @@ public:
 	void reset_slot(uint32_t slot_id) override
 	{
 		state_coord_.reset_slot(slot_id, *this);
-		if (slot_id < slot_mrope_delta_.size())
-			slot_mrope_delta_[slot_id] = 0;
 	}
 
 	void reset_state() override
 	{
 		state_coord_.reset_state(*this);
-		std::fill(slot_mrope_delta_.begin(), slot_mrope_delta_.end(), 0);
 	}
 
 	int snapshot_recurrent_state() override
@@ -1284,6 +1281,18 @@ public:
 	/* Multimodal hooks: visual-row injection, DeepStack, 3D MRoPE         */
 	/* ------------------------------------------------------------------ */
 
+	/* Row indices must be in range and unique (a duplicate would race in the scatter kernels). */
+	static bool rows_valid_unique(const uint32_t *rows, uint32_t n_rows, uint32_t n_tokens)
+	{
+		std::vector<uint8_t> seen(n_tokens, 0u);
+		for (uint32_t i = 0u; i < n_rows; i++) {
+			if (rows[i] >= n_tokens || seen[rows[i]])
+				return false;
+			seen[rows[i]] = 1u;
+		}
+		return true;
+	}
+
 	int inject_token_embeddings(uint32_t n_tokens,
 				    const uint32_t *row_indices,
 				    const float *embeddings,
@@ -1294,10 +1303,8 @@ public:
 		if (!has_embed_ || !row_indices || !embeddings || n_tokens == 0u ||
 		    scratch_tokens_ < n_tokens || hidden_buf_ == nil || pso_inject_rows_ == nil)
 			return -EINVAL;
-		for (uint32_t i = 0u; i < n_rows; i++) {
-			if (row_indices[i] >= n_tokens)
-				return -EINVAL;
-		}
+		if (!rows_valid_unique(row_indices, n_rows, n_tokens))
+			return -EINVAL;
 		int rc = 0;
 		@autoreleasepool {
 			id<MTLBuffer> rb = upload_raw_buf(row_indices, static_cast<size_t>(n_rows) * sizeof(uint32_t));
@@ -1339,10 +1346,8 @@ public:
 			return 0;
 		if (!has_embed_ || !row_indices || !embeddings || n_tokens == 0u || pso_add_rows_ == nil)
 			return -EINVAL;
-		for (uint32_t i = 0u; i < n_rows; i++) {
-			if (row_indices[i] >= n_tokens)
-				return -EINVAL;
-		}
+		if (!rows_valid_unique(row_indices, n_rows, n_tokens))
+			return -EINVAL;
 		PendingDeepStack e;
 		e.rows = upload_raw_buf(row_indices, static_cast<size_t>(n_rows) * sizeof(uint32_t));
 		e.emb  = upload_raw_buf(embeddings, static_cast<size_t>(n_rows) * cfg_.d_model * sizeof(float));
@@ -1652,6 +1657,7 @@ public:
 					if (enc == nil)
 						return -ENOMEM;
 					encode_ffn_sublayer_impl(enc, lw, spec.n_tokens);
+					encode_deepstack_for_layer(enc, l, spec.n_tokens);
 					if (!packed_steer.empty())
 						encode_scope_steering(enc, l, spec, packed_steer);
 					[enc endEncoding];
@@ -1683,6 +1689,7 @@ public:
 						return -ENOMEM;
 					encode_attention_sublayer_impl(enc, lw, st, spec);
 					encode_ffn_sublayer_impl(enc, lw, spec.n_tokens);
+					encode_deepstack_for_layer(enc, l, spec.n_tokens);
 					if (!packed_steer.empty())
 						encode_scope_steering(enc, l, spec, packed_steer);
 					[enc endEncoding];
@@ -1697,22 +1704,9 @@ public:
 					if (enc == nil)
 						return -ENOMEM;
 					encode_full_layer_impl(enc, lw, st, spec);
+					encode_deepstack_for_layer(enc, l, spec.n_tokens);
 					if (!packed_steer.empty())
 						encode_scope_steering(enc, l, spec, packed_steer);
-					[enc endEncoding];
-					rc = commit_and_wait(cb);
-					if (rc != 0)
-						return rc;
-				}
-			}
-
-			if (!pending_deepstack_.empty() && pending_deepstack_.count(l) != 0u) {
-				@autoreleasepool {
-					id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-					id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
-					if (enc == nil)
-						return -ENOMEM;
-					encode_deepstack_for_layer(enc, l, spec.n_tokens);
 					[enc endEncoding];
 					rc = commit_and_wait(cb);
 					if (rc != 0)
@@ -2098,8 +2092,11 @@ public:
 					       uint32_t restore_seq_len = 0u,
 					       uint32_t skip_kv_blocks = 0u) override
 	{
-		return state_coord_.restore_state_snapshot_prefix_slot(
+		const int rc = state_coord_.restore_state_snapshot_prefix_slot(
 			slot_id, snap, restore_seq_len, skip_kv_blocks, *this);
+		if (rc == 0)
+			set_slot_mrope_delta(slot_id, snap.mrope_delta);
+		return rc;
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -2120,6 +2117,10 @@ public:
 	{
 		if (out_remote_active)
 			*out_remote_active = 0u;
+		if (pending_mrope_tokens_ != 0u && pending_mrope_tokens_ != n_tokens) {
+			clear_pending_multimodal();
+			return -EINVAL;
+		}
 		if (slot_id >= max_slots_ || pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
 			return -EINVAL;
 		return run_layer_split_moe_begin_impl(layer, SlotBatchSpec::single(slot_id, pos, n_tokens),
@@ -2141,6 +2142,7 @@ public:
 	{
 		if (out_remote_active)
 			*out_remote_active = 0u;
+		clear_pending_multimodal();
 		if (n_items == 0u)
 			return 0;
 		if (experts_only_ || max_slots_ == 0u || max_seq_len_ == 0u)
@@ -2416,6 +2418,20 @@ public:
 				       bool has_remote,
 				       bool wire_f32) override
 	{
+		const int rc = run_layer_split_moe_finish_impl(layer, n_tokens, shared, out_offset,
+							       has_remote, wire_f32);
+		if (rc != 0 || layer + 1u >= layer_end_)
+			clear_pending_multimodal();
+		return rc;
+	}
+
+	int run_layer_split_moe_finish_impl(uint32_t layer,
+				       uint32_t n_tokens,
+				       macrdna_metal_buf_t *shared,
+				       size_t out_offset,
+				       bool has_remote,
+				       bool wire_f32)
+	{
 		if (experts_only_ || n_tokens == 0u)
 			return -EINVAL;
 		if (layer < layer_start_ || layer >= layer_end_)
@@ -2493,6 +2509,8 @@ public:
 			}
 
 			encode_post_ffn_residual(enc, lw, n_tokens, proj_buf_);
+			if (!split_batched_)
+				encode_deepstack_for_layer(enc, layer, n_tokens);
 			if (!packed_steer.empty())
 				encode_scope_steering(enc, layer, split_spec, packed_steer);
 
@@ -5943,13 +5961,23 @@ private:
 		rp.rope_neox  = rope_neox ? 1u : 0u;
 
 		if (batch_positions) {
-			const NSUInteger meta_bytes = static_cast<NSUInteger>(n_tokens) * sizeof(uint32_t);
+			/* setBytes is capped at 4 KiB: dispatch 1024-token chunks over offset views of vec. */
+			constexpr uint32_t kChunk = 1024u;
 			[enc setComputePipelineState:pso_rope_batched_];
-			[enc setBuffer:vec offset:0 atIndex:0];
-			[enc setBytes:batch_positions length:meta_bytes atIndex:1];
 			[enc setBuffer:inv_freq offset:0 atIndex:2];
-			[enc setBytes:&rp length:sizeof(rp) atIndex:3];
-			dispatch_1d(enc, pso_rope_batched_, total);
+			for (uint32_t t0 = 0u; t0 < n_tokens; t0 += kChunk) {
+				const uint32_t m = std::min(kChunk, n_tokens - t0);
+				RopeParams crp = rp;
+				crp.n_tokens   = m;
+				[enc setBuffer:vec
+					offset:static_cast<NSUInteger>(t0) * n_heads * head_dim * sizeof(float)
+					atIndex:0];
+				[enc setBytes:batch_positions + t0
+					length:static_cast<NSUInteger>(m) * sizeof(uint32_t)
+					atIndex:1];
+				[enc setBytes:&crp length:sizeof(crp) atIndex:3];
+				dispatch_1d(enc, pso_rope_batched_, m * n_heads * (rotary_dim >> 1));
+			}
 		} else {
 			[enc setComputePipelineState:pso_rope_];
 			[enc setBuffer:vec offset:0 atIndex:0];
@@ -6385,13 +6413,23 @@ private:
 				/* RoPE position = max(0, kv_pos + mrope_delta); KV writes / lengths keep spec.pos. */
 				uint32_t        rope_pos = spec.pos;
 				uint32_t        rope_batch[kMaxBatchSlots];
+				std::vector<uint32_t> rope_tok;
 				const uint32_t *rope_bp  = nullptr;
 				if (batched) {
 					for (uint32_t i = 0u; i < n_tokens; i++)
 						rope_batch[i] = rope_position(spec.batch_slot_ids[i], spec.batch_positions[i]);
 					rope_bp = rope_batch;
 				} else {
-					rope_pos = rope_position(spec.slot_id, spec.pos);
+					const int64_t delta = spec.slot_id < slot_mrope_delta_.size() ? slot_mrope_delta_[spec.slot_id] : 0;
+					if (n_tokens > 1u && delta < 0 && static_cast<int64_t>(spec.pos) + delta < 0) {
+						/* Chunk crosses zero: clamp each token like CpuRefBackend. */
+						rope_tok.resize(n_tokens);
+						for (uint32_t t = 0u; t < n_tokens; t++)
+							rope_tok[t] = static_cast<uint32_t>(std::max<int64_t>(0, static_cast<int64_t>(spec.pos) + t + delta));
+						rope_bp = rope_tok.data();
+					} else {
+						rope_pos = rope_position(spec.slot_id, spec.pos);
+					}
 				}
 				encode_rope(enc, q_active, n_tokens, nh, hd, rdim,
 					    rope_pos, rope_bp, cfg_.rope_neox, rope_tbl, rope_ms);
