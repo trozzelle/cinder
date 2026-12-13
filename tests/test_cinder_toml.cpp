@@ -568,6 +568,7 @@ void test_router_config_defaults_and_discovery()
 		"second_gpu = \"metal\"",                    // 27
 		"prefill_gpu = \"hip\"",                     // 28
 		"decode_gpu = \"r9700\"",                    // 29
+		"pd_min_prompt_tokens = 512",                // 29b
 		"draft_model = \"../shared/draft.gguf\"",    // 30
 		"draft_mode = \"external\"",                 // 31
 		"draft_tokens = 6",                          // 32
@@ -626,6 +627,7 @@ void test_router_config_defaults_and_discovery()
 	CHECK(*q.split_layer == 12u && *q.expert_ratio == 0.5);
 	CHECK(*q.first_gpu == FitGpuChoice::Hip && *q.second_gpu == FitGpuChoice::Metal);
 	CHECK(*q.prefill_gpu == FitGpuChoice::Hip && *q.decode_gpu == FitGpuChoice::Hip);
+	CHECK(q.pd_min_prompt_tokens.has_value() && *q.pd_min_prompt_tokens == 512u);
 	CHECK_STR(q.draft_model, "../shared/draft.gguf");
 	CHECK_STR(q.draft_model_path, fx.td.at("shared/draft.gguf")); /* ../ resolves against the config dir */
 	CHECK_STR(q.draft_mode, "external");
@@ -747,7 +749,16 @@ void test_router_config_syntax_and_types()
 	expect_config_error(fx, one_model + "aliases = \"x\"\n", -EINVAL, "4: 'aliases' must be an array of strings");
 	expect_config_error(fx, one_model + "aliases = [1]\n", -EINVAL, "4: 'aliases' must be an array of strings");
 	expect_config_error(fx, one_model + "mode = \"turbo\"\n", -EINVAL,
-			    "4: 'mode' must be auto, single-cpu, single-metal, single-hip, layer-split, expert-split, speculative or prefill-decode");
+			    "4: 'mode' must be auto, single-cpu, single-metal, single-hip, layer-split, expert-split, speculative, prefill-decode or prefill-accel");
+	{
+		RouterConfig pa_cfg;
+		std::string  pa_err;
+		CHECK(fx.load(one_model + "mode = \"prefill-accel\"\npd_min_prompt_tokens = 512\n", pa_cfg, pa_err) == 0);
+		CHECK(!pa_cfg.models.empty() && !pa_cfg.models[0].mode_auto &&
+		      pa_cfg.models[0].mode == FitExecMode::PrefillAccel);
+		CHECK(pa_cfg.models[0].pd_min_prompt_tokens.has_value() &&
+		      *pa_cfg.models[0].pd_min_prompt_tokens == 512u);
+	}
 	expect_config_error(fx, one_model + "kv_type = \"f32\"\n", -EINVAL,
 			    "4: 'kv_type' must be f16, bf16, f8_e4m3, fp8, q8_0, q4_0, tq4 or tq3");
 	expect_config_error(fx, one_model + "first_gpu = \"tpu\"\n", -EINVAL, "4: 'first_gpu' must be cpu, metal or hip");

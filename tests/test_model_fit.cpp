@@ -528,6 +528,48 @@ void test_round1_regressions()
 		assert(p4.metal_bytes > p1.metal_bytes); /* decode GPU scales with max_batch_size */
 	}
 
+	/* 4c2. Explicit PrefillAccel: fits full model on decode GPU (Metal) + partial [0, K) on prefill GPU (HIP),
+	 *      rejects split_layer >= n_layers and models exceeding Metal UMA, and never alters --mode auto. */
+	{
+		const HardwareProfile hw = make_mac64_r9700(true);
+		const ModelFootprint fp36 = make_dense(36u); /* fits 43.2 GiB Metal budget, exceeds ~25.2 GB R9700 */
+		FitRequest req;
+		req.mode_explicit         = true;
+		req.explicit_mode         = FitExecMode::PrefillAccel;
+		req.has_first_gpu         = true;
+		req.first_gpu             = FitGpuChoice::Hip;
+		req.has_second_gpu        = true;
+		req.second_gpu            = FitGpuChoice::Metal;
+		req.requested_context_len = 4096u;
+		req.max_batch_size        = 4u;
+		const FitPlan pa = plan_model_fit(fp36, hw, req);
+		assert(pa.fits);
+		assert(pa.chosen_mode == FitExecMode::PrefillAccel);
+		assert(pa.split_layer > 0u && pa.split_layer < fp36.n_layers);
+		assert(pa.metal_bytes > fp36.total_weight_bytes);
+		assert(pa.hip_bytes > 0u && pa.hip_bytes <= pa.hip_budget_bytes);
+		assert(std::string(fit_exec_mode_name(pa.chosen_mode)) == "prefill-accel");
+
+		/* split_layer >= n_layers is rejected */
+		FitRequest bad_k = req;
+		bad_k.split_layer = fp36.n_layers;
+		assert(!plan_model_fit(fp36, hw, bad_k).fits);
+
+		/* Model exceeding Metal UMA cannot use PrefillAccel */
+		const ModelFootprint fp60 = make_dense(60u);
+		assert(!plan_model_fit(fp60, hw, req).fits);
+
+		/* --mode auto never auto-selects PrefillAccel */
+		FitRequest auto_req;
+		auto_req.mode_explicit = false;
+		for (AutoPolicy pol : {AutoPolicy::HipFirst, AutoPolicy::MetalFirst,
+				       AutoPolicy::UnifiedFirst, AutoPolicy::MetalOnly}) {
+			auto_req.policy = pol;
+			const FitPlan ap = plan_model_fit(fp36, hw, auto_req);
+			assert(ap.chosen_mode != FitExecMode::PrefillAccel);
+		}
+	}
+
 	/* 4d. Same-GPU speculative plans one target copy plus the drafter bytes. */
 	{
 		const HardwareProfile hw = make_mac64_r9700(true);

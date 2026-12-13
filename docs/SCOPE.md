@@ -483,11 +483,11 @@ Offline jobs interact with live serving in two distinct modes:
 
 ## Multi-GPU & Model-Family Support
 
-Cinder Scope integrates symmetrically across all seven `DualGpuEngine` execution modes (`single-metal`, `single-hip`, `single-cpu`, `layer-split`, `expert-split`, `prefill-decode`, and `speculative`) and all supported model families:
+Cinder Scope integrates symmetrically across all `DualGpuEngine` execution modes (`single-metal`, `single-hip`, `single-cpu`, `single-cuda`, `layer-split`, `expert-split`, `prefill-decode`, `prefill-accel`, and `speculative`) and all supported model families:
 
 - **Multi-GPU Modes:**
-  - In `layer-split`, `ScopeStepCapture` captures are collected independently on primary and secondary backends and merged via `merge_split_step_captures()`; `head_backend_for_step()` routes `collapse_hc_hidden()` and `project_hidden_to_logits()` to the owning tail backend.
-  - `score_sequence()` and `harvest_hidden_sequence()` run across all seven `ExecMode`s (for `speculative` and `prefill-decode`, the primary backend evaluates the full layer range).
+  - In `layer-split` and `prefill-accel`, `ScopeStepCapture` captures are collected independently on primary and secondary backends and merged via `merge_split_step_captures()`; `head_backend_for_step()` routes `collapse_hc_hidden()` and `project_hidden_to_logits()` to the owning tail/decode backend.
+  - `score_sequence()` and `harvest_hidden_sequence()` run across all `ExecMode`s (for `speculative` and `prefill-decode`, the primary backend evaluates the full layer range; for `prefill-accel`, the secondary decode backend evaluates `[0, n_layers)`).
 - **Dense & MoE Models:** Dense models (`llama`, `qwen2`, `qwen3`, `qwen35`) capture token stats, writes/reads, and lens snapshots; MoE models (`qwen35moe`, `qwen4exp`, `deepseek2`, `glm5_next`, `inkling2_loop`) additionally capture per-layer top-$K$ expert IDs and normalized shares into live `token` events, binary routing slabs, and SQLite expert tables.
 - **4-Stream `mHC` (`qwen4exp`, `glm5_next`):** `hc_mult > 1` applies identical orthonormal removals and additive shifts to all `hc_mult` residual streams (`[hc_mult, d_model]`), and `collapse_hc_hidden()` collapses `residual_dim()` to `d_model` before J-lens transformation and logit projection.
 - **Looped Depth Visits (`inkling2_loop`):** Scope depth indexes depth visits `0 .. n_visits(n_layers) - 1` across `ScopeModelRecord.n_layers`, `LensStepSpec`, `ScopeStepCapture`, J-lens matrices, and `layer-split` segment merges.

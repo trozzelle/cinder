@@ -131,7 +131,7 @@ bool is_valid_mode(std::string_view m)
 {
 	return m == "auto" || m == "single-cpu" || m == "single-metal" || m == "single-hip" ||
 	       m == "single-cuda" || m == "layer-split" || m == "expert-split" ||
-	       m == "speculative" || m == "prefill-decode";
+	       m == "speculative" || m == "prefill-decode" || m == "prefill-accel";
 }
 
 bool is_valid_kv_type(std::string_view k)

@@ -22,14 +22,15 @@ Common server flags:
 | --- | --- | --- |
 | `--host <addr>` | `127.0.0.1` | Listen address. Logs a startup warning if non-loopback without an API key. |
 | `--port <port>` | `18080` | Listen port. |
-| `--mode <mode>` | `single-metal` | Execution mode (`auto`, `single-hip`, `single-metal`, `layer-split`, `expert-split`, `speculative`, `prefill-decode`, `single-cpu`). |
+| `--mode <mode>` | `single-metal` | Execution mode (`auto`, `single-hip`, `single-metal`, `layer-split`, `expert-split`, `speculative`, `prefill-decode`, `prefill-accel`, `single-cpu`). |
 | `--auto-policy <policy>` | `hip-first` | Placement policy for `--mode auto` (`hip-first`, `metal-first`, `unified-first`, `metal-only`). |
 | `--estimate-only` | off | Print the zero-GPU fit plan and estimated Metal/R9700 memory footprint, then exit without loading weights. |
 | `--idle-release <dur>` | `off` | Unload weights into `dormant` state after inactivity (`off`, seconds, `90s`, `10m`, `1.5h`); transparently reloads on next request. |
 | `--port-file <path>` | unset | Atomically write the bound TCP port after `listen()` and unlink it on shutdown (useful with `--port 0`). |
 | `--api-key <secret>` | `$CINDER_API_KEY` | Require `Authorization: Bearer <key>` or `X-Api-Key: <key>` (prefer `$CINDER_API_KEY` so secrets stay out of `ps`). |
 | `--cors-origin <origins>` | `$CINDER_CORS_ORIGIN` or loopback only | Allowed CORS origin(s) for `/v1/*`: `*` or comma-separated `http(s)` origins. Never applies to `/scope/*`. |
-| `--max-batch-size <N>` | `4` (`1` for `prefill-decode`) | Concurrent batch slots (`1..16`). |
+| `--max-batch-size <N>` | `4` | Concurrent batch slots (`1..16`), including overlapped multi-slot `prefill-decode` and `prefill-accel`. |
+| `--pd-min-prompt-tokens <N>` | `256` | Short-prompt / uncached-suffix decode-GPU bypass threshold for `prefill-decode` and `prefill-accel` (`0` = always offload). |
 | `--max-queue <N>` | `16` | Maximum queued HTTP requests before returning `503`. |
 | `--context-len <N>` | `4096` | KV cache context length per sequence. `auto` (or `0`) sizes it to the free memory and fails to start with the planner's reason if no context fits. |
 | `--kv-type <type>` | `f16` | KV cache format for K and V (`f16`, `bf16`, `f8_e4m3` / `fp8`, `q8_0`, `q4_0`, `tq4`, `tq3`); override individually with `--kv-type-k` / `--kv-type-v`. `tq4` and `tq3` apply an orthogonal block-32 Randomized Walsh-Hadamard transform (RHT32) to improve low-bit outlier accuracy. |
@@ -63,9 +64,9 @@ Run `cinder serve --help` for the complete flag list.
 
 With `--prefix-cache-disk-mb <M>` greater than `0`, prefix snapshots survive process restarts and router model eviction. The cache is off by default.
 
-- **Write policy & preconditions:** Normal non-evicting turns perform zero disk I/O. Snapshots are spilled synchronously on the engine thread when evicted from the host-RAM prefix cache, cold SSD hits are read and checksum-verified on admission, and remaining dirty snapshots are flushed when the server goes dormant (`--idle-release` or `POST /v1/memory/release`) or on clean `SIGTERM` shutdown (including router model eviction) with a 5-second flush budget after GPU memory is released (checked between entries; an in-flight snapshot write runs to completion). Requires host-RAM prefix caching (`--prefix-cache-slots > 0` and `--prefix-cache-mb > 0`) and is not used in `--mode prefill-decode`. Writes stop for the rest of the rolling 24-hour window once `--prefix-cache-disk-writes-gb` is reached, and oldest entries are evicted across namespaces to stay under `--prefix-cache-disk-mb`.
+- **Write policy & preconditions:** Normal non-evicting turns perform zero disk I/O. Snapshots are spilled synchronously on the engine thread when evicted from the host-RAM prefix cache, cold SSD hits are read and checksum-verified on admission, and remaining dirty snapshots are flushed when the server goes dormant (`--idle-release` or `POST /v1/memory/release`) or on clean `SIGTERM` shutdown (including router model eviction) with a 5-second flush budget after GPU memory is released (checked between entries; an in-flight snapshot write runs to completion). Requires host-RAM prefix caching (`--prefix-cache-slots > 0` and `--prefix-cache-mb > 0`), and works across single-GPU, split, speculative, `prefill-decode`, and `prefill-accel` modes. Writes stop for the rest of the rolling 24-hour window once `--prefix-cache-disk-writes-gb` is reached, and oldest entries are evicted across namespaces to stay under `--prefix-cache-disk-mb`.
 - **History spacing:** For pure-attention models (where a longer snapshot can serve shorter partial prefixes), superseded checkpoints within `--cache-history-spacing` tokens of a longer persisted checkpoint are skipped. Hybrid/recurrent, PLE, QSA/DSA, Inkling 2, and speculative topologies require exact checkpoint boundaries and retain anchor checkpoints regardless of `--cache-history-spacing`.
-- **Portability & Namespaces:** Single-backend, pure-attention models (no recurrent, sparse-attention, per-layer-embedding, MTP, or Inkling 2 state) share one cache namespace across Metal, R9700 HIP, and CPU for matching `--kv-type-k` / `--kv-type-v`, so a prompt cached on one backend is reused on another. Hybrid/recurrent models and split or speculative modes only reuse snapshots from the same model, topology, backend, KV cache types, and (for models with GDN/KDA recurrent state) `--state-format` and resolved `--cached-state-format`.
+- **Portability & Namespaces:** Single-backend and disaggregated (`prefill-decode`, `prefill-accel`) pure-attention models (no recurrent, sparse-attention, per-layer-embedding, MTP, or Inkling 2 state) share one cache namespace across Metal, R9700 HIP, and CPU for matching `--kv-type-k` / `--kv-type-v`, so a prompt cached on one backend or mode is reused on another. Hybrid/recurrent models and split or speculative modes only reuse snapshots from the same model, topology, backend, KV cache types, and (for models with GDN/KDA recurrent state) `--state-format` and resolved `--cached-state-format`.
 - **Observability:** `GET /v1/status` reports `cinder.kv_pool.kv_type_k`, `kv_type_v`, `state_format`, and `cached_state_format`, alongside `cinder.prefix_cache.disk_enabled`, `disk_entries`, `disk_bytes`, `disk_hits`, `disk_writes`, `disk_bytes_written`, `disk_evictions`, `disk_write_budget_skips`, and `disk_corrupt_purges`. `GET /metrics` adds `cinder_serve_prefix_cache_disk_hits_total`, `cinder_serve_prefix_cache_disk_bytes`, `cinder_serve_prefix_cache_disk_writes_total`, and `cinder_serve_prefix_cache_disk_bytes_written_total`.
 - **Router:** The same settings are available as `router.toml` keys; see [docs/CLI.md](CLI.md#router-prefix-cache-settings-routertoml).
 - **Privacy:** `.cpx` files store exact prompt and generated token IDs alongside KV/recurrent state; see [SECURITY.md](../SECURITY.md).
@@ -181,7 +182,7 @@ discover_cache = true
 id = "coder"
 model = "mlx-community/Qwen3-8B-4bit"
 aliases = ["qwen-coder"]
-mode = "auto"           # auto | single-hip | single-metal | layer-split | expert-split | speculative | prefill-decode | single-cpu
+mode = "auto"           # auto | single-hip | single-metal | layer-split | expert-split | speculative | prefill-decode | prefill-accel | single-cpu
 auto_policy = "hip-first"
 pin = true              # preloaded at startup; exempt from LRU eviction & idle TTL
 context_len = 8192

@@ -143,7 +143,7 @@ bool engine_args_require_hip(const std::vector<std::string> &args)
 	if (mode == "layer-split") {
 		return first_gpu == ParsedGpu::Hip || second_gpu == ParsedGpu::Hip;
 	}
-	if (mode == "prefill-decode") {
+	if (mode == "prefill-decode" || mode == "prefill-accel") {
 		return prefill_gpu == ParsedGpu::Hip || decode_gpu == ParsedGpu::Hip;
 	}
 	if (mode == "speculative") {

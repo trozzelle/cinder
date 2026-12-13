@@ -30,6 +30,7 @@ inline bool parse_mode(const std::string &s, ExecMode &out)
 	if (s == "expert-split")                 { out = ExecMode::ExpertSplit;   return true; }
 	if (s == "speculative")                  { out = ExecMode::Speculative;   return true; }
 	if (s == "prefill-decode")               { out = ExecMode::PrefillDecode; return true; }
+	if (s == "prefill-accel")                { out = ExecMode::PrefillAccel;  return true; }
 	return false;
 }
 
