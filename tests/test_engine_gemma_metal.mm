@@ -360,6 +360,71 @@ double ref_peak(const std::vector<float> &r)
 	return m;
 }
 
+/*
+ * project_hidden_to_logits on synthetic d_model rows: Metal == CPU, and with final_logit_softcap > 0
+ * the result is cap * tanh(raw / cap) of the uncapped projection, bounded by the cap.
+ */
+void expect_projection_parity(const char *label, const ModelStore &store, const ModelConfig &cfg,
+                              double tol)
+{
+	constexpr uint32_t kRows = 3u;
+	const uint32_t D = cfg.d_model, V = cfg.vocab_size;
+	Lcg rng(9001u);
+	std::vector<float> rows(static_cast<size_t>(kRows) * D);
+	for (float &v : rows)
+		v = 4.0f * (static_cast<float>(rng.bits() & 0xFFFFu) / 32768.0f - 1.0f);
+
+	auto project = [&](auto make, const ModelConfig &c, std::vector<float> &out) {
+		auto be = make();
+		out.assign(static_cast<size_t>(kRows) * V, 0.0f);
+		return be->load_model(store, c, 0u, c.n_layers, true, true) == 0 &&
+		       be->project_hidden_to_logits(rows.data(), kRows, out.data()) == 0;
+	};
+	std::vector<float> pc, pm;
+	CHECK(project([] { return create_cpu_backend(); }, cfg, pc) &&
+	              project([] { return create_metal_backend(nullptr); }, cfg, pm),
+	      std::string(label) + ": project_hidden_to_logits ran");
+	const double dp = max_abs(pm, pc) / std::max(1.0, ref_peak(pc));
+	CHECK(dp < tol, std::string(label) + ": project_hidden_to_logits diverges from CPU");
+
+	const float cap = cfg.final_logit_softcap;
+	if (cap <= 0.0f)
+		return;
+	ModelConfig nocap = cfg;
+	nocap.final_logit_softcap = 0.0f;
+	std::vector<float> raw;
+	CHECK(project([] { return create_metal_backend(nullptr); }, nocap, raw),
+	      std::string(label) + ": uncapped projection ran");
+	double worst = 0.0;
+	for (size_t i = 0u; i < raw.size(); i++)
+		worst = std::max(worst,
+		                 std::fabs(static_cast<double>(pm[i]) -
+		                           static_cast<double>(cap) *
+		                                   std::tanh(static_cast<double>(raw[i]) / cap)));
+	CHECK(worst < 1e-3 * std::max(1.0f, cap),
+	      std::string(label) + ": capped projection != cap*tanh(raw/cap)");
+	CHECK(ref_peak(pm) <= static_cast<double>(cap) + 1e-4,
+	      std::string(label) + ": capped projection exceeds final softcap");
+	/* Tight cap below the raw peak: the cap must visibly squash the Metal logits. */
+	ModelConfig tight = cfg;
+	tight.final_logit_softcap = 0.25f * static_cast<float>(ref_peak(raw));
+	std::vector<float> tm;
+	CHECK(tight.final_logit_softcap > 0.0f &&
+	              project([] { return create_metal_backend(nullptr); }, tight, tm),
+	      std::string(label) + ": tight-cap projection ran");
+	double tworst = 0.0;
+	for (size_t i = 0u; i < raw.size(); i++)
+		tworst = std::max(tworst, std::fabs(static_cast<double>(tm[i]) -
+		                                    static_cast<double>(tight.final_logit_softcap) *
+		                                            std::tanh(static_cast<double>(raw[i]) /
+		                                                      tight.final_logit_softcap)));
+	CHECK(tworst < 1e-3 * std::max(1.0f, tight.final_logit_softcap),
+	      std::string(label) + ": tight-cap projection != cap*tanh(raw/cap)");
+	CHECK(ref_peak(tm) <= static_cast<double>(tight.final_logit_softcap) + 1e-4 &&
+	              ref_peak(raw) > static_cast<double>(tight.final_logit_softcap),
+	      std::string(label) + ": tight cap bounds logits below the raw pre-cap peak");
+}
+
 /* Metal vs CPU on the same store; error is max_abs / max(1, peak |ref|). */
 void expect_parity(const char *label, const ModelStore &store, const ModelConfig &cfg,
                    const Scenario &sc, double tol, bool check_hidden = false)
@@ -389,10 +454,15 @@ void expect_parity(const char *label, const ModelStore &store, const ModelConfig
 		const double dh = max_abs(hm, hc) / std::max(1.0, ref_peak(hc));
 		CHECK(dh < tol,
 		      std::string(label) + ": extract_last_hidden diverges from CPU oracle");
-		if (cfg.final_logit_softcap > 0.0f) {
-			/* The hidden state is pre-head: it is not squashed by the final softcap. */
-			CHECK(ref_peak(hm) > 0.0, "hidden is non-trivial");
-		}
+
+		/* extract_last_hidden is post-norm and pre-head: the capped head row is bounded. */
+		const float cap = cfg.final_logit_softcap;
+		if (cap > 0.0f)
+			CHECK(ref_peak(std::vector<float>(lm.begin(),
+			                                  lm.begin() + cfg.vocab_size)) <=
+			              static_cast<double>(cap) + 1e-4,
+			      std::string(label) + ": head logits exceed final softcap");
+		expect_projection_parity(label, store, cfg, tol);
 	}
 }
 
@@ -477,6 +547,20 @@ void test_gemma1()
 /* Gemma 2                                                                  */
 /* ------------------------------------------------------------------------ */
 
+double kv_tol(KvCacheType kt)
+{
+	switch (kt) {
+	case KvCacheType::F16:
+	case KvCacheType::BF16:
+		return 2e-3;
+	case KvCacheType::F8_E4M3:
+	case KvCacheType::Q8_0:
+		return 8e-3;
+	default:
+		return 5e-2;
+	}
+}
+
 void test_gemma2()
 {
 	/* FlashAttention prefill, head_dim 64 / 128 / 256, several 48-token chunks (n_items >= 16). */
@@ -526,6 +610,26 @@ void test_gemma2()
 		for (float v : a)
 			peak = std::max(peak, static_cast<double>(std::fabs(v)));
 		CHECK(peak <= 3.0 + 1e-4, "final logit softcap bounds Metal logits");
+	}
+
+	/* Quantized-K scores (Q8_0 KV) with attn_logit_softcap > 0, scalar and flash paths. */
+	{
+		const ModelConfig cfg = gemma2_cfg(32u, 24u, 256u, 2.0f, 3.0f);
+		MemStore store(cfg, make_weights(cfg, 252u));
+		Scenario sc;
+		sc.kv_type = KvCacheType::Q8_0;
+		sc.seq_len = 3u * 24u + 19u;
+		expect_parity("gemma2 q8_0-kv scalar softcap2/3", store, cfg, sc,
+		              kv_tol(KvCacheType::Q8_0), true);
+		const ModelConfig fcfg = gemma2_cfg(64u, 24u, 256u, 2.0f, 3.0f);
+		MemStore fstore(fcfg, make_weights(fcfg, 253u));
+		Scenario fs;
+		fs.kv_type = KvCacheType::Q8_0;
+		fs.prefill_chunk = 48u;
+		fs.seq_len = 3u * 48u;
+		fs.path = MatmulPath::Auto;
+		expect_parity("gemma2 q8_0-kv flash softcap2/3", fstore, fcfg, fs,
+		              kv_tol(KvCacheType::Q8_0), true);
 	}
 
 	/* Split-K decode: seq 700, W = 256 local layer + global layer. */
@@ -998,20 +1102,6 @@ bool write_gemma3_hf(const fs::path &dir, const ModelConfig &cfg, const GemmaW &
 	return true;
 }
 
-double kv_tol(KvCacheType kt)
-{
-	switch (kt) {
-	case KvCacheType::F16:
-	case KvCacheType::BF16:
-		return 2e-3;
-	case KvCacheType::F8_E4M3:
-	case KvCacheType::Q8_0:
-		return 8e-3;
-	default:
-		return 5e-2;
-	}
-}
-
 const KvCacheType kAllKvTypes[] = {
 	KvCacheType::F16,  KvCacheType::BF16, KvCacheType::F8_E4M3, KvCacheType::Q8_0,
 	KvCacheType::Q4_0, KvCacheType::TQ4,  KvCacheType::TQ3,
@@ -1104,7 +1194,10 @@ void test_gemma3_kv_types()
 	expect_parity("gemma3 flash prefill", *store, cfg, f, 3e-3);
 }
 
-/* DualGpuEngine LayerSplit (Metal + CPU, both orders): greedy tokens equal the single-CPU run. */
+/*
+ * DualGpuEngine LayerSplit, PrefillDecode and PrefillAccel (Metal + CPU, both orders): greedy
+ * tokens equal the single-CPU run.
+ */
 void test_gemma3_layer_split()
 {
 	const ModelConfig ref = gemma3_ref_cfg();
@@ -1134,26 +1227,49 @@ void test_gemma3_layer_split()
 	      "single-cpu reference: " + err);
 	CHECK(ref_st.generated_ids.size() == 8u, "reference generated 8 tokens");
 
+	auto run_case = [&](const EngineOptions &o, const std::string &tag) {
+		DualGpuEngine eng;
+		RunStats st;
+		std::string e;
+		CHECK(eng.init(o, &e) == 0 && eng.generate(prompt, 8u, st, nullptr, &e) == 0,
+		      tag + ": " + e);
+		CHECK(st.generated_ids == ref_st.generated_ids,
+		      tag + " greedy tokens diverge from single-cpu");
+		std::printf("  gemma3 %-34s greedy tokens match\n", tag.c_str());
+	};
+
 	for (bool metal_first : {true, false}) {
+		const char *order = metal_first ? "Metal+CPU" : "CPU+Metal";
+		const GpuChoice metal = GpuChoice::Metal, cpu = GpuChoice::Cpu;
 		for (uint32_t split : {2u, 3u}) {
 			EngineOptions o = ref_opts;
 			o.mode = ExecMode::LayerSplit;
-			o.first_gpu = metal_first ? GpuChoice::Metal : GpuChoice::Cpu;
-			o.second_gpu = metal_first ? GpuChoice::Cpu : GpuChoice::Metal;
+			o.first_gpu = metal_first ? metal : cpu;
+			o.second_gpu = metal_first ? cpu : metal;
 			o.split_layer = split;
 			o.wire_f32 = true;
-			DualGpuEngine eng;
-			RunStats st;
-			const std::string tag =
-				std::string(metal_first ? "Metal+CPU" : "CPU+Metal") +
-				" split=" + std::to_string(split);
-			CHECK(eng.init(o, &err) == 0 &&
-			              eng.generate(prompt, 8u, st, nullptr, &err) == 0,
-			      "layer-split " + tag + ": " + err);
-			CHECK(st.generated_ids == ref_st.generated_ids,
-			      "layer-split " + tag + " greedy tokens diverge from single-cpu");
-			std::printf("  gemma3 layer-split %-22s greedy tokens match\n",
-			            tag.c_str());
+			run_case(o, std::string("layer-split ") + order +
+			                    " split=" + std::to_string(split));
+		}
+		{
+			EngineOptions o = ref_opts;
+			o.mode = ExecMode::PrefillDecode;
+			o.prefill_gpu = metal_first ? metal : cpu;
+			o.decode_gpu = metal_first ? cpu : metal;
+			o.pd_min_prompt_tokens = 0u;
+			o.wire_f32 = true;
+			run_case(o, std::string("prefill-decode ") + order);
+		}
+		for (uint32_t split : {2u, 3u}) {
+			EngineOptions o = ref_opts;
+			o.mode = ExecMode::PrefillAccel;
+			o.prefill_gpu = metal_first ? metal : cpu;
+			o.decode_gpu = metal_first ? cpu : metal;
+			o.split_layer = split;
+			o.pd_min_prompt_tokens = 0u;
+			o.wire_f32 = true;
+			run_case(o, std::string("prefill-accel ") + order +
+			                    " split=" + std::to_string(split));
 		}
 	}
 }

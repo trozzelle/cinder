@@ -712,6 +712,14 @@ public:
 		int rc = resolve_model_weights(gguf, cfg, plan, manifest);
 		if (rc != 0)
 			return rc;
+		if ((cfg.attn_logit_softcap > 0.0f || cfg.attn_scale_override > 0.0f) &&
+		    (manifest.has_any_qsa || manifest.mtp.present)) {
+			std::fprintf(
+				stderr,
+				"MetalBackend: attention logit softcap / scale override is not "
+				"supported with QSA sparse attention or MTP\n");
+			return -ENOTSUP;
+		}
 
 		(void)sync();
 
@@ -1931,6 +1939,9 @@ public:
 		const uint32_t out_tokens = last_token_only ? 1u : n_tokens;
 		const uint64_t x_off64    = static_cast<uint64_t>(first_t) * cfg_.residual_dim();
 		if (x_off64 > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+		if (static_cast<uint64_t>(out_tokens) * cfg_.vocab_size >
+		    std::numeric_limits<uint32_t>::max())
 			return -EINVAL;
 		const size_t logits_bytes = static_cast<size_t>(out_tokens) *
 					    cfg_.vocab_size * sizeof(float);
