@@ -1013,7 +1013,10 @@ FitPlan plan_model_fit(const ModelFootprint &fp,
 		FitPlan p1, p2;
 		const FitExecMode m1 = mode_for(fg);
 		const FitExecMode m2 = mode_for(sg);
-		if (try_single_device(fp, req, m1, dev_avail(fg), metal_budget, hip_budget, p1) &&
+		FitRequest req_first = req;
+		if (req.explicit_mode == FitExecMode::PrefillDecode)
+			req_first.max_batch_size = 1u;
+		if (try_single_device(fp, req_first, m1, dev_avail(fg), metal_budget, hip_budget, p1) &&
 		    try_single_device(fp, req, m2, dev_avail(sg), metal_budget, hip_budget, p2)) {
 			plan                      = FitPlan{};
 			plan.fits                 = true;
@@ -1132,9 +1135,7 @@ int build_engine_fit_request(const EngineOptions &opts,
 	out.mode_explicit         = !o.auto_mode;
 	out.explicit_mode         = static_cast<FitExecMode>(o.mode);
 	out.requested_context_len = o.context_len;
-	out.max_batch_size        = (!o.auto_mode && o.mode == ExecMode::PrefillDecode)
-					    ? 1u
-					    : std::clamp(o.max_batch_size, 1u, kMaxBatchSlots);
+	out.max_batch_size        = std::clamp(o.max_batch_size, 1u, kMaxBatchSlots);
 	out.kv_type_k             = o.kv_type_k;
 	out.kv_type_v             = o.kv_type_v;
 	out.hip_vram_budget_gb    = o.hip_vram_budget_gb;

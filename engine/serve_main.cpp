@@ -73,8 +73,7 @@ void print_usage(const char *prog)
 		"  --port-file <path>          Write the bound listen port to this file once "
 		"listening (removed on exit)\n"
 		"  --max-queue <N>             Max queued HTTP requests before 503 (default: 16)\n"
-		"  --max-batch-size <N>        Concurrent batch slots 1..16 (default: 4; 1 for "
-		"prefill-decode)\n"
+		"  --max-batch-size <N>        Concurrent batch slots 1..16 (default: 4)\n"
 		"  --reasoning-format <fmt>    auto | deepseek | none (default: auto)\n"
 		"  --default-enable-thinking <bool>  true | false (default: true)\n"
 		"  --chat-template-file <path> Override chat template with an explicit Jinja2 "
@@ -208,7 +207,7 @@ int main(int argc, char **argv)
 	ServerOptions sopts;
 	sopts.engine.context_len    = 4096u;
 	sopts.engine.max_tokens     = 512u;
-	sopts.engine.max_batch_size = 0u; /* 0 = auto default (4; 1 for prefill-decode) */
+	sopts.engine.max_batch_size = 0u; /* 0 = auto default (4) */
 	cli::apply_engine_env_defaults(sopts.engine);
 	if (const char *env_cors = std::getenv("CINDER_CORS_ORIGIN"); env_cors && env_cors[0] != '\0')
 		sopts.cors_origin = env_cors;
@@ -371,16 +370,8 @@ int main(int argc, char **argv)
 				     "[cinder-serve] warning: --prefix-cache-disk-mb has no effect when host-RAM prefix caching is disabled (--prefix-cache-slots 0 or --prefix-cache-mb 0)\n");
 		}
 	}
-	if (sopts.engine.mode == ExecMode::PrefillDecode && !sopts.engine.auto_mode) {
-		if (sopts.engine.max_batch_size > 1u) {
-			std::fprintf(stderr,
-				     "[cinder-serve] note: --mode prefill-decode forces --max-batch-size 1 (ignoring %u)\n",
-				     sopts.engine.max_batch_size);
-		}
-		sopts.engine.max_batch_size = 1u;
-	} else if (sopts.engine.max_batch_size == 0u) {
+	if (sopts.engine.max_batch_size == 0u)
 		sopts.engine.max_batch_size = 4u;
-	}
 	if (estimate_only) {
 		std::unique_ptr<ModelStore> store;
 		ModelConfig                 cfg;
