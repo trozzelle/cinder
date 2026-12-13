@@ -45,6 +45,7 @@
 #include "quant_exl3.hip"
 #include "quant_fitq.hip"
 #include "inkling2_ops.hip"
+#include "encoder_ops.hip"
 
 /* The paged KV layout (KV_TYPE_*, KV_BLOCK_SIZE / KV_BLOCK_SHIFT, kv_pool_row_offset) and the F16 / Q8_0 / Q4_0 row
  * codecs (kv_pack_group32, kv_load_elem) live in hip_common.hip, shared with inkling2_ops.hip. */

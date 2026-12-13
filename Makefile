@@ -107,6 +107,7 @@ ENGINE_HIP_KERNEL_SRCS := \
 	engine/kernels/quant_exl3.hip \
 	engine/kernels/quant_fitq.hip \
 	engine/kernels/inkling2_ops.hip \
+	engine/kernels/encoder_ops.hip \
 	engine/kernels/r9700_ops.hip
 ENGINE_CXXFLAGS := $(MACOS_MIN_FLAG) -std=c++20 -O2 -g -Wall -Wextra -Werror -Isrc -Iengine $(MACRDNA_METAL_CFLAGS)
 ENGINE_DEPFLAGS := -MMD -MP
