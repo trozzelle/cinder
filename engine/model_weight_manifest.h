@@ -78,6 +78,9 @@ struct FullAttnWeightManifest {
 	const TensorView *k               = nullptr;
 	const TensorView *v               = nullptr;
 	const TensorView *output          = nullptr;
+	const TensorView *qkv =
+		nullptr; /* fused QKV [d_model, q_dim + 2 * kv_dim] (ModernBERT / BERT) */
+	const TensorView *qkv_bias = nullptr;
 	const TensorView *q_bias          = nullptr;
 	const TensorView *k_bias          = nullptr;
 	const TensorView *v_bias          = nullptr;
@@ -126,10 +129,14 @@ struct MoeWeightManifest {
 };
 
 struct DenseFfnWeightManifest {
-	uint32_t          d_ff = 0u;
-	const TensorView *gate = nullptr;
-	const TensorView *up   = nullptr;
+	uint32_t d_ff = 0u;
+	const TensorView *gate = nullptr;    /* null for 2-matrix GELU FFN or fused gate_up */
+	const TensorView *up = nullptr;      /* null when gate_up is fused */
+	const TensorView *gate_up = nullptr; /* fused [d_model, 2 * d_ff] (ModernBERT) */
+	const TensorView *gate_up_bias = nullptr;
+	const TensorView *up_bias = nullptr;
 	const TensorView *down = nullptr;
+	const TensorView *down_bias = nullptr;
 };
 
 /*
@@ -221,9 +228,15 @@ struct LayerWeightManifest {
 	Glm5HcWeightManifest     glm5_hc_attn;
 	Glm5HcWeightManifest     glm5_hc_ffn;
 	const TensorView *attn_norm = nullptr;
-	const TensorView *attn_post_norm = nullptr; /* required when cfg.has_post_norms */
+	const TensorView *attn_norm_bias = nullptr;
+	const TensorView *attn_post_norm =
+		nullptr; /* required when cfg.has_post_norms or encoder post-norm */
+	const TensorView *attn_post_norm_bias = nullptr;
 	const TensorView *ffn_norm = nullptr;
-	const TensorView *ffn_post_norm = nullptr; /* required when cfg.has_post_norms */
+	const TensorView *ffn_norm_bias = nullptr;
+	const TensorView *ffn_post_norm =
+		nullptr; /* required when cfg.has_post_norms or encoder post-norm */
+	const TensorView *ffn_post_norm_bias = nullptr;
 	PleLayerWeightManifest   ple;
 	FullAttnWeightManifest   full_attn;
 	LinearAttnWeightManifest linear_attn;
@@ -249,15 +262,30 @@ struct MtpWeightManifest {
 struct ModelWeightManifest {
 	bool              experts_only        = false;
 	bool              has_embed           = false;
-	bool              has_head            = false;
-	bool              tied_lm_head        = false;
-	uint32_t          exp_start           = 0u;
-	uint32_t          exp_end             = 0u;
-	const TensorView *token_embd          = nullptr;
-	const TensorView *output_norm         = nullptr;
+	bool has_head = false;
+	bool has_lm_head = false;
+	bool tied_lm_head = false;
+	uint32_t exp_start = 0u;
+	uint32_t exp_end = 0u;
+	const TensorView *token_embd = nullptr;
+	const TensorView *position_embd = nullptr;
+	const TensorView *token_type_embd = nullptr;
+	const TensorView *token_embd_norm = nullptr;
+	const TensorView *token_embd_norm_bias = nullptr;
+	const TensorView *output_norm = nullptr;
+	const TensorView *output_norm_bias = nullptr;
 	MhcWeightManifest hc_head;
-	const TensorView *lm_head             = nullptr;
+	const TensorView *lm_head = nullptr;
 
+	/* Optional cross-encoder classification & SentenceTransformers Dense head tensors */
+	const TensorView *cls_pooler = nullptr;
+	const TensorView *cls_pooler_bias = nullptr;
+	const TensorView *cls_norm = nullptr;
+	const TensorView *cls_norm_bias = nullptr;
+	const TensorView *cls_output = nullptr;
+	const TensorView *cls_output_bias = nullptr;
+	std::vector<const TensorView *> st_dense_weights;
+	std::vector<const TensorView *> st_dense_biases;
 	/* Host mmap-backed lazy PLE embedding table (single or sharded along rows) */
 	bool                            has_ple_table   = false;
 	const TensorView               *ple_table       = nullptr;

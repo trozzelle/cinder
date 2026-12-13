@@ -186,6 +186,12 @@ const char *arch_fallback_name(const ModelConfig &cfg)
 		return "mistral";
 	case ArchKind::Gemma:
 		return "gemma";
+	case ArchKind::Bert:
+		return "bert";
+	case ArchKind::ModernBert:
+		return "modernbert";
+	case ArchKind::Gemma3:
+		return "gemma3";
 	}
 	return "unknown";
 }

@@ -11,6 +11,7 @@
 #include "quant_format.h"
 #include "mla_model.h"
 #include "rope_math.h"
+#include "encoder_model.h"
 #include "tokenizer.h"
 
 #include <algorithm>
@@ -594,17 +595,18 @@ bool meta_entry_to_u32(const GgufMetaEntry &e, uint32_t &out)
 
 bool is_model_tensor_name(const std::string &name, uint32_t total_blocks)
 {
-	if (name == "token_embd.weight" ||
-	    name == "output_norm.weight" ||
-	    name == "output.weight" ||
-	    name == "output_hc_norm.weight" ||
-	    name == "output_hc_down.weight" ||
-	    name == "output_hc_up.weight" ||
-	    name == "hc_head_norm.weight" ||
-	    name == "hc_head_down.weight" ||
-	    name == "hc_head_up.weight" ||
-	    name == "per_layer_token_embd.weight" ||
-	    name == "per_layer_tok_embd.weight")
+	if (name == "token_embd.weight" || name == "position_embd.weight" ||
+	    name == "token_type_embd.weight" || name == "token_types.weight" ||
+	    name == "token_embd_norm.weight" || name == "token_embd_norm.bias" ||
+	    name == "output_norm.weight" || name == "output_norm.bias" || name == "output.weight" ||
+	    name == "cls.weight" || name == "cls.bias" || name == "cls.pooler.weight" ||
+	    name == "cls.pooler.bias" || name == "cls.norm.weight" || name == "cls.norm.bias" ||
+	    name == "cls.output.weight" || name == "cls.output.bias" || name == "dense_2.weight" ||
+	    name == "dense_2.bias" || name == "dense_3.weight" || name == "dense_3.bias" ||
+	    name == "output_hc_norm.weight" || name == "output_hc_down.weight" ||
+	    name == "output_hc_up.weight" || name == "hc_head_norm.weight" ||
+	    name == "hc_head_down.weight" || name == "hc_head_up.weight" ||
+	    name == "per_layer_token_embd.weight" || name == "per_layer_tok_embd.weight")
 		return true;
 
 	if (name.rfind("blk.", 0) == 0) {
@@ -1620,9 +1622,18 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	} else if (out.arch_name == "mistral3" || out.arch_name == "ministral" ||
 	           out.arch_name == "ministral3") {
 		out.arch = ArchKind::Mistral;
+	} else if (out.arch_name == "bert") {
+		out.arch = ArchKind::Bert;
+	} else if (out.arch_name == "modern-bert" || out.arch_name == "modernbert") {
+		out.arch = ArchKind::ModernBert;
+	} else if (out.arch_name == "gemma-embedding") {
+		out.arch = ArchKind::Gemma3;
 	} else if (out.arch_name == "gemma" || out.arch_name == "gemma2" ||
 	           out.arch_name == "gemma3") {
-		out.arch = ArchKind::Gemma;
+		bool causal = true;
+		if (out.arch_name == "gemma3")
+			get_bool(out.arch_name + ".attention.causal", causal);
+		out.arch = causal ? ArchKind::Gemma : ArchKind::Gemma3;
 	} else {
 		set_err(err, "unsupported general.architecture '" + out.arch_name + "'");
 		return -ENOTSUP;
@@ -1693,6 +1704,14 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		    gate && gate->ndims >= 2 &&
 		    gate->dims[1] <= std::numeric_limits<uint32_t>::max()) {
 			out.d_ff = static_cast<uint32_t>(gate->dims[1]);
+		} else if (const TensorView *up = find_tensor("blk.0.ffn_up.weight");
+		           up && up->ndims >= 2 &&
+		           up->dims[1] <= std::numeric_limits<uint32_t>::max()) {
+			out.d_ff = static_cast<uint32_t>(up->dims[1]);
+		} else if (const TensorView *gu = find_tensor("blk.0.ffn_gate_up.weight");
+		           gu && gu->ndims >= 2 && (gu->dims[1] % 2u) == 0u &&
+		           (gu->dims[1] / 2u) <= std::numeric_limits<uint32_t>::max()) {
+			out.d_ff = static_cast<uint32_t>(gu->dims[1] / 2u);
 		}
 	}
 
@@ -1759,8 +1778,9 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	out.max_seq_len = 4096;
 	get_u32(p + "context_length", out.max_seq_len);
 
-	out.rms_eps = 1e-6f;
-	get_f32(p + "attention.layer_norm_rms_epsilon", out.rms_eps);
+	out.rms_eps = (out.arch == ArchKind::Bert) ? 1e-12f : 1e-6f;
+	if (!get_f32(p + "attention.layer_norm_epsilon", out.rms_eps))
+		get_f32(p + "attention.layer_norm_rms_epsilon", out.rms_eps);
 	if (!std::isfinite(out.rms_eps) || out.rms_eps <= 0.0f) {
 		set_err(err, "invalid non-positive or non-finite '" + p +
 			     "attention.layer_norm_rms_epsilon'");
@@ -1823,7 +1843,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 
 	out.rope_neox = (out.arch == ArchKind::Qwen2 || out.arch == ArchKind::Qwen3 ||
 	                 out.arch == ArchKind::Qwen35 || out.arch == ArchKind::Qwen35Moe ||
-	                 out.arch == ArchKind::Qwen4Exp || out.arch == ArchKind::Gemma);
+	                 out.arch == ArchKind::Qwen4Exp || out.arch == ArchKind::Gemma ||
+	                 out.arch == ArchKind::ModernBert || out.arch == ArchKind::Gemma3);
 
 	if (const TensorView *emb = find_tensor("token_embd.weight");
 	    emb && emb->ndims >= 2 &&
@@ -1837,7 +1858,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		get_u32(p + "vocab_size", out.vocab_size);
 	}
 
-	out.tied_embeddings = (find_tensor("output.weight") == nullptr);
+	const bool has_output_weight = (find_tensor("output.weight") != nullptr);
+	out.tied_embeddings = !has_output_weight;
 
 	/* Classify per-layer attention kind and inspect attention weight shapes. */
 	out.full_attention_interval = is_hybrid_arch ? 4u : 1u;
@@ -2074,11 +2096,169 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			return mrc;
 	}
 
+	/* Configure bidirectional encoder / embedding / reranker GGUF metadata */
+	if (out.arch == ArchKind::Bert || out.arch == ArchKind::ModernBert ||
+	    out.arch == ArchKind::Gemma3) {
+		EncoderParams &enc = out.encoder;
+		bool causal = false;
+		if (get_bool(p + "attention.causal", causal) && causal) {
+			set_err(err, "causal mode is not supported for encoder architecture '" +
+			                     out.arch_name + "'");
+			return -ENOTSUP;
+		}
+		enc.bidirectional = true;
+		enc.task = ModelTask::Embedding;
+		enc.normalize_embeddings = true;
+		if (out.arch == ArchKind::Bert) {
+			/* llama.cpp exports XLM-RoBERTa under general.architecture="bert" with a pre-sliced
+			 * position_embd table (offset 0) and a SentencePiece/T5 tokenizer with <s> CLS token. */
+			std::string tok_model;
+			get_string("tokenizer.ggml.model", tok_model);
+			bool has_s_cls = false;
+			if (const GgufMetaEntry *toks = find_meta("tokenizer.ggml.tokens");
+			    toks && toks->type == GgufValType::Array &&
+			    toks->elem_type == GgufValType::String) {
+				uint32_t cid = 0u;
+				if (get_u32("tokenizer.ggml.bos_token_id", cid) &&
+				    cid < toks->str_arr.size() && toks->str_arr[cid] == "<s>")
+					has_s_cls = true;
+				if (get_u32("tokenizer.ggml.cls_token_id", cid) &&
+				    cid < toks->str_arr.size() && toks->str_arr[cid] == "<s>")
+					has_s_cls = true;
+			}
+			const bool is_roberta =
+				(tok_model != "bert" && !tok_model.empty()) || has_s_cls;
+			enc.use_layer_norm = true;
+			enc.norm_has_bias = true;
+			enc.post_norm = true;
+			enc.ffn_act = FfnActivation::GeluExact;
+			enc.use_rope = false;
+			enc.has_pos_embd = (find_tensor("position_embd.weight") != nullptr);
+			enc.has_token_type_embd =
+				(find_tensor("token_type_embd.weight") != nullptr ||
+			         find_tensor("token_types.weight") != nullptr);
+			enc.has_embd_norm = (find_tensor("token_embd_norm.weight") != nullptr);
+			enc.is_roberta_framing = is_roberta;
+			enc.pos_embd_offset =
+				0u; /* llama.cpp pre-slices padding rows out of position_embd */
+			enc.default_pool = EmbedPoolMode::Cls;
+			out.rotary_dim = 0u;
+			if (const TensorView *pe = find_tensor("position_embd.weight");
+			    pe && pe->ndims >= 2u)
+				enc.max_pos_embeddings = static_cast<uint32_t>(pe->dims[1]);
+			const TensorView *tt = find_tensor("token_type_embd.weight");
+			if (!tt)
+				tt = find_tensor("token_types.weight");
+			if (tt && tt->ndims >= 2u)
+				enc.type_vocab_size = static_cast<uint32_t>(tt->dims[1]);
+		} else if (out.arch == ArchKind::ModernBert) {
+			enc.use_layer_norm = true;
+			enc.norm_has_bias = false;
+			enc.post_norm = false;
+			enc.skip_layer0_attn_norm =
+				(find_tensor("blk.0.attn_norm.weight") == nullptr);
+			enc.ffn_act = FfnActivation::GeGluExact;
+			enc.use_rope = true;
+			enc.has_embd_norm = (find_tensor("token_embd_norm.weight") != nullptr);
+			enc.swa_inclusive_half = true;
+			enc.default_pool = EmbedPoolMode::Mean;
+			if (!get_f32(p + "rope.freq_base_swa", out.rope_theta_local))
+				get_f32(p + "rope.freq_base_local", out.rope_theta_local);
+			if (out.rope_theta_local <= 0.0f)
+				out.rope_theta_local = 10000.0f;
+		} else if (out.arch == ArchKind::Gemma3) {
+			enc.use_layer_norm = false;
+			enc.norm_has_bias = false;
+			enc.post_norm = false;
+			enc.has_post_sublayer_norm = true;
+			enc.ffn_act = FfnActivation::GeGluTanh;
+			enc.use_rope = true;
+			enc.swa_inclusive_half = true; /* symmetric |q - k| <= sliding_window / 2 */
+			enc.embed_scale = std::sqrt(static_cast<float>(out.d_model));
+			enc.default_pool = EmbedPoolMode::Mean;
+			if (!get_f32(p + "rope.freq_base_swa", out.rope_theta_local))
+				get_f32(p + "rope.freq_base_local", out.rope_theta_local);
+			if (out.rope_theta_local <= 0.0f)
+				out.rope_theta_local = 10000.0f;
+		}
+		uint32_t pool_t = 0u;
+		if (get_u32(p + "pooling_type", pool_t)) {
+			if (pool_t == 1u)
+				enc.default_pool = EmbedPoolMode::Mean;
+			else if (pool_t == 2u)
+				enc.default_pool = EmbedPoolMode::Cls;
+			else if (pool_t == 3u)
+				enc.default_pool = EmbedPoolMode::LastToken;
+		}
+		/* Discover llama.cpp GGUF SentenceTransformers Dense layers (dense_2 / dense_3). */
+		enc.st_dense_layers.clear();
+		for (uint32_t d_idx : {2u, 3u}) {
+			const std::string p_d = "dense_" + std::to_string(d_idx) + ".";
+			const TensorView *dw = find_tensor(p_d + "weight");
+			if (dw && dw->ndims >= 2u &&
+			    dw->dims[0] <= std::numeric_limits<uint32_t>::max() &&
+			    dw->dims[1] <= std::numeric_limits<uint32_t>::max()) {
+				StDenseLayerSpec spec{};
+				spec.in_features = static_cast<uint32_t>(dw->dims[0]);
+				spec.out_features = static_cast<uint32_t>(dw->dims[1]);
+				spec.has_bias = (find_tensor(p_d + "bias") != nullptr);
+				spec.activation = StDenseActivation::Identity;
+				enc.st_dense_layers.push_back(spec);
+			}
+		}
+		const TensorView *cls_out_explicit = find_tensor("cls.output.weight");
+		const TensorView *cls_base = find_tensor("cls.weight");
+		const TensorView *cls_out = cls_out_explicit ? cls_out_explicit : cls_base;
+		/* llama.cpp GGUF cross-encoders store the dense/pooler layer in cls.weight and out_proj in cls.output.weight. */
+		const bool has_cls_pooler = (find_tensor("cls.pooler.weight") != nullptr) ||
+		                            (cls_out_explicit != nullptr && cls_base != nullptr);
+		const uint32_t cls_labels =
+			(cls_out && cls_out->ndims >= 2u &&
+		         cls_out->dims[1] <= std::numeric_limits<uint32_t>::max())
+				? static_cast<uint32_t>(cls_out->dims[1])
+				: 0u;
+		encoder_reconcile_post_load(out, has_output_weight, has_cls_pooler,
+		                            find_tensor("cls.norm.weight") != nullptr,
+		                            cls_out != nullptr, cls_labels,
+		                            find_tensor("position_embd.weight") != nullptr,
+		                            enc.has_token_type_embd, enc.has_embd_norm);
+		if (!has_output_weight)
+			out.tied_embeddings = false;
+	} else {
+		uint32_t pool_t = 0u;
+		if (get_u32(p + "pooling_type", pool_t) && pool_t > 0u) {
+			if (pool_t == 4u) {
+				/* llama.cpp LLAMA_POOLING_TYPE_RANK on causal models (e.g. Qwen3-Reranker). */
+				if (!has_output_weight &&
+				    find_tensor("cls.output.weight") != nullptr) {
+					set_err(err, "causal GGUF RANK head (cls.output.weight "
+					             "without lm_head) is not supported");
+					return -ENOTSUP;
+				}
+				out.encoder.task = ModelTask::CausalRerank;
+			} else {
+				out.encoder.task = ModelTask::Embedding;
+				if (pool_t == 1u)
+					out.encoder.default_pool = EmbedPoolMode::Mean;
+				else if (pool_t == 2u)
+					out.encoder.default_pool = EmbedPoolMode::Cls;
+				else if (pool_t == 3u) {
+					out.encoder.default_pool = EmbedPoolMode::LastToken;
+					if (out.arch == ArchKind::Qwen3)
+						out.encoder.append_eos_for_embed = true;
+				}
+				if (!has_output_weight)
+					out.tied_embeddings = false;
+			}
+		}
+	}
+
 	/* Validate core dimensions (Inkling 2 has no RoPE, and NoPE MLA no rotary branch: rotary_dim == 0). */
-	if (out.vocab_size == 0 || out.d_model == 0 ||
-	    (!out.is_moe() && out.d_ff == 0) ||
+	if (out.vocab_size == 0 || out.d_model == 0 || (!out.is_moe() && out.d_ff == 0) ||
 	    out.n_heads == 0 || out.n_kv_heads == 0 || out.head_dim == 0 ||
-	    (out.rotary_dim == 0 && !out.is_inkling2() && !out.is_deepseek_mla()) || out.max_seq_len == 0) {
+	    (out.rotary_dim == 0 && !out.is_inkling2() && !out.is_deepseek_mla() &&
+	     out.encoder.use_rope) ||
+	    out.max_seq_len == 0) {
 		set_err(err, "one or more required model dimensions are zero");
 		return -EINVAL;
 	}
@@ -2151,11 +2331,29 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 				for (uint32_t l = 0u; l < out.n_layers; l++)
 					out.layer_sliding_windows[l] =
 						(pat[l] != 0u) ? out.sliding_window : 0u;
-			} else if (get_u32(p + "attention.sliding_window_pattern", period) &&
+			} else if ((get_u32(p + "attention.sliding_window_pattern", period) ||
+			            get_u32(p + "attention.global_attn_every_n_layers", period)) &&
 			           period > 0u) {
 				out.layer_sliding_windows.resize(out.n_layers, 0u);
 				for (uint32_t l = 0u; l < out.n_layers; l++) {
-					const bool is_full = (((l + 1u) % period) == 0u);
+					const bool is_full = out.is_modernbert()
+					                             ? ((l % period) == 0u)
+					                             : (((l + 1u) % period) == 0u);
+					out.layer_sliding_windows[l] =
+						is_full ? 0u : out.sliding_window;
+				}
+			} else if (out.is_gemma3()) {
+				/* llama.cpp gemma-embedding uses implicit 6-layer SWA pattern (5 local + 1 global). */
+				out.layer_sliding_windows.resize(out.n_layers, 0u);
+				for (uint32_t l = 0u; l < out.n_layers; l++) {
+					const bool is_full = (((l + 1u) % 6u) == 0u);
+					out.layer_sliding_windows[l] =
+						is_full ? 0u : out.sliding_window;
+				}
+			} else if (out.is_modernbert()) {
+				out.layer_sliding_windows.resize(out.n_layers, 0u);
+				for (uint32_t l = 0u; l < out.n_layers; l++) {
+					const bool is_full = ((l % 3u) == 0u);
 					out.layer_sliding_windows[l] =
 						is_full ? 0u : out.sliding_window;
 				}

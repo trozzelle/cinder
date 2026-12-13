@@ -567,6 +567,13 @@ public:
 	 *   - n_items == 0 is a valid no-op returning 0.
 	 */
 	virtual int embed_tokens(const int32_t *token_ids, uint32_t n_tokens) = 0;
+	virtual int embed_tokens_with_types(const int32_t *token_ids, const int32_t *token_type_ids,
+	                                    uint32_t n_tokens)
+	{
+		if (!token_type_ids)
+			return embed_tokens(token_ids, n_tokens);
+		return -ENOTSUP;
+	}
 	/*
 	 * Multimodal vision hooks (all no-ops on text-only prompts):
 	 *   - inject_token_embeddings(): overwrites selected rows of the internal FP32 hidden
