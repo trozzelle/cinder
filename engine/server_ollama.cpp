@@ -11,6 +11,10 @@
 #include <cstdio>
 #include <ctime>
 
+#ifndef CINDER_VERSION_STRING
+#define CINDER_VERSION_STRING "dev"
+#endif
+
 namespace cinder
 {
 
@@ -22,6 +26,7 @@ constexpr size_t kMaxStopSequences =
 constexpr size_t kMaxTools = 128u;
 constexpr size_t kMaxDryBreakers = 64u;
 constexpr size_t kMaxDryBreakerBytes = 64u;
+constexpr int64_t kMaxDryAllowedLengthOllama = 256; /* matches sampling.h kMaxDryAllowedLength */
 constexpr int64_t kMaxPenaltyWindow = 4096;
 constexpr int64_t kNsPerSec = 1000000000;
 
@@ -122,10 +127,10 @@ int parse_options(const JsonValue *opts_v, OllamaOptions &o, std::string &err)
 		o.dry_penalty_last_n = static_cast<int32_t>(std::min(n, kMaxPenaltyWindow));
 	}
 	if (const JsonValue *v = member(j, "dry_allowed_length")) {
-		if (!as_integer(*v, n) || n < 1 || n > 1024)
-			return reject(
-				err,
-				"options.dry_allowed_length must be an integer between 1 and 1024");
+		if (!as_integer(*v, n) || n < 1 || n > kMaxDryAllowedLengthOllama)
+			return reject(err, "options.dry_allowed_length must be an integer between "
+			                   "1 and " +
+			                           std::to_string(kMaxDryAllowedLengthOllama));
 		o.dry_allowed_length = static_cast<uint32_t>(n);
 	}
 	if (const JsonValue *v = member(j, "num_predict")) {
@@ -167,9 +172,10 @@ int parse_options(const JsonValue *opts_v, OllamaOptions &o, std::string &err)
 			return reject(err, "options.dry_sequence_breakers accepts at most " +
 			                           std::to_string(kMaxDryBreakers) + " entries");
 		for (const JsonValue &el : v->as_array()) {
-			if (!el.is_string() || el.as_string().size() > kMaxDryBreakerBytes)
+			if (!el.is_string() || el.as_string().empty() ||
+			    el.as_string().size() > kMaxDryBreakerBytes)
 				return reject(err, "options.dry_sequence_breakers entries must be "
-				                   "strings of at most " +
+				                   "non-empty strings of at most " +
 				                           std::to_string(kMaxDryBreakerBytes) +
 				                           " bytes");
 			o.dry_sequence_breakers.push_back(el.as_string());
@@ -671,6 +677,11 @@ std::string format_ollama_embed_response(const std::string &model,
 	       R"(,"load_duration":)" + std::to_string(load_duration_ns) +
 	       R"(,"prompt_eval_count":)" + std::to_string(prompt_eval_count) + "}";
 	return out;
+}
+
+const char *ollama_default_version()
+{
+	return CINDER_VERSION_STRING;
 }
 
 } /* namespace cinder */

@@ -191,6 +191,8 @@ void test_ollama_parse_chat()
 	      "xtc_threshold range");
 	CHECK(bad(R"({"options":{"dry_allowed_length":0}})", "options.dry_allowed_length"),
 	      "dry_allowed_length range");
+	CHECK(bad(R"({"options":{"dry_allowed_length":257}})", "options.dry_allowed_length"),
+	      "dry_allowed_length upper cap");
 	CHECK(bad(R"({"options":{"dry_base":0.5}})", "options.dry_base"), "dry_base range");
 	CHECK(bad(R"({"options":{"presence_penalty":3}})", "options.presence_penalty"),
 	      "presence_penalty range");
@@ -200,6 +202,8 @@ void test_ollama_parse_chat()
 	      "too many stop sequences");
 	CHECK(bad(R"({"options":{"dry_sequence_breakers":"x"}})", "dry_sequence_breakers"),
 	      "breakers type");
+	CHECK(bad(R"({"options":{"dry_sequence_breakers":[""]}})", "dry_sequence_breakers"),
+	      "empty dry breaker rejected");
 
 	/* windows beyond what the engine tracks are capped, not rejected */
 	CHECK(parse_ollama_chat_request(
@@ -816,6 +820,24 @@ void test_ollama_think_control(const fs::path &tmp)
 		CHECK(st.ok && st.thinking == "a" && st.content == "hi",
 		      "streamed budget: " + st.why + " '" + st.thinking + "' '" + st.content + "'");
 	}
+	/* --strict-thinking with default_enable_thinking=false and unlimited budget (-1) must still suppress <think> */
+	{
+		ScriptedServer s;
+		ServerOptions o = server_opts(tmp / "strict_default", "scripted-strict");
+		o.default_enable_thinking = false;
+		o.thinking_token_budget = -1;
+		o.strict_thinking = true;
+		CHECK(start_scripted(s, tmp / "strict_default", "scripted-strict",
+		                     {"<think>", "t", "</think>", "h", "i"}, {}, &o),
+		      "strict server");
+		const std::string r =
+			post(s.port, "/api/chat",
+			     R"({"messages":[{"role":"user","content":"hello"}],"stream":false})");
+		const JsonValue j = resp_json(r);
+		CHECK(has(r, "200 OK") && j.is_object() && !has(http_body(r), "<think>") &&
+		              !j.find("message")->find("thinking"),
+		      "strict default no-think suppresses <think>: " + http_body(r));
+	}
 	std::printf("[PASS] ollama_think (bool, tiers, think:false strictness, thinking token "
 	            "budget)\n");
 }
@@ -956,6 +978,14 @@ void test_ollama_options_wire(const fs::path &tmp)
 		      post(s.port, "/api/chat", R"({"messages":[],"options":{"dry_base":0}})"),
 		      "400 Bad Request", "options.dry_base"),
 	      "dry_base is validated even for a load request");
+	CHECK(is_ollama_error(post(s.port, "/api/generate",
+	                           R"({"prompt":"x","options":{"dry_allowed_length":300}})"),
+	                      "400 Bad Request", "options.dry_allowed_length"),
+	      "dry_allowed_length > 256 returns 400");
+	CHECK(is_ollama_error(post(s.port, "/api/generate",
+	                           R"({"prompt":"x","options":{"dry_sequence_breakers":[""]}})"),
+	                      "400 Bad Request", "options.dry_sequence_breakers"),
+	      "empty dry_sequence_breakers entry returns 400");
 	std::printf("[PASS] ollama_options_wire\n");
 }
 
@@ -1023,6 +1053,25 @@ void test_ollama_metadata_routes(const fs::path &tmp)
 	CHECK(is_ollama_error(post(port, "/api/show", "{}"), "400 Bad Request", "model"),
 	      "show without a model");
 
+	/* Dormant model: /api/show answers from cached metadata without waking the engine */
+	const std::string rel = post(port, "/v1/memory/release", "{}");
+	CHECK(has(rel, "200 OK"), "memory release: " + rel.substr(0u, 200u));
+	CHECK(resp_json(get(port, "/api/ps")).find("models")->as_array().empty(),
+	      "ps is empty while dormant");
+	const std::string rs_dormant = post(port, "/api/show", R"({"model":"scripted-meta"})");
+	const JsonValue sh_dormant = resp_json(rs_dormant);
+	CHECK(has(rs_dormant, "200 OK") && sh_dormant.is_object() &&
+	              sh_dormant.find("model_info") &&
+	              str_is(sh_dormant.find("model_info")->find("general.architecture"), "qwen3"),
+	      "show while dormant: " + http_body(rs_dormant).substr(0u, 300u));
+	CHECK(resp_json(get(port, "/api/ps")).find("models")->as_array().empty(),
+	      "show did not wake the dormant engine");
+	const JsonValue tags_dormant = resp_json(get(port, "/api/tags"));
+	CHECK(tags_dormant.find("models")->as_array().size() == 1u &&
+	              str_is(tags_dormant.find("models")->as_array()[0].find("details")->find(
+				     "family"),
+	                     "qwen3"),
+	      "tags keeps family metadata while dormant");
 	/* error envelopes: method, path, body */
 	CHECK(is_ollama_error(post(port, "/api/version", "{}"), "405", "method not allowed"),
 	      "POST /api/version");

@@ -119,6 +119,8 @@ bool parse_ollama_show_request(const JsonValue &body, std::string &model, std::s
 std::string format_ollama_error(const std::string &msg);
 /* {"version": ver} */
 std::string format_ollama_version(const std::string &ver);
+/* Built-in Cinder version string (compiled into server_ollama.o from CINDER_VERSION_STRING). */
+const char *ollama_default_version();
 
 struct OllamaModelDetails {
 	std::string format;             /* "gguf" | "safetensors" */

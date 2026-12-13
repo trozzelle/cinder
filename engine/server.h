@@ -41,6 +41,8 @@ namespace cinder {
 
 class JsonValue;
 struct OllamaModelEntry;
+struct OllamaShowInfo;
+struct ThinkingTokenIds;
 namespace scope {
 class ScopeServer;
 }
@@ -217,6 +219,7 @@ private:
 	std::string              resolved_fit_reason_;
 	std::string              resolved_chat_template_source_;
 	std::string              resolved_tool_call_parser_;
+	std::shared_ptr<const OllamaShowInfo> cached_ollama_show_;
 
 	DualGpuEngine            engine_;
 	std::thread              worker_thread_;
@@ -294,15 +297,12 @@ private:
 	std::atomic<uint64_t>    tool_calls_total_{0u};
 	std::atomic<uint64_t>    embedding_requests_total_{0u};
 
-	/* Shared token trie for grammar-constrained requests (built on first use). */
-	std::mutex                       trie_mu_;
+	/* Shared token trie and thinking tag IDs (built on first use, cleared on unload/stop). */
+	std::mutex trie_mu_;
 	std::shared_ptr<const TokenTrie> token_trie_;
-	std::shared_ptr<const TokenTrie> token_trie();
-
-	/* Token ids of <think> / </think> for the thinking-budget constraint (resolved on first use, like the trie). */
 	std::shared_ptr<const ThinkingTokenIds> thinking_ids_;
+	std::shared_ptr<const TokenTrie> token_trie();
 	std::shared_ptr<const ThinkingTokenIds> thinking_ids();
-
 	void worker_loop();
 	void accept_loop();
 	void handle_connection(int client_fd);
@@ -426,6 +426,7 @@ private:
 	struct OllamaGeneration;
 	void run_ollama_generation(int fd, OllamaGeneration &g);
 	void list_ollama_models(std::vector<OllamaModelEntry> &out, bool resident_only);
+	std::shared_ptr<const OllamaShowInfo> build_ollama_show_info(bool has_tools) const;
 };
 
 } /* namespace cinder */

@@ -353,7 +353,7 @@ $(ASAN_OBJ_DIR)/engine_%.o: engine/%.cpp | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
 
-$(ASAN_OBJ_DIR)/engine_server.o: engine/server.cpp $(CINDER_VERSION_STAMP) | check-macrdna-sdk
+$(ASAN_OBJ_DIR)/engine_server_ollama.o: engine/server_ollama.cpp $(CINDER_VERSION_STAMP) | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_CXXFLAGS) $(CINDER_VERSION_FLAG) -c $< -o $@
 
@@ -1172,13 +1172,13 @@ $(ENGINE_OBJ_DIR)/main.o: engine/main.cpp engine/cli_options.h engine/model_alia
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(ENGINE_OBJ_DIR)/main.o $(ENGINE_OBJ_DIR)/serve_main.o: | check-macrdna-sdk
-$(ENGINE_OBJ_DIR)/server.o: engine/server.cpp engine/server.h engine/model_alias.h engine/server_anthropic.h engine/server_ollama.h engine/server_responses.h engine/thinking_budget.h engine/scheduler.h engine/scope_types.h engine/sampling.h engine/json.h engine/reasoning_parser.h engine/tokenizer.h engine/grammar.h engine/tool_call.h engine/token_constraint.h engine/model_config.h $(CINDER_VERSION_STAMP)
-	@mkdir -p $(ENGINE_OBJ_DIR)
-	$(CXX) $(ENGINE_CXXFLAGS) $(CINDER_VERSION_FLAG) $(ENGINE_DEPFLAGS) -c $< -o $@
-
-$(ENGINE_OBJ_DIR)/server_ollama.o: engine/server_ollama.cpp engine/server_ollama.h engine/json.h engine/tool_call.h engine/tokenizer.h
+$(ENGINE_OBJ_DIR)/server.o: engine/server.cpp engine/server.h engine/model_alias.h engine/server_anthropic.h engine/server_ollama.h engine/server_responses.h engine/thinking_budget.h engine/scheduler.h engine/scope_types.h engine/sampling.h engine/json.h engine/reasoning_parser.h engine/tokenizer.h engine/grammar.h engine/tool_call.h engine/token_constraint.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/server_ollama.o: engine/server_ollama.cpp engine/server_ollama.h engine/json.h engine/tool_call.h engine/tokenizer.h $(CINDER_VERSION_STAMP)
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(CINDER_VERSION_FLAG) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/scope_live.o: engine/scope_live.cpp engine/scope_live.h engine/scope_types.h engine/json.h engine/tokenizer.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
@@ -1566,7 +1566,7 @@ $(CINDER_VERSION_STAMP): FORCE
 	@mkdir -p $(dir $@)
 	@if ! printf '%s %s\n' '$(CINDER_VERSION)' '$(CINDER_BUILD_ID)' | cmp -s - $@ 2>/dev/null; then \
 		max_m=0; \
-		for f in $@ $(CLI_OBJ_DIR)/cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o build/cinder build/test_cinder_cli $(ASAN_DIR)/test_cinder_cli; do \
+		for f in $@ $(CLI_OBJ_DIR)/cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ENGINE_OBJ_DIR)/server_ollama.o $(ASAN_OBJ_DIR)/engine_server_ollama.o build/cinder build/test_cinder_cli $(ASAN_DIR)/test_cinder_cli; do \
 			if [ -e "$$f" ]; then \
 				m=$$(/usr/bin/stat -f %m "$$f" 2>/dev/null || echo 0); \
 				[ "$$m" -gt "$$max_m" ] && max_m=$$m; \

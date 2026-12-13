@@ -1513,10 +1513,6 @@ void send_anthropic_error(int fd, int code, const std::string &msg)
 			   format_anthropic_error(anthropic_error_type_for_status(code), msg));
 }
 
-#ifndef CINDER_VERSION_STRING
-#define CINDER_VERSION_STRING "dev"
-#endif
-
 /* ---- Ollama compatibility (/api routes) ---- */
 
 bool is_ollama_path(const std::string &path)
@@ -1969,10 +1965,14 @@ void CinderServer::stop()
 	/* All HTTP and worker threads are stopped: safe to shut down engine now. */
 	engine_.shutdown();
 	{
-		/* The trie belongs to this model's tokenizer; a restart may load another model. */
+		/* The trie and thinking IDs belong to this model's tokenizer; a restart may load another model. */
 		std::lock_guard<std::mutex> lk(trie_mu_);
 		token_trie_.reset();
 		thinking_ids_.reset();
+	}
+	{
+		std::lock_guard<std::mutex> lk(phase_mu_);
+		cached_ollama_show_.reset();
 	}
 
 	if (listen_fd_ >= 0) {
@@ -2181,10 +2181,12 @@ int CinderServer::init_engine_and_scope(std::string *err)
 		const ResolvedToolFormat rtf = resolve_tool_call_format(
 			opts_.tool_call_parser, engine_.tokenizer().chat_template(),
 			engine_.tokenizer(), engine_.config().arch);
+		auto ollama_show = build_ollama_show_info(rtf.format != ToolCallFormat::None);
 		std::lock_guard<std::mutex> lk(phase_mu_);
 		resolved_fit_reason_           = engine_.fit_reason();
 		resolved_chat_template_source_ = chat_template_source_name(engine_.tokenizer().chat_template_source());
 		resolved_tool_call_parser_     = tool_call_format_name(rtf.format);
+		cached_ollama_show_ = std::move(ollama_show);
 	}
 	if (rc == 0) {
 		/* Kept across Phase::Dormant: /v1/models still describes the model while its memory is released. */
@@ -2227,7 +2229,7 @@ void CinderServer::unload_engine_to_dormant()
 	engine_.shutdown();
 	zero_copy_.store(false, std::memory_order_release);
 	{
-		/* The trie belongs to this model's tokenizer; the reload rebuilds it on first use. */
+		/* The trie and thinking IDs belong to this model's tokenizer; the reload rebuilds them on first use. */
 		std::lock_guard<std::mutex> lk(trie_mu_);
 		token_trie_.reset();
 		thinking_ids_.reset();
@@ -3200,7 +3202,7 @@ void CinderServer::handle_connection(int fd)
 			return;
 		if (req.path == "/api/version")
 			send_http_response(fd, 200, "application/json",
-			                   format_ollama_version(CINDER_VERSION_STRING));
+			                   format_ollama_version(ollama_default_version()));
 		else if (req.path == "/api/tags")
 			handle_ollama_tags(fd);
 		else if (req.path == "/api/ps")
@@ -5184,8 +5186,15 @@ void CinderServer::list_ollama_models(std::vector<OllamaModelEntry> &out, bool r
 	                                ? static_cast<int64_t>(st.st_mtime)
 	                                : static_cast<int64_t>(std::time(nullptr));
 	m.modified_at = format_ollama_timestamp(mtime_s * 1000000000);
-	m.details = ollama_details(opts_.engine.model_path,
-	                           resident ? engine_.config().arch_name : std::string());
+	std::string family;
+	if (resident) {
+		family = engine_.config().arch_name;
+	} else {
+		std::lock_guard<std::mutex> lk(phase_mu_);
+		if (cached_ollama_show_)
+			family = cached_ollama_show_->details.family;
+	}
+	m.details = ollama_details(opts_.engine.model_path, family);
 	if (resident) {
 		m.size_vram = resolved_mode_.load(std::memory_order_acquire) == ExecMode::SingleCpu
 		                      ? 0
@@ -5209,38 +5218,58 @@ void CinderServer::handle_ollama_ps(int fd)
 	send_http_response(fd, 200, "application/json", format_ollama_ps(models));
 }
 
+std::shared_ptr<const OllamaShowInfo> CinderServer::build_ollama_show_info(bool has_tools) const
+{
+	const ModelConfig &cfg = engine_.config();
+	auto info = std::make_shared<OllamaShowInfo>();
+	info->modelfile = "# Modelfile served by cinder\nFROM " + model_alias_ + "\n";
+	info->template_text = engine_.tokenizer().chat_template();
+	info->details = ollama_details(opts_.engine.model_path, cfg.arch_name);
+	info->model_info["general.architecture"] = cfg.arch_name;
+	info->model_info[cfg.arch_name + ".context_length"] = static_cast<int64_t>(cfg.max_seq_len);
+	info->model_info[cfg.arch_name + ".embedding_length"] = static_cast<int64_t>(cfg.d_model);
+	info->model_info[cfg.arch_name + ".block_count"] = static_cast<int64_t>(cfg.n_layers);
+	info->model_info[cfg.arch_name + ".attention.head_count"] =
+		static_cast<int64_t>(cfg.n_heads);
+	info->model_info[cfg.arch_name + ".attention.head_count_kv"] =
+		static_cast<int64_t>(cfg.n_kv_heads);
+	info->capabilities.push_back("completion");
+	if (has_tools)
+		info->capabilities.push_back("tools");
+	if (reasoning_enabled_for_model())
+		info->capabilities.push_back("thinking");
+	return info;
+}
+
 void CinderServer::handle_ollama_show(int fd, const std::string &body)
 {
 	JsonValue j;
-	EngineLease lease;
-	if (!parse_ready_json_request(fd, body, j, lease, ApiErrorStyle::Ollama))
+	std::string perr;
+	if (json_parse(body, j, &perr) != 0 || !j.is_object()) {
+		send_ollama_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
 		return;
+	}
 	std::string model, err;
 	if (!parse_ollama_show_request(j, model, err)) {
 		send_ollama_error(fd, 400, err);
 		return;
 	}
-	const ModelConfig &cfg = engine_.config();
-	OllamaShowInfo info;
-	info.modelfile = "# Modelfile served by cinder\nFROM " + model_alias_ + "\n";
-	info.template_text = engine_.tokenizer().chat_template();
-	info.details = ollama_details(opts_.engine.model_path, cfg.arch_name);
-	info.model_info["general.architecture"] = cfg.arch_name;
-	info.model_info[cfg.arch_name + ".context_length"] = static_cast<int64_t>(cfg.max_seq_len);
-	info.model_info[cfg.arch_name + ".embedding_length"] = static_cast<int64_t>(cfg.d_model);
-	info.model_info[cfg.arch_name + ".block_count"] = static_cast<int64_t>(cfg.n_layers);
-	info.model_info[cfg.arch_name + ".attention.head_count"] =
-		static_cast<int64_t>(cfg.n_heads);
-	info.model_info[cfg.arch_name + ".attention.head_count_kv"] =
-		static_cast<int64_t>(cfg.n_kv_heads);
-	info.capabilities.push_back("completion");
-	if (resolve_tool_call_format(opts_.tool_call_parser, engine_.tokenizer().chat_template(),
-	                             engine_.tokenizer(), cfg.arch)
-	            .format != ToolCallFormat::None)
-		info.capabilities.push_back("tools");
-	if (reasoning_enabled_for_model())
-		info.capabilities.push_back("thinking");
-	send_http_response(fd, 200, "application/json", format_ollama_show(info));
+	std::shared_ptr<const OllamaShowInfo> info;
+	if (model_listed()) {
+		std::lock_guard<std::mutex> lk(phase_mu_);
+		info = cached_ollama_show_;
+	}
+	if (!info) {
+		std::string why = "server not ready";
+		if (phase_.load(std::memory_order_acquire) == Phase::Failed) {
+			std::lock_guard<std::mutex> lk(phase_mu_);
+			if (!init_error_.empty())
+				why += ": " + init_error_;
+		}
+		send_ollama_error(fd, 503, why);
+		return;
+	}
+	send_http_response(fd, 200, "application/json", format_ollama_show(*info));
 }
 
 void CinderServer::handle_ollama_embed(int fd, const std::string &body, bool legacy)
@@ -5387,15 +5416,18 @@ void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g)
 	const std::shared_ptr<PendingJob> job = prep.job;
 	apply_ollama_options(o, job->req);
 	if (reasoning_enabled_for_model() && (budget >= 0 || (strict && !enable))) {
-		const ThinkingTokenIds ids = resolve_thinking_token_ids(engine_.tokenizer());
+		const std::shared_ptr<const ThinkingTokenIds> ids = thinking_ids();
 		ThinkingBudgetConfig cfg;
-		cfg.max_thinking_tokens = budget;
+		if (strict && !enable)
+			cfg.max_thinking_tokens = 0;
+		else
+			cfg.max_thinking_tokens = budget;
 		cfg.strict_thinking = strict && !enable;
 		cfg.prompt_prefilled_think =
 			prompt_ends_in_open_think(engine_.tokenizer(), job->req.prompt_ids);
-		cfg.open_think_ids = ids.open_ids;
-		cfg.close_think_ids = ids.close_ids;
-		cfg.leading_whitespace = ids.leading_whitespace;
+		cfg.open_think_ids = ids->open_ids;
+		cfg.close_think_ids = ids->close_ids;
+		cfg.leading_whitespace = ids->leading_whitespace;
 		auto wrapped =
 			std::make_shared<ThinkingBudgetConstraint>(std::move(cfg), prep.constraint);
 		if (wrapped->active())
@@ -5496,6 +5528,8 @@ void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g)
 	if (job->rc != 0) {
 		if (job->rc == -ENOSPC)
 			fail(400, job->err.empty() ? "prompt exceeds KV pool capacity" : job->err);
+		else if (job->rc == -EINVAL)
+			fail(400, job->err.empty() ? "invalid generation options" : job->err);
 		else
 			fail(500, job->err.empty() ? "generation failed" : job->err);
 		return;
