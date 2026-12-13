@@ -9,6 +9,7 @@
  */
 #include "backend.h"
 #include "encoder_model.h"
+#include "ggml_dequant.h"
 #include "gguf.h"
 #include "hf_config.h"
 #include "json.h"
@@ -1095,6 +1096,492 @@ void test_encoder_loaders_and_manifests()
 	}
 }
 
+/* Independent naive FP64 forward helpers (zero shared code with backend_cpu.cpp) */
+std::vector<double> load_f64_tensor(const ModelStore &st, const std::string &name)
+{
+	const TensorView *tv = st.find_tensor(name);
+	if (!tv)
+		return {};
+	std::vector<uint8_t> scratch;
+	const uint8_t *ptr = nullptr;
+	size_t nb = 0u;
+	if (st.materialize_tensor(*tv, scratch, &ptr, &nb, nullptr) != 0)
+		return {};
+	const size_t n = nb / sizeof(float);
+	std::vector<double> out(n);
+	for (size_t i = 0; i < n; i++) {
+		float v = 0.0f;
+		std::memcpy(&v, ptr + i * sizeof(float), sizeof(float));
+		out[i] = static_cast<double>(v);
+	}
+	return out;
+}
+
+std::vector<double> fp64_mm(const std::vector<double> &x,
+			    uint32_t N, uint32_t K, uint32_t R,
+			    const std::vector<double> &w,
+			    const std::vector<double> &b)
+{
+	std::vector<double> y(static_cast<size_t>(N) * R, 0.0);
+	for (uint32_t t = 0; t < N; t++) {
+		for (uint32_t r = 0; r < R; r++) {
+			double acc = b.empty() ? 0.0 : b[r];
+			for (uint32_t k = 0; k < K; k++)
+				acc += x[static_cast<size_t>(t) * K + k] * w[static_cast<size_t>(r) * K + k];
+			y[static_cast<size_t>(t) * R + r] = acc;
+		}
+	}
+	return y;
+}
+
+void fp64_ln(std::vector<double> &x, uint32_t N, uint32_t D,
+	     const std::vector<double> &w, const std::vector<double> &b, double eps)
+{
+	for (uint32_t t = 0; t < N; t++) {
+		double mean = 0.0;
+		for (uint32_t i = 0; i < D; i++)
+			mean += x[static_cast<size_t>(t) * D + i];
+		mean /= static_cast<double>(D);
+		double var = 0.0;
+		for (uint32_t i = 0; i < D; i++) {
+			double diff = x[static_cast<size_t>(t) * D + i] - mean;
+			var += diff * diff;
+		}
+		var /= static_cast<double>(D);
+		const double inv = 1.0 / std::sqrt(var + eps);
+		for (uint32_t i = 0; i < D; i++) {
+			double v = (x[static_cast<size_t>(t) * D + i] - mean) * inv;
+			if (!w.empty())
+				v *= w[i];
+			if (!b.empty())
+				v += b[i];
+			x[static_cast<size_t>(t) * D + i] = v;
+		}
+	}
+}
+
+void fp64_rms(std::vector<double> &x, uint32_t N, uint32_t D,
+	      const std::vector<double> &w, double eps)
+{
+	for (uint32_t t = 0; t < N; t++) {
+		double ss = 0.0;
+		for (uint32_t i = 0; i < D; i++) {
+			double v = x[static_cast<size_t>(t) * D + i];
+			ss += v * v;
+		}
+		const double inv = 1.0 / std::sqrt(ss / static_cast<double>(D) + eps);
+		for (uint32_t i = 0; i < D; i++)
+			x[static_cast<size_t>(t) * D + i] *= inv * w[i];
+	}
+}
+
+void fp64_rope_neox(double *v, uint32_t HD, uint32_t pos, double theta)
+{
+	const uint32_t half = HD / 2u;
+	for (uint32_t i = 0; i < half; i++) {
+		const double inv_f = 1.0 / std::pow(theta, static_cast<double>(2u * i) / static_cast<double>(HD));
+		const double ang = static_cast<double>(pos) * inv_f;
+		const double c = std::cos(ang);
+		const double s = std::sin(ang);
+		const double x0 = v[i];
+		const double x1 = v[i + half];
+		v[i]        = x0 * c - x1 * s;
+		v[i + half] = x0 * s + x1 * c;
+	}
+}
+
+double fp64_gelu_exact(double x)
+{
+	return 0.5 * x * (1.0 + std::erf(x * 0.70710678118654752440));
+}
+
+double fp64_gelu_tanh(double x)
+{
+	return 0.5 * x * (1.0 + std::tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)));
+}
+
+double fp64_silu(double x)
+{
+	return x / (1.0 + std::exp(-x));
+}
+
+std::vector<double> fp64_attn(const std::vector<double> &q,
+			      const std::vector<double> &k,
+			      const std::vector<double> &v,
+			      uint32_t N, uint32_t H, uint32_t KV, uint32_t HD,
+			      double scale, uint32_t swa_r, bool causal)
+{
+	const uint32_t gqa = H / KV;
+	std::vector<double> out(static_cast<size_t>(N) * H * HD, 0.0);
+	for (uint32_t qt = 0; qt < N; qt++) {
+		const uint32_t k0 = (swa_r > 0u && qt > swa_r) ? (qt - swa_r) : 0u;
+		const uint32_t k1 = causal ? qt
+					   : ((swa_r > 0u) ? std::min<uint32_t>(N - 1u, qt + swa_r) : (N - 1u));
+		for (uint32_t h = 0; h < H; h++) {
+			const uint32_t kvh = h / gqa;
+			std::vector<double> sc(N, 0.0);
+			double mx = -1e300;
+			for (uint32_t kt = k0; kt <= k1; kt++) {
+				double dot = 0.0;
+				for (uint32_t i = 0; i < HD; i++)
+					dot += q[(qt * H + h) * HD + i] * k[(kt * KV + kvh) * HD + i];
+				sc[kt] = dot * scale;
+				if (sc[kt] > mx)
+					mx = sc[kt];
+			}
+			double sum = 0.0;
+			for (uint32_t kt = k0; kt <= k1; kt++) {
+				sc[kt] = std::exp(sc[kt] - mx);
+				sum += sc[kt];
+			}
+			for (uint32_t kt = k0; kt <= k1; kt++) {
+				const double w = sc[kt] / sum;
+				for (uint32_t i = 0; i < HD; i++)
+					out[(qt * H + h) * HD + i] += w * v[(kt * KV + kvh) * HD + i];
+			}
+		}
+	}
+	return out;
+}
+
+double max_abs_diff_f32_f64(const std::vector<float> &a, const std::vector<double> &b)
+{
+	if (a.size() != b.size())
+		return 1e9;
+	double mx = 0.0;
+	for (size_t i = 0; i < a.size(); i++)
+		mx = std::max(mx, std::fabs(static_cast<double>(a[i]) - b[i]));
+	return mx;
+}
+
+void test_cpu_forward_oracles()
+{
+	ScopedTempDir td("cpu_oracles");
+	std::string err;
+	const std::vector<int32_t> tokens = {2, 5, 11, 17, 23, 3};
+	const std::vector<int32_t> types  = {0, 0, 0, 1, 1, 1};
+	const uint32_t N = static_cast<uint32_t>(tokens.size());
+
+	/* 1. BERT Cross-Encoder Oracle */
+	{
+		const std::string dir = td.path + "/bert_oracle";
+		write_bert_like_dir(dir, "bert", "BertForSequenceClassification", false, true);
+		std::unique_ptr<ModelStore> st;
+		CHECK(open_model_store(dir, st, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(st->parse_model_config(cfg, &err) == 0, err.c_str());
+
+		auto cpu = create_cpu_backend();
+		CHECK(cpu->load_model(*st, cfg, 0u, cfg.n_layers, true, true) == 0, "cpu load bert");
+		KvPoolConfig kpc{};
+		kpc.max_seq_len = cfg.max_seq_len;
+		kpc.max_slots   = 1u;
+		CHECK(cpu->alloc_state_paged(kpc) == 0, "cpu alloc_state bert");
+		CHECK(cpu->kv_pool_stats().total_blocks == 0u, "bert kv_pool total_blocks == 0");
+		CHECK(cpu->embed_tokens_with_types(tokens.data(), types.data(), N) == 0, "cpu embed bert");
+		CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, N) == 0, "cpu run bert");
+		std::vector<float> got_h(static_cast<size_t>(N) * cfg.d_model);
+		CHECK(cpu->extract_last_hidden(N, got_h.data()) == 0, "cpu extract bert");
+		std::vector<float> dummy_logits(cfg.vocab_size);
+		CHECK(cpu->final_norm_and_lm_head(N, true, dummy_logits.data()) == -ENOTSUP, "bert lm_head -> ENOTSUP");
+
+		/* Independent FP64 oracle */
+		const uint32_t D = cfg.d_model, H = cfg.n_heads, HD = cfg.head_dim, F = cfg.d_ff;
+		auto te = load_f64_tensor(*st, "token_embd.weight");
+		auto pe = load_f64_tensor(*st, "position_embd.weight");
+		auto tt = load_f64_tensor(*st, "token_type_embd.weight");
+		auto enw = load_f64_tensor(*st, "token_embd_norm.weight");
+		auto enb = load_f64_tensor(*st, "token_embd_norm.bias");
+		std::vector<double> h(static_cast<size_t>(N) * D);
+		for (uint32_t t = 0; t < N; t++) {
+			for (uint32_t i = 0; i < D; i++) {
+				h[t * D + i] = te[tokens[t] * D + i] + pe[t * D + i] + tt[types[t] * D + i];
+			}
+		}
+		fp64_ln(h, N, D, enw, enb, cfg.rms_eps);
+		for (uint32_t l = 0; l < cfg.n_layers; l++) {
+			const std::string p = "blk." + std::to_string(l) + ".";
+			auto q = fp64_mm(h, N, D, D, load_f64_tensor(*st, p + "attn_q.weight"), load_f64_tensor(*st, p + "attn_q.bias"));
+			auto k = fp64_mm(h, N, D, D, load_f64_tensor(*st, p + "attn_k.weight"), load_f64_tensor(*st, p + "attn_k.bias"));
+			auto v = fp64_mm(h, N, D, D, load_f64_tensor(*st, p + "attn_v.weight"), load_f64_tensor(*st, p + "attn_v.bias"));
+			auto ao = fp64_attn(q, k, v, N, H, H, HD, 1.0 / std::sqrt(static_cast<double>(HD)), 0u, false);
+			auto po = fp64_mm(ao, N, D, D, load_f64_tensor(*st, p + "attn_output.weight"), load_f64_tensor(*st, p + "attn_output.bias"));
+			for (size_t i = 0; i < h.size(); i++) h[i] += po[i];
+			fp64_ln(h, N, D, load_f64_tensor(*st, p + "attn_post_norm.weight"), load_f64_tensor(*st, p + "attn_post_norm.bias"), cfg.rms_eps);
+			auto up = fp64_mm(h, N, D, F, load_f64_tensor(*st, p + "ffn_up.weight"), load_f64_tensor(*st, p + "ffn_up.bias"));
+			for (double &x : up) x = fp64_gelu_exact(x);
+			auto dn = fp64_mm(up, N, F, D, load_f64_tensor(*st, p + "ffn_down.weight"), load_f64_tensor(*st, p + "ffn_down.bias"));
+			for (size_t i = 0; i < h.size(); i++) h[i] += dn[i];
+			fp64_ln(h, N, D, load_f64_tensor(*st, p + "ffn_post_norm.weight"), load_f64_tensor(*st, p + "ffn_post_norm.bias"), cfg.rms_eps);
+		}
+		CHECK(max_abs_diff_f32_f64(got_h, h) < 1e-5, "BERT CPU hidden matches FP64 oracle < 1e-5");
+	}
+
+	/* 2. XLM-RoBERTa (pos_embd_offset = 2) Oracle */
+	{
+		const std::string dir = td.path + "/xlmr_oracle";
+		write_bert_like_dir(dir, "xlm-roberta", "XLMRobertaModel", true, false);
+		std::unique_ptr<ModelStore> st;
+		CHECK(open_model_store(dir, st, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(st->parse_model_config(cfg, &err) == 0, err.c_str());
+
+		auto cpu = create_cpu_backend();
+		CHECK(cpu->load_model(*st, cfg, 0u, cfg.n_layers, true, true) == 0, "cpu load xlmr");
+		KvPoolConfig kpc{};
+		kpc.max_seq_len = cfg.max_seq_len;
+		kpc.max_slots   = 1u;
+		CHECK(cpu->alloc_state_paged(kpc) == 0, "cpu alloc_state xlmr");
+		CHECK(cpu->kv_pool_stats().total_blocks == 0u, "xlmr kv_pool total_blocks == 0");
+		std::vector<int32_t> ztypes(N, 0);
+		CHECK(cpu->embed_tokens_with_types(tokens.data(), ztypes.data(), N) == 0, "cpu embed xlmr");
+		CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, N) == 0, "cpu run xlmr");
+		std::vector<float> got_h(static_cast<size_t>(N) * cfg.d_model);
+		CHECK(cpu->extract_last_hidden(N, got_h.data()) == 0, "cpu extract xlmr");
+
+		const uint32_t D = cfg.d_model, H = cfg.n_heads, HD = cfg.head_dim, F = cfg.d_ff;
+		auto te = load_f64_tensor(*st, "token_embd.weight");
+		auto pe = load_f64_tensor(*st, "position_embd.weight");
+		auto tt = load_f64_tensor(*st, "token_type_embd.weight");
+		auto enw = load_f64_tensor(*st, "token_embd_norm.weight");
+		auto enb = load_f64_tensor(*st, "token_embd_norm.bias");
+		std::vector<double> h(static_cast<size_t>(N) * D);
+		for (uint32_t t = 0; t < N; t++) {
+			for (uint32_t i = 0; i < D; i++) {
+				h[t * D + i] = te[tokens[t] * D + i] + pe[(t + 2u) * D + i] + tt[i];
+			}
+		}
+		fp64_ln(h, N, D, enw, enb, cfg.rms_eps);
+		for (uint32_t l = 0; l < cfg.n_layers; l++) {
+			const std::string p = "blk." + std::to_string(l) + ".";
+			auto q = fp64_mm(h, N, D, D, load_f64_tensor(*st, p + "attn_q.weight"), load_f64_tensor(*st, p + "attn_q.bias"));
+			auto k = fp64_mm(h, N, D, D, load_f64_tensor(*st, p + "attn_k.weight"), load_f64_tensor(*st, p + "attn_k.bias"));
+			auto v = fp64_mm(h, N, D, D, load_f64_tensor(*st, p + "attn_v.weight"), load_f64_tensor(*st, p + "attn_v.bias"));
+			auto ao = fp64_attn(q, k, v, N, H, H, HD, 1.0 / std::sqrt(static_cast<double>(HD)), 0u, false);
+			auto po = fp64_mm(ao, N, D, D, load_f64_tensor(*st, p + "attn_output.weight"), load_f64_tensor(*st, p + "attn_output.bias"));
+			for (size_t i = 0; i < h.size(); i++) h[i] += po[i];
+			fp64_ln(h, N, D, load_f64_tensor(*st, p + "attn_post_norm.weight"), load_f64_tensor(*st, p + "attn_post_norm.bias"), cfg.rms_eps);
+			auto up = fp64_mm(h, N, D, F, load_f64_tensor(*st, p + "ffn_up.weight"), load_f64_tensor(*st, p + "ffn_up.bias"));
+			for (double &x : up) x = fp64_gelu_exact(x);
+			auto dn = fp64_mm(up, N, F, D, load_f64_tensor(*st, p + "ffn_down.weight"), load_f64_tensor(*st, p + "ffn_down.bias"));
+			for (size_t i = 0; i < h.size(); i++) h[i] += dn[i];
+			fp64_ln(h, N, D, load_f64_tensor(*st, p + "ffn_post_norm.weight"), load_f64_tensor(*st, p + "ffn_post_norm.bias"), cfg.rms_eps);
+		}
+		CHECK(max_abs_diff_f32_f64(got_h, h) < 1e-5, "XLM-R CPU hidden matches FP64 oracle < 1e-5");
+	}
+
+	/* 3. ModernBERT (layer-0 skip, fused Wqkv, fused Wi, dual-theta RoPE, SWA radius 2 on layer 1) */
+	{
+		const std::string dir = td.path + "/modernbert_oracle";
+		write_modernbert_dir(dir, true);
+		std::unique_ptr<ModelStore> st;
+		CHECK(open_model_store(dir, st, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(st->parse_model_config(cfg, &err) == 0, err.c_str());
+
+		auto cpu = create_cpu_backend();
+		CHECK(cpu->load_model(*st, cfg, 0u, cfg.n_layers, true, true) == 0, "cpu load modernbert");
+		KvPoolConfig kpc{};
+		kpc.max_seq_len = cfg.max_seq_len;
+		kpc.max_slots   = 1u;
+		CHECK(cpu->alloc_state_paged(kpc) == 0, "cpu alloc_state modernbert");
+		CHECK(cpu->kv_pool_stats().total_blocks == 0u, "modernbert kv_pool total_blocks == 0");
+		CHECK(cpu->embed_tokens(tokens.data(), N) == 0, "cpu embed modernbert");
+		CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, N) == 0, "cpu run modernbert");
+		std::vector<float> got_h(static_cast<size_t>(N) * cfg.d_model);
+		CHECK(cpu->extract_last_hidden(N, got_h.data()) == 0, "cpu extract modernbert");
+
+		const uint32_t D = cfg.d_model, H = cfg.n_heads, HD = cfg.head_dim, F = cfg.d_ff;
+		auto te = load_f64_tensor(*st, "token_embd.weight");
+		std::vector<double> h(static_cast<size_t>(N) * D);
+		for (uint32_t t = 0; t < N; t++)
+			for (uint32_t i = 0; i < D; i++)
+				h[t * D + i] = te[tokens[t] * D + i];
+		fp64_ln(h, N, D, load_f64_tensor(*st, "token_embd_norm.weight"), {}, cfg.rms_eps);
+		for (uint32_t l = 0; l < cfg.n_layers; l++) {
+			const std::string p = "blk." + std::to_string(l) + ".";
+			std::vector<double> ain = h;
+			if (l > 0u)
+				fp64_ln(ain, N, D, load_f64_tensor(*st, p + "attn_norm.weight"), {}, cfg.rms_eps);
+			auto qkv = fp64_mm(ain, N, D, 3u * D, load_f64_tensor(*st, p + "attn_qkv.weight"), {});
+			std::vector<double> q(N * D), k(N * D), v(N * D);
+			for (uint32_t t = 0; t < N; t++) {
+				for (uint32_t i = 0; i < D; i++) {
+					q[t * D + i] = qkv[t * 3u * D + i];
+					k[t * D + i] = qkv[t * 3u * D + D + i];
+					v[t * D + i] = qkv[t * 3u * D + 2u * D + i];
+				}
+			}
+			const double th = (l == 0u) ? 160000.0 : 10000.0;
+			for (uint32_t t = 0; t < N; t++) {
+				for (uint32_t hh = 0; hh < H; hh++) {
+					fp64_rope_neox(&q[(t * H + hh) * HD], HD, t, th);
+					fp64_rope_neox(&k[(t * H + hh) * HD], HD, t, th);
+				}
+			}
+			const uint32_t swa_r = (l == 0u) ? 0u : 2u;
+			auto ao = fp64_attn(q, k, v, N, H, H, HD, 1.0 / std::sqrt(static_cast<double>(HD)), swa_r, false);
+			auto po = fp64_mm(ao, N, D, D, load_f64_tensor(*st, p + "attn_output.weight"), {});
+			for (size_t i = 0; i < h.size(); i++) h[i] += po[i];
+
+			std::vector<double> fin = h;
+			fp64_ln(fin, N, D, load_f64_tensor(*st, p + "ffn_norm.weight"), {}, cfg.rms_eps);
+			auto gu = fp64_mm(fin, N, D, 2u * F, load_f64_tensor(*st, p + "ffn_gate_up.weight"), {});
+			std::vector<double> act(N * F);
+			for (uint32_t t = 0; t < N; t++)
+				for (uint32_t j = 0; j < F; j++)
+					act[t * F + j] = fp64_gelu_exact(gu[t * 2u * F + j]) * gu[t * 2u * F + F + j];
+			auto dn = fp64_mm(act, N, F, D, load_f64_tensor(*st, p + "ffn_down.weight"), {});
+			for (size_t i = 0; i < h.size(); i++) h[i] += dn[i];
+		}
+		fp64_ln(h, N, D, load_f64_tensor(*st, "output_norm.weight"), {}, cfg.rms_eps);
+		CHECK(max_abs_diff_f32_f64(got_h, h) < 1e-5, "ModernBERT CPU hidden matches FP64 oracle < 1e-5");
+	}
+
+	/* 4. EmbeddingGemma (bidirectional Gemma 3 + ST Dense stack) Oracle */
+	{
+		const std::string dir = td.path + "/gemma3_oracle";
+		write_embeddinggemma_dir(dir);
+		std::unique_ptr<ModelStore> st;
+		CHECK(open_model_store(dir, st, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(st->parse_model_config(cfg, &err) == 0, err.c_str());
+
+		auto cpu = create_cpu_backend();
+		CHECK(cpu->load_model(*st, cfg, 0u, cfg.n_layers, true, true) == 0, "cpu load gemma3");
+		KvPoolConfig kpc{};
+		kpc.max_seq_len = cfg.max_seq_len;
+		kpc.max_slots   = 1u;
+		CHECK(cpu->alloc_state_paged(kpc) == 0, "cpu alloc_state gemma3");
+		CHECK(cpu->kv_pool_stats().total_blocks == 0u, "gemma3 kv_pool total_blocks == 0");
+		CHECK(cpu->embed_tokens(tokens.data(), N) == 0, "cpu embed gemma3");
+		CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, N) == 0, "cpu run gemma3");
+		std::vector<float> got_h(static_cast<size_t>(N) * cfg.d_model);
+		CHECK(cpu->extract_last_hidden(N, got_h.data()) == 0, "cpu extract gemma3");
+
+		const uint32_t D = cfg.d_model, H = cfg.n_heads, KV = cfg.n_kv_heads, HD = cfg.head_dim, F = cfg.d_ff;
+		auto te = load_f64_tensor(*st, "token_embd.weight");
+		std::vector<double> h(static_cast<size_t>(N) * D);
+		const double escale = std::sqrt(static_cast<double>(D));
+		for (uint32_t t = 0; t < N; t++)
+			for (uint32_t i = 0; i < D; i++)
+				h[t * D + i] = te[tokens[t] * D + i] * escale;
+		for (uint32_t l = 0; l < cfg.n_layers; l++) {
+			const std::string p = "blk." + std::to_string(l) + ".";
+			std::vector<double> ain = h;
+			fp64_rms(ain, N, D, load_f64_tensor(*st, p + "attn_norm.weight"), cfg.rms_eps);
+			auto q = fp64_mm(ain, N, D, H * HD, load_f64_tensor(*st, p + "attn_q.weight"), {});
+			auto k = fp64_mm(ain, N, D, KV * HD, load_f64_tensor(*st, p + "attn_k.weight"), {});
+			auto v = fp64_mm(ain, N, D, KV * HD, load_f64_tensor(*st, p + "attn_v.weight"), {});
+			fp64_rms(q, N * H, HD, load_f64_tensor(*st, p + "attn_q_norm.weight"), cfg.rms_eps);
+			fp64_rms(k, N * KV, HD, load_f64_tensor(*st, p + "attn_k_norm.weight"), cfg.rms_eps);
+			const double th = (l == 0u) ? 10000.0 : 1000000.0;
+			for (uint32_t t = 0; t < N; t++) {
+				for (uint32_t hh = 0; hh < H; hh++)
+					fp64_rope_neox(&q[(t * H + hh) * HD], HD, t, th);
+				for (uint32_t hh = 0; hh < KV; hh++)
+					fp64_rope_neox(&k[(t * KV + hh) * HD], HD, t, th);
+			}
+			const uint32_t swa_r = (l == 0u) ? 2u : 0u;
+			auto ao = fp64_attn(q, k, v, N, H, KV, HD, 1.0 / std::sqrt(8.0), swa_r, false);
+			auto po = fp64_mm(ao, N, H * HD, D, load_f64_tensor(*st, p + "attn_output.weight"), {});
+			fp64_rms(po, N, D, load_f64_tensor(*st, p + "attn_post_norm.weight"), cfg.rms_eps);
+			for (size_t i = 0; i < h.size(); i++) h[i] += po[i];
+
+			std::vector<double> fin = h;
+			fp64_rms(fin, N, D, load_f64_tensor(*st, p + "ffn_norm.weight"), cfg.rms_eps);
+			auto gate = fp64_mm(fin, N, D, F, load_f64_tensor(*st, p + "ffn_gate.weight"), {});
+			auto up   = fp64_mm(fin, N, D, F, load_f64_tensor(*st, p + "ffn_up.weight"), {});
+			std::vector<double> act(N * F);
+			for (size_t i = 0; i < act.size(); i++)
+				act[i] = fp64_gelu_tanh(gate[i]) * up[i];
+			auto dn = fp64_mm(act, N, F, D, load_f64_tensor(*st, p + "ffn_down.weight"), {});
+			fp64_rms(dn, N, D, load_f64_tensor(*st, p + "ffn_post_norm.weight"), cfg.rms_eps);
+			for (size_t i = 0; i < h.size(); i++) h[i] += dn[i];
+		}
+		fp64_rms(h, N, D, load_f64_tensor(*st, "output_norm.weight"), cfg.rms_eps);
+		CHECK(max_abs_diff_f32_f64(got_h, h) < 1e-5, "EmbeddingGemma CPU hidden matches FP64 oracle < 1e-5");
+
+		/* Also verify Mean pool + 2-layer ST Dense stack matches FP64 */
+		std::vector<float> pooled, proj;
+		EncoderHeadWeights hw{};
+		CHECK(encoder_load_head_weights(*st, cfg, hw, &err) == 0, err.c_str());
+		CHECK(encoder_pool_hidden(got_h.data(), N, D, EmbedPoolMode::Mean, pooled) == 0, "gemma3 mean pool");
+		CHECK(encoder_apply_st_dense(hw, cfg, pooled, proj, &err) == 0, err.c_str());
+		std::vector<double> ref_pool(D, 0.0);
+		for (uint32_t t = 0; t < N; t++)
+			for (uint32_t i = 0; i < D; i++)
+				ref_pool[i] += h[t * D + i] / static_cast<double>(N);
+		auto ref_d0 = fp64_mm(ref_pool, 1u, 32u, 24u, load_f64_tensor(*st, "st_dense.0.weight"), {});
+		auto ref_d1 = fp64_mm(ref_d0,   1u, 24u, 16u, load_f64_tensor(*st, "st_dense.1.weight"), {});
+		CHECK(max_abs_diff_f32_f64(proj, ref_d1) < 1e-5, "EmbeddingGemma ST Dense projection matches FP64 < 1e-5");
+	}
+
+	/* 5. Headless Qwen3-Embedding (causal, no lm_head) */
+	{
+		const std::string dir = td.path + "/qwen3_embed_oracle";
+		write_headless_qwen3_dir(dir);
+		std::unique_ptr<ModelStore> st;
+		CHECK(open_model_store(dir, st, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(st->parse_model_config(cfg, &err) == 0, err.c_str());
+
+		auto cpu = create_cpu_backend();
+		CHECK(cpu->load_model(*st, cfg, 0u, cfg.n_layers, true, true) == 0, "cpu load headless qwen3");
+		KvPoolConfig kpc{};
+		kpc.max_seq_len = cfg.max_seq_len;
+		kpc.max_slots   = 1u;
+		CHECK(cpu->alloc_state_paged(kpc) == 0, "cpu alloc_state headless qwen3");
+		CHECK(cpu->embed_tokens(tokens.data(), N) == 0, "cpu embed headless qwen3");
+		CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, N) == 0, "cpu run headless qwen3");
+		std::vector<float> got_h(static_cast<size_t>(N) * cfg.d_model);
+		CHECK(cpu->extract_last_hidden(N, got_h.data()) == 0, "cpu extract headless qwen3");
+		std::vector<float> dummy_logits(cfg.vocab_size);
+		CHECK(cpu->final_norm_and_lm_head(N, true, dummy_logits.data()) == -ENOTSUP,
+		      "headless qwen3 final_norm_and_lm_head -> -ENOTSUP");
+
+		const uint32_t D = cfg.d_model, H = cfg.n_heads, KV = cfg.n_kv_heads, HD = cfg.head_dim, F = cfg.d_ff;
+		auto te = load_f64_tensor(*st, "token_embd.weight");
+		std::vector<double> h(static_cast<size_t>(N) * D);
+		for (uint32_t t = 0; t < N; t++)
+			for (uint32_t i = 0; i < D; i++)
+				h[t * D + i] = te[tokens[t] * D + i];
+		for (uint32_t l = 0; l < cfg.n_layers; l++) {
+			const std::string p = "blk." + std::to_string(l) + ".";
+			std::vector<double> ain = h;
+			fp64_rms(ain, N, D, load_f64_tensor(*st, p + "attn_norm.weight"), cfg.rms_eps);
+			auto q = fp64_mm(ain, N, D, H * HD, load_f64_tensor(*st, p + "attn_q.weight"), {});
+			auto k = fp64_mm(ain, N, D, KV * HD, load_f64_tensor(*st, p + "attn_k.weight"), {});
+			auto v = fp64_mm(ain, N, D, KV * HD, load_f64_tensor(*st, p + "attn_v.weight"), {});
+			fp64_rms(q, N * H, HD, load_f64_tensor(*st, p + "attn_q_norm.weight"), cfg.rms_eps);
+			fp64_rms(k, N * KV, HD, load_f64_tensor(*st, p + "attn_k_norm.weight"), cfg.rms_eps);
+			for (uint32_t t = 0; t < N; t++) {
+				for (uint32_t hh = 0; hh < H; hh++)
+					fp64_rope_neox(&q[(t * H + hh) * HD], HD, t, 1000000.0);
+				for (uint32_t hh = 0; hh < KV; hh++)
+					fp64_rope_neox(&k[(t * KV + hh) * HD], HD, t, 1000000.0);
+			}
+			for (double &x : k) x = static_cast<double>(f16_to_f32(f32_to_f16(static_cast<float>(x))));
+			for (double &x : v) x = static_cast<double>(f16_to_f32(f32_to_f16(static_cast<float>(x))));
+			auto ao = fp64_attn(q, k, v, N, H, KV, HD, 1.0 / std::sqrt(static_cast<double>(HD)), 0u, true);
+			auto po = fp64_mm(ao, N, H * HD, D, load_f64_tensor(*st, p + "attn_output.weight"), {});
+			for (size_t i = 0; i < h.size(); i++) h[i] += po[i];
+
+			std::vector<double> fin = h;
+			fp64_rms(fin, N, D, load_f64_tensor(*st, p + "post_attention_norm.weight"), cfg.rms_eps);
+			auto gate = fp64_mm(fin, N, D, F, load_f64_tensor(*st, p + "ffn_gate.weight"), {});
+			auto up   = fp64_mm(fin, N, D, F, load_f64_tensor(*st, p + "ffn_up.weight"), {});
+			std::vector<double> act(N * F);
+			for (size_t i = 0; i < act.size(); i++)
+				act[i] = fp64_silu(gate[i]) * up[i];
+			auto dn = fp64_mm(act, N, F, D, load_f64_tensor(*st, p + "ffn_down.weight"), {});
+			for (size_t i = 0; i < h.size(); i++) h[i] += dn[i];
+		}
+		fp64_rms(h, N, D, load_f64_tensor(*st, "output_norm.weight"), cfg.rms_eps);
+		CHECK(max_abs_diff_f32_f64(got_h, h) < 1e-5, "Headless Qwen3-Embedding CPU hidden matches FP64 oracle < 1e-5");
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -1103,6 +1590,7 @@ int main()
 	test_pooling_dense_and_classifier_heads();
 	test_wordpiece_tokenizer_and_framing();
 	test_encoder_loaders_and_manifests();
+	test_cpu_forward_oracles();
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_encoder: %d failure(s)\n", g_failures);
 		return 1;

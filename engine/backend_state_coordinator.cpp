@@ -301,7 +301,7 @@ int BackendStateCoordinator::alloc_state_paged(const KvPoolConfig &cfg,
 
 	bool owns_full_attn = false;
 	bool owns_swa_ring  = false;
-	if (!geom_.experts_only) {
+	if (!geom_.experts_only && !geom_.bidirectional) {
 		for (const auto &ld : geom_.layers) {
 			if (layer_kind_has_kv(ld.kind)) {
 				if (ld.sliding_window > 0u)
@@ -320,7 +320,8 @@ int BackendStateCoordinator::alloc_state_paged(const KvPoolConfig &cfg,
 
 	/* A latent (MLA) cache holds one K row per token; its V type is never used. */
 	const bool latent = geom_.latent_kv;
-	if (!geom_.experts_only && (owns_full_attn || owns_swa_ring || geom_.head_dim > 0u)) {
+	if (!geom_.experts_only && !geom_.bidirectional &&
+	    (owns_full_attn || owns_swa_ring || geom_.head_dim > 0u)) {
 		if (!kv_type_valid_for_head_dim(cfg.kv_type_k, geom_.head_dim) ||
 		    (!latent && !kv_type_valid_for_head_dim(cfg.kv_type_v, geom_.head_dim)))
 			return -EINVAL;
