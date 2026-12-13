@@ -785,7 +785,7 @@ int inspect_model_footprint_store(const ModelStore &store,
 				const uint32_t sw = cfg.layer_sliding_window(l);
 				if (sw > 0u) {
 					const uint64_t rblks = KvBlockPool::swa_ring_blocks_for(
-						sw, out.max_model_context, 128u);
+						sw, out.max_model_context, 512u);
 					rec_per_slot += rblks * kKvBlockSize * row;
 				} else {
 					kv_per_tok += row;

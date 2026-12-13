@@ -958,13 +958,6 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	}
 	else {
 		/* Generalized per-layer SWA & RoPE scaling (non-MLA, non-Glm5) */
-		get_u32_any(tc, rt, "sliding_window", out_cfg.sliding_window);
-		get_f32_any(tc, rt, "rope_local_base_freq", out_cfg.rope_theta_local);
-		if (out_cfg.rope_theta_local < 0.0f || !std::isfinite(out_cfg.rope_theta_local)) {
-			set_err(err, "invalid rope_local_base_freq in config.json");
-			return -EINVAL;
-		}
-
 		auto find_val_any = [&](const char *k) -> const JsonValue * {
 			if (const JsonValue *v = tc->find(k); v && !v->is_null())
 				return v;
@@ -975,8 +968,25 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			return nullptr;
 		};
 
-		if (const JsonValue *lt = find_val_any("layer_types");
-		    lt && lt->is_array() && lt->as_array().size() == out_cfg.n_layers) {
+		get_u32_any(tc, rt, "sliding_window", out_cfg.sliding_window);
+		get_f32_any(tc, rt, "rope_local_base_freq", out_cfg.rope_theta_local);
+		if (out_cfg.rope_theta_local < 0.0f || !std::isfinite(out_cfg.rope_theta_local)) {
+			set_err(err, "invalid rope_local_base_freq in config.json");
+			return -EINVAL;
+		}
+
+		bool use_swa_present = false;
+		bool use_swa_val     = true;
+		if (const JsonValue *usw = find_val_any("use_sliding_window"); usw && usw->is_bool()) {
+			use_swa_present = true;
+			use_swa_val     = usw->as_bool(true);
+		}
+
+		if (const JsonValue *lt = find_val_any("layer_types")) {
+			if (!lt->is_array() || lt->as_array().size() != out_cfg.n_layers) {
+				set_err(err, "layer_types array length must match num_hidden_layers");
+				return -EINVAL;
+			}
 			bool has_swa_entry = false;
 			for (const JsonValue &el : lt->as_array()) {
 				if (el.is_string() && el.as_string() == "sliding_attention") {
@@ -991,7 +1001,13 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 					if (el.is_string() && el.as_string() == "sliding_attention")
 						out_cfg.layer_sliding_windows[l] = out_cfg.sliding_window;
 				}
+			} else {
+				/* Explicit layer_types with no sliding_attention entries disables scalar sliding_window. */
+				out_cfg.sliding_window = 0u;
 			}
+		} else if (use_swa_present && !use_swa_val) {
+			/* Qwen2 / DeepSeek-R1-Distill checkpoints carry a non-zero sliding_window with use_sliding_window=false. */
+			out_cfg.sliding_window = 0u;
 		} else if (out_cfg.sliding_window > 0u) {
 			if (const JsonValue *pat = find_val_any("sliding_window_pattern")) {
 				if (pat->is_array()) {
@@ -1016,13 +1032,37 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 						}
 					}
 				}
+			} else if (use_swa_present && use_swa_val) {
+				uint32_t max_win_layers = 0u;
+				if (get_u32_any(tc, rt, "max_window_layers", max_win_layers)) {
+					if (max_win_layers >= out_cfg.n_layers) {
+						out_cfg.sliding_window = 0u;
+					} else if (max_win_layers > 0u) {
+						out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
+						for (uint32_t l = max_win_layers; l < out_cfg.n_layers; l++)
+							out_cfg.layer_sliding_windows[l] = out_cfg.sliding_window;
+					}
+				}
 			}
 		}
 
+		float llama4_beta = 0.0f;
+		get_f32_any(tc, rt, "llama_4_scaling_beta", llama4_beta);
+		if (llama4_beta != 0.0f || !std::isfinite(llama4_beta)) {
+			set_err(err, "position-dependent attention temperature scaling (llama_4_scaling_beta) is not yet supported");
+			return -ENOTSUP;
+		}
 		const JsonValue *rs = find_val_any("rope_scaling");
 		if (!rs || !rs->is_object())
 			rs = find_val_any("rope_parameters");
 		if (rs && rs->is_object()) {
+			float rs_beta = 0.0f;
+			get_f32_any(rs, nullptr, "llama_4_scaling_beta", rs_beta);
+			if (rs_beta != 0.0f || !std::isfinite(rs_beta)) {
+				set_err(err, "position-dependent attention temperature scaling (llama_4_scaling_beta) is not yet supported");
+				return -ENOTSUP;
+			}
+
 			std::string rtype;
 			if (const JsonValue *rtv = rs->find("rope_type"); rtv && rtv->is_string())
 				rtype = rtv->as_string();
@@ -1049,7 +1089,6 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 				get_f32_any(rs, nullptr, "mscale", out_cfg.rope_scaling.mscale);
 				get_f32_any(rs, nullptr, "mscale_all_dim", out_cfg.rope_scaling.mscale_all_dim);
 				get_f32_any(rs, nullptr, "attention_factor", out_cfg.rope_scaling.attention_factor);
-
 				if (out_cfg.rotary_dim >= 2u) {
 					std::vector<float> tmp_inv;
 					float tmp_ms = 1.0f;

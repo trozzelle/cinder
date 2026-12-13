@@ -131,7 +131,7 @@ int compute_rope_inv_freq(uint32_t rotary_dim,
 
 		if (scaling.attention_factor > 0.0f) {
 			mscale_out = scaling.attention_factor;
-		} else if (scaling.mscale_all_dim > 0.0f) {
+		} else if (scaling.mscale > 0.0f && scaling.mscale_all_dim > 0.0f) {
 			const float num = rope_yarn_get_mscale(scaling.factor, scaling.mscale);
 			const float den = rope_yarn_get_mscale(scaling.factor, scaling.mscale_all_dim);
 			mscale_out      = (den > 0.0f) ? (num / den) : 1.0f;

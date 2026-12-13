@@ -21,6 +21,7 @@
 #include <memory>
 #include "rope_math.h"
 #include "tokenizer.h"
+#include "scheduler.h"
 
 #include <cerrno>
 #include <cmath>
@@ -152,6 +153,11 @@ void test_rope_math_oracle()
 	p_yarn.mscale_all_dim   = 1.0f;
 	CHECK(compute_rope_inv_freq(64u, 150000.0f, p_yarn, inv, mscale) == 0, "YaRN mscale_all_dim succeeds");
 	CHECK(std::fabs(mscale - 1.0f) < 1e-6f, "YaRN mscale == mscale_all_dim -> 1.0");
+	/* Explicit mscale=0 with mscale_all_dim>0 matches HF truthy guard -> 1.0 (not < 1.0) */
+	p_yarn.mscale         = 0.0f;
+	p_yarn.mscale_all_dim = 1.0f;
+	CHECK(compute_rope_inv_freq(64u, 150000.0f, p_yarn, inv, mscale) == 0, "YaRN mscale=0 mscale_all_dim=1 succeeds");
+	CHECK(std::fabs(mscale - 1.0f) < 1e-6f, "YaRN explicit mscale=0 -> 1.0");
 }
 
 void test_model_config_swa_helpers()
@@ -238,6 +244,31 @@ struct MiniGgufWriter {
 		for (uint32_t x : arr) push_u32(kv_buf, x);
 		n_kv++;
 	}
+	void add_str_arr(const std::string &k, const std::vector<std::string> &vals)
+	{
+		push_str(kv_buf, k);
+		push_u32(kv_buf, 9u); /* GGUF_TYPE_ARRAY */
+		push_u32(kv_buf, 8u); /* GGUF_TYPE_STRING */
+		push_u64(kv_buf, vals.size());
+		for (const std::string &s : vals) push_str(kv_buf, s);
+		n_kv++;
+	}
+	void add_f32_tensor_vals(const std::string &name, const std::vector<uint64_t> &dims,
+				 const std::vector<float> &vals)
+	{
+		while ((data_buf.size() & 31u) != 0u) data_buf.push_back(0u);
+		const uint64_t off = data_buf.size();
+		push_str(ti_buf, name);
+		push_u32(ti_buf, static_cast<uint32_t>(dims.size()));
+		for (uint64_t d : dims) push_u64(ti_buf, d);
+		push_u32(ti_buf, 0u); /* F32 */
+		push_u64(ti_buf, off);
+		const size_t nb = vals.size() * sizeof(float);
+		const size_t cur = data_buf.size();
+		data_buf.resize(cur + nb);
+		std::memcpy(data_buf.data() + cur, vals.data(), nb);
+		n_tensors++;
+	}
 	void add_f32_tensor(const std::string &name, const std::vector<uint64_t> &dims)
 	{
 		while ((data_buf.size() & 31u) != 0u) data_buf.push_back(0u);
@@ -317,9 +348,9 @@ void test_gguf_loaders()
 		w.add_f32("mistral3.rope.freq_base", 1000000.0f);
 		w.add_u32_arr("mistral3.attention.sliding_window", {128u, 128u, 128u, 0u});
 		w.add_str("mistral3.rope.scaling.type", "yarn");
-		w.add_f32("mistral3.rope.scaling.factor", 8.0f);
+		w.add_f32("mistral3.rope.scaling.factor", 16.0f);
 		w.add_u32("mistral3.rope.scaling.original_context_length", 16384u);
-		w.add_f32("mistral3.rope.scaling.yarn_log_multiplier", 0.1f);
+		w.add_f32("mistral3.rope.scaling.yarn_log_multiplier", 1.0f);
 		w.add_f32_tensor("token_embd.weight", {64u, 256u});
 		CHECK(w.write_file(p2), "write synthetic mistral3 gguf");
 
@@ -333,11 +364,40 @@ void test_gguf_loaders()
 		CHECK(cfg.layer_sliding_window(0u) == 128u && cfg.layer_sliding_window(3u) == 0u,
 		      "mistral3 per-layer SWA array");
 		CHECK(cfg.rope_scaling.type == RopeScalingType::Yarn, "mistral3 YaRN scaling parsed");
-		CHECK(std::fabs(cfg.rope_scaling.factor - 8.0f) < 1e-6f, "mistral3 YaRN factor");
+		CHECK(std::fabs(cfg.rope_scaling.factor - 16.0f) < 1e-6f, "mistral3 YaRN factor");
 		CHECK(cfg.rope_scaling.orig_ctx == 16384u, "mistral3 YaRN orig_ctx");
-		CHECK(std::fabs(cfg.rope_scaling.mscale - 1.0f) < 1e-5f, "mistral3 yarn_log_mul -> mscale=1");
+		CHECK(std::fabs(cfg.rope_scaling.mscale - 1.0f) < 1e-5f, "mistral3 YaRN default mscale=1");
+		CHECK(std::fabs(cfg.rope_scaling.mscale_all_dim - 1.0f) < 1e-5f,
+		      "mistral3 yarn_log_multiplier maps to mscale_all_dim=1");
+		std::vector<float> inv;
+		float mscale_out = 0.0f;
+		CHECK(compute_rope_inv_freq(16u, cfg.rope_theta, cfg.rope_scaling, inv, mscale_out) == 0,
+		      "compute ministral3 YaRN inv_freq");
+		CHECK(std::fabs(mscale_out - 1.0f) < 1e-6f, "ministral3 YaRN mscale_out == 1.0 for factor=16");
 	}
 	::unlink(p2.c_str());
+
+	/* 2b. Ministral 3 GGUF attention.temperature_scale fails fast with -ENOTSUP */
+	const std::string p2b = "/tmp/cinder_test_mistral3_ts_" + std::to_string(::getpid()) + ".gguf";
+	{
+		MiniGgufWriter w;
+		w.add_str("general.architecture", "mistral3");
+		w.add_u32("mistral3.block_count", 2u);
+		w.add_u32("mistral3.embedding_length", 64u);
+		w.add_u32("mistral3.feed_forward_length", 128u);
+		w.add_u32("mistral3.attention.head_count", 4u);
+		w.add_u32("mistral3.attention.head_count_kv", 2u);
+		w.add_f32("mistral3.attention.temperature_scale", 0.1f);
+		w.add_f32_tensor("token_embd.weight", {64u, 256u});
+		CHECK(w.write_file(p2b), "write mistral3 temp_scale gguf");
+		GgufFile gf;
+		std::string err;
+		CHECK(gf.open(p2b, &err) == 0, "open mistral3 temp_scale gguf");
+		ModelConfig cfg;
+		CHECK(gf.parse_model_config(cfg, &err) == -ENOTSUP,
+		      "GGUF attention.temperature_scale -> -ENOTSUP");
+	}
+	::unlink(p2b.c_str());
 
 	const std::string p3 = "/tmp/cinder_test_llama_swa_" + std::to_string(::getpid()) + ".gguf";
 	{
@@ -476,6 +536,115 @@ void test_hf_loaders_and_mixtral_mapping()
 		ModelConfig cfg;
 		CHECK(hf_parse_model_config_json(root, cfg, &err) == -ENOTSUP, "unknown rope_type -> -ENOTSUP");
 	}
+	/* 4. Qwen2-style use_sliding_window: false disables scalar sliding_window */
+	{
+		const char *js = R"({
+			"model_type": "qwen2",
+			"vocab_size": 32000,
+			"num_hidden_layers": 4,
+			"hidden_size": 64,
+			"intermediate_size": 128,
+			"num_attention_heads": 4,
+			"num_key_value_heads": 2,
+			"sliding_window": 4096,
+			"use_sliding_window": false,
+			"max_window_layers": 2
+		})";
+		JsonValue root;
+		std::string err;
+		CHECK(json_parse(js, root, &err) == 0, "parse qwen2 use_swa=false json");
+		ModelConfig cfg;
+		CHECK(hf_parse_model_config_json(root, cfg, &err) == 0, "hf parse qwen2 use_swa=false");
+		CHECK(!cfg.has_any_swa() && cfg.sliding_window == 0u,
+		      "use_sliding_window=false disables SWA despite sliding_window=4096");
+	}
+
+	/* 5. Qwen2-style use_sliding_window: true + max_window_layers: 2 */
+	{
+		const char *js = R"({
+			"model_type": "qwen2",
+			"vocab_size": 32000,
+			"num_hidden_layers": 4,
+			"hidden_size": 64,
+			"intermediate_size": 128,
+			"num_attention_heads": 4,
+			"num_key_value_heads": 2,
+			"sliding_window": 4096,
+			"use_sliding_window": true,
+			"max_window_layers": 2
+		})";
+		JsonValue root;
+		std::string err;
+		CHECK(json_parse(js, root, &err) == 0, "parse qwen2 use_swa=true json");
+		ModelConfig cfg;
+		CHECK(hf_parse_model_config_json(root, cfg, &err) == 0, "hf parse qwen2 use_swa=true");
+		CHECK(cfg.layer_sliding_window(0u) == 0u && cfg.layer_sliding_window(1u) == 0u &&
+		      cfg.layer_sliding_window(2u) == 4096u && cfg.layer_sliding_window(3u) == 4096u,
+		      "use_sliding_window=true applies SWA to layers >= max_window_layers");
+	}
+
+	/* 6. All full_attention layer_types clears stale scalar sliding_window; wrong length -> -EINVAL */
+	{
+		const char *js_full = R"({
+			"model_type": "mistral",
+			"vocab_size": 32000,
+			"num_hidden_layers": 2,
+			"hidden_size": 64,
+			"intermediate_size": 128,
+			"num_attention_heads": 4,
+			"num_key_value_heads": 2,
+			"sliding_window": 4096,
+			"layer_types": ["full_attention", "full_attention"]
+		})";
+		JsonValue root;
+		std::string err;
+		CHECK(json_parse(js_full, root, &err) == 0, "parse all-full layer_types json");
+		ModelConfig cfg;
+		CHECK(hf_parse_model_config_json(root, cfg, &err) == 0, "hf parse all-full layer_types");
+		CHECK(!cfg.has_any_swa() && cfg.sliding_window == 0u,
+		      "all full_attention layer_types disables scalar sliding_window");
+
+		const char *js_bad = R"({
+			"model_type": "mistral",
+			"vocab_size": 32000,
+			"num_hidden_layers": 4,
+			"hidden_size": 64,
+			"intermediate_size": 128,
+			"num_attention_heads": 4,
+			"num_key_value_heads": 2,
+			"layer_types": ["full_attention", "sliding_attention"]
+		})";
+		JsonValue bad_root;
+		CHECK(json_parse(js_bad, bad_root, &err) == 0, "parse wrong-len layer_types json");
+		ModelConfig bad_cfg;
+		CHECK(hf_parse_model_config_json(bad_root, bad_cfg, &err) == -EINVAL,
+		      "wrong-length layer_types -> -EINVAL");
+	}
+
+	/* 7. llama_4_scaling_beta fails fast with -ENOTSUP (in text_config and in rope_parameters) */
+	{
+		const char *js_beta = R"({
+			"model_type": "ministral3",
+			"vocab_size": 32000,
+			"num_hidden_layers": 2,
+			"hidden_size": 64,
+			"intermediate_size": 128,
+			"num_attention_heads": 4,
+			"num_key_value_heads": 2,
+			"rope_parameters": {
+				"rope_type": "yarn",
+				"factor": 16.0,
+				"original_max_position_embeddings": 16384,
+				"llama_4_scaling_beta": 0.1
+			}
+		})";
+		JsonValue root;
+		std::string err;
+		CHECK(json_parse(js_beta, root, &err) == 0, "parse llama_4_scaling_beta json");
+		ModelConfig cfg;
+		CHECK(hf_parse_model_config_json(root, cfg, &err) == -ENOTSUP,
+		      "llama_4_scaling_beta != 0 -> -ENOTSUP");
+	}
 }
 
 void test_model_fit_swa_accounting()
@@ -509,7 +678,7 @@ void test_model_fit_swa_accounting()
 	      "footprint pure SWA");
 	CHECK(fp_pure.kv_bytes_per_token == 0u, "pure SWA has 0 unbounded kv_bytes_per_token");
 	const uint64_t row_bytes = 8ull * (256ull + 256ull);
-	const uint64_t exp_rblks = KvBlockPool::swa_ring_blocks_for(4096u, 131072u, 128u);
+	const uint64_t exp_rblks = KvBlockPool::swa_ring_blocks_for(4096u, 131072u, 512u);
 	CHECK(fp_pure.recurrent_state_per_slot == 32ull * exp_rblks * kKvBlockSize * row_bytes,
 	      "pure SWA bounded ring bytes in recurrent_state_per_slot");
 
@@ -521,7 +690,7 @@ void test_model_fit_swa_accounting()
 	CHECK(inspect_model_footprint_store(store, hyb, KvCacheType::F16, KvCacheType::F16, fp_hyb) == 0,
 	      "footprint hybrid SWA");
 	CHECK(fp_hyb.kv_bytes_per_token == row_bytes, "5:1 hybrid charges 1 full layer per token");
-	const uint64_t exp_hyb_blks = KvBlockPool::swa_ring_blocks_for(1024u, 131072u, 128u);
+	const uint64_t exp_hyb_blks = KvBlockPool::swa_ring_blocks_for(1024u, 131072u, 512u);
 	CHECK(fp_hyb.recurrent_state_per_slot == 5ull * exp_hyb_blks * kKvBlockSize * row_bytes,
 	      "5:1 hybrid charges 5 SWA rings");
 }
@@ -985,6 +1154,109 @@ void test_cpu_swa_ring_and_rope_oracle()
 		CHECK(all_finite, "pure-SWA MoE YaRN logits all finite");
 	}
 }
+void test_dual_gpu_engine_hybrid_swa_prefix_cache()
+{
+	const std::string path = "/tmp/cinder_test_hyb_swa_prefix_" + std::to_string(::getpid()) + ".gguf";
+	const uint32_t V = 32u, D = 32u, Dff = 64u, Nh = 2u, Nkvh = 2u, Hd = 16u;
+	auto make_vals = [](size_t n, uint32_t seed, float scale) {
+		std::vector<float> v(n);
+		uint32_t s = seed ? seed : 1u;
+		for (size_t i = 0u; i < n; i++) {
+			s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+			v[i] = (static_cast<float>(s & 0xFFFFu) / 32768.0f - 1.0f) * scale;
+		}
+		return v;
+	};
+	auto make_ones = [](size_t n) { return std::vector<float>(n, 1.0f); };
+
+	{
+		MiniGgufWriter w;
+		w.add_str("general.architecture", "mistral3");
+		w.add_u32("mistral3.block_count", 2u);
+		w.add_u32("mistral3.embedding_length", D);
+		w.add_u32("mistral3.feed_forward_length", Dff);
+		w.add_u32("mistral3.attention.head_count", Nh);
+		w.add_u32("mistral3.attention.head_count_kv", Nkvh);
+		w.add_u32("mistral3.context_length", 128u);
+		w.add_f32("mistral3.rope.freq_base", 10000.0f);
+		w.add_f32("mistral3.attention.layer_norm_rms_epsilon", 1e-5f);
+		w.add_u32_arr("mistral3.attention.sliding_window", {16u, 0u}); /* Layer 0 SWA(16), Layer 1 Full */
+		std::vector<std::string> vocab;
+		vocab.reserve(V);
+		for (uint32_t i = 0u; i < V; i++) vocab.push_back("t" + std::to_string(i));
+		w.add_str_arr("tokenizer.ggml.tokens", vocab);
+		w.add_u32("tokenizer.ggml.bos_token_id", 0u);
+		w.add_u32("tokenizer.ggml.eos_token_id", 31u);
+
+		w.add_f32_tensor_vals("token_embd.weight", {D, V}, make_vals(V * D, 11u, 0.25f));
+		w.add_f32_tensor_vals("output_norm.weight", {D}, make_ones(D));
+		w.add_f32_tensor_vals("output.weight", {D, V}, make_vals(V * D, 22u, 0.25f));
+		for (uint32_t l = 0u; l < 2u; l++) {
+			const std::string p = "blk." + std::to_string(l) + ".";
+			const uint32_t b = 100u + l * 31u;
+			w.add_f32_tensor_vals(p + "attn_norm.weight", {D}, make_ones(D));
+			w.add_f32_tensor_vals(p + "attn_q.weight", {D, Nh * Hd}, make_vals(Nh * Hd * D, b + 1u, 0.15f));
+			w.add_f32_tensor_vals(p + "attn_k.weight", {D, Nkvh * Hd}, make_vals(Nkvh * Hd * D, b + 2u, 0.15f));
+			w.add_f32_tensor_vals(p + "attn_v.weight", {D, Nkvh * Hd}, make_vals(Nkvh * Hd * D, b + 3u, 0.15f));
+			w.add_f32_tensor_vals(p + "attn_output.weight", {Nh * Hd, D}, make_vals(D * Nh * Hd, b + 4u, 0.15f));
+			w.add_f32_tensor_vals(p + "ffn_norm.weight", {D}, make_ones(D));
+			w.add_f32_tensor_vals(p + "ffn_gate.weight", {D, Dff}, make_vals(Dff * D, b + 5u, 0.15f));
+			w.add_f32_tensor_vals(p + "ffn_up.weight", {D, Dff}, make_vals(Dff * D, b + 6u, 0.15f));
+			w.add_f32_tensor_vals(p + "ffn_down.weight", {Dff, D}, make_vals(D * Dff, b + 7u, 0.15f));
+		}
+		CHECK(w.write_file(path), "write hybrid SWA prefix-cache GGUF");
+	}
+
+	/* Prompt A (24 tokens > W=16) populates cache; Prompt B shares 20-token prefix (> W=16) with different tail */
+	std::vector<int32_t> prompt_a(24u);
+	for (uint32_t i = 0u; i < 24u; i++) prompt_a[i] = static_cast<int32_t>((i % 20u) + 1u);
+	std::vector<int32_t> prompt_b(prompt_a.begin(), prompt_a.begin() + 20);
+	prompt_b.push_back(25); prompt_b.push_back(26); prompt_b.push_back(27); prompt_b.push_back(28);
+
+	auto run_one = [&](DualGpuEngine &eng, const std::vector<int32_t> &prompt,
+			   uint32_t checkpoint_pos, std::vector<int32_t> &out_toks) -> int {
+		GenerateRequest req{};
+		req.prompt_ids            = prompt;
+		req.max_tokens            = 6u;
+		req.prefix_checkpoint_pos = checkpoint_pos;
+		req.temperature           = 0.0f;
+		RunStats stats{};
+		out_toks.clear();
+		return eng.generate(req, stats, [&](int32_t tid, const std::string &) {
+			out_toks.push_back(tid);
+			return true;
+		});
+	};
+
+	EngineOptions opts_cached{};
+	opts_cached.model_path             = path;
+	opts_cached.mode                   = ExecMode::SingleCpu;
+	opts_cached.context_len            = 128u;
+	opts_cached.prefill_chunk          = 16u;
+	opts_cached.prefill_chunk_explicit = true;
+	opts_cached.max_batch_size         = 2u;
+	opts_cached.prefix_cache_slots     = 4u;
+	opts_cached.temperature            = 0.0f;
+
+	DualGpuEngine eng_cached;
+	std::string err;
+	CHECK(eng_cached.init(opts_cached, &err) == 0, "init hybrid SWA DualGpuEngine (cached)");
+	std::vector<int32_t> toks_a, toks_b_cached;
+	CHECK(run_one(eng_cached, prompt_a, 20u, toks_a) == 0, "generate prompt A (hybrid SWA)");
+	CHECK(run_one(eng_cached, prompt_b, 20u, toks_b_cached) == 0, "generate prompt B (hybrid SWA cached)");
+	CHECK(eng_cached.prefix_cache_stats().hits >= 1u, "hybrid SWA prefix cache recorded a hit");
+
+	EngineOptions opts_plain = opts_cached;
+	opts_plain.prefix_cache_slots = 0u;
+	DualGpuEngine eng_plain;
+	CHECK(eng_plain.init(opts_plain, &err) == 0, "init hybrid SWA DualGpuEngine (uncached)");
+	std::vector<int32_t> toks_b_plain;
+	CHECK(run_one(eng_plain, prompt_b, 0u, toks_b_plain) == 0, "generate prompt B (hybrid SWA uncached)");
+	CHECK(toks_b_cached == toks_b_plain && !toks_b_plain.empty(),
+	      "hybrid SWA+Full cached prefix reuse matches uncached generation bit-for-bit");
+
+	::unlink(path.c_str());
+}
 
 } /* namespace */
 
@@ -998,6 +1270,7 @@ int main()
 	test_model_config_swa_helpers();
 	test_state_coordinator_swa_ring();
 	test_cpu_swa_ring_and_rope_oracle();
+	test_dual_gpu_engine_hybrid_swa_prefix_cache();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "FAILED: %d check(s)\n", g_failures);

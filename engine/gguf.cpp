@@ -2133,7 +2133,7 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			get_f32(p + "rope.scaling.yarn_beta_slow", out.rope_scaling.beta_slow);
 			float yarn_log_mul = 0.0f;
 			if (get_f32(p + "rope.scaling.yarn_log_multiplier", yarn_log_mul) && yarn_log_mul > 0.0f)
-				out.rope_scaling.mscale = yarn_log_mul * 10.0f;
+				out.rope_scaling.mscale_all_dim = yarn_log_mul;
 			get_f32(p + "rope.scaling.attn_factor", out.rope_scaling.attention_factor);
 			get_f32(p + "rope.scaling.low_freq_factor", out.rope_scaling.low_freq_factor);
 			get_f32(p + "rope.scaling.high_freq_factor", out.rope_scaling.high_freq_factor);
@@ -2146,6 +2146,12 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 				set_err(err, "invalid '" + p + "rope.scaling.*' parameters");
 				return -EINVAL;
 			}
+		}
+		float temp_scale = 0.0f;
+		if (get_f32(p + "attention.temperature_scale", temp_scale) && temp_scale != 0.0f) {
+			set_err(err, "position-dependent attention temperature scaling ('" + p +
+				     "attention.temperature_scale') is not yet supported");
+			return -ENOTSUP;
 		}
 	}
 
