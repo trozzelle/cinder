@@ -761,6 +761,7 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.n_heads = 8u;
 		out_cfg.n_kv_heads = 4u;
 		out_cfg.head_dim = 256u;
+		out_cfg.max_seq_len = 131072u;
 		out_cfg.rope_theta = 1000000.0f;
 		out_cfg.sliding_window = 4096u;
 	}

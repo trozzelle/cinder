@@ -532,7 +532,8 @@ void test_gemma_hf_loaders()
 		CHECK(parse_json_cfg(raw_4b, cfg4, &err) == 0, "sparse Gemma 3 4B config parses");
 		CHECK(cfg4.vocab_size == 262208u && cfg4.n_layers == 34u && cfg4.n_heads == 8u &&
 		              cfg4.n_kv_heads == 4u && cfg4.head_dim == 256u &&
-		              cfg4.rope_theta == 1000000.0f && cfg4.rope_theta_local == 10000.0f &&
+		              cfg4.max_seq_len == 131072u && cfg4.rope_theta == 1000000.0f &&
+		              cfg4.rope_theta_local == 10000.0f &&
 		              cfg4.rope_scaling.type == RopeScalingType::Linear &&
 		              cfg4.rope_scaling.factor == 8.0f,
 		      "sparse Gemma 3 4B defaults match HF Gemma3TextConfig");
