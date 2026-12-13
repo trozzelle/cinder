@@ -117,7 +117,7 @@ struct AttnPagedParams {
 	float      scale;
 	cinder_u32 sliding_window; /* > 0: attend only to the last sliding_window positions */
 	cinder_u32 ring_blocks;    /* > 0: bounded per-slot SWA ring addressing */
-	cinder_u32 pad0;
+	float attn_logit_softcap;  /* > 0: score = cap * tanh(score / cap) after scaling */
 	cinder_u32 pad1;
 	cinder_u32 pad2;
 };
@@ -133,6 +133,11 @@ struct AttnSplitKReduceParams {
 
 struct ElemParams {
 	cinder_u32 count;
+};
+
+struct ScaleParams {
+	cinder_u32 count;
+	float scale;
 };
 
 struct Conv1dParams {

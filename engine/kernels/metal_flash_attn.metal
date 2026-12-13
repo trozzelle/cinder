@@ -243,6 +243,8 @@ inline void gqa_attention_paged_flash_impl(device const float         *q,
 
 		/* 3. Exact FP32 online softmax over this simdgroup's 8 rows. */
 		float4 sv = tg.sh_S[r * 4u + qd] * p.scale;
+		if (p.attn_logit_softcap > 0.0f)
+			sv = p.attn_logit_softcap * tanh(clamp(sv / p.attn_logit_softcap, -15.0f, 15.0f));
 		/* Only blocks reaching past the tile's first query position need the causal mask; only blocks
 		 * touching the lower window edge of some query of the tile need the sliding-window mask. */
 		const bool need_swa = (p.sliding_window > 0u) && (q_max >= p.sliding_window) &&

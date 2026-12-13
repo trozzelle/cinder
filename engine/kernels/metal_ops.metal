@@ -498,6 +498,7 @@ inline void gqa_paged_block_range_accum(device const float   *qh,
 					uint                  k_row_bytes,
 					uint                  v_row_bytes,
 					float                 scale,
+					float                 softcap,
 					uint                  sg,
 					uint                  lane,
 					uint                  n_sg)
@@ -544,7 +545,9 @@ inline void gqa_paged_block_range_accum(device const float   *qh,
 					if (aligned32 || idx < hd)
 						d_acc = fma(q_reg[j], kv_load_elem(kv_type_k, ks, idx), d_acc);
 				}
-				const float sc = simd_sum(d_acc) * scale;
+				float sc = simd_sum(d_acc) * scale;
+				if (softcap > 0.0f)
+					sc = softcap * tanh(clamp(sc / softcap, -15.0f, 15.0f));
 
 				const float m_new = (l_sg > 0.0f) ? max(m_sg, sc) : sc;
 				const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
@@ -582,7 +585,9 @@ inline void gqa_paged_block_range_accum(device const float   *qh,
 						qv = kv_rht32_forward_wave(qv, lane);
 					d_acc = fma(qv, kv_load_elem(kv_type_k, ks, i), d_acc);
 				}
-				const float sc = simd_sum(d_acc) * scale;
+				float sc = simd_sum(d_acc) * scale;
+				if (softcap > 0.0f)
+					sc = softcap * tanh(clamp(sc / softcap, -15.0f, 15.0f));
 
 				const float m_new = (l_sg > 0.0f) ? max(m_sg, sc) : sc;
 				const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
@@ -646,7 +651,7 @@ kernel void gqa_attention_paged(device const float      *q            [[buffer(0
 	gqa_paged_block_range_accum(qh, k_pool, v_pool, bt, tg_o, tg_m, tg_l,
 				    kvh, seq_len, b_first, total_blks, min_pos, sid, p.ring_blocks,
 				    p.n_kv_heads, hd, p.kv_type_k, p.kv_type_v,
-				    p.k_row_bytes, p.v_row_bytes, p.scale,
+				    p.k_row_bytes, p.v_row_bytes, p.scale, p.attn_logit_softcap,
 				    sg, lane, n_sg);
 
 	bool  have_m   = false;
@@ -750,7 +755,7 @@ kernel void gqa_attention_paged_splitk(device const float      *q            [[b
 	gqa_paged_block_range_accum(qh, k_pool, v_pool, bt, tg_o, tg_m, tg_l,
 				    kvh, seq_len, b0, b1, min_pos, sid, p.ring_blocks,
 				    p.n_kv_heads, hd, p.kv_type_k, p.kv_type_v,
-				    p.k_row_bytes, p.v_row_bytes, p.scale,
+				    p.k_row_bytes, p.v_row_bytes, p.scale, p.attn_logit_softcap,
 				    sg, lane, n_sg);
 
 	bool  have_m   = false;
@@ -890,6 +895,38 @@ kernel void swiglu_mul(device const float *gate [[buffer(0)]],
 	if (gid >= p.count)
 		return;
 	out[gid] = silu_f32(gate[gid]) * up[gid];
+}
+
+kernel void vec_scale(device float *x [[buffer(0)]],
+		      constant ScaleParams &p [[buffer(1)]],
+		      uint gid [[thread_position_in_grid]])
+{
+	if (gid >= p.count)
+		return;
+	x[gid] *= p.scale;
+}
+
+kernel void geglu_mul(device const float *gate [[buffer(0)]],
+		      device const float *up   [[buffer(1)]],
+		      device float       *out  [[buffer(2)]],
+		      constant ElemParams &p   [[buffer(3)]],
+		      uint gid                 [[thread_position_in_grid]])
+{
+	if (gid >= p.count)
+		return;
+	const float g = gate[gid];
+	/* tanh saturates to +-1 in fp32 well before |x| = 15; the clamp keeps fast-math tanh from overflowing. */
+	const float t = clamp(0.7978845608f * (g + 0.044715f * g * g * g), -15.0f, 15.0f);
+	out[gid] = 0.5f * g * (1.0f + tanh(t)) * up[gid];
+}
+
+kernel void logit_softcap(device float *x [[buffer(0)]],
+			  constant ScaleParams &p [[buffer(1)]],
+			  uint gid [[thread_position_in_grid]])
+{
+	if (gid >= p.count)
+		return;
+	x[gid] = p.scale * tanh(clamp(x[gid] / p.scale, -15.0f, 15.0f));
 }
 
 kernel void add_residual(device float       *h [[buffer(0)]],
