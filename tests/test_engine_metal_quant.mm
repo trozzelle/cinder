@@ -2548,8 +2548,8 @@ int main()
 		MetalWeight emb_fp4{};
 		emb_fp4.format   = WeightFormat::Fp4;
 		emb_fp4.n_planes = 2u;
-		CHECK(reg.encode_embed(nil, emb_fp4, &emb_tok, nil, nil, 1u, 64u) == -ENOTSUP,
-		      "FP4 encode_embed must be -ENOTSUP (embeddings stay GgmlBlock)");
+		CHECK(reg.encode_embed(nil, emb_fp4, &emb_tok, nil, nil, 1u, 64u) == -EINVAL,
+		      "FP4 encode_embed rejects uninitialized/nil encoder with -EINVAL");
 
 		/* Built-in Fitq (native 2-4 plane FITQ v1.0): registration & validate_bundle() */
 		CHECK(reg.find_ops(WeightFormat::Fitq) != nullptr, "Fitq registered as a built-in Metal handler");

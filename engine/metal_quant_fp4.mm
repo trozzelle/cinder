@@ -138,21 +138,22 @@ struct Fp4MetalState {
 struct Fp4PsoSpec {
 	const char *name;
 	bool        metal4;
+	uint32_t    min_threads;
 	id<MTLComputePipelineState> Fp4MetalState::*slot;
 };
 
 const Fp4PsoSpec kFp4PsoSpecs[] = {
-	{"embed_lookup_fp4",                   false, &Fp4MetalState::pso_embed},
-	{"matmul_fp4_gemv",                    false, &Fp4MetalState::pso_gemv},
-	{"matmul_fp4_gemm",                    false, &Fp4MetalState::pso_gemm},
-	{"moe_gate_up_swiglu_fp4",             false, &Fp4MetalState::pso_moe_gu},
-	{"moe_down_weighted_reduce_fp4",       false, &Fp4MetalState::pso_moe_down},
-	{"matmul_fp4_mma",                     false, &Fp4MetalState::pso_mma},
-	{"moe_grouped_gate_up_swiglu_fp4_mma", false, &Fp4MetalState::pso_moe_grouped_gu_mma},
-	{"moe_grouped_down_fp4_mma",           false, &Fp4MetalState::pso_moe_grouped_down_mma},
-	{"matmul_fp4_mpp",                     true,  &Fp4MetalState::pso_mpp},
-	{"moe_grouped_gate_up_swiglu_fp4_mpp", true,  &Fp4MetalState::pso_moe_grouped_gu_mpp},
-	{"moe_grouped_down_fp4_mpp",           true,  &Fp4MetalState::pso_moe_grouped_down_mpp},
+	{"embed_lookup_fp4",                   false, 256u,                 &Fp4MetalState::pso_embed},
+	{"matmul_fp4_gemv",                    false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_gemv},
+	{"matmul_fp4_gemm",                    false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_gemm},
+	{"moe_gate_up_swiglu_fp4",             false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_moe_gu},
+	{"moe_down_weighted_reduce_fp4",       false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_moe_down},
+	{"matmul_fp4_mma",                     false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_mma},
+	{"moe_grouped_gate_up_swiglu_fp4_mma", false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_moe_grouped_gu_mma},
+	{"moe_grouped_down_fp4_mma",           false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_moe_grouped_down_mma},
+	{"matmul_fp4_mpp",                     true,  METAL_MATMUL_THREADS, &Fp4MetalState::pso_mpp},
+	{"moe_grouped_gate_up_swiglu_fp4_mpp", true,  METAL_MATMUL_THREADS, &Fp4MetalState::pso_moe_grouped_gu_mpp},
+	{"moe_grouped_down_fp4_mpp",           true,  METAL_MATMUL_THREADS, &Fp4MetalState::pso_moe_grouped_down_mpp},
 };
 
 void fp4_mtl_release_pipelines(void *raw)
@@ -188,12 +189,12 @@ int fp4_mtl_init_pipelines(void *raw,
 			fp4_mtl_release_pipelines(st);
 			return -EIO;
 		}
-		if ([pso maxTotalThreadsPerThreadgroup] < METAL_MATMUL_THREADS) {
+		if ([pso maxTotalThreadsPerThreadgroup] < spec.min_threads) {
 			std::fprintf(stderr,
 				     "MetalQuantRegistry: PSO '%s' supports only %lu threads per threadgroup (need %u)\n",
 				     spec.name,
 				     static_cast<unsigned long>([pso maxTotalThreadsPerThreadgroup]),
-				     static_cast<unsigned>(METAL_MATMUL_THREADS));
+				     static_cast<unsigned>(spec.min_threads));
 			release_pso(pso);
 			fp4_mtl_release_pipelines(st);
 			return -EIO;
