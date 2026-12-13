@@ -550,7 +550,7 @@ struct EncoderParams {
 	uint32_t           max_pos_embeddings     = 0u;    /* rows of position_embeddings table */
 	float              embed_scale            = 1.0f;  /* sqrt(d_model) for EmbeddingGemma */
 	float              attn_scale_override    = 0.0f;  /* >0: 1/sqrt(query_pre_attn_scalar) */
-	bool               swa_inclusive_half     = false; /* true: ModernBERT |q-k| <= w/2; false: Gemma3 |q-k| < w */
+	bool               swa_inclusive_half     = false; /* true: |q-k| <= w/2 (ModernBERT & EmbeddingGemma); false: |q-k| < w */
 	bool               is_roberta_framing     = false; /* true: <s> q </s></s> d </s>; false: [CLS] q [SEP] d [SEP] */
 	bool               append_eos_for_embed   = false; /* true: Qwen3-Embedding */
 	EmbedPoolMode      default_pool           = EmbedPoolMode::Mean;

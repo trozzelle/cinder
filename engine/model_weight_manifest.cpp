@@ -587,9 +587,13 @@ int resolve_layer_weights(const ModelStore &store,
 		}
 	}
 	if (cfg.encoder.post_norm || cfg.encoder.has_post_sublayer_norm) {
-		const TensorView *apn = find_tensor_any(store, pfx, {
-			"attn_post_norm.weight", "attn_output_norm.weight",
-		});
+		const TensorView *apn = cfg.is_gemma3()
+			? find_tensor_any(store, pfx, {
+				"attn_post_norm.weight", "post_attention_norm.weight", "attn_output_norm.weight",
+			})
+			: find_tensor_any(store, pfx, {
+				"attn_post_norm.weight", "attn_output_norm.weight",
+			});
 		if (!apn)
 			return -ENOENT;
 		if (validate_f32_vector_tensor(apn, cfg.d_model) != 0)
@@ -963,15 +967,21 @@ int resolve_layer_weights(const ModelStore &store,
 		(cfg.encoder.ffn_act == FfnActivation::GeluExact ||
 		 cfg.encoder.ffn_act == FfnActivation::GeluTanh);
 	uint32_t d_ff = cfg.d_ff;
-	if (fgu && (!fg || !fu)) {
-		if (d_ff == 0u && fgu->ndims >= 2u && (fgu->dims[1] % 2u) == 0u)
-			d_ff = static_cast<uint32_t>(fgu->dims[1] / 2u);
+	/* llama.cpp modern-bert GGUFs store fused Wi as ffn_up.weight with 2 * d_ff rows. */
+	const bool fu_is_fused_geglu = (!fgu && !fg && fu && cfg.is_modernbert() &&
+					d_ff > 0u && fu->ndims >= 2u &&
+					fu->dims[1] == 2u * static_cast<uint64_t>(d_ff));
+	const TensorView *fused_gu = fgu ? fgu : (fu_is_fused_geglu ? fu : nullptr);
+	const char *fused_gu_bias_name = fgu ? "ffn_gate_up.bias" : "ffn_up.bias";
+	if (fused_gu && (!fg || !fu || fu_is_fused_geglu)) {
+		if (d_ff == 0u && fused_gu->ndims >= 2u && (fused_gu->dims[1] % 2u) == 0u)
+			d_ff = static_cast<uint32_t>(fused_gu->dims[1] / 2u);
 		if (d_ff == 0u ||
-		    validate_weight_matrix(fgu, cfg.d_model, 2u * static_cast<uint64_t>(d_ff)) != 0 ||
+		    validate_weight_matrix(fused_gu, cfg.d_model, 2u * static_cast<uint64_t>(d_ff)) != 0 ||
 		    validate_weight_matrix(fd, d_ff, cfg.d_model) != 0)
 			return -EINVAL;
-		lw.dense_ffn.gate_up = fgu;
-		if (const TensorView *bgub = store.find_tensor(pfx + "ffn_gate_up.bias")) {
+		lw.dense_ffn.gate_up = fused_gu;
+		if (const TensorView *bgub = store.find_tensor(pfx + fused_gu_bias_name)) {
 			if (validate_f32_vector_tensor(bgub, 2u * static_cast<uint64_t>(d_ff)) != 0)
 				return -EINVAL;
 			lw.dense_ffn.gate_up_bias = bgub;
@@ -1439,8 +1449,14 @@ int resolve_model_weights(const ModelStore &store,
 		out.cls_pooler_bias = store.find_tensor("cls.pooler.bias");
 		out.cls_norm        = store.find_tensor("cls.norm.weight");
 		out.cls_norm_bias   = store.find_tensor("cls.norm.bias");
-		out.cls_output      = find_tensor_any(store, "", {"cls.output.weight", "cls.weight"});
-		out.cls_output_bias = find_tensor_any(store, "", {"cls.output.bias", "cls.bias"});
+		const TensorView *cls_out_exp = store.find_tensor("cls.output.weight");
+		const TensorView *cls_out_exp_b = store.find_tensor("cls.output.bias");
+		if (cls_out_exp && !out.cls_pooler) {
+			out.cls_pooler      = store.find_tensor("cls.weight");
+			out.cls_pooler_bias = store.find_tensor("cls.bias");
+		}
+		out.cls_output      = cls_out_exp ? cls_out_exp : store.find_tensor("cls.weight");
+		out.cls_output_bias = cls_out_exp ? cls_out_exp_b : store.find_tensor("cls.bias");
 		for (size_t di = 0u; di < cfg.encoder.st_dense_layers.size(); di++) {
 			const std::string p = "st_dense." + std::to_string(di) + ".";
 			out.st_dense_weights.push_back(store.find_tensor(p + "weight"));

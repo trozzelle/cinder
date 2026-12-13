@@ -461,7 +461,7 @@ int encoder_parse_hf_config(const JsonValue &root,
 	if (mtype == "gemma3_text" || mtype == "gemma3") {
 		bool use_bidir = false;
 		get_bool_any(tc, rt, "use_bidirectional_attention", use_bidir);
-		if (!use_bidir && !has_architecture_exact(root, "Gemma3TextModel")) {
+		if (!use_bidir) {
 			set_err(err, "causal Gemma 3 text generation is not supported in this encoder path; "
 				     "only bidirectional EmbeddingGemma checkpoints are enabled");
 			return -ENOTSUP;
@@ -479,7 +479,7 @@ int encoder_parse_hf_config(const JsonValue &root,
 		enc.has_pos_embd           = false;
 		enc.has_token_type_embd    = false;
 		enc.has_embd_norm          = false;
-		enc.swa_inclusive_half     = false;
+		enc.swa_inclusive_half     = true;
 		enc.default_pool           = EmbedPoolMode::Mean;
 		enc.normalize_embeddings   = true;
 		cfg.rope_neox              = true;
@@ -565,11 +565,17 @@ void encoder_discover_st_modules(const std::string &dir_path,
 	if (dir_path.empty())
 		return;
 
-	/* Detect Qwen3-Reranker / Qwen3-Embedding from directory name if config didn't tag it. */
+	/* Detect Qwen3-Reranker / Qwen3-Embedding from directory basename if config didn't tag it. */
 	if (cfg.arch == ArchKind::Qwen3 && cfg.encoder.task == ModelTask::Generation) {
-		if (contains_ci(dir_path, "reranker"))
+		std::string base = dir_path;
+		while (base.size() > 1u && base.back() == '/')
+			base.pop_back();
+		const size_t slash = base.find_last_of('/');
+		if (slash != std::string::npos)
+			base = base.substr(slash + 1u);
+		if (contains_ci(base, "reranker"))
 			cfg.encoder.task = ModelTask::CausalRerank;
-		else if (contains_ci(dir_path, "embedding")) {
+		else if (contains_ci(base, "embedding")) {
 			cfg.encoder.task                 = ModelTask::Embedding;
 			cfg.encoder.default_pool         = EmbedPoolMode::LastToken;
 			cfg.encoder.append_eos_for_embed = true;
@@ -592,6 +598,8 @@ void encoder_discover_st_modules(const std::string &dir_path,
 		}
 	}
 
+	/* Explicit modules.json governs whether a trailing Normalize step is active. */
+	cfg.encoder.normalize_embeddings = false;
 	cfg.encoder.st_dense_layers.clear();
 	uint32_t dense_idx = 0u;
 	for (const JsonValue &entry : mods.as_array()) {
@@ -710,8 +718,8 @@ uint32_t encoder_swa_radius(const ModelConfig &cfg, uint32_t layer)
 	if (w == 0u)
 		return 0u;
 	if (cfg.encoder.swa_inclusive_half)
-		return w / 2u; /* ModernBERT: |q - k| <= local_attention / 2 */
-	return (w > 0u) ? (w - 1u) : 0u; /* EmbeddingGemma: |q - k| < sliding_window */
+		return w / 2u; /* ModernBERT & EmbeddingGemma: |q - k| <= sliding_window / 2 */
+	return (w > 0u) ? (w - 1u) : 0u;
 }
 
 uint32_t encoder_output_dim(const ModelConfig &cfg)
@@ -842,7 +850,11 @@ int encoder_load_head_weights(const ModelStore &store,
 		const TensorView *norm_b = store.find_tensor("cls.norm.bias");
 		const TensorView *out_w  = store.find_tensor("cls.output.weight");
 		const TensorView *out_b  = store.find_tensor("cls.output.bias");
-		if (!out_w) {
+		if (out_w && !pool_w) {
+			/* llama.cpp GGUF cross-encoder convention: cls.{weight,bias} = pooler/dense, cls.output.* = out_proj. */
+			pool_w = store.find_tensor("cls.weight");
+			pool_b = store.find_tensor("cls.bias");
+		} else if (!out_w) {
 			out_w = store.find_tensor("cls.weight");
 			out_b = store.find_tensor("cls.bias");
 		}
@@ -1026,7 +1038,16 @@ int encode_embedding_sequence(const Tokenizer &tok,
 	}
 
 	if (cfg.encoder.append_eos_for_embed) {
-		const int32_t eos_tok = tok.eos_id();
+		int32_t eos_tok = -1;
+		{
+			std::vector<int32_t> eot = tok.encode("<|endoftext|>", /*add_bos=*/false, /*parse_special=*/true);
+			if (eot.size() == 1u && eot[0] >= 0)
+				eos_tok = eot[0];
+		}
+		if (eos_tok < 0 && tok.pad_id() >= 0)
+			eos_tok = tok.pad_id();
+		if (eos_tok < 0)
+			eos_tok = tok.eos_id();
 		const bool need_eos   = (eos_tok >= 0 && (body.empty() || body.back() != eos_tok));
 		const size_t overhead = need_eos ? 1u : 0u;
 		if (truncate && cap > overhead && body.size() > cap - overhead)
@@ -1153,14 +1174,13 @@ int encode_causal_rerank_prompt(const Tokenizer &tok,
 
 	const size_t budget = cap - fixed_min;
 	if (iq_ids.size() + doc_ids.size() > budget) {
-		const size_t iq_keep = std::max<size_t>(1u, budget / 2u);
-		if (iq_ids.size() <= iq_keep) {
-			doc_ids.resize(budget - iq_ids.size());
-		} else {
+		const size_t half = std::max<size_t>(1u, budget / 2u);
+		const size_t doc_keep = std::min(doc_ids.size(), budget - half);
+		const size_t iq_keep  = std::max(half, budget - doc_keep);
+		if (iq_ids.size() > iq_keep)
 			iq_ids.resize(iq_keep);
-			if (doc_ids.size() > budget - iq_ids.size())
-				doc_ids.resize(budget - iq_ids.size());
-		}
+		if (doc_ids.size() > budget - iq_ids.size())
+			doc_ids.resize(budget - iq_ids.size());
 	}
 
 	out_prefix_ids.reserve(hdr_ids.size() + iq_ids.size());

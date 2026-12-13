@@ -325,8 +325,8 @@ void test_encoder_hf_config_parsing()
 		CHECK(cfg.has_qk_norm, "gemma3 qk_norm");
 		CHECK_NEAR(cfg.encoder.embed_scale, std::sqrt(768.0f), 1e-4f, "gemma3 embed_scale = sqrt(d_model)");
 		CHECK_NEAR(cfg.encoder.attn_scale_override, 1.0f / std::sqrt(256.0f), 1e-6f, "gemma3 attn_scale_override");
-		CHECK(encoder_swa_radius(cfg, 0u) == 511u, "gemma3 layer 0 SWA radius = 511");
-		CHECK(encoder_swa_radius(cfg, 4u) == 511u, "gemma3 layer 4 SWA radius = 511");
+		CHECK(encoder_swa_radius(cfg, 0u) == 256u, "gemma3 layer 0 SWA radius = 256");
+		CHECK(encoder_swa_radius(cfg, 4u) == 256u, "gemma3 layer 4 SWA radius = 256");
 		CHECK(encoder_swa_radius(cfg, 5u) == 0u, "gemma3 layer 5 global");
 	}
 }
@@ -853,7 +853,7 @@ void write_embeddinggemma_dir(const std::string &dir)
 		"rms_norm_eps": 1e-6,
 		"rope_theta": 1000000.0,
 		"rope_local_base_freq": 10000.0,
-		"sliding_window": 3,
+		"sliding_window": 4,
 		"sliding_window_pattern": 2,
 		"query_pre_attn_scalar": 8.0
 	})";
@@ -1582,6 +1582,169 @@ void test_cpu_forward_oracles()
 	}
 }
 
+void test_round1_review_regressions()
+{
+	ScopedTempDir td("r1_reg");
+	std::string err;
+
+	/* M5: Causal Gemma3TextModel (without use_bidirectional_attention) is rejected */
+	{
+		JsonValue root;
+		CHECK(json_parse(R"({"model_type":"gemma3_text","architectures":["Gemma3TextModel"],"hidden_size":32,"num_hidden_layers":2,"num_attention_heads":4,"intermediate_size":64,"vocab_size":64,"max_position_embeddings":128})", root, &err) == 0, "parse causal gemma3");
+		ModelConfig cfg{};
+		CHECK(encoder_parse_hf_config(root, nullptr, cfg, &err) == -ENOTSUP, "causal gemma3_text rejected");
+	}
+
+	/* I4 & M5: nomic-bert, jina-bert-v2, and causal gemma3 GGUF rejected */
+	for (const char *bad_arch : {"nomic-bert", "jina-bert-v2"}) {
+		MiniGgufWriter w;
+		w.add_str("general.architecture", bad_arch);
+		w.add_u32(std::string(bad_arch) + ".block_count", 1u);
+		const std::string gp = td.path + "/" + bad_arch + ".gguf";
+		CHECK(w.write_file(gp), "write bad arch gguf");
+		GgufFile gf;
+		CHECK(gf.open(gp, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(gf.parse_model_config(cfg, &err) == -ENOTSUP, "unsupported encoder GGUF rejected");
+	}
+	{
+		MiniGgufWriter w;
+		w.add_str("general.architecture", "gemma3");
+		w.add_u32("gemma3.block_count", 1u);
+		w.add_bool("gemma3.attention.causal", true);
+		w.add_u32("gemma3.pooling_type", 1u);
+		const std::string gp = td.path + "/causal_gemma3.gguf";
+		CHECK(w.write_file(gp), "write causal gemma3 gguf");
+		GgufFile gf;
+		CHECK(gf.open(gp, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(gf.parse_model_config(cfg, &err) == -ENOTSUP, "causal gemma3 GGUF with pooling_type rejected");
+	}
+
+	/* I1 & I2: llama.cpp modern-bert GGUF (fused ffn_up 2*d_ff, rope.freq_base_swa, dense-first SWA, cls+cls.output) */
+	{
+		const uint32_t V = 32u, D = 16u, F = 32u;
+		MiniGgufWriter w;
+		w.add_str("general.architecture", "modern-bert");
+		w.add_u32("modern-bert.block_count", 3u);
+		w.add_u32("modern-bert.embedding_length", D);
+		w.add_u32("modern-bert.feed_forward_length", F);
+		w.add_u32("modern-bert.attention.head_count", 2u);
+		w.add_u32("modern-bert.context_length", 64u);
+		w.add_f32("modern-bert.attention.layer_norm_epsilon", 1e-5f);
+		w.add_f32("modern-bert.rope.freq_base", 160000.0f);
+		w.add_f32("modern-bert.rope.freq_base_swa", 10000.0f);
+		w.add_u32("modern-bert.attention.sliding_window", 128u);
+		w.add_u32("modern-bert.attention.global_attn_every_n_layers", 3u);
+		w.add_f32_tensor_vals("token_embd.weight", {D, V}, std::vector<float>(D * V, 0.01f));
+		w.add_f32_tensor_vals("token_embd_norm.weight", {D}, std::vector<float>(D, 1.0f));
+		for (uint32_t l = 0; l < 3u; l++) {
+			const std::string p = "blk." + std::to_string(l) + ".";
+			if (l > 0u)
+				w.add_f32_tensor_vals(p + "attn_norm.weight", {D}, std::vector<float>(D, 1.0f));
+			w.add_f32_tensor_vals(p + "attn_qkv.weight", {D, 3u * D}, std::vector<float>(D * 3u * D, 0.01f));
+			w.add_f32_tensor_vals(p + "attn_output.weight", {D, D}, std::vector<float>(D * D, 0.01f));
+			w.add_f32_tensor_vals(p + "ffn_norm.weight", {D}, std::vector<float>(D, 1.0f));
+			w.add_f32_tensor_vals(p + "ffn_up.weight", {D, 2u * F}, std::vector<float>(D * 2u * F, 0.01f));
+			w.add_f32_tensor_vals(p + "ffn_down.weight", {F, D}, std::vector<float>(F * D, 0.01f));
+		}
+		w.add_f32_tensor_vals("output_norm.weight", {D}, std::vector<float>(D, 1.0f));
+		w.add_f32_tensor_vals("cls.weight", {D, D}, std::vector<float>(D * D, 0.01f));
+		w.add_f32_tensor_vals("cls.norm.weight", {D}, std::vector<float>(D, 1.0f));
+		w.add_f32_tensor_vals("cls.output.weight", {D, 1u}, std::vector<float>(D, 0.01f));
+		const std::string gp = td.path + "/modern_bert.gguf";
+		CHECK(w.write_file(gp), "write modern-bert gguf");
+		std::unique_ptr<ModelStore> st;
+		CHECK(open_model_store(gp, st, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(st->parse_model_config(cfg, &err) == 0, err.c_str());
+		CHECK(cfg.arch == ArchKind::ModernBert, "modern-bert GGUF arch");
+		CHECK(encoder_swa_radius(cfg, 0u) == 0u && encoder_swa_radius(cfg, 1u) == 64u && encoder_swa_radius(cfg, 2u) == 64u,
+		      "modern-bert GGUF dense-first SWA");
+		CHECK(cfg.encoder.classifier_kind == ClassifierHeadKind::ModernBert,
+		      "modern-bert GGUF cls+cls.norm+cls.output -> ModernBert head");
+		ModelWeightManifest m{};
+		CHECK(resolve_model_weights(*st, cfg, {0u, 3u, true, true, {}}, m) == 0, "modern-bert GGUF manifest");
+		CHECK(m.layers[0].dense_ffn.gate_up != nullptr && m.cls_pooler != nullptr && m.cls_output != nullptr,
+		      "modern-bert GGUF fused ffn_up and cls_pooler resolved");
+		EncoderHeadWeights hw{};
+		CHECK(encoder_load_head_weights(*st, cfg, hw, &err) == 0, err.c_str());
+		CHECK(hw.cls_pooler.valid() && hw.cls_output.valid() && !hw.cls_norm_w.empty(),
+		      "modern-bert GGUF head weights loaded");
+	}
+
+	/* I3: llama.cpp phantom-space BERT GGUF tokenizer + I5: XLM-R GGUF framing */
+	{
+		MiniGgufWriter w;
+		w.add_str("tokenizer.ggml.model", "bert");
+		std::vector<std::string> vocab = {
+			"[PAD]", "[UNK]", "[CLS]", "[SEP]",
+			"\xE2\x96\x81hello", "\xE2\x96\x81play", "ing", "\xE2\x96\x81" "c", "\xE2\x96\x81o",
+			"\xE2\x96\x81\xCE\xB1", "\xE2\x96\x81\xD0\xBF", "\xE2\x96\x81\xC2\xBF"
+		};
+		w.add_str_arr("tokenizer.ggml.tokens", vocab);
+		w.add_u32("tokenizer.ggml.cls_token_id", 2u);
+		w.add_u32("tokenizer.ggml.sep_token_id", 3u);
+		w.add_u32("tokenizer.ggml.padding_token_id", 0u);
+		w.add_u32("tokenizer.ggml.unknown_token_id", 1u);
+		const std::string gp = td.path + "/bert_phantom.gguf";
+		CHECK(w.write_file(gp), "write phantom-space bert gguf");
+		GgufFile gf;
+		CHECK(gf.open(gp, &err) == 0, err.c_str());
+		Tokenizer ptok;
+		CHECK(ptok.load_from_gguf(gf, &err) == 0, err.c_str());
+		/* Tests I3 (phantom space) + I7 (Latin-Ext-A č/ő, Greek Α, Cyrillic П, ¿, U+200B removal) */
+		const auto ids = ptok.encode("Hello\xE2\x80\x8B Playing \xC4\x8D \xC5\x91 \xCE\x91 \xD0\x9F \xC2\xBF", false, false);
+		const std::vector<int32_t> expected = {4, 5, 6, 7, 8, 9, 10, 11};
+		CHECK(ids == expected, "phantom-space BERT GGUF + Unicode normalizer (I3 + I7)");
+	}
+
+	/* I6: Qwen3-Embedding appends <|endoftext|> (not <|im_end|>) */
+	{
+		const std::string qdir = td.path + "/q3_eot_tok";
+		CHECK(write_text(qdir + "/tokenizer.json", R"({
+			"version": "1.0",
+			"added_tokens": [
+				{"id": 0, "content": "<|endoftext|>", "special": true},
+				{"id": 1, "content": "<|im_end|>", "special": true}
+			],
+			"model": {"type": "BPE", "vocab": {"<|endoftext|>": 0, "<|im_end|>": 1, "a": 2}, "merges": []}
+		})"), "write q3 tok");
+		CHECK(write_text(qdir + "/tokenizer_config.json", R"({
+			"eos_token": "<|im_end|>",
+			"pad_token": "<|endoftext|>"
+		})"), "write q3 tc");
+		Tokenizer qtok;
+		CHECK(qtok.load_from_hf_json(qdir, &err) == 0, err.c_str());
+		ModelConfig qcfg{};
+		qcfg.arch = ArchKind::Qwen3;
+		qcfg.encoder.append_eos_for_embed = true;
+		std::vector<int32_t> ids, types;
+		CHECK(encode_embedding_sequence(qtok, qcfg, "a", 16u, ids, types, false) == 0, "q3 embed seq");
+		CHECK(ids.size() == 2u && ids[0] == 2 && ids[1] == 0,
+		      "I6: Qwen3-Embedding appends <|endoftext|> (id 0), not <|im_end|>");
+	}
+
+	/* M2 & M3: modules.json without Normalize sets normalize_embeddings=false; parent path 'embeddings/' ignored */
+	{
+		const std::string pdir = td.path + "/embeddings/Qwen3-8B";
+		CHECK(write_text(pdir + "/dummy.txt", "x"), "create parent embeddings/Qwen3-8B");
+		ModelConfig qcfg{};
+		qcfg.arch = ArchKind::Qwen3;
+		encoder_discover_st_modules(pdir, qcfg, nullptr);
+		CHECK(qcfg.encoder.task == ModelTask::Generation, "M3: parent folder name does not flip Qwen3 task");
+
+		const std::string mdir = td.path + "/no_norm_mod";
+		CHECK(write_text(mdir + "/modules.json", R"([{"idx":0,"name":"0","path":"","type":"sentence_transformers.models.Transformer"}])"),
+		      "write modules.json without Normalize");
+		ModelConfig bcfg{};
+		bcfg.arch = ArchKind::Bert;
+		bcfg.encoder.normalize_embeddings = true;
+		encoder_discover_st_modules(mdir, bcfg, nullptr);
+		CHECK(!bcfg.encoder.normalize_embeddings, "M2: modules.json without Normalize disables L2 normalization");
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -1591,6 +1754,7 @@ int main()
 	test_wordpiece_tokenizer_and_framing();
 	test_encoder_loaders_and_manifests();
 	test_cpu_forward_oracles();
+	test_round1_review_regressions();
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_encoder: %d failure(s)\n", g_failures);
 		return 1;

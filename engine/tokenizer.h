@@ -191,6 +191,7 @@ private:
 	bool    wp_lowercase_      = true;
 	bool    wp_strip_accents_  = true;
 	bool    wp_handle_chinese_ = true;
+	bool    wp_gguf_phantom_space_ = false;
 	std::string wp_prefix_     = "##";
 	uint32_t    wp_max_word_chars_ = 100u;
 	bool    is_gpt2_ = false;

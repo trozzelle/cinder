@@ -674,6 +674,8 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
+		if (cfg.is_bidirectional())
+			return -ENOTSUP;
 		if (!slice.experts_only) {
 			for (uint32_t l = layer_start; l < layer_end && l < cfg.n_layers; l++) {
 				if (cfg.qsa_compress_ratio(l) > 0u && cfg.layer_sliding_window(l) > 0u) {
@@ -768,10 +770,12 @@ public:
 				if (manifest.tied_lm_head && token_embd_.valid()) {
 					lm_head_ = token_embd_;
 					lm_head_.retain_buffers();
-				} else {
+				} else if (manifest.has_lm_head && manifest.lm_head) {
 					rc = upload_matrix_weight(*manifest.lm_head, lm_head_);
 					if (rc != 0)
 						goto fail;
+				} else {
+					lm_head_ = {};
 				}
 			}
 
@@ -1547,8 +1551,10 @@ public:
 				   bool last_token_only,
 				   float *logits_out) override
 	{
-		if (!has_head_ || !logits_out || n_tokens == 0u || !lm_head_.valid())
+		if (!has_head_ || !logits_out || n_tokens == 0u)
 			return -EINVAL;
+		if (!lm_head_.valid())
+			return -ENOTSUP;
 		if (!hc_head_.valid && output_norm_w_ == nil)
 			return -EINVAL;
 		if (scratch_tokens_ < n_tokens || hidden_buf_ == nil)

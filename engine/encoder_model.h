@@ -76,7 +76,7 @@ void encoder_reconcile_post_load(ModelConfig &cfg,
  * Symmetric bidirectional sliding-window radius for `layer`:
  *   - 0: full bidirectional attention [0, N)
  *   - > 0: query q attends to keys k with |q - k| <= radius
- *          (ModernBERT: local_attention / 2; EmbeddingGemma: sliding_window - 1).
+ *          (ModernBERT & EmbeddingGemma: sliding_window / 2).
  */
 uint32_t encoder_swa_radius(const ModelConfig &cfg, uint32_t layer);
 

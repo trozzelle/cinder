@@ -1282,6 +1282,20 @@ void hf_reconcile_model_config(
 	if (!find_tensor)
 		return;
 	const bool has_output_weight = (find_tensor("output.weight") != nullptr);
+	const TensorView *cls_out = find_tensor("cls.output.weight");
+	const uint32_t cls_num_labels =
+		(cls_out && cls_out->ndims >= 2u && cls_out->dims[1] <= std::numeric_limits<uint32_t>::max())
+			? static_cast<uint32_t>(cls_out->dims[1])
+			: 0u;
+	encoder_reconcile_post_load(cfg,
+				    has_output_weight,
+				    find_tensor("cls.pooler.weight") != nullptr,
+				    find_tensor("cls.norm.weight") != nullptr,
+				    cls_out != nullptr,
+				    cls_num_labels,
+				    find_tensor("position_embd.weight") != nullptr,
+				    find_tensor("token_type_embd.weight") != nullptr,
+				    find_tensor("token_embd_norm.weight") != nullptr);
 	if (!has_output_weight && !cfg.is_encoder_only())
 		cfg.tied_embeddings = true;
 	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
@@ -1319,20 +1333,7 @@ void hf_reconcile_model_config(
 		if (pt && pt->ndims >= 2u && pt->dims[0] <= std::numeric_limits<uint32_t>::max())
 			cfg.ple_head_dim = static_cast<uint32_t>(pt->dims[0]);
 	}
-	const TensorView *cls_out = find_tensor("cls.output.weight");
-	const uint32_t cls_num_labels =
-		(cls_out && cls_out->ndims >= 2u && cls_out->dims[1] <= std::numeric_limits<uint32_t>::max())
-			? static_cast<uint32_t>(cls_out->dims[1])
-			: 0u;
-	encoder_reconcile_post_load(cfg,
-				    has_output_weight,
-				    find_tensor("cls.pooler.weight") != nullptr,
-				    find_tensor("cls.norm.weight") != nullptr,
-				    cls_out != nullptr,
-				    cls_num_labels,
-				    find_tensor("position_embd.weight") != nullptr,
-				    find_tensor("token_type_embd.weight") != nullptr,
-				    find_tensor("token_embd_norm.weight") != nullptr);
+	/* encoder_reconcile_post_load already ran before tied_embeddings reconciliation above. */
 }
 
 } /* namespace cinder */
