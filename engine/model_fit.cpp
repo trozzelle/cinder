@@ -585,6 +585,8 @@ void describe_mtp_drafter(const ModelStore &store, const ModelConfig &cfg, FitRe
 	const std::string &block_pfx = blk_has_attn ? blk_pfx : nextn_pfx;
 	uint64_t weights = 0u;
 	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+		if (is_vision_canonical_name(name))
+			return;
 		if (name.compare(0u, block_pfx.size(), block_pfx) == 0 || name.compare(0u, 6u, "nextn.") == 0 ||
 		    name.compare(0u, 4u, "mtp.") == 0 || name == "token_embd.weight" || name == "output.weight" ||
 		    name == "output_norm.weight") {
@@ -835,6 +837,8 @@ int inspect_model_footprint_store(const ModelStore &store,
 	std::map<std::string, uint64_t> format_bytes;
 
 	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+		if (is_vision_canonical_name(name))
+			return; /* text-decoder accounting only */
 		const uint64_t tb = tv.total_nbytes();
 		total_bytes += tb;
 		const WeightBundle wb = weight_bundle_from_tensor_view(tv);

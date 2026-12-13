@@ -92,6 +92,8 @@ public:
 	/* Populate ModelConfig from GGUF metadata + tensor shape inspection. */
 	int parse_model_config(ModelConfig &out, std::string *err = nullptr) const override;
 
+	bool has_vision_weights() const override;
+	int  parse_vision_config(VisionConfig &out, std::string *err = nullptr) const override;
 	int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override;
 
 	int materialize_tensor(const TensorView &tv,
@@ -126,6 +128,8 @@ private:
 			      bool load_metadata,
 			      std::string *err);
 	int link_scale_companions(std::string *err);
+	void register_vision_aliases();
+	bool has_vision_weights_ = false;
 };
 
 } /* namespace cinder */

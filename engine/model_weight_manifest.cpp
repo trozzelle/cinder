@@ -1131,6 +1131,8 @@ int resolve_model_weights(const ModelStore &store,
 			uint32_t max_shard_id = 0u;
 			bool     bad_shard_name = false;
 			store.for_each_tensor([&](const std::string &name, const TensorView &) {
+				if (is_vision_canonical_name(name))
+					return;
 				if (name.size() <= kShardPfx.size() + kShardSuf.size() ||
 				    name.compare(0u, kShardPfx.size(), kShardPfx) != 0 ||
 				    name.compare(name.size() - kShardSuf.size(), kShardSuf.size(), kShardSuf) != 0)

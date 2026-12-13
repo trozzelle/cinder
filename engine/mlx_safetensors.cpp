@@ -66,6 +66,7 @@ void MlxSafetensorsStore::close()
 {
 	archive_.close();
 	recipes_.clear();
+	has_vision_ = false;
 	recipe_index_.clear();
 }
 
@@ -642,9 +643,19 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		rec.transform   = TransformKind::Direct;
 		rec.view.format = WeightFormat::GgmlBlock;
 		rec.view.type   = gt;
-		rec.view.ndims  = static_cast<uint32_t>(std::min<size_t>(rt.shape.size(), 4u));
-		for (uint32_t i = 0; i < rec.view.ndims; i++)
-			rec.view.dims[i] = rt.shape[rec.view.ndims - 1u - i];
+		if (canon == "vision.patch_embed.weight" && rt.shape.size() > 2u) {
+			/* Conv patch kernel [out, in, (t,) kh, kw] -> 2D [in_flat, out]. */
+			uint64_t in_flat = 1u;
+			for (size_t i = 1u; i < rt.shape.size(); i++)
+				in_flat *= rt.shape[i];
+			rec.view.ndims   = 2u;
+			rec.view.dims[0] = in_flat;
+			rec.view.dims[1] = rt.shape[0];
+		} else {
+			rec.view.ndims = static_cast<uint32_t>(std::min<size_t>(rt.shape.size(), 4u));
+			for (uint32_t i = 0u; i < rec.view.ndims; i++)
+				rec.view.dims[i] = rt.shape[rec.view.ndims - 1u - i];
+		}
 		rec.view.data   = rt.data;
 		rec.view.nbytes = rt.nbytes;
 		rec.view.bundle = weight_bundle_from_tensor_view(rec.view);
@@ -653,8 +664,6 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 
 	for (const auto &kv : raw_tensors) {
 		const std::string &raw_name = kv.first;
-		if (hf_is_vision_key(raw_name))
-			continue;
 		if (ends_with(raw_name, ".scales") || ends_with(raw_name, ".biases"))
 			continue;
 
@@ -663,8 +672,13 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		int32_t exp_idx = -1;
 		std::string exp_kind;
 		uint32_t exp_layer = 0;
-		if (!hf_map_to_canonical(stripped, cfg, canon, &exp_idx, &exp_kind, &exp_layer))
+		if (hf_is_vision_key(raw_name)) {
+			if (!hf_map_vision_tensor_name(raw_name, canon))
+				continue;
+			has_vision_ = true;
+		} else if (!hf_map_to_canonical(stripped, cfg, canon, &exp_idx, &exp_kind, &exp_layer)) {
 			continue;
+		}
 
 		TensorRecipe rec;
 		int rc = build_single_recipe(raw_name, canon, kv.second, rec);
@@ -831,6 +845,19 @@ int MlxSafetensorsStore::parse_model_config(ModelConfig &out, std::string *err) 
 	}
 	out = archive_.config();
 	return 0;
+}
+
+int MlxSafetensorsStore::parse_vision_config(VisionConfig &out, std::string *err) const
+{
+	if (!is_open()) {
+		set_err(err, "MlxSafetensorsStore is not open");
+		return -EINVAL;
+	}
+	if (!has_vision_) {
+		set_err(err, "model store does not contain a vision encoder");
+		return -ENOTSUP;
+	}
+	return hf_parse_vision_config(archive_.dir_path(), archive_.config_json(), out, err);
 }
 
 int MlxSafetensorsStore::load_tokenizer(Tokenizer &tok, std::string *err) const
