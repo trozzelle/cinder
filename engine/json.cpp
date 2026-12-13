@@ -349,6 +349,8 @@ void stringify_into(std::string &out, const JsonValue &v)
 		if (!std::isfinite(d)) {
 			out.append("null");
 		} else {
+			if (d == 0.0)
+				d = 0.0; /* normalize -0.0 so compact round-trip is byte-identical */
 			char buf[64];
 			std::snprintf(buf, sizeof(buf), "%.17g", d);
 			out.append(buf);

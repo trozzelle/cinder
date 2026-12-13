@@ -57,6 +57,10 @@ struct ServerOptions {
 	uint32_t        max_queue               = 16u;
 	ReasoningFormat reasoning_format        = ReasoningFormat::Auto;
 	bool            default_enable_thinking = true;
+	int32_t thinking_token_budget =
+		-1; /* -1 = unlimited, 0 = forbid/close immediately (--thinking-token-budget) */
+	bool strict_thinking =
+		false; /* forbid <think> when thinking is disabled (--strict-thinking) */
 	std::string     scope_dir;
 	std::string     cors_origin; /* empty = loopback browser origins only; "*" or comma-separated http(s) origins */
 	std::string     api_key;     /* optional shared secret for Authorization: Bearer / X-Api-Key */

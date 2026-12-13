@@ -140,6 +140,21 @@ inline bool parse_f32(const char *s, float &out)
 	return true;
 }
 
+inline bool parse_i32(const char *s, int32_t &out)
+{
+	if (!s || *s == '\0')
+		return false;
+	if (s[0] != '-' && !std::isdigit(static_cast<unsigned char>(s[0])))
+		return false;
+	char *end = nullptr;
+	errno = 0;
+	long v = std::strtol(s, &end, 10);
+	if (errno != 0 || end == s || *end != '\0' || v < INT32_MIN || v > INT32_MAX)
+		return false;
+	out = static_cast<int32_t>(v);
+	return true;
+}
+
 inline void apply_engine_env_defaults(EngineOptions &opts)
 {
 	if (const char *env_hip = std::getenv("CINDER_HIP_LIB"); env_hip && env_hip[0] != '\0')
@@ -579,6 +594,115 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		const char *v = require_arg("--chat-template-file");
 		if (!v) return -1;
 		opts.chat_template_file = v;
+		return 1;
+	}
+	if (arg == "--min-p") {
+		const char *v = require_arg("--min-p");
+		if (!v || !parse_f32(v, opts.min_p) || opts.min_p < 0.0f || opts.min_p > 1.0f) {
+			std::fprintf(stderr, "Error: invalid --min-p (must be in [0.0, 1.0])\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--typical-p") {
+		const char *v = require_arg("--typical-p");
+		if (!v || !parse_f32(v, opts.typical_p) || opts.typical_p <= 0.0f ||
+		    opts.typical_p > 1.0f) {
+			std::fprintf(stderr,
+			             "Error: invalid --typical-p (must be in (0.0, 1.0])\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--repeat-penalty") {
+		const char *v = require_arg("--repeat-penalty");
+		if (!v || !parse_f32(v, opts.repeat_penalty) || opts.repeat_penalty <= 0.0f ||
+		    opts.repeat_penalty > 10.0f) {
+			std::fprintf(stderr,
+			             "Error: invalid --repeat-penalty (must be in (0.0, 10.0])\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--repeat-last-n") {
+		const char *v = require_arg("--repeat-last-n");
+		if (!v || !parse_i32(v, opts.repeat_last_n) || opts.repeat_last_n < -1 ||
+		    opts.repeat_last_n > 4096) {
+			std::fprintf(stderr,
+			             "Error: invalid --repeat-last-n (must be -1 or in 0..4096)\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--xtc-probability") {
+		const char *v = require_arg("--xtc-probability");
+		if (!v || !parse_f32(v, opts.xtc_probability) || opts.xtc_probability < 0.0f ||
+		    opts.xtc_probability > 1.0f) {
+			std::fprintf(stderr,
+			             "Error: invalid --xtc-probability (must be in [0.0, 1.0])\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--xtc-threshold") {
+		const char *v = require_arg("--xtc-threshold");
+		if (!v || !parse_f32(v, opts.xtc_threshold) || opts.xtc_threshold < 0.0f ||
+		    opts.xtc_threshold > 0.5f) {
+			std::fprintf(stderr,
+			             "Error: invalid --xtc-threshold (must be in [0.0, 0.5])\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--dry-multiplier") {
+		const char *v = require_arg("--dry-multiplier");
+		if (!v || !parse_f32(v, opts.dry_multiplier) || opts.dry_multiplier < 0.0f ||
+		    opts.dry_multiplier > 10.0f) {
+			std::fprintf(stderr,
+			             "Error: invalid --dry-multiplier (must be in [0.0, 10.0])\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--dry-base") {
+		const char *v = require_arg("--dry-base");
+		if (!v || !parse_f32(v, opts.dry_base) || opts.dry_base < 1.0f ||
+		    opts.dry_base > 10.0f) {
+			std::fprintf(stderr,
+			             "Error: invalid --dry-base (must be in [1.0, 10.0])\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--dry-allowed-length") {
+		const char *v = require_arg("--dry-allowed-length");
+		if (!v || !parse_u32(v, opts.dry_allowed_length) || opts.dry_allowed_length < 1u ||
+		    opts.dry_allowed_length > 256u) {
+			std::fprintf(stderr,
+			             "Error: invalid --dry-allowed-length (must be in 1..256)\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--dry-penalty-last-n") {
+		const char *v = require_arg("--dry-penalty-last-n");
+		if (!v || !parse_i32(v, opts.dry_penalty_last_n) || opts.dry_penalty_last_n < -1 ||
+		    opts.dry_penalty_last_n > 4096) {
+			std::fprintf(
+				stderr,
+				"Error: invalid --dry-penalty-last-n (must be -1 or in 0..4096)\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--dry-sequence-breaker") {
+		const char *v = require_arg("--dry-sequence-breaker");
+		if (!v || v[0] == '\0' || std::strlen(v) > 64u ||
+		    opts.dry_sequence_breakers.size() >= 64u) {
+			std::fprintf(stderr, "Error: invalid --dry-sequence-breaker\n");
+			return -1;
+		}
+		opts.dry_sequence_breakers.emplace_back(v);
 		return 1;
 	}
 	return 0;

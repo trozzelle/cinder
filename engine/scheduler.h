@@ -155,6 +155,17 @@ struct EngineOptions {
 	float       top_p         = 0.95f;
 	uint32_t    top_k         = 40;
 	uint64_t    seed          = 42;
+	float min_p = 0.0f;               /* 0 = disabled */
+	float typical_p = 1.0f;           /* 1 = disabled */
+	float repeat_penalty = 1.0f;      /* 1 = disabled */
+	int32_t repeat_last_n = 64;       /* -1 = full window (capped at 4096), 0 = disabled */
+	float xtc_probability = 0.0f;     /* 0 = disabled */
+	float xtc_threshold = 0.1f;       /* [0, 0.5] */
+	float dry_multiplier = 0.0f;      /* 0 = disabled */
+	float dry_base = 1.75f;           /* >= 1 */
+	uint32_t dry_allowed_length = 2u; /* >= 1 */
+	int32_t dry_penalty_last_n = -1;  /* -1 = full window (capped at 4096), 0 = disabled */
+	std::vector<std::string> dry_sequence_breakers;
 	bool        wire_f32      = false; /* false = compact FP16 over TB5 */
 	bool        force_staged  = false; /* MACRDNA_METAL_FLAG_FORCE_STAGED A/B */
 	bool        dump_logits   = false;
@@ -256,6 +267,18 @@ struct GenerateRequest {
 	int32_t  top_k          = -1;
 	uint64_t seed           = 0u;
 	bool     has_seed       = false;
+	float min_p = -1.0f;                      /* negative = EngineOptions default */
+	float typical_p = -1.0f;                  /* negative = EngineOptions default */
+	float repeat_penalty = -1.0f;             /* negative = EngineOptions default */
+	int32_t repeat_last_n = -2;               /* -2 = EngineOptions default */
+	float xtc_probability = -1.0f;            /* negative = EngineOptions default */
+	float xtc_threshold = -1.0f;              /* negative = EngineOptions default */
+	float dry_multiplier = -1.0f;             /* negative = EngineOptions default */
+	float dry_base = -1.0f;                   /* negative = EngineOptions default */
+	uint32_t dry_allowed_length = UINT32_MAX; /* UINT32_MAX = EngineOptions default */
+	int32_t dry_penalty_last_n = -2;          /* -2 = EngineOptions default */
+	std::vector<std::string> dry_sequence_breakers;
+	bool has_dry_sequence_breakers = false;
 
 	/*
 	 * OpenAI sampling parity. frequency_penalty / presence_penalty (each in [-2, 2]) subtract
