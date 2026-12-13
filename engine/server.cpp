@@ -1408,25 +1408,39 @@ JsonValue completion_logprobs_json(const Tokenizer &tok, const std::vector<Token
 }
 
 constexpr size_t kMaxEmbeddingInputs = 64u;
+constexpr size_t kMaxRerankDocs      = 1024u;
 
 /*
  * POST /v1/embeddings `input`: a string, an array of strings, an array of token ids (one input) or an array
  * of token-id arrays; at most 64 inputs, none empty, every token id inside the vocabulary.
+ * String inputs are framed via encode_embedding_sequence() (preserving model special tokens and segment IDs);
+ * pre-tokenized integer-array inputs are passed through verbatim.
  */
-int parse_embedding_input(const JsonValue &in, const Tokenizer &tok, uint32_t vocab,
-			  std::vector<std::vector<int32_t>> &out, std::string &err)
+int parse_embedding_input(const JsonValue &in,
+			  const Tokenizer &tok,
+			  const ModelConfig &cfg,
+			  uint32_t max_len,
+			  uint32_t vocab,
+			  std::vector<std::vector<int32_t>> &out,
+			  std::vector<std::vector<int32_t>> &out_type_ids,
+			  std::string &err)
 {
 	out.clear();
+	out_type_ids.clear();
 	auto add_text = [&](const std::string &s) -> bool {
 		if (s.empty()) {
 			err = "'input' must not contain an empty string";
 			return false;
 		}
-		out.push_back(tok.encode(s, false));
-		if (out.back().empty()) {
+		std::vector<int32_t> ids;
+		std::vector<int32_t> tids;
+		if (encode_embedding_sequence(tok, cfg, s, max_len, ids, tids, /*truncate=*/false) != 0 ||
+		    ids.empty()) {
 			err = "'input' text tokenized to an empty sequence";
 			return false;
 		}
+		out.push_back(std::move(ids));
+		out_type_ids.push_back(std::move(tids));
 		return true;
 	};
 	auto add_ids = [&](const JsonValue::Array &arr) -> bool {
@@ -1450,6 +1464,7 @@ int parse_embedding_input(const JsonValue &in, const Tokenizer &tok, uint32_t vo
 			ids.push_back(static_cast<int32_t>(v));
 		}
 		out.push_back(std::move(ids));
+		out_type_ids.emplace_back();
 		return true;
 	};
 	const char *kShape = "'input' must be a string, an array of strings, an array of token ids or an array of token id arrays";
@@ -1873,6 +1888,19 @@ void CinderServer::fail_pending_embed_jobs(std::deque<std::shared_ptr<EmbedJob>>
 	jobs.clear();
 }
 
+void CinderServer::fail_pending_rerank_jobs(std::deque<std::shared_ptr<RerankJob>> &jobs,
+					    const char *err_msg) const
+{
+	for (auto &j : jobs) {
+		std::lock_guard<std::mutex> jlk(j->mu);
+		j->rc   = -ECANCELED;
+		j->err  = err_msg ? err_msg : "request cancelled";
+		j->done = true;
+		j->cv.notify_all();
+	}
+	jobs.clear();
+}
+
 void CinderServer::fail_pending_exclusive_tasks(std::deque<std::shared_ptr<ExclusiveTask>> &tasks,
 						const char *err_msg) const
 {
@@ -1923,17 +1951,20 @@ void CinderServer::stop()
 		engine_.cancel_all_batch_requests();
 	std::deque<std::shared_ptr<PendingJob>>    drained_queue;
 	std::deque<std::shared_ptr<EmbedJob>>      drained_embeds;
+	std::deque<std::shared_ptr<RerankJob>>     drained_reranks;
 	std::deque<std::shared_ptr<ExclusiveTask>> drained_exclusive;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
 		drained_queue.swap(queue_);
 		drained_embeds.swap(embed_queue_);
+		drained_reranks.swap(rerank_queue_);
 		drained_exclusive.swap(exclusive_queue_);
 		if (exclusive_lease_task_)
 			drained_exclusive.push_back(std::move(exclusive_lease_task_));
 	}
 	fail_pending_jobs(drained_queue, "server shutting down");
 	fail_pending_embed_jobs(drained_embeds, "server shutting down");
+	fail_pending_rerank_jobs(drained_reranks, "server shutting down");
 	fail_pending_exclusive_tasks(drained_exclusive, "server shutting down");
 	queue_cv_.notify_all();
 
@@ -2083,7 +2114,8 @@ int CinderServer::request_memory_release(std::string &msg)
 		/* Ready. A request that holds a lease but has queued nothing and generates nothing is finishing its
 		 * response (or was just admitted): it drops the lease in moments, so give it a grace period. A multi-step
 		 * Scope job holds no lease between its engine steps, yet releasing would cancel it: it counts as work. */
-		const bool working = !queue_.empty() || !embed_queue_.empty() || !exclusive_queue_.empty() ||
+		const bool working = !queue_.empty() || !embed_queue_.empty() || !rerank_queue_.empty() ||
+				     !exclusive_queue_.empty() ||
 				     exclusive_lease_task_ != nullptr || exclusive_lease_active_ ||
 				     (engine_leases_ > 0u && active_requests_.load(std::memory_order_relaxed) > 0u) ||
 				     (scope_server_ && scope_server_->has_active_job());
@@ -2125,7 +2157,8 @@ int CinderServer::request_memory_release(std::string &msg)
  */
 bool CinderServer::begin_engine_release_locked(bool engine_idle)
 {
-	const bool quiet = engine_idle && queue_.empty() && embed_queue_.empty() && exclusive_queue_.empty() &&
+	const bool quiet = engine_idle && queue_.empty() && embed_queue_.empty() && rerank_queue_.empty() &&
+			   exclusive_queue_.empty() &&
 			   !exclusive_lease_task_ && !exclusive_lease_active_ && engine_leases_ == 0u &&
 			   !(scope_server_ && scope_server_->has_active_job());
 	bool release = false;
@@ -2197,6 +2230,7 @@ int CinderServer::init_engine_and_scope(std::string *err)
 		meta.architecture = engine_.config().arch_name.empty()
 		                            ? fit_arch_name(engine_.config().arch)
 		                            : engine_.config().arch_name;
+		meta.task = model_task_name(engine_.model_task());
 		meta.reasoning = reasoning_enabled_for_model();
 		std::lock_guard<std::mutex> mlk(meta_mu_);
 		model_meta_ = std::move(meta);
@@ -2330,8 +2364,10 @@ void CinderServer::worker_loop()
 	for (;;) {
 		std::deque<std::shared_ptr<PendingJob>> newly_queued;
 		std::deque<std::shared_ptr<PendingJob>> cancelled_queued;
-		std::deque<std::shared_ptr<EmbedJob>>   cancelled_embeds;
-		std::shared_ptr<EmbedJob>               embed_job;
+		std::deque<std::shared_ptr<EmbedJob>>      cancelled_embeds;
+		std::shared_ptr<EmbedJob>                  embed_job;
+		std::deque<std::shared_ptr<RerankJob>>     cancelled_reranks;
+		std::shared_ptr<RerankJob>                 rerank_job;
 		std::deque<std::shared_ptr<ExclusiveTask>> cancelled_exclusive;
 		std::shared_ptr<ExclusiveTask>             exclusive_task;
 		bool has_external_waiters = false;
@@ -2344,11 +2380,12 @@ void CinderServer::worker_loop()
 					      : 0u;
 		{
 			std::unique_lock<std::mutex> lk(queue_mu_);
-			if (!more_work && queue_.empty() && embed_queue_.empty() && exclusive_queue_.empty() &&
+			if (!more_work && queue_.empty() && embed_queue_.empty() && rerank_queue_.empty() &&
+			    exclusive_queue_.empty() &&
 			    !exclusive_lease_task_ && !release_requested_ && !stop_requested_.load(std::memory_order_acquire)) {
 				const auto woken = [&]() {
 					return stop_requested_.load(std::memory_order_acquire) ||
-					       !queue_.empty() || !embed_queue_.empty() ||
+					       !queue_.empty() || !embed_queue_.empty() || !rerank_queue_.empty() ||
 					       !exclusive_queue_.empty() || exclusive_lease_task_ != nullptr ||
 					       release_requested_;
 				};
@@ -2367,6 +2404,7 @@ void CinderServer::worker_loop()
 				engine_.cancel_all_batch_requests();
 				cancelled_queued.swap(queue_);
 				cancelled_embeds.swap(embed_queue_);
+				cancelled_reranks.swap(rerank_queue_);
 				cancelled_exclusive.swap(exclusive_queue_);
 				if (exclusive_lease_task_)
 					cancelled_exclusive.push_back(std::move(exclusive_lease_task_));
@@ -2394,6 +2432,14 @@ void CinderServer::worker_loop()
 						++eit;
 					}
 				}
+				for (auto rit = rerank_queue_.begin(); rit != rerank_queue_.end();) {
+					if ((*rit)->cancel_flag.load(std::memory_order_relaxed)) {
+						cancelled_reranks.push_back(*rit);
+						rit = rerank_queue_.erase(rit);
+					} else {
+						++rit;
+					}
+				}
 				for (auto xit = exclusive_queue_.begin(); xit != exclusive_queue_.end();) {
 					if ((*xit)->cancel_flag &&
 					    (*xit)->cancel_flag->load(std::memory_order_relaxed)) {
@@ -2409,19 +2455,22 @@ void CinderServer::worker_loop()
 				}
 				/* An exclusive lease drains queued generation/embedding/lookup rounds, then holds the engine. */
 				if (exclusive_lease_task_ && queue_.empty() && embed_queue_.empty() &&
-				    exclusive_queue_.empty()) {
+				    rerank_queue_.empty() && exclusive_queue_.empty()) {
 					free_slots = 0u;
 					if (engine_idle)
 						exclusive_task = std::move(exclusive_lease_task_);
-				} else if ((!embed_queue_.empty() || !exclusive_queue_.empty()) && !generation_turn) {
-					/* An embedding needs the engine to itself: admit nothing new while one waits, and run it
-					 * as soon as the requests already in flight have drained. After each embedding the next
-					 * round belongs to generation, so a flood of embeddings cannot starve chat requests. */
+				} else if ((!embed_queue_.empty() || !rerank_queue_.empty() || !exclusive_queue_.empty()) && !generation_turn) {
+					/* Embeddings and rerank batches need the engine to themselves: admit nothing new while
+					 * one waits, and run it as soon as active generation slots drain. After each round the
+					 * next turn belongs to generation, so chat requests cannot be starved. */
 					free_slots = 0u;
 					if (engine_idle) {
 						if (!embed_queue_.empty()) {
 							embed_job = std::move(embed_queue_.front());
 							embed_queue_.pop_front();
+						} else if (!rerank_queue_.empty()) {
+							rerank_job = std::move(rerank_queue_.front());
+							rerank_queue_.pop_front();
 						} else if (!exclusive_queue_.empty()) {
 							exclusive_task = std::move(exclusive_queue_.front());
 							exclusive_queue_.pop_front();
@@ -2437,7 +2486,7 @@ void CinderServer::worker_loop()
 				}
 				has_external_waiters = !queue_.empty();
 				release_engine = begin_engine_release_locked(
-					engine_idle && newly_queued.empty() && !embed_job && !exclusive_task);
+					engine_idle && newly_queued.empty() && !embed_job && !rerank_job && !exclusive_task);
 			}
 		}
 
@@ -2449,12 +2498,22 @@ void CinderServer::worker_loop()
 					stop_requested_.load(std::memory_order_acquire)
 						? "server shutting down"
 						: "request cancelled while queued");
+		fail_pending_rerank_jobs(cancelled_reranks,
+					 stop_requested_.load(std::memory_order_acquire)
+						 ? "server shutting down"
+						 : "request cancelled while queued");
 		fail_pending_exclusive_tasks(cancelled_exclusive,
 					     stop_requested_.load(std::memory_order_acquire)
 						     ? "server shutting down"
 						     : "task cancelled while queued");
 		if (embed_job) {
 			run_embed_job(embed_job);
+			touch_activity();
+			generation_turn = true;
+			continue;
+		}
+		if (rerank_job) {
+			run_rerank_job(rerank_job);
 			touch_activity();
 			generation_turn = true;
 			continue;
@@ -2706,6 +2765,7 @@ std::string CinderServer::format_models_json() const
 					static_cast<int64_t>(model_meta_.max_model_len);
 				m["architecture"] = model_meta_.architecture;
 				m["reasoning"] = model_meta_.reasoning;
+				m["task"] = model_meta_.task;
 			}
 		}
 		data.push_back(std::move(m));
@@ -2725,7 +2785,7 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	size_t queued = 0u;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
-		queued = queue_.size() + embed_queue_.size() + exclusive_queue_.size() +
+		queued = queue_.size() + embed_queue_.size() + rerank_queue_.size() + exclusive_queue_.size() +
 			 (exclusive_lease_task_ ? 1u : 0u);
 	}
 
@@ -2832,7 +2892,7 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	size_t queued = 0u;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
-		queued = queue_.size() + embed_queue_.size() + exclusive_queue_.size() +
+		queued = queue_.size() + embed_queue_.size() + rerank_queue_.size() + exclusive_queue_.size() +
 			 (exclusive_lease_task_ ? 1u : 0u);
 	}
 	PrefixCacheStats pcs{};
@@ -2903,7 +2963,9 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	   << "# TYPE cinder_serve_tool_calls_total counter\n"
 	   << "cinder_serve_tool_calls_total " << tool_calls_total_.load(std::memory_order_relaxed) << "\n"
 	   << "# TYPE cinder_serve_embedding_requests_total counter\n"
-	   << "cinder_serve_embedding_requests_total " << embedding_requests_total_.load(std::memory_order_relaxed) << "\n";
+	   << "cinder_serve_embedding_requests_total " << embedding_requests_total_.load(std::memory_order_relaxed) << "\n"
+	   << "# TYPE cinder_serve_rerank_requests_total counter\n"
+	   << "cinder_serve_rerank_requests_total " << rerank_requests_total_.load(std::memory_order_relaxed) << "\n";
 	return ss.str();
 }
 
@@ -3151,6 +3213,12 @@ void CinderServer::handle_connection(int fd)
 		if (!require_method("POST"))
 			return;
 		handle_embeddings(fd, req.body);
+		return;
+	}
+	if (req.path == "/v1/rerank" || req.path == "/rerank") {
+		if (!require_method("POST"))
+			return;
+		handle_rerank(fd, req.body);
 		return;
 	}
 	if (req.path == "/v1/messages") {
@@ -3563,7 +3631,10 @@ void CinderServer::run_embed_job(const std::shared_ptr<EmbedJob> &job)
 			break;
 		}
 		std::string ierr;
-		rc = engine_.embed_sequence(job->inputs[i], job->pool, /*l2_normalize=*/true, job->out[i], &ierr);
+		const std::vector<int32_t> *tids = (i < job->token_type_ids.size() && !job->token_type_ids[i].empty())
+							   ? &job->token_type_ids[i]
+							   : nullptr;
+		rc = engine_.embed_sequence(job->inputs[i], job->pool, job->l2_normalize, job->out[i], &ierr, tids);
 		if (rc != 0) {
 			err = ierr.empty() ? "embedding failed" : ierr;
 			break;
@@ -3573,6 +3644,74 @@ void CinderServer::run_embed_job(const std::shared_ptr<EmbedJob> &job)
 	if (rc == 0)
 		prompt_tokens_total_.fetch_add(tokens, std::memory_order_relaxed);
 	/* Idle again before the client is released: a status poll right after the response must not see a stale 1. */
+	active_requests_.store(0u, std::memory_order_relaxed);
+	{
+		std::lock_guard<std::mutex> lk(job->mu);
+		job->rc   = rc;
+		job->err  = err;
+		job->done = true;
+	}
+	job->cv.notify_all();
+}
+
+int CinderServer::enqueue_rerank_and_wait(int fd,
+					  const std::shared_ptr<RerankJob> &job,
+					  std::string &reject_msg)
+{
+	{
+		std::lock_guard<std::mutex> lk(queue_mu_);
+		if (stop_requested_.load(std::memory_order_acquire) ||
+		    phase_.load(std::memory_order_acquire) != Phase::Ready) {
+			reject_msg = "server shutting down";
+			return 503;
+		}
+		if (exclusive_lease_active_) {
+			reject_msg = exclusive_pause_reason_.empty()
+					     ? "server is paused for an exclusive scope job"
+					     : exclusive_pause_reason_;
+			return 503;
+		}
+		if (rerank_queue_.size() >= opts_.max_queue) {
+			reject_msg = "inference queue full";
+			return 503;
+		}
+		rerank_queue_.push_back(job);
+	}
+	queue_cv_.notify_one();
+
+	for (;;) {
+		{
+			std::unique_lock<std::mutex> jlk(job->mu);
+			if (!job->done)
+				job->cv.wait_for(jlk, std::chrono::milliseconds(25), [&]() { return job->done; });
+			if (job->done)
+				break;
+		}
+		if (!job->cancel_flag.load(std::memory_order_relaxed) && peer_disconnected(fd)) {
+			job->cancel_flag.store(true, std::memory_order_relaxed);
+			queue_cv_.notify_one();
+		}
+	}
+	return 0;
+}
+
+void CinderServer::run_rerank_job(const std::shared_ptr<RerankJob> &job)
+{
+	rerank_requests_total_.fetch_add(1u, std::memory_order_relaxed);
+	active_requests_.store(1u, std::memory_order_relaxed);
+	int rc = 0;
+	std::string err;
+	if (stop_requested_.load(std::memory_order_acquire)) {
+		rc  = -ECANCELED;
+		err = "server shutting down";
+	} else if (job->cancel_flag.load(std::memory_order_relaxed)) {
+		rc  = -ECANCELED;
+		err = "request cancelled";
+	} else {
+		rc = engine_.rerank_documents(job->query, job->documents, job->opts, job->out, &err);
+	}
+	if (rc == 0)
+		prompt_tokens_total_.fetch_add(job->out.prompt_tokens, std::memory_order_relaxed);
 	active_requests_.store(0u, std::memory_order_relaxed);
 	{
 		std::lock_guard<std::mutex> lk(job->mu);
@@ -3856,8 +3995,9 @@ void CinderServer::handle_embeddings(int fd, const std::string &body)
 	if (!parse_ready_json_request(fd, body, j, lease))
 		return;
 
-	const uint32_t d_model = engine_.config().d_model;
-	const uint32_t vocab   = engine_.config().vocab_size;
+	const uint32_t embed_dim = engine_.embedding_dim();
+	const uint32_t vocab     = engine_.config().vocab_size;
+	const uint32_t max_len   = std::min(engine_.options().context_len, engine_.effective_kv_seq_limit());
 
 	const JsonValue *in = j.find("input");
 	if (!in || in->is_null()) {
@@ -3865,9 +4005,12 @@ void CinderServer::handle_embeddings(int fd, const std::string &body)
 				"missing 'input': a string, an array of strings, an array of token ids or an array of token id arrays");
 		return;
 	}
-	auto job = std::make_shared<EmbedJob>();
+	auto job          = std::make_shared<EmbedJob>();
+	job->pool         = EmbedPoolMode::Auto;
+	job->l2_normalize = engine_.config().encoder.normalize_embeddings;
 	std::string perr;
-	if (parse_embedding_input(*in, engine_.tokenizer(), vocab, job->inputs, perr) != 0) {
+	if (parse_embedding_input(*in, engine_.tokenizer(), engine_.config(), max_len, vocab,
+				  job->inputs, job->token_type_ids, perr) != 0) {
 		send_json_error(fd, 400, perr);
 		return;
 	}
@@ -3879,7 +4022,9 @@ void CinderServer::handle_embeddings(int fd, const std::string &body)
 			return;
 		}
 		if (ids.size() > engine_.effective_kv_seq_limit()) {
-			send_json_error(fd, 400, "an input exceeds --kv-pool-tokens capacity");
+			send_json_error(fd, 400, engine_.config().is_bidirectional()
+							 ? "an input exceeds the model max sequence length"
+							 : "an input exceeds --kv-pool-tokens capacity");
 			return;
 		}
 		prompt_tokens += ids.size();
@@ -3893,21 +4038,31 @@ void CinderServer::handle_embeddings(int fd, const std::string &body)
 		}
 		base64 = (ef->as_string() == "base64");
 	}
-	uint32_t dims = d_model;
+	uint32_t dims = embed_dim;
 	if (const JsonValue *dv = j.find("dimensions"); dv && !dv->is_null()) {
 		int64_t v = 0;
-		if (!json_integer(*dv, v) || v < 1 || v > static_cast<int64_t>(d_model)) {
-			send_json_error(fd, 400, "'dimensions' must be an integer between 1 and " + std::to_string(d_model));
+		if (!json_integer(*dv, v) || v < 1 || v > static_cast<int64_t>(embed_dim)) {
+			send_json_error(fd, 400, "'dimensions' must be an integer between 1 and " + std::to_string(embed_dim));
 			return;
 		}
 		dims = static_cast<uint32_t>(v);
 	}
 	if (const JsonValue *pv = j.find("pooling"); pv && !pv->is_null()) {
-		if (!pv->is_string() || (pv->as_string() != "mean" && pv->as_string() != "last")) {
-			send_json_error(fd, 400, "'pooling' must be \"mean\" or \"last\"");
+		if (!pv->is_string() ||
+		    (pv->as_string() != "auto" && pv->as_string() != "mean" &&
+		     pv->as_string() != "last" && pv->as_string() != "cls")) {
+			send_json_error(fd, 400, "'pooling' must be \"auto\", \"mean\", \"last\" or \"cls\"");
 			return;
 		}
-		job->pool = (pv->as_string() == "last") ? EmbedPoolMode::LastToken : EmbedPoolMode::Mean;
+		const std::string &ps = pv->as_string();
+		if (ps == "auto")
+			job->pool = EmbedPoolMode::Auto;
+		else if (ps == "last")
+			job->pool = EmbedPoolMode::LastToken;
+		else if (ps == "cls")
+			job->pool = EmbedPoolMode::Cls;
+		else
+			job->pool = EmbedPoolMode::Mean;
 	}
 
 	std::string reject_msg;
@@ -3933,21 +4088,15 @@ void CinderServer::handle_embeddings(int fd, const std::string &body)
 	char num[32];
 	for (size_t i = 0u; i < job->out.size(); i++) {
 		std::vector<float> &v = job->out[i];
-		if (v.size() != d_model) {
+		if (v.size() != embed_dim) {
 			send_json_error(fd, 500, "embedding has an unexpected size", "server_error");
 			return;
 		}
-		if (dims < d_model) {
-			/* Matryoshka: keep the leading `dims` values and re-normalize them to unit length. */
+		if (dims < embed_dim) {
+			/* Matryoshka: keep the leading `dims` values and re-normalize when normalization is enabled. */
 			v.resize(dims);
-			double ss = 0.0;
-			for (float x : v)
-				ss += static_cast<double>(x) * static_cast<double>(x);
-			if (ss > 0.0 && std::isfinite(ss)) {
-				const double inv = 1.0 / std::sqrt(ss);
-				for (float &x : v)
-					x = static_cast<float>(static_cast<double>(x) * inv);
-			}
+			if (job->l2_normalize)
+				encoder_l2_normalize(v);
 		}
 		for (float x : v) {
 			if (!std::isfinite(x)) {
@@ -3990,6 +4139,158 @@ void CinderServer::handle_embeddings(int fd, const std::string &body)
 	send_http_response(fd, 200, "application/json", out);
 }
 
+void CinderServer::handle_rerank(int fd, const std::string &body)
+{
+	JsonValue j;
+	EngineLease lease;
+	if (!parse_ready_json_request(fd, body, j, lease))
+		return;
+
+	if (engine_.model_task() == ModelTask::Embedding) {
+		send_json_error(fd, 400, "model does not support reranking");
+		return;
+	}
+
+	const JsonValue *qv = j.find("query");
+	if (!qv || !qv->is_string() || qv->as_string().empty()) {
+		send_json_error(fd, 400, "missing non-empty string 'query'");
+		return;
+	}
+	const JsonValue *dv = j.find("documents");
+	if (!dv || !dv->is_array()) {
+		send_json_error(fd, 400, "missing array 'documents'");
+		return;
+	}
+	const JsonValue::Array &docs_arr = dv->as_array();
+	if (docs_arr.size() > kMaxRerankDocs) {
+		send_json_error(fd, 400, "'documents' accepts at most " + std::to_string(kMaxRerankDocs) +
+					 " entries (got " + std::to_string(docs_arr.size()) + ")");
+		return;
+	}
+
+	auto job   = std::make_shared<RerankJob>();
+	job->query = qv->as_string();
+	job->documents.reserve(docs_arr.size());
+	for (const JsonValue &d : docs_arr) {
+		if (d.is_string()) {
+			job->documents.push_back(d.as_string());
+		} else if (d.is_object()) {
+			const JsonValue *tv = d.find("text");
+			if (!tv || !tv->is_string()) {
+				send_json_error(fd, 400, "each object in 'documents' must have a string 'text' field");
+				return;
+			}
+			job->documents.push_back(tv->as_string());
+		} else {
+			send_json_error(fd, 400, "each entry in 'documents' must be a string or an object with 'text'");
+			return;
+		}
+	}
+
+	size_t top_n = job->documents.size();
+	if (const JsonValue *tn = j.find("top_n"); tn && !tn->is_null()) {
+		int64_t v = 0;
+		if (!json_integer(*tn, v) || v < 1) {
+			send_json_error(fd, 400, "'top_n' must be an integer >= 1");
+			return;
+		}
+		top_n = std::min<size_t>(static_cast<size_t>(v), job->documents.size());
+	}
+
+	bool return_documents = false;
+	if (const JsonValue *rd = j.find("return_documents"); rd && !rd->is_null()) {
+		if (!rd->is_bool()) {
+			send_json_error(fd, 400, "'return_documents' must be a boolean");
+			return;
+		}
+		return_documents = rd->as_bool(false);
+	}
+	if (const JsonValue *iv = j.find("instruction"); iv && !iv->is_null()) {
+		if (!iv->is_string()) {
+			send_json_error(fd, 400, "'instruction' must be a string");
+			return;
+		}
+		job->opts.instruction = iv->as_string();
+	}
+	if (const JsonValue *rs = j.find("raw_scores"); rs && !rs->is_null()) {
+		if (!rs->is_bool()) {
+			send_json_error(fd, 400, "'raw_scores' must be a boolean");
+			return;
+		}
+		job->opts.raw_scores = rs->as_bool(false);
+	}
+
+	if (job->documents.empty()) {
+		rerank_requests_total_.fetch_add(1u, std::memory_order_relaxed);
+		std::string out = R"({"model":)";
+		json_append_escaped(out, model_alias_);
+		out += R"(,"results":[],"usage":{"prompt_tokens":0,"total_tokens":0}})";
+		send_http_response(fd, 200, "application/json", out);
+		return;
+	}
+
+	std::string reject_msg;
+	if (int rej = enqueue_rerank_and_wait(fd, job, reject_msg); rej != 0) {
+		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable", "service_unavailable");
+		return;
+	}
+	if (job->rc != 0) {
+		if (job->rc == -ECANCELED) {
+			if (!job->cancel_flag.load(std::memory_order_relaxed))
+				send_json_error(fd, 503, job->err.empty() ? "request cancelled" : job->err, "service_unavailable");
+		} else if (job->rc == -ENOTSUP) {
+			send_json_error(fd, 400, job->err.empty() ? "model does not support reranking" : job->err);
+		} else if (job->rc == -EINVAL || job->rc == -ENOSPC) {
+			send_json_error(fd, 400, job->err.empty() ? "invalid rerank request" : job->err);
+		} else {
+			send_json_error(fd, 500, job->err.empty() ? "rerank failed" : job->err, "server_error");
+		}
+		return;
+	}
+
+	if (job->out.scores.size() != job->documents.size()) {
+		send_json_error(fd, 500, "rerank produced an unexpected score count", "server_error");
+		return;
+	}
+	std::vector<size_t> order(job->documents.size());
+	for (size_t i = 0u; i < order.size(); i++) {
+		if (!std::isfinite(job->out.scores[i])) {
+			send_json_error(fd, 500, "the model produced a non-finite rerank score", "server_error");
+			return;
+		}
+		order[i] = i;
+	}
+	std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+		if (job->out.scores[a] != job->out.scores[b])
+			return job->out.scores[a] > job->out.scores[b];
+		return a < b;
+	});
+	if (top_n < order.size())
+		order.resize(top_n);
+
+	std::string out = R"({"model":)";
+	json_append_escaped(out, model_alias_);
+	out += R"(,"results":[)";
+	char num[32];
+	for (size_t k = 0u; k < order.size(); k++) {
+		const size_t idx = order[k];
+		if (k != 0u)
+			out.push_back(',');
+		out += R"({"index":)" + std::to_string(idx) + R"(,"relevance_score":)";
+		const int n = std::snprintf(num, sizeof(num), "%.9g", static_cast<double>(job->out.scores[idx]));
+		out.append(num, static_cast<size_t>(n > 0 ? n : 0));
+		if (return_documents) {
+			out += R"(,"document":{"text":)";
+			json_append_escaped(out, job->documents[idx]);
+			out.push_back('}');
+		}
+		out.push_back('}');
+	}
+	out += R"(],"usage":{"prompt_tokens":)" + std::to_string(job->out.prompt_tokens) +
+	       R"(,"total_tokens":)" + std::to_string(job->out.prompt_tokens) + "}}";
+	send_http_response(fd, 200, "application/json", out);
+}
+
 void CinderServer::handle_chat_completions(int fd,
 					   const std::string &body,
 					   const std::unordered_map<std::string, std::string> &headers)
@@ -3998,6 +4299,10 @@ void CinderServer::handle_chat_completions(int fd,
 	EngineLease lease;
 	if (!parse_ready_json_request(fd, body, j, lease))
 		return;
+	if (engine_.config().is_encoder_only()) {
+		send_json_error(fd, 400, "model does not support text generation");
+		return;
+	}
 
 	const JsonValue *msgs_v = j.find("messages");
 	if (!msgs_v || !msgs_v->is_array() || msgs_v->as_array().empty()) {
@@ -4448,6 +4753,10 @@ void CinderServer::handle_completions(int fd,
 	EngineLease lease;
 	if (!parse_ready_json_request(fd, body, j, lease))
 		return;
+	if (engine_.config().is_encoder_only()) {
+		send_json_error(fd, 400, "model does not support text generation");
+		return;
+	}
 
 	const JsonValue *pv = j.find("prompt");
 	if (!pv || !pv->is_string() || pv->as_string().empty()) {
@@ -4678,6 +4987,10 @@ void CinderServer::handle_anthropic_messages(int fd,
 	EngineLease lease;
 	if (!parse_ready_json_request(fd, body, j, lease, ApiErrorStyle::Anthropic))
 		return;
+	if (engine_.config().is_encoder_only()) {
+		send_anthropic_error(fd, 400, "model does not support text generation");
+		return;
+	}
 	AnthropicParseResult p;
 	std::string perr;
 	if (parse_anthropic_messages_request(j, p, perr) != 0) {
@@ -4948,6 +5261,10 @@ void CinderServer::handle_responses(int fd,
 	EngineLease lease;
 	if (!parse_ready_json_request(fd, body, j, lease))
 		return;
+	if (engine_.config().is_encoder_only()) {
+		send_json_error(fd, 400, "model does not support text generation");
+		return;
+	}
 	ResponsesParseResult p;
 	std::string perr;
 	if (parse_openai_responses_request(j, p, perr) != 0) {
@@ -5295,39 +5612,42 @@ void CinderServer::handle_ollama_embed(int fd, const std::string &body, bool leg
 		return;
 	}
 
-	const uint32_t d_model = engine_.config().d_model;
+	const uint32_t embed_dim = engine_.embedding_dim();
 	const size_t max_len =
 		std::min<size_t>(engine_.options().context_len, engine_.effective_kv_seq_limit());
-	if (p.dimensions > static_cast<int64_t>(d_model)) {
+	if (p.dimensions > static_cast<int64_t>(embed_dim)) {
 		send_ollama_error(fd, 400,
-		                  "'dimensions' must be between 1 and " + std::to_string(d_model));
+		                  "'dimensions' must be between 1 and " + std::to_string(embed_dim));
 		return;
 	}
-	const uint32_t dims = p.dimensions > 0 ? static_cast<uint32_t>(p.dimensions) : d_model;
+	const uint32_t dims = p.dimensions > 0 ? static_cast<uint32_t>(p.dimensions) : embed_dim;
 
-	auto job = std::make_shared<EmbedJob>();
+	auto job          = std::make_shared<EmbedJob>();
+	job->pool         = EmbedPoolMode::Auto;
+	job->l2_normalize = engine_.config().encoder.normalize_embeddings;
 	uint64_t prompt_tokens = 0u;
 	for (const std::string &text : p.inputs) {
-		std::vector<int32_t> ids = engine_.tokenizer().encode(text, false);
-		if (ids.empty()) {
+		std::vector<int32_t> ids;
+		std::vector<int32_t> tids;
+		if (encode_embedding_sequence(engine_.tokenizer(), engine_.config(), text,
+					      static_cast<uint32_t>(max_len), ids, tids,
+					      /*truncate=*/p.truncate) != 0 ||
+		    ids.empty()) {
 			send_ollama_error(fd, 400, "an input produced no tokens");
 			return;
 		}
 		if (ids.size() > max_len) {
-			if (!p.truncate) {
-				send_ollama_error(
-					fd, 400,
-					"an input exceeds the model context (" +
-						std::to_string(max_len) +
-						" tokens); set truncate to true to cut it");
-				return;
-			}
-			ids.resize(max_len);
+			send_ollama_error(
+				fd, 400,
+				"an input exceeds the model context (" +
+					std::to_string(max_len) +
+					" tokens); set truncate to true to cut it");
+			return;
 		}
 		prompt_tokens += ids.size();
 		job->inputs.push_back(std::move(ids));
+		job->token_type_ids.push_back(std::move(tids));
 	}
-
 	std::string reject_msg;
 	if (int rej = enqueue_embed_and_wait(fd, job, reject_msg); rej != 0) {
 		send_ollama_error(fd, rej,
@@ -5352,21 +5672,15 @@ void CinderServer::handle_ollama_embed(int fd, const std::string &body, bool leg
 		return;
 	}
 	for (std::vector<float> &v : job->out) {
-		if (v.size() != d_model) {
+		if (v.size() != embed_dim) {
 			send_ollama_error(fd, 500, "embedding has an unexpected size");
 			return;
 		}
-		if (dims < d_model) {
-			/* Matryoshka: keep the leading `dims` values and re-normalize them to unit length. */
+		if (dims < embed_dim) {
+			/* Matryoshka: keep the leading `dims` values and re-normalize when normalization is enabled. */
 			v.resize(dims);
-			double ss = 0.0;
-			for (float x : v)
-				ss += static_cast<double>(x) * static_cast<double>(x);
-			if (ss > 0.0 && std::isfinite(ss)) {
-				const double inv = 1.0 / std::sqrt(ss);
-				for (float &x : v)
-					x = static_cast<float>(static_cast<double>(x) * inv);
-			}
+			if (job->l2_normalize)
+				encoder_l2_normalize(v);
 		}
 		for (float x : v) {
 			if (!std::isfinite(x)) {
@@ -5579,6 +5893,10 @@ void CinderServer::handle_ollama_chat(int fd, const std::string &body,
 	EngineLease lease;
 	if (!parse_ready_json_request(fd, body, j, lease, ApiErrorStyle::Ollama))
 		return;
+	if (engine_.config().is_encoder_only()) {
+		send_ollama_error(fd, 400, "model does not support text generation");
+		return;
+	}
 	g.load_ns = ns_since(g.t_start);
 	OllamaChatRequest p;
 	std::string perr;
@@ -5627,6 +5945,10 @@ void CinderServer::handle_ollama_generate(
 	EngineLease lease;
 	if (!parse_ready_json_request(fd, body, j, lease, ApiErrorStyle::Ollama))
 		return;
+	if (engine_.config().is_encoder_only()) {
+		send_ollama_error(fd, 400, "model does not support text generation");
+		return;
+	}
 	g.load_ns = ns_since(g.t_start);
 	OllamaGenerateRequest p;
 	std::string perr;
