@@ -40,6 +40,9 @@
 namespace cinder {
 
 class JsonValue;
+struct OllamaModelEntry;
+struct OllamaShowInfo;
+struct ThinkingTokenIds;
 namespace scope {
 class ScopeServer;
 }
@@ -216,6 +219,7 @@ private:
 	std::string              resolved_fit_reason_;
 	std::string              resolved_chat_template_source_;
 	std::string              resolved_tool_call_parser_;
+	std::shared_ptr<const OllamaShowInfo> cached_ollama_show_;
 
 	DualGpuEngine            engine_;
 	std::thread              worker_thread_;
@@ -293,15 +297,12 @@ private:
 	std::atomic<uint64_t>    tool_calls_total_{0u};
 	std::atomic<uint64_t>    embedding_requests_total_{0u};
 
-	/* Shared token trie for grammar-constrained requests (built on first use). */
-	std::mutex                       trie_mu_;
+	/* Shared token trie and thinking tag IDs (built on first use, cleared on unload/stop). */
+	std::mutex trie_mu_;
 	std::shared_ptr<const TokenTrie> token_trie_;
-	std::shared_ptr<const TokenTrie> token_trie();
-
-	/* Token ids of <think> / </think> for the thinking-budget constraint (resolved on first use, like the trie). */
 	std::shared_ptr<const ThinkingTokenIds> thinking_ids_;
+	std::shared_ptr<const TokenTrie> token_trie();
 	std::shared_ptr<const ThinkingTokenIds> thinking_ids();
-
 	void worker_loop();
 	void accept_loop();
 	void handle_connection(int client_fd);
@@ -372,8 +373,9 @@ private:
 
 	/* Error envelope of a rejected request: {"error":{...}} (OpenAI) or {"type":"error","error":{...}} (Anthropic). */
 	enum class ApiErrorStyle : uint8_t {
-		OpenAi    = 0,
+		OpenAi = 0,
 		Anthropic = 1,
+		Ollama = 2, /* {"error": "..."} */
 	};
 
 	bool parse_ready_json_request(int fd, const std::string &body, JsonValue &out, EngineLease &lease,
@@ -410,6 +412,21 @@ private:
 	void handle_detokenize(int fd, const std::string &body);
 	void handle_responses(int fd, const std::string &body,
 			      const std::unordered_map<std::string, std::string> &headers);
+
+	/* Ollama-compatible /api routes (engine/server_ollama.h); defined at the end of server.cpp. */
+	void handle_ollama_tags(int fd);
+	void handle_ollama_ps(int fd);
+	void handle_ollama_show(int fd, const std::string &body);
+	void handle_ollama_chat(int fd, const std::string &body,
+	                        const std::unordered_map<std::string, std::string> &headers);
+	void handle_ollama_generate(int fd, const std::string &body,
+	                            const std::unordered_map<std::string, std::string> &headers);
+	void handle_ollama_embed(int fd, const std::string &body, bool legacy);
+	/* Shared by /api/chat and /api/generate: runs prepared and streams / collects the reply. */
+	struct OllamaGeneration;
+	void run_ollama_generation(int fd, OllamaGeneration &g);
+	void list_ollama_models(std::vector<OllamaModelEntry> &out, bool resident_only);
+	std::shared_ptr<const OllamaShowInfo> build_ollama_show_info(bool has_tools) const;
 };
 
 } /* namespace cinder */
