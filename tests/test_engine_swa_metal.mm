@@ -552,6 +552,7 @@ void test_guard_and_snapshot()
 	CHECK(mtl->run_layer_range_slot(0u, 2u, 1u, 0u, 64u) == -EINVAL,
 	      "oversized prefill chunk rejected with -EINVAL");
 
+	/* Prompt on slot 0, then verify a rejected oversized chunk on slot 0 leaves its KV intact. */
 	/* Prompt on slot 0, then snapshot -> slot 1 restore, decode on both. */
 	auto prefill = [&](ComputeBackend &be) {
 		const std::vector<int32_t> p = make_tokens(seq_len, 0u);
@@ -566,11 +567,13 @@ void test_guard_and_snapshot()
 		return true;
 	};
 	CHECK(prefill(*mtl) && prefill(*cpu), "prefill slot 0 on both backends");
+	CHECK(mtl->embed_tokens(toks.data(), 64u) == 0, "metal embed 64 on live slot 0");
+	CHECK(mtl->run_layer_range_slot(0u, 2u, 0u, seq_len, 64u) == -EINVAL,
+	      "oversized prefill chunk on populated slot 0 rejected with -EINVAL");
 
 	StateSnapshot snap;
 	CHECK(mtl->capture_state_snapshot_slot(0u, seq_len, 0u, snap) == 0, "metal capture snapshot");
 	CHECK(mtl->restore_state_snapshot_slot(1u, snap, seq_len, 0u) == 0, "metal restore snapshot");
-
 	const uint32_t V = cfg.vocab_size;
 	const int32_t  next_tok = 7;
 	std::vector<float> m0(V), m1(V), c0(V);
@@ -590,24 +593,14 @@ void test_guard_and_snapshot()
 		CHECK(rel_diff(m1, c0) < 2e-3, "restored slot matches CPU oracle");
 	}
 
-	/* A CPU-captured snapshot restores into Metal: ring geometry is backend-neutral. */
+	/* Cross-backend snapshot restore is rejected for SWA ring models (non-portable pure KV). */
 	StateSnapshot cpu_snap;
 	CHECK(cpu->capture_state_snapshot_slot(0u, seq_len + 3u, 0u, cpu_snap) == 0, "cpu capture snapshot");
 	auto mtl2 = create_metal_backend(nullptr);
 	CHECK(mtl2->load_model(store, cfg, 0u, 2u, true, true) == 0 && mtl2->alloc_state_paged(kv) == 0,
 	      "second metal backend ready");
 	const int rrc = mtl2->restore_state_snapshot_slot(1u, cpu_snap, seq_len + 3u, 0u);
-	if (rrc == 0) {
-		std::vector<float> r(V), c(V);
-		const uint32_t pos = seq_len + 3u;
-		CHECK(mtl2->embed_tokens(&next_tok, 1u) == 0 &&
-		      mtl2->run_layer_range_slot(0u, 2u, 1u, pos, 1u) == 0 &&
-		      mtl2->final_norm_and_lm_head(1u, true, r.data()) == 0, "metal decode after CPU snapshot");
-		CHECK(cpu->embed_tokens(&next_tok, 1u) == 0 &&
-		      cpu->run_layer_range_slot(0u, 2u, 0u, pos, 1u) == 0 &&
-		      cpu->final_norm_and_lm_head(1u, true, c.data()) == 0, "cpu decode continuation");
-		CHECK(rel_diff(r, c) < 2e-3, "CPU snapshot restored into Metal continues in parity");
-	}
+	CHECK(rrc == -EINVAL, "cross-backend CPU->Metal SWA snapshot rejected with -EINVAL");
 }
 
 } /* namespace */

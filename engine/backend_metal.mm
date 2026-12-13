@@ -674,9 +674,15 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
-		if (cfg.has_any_swa() || cfg.rope_scaling.type != RopeScalingType::None || cfg.rope_theta_local > 0.0f) {
-			std::fprintf(stderr, "MetalBackend: generalized SWA and RoPE scaling are not yet supported\n");
-			return -ENOTSUP;
+		if (!slice.experts_only) {
+			for (uint32_t l = layer_start; l < layer_end && l < cfg.n_layers; l++) {
+				if (cfg.qsa_compress_ratio(l) > 0u && cfg.layer_sliding_window(l) > 0u) {
+					std::fprintf(stderr,
+						     "MetalBackend: combined QSA sparse attention and sliding-window layer %u is not supported\n",
+						     l);
+					return -ENOTSUP;
+				}
+			}
 		}
 		ModelWeightManifest manifest;
 		WeightLoadPlan plan{layer_start, layer_end, load_embed, load_head, slice};
@@ -1375,7 +1381,7 @@ public:
 			return 0;
 
 		if (int swa_rc = validate_swa_ring_chunk(layer_start, layer_end,
-							 spec.is_batched() ? 1u : spec.n_tokens);
+							 batched_n_tokens_for_guard(spec));
 		    swa_rc != 0)
 			return swa_rc;
 
