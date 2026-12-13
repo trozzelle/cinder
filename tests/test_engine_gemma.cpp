@@ -324,11 +324,395 @@ void test_gemma_contracts_and_manifest()
 	}
 }
 
+void test_gemma_hf_loaders()
+{
+	auto parse_json_cfg = [](const std::string &raw, ModelConfig &cfg, std::string *err) -> int {
+		JsonValue j;
+		if (json_parse(raw, j, err) != 0)
+			return -EINVAL;
+		return hf_parse_model_config_json(j, cfg, err);
+	};
+
+	/* 1. HF Gemma 1 (2-norm, tied embeddings default, embed_scale = sqrt(d_model)) */
+	{
+		const std::string raw = R"({
+			"model_type": "gemma",
+			"vocab_size": 256000,
+			"num_hidden_layers": 18,
+			"hidden_size": 2048,
+			"intermediate_size": 16384,
+			"num_attention_heads": 8,
+			"num_key_value_heads": 1,
+			"head_dim": 256,
+			"rms_norm_eps": 1e-6,
+			"rope_theta": 10000.0
+		})";
+		ModelConfig       cfg{};
+		std::string       err;
+		CHECK(parse_json_cfg(raw, cfg, &err) == 0, "HF gemma parse succeeds");
+		CHECK(cfg.arch == ArchKind::Gemma, "HF gemma arch == Gemma");
+		CHECK(!cfg.has_post_norms, "HF gemma has_post_norms == false");
+		CHECK(cfg.ffn_act == FfnActivation::GeGluTanh, "HF gemma ffn_act == GeGluTanh");
+		CHECK(cfg.tied_embeddings, "HF gemma tied_embeddings defaults true");
+		CHECK(std::fabs(cfg.embed_scale - std::sqrt(2048.0f)) < 1e-4f,
+		      "HF gemma embed_scale == sqrt(2048)");
+		CHECK(cfg.attn_scale_override == 0.0f, "HF gemma attn_scale_override == 0");
+		CHECK(cfg.attn_logit_softcap == 0.0f && cfg.final_logit_softcap == 0.0f,
+		      "HF gemma softcaps == 0");
+		CHECK(cfg.rope_neox, "HF gemma rope_neox == true");
+
+		std::string canon;
+		CHECK(hf_map_to_canonical("layers.0.post_attention_layernorm.weight", cfg, canon) &&
+		              canon == "blk.0.post_attention_norm.weight",
+		      "HF gemma 2-norm post_attention_layernorm -> post_attention_norm");
+		CHECK(hf_is_zero_centered_norm(ArchKind::Gemma, "blk.0.attn_norm.weight"),
+		      "Gemma attn_norm zero-centered");
+		CHECK(hf_is_zero_centered_norm(ArchKind::Gemma, "blk.0.post_attention_norm.weight"),
+		      "Gemma post_attention_norm zero-centered");
+		CHECK(hf_is_zero_centered_norm(ArchKind::Gemma, "output_norm.weight"),
+		      "Gemma output_norm zero-centered");
+	}
+
+	/* 2. HF Gemma 2 (27B geometry: 4-norm, query_pre_attn_scalar=144, softcaps, 1:1 SWA) */
+	{
+		const std::string raw = R"({
+			"model_type": "gemma2",
+			"vocab_size": 256000,
+			"num_hidden_layers": 4,
+			"hidden_size": 4608,
+			"intermediate_size": 36864,
+			"num_attention_heads": 32,
+			"num_key_value_heads": 16,
+			"head_dim": 128,
+			"query_pre_attn_scalar": 144,
+			"attn_logit_softcapping": 50.0,
+			"final_logit_softcapping": 30.0,
+			"sliding_window": 4096,
+			"rms_norm_eps": 1e-6,
+			"rope_theta": 10000.0
+		})";
+		ModelConfig       cfg{};
+		std::string       err;
+		CHECK(parse_json_cfg(raw, cfg, &err) == 0, "HF gemma2 parse succeeds");
+		CHECK(cfg.arch == ArchKind::Gemma, "HF gemma2 arch == Gemma");
+		CHECK(cfg.has_post_norms, "HF gemma2 has_post_norms == true");
+		CHECK(cfg.ffn_act == FfnActivation::GeGluTanh, "HF gemma2 GeGluTanh");
+		CHECK(std::fabs(cfg.embed_scale - std::sqrt(4608.0f)) < 1e-4f,
+		      "HF gemma2 embed_scale == sqrt(4608)");
+		CHECK(std::fabs(cfg.attn_scale_override - (1.0f / 12.0f)) < 1e-6f,
+		      "HF gemma2 query_pre_attn_scalar=144 -> 1/12");
+		CHECK(std::fabs(cfg.effective_attn_scale() - (1.0f / 12.0f)) < 1e-6f,
+		      "HF gemma2 effective_attn_scale == 1/12");
+		CHECK(cfg.attn_logit_softcap == 50.0f && cfg.final_logit_softcap == 30.0f,
+		      "HF gemma2 softcaps 50 / 30");
+		CHECK(cfg.layer_sliding_windows.size() == 4u &&
+		              cfg.layer_sliding_window(0u) == 4096u &&
+		              cfg.layer_sliding_window(1u) == 0u &&
+		              cfg.layer_sliding_window(2u) == 4096u &&
+		              cfg.layer_sliding_window(3u) == 0u,
+		      "HF gemma2 alternating even=SWA / odd=full");
+
+		std::string canon;
+		CHECK(hf_map_to_canonical("layers.0.input_layernorm.weight", cfg, canon) &&
+		              canon == "blk.0.attn_norm.weight",
+		      "HF gemma2 input_layernorm -> attn_norm");
+		CHECK(hf_map_to_canonical("layers.0.post_attention_layernorm.weight", cfg, canon) &&
+		              canon == "blk.0.attn_post_norm.weight",
+		      "HF gemma2 post_attention_layernorm -> attn_post_norm");
+		CHECK(hf_map_to_canonical("layers.0.pre_feedforward_layernorm.weight", cfg, canon) &&
+		              canon == "blk.0.ffn_norm.weight",
+		      "HF gemma2 pre_feedforward_layernorm -> ffn_norm");
+		CHECK(hf_map_to_canonical("layers.0.post_feedforward_layernorm.weight", cfg, canon) &&
+		              canon == "blk.0.ffn_post_norm.weight",
+		      "HF gemma2 post_feedforward_layernorm -> ffn_post_norm");
+		CHECK(hf_is_zero_centered_norm(ArchKind::Gemma, "blk.0.attn_post_norm.weight") &&
+		              hf_is_zero_centered_norm(ArchKind::Gemma, "blk.0.ffn_norm.weight") &&
+		              hf_is_zero_centered_norm(ArchKind::Gemma, "blk.0.ffn_post_norm.weight"),
+		      "Gemma 4-norm weights zero-centered");
+	}
+
+	/* 3. HF Gemma 3 multimodal wrapper (27B geometry: text_config + 5:1 SWA + Linear RoPE + null softcaps) */
+	{
+		const std::string raw = R"({
+			"model_type": "gemma3",
+			"vision_config": {"hidden_size": 1152},
+			"text_config": {
+				"model_type": "gemma3_text",
+				"vocab_size": 262208,
+				"num_hidden_layers": 6,
+				"hidden_size": 5376,
+				"intermediate_size": 21504,
+				"num_attention_heads": 32,
+				"num_key_value_heads": 16,
+				"head_dim": 128,
+				"query_pre_attn_scalar": 168,
+				"attn_logit_softcapping": null,
+				"final_logit_softcapping": null,
+				"sliding_window": 1024,
+				"rope_theta": 1000000.0,
+				"rope_scaling": {"rope_type": "linear", "factor": 8.0}
+			}
+		})";
+		ModelConfig       cfg{};
+		std::string       err;
+		CHECK(parse_json_cfg(raw, cfg, &err) == 0, "HF gemma3 multimodal parse succeeds");
+		CHECK(cfg.arch == ArchKind::Gemma && cfg.has_post_norms, "HF gemma3 arch & 4-norm");
+		CHECK(cfg.layer_sliding_windows.size() == 6u &&
+		              cfg.layer_sliding_window(0u) == 1024u &&
+		              cfg.layer_sliding_window(4u) == 1024u &&
+		              cfg.layer_sliding_window(5u) == 0u,
+		      "HF gemma3 5:1 SWA schedule");
+		CHECK(cfg.rope_theta == 1000000.0f && cfg.rope_theta_local == 10000.0f,
+		      "HF gemma3 global 1e6 & default local 10000");
+		CHECK(cfg.rope_scaling.type == RopeScalingType::Linear &&
+		              cfg.rope_scaling.factor == 8.0f,
+		      "HF gemma3 Linear RoPE factor 8");
+		CHECK(std::fabs(cfg.attn_scale_override - (1.0f / std::sqrt(168.0f))) < 1e-6f,
+		      "HF gemma3 27B query_pre_attn_scalar=168");
+		CHECK(cfg.attn_logit_softcap == 0.0f && cfg.final_logit_softcap == 0.0f,
+		      "HF gemma3 null softcaps == 0");
+		CHECK(hf_is_zero_centered_norm(ArchKind::Gemma, "blk.0.attn_q_norm.weight") &&
+		              hf_is_zero_centered_norm(ArchKind::Gemma, "blk.0.attn_k_norm.weight"),
+		      "Gemma3 q_norm & k_norm zero-centered");
+		CHECK(hf_strip_prefix("language_model.model.layers.0.self_attn.q_proj.weight") ==
+		              "layers.0.self_attn.q_proj.weight",
+		      "HF gemma3 language_model.model. prefix stripped");
+		CHECK(hf_is_vision_key("vision_tower.vision_model.embeddings.patch_embedding.weight"),
+		      "HF gemma3 vision_tower key skipped");
+	}
+
+	/* 4. HF gemma3n explicitly rejected with -ENOTSUP */
+	{
+		ModelConfig cfg{};
+		std::string err;
+		CHECK(parse_json_cfg(R"({"model_type":"gemma3n","text_config":{"model_type":"gemma3n_text","vocab_size":16,"num_hidden_layers":1,"hidden_size":16,"num_attention_heads":2}})",
+		                     cfg, &err) == -ENOTSUP,
+		      "HF gemma3n rejected with -ENOTSUP");
+	}
+
+	/* 5. Validation errors: negative softcap or non-positive query_pre_attn_scalar -> -EINVAL */
+	{
+		ModelConfig cfg{};
+		CHECK(parse_json_cfg(R"({"model_type":"gemma2","vocab_size":16,"num_hidden_layers":1,"hidden_size":16,"intermediate_size":32,"num_attention_heads":2,"head_dim":8,"attn_logit_softcapping":-5.0})",
+		                     cfg, nullptr) == -EINVAL,
+		      "HF negative attn_logit_softcapping returns -EINVAL");
+		CHECK(parse_json_cfg(R"({"model_type":"gemma2","vocab_size":16,"num_hidden_layers":1,"hidden_size":16,"intermediate_size":32,"num_attention_heads":2,"head_dim":8,"final_logit_softcapping":-1.0})",
+		                     cfg, nullptr) == -EINVAL,
+		      "HF negative final_logit_softcapping returns -EINVAL");
+		CHECK(parse_json_cfg(R"({"model_type":"gemma2","vocab_size":16,"num_hidden_layers":1,"hidden_size":16,"intermediate_size":32,"num_attention_heads":2,"head_dim":8,"query_pre_attn_scalar":0.0})",
+		                     cfg, nullptr) == -EINVAL,
+		      "HF zero query_pre_attn_scalar returns -EINVAL");
+	}
+}
+
+void test_gemma_gguf_loaders()
+{
+	const std::string base = "/tmp/cinder_test_gemma_gguf_" + std::to_string(::getpid());
+
+	/* 1. GGUF gemma (Gemma 1) */
+	{
+		const std::string path = base + "_g1.gguf";
+		MiniGgufWriter    w;
+		w.add_str("general.architecture", "gemma");
+		w.add_u32("gemma.block_count", 2u);
+		w.add_u32("gemma.embedding_length", 64u);
+		w.add_u32("gemma.feed_forward_length", 128u);
+		w.add_u32("gemma.attention.head_count", 4u);
+		w.add_u32("gemma.attention.head_count_kv", 1u);
+		w.add_u32("gemma.attention.key_length", 16u);
+		w.add_f32("gemma.attention.layer_norm_rms_epsilon", 1e-6f);
+		w.add_f32_tensor("token_embd.weight", {64u, 32u});
+		w.add_f32_tensor("output_norm.weight", {64u});
+		CHECK(w.write_file(path), "write g1 gguf");
+
+		GgufFile    g;
+		ModelConfig cfg{};
+		std::string err;
+		CHECK(g.open(path, &err) == 0 && g.parse_model_config(cfg, &err) == 0,
+		      "GGUF gemma parse succeeds");
+		CHECK(cfg.arch == ArchKind::Gemma && cfg.rope_neox && !cfg.has_post_norms &&
+		              cfg.ffn_act == FfnActivation::GeGluTanh && cfg.tied_embeddings,
+		      "GGUF gemma fields match");
+		CHECK(std::fabs(cfg.embed_scale - 8.0f) < 1e-5f, "GGUF gemma embed_scale == sqrt(64)");
+		::unlink(path.c_str());
+	}
+
+	/* 2. GGUF gemma2 (27B fallback scale 1/sqrt(144), softcaps, alternating SWA, llama.cpp post_attention_norm + post_ffw_norm) */
+	{
+		const std::string path = base + "_g2.gguf";
+		MiniGgufWriter    w;
+		w.add_str("general.architecture", "gemma2");
+		w.add_u32("gemma2.block_count", 4u);
+		w.add_u32("gemma2.embedding_length", 4608u);
+		w.add_u32("gemma2.feed_forward_length", 36864u);
+		w.add_u32("gemma2.attention.head_count", 32u);
+		w.add_u32("gemma2.attention.head_count_kv", 16u);
+		w.add_u32("gemma2.attention.key_length", 128u);
+		w.add_f32("gemma2.attention.layer_norm_rms_epsilon", 1e-6f);
+		w.add_f32("gemma2.attn_logit_softcapping", 50.0f);
+		w.add_f32("gemma2.final_logit_softcapping", 30.0f);
+		w.add_u32("gemma2.attention.sliding_window", 4096u);
+		w.add_u32("gemma2.vocab_size", 256000u);
+		CHECK(w.write_file(path), "write g2 27b metadata gguf");
+
+		GgufFile    g;
+		ModelConfig cfg{};
+		std::string err;
+		CHECK(g.open(path, &err) == 0 && g.parse_model_config(cfg, &err) == 0,
+		      "GGUF gemma2 27B parse succeeds");
+		CHECK(cfg.arch == ArchKind::Gemma && cfg.has_post_norms && cfg.rope_neox,
+		      "GGUF gemma2 flags");
+		CHECK(cfg.attn_logit_softcap == 50.0f && cfg.final_logit_softcap == 30.0f,
+		      "GGUF gemma2 softcaps");
+		CHECK(std::fabs(cfg.attn_scale_override - (1.0f / 12.0f)) < 1e-6f,
+		      "GGUF gemma2 27B fallback scale == 1/sqrt(144)");
+		CHECK(cfg.layer_sliding_window(0u) == 4096u && cfg.layer_sliding_window(1u) == 0u &&
+		              cfg.layer_sliding_window(2u) == 4096u &&
+		              cfg.layer_sliding_window(3u) == 0u,
+		      "GGUF gemma2 alternating SWA default");
+		::unlink(path.c_str());
+	}
+
+	/* 3. GGUF gemma2 2B (2304/8/256): no 27B fallback override */
+	{
+		const std::string path = base + "_g2_2b.gguf";
+		MiniGgufWriter    w;
+		w.add_str("general.architecture", "gemma2");
+		w.add_u32("gemma2.block_count", 2u);
+		w.add_u32("gemma2.embedding_length", 2304u);
+		w.add_u32("gemma2.feed_forward_length", 9216u);
+		w.add_u32("gemma2.attention.head_count", 8u);
+		w.add_u32("gemma2.attention.head_count_kv", 4u);
+		w.add_u32("gemma2.attention.key_length", 256u);
+		w.add_f32("gemma2.attention.layer_norm_rms_epsilon", 1e-6f);
+		w.add_u32("gemma2.vocab_size", 256000u);
+		CHECK(w.write_file(path), "write g2 2b gguf");
+
+		GgufFile    g;
+		ModelConfig cfg{};
+		CHECK(g.open(path, nullptr) == 0 && g.parse_model_config(cfg, nullptr) == 0,
+		      "GGUF gemma2 2B parse succeeds");
+		CHECK(cfg.attn_scale_override == 0.0f &&
+		              std::fabs(cfg.effective_attn_scale() - (1.0f / 16.0f)) < 1e-6f,
+		      "GGUF gemma2 2B uses 1/sqrt(256)");
+		::unlink(path.c_str());
+	}
+
+	/* 4. GGUF gemma3 27B (5376/32/128 -> 1/sqrt(168), 5:1 SWA, rope.freq_base_swa default 10000) */
+	{
+		const std::string path = base + "_g3_27b.gguf";
+		MiniGgufWriter    w;
+		w.add_str("general.architecture", "gemma3");
+		w.add_u32("gemma3.block_count", 6u);
+		w.add_u32("gemma3.embedding_length", 5376u);
+		w.add_u32("gemma3.feed_forward_length", 21504u);
+		w.add_u32("gemma3.attention.head_count", 32u);
+		w.add_u32("gemma3.attention.head_count_kv", 16u);
+		w.add_u32("gemma3.attention.key_length", 128u);
+		w.add_f32("gemma3.attention.layer_norm_rms_epsilon", 1e-6f);
+		w.add_f32("gemma3.rope.freq_base", 1000000.0f);
+		w.add_u32("gemma3.attention.sliding_window", 1024u);
+		w.add_u32("gemma3.vocab_size", 262208u);
+		CHECK(w.write_file(path), "write g3 27b gguf");
+
+		GgufFile    g;
+		ModelConfig cfg{};
+		std::string err;
+		CHECK(g.open(path, &err) == 0 && g.parse_model_config(cfg, &err) == 0,
+		      "GGUF gemma3 27B parse succeeds");
+		CHECK(cfg.arch == ArchKind::Gemma && cfg.has_post_norms && cfg.rope_neox,
+		      "GGUF gemma3 flags");
+		CHECK(std::fabs(cfg.attn_scale_override - (1.0f / std::sqrt(168.0f))) < 1e-6f,
+		      "GGUF gemma3 27B fallback scale == 1/sqrt(168)");
+		CHECK(cfg.rope_theta == 1000000.0f && cfg.rope_theta_local == 10000.0f,
+		      "GGUF gemma3 default local theta == 10000");
+		CHECK(cfg.layer_sliding_window(0u) == 1024u && cfg.layer_sliding_window(4u) == 1024u &&
+		              cfg.layer_sliding_window(5u) == 0u,
+		      "GGUF gemma3 5:1 SWA default");
+		::unlink(path.c_str());
+	}
+
+	/* 5. GGUF gemma3 real llama.cpp 4-norm tensor names (post_attention_norm + post_ffw_norm) + explicit rope.freq_base_swa */
+	{
+		const std::string path = base + "_g3_llamacpp_norms.gguf";
+		const uint32_t    d = 16u, ff = 32u, nh = 2u, nkv = 1u, hd = 8u, vocab = 16u;
+		MiniGgufWriter    w;
+		w.add_str("general.architecture", "gemma3");
+		w.add_u32("gemma3.block_count", 1u);
+		w.add_u32("gemma3.embedding_length", d);
+		w.add_u32("gemma3.feed_forward_length", ff);
+		w.add_u32("gemma3.attention.head_count", nh);
+		w.add_u32("gemma3.attention.head_count_kv", nkv);
+		w.add_u32("gemma3.attention.key_length", hd);
+		w.add_f32("gemma3.attention.layer_norm_rms_epsilon", 1e-6f);
+		w.add_f32("gemma3.rope.freq_base", 1000000.0f);
+		w.add_f32("gemma3.rope.freq_base_swa", 12345.0f);
+		w.add_u32("gemma3.attention.sliding_window", 512u);
+		w.add_f32_tensor("token_embd.weight", {d, vocab});
+		w.add_f32_tensor("output_norm.weight", {d});
+		w.add_f32_tensor("blk.0.attn_norm.weight", {d});
+		w.add_f32_tensor("blk.0.post_attention_norm.weight", {d});
+		w.add_f32_tensor("blk.0.ffn_norm.weight", {d});
+		w.add_f32_tensor("blk.0.post_ffw_norm.weight", {d});
+		w.add_f32_tensor("blk.0.attn_q.weight", {d, nh * hd});
+		w.add_f32_tensor("blk.0.attn_k.weight", {d, nkv * hd});
+		w.add_f32_tensor("blk.0.attn_v.weight", {d, nkv * hd});
+		w.add_f32_tensor("blk.0.attn_output.weight", {nh * hd, d});
+		w.add_f32_tensor("blk.0.ffn_gate.weight", {d, ff});
+		w.add_f32_tensor("blk.0.ffn_up.weight", {d, ff});
+		w.add_f32_tensor("blk.0.ffn_down.weight", {ff, d});
+		CHECK(w.write_file(path), "write g3 llamacpp norms gguf");
+
+		std::unique_ptr<ModelStore> store;
+		std::string                 err;
+		CHECK(open_model_store(path, store, &err) == 0, "open g3 llamacpp store");
+		ModelConfig cfg{};
+		CHECK(store->parse_model_config(cfg, &err) == 0, "parse g3 llamacpp cfg");
+		CHECK(cfg.rope_theta_local == 12345.0f, "explicit rope.freq_base_swa parsed");
+		WeightLoadPlan      plan{0u, 1u, true, true, {}};
+		ModelWeightManifest m;
+		CHECK(resolve_model_weights(*store, cfg, plan, m) == 0,
+		      "resolve llama.cpp post_attention_norm + post_ffw_norm");
+		CHECK(m.layers.size() == 1u && m.layers[0].attn_post_norm &&
+		              m.layers[0].attn_post_norm->name == "blk.0.post_attention_norm.weight" &&
+		              m.layers[0].ffn_post_norm &&
+		              m.layers[0].ffn_post_norm->name == "blk.0.post_ffw_norm.weight" &&
+		              m.layers[0].ffn_norm &&
+		              m.layers[0].ffn_norm->name == "blk.0.ffn_norm.weight",
+		      "llama.cpp 4-norm tensors bound distinctly");
+		::unlink(path.c_str());
+	}
+
+	/* 6. GGUF negative softcap rejected with -EINVAL */
+	{
+		const std::string path = base + "_bad_sc.gguf";
+		MiniGgufWriter    w;
+		w.add_str("general.architecture", "gemma2");
+		w.add_u32("gemma2.block_count", 1u);
+		w.add_u32("gemma2.embedding_length", 16u);
+		w.add_u32("gemma2.feed_forward_length", 32u);
+		w.add_u32("gemma2.attention.head_count", 2u);
+		w.add_u32("gemma2.attention.head_count_kv", 1u);
+		w.add_f32("gemma2.attention.layer_norm_rms_epsilon", 1e-6f);
+		w.add_f32("gemma2.attn_logit_softcapping", -1.0f);
+		w.add_u32("gemma2.vocab_size", 16u);
+		CHECK(w.write_file(path), "write bad softcap gguf");
+
+		GgufFile    g;
+		ModelConfig cfg{};
+		CHECK(g.open(path, nullptr) == 0 && g.parse_model_config(cfg, nullptr) == -EINVAL,
+		      "GGUF negative softcap returns -EINVAL");
+		::unlink(path.c_str());
+	}
+}
+
 } /* namespace */
 
 int main()
 {
 	test_gemma_contracts_and_manifest();
+	test_gemma_hf_loaders();
+	test_gemma_gguf_loaders();
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_gemma: %d failure(s)\n", g_failures);
 		return 1;
