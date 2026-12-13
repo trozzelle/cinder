@@ -67,6 +67,8 @@ private:
 		NegExpF32      = 3, /* -expf(F32(x)) for linear_attn.A_log -> ssm_a */
 		CastF32        = 4, /* F16/BF16 -> F32 (e.g. dt_bias, ssm_norm, conv1d) */
 		StackedExperts = 5, /* per-expert experts.{e}.* stacked into 3D [in, out, E] */
+		MlxFp4         = 6, /* native 2-plane WeightFormat::Fp4 (mxfp4 / nvfp4) */
+		MlxFp8         = 7, /* native 2-plane WeightFormat::Fp8Block2D (mxfp8 E8M0) */
 	};
 
 	struct TensorRecipe {
