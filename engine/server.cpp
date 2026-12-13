@@ -11,6 +11,7 @@
 #include "sampling.h"
 #include "scope_server.h"
 #include "server_anthropic.h"
+#include "server_ollama.h"
 #include "server_responses.h"
 #include "thinking_budget.h"
 #include "tool_call.h"
@@ -24,6 +25,7 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <filesystem>
 #include <limits>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -415,11 +417,11 @@ void send_json_error(int fd, int code, const std::string &msg, const char *err_t
 	send_http_response(fd, code, "application/json", json_stringify(root));
 }
 
-bool start_sse_response(int fd)
+bool start_sse_response(int fd, const char *content_type = "text/event-stream; charset=utf-8")
 {
 	std::ostringstream ss;
 	ss << "HTTP/1.1 200 OK\r\n"
-	   << "Content-Type: text/event-stream; charset=utf-8\r\n"
+	   << "Content-Type: " << content_type << "\r\n"
 	   << "Cache-Control: no-cache\r\n"
 	   << "Transfer-Encoding: chunked\r\n";
 	if (!g_cors_reply_policy.allow_origin.empty()) {
@@ -437,6 +439,8 @@ struct SseStream {
 	std::atomic<bool> &cancel_flag;
 	bool started = false;
 	bool ok      = true;
+	const char *content_type =
+		"text/event-stream; charset=utf-8"; /* "application/x-ndjson" for the Ollama routes */
 
 	bool ensure_started()
 	{
@@ -444,7 +448,7 @@ struct SseStream {
 			return false;
 		if (!started) {
 			started = true;
-			if (!start_sse_response(fd)) {
+			if (!start_sse_response(fd, content_type)) {
 				ok = false;
 				cancel_flag.store(true, std::memory_order_relaxed);
 				return false;
@@ -1507,6 +1511,22 @@ void send_anthropic_error(int fd, int code, const std::string &msg)
 {
 	send_http_response(fd, code, "application/json",
 			   format_anthropic_error(anthropic_error_type_for_status(code), msg));
+}
+
+#ifndef CINDER_VERSION_STRING
+#define CINDER_VERSION_STRING "dev"
+#endif
+
+/* ---- Ollama compatibility (/api routes) ---- */
+
+bool is_ollama_path(const std::string &path)
+{
+	return path.rfind("/api/", 0u) == 0u;
+}
+
+void send_ollama_error(int fd, int code, const std::string &msg)
+{
+	send_http_response(fd, code, "application/json", format_ollama_error(msg));
 }
 
 /*
@@ -2968,6 +2988,8 @@ void CinderServer::handle_connection(int fd)
 		/* The request line may have named the endpoint already: its clients expect its own error envelope. */
 		if (is_anthropic_path(req.path))
 			send_anthropic_error(fd, rrc, http_status_text(rrc));
+		else if (is_ollama_path(req.path))
+			send_ollama_error(fd, rrc, http_status_text(rrc));
 		else
 			send_json_error(fd, rrc, http_status_text(rrc));
 		return;
@@ -3005,6 +3027,8 @@ void CinderServer::handle_connection(int fd)
 		g_cors_reply_policy = CorsReplyPolicy{};
 		if (is_anthropic_path(req.path))
 			send_anthropic_error(fd, 403, msg);
+		else if (is_ollama_path(req.path))
+			send_ollama_error(fd, 403, msg);
 		else
 			send_json_error(fd, 403, msg, "forbidden");
 	};
@@ -3041,7 +3065,10 @@ void CinderServer::handle_connection(int fd)
 
 	auto require_method = [&](const char *expected) -> bool {
 		if (req.method != expected) {
-			send_json_error(fd, 405, "method not allowed");
+			if (is_ollama_path(req.path))
+				send_ollama_error(fd, 405, "method not allowed");
+			else
+				send_json_error(fd, 405, "method not allowed");
 			return false;
 		}
 		return true;
@@ -3058,6 +3085,8 @@ void CinderServer::handle_connection(int fd)
 	if (!opts_.api_key.empty() && !verify_request_api_key(req.headers, opts_.api_key)) {
 		if (is_anthropic_path(req.path))
 			send_anthropic_error(fd, 401, "invalid or missing API key");
+		else if (is_ollama_path(req.path))
+			send_ollama_error(fd, 401, "invalid or missing API key");
 		else
 			send_json_error(fd, 401, "invalid or missing API key", "authentication_error");
 		return;
@@ -3157,6 +3186,36 @@ void CinderServer::handle_connection(int fd)
 		return;
 	}
 
+	if (is_ollama_path(req.path)) {
+		const bool get_route = req.path == "/api/version" || req.path == "/api/tags" ||
+		                       req.path == "/api/ps";
+		const bool post_route = req.path == "/api/show" || req.path == "/api/chat" ||
+		                        req.path == "/api/generate" || req.path == "/api/embed" ||
+		                        req.path == "/api/embeddings";
+		if (!get_route && !post_route) {
+			send_ollama_error(fd, 404, "unknown endpoint: " + req.path);
+			return;
+		}
+		if (!require_method(get_route ? "GET" : "POST"))
+			return;
+		if (req.path == "/api/version")
+			send_http_response(fd, 200, "application/json",
+			                   format_ollama_version(CINDER_VERSION_STRING));
+		else if (req.path == "/api/tags")
+			handle_ollama_tags(fd);
+		else if (req.path == "/api/ps")
+			handle_ollama_ps(fd);
+		else if (req.path == "/api/show")
+			handle_ollama_show(fd, req.body);
+		else if (req.path == "/api/chat")
+			handle_ollama_chat(fd, req.body, req.headers);
+		else if (req.path == "/api/generate")
+			handle_ollama_generate(fd, req.body, req.headers);
+		else
+			handle_ollama_embed(fd, req.body, /*legacy=*/req.path == "/api/embeddings");
+		return;
+	}
+
 	send_json_error(fd, 404, "unknown endpoint: " + req.path);
 }
 
@@ -3166,6 +3225,8 @@ bool CinderServer::parse_ready_json_request(int fd, const std::string &body, Jso
 	auto reject = [&](int code, const std::string &msg, const char *openai_type) {
 		if (style == ApiErrorStyle::Anthropic)
 			send_anthropic_error(fd, code, msg);
+		else if (style == ApiErrorStyle::Ollama)
+			send_ollama_error(fd, code, msg);
 		else
 			send_json_error(fd, code, msg, openai_type);
 	};
@@ -3220,6 +3281,8 @@ struct CinderServer::AdapterJobSpec {
 	const OpenAiSamplerFields *samplers = nullptr; /* null: the server defaults */
 	int32_t thinking_budget_tokens = -1; /* explicit cap on reasoning tokens; negative: none */
 	std::string_view reasoning_effort;   /* symbolic effort ("" when absent) */
+	const std::string *raw_prompt =
+		nullptr; /* non-null: tokenized verbatim, no chat template */
 };
 
 struct CinderServer::PreparedAdapterJob {
@@ -3276,9 +3339,13 @@ int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapte
 		return code;
 
 	uint32_t sys_prefix_len = 0u;
-	if (engine_.tokenizer().format_messages(engine_.config().arch, *spec.messages, true, spec.enable_thinking,
-						job->req.prompt_ids, &sys_prefix_len,
-						out.tools_active ? spec.chat_tools : nullptr, nullptr, &err) != 0) {
+	if (spec.raw_prompt) {
+		job->req.prompt_ids = engine_.tokenizer().encode(
+			*spec.raw_prompt, engine_.tokenizer().should_add_bos(*spec.raw_prompt));
+	} else if (engine_.tokenizer().format_messages(
+			   engine_.config().arch, *spec.messages, true, spec.enable_thinking,
+			   job->req.prompt_ids, &sys_prefix_len,
+			   out.tools_active ? spec.chat_tools : nullptr, nullptr, &err) != 0) {
 		if (err.empty())
 			err = "failed to render chat template";
 		return 400;
@@ -5002,6 +5069,572 @@ void CinderServer::handle_responses(int fd,
 		return;
 	}
 	send_http_response(fd, 200, "application/json", builder.response_json());
+}
+
+/* ---- Ollama-compatible API (/api routes, engine/server_ollama.h) ---- */
+
+namespace
+{
+
+int64_t wall_clock_ns()
+{
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(
+		       std::chrono::system_clock::now().time_since_epoch())
+	        .count();
+}
+
+int64_t ns_since(std::chrono::steady_clock::time_point t0)
+{
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(
+		       std::chrono::steady_clock::now() - t0)
+	        .count();
+}
+
+/* Total size of the model files on disk (a file, or every regular file under a checkpoint directory). */
+int64_t model_disk_bytes(const std::string &path)
+{
+	namespace fs = std::filesystem;
+	std::error_code ec;
+	if (fs::is_regular_file(path, ec))
+		return static_cast<int64_t>(fs::file_size(path, ec));
+	int64_t total = 0;
+	for (fs::recursive_directory_iterator
+	             it(path, fs::directory_options::skip_permission_denied, ec),
+	     end;
+	     !ec && it != end; it.increment(ec)) {
+		std::error_code fec;
+		if (it->is_regular_file(fec))
+			total += static_cast<int64_t>(it->file_size(fec));
+	}
+	return total;
+}
+
+/* The sampler options of an Ollama request, applied over the engine defaults (every unset one stays the sentinel). */
+void apply_ollama_options(const OllamaOptions &o, GenerateRequest &req)
+{
+	req.min_p = o.min_p;
+	req.typical_p = o.typical_p;
+	req.repeat_penalty = o.repeat_penalty;
+	req.repeat_last_n = o.repeat_last_n;
+	req.xtc_probability = o.xtc_probability;
+	req.xtc_threshold = o.xtc_threshold;
+	req.dry_multiplier = o.dry_multiplier;
+	req.dry_base = o.dry_base;
+	req.dry_allowed_length = o.dry_allowed_length;
+	req.dry_penalty_last_n = o.dry_penalty_last_n;
+	req.dry_sequence_breakers = o.dry_sequence_breakers;
+	req.has_dry_sequence_breakers = o.has_dry_sequence_breakers;
+	req.presence_penalty = o.presence_penalty;
+	req.frequency_penalty = o.frequency_penalty;
+	req.seed = o.seed;
+	req.has_seed = o.has_seed;
+}
+
+/* True when the rendered prompt ends inside an open <think> block (the template prefilled it). */
+bool prompt_ends_in_open_think(const Tokenizer &tok, const std::vector<int32_t> &ids)
+{
+	constexpr std::string_view kOpen = "<think>";
+	std::string tail;
+	for (size_t i = ids.size() > 4u ? ids.size() - 4u : 0u; i < ids.size(); i++)
+		tail += tok.decode_token(ids[i]);
+	while (!tail.empty() && std::isspace(static_cast<unsigned char>(tail.back())))
+		tail.pop_back();
+	return tail.size() >= kOpen.size() &&
+	       tail.compare(tail.size() - kOpen.size(), kOpen.size(), kOpen) == 0;
+}
+
+OllamaModelDetails ollama_details(const std::string &model_path, const std::string &arch_name)
+{
+	OllamaModelDetails d;
+	const bool gguf = model_path.size() >= 5u &&
+	                  model_path.compare(model_path.size() - 5u, 5u, ".gguf") == 0;
+	d.format = gguf ? "gguf" : "safetensors";
+	d.family = arch_name;
+	return d;
+}
+
+} /* namespace */
+
+/* An /api/chat or /api/generate request in engine terms; run_ollama_generation prepares, runs and answers it. */
+struct CinderServer::OllamaGeneration {
+	AdapterJobSpec spec;
+	const OllamaOptions *options = nullptr;
+	OllamaThink think;
+	const std::unordered_map<std::string, std::string> *headers = nullptr;
+	std::string model;
+	bool chat = true;
+	bool stream = true;
+	std::chrono::steady_clock::time_point t_start;
+	int64_t load_ns = 0;
+};
+
+void CinderServer::list_ollama_models(std::vector<OllamaModelEntry> &out, bool resident_only)
+{
+	if (!model_listed())
+		return;
+	EngineLease lease;
+	const bool resident = acquire_engine_lease(lease, /*wake=*/false);
+	if (resident_only && !resident)
+		return;
+	OllamaModelEntry m;
+	m.name = model_alias_;
+	m.size = model_disk_bytes(opts_.engine.model_path);
+	struct stat st{};
+	const int64_t mtime_s = ::stat(opts_.engine.model_path.c_str(), &st) == 0
+	                                ? static_cast<int64_t>(st.st_mtime)
+	                                : static_cast<int64_t>(std::time(nullptr));
+	m.modified_at = format_ollama_timestamp(mtime_s * 1000000000);
+	m.details = ollama_details(opts_.engine.model_path,
+	                           resident ? engine_.config().arch_name : std::string());
+	if (resident) {
+		m.size_vram = resolved_mode_.load(std::memory_order_acquire) == ExecMode::SingleCpu
+		                      ? 0
+		                      : m.size;
+		m.context_length = static_cast<int64_t>(engine_.options().context_len);
+	}
+	out.push_back(std::move(m));
+}
+
+void CinderServer::handle_ollama_tags(int fd)
+{
+	std::vector<OllamaModelEntry> models;
+	list_ollama_models(models, /*resident_only=*/false);
+	send_http_response(fd, 200, "application/json", format_ollama_tags(models));
+}
+
+void CinderServer::handle_ollama_ps(int fd)
+{
+	std::vector<OllamaModelEntry> models;
+	list_ollama_models(models, /*resident_only=*/true);
+	send_http_response(fd, 200, "application/json", format_ollama_ps(models));
+}
+
+void CinderServer::handle_ollama_show(int fd, const std::string &body)
+{
+	JsonValue j;
+	EngineLease lease;
+	if (!parse_ready_json_request(fd, body, j, lease, ApiErrorStyle::Ollama))
+		return;
+	std::string model, err;
+	if (!parse_ollama_show_request(j, model, err)) {
+		send_ollama_error(fd, 400, err);
+		return;
+	}
+	const ModelConfig &cfg = engine_.config();
+	OllamaShowInfo info;
+	info.modelfile = "# Modelfile served by cinder\nFROM " + model_alias_ + "\n";
+	info.template_text = engine_.tokenizer().chat_template();
+	info.details = ollama_details(opts_.engine.model_path, cfg.arch_name);
+	info.model_info["general.architecture"] = cfg.arch_name;
+	info.model_info[cfg.arch_name + ".context_length"] = static_cast<int64_t>(cfg.max_seq_len);
+	info.model_info[cfg.arch_name + ".embedding_length"] = static_cast<int64_t>(cfg.d_model);
+	info.model_info[cfg.arch_name + ".block_count"] = static_cast<int64_t>(cfg.n_layers);
+	info.model_info[cfg.arch_name + ".attention.head_count"] =
+		static_cast<int64_t>(cfg.n_heads);
+	info.model_info[cfg.arch_name + ".attention.head_count_kv"] =
+		static_cast<int64_t>(cfg.n_kv_heads);
+	info.capabilities.push_back("completion");
+	if (resolve_tool_call_format(opts_.tool_call_parser, engine_.tokenizer().chat_template(),
+	                             engine_.tokenizer(), cfg.arch)
+	            .format != ToolCallFormat::None)
+		info.capabilities.push_back("tools");
+	if (reasoning_enabled_for_model())
+		info.capabilities.push_back("thinking");
+	send_http_response(fd, 200, "application/json", format_ollama_show(info));
+}
+
+void CinderServer::handle_ollama_embed(int fd, const std::string &body, bool legacy)
+{
+	const auto t0 = std::chrono::steady_clock::now();
+	JsonValue j;
+	EngineLease lease;
+	if (!parse_ready_json_request(fd, body, j, lease, ApiErrorStyle::Ollama))
+		return;
+	const int64_t load_ns = ns_since(t0);
+	OllamaEmbedRequest p;
+	std::string perr;
+	if (parse_ollama_embed_request(j, legacy, p, perr) != 0) {
+		send_ollama_error(fd, 400, perr);
+		return;
+	}
+	const std::string model = p.model.empty() ? model_alias_ : p.model;
+	if (p.inputs.empty()) {
+		send_http_response(
+			fd, 200, "application/json",
+			format_ollama_embed_response(model, {}, ns_since(t0), load_ns, 0, legacy));
+		return;
+	}
+
+	const uint32_t d_model = engine_.config().d_model;
+	const size_t max_len =
+		std::min<size_t>(engine_.options().context_len, engine_.effective_kv_seq_limit());
+	if (p.dimensions > static_cast<int64_t>(d_model)) {
+		send_ollama_error(fd, 400,
+		                  "'dimensions' must be between 1 and " + std::to_string(d_model));
+		return;
+	}
+	const uint32_t dims = p.dimensions > 0 ? static_cast<uint32_t>(p.dimensions) : d_model;
+
+	auto job = std::make_shared<EmbedJob>();
+	uint64_t prompt_tokens = 0u;
+	for (const std::string &text : p.inputs) {
+		std::vector<int32_t> ids = engine_.tokenizer().encode(text, false);
+		if (ids.empty()) {
+			send_ollama_error(fd, 400, "an input produced no tokens");
+			return;
+		}
+		if (ids.size() > max_len) {
+			if (!p.truncate) {
+				send_ollama_error(
+					fd, 400,
+					"an input exceeds the model context (" +
+						std::to_string(max_len) +
+						" tokens); set truncate to true to cut it");
+				return;
+			}
+			ids.resize(max_len);
+		}
+		prompt_tokens += ids.size();
+		job->inputs.push_back(std::move(ids));
+	}
+
+	std::string reject_msg;
+	if (int rej = enqueue_embed_and_wait(fd, job, reject_msg); rej != 0) {
+		send_ollama_error(fd, rej,
+		                  !reject_msg.empty() ? reject_msg : "service unavailable");
+		return;
+	}
+	if (job->rc != 0) {
+		if (job->rc == -ECANCELED) {
+			if (!job->cancel_flag.load(std::memory_order_relaxed))
+				send_ollama_error(
+					fd, 503, job->err.empty() ? "request cancelled" : job->err);
+		} else if (job->rc == -ENOTSUP) {
+			send_ollama_error(fd, 501,
+			                  "embeddings are not supported by this model or backend");
+		} else if (job->rc == -EINVAL || job->rc == -ENOSPC) {
+			send_ollama_error(fd, 400,
+			                  job->err.empty() ? "invalid embedding input" : job->err);
+		} else {
+			send_ollama_error(fd, 500,
+			                  job->err.empty() ? "embedding failed" : job->err);
+		}
+		return;
+	}
+	for (std::vector<float> &v : job->out) {
+		if (v.size() != d_model) {
+			send_ollama_error(fd, 500, "embedding has an unexpected size");
+			return;
+		}
+		if (dims < d_model) {
+			/* Matryoshka: keep the leading `dims` values and re-normalize them to unit length. */
+			v.resize(dims);
+			double ss = 0.0;
+			for (float x : v)
+				ss += static_cast<double>(x) * static_cast<double>(x);
+			if (ss > 0.0 && std::isfinite(ss)) {
+				const double inv = 1.0 / std::sqrt(ss);
+				for (float &x : v)
+					x = static_cast<float>(static_cast<double>(x) * inv);
+			}
+		}
+		for (float x : v) {
+			if (!std::isfinite(x)) {
+				send_ollama_error(fd, 500,
+				                  "the model produced a non-finite embedding");
+				return;
+			}
+		}
+	}
+	send_http_response(fd, 200, "application/json",
+	                   format_ollama_embed_response(model, job->out, ns_since(t0), load_ns,
+	                                                static_cast<int64_t>(prompt_tokens),
+	                                                legacy));
+}
+
+void CinderServer::run_ollama_generation(int fd, OllamaGeneration &g)
+{
+	/* think: true / false / an effort tier over the server's own --thinking-token-budget / --strict-thinking. */
+	bool enable = opts_.default_enable_thinking;
+	int32_t budget = opts_.thinking_token_budget;
+	bool strict = opts_.strict_thinking;
+	if (g.think.present) {
+		if (!g.think.enabled || !g.think.effort.empty()) {
+			const ReasoningEffortResolution r = resolve_reasoning_effort(
+				g.think.enabled ? std::string_view(g.think.effort)
+				                : std::string_view("none"));
+			enable = r.enable_thinking;
+			budget = r.budget_tokens;
+			strict = r.strict_thinking;
+		} else {
+			enable = true; /* think: true keeps the server's own budget */
+		}
+	}
+	const OllamaOptions &o = *g.options;
+	g.spec.enable_thinking = enable;
+	g.spec.max_tokens = o.num_predict > 0 ? static_cast<uint32_t>(o.num_predict) : 0u;
+	g.spec.temperature = o.temperature;
+	g.spec.top_p = o.top_p;
+	g.spec.top_k = o.top_k;
+	g.spec.stop_sequences = &o.stop;
+
+	PreparedAdapterJob prep;
+	std::string perr;
+	if (const int code = prepare_adapter_job(g.spec, prep, perr); code != 0) {
+		send_ollama_error(fd, code, perr);
+		return;
+	}
+	const std::shared_ptr<PendingJob> job = prep.job;
+	apply_ollama_options(o, job->req);
+	if (reasoning_enabled_for_model() && (budget >= 0 || (strict && !enable))) {
+		const ThinkingTokenIds ids = resolve_thinking_token_ids(engine_.tokenizer());
+		ThinkingBudgetConfig cfg;
+		cfg.max_thinking_tokens = budget;
+		cfg.strict_thinking = strict && !enable;
+		cfg.prompt_prefilled_think =
+			prompt_ends_in_open_think(engine_.tokenizer(), job->req.prompt_ids);
+		cfg.open_think_ids = ids.open_ids;
+		cfg.close_think_ids = ids.close_ids;
+		cfg.leading_whitespace = ids.leading_whitespace;
+		auto wrapped =
+			std::make_shared<ThinkingBudgetConstraint>(std::move(cfg), prep.constraint);
+		if (wrapped->active())
+			job->req.constraint = std::move(wrapped);
+	}
+
+	scope::ScopeHookError scope_err;
+	auto scope_guard = scope_server_
+	                           ? scope_server_->attach_request_hooks(
+					     *g.headers, model_alias_, engine_.tokenizer(),
+					     job->req, job->on_scope_prefill, job->on_scope_token,
+					     scope::is_loopback_peer(fd), &scope_err)
+	                           : scope::ScopeServer::RequestHookGuard{};
+	if (scope_err.http_status != 0) {
+		send_ollama_error(fd, scope_err.http_status, scope_err.detail);
+		return;
+	}
+
+	SseStream nd{fd, job->cancel_flag};
+	nd.content_type = "application/x-ndjson";
+	OllamaChunk whole; /* what a non-streamed reply carries */
+	auto emit = [&](OllamaChunk c) {
+		c.model = g.model;
+		c.created_at = format_ollama_timestamp(wall_clock_ns());
+		(void)nd.send_raw(
+			(g.chat ? format_ollama_chat_chunk(c) : format_ollama_generate_chunk(c)) +
+			"\n");
+	};
+	/* A failure is an HTTP error until the first line has gone out, an in-band {"error"} line after. */
+	auto fail = [&](int code, const std::string &msg) {
+		if (!nd.started) {
+			send_ollama_error(fd, code, msg);
+		} else {
+			(void)nd.send_raw(format_ollama_error(msg) + "\n");
+			nd.finish_eof();
+		}
+	};
+	OutputRouter router(prep.split_reasoning, prep.tools_active, prep.tool_format, g.spec.tools,
+	                    prep.constraint != nullptr,
+	                    /*parallel_calls=*/true,
+	                    {[&](const std::string &t) {
+				     if (g.stream) {
+					     OllamaChunk c;
+					     c.thinking = t;
+					     emit(std::move(c));
+				     } else {
+					     whole.thinking += t;
+				     }
+			     },
+	                     [&](const std::string &t) {
+				     if (g.stream) {
+					     OllamaChunk c;
+					     c.content = t;
+					     emit(std::move(c));
+				     } else {
+					     whole.content += t;
+				     }
+			     },
+	                     [&](const ParsedToolCall &tc) {
+				     if (g.stream) {
+					     OllamaChunk c;
+					     c.tool_calls.push_back(tc);
+					     emit(std::move(c));
+				     } else {
+					     whole.tool_calls.push_back(tc);
+				     }
+			     }});
+	if (!scope_err.edit_reply_prefix.empty())
+		router.prime(engine_.tokenizer(), scope_err.edit_reply_prefix);
+
+	job->on_token = [&](int32_t tok_id, const std::string &piece) {
+		if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
+			return;
+		if (peer_disconnected(fd)) {
+			job->cancel_flag.store(true, std::memory_order_relaxed);
+			nd.ok = false;
+			return;
+		}
+		router.feed(piece);
+	};
+
+	/* enqueue_and_wait polls the peer every 25 ms while the job is queued or prefilling, writing nothing, and
+	 * cancels the job on hang-up. */
+	std::string reject_msg;
+	if (int rej = enqueue_and_wait(fd, job, reject_msg); rej != 0) {
+		send_ollama_error(fd, rej,
+		                  !reject_msg.empty() ? reject_msg : "service unavailable");
+		return;
+	}
+	if (job->cancel_flag.load(std::memory_order_relaxed) || !nd.ok) {
+		nd.finish_eof(); /* the client went away (or stopped reading) */
+		return;
+	}
+	if (job->stats.cancelled || job->rc == -ECANCELED) {
+		fail(503, job->err.empty() ? "request cancelled" : job->err);
+		return;
+	}
+	if (job->rc != 0) {
+		if (job->rc == -ENOSPC)
+			fail(400, job->err.empty() ? "prompt exceeds KV pool capacity" : job->err);
+		else
+			fail(500, job->err.empty() ? "generation failed" : job->err);
+		return;
+	}
+	if (prep.constraint && prep.constraint->overflowed()) {
+		fail(500, "the format / tool grammar exceeded the decoder's parse-state limit; "
+		          "simplify the schema "
+		          "(fewer anyOf branches or optional properties)");
+		return;
+	}
+
+	router.finish();
+	const RunStats &st = job->stats;
+	if (const size_t n_calls = router.tool_calls(); n_calls > 0u)
+		tool_calls_total_.fetch_add(n_calls, std::memory_order_relaxed);
+	OllamaChunk &done =
+		whole; /* streamed: nothing was collected, so this is just the closing line */
+	done.done = true;
+	done.done_reason =
+		std::strcmp(compute_finish_reason(job->req, st, engine_.tokenizer()), "length") == 0
+	                ? "length"
+	                : "stop";
+	done.timings.total_duration = ns_since(g.t_start);
+	done.timings.load_duration = g.load_ns;
+	done.timings.prompt_eval_count = st.prompt_tokens;
+	done.timings.prompt_eval_duration = static_cast<int64_t>(st.prefill_ms * 1.0e6);
+	done.timings.eval_count = st.generated_tokens;
+	done.timings.eval_duration = static_cast<int64_t>(st.decode_ms * 1.0e6);
+	if (g.stream) {
+		emit(done);
+		nd.finish_eof();
+		return;
+	}
+	done.model = g.model;
+	done.created_at = format_ollama_timestamp(wall_clock_ns());
+	send_http_response(fd, 200, "application/json",
+	                   g.chat ? format_ollama_chat_chunk(done)
+	                          : format_ollama_generate_chunk(done));
+}
+
+void CinderServer::handle_ollama_chat(int fd, const std::string &body,
+                                      const std::unordered_map<std::string, std::string> &headers)
+{
+	OllamaGeneration g;
+	g.t_start = std::chrono::steady_clock::now();
+	JsonValue j;
+	EngineLease lease;
+	if (!parse_ready_json_request(fd, body, j, lease, ApiErrorStyle::Ollama))
+		return;
+	g.load_ns = ns_since(g.t_start);
+	OllamaChatRequest p;
+	std::string perr;
+	if (parse_ollama_chat_request(j, p, perr) != 0) {
+		send_ollama_error(fd, 400, perr);
+		return;
+	}
+	g.model = p.model.empty() ? model_alias_ : p.model;
+	if (p.messages.empty()) {
+		/* Ollama's "load the model" request: answer without generating. */
+		OllamaChunk c;
+		c.model = g.model;
+		c.created_at = format_ollama_timestamp(wall_clock_ns());
+		c.done = true;
+		c.done_reason = "load";
+		c.timings.load_duration = g.load_ns;
+		c.timings.total_duration = ns_since(g.t_start);
+		send_http_response(fd, 200, p.stream ? "application/x-ndjson" : "application/json",
+		                   format_ollama_chat_chunk(c) + (p.stream ? "\n" : ""));
+		return;
+	}
+	g.chat = true;
+	g.stream = p.stream;
+	g.options = &p.options;
+	g.think = p.think;
+	g.headers = &headers;
+	g.spec.messages = &p.messages;
+	g.spec.tools = &p.tools;
+	g.spec.chat_tools = &p.chat_tools;
+	if (p.format.kind == OllamaFormat::Kind::JsonObject) {
+		g.spec.format.kind = ResponseFormat::Kind::JsonObject;
+	} else if (p.format.kind == OllamaFormat::Kind::JsonSchema) {
+		g.spec.format.kind = ResponseFormat::Kind::JsonSchema;
+		g.spec.format.schema = &p.format.schema;
+	}
+	run_ollama_generation(fd, g);
+}
+
+void CinderServer::handle_ollama_generate(
+	int fd, const std::string &body,
+	const std::unordered_map<std::string, std::string> &headers)
+{
+	OllamaGeneration g;
+	g.t_start = std::chrono::steady_clock::now();
+	JsonValue j;
+	EngineLease lease;
+	if (!parse_ready_json_request(fd, body, j, lease, ApiErrorStyle::Ollama))
+		return;
+	g.load_ns = ns_since(g.t_start);
+	OllamaGenerateRequest p;
+	std::string perr;
+	if (parse_ollama_generate_request(j, p, perr) != 0) {
+		send_ollama_error(fd, 400, perr);
+		return;
+	}
+	g.model = p.model.empty() ? model_alias_ : p.model;
+	if (p.prompt.empty()) {
+		OllamaChunk c;
+		c.model = g.model;
+		c.created_at = format_ollama_timestamp(wall_clock_ns());
+		c.done = true;
+		c.done_reason = "load";
+		c.timings.load_duration = g.load_ns;
+		c.timings.total_duration = ns_since(g.t_start);
+		send_http_response(fd, 200, p.stream ? "application/x-ndjson" : "application/json",
+		                   format_ollama_generate_chunk(c) + (p.stream ? "\n" : ""));
+		return;
+	}
+	std::vector<ChatMessage> messages;
+	const std::vector<ToolFunction> no_tools;
+	if (!p.raw) {
+		if (!p.system.empty())
+			messages.push_back(ChatMessage{"system", p.system});
+		messages.push_back(ChatMessage{"user", p.prompt});
+	}
+	g.chat = false;
+	g.stream = p.stream;
+	g.options = &p.options;
+	g.think = p.think;
+	g.headers = &headers;
+	g.spec.messages = &messages;
+	g.spec.tools = &no_tools;
+	g.spec.raw_prompt = p.raw ? &p.prompt : nullptr;
+	if (p.format.kind == OllamaFormat::Kind::JsonObject) {
+		g.spec.format.kind = ResponseFormat::Kind::JsonObject;
+	} else if (p.format.kind == OllamaFormat::Kind::JsonSchema) {
+		g.spec.format.kind = ResponseFormat::Kind::JsonSchema;
+		g.spec.format.schema = &p.format.schema;
+	}
+	run_ollama_generation(fd, g);
 }
 
 } /* namespace cinder */
