@@ -1821,7 +1821,8 @@ std::shared_ptr<const scope::LoadedJlens> DualGpuEngine::active_jlens() const
 uint32_t DualGpuEngine::compute_effective_kv_seq_limit() const
 {
 	if (cfg_.is_bidirectional())
-		return (cfg_.max_seq_len > 0u) ? std::min(opts_.context_len, cfg_.max_seq_len) : opts_.context_len;
+		return (cfg_.max_seq_len > 0u) ? std::min(opts_.context_len, cfg_.max_seq_len)
+		                               : opts_.context_len;
 	uint32_t min_total = 0u;
 	if (primary_) {
 		const KvPoolStats ps = primary_->kv_pool_stats();
@@ -2181,14 +2182,14 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		shutdown();
 		return -ENOTSUP;
 	}
-	const bool bidir_topology_ok = opts_.mode == ExecMode::SingleCpu ||
-				       opts_.mode == ExecMode::SingleMetal ||
-				       opts_.mode == ExecMode::SingleHip ||
-				       opts_.mode == ExecMode::SingleCuda;
+	const bool bidir_topology_ok =
+		opts_.mode == ExecMode::SingleCpu || opts_.mode == ExecMode::SingleMetal ||
+		opts_.mode == ExecMode::SingleHip || opts_.mode == ExecMode::SingleCuda;
 	if (cfg_.is_bidirectional() && !bidir_topology_ok) {
-		set_err(err, std::string("bidirectional encoder models support only single-cpu, single-metal, "
-					 "single-hip and single-cuda (requested ") +
-				     exec_mode_name(opts_.mode) + ")");
+		set_err(err, std::string("bidirectional encoder models support only single-cpu, "
+		                         "single-metal, "
+		                         "single-hip and single-cuda (requested ") +
+		                     exec_mode_name(opts_.mode) + ")");
 		shutdown();
 		return -ENOTSUP;
 	}
@@ -3294,7 +3295,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		return -EINVAL;
 	}
 
-	if (!cfg_.is_bidirectional() && opts_.prefix_cache_slots > 0u && opts_.prefix_cache_mb > 0u) {
+	if (!cfg_.is_bidirectional() && opts_.prefix_cache_slots > 0u &&
+	    opts_.prefix_cache_mb > 0u) {
 		PrefixCacheConfig pcfg;
 		pcfg.max_slots       = opts_.prefix_cache_slots;
 		pcfg.max_bytes       = opts_.prefix_cache_mb * 1024ull * 1024ull;

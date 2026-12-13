@@ -813,15 +813,28 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	}
 	{
 		auto parse_role = [](const std::string &s, RouterModelRole &out_role) -> bool {
-			if (s == "auto")   { out_role = RouterModelRole::Auto;   return true; }
-			if (s == "chat")   { out_role = RouterModelRole::Chat;   return true; }
-			if (s == "embed")  { out_role = RouterModelRole::Embed;  return true; }
-			if (s == "rerank") { out_role = RouterModelRole::Rerank; return true; }
+			if (s == "auto") {
+				out_role = RouterModelRole::Auto;
+				return true;
+			}
+			if (s == "chat") {
+				out_role = RouterModelRole::Chat;
+				return true;
+			}
+			if (s == "embed") {
+				out_role = RouterModelRole::Embed;
+				return true;
+			}
+			if (s == "rerank") {
+				out_role = RouterModelRole::Rerank;
+				return true;
+			}
 			return false;
 		};
 		RouterModelRole role = RouterModelRole::Auto;
-		bool            has  = false;
-		if (int rc = get_enum(d, t, "role", "auto, chat, embed or rerank", parse_role, role, has))
+		bool has = false;
+		if (int rc = get_enum(d, t, "role", "auto, chat, embed or rerank", parse_role, role,
+		                      has))
 			return rc;
 		if (has)
 			m.role = role;

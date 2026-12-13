@@ -59,9 +59,9 @@ struct RouterProfile {
 };
 
 enum class RouterModelRole : uint8_t {
-	Auto   = 0,
-	Chat   = 1,
-	Embed  = 2,
+	Auto = 0,
+	Chat = 1,
+	Embed = 2,
 	Rerank = 3,
 };
 
@@ -79,7 +79,7 @@ struct RouterModelConfig {
 	bool                      mode_auto = true;                  /* mode = "auto": the pool picks the placement */
 	FitExecMode               mode      = FitExecMode::SingleMetal; /* used when !mode_auto */
 	std::optional<AutoPolicy> auto_policy;                       /* overrides the router-wide policy */
-	RouterModelRole           role      = RouterModelRole::Auto; /* auto | chat | embed | rerank */
+	RouterModelRole role = RouterModelRole::Auto; /* auto | chat | embed | rerank */
 	bool                      pin = false;                       /* never evicted or idle-reaped */
 	std::optional<uint32_t>   idle_ttl_sec;                      /* unset: inherit the router default; 0 = never idle out */
 

@@ -958,10 +958,9 @@ bool is_forwarded_inference_path(std::string_view path)
 	return path == "/v1/chat/completions" || path == "/v1/completions" ||
 	       path == "/v1/embeddings" || path == "/v1/rerank" || path == "/rerank" ||
 	       path == "/v1/messages" || path == "/v1/messages/count_tokens" ||
-	       path == "/v1/responses" ||
-	       path == "/tokenize" || path == "/detokenize" || path == "/api/chat" ||
-	       path == "/api/generate" || path == "/api/embed" || path == "/api/embeddings" ||
-	       path == "/api/show";
+	       path == "/v1/responses" || path == "/tokenize" || path == "/detokenize" ||
+	       path == "/api/chat" || path == "/api/generate" || path == "/api/embed" ||
+	       path == "/api/embeddings" || path == "/api/show";
 }
 
 bool is_profile_overlay_path(std::string_view path)

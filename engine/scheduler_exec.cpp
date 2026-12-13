@@ -1182,24 +1182,20 @@ struct DualGpuEngine::ExecState {
 	}
 
 	int embed_sequence(const std::vector<int32_t> &ids, EmbedPoolMode pool, bool l2_normalize,
-			   std::vector<float> &out, std::string *err,
-			   const std::vector<int32_t> *token_type_ids = nullptr);
-	int run_embed_chunk(const int32_t *ids, uint32_t p, uint32_t n, float *hidden_out, std::string *err,
-			    const int32_t *token_type_ids = nullptr);
-	int rerank_documents(const std::string &query,
-			     const std::vector<std::string> &documents,
-			     const RerankOptions &opts,
-			     RerankResult &out,
-			     std::string *err);
+	                   std::vector<float> &out, std::string *err,
+	                   const std::vector<int32_t> *token_type_ids = nullptr);
+	int run_embed_chunk(const int32_t *ids, uint32_t p, uint32_t n, float *hidden_out,
+	                    std::string *err, const int32_t *token_type_ids = nullptr);
+	int rerank_documents(const std::string &query, const std::vector<std::string> &documents,
+	                     const RerankOptions &opts, RerankResult &out, std::string *err);
 	int score_sequence(const std::vector<int32_t> &all_tokens,
 			   const ScoreSequenceOptions &opts,
 			   ScoreSequenceResult &out,
 			   std::string *err);
 	int run_score_chunk(const int32_t *ids, uint32_t p, uint32_t n,
-			    const scope::ScopePlan *scope_plan,
-			    float *logits_out, std::string *err,
-			    scope::ScopeStepCapture *capture_out = nullptr,
-			    bool last_token_only = false);
+	                    const scope::ScopePlan *scope_plan, float *logits_out, std::string *err,
+	                    scope::ScopeStepCapture *capture_out = nullptr,
+	                    bool last_token_only = false);
 	int harvest_hidden_sequence(const std::vector<int32_t> &all_tokens,
 				    const DualGpuEngine::HarvestHiddenOptions &opts,
 				    const DualGpuEngine::HarvestTokenCallback &on_token,
@@ -5334,13 +5330,9 @@ bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_wai
 	return has_work();
 }
 
-
-int DualGpuEngine::ExecState::run_embed_chunk(const int32_t *ids,
-					      uint32_t p,
-					      uint32_t n,
-					      float *hidden_out,
-					      std::string *err,
-					      const int32_t *token_type_ids)
+int DualGpuEngine::ExecState::run_embed_chunk(const int32_t *ids, uint32_t p, uint32_t n,
+                                              float *hidden_out, std::string *err,
+                                              const int32_t *token_type_ids)
 {
 	constexpr uint32_t kSlot = 0u;
 	ComputeBackend *util_be = (eng_.opts_.mode == ExecMode::PrefillAccel)
@@ -5420,12 +5412,10 @@ int DualGpuEngine::ExecState::run_embed_chunk(const int32_t *ids,
 	return rc;
 }
 
-int DualGpuEngine::ExecState::embed_sequence(const std::vector<int32_t> &ids,
-					     EmbedPoolMode pool,
-					     bool l2_normalize,
-					     std::vector<float> &out,
-					     std::string *err,
-					     const std::vector<int32_t> *token_type_ids)
+int DualGpuEngine::ExecState::embed_sequence(const std::vector<int32_t> &ids, EmbedPoolMode pool,
+                                             bool l2_normalize, std::vector<float> &out,
+                                             std::string *err,
+                                             const std::vector<int32_t> *token_type_ids)
 {
 	out.clear();
 	if (has_work()) {
@@ -5451,8 +5441,8 @@ int DualGpuEngine::ExecState::embed_sequence(const std::vector<int32_t> &ids,
 	}
 	if (ids.size() > eng_.effective_kv_seq_limit()) {
 		set_err(err, eng_.cfg_.is_bidirectional()
-				     ? "embedding input exceeds model max sequence length"
-				     : "embedding input exceeds --kv-pool-tokens capacity");
+		                     ? "embedding input exceeds model max sequence length"
+		                     : "embedding input exceeds --kv-pool-tokens capacity");
 		return -ENOSPC;
 	}
 	const uint32_t vocab = eng_.cfg_.vocab_size;
@@ -5464,11 +5454,10 @@ int DualGpuEngine::ExecState::embed_sequence(const std::vector<int32_t> &ids,
 	}
 
 	const EmbedPoolMode resolved_pool = encoder_resolve_pool_mode(eng_.cfg_, pool);
-	const uint32_t d                  = eng_.cfg_.d_model;
-	const uint32_t n_total            = static_cast<uint32_t>(ids.size());
-	const int32_t *type_ptr           = (token_type_ids && !token_type_ids->empty())
-						    ? token_type_ids->data()
-						    : nullptr;
+	const uint32_t d = eng_.cfg_.d_model;
+	const uint32_t n_total = static_cast<uint32_t>(ids.size());
+	const int32_t *type_ptr =
+		(token_type_ids && !token_type_ids->empty()) ? token_type_ids->data() : nullptr;
 	std::vector<float> pooled;
 	int rc = 0;
 
@@ -5477,7 +5466,9 @@ int DualGpuEngine::ExecState::embed_sequence(const std::vector<int32_t> &ids,
 		std::string chunk_err;
 		rc = run_embed_chunk(ids.data(), 0u, n_total, rows.data(), &chunk_err, type_ptr);
 		if (rc != 0) {
-			set_err(err, chunk_err.empty() ? "embedding forward failed (" + std::to_string(rc) + ")" : chunk_err);
+			set_err(err, chunk_err.empty() ? "embedding forward failed (" +
+			                                         std::to_string(rc) + ")"
+			                               : chunk_err);
 			return rc;
 		}
 		rc = encoder_pool_hidden(rows.data(), n_total, d, resolved_pool, pooled);
@@ -5487,10 +5478,11 @@ int DualGpuEngine::ExecState::embed_sequence(const std::vector<int32_t> &ids,
 		}
 	} else {
 		const uint32_t chunk_cap = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
-		const bool     dual_kv   = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
-		ComputeBackend *util_be  = (eng_.opts_.mode == ExecMode::PrefillAccel)
-						   ? eng_.secondary_.get()
-						   : eng_.primary_.get();
+		const bool dual_kv =
+			(eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+		ComputeBackend *util_be = (eng_.opts_.mode == ExecMode::PrefillAccel)
+		                                  ? eng_.secondary_.get()
+		                                  : eng_.primary_.get();
 
 		/* The engine is idle, so slot 0 is free: run there and give its KV blocks back afterwards. */
 		auto reset_slot0 = [&]() {
@@ -5502,13 +5494,13 @@ int DualGpuEngine::ExecState::embed_sequence(const std::vector<int32_t> &ids,
 		reset_slot0();
 
 		std::vector<double> acc(d, 0.0);
-		std::vector<float>  rows;
+		std::vector<float> rows;
 		for (uint32_t p = 0u; p < n_total && rc == 0;) {
-			const uint32_t n     = std::min(chunk_cap, n_total - p);
-			const bool last      = (p + n == n_total);
+			const uint32_t n = std::min(chunk_cap, n_total - p);
+			const bool last = (p + n == n_total);
 			const bool want_rows = (resolved_pool == EmbedPoolMode::Mean) ||
-					       (resolved_pool == EmbedPoolMode::Cls && p == 0u) ||
-					       (resolved_pool == EmbedPoolMode::LastToken && last);
+			                       (resolved_pool == EmbedPoolMode::Cls && p == 0u) ||
+			                       (resolved_pool == EmbedPoolMode::LastToken && last);
 			if (want_rows)
 				rows.resize(static_cast<size_t>(n) * d);
 
@@ -5522,16 +5514,21 @@ int DualGpuEngine::ExecState::embed_sequence(const std::vector<int32_t> &ids,
 					rc = eng_.secondary_->reserve_batch_kv_blocks(&item, 1u);
 			}
 			if (rc != 0) {
-				set_err(err, rc == -ENOSPC ? "embedding input exceeds KV pool capacity"
-							   : "reserve_batch_kv_blocks failed (" + std::to_string(rc) + ")");
+				set_err(err, rc == -ENOSPC
+				                     ? "embedding input exceeds KV pool capacity"
+				                     : "reserve_batch_kv_blocks failed (" +
+				                               std::to_string(rc) + ")");
 				break;
 			}
 
 			std::string chunk_err;
-			rc = run_embed_chunk(ids.data() + p, p, n, want_rows ? rows.data() : nullptr, &chunk_err,
-					     type_ptr ? (type_ptr + p) : nullptr);
+			rc = run_embed_chunk(ids.data() + p, p, n,
+			                     want_rows ? rows.data() : nullptr, &chunk_err,
+			                     type_ptr ? (type_ptr + p) : nullptr);
 			if (rc != 0) {
-				set_err(err, chunk_err.empty() ? "embedding forward failed (" + std::to_string(rc) + ")" : chunk_err);
+				set_err(err, chunk_err.empty() ? "embedding forward failed (" +
+				                                         std::to_string(rc) + ")"
+				                               : chunk_err);
 				break;
 			}
 
@@ -5557,7 +5554,9 @@ int DualGpuEngine::ExecState::embed_sequence(const std::vector<int32_t> &ids,
 		if (rc != 0)
 			return rc;
 
-		const double scale = (resolved_pool == EmbedPoolMode::Mean) ? 1.0 / static_cast<double>(n_total) : 1.0;
+		const double scale = (resolved_pool == EmbedPoolMode::Mean)
+		                             ? 1.0 / static_cast<double>(n_total)
+		                             : 1.0;
 		pooled.resize(d);
 		for (uint32_t j = 0u; j < d; j++)
 			pooled[j] = static_cast<float>(acc[j] * scale);
@@ -5574,10 +5573,9 @@ int DualGpuEngine::ExecState::embed_sequence(const std::vector<int32_t> &ids,
 }
 
 int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
-					       const std::vector<std::string> &documents,
-					       const RerankOptions &opts,
-					       RerankResult &out,
-					       std::string *err)
+                                               const std::vector<std::string> &documents,
+                                               const RerankOptions &opts, RerankResult &out,
+                                               std::string *err)
 {
 	out = RerankResult{};
 	if (has_work()) {
@@ -5607,7 +5605,8 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 	auto validate_ids = [&](const std::vector<int32_t> &toks) -> int {
 		for (int32_t id : toks) {
 			if (id < 0 || static_cast<uint32_t>(id) >= vocab) {
-				set_err(err, "rerank token id " + std::to_string(id) + " is outside the vocabulary");
+				set_err(err, "rerank token id " + std::to_string(id) +
+				                     " is outside the vocabulary");
 				return -EINVAL;
 			}
 		}
@@ -5622,18 +5621,20 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 
 	/* Cross-encoder bidirectional reranker (BERT / XLM-RoBERTa / ModernBERT). */
 	if (eng_.cfg_.encoder.task == ModelTask::CrossEncoderRerank) {
-		const uint32_t      d    = eng_.cfg_.d_model;
-		const EmbedPoolMode pool = encoder_resolve_pool_mode(eng_.cfg_, EmbedPoolMode::Auto);
+		const uint32_t d = eng_.cfg_.d_model;
+		const EmbedPoolMode pool =
+			encoder_resolve_pool_mode(eng_.cfg_, EmbedPoolMode::Auto);
 		std::vector<int32_t> ids;
 		std::vector<int32_t> type_ids;
-		std::vector<float>   rows;
-		std::vector<float>   pooled;
+		std::vector<float> rows;
+		std::vector<float> pooled;
 		for (size_t i = 0u; i < documents.size(); i++) {
 			if (is_cancelled()) {
 				set_err(err, "rerank cancelled");
 				return -ECANCELED;
 			}
-			int rc = encode_rerank_pair(eng_.tok_, eng_.cfg_, query, documents[i], max_len, ids, type_ids);
+			int rc = encode_rerank_pair(eng_.tok_, eng_.cfg_, query, documents[i],
+			                            max_len, ids, type_ids);
 			if (rc != 0 || ids.empty()) {
 				set_err(err, "failed to encode rerank document pair");
 				return rc != 0 ? rc : -EINVAL;
@@ -5648,7 +5649,9 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 			const int32_t *tptr = type_ids.empty() ? nullptr : type_ids.data();
 			rc = run_embed_chunk(ids.data(), 0u, n, rows.data(), &chunk_err, tptr);
 			if (rc != 0) {
-				set_err(err, chunk_err.empty() ? "rerank forward failed (" + std::to_string(rc) + ")" : chunk_err);
+				set_err(err, chunk_err.empty() ? "rerank forward failed (" +
+				                                         std::to_string(rc) + ")"
+				                               : chunk_err);
 				return rc;
 			}
 			rc = encoder_pool_hidden(rows.data(), n, d, pool, pooled);
@@ -5657,7 +5660,8 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 				return rc;
 			}
 			float score = 0.0f;
-			rc = encoder_apply_classifier_head(eng_.encoder_heads_, eng_.cfg_, pooled, opts.raw_scores, score, err);
+			rc = encoder_apply_classifier_head(eng_.encoder_heads_, eng_.cfg_, pooled,
+			                                   opts.raw_scores, score, err);
 			if (rc != 0)
 				return -EIO;
 			if (!std::isfinite(score)) {
@@ -5671,10 +5675,10 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 
 	/* Causal yes/no reranker (Qwen3-Reranker or general causal LLM). */
 	int32_t yes_id = -1;
-	int32_t no_id  = -1;
-	if (!encoder_resolve_yes_no_tokens(eng_.tok_, yes_id, no_id) ||
-	    yes_id < 0 || static_cast<uint32_t>(yes_id) >= vocab ||
-	    no_id < 0 || static_cast<uint32_t>(no_id) >= vocab) {
+	int32_t no_id = -1;
+	if (!encoder_resolve_yes_no_tokens(eng_.tok_, yes_id, no_id) || yes_id < 0 ||
+	    static_cast<uint32_t>(yes_id) >= vocab || no_id < 0 ||
+	    static_cast<uint32_t>(no_id) >= vocab) {
 		set_err(err, "tokenizer cannot resolve yes/no tokens for causal reranking");
 		return -EINVAL;
 	}
@@ -5687,8 +5691,8 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 		}
 	}
 	const bool pure_full_attn = !eng_.cfg_.has_any_swa() && !has_recurrent &&
-				    !eng_.cfg_.has_ple() && !eng_.cfg_.is_inkling2() &&
-				    !eng_.cfg_.uses_mla();
+	                            !eng_.cfg_.has_ple() && !eng_.cfg_.is_inkling2() &&
+	                            !eng_.cfg_.uses_mla();
 
 	const uint32_t chunk_cap = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
 	const bool dual_kv =
@@ -5715,29 +5719,33 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 		}
 		if (rc != 0) {
 			set_err(err, rc == -ENOSPC ? "rerank input exceeds KV pool capacity"
-						   : "reserve_batch_kv_blocks failed (" + std::to_string(rc) + ")");
+			                           : "reserve_batch_kv_blocks failed (" +
+			                                     std::to_string(rc) + ")");
 		}
 		return rc;
 	};
 	auto run_causal_seq = [&](const int32_t *seq_ids, uint32_t start_pos, uint32_t len,
-				  float *last_logits_out) -> int {
+	                          float *last_logits_out) -> int {
 		for (uint32_t off = 0u; off < len;) {
 			if (is_cancelled()) {
 				set_err(err, "rerank cancelled");
 				return -ECANCELED;
 			}
-			const uint32_t n    = std::min(chunk_cap, len - off);
-			const bool     last = (off + n == len);
-			const uint32_t p    = start_pos + off;
+			const uint32_t n = std::min(chunk_cap, len - off);
+			const bool last = (off + n == len);
+			const uint32_t p = start_pos + off;
 			int rc = reserve_to(p + n - 1u);
 			if (rc != 0)
 				return rc;
 			std::string chunk_err;
 			rc = run_score_chunk(seq_ids + off, p, n, nullptr,
-					     (last ? last_logits_out : nullptr), &chunk_err, nullptr,
-					     /*last_token_only=*/true);
+			                     (last ? last_logits_out : nullptr), &chunk_err,
+			                     nullptr,
+			                     /*last_token_only=*/true);
 			if (rc != 0) {
-				set_err(err, chunk_err.empty() ? "causal rerank forward failed (" + std::to_string(rc) + ")" : chunk_err);
+				set_err(err, chunk_err.empty() ? "causal rerank forward failed (" +
+				                                         std::to_string(rc) + ")"
+				                               : chunk_err);
 				return rc;
 			}
 			off += n;
@@ -5750,8 +5758,9 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 	std::vector<std::vector<int32_t>> suffixes(documents.size());
 	bool shared_prefix_ok = pure_full_attn;
 	for (size_t i = 0u; i < documents.size(); i++) {
-		int rc = encode_causal_rerank_prompt(eng_.tok_, eng_.cfg_, opts.instruction, query, documents[i],
-						     max_len, prefixes[i], suffixes[i]);
+		int rc = encode_causal_rerank_prompt(eng_.tok_, eng_.cfg_, opts.instruction, query,
+		                                     documents[i], max_len, prefixes[i],
+		                                     suffixes[i]);
 		if (rc != 0 || suffixes[i].empty()) {
 			set_err(err, "failed to encode causal rerank prompt");
 			return rc != 0 ? rc : -EINVAL;
@@ -5772,7 +5781,7 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 
 	if (shared_prefix_ok) {
 		const uint32_t prefix_len = static_cast<uint32_t>(prefixes[0].size());
-		const uint32_t keep_blks  = (prefix_len + kKvBlockSize - 1u) >> kKvBlockShift;
+		const uint32_t keep_blks = (prefix_len + kKvBlockSize - 1u) >> kKvBlockShift;
 		rc = run_causal_seq(prefixes[0].data(), 0u, prefix_len, nullptr);
 		for (size_t i = 0u; i < documents.size() && rc == 0; i++) {
 			if (i > 0u) {
@@ -5783,11 +5792,12 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 			}
 			const uint32_t slen = static_cast<uint32_t>(suffixes[i].size());
 			out.prompt_tokens += static_cast<uint64_t>(prefix_len) + slen;
-			rc = run_causal_seq(suffixes[i].data(), prefix_len, slen, last_logits.data());
+			rc = run_causal_seq(suffixes[i].data(), prefix_len, slen,
+			                    last_logits.data());
 			if (rc != 0)
 				break;
-			const float diff  = last_logits[static_cast<size_t>(yes_id)] -
-					    last_logits[static_cast<size_t>(no_id)];
+			const float diff = last_logits[static_cast<size_t>(yes_id)] -
+			                   last_logits[static_cast<size_t>(no_id)];
 			const float score = opts.raw_scores ? diff : encoder_sigmoid(diff);
 			if (!std::isfinite(score)) {
 				set_err(err, "non-finite causal rerank score");
@@ -5809,8 +5819,8 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 			rc = run_causal_seq(full_ids.data(), 0u, flen, last_logits.data());
 			if (rc != 0)
 				break;
-			const float diff  = last_logits[static_cast<size_t>(yes_id)] -
-					    last_logits[static_cast<size_t>(no_id)];
+			const float diff = last_logits[static_cast<size_t>(yes_id)] -
+			                   last_logits[static_cast<size_t>(no_id)];
 			const float score = opts.raw_scores ? diff : encoder_sigmoid(diff);
 			if (!std::isfinite(score)) {
 				set_err(err, "non-finite causal rerank score");
@@ -5885,12 +5895,9 @@ BatchRuntimeStatus DualGpuEngine::batch_status() const
 	return exec_->status();
 }
 
-int DualGpuEngine::embed_sequence(const std::vector<int32_t> &ids,
-				  EmbedPoolMode pool,
-				  bool l2_normalize,
-				  std::vector<float> &out,
-				  std::string *err,
-				  const std::vector<int32_t> *token_type_ids)
+int DualGpuEngine::embed_sequence(const std::vector<int32_t> &ids, EmbedPoolMode pool,
+                                  bool l2_normalize, std::vector<float> &out, std::string *err,
+                                  const std::vector<int32_t> *token_type_ids)
 {
 	out.clear();
 	if (!primary_ || !exec_) {
@@ -5901,10 +5908,8 @@ int DualGpuEngine::embed_sequence(const std::vector<int32_t> &ids,
 }
 
 int DualGpuEngine::rerank_documents(const std::string &query,
-				    const std::vector<std::string> &documents,
-				    const RerankOptions &opts,
-				    RerankResult &out,
-				    std::string *err)
+                                    const std::vector<std::string> &documents,
+                                    const RerankOptions &opts, RerankResult &out, std::string *err)
 {
 	out = RerankResult{};
 	if (!primary_ || !exec_) {
@@ -5914,14 +5919,11 @@ int DualGpuEngine::rerank_documents(const std::string &query,
 	return exec_->rerank_documents(query, documents, opts, out, err);
 }
 
-int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids,
-					      uint32_t p,
-					      uint32_t n,
-					      const scope::ScopePlan *scope_plan,
-					      float *logits_out,
-					      std::string *err,
-					      scope::ScopeStepCapture *capture_out,
-					      bool last_token_only)
+int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids, uint32_t p, uint32_t n,
+                                              const scope::ScopePlan *scope_plan, float *logits_out,
+                                              std::string *err,
+                                              scope::ScopeStepCapture *capture_out,
+                                              bool last_token_only)
 {
 	constexpr uint32_t kSlot = 0u;
 	const bool skip_ple = (scope_plan != nullptr && scope_plan->disable_lookup);
@@ -5966,13 +5968,15 @@ int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids,
 		if (eng_.cfg_.is_inkling2()) {
 			const uint32_t out_rows = last_token_only ? 1u : n;
 			if (logits_out)
-				batch_logits_.resize(static_cast<size_t>(out_rows) * eng_.cfg_.vocab_size);
+				batch_logits_.resize(static_cast<size_t>(out_rows) *
+				                     eng_.cfg_.vocab_size);
 			rc = run_inkling2_layer_split_step(nullptr, kSlot, p, n, ids,
-							   logits_out != nullptr, last_token_only,
-							   p, {kSlot}, err, nullptr);
+			                                   logits_out != nullptr, last_token_only,
+			                                   p, {kSlot}, err, nullptr);
 			if (rc == 0 && logits_out) {
 				std::memcpy(logits_out, batch_logits_.data(),
-					    static_cast<size_t>(out_rows) * eng_.cfg_.vocab_size * sizeof(float));
+				            static_cast<size_t>(out_rows) * eng_.cfg_.vocab_size *
+				                    sizeof(float));
 			}
 			if (rc == 0 && want_cap) {
 				if (eng_.inkling2_segments_.empty()) {
