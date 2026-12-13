@@ -345,9 +345,12 @@ Digest16 compute_prefix_namespace(const EngineOptions &opts,
 		 opts.mode == ExecMode::SingleMetal ||
 		 opts.mode == ExecMode::SingleHip) &&
 		primary && !secondary && !draft_store;
+	const bool disagg_full =
+		(opts.mode == ExecMode::PrefillDecode) &&
+		secondary && !draft_store;
+	const ComputeBackend *owner_be = disagg_full ? secondary : primary;
 	/* --fast-prefill KV comes from lossy INT8-activation prefill: keep it out of the shared portable namespace. */
-	out_portable = single_full && primary->is_portable_pure_kv() && !opts.fast_prefill;
-
+	out_portable = (single_full || disagg_full) && owner_be && owner_be->is_portable_pure_kv() && !opts.fast_prefill;
 	const Digest32 model_fp = compute_store_fingerprint(store, &cfg, &tok);
 	std::vector<uint8_t> buf;
 	buf.reserve(256u);
@@ -2907,7 +2910,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			 secondary_->is_portable_pure_kv()) &&
 			opts_.mode != ExecMode::Speculative;
 		pcfg.is_hybrid = !all_pure_kv;
-		if (opts_.prefix_cache_disk_mb > 0u && opts_.mode != ExecMode::PrefillDecode) {
+		if (opts_.prefix_cache_disk_mb > 0u) {
 			bool portable = false;
 			const bool has_rec_delta_s =
 				model_has_recurrent_delta_s(cfg_) ||

@@ -1214,11 +1214,11 @@ public:
 
 	/* Prefill-decode layer-state export/import remains unsupported for inkling2_loop. */
 	size_t layer_state_bytes(uint32_t, uint32_t) const override { return 0u; }
-	int export_layer_state(uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override
+	int export_layer_state_slot(uint32_t, uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override
 	{
 		return -ENOTSUP;
 	}
-	int import_layer_state(uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override
+	int import_layer_state_slot(uint32_t, uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override
 	{
 		return -ENOTSUP;
 	}

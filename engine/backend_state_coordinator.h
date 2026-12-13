@@ -219,9 +219,10 @@ public:
 	int      ensure_writable_slot_blocks(uint32_t slot_id, uint32_t pos, uint32_t n_tokens);
 	int      ensure_writable_batch_blocks(const BatchItem *items, uint32_t n_items);
 
-	/* PrefillDecode layer-state sizing and export/import (slot 0). */
+	/* PrefillDecode / PrefillAccel layer-state sizing and slot-aware export/import. */
 	size_t   layer_state_bytes(const ModelConfig &cfg, uint32_t layer, uint32_t n_tokens) const;
 	int      transfer_layer_state(const ModelConfig &cfg,
+				      uint32_t slot_id,
 				      uint32_t layer,
 				      uint32_t pos_start,
 				      uint32_t n_tokens,
@@ -230,7 +231,7 @@ public:
 				      bool is_export,
 				      DeviceStateAdapter &adapter);
 
-	/* StateSnapshot v2 capture & restore across slots with optional skip_kv_blocks. */
+	/* StateSnapshot v2/v3 capture & restore across slots with optional skip_kv_blocks. */
 	int      capture_state_snapshot_slot(uint32_t slot_id,
 					     uint32_t seq_len,
 					     uint32_t mtp_seq_len,
@@ -241,7 +242,11 @@ public:
 					     uint32_t restore_seq_len,
 					     uint32_t skip_kv_blocks,
 					     DeviceStateAdapter &adapter);
-
+	int      restore_state_snapshot_prefix_slot(uint32_t slot_id,
+						    const StateSnapshot &snap,
+						    uint32_t restore_seq_len,
+						    uint32_t skip_kv_blocks,
+						    DeviceStateAdapter &adapter);
 	/* Accessors for backend forward kernels. */
 	KvBlockPool       &kv_pool() { return kv_pool_; }
 	const KvBlockPool &kv_pool() const { return kv_pool_; }
@@ -268,6 +273,12 @@ private:
 	bool has_owned_recurrent() const;
 	bool has_owned_delta_s() const;
 	bool has_owned_swa_ring() const;
+	int  restore_state_snapshot_slot_impl(uint32_t slot_id,
+					      const StateSnapshot &snap,
+					      uint32_t restore_seq_len,
+					      uint32_t skip_kv_blocks,
+					      bool prefix_slice,
+					      DeviceStateAdapter &adapter);
 
 	BackendStateGeometry geom_{};
 	KvBlockPool          kv_pool_{};
