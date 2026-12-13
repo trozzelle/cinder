@@ -10,6 +10,7 @@
 #include "ggml_dequant.h"
 #include "quant_format.h"
 #include "mla_model.h"
+#include "rope_math.h"
 #include "tokenizer.h"
 
 #include <algorithm>
@@ -1601,7 +1602,7 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		out.arch = ArchKind::Llama;
 	} else if (out.arch_name == "qwen2") {
 		out.arch = ArchKind::Qwen2;
-	} else if (out.arch_name == "qwen3") {
+	} else if (out.arch_name == "qwen3" || out.arch_name == "qwen3moe") {
 		out.arch = ArchKind::Qwen3;
 	} else if (out.arch_name == "qwen35") {
 		out.arch = ArchKind::Qwen35;
@@ -1613,6 +1614,9 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		out.arch = ArchKind::Inkling2Loop;
 	} else if (out.arch_name == "deepseek2") {
 		out.arch = ArchKind::DeepSeekMla;
+	} else if (out.arch_name == "mistral3" || out.arch_name == "ministral" ||
+		   out.arch_name == "ministral3") {
+		out.arch = ArchKind::Mistral;
 	} else {
 		set_err(err, "unsupported general.architecture '" + out.arch_name + "'");
 		return -ENOTSUP;
@@ -1686,16 +1690,24 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		}
 	}
 
-	/* DeepSeek-family models lead with dense layers: expert shapes live on the first MoE layer. */
-	uint32_t first_moe_layer = 0u;
-	if (out.arch == ArchKind::DeepSeekMla)
-		get_u32(p + "leading_dense_block_count", first_moe_layer);
-	const std::string moe_blk = "blk." + std::to_string(first_moe_layer) + ".";
-
-	/* MoE fields (qwen35moe / qwen4exp) */
+	/* MoE fields (qwen3moe / qwen35moe / qwen4exp / mixtral / deepseek2) */
 	get_u32(p + "expert_count", out.n_experts);
 	get_u32(p + "expert_used_count", out.n_experts_used);
 
+	/* Models with leading dense layers keep expert shapes on the first MoE layer. */
+	uint32_t first_moe_layer = 0u;
+	if (!get_u32(p + "leading_dense_block_count", first_moe_layer) && out.n_experts > 0u) {
+		for (uint32_t l = 0u; l < out.n_layers; l++) {
+			const std::string cand = "blk." + std::to_string(l) + ".";
+			if (find_tensor(cand + "ffn_gate_exps.weight") != nullptr ||
+			    find_tensor(cand + "ffn_gate_up_exps.weight") != nullptr ||
+			    find_tensor(cand + "ffn_down_exps.weight") != nullptr) {
+				first_moe_layer = l;
+				break;
+			}
+		}
+	}
+	const std::string moe_blk = "blk." + std::to_string(first_moe_layer) + ".";
 	if (!get_u32_or_first(p + "expert_feed_forward_length", out.d_ff_expert)) {
 		if (const TensorView *exp_gate = find_tensor(moe_blk + "ffn_gate_exps.weight");
 		    exp_gate && exp_gate->ndims >= 2 &&
@@ -2063,6 +2075,78 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	if (!out.ple_layers.empty() && (out.ple_n_heads == 0 || out.ple_head_dim == 0)) {
 		set_err(err, "incomplete PLE configuration (ple.ngram_size / ple.heads_per_ngram / embedding_length_per_layer_input)");
 		return -EINVAL;
+	}
+
+	/* Generalized per-layer Sliding Window Attention (non-Inkling2, non-MLA) */
+	if (!out.is_inkling2() && !out.uses_mla()) {
+		std::vector<uint32_t> swa_arr;
+		if (get_u32_array(p + "attention.sliding_window", swa_arr)) {
+			if (swa_arr.size() != out.n_layers) {
+				set_err(err, "'" + p + "attention.sliding_window' array length must match block_count");
+				return -EINVAL;
+			}
+			out.layer_sliding_windows = std::move(swa_arr);
+			uint32_t max_w = 0u;
+			for (uint32_t w : out.layer_sliding_windows)
+				max_w = std::max(max_w, w);
+			out.sliding_window = max_w;
+		} else {
+			get_u32(p + "attention.sliding_window", out.sliding_window);
+		}
+
+		if (out.sliding_window > 0u && out.layer_sliding_windows.empty()) {
+			std::vector<uint32_t> pat;
+			uint32_t period = 0u;
+			if (get_u32_array(p + "attention.sliding_window_pattern", pat)) {
+				if (pat.size() != out.n_layers) {
+					set_err(err, "'" + p + "attention.sliding_window_pattern' array length must match block_count");
+					return -EINVAL;
+				}
+				out.layer_sliding_windows.resize(out.n_layers, 0u);
+				for (uint32_t l = 0u; l < out.n_layers; l++)
+					out.layer_sliding_windows[l] = (pat[l] != 0u) ? out.sliding_window : 0u;
+			} else if (get_u32(p + "attention.sliding_window_pattern", period) && period > 0u) {
+				out.layer_sliding_windows.resize(out.n_layers, 0u);
+				for (uint32_t l = 0u; l < out.n_layers; l++) {
+					const bool is_full = (((l + 1u) % period) == 0u);
+					out.layer_sliding_windows[l] = is_full ? 0u : out.sliding_window;
+				}
+			}
+		}
+
+		/* Generalized RoPE scaling (Linear / Llama 3 / YaRN) */
+		std::string rs_type;
+		if (get_string(p + "rope.scaling.type", rs_type) && !rs_type.empty() && rs_type != "none") {
+			if (rs_type == "linear") {
+				out.rope_scaling.type = RopeScalingType::Linear;
+			} else if (rs_type == "yarn") {
+				out.rope_scaling.type = RopeScalingType::Yarn;
+			} else if (rs_type == "llama3") {
+				out.rope_scaling.type = RopeScalingType::Llama3;
+			} else {
+				set_err(err, "unsupported '" + p + "rope.scaling.type' '" + rs_type + "'");
+				return -ENOTSUP;
+			}
+			get_f32(p + "rope.scaling.factor", out.rope_scaling.factor);
+			get_u32(p + "rope.scaling.original_context_length", out.rope_scaling.orig_ctx);
+			get_f32(p + "rope.scaling.yarn_beta_fast", out.rope_scaling.beta_fast);
+			get_f32(p + "rope.scaling.yarn_beta_slow", out.rope_scaling.beta_slow);
+			float yarn_log_mul = 0.0f;
+			if (get_f32(p + "rope.scaling.yarn_log_multiplier", yarn_log_mul) && yarn_log_mul > 0.0f)
+				out.rope_scaling.mscale = yarn_log_mul * 10.0f;
+			get_f32(p + "rope.scaling.attn_factor", out.rope_scaling.attention_factor);
+			get_f32(p + "rope.scaling.low_freq_factor", out.rope_scaling.low_freq_factor);
+			get_f32(p + "rope.scaling.high_freq_factor", out.rope_scaling.high_freq_factor);
+
+			const uint32_t rdim = (out.rotary_dim > 0u) ? out.rotary_dim : out.head_dim;
+			std::vector<float> tmp_inv;
+			float tmp_ms = 1.0f;
+			if (rdim >= 2u &&
+			    compute_rope_inv_freq(rdim, out.rope_theta, out.rope_scaling, tmp_inv, tmp_ms) != 0) {
+				set_err(err, "invalid '" + p + "rope.scaling.*' parameters");
+				return -EINVAL;
+			}
+		}
 	}
 
 	if (has_linear) {

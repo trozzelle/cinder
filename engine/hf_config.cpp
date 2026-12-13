@@ -8,6 +8,7 @@
 #include "hf_config.h"
 #include "glm5_model.h"
 #include "mla_model.h"
+#include "rope_math.h"
 #include "tokenizer.h"
 
 #include <cerrno>
@@ -540,6 +541,43 @@ bool hf_map_to_canonical(const std::string &stripped,
 	if (sub == "mlp.shared_experts.up_proj.weight")     { out_canon = pfx + "ffn_up_shexp.weight"; return true; }
 	if (sub == "mlp.shared_experts.down_proj.weight")   { out_canon = pfx + "ffn_down_shexp.weight"; return true; }
 
+	/* Mixtral MoE router and MLX switch_mlp tensors */
+	if (sub == "block_sparse_moe.gate.weight")                     { out_canon = pfx + "ffn_gate_inp.weight"; return true; }
+	if (sub == "block_sparse_moe.switch_mlp.gate_proj.weight")     { out_canon = pfx + "ffn_gate_exps.weight"; return true; }
+	if (sub == "block_sparse_moe.switch_mlp.up_proj.weight")       { out_canon = pfx + "ffn_up_exps.weight"; return true; }
+	if (sub == "block_sparse_moe.switch_mlp.down_proj.weight")     { out_canon = pfx + "ffn_down_exps.weight"; return true; }
+	if (starts_with(sub, "block_sparse_moe.experts.")) {
+		constexpr size_t kPfxLen = 25u; /* strlen("block_sparse_moe.experts.") */
+		size_t edot = sub.find('.', kPfxLen);
+		if (edot != std::string::npos) {
+			uint64_t eidx_u64 = 0u;
+			bool ok = (edot > kPfxLen);
+			for (size_t i = kPfxLen; i < edot; i++) {
+				char c = sub[i];
+				if (c < '0' || c > '9') { ok = false; break; }
+				eidx_u64 = eidx_u64 * 10u + static_cast<uint64_t>(c - '0');
+				if (eidx_u64 > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+					ok = false;
+					break;
+				}
+			}
+			if (ok) {
+				std::string proj = sub.substr(edot + 1u);
+				std::string kind;
+				if (proj == "w1.weight" || proj == "gate_proj.weight") kind = "gate";
+				else if (proj == "w3.weight" || proj == "up_proj.weight") kind = "up";
+				else if (proj == "w2.weight" || proj == "down_proj.weight") kind = "down";
+				if (!kind.empty()) {
+					out_canon = pfx + "ffn_" + kind + "_exps.weight";
+					if (out_expert_idx)   *out_expert_idx   = static_cast<int32_t>(eidx_u64);
+					if (out_expert_kind)  *out_expert_kind  = kind;
+					if (out_expert_layer) *out_expert_layer = layer;
+					return true;
+				}
+			}
+		}
+	}
+
 	/*
 	 * DeepSeek-family embedded multi-token-prediction block: layer index n_layers carries the
 	 * usual transformer weights plus the nextn projections. Its embed_tokens / shared_head.head
@@ -649,6 +687,10 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.arch = ArchKind::Qwen2;
 	else if (mtype == "llama")
 		out_cfg.arch = ArchKind::Llama;
+	else if (mtype == "mistral" || mtype == "mistral3" ||
+		 mtype == "ministral" || mtype == "ministral3" ||
+		 mtype == "mixtral")
+		out_cfg.arch = ArchKind::Mistral;
 	else if (glm5_hf_model_type_supported(mtype))
 		out_cfg.arch = ArchKind::Glm5Next;
 	else if (mla_hf_model_type_supported(mtype, tc, rt))
@@ -697,16 +739,19 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 
 	out_cfg.rope_neox = (out_cfg.arch != ArchKind::Llama);
 
-	get_u32_any(tc, rt, "num_experts", out_cfg.n_experts);
+	if (!get_u32_any(tc, rt, "num_experts", out_cfg.n_experts))
+		get_u32_any(tc, rt, "num_local_experts", out_cfg.n_experts);
 	get_u32_any(tc, rt, "num_experts_per_tok", out_cfg.n_experts_used);
 	get_u32_any(tc, rt, "moe_intermediate_size", out_cfg.d_ff_expert);
+	if (out_cfg.n_experts > 0u && out_cfg.d_ff_expert == 0u)
+		out_cfg.d_ff_expert = out_cfg.d_ff;
 	get_u32_any(tc, rt, "shared_expert_intermediate_size", out_cfg.d_ff_shared);
 	if (out_cfg.n_experts > 0u && out_cfg.arch == ArchKind::Qwen35)
 		out_cfg.arch = ArchKind::Qwen35Moe;
 	if (out_cfg.d_ff_shared > 0u)
 		out_cfg.has_shared_expert = true;
+	out_cfg.expert_weights_norm = true;
 	get_bool_any(tc, rt, "norm_topk_prob", out_cfg.expert_weights_norm);
-
 	if (out_cfg.arch == ArchKind::Qwen35 || out_cfg.arch == ArchKind::Qwen35Moe ||
 	    out_cfg.arch == ArchKind::Qwen4Exp) {
 		out_cfg.has_attn_output_gate = true;
@@ -910,6 +955,112 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		const int grc = glm5_apply_hf_config(tc, rt, out_cfg, err);
 		if (grc != 0)
 			return grc;
+	}
+	else {
+		/* Generalized per-layer SWA & RoPE scaling (non-MLA, non-Glm5) */
+		get_u32_any(tc, rt, "sliding_window", out_cfg.sliding_window);
+		get_f32_any(tc, rt, "rope_local_base_freq", out_cfg.rope_theta_local);
+		if (out_cfg.rope_theta_local < 0.0f || !std::isfinite(out_cfg.rope_theta_local)) {
+			set_err(err, "invalid rope_local_base_freq in config.json");
+			return -EINVAL;
+		}
+
+		auto find_val_any = [&](const char *k) -> const JsonValue * {
+			if (const JsonValue *v = tc->find(k); v && !v->is_null())
+				return v;
+			if (rt != tc) {
+				if (const JsonValue *v = rt->find(k); v && !v->is_null())
+					return v;
+			}
+			return nullptr;
+		};
+
+		if (const JsonValue *lt = find_val_any("layer_types");
+		    lt && lt->is_array() && lt->as_array().size() == out_cfg.n_layers) {
+			bool has_swa_entry = false;
+			for (const JsonValue &el : lt->as_array()) {
+				if (el.is_string() && el.as_string() == "sliding_attention") {
+					has_swa_entry = true;
+					break;
+				}
+			}
+			if (has_swa_entry) {
+				out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
+				for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
+					const JsonValue &el = lt->as_array()[l];
+					if (el.is_string() && el.as_string() == "sliding_attention")
+						out_cfg.layer_sliding_windows[l] = out_cfg.sliding_window;
+				}
+			}
+		} else if (out_cfg.sliding_window > 0u) {
+			if (const JsonValue *pat = find_val_any("sliding_window_pattern")) {
+				if (pat->is_array()) {
+					if (pat->as_array().size() != out_cfg.n_layers) {
+						set_err(err, "sliding_window_pattern array length must match num_hidden_layers");
+						return -EINVAL;
+					}
+					out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
+					for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
+						const JsonValue &el = pat->as_array()[l];
+						const bool swa = el.is_bool() ? el.as_bool(false)
+									      : (el.is_number() && el.as_int(0) != 0);
+						out_cfg.layer_sliding_windows[l] = swa ? out_cfg.sliding_window : 0u;
+					}
+				} else if (pat->is_number()) {
+					const int64_t period = pat->as_int(0);
+					if (period > 0) {
+						out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
+						for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
+							const bool is_full = (((l + 1u) % static_cast<uint32_t>(period)) == 0u);
+							out_cfg.layer_sliding_windows[l] = is_full ? 0u : out_cfg.sliding_window;
+						}
+					}
+				}
+			}
+		}
+
+		const JsonValue *rs = find_val_any("rope_scaling");
+		if (!rs || !rs->is_object())
+			rs = find_val_any("rope_parameters");
+		if (rs && rs->is_object()) {
+			std::string rtype;
+			if (const JsonValue *rtv = rs->find("rope_type"); rtv && rtv->is_string())
+				rtype = rtv->as_string();
+			else if (const JsonValue *tv = rs->find("type"); tv && tv->is_string())
+				rtype = tv->as_string();
+
+			if (!rtype.empty() && rtype != "default" && rtype != "none") {
+				if (rtype == "linear") {
+					out_cfg.rope_scaling.type = RopeScalingType::Linear;
+				} else if (rtype == "llama3") {
+					out_cfg.rope_scaling.type = RopeScalingType::Llama3;
+				} else if (rtype == "yarn") {
+					out_cfg.rope_scaling.type = RopeScalingType::Yarn;
+				} else {
+					set_err(err, "unsupported rope_scaling type '" + rtype + "'");
+					return -ENOTSUP;
+				}
+				get_f32_any(rs, nullptr, "factor", out_cfg.rope_scaling.factor);
+				get_u32_any(rs, nullptr, "original_max_position_embeddings", out_cfg.rope_scaling.orig_ctx);
+				get_f32_any(rs, nullptr, "low_freq_factor", out_cfg.rope_scaling.low_freq_factor);
+				get_f32_any(rs, nullptr, "high_freq_factor", out_cfg.rope_scaling.high_freq_factor);
+				get_f32_any(rs, nullptr, "beta_fast", out_cfg.rope_scaling.beta_fast);
+				get_f32_any(rs, nullptr, "beta_slow", out_cfg.rope_scaling.beta_slow);
+				get_f32_any(rs, nullptr, "mscale", out_cfg.rope_scaling.mscale);
+				get_f32_any(rs, nullptr, "mscale_all_dim", out_cfg.rope_scaling.mscale_all_dim);
+				get_f32_any(rs, nullptr, "attention_factor", out_cfg.rope_scaling.attention_factor);
+
+				if (out_cfg.rotary_dim >= 2u) {
+					std::vector<float> tmp_inv;
+					float tmp_ms = 1.0f;
+					if (compute_rope_inv_freq(out_cfg.rotary_dim, out_cfg.rope_theta,
+								  out_cfg.rope_scaling, tmp_inv, tmp_ms) != 0) {
+						set_err(err, "invalid rope_scaling parameters in config.json");
+						return -EINVAL;
+					}
+				}
+			}
+		}
 	}
 
 	if (out_cfg.vocab_size == 0u || out_cfg.n_layers == 0u || out_cfg.d_model == 0u ||

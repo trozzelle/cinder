@@ -296,6 +296,25 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 		append_val(buf, cfg->inkling2.situ_beta);
 		append_val(buf, cfg->inkling2.situ_linear_beta);
 		append_val(buf, cfg->inkling2.final_logit_softcap);
+		/* Generalized SWA + RoPE scaling */
+		append_val(buf, cfg->sliding_window);
+		const uint32_t nlsw = static_cast<uint32_t>(cfg->layer_sliding_windows.size());
+		append_val(buf, nlsw);
+		if (!cfg->layer_sliding_windows.empty())
+			append_pod(buf, cfg->layer_sliding_windows.data(),
+				   cfg->layer_sliding_windows.size() * sizeof(uint32_t));
+		append_val(buf, cfg->rope_theta_local);
+		const uint8_t rst = static_cast<uint8_t>(cfg->rope_scaling.type);
+		append_val(buf, rst);
+		append_val(buf, cfg->rope_scaling.factor);
+		append_val(buf, cfg->rope_scaling.orig_ctx);
+		append_val(buf, cfg->rope_scaling.low_freq_factor);
+		append_val(buf, cfg->rope_scaling.high_freq_factor);
+		append_val(buf, cfg->rope_scaling.beta_fast);
+		append_val(buf, cfg->rope_scaling.beta_slow);
+		append_val(buf, cfg->rope_scaling.mscale);
+		append_val(buf, cfg->rope_scaling.mscale_all_dim);
+		append_val(buf, cfg->rope_scaling.attention_factor);
 	}
 	if (tok) {
 		append_val(buf, tok->vocab_size());
@@ -2158,9 +2177,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			opts_.prefill_chunk =
 				clamp_auto_prefill_chunk(opts_.prefill_chunk, primary_->max_grouped_moe_prefill_tokens());
 		}
+		const uint32_t pchunk = (opts_.prefill_chunk > 0u) ? opts_.prefill_chunk : kDefaultPrefillChunk;
 		const KvPoolConfig kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
 					  opts_.kv_type_k, opts_.kv_type_v,
-					  opts_.state_format, opts_.resolved_cached_state_format()};
+					  opts_.state_format, opts_.resolved_cached_state_format(),
+					  pchunk};
 		rc = primary_->alloc_state_paged(kv_cfg);
 		if (rc != 0) {
 			set_err(err, "primary alloc_state_paged failed (" + std::to_string(rc) + ")");
@@ -2255,9 +2276,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
+		const uint32_t pchunk = (opts_.prefill_chunk > 0u) ? opts_.prefill_chunk : kDefaultPrefillChunk;
 		const KvPoolConfig kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
 					  opts_.kv_type_k, opts_.kv_type_v,
-					  opts_.state_format, opts_.resolved_cached_state_format()};
+					  opts_.state_format, opts_.resolved_cached_state_format(),
+					  pchunk};
 		rc = primary_->alloc_state_paged(kv_cfg);
 		if (rc == 0)
 			rc = secondary_->alloc_state_paged(kv_cfg);
@@ -2391,9 +2414,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
+		const uint32_t pchunk = (opts_.prefill_chunk > 0u) ? opts_.prefill_chunk : kDefaultPrefillChunk;
 		const KvPoolConfig kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
 					  opts_.kv_type_k, opts_.kv_type_v,
-					  opts_.state_format, opts_.resolved_cached_state_format()};
+					  opts_.state_format, opts_.resolved_cached_state_format(),
+					  pchunk};
 		rc = primary_->alloc_state_paged(kv_cfg);
 		if (rc == 0)
 			rc = secondary_->alloc_state(opts_.context_len);
@@ -2493,9 +2518,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				shutdown();
 				return rc;
 			}
+			const uint32_t pchunk = (opts_.prefill_chunk > 0u) ? opts_.prefill_chunk : kDefaultPrefillChunk;
 			const KvPoolConfig d2_kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
 						     opts_.kv_type_k, opts_.kv_type_v,
-						     opts_.state_format, opts_.resolved_cached_state_format()};
+						     opts_.state_format, opts_.resolved_cached_state_format(),
+						     pchunk};
 			rc = primary_->alloc_state_paged(d2_kv_cfg);
 			if (rc != 0) {
 				set_err(err, "speculative DFlash2 alloc_state_paged failed (" + std::to_string(rc) + ")");
@@ -2620,9 +2647,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				}
 			}
 
+			const uint32_t pchunk = (opts_.prefill_chunk > 0u) ? opts_.prefill_chunk : kDefaultPrefillChunk;
 			const KvPoolConfig kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
 						  opts_.kv_type_k, opts_.kv_type_v,
-						  opts_.state_format, opts_.resolved_cached_state_format()};
+						  opts_.state_format, opts_.resolved_cached_state_format(),
+						  pchunk};
 			rc = primary_->alloc_state_paged(kv_cfg);
 			if (rc == 0 && secondary_)
 				rc = secondary_->alloc_state(opts_.context_len);
@@ -2742,12 +2771,15 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
+		const uint32_t pchunk = (opts_.prefill_chunk > 0u) ? opts_.prefill_chunk : kDefaultPrefillChunk;
 		const KvPoolConfig target_kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
 						 opts_.kv_type_k, opts_.kv_type_v,
-						 opts_.state_format, opts_.resolved_cached_state_format()};
+						 opts_.state_format, opts_.resolved_cached_state_format(),
+						 std::max<uint32_t>(pchunk, opts_.draft_tokens + 1u)};
 		const KvPoolConfig draft_kv_cfg{opts_.context_len, 1u, draft_pool_tokens,
 						draft_opts.kv_type_k, draft_opts.kv_type_v,
-						draft_opts.state_format, draft_opts.resolved_cached_state_format()};
+						draft_opts.state_format, draft_opts.resolved_cached_state_format(),
+						std::max<uint32_t>(pchunk, opts_.draft_tokens + 1u)};
 		rc = primary_->alloc_state_paged(target_kv_cfg);
 		if (rc == 0)
 			rc = secondary_->alloc_state_paged(draft_kv_cfg);
@@ -2828,9 +2860,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
+		const uint32_t pchunk = (opts_.prefill_chunk > 0u) ? opts_.prefill_chunk : kDefaultPrefillChunk;
 		const KvPoolConfig pd_kv_cfg{opts_.context_len, 1u, pd_pool_tokens,
 					     opts_.kv_type_k, opts_.kv_type_v,
-					     opts_.state_format, opts_.resolved_cached_state_format()};
+					     opts_.state_format, opts_.resolved_cached_state_format(),
+					     pchunk};
 		rc = primary_->alloc_state_paged(pd_kv_cfg);
 		if (rc == 0)
 			rc = secondary_->alloc_state_paged(pd_kv_cfg);
