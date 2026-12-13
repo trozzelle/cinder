@@ -181,14 +181,14 @@ __device__ __forceinline__ void rope_apply_pair(float   *vec,
 						uint32_t n_heads,
 						uint32_t head_dim,
 						uint32_t rotary_dim,
-						float    rope_theta,
+						const float *inv_freq,
+						float    mscale,
 						uint32_t rope_neox)
 {
 	const uint32_t half_r = rotary_dim >> 1;
-	const float freq = 1.0f / powf(rope_theta, 2.0f * static_cast<float>(i) / static_cast<float>(rotary_dim));
-	const float ang  = static_cast<float>(pos) * freq;
-	const float c    = cosf(ang);
-	const float s    = sinf(ang);
+	const float ang = static_cast<float>(pos) * inv_freq[i];
+	const float c   = cosf(ang) * mscale;
+	const float s   = sinf(ang) * mscale;
 
 	const uint64_t base = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
 			       static_cast<uint64_t>(h)) * static_cast<uint64_t>(head_dim);
@@ -207,7 +207,8 @@ __device__ __forceinline__ void rope_apply_impl(float   *vec,
 						uint32_t head_dim,
 						uint32_t rotary_dim,
 						uint32_t pos,
-						float    rope_theta,
+						const float *inv_freq,
+						float    mscale,
 						uint32_t rope_neox)
 {
 	const uint32_t gid    = blockIdx.x * blockDim.x + threadIdx.x;
@@ -221,7 +222,7 @@ __device__ __forceinline__ void rope_apply_impl(float   *vec,
 	const uint32_t t  = th / n_heads;
 	const uint32_t h  = th % n_heads;
 
-	rope_apply_pair(vec, t, h, i, pos + t, n_heads, head_dim, rotary_dim, rope_theta, rope_neox);
+	rope_apply_pair(vec, t, h, i, pos + t, n_heads, head_dim, rotary_dim, inv_freq, mscale, rope_neox);
 }
 
 extern "C" __global__ __launch_bounds__(256) void rope_apply(float   *vec,
@@ -230,10 +231,11 @@ extern "C" __global__ __launch_bounds__(256) void rope_apply(float   *vec,
 				      uint32_t head_dim,
 				      uint32_t rotary_dim,
 				      uint32_t pos,
-				      float    rope_theta,
+				      const float *inv_freq,
+						float    mscale,
 				      uint32_t rope_neox)
 {
-	rope_apply_impl(vec, n_tokens, n_heads, head_dim, rotary_dim, pos, rope_theta, rope_neox);
+	rope_apply_impl(vec, n_tokens, n_heads, head_dim, rotary_dim, pos, inv_freq, mscale, rope_neox);
 }
 
 /* rope_apply_ind: rope_apply for a HIP Graph decode replay. The position is read from
@@ -244,11 +246,12 @@ extern "C" __global__ __launch_bounds__(256) void rope_apply_ind(float          
 					  uint32_t        n_heads,
 					  uint32_t        head_dim,
 					  uint32_t        rotary_dim,
-					  float           rope_theta,
+					  const float    *inv_freq,
+					  float           mscale,
 					  uint32_t        rope_neox)
 {
 	rope_apply_impl(vec, n_tokens, n_heads, head_dim, rotary_dim, d_step_args[DECODE_STEP_ARG_POS],
-			rope_theta, rope_neox);
+			inv_freq, mscale, rope_neox);
 }
 
 extern "C" __global__ __launch_bounds__(256) void rope_apply_batched(float          *vec,
@@ -257,7 +260,8 @@ extern "C" __global__ __launch_bounds__(256) void rope_apply_batched(float      
 					      uint32_t        n_heads,
 					      uint32_t        head_dim,
 					      uint32_t        rotary_dim,
-					      float           rope_theta,
+					      const float    *inv_freq,
+					  float           mscale,
 					      uint32_t        rope_neox)
 {
 	const uint32_t gid    = blockIdx.x * blockDim.x + threadIdx.x;
@@ -271,7 +275,7 @@ extern "C" __global__ __launch_bounds__(256) void rope_apply_batched(float      
 	const uint32_t t  = th / n_heads;
 	const uint32_t h  = th % n_heads;
 
-	rope_apply_pair(vec, t, h, i, positions[t], n_heads, head_dim, rotary_dim, rope_theta, rope_neox);
+	rope_apply_pair(vec, t, h, i, positions[t], n_heads, head_dim, rotary_dim, inv_freq, mscale, rope_neox);
 }
 
 extern "C" __global__ __launch_bounds__(256) void kv_cache_write(const float *k_in,
@@ -468,7 +472,8 @@ __device__ __forceinline__ void kv_cache_write_paged_impl(
 	uint32_t        k_row_bytes,
 	uint32_t        v_row_bytes,
 	uint32_t        is_batched,
-	uint32_t        use_group32)
+	uint32_t        use_group32,
+	uint32_t        ring_blocks)
 {
 	const uint64_t gid = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(blockDim.x) +
 			     static_cast<uint64_t>(threadIdx.x);
@@ -487,8 +492,10 @@ __device__ __forceinline__ void kv_cache_write_paged_impl(
 
 		const uint32_t sid  = (is_batched != 0u) ? slot_ids[tok] : slot_id;
 		const uint32_t pos  = (is_batched != 0u) ? positions[tok] : (pos_base + tok);
-		const uint32_t phys = block_tables[static_cast<uint64_t>(sid) * static_cast<uint64_t>(max_blocks_per_slot) +
-						   static_cast<uint64_t>(pos >> KV_BLOCK_SHIFT)];
+		const uint32_t blk  = pos >> KV_BLOCK_SHIFT;
+		const uint32_t phys = (ring_blocks > 0u)
+					      ? (sid * ring_blocks + (blk % ring_blocks))
+					      : block_tables[static_cast<uint64_t>(sid) * static_cast<uint64_t>(max_blocks_per_slot) + blk];
 		const uint32_t off_in_blk = pos & (KV_BLOCK_SIZE - 1u);
 
 		const uint64_t src_off = (static_cast<uint64_t>(tok) * static_cast<uint64_t>(n_kv_heads) +
@@ -519,8 +526,10 @@ __device__ __forceinline__ void kv_cache_write_paged_impl(
 
 	const uint32_t sid  = (is_batched != 0u) ? slot_ids[tok] : slot_id;
 	const uint32_t pos  = (is_batched != 0u) ? positions[tok] : (pos_base + tok);
-	const uint32_t phys = block_tables[static_cast<uint64_t>(sid) * static_cast<uint64_t>(max_blocks_per_slot) +
-					   static_cast<uint64_t>(pos >> KV_BLOCK_SHIFT)];
+	const uint32_t blk  = pos >> KV_BLOCK_SHIFT;
+	const uint32_t phys = (ring_blocks > 0u)
+				      ? (sid * ring_blocks + (blk % ring_blocks))
+				      : block_tables[static_cast<uint64_t>(sid) * static_cast<uint64_t>(max_blocks_per_slot) + blk];
 	const uint32_t off_in_blk = pos & (KV_BLOCK_SIZE - 1u);
 
 	uint8_t *k_row = k_pool + kv_pool_row_offset(phys, kvh, off_in_blk, n_kv_heads, k_row_bytes);
@@ -548,11 +557,12 @@ extern "C" __global__ __launch_bounds__(256) void kv_cache_write_paged(
 	uint32_t        k_row_bytes,
 	uint32_t        v_row_bytes,
 	uint32_t        is_batched,
-	uint32_t        use_group32)
+	uint32_t        use_group32,
+	uint32_t        ring_blocks)
 {
 	kv_cache_write_paged_impl(k_in, v_in, k_pool, v_pool, block_tables, slot_ids, positions, n_tokens,
 				  n_kv_heads, head_dim, slot_id, pos_base, max_blocks_per_slot, kv_type_k,
-				  kv_type_v, k_row_bytes, v_row_bytes, is_batched, use_group32);
+				  kv_type_v, k_row_bytes, v_row_bytes, is_batched, use_group32, ring_blocks);
 }
 
 /* kv_cache_write_paged_ind: kv_cache_write_paged for a HIP Graph decode replay. The slot and the first
@@ -573,12 +583,13 @@ extern "C" __global__ __launch_bounds__(256) void kv_cache_write_paged_ind(
 	uint32_t        kv_type_v,
 	uint32_t        k_row_bytes,
 	uint32_t        v_row_bytes,
-	uint32_t        use_group32)
+	uint32_t        use_group32,
+	uint32_t        ring_blocks)
 {
 	kv_cache_write_paged_impl(k_in, v_in, k_pool, v_pool, block_tables, nullptr, nullptr, n_tokens,
 				  n_kv_heads, head_dim, d_step_args[DECODE_STEP_ARG_SLOT],
 				  d_step_args[DECODE_STEP_ARG_POS], max_blocks_per_slot, kv_type_k, kv_type_v,
-				  k_row_bytes, v_row_bytes, 0u, use_group32);
+				  k_row_bytes, v_row_bytes, 0u, use_group32, ring_blocks);
 }
 
 /* Vectorized paged KV row loaders for standard head dimensions (hd = 32 * E, E in {2, 4, 8}).
@@ -850,6 +861,9 @@ __device__ __forceinline__ void gqa_paged_block_range_vec(const float    *qh,
 							  uint32_t        seq_len,
 							  uint32_t        b0,
 							  uint32_t        b1,
+							  uint32_t        min_pos,
+							  uint32_t        sid,
+							  uint32_t        ring_blocks,
 							  uint32_t        kv_type_k,
 							  uint32_t        kv_type_v,
 							  uint32_t        k_row_bytes,
@@ -883,7 +897,7 @@ __device__ __forceinline__ void gqa_paged_block_range_vec(const float    *qh,
 	const uint64_t v_blk_stride = static_cast<uint64_t>(KV_BLOCK_SIZE) * static_cast<uint64_t>(v_row_bytes);
 
 	for (uint32_t b = b0; b < b1; b++) {
-		const uint32_t phys     = slot_bt[b];
+		const uint32_t phys     = (ring_blocks > 0u) ? (sid * ring_blocks + (b % ring_blocks)) : slot_bt[b];
 		const uint32_t tok_base = b << KV_BLOCK_SHIFT;
 		const uint32_t rem      = seq_len - tok_base;
 		const uint32_t blk_len  = (rem < KV_BLOCK_SIZE) ? rem : KV_BLOCK_SIZE;
@@ -894,6 +908,8 @@ __device__ __forceinline__ void gqa_paged_block_range_vec(const float    *qh,
 		const uint8_t *v_blk    = v_pool + kvh_blk * v_blk_stride;
 
 		for (uint32_t off = warp; off < blk_len; off += n_warps) {
+			if (tok_base + off < min_pos)
+				continue;
 			const uint8_t *ks = k_blk + static_cast<uint64_t>(off) * static_cast<uint64_t>(k_row_bytes);
 			const uint8_t *vs = v_blk + static_cast<uint64_t>(off) * static_cast<uint64_t>(v_row_bytes);
 
@@ -972,6 +988,9 @@ __device__ __forceinline__ void gqa_paged_block_range_vec_dispatch(const float  
 								   uint32_t        seq_len,
 								   uint32_t        b0,
 								   uint32_t        b1,
+								   uint32_t        min_pos,
+								   uint32_t        sid,
+								   uint32_t        ring_blocks,
 								   uint32_t        kv_type_k,
 								   uint32_t        kv_type_v,
 								   uint32_t        k_row_bytes,
@@ -984,42 +1003,42 @@ __device__ __forceinline__ void gqa_paged_block_range_vec_dispatch(const float  
 {
 	if (kv_type_k == KV_TYPE_F16 && kv_type_v == KV_TYPE_F16) {
 		gqa_paged_block_range_vec<E, KV_TYPE_F16, KV_TYPE_F16>(
-			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1,
+			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1, min_pos, sid, ring_blocks,
 			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale, have_m_out, m_global_out,
 			l_global_out, sg_scale_out);
 	} else if (kv_type_k == KV_TYPE_BF16 && kv_type_v == KV_TYPE_BF16) {
 		gqa_paged_block_range_vec<E, KV_TYPE_BF16, KV_TYPE_BF16>(
-			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1,
+			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1, min_pos, sid, ring_blocks,
 			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale, have_m_out, m_global_out,
 			l_global_out, sg_scale_out);
 	} else if (kv_type_k == KV_TYPE_F8_E4M3 && kv_type_v == KV_TYPE_F8_E4M3) {
 		gqa_paged_block_range_vec<E, KV_TYPE_F8_E4M3, KV_TYPE_F8_E4M3>(
-			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1,
+			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1, min_pos, sid, ring_blocks,
 			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale, have_m_out, m_global_out,
 			l_global_out, sg_scale_out);
 	} else if (kv_type_k == KV_TYPE_Q8_0 && kv_type_v == KV_TYPE_Q8_0) {
 		gqa_paged_block_range_vec<E, KV_TYPE_Q8_0, KV_TYPE_Q8_0>(
-			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1,
+			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1, min_pos, sid, ring_blocks,
 			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale, have_m_out, m_global_out,
 			l_global_out, sg_scale_out);
 	} else if (kv_type_k == KV_TYPE_Q4_0 && kv_type_v == KV_TYPE_Q4_0) {
 		gqa_paged_block_range_vec<E, KV_TYPE_Q4_0, KV_TYPE_Q4_0>(
-			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1,
+			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1, min_pos, sid, ring_blocks,
 			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale, have_m_out, m_global_out,
 			l_global_out, sg_scale_out);
 	} else if (kv_type_k == KV_TYPE_TQ4 && kv_type_v == KV_TYPE_TQ4) {
 		gqa_paged_block_range_vec<E, KV_TYPE_TQ4, KV_TYPE_TQ4>(
-			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1,
+			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1, min_pos, sid, ring_blocks,
 			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale, have_m_out, m_global_out,
 			l_global_out, sg_scale_out);
 	} else if (kv_type_k == KV_TYPE_TQ3 && kv_type_v == KV_TYPE_TQ3) {
 		gqa_paged_block_range_vec<E, KV_TYPE_TQ3, KV_TYPE_TQ3>(
-			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1,
+			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1, min_pos, sid, ring_blocks,
 			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale, have_m_out, m_global_out,
 			l_global_out, sg_scale_out);
 	} else {
 		gqa_paged_block_range_vec<E, KV_TYPE_MIXED, KV_TYPE_MIXED>(
-			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1,
+			qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l, kvh, n_kv_heads, seq_len, b0, b1, min_pos, sid, ring_blocks,
 			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale, have_m_out, m_global_out,
 			l_global_out, sg_scale_out);
 	}
@@ -1041,6 +1060,9 @@ __device__ __forceinline__ void gqa_paged_block_range(const float    *qh,
 						      uint32_t        seq_len,
 						      uint32_t        b0,
 						      uint32_t        b1,
+						      uint32_t        min_pos,
+						      uint32_t        sid,
+						      uint32_t        ring_blocks,
 						      uint32_t        kv_type_k,
 						      uint32_t        kv_type_v,
 						      uint32_t        k_row_bytes,
@@ -1053,7 +1075,7 @@ __device__ __forceinline__ void gqa_paged_block_range(const float    *qh,
 {
 	if (head_dim == 128u) {
 		gqa_paged_block_range_vec_dispatch<4u>(qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l,
-						       kvh, n_kv_heads, seq_len, b0, b1, kv_type_k,
+						       kvh, n_kv_heads, seq_len, b0, b1, min_pos, sid, ring_blocks, kv_type_k,
 						       kv_type_v, k_row_bytes, v_row_bytes, scale,
 						       have_m_out, m_global_out, l_global_out,
 						       sg_scale_out);
@@ -1061,7 +1083,7 @@ __device__ __forceinline__ void gqa_paged_block_range(const float    *qh,
 	}
 	if (head_dim == 256u) {
 		gqa_paged_block_range_vec_dispatch<8u>(qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l,
-						       kvh, n_kv_heads, seq_len, b0, b1, kv_type_k,
+						       kvh, n_kv_heads, seq_len, b0, b1, min_pos, sid, ring_blocks, kv_type_k,
 						       kv_type_v, k_row_bytes, v_row_bytes, scale,
 						       have_m_out, m_global_out, l_global_out,
 						       sg_scale_out);
@@ -1069,7 +1091,7 @@ __device__ __forceinline__ void gqa_paged_block_range(const float    *qh,
 	}
 	if (head_dim == 64u) {
 		gqa_paged_block_range_vec_dispatch<2u>(qh, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l,
-						       kvh, n_kv_heads, seq_len, b0, b1, kv_type_k,
+						       kvh, n_kv_heads, seq_len, b0, b1, min_pos, sid, ring_blocks, kv_type_k,
 						       kv_type_v, k_row_bytes, v_row_bytes, scale,
 						       have_m_out, m_global_out, l_global_out,
 						       sg_scale_out);
@@ -1100,7 +1122,7 @@ __device__ __forceinline__ void gqa_paged_block_range(const float    *qh,
 	const uint64_t v_blk_stride = static_cast<uint64_t>(KV_BLOCK_SIZE) * static_cast<uint64_t>(v_row_bytes);
 
 	for (uint32_t b = b0; b < b1; b++) {
-		const uint32_t phys     = slot_bt[b];
+		const uint32_t phys     = (ring_blocks > 0u) ? (sid * ring_blocks + (b % ring_blocks)) : slot_bt[b];
 		const uint32_t tok_base = b << KV_BLOCK_SHIFT;
 		const uint32_t rem      = seq_len - tok_base;
 		const uint32_t blk_len  = (rem < KV_BLOCK_SIZE) ? rem : KV_BLOCK_SIZE;
@@ -1111,6 +1133,8 @@ __device__ __forceinline__ void gqa_paged_block_range(const float    *qh,
 		const uint8_t *v_blk    = v_pool + kvh_blk * v_blk_stride;
 
 		for (uint32_t off = warp; off < blk_len; off += n_warps) {
+			if (tok_base + off < min_pos)
+				continue;
 			const uint8_t *ks = k_blk + static_cast<uint64_t>(off) * static_cast<uint64_t>(k_row_bytes);
 			const uint8_t *vs = v_blk + static_cast<uint64_t>(off) * static_cast<uint64_t>(v_row_bytes);
 
@@ -1196,7 +1220,9 @@ __device__ __forceinline__ void gqa_attention_paged_head(const float    *q,
 							 uint32_t        k_row_bytes,
 							 uint32_t        v_row_bytes,
 							 uint32_t        has_output_gate,
-							 float           scale)
+							 float           scale,
+							 uint32_t        sliding_window,
+							 uint32_t        ring_blocks)
 {
 	const uint32_t tid        = threadIdx.x;
 	const uint32_t tg_size    = blockDim.x;
@@ -1215,8 +1241,11 @@ __device__ __forceinline__ void gqa_attention_paged_head(const float    *q,
 	float l_global = 0.0f;
 	float sg_scale[4];
 
+	const uint32_t min_pos = (sliding_window > 0u && seq_len > sliding_window) ? (seq_len - sliding_window) : 0u;
+	const uint32_t b_first = min_pos >> KV_BLOCK_SHIFT;
+
 	gqa_paged_block_range(q + q_base, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l,
-			      kvh, n_kv_heads, head_dim, seq_len, 0u, total_blks,
+			      kvh, n_kv_heads, head_dim, seq_len, b_first, total_blks, min_pos, sid, ring_blocks,
 			      kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale,
 			      have_m, m_global, l_global, sg_scale);
 
@@ -1258,7 +1287,9 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged(
 	uint32_t        v_row_bytes,
 	uint32_t        has_output_gate,
 	uint32_t        is_batched,
-	float           scale)
+	float           scale,
+	uint32_t        sliding_window,
+	uint32_t        ring_blocks)
 {
 	const uint32_t h = blockIdx.x;
 	const uint32_t t = blockIdx.y;
@@ -1274,7 +1305,8 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged(
 
 	gqa_attention_paged_head(q, k_pool, v_pool, block_tables, gate, out, sh_o, sh_m, sh_l, h, t, sid,
 				 seq_len, n_heads, n_kv_heads, head_dim, max_blocks_per_slot, kv_type_k,
-				 kv_type_v, k_row_bytes, v_row_bytes, has_output_gate, scale);
+				 kv_type_v, k_row_bytes, v_row_bytes, has_output_gate, scale, sliding_window,
+				 ring_blocks);
 }
 
 /* gqa_attention_paged_ind: gqa_attention_paged for a HIP Graph decode replay (single sequence). The slot and
@@ -1298,7 +1330,9 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_ind(
 	uint32_t        k_row_bytes,
 	uint32_t        v_row_bytes,
 	uint32_t        has_output_gate,
-	float           scale)
+	float           scale,
+	uint32_t        sliding_window,
+	uint32_t        ring_blocks)
 {
 	const uint32_t h = blockIdx.x;
 	const uint32_t t = blockIdx.y;
@@ -1312,7 +1346,7 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_ind(
 	gqa_attention_paged_head(q, k_pool, v_pool, block_tables, gate, out, sh_o, sh_m, sh_l, h, t,
 				 d_step_args[DECODE_STEP_ARG_SLOT], d_step_args[DECODE_STEP_ARG_N_KV] + t,
 				 n_heads, n_kv_heads, head_dim, max_blocks_per_slot, kv_type_k, kv_type_v,
-				 k_row_bytes, v_row_bytes, has_output_gate, scale);
+				 k_row_bytes, v_row_bytes, has_output_gate, scale, sliding_window, ring_blocks);
 }
 
 /* One (head h, item t, split) partial of paged split-K attention over the first seq_len cached rows of slot sid;
@@ -1341,15 +1375,20 @@ __device__ __forceinline__ void gqa_attention_paged_splitk_head(const float    *
 								uint32_t        k_row_bytes,
 								uint32_t        v_row_bytes,
 								uint32_t        n_splits,
-								float           scale)
+								float           scale,
+								uint32_t        sliding_window,
+								uint32_t        ring_blocks)
 {
 	const uint32_t tid     = threadIdx.x;
 	const uint32_t tg_size = blockDim.x;
 	const uint32_t n_warps = tg_size >> 5;
 
 	const uint32_t total_blks     = (seq_len + KV_BLOCK_SIZE - 1u) >> KV_BLOCK_SHIFT;
-	const uint32_t blks_per_split = (total_blks + n_splits - 1u) / n_splits;
-	const uint32_t b0             = split * blks_per_split;
+	const uint32_t min_pos        = (sliding_window > 0u && seq_len > sliding_window) ? (seq_len - sliding_window) : 0u;
+	const uint32_t b_first        = min_pos >> KV_BLOCK_SHIFT;
+	const uint32_t n_active       = total_blks - b_first;
+	const uint32_t blks_per_split = (n_active + n_splits - 1u) / n_splits;
+	const uint32_t b0             = b_first + split * blks_per_split;
 	const uint32_t b1             = (b0 + blks_per_split < total_blks) ? (b0 + blks_per_split) : total_blks;
 
 	const uint64_t ml_idx = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
@@ -1377,7 +1416,7 @@ __device__ __forceinline__ void gqa_attention_paged_splitk_head(const float    *
 	float sg_scale[4];
 
 	gqa_paged_block_range(q + q_base, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l,
-			      kvh, n_kv_heads, head_dim, seq_len, b0, b1,
+			      kvh, n_kv_heads, head_dim, seq_len, b0, b1, min_pos, sid, ring_blocks,
 			      kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale,
 			      have_m, m_global, l_global, sg_scale);
 
@@ -1418,7 +1457,9 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk(
 	uint32_t        v_row_bytes,
 	uint32_t        is_batched,
 	uint32_t        n_splits,
-	float           scale)
+	float           scale,
+	uint32_t        sliding_window,
+	uint32_t        ring_blocks)
 {
 	const uint32_t h     = blockIdx.x;
 	const uint32_t t     = blockIdx.y;
@@ -1436,7 +1477,7 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk(
 	gqa_attention_paged_splitk_head(q, k_pool, v_pool, block_tables, splitk_o, splitk_ml, sh_o, sh_m, sh_l,
 					h, t, split, sid, seq_len, n_heads, n_kv_heads, head_dim,
 					max_blocks_per_slot, kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
-					n_splits, scale);
+					n_splits, scale, sliding_window, ring_blocks);
 }
 
 /* gqa_attention_paged_splitk_ind: gqa_attention_paged_splitk for a HIP Graph decode replay (single sequence).
@@ -1461,7 +1502,9 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk_ind
 	uint32_t        k_row_bytes,
 	uint32_t        v_row_bytes,
 	uint32_t        n_splits,
-	float           scale)
+	float           scale,
+	uint32_t        sliding_window,
+	uint32_t        ring_blocks)
 {
 	const uint32_t h     = blockIdx.x;
 	const uint32_t t     = blockIdx.y;
@@ -1477,7 +1520,7 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk_ind
 					h, t, split, d_step_args[DECODE_STEP_ARG_SLOT],
 					d_step_args[DECODE_STEP_ARG_N_KV] + t, n_heads, n_kv_heads, head_dim,
 					max_blocks_per_slot, kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
-					n_splits, scale);
+					n_splits, scale, sliding_window, ring_blocks);
 }
 
 /*
@@ -1522,6 +1565,9 @@ __device__ __forceinline__ void gqa_paged_splitk_gqa_core(const float    *q,
 							  uint32_t        n_kv_heads,
 							  uint32_t        b0,
 							  uint32_t        b1,
+							  uint32_t        min_pos,
+							  uint32_t        sid,
+							  uint32_t        ring_blocks,
 							  uint32_t        kv_type_k,
 							  uint32_t        kv_type_v,
 							  uint32_t        k_row_bytes,
@@ -1566,7 +1612,7 @@ __device__ __forceinline__ void gqa_paged_splitk_gqa_core(const float    *q,
 	const uint64_t v_blk_stride = static_cast<uint64_t>(KV_BLOCK_SIZE) * static_cast<uint64_t>(v_row_bytes);
 
 	for (uint32_t b = b0; b < b1; b++) {
-		const uint32_t phys     = slot_bt[b];
+		const uint32_t phys     = (ring_blocks > 0u) ? (sid * ring_blocks + (b % ring_blocks)) : slot_bt[b];
 		const uint32_t tok_base = b << KV_BLOCK_SHIFT;
 		const uint32_t rem      = seq_len - tok_base;
 		const uint32_t blk_len  = (rem < KV_BLOCK_SIZE) ? rem : KV_BLOCK_SIZE;
@@ -1577,6 +1623,8 @@ __device__ __forceinline__ void gqa_paged_splitk_gqa_core(const float    *q,
 		const uint8_t *v_blk    = v_pool + kvh_blk * v_blk_stride;
 
 		for (uint32_t off = warp; off < blk_len; off += n_warps) {
+			if (tok_base + off < min_pos)
+				continue;
 			const uint8_t *ks = k_blk + static_cast<uint64_t>(off) * static_cast<uint64_t>(k_row_bytes);
 			const uint8_t *vs = v_blk + static_cast<uint64_t>(off) * static_cast<uint64_t>(v_row_bytes);
 
@@ -1701,6 +1749,9 @@ __device__ __forceinline__ void gqa_paged_splitk_gqa_dispatch_kv(const float    
 								 uint32_t        n_kv_heads,
 								 uint32_t        b0,
 								 uint32_t        b1,
+								 uint32_t        min_pos,
+								 uint32_t        sid,
+								 uint32_t        ring_blocks,
 								 uint32_t        kv_type_k,
 								 uint32_t        kv_type_v,
 								 uint32_t        k_row_bytes,
@@ -1711,22 +1762,22 @@ __device__ __forceinline__ void gqa_paged_splitk_gqa_dispatch_kv(const float    
 	if (kv_type_k == KV_TYPE_F16 && kv_type_v == KV_TYPE_F16) {
 		gqa_paged_splitk_gqa_core<E, MAX_GQ, KV_TYPE_F16, KV_TYPE_F16>(
 			q, k_pool, v_pool, slot_bt, splitk_o, splitk_ml, sh_buf, sh_m, sh_l,
-			kvh, h0, group_sz, t, split, seq_len, n_heads, n_kv_heads, b0, b1,
+			kvh, h0, group_sz, t, split, seq_len, n_heads, n_kv_heads, b0, b1, min_pos, sid, ring_blocks,
 			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, n_splits, scale);
 	} else if (kv_type_k == KV_TYPE_Q8_0 && kv_type_v == KV_TYPE_Q8_0) {
 		gqa_paged_splitk_gqa_core<E, MAX_GQ, KV_TYPE_Q8_0, KV_TYPE_Q8_0>(
 			q, k_pool, v_pool, slot_bt, splitk_o, splitk_ml, sh_buf, sh_m, sh_l,
-			kvh, h0, group_sz, t, split, seq_len, n_heads, n_kv_heads, b0, b1,
+			kvh, h0, group_sz, t, split, seq_len, n_heads, n_kv_heads, b0, b1, min_pos, sid, ring_blocks,
 			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, n_splits, scale);
 	} else if (kv_type_k == KV_TYPE_Q4_0 && kv_type_v == KV_TYPE_Q4_0) {
 		gqa_paged_splitk_gqa_core<E, MAX_GQ, KV_TYPE_Q4_0, KV_TYPE_Q4_0>(
 			q, k_pool, v_pool, slot_bt, splitk_o, splitk_ml, sh_buf, sh_m, sh_l,
-			kvh, h0, group_sz, t, split, seq_len, n_heads, n_kv_heads, b0, b1,
+			kvh, h0, group_sz, t, split, seq_len, n_heads, n_kv_heads, b0, b1, min_pos, sid, ring_blocks,
 			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, n_splits, scale);
 	} else {
 		gqa_paged_splitk_gqa_core<E, MAX_GQ, KV_TYPE_MIXED, KV_TYPE_MIXED>(
 			q, k_pool, v_pool, slot_bt, splitk_o, splitk_ml, sh_buf, sh_m, sh_l,
-			kvh, h0, group_sz, t, split, seq_len, n_heads, n_kv_heads, b0, b1,
+			kvh, h0, group_sz, t, split, seq_len, n_heads, n_kv_heads, b0, b1, min_pos, sid, ring_blocks,
 			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, n_splits, scale);
 	}
 }
@@ -1754,7 +1805,9 @@ __device__ __forceinline__ void gqa_attention_paged_splitk_gqa_impl(const float 
 								    uint32_t        k_row_bytes,
 								    uint32_t        v_row_bytes,
 								    uint32_t        n_splits,
-								    float           scale)
+								    float           scale,
+								    uint32_t        sliding_window,
+								    uint32_t        ring_blocks)
 {
 	if (n_kv_heads == 0u || (n_heads % n_kv_heads) != 0u)
 		return;
@@ -1768,8 +1821,11 @@ __device__ __forceinline__ void gqa_attention_paged_splitk_gqa_impl(const float 
 	const uint32_t kvh = h0 / gqa_ratio;
 
 	const uint32_t total_blks     = (seq_len + KV_BLOCK_SIZE - 1u) >> KV_BLOCK_SHIFT;
-	const uint32_t blks_per_split = (total_blks + n_splits - 1u) / n_splits;
-	const uint32_t b0             = split * blks_per_split;
+	const uint32_t min_pos        = (sliding_window > 0u && seq_len > sliding_window) ? (seq_len - sliding_window) : 0u;
+	const uint32_t b_first        = min_pos >> KV_BLOCK_SHIFT;
+	const uint32_t n_active       = total_blks - b_first;
+	const uint32_t blks_per_split = (n_active + n_splits - 1u) / n_splits;
+	const uint32_t b0             = b_first + split * blks_per_split;
 	const uint32_t b1             = (b0 + blks_per_split < total_blks) ? (b0 + blks_per_split) : total_blks;
 
 	if (b0 >= total_blks) {
@@ -1791,17 +1847,17 @@ __device__ __forceinline__ void gqa_attention_paged_splitk_gqa_impl(const float 
 	if (head_dim == 128u) {
 		gqa_paged_splitk_gqa_dispatch_kv<4u, 4u>(
 			q, k_pool, v_pool, slot_bt, splitk_o, splitk_ml, sh_buf, sh_m, sh_l,
-			kvh, h0, group_sz, t, split, seq_len, n_heads, n_kv_heads, b0, b1,
+			kvh, h0, group_sz, t, split, seq_len, n_heads, n_kv_heads, b0, b1, min_pos, sid, ring_blocks,
 			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, n_splits, scale);
 	} else if (head_dim == 256u) {
 		gqa_paged_splitk_gqa_dispatch_kv<8u, 4u>(
 			q, k_pool, v_pool, slot_bt, splitk_o, splitk_ml, sh_buf, sh_m, sh_l,
-			kvh, h0, group_sz, t, split, seq_len, n_heads, n_kv_heads, b0, b1,
+			kvh, h0, group_sz, t, split, seq_len, n_heads, n_kv_heads, b0, b1, min_pos, sid, ring_blocks,
 			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, n_splits, scale);
 	} else if (head_dim == 64u) {
 		gqa_paged_splitk_gqa_dispatch_kv<2u, 4u>(
 			q, k_pool, v_pool, slot_bt, splitk_o, splitk_ml, sh_buf, sh_m, sh_l,
-			kvh, h0, group_sz, t, split, seq_len, n_heads, n_kv_heads, b0, b1,
+			kvh, h0, group_sz, t, split, seq_len, n_heads, n_kv_heads, b0, b1, min_pos, sid, ring_blocks,
 			kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, n_splits, scale);
 	}
 }
@@ -1828,7 +1884,9 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk_gqa
 	uint32_t        v_row_bytes,
 	uint32_t        is_batched,
 	uint32_t        n_splits,
-	float           scale)
+	float           scale,
+	uint32_t        sliding_window,
+	uint32_t        ring_blocks)
 {
 	const uint32_t grp   = blockIdx.x;
 	const uint32_t t     = blockIdx.y;
@@ -1847,7 +1905,7 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk_gqa
 					    sh_buf, sh_m, sh_l, grp, t, split, sid, seq_len,
 					    n_heads, n_kv_heads, head_dim, max_blocks_per_slot,
 					    kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
-					    n_splits, scale);
+					    n_splits, scale, sliding_window, ring_blocks);
 }
 
 extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk_gqa_ind(
@@ -1868,7 +1926,9 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk_gqa
 	uint32_t        k_row_bytes,
 	uint32_t        v_row_bytes,
 	uint32_t        n_splits,
-	float           scale)
+	float           scale,
+	uint32_t        sliding_window,
+	uint32_t        ring_blocks)
 {
 	const uint32_t grp   = blockIdx.x;
 	const uint32_t t     = blockIdx.y;
@@ -1885,7 +1945,8 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk_gqa
 					    d_step_args[DECODE_STEP_ARG_SLOT],
 					    d_step_args[DECODE_STEP_ARG_N_KV] + t, n_heads,
 					    n_kv_heads, head_dim, max_blocks_per_slot, kv_type_k,
-					    kv_type_v, k_row_bytes, v_row_bytes, n_splits, scale);
+					    kv_type_v, k_row_bytes, v_row_bytes, n_splits, scale, sliding_window,
+					    ring_blocks);
 }
 
 extern "C" __global__ __launch_bounds__(128) void gqa_splitk_reduce(
