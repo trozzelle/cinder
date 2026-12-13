@@ -439,8 +439,29 @@ bool hf_map_to_canonical(const std::string &stripped,
 		}
 	}
 
-	if (sub == "input_layernorm.weight")          { out_canon = pfx + "attn_norm.weight"; return true; }
-	if (sub == "post_attention_layernorm.weight") { out_canon = pfx + "post_attention_norm.weight"; return true; }
+	if (sub == "input_layernorm.weight") {
+		out_canon = pfx + "attn_norm.weight";
+		return true;
+	}
+	if (cfg.has_post_norms) {
+		if (sub == "post_attention_layernorm.weight") {
+			out_canon = pfx + "attn_post_norm.weight";
+			return true;
+		}
+		if (sub == "pre_feedforward_layernorm.weight") {
+			out_canon = pfx + "ffn_norm.weight";
+			return true;
+		}
+		if (sub == "post_feedforward_layernorm.weight") {
+			out_canon = pfx + "ffn_post_norm.weight";
+			return true;
+		}
+	} else {
+		if (sub == "post_attention_layernorm.weight") {
+			out_canon = pfx + "post_attention_norm.weight";
+			return true;
+		}
+	}
 
 	/* Qwen4 mHC per-layer hyper-connection mixers */
 	if (sub == "attn_hyper_connection.hc_norm.weight")               { out_canon = pfx + "hc_attn_norm.weight"; return true; }
@@ -544,10 +565,22 @@ bool hf_map_to_canonical(const std::string &stripped,
 	if (sub == "mlp.shared_experts.down_proj.weight")   { out_canon = pfx + "ffn_down_shexp.weight"; return true; }
 
 	/* Mixtral MoE router and MLX switch_mlp tensors */
-	if (sub == "block_sparse_moe.gate.weight")                     { out_canon = pfx + "ffn_gate_inp.weight"; return true; }
-	if (sub == "block_sparse_moe.switch_mlp.gate_proj.weight")     { out_canon = pfx + "ffn_gate_exps.weight"; return true; }
-	if (sub == "block_sparse_moe.switch_mlp.up_proj.weight")       { out_canon = pfx + "ffn_up_exps.weight"; return true; }
-	if (sub == "block_sparse_moe.switch_mlp.down_proj.weight")     { out_canon = pfx + "ffn_down_exps.weight"; return true; }
+	if (sub == "block_sparse_moe.gate.weight") {
+		out_canon = pfx + "ffn_gate_inp.weight";
+		return true;
+	}
+	if (sub == "block_sparse_moe.switch_mlp.gate_proj.weight") {
+		out_canon = pfx + "ffn_gate_exps.weight";
+		return true;
+	}
+	if (sub == "block_sparse_moe.switch_mlp.up_proj.weight") {
+		out_canon = pfx + "ffn_up_exps.weight";
+		return true;
+	}
+	if (sub == "block_sparse_moe.switch_mlp.down_proj.weight") {
+		out_canon = pfx + "ffn_down_exps.weight";
+		return true;
+	}
 	if (starts_with(sub, "block_sparse_moe.experts.")) {
 		constexpr size_t kPfxLen = 25u; /* strlen("block_sparse_moe.experts.") */
 		size_t edot = sub.find('.', kPfxLen);
@@ -556,9 +589,13 @@ bool hf_map_to_canonical(const std::string &stripped,
 			bool ok = (edot > kPfxLen);
 			for (size_t i = kPfxLen; i < edot; i++) {
 				char c = sub[i];
-				if (c < '0' || c > '9') { ok = false; break; }
+				if (c < '0' || c > '9') {
+					ok = false;
+					break;
+				}
 				eidx_u64 = eidx_u64 * 10u + static_cast<uint64_t>(c - '0');
-				if (eidx_u64 > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+				if (eidx_u64 >
+				    static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
 					ok = false;
 					break;
 				}
@@ -566,14 +603,20 @@ bool hf_map_to_canonical(const std::string &stripped,
 			if (ok) {
 				std::string proj = sub.substr(edot + 1u);
 				std::string kind;
-				if (proj == "w1.weight" || proj == "gate_proj.weight") kind = "gate";
-				else if (proj == "w3.weight" || proj == "up_proj.weight") kind = "up";
-				else if (proj == "w2.weight" || proj == "down_proj.weight") kind = "down";
+				if (proj == "w1.weight" || proj == "gate_proj.weight")
+					kind = "gate";
+				else if (proj == "w3.weight" || proj == "up_proj.weight")
+					kind = "up";
+				else if (proj == "w2.weight" || proj == "down_proj.weight")
+					kind = "down";
 				if (!kind.empty()) {
 					out_canon = pfx + "ffn_" + kind + "_exps.weight";
-					if (out_expert_idx)   *out_expert_idx   = static_cast<int32_t>(eidx_u64);
-					if (out_expert_kind)  *out_expert_kind  = kind;
-					if (out_expert_layer) *out_expert_layer = layer;
+					if (out_expert_idx)
+						*out_expert_idx = static_cast<int32_t>(eidx_u64);
+					if (out_expert_kind)
+						*out_expert_kind = kind;
+					if (out_expert_layer)
+						*out_expert_layer = layer;
 					return true;
 				}
 			}
@@ -635,7 +678,8 @@ bool hf_map_to_canonical(const std::string &stripped,
 
 bool hf_is_zero_centered_norm(ArchKind arch, const std::string &canon)
 {
-	if (arch != ArchKind::Qwen35 && arch != ArchKind::Qwen35Moe && arch != ArchKind::Qwen4Exp)
+	if (arch != ArchKind::Qwen35 && arch != ArchKind::Qwen35Moe && arch != ArchKind::Qwen4Exp &&
+	    arch != ArchKind::Gemma)
 		return false;
 	if (canon == "output_norm.weight" ||
 	    ends_with(canon, ".attn_norm.weight") ||
@@ -646,6 +690,11 @@ bool hf_is_zero_centered_norm(ArchKind arch, const std::string &canon)
 	    ends_with(canon, ".nextn.hnorm.weight") ||
 	    ends_with(canon, ".nextn.shared_head_norm.weight"))
 		return true;
+	if (arch == ArchKind::Gemma) {
+		return ends_with(canon, ".attn_post_norm.weight") ||
+		       ends_with(canon, ".ffn_norm.weight") ||
+		       ends_with(canon, ".ffn_post_norm.weight");
+	}
 	if (arch == ArchKind::Qwen4Exp) {
 		return canon == "output_hc_norm.weight" ||
 		       ends_with(canon, ".hc_attn_norm.weight") ||
@@ -693,10 +742,16 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.arch = ArchKind::Qwen2;
 	else if (mtype == "llama")
 		out_cfg.arch = ArchKind::Llama;
-	else if (mtype == "mistral" || mtype == "mistral3" ||
-		 mtype == "ministral" || mtype == "ministral3" ||
-		 mtype == "mixtral")
+	else if (mtype == "mistral" || mtype == "mistral3" || mtype == "ministral" ||
+	         mtype == "ministral3" || mtype == "mixtral")
 		out_cfg.arch = ArchKind::Mistral;
+	else if (mtype == "gemma3n" || mtype == "gemma3n_text") {
+		set_err(err, "unsupported model_type: '" + mtype +
+		                     "' (Gemma 3n MatFormer/AltUp/Laurel is not yet supported)");
+		return -ENOTSUP;
+	} else if (mtype == "gemma" || mtype == "gemma2" || mtype == "gemma3" ||
+	           mtype == "gemma3_text")
+		out_cfg.arch = ArchKind::Gemma;
 	else if (glm5_hf_model_type_supported(mtype))
 		out_cfg.arch = ArchKind::Glm5Next;
 	else if (mla_hf_model_type_supported(mtype, tc, rt))
@@ -704,6 +759,17 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	else {
 		set_err(err, "unsupported model_type: '" + mtype + "'");
 		return -ENOTSUP;
+	}
+	const bool is_gemma3_hf = (mtype == "gemma3" || mtype == "gemma3_text");
+	if (is_gemma3_hf) {
+		out_cfg.vocab_size = 262208u;
+		out_cfg.n_layers = 26u;
+		out_cfg.n_heads = 8u;
+		out_cfg.n_kv_heads = 4u;
+		out_cfg.head_dim = 256u;
+		out_cfg.max_seq_len = 131072u;
+		out_cfg.rope_theta = 1000000.0f;
+		out_cfg.sliding_window = 4096u;
 	}
 
 	get_u32_any(tc, rt, "vocab_size", out_cfg.vocab_size);
@@ -716,8 +782,10 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	get_u32_any(tc, rt, "hidden_size", out_cfg.d_model);
 	get_u32_any(tc, rt, "intermediate_size", out_cfg.d_ff);
 	get_u32_any(tc, rt, "num_attention_heads", out_cfg.n_heads);
-	get_u32_any(tc, rt, "num_key_value_heads", out_cfg.n_kv_heads);
-	if (out_cfg.n_kv_heads == 0u)
+	const bool explicit_kv_heads =
+		get_u32_any(tc, rt, "num_key_value_heads", out_cfg.n_kv_heads);
+	if (out_cfg.n_kv_heads == 0u ||
+	    (!explicit_kv_heads && out_cfg.n_heads > 0u && out_cfg.n_kv_heads > out_cfg.n_heads))
 		out_cfg.n_kv_heads = out_cfg.n_heads;
 	get_u32_any(tc, rt, "head_dim", out_cfg.head_dim);
 	if (out_cfg.head_dim == 0u && out_cfg.n_heads > 0u)
@@ -725,6 +793,8 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	get_u32_any(tc, rt, "max_position_embeddings", out_cfg.max_seq_len);
 	get_f32_any(tc, rt, "rms_norm_eps", out_cfg.rms_eps);
 	get_f32_any(tc, rt, "rope_theta", out_cfg.rope_theta);
+	if (out_cfg.arch == ArchKind::Gemma)
+		out_cfg.tied_embeddings = true;
 	get_bool_any(tc, rt, "tie_word_embeddings", out_cfg.tied_embeddings);
 	get_bool_any(tc, rt, "attention_bias", out_cfg.has_qkv_bias);
 	get_u32_any(tc, rt, "mtp_num_hidden_layers", out_cfg.n_mtp_layers);
@@ -732,9 +802,13 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	float partial_rotary = 1.0f;
 	get_f32_any(tc, rt, "partial_rotary_factor", partial_rotary);
 	if (const JsonValue *rp = tc->find("rope_parameters"); rp && rp->is_object()) {
-		if (const JsonValue *th = rp->find("rope_theta"); th && th->is_number())
+		const JsonValue *rp_full = rp;
+		if (const JsonValue *fa = rp->find("full_attention"); fa && fa->is_object())
+			rp_full = fa;
+		if (const JsonValue *th = rp_full->find("rope_theta"); th && th->is_number())
 			out_cfg.rope_theta = static_cast<float>(th->as_double(out_cfg.rope_theta));
-		if (const JsonValue *prf = rp->find("partial_rotary_factor"); prf && prf->is_number())
+		if (const JsonValue *prf = rp_full->find("partial_rotary_factor");
+		    prf && prf->is_number())
 			partial_rotary = static_cast<float>(prf->as_double(partial_rotary));
 	}
 	if (!std::isfinite(partial_rotary) || partial_rotary <= 0.0f || partial_rotary > 1.0f)
@@ -961,8 +1035,7 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		const int grc = glm5_apply_hf_config(tc, rt, out_cfg, err);
 		if (grc != 0)
 			return grc;
-	}
-	else {
+	} else {
 		/* Generalized per-layer SWA & RoPE scaling (non-MLA, non-Glm5) */
 		auto find_val_any = [&](const char *k) -> const JsonValue * {
 			if (const JsonValue *v = tc->find(k); v && !v->is_null())
@@ -976,21 +1049,30 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 
 		get_u32_any(tc, rt, "sliding_window", out_cfg.sliding_window);
 		get_f32_any(tc, rt, "rope_local_base_freq", out_cfg.rope_theta_local);
+		if (const JsonValue *rp = find_val_any("rope_parameters"); rp && rp->is_object()) {
+			if (const JsonValue *sa = rp->find("sliding_attention");
+			    sa && sa->is_object()) {
+				float sa_theta = 0.0f;
+				if (get_f32_any(sa, nullptr, "rope_theta", sa_theta))
+					out_cfg.rope_theta_local = sa_theta;
+			}
+		}
 		if (out_cfg.rope_theta_local < 0.0f || !std::isfinite(out_cfg.rope_theta_local)) {
 			set_err(err, "invalid rope_local_base_freq in config.json");
 			return -EINVAL;
 		}
-
 		bool use_swa_present = false;
-		bool use_swa_val     = true;
-		if (const JsonValue *usw = find_val_any("use_sliding_window"); usw && usw->is_bool()) {
+		bool use_swa_val = true;
+		if (const JsonValue *usw = find_val_any("use_sliding_window");
+		    usw && usw->is_bool()) {
 			use_swa_present = true;
-			use_swa_val     = usw->as_bool(true);
+			use_swa_val = usw->as_bool(true);
 		}
 
 		if (const JsonValue *lt = find_val_any("layer_types")) {
 			if (!lt->is_array() || lt->as_array().size() != out_cfg.n_layers) {
-				set_err(err, "layer_types array length must match num_hidden_layers");
+				set_err(err,
+				        "layer_types array length must match num_hidden_layers");
 				return -EINVAL;
 			}
 			bool has_swa_entry = false;
@@ -1005,7 +1087,8 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 				for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
 					const JsonValue &el = lt->as_array()[l];
 					if (el.is_string() && el.as_string() == "sliding_attention")
-						out_cfg.layer_sliding_windows[l] = out_cfg.sliding_window;
+						out_cfg.layer_sliding_windows[l] =
+							out_cfg.sliding_window;
 				}
 			} else {
 				/* Explicit layer_types with no sliding_attention entries disables scalar sliding_window. */
@@ -1018,23 +1101,32 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			if (const JsonValue *pat = find_val_any("sliding_window_pattern")) {
 				if (pat->is_array()) {
 					if (pat->as_array().size() != out_cfg.n_layers) {
-						set_err(err, "sliding_window_pattern array length must match num_hidden_layers");
+						set_err(err, "sliding_window_pattern array length "
+						             "must match num_hidden_layers");
 						return -EINVAL;
 					}
 					out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
 					for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
 						const JsonValue &el = pat->as_array()[l];
 						const bool swa = el.is_bool() ? el.as_bool(false)
-									      : (el.is_number() && el.as_int(0) != 0);
-						out_cfg.layer_sliding_windows[l] = swa ? out_cfg.sliding_window : 0u;
+						                              : (el.is_number() &&
+						                                 el.as_int(0) != 0);
+						out_cfg.layer_sliding_windows[l] =
+							swa ? out_cfg.sliding_window : 0u;
 					}
 				} else if (pat->is_number()) {
 					const int64_t period = pat->as_int(0);
 					if (period > 0) {
-						out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
+						out_cfg.layer_sliding_windows.assign(
+							out_cfg.n_layers, 0u);
 						for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
-							const bool is_full = (((l + 1u) % static_cast<uint32_t>(period)) == 0u);
-							out_cfg.layer_sliding_windows[l] = is_full ? 0u : out_cfg.sliding_window;
+							const bool is_full =
+								(((l + 1u) %
+							          static_cast<uint32_t>(period)) ==
+							         0u);
+							out_cfg.layer_sliding_windows[l] =
+								is_full ? 0u
+									: out_cfg.sliding_window;
 						}
 					}
 				}
@@ -1044,28 +1136,94 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 					if (max_win_layers >= out_cfg.n_layers) {
 						out_cfg.sliding_window = 0u;
 					} else if (max_win_layers > 0u) {
-						out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
-						for (uint32_t l = max_win_layers; l < out_cfg.n_layers; l++)
-							out_cfg.layer_sliding_windows[l] = out_cfg.sliding_window;
+						out_cfg.layer_sliding_windows.assign(
+							out_cfg.n_layers, 0u);
+						for (uint32_t l = max_win_layers;
+						     l < out_cfg.n_layers; l++)
+							out_cfg.layer_sliding_windows[l] =
+								out_cfg.sliding_window;
 					}
 				}
 			}
+		}
+		if (out_cfg.arch == ArchKind::Gemma) {
+			if (out_cfg.d_model > 0u)
+				out_cfg.embed_scale =
+					std::sqrt(static_cast<float>(out_cfg.d_model));
+			out_cfg.ffn_act = FfnActivation::GeGluTanh;
+			out_cfg.has_post_norms = (mtype != "gemma");
+
+			float qpas = 0.0f;
+			if (get_f32_any(tc, rt, "query_pre_attn_scalar", qpas)) {
+				if (!std::isfinite(qpas) || qpas <= 0.0f) {
+					set_err(err, "invalid non-positive or non-finite "
+					             "query_pre_attn_scalar in config.json");
+					return -EINVAL;
+				}
+				out_cfg.attn_scale_override = 1.0f / std::sqrt(qpas);
+			}
+			if (get_f32_any(tc, rt, "attn_logit_softcapping",
+			                out_cfg.attn_logit_softcap)) {
+				if (!std::isfinite(out_cfg.attn_logit_softcap) ||
+				    out_cfg.attn_logit_softcap < 0.0f) {
+					set_err(err, "invalid negative or non-finite "
+					             "attn_logit_softcapping in config.json");
+					return -EINVAL;
+				}
+			}
+			if (get_f32_any(tc, rt, "final_logit_softcapping",
+			                out_cfg.final_logit_softcap)) {
+				if (!std::isfinite(out_cfg.final_logit_softcap) ||
+				    out_cfg.final_logit_softcap < 0.0f) {
+					set_err(err, "invalid negative or non-finite "
+					             "final_logit_softcapping in config.json");
+					return -EINVAL;
+				}
+			}
+
+			if (out_cfg.sliding_window > 0u && out_cfg.layer_sliding_windows.empty()) {
+				if (mtype == "gemma2") {
+					out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
+					for (uint32_t l = 0u; l < out_cfg.n_layers; l++)
+						out_cfg.layer_sliding_windows[l] =
+							((l & 1u) == 0u) ? out_cfg.sliding_window
+									 : 0u;
+				} else if (mtype == "gemma3" || mtype == "gemma3_text") {
+					out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
+					for (uint32_t l = 0u; l < out_cfg.n_layers; l++)
+						out_cfg.layer_sliding_windows[l] =
+							(((l + 1u) % 6u) == 0u)
+								? 0u
+								: out_cfg.sliding_window;
+				}
+			}
+			if ((mtype == "gemma3" || mtype == "gemma3_text") &&
+			    out_cfg.has_any_swa() && out_cfg.rope_theta_local == 0.0f)
+				out_cfg.rope_theta_local = 10000.0f;
 		}
 
 		float llama4_beta = 0.0f;
 		get_f32_any(tc, rt, "llama_4_scaling_beta", llama4_beta);
 		if (llama4_beta != 0.0f || !std::isfinite(llama4_beta)) {
-			set_err(err, "position-dependent attention temperature scaling (llama_4_scaling_beta) is not yet supported");
+			set_err(err, "position-dependent attention temperature scaling "
+			             "(llama_4_scaling_beta) is not yet supported");
 			return -ENOTSUP;
 		}
 		const JsonValue *rs = find_val_any("rope_scaling");
-		if (!rs || !rs->is_object())
+		if (!rs || !rs->is_object()) {
 			rs = find_val_any("rope_parameters");
+			if (rs && rs->is_object()) {
+				if (const JsonValue *fa = rs->find("full_attention");
+				    fa && fa->is_object())
+					rs = fa;
+			}
+		}
 		if (rs && rs->is_object()) {
 			float rs_beta = 0.0f;
 			get_f32_any(rs, nullptr, "llama_4_scaling_beta", rs_beta);
 			if (rs_beta != 0.0f || !std::isfinite(rs_beta)) {
-				set_err(err, "position-dependent attention temperature scaling (llama_4_scaling_beta) is not yet supported");
+				set_err(err, "position-dependent attention temperature scaling "
+				             "(llama_4_scaling_beta) is not yet supported");
 				return -ENOTSUP;
 			}
 
@@ -1083,25 +1241,35 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 				} else if (rtype == "yarn") {
 					out_cfg.rope_scaling.type = RopeScalingType::Yarn;
 				} else {
-					set_err(err, "unsupported rope_scaling type '" + rtype + "'");
+					set_err(err,
+					        "unsupported rope_scaling type '" + rtype + "'");
 					return -ENOTSUP;
 				}
 				get_f32_any(rs, nullptr, "factor", out_cfg.rope_scaling.factor);
-				get_u32_any(rs, nullptr, "original_max_position_embeddings", out_cfg.rope_scaling.orig_ctx);
-				get_f32_any(rs, nullptr, "low_freq_factor", out_cfg.rope_scaling.low_freq_factor);
-				get_f32_any(rs, nullptr, "high_freq_factor", out_cfg.rope_scaling.high_freq_factor);
-				get_f32_any(rs, nullptr, "beta_fast", out_cfg.rope_scaling.beta_fast);
-				get_f32_any(rs, nullptr, "beta_slow", out_cfg.rope_scaling.beta_slow);
+				get_u32_any(rs, nullptr, "original_max_position_embeddings",
+				            out_cfg.rope_scaling.orig_ctx);
+				get_f32_any(rs, nullptr, "low_freq_factor",
+				            out_cfg.rope_scaling.low_freq_factor);
+				get_f32_any(rs, nullptr, "high_freq_factor",
+				            out_cfg.rope_scaling.high_freq_factor);
+				get_f32_any(rs, nullptr, "beta_fast",
+				            out_cfg.rope_scaling.beta_fast);
+				get_f32_any(rs, nullptr, "beta_slow",
+				            out_cfg.rope_scaling.beta_slow);
 				out_cfg.rope_scaling.mscale = 0.0f;
 				get_f32_any(rs, nullptr, "mscale", out_cfg.rope_scaling.mscale);
-				get_f32_any(rs, nullptr, "mscale_all_dim", out_cfg.rope_scaling.mscale_all_dim);
-				get_f32_any(rs, nullptr, "attention_factor", out_cfg.rope_scaling.attention_factor);
+				get_f32_any(rs, nullptr, "mscale_all_dim",
+				            out_cfg.rope_scaling.mscale_all_dim);
+				get_f32_any(rs, nullptr, "attention_factor",
+				            out_cfg.rope_scaling.attention_factor);
 				if (out_cfg.rotary_dim >= 2u) {
 					std::vector<float> tmp_inv;
 					float tmp_ms = 1.0f;
-					if (compute_rope_inv_freq(out_cfg.rotary_dim, out_cfg.rope_theta,
-								  out_cfg.rope_scaling, tmp_inv, tmp_ms) != 0) {
-						set_err(err, "invalid rope_scaling parameters in config.json");
+					if (compute_rope_inv_freq(
+						    out_cfg.rotary_dim, out_cfg.rope_theta,
+						    out_cfg.rope_scaling, tmp_inv, tmp_ms) != 0) {
+						set_err(err, "invalid rope_scaling parameters in "
+						             "config.json");
 						return -EINVAL;
 					}
 				}

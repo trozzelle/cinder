@@ -477,9 +477,11 @@ struct MetalLayerState {
 	id<MTLBuffer> v_pool       = nil;
 	size_t        k_pool_bytes = 0u;
 	size_t        v_pool_bytes = 0u;
-	uint32_t      ring_blocks    = 0u; /* > 0: bounded per-slot SWA ring (k_pool / v_pool hold only ring blocks) */
-	uint32_t      sliding_window = 0u; /* > 0: attention restricted to the last sliding_window positions */
-	bool          rope_local     = false; /* Layer uses the unscaled local rope_theta_local table */
+	uint32_t ring_blocks =
+		0u; /* > 0: bounded per-slot SWA ring (k_pool / v_pool hold only ring blocks) */
+	uint32_t sliding_window =
+		0u; /* > 0: attention restricted to the last sliding_window positions */
+	bool rope_local = false; /* Layer uses the unscaled local rope_theta_local table */
 
 	/* Contiguous FP16 KV cache (used ONLY by slot-0-only mtp_state_) */
 	id<MTLBuffer> k_cache  = nil;
@@ -676,12 +678,23 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
+		if (cfg.embed_scale != 1.0f || cfg.has_post_norms ||
+		    cfg.ffn_act != FfnActivation::SwiGlu || cfg.attn_scale_override > 0.0f ||
+		    cfg.attn_logit_softcap > 0.0f || cfg.final_logit_softcap > 0.0f) {
+			std::fprintf(stderr,
+			             "MetalBackend: Gemma model capabilities are not yet supported "
+			             "on this backend\n");
+			return -ENOTSUP;
+		}
 		if (!slice.experts_only) {
 			for (uint32_t l = layer_start; l < layer_end && l < cfg.n_layers; l++) {
-				if (cfg.qsa_compress_ratio(l) > 0u && cfg.layer_sliding_window(l) > 0u) {
-					std::fprintf(stderr,
-						     "MetalBackend: combined QSA sparse attention and sliding-window layer %u is not supported\n",
-						     l);
+				if (cfg.qsa_compress_ratio(l) > 0u &&
+				    cfg.layer_sliding_window(l) > 0u) {
+					std::fprintf(
+						stderr,
+						"MetalBackend: combined QSA sparse attention and "
+						"sliding-window layer %u is not supported\n",
+						l);
 					return -ENOTSUP;
 				}
 			}
@@ -846,10 +859,13 @@ public:
 			}
 
 			if (!cfg_.uses_mla() && !cfg_.is_inkling2()) {
-				const uint32_t rdim = (cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
+				const uint32_t rdim =
+					(cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
 				if (rdim >= 2u) {
 					std::vector<float> tbl;
-					rc = compute_rope_inv_freq(rdim, cfg_.rope_theta, cfg_.rope_scaling, tbl, rope_mscale_);
+					rc = compute_rope_inv_freq(rdim, cfg_.rope_theta,
+					                           cfg_.rope_scaling, tbl,
+					                           rope_mscale_);
 					if (rc != 0)
 						goto fail;
 					rc = upload_rope_table(tbl, rope_inv_freq_buf_);
@@ -857,11 +873,13 @@ public:
 						goto fail;
 					if (cfg_.rope_theta_local > 0.0f) {
 						float local_ms = 1.0f;
-						rc = compute_rope_inv_freq(rdim, cfg_.rope_theta_local, RopeScalingParams{},
-									   tbl, local_ms);
+						rc = compute_rope_inv_freq(
+							rdim, cfg_.rope_theta_local,
+							RopeScalingParams{}, tbl, local_ms);
 						if (rc != 0)
 							goto fail;
-						rc = upload_rope_table(tbl, rope_inv_freq_local_buf_);
+						rc = upload_rope_table(tbl,
+						                       rope_inv_freq_local_buf_);
 						if (rc != 0)
 							goto fail;
 					}
@@ -885,12 +903,16 @@ public:
 				for (const auto &lw : layers_)
 					any_qsa = any_qsa || (lw.has_qsa && lw.qsa_kpool > 0u);
 				if (any_qsa && cfg_.indexer_head_dim >= 2u) {
-					const uint32_t idx_hd   = cfg_.indexer_head_dim;
-					const uint32_t idx_rdim = (cfg_.rotary_dim > 0u && cfg_.rotary_dim < idx_hd)
-								  ? cfg_.rotary_dim : idx_hd;
+					const uint32_t idx_hd = cfg_.indexer_head_dim;
+					const uint32_t idx_rdim =
+						(cfg_.rotary_dim > 0u && cfg_.rotary_dim < idx_hd)
+							? cfg_.rotary_dim
+							: idx_hd;
 					float qsa_ms = 1.0f;
 					std::vector<float> tbl;
-					rc = compute_rope_inv_freq(idx_rdim, cfg_.rope_theta, RopeScalingParams{}, tbl, qsa_ms);
+					rc = compute_rope_inv_freq(idx_rdim, cfg_.rope_theta,
+					                           RopeScalingParams{}, tbl,
+					                           qsa_ms);
 					if (rc != 0)
 						goto fail;
 					rc = upload_rope_table(tbl, qsa_rope_inv_freq_buf_);
@@ -915,7 +937,7 @@ public:
 				geom.has_ple            = cfg_.has_ple();
 				geom.require_4b_align   = true;
 				geom.require_mtl_buffer = true;
-				geom.supports_swa_ring  = true;
+				geom.supports_swa_ring = true;
 				if (!experts_only_) {
 					const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
 									 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
@@ -934,7 +956,9 @@ public:
 						ld.kind      = lw.kind;
 						ld.has_qsa   = (lw.has_qsa && lw.qsa_kpool > 0u);
 						ld.sliding_window = cfg_.layer_sliding_window(
-							layer_start_ + static_cast<uint32_t>(&lw - layers_.data()));
+							layer_start_ +
+							static_cast<uint32_t>(&lw -
+						                              layers_.data()));
 						ld.qsa_kpool = lw.qsa_kpool;
 						if (lw.kind == LayerKind::LinearAttention) {
 							ld.conv_bytes = conv_b;
@@ -1562,7 +1586,7 @@ public:
 			return 0;
 
 		if (int swa_rc = validate_swa_ring_chunk(layer_start, layer_end,
-							 batched_n_tokens_for_guard(spec));
+		                                         batched_n_tokens_for_guard(spec));
 		    swa_rc != 0)
 			return swa_rc;
 
@@ -2042,26 +2066,20 @@ public:
 		return state_coord_.layer_state_bytes(cfg_, layer, n_tokens);
 	}
 
-	int export_layer_state_slot(uint32_t slot_id,
-				    uint32_t layer,
-				    uint32_t pos_start,
-				    uint32_t n_tokens,
-				    macrdna_metal_buf_t *shared,
-				    size_t byte_offset) override
+	int export_layer_state_slot(uint32_t slot_id, uint32_t layer, uint32_t pos_start,
+	                            uint32_t n_tokens, macrdna_metal_buf_t *shared,
+	                            size_t byte_offset) override
 	{
-		return state_coord_.transfer_layer_state(
-			cfg_, slot_id, layer, pos_start, n_tokens, shared, byte_offset, true, *this);
+		return state_coord_.transfer_layer_state(cfg_, slot_id, layer, pos_start, n_tokens,
+		                                         shared, byte_offset, true, *this);
 	}
 
-	int import_layer_state_slot(uint32_t slot_id,
-				    uint32_t layer,
-				    uint32_t pos_start,
-				    uint32_t n_tokens,
-				    macrdna_metal_buf_t *shared,
-				    size_t byte_offset) override
+	int import_layer_state_slot(uint32_t slot_id, uint32_t layer, uint32_t pos_start,
+	                            uint32_t n_tokens, macrdna_metal_buf_t *shared,
+	                            size_t byte_offset) override
 	{
-		return state_coord_.transfer_layer_state(
-			cfg_, slot_id, layer, pos_start, n_tokens, shared, byte_offset, false, *this);
+		return state_coord_.transfer_layer_state(cfg_, slot_id, layer, pos_start, n_tokens,
+		                                         shared, byte_offset, false, *this);
 	}
 
 	int capture_state_snapshot_slot(uint32_t slot_id,
@@ -2087,10 +2105,9 @@ public:
 		return rc;
 	}
 
-	int restore_state_snapshot_prefix_slot(uint32_t slot_id,
-					       const StateSnapshot &snap,
-					       uint32_t restore_seq_len = 0u,
-					       uint32_t skip_kv_blocks = 0u) override
+	int restore_state_snapshot_prefix_slot(uint32_t slot_id, const StateSnapshot &snap,
+	                                       uint32_t restore_seq_len = 0u,
+	                                       uint32_t skip_kv_blocks = 0u) override
 	{
 		const int rc = state_coord_.restore_state_snapshot_prefix_slot(
 			slot_id, snap, restore_seq_len, skip_kv_blocks, *this);
@@ -2209,7 +2226,9 @@ public:
 
 		*out_remote_active = 0u;
 
-		if (int swa_rc = validate_swa_ring_chunk(layer, layer + 1u, batched_n_tokens_for_guard(spec)); swa_rc != 0)
+		if (int swa_rc = validate_swa_ring_chunk(layer, layer + 1u,
+		                                         batched_n_tokens_for_guard(spec));
+		    swa_rc != 0)
 			return swa_rc;
 
 		if (state_coord_.has_paged_kv()) {
@@ -5941,17 +5960,10 @@ private:
 		dispatch_1d(enc, pso_rope_mrope_, n_tokens * n_heads * (rotary_dim >> 1));
 	}
 
-	void encode_rope(id<MTLComputeCommandEncoder> enc,
-			 id<MTLBuffer> vec,
-			 uint32_t n_tokens,
-			 uint32_t n_heads,
-			 uint32_t head_dim,
-			 uint32_t rotary_dim,
-			 uint32_t pos,
-			 const uint32_t *batch_positions,
-			 bool rope_neox,
-			 id<MTLBuffer> inv_freq,
-			 float mscale) const
+	void encode_rope(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> vec, uint32_t n_tokens,
+	                 uint32_t n_heads, uint32_t head_dim, uint32_t rotary_dim, uint32_t pos,
+	                 const uint32_t *batch_positions, bool rope_neox, id<MTLBuffer> inv_freq,
+	                 float mscale) const
 	{
 		if (rotary_dim < 2u || inv_freq == nil)
 			return;
@@ -5962,7 +5974,7 @@ private:
 		rp.head_dim   = head_dim;
 		rp.rotary_dim = rotary_dim;
 		rp.pos        = batch_positions ? 0u : pos;
-		rp.mscale     = mscale;
+		rp.mscale = mscale;
 		rp.rope_neox  = rope_neox ? 1u : 0u;
 
 		if (batch_positions) {
@@ -5998,7 +6010,8 @@ private:
 			return false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const size_t idx = l - layer_start_;
-			if (layer_kind_has_kv(layers_[idx].kind) && state_coord_.layer_swa_ring_blocks(idx) == 0u)
+			if (layer_kind_has_kv(layers_[idx].kind) &&
+			    state_coord_.layer_swa_ring_blocks(idx) == 0u)
 				return true;
 		}
 		return false;
@@ -6010,10 +6023,14 @@ private:
 	}
 
 	/* Block table binding; pure-SWA models own no paged pool, so ring layers bind the dummy buffer. */
-	id<MTLBuffer> bt_buf() const { return (block_table_buf_ != nil) ? block_table_buf_ : dummy_buf_; }
+	id<MTLBuffer> bt_buf() const
+	{
+		return (block_table_buf_ != nil) ? block_table_buf_ : dummy_buf_;
+	}
 
 	/* Rejects a prefill chunk whose span exceeds an owned SWA ring (checked before any KV write). */
-	int validate_swa_ring_chunk(uint32_t layer_start, uint32_t layer_end, uint32_t n_tokens) const
+	int validate_swa_ring_chunk(uint32_t layer_start, uint32_t layer_end,
+	                            uint32_t n_tokens) const
 	{
 		if (!state_coord_.has_swa_ring() || n_tokens == 0u || max_seq_len_ == 0u)
 			return 0;
@@ -6023,9 +6040,11 @@ private:
 			if (idx >= states_.size())
 				continue;
 			const auto &st = states_[idx];
-			if (st.ring_blocks == 0u || st.sliding_window == 0u || st.ring_blocks >= max_blocks)
+			if (st.ring_blocks == 0u || st.sliding_window == 0u ||
+			    st.ring_blocks >= max_blocks)
 				continue;
-			if (KvBlockPool::swa_ring_blocks_for(st.sliding_window, max_seq_len_, n_tokens) > st.ring_blocks)
+			if (KvBlockPool::swa_ring_blocks_for(st.sliding_window, max_seq_len_,
+			                                     n_tokens) > st.ring_blocks)
 				return -EINVAL;
 		}
 		return 0;
@@ -6143,7 +6162,8 @@ private:
 		} else {
 			max_seq = spec.pos + n_items;
 		}
-		const uint32_t eff_seq  = (st.sliding_window > 0u) ? std::min(max_seq, st.sliding_window) : max_seq;
+		const uint32_t eff_seq =
+			(st.sliding_window > 0u) ? std::min(max_seq, st.sliding_window) : max_seq;
 		const uint32_t n_splits = choose_split_k(eff_seq, nh, n_items);
 
 		AttnPagedParams ap{};
@@ -6162,8 +6182,8 @@ private:
 		ap.is_batched          = batched ? 1u : 0u;
 		ap.n_splits            = n_splits;
 		ap.scale               = 1.0f / std::sqrtf(static_cast<float>(hd));
-		ap.sliding_window      = st.sliding_window;
-		ap.ring_blocks         = st.ring_blocks;
+		ap.sliding_window = st.sliding_window;
+		ap.ring_blocks = st.ring_blocks;
 
 		const size_t tg_bytes = align16(4u * static_cast<size_t>(hd) * sizeof(float));
 
@@ -6460,7 +6480,7 @@ private:
 			kp.v_row_bytes         = static_cast<uint32_t>(state_coord_.v_row_bytes());
 			kp.is_batched          = batched ? 1u : 0u;
 			kp.use_group32         = use_group32 ? 1u : 0u;
-			kp.ring_blocks         = st.ring_blocks;
+			kp.ring_blocks = st.ring_blocks;
 
 			[enc setComputePipelineState:pso_kv_write_paged_];
 			[enc setBuffer:k_buf_ offset:0 atIndex:0];
@@ -6533,8 +6553,9 @@ private:
 				const uint32_t idx_rdim = (cfg_.rotary_dim > 0u && cfg_.rotary_dim < idx_hd)
 							  ? cfg_.rotary_dim : idx_hd;
 				if (idx_rdim >= 2u) {
-					encode_rope(enc, qsa_q_buf_, n_tokens, idx_nh, idx_hd, idx_rdim,
-						    spec.pos, spec.batch_positions, true, qsa_rope_inv_freq_buf_, 1.0f);
+					encode_rope(enc, qsa_q_buf_, n_tokens, idx_nh, idx_hd,
+					            idx_rdim, spec.pos, spec.batch_positions, true,
+					            qsa_rope_inv_freq_buf_, 1.0f);
 				}
 
 				if (batched) {
@@ -8239,25 +8260,32 @@ private:
 			states_.resize(layers_.size());
 			if (!experts_only_) {
 				for (size_t idx = 0; idx < layers_.size(); idx++) {
-					const uint32_t ring_blocks = (idx < plan.layer_swa_ring_blocks.size())
-									     ? plan.layer_swa_ring_blocks[idx]
-									     : 0u;
-					const bool ring = ring_blocks > 0u && layer_kind_has_kv(layers_[idx].kind);
-					int rc = alloc_layer_state(layers_[idx], states_[idx],
-								   max_seq_len_, max_slots_,
-								   /*is_paged=*/true,
-								   ring ? plan.layer_swa_k_bytes[idx] : plan.k_pool_bytes,
-								   ring ? plan.layer_swa_v_bytes[idx] : plan.v_pool_bytes,
-								   plan.live_state_format);
+					const uint32_t ring_blocks =
+						(idx < plan.layer_swa_ring_blocks.size())
+							? plan.layer_swa_ring_blocks[idx]
+							: 0u;
+					const bool ring = ring_blocks > 0u &&
+					                  layer_kind_has_kv(layers_[idx].kind);
+					int rc =
+						alloc_layer_state(layers_[idx], states_[idx],
+					                          max_seq_len_, max_slots_,
+					                          /*is_paged=*/true,
+					                          ring ? plan.layer_swa_k_bytes[idx]
+					                               : plan.k_pool_bytes,
+					                          ring ? plan.layer_swa_v_bytes[idx]
+					                               : plan.v_pool_bytes,
+					                          plan.live_state_format);
 					if (rc != 0) {
 						clear_state();
 						return rc;
 					}
-					states_[idx].ring_blocks    = ring_blocks;
-					states_[idx].sliding_window = ring ? cfg_.layer_sliding_window(
-										     layer_start_ + static_cast<uint32_t>(idx))
-									  : 0u;
-					states_[idx].rope_local     = rope_uses_local_table(
+					states_[idx].ring_blocks = ring_blocks;
+					states_[idx].sliding_window =
+						ring ? cfg_.layer_sliding_window(
+							       layer_start_ +
+							       static_cast<uint32_t>(idx))
+						     : 0u;
+					states_[idx].rope_local = rope_uses_local_table(
 						cfg_, layer_start_ + static_cast<uint32_t>(idx));
 				}
 			}
@@ -9111,10 +9139,10 @@ private:
 	id<MTLBuffer> block_table_buf_  = nil;
 
 	/* Generalized RoPE inv_freq tables [rotary_dim / 2] (global, optional SWA-local, QSA indexer) */
-	id<MTLBuffer> rope_inv_freq_buf_       = nil;
+	id<MTLBuffer> rope_inv_freq_buf_ = nil;
 	id<MTLBuffer> rope_inv_freq_local_buf_ = nil;
-	id<MTLBuffer> qsa_rope_inv_freq_buf_   = nil;
-	float         rope_mscale_             = 1.0f;
+	id<MTLBuffer> qsa_rope_inv_freq_buf_ = nil;
+	float         rope_mscale_           = 1.0f;
 
 	/* Multimodal text-decoder state: 3D MRoPE axis LUT, per-slot decode offsets, per-chunk transients */
 	struct PendingDeepStack {

@@ -59,15 +59,15 @@ struct PrefixCacheStats {
 };
 
 enum class ExecMode : uint32_t {
-	SingleCpu     = 0,
-	SingleMetal   = 1,
-	SingleHip     = 2,
-	LayerSplit    = 3,
-	Speculative   = 4,
+	SingleCpu = 0,
+	SingleMetal = 1,
+	SingleHip = 2,
+	LayerSplit = 3,
+	Speculative = 4,
 	PrefillDecode = 5,
-	ExpertSplit   = 6, /* Stage 2b.2 heterogeneous MoE expert-split */
-	SingleCuda    = 7,
-	PrefillAccel  = 8, /* Partial-layer disaggregated prefill accelerator */
+	ExpertSplit = 6, /* Stage 2b.2 heterogeneous MoE expert-split */
+	SingleCuda = 7,
+	PrefillAccel = 8, /* Partial-layer disaggregated prefill accelerator */
 };
 
 inline const char *exec_mode_name(ExecMode m)
@@ -81,7 +81,8 @@ inline const char *exec_mode_name(ExecMode m)
 	case ExecMode::Speculative:   return "speculative";
 	case ExecMode::PrefillDecode: return "prefill-decode";
 	case ExecMode::SingleCuda:    return "single-cuda";
-	case ExecMode::PrefillAccel:  return "prefill-accel";
+	case ExecMode::PrefillAccel:
+		return "prefill-accel";
 	}
 	return "unknown";
 }
@@ -127,7 +128,8 @@ struct EngineOptions {
 	/* Prefill-decode options */
 	GpuChoice prefill_gpu = GpuChoice::Hip;
 	GpuChoice decode_gpu  = GpuChoice::Metal;
-	uint32_t  pd_min_prompt_tokens = 0u; /* 0 = always offload to prefill GPU; CLI defaults to 256 */
+	uint32_t pd_min_prompt_tokens =
+		0u; /* 0 = always offload to prefill GPU; CLI defaults to 256 */
 
 	/* Speculative decoding options */
 	DraftMode draft_mode   = DraftMode::External;
@@ -431,10 +433,9 @@ uint32_t        clamp_auto_prefill_chunk(uint32_t chunk, uint32_t backend_cap_to
 uint32_t resolve_split_layer(const ModelStore &store,
 			     const ModelConfig &cfg,
 			     const EngineOptions &opts);
-uint32_t resolve_prefill_accel_split_layer(const ModelStore &store,
-					   const ModelConfig &cfg,
-					   const EngineOptions &opts,
-					   uint64_t prefill_budget_bytes);
+uint32_t resolve_prefill_accel_split_layer(const ModelStore &store, const ModelConfig &cfg,
+                                           const EngineOptions &opts,
+                                           uint64_t prefill_budget_bytes);
 uint32_t resolve_hip_experts(const ModelStore &store,
 			     const ModelConfig &cfg,
 			     const EngineOptions &opts);

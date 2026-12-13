@@ -19,7 +19,8 @@
 #include <cstdint>
 #include <vector>
 
-namespace cinder {
+namespace cinder
+{
 
 /* YaRN magnitude helper: (factor <= 1) ? 1.0 : (0.1 * mscale * ln(factor) + 1.0). */
 float rope_yarn_get_mscale(float factor, float mscale);
@@ -29,11 +30,8 @@ float rope_yarn_get_mscale(float factor, float mscale);
  * (`mscale_out`) for the requested RoPE configuration.
  * Returns 0 on success or -EINVAL on invalid geometry/parameters.
  */
-int compute_rope_inv_freq(uint32_t rotary_dim,
-			  float rope_theta,
-			  const RopeScalingParams &scaling,
-			  std::vector<float> &inv_freq_out,
-			  float &mscale_out);
+int compute_rope_inv_freq(uint32_t rotary_dim, float rope_theta, const RopeScalingParams &scaling,
+                          std::vector<float> &inv_freq_out, float &mscale_out);
 
 /* True when layer `l` should use the unscaled local SWA RoPE table (rope_theta_local). */
 bool rope_uses_local_table(const ModelConfig &cfg, uint32_t layer);
