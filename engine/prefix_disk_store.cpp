@@ -87,14 +87,12 @@ const std::array<uint32_t, 256> &crc32c_table()
 }
 #endif
 
-uint32_t compute_header_crc(const CpxFileHeader &hdr)
+uint32_t compute_header_crc(const CpxFileHeader &hdr, const CpxFileHeaderV2Ext *ext = nullptr)
 {
-	return crc32c_update(0u, &hdr, offsetof(CpxFileHeader, header_crc32c));
-}
-
-uint32_t compute_wear_crc(const CpxWearLedger &w)
-{
-	return crc32c_update(0u, &w, offsetof(CpxWearLedger, crc32c));
+	uint32_t crc = crc32c_update(0u, &hdr, offsetof(CpxFileHeader, header_crc32c));
+	if (ext)
+		crc = crc32c_update(crc, ext, sizeof(*ext));
+	return crc;
 }
 
 bool is_zero_digest16(const Digest16 &d)
@@ -201,6 +199,26 @@ int read_all_fd(int fd, void *buf, size_t nbytes)
 		done += static_cast<size_t>(r);
 	}
 	return 0;
+}
+
+/* Reads the v1 header and, for version 2, the extension. out_hdr_bytes = on-disk header size. */
+int read_cpx_header(int fd, CpxFileHeader &hdr, CpxFileHeaderV2Ext &ext, uint64_t &out_hdr_bytes)
+{
+	ext = CpxFileHeaderV2Ext{};
+	out_hdr_bytes = sizeof(CpxFileHeader);
+	if (int rc = read_all_fd(fd, &hdr, sizeof(hdr)); rc != 0)
+		return rc;
+	if (hdr.version == kCpxVersionV2) {
+		if (int rc = read_all_fd(fd, &ext, sizeof(ext)); rc != 0)
+			return rc;
+		out_hdr_bytes += sizeof(ext);
+	}
+	return 0;
+}
+
+uint32_t compute_wear_crc(const CpxWearLedger &w)
+{
+	return crc32c_update(0u, &w, offsetof(CpxWearLedger, crc32c));
 }
 
 int write_all_fd(int fd, const void *buf, size_t nbytes)
@@ -465,6 +483,8 @@ void refund_wear_bytes_locked(const std::string &root_dir,
 }
 
 bool validate_cpx_header(const CpxFileHeader &hdr,
+			 const CpxFileHeaderV2Ext &ext,
+			 uint64_t hdr_bytes,
 			 const PrefixDiskConfig &cfg,
 			 const std::string &filename,
 			 uint64_t actual_file_size,
@@ -472,13 +492,13 @@ bool validate_cpx_header(const CpxFileHeader &hdr,
 {
 	const bool portable_flag = (hdr.flags & kCpxFlagPortablePureKv) != 0u;
 	if (hdr.magic != kCpxMagic ||
-	    hdr.version != kCpxVersion ||
+	    (hdr.version != kCpxVersion && hdr.version != kCpxVersionV2) ||
 	    hdr.compression != kCpxCompressionNone ||
-	    hdr.header_crc32c != compute_header_crc(hdr) ||
+	    hdr.header_crc32c != compute_header_crc(hdr, hdr.version == kCpxVersionV2 ? &ext : nullptr) ||
 	    portable_flag != cfg.portable_pure_kv ||
 	    std::memcmp(hdr.namespace_hash, cfg.namespace_hash.data(), 16u) != 0 ||
 	    !compute_expected_body_bytes(hdr, out_body_bytes) ||
-	    actual_file_size != sizeof(CpxFileHeader) + out_body_bytes) {
+	    actual_file_size != hdr_bytes + out_body_bytes) {
 		return false;
 	}
 	const std::string expected_name = hex_encode(hdr.key_hash, 16u) + ".cpx";
@@ -608,9 +628,11 @@ int PrefixDiskStore::open(const PrefixDiskConfig &cfg,
 			continue;
 		}
 		CpxFileHeader hdr{};
+		CpxFileHeaderV2Ext ext{};
+		uint64_t hdr_bytes = 0u;
 		uint64_t body_bytes = 0u;
-		bool valid = (read_all_fd(fd, &hdr, sizeof(hdr)) == 0) &&
-			     validate_cpx_header(hdr, cfg_, fname,
+		bool valid = (read_cpx_header(fd, hdr, ext, hdr_bytes) == 0) &&
+			     validate_cpx_header(hdr, ext, hdr_bytes, cfg_, fname,
 						 static_cast<uint64_t>(st.st_size), body_bytes);
 
 		std::vector<int32_t> tokens;
@@ -691,10 +713,19 @@ int PrefixDiskStore::put(const std::vector<int32_t> &tokens,
 	hdr.sec_ple_tokens    = static_cast<uint32_t>(secondary.ple_tail_tokens.size());
 	hdr.sec_mtp_h_bytes   = static_cast<uint32_t>(secondary.mtp_boundary_h.size());
 
+	const bool use_v2 = primary.mrope_delta != 0 || secondary.mrope_delta != 0;
+	CpxFileHeaderV2Ext ext{};
+	if (use_v2) {
+		hdr.version         = kCpxVersionV2;
+		ext.pri_mrope_delta = primary.mrope_delta;
+		ext.sec_mrope_delta = secondary.mrope_delta;
+	}
+	const uint64_t hdr_bytes = sizeof(CpxFileHeader) + (use_v2 ? sizeof(CpxFileHeaderV2Ext) : 0u);
+
 	uint64_t body_bytes = 0u;
 	if (!compute_expected_body_bytes(hdr, body_bytes))
 		return -EFBIG;
-	const uint64_t file_bytes = sizeof(CpxFileHeader) + body_bytes;
+	const uint64_t file_bytes = hdr_bytes + body_bytes;
 
 	/* Oversized single entry: skip without evicting valid cached entries. */
 	if (file_bytes > cfg_.max_disk_bytes)
@@ -746,7 +777,7 @@ int PrefixDiskStore::put(const std::vector<int32_t> &tokens,
 				 secondary.ple_tail_tokens.size() * sizeof(int32_t));
 	body_crc = crc32c_update(body_crc, secondary.mtp_boundary_h.data(), secondary.mtp_boundary_h.size());
 	hdr.body_crc32c   = body_crc;
-	hdr.header_crc32c = compute_header_crc(hdr);
+	hdr.header_crc32c = compute_header_crc(hdr, use_v2 ? &ext : nullptr);
 
 	const std::string filename = hex_encode(key_hash.data(), key_hash.size()) + ".cpx";
 	const std::string dst_path = ns_dir_ + "/" + filename;
@@ -762,6 +793,8 @@ int PrefixDiskStore::put(const std::vector<int32_t> &tokens,
 	}
 
 	int wrc = write_all_fd(fd, &hdr, sizeof(hdr));
+	if (wrc == 0 && use_v2)
+		wrc = write_all_fd(fd, &ext, sizeof(ext));
 	if (wrc == 0)
 		wrc = write_all_fd(fd, tokens.data(), tokens.size() * sizeof(int32_t));
 	if (wrc == 0 && !primary.payload.empty())
@@ -959,9 +992,12 @@ int PrefixDiskStore::get(const std::string &filename,
 		return fail_corrupt(-EACCES);
 
 	CpxFileHeader hdr{};
+	CpxFileHeaderV2Ext ext{};
+	uint64_t hdr_bytes = 0u;
 	uint64_t body_bytes = 0u;
-	if (read_all_fd(fd, &hdr, sizeof(hdr)) != 0 ||
-	    !validate_cpx_header(hdr, cfg_, filename, static_cast<uint64_t>(st.st_size), body_bytes)) {
+	if (read_cpx_header(fd, hdr, ext, hdr_bytes) != 0 ||
+	    !validate_cpx_header(hdr, ext, hdr_bytes, cfg_, filename,
+				 static_cast<uint64_t>(st.st_size), body_bytes)) {
 		return fail_corrupt(-EBADMSG);
 	}
 	if (!expected_tokens.empty() && hdr.token_count != expected_tokens.size())
@@ -971,6 +1007,7 @@ int PrefixDiskStore::get(const std::string &filename,
 	StateSnapshot pri;
 	pri.seq_len     = hdr.pri_seq_len;
 	pri.mtp_seq_len = hdr.pri_mtp_seq_len;
+	pri.mrope_delta = ext.pri_mrope_delta;
 	pri.payload.resize(static_cast<size_t>(hdr.pri_payload_bytes));
 	pri.ple_tail_tokens.resize(hdr.pri_ple_tokens);
 	pri.mtp_boundary_h.resize(hdr.pri_mtp_h_bytes);
@@ -978,6 +1015,7 @@ int PrefixDiskStore::get(const std::string &filename,
 	StateSnapshot sec;
 	sec.seq_len     = hdr.sec_seq_len;
 	sec.mtp_seq_len = hdr.sec_mtp_seq_len;
+	sec.mrope_delta = ext.sec_mrope_delta;
 	sec.payload.resize(static_cast<size_t>(hdr.sec_payload_bytes));
 	sec.ple_tail_tokens.resize(hdr.sec_ple_tokens);
 	sec.mtp_boundary_h.resize(hdr.sec_mtp_h_bytes);

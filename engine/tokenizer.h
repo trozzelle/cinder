@@ -10,6 +10,8 @@
 
 #include "gguf.h"
 #include "jinja.h"
+#include "vision_config.h"
+#include "vision_preprocess.h"
 
 #include <array>
 #include <atomic>
@@ -63,6 +65,14 @@ struct ChatToolCall {
 	std::string arguments; /* JSON object text as sent by the client */
 };
 
+/* One ordered piece of multimodal message content. */
+struct ChatContentPart {
+	enum class Kind : uint8_t { Text = 0u, Image = 1u };
+	Kind        kind = Kind::Text;
+	std::string text;
+	size_t      image_index = 0u;
+};
+
 struct ChatMessage {
 	std::string role;
 	std::string content;
@@ -70,6 +80,8 @@ struct ChatMessage {
 	std::vector<ChatToolCall> tool_calls{}; /* assistant history (optional) */
 	std::string tool_call_id{};             /* tool role (optional) */
 	std::string name{};                     /* tool role: function name; assistant: participant name (optional) */
+	/* Ordered multimodal content; when empty, `content` is used unchanged. */
+	std::vector<ChatContentPart> parts{};
 };
 
 /*
@@ -186,6 +198,19 @@ public:
 	const std::string &chat_template() const { return chat_template_; }
 	ChatTemplateSource chat_template_source() const { return template_source_; }
 	bool               has_special_token(std::string_view tok) const;
+	/* Id of an exact special/vocab piece, or -1. */
+	int32_t            find_special_token_id(std::string_view piece) const;
+	/*
+	 * Replaces each single-image placeholder token in raw_ids with the per-image visual
+	 * token run (and Pixtral row breaks), recording one VisionImageSpan per image.
+	 * Returns 0 or -EINVAL (placeholder count != geoms.size(), unresolved token ids).
+	 */
+	int expand_multimodal_prompt(const VisionConfig &vcfg,
+				     const std::vector<VisionGridGeometry> &geoms,
+				     const std::vector<int32_t> &raw_ids,
+				     std::vector<int32_t> &out_ids,
+				     std::vector<VisionImageSpan> &out_spans,
+				     std::string *err = nullptr) const;
 private:
 	std::vector<std::string>            vocab_;
 	std::vector<float>                  scores_;

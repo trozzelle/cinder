@@ -111,6 +111,8 @@ FitRequest make_fit_request(const RouterModelConfig &m, AutoPolicy router_policy
 	r.metal_vram_budget_gb  = static_cast<float>(m.metal_vram_budget_gb.value_or(0.0));
 	r.metal_locked_bytes    = locked_metal;
 	r.hip_locked_bytes      = locked_hip;
+	if (!m.vision_gpu.empty())
+		parse_vision_gpu(m.vision_gpu, r.vision_gpu);
 	/* Explicit split settings: budget exactly the layout the child is launched with (the planner
 	 * honors them only in explicit modes; the other dual-GPU modes keep their own GPU options). */
 	if (!m.mode_auto && (m.mode == FitExecMode::LayerSplit || m.mode == FitExecMode::ExpertSplit)) {
@@ -456,6 +458,11 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 							m->kv_type_v.value_or(KvCacheType::F16), fp, &ierr);
 		if (irc != 0)
 			return fail(irc, "cannot inspect pinned model '" + m->id + "': " + ierr);
+		if (m->vision_gpu != "disabled") {
+			const int mrc = apply_mmproj_footprint(m->mmproj_path, fp, &ierr);
+			if (mrc != 0)
+				return fail(mrc, "cannot inspect mmproj of pinned model '" + m->id + "': " + ierr);
+		}
 
 		const FitRequest req  = make_fit_request(*m, cfg.auto_policy, locked_metal, locked_hip);
 		const FitPlan    plan = plan_model_fit(fp, hw, req);
@@ -565,10 +572,13 @@ int DevicePoolManager::inspect_footprint_locked(std::unique_lock<std::mutex> &lk
 	const KvCacheType kv_k  = slot.cfg.kv_type_k.value_or(KvCacheType::F16);
 	const KvCacheType kv_v  = slot.cfg.kv_type_v.value_or(KvCacheType::F16);
 	const uint64_t    epoch = slot.footprint_epoch;
+	const std::string mmproj = slot.cfg.vision_gpu == "disabled" ? std::string() : slot.cfg.mmproj_path;
 	lk.unlock();
 	ModelFootprint fp;
 	std::string    ierr;
-	const int      rc = ops_.inspect_model(path, kv_k, kv_v, fp, &ierr);
+	int            rc = ops_.inspect_model(path, kv_k, kv_v, fp, &ierr);
+	if (rc == 0)
+		rc = apply_mmproj_footprint(mmproj, fp, &ierr);
 	lk.lock();
 	slot.inspecting = false;
 	if (rc == 0 && slot.footprint_epoch == epoch) {
@@ -1125,6 +1135,18 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m,
 		add("--draft-model", m.draft_model_path);
 	if (!m.mtp_model_path.empty())
 		add("--mtp-model", m.mtp_model_path);
+	if (!m.mmproj_path.empty())
+		add("--mmproj", m.mmproj_path);
+	if (m.vision_gpu == "disabled")
+		a.push_back("--no-vision");
+	else if (!m.vision_gpu.empty())
+		add("--vision-gpu", m.vision_gpu);
+	if (m.allow_image_urls && *m.allow_image_urls)
+		a.push_back("--allow-image-urls");
+	if (m.max_pdf_pages)
+		add("--max-pdf-pages", std::to_string(*m.max_pdf_pages));
+	if (m.pdf_dpi)
+		add("--pdf-dpi", std::to_string(*m.pdf_dpi));
 	if (!m.draft_mode.empty())
 		add("--draft-mode", m.draft_mode);
 	if (m.draft_tokens)

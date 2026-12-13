@@ -15,6 +15,7 @@
 #include "server_responses.h"
 #include "thinking_budget.h"
 #include "tool_call.h"
+#include "vision_preprocess.h"
 
 #include <algorithm>
 #include <cctype>
@@ -42,7 +43,9 @@ namespace cinder {
 namespace {
 
 constexpr size_t kMaxHttpHeaderBytes = 64u * 1024u;
-constexpr size_t kMaxHttpBodyBytes   = 16u * 1024u * 1024u;
+constexpr size_t kMaxHttpBodyBytes   = 64u * 1024u * 1024u; /* room for base64 images / PDFs */
+constexpr uint64_t kMaxRequestDecodedPixels = 64ull * 1024ull * 1024ull; /* summed over a request's images/pages */
+constexpr size_t kMaxRequestImages   = 32u; /* decoded images + PDF pages per request, all adapters */
 
 void set_err(std::string *err, const std::string &msg)
 {
@@ -912,8 +915,153 @@ std::string extract_message_text(const JsonValue &content_val)
 	return {};
 }
 
+/* Decoded images of one request, in the order their ChatContentPart::Image markers appear in the prompt. */
+struct MediaIngest {
+	std::vector<DecodedImage>      images;
+	std::vector<VisionDetailLevel> details;
+};
+
+const char *const kNoVisionMessage =
+	"image input requires a vision-capable model (one loaded with an mmproj or embedded vision tensors)";
+
+/* HTTP clients never read server files; remote URLs only behind --allow-image-urls. */
+MediaLoadOptions make_media_options(const EngineOptions &e)
+{
+	MediaLoadOptions m;
+	m.allow_local_files = false;
+	m.allow_remote_urls = e.allow_image_urls;
+	m.max_pdf_pages     = e.max_pdf_pages;
+	m.pdf_dpi           = e.pdf_dpi;
+	return m;
+}
+
+VisionDetailLevel parse_detail_level(const JsonValue *d)
+{
+	if (d && d->is_string()) {
+		if (d->as_string() == "low")
+			return VisionDetailLevel::Low;
+		if (d->as_string() == "high")
+			return VisionDetailLevel::High;
+	}
+	return VisionDetailLevel::Auto;
+}
+
+/* Rejects a request whose decoded images/pages exceed kMaxRequestDecodedPixels in total. */
+int check_request_pixels(uint64_t already, const std::vector<DecodedImage> &more, std::string &err)
+{
+	uint64_t px = already;
+	for (const DecodedImage &im : more) {
+		px += static_cast<uint64_t>(im.width) * im.height;
+		if (px > kMaxRequestDecodedPixels) {
+			err = "images in one request exceed the decoded pixel limit (at most " +
+			      std::to_string(kMaxRequestDecodedPixels / (1024ull * 1024ull)) + " megapixels in total)";
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
+uint64_t decoded_pixels(const std::vector<DecodedImage> &v)
+{
+	uint64_t px = 0u;
+	for (const DecodedImage &im : v)
+		px += static_cast<uint64_t>(im.width) * im.height;
+	return px;
+}
+
+/* Loads one media URI (data URI, URL or bare base64) and appends its images / PDF pages to the request and message. */
+int ingest_media(std::string_view uri, bool allow_raw_base64, VisionDetailLevel detail,
+		 const MediaLoadOptions &opt, MediaIngest &ing, ChatMessage &cm, const std::string &at,
+		 std::string &err)
+{
+	std::vector<DecodedImage> decoded;
+	std::string               e;
+	if (vision_load_media_uri(uri, opt, decoded, &e, allow_raw_base64) != 0) {
+		err = at + ": " + (e.empty() ? std::string("cannot load media") : e);
+		return -EINVAL;
+	}
+	if (ing.images.size() + decoded.size() > kMaxRequestImages) {
+		err = "too many images/pages in one request (at most " + std::to_string(kMaxRequestImages) + ")";
+		return -EINVAL;
+	}
+	if (check_request_pixels(decoded_pixels(ing.images), decoded, err) != 0)
+		return -EINVAL;
+	for (DecodedImage &im : decoded) {
+		ChatContentPart part;
+		part.kind        = ChatContentPart::Kind::Image;
+		part.image_index = ing.images.size();
+		cm.parts.push_back(std::move(part));
+		ing.images.push_back(std::move(im));
+		ing.details.push_back(detail);
+	}
+	return 0;
+}
+
+/*
+ * Expands the one-marker-per-image prompt `ids` into the per-image placeholder runs the vision towers fill, from
+ * pure grid geometry (no pixel work, no ViT), and returns the image spans.
+ */
+int expand_image_prompt(const Tokenizer &tok, const VisionConfig &cfg, const std::vector<DecodedImage> &images,
+			const std::vector<VisionDetailLevel> &details, std::vector<int32_t> &ids,
+			std::vector<VisionImageSpan> &spans, std::string &err)
+{
+	std::vector<VisionGridGeometry> geoms(images.size());
+	for (size_t i = 0u; i < images.size(); i++) {
+		err.clear();
+		if (vision_compute_grid(cfg, images[i].width, images[i].height, details[i], geoms[i], &err) != 0) {
+			if (err.empty())
+				err = "cannot compute the image grid";
+			return -EINVAL;
+		}
+	}
+	std::vector<int32_t> expanded;
+	err.clear();
+	if (tok.expand_multimodal_prompt(cfg, geoms, ids, expanded, spans, &err) != 0) {
+		if (err.empty())
+			err = "cannot expand image placeholders";
+		return -EINVAL;
+	}
+	ids = std::move(expanded);
+	return 0;
+}
+
+/* Expands req.prompt_ids and hands the decoded images to the engine request. */
+int attach_images(const Tokenizer &tok, const VisionConfig &cfg, std::vector<DecodedImage> &images,
+		  std::vector<VisionDetailLevel> &details, GenerateRequest &req, std::string &err)
+{
+	if (check_request_pixels(0u, images, err) != 0)
+		return -EINVAL;
+	if (expand_image_prompt(tok, cfg, images, details, req.prompt_ids, req.image_spans, err) != 0)
+		return -EINVAL;
+	/* The system prefix checkpoint is only valid ahead of the first image. */
+	if (!req.image_spans.empty() && req.prefix_checkpoint_pos > req.image_spans.front().token_offset)
+		req.prefix_checkpoint_pos = 0u;
+	req.images        = std::move(images);
+	req.image_details = std::move(details);
+	return 0;
+}
+
+/* The family's single-image placeholder token (what a raw prompt holds one of per image), or -1. */
+int32_t image_placeholder_id(const Tokenizer &tok, const VisionConfig &cfg)
+{
+	if (cfg.image_token_id >= 0)
+		return cfg.image_token_id;
+	std::initializer_list<const char *> names;
+	switch (cfg.arch) {
+	case VisionArch::Qwen3Vl: names = {"<|image_pad|>", "<|vision_pad|>"}; break;
+	case VisionArch::Pixtral: names = {"[IMG]"}; break;
+	case VisionArch::SigLip:  names = {"<image_soft_token>", "<start_of_image>"}; break;
+	default:                  names = {}; break;
+	}
+	for (const char *n : names)
+		if (const int32_t id = tok.find_special_token_id(n); id >= 0)
+			return id;
+	return tok.find_special_token_id("<image>");
+}
+
 /* Parse OpenAI chat messages, including assistant tool_calls history and tool results. */
-int parse_chat_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, std::string &err)
+int parse_chat_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, std::string &err,
+			const MediaLoadOptions *media, MediaIngest &ing)
 {
 	out.clear();
 	out.reserve(msgs.as_array().size());
@@ -929,8 +1077,63 @@ int parse_chat_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, st
 			cm.role = "system";
 		else if (cm.role == "function")
 			cm.role = "tool";
-		if (const JsonValue *cv = mv.find("content"))
+		if (const JsonValue *cv = mv.find("content")) {
 			cm.content = extract_message_text(*cv);
+			if (cv->is_array()) {
+				const std::string where = "messages[" + std::to_string(out.size()) + "].content";
+				for (size_t pi = 0u; pi < cv->as_array().size(); pi++) {
+					const JsonValue &part = cv->as_array()[pi];
+					if (!part.is_object())
+						continue;
+					const std::string at = where + "[" + std::to_string(pi) + "]";
+					const JsonValue  *ty = part.find("type");
+					const std::string kind = ty && ty->is_string() ? ty->as_string() : std::string();
+					if (kind == "image_url") {
+						if (!media) {
+							err = at + ": " + kNoVisionMessage;
+							return -EINVAL;
+						}
+						const JsonValue *iu  = part.find("image_url");
+						const JsonValue *url = iu;
+						const JsonValue *det = nullptr;
+						if (iu && iu->is_object()) {
+							url = iu->find("url");
+							det = iu->find("detail");
+						}
+						if (!url || !url->is_string()) {
+							err = at + ".image_url.url: must be a string";
+							return -EINVAL;
+						}
+						if (ingest_media(url->as_string(), false, parse_detail_level(det), *media, ing, cm,
+								 at + ".image_url", err) != 0)
+							return -EINVAL;
+					} else if (kind == "file") {
+						if (!media) {
+							err = at + ": " + kNoVisionMessage;
+							return -EINVAL;
+						}
+						const JsonValue *fo   = part.find("file");
+						const JsonValue *data = fo && fo->is_object() ? fo->find("file_data") : nullptr;
+						if (!data || !data->is_string()) {
+							err = at + ".file.file_data: must be a data URI or base64 string (file_id is not supported)";
+							return -EINVAL;
+						}
+						if (ingest_media(data->as_string(), true, VisionDetailLevel::Auto, *media, ing, cm,
+								 at + ".file.file_data", err) != 0)
+							return -EINVAL;
+					} else if (const JsonValue *t = part.find("text"); t && t->is_string()) {
+						ChatContentPart tp;
+						tp.text = t->as_string();
+						cm.parts.push_back(std::move(tp));
+					}
+				}
+				const bool has_image = std::any_of(cm.parts.begin(), cm.parts.end(), [](const ChatContentPart &p) {
+					return p.kind == ChatContentPart::Kind::Image;
+				});
+				if (!has_image)
+					cm.parts.clear();
+			}
+		}
 		if (cm.role == "assistant") {
 			if (const JsonValue *rc = mv.find("reasoning_content"); rc && rc->is_string())
 				cm.reasoning_content = rc->as_string();
@@ -2483,7 +2686,10 @@ void CinderServer::worker_loop()
 				constrained_requests_total_.fetch_add(1u, std::memory_order_relaxed);
 			const auto t0 = std::chrono::steady_clock::now();
 			BatchSubmitItem bitem{};
-			bitem.req      = job->req;
+			/* Raw pixels are only read by the scheduler; hand them over instead of copying. */
+			std::vector<DecodedImage> job_images = std::move(job->req.images);
+			bitem.req        = job->req;
+			bitem.req.images = std::move(job_images);
 			bitem.on_token = make_queued_on_token(job);
 			if (job->req.include_logprobs)
 				bitem.on_logprob = make_queued_on_logprob(job);
@@ -2686,6 +2892,16 @@ bool CinderServer::model_listed() const
 	       (p == Phase::Loading && reloading_.load(std::memory_order_acquire));
 }
 
+/* vision / vision_arch / vision_device / vision_memory_mb; engine == nullptr (not resident): no vision. */
+static void add_vision_fields(JsonValue &obj, const DualGpuEngine *engine)
+{
+	const bool vision = engine && engine->has_vision();
+	obj["vision"]        = vision;
+	obj["vision_arch"]   = std::string(vision ? vision_arch_name(engine->vision_config().arch) : "none");
+	obj["vision_device"] = vision ? engine->vision_device_name() : std::string();
+	obj["vision_memory_mb"] = vision ? static_cast<double>(engine->vision_memory_bytes()) / (1024.0 * 1024.0) : 0.0;
+}
+
 std::string CinderServer::format_models_json() const
 {
 	JsonValue root = JsonValue::make_object();
@@ -2808,6 +3024,7 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 			cobj["tool_call_parser"] = resolved_tool_call_parser_;
 	}
 	cobj["zero_copy"]    = engine_resident && zero_copy_.load(std::memory_order_acquire);
+	add_vision_fields(cobj, engine_resident ? &engine_ : nullptr);
 	cobj["status"]       = std::move(st);
 	cobj["prefix_cache"] = std::move(pc);
 	cobj["batch"]        = std::move(bo);
@@ -3096,7 +3313,21 @@ void CinderServer::handle_connection(int fd)
 	if (req.path == "/v1/models") {
 		if (!require_method("GET"))
 			return;
-		send_http_response(fd, 200, "application/json", format_models_json());
+		/* The model list is served without waking a dormant model, so vision facts appear only while it is resident. */
+		JsonValue        root;
+		JsonParseOptions mo;
+		mo.preserve_key_order = true;
+		if (json_parse(format_models_json(), root, nullptr, mo) != 0 || !root.is_object()) {
+			send_json_error(fd, 500, "internal error building the model list");
+			return;
+		}
+		{
+			EngineLease lease;
+			const bool  resident = acquire_engine_lease(lease, /*wake=*/false);
+			for (JsonValue &m : root["data"].as_array())
+				add_vision_fields(m, resident ? &engine_ : nullptr);
+		}
+		send_http_response(fd, 200, "application/json", json_stringify(root));
 		return;
 	}
 	if (req.path == "/v1/status") {
@@ -3285,6 +3516,9 @@ struct CinderServer::AdapterJobSpec {
 	std::string_view reasoning_effort;   /* symbolic effort ("" when absent) */
 	const std::string *raw_prompt =
 		nullptr; /* non-null: tokenized verbatim, no chat template */
+	/* Decoded images in marker order (moved into the request); raw prompts get placeholders prepended if absent. */
+	std::vector<DecodedImage>      *images        = nullptr;
+	std::vector<VisionDetailLevel> *image_details = nullptr;
 };
 
 struct CinderServer::PreparedAdapterJob {
@@ -3340,10 +3574,27 @@ int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapte
 	    code != 0)
 		return code;
 
+	const bool has_images = spec.images && !spec.images->empty();
+	if (has_images && !engine_.has_vision()) {
+		err = kNoVisionMessage;
+		return 400;
+	}
 	uint32_t sys_prefix_len = 0u;
 	if (spec.raw_prompt) {
 		job->req.prompt_ids = engine_.tokenizer().encode(
 			*spec.raw_prompt, engine_.tokenizer().should_add_bos(*spec.raw_prompt));
+		if (has_images) {
+			const int32_t img_tok = image_placeholder_id(engine_.tokenizer(), engine_.vision_config());
+			if (img_tok < 0) {
+				err = "image placeholder token not found in vocabulary";
+				return 400;
+			}
+			auto &ids = job->req.prompt_ids;
+			if (std::find(ids.begin(), ids.end(), img_tok) == ids.end()) {
+				const size_t at = !ids.empty() && ids[0] == engine_.tokenizer().bos_id() ? 1u : 0u;
+				ids.insert(ids.begin() + static_cast<std::ptrdiff_t>(at), spec.images->size(), img_tok);
+			}
+		}
 	} else if (engine_.tokenizer().format_messages(
 			   engine_.config().arch, *spec.messages, true, spec.enable_thinking,
 			   job->req.prompt_ids, &sys_prefix_len,
@@ -3353,6 +3604,9 @@ int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapte
 		return 400;
 	}
 	job->req.prefix_checkpoint_pos = sys_prefix_len;
+	if (has_images &&
+	    attach_images(engine_.tokenizer(), engine_.vision_config(), *spec.images, *spec.image_details, job->req, err) != 0)
+		return 400;
 	if (job->req.prompt_ids.empty()) {
 		err = "formatted prompt is empty";
 		return 400;
@@ -4007,7 +4261,9 @@ void CinderServer::handle_chat_completions(int fd,
 
 	std::vector<ChatMessage> messages;
 	std::string perr;
-	if (parse_chat_messages(*msgs_v, messages, perr) != 0) {
+	const MediaLoadOptions media_opts = make_media_options(opts_.engine);
+	MediaIngest            ingest;
+	if (parse_chat_messages(*msgs_v, messages, perr, engine_.has_vision() ? &media_opts : nullptr, ingest) != 0) {
 		send_json_error(fd, 400, perr);
 		return;
 	}
@@ -4148,6 +4404,11 @@ void CinderServer::handle_chat_completions(int fd,
 		return;
 	}
 	job->req.prefix_checkpoint_pos = sys_prefix_len;
+	if (!ingest.images.empty() &&
+	    attach_images(engine_.tokenizer(), engine_.vision_config(), ingest.images, ingest.details, job->req, perr) != 0) {
+		send_json_error(fd, 400, perr);
+		return;
+	}
 
 	if (job->req.prompt_ids.empty()) {
 		send_json_error(fd, 400, "formatted prompt is empty");
@@ -4680,7 +4941,9 @@ void CinderServer::handle_anthropic_messages(int fd,
 		return;
 	AnthropicParseResult p;
 	std::string perr;
-	if (parse_anthropic_messages_request(j, p, perr) != 0) {
+	const MediaLoadOptions media_opts = make_media_options(opts_.engine);
+	if (parse_anthropic_messages_request(j, p, perr, engine_.has_vision() ? &media_opts : nullptr,
+					     kMaxRequestImages) != 0) {
 		send_anthropic_error(fd, 400, perr);
 		return;
 	}
@@ -4697,6 +4960,8 @@ void CinderServer::handle_anthropic_messages(int fd,
 	spec.top_p               = p.top_p;
 	spec.top_k               = p.top_k;
 	spec.stop_sequences      = &p.stop_sequences;
+	spec.images              = &p.images;
+	spec.image_details       = &p.image_details;
 	OpenAiSamplerFields samplers;
 	samplers.min_p = p.min_p;
 	samplers.repeat_penalty = p.repeat_penalty;
@@ -4817,7 +5082,9 @@ void CinderServer::handle_anthropic_count_tokens(int fd, const std::string &body
 		return;
 	AnthropicParseResult p;
 	std::string perr;
-	if (parse_anthropic_count_tokens_request(j, p, perr) != 0) {
+	const MediaLoadOptions media_opts = make_media_options(opts_.engine);
+	if (parse_anthropic_count_tokens_request(j, p, perr, engine_.has_vision() ? &media_opts : nullptr,
+						 kMaxRequestImages) != 0) {
 		send_anthropic_error(fd, 400, perr);
 		return;
 	}
@@ -4842,6 +5109,15 @@ void CinderServer::handle_anthropic_count_tokens(int fd, const std::string &body
 		send_anthropic_error(fd, 400,
 		                     perr.empty() ? "failed to render chat template" : perr);
 		return;
+	}
+	if (!p.images.empty()) {
+		/* Exact count from grid geometry alone: no ViT encode. */
+		std::vector<VisionImageSpan> spans;
+		if (expand_image_prompt(engine_.tokenizer(), engine_.vision_config(), p.images, p.image_details, ids,
+					spans, perr) != 0) {
+			send_anthropic_error(fd, 400, perr);
+			return;
+		}
 	}
 	JsonValue root = JsonValue::make_object();
 	root["input_tokens"] = static_cast<int64_t>(ids.size());
@@ -4950,7 +5226,9 @@ void CinderServer::handle_responses(int fd,
 		return;
 	ResponsesParseResult p;
 	std::string perr;
-	if (parse_openai_responses_request(j, p, perr) != 0) {
+	const MediaLoadOptions media_opts = make_media_options(opts_.engine);
+	if (parse_openai_responses_request(j, p, perr, engine_.has_vision() ? &media_opts : nullptr,
+					   kMaxRequestImages) != 0) {
 		send_json_error(fd, 400, perr);
 		return;
 	}
@@ -4961,6 +5239,8 @@ void CinderServer::handle_responses(int fd,
 	spec.chat_tools          = &p.chat_tools;
 	spec.tool_choice         = p.tool_choice;
 	spec.parallel_tool_calls = p.parallel_tool_calls;
+	spec.images              = &p.images;
+	spec.image_details       = &p.image_details;
 	if (p.text_format.kind == ResponsesTextFormat::Kind::JsonObject) {
 		spec.format.kind = ResponseFormat::Kind::JsonObject;
 	} else if (p.text_format.kind == ResponsesTextFormat::Kind::JsonSchema) {
@@ -5582,7 +5862,9 @@ void CinderServer::handle_ollama_chat(int fd, const std::string &body,
 	g.load_ns = ns_since(g.t_start);
 	OllamaChatRequest p;
 	std::string perr;
-	if (parse_ollama_chat_request(j, p, perr) != 0) {
+	const MediaLoadOptions media_opts = make_media_options(opts_.engine);
+	if (parse_ollama_chat_request(j, p, perr, engine_.has_vision() ? &media_opts : nullptr,
+				      kMaxRequestImages) != 0) {
 		send_ollama_error(fd, 400, perr);
 		return;
 	}
@@ -5608,6 +5890,8 @@ void CinderServer::handle_ollama_chat(int fd, const std::string &body,
 	g.spec.messages = &p.messages;
 	g.spec.tools = &p.tools;
 	g.spec.chat_tools = &p.chat_tools;
+	g.spec.images = &p.images;
+	g.spec.image_details = &p.image_details;
 	if (p.format.kind == OllamaFormat::Kind::JsonObject) {
 		g.spec.format.kind = ResponseFormat::Kind::JsonObject;
 	} else if (p.format.kind == OllamaFormat::Kind::JsonSchema) {
@@ -5630,7 +5914,9 @@ void CinderServer::handle_ollama_generate(
 	g.load_ns = ns_since(g.t_start);
 	OllamaGenerateRequest p;
 	std::string perr;
-	if (parse_ollama_generate_request(j, p, perr) != 0) {
+	const MediaLoadOptions media_opts = make_media_options(opts_.engine);
+	if (parse_ollama_generate_request(j, p, perr, engine_.has_vision() ? &media_opts : nullptr,
+					  kMaxRequestImages) != 0) {
 		send_ollama_error(fd, 400, perr);
 		return;
 	}
@@ -5652,7 +5938,19 @@ void CinderServer::handle_ollama_generate(
 	if (!p.raw) {
 		if (!p.system.empty())
 			messages.push_back(ChatMessage{"system", p.system});
-		messages.push_back(ChatMessage{"user", p.prompt});
+		ChatMessage um{"user", p.prompt};
+		if (!p.images.empty()) {
+			for (size_t k = 0u; k < p.images.size(); k++) {
+				ChatContentPart part;
+				part.kind        = ChatContentPart::Kind::Image;
+				part.image_index = k;
+				um.parts.push_back(std::move(part));
+			}
+			ChatContentPart text;
+			text.text = p.prompt;
+			um.parts.push_back(std::move(text));
+		}
+		messages.push_back(std::move(um));
 	}
 	g.chat = false;
 	g.stream = p.stream;
@@ -5662,6 +5960,8 @@ void CinderServer::handle_ollama_generate(
 	g.spec.messages = &messages;
 	g.spec.tools = &no_tools;
 	g.spec.raw_prompt = p.raw ? &p.prompt : nullptr;
+	g.spec.images = &p.images;
+	g.spec.image_details = &p.image_details;
 	if (p.format.kind == OllamaFormat::Kind::JsonObject) {
 		g.spec.format.kind = ResponseFormat::Kind::JsonObject;
 	} else if (p.format.kind == OllamaFormat::Kind::JsonSchema) {

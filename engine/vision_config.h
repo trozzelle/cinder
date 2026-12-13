@@ -159,6 +159,51 @@ struct VisionImageSpan {
 	std::vector<uint32_t> explicit_token_offsets;
 };
 
+enum class VisionGpuChoice : uint8_t {
+	Auto     = 0u, /* Metal for all GPU modes; Cpu for SingleCpu */
+	Metal    = 1u,
+	Hip      = 2u,
+	Cpu      = 3u,
+	Disabled = 4u, /* --no-vision */
+};
+
+inline const char *vision_gpu_name(VisionGpuChoice c)
+{
+	switch (c) {
+	case VisionGpuChoice::Auto:     return "auto";
+	case VisionGpuChoice::Metal:    return "metal";
+	case VisionGpuChoice::Hip:      return "hip";
+	case VisionGpuChoice::Cpu:      return "cpu";
+	case VisionGpuChoice::Disabled: return "disabled";
+	}
+	return "unknown";
+}
+
+inline bool parse_vision_gpu(std::string_view s, VisionGpuChoice &out)
+{
+	if (s == "auto") {
+		out = VisionGpuChoice::Auto;
+		return true;
+	}
+	if (s == "metal") {
+		out = VisionGpuChoice::Metal;
+		return true;
+	}
+	if (s == "hip" || s == "r9700") {
+		out = VisionGpuChoice::Hip;
+		return true;
+	}
+	if (s == "cpu") {
+		out = VisionGpuChoice::Cpu;
+		return true;
+	}
+	if (s == "none" || s == "off" || s == "disabled") {
+		out = VisionGpuChoice::Disabled;
+		return true;
+	}
+	return false;
+}
+
 } /* namespace cinder */
 
 #endif /* CINDER_ENGINE_VISION_CONFIG_H */

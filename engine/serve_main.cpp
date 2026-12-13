@@ -199,6 +199,7 @@ void print_usage(const char *prog)
 		"  --cubin <path>              Path to cuda_sm<XY>_ops.cubin (or CINDER_CUBIN)\n"
 		"  --help / -h                 Show this help\n",
 		prog ? prog : "cinder-serve");
+	std::fprintf(stderr, "\n%s", cli::vision_usage_text());
 }
 
 } /* namespace */
@@ -387,6 +388,9 @@ int main(int argc, char **argv)
 		if (frc == 0)
 			frc = inspect_model_footprint_store(*store, cfg, sopts.engine.kv_type_k, sopts.engine.kv_type_v,
 							    fp, sopts.engine.state_format);
+		if (frc == 0 && !sopts.engine.mmproj_path.empty() &&
+		    sopts.engine.vision_gpu != VisionGpuChoice::Disabled)
+			frc = apply_mmproj_footprint(sopts.engine.mmproj_path, fp, &ferr);
 		FitRequest freq;
 		if (frc == 0)
 			frc = build_engine_fit_request(sopts.engine, *store, cfg, freq, &ferr);
@@ -464,6 +468,12 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	std::fprintf(stderr, "[cinder-serve] ready: model=%s\n", server.model_alias().c_str());
+	if (!sopts.engine.mmproj_path.empty() && sopts.engine.vision_gpu != VisionGpuChoice::Disabled)
+		std::fprintf(stderr,
+			     "[cinder-serve] vision: mmproj=%s gpu=%s image-urls=%s max-pdf-pages=%u pdf-dpi=%u cache=%zuMiB\n",
+			     sopts.engine.mmproj_path.c_str(), vision_gpu_name(sopts.engine.vision_gpu),
+			     sopts.engine.allow_image_urls ? "on" : "off", sopts.engine.max_pdf_pages,
+			     sopts.engine.pdf_dpi, sopts.engine.vision_cache_mb);
 
 	struct pollfd pfd{};
 	pfd.fd     = g_sig_pipe[0];

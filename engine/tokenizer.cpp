@@ -2234,6 +2234,137 @@ bool Tokenizer::has_special_token(std::string_view tok) const
 	       token_to_id_.find(key) != token_to_id_.end();
 }
 
+int32_t Tokenizer::find_special_token_id(std::string_view piece) const
+{
+	const std::string key(piece);
+	auto it = special_tokens_.find(key);
+	if (it != special_tokens_.end())
+		return it->second;
+	auto jt = token_to_id_.find(key);
+	return jt != token_to_id_.end() ? static_cast<int32_t>(jt->second) : -1;
+}
+
+int Tokenizer::expand_multimodal_prompt(const VisionConfig &vcfg,
+					const std::vector<VisionGridGeometry> &geoms,
+					const std::vector<int32_t> &raw_ids,
+					std::vector<int32_t> &out_ids,
+					std::vector<VisionImageSpan> &out_spans,
+					std::string *err) const
+{
+	auto fail = [&](const std::string &msg) {
+		if (err)
+			*err = msg;
+		return -EINVAL;
+	};
+	auto first_of = [&](std::initializer_list<const char *> names) {
+		for (const char *n : names) {
+			const int32_t id = find_special_token_id(n);
+			if (id >= 0)
+				return id;
+		}
+		return static_cast<int32_t>(-1);
+	};
+
+	int32_t image_id = vcfg.image_token_id;
+	if (image_id < 0) {
+		switch (vcfg.arch) {
+		case VisionArch::Qwen3Vl:
+			image_id = first_of({"<|image_pad|>", "<|vision_pad|>"});
+			break;
+		case VisionArch::Pixtral:
+			image_id = first_of({"[IMG]"});
+			break;
+		case VisionArch::SigLip:
+			image_id = first_of({"<image_soft_token>", "<start_of_image>"});
+			break;
+		default:
+			break;
+		}
+		if (image_id < 0)
+			image_id = first_of({"<image>"});
+	}
+	if (image_id < 0)
+		return fail("vision: image placeholder token not found in vocabulary");
+
+	int32_t break_id = -1;
+	int32_t end_id   = -1;
+	if (vcfg.arch == VisionArch::Pixtral) {
+		break_id = vcfg.image_break_token_id >= 0 ? vcfg.image_break_token_id : first_of({"[IMG_BREAK]"});
+		end_id   = vcfg.image_end_token_id >= 0 ? vcfg.image_end_token_id : first_of({"[IMG_END]"});
+	}
+
+	/*
+	 * The official Gemma 3 chat template emits a bare <start_of_image> per image; the placeholder run and
+	 * <end_of_image> are ours to add. A <start_of_image> already followed by the soft token passes through as is.
+	 */
+	int32_t siglip_start_id = -1;
+	if (vcfg.arch == VisionArch::SigLip) {
+		siglip_start_id = vcfg.vision_start_token_id >= 0 ? vcfg.vision_start_token_id
+								  : find_special_token_id("<start_of_image>");
+		end_id          = vcfg.vision_end_token_id >= 0 ? vcfg.vision_end_token_id
+								: find_special_token_id("<end_of_image>");
+		if (siglip_start_id == image_id)
+			siglip_start_id = -1;
+	}
+	auto is_bare_start = [&](size_t i) {
+		return siglip_start_id >= 0 && raw_ids[i] == siglip_start_id &&
+		       (i + 1u >= raw_ids.size() || raw_ids[i + 1u] != image_id);
+	};
+
+	size_t n_placeholders = 0u;
+	for (size_t i = 0u; i < raw_ids.size(); i++)
+		if (raw_ids[i] == image_id || is_bare_start(i))
+			n_placeholders++;
+	if (n_placeholders != geoms.size())
+		return fail("vision: prompt has " + std::to_string(n_placeholders) +
+			    " image placeholders but " + std::to_string(geoms.size()) + " images supplied");
+
+	out_ids.clear();
+	out_spans.clear();
+	out_spans.reserve(geoms.size());
+	out_ids.reserve(raw_ids.size());
+	size_t img_idx = 0u;
+	for (size_t i = 0u; i < raw_ids.size(); i++) {
+		const int32_t t          = raw_ids[i];
+		const bool    bare_start = is_bare_start(i);
+		if (t != image_id && !bare_start) {
+			out_ids.push_back(t);
+			continue;
+		}
+		const VisionGridGeometry &g = geoms[img_idx];
+		VisionImageSpan span;
+		if (bare_start)
+			out_ids.push_back(t);
+		span.token_offset = static_cast<uint32_t>(out_ids.size());
+		span.grid_t       = g.grid_t;
+		span.grid_h       = g.merged_h;
+		span.grid_w       = g.merged_w;
+		span.image_index  = static_cast<uint32_t>(img_idx);
+		if (vcfg.arch == VisionArch::Pixtral && break_id >= 0) {
+			span.n_tokens = g.merged_h * g.merged_w;
+			span.explicit_token_offsets.reserve(span.n_tokens);
+			for (uint32_t r = 0u; r < g.merged_h; r++) {
+				for (uint32_t col = 0u; col < g.merged_w; col++) {
+					span.explicit_token_offsets.push_back(static_cast<uint32_t>(out_ids.size()));
+					out_ids.push_back(image_id);
+				}
+				const bool last = (r + 1u == g.merged_h);
+				out_ids.push_back(last ? (end_id >= 0 ? end_id : break_id) : break_id);
+			}
+			if (!span.explicit_token_offsets.empty())
+				span.token_offset = span.explicit_token_offsets.front();
+		} else {
+			span.n_tokens = g.n_visual_tokens;
+			out_ids.insert(out_ids.end(), g.n_visual_tokens, image_id);
+		}
+		if (bare_start && end_id >= 0 && (i + 1u >= raw_ids.size() || raw_ids[i + 1u] != end_id))
+			out_ids.push_back(end_id);
+		out_spans.push_back(std::move(span));
+		img_idx++;
+	}
+	return 0;
+}
+
 bool Tokenizer::has_llama3_chat_tokens() const
 {
 	return token_to_id_.find("<|begin_of_text|>") != token_to_id_.end() &&
@@ -2684,19 +2815,51 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 		return out;
 	}
 
+	/* Multimodal parts: text as client text, images as the family's canonical marker. */
+	auto image_marker = [&]() -> std::string {
+		if (has_special_token("<|vision_start|>") && has_special_token("<|image_pad|>") &&
+		    has_special_token("<|vision_end|>"))
+			return "<|vision_start|><|image_pad|><|vision_end|>";
+		if (has_special_token("[IMG]"))
+			return "[IMG]";
+		if (has_special_token("<start_of_image>") && has_special_token("<image_soft_token>") &&
+		    has_special_token("<end_of_image>"))
+			return "<start_of_image><image_soft_token><end_of_image>";
+		if (has_special_token("<image>"))
+			return "<image>";
+		return std::string();
+	};
+	auto emit_content = [&](const ChatMessage &m) {
+		if (m.parts.empty()) {
+			usr(m.content);
+			return;
+		}
+		for (const ChatContentPart &p : m.parts) {
+			if (p.kind == ChatContentPart::Kind::Image)
+				lit(image_marker());
+			else
+				usr(p.text);
+		}
+	};
+
 	auto append_msg = [&](const ChatMessage &m) {
 		const std::string role = m.role.empty() ? "user" : m.role;
 		if (is_qwen) {
 			lit("<|im_start|>");
 			usr(role + "\n");
-			usr(m.content);
+			emit_content(m);
 			lit("<|im_end|>\n");
 		} else if (is_llama3) {
 			lit("<|start_header_id|>");
 			usr(role);
 			lit("<|end_header_id|>\n\n");
-			usr(m.content);
+			emit_content(m);
 			lit("<|eot_id|>");
+		} else if (!m.parts.empty()) {
+			if (!m.role.empty())
+				usr(m.role + ": ");
+			emit_content(m);
+			usr("\n");
 		} else {
 			std::string plain;
 			if (!m.role.empty()) {
@@ -2878,7 +3041,20 @@ int Tokenizer::render_messages_jinja(const std::vector<ChatMessage> &messages,
 	for (const ChatMessage &m : messages) {
 		JsonValue jm = JsonValue::make_object();
 		jm["role"]   = m.role.empty() ? std::string("user") : m.role;
-		if (m.content.empty() && !m.tool_calls.empty())
+		if (!m.parts.empty()) {
+			JsonValue arr = JsonValue::make_array();
+			for (const ChatContentPart &p : m.parts) {
+				JsonValue o = JsonValue::make_object();
+				if (p.kind == ChatContentPart::Kind::Image) {
+					o["type"] = std::string("image");
+				} else {
+					o["type"] = std::string("text");
+					o["text"] = p.text;
+				}
+				arr.push_back(std::move(o));
+			}
+			jm["content"] = std::move(arr);
+		} else if (m.content.empty() && !m.tool_calls.empty())
 			jm["content"] = JsonValue(nullptr);
 		else
 			jm["content"] = m.content;

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <initializer_list>
 #include <string>
 #include <utility>
 #include <vector>
@@ -83,6 +84,8 @@ void print_usage(const char *prog)
 		"Prompt & Sampling:\n"
 		"  --prompt <text>             Input prompt (default: \"Hello\")\n"
 		"  --system <text>             Optional system prompt for chat template\n"
+		"  --image <path>              Attach an image or PDF (repeatable; max 32 decoded images/pages;\n"
+		"                              requires a vision-capable model or --mmproj)\n"
 		"  --no-chat / --raw           Pass prompt directly without chat template\n"
 		"  --chat                      Wrap prompt in model chat template (default)\n"
 		"  --chat-template-file <path> Override chat template with an explicit Jinja2 "
@@ -162,6 +165,7 @@ void print_usage(const char *prog)
 		"  --cubin <path>              Path to cuda_sm<XY>_ops.cubin (or CINDER_CUBIN)\n"
 		"  --help / -h                 Show this help message\n",
 		prog ? prog : "cinder-infer");
+	std::fprintf(stderr, "\n%s", cli::vision_usage_text());
 }
 
 const char *arch_fallback_name(const ModelConfig &cfg)
@@ -192,6 +196,79 @@ const char *arch_fallback_name(const ModelConfig &cfg)
 	return "unknown";
 }
 
+constexpr size_t kMaxCliImages = 32u;
+
+int32_t first_special_id(const Tokenizer &tok, std::initializer_list<const char *> names)
+{
+	for (const char *n : names) {
+		const int32_t id = tok.find_special_token_id(n);
+		if (id >= 0)
+			return id;
+	}
+	return -1;
+}
+
+/* Token ids framing one image in a raw (--no-chat) prompt: [start?] placeholder [end?]. */
+bool raw_image_marker(const Tokenizer &tok, const VisionConfig &vcfg, std::vector<int32_t> &marker)
+{
+	int32_t image_id = vcfg.image_token_id;
+	int32_t start_id = vcfg.vision_start_token_id;
+	int32_t end_id   = vcfg.vision_end_token_id;
+	switch (vcfg.arch) {
+	case VisionArch::Qwen3Vl:
+		if (image_id < 0) image_id = first_special_id(tok, {"<|image_pad|>", "<|vision_pad|>"});
+		if (start_id < 0) start_id = first_special_id(tok, {"<|vision_start|>"});
+		if (end_id < 0)   end_id   = first_special_id(tok, {"<|vision_end|>"});
+		break;
+	case VisionArch::Pixtral:
+		if (image_id < 0) image_id = first_special_id(tok, {"[IMG]"});
+		start_id = end_id = -1;
+		break;
+	case VisionArch::SigLip:
+		if (image_id < 0) image_id = first_special_id(tok, {"<image_soft_token>", "<start_of_image>"});
+		if (start_id < 0) start_id = first_special_id(tok, {"<start_of_image>"});
+		if (end_id < 0)   end_id   = first_special_id(tok, {"<end_of_image>"});
+		break;
+	default:
+		break;
+	}
+	if (image_id < 0)
+		image_id = first_special_id(tok, {"<image>"});
+	if (image_id < 0)
+		return false;
+	marker.clear();
+	if (start_id >= 0 && start_id != image_id)
+		marker.push_back(start_id);
+	marker.push_back(image_id);
+	if (end_id >= 0 && end_id != image_id)
+		marker.push_back(end_id);
+	return true;
+}
+
+/* Loads every --image path (images or PDFs, one DecodedImage per image/page). Returns 0 or -1 (message on stderr). */
+int load_cli_images(const std::vector<std::string> &paths, const EngineOptions &opts,
+		    std::vector<DecodedImage> &decoded)
+{
+	MediaLoadOptions mopt;
+	mopt.allow_local_files = true;
+	mopt.max_pdf_pages     = opts.max_pdf_pages;
+	mopt.pdf_dpi           = opts.pdf_dpi;
+	for (const std::string &path : paths) {
+		std::string merr;
+		const int   mrc = vision_load_media_file(path, mopt, decoded, &merr);
+		if (mrc != 0) {
+			std::fprintf(stderr, "Error: failed to load --image '%s': %s\n", path.c_str(),
+				     merr.empty() ? "decode failed" : merr.c_str());
+			return -1;
+		}
+		if (decoded.size() > kMaxCliImages) {
+			std::fprintf(stderr, "Error: too many images/pages (max %zu per request)\n", kMaxCliImages);
+			return -1;
+		}
+	}
+	return 0;
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char **argv)
@@ -208,6 +285,7 @@ int main(int argc, char **argv)
 	std::string scope_dir;
 	std::string scope_model;
 	bool        disable_lookup = false;
+	std::vector<std::string> image_paths;
 
 	auto require_arg = [&](int &i, const char *flag) -> const char * {
 		if (i + 1 >= argc) {
@@ -237,6 +315,13 @@ int main(int argc, char **argv)
 			const char *v = require_arg(i, "--system");
 			if (!v) return 2;
 			system_prompt = v;
+		} else if (arg == "--image") {
+			const char *v = require_arg(i, "--image");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: invalid --image\n");
+				return 2;
+			}
+			image_paths.emplace_back(v);
 		} else if (arg == "--no-chat" || arg == "--raw") {
 			use_chat = false;
 		} else if (arg == "--chat") {
@@ -316,12 +401,50 @@ int main(int argc, char **argv)
 	const ModelConfig &cfg = engine.config();
 	const Tokenizer &tok = engine.tokenizer();
 
+	std::vector<DecodedImage>      images;
+	std::vector<VisionGridGeometry> geoms;
+	if (!image_paths.empty()) {
+		if (!engine.has_vision()) {
+			std::fprintf(stderr, "Error: --image requires a vision-capable model (embedded vision.* "
+					     "tensors or --mmproj) and vision enabled (not --no-vision)\n");
+			engine.shutdown();
+			return 1;
+		}
+		if (load_cli_images(image_paths, opts, images) != 0) {
+			engine.shutdown();
+			return 1;
+		}
+		geoms.resize(images.size());
+		for (size_t k = 0; k < images.size(); k++) {
+			std::string gerr;
+			if (vision_compute_grid(engine.vision_config(), images[k].width, images[k].height,
+						VisionDetailLevel::Auto, geoms[k], &gerr) != 0) {
+				std::fprintf(stderr, "Error: image %zu geometry: %s\n", k, gerr.c_str());
+				engine.shutdown();
+				return 1;
+			}
+		}
+	}
+
 	std::vector<int32_t> prompt_ids;
 	if (use_chat) {
 		std::vector<ChatMessage> msgs;
 		if (!system_prompt.empty())
 			msgs.push_back(ChatMessage{"system", system_prompt});
-		msgs.push_back(ChatMessage{"user", prompt});
+		ChatMessage user_msg{"user", prompt};
+		for (size_t k = 0; k < images.size(); k++) {
+			ChatContentPart part;
+			part.kind        = ChatContentPart::Kind::Image;
+			part.image_index = k;
+			user_msg.parts.push_back(std::move(part));
+		}
+		if (!images.empty()) {
+			ChatContentPart text;
+			text.kind = ChatContentPart::Kind::Text;
+			text.text = prompt;
+			user_msg.parts.push_back(std::move(text));
+		}
+		msgs.push_back(std::move(user_msg));
 		std::string terr;
 		if (tok.format_messages(cfg.arch, msgs, true, true, prompt_ids, nullptr, nullptr, nullptr, &terr) != 0) {
 			std::fprintf(stderr, "Error formatting chat prompt: %s\n",
@@ -332,6 +455,36 @@ int main(int argc, char **argv)
 	} else {
 		const bool add_bos = tok.should_add_bos(prompt);
 		prompt_ids = tok.encode(prompt, add_bos);
+		if (!images.empty()) {
+			std::vector<int32_t> marker;
+			if (!raw_image_marker(tok, engine.vision_config(), marker)) {
+				std::fprintf(stderr, "Error: image placeholder token not found in vocabulary\n");
+				engine.shutdown();
+				return 1;
+			}
+			std::vector<int32_t> with_images;
+			with_images.reserve(prompt_ids.size() + images.size() * marker.size());
+			size_t head = (add_bos && !prompt_ids.empty()) ? 1u : 0u;
+			with_images.insert(with_images.end(), prompt_ids.begin(),
+					   prompt_ids.begin() + static_cast<ptrdiff_t>(head));
+			for (size_t k = 0; k < images.size(); k++)
+				with_images.insert(with_images.end(), marker.begin(), marker.end());
+			with_images.insert(with_images.end(), prompt_ids.begin() + static_cast<ptrdiff_t>(head),
+					   prompt_ids.end());
+			prompt_ids = std::move(with_images);
+		}
+	}
+	std::vector<VisionImageSpan> image_spans;
+	if (!images.empty()) {
+		std::vector<int32_t> expanded;
+		std::string          xerr;
+		if (tok.expand_multimodal_prompt(engine.vision_config(), geoms, prompt_ids, expanded, image_spans,
+						 &xerr) != 0) {
+			std::fprintf(stderr, "Error expanding image placeholders: %s\n", xerr.c_str());
+			engine.shutdown();
+			return 1;
+		}
+		prompt_ids = std::move(expanded);
 	}
 	if (prompt_ids.empty()) {
 		std::fprintf(stderr, "Error: prompt tokenized to 0 tokens\n");
@@ -342,6 +495,11 @@ int main(int argc, char **argv)
 	GenerateRequest req;
 	req.prompt_ids = prompt_ids;
 	req.max_tokens = opts.max_tokens;
+	if (!images.empty()) {
+		req.image_details.assign(images.size(), VisionDetailLevel::Auto);
+		req.images      = std::move(images);
+		req.image_spans = std::move(image_spans);
+	}
 	if (!steer_spec.empty() || disable_lookup) {
 		auto plan            = std::make_shared<scope::ScopePlan>();
 		plan->disable_lookup = disable_lookup;

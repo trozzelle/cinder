@@ -22,6 +22,8 @@
 
 #include "json.h"
 #include "tool_call.h"
+#include "vision_config.h"
+#include "vision_image.h"
 
 #include <cstdint>
 #include <optional>
@@ -83,14 +85,22 @@ struct ResponsesParseResult {
 	OpenAiSamplerFields samplers;
 	ResponsesTextFormat       text_format;
 	JsonValue                 echo; /* the request settings every Response object repeats (tools, tool_choice, ...) */
+	/* Decoded input_image / input_file media in prompt order; ChatContentPart::image_index indexes these. */
+	std::vector<DecodedImage>      images;
+	std::vector<VisionDetailLevel> image_details; /* parallel to images */
 };
 
 /*
  * Validates a /v1/responses body and fills out. Returns 0, or -EINVAL with a message naming the offending
  * field in err (the handler answers HTTP 400 invalid_request_error). Unknown fields are ignored; unsupported
- * input (images, files, hosted tools, state references, ...) is rejected rather than silently dropped.
+ * input (hosted tools, state references, ...) is rejected rather than silently dropped.
+ *
+ * input_image / input_file parts (data URIs, base64 PDFs, or URLs when media allows them) are decoded with
+ * `media` into out.images, at most max_images in total (more is an error). When media is null they are
+ * rejected as unsupported content.
  */
-int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &out, std::string &err);
+int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &out, std::string &err,
+				   const MediaLoadOptions *media = nullptr, size_t max_images = 0u);
 
 /* "<prefix>" followed by 24 random hex digits (resp_, msg_, rs_, fc_). */
 std::string make_responses_id(const char *prefix);

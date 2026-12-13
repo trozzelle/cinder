@@ -20,11 +20,16 @@
 #include "token_constraint.h"
 #include "tokenizer.h"
 #include "scope_types.h"
+#include "vision_config.h"
+#include "vision_image.h"
+#include "vision_backend.h"
+#include "vision_embed_cache.h"
 
 namespace cinder::scope {
 struct LoadedJlens;
 }
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -177,6 +182,13 @@ struct EngineOptions {
 	size_t      prefix_cache_disk_mb         = 0u;    /* persistent SSD cap in MiB (0 = disabled) */
 	std::string prefix_cache_dir;                     /* empty = $CINDER_PREFIX_CACHE_DIR or ~/.cache/cinder/prefix-cache */
 	uint32_t    prefix_cache_disk_writes_gb  = 20u;   /* rolling 24h SSD write-wear cap in GiB (0 = unlimited) */
+	/* Multimodal vision (mmproj / embedded vision.* tensors) */
+	std::string     mmproj_path;                             /* optional external mmproj GGUF/safetensors */
+	VisionGpuChoice vision_gpu       = VisionGpuChoice::Auto; /* Auto = Metal (Cpu for single-cpu), Disabled = --no-vision */
+	size_t          vision_cache_mb  = 512u;                  /* host RAM cap for VisionEmbedCache in MiB */
+	uint32_t        max_pdf_pages    = 16u;
+	uint32_t        pdf_dpi          = 150u;
+	bool            allow_image_urls = false;                 /* allow http(s) image_url fetches */
 	uint32_t    cache_history_spacing        = 512u;  /* min token gap to keep superseded checkpoints on SSD (0 = keep all) */
 	/* Stage 2b.3b Continuous batching options */
 	uint32_t    max_batch_size     = 1u;    /* 1 = single-request FIFO; 2..kMaxBatchSlots = continuous batching */
@@ -261,6 +273,13 @@ struct GenerateRequest {
 	std::vector<int32_t> prompt_ids;
 	uint32_t             max_tokens            = 64u;
 	uint32_t             prefix_checkpoint_pos = 0u; /* optional system-prompt boundary */
+
+	/* Multimodal: decoded images, per-image detail, and expanded placeholder spans in prompt_ids. */
+	std::vector<DecodedImage>       images;
+	std::vector<VisionDetailLevel>  image_details;
+	std::vector<VisionImageSpan>    image_spans;
+	/* Optional collision-free PrefixCache key tokens (same length as prompt_ids); built by the engine when images are present. */
+	std::vector<int32_t>            prefix_key_ids;
 
 	/* Optional per-request sampling overrides (negative / 0 = use EngineOptions default) */
 	float    temperature    = -1.0f;
@@ -438,8 +457,22 @@ uint32_t resolve_hip_experts(const ModelStore &store,
 using PrefillProgressCallback = std::function<void(uint32_t processed_tokens, uint32_t total_tokens,
                                                    uint32_t cached_tokens)>;
 
+/*
+ * Per-request multimodal state built once by DualGpuEngine::submit_batch_request() (never for text-only
+ * requests): encoded embeddings per image span (shared with VisionEmbedCache), explicit 3D MRoPE
+ * coordinates for every prompt row (Qwen-VL style models) and the scalar decode offset.
+ */
+struct PreparedVision {
+	uint32_t                                         d_model = 0u;
+	std::vector<VisionImageSpan>                     spans;
+	std::vector<std::shared_ptr<const VisionOutput>> outputs;       /* parallel to spans */
+	std::vector<int32_t>                             mrope_pos_3d;  /* [n_prompt * 3] or empty */
+	int32_t                                          mrope_delta = 0;
+};
+
 struct BatchSubmitItem {
 	GenerateRequest      req;
+	std::shared_ptr<const PreparedVision> vision; /* set by submit_batch_request() when req.images is non-empty */
 	TokenCallback        on_token;
 	TokenLogprobCallback on_logprob;       /* optional; only called when req.include_logprobs */
 	ScopePrefillCallback on_scope_prefill; /* optional; prefill progress for scope observers */
@@ -501,6 +534,12 @@ public:
 	}
 	PrefixCacheStats   prefix_cache_stats() const;
 	void               clear_prefix_cache();
+
+	bool                  has_vision() const { return vision_backend_ != nullptr; }
+	const VisionConfig   &vision_config() const { return vision_cfg_; }
+	std::string           vision_device_name() const;
+	size_t                vision_memory_bytes() const;
+	VisionEmbedCacheStats vision_embed_cache_stats() const;
 	void set_active_jlens(std::shared_ptr<const scope::LoadedJlens> jlens);
 	std::shared_ptr<const scope::LoadedJlens> active_jlens() const;
 
@@ -609,6 +648,13 @@ private:
 	Tokenizer                   tok_;
 	std::unique_ptr<PrefixCache> prefix_cache_;
 	std::unique_ptr<ExecState>   exec_;
+
+	VisionConfig                      vision_cfg_;
+	std::unique_ptr<VisionBackend>    vision_backend_;
+	std::array<uint8_t, 16>           vision_model_fp_{};
+	std::unique_ptr<VisionEmbedCache> vision_embed_cache_;
+	std::mutex                        vision_encode_mu_; /* serializes ViT encodes across submitting threads */
+	int prepare_vision_request(BatchSubmitItem &item, std::string *err);
 	bool                        shared_zero_copy_ = false;
 	uint32_t                    effective_slots_  = 1u;
 

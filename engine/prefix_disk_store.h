@@ -25,6 +25,7 @@ using Digest32 = std::array<uint8_t, 32>;
 
 inline constexpr uint32_t kCpxMagic               = 0x31585043u; /* "CPX1" */
 inline constexpr uint16_t kCpxVersion             = 1u;
+inline constexpr uint16_t kCpxVersionV2           = 2u;
 inline constexpr uint16_t kCpxCompressionNone     = 0u;
 inline constexpr uint32_t kCpxFlagHasSecondary    = 1u << 0;
 inline constexpr uint32_t kCpxFlagPortablePureKv  = 1u << 1;
@@ -51,6 +52,14 @@ struct alignas(8) CpxFileHeader {
 	uint32_t body_crc32c        = 0u;
 };
 static_assert(sizeof(CpxFileHeader) == 104u, "CpxFileHeader v1 must be 104 bytes");
+
+/* v2 extension: follows CpxFileHeader immediately; carries VLM MRoPE decode deltas. */
+struct alignas(8) CpxFileHeaderV2Ext {
+	int32_t  pri_mrope_delta = 0;
+	int32_t  sec_mrope_delta = 0;
+	uint32_t reserved[2]     = {};
+};
+static_assert(sizeof(CpxFileHeaderV2Ext) == 16u, "CpxFileHeaderV2Ext must be 16 bytes");
 
 /* Incremental Castagnoli CRC32C (pass crc=0 for initial call). */
 uint32_t crc32c_update(uint32_t crc, const void *data, size_t nbytes);

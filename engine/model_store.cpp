@@ -139,6 +139,11 @@ public:
 	{
 		return inner_->parse_model_config(out, err);
 	}
+	bool has_vision_weights() const override { return inner_->has_vision_weights(); }
+	int  parse_vision_config(VisionConfig &out, std::string *err) const override
+	{
+		return inner_->parse_vision_config(out, err);
+	}
 	int load_tokenizer(Tokenizer &tok, std::string *err) const override
 	{
 		return inner_->load_tokenizer(tok, err);

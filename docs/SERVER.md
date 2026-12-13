@@ -92,6 +92,61 @@ With `--prefix-cache-disk-mb <M>` greater than `0`, prefix snapshots survive pro
 | `POST /v1/memory/release` | Immediately unload weights into `dormant` state when idle (returns `409` if requests are active). |
 | `GET /metrics` | Prometheus text exposition metrics (queue depth, batch utilization, KV pool usage, prefix cache RAM/SSD counters). |
 | `GET /scope/*` | Cinder Scope interpretability UI and `/scope/api/*` endpoints (loopback only, never cross-origin). |
+## Vision, Images & PDFs
+
+Vision-language models (Qwen-VL Qwen3 / 3.5 / 3.6 / 3.8 / 4, Pixtral / Ministral, Gemma 3 / 4, and LLaVA-SigLIP) accept images (PNG, JPEG, WebP, GIF, HEIC) and PDFs. Vision weights are read from Safetensors checkpoints and FITQ files directly, or from a GGUF multimodal projector supplied with `--mmproj <path>`. Sending media to a model without a vision encoder returns `400`. `GET /v1/models` and `GET /v1/status` report `vision`, `vision_arch`, `vision_device`, and `vision_memory_mb`.
+
+### Flags
+
+| Flag | Description |
+| --- | --- |
+| `--mmproj <path>` | GGUF multimodal projector paired with a text-only GGUF checkpoint. |
+| `--vision-gpu <auto\|metal\|hip\|cpu>` | Where the vision encoder runs. `auto` uses Metal for every GPU mode (CPU for `single-cpu`), so an R9700-pinned text model spends no R9700 VRAM on the encoder. `hip` places it on the R9700. |
+| `--no-vision` | Ignore vision weights and serve text only. |
+| `--vision-cache-mb <N>` | Encoded-image cache size (default `512`; `0` disables). |
+| `--max-pdf-pages <N>`, `--pdf-dpi <N>` | PDF page limit (default `16`) and rasterization resolution (default `150`). |
+| `--allow-image-urls` | Allow `http(s)` image URLs (default off). |
+
+### Request formats
+
+```sh
+# OpenAI Chat Completions: image_url parts (data: URIs) and PDF file parts
+curl http://127.0.0.1:18080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": [
+    {"type": "text", "text": "Summarize this document."},
+    {"type": "file", "file": {"filename": "doc.pdf", "file_data": "data:application/pdf;base64,<BASE64>"}}]}]}'
+
+# OpenAI Responses: input_image / input_file
+curl http://127.0.0.1:18080/v1/responses -H 'Content-Type: application/json' -d '{
+  "input": [{"role": "user", "content": [
+    {"type": "input_text", "text": "What is shown here?"},
+    {"type": "input_image", "image_url": "data:image/jpeg;base64,<BASE64>"}]}]}'
+
+# Anthropic Messages: image and document blocks (also accepted by /v1/messages/count_tokens)
+curl http://127.0.0.1:18080/v1/messages -H 'Content-Type: application/json' -d '{
+  "max_tokens": 256,
+  "messages": [{"role": "user", "content": [
+    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "<BASE64>"}},
+    {"type": "text", "text": "Describe this image."}]}]}'
+
+# Ollama: base64 images array
+curl http://127.0.0.1:18080/api/chat -d '{
+  "messages": [{"role": "user", "content": "Describe this image.", "images": ["<BASE64>"]}]}'
+```
+
+`/v1/messages/count_tokens` computes the exact prompt token count for images and PDF pages from their dimensions without running the vision encoder. PDFs on `/v1/messages` use `{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", ...}}`; on Ollama, send PDFs through the OpenAI or Anthropic endpoints.
+
+### Security and limits
+
+- **Remote URLs are off by default.** With `--allow-image-urls`, fetches are guarded against SSRF: loopback, private, link-local, and other non-public addresses are rejected. Without it, `http(s)` image URLs return `400` and only `data:` URIs are accepted.
+- **Body cap:** request bodies are limited to 64 MiB (the router applies the same limit); oversized bodies return `413`. Each media item is limited to 32 MiB, and a request may carry at most 32 images or pages.
+- Corrupt files, unsupported types, and exceeded limits return `400` with a descriptive message.
+- Images are content-hashed, so repeated turns that reference the same image reuse the RAM and SSD prefix cache.
+
+### Terminal chat
+
+`cinder chat --image <path>` (repeatable) attaches images or PDFs to the first message, and `/image <path>` in the interactive prompt queues a file for the next message. Files are limited to 32 MiB.
+
 ## Authentication & Browser-Origin Security
 
 - **API keys:** When `CINDER_API_KEY` or `--api-key` is configured, all `/v1/*` endpoints and `/metrics` require a matching key via `Authorization: Bearer <key>` or `X-Api-Key: <key>` (checked in constant time). `GET /health` and CORS `OPTIONS` preflights remain accessible without a key.
@@ -204,6 +259,21 @@ temperature = 0.6
 ```
 
 Requests targeting `coder:fast` or `qwen-coder:fast` route to the already-loaded `coder` child and overlay omitted fields without reloading weights: `temperature`, `top_p`, `top_k`, `min_p`, `typical_p`, `repeat_penalty`, `repeat_last_n`, `presence_penalty`, `frequency_penalty`, `max_tokens`, `enable_thinking`, `reasoning_effort`, and `system_prompt` map into each endpoint's dialect (OpenAI, Anthropic, Responses, or Ollama `options`/`think`), and `thinking_token_budget` applies to OpenAI and Anthropic (setting `0` also disables `think` on Ollama).
+
+Vision-capable models take these optional keys, forwarded to the spawned `cinder-serve` child:
+
+```toml
+[[models]]
+id = "vision"
+model = "owner/vision-model-gguf:Q4_K_M"
+mmproj = "mmproj.gguf"        # GGUF projector; relative paths resolve against the router.toml directory
+vision_gpu = "metal"          # auto | metal | hip | cpu | disabled
+allow_image_urls = false      # permit http(s) image URLs (SSRF-guarded)
+max_pdf_pages = 16            # 1..32
+pdf_dpi = 150                 # 72..300
+```
+
+The router budgets the vision encoder on the Metal working set (or R9700 VRAM with `vision_gpu = "hip"`) when placing the model, and proxies request bodies up to 64 MiB so base64 images and PDFs pass through. `extra_args` cannot carry `--mmproj`, `--vision-gpu`, `--no-vision`, `--allow-image-urls`, `--max-pdf-pages`, or `--pdf-dpi`.
 
 Router models accept `draft_mode = "external"` or `"mtp"`; DFlash2 (`--draft-mode dflash2`) is not supported in `router.toml` yet, so run it with a standalone `cinder serve`. Set the drafter with the `draft_mode`, `draft_model` and `mtp_model` keys: `extra_args` cannot carry `--draft-mode`, `--draft-model`, `--mtp-model` or `--dflash2-model`. Speculative placement (`--draft-gpu`, `--target-gpu`) still goes through `extra_args`.
 

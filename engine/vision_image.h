@@ -36,6 +36,29 @@ struct MediaLoadOptions {
 	uint32_t url_timeout_ms    = 10000u;
 };
 
+/* Aggregate decoded pixel cap across all images/pages in one HTTP request (64 MP ~= 192 MiB RGB8). */
+inline constexpr uint64_t kMaxRequestDecodedPixels = 64ull * 1024ull * 1024ull;
+
+inline bool vision_decoded_pixels_within_budget(const std::vector<DecodedImage> &existing,
+						const std::vector<DecodedImage> &incoming,
+						uint64_t max_pixels = kMaxRequestDecodedPixels)
+{
+	uint64_t total = 0u;
+	for (const DecodedImage &im : existing) {
+		const uint64_t px = static_cast<uint64_t>(im.width) * im.height;
+		if (px > max_pixels || total > max_pixels - px)
+			return false;
+		total += px;
+	}
+	for (const DecodedImage &im : incoming) {
+		const uint64_t px = static_cast<uint64_t>(im.width) * im.height;
+		if (px > max_pixels || total > max_pixels - px)
+			return false;
+		total += px;
+	}
+	return true;
+}
+
 /* Compute deterministic SHA-256 over (width, height, rgb) and store into img.sha256. */
 void vision_compute_image_sha256(DecodedImage &img);
 
