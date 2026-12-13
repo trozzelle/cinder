@@ -26,6 +26,8 @@ cinder models rm owner/model-mlx
 # Attach to an existing OpenAI-compatible server with schema/tool options or stats
 cinder chat --url http://127.0.0.1:18080 --prompt "Explain Thunderbolt 5." --stats
 cinder chat --url http://127.0.0.1:18080 --json-schema schema.json --tools tools.json --tool-choice auto
+# Attach images or PDFs to a vision-capable model (repeatable; or use `/image <path>` interactively)
+cinder chat owner/vision-model --image photo.png --prompt "What is in this picture?"
 ```
 
 ## Single-Shot Inference & Kernel Tuning (`infer`)
@@ -49,6 +51,10 @@ cinder infer /path/to/model-with-mtp.gguf --mode speculative --draft-mode mtp \
 cinder infer /path/to/Qwen4-35B-A3B --mode speculative --draft-mode dflash2 \
   --dflash2-model /path/to/Qwen4-35B-A3B-Dflash2 --draft-gpu hip --target-gpu hip \
   --prompt "Explain Thunderbolt 5." --max-tokens 128
+
+# Multimodal single-shot inference (Safetensors/FITQ vision checkpoint or GGUF with --mmproj)
+cinder infer /path/to/vision-model.gguf --mmproj /path/to/mmproj.gguf \
+  --image photo.png --prompt "Describe this image." --max-tokens 128
 ```
 
 ### Supported Model Architectures & Formats
@@ -63,6 +69,9 @@ cinder infer /path/to/Qwen4-35B-A3B --mode speculative --draft-mode dflash2 \
 | DeepSeek / GLM-4.7 / Kimi-K2 | `deepseek2` | `deepseek_v2`, `deepseek_v3`, `kimi_k2`, `glm4_moe_lite`, `glm4_moe` (MLA) | Compressed-latent MLA, YaRN / NoPE, `noaux_tc` / group-limited MoE, native MTP |
 | GLM-5.3-Flash | — | `glm5_next`, `glm5_next_text` | Generalized `mHC`, hybrid Kimi Delta Attention + DSA-MLA, `noaux_tc` MoE, native MTP |
 | Inkling 2 Mini | `inkling2_loop` | — | Looped shared-weight core, visit-scheduled SWA ring, SiTU MoE |
+| BERT / RoBERTa / XLM-R / BGE-M3 | `bert` | `bert`, `roberta`, `xlm-roberta`, `camembert` | Bidirectional encoder (zero KV cache), WordPiece / Unigram, `cls`/`mean` embeddings & cross-encoder reranking |
+| ModernBERT | `modern-bert`, `modernbert` | `modernbert` | Bidirectional global + local SWA, RoPE, GeGLU/SiLU embeddings & cross-encoder reranking |
+| EmbeddingGemma | `gemma-embedding` | `gemma3`, `gemma3_text` (`use_bidirectional_attention`) | Bidirectional 4-norm Gemma 3 backbone, QK-norm, dual-theta RoPE, SentenceTransformers `Dense` projection stacks |
 
 Supported checkpoint formats across model families: single/multi-shard GGUF (26 `GgmlType` codecs including `MXFP4` / `NVFP4`), MLX Affine safetensors, HF FP8 E4M3FN, `compressed-tensors` FP8 & NVFP4, native NVFP4 / MXFP4 safetensors, ExLlamaV3 (`EXL3`), and native FITQ v1.0 (`.fitq`).
 

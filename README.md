@@ -162,6 +162,7 @@ Choose single-GPU or dual-GPU execution with `--mode`:
 | `layer-split` | Metal + R9700 | Models larger than one GPU's memory (auto VRAM-aware split) |
 | `expert-split` | Metal + R9700 | MoE models with shared trunk on Metal and routed experts on R9700 |
 | `prefill-decode` | Metal + R9700 | Disaggregated prompt prefill and token decode across both GPUs |
+| `prefill-accel` | Metal + R9700 | Partial-layer `[0, K)` prefill acceleration on R9700 with full-model decode on Apple Silicon UMA |
 | `speculative` | Metal + R9700 | Zero-replay drafting with an external drafter or native MTP head |
 | `single-cpu` | CPU | Reference parity checks and headless testing |
 
@@ -185,6 +186,7 @@ Driver management, power/fan tuning, multi-device GPU scheduling (`macrdna gpu`)
 | Family | Examples & features |
 | --- | --- |
 | **Llama** | Llama 2 / 3 / 3.x dense models |
+| **Mistral / Ministral / Mixtral** | Dense, pure & hybrid bounded-ring SWA, Mixtral MoE, `[INST]` & Mistral tool calling |
 | **Gemma 1 / 2 / 3** | Gemma 1, Gemma 2, and Gemma 3 text decoder (4-norm, GeGLU, softcapping, 1:1 / 5:1 bounded-ring SWA, local/global RoPE, QK-norm; multimodal Gemma 3 checkpoints also load their SigLIP vision encoder) |
 | **Qwen 2 / 2.5 / 3** | Dense Qwen2, Qwen2.5, and Qwen3 models |
 | **Qwen 3.5 / 3.6** | Hybrid Gated DeltaNet + Full Attention, MoE, embedded MTP |
@@ -195,6 +197,7 @@ Driver management, power/fan tuning, multi-device GPU scheduling (`macrdna gpu`)
 | **Qwen-VL (Qwen3 / 3.5 / 3.6 / 3.8 / 4)** | Vision-language models with 3D MRoPE and DeepStack visual features (images and PDFs) |
 | **Pixtral / Ministral** | Vision-language models with a Pixtral ViT encoder |
 | **Gemma 3 / 4 and LLaVA-SigLIP** | Vision-language models with a SigLIP encoder |
+| **Embeddings & Rerankers** | BERT, RoBERTa / XLM-RoBERTa / BGE-M3, ModernBERT, EmbeddingGemma, Qwen3-Embedding, Qwen3-Reranker |
 
 Vision weights load from Safetensors checkpoints, FITQ files, or a separate GGUF multimodal projector passed with `--mmproj`.
 
@@ -218,7 +221,7 @@ Common `cinder serve` options (run `cinder serve --help` or see [docs/SERVER.md]
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `--mode <mode>` | `single-metal` | Execution mode (`auto`, `single-metal`, `single-hip`, `single-cuda`, `layer-split`, `expert-split`, `prefill-decode`, `speculative`, `single-cpu`) |
+| `--mode <mode>` | `single-metal` | Execution mode (`auto`, `single-metal`, `single-hip`, `single-cuda`, `layer-split`, `expert-split`, `prefill-decode`, `prefill-accel`, `speculative`, `single-cpu`) |
 | `--auto-policy <policy>` | `hip-first` | Auto placement policy (`hip-first`, `metal-first`, `unified-first`, `metal-only`) |
 | `--idle-release <dur>` | `off` | Release model memory into `dormant` state after inactivity (`90s`, `10m`, `1.5h`); transparently reloads on next request |
 | `--context-len <N>` | `4096` | KV cache context window per sequence (`auto` / `0` sizes to available budget and fails to start if nothing fits) |
