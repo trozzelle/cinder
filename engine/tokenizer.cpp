@@ -903,6 +903,7 @@ int Tokenizer::load_from_gguf(const GgufFile &gguf, std::string *err)
 		const std::string cap_the = wp_gguf_phantom_space_ ? (std::string(kMetaSpace) + "The") : "The";
 		wp_lowercase_ = (token_to_id_.find(cap_a) == token_to_id_.end() &&
 				 token_to_id_.find(cap_the) == token_to_id_.end());
+		wp_strip_accents_ = wp_lowercase_;
 	}
 	bool explicit_add_bos = false;
 	if (gguf.get_bool("tokenizer.ggml.add_bos_token", explicit_add_bos))
@@ -1260,17 +1261,17 @@ uint32_t wp_strip_latin_accent(uint32_t cp)
 	/* Latin Extended-A (U+0100..U+017F) */
 	if (cp >= 0x0100u && cp <= 0x0105u) return (cp & 1u) ? 'a' : 'A';
 	if (cp >= 0x0106u && cp <= 0x010Du) return (cp & 1u) ? 'c' : 'C';
-	if (cp >= 0x010Eu && cp <= 0x0111u) return (cp & 1u) ? 'd' : 'D';
+	if (cp == 0x010Eu || cp == 0x010Fu) return (cp & 1u) ? 'd' : 'D';
 	if (cp >= 0x0112u && cp <= 0x011Bu) return (cp & 1u) ? 'e' : 'E';
 	if (cp >= 0x011Cu && cp <= 0x0123u) return (cp & 1u) ? 'g' : 'G';
-	if (cp >= 0x0124u && cp <= 0x0127u) return (cp & 1u) ? 'h' : 'H';
-	if (cp >= 0x0128u && cp <= 0x0131u) return (cp == 0x0130u) ? 'I' : ((cp == 0x0131u || (cp & 1u)) ? 'i' : 'I');
+	if (cp == 0x0124u || cp == 0x0125u) return (cp & 1u) ? 'h' : 'H';
+	if (cp >= 0x0128u && cp <= 0x0130u) return (cp == 0x0130u) ? 'I' : ((cp & 1u) ? 'i' : 'I');
 	if (cp == 0x0134u || cp == 0x0135u) return (cp & 1u) ? 'j' : 'J';
 	if (cp == 0x0136u || cp == 0x0137u) return (cp & 1u) ? 'k' : 'K';
-	if (cp >= 0x0139u && cp <= 0x0142u) return (cp & 1u) ? 'L' : 'l';
+	if (cp >= 0x0139u && cp <= 0x0140u) return (cp & 1u) ? 'L' : 'l';
 	if (cp >= 0x0143u && cp <= 0x0148u) return (cp & 1u) ? 'N' : 'n';
 	if (cp >= 0x014Cu && cp <= 0x0151u) return (cp & 1u) ? 'o' : 'O';
-	if (cp >= 0x0154u && cp <= 0x0159u) return (cp & 1u) ? 'R' : 'r';
+	if (cp >= 0x0154u && cp <= 0x0159u) return (cp & 1u) ? 'r' : 'R';
 	if (cp >= 0x015Au && cp <= 0x0161u) return (cp & 1u) ? 's' : 'S';
 	if (cp >= 0x0162u && cp <= 0x0167u) return (cp & 1u) ? 't' : 'T';
 	if (cp >= 0x0168u && cp <= 0x0173u) return (cp & 1u) ? 'u' : 'U';
@@ -1294,7 +1295,9 @@ uint32_t wp_to_lower(uint32_t cp)
 		return cp - 'A' + 'a';
 	if ((cp >= 0x00C0u && cp <= 0x00D6u) || (cp >= 0x00D8u && cp <= 0x00DEu))
 		return cp + 0x20u;
-	/* Latin Extended-A alternating upper/lower pairs */
+	/* Latin Extended-A alternating upper/lower pairs (U+0130 İ -> 'i') */
+	if (cp == 0x0130u)
+		return 'i';
 	if (cp >= 0x0100u && cp <= 0x0136u && (cp & 1u) == 0u)
 		return cp + 1u;
 	if (cp >= 0x0139u && cp <= 0x0147u && (cp & 1u) == 1u)

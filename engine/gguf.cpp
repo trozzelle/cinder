@@ -608,6 +608,8 @@ bool is_model_tensor_name(const std::string &name, uint32_t total_blocks)
 	    name == "cls.pooler.weight" || name == "cls.pooler.bias" ||
 	    name == "cls.norm.weight" || name == "cls.norm.bias" ||
 	    name == "cls.output.weight" || name == "cls.output.bias" ||
+	    name == "dense_2.weight" || name == "dense_2.bias" ||
+	    name == "dense_3.weight" || name == "dense_3.bias" ||
 	    name == "output_hc_norm.weight" ||
 	    name == "output_hc_down.weight" ||
 	    name == "output_hc_up.weight" ||
@@ -2155,6 +2157,22 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			else if (pool_t == 3u)
 				enc.default_pool = EmbedPoolMode::LastToken;
 		}
+		/* Discover llama.cpp GGUF SentenceTransformers Dense layers (dense_2 / dense_3). */
+		enc.st_dense_layers.clear();
+		for (uint32_t d_idx : {2u, 3u}) {
+			const std::string p_d = "dense_" + std::to_string(d_idx) + ".";
+			const TensorView *dw = find_tensor(p_d + "weight");
+			if (dw && dw->ndims >= 2u &&
+			    dw->dims[0] <= std::numeric_limits<uint32_t>::max() &&
+			    dw->dims[1] <= std::numeric_limits<uint32_t>::max()) {
+				StDenseLayerSpec spec{};
+				spec.in_features  = static_cast<uint32_t>(dw->dims[0]);
+				spec.out_features = static_cast<uint32_t>(dw->dims[1]);
+				spec.has_bias     = (find_tensor(p_d + "bias") != nullptr);
+				spec.activation   = StDenseActivation::Identity;
+				enc.st_dense_layers.push_back(spec);
+			}
+		}
 		const TensorView *cls_out_explicit = find_tensor("cls.output.weight");
 		const TensorView *cls_base         = find_tensor("cls.weight");
 		const TensorView *cls_out          = cls_out_explicit ? cls_out_explicit : cls_base;
@@ -2179,15 +2197,27 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	} else {
 		uint32_t pool_t = 0u;
 		if (get_u32(p + "pooling_type", pool_t) && pool_t > 0u) {
-			out.encoder.task = ModelTask::Embedding;
-			if (pool_t == 1u)
-				out.encoder.default_pool = EmbedPoolMode::Mean;
-			else if (pool_t == 2u)
-				out.encoder.default_pool = EmbedPoolMode::Cls;
-			else if (pool_t == 3u)
-				out.encoder.default_pool = EmbedPoolMode::LastToken;
-			if (!has_output_weight)
-				out.tied_embeddings = false;
+			if (pool_t == 4u) {
+				/* llama.cpp LLAMA_POOLING_TYPE_RANK on causal models (e.g. Qwen3-Reranker). */
+				if (!has_output_weight && find_tensor("cls.output.weight") != nullptr) {
+					set_err(err, "causal GGUF RANK head (cls.output.weight without lm_head) is not supported");
+					return -ENOTSUP;
+				}
+				out.encoder.task = ModelTask::CausalRerank;
+			} else {
+				out.encoder.task = ModelTask::Embedding;
+				if (pool_t == 1u)
+					out.encoder.default_pool = EmbedPoolMode::Mean;
+				else if (pool_t == 2u)
+					out.encoder.default_pool = EmbedPoolMode::Cls;
+				else if (pool_t == 3u) {
+					out.encoder.default_pool = EmbedPoolMode::LastToken;
+					if (out.arch == ArchKind::Qwen3)
+						out.encoder.append_eos_for_embed = true;
+				}
+				if (!has_output_weight)
+					out.tied_embeddings = false;
+			}
 		}
 	}
 

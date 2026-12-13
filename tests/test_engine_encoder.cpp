@@ -1743,6 +1743,83 @@ void test_round1_review_regressions()
 		encoder_discover_st_modules(mdir, bcfg, nullptr);
 		CHECK(!bcfg.encoder.normalize_embeddings, "M2: modules.json without Normalize disables L2 normalization");
 	}
+
+	/* R2-1: GGUF gemma-embedding dense_2 / dense_3 discovery and head loading */
+	{
+		const uint32_t V = 32u, D = 16u, F = 32u;
+		MiniGgufWriter w;
+		w.add_str("general.architecture", "gemma-embedding");
+		w.add_u32("gemma-embedding.block_count", 1u);
+		w.add_u32("gemma-embedding.embedding_length", D);
+		w.add_u32("gemma-embedding.feed_forward_length", F);
+		w.add_u32("gemma-embedding.attention.head_count", 2u);
+		w.add_u32("gemma-embedding.context_length", 64u);
+		w.add_f32_tensor_vals("token_embd.weight", {D, V}, std::vector<float>(D * V, 0.01f));
+		w.add_f32_tensor_vals("dense_2.weight", {D, 24u}, std::vector<float>(D * 24u, 0.02f));
+		w.add_f32_tensor_vals("dense_3.weight", {24u, 8u}, std::vector<float>(24u * 8u, 0.03f));
+		const std::string gp = td.path + "/gemma_dense.gguf";
+		CHECK(w.write_file(gp), "write gemma-embedding dense gguf");
+		std::unique_ptr<ModelStore> st;
+		CHECK(open_model_store(gp, st, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(st->parse_model_config(cfg, &err) == 0, err.c_str());
+		CHECK(cfg.encoder.st_dense_layers.size() == 2u && encoder_output_dim(cfg) == 8u,
+		      "R2-1: GGUF dense_2/dense_3 discovered");
+		EncoderHeadWeights hw{};
+		CHECK(encoder_load_head_weights(*st, cfg, hw, &err) == 0, err.c_str());
+		CHECK(hw.st_dense.size() == 2u && hw.st_dense[1].out_dim == 8u, "R2-1: GGUF dense_2/dense_3 loaded");
+	}
+
+	/* R2-2: Qwen3 GGUF pooling_type=3 sets append_eos_for_embed; pooling_type=4 untied cls.output rejected */
+	{
+		const uint32_t V = 32u, D = 16u, F = 32u;
+		MiniGgufWriter w;
+		w.add_str("general.architecture", "qwen3");
+		w.add_u32("qwen3.block_count", 1u);
+		w.add_u32("qwen3.embedding_length", D);
+		w.add_u32("qwen3.feed_forward_length", F);
+		w.add_u32("qwen3.attention.head_count", 2u);
+		w.add_u32("qwen3.context_length", 64u);
+		w.add_u32("qwen3.pooling_type", 3u);
+		w.add_f32_tensor_vals("token_embd.weight", {D, V}, std::vector<float>(D * V, 0.01f));
+		const std::string gp = td.path + "/q3_emb.gguf";
+		CHECK(w.write_file(gp), "write q3 emb gguf");
+		GgufFile gf;
+		CHECK(gf.open(gp, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(gf.parse_model_config(cfg, &err) == 0, err.c_str());
+		CHECK(cfg.encoder.task == ModelTask::Embedding && cfg.encoder.append_eos_for_embed,
+		      "R2-2: Qwen3 GGUF pooling_type=3 sets append_eos_for_embed");
+	}
+	{
+		const uint32_t V = 32u, D = 16u, F = 32u;
+		MiniGgufWriter w;
+		w.add_str("general.architecture", "qwen3");
+		w.add_u32("qwen3.block_count", 1u);
+		w.add_u32("qwen3.embedding_length", D);
+		w.add_u32("qwen3.feed_forward_length", F);
+		w.add_u32("qwen3.attention.head_count", 2u);
+		w.add_u32("qwen3.context_length", 64u);
+		w.add_u32("qwen3.pooling_type", 4u);
+		w.add_f32_tensor_vals("token_embd.weight", {D, V}, std::vector<float>(D * V, 0.01f));
+		w.add_f32_tensor_vals("cls.output.weight", {D, 1u}, std::vector<float>(D, 0.01f));
+		const std::string gp = td.path + "/q3_rank_bad.gguf";
+		CHECK(w.write_file(gp), "write q3 rank bad gguf");
+		GgufFile gf;
+		CHECK(gf.open(gp, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(gf.parse_model_config(cfg, &err) == -ENOTSUP,
+		      "R2-2: Qwen3 GGUF pooling_type=4 with untied cls.output rejected");
+	}
+
+	/* R2-4: ModernBERT hidden_activation=silu maps to SwiGlu */
+	{
+		JsonValue root;
+		CHECK(json_parse(R"({"model_type":"modernbert","hidden_activation":"silu","hidden_size":32,"num_hidden_layers":2,"num_attention_heads":4,"intermediate_size":64,"vocab_size":64,"max_position_embeddings":128})", root, &err) == 0, "parse modernbert silu");
+		ModelConfig cfg{};
+		CHECK(encoder_parse_hf_config(root, nullptr, cfg, &err) == 0, err.c_str());
+		CHECK(cfg.encoder.ffn_act == FfnActivation::SwiGlu, "R2-4: ModernBERT silu -> SwiGlu");
+	}
 }
 
 } /* namespace */

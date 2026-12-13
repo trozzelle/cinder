@@ -399,6 +399,18 @@ int encoder_parse_hf_config(const JsonValue &root,
 		enc.post_norm              = false;
 		enc.skip_layer0_attn_norm  = true;
 		enc.ffn_act                = FfnActivation::GeGluExact;
+		std::string hact;
+		if (get_str_any(tc, rt, "hidden_activation", hact) ||
+		    get_str_any(tc, rt, "hidden_act", hact)) {
+			if (hact == "silu" || hact == "swiglu")
+				enc.ffn_act = FfnActivation::SwiGlu;
+			else if (hact == "gelu_pytorch_tanh" || hact == "gelu_new" || hact == "gelu_fast")
+				enc.ffn_act = FfnActivation::GeGluTanh;
+			else if (hact != "gelu" && hact != "geglu" && !hact.empty()) {
+				set_err(err, "unsupported ModernBERT hidden_activation: '" + hact + "'");
+				return -ENOTSUP;
+			}
+		}
 		enc.use_rope               = true;
 		enc.has_pos_embd           = false;
 		enc.has_token_type_embd    = false;
@@ -824,9 +836,14 @@ int encoder_load_head_weights(const ModelStore &store,
 	if (!enc.st_dense_layers.empty()) {
 		out.st_dense.resize(enc.st_dense_layers.size());
 		for (size_t i = 0u; i < enc.st_dense_layers.size(); i++) {
-			const std::string pfx = "st_dense." + std::to_string(i) + ".";
-			const TensorView *wt  = store.find_tensor(pfx + "weight");
-			const TensorView *bt  = store.find_tensor(pfx + "bias");
+			const std::string pfx  = "st_dense." + std::to_string(i) + ".";
+			const std::string gpfx = "dense_" + std::to_string(i + 2u) + ".";
+			const TensorView *wt   = store.find_tensor(pfx + "weight");
+			const TensorView *bt   = store.find_tensor(pfx + "bias");
+			if (!wt) {
+				wt = store.find_tensor(gpfx + "weight");
+				bt = store.find_tensor(gpfx + "bias");
+			}
 			if (!wt) {
 				set_err(err, "missing SentenceTransformers dense weight '" + pfx + "weight'");
 				return -EINVAL;

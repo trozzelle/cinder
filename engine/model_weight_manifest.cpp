@@ -1458,9 +1458,16 @@ int resolve_model_weights(const ModelStore &store,
 		out.cls_output      = cls_out_exp ? cls_out_exp : store.find_tensor("cls.weight");
 		out.cls_output_bias = cls_out_exp ? cls_out_exp_b : store.find_tensor("cls.bias");
 		for (size_t di = 0u; di < cfg.encoder.st_dense_layers.size(); di++) {
-			const std::string p = "st_dense." + std::to_string(di) + ".";
-			out.st_dense_weights.push_back(store.find_tensor(p + "weight"));
-			out.st_dense_biases.push_back(store.find_tensor(p + "bias"));
+			const std::string p  = "st_dense." + std::to_string(di) + ".";
+			const std::string gp = "dense_" + std::to_string(di + 2u) + ".";
+			const TensorView *w  = store.find_tensor(p + "weight");
+			const TensorView *b  = store.find_tensor(p + "bias");
+			if (!w) {
+				w = store.find_tensor(gp + "weight");
+				b = store.find_tensor(gp + "bias");
+			}
+			out.st_dense_weights.push_back(w);
+			out.st_dense_biases.push_back(b);
 		}
 	}
 
