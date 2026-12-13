@@ -466,6 +466,17 @@ struct SseStream {
 		return true;
 	}
 
+	void send_error_and_finish(const std::string &msg, const char *type)
+	{
+		JsonValue err = JsonValue::make_object();
+		err["message"] = msg;
+		err["type"] = type;
+		JsonValue root = JsonValue::make_object();
+		root["error"] = std::move(err);
+		(void)send_json(root);
+		finish_eof();
+	}
+
 	/* Sends frames that are already "event: ...\ndata: ...\n\n" (the Anthropic and Responses wire formats). */
 	bool send_raw(const std::string &frames)
 	{
@@ -1187,7 +1198,8 @@ int parse_chat_thinking_controls(const JsonValue &j, ChatThinkingControls &out, 
 	if (const JsonValue *b = j.find("thinking_token_budget"); b && !b->is_null()) {
 		int64_t v = 0;
 		if (!json_integer(*b, v) || v < -1) {
-			err = "'thinking_token_budget' must be an integer >= -1 (-1 is unlimited)";
+			err = "'thinking_token_budget' must be an integer >= -1 (-1 uses the "
+			      "server default)";
 			return -EINVAL;
 		}
 		out.budget_tokens = static_cast<int32_t>(
@@ -2908,8 +2920,8 @@ int CinderServer::resolve_thinking_plan(int32_t explicit_budget, std::string_vie
 		plan.max_thinking_tokens = r.budget_tokens;
 		plan.strict_thinking = plan.strict_thinking || r.strict_thinking;
 	}
-	/* Strict mode: with thinking off the model may not open a <think> block at all. */
-	if (plan.strict_thinking && !enable_thinking && plan.max_thinking_tokens < 0)
+	/* Strict mode: with thinking off and no explicit per-request budget/effort, forbid <think> even when a server default budget is set. */
+	if (plan.strict_thinking && !enable_thinking && explicit_budget < 0 && effort.empty())
 		plan.max_thinking_tokens = 0;
 	return 0;
 }
@@ -4263,30 +4275,28 @@ void CinderServer::handle_chat_completions(int fd,
 		return;
 	}
 	if (job->rc != 0) {
-		if (!sse.started) {
-			if (job->rc == -ENOSPC) {
-				send_json_error(fd, 400,
-						job->err.empty() ? "prompt exceeds KV pool capacity" : job->err,
-						"invalid_request_error");
-			} else {
-				send_json_error(fd, 500,
-						job->err.empty() ? "generation failed" : job->err,
-						"server_error");
-			}
-		} else {
-			sse.finish_eof();
-		}
+		const int code = (job->rc == -ENOSPC) ? 400 : 500;
+		const char *type = (job->rc == -ENOSPC) ? "invalid_request_error" : "server_error";
+		std::string msg = job->err;
+		if (msg.empty())
+			msg = (job->rc == -ENOSPC) ? "prompt exceeds KV pool capacity"
+			                           : "generation failed";
+		if (!sse.started)
+			send_json_error(fd, code, msg, type);
+		else
+			sse.send_error_and_finish(msg, type);
 		return;
 	}
 	/* The grammar outgrew the matcher's state cap mid-decode: report it instead of an empty "stop". */
 	if (gconstraint && gconstraint->overflowed()) {
+		const std::string msg =
+			"the response_format / tool grammar exceeded the decoder's parse-state "
+			"limit; "
+			"simplify the schema (fewer anyOf branches or optional properties)";
 		if (!sse.started)
-			send_json_error(fd, 500,
-					"the response_format / tool grammar exceeded the decoder's parse-state limit; "
-					"simplify the schema (fewer anyOf branches or optional properties)",
-					"server_error");
+			send_json_error(fd, 500, msg, "server_error");
 		else
-			sse.finish_eof();
+			sse.send_error_and_finish(msg, "server_error");
 		return;
 	}
 
@@ -4539,19 +4549,16 @@ void CinderServer::handle_completions(int fd,
 		return;
 	}
 	if (job->rc != 0) {
-		if (!sse.started) {
-			if (job->rc == -ENOSPC) {
-				send_json_error(fd, 400,
-						job->err.empty() ? "prompt exceeds KV pool capacity" : job->err,
-						"invalid_request_error");
-			} else {
-				send_json_error(fd, 500,
-						job->err.empty() ? "generation failed" : job->err,
-						"server_error");
-			}
-		} else {
-			sse.finish_eof();
-		}
+		const int code = (job->rc == -ENOSPC) ? 400 : 500;
+		const char *type = (job->rc == -ENOSPC) ? "invalid_request_error" : "server_error";
+		std::string msg = job->err;
+		if (msg.empty())
+			msg = (job->rc == -ENOSPC) ? "prompt exceeds KV pool capacity"
+			                           : "generation failed";
+		if (!sse.started)
+			send_json_error(fd, code, msg, type);
+		else
+			sse.send_error_and_finish(msg, type);
 		return;
 	}
 
@@ -4800,6 +4807,14 @@ void CinderServer::handle_tokenize(int fd, const std::string &body)
 	}
 	const std::vector<int32_t> ids =
 		engine_.tokenizer().encode(content->as_string(), add_special);
+	const size_t cap =
+		static_cast<size_t>(std::max<uint32_t>(engine_.options().context_len, 1u)) * 2u;
+	if (ids.size() > cap) {
+		send_json_error(fd, 400,
+		                "'content' tokenizes to more than " + std::to_string(cap) +
+		                        " tokens");
+		return;
+	}
 	JsonValue tokens = JsonValue::make_array();
 	JsonValue pieces = JsonValue::make_array();
 	for (int32_t id : ids) {

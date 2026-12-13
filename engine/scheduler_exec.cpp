@@ -1692,11 +1692,13 @@ void DualGpuEngine::ExecState::save_slot_checkpoint(SlotCtx &slot,
 	}
 
 	std::vector<int32_t> key(slot.processed.begin(), slot.processed.begin() + seq_n);
-	eng_.prefix_cache_->insert(std::move(key), std::move(ps), std::move(ss));
-	const uint32_t created = seq_n > slot.stats.cached_prompt_tokens
-	                                 ? seq_n - slot.stats.cached_prompt_tokens
-	                                 : 0u;
-	slot.stats.cache_created_tokens = std::max(slot.stats.cache_created_tokens, created);
+	if (eng_.prefix_cache_->insert(std::move(key), std::move(ps), std::move(ss))) {
+		uint32_t created = 0u;
+		if (seq_n > slot.stats.cached_prompt_tokens)
+			created = seq_n - slot.stats.cached_prompt_tokens;
+		slot.stats.cache_created_tokens =
+			std::max(slot.stats.cache_created_tokens, created);
+	}
 }
 
 void DualGpuEngine::ExecState::finish_slot(uint32_t slot_id, int rc, const std::string &err_msg)
