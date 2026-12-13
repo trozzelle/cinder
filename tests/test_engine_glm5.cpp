@@ -3956,6 +3956,48 @@ void test_engine_placement_and_kv_validation()
 		CHECK(metal_worker >= 101u && metal_worker < 288u, "HIP-trunk 288-expert split offloads >= 35% to Metal");
 	}
 
+	/* 3b. PrefillAccel auto split_layer accounts for HIP FP32 kv_b expansion vs Metal FP16 kv_b. */
+	{
+		SynthCfg all_dsa_c = sparse_cfg(2u, 8u);
+		all_dsa_c.layers   = 4u;
+		all_dsa_c.dsa_layer = {1u, 1u, 1u, 1u};
+		all_dsa_c.mtp      = false;
+		std::string dsa_path;
+		if (!materialize(gen_model(all_dsa_c, 7102u, QuantKind::None), QuantKind::None, td, "m_dsa", dsa_path))
+			return;
+		SizingModel sm;
+		if (!open_glm5_sizing_model(dsa_path, 4u, /*all_dsa=*/true, sm))
+			return;
+		EngineOptions o;
+		o.mode          = ExecMode::PrefillAccel;
+		o.context_len   = 128u;
+		o.prefill_chunk = 128u;
+		o.matmul_path   = MatmulPath::Scalar;
+		o.split_layer   = 0u;
+		/*
+		 * Each DSA layer expands kv_b to 32*512*256*4 = 16 MiB on HIP vs 8 MiB on Metal.
+		 * Pick a budget where 3 layers fit at Metal FP16 kv_b but strictly fewer fit at HIP FP32 kv_b.
+		 */
+		const uint64_t hip_delta_per_layer = 32ull * 512ull * 256ull * sizeof(uint16_t);
+		uint64_t metal_3_budget = 0u;
+		for (uint64_t step = 1ull << 20; step <= 256ull << 20; step += 1ull << 20) {
+			o.prefill_gpu = GpuChoice::Metal;
+			if (resolve_prefill_accel_split_layer(*sm.store, sm.cfg, o, step) == 3u) {
+				metal_3_budget = step;
+				break;
+			}
+		}
+		CHECK(metal_3_budget > 0u, "Metal prefill-accel finds minimal budget fitting 3 DSA layers");
+		o.prefill_gpu = GpuChoice::Metal;
+		const uint32_t k_metal = resolve_prefill_accel_split_layer(*sm.store, sm.cfg, o, metal_3_budget);
+		o.prefill_gpu = GpuChoice::Hip;
+		const uint32_t k_hip = resolve_prefill_accel_split_layer(*sm.store, sm.cfg, o, metal_3_budget);
+		const uint32_t k_hip_plus = resolve_prefill_accel_split_layer(
+			*sm.store, sm.cfg, o, metal_3_budget + 3u * hip_delta_per_layer + (2ull << 20));
+		CHECK(k_metal == 3u && k_hip < k_metal && k_hip_plus == 3u,
+		      "PrefillAccel HIP auto split_layer charges FP32 MLA kv_b expansion");
+	}
+
 	/* 4. DualGpuEngine::init validates --kv-type-k against mla.kv_row_elems() and ignores --kv-type-v. */
 	{
 		EngineOptions q8 = engine_opts(path, ExecMode::SingleCpu);

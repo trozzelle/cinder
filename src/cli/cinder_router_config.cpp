@@ -563,6 +563,7 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--second-gpu", "second_gpu"},
 	{"--hip-vram-budget-gb", "hip_vram_budget_gb"},
 	{"--metal-vram-budget-gb", "metal_vram_budget_gb"},
+	{"--pd-min-prompt-tokens", "pd_min_prompt_tokens"},
 	{"--draft-mode", "draft_mode"},
 	{"--draft-model", "draft_model"},
 	{"--mtp-model", "mtp_model"},

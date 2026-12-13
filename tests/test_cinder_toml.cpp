@@ -894,6 +894,7 @@ void test_router_config_forbidden_extra_args()
 		{"--second-gpu", "second_gpu"},
 		{"--hip-vram-budget-gb", "hip_vram_budget_gb"},
 		{"--metal-vram-budget-gb", "metal_vram_budget_gb"},
+		{"--pd-min-prompt-tokens", "pd_min_prompt_tokens"},
 	};
 	for (const auto &p : placement) {
 		expect_config_error(fx, with_args(std::string("[\"") + p.first + "\", \"1\"]"), -EINVAL,

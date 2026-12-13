@@ -1295,35 +1295,40 @@ uint32_t resolve_auto_prefill_chunk(AutoChunkDevice device,
 				    uint32_t effective_slots,
 				    uint32_t pool_tokens,
 				    uint64_t metal_budget_bytes,
-				    uint64_t other_resident_bytes)
+				    uint64_t other_resident_bytes,
+				    uint32_t layer_end = 0u,
+				    bool has_head = true)
 {
 	const uint32_t ceiling = auto_prefill_chunk_ceiling(device, cfg);
 	if (ceiling <= kDefaultPrefillChunk)
 		return kDefaultPrefillChunk;
 
-	const uint32_t      ctx_len   = effective_context_len(cfg, opts);
-	const EngineOptions base_opts = with_prefill_chunk(opts, kDefaultPrefillChunk);
-	uint64_t            headroom  = std::numeric_limits<uint64_t>::max();
+	const uint32_t      eff_layer_end = (layer_end > 0u) ? std::min(layer_end, cfg.n_layers) : cfg.n_layers;
+	const uint32_t      ctx_len       = effective_context_len(cfg, opts);
+	const EngineOptions base_opts     = with_prefill_chunk(opts, kDefaultPrefillChunk);
+	uint64_t            headroom      = std::numeric_limits<uint64_t>::max();
 	if (device == AutoChunkDevice::Hip) {
 		const uint64_t used =
 			estimate_hip_resident_bytes(store, cfg, base_opts, ctx_len, effective_slots,
-						    /*hist_slots=*/0u, 0u, cfg.n_layers, /*has_embed=*/true,
-						    /*has_head=*/true, /*offloaded_experts=*/0u) +
-			static_cast<uint64_t>(pool_tokens) * count_paged_kv_layers(cfg, 0u, cfg.n_layers) *
+						    /*hist_slots=*/0u, 0u, eff_layer_end, /*has_embed=*/true,
+						    has_head, /*offloaded_experts=*/0u) +
+			static_cast<uint64_t>(pool_tokens) * count_paged_kv_layers(cfg, 0u, eff_layer_end) *
 				kv_pool_token_bytes(cfg, base_opts) +
-			estimate_scratch_vram_bytes(cfg, base_opts, /*experts_only=*/false, /*has_head=*/true, ctx_len);
+			estimate_scratch_vram_bytes(cfg, base_opts, /*experts_only=*/false, has_head, ctx_len) +
+			other_resident_bytes;
 		const double budget = resolve_hip_budget_bytes(base_opts);
 		headroom = (budget > static_cast<double>(used)) ? static_cast<uint64_t>(budget - static_cast<double>(used))
 								: 0u;
 	} else if (metal_budget_bytes > 0u) {
-		const uint64_t used =
-			estimate_metal_side_bytes(base_opts, full_model_side(store, cfg, effective_slots, 0u, pool_tokens)) +
-			other_resident_bytes;
+		MetalSideSpec side = full_model_side(store, cfg, effective_slots, 0u, pool_tokens);
+		side.layer_end = eff_layer_end;
+		side.has_head  = has_head;
+		const uint64_t used = estimate_metal_side_bytes(base_opts, side) + other_resident_bytes;
 		headroom = (metal_budget_bytes > used) ? metal_budget_bytes - used : 0u;
 	}
 	return fit_auto_prefill_chunk(ceiling, headroom, [&](uint32_t chunk) {
 		return estimate_scratch_vram_bytes(cfg, with_prefill_chunk(opts, chunk), /*experts_only=*/false,
-						   /*has_head=*/true, ctx_len);
+						   has_head, ctx_len);
 	});
 }
 
@@ -1615,16 +1620,32 @@ uint32_t resolve_prefill_accel_split_layer(const ModelStore &store,
 	if (prefill_budget_bytes == 0u)
 		return std::max<uint32_t>(1u, cfg.n_layers / 2u);
 
-	const uint32_t ctx_len  = effective_context_len(cfg, opts);
-	const uint32_t kv_toks  = (opts.kv_pool_tokens > 0u) ? opts.kv_pool_tokens : ctx_len;
-	const EngineOptions sized_opts = with_prefill_chunk(
+	const uint32_t ctx_len = effective_context_len(cfg, opts);
+	const uint32_t kv_toks = (opts.kv_pool_tokens > 0u) ? opts.kv_pool_tokens : ctx_len;
+	EngineOptions sized_opts = with_prefill_chunk(
 		opts, (opts.prefill_chunk > 0u) ? opts.prefill_chunk : kDefaultPrefillChunk);
+	sized_opts.max_batch_size = 1u;
+	const bool discrete_prefill =
+		(opts.prefill_gpu == GpuChoice::Hip || opts.prefill_gpu == GpuChoice::Cuda);
+	const uint64_t kv_tok_bytes = kv_pool_token_bytes(cfg, sized_opts);
+	const uint64_t scratch_bytes = estimate_scratch_vram_bytes(
+		cfg, sized_opts, /*experts_only=*/false, /*has_head=*/false, ctx_len);
 
 	for (uint32_t k = cfg.n_layers - 1u; k >= 1u; k--) {
-		MetalSideSpec side = full_model_side(store, cfg, /*n_slots=*/1u, /*hist_slots=*/0u, kv_toks);
-		side.layer_end = k;
-		side.has_head  = false;
-		if (estimate_metal_side_bytes(sized_opts, side) <= prefill_budget_bytes)
+		uint64_t bytes = 0u;
+		if (discrete_prefill) {
+			bytes = estimate_hip_resident_bytes(store, cfg, sized_opts, ctx_len, /*effective_slots=*/1u,
+							    /*hist_slots=*/0u, 0u, k, /*has_embed=*/true,
+							    /*has_head=*/false, /*offloaded_experts=*/0u) +
+				static_cast<uint64_t>(kv_toks) * count_paged_kv_layers(cfg, 0u, k) * kv_tok_bytes +
+				scratch_bytes;
+		} else {
+			MetalSideSpec side = full_model_side(store, cfg, /*n_slots=*/1u, /*hist_slots=*/0u, kv_toks);
+			side.layer_end = k;
+			side.has_head  = false;
+			bytes = estimate_metal_side_bytes(sized_opts, side);
+		}
+		if (bytes <= prefill_budget_bytes)
 			return k;
 	}
 	return 0u;
@@ -2870,11 +2891,15 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		const uint64_t decode_side_bytes =
 			estimate_metal_side_bytes(with_prefill_chunk(opts_, dec_scratch_chunk), dec_side);
 		if (auto_chunk) {
+			const uint64_t pd_same_dev_dec =
+				(opts_.prefill_gpu == GpuChoice::Metal && opts_.decode_gpu == GpuChoice::Metal)
+					? decode_side_bytes
+					: 0u;
 			opts_.prefill_chunk = resolve_auto_prefill_chunk(
 				auto_prefill_chunk_device(opts_), *store_, cfg_, opts_, /*effective_slots=*/1u,
 				pri_pool_tokens,
 				metal_budget_bytes_for(opts_, opts_.prefill_gpu, primary_.get()),
-				opts_.decode_gpu == GpuChoice::Metal ? decode_side_bytes : 0u);
+				pd_same_dev_dec);
 		}
 		uint64_t metal_estimate = 0u;
 		uint64_t metal_budget   = 0u;
@@ -2977,8 +3002,33 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			with_prefill_chunk(opts_, std::max(effective_slots_, opts_.prefill_chunk)), dec_side);
 
 		uint64_t prefill_budget_bytes = 0u;
+		uint64_t same_device_dec_bytes = 0u;
 		if (opts_.prefill_gpu == GpuChoice::Hip) {
-			prefill_budget_bytes = static_cast<uint64_t>(resolve_hip_budget_bytes(opts_));
+			const uint64_t hb = static_cast<uint64_t>(resolve_hip_budget_bytes(opts_));
+			if (opts_.decode_gpu == GpuChoice::Hip) {
+				const EngineOptions dec_opts =
+					with_prefill_chunk(opts_, std::max(effective_slots_, opts_.prefill_chunk));
+				const uint64_t sec_hip_bytes =
+					estimate_hip_resident_bytes(*store_, cfg_, dec_opts, opts_.context_len,
+								    effective_slots_, /*hist_slots=*/0u, 0u,
+								    cfg_.n_layers, /*has_embed=*/true,
+								    /*has_head=*/true, /*offloaded_experts=*/0u) +
+					static_cast<uint64_t>(sec_pool_tokens) *
+						count_paged_kv_layers(cfg_, 0u, cfg_.n_layers) *
+						kv_pool_token_bytes(cfg_, dec_opts) +
+					estimate_scratch_vram_bytes(cfg_, dec_opts, /*experts_only=*/false,
+								    /*has_head=*/true, opts_.context_len);
+				if (sec_hip_bytes >= hb) {
+					set_err(err, "prefill-accel: full decode model already exhausts the shared "
+						     "HIP VRAM budget");
+					shutdown();
+					return -ENOMEM;
+				}
+				prefill_budget_bytes  = hb - sec_hip_bytes;
+				same_device_dec_bytes = sec_hip_bytes;
+			} else {
+				prefill_budget_bytes = hb;
+			}
 		} else if (opts_.prefill_gpu == GpuChoice::Metal) {
 			const uint64_t mb = metal_budget_bytes_for(opts_, GpuChoice::Metal, primary_.get());
 			if (mb > 0u) {
@@ -2987,10 +3037,16 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 						rc = check_metal_working_set_preflight(
 							initial_dec_bytes, mb, opts_.mode, opts_.split_layer,
 							opts_.expert_ratio, err);
+						if (rc == 0) {
+							set_err(err, "prefill-accel: full decode model already "
+								     "exhausts the shared Metal working-set budget");
+							rc = -ENOMEM;
+						}
 						shutdown();
-						return rc != 0 ? rc : -ENOMEM;
+						return rc;
 					}
-					prefill_budget_bytes = mb - initial_dec_bytes;
+					prefill_budget_bytes  = mb - initial_dec_bytes;
+					same_device_dec_bytes = initial_dec_bytes;
 				} else {
 					prefill_budget_bytes = mb;
 				}
@@ -3011,7 +3067,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				? opts_.kv_pool_tokens
 				: resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, /*n_slots=*/1u,
 							      pri_discrete, 0u, resolved_split_layer_,
-							      /*has_embed=*/true, /*has_head=*/false),
+							      /*has_embed=*/true, /*has_head=*/false,
+							      /*hip_offloaded_experts=*/0u, same_device_dec_bytes),
 			opts_.prefill_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
 
 		if (auto_chunk) {
@@ -3019,20 +3076,22 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				auto_prefill_chunk_device(opts_), *store_, cfg_, opts_, /*effective_slots=*/1u,
 				pri_pool_tokens,
 				metal_budget_bytes_for(opts_, opts_.prefill_gpu, primary_.get()),
-				opts_.decode_gpu == GpuChoice::Metal ? initial_dec_bytes : 0u);
-			opts_.prefill_chunk = clamp_auto_prefill_chunk(
-				opts_.prefill_chunk, primary_->max_grouped_moe_prefill_tokens());
+				same_device_dec_bytes,
+				/*layer_end=*/resolved_split_layer_, /*has_head=*/false);
 		}
 		/* Keep BoundaryHidden ring payloads within 16 MiB per slot (64 MiB 4-slot DART arena). */
 		constexpr size_t kMaxPrefillAccelSlot = 16u * 1024u * 1024u;
 		const size_t h_elem_bytes = opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
 		const size_t h_tok_bytes  = static_cast<size_t>(cfg_.residual_dim()) * h_elem_bytes;
-		if (h_tok_bytes > 0u) {
-			const uint32_t max_chunk = std::max<uint32_t>(
-				1u, static_cast<uint32_t>(kMaxPrefillAccelSlot / h_tok_bytes));
-			if (opts_.prefill_chunk > max_chunk)
-				opts_.prefill_chunk = max_chunk;
-		}
+		auto clamp_boundary_hidden_chunk = [&]() {
+			if (h_tok_bytes > 0u) {
+				const uint32_t max_chunk = std::max<uint32_t>(
+					1u, static_cast<uint32_t>(kMaxPrefillAccelSlot / h_tok_bytes));
+				if (opts_.prefill_chunk > max_chunk)
+					opts_.prefill_chunk = max_chunk;
+			}
+		};
+		clamp_boundary_hidden_chunk();
 
 		MetalSideSpec pri_side = full_model_side(*store_, cfg_, /*n_slots=*/1u, 0u, pri_pool_tokens);
 		pri_side.layer_end = resolved_split_layer_;
@@ -3064,6 +3123,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return rc;
 		}
+		if (auto_chunk) {
+			opts_.prefill_chunk = clamp_auto_prefill_chunk(
+				opts_.prefill_chunk, primary_->max_grouped_moe_prefill_tokens());
+			clamp_boundary_hidden_chunk();
+		}
 		rc = secondary_->load_model(*store_, cfg_, 0u, cfg_.n_layers,
 					    /*load_embed=*/true, /*load_head=*/true);
 		if (rc != 0) {
@@ -3072,12 +3136,15 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
+		const uint32_t pchunk = (opts_.prefill_chunk > 0u) ? opts_.prefill_chunk : kDefaultPrefillChunk;
 		const KvPoolConfig pri_kv_cfg{opts_.context_len, /*max_slots=*/1u, pri_pool_tokens,
 					      opts_.kv_type_k, opts_.kv_type_v,
-					      opts_.state_format, opts_.resolved_cached_state_format()};
+					      opts_.state_format, opts_.resolved_cached_state_format(),
+					      pchunk};
 		const KvPoolConfig sec_kv_cfg{opts_.context_len, effective_slots_, sec_pool_tokens,
 					      opts_.kv_type_k, opts_.kv_type_v,
-					      opts_.state_format, opts_.resolved_cached_state_format()};
+					      opts_.state_format, opts_.resolved_cached_state_format(),
+					      pchunk};
 		rc = primary_->alloc_state_paged(pri_kv_cfg);
 		if (rc == 0)
 			rc = secondary_->alloc_state_paged(sec_kv_cfg);
