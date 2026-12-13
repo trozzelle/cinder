@@ -1274,6 +1274,98 @@ void test_gemma3_layer_split()
 	}
 }
 
+/*
+ * Gemma 3 host-RAM and persistent .cpx SSD PrefixCache integration on Metal:
+ * checkpoint past 2*W (64 tokens), verify RAM hit and cold-restart SSD reload hit past 3*W
+ * match uncached single-CPU greedy tokens identically.
+ */
+void test_gemma3_prefix_cache_ram_and_ssd()
+{
+	const ModelConfig ref = gemma3_ref_cfg();
+	const GemmaW w = make_weights(ref, 606u);
+	TempDir td("prefix_cache");
+	const fs::path model_path = td.path / "model.gguf";
+	const fs::path cache_dir = td.path / "cpx_cache";
+	CHECK(write_gemma3_gguf(model_path, ref, w, WeightKind::F16), "write prefix cache gguf");
+
+	/* 64-token shared prefix (> 2*W=48), distinct suffixes reaching 82 tokens (> 3*W=72) */
+	std::vector<int32_t> p1(80u), p2(82u);
+	for (size_t i = 0u; i < 64u; i++) {
+		const int32_t tok = static_cast<int32_t>((i * 7u + 3u) % (kG3Vocab - 1u));
+		p1[i] = tok;
+		p2[i] = tok;
+	}
+	for (size_t i = 64u; i < p1.size(); i++)
+		p1[i] = static_cast<int32_t>((i * 3u + 5u) % (kG3Vocab - 1u));
+	for (size_t i = 64u; i < p2.size(); i++)
+		p2[i] = static_cast<int32_t>((i * 11u + 1u) % (kG3Vocab - 1u));
+
+	EngineOptions ref_opts{};
+	ref_opts.model_path = model_path.string();
+	ref_opts.mode = ExecMode::SingleCpu;
+	ref_opts.context_len = 256u;
+	ref_opts.prefill_chunk = 16u;
+	ref_opts.prefix_cache_slots = 0u;
+	ref_opts.temperature = 0.0f;
+	ref_opts.matmul_path = MatmulPath::Scalar;
+
+	std::string err;
+	RunStats ref_st;
+	{
+		DualGpuEngine ref_eng;
+		CHECK(ref_eng.init(ref_opts, &err) == 0 &&
+		              ref_eng.generate(p2, 6u, ref_st, nullptr, &err) == 0,
+		      "gemma3 prefix-cache cpu ref: " + err);
+		CHECK(ref_st.generated_ids.size() == 6u, "gemma3 prefix-cache ref 6 tokens");
+	}
+
+	EngineOptions mo = ref_opts;
+	mo.mode = ExecMode::SingleMetal;
+	mo.prefix_cache_slots = 4u;
+	mo.prefix_cache_disk_mb = 32u;
+	mo.prefix_cache_dir = cache_dir.string();
+
+	/* Engine 1: cold prefill p1 with checkpoint at 64, RAM hit on p2, flush to SSD */
+	{
+		DualGpuEngine eng1;
+		CHECK(eng1.init(mo, &err) == 0, "gemma3 prefix-cache eng1 init: " + err);
+		CHECK(eng1.prefix_cache_stats().disk_enabled,
+		      "gemma3 SingleMetal enables PrefixDiskStore");
+		GenerateRequest req1{};
+		req1.prompt_ids = p1;
+		req1.max_tokens = 2u;
+		req1.prefix_checkpoint_pos = 64u;
+		RunStats st1;
+		CHECK(eng1.generate(req1, st1, nullptr, &err) == 0,
+		      "gemma3 prefix-cache p1 cold: " + err);
+
+		RunStats st_ram;
+		CHECK(eng1.generate(p2, 6u, st_ram, nullptr, &err) == 0,
+		      "gemma3 prefix-cache p2 RAM hit: " + err);
+		CHECK(st_ram.prefix_cache_hit && st_ram.cached_prompt_tokens == 64u,
+		      "gemma3 Metal RAM prefix cache hit 64-token SWA+full checkpoint");
+		CHECK(st_ram.generated_ids == ref_st.generated_ids,
+		      "gemma3 Metal RAM prefix cache hit matches single-CPU greedy tokens");
+		eng1.shutdown();
+	}
+
+	/* Engine 2: cold restart -> restore 64-token hybrid SWA+full checkpoint from .cpx SSD */
+	{
+		DualGpuEngine eng2;
+		CHECK(eng2.init(mo, &err) == 0, "gemma3 prefix-cache eng2 init: " + err);
+		RunStats st_ssd;
+		CHECK(eng2.generate(p2, 6u, st_ssd, nullptr, &err) == 0,
+		      "gemma3 prefix-cache p2 SSD hit: " + err);
+		CHECK(st_ssd.prefix_cache_hit && st_ssd.cached_prompt_tokens == 64u,
+		      "gemma3 Metal SSD prefix cache hit 64-token SWA+full checkpoint");
+		CHECK(eng2.prefix_cache_stats().disk_hits > 0u,
+		      "gemma3 Metal SSD prefix cache disk_hits > 0");
+		CHECK(st_ssd.generated_ids == ref_st.generated_ids,
+		      "gemma3 Metal SSD prefix cache hit matches single-CPU greedy tokens");
+		std::printf("  gemma3 prefix-cache RAM+SSD (Metal)      greedy tokens match\n");
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -1284,6 +1376,7 @@ int main()
 		test_gemma3_formats();
 		test_gemma3_kv_types();
 		test_gemma3_layer_split();
+		test_gemma3_prefix_cache_ram_and_ssd();
 	}
 	std::printf("worst normalized diff: %.3e\n", g_worst);
 	if (g_fails != 0) {
