@@ -230,6 +230,7 @@ enum class PlaneDtype : uint8_t {
 	RawBlock = 7, /* packed GGML block bytes */
 	F8E4M3   = 8, /* IEEE/OCP FP8 E4M3FN (finite + NaN, bias 7, max 448.0) */
 	I16      = 9, /* Signed 16-bit integer (EXL3 trellis words / legacy packed signs) */
+	E8M0     = 10, /* OCP MX E8M0 biased-127 power-of-two scale (1 byte; 0xFF = NaN) */
 };
 
 /*
@@ -257,6 +258,7 @@ inline size_t plane_dtype_bytes(PlaneDtype dt)
 	case PlaneDtype::U8:     return 1u;
 	case PlaneDtype::F8E4M3: return 1u;
 	case PlaneDtype::I16:    return 2u;
+	case PlaneDtype::E8M0:   return 1u;
 	default:                 return 0u;
 	}
 }
@@ -264,6 +266,11 @@ inline size_t plane_dtype_bytes(PlaneDtype dt)
 inline bool plane_dtype_is_float(PlaneDtype dt)
 {
 	return dt == PlaneDtype::F32 || dt == PlaneDtype::F16 || dt == PlaneDtype::BF16;
+}
+
+inline bool plane_dtype_is_fp8_scale(PlaneDtype dt)
+{
+	return plane_dtype_is_float(dt) || dt == PlaneDtype::E8M0;
 }
 
 struct WeightPlane {

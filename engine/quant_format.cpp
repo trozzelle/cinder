@@ -42,6 +42,8 @@ inline float read_plane_scalar_f32(const uint8_t *base, PlaneDtype dt, size_t id
 		return f16_to_f32(read_u16_le(base + idx * 2u));
 	if (dt == PlaneDtype::BF16)
 		return bf16_to_f32(read_u16_le(base + idx * 2u));
+	if (dt == PlaneDtype::E8M0)
+		return e8m0_to_f32(base[idx]);
 	return 0.0f;
 }
 
@@ -1049,7 +1051,7 @@ int fp8_validate_scale_plane(const WeightPlane &sp,
 			     uint64_t &out_per_expert_bytes)
 {
 	out_per_expert_bytes = 0u;
-	if (!plane_dtype_is_float(sp.dtype))
+	if (!plane_dtype_is_fp8_scale(sp.dtype))
 		return -EINVAL;
 	const uint64_t elem = static_cast<uint64_t>(plane_dtype_bytes(sp.dtype));
 	if (elem == 0u)
@@ -1137,6 +1139,11 @@ int fp8_validate_matrix(const TensorView &tv,
 	if (fp8_validate_scale_plane(wb.planes[1], expected_in, expected_out,
 				     /*is_expert=*/false, wb.materialized, s_need) != 0)
 		return -EINVAL;
+	if (wb.materialized && wb.planes[1].dtype == PlaneDtype::E8M0) {
+		if (s_need > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+		    std::memchr(wb.planes[1].data, 0xFF, static_cast<size_t>(s_need)) != nullptr)
+			return -EINVAL;
+	}
 	return 0;
 }
 
@@ -1181,6 +1188,24 @@ int fp8_validate_expert(const TensorView &tv,
 	if (weight_plane_expert_slice_span(p0, expected_out, 0u, n_exp, stride0, off0, len0) != 0 ||
 	    weight_plane_expert_slice_span(p1, expected_out, 0u, n_exp, stride1, off1, len1) != 0)
 		return -EINVAL;
+	if (wb.materialized && p1.dtype == PlaneDtype::E8M0) {
+		if (s_per_exp > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+			return -EINVAL;
+		const size_t scan_n = static_cast<size_t>(s_per_exp);
+		if (stride1 == 0u) {
+			if (std::memchr(p1.data, 0xFF, scan_n) != nullptr)
+				return -EINVAL;
+		} else {
+			for (uint32_t e = 0u; e < n_exp; e++) {
+				const uint64_t eoff = static_cast<uint64_t>(e) * stride1;
+				if (eoff > static_cast<uint64_t>(p1.nbytes) ||
+				    s_per_exp > static_cast<uint64_t>(p1.nbytes) - eoff)
+					return -EINVAL;
+				if (std::memchr(p1.data + static_cast<size_t>(eoff), 0xFF, scan_n) != nullptr)
+					return -EINVAL;
+			}
+		}
+	}
 	return 0;
 }
 
@@ -1296,7 +1321,7 @@ bool fp8_row_planes_bounds_ok(const WeightBundle &b,
 		return false;
 
 	const WeightPlane &p1 = b.planes[1];
-	if (!p1.data || !plane_dtype_is_float(p1.dtype))
+	if (!p1.data || !plane_dtype_is_fp8_scale(p1.dtype))
 		return false;
 	const uint64_t elem = static_cast<uint64_t>(plane_dtype_bytes(p1.dtype));
 	if (elem == 0u)
