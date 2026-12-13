@@ -19,6 +19,7 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -158,7 +159,8 @@ void rgb_for_second(int sec, uint8_t &r, uint8_t &g, uint8_t &b)
 	}
 }
 
-bool write_synthetic_mp4(const fs::path &path)
+bool write_synthetic_mp4(const fs::path &path,
+			 CGAffineTransform transform = CGAffineTransformIdentity)
 {
 	@autoreleasepool {
 		std::error_code ec;
@@ -191,6 +193,7 @@ bool write_synthetic_mp4(const fs::path &path)
 		if (!input.p)
 			return false;
 		input.p.expectsMediaDataInRealTime = NO;
+		input.p.transform = transform;
 
 		NSDictionary *pix_attrs = @{
 			(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
@@ -259,9 +262,13 @@ bool write_synthetic_mp4(const fs::path &path)
 
 		[input.p markAsFinished];
 		SemGuard sem(0);
+		if (!sem.s)
+			return false;
 		dispatch_semaphore_t raw_sem = sem.s;
+		dispatch_retain(raw_sem);
 		[writer.p finishWritingWithCompletionHandler:^{
 			dispatch_semaphore_signal(raw_sem);
+			dispatch_release(raw_sem);
 		}];
 		dispatch_semaphore_wait(sem.s, DISPATCH_TIME_FOREVER);
 		return [writer.p status] == AVAssetWriterStatusCompleted;
@@ -335,6 +342,88 @@ bool write_synthetic_gif(const fs::path &path)
 		}
 		return CGImageDestinationFinalize(dest.p);
 	}
+}
+
+std::vector<uint8_t> make_gif_bytes(int w, int h, size_t n_frames)
+{
+	@autoreleasepool {
+		CFPtr<CFMutableDataRef> data(CFDataCreateMutable(kCFAllocatorDefault, 0));
+		if (!data.p)
+			return {};
+		CFPtr<CGImageDestinationRef> dest(
+			CGImageDestinationCreateWithData(data.p, CFSTR("com.compuserve.gif"), n_frames, nullptr));
+		if (!dest.p)
+			return {};
+		NSDictionary *frame_props = @{
+			(id)kCGImagePropertyGIFDictionary: @{
+				(id)kCGImagePropertyGIFUnclampedDelayTime: @0.5,
+			},
+		};
+		CFPtr<CGImageRef> img(create_solid_cgimage(w, h, 200u, 40u, 40u, 255u));
+		if (!img.p)
+			return {};
+		for (size_t i = 0u; i < n_frames; ++i)
+			CGImageDestinationAddImage(dest.p, img.p, reinterpret_cast<CFDictionaryRef>(frame_props));
+		if (!CGImageDestinationFinalize(dest.p))
+			return {};
+		const uint8_t *p = CFDataGetBytePtr(data.p);
+		const CFIndex n = CFDataGetLength(data.p);
+		return std::vector<uint8_t>(p, p + n);
+	}
+}
+
+bool patch_gif_frame1_dims(std::vector<uint8_t> &gif, uint16_t new_w, uint16_t new_h)
+{
+	if (gif.size() < 14u)
+		return false;
+	size_t pos = 13u;
+	if (gif[10] & 0x80u)
+		pos += 3u * (1u << ((gif[10] & 0x07u) + 1u));
+
+	size_t frame_idx = 0u;
+	while (pos < gif.size()) {
+		const uint8_t b = gif[pos];
+		if (b == 0x3Bu)
+			break;
+		if (b == 0x21u) {
+			if (pos + 2u >= gif.size())
+				return false;
+			pos += 2u;
+			while (pos < gif.size() && gif[pos] != 0x00u)
+				pos += 1u + gif[pos];
+			if (pos >= gif.size())
+				return false;
+			++pos;
+			continue;
+		}
+		if (b == 0x2Cu) {
+			if (pos + 10u > gif.size())
+				return false;
+			if (frame_idx == 1u) {
+				gif[pos + 5u] = static_cast<uint8_t>(new_w & 0xFFu);
+				gif[pos + 6u] = static_cast<uint8_t>((new_w >> 8) & 0xFFu);
+				gif[pos + 7u] = static_cast<uint8_t>(new_h & 0xFFu);
+				gif[pos + 8u] = static_cast<uint8_t>((new_h >> 8) & 0xFFu);
+				return true;
+			}
+			++frame_idx;
+			const uint8_t packed = gif[pos + 9u];
+			pos += 10u;
+			if (packed & 0x80u)
+				pos += 3u * (1u << ((packed & 0x07u) + 1u));
+			if (pos >= gif.size())
+				return false;
+			++pos; /* LZW minimum code size */
+			while (pos < gif.size() && gif[pos] != 0x00u)
+				pos += 1u + gif[pos];
+			if (pos >= gif.size())
+				return false;
+			++pos;
+			continue;
+		}
+		return false;
+	}
+	return false;
 }
 
 std::vector<uint8_t> make_test_png(uint32_t w, uint32_t h)
@@ -512,7 +601,96 @@ void test_gif_decode_and_uri(const fs::path &gif_path)
 	}
 }
 
-void test_errors_and_security(const fs::path &mp4_path)
+void test_rotated_extensionless_and_codecs(const fs::path &root,
+					   const fs::path &mp4_path,
+					   const fs::path &gif_path)
+{
+	std::string err;
+	VideoLoadOptions opt;
+	opt.allow_local_files = true;
+	opt.fps               = 1.0;
+	opt.min_frames        = 2u;
+	opt.max_frames        = 32u;
+	opt.max_frame_dim     = 4096u;
+
+	/* (a) Rotated 90-degree portrait MP4 -> appliesPreferredTrackTransform outputs height > width */
+	const fs::path portrait_path = root / "portrait_90.mp4";
+	CHECK(write_synthetic_mp4(portrait_path, CGAffineTransformMakeRotation(M_PI_2)));
+	DecodedVideo vid_portrait;
+	CHECK(vision_load_video_file(portrait_path.string(), opt, vid_portrait, &err) == 0);
+	CHECK(vid_portrait.frames.size() == 3u);
+	if (vid_portrait.frames.size() == 3u) {
+		for (size_t i = 0u; i < 3u; ++i) {
+			CHECK(vid_portrait.frames[i].width == 96u);
+			CHECK(vid_portrait.frames[i].height == 128u);
+			CHECK(vid_portrait.frames[i].height > vid_portrait.frames[i].width);
+			check_dominant_rgb(vid_portrait.frames[i], static_cast<int>(i));
+		}
+	}
+
+	/* (c) Multi-codec RFC 6381 data: URI parsing & decode */
+	const std::vector<uint8_t> raw_mp4 = read_file_bytes(mp4_path);
+	CHECK(!raw_mp4.empty());
+	const std::string b64_mp4 = base64_encode(raw_mp4.data(), raw_mp4.size());
+
+	DecodedVideo baseline;
+	CHECK(vision_load_video_file(mp4_path.string(), opt, baseline, &err) == 0);
+
+	VideoLoadOptions uri_opt;
+	uri_opt.allow_local_files = false;
+	uri_opt.fps               = 1.0;
+	uri_opt.min_frames        = 2u;
+	uri_opt.max_frames        = 32u;
+
+	const std::string codec_uri =
+		"data:video/mp4;codecs=avc1.42E01E,mp4a.40.2;base64," + b64_mp4;
+	DecodedVideo vid_codec;
+	CHECK(vision_load_video_uri(codec_uri, uri_opt, vid_codec, &err) == 0);
+	CHECK(vid_codec.frames.size() == 3u);
+	CHECK(vid_codec.sha256 == baseline.sha256);
+
+	const std::string quoted_codec_uri =
+		"data:video/mp4;codecs=\"avc1.42E01E,mp4a.40.2\";BASE64," + b64_mp4;
+	std::vector<uint8_t> raw_from_quoted;
+	std::string mime_from_quoted;
+	MediaLoadOptions mopt;
+	CHECK(vision_load_raw_uri(quoted_codec_uri, mopt, raw_from_quoted, mime_from_quoted, &err) == 0);
+	CHECK(raw_from_quoted == raw_mp4);
+	CHECK(mime_from_quoted == "video/mp4");
+
+	/* Reject comma inside primary MIME type when not part of parameters */
+	std::vector<uint8_t> bad_bytes;
+	std::string bad_mime;
+	CHECK(vision_load_raw_uri("data:text/plain,hello;base64,AAAA", mopt, bad_bytes, bad_mime, &err) == -EINVAL);
+
+	/* (d) Extensionless local MP4, non-video extension local MP4, and extensionless local GIF */
+	std::error_code ec;
+	const fs::path noext_mp4 = root / "extensionless_clip";
+	const fs::path bin_mp4   = root / "clip.bin";
+	const fs::path noext_gif = root / "extensionless_gif";
+	CHECK(fs::copy_file(mp4_path, noext_mp4, fs::copy_options::overwrite_existing, ec));
+	CHECK(fs::copy_file(mp4_path, bin_mp4, fs::copy_options::overwrite_existing, ec));
+	CHECK(fs::copy_file(gif_path, noext_gif, fs::copy_options::overwrite_existing, ec));
+
+	DecodedVideo vid_noext_mp4;
+	CHECK(vision_load_video_file(noext_mp4.string(), opt, vid_noext_mp4, &err) == 0);
+	CHECK(vid_noext_mp4.frames.size() == 3u);
+	CHECK(vid_noext_mp4.sha256 == baseline.sha256);
+
+	DecodedVideo vid_bin_mp4;
+	CHECK(vision_load_video_file(bin_mp4.string(), opt, vid_bin_mp4, &err) == 0);
+	CHECK(vid_bin_mp4.frames.size() == 3u);
+	CHECK(vid_bin_mp4.sha256 == baseline.sha256);
+
+	DecodedVideo baseline_gif;
+	CHECK(vision_load_video_file(gif_path.string(), opt, baseline_gif, &err) == 0);
+	DecodedVideo vid_noext_gif;
+	CHECK(vision_load_video_file(noext_gif.string(), opt, vid_noext_gif, &err) == 0);
+	CHECK(vid_noext_gif.frames.size() == 3u);
+	CHECK(vid_noext_gif.sha256 == baseline_gif.sha256);
+}
+
+void test_errors_and_security(const fs::path &root, const fs::path &mp4_path)
 {
 	std::string err;
 	DecodedVideo out;
@@ -568,6 +746,45 @@ void test_errors_and_security(const fs::path &mp4_path)
 		'i',   's',   'o',   'm',   0xDEu, 0xADu, 0xBEu, 0xEFu,
 	};
 	CHECK(vision_decode_video_bytes(bad_mp4, sizeof(bad_mp4), "video/mp4", def_opt, out, &err) == -EINVAL);
+
+	/* (e) FIFO / named-pipe and directory rejection without blocking */
+	const fs::path fifo_path = root / "test_pipe";
+	CHECK(::mkfifo(fifo_path.c_str(), 0600) == 0);
+	VideoLoadOptions local_opt;
+	local_opt.allow_local_files = true;
+	CHECK(vision_load_video_file(fifo_path.string(), local_opt, out, &err) == -EINVAL);
+	CHECK(vision_load_video_file(root.string(), local_opt, out, &err) == -EISDIR);
+	std::vector<uint8_t> raw_fifo;
+	std::string mime_fifo;
+	CHECK(vision_load_raw_file(fifo_path.string(), 1024u, raw_fifo, mime_fifo, &err) == -EINVAL);
+	CHECK(vision_load_raw_file(root.string(), 1024u, raw_fifo, mime_fifo, &err) == -EISDIR);
+
+	/* (f) Oversized frame-1 GIF and oversized canvas GIF -> -EFBIG */
+	std::vector<uint8_t> bomb_frame1 = make_gif_bytes(8, 8, 2u);
+	CHECK(!bomb_frame1.empty());
+	CHECK(patch_gif_frame1_dims(bomb_frame1, 9000u, 9000u));
+	CHECK(vision_decode_video_bytes(bomb_frame1.data(), bomb_frame1.size(),
+					"image/gif", def_opt, out, &err) == -EFBIG);
+
+	std::vector<uint8_t> bomb_canvas = make_gif_bytes(8, 8, 2u);
+	CHECK(bomb_canvas.size() >= 10u);
+	bomb_canvas[6] = static_cast<uint8_t>(9000u & 0xFFu);
+	bomb_canvas[7] = static_cast<uint8_t>((9000u >> 8) & 0xFFu);
+	bomb_canvas[8] = static_cast<uint8_t>(9000u & 0xFFu);
+	bomb_canvas[9] = static_cast<uint8_t>((9000u >> 8) & 0xFFu);
+	CHECK(vision_decode_video_bytes(bomb_canvas.data(), bomb_canvas.size(),
+					"image/gif", def_opt, out, &err) == -EFBIG);
+
+	/* (b) Aggregate kMaxRequestDecodedPixels (64 MP) budget enforcement -> -EFBIG */
+	const std::vector<uint8_t> big_gif = make_gif_bytes(2048, 2048, 17u);
+	CHECK(!big_gif.empty());
+	VideoLoadOptions budget_opt;
+	budget_opt.fps           = 30.0;
+	budget_opt.min_frames    = 17u;
+	budget_opt.max_frames    = 17u;
+	budget_opt.max_frame_dim = 4096u;
+	CHECK(vision_decode_video_bytes(big_gif.data(), big_gif.size(),
+					"image/gif", budget_opt, out, &err) == -EFBIG);
 }
 
 } /* namespace */
@@ -589,7 +806,8 @@ int main()
 
 	test_mp4_decode_and_uri(mp4_path);
 	test_gif_decode_and_uri(gif_path);
-	test_errors_and_security(mp4_path);
+	test_rotated_extensionless_and_codecs(root, mp4_path, gif_path);
+	test_errors_and_security(root, mp4_path);
 
 	const size_t temps_after = count_cinder_vid_temps();
 	CHECK(temps_after == temps_before);

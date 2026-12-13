@@ -14,10 +14,12 @@
 #import <ImageIO/ImageIO.h>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -612,6 +614,18 @@ inline void put_le32(uint8_t *p, uint32_t v)
 	p[3] = static_cast<uint8_t>(v >> 24);
 }
 
+struct FdGuard {
+	int fd = -1;
+	explicit FdGuard(int f) : fd(f) {}
+	FdGuard(const FdGuard &) = delete;
+	FdGuard &operator=(const FdGuard &) = delete;
+	~FdGuard()
+	{
+		if (fd >= 0)
+			::close(fd);
+	}
+};
+
 bool ci_prefix(std::string_view s, std::string_view p)
 {
 	if (s.size() < p.size())
@@ -620,6 +634,27 @@ bool ci_prefix(std::string_view s, std::string_view p)
 		if (std::tolower(static_cast<unsigned char>(s[i])) != p[i])
 			return false;
 	return true;
+}
+
+size_t find_ci_substr(std::string_view hay, std::string_view needle)
+{
+	if (needle.empty())
+		return 0u;
+	if (hay.size() < needle.size())
+		return std::string_view::npos;
+	for (size_t i = 0u; i + needle.size() <= hay.size(); ++i) {
+		bool match = true;
+		for (size_t j = 0u; j < needle.size(); ++j) {
+			if (std::tolower(static_cast<unsigned char>(hay[i + j])) !=
+			    std::tolower(static_cast<unsigned char>(needle[j]))) {
+				match = false;
+				break;
+			}
+		}
+		if (match)
+			return i;
+	}
+	return std::string_view::npos;
 }
 
 std::string mime_from_path(const std::string &path)
@@ -823,16 +858,24 @@ int vision_load_raw_uri(std::string_view uri, const MediaLoadOptions &opt,
 	out_bytes.clear();
 	out_mime.clear();
 	if (ci_prefix(uri, "data:")) {
-		const size_t comma = uri.find(',');
-		if (comma == std::string_view::npos)
-			return fail(err, "malformed data URI", -EINVAL);
-		std::string_view header = uri.substr(5u, comma - 5u);
+		std::string_view rest = uri.substr(5u);
+		const size_t b64_pos = find_ci_substr(rest, ";base64,");
+		if (b64_pos == std::string_view::npos) {
+			if (rest.find(',') == std::string_view::npos)
+				return fail(err, "malformed data URI", -EINVAL);
+			return fail(err, "data URI must be base64-encoded", -EINVAL);
+		}
+		std::string_view header = rest.substr(0u, b64_pos);
+		for (const char ch : header) {
+			const unsigned char c = static_cast<unsigned char>(ch);
+			if (c <= 0x20u || c == 0x7Fu)
+				return fail(err, "malformed data URI header", -EINVAL);
+		}
 		const size_t semi = header.find(';');
 		std::string_view mime = header.substr(0u, semi);
-		const bool b64 = header.size() >= 7u && ci_prefix(header.substr(header.size() - 7u), ";base64");
-		if (!b64)
+		if (mime.find(',') != std::string_view::npos)
 			return fail(err, "data URI must be base64-encoded", -EINVAL);
-		const int rc = vision_decode_base64(uri.substr(comma + 1u), out_bytes, opt.max_raw_bytes, err);
+		const int rc = vision_decode_base64(rest.substr(b64_pos + 8u), out_bytes, opt.max_raw_bytes, err);
 		if (rc == 0)
 			out_mime.assign(mime.data(), mime.size());
 		return rc;
@@ -855,46 +898,46 @@ int vision_load_raw_file(const std::string &path, size_t max_raw_bytes,
 {
 	out_bytes.clear();
 	out_mime.clear();
-	FILE *f = std::fopen(path.c_str(), "rb");
-	if (!f) {
+	FdGuard fg(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+	if (fg.fd < 0) {
 		const int e = errno ? errno : EIO;
 		return fail(err, "cannot open media file", -e);
 	}
 	struct stat st{};
-	if (fstat(fileno(f), &st) == 0) {
-		if (S_ISDIR(st.st_mode)) {
-			std::fclose(f);
-			return fail(err, "media path is a directory", -EISDIR);
+	if (::fstat(fg.fd, &st) != 0) {
+		const int e = errno ? errno : EIO;
+		return fail(err, "cannot stat media file", -e);
+	}
+	if (S_ISDIR(st.st_mode))
+		return fail(err, "media path is a directory", -EISDIR);
+	if (!S_ISREG(st.st_mode))
+		return fail(err, "media path is not a regular file", -EINVAL);
+	if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > max_raw_bytes)
+		return fail(err, "media file exceeds max_raw_bytes", -EFBIG);
+
+	uint8_t chunk[65536];
+	for (;;) {
+		const size_t rem = max_raw_bytes - out_bytes.size();
+		const size_t want = (rem >= sizeof(chunk)) ? sizeof(chunk) : (rem + 1u);
+		const ssize_t n = ::read(fg.fd, chunk, want);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			out_bytes.clear();
+			const int e = errno ? errno : EIO;
+			return fail(err, "error reading media file", -e);
 		}
-		if (S_ISREG(st.st_mode) && static_cast<uint64_t>(st.st_size) > max_raw_bytes) {
-			std::fclose(f);
+		if (n == 0)
+			break;
+		const size_t got = static_cast<size_t>(n);
+		if (got > rem) {
+			out_bytes.clear();
 			return fail(err, "media file exceeds max_raw_bytes", -EFBIG);
 		}
+		out_bytes.insert(out_bytes.end(), chunk, chunk + got);
 	}
-	uint8_t chunk[65536];
-	int rc = 0;
-	for (;;) {
-		const size_t n = std::fread(chunk, 1u, sizeof(chunk), f);
-		if (n > 0u) {
-			if (out_bytes.size() + n > max_raw_bytes) {
-				out_bytes.clear();
-				rc = fail(err, "media file exceeds max_raw_bytes", -EFBIG);
-				break;
-			}
-			out_bytes.insert(out_bytes.end(), chunk, chunk + n);
-		}
-		if (n < sizeof(chunk)) {
-			if (std::ferror(f)) {
-				out_bytes.clear();
-				rc = fail(err, "error reading media file", -EIO);
-			}
-			break;
-		}
-	}
-	std::fclose(f);
-	if (rc == 0)
-		out_mime = mime_from_path(path);
-	return rc;
+	out_mime = mime_from_path(path);
+	return 0;
 }
 
 int vision_load_media_uri(std::string_view uri, const MediaLoadOptions &opt,
