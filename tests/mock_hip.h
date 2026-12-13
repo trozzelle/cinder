@@ -174,6 +174,7 @@ struct mock_hip_state {
 	 * without clearing memory (like fail_memcpy_after for hipMemcpyAsync).
 	 */
 	int fail_memset_after;
+	int launch_split_qkv;
 };
 
 struct mock_hip_state *mock_hip_get_state(void);

@@ -749,13 +749,16 @@ struct HipLayerWeights {
 	HipMhcWeights hc_ffn;
 
 	/* FullAttention */
+	bool has_fused_qkv = false;
 	HipWeight attn_q;
 	HipWeight attn_k;
 	HipWeight attn_v;
+	HipWeight attn_qkv_full;
 	HipWeight attn_output;
 	void     *attn_q_bias      = nullptr;
 	void     *attn_k_bias      = nullptr;
 	void     *attn_v_bias      = nullptr;
+	void *attn_qkv_bias = nullptr;
 	void     *attn_output_bias = nullptr;
 	void     *attn_q_norm_w    = nullptr;
 	void     *attn_k_norm_w    = nullptr;
@@ -1635,8 +1638,41 @@ public:
 	int alloc_state_paged(const KvPoolConfig &cfg) override
 	{
 		const int rc = state_coord_.alloc_state_paged(cfg, *this);
-		if (rc == 0)
+		if (rc == 0) {
 			slot_mrope_delta_.assign(max_slots(), 0);
+			if (!experts_only_ && cfg_.rope_scaling.type == RopeScalingType::LongRope &&
+			    !cfg_.uses_mla() && !cfg_.is_inkling2() && cfg_.encoder.use_rope &&
+			    (has_any_full_ ||
+			     (mtp_.loaded && mtp_.layer.kind == LayerKind::FullAttention))) {
+				const uint32_t rdim =
+					(cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
+				if (rdim >= 2u) {
+					std::vector<float> inv_freq;
+					const int rrc = compute_rope_inv_freq(
+						rdim, cfg_.rope_theta, cfg_.rope_scaling, inv_freq,
+						rope_mscale_, cfg.max_seq_len);
+					if (rrc != 0)
+						return rrc;
+					if (d_rope_inv_freq_) {
+						int urc = memcpy_async(
+							d_rope_inv_freq_, inv_freq.data(),
+							inv_freq.size() * sizeof(float),
+							kHipMemcpyHostToDevice);
+						if (urc == 0)
+							urc = sync();
+						if (urc != 0)
+							return urc;
+					} else {
+						const int urc = upload_raw_dev_rc(
+							inv_freq.data(),
+							inv_freq.size() * sizeof(float),
+							d_rope_inv_freq_);
+						if (urc != 0)
+							return urc;
+					}
+				}
+			}
+		}
 		return rc;
 	}
 
@@ -2489,9 +2525,15 @@ public:
 	/* Encoder (bidirectional / embedding) execution                       */
 	/* ------------------------------------------------------------------ */
 
-	bool enc_gu_wanted() const
+	bool needs_fused_gate_up_buf() const
 	{
-		return !experts_only_ && cfg_.is_bidirectional() && enc_fused_gate_up_;
+		return !experts_only_ && any_fused_gate_up_ &&
+		       ((max_d_ff_ > 0u) ? max_d_ff_ : cfg_.d_ff) > 0u;
+	}
+	bool needs_fused_qkv_buf() const
+	{
+		return !experts_only_ && any_fused_qkv_ && cfg_.n_heads > 0u &&
+		       cfg_.n_kv_heads > 0u && cfg_.head_dim > 0u;
 	}
 	bool enc_type_ids_wanted() const
 	{
@@ -4926,6 +4968,7 @@ private:
 			return qrc;
 		static const KernelSpec kSpecs[] = {
 			{"split_q_gate", &HipBackend::fn_split_q_},
+			{"split_qkv_rows", &HipBackend::fn_split_qkv_},
 			{"rope_apply", &HipBackend::fn_rope_},
 			{"rope_apply_batched", &HipBackend::fn_rope_batched_},
 			{"kv_cache_write", &HipBackend::fn_kv_write_},
@@ -5828,13 +5871,16 @@ private:
 		release_weight(lw.attn_q);
 		release_weight(lw.attn_k);
 		release_weight(lw.attn_v);
+		release_weight(lw.attn_qkv_full);
 		release_weight(lw.attn_output);
 		free_dev(lw.attn_q_bias);
 		free_dev(lw.attn_k_bias);
 		free_dev(lw.attn_v_bias);
+		free_dev(lw.attn_qkv_bias);
 		free_dev(lw.attn_output_bias);
 		free_dev(lw.attn_q_norm_w);
 		free_dev(lw.attn_k_norm_w);
+		lw.has_fused_qkv = false;
 		release_weight(lw.idx_q);
 		release_weight(lw.idx_k);
 		free_dev(lw.idx_q_norm_w);
@@ -5923,7 +5969,8 @@ private:
 		position_rows_ = 0u;
 		type_rows_ = 0u;
 		enc_embed_extras_ = false;
-		enc_fused_gate_up_ = false;
+		any_fused_gate_up_ = false;
+		any_fused_qkv_ = false;
 		release_mhc(hc_head_);
 		free_dev(mla_inv_freq_buf_);
 		free_dev(d_rope_inv_freq_);
@@ -6517,6 +6564,7 @@ private:
 		free_dev(x_norm_buf_);
 		free_dev(proj_buf_);
 		free_dev(h_nextn_buf_);
+		free_dev(fused_qkv_buf_);
 		free_dev(q_raw_buf_);
 		free_dev(q_buf_);
 		free_dev(gate_buf_);
@@ -6716,7 +6764,8 @@ private:
 		    dsa_scores_max_blk_ >= need_dsa_blk &&
 		    (kda_raw_buf_ != nullptr || !kda_scratch_wanted()) &&
 		    (moe_lim_x_buf_ != nullptr || !moe_limit_scratch_wanted()) &&
-		    (enc_gu_buf_ != nullptr || !enc_gu_wanted()) &&
+		    (enc_gu_buf_ != nullptr || !needs_fused_gate_up_buf()) &&
+		    (fused_qkv_buf_ != nullptr || !needs_fused_qkv_buf()) &&
 		    (enc_type_ids_buf_ != nullptr || !enc_type_ids_wanted()))
 			return 0;
 
@@ -6757,10 +6806,16 @@ private:
 				goto oom;
 		}
 
-		if (enc_gu_wanted()) {
+		if (needs_fused_gate_up_buf()) {
 			enc_gu_buf_ =
 				alloc_dev(static_cast<size_t>(cap) * 2u * d_ff * sizeof(float));
 			if (!enc_gu_buf_)
+				goto oom;
+		}
+		if (needs_fused_qkv_buf()) {
+			fused_qkv_buf_ = alloc_dev(static_cast<size_t>(cap) *
+			                           (q_dim + 2u * kv_dim) * sizeof(float));
+			if (!fused_qkv_buf_)
 				goto oom;
 		}
 		if (enc_type_ids_wanted()) {
@@ -7487,24 +7542,44 @@ private:
 		} else if (m.kind == LayerKind::FullAttention) {
 			lw.has_output_gate = m.full_attn.has_output_gate;
 			if (m.full_attn.qkv) {
-				/* Fused Wqkv / bias (ModernBERT): split into the Q, K and V projections. */
-				const uint32_t qd = cfg_.n_heads * cfg_.head_dim;
-				const uint32_t kvd = cfg_.n_kv_heads * cfg_.head_dim;
-				const uint32_t rows[3] = {qd, kvd, kvd};
-				HipWeight *const outs[3] = {&lw.attn_q, &lw.attn_k, &lw.attn_v};
-				if ((rc = upload_matrix_row_ranges(*m.full_attn.qkv, rows, 3u,
-				                                   outs)) != 0 ||
-				    (rc = upload_matrix_weight(*m.full_attn.output,
-				                               lw.attn_output)) != 0)
-					return rc;
-				if (m.full_attn.qkv_bias) {
-					const size_t counts[3] = {qd, kvd, kvd};
-					void **const bias_outs[3] = {
-						&lw.attn_q_bias, &lw.attn_k_bias, &lw.attn_v_bias};
-					if ((rc = upload_f32_split_ranges(m.full_attn.qkv_bias,
-					                                  counts, 3u, bias_outs)) !=
-					    0)
+				if (cfg_.is_bidirectional()) {
+					/* Fused Wqkv / bias (ModernBERT): split into the Q, K and V projections. */
+					const uint32_t qd = cfg_.n_heads * cfg_.head_dim;
+					const uint32_t kvd = cfg_.n_kv_heads * cfg_.head_dim;
+					const uint32_t rows[3] = {qd, kvd, kvd};
+					HipWeight *const outs[3] = {&lw.attn_q, &lw.attn_k,
+					                            &lw.attn_v};
+					if ((rc = upload_matrix_row_ranges(*m.full_attn.qkv, rows,
+					                                   3u, outs)) != 0 ||
+					    (rc = upload_matrix_weight(*m.full_attn.output,
+					                               lw.attn_output)) != 0)
 						return rc;
+					if (m.full_attn.qkv_bias) {
+						const size_t counts[3] = {qd, kvd, kvd};
+						void **const bias_outs[3] = {&lw.attn_q_bias,
+						                             &lw.attn_k_bias,
+						                             &lw.attn_v_bias};
+						if ((rc = upload_f32_split_ranges(
+							     m.full_attn.qkv_bias, counts, 3u,
+							     bias_outs)) != 0)
+							return rc;
+					}
+				} else {
+					/* Causal decoder fused QKV (Phi-3 / Phi-4): keep fused weight & split activation rows. */
+					if ((rc = upload_matrix_weight(*m.full_attn.qkv,
+					                               lw.attn_qkv_full)) != 0 ||
+					    (rc = upload_matrix_weight(*m.full_attn.output,
+					                               lw.attn_output)) != 0)
+						return rc;
+					if (m.full_attn.qkv_bias &&
+					    (rc = upload_f32_tensor(
+						     m.full_attn.qkv_bias,
+						     static_cast<size_t>(
+							     m.full_attn.qkv_bias->nelements()),
+						     lw.attn_qkv_bias)) != 0)
+						return rc;
+					lw.has_fused_qkv = true;
+					any_fused_qkv_ = true;
 				}
 			} else if ((rc = upload_matrix_weight(*m.full_attn.q, lw.attn_q)) != 0 ||
 			           (rc = upload_matrix_weight(*m.full_attn.k, lw.attn_k)) != 0 ||
@@ -7598,7 +7673,7 @@ private:
 			if (fm.gate_up_bias &&
 			    (rc = upload_f32_tensor(fm.gate_up_bias, 0u, lw.ffn_gate_up_bias)) != 0)
 				return rc;
-			enc_fused_gate_up_ = true;
+			any_fused_gate_up_ = true;
 		} else {
 			if (fm.gate && (rc = upload_matrix_weight(*fm.gate, lw.ffn_gate)) != 0)
 				return rc;
@@ -8052,15 +8127,41 @@ private:
 		const uint32_t nkvh = cfg_.n_kv_heads;
 		const uint32_t hd   = cfg_.head_dim;
 
-		int rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_q, lw.attn_q_bias, q_raw_buf_);
-		if (rc != 0)
-			return rc;
-		rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_k, lw.attn_k_bias, k_buf_);
-		if (rc != 0)
-			return rc;
-		rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_v, lw.attn_v_bias, v_buf_);
-		if (rc != 0)
-			return rc;
+		int rc = 0;
+		if (lw.has_fused_qkv) {
+			if (!fused_qkv_buf_)
+				return -EINVAL;
+			const uint32_t q_dim = nh * hd;
+			const uint32_t kv_dim = nkvh * hd;
+			rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_qkv_full,
+			                   lw.attn_qkv_bias, fused_qkv_buf_);
+			if (rc != 0)
+				return rc;
+			const uint64_t total = static_cast<uint64_t>(n_tokens) *
+			                       (static_cast<uint64_t>(q_dim) +
+			                        2ull * static_cast<uint64_t>(kv_dim));
+			if (total > 0u) {
+				const unsigned int grid_x =
+					static_cast<unsigned int>((total + 255ull) / 256ull);
+				rc = launch(fn_split_qkv_, grid_x, 1u, 256u, 0u, fused_qkv_buf_,
+				            q_raw_buf_, k_buf_, v_buf_, n_tokens, q_dim, kv_dim);
+				if (rc != 0)
+					return rc;
+			}
+		} else {
+			rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_q, lw.attn_q_bias,
+			                   q_raw_buf_);
+			if (rc != 0)
+				return rc;
+			rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_k, lw.attn_k_bias,
+			                   k_buf_);
+			if (rc != 0)
+				return rc;
+			rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_v, lw.attn_v_bias,
+			                   v_buf_);
+			if (rc != 0)
+				return rc;
+		}
 
 		void *q_active = q_raw_buf_;
 		if (lw.has_output_gate) {
@@ -9618,11 +9719,34 @@ private:
 
 	int run_dense_swiglu_body(const HipLayerWeights &lw, uint32_t n_tokens, void *out_buf) const
 	{
-		const uint32_t d_ff = lw.ffn_gate.R;
-		const uint32_t n_ff = n_tokens * d_ff;
+		const uint32_t d_ff =
+			lw.ffn_gate_up.valid() ? (lw.ffn_gate_up.R / 2u) : lw.ffn_gate.R;
+		const uint64_t n_ff64 = static_cast<uint64_t>(n_tokens) * d_ff;
+		const uint32_t n_ff = static_cast<uint32_t>(n_ff64);
+		if (lw.ffn_gate_up.valid()) {
+			if (!enc_gu_buf_)
+				return -EINVAL;
+			int rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_gate_up,
+			                       lw.ffn_gate_up_bias, enc_gu_buf_);
+			if (rc != 0)
+				return rc;
+			if (n_ff64 > 0u) {
+				const uint32_t mode =
+					(cfg_.ffn_act == FfnActivation::GeGluTanh) ? 1u : 2u;
+				rc = launch(fn_enc_geglu_,
+				            static_cast<unsigned int>((n_ff64 + 255ull) / 256ull),
+				            1u, 256u, 0u, enc_gu_buf_, enc_gu_buf_, ffn_gate_buf_,
+				            n_tokens, d_ff, /*fused=*/1u, mode);
+				if (rc != 0)
+					return rc;
+			}
+			return launch_matmul(ffn_gate_buf_, n_tokens, lw.ffn_down, lw.ffn_down_bias,
+			                     out_buf);
+		}
+
 		int rc = -ENOTSUP;
 		const bool geglu = cfg_.ffn_act == FfnActivation::GeGluTanh;
-		if (cfg_.swiglu_limit <= 0.0f && n_ff > 0u && !geglu) {
+		if (cfg_.swiglu_limit <= 0.0f && n_ff > 0u && !geglu && !lw.ffn_up_bias) {
 			rc = quant_registry_.launch_gate_up_swiglu(
 				quant_launch_ctx(), x_norm_buf_, n_tokens, lw.ffn_gate, lw.ffn_up, ffn_gate_buf_);
 		}
@@ -9630,7 +9754,8 @@ private:
 			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_gate, nullptr, ffn_gate_buf_);
 			if (rc != 0)
 				return rc;
-			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_up, nullptr, ffn_up_buf_);
+			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_up, lw.ffn_up_bias,
+			                   ffn_up_buf_);
 			if (rc != 0)
 				return rc;
 
@@ -9652,7 +9777,8 @@ private:
 			return rc;
 		}
 
-		return launch_matmul(ffn_gate_buf_, n_tokens, lw.ffn_down, nullptr, out_buf);
+		return launch_matmul(ffn_gate_buf_, n_tokens, lw.ffn_down, lw.ffn_down_bias,
+		                     out_buf);
 	}
 
 	int launch_moe_router_topk(const HipLayerWeights &lw, uint32_t n_tokens) const
@@ -10953,8 +11079,10 @@ private:
 	hipFunction_t fn_enc_attn_ = nullptr;
 	bool enc_embed_extras_ =
 		false; /* position / token-type / embedding-norm / embed_scale stage present */
-	bool enc_fused_gate_up_ = false;
+	bool any_fused_gate_up_ = false;
+	bool any_fused_qkv_ = false;
 	hipFunction_t fn_split_q_           = nullptr;
+	hipFunction_t fn_split_qkv_ = nullptr;
 	hipFunction_t fn_rope_              = nullptr;
 	hipFunction_t fn_kv_write_          = nullptr;
 	hipFunction_t fn_gqa_attn_          = nullptr;
@@ -11148,6 +11276,7 @@ private:
 	void *x_norm_buf_          = nullptr;
 	void *proj_buf_            = nullptr;
 	void *h_nextn_buf_         = nullptr;
+	void *fused_qkv_buf_ = nullptr;
 	void *q_raw_buf_           = nullptr;
 	void *q_buf_               = nullptr;
 	void *gate_buf_            = nullptr;
