@@ -43,7 +43,7 @@ inline constexpr float kMaxRepeatPenalty = 10.0f;
 inline constexpr int32_t kMaxRepeatWindow = 4096;
 inline constexpr float kMaxDryMultiplier = 10.0f;
 inline constexpr float kMaxDryBase = 10.0f;
-inline constexpr uint32_t kMaxDryAllowedLength = 1024u;
+inline constexpr uint32_t kMaxDryAllowedLength = 256u;
 inline constexpr size_t kMaxDryBreakers = 64u;
 inline constexpr size_t kMaxDryBreakerBytes = 64u;
 inline constexpr float kMaxXtcThreshold = 0.5f;
@@ -116,8 +116,9 @@ inline SamplingFilters sampling_filters_from_options(const EngineOptions &opts)
 int validate_sampling_penalties(const SamplingPenalties &p, uint32_t vocab_size, std::string *err);
 
 /*
- * Returns 0 when filter parameters (temperature, top_p, min_p, typical_p, xtc_probability, xtc_threshold)
+ * Returns 0 when extended filter parameters (min_p, typical_p, xtc_probability, xtc_threshold)
  * are finite and within range, otherwise -EINVAL with a field-named message in *err.
+ * (temperature and top_p keep their hardened greedy/no-op fallbacks in build_filtered_probs.)
  */
 int validate_sampling_filters(const SamplingFilters &f, std::string *err);
 
@@ -280,9 +281,9 @@ inline void build_filtered_probs(const float *logits, uint32_t vocab_size, const
 			shifts.reserve(keep);
 			for (size_t i = 0; i < keep; i++) {
 				const double p = static_cast<double>(cand[i].first) * inv_cur;
-				const double dist =
-					(p > 0.0) ? std::fabs(-std::log(p) - entropy)
-					          : std::numeric_limits<double>::infinity();
+				double dist = std::numeric_limits<double>::infinity();
+				if (p > 0.0)
+					dist = std::fabs(-std::log(p) - entropy);
 				shifts.emplace_back(dist, i);
 			}
 			std::sort(shifts.begin(), shifts.end(), [&](const auto &a, const auto &b) {
@@ -335,8 +336,8 @@ inline void build_filtered_probs(const float *logits, uint32_t vocab_size, const
 		keep = new_keep;
 	}
 
-	/* XTC (Exclude Top Choices): with probability xtc_probability, drop all tokens >= xtc_threshold
-	 * except the lowest-probability qualifying token when at least 2 tokens qualify. */
+	/* XTC (Exclude Top Choices): with probability xtc_probability, drop all positive-probability
+	 * tokens >= xtc_threshold except the lowest-probability qualifying token when at least 2 qualify. */
 	if (rng && f.has_xtc() && keep > 1u) {
 		std::sort(cand.begin(), cand.begin() + static_cast<ptrdiff_t>(keep), desc_prob);
 		double cur_sum = 0.0;
@@ -345,7 +346,7 @@ inline void build_filtered_probs(const float *logits, uint32_t vocab_size, const
 		if (cur_sum > 0.0 && std::isfinite(cur_sum)) {
 			const double thresh_mass = static_cast<double>(f.xtc_threshold) * cur_sum;
 			size_t n_above = 0u;
-			while (n_above < keep &&
+			while (n_above < keep && cand[n_above].first > 0.0f &&
 			       static_cast<double>(cand[n_above].first) >= thresh_mass)
 				n_above++;
 			if (n_above >= 2u) {
@@ -365,7 +366,7 @@ inline void build_filtered_probs(const float *logits, uint32_t vocab_size, const
 		norm_sum += static_cast<double>(cand[i].first);
 
 	if (!(norm_sum > 0.0) || !std::isfinite(norm_sum)) {
-		probs[cand[0].second] = 1.0f;
+		probs[static_cast<size_t>(argmax_token(logits, vocab_size))] = 1.0f;
 		return;
 	}
 

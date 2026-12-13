@@ -112,6 +112,8 @@ void print_usage(const char *prog)
 		"(default: 2)\n"
 		"  --dry-penalty-last-n <N>    DRY lookback window (-1 = up to 4096, 0 = off, "
 		"default: -1)\n"
+		"  --dry-sequence-breaker <s>  Repeatable DRY sequence breaker string (default: "
+		"\\n : \" *)\n"
 		"  --seed <N>                  RNG seed (default: 42)\n"
 		"  --prefix-cache-slots <N>    Max prefix cache entries (0 disables, default: 0)\n"
 		"  --prefix-cache-mb <M>       Prefix cache host RAM cap in MiB (default: 4096)\n"

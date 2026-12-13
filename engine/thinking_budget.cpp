@@ -232,7 +232,8 @@ bool ThinkingBudgetConstraint::accept_token(int32_t token_id)
 				    state_.think_tokens >=
 				            static_cast<uint32_t>(cfg_.max_thinking_tokens)) {
 					state_.match_idx = 0u;
-					state_.close_idx = 0u;
+					state_.close_idx =
+						1u; /* close_think_ids[0] was just accepted */
 					state_.phase = Phase::ForcingClose;
 					state_.forced_close = true;
 				}

@@ -168,10 +168,9 @@ void apply_sampling_penalties_and_bias(float *logits, uint32_t vocab_size,
 	/* 1. Repeat penalty (Keskar et al. / llama.cpp sign-aware scaling) */
 	if (p.has_repeat() && recent_tokens && !recent_tokens->empty()) {
 		const size_t total = recent_tokens->size();
-		const size_t win =
-			(p.repeat_last_n < 0)
-		                ? std::min<size_t>(total, static_cast<size_t>(kMaxRepeatWindow))
-		                : std::min<size_t>(total, static_cast<size_t>(p.repeat_last_n));
+		size_t win = std::min<size_t>(total, static_cast<size_t>(kMaxRepeatWindow));
+		if (p.repeat_last_n >= 0)
+			win = std::min<size_t>(total, static_cast<size_t>(p.repeat_last_n));
 		const size_t start = total - win;
 		std::unordered_set<int32_t> seen;
 		seen.reserve(win);
@@ -205,11 +204,9 @@ void apply_sampling_penalties_and_bias(float *logits, uint32_t vocab_size,
 	if (p.has_dry() && recent_tokens &&
 	    recent_tokens->size() >= static_cast<size_t>(p.dry_allowed_length)) {
 		const size_t total = recent_tokens->size();
-		const size_t win =
-			(p.dry_penalty_last_n < 0)
-		                ? std::min<size_t>(total, static_cast<size_t>(kMaxRepeatWindow))
-		                : std::min<size_t>(total,
-		                                   static_cast<size_t>(p.dry_penalty_last_n));
+		size_t win = std::min<size_t>(total, static_cast<size_t>(kMaxRepeatWindow));
+		if (p.dry_penalty_last_n >= 0)
+			win = std::min<size_t>(total, static_cast<size_t>(p.dry_penalty_last_n));
 		if (win >= static_cast<size_t>(p.dry_allowed_length)) {
 			const size_t scan_start = total - win;
 			const int32_t last_tok = (*recent_tokens)[total - 1u];
@@ -249,13 +246,28 @@ void apply_sampling_penalties_and_bias(float *logits, uint32_t vocab_size,
 				for (const auto &[next_tok, match_len] : max_match_for_next) {
 					if (!std::isfinite(logits[next_tok]))
 						continue;
-					const double exponent = static_cast<double>(
+					const double raw_exp = static_cast<double>(
 						match_len - p.dry_allowed_length);
-					const double penalty =
-						static_cast<double>(p.dry_multiplier) *
-						std::pow(static_cast<double>(p.dry_base), exponent);
-					if (std::isfinite(penalty))
-						logits[next_tok] -= static_cast<float>(penalty);
+					double penalty = static_cast<double>(p.dry_multiplier);
+					if (p.dry_base > 1.0f && raw_exp > 0.0) {
+						const double max_exp =
+							69.0 /
+							std::log(static_cast<double>(p.dry_base));
+						const double eff_exp = std::min(raw_exp, max_exp);
+						penalty *= std::pow(static_cast<double>(p.dry_base),
+						                    eff_exp);
+					}
+					/* Keep penalized logits finite so only TokenConstraint produces -inf. */
+					constexpr double kMaxDryPenalty = 1e30;
+					if (!std::isfinite(penalty) || penalty > kMaxDryPenalty)
+						penalty = kMaxDryPenalty;
+					const float next_val =
+						logits[next_tok] - static_cast<float>(penalty);
+					if (std::isfinite(next_val))
+						logits[next_tok] = next_val;
+					else
+						logits[next_tok] =
+							-static_cast<float>(kMaxDryPenalty);
 				}
 			}
 		}

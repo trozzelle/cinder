@@ -677,9 +677,9 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	if (arg == "--dry-allowed-length") {
 		const char *v = require_arg("--dry-allowed-length");
 		if (!v || !parse_u32(v, opts.dry_allowed_length) || opts.dry_allowed_length < 1u ||
-		    opts.dry_allowed_length > 1024u) {
+		    opts.dry_allowed_length > 256u) {
 			std::fprintf(stderr,
-			             "Error: invalid --dry-allowed-length (must be in 1..1024)\n");
+			             "Error: invalid --dry-allowed-length (must be in 1..256)\n");
 			return -1;
 		}
 		return 1;

@@ -1084,6 +1084,9 @@ struct DualGpuEngine::ExecState {
 				     uint32_t n_rows,
 				     float *logits_out,
 				     std::string *err);
+	std::vector<std::string> cached_dry_breakers_;
+	std::unordered_set<int32_t> cached_dry_breaker_ids_;
+	bool has_cached_dry_breakers_ = false;
 };
 
 struct DualGpuEngine::ExecState::SlotCtx {
@@ -2506,9 +2509,16 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 				item.on_done(-EINVAL, err_stats, samp_err);
 			continue;
 		}
-		if (pen.has_dry())
-			pen.dry_breaker_ids =
-				build_dry_breaker_ids(eng_.tok_, pen.dry_sequence_breakers);
+		if (pen.has_dry()) {
+			if (!has_cached_dry_breakers_ ||
+			    cached_dry_breakers_ != pen.dry_sequence_breakers) {
+				cached_dry_breakers_ = pen.dry_sequence_breakers;
+				cached_dry_breaker_ids_ =
+					build_dry_breaker_ids(eng_.tok_, cached_dry_breakers_);
+				has_cached_dry_breakers_ = true;
+			}
+			pen.dry_breaker_ids = cached_dry_breaker_ids_;
+		}
 		/* Penalties, bias, XTC, logprobs and scope tracing are exact only on the row a token is sampled from: no solo speculation. */
 		const bool scope_active = (item.req.scope_plan && item.req.scope_plan->active()) ||
 					  static_cast<bool>(item.on_scope_token);

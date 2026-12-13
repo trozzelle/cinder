@@ -433,7 +433,100 @@ void test_thinking_budget_constraint()
 		for (uint32_t i = 0u; i < V; i++)
 			CHECK(std::isfinite(logits[i]));
 	}
+
+	/* 5. Multi-token partial close-tag recovery: {2, 3}, emit 2 then 2 hitting budget=1 -> forces 3 (not 2). */
+	{
+		ThinkingBudgetConfig cfg;
+		cfg.max_thinking_tokens = 1;
+		cfg.prompt_prefilled_think = true;
+		cfg.open_think_ids = {1};
+		cfg.close_think_ids = {2, 3};
+		ThinkingBudgetConstraint c(cfg);
+
+		CHECK(c.accept_token(2)); /* partial close match */
+		CHECK(c.accept_token(
+			2)); /* mismatch on index 1 counts first 2 as think token, hits budget=1, keeps second 2 as close[0] */
+		CHECK(c.forced_close_triggered());
+		std::vector<float> logits(V, 1.0f);
+		c.mask_logits(logits.data(), V);
+		CHECK(std::isfinite(logits[3]));
+		CHECK(std::isinf(logits[2]) && logits[2] < 0.0f);
+		CHECK(c.accept_token(3));
+		logits.assign(V, 1.0f);
+		c.mask_logits(logits.data(), V);
+		CHECK(std::isfinite(logits[6]));
+	}
+
+	/* 6. Strict guard preserves <think> if it is the only finite logit. */
+	{
+		ThinkingBudgetConfig cfg;
+		cfg.max_thinking_tokens = 0;
+		cfg.strict_thinking = true;
+		cfg.open_think_ids = {1};
+		cfg.close_think_ids = {2};
+		ThinkingBudgetConstraint c(cfg);
+		const float neg_inf = -std::numeric_limits<float>::infinity();
+		std::vector<float> logits(V, neg_inf);
+		logits[1] = 2.0f;
+		c.mask_logits(logits.data(), V);
+		CHECK(std::isfinite(logits[1]));
+	}
 	std::printf("[PASS] thinking_budget_constraint\n");
+}
+
+void test_round1_regressions()
+{
+	/* 1. Large DRY match must never overflow float to -inf. */
+	{
+		std::vector<int32_t> recent;
+		for (int rep = 0; rep < 2; rep++) {
+			for (int i = 0; i < 60; i++)
+				recent.push_back(1 + (i % 5));
+			if (rep == 0)
+				recent.push_back(6); /* continuation token */
+		}
+		std::vector<float> logits(8u, 1.0f);
+		SamplingPenalties p;
+		p.dry_multiplier = 10.0f;
+		p.dry_base = 10.0f;
+		p.dry_allowed_length = 2u;
+		p.dry_penalty_last_n = -1;
+		const std::unordered_map<int32_t, uint32_t> empty_counts;
+		apply_sampling_penalties_and_bias(logits.data(),
+		                                  static_cast<uint32_t>(logits.size()), p,
+		                                  empty_counts, &recent);
+		CHECK(std::isfinite(logits[6]));
+		CHECK(logits[6] < -1e6f);
+	}
+
+	/* 2. XTC with threshold == 0.0 and -inf masked tokens must never assign probability to masked tokens. */
+	{
+		const float neg_inf = -std::numeric_limits<float>::infinity();
+		const std::vector<float> logits = {neg_inf, 2.0f, 1.0f, neg_inf, neg_inf};
+		SamplingFilters f;
+		f.temperature = 1.0f;
+		f.top_k = 40u;
+		f.top_p = 1.0f;
+		f.xtc_probability = 1.0f;
+		f.xtc_threshold = 0.0f;
+		std::mt19937_64 rng(7u);
+		std::vector<float> probs;
+		build_filtered_probs(logits.data(), static_cast<uint32_t>(logits.size()), f, probs,
+		                     &rng);
+		CHECK(probs[0] == 0.0f);
+		CHECK(probs[3] == 0.0f);
+		CHECK(probs[4] == 0.0f);
+		CHECK_NEAR(probs[2], 1.0, 1e-6);
+	}
+
+	/* 3. DRY allowed_length > 256 is rejected consistently with kMaxDryAllowedLength. */
+	{
+		SamplingPenalties p;
+		p.dry_allowed_length = 257u;
+		std::string err;
+		CHECK(validate_sampling_penalties(p, 100u, &err) == -EINVAL);
+	}
+	std::printf("[PASS] round1_regressions\n");
 }
 
 } /* namespace */
@@ -449,6 +542,7 @@ int main()
 	test_sampling_validation();
 	test_reasoning_effort_mapping();
 	test_thinking_budget_constraint();
+	test_round1_regressions();
 
 	if (g_failures != 0) {
 		std::fprintf(stderr, "test_engine_sampling: %d FAILURE(S)\n", g_failures);
