@@ -11,6 +11,7 @@
 #ifndef CINDER_ENGINE_MODEL_CONFIG_H
 #define CINDER_ENGINE_MODEL_CONFIG_H
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -32,6 +33,12 @@ enum class ArchKind : uint32_t {
 	Glm5Next =
 		8, /* GLM-5.3-Flash: KDA linear attention + DSA sparse NoPE MLA + generalized mHC + noaux_tc MoE (+ MTP) */
 	Mistral = 9, /* Mistral / Ministral / Mixtral (dense, SWA, MoE) */
+	Gemma = 10,  /* Gemma 1 / Gemma 2 / Gemma 3 text (GeGLU, 4-norm, softcap, SWA) */
+};
+
+enum class FfnActivation : uint8_t {
+	SwiGlu = 0,    /* silu(gate) * up (default) */
+	GeGluTanh = 1, /* gelu_tanh(gate) * up (Gemma 1/2/3) */
 };
 
 enum class LayerKind : uint32_t {
@@ -516,6 +523,14 @@ struct ModelConfig {
 	bool     has_qk_norm          = false;
 	bool     has_attn_output_gate = false; /* qwen35/35moe/4exp full-attn gated Q projection */
 	bool     tied_embeddings      = false;
+	/* Gemma 1 / 2 / 3 (and reusable) orthogonal model capabilities */
+	float embed_scale = 1.0f; /* > 0: post-embed_tokens multiplier (sqrt(d_model) for Gemma) */
+	bool has_post_norms = false; /* true: 4-norm block (attn_post_norm + ffn_post_norm) */
+	FfnActivation ffn_act = FfnActivation::SwiGlu;
+	float attn_scale_override =
+		0.0f; /* > 0: replaces 1/sqrt(head_dim), e.g. 1/sqrt(query_pre_attn_scalar) */
+	float attn_logit_softcap = 0.0f;  /* > 0: cap * tanh(score / cap) pre-mask */
+	float final_logit_softcap = 0.0f; /* > 0: cap * tanh(logit / cap) post-lm_head */
 
 	/* Qwen3.5 / Qwen3.6 / Qwen3.8 hybrid Gated DeltaNet fields */
 	uint32_t full_attention_interval = 1;
@@ -699,6 +714,13 @@ struct ModelConfig {
 		if (l < compress_ratios.size())
 			return compress_ratios[l];
 		return 0u;
+	}
+
+	float effective_attn_scale() const
+	{
+		if (attn_scale_override > 0.0f)
+			return attn_scale_override;
+		return (head_dim > 0u) ? (1.0f / std::sqrt(static_cast<float>(head_dim))) : 1.0f;
 	}
 };
 

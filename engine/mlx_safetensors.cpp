@@ -598,8 +598,10 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 				set_err(err, "RMSNorm byte size overflow on '" + raw_name + "'");
 				return -EINVAL;
 			}
-			rec.transform    = has_mlx_quant ? TransformKind::CastF32
-							 : TransformKind::NormAddOneF32;
+			const bool mlx_prebaked_plus_one =
+				has_mlx_quant && (cfg.arch != ArchKind::Gemma);
+			rec.transform = mlx_prebaked_plus_one ? TransformKind::CastF32
+			                                      : TransformKind::NormAddOneF32;
 			rec.view.format  = WeightFormat::GgmlBlock;
 			rec.view.type    = GgmlType::F32;
 			rec.view.ndims   = 1u;

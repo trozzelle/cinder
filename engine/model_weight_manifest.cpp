@@ -578,14 +578,41 @@ int resolve_layer_weights(const ModelStore &store,
 		lw.attn_norm = anorm;
 	}
 	if (!lw.hc_ffn.valid) {
-		const TensorView *fnorm = find_tensor_any(store, pfx, {
-			"ffn_norm.weight", "post_attention_norm.weight",
-		});
+		const TensorView *fnorm =
+			cfg.has_post_norms ? store.find_tensor(pfx + "ffn_norm.weight")
+					   : find_tensor_any(store, pfx,
+		                                             {
+								     "ffn_norm.weight",
+								     "post_attention_norm.weight",
+							     });
 		if (!fnorm)
 			return -ENOENT;
 		if (validate_f32_vector_tensor(fnorm, cfg.d_model) != 0)
 			return -EINVAL;
 		lw.ffn_norm = fnorm;
+	}
+	if (cfg.has_post_norms && !lw.hc_attn.valid && !lw.hc_ffn.valid) {
+		const TensorView *apnorm = find_tensor_any(store, pfx,
+		                                           {
+								   "attn_post_norm.weight",
+								   "post_attention_norm.weight",
+							   });
+		if (!apnorm)
+			return -ENOENT;
+		if (validate_f32_vector_tensor(apnorm, cfg.d_model) != 0)
+			return -EINVAL;
+		lw.attn_post_norm = apnorm;
+
+		const TensorView *fpnorm = find_tensor_any(store, pfx,
+		                                           {
+								   "ffn_post_norm.weight",
+								   "post_ffw_norm.weight",
+							   });
+		if (!fpnorm)
+			return -ENOENT;
+		if (validate_f32_vector_tensor(fpnorm, cfg.d_model) != 0)
+			return -EINVAL;
+		lw.ffn_post_norm = fpnorm;
 	}
 
 	/* Optional PLE per-layer weights */
