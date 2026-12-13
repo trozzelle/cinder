@@ -312,6 +312,7 @@ bool parse_mode_name(const std::string &s, bool &is_auto, FitExecMode &m)
 	if (s == "expert-split")                 { m = FitExecMode::ExpertSplit;   return true; }
 	if (s == "speculative")                  { m = FitExecMode::Speculative;   return true; }
 	if (s == "prefill-decode")               { m = FitExecMode::PrefillDecode; return true; }
+	if (s == "prefill-accel")                { m = FitExecMode::PrefillAccel;  return true; }
 	return false;
 }
 
@@ -562,6 +563,7 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--second-gpu", "second_gpu"},
 	{"--hip-vram-budget-gb", "hip_vram_budget_gb"},
 	{"--metal-vram-budget-gb", "metal_vram_budget_gb"},
+	{"--pd-min-prompt-tokens", "pd_min_prompt_tokens"},
 	{"--draft-mode", "draft_mode"},
 	{"--draft-model", "draft_model"},
 	{"--mtp-model", "mtp_model"},
@@ -723,7 +725,7 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 					  "kv_type", "kv_type_k", "kv_type_v", "max_batch_size", "prefix_cache_mb",
 					  "prefix_cache_slots", "prefix_cache_disk", "cache_history_spacing", "split_layer",
 					  "expert_ratio", "first_gpu", "second_gpu",
-					  "prefill_gpu", "decode_gpu", "draft_model", "mtp_model", "draft_mode", "draft_tokens",
+					  "prefill_gpu", "decode_gpu", "pd_min_prompt_tokens", "draft_model", "mtp_model", "draft_mode", "draft_tokens",
 					  "matmul_path", "reasoning_format", "default_enable_thinking", "hip_vram_budget_gb",
 					  "metal_vram_budget_gb", "extra_args", "profiles"},
 					 "[[models]]"))
@@ -765,7 +767,7 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		bool is_auto = false;
 		if (!mv->is_string() || !parse_mode_name(mv->str, is_auto, m.mode)) {
 			return d.fail(mv->line,
-				      "'mode' must be auto, single-cpu, single-metal, single-hip, layer-split, expert-split, speculative or prefill-decode");
+				      "'mode' must be auto, single-cpu, single-metal, single-hip, layer-split, expert-split, speculative, prefill-decode or prefill-accel");
 		}
 		m.mode_auto = is_auto;
 	}
@@ -849,6 +851,10 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			return rc;
 		if (present)
 			m.split_layer = u;
+		if (int rc = get_uint(d, t, "pd_min_prompt_tokens", 0, static_cast<int64_t>(UINT32_MAX), u, present))
+			return rc;
+		if (present)
+			m.pd_min_prompt_tokens = u;
 		if (int rc = get_uint(d, t, "draft_tokens", 1, static_cast<int64_t>(UINT32_MAX), u, present))
 			return rc;
 		if (present)

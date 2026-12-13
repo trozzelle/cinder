@@ -2100,6 +2100,7 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 		if (s == "expert-split")                 { out = cinder::FitExecMode::ExpertSplit; return true; }
 		if (s == "speculative")                  { out = cinder::FitExecMode::Speculative; return true; }
 		if (s == "prefill-decode")               { out = cinder::FitExecMode::PrefillDecode; return true; }
+		if (s == "prefill-accel")                { out = cinder::FitExecMode::PrefillAccel; return true; }
 		return false;
 	};
 

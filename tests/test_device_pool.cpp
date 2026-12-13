@@ -261,6 +261,7 @@ RouterModelConfig make_model(FakeCluster &c, const std::string &id, uint64_t wei
 		else if (mode == "layer-split")    m.mode = FitExecMode::LayerSplit;
 		else if (mode == "expert-split")   m.mode = FitExecMode::ExpertSplit;
 		else if (mode == "prefill-decode") m.mode = FitExecMode::PrefillDecode;
+		else if (mode == "prefill-accel")  m.mode = FitExecMode::PrefillAccel;
 		else CHECK(!"unknown test mode");
 	}
 	m.pin          = pin;
@@ -532,6 +533,30 @@ void test_explicit_split_reservations()
 	CHECK_STR(flag_value(args, "--second-gpu"), "metal");
 	CHECK_STR(flag_value(args, "--expert-ratio"), "0.25");
 
+	e.lease.release();
+
+	/* Explicit prefill-accel reserves full model on Metal + partial [0, K) on R9700 and forwards flags. */
+	{
+		FakeCluster       c_pa;
+		DevicePoolManager pool_pa(c_pa.ops());
+		RouterModelConfig pa = make_model(c_pa, "big-pa", 30 * kGiB, "prefill-accel");
+		pa.prefill_gpu          = FitGpuChoice::Hip;
+		pa.decode_gpu           = FitGpuChoice::Metal;
+		pa.pd_min_prompt_tokens = 512u;
+		init_ok(pool_pa, make_config({pa}));
+		AcquireResult r = pool_pa.acquire("big-pa", 0u);
+		CHECK(r.ok() && r.plan.chosen_mode == FitExecMode::PrefillAccel);
+		CHECK(r.plan.split_layer > 0u && r.plan.split_layer < 32u);
+		PoolStatusSnapshot ps = pool_pa.snapshot();
+		CHECK(slot_of(ps, "big-pa").metal_reserved_bytes >= 30 * kGiB);
+		CHECK(slot_of(ps, "big-pa").hip_reserved_bytes > 0u);
+		std::vector<std::string> pa_args = c_pa.args_of(r.lease.pid());
+		CHECK_STR(flag_value(pa_args, "--mode"), "prefill-accel");
+		CHECK_STR(flag_value(pa_args, "--split-layer"), std::to_string(r.plan.split_layer));
+		CHECK_STR(flag_value(pa_args, "--prefill-gpu"), "hip");
+		CHECK_STR(flag_value(pa_args, "--decode-gpu"), "metal");
+		CHECK_STR(flag_value(pa_args, "--pd-min-prompt-tokens"), "512");
+	}
 	std::printf("  [PASS] explicit split GPUs / split layer / expert ratio: reservations match the launched layout\n");
 }
 

@@ -17505,6 +17505,55 @@ void run_tests(const std::string &mock_lib_path)
 		CHECK(eng.generate(prompt, 2u, st_ok, nullptr, &err) == 0);
 		CHECK(!st_ok.cancelled && st_ok.generated_tokens == 2u);
 	}
+
+	/* 22. PrefillAccel auto-chunk ([0, K) headroom + post-load MoE clamp) & Hip+Hip shared budget */
+	{
+		reset_state();
+		struct Unlink {
+			std::string path;
+			~Unlink() { ::unlink(path.c_str()); }
+		} pa_model{cinder::test_synth::write_cycle_model(7713u, 8u, /*with_mtp=*/false, "hip_mock_pa_sizing")};
+
+		/*
+		 * 22a. Auto-chunk scales above 128 on PrefillAccel(Hip+Cpu) with K=1 (out of 2 layers)
+		 * and post-load grouped-MoE clamp runs after primary_->load_model().
+		 */
+		EngineOptions o{};
+		o.mode                   = ExecMode::PrefillAccel;
+		o.model_path             = pa_model.path;
+		o.prefill_gpu            = GpuChoice::Hip;
+		o.decode_gpu             = GpuChoice::Cpu;
+		o.hip_lib_path           = mock_lib_path;
+		o.hsaco_path             = elf_hsaco.path;
+		o.context_len            = 64u;
+		o.prefill_chunk          = kDefaultPrefillChunk;
+		o.prefill_chunk_explicit = false;
+		o.split_layer            = 1u;
+		o.max_batch_size         = 2u;
+		o.prefix_cache_slots     = 0u;
+		o.pd_min_prompt_tokens   = 0u;
+		o.force_staged           = true;
+		o.matmul_path            = MatmulPath::Auto;
+		o.hip_vram_budget_gb     = 2.0f;
+		std::string err;
+		DualGpuEngine eng;
+		CHECK(eng.init(o, &err) == 0);
+		CHECK(eng.options().prefill_chunk > kDefaultPrefillChunk);
+		/*
+		 * 22b. Same-device Hip+Hip PrefillAccel rejects with a non-empty error when the decode
+		 * side already exhausts the shared HIP VRAM budget (16M KV tokens * 64 B/tok = 1 GiB > 0.9 GB).
+		 */
+		EngineOptions tight = o;
+		tight.decode_gpu         = GpuChoice::Hip;
+		tight.split_layer        = 0u;
+		tight.kv_pool_tokens     = 16000000u;
+		tight.hip_vram_budget_gb = 1.0f;
+		err.clear();
+		DualGpuEngine eng_tight;
+		CHECK(eng_tight.init(tight, &err) == -ENOMEM);
+		CHECK(!err.empty());
+		CHECK(err.find("shared HIP VRAM budget") != std::string::npos);
+	}
 	/* Verify zero VRAM and host leaks on teardown */
 	CHECK(get_state()->active_allocs == 0);
 	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
