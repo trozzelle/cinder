@@ -2378,7 +2378,7 @@ public:
 
 		void *dev_types = nullptr;
 		if (token_type_embd_ && token_type_ids) {
-			if (token_ids_pending_) {
+			if (type_ids_pending_) {
 				rc = sync();
 				if (rc != 0)
 					return rc;
@@ -2388,8 +2388,8 @@ public:
 					  static_cast<size_t>(n_tokens) * sizeof(int32_t), kHipMemcpyHostToDevice);
 			if (rc != 0)
 				return rc;
-			token_ids_pending_ = true;
-			dev_types          = enc_type_ids_buf_;
+			type_ids_pending_ = true;
+			dev_types         = enc_type_ids_buf_;
 		}
 
 		if (position_embd_ || token_type_embd_ || cfg_.encoder.embed_scale != 1.0f) {
@@ -3566,6 +3566,7 @@ public:
 		}
 		stream_dirty_        = false;
 		token_ids_pending_   = false;
+		type_ids_pending_    = false;
 		batch_meta_pending_  = false;
 		block_table_pending_ = false;
 		step_args_pending_   = false;
@@ -6208,6 +6209,7 @@ private:
 		host_moe_weights_.clear();
 		host_steer_buf_.clear();
 		token_ids_pending_   = false;
+		type_ids_pending_    = false;
 		batch_meta_pending_  = false;
 		batch_meta_cached_n_ = 0u;
 		steer_pending_       = false;
@@ -10621,6 +10623,7 @@ private:
 	size_t               wire_f16_cap_      = 0u;
 	size_t               scope_res_cap_     = 0u;
 	mutable bool         token_ids_pending_   = false;
+	mutable bool         type_ids_pending_    = false;
 	mutable bool         batch_meta_pending_  = false;
 	uint32_t             batch_meta_cached_n_ = 0u;
 	uint32_t             host_batch_slots_[kMaxBatchSlots]{};
