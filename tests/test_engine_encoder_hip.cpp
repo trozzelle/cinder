@@ -32,16 +32,17 @@
 
 using namespace cinder;
 
-namespace {
+namespace
+{
 
 int g_failures = 0;
 
-#define CHECK(cond, msg)                                                                         \
-	do {                                                                                     \
-		if (!(cond)) {                                                                   \
-			std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));  \
-			g_failures++;                                                            \
-		}                                                                                \
+#define CHECK(cond, msg)                                                                           \
+	do {                                                                                       \
+		if (!(cond)) {                                                                     \
+			std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));     \
+			g_failures++;                                                              \
+		}                                                                                  \
 	} while (0)
 
 std::string env_or(const char *name, const char *fallback)
@@ -85,18 +86,20 @@ bool write_text(const std::string &path, const std::string &body)
 /* Minimal deterministic F32 safetensors writer */
 struct MiniSafetensorsWriter {
 	struct Entry {
-		std::string           name;
+		std::string name;
 		std::vector<uint64_t> shape;
-		std::vector<float>    vals;
+		std::vector<float> vals;
 	};
 	std::vector<Entry> entries;
 
-	void add_f32(const std::string &name, const std::vector<uint64_t> &shape, const std::vector<float> &vals)
+	void add_f32(const std::string &name, const std::vector<uint64_t> &shape,
+	             const std::vector<float> &vals)
 	{
 		entries.push_back({name, shape, vals});
 	}
 
-	void add_det(const std::string &name, const std::vector<uint64_t> &shape, uint32_t seed, float scale = 0.1f)
+	void add_det(const std::string &name, const std::vector<uint64_t> &shape, uint32_t seed,
+	             float scale = 0.1f)
 	{
 		uint64_t ne = 1u;
 		for (uint64_t d : shape)
@@ -128,7 +131,8 @@ struct MiniSafetensorsWriter {
 					hdr += ",";
 				hdr += std::to_string(e.shape[j]);
 			}
-			hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nb) + "]}";
+			hdr += "],\"data_offsets\":[" + std::to_string(off) + "," +
+			       std::to_string(off + nb) + "]}";
 			off += nb;
 		}
 		hdr += "}";
@@ -140,7 +144,7 @@ struct MiniSafetensorsWriter {
 		f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
 		for (const Entry &e : entries) {
 			f.write(reinterpret_cast<const char *>(e.vals.data()),
-				static_cast<std::streamsize>(e.vals.size() * sizeof(float)));
+			        static_cast<std::streamsize>(e.vals.size() * sizeof(float)));
 		}
 		return static_cast<bool>(f);
 	}
@@ -149,16 +153,18 @@ struct MiniSafetensorsWriter {
 constexpr uint32_t kV = 64u, kD = 32u, kF = 64u, kL = 2u;
 constexpr uint32_t kMaxPos = 256u;
 
-void write_bert_like_dir(const std::string &dir, bool is_roberta, uint32_t D = kD, uint32_t H = 4u, uint32_t F = kF)
+void write_bert_like_dir(const std::string &dir, bool is_roberta, uint32_t D = kD, uint32_t H = 4u,
+                         uint32_t F = kF)
 {
 	const std::string model_type = is_roberta ? "xlm-roberta" : "bert";
-	const std::string arch       = is_roberta ? "XLMRobertaModel" : "BertModel";
-	const uint32_t    pos_rows   = is_roberta ? kMaxPos + 2u : kMaxPos;
-	const std::string pfx        = is_roberta ? "roberta." : "bert.";
-	std::string       cfg        = "{";
+	const std::string arch = is_roberta ? "XLMRobertaModel" : "BertModel";
+	const uint32_t pos_rows = is_roberta ? kMaxPos + 2u : kMaxPos;
+	const std::string pfx = is_roberta ? "roberta." : "bert.";
+	std::string cfg = "{";
 	cfg += "\"model_type\":\"" + model_type + "\",";
 	cfg += "\"architectures\":[\"" + arch + "\"],";
-	cfg += "\"hidden_size\":" + std::to_string(D) + ",\"num_hidden_layers\":2,\"num_attention_heads\":" + std::to_string(H) + ",";
+	cfg += "\"hidden_size\":" + std::to_string(D) +
+	       ",\"num_hidden_layers\":2,\"num_attention_heads\":" + std::to_string(H) + ",";
 	cfg += "\"intermediate_size\":" + std::to_string(F) + ",\"vocab_size\":64,";
 	cfg += "\"max_position_embeddings\":" + std::to_string(pos_rows) + ",";
 	cfg += "\"type_vocab_size\":" + std::string(is_roberta ? "1" : "2") + ",";
@@ -175,7 +181,7 @@ void write_bert_like_dir(const std::string &dir, bool is_roberta, uint32_t D = k
 	w.add_det(pfx + "embeddings.LayerNorm.bias", {D}, 104u, 0.05f);
 	for (uint32_t l = 0; l < kL; l++) {
 		const std::string lp = pfx + "encoder.layer." + std::to_string(l) + ".";
-		const uint32_t    s  = 200u + l * 30u;
+		const uint32_t s = 200u + l * 30u;
 		w.add_det(lp + "attention.self.query.weight", {D, D}, s + 1u);
 		w.add_det(lp + "attention.self.query.bias", {D}, s + 2u, 0.05f);
 		w.add_det(lp + "attention.self.key.weight", {D, D}, s + 3u);
@@ -220,7 +226,7 @@ void write_modernbert_dir(const std::string &dir)
 	w.add_det("model.embeddings.norm.weight", {kD}, 302u, 0.3f);
 	for (uint32_t l = 0; l < kL; l++) {
 		const std::string lp = "model.layers." + std::to_string(l) + ".";
-		const uint32_t    s  = 400u + l * 20u;
+		const uint32_t s = 400u + l * 20u;
 		if (l > 0u)
 			w.add_det(lp + "attn_norm.weight", {kD}, s + 5u, 0.3f);
 		w.add_det(lp + "attn.Wqkv.weight", {3u * kD, kD}, s + 1u);
@@ -266,13 +272,15 @@ void write_embeddinggemma_dir(const std::string &dir)
 	])";
 	CHECK(write_text(dir + "/modules.json", modules), "write modules.json");
 	CHECK(write_text(dir + "/1_Pooling/config.json",
-			 R"({"pooling_mode_mean_tokens": true, "pooling_mode_cls_token": false})"),
+	                 R"({"pooling_mode_mean_tokens": true, "pooling_mode_cls_token": false})"),
 	      "write 1_Pooling/config.json");
-	CHECK(write_text(dir + "/2_Dense/config.json",
-			 R"({"in_features": 32, "out_features": 24, "bias": false, "activation_function": "torch.nn.modules.linear.Identity"})"),
+	CHECK(write_text(
+		      dir + "/2_Dense/config.json",
+		      R"({"in_features": 32, "out_features": 24, "bias": false, "activation_function": "torch.nn.modules.linear.Identity"})"),
 	      "write 2_Dense/config.json");
-	CHECK(write_text(dir + "/3_Dense/config.json",
-			 R"({"in_features": 24, "out_features": 16, "bias": false, "activation_function": "torch.nn.modules.linear.Identity"})"),
+	CHECK(write_text(
+		      dir + "/3_Dense/config.json",
+		      R"({"in_features": 24, "out_features": 16, "bias": false, "activation_function": "torch.nn.modules.linear.Identity"})"),
 	      "write 3_Dense/config.json");
 	MiniSafetensorsWriter d2, d3;
 	d2.add_det("linear.weight", {24u, 32u}, 580u);
@@ -284,7 +292,7 @@ void write_embeddinggemma_dir(const std::string &dir)
 	w.add_det("model.embed_tokens.weight", {kV, kD}, 501u);
 	for (uint32_t l = 0; l < kL; l++) {
 		const std::string lp = "model.layers." + std::to_string(l) + ".";
-		const uint32_t    s  = 510u + l * 20u;
+		const uint32_t s = 510u + l * 20u;
 		w.add_det(lp + "input_layernorm.weight", {kD}, s + 11u, 0.1f);
 		w.add_det(lp + "post_attention_layernorm.weight", {kD}, s + 12u, 0.1f);
 		w.add_det(lp + "pre_feedforward_layernorm.weight", {kD}, s + 13u, 0.1f);
@@ -331,7 +339,7 @@ void write_embeddinggemma_hd256_dir(const std::string &dir)
 	w.add_det("model.embed_tokens.weight", {kV, D}, 701u);
 	for (uint32_t l = 0; l < kL; l++) {
 		const std::string lp = "model.layers." + std::to_string(l) + ".";
-		const uint32_t    s  = 710u + l * 20u;
+		const uint32_t s = 710u + l * 20u;
 		w.add_det(lp + "input_layernorm.weight", {D}, s + 11u, 0.1f);
 		w.add_det(lp + "post_attention_layernorm.weight", {D}, s + 12u, 0.1f);
 		w.add_det(lp + "pre_feedforward_layernorm.weight", {D}, s + 13u, 0.1f);
@@ -374,7 +382,7 @@ void write_headless_qwen3_dir(const std::string &dir)
 	w.add_det("model.embed_tokens.weight", {kV, kD}, 601u);
 	for (uint32_t l = 0; l < kL; l++) {
 		const std::string lp = "model.layers." + std::to_string(l) + ".";
-		const uint32_t    s  = 610u + l * 20u;
+		const uint32_t s = 610u + l * 20u;
 		w.add_det(lp + "input_layernorm.weight", {kD}, s + 11u, 0.3f);
 		w.add_det(lp + "post_attention_layernorm.weight", {kD}, s + 12u, 0.3f);
 		w.add_det(lp + "self_attn.q_proj.weight", {H * HD, kD}, s + 1u);
@@ -393,7 +401,7 @@ void write_headless_qwen3_dir(const std::string &dir)
 
 struct ParityStats {
 	double max_abs_diff = 0.0;
-	double cosine       = 0.0;
+	double cosine = 0.0;
 };
 
 ParityStats compare(const std::vector<float> &a, const std::vector<float> &b)
@@ -401,7 +409,8 @@ ParityStats compare(const std::vector<float> &a, const std::vector<float> &b)
 	ParityStats st{};
 	double dot = 0.0, na = 0.0, nb = 0.0;
 	for (size_t i = 0; i < a.size(); i++) {
-		st.max_abs_diff = std::max(st.max_abs_diff, std::fabs(static_cast<double>(a[i]) - b[i]));
+		st.max_abs_diff =
+			std::max(st.max_abs_diff, std::fabs(static_cast<double>(a[i]) - b[i]));
 		dot += static_cast<double>(a[i]) * b[i];
 		na += static_cast<double>(a[i]) * a[i];
 		nb += static_cast<double>(b[i]) * b[i];
@@ -416,11 +425,12 @@ struct Backends {
 };
 
 bool run_hidden(ComputeBackend &be, const ModelConfig &cfg, const std::vector<int32_t> &tokens,
-		const std::vector<int32_t> &types, bool use_types, std::vector<float> &out, const char *tag)
+                const std::vector<int32_t> &types, bool use_types, std::vector<float> &out,
+                const char *tag)
 {
 	const uint32_t N = static_cast<uint32_t>(tokens.size());
-	const int      erc = use_types ? be.embed_tokens_with_types(tokens.data(), types.data(), N)
-				       : be.embed_tokens(tokens.data(), N);
+	const int erc = use_types ? be.embed_tokens_with_types(tokens.data(), types.data(), N)
+	                          : be.embed_tokens(tokens.data(), N);
 	if (erc != 0) {
 		std::fprintf(stderr, "%s: embed failed rc=%d\n", tag, erc);
 		g_failures++;
@@ -442,9 +452,10 @@ bool run_hidden(ComputeBackend &be, const ModelConfig &cfg, const std::vector<in
 	return true;
 }
 
-void run_model(const char *name, const std::string &dir, bool use_types, bool bidirectional, bool check_dense)
+void run_model(const char *name, const std::string &dir, bool use_types, bool bidirectional,
+               bool check_dense)
 {
-	std::string                 err;
+	std::string err;
 	std::unique_ptr<ModelStore> st;
 	if (open_model_store(dir, st, &err) != 0) {
 		std::fprintf(stderr, "%s: open_model_store failed: %s\n", name, err.c_str());
@@ -470,7 +481,7 @@ void run_model(const char *name, const std::string &dir, bool use_types, bool bi
 	CHECK(hip->set_matmul_path(MatmulPath::Scalar) == 0, "hip scalar matmul path");
 	KvPoolConfig kpc{};
 	kpc.max_seq_len = cfg.max_seq_len;
-	kpc.max_slots   = 1u;
+	kpc.max_slots = 1u;
 	int rc = cpu->load_model(*st, cfg, 0u, cfg.n_layers, true, true);
 	CHECK(rc == 0, "cpu load_model");
 	rc = hip->load_model(*st, cfg, 0u, cfg.n_layers, true, true);
@@ -487,14 +498,16 @@ void run_model(const char *name, const std::string &dir, bool use_types, bool bi
 		return;
 	}
 	if (bidirectional)
-		CHECK(hip->kv_pool_stats().total_blocks == 0u, "bidirectional model owns no KV blocks");
+		CHECK(hip->kv_pool_stats().total_blocks == 0u,
+		      "bidirectional model owns no KV blocks");
 
 	std::vector<float> logits(cfg.vocab_size);
-	CHECK(hip->final_norm_and_lm_head(1u, true, logits.data()) == -ENOTSUP, "headless LM head -> ENOTSUP");
+	CHECK(hip->final_norm_and_lm_head(1u, true, logits.data()) == -ENOTSUP,
+	      "headless LM head -> ENOTSUP");
 
 	if (use_types) {
 		const int32_t tok_one = 3;
-		const int32_t bad_hi  = static_cast<int32_t>(cfg.encoder.type_vocab_size);
+		const int32_t bad_hi = static_cast<int32_t>(cfg.encoder.type_vocab_size);
 		const int32_t bad_neg = -1;
 		CHECK(hip->embed_tokens_with_types(&tok_one, &bad_hi, 1u) == -EINVAL,
 		      "out-of-range type_id >= type_vocab_size -> -EINVAL");
@@ -502,7 +515,8 @@ void run_model(const char *name, const std::string &dir, bool use_types, bool bi
 		      "negative type_id -> -EINVAL");
 		std::vector<int32_t> too_many_toks(kMaxPos + 1u, 3);
 		std::vector<int32_t> too_many_types(kMaxPos + 1u, 0);
-		CHECK(hip->embed_tokens_with_types(too_many_toks.data(), too_many_types.data(), kMaxPos + 1u) == -EINVAL,
+		CHECK(hip->embed_tokens_with_types(too_many_toks.data(), too_many_types.data(),
+		                                   kMaxPos + 1u) == -EINVAL,
 		      "pos_embd_offset + N > position_rows -> -EINVAL");
 	}
 
@@ -514,28 +528,34 @@ void run_model(const char *name, const std::string &dir, bool use_types, bool bi
 		std::vector<int32_t> tokens(N), types(N);
 		for (uint32_t i = 0u; i < N; i++) {
 			tokens[i] = static_cast<int32_t>((i * 7u + 3u) % kV);
-			types[i]  = (cfg.encoder.type_vocab_size > 1u && i >= N / 2u) ? 1 : 0;
+			types[i] = (cfg.encoder.type_vocab_size > 1u && i >= N / 2u) ? 1 : 0;
 		}
 		std::vector<float> ref, got;
 		if (!run_hidden(*cpu, cfg, tokens, types, use_types, ref, "cpu") ||
 		    !run_hidden(*hip, cfg, tokens, types, use_types, got, "hip"))
 			continue;
 		ParityStats ps = compare(ref, got);
-		std::printf("  %-12s N=%-3u max_abs_diff=%.3e cosine=%.8f\n", name, N, ps.max_abs_diff, ps.cosine);
+		std::printf("  %-12s N=%-3u max_abs_diff=%.3e cosine=%.8f\n", name, N,
+		            ps.max_abs_diff, ps.cosine);
 		CHECK(ps.max_abs_diff < 1e-4, "hidden max_abs_diff < 1e-4");
 		CHECK(ps.cosine > 0.9999, "hidden cosine similarity > 0.9999");
 
 		if (check_dense) {
 			std::vector<float> pr, pg, dr, dg;
-			CHECK(encoder_pool_hidden(ref.data(), N, cfg.d_model, EmbedPoolMode::Mean, pr) == 0, "pool cpu");
-			CHECK(encoder_pool_hidden(got.data(), N, cfg.d_model, EmbedPoolMode::Mean, pg) == 0, "pool hip");
+			CHECK(encoder_pool_hidden(ref.data(), N, cfg.d_model, EmbedPoolMode::Mean,
+			                          pr) == 0,
+			      "pool cpu");
+			CHECK(encoder_pool_hidden(got.data(), N, cfg.d_model, EmbedPoolMode::Mean,
+			                          pg) == 0,
+			      "pool hip");
 			CHECK(encoder_apply_st_dense(hw, cfg, pr, dr, &err) == 0, "dense cpu");
 			CHECK(encoder_apply_st_dense(hw, cfg, pg, dg, &err) == 0, "dense hip");
 			encoder_l2_normalize(dr);
 			encoder_l2_normalize(dg);
 			ParityStats pd = compare(dr, dg);
-			std::printf("  %-12s N=%-3u dense-embedding max_abs_diff=%.3e cosine=%.8f\n", name, N,
-				    pd.max_abs_diff, pd.cosine);
+			std::printf(
+				"  %-12s N=%-3u dense-embedding max_abs_diff=%.3e cosine=%.8f\n",
+				name, N, pd.max_abs_diff, pd.cosine);
 			CHECK(pd.max_abs_diff < 1e-4, "dense embedding max_abs_diff < 1e-4");
 			CHECK(pd.cosine > 0.9999, "dense embedding cosine similarity > 0.9999");
 		}
@@ -551,10 +571,12 @@ int main()
 		if (!probe) {
 			const char *req = std::getenv("CINDER_REQUIRE_HIP");
 			if (req && req[0] == '1') {
-				std::fprintf(stderr, "[FAIL] CINDER_REQUIRE_HIP=1 set but no live R9700 HIP device is available\n");
+				std::fprintf(stderr, "[FAIL] CINDER_REQUIRE_HIP=1 set but no live "
+				                     "R9700 HIP device is available\n");
 				return 1;
 			}
-			std::printf("[SKIP] No live R9700 HIP device available (set CINDER_REQUIRE_HIP=1 to fail).\n");
+			std::printf("[SKIP] No live R9700 HIP device available (set "
+			            "CINDER_REQUIRE_HIP=1 to fail).\n");
 			return 0;
 		}
 	}
