@@ -208,7 +208,7 @@ All formats load natively across CPU, Metal 4, R9700 HIP 7, and RTX 3090 CUDA wi
 | Format | Details |
 | --- | --- |
 | **GGUF** | Single- and multi-shard across 26 codecs (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`), including general `NVFP4` and companion `.scale` / `.input_scale` tensors |
-| **MLX Safetensors** | Native 3-plane 2-, 3-, 4-, 5-, 6-, and 8-bit affine (`group_size` 32 / 64 / 128) with per-module mixed precision (including unquantized `F16`/`BF16`/`F32` modules) |
+| **MLX Safetensors** | Native 3-plane 2-, 3-, 4-, 5-, 6-, and 8-bit `affine` (`group_size` 32 / 64 / 128) plus 2-plane `mxfp4`, `nvfp4`, and `mxfp8` with mixed-mode / per-module overrides (including quantized embeddings and unquantized `F16`/`BF16`/`F32` modules) |
 | **FP8 Safetensors** | Hugging Face `fp8` E4M3FN (2D block-scaled `weight_scale_inv`, per-channel, per-tensor) |
 | **Compressed-Tensors** | `compressed-tensors` FP8 and NVFP4 safetensors |
 | **FP4 Safetensors** | Native 4-bit floating-point safetensors (ModelOpt/HF NVFP4 and OCP MXFP4) |
