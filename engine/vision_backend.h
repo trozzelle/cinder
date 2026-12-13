@@ -141,6 +141,8 @@ public:
 };
 
 std::unique_ptr<VisionBackend> create_cpu_vision_backend();
+/* R9700 (gfx1201) ViT encoder via libamdhip64.dylib + r9700_ops.hsaco (engine/vision_hip.cpp). */
+std::unique_ptr<VisionBackend> create_hip_vision_backend();
 
 } /* namespace cinder */
 
