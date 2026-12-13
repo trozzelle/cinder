@@ -2031,11 +2031,13 @@ public:
 	}
 
 	size_t layer_state_bytes(uint32_t, uint32_t) const override { return 0u; }
-	int export_layer_state_slot(uint32_t, uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override
+	int export_layer_state_slot(uint32_t, uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *,
+	                            size_t) override
 	{
 		return -ENOTSUP;
 	}
-	int import_layer_state_slot(uint32_t, uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override
+	int import_layer_state_slot(uint32_t, uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *,
+	                            size_t) override
 	{
 		return -ENOTSUP;
 	}
@@ -2268,7 +2270,7 @@ private:
 			if (rc != 0)
 				return rc;
 		}
-		h_step_args_ = DecodeStepArgs{pos, pos + 1u, slot_id, 0u};
+		h_step_args_ = DecodeStepArgs{pos, pos + 1u, slot_id, 0u, pos};
 		int rc = memcpy_async(d_step_args_, &h_step_args_, sizeof(h_step_args_), kHipMemcpyHostToDevice);
 		if (rc != 0)
 			return rc;

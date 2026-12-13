@@ -75,7 +75,8 @@ private:
 	std::unordered_map<std::string, SafetensorsRawTensor> raw_tensors_;
 
 	int open_impl(const std::string &path, bool parse_model_config, std::string *err);
-	int open_shard(const std::string &file_path, std::string *err, const std::string &name_prefix = "");
+	int open_shard(const std::string &file_path, std::string *err,
+	               const std::string &name_prefix = "");
 	int build_config_from_json(std::string *err);
 };
 

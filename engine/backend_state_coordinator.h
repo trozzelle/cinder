@@ -25,7 +25,7 @@ struct StateLayerDesc {
 	size_t    s_elems        = 0u; /* LinearAttention / KDA DeltaNet S state element count per slot */
 	size_t    ple_conv_bytes = 0u; /* PLE conv1d state bytes per slot (0 if none) */
 	uint32_t  dsa_idx_dim    = 0u; /* DsaMla: per-token indexer row of 2 * dsa_idx_dim floats ([key | pool gate]) */
-	uint32_t  sliding_window = 0u; /* Generalized SWA window (> 0: bounded per-slot ring KV) */
+	uint32_t sliding_window = 0u;  /* Generalized SWA window (> 0: bounded per-slot ring KV) */
 };
 
 /* Static model/partition geometry configured on load_model(). */
@@ -43,8 +43,8 @@ struct BackendStateGeometry {
 	bool     latent_kv          = false; /* MLA: one latent K row per token in the K pool, no V pool / plane */
 	bool     require_mtl_buffer = false; /* Metal requires info.mtl_buffer != nullptr */
 	uint32_t mtp_dsa_idx_dim    = 0u;    /* MTP block is a DSA layer: its per-token indexer row is 2 * this many floats */
-	bool     supports_swa_ring  = false; /* True once backend implements per-layer SWA ring KV */
-	bool     bidirectional      = false; /* True for bidirectional encoders (KV-cache-free) */
+	bool supports_swa_ring = false; /* True once backend implements per-layer SWA ring KV */
+	bool bidirectional = false;     /* True for bidirectional encoders (KV-cache-free) */
 	std::vector<StateLayerDesc> layers;  /* size == layer_end - layer_start (empty if experts_only) */
 };
 
@@ -62,10 +62,13 @@ struct DeviceStateAllocPlan {
 	size_t               v_row_bytes         = 0u;
 	size_t               k_pool_bytes        = 0u;
 	size_t               v_pool_bytes        = 0u;
-	bool                  has_swa_ring = false;
-	std::vector<uint32_t> layer_swa_ring_blocks; /* Per local layer: 0 = shared paged pool, >0 = ring blocks/slot */
-	std::vector<size_t>   layer_swa_k_bytes;     /* Per local layer: total K ring buffer bytes across all slots */
-	std::vector<size_t>   layer_swa_v_bytes;     /* Per local layer: total V ring buffer bytes across all slots */
+	bool has_swa_ring = false;
+	std::vector<uint32_t>
+		layer_swa_ring_blocks; /* Per local layer: 0 = shared paged pool, >0 = ring blocks/slot */
+	std::vector<size_t>
+		layer_swa_k_bytes; /* Per local layer: total K ring buffer bytes across all slots */
+	std::vector<size_t>
+		layer_swa_v_bytes; /* Per local layer: total V ring buffer bytes across all slots */
 };
 enum class StateAuxKind : uint8_t {
 	QsaIdxK   = 0,
@@ -97,8 +100,8 @@ struct StateTransferOp {
 	uint32_t          block_count = 0u; /* number of logical blocks covered */
 	size_t            phys_offset = 0u; /* start offset into batch.phys_blocks */
 	bool              whole_blocks = false; /* true when destination blocks are freshly allocated (snapshot restore) */
-	bool              is_swa_ring = false; /* True when layer uses bounded per-slot ring addressing */
-	uint32_t          ring_blocks = 0u;    /* Blocks per slot in the ring (when is_swa_ring) */
+	bool is_swa_ring = false;  /* True when layer uses bounded per-slot ring addressing */
+	uint32_t ring_blocks = 0u; /* Blocks per slot in the ring (when is_swa_ring) */
 	uint8_t          *host_k      = nullptr; /* token-major [n_tokens, nkvh, k_row_bytes] */
 	uint8_t          *host_v      = nullptr; /* token-major [n_tokens, nkvh, v_row_bytes] */
 
@@ -222,15 +225,9 @@ public:
 
 	/* PrefillDecode / PrefillAccel layer-state sizing and slot-aware export/import. */
 	size_t   layer_state_bytes(const ModelConfig &cfg, uint32_t layer, uint32_t n_tokens) const;
-	int      transfer_layer_state(const ModelConfig &cfg,
-				      uint32_t slot_id,
-				      uint32_t layer,
-				      uint32_t pos_start,
-				      uint32_t n_tokens,
-				      macrdna_metal_buf_t *shared,
-				      size_t byte_offset,
-				      bool is_export,
-				      DeviceStateAdapter &adapter);
+	int transfer_layer_state(const ModelConfig &cfg, uint32_t slot_id, uint32_t layer,
+	                         uint32_t pos_start, uint32_t n_tokens, macrdna_metal_buf_t *shared,
+	                         size_t byte_offset, bool is_export, DeviceStateAdapter &adapter);
 
 	/* StateSnapshot v2/v3 capture & restore across slots with optional skip_kv_blocks. */
 	int      capture_state_snapshot_slot(uint32_t slot_id,
@@ -243,11 +240,9 @@ public:
 					     uint32_t restore_seq_len,
 					     uint32_t skip_kv_blocks,
 					     DeviceStateAdapter &adapter);
-	int      restore_state_snapshot_prefix_slot(uint32_t slot_id,
-						    const StateSnapshot &snap,
-						    uint32_t restore_seq_len,
-						    uint32_t skip_kv_blocks,
-						    DeviceStateAdapter &adapter);
+	int restore_state_snapshot_prefix_slot(uint32_t slot_id, const StateSnapshot &snap,
+	                                       uint32_t restore_seq_len, uint32_t skip_kv_blocks,
+	                                       DeviceStateAdapter &adapter);
 	/* Accessors for backend forward kernels. */
 	KvBlockPool       &kv_pool() { return kv_pool_; }
 	const KvBlockPool &kv_pool() const { return kv_pool_; }
@@ -255,8 +250,11 @@ public:
 
 	bool                 is_allocated() const { return allocated_; }
 	bool                 has_paged_kv() const { return has_paged_kv_; }
-	bool                 has_swa_ring() const { return has_swa_ring_; }
-	uint32_t             layer_swa_ring_blocks(size_t local_layer) const;
+	bool has_swa_ring() const
+	{
+		return has_swa_ring_;
+	}
+	uint32_t layer_swa_ring_blocks(size_t local_layer) const;
 	bool                 is_portable_pure_kv() const;
 	uint32_t             max_seq_len() const { return max_seq_len_; }
 	uint32_t             max_slots() const { return max_slots_ > 0u ? max_slots_ : 1u; }
@@ -274,18 +272,15 @@ private:
 	bool has_owned_recurrent() const;
 	bool has_owned_delta_s() const;
 	bool has_owned_swa_ring() const;
-	int  restore_state_snapshot_slot_impl(uint32_t slot_id,
-					      const StateSnapshot &snap,
-					      uint32_t restore_seq_len,
-					      uint32_t skip_kv_blocks,
-					      bool prefix_slice,
-					      DeviceStateAdapter &adapter);
+	int restore_state_snapshot_slot_impl(uint32_t slot_id, const StateSnapshot &snap,
+	                                     uint32_t restore_seq_len, uint32_t skip_kv_blocks,
+	                                     bool prefix_slice, DeviceStateAdapter &adapter);
 
 	BackendStateGeometry geom_{};
 	KvBlockPool          kv_pool_{};
 	bool                 allocated_           = false;
 	bool                 has_paged_kv_        = false;
-	bool                  has_swa_ring_ = false;
+	bool has_swa_ring_ = false;
 	std::vector<uint32_t> layer_swa_ring_blocks_;
 	uint32_t             max_seq_len_         = 0u;
 	uint32_t             max_slots_           = 0u;

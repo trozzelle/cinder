@@ -255,6 +255,8 @@ bool hf_split_quant_suffix(const std::string &name, std::string &stem, std::stri
 
 uint64_t hf_expected_in_dim_for_canonical(const std::string &canon, const ModelConfig &cfg)
 {
+	if (starts_with(canon, "vision."))
+		return 0u; /* ViT widths are unrelated to the text decoder's d_model */
 	if (canon == "token_embd.weight" || canon == "output.weight" ||
 	    canon == "position_embd.weight" || canon == "token_type_embd.weight" ||
 	    canon == "cls.pooler.weight" || canon == "cls.output.weight")
@@ -265,10 +267,11 @@ uint64_t hf_expected_in_dim_for_canonical(const std::string &canon, const ModelC
 	    ends_with(canon, ".ssm_alpha.weight") || ends_with(canon, ".ssm_beta.weight") ||
 	    ends_with(canon, ".ssm_ba.weight") || ends_with(canon, ".ffn_gate.weight") ||
 	    ends_with(canon, ".ffn_up.weight") || ends_with(canon, ".ffn_gate_up.weight") ||
-	    ends_with(canon, ".ffn_gate_inp.weight") ||
-	    ends_with(canon, ".ffn_gate_exps.weight") || ends_with(canon, ".ffn_up_exps.weight") ||
+	    ends_with(canon, ".ffn_gate_inp.weight") || ends_with(canon, ".ffn_gate_exps.weight") ||
+	    ends_with(canon, ".ffn_up_exps.weight") ||
 	    ends_with(canon, ".ffn_gate_up_exps.weight") ||
-	    ends_with(canon, ".ffn_gate_shexp.weight") || ends_with(canon, ".ffn_up_shexp.weight") ||
+	    ends_with(canon, ".ffn_gate_shexp.weight") ||
+	    ends_with(canon, ".ffn_up_shexp.weight") ||
 	    ends_with(canon, ".ffn_gate_up_shexp.weight") ||
 	    ends_with(canon, ".ffn_gate_inp_shexp.weight")) {
 		return cfg.d_model;
@@ -345,50 +348,64 @@ bool hf_map_to_canonical(const std::string &stripped,
 	if (stripped == "lm_head.weight")      { out_canon = "output.weight"; return true; }
 	if (stripped == "embeddings.word_embeddings.weight" ||
 	    stripped == "embeddings.tok_embeddings.weight") {
-		out_canon = "token_embd.weight"; return true;
+		out_canon = "token_embd.weight";
+		return true;
 	}
 	if (stripped == "embeddings.position_embeddings.weight") {
-		out_canon = "position_embd.weight"; return true;
+		out_canon = "position_embd.weight";
+		return true;
 	}
 	if (stripped == "embeddings.token_type_embeddings.weight") {
-		out_canon = "token_type_embd.weight"; return true;
+		out_canon = "token_type_embd.weight";
+		return true;
 	}
 	if (stripped == "embeddings.LayerNorm.weight" || stripped == "embeddings.LayerNorm.gamma" ||
 	    stripped == "embeddings.norm.weight") {
-		out_canon = "token_embd_norm.weight"; return true;
+		out_canon = "token_embd_norm.weight";
+		return true;
 	}
 	if (stripped == "embeddings.LayerNorm.bias" || stripped == "embeddings.LayerNorm.beta" ||
 	    stripped == "embeddings.norm.bias") {
-		out_canon = "token_embd_norm.bias"; return true;
+		out_canon = "token_embd_norm.bias";
+		return true;
 	}
 	if (stripped == "final_norm.weight" || stripped == "encoder.final_norm.weight") {
-		out_canon = "output_norm.weight"; return true;
+		out_canon = "output_norm.weight";
+		return true;
 	}
 	if (stripped == "final_norm.bias" || stripped == "encoder.final_norm.bias") {
-		out_canon = "output_norm.bias"; return true;
+		out_canon = "output_norm.bias";
+		return true;
 	}
 	if (stripped == "pooler.dense.weight" || stripped == "classifier.dense.weight" ||
 	    stripped == "head.dense.weight") {
-		out_canon = "cls.pooler.weight"; return true;
+		out_canon = "cls.pooler.weight";
+		return true;
 	}
 	if (stripped == "pooler.dense.bias" || stripped == "classifier.dense.bias" ||
 	    stripped == "head.dense.bias") {
-		out_canon = "cls.pooler.bias"; return true;
+		out_canon = "cls.pooler.bias";
+		return true;
 	}
 	if (stripped == "head.norm.weight") {
-		out_canon = "cls.norm.weight"; return true;
+		out_canon = "cls.norm.weight";
+		return true;
 	}
 	if (stripped == "head.norm.bias") {
-		out_canon = "cls.norm.bias"; return true;
+		out_canon = "cls.norm.bias";
+		return true;
 	}
 	if (stripped == "classifier.weight" || stripped == "classifier.out_proj.weight") {
-		out_canon = "cls.output.weight"; return true;
+		out_canon = "cls.output.weight";
+		return true;
 	}
 	if (stripped == "classifier.bias" || stripped == "classifier.out_proj.bias") {
-		out_canon = "cls.output.bias"; return true;
+		out_canon = "cls.output.bias";
+		return true;
 	}
 	if (starts_with(stripped, "st_dense.")) {
-		out_canon = stripped; return true;
+		out_canon = stripped;
+		return true;
 	}
 	if (stripped == "hyper_connection_mixer.hc_norm.weight") {
 		out_canon = "output_hc_norm.weight"; return true;
@@ -515,49 +532,146 @@ bool hf_map_to_canonical(const std::string &stripped,
 		}
 	}
 
-	if (sub == "input_layernorm.weight")          { out_canon = pfx + "attn_norm.weight"; return true; }
-	if (cfg.is_gemma3()) {
-		if (sub == "post_attention_layernorm.weight")   { out_canon = pfx + "attn_post_norm.weight"; return true; }
-		if (sub == "pre_feedforward_layernorm.weight")  { out_canon = pfx + "ffn_norm.weight"; return true; }
-		if (sub == "post_feedforward_layernorm.weight") { out_canon = pfx + "ffn_post_norm.weight"; return true; }
+	if (sub == "input_layernorm.weight") {
+		out_canon = pfx + "attn_norm.weight";
+		return true;
 	}
-	if (sub == "post_attention_layernorm.weight") { out_canon = pfx + "post_attention_norm.weight"; return true; }
+	if (cfg.has_post_norms || cfg.is_gemma3()) {
+		if (sub == "post_attention_layernorm.weight") {
+			out_canon = pfx + "attn_post_norm.weight";
+			return true;
+		}
+		if (sub == "pre_feedforward_layernorm.weight") {
+			out_canon = pfx + "ffn_norm.weight";
+			return true;
+		}
+		if (sub == "post_feedforward_layernorm.weight") {
+			out_canon = pfx + "ffn_post_norm.weight";
+			return true;
+		}
+	} else {
+		if (sub == "post_attention_layernorm.weight") {
+			out_canon = pfx + "post_attention_norm.weight";
+			return true;
+		}
+	}
 
 	/* BERT / RoBERTa / XLM-RoBERTa layer weights */
-	if (sub == "attention.self.query.weight")          { out_canon = pfx + "attn_q.weight"; return true; }
-	if (sub == "attention.self.query.bias")            { out_canon = pfx + "attn_q.bias"; return true; }
-	if (sub == "attention.self.key.weight")            { out_canon = pfx + "attn_k.weight"; return true; }
-	if (sub == "attention.self.key.bias")              { out_canon = pfx + "attn_k.bias"; return true; }
-	if (sub == "attention.self.value.weight")          { out_canon = pfx + "attn_v.weight"; return true; }
-	if (sub == "attention.self.value.bias")            { out_canon = pfx + "attn_v.bias"; return true; }
-	if (sub == "attention.output.dense.weight")        { out_canon = pfx + "attn_output.weight"; return true; }
-	if (sub == "attention.output.dense.bias")          { out_canon = pfx + "attn_output.bias"; return true; }
+	if (sub == "attention.self.query.weight") {
+		out_canon = pfx + "attn_q.weight";
+		return true;
+	}
+	if (sub == "attention.self.query.bias") {
+		out_canon = pfx + "attn_q.bias";
+		return true;
+	}
+	if (sub == "attention.self.key.weight") {
+		out_canon = pfx + "attn_k.weight";
+		return true;
+	}
+	if (sub == "attention.self.key.bias") {
+		out_canon = pfx + "attn_k.bias";
+		return true;
+	}
+	if (sub == "attention.self.value.weight") {
+		out_canon = pfx + "attn_v.weight";
+		return true;
+	}
+	if (sub == "attention.self.value.bias") {
+		out_canon = pfx + "attn_v.bias";
+		return true;
+	}
+	if (sub == "attention.output.dense.weight") {
+		out_canon = pfx + "attn_output.weight";
+		return true;
+	}
+	if (sub == "attention.output.dense.bias") {
+		out_canon = pfx + "attn_output.bias";
+		return true;
+	}
 	if (sub == "attention.output.LayerNorm.weight" ||
-	    sub == "attention.output.LayerNorm.gamma")     { out_canon = pfx + "attn_post_norm.weight"; return true; }
-	if (sub == "attention.output.LayerNorm.bias" ||
-	    sub == "attention.output.LayerNorm.beta")      { out_canon = pfx + "attn_post_norm.bias"; return true; }
-	if (sub == "intermediate.dense.weight")            { out_canon = pfx + "ffn_up.weight"; return true; }
-	if (sub == "intermediate.dense.bias")              { out_canon = pfx + "ffn_up.bias"; return true; }
-	if (sub == "output.dense.weight")                  { out_canon = pfx + "ffn_down.weight"; return true; }
-	if (sub == "output.dense.bias")                    { out_canon = pfx + "ffn_down.bias"; return true; }
-	if (sub == "output.LayerNorm.weight" ||
-	    sub == "output.LayerNorm.gamma")               { out_canon = pfx + "ffn_post_norm.weight"; return true; }
-	if (sub == "output.LayerNorm.bias" ||
-	    sub == "output.LayerNorm.beta")                { out_canon = pfx + "ffn_post_norm.bias"; return true; }
+	    sub == "attention.output.LayerNorm.gamma") {
+		out_canon = pfx + "attn_post_norm.weight";
+		return true;
+	}
+	if (sub == "attention.output.LayerNorm.bias" || sub == "attention.output.LayerNorm.beta") {
+		out_canon = pfx + "attn_post_norm.bias";
+		return true;
+	}
+	if (sub == "intermediate.dense.weight") {
+		out_canon = pfx + "ffn_up.weight";
+		return true;
+	}
+	if (sub == "intermediate.dense.bias") {
+		out_canon = pfx + "ffn_up.bias";
+		return true;
+	}
+	if (sub == "output.dense.weight") {
+		out_canon = pfx + "ffn_down.weight";
+		return true;
+	}
+	if (sub == "output.dense.bias") {
+		out_canon = pfx + "ffn_down.bias";
+		return true;
+	}
+	if (sub == "output.LayerNorm.weight" || sub == "output.LayerNorm.gamma") {
+		out_canon = pfx + "ffn_post_norm.weight";
+		return true;
+	}
+	if (sub == "output.LayerNorm.bias" || sub == "output.LayerNorm.beta") {
+		out_canon = pfx + "ffn_post_norm.bias";
+		return true;
+	}
 
 	/* ModernBERT layer weights */
-	if (sub == "attn_norm.weight")                     { out_canon = pfx + "attn_norm.weight"; return true; }
-	if (sub == "attn_norm.bias")                       { out_canon = pfx + "attn_norm.bias"; return true; }
-	if (sub == "attn.Wqkv.weight")                     { out_canon = pfx + "attn_qkv.weight"; return true; }
-	if (sub == "attn.Wqkv.bias")                       { out_canon = pfx + "attn_qkv.bias"; return true; }
-	if (sub == "attn.Wo.weight")                       { out_canon = pfx + "attn_output.weight"; return true; }
-	if (sub == "attn.Wo.bias")                         { out_canon = pfx + "attn_output.bias"; return true; }
-	if (sub == "mlp_norm.weight")                      { out_canon = pfx + "ffn_norm.weight"; return true; }
-	if (sub == "mlp_norm.bias")                        { out_canon = pfx + "ffn_norm.bias"; return true; }
-	if (sub == "mlp.Wi.weight")                        { out_canon = pfx + "ffn_gate_up.weight"; return true; }
-	if (sub == "mlp.Wi.bias")                          { out_canon = pfx + "ffn_gate_up.bias"; return true; }
-	if (sub == "mlp.Wo.weight")                        { out_canon = pfx + "ffn_down.weight"; return true; }
-	if (sub == "mlp.Wo.bias")                          { out_canon = pfx + "ffn_down.bias"; return true; }
+	if (sub == "attn_norm.weight") {
+		out_canon = pfx + "attn_norm.weight";
+		return true;
+	}
+	if (sub == "attn_norm.bias") {
+		out_canon = pfx + "attn_norm.bias";
+		return true;
+	}
+	if (sub == "attn.Wqkv.weight") {
+		out_canon = pfx + "attn_qkv.weight";
+		return true;
+	}
+	if (sub == "attn.Wqkv.bias") {
+		out_canon = pfx + "attn_qkv.bias";
+		return true;
+	}
+	if (sub == "attn.Wo.weight") {
+		out_canon = pfx + "attn_output.weight";
+		return true;
+	}
+	if (sub == "attn.Wo.bias") {
+		out_canon = pfx + "attn_output.bias";
+		return true;
+	}
+	if (sub == "mlp_norm.weight") {
+		out_canon = pfx + "ffn_norm.weight";
+		return true;
+	}
+	if (sub == "mlp_norm.bias") {
+		out_canon = pfx + "ffn_norm.bias";
+		return true;
+	}
+	if (sub == "mlp.Wi.weight") {
+		out_canon = pfx + "ffn_gate_up.weight";
+		return true;
+	}
+	if (sub == "mlp.Wi.bias") {
+		out_canon = pfx + "ffn_gate_up.bias";
+		return true;
+	}
+	if (sub == "mlp.Wo.weight") {
+		out_canon = pfx + "ffn_down.weight";
+		return true;
+	}
+	if (sub == "mlp.Wo.bias") {
+		out_canon = pfx + "ffn_down.bias";
+		return true;
+	}
 
 	/* Qwen4 mHC per-layer hyper-connection mixers */
 	if (sub == "attn_hyper_connection.hc_norm.weight")               { out_canon = pfx + "hc_attn_norm.weight"; return true; }
@@ -661,10 +775,22 @@ bool hf_map_to_canonical(const std::string &stripped,
 	if (sub == "mlp.shared_experts.down_proj.weight")   { out_canon = pfx + "ffn_down_shexp.weight"; return true; }
 
 	/* Mixtral MoE router and MLX switch_mlp tensors */
-	if (sub == "block_sparse_moe.gate.weight")                     { out_canon = pfx + "ffn_gate_inp.weight"; return true; }
-	if (sub == "block_sparse_moe.switch_mlp.gate_proj.weight")     { out_canon = pfx + "ffn_gate_exps.weight"; return true; }
-	if (sub == "block_sparse_moe.switch_mlp.up_proj.weight")       { out_canon = pfx + "ffn_up_exps.weight"; return true; }
-	if (sub == "block_sparse_moe.switch_mlp.down_proj.weight")     { out_canon = pfx + "ffn_down_exps.weight"; return true; }
+	if (sub == "block_sparse_moe.gate.weight") {
+		out_canon = pfx + "ffn_gate_inp.weight";
+		return true;
+	}
+	if (sub == "block_sparse_moe.switch_mlp.gate_proj.weight") {
+		out_canon = pfx + "ffn_gate_exps.weight";
+		return true;
+	}
+	if (sub == "block_sparse_moe.switch_mlp.up_proj.weight") {
+		out_canon = pfx + "ffn_up_exps.weight";
+		return true;
+	}
+	if (sub == "block_sparse_moe.switch_mlp.down_proj.weight") {
+		out_canon = pfx + "ffn_down_exps.weight";
+		return true;
+	}
 	if (starts_with(sub, "block_sparse_moe.experts.")) {
 		constexpr size_t kPfxLen = 25u; /* strlen("block_sparse_moe.experts.") */
 		size_t edot = sub.find('.', kPfxLen);
@@ -673,9 +799,13 @@ bool hf_map_to_canonical(const std::string &stripped,
 			bool ok = (edot > kPfxLen);
 			for (size_t i = kPfxLen; i < edot; i++) {
 				char c = sub[i];
-				if (c < '0' || c > '9') { ok = false; break; }
+				if (c < '0' || c > '9') {
+					ok = false;
+					break;
+				}
 				eidx_u64 = eidx_u64 * 10u + static_cast<uint64_t>(c - '0');
-				if (eidx_u64 > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+				if (eidx_u64 >
+				    static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
 					ok = false;
 					break;
 				}
@@ -683,14 +813,20 @@ bool hf_map_to_canonical(const std::string &stripped,
 			if (ok) {
 				std::string proj = sub.substr(edot + 1u);
 				std::string kind;
-				if (proj == "w1.weight" || proj == "gate_proj.weight") kind = "gate";
-				else if (proj == "w3.weight" || proj == "up_proj.weight") kind = "up";
-				else if (proj == "w2.weight" || proj == "down_proj.weight") kind = "down";
+				if (proj == "w1.weight" || proj == "gate_proj.weight")
+					kind = "gate";
+				else if (proj == "w3.weight" || proj == "up_proj.weight")
+					kind = "up";
+				else if (proj == "w2.weight" || proj == "down_proj.weight")
+					kind = "down";
 				if (!kind.empty()) {
 					out_canon = pfx + "ffn_" + kind + "_exps.weight";
-					if (out_expert_idx)   *out_expert_idx   = static_cast<int32_t>(eidx_u64);
-					if (out_expert_kind)  *out_expert_kind  = kind;
-					if (out_expert_layer) *out_expert_layer = layer;
+					if (out_expert_idx)
+						*out_expert_idx = static_cast<int32_t>(eidx_u64);
+					if (out_expert_kind)
+						*out_expert_kind = kind;
+					if (out_expert_layer)
+						*out_expert_layer = layer;
 					return true;
 				}
 			}
@@ -753,15 +889,15 @@ bool hf_map_to_canonical(const std::string &stripped,
 bool hf_is_zero_centered_norm(ArchKind arch, const std::string &canon)
 {
 	if (arch == ArchKind::Gemma3) {
-		return canon == "output_norm.weight" ||
-		       ends_with(canon, ".attn_norm.weight") ||
+		return canon == "output_norm.weight" || ends_with(canon, ".attn_norm.weight") ||
 		       ends_with(canon, ".attn_post_norm.weight") ||
 		       ends_with(canon, ".ffn_norm.weight") ||
 		       ends_with(canon, ".ffn_post_norm.weight") ||
 		       ends_with(canon, ".attn_q_norm.weight") ||
 		       ends_with(canon, ".attn_k_norm.weight");
 	}
-	if (arch != ArchKind::Qwen35 && arch != ArchKind::Qwen35Moe && arch != ArchKind::Qwen4Exp)
+	if (arch != ArchKind::Qwen35 && arch != ArchKind::Qwen35Moe && arch != ArchKind::Qwen4Exp &&
+	    arch != ArchKind::Gemma)
 		return false;
 	if (canon == "output_norm.weight" ||
 	    ends_with(canon, ".attn_norm.weight") ||
@@ -772,6 +908,11 @@ bool hf_is_zero_centered_norm(ArchKind arch, const std::string &canon)
 	    ends_with(canon, ".nextn.hnorm.weight") ||
 	    ends_with(canon, ".nextn.shared_head_norm.weight"))
 		return true;
+	if (arch == ArchKind::Gemma) {
+		return ends_with(canon, ".attn_post_norm.weight") ||
+		       ends_with(canon, ".ffn_norm.weight") ||
+		       ends_with(canon, ".ffn_post_norm.weight");
+	}
 	if (arch == ArchKind::Qwen4Exp) {
 		return canon == "output_hc_norm.weight" ||
 		       ends_with(canon, ".hc_attn_norm.weight") ||
@@ -785,6 +926,10 @@ bool hf_is_zero_centered_norm(ArchKind arch, const std::string &canon)
 	}
 	return false;
 }
+
+namespace {
+bool json_i32_any(const JsonValue *a, const JsonValue *b, const char *key, int32_t &out);
+} /* namespace */
 
 int hf_parse_model_config_json(const JsonValue &config_json,
 			       ModelConfig &out_cfg,
@@ -800,18 +945,22 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	else if (const JsonValue *mt2 = rt->find("model_type"); mt2 && mt2->is_string())
 		mtype = mt2->as_string();
 
-	if (encoder_hf_model_type_supported(mtype)) {
+	bool is_bidir_gemma3 = false;
+	if (mtype == "gemma3_text" || mtype == "gemma3")
+		get_bool_any(tc, rt, "use_bidirectional_attention", is_bidir_gemma3);
+	if (encoder_hf_model_type_supported(mtype) &&
+	    ((mtype != "gemma3_text" && mtype != "gemma3") || is_bidir_gemma3)) {
 		const int erc = encoder_parse_hf_config(config_json, tc, out_cfg, err);
 		if (erc != 0)
 			return erc;
 		constexpr uint32_t kMaxEncoderLayers = 4096u;
 		if (out_cfg.n_layers == 0u || out_cfg.n_layers > kMaxEncoderLayers) {
-			set_err(err, "invalid or excessive num_hidden_layers in encoder config.json");
+			set_err(err,
+			        "invalid or excessive num_hidden_layers in encoder config.json");
 			return -EINVAL;
 		}
-		if (out_cfg.vocab_size == 0u || out_cfg.d_model == 0u ||
-		    out_cfg.n_heads == 0u || out_cfg.head_dim == 0u || out_cfg.d_ff == 0u ||
-		    out_cfg.max_seq_len == 0u) {
+		if (out_cfg.vocab_size == 0u || out_cfg.d_model == 0u || out_cfg.n_heads == 0u ||
+		    out_cfg.head_dim == 0u || out_cfg.d_ff == 0u || out_cfg.max_seq_len == 0u) {
 			set_err(err, "incomplete encoder dimensions in config.json");
 			return -EINVAL;
 		}
@@ -835,10 +984,16 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.arch = ArchKind::Qwen2;
 	else if (mtype == "llama")
 		out_cfg.arch = ArchKind::Llama;
-	else if (mtype == "mistral" || mtype == "mistral3" ||
-		 mtype == "ministral" || mtype == "ministral3" ||
-		 mtype == "mixtral")
+	else if (mtype == "mistral" || mtype == "mistral3" || mtype == "ministral" ||
+	         mtype == "ministral3" || mtype == "mixtral")
 		out_cfg.arch = ArchKind::Mistral;
+	else if (mtype == "gemma3n" || mtype == "gemma3n_text") {
+		set_err(err, "unsupported model_type: '" + mtype +
+		                     "' (Gemma 3n MatFormer/AltUp/Laurel is not yet supported)");
+		return -ENOTSUP;
+	} else if (mtype == "gemma" || mtype == "gemma2" || mtype == "gemma3" ||
+	           mtype == "gemma3_text")
+		out_cfg.arch = ArchKind::Gemma;
 	else if (glm5_hf_model_type_supported(mtype))
 		out_cfg.arch = ArchKind::Glm5Next;
 	else if (mla_hf_model_type_supported(mtype, tc, rt))
@@ -846,6 +1001,17 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	else {
 		set_err(err, "unsupported model_type: '" + mtype + "'");
 		return -ENOTSUP;
+	}
+	const bool is_gemma3_hf = (mtype == "gemma3" || mtype == "gemma3_text");
+	if (is_gemma3_hf) {
+		out_cfg.vocab_size = 262208u;
+		out_cfg.n_layers = 26u;
+		out_cfg.n_heads = 8u;
+		out_cfg.n_kv_heads = 4u;
+		out_cfg.head_dim = 256u;
+		out_cfg.max_seq_len = 131072u;
+		out_cfg.rope_theta = 1000000.0f;
+		out_cfg.sliding_window = 4096u;
 	}
 
 	get_u32_any(tc, rt, "vocab_size", out_cfg.vocab_size);
@@ -858,8 +1024,10 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	get_u32_any(tc, rt, "hidden_size", out_cfg.d_model);
 	get_u32_any(tc, rt, "intermediate_size", out_cfg.d_ff);
 	get_u32_any(tc, rt, "num_attention_heads", out_cfg.n_heads);
-	get_u32_any(tc, rt, "num_key_value_heads", out_cfg.n_kv_heads);
-	if (out_cfg.n_kv_heads == 0u)
+	const bool explicit_kv_heads =
+		get_u32_any(tc, rt, "num_key_value_heads", out_cfg.n_kv_heads);
+	if (out_cfg.n_kv_heads == 0u ||
+	    (!explicit_kv_heads && out_cfg.n_heads > 0u && out_cfg.n_kv_heads > out_cfg.n_heads))
 		out_cfg.n_kv_heads = out_cfg.n_heads;
 	get_u32_any(tc, rt, "head_dim", out_cfg.head_dim);
 	if (out_cfg.head_dim == 0u && out_cfg.n_heads > 0u)
@@ -867,6 +1035,8 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	get_u32_any(tc, rt, "max_position_embeddings", out_cfg.max_seq_len);
 	get_f32_any(tc, rt, "rms_norm_eps", out_cfg.rms_eps);
 	get_f32_any(tc, rt, "rope_theta", out_cfg.rope_theta);
+	if (out_cfg.arch == ArchKind::Gemma)
+		out_cfg.tied_embeddings = true;
 	get_bool_any(tc, rt, "tie_word_embeddings", out_cfg.tied_embeddings);
 	get_bool_any(tc, rt, "attention_bias", out_cfg.has_qkv_bias);
 	get_u32_any(tc, rt, "mtp_num_hidden_layers", out_cfg.n_mtp_layers);
@@ -874,9 +1044,13 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	float partial_rotary = 1.0f;
 	get_f32_any(tc, rt, "partial_rotary_factor", partial_rotary);
 	if (const JsonValue *rp = tc->find("rope_parameters"); rp && rp->is_object()) {
-		if (const JsonValue *th = rp->find("rope_theta"); th && th->is_number())
+		const JsonValue *rp_full = rp;
+		if (const JsonValue *fa = rp->find("full_attention"); fa && fa->is_object())
+			rp_full = fa;
+		if (const JsonValue *th = rp_full->find("rope_theta"); th && th->is_number())
 			out_cfg.rope_theta = static_cast<float>(th->as_double(out_cfg.rope_theta));
-		if (const JsonValue *prf = rp->find("partial_rotary_factor"); prf && prf->is_number())
+		if (const JsonValue *prf = rp_full->find("partial_rotary_factor");
+		    prf && prf->is_number())
 			partial_rotary = static_cast<float>(prf->as_double(partial_rotary));
 	}
 	if (!std::isfinite(partial_rotary) || partial_rotary <= 0.0f || partial_rotary > 1.0f)
@@ -1103,8 +1277,7 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		const int grc = glm5_apply_hf_config(tc, rt, out_cfg, err);
 		if (grc != 0)
 			return grc;
-	}
-	else {
+	} else {
 		/* Generalized per-layer SWA & RoPE scaling (non-MLA, non-Glm5) */
 		auto find_val_any = [&](const char *k) -> const JsonValue * {
 			if (const JsonValue *v = tc->find(k); v && !v->is_null())
@@ -1118,21 +1291,30 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 
 		get_u32_any(tc, rt, "sliding_window", out_cfg.sliding_window);
 		get_f32_any(tc, rt, "rope_local_base_freq", out_cfg.rope_theta_local);
+		if (const JsonValue *rp = find_val_any("rope_parameters"); rp && rp->is_object()) {
+			if (const JsonValue *sa = rp->find("sliding_attention");
+			    sa && sa->is_object()) {
+				float sa_theta = 0.0f;
+				if (get_f32_any(sa, nullptr, "rope_theta", sa_theta))
+					out_cfg.rope_theta_local = sa_theta;
+			}
+		}
 		if (out_cfg.rope_theta_local < 0.0f || !std::isfinite(out_cfg.rope_theta_local)) {
 			set_err(err, "invalid rope_local_base_freq in config.json");
 			return -EINVAL;
 		}
-
 		bool use_swa_present = false;
-		bool use_swa_val     = true;
-		if (const JsonValue *usw = find_val_any("use_sliding_window"); usw && usw->is_bool()) {
+		bool use_swa_val = true;
+		if (const JsonValue *usw = find_val_any("use_sliding_window");
+		    usw && usw->is_bool()) {
 			use_swa_present = true;
-			use_swa_val     = usw->as_bool(true);
+			use_swa_val = usw->as_bool(true);
 		}
 
 		if (const JsonValue *lt = find_val_any("layer_types")) {
 			if (!lt->is_array() || lt->as_array().size() != out_cfg.n_layers) {
-				set_err(err, "layer_types array length must match num_hidden_layers");
+				set_err(err,
+				        "layer_types array length must match num_hidden_layers");
 				return -EINVAL;
 			}
 			bool has_swa_entry = false;
@@ -1147,7 +1329,8 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 				for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
 					const JsonValue &el = lt->as_array()[l];
 					if (el.is_string() && el.as_string() == "sliding_attention")
-						out_cfg.layer_sliding_windows[l] = out_cfg.sliding_window;
+						out_cfg.layer_sliding_windows[l] =
+							out_cfg.sliding_window;
 				}
 			} else {
 				/* Explicit layer_types with no sliding_attention entries disables scalar sliding_window. */
@@ -1160,23 +1343,32 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			if (const JsonValue *pat = find_val_any("sliding_window_pattern")) {
 				if (pat->is_array()) {
 					if (pat->as_array().size() != out_cfg.n_layers) {
-						set_err(err, "sliding_window_pattern array length must match num_hidden_layers");
+						set_err(err, "sliding_window_pattern array length "
+						             "must match num_hidden_layers");
 						return -EINVAL;
 					}
 					out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
 					for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
 						const JsonValue &el = pat->as_array()[l];
 						const bool swa = el.is_bool() ? el.as_bool(false)
-									      : (el.is_number() && el.as_int(0) != 0);
-						out_cfg.layer_sliding_windows[l] = swa ? out_cfg.sliding_window : 0u;
+						                              : (el.is_number() &&
+						                                 el.as_int(0) != 0);
+						out_cfg.layer_sliding_windows[l] =
+							swa ? out_cfg.sliding_window : 0u;
 					}
 				} else if (pat->is_number()) {
 					const int64_t period = pat->as_int(0);
 					if (period > 0) {
-						out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
+						out_cfg.layer_sliding_windows.assign(
+							out_cfg.n_layers, 0u);
 						for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
-							const bool is_full = (((l + 1u) % static_cast<uint32_t>(period)) == 0u);
-							out_cfg.layer_sliding_windows[l] = is_full ? 0u : out_cfg.sliding_window;
+							const bool is_full =
+								(((l + 1u) %
+							          static_cast<uint32_t>(period)) ==
+							         0u);
+							out_cfg.layer_sliding_windows[l] =
+								is_full ? 0u
+									: out_cfg.sliding_window;
 						}
 					}
 				}
@@ -1186,28 +1378,94 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 					if (max_win_layers >= out_cfg.n_layers) {
 						out_cfg.sliding_window = 0u;
 					} else if (max_win_layers > 0u) {
-						out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
-						for (uint32_t l = max_win_layers; l < out_cfg.n_layers; l++)
-							out_cfg.layer_sliding_windows[l] = out_cfg.sliding_window;
+						out_cfg.layer_sliding_windows.assign(
+							out_cfg.n_layers, 0u);
+						for (uint32_t l = max_win_layers;
+						     l < out_cfg.n_layers; l++)
+							out_cfg.layer_sliding_windows[l] =
+								out_cfg.sliding_window;
 					}
 				}
 			}
+		}
+		if (out_cfg.arch == ArchKind::Gemma) {
+			if (out_cfg.d_model > 0u)
+				out_cfg.embed_scale =
+					std::sqrt(static_cast<float>(out_cfg.d_model));
+			out_cfg.ffn_act = FfnActivation::GeGluTanh;
+			out_cfg.has_post_norms = (mtype != "gemma");
+
+			float qpas = 0.0f;
+			if (get_f32_any(tc, rt, "query_pre_attn_scalar", qpas)) {
+				if (!std::isfinite(qpas) || qpas <= 0.0f) {
+					set_err(err, "invalid non-positive or non-finite "
+					             "query_pre_attn_scalar in config.json");
+					return -EINVAL;
+				}
+				out_cfg.attn_scale_override = 1.0f / std::sqrt(qpas);
+			}
+			if (get_f32_any(tc, rt, "attn_logit_softcapping",
+			                out_cfg.attn_logit_softcap)) {
+				if (!std::isfinite(out_cfg.attn_logit_softcap) ||
+				    out_cfg.attn_logit_softcap < 0.0f) {
+					set_err(err, "invalid negative or non-finite "
+					             "attn_logit_softcapping in config.json");
+					return -EINVAL;
+				}
+			}
+			if (get_f32_any(tc, rt, "final_logit_softcapping",
+			                out_cfg.final_logit_softcap)) {
+				if (!std::isfinite(out_cfg.final_logit_softcap) ||
+				    out_cfg.final_logit_softcap < 0.0f) {
+					set_err(err, "invalid negative or non-finite "
+					             "final_logit_softcapping in config.json");
+					return -EINVAL;
+				}
+			}
+
+			if (out_cfg.sliding_window > 0u && out_cfg.layer_sliding_windows.empty()) {
+				if (mtype == "gemma2") {
+					out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
+					for (uint32_t l = 0u; l < out_cfg.n_layers; l++)
+						out_cfg.layer_sliding_windows[l] =
+							((l & 1u) == 0u) ? out_cfg.sliding_window
+									 : 0u;
+				} else if (mtype == "gemma3" || mtype == "gemma3_text") {
+					out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
+					for (uint32_t l = 0u; l < out_cfg.n_layers; l++)
+						out_cfg.layer_sliding_windows[l] =
+							(((l + 1u) % 6u) == 0u)
+								? 0u
+								: out_cfg.sliding_window;
+				}
+			}
+			if ((mtype == "gemma3" || mtype == "gemma3_text") &&
+			    out_cfg.has_any_swa() && out_cfg.rope_theta_local == 0.0f)
+				out_cfg.rope_theta_local = 10000.0f;
 		}
 
 		float llama4_beta = 0.0f;
 		get_f32_any(tc, rt, "llama_4_scaling_beta", llama4_beta);
 		if (llama4_beta != 0.0f || !std::isfinite(llama4_beta)) {
-			set_err(err, "position-dependent attention temperature scaling (llama_4_scaling_beta) is not yet supported");
+			set_err(err, "position-dependent attention temperature scaling "
+			             "(llama_4_scaling_beta) is not yet supported");
 			return -ENOTSUP;
 		}
 		const JsonValue *rs = find_val_any("rope_scaling");
-		if (!rs || !rs->is_object())
+		if (!rs || !rs->is_object()) {
 			rs = find_val_any("rope_parameters");
+			if (rs && rs->is_object()) {
+				if (const JsonValue *fa = rs->find("full_attention");
+				    fa && fa->is_object())
+					rs = fa;
+			}
+		}
 		if (rs && rs->is_object()) {
 			float rs_beta = 0.0f;
 			get_f32_any(rs, nullptr, "llama_4_scaling_beta", rs_beta);
 			if (rs_beta != 0.0f || !std::isfinite(rs_beta)) {
-				set_err(err, "position-dependent attention temperature scaling (llama_4_scaling_beta) is not yet supported");
+				set_err(err, "position-dependent attention temperature scaling "
+				             "(llama_4_scaling_beta) is not yet supported");
 				return -ENOTSUP;
 			}
 
@@ -1217,7 +1475,7 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			else if (const JsonValue *tv = rs->find("type"); tv && tv->is_string())
 				rtype = tv->as_string();
 
-			if (!rtype.empty() && rtype != "default" && rtype != "none") {
+			if (!rtype.empty() && rtype != "default" && rtype != "none" && rtype != "mrope") {
 				if (rtype == "linear") {
 					out_cfg.rope_scaling.type = RopeScalingType::Linear;
 				} else if (rtype == "llama3") {
@@ -1225,30 +1483,77 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 				} else if (rtype == "yarn") {
 					out_cfg.rope_scaling.type = RopeScalingType::Yarn;
 				} else {
-					set_err(err, "unsupported rope_scaling type '" + rtype + "'");
+					set_err(err,
+					        "unsupported rope_scaling type '" + rtype + "'");
 					return -ENOTSUP;
 				}
 				get_f32_any(rs, nullptr, "factor", out_cfg.rope_scaling.factor);
-				get_u32_any(rs, nullptr, "original_max_position_embeddings", out_cfg.rope_scaling.orig_ctx);
-				get_f32_any(rs, nullptr, "low_freq_factor", out_cfg.rope_scaling.low_freq_factor);
-				get_f32_any(rs, nullptr, "high_freq_factor", out_cfg.rope_scaling.high_freq_factor);
-				get_f32_any(rs, nullptr, "beta_fast", out_cfg.rope_scaling.beta_fast);
-				get_f32_any(rs, nullptr, "beta_slow", out_cfg.rope_scaling.beta_slow);
+				get_u32_any(rs, nullptr, "original_max_position_embeddings",
+				            out_cfg.rope_scaling.orig_ctx);
+				get_f32_any(rs, nullptr, "low_freq_factor",
+				            out_cfg.rope_scaling.low_freq_factor);
+				get_f32_any(rs, nullptr, "high_freq_factor",
+				            out_cfg.rope_scaling.high_freq_factor);
+				get_f32_any(rs, nullptr, "beta_fast",
+				            out_cfg.rope_scaling.beta_fast);
+				get_f32_any(rs, nullptr, "beta_slow",
+				            out_cfg.rope_scaling.beta_slow);
 				out_cfg.rope_scaling.mscale = 0.0f;
 				get_f32_any(rs, nullptr, "mscale", out_cfg.rope_scaling.mscale);
-				get_f32_any(rs, nullptr, "mscale_all_dim", out_cfg.rope_scaling.mscale_all_dim);
-				get_f32_any(rs, nullptr, "attention_factor", out_cfg.rope_scaling.attention_factor);
+				get_f32_any(rs, nullptr, "mscale_all_dim",
+				            out_cfg.rope_scaling.mscale_all_dim);
+				get_f32_any(rs, nullptr, "attention_factor",
+				            out_cfg.rope_scaling.attention_factor);
 				if (out_cfg.rotary_dim >= 2u) {
 					std::vector<float> tmp_inv;
 					float tmp_ms = 1.0f;
-					if (compute_rope_inv_freq(out_cfg.rotary_dim, out_cfg.rope_theta,
-								  out_cfg.rope_scaling, tmp_inv, tmp_ms) != 0) {
-						set_err(err, "invalid rope_scaling parameters in config.json");
+					if (compute_rope_inv_freq(
+						    out_cfg.rotary_dim, out_cfg.rope_theta,
+						    out_cfg.rope_scaling, tmp_inv, tmp_ms) != 0) {
+						set_err(err, "invalid rope_scaling parameters in "
+						             "config.json");
 						return -EINVAL;
 					}
 				}
 			}
 		}
+	}
+
+	{
+		const JsonValue *cands[] = {tc->find("rope_parameters"), tc->find("rope_scaling"),
+					    rt->find("rope_parameters"), rt->find("rope_scaling"), tc, rt};
+		for (const JsonValue *c : cands) {
+			if (!c || !c->is_object())
+				continue;
+			const JsonValue *ms = c->find("mrope_section");
+			if (!ms || !ms->is_array() || ms->as_array().size() != 3u)
+				continue;
+			uint64_t sec[3] = {0u, 0u, 0u};
+			bool     ok     = true;
+			for (size_t i = 0u; i < 3u; i++) {
+				const JsonValue &e = ms->as_array()[i];
+				const int64_t    x = e.as_int(-1);
+				if (!e.is_number() || x < 0 || x > std::numeric_limits<int32_t>::max()) {
+					ok = false;
+					break;
+				}
+				sec[i] = static_cast<uint64_t>(x);
+			}
+			const uint64_t total = sec[0] + sec[1] + sec[2];
+			if (!ok || total == 0u || total > out_cfg.rotary_dim / 2u)
+				continue;
+			out_cfg.mrope.enabled = true;
+			for (size_t i = 0u; i < 3u; i++)
+				out_cfg.mrope.section[i] = static_cast<uint32_t>(sec[i]);
+			bool il = false;
+			get_bool_any(c, nullptr, "mrope_interleaved", il);
+			out_cfg.mrope.interleaved = il;
+			break;
+		}
+		if (!json_i32_any(rt, tc, "image_token_id", out_cfg.image_token_id))
+			json_i32_any(rt, tc, "image_token_index", out_cfg.image_token_id);
+		json_i32_any(rt, tc, "vision_start_token_id", out_cfg.vision_start_token_id);
+		json_i32_any(rt, tc, "vision_end_token_id", out_cfg.vision_end_token_id);
 	}
 
 	if (out_cfg.vocab_size == 0u || out_cfg.n_layers == 0u || out_cfg.d_model == 0u ||
@@ -1260,6 +1565,512 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		const int qrc = encoder_parse_hf_config(config_json, tc, out_cfg, err);
 		if (qrc != 0)
 			return qrc;
+	}
+	return 0;
+}
+
+namespace {
+
+struct VisionNameEntry {
+	const char *hf;
+	const char *canon;
+};
+
+bool vision_lookup(const VisionNameEntry *tbl, size_t n, const std::string &key, std::string &canon)
+{
+	for (size_t i = 0u; i < n; i++) {
+		if (key == tbl[i].hf) {
+			canon = tbl[i].canon;
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Split "<prefix><digits>.<rest>" into digits and rest. */
+bool vision_split_indexed(const std::string &s, const char *prefix, std::string &idx, std::string &rest)
+{
+	const size_t plen = std::strlen(prefix);
+	if (s.compare(0u, plen, prefix) != 0)
+		return false;
+	size_t i = plen;
+	while (i < s.size() && s[i] >= '0' && s[i] <= '9')
+		i++;
+	if (i == plen || i >= s.size() || s[i] != '.')
+		return false;
+	idx  = s.substr(plen, i - plen);
+	rest = s.substr(i + 1u);
+	return true;
+}
+
+#define CINDER_VNE(tbl) tbl, sizeof(tbl) / sizeof((tbl)[0])
+
+const VisionNameEntry kQwenTop[] = {
+	{"patch_embed.proj",    "vision.patch_embed"},
+	{"pos_embed",           "vision.pos_embed"},
+	{"merger.norm",         "vision.merger.norm"},
+	{"merger.ln_q",         "vision.merger.norm"},
+	{"merger.linear_fc1",   "vision.merger.fc1"},
+	{"merger.mlp.0",        "vision.merger.fc1"},
+	{"merger.linear_fc2",   "vision.merger.fc2"},
+	{"merger.mlp.2",        "vision.merger.fc2"},
+};
+const VisionNameEntry kQwenBlk[] = {
+	{"norm1",           "ln1"},
+	{"norm2",           "ln2"},
+	{"attn.qkv",        "attn_qkv"},
+	{"attn.proj",       "attn_out"},
+	{"mlp.linear_fc1",  "mlp_fc1"},
+	{"mlp.linear_fc2",  "mlp_fc2"},
+	{"mlp.gate_proj",   "mlp_gate"},
+	{"mlp.up_proj",     "mlp_up"},
+	{"mlp.down_proj",   "mlp_fc2"},
+};
+const VisionNameEntry kQwenDeepstack[] = {
+	{"norm",        "norm"},
+	{"linear_fc1",  "fc1"},
+	{"linear_fc2",  "fc2"},
+};
+const VisionNameEntry kPixtralTop[] = {
+	{"patch_conv", "vision.patch_embed"},
+	{"ln_pre",     "vision.pre_ln"},
+};
+const VisionNameEntry kPixtralBlk[] = {
+	{"attention_norm",            "ln1"},
+	{"ffn_norm",                  "ln2"},
+	{"attention.q_proj",          "attn_q"},
+	{"attention.k_proj",          "attn_k"},
+	{"attention.v_proj",          "attn_v"},
+	{"attention.o_proj",          "attn_out"},
+	{"feed_forward.gate_proj",    "mlp_gate"},
+	{"feed_forward.up_proj",      "mlp_up"},
+	{"feed_forward.down_proj",    "mlp_fc2"},
+};
+const VisionNameEntry kSiglipTop[] = {
+	{"embeddings.patch_embedding",    "vision.patch_embed"},
+	{"embeddings.position_embedding", "vision.pos_embed"},
+	{"post_layernorm",                "vision.post_ln"},
+};
+const VisionNameEntry kSiglipBlk[] = {
+	{"layer_norm1",       "ln1"},
+	{"layer_norm2",       "ln2"},
+	{"self_attn.q_proj",  "attn_q"},
+	{"self_attn.k_proj",  "attn_k"},
+	{"self_attn.v_proj",  "attn_v"},
+	{"self_attn.out_proj","attn_out"},
+	{"mlp.fc1",           "mlp_fc1"},
+	{"mlp.fc2",           "mlp_fc2"},
+};
+const VisionNameEntry kProjTop[] = {
+	{"norm",                        "vision.merger.norm"},
+	{"patch_merger.merging_layer",  "vision.merger.patch_merger"},
+	{"linear_1",                    "vision.merger.fc1"},
+	{"linear_2",                    "vision.merger.fc2"},
+	{"mm_soft_emb_norm",            "vision.merger.soft_emb_norm"},
+	{"0",                           "vision.merger.fc1"},
+	{"2",                           "vision.merger.fc2"},
+};
+
+std::string ascii_lower(std::string s)
+{
+	for (char &c : s) {
+		if (c >= 'A' && c <= 'Z')
+			c = static_cast<char>(c - 'A' + 'a');
+	}
+	return s;
+}
+
+std::string json_str(const JsonValue *o, const char *key)
+{
+	if (o) {
+		if (const JsonValue *v = o->find(key); v && v->is_string())
+			return v->as_string();
+	}
+	return std::string();
+}
+
+bool json_f32x3(const JsonValue *o, const char *key, float out[3])
+{
+	const JsonValue *v = o ? o->find(key) : nullptr;
+	if (!v || !v->is_array() || v->as_array().size() != 3u)
+		return false;
+	float tmp[3];
+	for (size_t i = 0u; i < 3u; i++) {
+		const JsonValue &e = v->as_array()[i];
+		if (!e.is_number())
+			return false;
+		tmp[i] = static_cast<float>(e.as_double(0.0));
+	}
+	for (size_t i = 0u; i < 3u; i++)
+		out[i] = tmp[i];
+	return true;
+}
+
+bool json_i32_any(const JsonValue *a, const JsonValue *b, const char *key, int32_t &out)
+{
+	for (const JsonValue *o : {a, b}) {
+		if (!o)
+			continue;
+		if (const JsonValue *v = o->find(key); v && v->is_number()) {
+			const int64_t x = v->as_int(-1);
+			if (x >= 0 && x <= std::numeric_limits<int32_t>::max()) {
+				out = static_cast<int32_t>(x);
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+} /* namespace */
+
+bool hf_map_vision_tensor_name(const std::string &raw, std::string &out_canon)
+{
+	std::string s = raw;
+	if (starts_with(s, "model."))
+		s.erase(0u, std::strlen("model."));
+
+	enum class Fam { Qwen, Pixtral, Siglip, Proj };
+	Fam         fam = Fam::Qwen;
+	std::string rest;
+	if (starts_with(s, "visual.")) {
+		rest = s.substr(std::strlen("visual."));
+	} else if (starts_with(s, "vision_tower.")) {
+		rest = s.substr(std::strlen("vision_tower."));
+		if (starts_with(rest, "vision_model.")) {
+			fam = Fam::Siglip;
+			rest.erase(0u, std::strlen("vision_model."));
+		} else if (starts_with(rest, "transformer.") || starts_with(rest, "patch_conv.") ||
+			   starts_with(rest, "ln_pre.")) {
+			fam = Fam::Pixtral;
+		}
+	} else if (starts_with(s, "vision_model.")) {
+		fam  = Fam::Siglip;
+		rest = s.substr(std::strlen("vision_model."));
+	} else if (starts_with(s, "multi_modal_projector.")) {
+		fam  = Fam::Proj;
+		rest = s.substr(std::strlen("multi_modal_projector."));
+	} else if (starts_with(s, "mm_projector.")) {
+		fam  = Fam::Proj;
+		rest = s.substr(std::strlen("mm_projector."));
+	} else {
+		return false;
+	}
+
+	if (fam == Fam::Proj && rest == "mm_input_projection_weight") {
+		out_canon = "vision.merger.input_proj.weight";
+		return true;
+	}
+
+	std::string stem, suf;
+	if (ends_with(rest, ".weight")) {
+		stem = rest.substr(0u, rest.size() - 7u);
+		suf  = "weight";
+	} else if (ends_with(rest, ".bias")) {
+		stem = rest.substr(0u, rest.size() - 5u);
+		suf  = "bias";
+	} else {
+		return false;
+	}
+
+	std::string canon, idx, tail, leaf;
+	bool        ok = false;
+	switch (fam) {
+	case Fam::Qwen:
+		if (vision_split_indexed(stem, "blocks.", idx, tail)) {
+			ok = vision_lookup(CINDER_VNE(kQwenBlk), tail, leaf);
+			if (ok)
+				canon = "vision.blk." + idx + "." + leaf;
+		} else if (vision_split_indexed(stem, "deepstack_merger_list.", idx, tail)) {
+			ok = vision_lookup(CINDER_VNE(kQwenDeepstack), tail, leaf);
+			if (ok)
+				canon = "vision.deepstack." + idx + "." + leaf;
+		} else {
+			ok = vision_lookup(CINDER_VNE(kQwenTop), stem, canon);
+		}
+		break;
+	case Fam::Pixtral:
+		if (starts_with(stem, "transformer."))
+			stem.erase(0u, std::strlen("transformer."));
+		if (vision_split_indexed(stem, "layers.", idx, tail)) {
+			ok = vision_lookup(CINDER_VNE(kPixtralBlk), tail, leaf);
+			if (ok)
+				canon = "vision.blk." + idx + "." + leaf;
+		} else {
+			ok = vision_lookup(CINDER_VNE(kPixtralTop), stem, canon);
+		}
+		break;
+	case Fam::Siglip:
+		if (vision_split_indexed(stem, "encoder.layers.", idx, tail)) {
+			ok = vision_lookup(CINDER_VNE(kSiglipBlk), tail, leaf);
+			if (ok)
+				canon = "vision.blk." + idx + "." + leaf;
+		} else {
+			ok = vision_lookup(CINDER_VNE(kSiglipTop), stem, canon);
+		}
+		break;
+	case Fam::Proj:
+		ok = vision_lookup(CINDER_VNE(kProjTop), stem, canon);
+		break;
+	}
+	if (!ok)
+		return false;
+	out_canon = canon + "." + suf;
+	return true;
+}
+
+#undef CINDER_VNE
+
+int hf_parse_vision_config(const std::string &dir_path,
+			   const JsonValue &config_json,
+			   VisionConfig &out_cfg,
+			   std::string *err)
+{
+	out_cfg = VisionConfig{};
+	const JsonValue *vc = config_json.find("vision_config");
+	if (!vc || !vc->is_object()) {
+		set_err(err, "config.json has no vision_config");
+		return -ENOTSUP;
+	}
+	const JsonValue *rt = &config_json;
+	const JsonValue *tc = pick_text_config(config_json);
+
+	const std::string vtype = ascii_lower(json_str(vc, "model_type"));
+	const std::string rtype = ascii_lower(json_str(rt, "model_type"));
+	std::string       archs;
+	if (const JsonValue *a = rt->find("architectures"); a && a->is_array()) {
+		for (const JsonValue &e : a->as_array()) {
+			if (e.is_string())
+				archs += ascii_lower(e.as_string()) + " ";
+		}
+	}
+	const std::string rctx = rtype + " " + archs;
+	auto has = [](const std::string &s, const char *n) { return s.find(n) != std::string::npos; };
+
+	if (has(vtype, "pixtral"))
+		out_cfg.arch = VisionArch::Pixtral;
+	else if (has(vtype, "siglip"))
+		out_cfg.arch = VisionArch::SigLip;
+	else if (has(vtype, "qwen"))
+		out_cfg.arch = VisionArch::Qwen3Vl;
+	else if (has(rctx, "qwen"))
+		out_cfg.arch = VisionArch::Qwen3Vl;
+	else if (has(rctx, "pixtral") || has(rctx, "mistral3") || has(rctx, "ministral"))
+		out_cfg.arch = VisionArch::Pixtral;
+	else if (has(rctx, "gemma") || has(rctx, "siglip") || has(rctx, "llava") || has(rctx, "paligemma"))
+		out_cfg.arch = VisionArch::SigLip;
+	else {
+		set_err(err, "unsupported vision_config (model_type '" + vtype + "', root '" + rtype + "')");
+		return -ENOTSUP;
+	}
+
+	/* Per-architecture defaults. */
+	switch (out_cfg.arch) {
+	case VisionArch::Qwen3Vl:
+		out_cfg.norm_kind               = VisionNormKind::LayerNorm;
+		out_cfg.act_kind                = VisionActKind::GeluTanh;
+		out_cfg.pos_embed_kind          = VisionPosEmbedKind::Learned2DBilinear;
+		out_cfg.projector_kind          = VisionProjectorKind::QwenSpatialMerger;
+		out_cfg.patch_size              = 16u;
+		out_cfg.temporal_patch_size     = 2u;
+		out_cfg.spatial_merge_size      = 2u;
+		out_cfg.norm_eps                = 1e-6f;
+		out_cfg.min_pixels              = 65536u;
+		out_cfg.max_pixels              = 16777216u;
+		break;
+	case VisionArch::Pixtral:
+		out_cfg.norm_kind      = VisionNormKind::RmsNorm;
+		out_cfg.act_kind       = VisionActKind::SiluGated;
+		out_cfg.pos_embed_kind = VisionPosEmbedKind::None;
+		out_cfg.projector_kind = VisionProjectorKind::PixtralMergerMlp;
+		out_cfg.has_pre_norm   = true;
+		out_cfg.has_qkv_bias   = false;
+		out_cfg.has_mlp_bias   = false;
+		out_cfg.has_patch_bias = false;
+		out_cfg.patch_size     = 16u;
+		out_cfg.image_size     = 1024u;
+		out_cfg.norm_eps       = 1e-5f;
+		out_cfg.image_mean[0]  = 0.48145466f;
+		out_cfg.image_mean[1]  = 0.4578275f;
+		out_cfg.image_mean[2]  = 0.40821073f;
+		out_cfg.image_std[0]   = 0.26862954f;
+		out_cfg.image_std[1]   = 0.26130258f;
+		out_cfg.image_std[2]   = 0.27577711f;
+		break;
+	case VisionArch::SigLip:
+		out_cfg.norm_kind      = VisionNormKind::LayerNorm;
+		out_cfg.act_kind       = VisionActKind::GeluTanh;
+		out_cfg.pos_embed_kind = VisionPosEmbedKind::Learned2DBicubic;
+		out_cfg.projector_kind = VisionProjectorKind::Mlp2LayerGelu;
+		out_cfg.has_post_norm  = true;
+		out_cfg.patch_size     = 14u;
+		out_cfg.image_size     = 224u;
+		out_cfg.norm_eps       = 1e-6f;
+		break;
+	case VisionArch::None:
+		break;
+	}
+
+	bool resample_bilinear = false;
+	/* Preprocessor sidecar overrides defaults; vision_config below is authoritative. */
+	{
+		JsonValue   pp_root;
+		std::string raw;
+		const JsonValue *pp = nullptr;
+		if (!dir_path.empty() &&
+		    hf_read_file_string(hf_join_path(dir_path, "preprocessor_config.json"), raw) &&
+		    json_parse(raw, pp_root, nullptr) == 0 && pp_root.is_object()) {
+			pp = &pp_root;
+		} else if (!dir_path.empty() &&
+			   hf_read_file_string(hf_join_path(dir_path, "processor_config.json"), raw) &&
+			   json_parse(raw, pp_root, nullptr) == 0 && pp_root.is_object()) {
+			if (const JsonValue *ip = pp_root.find("image_processor"); ip && ip->is_object())
+				pp = ip;
+		}
+		if (pp) {
+			json_f32x3(pp, "image_mean", out_cfg.image_mean);
+			json_f32x3(pp, "image_std", out_cfg.image_std);
+			if (const JsonValue *rs = pp->find("resample"); rs && rs->is_number() && rs->as_int(-1) == 2)
+				resample_bilinear = true;
+			uint32_t u = 0u;
+			if (get_u32_any(pp, nullptr, "patch_size", u) && u > 0u)
+				out_cfg.patch_size = u;
+			if (get_u32_any(pp, nullptr, "temporal_patch_size", u) && u > 0u)
+				out_cfg.temporal_patch_size = u;
+			if (out_cfg.arch == VisionArch::Qwen3Vl) {
+				if (get_u32_any(pp, nullptr, "merge_size", u) && u > 0u)
+					out_cfg.spatial_merge_size = u;
+			}
+			const JsonValue *sz = pp->find("size");
+			if (sz && sz->is_object()) {
+				if (out_cfg.arch == VisionArch::Qwen3Vl) {
+					if (const JsonValue *v = sz->find("shortest_edge"); v && v->is_number() && v->as_int(0) > 0)
+						out_cfg.min_pixels = static_cast<uint64_t>(v->as_int(0));
+					if (const JsonValue *v = sz->find("longest_edge"); v && v->is_number() && v->as_int(0) > 0)
+						out_cfg.max_pixels = static_cast<uint64_t>(v->as_int(0));
+				} else if (out_cfg.arch == VisionArch::Pixtral) {
+					if (get_u32_any(sz, nullptr, "longest_edge", u) && u > 0u)
+						out_cfg.image_size = u;
+				} else if (get_u32_any(sz, nullptr, "height", u) && u > 0u) {
+					out_cfg.image_size = u;
+				}
+			}
+			if (out_cfg.arch == VisionArch::Qwen3Vl) {
+				if (const JsonValue *v = pp->find("min_pixels"); v && v->is_number() && v->as_int(0) > 0)
+					out_cfg.min_pixels = static_cast<uint64_t>(v->as_int(0));
+				if (const JsonValue *v = pp->find("max_pixels"); v && v->is_number() && v->as_int(0) > 0)
+					out_cfg.max_pixels = static_cast<uint64_t>(v->as_int(0));
+			}
+		}
+	}
+
+	if (!get_u32_any(vc, nullptr, "depth", out_cfg.depth))
+		get_u32_any(vc, nullptr, "num_hidden_layers", out_cfg.depth);
+	get_u32_any(vc, nullptr, "hidden_size", out_cfg.hidden_size);
+	get_u32_any(vc, nullptr, "intermediate_size", out_cfg.intermediate_size);
+	if (!get_u32_any(vc, nullptr, "num_heads", out_cfg.num_heads))
+		get_u32_any(vc, nullptr, "num_attention_heads", out_cfg.num_heads);
+	if (!get_u32_any(vc, nullptr, "in_channels", out_cfg.in_channels) &&
+	    !get_u32_any(vc, nullptr, "in_chans", out_cfg.in_channels))
+		get_u32_any(vc, nullptr, "num_channels", out_cfg.in_channels);
+	get_u32_any(vc, nullptr, "patch_size", out_cfg.patch_size);
+	get_u32_any(vc, nullptr, "temporal_patch_size", out_cfg.temporal_patch_size);
+	get_u32_any(vc, nullptr, "image_size", out_cfg.image_size);
+	get_u32_any(vc, nullptr, "num_position_embeddings", out_cfg.num_position_embeddings);
+	get_u32_any(vc, nullptr, "out_hidden_size", out_cfg.out_hidden_size);
+	if (!get_f32_any(vc, nullptr, "layer_norm_eps", out_cfg.norm_eps))
+		get_f32_any(vc, nullptr, "rms_norm_eps", out_cfg.norm_eps);
+	get_f32_any(vc, nullptr, "rope_theta", out_cfg.rope_theta);
+	if (const JsonValue *rp = vc->find("rope_parameters"); rp && rp->is_object())
+		get_f32_any(rp, nullptr, "rope_theta", out_cfg.rope_theta);
+
+	const std::string act = ascii_lower(json_str(vc, "hidden_act"));
+	if (out_cfg.arch == VisionArch::Qwen3Vl || out_cfg.arch == VisionArch::SigLip) {
+		if (act == "silu" || act == "swish")
+			out_cfg.act_kind = VisionActKind::SiluGated;
+		else if (act == "gelu")
+			out_cfg.act_kind = VisionActKind::GeluExact;
+		else if (act == "gelu_pytorch_tanh" || act == "gelu_new" || act == "gelu_fast")
+			out_cfg.act_kind = VisionActKind::GeluTanh;
+	}
+
+	if (const JsonValue *ds = vc->find("deepstack_visual_indexes"); ds && ds->is_array()) {
+		for (const JsonValue &e : ds->as_array()) {
+			const int64_t x = e.as_int(-1);
+			if (e.is_number() && x >= 0 && x <= std::numeric_limits<int32_t>::max())
+				out_cfg.deepstack_visual_indexes.push_back(static_cast<uint32_t>(x));
+		}
+	}
+
+	if (resample_bilinear)
+		out_cfg.use_bilinear_resize = true;
+
+	uint32_t text_hidden = 0u;
+	get_u32_any(tc, nullptr, "hidden_size", text_hidden);
+
+	switch (out_cfg.arch) {
+	case VisionArch::Qwen3Vl:
+		get_u32_any(vc, nullptr, "spatial_merge_size", out_cfg.spatial_merge_size);
+		break;
+	case VisionArch::Pixtral: {
+		uint32_t sm = 0u;
+		if (!get_u32_any(vc, nullptr, "spatial_merge_size", sm))
+			get_u32_any(rt, nullptr, "spatial_merge_size", sm);
+		if (sm > 1u) {
+			out_cfg.spatial_merge_size      = sm;
+			out_cfg.has_spatial_patch_merger = true;
+		}
+		break;
+	}
+	case VisionArch::SigLip: {
+		get_u32_any(rt, nullptr, "mm_tokens_per_image", out_cfg.mm_tokens_per_image);
+		if (out_cfg.mm_tokens_per_image != 0u) {
+			out_cfg.projector_kind = VisionProjectorKind::SigLipAvgPoolRms;
+			out_cfg.use_bilinear_resize = true;
+			/* Pooling kernel = patches-per-side / sqrt(mm_tokens_per_image). */
+			const uint32_t side = (out_cfg.patch_size > 0u) ? out_cfg.image_size / out_cfg.patch_size : 0u;
+			uint32_t       tok_side = 0u;
+			while ((tok_side + 1u) * (tok_side + 1u) <= out_cfg.mm_tokens_per_image)
+				tok_side++;
+			if (tok_side > 0u && tok_side * tok_side == out_cfg.mm_tokens_per_image &&
+			    side % tok_side == 0u)
+				out_cfg.spatial_merge_size = side / tok_side;
+		}
+		if (out_cfg.projector_kind == VisionProjectorKind::Mlp2LayerGelu)
+			out_cfg.has_post_norm = false;
+		break;
+	}
+	case VisionArch::None:
+		break;
+	}
+
+	if (out_cfg.num_position_embeddings == 0u &&
+	    out_cfg.pos_embed_kind != VisionPosEmbedKind::None && out_cfg.patch_size > 0u &&
+	    out_cfg.image_size > 0u) {
+		const uint32_t side = out_cfg.image_size / out_cfg.patch_size;
+		out_cfg.num_position_embeddings = side * side;
+	}
+	if (out_cfg.out_hidden_size == 0u)
+		out_cfg.out_hidden_size = text_hidden;
+
+	if (!json_i32_any(rt, tc, "image_token_id", out_cfg.image_token_id))
+		json_i32_any(rt, tc, "image_token_index", out_cfg.image_token_id);
+	json_i32_any(rt, tc, "vision_start_token_id", out_cfg.vision_start_token_id);
+	json_i32_any(rt, tc, "vision_end_token_id", out_cfg.vision_end_token_id);
+	json_i32_any(vc, rt, "image_break_token_id", out_cfg.image_break_token_id);
+	json_i32_any(vc, rt, "image_end_token_id", out_cfg.image_end_token_id);
+	for (const JsonValue *o : {vc, rt}) {
+		if (const JsonValue *v = o->find("vision_feature_layer"); v && v->is_number()) {
+			const int64_t x = v->as_int(-1);
+			if (x >= std::numeric_limits<int32_t>::min() && x <= std::numeric_limits<int32_t>::max())
+				out_cfg.vision_feature_layer = static_cast<int32_t>(x);
+			break;
+		}
+	}
+
+	if (!out_cfg.valid()) {
+		set_err(err, "incomplete vision_config in config.json");
+		return -EINVAL;
 	}
 	return 0;
 }
@@ -1283,19 +2094,16 @@ void hf_reconcile_model_config(
 		return;
 	const bool has_output_weight = (find_tensor("output.weight") != nullptr);
 	const TensorView *cls_out = find_tensor("cls.output.weight");
-	const uint32_t cls_num_labels =
-		(cls_out && cls_out->ndims >= 2u && cls_out->dims[1] <= std::numeric_limits<uint32_t>::max())
-			? static_cast<uint32_t>(cls_out->dims[1])
-			: 0u;
-	encoder_reconcile_post_load(cfg,
-				    has_output_weight,
-				    find_tensor("cls.pooler.weight") != nullptr,
-				    find_tensor("cls.norm.weight") != nullptr,
-				    cls_out != nullptr,
-				    cls_num_labels,
-				    find_tensor("position_embd.weight") != nullptr,
-				    find_tensor("token_type_embd.weight") != nullptr,
-				    find_tensor("token_embd_norm.weight") != nullptr);
+	const uint32_t cls_num_labels = (cls_out && cls_out->ndims >= 2u &&
+	                                 cls_out->dims[1] <= std::numeric_limits<uint32_t>::max())
+	                                        ? static_cast<uint32_t>(cls_out->dims[1])
+	                                        : 0u;
+	encoder_reconcile_post_load(cfg, has_output_weight,
+	                            find_tensor("cls.pooler.weight") != nullptr,
+	                            find_tensor("cls.norm.weight") != nullptr, cls_out != nullptr,
+	                            cls_num_labels, find_tensor("position_embd.weight") != nullptr,
+	                            find_tensor("token_type_embd.weight") != nullptr,
+	                            find_tensor("token_embd_norm.weight") != nullptr);
 	if (!has_output_weight && !cfg.is_encoder_only())
 		cfg.tied_embeddings = true;
 	for (uint32_t l = 0u; l < cfg.n_layers; l++) {

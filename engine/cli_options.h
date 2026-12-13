@@ -30,7 +30,10 @@ inline bool parse_mode(const std::string &s, ExecMode &out)
 	if (s == "expert-split")                 { out = ExecMode::ExpertSplit;   return true; }
 	if (s == "speculative")                  { out = ExecMode::Speculative;   return true; }
 	if (s == "prefill-decode")               { out = ExecMode::PrefillDecode; return true; }
-	if (s == "prefill-accel")                { out = ExecMode::PrefillAccel;  return true; }
+	if (s == "prefill-accel") {
+		out = ExecMode::PrefillAccel;
+		return true;
+	}
 	return false;
 }
 
@@ -710,7 +713,8 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	if (arg == "--pd-min-prompt-tokens") {
 		const char *v = require_arg("--pd-min-prompt-tokens");
 		if (!v || !parse_u32(v, opts.pd_min_prompt_tokens)) {
-			std::fprintf(stderr, "Error: invalid --pd-min-prompt-tokens (expected a token count >= 0)\n");
+			std::fprintf(stderr, "Error: invalid --pd-min-prompt-tokens (expected a "
+			                     "token count >= 0)\n");
 			return -1;
 		}
 		state.pd_min_prompt_tokens_set = true;

@@ -24,14 +24,14 @@ struct EngineOptions; /* engine/scheduler.h */
 
 /* Mirror of ExecMode / GpuChoice without pulling GPU runtime headers into zero-GPU CLI binaries. */
 enum class FitExecMode : uint32_t {
-	SingleCpu     = 0,
-	SingleMetal   = 1,
-	SingleHip     = 2,
-	LayerSplit    = 3,
-	Speculative   = 4,
+	SingleCpu = 0,
+	SingleMetal = 1,
+	SingleHip = 2,
+	LayerSplit = 3,
+	Speculative = 4,
 	PrefillDecode = 5,
-	ExpertSplit   = 6,
-	PrefillAccel  = 8, /* reserve 7 for SingleCuda to preserve ExecMode ABI */
+	ExpertSplit = 6,
+	PrefillAccel = 8, /* reserve 7 for SingleCuda to preserve ExecMode ABI */
 };
 
 enum class FitGpuChoice : uint32_t {

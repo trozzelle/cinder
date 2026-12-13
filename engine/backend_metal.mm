@@ -19,6 +19,7 @@
 #include "artifact_paths.h"
 #include "backend.h"
 #include "backend_state_coordinator.h"
+#include "encoder_model.h"
 #include "ggml_dequant.h"
 #include "glm5_model.h"
 #include "metal_quant_ops.h"
@@ -30,6 +31,8 @@
 #include "prefill_kernels.h"
 #include "scope_types.h"
 #include "kernels/metal_params.h"
+#include "vision_preprocess.h"
+#include <unordered_map>
 #include "metal_ops_embedded.inc"
 
 #include <algorithm>
@@ -396,6 +399,14 @@ struct MetalLayerWeights {
 	id<MTLBuffer> attn_k_norm_w    = nil;
 	bool          has_output_gate  = false;
 
+	/* Bidirectional encoder: LayerNorm biases and post-sublayer norms */
+	id<MTLBuffer> attn_norm_b = nil;
+	id<MTLBuffer> ffn_norm_b = nil;
+	id<MTLBuffer> attn_post_norm_w = nil;
+	id<MTLBuffer> attn_post_norm_b = nil;
+	id<MTLBuffer> ffn_post_norm_w = nil;
+	id<MTLBuffer> ffn_post_norm_b = nil;
+
 	/* QSA Sparse Indexer (qwen4exp FullAttention layers) */
 	bool          has_qsa      = false;
 	uint32_t      qsa_kpool    = 0u;
@@ -436,6 +447,13 @@ struct MetalLayerWeights {
 	MetalWeight ffn_up;
 	MetalWeight ffn_down;
 
+	/* Bidirectional encoder FFN: fused gate | up projection and optional biases (a 2-matrix GELU FFN leaves ffn_gate empty) */
+	bool has_ffn_gate_up = false;
+	MetalWeight ffn_gate_up;
+	id<MTLBuffer> ffn_gate_up_bias = nil;
+	id<MTLBuffer> ffn_up_bias = nil;
+	id<MTLBuffer> ffn_down_bias = nil;
+
 	/* MoE FFN (qwen35moe / qwen4exp) */
 	bool              is_moe            = false;
 	bool              moe_fused_gate_up = false;
@@ -475,9 +493,11 @@ struct MetalLayerState {
 	id<MTLBuffer> v_pool       = nil;
 	size_t        k_pool_bytes = 0u;
 	size_t        v_pool_bytes = 0u;
-	uint32_t      ring_blocks    = 0u; /* > 0: bounded per-slot SWA ring (k_pool / v_pool hold only ring blocks) */
-	uint32_t      sliding_window = 0u; /* > 0: attention restricted to the last sliding_window positions */
-	bool          rope_local     = false; /* Layer uses the unscaled local rope_theta_local table */
+	uint32_t ring_blocks =
+		0u; /* > 0: bounded per-slot SWA ring (k_pool / v_pool hold only ring blocks) */
+	uint32_t sliding_window =
+		0u; /* > 0: attention restricted to the last sliding_window positions */
+	bool rope_local = false; /* Layer uses the unscaled local rope_theta_local table */
 
 	/* Contiguous FP16 KV cache (used ONLY by slot-0-only mtp_state_) */
 	id<MTLBuffer> k_cache  = nil;
@@ -674,14 +694,23 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
-		if (cfg.is_bidirectional())
+		if (cfg.embed_scale != 1.0f || cfg.has_post_norms ||
+		    cfg.ffn_act != FfnActivation::SwiGlu || cfg.attn_scale_override > 0.0f ||
+		    cfg.attn_logit_softcap > 0.0f || cfg.final_logit_softcap > 0.0f) {
+			std::fprintf(stderr,
+			             "MetalBackend: Gemma model capabilities are not yet supported "
+			             "on this backend\n");
 			return -ENOTSUP;
+		}
 		if (!slice.experts_only) {
 			for (uint32_t l = layer_start; l < layer_end && l < cfg.n_layers; l++) {
-				if (cfg.qsa_compress_ratio(l) > 0u && cfg.layer_sliding_window(l) > 0u) {
-					std::fprintf(stderr,
-						     "MetalBackend: combined QSA sparse attention and sliding-window layer %u is not supported\n",
-						     l);
+				if (cfg.qsa_compress_ratio(l) > 0u &&
+				    cfg.layer_sliding_window(l) > 0u) {
+					std::fprintf(
+						stderr,
+						"MetalBackend: combined QSA sparse attention and "
+						"sliding-window layer %u is not supported\n",
+						l);
 					return -ENOTSUP;
 				}
 			}
@@ -754,6 +783,39 @@ public:
 				rc = upload_matrix_weight(*manifest.token_embd, token_embd_);
 				if (rc != 0)
 					goto fail;
+
+				if (manifest.position_embd) {
+					rc = upload_f32_tensor(
+						manifest.position_embd,
+						static_cast<size_t>(
+							manifest.position_embd->nelements()),
+						position_embd_buf_);
+					if (rc != 0)
+						goto fail;
+					position_embd_rows_ = manifest.position_embd->dims[1];
+				}
+				if (manifest.token_type_embd) {
+					rc = upload_f32_tensor(
+						manifest.token_type_embd,
+						static_cast<size_t>(
+							manifest.token_type_embd->nelements()),
+						token_type_embd_buf_);
+					if (rc != 0)
+						goto fail;
+					token_type_rows_ = manifest.token_type_embd->dims[1];
+				}
+				if (manifest.token_embd_norm) {
+					rc = upload_f32_tensor(manifest.token_embd_norm,
+					                       cfg_.d_model, token_embd_norm_w_);
+					if (rc != 0)
+						goto fail;
+				}
+				if (manifest.token_embd_norm_bias) {
+					rc = upload_f32_tensor(manifest.token_embd_norm_bias,
+					                       cfg_.d_model, token_embd_norm_b_);
+					if (rc != 0)
+						goto fail;
+				}
 			}
 
 			if (manifest.has_head) {
@@ -765,6 +827,13 @@ public:
 					rc = upload_f32_tensor(manifest.output_norm, cfg_.d_model, output_norm_w_);
 					if (rc != 0)
 						goto fail;
+					if (manifest.output_norm_bias) {
+						rc = upload_f32_tensor(manifest.output_norm_bias,
+						                       cfg_.d_model,
+						                       output_norm_b_);
+						if (rc != 0)
+							goto fail;
+					}
 				}
 
 				if (manifest.tied_lm_head && token_embd_.valid()) {
@@ -803,6 +872,21 @@ public:
 
 			{
 				const NSUInteger max_tg_mem = [device_ maxThreadgroupMemoryLength];
+				if (cfg_.is_bidirectional()) {
+					if (cfg_.head_dim > 512u || cfg_.n_kv_heads == 0u ||
+					    (cfg_.n_heads % cfg_.n_kv_heads) != 0u ||
+					    [pso_bidir_attn_ maxTotalThreadsPerThreadgroup] <
+					            128u) {
+						std::fprintf(stderr,
+						             "MetalBackend: unsupported "
+						             "bidirectional attention geometry "
+						             "(heads=%u kv_heads=%u head_dim=%u)\n",
+						             cfg_.n_heads, cfg_.n_kv_heads,
+						             cfg_.head_dim);
+						rc = -EINVAL;
+						goto fail;
+					}
+				}
 				if (has_any_full_ && !cfg_.uses_mla()) {
 					const size_t attn_dyn = align16(4u * static_cast<size_t>(cfg_.head_dim) * sizeof(float));
 					size_t attn_static = std::max({
@@ -847,11 +931,14 @@ public:
 				}
 			}
 
-			if (!cfg_.uses_mla() && !cfg_.is_inkling2()) {
-				const uint32_t rdim = (cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
+			if (!cfg_.uses_mla() && !cfg_.is_inkling2() && cfg_.encoder.use_rope) {
+				const uint32_t rdim =
+					(cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
 				if (rdim >= 2u) {
 					std::vector<float> tbl;
-					rc = compute_rope_inv_freq(rdim, cfg_.rope_theta, cfg_.rope_scaling, tbl, rope_mscale_);
+					rc = compute_rope_inv_freq(rdim, cfg_.rope_theta,
+					                           cfg_.rope_scaling, tbl,
+					                           rope_mscale_);
 					if (rc != 0)
 						goto fail;
 					rc = upload_rope_table(tbl, rope_inv_freq_buf_);
@@ -859,25 +946,46 @@ public:
 						goto fail;
 					if (cfg_.rope_theta_local > 0.0f) {
 						float local_ms = 1.0f;
-						rc = compute_rope_inv_freq(rdim, cfg_.rope_theta_local, RopeScalingParams{},
-									   tbl, local_ms);
+						rc = compute_rope_inv_freq(
+							rdim, cfg_.rope_theta_local,
+							RopeScalingParams{}, tbl, local_ms);
 						if (rc != 0)
 							goto fail;
-						rc = upload_rope_table(tbl, rope_inv_freq_local_buf_);
+						rc = upload_rope_table(tbl,
+						                       rope_inv_freq_local_buf_);
 						if (rc != 0)
 							goto fail;
+					}
+				}
+				/* 3D MRoPE: per-rotary-pair axis LUT (0 = T, 1 = H, 2 = W). */
+				if (cfg_.has_mrope() && rdim >= 2u) {
+					std::vector<uint8_t> lut;
+					vision_build_mrope_axis_lut(cfg_.mrope, rdim, lut);
+					if (lut.size() != static_cast<size_t>(rdim / 2u)) {
+						rc = -EINVAL;
+						goto fail;
+					}
+					release_buf(mrope_axis_lut_buf_);
+					mrope_axis_lut_buf_ = upload_raw_buf(lut.data(), lut.size());
+					if (mrope_axis_lut_buf_ == nil) {
+						rc = -ENOMEM;
+						goto fail;
 					}
 				}
 				bool any_qsa = false;
 				for (const auto &lw : layers_)
 					any_qsa = any_qsa || (lw.has_qsa && lw.qsa_kpool > 0u);
 				if (any_qsa && cfg_.indexer_head_dim >= 2u) {
-					const uint32_t idx_hd   = cfg_.indexer_head_dim;
-					const uint32_t idx_rdim = (cfg_.rotary_dim > 0u && cfg_.rotary_dim < idx_hd)
-								  ? cfg_.rotary_dim : idx_hd;
+					const uint32_t idx_hd = cfg_.indexer_head_dim;
+					const uint32_t idx_rdim =
+						(cfg_.rotary_dim > 0u && cfg_.rotary_dim < idx_hd)
+							? cfg_.rotary_dim
+							: idx_hd;
 					float qsa_ms = 1.0f;
 					std::vector<float> tbl;
-					rc = compute_rope_inv_freq(idx_rdim, cfg_.rope_theta, RopeScalingParams{}, tbl, qsa_ms);
+					rc = compute_rope_inv_freq(idx_rdim, cfg_.rope_theta,
+					                           RopeScalingParams{}, tbl,
+					                           qsa_ms);
 					if (rc != 0)
 						goto fail;
 					rc = upload_rope_table(tbl, qsa_rope_inv_freq_buf_);
@@ -902,7 +1010,8 @@ public:
 				geom.has_ple            = cfg_.has_ple();
 				geom.require_4b_align   = true;
 				geom.require_mtl_buffer = true;
-				geom.supports_swa_ring  = true;
+				geom.supports_swa_ring = true;
+				geom.bidirectional = cfg_.is_bidirectional();
 				if (!experts_only_) {
 					const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
 									 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
@@ -921,7 +1030,9 @@ public:
 						ld.kind      = lw.kind;
 						ld.has_qsa   = (lw.has_qsa && lw.qsa_kpool > 0u);
 						ld.sliding_window = cfg_.layer_sliding_window(
-							layer_start_ + static_cast<uint32_t>(&lw - layers_.data()));
+							layer_start_ +
+							static_cast<uint32_t>(&lw -
+						                              layers_.data()));
 						ld.qsa_kpool = lw.qsa_kpool;
 						if (lw.kind == LayerKind::LinearAttention) {
 							ld.conv_bytes = conv_b;
@@ -1264,7 +1375,178 @@ public:
 		return 0;
 	}
 
+	/* ------------------------------------------------------------------ */
+	/* Multimodal hooks: visual-row injection, DeepStack, 3D MRoPE         */
+	/* ------------------------------------------------------------------ */
+
+	/* Row indices must be in range and unique (a duplicate would race in the scatter kernels). */
+	static bool rows_valid_unique(const uint32_t *rows, uint32_t n_rows, uint32_t n_tokens)
+	{
+		std::vector<uint8_t> seen(n_tokens, 0u);
+		for (uint32_t i = 0u; i < n_rows; i++) {
+			if (rows[i] >= n_tokens || seen[rows[i]])
+				return false;
+			seen[rows[i]] = 1u;
+		}
+		return true;
+	}
+
+	int inject_token_embeddings(uint32_t n_tokens,
+				    const uint32_t *row_indices,
+				    const float *embeddings,
+				    uint32_t n_rows) override
+	{
+		if (n_rows == 0u)
+			return 0;
+		if (!has_embed_ || !row_indices || !embeddings || n_tokens == 0u ||
+		    scratch_tokens_ < n_tokens || hidden_buf_ == nil || pso_inject_rows_ == nil)
+			return -EINVAL;
+		if (!rows_valid_unique(row_indices, n_rows, n_tokens))
+			return -EINVAL;
+		int rc = 0;
+		@autoreleasepool {
+			id<MTLBuffer> rb = upload_raw_buf(row_indices, static_cast<size_t>(n_rows) * sizeof(uint32_t));
+			id<MTLBuffer> eb = upload_raw_buf(embeddings,
+							  static_cast<size_t>(n_rows) * cfg_.d_model * sizeof(float));
+			if (rb == nil || eb == nil) {
+				rc = -ENOMEM;
+			} else {
+				id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+				id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+				if (enc == nil) {
+					rc = -ENOMEM;
+				} else {
+					encode_rows_kernel(enc, pso_inject_rows_, n_tokens, rb, eb, n_rows);
+					[enc endEncoding];
+					[cb commit];
+					track_cb(cb);
+				}
+			}
+			release_buf(rb);
+			release_buf(eb);
+		}
+		return rc;
+	}
+
+	int set_deepstack_embeddings(uint32_t layer,
+				     uint32_t n_tokens,
+				     const uint32_t *row_indices,
+				     const float *embeddings,
+				     uint32_t n_rows) override
+	{
+		auto it = pending_deepstack_.find(layer);
+		if (it != pending_deepstack_.end()) {
+			release_buf(it->second.rows);
+			release_buf(it->second.emb);
+			pending_deepstack_.erase(it);
+		}
+		if (n_rows == 0u)
+			return 0;
+		if (!has_embed_ || !row_indices || !embeddings || n_tokens == 0u || pso_add_rows_ == nil)
+			return -EINVAL;
+		if (!rows_valid_unique(row_indices, n_rows, n_tokens))
+			return -EINVAL;
+		PendingDeepStack e;
+		e.rows = upload_raw_buf(row_indices, static_cast<size_t>(n_rows) * sizeof(uint32_t));
+		e.emb  = upload_raw_buf(embeddings, static_cast<size_t>(n_rows) * cfg_.d_model * sizeof(float));
+		if (e.rows == nil || e.emb == nil) {
+			release_buf(e.rows);
+			release_buf(e.emb);
+			return -ENOMEM;
+		}
+		e.n_rows                = n_rows;
+		pending_deepstack_[layer] = e;
+		return 0;
+	}
+
+	int set_mrope_positions(const int32_t *pos_3d, uint32_t n_tokens) override
+	{
+		release_buf(pending_mrope_buf_);
+		pending_mrope_tokens_ = 0u;
+		if (n_tokens == 0u)
+			return 0;
+		if (!pos_3d || !cfg_.has_mrope() || mrope_axis_lut_buf_ == nil || pso_rope_mrope_ == nil)
+			return -EINVAL;
+		pending_mrope_buf_ = upload_raw_buf(pos_3d, static_cast<size_t>(n_tokens) * 3u * sizeof(int32_t));
+		if (pending_mrope_buf_ == nil)
+			return -ENOMEM;
+		pending_mrope_tokens_ = n_tokens;
+		return 0;
+	}
+
+	void set_slot_mrope_delta(uint32_t slot_id, int32_t delta) override
+	{
+		if (slot_id < slot_mrope_delta_.size())
+			slot_mrope_delta_[slot_id] = delta;
+	}
+
+	int32_t slot_mrope_delta(uint32_t slot_id) const override
+	{
+		return slot_id < slot_mrope_delta_.size() ? slot_mrope_delta_[slot_id] : 0;
+	}
+
+	/* RoPE position of the token stored at KV index kv_pos: max(0, kv_pos + mrope_delta). KV storage stays linear. */
+	uint32_t rope_position(uint32_t slot_id, uint32_t kv_pos) const
+	{
+		const int64_t delta = slot_id < slot_mrope_delta_.size() ? slot_mrope_delta_[slot_id] : 0;
+		return static_cast<uint32_t>(std::max<int64_t>(0, static_cast<int64_t>(kv_pos) + delta));
+	}
+
+	/* Transient per-chunk multimodal inputs never outlive the run_layer_range_slot() call that consumes them. */
+	void clear_pending_multimodal()
+	{
+		for (auto &kv : pending_deepstack_) {
+			release_buf(kv.second.rows);
+			release_buf(kv.second.emb);
+		}
+		pending_deepstack_.clear();
+		release_buf(pending_mrope_buf_);
+		pending_mrope_tokens_ = 0u;
+	}
+
+	void encode_rows_kernel(id<MTLComputeCommandEncoder> enc,
+				id<MTLComputePipelineState> pso,
+				uint32_t n_tokens,
+				id<MTLBuffer> rows,
+				id<MTLBuffer> emb,
+				uint32_t n_rows) const
+	{
+		InjectRowsParams ip{n_rows, cfg_.hc_mult, cfg_.d_model, n_tokens};
+		[enc setComputePipelineState:pso];
+		[enc setBuffer:hidden_buf_ offset:0 atIndex:0];
+		[enc setBuffer:rows offset:0 atIndex:1];
+		[enc setBuffer:emb offset:0 atIndex:2];
+		[enc setBytes:&ip length:sizeof(ip) atIndex:3];
+		dispatch_1d(enc, pso, n_rows * cfg_.hc_mult * cfg_.d_model);
+	}
+
+	/* DeepStack residual of `layer`, added to the matching visual rows after the layer completes. */
+	void encode_deepstack_for_layer(id<MTLComputeCommandEncoder> enc, uint32_t layer, uint32_t n_tokens) const
+	{
+		if (pending_deepstack_.empty())
+			return;
+		auto it = pending_deepstack_.find(layer);
+		if (it == pending_deepstack_.end())
+			return;
+		encode_rows_kernel(enc, pso_add_rows_, n_tokens, it->second.rows, it->second.emb, it->second.n_rows);
+	}
+
 	int embed_tokens(const int32_t *token_ids, uint32_t n_tokens) override
+	{
+		return embed_tokens_impl(token_ids, nullptr, n_tokens);
+	}
+
+	int embed_tokens_with_types(const int32_t *token_ids, const int32_t *token_type_ids,
+	                            uint32_t n_tokens) override
+	{
+		if (token_type_ids && !cfg_.is_bidirectional())
+			return -ENOTSUP;
+		return embed_tokens_impl(token_ids, token_type_ids, n_tokens);
+	}
+
+	/* Embedding lookup; a bidirectional encoder then adds position / token-type rows, scales, and applies the embedding LayerNorm. */
+	int embed_tokens_impl(const int32_t *token_ids, const int32_t *token_type_ids,
+	                      uint32_t n_tokens)
 	{
 		if (!has_embed_ || !token_ids || n_tokens == 0u || !token_embd_.valid())
 			return -EINVAL;
@@ -1273,6 +1555,26 @@ public:
 			int32_t id = token_ids[t];
 			if (id < 0 || static_cast<uint32_t>(id) >= cfg_.vocab_size)
 				return -EINVAL;
+		}
+
+		std::vector<int32_t> type_ids;
+		if (cfg_.is_bidirectional()) {
+			if (cfg_.has_mhc())
+				return -EINVAL;
+			if (position_embd_buf_ != nil &&
+			    static_cast<uint64_t>(cfg_.encoder.pos_embd_offset) + n_tokens >
+			            position_embd_rows_)
+				return -EINVAL;
+			if (token_type_embd_buf_ != nil) {
+				type_ids.assign(n_tokens, 0);
+				for (uint32_t t = 0; token_type_ids && t < n_tokens; t++) {
+					if (token_type_ids[t] < 0 ||
+					    static_cast<uint64_t>(token_type_ids[t]) >=
+					            token_type_rows_)
+						return -EINVAL;
+					type_ids[t] = token_type_ids[t];
+				}
+			}
 		}
 
 		int rc = ensure_scratch(n_tokens);
@@ -1288,8 +1590,18 @@ public:
 		}
 
 		@autoreleasepool {
-			if (!use_inline_bytes)
+			const bool has_pos = cfg_.is_bidirectional() && (position_embd_buf_ != nil);
+			const bool has_type =
+				cfg_.is_bidirectional() && (token_type_embd_buf_ != nil);
+			if (!use_inline_bytes) {
 				std::memcpy([token_ids_buf_ contents], token_ids, ids_bytes);
+				if (has_type) {
+					if (token_type_ids_buf_ == nil)
+						return -ENOMEM;
+					std::memcpy([token_type_ids_buf_ contents], type_ids.data(),
+					            ids_bytes);
+				}
+			}
 
 			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
 			if (cb == nil)
@@ -1308,6 +1620,46 @@ public:
 			if (rc != 0) {
 				[enc endEncoding];
 				return rc;
+			}
+
+			if (cfg_.is_bidirectional()) {
+				if (has_pos || has_type || cfg_.encoder.embed_scale != 1.0f) {
+					MetalPosTypeEmbedParams ep{};
+					ep.n_tokens = n_tokens;
+					ep.d_model = cfg_.d_model;
+					ep.embed_scale = cfg_.encoder.embed_scale;
+					ep.pos_offset = cfg_.encoder.pos_embd_offset;
+					ep.has_pos = has_pos ? 1u : 0u;
+					ep.has_type = has_type ? 1u : 0u;
+					[enc setComputePipelineState:pso_pos_type_embed_];
+					[enc setBuffer:hidden_buf_ offset:0 atIndex:0];
+					[enc setBuffer:(has_pos ? position_embd_buf_ : dummy_buf_)
+						 offset:0
+						atIndex:1];
+					[enc setBuffer:(has_type ? token_type_embd_buf_
+					                         : dummy_buf_)
+						 offset:0
+						atIndex:2];
+					if (!has_type) {
+						[enc setBuffer:dummy_buf_ offset:0 atIndex:3];
+					} else if (use_inline_bytes) {
+						[enc setBytes:type_ids.data()
+							 length:ids_bytes
+							atIndex:3];
+					} else {
+						[enc setBuffer:token_type_ids_buf_
+							 offset:0
+							atIndex:3];
+					}
+					[enc setBytes:&ep length:sizeof(ep) atIndex:4];
+					dispatch_1d(enc, pso_pos_type_embed_,
+					            n_tokens * cfg_.d_model);
+				}
+				if (token_embd_norm_w_ != nil) {
+					encode_layernorm(enc, hidden_buf_, token_embd_norm_w_,
+					                 token_embd_norm_b_, hidden_buf_, n_tokens,
+					                 cfg_.d_model);
+				}
 			}
 
 			if (cfg_.has_mhc()) {
@@ -1334,6 +1686,13 @@ public:
 				 uint32_t pos,
 				 uint32_t n_tokens) override
 	{
+		/* Transient multimodal inputs only apply to this chunk (cleared on every exit). */
+		struct PendingGuard {
+			MetalBackend *self;
+			~PendingGuard() { self->clear_pending_multimodal(); }
+		} pending_guard{this};
+		if (pending_mrope_tokens_ != 0u && pending_mrope_tokens_ != n_tokens)
+			return -EINVAL;
 		if (experts_only_ || slot_id >= max_slots_)
 			return -EINVAL;
 		if (n_tokens == 0u || pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
@@ -1344,6 +1703,12 @@ public:
 			    std::numeric_limits<uint32_t>::max())
 			return -EINVAL;
 
+		if (cfg_.is_bidirectional()) {
+			if (pos != 0u)
+				return -EINVAL;
+			return run_bidir_layers_metal(layer_start, layer_end, n_tokens);
+		}
+
 		return run_layer_range_impl(layer_start, layer_end,
 					    SlotBatchSpec::single(slot_id, pos, n_tokens));
 	}
@@ -1353,8 +1718,11 @@ public:
 				    const BatchItem *items,
 				    uint32_t n_items) override
 	{
+		clear_pending_multimodal();
 		if (n_items == 0u)
 			return 0;
+		if (cfg_.is_bidirectional())
+			return -ENOTSUP;
 		if (experts_only_ || max_slots_ == 0u || max_seq_len_ == 0u)
 			return -EINVAL;
 		int vrc = validate_batch_items(items, n_items, max_slots(), max_seq_len_,
@@ -1385,7 +1753,7 @@ public:
 			return 0;
 
 		if (int swa_rc = validate_swa_ring_chunk(layer_start, layer_end,
-							 batched_n_tokens_for_guard(spec));
+		                                         batched_n_tokens_for_guard(spec));
 		    swa_rc != 0)
 			return swa_rc;
 
@@ -1422,6 +1790,7 @@ public:
 				for (uint32_t l = layer_start; l < layer_end; l++) {
 					const size_t idx = l - layer_start_;
 					encode_full_layer_impl(enc, layers_[idx], states_[idx], spec);
+					encode_deepstack_for_layer(enc, l, spec.n_tokens);
 					if (!packed_steer.empty())
 						encode_scope_steering(enc, l, spec, packed_steer);
 				}
@@ -1479,6 +1848,7 @@ public:
 					if (enc == nil)
 						return -ENOMEM;
 					encode_ffn_sublayer_impl(enc, lw, spec.n_tokens);
+					encode_deepstack_for_layer(enc, l, spec.n_tokens);
 					if (!packed_steer.empty())
 						encode_scope_steering(enc, l, spec, packed_steer);
 					[enc endEncoding];
@@ -1510,6 +1880,7 @@ public:
 						return -ENOMEM;
 					encode_attention_sublayer_impl(enc, lw, st, spec);
 					encode_ffn_sublayer_impl(enc, lw, spec.n_tokens);
+					encode_deepstack_for_layer(enc, l, spec.n_tokens);
 					if (!packed_steer.empty())
 						encode_scope_steering(enc, l, spec, packed_steer);
 					[enc endEncoding];
@@ -1524,6 +1895,7 @@ public:
 					if (enc == nil)
 						return -ENOMEM;
 					encode_full_layer_impl(enc, lw, st, spec);
+					encode_deepstack_for_layer(enc, l, spec.n_tokens);
 					if (!packed_steer.empty())
 						encode_scope_steering(enc, l, spec, packed_steer);
 					[enc endEncoding];
@@ -1615,10 +1987,21 @@ public:
 	{
 		if (!has_head_ || !out_hidden || n_tokens == 0u)
 			return -EINVAL;
-		if (!hc_head_.valid && output_norm_w_ == nil)
+		if (!hc_head_.valid && output_norm_w_ == nil && !cfg_.is_bidirectional())
 			return -EINVAL;
 		if (scratch_tokens_ < n_tokens || hidden_buf_ == nil || x_norm_buf_ == nil)
 			return -EINVAL;
+
+		if (!hc_head_.valid && output_norm_w_ == nil) {
+			/* BERT / XLM-R: the post-LayerNorm hidden state is the output. */
+			int src = sync();
+			if (src != 0)
+				return src;
+			std::memcpy(out_hidden, [hidden_buf_ contents],
+			            static_cast<size_t>(n_tokens) * cfg_.d_model * sizeof(float));
+			h_nextn_tokens_ = 0u;
+			return 0;
+		}
 
 		int rc = 0;
 		@autoreleasepool {
@@ -1634,6 +2017,9 @@ public:
 				encode_mhc_pre_mix(enc, hidden_buf_, 0u, hc_head_, n_tokens, x_norm_buf_, nil);
 			} else if (cfg_.is_glm5()) {
 				encode_glm5_head_norm(enc, 0u, n_tokens, x_norm_buf_);
+			} else if (cfg_.encoder.use_layer_norm) {
+				encode_layernorm(enc, hidden_buf_, output_norm_w_, output_norm_b_,
+				                 x_norm_buf_, n_tokens, cfg_.d_model);
 			} else {
 				encode_rmsnorm(enc, hidden_buf_, 0u, output_norm_w_, x_norm_buf_,
 					       n_tokens, cfg_.d_model, cfg_.rms_eps);
@@ -1863,26 +2249,20 @@ public:
 		return state_coord_.layer_state_bytes(cfg_, layer, n_tokens);
 	}
 
-	int export_layer_state_slot(uint32_t slot_id,
-				    uint32_t layer,
-				    uint32_t pos_start,
-				    uint32_t n_tokens,
-				    macrdna_metal_buf_t *shared,
-				    size_t byte_offset) override
+	int export_layer_state_slot(uint32_t slot_id, uint32_t layer, uint32_t pos_start,
+	                            uint32_t n_tokens, macrdna_metal_buf_t *shared,
+	                            size_t byte_offset) override
 	{
-		return state_coord_.transfer_layer_state(
-			cfg_, slot_id, layer, pos_start, n_tokens, shared, byte_offset, true, *this);
+		return state_coord_.transfer_layer_state(cfg_, slot_id, layer, pos_start, n_tokens,
+		                                         shared, byte_offset, true, *this);
 	}
 
-	int import_layer_state_slot(uint32_t slot_id,
-				    uint32_t layer,
-				    uint32_t pos_start,
-				    uint32_t n_tokens,
-				    macrdna_metal_buf_t *shared,
-				    size_t byte_offset) override
+	int import_layer_state_slot(uint32_t slot_id, uint32_t layer, uint32_t pos_start,
+	                            uint32_t n_tokens, macrdna_metal_buf_t *shared,
+	                            size_t byte_offset) override
 	{
-		return state_coord_.transfer_layer_state(
-			cfg_, slot_id, layer, pos_start, n_tokens, shared, byte_offset, false, *this);
+		return state_coord_.transfer_layer_state(cfg_, slot_id, layer, pos_start, n_tokens,
+		                                         shared, byte_offset, false, *this);
 	}
 
 	int capture_state_snapshot_slot(uint32_t slot_id,
@@ -1890,7 +2270,10 @@ public:
 					uint32_t mtp_seq_len,
 					StateSnapshot &out) override
 	{
-		return state_coord_.capture_state_snapshot_slot(slot_id, seq_len, mtp_seq_len, out, *this);
+		const int rc = state_coord_.capture_state_snapshot_slot(slot_id, seq_len, mtp_seq_len, out, *this);
+		if (rc == 0)
+			out.mrope_delta = slot_mrope_delta(slot_id);
+		return rc;
 	}
 
 	int restore_state_snapshot_slot(uint32_t slot_id,
@@ -1898,17 +2281,22 @@ public:
 					uint32_t restore_seq_len = 0u,
 					uint32_t skip_kv_blocks = 0u) override
 	{
-		return state_coord_.restore_state_snapshot_slot(
+		const int rc = state_coord_.restore_state_snapshot_slot(
 			slot_id, snap, restore_seq_len, skip_kv_blocks, *this);
+		if (rc == 0)
+			set_slot_mrope_delta(slot_id, snap.mrope_delta);
+		return rc;
 	}
 
-	int restore_state_snapshot_prefix_slot(uint32_t slot_id,
-					       const StateSnapshot &snap,
-					       uint32_t restore_seq_len = 0u,
-					       uint32_t skip_kv_blocks = 0u) override
+	int restore_state_snapshot_prefix_slot(uint32_t slot_id, const StateSnapshot &snap,
+	                                       uint32_t restore_seq_len = 0u,
+	                                       uint32_t skip_kv_blocks = 0u) override
 	{
-		return state_coord_.restore_state_snapshot_prefix_slot(
+		const int rc = state_coord_.restore_state_snapshot_prefix_slot(
 			slot_id, snap, restore_seq_len, skip_kv_blocks, *this);
+		if (rc == 0)
+			set_slot_mrope_delta(slot_id, snap.mrope_delta);
+		return rc;
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -1929,12 +2317,21 @@ public:
 	{
 		if (out_remote_active)
 			*out_remote_active = 0u;
-		if (slot_id >= max_slots_ || pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
+		if (pending_mrope_tokens_ != 0u && pending_mrope_tokens_ != n_tokens) {
+			clear_pending_multimodal();
 			return -EINVAL;
-		return run_layer_split_moe_begin_impl(layer, SlotBatchSpec::single(slot_id, pos, n_tokens),
-						      remote_exp_start, remote_exp_end,
-						      shared, in_offset, route_offset,
-						      wire_f32, out_remote_active);
+		}
+		if (slot_id >= max_slots_ || pos > max_seq_len_ || n_tokens > max_seq_len_ - pos) {
+			clear_pending_multimodal();
+			return -EINVAL;
+		}
+		const int rc = run_layer_split_moe_begin_impl(layer, SlotBatchSpec::single(slot_id, pos, n_tokens),
+							      remote_exp_start, remote_exp_end,
+							      shared, in_offset, route_offset,
+							      wire_f32, out_remote_active);
+		if (rc != 0)
+			clear_pending_multimodal();
+		return rc;
 	}
 
 	int run_layer_split_moe_begin_batched(uint32_t layer,
@@ -1950,6 +2347,7 @@ public:
 	{
 		if (out_remote_active)
 			*out_remote_active = 0u;
+		clear_pending_multimodal();
 		if (n_items == 0u)
 			return 0;
 		if (experts_only_ || max_slots_ == 0u || max_seq_len_ == 0u)
@@ -2011,7 +2409,9 @@ public:
 
 		*out_remote_active = 0u;
 
-		if (int swa_rc = validate_swa_ring_chunk(layer, layer + 1u, batched_n_tokens_for_guard(spec)); swa_rc != 0)
+		if (int swa_rc = validate_swa_ring_chunk(layer, layer + 1u,
+		                                         batched_n_tokens_for_guard(spec));
+		    swa_rc != 0)
 			return swa_rc;
 
 		if (state_coord_.has_paged_kv()) {
@@ -2225,6 +2625,20 @@ public:
 				       bool has_remote,
 				       bool wire_f32) override
 	{
+		const int rc = run_layer_split_moe_finish_impl(layer, n_tokens, shared, out_offset,
+							       has_remote, wire_f32);
+		if (rc != 0 || layer + 1u >= layer_end_)
+			clear_pending_multimodal();
+		return rc;
+	}
+
+	int run_layer_split_moe_finish_impl(uint32_t layer,
+				       uint32_t n_tokens,
+				       macrdna_metal_buf_t *shared,
+				       size_t out_offset,
+				       bool has_remote,
+				       bool wire_f32)
+	{
 		if (experts_only_ || n_tokens == 0u)
 			return -EINVAL;
 		if (layer < layer_start_ || layer >= layer_end_)
@@ -2302,6 +2716,8 @@ public:
 			}
 
 			encode_post_ffn_residual(enc, lw, n_tokens, proj_buf_);
+			if (!split_batched_)
+				encode_deepstack_for_layer(enc, layer, n_tokens);
 			if (!packed_steer.empty())
 				encode_scope_steering(enc, layer, split_spec, packed_steer);
 
@@ -2986,54 +3402,66 @@ private:
 	static const std::vector<PsoSpec> &pso_table()
 	{
 		static const std::vector<PsoSpec> kTable = {
-			{"rmsnorm",                          &MetalBackend::pso_rmsnorm_},
-			{"split_q_gate",                     &MetalBackend::pso_split_q_},
-			{"rope_apply",                       &MetalBackend::pso_rope_},
-			{"kv_cache_write",                   &MetalBackend::pso_kv_write_},
-			{"gqa_attention",                    &MetalBackend::pso_gqa_attn_},
-			{"swiglu_mul",                       &MetalBackend::pso_swiglu_},
-			{"add_residual",                     &MetalBackend::pso_add_res_},
-			{"zero_f32",                         &MetalBackend::pso_zero_f32_},
-			{"concat_2d",                        &MetalBackend::pso_concat_2d_},
-			{"deltanet_conv1d_silu",             &MetalBackend::pso_conv1d_},
-			{"deltanet_recurrence_norm",         &MetalBackend::pso_deltanet_},
-			{"pack_fp32_to_fp16",                &MetalBackend::pso_pack_f16_},
-			{"unpack_fp16_to_fp32",              &MetalBackend::pso_unpack_f16_},
-			{"add_fp16_to_fp32",                 &MetalBackend::pso_add_f16_},
-			{"moe_router_topk",                  &MetalBackend::pso_moe_router_},
-			{"shared_expert_gate_add",           &MetalBackend::pso_shexp_gate_add_},
-			{"mhc_broadcast_embed",              &MetalBackend::pso_mhc_broadcast_},
-			{"mhc_rmsnorm",                      &MetalBackend::pso_mhc_rmsnorm_},
-			{"mhc_split_scale_silu",             &MetalBackend::pso_mhc_split_silu_},
-			{"mhc_mix_gated",                    &MetalBackend::pso_mhc_mix_gated_},
-			{"mhc_post_combine",                 &MetalBackend::pso_mhc_combine_},
-			{"mhc_mean_collapse",                &MetalBackend::pso_mhc_mean_collapse_},
-			{"qsa_write_raw_k",                  &MetalBackend::pso_qsa_write_raw_},
-			{"qsa_pool_keys",                    &MetalBackend::pso_qsa_pool_},
-			{"qsa_select_blocks",                &MetalBackend::pso_qsa_select_},
-			{"gqa_attention_sparse",             &MetalBackend::pso_gqa_attn_sparse_},
-			{"gqa_attention_sparse_splitk",      &MetalBackend::pso_gqa_attn_sparse_splitk_},
-			{"ple_gate_value",                   &MetalBackend::pso_ple_gate_value_},
-			{"ple_dilated_conv1d_silu",          &MetalBackend::pso_ple_conv1d_},
-			{"ple_add_residual",                 &MetalBackend::pso_ple_add_res_},
-			{"rope_apply_batched",               &MetalBackend::pso_rope_batched_},
-			{"deltanet_conv1d_silu_batched",     &MetalBackend::pso_conv1d_batched_},
+			{"rmsnorm", &MetalBackend::pso_rmsnorm_},
+			{"split_q_gate", &MetalBackend::pso_split_q_},
+			{"rope_apply", &MetalBackend::pso_rope_},
+			{"rope_apply_mrope", &MetalBackend::pso_rope_mrope_},
+			{"inject_hidden_rows", &MetalBackend::pso_inject_rows_},
+			{"add_hidden_rows", &MetalBackend::pso_add_rows_},
+			{"kv_cache_write", &MetalBackend::pso_kv_write_},
+			{"gqa_attention", &MetalBackend::pso_gqa_attn_},
+			{"swiglu_mul", &MetalBackend::pso_swiglu_},
+			{"add_residual", &MetalBackend::pso_add_res_},
+			{"zero_f32", &MetalBackend::pso_zero_f32_},
+			{"concat_2d", &MetalBackend::pso_concat_2d_},
+			{"deltanet_conv1d_silu", &MetalBackend::pso_conv1d_},
+			{"deltanet_recurrence_norm", &MetalBackend::pso_deltanet_},
+			{"pack_fp32_to_fp16", &MetalBackend::pso_pack_f16_},
+			{"unpack_fp16_to_fp32", &MetalBackend::pso_unpack_f16_},
+			{"add_fp16_to_fp32", &MetalBackend::pso_add_f16_},
+			{"moe_router_topk", &MetalBackend::pso_moe_router_},
+			{"shared_expert_gate_add", &MetalBackend::pso_shexp_gate_add_},
+			{"mhc_broadcast_embed", &MetalBackend::pso_mhc_broadcast_},
+			{"mhc_rmsnorm", &MetalBackend::pso_mhc_rmsnorm_},
+			{"mhc_split_scale_silu", &MetalBackend::pso_mhc_split_silu_},
+			{"mhc_mix_gated", &MetalBackend::pso_mhc_mix_gated_},
+			{"mhc_post_combine", &MetalBackend::pso_mhc_combine_},
+			{"mhc_mean_collapse", &MetalBackend::pso_mhc_mean_collapse_},
+			{"qsa_write_raw_k", &MetalBackend::pso_qsa_write_raw_},
+			{"qsa_pool_keys", &MetalBackend::pso_qsa_pool_},
+			{"qsa_select_blocks", &MetalBackend::pso_qsa_select_},
+			{"gqa_attention_sparse", &MetalBackend::pso_gqa_attn_sparse_},
+			{"gqa_attention_sparse_splitk", &MetalBackend::pso_gqa_attn_sparse_splitk_},
+			{"ple_gate_value", &MetalBackend::pso_ple_gate_value_},
+			{"ple_dilated_conv1d_silu", &MetalBackend::pso_ple_conv1d_},
+			{"ple_add_residual", &MetalBackend::pso_ple_add_res_},
+			{"rope_apply_batched", &MetalBackend::pso_rope_batched_},
+			{"deltanet_conv1d_silu_batched", &MetalBackend::pso_conv1d_batched_},
 			{"deltanet_recurrence_norm_batched", &MetalBackend::pso_deltanet_batched_},
-			{"kv_cache_write_paged",             &MetalBackend::pso_kv_write_paged_},
-			{"gqa_attention_paged",              &MetalBackend::pso_gqa_paged_},
-			{"gqa_attention_paged_splitk",       &MetalBackend::pso_gqa_paged_splitk_},
-			{"gqa_splitk_reduce",                &MetalBackend::pso_gqa_splitk_reduce_},
-			{"gqa_attention_paged_flash_d64",    &MetalBackend::pso_gqa_paged_flash_d64_},
-			{"gqa_attention_paged_flash_d128",   &MetalBackend::pso_gqa_paged_flash_d128_},
-			{"gqa_attention_paged_flash_d256",   &MetalBackend::pso_gqa_paged_flash_d256_},
-			{"deltanet_chunk_wy_prep",           &MetalBackend::pso_dn_chunk_wy_prep_},
-			{"deltanet_chunk_state_out_k64",     &MetalBackend::pso_dn_chunk_state_out_k64_},
-			{"deltanet_chunk_state_out_k128",    &MetalBackend::pso_dn_chunk_state_out_k128_},
-			{"deltanet_rms_norm_gate",           &MetalBackend::pso_dn_rms_norm_gate_},
-			{"moe_group_tokens",                 &MetalBackend::pso_moe_group_},
-			{"moe_gather_sorted_x",              &MetalBackend::pso_moe_gather_},
-			{"moe_ungroup_weighted_reduce",      &MetalBackend::pso_moe_ungroup_},
-			{"scope_steer_apply_row",            &MetalBackend::pso_scope_steer_},
+			{"kv_cache_write_paged", &MetalBackend::pso_kv_write_paged_},
+			{"gqa_attention_paged", &MetalBackend::pso_gqa_paged_},
+			{"gqa_attention_paged_splitk", &MetalBackend::pso_gqa_paged_splitk_},
+			{"gqa_splitk_reduce", &MetalBackend::pso_gqa_splitk_reduce_},
+			{"gqa_attention_paged_flash_d64", &MetalBackend::pso_gqa_paged_flash_d64_},
+			{"gqa_attention_paged_flash_d128",
+		         &MetalBackend::pso_gqa_paged_flash_d128_},
+			{"gqa_attention_paged_flash_d256",
+		         &MetalBackend::pso_gqa_paged_flash_d256_},
+			{"deltanet_chunk_wy_prep", &MetalBackend::pso_dn_chunk_wy_prep_},
+			{"deltanet_chunk_state_out_k64",
+		         &MetalBackend::pso_dn_chunk_state_out_k64_},
+			{"deltanet_chunk_state_out_k128",
+		         &MetalBackend::pso_dn_chunk_state_out_k128_},
+			{"deltanet_rms_norm_gate", &MetalBackend::pso_dn_rms_norm_gate_},
+			{"moe_group_tokens", &MetalBackend::pso_moe_group_},
+			{"moe_gather_sorted_x", &MetalBackend::pso_moe_gather_},
+			{"moe_ungroup_weighted_reduce", &MetalBackend::pso_moe_ungroup_},
+			{"scope_steer_apply_row", &MetalBackend::pso_scope_steer_},
+			{"layernorm_rows_f32", &MetalBackend::pso_layernorm_},
+			{"gelu_rows_f32", &MetalBackend::pso_gelu_},
+			{"geglu_mul_rows_f32", &MetalBackend::pso_geglu_},
+			{"add_pos_type_embed_f32", &MetalBackend::pso_pos_type_embed_},
+			{"bidir_gqa_attention_f32", &MetalBackend::pso_bidir_attn_},
 		};
 		return kTable;
 	}
@@ -3328,18 +3756,33 @@ private:
 		return 0;
 	}
 
-	int upload_matrix_split_rows(const TensorView &tv,
-				     uint32_t rows_a,
-				     uint32_t rows_b,
-				     MetalWeight &out_a,
-				     MetalWeight &out_b)
+	/*
+	 * Materializes a [K, R] matrix bundle once and slices contiguous row ranges of sizes
+	 * rows[0..n_slices-1], sharing PlaneLayout::InputVec buffers across slices.
+	 */
+	int upload_matrix_row_ranges(const TensorView &tv, const uint32_t *rows, uint32_t n_slices,
+	                             MetalWeight *const *outs)
 	{
-		out_a.release();
-		out_b.release();
-		if (rows_a == 0u || rows_b == 0u || tv.ndims < 2u || tv.dims[0] == 0u ||
+		if (n_slices == 0u || !rows || !outs)
+			return -EINVAL;
+		auto release_all = [&]() {
+			for (uint32_t s = 0u; s < n_slices; s++) {
+				if (outs[s])
+					outs[s]->release();
+			}
+		};
+		release_all();
+		if (tv.ndims < 2u || tv.dims[0] == 0u ||
 		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
-		    tv.dims[1] > std::numeric_limits<uint32_t>::max() ||
-		    static_cast<uint64_t>(rows_a) + static_cast<uint64_t>(rows_b) > tv.dims[1])
+		    tv.dims[1] > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+		uint64_t total_rows = 0u;
+		for (uint32_t s = 0u; s < n_slices; s++) {
+			if (!outs[s] || rows[s] == 0u)
+				return -EINVAL;
+			total_rows += rows[s];
+		}
+		if (total_rows > tv.dims[1])
 			return -EINVAL;
 
 		WeightBundle wb{};
@@ -3353,7 +3796,8 @@ private:
 		if (rc != 0)
 			return rc;
 
-		auto init_meta = [&](MetalWeight &dst, uint32_t rows) {
+		for (uint32_t s = 0u; s < n_slices; s++) {
+			MetalWeight &dst = *outs[s];
 			dst.format         = wb.format;
 			dst.type           = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : tv.type;
 			dst.n_planes       = wb.n_planes;
@@ -3363,68 +3807,121 @@ private:
 			dst.format_meta[0] = wb.format_meta[0];
 			dst.format_meta[1] = wb.format_meta[1];
 			dst.K              = static_cast<uint32_t>(tv.dims[0]);
-			dst.R              = rows;
-		};
-		init_meta(out_a, rows_a);
-		init_meta(out_b, rows_b);
+			dst.R = rows[s];
+		}
 
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
 			const WeightPlane &pl = wb.planes[p];
-			size_t off_a = 0u, bytes_a = 0u, off_b = 0u, bytes_b = 0u;
-			uint16_t phase_a = 0u, phase_b = 0u;
-			int rca = weight_plane_row_slice_span(pl, tv.dims[1], 0u, rows_a,
-							      off_a, bytes_a, &phase_a);
-			int rcb = (rca == 0)
-					  ? weight_plane_row_slice_span(pl, tv.dims[1], rows_a, rows_b,
-									off_b, bytes_b, &phase_b)
-					  : rca;
-			if (!pl.data || rca != 0 || rcb != 0) {
-				out_a.release();
-				out_b.release();
-				return (rca != 0) ? rca : ((rcb != 0) ? rcb : -EINVAL);
-			}
-			id<MTLBuffer> buf_a = upload_raw_buf(pl.data + off_a, bytes_a);
-			if (buf_a == nil) {
-				out_a.release();
-				out_b.release();
-				return -ENOMEM;
-			}
-			id<MTLBuffer> buf_b = nil;
-			if (pl.layout == PlaneLayout::InputVec && off_a == off_b && bytes_a == bytes_b) {
-				/* Share auxiliary input vector (e.g., EXL3 suh [K]) with balanced retain. */
-				buf_b = [buf_a retain];
-			} else {
-				buf_b = upload_raw_buf(pl.data + off_b, bytes_b);
-				if (buf_b == nil) {
-					[buf_a release];
-					out_a.release();
-					out_b.release();
-					return -ENOMEM;
+			uint64_t row_begin = 0u;
+			id<MTLBuffer> shared_in = nil;
+			size_t shared_off = 0u, shared_bytes = 0u;
+			for (uint32_t s = 0u; s < n_slices; s++) {
+				size_t off = 0u;
+				size_t bytes = 0u;
+				uint16_t phase = 0u;
+				rc = weight_plane_row_slice_span(pl, tv.dims[1], row_begin, rows[s],
+				                                 off, bytes, &phase);
+				if (!pl.data || rc != 0) {
+					release_all();
+					return (rc != 0) ? rc : -EINVAL;
 				}
+				id<MTLBuffer> buf = nil;
+				if (pl.layout == PlaneLayout::InputVec && shared_in != nil &&
+				    off == shared_off && bytes == shared_bytes) {
+					/* Share auxiliary input vector (e.g., EXL3 suh [K]) with balanced retain. */
+					buf = [shared_in retain];
+				} else {
+					buf = upload_raw_buf(pl.data + off, bytes);
+					if (buf == nil) {
+						release_all();
+						return -ENOMEM;
+					}
+					if (s == 0u && pl.layout == PlaneLayout::InputVec) {
+						shared_in = buf;
+						shared_off = off;
+						shared_bytes = bytes;
+					}
+				}
+				MetalWeight &dst = *outs[s];
+				dst.bufs[p] = buf;
+				dst.plane_dtypes[p] = pl.dtype;
+				dst.plane_layouts[p] = pl.layout;
+				dst.row_bytes[p] = pl.row_bytes;
+				dst.plane_bytes[p] = bytes;
+				dst.tile_r[p] = pl.tile_r;
+				dst.tile_k[p] = pl.tile_k;
+				dst.tile_row_phase[p] = phase;
+				row_begin += rows[s];
 			}
-			out_a.bufs[p]           = buf_a;
-			out_a.plane_dtypes[p]   = pl.dtype;
-			out_a.plane_layouts[p]  = pl.layout;
-			out_a.row_bytes[p]      = pl.row_bytes;
-			out_a.plane_bytes[p]    = bytes_a;
-			out_a.tile_r[p]         = pl.tile_r;
-			out_a.tile_k[p]         = pl.tile_k;
-			out_a.tile_row_phase[p] = phase_a;
-
-			out_b.bufs[p]           = buf_b;
-			out_b.plane_dtypes[p]   = pl.dtype;
-			out_b.plane_layouts[p]  = pl.layout;
-			out_b.row_bytes[p]      = pl.row_bytes;
-			out_b.plane_bytes[p]    = bytes_b;
-			out_b.tile_r[p]         = pl.tile_r;
-			out_b.tile_k[p]         = pl.tile_k;
-			out_b.tile_row_phase[p] = phase_b;
 		}
 
-		if (!quant_reg_.supports_weight(out_a) || !quant_reg_.supports_weight(out_b)) {
-			out_a.release();
-			out_b.release();
-			return -ENOTSUP;
+		for (uint32_t s = 0u; s < n_slices; s++) {
+			if (!quant_reg_.supports_weight(*outs[s])) {
+				release_all();
+				return -ENOTSUP;
+			}
+		}
+		return 0;
+	}
+
+	int upload_matrix_split_rows(const TensorView &tv, uint32_t rows_a, uint32_t rows_b,
+	                             MetalWeight &out_a, MetalWeight &out_b)
+	{
+		const uint32_t rows[2] = {rows_a, rows_b};
+		MetalWeight *const outs[2] = {&out_a, &out_b};
+		return upload_matrix_row_ranges(tv, rows, 2u, outs);
+	}
+
+	/* Splits a fused [d_model, q_dim + 2 * kv_dim] QKV projection (and its bias) into the separate q / k / v weights. */
+	int upload_fused_qkv(const FullAttnWeightManifest &a, MetalLayerWeights &lw)
+	{
+		const uint32_t q_rows = cfg_.n_heads * cfg_.head_dim;
+		const uint32_t kv_rows = cfg_.n_kv_heads * cfg_.head_dim;
+		if (a.qkv->ndims < 2u ||
+		    a.qkv->dims[1] != static_cast<uint64_t>(q_rows) + 2u * kv_rows)
+			return -EINVAL;
+
+		const uint32_t rows[3] = {q_rows, kv_rows, kv_rows};
+		MetalWeight *const outs[3] = {&lw.attn_q, &lw.attn_k, &lw.attn_v};
+		int rc = upload_matrix_row_ranges(*a.qkv, rows, 3u, outs);
+		if (rc != 0 || !a.qkv_bias)
+			return rc;
+
+		std::vector<float> bias;
+		rc = load_tensor_f32_from_store(active_store_, a.qkv_bias, upload_scratch_, bias);
+		if (rc != 0)
+			return rc;
+		if (bias.size() != static_cast<size_t>(q_rows) + 2u * kv_rows)
+			return -EINVAL;
+		lw.attn_q_bias =
+			upload_raw_buf(bias.data(), static_cast<size_t>(q_rows) * sizeof(float));
+		lw.attn_k_bias = upload_raw_buf(bias.data() + q_rows,
+		                                static_cast<size_t>(kv_rows) * sizeof(float));
+		lw.attn_v_bias = upload_raw_buf(bias.data() + q_rows + kv_rows,
+		                                static_cast<size_t>(kv_rows) * sizeof(float));
+		return (lw.attn_q_bias && lw.attn_k_bias && lw.attn_v_bias) ? 0 : -ENOMEM;
+	}
+
+	int upload_encoder_norms(const LayerWeightManifest &m, MetalLayerWeights &lw)
+	{
+		struct Item {
+			const TensorView *tv;
+			id<MTLBuffer> *dst;
+		};
+		const Item items[] = {
+			{m.attn_norm_bias, &lw.attn_norm_b},
+			{m.ffn_norm_bias, &lw.ffn_norm_b},
+			{m.attn_post_norm, &lw.attn_post_norm_w},
+			{m.attn_post_norm_bias, &lw.attn_post_norm_b},
+			{m.ffn_post_norm, &lw.ffn_post_norm_w},
+			{m.ffn_post_norm_bias, &lw.ffn_post_norm_b},
+		};
+		for (const Item &it : items) {
+			if (!it.tv)
+				continue;
+			int rc = upload_f32_tensor(it.tv, cfg_.d_model, *it.dst);
+			if (rc != 0)
+				return rc;
 		}
 		return 0;
 	}
@@ -3631,6 +4128,17 @@ private:
 		release_weight(lw.ffn_gate);
 		release_weight(lw.ffn_up);
 		release_weight(lw.ffn_down);
+		release_buf(lw.attn_norm_b);
+		release_buf(lw.ffn_norm_b);
+		release_buf(lw.attn_post_norm_w);
+		release_buf(lw.attn_post_norm_b);
+		release_buf(lw.ffn_post_norm_w);
+		release_buf(lw.ffn_post_norm_b);
+		release_weight(lw.ffn_gate_up);
+		release_buf(lw.ffn_gate_up_bias);
+		release_buf(lw.ffn_up_bias);
+		release_buf(lw.ffn_down_bias);
+		lw.has_ffn_gate_up = false;
 
 		release_weight(lw.ffn_gate_inp);
 		release_expert_weight(lw.ffn_gate_exps);
@@ -3735,6 +4243,8 @@ private:
 	void reset_slot_locked(uint32_t slot_id)
 	{
 		if (slot_id < max_slots_) {
+			if (slot_id < slot_mrope_delta_.size())
+				slot_mrope_delta_[slot_id] = 0;
 			for (auto &st : states_)
 				zero_layer_state_slot(st, slot_id);
 			if (slot_id < ple_token_history_slots_.size() && !ple_token_history_slots_[slot_id].empty()) {
@@ -3766,12 +4276,23 @@ private:
 	void clear_weights()
 	{
 		release_buf(rope_inv_freq_buf_);
+		release_buf(mrope_axis_lut_buf_);
+		clear_pending_multimodal();
+		slot_mrope_delta_.clear();
 		release_buf(rope_inv_freq_local_buf_);
 		release_buf(qsa_rope_inv_freq_buf_);
 		rope_mscale_ = 1.0f;
 		release_weight(token_embd_);
 		release_weight(lm_head_);
 		release_buf(output_norm_w_);
+		release_buf(output_norm_b_);
+		release_buf(position_embd_buf_);
+		release_buf(token_type_embd_buf_);
+		release_buf(token_embd_norm_w_);
+		release_buf(token_embd_norm_b_);
+		position_embd_rows_ = 0u;
+		token_type_rows_ = 0u;
+		enc_any_fused_gate_up_ = false;
 		release_mhc_weights(hc_head_);
 
 		for (auto &lw : layers_)
@@ -3851,6 +4372,7 @@ private:
 	void clear_token_scratch()
 	{
 		release_buf(token_ids_buf_);
+		release_buf(token_type_ids_buf_);
 		release_buf(hidden_buf_);
 		release_buf(x_norm_buf_);
 		release_buf(proj_buf_);
@@ -3874,6 +4396,7 @@ private:
 		release_buf(dn_y_raw_buf_);
 		release_buf(ffn_gate_buf_);
 		release_buf(ffn_up_buf_);
+		release_buf(enc_gu_buf_);
 		release_buf(moe_logits_buf_);
 		release_buf(moe_exp_ids_buf_);
 		release_buf(moe_exp_weights_buf_);
@@ -4428,6 +4951,12 @@ private:
 			clear_token_scratch();
 
 			token_ids_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * sizeof(int32_t));
+			if (token_type_embd_buf_ != nil) {
+				token_type_ids_buf_ = alloc_shared_buf(static_cast<size_t>(cap) *
+				                                       sizeof(int32_t));
+				if (!token_type_ids_buf_)
+					goto oom;
+			}
 			hidden_buf_    = alloc_shared_buf(static_cast<size_t>(cap) * res_d * sizeof(float));
 			x_norm_buf_    = alloc_shared_buf(static_cast<size_t>(cap) * d * sizeof(float));
 			proj_buf_      = alloc_shared_buf(static_cast<size_t>(cap) * d * sizeof(float));
@@ -4439,6 +4968,12 @@ private:
 				ffn_up_buf_   = alloc_shared_buf(static_cast<size_t>(cap) * d_ff * sizeof(float));
 				if (!ffn_gate_buf_ || !ffn_up_buf_)
 					goto oom;
+				if (enc_any_fused_gate_up_) {
+					enc_gu_buf_ = alloc_shared_buf(static_cast<size_t>(cap) *
+					                               2u * d_ff * sizeof(float));
+					if (!enc_gu_buf_)
+						goto oom;
+				}
 			}
 
 			if (has_any_moe_ || cfg_.is_moe()) {
@@ -5008,16 +5543,20 @@ private:
 			if ((rc = upload_mhc_block(m.hc_attn, lw.hc_attn)) != 0)
 				return rc;
 		} else {
-			if ((rc = upload_f32_tensor(m.attn_norm, cfg_.d_model, lw.attn_norm_w)) != 0)
+			if (m.attn_norm && (rc = upload_f32_tensor(m.attn_norm, cfg_.d_model,
+			                                           lw.attn_norm_w)) != 0)
 				return rc;
 		}
 		if (m.hc_ffn.valid) {
 			if ((rc = upload_mhc_block(m.hc_ffn, lw.hc_ffn)) != 0)
 				return rc;
 		} else {
-			if ((rc = upload_f32_tensor(m.ffn_norm, cfg_.d_model, lw.ffn_norm_w)) != 0)
+			if (m.ffn_norm &&
+			    (rc = upload_f32_tensor(m.ffn_norm, cfg_.d_model, lw.ffn_norm_w)) != 0)
 				return rc;
 		}
+		if (cfg_.is_bidirectional() && (rc = upload_encoder_norms(m, lw)) != 0)
+			return rc;
 		if (m.glm5_hc_attn.valid) {
 			if ((rc = upload_glm5_hc(m.glm5_hc_attn, lw.glm5_hc_attn)) != 0 ||
 			    (rc = upload_glm5_hc(m.glm5_hc_ffn, lw.glm5_hc_ffn)) != 0)
@@ -5063,10 +5602,15 @@ private:
 				return rc;
 		} else if (m.kind == LayerKind::FullAttention) {
 			lw.has_output_gate = m.full_attn.has_output_gate;
-			if ((rc = upload_matrix_weight(*m.full_attn.q, lw.attn_q)) != 0 ||
-			    (rc = upload_matrix_weight(*m.full_attn.k, lw.attn_k)) != 0 ||
-			    (rc = upload_matrix_weight(*m.full_attn.v, lw.attn_v)) != 0 ||
-			    (rc = upload_matrix_weight(*m.full_attn.output, lw.attn_output)) != 0)
+			if (m.full_attn.qkv) {
+				if ((rc = upload_fused_qkv(m.full_attn, lw)) != 0)
+					return rc;
+			} else if ((rc = upload_matrix_weight(*m.full_attn.q, lw.attn_q)) != 0 ||
+			           (rc = upload_matrix_weight(*m.full_attn.k, lw.attn_k)) != 0 ||
+			           (rc = upload_matrix_weight(*m.full_attn.v, lw.attn_v)) != 0) {
+				return rc;
+			}
+			if ((rc = upload_matrix_weight(*m.full_attn.output, lw.attn_output)) != 0)
 				return rc;
 			if (m.full_attn.q_bias &&
 			    (rc = upload_f32_tensor(m.full_attn.q_bias, static_cast<size_t>(m.full_attn.q_bias->nelements()),
@@ -5146,9 +5690,32 @@ private:
 		if (m.moe.present)
 			return upload_moe_weights(m.moe, lw);
 
-		if ((rc = upload_matrix_weight(*m.dense_ffn.gate, lw.ffn_gate)) != 0 ||
-		    (rc = upload_matrix_weight(*m.dense_ffn.up, lw.ffn_up)) != 0 ||
-		    (rc = upload_matrix_weight(*m.dense_ffn.down, lw.ffn_down)) != 0)
+		if (m.dense_ffn.gate_up) {
+			if ((rc = upload_matrix_weight(*m.dense_ffn.gate_up, lw.ffn_gate_up)) != 0)
+				return rc;
+			lw.has_ffn_gate_up = true;
+			enc_any_fused_gate_up_ = true;
+			if (m.dense_ffn.gate_up_bias &&
+			    (rc = upload_f32_tensor(m.dense_ffn.gate_up_bias,
+			                            2u * static_cast<size_t>(m.dense_ffn.d_ff),
+			                            lw.ffn_gate_up_bias)) != 0)
+				return rc;
+		} else {
+			if (m.dense_ffn.gate &&
+			    (rc = upload_matrix_weight(*m.dense_ffn.gate, lw.ffn_gate)) != 0)
+				return rc;
+			if ((rc = upload_matrix_weight(*m.dense_ffn.up, lw.ffn_up)) != 0)
+				return rc;
+		}
+		if ((rc = upload_matrix_weight(*m.dense_ffn.down, lw.ffn_down)) != 0)
+			return rc;
+		if (m.dense_ffn.up_bias &&
+		    (rc = upload_f32_tensor(m.dense_ffn.up_bias, m.dense_ffn.d_ff,
+		                            lw.ffn_up_bias)) != 0)
+			return rc;
+		if (m.dense_ffn.down_bias &&
+		    (rc = upload_f32_tensor(m.dense_ffn.down_bias, cfg_.d_model,
+		                            lw.ffn_down_bias)) != 0)
 			return rc;
 		return 0;
 	}
@@ -5691,17 +6258,38 @@ private:
 		       end_pos > cfg_.indexer_top_k;
 	}
 
-	void encode_rope(id<MTLComputeCommandEncoder> enc,
-			 id<MTLBuffer> vec,
-			 uint32_t n_tokens,
-			 uint32_t n_heads,
-			 uint32_t head_dim,
-			 uint32_t rotary_dim,
-			 uint32_t pos,
-			 const uint32_t *batch_positions,
-			 bool rope_neox,
-			 id<MTLBuffer> inv_freq,
-			 float mscale) const
+	/* 3D MRoPE for an explicit prefill chunk: pair i rotates by pending_mrope_buf_[t * 3 + axis_lut[i]]. */
+	void encode_rope_mrope(id<MTLComputeCommandEncoder> enc,
+			       id<MTLBuffer> vec,
+			       uint32_t n_tokens,
+			       uint32_t n_heads,
+			       uint32_t head_dim,
+			       uint32_t rotary_dim,
+			       id<MTLBuffer> inv_freq,
+			       float mscale) const
+	{
+		if (rotary_dim < 2u || inv_freq == nil)
+			return;
+		RopeMropeParams rp{};
+		rp.n_tokens   = n_tokens;
+		rp.n_heads    = n_heads;
+		rp.head_dim   = head_dim;
+		rp.rotary_dim = rotary_dim;
+		rp.mscale     = mscale;
+		rp.rope_neox  = cfg_.rope_neox ? 1u : 0u;
+		[enc setComputePipelineState:pso_rope_mrope_];
+		[enc setBuffer:vec offset:0 atIndex:0];
+		[enc setBuffer:inv_freq offset:0 atIndex:1];
+		[enc setBuffer:pending_mrope_buf_ offset:0 atIndex:2];
+		[enc setBuffer:mrope_axis_lut_buf_ offset:0 atIndex:3];
+		[enc setBytes:&rp length:sizeof(rp) atIndex:4];
+		dispatch_1d(enc, pso_rope_mrope_, n_tokens * n_heads * (rotary_dim >> 1));
+	}
+
+	void encode_rope(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> vec, uint32_t n_tokens,
+	                 uint32_t n_heads, uint32_t head_dim, uint32_t rotary_dim, uint32_t pos,
+	                 const uint32_t *batch_positions, bool rope_neox, id<MTLBuffer> inv_freq,
+	                 float mscale) const
 	{
 		if (rotary_dim < 2u || inv_freq == nil)
 			return;
@@ -5712,17 +6300,27 @@ private:
 		rp.head_dim   = head_dim;
 		rp.rotary_dim = rotary_dim;
 		rp.pos        = batch_positions ? 0u : pos;
-		rp.mscale     = mscale;
+		rp.mscale = mscale;
 		rp.rope_neox  = rope_neox ? 1u : 0u;
 
 		if (batch_positions) {
-			const NSUInteger meta_bytes = static_cast<NSUInteger>(n_tokens) * sizeof(uint32_t);
+			/* setBytes is capped at 4 KiB: dispatch 1024-token chunks over offset views of vec. */
+			constexpr uint32_t kChunk = 1024u;
 			[enc setComputePipelineState:pso_rope_batched_];
-			[enc setBuffer:vec offset:0 atIndex:0];
-			[enc setBytes:batch_positions length:meta_bytes atIndex:1];
 			[enc setBuffer:inv_freq offset:0 atIndex:2];
-			[enc setBytes:&rp length:sizeof(rp) atIndex:3];
-			dispatch_1d(enc, pso_rope_batched_, total);
+			for (uint32_t t0 = 0u; t0 < n_tokens; t0 += kChunk) {
+				const uint32_t m = std::min(kChunk, n_tokens - t0);
+				RopeParams crp = rp;
+				crp.n_tokens   = m;
+				[enc setBuffer:vec
+					offset:static_cast<NSUInteger>(t0) * n_heads * head_dim * sizeof(float)
+					atIndex:0];
+				[enc setBytes:batch_positions + t0
+					length:static_cast<NSUInteger>(m) * sizeof(uint32_t)
+					atIndex:1];
+				[enc setBytes:&crp length:sizeof(crp) atIndex:3];
+				dispatch_1d(enc, pso_rope_batched_, m * n_heads * (rotary_dim >> 1));
+			}
 		} else {
 			[enc setComputePipelineState:pso_rope_];
 			[enc setBuffer:vec offset:0 atIndex:0];
@@ -5738,7 +6336,8 @@ private:
 			return false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const size_t idx = l - layer_start_;
-			if (layer_kind_has_kv(layers_[idx].kind) && state_coord_.layer_swa_ring_blocks(idx) == 0u)
+			if (layer_kind_has_kv(layers_[idx].kind) &&
+			    state_coord_.layer_swa_ring_blocks(idx) == 0u)
 				return true;
 		}
 		return false;
@@ -5750,10 +6349,14 @@ private:
 	}
 
 	/* Block table binding; pure-SWA models own no paged pool, so ring layers bind the dummy buffer. */
-	id<MTLBuffer> bt_buf() const { return (block_table_buf_ != nil) ? block_table_buf_ : dummy_buf_; }
+	id<MTLBuffer> bt_buf() const
+	{
+		return (block_table_buf_ != nil) ? block_table_buf_ : dummy_buf_;
+	}
 
 	/* Rejects a prefill chunk whose span exceeds an owned SWA ring (checked before any KV write). */
-	int validate_swa_ring_chunk(uint32_t layer_start, uint32_t layer_end, uint32_t n_tokens) const
+	int validate_swa_ring_chunk(uint32_t layer_start, uint32_t layer_end,
+	                            uint32_t n_tokens) const
 	{
 		if (!state_coord_.has_swa_ring() || n_tokens == 0u || max_seq_len_ == 0u)
 			return 0;
@@ -5763,9 +6366,11 @@ private:
 			if (idx >= states_.size())
 				continue;
 			const auto &st = states_[idx];
-			if (st.ring_blocks == 0u || st.sliding_window == 0u || st.ring_blocks >= max_blocks)
+			if (st.ring_blocks == 0u || st.sliding_window == 0u ||
+			    st.ring_blocks >= max_blocks)
 				continue;
-			if (KvBlockPool::swa_ring_blocks_for(st.sliding_window, max_seq_len_, n_tokens) > st.ring_blocks)
+			if (KvBlockPool::swa_ring_blocks_for(st.sliding_window, max_seq_len_,
+			                                     n_tokens) > st.ring_blocks)
 				return -EINVAL;
 		}
 		return 0;
@@ -5883,7 +6488,8 @@ private:
 		} else {
 			max_seq = spec.pos + n_items;
 		}
-		const uint32_t eff_seq  = (st.sliding_window > 0u) ? std::min(max_seq, st.sliding_window) : max_seq;
+		const uint32_t eff_seq =
+			(st.sliding_window > 0u) ? std::min(max_seq, st.sliding_window) : max_seq;
 		const uint32_t n_splits = choose_split_k(eff_seq, nh, n_items);
 
 		AttnPagedParams ap{};
@@ -5902,8 +6508,8 @@ private:
 		ap.is_batched          = batched ? 1u : 0u;
 		ap.n_splits            = n_splits;
 		ap.scale               = 1.0f / std::sqrtf(static_cast<float>(hd));
-		ap.sliding_window      = st.sliding_window;
-		ap.ring_blocks         = st.ring_blocks;
+		ap.sliding_window = st.sliding_window;
+		ap.ring_blocks = st.ring_blocks;
 
 		const size_t tg_bytes = align16(4u * static_cast<size_t>(hd) * sizeof(float));
 
@@ -6149,10 +6755,38 @@ private:
 			const bool use_local = st.rope_local && rope_inv_freq_local_buf_ != nil;
 			id<MTLBuffer> rope_tbl = use_local ? rope_inv_freq_local_buf_ : rope_inv_freq_buf_;
 			const float   rope_ms  = use_local ? 1.0f : rope_mscale_;
-			encode_rope(enc, q_active, n_tokens, nh, hd, rdim,
-				    spec.pos, spec.batch_positions, cfg_.rope_neox, rope_tbl, rope_ms);
-			encode_rope(enc, k_buf_, n_tokens, nkvh, hd, rdim,
-				    spec.pos, spec.batch_positions, cfg_.rope_neox, rope_tbl, rope_ms);
+			const bool use_mrope = !batched && pending_mrope_tokens_ == n_tokens &&
+					       pending_mrope_buf_ != nil && mrope_axis_lut_buf_ != nil;
+			if (use_mrope) {
+				encode_rope_mrope(enc, q_active, n_tokens, nh, hd, rdim, rope_tbl, rope_ms);
+				encode_rope_mrope(enc, k_buf_, n_tokens, nkvh, hd, rdim, rope_tbl, rope_ms);
+			} else {
+				/* RoPE position = max(0, kv_pos + mrope_delta); KV writes / lengths keep spec.pos. */
+				uint32_t        rope_pos = spec.pos;
+				uint32_t        rope_batch[kMaxBatchSlots];
+				std::vector<uint32_t> rope_tok;
+				const uint32_t *rope_bp  = nullptr;
+				if (batched) {
+					for (uint32_t i = 0u; i < n_tokens; i++)
+						rope_batch[i] = rope_position(spec.batch_slot_ids[i], spec.batch_positions[i]);
+					rope_bp = rope_batch;
+				} else {
+					const int64_t delta = spec.slot_id < slot_mrope_delta_.size() ? slot_mrope_delta_[spec.slot_id] : 0;
+					if (n_tokens > 1u && delta < 0 && static_cast<int64_t>(spec.pos) + delta < 0) {
+						/* Chunk crosses zero: clamp each token like CpuRefBackend. */
+						rope_tok.resize(n_tokens);
+						for (uint32_t t = 0u; t < n_tokens; t++)
+							rope_tok[t] = static_cast<uint32_t>(std::max<int64_t>(0, static_cast<int64_t>(spec.pos) + t + delta));
+						rope_bp = rope_tok.data();
+					} else {
+						rope_pos = rope_position(spec.slot_id, spec.pos);
+					}
+				}
+				encode_rope(enc, q_active, n_tokens, nh, hd, rdim,
+					    rope_pos, rope_bp, cfg_.rope_neox, rope_tbl, rope_ms);
+				encode_rope(enc, k_buf_, n_tokens, nkvh, hd, rdim,
+					    rope_pos, rope_bp, cfg_.rope_neox, rope_tbl, rope_ms);
+			}
 		}
 
 		const NSUInteger meta_bytes = static_cast<NSUInteger>(n_tokens) * sizeof(uint32_t);
@@ -6172,7 +6806,7 @@ private:
 			kp.v_row_bytes         = static_cast<uint32_t>(state_coord_.v_row_bytes());
 			kp.is_batched          = batched ? 1u : 0u;
 			kp.use_group32         = use_group32 ? 1u : 0u;
-			kp.ring_blocks         = st.ring_blocks;
+			kp.ring_blocks = st.ring_blocks;
 
 			[enc setComputePipelineState:pso_kv_write_paged_];
 			[enc setBuffer:k_buf_ offset:0 atIndex:0];
@@ -6245,8 +6879,9 @@ private:
 				const uint32_t idx_rdim = (cfg_.rotary_dim > 0u && cfg_.rotary_dim < idx_hd)
 							  ? cfg_.rotary_dim : idx_hd;
 				if (idx_rdim >= 2u) {
-					encode_rope(enc, qsa_q_buf_, n_tokens, idx_nh, idx_hd, idx_rdim,
-						    spec.pos, spec.batch_positions, true, qsa_rope_inv_freq_buf_, 1.0f);
+					encode_rope(enc, qsa_q_buf_, n_tokens, idx_nh, idx_hd,
+					            idx_rdim, spec.pos, spec.batch_positions, true,
+					            qsa_rope_inv_freq_buf_, 1.0f);
 				}
 
 				if (batched) {
@@ -6732,6 +7367,229 @@ private:
 		}
 
 		encode_matmul(enc, ffn_gate_buf_, n_tokens, lw.ffn_down, nil, out_buf);
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Bidirectional encoder (BERT / XLM-R / ModernBERT / EmbeddingGemma)  */
+	/* ------------------------------------------------------------------ */
+
+	void encode_layernorm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, id<MTLBuffer> w,
+	                      id<MTLBuffer> b, id<MTLBuffer> out, uint32_t n_rows,
+	                      uint32_t dim) const
+	{
+		if (n_rows == 0u || dim == 0u)
+			return;
+		MetalLayerNormParams p{};
+		p.n_rows = n_rows;
+		p.dim = dim;
+		p.eps = cfg_.rms_eps;
+		p.has_bias = (b != nil) ? 1u : 0u;
+
+		[enc setComputePipelineState:pso_layernorm_];
+		[enc setBuffer:x offset:0 atIndex:0];
+		[enc setBuffer:w offset:0 atIndex:1];
+		[enc setBuffer:(b != nil ? b : dummy_buf_) offset:0 atIndex:2];
+		[enc setBuffer:out offset:0 atIndex:3];
+		[enc setBytes:&p length:sizeof(p) atIndex:4];
+
+		const NSUInteger tg = (dim <= 128u) ? 128u : 256u;
+		[enc dispatchThreadgroups:MTLSizeMake(n_rows, 1u, 1u)
+			threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
+	}
+
+	/* Pre-sublayer norm: LayerNorm (ModernBERT) or RMSNorm (Gemma 3 / Qwen3-style). */
+	void encode_encoder_norm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, id<MTLBuffer> w,
+	                         id<MTLBuffer> b, id<MTLBuffer> out, uint32_t n_rows) const
+	{
+		if (cfg_.encoder.use_layer_norm)
+			encode_layernorm(enc, x, w, b, out, n_rows, cfg_.d_model);
+		else
+			encode_rmsnorm(enc, x, 0u, w, out, n_rows, cfg_.d_model, cfg_.rms_eps);
+	}
+
+	/* Adds the sublayer output (proj_buf_) into the residual stream per the checkpoint's norm placement. */
+	void encode_encoder_residual(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> post_w,
+	                             id<MTLBuffer> post_b, uint32_t n_tokens) const
+	{
+		const uint32_t d = cfg_.d_model;
+		if (cfg_.encoder.post_norm) {
+			encode_add_residual(enc, hidden_buf_, proj_buf_, n_tokens * d);
+			encode_layernorm(enc, hidden_buf_, post_w, post_b, hidden_buf_, n_tokens,
+			                 d);
+			return;
+		}
+		if (cfg_.encoder.has_post_sublayer_norm)
+			encode_rmsnorm(enc, proj_buf_, 0u, post_w, proj_buf_, n_tokens, d,
+			               cfg_.rms_eps);
+		encode_add_residual(enc, hidden_buf_, proj_buf_, n_tokens * d);
+	}
+
+	void encode_bidir_layer(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights &lw,
+	                        uint32_t layer, uint32_t n_tokens) const
+	{
+		const uint32_t nh = cfg_.n_heads;
+		const uint32_t nkvh = cfg_.n_kv_heads;
+		const uint32_t hd = cfg_.head_dim;
+		const bool pre_norm = !cfg_.encoder.post_norm;
+
+		/* Attention sublayer */
+		id<MTLBuffer> attn_in = hidden_buf_;
+		if (pre_norm && lw.attn_norm_w != nil) {
+			encode_encoder_norm(enc, hidden_buf_, lw.attn_norm_w, lw.attn_norm_b,
+			                    x_norm_buf_, n_tokens);
+			attn_in = x_norm_buf_;
+		}
+
+		encode_matmul(enc, attn_in, n_tokens, lw.attn_q, lw.attn_q_bias, q_raw_buf_);
+		encode_matmul(enc, attn_in, n_tokens, lw.attn_k, lw.attn_k_bias, k_buf_);
+		encode_matmul(enc, attn_in, n_tokens, lw.attn_v, lw.attn_v_bias, v_buf_);
+
+		if (lw.attn_q_norm_w != nil)
+			encode_rmsnorm(enc, q_raw_buf_, 0u, lw.attn_q_norm_w, q_raw_buf_,
+			               n_tokens * nh, hd, cfg_.rms_eps);
+		if (lw.attn_k_norm_w != nil)
+			encode_rmsnorm(enc, k_buf_, 0u, lw.attn_k_norm_w, k_buf_, n_tokens * nkvh,
+			               hd, cfg_.rms_eps);
+
+		if (cfg_.encoder.use_rope) {
+			const uint32_t rdim = (cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : hd;
+			if (rdim >= 2u) {
+				const bool use_local = rope_uses_local_table(cfg_, layer) &&
+				                       rope_inv_freq_local_buf_ != nil;
+				id<MTLBuffer> rope_tbl =
+					use_local ? rope_inv_freq_local_buf_ : rope_inv_freq_buf_;
+				const float rope_ms = use_local ? 1.0f : rope_mscale_;
+				encode_rope(enc, q_raw_buf_, n_tokens, nh, hd, rdim, 0u, nullptr,
+				            cfg_.rope_neox, rope_tbl, rope_ms);
+				encode_rope(enc, k_buf_, n_tokens, nkvh, hd, rdim, 0u, nullptr,
+				            cfg_.rope_neox, rope_tbl, rope_ms);
+			}
+		}
+
+		MetalBidirAttnParams ap{};
+		ap.n_tokens = n_tokens;
+		ap.n_heads = nh;
+		ap.n_kv_heads = nkvh;
+		ap.head_dim = hd;
+		ap.swa_radius = encoder_swa_radius(cfg_, layer);
+		ap.scale = (cfg_.encoder.attn_scale_override > 0.0f)
+		                   ? cfg_.encoder.attn_scale_override
+		                   : (1.0f / std::sqrtf(static_cast<float>(hd)));
+		[enc setComputePipelineState:pso_bidir_attn_];
+		[enc setBuffer:q_raw_buf_ offset:0 atIndex:0];
+		[enc setBuffer:k_buf_ offset:0 atIndex:1];
+		[enc setBuffer:v_buf_ offset:0 atIndex:2];
+		[enc setBuffer:attn_out_buf_ offset:0 atIndex:3];
+		[enc setBytes:&ap length:sizeof(ap) atIndex:4];
+		[enc dispatchThreadgroups:MTLSizeMake(nh, n_tokens, 1u)
+			threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+		encode_matmul(enc, attn_out_buf_, n_tokens, lw.attn_output, lw.attn_output_bias,
+		              proj_buf_);
+		encode_encoder_residual(enc, lw.attn_post_norm_w, lw.attn_post_norm_b, n_tokens);
+
+		/* FFN sublayer */
+		id<MTLBuffer> ffn_in = hidden_buf_;
+		if (pre_norm && lw.ffn_norm_w != nil) {
+			encode_encoder_norm(enc, hidden_buf_, lw.ffn_norm_w, lw.ffn_norm_b,
+			                    x_norm_buf_, n_tokens);
+			ffn_in = x_norm_buf_;
+		}
+
+		const FfnActivation act = cfg_.encoder.ffn_act;
+		const uint32_t act_mode = (act == FfnActivation::SwiGlu)
+		                                  ? 2u
+		                                  : ((act == FfnActivation::GeluTanh ||
+		                                      act == FfnActivation::GeGluTanh)
+		                                             ? 1u
+		                                             : 0u);
+		const uint32_t d_ff = lw.ffn_down.K;
+		const uint32_t n_ff = n_tokens * d_ff;
+		id<MTLBuffer> act_buf = ffn_gate_buf_;
+
+		if (lw.has_ffn_gate_up) {
+			encode_matmul(enc, ffn_in, n_tokens, lw.ffn_gate_up, lw.ffn_gate_up_bias,
+			              enc_gu_buf_);
+			MetalGeGluParams gp{};
+			gp.n_rows = n_tokens;
+			gp.d_ff = d_ff;
+			gp.mode = act_mode;
+			gp.fused = 1u;
+			[enc setComputePipelineState:pso_geglu_];
+			[enc setBuffer:enc_gu_buf_ offset:0 atIndex:0];
+			[enc setBuffer:dummy_buf_ offset:0 atIndex:1];
+			[enc setBuffer:ffn_gate_buf_ offset:0 atIndex:2];
+			[enc setBytes:&gp length:sizeof(gp) atIndex:3];
+			dispatch_1d(enc, pso_geglu_, n_ff);
+		} else if (!lw.ffn_gate.valid()) {
+			encode_matmul(enc, ffn_in, n_tokens, lw.ffn_up, lw.ffn_up_bias,
+			              ffn_up_buf_);
+			MetalGeluParams gp{};
+			gp.count = n_ff;
+			gp.mode = act_mode;
+			[enc setComputePipelineState:pso_gelu_];
+			[enc setBuffer:ffn_up_buf_ offset:0 atIndex:0];
+			[enc setBytes:&gp length:sizeof(gp) atIndex:1];
+			dispatch_1d(enc, pso_gelu_, n_ff);
+			act_buf = ffn_up_buf_;
+		} else {
+			encode_matmul(enc, ffn_in, n_tokens, lw.ffn_gate, nil, ffn_gate_buf_);
+			encode_matmul(enc, ffn_in, n_tokens, lw.ffn_up, lw.ffn_up_bias,
+			              ffn_up_buf_);
+			if (act == FfnActivation::SwiGlu) {
+				ElemParams ep{n_ff};
+				[enc setComputePipelineState:pso_swiglu_];
+				[enc setBuffer:ffn_gate_buf_ offset:0 atIndex:0];
+				[enc setBuffer:ffn_up_buf_ offset:0 atIndex:1];
+				[enc setBuffer:ffn_gate_buf_ offset:0 atIndex:2];
+				[enc setBytes:&ep length:sizeof(ep) atIndex:3];
+				dispatch_1d(enc, pso_swiglu_, n_ff);
+			} else {
+				MetalGeGluParams gp{};
+				gp.n_rows = n_tokens;
+				gp.d_ff = d_ff;
+				gp.mode = act_mode;
+				gp.fused = 0u;
+				[enc setComputePipelineState:pso_geglu_];
+				[enc setBuffer:ffn_gate_buf_ offset:0 atIndex:0];
+				[enc setBuffer:ffn_up_buf_ offset:0 atIndex:1];
+				[enc setBuffer:ffn_gate_buf_ offset:0 atIndex:2];
+				[enc setBytes:&gp length:sizeof(gp) atIndex:3];
+				dispatch_1d(enc, pso_geglu_, n_ff);
+			}
+		}
+
+		encode_matmul(enc, act_buf, n_tokens, lw.ffn_down, lw.ffn_down_bias, proj_buf_);
+		encode_encoder_residual(enc, lw.ffn_post_norm_w, lw.ffn_post_norm_b, n_tokens);
+	}
+
+	int run_bidir_layers_metal(uint32_t layer_start, uint32_t layer_end, uint32_t n_tokens)
+	{
+		if (layer_start < layer_start_ || layer_end > layer_end_ ||
+		    layer_start > layer_end || n_tokens == 0u)
+			return -EINVAL;
+		if (scratch_tokens_ < n_tokens || hidden_buf_ == nil)
+			return -EINVAL;
+		if (layer_start == layer_end)
+			return 0;
+
+		@autoreleasepool {
+			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+			if (cb == nil)
+				return -ENOMEM;
+			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+			if (enc == nil)
+				return -ENOMEM;
+
+			for (uint32_t l = layer_start; l < layer_end; l++)
+				encode_bidir_layer(enc, layers_[l - layer_start_], l, n_tokens);
+
+			[enc endEncoding];
+			[cb commit];
+			track_cb(cb);
+		}
+		h_nextn_tokens_ = 0u;
+		return 0;
 	}
 
 	void encode_moe_router_topk(id<MTLComputeCommandEncoder> enc, uint32_t n_tokens) const
@@ -7917,6 +8775,7 @@ private:
 			clear_state();
 			max_seq_len_ = plan.max_seq_len;
 			max_slots_   = plan.max_slots;
+			slot_mrope_delta_.assign(plan.max_slots, 0);
 
 			if (plan.has_paged_kv) {
 				const size_t bt_bytes = initial_pool.block_table_count() * sizeof(uint32_t);
@@ -7950,25 +8809,32 @@ private:
 			states_.resize(layers_.size());
 			if (!experts_only_) {
 				for (size_t idx = 0; idx < layers_.size(); idx++) {
-					const uint32_t ring_blocks = (idx < plan.layer_swa_ring_blocks.size())
-									     ? plan.layer_swa_ring_blocks[idx]
-									     : 0u;
-					const bool ring = ring_blocks > 0u && layer_kind_has_kv(layers_[idx].kind);
-					int rc = alloc_layer_state(layers_[idx], states_[idx],
-								   max_seq_len_, max_slots_,
-								   /*is_paged=*/true,
-								   ring ? plan.layer_swa_k_bytes[idx] : plan.k_pool_bytes,
-								   ring ? plan.layer_swa_v_bytes[idx] : plan.v_pool_bytes,
-								   plan.live_state_format);
+					const uint32_t ring_blocks =
+						(idx < plan.layer_swa_ring_blocks.size())
+							? plan.layer_swa_ring_blocks[idx]
+							: 0u;
+					const bool ring = ring_blocks > 0u &&
+					                  layer_kind_has_kv(layers_[idx].kind);
+					int rc =
+						alloc_layer_state(layers_[idx], states_[idx],
+					                          max_seq_len_, max_slots_,
+					                          /*is_paged=*/true,
+					                          ring ? plan.layer_swa_k_bytes[idx]
+					                               : plan.k_pool_bytes,
+					                          ring ? plan.layer_swa_v_bytes[idx]
+					                               : plan.v_pool_bytes,
+					                          plan.live_state_format);
 					if (rc != 0) {
 						clear_state();
 						return rc;
 					}
-					states_[idx].ring_blocks    = ring_blocks;
-					states_[idx].sliding_window = ring ? cfg_.layer_sliding_window(
-										     layer_start_ + static_cast<uint32_t>(idx))
-									  : 0u;
-					states_[idx].rope_local     = rope_uses_local_table(
+					states_[idx].ring_blocks = ring_blocks;
+					states_[idx].sliding_window =
+						ring ? cfg_.layer_sliding_window(
+							       layer_start_ +
+							       static_cast<uint32_t>(idx))
+						     : 0u;
+					states_[idx].rope_local = rope_uses_local_table(
 						cfg_, layer_start_ + static_cast<uint32_t>(idx));
 				}
 			}
@@ -8718,6 +9584,9 @@ private:
 	id<MTLComputePipelineState> pso_rmsnorm_          = nil;
 	id<MTLComputePipelineState> pso_split_q_          = nil;
 	id<MTLComputePipelineState> pso_rope_             = nil;
+	id<MTLComputePipelineState> pso_rope_mrope_       = nil;
+	id<MTLComputePipelineState> pso_inject_rows_      = nil;
+	id<MTLComputePipelineState> pso_add_rows_         = nil;
 	id<MTLComputePipelineState> pso_kv_write_         = nil;
 	id<MTLComputePipelineState> pso_gqa_attn_         = nil;
 	id<MTLComputePipelineState> pso_swiglu_           = nil;
@@ -8753,6 +9622,11 @@ private:
 	id<MTLComputePipelineState> pso_ple_add_res_      = nil;
 
 	id<MTLComputePipelineState> pso_scope_steer_      = nil;
+	id<MTLComputePipelineState> pso_layernorm_ = nil;
+	id<MTLComputePipelineState> pso_gelu_ = nil;
+	id<MTLComputePipelineState> pso_geglu_ = nil;
+	id<MTLComputePipelineState> pso_pos_type_embed_ = nil;
+	id<MTLComputePipelineState> pso_bidir_attn_ = nil;
 	id<MTLComputePipelineState> pso_rope_batched_     = nil;
 	id<MTLComputePipelineState> pso_conv1d_batched_   = nil;
 	id<MTLComputePipelineState> pso_deltanet_batched_ = nil;
@@ -8819,10 +9693,22 @@ private:
 	id<MTLBuffer> block_table_buf_  = nil;
 
 	/* Generalized RoPE inv_freq tables [rotary_dim / 2] (global, optional SWA-local, QSA indexer) */
-	id<MTLBuffer> rope_inv_freq_buf_       = nil;
+	id<MTLBuffer> rope_inv_freq_buf_ = nil;
 	id<MTLBuffer> rope_inv_freq_local_buf_ = nil;
-	id<MTLBuffer> qsa_rope_inv_freq_buf_   = nil;
-	float         rope_mscale_             = 1.0f;
+	id<MTLBuffer> qsa_rope_inv_freq_buf_ = nil;
+	float         rope_mscale_           = 1.0f;
+
+	/* Multimodal text-decoder state: 3D MRoPE axis LUT, per-slot decode offsets, per-chunk transients */
+	struct PendingDeepStack {
+		id<MTLBuffer> rows   = nil;
+		id<MTLBuffer> emb    = nil;
+		uint32_t      n_rows = 0u;
+	};
+	id<MTLBuffer>                                   mrope_axis_lut_buf_   = nil;
+	std::vector<int32_t>                            slot_mrope_delta_;
+	id<MTLBuffer>                                   pending_mrope_buf_    = nil;
+	uint32_t                                        pending_mrope_tokens_ = 0u;
+	std::unordered_map<uint32_t, PendingDeepStack>  pending_deepstack_;
 	id<MTLBuffer> splitk_o_buf_     = nil;
 	id<MTLBuffer> splitk_ml_buf_    = nil;
 	uint32_t      splitk_cap_items_ = 0u;
@@ -8871,6 +9757,14 @@ private:
 	MetalWeight                    token_embd_;
 	MetalWeight                    lm_head_;
 	id<MTLBuffer>                  output_norm_w_ = nil;
+	id<MTLBuffer> output_norm_b_ = nil;
+	id<MTLBuffer> position_embd_buf_ = nil;
+	id<MTLBuffer> token_type_embd_buf_ = nil;
+	id<MTLBuffer> token_embd_norm_w_ = nil;
+	id<MTLBuffer> token_embd_norm_b_ = nil;
+	uint64_t position_embd_rows_ = 0u;
+	uint64_t token_type_rows_ = 0u;
+	bool enc_any_fused_gate_up_ = false;
 	MetalMhcWeights                hc_head_;
 	std::vector<MetalLayerWeights> layers_;
 	std::vector<MetalLayerState>   states_;
@@ -8883,6 +9777,7 @@ private:
 	size_t        qsa_scores_max_blk_  = 0u;
 	size_t        qsa_sel_max_blk_     = 0u;
 	id<MTLBuffer> token_ids_buf_       = nil;
+	id<MTLBuffer> token_type_ids_buf_ = nil;
 	id<MTLBuffer> hidden_buf_          = nil;
 	id<MTLBuffer> x_norm_buf_          = nil;
 	id<MTLBuffer> proj_buf_            = nil;
@@ -8907,6 +9802,7 @@ private:
 	id<MTLBuffer> dn_y_raw_buf_        = nil;
 	id<MTLBuffer> ffn_gate_buf_        = nil;
 	id<MTLBuffer> ffn_up_buf_          = nil;
+	id<MTLBuffer> enc_gu_buf_ = nil;
 	id<MTLBuffer> moe_logits_buf_      = nil;
 	id<MTLBuffer> moe_exp_ids_buf_     = nil;
 	id<MTLBuffer> moe_exp_weights_buf_ = nil;

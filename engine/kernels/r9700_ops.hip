@@ -21,7 +21,7 @@
  *   - Zero-replay per-token recurrent state ring (DeltaNet + PLE)
  *   - HIP Graph decode replay: rope_apply_ind, kv_cache_write_paged_ind, gqa_attention_paged_ind and
  *       gqa_attention_paged_splitk_ind (plus the ink2_*_ind kernels of inkling2_ops.hip) read the
- *       decoded token's position / KV rows / slot from a device-resident uint32_t d_step_args[4]
+ *       decoded token's position / KV rows / slot from a device-resident uint32_t d_step_args[5]
  *       (DecodeStepArgs, engine/hip_graph_cache.h) instead of launch scalars, so one captured launch
  *       sequence stays valid at every position.
  *
@@ -45,6 +45,12 @@
 #include "quant_exl3.hip"
 #include "quant_fitq.hip"
 #include "inkling2_ops.hip"
+#include "vision_ops.hip"
+
+/* Fifth DecodeStepArgs word (inkling2_ops.hip documents words 0..3): the RoPE position of the decoded token,
+ * max(0, pos + mrope_delta). It differs from DECODE_STEP_ARG_POS (the KV row) only for VLM slots whose decode
+ * RoPE is offset by a 3D MRoPE delta; KV writes and attention keep reading DECODE_STEP_ARG_POS / _N_KV. */
+static constexpr uint32_t DECODE_STEP_ARG_ROPE_POS = 4u;
 
 /* The paged KV layout (KV_TYPE_*, KV_BLOCK_SIZE / KV_BLOCK_SHIFT, kv_pool_row_offset) and the F16 / Q8_0 / Q4_0 row
  * codecs (kv_pack_group32, kv_load_elem) live in hip_common.hip, shared with inkling2_ops.hip. */
@@ -238,8 +244,9 @@ extern "C" __global__ __launch_bounds__(256) void rope_apply(float   *vec,
 	rope_apply_impl(vec, n_tokens, n_heads, head_dim, rotary_dim, pos, inv_freq, mscale, rope_neox);
 }
 
-/* rope_apply_ind: rope_apply for a HIP Graph decode replay. The position is read from
- * d_step_args[DECODE_STEP_ARG_POS] (device-resident DecodeStepArgs) instead of a launch scalar. */
+/* rope_apply_ind: rope_apply for a HIP Graph decode replay. The RoPE position is read from
+ * d_step_args[DECODE_STEP_ARG_ROPE_POS] (device-resident DecodeStepArgs) instead of a launch scalar;
+ * KV writes of the same step keep reading d_step_args[DECODE_STEP_ARG_POS]. */
 extern "C" __global__ __launch_bounds__(256) void rope_apply_ind(float          *vec,
 					  const uint32_t *d_step_args,
 					  uint32_t        n_tokens,
@@ -250,8 +257,76 @@ extern "C" __global__ __launch_bounds__(256) void rope_apply_ind(float          
 					  float           mscale,
 					  uint32_t        rope_neox)
 {
-	rope_apply_impl(vec, n_tokens, n_heads, head_dim, rotary_dim, d_step_args[DECODE_STEP_ARG_POS],
+	rope_apply_impl(vec, n_tokens, n_heads, head_dim, rotary_dim, d_step_args[DECODE_STEP_ARG_ROPE_POS],
 			inv_freq, mscale, rope_neox);
+}
+
+/* rope_apply_mrope: 3D MRoPE prefill rotation. pos3 is [n_tokens, 3] = (t, h, w) per token; rotary pair i uses
+ * coordinate axis_lut[i] (vision_build_mrope_axis_lut). Negative coordinates clamp to 0. */
+extern "C" __global__ __launch_bounds__(256) void rope_apply_mrope(float         *vec,
+								   const int32_t *pos3,
+								   const uint8_t *axis_lut,
+								   uint32_t       n_tokens,
+								   uint32_t       n_heads,
+								   uint32_t       head_dim,
+								   uint32_t       rotary_dim,
+								   const float   *inv_freq,
+								   float          mscale,
+								   uint32_t       rope_neox)
+{
+	const uint32_t gid    = blockIdx.x * blockDim.x + threadIdx.x;
+	const uint32_t half_r = rotary_dim >> 1;
+	const uint32_t total  = n_tokens * n_heads * half_r;
+	if (gid >= total)
+		return;
+
+	const uint32_t i  = gid % half_r;
+	const uint32_t th = gid / half_r;
+	const uint32_t t  = th / n_heads;
+	const uint32_t h  = th % n_heads;
+
+	const int32_t p = pos3[static_cast<uint64_t>(t) * 3u + axis_lut[i]];
+	rope_apply_pair(vec, t, h, i, static_cast<uint32_t>(p > 0 ? p : 0), n_heads, head_dim, rotary_dim,
+			inv_freq, mscale, rope_neox);
+}
+
+/* inject_hidden_rows: hidden[rows[r]][c * d + i] = emb[r * d + i] for every residual stream c < hc (the visual
+ * embedding is broadcast across hc_mult streams). Row indices must be unique. Thread per (r, c, i). */
+extern "C" __global__ __launch_bounds__(256) void inject_hidden_rows(float          *hidden,
+								     const uint32_t *rows,
+								     const float    *emb,
+								     uint32_t        n_rows,
+								     uint32_t        d,
+								     uint32_t        hc)
+{
+	const uint64_t gid   = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	const uint64_t total = static_cast<uint64_t>(n_rows) * hc * d;
+	if (gid >= total)
+		return;
+	const uint32_t i = static_cast<uint32_t>(gid % d);
+	const uint64_t q = gid / d;
+	const uint32_t c = static_cast<uint32_t>(q % hc);
+	const uint32_t r = static_cast<uint32_t>(q / hc);
+	hidden[(static_cast<uint64_t>(rows[r]) * hc + c) * d + i] = emb[static_cast<uint64_t>(r) * d + i];
+}
+
+/* add_hidden_rows: as inject_hidden_rows but accumulating (Qwen3-VL DeepStack residual). */
+extern "C" __global__ __launch_bounds__(256) void add_hidden_rows(float          *hidden,
+								  const uint32_t *rows,
+								  const float    *emb,
+								  uint32_t        n_rows,
+								  uint32_t        d,
+								  uint32_t        hc)
+{
+	const uint64_t gid   = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	const uint64_t total = static_cast<uint64_t>(n_rows) * hc * d;
+	if (gid >= total)
+		return;
+	const uint32_t i = static_cast<uint32_t>(gid % d);
+	const uint64_t q = gid / d;
+	const uint32_t c = static_cast<uint32_t>(q % hc);
+	const uint32_t r = static_cast<uint32_t>(q / hc);
+	hidden[(static_cast<uint64_t>(rows[r]) * hc + c) * d + i] += emb[static_cast<uint64_t>(r) * d + i];
 }
 
 extern "C" __global__ __launch_bounds__(256) void rope_apply_batched(float          *vec,

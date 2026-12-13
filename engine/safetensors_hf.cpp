@@ -85,7 +85,7 @@ void SafetensorsHfArchive::for_each_fingerprint_source(
 }
 
 int SafetensorsHfArchive::open_shard(const std::string &file_path, std::string *err,
-				     const std::string &name_prefix)
+                                     const std::string &name_prefix)
 {
 	int fd = ::open(file_path.c_str(), O_RDONLY);
 	if (fd < 0) {

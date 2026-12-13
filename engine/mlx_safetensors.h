@@ -40,6 +40,8 @@ public:
 		const std::function<void(const std::string &, const TensorView &)> &fn) const override;
 	int parse_model_config(ModelConfig &out, std::string *err = nullptr) const override;
 	int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override;
+	bool has_vision_weights() const override { return has_vision_; }
+	int  parse_vision_config(VisionConfig &out, std::string *err = nullptr) const override;
 
 	int materialize_tensor(const TensorView &tv,
 			       std::vector<uint8_t> &scratch,
@@ -81,6 +83,8 @@ private:
 	SafetensorsHfArchive                    archive_;
 	std::vector<TensorRecipe>               recipes_;
 	std::unordered_map<std::string, size_t> recipe_index_;
+	bool                                    has_vision_ = false;
+	bool                                    patch_embed_channels_last_ = false;
 
 	int build_canonical_recipes(std::string *err);
 	int materialize_recipe(const TensorRecipe &rec,

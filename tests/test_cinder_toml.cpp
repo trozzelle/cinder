@@ -539,62 +539,62 @@ void test_router_config_defaults_and_discovery()
 	CHECK_STR(zero.models[1].model_path, cached_q);
 
 	const std::string full = join_lines({
-		"[router]",                                  // 1
-		"host = \"0.0.0.0\"",                        // 2
-		"port = 19000",                              // 3
-		"auto_policy = \"unified-first\"",           // 4
-		"max_loaded = 2",                            // 5
-		"idle_ttl = \"30m\"",                        // 6
-		"load_wait_timeout = \"45s\"",               // 7
-		"shutdown_timeout = 5",                      // 8
-		"",                                          // 9
-		"[[models]]",                                // 10
-		"id = \"qwen\"",                             // 11
-		"model = \"owner/cached-a\"",                // 12
-		"aliases = [\"default\", \"q\"]",            // 13
-		"pin = true",                                // 14
-		"idle_ttl = \"off\"",                        // 15
-		"mode = \"single-hip\"",                     // 16
-		"auto_policy = \"metal-first\"",             // 17
-		"context_len = 32768",                       // 18
-		"kv_type = \"q8_0\"",                        // 19
-		"kv_type_v = \"f16\"",                       // 20
-		"max_batch_size = 2",                        // 21
-		"prefix_cache_mb = 512",                     // 22
-		"prefix_cache_slots = 3",                    // 23
-		"split_layer = 12",                          // 24
-		"expert_ratio = 0.5",                        // 25
-		"first_gpu = \"hip\"",                       // 26
-		"second_gpu = \"metal\"",                    // 27
-		"prefill_gpu = \"hip\"",                     // 28
-		"decode_gpu = \"r9700\"",                    // 29
-		"pd_min_prompt_tokens = 512",                // 29b
-		"draft_model = \"../shared/draft.gguf\"",    // 30
-		"draft_mode = \"external\"",                 // 31
-		"draft_tokens = 6",                          // 32
-		"matmul_path = \"wmma\"",                    // 33
-		"reasoning_format = \"deepseek\"",           // 34
-		"default_enable_thinking = false",           // 35
-		"hip_vram_budget_gb = 20",                   // 36
-		"metal_vram_budget_gb = 30.5",               // 37
+		"[router]",                                          // 1
+		"host = \"0.0.0.0\"",                                // 2
+		"port = 19000",                                      // 3
+		"auto_policy = \"unified-first\"",                   // 4
+		"max_loaded = 2",                                    // 5
+		"idle_ttl = \"30m\"",                                // 6
+		"load_wait_timeout = \"45s\"",                       // 7
+		"shutdown_timeout = 5",                              // 8
+		"",                                                  // 9
+		"[[models]]",                                        // 10
+		"id = \"qwen\"",                                     // 11
+		"model = \"owner/cached-a\"",                        // 12
+		"aliases = [\"default\", \"q\"]",                    // 13
+		"pin = true",                                        // 14
+		"idle_ttl = \"off\"",                                // 15
+		"mode = \"single-hip\"",                             // 16
+		"auto_policy = \"metal-first\"",                     // 17
+		"context_len = 32768",                               // 18
+		"kv_type = \"q8_0\"",                                // 19
+		"kv_type_v = \"f16\"",                               // 20
+		"max_batch_size = 2",                                // 21
+		"prefix_cache_mb = 512",                             // 22
+		"prefix_cache_slots = 3",                            // 23
+		"split_layer = 12",                                  // 24
+		"expert_ratio = 0.5",                                // 25
+		"first_gpu = \"hip\"",                               // 26
+		"second_gpu = \"metal\"",                            // 27
+		"prefill_gpu = \"hip\"",                             // 28
+		"decode_gpu = \"r9700\"",                            // 29
+		"pd_min_prompt_tokens = 512",                        // 29b
+		"draft_model = \"../shared/draft.gguf\"",            // 30
+		"draft_mode = \"external\"",                         // 31
+		"draft_tokens = 6",                                  // 32
+		"matmul_path = \"wmma\"",                            // 33
+		"reasoning_format = \"deepseek\"",                   // 34
+		"default_enable_thinking = false",                   // 35
+		"hip_vram_budget_gb = 20",                           // 36
+		"metal_vram_budget_gb = 30.5",                       // 37
 		"extra_args = [\"--no-hip-graph\", \"--wire-f32\"]", // 38
-		"",                                          // 39
-		"[models.profiles.thinking]",                // 40
-		"enable_thinking = true",                    // 41
-		"temperature = 0.6",                         // 42
-		"top_p = 0.95",                              // 43
-		"top_k = 20",                                // 44
-		"max_tokens = 4096",                         // 45
-		"presence_penalty = 0.5",                    // 46
-		"frequency_penalty = -0.25",                 // 47
-		"system_prompt = \"Think step by step.\"",   // 48
-		"",                                          // 49
-		"[models.profiles.fast]",                    // 50
-		"enable_thinking = false",                   // 51
-		"",                                          // 52
-		"[[models]]",                                // 53
-		"id = \"local\"",                            // 54
-		"model = \"./models/local.gguf\"",           // 55
+		"",                                                  // 39
+		"[models.profiles.thinking]",                        // 40
+		"enable_thinking = true",                            // 41
+		"temperature = 0.6",                                 // 42
+		"top_p = 0.95",                                      // 43
+		"top_k = 20",                                        // 44
+		"max_tokens = 4096",                                 // 45
+		"presence_penalty = 0.5",                            // 46
+		"frequency_penalty = -0.25",                         // 47
+		"system_prompt = \"Think step by step.\"",           // 48
+		"",                                                  // 49
+		"[models.profiles.fast]",                            // 50
+		"enable_thinking = false",                           // 51
+		"",                                                  // 52
+		"[[models]]",                                        // 53
+		"id = \"local\"",                                    // 54
+		"model = \"./models/local.gguf\"",                   // 55
 	});
 	RouterConfig cfg;
 	CHECK(fx.load(full, cfg, err) == 0);
@@ -748,12 +748,15 @@ void test_router_config_syntax_and_types()
 	expect_config_error(fx, one_model + "pin = \"yes\"\n", -EINVAL, "4: 'pin' must be a boolean");
 	expect_config_error(fx, one_model + "aliases = \"x\"\n", -EINVAL, "4: 'aliases' must be an array of strings");
 	expect_config_error(fx, one_model + "aliases = [1]\n", -EINVAL, "4: 'aliases' must be an array of strings");
-	expect_config_error(fx, one_model + "mode = \"turbo\"\n", -EINVAL,
-			    "4: 'mode' must be auto, single-cpu, single-metal, single-hip, layer-split, expert-split, speculative, prefill-decode or prefill-accel");
+	expect_config_error(
+		fx, one_model + "mode = \"turbo\"\n", -EINVAL,
+		"4: 'mode' must be auto, single-cpu, single-metal, single-hip, layer-split, "
+		"expert-split, speculative, prefill-decode or prefill-accel");
 	{
 		RouterConfig pa_cfg;
-		std::string  pa_err;
-		CHECK(fx.load(one_model + "mode = \"prefill-accel\"\npd_min_prompt_tokens = 512\n", pa_cfg, pa_err) == 0);
+		std::string pa_err;
+		CHECK(fx.load(one_model + "mode = \"prefill-accel\"\npd_min_prompt_tokens = 512\n",
+		              pa_cfg, pa_err) == 0);
 		CHECK(!pa_cfg.models.empty() && !pa_cfg.models[0].mode_auto &&
 		      pa_cfg.models[0].mode == FitExecMode::PrefillAccel);
 		CHECK(pa_cfg.models[0].pd_min_prompt_tokens.has_value() &&

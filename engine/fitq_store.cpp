@@ -582,6 +582,8 @@ void FitqStore::close()
 	header_sig_nbytes_ = 0u;
 	dir_path_.clear();
 	cfg_ = ModelConfig{};
+	config_json_ = JsonValue{};
+	has_vision_  = false;
 	has_source_files_ = false;
 	payload_verified_ = false;
 	source_files_.clear();
@@ -1053,6 +1055,7 @@ int FitqStore::load_model_config(OpenCtx &ctx, std::string *err)
 				set_err(err, "invalid config.json in " + dir_path_);
 			return -EINVAL;
 		}
+		config_json_ = cfg_json;
 		return hf_parse_model_config_json(cfg_json, cfg_, err);
 	}
 	if (!has_source_files_) {
@@ -1062,6 +1065,7 @@ int FitqStore::load_model_config(OpenCtx &ctx, std::string *err)
 			set_err(err, "missing config.json and meta.model.config in standalone FITQ file");
 			return -ENOENT;
 		}
+		config_json_ = *mc_v;
 		return hf_parse_model_config_json(*mc_v, cfg_, err);
 	}
 	set_err(err, "missing config.json in FITQ folder " + dir_path_);
@@ -1352,26 +1356,45 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 
 	for (const auto &rkv : parsed_records) {
 		const std::string &rname = rkv.first;
-		const ParsedRecord &pr   = rkv.second;
-		if (pr.kind == "signs")
-			continue;
-		if (pr.role == "vision" || hf_is_vision_key(rname))
+		if (rkv.second.kind == "signs")
 			continue;
 
 		std::string canon;
 		int32_t     exp_idx   = -1;
 		std::string exp_kind;
 		uint32_t    exp_layer = 0u;
-		const bool mapped = map_fitq_record_name(rname, names, cfg_, canon,
-							 exp_idx, exp_kind, exp_layer);
+		const bool is_vision = rkv.second.role == "vision" || hf_is_vision_key(rname);
+		const bool mapped = is_vision
+			? hf_map_vision_tensor_name(rname, canon)
+			: map_fitq_record_name(rname, names, cfg_, canon, exp_idx, exp_kind, exp_layer);
 		if (!mapped) {
-			if (pr.kind != "packed" && pr.kind != "plain8" && pr.kind != "int8row" &&
-			    pr.kind != "packedrow" && pr.kind != "exact") {
+			if (!is_vision && rkv.second.kind != "packed" && rkv.second.kind != "plain8" &&
+			    rkv.second.kind != "int8row" && rkv.second.kind != "packedrow" &&
+			    rkv.second.kind != "exact") {
 				std::fprintf(stderr, "FitqStore: skipping unneeded unknown record '%s' (kind '%s')\n",
-					     rname.c_str(), pr.kind.c_str());
+					     rname.c_str(), rkv.second.kind.c_str());
 			}
 			continue;
 		}
+		if (is_vision)
+			has_vision_ = true;
+
+		/* Conv patch kernel [out, in, (t,) kh, kw] -> 2D [out, in_flat] (same row-major bytes). */
+		ParsedRecord pr_flat;
+		const bool   flatten = canon == "vision.patch_embed.weight" && rkv.second.shape.size() > 2u;
+		if (flatten) {
+			pr_flat = rkv.second;
+			uint64_t in_flat = 1u;
+			for (size_t i = 1u; i < pr_flat.shape.size(); i++) {
+				if (!mul_u64(in_flat, pr_flat.shape[i], in_flat)) {
+					set_err(err, "patch_embed shape overflow on '" + rname + "'");
+					return -EINVAL;
+				}
+			}
+			pr_flat.shape = {rkv.second.shape[0], in_flat};
+		}
+		const ParsedRecord &pr = flatten ? pr_flat : rkv.second;
+
 
 		if (pr.kind == "packed") {
 			static const std::set<std::string_view> kPackedKeys = {
@@ -2092,6 +2115,19 @@ int FitqStore::parse_model_config(ModelConfig &out, std::string *err) const
 	}
 	out = cfg_;
 	return 0;
+}
+
+int FitqStore::parse_vision_config(VisionConfig &out, std::string *err) const
+{
+	if (!is_open()) {
+		set_err(err, "FitqStore is not open");
+		return -EINVAL;
+	}
+	if (!has_vision_) {
+		set_err(err, "model store does not contain a vision encoder");
+		return -ENOTSUP;
+	}
+	return hf_parse_vision_config(dir_path_, config_json_, out, err);
 }
 
 int FitqStore::load_tokenizer(Tokenizer &tok, std::string *err) const

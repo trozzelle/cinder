@@ -101,7 +101,8 @@ struct RouterModelConfig {
 	std::optional<FitGpuChoice> second_gpu;   /* (the pool reserves memory for exactly this layout) */
 	std::optional<FitGpuChoice> prefill_gpu;
 	std::optional<FitGpuChoice> decode_gpu;
-	std::optional<uint32_t>     pd_min_prompt_tokens; /* prefill-decode / prefill-accel short-suffix bypass threshold */
+	std::optional<uint32_t>
+		pd_min_prompt_tokens; /* prefill-decode / prefill-accel short-suffix bypass threshold */
 	std::string                 draft_model;      /* as written */
 	std::string                 draft_model_path; /* resolved; empty when unset or pending_pull */
 	std::string                 mtp_model;

@@ -159,6 +159,88 @@ kernel void rope_apply_batched(device float        *vec       [[buffer(0)]],
 	rope_apply_pair(vec, t, h, i, positions[t], inv_freq, p);
 }
 
+/*
+ * rope_apply_mrope: 3D multimodal RoPE for an explicit prefill chunk. Rotary pair i of token t
+ * is rotated by pos_3d[t * 3 + axis_lut[i]] (axis 0 = T, 1 = H, 2 = W), clamped to >= 0, with
+ * the same inv_freq table, mscale and NeoX / interleaved pairing as rope_apply (and CpuRefBackend).
+ */
+kernel void rope_apply_mrope(device float          *vec      [[buffer(0)]],
+			     device const float    *inv_freq [[buffer(1)]],
+			     device const int      *pos_3d   [[buffer(2)]],
+			     device const uchar    *axis_lut [[buffer(3)]],
+			     constant RopeMropeParams &p     [[buffer(4)]],
+			     uint gid                        [[thread_position_in_grid]])
+{
+	const uint half_r = p.rotary_dim >> 1;
+	const uint total  = p.n_tokens * p.n_heads * half_r;
+	if (gid >= total)
+		return;
+
+	const uint i  = gid % half_r;
+	const uint th = gid / half_r;
+	const uint t  = th / p.n_heads;
+	const uint h  = th % p.n_heads;
+
+	const int   pos = max(0, pos_3d[ulong(t) * 3ul + ulong(axis_lut[i])]);
+	const float ang = float(pos) * inv_freq[i];
+	const float c   = cos(ang) * p.mscale;
+	const float s   = sin(ang) * p.mscale;
+
+	const ulong base = (ulong(t) * ulong(p.n_heads) + ulong(h)) * ulong(p.head_dim);
+	const uint idx0  = (p.rope_neox != 0u) ? i : (2u * i);
+	const uint idx1  = (p.rope_neox != 0u) ? (i + half_r) : (2u * i + 1u);
+
+	const float x0 = vec[base + idx0];
+	const float x1 = vec[base + idx1];
+	vec[base + idx0] = x0 * c - x1 * s;
+	vec[base + idx1] = x0 * s + x1 * c;
+}
+
+/*
+ * inject_hidden_rows / add_hidden_rows: row r of emb [n_rows, d_model] overwrites (or is added
+ * to) hidden row row_indices[r], broadcast across all hc_mult residual streams. Row indices must
+ * be unique; out-of-chunk rows are skipped.
+ */
+kernel void inject_hidden_rows(device float            *hidden      [[buffer(0)]],
+			       device const uint       *row_indices [[buffer(1)]],
+			       device const float      *emb         [[buffer(2)]],
+			       constant InjectRowsParams &p         [[buffer(3)]],
+			       uint gid                             [[thread_position_in_grid]])
+{
+	const ulong total = ulong(p.n_rows) * ulong(p.hc_mult) * ulong(p.d_model);
+	if (ulong(gid) >= total)
+		return;
+	const uint  d   = gid % p.d_model;
+	const uint  rc  = gid / p.d_model;
+	const uint  c   = rc % p.hc_mult;
+	const uint  r   = rc / p.hc_mult;
+	const uint  row = row_indices[r];
+	if (row >= p.n_tokens)
+		return;
+	const ulong dst = (ulong(row) * ulong(p.hc_mult) + ulong(c)) * ulong(p.d_model) + ulong(d);
+	hidden[dst] = emb[ulong(r) * ulong(p.d_model) + ulong(d)];
+}
+
+kernel void add_hidden_rows(device float            *hidden      [[buffer(0)]],
+			    device const uint       *row_indices [[buffer(1)]],
+			    device const float      *emb         [[buffer(2)]],
+			    constant InjectRowsParams &p         [[buffer(3)]],
+			    uint gid                             [[thread_position_in_grid]])
+{
+	const ulong total = ulong(p.n_rows) * ulong(p.hc_mult) * ulong(p.d_model);
+	if (ulong(gid) >= total)
+		return;
+	const uint  d   = gid % p.d_model;
+	const uint  rc  = gid / p.d_model;
+	const uint  c   = rc % p.hc_mult;
+	const uint  r   = rc / p.hc_mult;
+	const uint  row = row_indices[r];
+	if (row >= p.n_tokens)
+		return;
+	const ulong dst = (ulong(row) * ulong(p.hc_mult) + ulong(c)) * ulong(p.d_model) + ulong(d);
+	hidden[dst] += emb[ulong(r) * ulong(p.d_model) + ulong(d)];
+}
+
 kernel void kv_cache_write(device const float    *k_in    [[buffer(0)]],
 			   device const float    *v_in    [[buffer(1)]],
 			   device half           *k_cache [[buffer(2)]],
@@ -792,6 +874,8 @@ kernel void gqa_splitk_reduce(device const float             *o_in  [[buffer(0)]
 #include "metal_flash_attn.metal"
 #include "mla_ops.metal"
 #include "glm5_ops.metal"
+#include "encoder_ops.metal"
+#include "vision_ops.metal"
 
 /* -------------------------------------------------------------------------- */
 /* 6 & 7. swiglu_mul, add_residual, zero_f32, concat_2d                       */

@@ -445,36 +445,21 @@ bool template_renders_json_scalar_args(const std::string &tmpl)
 
 } /* namespace */
 Tokenizer::Tokenizer(const Tokenizer &other)
-    : vocab_(other.vocab_),
-      scores_(other.scores_),
-      token_types_(other.token_types_),
-      token_to_id_(other.token_to_id_),
-      merge_ranks_(other.merge_ranks_),
-      special_tokens_(other.special_tokens_),
-      special_list_(other.special_list_),
-      eos_ids_(other.eos_ids_),
-      bos_id_(other.bos_id_),
-      eos_id_(other.eos_id_),
-      cls_id_(other.cls_id_),
-      sep_id_(other.sep_id_),
-      pad_id_(other.pad_id_),
-      unk_id_(other.unk_id_),
-      is_wordpiece_(other.is_wordpiece_),
-      wp_lowercase_(other.wp_lowercase_),
-      wp_strip_accents_(other.wp_strip_accents_),
+    : vocab_(other.vocab_), scores_(other.scores_), token_types_(other.token_types_),
+      token_to_id_(other.token_to_id_), merge_ranks_(other.merge_ranks_),
+      special_tokens_(other.special_tokens_), special_list_(other.special_list_),
+      eos_ids_(other.eos_ids_), bos_id_(other.bos_id_), eos_id_(other.eos_id_),
+      cls_id_(other.cls_id_), sep_id_(other.sep_id_), pad_id_(other.pad_id_),
+      unk_id_(other.unk_id_), is_wordpiece_(other.is_wordpiece_),
+      wp_lowercase_(other.wp_lowercase_), wp_strip_accents_(other.wp_strip_accents_),
       wp_handle_chinese_(other.wp_handle_chinese_),
-      wp_gguf_phantom_space_(other.wp_gguf_phantom_space_),
-      wp_prefix_(other.wp_prefix_),
-      wp_max_word_chars_(other.wp_max_word_chars_),
-      is_gpt2_(other.is_gpt2_),
-      pre_o200k_(other.pre_o200k_),
-      add_bos_default_(other.add_bos_default_),
-      chat_template_(other.chat_template_),
-      compiled_template_(other.compiled_template_),
+      wp_gguf_phantom_space_(other.wp_gguf_phantom_space_), wp_prefix_(other.wp_prefix_),
+      wp_max_word_chars_(other.wp_max_word_chars_), is_gpt2_(other.is_gpt2_),
+      pre_o200k_(other.pre_o200k_), add_bos_default_(other.add_bos_default_),
+      chat_template_(other.chat_template_), compiled_template_(other.compiled_template_),
       template_source_(other.template_source_),
       runtime_fallback_warned_(std::make_shared<std::atomic<bool>>(false)),
-      qwen_xml_json_scalars_(other.qwen_xml_json_scalars_),
-      special_start_(other.special_start_)
+      qwen_xml_json_scalars_(other.qwen_xml_json_scalars_), special_start_(other.special_start_)
 {
 }
 
@@ -492,17 +477,17 @@ Tokenizer &Tokenizer::operator=(const Tokenizer &other)
 	eos_ids_                 = other.eos_ids_;
 	bos_id_                  = other.bos_id_;
 	eos_id_                  = other.eos_id_;
-	cls_id_                  = other.cls_id_;
-	sep_id_                  = other.sep_id_;
-	pad_id_                  = other.pad_id_;
-	unk_id_                  = other.unk_id_;
-	is_wordpiece_            = other.is_wordpiece_;
-	wp_lowercase_            = other.wp_lowercase_;
-	wp_strip_accents_        = other.wp_strip_accents_;
-	wp_handle_chinese_       = other.wp_handle_chinese_;
-	wp_gguf_phantom_space_   = other.wp_gguf_phantom_space_;
-	wp_prefix_               = other.wp_prefix_;
-	wp_max_word_chars_       = other.wp_max_word_chars_;
+	cls_id_ = other.cls_id_;
+	sep_id_ = other.sep_id_;
+	pad_id_ = other.pad_id_;
+	unk_id_ = other.unk_id_;
+	is_wordpiece_ = other.is_wordpiece_;
+	wp_lowercase_ = other.wp_lowercase_;
+	wp_strip_accents_ = other.wp_strip_accents_;
+	wp_handle_chinese_ = other.wp_handle_chinese_;
+	wp_gguf_phantom_space_ = other.wp_gguf_phantom_space_;
+	wp_prefix_ = other.wp_prefix_;
+	wp_max_word_chars_ = other.wp_max_word_chars_;
 	is_gpt2_                 = other.is_gpt2_;
 	pre_o200k_               = other.pre_o200k_;
 	add_bos_default_         = other.add_bos_default_;
@@ -845,13 +830,12 @@ int Tokenizer::load_from_gguf(const GgufFile &gguf, std::string *err)
 
 	if (tok_model == "bert") {
 		is_wordpiece_ = true;
-		is_gpt2_      = false;
+		is_gpt2_ = false;
 	} else if (tok_model == "gpt2") {
 		is_gpt2_ = true;
-	} else if (!merges.empty() &&
-		   (tok_pre.find("qwen") != std::string::npos ||
-		    tok_pre.find("llama-bpe") != std::string::npos ||
-		    tok_pre.find("gpt") != std::string::npos)) {
+	} else if (!merges.empty() && (tok_pre.find("qwen") != std::string::npos ||
+	                               tok_pre.find("llama-bpe") != std::string::npos ||
+	                               tok_pre.find("gpt") != std::string::npos)) {
 		is_gpt2_ = true;
 	}
 
@@ -899,10 +883,12 @@ int Tokenizer::load_from_gguf(const GgufFile &gguf, std::string *err)
 			wp_prefix_.clear();
 		}
 		/* Infer lowercase mode when vocab lacks uppercase word-start tokens. */
-		const std::string cap_a   = wp_gguf_phantom_space_ ? (std::string(kMetaSpace) + "A") : "A";
-		const std::string cap_the = wp_gguf_phantom_space_ ? (std::string(kMetaSpace) + "The") : "The";
+		const std::string cap_a =
+			wp_gguf_phantom_space_ ? (std::string(kMetaSpace) + "A") : "A";
+		const std::string cap_the =
+			wp_gguf_phantom_space_ ? (std::string(kMetaSpace) + "The") : "The";
 		wp_lowercase_ = (token_to_id_.find(cap_a) == token_to_id_.end() &&
-				 token_to_id_.find(cap_the) == token_to_id_.end());
+		                 token_to_id_.find(cap_the) == token_to_id_.end());
 		wp_strip_accents_ = wp_lowercase_;
 	}
 	bool explicit_add_bos = false;
@@ -916,7 +902,9 @@ int Tokenizer::load_from_gguf(const GgufFile &gguf, std::string *err)
 	if (gguf.get_u32("tokenizer.ggml.eot_token_id", tmp) && tmp < vocab_.size())
 		eos_ids_.insert(static_cast<int32_t>(tmp));
 
-	const char *extra_eos[] = {"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"};
+	const char *extra_eos[] = {
+		"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "<end_of_turn>",
+	};
 	for (const char *tok : extra_eos) {
 		auto it = token_to_id_.find(tok);
 		if (it != token_to_id_.end())
@@ -1169,7 +1157,8 @@ std::vector<int32_t> Tokenizer::encode_segment_spm(const std::string &seg) const
 	return ids;
 }
 
-namespace {
+namespace
+{
 
 bool wp_decode_utf8(const std::string &s, size_t &i, uint32_t &cp)
 {
@@ -1201,7 +1190,8 @@ bool wp_decode_utf8(const std::string &s, size_t &i, uint32_t &cp)
 		const unsigned char b2 = static_cast<unsigned char>(s[i + 2u]);
 		const unsigned char b3 = static_cast<unsigned char>(s[i + 3u]);
 		if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
-			cp = ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) | ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+			cp = ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) | ((b2 & 0x3Fu) << 6) |
+			     (b3 & 0x3Fu);
 			i += 4u;
 			return true;
 		}
@@ -1232,60 +1222,100 @@ void wp_append_utf8(std::string &out, uint32_t cp)
 
 bool wp_is_combining_mark(uint32_t cp)
 {
-	return (cp >= 0x0300u && cp <= 0x036Fu) ||
-	       (cp >= 0x1AB0u && cp <= 0x1AFFu) ||
-	       (cp >= 0x1DC0u && cp <= 0x1DFFu) ||
-	       (cp >= 0x20D0u && cp <= 0x20FFu) ||
+	return (cp >= 0x0300u && cp <= 0x036Fu) || (cp >= 0x1AB0u && cp <= 0x1AFFu) ||
+	       (cp >= 0x1DC0u && cp <= 0x1DFFu) || (cp >= 0x20D0u && cp <= 0x20FFu) ||
 	       (cp >= 0xFE20u && cp <= 0xFE2Fu);
 }
 
 uint32_t wp_strip_latin_accent(uint32_t cp)
 {
 	/* Fold common precomposed Latin-1 Supplement accented letters (U+00C0..U+00FF). */
-	if (cp >= 0x00C0u && cp <= 0x00C5u) return 'A';
-	if (cp == 0x00C7u) return 'C';
-	if (cp >= 0x00C8u && cp <= 0x00CBu) return 'E';
-	if (cp >= 0x00CCu && cp <= 0x00CFu) return 'I';
-	if (cp == 0x00D1u) return 'N';
-	if ((cp >= 0x00D2u && cp <= 0x00D6u) || cp == 0x00D8u) return 'O';
-	if (cp >= 0x00D9u && cp <= 0x00DCu) return 'U';
-	if (cp == 0x00DDu) return 'Y';
-	if (cp >= 0x00E0u && cp <= 0x00E5u) return 'a';
-	if (cp == 0x00E7u) return 'c';
-	if (cp >= 0x00E8u && cp <= 0x00EBu) return 'e';
-	if (cp >= 0x00ECu && cp <= 0x00EFu) return 'i';
-	if (cp == 0x00F1u) return 'n';
-	if ((cp >= 0x00F2u && cp <= 0x00F6u) || cp == 0x00F8u) return 'o';
-	if (cp >= 0x00F9u && cp <= 0x00FCu) return 'u';
-	if (cp == 0x00FDu || cp == 0x00FFu) return 'y';
+	if (cp >= 0x00C0u && cp <= 0x00C5u)
+		return 'A';
+	if (cp == 0x00C7u)
+		return 'C';
+	if (cp >= 0x00C8u && cp <= 0x00CBu)
+		return 'E';
+	if (cp >= 0x00CCu && cp <= 0x00CFu)
+		return 'I';
+	if (cp == 0x00D1u)
+		return 'N';
+	if ((cp >= 0x00D2u && cp <= 0x00D6u) || cp == 0x00D8u)
+		return 'O';
+	if (cp >= 0x00D9u && cp <= 0x00DCu)
+		return 'U';
+	if (cp == 0x00DDu)
+		return 'Y';
+	if (cp >= 0x00E0u && cp <= 0x00E5u)
+		return 'a';
+	if (cp == 0x00E7u)
+		return 'c';
+	if (cp >= 0x00E8u && cp <= 0x00EBu)
+		return 'e';
+	if (cp >= 0x00ECu && cp <= 0x00EFu)
+		return 'i';
+	if (cp == 0x00F1u)
+		return 'n';
+	if ((cp >= 0x00F2u && cp <= 0x00F6u) || cp == 0x00F8u)
+		return 'o';
+	if (cp >= 0x00F9u && cp <= 0x00FCu)
+		return 'u';
+	if (cp == 0x00FDu || cp == 0x00FFu)
+		return 'y';
 	/* Latin Extended-A (U+0100..U+017F) */
-	if (cp >= 0x0100u && cp <= 0x0105u) return (cp & 1u) ? 'a' : 'A';
-	if (cp >= 0x0106u && cp <= 0x010Du) return (cp & 1u) ? 'c' : 'C';
-	if (cp == 0x010Eu || cp == 0x010Fu) return (cp & 1u) ? 'd' : 'D';
-	if (cp >= 0x0112u && cp <= 0x011Bu) return (cp & 1u) ? 'e' : 'E';
-	if (cp >= 0x011Cu && cp <= 0x0123u) return (cp & 1u) ? 'g' : 'G';
-	if (cp == 0x0124u || cp == 0x0125u) return (cp & 1u) ? 'h' : 'H';
-	if (cp >= 0x0128u && cp <= 0x0130u) return (cp == 0x0130u) ? 'I' : ((cp & 1u) ? 'i' : 'I');
-	if (cp == 0x0134u || cp == 0x0135u) return (cp & 1u) ? 'j' : 'J';
-	if (cp == 0x0136u || cp == 0x0137u) return (cp & 1u) ? 'k' : 'K';
-	if (cp >= 0x0139u && cp <= 0x0140u) return (cp & 1u) ? 'L' : 'l';
-	if (cp >= 0x0143u && cp <= 0x0148u) return (cp & 1u) ? 'N' : 'n';
-	if (cp >= 0x014Cu && cp <= 0x0151u) return (cp & 1u) ? 'o' : 'O';
-	if (cp >= 0x0154u && cp <= 0x0159u) return (cp & 1u) ? 'r' : 'R';
-	if (cp >= 0x015Au && cp <= 0x0161u) return (cp & 1u) ? 's' : 'S';
-	if (cp >= 0x0162u && cp <= 0x0167u) return (cp & 1u) ? 't' : 'T';
-	if (cp >= 0x0168u && cp <= 0x0173u) return (cp & 1u) ? 'u' : 'U';
-	if (cp == 0x0174u || cp == 0x0175u) return (cp & 1u) ? 'w' : 'W';
-	if (cp == 0x0176u || cp == 0x0177u) return (cp & 1u) ? 'y' : 'Y';
-	if (cp == 0x0178u) return 'Y';
-	if (cp >= 0x0179u && cp <= 0x017Eu) return (cp & 1u) ? 'Z' : 'z';
+	if (cp >= 0x0100u && cp <= 0x0105u)
+		return (cp & 1u) ? 'a' : 'A';
+	if (cp >= 0x0106u && cp <= 0x010Du)
+		return (cp & 1u) ? 'c' : 'C';
+	if (cp == 0x010Eu || cp == 0x010Fu)
+		return (cp & 1u) ? 'd' : 'D';
+	if (cp >= 0x0112u && cp <= 0x011Bu)
+		return (cp & 1u) ? 'e' : 'E';
+	if (cp >= 0x011Cu && cp <= 0x0123u)
+		return (cp & 1u) ? 'g' : 'G';
+	if (cp == 0x0124u || cp == 0x0125u)
+		return (cp & 1u) ? 'h' : 'H';
+	if (cp >= 0x0128u && cp <= 0x0130u)
+		return (cp == 0x0130u) ? 'I' : ((cp & 1u) ? 'i' : 'I');
+	if (cp == 0x0134u || cp == 0x0135u)
+		return (cp & 1u) ? 'j' : 'J';
+	if (cp == 0x0136u || cp == 0x0137u)
+		return (cp & 1u) ? 'k' : 'K';
+	if (cp >= 0x0139u && cp <= 0x0140u)
+		return (cp & 1u) ? 'L' : 'l';
+	if (cp >= 0x0143u && cp <= 0x0148u)
+		return (cp & 1u) ? 'N' : 'n';
+	if (cp >= 0x014Cu && cp <= 0x0151u)
+		return (cp & 1u) ? 'o' : 'O';
+	if (cp >= 0x0154u && cp <= 0x0159u)
+		return (cp & 1u) ? 'r' : 'R';
+	if (cp >= 0x015Au && cp <= 0x0161u)
+		return (cp & 1u) ? 's' : 'S';
+	if (cp >= 0x0162u && cp <= 0x0167u)
+		return (cp & 1u) ? 't' : 'T';
+	if (cp >= 0x0168u && cp <= 0x0173u)
+		return (cp & 1u) ? 'u' : 'U';
+	if (cp == 0x0174u || cp == 0x0175u)
+		return (cp & 1u) ? 'w' : 'W';
+	if (cp == 0x0176u || cp == 0x0177u)
+		return (cp & 1u) ? 'y' : 'Y';
+	if (cp == 0x0178u)
+		return 'Y';
+	if (cp >= 0x0179u && cp <= 0x017Eu)
+		return (cp & 1u) ? 'Z' : 'z';
 	/* Vietnamese / Latin Extended Additional (U+1EA0..U+1EF9) */
-	if (cp >= 0x1EA0u && cp <= 0x1EB7u) return (cp & 1u) ? 'a' : 'A';
-	if (cp >= 0x1EB8u && cp <= 0x1EC7u) return (cp & 1u) ? 'e' : 'E';
-	if (cp >= 0x1EC8u && cp <= 0x1ECBu) return (cp & 1u) ? 'i' : 'I';
-	if (cp >= 0x1ECCu && cp <= 0x1EE3u) return (cp & 1u) ? 'o' : 'O';
-	if (cp >= 0x1EE4u && cp <= 0x1EF1u) return (cp & 1u) ? 'u' : 'U';
-	if (cp >= 0x1EF2u && cp <= 0x1EF9u) return (cp & 1u) ? 'y' : 'Y';
+	if (cp >= 0x1EA0u && cp <= 0x1EB7u)
+		return (cp & 1u) ? 'a' : 'A';
+	if (cp >= 0x1EB8u && cp <= 0x1EC7u)
+		return (cp & 1u) ? 'e' : 'E';
+	if (cp >= 0x1EC8u && cp <= 0x1ECBu)
+		return (cp & 1u) ? 'i' : 'I';
+	if (cp >= 0x1ECCu && cp <= 0x1EE3u)
+		return (cp & 1u) ? 'o' : 'O';
+	if (cp >= 0x1EE4u && cp <= 0x1EF1u)
+		return (cp & 1u) ? 'u' : 'U';
+	if (cp >= 0x1EF2u && cp <= 0x1EF9u)
+		return (cp & 1u) ? 'y' : 'Y';
 	return cp;
 }
 
@@ -1338,26 +1368,22 @@ bool wp_is_control(uint32_t cp)
 
 bool wp_is_cjk(uint32_t cp)
 {
-	return (cp >= 0x4E00u && cp <= 0x9FFFu) ||
-	       (cp >= 0x3400u && cp <= 0x4DBFu) ||
-	       (cp >= 0x20000u && cp <= 0x2A6DFu) ||
-	       (cp >= 0x2A700u && cp <= 0x2B73Fu) ||
-	       (cp >= 0x2B740u && cp <= 0x2B81Fu) ||
-	       (cp >= 0x2B820u && cp <= 0x2CEAFu) ||
-	       (cp >= 0xF900u && cp <= 0xFAFFu) ||
-	       (cp >= 0x2F800u && cp <= 0x2FA1Fu);
+	return (cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0x3400u && cp <= 0x4DBFu) ||
+	       (cp >= 0x20000u && cp <= 0x2A6DFu) || (cp >= 0x2A700u && cp <= 0x2B73Fu) ||
+	       (cp >= 0x2B740u && cp <= 0x2B81Fu) || (cp >= 0x2B820u && cp <= 0x2CEAFu) ||
+	       (cp >= 0xF900u && cp <= 0xFAFFu) || (cp >= 0x2F800u && cp <= 0x2FA1Fu);
 }
 
 bool wp_is_punctuation(uint32_t cp)
 {
-	if ((cp >= 33u && cp <= 47u) || (cp >= 58u && cp <= 64u) ||
-	    (cp >= 91u && cp <= 96u) || (cp >= 123u && cp <= 126u))
+	if ((cp >= 33u && cp <= 47u) || (cp >= 58u && cp <= 64u) || (cp >= 91u && cp <= 96u) ||
+	    (cp >= 123u && cp <= 126u))
 		return true;
 	return cp == 0x00A1u || cp == 0x00ABu || cp == 0x00B7u || cp == 0x00BBu || cp == 0x00BFu ||
 	       (cp >= 0x2010u && cp <= 0x2027u) || (cp >= 0x2030u && cp <= 0x205Eu) ||
-	       (cp >= 0x3001u && cp <= 0x303Fu) ||
-	       (cp >= 0xFF01u && cp <= 0xFF0Fu) || (cp >= 0xFF1Au && cp <= 0xFF20u) ||
-	       (cp >= 0xFF3Bu && cp <= 0xFF40u) || (cp >= 0xFF5Bu && cp <= 0xFF65u);
+	       (cp >= 0x3001u && cp <= 0x303Fu) || (cp >= 0xFF01u && cp <= 0xFF0Fu) ||
+	       (cp >= 0xFF1Au && cp <= 0xFF20u) || (cp >= 0xFF3Bu && cp <= 0xFF40u) ||
+	       (cp >= 0xFF5Bu && cp <= 0xFF65u);
 }
 } /* namespace */
 
@@ -1477,9 +1503,9 @@ std::vector<int32_t> Tokenizer::encode(const std::string &text,
 	auto encode_seg = [&](const std::string &seg) {
 		if (seg.empty())
 			return;
-		std::vector<int32_t> part = is_wordpiece_
-			? encode_segment_wordpiece(seg)
-			: (is_gpt2_ ? encode_segment_gpt2(seg) : encode_segment_spm(seg));
+		std::vector<int32_t> part = is_wordpiece_ ? encode_segment_wordpiece(seg)
+		                                          : (is_gpt2_ ? encode_segment_gpt2(seg)
+		                                                      : encode_segment_spm(seg));
 		out.insert(out.end(), part.begin(), part.end());
 	};
 
@@ -1685,6 +1711,16 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 		 * prompt is the neutral default.
 		 */
 		break;
+	case ArchKind::Gemma: {
+		std::string out = "<start_of_turn>user\n";
+		if (!system_prompt.empty()) {
+			out += system_prompt;
+			out += "\n\n";
+		}
+		out += user_prompt;
+		out += "<end_of_turn>\n<start_of_turn>model\n";
+		return out;
+	}
 	}
 	return user_prompt;
 }
@@ -1766,17 +1802,19 @@ int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
 	if (const JsonValue *mt = model->find("type"); mt && mt->is_string())
 		model_type = mt->as_string();
 	is_wordpiece_ = (model_type == "WordPiece");
-	is_gpt2_      = (!is_wordpiece_ && model_type != "Unigram");
+	is_gpt2_ = (!is_wordpiece_ && model_type != "Unigram");
 	if (is_wordpiece_) {
-		if (const JsonValue *pfx = model->find("continuing_subword_prefix"); pfx && pfx->is_string())
+		if (const JsonValue *pfx = model->find("continuing_subword_prefix");
+		    pfx && pfx->is_string())
 			wp_prefix_ = pfx->as_string();
-		if (const JsonValue *mc = model->find("max_input_chars_per_word"); mc && mc->is_number()) {
+		if (const JsonValue *mc = model->find("max_input_chars_per_word");
+		    mc && mc->is_number()) {
 			int64_t v = mc->as_int(100);
 			if (v > 0 && v <= 4096)
 				wp_max_word_chars_ = static_cast<uint32_t>(v);
 		}
-		wp_lowercase_      = false;
-		wp_strip_accents_  = false;
+		wp_lowercase_ = false;
+		wp_strip_accents_ = false;
 		wp_handle_chinese_ = true;
 		std::function<void(const JsonValue *)> scan_norm = [&](const JsonValue *n) {
 			if (!n || !n->is_object())
@@ -1784,20 +1822,24 @@ int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
 			if (const JsonValue *nt = n->find("type"); nt && nt->is_string()) {
 				const std::string &t = nt->as_string();
 				if (t == "BertNormalizer") {
-					if (const JsonValue *v = n->find("lowercase"); v && v->is_bool())
+					if (const JsonValue *v = n->find("lowercase");
+					    v && v->is_bool())
 						wp_lowercase_ = v->as_bool(false);
-					if (const JsonValue *v = n->find("strip_accents"); v && v->is_bool())
+					if (const JsonValue *v = n->find("strip_accents");
+					    v && v->is_bool())
 						wp_strip_accents_ = v->as_bool(false);
 					else if (wp_lowercase_)
 						wp_strip_accents_ = true;
-					if (const JsonValue *v = n->find("handle_chinese_chars"); v && v->is_bool())
+					if (const JsonValue *v = n->find("handle_chinese_chars");
+					    v && v->is_bool())
 						wp_handle_chinese_ = v->as_bool(true);
 				} else if (t == "Lowercase") {
 					wp_lowercase_ = true;
 				} else if (t == "StripAccents" || t == "NFD") {
 					wp_strip_accents_ = true;
 				} else if (t == "Sequence") {
-					if (const JsonValue *arr = n->find("normalizers"); arr && arr->is_array()) {
+					if (const JsonValue *arr = n->find("normalizers");
+					    arr && arr->is_array()) {
 						for (const JsonValue &sub : arr->as_array())
 							scan_norm(&sub);
 					}
@@ -2033,59 +2075,69 @@ int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
 
 	set_chat_template(std::move(chat_tmpl));
 
+	auto scan_eos = [&](const JsonValue &obj) {
+		auto valid_id = [&](const JsonValue &v, int32_t &out_id) -> bool {
+			if (!v.is_number())
+				return false;
+			int64_t raw = v.as_int(-1);
+			if (raw < 0 || static_cast<uint64_t>(raw) >= n_vocab)
+				return false;
+			out_id = static_cast<int32_t>(raw);
+			return true;
+		};
+		if (const JsonValue *ev = obj.find("eos_token_id")) {
+			int32_t id = -1;
+			if (valid_id(*ev, id)) {
+				if (eos_id_ < 0)
+					eos_id_ = id;
+				eos_ids_.insert(id);
+			} else if (ev->is_array()) {
+				for (const JsonValue &e : ev->as_array()) {
+					if (valid_id(e, id)) {
+						if (eos_id_ < 0)
+							eos_id_ = id;
+						eos_ids_.insert(id);
+					}
+				}
+			}
+		}
+		if (bos_id_ < 0) {
+			if (const JsonValue *bv = obj.find("bos_token_id")) {
+				int32_t id = -1;
+				if (valid_id(*bv, id))
+					bos_id_ = id;
+			}
+		}
+		if (pad_id_ < 0) {
+			if (const JsonValue *pv = obj.find("pad_token_id")) {
+				int32_t id = -1;
+				if (valid_id(*pv, id))
+					pad_id_ = id;
+			}
+		}
+	};
+
 	std::string cfg_raw;
 	if (read_text_file(join_path(dir_path, "config.json"), cfg_raw)) {
 		JsonValue cfg;
 		if (json_parse(cfg_raw, cfg, nullptr) == 0 && cfg.is_object()) {
-			auto scan_eos = [&](const JsonValue &obj) {
-				auto valid_id = [&](const JsonValue &v, int32_t &out_id) -> bool {
-					if (!v.is_number())
-						return false;
-					int64_t raw = v.as_int(-1);
-					if (raw < 0 || static_cast<uint64_t>(raw) >= n_vocab)
-						return false;
-					out_id = static_cast<int32_t>(raw);
-					return true;
-				};
-				if (const JsonValue *ev = obj.find("eos_token_id")) {
-					int32_t id = -1;
-					if (valid_id(*ev, id)) {
-						if (eos_id_ < 0)
-							eos_id_ = id;
-						eos_ids_.insert(id);
-					} else if (ev->is_array()) {
-						for (const JsonValue &e : ev->as_array()) {
-							if (valid_id(e, id)) {
-								if (eos_id_ < 0)
-									eos_id_ = id;
-								eos_ids_.insert(id);
-							}
-						}
-					}
-				}
-				if (bos_id_ < 0) {
-					if (const JsonValue *bv = obj.find("bos_token_id")) {
-						int32_t id = -1;
-						if (valid_id(*bv, id))
-							bos_id_ = id;
-					}
-				}
-				if (pad_id_ < 0) {
-					if (const JsonValue *pv = obj.find("pad_token_id")) {
-						int32_t id = -1;
-						if (valid_id(*pv, id))
-							pad_id_ = id;
-					}
-				}
-			};
 			scan_eos(cfg);
 			if (const JsonValue *tc = cfg.find("text_config"); tc && tc->is_object())
 				scan_eos(*tc);
 		}
 	}
 
+	std::string gcfg_raw;
+	if (read_text_file(join_path(dir_path, "generation_config.json"), gcfg_raw)) {
+		JsonValue gcfg;
+		if (json_parse(gcfg_raw, gcfg, nullptr) == 0 && gcfg.is_object())
+			scan_eos(gcfg);
+	}
+
 	/* Standard stop tokens */
-	const char *kCommonEos[] = {"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"};
+	const char *kCommonEos[] = {
+		"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "<end_of_turn>",
+	};
 	for (const char *s : kCommonEos)
 		register_eos_by_str(s);
 	if (const JsonValue *ut = model->find("unk_token"); unk_id_ < 0 && ut && ut->is_string()) {
@@ -2137,6 +2189,8 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 		return ToolCallFormat::None;
 	case ArchKind::Mistral:
 		return ToolCallFormat::Mistral;
+	case ArchKind::Gemma:
+		return ToolCallFormat::Gemma;
 	case ArchKind::Bert:
 	case ArchKind::ModernBert:
 	case ArchKind::Gemma3:
