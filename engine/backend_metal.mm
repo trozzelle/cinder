@@ -694,14 +694,6 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
-		if (cfg.embed_scale != 1.0f || cfg.has_post_norms ||
-		    cfg.ffn_act != FfnActivation::SwiGlu || cfg.attn_scale_override > 0.0f ||
-		    cfg.attn_logit_softcap > 0.0f || cfg.final_logit_softcap > 0.0f) {
-			std::fprintf(stderr,
-			             "MetalBackend: Gemma model capabilities are not yet supported "
-			             "on this backend\n");
-			return -ENOTSUP;
-		}
 		if (!slice.experts_only) {
 			for (uint32_t l = layer_start; l < layer_end && l < cfg.n_layers; l++) {
 				if (cfg.qsa_compress_ratio(l) > 0u &&
@@ -720,6 +712,14 @@ public:
 		int rc = resolve_model_weights(gguf, cfg, plan, manifest);
 		if (rc != 0)
 			return rc;
+		if ((cfg.attn_logit_softcap > 0.0f || cfg.attn_scale_override > 0.0f) &&
+		    (manifest.has_any_qsa || manifest.mtp.present)) {
+			std::fprintf(
+				stderr,
+				"MetalBackend: attention logit softcap / scale override is not "
+				"supported with QSA sparse attention or MTP\n");
+			return -ENOTSUP;
+		}
 
 		(void)sync();
 
@@ -1660,6 +1660,9 @@ public:
 					                 token_embd_norm_b_, hidden_buf_, n_tokens,
 					                 cfg_.d_model);
 				}
+			} else if (cfg_.embed_scale != 1.0f) {
+				encode_vec_scale(enc, embed_dst, n_tokens * cfg_.d_model,
+				                 cfg_.embed_scale);
 			}
 
 			if (cfg_.has_mhc()) {
@@ -1937,6 +1940,9 @@ public:
 		const uint64_t x_off64    = static_cast<uint64_t>(first_t) * cfg_.residual_dim();
 		if (x_off64 > std::numeric_limits<uint32_t>::max())
 			return -EINVAL;
+		if (static_cast<uint64_t>(out_tokens) * cfg_.vocab_size >
+		    std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
 		const size_t logits_bytes = static_cast<size_t>(out_tokens) *
 					    cfg_.vocab_size * sizeof(float);
 
@@ -1971,6 +1977,9 @@ public:
 			}
 
 			encode_matmul(enc, x_norm_buf_, out_tokens, lm_head_, nil, logits_buf_);
+			if (cfg_.final_logit_softcap > 0.0f)
+				encode_logit_softcap(enc, logits_buf_, out_tokens * cfg_.vocab_size,
+				                     cfg_.final_logit_softcap);
 
 			[enc endEncoding];
 			rc = commit_and_wait(cb);
@@ -2183,6 +2192,9 @@ public:
 					mm_in = norm_buf;
 				}
 				encode_matmul(enc, mm_in, m, lm_head_, nil, out_buf);
+				if (cfg_.final_logit_softcap > 0.0f)
+					encode_logit_softcap(enc, out_buf, m * out_cols,
+					                     cfg_.final_logit_softcap);
 				[enc endEncoding];
 				rc = commit_and_wait(cb);
 				if (rc == 0) {
@@ -3411,6 +3423,9 @@ private:
 			{"kv_cache_write", &MetalBackend::pso_kv_write_},
 			{"gqa_attention", &MetalBackend::pso_gqa_attn_},
 			{"swiglu_mul", &MetalBackend::pso_swiglu_},
+			{"geglu_mul", &MetalBackend::pso_geglu_mul_},
+			{"vec_scale", &MetalBackend::pso_vec_scale_},
+			{"logit_softcap", &MetalBackend::pso_logit_softcap_},
 			{"add_residual", &MetalBackend::pso_add_res_},
 			{"zero_f32", &MetalBackend::pso_zero_f32_},
 			{"concat_2d", &MetalBackend::pso_concat_2d_},
@@ -5555,8 +5570,19 @@ private:
 			    (rc = upload_f32_tensor(m.ffn_norm, cfg_.d_model, lw.ffn_norm_w)) != 0)
 				return rc;
 		}
-		if (cfg_.is_bidirectional() && (rc = upload_encoder_norms(m, lw)) != 0)
-			return rc;
+		if (cfg_.is_bidirectional()) {
+			if ((rc = upload_encoder_norms(m, lw)) != 0)
+				return rc;
+		} else {
+			if (m.attn_post_norm &&
+			    (rc = upload_f32_tensor(m.attn_post_norm, cfg_.d_model,
+			                            lw.attn_post_norm_w)) != 0)
+				return rc;
+			if (m.ffn_post_norm &&
+			    (rc = upload_f32_tensor(m.ffn_post_norm, cfg_.d_model,
+			                            lw.ffn_post_norm_w)) != 0)
+				return rc;
+		}
 		if (m.glm5_hc_attn.valid) {
 			if ((rc = upload_glm5_hc(m.glm5_hc_attn, lw.glm5_hc_attn)) != 0 ||
 			    (rc = upload_glm5_hc(m.glm5_hc_ffn, lw.glm5_hc_ffn)) != 0)
@@ -5809,6 +5835,26 @@ private:
 			tg = tc;
 		[enc dispatchThreads:MTLSizeMake(tc, 1u, 1u)
 	       threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
+	}
+
+	void encode_vec_scale(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, uint32_t count,
+	                      float scale) const
+	{
+		ScaleParams sp{count, scale};
+		[enc setComputePipelineState:pso_vec_scale_];
+		[enc setBuffer:x offset:0 atIndex:0];
+		[enc setBytes:&sp length:sizeof(sp) atIndex:1];
+		dispatch_1d(enc, pso_vec_scale_, count);
+	}
+
+	void encode_logit_softcap(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, uint32_t count,
+	                          float cap) const
+	{
+		ScaleParams sp{count, cap};
+		[enc setComputePipelineState:pso_logit_softcap_];
+		[enc setBuffer:x offset:0 atIndex:0];
+		[enc setBytes:&sp length:sizeof(sp) atIndex:1];
+		dispatch_1d(enc, pso_logit_softcap_, count);
 	}
 
 	void encode_rmsnorm(id<MTLComputeCommandEncoder> enc,
@@ -6451,7 +6497,7 @@ private:
 		ap.head_dim        = hd;
 		ap.pos             = pos;
 		ap.has_output_gate = lw.has_output_gate ? 1u : 0u;
-		ap.scale           = 1.0f / std::sqrtf(static_cast<float>(hd));
+		ap.scale = cfg_.effective_attn_scale();
 
 		[enc setComputePipelineState:pso_gqa_attn_];
 		[enc setBuffer:q_active offset:q_off atIndex:0];
@@ -6507,7 +6553,8 @@ private:
 		ap.has_output_gate     = lw.has_output_gate ? 1u : 0u;
 		ap.is_batched          = batched ? 1u : 0u;
 		ap.n_splits            = n_splits;
-		ap.scale               = 1.0f / std::sqrtf(static_cast<float>(hd));
+		ap.scale = cfg_.effective_attn_scale();
+		ap.attn_logit_softcap = cfg_.attn_logit_softcap;
 		ap.sliding_window = st.sliding_window;
 		ap.ring_blocks = st.ring_blocks;
 
@@ -7299,8 +7346,12 @@ private:
 			encode_mhc_post_combine(enc, hidden_buf_, proj_buf_, mhc_inject_buf_, n_tokens);
 		else if (lw.glm5_hc_attn.valid)
 			encode_glm5_mhc_post(enc, proj_buf_, n_tokens);
-		else
+		else {
+			if (lw.attn_post_norm_w != nil)
+				encode_rmsnorm(enc, proj_buf_, 0u, lw.attn_post_norm_w, proj_buf_,
+				               n_tokens, cfg_.d_model, cfg_.rms_eps);
 			encode_add_residual(enc, hidden_buf_, proj_buf_, n_tokens * cfg_.d_model);
+		}
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -7331,8 +7382,12 @@ private:
 			encode_mhc_post_combine(enc, hidden_buf_, ffn_out, mhc_inject_buf_, n_tokens);
 		else if (lw.glm5_hc_ffn.valid)
 			encode_glm5_mhc_post(enc, ffn_out, n_tokens);
-		else
+		else {
+			if (lw.ffn_post_norm_w != nil)
+				encode_rmsnorm(enc, ffn_out, 0u, lw.ffn_post_norm_w, ffn_out,
+				               n_tokens, cfg_.d_model, cfg_.rms_eps);
 			encode_add_residual(enc, hidden_buf_, ffn_out, n_tokens * cfg_.d_model);
+		}
 	}
 
 	void encode_dense_swiglu_body(id<MTLComputeCommandEncoder> enc,
@@ -7358,12 +7413,15 @@ private:
 			dispatch_1d(enc, pso_swiglu_limit_, n_ff);
 		} else {
 			ElemParams ep{n_ff};
-			[enc setComputePipelineState:pso_swiglu_];
+			id<MTLComputePipelineState> act_pso =
+				(cfg_.ffn_act == FfnActivation::GeGluTanh) ? pso_geglu_mul_
+									   : pso_swiglu_;
+			[enc setComputePipelineState:act_pso];
 			[enc setBuffer:ffn_gate_buf_ offset:0 atIndex:0];
 			[enc setBuffer:ffn_up_buf_ offset:0 atIndex:1];
 			[enc setBuffer:ffn_gate_buf_ offset:0 atIndex:2];
 			[enc setBytes:&ep length:sizeof(ep) atIndex:3];
-			dispatch_1d(enc, pso_swiglu_, n_ff);
+			dispatch_1d(enc, act_pso, n_ff);
 		}
 
 		encode_matmul(enc, ffn_gate_buf_, n_tokens, lw.ffn_down, nil, out_buf);
@@ -9590,6 +9648,9 @@ private:
 	id<MTLComputePipelineState> pso_kv_write_         = nil;
 	id<MTLComputePipelineState> pso_gqa_attn_         = nil;
 	id<MTLComputePipelineState> pso_swiglu_           = nil;
+	id<MTLComputePipelineState> pso_geglu_mul_ = nil;
+	id<MTLComputePipelineState> pso_vec_scale_ = nil;
+	id<MTLComputePipelineState> pso_logit_softcap_ = nil;
 	id<MTLComputePipelineState> pso_add_res_          = nil;
 	id<MTLComputePipelineState> pso_zero_f32_         = nil;
 	id<MTLComputePipelineState> pso_concat_2d_        = nil;
