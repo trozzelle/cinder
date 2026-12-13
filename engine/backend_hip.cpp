@@ -818,6 +818,7 @@ struct HipLayerWeights {
 	HipWeight ffn_down;
 	HipWeight ffn_gate_up; /* encoder layers: fused [d_model -> 2 * d_ff], gate rows first */
 	void *ffn_gate_up_bias = nullptr;
+	void *ffn_gate_bias = nullptr;
 	void *ffn_up_bias = nullptr;
 	void *ffn_down_bias = nullptr;
 
@@ -1638,41 +1639,8 @@ public:
 	int alloc_state_paged(const KvPoolConfig &cfg) override
 	{
 		const int rc = state_coord_.alloc_state_paged(cfg, *this);
-		if (rc == 0) {
+		if (rc == 0)
 			slot_mrope_delta_.assign(max_slots(), 0);
-			if (!experts_only_ && cfg_.rope_scaling.type == RopeScalingType::LongRope &&
-			    !cfg_.uses_mla() && !cfg_.is_inkling2() && cfg_.encoder.use_rope &&
-			    (has_any_full_ ||
-			     (mtp_.loaded && mtp_.layer.kind == LayerKind::FullAttention))) {
-				const uint32_t rdim =
-					(cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
-				if (rdim >= 2u) {
-					std::vector<float> inv_freq;
-					const int rrc = compute_rope_inv_freq(
-						rdim, cfg_.rope_theta, cfg_.rope_scaling, inv_freq,
-						rope_mscale_, cfg.max_seq_len);
-					if (rrc != 0)
-						return rrc;
-					if (d_rope_inv_freq_) {
-						int urc = memcpy_async(
-							d_rope_inv_freq_, inv_freq.data(),
-							inv_freq.size() * sizeof(float),
-							kHipMemcpyHostToDevice);
-						if (urc == 0)
-							urc = sync();
-						if (urc != 0)
-							return urc;
-					} else {
-						const int urc = upload_raw_dev_rc(
-							inv_freq.data(),
-							inv_freq.size() * sizeof(float),
-							d_rope_inv_freq_);
-						if (urc != 0)
-							return urc;
-					}
-				}
-			}
-		}
 		return rc;
 	}
 
@@ -2778,8 +2746,9 @@ public:
 				            ffn_up_buf_, count, act_mode);
 				act = ffn_up_buf_;
 			} else {
-				if ((rc = launch_matmul_fp32(ffn_in, n_tokens, lw.ffn_gate, nullptr,
-				                             ffn_gate_buf_)) != 0 ||
+				if ((rc = launch_matmul_fp32(ffn_in, n_tokens, lw.ffn_gate,
+				                             lw.ffn_gate_bias, ffn_gate_buf_)) !=
+				            0 ||
 				    (rc = launch_matmul_fp32(ffn_in, n_tokens, lw.ffn_up,
 				                             lw.ffn_up_bias, ffn_up_buf_)) != 0)
 					return rc;
@@ -5905,6 +5874,7 @@ private:
 		release_weight(lw.ffn_down);
 		release_weight(lw.ffn_gate_up);
 		free_dev(lw.ffn_gate_up_bias);
+		free_dev(lw.ffn_gate_bias);
 		free_dev(lw.ffn_up_bias);
 		free_dev(lw.ffn_down_bias);
 		release_weight(lw.ffn_gate_inp);
@@ -7676,6 +7646,9 @@ private:
 			any_fused_gate_up_ = true;
 		} else {
 			if (fm.gate && (rc = upload_matrix_weight(*fm.gate, lw.ffn_gate)) != 0)
+				return rc;
+			if (fm.gate_bias &&
+			    (rc = upload_f32_tensor(fm.gate_bias, 0u, lw.ffn_gate_bias)) != 0)
 				return rc;
 			if ((rc = upload_matrix_weight(*fm.up, lw.ffn_up)) != 0)
 				return rc;
@@ -9731,27 +9704,59 @@ private:
 			if (rc != 0)
 				return rc;
 			if (n_ff64 > 0u) {
-				const uint32_t mode =
-					(cfg_.ffn_act == FfnActivation::GeGluTanh) ? 1u : 2u;
-				rc = launch(fn_enc_geglu_,
-				            static_cast<unsigned int>((n_ff64 + 255ull) / 256ull),
-				            1u, 256u, 0u, enc_gu_buf_, enc_gu_buf_, ffn_gate_buf_,
-				            n_tokens, d_ff, /*fused=*/1u, mode);
-				if (rc != 0)
-					return rc;
+				if (cfg_.ffn_act != FfnActivation::GeGluTanh &&
+				    cfg_.ffn_act != FfnActivation::GeGluExact && cfg_.is_glm5() &&
+				    cfg_.swiglu_limit > 0.0f) {
+					for (uint32_t t0 = 0u; t0 < n_tokens; t0 += 65535u) {
+						const uint32_t rows =
+							std::min(65535u, n_tokens - t0);
+						void *gu_chunk = ptr_add_bytes(
+							enc_gu_buf_, static_cast<size_t>(t0) * 2u *
+									     d_ff * sizeof(float));
+						void *out_chunk =
+							ptr_add_bytes(ffn_gate_buf_,
+						                      static_cast<size_t>(t0) *
+						                              d_ff * sizeof(float));
+						rc = launch(fn_glm5_swiglu_fused_,
+						            (d_ff + 255u) / 256u, rows, 256u, 0u,
+						            gu_chunk, out_chunk, rows, d_ff,
+						            cfg_.swiglu_limit);
+						if (rc != 0)
+							return rc;
+					}
+				} else {
+					const uint32_t mode =
+						(cfg_.ffn_act == FfnActivation::GeGluExact)
+							? 0u
+							: ((cfg_.ffn_act ==
+					                    FfnActivation::GeGluTanh)
+					                           ? 1u
+					                           : 2u);
+					rc = launch(fn_enc_geglu_,
+					            static_cast<unsigned int>((n_ff64 + 255ull) /
+					                                      256ull),
+					            1u, 256u, 0u, enc_gu_buf_, enc_gu_buf_,
+					            ffn_gate_buf_, n_tokens, d_ff, /*fused=*/1u,
+					            mode);
+					if (rc != 0)
+						return rc;
+				}
 			}
 			return launch_matmul(ffn_gate_buf_, n_tokens, lw.ffn_down, lw.ffn_down_bias,
 			                     out_buf);
 		}
 
 		int rc = -ENOTSUP;
-		const bool geglu = cfg_.ffn_act == FfnActivation::GeGluTanh;
-		if (cfg_.swiglu_limit <= 0.0f && n_ff > 0u && !geglu && !lw.ffn_up_bias) {
+		const bool geglu_tanh = (cfg_.ffn_act == FfnActivation::GeGluTanh);
+		const bool geglu_exact = (cfg_.ffn_act == FfnActivation::GeGluExact);
+		if (cfg_.swiglu_limit <= 0.0f && n_ff > 0u && !geglu_tanh && !geglu_exact &&
+		    !lw.ffn_gate_bias && !lw.ffn_up_bias) {
 			rc = quant_registry_.launch_gate_up_swiglu(
 				quant_launch_ctx(), x_norm_buf_, n_tokens, lw.ffn_gate, lw.ffn_up, ffn_gate_buf_);
 		}
 		if (rc == -ENOTSUP) {
-			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_gate, nullptr, ffn_gate_buf_);
+			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_gate, lw.ffn_gate_bias,
+			                   ffn_gate_buf_);
 			if (rc != 0)
 				return rc;
 			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_up, lw.ffn_up_bias,
@@ -9760,12 +9765,20 @@ private:
 				return rc;
 
 			if (n_ff > 0u) {
-				if (cfg_.is_glm5() && cfg_.swiglu_limit > 0.0f) {
+				if (geglu_exact) {
+					rc = launch(fn_enc_geglu_,
+					            static_cast<unsigned int>((n_ff64 + 255ull) /
+					                                      256ull),
+					            1u, 256u, 0u, ffn_gate_buf_, ffn_up_buf_,
+					            ffn_gate_buf_, n_tokens, d_ff, /*fused=*/0u,
+					            /*mode=*/0u);
+				} else if (!geglu_tanh && cfg_.is_glm5() &&
+				           cfg_.swiglu_limit > 0.0f) {
 					/* GLM-5.3 clamps its dense SwiGLU like the experts': silu(min(gate, L)) * clamp(up, -L, L) */
 					rc = launch(fn_mla_swiglu_limit_, (n_ff + 255u) / 256u, 1u, 256u, 0u,
 						    ffn_gate_buf_, ffn_up_buf_, ffn_gate_buf_, n_ff, cfg_.swiglu_limit);
 				} else {
-					rc = launch(geglu ? fn_geglu_ : fn_swiglu_,
+					rc = launch(geglu_tanh ? fn_geglu_ : fn_swiglu_,
 					            (n_ff + 255u) / 256u, 1u, 256u, 0u,
 					            ffn_gate_buf_, ffn_up_buf_, ffn_gate_buf_,
 					            n_ff);
@@ -10682,6 +10695,9 @@ private:
 		if (experts_only_)
 			return 0;
 
+		std::vector<float> longrope_inv_freq;
+		float new_mscale = rope_mscale_;
+
 		if (plan.has_paged_kv) {
 			block_table_buf_ = alloc_dev(bt_bytes);
 			if (!block_table_buf_) {
@@ -10757,11 +10773,31 @@ private:
 				goto fail;
 		}
 
+		if (cfg_.rope_scaling.type == RopeScalingType::LongRope && !cfg_.uses_mla() &&
+		    !cfg_.is_inkling2() && (!cfg_.is_bidirectional() || cfg_.encoder.use_rope) &&
+		    d_rope_inv_freq_ != nullptr && plan.max_seq_len > 0u) {
+			const uint32_t rdim =
+				(cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
+			if (rdim >= 2u) {
+				rc = compute_rope_inv_freq(rdim, cfg_.rope_theta, cfg_.rope_scaling,
+				                           longrope_inv_freq, new_mscale,
+				                           plan.max_seq_len);
+				if (rc != 0)
+					goto fail;
+				rc = memcpy_async(d_rope_inv_freq_, longrope_inv_freq.data(),
+				                  longrope_inv_freq.size() * sizeof(float),
+				                  kHipMemcpyHostToDevice);
+				if (rc != 0)
+					goto fail;
+			}
+		}
+
 		rc = sync();
 		if (rc != 0) {
 			clear_state();
 			return rc;
 		}
+		rope_mscale_ = new_mscale;
 		return 0;
 
 	fail:

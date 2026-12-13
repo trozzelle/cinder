@@ -72,7 +72,7 @@ class SyntheticPhiStore : public ModelStore
 public:
 	SyntheticPhiStore(const ModelConfig &cfg, uint32_t seed, bool fused = true,
 	                  bool with_bias = true)
-		: cfg_(cfg), state_(seed)
+	    : cfg_(cfg), state_(seed)
 	{
 		const uint32_t d = cfg.d_model;
 		const uint32_t nh = cfg.n_heads;
@@ -128,19 +128,28 @@ public:
 
 			auto wg = gen_vec(static_cast<size_t>(d) * cfg.d_ff, 0.10f);
 			auto wu = gen_vec(static_cast<size_t>(d) * cfg.d_ff, 0.10f);
+			auto bg = gen_vec(cfg.d_ff, 0.02f);
+			auto bu = gen_vec(cfg.d_ff, 0.02f);
 			if (fused) {
 				std::vector<float> gu;
 				gu.reserve(wg.size() + wu.size());
 				gu.insert(gu.end(), wg.begin(), wg.end());
 				gu.insert(gu.end(), wu.begin(), wu.end());
 				add_vec(p + "ffn_up.weight", {d, 2u * cfg.d_ff}, std::move(gu));
-				if (with_bias)
-					add_f32(p + "ffn_up.bias", {2u * cfg.d_ff}, 0.02f);
+				if (with_bias) {
+					std::vector<float> bgu;
+					bgu.reserve(bg.size() + bu.size());
+					bgu.insert(bgu.end(), bg.begin(), bg.end());
+					bgu.insert(bgu.end(), bu.begin(), bu.end());
+					add_vec(p + "ffn_up.bias", {2u * cfg.d_ff}, std::move(bgu));
+				}
 			} else {
 				add_vec(p + "ffn_gate.weight", {d, cfg.d_ff}, std::move(wg));
 				add_vec(p + "ffn_up.weight", {d, cfg.d_ff}, std::move(wu));
-				if (with_bias)
-					add_f32(p + "ffn_up.bias", {cfg.d_ff}, 0.02f);
+				if (with_bias) {
+					add_vec(p + "ffn_gate.bias", {cfg.d_ff}, std::move(bg));
+					add_vec(p + "ffn_up.bias", {cfg.d_ff}, std::move(bu));
+				}
 			}
 			add_f32(p + "ffn_down.weight", {cfg.d_ff, d}, 0.10f);
 			if (with_bias)
@@ -148,15 +157,27 @@ public:
 		}
 	}
 
-	bool is_open() const override { return true; }
-	size_t file_size() const override { return 0u; }
-	size_t shard_count() const override { return 1u; }
+	bool is_open() const override
+	{
+		return true;
+	}
+	size_t file_size() const override
+	{
+		return 0u;
+	}
+	size_t shard_count() const override
+	{
+		return 1u;
+	}
 	int parse_model_config(ModelConfig &out, std::string *) const override
 	{
 		out = cfg_;
 		return 0;
 	}
-	int load_tokenizer(Tokenizer &, std::string *) const override { return -ENOTSUP; }
+	int load_tokenizer(Tokenizer &, std::string *) const override
+	{
+		return -ENOTSUP;
+	}
 	const TensorView *find_tensor(const std::string &name) const override
 	{
 		auto it = views_.find(name);
@@ -510,9 +531,11 @@ void run_fused_vs_split_and_longrope_regime_check()
 		toks[i] = tok_at(i, cfg.vocab_size, 0u);
 
 	/* Short regime (max_seq_len = 64 <= orig_ctx = 64). */
-	CHECK(load_and_alloc(*hip_fused, fused_store, cfg, 64u, 1u, sc.chunk, KvCacheType::F16) == 0,
+	CHECK(load_and_alloc(*hip_fused, fused_store, cfg, 64u, 1u, sc.chunk, KvCacheType::F16) ==
+	              0,
 	      "load/alloc fused short");
-	CHECK(load_and_alloc(*hip_split, split_store, cfg, 64u, 1u, sc.chunk, KvCacheType::F16) == 0,
+	CHECK(load_and_alloc(*hip_split, split_store, cfg, 64u, 1u, sc.chunk, KvCacheType::F16) ==
+	              0,
 	      "load/alloc split short");
 	CHECK(prefill(*hip_fused, cfg, 0u, toks, sc.chunk) == 0, "prefill fused short");
 	CHECK(prefill(*hip_split, cfg, 0u, toks, sc.chunk) == 0, "prefill split short");
@@ -572,7 +595,8 @@ int main()
 		for (KvCacheType kv : all_types)
 			run_scenario(s_short, kv, graphs);
 	}
-	std::printf("  [done] Phi-3/4 short LongRoPE (7 KV types, partial RoPE, eager + HIP Graph)\n");
+	std::printf(
+		"  [done] Phi-3/4 short LongRoPE (7 KV types, partial RoPE, eager + HIP Graph)\n");
 
 	/* Long LongRoPE regime (> orig_ctx) + fused vs. split verification. */
 	const Scenario s_long{"phi3-long", 2u, 32u, 16u, 4u, 2u, 45u, 16u, 32u, 256u, 4u};
@@ -593,8 +617,7 @@ int main()
 
 	/* Split-K and GQA-grouped Split-K with eager & HIP Graph decode. */
 	const Scenario sk{"phi3-splitk", 2u, 32u, 16u, 2u, 2u, 700u, 128u, 512u, 1024u, 3u};
-	const Scenario sk_gqa{"phi3-splitk-gqa", 2u,   64u,  32u, 4u, 2u,
-	                      700u,              128u, 512u, 1024u, 3u};
+	const Scenario sk_gqa{"phi3-splitk-gqa", 2u, 64u, 32u, 4u, 2u, 700u, 128u, 512u, 1024u, 3u};
 	for (const bool graphs : {false, true}) {
 		for (KvCacheType kv : quick_types) {
 			run_scenario(sk, kv, graphs);

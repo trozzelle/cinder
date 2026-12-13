@@ -16213,7 +16213,8 @@ void test_hip_mock_phi3(const std::string &lib, const std::string &hsaco,
 		CHECK_EQ(s->active_allocs, 0);
 	}
 
-	/* 2. HIP Graph capture & replay: fused QKV + fused gate_up stay capture-safe. */
+	/* 2. HIP Graph capture & replay: fused QKV + fused gate_up stay capture-safe, and
+	 *    short -> long alloc_state_paged() invalidates & re-captures with ms_long. */
 	{
 		ScopedGraphEnv on(nullptr);
 		reset_state();
@@ -16222,7 +16223,7 @@ void test_hip_mock_phi3(const std::string &lib, const std::string &hsaco,
 		CHECK(hip != nullptr);
 		CHECK_EQ(hip->load_model(gguf, cfg, 0u, L, true, true), 0);
 		CHECK_EQ(hip->alloc_state_paged(
-				 KvPoolConfig{128u, 2u, 256u, KvCacheType::F16, KvCacheType::F16}),
+				 KvPoolConfig{32u, 2u, 64u, KvCacheType::F16, KvCacheType::F16}),
 		         0);
 
 		for (uint32_t pos = 0u; pos < 4u; pos++) {
@@ -16253,6 +16254,38 @@ void test_hip_mock_phi3(const std::string &lib, const std::string &hsaco,
 			} else if (n.name == "rope_apply_ind") {
 				CHECK_EQ(n.a[4], cfg.head_dim);
 				CHECK_EQ(n.a[5], cfg.rotary_dim);
+				CHECK(std::fabs(swa_mock::arg_f32(n.a[swa_mock::kRopeIndMscale]) -
+				                ms_short) < 1e-6f);
+			}
+		}
+
+		/* Transition short -> long regime and verify graph invalidation + re-capture with ms_long. */
+		s->graph_node_log_count = 0;
+		CHECK_EQ(hip->alloc_state_paged(
+				 KvPoolConfig{128u, 2u, 256u, KvCacheType::F16, KvCacheType::F16}),
+		         0);
+		for (uint32_t pos = 0u; pos < 2u; pos++) {
+			const int32_t tok = static_cast<int32_t>(pos + 10u);
+			std::vector<float> logits(cfg.vocab_size, 0.0f);
+			CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
+			CHECK_EQ(hip->run_layer_range_slot(0u, L, 0u, pos, 1u), 0);
+			CHECK_EQ(hip->final_norm_and_lm_head(1u, true, logits.data()), 0);
+		}
+		CHECK_EQ(s->captures, 2);
+		CHECK_EQ(s->graph_launches, 6);
+		CHECK_EQ(s->illegal_capture_ops, 0);
+
+		const auto long_nodes = graph_nodes(s);
+		CHECK_EQ(count_kernel(long_nodes, "rope_apply_ind"), static_cast<int>(2u * L));
+		for (const NodeView &n : long_nodes) {
+			if (n.name == "rope_apply_ind") {
+				const float *dev = reinterpret_cast<const float *>(
+					static_cast<uintptr_t>(n.a[swa_mock::kRopeIndInvFreq]));
+				CHECK(dev != nullptr &&
+				      std::memcmp(dev, expect_long.data(),
+				                  expect_long.size() * sizeof(float)) == 0);
+				CHECK(std::fabs(swa_mock::arg_f32(n.a[swa_mock::kRopeIndMscale]) -
+				                ms_long) < 1e-6f);
 			}
 		}
 
