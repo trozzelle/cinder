@@ -316,7 +316,9 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 	const uint32_t wave_q_max = pos_base + q0 +
 				    ((wave_row0 + 15u < valid_q - 1u) ? (wave_row0 + 15u) : (valid_q - 1u));
 	const uint32_t wave_q_min = pos_base + q0 + wave_row0;
-	const uint32_t win        = (sliding_window > 0u) ? sliding_window : 0xFFFFFFFFu;
+	const uint32_t win        = (sliding_window > 0u && sliding_window < 0x80000000u)
+					    ? sliding_window
+					    : 0x80000000u;
 
 	if (kv_type_is_rotated(kv_type_k))
 		fa_stage_q_tile_rotated<D>(sh_Q, q, q0, n_items, n_heads, h, wave, lane);

@@ -452,13 +452,16 @@ int main()
 	}
 	std::printf("  [done] pure / hybrid SWA across KV formats, eager + HIP Graph decode, batched, snapshot\n");
 
-	/* FlashAttention prefill: 80-token chunks at D = 64 / 128 / 256 on SWA and hybrid stacks. */
+	/* FlashAttention prefill: 80-token chunks at D = 64 / 128 / 256 on both SWA-first and full-first stacks. */
 	for (const uint32_t hd : {64u, 128u, 256u}) {
-		const Scenario fa{"flash", 2u, hd, 2u, 2u, {40u, 0u}, 3u * 40u + 19u, 80u, 512u, 3u, none, 0.0f};
-		for (KvCacheType kv : quick_types)
-			run_scenario(fa, kv, false);
+		const Scenario fa_swa_first{"flash-swa-first", 2u, hd, 2u, 2u, {40u, 0u}, 3u * 40u + 19u, 80u, 512u, 3u, none, 0.0f};
+		const Scenario fa_full_first{"flash-full-first", 2u, hd, 2u, 2u, {0u, 40u}, 3u * 40u + 19u, 80u, 512u, 3u, none, 0.0f};
+		for (KvCacheType kv : quick_types) {
+			run_scenario(fa_swa_first, kv, false);
+			run_scenario(fa_full_first, kv, false);
+		}
 	}
-	std::printf("  [done] FlashAttention D=64/128/256 with window + ring addressing\n");
+	std::printf("  [done] FlashAttention D=64/128/256 with window + full-first causal + ring addressing\n");
 
 	/* Split-K (ungrouped hd = 32, grouped hd = 64) over a long context; an SWA layer wide enough to split too. */
 	const Scenario sk{"splitk", 2u, 32u, 2u, 2u, {0u, 0u}, 600u, 128u, 1024u, 3u, none, 0.0f};
