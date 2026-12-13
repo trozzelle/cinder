@@ -570,9 +570,7 @@ uint64_t estimate_head_weight_bytes(const ModelStore &store, const ModelConfig &
 
 uint32_t effective_batch_slots(const EngineOptions &opts)
 {
-	return (opts.mode == ExecMode::PrefillDecode)
-		       ? 1u
-		       : std::clamp(opts.max_batch_size, 1u, kMaxBatchSlots);
+	return std::clamp(opts.max_batch_size, 1u, kMaxBatchSlots);
 }
 
 /*
@@ -1782,15 +1780,12 @@ uint32_t DualGpuEngine::compute_effective_kv_seq_limit() const
 void DualGpuEngine::refresh_kv_pool_stats()
 {
 	KvPoolStats st{};
-	if (primary_) {
+	if (opts_.mode == ExecMode::PrefillDecode) {
+		if (secondary_)
+			st = secondary_->kv_pool_stats();
+	} else if (primary_) {
 		st = primary_->kv_pool_stats();
-		if (opts_.mode == ExecMode::PrefillDecode && secondary_) {
-			KvPoolStats sec = secondary_->kv_pool_stats();
-			if (sec.used_blocks > st.used_blocks ||
-			    (st.total_blocks == 0u && sec.total_blocks > 0u)) {
-				st = sec;
-			}
-		} else if (st.total_blocks == 0u && opts_.mode == ExecMode::LayerSplit && secondary_) {
+		if (st.total_blocks == 0u && opts_.mode == ExecMode::LayerSplit && secondary_) {
 			KvPoolStats sec = secondary_->kv_pool_stats();
 			if (sec.total_blocks > 0u)
 				st = sec;
@@ -2810,29 +2805,48 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		/* The prefill-only producer never runs final_norm_and_lm_head_topk: skip its HeadScreen upload. */
 		primary_->set_head_screen_mode(HeadScreenMode::Off);
 
-		const uint32_t pd_pool_tokens = clamp_kv_pool_to_buffer_limit(
-			cfg_, opts_, (opts_.kv_pool_tokens > 0u) ? opts_.kv_pool_tokens : opts_.context_len,
-			tighter_limit(opts_.prefill_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u,
-				      opts_.decode_gpu == GpuChoice::Metal ? secondary_->max_buffer_length() : 0u));
 		resolve_auto_hip_budget(opts_, std::max(hip_total_vram_bytes(opts_.prefill_gpu, primary_.get()),
 							hip_total_vram_bytes(opts_.decode_gpu, secondary_.get())));
-		const MetalSideSpec pd_side = full_model_side(*store_, cfg_, 1u, 0u, pd_pool_tokens);
+		const bool pri_discrete = (opts_.prefill_gpu == GpuChoice::Hip || opts_.prefill_gpu == GpuChoice::Cuda);
+		const bool sec_discrete = (opts_.decode_gpu == GpuChoice::Hip || opts_.decode_gpu == GpuChoice::Cuda);
+		const uint32_t pri_pool_tokens = clamp_kv_pool_to_buffer_limit(
+			cfg_, opts_,
+			(opts_.kv_pool_tokens > 0u)
+				? opts_.kv_pool_tokens
+				: resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, /*n_slots=*/1u,
+							      pri_discrete, 0u, cfg_.n_layers, true, true),
+			opts_.prefill_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
+		const uint32_t sec_pool_tokens = clamp_kv_pool_to_buffer_limit(
+			cfg_, opts_,
+			(opts_.kv_pool_tokens > 0u)
+				? opts_.kv_pool_tokens
+				: resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
+							      sec_discrete, 0u, cfg_.n_layers, true, true),
+			opts_.decode_gpu == GpuChoice::Metal ? secondary_->max_buffer_length() : 0u);
+
+		const MetalSideSpec pri_side = full_model_side(*store_, cfg_, /*n_slots=*/1u, 0u, pri_pool_tokens);
+		const MetalSideSpec dec_side = full_model_side(*store_, cfg_, effective_slots_, 0u, sec_pool_tokens);
 		/*
-		 * The decode backend only runs single-token steps, so its scratch follows the batch width, never the
-		 * prefill chunk: size it with a chunk of effective_slots_, not the prefill GPU's.
+		 * The decode backend runs batched decode and short-prompt local prefill (<= pd_min_prompt_tokens):
+		 * size its scratch for max(effective_slots_, min(prefill_chunk, kDefaultPrefillChunk)).
 		 */
+		const uint32_t dec_scratch_chunk = std::max<uint32_t>(
+			effective_slots_,
+			(opts_.pd_min_prompt_tokens > 0u) ? std::min<uint32_t>(opts_.prefill_chunk, kDefaultPrefillChunk)
+							  : effective_slots_);
 		const uint64_t decode_side_bytes =
-			estimate_metal_side_bytes(with_prefill_chunk(opts_, effective_slots_), pd_side);
+			estimate_metal_side_bytes(with_prefill_chunk(opts_, dec_scratch_chunk), dec_side);
 		if (auto_chunk) {
 			opts_.prefill_chunk = resolve_auto_prefill_chunk(
-				auto_prefill_chunk_device(opts_), *store_, cfg_, opts_, effective_slots_, pd_pool_tokens,
+				auto_prefill_chunk_device(opts_), *store_, cfg_, opts_, /*effective_slots=*/1u,
+				pri_pool_tokens,
 				metal_budget_bytes_for(opts_, opts_.prefill_gpu, primary_.get()),
 				opts_.decode_gpu == GpuChoice::Metal ? decode_side_bytes : 0u);
 		}
 		uint64_t metal_estimate = 0u;
 		uint64_t metal_budget   = 0u;
 		if (opts_.prefill_gpu == GpuChoice::Metal) {
-			metal_estimate += estimate_metal_side_bytes(opts_, pd_side);
+			metal_estimate += estimate_metal_side_bytes(opts_, pri_side);
 			metal_budget = std::max(metal_budget, metal_budget_bytes_for(opts_, opts_.prefill_gpu, primary_.get()));
 		}
 		if (opts_.decode_gpu == GpuChoice::Metal) {
@@ -2864,13 +2878,17 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		}
 
 		const uint32_t pchunk = (opts_.prefill_chunk > 0u) ? opts_.prefill_chunk : kDefaultPrefillChunk;
-		const KvPoolConfig pd_kv_cfg{opts_.context_len, 1u, pd_pool_tokens,
-					     opts_.kv_type_k, opts_.kv_type_v,
-					     opts_.state_format, opts_.resolved_cached_state_format(),
-					     pchunk};
-		rc = primary_->alloc_state_paged(pd_kv_cfg);
+		const KvPoolConfig pri_kv_cfg{opts_.context_len, /*max_slots=*/1u, pri_pool_tokens,
+					      opts_.kv_type_k, opts_.kv_type_v,
+					      opts_.state_format, opts_.resolved_cached_state_format(),
+					      pchunk};
+		const KvPoolConfig sec_kv_cfg{opts_.context_len, effective_slots_, sec_pool_tokens,
+					      opts_.kv_type_k, opts_.kv_type_v,
+					      opts_.state_format, opts_.resolved_cached_state_format(),
+					      pchunk};
+		rc = primary_->alloc_state_paged(pri_kv_cfg);
 		if (rc == 0)
-			rc = secondary_->alloc_state_paged(pd_kv_cfg);
+			rc = secondary_->alloc_state_paged(sec_kv_cfg);
 		if (rc != 0) {
 			set_err(err, "prefill-decode alloc_state_paged failed (" + std::to_string(rc) + ")");
 			shutdown();

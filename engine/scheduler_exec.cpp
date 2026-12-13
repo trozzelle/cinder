@@ -878,11 +878,25 @@ int prefill_chunks_slot0(ComputeBackend *backend,
 } /* anonymous namespace */
 
 enum class SlotState : uint8_t {
-	Empty      = 0,
-	Prefilling = 1,
-	Decoding   = 2,
+	Empty            = 0,
+	Prefilling       = 1,
+	Decoding         = 2,
+	RemotePrefilling = 3,
 };
 
+enum class PdPacketKind : uint8_t {
+	LayerState     = 0,
+	BoundaryHidden = 1,
+};
+
+struct PdTransferPacket {
+	PdPacketKind kind          = PdPacketKind::LayerState;
+	uint32_t     layer         = 0u;
+	uint32_t     pos_start     = 0u;
+	uint32_t     n_tokens      = 0u;
+	size_t       bytes         = 0u;
+	bool         is_last_chunk = false;
+};
 
 struct DualGpuEngine::ExecState {
 	static constexpr uint32_t kDecodeHeadroomBlocks = 2u;
@@ -936,6 +950,94 @@ struct DualGpuEngine::ExecState {
 	int                     ew_rc_       = 0;
 	std::thread             ew_thread_;
 
+	/* Persistent primary prefill worker for overlapped PrefillDecode / PrefillAccel */
+	struct PdChunkPlan {
+		uint32_t pos_start   = 0u;
+		uint32_t n_tokens    = 0u;
+		size_t   pkt_begin   = 0u;
+		size_t   pkt_end     = 0u;
+		bool     is_last     = false;
+	};
+	struct PdInflightJob {
+		bool                           active            = false;
+		uint32_t                       slot_id           = 0u;
+		uint32_t                       k_layers          = 0u;
+		uint32_t                       start_pos         = 0u;
+		uint32_t                       target_end        = 0u;
+		uint32_t                       chunk             = 0u;
+		bool                           is_last_segment   = false;
+		bool                           is_accel          = false;
+		bool                           single_chunk_pipe = false;
+		bool                           isolate_prefix    = false;
+		bool                           skip_ple          = false;
+		uint32_t                       compact_topk      = 0u;
+		uint32_t                       ring_dir          = 0u;
+		std::vector<int32_t>           prompt_ids;
+		std::vector<PdTransferPacket>  packets;
+		std::vector<std::pair<size_t, size_t>> layer_pkt_range;
+		std::vector<PdChunkPlan>       chunk_plans;
+		size_t                         drained_packets   = 0u;
+		size_t                         total_state_bytes = 0u;
+		uint64_t                       xfer_hops         = 0u;
+		std::vector<TimeInterval>      prod_intervals;
+		std::vector<TimeInterval>      cons_intervals;
+		std::vector<float>             logits;
+		std::vector<CompactLogitRow>   compact_rows;
+		bool                           used_compact      = false;
+		const scope::ScopePlan        *scope_plan        = nullptr;
+		bool                           want_scope_cap    = false;
+		scope::ScopeStepCapture        primary_scope_cap;
+		scope::ScopeStepCapture        secondary_scope_cap;
+		std::atomic<bool>              cancel{false};
+		std::atomic<bool>              worker_done{false};
+		int                            worker_rc         = 0;
+
+		void reset_for_launch()
+		{
+			active            = false;
+			slot_id           = 0u;
+			k_layers          = 0u;
+			start_pos         = 0u;
+			target_end        = 0u;
+			chunk             = 0u;
+			is_last_segment   = false;
+			is_accel          = false;
+			single_chunk_pipe = false;
+			isolate_prefix    = false;
+			skip_ple          = false;
+			compact_topk      = 0u;
+			ring_dir          = 0u;
+			prompt_ids.clear();
+			packets.clear();
+			layer_pkt_range.clear();
+			chunk_plans.clear();
+			drained_packets   = 0u;
+			total_state_bytes = 0u;
+			xfer_hops         = 0u;
+			prod_intervals.clear();
+			cons_intervals.clear();
+			logits.clear();
+			compact_rows.clear();
+			used_compact      = false;
+			scope_plan        = nullptr;
+			want_scope_cap    = false;
+			primary_scope_cap = scope::ScopeStepCapture{};
+			secondary_scope_cap = scope::ScopeStepCapture{};
+			cancel.store(false, std::memory_order_relaxed);
+			worker_done.store(false, std::memory_order_relaxed);
+			worker_rc = 0;
+		}
+	};
+	std::mutex              pd_mu_;
+	std::condition_variable pd_cv_req_;
+	std::condition_variable pd_cv_done_;
+	bool                    pd_started_  = false;
+	bool                    pd_stop_     = false;
+	uint64_t                pd_req_gen_  = 0u;
+	uint64_t                pd_done_gen_ = 0u;
+	std::thread             pd_thread_;
+	PdInflightJob           pd_job_;
+
 	ExecState(DualGpuEngine &engine, uint32_t max_slots);
 	~ExecState();
 
@@ -951,6 +1053,11 @@ struct DualGpuEngine::ExecState {
 
 	void ensure_expert_worker();
 	void stop_expert_worker();
+	void ensure_pd_worker();
+	void stop_pd_worker();
+	void pd_worker_run_job();
+	int  launch_pd_remote_prefill(SlotCtx &slot, uint32_t k_layers, bool is_accel, std::string *err);
+	int  drain_pd_ring(bool has_decoding_slots, std::string *err);
 
 	void update_status_gauges(bool has_external_waiters = false);
 	uint32_t count_active_slots() const;
@@ -1009,10 +1116,6 @@ struct DualGpuEngine::ExecState {
 
 	int run_mtp_prefill_chunk(SlotCtx &slot, uint32_t p, uint32_t n);
 	void arm_solo_spec_slot0(SlotCtx &slot);
-	int run_prefill_decode_prefill(SlotCtx &slot, uint32_t start_pos, uint32_t target_end,
-				       bool compute_logits, bool &cancelled_out, std::string *err,
-				       const scope::ScopePlan *scope_plan = nullptr,
-				       scope::ScopeStepCapture *scope_cap = nullptr);
 	int run_layer_split_solo_prefill(SlotCtx &slot, uint32_t p, uint32_t target_end,
 					 bool compute_logits, bool &cancelled_out, std::string *err,
 					 const scope::ScopePlan *scope_plan = nullptr,
@@ -1195,6 +1298,9 @@ DualGpuEngine::ExecState::ExecState(DualGpuEngine &engine, uint32_t max_slots)
 DualGpuEngine::ExecState::~ExecState()
 {
 	cancel_all();
+	pd_job_.cancel.store(true, std::memory_order_release);
+	stop_pd_worker();
+	pd_job_.active = false;
 	sweep_cancelled();
 	stop_expert_worker();
 }
@@ -1253,6 +1359,602 @@ void DualGpuEngine::ExecState::stop_expert_worker()
 	if (ew_thread_.joinable())
 		ew_thread_.join();
 	ew_started_ = false;
+}
+
+void DualGpuEngine::ExecState::ensure_pd_worker()
+{
+	if (pd_started_ || !is_disagg_mode() || !eng_.primary_)
+		return;
+	pd_stop_     = false;
+	pd_req_gen_  = 0u;
+	pd_done_gen_ = 0u;
+	pd_thread_   = std::thread([this]() {
+		uint64_t seen = 0u;
+		for (;;) {
+			{
+				std::unique_lock<std::mutex> lk(pd_mu_);
+				pd_cv_req_.wait(lk, [&]() { return pd_stop_ || pd_req_gen_ != seen; });
+				if (pd_stop_)
+					return;
+				seen = pd_req_gen_;
+			}
+			pd_worker_run_job();
+			{
+				std::lock_guard<std::mutex> lk(pd_mu_);
+				pd_done_gen_ = seen;
+			}
+			pd_job_.worker_done.store(true, std::memory_order_release);
+			pd_cv_done_.notify_all();
+		}
+	});
+	pd_started_ = true;
+}
+
+void DualGpuEngine::ExecState::stop_pd_worker()
+{
+	if (!pd_started_)
+		return;
+	pd_job_.cancel.store(true, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> lk(pd_mu_);
+		pd_stop_ = true;
+	}
+	pd_cv_req_.notify_all();
+	if (pd_thread_.joinable())
+		pd_thread_.join();
+	pd_started_ = false;
+}
+
+void DualGpuEngine::ExecState::pd_worker_run_job()
+{
+	auto &job = pd_job_;
+	const uint32_t V = eng_.cfg_.vocab_size;
+	int rc = eng_.primary_->bind_thread();
+	if (rc != 0) {
+		job.worker_rc = rc;
+		return;
+	}
+
+	auto cancelled_now = [&]() -> bool {
+		return job.cancel.load(std::memory_order_acquire) ||
+		       cancel_all_flag_.load(std::memory_order_acquire);
+	};
+
+	auto publish_packet = [&](size_t pkt_idx) -> int {
+		if (cancelled_now())
+			return -ECANCELED;
+		struct macrdna_metal_ring_slot rslot{};
+		int arc = ring_acquire_write_cancelable(eng_.ring_, job.cancel, &rslot);
+		if (arc != 0)
+			return arc;
+		const auto &pkt = job.packets[pkt_idx];
+		const auto tx0  = SteadyClock::now();
+		int erc = 0;
+		if (pkt.kind == PdPacketKind::LayerState) {
+			erc = eng_.primary_->export_layer_state_slot(
+				0u, pkt.layer, pkt.pos_start, pkt.n_tokens, eng_.shared_, rslot.byte_offset);
+		} else {
+			erc = eng_.primary_->write_hidden_to_shared(
+				eng_.shared_, rslot.byte_offset, pkt.n_tokens, eng_.opts_.wire_f32);
+		}
+		if (erc == 0)
+			erc = eng_.primary_->sync();
+		if (erc == 0)
+			erc = macrdna_metal_ring_publish(eng_.ring_, rslot.slot_index, pkt.bytes,
+							 job.ring_dir, pkt_idx);
+		const auto tx1 = SteadyClock::now();
+		job.prod_intervals.emplace_back(tx0, tx1);
+		job.xfer_hops++;
+		return erc;
+	};
+
+	const uint32_t suffix_len = job.target_end - job.start_pos;
+
+	if (job.single_chunk_pipe) {
+		/* True layer-overlapped streaming for single-chunk PrefillDecode (K == n_layers) */
+		scope::ScopeStepCapture *cap_ptr =
+			(job.want_scope_cap && job.is_last_segment) ? &job.primary_scope_cap : nullptr;
+		ScopedBackendScope pd_scope(eng_.primary_.get(), job.scope_plan, cap_ptr);
+		if (rc == 0 && eng_.cfg_.has_ple() && !job.skip_ple)
+			rc = eng_.primary_->set_ple_tokens_slot(
+				0u, job.prompt_ids.data() + job.start_pos, job.start_pos, suffix_len);
+		if (rc == 0)
+			rc = eng_.primary_->embed_tokens(job.prompt_ids.data() + job.start_pos, suffix_len);
+
+		for (uint32_t l = 0u; rc == 0 && l < job.k_layers; l++) {
+			if (cancelled_now()) {
+				rc = -ECANCELED;
+				break;
+			}
+			rc = eng_.primary_->run_layer_range_slot(l, l + 1u, 0u, job.start_pos, suffix_len);
+			if (rc == 0)
+				rc = eng_.primary_->sync();
+			if (rc != 0)
+				break;
+			const auto [jb, je] = job.layer_pkt_range[l];
+			for (size_t j = jb; rc == 0 && j < je; j++)
+				rc = publish_packet(j);
+		}
+		if (rc == 0 && job.is_last_segment) {
+			rc = call_lm_head(eng_.primary_.get(), suffix_len, true, job.compact_topk,
+					  job.logits, V, job.compact_rows, job.used_compact);
+			if (rc == 0)
+				rc = eng_.primary_->sync();
+		}
+	} else {
+		/* Chunk-pipelined PrefillDecode (multi-chunk) or PrefillAccel (single/multi-chunk) */
+		uint32_t last_n = 0u;
+		for (const auto &cp : job.chunk_plans) {
+			if (cancelled_now()) {
+				rc = -ECANCELED;
+				break;
+			}
+			scope::ScopeStepCapture *cap_ptr =
+				(job.want_scope_cap && job.is_last_segment && cp.is_last)
+					? &job.primary_scope_cap
+					: nullptr;
+			ScopedBackendScope pd_scope(eng_.primary_.get(), job.scope_plan, cap_ptr);
+			if (eng_.cfg_.has_ple() && !job.skip_ple)
+				rc = eng_.primary_->set_ple_tokens_slot(
+					0u, job.prompt_ids.data() + cp.pos_start, cp.pos_start, cp.n_tokens);
+			if (rc == 0)
+				rc = eng_.primary_->embed_tokens(job.prompt_ids.data() + cp.pos_start, cp.n_tokens);
+			if (rc == 0)
+				rc = eng_.primary_->run_layer_range_slot(0u, job.k_layers, 0u, cp.pos_start, cp.n_tokens);
+			if (rc == 0)
+				rc = eng_.primary_->sync();
+			if (rc != 0)
+				break;
+			last_n = cp.n_tokens;
+			for (size_t j = cp.pkt_begin; rc == 0 && j < cp.pkt_end; j++)
+				rc = publish_packet(j);
+			if (rc != 0)
+				break;
+		}
+		if (rc == 0 && !job.is_accel && job.is_last_segment && last_n > 0u) {
+			scope::ScopeStepCapture *cap_ptr =
+				job.want_scope_cap ? &job.primary_scope_cap : nullptr;
+			ScopedBackendScope pd_scope(eng_.primary_.get(), job.scope_plan, cap_ptr);
+			rc = call_lm_head(eng_.primary_.get(), last_n, true, job.compact_topk,
+					  job.logits, V, job.compact_rows, job.used_compact);
+			if (rc == 0)
+				rc = eng_.primary_->sync();
+		}
+	}
+
+	if (rc == 0 && !cancelled_now()) {
+		if (!job.isolate_prefix && eng_.primary_->kv_pool_stats().total_blocks > 0u) {
+			(void)eng_.primary_->commit_full_kv_blocks(
+				0u, job.prompt_ids.data(), job.start_pos, suffix_len);
+		}
+	} else {
+		(void)eng_.primary_->sync();
+	}
+	eng_.primary_->reset_slot(0u);
+	job.worker_rc = (rc == 0 && cancelled_now()) ? -ECANCELED : rc;
+}
+
+int DualGpuEngine::ExecState::launch_pd_remote_prefill(SlotCtx &slot,
+						       uint32_t k_layers,
+						       bool is_accel,
+						       std::string *err)
+{
+	const auto &prompt_ids    = slot.item.req.prompt_ids;
+	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
+	const uint32_t p          = slot.prompt_pos;
+	const uint32_t target_end = (!slot.checkpoint_saved && slot.ckpt_target > p)
+					    ? slot.ckpt_target
+					    : prompt_len;
+	const uint32_t suffix_len = target_end - p;
+	const bool is_last_seg    = (target_end == prompt_len);
+	const uint32_t chunk      = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
+	const size_t slot_stride  = eng_.prefill_decode_slot_stride_;
+
+	/* Reserve full destination KV blocks [0, target_end) on secondary_ BEFORE launching primary_. */
+	for (;;) {
+		const BatchItem req_item{slot.id, target_end - 1u};
+		bool preempted_any = false;
+		int rrc = reserve_or_preempt(&req_item, 1u, preempted_any, err, slot.id, /*decode_phase=*/true);
+		if (rrc != 0)
+			return rrc;
+		if (slot.state == SlotState::Empty)
+			return 0; /* slot itself was deferred to preempted_ or finished cleanly */
+		if (!preempted_any)
+			break;
+	}
+
+	/* Populate [0, p) onto primary_ slot 0 while pd_worker_ is idle, then reserve primary_ slot 0. */
+	int prc = prepare_primary_prefix_from_secondary(slot, p, k_layers, err);
+	if (prc != 0)
+		return prc;
+	const BatchItem pri_res{0u, target_end - 1u};
+	prc = eng_.primary_->bind_thread();
+	if (prc == 0)
+		prc = eng_.primary_->reserve_batch_kv_blocks(&pri_res, 1u);
+	if (prc != 0) {
+		set_err(err, "disagg primary reserve_batch_kv_blocks failed (" + std::to_string(prc) + ")");
+		return prc;
+	}
+	slot.pd_prefix_entry.reset();
+
+	auto &job = pd_job_;
+	job.reset_for_launch();
+	job.slot_id         = slot.id;
+	job.k_layers        = k_layers;
+	job.start_pos       = p;
+	job.target_end      = target_end;
+	job.chunk           = chunk;
+	job.is_last_segment = is_last_seg;
+	job.is_accel        = is_accel;
+	job.single_chunk_pipe = (!is_accel && suffix_len <= chunk);
+	job.isolate_prefix  = (slot.item.req.scope_plan && slot.item.req.scope_plan->isolates_prefix_cache());
+	const bool want_intervene = (slot.item.req.scope_plan && slot.item.req.scope_plan->has_intervention());
+	const bool want_capture   = (is_last_seg && slot.item.on_scope_token && slot.item.req.scope_plan &&
+				     slot.item.req.scope_plan->active());
+	job.scope_plan      = (want_capture || want_intervene) ? slot.item.req.scope_plan.get() : nullptr;
+	job.want_scope_cap  = want_capture;
+	job.skip_ple        = (job.scope_plan && job.scope_plan->disable_lookup);
+	job.compact_topk    = is_last_seg
+				      ? compact_topk_needed(slot.item.req, slot.samp, slot.eff_opts,
+							    eng_.opts_.head_screen, eng_.opts_.dump_logits)
+				      : 0u;
+	job.ring_dir        = (eng_.primary_->kind() == BackendKind::Metal)
+				      ? MACRDNA_METAL_DIR_METAL_TO_R9700
+				      : MACRDNA_METAL_DIR_R9700_TO_METAL;
+	job.prompt_ids      = prompt_ids;
+
+	auto append_kv_layer_packets = [&](uint32_t l, uint32_t pos0, uint32_t ntoks) -> int {
+		const size_t per_tok = eng_.primary_->layer_state_bytes(l, 1u);
+		const uint32_t toks_per_slot =
+			(per_tok > 0u) ? std::max<uint32_t>(1u, static_cast<uint32_t>(slot_stride / per_tok)) : ntoks;
+		uint32_t cur = pos0;
+		const uint32_t end = pos0 + ntoks;
+		while (cur < end) {
+			const uint32_t sn = std::min(toks_per_slot, end - cur);
+			const size_t b    = eng_.primary_->layer_state_bytes(l, sn);
+			if (b > slot_stride) {
+				set_err(err, "disagg layer state exceeds ring slot_stride");
+				return -EINVAL;
+			}
+			job.packets.push_back(PdTransferPacket{PdPacketKind::LayerState, l, cur, sn, b, false});
+			job.total_state_bytes += b;
+			cur += sn;
+		}
+		return 0;
+	};
+
+	if (job.single_chunk_pipe) {
+		job.layer_pkt_range.resize(k_layers);
+		for (uint32_t l = 0u; l < k_layers; l++) {
+			const size_t begin = job.packets.size();
+			if (layer_kind_is_recurrent(eng_.cfg_.layer_kind(l))) {
+				const size_t b = eng_.primary_->layer_state_bytes(l, target_end);
+				if (b > slot_stride) {
+					set_err(err, "linear layer state exceeds ring slot_stride");
+					return -EINVAL;
+				}
+				job.packets.push_back(PdTransferPacket{PdPacketKind::LayerState, l, 0u, target_end, b, false});
+				job.total_state_bytes += b;
+			} else {
+				int arc = append_kv_layer_packets(l, p, suffix_len);
+				if (arc != 0)
+					return arc;
+			}
+			job.layer_pkt_range[l] = {begin, job.packets.size()};
+		}
+	} else {
+		const size_t h_elem_bytes = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
+		const size_t h_tok_bytes  = static_cast<size_t>(eng_.cfg_.residual_dim()) * h_elem_bytes;
+		uint32_t cp = p;
+		while (cp < target_end) {
+			const uint32_t cn = std::min(chunk, target_end - cp);
+			const bool is_last_c = (cp + cn == target_end);
+			const size_t pkt_begin = job.packets.size();
+			for (uint32_t l = 0u; l < k_layers; l++) {
+				if (layer_kind_is_recurrent(eng_.cfg_.layer_kind(l))) {
+					if (!is_last_c)
+						continue;
+					const size_t b = eng_.primary_->layer_state_bytes(l, target_end);
+					if (b > slot_stride) {
+						set_err(err, "linear layer state exceeds ring slot_stride");
+						return -EINVAL;
+					}
+					job.packets.push_back(PdTransferPacket{
+						PdPacketKind::LayerState, l, 0u, target_end, b, false});
+					job.total_state_bytes += b;
+				} else {
+					int arc = append_kv_layer_packets(l, cp, cn);
+					if (arc != 0)
+						return arc;
+				}
+			}
+			if (is_accel) {
+				const size_t hb = static_cast<size_t>(cn) * h_tok_bytes;
+				if (hb > slot_stride) {
+					set_err(err, "prefill-accel boundary hidden chunk exceeds ring slot_stride");
+					return -EINVAL;
+				}
+				job.packets.push_back(PdTransferPacket{
+					PdPacketKind::BoundaryHidden, k_layers, cp, cn, hb, is_last_c});
+				job.total_state_bytes += hb;
+			}
+			job.chunk_plans.push_back(PdChunkPlan{cp, cn, pkt_begin, job.packets.size(), is_last_c});
+			cp += cn;
+		}
+	}
+
+	job.prod_intervals.reserve(job.packets.size());
+	job.cons_intervals.reserve(job.packets.size());
+	if (eng_.ring_)
+		(void)macrdna_metal_ring_reset(eng_.ring_);
+
+	ensure_pd_worker();
+	job.active = true;
+	slot.state = SlotState::RemotePrefilling;
+	{
+		std::lock_guard<std::mutex> lk(pd_mu_);
+		pd_req_gen_++;
+	}
+	pd_cv_req_.notify_one();
+	update_status_gauges();
+	return 0;
+}
+
+int DualGpuEngine::ExecState::drain_pd_ring(bool has_decoding_slots, std::string *err)
+{
+	auto &job = pd_job_;
+	if (!job.active)
+		return 0;
+	auto &slot = *slots_[job.slot_id];
+
+	auto abort_and_cleanup = [&](int fail_rc, const std::string &fail_msg, bool cancelled) -> int {
+		job.cancel.store(true, std::memory_order_release);
+		while (!job.worker_done.load(std::memory_order_acquire)) {
+			struct macrdna_metal_ring_slot rslot{};
+			if (macrdna_metal_ring_acquire_read(eng_.ring_, 0ULL, &rslot) == 0) {
+				(void)macrdna_metal_ring_release_read(eng_.ring_, rslot.slot_index);
+				continue;
+			}
+			std::unique_lock<std::mutex> lk(pd_mu_);
+			pd_cv_done_.wait_for(lk, std::chrono::milliseconds(2),
+					     [&]() { return job.worker_done.load(std::memory_order_acquire); });
+		}
+		if (eng_.secondary_->bind_thread() == 0)
+			(void)eng_.secondary_->sync();
+		if (eng_.ring_)
+			(void)macrdna_metal_ring_reset(eng_.ring_);
+		const uint32_t sid = job.slot_id;
+		job.active = false;
+		if (cancelled) {
+			slot.stats.cancelled = true;
+			finish_slot(sid, 0, "");
+		} else {
+			set_err(err, fail_msg);
+			finish_slot(sid, fail_rc, fail_msg);
+		}
+		return 0;
+	};
+
+	if (job.worker_done.load(std::memory_order_acquire) &&
+	    job.worker_rc != 0 && job.worker_rc != -ECANCELED) {
+		return abort_and_cleanup(job.worker_rc,
+					 "disagg primary prefill failed (" + std::to_string(job.worker_rc) + ")", false);
+	}
+	if (job.cancel.load(std::memory_order_acquire) || is_cancelled_any(slot.item.req))
+		return abort_and_cleanup(0, "", /*cancelled=*/true);
+	int brc = eng_.secondary_->bind_thread();
+	if (brc != 0)
+		return abort_and_cleanup(brc, "disagg secondary bind_thread failed", false);
+
+	const uint32_t V = eng_.cfg_.vocab_size;
+	uint64_t wait_ns = has_decoding_slots ? 0ULL : 5'000'000ULL;
+	uint32_t hidden_chunks_this_tick = 0u;
+
+	while (job.drained_packets < job.packets.size()) {
+		if (job.worker_done.load(std::memory_order_acquire) &&
+		    job.worker_rc != 0 && job.worker_rc != -ECANCELED) {
+			return abort_and_cleanup(job.worker_rc,
+						 "disagg primary prefill failed (" + std::to_string(job.worker_rc) + ")", false);
+		}
+		if (job.cancel.load(std::memory_order_acquire) || is_cancelled_any(slot.item.req))
+			return abort_and_cleanup(0, "", /*cancelled=*/true);
+		struct macrdna_metal_ring_slot rslot{};
+		int arc = macrdna_metal_ring_acquire_read(eng_.ring_, wait_ns, &rslot);
+		if (arc == -ETIMEDOUT || arc == -EAGAIN)
+			break;
+		if (arc != 0)
+			return abort_and_cleanup(arc, "disagg ring_acquire_read failed (" + std::to_string(arc) + ")", false);
+
+		wait_ns = 0ULL; /* subsequent drains in this tick stay non-blocking */
+		const size_t j = static_cast<size_t>(rslot.tag);
+		if (j >= job.packets.size()) {
+			(void)macrdna_metal_ring_release_read(eng_.ring_, rslot.slot_index);
+			return abort_and_cleanup(-EIO, "disagg invalid ring packet tag", false);
+		}
+		const auto &pkt = job.packets[j];
+		const auto tx0  = SteadyClock::now();
+		int irc = 0;
+		if (pkt.kind == PdPacketKind::LayerState) {
+			irc = eng_.secondary_->import_layer_state_slot(
+				job.slot_id, pkt.layer, pkt.pos_start, pkt.n_tokens,
+				eng_.shared_, rslot.byte_offset);
+			if (irc == 0)
+				irc = eng_.secondary_->sync();
+			const auto tx1 = SteadyClock::now();
+			job.cons_intervals.emplace_back(tx0, tx1);
+			int rel_rc = macrdna_metal_ring_release_read(eng_.ring_, rslot.slot_index);
+			if (irc == 0 && rel_rc != 0)
+				irc = rel_rc;
+		} else {
+			/* PrefillAccel: copy boundary hidden state from ring, release slot immediately so primary_
+			 * can compute the next chunk while secondary_ runs [k_layers, n_layers). */
+			irc = eng_.secondary_->read_hidden_from_shared(
+				eng_.shared_, rslot.byte_offset, pkt.n_tokens, eng_.opts_.wire_f32);
+			if (irc == 0)
+				irc = eng_.secondary_->sync();
+			const auto tx1 = SteadyClock::now();
+			job.cons_intervals.emplace_back(tx0, tx1);
+			int rel_rc = macrdna_metal_ring_release_read(eng_.ring_, rslot.slot_index);
+			if (irc == 0 && rel_rc != 0)
+				irc = rel_rc;
+			if (irc == 0) {
+				scope::ScopeStepCapture *sec_cap =
+					(job.want_scope_cap && job.is_last_segment && pkt.is_last_chunk)
+						? &job.secondary_scope_cap
+						: nullptr;
+				ScopedBackendScope s_scope(eng_.secondary_.get(), job.scope_plan, sec_cap);
+				if (eng_.cfg_.has_ple() && !job.skip_ple)
+					irc = eng_.secondary_->set_ple_tokens_slot(
+						job.slot_id, job.prompt_ids.data() + pkt.pos_start,
+						pkt.pos_start, pkt.n_tokens);
+				if (irc == 0)
+					irc = eng_.secondary_->run_layer_range_slot(
+						job.k_layers, eng_.cfg_.n_layers, job.slot_id,
+						pkt.pos_start, pkt.n_tokens);
+				if (irc == 0 && pkt.is_last_chunk && job.is_last_segment) {
+					irc = call_lm_head(eng_.secondary_.get(), pkt.n_tokens, true, job.compact_topk,
+							   job.logits, V, job.compact_rows, job.used_compact);
+				}
+				if (irc == 0)
+					irc = eng_.secondary_->sync();
+			}
+			hidden_chunks_this_tick++;
+		}
+		if (irc != 0)
+			return abort_and_cleanup(irc, "disagg consumer import/tail failed (" + std::to_string(irc) + ")", false);
+		job.drained_packets++;
+		if (has_decoding_slots && hidden_chunks_this_tick >= 1u)
+			break;
+	}
+
+	if (!job.worker_done.load(std::memory_order_acquire))
+		return 0;
+
+	/* Worker has finished: check cancellation/error, or finalize once all packets are drained. */
+	if (job.worker_rc != 0 && job.worker_rc != -ECANCELED)
+		return abort_and_cleanup(job.worker_rc,
+					 "disagg primary prefill failed (" + std::to_string(job.worker_rc) + ")", false);
+	if (job.worker_rc == -ECANCELED || job.cancel.load(std::memory_order_acquire) ||
+	    is_cancelled_any(slot.item.req))
+		return abort_and_cleanup(0, "", /*cancelled=*/true);
+	if (job.drained_packets < job.packets.size())
+		return 0; /* remaining already-published packets will drain on next tick */
+
+	/* All packets drained and worker succeeded: finalize segment on secondary_. */
+	const uint32_t start_pos  = job.start_pos;
+	const uint32_t target_end = job.target_end;
+	const uint32_t suffix_len = target_end - start_pos;
+	const uint32_t sid        = job.slot_id;
+
+	std::vector<TimeInterval> all_intervals = std::move(job.prod_intervals);
+	all_intervals.insert(all_intervals.end(), job.cons_intervals.begin(), job.cons_intervals.end());
+	const double wall_xfer_us = merged_intervals_us(std::move(all_intervals));
+	slot.stats.state_transfer_ms    += wall_xfer_us * 1e-3;
+	slot.stats.state_transfer_bytes += job.total_state_bytes;
+	slot.stats.handoff_total_us     += wall_xfer_us;
+	slot.stats.handoff_count        += job.xfer_hops;
+
+	if (!job.is_accel && eng_.cfg_.has_ple() && !job.skip_ple) {
+		int ple_rc = eng_.secondary_->set_ple_tokens_slot(
+			sid, job.prompt_ids.data() + start_pos, start_pos, suffix_len);
+		if (ple_rc != 0)
+			return abort_and_cleanup(ple_rc, "disagg secondary PLE setup failed", false);
+	}
+
+	slot.processed.insert(slot.processed.end(),
+			      slot.item.req.prompt_ids.begin() + start_pos,
+			      slot.item.req.prompt_ids.begin() + target_end);
+	slot.prompt_pos = target_end;
+	slot.pos        = target_end;
+	feed_copy_history(slot, slot.item.req.prompt_ids.data() + start_pos, suffix_len);
+	if (slot.item.on_scope_prefill)
+		slot.item.on_scope_prefill(slot.pos);
+
+	commit_slot_kv_blocks(sid, slot.processed.data(), start_pos, suffix_len, false);
+
+	if (!slot.checkpoint_saved && slot.ckpt_target > 0u && slot.prompt_pos == slot.ckpt_target) {
+		save_slot_checkpoint(slot, slot.ckpt_target, false, 0u);
+		slot.checkpoint_saved = true;
+	}
+
+	const bool is_last_seg    = job.is_last_segment;
+	const bool is_accel       = job.is_accel;
+	const bool used_compact   = job.used_compact;
+	const uint32_t k_layers   = job.k_layers;
+	const scope::ScopePlan *pf_scope_plan = job.scope_plan;
+	const bool want_scope_cap = job.want_scope_cap;
+	scope::ScopeStepCapture pri_cap = std::move(job.primary_scope_cap);
+	scope::ScopeStepCapture sec_cap = std::move(job.secondary_scope_cap);
+	if (is_last_seg) {
+		if (used_compact)
+			batch_compact_rows_ = std::move(job.compact_rows);
+		else
+			batch_logits_ = std::move(job.logits);
+	}
+	job.active = false;
+
+	if (!is_last_seg) {
+		slot.state = SlotState::Prefilling;
+		update_status_gauges();
+		return 0;
+	}
+
+	slot.stats.prefill_ms = elapsed_ms(slot.prefill_t0, SteadyClock::now());
+	slot.prefill_timing   = false;
+	if (eng_.opts_.dump_logits && !used_compact && batch_logits_.size() >= V)
+		slot.stats.last_logits.assign(batch_logits_.begin(), batch_logits_.begin() + V);
+
+	if (slot.item.req.max_tokens == 0u) {
+		save_slot_checkpoint(slot, slot.pos, false, 0u);
+		finish_slot(sid, 0, "");
+		return 0;
+	}
+
+	eng_.refresh_kv_pool_stats();
+	TokenLogprob first_lp;
+	const bool first_wants_lp    = slot.item.req.include_logprobs && slot.item.on_logprob;
+	const bool first_wants_scope = static_cast<bool>(slot.item.on_scope_token) &&
+				       slot.item.req.scope_plan &&
+				       ((slot.item.req.scope_plan->flags & scope::kScopeCaptureTokenStats) != 0u);
+	const bool first_need_lp     = first_wants_lp || first_wants_scope;
+	const int32_t first_tok = used_compact
+					  ? sample_compact_row(batch_compact_rows_[0], slot.eff_opts, slot.rng)
+					  : sample_request_token(batch_logits_.data(), V, slot.item.req, slot.samp,
+								 slot.eff_opts, slot.rng,
+								 first_need_lp ? &first_lp : nullptr,
+								 first_wants_scope ? 11u : 0u);
+	ScopeStepTelemetry pf_telemetry;
+	if (want_scope_cap && pf_scope_plan) {
+		if (is_accel) {
+			scope::ScopeStepCapture merged_cap;
+			merge_split_step_captures(pri_cap, sec_cap, 0u, k_layers, k_layers,
+						  eng_.cfg_.n_layers, eng_.cfg_, merged_cap);
+			finalize_scope_telemetry(eng_.secondary_.get(), pf_scope_plan,
+						 std::move(merged_cap), pf_telemetry);
+		} else {
+			finalize_scope_telemetry(eng_.primary_.get(), pf_scope_plan,
+						 std::move(pri_cap), pf_telemetry);
+		}
+	}
+	emit_token(slot, first_tok, first_need_lp ? &first_lp : nullptr,
+		   want_scope_cap ? &pf_telemetry : nullptr);
+	slot.cur_tok = first_tok;
+	feed_copy_history(slot, &first_tok, 1u);
+
+	if (should_stop_slot(slot, first_tok, /*check_context=*/true)) {
+		if (is_req_cancelled(slot.item.req))
+			slot.stats.cancelled = true;
+		else if (!slot.stats.stopped_by_sequence)
+			save_slot_checkpoint(slot, slot.pos, false, 0u);
+		finish_slot(sid, 0, "");
+		return 0;
+	}
+
+	slot.state         = SlotState::Decoding;
+	slot.decode_t0     = SteadyClock::now();
+	slot.decode_timing = true;
+	update_status_gauges();
+	return 0;
 }
 
 int DualGpuEngine::ExecState::submit(BatchSubmitItem item)
@@ -1342,15 +2044,22 @@ uint32_t DualGpuEngine::ExecState::count_shared_prefix_blocks(const int32_t *tok
 		have = true;
 	};
 
-	active_discount_for(eng_.primary_.get());
-	if (sec_is_ls)
+	if (is_disagg_mode()) {
 		active_discount_for(eng_.secondary_.get());
+	} else {
+		active_discount_for(eng_.primary_.get());
+		if (sec_is_ls)
+			active_discount_for(eng_.secondary_.get());
+	}
 
 	return have ? min_active_shared : 0u;
 }
 
 uint32_t DualGpuEngine::ExecState::min_total_kv_blocks() const
 {
+	if (is_disagg_mode()) {
+		return eng_.secondary_ ? eng_.secondary_->kv_pool_stats().total_blocks : 0u;
+	}
 	uint32_t min_tot = 0u;
 	if (eng_.primary_) {
 		const KvPoolStats ps = eng_.primary_->kv_pool_stats();
@@ -1358,7 +2067,6 @@ uint32_t DualGpuEngine::ExecState::min_total_kv_blocks() const
 			min_tot = ps.total_blocks;
 	}
 	if ((eng_.opts_.mode == ExecMode::LayerSplit ||
-	     eng_.opts_.mode == ExecMode::PrefillDecode ||
 	     (eng_.opts_.mode == ExecMode::Speculative && eng_.opts_.draft_mode == DraftMode::External)) &&
 	    eng_.secondary_) {
 		const KvPoolStats ss = eng_.secondary_->kv_pool_stats();
@@ -1370,6 +2078,12 @@ uint32_t DualGpuEngine::ExecState::min_total_kv_blocks() const
 
 uint32_t DualGpuEngine::ExecState::min_avail_kv_blocks() const
 {
+	if (is_disagg_mode()) {
+		if (!eng_.secondary_)
+			return 0u;
+		const KvPoolStats ss = eng_.secondary_->kv_pool_stats();
+		return (ss.total_blocks > 0u) ? (ss.free_blocks + ss.warm_blocks) : 0u;
+	}
 	bool have = false;
 	uint32_t min_av = 0u;
 	if (eng_.primary_) {
@@ -1379,8 +2093,7 @@ uint32_t DualGpuEngine::ExecState::min_avail_kv_blocks() const
 			have   = true;
 		}
 	}
-	if ((eng_.opts_.mode == ExecMode::LayerSplit ||
-	     eng_.opts_.mode == ExecMode::PrefillDecode) && eng_.secondary_) {
+	if (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
 		const KvPoolStats ss = eng_.secondary_->kv_pool_stats();
 		if (ss.total_blocks > 0u) {
 			const uint32_t sec_av = ss.free_blocks + ss.warm_blocks;
@@ -1388,12 +2101,12 @@ uint32_t DualGpuEngine::ExecState::min_avail_kv_blocks() const
 			have   = true;
 		}
 	}
-	return min_av;
+	return have ? min_av : 0u;
 }
 
 bool DualGpuEngine::ExecState::has_work() const
 {
-	if (count_active_slots() > 0u || !preempted_.empty())
+	if (count_active_slots() > 0u || pd_job_.active || !preempted_.empty())
 		return true;
 	return !pending_empty();
 }
@@ -1437,7 +2150,7 @@ void DualGpuEngine::ExecState::update_status_gauges(bool has_external_waiters)
 {
 	uint32_t act = 0u, dec = 0u, pf = 0u;
 	for (const auto &s : slots_) {
-		if (s->state == SlotState::Prefilling) {
+		if (s->state == SlotState::Prefilling || s->state == SlotState::RemotePrefilling) {
 			act++;
 			pf++;
 		} else if (s->state == SlotState::Decoding) {
@@ -1740,16 +2453,20 @@ void DualGpuEngine::ExecState::finish_slot(uint32_t slot_id, int rc, const std::
 	RunStats final_stats = std::move(slot.stats);
 
 	/* Immediately reclaim paged KV blocks so they return to Free/Warm without delay */
-	if (eng_.primary_ && eng_.primary_->bind_thread() == 0)
-		eng_.primary_->reset_slot(slot_id);
-	if (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
-		if (eng_.secondary_->bind_thread() == 0)
+	if (is_disagg_mode()) {
+		if (eng_.secondary_ && eng_.secondary_->bind_thread() == 0)
 			eng_.secondary_->reset_slot(slot_id);
-	} else if ((eng_.opts_.mode == ExecMode::Speculative ||
-		    eng_.opts_.mode == ExecMode::PrefillDecode) &&
-		   slot_id == 0u && eng_.secondary_) {
-		if (eng_.secondary_->bind_thread() == 0)
-			eng_.secondary_->reset_slot(0u);
+	} else {
+		if (eng_.primary_ && eng_.primary_->bind_thread() == 0)
+			eng_.primary_->reset_slot(slot_id);
+		if (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
+			if (eng_.secondary_->bind_thread() == 0)
+				eng_.secondary_->reset_slot(slot_id);
+		} else if (eng_.opts_.mode == ExecMode::Speculative &&
+			   slot_id == 0u && eng_.secondary_) {
+			if (eng_.secondary_->bind_thread() == 0)
+				eng_.secondary_->reset_slot(0u);
+		}
 	}
 
 	slot.clear();
@@ -1787,7 +2504,11 @@ void DualGpuEngine::ExecState::sweep_cancelled()
 			continue;
 		if (global_cancel || is_req_cancelled(slot.item.req)) {
 			slot.stats.cancelled = true;
-			finish_slot(s, 0, "");
+			if (slot.state == SlotState::RemotePrefilling && pd_job_.active && pd_job_.slot_id == s) {
+				pd_job_.cancel.store(true, std::memory_order_release);
+			} else {
+				finish_slot(s, 0, "");
+			}
 		}
 	}
 
@@ -2072,7 +2793,7 @@ uint32_t DualGpuEngine::ExecState::pick_victim_slot(bool require_has_blocks) con
 			if (skip_slot0 && s == 0u)
 				continue;
 			const auto &sl = *slots_[s];
-			if (sl.state == SlotState::Empty)
+			if (sl.state == SlotState::Empty || sl.state == SlotState::RemotePrefilling)
 				continue;
 			if (require_has_blocks && sl.pos == 0u)
 				continue;
@@ -2112,10 +2833,11 @@ int DualGpuEngine::ExecState::preempt_victim_slot(uint32_t victim_id, std::strin
 		transition_slot0_from_spec(v);
 
 	auto pre = std::make_unique<PreemptedSlot>();
+	ComputeBackend *owner = decode_state_backend();
 	if (v.pos > 0u) {
-		int rc = eng_.primary_->bind_thread();
+		int rc = owner->bind_thread();
 		if (rc == 0)
-			rc = eng_.primary_->capture_state_snapshot_slot(victim_id, v.pos, 0u, pre->primary_snap);
+			rc = owner->capture_state_snapshot_slot(victim_id, v.pos, 0u, pre->primary_snap);
 		if (rc == 0 && eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
 			rc = eng_.secondary_->bind_thread();
 			if (rc == 0)
@@ -2129,8 +2851,8 @@ int DualGpuEngine::ExecState::preempt_victim_slot(uint32_t victim_id, std::strin
 		}
 	}
 
-	if (eng_.primary_->bind_thread() == 0)
-		eng_.primary_->reset_slot(victim_id);
+	if (owner->bind_thread() == 0)
+		owner->reset_slot(victim_id);
 	if (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
 		if (eng_.secondary_->bind_thread() == 0)
 			eng_.secondary_->reset_slot(victim_id);
@@ -2175,8 +2897,8 @@ int DualGpuEngine::ExecState::reserve_or_preempt(const BatchItem *items,
 	if (n_items == 0u)
 		return 0;
 
-	const bool pd_decode = (eng_.opts_.mode == ExecMode::PrefillDecode && decode_phase &&
-				eng_.secondary_ != nullptr);
+	(void)decode_phase;
+	const bool pd_decode = (is_disagg_mode() && eng_.secondary_ != nullptr);
 	const bool dual_ls   = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
 	int rc = 0;
 	if (pd_decode) {
@@ -2229,7 +2951,8 @@ int DualGpuEngine::ExecState::reserve_or_preempt(const BatchItem *items,
 
 	uint32_t slots_with_blocks = 0u;
 	for (uint32_t s = 0u; s < max_slots_; s++) {
-		if (slots_[s]->state != SlotState::Empty && slots_[s]->pos > 0u)
+		if (slots_[s]->state != SlotState::Empty &&
+		    (slots_[s]->pos > 0u || slots_[s]->state == SlotState::RemotePrefilling))
 			slots_with_blocks++;
 	}
 
@@ -2291,25 +3014,26 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 		transition_slot0_from_spec(*slots_[0]);
 	}
 
+	ComputeBackend *owner = decode_state_backend();
 	const bool sec_is_ls  = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
-	const bool pri_has_kv = (eng_.primary_ && eng_.primary_->kv_pool_stats().total_blocks > 0u);
+	const bool pri_has_kv = (owner && owner->kv_pool_stats().total_blocks > 0u);
 	const bool sec_has_kv = (sec_is_ls && eng_.secondary_->kv_pool_stats().total_blocks > 0u);
 
 	if (pre.pos > 0u) {
 		uint32_t pinned_pri = 0u;
 		uint32_t pinned_sec = 0u;
 		if (!isolate_kv && full_limit > 0u && pre.processed.size() >= full_limit) {
-			if (pri_has_kv && eng_.primary_->bind_thread() == 0)
-				(void)eng_.primary_->match_and_pin_prefix_blocks(
+			if (pri_has_kv && owner->bind_thread() == 0)
+				(void)owner->match_and_pin_prefix_blocks(
 					free_sid, pre.processed.data(), full_limit, pinned_pri);
 			if (sec_has_kv && eng_.secondary_->bind_thread() == 0)
 				(void)eng_.secondary_->match_and_pin_prefix_blocks(
 					free_sid, pre.processed.data(), full_limit, pinned_sec);
 		}
 
-		int rrc = eng_.primary_->bind_thread();
+		int rrc = owner->bind_thread();
 		if (rrc == 0) {
-			rrc = eng_.primary_->restore_state_snapshot_slot(
+			rrc = owner->restore_state_snapshot_slot(
 				free_sid, pre.primary_snap, pre.pos,
 				pri_has_kv ? (pinned_pri >> kKvBlockShift) : 0u);
 		}
@@ -2323,8 +3047,8 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 		}
 
 		if (rrc != 0) {
-			if (eng_.primary_->bind_thread() == 0)
-				eng_.primary_->reset_slot(free_sid);
+			if (owner->bind_thread() == 0)
+				owner->reset_slot(free_sid);
 			if (sec_is_ls && eng_.secondary_->bind_thread() == 0)
 				eng_.secondary_->reset_slot(free_sid);
 			if (rrc == -ENOSPC && active_now > 0u)
@@ -2357,16 +3081,16 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 		}
 
 		if (!isolate_kv && full_limit > 0u && pre.processed.size() >= full_limit) {
-			if (pri_has_kv && full_limit > pinned_pri && eng_.primary_->bind_thread() == 0)
-				(void)eng_.primary_->commit_full_kv_blocks(
+			if (pri_has_kv && full_limit > pinned_pri && owner->bind_thread() == 0)
+				(void)owner->commit_full_kv_blocks(
 					free_sid, pre.processed.data(), pinned_pri, full_limit - pinned_pri);
 			if (sec_has_kv && full_limit > pinned_sec && eng_.secondary_->bind_thread() == 0)
 				(void)eng_.secondary_->commit_full_kv_blocks(
 					free_sid, pre.processed.data(), pinned_sec, full_limit - pinned_sec);
 		}
 	} else {
-		if (eng_.primary_->bind_thread() == 0)
-			eng_.primary_->reset_slot(free_sid);
+		if (owner->bind_thread() == 0)
+			owner->reset_slot(free_sid);
 		if (sec_is_ls && eng_.secondary_->bind_thread() == 0)
 			eng_.secondary_->reset_slot(free_sid);
 	}
@@ -2593,18 +3317,20 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 		/* Defer miss recording when cached_len == 0 because run_prefill_chunk retries once at pos == 0 */
 		const uint32_t cached_len = try_restore_slot_prefix(slot, solo_spec, /*record_miss=*/false);
 		if (cached_len == 0u) {
-			if (eng_.primary_->bind_thread() == 0)
-				eng_.primary_->reset_slot(free_sid);
-			if (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
-				if (eng_.secondary_->bind_thread() == 0)
+			if (is_disagg_mode()) {
+				if (eng_.secondary_ && eng_.secondary_->bind_thread() == 0)
 					eng_.secondary_->reset_slot(free_sid);
-			} else if ((solo_spec || eng_.opts_.mode == ExecMode::PrefillDecode) &&
-				   eng_.secondary_) {
-				if (eng_.secondary_->bind_thread() == 0)
-					eng_.secondary_->reset_slot(0u);
+			} else {
+				if (eng_.primary_->bind_thread() == 0)
+					eng_.primary_->reset_slot(free_sid);
+				if (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
+					if (eng_.secondary_->bind_thread() == 0)
+						eng_.secondary_->reset_slot(free_sid);
+				} else if (solo_spec && eng_.secondary_) {
+					if (eng_.secondary_->bind_thread() == 0)
+						eng_.secondary_->reset_slot(0u);
+				}
 			}
-			if (eng_.opts_.mode == ExecMode::PrefillDecode && eng_.ring_)
-				(void)macrdna_metal_ring_reset(eng_.ring_);
 		}
 
 		const uint32_t prompt_len = slot.stats.prompt_tokens;
@@ -3067,387 +3793,6 @@ int DualGpuEngine::ExecState::prepare_primary_prefix_from_secondary(SlotCtx &slo
 	return 0;
 }
 
-int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
-							 uint32_t start_pos,
-							 uint32_t target_end,
-							 bool compute_logits,
-							 bool &cancelled_out,
-							 std::string *err,
-							 const scope::ScopePlan *scope_plan,
-							 scope::ScopeStepCapture *scope_cap)
-{
-	cancelled_out = false;
-	const auto &prompt_ids = slot.item.req.prompt_ids;
-	const uint32_t suffix_len = target_end - start_pos;
-	const uint32_t chunk = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
-	const uint32_t dir = (eng_.primary_->kind() == BackendKind::Metal)
-				     ? MACRDNA_METAL_DIR_METAL_TO_R9700
-				     : MACRDNA_METAL_DIR_R9700_TO_METAL;
-	const size_t slot_stride = eng_.prefill_decode_slot_stride_;
-
-	int prc = prepare_primary_prefix_from_secondary(slot, start_pos, eng_.cfg_.n_layers, err);
-	if (prc != 0)
-		return prc;
-	const BatchItem pri_res{0u, target_end - 1u};
-	prc = eng_.primary_->bind_thread();
-	if (prc == 0)
-		prc = eng_.primary_->reserve_batch_kv_blocks(&pri_res, 1u);
-	if (prc != 0) {
-		set_err(err, "prefill-decode primary reserve_batch_kv_blocks failed (" + std::to_string(prc) + ")");
-		return prc;
-	}
-
-	if (eng_.ring_)
-		(void)macrdna_metal_ring_reset(eng_.ring_);
-
-	struct StateJob {
-		uint32_t layer;
-		uint32_t pos_start;
-		uint32_t n_tokens;
-		size_t   bytes;
-	};
-
-	std::vector<StateJob> jobs;
-	std::vector<std::pair<size_t, size_t>> layer_job_range(eng_.cfg_.n_layers);
-	size_t total_state_bytes = 0u;
-
-	for (uint32_t l = 0u; l < eng_.cfg_.n_layers; l++) {
-		const size_t begin = jobs.size();
-		if (layer_kind_is_recurrent(eng_.cfg_.layer_kind(l))) {
-			const size_t b = eng_.primary_->layer_state_bytes(l, target_end);
-			if (b > slot_stride) {
-				set_err(err, "linear layer state exceeds ring slot_stride");
-				return -EINVAL;
-			}
-			jobs.push_back(StateJob{l, 0u, target_end, b});
-			total_state_bytes += b;
-		} else {
-			const size_t per_tok = eng_.primary_->layer_state_bytes(l, 1u);
-			const uint32_t toks_per_slot =
-				(per_tok > 0u)
-					? std::max<uint32_t>(1u, static_cast<uint32_t>(slot_stride / per_tok))
-					: suffix_len;
-			uint32_t p = start_pos;
-			while (p < target_end) {
-				const uint32_t n = std::min(toks_per_slot, target_end - p);
-				const size_t b = eng_.primary_->layer_state_bytes(l, n);
-				jobs.push_back(StateJob{l, p, n, b});
-				total_state_bytes += b;
-				p += n;
-			}
-		}
-		layer_job_range[l] = {begin, jobs.size()};
-	}
-
-	if (suffix_len <= chunk) {
-		/* True layer-overlapped prefill + 4-slot TB5 state streaming */
-		std::atomic<bool> failed{false};
-		int prod_rc = 0;
-		int cons_rc = 0;
-		uint64_t xfer_hops = 0u;
-		std::vector<TimeInterval> prod_intervals;
-		std::vector<TimeInterval> cons_intervals;
-		prod_intervals.reserve(jobs.size());
-		cons_intervals.reserve(jobs.size());
-
-		std::thread producer([&]() {
-			int rc = eng_.primary_->bind_thread();
-			ScopedBackendScope pd_scope_guard(eng_.primary_.get(), scope_plan, scope_cap);
-			if (rc == 0 && eng_.cfg_.has_ple() && !(scope_plan && scope_plan->disable_lookup))
-				rc = eng_.primary_->set_ple_tokens_slot(0u, prompt_ids.data() + start_pos,
-									start_pos, suffix_len);
-			if (rc == 0)
-				rc = eng_.primary_->embed_tokens(prompt_ids.data() + start_pos, suffix_len);
-			if (rc != 0) {
-				prod_rc = rc;
-				failed.store(true, std::memory_order_release);
-				return;
-			}
-
-			for (uint32_t l = 0u; l < eng_.cfg_.n_layers; l++) {
-				if (failed.load(std::memory_order_acquire) || is_cancelled_any(slot.item.req)) {
-					if (is_cancelled_any(slot.item.req)) {
-						prod_rc = -ECANCELED;
-						failed.store(true, std::memory_order_release);
-					}
-					return;
-				}
-				rc = eng_.primary_->run_layer_range_slot(l, l + 1u, 0u, start_pos, suffix_len);
-				if (rc == 0)
-					rc = eng_.primary_->sync();
-				if (rc != 0) {
-					prod_rc = rc;
-					failed.store(true, std::memory_order_release);
-					return;
-				}
-
-				const auto [jb, je] = layer_job_range[l];
-				for (size_t j = jb; j < je; j++) {
-					struct macrdna_metal_ring_slot rslot{};
-					rc = ring_acquire_write_cancelable(eng_.ring_, failed, &rslot);
-					if (rc != 0) {
-						if (prod_rc == 0 && rc != -ECANCELED)
-							prod_rc = rc;
-						failed.store(true, std::memory_order_release);
-						return;
-					}
-
-					const auto tx0 = SteadyClock::now();
-					rc = eng_.primary_->export_layer_state_slot(0u, jobs[j].layer, jobs[j].pos_start,
-										    jobs[j].n_tokens, eng_.shared_,
-										    rslot.byte_offset);
-					if (rc == 0)
-						rc = eng_.primary_->sync();
-					if (rc == 0)
-						rc = macrdna_metal_ring_publish(eng_.ring_, rslot.slot_index,
-									       jobs[j].bytes, dir, j);
-					const auto tx1 = SteadyClock::now();
-					prod_intervals.emplace_back(tx0, tx1);
-					xfer_hops++;
-
-					if (rc != 0) {
-						prod_rc = rc;
-						failed.store(true, std::memory_order_release);
-						return;
-					}
-				}
-			}
-
-			if (compute_logits) {
-				rc = eng_.primary_->final_norm_and_lm_head(suffix_len, true, batch_logits_.data());
-				if (rc == 0)
-					rc = eng_.primary_->sync();
-				if (rc != 0) {
-					prod_rc = rc;
-					failed.store(true, std::memory_order_release);
-				}
-			}
-		});
-
-		std::thread consumer([&]() {
-			int rc = eng_.secondary_->bind_thread();
-			if (rc != 0) {
-				cons_rc = rc;
-				failed.store(true, std::memory_order_release);
-				return;
-			}
-			for (size_t k = 0u; k < jobs.size(); k++) {
-				struct macrdna_metal_ring_slot rslot{};
-				rc = ring_acquire_read_cancelable(eng_.ring_, failed, &rslot);
-				if (rc != 0) {
-					if (cons_rc == 0 && rc != -ECANCELED)
-						cons_rc = rc;
-					failed.store(true, std::memory_order_release);
-					return;
-				}
-
-				const size_t j = static_cast<size_t>(rslot.tag);
-				if (j >= jobs.size()) {
-					(void)macrdna_metal_ring_release_read(eng_.ring_, rslot.slot_index);
-					cons_rc = -EIO;
-					failed.store(true, std::memory_order_release);
-					return;
-				}
-
-				const auto tx0 = SteadyClock::now();
-				rc = eng_.secondary_->import_layer_state_slot(slot.id, jobs[j].layer, jobs[j].pos_start,
-									      jobs[j].n_tokens, eng_.shared_,
-									      rslot.byte_offset);
-				if (rc == 0)
-					rc = eng_.secondary_->sync();
-				const auto tx1 = SteadyClock::now();
-				cons_intervals.emplace_back(tx0, tx1);
-
-				int rel_rc = macrdna_metal_ring_release_read(eng_.ring_, rslot.slot_index);
-				if (rc == 0 && rel_rc != 0)
-					rc = rel_rc;
-				if (rc != 0) {
-					cons_rc = rc;
-					failed.store(true, std::memory_order_release);
-					return;
-				}
-			}
-		});
-
-		producer.join();
-		consumer.join();
-
-		if (is_cancelled_any(slot.item.req)) {
-			eng_.sync_backends();
-			(void)macrdna_metal_ring_reset(eng_.ring_);
-			cancelled_out = true;
-			return 0;
-		}
-		if (failed.load(std::memory_order_acquire) || prod_rc != 0 || cons_rc != 0) {
-			eng_.sync_backends();
-			(void)macrdna_metal_ring_reset(eng_.ring_);
-			int rc = prod_rc != 0 ? prod_rc : (cons_rc != 0 ? cons_rc : -EIO);
-			set_err(err, "prefill-decode overlapped prefill failed (" + std::to_string(rc) + ")");
-			return rc;
-		}
-
-		prod_intervals.insert(prod_intervals.end(), cons_intervals.begin(), cons_intervals.end());
-		const double wall_xfer_us = merged_intervals_us(std::move(prod_intervals));
-		slot.stats.state_transfer_ms    += wall_xfer_us * 1e-3;
-		slot.stats.state_transfer_bytes += total_state_bytes;
-		slot.stats.handoff_total_us     += wall_xfer_us;
-		slot.stats.handoff_count        += xfer_hops;
-	} else {
-		/* Chunked prefill on primary_, followed by 4-slot pipelined state streaming */
-		int rc = eng_.primary_->bind_thread();
-		if (rc != 0) {
-			set_err(err, "prefill-decode primary bind_thread failed");
-			return rc;
-		}
-		uint32_t last_n = 0u;
-		rc = prefill_chunks_slot0(eng_.primary_.get(), eng_.cfg_, chunk, prompt_ids,
-					  start_pos, target_end, 0u, eng_.cfg_.n_layers, last_n,
-					  slot.item.req.cancel_flag, cancel_all_flag_,
-					  scope_plan, scope_cap);
-		if (rc == -ECANCELED || is_cancelled_any(slot.item.req)) {
-			cancelled_out = true;
-			return 0;
-		}
-		if (rc != 0) {
-			set_err(err, "prefill-decode chunked prefill failed (" + std::to_string(rc) + ")");
-			return rc;
-		}
-		if (compute_logits) {
-			rc = eng_.primary_->final_norm_and_lm_head(last_n, true, batch_logits_.data());
-			if (rc == 0)
-				rc = eng_.primary_->sync();
-			if (rc != 0) {
-				set_err(err, "prefill-decode lm_head failed (" + std::to_string(rc) + ")");
-				return rc;
-			}
-		}
-
-		std::atomic<bool> failed{false};
-		int prod_rc = 0;
-		int cons_rc = 0;
-		const auto t_tx0 = SteadyClock::now();
-
-		std::thread producer([&]() {
-			int trc = eng_.primary_->bind_thread();
-			if (trc != 0) {
-				prod_rc = trc;
-				failed.store(true, std::memory_order_release);
-				return;
-			}
-			for (size_t j = 0u; j < jobs.size(); j++) {
-				if (failed.load(std::memory_order_acquire) || is_cancelled_any(slot.item.req)) {
-					if (is_cancelled_any(slot.item.req)) {
-						prod_rc = -ECANCELED;
-						failed.store(true, std::memory_order_release);
-					}
-					return;
-				}
-				struct macrdna_metal_ring_slot rslot{};
-				trc = ring_acquire_write_cancelable(eng_.ring_, failed, &rslot);
-				if (trc != 0) {
-					if (prod_rc == 0 && trc != -ECANCELED)
-						prod_rc = trc;
-					failed.store(true, std::memory_order_release);
-					return;
-				}
-				trc = eng_.primary_->export_layer_state_slot(0u, jobs[j].layer, jobs[j].pos_start,
-									     jobs[j].n_tokens, eng_.shared_,
-									     rslot.byte_offset);
-				if (trc == 0)
-					trc = eng_.primary_->sync();
-				if (trc == 0)
-					trc = macrdna_metal_ring_publish(eng_.ring_, rslot.slot_index,
-									jobs[j].bytes, dir, j);
-				if (trc != 0) {
-					prod_rc = trc;
-					failed.store(true, std::memory_order_release);
-					return;
-				}
-			}
-		});
-
-		std::thread consumer([&]() {
-			int trc = eng_.secondary_->bind_thread();
-			if (trc != 0) {
-				cons_rc = trc;
-				failed.store(true, std::memory_order_release);
-				return;
-			}
-			for (size_t k = 0u; k < jobs.size(); k++) {
-				struct macrdna_metal_ring_slot rslot{};
-				trc = ring_acquire_read_cancelable(eng_.ring_, failed, &rslot);
-				if (trc != 0) {
-					if (cons_rc == 0 && trc != -ECANCELED)
-						cons_rc = trc;
-					failed.store(true, std::memory_order_release);
-					return;
-				}
-				const size_t j = static_cast<size_t>(rslot.tag);
-				if (j >= jobs.size()) {
-					(void)macrdna_metal_ring_release_read(eng_.ring_, rslot.slot_index);
-					cons_rc = -EIO;
-					failed.store(true, std::memory_order_release);
-					return;
-				}
-				trc = eng_.secondary_->import_layer_state_slot(slot.id, jobs[j].layer, jobs[j].pos_start,
-									       jobs[j].n_tokens, eng_.shared_,
-									       rslot.byte_offset);
-				if (trc == 0)
-					trc = eng_.secondary_->sync();
-				int rel_rc = macrdna_metal_ring_release_read(eng_.ring_, rslot.slot_index);
-				if (trc == 0 && rel_rc != 0)
-					trc = rel_rc;
-				if (trc != 0) {
-					cons_rc = trc;
-					failed.store(true, std::memory_order_release);
-					return;
-				}
-			}
-		});
-
-		producer.join();
-		consumer.join();
-		const auto t_tx1 = SteadyClock::now();
-
-		if (is_cancelled_any(slot.item.req)) {
-			eng_.sync_backends();
-			(void)macrdna_metal_ring_reset(eng_.ring_);
-			cancelled_out = true;
-			return 0;
-		}
-		if (failed.load(std::memory_order_acquire) || prod_rc != 0 || cons_rc != 0) {
-			eng_.sync_backends();
-			(void)macrdna_metal_ring_reset(eng_.ring_);
-			int trc = prod_rc != 0 ? prod_rc : (cons_rc != 0 ? cons_rc : -EIO);
-			set_err(err, "prefill-decode state transfer failed (" + std::to_string(trc) + ")");
-			return trc;
-		}
-
-		slot.stats.state_transfer_ms    += elapsed_ms(t_tx0, t_tx1);
-		slot.stats.state_transfer_bytes += total_state_bytes;
-		slot.stats.handoff_total_us     += elapsed_us(t_tx0, t_tx1);
-		slot.stats.handoff_count        += jobs.size();
-	}
-
-	/* Seal completed full KV blocks on primary_ slot 0 so subsequent prompts reuse primary_ VRAM CoW. */
-	if (!(slot.item.req.scope_plan && slot.item.req.scope_plan->isolates_prefix_cache()) &&
-	    eng_.primary_->kv_pool_stats().total_blocks > 0u && eng_.primary_->bind_thread() == 0) {
-		(void)eng_.primary_->commit_full_kv_blocks(0u, prompt_ids.data(), start_pos, suffix_len);
-	}
-
-	if (eng_.cfg_.has_ple() && !(scope_plan && scope_plan->disable_lookup)) {
-		int rc = eng_.secondary_->bind_thread();
-		if (rc == 0)
-			rc = eng_.secondary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + start_pos,
-								  start_pos, suffix_len);
-		if (rc != 0) {
-			set_err(err, "prefill-decode secondary PLE setup failed (" + std::to_string(rc) + ")");
-			return rc;
-		}
-	}
-	return 0;
-}
-
 int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 							   uint32_t seg_start,
 							   uint32_t seg_end,
@@ -3716,7 +4061,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 	 * right before compute so simultaneous requests immediately share full
 	 * blocks committed by earlier slots in the same batch.
 	 */
-	if (slot.prompt_pos == 0u) {
+	if (!is_disagg_mode() && slot.prompt_pos == 0u) {
 		const uint32_t late_cached = try_restore_slot_prefix(
 			slot, slot.speculative_eligible, /*record_miss=*/true);
 		if (late_cached > 0u) {
@@ -3752,9 +4097,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 	const uint32_t chunk_cap = (!eng_.opts_.prefill_chunk_explicit && !solo_uncontended)
 					   ? std::max<uint32_t>(1u, std::min(eng_.opts_.prefill_chunk, kDefaultPrefillChunk))
 					   : std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
-	const uint32_t suffix_len = target_end - p;
-	const bool use_pd_remote  = (is_disagg_mode() && suffix_len >= eng_.opts_.pd_min_prompt_tokens);
-	const bool use_pd_local   = (is_disagg_mode() && !use_pd_remote);
+	const bool use_pd_local   = is_disagg_mode();
 	const bool ls_two_segments = !eng_.cfg_.is_inkling2() ||
 				     (eng_.inkling2_segments_.size() == 2u &&
 				      eng_.inkling2_segments_[0].owner_gpu == 0u &&
@@ -3768,7 +4111,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 					slot.id == 0u && eng_.secondary_ != nullptr &&
 					solo_uncontended);
 	const uint32_t local_chunk_cap = use_pd_local ? std::min(chunk_cap, kDefaultPrefillChunk) : chunk_cap;
-	const uint32_t n = (use_pd_remote || use_ls_solo_pipe || use_spec_ext_solo)
+	const uint32_t n = (use_ls_solo_pipe || use_spec_ext_solo)
 				   ? (target_end - p)
 				   : std::min(local_chunk_cap, target_end - p);
 	const bool is_last_chunk = (p + n == prompt_len);
@@ -3792,7 +4135,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 								     eng_.opts_.head_screen, eng_.opts_.dump_logits)
 					       : 0u;
 	bool pf_used_compact = false;
-	if (pf_compact_topk == 0u || use_pd_remote || use_ls_solo_pipe || use_spec_ext_solo)
+	if (pf_compact_topk == 0u || use_ls_solo_pipe || use_spec_ext_solo)
 		batch_logits_.resize(V);
 	bool cancelled_mid_prefill = false;
 	int rc = 0;
@@ -3808,11 +4151,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 	scope::ScopeStepCapture pf_scope_cap;
 	scope::ScopeStepCapture *pf_scope_cap_ptr = want_pf_capture ? &pf_scope_cap : nullptr;
 
-	if (use_pd_remote) {
-		rc = run_prefill_decode_prefill(slot, p, target_end, is_last_chunk,
-						cancelled_mid_prefill, err, pf_scope_plan, pf_scope_cap_ptr);
-		slot.pd_prefix_entry.reset();
-	} else if (use_pd_local) {
+	if (use_pd_local) {
 		slot.pd_prefix_entry.reset();
 		rc = eng_.secondary_->bind_thread();
 		if (rc == 0) {
@@ -4791,7 +5130,80 @@ bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_wai
 	if (slots_[0]->state == SlotState::Decoding && slots_[0]->speculative_eligible)
 		transition_slot0_from_spec(*slots_[0]);
 
-	/* 4. Chunked prefill (round-robin across slots): advance one prefilling slot by <= prefill_chunk */
+	/* 4. Prefill scheduling: async overlapped worker for disagg modes, chunked RR for other modes */
+	if (is_disagg_mode()) {
+		if (!pd_job_.active) {
+			for (uint32_t offset = 0u; offset < max_slots_; offset++) {
+				const uint32_t s = (prefill_rr_cursor_ + offset) % max_slots_;
+				if (slots_[s]->state != SlotState::Prefilling)
+					continue;
+				prefill_rr_cursor_ = (s + 1u) % max_slots_;
+				auto &slot = *slots_[s];
+				const uint32_t prompt_len = static_cast<uint32_t>(slot.item.req.prompt_ids.size());
+				if (slot.prompt_pos == 0u) {
+					const uint32_t late_cached = try_restore_slot_prefix(
+						slot, /*solo_spec=*/false, /*record_miss=*/true);
+					if (late_cached > 0u) {
+						slot.stats.prefill_tokens_computed = prompt_len - late_cached;
+						slot.prompt_pos = late_cached;
+						slot.pos        = late_cached;
+						slot.processed.assign(slot.item.req.prompt_ids.begin(),
+								      slot.item.req.prompt_ids.begin() + late_cached);
+						feed_copy_history(slot, slot.processed.data(), slot.processed.size());
+						if (slot.ckpt_target <= late_cached)
+							slot.ckpt_target = 0u;
+					}
+				}
+				const uint32_t target_end =
+					(!slot.checkpoint_saved && slot.ckpt_target > slot.prompt_pos)
+						? slot.ckpt_target
+						: prompt_len;
+				const uint32_t suffix_len = target_end - slot.prompt_pos;
+				std::string step_err;
+				int rc = 0;
+				if (suffix_len < eng_.opts_.pd_min_prompt_tokens) {
+					rc = run_prefill_chunk(slot, has_external_waiters, &step_err);
+				} else {
+					rc = launch_pd_remote_prefill(slot, eng_.cfg_.n_layers, /*is_accel=*/false, &step_err);
+				}
+				if (rc != 0) {
+					set_err(err, step_err);
+					finish_slot(s, rc, step_err);
+				}
+				break;
+			}
+		}
+
+		sweep_cancelled();
+		std::vector<uint32_t> dec_slots;
+		dec_slots.reserve(max_slots_);
+		for (uint32_t s = 0u; s < max_slots_; s++) {
+			if (slots_[s]->state == SlotState::Decoding)
+				dec_slots.push_back(s);
+		}
+
+		if (pd_job_.active) {
+			std::string drain_err;
+			int drc = drain_pd_ring(!dec_slots.empty(), &drain_err);
+			if (drc != 0)
+				set_err(err, drain_err);
+		}
+
+		if (!dec_slots.empty()) {
+			spec_mode_active_.store(false, std::memory_order_relaxed);
+			std::string step_err;
+			int rc = run_decode_batch(dec_slots, &step_err);
+			if (rc != 0) {
+				set_err(err, step_err);
+				for (uint32_t sid : dec_slots)
+					finish_slot(sid, rc, step_err);
+			}
+		}
+
+		update_status_gauges(has_external_waiters);
+		return has_work();
+	}
+
 	for (uint32_t offset = 0u; offset < max_slots_; offset++) {
 		const uint32_t s = (prefill_rr_cursor_ + offset) % max_slots_;
 		if (slots_[s]->state == SlotState::Prefilling) {

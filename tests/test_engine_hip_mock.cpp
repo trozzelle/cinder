@@ -17465,6 +17465,46 @@ void run_tests(const std::string &mock_lib_path)
 	test_hip_dflash2_edge_cases_and_engine(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_same_gpu_mtp_engine(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_kv_recurrent_compression(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+
+	/* 21. Overlapped PrefillDecode primary worker failure propagates non-zero error (never as cancellation) */
+	{
+		reset_state();
+		struct Unlink {
+			std::string path;
+			~Unlink() { ::unlink(path.c_str()); }
+		} pd_model{cinder::test_synth::write_cycle_model(7712u, 8u, /*with_mtp=*/false, "hip_mock_pd_err")};
+		EngineOptions o{};
+		o.mode                 = ExecMode::PrefillDecode;
+		o.model_path           = pd_model.path;
+		o.prefill_gpu          = GpuChoice::Hip;
+		o.decode_gpu           = GpuChoice::Cpu;
+		o.hip_lib_path         = mock_lib_path;
+		o.hsaco_path           = elf_hsaco.path;
+		o.context_len          = 64u;
+		o.prefill_chunk        = 16u;
+		o.max_batch_size       = 4u;
+		o.prefix_cache_slots   = 0u;
+		o.pd_min_prompt_tokens = 0u;
+		o.force_staged         = true;
+		o.matmul_path          = MatmulPath::Scalar;
+		std::string err;
+		DualGpuEngine eng;
+		CHECK(eng.init(o, &err) == 0);
+		std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8};
+		RunStats st_fail{};
+		get_state()->fail_launch_after = 0; /* force primary prefill worker kernel failure */
+		int rc_fail = eng.generate(prompt, 4u, st_fail, nullptr, &err);
+		get_state()->fail_launch_after = -1;
+		CHECK(rc_fail != 0);
+		CHECK(!st_fail.cancelled);
+		CHECK(!err.empty());
+
+		/* Follow-up request succeeds cleanly once fault injection is cleared */
+		RunStats st_ok{};
+		err.clear();
+		CHECK(eng.generate(prompt, 2u, st_ok, nullptr, &err) == 0);
+		CHECK(!st_ok.cancelled && st_ok.generated_tokens == 2u);
+	}
 	/* Verify zero VRAM and host leaks on teardown */
 	CHECK(get_state()->active_allocs == 0);
 	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);

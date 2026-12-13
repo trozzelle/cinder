@@ -506,6 +506,28 @@ void test_round1_regressions()
 		assert(!plan_model_fit(fp, hw, req).fits);
 	}
 
+	/* 4c. Explicit PrefillDecode sizes primary_ (prefill GPU) for 1 slot and secondary_ for max_batch_size. */
+	{
+		const HardwareProfile hw = make_mac64_r9700(true);
+		const ModelFootprint fp = make_dense(12u);
+		FitRequest req1;
+		req1.mode_explicit  = true;
+		req1.explicit_mode  = FitExecMode::PrefillDecode;
+		req1.has_first_gpu  = true;
+		req1.first_gpu      = FitGpuChoice::Hip;
+		req1.has_second_gpu = true;
+		req1.second_gpu     = FitGpuChoice::Metal;
+		req1.requested_context_len = 8192u;
+		req1.max_batch_size = 1u;
+		const FitPlan p1 = plan_model_fit(fp, hw, req1);
+		FitRequest req4 = req1;
+		req4.max_batch_size = 4u;
+		const FitPlan p4 = plan_model_fit(fp, hw, req4);
+		assert(p1.fits && p4.fits);
+		assert(p4.hip_bytes == p1.hip_bytes); /* prefill GPU stays single-slot */
+		assert(p4.metal_bytes > p1.metal_bytes); /* decode GPU scales with max_batch_size */
+	}
+
 	/* 4d. Same-GPU speculative plans one target copy plus the drafter bytes. */
 	{
 		const HardwareProfile hw = make_mac64_r9700(true);

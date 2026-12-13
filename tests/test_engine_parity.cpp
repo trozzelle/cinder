@@ -2794,13 +2794,13 @@ static void test_auto_placement_and_invalidation()
 			     std::to_string(sp_b1) + "/" + std::to_string(sp_b4) + "/" + std::to_string(sp_b8));
 		}
 
-		/* PrefillDecode forces 1 slot regardless of max_batch_size */
+		/* PrefillDecode now honors max_batch_size (multi-slot decode pool) */
 		EngineOptions ms_pd = ms_fwd;
 		ms_pd.mode           = ExecMode::PrefillDecode;
 		ms_pd.max_batch_size = 8u;
 		const uint32_t sp_pd = resolve_split_layer(g, big_cfg, ms_pd);
-		if (sp_pd != sp_b1)
-			fail("resolve_split_layer PrefillDecode should clamp slots to 1, got " + std::to_string(sp_pd));
+		if (sp_pd != sp_b8)
+			fail("resolve_split_layer PrefillDecode should honor max_batch_size, got " + std::to_string(sp_pd));
 
 		/* Reverse direction (Metal -> Hip): higher batch_size shrinks tail layers on HIP */
 		EngineOptions ms_rev = ms_fwd;

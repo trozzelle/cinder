@@ -4155,11 +4155,11 @@ void test_unified_prefill_decode_step_and_busy_guard(bool cpu_only)
 		opts.prefill_chunk      = 4u;
 		opts.temperature        = 0.0f;
 		opts.prefix_cache_slots = 4u; /* enabled in PrefillDecode; pd_min_prompt_tokens == 0 forces offload */
+		opts.max_batch_size     = 4u;
 
 		DualGpuEngine eng;
 		CHECK(eng.init(opts, &err) == 0, err.c_str());
-		CHECK(eng.max_batch_slots() == 1u, "PrefillDecode must clamp max_batch_slots to 1");
-
+		CHECK(eng.max_batch_slots() == 4u, "PrefillDecode must honor max_batch_size");
 		auto run_via_step = [&](const std::vector<int32_t> &prompt, RunStats &out_st) {
 			bool done = false;
 			int done_rc = -1;
@@ -5051,6 +5051,314 @@ void test_prefill_decode_prefix_cache_and_short_bypass()
 	std::printf("[PASS] test_prefill_decode_prefix_cache_and_short_bypass\n");
 }
 
+void test_prefill_decode_overlapped_async_preempt_and_cancel()
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 43434u));
+	std::string err;
+
+	auto run_ref = [&](const std::vector<int32_t> &p, uint32_t max_toks, RunStats &rs) {
+		EngineOptions ro{};
+		ro.mode = ExecMode::SingleCpu;
+		ro.model_path = tmp.path();
+		ro.context_len = 128u;
+		ro.prefill_chunk = 8u;
+		ro.temperature = 0.0f;
+		ro.prefix_cache_slots = 0u;
+		DualGpuEngine re;
+		CHECK(re.init(ro, &err) == 0, err.c_str());
+		CHECK(re.generate(p, max_toks, rs, nullptr, &err) == 0, err.c_str());
+	};
+
+	/* 1. True non-blocking overlap: slot 0 decodes on secondary_ while slot 1 is RemotePrefilling */
+	{
+		const std::vector<int32_t> p_dec  = {2, 3, 4, 5, 6, 7};
+		std::vector<int32_t> p_long(48u);
+		for (size_t i = 0; i < p_long.size(); i++)
+			p_long[i] = static_cast<int32_t>(3u + (i * 5u) % 24u);
+		RunStats ref_dec{}, ref_long{};
+		run_ref(p_dec, 12u, ref_dec);
+		run_ref(p_long, 6u, ref_long);
+
+		EngineOptions opts{};
+		opts.mode                 = ExecMode::PrefillDecode;
+		opts.model_path           = tmp.path();
+		opts.prefill_gpu          = GpuChoice::Cpu;
+		opts.decode_gpu           = GpuChoice::Cpu;
+		opts.context_len          = 128u;
+		opts.prefill_chunk        = 8u;
+		opts.max_batch_size       = 4u;
+		opts.temperature          = 0.0f;
+		opts.prefix_cache_slots   = 0u;
+		opts.pd_min_prompt_tokens = 0u;
+
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+
+		RunStats st_dec{}, st_long{};
+		bool done_dec = false, done_long = false;
+		int rc_dec = -1, rc_long = -1;
+		uint32_t dec_toks = 0u, long_toks = 0u;
+		uint32_t dec_advanced_during_remote_pf = 0u;
+		bool submitted_long = false;
+
+		BatchSubmitItem item_dec{};
+		item_dec.req.prompt_ids = p_dec;
+		item_dec.req.max_tokens = 12u;
+		item_dec.on_token = [&](int32_t, const std::string &) { dec_toks++; };
+		item_dec.on_done = [&](int rc, const RunStats &st, const std::string &e) {
+			rc_dec = rc; st_dec = st; if (rc != 0) err = e; done_dec = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(item_dec)) == 0, "submit dec");
+
+		for (uint32_t step = 0u; step < 512u && !(done_dec && done_long); step++) {
+			if (!submitted_long && dec_toks >= 1u) {
+				BatchSubmitItem item_long{};
+				item_long.req.prompt_ids = p_long;
+				item_long.req.max_tokens = 6u;
+				item_long.on_token = [&](int32_t, const std::string &) { long_toks++; };
+				item_long.on_done = [&](int rc, const RunStats &st, const std::string &e) {
+					rc_long = rc; st_long = st; if (rc != 0) err = e; done_long = true;
+				};
+				CHECK(eng.submit_batch_request(std::move(item_long)) == 0, "submit long");
+				submitted_long = true;
+			}
+			const uint32_t dec_before = dec_toks;
+			(void)eng.step_batch(&err);
+			if (submitted_long && long_toks == 0u && dec_toks > dec_before)
+				dec_advanced_during_remote_pf++;
+		}
+		CHECK(done_dec && rc_dec == 0, err.c_str());
+		CHECK(done_long && rc_long == 0, err.c_str());
+		CHECK(st_dec.generated_ids == ref_dec.generated_ids, "overlapped PD slot 0 parity");
+		CHECK(st_long.generated_ids == ref_long.generated_ids, "overlapped PD slot 1 parity");
+		CHECK(st_long.state_transfer_bytes > 0u, "overlapped PD slot 1 transferred state");
+		CHECK(dec_advanced_during_remote_pf > 0u, "slot 0 must decode while slot 1 is RemotePrefilling");
+		CHECK(eng.kv_pool_stats().pool.used_blocks == 0u, "overlapped PD released all KV blocks");
+	}
+
+	/* 2. Mid-prefill cancellation of slot 1 must not disrupt decoding slot 0, and ring recovers cleanly */
+	{
+		const std::vector<int32_t> p0 = {2, 3, 4, 5, 6};
+		std::vector<int32_t> p1(48u);
+		for (size_t i = 0; i < p1.size(); i++)
+			p1[i] = static_cast<int32_t>(4u + (i * 3u) % 22u);
+		const std::vector<int32_t> p2 = {8, 9, 10, 11, 12, 13, 14, 15, 16, 17};
+		RunStats ref0{}, ref2{};
+		run_ref(p0, 10u, ref0);
+		run_ref(p2, 5u, ref2);
+
+		EngineOptions opts{};
+		opts.mode = ExecMode::PrefillDecode;
+		opts.model_path = tmp.path();
+		opts.prefill_gpu = GpuChoice::Cpu;
+		opts.decode_gpu = GpuChoice::Cpu;
+		opts.context_len = 128u;
+		opts.prefill_chunk = 8u;
+		opts.max_batch_size = 4u;
+		opts.temperature = 0.0f;
+		opts.prefix_cache_slots = 0u;
+		opts.pd_min_prompt_tokens = 0u;
+
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+
+		std::atomic<bool> cancel_p1{false};
+		RunStats st0{}, st1{}, st2{};
+		bool d0 = false, d1 = false, d2 = false;
+		int rc0 = -1, rc1 = -1, rc2 = -1;
+		uint32_t toks0 = 0u;
+
+		BatchSubmitItem it0{};
+		it0.req.prompt_ids = p0;
+		it0.req.max_tokens = 10u;
+		it0.on_token = [&](int32_t, const std::string &) { toks0++; };
+		it0.on_done = [&](int rc, const RunStats &st, const std::string &e) {
+			rc0 = rc; st0 = st; if (rc != 0) err = e; d0 = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(it0)) == 0, "submit p0");
+		/* Advance p0 into Decoding */
+		for (uint32_t i = 0; i < 64u && toks0 == 0u; i++)
+			(void)eng.step_batch(&err);
+		CHECK(toks0 >= 1u, "p0 entered Decoding");
+
+		BatchSubmitItem it1{};
+		it1.req.prompt_ids = p1;
+		it1.req.max_tokens = 6u;
+		it1.req.cancel_flag = &cancel_p1;
+		it1.on_done = [&](int rc, const RunStats &st, const std::string &e) {
+			rc1 = rc; st1 = st; if (rc != 0) err = e; d1 = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(it1)) == 0, "submit p1");
+		/* Launch p1 RemotePrefilling on primary_, then immediately cancel it */
+		(void)eng.step_batch(&err);
+		cancel_p1.store(true, std::memory_order_release);
+
+		for (uint32_t i = 0; i < 512u && !(d0 && d1); i++)
+			(void)eng.step_batch(&err);
+		CHECK(d0 && rc0 == 0 && st0.generated_ids == ref0.generated_ids,
+		      "slot 0 unaffected by slot 1 mid-prefill cancel");
+		CHECK(d1 && rc1 == 0 && st1.cancelled, "slot 1 finished cleanly as cancelled");
+
+		/* Follow-up request p2 must succeed cleanly after mid-prefill cancellation */
+		BatchSubmitItem it2{};
+		it2.req.prompt_ids = p2;
+		it2.req.max_tokens = 5u;
+		it2.on_done = [&](int rc, const RunStats &st, const std::string &e) {
+			rc2 = rc; st2 = st; if (rc != 0) err = e; d2 = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(it2)) == 0, "submit p2");
+		for (uint32_t i = 0; i < 256u && !d2; i++)
+			(void)eng.step_batch(&err);
+		CHECK(d2 && rc2 == 0 && st2.generated_ids == ref2.generated_ids,
+		      "follow-up request after mid-prefill cancel matches SingleCpu");
+		CHECK(eng.kv_pool_stats().pool.used_blocks == 0u, "cancel recovery released all KV blocks");
+	}
+
+	/* 3. 4-slot concurrent PrefillDecode with tight KV pool -> secondary_ preemption + 100% parity */
+	{
+		ScopedTempFile tmp_q3(write_tiny_model(ArchKind::Qwen3, 1402u, 2u, 2u, false, 4u, 32u));
+		std::vector<std::vector<int32_t>> prompts(4u);
+		std::vector<RunStats> refs(4u);
+		for (uint32_t r = 0u; r < 4u; r++) {
+			prompts[r].resize(24u);
+			for (uint32_t i = 0u; i < 24u; i++)
+				prompts[r][i] = static_cast<int32_t>(3u + ((i * 7u + r * 11u + 1u) % 40u));
+			EngineOptions ro{};
+			ro.mode = ExecMode::SingleCpu;
+			ro.model_path = tmp_q3.path();
+			ro.context_len = 128u;
+			ro.prefill_chunk = 32u;
+			ro.temperature = 0.0f;
+			ro.prefix_cache_slots = 0u;
+			DualGpuEngine re;
+			CHECK(re.init(ro, &err) == 0, err.c_str());
+			CHECK(re.generate(prompts[r], 64u, refs[r], nullptr, &err) == 0, err.c_str());
+		}
+
+		EngineOptions opts{};
+		opts.mode                 = ExecMode::PrefillDecode;
+		opts.model_path           = tmp_q3.path();
+		opts.prefill_gpu          = GpuChoice::Cpu;
+		opts.decode_gpu           = GpuChoice::Cpu;
+		opts.context_len          = 128u;
+		opts.kv_pool_tokens       = 96u; /* 6 blocks total: 2 x (24+28) = 8 > 6 forces preemption mid-decode */
+		opts.prefill_chunk        = 16u;
+		opts.max_batch_size       = 4u;
+		opts.temperature          = 0.0f;
+		opts.prefix_cache_slots   = 0u;
+		opts.pd_min_prompt_tokens = 0u;
+
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+		std::vector<RunStats> got(4u);
+		std::vector<bool> done(4u, false);
+		std::vector<int> rcs(4u, -1);
+		for (uint32_t r = 0u; r < 4u; r++) {
+			BatchSubmitItem it{};
+			it.req.prompt_ids = prompts[r];
+			it.req.max_tokens = 64u;
+			it.on_done = [&, r](int rc, const RunStats &st, const std::string &e) {
+				rcs[r] = rc; got[r] = st; if (rc != 0) err = e; done[r] = true;
+			};
+			CHECK(eng.submit_batch_request(std::move(it)) == 0, "submit tight-pool PD");
+		}
+		for (uint32_t step = 0u; step < 2048u; step++) {
+			if (done[0] && done[1] && done[2] && done[3])
+				break;
+			(void)eng.step_batch(&err);
+		}
+		for (uint32_t r = 0u; r < 4u; r++) {
+			CHECK(done[r] && rcs[r] == 0, err.c_str());
+			CHECK(got[r].generated_ids == refs[r].generated_ids,
+			      "4-slot tight-pool PD preemption greedy parity");
+		}
+		CHECK(eng.kv_pool_stats().preemptions > 0u, "4-slot tight-pool PD must trigger preemption");
+		CHECK(eng.kv_pool_stats().pool.used_blocks == 0u, "4-slot PD released all KV blocks");
+	}
+
+	/* 4. Decoding slot hitting -ENOSPC while a cold (pos==0) RemotePrefilling slot holds KV blocks must
+	 *    preempt and resume rather than terminate early as length-limited; short-prompt bypass must
+	 *    record exactly 1 prefix-cache miss (not 2). */
+	{
+		ScopedTempFile tmp_q3(write_tiny_model(ArchKind::Qwen35, 1409u, 2u, 2u, false, 4u, 32u));
+		std::vector<int32_t> p_dec(15u), p_rem(64u);
+		for (size_t i = 0; i < p_dec.size(); i++)
+			p_dec[i] = static_cast<int32_t>(3u + (i * 3u) % 40u);
+		for (size_t i = 0; i < p_rem.size(); i++)
+			p_rem[i] = static_cast<int32_t>(5u + (i * 5u + 1u) % 40u);
+
+		EngineOptions ro{};
+		ro.mode = ExecMode::SingleCpu;
+		ro.model_path = tmp_q3.path();
+		ro.context_len = 128u;
+		ro.prefill_chunk = 32u;
+		ro.temperature = 0.0f;
+		ro.prefix_cache_slots = 0u;
+		DualGpuEngine re;
+		CHECK(re.init(ro, &err) == 0, err.c_str());
+		RunStats ref_dec{}, ref_rem{};
+		GenerateRequest rdec_req{};
+		rdec_req.prompt_ids = p_dec;
+		rdec_req.max_tokens = 48u;
+		rdec_req.logit_bias = {{1, -100.0f}}; /* prevent early EOS so decode crosses 3 block boundaries */
+		CHECK(re.generate(rdec_req, ref_dec, nullptr, &err) == 0, err.c_str());
+		CHECK(ref_dec.generated_ids.size() == 48u, "ref_dec must generate all 48 tokens");
+		CHECK(re.generate(p_rem, 4u, ref_rem, nullptr, &err) == 0, err.c_str());
+		EngineOptions opts{};
+		opts.mode                 = ExecMode::PrefillDecode;
+		opts.model_path           = tmp_q3.path();
+		opts.prefill_gpu          = GpuChoice::Cpu;
+		opts.decode_gpu           = GpuChoice::Cpu;
+		opts.context_len          = 128u;
+		opts.kv_pool_tokens       = 112u; /* 7 blocks: p_dec (1 blk) + p_rem (4 blks) + 2 headroom -> -ENOSPC at pos=48 */
+		opts.prefill_chunk        = 1u;
+		opts.max_batch_size       = 4u;
+		opts.temperature          = 0.0f;
+		opts.prefix_cache_slots   = 4u;
+		opts.prefix_cache_mb      = 32u;
+		opts.pd_min_prompt_tokens = 24u; /* p_dec (16 < 24) takes local bypass; p_rem (48 >= 24) remote */
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+
+		bool d0 = false, d1 = false;
+		int rc0 = -1, rc1 = -1;
+		uint32_t t0 = 0u;
+		RunStats st0{}, st1{};
+		BatchSubmitItem it0{};
+		it0.req.prompt_ids = p_dec;
+		it0.req.max_tokens = 48u;
+		it0.req.logit_bias = {{1, -100.0f}};
+		it0.on_token = [&](int32_t, const std::string &) { t0++; };
+		it0.on_done  = [&](int rc, const RunStats &st, const std::string &e) {
+			rc0 = rc; st0 = st; if (rc != 0) err = e; d0 = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(it0)) == 0, "submit p_dec");
+		for (uint32_t i = 0; i < 32u && t0 == 0u; i++)
+			(void)eng.step_batch(&err);
+		CHECK(t0 >= 1u, "p_dec entered Decoding via local bypass");
+		CHECK(eng.prefix_cache_stats().misses == 1u,
+		      "short-prompt local bypass must record exactly 1 prefix-cache miss");
+
+		BatchSubmitItem it1{};
+		it1.req.prompt_ids = p_rem;
+		it1.req.max_tokens = 4u;
+		it1.on_done = [&](int rc, const RunStats &st, const std::string &e) {
+			rc1 = rc; st1 = st; if (rc != 0) err = e; d1 = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(it1)) == 0, "submit p_rem");
+		for (uint32_t step = 0; step < 1024u && !(d0 && d1); step++)
+			(void)eng.step_batch(&err);
+		CHECK(d0 && rc0 == 0 && st0.generated_ids == ref_dec.generated_ids,
+		      "decoding slot alongside cold RemotePrefilling slot must preempt+resume without truncation");
+		CHECK(d1 && rc1 == 0 && st1.generated_ids == ref_rem.generated_ids,
+		      "remote prefilling slot completed with exact greedy parity");
+		CHECK(eng.kv_pool_stats().preemptions > 0u,
+		      "tight 2-slot decode + cold RemotePrefilling must trigger preemption");
+	}
+
+	std::printf("[PASS] test_prefill_decode_overlapped_async_preempt_and_cancel\n");
+}
+
 } /* namespace */
 
 int main()
@@ -5088,6 +5396,7 @@ int main()
 	test_batch_speculative_cow_rejected_draft_isolation(/*cpu_only=*/true);
 	test_unified_prefill_decode_step_and_busy_guard(/*cpu_only=*/true);
 	test_prefill_decode_prefix_cache_and_short_bypass();
+	test_prefill_decode_overlapped_async_preempt_and_cancel();
 	test_auto_prefill_chunk_engine_modes(/*cpu_only=*/true);
 	test_batch_swa_layersplit_and_prefill_decode(/*cpu_only=*/true);
 	test_batch_swa_prefix_cache_and_disk_store(/*cpu_only=*/true);
