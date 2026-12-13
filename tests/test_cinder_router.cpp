@@ -451,6 +451,41 @@ struct MockChildServer {
 			slow_hold_active.store(false);
 		}
 
+		const bool is_ollama_stream_path =
+			(target == "/api/chat" || target == "/api/generate");
+		const bool ollama_stream =
+			is_ollama_stream_path &&
+			!(parsed.find("stream") && parsed.find("stream")->is_bool() &&
+			  !parsed.find("stream")->as_bool(true));
+
+		if (ollama_stream) {
+			const std::string hdr = "HTTP/1.1 200 OK\r\n"
+						"Content-Type: application/x-ndjson\r\n"
+						"Transfer-Encoding: chunked\r\n"
+						"Connection: close\r\n\r\n";
+			if (!send_all(cfd, hdr.data(), hdr.size())) {
+				::close(cfd);
+				return;
+			}
+			auto send_chunk = [&](const std::string &payload) -> bool {
+				std::ostringstream ch;
+				ch << std::hex << payload.size() << "\r\n" << payload << "\r\n";
+				std::string s = ch.str();
+				return send_all(cfd, s.data(), s.size());
+			};
+			const std::string c1 = "{\"model\":\"" + model_id +
+			                       "\",\"message\":{\"role\":\"assistant\",\"content\":"
+			                       "\"hi\"},\"done\":false}\n";
+			const std::string c2 = "{\"model\":\"" + model_id +
+			                       "\",\"message\":{\"role\":\"assistant\",\"content\":"
+			                       "\"\"},\"done\":true,\"done_reason\":\"stop\"}\n";
+			(void)send_chunk(c1);
+			(void)send_chunk(c2);
+			(void)send_all(cfd, "0\r\n\r\n", 5u);
+			::close(cfd);
+			return;
+		}
+
 		if (stream) {
 			const std::string hdr =
 				"HTTP/1.1 200 OK\r\n"
@@ -1459,6 +1494,318 @@ bool test_round1_security_and_hardening()
 	return true;
 }
 
+bool test_extended_routes_ollama_and_profiles()
+{
+	MockCluster cluster;
+	RouterServerOptions opts;
+	opts.config = make_base_config("/mock/metal.gguf", "/mock/hip.gguf");
+	opts.api_key = "router-key";
+	opts.enable_daemon_telemetry = false;
+
+	/* Add a profile with extended samplers and thinking controls onto coder. */
+	RouterProfile precise;
+	precise.name = "precise";
+	precise.min_p = 0.05;
+	precise.typical_p = 0.95;
+	precise.repeat_penalty = 1.15;
+	precise.repeat_last_n = 128;
+	precise.thinking_token_budget = 512;
+	precise.reasoning_effort = "low";
+	precise.max_tokens = 200u;
+	precise.system_prompt = "Stay exact.";
+	opts.config.models[1].profiles.push_back(precise);
+
+	cluster.weight_bytes_by_path["/mock/metal.gguf"] = 3ull * kGiB;
+	cluster.weight_bytes_by_path["/mock/hip.gguf"] = 14ull * kGiB;
+
+	CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+	std::string err;
+	CHECK(srv.start(&err) == 0, ("start failed: " + err).c_str());
+	const uint16_t port = srv.bound_port();
+	const std::vector<std::pair<std::string, std::string>> auth = {
+		{"Authorization", "Bearer router-key"}};
+
+	/* 1. Enriched GET /v1/models exposes max_model_len, aliases, and profiles */
+	{
+		auto r = http_request(port, "GET", "/v1/models", "", auth);
+		CHECK(r.status == 200, "GET /v1/models must return 200");
+		JsonValue doc;
+		CHECK(json_parse(r.body, doc) == 0 && doc["data"].is_array(),
+		      "/v1/models JSON valid");
+		bool saw_coder = false;
+		for (auto &it : doc["data"].as_array()) {
+			if (it["id"].as_string() == "coder") {
+				saw_coder = true;
+				CHECK(it.find("max_model_len") != nullptr,
+				      "coder must have max_model_len");
+				CHECK(it.find("aliases") && it["aliases"].is_array() &&
+				              it["aliases"].as_array().size() == 1u,
+				      "coder must list aliases");
+				CHECK(it.find("profiles") && it["profiles"].is_array() &&
+				              it["profiles"].as_array().size() == 2u,
+				      "coder must list profiles");
+			}
+		}
+		CHECK(saw_coder, "coder must appear in /v1/models");
+	}
+
+	/* 2. Ollama native endpoints: /api/version, /api/tags (no wake), /api/ps (only loaded) */
+	{
+		auto unauth = http_request(port, "GET", "/api/tags");
+		CHECK(unauth.status == 401, "GET /api/tags without auth must return 401");
+		JsonValue uj;
+		CHECK(json_parse(unauth.body, uj) == 0 && uj.find("error") &&
+		              uj["error"].is_string(),
+		      "Ollama 401 must use flat {\"error\": ...} envelope");
+
+		auto ver = http_request(port, "GET", "/api/version", "", auth);
+		CHECK(ver.status == 200, "GET /api/version must return 200");
+		JsonValue vj;
+		CHECK(json_parse(ver.body, vj) == 0 && vj.find("version") &&
+		              vj["version"].is_string() && !vj["version"].as_string().empty(),
+		      "GET /api/version must return non-empty version string");
+
+		auto tags = http_request(port, "GET", "/api/tags", "", auth);
+		CHECK(tags.status == 200, "GET /api/tags must return 200");
+		JsonValue tj;
+		CHECK(json_parse(tags.body, tj) == 0 && tj["models"].is_array(),
+		      "/api/tags models array");
+		bool saw_helper = false, saw_coder_precise = false;
+		for (auto &m : tj["models"].as_array()) {
+			if (m["name"].as_string() == "helper")
+				saw_helper = true;
+			if (m["name"].as_string() == "coder:precise")
+				saw_coder_precise = true;
+		}
+		CHECK(saw_helper && saw_coder_precise,
+		      "/api/tags must include configured models and profiles");
+		CHECK(cluster.child_for("coder") == nullptr,
+		      "GET /api/tags must not wake dormant children");
+
+		auto ps = http_request(port, "GET", "/api/ps", "", auth);
+		CHECK(ps.status == 200, "GET /api/ps must return 200");
+		JsonValue pj;
+		CHECK(json_parse(ps.body, pj) == 0 && pj["models"].is_array() &&
+		              pj["models"].as_array().size() == 1u,
+		      "GET /api/ps must report only the 1 pinned loaded child");
+		JsonValue &pm = pj["models"].as_array()[0];
+		CHECK(pm["name"].as_string() == "helper", "ps entry name must be helper");
+		CHECK(pm["size_vram"].as_int() > 0, "ps entry must report positive size_vram");
+		CHECK(pm["context_length"].as_int() > 0, "ps entry must report context_length");
+		CHECK(pm["mode"].as_string() == "single-metal", "ps entry must report device mode");
+	}
+
+	/* 3. POST /v1/messages/count_tokens: Anthropic error envelope + profile overlay */
+	{
+		auto bad = http_request(port, "POST", "/v1/messages/count_tokens",
+		                        "{\"model\":\"missing\",\"messages\":[{\"role\":\"user\","
+		                        "\"content\":\"hi\"}]}",
+		                        auth);
+		CHECK(bad.status == 404, "unknown model on count_tokens must return 404");
+		JsonValue bj;
+		CHECK(json_parse(bad.body, bj) == 0 && bj["type"].as_string() == "error" &&
+		              bj["error"]["type"].as_string() == "not_found_error",
+		      "count_tokens must return Anthropic error envelope");
+
+		auto ok = http_request(port, "POST", "/v1/messages/count_tokens",
+		                       "{\"model\":\"coder:precise\",\"messages\":[{\"role\":"
+		                       "\"user\",\"content\":\"hi\"}]}",
+		                       auth);
+		CHECK(ok.status == 200, "count_tokens with profile must return 200");
+		auto child = cluster.child_for("coder");
+		CHECK(child != nullptr, "coder child spawned");
+		JsonValue fwd;
+		CHECK(json_parse(child->last_body, fwd) == 0, "forwarded count_tokens JSON valid");
+		CHECK(fwd["model"].as_string() == "coder",
+		      "count_tokens canonical model rewritten");
+		CHECK(fwd["system"].as_string() == "Stay exact.",
+		      "count_tokens system prompt overlaid");
+		CHECK(fwd["thinking"]["type"].as_string() == "enabled" &&
+		              fwd["thinking"]["budget_tokens"].as_int() == 512,
+		      "count_tokens thinking budget overlaid");
+	}
+
+	/* 4. POST /tokenize & /detokenize: explicit model vs omitted model fallback */
+	{
+		/* Both helper and coder are now loaded -> omitting model must fail 400. */
+		auto ambig =
+			http_request(port, "POST", "/tokenize", "{\"content\":\"hello\"}", auth);
+		CHECK(ambig.status == 400, "omitted model with 2 loaded models must return 400");
+
+		/* Explicit model routes cleanly. */
+		auto tok = http_request(port, "POST", "/tokenize",
+		                        "{\"model\":\"default\",\"content\":\"hello\"}", auth);
+		CHECK(tok.status == 200, "/tokenize with alias must return 200");
+		auto child = cluster.child_for("coder");
+		CHECK(child->last_path == "/tokenize", "child received /tokenize");
+
+		auto detok = http_request(port, "POST", "/detokenize",
+		                          "{\"model\":\"small\",\"tokens\":[1,2,3]}", auth);
+		CHECK(detok.status == 200, "/detokenize with alias must return 200");
+		auto helper = cluster.child_for("helper");
+		CHECK(helper->last_path == "/detokenize", "helper child received /detokenize");
+
+		/* Unload coder so exactly 1 model (helper) is loaded -> omitted model routes to helper. */
+		auto unl = http_request(port, "POST", "/v1/models/unload", "{\"model\":\"coder\"}",
+		                        auth);
+		CHECK(unl.status == 200, "unload coder succeeds");
+		auto tok_default =
+			http_request(port, "POST", "/tokenize", "{\"content\":\"solo\"}", auth);
+		CHECK(tok_default.status == 200,
+		      "/tokenize with omitted model routes to sole loaded child");
+		CHECK(helper->last_path == "/tokenize", "sole loaded helper received /tokenize");
+	}
+
+	/* 5. Ollama forwarded routes: /api/chat (NDJSON + profile), /api/generate, /api/embed, /api/embeddings, /api/show */
+	{
+		/* Ollama 400/404 error envelope */
+		auto no_model = http_request(port, "POST", "/api/chat", "{\"messages\":[]}", auth);
+		CHECK(no_model.status == 400, "missing model on /api/chat must return 400");
+		JsonValue nmj;
+		CHECK(json_parse(no_model.body, nmj) == 0 && nmj.find("error") &&
+		              nmj["error"].is_string(),
+		      "Ollama 400 uses flat {\"error\": ...}");
+
+		auto missing = http_request(
+			port, "POST", "/api/generate",
+			"{\"model\":\"ghost\",\"prompt\":\"hi\",\"stream\":false}", auth);
+		CHECK(missing.status == 404, "unknown model on /api/generate must return 404");
+		JsonValue mj;
+		CHECK(json_parse(missing.body, mj) == 0 && mj.find("error") &&
+		              mj["error"].is_string(),
+		      "Ollama 404 uses flat {\"error\": ...}");
+
+		/* Streaming NDJSON /api/chat with <model>:<profile> overlay and model rewrite on every NDJSON line */
+		auto chat = http_request(port, "POST", "/api/chat",
+		                         "{\"model\":\"coder:precise\",\"messages\":[{\"role\":"
+		                         "\"user\",\"content\":\"hi\"}]}",
+		                         auth);
+		CHECK(chat.status == 200, "streaming /api/chat must return 200");
+		CHECK(chat.headers["content-type"].find("application/x-ndjson") !=
+		              std::string::npos,
+		      "/api/chat must preserve application/x-ndjson content-type");
+		auto child = cluster.child_for("coder");
+		CHECK(child != nullptr, "coder spawned for /api/chat");
+		{
+			JsonValue fwd;
+			CHECK(json_parse(child->last_body, fwd) == 0,
+			      "forwarded /api/chat JSON valid");
+			CHECK(fwd["model"].as_string() == "coder", "canonical model sent to child");
+			CHECK(fwd["options"]["min_p"].as_double() == 0.05,
+			      "options.min_p overlaid");
+			CHECK(fwd["options"]["typical_p"].as_double() == 0.95,
+			      "options.typical_p overlaid");
+			CHECK(fwd["options"]["repeat_penalty"].as_double() == 1.15,
+			      "options.repeat_penalty overlaid");
+			CHECK(fwd["options"]["repeat_last_n"].as_int() == 128,
+			      "options.repeat_last_n overlaid");
+			CHECK(fwd["options"]["num_predict"].as_int() == 200,
+			      "options.num_predict overlaid");
+			CHECK(fwd["think"].as_string() == "low", "think effort overlaid");
+			CHECK(fwd["messages"].as_array()[0]["role"].as_string() == "system" &&
+			              fwd["messages"].as_array()[0]["content"].as_string() ==
+			                      "Stay exact.",
+			      "OllamaChat system prompt overlaid");
+		}
+		/* Verify every NDJSON line has model rewritten back to coder:precise */
+		std::istringstream nss(chat.body);
+		std::string nline;
+		int nlines = 0;
+		while (std::getline(nss, nline)) {
+			if (nline.empty())
+				continue;
+			JsonValue lj;
+			CHECK(json_parse(nline, lj) == 0 &&
+			              lj["model"].as_string() == "coder:precise",
+			      "NDJSON line model must be rewritten to requested profile name");
+			++nlines;
+		}
+		CHECK(nlines == 2, "expected 2 NDJSON lines from mock child");
+
+		/* Non-streaming /api/generate with <model>:<profile> */
+		auto gen = http_request(
+			port, "POST", "/api/generate",
+			"{\"model\":\"default:precise\",\"prompt\":\"hello\",\"stream\":false}",
+			auth);
+		CHECK(gen.status == 200, "non-streaming /api/generate must return 200");
+		{
+			JsonValue gj;
+			CHECK(json_parse(gen.body, gj) == 0 &&
+			              gj["model"].as_string() == "default:precise",
+			      "/api/generate response model restored to default:precise");
+			JsonValue fwd;
+			CHECK(json_parse(child->last_body, fwd) == 0,
+			      "forwarded /api/generate JSON valid");
+			CHECK(fwd["system"].as_string() == "Stay exact.",
+			      "/api/generate system overlaid");
+			CHECK(fwd["options"]["min_p"].as_double() == 0.05,
+			      "/api/generate options overlaid");
+		}
+
+		/* /api/embed and /api/embeddings forward without injecting profile options */
+		auto emb = http_request(port, "POST", "/api/embed",
+		                        "{\"model\":\"coder:precise\",\"input\":\"abc\"}", auth);
+		CHECK(emb.status == 200, "/api/embed must return 200");
+		{
+			JsonValue fwd;
+			CHECK(json_parse(child->last_body, fwd) == 0 &&
+			              fwd["model"].as_string() == "coder" &&
+			              fwd.find("options") == nullptr &&
+			              fwd.find("system") == nullptr,
+			      "/api/embed must rewrite model without injecting profile overlay");
+		}
+
+		auto emb_legacy = http_request(port, "POST", "/api/embeddings",
+		                               "{\"model\":\"default\",\"prompt\":\"abc\"}", auth);
+		CHECK(emb_legacy.status == 200, "/api/embeddings must return 200");
+
+		/* /api/show supports both "model" and legacy "name" */
+		auto show1 =
+			http_request(port, "POST", "/api/show", "{\"model\":\"default\"}", auth);
+		CHECK(show1.status == 200, "/api/show with model must return 200");
+		auto show2 =
+			http_request(port, "POST", "/api/show", "{\"name\":\"default\"}", auth);
+		CHECK(show2.status == 200, "/api/show with legacy name must return 200");
+		{
+			JsonValue fwd;
+			CHECK(json_parse(child->last_body, fwd) == 0 &&
+			              fwd["name"].as_string() == "coder",
+			      "/api/show legacy name rewritten to canonical id");
+		}
+
+		/* GET /api/ps now lists both loaded children */
+		auto ps2 = http_request(port, "GET", "/api/ps", "", auth);
+		CHECK(ps2.status == 200, "GET /api/ps after load must return 200");
+		JsonValue pj2;
+		CHECK(json_parse(ps2.body, pj2) == 0 && pj2["models"].as_array().size() == 2u,
+		      "GET /api/ps must list both loaded models");
+	}
+
+	/* 6. OpenAI chat overlay with extended sampler & thinking fields */
+	{
+		auto r = http_request(port, "POST", "/v1/chat/completions",
+		                      "{\"model\":\"coder:precise\",\"min_p\":0.15,\"messages\":[{"
+		                      "\"role\":\"user\",\"content\":\"hi\"}]}",
+		                      auth);
+		CHECK(r.status == 200, "OpenAI chat with precise profile must return 200");
+		auto child = cluster.child_for("coder");
+		JsonValue fwd;
+		CHECK(json_parse(child->last_body, fwd) == 0, "forwarded OpenAI chat JSON valid");
+		CHECK(fwd["min_p"].as_double() == 0.15, "client min_p must not be overwritten");
+		CHECK(fwd["typical_p"].as_double() == 0.95, "profile typical_p applied");
+		CHECK(fwd["repeat_penalty"].as_double() == 1.15, "profile repeat_penalty applied");
+		CHECK(fwd["repeat_last_n"].as_int() == 128, "profile repeat_last_n applied");
+		CHECK(fwd["thinking_token_budget"].as_int() == 512,
+		      "profile thinking_token_budget applied");
+		CHECK(fwd["reasoning_effort"].as_string() == "low",
+		      "profile reasoning_effort applied");
+	}
+
+	srv.stop();
+	std::printf("[PASS] test_extended_routes_ollama_and_profiles\n");
+	return true;
+}
+
 } /* namespace */
 
 int main()
@@ -1474,6 +1821,7 @@ int main()
 	(void)test_router_cli_arg_parsing();
 	(void)test_service_install_router_plist();
 	(void)test_round1_security_and_hardening();
+	(void)test_extended_routes_ollama_and_profiles();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_cinder_router: %d failure(s)\n", g_failures);

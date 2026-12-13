@@ -7,7 +7,7 @@
 
 **Local LLM inference for Apple Silicon and Thunderbolt 5 AMD eGPUs on macOS, with SIP enabled.**
 
-Cinder is a native C++20/Metal/HIP inference engine for macOS. It runs models directly on Apple Silicon with Metal 4 (no Python, MLX, or eGPU required), or pairs your Mac with an AMD Radeon AI PRO R9700 over Thunderbolt 5 via [`macrdna`](https://github.com/trozzelle/macrdna) so System Integrity Protection stays enabled. Models can run on either GPU or split across both over zero-copy shared memory, served through OpenAI and Anthropic APIs with built-in mechanistic interpretability.
+Cinder is a native C++20/Metal/HIP inference engine for macOS. It runs models directly on Apple Silicon with Metal 4 (no Python, MLX, or eGPU required), or pairs your Mac with an AMD Radeon AI PRO R9700 over Thunderbolt 5 via [`macrdna`](https://github.com/trozzelle/macrdna) so System Integrity Protection stays enabled. Models can run on either GPU or split across both over zero-copy shared memory, served through OpenAI, Anthropic, and Ollama APIs with built-in mechanistic interpretability.
 
 [Quick start](#quick-start) · [Use the API](#use-the-api) · [Dual-GPU and eGPU](#dual-gpu-and-amd-r9700-egpu) · [Models and formats](#models-and-formats) · [Settings](#settings) · [Documentation](#documentation)
 
@@ -93,7 +93,7 @@ cinder serve --router --port 18080
 
 ## Use the API
 
-`cinder serve` exposes OpenAI Chat Completions (`/v1/chat/completions`), Completions (`/v1/completions`), Embeddings (`/v1/embeddings`), Responses (`/v1/responses`), Models (`/v1/models`), and Anthropic Messages (`/v1/messages`), plus `/health`, `/v1/status`, and Prometheus `/metrics`.
+`cinder serve` exposes OpenAI Chat Completions (`/v1/chat/completions`), Completions (`/v1/completions`), Embeddings (`/v1/embeddings`), Responses (`/v1/responses`), Models (`/v1/models`), Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`), Ollama (`/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/ps`, `/api/show`, `/api/version`), tokenizer utilities (`/tokenize`, `/detokenize`), plus `/health`, `/v1/status`, and Prometheus `/metrics`.
 
 ```sh
 curl http://127.0.0.1:18080/v1/chat/completions \
@@ -103,7 +103,7 @@ curl http://127.0.0.1:18080/v1/chat/completions \
   }'
 ```
 
-Point any OpenAI- or Anthropic-compatible client or coding agent at `http://127.0.0.1:18080`. The server supports streaming, `<think>` reasoning extraction, continuous batching (up to 16 slots), paged quantized KV cache with Copy-on-Write prefix sharing, and grammar-constrained tool calling and JSON Schema structured outputs.
+Point any OpenAI-, Anthropic-, or Ollama-compatible client or coding agent at `http://127.0.0.1:18080`. The server supports SSE and NDJSON streaming with prefill keep-alives, `<think>` reasoning extraction with enforced token budgets, extended samplers (`min_p`, `typical_p`, `repeat_penalty`, `XTC`, `DRY`), continuous batching (up to 16 slots), paged quantized KV cache with Copy-on-Write prefix sharing, and grammar-constrained tool calling and JSON Schema structured outputs.
 
 The server listens on localhost without authentication by default. For LAN access, set `CINDER_API_KEY` (or `--api-key`) and configure `--cors-origin` as needed. See [docs/SERVER.md](docs/SERVER.md) for endpoints, auth/CORS, schema limits, and `llama-swap` configuration.
 

@@ -46,10 +46,16 @@ struct RouterProfile {
 	std::optional<double>   temperature;
 	std::optional<double>   top_p;
 	std::optional<uint32_t> top_k;
+	std::optional<double> min_p;
+	std::optional<double> typical_p;
+	std::optional<double> repeat_penalty;
+	std::optional<int32_t> repeat_last_n;
 	std::optional<uint32_t> max_tokens;
 	std::optional<double>   presence_penalty;
 	std::optional<double>   frequency_penalty;
-	std::string             system_prompt; /* empty = none */
+	std::optional<int32_t> thinking_token_budget;
+	std::string reasoning_effort; /* "" = unset; none | minimal | low | medium | high */
+	std::string system_prompt;    /* empty = none */
 };
 
 struct RouterModelConfig {
@@ -168,23 +174,31 @@ bool resolve_router_model_name(const RouterConfig &cfg,
 /* The request schema apply_profile_overlay() edits. */
 enum class ProfileApiDialect : uint8_t {
 	OpenAiChat,        /* POST /v1/chat/completions and /v1/completions */
-	AnthropicMessages, /* POST /v1/messages */
+	AnthropicMessages, /* POST /v1/messages and /v1/messages/count_tokens */
 	OpenAiResponses,   /* POST /v1/responses */
+	OllamaChat,        /* POST /api/chat */
+	OllamaGenerate,    /* POST /api/generate */
 };
 
 /*
  * Apply `profile` to a client request body and point "model" at the canonical id. Fields the
  * client already sent (non-null) are never overwritten.
- *   OpenAiChat: temperature, top_p, top_k, presence / frequency penalty, max_tokens (skipped when
- *     max_completion_tokens is present), chat_template_kwargs.enable_thinking, and `system_prompt`
- *     placed before the content of the leading "system" / "developer" message of `messages` (or
- *     as a new first "system" message).
- *   AnthropicMessages: temperature, top_p, top_k, max_tokens, `thinking` =
- *     {"type":"enabled"|"disabled"} from enable_thinking, and `system_prompt` prepended to the
- *     top-level `system` (string or text blocks).
- *   OpenAiResponses: temperature, top_p, max_output_tokens (from max_tokens), reasoning.effort =
- *     "none" (enable_thinking = false) or "medium" (enable_thinking = true), and `system_prompt`
- *     prepended to `instructions`.
+ *   OpenAiChat: temperature, top_p, top_k, min_p, typical_p, repeat_penalty, repeat_last_n,
+ *     presence / frequency penalty, max_tokens (skipped when max_completion_tokens is present),
+ *     thinking_token_budget, reasoning_effort, chat_template_kwargs.enable_thinking, and
+ *     `system_prompt` placed before the content of the leading "system" / "developer" message of
+ *     `messages` (or as a new first "system" message).
+ *   AnthropicMessages: temperature, top_p, top_k, min_p, repeat_penalty, max_tokens, `thinking`
+ *     (enabled / disabled and budget_tokens from enable_thinking, reasoning_effort, or
+ *     thinking_token_budget), and `system_prompt` prepended to the top-level `system` (string or
+ *     text blocks).
+ *   OpenAiResponses: temperature, top_p, min_p, typical_p, repeat_penalty, repeat_last_n,
+ *     max_output_tokens (from max_tokens), reasoning.effort (from reasoning_effort or
+ *     enable_thinking), and `system_prompt` prepended to `instructions`.
+ *   OllamaChat / OllamaGenerate: sampler fields and max_tokens (-> num_predict) under `options`,
+ *     `think` from reasoning_effort or enable_thinking, and `system_prompt` prepended to the
+ *     leading `messages` system turn (OllamaChat) or top-level `system` when `raw` is not true
+ *     (OllamaGenerate).
  * A body that is not a JSON object is left untouched.
  */
 void apply_profile_overlay(const RouterProfile &profile,

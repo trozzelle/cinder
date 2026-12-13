@@ -1,6 +1,6 @@
 # HTTP & SSE Server Reference (`cinder serve`)
 
-`cinder serve` (running `cinder-serve`) exposes an OpenAI- and Anthropic-compatible HTTP/SSE server with continuous batching, paged KV caching, grammar-constrained tool calling and structured outputs, and optional API key authentication.
+`cinder serve` (running `cinder-serve`) exposes an OpenAI-, Anthropic-, and Ollama-compatible HTTP/SSE/NDJSON server with continuous batching, paged KV caching, grammar-constrained tool calling and structured outputs, extended samplers, enforced thinking token budgets, and optional API key authentication.
 
 ## Starting the Server
 
@@ -49,6 +49,13 @@ Common server flags:
 | `--cache-history-spacing <N>` | `512` | Minimum token spacing for retaining superseded checkpoints of a conversation on SSD (`0` keeps all). |
 | `--reasoning-format <fmt>` | `auto` | `<think>` reasoning parser (`auto`, `deepseek`, `none`). |
 | `--default-enable-thinking <bool>` | `true` | Default thinking toggle when omitted by client. |
+| `--thinking-token-budget <N>` | `-1` (unlimited) | Default cap on tokens inside `<think>…</think>`; forces the closing `</think>` sequence once exhausted. |
+| `--strict-thinking` | off | Forbid unsolicited `<think>` blocks when thinking is disabled. |
+| `--min-p <float>` | `0.0` (off) | Min-p probability filter relative to the top token (`[0.0, 1.0]`). |
+| `--typical-p <float>` | `1.0` (off) | Locally typical sampling threshold (`(0.0, 1.0]`). |
+| `--repeat-penalty <float>` | `1.0` (off) | Repetition penalty over the recent `--repeat-last-n` window (`(0.0, 10.0]`; default window `64`, `-1` up to `4096`). |
+| `--xtc-probability <float>` | `0.0` (off) | XTC sampler activation probability (`[0.0, 1.0]`), paired with `--xtc-threshold` (default `0.1`, `[0.0, 0.5]`). |
+| `--dry-multiplier <float>` | `0.0` (off) | DRY repetition penalty multiplier (`[0.0, 10.0]`), tuned with `--dry-base` (`1.75`), `--dry-allowed-length` (`2`), `--dry-penalty-last-n` (`-1`), and repeatable `--dry-sequence-breaker`. |
 
 Run `cinder serve --help` for the complete flag list.
 
@@ -68,21 +75,34 @@ With `--prefix-cache-disk-mb <M>` greater than `0`, prefix snapshots survive pro
 | Endpoint | Description |
 | --- | --- |
 | `GET /health` | Returns `503` while loading, `200` (`"status":"ok"`) once ready, or `200` (`"status":"dormant"`) after idle memory release (always public). |
-| `GET /v1/models` | OpenAI model listing. |
-| `POST /v1/chat/completions` | Streaming SSE and non-streaming chat completions (`<think>` → `reasoning_content`, `stream_options.include_usage`, `chat_template_kwargs`, `frequency_penalty`, `presence_penalty`, `logit_bias`, `logprobs`/`top_logprobs`, tool calling, structured outputs). |
-| `POST /v1/completions` | Text completions (`frequency_penalty`, `presence_penalty`, `logit_bias`, integer `logprobs`). |
+| `GET /v1/models` | OpenAI model listing with `context_length`, `max_model_len`, `architecture`, and `reasoning` capability metadata (plus router placement, `aliases`, and `profiles` in `--router` mode). |
+| `POST /v1/chat/completions` | Streaming SSE and non-streaming chat completions (`<think>` → `reasoning_content`, `stream_options.include_usage`, `chat_template_kwargs`, `min_p`, `typical_p`, `repeat_penalty`, `repeat_last_n`, `xtc_*`, `dry_*`, `frequency_penalty`, `presence_penalty`, `logit_bias`, `logprobs`/`top_logprobs`, `thinking_token_budget`, `reasoning_effort`, `return_progress`, periodic `: keep-alive` SSE comments during long prefills, tool calling, structured outputs). |
+| `POST /v1/completions` | Text completions (extended samplers, `frequency_penalty`, `presence_penalty`, `logit_bias`, integer `logprobs`, `return_progress`). |
 | `POST /v1/embeddings` | Single or batched (up to 64) string or token-ID embeddings across all backends and execution modes (`mean`/`last` pooling, optional Matryoshka `dimensions`, `float`/`base64` encoding). |
-| `POST /v1/messages` | Anthropic Messages API adapter (streaming SSE and non-streaming, thinking blocks, tool definitions and `tool_use`/`tool_result` mapping). |
-| `POST /v1/responses` | Stateless OpenAI Responses API adapter (streaming SSE and non-streaming, `instructions`, multi-item `input` with `reasoning` and `function_call`/`function_call_output`, function tools, structured outputs; `previous_response_id` is not stored). |
-| `GET /v1/status` | Runtime status including `cinder.batch`, `cinder.kv_pool`, `cinder.chat_template_source`, and `cinder.tool_call_parser`. |
-| `POST /v1/memory/release` | Releases loaded model memory into `dormant` state when idle (API-key gated; returns `409` while requests are active). |
-| `GET /metrics` | Prometheus metrics (`cinder_serve_batch_size`, `cinder_serve_kv_blocks_*`, `cinder_serve_kv_shared_hits_total`, `cinder_serve_kv_preemptions_total`, `cinder_serve_constrained_requests_total`, `cinder_serve_tool_calls_total`, and more). |
-| `/scope/api/*` | Loopback-only Cinder Scope interpretability API (see [docs/SCOPE.md](SCOPE.md)). |
-
+| `POST /v1/messages` | Anthropic Messages API adapter (streaming SSE with `event: ping` prefill keep-alives and non-streaming, `thinking.budget_tokens`, `cache_control` validation with `cache_creation_input_tokens` / `cache_read_input_tokens`, `min_p`, `repeat_penalty`, tool definitions and `tool_use`/`tool_result` mapping). |
+| `POST /v1/messages/count_tokens` | Anthropic exact prompt token count (`{"input_tokens": N}`) using the same chat template, tool declarations, and thinking mode as `POST /v1/messages` without running inference. |
+| `POST /v1/responses` | Stateless OpenAI Responses API adapter (streaming SSE and non-streaming, `instructions`, multi-item `input` with `reasoning` and `function_call`/`function_call_output`, `reasoning.effort` thinking budgets, extended samplers, function tools, structured outputs; `previous_response_id` is not stored). |
+| `POST /tokenize` | Encode text (`content` or `prompt`, optional `add_special`, `with_pieces`) into token IDs, count, and optional decoded pieces using the active tokenizer. |
+| `POST /detokenize` | Decode an array of `tokens` back into UTF-8 `content`. |
+| `POST /api/chat`, `/api/generate` | Native Ollama-compatible chat and completion endpoints with NDJSON streaming (`application/x-ndjson`, `stream: true` by default), `options` sampler mapping, `think` (`bool` or `low`/`medium`/`high`), `format` (`"json"` or JSON Schema), and chat `tools`. |
+| `POST /api/embed`, `/api/embeddings` | Native Ollama-compatible single/batch (`input`) and legacy single (`prompt`) embedding endpoints. |
+| `GET /api/tags`, `GET /api/ps`, `GET /api/version`, `POST /api/show` | Native Ollama-compatible model catalog, resident VRAM/context status, server version, and model template/metadata inspection. |
+| `GET /v1/status` | Runtime status including `cinder.batch`, `cinder.kv_pool`, `cinder.chat_template_source`, and `cinder.tool_call_parser`, plus prefix cache hit/miss and SSD write counters. |
+| `POST /v1/memory/release` | Immediately unload weights into `dormant` state when idle (returns `409` if requests are active). |
+| `GET /metrics` | Prometheus text exposition metrics (queue depth, batch utilization, KV pool usage, prefix cache RAM/SSD counters). |
+| `GET /scope/*` | Cinder Scope interpretability UI and `/scope/api/*` endpoints (loopback only, never cross-origin). |
 ## Authentication & Browser-Origin Security
 
 - **API keys:** When `CINDER_API_KEY` or `--api-key` is configured, all `/v1/*` endpoints and `/metrics` require a matching key via `Authorization: Bearer <key>` or `X-Api-Key: <key>` (checked in constant time). `GET /health` and CORS `OPTIONS` preflights remain accessible without a key.
 - **CORS & DNS rebinding:** Wildcard CORS is off by default. Loopback listeners only allow loopback browser origins unless `--cors-origin` is set, reject non-loopback `Host` headers, block cross-origin/cross-site browser `POST` requests without explicit CORS opt-in, and reject duplicate `Host`, `Origin`, or `Sec-Fetch-Site` headers (`400 Bad Request`). See [SECURITY.md](../SECURITY.md).
+
+
+## Samplers, Thinking Budgets & Ollama Compatibility
+
+- **Sampler pipeline:** Penalties (`repeat_penalty`, `frequency_penalty`, `presence_penalty`, `DRY`) and `logit_bias` apply first, followed by grammar / thinking-budget token masking (forbidden tokens are never unmasked), logprob capture, and probability filters (`top_k`, `typical_p`, `top_p`, `min_p`, `XTC`, temperature). Per-request fields override CLI defaults; `min_p: 0`, `typical_p: 1`, `repeat_penalty: 1`, `xtc_probability: 0`, and `dry_multiplier: 0` disable each stage.
+- **Thinking token budgets & `reasoning_effort`:** Enforce a hard token budget inside `<think>…</think>` via `thinking_token_budget` (OpenAI), `thinking.budget_tokens` (Anthropic), or symbolic `reasoning_effort` / `reasoning.effort` tiers (`none`: off + strict, `minimal`: `256`, `low`: `1024`, `medium`: `4096`, `high`: `16384`). Once the budget is exhausted, decoding forces the tokenizer's `</think>` closing sequence and composes cleanly with JSON Schema / tool-call grammars and speculative rollback.
+- **Prefill progress & SSE keep-alives:** Streaming requests emit periodic keep-alive frames every 5 seconds while queued or prefilling (`: keep-alive` comments on OpenAI / Responses; `event: ping` on Anthropic) so reverse proxies and SDKs do not time out on long prompts. Set `return_progress: true` on streamed `/v1/chat/completions` or `/v1/completions` requests to receive `prompt_progress` chunks (`total`, `cache`, `processed`, `time_ms`) as prefill chunks complete.
+- **Ollama API (`/api/*`):** Clients such as Open WebUI, Continue, and Ollama SDKs can point directly at `http://127.0.0.1:18080`. All `/api/*` routes enforce the same `--api-key` and CORS / DNS-rebinding policy as `/v1/*`, return `{"error": "..."}` error envelopes, and cancel queued/prefilling generations promptly when a streaming client disconnects.
 
 ## Chat Templates (Jinja2)
 
@@ -170,21 +190,27 @@ kv_type = "q8_0"
 [models.profiles.fast]
 enable_thinking = false
 temperature = 0.2
+min_p = 0.05
 max_tokens = 1024
 
 [models.profiles.deep]
 enable_thinking = true
+reasoning_effort = "high"
+thinking_token_budget = 8192
+repeat_penalty = 1.05
+repeat_last_n = 128
 temperature = 0.6
 ```
 
-Requests targeting `coder:fast` or `qwen-coder:fast` route to the already-loaded `coder` child and overlay omitted sampling/thinking fields without reloading weights.
+Requests targeting `coder:fast` or `qwen-coder:fast` route to the already-loaded `coder` child and overlay omitted sampling/thinking fields (`temperature`, `top_p`, `top_k`, `min_p`, `typical_p`, `repeat_penalty`, `repeat_last_n`, `presence_penalty`, `frequency_penalty`, `max_tokens`, `enable_thinking`, `thinking_token_budget`, `reasoning_effort`, and `system_prompt`) across OpenAI, Anthropic, Responses, and Ollama payloads without reloading weights.
 
 Router models accept `draft_mode = "external"` or `"mtp"`; DFlash2 (`--draft-mode dflash2`) is not supported in `router.toml` yet, so run it with a standalone `cinder serve`. Set the drafter with the `draft_mode`, `draft_model` and `mtp_model` keys: `extra_args` cannot carry `--draft-mode`, `--draft-model`, `--mtp-model` or `--dflash2-model`. Speculative placement (`--draft-gpu`, `--target-gpu`) still goes through `extra_args`.
 
 ### Router Endpoints & Lifecycle
 
-- **OpenAI / Anthropic proxy:** `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/messages`, `POST /v1/responses` (transparent SSE streaming with client-disconnect cancellation, automatic lazy load, and per-device LRU eviction of idle unpinned models).
-- **Model catalog:** `GET /v1/models` lists configured models, aliases, and `<id>:<profile>` / `<alias>:<profile>` virtual entries.
+- **OpenAI / Anthropic / utility proxy:** `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1/responses`, `POST /tokenize`, and `POST /detokenize` (transparent SSE streaming with client-disconnect cancellation, automatic lazy load, and per-device LRU eviction of idle unpinned models). For `/tokenize` and `/detokenize`, `model` may be omitted when exactly one model is currently loaded or configured.
+- **Ollama proxy & aggregation:** `POST /api/chat`, `POST /api/generate`, `POST /api/embed`, `POST /api/embeddings`, and `POST /api/show` (accepting `model` or legacy `name`) forward to the target child with incremental NDJSON streaming and `<model>:<profile>` overlays. `GET /api/version`, `GET /api/tags` (all configured and cache-discovered models without waking dormant children), and `GET /api/ps` (currently loaded children with VRAM usage, device mode, and context length) are served natively by the router.
+- **Model catalog:** `GET /v1/models` lists configured models, aliases, and `<id>:<profile>` / `<alias>:<profile>` virtual entries with `context_length`, `max_model_len`, placement mode, and profile/alias metadata.
 - **Lifecycle & observability (API-key gated):**
   - `POST /v1/models/load` (`{"model":"coder"}`) — pre-warm a model on its resolved device pool.
   - `POST /v1/models/unload` (`{"model":"coder","force":false}`) — stop and release a model's child process.
