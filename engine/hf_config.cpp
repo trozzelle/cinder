@@ -754,6 +754,16 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		set_err(err, "unsupported model_type: '" + mtype + "'");
 		return -ENOTSUP;
 	}
+	const bool is_gemma3_hf = (mtype == "gemma3" || mtype == "gemma3_text");
+	if (is_gemma3_hf) {
+		out_cfg.vocab_size = 262208u;
+		out_cfg.n_layers = 26u;
+		out_cfg.n_heads = 8u;
+		out_cfg.n_kv_heads = 4u;
+		out_cfg.head_dim = 256u;
+		out_cfg.rope_theta = 1000000.0f;
+		out_cfg.sliding_window = 4096u;
+	}
 
 	get_u32_any(tc, rt, "vocab_size", out_cfg.vocab_size);
 	get_u32_any(tc, rt, "num_hidden_layers", out_cfg.n_layers);
@@ -765,16 +775,16 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	get_u32_any(tc, rt, "hidden_size", out_cfg.d_model);
 	get_u32_any(tc, rt, "intermediate_size", out_cfg.d_ff);
 	get_u32_any(tc, rt, "num_attention_heads", out_cfg.n_heads);
-	get_u32_any(tc, rt, "num_key_value_heads", out_cfg.n_kv_heads);
-	if (out_cfg.n_kv_heads == 0u)
+	const bool explicit_kv_heads =
+		get_u32_any(tc, rt, "num_key_value_heads", out_cfg.n_kv_heads);
+	if (out_cfg.n_kv_heads == 0u ||
+	    (!explicit_kv_heads && out_cfg.n_heads > 0u && out_cfg.n_kv_heads > out_cfg.n_heads))
 		out_cfg.n_kv_heads = out_cfg.n_heads;
 	get_u32_any(tc, rt, "head_dim", out_cfg.head_dim);
 	if (out_cfg.head_dim == 0u && out_cfg.n_heads > 0u)
 		out_cfg.head_dim = out_cfg.d_model / out_cfg.n_heads;
 	get_u32_any(tc, rt, "max_position_embeddings", out_cfg.max_seq_len);
 	get_f32_any(tc, rt, "rms_norm_eps", out_cfg.rms_eps);
-	if (mtype == "gemma3" || mtype == "gemma3_text")
-		out_cfg.rope_theta = 1000000.0f;
 	get_f32_any(tc, rt, "rope_theta", out_cfg.rope_theta);
 	if (out_cfg.arch == ArchKind::Gemma)
 		out_cfg.tied_embeddings = true;
@@ -785,9 +795,13 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	float partial_rotary = 1.0f;
 	get_f32_any(tc, rt, "partial_rotary_factor", partial_rotary);
 	if (const JsonValue *rp = tc->find("rope_parameters"); rp && rp->is_object()) {
-		if (const JsonValue *th = rp->find("rope_theta"); th && th->is_number())
+		const JsonValue *rp_full = rp;
+		if (const JsonValue *fa = rp->find("full_attention"); fa && fa->is_object())
+			rp_full = fa;
+		if (const JsonValue *th = rp_full->find("rope_theta"); th && th->is_number())
 			out_cfg.rope_theta = static_cast<float>(th->as_double(out_cfg.rope_theta));
-		if (const JsonValue *prf = rp->find("partial_rotary_factor"); prf && prf->is_number())
+		if (const JsonValue *prf = rp_full->find("partial_rotary_factor");
+		    prf && prf->is_number())
 			partial_rotary = static_cast<float>(prf->as_double(partial_rotary));
 	}
 	if (!std::isfinite(partial_rotary) || partial_rotary <= 0.0f || partial_rotary > 1.0f)
@@ -1028,11 +1042,18 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 
 		get_u32_any(tc, rt, "sliding_window", out_cfg.sliding_window);
 		get_f32_any(tc, rt, "rope_local_base_freq", out_cfg.rope_theta_local);
+		if (const JsonValue *rp = find_val_any("rope_parameters"); rp && rp->is_object()) {
+			if (const JsonValue *sa = rp->find("sliding_attention");
+			    sa && sa->is_object()) {
+				float sa_theta = 0.0f;
+				if (get_f32_any(sa, nullptr, "rope_theta", sa_theta))
+					out_cfg.rope_theta_local = sa_theta;
+			}
+		}
 		if (out_cfg.rope_theta_local < 0.0f || !std::isfinite(out_cfg.rope_theta_local)) {
 			set_err(err, "invalid rope_local_base_freq in config.json");
 			return -EINVAL;
 		}
-
 		bool use_swa_present = false;
 		bool use_swa_val = true;
 		if (const JsonValue *usw = find_val_any("use_sliding_window");
@@ -1182,8 +1203,14 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			return -ENOTSUP;
 		}
 		const JsonValue *rs = find_val_any("rope_scaling");
-		if (!rs || !rs->is_object())
+		if (!rs || !rs->is_object()) {
 			rs = find_val_any("rope_parameters");
+			if (rs && rs->is_object()) {
+				if (const JsonValue *fa = rs->find("full_attention");
+				    fa && fa->is_object())
+					rs = fa;
+			}
+		}
 		if (rs && rs->is_object()) {
 			float rs_beta = 0.0f;
 			get_f32_any(rs, nullptr, "llama_4_scaling_beta", rs_beta);

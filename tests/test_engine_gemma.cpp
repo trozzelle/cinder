@@ -513,6 +513,84 @@ void test_gemma_hf_loaders()
 			      cfg, nullptr) == -EINVAL,
 		      "HF zero query_pre_attn_scalar returns -EINVAL");
 	}
+
+	/* 6. Sparse official Gemma 3 4B & 12B HF text_config defaults (omitting vocab_size, head counts, head_dim) */
+	{
+		const std::string raw_4b = R"({
+			"model_type": "gemma3",
+			"text_config": {
+				"model_type": "gemma3_text",
+				"hidden_size": 2560,
+				"intermediate_size": 10240,
+				"num_hidden_layers": 34,
+				"sliding_window": 1024,
+				"rope_scaling": {"rope_type": "linear", "factor": 8.0}
+			}
+		})";
+		ModelConfig cfg4{};
+		std::string err;
+		CHECK(parse_json_cfg(raw_4b, cfg4, &err) == 0, "sparse Gemma 3 4B config parses");
+		CHECK(cfg4.vocab_size == 262208u && cfg4.n_layers == 34u && cfg4.n_heads == 8u &&
+		              cfg4.n_kv_heads == 4u && cfg4.head_dim == 256u &&
+		              cfg4.rope_theta == 1000000.0f && cfg4.rope_theta_local == 10000.0f &&
+		              cfg4.rope_scaling.type == RopeScalingType::Linear &&
+		              cfg4.rope_scaling.factor == 8.0f,
+		      "sparse Gemma 3 4B defaults match HF Gemma3TextConfig");
+
+		const std::string raw_12b = R"({
+			"model_type": "gemma3",
+			"text_config": {
+				"model_type": "gemma3_text",
+				"hidden_size": 3840,
+				"intermediate_size": 15360,
+				"num_attention_heads": 16,
+				"num_key_value_heads": 8,
+				"num_hidden_layers": 48,
+				"sliding_window": 1024,
+				"rope_scaling": {"rope_type": "linear", "factor": 8.0}
+			}
+		})";
+		ModelConfig cfg12{};
+		CHECK(parse_json_cfg(raw_12b, cfg12, &err) == 0,
+		      "sparse Gemma 3 12B config parses");
+		CHECK(cfg12.vocab_size == 262208u && cfg12.head_dim == 256u &&
+		              cfg12.n_heads == 16u && cfg12.n_kv_heads == 8u,
+		      "sparse Gemma 3 12B preserves head_dim=256 instead of 3840/16=240");
+	}
+
+	/* 7. Transformers v5 nested rope_parameters (full_attention + sliding_attention) */
+	{
+		const std::string raw_v5 = R"({
+			"model_type": "gemma3",
+			"text_config": {
+				"model_type": "gemma3_text",
+				"hidden_size": 2560,
+				"intermediate_size": 10240,
+				"num_hidden_layers": 6,
+				"sliding_window": 1024,
+				"rope_parameters": {
+					"full_attention": {
+						"rope_type": "linear",
+						"factor": 8.0,
+						"rope_theta": 1000000.0
+					},
+					"sliding_attention": {
+						"rope_type": "default",
+						"rope_theta": 15000.0
+					}
+				}
+			}
+		})";
+		ModelConfig cfg5{};
+		std::string err;
+		CHECK(parse_json_cfg(raw_v5, cfg5, &err) == 0,
+		      "transformers v5 nested rope_parameters parses");
+		CHECK(cfg5.rope_theta == 1000000.0f && cfg5.rope_theta_local == 15000.0f &&
+		              cfg5.rope_scaling.type == RopeScalingType::Linear &&
+		              cfg5.rope_scaling.factor == 8.0f,
+		      "transformers v5 nested full_attention linear 8x and sliding_attention theta "
+		      "parsed");
+	}
 }
 
 void test_gemma_gguf_loaders()
