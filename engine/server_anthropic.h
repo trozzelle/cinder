@@ -21,6 +21,8 @@
 
 #include "json.h"
 #include "tool_call.h"
+#include "vision_config.h"
+#include "vision_image.h"
 
 #include <cstdint>
 #include <string>
@@ -48,21 +50,29 @@ struct AnthropicParseResult {
 	float min_p = -1.0f; /* negative: the server default */
 	float repeat_penalty = -1.0f;
 	std::vector<std::string>  stop_sequences;
+	/* Decoded image / PDF-page blocks in prompt order; ChatContentPart::image_index indexes these. */
+	std::vector<DecodedImage>      images;
+	std::vector<VisionDetailLevel> image_details; /* parallel to images (Anthropic has no detail: Auto) */
 };
 
 /*
  * Validates a /v1/messages body and fills out. Returns 0, or -EINVAL with a message naming the offending
  * field in err (the handler answers HTTP 400 invalid_request_error). Unknown fields are ignored; unsupported
- * content (image / document blocks, server tools, ...) is rejected rather than silently dropped.
+ * content (server tools, ...) is rejected rather than silently dropped.
+ *
+ * image and document blocks (base64 or url sources) are decoded with `media` into out.images, at most
+ * max_images in total (more is an error). When media is null they are rejected as unsupported content.
  */
-int parse_anthropic_messages_request(const JsonValue &body, AnthropicParseResult &out, std::string &err);
+int parse_anthropic_messages_request(const JsonValue &body, AnthropicParseResult &out, std::string &err,
+                                     const MediaLoadOptions *media = nullptr, size_t max_images = 0u);
 
 /*
  * Validates a /v1/messages/count_tokens body: the same checks as parse_anthropic_messages_request, except that
  * max_tokens is optional (and still validated when present).
  */
 int parse_anthropic_count_tokens_request(const JsonValue &body, AnthropicParseResult &out,
-                                         std::string &err);
+                                         std::string &err, const MediaLoadOptions *media = nullptr,
+                                         size_t max_images = 0u);
 
 /* {"type":"error","error":{"type":<type>,"message":<msg>}} */
 std::string format_anthropic_error(const std::string &type, const std::string &msg);

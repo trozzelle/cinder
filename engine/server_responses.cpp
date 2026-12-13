@@ -71,6 +71,103 @@ bool present(const JsonValue &body, const char *key)
 	return v && !v->is_null();
 }
 
+/* Where decoded media goes; opt == nullptr: media parts are unsupported. */
+struct MediaSink {
+	const MediaLoadOptions         *opt        = nullptr;
+	size_t                          max_images = 0u;
+	std::vector<DecodedImage>      &images;
+	std::vector<VisionDetailLevel> &details;
+};
+
+VisionDetailLevel parse_detail(const JsonValue *d)
+{
+	if (d && d->is_string()) {
+		if (d->as_string() == "low")
+			return VisionDetailLevel::Low;
+		if (d->as_string() == "high")
+			return VisionDetailLevel::High;
+	}
+	return VisionDetailLevel::Auto;
+}
+
+int add_media(std::string_view uri, bool allow_raw_base64, VisionDetailLevel detail, MediaSink &media,
+	      ChatMessage &m, const std::string &at, std::string &err)
+{
+	std::vector<DecodedImage> decoded;
+	std::string               e;
+	if (vision_load_media_uri(uri, *media.opt, decoded, &e, allow_raw_base64) != 0)
+		return reject(err, at + ": " + (e.empty() ? std::string("cannot load media") : e));
+	if (media.images.size() + decoded.size() > media.max_images)
+		return reject(err, "too many images/pages in one request (at most " + std::to_string(media.max_images) + ")");
+	for (DecodedImage &im : decoded) {
+		ChatContentPart part;
+		part.kind        = ChatContentPart::Kind::Image;
+		part.image_index = media.images.size();
+		m.parts.push_back(std::move(part));
+		media.images.push_back(std::move(im));
+		media.details.push_back(detail);
+	}
+	return 0;
+}
+
+/* A user / system content array with text, input_image and input_file parts: fills m.content and m.parts. */
+int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage &m, MediaSink &media, std::string &err)
+{
+	for (size_t i = 0u; i < parts.as_array().size(); i++) {
+		const JsonValue &p    = parts.as_array()[i];
+		const std::string pat = index_of(at, i);
+		if (!p.is_object())
+			return reject(err, pat + ": must be an object");
+		const JsonValue *type = p.find("type");
+		if (!type || !type->is_string())
+			return reject(err, pat + ".type: Field required");
+		const std::string &t = type->as_string();
+		if (t == "input_text" || t == "output_text" || t == "text" || t == "refusal") {
+			const char      *key  = t == "refusal" ? "refusal" : "text";
+			const JsonValue *text = p.find(key);
+			if (!text || !text->is_string())
+				return reject(err, pat + "." + key + ": must be a string");
+			append_text(m.content, text->as_string());
+			ChatContentPart part;
+			part.text = text->as_string();
+			m.parts.push_back(std::move(part));
+		} else if (t == "input_image") {
+			const JsonValue *url = p.find("image_url");
+			const JsonValue *det = p.find("detail");
+			if (url && url->is_object()) {
+				if (!det)
+					det = url->find("detail");
+				url = url->find("url");
+			}
+			if (!url || !url->is_string())
+				return reject(err, pat + ".image_url: must be a string (file_id is not supported)");
+			if (add_media(url->as_string(), false, parse_detail(det), media, m, pat + ".image_url", err) != 0)
+				return -EINVAL;
+		} else if (t == "input_file") {
+			const JsonValue *data = p.find("file_data");
+			const JsonValue *url  = p.find("file_url");
+			if (data && data->is_string()) {
+				if (add_media(data->as_string(), true, VisionDetailLevel::Auto, media, m, pat + ".file_data", err) != 0)
+					return -EINVAL;
+			} else if (url && url->is_string()) {
+				if (add_media(url->as_string(), false, VisionDetailLevel::Auto, media, m, pat + ".file_url", err) != 0)
+					return -EINVAL;
+			} else {
+				return reject(err, pat + ": input_file needs a string file_data or file_url (file_id is not supported)");
+			}
+		} else {
+			return reject(err, pat + ": unsupported content part type '" + t +
+						   "' (only input_text, input_image and input_file parts are supported)");
+		}
+	}
+	const bool has_image = std::any_of(m.parts.begin(), m.parts.end(), [](const ChatContentPart &p) {
+		return p.kind == ChatContentPart::Kind::Image;
+	});
+	if (!has_image)
+		m.parts.clear();
+	return 0;
+}
+
 /* An array of text parts (input_text / output_text / text / refusal), joined into out. */
 int parse_text_parts(const JsonValue &parts, const std::string &at, std::string &out, std::string &err)
 {
@@ -89,6 +186,8 @@ int parse_text_parts(const JsonValue &parts, const std::string &at, std::string 
 			key = "text";
 		else if (t == "refusal")
 			key = "refusal";
+		else if (t == "input_image" || t == "input_file")
+			return reject(err, pat + ": " + t + " requires a vision-capable model (one loaded with an mmproj or embedded vision tensors)");
 		else
 			return reject(err, pat + ": unsupported content part type '" + t + "' (only text parts are supported)");
 		const JsonValue *text = p.find(key);
@@ -105,7 +204,7 @@ int parse_text_parts(const JsonValue &parts, const std::string &at, std::string 
  */
 class InputTranslator {
 public:
-	explicit InputTranslator(std::vector<ChatMessage> &out) : out_(out) {}
+	InputTranslator(std::vector<ChatMessage> &out, MediaSink &media) : out_(out), media_(media) {}
 
 	int add_item(const JsonValue &item, const std::string &at, std::string &err);
 	void flush()
@@ -126,6 +225,7 @@ public:
 
 private:
 	std::vector<ChatMessage> &out_;
+	MediaSink                &media_;
 	ChatMessage               cur_;
 	bool                      open_ = false;
 
@@ -167,7 +267,13 @@ int InputTranslator::add_item(const JsonValue &item, const std::string &at, std:
 		if (!content || content->is_null())
 			return reject(err, at + ".content: Field required");
 		std::string text;
-		if (content->is_string()) {
+		ChatMessage media_msg;
+		const bool  with_media = media_.opt && r != "assistant" && content->is_array();
+		if (with_media) {
+			media_msg.role = r;
+			if (parse_media_parts(*content, at + ".content", media_msg, media_, err) != 0)
+				return -EINVAL;
+		} else if (content->is_string()) {
 			text = content->as_string();
 		} else if (content->is_array()) {
 			if (parse_text_parts(*content, at + ".content", text, err) != 0)
@@ -175,7 +281,10 @@ int InputTranslator::add_item(const JsonValue &item, const std::string &at, std:
 		} else {
 			return reject(err, at + ".content: must be a string or an array of content parts");
 		}
-		if (r == "assistant") {
+		if (with_media) {
+			flush();
+			out_.push_back(std::move(media_msg));
+		} else if (r == "assistant") {
 			assistant(true).content = std::move(text);
 		} else {
 			flush();
@@ -251,12 +360,12 @@ int InputTranslator::add_item(const JsonValue &item, const std::string &at, std:
 				   "' (only message, function_call, function_call_output and reasoning items are supported)");
 }
 
-int parse_input(const JsonValue &body, std::vector<ChatMessage> &out, std::string &err)
+int parse_input(const JsonValue &body, std::vector<ChatMessage> &out, MediaSink &media, std::string &err)
 {
 	const JsonValue *input = body.find("input");
 	if (!input || input->is_null())
 		return reject(err, "input: Field required");
-	InputTranslator tr(out);
+	InputTranslator tr(out, media);
 	if (input->is_string()) {
 		if (input->as_string().empty())
 			return reject(err, "input: must not be empty");
@@ -537,7 +646,8 @@ JsonValue item_json(const ResponsesItem &it, const char *status, bool announce)
 
 } /* namespace */
 
-int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &out, std::string &err)
+int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &out, std::string &err,
+				   const MediaLoadOptions *media_opt, size_t max_images)
 {
 	out = ResponsesParseResult{};
 	err.clear();
@@ -573,7 +683,8 @@ int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &
 			out.messages.push_back(std::move(sm));
 		}
 	}
-	if (parse_input(body, out.messages, err) != 0)
+	MediaSink media{media_opt, max_images, out.images, out.image_details};
+	if (parse_input(body, out.messages, media, err) != 0)
 		return -EINVAL;
 
 	if (const JsonValue *tools = body.find("tools"); tools && !tools->is_null()) {

@@ -283,7 +283,39 @@ int parse_history_tool_calls(const JsonValue &tcs, size_t msg_index, std::vector
 	return 0;
 }
 
-int parse_messages(const JsonValue *msgs, std::vector<ChatMessage> &out, std::string &err)
+/* Where decoded images go; opt == nullptr: images are unsupported. */
+struct MediaSink {
+	const MediaLoadOptions *opt = nullptr;
+	size_t max_images = 0u;
+	std::vector<DecodedImage> &images;
+	std::vector<VisionDetailLevel> &details;
+};
+
+/* Decodes an `images` array (raw base64 strings or data URIs), appending to the sink. */
+int decode_images(const JsonValue &arr, const std::string &where, MediaSink &media, std::string &err)
+{
+	for (size_t k = 0u; k < arr.as_array().size(); k++) {
+		const JsonValue &iv = arr.as_array()[k];
+		const std::string at = where + "[" + std::to_string(k) + "]";
+		if (!iv.is_string())
+			return reject(err, at + " must be a base64 string");
+		std::vector<DecodedImage> decoded;
+		std::string e;
+		if (vision_load_media_uri(iv.as_string(), *media.opt, decoded, &e, true) != 0)
+			return reject(err, at + ": " + (e.empty() ? std::string("cannot decode image") : e));
+		if (media.images.size() + decoded.size() > media.max_images)
+			return reject(err, "too many images/pages in one request (at most " +
+			                           std::to_string(media.max_images) + ")");
+		for (DecodedImage &im : decoded) {
+			media.images.push_back(std::move(im));
+			media.details.push_back(VisionDetailLevel::Auto);
+		}
+	}
+	return 0;
+}
+
+int parse_messages(const JsonValue *msgs, std::vector<ChatMessage> &out, MediaSink &media,
+                   std::string &err)
 {
 	out.clear();
 	if (!msgs || msgs->is_null())
@@ -309,9 +341,28 @@ int parse_messages(const JsonValue *msgs, std::vector<ChatMessage> &out, std::st
 			cm.content = c->as_string();
 		}
 		if (const JsonValue *im = member(mv, "images");
-		    im && !(im->is_array() && im->as_array().empty()))
-			return reject(err, where + ".images is not supported (this server has no "
-			                           "image input)");
+		    im && !(im->is_array() && im->as_array().empty())) {
+			if (!media.opt)
+				return reject(err, where + ".images is not supported (this server has no "
+				                           "image input)");
+			if (!im->is_array())
+				return reject(err, where + ".images must be an array");
+			const size_t first = media.images.size();
+			if (decode_images(*im, where + ".images", media, err) != 0)
+				return -EINVAL;
+			/* Images precede the message text, as ollama's own templates place them. */
+			for (size_t k = first; k < media.images.size(); k++) {
+				ChatContentPart part;
+				part.kind        = ChatContentPart::Kind::Image;
+				part.image_index = k;
+				cm.parts.push_back(std::move(part));
+			}
+			if (!cm.content.empty()) {
+				ChatContentPart part;
+				part.text = cm.content;
+				cm.parts.push_back(std::move(part));
+			}
+		}
 		if (cm.role == "assistant") {
 			if (const JsonValue *th = member(mv, "thinking"); th && th->is_string())
 				cm.reasoning_content = th->as_string();
@@ -406,13 +457,15 @@ void add_timings(JsonValue &o, const OllamaChunk &c)
 
 } /* namespace */
 
-int parse_ollama_chat_request(const JsonValue &body, OllamaChatRequest &out, std::string &err)
+int parse_ollama_chat_request(const JsonValue &body, OllamaChatRequest &out, std::string &err,
+                              const MediaLoadOptions *media_opt, size_t max_images)
 {
 	out = OllamaChatRequest{};
 	if (!body.is_object())
 		return reject(err, "request body must be a JSON object");
+	MediaSink media{media_opt, max_images, out.images, out.image_details};
 	if (parse_model(body, out.model, err) != 0 ||
-	    parse_messages(body.find("messages"), out.messages, err) != 0 ||
+	    parse_messages(body.find("messages"), out.messages, media, err) != 0 ||
 	    parse_request_tools(body.find("tools"), out.tools, out.chat_tools, err) != 0 ||
 	    parse_format(body.find("format"), out.format, err) != 0 ||
 	    parse_think(body.find("think"), out.think, err) != 0 ||
@@ -423,7 +476,8 @@ int parse_ollama_chat_request(const JsonValue &body, OllamaChatRequest &out, std
 }
 
 int parse_ollama_generate_request(const JsonValue &body, OllamaGenerateRequest &out,
-                                  std::string &err)
+                                  std::string &err, const MediaLoadOptions *media_opt,
+                                  size_t max_images)
 {
 	out = OllamaGenerateRequest{};
 	if (!body.is_object())
@@ -446,8 +500,15 @@ int parse_ollama_generate_request(const JsonValue &body, OllamaGenerateRequest &
 		out.raw = r->as_bool(false);
 	}
 	if (const JsonValue *im = member(body, "images");
-	    im && !(im->is_array() && im->as_array().empty()))
-		return reject(err, "'images' is not supported (this server has no image input)");
+	    im && !(im->is_array() && im->as_array().empty())) {
+		if (!media_opt)
+			return reject(err, "'images' is not supported (this server has no image input)");
+		if (!im->is_array())
+			return reject(err, "'images' must be an array");
+		MediaSink media{media_opt, max_images, out.images, out.image_details};
+		if (decode_images(*im, "images", media, err) != 0)
+			return -EINVAL;
+	}
 	if (parse_format(body.find("format"), out.format, err) != 0 ||
 	    parse_think(body.find("think"), out.think, err) != 0 ||
 	    parse_stream(body, out.stream, err) != 0 ||

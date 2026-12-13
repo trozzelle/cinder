@@ -11,7 +11,7 @@
  *   - "model" is accepted and ignored by the inference routes: the server serves exactly one model.
  *   - options.num_predict <= 0 (including -1 "infinite" and -2 "fill the context") means the server's own
  *     max-token default, never unbounded.
- *   - images in messages are rejected (no multimodal input).
+ *   - images (raw base64 or data URIs) are decoded when the caller passes MediaLoadOptions, else rejected.
  *   - tags / ps report what cinder knows (the model alias and the on-disk size); digests are not computed.
  */
 #ifndef CINDER_ENGINE_SERVER_OLLAMA_H
@@ -19,6 +19,8 @@
 
 #include "json.h"
 #include "tool_call.h"
+#include "vision_config.h"
+#include "vision_image.h"
 
 #include <cstdint>
 #include <limits>
@@ -81,6 +83,9 @@ struct OllamaChatRequest {
 	OllamaThink think;
 	bool stream = true; /* ollama streams unless told otherwise */
 	OllamaOptions options;
+	/* Decoded messages[].images in prompt order; ChatContentPart::image_index indexes these. */
+	std::vector<DecodedImage> images;
+	std::vector<VisionDetailLevel> image_details; /* parallel to images */
 };
 
 struct OllamaGenerateRequest {
@@ -92,6 +97,9 @@ struct OllamaGenerateRequest {
 	OllamaThink think;
 	bool stream = true;
 	OllamaOptions options;
+	/* Decoded top-level images (each page of a PDF is one image); detail is Auto. */
+	std::vector<DecodedImage> images;
+	std::vector<VisionDetailLevel> image_details; /* parallel to images */
 };
 
 struct OllamaEmbedRequest {
@@ -105,10 +113,15 @@ struct OllamaEmbedRequest {
  * Each parser validates a body and fills out. Returns 0, or -EINVAL with a message naming the offending field in
  * err (the handler answers HTTP 400 {"error": ...}). Unknown fields are ignored. For parse_ollama_embed_request,
  * legacy_single selects the /api/embeddings body ({"prompt": "..."}) over /api/embed ({"input": str | [str]}).
+ *
+ * The chat / generate parsers decode `images` entries (raw base64 or data URIs) with `media`, at most max_images
+ * in total (more is an error); when media is null a non-empty `images` is rejected.
  */
-int parse_ollama_chat_request(const JsonValue &body, OllamaChatRequest &out, std::string &err);
+int parse_ollama_chat_request(const JsonValue &body, OllamaChatRequest &out, std::string &err,
+                              const MediaLoadOptions *media = nullptr, size_t max_images = 0u);
 int parse_ollama_generate_request(const JsonValue &body, OllamaGenerateRequest &out,
-                                  std::string &err);
+                                  std::string &err, const MediaLoadOptions *media = nullptr,
+                                  size_t max_images = 0u);
 int parse_ollama_embed_request(const JsonValue &body, bool legacy_single, OllamaEmbedRequest &out,
                                std::string &err);
 
