@@ -19,16 +19,19 @@
 namespace cinder {
 
 enum class ArchKind : uint32_t {
-	Llama     = 0,
-	Qwen2     = 1,
-	Qwen3     = 2,
-	Qwen35    = 3,
+	Llama = 0,
+	Qwen2 = 1,
+	Qwen3 = 2,
+	Qwen35 = 3,
 	Qwen35Moe = 4, /* Qwen3.5/3.6-35B-A3B hybrid DeltaNet + FullAttn + MoE */
-	Qwen4Exp  = 5, /* Qwen3.8-Flash-Next: mHC + QSA + PLE + MoE + GDN(sigmoid) */
-	Inkling2Loop = 6, /* Inkling 2 Mini: looped core + AttnRes + relative-bias/sink attention + MoE */
-	DeepSeekMla  = 7, /* DeepSeek-V2/V3/R1, GLM-4.7-Flash, Kimi-K2: MLA compressed-KV attention + noaux_tc MoE (+ MTP) */
-	Glm5Next     = 8, /* GLM-5.3-Flash: KDA linear attention + DSA sparse NoPE MLA + generalized mHC + noaux_tc MoE (+ MTP) */
-	Mistral      = 9, /* Mistral / Ministral / Mixtral (dense, SWA, MoE) */
+	Qwen4Exp = 5,  /* Qwen3.8-Flash-Next: mHC + QSA + PLE + MoE + GDN(sigmoid) */
+	Inkling2Loop =
+		6, /* Inkling 2 Mini: looped core + AttnRes + relative-bias/sink attention + MoE */
+	DeepSeekMla =
+		7, /* DeepSeek-V2/V3/R1, GLM-4.7-Flash, Kimi-K2: MLA compressed-KV attention + noaux_tc MoE (+ MTP) */
+	Glm5Next =
+		8, /* GLM-5.3-Flash: KDA linear attention + DSA sparse NoPE MLA + generalized mHC + noaux_tc MoE (+ MTP) */
+	Mistral = 9, /* Mistral / Ministral / Mixtral (dense, SWA, MoE) */
 };
 
 enum class LayerKind : uint32_t {
@@ -465,23 +468,23 @@ struct Glm5Params {
 
 /* Generalized RoPE frequency scaling parameters (Standard / Linear / Llama 3 / YaRN). */
 enum class RopeScalingType : uint8_t {
-	None   = 0,
+	None = 0,
 	Linear = 1,
 	Llama3 = 2,
-	Yarn   = 3,
+	Yarn = 3,
 };
 
 struct RopeScalingParams {
-	RopeScalingType type             = RopeScalingType::None;
-	float           factor           = 1.0f;
-	uint32_t        orig_ctx         = 0u;    /* original_max_position_embeddings */
-	float           low_freq_factor  = 1.0f;  /* Llama 3 */
-	float           high_freq_factor = 4.0f;  /* Llama 3 */
-	float           beta_fast        = 32.0f; /* YaRN */
-	float           beta_slow        = 1.0f;  /* YaRN */
-	float           mscale           = 1.0f;  /* YaRN mscale */
-	float           mscale_all_dim   = 0.0f;  /* YaRN mscale_all_dim (0 = omitted) */
-	float           attention_factor = 0.0f;  /* Explicit cos/sin magnitude override (> 0 wins) */
+	RopeScalingType type = RopeScalingType::None;
+	float factor = 1.0f;
+	uint32_t orig_ctx = 0u;        /* original_max_position_embeddings */
+	float low_freq_factor = 1.0f;  /* Llama 3 */
+	float high_freq_factor = 4.0f; /* Llama 3 */
+	float beta_fast = 32.0f;       /* YaRN */
+	float beta_slow = 1.0f;        /* YaRN */
+	float mscale = 1.0f;           /* YaRN mscale */
+	float mscale_all_dim = 0.0f;   /* YaRN mscale_all_dim (0 = omitted) */
+	float attention_factor = 0.0f; /* Explicit cos/sin magnitude override (> 0 wins) */
 };
 
 /* 3D Multimodal RoPE (Qwen2-VL / Qwen3-VL / Qwen3.5 / Qwen3.6 / Qwen3.8 / Qwen4). */
@@ -510,14 +513,14 @@ struct ModelConfig {
 	float    rope_theta    = 10000.0f;
 	bool     rope_neox     = false; /* true for qwen2 / qwen3 / qwen35 / qwen35moe / qwen4exp */
 	RopeScalingParams rope_scaling{};
-	float    rope_theta_local = 0.0f; /* > 0: unscaled RoPE base freq for SWA layers */
+	float rope_theta_local = 0.0f; /* > 0: unscaled RoPE base freq for SWA layers */
 	MropeParams mrope{};
 	int32_t     image_token_id        = -1;
 	int32_t     vision_start_token_id = -1;
 	int32_t     vision_end_token_id   = -1;
 
 	/* Generalized per-layer Sliding Window Attention (0 = full causal attention) */
-	uint32_t              sliding_window = 0u; /* Default window for SWA layers */
+	uint32_t sliding_window = 0u;                /* Default window for SWA layers */
 	std::vector<uint32_t> layer_sliding_windows; /* Per-layer window (0 = full, > 0 = SWA) */
 
 	bool     has_qkv_bias         = false;
@@ -665,9 +668,10 @@ struct ModelConfig {
 				bytes += static_cast<size_t>(n_tokens) * mla.kv_row_elems() * sizeof(uint16_t);
 			} else {
 				const uint32_t sw = layer_sliding_window(layer);
-				const uint32_t eff_toks = (sw > 0u && n_tokens > sw) ? sw : n_tokens;
-				bytes += 2u * static_cast<size_t>(eff_toks) *
-					 n_kv_heads * head_dim * sizeof(uint16_t);
+				const uint32_t eff_toks =
+					(sw > 0u && n_tokens > sw) ? sw : n_tokens;
+				bytes += 2u * static_cast<size_t>(eff_toks) * n_kv_heads *
+				         head_dim * sizeof(uint16_t);
 			}
 			if (qsa_compress_ratio(layer) > 0u && indexer_head_dim > 0u) {
 				bytes += static_cast<size_t>(n_tokens) *
