@@ -257,6 +257,24 @@ void test_hf_config_and_cache_contracts(const fs::path &root)
 	CHECK(vc.video_max_pixels == 25165824u);
 	CHECK(vision_uses_native_video(vc));
 
+	/* Standalone video_preprocessor_config.json (transformers v5 style) when processor_config lacks video_processor */
+	{
+		const fs::path dir2 = root / "hf_qwen_vid_v5";
+		write_text_file(dir2 / "config.json", raw);
+		write_text_file(dir2 / "processor_config.json", R"({"processor_class": "Qwen4VLProcessor"})");
+		write_text_file(dir2 / "video_preprocessor_config.json", R"({
+			"size": { "shortest_edge": 8192, "longest_edge": 12582912 },
+			"patch_size": 16,
+			"temporal_patch_size": 2,
+			"merge_size": 2
+		})");
+		VisionConfig vc2;
+		CHECK(hf_parse_vision_config(dir2.string(), cfg_root, vc2, &err) == 0);
+		CHECK(vc2.video_min_pixels == 8192u);
+		CHECK(vc2.video_max_pixels == 12582912u);
+		CHECK(vc2.temporal_patch_size == 2u);
+	}
+
 	VisionConfig pix;
 	pix.arch = VisionArch::Pixtral;
 	pix.temporal_patch_size = 1u;
@@ -321,9 +339,11 @@ void test_sample_times_and_slice_timestamps()
 	for (size_t i = 1u; i < t10.size(); ++i)
 		CHECK(t10[i] > t10[i - 1u]);
 
-	/* Short clip clamped up to min_frames=2 */
+	/* Short clip clamped up to min_frames=2, strictly increasing even when 0.5/source_fps > duration */
 	auto tshort = vision_plan_video_sample_times(0.4, 30.0, 12u, 1.0, 2u, 32u);
-	CHECK(tshort.size() == 2u);
+	CHECK(tshort.size() == 2u && tshort[1] > tshort[0]);
+	auto tlowfps = vision_plan_video_sample_times(0.4, 1.0, 4u, 1.0, 2u, 32u);
+	CHECK(tlowfps.size() == 2u && tlowfps[0] == 0.0 && tlowfps[1] > 0.0 && tlowfps[1] < 0.4);
 
 	/* Long clip clamped down to max_frames=32 */
 	auto tlong = vision_plan_video_sample_times(120.0, 30.0, 3600u, 2.0, 2u, 32u);
@@ -380,11 +400,27 @@ void test_video_grid_and_tubelet_packing()
 	CHECK(vision_compute_video_grid(vc, 4u, 1920u, 1080u, VisionDetailLevel::Low, glow, &err) == 0);
 	CHECK(glow.merged_h * glow.merged_w <= 256u);
 
-	/* Aspect ratio > 200 rejected; non-Qwen3Vl rejected */
+	/* Aspect ratio > 200 rejected; non-Qwen3Vl rejected; huge dims scale down without 32/64-bit wrap */
 	CHECK(vision_compute_video_grid(vc, 4u, 20000u, 16u, VisionDetailLevel::Auto, g, &err) == -EINVAL);
 	VisionConfig non_qwen = vc;
 	non_qwen.arch = VisionArch::SigLip;
 	CHECK(vision_compute_video_grid(non_qwen, 4u, 64u, 64u, VisionDetailLevel::Auto, g, &err) == -EINVAL);
+	{
+		VisionGridGeometry ghuge;
+		CHECK(vision_compute_video_grid(vc, 4u, 2147483648u, 2147483648u, VisionDetailLevel::Auto, ghuge, &err) == 0);
+		CHECK(ghuge.resized_w > 32u && ghuge.resized_h > 32u);
+		CHECK(static_cast<uint64_t>(ghuge.resized_w) * ghuge.resized_h <= 768ull * 32u * 32u);
+	}
+	{
+		VisionConfig ov = vc;
+		ov.patch_size = 1024u;
+		ov.temporal_patch_size = 4096u;
+		CHECK(!ov.valid());
+		DecodedVideo dummy;
+		dummy.frames.push_back(make_solid_frame(16u, 16u, 1u, 2u, 3u));
+		PreprocessedImage dummy_pre;
+		CHECK(vision_preprocess_video(ov, dummy, VisionDetailLevel::Auto, dummy_pre, &err) == -EINVAL);
+	}
 
 	/* Tubelet packing check: 3 solid 64x64 frames -> R, G, B (frame 2 duplicated into t=0,1 of slice 1) */
 	DecodedVideo vid;
@@ -533,11 +569,22 @@ void test_tokenizer_video_expansion_and_mrope(const fs::path &root)
 		/* Slice 1 starts strictly after slice 0 + <2.0 seconds> text tokens */
 		CHECK(pos3d[spans[2].token_offset * 3u + 0u] > pos3d[s1 * 3u + 0u]);
 
-		/* Mismatch errors */
+		/* Mismatch, non-Qwen3Vl, and non-finite/huge timestamp handling */
 		CHECK(tok.expand_multimodal_prompt(vc, {ig0, ig1}, {}, raw_ids, out_ids, spans, &err) == -EINVAL);
 		VideoPromptSpec bad_ts = vspec;
 		bad_ts.slice_timestamps_sec = {0.5};
 		CHECK(tok.expand_multimodal_prompt(vc, {ig0, ig1}, {bad_ts}, raw_ids, out_ids, spans, &err) == -EINVAL);
+		VisionConfig sig_vc = vc;
+		sig_vc.arch = VisionArch::SigLip;
+		CHECK(tok.expand_multimodal_prompt(sig_vc, {ig0, ig1}, {vspec}, raw_ids, out_ids, spans, &err) == -EINVAL);
+		VideoPromptSpec inf_ts = vspec;
+		inf_ts.slice_timestamps_sec = {INFINITY, 1e60};
+		std::vector<int32_t> san_ids;
+		std::vector<VisionImageSpan> san_spans;
+		CHECK(tok.expand_multimodal_prompt(vc, {ig0, ig1}, {inf_ts}, raw_ids, san_ids, san_spans, &err) == 0);
+		const std::string san_dec = tok.decode(san_ids);
+		CHECK(san_dec.find("<0.0 seconds>") != std::string::npos);
+		CHECK(san_dec.find("inf") == std::string::npos);
 	}
 }
 

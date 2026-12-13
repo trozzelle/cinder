@@ -142,6 +142,14 @@ struct VisionConfig {
 		if (in_channels == 0u || patch_size == 0u ||
 		    temporal_patch_size == 0u || spatial_merge_size == 0u)
 			return false;
+		if (static_cast<uint64_t>(patch_size) * spatial_merge_size > 0xffffffffull)
+			return false;
+		const uint64_t p2 = static_cast<uint64_t>(patch_size) * patch_size;
+		if (p2 > 0xffffffffull)
+			return false;
+		const uint64_t ct = static_cast<uint64_t>(in_channels) * temporal_patch_size;
+		if (ct > 0xffffffffull || ct * p2 > 0xffffffffull)
+			return false;
 		return true;
 	}
 };

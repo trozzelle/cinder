@@ -2301,6 +2301,8 @@ int Tokenizer::expand_multimodal_prompt(const VisionConfig &vcfg,
 	if (video_id < 0 && vcfg.arch == VisionArch::Qwen3Vl)
 		video_id = first_of({"<|video_pad|>"});
 	if (!video_specs.empty()) {
+		if (vcfg.arch != VisionArch::Qwen3Vl)
+			return fail("vision: native video expansion requires Qwen3-VL vision architecture");
 		if (video_id < 0)
 			return fail("vision: video placeholder token not found in vocabulary");
 		if (video_id == image_id)
@@ -2356,6 +2358,10 @@ int Tokenizer::expand_multimodal_prompt(const VisionConfig &vcfg,
 	for (const VideoPromptSpec &vs : video_specs) {
 		if (vs.geom.grid_t == 0u || vs.geom.merged_h == 0u || vs.geom.merged_w == 0u)
 			return fail("vision: video spec has empty grid");
+		const uint64_t slice_toks = static_cast<uint64_t>(vs.geom.merged_h) * vs.geom.merged_w;
+		if (slice_toks > 0xffffffffull ||
+		    static_cast<uint64_t>(vs.geom.grid_t) * slice_toks > 0xffffffffull)
+			return fail("vision: video grid token count overflow");
 		if (vs.slice_timestamps_sec.size() != vs.geom.grid_t)
 			return fail("vision: video slice timestamp count does not match grid_t");
 	}
@@ -2419,13 +2425,16 @@ int Tokenizer::expand_multimodal_prompt(const VisionConfig &vcfg,
 				skip_trailing_end = true;
 			}
 			for (uint32_t ti = 0u; ti < g.grid_t; ti++) {
-				const double ts = std::max(0.0, vs.slice_timestamps_sec[ti]);
+				const double raw_ts = vs.slice_timestamps_sec[ti];
+				const double ts = (std::isfinite(raw_ts) && raw_ts > 0.0) ? std::min(raw_ts, 1e9) : 0.0;
 				char ts_buf[64];
 				std::snprintf(ts_buf, sizeof(ts_buf), "<%.1f seconds>", ts);
 				const std::vector<int32_t> ts_ids = encode(ts_buf, /*add_bos=*/false, /*parse_special=*/false);
 				out_ids.insert(out_ids.end(), ts_ids.begin(), ts_ids.end());
 				if (vis_start_id >= 0)
 					out_ids.push_back(vis_start_id);
+				if (out_ids.size() > 0xffffffffull - frame_seqlen)
+					return fail("vision: expanded prompt exceeds token offset limit");
 				VisionImageSpan span;
 				span.token_offset = static_cast<uint32_t>(out_ids.size());
 				span.n_tokens     = frame_seqlen;

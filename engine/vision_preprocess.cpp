@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <limits>
 
 namespace cinder {
 
@@ -151,9 +152,15 @@ void resize_rgb8(const uint8_t *src, uint32_t sw, uint32_t sh,
 	}
 }
 
-uint32_t round_to_factor(double v, uint32_t factor)
+uint64_t round_to_factor(double v, uint32_t factor)
 {
-	return static_cast<uint32_t>(std::nearbyint(v / factor)) * factor;
+	const double q = std::nearbyint(v / static_cast<double>(factor));
+	if (!std::isfinite(q) || q <= 0.0)
+		return factor;
+	const uint64_t max_q = std::numeric_limits<uint64_t>::max() / factor;
+	if (q >= static_cast<double>(max_q))
+		return max_q * factor;
+	return static_cast<uint64_t>(q) * factor;
 }
 
 } /* namespace */
@@ -361,8 +368,10 @@ std::vector<double> vision_plan_video_sample_times(double duration_sec,
 		return {0.0};
 
 	double end_t = duration_sec;
-	if (std::isfinite(source_fps) && source_fps > 0.0)
-		end_t = std::max(0.0, duration_sec - 0.5 / source_fps);
+	if (std::isfinite(source_fps) && source_fps > 0.0) {
+		const double margin = std::min(0.5 / source_fps, 0.5 * duration_sec);
+		end_t = duration_sec - margin;
+	}
 
 	std::vector<double> out(n);
 	for (uint32_t i = 0u; i < n; ++i)
@@ -410,7 +419,10 @@ int vision_compute_video_grid(const VisionConfig &cfg,
 	const uint32_t P = cfg.patch_size;
 	const uint32_t m = cfg.spatial_merge_size;
 	const uint32_t T = cfg.temporal_patch_size;
-	const uint32_t factor = P * m;
+	const uint64_t factor_u64 = static_cast<uint64_t>(P) * m;
+	if (factor_u64 == 0u || factor_u64 > 0xffffffffull)
+		return fail(err, "invalid vision config: patch_size * spatial_merge_size overflow");
+	const uint32_t factor = static_cast<uint32_t>(factor_u64);
 	const uint64_t t_bar = std::max<uint64_t>(T, ((static_cast<uint64_t>(n_frames) + T - 1u) / T) * T);
 	const uint64_t grid_t_u64 = t_bar / T;
 	if (grid_t_u64 == 0u || grid_t_u64 > 0xffffffffull)
@@ -429,22 +441,46 @@ int vision_compute_video_grid(const VisionConfig &cfg,
 	const uint64_t min_px = cfg.video_min_pixels ? cfg.video_min_pixels : 4096ull;
 	const uint64_t max_px_total = cfg.video_max_pixels ? cfg.video_max_pixels : 25165824ull;
 	const uint64_t max_video_tokens = (detail == VisionDetailLevel::Low) ? 256ull : 768ull;
-	const uint64_t frame_cap = max_video_tokens * static_cast<uint64_t>(factor) * factor;
-	const uint64_t min_frame_px = static_cast<uint64_t>(std::llround(static_cast<double>(min_px) * 1.05));
+	const __uint128_t frame_cap_128 =
+		static_cast<__uint128_t>(max_video_tokens) * factor * factor;
+	const uint64_t frame_cap = (frame_cap_128 > std::numeric_limits<uint64_t>::max())
+					   ? std::numeric_limits<uint64_t>::max()
+					   : static_cast<uint64_t>(frame_cap_128);
+	const uint64_t five_pct = (min_px / 20ull) + ((min_px % 20ull) >= 10ull ? 1ull : 0ull);
+	const uint64_t min_frame_px = (min_px > std::numeric_limits<uint64_t>::max() - five_pct)
+					      ? std::numeric_limits<uint64_t>::max()
+					      : (min_px + five_pct);
 	const uint64_t pixels_per_frame =
 		std::max<uint64_t>(std::min<uint64_t>(frame_cap, max_px_total / t_bar), min_frame_px);
-	const uint64_t effective_max_px = pixels_per_frame * t_bar;
+	const __uint128_t effective_max_px_128 = static_cast<__uint128_t>(pixels_per_frame) * t_bar;
+	const double effective_max_px_d = static_cast<double>(effective_max_px_128);
 
 	uint64_t hb = std::max<uint64_t>(factor, round_to_factor(h, factor));
 	uint64_t wb = std::max<uint64_t>(factor, round_to_factor(w, factor));
-	if (t_bar * hb * wb > effective_max_px) {
-		const double beta = std::sqrt((static_cast<double>(t_bar) * h * w) / static_cast<double>(effective_max_px));
-		hb = std::max<uint64_t>(factor, static_cast<uint64_t>(std::floor(h / beta / factor)) * factor);
-		wb = std::max<uint64_t>(factor, static_cast<uint64_t>(std::floor(w / beta / factor)) * factor);
-	} else if (t_bar * hb * wb < min_px) {
+	const __uint128_t cur_vol_128 = static_cast<__uint128_t>(t_bar) * hb * wb;
+	const uint64_t max_blocks = 0xffffffffull / factor;
+	if (cur_vol_128 > effective_max_px_128) {
+		const double beta = std::sqrt((static_cast<double>(t_bar) * h * w) / effective_max_px_d);
+		if (!std::isfinite(beta) || beta <= 0.0)
+			return fail(err, "resized video frame too large");
+		const double qh = std::floor(h / beta / static_cast<double>(factor));
+		const double qw = std::floor(w / beta / static_cast<double>(factor));
+		if (!std::isfinite(qh) || !std::isfinite(qw) ||
+		    qh > static_cast<double>(max_blocks) || qw > static_cast<double>(max_blocks))
+			return fail(err, "resized video frame too large");
+		hb = std::max<uint64_t>(factor, static_cast<uint64_t>(std::max(0.0, qh)) * factor);
+		wb = std::max<uint64_t>(factor, static_cast<uint64_t>(std::max(0.0, qw)) * factor);
+	} else if (cur_vol_128 < static_cast<__uint128_t>(min_px)) {
 		const double beta = std::sqrt(static_cast<double>(min_px) / (static_cast<double>(t_bar) * h * w));
-		hb = std::max<uint64_t>(factor, static_cast<uint64_t>(std::ceil(h * beta / factor)) * factor);
-		wb = std::max<uint64_t>(factor, static_cast<uint64_t>(std::ceil(w * beta / factor)) * factor);
+		if (!std::isfinite(beta) || beta <= 0.0)
+			return fail(err, "resized video frame too large");
+		const double qh = std::ceil(h * beta / static_cast<double>(factor));
+		const double qw = std::ceil(w * beta / static_cast<double>(factor));
+		if (!std::isfinite(qh) || !std::isfinite(qw) ||
+		    qh > static_cast<double>(max_blocks) || qw > static_cast<double>(max_blocks))
+			return fail(err, "resized video frame too large");
+		hb = std::max<uint64_t>(factor, static_cast<uint64_t>(std::max(0.0, qh)) * factor);
+		wb = std::max<uint64_t>(factor, static_cast<uint64_t>(std::max(0.0, qw)) * factor);
 	}
 	if (hb > 0xffffffffull || wb > 0xffffffffull)
 		return fail(err, "resized video frame too large");
@@ -500,7 +536,11 @@ int vision_preprocess_video(const VisionConfig &cfg,
 	const uint32_t P = cfg.patch_size;
 	const uint32_t T = cfg.temporal_patch_size;
 	const uint32_t m = cfg.spatial_merge_size;
-	out.patch_dim    = 3u * T * P * P;
+	const uint64_t p2 = static_cast<uint64_t>(P) * P;
+	const uint64_t pdim_u64 = (p2 <= 0xffffffffull) ? (3ull * T * p2) : (0xffffffffull + 1ull);
+	if (pdim_u64 == 0u || pdim_u64 > 0xffffffffull)
+		return fail(err, "vision patch_dim overflow");
+	out.patch_dim    = static_cast<uint32_t>(pdim_u64);
 	out.image_sha256 = video.sha256;
 
 	std::vector<std::vector<uint8_t>> resized(n_frames);

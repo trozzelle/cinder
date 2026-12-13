@@ -1915,15 +1915,24 @@ int hf_parse_vision_config(const std::string &dir_path,
 	/* Preprocessor sidecar overrides defaults; vision_config below is authoritative. */
 	{
 		JsonValue   pp_root;
+		JsonValue   vp_root;
 		JsonValue   proc_root;
 		std::string raw;
 		const JsonValue *pp = nullptr;
 		const JsonValue *vp = nullptr;
 		if (!dir_path.empty() &&
+		    hf_read_file_string(hf_join_path(dir_path, "video_preprocessor_config.json"), raw) &&
+		    json_parse(raw, vp_root, nullptr) == 0 && vp_root.is_object()) {
+			vp = &vp_root;
+		}
+		raw.clear();
+		if (!dir_path.empty() &&
 		    hf_read_file_string(hf_join_path(dir_path, "processor_config.json"), raw) &&
 		    json_parse(raw, proc_root, nullptr) == 0 && proc_root.is_object()) {
-			if (const JsonValue *vpo = proc_root.find("video_processor"); vpo && vpo->is_object())
-				vp = vpo;
+			if (!vp) {
+				if (const JsonValue *vpo = proc_root.find("video_processor"); vpo && vpo->is_object())
+					vp = vpo;
+			}
 		}
 		raw.clear();
 		if (!dir_path.empty() &&
