@@ -511,12 +511,12 @@ void test_round1_regressions()
 		const HardwareProfile hw = make_mac64_r9700(true);
 		const ModelFootprint fp = make_dense(12u);
 		FitRequest req1;
-		req1.mode_explicit  = true;
-		req1.explicit_mode  = FitExecMode::PrefillDecode;
-		req1.has_first_gpu  = true;
-		req1.first_gpu      = FitGpuChoice::Hip;
+		req1.mode_explicit = true;
+		req1.explicit_mode = FitExecMode::PrefillDecode;
+		req1.has_first_gpu = true;
+		req1.first_gpu = FitGpuChoice::Hip;
 		req1.has_second_gpu = true;
-		req1.second_gpu     = FitGpuChoice::Metal;
+		req1.second_gpu = FitGpuChoice::Metal;
 		req1.requested_context_len = 8192u;
 		req1.max_batch_size = 1u;
 		const FitPlan p1 = plan_model_fit(fp, hw, req1);
@@ -524,7 +524,7 @@ void test_round1_regressions()
 		req4.max_batch_size = 4u;
 		const FitPlan p4 = plan_model_fit(fp, hw, req4);
 		assert(p1.fits && p4.fits);
-		assert(p4.hip_bytes == p1.hip_bytes); /* prefill GPU stays single-slot */
+		assert(p4.hip_bytes == p1.hip_bytes);    /* prefill GPU stays single-slot */
 		assert(p4.metal_bytes > p1.metal_bytes); /* decode GPU scales with max_batch_size */
 	}
 
@@ -532,16 +532,17 @@ void test_round1_regressions()
 	 *      rejects split_layer >= n_layers and models exceeding Metal UMA, and never alters --mode auto. */
 	{
 		const HardwareProfile hw = make_mac64_r9700(true);
-		const ModelFootprint fp36 = make_dense(36u); /* fits 43.2 GiB Metal budget, exceeds ~25.2 GB R9700 */
+		const ModelFootprint fp36 =
+			make_dense(36u); /* fits 43.2 GiB Metal budget, exceeds ~25.2 GB R9700 */
 		FitRequest req;
-		req.mode_explicit         = true;
-		req.explicit_mode         = FitExecMode::PrefillAccel;
-		req.has_first_gpu         = true;
-		req.first_gpu             = FitGpuChoice::Hip;
-		req.has_second_gpu        = true;
-		req.second_gpu            = FitGpuChoice::Metal;
+		req.mode_explicit = true;
+		req.explicit_mode = FitExecMode::PrefillAccel;
+		req.has_first_gpu = true;
+		req.first_gpu = FitGpuChoice::Hip;
+		req.has_second_gpu = true;
+		req.second_gpu = FitGpuChoice::Metal;
 		req.requested_context_len = 4096u;
-		req.max_batch_size        = 4u;
+		req.max_batch_size = 4u;
 		const FitPlan pa = plan_model_fit(fp36, hw, req);
 		assert(pa.fits);
 		assert(pa.chosen_mode == FitExecMode::PrefillAccel);
@@ -563,7 +564,7 @@ void test_round1_regressions()
 		FitRequest auto_req;
 		auto_req.mode_explicit = false;
 		for (AutoPolicy pol : {AutoPolicy::HipFirst, AutoPolicy::MetalFirst,
-				       AutoPolicy::UnifiedFirst, AutoPolicy::MetalOnly}) {
+		                       AutoPolicy::UnifiedFirst, AutoPolicy::MetalOnly}) {
 			auto_req.policy = pol;
 			const FitPlan ap = plan_model_fit(fp36, hw, auto_req);
 			assert(ap.chosen_mode != FitExecMode::PrefillAccel);

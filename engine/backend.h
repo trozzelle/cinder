@@ -140,26 +140,16 @@ struct StateSnapshot {
  * lengths across CpuRefBackend, MetalBackend, and HipBackend.
  * Returns 0 on success (with hdr/copy_seq/mtp_copy populated), or -EINVAL.
  */
-inline int validate_state_snapshot_header(const StateSnapshot &snap,
-					  uint32_t expected_magic,
-					  uint32_t layer_start,
-					  uint32_t layer_end,
-					  bool has_mtp,
-					  bool experts_only,
-					  bool has_owned_recurrent,
-					  uint32_t max_seq_len,
-					  uint32_t restore_seq_len,
-					  StateSnapshotHeader &hdr_out,
-					  uint32_t &copy_seq_out,
-					  uint32_t &mtp_copy_out,
-					  bool restore_mtp = true,
-					  KvCacheType expected_kv_k = KvCacheType::F16,
-					  KvCacheType expected_kv_v = KvCacheType::F16,
-					  bool allow_portable_kv = false,
-					  RecurrentStateFormat expected_state_fmt = RecurrentStateFormat::Fp32,
-					  size_t *header_bytes_out = nullptr,
-					  bool allow_prefix_slice = false,
-					  bool prefix_slice_has_delta_s = true)
+inline int validate_state_snapshot_header(
+	const StateSnapshot &snap, uint32_t expected_magic, uint32_t layer_start,
+	uint32_t layer_end, bool has_mtp, bool experts_only, bool has_owned_recurrent,
+	uint32_t max_seq_len, uint32_t restore_seq_len, StateSnapshotHeader &hdr_out,
+	uint32_t &copy_seq_out, uint32_t &mtp_copy_out, bool restore_mtp = true,
+	KvCacheType expected_kv_k = KvCacheType::F16, KvCacheType expected_kv_v = KvCacheType::F16,
+	bool allow_portable_kv = false,
+	RecurrentStateFormat expected_state_fmt = RecurrentStateFormat::Fp32,
+	size_t *header_bytes_out = nullptr, bool allow_prefix_slice = false,
+	bool prefix_slice_has_delta_s = true)
 {
 	copy_seq_out = 0u;
 	mtp_copy_out = 0u;
@@ -170,19 +160,17 @@ inline int validate_state_snapshot_header(const StateSnapshot &snap,
 
 	StateSnapshotHeader hdr{};
 	std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
-	const bool any_known_magic =
-		(hdr.magic == kSnapMagicCpu || hdr.magic == kSnapMagicMetal ||
-		 hdr.magic == kSnapMagicHip || hdr.magic == kSnapMagicCuda);
+	const bool any_known_magic = (hdr.magic == kSnapMagicCpu || hdr.magic == kSnapMagicMetal ||
+	                              hdr.magic == kSnapMagicHip || hdr.magic == kSnapMagicCuda);
 	const bool portable_magic =
 		(allow_prefix_slice || (allow_portable_kv && !has_owned_recurrent && !has_mtp)) &&
 		!experts_only && any_known_magic;
-	const bool layer_range_ok = allow_prefix_slice
-					    ? (layer_start == 0u && hdr.layer_start == 0u &&
-					       layer_end <= hdr.layer_end && !experts_only)
-					    : (hdr.layer_start == layer_start && hdr.layer_end == layer_end);
+	const bool layer_range_ok =
+		allow_prefix_slice ? (layer_start == 0u && hdr.layer_start == 0u &&
+	                              layer_end <= hdr.layer_end && !experts_only)
+				   : (hdr.layer_start == layer_start && hdr.layer_end == layer_end);
 	const bool mtp_ok = allow_prefix_slice ? !has_mtp : (hdr.has_mtp == (has_mtp ? 1u : 0u));
-	if ((hdr.magic != expected_magic && !portable_magic) ||
-	    !layer_range_ok || !mtp_ok ||
+	if ((hdr.magic != expected_magic && !portable_magic) || !layer_range_ok || !mtp_ok ||
 	    hdr.experts_only != (experts_only ? 1u : 0u) ||
 	    hdr.kv_type_k != static_cast<uint32_t>(expected_kv_k) ||
 	    hdr.kv_type_v != static_cast<uint32_t>(expected_kv_v))
@@ -504,9 +492,9 @@ public:
 	 * PrefillAccel so the prefill GPU restores directly from the decode GPU's single snapshot.
 	 */
 	virtual int restore_state_snapshot_prefix_slot(uint32_t /*slot_id*/,
-						       const StateSnapshot & /*snap*/,
-						       uint32_t /*restore_seq_len*/ = 0u,
-						       uint32_t /*skip_kv_blocks*/ = 0u)
+	                                               const StateSnapshot & /*snap*/,
+	                                               uint32_t /*restore_seq_len*/ = 0u,
+	                                               uint32_t /*skip_kv_blocks*/ = 0u)
 	{
 		return -ENOTSUP;
 	}
@@ -653,31 +641,19 @@ public:
 	 *   - LinearAttention: fixed-size conv1d + DeltaNet/KDA S (+ PLE conv if PLE layer)
 	 */
 	virtual size_t layer_state_bytes(uint32_t layer, uint32_t n_tokens) const = 0;
-	virtual int    export_layer_state_slot(uint32_t slot_id,
-					       uint32_t layer,
-					       uint32_t pos_start,
-					       uint32_t n_tokens,
-					       macrdna_metal_buf_t *shared,
-					       size_t byte_offset) = 0;
-	virtual int    import_layer_state_slot(uint32_t slot_id,
-					       uint32_t layer,
-					       uint32_t pos_start,
-					       uint32_t n_tokens,
-					       macrdna_metal_buf_t *shared,
-					       size_t byte_offset) = 0;
-	int export_layer_state(uint32_t layer,
-			       uint32_t pos_start,
-			       uint32_t n_tokens,
-			       macrdna_metal_buf_t *shared,
-			       size_t byte_offset)
+	virtual int export_layer_state_slot(uint32_t slot_id, uint32_t layer, uint32_t pos_start,
+	                                    uint32_t n_tokens, macrdna_metal_buf_t *shared,
+	                                    size_t byte_offset) = 0;
+	virtual int import_layer_state_slot(uint32_t slot_id, uint32_t layer, uint32_t pos_start,
+	                                    uint32_t n_tokens, macrdna_metal_buf_t *shared,
+	                                    size_t byte_offset) = 0;
+	int export_layer_state(uint32_t layer, uint32_t pos_start, uint32_t n_tokens,
+	                       macrdna_metal_buf_t *shared, size_t byte_offset)
 	{
 		return export_layer_state_slot(0u, layer, pos_start, n_tokens, shared, byte_offset);
 	}
-	int import_layer_state(uint32_t layer,
-			       uint32_t pos_start,
-			       uint32_t n_tokens,
-			       macrdna_metal_buf_t *shared,
-			       size_t byte_offset)
+	int import_layer_state(uint32_t layer, uint32_t pos_start, uint32_t n_tokens,
+	                       macrdna_metal_buf_t *shared, size_t byte_offset)
 	{
 		return import_layer_state_slot(0u, layer, pos_start, n_tokens, shared, byte_offset);
 	}
