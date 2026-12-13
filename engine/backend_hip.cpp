@@ -1331,6 +1331,16 @@ public:
 			ple_table_scale_ = manifest.ple_table_scale;
 		}
 
+		if (cfg_.is_bidirectional() &&
+		    (cfg_.head_dim == 0u || cfg_.head_dim > 256u ||
+		     cfg_.n_kv_heads == 0u || (cfg_.n_heads % cfg_.n_kv_heads) != 0u)) {
+			std::fprintf(stderr,
+				     "HipBackend: unsupported bidirectional attention geometry (heads=%u kv_heads=%u head_dim=%u)\n",
+				     cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim);
+			rc = -ENOTSUP;
+			goto fail;
+		}
+
 		if (manifest.has_embed) {
 			rc = upload_matrix_weight(*manifest.token_embd, token_embd_);
 			if (rc != 0)
@@ -1365,8 +1375,6 @@ public:
 					    cfg_.encoder.embed_scale != 1.0f;
 		}
 
-		has_lm_head_ = false;
-
 		if (manifest.has_head) {
 			if (manifest.hc_head.valid) {
 				rc = upload_mhc_block(manifest.hc_head, hc_head_);
@@ -1386,17 +1394,14 @@ public:
 			if (manifest.tied_lm_head && token_embd_.valid()) {
 				lm_head_         = token_embd_;
 				lm_head_aliased_ = true;
-				has_lm_head_     = true;
 			} else if (manifest.has_lm_head && manifest.lm_head) {
 				lm_head_aliased_ = false;
 				rc = upload_matrix_weight(*manifest.lm_head, lm_head_);
 				if (rc != 0)
 					goto fail;
-				has_lm_head_ = true;
 			} else {
 				lm_head_         = {};
 				lm_head_aliased_ = false;
-				has_lm_head_     = false;
 			}
 		}
 
@@ -2130,7 +2135,7 @@ public:
 	{
 		if (!has_head_ || !logits_out)
 			return -EINVAL;
-		if (!has_lm_head_ || !lm_head_.valid())
+		if (!lm_head_.valid())
 			return -ENOTSUP;
 		uint32_t out_tokens = 0u;
 		void    *lm_in      = nullptr;
@@ -2373,15 +2378,18 @@ public:
 
 		void *dev_types = nullptr;
 		if (token_type_embd_ && token_type_ids) {
+			if (token_ids_pending_) {
+				rc = sync();
+				if (rc != 0)
+					return rc;
+			}
 			host_type_ids_.assign(token_type_ids, token_type_ids + n_tokens);
 			rc = memcpy_async(enc_type_ids_buf_, host_type_ids_.data(),
 					  static_cast<size_t>(n_tokens) * sizeof(int32_t), kHipMemcpyHostToDevice);
 			if (rc != 0)
 				return rc;
-			rc = sync(); /* host_type_ids_ is reused by the next call */
-			if (rc != 0)
-				return rc;
-			dev_types = enc_type_ids_buf_;
+			token_ids_pending_ = true;
+			dev_types          = enc_type_ids_buf_;
 		}
 
 		if (position_embd_ || token_type_embd_ || cfg_.encoder.embed_scale != 1.0f) {
@@ -4413,7 +4421,6 @@ private:
 	{
 		static const KernelSpec kEncSpecs[] = {
 			{"layernorm_rows_f32",       &HipBackend::fn_enc_layernorm_},
-			{"add_bias_rows_f32",        &HipBackend::fn_enc_add_bias_},
 			{"gelu_rows_f32",            &HipBackend::fn_enc_gelu_},
 			{"geglu_mul_rows_f32",       &HipBackend::fn_enc_geglu_},
 			{"add_pos_type_embed_f32",   &HipBackend::fn_enc_pos_type_},
@@ -5231,188 +5238,145 @@ private:
 		return 0;
 	}
 
+	/*
+	 * Materializes a [K, R] matrix bundle once and slices contiguous row ranges of sizes
+	 * rows[0..n_slices-1] into separate HipWeight outputs.
+	 */
+	int upload_matrix_row_ranges(const TensorView &tv,
+				     const uint32_t *rows,
+				     uint32_t n_slices,
+				     HipWeight *const *outs)
+	{
+		if (n_slices == 0u || !rows || !outs || tv.ndims < 2u || tv.dims[0] == 0u ||
+		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
+		    tv.dims[1] > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+		uint64_t total_rows = 0u;
+		for (uint32_t s = 0u; s < n_slices; s++) {
+			if (!outs[s] || rows[s] == 0u)
+				return -EINVAL;
+			total_rows += rows[s];
+		}
+		if (total_rows > tv.dims[1])
+			return -EINVAL;
+
+		WeightBundle wb{};
+		int rc = materialize_weight_bundle(tv, wb);
+		if (rc != 0)
+			return rc;
+		const uint32_t K = static_cast<uint32_t>(tv.dims[0]);
+		rc = quant_registry_.validate_bundle(wb, K, static_cast<uint32_t>(tv.dims[1]), false);
+		if (rc != 0)
+			return rc;
+
+		struct SliceSpans {
+			size_t   offs[kMaxWeightPlanes]{};
+			size_t   bytes[kMaxWeightPlanes]{};
+			uint16_t phase[kMaxWeightPlanes]{};
+		};
+		std::vector<SliceSpans> spans(n_slices);
+		for (uint32_t p = 0u; p < wb.n_planes; p++) {
+			const WeightPlane &pl = wb.planes[p];
+			if (!pl.data)
+				return -EINVAL;
+			uint64_t row_off = 0u;
+			for (uint32_t s = 0u; s < n_slices; s++) {
+				rc = weight_plane_row_slice_span(pl, tv.dims[1], row_off, rows[s],
+								 spans[s].offs[p], spans[s].bytes[p],
+								 &spans[s].phase[p]);
+				if (rc != 0)
+					return rc;
+				row_off += rows[s];
+			}
+		}
+
+		for (uint32_t s = 0u; s < n_slices; s++) {
+			const WeightBundle wb_s = make_sliced_weight_bundle(wb, spans[s].offs, spans[s].bytes,
+									    spans[s].phase);
+			rc = quant_registry_.validate_bundle(wb_s, K, rows[s], false);
+			if (rc != 0)
+				return rc;
+		}
+		rc = quant_registry_.prepare_format(wb.format);
+		if (rc != 0)
+			return rc;
+
+		std::vector<HipWeight> tmps(n_slices);
+		auto release_tmps = [&]() {
+			for (HipWeight &w : tmps)
+				release_weight(w);
+		};
+		for (uint32_t s = 0u; s < n_slices; s++) {
+			HipWeight &w      = tmps[s];
+			w.format          = wb.format;
+			w.type            = wb.ggml_type;
+			w.n_planes        = wb.n_planes;
+			w.bits            = wb.bits;
+			w.group_size      = wb.group_size;
+			w.format_flags    = wb.format_flags;
+			w.format_meta[0]  = wb.format_meta[0];
+			w.format_meta[1]  = wb.format_meta[1];
+			w.K               = K;
+			w.R               = rows[s];
+			for (uint32_t p = 0u; p < wb.n_planes; p++) {
+				w.plane_dtypes[p]   = wb.planes[p].dtype;
+				w.plane_layouts[p]  = wb.planes[p].layout;
+				w.row_bytes[p]      = wb.planes[p].row_bytes;
+				w.plane_bytes[p]    = spans[s].bytes[p];
+				w.tile_r[p]         = wb.planes[p].tile_r;
+				w.tile_k[p]         = wb.planes[p].tile_k;
+				w.tile_row_phase[p] = spans[s].phase[p];
+				rc = upload_raw_dev_rc(wb.planes[p].data + spans[s].offs[p],
+						       spans[s].bytes[p], w.bufs[p]);
+				if (rc != 0) {
+					release_tmps();
+					return rc;
+				}
+			}
+		}
+
+		for (uint32_t s = 0u; s < n_slices; s++) {
+			release_weight(*outs[s]);
+			*outs[s] = tmps[s];
+		}
+		return 0;
+	}
+
 	int upload_matrix_split_rows(const TensorView &tv,
 				     uint32_t rows_a,
 				     uint32_t rows_b,
 				     HipWeight &out_a,
 				     HipWeight &out_b)
 	{
-		if (rows_a == 0u || rows_b == 0u || tv.ndims < 2u || tv.dims[0] == 0u ||
-		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
-		    tv.dims[1] > std::numeric_limits<uint32_t>::max() ||
-		    static_cast<uint64_t>(rows_a) + static_cast<uint64_t>(rows_b) > tv.dims[1])
-			return -EINVAL;
-
-		WeightBundle wb{};
-		int rc = materialize_weight_bundle(tv, wb);
-		if (rc != 0)
-			return rc;
-		rc = quant_registry_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
-						     static_cast<uint32_t>(tv.dims[1]), false);
-		if (rc != 0)
-			return rc;
-
-		size_t   offs_a[kMaxWeightPlanes]{};
-		size_t   bytes_a[kMaxWeightPlanes]{};
-		uint16_t phase_a[kMaxWeightPlanes]{};
-		size_t   offs_b[kMaxWeightPlanes]{};
-		size_t   bytes_b[kMaxWeightPlanes]{};
-		uint16_t phase_b[kMaxWeightPlanes]{};
-		for (uint32_t p = 0u; p < wb.n_planes; p++) {
-			const WeightPlane &pl = wb.planes[p];
-			if (!pl.data)
-				return -EINVAL;
-			int rca = weight_plane_row_slice_span(pl, tv.dims[1], 0u, rows_a,
-							      offs_a[p], bytes_a[p], &phase_a[p]);
-			if (rca != 0)
-				return rca;
-			int rcb = weight_plane_row_slice_span(pl, tv.dims[1], rows_a, rows_b,
-							      offs_b[p], bytes_b[p], &phase_b[p]);
-			if (rcb != 0)
-				return rcb;
-		}
-
-		const WeightBundle wb_a = make_sliced_weight_bundle(wb, offs_a, bytes_a, phase_a);
-		const WeightBundle wb_b = make_sliced_weight_bundle(wb, offs_b, bytes_b, phase_b);
-		const uint32_t K = static_cast<uint32_t>(tv.dims[0]);
-		rc = quant_registry_.validate_bundle(wb_a, K, rows_a, false);
-		if (rc != 0)
-			return rc;
-		rc = quant_registry_.validate_bundle(wb_b, K, rows_b, false);
-		if (rc != 0)
-			return rc;
-		rc = quant_registry_.prepare_format(wb.format);
-		if (rc != 0)
-			return rc;
-
-		HipWeight tmp_a{};
-		HipWeight tmp_b{};
-		tmp_a.format         = tmp_b.format         = wb.format;
-		tmp_a.type           = tmp_b.type           = wb.ggml_type;
-		tmp_a.n_planes       = tmp_b.n_planes       = wb.n_planes;
-		tmp_a.bits           = tmp_b.bits           = wb.bits;
-		tmp_a.group_size     = tmp_b.group_size     = wb.group_size;
-		tmp_a.format_flags   = tmp_b.format_flags   = wb.format_flags;
-		tmp_a.format_meta[0] = tmp_b.format_meta[0] = wb.format_meta[0];
-		tmp_a.format_meta[1] = tmp_b.format_meta[1] = wb.format_meta[1];
-		tmp_a.K              = tmp_b.K              = static_cast<uint32_t>(tv.dims[0]);
-		tmp_a.R              = rows_a;
-		tmp_b.R              = rows_b;
-
-		for (uint32_t p = 0u; p < wb.n_planes; p++) {
-			tmp_a.plane_dtypes[p]  = tmp_b.plane_dtypes[p]  = wb.planes[p].dtype;
-			tmp_a.plane_layouts[p] = tmp_b.plane_layouts[p] = wb.planes[p].layout;
-			tmp_a.row_bytes[p]     = tmp_b.row_bytes[p]     = wb.planes[p].row_bytes;
-			tmp_a.plane_bytes[p]   = bytes_a[p];
-			tmp_b.plane_bytes[p]   = bytes_b[p];
-			tmp_a.tile_r[p]         = tmp_b.tile_r[p]         = wb.planes[p].tile_r;
-			tmp_a.tile_k[p]         = tmp_b.tile_k[p]         = wb.planes[p].tile_k;
-			tmp_a.tile_row_phase[p] = phase_a[p];
-			tmp_b.tile_row_phase[p] = phase_b[p];
-
-			rc = upload_raw_dev_rc(wb.planes[p].data + offs_a[p], bytes_a[p], tmp_a.bufs[p]);
-			if (rc != 0) {
-				release_weight(tmp_a);
-				release_weight(tmp_b);
-				return rc;
-			}
-			rc = upload_raw_dev_rc(wb.planes[p].data + offs_b[p], bytes_b[p], tmp_b.bufs[p]);
-			if (rc != 0) {
-				release_weight(tmp_a);
-				release_weight(tmp_b);
-				return rc;
-			}
-		}
-
-		release_weight(out_a);
-		release_weight(out_b);
-		out_a = tmp_a;
-		out_b = tmp_b;
-		return 0;
+		const uint32_t rows[2]   = {rows_a, rows_b};
+		HipWeight *const outs[2] = {&out_a, &out_b};
+		return upload_matrix_row_ranges(tv, rows, 2u, outs);
 	}
 
-	/* Upload rows [row_off, row_off + n_rows) of a weight matrix as its own HipWeight (fused QKV split). */
-	int upload_matrix_row_range(const TensorView &tv, uint32_t row_off, uint32_t n_rows, HipWeight &out)
-	{
-		if (n_rows == 0u || tv.ndims < 2u || tv.dims[0] == 0u ||
-		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
-		    tv.dims[1] > std::numeric_limits<uint32_t>::max() ||
-		    static_cast<uint64_t>(row_off) + n_rows > tv.dims[1])
-			return -EINVAL;
-
-		WeightBundle wb{};
-		int rc = materialize_weight_bundle(tv, wb);
-		if (rc != 0)
-			return rc;
-		rc = quant_registry_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
-						     static_cast<uint32_t>(tv.dims[1]), false);
-		if (rc != 0)
-			return rc;
-
-		size_t   offs[kMaxWeightPlanes]{};
-		size_t   bytes[kMaxWeightPlanes]{};
-		uint16_t phase[kMaxWeightPlanes]{};
-		for (uint32_t p = 0u; p < wb.n_planes; p++) {
-			if (!wb.planes[p].data)
-				return -EINVAL;
-			rc = weight_plane_row_slice_span(wb.planes[p], tv.dims[1], row_off, n_rows,
-							 offs[p], bytes[p], &phase[p]);
-			if (rc != 0)
-				return rc;
-		}
-		const WeightBundle wb_s = make_sliced_weight_bundle(wb, offs, bytes, phase);
-		const uint32_t     K    = static_cast<uint32_t>(tv.dims[0]);
-		rc = quant_registry_.validate_bundle(wb_s, K, n_rows, false);
-		if (rc != 0)
-			return rc;
-		rc = quant_registry_.prepare_format(wb.format);
-		if (rc != 0)
-			return rc;
-
-		HipWeight tmp{};
-		tmp.format         = wb.format;
-		tmp.type           = wb.ggml_type;
-		tmp.n_planes       = wb.n_planes;
-		tmp.bits           = wb.bits;
-		tmp.group_size     = wb.group_size;
-		tmp.format_flags   = wb.format_flags;
-		tmp.format_meta[0] = wb.format_meta[0];
-		tmp.format_meta[1] = wb.format_meta[1];
-		tmp.K              = K;
-		tmp.R              = n_rows;
-		for (uint32_t p = 0u; p < wb.n_planes; p++) {
-			tmp.plane_dtypes[p]    = wb.planes[p].dtype;
-			tmp.plane_layouts[p]   = wb.planes[p].layout;
-			tmp.row_bytes[p]       = wb.planes[p].row_bytes;
-			tmp.plane_bytes[p]     = bytes[p];
-			tmp.tile_r[p]          = wb.planes[p].tile_r;
-			tmp.tile_k[p]          = wb.planes[p].tile_k;
-			tmp.tile_row_phase[p]  = phase[p];
-			rc = upload_raw_dev_rc(wb.planes[p].data + offs[p], bytes[p], tmp.bufs[p]);
-			if (rc != 0) {
-				release_weight(tmp);
-				return rc;
-			}
-		}
-		release_weight(out);
-		out = tmp;
-		return 0;
-	}
-
-	/* Upload elements [off, off + count) of an F32 vector tensor (fused QKV bias split). */
-	int upload_f32_range(const TensorView *tv, size_t off, size_t count, void *&out_buf)
+	/* Decodes a fused 1D F32 vector once and uploads contiguous sub-ranges into separate device buffers. */
+	int upload_f32_split_ranges(const TensorView *tv,
+				    const size_t *counts,
+				    uint32_t n_slices,
+				    void **const *outs)
 	{
 		std::vector<float> tmp;
 		int rc = load_tensor_f32_from_store(active_store_, tv, upload_scratch_, tmp);
 		if (rc != 0)
 			return rc;
-		if (off + count > tmp.size())
+		size_t total = 0u;
+		for (uint32_t s = 0u; s < n_slices; s++)
+			total += counts[s];
+		if (total > tmp.size())
 			return -EINVAL;
-		void *buf = nullptr;
-		rc = upload_raw_dev_rc(tmp.data() + off, count * sizeof(float), buf);
-		if (rc != 0)
-			return rc;
-		out_buf = buf;
+		size_t off = 0u;
+		for (uint32_t s = 0u; s < n_slices; s++) {
+			void *buf = nullptr;
+			rc = upload_raw_dev_rc(tmp.data() + off, counts[s] * sizeof(float), buf);
+			if (rc != 0)
+				return rc;
+			*outs[s] = buf;
+			off += counts[s];
+		}
 		return 0;
 	}
 
@@ -5690,7 +5654,6 @@ private:
 		free_dev(token_embd_norm_b_);
 		position_rows_     = 0u;
 		type_rows_         = 0u;
-		has_lm_head_       = false;
 		enc_embed_extras_  = false;
 		enc_fused_gate_up_ = false;
 		release_mhc(hc_head_);
@@ -7073,18 +7036,19 @@ private:
 			lw.has_output_gate = m.full_attn.has_output_gate;
 			if (m.full_attn.qkv) {
 				/* Fused Wqkv / bias (ModernBERT): split into the Q, K and V projections. */
-				const uint32_t qd  = cfg_.n_heads * cfg_.head_dim;
-				const uint32_t kvd = cfg_.n_kv_heads * cfg_.head_dim;
-				if ((rc = upload_matrix_row_range(*m.full_attn.qkv, 0u, qd, lw.attn_q)) != 0 ||
-				    (rc = upload_matrix_row_range(*m.full_attn.qkv, qd, kvd, lw.attn_k)) != 0 ||
-				    (rc = upload_matrix_row_range(*m.full_attn.qkv, qd + kvd, kvd, lw.attn_v)) != 0 ||
+				const uint32_t qd        = cfg_.n_heads * cfg_.head_dim;
+				const uint32_t kvd       = cfg_.n_kv_heads * cfg_.head_dim;
+				const uint32_t rows[3]   = {qd, kvd, kvd};
+				HipWeight *const outs[3] = {&lw.attn_q, &lw.attn_k, &lw.attn_v};
+				if ((rc = upload_matrix_row_ranges(*m.full_attn.qkv, rows, 3u, outs)) != 0 ||
 				    (rc = upload_matrix_weight(*m.full_attn.output, lw.attn_output)) != 0)
 					return rc;
-				if (m.full_attn.qkv_bias &&
-				    ((rc = upload_f32_range(m.full_attn.qkv_bias, 0u, qd, lw.attn_q_bias)) != 0 ||
-				     (rc = upload_f32_range(m.full_attn.qkv_bias, qd, kvd, lw.attn_k_bias)) != 0 ||
-				     (rc = upload_f32_range(m.full_attn.qkv_bias, qd + kvd, kvd, lw.attn_v_bias)) != 0))
-					return rc;
+				if (m.full_attn.qkv_bias) {
+					const size_t counts[3] = {qd, kvd, kvd};
+					void **const bias_outs[3] = {&lw.attn_q_bias, &lw.attn_k_bias, &lw.attn_v_bias};
+					if ((rc = upload_f32_split_ranges(m.full_attn.qkv_bias, counts, 3u, bias_outs)) != 0)
+						return rc;
+				}
 			} else if ((rc = upload_matrix_weight(*m.full_attn.q, lw.attn_q)) != 0 ||
 				   (rc = upload_matrix_weight(*m.full_attn.k, lw.attn_k)) != 0 ||
 				   (rc = upload_matrix_weight(*m.full_attn.v, lw.attn_v)) != 0 ||
@@ -10482,14 +10446,12 @@ private:
 	void              *extra_state_ = nullptr;
 	hipFunction_t fn_rmsnorm_           = nullptr;
 	hipFunction_t fn_enc_layernorm_     = nullptr;
-	hipFunction_t fn_enc_add_bias_      = nullptr;
 	hipFunction_t fn_enc_gelu_          = nullptr;
 	hipFunction_t fn_enc_geglu_         = nullptr;
 	hipFunction_t fn_enc_pos_type_      = nullptr;
 	hipFunction_t fn_enc_attn_          = nullptr;
 	bool          enc_embed_extras_     = false; /* position / token-type / embedding-norm / embed_scale stage present */
 	bool          enc_fused_gate_up_    = false;
-	bool          has_lm_head_          = false;
 	hipFunction_t fn_split_q_           = nullptr;
 	hipFunction_t fn_rope_              = nullptr;
 	hipFunction_t fn_kv_write_          = nullptr;

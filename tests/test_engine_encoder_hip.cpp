@@ -149,7 +149,7 @@ struct MiniSafetensorsWriter {
 constexpr uint32_t kV = 64u, kD = 32u, kF = 64u, kL = 2u;
 constexpr uint32_t kMaxPos = 256u;
 
-void write_bert_like_dir(const std::string &dir, bool is_roberta)
+void write_bert_like_dir(const std::string &dir, bool is_roberta, uint32_t D = kD, uint32_t H = 4u, uint32_t F = kF)
 {
 	const std::string model_type = is_roberta ? "xlm-roberta" : "bert";
 	const std::string arch       = is_roberta ? "XLMRobertaModel" : "BertModel";
@@ -158,8 +158,8 @@ void write_bert_like_dir(const std::string &dir, bool is_roberta)
 	std::string       cfg        = "{";
 	cfg += "\"model_type\":\"" + model_type + "\",";
 	cfg += "\"architectures\":[\"" + arch + "\"],";
-	cfg += "\"hidden_size\":32,\"num_hidden_layers\":2,\"num_attention_heads\":4,";
-	cfg += "\"intermediate_size\":64,\"vocab_size\":64,";
+	cfg += "\"hidden_size\":" + std::to_string(D) + ",\"num_hidden_layers\":2,\"num_attention_heads\":" + std::to_string(H) + ",";
+	cfg += "\"intermediate_size\":" + std::to_string(F) + ",\"vocab_size\":64,";
 	cfg += "\"max_position_embeddings\":" + std::to_string(pos_rows) + ",";
 	cfg += "\"type_vocab_size\":" + std::string(is_roberta ? "1" : "2") + ",";
 	if (is_roberta)
@@ -168,30 +168,30 @@ void write_bert_like_dir(const std::string &dir, bool is_roberta)
 	CHECK(write_text(dir + "/config.json", cfg), "write bert-like config.json");
 
 	MiniSafetensorsWriter w;
-	w.add_det(pfx + "embeddings.word_embeddings.weight", {kV, kD}, 101u);
-	w.add_det(pfx + "embeddings.position_embeddings.weight", {pos_rows, kD}, 102u);
-	w.add_det(pfx + "embeddings.token_type_embeddings.weight", {is_roberta ? 1u : 2u, kD}, 103u);
-	w.add_det(pfx + "embeddings.LayerNorm.weight", {kD}, 105u, 0.3f);
-	w.add_det(pfx + "embeddings.LayerNorm.bias", {kD}, 104u, 0.05f);
+	w.add_det(pfx + "embeddings.word_embeddings.weight", {kV, D}, 101u);
+	w.add_det(pfx + "embeddings.position_embeddings.weight", {pos_rows, D}, 102u);
+	w.add_det(pfx + "embeddings.token_type_embeddings.weight", {is_roberta ? 1u : 2u, D}, 103u);
+	w.add_det(pfx + "embeddings.LayerNorm.weight", {D}, 105u, 0.3f);
+	w.add_det(pfx + "embeddings.LayerNorm.bias", {D}, 104u, 0.05f);
 	for (uint32_t l = 0; l < kL; l++) {
 		const std::string lp = pfx + "encoder.layer." + std::to_string(l) + ".";
 		const uint32_t    s  = 200u + l * 30u;
-		w.add_det(lp + "attention.self.query.weight", {kD, kD}, s + 1u);
-		w.add_det(lp + "attention.self.query.bias", {kD}, s + 2u, 0.05f);
-		w.add_det(lp + "attention.self.key.weight", {kD, kD}, s + 3u);
-		w.add_det(lp + "attention.self.key.bias", {kD}, s + 4u, 0.05f);
-		w.add_det(lp + "attention.self.value.weight", {kD, kD}, s + 5u);
-		w.add_det(lp + "attention.self.value.bias", {kD}, s + 6u, 0.05f);
-		w.add_det(lp + "attention.output.dense.weight", {kD, kD}, s + 7u);
-		w.add_det(lp + "attention.output.dense.bias", {kD}, s + 8u, 0.05f);
-		w.add_det(lp + "attention.output.LayerNorm.weight", {kD}, s + 15u, 0.3f);
-		w.add_det(lp + "attention.output.LayerNorm.bias", {kD}, s + 9u, 0.05f);
-		w.add_det(lp + "intermediate.dense.weight", {kF, kD}, s + 10u);
-		w.add_det(lp + "intermediate.dense.bias", {kF}, s + 11u, 0.05f);
-		w.add_det(lp + "output.dense.weight", {kD, kF}, s + 12u);
-		w.add_det(lp + "output.dense.bias", {kD}, s + 13u, 0.05f);
-		w.add_det(lp + "output.LayerNorm.weight", {kD}, s + 16u, 0.3f);
-		w.add_det(lp + "output.LayerNorm.bias", {kD}, s + 14u, 0.05f);
+		w.add_det(lp + "attention.self.query.weight", {D, D}, s + 1u);
+		w.add_det(lp + "attention.self.query.bias", {D}, s + 2u, 0.05f);
+		w.add_det(lp + "attention.self.key.weight", {D, D}, s + 3u);
+		w.add_det(lp + "attention.self.key.bias", {D}, s + 4u, 0.05f);
+		w.add_det(lp + "attention.self.value.weight", {D, D}, s + 5u);
+		w.add_det(lp + "attention.self.value.bias", {D}, s + 6u, 0.05f);
+		w.add_det(lp + "attention.output.dense.weight", {D, D}, s + 7u);
+		w.add_det(lp + "attention.output.dense.bias", {D}, s + 8u, 0.05f);
+		w.add_det(lp + "attention.output.LayerNorm.weight", {D}, s + 15u, 0.3f);
+		w.add_det(lp + "attention.output.LayerNorm.bias", {D}, s + 9u, 0.05f);
+		w.add_det(lp + "intermediate.dense.weight", {F, D}, s + 10u);
+		w.add_det(lp + "intermediate.dense.bias", {F}, s + 11u, 0.05f);
+		w.add_det(lp + "output.dense.weight", {D, F}, s + 12u);
+		w.add_det(lp + "output.dense.bias", {D}, s + 13u, 0.05f);
+		w.add_det(lp + "output.LayerNorm.weight", {D}, s + 16u, 0.3f);
+		w.add_det(lp + "output.LayerNorm.bias", {D}, s + 14u, 0.05f);
 	}
 	CHECK(w.write_file(dir + "/model.safetensors"), "write bert-like safetensors");
 }
@@ -301,6 +301,53 @@ void write_embeddinggemma_dir(const std::string &dir)
 	}
 	w.add_det("model.norm.weight", {kD}, 599u, 0.1f);
 	CHECK(w.write_file(dir + "/model.safetensors"), "write gemma3 safetensors");
+}
+
+void write_embeddinggemma_hd256_dir(const std::string &dir)
+{
+	const uint32_t D = 256u, H = 4u, KV = 2u, HD = 256u, F = 128u;
+	const std::string cfg = R"({
+		"model_type": "gemma3_text",
+		"architectures": ["Gemma3TextModel"],
+		"use_bidirectional_attention": true,
+		"hidden_size": 256,
+		"num_hidden_layers": 2,
+		"num_attention_heads": 4,
+		"num_key_value_heads": 2,
+		"head_dim": 256,
+		"intermediate_size": 128,
+		"vocab_size": 64,
+		"max_position_embeddings": 256,
+		"rms_norm_eps": 1e-6,
+		"rope_theta": 1000000.0,
+		"rope_local_base_freq": 10000.0,
+		"sliding_window": 9,
+		"sliding_window_pattern": 2,
+		"query_pre_attn_scalar": 256.0
+	})";
+	CHECK(write_text(dir + "/config.json", cfg), "write gemma3 hd256 config.json");
+
+	MiniSafetensorsWriter w;
+	w.add_det("model.embed_tokens.weight", {kV, D}, 701u);
+	for (uint32_t l = 0; l < kL; l++) {
+		const std::string lp = "model.layers." + std::to_string(l) + ".";
+		const uint32_t    s  = 710u + l * 20u;
+		w.add_det(lp + "input_layernorm.weight", {D}, s + 11u, 0.1f);
+		w.add_det(lp + "post_attention_layernorm.weight", {D}, s + 12u, 0.1f);
+		w.add_det(lp + "pre_feedforward_layernorm.weight", {D}, s + 13u, 0.1f);
+		w.add_det(lp + "post_feedforward_layernorm.weight", {D}, s + 14u, 0.1f);
+		w.add_det(lp + "self_attn.q_proj.weight", {H * HD, D}, s + 1u);
+		w.add_det(lp + "self_attn.k_proj.weight", {KV * HD, D}, s + 2u);
+		w.add_det(lp + "self_attn.v_proj.weight", {KV * HD, D}, s + 3u);
+		w.add_det(lp + "self_attn.o_proj.weight", {D, H * HD}, s + 4u);
+		w.add_det(lp + "self_attn.q_norm.weight", {HD}, s + 15u, 0.1f);
+		w.add_det(lp + "self_attn.k_norm.weight", {HD}, s + 16u, 0.1f);
+		w.add_det(lp + "mlp.gate_proj.weight", {F, D}, s + 5u);
+		w.add_det(lp + "mlp.up_proj.weight", {F, D}, s + 6u);
+		w.add_det(lp + "mlp.down_proj.weight", {D, F}, s + 7u);
+	}
+	w.add_det("model.norm.weight", {D}, 799u, 0.1f);
+	CHECK(w.write_file(dir + "/model.safetensors"), "write gemma3 hd256 safetensors");
 }
 
 void write_headless_qwen3_dir(const std::string &dir)
@@ -445,6 +492,20 @@ void run_model(const char *name, const std::string &dir, bool use_types, bool bi
 	std::vector<float> logits(cfg.vocab_size);
 	CHECK(hip->final_norm_and_lm_head(1u, true, logits.data()) == -ENOTSUP, "headless LM head -> ENOTSUP");
 
+	if (use_types) {
+		const int32_t tok_one = 3;
+		const int32_t bad_hi  = static_cast<int32_t>(cfg.encoder.type_vocab_size);
+		const int32_t bad_neg = -1;
+		CHECK(hip->embed_tokens_with_types(&tok_one, &bad_hi, 1u) == -EINVAL,
+		      "out-of-range type_id >= type_vocab_size -> -EINVAL");
+		CHECK(hip->embed_tokens_with_types(&tok_one, &bad_neg, 1u) == -EINVAL,
+		      "negative type_id -> -EINVAL");
+		std::vector<int32_t> too_many_toks(kMaxPos + 1u, 3);
+		std::vector<int32_t> too_many_types(kMaxPos + 1u, 0);
+		CHECK(hip->embed_tokens_with_types(too_many_toks.data(), too_many_types.data(), kMaxPos + 1u) == -EINVAL,
+		      "pos_embd_offset + N > position_rows -> -EINVAL");
+	}
+
 	EncoderHeadWeights hw{};
 	if (check_dense)
 		CHECK(encoder_load_head_weights(*st, cfg, hw, &err) == 0, "load ST dense head");
@@ -505,6 +566,11 @@ int main()
 		run_model("bert", dir, true, true, false);
 	}
 	{
+		const std::string dir = td.path + "/bert_hd64";
+		write_bert_like_dir(dir, false, 256u, 4u, 128u);
+		run_model("bert-hd64", dir, true, true, false);
+	}
+	{
 		const std::string dir = td.path + "/xlmr";
 		write_bert_like_dir(dir, true);
 		run_model("xlm-roberta", dir, true, true, false);
@@ -518,6 +584,11 @@ int main()
 		const std::string dir = td.path + "/embeddinggemma";
 		write_embeddinggemma_dir(dir);
 		run_model("embgemma", dir, false, true, true);
+	}
+	{
+		const std::string dir = td.path + "/embeddinggemma_hd256";
+		write_embeddinggemma_hd256_dir(dir);
+		run_model("embgemma-hd256", dir, false, true, false);
 	}
 	{
 		const std::string dir = td.path + "/qwen3_embedding";

@@ -6,7 +6,6 @@
  * numerical contract of CpuRefBackend (engine/backend_cpu.cpp run_bidir_layer_cpu):
  *
  *   layernorm_rows_f32       per-row LayerNorm (mean / variance, optional weight and bias), in-place safe
- *   add_bias_rows_f32        x[r][c] += bias[c]
  *   gelu_rows_f32            elementwise GELU (mode 0: exact erff, 1: tanh approximation, 2: SiLU)
  *   geglu_mul_rows_f32       act(gate) * up for split [gate | up] buffers or the fused [N, 2 * d_ff] gate_up layout
  *   add_pos_type_embed_f32   h = h * embed_scale + pos_embd[pos_offset + t] + token_type_embd[type_id]
@@ -59,7 +58,7 @@ __device__ __forceinline__ float enc_act(float x, uint32_t mode)
 		const float inner        = kSqrt2OverPi * (x + 0.044715f * x * x * x);
 		return 0.5f * x * (1.0f + tanhf(inner));
 	}
-	return x / (1.0f + expf(-x));
+	return silu_f32(x);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -104,23 +103,6 @@ extern "C" __global__ __launch_bounds__(256) void layernorm_rows_f32(const float
 			y += bias[i];
 		yr[i] = y;
 	}
-}
-
-/* -------------------------------------------------------------------------- */
-/* add_bias_rows_f32: x[r][c] += bias[c]                                      */
-/*   Grid: (ceil(n_rows * dim / 256), 1, 1), Block: (256, 1, 1)               */
-/* -------------------------------------------------------------------------- */
-
-extern "C" __global__ __launch_bounds__(256) void add_bias_rows_f32(float       *x,
-								     const float *bias,
-								     uint32_t     n_rows,
-								     uint32_t     dim)
-{
-	const uint64_t gid   = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	const uint64_t total = static_cast<uint64_t>(n_rows) * dim;
-	if (gid >= total)
-		return;
-	x[gid] += bias[gid % dim];
 }
 
 /* -------------------------------------------------------------------------- */
@@ -227,9 +209,8 @@ extern "C" __global__ __launch_bounds__(128) void bidir_gqa_attention_f32(const 
 {
 	const uint32_t qt = blockIdx.x;
 	const uint32_t h  = blockIdx.y;
-	if (qt >= n_tokens || h >= n_heads)
+	if (qt >= n_tokens || h >= n_heads || head_dim > ENC_ATTN_MAX_HEAD_DIM)
 		return;
-
 	const uint32_t warp = threadIdx.x >> 5;
 	const uint32_t lane = threadIdx.x & 31u;
 	const uint32_t kvh  = h / (n_heads / n_kv_heads);
