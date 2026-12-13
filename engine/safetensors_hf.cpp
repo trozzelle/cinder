@@ -7,6 +7,7 @@
  */
 
 #include "safetensors_hf.h"
+#include "encoder_model.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -83,7 +84,8 @@ void SafetensorsHfArchive::for_each_fingerprint_source(
 	}
 }
 
-int SafetensorsHfArchive::open_shard(const std::string &file_path, std::string *err)
+int SafetensorsHfArchive::open_shard(const std::string &file_path, std::string *err,
+				     const std::string &name_prefix)
 {
 	int fd = ::open(file_path.c_str(), O_RDONLY);
 	if (fd < 0) {
@@ -179,8 +181,17 @@ int SafetensorsHfArchive::open_shard(const std::string &file_path, std::string *
 			return -EINVAL;
 		}
 
+		std::string reg_name = kv.first;
+		if (!name_prefix.empty()) {
+			if (reg_name == "linear.weight" || reg_name == "weight")
+				reg_name = name_prefix + "weight";
+			else if (reg_name == "linear.bias" || reg_name == "bias")
+				reg_name = name_prefix + "bias";
+			else
+				reg_name = name_prefix + reg_name;
+		}
 		SafetensorsRawTensor rt;
-		rt.raw_name = kv.first;
+		rt.raw_name = reg_name;
 		rt.dtype    = dt;
 		uint64_t nelem = 1u;
 		for (const JsonValue &d : shv->as_array()) {
@@ -211,7 +222,7 @@ int SafetensorsHfArchive::open_shard(const std::string &file_path, std::string *
 				return -EINVAL;
 			}
 		}
-		raw_tensors_[kv.first] = std::move(rt);
+		raw_tensors_[reg_name] = std::move(rt);
 	}
 
 	return 0;
@@ -329,6 +340,20 @@ int SafetensorsHfArchive::open_impl(const std::string &path,
 		if (rc != 0) {
 			close();
 			return rc;
+		}
+	}
+
+	if (parse_model_config && !dir_path_.empty()) {
+		std::vector<StDenseModuleFile> dense_files;
+		encoder_discover_st_modules(dir_path_, cfg_, &dense_files);
+		for (const StDenseModuleFile &df : dense_files) {
+			const std::string full_path = hf_join_path(dir_path_, df.rel_path);
+			const std::string pfx = "st_dense." + std::to_string(df.index) + ".";
+			rc = open_shard(full_path, err, pfx);
+			if (rc != 0) {
+				close();
+				return rc;
+			}
 		}
 	}
 

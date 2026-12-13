@@ -652,6 +652,449 @@ void test_wordpiece_tokenizer_and_framing()
 	}
 }
 
+/* Minimal deterministic F32 safetensors writer */
+struct MiniSafetensorsWriter {
+	struct Entry {
+		std::string           name;
+		std::vector<uint64_t> shape;
+		std::vector<float>    vals;
+	};
+	std::vector<Entry> entries;
+
+	void add_f32(const std::string &name,
+		     const std::vector<uint64_t> &shape,
+		     const std::vector<float> &vals)
+	{
+		entries.push_back({name, shape, vals});
+	}
+
+	void add_det(const std::string &name,
+		     const std::vector<uint64_t> &shape,
+		     uint32_t seed,
+		     float scale = 0.1f)
+	{
+		uint64_t ne = 1u;
+		for (uint64_t d : shape)
+			ne *= d;
+		std::vector<float> vals(static_cast<size_t>(ne));
+		uint32_t s = seed ? seed : 1u;
+		for (size_t i = 0; i < vals.size(); i++) {
+			s = s * 1664525u + 1013904223u;
+			const float u = static_cast<float>((s >> 8) & 0xFFFFu) / 32768.0f - 1.0f;
+			vals[i] = u * scale;
+		}
+		entries.push_back({name, shape, std::move(vals)});
+	}
+
+	bool write_file(const std::string &path) const
+	{
+		std::error_code ec;
+		std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+		std::string hdr = "{";
+		uint64_t off = 0u;
+		for (size_t i = 0; i < entries.size(); i++) {
+			const Entry &e = entries[i];
+			const uint64_t nb = static_cast<uint64_t>(e.vals.size()) * sizeof(float);
+			if (i > 0)
+				hdr += ",";
+			hdr += "\"" + e.name + "\":{\"dtype\":\"F32\",\"shape\":[";
+			for (size_t j = 0; j < e.shape.size(); j++) {
+				if (j > 0)
+					hdr += ",";
+				hdr += std::to_string(e.shape[j]);
+			}
+			hdr += "],\"data_offsets\":[" + std::to_string(off) + "," +
+			       std::to_string(off + nb) + "]}";
+			off += nb;
+		}
+		hdr += "}";
+		const uint64_t hlen = hdr.size();
+		std::ofstream f(path, std::ios::binary | std::ios::trunc);
+		if (!f)
+			return false;
+		f.write(reinterpret_cast<const char *>(&hlen), sizeof(hlen));
+		f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+		for (const Entry &e : entries) {
+			f.write(reinterpret_cast<const char *>(e.vals.data()),
+				static_cast<std::streamsize>(e.vals.size() * sizeof(float)));
+		}
+		return static_cast<bool>(f);
+	}
+};
+
+void write_bert_like_dir(const std::string &dir,
+			 const std::string &model_type,
+			 const std::string &arch_str,
+			 bool is_roberta,
+			 bool with_cls)
+{
+	const uint32_t V = 64u, D = 32u, H = 4u, F = 64u, L = 2u;
+	const uint32_t max_pos = is_roberta ? 34u : 32u;
+	const std::string pfx = is_roberta ? "roberta." : "bert.";
+	std::string cfg = "{";
+	cfg += "\"model_type\":\"" + model_type + "\",";
+	cfg += "\"architectures\":[\"" + arch_str + "\"],";
+	cfg += "\"hidden_size\":32,\"num_hidden_layers\":2,\"num_attention_heads\":4,";
+	cfg += "\"intermediate_size\":64,\"vocab_size\":64,";
+	cfg += "\"max_position_embeddings\":" + std::to_string(max_pos) + ",";
+	cfg += "\"type_vocab_size\":" + std::string(is_roberta ? "1" : "2") + ",";
+	if (is_roberta)
+		cfg += "\"pad_token_id\":1,";
+	cfg += "\"layer_norm_eps\":1e-5,\"hidden_act\":\"gelu\"";
+	if (with_cls)
+		cfg += ",\"num_labels\":1";
+	cfg += "}";
+	CHECK(write_text(dir + "/config.json", cfg), "write bert-like config.json");
+
+	MiniSafetensorsWriter w;
+	w.add_det(pfx + "embeddings.word_embeddings.weight", {V, D}, 101u);
+	w.add_det(pfx + "embeddings.position_embeddings.weight", {max_pos, D}, 102u);
+	w.add_det(pfx + "embeddings.token_type_embeddings.weight", {is_roberta ? 1u : 2u, D}, 103u);
+	w.add_f32(pfx + "embeddings.LayerNorm.weight", {D}, std::vector<float>(D, 1.0f));
+	w.add_det(pfx + "embeddings.LayerNorm.bias", {D}, 104u, 0.05f);
+	for (uint32_t l = 0; l < L; l++) {
+		const std::string lp = pfx + "encoder.layer." + std::to_string(l) + ".";
+		const uint32_t s = 200u + l * 30u;
+		w.add_det(lp + "attention.self.query.weight", {D, D}, s + 1u);
+		w.add_det(lp + "attention.self.query.bias",   {D},    s + 2u, 0.05f);
+		w.add_det(lp + "attention.self.key.weight",   {D, D}, s + 3u);
+		w.add_det(lp + "attention.self.key.bias",     {D},    s + 4u, 0.05f);
+		w.add_det(lp + "attention.self.value.weight", {D, D}, s + 5u);
+		w.add_det(lp + "attention.self.value.bias",   {D},    s + 6u, 0.05f);
+		w.add_det(lp + "attention.output.dense.weight", {D, D}, s + 7u);
+		w.add_det(lp + "attention.output.dense.bias",   {D},    s + 8u, 0.05f);
+		w.add_f32(lp + "attention.output.LayerNorm.weight", {D}, std::vector<float>(D, 1.0f));
+		w.add_det(lp + "attention.output.LayerNorm.bias",   {D}, s + 9u, 0.05f);
+		w.add_det(lp + "intermediate.dense.weight", {F, D}, s + 10u);
+		w.add_det(lp + "intermediate.dense.bias",   {F},    s + 11u, 0.05f);
+		w.add_det(lp + "output.dense.weight",       {D, F}, s + 12u);
+		w.add_det(lp + "output.dense.bias",         {D},    s + 13u, 0.05f);
+		w.add_f32(lp + "output.LayerNorm.weight",   {D},    std::vector<float>(D, 1.0f));
+		w.add_det(lp + "output.LayerNorm.bias",     {D},    s + 14u, 0.05f);
+	}
+	if (with_cls) {
+		if (is_roberta) {
+			w.add_det("classifier.dense.weight",    {D, D}, 901u);
+			w.add_det("classifier.dense.bias",      {D},    902u, 0.05f);
+			w.add_det("classifier.out_proj.weight", {1, D}, 903u);
+			w.add_det("classifier.out_proj.bias",   {1},    904u, 0.05f);
+		} else {
+			w.add_det(pfx + "pooler.dense.weight", {D, D}, 901u);
+			w.add_det(pfx + "pooler.dense.bias",   {D},    902u, 0.05f);
+			w.add_det("classifier.weight",         {1, D}, 903u);
+			w.add_det("classifier.bias",           {1},    904u, 0.05f);
+		}
+	}
+	CHECK(w.write_file(dir + "/model.safetensors"), "write bert-like safetensors");
+	(void)H;
+}
+
+void write_modernbert_dir(const std::string &dir, bool with_cls)
+{
+	const uint32_t V = 64u, D = 32u, F = 64u, L = 2u;
+	std::string cfg = R"({
+		"model_type": "modernbert",
+		"architectures": [)" + std::string(with_cls ? "\"ModernBertForSequenceClassification\"" : "\"ModernBertModel\"") + R"(],
+		"hidden_size": 32,
+		"num_hidden_layers": 2,
+		"num_attention_heads": 4,
+		"intermediate_size": 64,
+		"vocab_size": 64,
+		"max_position_embeddings": 128,
+		"norm_eps": 1e-5,
+		"global_rope_theta": 160000.0,
+		"local_rope_theta": 10000.0,
+		"global_attn_every_n_layers": 2,
+		"local_attention": 4,
+		"classifier_pooling": "mean"
+	})";
+	CHECK(write_text(dir + "/config.json", cfg), "write modernbert config.json");
+
+	MiniSafetensorsWriter w;
+	w.add_det("model.embeddings.tok_embeddings.weight", {V, D}, 301u);
+	w.add_f32("model.embeddings.norm.weight", {D}, std::vector<float>(D, 1.0f));
+	for (uint32_t l = 0; l < L; l++) {
+		const std::string lp = "model.layers." + std::to_string(l) + ".";
+		const uint32_t s = 400u + l * 20u;
+		if (l > 0u)
+			w.add_f32(lp + "attn_norm.weight", {D}, std::vector<float>(D, 1.0f));
+		w.add_det(lp + "attn.Wqkv.weight", {3u * D, D}, s + 1u);
+		w.add_det(lp + "attn.Wo.weight",   {D, D},      s + 2u);
+		w.add_f32(lp + "mlp_norm.weight",  {D},         std::vector<float>(D, 1.0f));
+		w.add_det(lp + "mlp.Wi.weight",    {2u * F, D}, s + 3u);
+		w.add_det(lp + "mlp.Wo.weight",    {D, F},      s + 4u);
+	}
+	w.add_f32("model.final_norm.weight", {D}, std::vector<float>(D, 1.0f));
+	if (with_cls) {
+		w.add_det("head.dense.weight",  {D, D}, 490u);
+		w.add_f32("head.norm.weight",   {D},    std::vector<float>(D, 1.0f));
+		w.add_det("classifier.weight",  {1, D}, 491u);
+		w.add_det("classifier.bias",    {1},    492u, 0.05f);
+	}
+	CHECK(w.write_file(dir + "/model.safetensors"), "write modernbert safetensors");
+}
+
+void write_embeddinggemma_dir(const std::string &dir)
+{
+	const uint32_t V = 64u, D = 32u, H = 4u, KV = 2u, HD = 8u, F = 64u, L = 2u;
+	const std::string cfg = R"({
+		"model_type": "gemma3_text",
+		"architectures": ["Gemma3TextModel"],
+		"use_bidirectional_attention": true,
+		"hidden_size": 32,
+		"num_hidden_layers": 2,
+		"num_attention_heads": 4,
+		"num_key_value_heads": 2,
+		"head_dim": 8,
+		"intermediate_size": 64,
+		"vocab_size": 64,
+		"max_position_embeddings": 128,
+		"rms_norm_eps": 1e-6,
+		"rope_theta": 1000000.0,
+		"rope_local_base_freq": 10000.0,
+		"sliding_window": 3,
+		"sliding_window_pattern": 2,
+		"query_pre_attn_scalar": 8.0
+	})";
+	CHECK(write_text(dir + "/config.json", cfg), "write gemma3 config.json");
+
+	/* SentenceTransformers modules.json + 1_Pooling + 2_Dense + 3_Dense */
+	const std::string modules = R"([
+		{"idx": 0, "name": "0", "path": "", "type": "sentence_transformers.models.Transformer"},
+		{"idx": 1, "name": "1", "path": "1_Pooling", "type": "sentence_transformers.models.Pooling"},
+		{"idx": 2, "name": "2", "path": "2_Dense", "type": "sentence_transformers.models.Dense"},
+		{"idx": 3, "name": "3", "path": "3_Dense", "type": "sentence_transformers.models.Dense"},
+		{"idx": 4, "name": "4", "path": "4_Normalize", "type": "sentence_transformers.models.Normalize"}
+	])";
+	CHECK(write_text(dir + "/modules.json", modules), "write modules.json");
+	CHECK(write_text(dir + "/1_Pooling/config.json",
+			 R"({"pooling_mode_mean_tokens": true, "pooling_mode_cls_token": false})"),
+	      "write 1_Pooling/config.json");
+	CHECK(write_text(dir + "/2_Dense/config.json",
+			 R"({"in_features": 32, "out_features": 24, "bias": false, "activation_function": "torch.nn.modules.linear.Identity"})"),
+	      "write 2_Dense/config.json");
+	CHECK(write_text(dir + "/3_Dense/config.json",
+			 R"({"in_features": 24, "out_features": 16, "bias": false, "activation_function": "torch.nn.modules.linear.Identity"})"),
+	      "write 3_Dense/config.json");
+
+	MiniSafetensorsWriter d2, d3;
+	d2.add_det("linear.weight", {24u, 32u}, 580u);
+	d3.add_det("linear.weight", {16u, 24u}, 581u);
+	CHECK(d2.write_file(dir + "/2_Dense/model.safetensors"), "write 2_Dense/model.safetensors");
+	CHECK(d3.write_file(dir + "/3_Dense/model.safetensors"), "write 3_Dense/model.safetensors");
+
+	MiniSafetensorsWriter w;
+	w.add_det("model.embed_tokens.weight", {V, D}, 501u);
+	for (uint32_t l = 0; l < L; l++) {
+		const std::string lp = "model.layers." + std::to_string(l) + ".";
+		const uint32_t s = 510u + l * 20u;
+		/* Zero-centered norm weights (store 0.05 -> runtime adds 1.0 -> 1.05) */
+		w.add_f32(lp + "input_layernorm.weight",           {D}, std::vector<float>(D, 0.05f));
+		w.add_f32(lp + "post_attention_layernorm.weight",  {D}, std::vector<float>(D, 0.04f));
+		w.add_f32(lp + "pre_feedforward_layernorm.weight", {D}, std::vector<float>(D, 0.03f));
+		w.add_f32(lp + "post_feedforward_layernorm.weight",{D}, std::vector<float>(D, 0.02f));
+		w.add_det(lp + "self_attn.q_proj.weight", {H * HD, D},  s + 1u);
+		w.add_det(lp + "self_attn.k_proj.weight", {KV * HD, D}, s + 2u);
+		w.add_det(lp + "self_attn.v_proj.weight", {KV * HD, D}, s + 3u);
+		w.add_det(lp + "self_attn.o_proj.weight", {D, H * HD},  s + 4u);
+		w.add_f32(lp + "self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 0.01f));
+		w.add_f32(lp + "self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 0.01f));
+		w.add_det(lp + "mlp.gate_proj.weight", {F, D}, s + 5u);
+		w.add_det(lp + "mlp.up_proj.weight",   {F, D}, s + 6u);
+		w.add_det(lp + "mlp.down_proj.weight", {D, F}, s + 7u);
+	}
+	w.add_f32("model.norm.weight", {D}, std::vector<float>(D, 0.06f));
+	CHECK(w.write_file(dir + "/model.safetensors"), "write gemma3 safetensors");
+}
+
+void write_headless_qwen3_dir(const std::string &dir)
+{
+	const uint32_t V = 64u, D = 32u, H = 4u, KV = 2u, HD = 8u, F = 64u, L = 2u;
+	const std::string cfg = R"({
+		"model_type": "qwen3",
+		"architectures": ["Qwen3Model"],
+		"tie_word_embeddings": false,
+		"hidden_size": 32,
+		"num_hidden_layers": 2,
+		"num_attention_heads": 4,
+		"num_key_value_heads": 2,
+		"head_dim": 8,
+		"intermediate_size": 64,
+		"vocab_size": 64,
+		"max_position_embeddings": 128,
+		"rms_norm_eps": 1e-6,
+		"rope_theta": 1000000.0
+	})";
+	CHECK(write_text(dir + "/config.json", cfg), "write headless qwen3 config.json");
+
+	MiniSafetensorsWriter w;
+	w.add_det("model.embed_tokens.weight", {V, D}, 601u);
+	for (uint32_t l = 0; l < L; l++) {
+		const std::string lp = "model.layers." + std::to_string(l) + ".";
+		const uint32_t s = 610u + l * 20u;
+		w.add_f32(lp + "input_layernorm.weight",          {D}, std::vector<float>(D, 1.0f));
+		w.add_f32(lp + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 1.0f));
+		w.add_det(lp + "self_attn.q_proj.weight", {H * HD, D},  s + 1u);
+		w.add_det(lp + "self_attn.k_proj.weight", {KV * HD, D}, s + 2u);
+		w.add_det(lp + "self_attn.v_proj.weight", {KV * HD, D}, s + 3u);
+		w.add_det(lp + "self_attn.o_proj.weight", {D, H * HD},  s + 4u);
+		w.add_f32(lp + "self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+		w.add_f32(lp + "self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+		w.add_det(lp + "mlp.gate_proj.weight", {F, D}, s + 5u);
+		w.add_det(lp + "mlp.up_proj.weight",   {F, D}, s + 6u);
+		w.add_det(lp + "mlp.down_proj.weight", {D, F}, s + 7u);
+	}
+	w.add_f32("model.norm.weight", {D}, std::vector<float>(D, 1.0f));
+	CHECK(w.write_file(dir + "/model.safetensors"), "write headless qwen3 safetensors");
+}
+
+void test_encoder_loaders_and_manifests()
+{
+	ScopedTempDir td("loaders");
+	std::string err;
+
+	/* 1. BERT ForSequenceClassification */
+	{
+		const std::string dir = td.path + "/bert_cls";
+		write_bert_like_dir(dir, "bert", "BertForSequenceClassification", false, true);
+		std::unique_ptr<ModelStore> st;
+		CHECK(open_model_store(dir, st, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(st->parse_model_config(cfg, &err) == 0, err.c_str());
+		CHECK(cfg.arch == ArchKind::Bert && cfg.encoder.task == ModelTask::CrossEncoderRerank, "bert cls task");
+		CHECK(cfg.encoder.classifier_kind == ClassifierHeadKind::BertPooler, "bert pooler head kind");
+		WeightLoadPlan plan{0u, cfg.n_layers, true, true, {}};
+		ModelWeightManifest m{};
+		CHECK(resolve_model_weights(*st, cfg, plan, m) == 0, "bert cls manifest");
+		CHECK(!m.has_lm_head && m.lm_head == nullptr, "bert cls headless");
+		CHECK(m.position_embd != nullptr && m.token_type_embd != nullptr && m.token_embd_norm != nullptr, "bert embd tables");
+		CHECK(m.layers[0].attn_post_norm != nullptr && m.layers[0].ffn_post_norm != nullptr, "bert post norms");
+		CHECK(m.cls_pooler != nullptr && m.cls_output != nullptr, "bert cls head tensors");
+		EncoderHeadWeights hw{};
+		CHECK(encoder_load_head_weights(*st, cfg, hw, &err) == 0, err.c_str());
+		CHECK(hw.cls_pooler.valid() && hw.cls_output.valid(), "bert cls head loaded");
+	}
+
+	/* 2. XLM-RoBERTa embedding & cross-encoder */
+	{
+		const std::string dir = td.path + "/xlmr_emb";
+		write_bert_like_dir(dir, "xlm-roberta", "XLMRobertaModel", true, false);
+		std::unique_ptr<ModelStore> st;
+		CHECK(open_model_store(dir, st, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(st->parse_model_config(cfg, &err) == 0, err.c_str());
+		CHECK(cfg.arch == ArchKind::Bert && cfg.encoder.task == ModelTask::Embedding, "xlmr embed task");
+		CHECK(cfg.encoder.pos_embd_offset == 2u && cfg.encoder.is_roberta_framing, "xlmr offset & framing");
+		WeightLoadPlan plan{0u, cfg.n_layers, true, true, {}};
+		ModelWeightManifest m{};
+		CHECK(resolve_model_weights(*st, cfg, plan, m) == 0, "xlmr embed manifest");
+		CHECK(!m.has_lm_head, "xlmr embed headless");
+	}
+
+	/* 3. ModernBERT (fused Wqkv + Wi + layer-0 norm skip) */
+	{
+		const std::string dir = td.path + "/modernbert_cls";
+		write_modernbert_dir(dir, true);
+		std::unique_ptr<ModelStore> st;
+		CHECK(open_model_store(dir, st, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(st->parse_model_config(cfg, &err) == 0, err.c_str());
+		CHECK(cfg.arch == ArchKind::ModernBert && cfg.encoder.task == ModelTask::CrossEncoderRerank, "modernbert cls");
+		WeightLoadPlan plan{0u, cfg.n_layers, true, true, {}};
+		ModelWeightManifest m{};
+		CHECK(resolve_model_weights(*st, cfg, plan, m) == 0, "modernbert manifest");
+		CHECK(m.layers[0].attn_norm == nullptr && m.layers[1].attn_norm != nullptr, "modernbert layer-0 attn_norm skip");
+		CHECK(m.layers[0].full_attn.qkv != nullptr && m.layers[0].dense_ffn.gate_up != nullptr, "modernbert fused Wqkv/Wi");
+		CHECK(m.cls_pooler != nullptr && m.cls_norm != nullptr && m.cls_output != nullptr, "modernbert cls head");
+	}
+
+	/* 4. EmbeddingGemma (gemma3_text + zero-centered norm +1.0 + ST Dense modules) */
+	{
+		const std::string dir = td.path + "/embeddinggemma";
+		write_embeddinggemma_dir(dir);
+		std::unique_ptr<ModelStore> st;
+		CHECK(open_model_store(dir, st, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(st->parse_model_config(cfg, &err) == 0, err.c_str());
+		CHECK(cfg.arch == ArchKind::Gemma3 && cfg.is_bidirectional(), "embeddinggemma arch");
+		CHECK(cfg.encoder.st_dense_layers.size() == 2u, "embeddinggemma 2 ST dense layers");
+		CHECK(encoder_output_dim(cfg) == 16u, "embeddinggemma projected dim == 16");
+		WeightLoadPlan plan{0u, cfg.n_layers, true, true, {}};
+		ModelWeightManifest m{};
+		CHECK(resolve_model_weights(*st, cfg, plan, m) == 0, "embeddinggemma manifest");
+		CHECK(m.layers[0].attn_post_norm != nullptr && m.layers[0].ffn_post_norm != nullptr, "gemma3 4 norms");
+		/* Verify zero-centered norm +1.0 materialization */
+		std::vector<uint8_t> scratch;
+		const uint8_t *ptr = nullptr;
+		size_t nb = 0u;
+		CHECK(st->materialize_tensor(*m.output_norm, scratch, &ptr, &nb, &err) == 0, err.c_str());
+		CHECK(nb == cfg.d_model * sizeof(float), "gemma3 output_norm materialized f32");
+		float first_val = 0.0f;
+		std::memcpy(&first_val, ptr, sizeof(float));
+		CHECK_NEAR(first_val, 1.06f, 1e-5f, "gemma3 zero-centered norm adds +1.0");
+		EncoderHeadWeights hw{};
+		CHECK(encoder_load_head_weights(*st, cfg, hw, &err) == 0, err.c_str());
+		CHECK(hw.st_dense.size() == 2u && hw.st_dense[0].out_dim == 24u && hw.st_dense[1].out_dim == 16u,
+		      "embeddinggemma ST dense weights loaded");
+	}
+
+	/* 5. Headless Qwen3-Embedding */
+	{
+		const std::string dir = td.path + "/qwen3_embed";
+		write_headless_qwen3_dir(dir);
+		std::unique_ptr<ModelStore> st;
+		CHECK(open_model_store(dir, st, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(st->parse_model_config(cfg, &err) == 0, err.c_str());
+		CHECK(cfg.arch == ArchKind::Qwen3 && cfg.encoder.task == ModelTask::Embedding, "qwen3 embed task");
+		CHECK(!cfg.tied_embeddings && cfg.encoder.default_pool == EmbedPoolMode::LastToken, "qwen3 embed pool/untied");
+		WeightLoadPlan plan{0u, cfg.n_layers, true, true, {}};
+		ModelWeightManifest m{};
+		CHECK(resolve_model_weights(*st, cfg, plan, m) == 0, "qwen3 headless manifest");
+		CHECK(!m.has_lm_head && m.lm_head == nullptr && m.output_norm != nullptr, "qwen3 headless manifest fields");
+	}
+
+	/* 6. Synthetic BERT GGUF */
+	{
+		const uint32_t V = 32u, D = 16u, F = 32u;
+		MiniGgufWriter w;
+		w.add_str("general.architecture", "bert");
+		w.add_u32("bert.block_count", 1u);
+		w.add_u32("bert.embedding_length", D);
+		w.add_u32("bert.feed_forward_length", F);
+		w.add_u32("bert.attention.head_count", 2u);
+		w.add_u32("bert.context_length", 64u);
+		w.add_f32("bert.attention.layer_norm_epsilon", 1e-12f);
+		w.add_u32("bert.pooling_type", 2u);
+		w.add_f32_tensor_vals("token_embd.weight", {D, V}, std::vector<float>(D * V, 0.01f));
+		w.add_f32_tensor_vals("position_embd.weight", {D, 64u}, std::vector<float>(D * 64u, 0.01f));
+		w.add_f32_tensor_vals("token_types.weight", {D, 2u}, std::vector<float>(D * 2u, 0.01f));
+		w.add_f32_tensor_vals("token_embd_norm.weight", {D}, std::vector<float>(D, 1.0f));
+		w.add_f32_tensor_vals("token_embd_norm.bias",   {D}, std::vector<float>(D, 0.0f));
+		w.add_f32_tensor_vals("blk.0.attn_q.weight", {D, D}, std::vector<float>(D * D, 0.01f));
+		w.add_f32_tensor_vals("blk.0.attn_k.weight", {D, D}, std::vector<float>(D * D, 0.01f));
+		w.add_f32_tensor_vals("blk.0.attn_v.weight", {D, D}, std::vector<float>(D * D, 0.01f));
+		w.add_f32_tensor_vals("blk.0.attn_output.weight", {D, D}, std::vector<float>(D * D, 0.01f));
+		w.add_f32_tensor_vals("blk.0.attn_output_norm.weight", {D}, std::vector<float>(D, 1.0f));
+		w.add_f32_tensor_vals("blk.0.ffn_up.weight", {D, F}, std::vector<float>(D * F, 0.01f));
+		w.add_f32_tensor_vals("blk.0.ffn_down.weight", {F, D}, std::vector<float>(F * D, 0.01f));
+		w.add_f32_tensor_vals("blk.0.layer_output_norm.weight", {D}, std::vector<float>(D, 1.0f));
+		const std::string gp = td.path + "/bert_synth.gguf";
+		CHECK(w.write_file(gp), "write bert synth gguf");
+		std::unique_ptr<ModelStore> st;
+		CHECK(open_model_store(gp, st, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(st->parse_model_config(cfg, &err) == 0, err.c_str());
+		CHECK(cfg.arch == ArchKind::Bert && cfg.is_bidirectional(), "bert gguf arch");
+		CHECK(cfg.encoder.default_pool == EmbedPoolMode::Cls, "bert gguf pooling_type=2 -> CLS");
+		WeightLoadPlan plan{0u, cfg.n_layers, true, true, {}};
+		ModelWeightManifest m{};
+		CHECK(resolve_model_weights(*st, cfg, plan, m) == 0, "bert gguf manifest");
+		CHECK(m.layers[0].attn_post_norm != nullptr && m.layers[0].ffn_post_norm != nullptr,
+		      "bert gguf attn_output_norm/layer_output_norm aliases");
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -659,6 +1102,7 @@ int main()
 	test_encoder_hf_config_parsing();
 	test_pooling_dense_and_classifier_heads();
 	test_wordpiece_tokenizer_and_framing();
+	test_encoder_loaders_and_manifests();
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_encoder: %d failure(s)\n", g_failures);
 		return 1;
