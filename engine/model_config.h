@@ -29,6 +29,9 @@ enum class ArchKind : uint32_t {
 	DeepSeekMla  = 7, /* DeepSeek-V2/V3/R1, GLM-4.7-Flash, Kimi-K2: MLA compressed-KV attention + noaux_tc MoE (+ MTP) */
 	Glm5Next     = 8, /* GLM-5.3-Flash: KDA linear attention + DSA sparse NoPE MLA + generalized mHC + noaux_tc MoE (+ MTP) */
 	Mistral      = 9, /* Mistral / Ministral / Mixtral (dense, SWA, MoE) */
+	Bert         = 10, /* BERT / RoBERTa / XLM-RoBERTa (BGE-M3, bge-reranker-v2-m3, MiniLM, e5) */
+	ModernBert   = 11, /* ModernBERT / gte-modernbert / modernbert-reranker */
+	Gemma3       = 12, /* Bidirectional EmbeddingGemma (Gemma 3 backbone) */
 };
 
 enum class LayerKind : uint32_t {
@@ -484,6 +487,79 @@ struct RopeScalingParams {
 	float           attention_factor = 0.0f;  /* Explicit cos/sin magnitude override (> 0 wins) */
 };
 
+enum class ModelTask : uint8_t {
+	Generation         = 0, /* Standard causal LM (chat/completions; also supports causal embeddings & rerank) */
+	Embedding          = 1, /* Dedicated embedding model (bidirectional encoder or headless causal embedder) */
+	CrossEncoderRerank = 2, /* Bidirectional cross-encoder with sequence classification head */
+	CausalRerank       = 3, /* Causal LM configured as yes/no reranker (e.g. Qwen3-Reranker) */
+};
+
+enum class FfnActivation : uint8_t {
+	SwiGlu     = 0, /* silu(gate) * up (default for decoders) */
+	GeluExact  = 1, /* 0.5 * x * (1 + erf(x / sqrt(2))) — 2-matrix BERT/XLM-R */
+	GeluTanh   = 2, /* 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))) */
+	GeGluExact = 3, /* gelu_exact(gate) * up — ModernBERT */
+	GeGluTanh  = 4, /* gelu_tanh(gate) * up — EmbeddingGemma / Gemma 3 */
+};
+
+/* How embed_sequence() pools the per-token final hidden states into one vector. */
+enum class EmbedPoolMode : uint32_t {
+	Mean      = 0u, /* average over every input token */
+	LastToken = 1u, /* the final token's hidden state */
+	Cls       = 2u, /* first token ([CLS] / <s>) hidden state */
+	Auto      = 3u, /* resolve to cfg.encoder.default_pool */
+};
+
+enum class StDenseActivation : uint8_t {
+	Identity = 0,
+	Tanh     = 1,
+	Gelu     = 2,
+	Relu     = 3,
+};
+
+struct StDenseLayerSpec {
+	uint32_t          in_features  = 0u;
+	uint32_t          out_features = 0u;
+	bool              has_bias     = false;
+	StDenseActivation activation   = StDenseActivation::Identity;
+};
+
+enum class ClassifierHeadKind : uint8_t {
+	None       = 0,
+	BertPooler = 1, /* pooler.dense(h[0]) -> tanh -> classifier */
+	Roberta    = 2, /* classifier.dense(h[0]) -> tanh -> classifier.out_proj */
+	ModernBert = 3, /* head.dense(pool) -> gelu -> head.norm -> classifier */
+	Linear     = 4, /* direct linear(pool) -> logit(s) (e.g. GGUF cls.weight/bias) */
+};
+
+struct EncoderParams {
+	ModelTask          task                   = ModelTask::Generation;
+	bool               bidirectional          = false;
+	bool               use_layer_norm         = false; /* true: LayerNorm; false: RMSNorm */
+	bool               norm_has_bias          = false; /* true: BERT/XLM-R; false: ModernBERT/RMSNorm */
+	bool               post_norm              = false; /* true: BERT/XLM-R x = norm(x + sublayer(x)) */
+	bool               has_post_sublayer_norm = false; /* true: Gemma 3 x += post_norm(sublayer(pre_norm(x))) */
+	bool               skip_layer0_attn_norm  = false; /* true: ModernBERT layer 0 identity attn_norm */
+	FfnActivation      ffn_act                = FfnActivation::SwiGlu;
+	bool               use_rope               = true;  /* false for BERT/XLM-R */
+	bool               has_pos_embd           = false; /* true for BERT/XLM-R */
+	bool               has_token_type_embd    = false; /* true when type_vocab_size > 0 and tensor present */
+	bool               has_embd_norm          = false; /* true for BERT/XLM-R/ModernBERT */
+	uint32_t           pos_embd_offset        = 0u;    /* pad_token_id + 1 for RoBERTa/XLM-R; 0 for BERT */
+	uint32_t           type_vocab_size        = 0u;
+	uint32_t           max_pos_embeddings     = 0u;    /* rows of position_embeddings table */
+	float              embed_scale            = 1.0f;  /* sqrt(d_model) for EmbeddingGemma */
+	float              attn_scale_override    = 0.0f;  /* >0: 1/sqrt(query_pre_attn_scalar) */
+	bool               swa_inclusive_half     = false; /* true: ModernBERT |q-k| <= w/2; false: Gemma3 |q-k| < w */
+	bool               is_roberta_framing     = false; /* true: <s> q </s></s> d </s>; false: [CLS] q [SEP] d [SEP] */
+	bool               append_eos_for_embed   = false; /* true: Qwen3-Embedding */
+	EmbedPoolMode      default_pool           = EmbedPoolMode::Mean;
+	bool               normalize_embeddings   = true;
+	ClassifierHeadKind classifier_kind        = ClassifierHeadKind::None;
+	uint32_t           num_labels             = 0u;
+	std::vector<StDenseLayerSpec> st_dense_layers;     /* SentenceTransformers 2_Dense / 3_Dense stack */
+};
+
 struct ModelConfig {
 	ArchKind    arch = ArchKind::Llama;
 	std::string arch_name;
@@ -570,6 +646,9 @@ struct ModelConfig {
 
 	/* GLM-5.3-Flash KDA / DSA / generalized-mHC parameters (arch == ArchKind::Glm5Next); mla above holds its MLA geometry */
 	Glm5Params glm5;
+	/* Dedicated embedding / bidirectional encoder / cross-encoder parameters */
+	EncoderParams encoder;
+
 
 	/*
 	 * DeepSeek-family MoE routing (noaux_tc / group_limited_greedy) and expert
@@ -593,6 +672,15 @@ struct ModelConfig {
 	bool is_inkling2() const { return arch == ArchKind::Inkling2Loop; }
 	bool is_deepseek_mla() const { return arch == ArchKind::DeepSeekMla; }
 	bool is_glm5() const { return arch == ArchKind::Glm5Next; }
+	bool is_bert() const { return arch == ArchKind::Bert; }
+	bool is_modernbert() const { return arch == ArchKind::ModernBert; }
+	bool is_gemma3() const { return arch == ArchKind::Gemma3; }
+	bool is_bidirectional() const { return encoder.bidirectional; }
+	bool is_encoder_only() const
+	{
+		return encoder.task == ModelTask::Embedding ||
+		       encoder.task == ModelTask::CrossEncoderRerank;
+	}
 	/* Compressed latent-row (MLA) attention with DeepSeek-style noaux_tc MoE: DeepSeekMla and Glm5Next. */
 	bool uses_mla() const { return is_deepseek_mla() || is_glm5(); }
 	uint32_t mtp_layer_idx() const { return n_layers; }
@@ -637,7 +725,7 @@ struct ModelConfig {
 
 	size_t layer_state_bytes(uint32_t layer, uint32_t n_tokens) const
 	{
-		if (layer >= n_layers)
+		if (layer >= n_layers || is_bidirectional())
 			return 0u;
 		size_t bytes = 0u;
 		const LayerKind kind = layer_kind(layer);

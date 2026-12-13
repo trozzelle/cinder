@@ -132,6 +132,7 @@ ENGINE_STORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/rope_math.o \
 	$(ENGINE_OBJ_DIR)/glm5_model.o \
 	$(ENGINE_OBJ_DIR)/dflash2_model.o \
+	$(ENGINE_OBJ_DIR)/encoder_model.o \
 	$(ENGINE_OBJ_DIR)/jinja.o \
 	$(ENGINE_OBJ_DIR)/tokenizer.o \
 	$(ENGINE_OBJ_DIR)/head_screen.o \
@@ -227,9 +228,9 @@ CLI_ALL_OBJS := \
 	$(CLI_OBJ_DIR)/cinder_http_client.o \
 	$(CLI_OBJ_DIR)/cinder_bench.o \
 	$(CLI_OBJ_DIR)/cinder_launch.o
-.PHONY: all cli check-hsaco-scratch test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-http-client test-cinder-bench test-cinder-launch test-cinder-install install dist check-format-seams check-macrdna-sdk test-asan-cpu test-asan engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-fitq test-engine-fitq-metal test-engine-head-screen test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-dflash2 test-engine-swa-rope test-engine-swa-metal test-engine-mla-metal test-engine-glm5-metal test-engine-mla-hip test-engine-glm5-hip test-engine-swa-hip test-engine-moe-grouping test-engine-prefill-math test-engine-draft-hybrid test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-ollama test-engine-grammar exact-gate perf-gate clean test-server-idle-release
+.PHONY: all cli check-hsaco-scratch test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-http-client test-cinder-bench test-cinder-launch test-cinder-install install dist check-format-seams check-macrdna-sdk test-asan-cpu test-asan engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-fitq test-engine-fitq-metal test-engine-head-screen test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-dflash2 test-engine-encoder test-engine-swa-rope test-engine-swa-metal test-engine-mla-metal test-engine-glm5-metal test-engine-mla-hip test-engine-glm5-hip test-engine-swa-hip test-engine-moe-grouping test-engine-prefill-math test-engine-draft-hybrid test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-ollama test-engine-grammar exact-gate perf-gate clean test-server-idle-release
 
-all: cli engine serve test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-http-client test-cinder-bench test-cinder-launch test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-fitq test-engine-fitq-metal test-engine-head-screen test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-dflash2 test-engine-swa-rope test-engine-swa-metal test-engine-mla-metal test-engine-glm5-metal test-engine-moe-grouping test-engine-prefill-math test-engine-draft-hybrid test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-ollama test-engine-grammar
+all: cli engine serve test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-scope-cli test-cinder-http-client test-cinder-bench test-cinder-launch test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-fitq test-engine-fitq-metal test-engine-head-screen test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-dflash2 test-engine-encoder test-engine-swa-rope test-engine-swa-metal test-engine-mla-metal test-engine-glm5-metal test-engine-moe-grouping test-engine-prefill-math test-engine-draft-hybrid test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-ollama test-engine-grammar
 
 cli: build/cinder
 test-cinder-cli: build/test_cinder_cli
@@ -287,6 +288,7 @@ ASAN_ENGINE_STORE_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_rope_math.o \
 	$(ASAN_OBJ_DIR)/engine_glm5_model.o \
 	$(ASAN_OBJ_DIR)/engine_dflash2_model.o \
+	$(ASAN_OBJ_DIR)/engine_encoder_model.o \
 	$(ASAN_OBJ_DIR)/engine_jinja.o \
 	$(ASAN_OBJ_DIR)/engine_tokenizer.o \
 	$(ASAN_OBJ_DIR)/engine_head_screen.o \
@@ -427,6 +429,10 @@ $(ASAN_DIR)/test_engine_mla: $(ASAN_OBJ_DIR)/test_cpp_test_engine_mla.o $(ASAN_E
 $(ASAN_DIR)/test_engine_swa_rope: $(ASAN_OBJ_DIR)/test_cpp_test_engine_swa_rope.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_swa_rope.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_engine_encoder: $(ASAN_OBJ_DIR)/test_cpp_test_engine_encoder.o $(ASAN_ENGINE_CPU_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_encoder.o $(ASAN_ENGINE_CPU_OBJS) $(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
 
 $(ASAN_DIR)/test_engine_glm5: $(ASAN_OBJ_DIR)/test_cpp_test_engine_glm5.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -635,6 +641,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_head_screen \
 	$(ASAN_DIR)/test_engine_mla \
 	$(ASAN_DIR)/test_engine_swa_rope \
+	$(ASAN_DIR)/test_engine_encoder \
 	$(ASAN_DIR)/test_engine_glm5 \
 	$(ASAN_DIR)/test_engine_inkling2 \
 	$(ASAN_DIR)/test_engine_moe_grouping \
@@ -707,6 +714,7 @@ run-asan-cpu-tests: $(ASAN_CPU_TEST_BINS)
 	./$(ASAN_DIR)/test_engine_head_screen
 	./$(ASAN_DIR)/test_engine_mla
 	./$(ASAN_DIR)/test_engine_swa_rope
+	./$(ASAN_DIR)/test_engine_encoder
 	./$(ASAN_DIR)/test_engine_glm5
 	./$(ASAN_DIR)/test_engine_inkling2
 	./$(ASAN_DIR)/test_engine_moe_grouping
@@ -870,6 +878,8 @@ test-engine-mla: build/test_engine_mla
 	./build/test_engine_mla
 test-engine-swa-rope: build/test_engine_swa_rope
 	./build/test_engine_swa_rope
+test-engine-encoder: build/test_engine_encoder
+	./build/test_engine_encoder
 test-engine-glm5: build/test_engine_glm5
 	./build/test_engine_glm5
 test-engine-inkling2: build/test_engine_inkling2
@@ -1087,6 +1097,10 @@ $(ENGINE_OBJ_DIR)/dflash2_model.o: engine/dflash2_model.cpp engine/dflash2_model
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
+$(ENGINE_OBJ_DIR)/encoder_model.o: engine/encoder_model.cpp engine/encoder_model.h engine/model_config.h engine/model_store.h engine/quant_format.h engine/json.h engine/tokenizer.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
 $(ENGINE_OBJ_DIR)/inkling2_cpu.o: engine/inkling2_cpu.cpp engine/inkling2_model.h engine/cpu_parallel.h engine/backend.h engine/kv_block_pool.h engine/ggml_dequant.h engine/quant_format.h engine/model_store.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
@@ -1275,6 +1289,11 @@ build/test_engine_fitq: tests/test_engine_fitq.cpp $(ENGINE_STORE_OBJS) $(ENGINE
 build/test_engine_head_screen: tests/test_engine_head_screen.cpp $(ENGINE_STORE_OBJS) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_head_screen.cpp $(filter %.o,$^) \
+		$(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
+	@echo "Built $@"
+build/test_engine_encoder: tests/test_engine_encoder.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/backend_cpu.o | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_encoder.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lpthread -o $@
 	@echo "Built $@"
 build/test_engine_mla: tests/test_engine_mla.cpp $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk

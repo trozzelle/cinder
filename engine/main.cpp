@@ -169,6 +169,9 @@ const char *arch_fallback_name(const ModelConfig &cfg)
 	case ArchKind::DeepSeekMla: return "deepseek2";
 	case ArchKind::Glm5Next: return "glm5_next";
 	case ArchKind::Mistral:  return "mistral";
+	case ArchKind::Bert:       return "bert";
+	case ArchKind::ModernBert: return "modernbert";
+	case ArchKind::Gemma3:     return "gemma3";
 	}
 	return "unknown";
 }

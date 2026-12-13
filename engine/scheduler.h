@@ -94,12 +94,6 @@ enum class DraftMode : uint32_t {
 	DFlash2  = 2, /* Native parallel block-diffusion DFlash2 sidecar drafter (single-GPU, --dflash2-model) */
 };
 
-/* How embed_sequence() pools the per-token final hidden states into one vector. */
-enum class EmbedPoolMode : uint32_t {
-	Mean      = 0u, /* average over every input token */
-	LastToken = 1u, /* the final token's hidden state */
-};
-
 /* Prefill chunk (tokens per forward pass) used unless the caller sets one; a chunk of 0 is read as this default. */
 inline constexpr uint32_t kDefaultPrefillChunk = 128u;
 /* Default short-prompt/short-suffix bypass threshold for prefill-decode / prefill-accel CLI invocations. */
