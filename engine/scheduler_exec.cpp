@@ -1412,7 +1412,6 @@ void DualGpuEngine::ExecState::pd_worker_run_job()
 	int rc = eng_.primary_->bind_thread();
 	if (rc != 0) {
 		job.worker_rc = rc;
-		job.cancel.store(true, std::memory_order_release);
 		return;
 	}
 
@@ -1530,10 +1529,9 @@ void DualGpuEngine::ExecState::pd_worker_run_job()
 		}
 	} else {
 		(void)eng_.primary_->sync();
-		job.cancel.store(true, std::memory_order_release);
 	}
 	eng_.primary_->reset_slot(0u);
-	job.worker_rc = (rc == -ECANCELED && cancelled_now()) ? -ECANCELED : rc;
+	job.worker_rc = (rc == 0 && cancelled_now()) ? -ECANCELED : rc;
 }
 
 int DualGpuEngine::ExecState::launch_pd_remote_prefill(SlotCtx &slot,
@@ -1737,9 +1735,13 @@ int DualGpuEngine::ExecState::drain_pd_ring(bool has_decoding_slots, std::string
 		return 0;
 	};
 
+	if (job.worker_done.load(std::memory_order_acquire) &&
+	    job.worker_rc != 0 && job.worker_rc != -ECANCELED) {
+		return abort_and_cleanup(job.worker_rc,
+					 "disagg primary prefill failed (" + std::to_string(job.worker_rc) + ")", false);
+	}
 	if (job.cancel.load(std::memory_order_acquire) || is_cancelled_any(slot.item.req))
 		return abort_and_cleanup(0, "", /*cancelled=*/true);
-
 	int brc = eng_.secondary_->bind_thread();
 	if (brc != 0)
 		return abort_and_cleanup(brc, "disagg secondary bind_thread failed", false);
@@ -1749,9 +1751,13 @@ int DualGpuEngine::ExecState::drain_pd_ring(bool has_decoding_slots, std::string
 	uint32_t hidden_chunks_this_tick = 0u;
 
 	while (job.drained_packets < job.packets.size()) {
+		if (job.worker_done.load(std::memory_order_acquire) &&
+		    job.worker_rc != 0 && job.worker_rc != -ECANCELED) {
+			return abort_and_cleanup(job.worker_rc,
+						 "disagg primary prefill failed (" + std::to_string(job.worker_rc) + ")", false);
+		}
 		if (job.cancel.load(std::memory_order_acquire) || is_cancelled_any(slot.item.req))
 			return abort_and_cleanup(0, "", /*cancelled=*/true);
-
 		struct macrdna_metal_ring_slot rslot{};
 		int arc = macrdna_metal_ring_acquire_read(eng_.ring_, wait_ns, &rslot);
 		if (arc == -ETIMEDOUT || arc == -EAGAIN)
@@ -1807,7 +1813,7 @@ int DualGpuEngine::ExecState::drain_pd_ring(bool has_decoding_slots, std::string
 						pkt.pos_start, pkt.n_tokens);
 				if (irc == 0 && pkt.is_last_chunk && job.is_last_segment) {
 					irc = call_lm_head(eng_.secondary_.get(), pkt.n_tokens, true, job.compact_topk,
-							   batch_logits_, V, batch_compact_rows_, job.used_compact);
+							   job.logits, V, job.compact_rows, job.used_compact);
 				}
 				if (irc == 0)
 					irc = eng_.secondary_->sync();
@@ -1825,12 +1831,12 @@ int DualGpuEngine::ExecState::drain_pd_ring(bool has_decoding_slots, std::string
 		return 0;
 
 	/* Worker has finished: check cancellation/error, or finalize once all packets are drained. */
+	if (job.worker_rc != 0 && job.worker_rc != -ECANCELED)
+		return abort_and_cleanup(job.worker_rc,
+					 "disagg primary prefill failed (" + std::to_string(job.worker_rc) + ")", false);
 	if (job.worker_rc == -ECANCELED || job.cancel.load(std::memory_order_acquire) ||
 	    is_cancelled_any(slot.item.req))
 		return abort_and_cleanup(0, "", /*cancelled=*/true);
-	if (job.worker_rc != 0)
-		return abort_and_cleanup(job.worker_rc,
-					 "disagg primary prefill failed (" + std::to_string(job.worker_rc) + ")", false);
 	if (job.drained_packets < job.packets.size())
 		return 0; /* remaining already-published packets will drain on next tick */
 
@@ -1879,7 +1885,7 @@ int DualGpuEngine::ExecState::drain_pd_ring(bool has_decoding_slots, std::string
 	const bool want_scope_cap = job.want_scope_cap;
 	scope::ScopeStepCapture pri_cap = std::move(job.primary_scope_cap);
 	scope::ScopeStepCapture sec_cap = std::move(job.secondary_scope_cap);
-	if (!is_accel && is_last_seg) {
+	if (is_last_seg) {
 		if (used_compact)
 			batch_compact_rows_ = std::move(job.compact_rows);
 		else
@@ -2945,7 +2951,8 @@ int DualGpuEngine::ExecState::reserve_or_preempt(const BatchItem *items,
 
 	uint32_t slots_with_blocks = 0u;
 	for (uint32_t s = 0u; s < max_slots_; s++) {
-		if (slots_[s]->state != SlotState::Empty && slots_[s]->pos > 0u)
+		if (slots_[s]->state != SlotState::Empty &&
+		    (slots_[s]->pos > 0u || slots_[s]->state == SlotState::RemotePrefilling))
 			slots_with_blocks++;
 	}
 
@@ -4054,7 +4061,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 	 * right before compute so simultaneous requests immediately share full
 	 * blocks committed by earlier slots in the same batch.
 	 */
-	if (slot.prompt_pos == 0u) {
+	if (!is_disagg_mode() && slot.prompt_pos == 0u) {
 		const uint32_t late_cached = try_restore_slot_prefix(
 			slot, slot.speculative_eligible, /*record_miss=*/true);
 		if (late_cached > 0u) {
