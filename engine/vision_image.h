@@ -88,6 +88,25 @@ int vision_decode_bytes(const uint8_t *data,
 			std::string *err = nullptr);
 
 /*
+ * Fetch raw media bytes from a `data:<mime>;base64,...` URI, optional `http(s)://`
+ * URL (only when opt.allow_remote_urls == true, with SSRF + redirect + size checks),
+ * or raw base64 fallback when `allow_raw_base64 == true`.
+ */
+int vision_load_raw_uri(std::string_view uri,
+			const MediaLoadOptions &opt,
+			std::vector<uint8_t> &out_bytes,
+			std::string &out_mime,
+			std::string *err = nullptr,
+			bool allow_raw_base64 = false);
+
+/* Load raw bytes from a local file bounded by max_raw_bytes (caller checks allow_local_files). */
+int vision_load_raw_file(const std::string &path,
+			 size_t max_raw_bytes,
+			 std::vector<uint8_t> &out_bytes,
+			 std::string &out_mime,
+			 std::string *err = nullptr);
+
+/*
  * Load media from a `data:<mime>;base64,...` URI, optional `http(s)://` URL
  * (only when opt.allow_remote_urls == true, with SSRF + redirect + size checks),
  * or raw base64 fallback when `allow_raw_base64 == true`.

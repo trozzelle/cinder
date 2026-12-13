@@ -17,6 +17,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -375,6 +376,7 @@ int check_url_ssrf(NSURL *url, std::string *err)
 	int                redirects;
 	int                status;     /* 0 = ok, else negative errno */
 	BOOL               ssrfBlocked;
+	std::string        mimeType;
 	std::string        message;
 	dispatch_semaphore_t done;
 }
@@ -455,6 +457,11 @@ didReceiveResponse:(NSURLResponse *)response
 			message = "image URL content exceeds max_raw_bytes";
 			ok = false;
 		}
+		if (ok && [response MIMEType]) {
+			const char *mt = [[response MIMEType] UTF8String];
+			if (mt)
+				mimeType = mt;
+		}
 	}
 	completionHandler(ok ? NSURLSessionResponseAllow : NSURLSessionResponseCancel);
 }
@@ -532,8 +539,10 @@ namespace cinder {
 namespace {
 
 int fetch_url(const std::string &url_str, const MediaLoadOptions &opt,
-	      std::vector<uint8_t> &bytes, std::string *err)
+	      std::vector<uint8_t> &bytes, std::string *out_mime, std::string *err)
 {
+	if (out_mime)
+		out_mime->clear();
 	@autoreleasepool {
 		NSString *s = [NSString stringWithUTF8String:url_str.c_str()];
 		NSURL *url = s ? [NSURL URLWithString:s] : nil;
@@ -582,6 +591,8 @@ int fetch_url(const std::string &url_str, const MediaLoadOptions &opt,
 			if (status == 0) {
 				const uint8_t *p = static_cast<const uint8_t *>([del->body bytes]);
 				bytes.assign(p, p + [del->body length]);
+				if (out_mime)
+					*out_mime = del->mimeType;
 			}
 		}
 		[del release];
@@ -609,6 +620,27 @@ bool ci_prefix(std::string_view s, std::string_view p)
 		if (std::tolower(static_cast<unsigned char>(s[i])) != p[i])
 			return false;
 	return true;
+}
+
+std::string mime_from_path(const std::string &path)
+{
+	const size_t slash = path.find_last_of('/');
+	const size_t dot = path.find_last_of('.');
+	if (dot == std::string::npos || (slash != std::string::npos && dot < slash))
+		return {};
+	std::string ext = path.substr(dot);
+	for (char &ch : ext)
+		ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+	if (ext == ".gif")  return "image/gif";
+	if (ext == ".mp4")  return "video/mp4";
+	if (ext == ".mov")  return "video/quicktime";
+	if (ext == ".m4v")  return "video/x-m4v";
+	if (ext == ".webm") return "video/webm";
+	if (ext == ".png")  return "image/png";
+	if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+	if (ext == ".webp") return "image/webp";
+	if (ext == ".pdf")  return "application/pdf";
+	return {};
 }
 
 } /* namespace */
@@ -784,9 +816,12 @@ int vision_decode_bytes(const uint8_t *data, size_t len, std::string_view mime_h
 	return decode_raster(data, len, opt, out, err);
 }
 
-int vision_load_media_uri(std::string_view uri, const MediaLoadOptions &opt,
-			  std::vector<DecodedImage> &out, std::string *err, bool allow_raw_base64)
+int vision_load_raw_uri(std::string_view uri, const MediaLoadOptions &opt,
+			std::vector<uint8_t> &out_bytes, std::string &out_mime,
+			std::string *err, bool allow_raw_base64)
 {
+	out_bytes.clear();
+	out_mime.clear();
 	if (ci_prefix(uri, "data:")) {
 		const size_t comma = uri.find(',');
 		if (comma == std::string_view::npos)
@@ -797,31 +832,80 @@ int vision_load_media_uri(std::string_view uri, const MediaLoadOptions &opt,
 		const bool b64 = header.size() >= 7u && ci_prefix(header.substr(header.size() - 7u), ";base64");
 		if (!b64)
 			return fail(err, "data URI must be base64-encoded", -EINVAL);
-		std::vector<uint8_t> bytes;
-		int rc = vision_decode_base64(uri.substr(comma + 1u), bytes, opt.max_raw_bytes, err);
-		if (rc != 0)
-			return rc;
-		return vision_decode_bytes(bytes.data(), bytes.size(), mime, opt, out, err);
+		const int rc = vision_decode_base64(uri.substr(comma + 1u), out_bytes, opt.max_raw_bytes, err);
+		if (rc == 0)
+			out_mime.assign(mime.data(), mime.size());
+		return rc;
 	}
 	if (ci_prefix(uri, "http://") || ci_prefix(uri, "https://")) {
 		if (!opt.allow_remote_urls)
 			return fail(err,
 				    "remote image URLs are disabled; pass data: base64 or enable --allow-image-urls",
 				    -EPERM);
-		std::vector<uint8_t> bytes;
-		int rc = fetch_url(std::string(uri), opt, bytes, err);
-		if (rc != 0)
-			return rc;
-		return vision_decode_bytes(bytes.data(), bytes.size(), {}, opt, out, err);
+		return fetch_url(std::string(uri), opt, out_bytes, &out_mime, err);
 	}
-	if (allow_raw_base64 && uri.find(':') == std::string_view::npos) {
-		std::vector<uint8_t> bytes;
-		int rc = vision_decode_base64(uri, bytes, opt.max_raw_bytes, err);
-		if (rc != 0)
-			return rc;
-		return vision_decode_bytes(bytes.data(), bytes.size(), {}, opt, out, err);
-	}
+	if (allow_raw_base64 && uri.find(':') == std::string_view::npos)
+		return vision_decode_base64(uri, out_bytes, opt.max_raw_bytes, err);
 	return fail(err, "unsupported media URI (expected data:, http(s)://, or raw base64)", -EINVAL);
+}
+
+int vision_load_raw_file(const std::string &path, size_t max_raw_bytes,
+			 std::vector<uint8_t> &out_bytes, std::string &out_mime,
+			 std::string *err)
+{
+	out_bytes.clear();
+	out_mime.clear();
+	FILE *f = std::fopen(path.c_str(), "rb");
+	if (!f) {
+		const int e = errno ? errno : EIO;
+		return fail(err, "cannot open media file", -e);
+	}
+	struct stat st{};
+	if (fstat(fileno(f), &st) == 0) {
+		if (S_ISDIR(st.st_mode)) {
+			std::fclose(f);
+			return fail(err, "media path is a directory", -EISDIR);
+		}
+		if (S_ISREG(st.st_mode) && static_cast<uint64_t>(st.st_size) > max_raw_bytes) {
+			std::fclose(f);
+			return fail(err, "media file exceeds max_raw_bytes", -EFBIG);
+		}
+	}
+	uint8_t chunk[65536];
+	int rc = 0;
+	for (;;) {
+		const size_t n = std::fread(chunk, 1u, sizeof(chunk), f);
+		if (n > 0u) {
+			if (out_bytes.size() + n > max_raw_bytes) {
+				out_bytes.clear();
+				rc = fail(err, "media file exceeds max_raw_bytes", -EFBIG);
+				break;
+			}
+			out_bytes.insert(out_bytes.end(), chunk, chunk + n);
+		}
+		if (n < sizeof(chunk)) {
+			if (std::ferror(f)) {
+				out_bytes.clear();
+				rc = fail(err, "error reading media file", -EIO);
+			}
+			break;
+		}
+	}
+	std::fclose(f);
+	if (rc == 0)
+		out_mime = mime_from_path(path);
+	return rc;
+}
+
+int vision_load_media_uri(std::string_view uri, const MediaLoadOptions &opt,
+			  std::vector<DecodedImage> &out, std::string *err, bool allow_raw_base64)
+{
+	std::vector<uint8_t> bytes;
+	std::string mime;
+	const int rc = vision_load_raw_uri(uri, opt, bytes, mime, err, allow_raw_base64);
+	if (rc != 0)
+		return rc;
+	return vision_decode_bytes(bytes.data(), bytes.size(), mime, opt, out, err);
 }
 
 int vision_load_media_file(const std::string &path, const MediaLoadOptions &opt,
@@ -829,30 +913,9 @@ int vision_load_media_file(const std::string &path, const MediaLoadOptions &opt,
 {
 	if (!opt.allow_local_files)
 		return fail(err, "local file access is disabled for media inputs", -EPERM);
-	FILE *f = std::fopen(path.c_str(), "rb");
-	if (!f) {
-		const int e = errno ? errno : EIO;
-		return fail(err, "cannot open media file", -e);
-	}
 	std::vector<uint8_t> bytes;
-	uint8_t chunk[65536];
-	int rc = 0;
-	for (;;) {
-		const size_t n = std::fread(chunk, 1u, sizeof(chunk), f);
-		if (n > 0u) {
-			if (bytes.size() + n > opt.max_raw_bytes) {
-				rc = fail(err, "media file exceeds max_raw_bytes", -EFBIG);
-				break;
-			}
-			bytes.insert(bytes.end(), chunk, chunk + n);
-		}
-		if (n < sizeof(chunk)) {
-			if (std::ferror(f))
-				rc = fail(err, "error reading media file", -EIO);
-			break;
-		}
-	}
-	std::fclose(f);
+	std::string mime;
+	const int rc = vision_load_raw_file(path, opt.max_raw_bytes, bytes, mime, err);
 	if (rc != 0)
 		return rc;
 	return vision_decode_bytes(bytes.data(), bytes.size(), {}, opt, out, err);
