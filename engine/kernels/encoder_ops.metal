@@ -57,8 +57,10 @@ inline float enc_gelu_tanh_f32(float x)
 	return 0.5f * x * (1.0f + precise::tanh(inner));
 }
 
-inline float enc_gelu_f32(float x, uint mode)
+inline float enc_act_f32(float x, uint mode)
 {
+	if (mode == 2u)
+		return silu_f32(x);
 	return (mode == 0u) ? enc_gelu_exact_f32(x) : enc_gelu_tanh_f32(x);
 }
 
@@ -91,7 +93,7 @@ inline float enc_tg_max(float v, threadgroup float *red, uint sg, uint lane, uin
 }
 
 /* -------------------------------------------------------------------------- */
-/* LayerNorm / bias / GELU / GeGLU                                              */
+/* LayerNorm / GELU / GeGLU                                                     */
 /* Grid: layernorm (n_rows) threadgroups of <= 256 threads; the rest are 1-D.   */
 /* -------------------------------------------------------------------------- */
 
@@ -137,24 +139,13 @@ kernel void layernorm_rows_f32(device const float           *x    [[buffer(0)]],
 	}
 }
 
-kernel void add_bias_rows_f32(device float                  *x    [[buffer(0)]],
-			      device const float            *bias [[buffer(1)]],
-			      constant MetalAddBiasParams   &p    [[buffer(2)]],
-			      uint gid                            [[thread_position_in_grid]])
-{
-	const ulong total = ulong(p.n_rows) * ulong(p.dim);
-	if (ulong(gid) >= total)
-		return;
-	x[gid] += bias[gid % p.dim];
-}
-
 kernel void gelu_rows_f32(device float                 *x   [[buffer(0)]],
 			  constant MetalGeluParams     &p   [[buffer(1)]],
 			  uint gid                           [[thread_position_in_grid]])
 {
 	if (gid >= p.count)
 		return;
-	x[gid] = enc_gelu_f32(x[gid], p.mode);
+	x[gid] = enc_act_f32(x[gid], p.mode);
 }
 
 /*
@@ -181,7 +172,7 @@ kernel void geglu_mul_rows_f32(device const float         *gate [[buffer(0)]],
 		g = gate[gid];
 		u = up[gid];
 	}
-	out[gid] = enc_gelu_f32(g, p.mode) * u;
+	out[gid] = enc_act_f32(g, p.mode) * u;
 }
 
 /* -------------------------------------------------------------------------- */

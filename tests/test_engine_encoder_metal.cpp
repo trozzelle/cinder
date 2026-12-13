@@ -186,25 +186,29 @@ void write_bert_like_dir(const std::string &dir, bool is_roberta)
 	CHECK(w.write_file(dir + "/model.safetensors"), "write bert-like safetensors");
 }
 
-void write_modernbert_dir(const std::string &dir)
+void write_modernbert_dir(const std::string &dir, const char *hidden_act = nullptr)
 {
 	const uint32_t D = 64u, F = 96u, L = 3u;
-	const std::string cfg = R"({
-		"model_type": "modernbert",
-		"architectures": ["ModernBertModel"],
-		"hidden_size": 64,
-		"num_hidden_layers": 3,
-		"num_attention_heads": 4,
-		"intermediate_size": 96,
-		"vocab_size": 64,
-		"max_position_embeddings": 256,
-		"norm_eps": 1e-5,
-		"global_rope_theta": 160000.0,
-		"local_rope_theta": 10000.0,
-		"global_attn_every_n_layers": 2,
-		"local_attention": 16,
-		"classifier_pooling": "mean"
-	})";
+	const std::string act_field = hidden_act
+					      ? (std::string("\t\t\"hidden_activation\": \"") + hidden_act + "\",\n")
+					      : std::string();
+	const std::string cfg = "{\n"
+		"\t\t\"model_type\": \"modernbert\",\n"
+		"\t\t\"architectures\": [\"ModernBertModel\"],\n" +
+		act_field +
+		"\t\t\"hidden_size\": 64,\n"
+		"\t\t\"num_hidden_layers\": 3,\n"
+		"\t\t\"num_attention_heads\": 4,\n"
+		"\t\t\"intermediate_size\": 96,\n"
+		"\t\t\"vocab_size\": 64,\n"
+		"\t\t\"max_position_embeddings\": 256,\n"
+		"\t\t\"norm_eps\": 1e-5,\n"
+		"\t\t\"global_rope_theta\": 160000.0,\n"
+		"\t\t\"local_rope_theta\": 10000.0,\n"
+		"\t\t\"global_attn_every_n_layers\": 2,\n"
+		"\t\t\"local_attention\": 16,\n"
+		"\t\t\"classifier_pooling\": \"mean\"\n"
+		"\t}";
 	CHECK(write_text(dir + "/config.json", cfg), "write modernbert config.json");
 
 	MiniSafetensorsWriter w;
@@ -300,6 +304,37 @@ void write_embeddinggemma_dir(const std::string &dir)
 	write_gemma_like_layers(w, D, H, KV, HD, F, L, 510u, /*post_norms=*/true);
 	w.add_const("model.norm.weight", {D}, 0.06f);
 	CHECK(w.write_file(dir + "/model.safetensors"), "write gemma3 safetensors");
+}
+
+void write_embeddinggemma_hd256_dir(const std::string &dir)
+{
+	const uint32_t D = 256u, H = 2u, KV = 1u, HD = 256u, F = 128u, L = 2u;
+	const std::string cfg = R"({
+		"model_type": "gemma3_text",
+		"architectures": ["Gemma3TextModel"],
+		"use_bidirectional_attention": true,
+		"hidden_size": 256,
+		"num_hidden_layers": 2,
+		"num_attention_heads": 2,
+		"num_key_value_heads": 1,
+		"head_dim": 256,
+		"intermediate_size": 128,
+		"vocab_size": 64,
+		"max_position_embeddings": 256,
+		"rms_norm_eps": 1e-6,
+		"rope_theta": 1000000.0,
+		"rope_local_base_freq": 10000.0,
+		"sliding_window": 9,
+		"sliding_window_pattern": 2,
+		"query_pre_attn_scalar": 256.0
+	})";
+	CHECK(write_text(dir + "/config.json", cfg), "write gemma3 hd256 config.json");
+
+	MiniSafetensorsWriter w;
+	w.add_det("model.embed_tokens.weight", {kVocab, D}, 701u);
+	write_gemma_like_layers(w, D, H, KV, HD, F, L, 710u, /*post_norms=*/true);
+	w.add_const("model.norm.weight", {D}, 0.06f);
+	CHECK(w.write_file(dir + "/model.safetensors"), "write gemma3 hd256 safetensors");
 }
 
 void write_headless_qwen3_dir(const std::string &dir)
@@ -474,21 +509,27 @@ void run_model(const ModelRun &mr, const std::string &dir)
 int main()
 {
 	ScopedTempDir td("parity");
-	const std::string bert = td.path + "/bert";
-	const std::string xlmr = td.path + "/xlmr";
-	const std::string mbert = td.path + "/modernbert";
-	const std::string gemma = td.path + "/embeddinggemma";
-	const std::string qwen = td.path + "/qwen3_embedding";
+	const std::string bert       = td.path + "/bert";
+	const std::string xlmr       = td.path + "/xlmr";
+	const std::string mbert      = td.path + "/modernbert";
+	const std::string mbert_silu = td.path + "/modernbert_silu";
+	const std::string gemma      = td.path + "/embeddinggemma";
+	const std::string gemma256   = td.path + "/embeddinggemma_hd256";
+	const std::string qwen       = td.path + "/qwen3_embedding";
 	write_bert_like_dir(bert, false);
 	write_bert_like_dir(xlmr, true);
 	write_modernbert_dir(mbert);
+	write_modernbert_dir(mbert_silu, "silu");
 	write_embeddinggemma_dir(gemma);
+	write_embeddinggemma_hd256_dir(gemma256);
 	write_headless_qwen3_dir(qwen);
 
 	run_model({"BERT", true, true, 1e-4}, bert);
 	run_model({"XLM-RoBERTa", true, true, 1e-4}, xlmr);
 	run_model({"ModernBERT", true, false, 1e-4}, mbert);
+	run_model({"ModernBERT-SiLU", true, false, 1e-4}, mbert_silu);
 	run_model({"EmbeddingGemma+STDense", true, false, 1e-4}, gemma);
+	run_model({"EmbeddingGemma-HD256", true, false, 1e-4}, gemma256);
 	run_model({"Qwen3-Embedding", false, false, 5e-4}, qwen);
 
 	if (g_failures > 0) {

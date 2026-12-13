@@ -1396,16 +1396,9 @@ struct MetalLayerNormParams {
 	cinder_u32 has_bias; /* 1: out = (x - mean) * rstd * w + b; 0: no bias term */
 };
 
-struct MetalAddBiasParams {
-	cinder_u32 n_rows;
-	cinder_u32 dim;
-	cinder_u32 pad0;
-	cinder_u32 pad1;
-};
-
 struct MetalGeluParams {
 	cinder_u32 count;
-	cinder_u32 mode; /* 0: exact erf GELU, 1: tanh approximation */
+	cinder_u32 mode; /* 0: exact erf GELU, 1: tanh approximation, 2: SiLU */
 	cinder_u32 pad0;
 	cinder_u32 pad1;
 };
@@ -1413,7 +1406,7 @@ struct MetalGeluParams {
 struct MetalGeGluParams {
 	cinder_u32 n_rows;
 	cinder_u32 d_ff;
-	cinder_u32 mode;  /* 0: exact erf GELU, 1: tanh approximation */
+	cinder_u32 mode;  /* 0: exact erf GELU, 1: tanh approximation, 2: SiLU */
 	cinder_u32 fused; /* 1: gate | up concatenated per row in the first buffer [n_rows, 2 * d_ff] */
 };
 
@@ -1502,7 +1495,6 @@ static_assert(sizeof(MetalFitqMatmulParams) % 16u == 0u, "MetalFitqMatmulParams 
 static_assert(sizeof(MetalFitqMoeRotateParams) % 16u == 0u, "MetalFitqMoeRotateParams must be 16-byte multiple");
 static_assert(sizeof(MetalFitqMoeParams) % 16u == 0u, "MetalFitqMoeParams must be 16-byte multiple");
 static_assert(sizeof(MetalLayerNormParams) % 16u == 0u, "MetalLayerNormParams must be 16-byte multiple");
-static_assert(sizeof(MetalAddBiasParams) % 16u == 0u, "MetalAddBiasParams must be 16-byte multiple");
 static_assert(sizeof(MetalGeluParams) % 16u == 0u, "MetalGeluParams must be 16-byte multiple");
 static_assert(sizeof(MetalGeGluParams) % 16u == 0u, "MetalGeGluParams must be 16-byte multiple");
 static_assert(sizeof(MetalPosTypeEmbedParams) % 16u == 0u, "MetalPosTypeEmbedParams must be 16-byte multiple");
