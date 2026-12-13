@@ -231,10 +231,10 @@ bool raw_image_marker(const Tokenizer &tok, const VisionConfig &vcfg, std::vecto
 	if (image_id < 0)
 		return false;
 	marker.clear();
-	if (start_id >= 0)
+	if (start_id >= 0 && start_id != image_id)
 		marker.push_back(start_id);
 	marker.push_back(image_id);
-	if (end_id >= 0)
+	if (end_id >= 0 && end_id != image_id)
 		marker.push_back(end_id);
 	return true;
 }

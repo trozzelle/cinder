@@ -388,6 +388,9 @@ int main(int argc, char **argv)
 		if (frc == 0)
 			frc = inspect_model_footprint_store(*store, cfg, sopts.engine.kv_type_k, sopts.engine.kv_type_v,
 							    fp, sopts.engine.state_format);
+		if (frc == 0 && !sopts.engine.mmproj_path.empty() &&
+		    sopts.engine.vision_gpu != VisionGpuChoice::Disabled)
+			frc = apply_mmproj_footprint(sopts.engine.mmproj_path, fp, &ferr);
 		FitRequest freq;
 		if (frc == 0)
 			frc = build_engine_fit_request(sopts.engine, *store, cfg, freq, &ferr);

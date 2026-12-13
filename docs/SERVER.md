@@ -103,7 +103,7 @@ Vision-language models (Qwen-VL Qwen3 / 3.5 / 3.6 / 3.8 / 4, Pixtral / Ministral
 | `--mmproj <path>` | GGUF multimodal projector paired with a text-only GGUF checkpoint. |
 | `--vision-gpu <auto\|metal\|hip\|cpu>` | Where the vision encoder runs. `auto` uses Metal for every GPU mode (CPU for `single-cpu`), so an R9700-pinned text model spends no R9700 VRAM on the encoder. `hip` places it on the R9700. |
 | `--no-vision` | Ignore vision weights and serve text only. |
-| `--vision-cache-mb <N>` | Encoded-image cache size (default `256`; `0` disables). |
+| `--vision-cache-mb <N>` | Encoded-image cache size (default `512`; `0` disables). |
 | `--max-pdf-pages <N>`, `--pdf-dpi <N>` | PDF page limit (default `16`) and rasterization resolution (default `150`). |
 | `--allow-image-urls` | Allow `http(s)` image URLs (default off). |
 

@@ -159,6 +159,12 @@ int inspect_model_footprint(const std::string &model_path,
 			    std::string *err = nullptr,
 			    RecurrentStateFormat live_state_format = RecurrentStateFormat::Fp32);
 
+/* Vision bytes (FP16 vision.* weights + scratch) an external mmproj GGUF adds on the GPU. */
+int inspect_mmproj_vision_bytes(const std::string &mmproj_path, uint64_t &out_bytes, std::string *err = nullptr);
+
+/* Charges the mmproj's vision tower to fp (vision_bytes/has_vision); a no-op for an empty path. */
+int apply_mmproj_footprint(const std::string &mmproj_path, ModelFootprint &fp, std::string *err = nullptr);
+
 FitPlan plan_model_fit(const ModelFootprint &fp,
 		       const HardwareProfile &hw,
 		       const FitRequest &req);

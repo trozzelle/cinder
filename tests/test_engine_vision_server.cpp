@@ -18,6 +18,7 @@
 #include "gguf.h"
 #include "json.h"
 #include "model_fit.h"
+#include "model_store.h"
 #include "prefix_cache.h"
 #include "prefix_disk_store.h"
 #include "scheduler.h"
@@ -37,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <fstream>
 #include <netinet/in.h>
 #include <string>
@@ -146,6 +148,53 @@ std::vector<uint8_t> make_png(uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint
 	}
 	push_be32(zlib, (s2 << 16) | s1);
 	push_png_chunk(png, "IDAT", zlib);
+	push_png_chunk(png, "IEND", {});
+	return png;
+}
+
+/* Grayscale PNG of w x h zero pixels, deflated with fixed Huffman (len 258 / dist 1 runs): tiny in bytes, huge decoded. */
+std::vector<uint8_t> make_zero_gray_png(uint32_t w, uint32_t h)
+{
+	std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+	std::vector<uint8_t> ihdr;
+	push_be32(ihdr, w);
+	push_be32(ihdr, h);
+	ihdr.insert(ihdr.end(), {8, 0, 0, 0, 0});
+	push_png_chunk(png, "IHDR", ihdr);
+
+	std::vector<uint8_t> z = {0x78, 0x01};
+	uint32_t             acc = 0u;
+	int                  nb  = 0;
+	auto put_bits = [&](uint32_t v, int n, bool msb_first) {
+		for (int i = 0; i < n; i++) {
+			const uint32_t bit = msb_first ? ((v >> (n - 1 - i)) & 1u) : ((v >> i) & 1u);
+			acc |= bit << nb;
+			if (++nb == 8) {
+				z.push_back(static_cast<uint8_t>(acc));
+				acc = 0u;
+				nb  = 0;
+			}
+		}
+	};
+	const uint64_t total = static_cast<uint64_t>(h) * (static_cast<uint64_t>(w) + 1u);
+	put_bits(1u, 1, false); /* BFINAL */
+	put_bits(1u, 2, false); /* BTYPE = fixed Huffman */
+	put_bits(0x30u, 8, true); /* literal 0 */
+	uint64_t left = total - 1u;
+	while (left >= 258u) {
+		put_bits(0xC5u, 8, true); /* length symbol 285 = 258 */
+		put_bits(0u, 5, true);    /* distance 1 */
+		left -= 258u;
+	}
+	while (left > 0u) {
+		put_bits(0x30u, 8, true);
+		left--;
+	}
+	put_bits(0u, 7, true); /* end of block */
+	if (nb != 0)
+		z.push_back(static_cast<uint8_t>(acc));
+	push_be32(z, ((static_cast<uint32_t>(total % 65521u)) << 16) | 1u);
+	push_png_chunk(png, "IDAT", z);
 	push_png_chunk(png, "IEND", {});
 	return png;
 }
@@ -349,7 +398,7 @@ constexpr uint32_t kTextD = 64u; /* text model hidden size == mmproj projection_
  * Pixel budget [64, 4096] keeps every test image at a handful of visual tokens: a 16x16 image is 2x2 = 4 tokens,
  * a 32x32 image 4x4 = 16.
  */
-bool write_mmproj(const std::string &path)
+bool write_mmproj(const std::string &path, uint32_t seed_bias = 0u)
 {
 	GgufWriter w;
 	w.add_str("general.architecture", "clip");
@@ -388,7 +437,7 @@ bool write_mmproj(const std::string &path)
 	w.add_tensor("v.post_ln.bias", {16u}, std::vector<float>(16u, 0.0f));
 	w.add_tensor("mm.0.weight", {64u, 64u}, det_weights(64u * 64u, 13u));
 	w.add_tensor("mm.0.bias", {64u}, det_weights(64u, 14u));
-	w.add_tensor("mm.2.weight", {64u, kTextD}, det_weights(64u * kTextD, 15u));
+	w.add_tensor("mm.2.weight", {64u, kTextD}, det_weights(64u * kTextD, 15u + seed_bias));
 	w.add_tensor("mm.2.bias", {kTextD}, det_weights(kTextD, 16u));
 	return w.write(path);
 }
@@ -970,6 +1019,64 @@ void test_tokenizer_multimodal(const fs::path &root)
 		other.arch = VisionArch::Pixtral;
 		CHECK(tok.expand_multimodal_prompt(other, {g}, raw, out, spans, &err) == -EINVAL);
 	}
+
+	/* --- Official Gemma 3 Jinja template: a bare <start_of_image> per image, no soft tokens, no end token --- */
+	{
+		const std::string tmpl =
+			"{% for message in messages %}<start_of_turn>{{ message['role'] }}\n"
+			"{% for item in message['content'] %}{% if item['type'] == 'image' %}<start_of_image>"
+			"{% elif item['type'] == 'text' %}{{ item['text'] }}{% endif %}{% endfor %}"
+			"<end_of_turn>\n{% endfor %}{% if add_generation_prompt %}<start_of_turn>model\n{% endif %}";
+		const fs::path dir = root / "tok_gemma_jinja";
+		write_tokenizer_dir(dir, {"<start_of_turn>", "<end_of_turn>", "<start_of_image>", "<image_soft_token>",
+					  "<end_of_image>"}, tmpl);
+		Tokenizer   tok;
+		std::string err;
+		REQUIRE(tok.load_from_hf_json(dir.string(), &err) == 0);
+		const int32_t soft  = tok.find_special_token_id("<image_soft_token>");
+		const int32_t start = tok.find_special_token_id("<start_of_image>");
+		const int32_t end   = tok.find_special_token_id("<end_of_image>");
+		REQUIRE(soft >= 0 && start >= 0 && end >= 0);
+		ChatMessage gu;
+		gu.role = "user";
+		gu.parts.push_back(ChatContentPart{ChatContentPart::Kind::Image, "", 0u});
+		gu.parts.push_back(ChatContentPart{ChatContentPart::Kind::Text, "hi", 0u});
+		gu.parts.push_back(ChatContentPart{ChatContentPart::Kind::Image, "", 1u});
+		std::vector<int32_t> raw;
+		REQUIRE(tok.format_messages(ArchKind::Qwen3, {gu}, true, true, raw, nullptr, nullptr, nullptr, &err) == 0);
+		CHECK(count_id(raw, start) == 2u);
+		CHECK(count_id(raw, soft) == 0u);
+		CHECK(count_id(raw, end) == 0u);
+
+		VisionConfig vc;
+		vc.arch = VisionArch::SigLip;
+		const std::vector<VisionGridGeometry> geoms = {make_geom(2u, 2u), make_geom(1u, 3u)};
+		std::vector<int32_t>         out;
+		std::vector<VisionImageSpan> spans;
+		REQUIRE(tok.expand_multimodal_prompt(vc, geoms, raw, out, spans, &err) == 0);
+		REQUIRE(spans.size() == 2u);
+		CHECK(count_id(out, start) == 2u);
+		CHECK(count_id(out, end) == 2u);
+		CHECK(count_id(out, soft) == 4u + 3u);
+		for (size_t k = 0u; k < spans.size(); k++) {
+			const VisionImageSpan &sp = spans[k];
+			CHECK(sp.image_index == k && sp.explicit_token_offsets.empty());
+			CHECK(sp.n_tokens == geoms[k].n_visual_tokens);
+			REQUIRE(sp.token_offset >= 1u && sp.token_offset + sp.n_tokens < out.size());
+			CHECK(out[sp.token_offset - 1u] == start);
+			for (uint32_t j = 0u; j < sp.n_tokens; j++)
+				CHECK(out[sp.token_offset + j] == soft);
+			CHECK(out[sp.token_offset + sp.n_tokens] == end);
+		}
+		/* "hi" still sits between the two images. */
+		CHECK(tok.decode(out).find("hi") != std::string::npos);
+		CHECK(spans[0].token_offset + spans[0].n_tokens < spans[1].token_offset);
+
+		/* The count of images must still match the bare markers. */
+		out.clear();
+		spans.clear();
+		CHECK(tok.expand_multimodal_prompt(vc, {geoms[0]}, raw, out, spans, &err) == -EINVAL);
+	}
 }
 
 /* ------------------------------------------------------------------------------------------------ */
@@ -1115,6 +1222,46 @@ void test_engine_multimodal(const VlmFixture &fx)
 		CHECK(engine.generate(bad, st, nullptr, &err) == -EINVAL);
 	}
 	engine.shutdown();
+}
+
+/* Different mmproj files under one text model and one image must never share image prefix-cache rows. */
+void test_prefix_keys_bind_mmproj(const VlmFixture &fx, const fs::path &root)
+{
+	const std::string mmproj_b = (root / "mmproj_b.gguf").string();
+	REQUIRE(write_mmproj(mmproj_b, 100u));
+	const fs::path ssd = root / "ssd_keys";
+	fs::create_directories(ssd);
+	const DecodedImage img = make_image(16u, 16u, 7u);
+
+	auto run = [&](const std::string &mmproj, RunStats &st, uint32_t &first_visual) {
+		EngineOptions eo         = vlm_engine_options(fx);
+		eo.mmproj_path           = mmproj;
+		eo.prefix_cache_disk_mb  = 64u;
+		eo.prefix_cache_dir      = ssd.string();
+		DualGpuEngine engine;
+		std::string   err;
+		bool          ok = engine.init(eo, &err) == 0;
+		CHECK_MSG(ok, err);
+		if (!ok)
+			return;
+		ImageRequest ir;
+		ok = build_image_request(engine, "describe", {img}, ir);
+		CHECK(ok);
+		if (ok) {
+			first_visual = ir.first_visual;
+			CHECK(engine.generate(ir.req, st, nullptr, &err) == 0);
+		}
+		engine.shutdown();
+	};
+	RunStats a1, a2, b1;
+	uint32_t fv = 0u;
+	run(fx.mmproj, a1, fv);
+	run(fx.mmproj, a2, fv);
+	/* Control: the same mmproj reuses the persisted rows past the image... */
+	CHECK(a2.cached_prompt_tokens > fv);
+	/* ...a different mmproj, same text model and image, starts at most at the image. */
+	run(mmproj_b, b1, fv);
+	CHECK(b1.cached_prompt_tokens <= fv);
 }
 
 void test_engine_no_vision(const VlmFixture &fx)
@@ -1503,6 +1650,31 @@ void test_http_vision(const VlmFixture &fx)
 		ok32 += text_part + "]";
 		CHECK(is_status(post(port, "/v1/chat/completions", chat_body(ok32, 2u)), 200));
 	}
+	/* One request may decode at most 64 MP in total: 4 x (4096 x 4096) = 64 MP + the first pixel past it. */
+	{
+		const std::string big = png_uri(make_zero_gray_png(4096u, 4096u));
+		const std::string small = png_uri(make_png(8u, 8u, 1u, 2u, 3u));
+		std::string       parts = "[";
+		for (int i = 0; i < 4; i++)
+			parts += image_part(big) + ",";
+		parts += image_part(small) + "," + text_part + "]";
+		const std::string r = post(port, "/v1/chat/completions", chat_body(parts));
+		CHECK_MSG(is_status(r, 400), r.substr(0, 200));
+		CHECK_MSG(http_body(r).find("pixel") != std::string::npos, http_body(r));
+	}
+
+	/* Anthropic: an image block in an assistant turn is rejected for its position, not as a missing vision model. */
+	{
+		const std::string img_block = R"({"type":"image","source":{"type":"base64","media_type":"image/png","data":")" +
+					      b64(png16) + R"("}})";
+		const std::string abody =
+			R"({"model":"vlm","max_tokens":4,"messages":[{"role":"user","content":"hi"},)"
+			R"({"role":"assistant","content":[)" + img_block + R"(]},{"role":"user","content":"again"}]})";
+		const std::string r = post(port, "/v1/messages", abody, kAnthropicHeaders);
+		CHECK_MSG(is_status(r, 400), r.substr(0, 200));
+		const std::string msg = http_body(r);
+		CHECK_MSG(msg.find("assistant") != std::string::npos && msg.find("vision-capable") == std::string::npos, msg);
+	}
 	srv.stop();
 }
 
@@ -1711,6 +1883,87 @@ void test_model_fit_vision()
 		r.vision_gpu = VisionGpuChoice::Cpu;
 		CHECK(plan_model_fit(huge, hw, r).fits);
 	}
+}
+
+void test_model_fit_mmproj_and_vision_gpu(const VlmFixture &fx)
+{
+	constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+	/* build_engine_fit_request carries --vision-gpu / --no-vision into the plan. */
+	{
+		std::unique_ptr<ModelStore> store;
+		std::string                 err;
+		REQUIRE(open_model_store(fx.model_dir.string(), store, &err, ModelStoreOpenMode::Metadata) == 0 && store);
+		ModelConfig cfg;
+		REQUIRE(store->parse_model_config(cfg, &err) == 0);
+		for (VisionGpuChoice c : {VisionGpuChoice::Auto, VisionGpuChoice::Metal, VisionGpuChoice::Hip,
+					  VisionGpuChoice::Cpu, VisionGpuChoice::Disabled}) {
+			EngineOptions eo;
+			eo.mode       = ExecMode::SingleMetal;
+			eo.vision_gpu = c;
+			FitRequest r;
+			REQUIRE(build_engine_fit_request(eo, *store, cfg, r, &err) == 0);
+			CHECK(r.vision_gpu == c);
+			eo.auto_mode = true;
+			REQUIRE(build_engine_fit_request(eo, *store, cfg, r, &err) == 0);
+			CHECK(r.vision_gpu == c);
+		}
+	}
+
+	/* An external --mmproj charges its tower even though the text checkpoint has none. */
+	uint64_t mm_bytes = 0u;
+	std::string err;
+	{ const int mrc = inspect_mmproj_vision_bytes(fx.mmproj, mm_bytes, &err); CHECK_MSG(mrc == 0, err); REQUIRE(mrc == 0); }
+	CHECK(mm_bytes > 128ull * 1024ull * 1024ull);
+	CHECK(inspect_mmproj_vision_bytes((fx.root / "no_such.gguf").string(), mm_bytes, &err) != 0);
+
+	ModelFootprint fp;
+	REQUIRE(inspect_model_footprint(fx.model_dir.string(), KvCacheType::F16, KvCacheType::F16, fp, &err) == 0);
+	CHECK(!fp.has_vision);
+	REQUIRE(apply_mmproj_footprint("", fp, &err) == 0 && !fp.has_vision);
+	REQUIRE(apply_mmproj_footprint(fx.mmproj, fp, &err) == 0);
+	CHECK(fp.has_vision && fp.vision_bytes == mm_bytes);
+
+	HardwareProfile hw;
+	hw.host_ram_bytes          = 64ull * kGiB;
+	hw.metal_working_set_bytes = 48ull * kGiB;
+	hw.hip_available           = true;
+	hw.hip_vram_total_bytes    = 32ull * kGiB;
+	hw.hip_vram_free_bytes     = 31ull * kGiB;
+	hw.hip_dart_pool_bytes     = 2047ull * 1024ull * 1024ull;
+	FitRequest req;
+	req.policy                = AutoPolicy::MetalOnly;
+	req.mode_explicit         = true;
+	req.explicit_mode         = FitExecMode::SingleMetal;
+	req.requested_context_len = 256u;
+	ModelFootprint text_fp    = fp;
+	text_fp.has_vision        = false;
+	text_fp.vision_bytes      = 0u;
+	const FitPlan base        = plan_model_fit(text_fp, hw, req);
+	REQUIRE(base.fits);
+
+	FitRequest r = req;
+	r.vision_gpu = VisionGpuChoice::Auto;
+	CHECK(plan_model_fit(fp, hw, r).metal_bytes == base.metal_bytes + mm_bytes);
+	r.vision_gpu = VisionGpuChoice::Disabled;
+	CHECK(plan_model_fit(fp, hw, r).metal_bytes == base.metal_bytes);
+	r.vision_gpu = VisionGpuChoice::Cpu;
+	CHECK(plan_model_fit(fp, hw, r).metal_bytes == base.metal_bytes);
+	/* An R9700-placed model with --vision-gpu hip pays on the R9700. */
+	FitRequest h = req;
+	h.explicit_mode = FitExecMode::SingleHip;
+	const FitPlan hip_text = plan_model_fit(text_fp, hw, h);
+	REQUIRE(hip_text.fits);
+	h.vision_gpu = VisionGpuChoice::Hip;
+	const FitPlan hip_vis = plan_model_fit(fp, hw, h);
+	REQUIRE(hip_vis.fits);
+	CHECK(hip_vis.hip_bytes == hip_text.hip_bytes + mm_bytes);
+	/* single-cpu with vision left on Auto keeps the tower off the GPUs. */
+	FitRequest c = req;
+	c.explicit_mode = FitExecMode::SingleCpu;
+	c.vision_gpu    = VisionGpuChoice::Auto;
+	const FitPlan cpu_plan = plan_model_fit(fp, hw, c);
+	REQUIRE(cpu_plan.fits);
+	CHECK(cpu_plan.metal_bytes == 0u && cpu_plan.hip_bytes == 0u);
 }
 
 void test_model_fit_from_checkpoint(const VlmFixture &fx)
@@ -1969,9 +2222,11 @@ int main()
 		return 1;
 	}
 	test_model_fit_from_checkpoint(fx);
+	test_model_fit_mmproj_and_vision_gpu(fx);
 
 	std::printf("== engine\n");
 	test_engine_multimodal(fx);
+	test_prefix_keys_bind_mmproj(fx, root);
 	test_engine_no_vision(fx);
 
 	std::printf("== http\n");

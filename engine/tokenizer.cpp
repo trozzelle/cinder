@@ -1794,9 +1794,27 @@ int Tokenizer::expand_multimodal_prompt(const VisionConfig &vcfg,
 		end_id   = vcfg.image_end_token_id >= 0 ? vcfg.image_end_token_id : first_of({"[IMG_END]"});
 	}
 
+	/*
+	 * The official Gemma 3 chat template emits a bare <start_of_image> per image; the placeholder run and
+	 * <end_of_image> are ours to add. A <start_of_image> already followed by the soft token passes through as is.
+	 */
+	int32_t siglip_start_id = -1;
+	if (vcfg.arch == VisionArch::SigLip) {
+		siglip_start_id = vcfg.vision_start_token_id >= 0 ? vcfg.vision_start_token_id
+								  : find_special_token_id("<start_of_image>");
+		end_id          = vcfg.vision_end_token_id >= 0 ? vcfg.vision_end_token_id
+								: find_special_token_id("<end_of_image>");
+		if (siglip_start_id == image_id)
+			siglip_start_id = -1;
+	}
+	auto is_bare_start = [&](size_t i) {
+		return siglip_start_id >= 0 && raw_ids[i] == siglip_start_id &&
+		       (i + 1u >= raw_ids.size() || raw_ids[i + 1u] != image_id);
+	};
+
 	size_t n_placeholders = 0u;
-	for (int32_t t : raw_ids)
-		if (t == image_id)
+	for (size_t i = 0u; i < raw_ids.size(); i++)
+		if (raw_ids[i] == image_id || is_bare_start(i))
 			n_placeholders++;
 	if (n_placeholders != geoms.size())
 		return fail("vision: prompt has " + std::to_string(n_placeholders) +
@@ -1807,13 +1825,17 @@ int Tokenizer::expand_multimodal_prompt(const VisionConfig &vcfg,
 	out_spans.reserve(geoms.size());
 	out_ids.reserve(raw_ids.size());
 	size_t img_idx = 0u;
-	for (int32_t t : raw_ids) {
-		if (t != image_id) {
+	for (size_t i = 0u; i < raw_ids.size(); i++) {
+		const int32_t t          = raw_ids[i];
+		const bool    bare_start = is_bare_start(i);
+		if (t != image_id && !bare_start) {
 			out_ids.push_back(t);
 			continue;
 		}
 		const VisionGridGeometry &g = geoms[img_idx];
 		VisionImageSpan span;
+		if (bare_start)
+			out_ids.push_back(t);
 		span.token_offset = static_cast<uint32_t>(out_ids.size());
 		span.grid_t       = g.grid_t;
 		span.grid_h       = g.merged_h;
@@ -1836,6 +1858,8 @@ int Tokenizer::expand_multimodal_prompt(const VisionConfig &vcfg,
 			span.n_tokens = g.n_visual_tokens;
 			out_ids.insert(out_ids.end(), g.n_visual_tokens, image_id);
 		}
+		if (bare_start && end_id >= 0 && (i + 1u >= raw_ids.size() || raw_ids[i + 1u] != end_id))
+			out_ids.push_back(end_id);
 		out_spans.push_back(std::move(span));
 		img_idx++;
 	}

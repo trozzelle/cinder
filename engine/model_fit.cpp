@@ -983,6 +983,40 @@ int inspect_model_footprint(const std::string &model_path,
 	return inspect_model_footprint_store(*store, cfg, kv_k, kv_v, out, live_state_format);
 }
 
+int inspect_mmproj_vision_bytes(const std::string &mmproj_path, uint64_t &out_bytes, std::string *err)
+{
+	std::unique_ptr<ModelStore> store;
+	int rc = open_model_store(mmproj_path, store, err);
+	if (rc != 0 || !store)
+		return rc != 0 ? rc : -EIO;
+	if (!store->has_vision_weights()) {
+		if (err)
+			*err = "mmproj '" + mmproj_path + "' contains no vision weights";
+		return -EINVAL;
+	}
+	uint64_t vision_bytes = 0u;
+	store->for_each_tensor([&](const std::string &name, const TensorView &tv) {
+		/* A GGUF mmproj lists its raw clip names (v.*, mm.*); the vision.* names are aliases of those. */
+		if (is_vision_canonical_name(name) || name.compare(0u, 2u, "v.") == 0 || name.compare(0u, 3u, "mm.") == 0)
+			vision_bytes += tv.nelements() * (tv.ndims >= 2u ? 2u : 4u);
+	});
+	out_bytes = vision_bytes + 128ull * 1024ull * 1024ull;
+	return 0;
+}
+
+int apply_mmproj_footprint(const std::string &mmproj_path, ModelFootprint &fp, std::string *err)
+{
+	if (mmproj_path.empty())
+		return 0;
+	uint64_t bytes = 0u;
+	const int rc = inspect_mmproj_vision_bytes(mmproj_path, bytes, err);
+	if (rc != 0)
+		return rc;
+	fp.vision_bytes = bytes;
+	fp.has_vision   = true;
+	return 0;
+}
+
 static FitPlan plan_model_fit_text(const ModelFootprint &fp,
 				   const HardwareProfile &hw,
 				   const FitRequest &req)
@@ -1274,8 +1308,11 @@ FitPlan plan_model_fit(const ModelFootprint &fp,
 		       const HardwareProfile &hw,
 		       const FitRequest &req)
 {
+	/* An explicit single-cpu run keeps the tower off the GPU even when vision is left on Auto. */
+	const bool cpu_only_explicit = req.mode_explicit && req.explicit_mode == FitExecMode::SingleCpu;
 	if (!fp.has_vision || req.vision_gpu == VisionGpuChoice::Disabled ||
-	    req.vision_gpu == VisionGpuChoice::Cpu)
+	    req.vision_gpu == VisionGpuChoice::Cpu ||
+	    (req.vision_gpu == VisionGpuChoice::Auto && cpu_only_explicit))
 		return plan_model_fit_text(fp, hw, req);
 
 	/* Auto and Metal resolve to Metal; only an explicit Hip charges the R9700. */
@@ -1289,7 +1326,7 @@ FitPlan plan_model_fit(const ModelFootprint &fp,
 	if (plan.fits) {
 		if (on_hip)
 			plan.hip_bytes += fp.vision_bytes;
-		else
+		else if (!(req.vision_gpu == VisionGpuChoice::Auto && plan.chosen_mode == FitExecMode::SingleCpu))
 			plan.metal_bytes += fp.vision_bytes;
 	}
 	return plan;
@@ -1318,6 +1355,7 @@ int build_engine_fit_request(const EngineOptions &opts,
 	out.kv_type_v             = o.kv_type_v;
 	out.hip_vram_budget_gb    = o.hip_vram_budget_gb;
 	out.metal_vram_budget_gb  = o.metal_vram_budget_gb;
+	out.vision_gpu            = o.vision_gpu;
 	if (o.auto_mode)
 		return 0;
 

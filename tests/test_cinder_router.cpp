@@ -1792,7 +1792,7 @@ bool test_extended_routes_ollama_and_profiles()
 
 		CHECK(raw_http_status(port, "POST /api/chat HTTP/1.1\r\n"
 		                            "Host: 127.0.0.1\r\n"
-		                            "Authorization: router-key\r\n"
+		                            "Authorization: Bearer router-key\r\n"
 		                            "Content-Length: 70000000\r\n"
 		                            "Connection: close\r\n\r\n") == 413,
 		      "oversized /api/chat must return 413");

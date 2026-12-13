@@ -44,6 +44,7 @@ namespace {
 
 constexpr size_t kMaxHttpHeaderBytes = 64u * 1024u;
 constexpr size_t kMaxHttpBodyBytes   = 64u * 1024u * 1024u; /* room for base64 images / PDFs */
+constexpr uint64_t kMaxRequestDecodedPixels = 64ull * 1024ull * 1024ull; /* summed over a request's images/pages */
 constexpr size_t kMaxRequestImages   = 32u; /* decoded images + PDF pages per request, all adapters */
 
 void set_err(std::string *err, const std::string &msg)
@@ -945,6 +946,29 @@ VisionDetailLevel parse_detail_level(const JsonValue *d)
 	return VisionDetailLevel::Auto;
 }
 
+/* Rejects a request whose decoded images/pages exceed kMaxRequestDecodedPixels in total. */
+int check_request_pixels(uint64_t already, const std::vector<DecodedImage> &more, std::string &err)
+{
+	uint64_t px = already;
+	for (const DecodedImage &im : more) {
+		px += static_cast<uint64_t>(im.width) * im.height;
+		if (px > kMaxRequestDecodedPixels) {
+			err = "images in one request exceed the decoded pixel limit (at most " +
+			      std::to_string(kMaxRequestDecodedPixels / (1024ull * 1024ull)) + " megapixels in total)";
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
+uint64_t decoded_pixels(const std::vector<DecodedImage> &v)
+{
+	uint64_t px = 0u;
+	for (const DecodedImage &im : v)
+		px += static_cast<uint64_t>(im.width) * im.height;
+	return px;
+}
+
 /* Loads one media URI (data URI, URL or bare base64) and appends its images / PDF pages to the request and message. */
 int ingest_media(std::string_view uri, bool allow_raw_base64, VisionDetailLevel detail,
 		 const MediaLoadOptions &opt, MediaIngest &ing, ChatMessage &cm, const std::string &at,
@@ -960,6 +984,8 @@ int ingest_media(std::string_view uri, bool allow_raw_base64, VisionDetailLevel 
 		err = "too many images/pages in one request (at most " + std::to_string(kMaxRequestImages) + ")";
 		return -EINVAL;
 	}
+	if (check_request_pixels(decoded_pixels(ing.images), decoded, err) != 0)
+		return -EINVAL;
 	for (DecodedImage &im : decoded) {
 		ChatContentPart part;
 		part.kind        = ChatContentPart::Kind::Image;
@@ -1003,6 +1029,8 @@ int expand_image_prompt(const Tokenizer &tok, const VisionConfig &cfg, const std
 int attach_images(const Tokenizer &tok, const VisionConfig &cfg, std::vector<DecodedImage> &images,
 		  std::vector<VisionDetailLevel> &details, GenerateRequest &req, std::string &err)
 {
+	if (check_request_pixels(0u, images, err) != 0)
+		return -EINVAL;
 	if (expand_image_prompt(tok, cfg, images, details, req.prompt_ids, req.image_spans, err) != 0)
 		return -EINVAL;
 	/* The system prefix checkpoint is only valid ahead of the first image. */
@@ -2658,7 +2686,10 @@ void CinderServer::worker_loop()
 				constrained_requests_total_.fetch_add(1u, std::memory_order_relaxed);
 			const auto t0 = std::chrono::steady_clock::now();
 			BatchSubmitItem bitem{};
-			bitem.req      = job->req;
+			/* Raw pixels are only read by the scheduler; hand them over instead of copying. */
+			std::vector<DecodedImage> job_images = std::move(job->req.images);
+			bitem.req        = job->req;
+			bitem.req.images = std::move(job_images);
 			bitem.on_token = make_queued_on_token(job);
 			if (job->req.include_logprobs)
 				bitem.on_logprob = make_queued_on_logprob(job);

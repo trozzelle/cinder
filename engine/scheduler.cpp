@@ -2227,6 +2227,15 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	if (opts_.auto_mode || opts_.context_len == 0u) {
 		ModelFootprint fp;
 		inspect_model_footprint_store(*store_, cfg_, opts_.kv_type_k, opts_.kv_type_v, fp, opts_.state_format);
+		if (!opts_.mmproj_path.empty() && opts_.vision_gpu != VisionGpuChoice::Disabled) {
+			std::string merr;
+			rc = apply_mmproj_footprint(opts_.mmproj_path, fp, &merr);
+			if (rc != 0) {
+				set_err(err, "failed to size mmproj '" + opts_.mmproj_path + "': " + merr);
+				shutdown();
+				return rc;
+			}
+		}
 		FitRequest freq;
 		rc = build_engine_fit_request(opts_, *store_, cfg_, freq, err);
 		if (rc != 0) {

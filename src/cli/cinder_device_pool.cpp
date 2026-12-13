@@ -458,6 +458,11 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 							m->kv_type_v.value_or(KvCacheType::F16), fp, &ierr);
 		if (irc != 0)
 			return fail(irc, "cannot inspect pinned model '" + m->id + "': " + ierr);
+		if (m->vision_gpu != "disabled") {
+			const int mrc = apply_mmproj_footprint(m->mmproj_path, fp, &ierr);
+			if (mrc != 0)
+				return fail(mrc, "cannot inspect mmproj of pinned model '" + m->id + "': " + ierr);
+		}
 
 		const FitRequest req  = make_fit_request(*m, cfg.auto_policy, locked_metal, locked_hip);
 		const FitPlan    plan = plan_model_fit(fp, hw, req);
@@ -567,10 +572,13 @@ int DevicePoolManager::inspect_footprint_locked(std::unique_lock<std::mutex> &lk
 	const KvCacheType kv_k  = slot.cfg.kv_type_k.value_or(KvCacheType::F16);
 	const KvCacheType kv_v  = slot.cfg.kv_type_v.value_or(KvCacheType::F16);
 	const uint64_t    epoch = slot.footprint_epoch;
+	const std::string mmproj = slot.cfg.vision_gpu == "disabled" ? std::string() : slot.cfg.mmproj_path;
 	lk.unlock();
 	ModelFootprint fp;
 	std::string    ierr;
-	const int      rc = ops_.inspect_model(path, kv_k, kv_v, fp, &ierr);
+	int            rc = ops_.inspect_model(path, kv_k, kv_v, fp, &ierr);
+	if (rc == 0)
+		rc = apply_mmproj_footprint(mmproj, fp, &ierr);
 	lk.lock();
 	slot.inspecting = false;
 	if (rc == 0 && slot.footprint_epoch == epoch) {

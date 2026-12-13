@@ -5820,12 +5820,14 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 	for (size_t si = 0u; si < req.image_spans.size(); si++) {
 		const VisionImageSpan &sp = req.image_spans[si];
 		const DecodedImage &img = req.images[sp.image_index];
-		uint8_t buf[32 + 3 * sizeof(uint32_t)];
-		std::memcpy(buf, img.sha256.data(), 32u);
-		std::memcpy(buf + 32, &span_w[si], sizeof(uint32_t));
-		std::memcpy(buf + 36, &span_h[si], sizeof(uint32_t));
+		/* Bound to the exact vision store + shape config: another mmproj never reuses these rows. */
+		uint8_t buf[16 + 32 + 3 * sizeof(uint32_t)];
+		std::memcpy(buf, vision_model_fp_.data(), 16u);
+		std::memcpy(buf + 16, img.sha256.data(), 32u);
+		std::memcpy(buf + 48, &span_w[si], sizeof(uint32_t));
+		std::memcpy(buf + 52, &span_h[si], sizeof(uint32_t));
 		for (uint32_t k = 0u; k < sp.n_tokens; k++) {
-			std::memcpy(buf + 40, &k, sizeof(uint32_t));
+			std::memcpy(buf + 56, &k, sizeof(uint32_t));
 			const Digest32 h = sha256_bytes(buf, sizeof(buf));
 			uint32_t hv = 0u;
 			std::memcpy(&hv, h.data(), sizeof(hv));
@@ -5846,6 +5848,8 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 	}
 
 	item.vision = std::move(pv);
+	/* Every embedding is in item.vision; free the raw RGB buffers now instead of holding them for the generation. */
+	std::vector<DecodedImage>().swap(item.req.images);
 	return 0;
 }
 

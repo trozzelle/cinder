@@ -85,10 +85,14 @@ int block_type(const JsonValue &b, const std::string &at, std::string &type, std
 	return 0;
 }
 
-int unsupported_block(const std::string &at, const std::string &type, std::string &err)
+int unsupported_block(const std::string &at, const std::string &type, bool has_media, const std::string &role,
+		      std::string &err)
 {
-	if (type == "image" || type == "document")
-		return reject(err, at + ": " + type + " blocks require a vision-capable model (one loaded with an mmproj or embedded vision tensors)");
+	if (type == "image" || type == "document") {
+		if (!has_media)
+			return reject(err, at + ": " + type + " blocks require a vision-capable model (one loaded with an mmproj or embedded vision tensors)");
+		return reject(err, at + ": " + type + " blocks are not supported in " + role + " messages");
+	}
 	return reject(err, at + ": unsupported content block type '" + type +
 				   "' (only text, image, document, thinking, tool_use and tool_result blocks are supported)");
 }
@@ -276,7 +280,7 @@ int parse_user_blocks(const JsonValue &content, const std::string &where, std::v
 		} else if (type == "tool_use") {
 			return reject(err, at + ": tool_use blocks are only allowed in assistant messages");
 		} else {
-			return unsupported_block(at, type, err);
+			return unsupported_block(at, type, media.opt != nullptr, "user", err);
 		}
 	}
 	/* The API puts tool_result blocks first; each is its own tool message, the remaining text the user's turn. */
@@ -292,7 +296,7 @@ int parse_user_blocks(const JsonValue &content, const std::string &where, std::v
 	return 0;
 }
 
-int parse_assistant_blocks(const JsonValue &content, const std::string &where, std::vector<ChatMessage> &out, std::string &err)
+int parse_assistant_blocks(const JsonValue &content, const std::string &where, std::vector<ChatMessage> &out, bool has_media, std::string &err)
 {
 	ChatMessage am;
 	am.role = "assistant";
@@ -328,7 +332,7 @@ int parse_assistant_blocks(const JsonValue &content, const std::string &where, s
 		} else if (type == "tool_result") {
 			return reject(err, at + ": tool_result blocks are only allowed in user messages");
 		} else {
-			return unsupported_block(at, type, err);
+			return unsupported_block(at, type, has_media, "assistant", err);
 		}
 	}
 	out.push_back(std::move(am));
@@ -355,7 +359,7 @@ int parse_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, MediaSi
 			cm.content = content->as_string();
 			out.push_back(std::move(cm));
 		} else if (content->is_array()) {
-			if ((assistant ? parse_assistant_blocks(*content, where, out, err) : parse_user_blocks(*content, where, out, media, err)) != 0)
+			if ((assistant ? parse_assistant_blocks(*content, where, out, media.opt != nullptr, err) : parse_user_blocks(*content, where, out, media, err)) != 0)
 				return -EINVAL;
 		} else {
 			return reject(err, where + ".content: must be a string or an array of content blocks");
