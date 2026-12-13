@@ -395,6 +395,9 @@ struct MetalLayerWeights {
 	id<MTLBuffer> attn_k_bias      = nil;
 	id<MTLBuffer> attn_v_bias      = nil;
 	id<MTLBuffer> attn_output_bias = nil;
+	bool has_fused_qkv = false;
+	MetalWeight attn_qkv_full;
+	id<MTLBuffer> attn_qkv_bias = nil;
 	id<MTLBuffer> attn_q_norm_w    = nil;
 	id<MTLBuffer> attn_k_norm_w    = nil;
 	bool          has_output_gate  = false;
@@ -1062,6 +1065,25 @@ public:
 
 	int alloc_state_paged(const KvPoolConfig &cfg) override
 	{
+		if (cfg_.rope_scaling.type == RopeScalingType::LongRope && !cfg_.uses_mla() &&
+		    !cfg_.is_inkling2() && cfg_.encoder.use_rope) {
+			const uint32_t rdim =
+				(cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
+			if (rdim >= 2u) {
+				int rrc = sync();
+				if (rrc != 0)
+					return rrc;
+				std::vector<float> tbl;
+				rrc = compute_rope_inv_freq(rdim, cfg_.rope_theta,
+				                            cfg_.rope_scaling, tbl, rope_mscale_,
+				                            cfg.max_seq_len);
+				if (rrc != 0)
+					return rrc;
+				rrc = upload_rope_table(tbl, rope_inv_freq_buf_);
+				if (rrc != 0)
+					return rrc;
+			}
+		}
 		return state_coord_.alloc_state_paged(cfg, *this);
 	}
 
@@ -3416,6 +3438,7 @@ private:
 		static const std::vector<PsoSpec> kTable = {
 			{"rmsnorm", &MetalBackend::pso_rmsnorm_},
 			{"split_q_gate", &MetalBackend::pso_split_q_},
+			{"split_qkv_rows", &MetalBackend::pso_split_qkv_},
 			{"rope_apply", &MetalBackend::pso_rope_},
 			{"rope_apply_mrope", &MetalBackend::pso_rope_mrope_},
 			{"inject_hidden_rows", &MetalBackend::pso_inject_rows_},
@@ -4112,6 +4135,9 @@ private:
 		release_buf(lw.attn_k_bias);
 		release_buf(lw.attn_v_bias);
 		release_buf(lw.attn_output_bias);
+		release_weight(lw.attn_qkv_full);
+		release_buf(lw.attn_qkv_bias);
+		lw.has_fused_qkv = false;
 		release_buf(lw.attn_q_norm_w);
 		release_buf(lw.attn_k_norm_w);
 
@@ -4307,7 +4333,8 @@ private:
 		release_buf(token_embd_norm_b_);
 		position_embd_rows_ = 0u;
 		token_type_rows_ = 0u;
-		enc_any_fused_gate_up_ = false;
+		any_fused_qkv_ = false;
+		any_fused_gate_up_ = false;
 		release_mhc_weights(hc_head_);
 
 		for (auto &lw : layers_)
@@ -4391,6 +4418,7 @@ private:
 		release_buf(hidden_buf_);
 		release_buf(x_norm_buf_);
 		release_buf(proj_buf_);
+		release_buf(fused_qkv_buf_);
 		release_buf(q_raw_buf_);
 		release_buf(q_buf_);
 		release_buf(gate_buf_);
@@ -4411,7 +4439,7 @@ private:
 		release_buf(dn_y_raw_buf_);
 		release_buf(ffn_gate_buf_);
 		release_buf(ffn_up_buf_);
-		release_buf(enc_gu_buf_);
+		release_buf(fused_gate_up_buf_);
 		release_buf(moe_logits_buf_);
 		release_buf(moe_exp_ids_buf_);
 		release_buf(moe_exp_weights_buf_);
@@ -4983,10 +5011,11 @@ private:
 				ffn_up_buf_   = alloc_shared_buf(static_cast<size_t>(cap) * d_ff * sizeof(float));
 				if (!ffn_gate_buf_ || !ffn_up_buf_)
 					goto oom;
-				if (enc_any_fused_gate_up_) {
-					enc_gu_buf_ = alloc_shared_buf(static_cast<size_t>(cap) *
-					                               2u * d_ff * sizeof(float));
-					if (!enc_gu_buf_)
+				if (any_fused_gate_up_) {
+					fused_gate_up_buf_ =
+						alloc_shared_buf(static_cast<size_t>(cap) * 2u *
+					                         d_ff * sizeof(float));
+					if (!fused_gate_up_buf_)
 						goto oom;
 				}
 			}
@@ -5052,6 +5081,13 @@ private:
 				attn_out_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * attn_out_dim * sizeof(float));
 				if (!q_raw_buf_ || !k_buf_ || !v_buf_ || !attn_out_buf_)
 					goto oom;
+				if (any_fused_qkv_) {
+					fused_qkv_buf_ = alloc_shared_buf(
+						static_cast<size_t>(cap) *
+						(q_raw_dim + 2u * kv_dim) * sizeof(float));
+					if (!fused_qkv_buf_)
+						goto oom;
+				}
 				if (has_any_gate_) {
 					q_buf_    = alloc_shared_buf(static_cast<size_t>(cap) * q_dim * sizeof(float));
 					gate_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * q_dim * sizeof(float));
@@ -5629,8 +5665,28 @@ private:
 		} else if (m.kind == LayerKind::FullAttention) {
 			lw.has_output_gate = m.full_attn.has_output_gate;
 			if (m.full_attn.qkv) {
-				if ((rc = upload_fused_qkv(m.full_attn, lw)) != 0)
-					return rc;
+				if (cfg_.is_bidirectional()) {
+					if ((rc = upload_fused_qkv(m.full_attn, lw)) != 0)
+						return rc;
+				} else {
+					if ((rc = upload_matrix_weight(*m.full_attn.qkv,
+					                               lw.attn_qkv_full)) != 0)
+						return rc;
+					const uint64_t q_out = (lw.has_output_gate ? 2u : 1u) *
+					                       static_cast<uint64_t>(cfg_.n_heads) *
+					                       cfg_.head_dim;
+					const uint64_t kv_out =
+						static_cast<uint64_t>(cfg_.n_kv_heads) *
+						cfg_.head_dim;
+					if (m.full_attn.qkv_bias &&
+					    (rc = upload_f32_tensor(
+						     m.full_attn.qkv_bias,
+						     static_cast<size_t>(q_out + 2u * kv_out),
+						     lw.attn_qkv_bias)) != 0)
+						return rc;
+					lw.has_fused_qkv = true;
+					any_fused_qkv_ = true;
+				}
 			} else if ((rc = upload_matrix_weight(*m.full_attn.q, lw.attn_q)) != 0 ||
 			           (rc = upload_matrix_weight(*m.full_attn.k, lw.attn_k)) != 0 ||
 			           (rc = upload_matrix_weight(*m.full_attn.v, lw.attn_v)) != 0) {
@@ -5720,7 +5776,7 @@ private:
 			if ((rc = upload_matrix_weight(*m.dense_ffn.gate_up, lw.ffn_gate_up)) != 0)
 				return rc;
 			lw.has_ffn_gate_up = true;
-			enc_any_fused_gate_up_ = true;
+			any_fused_gate_up_ = true;
 			if (m.dense_ffn.gate_up_bias &&
 			    (rc = upload_f32_tensor(m.dense_ffn.gate_up_bias,
 			                            2u * static_cast<size_t>(m.dense_ffn.d_ff),
@@ -6773,9 +6829,27 @@ private:
 		const bool     batched  = spec.is_batched();
 		const bool     is_paged = (st.k_pool != nil);
 
-		encode_matmul(enc, x_norm_buf_, n_tokens, lw.attn_q, lw.attn_q_bias, q_raw_buf_);
-		encode_matmul(enc, x_norm_buf_, n_tokens, lw.attn_k, lw.attn_k_bias, k_buf_);
-		encode_matmul(enc, x_norm_buf_, n_tokens, lw.attn_v, lw.attn_v_bias, v_buf_);
+		if (lw.has_fused_qkv) {
+			const uint32_t q_raw_dim = lw.has_output_gate ? (2u * nh * hd) : (nh * hd);
+			const uint32_t kv_dim = nkvh * hd;
+			encode_matmul(enc, x_norm_buf_, n_tokens, lw.attn_qkv_full,
+			              lw.attn_qkv_bias, fused_qkv_buf_);
+			SplitQkvParams sqp{n_tokens, q_raw_dim, kv_dim, 0u};
+			[enc setComputePipelineState:pso_split_qkv_];
+			[enc setBuffer:fused_qkv_buf_ offset:0 atIndex:0];
+			[enc setBuffer:q_raw_buf_ offset:0 atIndex:1];
+			[enc setBuffer:k_buf_ offset:0 atIndex:2];
+			[enc setBuffer:v_buf_ offset:0 atIndex:3];
+			[enc setBytes:&sqp length:sizeof(sqp) atIndex:4];
+			dispatch_1d(enc, pso_split_qkv_, n_tokens * (q_raw_dim + 2u * kv_dim));
+		} else {
+			encode_matmul(enc, x_norm_buf_, n_tokens, lw.attn_q, lw.attn_q_bias,
+			              q_raw_buf_);
+			encode_matmul(enc, x_norm_buf_, n_tokens, lw.attn_k, lw.attn_k_bias,
+			              k_buf_);
+			encode_matmul(enc, x_norm_buf_, n_tokens, lw.attn_v, lw.attn_v_bias,
+			              v_buf_);
+		}
 
 		id<MTLBuffer> q_active = q_raw_buf_;
 		if (lw.has_output_gate) {
@@ -7395,11 +7469,35 @@ private:
 				      uint32_t n_tokens,
 				      id<MTLBuffer> out_buf) const
 	{
+		if (lw.has_ffn_gate_up) {
+			const uint32_t d_ff = lw.ffn_down.K;
+			const uint32_t n_ff = n_tokens * d_ff;
+
+			encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_gate_up,
+			              lw.ffn_gate_up_bias, fused_gate_up_buf_);
+
+			MetalGeGluParams gp{};
+			gp.n_rows = n_tokens;
+			gp.d_ff = d_ff;
+			gp.mode = (cfg_.ffn_act == FfnActivation::GeGluTanh) ? 1u : 2u;
+			gp.fused = 1u;
+			[enc setComputePipelineState:pso_geglu_];
+			[enc setBuffer:fused_gate_up_buf_ offset:0 atIndex:0];
+			[enc setBuffer:dummy_buf_ offset:0 atIndex:1];
+			[enc setBuffer:ffn_gate_buf_ offset:0 atIndex:2];
+			[enc setBytes:&gp length:sizeof(gp) atIndex:3];
+			dispatch_1d(enc, pso_geglu_, n_ff);
+
+			encode_matmul(enc, ffn_gate_buf_, n_tokens, lw.ffn_down, lw.ffn_down_bias,
+			              out_buf);
+			return;
+		}
+
 		const uint32_t d_ff = lw.ffn_gate.R;
 		const uint32_t n_ff = n_tokens * d_ff;
 
 		encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_gate, nil, ffn_gate_buf_);
-		encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_up,   nil, ffn_up_buf_);
+		encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_up, lw.ffn_up_bias, ffn_up_buf_);
 
 		if (cfg_.is_glm5() && cfg_.swiglu_limit > 0.0f) {
 			SwigluLimitParams sp{};
@@ -7424,7 +7522,7 @@ private:
 			dispatch_1d(enc, act_pso, n_ff);
 		}
 
-		encode_matmul(enc, ffn_gate_buf_, n_tokens, lw.ffn_down, nil, out_buf);
+		encode_matmul(enc, ffn_gate_buf_, n_tokens, lw.ffn_down, lw.ffn_down_bias, out_buf);
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -7567,14 +7665,14 @@ private:
 
 		if (lw.has_ffn_gate_up) {
 			encode_matmul(enc, ffn_in, n_tokens, lw.ffn_gate_up, lw.ffn_gate_up_bias,
-			              enc_gu_buf_);
+			              fused_gate_up_buf_);
 			MetalGeGluParams gp{};
 			gp.n_rows = n_tokens;
 			gp.d_ff = d_ff;
 			gp.mode = act_mode;
 			gp.fused = 1u;
 			[enc setComputePipelineState:pso_geglu_];
-			[enc setBuffer:enc_gu_buf_ offset:0 atIndex:0];
+			[enc setBuffer:fused_gate_up_buf_ offset:0 atIndex:0];
 			[enc setBuffer:dummy_buf_ offset:0 atIndex:1];
 			[enc setBuffer:ffn_gate_buf_ offset:0 atIndex:2];
 			[enc setBytes:&gp length:sizeof(gp) atIndex:3];
@@ -9641,6 +9739,7 @@ private:
 	/* Format-agnostic core compute pipelines */
 	id<MTLComputePipelineState> pso_rmsnorm_          = nil;
 	id<MTLComputePipelineState> pso_split_q_          = nil;
+	id<MTLComputePipelineState> pso_split_qkv_ = nil;
 	id<MTLComputePipelineState> pso_rope_             = nil;
 	id<MTLComputePipelineState> pso_rope_mrope_       = nil;
 	id<MTLComputePipelineState> pso_inject_rows_      = nil;
@@ -9825,7 +9924,8 @@ private:
 	id<MTLBuffer> token_embd_norm_b_ = nil;
 	uint64_t position_embd_rows_ = 0u;
 	uint64_t token_type_rows_ = 0u;
-	bool enc_any_fused_gate_up_ = false;
+	bool any_fused_qkv_ = false;
+	bool any_fused_gate_up_ = false;
 	MetalMhcWeights                hc_head_;
 	std::vector<MetalLayerWeights> layers_;
 	std::vector<MetalLayerState>   states_;
@@ -9842,6 +9942,7 @@ private:
 	id<MTLBuffer> hidden_buf_          = nil;
 	id<MTLBuffer> x_norm_buf_          = nil;
 	id<MTLBuffer> proj_buf_            = nil;
+	id<MTLBuffer> fused_qkv_buf_ = nil;
 	id<MTLBuffer> q_raw_buf_           = nil;
 	id<MTLBuffer> q_buf_               = nil;
 	id<MTLBuffer> gate_buf_            = nil;
@@ -9863,7 +9964,7 @@ private:
 	id<MTLBuffer> dn_y_raw_buf_        = nil;
 	id<MTLBuffer> ffn_gate_buf_        = nil;
 	id<MTLBuffer> ffn_up_buf_          = nil;
-	id<MTLBuffer> enc_gu_buf_ = nil;
+	id<MTLBuffer> fused_gate_up_buf_ = nil;
 	id<MTLBuffer> moe_logits_buf_      = nil;
 	id<MTLBuffer> moe_exp_ids_buf_     = nil;
 	id<MTLBuffer> moe_exp_weights_buf_ = nil;
