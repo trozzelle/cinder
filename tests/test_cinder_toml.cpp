@@ -1459,6 +1459,176 @@ void test_overlay_responses()
 	std::printf("  [PASS] apply_profile_overlay (Responses): max_output_tokens, reasoning.effort, instructions\n");
 }
 
+void test_profile_extended_samplers_and_ollama_overlay()
+{
+	/* Parse all extended sampler and thinking-budget profile keys from TOML. */
+	TempDir dir;
+	write_file(dir.at("m.gguf"), "gguf");
+	const std::string cfg_path = dir.at("router.toml");
+	write_file(cfg_path, R"(
+[router]
+discover_cache = false
+
+[[models]]
+id = "qwen"
+model = "m.gguf"
+
+[models.profiles.precise]
+min_p = 0.05
+typical_p = 0.95
+repeat_penalty = 1.15
+repeat_last_n = 128
+thinking_token_budget = 512
+reasoning_effort = "low"
+temperature = 0.3
+top_p = 0.9
+top_k = 40
+max_tokens = 300
+presence_penalty = 0.2
+frequency_penalty = 0.1
+system_prompt = "Be exact."
+)");
+
+	RouterConfig cfg;
+	std::string err;
+	CHECK(load_router_config(cfg_path, dir.path + "/empty", false, cfg, &err) == 0);
+	CHECK(cfg.models.size() == 1u && cfg.models[0].profiles.size() == 1u);
+	const RouterProfile &p = cfg.models[0].profiles[0];
+	CHECK(p.min_p && *p.min_p == 0.05);
+	CHECK(p.typical_p && *p.typical_p == 0.95);
+	CHECK(p.repeat_penalty && *p.repeat_penalty == 1.15);
+	CHECK(p.repeat_last_n && *p.repeat_last_n == 128);
+	CHECK(p.thinking_token_budget && *p.thinking_token_budget == 512);
+	CHECK_STR(p.reasoning_effort, "low");
+
+	/* Validation rejects out-of-range values and unknown reasoning_effort. */
+	auto expect_bad = [&](const std::string &snippet) {
+		const std::string bad_path = dir.at("bad.toml");
+		write_file(bad_path, "[router]\ndiscover_cache = false\n[[models]]\nid = "
+		                     "\"q\"\nmodel = \"m.gguf\"\n[models.profiles.p]\n" +
+		                             snippet + "\n");
+		RouterConfig tmp;
+		std::string e;
+		CHECK(load_router_config(bad_path, dir.path + "/empty", false, tmp, &e) == -EINVAL);
+	};
+	expect_bad("min_p = 1.5");
+	expect_bad("typical_p = 0.0");
+	expect_bad("repeat_penalty = 0.0");
+	expect_bad("repeat_last_n = -2");
+	expect_bad("thinking_token_budget = -2");
+	expect_bad("reasoning_effort = \"turbo\"");
+
+	/* OpenAI overlay: all new fields land, client values never overwritten. */
+	JsonValue body = parse_json(
+		R"({"model":"qwen:precise","min_p":0.2,"thinking_token_budget":null,"messages":[{"role":"user","content":"hi"}]})");
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OpenAiChat, body);
+	CHECK_STR(body.find("model")->as_string(), "qwen");
+	CHECK(body.find("min_p")->as_double() == 0.2); /* client wins */
+	CHECK(body.find("typical_p")->as_double() == 0.95);
+	CHECK(body.find("repeat_penalty")->as_double() == 1.15);
+	CHECK(body.find("repeat_last_n")->as_int() == 128);
+	CHECK(body.find("thinking_token_budget")->as_int() == 512);
+	CHECK_STR(body.find("reasoning_effort")->as_string(), "low");
+
+	/* Anthropic overlay: min_p, repeat_penalty, thinking.budget_tokens from profile. */
+	body = parse_json(
+		R"({"model":"qwen:precise","messages":[{"role":"user","content":"hi"}]})");
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::AnthropicMessages, body);
+	CHECK(body.find("min_p")->as_double() == 0.05);
+	CHECK(body.find("repeat_penalty")->as_double() == 1.15);
+	const JsonValue *th = body.find("thinking");
+	CHECK(th && th->is_object() && th->find("type")->as_string() == "enabled" &&
+	      th->find("budget_tokens")->as_int() == 512);
+
+	/* Responses overlay: sampler fields + reasoning.effort = "low". */
+	body = parse_json(R"({"model":"qwen:precise","input":"hi"})");
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OpenAiResponses, body);
+	CHECK(body.find("min_p")->as_double() == 0.05);
+	CHECK(body.find("typical_p")->as_double() == 0.95);
+	CHECK(body.find("repeat_penalty")->as_double() == 1.15);
+	CHECK(body.find("repeat_last_n")->as_int() == 128);
+	CHECK_STR(body.find("reasoning")->find("effort")->as_string(), "low");
+
+	/* OllamaChat overlay: options{} populated, think = "low", system message prepended, client wins. */
+	body = parse_json(
+		R"({"model":"qwen:precise","options":{"temperature":0.9},"messages":[{"role":"user","content":"hi"}]})");
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OllamaChat, body);
+	CHECK_STR(body.find("model")->as_string(), "qwen");
+	const JsonValue *opts = body.find("options");
+	CHECK(opts && opts->is_object());
+	CHECK(opts->find("temperature")->as_double() == 0.9); /* client wins */
+	CHECK(opts->find("top_p")->as_double() == 0.9);
+	CHECK(opts->find("top_k")->as_int() == 40);
+	CHECK(opts->find("min_p")->as_double() == 0.05);
+	CHECK(opts->find("typical_p")->as_double() == 0.95);
+	CHECK(opts->find("repeat_penalty")->as_double() == 1.15);
+	CHECK(opts->find("repeat_last_n")->as_int() == 128);
+	CHECK(opts->find("presence_penalty")->as_double() == 0.2);
+	CHECK(opts->find("frequency_penalty")->as_double() == 0.1);
+	CHECK(opts->find("num_predict")->as_int() == 300);
+	CHECK_STR(body.find("think")->as_string(), "low");
+	CHECK_STR(body.find("messages")->as_array()[0].find("role")->as_string(), "system");
+	CHECK_STR(body.find("messages")->as_array()[0].find("content")->as_string(), "Be exact.");
+
+	/* OllamaGenerate overlay: top-level system prepended, raw=true skips system, client think wins. */
+	body = parse_json(
+		R"({"model":"qwen:precise","prompt":"hi","system":"User sys.","think":false})");
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OllamaGenerate, body);
+	CHECK_STR(body.find("system")->as_string(), "Be exact.\n\nUser sys.");
+	CHECK(body.find("think")->is_bool() &&
+	      !body.find("think")->as_bool(true)); /* client wins */
+	CHECK(body.find("options")->find("num_predict")->as_int() == 300);
+
+	body = parse_json(R"({"model":"qwen:precise","prompt":"hi","raw":true})");
+	apply_profile_overlay(p, "qwen", ProfileApiDialect::OllamaGenerate, body);
+	CHECK(body.find("system") == nullptr);
+
+	/* reasoning_effort="none" maps to think=false on Ollama. */
+	RouterProfile no_think;
+	no_think.name = "nothink";
+	no_think.reasoning_effort = "none";
+	body = parse_json(R"({"model":"qwen:nothink","prompt":"hi"})");
+	apply_profile_overlay(no_think, "qwen", ProfileApiDialect::OllamaGenerate, body);
+	CHECK(body.find("think")->is_bool() && !body.find("think")->as_bool(true));
+	CHECK(body.find("options") == nullptr); /* no empty options object added */
+
+	/* OpenAI thinking-control group: client reasoning_effort / budget / enable_thinking suppresses all profile thinking fields. */
+	RouterProfile heavy = p;
+	heavy.enable_thinking = true;
+	body = parse_json(
+		R"({"model":"qwen:precise","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]})");
+	apply_profile_overlay(heavy, "qwen", ProfileApiDialect::OpenAiChat, body);
+	CHECK_STR(body.find("reasoning_effort")->as_string(), "high");
+	CHECK(body.find("thinking_token_budget") == nullptr);
+	CHECK(body.find("chat_template_kwargs") == nullptr);
+
+	body = parse_json(
+		R"({"model":"qwen:precise","reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]})");
+	apply_profile_overlay(heavy, "qwen", ProfileApiDialect::OpenAiChat, body);
+	CHECK_STR(body.find("reasoning_effort")->as_string(), "none");
+	CHECK(body.find("thinking_token_budget") == nullptr);
+	CHECK(body.find("chat_template_kwargs") == nullptr);
+
+	/* Anthropic client thinking={"type":"enabled"} without budget_tokens inherits profile reasoning_effort tier budget. */
+	RouterProfile effort_only;
+	effort_only.name = "effort";
+	effort_only.reasoning_effort = "low";
+	body = parse_json(
+		R"({"model":"qwen:effort","thinking":{"type":"enabled"},"messages":[{"role":"user","content":"hi"}]})");
+	apply_profile_overlay(effort_only, "qwen", ProfileApiDialect::AnthropicMessages, body);
+	CHECK(body.find("thinking")->find("budget_tokens")->as_int() == 1024);
+
+	/* Ollama clamps profile top_p = 0.0 to 0.01 so Ollama's (0, 1] validation accepts it. */
+	RouterProfile zero_top_p;
+	zero_top_p.name = "z";
+	zero_top_p.top_p = 0.0;
+	body = parse_json(R"({"model":"qwen:z","prompt":"hi"})");
+	apply_profile_overlay(zero_top_p, "qwen", ProfileApiDialect::OllamaGenerate, body);
+	CHECK(body.find("options")->find("top_p")->as_double() == 0.01);
+
+	std::printf("  [PASS] extended profile keys & Ollama overlays\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1480,6 +1650,7 @@ int main()
 	test_overlay_openai();
 	test_overlay_anthropic();
 	test_overlay_responses();
+	test_profile_extended_samplers_and_ollama_overlay();
 	std::printf("[PASS] test_cinder_toml: TOML subset parser, router config loader, routes and profile overlays\n");
 	return 0;
 }

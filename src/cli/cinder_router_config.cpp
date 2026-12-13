@@ -185,6 +185,48 @@ int get_double(const Diag &d, const TomlTable &t, const char *key, double lo, do
 	return 0;
 }
 
+int get_int(const Diag &d, const TomlTable &t, const char *key, int64_t lo, int64_t hi,
+            int32_t &out, bool &present)
+{
+	present = false;
+	const TomlValue *v = t.find(key);
+	if (!v)
+		return 0;
+	if (!v->is_int() || v->i < lo || v->i > hi) {
+		return d.fail(v->line, std::string("'") + key + "' must be an integer between " +
+		                               std::to_string(lo) + " and " + std::to_string(hi));
+	}
+	out = static_cast<int32_t>(v->i);
+	present = true;
+	return 0;
+}
+
+int get_double_open_lo(const Diag &d, const TomlTable &t, const char *key, double lo, double hi,
+                       double &out, bool &present)
+{
+	present = false;
+	const TomlValue *v = t.find(key);
+	if (!v)
+		return 0;
+	if (!v->is_number() || !std::isfinite(v->as_double()) || v->as_double() <= lo ||
+	    v->as_double() > hi) {
+		return d.fail(v->line, std::string("'") + key + "' must be a number greater than " +
+		                               fmt_num(lo) + " and at most " + fmt_num(hi));
+	}
+	out = v->as_double();
+	present = true;
+	return 0;
+}
+
+bool parse_reasoning_effort_name(std::string_view s, std::string &out)
+{
+	if (s == "none" || s == "minimal" || s == "low" || s == "medium" || s == "high") {
+		out.assign(s.data(), s.size());
+		return true;
+	}
+	return false;
+}
+
 int get_duration(const Diag &d, const TomlTable &t, const char *key, uint32_t &out, bool &present)
 {
 	present = false;
@@ -581,9 +623,12 @@ int parse_profiles(const Diag &d, const TomlValue &pv, std::vector<RouterProfile
 		}
 		const std::string where = "[models.profiles." + name + "]";
 		if (int rc = reject_unknown_keys(d, pt.table,
-						 {"enable_thinking", "temperature", "top_p", "top_k", "max_tokens",
-						  "presence_penalty", "frequency_penalty", "system_prompt"},
-						 where))
+		                                 {"enable_thinking", "temperature", "top_p",
+		                                  "top_k", "min_p", "typical_p", "repeat_penalty",
+		                                  "repeat_last_n", "max_tokens", "presence_penalty",
+		                                  "frequency_penalty", "thinking_token_budget",
+		                                  "reasoning_effort", "system_prompt"},
+		                                 where))
 			return rc;
 
 		RouterProfile p;
@@ -592,6 +637,7 @@ int parse_profiles(const Diag &d, const TomlValue &pv, std::vector<RouterProfile
 		bool     b       = false;
 		double   x       = 0.0;
 		uint32_t u       = 0u;
+		int32_t s32 = 0;
 		if (int rc = get_bool(d, pt.table, "enable_thinking", b, present))
 			return rc;
 		if (present)
@@ -608,6 +654,23 @@ int parse_profiles(const Diag &d, const TomlValue &pv, std::vector<RouterProfile
 			return rc;
 		if (present)
 			p.top_k = u;
+		if (int rc = get_double(d, pt.table, "min_p", 0.0, 1.0, x, present))
+			return rc;
+		if (present)
+			p.min_p = x;
+		if (int rc = get_double_open_lo(d, pt.table, "typical_p", 0.0, 1.0, x, present))
+			return rc;
+		if (present)
+			p.typical_p = x;
+		if (int rc = get_double_open_lo(d, pt.table, "repeat_penalty", 0.0, 10.0, x,
+		                                present))
+			return rc;
+		if (present)
+			p.repeat_penalty = x;
+		if (int rc = get_int(d, pt.table, "repeat_last_n", -1, 4096, s32, present))
+			return rc;
+		if (present)
+			p.repeat_last_n = s32;
 		if (int rc = get_uint(d, pt.table, "max_tokens", 1, static_cast<int64_t>(UINT32_MAX), u, present))
 			return rc;
 		if (present)
@@ -620,6 +683,15 @@ int parse_profiles(const Diag &d, const TomlValue &pv, std::vector<RouterProfile
 			return rc;
 		if (present)
 			p.frequency_penalty = x;
+		if (int rc = get_int(d, pt.table, "thinking_token_budget", -1,
+		                     static_cast<int64_t>(INT32_MAX), s32, present))
+			return rc;
+		if (present)
+			p.thinking_token_budget = s32;
+		if (int rc = get_enum(d, pt.table, "reasoning_effort",
+		                      "one of none, minimal, low, medium, high",
+		                      parse_reasoning_effort_name, p.reasoning_effort, present))
+			return rc;
 		if (int rc = get_string(d, pt.table, "system_prompt", p.system_prompt, present))
 			return rc;
 		out.push_back(std::move(p));
@@ -1080,9 +1152,8 @@ void prepend_responses_instructions(JsonValue &body, const std::string &prompt)
 
 /* cinder-serve turns thinking off for reasoning.effort "none" and on for any other effort;
  * "medium" is the API's default level. */
-void set_reasoning_effort(JsonValue &body, bool enable_thinking)
+void set_reasoning_effort_str(JsonValue &body, const std::string &effort)
 {
-	const char      *effort    = enable_thinking ? "medium" : "none";
 	const JsonValue *reasoning = body.find("reasoning");
 	if (!reasoning || reasoning->is_null()) {
 		JsonValue r       = JsonValue::make_object();
@@ -1090,6 +1161,93 @@ void set_reasoning_effort(JsonValue &body, bool enable_thinking)
 		body["reasoning"] = std::move(r);
 	} else if (reasoning->is_object() && absent(*reasoning, "effort")) {
 		body["reasoning"]["effort"] = effort;
+	}
+}
+
+int32_t effort_tier_budget(std::string_view effort)
+{
+	if (effort == "minimal")
+		return 256;
+	if (effort == "low")
+		return 1024;
+	if (effort == "medium")
+		return 4096;
+	if (effort == "high")
+		return 16384;
+	return -1;
+}
+
+void prepend_ollama_generate_system(JsonValue &body, const std::string &prompt)
+{
+	const JsonValue *raw = body.find("raw");
+	if (raw && raw->is_bool() && raw->as_bool(false))
+		return;
+	const JsonValue *sys = body.find("system");
+	if (!sys || sys->is_null()) {
+		body["system"] = prompt;
+	} else if (sys->is_string()) {
+		const std::string merged = with_prompt(prompt, sys->as_string());
+		body["system"] = merged;
+	}
+}
+
+void apply_ollama_overlay(const RouterProfile &profile, bool is_generate, JsonValue &body)
+{
+	const bool has_any_option = profile.temperature || profile.top_p || profile.top_k ||
+	                            profile.min_p || profile.typical_p || profile.repeat_penalty ||
+	                            profile.repeat_last_n || profile.presence_penalty ||
+	                            profile.frequency_penalty || profile.max_tokens;
+	if (has_any_option) {
+		const JsonValue *opts = body.find("options");
+		if (!opts || opts->is_null()) {
+			body["options"] = JsonValue::make_object();
+			opts = body.find("options");
+		}
+		if (opts && opts->is_object()) {
+			JsonValue &o = body["options"];
+			if (profile.temperature && absent(o, "temperature"))
+				o["temperature"] = *profile.temperature;
+			if (profile.top_p && absent(o, "top_p"))
+				o["top_p"] = std::max(*profile.top_p, 0.01);
+			if (profile.top_k && absent(o, "top_k"))
+				o["top_k"] = static_cast<int64_t>(*profile.top_k);
+			if (profile.min_p && absent(o, "min_p"))
+				o["min_p"] = *profile.min_p;
+			if (profile.typical_p && absent(o, "typical_p"))
+				o["typical_p"] = *profile.typical_p;
+			if (profile.repeat_penalty && absent(o, "repeat_penalty"))
+				o["repeat_penalty"] = *profile.repeat_penalty;
+			if (profile.repeat_last_n && absent(o, "repeat_last_n"))
+				o["repeat_last_n"] = static_cast<int64_t>(*profile.repeat_last_n);
+			if (profile.presence_penalty && absent(o, "presence_penalty"))
+				o["presence_penalty"] = *profile.presence_penalty;
+			if (profile.frequency_penalty && absent(o, "frequency_penalty"))
+				o["frequency_penalty"] = *profile.frequency_penalty;
+			if (profile.max_tokens && absent(o, "num_predict"))
+				o["num_predict"] = static_cast<int64_t>(*profile.max_tokens);
+		}
+	}
+
+	if (absent(body, "think")) {
+		if (!profile.reasoning_effort.empty()) {
+			if (profile.reasoning_effort == "none")
+				body["think"] = false;
+			else if (profile.reasoning_effort == "minimal")
+				body["think"] = "low";
+			else
+				body["think"] = profile.reasoning_effort;
+		} else if (profile.enable_thinking) {
+			body["think"] = *profile.enable_thinking;
+		} else if (profile.thinking_token_budget && *profile.thinking_token_budget == 0) {
+			body["think"] = false;
+		}
+	}
+
+	if (!profile.system_prompt.empty()) {
+		if (is_generate)
+			prepend_ollama_generate_system(body, profile.system_prompt);
+		else
+			prepend_openai_system(body, profile.system_prompt);
 	}
 }
 
@@ -1298,16 +1456,33 @@ void apply_profile_overlay(const RouterProfile &profile,
 		return;
 	body["model"] = canonical_model_id;
 
+	if (dialect == ProfileApiDialect::OllamaChat ||
+	    dialect == ProfileApiDialect::OllamaGenerate) {
+		apply_ollama_overlay(profile, dialect == ProfileApiDialect::OllamaGenerate, body);
+		return;
+	}
+
 	if (profile.temperature && absent(body, "temperature"))
 		body["temperature"] = *profile.temperature;
 	if (profile.top_p && absent(body, "top_p"))
 		body["top_p"] = *profile.top_p;
+	if (profile.min_p && absent(body, "min_p"))
+		body["min_p"] = *profile.min_p;
+	if (profile.repeat_penalty && absent(body, "repeat_penalty"))
+		body["repeat_penalty"] = *profile.repeat_penalty;
 
 	if (dialect == ProfileApiDialect::OpenAiResponses) {
+		if (profile.typical_p && absent(body, "typical_p"))
+			body["typical_p"] = *profile.typical_p;
+		if (profile.repeat_last_n && absent(body, "repeat_last_n"))
+			body["repeat_last_n"] = static_cast<int64_t>(*profile.repeat_last_n);
 		if (profile.max_tokens && absent(body, "max_output_tokens"))
 			body["max_output_tokens"] = static_cast<int64_t>(*profile.max_tokens);
-		if (profile.enable_thinking)
-			set_reasoning_effort(body, *profile.enable_thinking);
+		if (!profile.reasoning_effort.empty())
+			set_reasoning_effort_str(body, profile.reasoning_effort);
+		else if (profile.enable_thinking)
+			set_reasoning_effort_str(body,
+			                         *profile.enable_thinking ? "medium" : "none");
 		if (!profile.system_prompt.empty())
 			prepend_responses_instructions(body, profile.system_prompt);
 		return;
@@ -1319,30 +1494,95 @@ void apply_profile_overlay(const RouterProfile &profile,
 	if (dialect == ProfileApiDialect::AnthropicMessages) {
 		if (profile.max_tokens && absent(body, "max_tokens"))
 			body["max_tokens"] = static_cast<int64_t>(*profile.max_tokens);
-		if (profile.enable_thinking && absent(body, "thinking")) {
-			JsonValue th = JsonValue::make_object();
-			th["type"]   = *profile.enable_thinking ? "enabled" : "disabled";
-			body["thinking"] = std::move(th);
+		int32_t profile_budget = effort_tier_budget(profile.reasoning_effort);
+		if (profile.thinking_token_budget && *profile.thinking_token_budget >= 0)
+			profile_budget = *profile.thinking_token_budget;
+		const JsonValue *existing_th = body.find("thinking");
+		if (!existing_th || existing_th->is_null()) {
+			if (profile.enable_thinking && !*profile.enable_thinking) {
+				JsonValue th = JsonValue::make_object();
+				th["type"] = "disabled";
+				body["thinking"] = std::move(th);
+			} else if (!profile.reasoning_effort.empty()) {
+				JsonValue th = JsonValue::make_object();
+				if (profile.reasoning_effort == "none") {
+					th["type"] = "disabled";
+				} else {
+					th["type"] = "enabled";
+					if (profile_budget >= 0) {
+						th["budget_tokens"] =
+							static_cast<int64_t>(profile_budget);
+					}
+				}
+				body["thinking"] = std::move(th);
+			} else if (profile.thinking_token_budget) {
+				if (*profile.thinking_token_budget == 0) {
+					JsonValue th = JsonValue::make_object();
+					th["type"] = "disabled";
+					body["thinking"] = std::move(th);
+				} else if (*profile.thinking_token_budget > 0) {
+					JsonValue th = JsonValue::make_object();
+					th["type"] = "enabled";
+					th["budget_tokens"] = static_cast<int64_t>(
+						*profile.thinking_token_budget);
+					body["thinking"] = std::move(th);
+				} else if (profile.enable_thinking) {
+					JsonValue th = JsonValue::make_object();
+					th["type"] =
+						*profile.enable_thinking ? "enabled" : "disabled";
+					body["thinking"] = std::move(th);
+				}
+			} else if (profile.enable_thinking) {
+				JsonValue th = JsonValue::make_object();
+				th["type"] = *profile.enable_thinking ? "enabled" : "disabled";
+				body["thinking"] = std::move(th);
+			}
+		} else if (existing_th->is_object() && absent(*existing_th, "budget_tokens") &&
+		           profile_budget >= 0) {
+			const JsonValue *tt = existing_th->find("type");
+			if (tt && tt->is_string() &&
+			    (tt->as_string() == "enabled" || tt->as_string() == "adaptive")) {
+				body["thinking"]["budget_tokens"] =
+					static_cast<int64_t>(profile_budget);
+			}
 		}
 		if (!profile.system_prompt.empty())
 			prepend_anthropic_system(body, profile.system_prompt);
 		return;
 	}
 
+	if (profile.typical_p && absent(body, "typical_p"))
+		body["typical_p"] = *profile.typical_p;
+	if (profile.repeat_last_n && absent(body, "repeat_last_n"))
+		body["repeat_last_n"] = static_cast<int64_t>(*profile.repeat_last_n);
 	if (profile.max_tokens && absent(body, "max_tokens") && absent(body, "max_completion_tokens"))
 		body["max_tokens"] = static_cast<int64_t>(*profile.max_tokens);
 	if (profile.presence_penalty && absent(body, "presence_penalty"))
 		body["presence_penalty"] = *profile.presence_penalty;
 	if (profile.frequency_penalty && absent(body, "frequency_penalty"))
 		body["frequency_penalty"] = *profile.frequency_penalty;
-	if (profile.enable_thinking) {
-		const JsonValue *kw = body.find("chat_template_kwargs");
-		if (!kw || kw->is_null()) {
-			JsonValue o            = JsonValue::make_object();
-			o["enable_thinking"]   = *profile.enable_thinking;
-			body["chat_template_kwargs"] = std::move(o);
-		} else if (kw->is_object() && absent(*kw, "enable_thinking")) {
-			body["chat_template_kwargs"]["enable_thinking"] = *profile.enable_thinking;
+	/* Treat OpenAI thinking controls as one group so profile defaults never override an
+	 * explicit client reasoning_effort, thinking_token_budget, or enable_thinking. */
+	const JsonValue *kw = body.find("chat_template_kwargs");
+	const bool client_set_kw_think = kw && kw->is_object() && !absent(*kw, "enable_thinking");
+	const bool client_set_thinking = !absent(body, "thinking_token_budget") ||
+	                                 !absent(body, "reasoning_effort") || client_set_kw_think;
+	if (!client_set_thinking) {
+		if (profile.thinking_token_budget) {
+			body["thinking_token_budget"] =
+				static_cast<int64_t>(*profile.thinking_token_budget);
+		}
+		if (!profile.reasoning_effort.empty())
+			body["reasoning_effort"] = profile.reasoning_effort;
+		if (profile.enable_thinking) {
+			if (!kw || kw->is_null()) {
+				JsonValue o = JsonValue::make_object();
+				o["enable_thinking"] = *profile.enable_thinking;
+				body["chat_template_kwargs"] = std::move(o);
+			} else if (kw->is_object()) {
+				body["chat_template_kwargs"]["enable_thinking"] =
+					*profile.enable_thinking;
+			}
 		}
 	}
 	if (!profile.system_prompt.empty())

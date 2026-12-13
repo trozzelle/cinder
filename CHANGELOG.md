@@ -14,6 +14,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added precomputed inverse-frequency tables and attention scaling (`mscale`) supporting `None`, `Linear`, `Llama 3`, and `YaRN` RoPE scaling plus optional SWA-local base frequency (`rope_theta_local`), consumed directly by CPU, Metal, and HIP/CUDA RoPE kernels.
 - **Mistral, Ministral, Mixtral & `qwen3moe` GGUF Support:**
   - Added `qwen3moe` GGUF loading (`ArchKind::Qwen3` with NeoX RoPE) and first-class `ArchKind::Mistral` support across GGUF (`mistral3`, `ministral`, `ministral3`) and Hugging Face safetensors (`mistral`, `mistral3`, `ministral`, `ministral3`, `mixtral` including `block_sparse_moe` / `switch_mlp` weight mapping) with built-in `[INST] ... [/INST]` fallback formatting and Mistral tool-call parser auto-detection; legacy `llama`-tagged Mistral/Mixtral GGUFs inherit per-layer SWA and MoE on the `Llama` path.
+- **Extended Sampler Pipeline & Enforced Thinking Token Budgets:**
+  - Added host-side `min_p`, `typical_p`, `repeat_penalty` / `repeat_last_n`, `XTC` (`xtc_probability`, `xtc_threshold`), and `DRY` (`dry_multiplier`, `dry_base`, `dry_allowed_length`, `dry_penalty_last_n`, `dry_sequence_breakers`) across `cinder infer`, `cinder serve`, OpenAI, Responses, and Ollama APIs (with `min_p` and `repeat_penalty` also accepted on Anthropic `/v1/messages`), preserving grammar/constraint masking invariants.
+  - Added composable `ThinkingBudgetConstraint` (`--thinking-token-budget`, `--strict-thinking`, `thinking_token_budget`, `thinking.budget_tokens`, and `reasoning_effort` tiers `none` / `minimal` / `low` / `medium` / `high`) that forces `</think>` on budget exhaustion and composes with JSON Schema / tool-call grammars and speculative rollback.
+- **Anthropic & OpenAI Utility Parity:**
+  - Added `POST /v1/messages/count_tokens`, `cache_control` breakpoint validation with `cache_creation_input_tokens` reporting, periodic SSE prefill keep-alives (`: keep-alive` and Anthropic `event: ping`), `return_progress` prefill progress events, `POST /tokenize`, `POST /detokenize`, and enriched `GET /v1/models` metadata (`context_length`, `max_model_len`, `architecture`, `reasoning`).
+- **Native Ollama Compatibility API (`/api/*`) & Router Integration:**
+  - Added `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`, `/api/tags`, `/api/ps`, `/api/show`, and `/api/version` with NDJSON streaming, `options` sampler mapping, `think` controls, structured `format`, and chat tools.
+  - Extended `cinder serve --router` to proxy `/v1/messages/count_tokens`, `/tokenize`, `/detokenize`, and `/api/*` (including incremental NDJSON streaming and Ollama error envelopes), serve aggregated `GET /api/version`, `GET /api/tags`, and `GET /api/ps` without waking dormant children, enrich `GET /v1/models`, and support `min_p`, `typical_p`, `repeat_penalty`, `repeat_last_n`, `thinking_token_budget`, `reasoning_effort`, and Ollama request dialects in `<model>:<profile>` overlays.
+
+### Fixed
+- Normalized IEEE-754 `-0.0` in `json_stringify` so compact JSON round-tripping is byte-identical across libFuzzer and serializer tests.
 
 ## [0.2.0] - 2026-12-12
 
