@@ -470,13 +470,16 @@ void run_scenario(const Scenario &sc, KvCacheType kv, bool graphs)
 
 /*
  * HeadScreen top-k: the device ranks raw logits and the backend soft-caps only the gathered rows. Runs only when the
- * screen is available for the synthetic head (-ENOTSUP otherwise: the caller falls back to the dense head).
+ * screen is available for the synthetic head (d_model % 128 == 0), so -ENOTSUP is a failure.
  */
 void run_head_screen_topk()
 {
 	Scenario sc{"head-screen",       Gen::Gemma2, 2u, 64u, 2u, 2u, {0u, 0u}, 16u, 16u, 256u, 1u,
 	            RopeScalingParams{}, 0.0f};
 	ModelConfig cfg = make_cfg(sc);
+	cfg.d_model = 128u; /* HeadScreen needs d_model % 128 == 0 */
+	cfg.d_ff = 256u;
+	cfg.embed_scale = std::sqrt(static_cast<float>(cfg.d_model));
 	cfg.vocab_size = 65536u;
 	SyntheticStore store(cfg, 99u);
 	auto cpu = create_cpu_backend();
@@ -502,12 +505,9 @@ void run_head_screen_topk()
 	CHECK(cpu->final_norm_and_lm_head(sc.chunk, true, ref.data()) == 0, "cpu lm head");
 	CompactLogitRow row{};
 	const int rc = hip->final_norm_and_lm_head_topk(sc.chunk, true, 8u, &row);
-	if (rc == -ENOTSUP) {
-		std::printf("  [note] HeadScreen unavailable for this synthetic head; top-k "
-		            "soft-cap check not run\n");
-		return;
-	}
 	CHECK(rc == 0, "hip HeadScreen top-k");
+	if (rc != 0)
+		return;
 	CHECK(row.count > 0u && row.count <= 8u, "HeadScreen returned top-k rows");
 	for (uint32_t i = 0u; i < row.count; i++) {
 		const int32_t id = row.ids[i];
