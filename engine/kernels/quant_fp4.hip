@@ -9,13 +9,15 @@
  *                       * NVFP4 (block-16): OCP FP8 E4M3FN [R, K/16]
  *                       * MXFP4 (block-32): OCP E8M0 [R, K/32]
  *     - plane 2 (optional, FP4_FLAG_HAS_GLOBAL_SCALE): F32 weight_scale_2 scalar [1] or [E]
- *   Provides 6 extern "C" kernels:
+ *   Provides 8 extern "C" kernels:
+ *     - embed_lookup_fp4
  *     - matmul_fp4_gemv
  *     - matmul_fp4_wmma
  *     - moe_gate_up_swiglu_fp4
  *     - moe_down_weighted_reduce_fp4
  *     - moe_grouped_gate_up_swiglu_fp4_wmma
  *     - moe_grouped_down_fp4_wmma
+ *     - matmul_fp4_blocks
  */
 #ifndef CINDER_QUANT_FP4_HIP
 #define CINDER_QUANT_FP4_HIP
@@ -56,10 +58,7 @@ __device__ __forceinline__ float fp4_f8e4m3_to_f32(uint8_t b)
 
 __device__ __forceinline__ float fp4_e8m0_to_f32(uint8_t e)
 {
-	if (e == 0xFFu)
-		return 0.0f;
-	const uint32_t bits = (e == 0u) ? 0x00400000u : (static_cast<uint32_t>(e) << 23);
-	return __uint_as_float(bits);
+	return e8m0_to_f32(e);
 }
 
 __device__ __forceinline__ float fp4_load_block_scale(uint8_t sb, uint32_t is_mxfp4, float gscale)
@@ -127,6 +126,58 @@ __device__ __forceinline__ float dot_fp4_wave32(const float   *x,
 		}
 	}
 	return warp_sum_32(acc);
+}
+
+/* -------------------------------------------------------------------------- */
+/* 0. embed_lookup_fp4: 2-3 plane FP4 embedding lookup -> FP32 [T, D]         */
+/*    Grid: (n_tokens, 1, 1), Block: (256, 1, 1)                              */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(256) void embed_lookup_fp4(
+	const uint8_t *W,
+	const uint8_t *scales,
+	const uint8_t *g_scale,
+	const int32_t *token_ids,
+	float         *out,
+	uint32_t       n_tokens,
+	uint32_t       d_model,
+	uint32_t       vocab_size,
+	uint32_t       w_row_bytes,
+	uint32_t       s_row_bytes,
+	uint32_t       flags,
+	int32_t        single_tok_id)
+{
+	const uint32_t tgid    = blockIdx.x;
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t tg_size = blockDim.x;
+	if (tgid >= n_tokens)
+		return;
+
+	float *dst = out + static_cast<uint64_t>(tgid) * static_cast<uint64_t>(d_model);
+	const int32_t raw_tok = (single_tok_id >= 0) ? single_tok_id : token_ids[tgid];
+	if (raw_tok < 0 || static_cast<uint32_t>(raw_tok) >= vocab_size) {
+		for (uint32_t i = tid; i < d_model; i += tg_size)
+			dst[i] = 0.0f;
+		return;
+	}
+
+	const uint64_t tok      = static_cast<uint64_t>(raw_tok);
+	const uint8_t *w_row    = W + tok * static_cast<uint64_t>(w_row_bytes);
+	const uint8_t *s_row    = scales + tok * static_cast<uint64_t>(s_row_bytes);
+	const uint32_t is_mxfp4 = ((flags & FP4_FLAG_MXFP4) != 0u) ? 1u : 0u;
+	float          gscale   = 1.0f;
+	if (is_mxfp4 == 0u && (flags & FP4_FLAG_HAS_GLOBAL_SCALE) != 0u)
+		gpu_memcpy(&gscale, g_scale, sizeof(gscale));
+
+	const uint32_t n_bytes = d_model >> 1;
+	for (uint32_t b = tid; b < n_bytes; b += tg_size) {
+		const uint8_t  byte = w_row[b];
+		const uint32_t blk  = (is_mxfp4 != 0u) ? (b >> 4) : (b >> 3);
+		const float    sc   = fp4_load_block_scale(s_row[blk], is_mxfp4, gscale);
+		const uint32_t col  = b << 1;
+		dst[col]      = fp4_e2m1_decode(byte & 0x0Fu) * sc;
+		dst[col + 1u] = fp4_e2m1_decode(byte >> 4) * sc;
+	}
 }
 
 /* -------------------------------------------------------------------------- */
