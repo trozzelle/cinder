@@ -1365,11 +1365,13 @@ bool DualGpuEngine::ExecState::is_slot_hybrid(bool solo_spec) const
 	const bool is_mtp_spec = (solo_spec && eng_.opts_.draft_mode == DraftMode::Mtp);
 	return has_recurrent_state(eng_.cfg_) ||
 	       has_per_slot_indexer_layers(eng_.cfg_) ||
+	       eng_.cfg_.has_any_swa() ||
 	       is_mtp_spec ||
 	       (solo_spec &&
 		eng_.opts_.draft_mode == DraftMode::External &&
 		(has_recurrent_state(eng_.draft_cfg_) ||
-		 has_per_slot_indexer_layers(eng_.draft_cfg_)));
+		 has_per_slot_indexer_layers(eng_.draft_cfg_) ||
+		 eng_.draft_cfg_.has_any_swa()));
 }
 
 bool DualGpuEngine::ExecState::should_stop_slot(const SlotCtx &slot, int32_t tok_id, bool check_context) const

@@ -630,6 +630,7 @@ const char *fit_arch_name(ArchKind a)
 	case ArchKind::Inkling2Loop: return "inkling2_loop";
 	case ArchKind::DeepSeekMla:  return "deepseek2";
 	case ArchKind::Glm5Next:     return "glm5_next";
+	case ArchKind::Mistral:      return "mistral";
 	}
 	return "unknown";
 }
@@ -779,8 +780,16 @@ int inspect_model_footprint_store(const ModelStore &store,
 				const uint32_t elems = static_cast<uint32_t>(mla_compressed_kv_row_elems(cfg.mla));
 				kv_per_tok += kv_row_bytes(kv_k, elems);
 			} else {
-				kv_per_tok += static_cast<uint64_t>(cfg.n_kv_heads) *
-					      (kv_row_bytes(kv_k, cfg.head_dim) + kv_row_bytes(kv_v, cfg.head_dim));
+				const uint64_t row = static_cast<uint64_t>(cfg.n_kv_heads) *
+						     (kv_row_bytes(kv_k, cfg.head_dim) + kv_row_bytes(kv_v, cfg.head_dim));
+				const uint32_t sw = cfg.layer_sliding_window(l);
+				if (sw > 0u) {
+					const uint64_t rblks = KvBlockPool::swa_ring_blocks_for(
+						sw, out.max_model_context, 512u);
+					rec_per_slot += rblks * kKvBlockSize * row;
+				} else {
+					kv_per_tok += row;
+				}
 			}
 			const uint32_t kpool = cfg.qsa_compress_ratio(l);
 			if (kpool > 0u && cfg.indexer_head_dim > 0u) {

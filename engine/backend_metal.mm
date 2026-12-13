@@ -670,6 +670,10 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
+		if (cfg.has_any_swa() || cfg.rope_scaling.type != RopeScalingType::None || cfg.rope_theta_local > 0.0f) {
+			std::fprintf(stderr, "MetalBackend: generalized SWA and RoPE scaling are not yet supported\n");
+			return -ENOTSUP;
+		}
 		ModelWeightManifest manifest;
 		WeightLoadPlan plan{layer_start, layer_end, load_embed, load_head, slice};
 		int rc = resolve_model_weights(gguf, cfg, plan, manifest);

@@ -28,6 +28,7 @@ enum class ArchKind : uint32_t {
 	Inkling2Loop = 6, /* Inkling 2 Mini: looped core + AttnRes + relative-bias/sink attention + MoE */
 	DeepSeekMla  = 7, /* DeepSeek-V2/V3/R1, GLM-4.7-Flash, Kimi-K2: MLA compressed-KV attention + noaux_tc MoE (+ MTP) */
 	Glm5Next     = 8, /* GLM-5.3-Flash: KDA linear attention + DSA sparse NoPE MLA + generalized mHC + noaux_tc MoE (+ MTP) */
+	Mistral      = 9, /* Mistral / Ministral / Mixtral (dense, SWA, MoE) */
 };
 
 enum class LayerKind : uint32_t {
@@ -462,6 +463,27 @@ struct Glm5Params {
 	float            hc_eps         = 1e-6f;
 };
 
+/* Generalized RoPE frequency scaling parameters (Standard / Linear / Llama 3 / YaRN). */
+enum class RopeScalingType : uint8_t {
+	None   = 0,
+	Linear = 1,
+	Llama3 = 2,
+	Yarn   = 3,
+};
+
+struct RopeScalingParams {
+	RopeScalingType type             = RopeScalingType::None;
+	float           factor           = 1.0f;
+	uint32_t        orig_ctx         = 0u;    /* original_max_position_embeddings */
+	float           low_freq_factor  = 1.0f;  /* Llama 3 */
+	float           high_freq_factor = 4.0f;  /* Llama 3 */
+	float           beta_fast        = 32.0f; /* YaRN */
+	float           beta_slow        = 1.0f;  /* YaRN */
+	float           mscale           = 1.0f;  /* YaRN mscale */
+	float           mscale_all_dim   = 0.0f;  /* YaRN mscale_all_dim (0 = omitted) */
+	float           attention_factor = 0.0f;  /* Explicit cos/sin magnitude override (> 0 wins) */
+};
+
 struct ModelConfig {
 	ArchKind    arch = ArchKind::Llama;
 	std::string arch_name;
@@ -480,6 +502,12 @@ struct ModelConfig {
 	float    rms_eps       = 1e-6f;
 	float    rope_theta    = 10000.0f;
 	bool     rope_neox     = false; /* true for qwen2 / qwen3 / qwen35 / qwen35moe / qwen4exp */
+	RopeScalingParams rope_scaling{};
+	float    rope_theta_local = 0.0f; /* > 0: unscaled RoPE base freq for SWA layers */
+
+	/* Generalized per-layer Sliding Window Attention (0 = full causal attention) */
+	uint32_t              sliding_window = 0u; /* Default window for SWA layers */
+	std::vector<uint32_t> layer_sliding_windows; /* Per-layer window (0 = full, > 0 = SWA) */
 
 	bool     has_qkv_bias         = false;
 	bool     has_qk_norm          = false;
@@ -579,6 +607,34 @@ struct ModelConfig {
 		return LayerKind::FullAttention;
 	}
 
+	uint32_t layer_sliding_window(uint32_t l) const
+	{
+		if (l >= n_layers || uses_mla() || is_inkling2() ||
+		    !layer_kind_has_kv(layer_kind(l)))
+			return 0u;
+		if (l < layer_sliding_windows.size())
+			return layer_sliding_windows[l];
+		return sliding_window;
+	}
+
+	bool has_any_swa() const
+	{
+		for (uint32_t l = 0u; l < n_layers; l++) {
+			if (layer_sliding_window(l) > 0u)
+				return true;
+		}
+		return false;
+	}
+
+	bool has_any_full_kv() const
+	{
+		for (uint32_t l = 0u; l < n_layers; l++) {
+			if (layer_kind_has_kv(layer_kind(l)) && layer_sliding_window(l) == 0u)
+				return true;
+		}
+		return false;
+	}
+
 	size_t layer_state_bytes(uint32_t layer, uint32_t n_tokens) const
 	{
 		if (layer >= n_layers)
@@ -596,7 +652,9 @@ struct ModelConfig {
 				/* One latent [c_kv | k_pe] row per token, no V cache. */
 				bytes += static_cast<size_t>(n_tokens) * mla.kv_row_elems() * sizeof(uint16_t);
 			} else {
-				bytes += 2u * static_cast<size_t>(n_tokens) *
+				const uint32_t sw = layer_sliding_window(layer);
+				const uint32_t eff_toks = (sw > 0u && n_tokens > sw) ? sw : n_tokens;
+				bytes += 2u * static_cast<size_t>(eff_toks) *
 					 n_kv_heads * head_dim * sizeof(uint16_t);
 			}
 			if (qsa_compress_ratio(layer) > 0u && indexer_head_dim > 0u) {

@@ -32,8 +32,10 @@ void transfer_kv_range_direct(const StateTransferBatch &batch,
 	const size_t   k_rb = batch.k_row_bytes;
 	for (uint32_t t = 0u; t < op.n_tokens; t++) {
 		const uint32_t p          = op.pos_start + t;
-		const uint32_t b_rel      = (p >> kKvBlockShift) - op.block_start;
-		const uint32_t phys       = batch.phys_blocks[op.phys_offset + b_rel];
+		const uint32_t blk        = p >> kKvBlockShift;
+		const uint32_t phys       = op.is_swa_ring
+						    ? (op.slot_id * op.ring_blocks + (blk % op.ring_blocks))
+						    : batch.phys_blocks[op.phys_offset + (blk - op.block_start)];
 		const uint32_t off_in_blk = p & (kKvBlockSize - 1u);
 		for (uint32_t kvh = 0u; kvh < nkvh; kvh++) {
 			const uint64_t k_dev = kv_pool_row_offset(phys, kvh, off_in_blk, nkvh, k_rb);
@@ -203,6 +205,8 @@ void BackendStateCoordinator::clear_allocation()
 	kv_pool_             = KvBlockPool{};
 	allocated_           = false;
 	has_paged_kv_        = false;
+	has_swa_ring_        = false;
+	layer_swa_ring_blocks_.clear();
 	max_seq_len_         = 0u;
 	max_slots_           = 0u;
 	kv_type_k_           = KvCacheType::F16;
@@ -241,6 +245,24 @@ bool BackendStateCoordinator::has_owned_delta_s() const
 	return false;
 }
 
+bool BackendStateCoordinator::has_owned_swa_ring() const
+{
+	if (geom_.experts_only)
+		return false;
+	for (const auto &ld : geom_.layers) {
+		if (layer_kind_has_kv(ld.kind) && ld.sliding_window > 0u)
+			return true;
+	}
+	return false;
+}
+
+uint32_t BackendStateCoordinator::layer_swa_ring_blocks(size_t local_layer) const
+{
+	if (local_layer >= layer_swa_ring_blocks_.size())
+		return 0u;
+	return layer_swa_ring_blocks_[local_layer];
+}
+
 size_t BackendStateCoordinator::layer_live_s_bytes(size_t local_layer) const
 {
 	if (local_layer >= geom_.layers.size() || geom_.layers[local_layer].s_elems == 0u)
@@ -260,7 +282,7 @@ bool BackendStateCoordinator::is_portable_pure_kv() const
 		return false;
 	for (const auto &ld : geom_.layers) {
 		if (!layer_kind_has_kv(ld.kind) || layer_kind_is_recurrent(ld.kind) ||
-		    ld.has_qsa || ld.dsa_idx_dim > 0u || ld.ple_conv_bytes > 0u)
+		    ld.sliding_window > 0u || ld.has_qsa || ld.dsa_idx_dim > 0u || ld.ple_conv_bytes > 0u)
 			return false;
 	}
 	return true;
@@ -278,10 +300,14 @@ int BackendStateCoordinator::alloc_state_paged(const KvPoolConfig &cfg,
 		return -EINVAL;
 
 	bool owns_full_attn = false;
+	bool owns_swa_ring  = false;
 	if (!geom_.experts_only) {
 		for (const auto &ld : geom_.layers) {
 			if (layer_kind_has_kv(ld.kind)) {
-				owns_full_attn = true;
+				if (ld.sliding_window > 0u)
+					owns_swa_ring = true;
+				else
+					owns_full_attn = true;
 			} else if (ld.s_elems > 0u) {
 				if (!recurrent_state_valid_for_elems(cfg.live_state_format, ld.s_elems) ||
 				    !recurrent_state_valid_for_elems(cfg.cached_state_format, ld.s_elems))
@@ -289,10 +315,12 @@ int BackendStateCoordinator::alloc_state_paged(const KvPoolConfig &cfg,
 			}
 		}
 	}
+	if (owns_swa_ring && !geom_.supports_swa_ring)
+		return -ENOTSUP;
 
 	/* A latent (MLA) cache holds one K row per token; its V type is never used. */
 	const bool latent = geom_.latent_kv;
-	if (!geom_.experts_only && (owns_full_attn || geom_.head_dim > 0u)) {
+	if (!geom_.experts_only && (owns_full_attn || owns_swa_ring || geom_.head_dim > 0u)) {
 		if (!kv_type_valid_for_head_dim(cfg.kv_type_k, geom_.head_dim) ||
 		    (!latent && !kv_type_valid_for_head_dim(cfg.kv_type_v, geom_.head_dim)))
 			return -EINVAL;
@@ -306,6 +334,7 @@ int BackendStateCoordinator::alloc_state_paged(const KvPoolConfig &cfg,
 	plan.max_seq_len         = cfg.max_seq_len;
 	plan.max_slots           = cfg.max_slots;
 	plan.has_paged_kv        = owns_full_attn;
+	plan.has_swa_ring        = owns_swa_ring;
 	plan.kv_type_k           = cfg.kv_type_k;
 	plan.kv_type_v           = cfg.kv_type_v;
 	plan.live_state_format   = cfg.live_state_format;
@@ -339,6 +368,36 @@ int BackendStateCoordinator::alloc_state_paged(const KvPoolConfig &cfg,
 			return prc;
 	}
 
+	plan.layer_swa_ring_blocks.assign(geom_.layers.size(), 0u);
+	plan.layer_swa_k_bytes.assign(geom_.layers.size(), 0u);
+	plan.layer_swa_v_bytes.assign(geom_.layers.size(), 0u);
+	if (owns_swa_ring) {
+		const uint32_t chunk = (cfg.prefill_chunk > 0u) ? cfg.prefill_chunk : 128u;
+		for (size_t i = 0u; i < geom_.layers.size(); i++) {
+			const auto &ld = geom_.layers[i];
+			if (!layer_kind_has_kv(ld.kind) || ld.sliding_window == 0u)
+				continue;
+			const uint32_t rblks = KvBlockPool::swa_ring_blocks_for(
+				ld.sliding_window, cfg.max_seq_len, chunk);
+			if (rblks == 0u)
+				return -EINVAL;
+			uint64_t total_blks = 0u, bh = 0u, bht = 0u, kb = 0u, vb = 0u;
+			if (__builtin_mul_overflow(static_cast<uint64_t>(cfg.max_slots),
+						   static_cast<uint64_t>(rblks), &total_blks) ||
+			    total_blks > 0xFFFFFFFFull ||
+			    __builtin_mul_overflow(total_blks, static_cast<uint64_t>(geom_.n_kv_heads), &bh) ||
+			    __builtin_mul_overflow(bh, static_cast<uint64_t>(kKvBlockSize), &bht) ||
+			    __builtin_mul_overflow(bht, static_cast<uint64_t>(k_rb), &kb) ||
+			    __builtin_mul_overflow(bht, static_cast<uint64_t>(v_rb), &vb) ||
+			    kb > std::numeric_limits<size_t>::max() ||
+			    vb > std::numeric_limits<size_t>::max())
+				return -EINVAL;
+			plan.layer_swa_ring_blocks[i] = rblks;
+			plan.layer_swa_k_bytes[i]     = static_cast<size_t>(kb);
+			plan.layer_swa_v_bytes[i]     = static_cast<size_t>(vb);
+		}
+	}
+
 	int arc = adapter.alloc_device_state(plan, new_pool);
 	if (arc != 0) {
 		if (arc != -EINVAL && arc != -ENOTSUP)
@@ -346,17 +405,19 @@ int BackendStateCoordinator::alloc_state_paged(const KvPoolConfig &cfg,
 		return arc;
 	}
 
-	allocated_           = true;
-	has_paged_kv_        = owns_full_attn;
-	max_seq_len_         = cfg.max_seq_len;
-	max_slots_           = cfg.max_slots;
-	kv_type_k_           = cfg.kv_type_k;
-	kv_type_v_           = cfg.kv_type_v;
-	live_state_format_   = cfg.live_state_format;
-	cached_state_format_ = cfg.cached_state_format;
-	k_row_bytes_         = k_rb;
-	v_row_bytes_         = v_rb;
-	kv_pool_             = std::move(new_pool);
+	allocated_             = true;
+	has_paged_kv_          = owns_full_attn;
+	has_swa_ring_          = owns_swa_ring;
+	max_seq_len_           = cfg.max_seq_len;
+	max_slots_             = cfg.max_slots;
+	kv_type_k_             = cfg.kv_type_k;
+	kv_type_v_             = cfg.kv_type_v;
+	live_state_format_     = cfg.live_state_format;
+	cached_state_format_   = cfg.cached_state_format;
+	k_row_bytes_           = k_rb;
+	v_row_bytes_           = v_rb;
+	layer_swa_ring_blocks_ = std::move(plan.layer_swa_ring_blocks);
+	kv_pool_               = std::move(new_pool);
 	return 0;
 }
 
@@ -506,7 +567,9 @@ size_t BackendStateCoordinator::layer_state_bytes(const ModelConfig &cfg,
 			const size_t v_rb = (v_row_bytes_ > 0u)
 						    ? v_row_bytes_
 						    : kv_row_bytes(kv_type_v_, cfg.head_dim);
-			bytes += static_cast<size_t>(n_tokens) * cfg.n_kv_heads * (k_rb + v_rb);
+			const uint32_t sw = cfg.layer_sliding_window(layer);
+			const uint32_t eff_toks = (sw > 0u && n_tokens > sw) ? sw : n_tokens;
+			bytes += static_cast<size_t>(eff_toks) * cfg.n_kv_heads * (k_rb + v_rb);
 		}
 		if (cfg.qsa_compress_ratio(layer) > 0u && cfg.indexer_head_dim > 0u) {
 			bytes += static_cast<size_t>(n_tokens) *
@@ -593,48 +656,56 @@ int BackendStateCoordinator::transfer_layer_state(const ModelConfig &cfg,
 			return adapter.transfer_batch(batch);
 
 		if (n_tokens > 0u) {
-			if (!has_paged_kv_)
+			const uint32_t rblks = layer_swa_ring_blocks(idx);
+			const bool     is_ring = (rblks > 0u && ld.sliding_window > 0u);
+			if (!is_ring && !has_paged_kv_)
 				return -EINVAL;
 			if (!shared_base)
 				return -EIO;
 
-			const uint32_t b_start = pos_start >> kKvBlockShift;
-			const uint32_t b_end   = KvBlockPool::blocks_for_tokens(pos_start + n_tokens);
+			const uint32_t xfer_toks  = is_ring ? std::min(n_tokens, ld.sliding_window) : n_tokens;
+			const uint32_t xfer_start = pos_start + (n_tokens - xfer_toks);
+			const uint32_t b_start    = xfer_start >> kKvBlockShift;
+			const uint32_t b_end      = KvBlockPool::blocks_for_tokens(xfer_start + xfer_toks);
 
-			if (is_export) {
-				if (kv_pool_.slot_num_blocks(0u) < b_end)
-					return -EINVAL;
-			} else {
-				if (!kv_range_writable(0u, pos_start, n_tokens))
-					return -EINVAL;
-				int erc = kv_pool_.ensure_slot_blocks(0u, pos_start + n_tokens);
-				if (erc != 0)
-					return erc;
+			size_t phys_off = batch.phys_blocks.size();
+			if (!is_ring) {
+				if (is_export) {
+					if (kv_pool_.slot_num_blocks(0u) < b_end)
+						return -EINVAL;
+				} else {
+					if (!kv_range_writable(0u, xfer_start, xfer_toks))
+						return -EINVAL;
+					int erc = kv_pool_.ensure_slot_blocks(0u, xfer_start + xfer_toks);
+					if (erc != 0)
+						return erc;
+				}
+
+				batch.phys_blocks.reserve(phys_off + static_cast<size_t>(b_end - b_start));
+				for (uint32_t b = b_start; b < b_end; b++) {
+					if (!is_export && !kv_pool_.is_block_writable(0u, b))
+						return -EINVAL;
+					const uint32_t phys = kv_pool_.lookup_block(0u, b);
+					if (phys == kInvalidKvBlock)
+						return -EINVAL;
+					batch.phys_blocks.push_back(phys);
+				}
 			}
 
-			const size_t phys_off = batch.phys_blocks.size();
-			batch.phys_blocks.reserve(phys_off + static_cast<size_t>(b_end - b_start));
-			for (uint32_t b = b_start; b < b_end; b++) {
-				if (!is_export && !kv_pool_.is_block_writable(0u, b))
-					return -EINVAL;
-				const uint32_t phys = kv_pool_.lookup_block(0u, b);
-				if (phys == kInvalidKvBlock)
-					return -EINVAL;
-				batch.phys_blocks.push_back(phys);
-			}
-
-			const size_t k_bytes = static_cast<size_t>(n_tokens) * geom_.n_kv_heads * k_row_bytes_;
-			const size_t v_bytes = static_cast<size_t>(n_tokens) * geom_.n_kv_heads * v_row_bytes_;
+			const size_t k_bytes = static_cast<size_t>(xfer_toks) * geom_.n_kv_heads * k_row_bytes_;
+			const size_t v_bytes = static_cast<size_t>(xfer_toks) * geom_.n_kv_heads * v_row_bytes_;
 
 			StateTransferOp kv_op{};
 			kv_op.kind               = StateTransferKind::KvRange;
 			kv_op.layer_idx          = static_cast<uint32_t>(idx);
 			kv_op.slot_id            = 0u;
-			kv_op.pos_start          = pos_start;
-			kv_op.n_tokens           = n_tokens;
+			kv_op.pos_start          = xfer_start;
+			kv_op.n_tokens           = xfer_toks;
 			kv_op.block_start        = b_start;
 			kv_op.block_count        = b_end - b_start;
 			kv_op.phys_offset        = phys_off;
+			kv_op.is_swa_ring        = is_ring;
+			kv_op.ring_blocks        = rblks;
 			kv_op.host_k             = shared_base + cur_off;
 			kv_op.host_v             = shared_base + cur_off + k_bytes;
 			kv_op.shared_info        = &info;
@@ -773,8 +844,6 @@ int BackendStateCoordinator::capture_state_snapshot_slot(uint32_t slot_id,
 
 	const uint32_t nkvh        = geom_.n_kv_heads;
 	const size_t   kv_stride16 = static_cast<size_t>(nkvh) * geom_.head_dim;
-	const size_t   k_seq_bytes = static_cast<size_t>(seq_len) * nkvh * k_row_bytes_;
-	const size_t   v_seq_bytes = static_cast<size_t>(seq_len) * nkvh * v_row_bytes_;
 	const size_t   idx_bytes   = static_cast<size_t>(seq_len) * geom_.indexer_head_dim * sizeof(float);
 	const size_t   mtp_bytes   = static_cast<size_t>(eff_mtp) * kv_stride16 * sizeof(uint16_t);
 
@@ -784,9 +853,14 @@ int BackendStateCoordinator::capture_state_snapshot_slot(uint32_t slot_id,
 	size_t total_bytes = hdr_bytes;
 	size_t stage_s_total = 0u;
 	if (!geom_.experts_only) {
-		for (const auto &ld : geom_.layers) {
+		for (size_t i = 0u; i < geom_.layers.size(); i++) {
+			const auto &ld = geom_.layers[i];
 			if (layer_kind_has_kv(ld.kind)) {
-				total_bytes += k_seq_bytes + v_seq_bytes;
+				const uint32_t rblks  = layer_swa_ring_blocks(i);
+				const uint32_t n_keep = (rblks > 0u && ld.sliding_window > 0u)
+								? std::min(seq_len, ld.sliding_window)
+								: seq_len;
+				total_bytes += static_cast<size_t>(n_keep) * nkvh * (k_row_bytes_ + v_row_bytes_);
 				if (ld.has_qsa && geom_.indexer_head_dim > 0u && seq_len > 0u)
 					total_bytes += idx_bytes;
 				if (ld.dsa_idx_dim > 0u)
@@ -840,19 +914,29 @@ int BackendStateCoordinator::capture_state_snapshot_slot(uint32_t slot_id,
 			const auto &ld = geom_.layers[i];
 			if (layer_kind_has_kv(ld.kind)) {
 				if (seq_len > 0u) {
+					const uint32_t rblks    = layer_swa_ring_blocks(i);
+					const bool     is_ring  = (rblks > 0u && ld.sliding_window > 0u);
+					const uint32_t n_keep   = is_ring ? std::min(seq_len, ld.sliding_window) : seq_len;
+					const uint32_t p_start  = seq_len - n_keep;
+					const uint32_t b_start  = p_start >> kKvBlockShift;
+					const uint32_t b_count  = KvBlockPool::blocks_for_tokens(seq_len) - b_start;
+					const size_t   k_bytes  = static_cast<size_t>(n_keep) * nkvh * k_row_bytes_;
+					const size_t   v_bytes  = static_cast<size_t>(n_keep) * nkvh * v_row_bytes_;
 					StateTransferOp kv_op{};
 					kv_op.kind        = StateTransferKind::KvRange;
 					kv_op.layer_idx   = static_cast<uint32_t>(i);
 					kv_op.slot_id     = slot_id;
-					kv_op.pos_start   = 0u;
-					kv_op.n_tokens    = seq_len;
-					kv_op.block_start = 0u;
-					kv_op.block_count = n_blks;
+					kv_op.pos_start   = p_start;
+					kv_op.n_tokens    = n_keep;
+					kv_op.block_start = b_start;
+					kv_op.block_count = b_count;
 					kv_op.phys_offset = phys_off;
+					kv_op.is_swa_ring = is_ring;
+					kv_op.ring_blocks = rblks;
 					kv_op.host_k      = out.payload.data() + off;
-					kv_op.host_v      = out.payload.data() + off + k_seq_bytes;
+					kv_op.host_v      = out.payload.data() + off + k_bytes;
 					batch.ops.push_back(kv_op);
-					off += k_seq_bytes + v_seq_bytes;
+					off += k_bytes + v_bytes;
 				}
 				if (ld.has_qsa && geom_.indexer_head_dim > 0u && seq_len > 0u) {
 					StateTransferOp qop{};
@@ -991,7 +1075,7 @@ int BackendStateCoordinator::restore_state_snapshot_slot(uint32_t slot_id,
 		has_owned_delta_s() ? cached_state_format_ : RecurrentStateFormat::Fp32;
 	int vrc = validate_state_snapshot_header(
 		snap, geom_.magic, geom_.layer_start, geom_.layer_end,
-		geom_.has_mtp, geom_.experts_only, has_owned_recurrent(),
+		geom_.has_mtp, geom_.experts_only, has_owned_recurrent() || has_owned_swa_ring(),
 		max_seq_len_, restore_seq_len, hdr, copy_seq, mtp_copy,
 		slot_id == 0u, kv_type_k_, kv_type_v_, is_portable_pure_kv(),
 		expected_state_fmt, &hdr_bytes);
@@ -1027,10 +1111,15 @@ int BackendStateCoordinator::restore_state_snapshot_slot(uint32_t slot_id,
 			off += n;
 			return true;
 		};
-		for (const auto &ld : geom_.layers) {
+		for (size_t i = 0u; i < geom_.layers.size(); i++) {
+			const auto &ld = geom_.layers[i];
 			if (layer_kind_has_kv(ld.kind)) {
-				const size_t stored_k = static_cast<size_t>(hdr.seq_len) * nkvh * k_row_bytes_;
-				const size_t stored_v = static_cast<size_t>(hdr.seq_len) * nkvh * v_row_bytes_;
+				const uint32_t rblks  = layer_swa_ring_blocks(i);
+				const uint32_t n_keep = (rblks > 0u && ld.sliding_window > 0u)
+								? std::min(hdr.seq_len, ld.sliding_window)
+								: hdr.seq_len;
+				const size_t stored_k = static_cast<size_t>(n_keep) * nkvh * k_row_bytes_;
+				const size_t stored_v = static_cast<size_t>(n_keep) * nkvh * v_row_bytes_;
 				if (!advance(stored_k) || !advance(stored_v))
 					return -EINVAL;
 				if (ld.has_qsa && geom_.indexer_head_dim > 0u && hdr.seq_len > 0u) {
@@ -1098,26 +1187,50 @@ int BackendStateCoordinator::restore_state_snapshot_slot(uint32_t slot_id,
 	for (size_t i = 0u; i < geom_.layers.size(); i++) {
 		const auto &ld = geom_.layers[i];
 		if (layer_kind_has_kv(ld.kind)) {
-			const size_t stored_k = static_cast<size_t>(hdr.seq_len) * nkvh * k_row_bytes_;
-			const size_t stored_v = static_cast<size_t>(hdr.seq_len) * nkvh * v_row_bytes_;
+			const uint32_t rblks   = layer_swa_ring_blocks(i);
+			const bool     is_ring = (rblks > 0u && ld.sliding_window > 0u);
+			const uint32_t n_keep  = is_ring ? std::min(hdr.seq_len, ld.sliding_window) : hdr.seq_len;
+			const size_t stored_k  = static_cast<size_t>(n_keep) * nkvh * k_row_bytes_;
+			const size_t stored_v  = static_cast<size_t>(n_keep) * nkvh * v_row_bytes_;
 			uint8_t *src_k = pay + off;
 			off += stored_k;
 			uint8_t *src_v = pay + off;
 			off += stored_v;
 
-			if (copy_seq > start_tok) {
+			if (is_ring) {
+				if (n_keep > 0u) {
+					const uint32_t p_start = copy_seq - n_keep;
+					const uint32_t b_start = p_start >> kKvBlockShift;
+					const uint32_t b_count = KvBlockPool::blocks_for_tokens(copy_seq) - b_start;
+					StateTransferOp kv_op{};
+					kv_op.kind         = StateTransferKind::KvRange;
+					kv_op.layer_idx    = static_cast<uint32_t>(i);
+					kv_op.slot_id      = slot_id;
+					kv_op.pos_start    = p_start;
+					kv_op.n_tokens     = n_keep;
+					kv_op.block_start  = b_start;
+					kv_op.block_count  = b_count;
+					kv_op.phys_offset  = 0u;
+					kv_op.whole_blocks = true;
+					kv_op.is_swa_ring  = true;
+					kv_op.ring_blocks  = rblks;
+					kv_op.host_k       = src_k;
+					kv_op.host_v       = src_v;
+					batch.ops.push_back(kv_op);
+				}
+			} else if (copy_seq > start_tok) {
 				StateTransferOp kv_op{};
-				kv_op.kind        = StateTransferKind::KvRange;
-				kv_op.layer_idx   = static_cast<uint32_t>(i);
-				kv_op.slot_id     = slot_id;
-				kv_op.pos_start   = start_tok;
-				kv_op.n_tokens    = copy_seq - start_tok;
+				kv_op.kind         = StateTransferKind::KvRange;
+				kv_op.layer_idx    = static_cast<uint32_t>(i);
+				kv_op.slot_id      = slot_id;
+				kv_op.pos_start    = start_tok;
+				kv_op.n_tokens     = copy_seq - start_tok;
 				kv_op.block_start  = skip_kv_blocks;
 				kv_op.block_count  = b_end - skip_kv_blocks;
 				kv_op.phys_offset  = 0u;
 				kv_op.whole_blocks = true;
 				kv_op.host_k       = src_k + static_cast<size_t>(start_tok) * nkvh * k_row_bytes_;
-				kv_op.host_v      = src_v + static_cast<size_t>(start_tok) * nkvh * v_row_bytes_;
+				kv_op.host_v       = src_v + static_cast<size_t>(start_tok) * nkvh * v_row_bytes_;
 				batch.ops.push_back(kv_op);
 			}
 			if (ld.has_qsa && geom_.indexer_head_dim > 0u && hdr.seq_len > 0u) {

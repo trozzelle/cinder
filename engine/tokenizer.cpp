@@ -1279,6 +1279,16 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 		}
 		return user_prompt;
 	}
+	case ArchKind::Mistral: {
+		std::string out = "[INST] ";
+		if (!system_prompt.empty()) {
+			out += system_prompt;
+			out += "\n\n";
+		}
+		out += user_prompt;
+		out += " [/INST]";
+		return out;
+	}
 	case ArchKind::Inkling2Loop: {
 		std::string out;
 		if (!system_prompt.empty()) {
@@ -1660,6 +1670,8 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 		return ToolCallFormat::GlmXml;
 	case ArchKind::DeepSeekMla: /* tool-call format depends on checkpoint template/vocab */
 		return ToolCallFormat::None;
+	case ArchKind::Mistral:
+		return ToolCallFormat::Mistral;
 	}
 	return ToolCallFormat::None;
 }
