@@ -874,6 +874,7 @@ kernel void gqa_splitk_reduce(device const float             *o_in  [[buffer(0)]
 #include "metal_flash_attn.metal"
 #include "mla_ops.metal"
 #include "glm5_ops.metal"
+#include "encoder_ops.metal"
 #include "vision_ops.metal"
 
 /* -------------------------------------------------------------------------- */
