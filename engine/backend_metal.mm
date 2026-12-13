@@ -400,12 +400,12 @@ struct MetalLayerWeights {
 	bool          has_output_gate  = false;
 
 	/* Bidirectional encoder: LayerNorm biases and post-sublayer norms */
-	id<MTLBuffer> attn_norm_b      = nil;
-	id<MTLBuffer> ffn_norm_b       = nil;
+	id<MTLBuffer> attn_norm_b = nil;
+	id<MTLBuffer> ffn_norm_b = nil;
 	id<MTLBuffer> attn_post_norm_w = nil;
 	id<MTLBuffer> attn_post_norm_b = nil;
-	id<MTLBuffer> ffn_post_norm_w  = nil;
-	id<MTLBuffer> ffn_post_norm_b  = nil;
+	id<MTLBuffer> ffn_post_norm_w = nil;
+	id<MTLBuffer> ffn_post_norm_b = nil;
 
 	/* QSA Sparse Indexer (qwen4exp FullAttention layers) */
 	bool          has_qsa      = false;
@@ -448,11 +448,11 @@ struct MetalLayerWeights {
 	MetalWeight ffn_down;
 
 	/* Bidirectional encoder FFN: fused gate | up projection and optional biases (a 2-matrix GELU FFN leaves ffn_gate empty) */
-	bool          has_ffn_gate_up  = false;
-	MetalWeight   ffn_gate_up;
+	bool has_ffn_gate_up = false;
+	MetalWeight ffn_gate_up;
 	id<MTLBuffer> ffn_gate_up_bias = nil;
-	id<MTLBuffer> ffn_up_bias      = nil;
-	id<MTLBuffer> ffn_down_bias    = nil;
+	id<MTLBuffer> ffn_up_bias = nil;
+	id<MTLBuffer> ffn_down_bias = nil;
 
 	/* MoE FFN (qwen35moe / qwen4exp) */
 	bool              is_moe            = false;
@@ -785,28 +785,34 @@ public:
 					goto fail;
 
 				if (manifest.position_embd) {
-					rc = upload_f32_tensor(manifest.position_embd,
-							       static_cast<size_t>(manifest.position_embd->nelements()),
-							       position_embd_buf_);
+					rc = upload_f32_tensor(
+						manifest.position_embd,
+						static_cast<size_t>(
+							manifest.position_embd->nelements()),
+						position_embd_buf_);
 					if (rc != 0)
 						goto fail;
 					position_embd_rows_ = manifest.position_embd->dims[1];
 				}
 				if (manifest.token_type_embd) {
-					rc = upload_f32_tensor(manifest.token_type_embd,
-							       static_cast<size_t>(manifest.token_type_embd->nelements()),
-							       token_type_embd_buf_);
+					rc = upload_f32_tensor(
+						manifest.token_type_embd,
+						static_cast<size_t>(
+							manifest.token_type_embd->nelements()),
+						token_type_embd_buf_);
 					if (rc != 0)
 						goto fail;
 					token_type_rows_ = manifest.token_type_embd->dims[1];
 				}
 				if (manifest.token_embd_norm) {
-					rc = upload_f32_tensor(manifest.token_embd_norm, cfg_.d_model, token_embd_norm_w_);
+					rc = upload_f32_tensor(manifest.token_embd_norm,
+					                       cfg_.d_model, token_embd_norm_w_);
 					if (rc != 0)
 						goto fail;
 				}
 				if (manifest.token_embd_norm_bias) {
-					rc = upload_f32_tensor(manifest.token_embd_norm_bias, cfg_.d_model, token_embd_norm_b_);
+					rc = upload_f32_tensor(manifest.token_embd_norm_bias,
+					                       cfg_.d_model, token_embd_norm_b_);
 					if (rc != 0)
 						goto fail;
 				}
@@ -822,7 +828,9 @@ public:
 					if (rc != 0)
 						goto fail;
 					if (manifest.output_norm_bias) {
-						rc = upload_f32_tensor(manifest.output_norm_bias, cfg_.d_model, output_norm_b_);
+						rc = upload_f32_tensor(manifest.output_norm_bias,
+						                       cfg_.d_model,
+						                       output_norm_b_);
 						if (rc != 0)
 							goto fail;
 					}
@@ -865,11 +873,16 @@ public:
 			{
 				const NSUInteger max_tg_mem = [device_ maxThreadgroupMemoryLength];
 				if (cfg_.is_bidirectional()) {
-					if (cfg_.head_dim > 512u || cfg_.n_kv_heads == 0u || (cfg_.n_heads % cfg_.n_kv_heads) != 0u ||
-					    [pso_bidir_attn_ maxTotalThreadsPerThreadgroup] < 128u) {
+					if (cfg_.head_dim > 512u || cfg_.n_kv_heads == 0u ||
+					    (cfg_.n_heads % cfg_.n_kv_heads) != 0u ||
+					    [pso_bidir_attn_ maxTotalThreadsPerThreadgroup] <
+					            128u) {
 						std::fprintf(stderr,
-							     "MetalBackend: unsupported bidirectional attention geometry (heads=%u kv_heads=%u head_dim=%u)\n",
-							     cfg_.n_heads, cfg_.n_kv_heads, cfg_.head_dim);
+						             "MetalBackend: unsupported "
+						             "bidirectional attention geometry "
+						             "(heads=%u kv_heads=%u head_dim=%u)\n",
+						             cfg_.n_heads, cfg_.n_kv_heads,
+						             cfg_.head_dim);
 						rc = -EINVAL;
 						goto fail;
 					}
@@ -997,8 +1010,8 @@ public:
 				geom.has_ple            = cfg_.has_ple();
 				geom.require_4b_align   = true;
 				geom.require_mtl_buffer = true;
-				geom.supports_swa_ring  = true;
-				geom.bidirectional      = cfg_.is_bidirectional();
+				geom.supports_swa_ring = true;
+				geom.bidirectional = cfg_.is_bidirectional();
 				if (!experts_only_) {
 					const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
 									 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
@@ -1523,9 +1536,8 @@ public:
 		return embed_tokens_impl(token_ids, nullptr, n_tokens);
 	}
 
-	int embed_tokens_with_types(const int32_t *token_ids,
-				    const int32_t *token_type_ids,
-				    uint32_t n_tokens) override
+	int embed_tokens_with_types(const int32_t *token_ids, const int32_t *token_type_ids,
+	                            uint32_t n_tokens) override
 	{
 		if (token_type_ids && !cfg_.is_bidirectional())
 			return -ENOTSUP;
@@ -1533,7 +1545,8 @@ public:
 	}
 
 	/* Embedding lookup; a bidirectional encoder then adds position / token-type rows, scales, and applies the embedding LayerNorm. */
-	int embed_tokens_impl(const int32_t *token_ids, const int32_t *token_type_ids, uint32_t n_tokens)
+	int embed_tokens_impl(const int32_t *token_ids, const int32_t *token_type_ids,
+	                      uint32_t n_tokens)
 	{
 		if (!has_embed_ || !token_ids || n_tokens == 0u || !token_embd_.valid())
 			return -EINVAL;
@@ -1549,13 +1562,15 @@ public:
 			if (cfg_.has_mhc())
 				return -EINVAL;
 			if (position_embd_buf_ != nil &&
-			    static_cast<uint64_t>(cfg_.encoder.pos_embd_offset) + n_tokens > position_embd_rows_)
+			    static_cast<uint64_t>(cfg_.encoder.pos_embd_offset) + n_tokens >
+			            position_embd_rows_)
 				return -EINVAL;
 			if (token_type_embd_buf_ != nil) {
 				type_ids.assign(n_tokens, 0);
 				for (uint32_t t = 0; token_type_ids && t < n_tokens; t++) {
 					if (token_type_ids[t] < 0 ||
-					    static_cast<uint64_t>(token_type_ids[t]) >= token_type_rows_)
+					    static_cast<uint64_t>(token_type_ids[t]) >=
+					            token_type_rows_)
 						return -EINVAL;
 					type_ids[t] = token_type_ids[t];
 				}
@@ -1575,14 +1590,16 @@ public:
 		}
 
 		@autoreleasepool {
-			const bool has_pos  = cfg_.is_bidirectional() && (position_embd_buf_ != nil);
-			const bool has_type = cfg_.is_bidirectional() && (token_type_embd_buf_ != nil);
+			const bool has_pos = cfg_.is_bidirectional() && (position_embd_buf_ != nil);
+			const bool has_type =
+				cfg_.is_bidirectional() && (token_type_embd_buf_ != nil);
 			if (!use_inline_bytes) {
 				std::memcpy([token_ids_buf_ contents], token_ids, ids_bytes);
 				if (has_type) {
 					if (token_type_ids_buf_ == nil)
 						return -ENOMEM;
-					std::memcpy([token_type_ids_buf_ contents], type_ids.data(), ids_bytes);
+					std::memcpy([token_type_ids_buf_ contents], type_ids.data(),
+					            ids_bytes);
 				}
 			}
 
@@ -1608,29 +1625,40 @@ public:
 			if (cfg_.is_bidirectional()) {
 				if (has_pos || has_type || cfg_.encoder.embed_scale != 1.0f) {
 					MetalPosTypeEmbedParams ep{};
-					ep.n_tokens    = n_tokens;
-					ep.d_model     = cfg_.d_model;
+					ep.n_tokens = n_tokens;
+					ep.d_model = cfg_.d_model;
 					ep.embed_scale = cfg_.encoder.embed_scale;
-					ep.pos_offset  = cfg_.encoder.pos_embd_offset;
-					ep.has_pos     = has_pos ? 1u : 0u;
-					ep.has_type    = has_type ? 1u : 0u;
+					ep.pos_offset = cfg_.encoder.pos_embd_offset;
+					ep.has_pos = has_pos ? 1u : 0u;
+					ep.has_type = has_type ? 1u : 0u;
 					[enc setComputePipelineState:pso_pos_type_embed_];
 					[enc setBuffer:hidden_buf_ offset:0 atIndex:0];
-					[enc setBuffer:(has_pos ? position_embd_buf_ : dummy_buf_) offset:0 atIndex:1];
-					[enc setBuffer:(has_type ? token_type_embd_buf_ : dummy_buf_) offset:0 atIndex:2];
+					[enc setBuffer:(has_pos ? position_embd_buf_ : dummy_buf_)
+						 offset:0
+						atIndex:1];
+					[enc setBuffer:(has_type ? token_type_embd_buf_
+					                         : dummy_buf_)
+						 offset:0
+						atIndex:2];
 					if (!has_type) {
 						[enc setBuffer:dummy_buf_ offset:0 atIndex:3];
 					} else if (use_inline_bytes) {
-						[enc setBytes:type_ids.data() length:ids_bytes atIndex:3];
+						[enc setBytes:type_ids.data()
+							 length:ids_bytes
+							atIndex:3];
 					} else {
-						[enc setBuffer:token_type_ids_buf_ offset:0 atIndex:3];
+						[enc setBuffer:token_type_ids_buf_
+							 offset:0
+							atIndex:3];
 					}
 					[enc setBytes:&ep length:sizeof(ep) atIndex:4];
-					dispatch_1d(enc, pso_pos_type_embed_, n_tokens * cfg_.d_model);
+					dispatch_1d(enc, pso_pos_type_embed_,
+					            n_tokens * cfg_.d_model);
 				}
 				if (token_embd_norm_w_ != nil) {
-					encode_layernorm(enc, hidden_buf_, token_embd_norm_w_, token_embd_norm_b_,
-							 hidden_buf_, n_tokens, cfg_.d_model);
+					encode_layernorm(enc, hidden_buf_, token_embd_norm_w_,
+					                 token_embd_norm_b_, hidden_buf_, n_tokens,
+					                 cfg_.d_model);
 				}
 			}
 
@@ -1970,7 +1998,7 @@ public:
 			if (src != 0)
 				return src;
 			std::memcpy(out_hidden, [hidden_buf_ contents],
-				    static_cast<size_t>(n_tokens) * cfg_.d_model * sizeof(float));
+			            static_cast<size_t>(n_tokens) * cfg_.d_model * sizeof(float));
 			h_nextn_tokens_ = 0u;
 			return 0;
 		}
@@ -1990,8 +2018,8 @@ public:
 			} else if (cfg_.is_glm5()) {
 				encode_glm5_head_norm(enc, 0u, n_tokens, x_norm_buf_);
 			} else if (cfg_.encoder.use_layer_norm) {
-				encode_layernorm(enc, hidden_buf_, output_norm_w_, output_norm_b_, x_norm_buf_,
-						 n_tokens, cfg_.d_model);
+				encode_layernorm(enc, hidden_buf_, output_norm_w_, output_norm_b_,
+				                 x_norm_buf_, n_tokens, cfg_.d_model);
 			} else {
 				encode_rmsnorm(enc, hidden_buf_, 0u, output_norm_w_, x_norm_buf_,
 					       n_tokens, cfg_.d_model, cfg_.rms_eps);
@@ -3374,62 +3402,66 @@ private:
 	static const std::vector<PsoSpec> &pso_table()
 	{
 		static const std::vector<PsoSpec> kTable = {
-			{"rmsnorm",                          &MetalBackend::pso_rmsnorm_},
-			{"split_q_gate",                     &MetalBackend::pso_split_q_},
-			{"rope_apply",                       &MetalBackend::pso_rope_},
-			{"rope_apply_mrope",                 &MetalBackend::pso_rope_mrope_},
-			{"inject_hidden_rows",               &MetalBackend::pso_inject_rows_},
-			{"add_hidden_rows",                  &MetalBackend::pso_add_rows_},
-			{"kv_cache_write",                   &MetalBackend::pso_kv_write_},
-			{"gqa_attention",                    &MetalBackend::pso_gqa_attn_},
-			{"swiglu_mul",                       &MetalBackend::pso_swiglu_},
-			{"add_residual",                     &MetalBackend::pso_add_res_},
-			{"zero_f32",                         &MetalBackend::pso_zero_f32_},
-			{"concat_2d",                        &MetalBackend::pso_concat_2d_},
-			{"deltanet_conv1d_silu",             &MetalBackend::pso_conv1d_},
-			{"deltanet_recurrence_norm",         &MetalBackend::pso_deltanet_},
-			{"pack_fp32_to_fp16",                &MetalBackend::pso_pack_f16_},
-			{"unpack_fp16_to_fp32",              &MetalBackend::pso_unpack_f16_},
-			{"add_fp16_to_fp32",                 &MetalBackend::pso_add_f16_},
-			{"moe_router_topk",                  &MetalBackend::pso_moe_router_},
-			{"shared_expert_gate_add",           &MetalBackend::pso_shexp_gate_add_},
-			{"mhc_broadcast_embed",              &MetalBackend::pso_mhc_broadcast_},
-			{"mhc_rmsnorm",                      &MetalBackend::pso_mhc_rmsnorm_},
-			{"mhc_split_scale_silu",             &MetalBackend::pso_mhc_split_silu_},
-			{"mhc_mix_gated",                    &MetalBackend::pso_mhc_mix_gated_},
-			{"mhc_post_combine",                 &MetalBackend::pso_mhc_combine_},
-			{"mhc_mean_collapse",                &MetalBackend::pso_mhc_mean_collapse_},
-			{"qsa_write_raw_k",                  &MetalBackend::pso_qsa_write_raw_},
-			{"qsa_pool_keys",                    &MetalBackend::pso_qsa_pool_},
-			{"qsa_select_blocks",                &MetalBackend::pso_qsa_select_},
-			{"gqa_attention_sparse",             &MetalBackend::pso_gqa_attn_sparse_},
-			{"gqa_attention_sparse_splitk",      &MetalBackend::pso_gqa_attn_sparse_splitk_},
-			{"ple_gate_value",                   &MetalBackend::pso_ple_gate_value_},
-			{"ple_dilated_conv1d_silu",          &MetalBackend::pso_ple_conv1d_},
-			{"ple_add_residual",                 &MetalBackend::pso_ple_add_res_},
-			{"rope_apply_batched",               &MetalBackend::pso_rope_batched_},
-			{"deltanet_conv1d_silu_batched",     &MetalBackend::pso_conv1d_batched_},
+			{"rmsnorm", &MetalBackend::pso_rmsnorm_},
+			{"split_q_gate", &MetalBackend::pso_split_q_},
+			{"rope_apply", &MetalBackend::pso_rope_},
+			{"rope_apply_mrope", &MetalBackend::pso_rope_mrope_},
+			{"inject_hidden_rows", &MetalBackend::pso_inject_rows_},
+			{"add_hidden_rows", &MetalBackend::pso_add_rows_},
+			{"kv_cache_write", &MetalBackend::pso_kv_write_},
+			{"gqa_attention", &MetalBackend::pso_gqa_attn_},
+			{"swiglu_mul", &MetalBackend::pso_swiglu_},
+			{"add_residual", &MetalBackend::pso_add_res_},
+			{"zero_f32", &MetalBackend::pso_zero_f32_},
+			{"concat_2d", &MetalBackend::pso_concat_2d_},
+			{"deltanet_conv1d_silu", &MetalBackend::pso_conv1d_},
+			{"deltanet_recurrence_norm", &MetalBackend::pso_deltanet_},
+			{"pack_fp32_to_fp16", &MetalBackend::pso_pack_f16_},
+			{"unpack_fp16_to_fp32", &MetalBackend::pso_unpack_f16_},
+			{"add_fp16_to_fp32", &MetalBackend::pso_add_f16_},
+			{"moe_router_topk", &MetalBackend::pso_moe_router_},
+			{"shared_expert_gate_add", &MetalBackend::pso_shexp_gate_add_},
+			{"mhc_broadcast_embed", &MetalBackend::pso_mhc_broadcast_},
+			{"mhc_rmsnorm", &MetalBackend::pso_mhc_rmsnorm_},
+			{"mhc_split_scale_silu", &MetalBackend::pso_mhc_split_silu_},
+			{"mhc_mix_gated", &MetalBackend::pso_mhc_mix_gated_},
+			{"mhc_post_combine", &MetalBackend::pso_mhc_combine_},
+			{"mhc_mean_collapse", &MetalBackend::pso_mhc_mean_collapse_},
+			{"qsa_write_raw_k", &MetalBackend::pso_qsa_write_raw_},
+			{"qsa_pool_keys", &MetalBackend::pso_qsa_pool_},
+			{"qsa_select_blocks", &MetalBackend::pso_qsa_select_},
+			{"gqa_attention_sparse", &MetalBackend::pso_gqa_attn_sparse_},
+			{"gqa_attention_sparse_splitk", &MetalBackend::pso_gqa_attn_sparse_splitk_},
+			{"ple_gate_value", &MetalBackend::pso_ple_gate_value_},
+			{"ple_dilated_conv1d_silu", &MetalBackend::pso_ple_conv1d_},
+			{"ple_add_residual", &MetalBackend::pso_ple_add_res_},
+			{"rope_apply_batched", &MetalBackend::pso_rope_batched_},
+			{"deltanet_conv1d_silu_batched", &MetalBackend::pso_conv1d_batched_},
 			{"deltanet_recurrence_norm_batched", &MetalBackend::pso_deltanet_batched_},
-			{"kv_cache_write_paged",             &MetalBackend::pso_kv_write_paged_},
-			{"gqa_attention_paged",              &MetalBackend::pso_gqa_paged_},
-			{"gqa_attention_paged_splitk",       &MetalBackend::pso_gqa_paged_splitk_},
-			{"gqa_splitk_reduce",                &MetalBackend::pso_gqa_splitk_reduce_},
-			{"gqa_attention_paged_flash_d64",    &MetalBackend::pso_gqa_paged_flash_d64_},
-			{"gqa_attention_paged_flash_d128",   &MetalBackend::pso_gqa_paged_flash_d128_},
-			{"gqa_attention_paged_flash_d256",   &MetalBackend::pso_gqa_paged_flash_d256_},
-			{"deltanet_chunk_wy_prep",           &MetalBackend::pso_dn_chunk_wy_prep_},
-			{"deltanet_chunk_state_out_k64",     &MetalBackend::pso_dn_chunk_state_out_k64_},
-			{"deltanet_chunk_state_out_k128",    &MetalBackend::pso_dn_chunk_state_out_k128_},
-			{"deltanet_rms_norm_gate",           &MetalBackend::pso_dn_rms_norm_gate_},
-			{"moe_group_tokens",                 &MetalBackend::pso_moe_group_},
-			{"moe_gather_sorted_x",              &MetalBackend::pso_moe_gather_},
-			{"moe_ungroup_weighted_reduce",      &MetalBackend::pso_moe_ungroup_},
-			{"scope_steer_apply_row",            &MetalBackend::pso_scope_steer_},
-			{"layernorm_rows_f32",               &MetalBackend::pso_layernorm_},
-			{"gelu_rows_f32",                    &MetalBackend::pso_gelu_},
-			{"geglu_mul_rows_f32",               &MetalBackend::pso_geglu_},
-			{"add_pos_type_embed_f32",           &MetalBackend::pso_pos_type_embed_},
-			{"bidir_gqa_attention_f32",          &MetalBackend::pso_bidir_attn_},
+			{"kv_cache_write_paged", &MetalBackend::pso_kv_write_paged_},
+			{"gqa_attention_paged", &MetalBackend::pso_gqa_paged_},
+			{"gqa_attention_paged_splitk", &MetalBackend::pso_gqa_paged_splitk_},
+			{"gqa_splitk_reduce", &MetalBackend::pso_gqa_splitk_reduce_},
+			{"gqa_attention_paged_flash_d64", &MetalBackend::pso_gqa_paged_flash_d64_},
+			{"gqa_attention_paged_flash_d128",
+		         &MetalBackend::pso_gqa_paged_flash_d128_},
+			{"gqa_attention_paged_flash_d256",
+		         &MetalBackend::pso_gqa_paged_flash_d256_},
+			{"deltanet_chunk_wy_prep", &MetalBackend::pso_dn_chunk_wy_prep_},
+			{"deltanet_chunk_state_out_k64",
+		         &MetalBackend::pso_dn_chunk_state_out_k64_},
+			{"deltanet_chunk_state_out_k128",
+		         &MetalBackend::pso_dn_chunk_state_out_k128_},
+			{"deltanet_rms_norm_gate", &MetalBackend::pso_dn_rms_norm_gate_},
+			{"moe_group_tokens", &MetalBackend::pso_moe_group_},
+			{"moe_gather_sorted_x", &MetalBackend::pso_moe_gather_},
+			{"moe_ungroup_weighted_reduce", &MetalBackend::pso_moe_ungroup_},
+			{"scope_steer_apply_row", &MetalBackend::pso_scope_steer_},
+			{"layernorm_rows_f32", &MetalBackend::pso_layernorm_},
+			{"gelu_rows_f32", &MetalBackend::pso_gelu_},
+			{"geglu_mul_rows_f32", &MetalBackend::pso_geglu_},
+			{"add_pos_type_embed_f32", &MetalBackend::pso_pos_type_embed_},
+			{"bidir_gqa_attention_f32", &MetalBackend::pso_bidir_attn_},
 		};
 		return kTable;
 	}
@@ -3728,10 +3760,8 @@ private:
 	 * Materializes a [K, R] matrix bundle once and slices contiguous row ranges of sizes
 	 * rows[0..n_slices-1], sharing PlaneLayout::InputVec buffers across slices.
 	 */
-	int upload_matrix_row_ranges(const TensorView &tv,
-				     const uint32_t *rows,
-				     uint32_t n_slices,
-				     MetalWeight *const *outs)
+	int upload_matrix_row_ranges(const TensorView &tv, const uint32_t *rows, uint32_t n_slices,
+	                             MetalWeight *const *outs)
 	{
 		if (n_slices == 0u || !rows || !outs)
 			return -EINVAL;
@@ -3767,7 +3797,7 @@ private:
 			return rc;
 
 		for (uint32_t s = 0u; s < n_slices; s++) {
-			MetalWeight &dst   = *outs[s];
+			MetalWeight &dst = *outs[s];
 			dst.format         = wb.format;
 			dst.type           = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : tv.type;
 			dst.n_planes       = wb.n_planes;
@@ -3777,20 +3807,20 @@ private:
 			dst.format_meta[0] = wb.format_meta[0];
 			dst.format_meta[1] = wb.format_meta[1];
 			dst.K              = static_cast<uint32_t>(tv.dims[0]);
-			dst.R              = rows[s];
+			dst.R = rows[s];
 		}
 
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
 			const WeightPlane &pl = wb.planes[p];
-			uint64_t row_begin    = 0u;
+			uint64_t row_begin = 0u;
 			id<MTLBuffer> shared_in = nil;
 			size_t shared_off = 0u, shared_bytes = 0u;
 			for (uint32_t s = 0u; s < n_slices; s++) {
-				size_t   off   = 0u;
-				size_t   bytes = 0u;
+				size_t off = 0u;
+				size_t bytes = 0u;
 				uint16_t phase = 0u;
 				rc = weight_plane_row_slice_span(pl, tv.dims[1], row_begin, rows[s],
-								 off, bytes, &phase);
+				                                 off, bytes, &phase);
 				if (!pl.data || rc != 0) {
 					release_all();
 					return (rc != 0) ? rc : -EINVAL;
@@ -3807,19 +3837,19 @@ private:
 						return -ENOMEM;
 					}
 					if (s == 0u && pl.layout == PlaneLayout::InputVec) {
-						shared_in    = buf;
-						shared_off   = off;
+						shared_in = buf;
+						shared_off = off;
 						shared_bytes = bytes;
 					}
 				}
-				MetalWeight &dst      = *outs[s];
-				dst.bufs[p]           = buf;
-				dst.plane_dtypes[p]   = pl.dtype;
-				dst.plane_layouts[p]  = pl.layout;
-				dst.row_bytes[p]      = pl.row_bytes;
-				dst.plane_bytes[p]    = bytes;
-				dst.tile_r[p]         = pl.tile_r;
-				dst.tile_k[p]         = pl.tile_k;
+				MetalWeight &dst = *outs[s];
+				dst.bufs[p] = buf;
+				dst.plane_dtypes[p] = pl.dtype;
+				dst.plane_layouts[p] = pl.layout;
+				dst.row_bytes[p] = pl.row_bytes;
+				dst.plane_bytes[p] = bytes;
+				dst.tile_r[p] = pl.tile_r;
+				dst.tile_k[p] = pl.tile_k;
 				dst.tile_row_phase[p] = phase;
 				row_begin += rows[s];
 			}
@@ -3834,13 +3864,10 @@ private:
 		return 0;
 	}
 
-	int upload_matrix_split_rows(const TensorView &tv,
-				     uint32_t rows_a,
-				     uint32_t rows_b,
-				     MetalWeight &out_a,
-				     MetalWeight &out_b)
+	int upload_matrix_split_rows(const TensorView &tv, uint32_t rows_a, uint32_t rows_b,
+	                             MetalWeight &out_a, MetalWeight &out_b)
 	{
-		const uint32_t rows[2]     = {rows_a, rows_b};
+		const uint32_t rows[2] = {rows_a, rows_b};
 		MetalWeight *const outs[2] = {&out_a, &out_b};
 		return upload_matrix_row_ranges(tv, rows, 2u, outs);
 	}
@@ -3848,12 +3875,13 @@ private:
 	/* Splits a fused [d_model, q_dim + 2 * kv_dim] QKV projection (and its bias) into the separate q / k / v weights. */
 	int upload_fused_qkv(const FullAttnWeightManifest &a, MetalLayerWeights &lw)
 	{
-		const uint32_t q_rows  = cfg_.n_heads * cfg_.head_dim;
+		const uint32_t q_rows = cfg_.n_heads * cfg_.head_dim;
 		const uint32_t kv_rows = cfg_.n_kv_heads * cfg_.head_dim;
-		if (a.qkv->ndims < 2u || a.qkv->dims[1] != static_cast<uint64_t>(q_rows) + 2u * kv_rows)
+		if (a.qkv->ndims < 2u ||
+		    a.qkv->dims[1] != static_cast<uint64_t>(q_rows) + 2u * kv_rows)
 			return -EINVAL;
 
-		const uint32_t rows[3]     = {q_rows, kv_rows, kv_rows};
+		const uint32_t rows[3] = {q_rows, kv_rows, kv_rows};
 		MetalWeight *const outs[3] = {&lw.attn_q, &lw.attn_k, &lw.attn_v};
 		int rc = upload_matrix_row_ranges(*a.qkv, rows, 3u, outs);
 		if (rc != 0 || !a.qkv_bias)
@@ -3865,9 +3893,12 @@ private:
 			return rc;
 		if (bias.size() != static_cast<size_t>(q_rows) + 2u * kv_rows)
 			return -EINVAL;
-		lw.attn_q_bias = upload_raw_buf(bias.data(), static_cast<size_t>(q_rows) * sizeof(float));
-		lw.attn_k_bias = upload_raw_buf(bias.data() + q_rows, static_cast<size_t>(kv_rows) * sizeof(float));
-		lw.attn_v_bias = upload_raw_buf(bias.data() + q_rows + kv_rows, static_cast<size_t>(kv_rows) * sizeof(float));
+		lw.attn_q_bias =
+			upload_raw_buf(bias.data(), static_cast<size_t>(q_rows) * sizeof(float));
+		lw.attn_k_bias = upload_raw_buf(bias.data() + q_rows,
+		                                static_cast<size_t>(kv_rows) * sizeof(float));
+		lw.attn_v_bias = upload_raw_buf(bias.data() + q_rows + kv_rows,
+		                                static_cast<size_t>(kv_rows) * sizeof(float));
 		return (lw.attn_q_bias && lw.attn_k_bias && lw.attn_v_bias) ? 0 : -ENOMEM;
 	}
 
@@ -3875,7 +3906,7 @@ private:
 	{
 		struct Item {
 			const TensorView *tv;
-			id<MTLBuffer>    *dst;
+			id<MTLBuffer> *dst;
 		};
 		const Item items[] = {
 			{m.attn_norm_bias, &lw.attn_norm_b},
@@ -4259,8 +4290,8 @@ private:
 		release_buf(token_type_embd_buf_);
 		release_buf(token_embd_norm_w_);
 		release_buf(token_embd_norm_b_);
-		position_embd_rows_    = 0u;
-		token_type_rows_       = 0u;
+		position_embd_rows_ = 0u;
+		token_type_rows_ = 0u;
 		enc_any_fused_gate_up_ = false;
 		release_mhc_weights(hc_head_);
 
@@ -4921,7 +4952,8 @@ private:
 
 			token_ids_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * sizeof(int32_t));
 			if (token_type_embd_buf_ != nil) {
-				token_type_ids_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * sizeof(int32_t));
+				token_type_ids_buf_ = alloc_shared_buf(static_cast<size_t>(cap) *
+				                                       sizeof(int32_t));
 				if (!token_type_ids_buf_)
 					goto oom;
 			}
@@ -4937,7 +4969,8 @@ private:
 				if (!ffn_gate_buf_ || !ffn_up_buf_)
 					goto oom;
 				if (enc_any_fused_gate_up_) {
-					enc_gu_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * 2u * d_ff * sizeof(float));
+					enc_gu_buf_ = alloc_shared_buf(static_cast<size_t>(cap) *
+					                               2u * d_ff * sizeof(float));
 					if (!enc_gu_buf_)
 						goto oom;
 				}
@@ -5510,14 +5543,16 @@ private:
 			if ((rc = upload_mhc_block(m.hc_attn, lw.hc_attn)) != 0)
 				return rc;
 		} else {
-			if (m.attn_norm && (rc = upload_f32_tensor(m.attn_norm, cfg_.d_model, lw.attn_norm_w)) != 0)
+			if (m.attn_norm && (rc = upload_f32_tensor(m.attn_norm, cfg_.d_model,
+			                                           lw.attn_norm_w)) != 0)
 				return rc;
 		}
 		if (m.hc_ffn.valid) {
 			if ((rc = upload_mhc_block(m.hc_ffn, lw.hc_ffn)) != 0)
 				return rc;
 		} else {
-			if (m.ffn_norm && (rc = upload_f32_tensor(m.ffn_norm, cfg_.d_model, lw.ffn_norm_w)) != 0)
+			if (m.ffn_norm &&
+			    (rc = upload_f32_tensor(m.ffn_norm, cfg_.d_model, lw.ffn_norm_w)) != 0)
 				return rc;
 		}
 		if (cfg_.is_bidirectional() && (rc = upload_encoder_norms(m, lw)) != 0)
@@ -5571,8 +5606,8 @@ private:
 				if ((rc = upload_fused_qkv(m.full_attn, lw)) != 0)
 					return rc;
 			} else if ((rc = upload_matrix_weight(*m.full_attn.q, lw.attn_q)) != 0 ||
-				   (rc = upload_matrix_weight(*m.full_attn.k, lw.attn_k)) != 0 ||
-				   (rc = upload_matrix_weight(*m.full_attn.v, lw.attn_v)) != 0) {
+			           (rc = upload_matrix_weight(*m.full_attn.k, lw.attn_k)) != 0 ||
+			           (rc = upload_matrix_weight(*m.full_attn.v, lw.attn_v)) != 0) {
 				return rc;
 			}
 			if ((rc = upload_matrix_weight(*m.full_attn.output, lw.attn_output)) != 0)
@@ -5658,14 +5693,16 @@ private:
 		if (m.dense_ffn.gate_up) {
 			if ((rc = upload_matrix_weight(*m.dense_ffn.gate_up, lw.ffn_gate_up)) != 0)
 				return rc;
-			lw.has_ffn_gate_up     = true;
+			lw.has_ffn_gate_up = true;
 			enc_any_fused_gate_up_ = true;
 			if (m.dense_ffn.gate_up_bias &&
-			    (rc = upload_f32_tensor(m.dense_ffn.gate_up_bias, 2u * static_cast<size_t>(m.dense_ffn.d_ff),
-						    lw.ffn_gate_up_bias)) != 0)
+			    (rc = upload_f32_tensor(m.dense_ffn.gate_up_bias,
+			                            2u * static_cast<size_t>(m.dense_ffn.d_ff),
+			                            lw.ffn_gate_up_bias)) != 0)
 				return rc;
 		} else {
-			if (m.dense_ffn.gate && (rc = upload_matrix_weight(*m.dense_ffn.gate, lw.ffn_gate)) != 0)
+			if (m.dense_ffn.gate &&
+			    (rc = upload_matrix_weight(*m.dense_ffn.gate, lw.ffn_gate)) != 0)
 				return rc;
 			if ((rc = upload_matrix_weight(*m.dense_ffn.up, lw.ffn_up)) != 0)
 				return rc;
@@ -5673,10 +5710,12 @@ private:
 		if ((rc = upload_matrix_weight(*m.dense_ffn.down, lw.ffn_down)) != 0)
 			return rc;
 		if (m.dense_ffn.up_bias &&
-		    (rc = upload_f32_tensor(m.dense_ffn.up_bias, m.dense_ffn.d_ff, lw.ffn_up_bias)) != 0)
+		    (rc = upload_f32_tensor(m.dense_ffn.up_bias, m.dense_ffn.d_ff,
+		                            lw.ffn_up_bias)) != 0)
 			return rc;
 		if (m.dense_ffn.down_bias &&
-		    (rc = upload_f32_tensor(m.dense_ffn.down_bias, cfg_.d_model, lw.ffn_down_bias)) != 0)
+		    (rc = upload_f32_tensor(m.dense_ffn.down_bias, cfg_.d_model,
+		                            lw.ffn_down_bias)) != 0)
 			return rc;
 		return 0;
 	}
@@ -7334,20 +7373,16 @@ private:
 	/* Bidirectional encoder (BERT / XLM-R / ModernBERT / EmbeddingGemma)  */
 	/* ------------------------------------------------------------------ */
 
-	void encode_layernorm(id<MTLComputeCommandEncoder> enc,
-			      id<MTLBuffer> x,
-			      id<MTLBuffer> w,
-			      id<MTLBuffer> b,
-			      id<MTLBuffer> out,
-			      uint32_t n_rows,
-			      uint32_t dim) const
+	void encode_layernorm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, id<MTLBuffer> w,
+	                      id<MTLBuffer> b, id<MTLBuffer> out, uint32_t n_rows,
+	                      uint32_t dim) const
 	{
 		if (n_rows == 0u || dim == 0u)
 			return;
 		MetalLayerNormParams p{};
-		p.n_rows   = n_rows;
-		p.dim      = dim;
-		p.eps      = cfg_.rms_eps;
+		p.n_rows = n_rows;
+		p.dim = dim;
+		p.eps = cfg_.rms_eps;
 		p.has_bias = (b != nil) ? 1u : 0u;
 
 		[enc setComputePipelineState:pso_layernorm_];
@@ -7359,16 +7394,12 @@ private:
 
 		const NSUInteger tg = (dim <= 128u) ? 128u : 256u;
 		[enc dispatchThreadgroups:MTLSizeMake(n_rows, 1u, 1u)
-		    threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
+			threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
 	}
 
 	/* Pre-sublayer norm: LayerNorm (ModernBERT) or RMSNorm (Gemma 3 / Qwen3-style). */
-	void encode_encoder_norm(id<MTLComputeCommandEncoder> enc,
-				 id<MTLBuffer> x,
-				 id<MTLBuffer> w,
-				 id<MTLBuffer> b,
-				 id<MTLBuffer> out,
-				 uint32_t n_rows) const
+	void encode_encoder_norm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, id<MTLBuffer> w,
+	                         id<MTLBuffer> b, id<MTLBuffer> out, uint32_t n_rows) const
 	{
 		if (cfg_.encoder.use_layer_norm)
 			encode_layernorm(enc, x, w, b, out, n_rows, cfg_.d_model);
@@ -7377,36 +7408,35 @@ private:
 	}
 
 	/* Adds the sublayer output (proj_buf_) into the residual stream per the checkpoint's norm placement. */
-	void encode_encoder_residual(id<MTLComputeCommandEncoder> enc,
-				     id<MTLBuffer> post_w,
-				     id<MTLBuffer> post_b,
-				     uint32_t n_tokens) const
+	void encode_encoder_residual(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> post_w,
+	                             id<MTLBuffer> post_b, uint32_t n_tokens) const
 	{
 		const uint32_t d = cfg_.d_model;
 		if (cfg_.encoder.post_norm) {
 			encode_add_residual(enc, hidden_buf_, proj_buf_, n_tokens * d);
-			encode_layernorm(enc, hidden_buf_, post_w, post_b, hidden_buf_, n_tokens, d);
+			encode_layernorm(enc, hidden_buf_, post_w, post_b, hidden_buf_, n_tokens,
+			                 d);
 			return;
 		}
 		if (cfg_.encoder.has_post_sublayer_norm)
-			encode_rmsnorm(enc, proj_buf_, 0u, post_w, proj_buf_, n_tokens, d, cfg_.rms_eps);
+			encode_rmsnorm(enc, proj_buf_, 0u, post_w, proj_buf_, n_tokens, d,
+			               cfg_.rms_eps);
 		encode_add_residual(enc, hidden_buf_, proj_buf_, n_tokens * d);
 	}
 
-	void encode_bidir_layer(id<MTLComputeCommandEncoder> enc,
-				const MetalLayerWeights &lw,
-				uint32_t layer,
-				uint32_t n_tokens) const
+	void encode_bidir_layer(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights &lw,
+	                        uint32_t layer, uint32_t n_tokens) const
 	{
-		const uint32_t nh   = cfg_.n_heads;
+		const uint32_t nh = cfg_.n_heads;
 		const uint32_t nkvh = cfg_.n_kv_heads;
-		const uint32_t hd   = cfg_.head_dim;
-		const bool     pre_norm = !cfg_.encoder.post_norm;
+		const uint32_t hd = cfg_.head_dim;
+		const bool pre_norm = !cfg_.encoder.post_norm;
 
 		/* Attention sublayer */
 		id<MTLBuffer> attn_in = hidden_buf_;
 		if (pre_norm && lw.attn_norm_w != nil) {
-			encode_encoder_norm(enc, hidden_buf_, lw.attn_norm_w, lw.attn_norm_b, x_norm_buf_, n_tokens);
+			encode_encoder_norm(enc, hidden_buf_, lw.attn_norm_w, lw.attn_norm_b,
+			                    x_norm_buf_, n_tokens);
 			attn_in = x_norm_buf_;
 		}
 
@@ -7415,30 +7445,36 @@ private:
 		encode_matmul(enc, attn_in, n_tokens, lw.attn_v, lw.attn_v_bias, v_buf_);
 
 		if (lw.attn_q_norm_w != nil)
-			encode_rmsnorm(enc, q_raw_buf_, 0u, lw.attn_q_norm_w, q_raw_buf_, n_tokens * nh, hd, cfg_.rms_eps);
+			encode_rmsnorm(enc, q_raw_buf_, 0u, lw.attn_q_norm_w, q_raw_buf_,
+			               n_tokens * nh, hd, cfg_.rms_eps);
 		if (lw.attn_k_norm_w != nil)
-			encode_rmsnorm(enc, k_buf_, 0u, lw.attn_k_norm_w, k_buf_, n_tokens * nkvh, hd, cfg_.rms_eps);
+			encode_rmsnorm(enc, k_buf_, 0u, lw.attn_k_norm_w, k_buf_, n_tokens * nkvh,
+			               hd, cfg_.rms_eps);
 
 		if (cfg_.encoder.use_rope) {
 			const uint32_t rdim = (cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : hd;
 			if (rdim >= 2u) {
-				const bool use_local = rope_uses_local_table(cfg_, layer) && rope_inv_freq_local_buf_ != nil;
-				id<MTLBuffer> rope_tbl = use_local ? rope_inv_freq_local_buf_ : rope_inv_freq_buf_;
-				const float   rope_ms  = use_local ? 1.0f : rope_mscale_;
-				encode_rope(enc, q_raw_buf_, n_tokens, nh, hd, rdim, 0u, nullptr, cfg_.rope_neox, rope_tbl, rope_ms);
-				encode_rope(enc, k_buf_, n_tokens, nkvh, hd, rdim, 0u, nullptr, cfg_.rope_neox, rope_tbl, rope_ms);
+				const bool use_local = rope_uses_local_table(cfg_, layer) &&
+				                       rope_inv_freq_local_buf_ != nil;
+				id<MTLBuffer> rope_tbl =
+					use_local ? rope_inv_freq_local_buf_ : rope_inv_freq_buf_;
+				const float rope_ms = use_local ? 1.0f : rope_mscale_;
+				encode_rope(enc, q_raw_buf_, n_tokens, nh, hd, rdim, 0u, nullptr,
+				            cfg_.rope_neox, rope_tbl, rope_ms);
+				encode_rope(enc, k_buf_, n_tokens, nkvh, hd, rdim, 0u, nullptr,
+				            cfg_.rope_neox, rope_tbl, rope_ms);
 			}
 		}
 
 		MetalBidirAttnParams ap{};
-		ap.n_tokens   = n_tokens;
-		ap.n_heads    = nh;
+		ap.n_tokens = n_tokens;
+		ap.n_heads = nh;
 		ap.n_kv_heads = nkvh;
-		ap.head_dim   = hd;
+		ap.head_dim = hd;
 		ap.swa_radius = encoder_swa_radius(cfg_, layer);
-		ap.scale      = (cfg_.encoder.attn_scale_override > 0.0f)
-					? cfg_.encoder.attn_scale_override
-					: (1.0f / std::sqrtf(static_cast<float>(hd)));
+		ap.scale = (cfg_.encoder.attn_scale_override > 0.0f)
+		                   ? cfg_.encoder.attn_scale_override
+		                   : (1.0f / std::sqrtf(static_cast<float>(hd)));
 		[enc setComputePipelineState:pso_bidir_attn_];
 		[enc setBuffer:q_raw_buf_ offset:0 atIndex:0];
 		[enc setBuffer:k_buf_ offset:0 atIndex:1];
@@ -7446,35 +7482,39 @@ private:
 		[enc setBuffer:attn_out_buf_ offset:0 atIndex:3];
 		[enc setBytes:&ap length:sizeof(ap) atIndex:4];
 		[enc dispatchThreadgroups:MTLSizeMake(nh, n_tokens, 1u)
-		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+			threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 
-		encode_matmul(enc, attn_out_buf_, n_tokens, lw.attn_output, lw.attn_output_bias, proj_buf_);
+		encode_matmul(enc, attn_out_buf_, n_tokens, lw.attn_output, lw.attn_output_bias,
+		              proj_buf_);
 		encode_encoder_residual(enc, lw.attn_post_norm_w, lw.attn_post_norm_b, n_tokens);
 
 		/* FFN sublayer */
 		id<MTLBuffer> ffn_in = hidden_buf_;
 		if (pre_norm && lw.ffn_norm_w != nil) {
-			encode_encoder_norm(enc, hidden_buf_, lw.ffn_norm_w, lw.ffn_norm_b, x_norm_buf_, n_tokens);
+			encode_encoder_norm(enc, hidden_buf_, lw.ffn_norm_w, lw.ffn_norm_b,
+			                    x_norm_buf_, n_tokens);
 			ffn_in = x_norm_buf_;
 		}
 
 		const FfnActivation act = cfg_.encoder.ffn_act;
 		const uint32_t act_mode = (act == FfnActivation::SwiGlu)
-						  ? 2u
-						  : ((act == FfnActivation::GeluTanh || act == FfnActivation::GeGluTanh)
-							     ? 1u
-							     : 0u);
+		                                  ? 2u
+		                                  : ((act == FfnActivation::GeluTanh ||
+		                                      act == FfnActivation::GeGluTanh)
+		                                             ? 1u
+		                                             : 0u);
 		const uint32_t d_ff = lw.ffn_down.K;
 		const uint32_t n_ff = n_tokens * d_ff;
 		id<MTLBuffer> act_buf = ffn_gate_buf_;
 
 		if (lw.has_ffn_gate_up) {
-			encode_matmul(enc, ffn_in, n_tokens, lw.ffn_gate_up, lw.ffn_gate_up_bias, enc_gu_buf_);
+			encode_matmul(enc, ffn_in, n_tokens, lw.ffn_gate_up, lw.ffn_gate_up_bias,
+			              enc_gu_buf_);
 			MetalGeGluParams gp{};
 			gp.n_rows = n_tokens;
-			gp.d_ff   = d_ff;
-			gp.mode   = act_mode;
-			gp.fused  = 1u;
+			gp.d_ff = d_ff;
+			gp.mode = act_mode;
+			gp.fused = 1u;
 			[enc setComputePipelineState:pso_geglu_];
 			[enc setBuffer:enc_gu_buf_ offset:0 atIndex:0];
 			[enc setBuffer:dummy_buf_ offset:0 atIndex:1];
@@ -7482,10 +7522,11 @@ private:
 			[enc setBytes:&gp length:sizeof(gp) atIndex:3];
 			dispatch_1d(enc, pso_geglu_, n_ff);
 		} else if (!lw.ffn_gate.valid()) {
-			encode_matmul(enc, ffn_in, n_tokens, lw.ffn_up, lw.ffn_up_bias, ffn_up_buf_);
+			encode_matmul(enc, ffn_in, n_tokens, lw.ffn_up, lw.ffn_up_bias,
+			              ffn_up_buf_);
 			MetalGeluParams gp{};
 			gp.count = n_ff;
-			gp.mode  = act_mode;
+			gp.mode = act_mode;
 			[enc setComputePipelineState:pso_gelu_];
 			[enc setBuffer:ffn_up_buf_ offset:0 atIndex:0];
 			[enc setBytes:&gp length:sizeof(gp) atIndex:1];
@@ -7493,7 +7534,8 @@ private:
 			act_buf = ffn_up_buf_;
 		} else {
 			encode_matmul(enc, ffn_in, n_tokens, lw.ffn_gate, nil, ffn_gate_buf_);
-			encode_matmul(enc, ffn_in, n_tokens, lw.ffn_up, lw.ffn_up_bias, ffn_up_buf_);
+			encode_matmul(enc, ffn_in, n_tokens, lw.ffn_up, lw.ffn_up_bias,
+			              ffn_up_buf_);
 			if (act == FfnActivation::SwiGlu) {
 				ElemParams ep{n_ff};
 				[enc setComputePipelineState:pso_swiglu_];
@@ -7505,9 +7547,9 @@ private:
 			} else {
 				MetalGeGluParams gp{};
 				gp.n_rows = n_tokens;
-				gp.d_ff   = d_ff;
-				gp.mode   = act_mode;
-				gp.fused  = 0u;
+				gp.d_ff = d_ff;
+				gp.mode = act_mode;
+				gp.fused = 0u;
 				[enc setComputePipelineState:pso_geglu_];
 				[enc setBuffer:ffn_gate_buf_ offset:0 atIndex:0];
 				[enc setBuffer:ffn_up_buf_ offset:0 atIndex:1];
@@ -7523,7 +7565,8 @@ private:
 
 	int run_bidir_layers_metal(uint32_t layer_start, uint32_t layer_end, uint32_t n_tokens)
 	{
-		if (layer_start < layer_start_ || layer_end > layer_end_ || layer_start > layer_end || n_tokens == 0u)
+		if (layer_start < layer_start_ || layer_end > layer_end_ ||
+		    layer_start > layer_end || n_tokens == 0u)
 			return -EINVAL;
 		if (scratch_tokens_ < n_tokens || hidden_buf_ == nil)
 			return -EINVAL;
@@ -9579,11 +9622,11 @@ private:
 	id<MTLComputePipelineState> pso_ple_add_res_      = nil;
 
 	id<MTLComputePipelineState> pso_scope_steer_      = nil;
-	id<MTLComputePipelineState> pso_layernorm_        = nil;
-	id<MTLComputePipelineState> pso_gelu_             = nil;
-	id<MTLComputePipelineState> pso_geglu_            = nil;
-	id<MTLComputePipelineState> pso_pos_type_embed_   = nil;
-	id<MTLComputePipelineState> pso_bidir_attn_       = nil;
+	id<MTLComputePipelineState> pso_layernorm_ = nil;
+	id<MTLComputePipelineState> pso_gelu_ = nil;
+	id<MTLComputePipelineState> pso_geglu_ = nil;
+	id<MTLComputePipelineState> pso_pos_type_embed_ = nil;
+	id<MTLComputePipelineState> pso_bidir_attn_ = nil;
 	id<MTLComputePipelineState> pso_rope_batched_     = nil;
 	id<MTLComputePipelineState> pso_conv1d_batched_   = nil;
 	id<MTLComputePipelineState> pso_deltanet_batched_ = nil;
@@ -9714,14 +9757,14 @@ private:
 	MetalWeight                    token_embd_;
 	MetalWeight                    lm_head_;
 	id<MTLBuffer>                  output_norm_w_ = nil;
-	id<MTLBuffer>                  output_norm_b_       = nil;
-	id<MTLBuffer>                  position_embd_buf_   = nil;
-	id<MTLBuffer>                  token_type_embd_buf_ = nil;
-	id<MTLBuffer>                  token_embd_norm_w_   = nil;
-	id<MTLBuffer>                  token_embd_norm_b_   = nil;
-	uint64_t                       position_embd_rows_  = 0u;
-	uint64_t                       token_type_rows_     = 0u;
-	bool                           enc_any_fused_gate_up_ = false;
+	id<MTLBuffer> output_norm_b_ = nil;
+	id<MTLBuffer> position_embd_buf_ = nil;
+	id<MTLBuffer> token_type_embd_buf_ = nil;
+	id<MTLBuffer> token_embd_norm_w_ = nil;
+	id<MTLBuffer> token_embd_norm_b_ = nil;
+	uint64_t position_embd_rows_ = 0u;
+	uint64_t token_type_rows_ = 0u;
+	bool enc_any_fused_gate_up_ = false;
 	MetalMhcWeights                hc_head_;
 	std::vector<MetalLayerWeights> layers_;
 	std::vector<MetalLayerState>   states_;
@@ -9734,7 +9777,7 @@ private:
 	size_t        qsa_scores_max_blk_  = 0u;
 	size_t        qsa_sel_max_blk_     = 0u;
 	id<MTLBuffer> token_ids_buf_       = nil;
-	id<MTLBuffer> token_type_ids_buf_  = nil;
+	id<MTLBuffer> token_type_ids_buf_ = nil;
 	id<MTLBuffer> hidden_buf_          = nil;
 	id<MTLBuffer> x_norm_buf_          = nil;
 	id<MTLBuffer> proj_buf_            = nil;
@@ -9759,7 +9802,7 @@ private:
 	id<MTLBuffer> dn_y_raw_buf_        = nil;
 	id<MTLBuffer> ffn_gate_buf_        = nil;
 	id<MTLBuffer> ffn_up_buf_          = nil;
-	id<MTLBuffer> enc_gu_buf_          = nil;
+	id<MTLBuffer> enc_gu_buf_ = nil;
 	id<MTLBuffer> moe_logits_buf_      = nil;
 	id<MTLBuffer> moe_exp_ids_buf_     = nil;
 	id<MTLBuffer> moe_exp_weights_buf_ = nil;

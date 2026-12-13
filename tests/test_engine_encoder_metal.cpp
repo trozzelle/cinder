@@ -30,16 +30,17 @@
 
 using namespace cinder;
 
-namespace {
+namespace
+{
 
 int g_failures = 0;
 
-#define CHECK(cond, msg)                                                                        \
-	do {                                                                                    \
-		if (!(cond)) {                                                                  \
-			std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
-			g_failures++;                                                           \
-		}                                                                               \
+#define CHECK(cond, msg)                                                                           \
+	do {                                                                                       \
+		if (!(cond)) {                                                                     \
+			std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));     \
+			g_failures++;                                                              \
+		}                                                                                  \
 	} while (0)
 
 struct ScopedTempDir {
@@ -72,9 +73,9 @@ bool write_text(const std::string &path, const std::string &body)
 /* Minimal deterministic F32 safetensors writer. */
 struct MiniSafetensorsWriter {
 	struct Entry {
-		std::string           name;
+		std::string name;
 		std::vector<uint64_t> shape;
-		std::vector<float>    vals;
+		std::vector<float> vals;
 	};
 	std::vector<Entry> entries;
 
@@ -83,13 +84,12 @@ struct MiniSafetensorsWriter {
 		uint64_t ne = 1u;
 		for (uint64_t d : shape)
 			ne *= d;
-		entries.push_back({name, shape, std::vector<float>(static_cast<size_t>(ne), value)});
+		entries.push_back(
+			{name, shape, std::vector<float>(static_cast<size_t>(ne), value)});
 	}
 
-	void add_det(const std::string &name,
-		     const std::vector<uint64_t> &shape,
-		     uint32_t seed,
-		     float scale = 0.1f)
+	void add_det(const std::string &name, const std::vector<uint64_t> &shape, uint32_t seed,
+	             float scale = 0.1f)
 	{
 		uint64_t ne = 1u;
 		for (uint64_t d : shape)
@@ -120,7 +120,8 @@ struct MiniSafetensorsWriter {
 					hdr += ",";
 				hdr += std::to_string(e.shape[j]);
 			}
-			hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nb) + "]}";
+			hdr += "],\"data_offsets\":[" + std::to_string(off) + "," +
+			       std::to_string(off + nb) + "]}";
 			off += nb;
 		}
 		hdr += "}";
@@ -132,13 +133,13 @@ struct MiniSafetensorsWriter {
 		f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
 		for (const Entry &e : entries) {
 			f.write(reinterpret_cast<const char *>(e.vals.data()),
-				static_cast<std::streamsize>(e.vals.size() * sizeof(float)));
+			        static_cast<std::streamsize>(e.vals.size() * sizeof(float)));
 		}
 		return static_cast<bool>(f);
 	}
 };
 
-constexpr uint32_t kVocab  = 64u;
+constexpr uint32_t kVocab = 64u;
 constexpr uint32_t kMaxPos = 256u;
 
 void write_bert_like_dir(const std::string &dir, bool is_roberta)
@@ -147,7 +148,8 @@ void write_bert_like_dir(const std::string &dir, bool is_roberta)
 	const std::string pfx = is_roberta ? "roberta." : "bert.";
 	std::string cfg = "{";
 	cfg += std::string("\"model_type\":\"") + (is_roberta ? "xlm-roberta" : "bert") + "\",";
-	cfg += std::string("\"architectures\":[\"") + (is_roberta ? "XLMRobertaModel" : "BertModel") + "\"],";
+	cfg += std::string("\"architectures\":[\"") +
+	       (is_roberta ? "XLMRobertaModel" : "BertModel") + "\"],";
 	cfg += "\"hidden_size\":64,\"num_hidden_layers\":2,\"num_attention_heads\":4,";
 	cfg += "\"intermediate_size\":128,\"vocab_size\":64,";
 	cfg += "\"max_position_embeddings\":" + std::to_string(kMaxPos) + ",";
@@ -167,21 +169,21 @@ void write_bert_like_dir(const std::string &dir, bool is_roberta)
 		const std::string lp = pfx + "encoder.layer." + std::to_string(l) + ".";
 		const uint32_t s = 200u + l * 30u;
 		w.add_det(lp + "attention.self.query.weight", {D, D}, s + 1u);
-		w.add_det(lp + "attention.self.query.bias",   {D},    s + 2u, 0.05f);
-		w.add_det(lp + "attention.self.key.weight",   {D, D}, s + 3u);
-		w.add_det(lp + "attention.self.key.bias",     {D},    s + 4u, 0.05f);
+		w.add_det(lp + "attention.self.query.bias", {D}, s + 2u, 0.05f);
+		w.add_det(lp + "attention.self.key.weight", {D, D}, s + 3u);
+		w.add_det(lp + "attention.self.key.bias", {D}, s + 4u, 0.05f);
 		w.add_det(lp + "attention.self.value.weight", {D, D}, s + 5u);
-		w.add_det(lp + "attention.self.value.bias",   {D},    s + 6u, 0.05f);
+		w.add_det(lp + "attention.self.value.bias", {D}, s + 6u, 0.05f);
 		w.add_det(lp + "attention.output.dense.weight", {D, D}, s + 7u);
-		w.add_det(lp + "attention.output.dense.bias",   {D},    s + 8u, 0.05f);
+		w.add_det(lp + "attention.output.dense.bias", {D}, s + 8u, 0.05f);
 		w.add_const(lp + "attention.output.LayerNorm.weight", {D}, 1.0f);
-		w.add_det(lp + "attention.output.LayerNorm.bias",   {D}, s + 9u, 0.05f);
+		w.add_det(lp + "attention.output.LayerNorm.bias", {D}, s + 9u, 0.05f);
 		w.add_det(lp + "intermediate.dense.weight", {F, D}, s + 10u);
-		w.add_det(lp + "intermediate.dense.bias",   {F},    s + 11u, 0.05f);
-		w.add_det(lp + "output.dense.weight",       {D, F}, s + 12u);
-		w.add_det(lp + "output.dense.bias",         {D},    s + 13u, 0.05f);
+		w.add_det(lp + "intermediate.dense.bias", {F}, s + 11u, 0.05f);
+		w.add_det(lp + "output.dense.weight", {D, F}, s + 12u);
+		w.add_det(lp + "output.dense.bias", {D}, s + 13u, 0.05f);
 		w.add_const(lp + "output.LayerNorm.weight", {D}, 1.0f);
-		w.add_det(lp + "output.LayerNorm.bias",     {D}, s + 14u, 0.05f);
+		w.add_det(lp + "output.LayerNorm.bias", {D}, s + 14u, 0.05f);
 	}
 	CHECK(w.write_file(dir + "/model.safetensors"), "write bert-like safetensors");
 }
@@ -189,26 +191,26 @@ void write_bert_like_dir(const std::string &dir, bool is_roberta)
 void write_modernbert_dir(const std::string &dir, const char *hidden_act = nullptr)
 {
 	const uint32_t D = 64u, F = 96u, L = 3u;
-	const std::string act_field = hidden_act
-					      ? (std::string("\t\t\"hidden_activation\": \"") + hidden_act + "\",\n")
-					      : std::string();
+	const std::string act_field =
+		hidden_act ? (std::string("\t\t\"hidden_activation\": \"") + hidden_act + "\",\n")
+			   : std::string();
 	const std::string cfg = "{\n"
-		"\t\t\"model_type\": \"modernbert\",\n"
-		"\t\t\"architectures\": [\"ModernBertModel\"],\n" +
-		act_field +
-		"\t\t\"hidden_size\": 64,\n"
-		"\t\t\"num_hidden_layers\": 3,\n"
-		"\t\t\"num_attention_heads\": 4,\n"
-		"\t\t\"intermediate_size\": 96,\n"
-		"\t\t\"vocab_size\": 64,\n"
-		"\t\t\"max_position_embeddings\": 256,\n"
-		"\t\t\"norm_eps\": 1e-5,\n"
-		"\t\t\"global_rope_theta\": 160000.0,\n"
-		"\t\t\"local_rope_theta\": 10000.0,\n"
-		"\t\t\"global_attn_every_n_layers\": 2,\n"
-		"\t\t\"local_attention\": 16,\n"
-		"\t\t\"classifier_pooling\": \"mean\"\n"
-		"\t}";
+	                        "\t\t\"model_type\": \"modernbert\",\n"
+	                        "\t\t\"architectures\": [\"ModernBertModel\"],\n" +
+	                        act_field +
+	                        "\t\t\"hidden_size\": 64,\n"
+	                        "\t\t\"num_hidden_layers\": 3,\n"
+	                        "\t\t\"num_attention_heads\": 4,\n"
+	                        "\t\t\"intermediate_size\": 96,\n"
+	                        "\t\t\"vocab_size\": 64,\n"
+	                        "\t\t\"max_position_embeddings\": 256,\n"
+	                        "\t\t\"norm_eps\": 1e-5,\n"
+	                        "\t\t\"global_rope_theta\": 160000.0,\n"
+	                        "\t\t\"local_rope_theta\": 10000.0,\n"
+	                        "\t\t\"global_attn_every_n_layers\": 2,\n"
+	                        "\t\t\"local_attention\": 16,\n"
+	                        "\t\t\"classifier_pooling\": \"mean\"\n"
+	                        "\t}";
 	CHECK(write_text(dir + "/config.json", cfg), "write modernbert config.json");
 
 	MiniSafetensorsWriter w;
@@ -220,17 +222,18 @@ void write_modernbert_dir(const std::string &dir, const char *hidden_act = nullp
 		if (l > 0u)
 			w.add_const(lp + "attn_norm.weight", {D}, 1.0f);
 		w.add_det(lp + "attn.Wqkv.weight", {3u * D, D}, s + 1u);
-		w.add_det(lp + "attn.Wo.weight",   {D, D},      s + 2u);
+		w.add_det(lp + "attn.Wo.weight", {D, D}, s + 2u);
 		w.add_const(lp + "mlp_norm.weight", {D}, 1.0f);
-		w.add_det(lp + "mlp.Wi.weight",    {2u * F, D}, s + 3u);
-		w.add_det(lp + "mlp.Wo.weight",    {D, F},      s + 4u);
+		w.add_det(lp + "mlp.Wi.weight", {2u * F, D}, s + 3u);
+		w.add_det(lp + "mlp.Wo.weight", {D, F}, s + 4u);
 	}
 	w.add_const("model.final_norm.weight", {D}, 1.0f);
 	CHECK(w.write_file(dir + "/model.safetensors"), "write modernbert safetensors");
 }
 
-void write_gemma_like_layers(MiniSafetensorsWriter &w, uint32_t D, uint32_t H, uint32_t KV, uint32_t HD,
-			     uint32_t F, uint32_t L, uint32_t seed_base, bool post_norms)
+void write_gemma_like_layers(MiniSafetensorsWriter &w, uint32_t D, uint32_t H, uint32_t KV,
+                             uint32_t HD, uint32_t F, uint32_t L, uint32_t seed_base,
+                             bool post_norms)
 {
 	for (uint32_t l = 0; l < L; l++) {
 		const std::string lp = "model.layers." + std::to_string(l) + ".";
@@ -241,14 +244,14 @@ void write_gemma_like_layers(MiniSafetensorsWriter &w, uint32_t D, uint32_t H, u
 			w.add_const(lp + "pre_feedforward_layernorm.weight", {D}, 0.03f);
 			w.add_const(lp + "post_feedforward_layernorm.weight", {D}, 0.02f);
 		}
-		w.add_det(lp + "self_attn.q_proj.weight", {H * HD, D},  s + 1u);
+		w.add_det(lp + "self_attn.q_proj.weight", {H * HD, D}, s + 1u);
 		w.add_det(lp + "self_attn.k_proj.weight", {KV * HD, D}, s + 2u);
 		w.add_det(lp + "self_attn.v_proj.weight", {KV * HD, D}, s + 3u);
-		w.add_det(lp + "self_attn.o_proj.weight", {D, H * HD},  s + 4u);
+		w.add_det(lp + "self_attn.o_proj.weight", {D, H * HD}, s + 4u);
 		w.add_const(lp + "self_attn.q_norm.weight", {HD}, post_norms ? 0.01f : 1.0f);
 		w.add_const(lp + "self_attn.k_norm.weight", {HD}, post_norms ? 0.01f : 1.0f);
 		w.add_det(lp + "mlp.gate_proj.weight", {F, D}, s + 5u);
-		w.add_det(lp + "mlp.up_proj.weight",   {F, D}, s + 6u);
+		w.add_det(lp + "mlp.up_proj.weight", {F, D}, s + 6u);
 		w.add_det(lp + "mlp.down_proj.weight", {D, F}, s + 7u);
 	}
 }
@@ -283,15 +286,18 @@ void write_embeddinggemma_dir(const std::string &dir)
 		{"idx": 2, "name": "2", "path": "2_Dense", "type": "sentence_transformers.models.Dense"},
 		{"idx": 3, "name": "3", "path": "3_Dense", "type": "sentence_transformers.models.Dense"},
 		{"idx": 4, "name": "4", "path": "4_Normalize", "type": "sentence_transformers.models.Normalize"}
-	])"), "write modules.json");
+	])"),
+	      "write modules.json");
 	CHECK(write_text(dir + "/1_Pooling/config.json",
-			 R"({"pooling_mode_mean_tokens": true, "pooling_mode_cls_token": false})"),
+	                 R"({"pooling_mode_mean_tokens": true, "pooling_mode_cls_token": false})"),
 	      "write 1_Pooling/config.json");
-	CHECK(write_text(dir + "/2_Dense/config.json",
-			 R"({"in_features": 64, "out_features": 48, "bias": false, "activation_function": "torch.nn.modules.linear.Identity"})"),
+	CHECK(write_text(
+		      dir + "/2_Dense/config.json",
+		      R"({"in_features": 64, "out_features": 48, "bias": false, "activation_function": "torch.nn.modules.linear.Identity"})"),
 	      "write 2_Dense/config.json");
-	CHECK(write_text(dir + "/3_Dense/config.json",
-			 R"({"in_features": 48, "out_features": 32, "bias": false, "activation_function": "torch.nn.modules.linear.Identity"})"),
+	CHECK(write_text(
+		      dir + "/3_Dense/config.json",
+		      R"({"in_features": 48, "out_features": 32, "bias": false, "activation_function": "torch.nn.modules.linear.Identity"})"),
 	      "write 3_Dense/config.json");
 	MiniSafetensorsWriter d2, d3;
 	d2.add_det("linear.weight", {48u, 64u}, 580u);
@@ -366,7 +372,7 @@ void write_headless_qwen3_dir(const std::string &dir)
 
 struct Parity {
 	double max_abs_diff = 0.0;
-	double cosine       = 1.0;
+	double cosine = 1.0;
 };
 
 Parity compare_rows(const std::vector<float> &a, const std::vector<float> &b)
@@ -388,29 +394,24 @@ Parity compare_rows(const std::vector<float> &a, const std::vector<float> &b)
 
 struct ModelRun {
 	const char *name;
-	bool        bidirectional;
-	bool        has_types;
+	bool bidirectional;
+	bool has_types;
 	/*
 	 * Hidden-state tolerance. Bidirectional encoders keep K / V in FP32 (1e-4). The causal headless trunk
 	 * stores K / V in the FP16 paged cache on both backends, so a last-bit difference in a pre-cache FP32
 	 * value can flip an FP16 rounding step (relative 2^-11) and moves a few outputs by a few 1e-4.
 	 */
-	double      tol;
+	double tol;
 };
 
-bool run_backend(ComputeBackend &be,
-		 const ModelRun &mr,
-		 const std::vector<int32_t> &tokens,
-		 const std::vector<int32_t> &types,
-		 uint32_t d_model,
-		 uint32_t n_layers,
-		 std::vector<float> &hidden,
-		 bool &lm_head_enotsup)
+bool run_backend(ComputeBackend &be, const ModelRun &mr, const std::vector<int32_t> &tokens,
+                 const std::vector<int32_t> &types, uint32_t d_model, uint32_t n_layers,
+                 std::vector<float> &hidden, bool &lm_head_enotsup)
 {
 	const uint32_t N = static_cast<uint32_t>(tokens.size());
 	be.reset_slot(0u);
 	int rc = mr.has_types ? be.embed_tokens_with_types(tokens.data(), types.data(), N)
-			      : be.embed_tokens(tokens.data(), N);
+	                      : be.embed_tokens(tokens.data(), N);
 	if (rc != 0) {
 		std::fprintf(stderr, "  %s: embed rc=%d\n", mr.name, rc);
 		return false;
@@ -440,7 +441,8 @@ void run_model(const ModelRun &mr, const std::string &dir)
 		return;
 	ModelConfig cfg{};
 	CHECK(st->parse_model_config(cfg, &err) == 0, err.c_str());
-	CHECK(cfg.is_bidirectional() == mr.bidirectional, "bidirectional flag matches the model family");
+	CHECK(cfg.is_bidirectional() == mr.bidirectional,
+	      "bidirectional flag matches the model family");
 
 	auto cpu = create_cpu_backend();
 	auto mtl = create_metal_backend(nullptr);
@@ -452,12 +454,14 @@ void run_model(const ModelRun &mr, const std::string &dir)
 
 	KvPoolConfig kpc{};
 	kpc.max_seq_len = cfg.max_seq_len;
-	kpc.max_slots   = 1u;
+	kpc.max_slots = 1u;
 	CHECK(cpu->alloc_state_paged(kpc) == 0, "cpu alloc_state_paged");
 	CHECK(mtl->alloc_state_paged(kpc) == 0, "metal alloc_state_paged");
 	if (mr.bidirectional) {
-		CHECK(cpu->kv_pool_stats().total_blocks == 0u, "cpu bidirectional model owns no KV blocks");
-		CHECK(mtl->kv_pool_stats().total_blocks == 0u, "metal bidirectional model owns no KV blocks");
+		CHECK(cpu->kv_pool_stats().total_blocks == 0u,
+		      "cpu bidirectional model owns no KV blocks");
+		CHECK(mtl->kv_pool_stats().total_blocks == 0u,
+		      "metal bidirectional model owns no KV blocks");
 	}
 
 	EncoderHeadWeights hw{};
@@ -471,35 +475,47 @@ void run_model(const ModelRun &mr, const std::string &dir)
 		for (uint32_t t = 0; t < N; t++) {
 			s = s * 1664525u + 1013904223u;
 			tokens[t] = static_cast<int32_t>(2u + ((s >> 10) % (kVocab - 2u)));
-			types[t]  = (t >= N / 2u && cfg.encoder.type_vocab_size > 1u) ? 1 : 0;
+			types[t] = (t >= N / 2u && cfg.encoder.type_vocab_size > 1u) ? 1 : 0;
 		}
 
 		std::vector<float> hc, hm;
 		bool cpu_enotsup = false, mtl_enotsup = false;
-		const bool ok_c = run_backend(*cpu, mr, tokens, types, cfg.d_model, cfg.n_layers, hc, cpu_enotsup);
-		const bool ok_m = run_backend(*mtl, mr, tokens, types, cfg.d_model, cfg.n_layers, hm, mtl_enotsup);
+		const bool ok_c = run_backend(*cpu, mr, tokens, types, cfg.d_model, cfg.n_layers,
+		                              hc, cpu_enotsup);
+		const bool ok_m = run_backend(*mtl, mr, tokens, types, cfg.d_model, cfg.n_layers,
+		                              hm, mtl_enotsup);
 		CHECK(ok_c && ok_m, "cpu and metal forward passes ran");
 		if (!ok_c || !ok_m)
 			continue;
-		CHECK(cpu_enotsup && mtl_enotsup, "final_norm_and_lm_head is -ENOTSUP without an LM head");
+		CHECK(cpu_enotsup && mtl_enotsup,
+		      "final_norm_and_lm_head is -ENOTSUP without an LM head");
 
 		const Parity p = compare_rows(hm, hc);
-		std::printf("[PARITY] %-22s N=%-3u max_abs_diff=%.3e cosine=%.8f\n",
-			    mr.name, N, p.max_abs_diff, p.cosine);
-		CHECK(p.max_abs_diff < mr.tol, "Metal hidden states match the CPU reference within the model tolerance");
-		CHECK(p.cosine > 0.9999, "Metal hidden states match the CPU reference (cosine > 0.9999)");
+		std::printf("[PARITY] %-22s N=%-3u max_abs_diff=%.3e cosine=%.8f\n", mr.name, N,
+		            p.max_abs_diff, p.cosine);
+		CHECK(p.max_abs_diff < mr.tol,
+		      "Metal hidden states match the CPU reference within the model tolerance");
+		CHECK(p.cosine > 0.9999,
+		      "Metal hidden states match the CPU reference (cosine > 0.9999)");
 
 		if (has_dense) {
 			std::vector<float> pc, pm, ec, em;
-			CHECK(encoder_pool_hidden(hc.data(), N, cfg.d_model, EmbedPoolMode::Mean, pc) == 0, "pool cpu");
-			CHECK(encoder_pool_hidden(hm.data(), N, cfg.d_model, EmbedPoolMode::Mean, pm) == 0, "pool metal");
+			CHECK(encoder_pool_hidden(hc.data(), N, cfg.d_model, EmbedPoolMode::Mean,
+			                          pc) == 0,
+			      "pool cpu");
+			CHECK(encoder_pool_hidden(hm.data(), N, cfg.d_model, EmbedPoolMode::Mean,
+			                          pm) == 0,
+			      "pool metal");
 			CHECK(encoder_apply_st_dense(hw, cfg, pc, ec, &err) == 0, err.c_str());
 			CHECK(encoder_apply_st_dense(hw, cfg, pm, em, &err) == 0, err.c_str());
 			const Parity ep = compare_rows(em, ec);
-			std::printf("[PARITY] %-22s N=%-3u dense-embedding max_abs_diff=%.3e cosine=%.8f\n",
-				    mr.name, N, ep.max_abs_diff, ep.cosine);
-			CHECK(ep.max_abs_diff < 1e-4, "ST Dense embedding matches the CPU reference");
-			CHECK(ep.cosine > 0.9999, "ST Dense embedding cosine matches the CPU reference");
+			std::printf("[PARITY] %-22s N=%-3u dense-embedding max_abs_diff=%.3e "
+			            "cosine=%.8f\n",
+			            mr.name, N, ep.max_abs_diff, ep.cosine);
+			CHECK(ep.max_abs_diff < 1e-4,
+			      "ST Dense embedding matches the CPU reference");
+			CHECK(ep.cosine > 0.9999,
+			      "ST Dense embedding cosine matches the CPU reference");
 		}
 	}
 }
@@ -509,13 +525,13 @@ void run_model(const ModelRun &mr, const std::string &dir)
 int main()
 {
 	ScopedTempDir td("parity");
-	const std::string bert       = td.path + "/bert";
-	const std::string xlmr       = td.path + "/xlmr";
-	const std::string mbert      = td.path + "/modernbert";
+	const std::string bert = td.path + "/bert";
+	const std::string xlmr = td.path + "/xlmr";
+	const std::string mbert = td.path + "/modernbert";
 	const std::string mbert_silu = td.path + "/modernbert_silu";
-	const std::string gemma      = td.path + "/embeddinggemma";
-	const std::string gemma256   = td.path + "/embeddinggemma_hd256";
-	const std::string qwen       = td.path + "/qwen3_embedding";
+	const std::string gemma = td.path + "/embeddinggemma";
+	const std::string gemma256 = td.path + "/embeddinggemma_hd256";
+	const std::string qwen = td.path + "/qwen3_embedding";
 	write_bert_like_dir(bert, false);
 	write_bert_like_dir(xlmr, true);
 	write_modernbert_dir(mbert);

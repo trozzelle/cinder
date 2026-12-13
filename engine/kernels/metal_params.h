@@ -1393,7 +1393,7 @@ struct MetalFitqMoeParams {
 struct MetalLayerNormParams {
 	cinder_u32 n_rows;
 	cinder_u32 dim;
-	float      eps;
+	float eps;
 	cinder_u32 has_bias; /* 1: out = (x - mean) * rstd * w + b; 0: no bias term */
 };
 
@@ -1407,14 +1407,15 @@ struct MetalGeluParams {
 struct MetalGeGluParams {
 	cinder_u32 n_rows;
 	cinder_u32 d_ff;
-	cinder_u32 mode;  /* 0: exact erf GELU, 1: tanh approximation, 2: SiLU */
-	cinder_u32 fused; /* 1: gate | up concatenated per row in the first buffer [n_rows, 2 * d_ff] */
+	cinder_u32 mode; /* 0: exact erf GELU, 1: tanh approximation, 2: SiLU */
+	cinder_u32
+		fused; /* 1: gate | up concatenated per row in the first buffer [n_rows, 2 * d_ff] */
 };
 
 struct MetalPosTypeEmbedParams {
 	cinder_u32 n_tokens;
 	cinder_u32 d_model;
-	float      embed_scale;
+	float embed_scale;
 	cinder_u32 pos_offset; /* first position-table row used by token 0 */
 	cinder_u32 has_pos;
 	cinder_u32 has_type;
@@ -1428,7 +1429,7 @@ struct MetalBidirAttnParams {
 	cinder_u32 n_kv_heads;
 	cinder_u32 head_dim;
 	cinder_u32 swa_radius; /* 0: full bidirectional; r > 0: keys q - r .. q + r */
-	float      scale;
+	float scale;
 	cinder_u32 pad0;
 	cinder_u32 pad1;
 };
@@ -1596,11 +1597,14 @@ static_assert(sizeof(MetalFitqEmbedParams) % 16u == 0u, "MetalFitqEmbedParams mu
 static_assert(sizeof(MetalFitqMatmulParams) % 16u == 0u, "MetalFitqMatmulParams must be 16-byte multiple");
 static_assert(sizeof(MetalFitqMoeRotateParams) % 16u == 0u, "MetalFitqMoeRotateParams must be 16-byte multiple");
 static_assert(sizeof(MetalFitqMoeParams) % 16u == 0u, "MetalFitqMoeParams must be 16-byte multiple");
-static_assert(sizeof(MetalLayerNormParams) % 16u == 0u, "MetalLayerNormParams must be 16-byte multiple");
+static_assert(sizeof(MetalLayerNormParams) % 16u == 0u,
+              "MetalLayerNormParams must be 16-byte multiple");
 static_assert(sizeof(MetalGeluParams) % 16u == 0u, "MetalGeluParams must be 16-byte multiple");
 static_assert(sizeof(MetalGeGluParams) % 16u == 0u, "MetalGeGluParams must be 16-byte multiple");
-static_assert(sizeof(MetalPosTypeEmbedParams) % 16u == 0u, "MetalPosTypeEmbedParams must be 16-byte multiple");
-static_assert(sizeof(MetalBidirAttnParams) % 16u == 0u, "MetalBidirAttnParams must be 16-byte multiple");
+static_assert(sizeof(MetalPosTypeEmbedParams) % 16u == 0u,
+              "MetalPosTypeEmbedParams must be 16-byte multiple");
+static_assert(sizeof(MetalBidirAttnParams) % 16u == 0u,
+              "MetalBidirAttnParams must be 16-byte multiple");
 #endif
 
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */
