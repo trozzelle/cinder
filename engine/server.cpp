@@ -2474,7 +2474,7 @@ void CinderServer::worker_loop()
 						std::lock_guard<std::mutex> jlk(job->mu);
 						job->prefill_queue.push_back(
 							{processed, total, cached,
-							 std::chrono::steady_clock::now()});
+						         std::chrono::steady_clock::now()});
 					}
 					job->cv.notify_all();
 				};
@@ -2952,7 +2952,7 @@ CinderServer::compose_thinking_constraint(const ThinkingPlan &plan, bool enable_
 		cfg.prompt_prefilled_think =
 			end >= n &&
 			std::equal(ids->open_ids.begin(), ids->open_ids.end(),
-			           prompt_ids.begin() + static_cast<ptrdiff_t>(end - n));
+		                   prompt_ids.begin() + static_cast<ptrdiff_t>(end - n));
 	}
 	return std::make_shared<ThinkingBudgetConstraint>(std::move(cfg), std::move(inner));
 }

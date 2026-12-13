@@ -8382,7 +8382,7 @@ void test_anthropic_2a_translation()
 	      "messages still requires max_tokens");
 	const JsonValue with_max =
 		parse_resp_json("HTTP/1.1 200 OK\r\n\r\n" +
-		                std::string(R"({"model":"m","max_tokens":9,)") + msgs + "}");
+	                        std::string(R"({"model":"m","max_tokens":9,)") + msgs + "}");
 	CHECK(parse_anthropic_count_tokens_request(with_max, p, err) == 0 && p.max_tokens == 9u,
 	      "count_tokens keeps a given max_tokens");
 	for (const char *bad :
@@ -8504,7 +8504,7 @@ void test_responses_2a_translation()
 	auto parse = [&](const std::string &extra) {
 		const JsonValue j =
 			parse_resp_json("HTTP/1.1 200 OK\r\n\r\n" +
-			                std::string(R"({"model":"m","input":"hi")") + extra + "}");
+		                        std::string(R"({"model":"m","input":"hi")") + extra + "}");
 		return parse_openai_responses_request(j, p, err);
 	};
 	CHECK(parse("") == 0 && p.reasoning_effort.empty() && p.samplers.min_p < 0.0f &&
@@ -8696,8 +8696,8 @@ void test_serve_thinking_budget_and_samplers(const fs::path &tmp_root)
 		      std::string("chat ") + c.extra + ": " + cr.substr(0u, 300u));
 		const std::string comp =
 			post_path(port, "/v1/completions",
-			          std::string(R"({"model":"m","prompt":"abc","max_tokens":4)") +
-			                  c.extra + "}");
+		                  std::string(R"({"model":"m","prompt":"abc","max_tokens":4)") +
+		                          c.extra + "}");
 		const bool chat_only = std::strstr(c.extra, "reasoning_effort") ||
 		                       std::strstr(c.extra, "thinking_token_budget");
 		if (!chat_only)
@@ -8714,7 +8714,7 @@ void test_serve_thinking_budget_and_samplers(const fs::path &tmp_root)
 	}
 	CHECK(openai_error_ok(
 		      post_path(port, "/v1/responses",
-		                R"({"model":"m","input":"hi","reasoning":{"effort":"extreme"}})"),
+	                        R"({"model":"m","input":"hi","reasoning":{"effort":"extreme"}})"),
 		      400, "invalid_request_error", "effort"),
 	      "responses: unknown effort");
 	for (const char *bad : {R"(,"min_p":2)", R"(,"repeat_penalty":0)", R"(,"min_p":"x")"}) {
@@ -8937,17 +8937,17 @@ void test_serve_keepalive_and_progress(const fs::path &q3_dir)
 		};
 		std::vector<Waiter> waiters = {
 			{"/v1/chat/completions",
-			 R"({"model":"m","messages":[{"role":"user","content":"abc"}],"max_tokens":3,"temperature":0,"stream":true})",
-			 ""},
+		         R"({"model":"m","messages":[{"role":"user","content":"abc"}],"max_tokens":3,"temperature":0,"stream":true})",
+		         ""},
 			{"/v1/completions",
-			 R"({"model":"m","prompt":"abc","max_tokens":3,"temperature":0,"stream":true})",
-			 ""},
+		         R"({"model":"m","prompt":"abc","max_tokens":3,"temperature":0,"stream":true})",
+		         ""},
 			{"/v1/responses",
-			 R"({"model":"m","input":"abc","max_output_tokens":3,"temperature":0,"stream":true})",
-			 ""},
+		         R"({"model":"m","input":"abc","max_output_tokens":3,"temperature":0,"stream":true})",
+		         ""},
 			{"/v1/messages",
-			 R"({"model":"m","max_tokens":3,"temperature":0,"messages":[{"role":"user","content":"abc"}],"stream":true})",
-			 ""},
+		         R"({"model":"m","max_tokens":3,"temperature":0,"messages":[{"role":"user","content":"abc"}],"stream":true})",
+		         ""},
 		};
 		std::vector<std::thread> ths;
 		for (Waiter &w : waiters)
@@ -8997,7 +8997,7 @@ void test_serve_keepalive_and_progress(const fs::path &q3_dir)
 		std::thread holder([&]() { (void)post_messages(port, hold_body); });
 		usleep(100 * 1000);
 		int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-		struct sockaddr_in sa{};
+		struct sockaddr_in sa = {};
 		sa.sin_family = AF_INET;
 		sa.sin_port = htons(port);
 		inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
