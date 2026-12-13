@@ -10861,8 +10861,7 @@ bool register_graph_signatures(void *mock)
 {
 	auto set_signature =
 		reinterpret_cast<int (*)(const char *, const char *)>(dlsym(mock, "mock_hip_set_signature"));
-	return set_signature != nullptr &&
-	       set_signature("rope_apply_ind", "ppuuuupfu") == 0 &&
+	return set_signature != nullptr && set_signature("rope_apply_ind", "ppuuuupfu") == 0 &&
 	       set_signature("kv_cache_write_paged_ind", "ppppppuuuuuuuuuu") == 0 &&
 	       set_signature("gqa_attention_paged_ind", "pppppppuuuuuuuuuufuu") == 0 &&
 	       set_signature("gqa_attention_paged_splitk_ind", "pppppppuuuuuuuuuufuu") == 0 &&
@@ -15053,22 +15052,23 @@ void test_hip_kv_recurrent_compression(const std::string &mock_lib_path,
 	std::printf("  [PASS] Tier 1D KV (7 formats) & live BF16 GDN/KDA recurrent state launch/snapshot checks\n");
 }
 
-
 /* -------------------------------------------------------------------------- */
 /* Generalized SWA ring storage + RoPE inverse-frequency tables               */
 /* -------------------------------------------------------------------------- */
 
-namespace swa_mock {
+namespace swa_mock
+{
 
 /* Kernel argument slots of the launch signatures registered by register_swa_signatures(). */
-constexpr int kKvWriteRing = 19, kAttnSliding = 22, kAttnRing = 23, kFlashSliding = 18, kFlashRing = 19;
+constexpr int kKvWriteRing = 19, kAttnSliding = 22, kAttnRing = 23, kFlashSliding = 18,
+	      kFlashRing = 19;
 constexpr int kKvWriteIndRing = 15, kAttnIndSliding = 18, kAttnIndRing = 19;
 constexpr int kRopeInvFreq = 6, kRopeMscale = 7, kRopeIndInvFreq = 6, kRopeIndMscale = 7;
 
 bool register_swa_signatures(void *mock)
 {
-	auto set_signature =
-		reinterpret_cast<int (*)(const char *, const char *)>(dlsym(mock, "mock_hip_set_signature"));
+	auto set_signature = reinterpret_cast<int (*)(const char *, const char *)>(
+		dlsym(mock, "mock_hip_set_signature"));
 	if (!set_signature || !register_graph_signatures(mock))
 		return false;
 	const auto sig = [](unsigned n_p, unsigned n_u, const char *tail = "") {
@@ -15091,7 +15091,7 @@ bool register_swa_signatures(void *mock)
 float arg_f32(unsigned long long bits)
 {
 	const uint32_t b = static_cast<uint32_t>(bits);
-	float          f;
+	float f;
 	std::memcpy(&f, &b, sizeof(f));
 	return f;
 }
@@ -15099,20 +15099,22 @@ float arg_f32(unsigned long long bits)
 /* A loaded two-layer Qwen3 checkpoint whose layer windows / RoPE parameters the caller chooses. */
 struct SwaFixture {
 	GraphDecodeFixture fx;
-	ModelConfig        cfg;
+	ModelConfig cfg;
 
-	bool open(const std::string &lib, const std::string &hsaco, uint32_t hd, uint32_t w0, uint32_t w1)
+	bool open(const std::string &lib, const std::string &hsaco, uint32_t hd, uint32_t w0,
+	          uint32_t w1)
 	{
-		fx.lib   = lib;
+		fx.lib = lib;
 		fx.hsaco = hsaco;
 		if (!fx.open(hd, 2u, 2u))
 			return false;
-		cfg                       = fx.cfg;
+		cfg = fx.cfg;
 		cfg.layer_sliding_windows = {w0, w1};
 		return true;
 	}
 
-	std::unique_ptr<ComputeBackend> backend(uint32_t max_seq, uint32_t slots, uint32_t chunk, int *rc_out = nullptr)
+	std::unique_ptr<ComputeBackend> backend(uint32_t max_seq, uint32_t slots, uint32_t chunk,
+	                                        int *rc_out = nullptr)
 	{
 		auto hip = create_hip_backend(fx.lib, fx.hsaco);
 		if (!hip)
@@ -15120,11 +15122,11 @@ struct SwaFixture {
 		int rc = hip->load_model(fx.gguf, cfg, 0u, cfg.n_layers, true, true);
 		if (rc == 0) {
 			KvPoolConfig pc{};
-			pc.max_seq_len    = max_seq;
-			pc.max_slots      = slots;
+			pc.max_seq_len = max_seq;
+			pc.max_slots = slots;
 			pc.kv_pool_tokens = max_seq * slots;
-			pc.prefill_chunk  = chunk;
-			rc                = hip->alloc_state_paged(pc);
+			pc.prefill_chunk = chunk;
+			rc = hip->alloc_state_paged(pc);
 		}
 		if (rc_out)
 			*rc_out = rc;
@@ -15134,7 +15136,7 @@ struct SwaFixture {
 	int prefill(ComputeBackend &hip, uint32_t slot, uint32_t pos, uint32_t n)
 	{
 		const std::vector<int32_t> toks(n, 2);
-		int                        rc = hip.embed_tokens(toks.data(), n);
+		int rc = hip.embed_tokens(toks.data(), n);
 		return rc != 0 ? rc : hip.run_layer_range_slot(0u, cfg.n_layers, slot, pos, n);
 	}
 };
@@ -15161,17 +15163,20 @@ std::vector<const mock_hip_alloc_record *> allocs_of_size(const mock_hip_state *
 }
 
 void test_ring_allocation_and_dispatch(const std::string &lib, const std::string &hsaco,
-				       mock_hip_state *(*get_state)(), void (*reset_state)())
+                                       mock_hip_state *(*get_state)(), void (*reset_state)())
 {
 	void *mock = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL);
 	CHECK(mock != nullptr);
 	CHECK(register_swa_signatures(mock));
 
-	constexpr uint32_t kHd = 64u, kNkvh = 2u, kW = 32u, kMaxSeq = 256u, kSlots = 2u, kChunk = 32u;
-	const uint32_t     ring      = KvBlockPool::swa_ring_blocks_for(kW, kMaxSeq, kChunk);
-	const size_t       row_bytes = kHd * sizeof(uint16_t);
-	const size_t       ring_bytes = static_cast<size_t>(kSlots) * ring * kNkvh * kKvBlockSize * row_bytes;
-	const size_t       full_bytes = static_cast<size_t>(kSlots) * (kMaxSeq / kKvBlockSize) * kNkvh * kKvBlockSize * row_bytes;
+	constexpr uint32_t kHd = 64u, kNkvh = 2u, kW = 32u, kMaxSeq = 256u, kSlots = 2u,
+			   kChunk = 32u;
+	const uint32_t ring = KvBlockPool::swa_ring_blocks_for(kW, kMaxSeq, kChunk);
+	const size_t row_bytes = kHd * sizeof(uint16_t);
+	const size_t ring_bytes =
+		static_cast<size_t>(kSlots) * ring * kNkvh * kKvBlockSize * row_bytes;
+	const size_t full_bytes = static_cast<size_t>(kSlots) * (kMaxSeq / kKvBlockSize) * kNkvh *
+	                          kKvBlockSize * row_bytes;
 	CHECK(ring > 0u && ring < kMaxSeq / kKvBlockSize);
 	CHECK(ring_bytes != full_bytes);
 
@@ -15180,10 +15185,10 @@ void test_ring_allocation_and_dispatch(const std::string &lib, const std::string
 		ScopedGraphEnv off("1");
 		reset_state();
 		mock_hip_state *s = get_state();
-		SwaFixture      sf;
+		SwaFixture sf;
 		CHECK(sf.open(lib, hsaco, kHd, kW, kW));
 		s->alloc_log_count = 0;
-		auto hip           = sf.backend(kMaxSeq, kSlots, kChunk);
+		auto hip = sf.backend(kMaxSeq, kSlots, kChunk);
 		CHECK(hip != nullptr);
 		CHECK_EQ(allocs_of_size(s, ring_bytes).size(), 4u); /* K + V of 2 layers */
 		CHECK_EQ(allocs_of_size(s, full_bytes).size(), 0u);
@@ -15239,7 +15244,7 @@ void test_ring_allocation_and_dispatch(const std::string &lib, const std::string
 			CHECK_EQ(r->args[kKvWriteRing], ring);
 
 		const std::vector<int32_t> two(2u, 3);
-		const BatchItem            items[2] = {{0u, 50u}, {1u, 90u}};
+		const BatchItem items[2] = {{0u, 50u}, {1u, 90u}};
 		CHECK(hip->embed_tokens(two.data(), 2u) == 0);
 		s->launch_log_count = 0;
 		CHECK(hip->run_layer_range_batched(0u, sf.cfg.n_layers, items, 2u) == 0);
@@ -15256,8 +15261,8 @@ void test_ring_allocation_and_dispatch(const std::string &lib, const std::string
 		s->launch_log_count = 0;
 		CHECK_EQ(sf.fx.decode(*hip, 0u, 200u), 0);
 		CHECK_EQ(launches_of(s, "gqa_attention_paged_splitk").size() +
-				 launches_of(s, "gqa_attention_paged_splitk_gqa").size(),
-			 0u);
+		                 launches_of(s, "gqa_attention_paged_splitk_gqa").size(),
+		         0u);
 		hip.reset();
 		CHECK_EQ(s->active_allocs, 0);
 	}
@@ -15267,10 +15272,10 @@ void test_ring_allocation_and_dispatch(const std::string &lib, const std::string
 		ScopedGraphEnv off("1");
 		reset_state();
 		mock_hip_state *s = get_state();
-		SwaFixture      sf;
+		SwaFixture sf;
 		CHECK(sf.open(lib, hsaco, kHd, kW, 0u));
 		s->alloc_log_count = 0;
-		auto hip           = sf.backend(kMaxSeq, kSlots, kChunk);
+		auto hip = sf.backend(kMaxSeq, kSlots, kChunk);
 		CHECK(hip != nullptr);
 		CHECK_EQ(allocs_of_size(s, ring_bytes).size(), 2u);
 		CHECK_EQ(allocs_of_size(s, full_bytes).size(), 2u);
@@ -15293,30 +15298,31 @@ void test_ring_allocation_and_dispatch(const std::string &lib, const std::string
 	}
 }
 
-void test_split_k_window(const std::string &lib, const std::string &hsaco, mock_hip_state *(*get_state)(),
-			 void (*reset_state)())
+void test_split_k_window(const std::string &lib, const std::string &hsaco,
+                         mock_hip_state *(*get_state)(), void (*reset_state)())
 {
 	void *mock = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL);
 	CHECK(mock != nullptr);
 	CHECK(register_swa_signatures(mock));
 	constexpr uint32_t kW = 700u, kMaxSeq = 1024u;
-	const uint32_t     ring = KvBlockPool::swa_ring_blocks_for(kW, kMaxSeq, 128u);
+	const uint32_t ring = KvBlockPool::swa_ring_blocks_for(kW, kMaxSeq, 128u);
 
 	/* The SWA layer splits over its (bounded) window, the full layer over the whole context. */
 	for (const bool graphs : {false, true}) {
 		ScopedGraphEnv env(graphs ? nullptr : "1");
 		reset_state();
 		mock_hip_state *s = get_state();
-		SwaFixture      sf;
+		SwaFixture sf;
 		CHECK(sf.open(lib, hsaco, 64u, kW, 0u));
 		auto hip = sf.backend(kMaxSeq, 1u, 128u);
 		CHECK(hip != nullptr);
-		s->launch_log_count     = 0;
+		s->launch_log_count = 0;
 		s->graph_node_log_count = 0;
 		CHECK_EQ(sf.fx.decode(*hip, 0u, 800u), 0);
 		const auto nodes = graphs ? graph_nodes(s) : host_launches(s);
-		const char *name = graphs ? "gqa_attention_paged_splitk_ind" : "gqa_attention_paged_splitk";
-		int         seen = 0;
+		const char *name =
+			graphs ? "gqa_attention_paged_splitk_ind" : "gqa_attention_paged_splitk";
+		int seen = 0;
 		for (const NodeView &n : nodes) {
 			if (n.name != name)
 				continue;
@@ -15337,19 +15343,19 @@ void test_split_k_window(const std::string &lib, const std::string &hsaco, mock_
 	}
 }
 
-void test_graph_ind_args(const std::string &lib, const std::string &hsaco, mock_hip_state *(*get_state)(),
-			 void (*reset_state)())
+void test_graph_ind_args(const std::string &lib, const std::string &hsaco,
+                         mock_hip_state *(*get_state)(), void (*reset_state)())
 {
 	void *mock = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL);
 	CHECK(mock != nullptr);
 	CHECK(register_swa_signatures(mock));
 	constexpr uint32_t kW = 32u, kMaxSeq = 256u, kChunk = 32u;
-	const uint32_t     ring = KvBlockPool::swa_ring_blocks_for(kW, kMaxSeq, kChunk);
+	const uint32_t ring = KvBlockPool::swa_ring_blocks_for(kW, kMaxSeq, kChunk);
 
 	ScopedGraphEnv on(nullptr);
 	reset_state();
 	mock_hip_state *s = get_state();
-	SwaFixture      sf;
+	SwaFixture sf;
 	CHECK(sf.open(lib, hsaco, 64u, kW, kW));
 	auto hip = sf.backend(kMaxSeq, 1u, kChunk);
 	CHECK(hip != nullptr);
@@ -15375,57 +15381,65 @@ void test_graph_ind_args(const std::string &lib, const std::string &hsaco, mock_
 	CHECK_EQ(s->active_allocs, 0);
 }
 
-void test_rope_tables(const std::string &lib, const std::string &hsaco, mock_hip_state *(*get_state)(),
-		      void (*reset_state)())
+void test_rope_tables(const std::string &lib, const std::string &hsaco,
+                      mock_hip_state *(*get_state)(), void (*reset_state)())
 {
 	void *mock = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL);
 	CHECK(mock != nullptr);
 	CHECK(register_swa_signatures(mock));
 
 	struct Case {
-		const char       *name;
+		const char *name;
 		RopeScalingParams scaling;
-		float             theta_local;
+		float theta_local;
 	};
 	RopeScalingParams none{};
 	RopeScalingParams linear{};
-	linear.type   = RopeScalingType::Linear;
+	linear.type = RopeScalingType::Linear;
 	linear.factor = 4.0f;
 	RopeScalingParams llama3{};
-	llama3.type             = RopeScalingType::Llama3;
-	llama3.factor           = 8.0f;
-	llama3.orig_ctx         = 64u;
-	llama3.low_freq_factor  = 1.0f;
+	llama3.type = RopeScalingType::Llama3;
+	llama3.factor = 8.0f;
+	llama3.orig_ctx = 64u;
+	llama3.low_freq_factor = 1.0f;
 	llama3.high_freq_factor = 4.0f;
 	RopeScalingParams yarn{};
-	yarn.type     = RopeScalingType::Yarn;
-	yarn.factor   = 4.0f;
+	yarn.type = RopeScalingType::Yarn;
+	yarn.factor = 4.0f;
 	yarn.orig_ctx = 64u;
-	yarn.mscale   = 1.0f;
-	const Case cases[] = {{"none", none, 0.0f}, {"linear", linear, 0.0f}, {"llama3", llama3, 0.0f},
-			      {"yarn", yarn, 0.0f},   {"yarn+local", yarn, 123.0f}};
+	yarn.mscale = 1.0f;
+	const Case cases[] = {{"none", none, 0.0f},
+	                      {"linear", linear, 0.0f},
+	                      {"llama3", llama3, 0.0f},
+	                      {"yarn", yarn, 0.0f},
+	                      {"yarn+local", yarn, 123.0f}};
 
 	for (const Case &c : cases) {
 		ScopedGraphEnv off("1");
 		reset_state();
 		mock_hip_state *s = get_state();
-		SwaFixture      sf;
+		SwaFixture sf;
 		CHECK(sf.open(lib, hsaco, 64u, 32u, 0u));
-		sf.cfg.rope_scaling    = c.scaling;
+		sf.cfg.rope_scaling = c.scaling;
 		sf.cfg.rope_theta_local = c.theta_local;
-		const uint32_t rdim    = (sf.cfg.rotary_dim > 0u) ? sf.cfg.rotary_dim : sf.cfg.head_dim;
+		const uint32_t rdim =
+			(sf.cfg.rotary_dim > 0u) ? sf.cfg.rotary_dim : sf.cfg.head_dim;
 
 		std::vector<float> global_tbl, local_tbl;
-		float              global_ms = 1.0f, local_ms = 1.0f;
-		CHECK(compute_rope_inv_freq(rdim, sf.cfg.rope_theta, c.scaling, global_tbl, global_ms) == 0);
+		float global_ms = 1.0f, local_ms = 1.0f;
+		CHECK(compute_rope_inv_freq(rdim, sf.cfg.rope_theta, c.scaling, global_tbl,
+		                            global_ms) == 0);
 		if (c.theta_local > 0.0f)
-			CHECK(compute_rope_inv_freq(rdim, c.theta_local, RopeScalingParams{}, local_tbl, local_ms) == 0);
+			CHECK(compute_rope_inv_freq(rdim, c.theta_local, RopeScalingParams{},
+			                            local_tbl, local_ms) == 0);
 
 		auto hip = sf.backend(256u, 2u, 32u);
 		CHECK(hip != nullptr);
 
-		auto check_launch = [&](const mock_hip_launch_record &r, const std::vector<float> &tbl, float ms) {
-			const float *dev = reinterpret_cast<const float *>(static_cast<uintptr_t>(r.args[kRopeInvFreq]));
+		auto check_launch = [&](const mock_hip_launch_record &r,
+		                        const std::vector<float> &tbl, float ms) {
+			const float *dev = reinterpret_cast<const float *>(
+				static_cast<uintptr_t>(r.args[kRopeInvFreq]));
 			CHECK(dev != nullptr);
 			if (!dev)
 				return;
@@ -15440,15 +15454,17 @@ void test_rope_tables(const std::string &lib, const std::string &hsaco, mock_hip
 		CHECK_EQ(ropes.size(), 4u);
 		if (ropes.size() == 4u) {
 			const bool local = c.theta_local > 0.0f;
-			check_launch(*ropes[0], local ? local_tbl : global_tbl, local ? local_ms : global_ms);
-			check_launch(*ropes[1], local ? local_tbl : global_tbl, local ? local_ms : global_ms);
+			check_launch(*ropes[0], local ? local_tbl : global_tbl,
+			             local ? local_ms : global_ms);
+			check_launch(*ropes[1], local ? local_tbl : global_tbl,
+			             local ? local_ms : global_ms);
 			check_launch(*ropes[2], global_tbl, global_ms);
 			check_launch(*ropes[3], global_tbl, global_ms);
 		}
 
 		/* Batched decode uses the same per-layer tables. */
 		const std::vector<int32_t> two(2u, 3);
-		const BatchItem            items[2] = {{0u, 3u}, {1u, 4u}};
+		const BatchItem items[2] = {{0u, 3u}, {1u, 4u}};
 		CHECK(hip->embed_tokens(two.data(), 2u) == 0);
 		s->launch_log_count = 0;
 		CHECK(hip->run_layer_range_batched(0u, sf.cfg.n_layers, items, 2u) == 0);
@@ -15456,8 +15472,10 @@ void test_rope_tables(const std::string &lib, const std::string &hsaco, mock_hip
 		CHECK_EQ(bropes.size(), 4u);
 		if (bropes.size() == 4u) {
 			const bool local = c.theta_local > 0.0f;
-			check_launch(*bropes[0], local ? local_tbl : global_tbl, local ? local_ms : global_ms);
-			check_launch(*bropes[1], local ? local_tbl : global_tbl, local ? local_ms : global_ms);
+			check_launch(*bropes[0], local ? local_tbl : global_tbl,
+			             local ? local_ms : global_ms);
+			check_launch(*bropes[1], local ? local_tbl : global_tbl,
+			             local ? local_ms : global_ms);
 			check_launch(*bropes[2], global_tbl, global_ms);
 			check_launch(*bropes[3], global_tbl, global_ms);
 		}
@@ -15470,13 +15488,14 @@ void test_rope_tables(const std::string &lib, const std::string &hsaco, mock_hip
 		ScopedGraphEnv on(nullptr);
 		reset_state();
 		mock_hip_state *s = get_state();
-		SwaFixture      sf;
+		SwaFixture sf;
 		CHECK(sf.open(lib, hsaco, 64u, 32u, 0u));
-		sf.cfg.rope_scaling     = linear;
+		sf.cfg.rope_scaling = linear;
 		sf.cfg.rope_theta_local = 77.0f;
-		const uint32_t     rdim = (sf.cfg.rotary_dim > 0u) ? sf.cfg.rotary_dim : sf.cfg.head_dim;
+		const uint32_t rdim =
+			(sf.cfg.rotary_dim > 0u) ? sf.cfg.rotary_dim : sf.cfg.head_dim;
 		std::vector<float> g, l;
-		float              gms = 1.0f, lms = 1.0f;
+		float gms = 1.0f, lms = 1.0f;
 		CHECK(compute_rope_inv_freq(rdim, sf.cfg.rope_theta, linear, g, gms) == 0);
 		CHECK(compute_rope_inv_freq(rdim, 77.0f, RopeScalingParams{}, l, lms) == 0);
 		auto hip = sf.backend(256u, 1u, 32u);
@@ -15488,8 +15507,10 @@ void test_rope_tables(const std::string &lib, const std::string &hsaco, mock_hip
 			if (n.name != "rope_apply_ind")
 				continue;
 			const std::vector<float> &want = (idx < 2) ? l : g;
-			const float *dev = reinterpret_cast<const float *>(static_cast<uintptr_t>(n.a[kRopeIndInvFreq]));
-			CHECK(dev != nullptr && std::memcmp(dev, want.data(), want.size() * sizeof(float)) == 0);
+			const float *dev = reinterpret_cast<const float *>(
+				static_cast<uintptr_t>(n.a[kRopeIndInvFreq]));
+			CHECK(dev != nullptr &&
+			      std::memcmp(dev, want.data(), want.size() * sizeof(float)) == 0);
 			CHECK(arg_f32(n.a[kRopeIndMscale]) == ((idx < 2) ? lms : gms));
 			idx++;
 		}
@@ -15500,32 +15521,37 @@ void test_rope_tables(const std::string &lib, const std::string &hsaco, mock_hip
 }
 
 /* Ring snapshot: positions of the window travel through ring-addressed DMA and land in another slot's ring. */
-void test_ring_snapshot(const std::string &lib, const std::string &hsaco, mock_hip_state *(*get_state)(),
-			void (*reset_state)())
+void test_ring_snapshot(const std::string &lib, const std::string &hsaco,
+                        mock_hip_state *(*get_state)(), void (*reset_state)())
 {
-	constexpr uint32_t kHd = 64u, kNkvh = 2u, kW = 32u, kMaxSeq = 256u, kSlots = 2u, kChunk = 32u, kSeq = 83u;
-	const uint32_t     ring       = KvBlockPool::swa_ring_blocks_for(kW, kMaxSeq, kChunk);
-	const size_t       row_bytes  = kHd * sizeof(uint16_t);
-	const size_t       ring_bytes = static_cast<size_t>(kSlots) * ring * kNkvh * kKvBlockSize * row_bytes;
-	const size_t       blk_bytes  = static_cast<size_t>(kNkvh) * kKvBlockSize * row_bytes;
+	constexpr uint32_t kHd = 64u, kNkvh = 2u, kW = 32u, kMaxSeq = 256u, kSlots = 2u,
+			   kChunk = 32u, kSeq = 83u;
+	const uint32_t ring = KvBlockPool::swa_ring_blocks_for(kW, kMaxSeq, kChunk);
+	const size_t row_bytes = kHd * sizeof(uint16_t);
+	const size_t ring_bytes =
+		static_cast<size_t>(kSlots) * ring * kNkvh * kKvBlockSize * row_bytes;
+	const size_t blk_bytes = static_cast<size_t>(kNkvh) * kKvBlockSize * row_bytes;
 
 	ScopedGraphEnv off("1");
 	reset_state();
 	mock_hip_state *s = get_state();
-	SwaFixture      sf;
+	SwaFixture sf;
 	CHECK(sf.open(lib, hsaco, kHd, kW, kW));
 	s->alloc_log_count = 0;
-	auto hip           = sf.backend(kMaxSeq, kSlots, kChunk);
+	auto hip = sf.backend(kMaxSeq, kSlots, kChunk);
 	CHECK(hip != nullptr);
 	const auto bufs = allocs_of_size(s, ring_bytes);
 	CHECK_EQ(bufs.size(), 4u);
 	if (bufs.size() != 4u)
 		return;
 
-	auto row_ptr = [&](const mock_hip_alloc_record *buf, uint32_t slot, uint32_t pos, uint32_t kvh) {
-		const size_t phys = static_cast<size_t>(slot) * ring + ((pos >> kKvBlockShift) % ring);
+	auto row_ptr = [&](const mock_hip_alloc_record *buf, uint32_t slot, uint32_t pos,
+	                   uint32_t kvh) {
+		const size_t phys =
+			static_cast<size_t>(slot) * ring + ((pos >> kKvBlockShift) % ring);
 		return static_cast<uint8_t *>(const_cast<void *>(buf->ptr)) + phys * blk_bytes +
-		       (static_cast<size_t>(kvh) * kKvBlockSize + (pos & (kKvBlockSize - 1u))) * row_bytes;
+		       (static_cast<size_t>(kvh) * kKvBlockSize + (pos & (kKvBlockSize - 1u))) *
+		               row_bytes;
 	};
 	auto pattern = [](uint32_t buf, uint32_t pos, uint32_t kvh, size_t j) {
 		return static_cast<uint8_t>(1u + ((buf * 131u + pos * 17u + kvh * 7u + j) % 251u));
@@ -15555,7 +15581,7 @@ void test_ring_snapshot(const std::string &lib, const std::string &hsaco, mock_h
 		for (uint32_t pos = kSeq - kW; pos < kSeq; pos++) {
 			for (uint32_t kvh = 0u; kvh < kNkvh; kvh++) {
 				const uint8_t *p = row_ptr(bufs[b], 1u, pos, kvh);
-				bool           ok = true;
+				bool ok = true;
 				for (size_t j = 0u; j < row_bytes; j++)
 					ok = ok && p[j] == pattern(b, pos, kvh, j);
 				CHECK(ok);
@@ -15568,8 +15594,8 @@ void test_ring_snapshot(const std::string &lib, const std::string &hsaco, mock_h
 
 } /* namespace swa_mock */
 
-void test_hip_swa_ring_and_rope(const std::string &lib, const std::string &hsaco, mock_hip_state *(*get_state)(),
-				void (*reset_state)())
+void test_hip_swa_ring_and_rope(const std::string &lib, const std::string &hsaco,
+                                mock_hip_state *(*get_state)(), void (*reset_state)())
 {
 	swa_mock::test_ring_allocation_and_dispatch(lib, hsaco, get_state, reset_state);
 	swa_mock::test_split_k_window(lib, hsaco, get_state, reset_state);
@@ -17471,28 +17497,33 @@ void run_tests(const std::string &mock_lib_path)
 		reset_state();
 		struct Unlink {
 			std::string path;
-			~Unlink() { ::unlink(path.c_str()); }
-		} pd_model{cinder::test_synth::write_cycle_model(7712u, 8u, /*with_mtp=*/false, "hip_mock_pd_err")};
+			~Unlink()
+			{
+				::unlink(path.c_str());
+			}
+		} pd_model{cinder::test_synth::write_cycle_model(7712u, 8u, /*with_mtp=*/false,
+		                                                 "hip_mock_pd_err")};
 		EngineOptions o{};
-		o.mode                 = ExecMode::PrefillDecode;
-		o.model_path           = pd_model.path;
-		o.prefill_gpu          = GpuChoice::Hip;
-		o.decode_gpu           = GpuChoice::Cpu;
-		o.hip_lib_path         = mock_lib_path;
-		o.hsaco_path           = elf_hsaco.path;
-		o.context_len          = 64u;
-		o.prefill_chunk        = 16u;
-		o.max_batch_size       = 4u;
-		o.prefix_cache_slots   = 0u;
+		o.mode = ExecMode::PrefillDecode;
+		o.model_path = pd_model.path;
+		o.prefill_gpu = GpuChoice::Hip;
+		o.decode_gpu = GpuChoice::Cpu;
+		o.hip_lib_path = mock_lib_path;
+		o.hsaco_path = elf_hsaco.path;
+		o.context_len = 64u;
+		o.prefill_chunk = 16u;
+		o.max_batch_size = 4u;
+		o.prefix_cache_slots = 0u;
 		o.pd_min_prompt_tokens = 0u;
-		o.force_staged         = true;
-		o.matmul_path          = MatmulPath::Scalar;
+		o.force_staged = true;
+		o.matmul_path = MatmulPath::Scalar;
 		std::string err;
 		DualGpuEngine eng;
 		CHECK(eng.init(o, &err) == 0);
 		std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8};
 		RunStats st_fail{};
-		get_state()->fail_launch_after = 0; /* force primary prefill worker kernel failure */
+		get_state()->fail_launch_after =
+			0; /* force primary prefill worker kernel failure */
 		int rc_fail = eng.generate(prompt, 4u, st_fail, nullptr, &err);
 		get_state()->fail_launch_after = -1;
 		CHECK(rc_fail != 0);
@@ -17511,30 +17542,34 @@ void run_tests(const std::string &mock_lib_path)
 		reset_state();
 		struct Unlink {
 			std::string path;
-			~Unlink() { ::unlink(path.c_str()); }
-		} pa_model{cinder::test_synth::write_cycle_model(7713u, 8u, /*with_mtp=*/false, "hip_mock_pa_sizing")};
+			~Unlink()
+			{
+				::unlink(path.c_str());
+			}
+		} pa_model{cinder::test_synth::write_cycle_model(7713u, 8u, /*with_mtp=*/false,
+		                                                 "hip_mock_pa_sizing")};
 
 		/*
 		 * 22a. Auto-chunk scales above 128 on PrefillAccel(Hip+Cpu) with K=1 (out of 2 layers)
 		 * and post-load grouped-MoE clamp runs after primary_->load_model().
 		 */
 		EngineOptions o{};
-		o.mode                   = ExecMode::PrefillAccel;
-		o.model_path             = pa_model.path;
-		o.prefill_gpu            = GpuChoice::Hip;
-		o.decode_gpu             = GpuChoice::Cpu;
-		o.hip_lib_path           = mock_lib_path;
-		o.hsaco_path             = elf_hsaco.path;
-		o.context_len            = 64u;
-		o.prefill_chunk          = kDefaultPrefillChunk;
+		o.mode = ExecMode::PrefillAccel;
+		o.model_path = pa_model.path;
+		o.prefill_gpu = GpuChoice::Hip;
+		o.decode_gpu = GpuChoice::Cpu;
+		o.hip_lib_path = mock_lib_path;
+		o.hsaco_path = elf_hsaco.path;
+		o.context_len = 64u;
+		o.prefill_chunk = kDefaultPrefillChunk;
 		o.prefill_chunk_explicit = false;
-		o.split_layer            = 1u;
-		o.max_batch_size         = 2u;
-		o.prefix_cache_slots     = 0u;
-		o.pd_min_prompt_tokens   = 0u;
-		o.force_staged           = true;
-		o.matmul_path            = MatmulPath::Auto;
-		o.hip_vram_budget_gb     = 2.0f;
+		o.split_layer = 1u;
+		o.max_batch_size = 2u;
+		o.prefix_cache_slots = 0u;
+		o.pd_min_prompt_tokens = 0u;
+		o.force_staged = true;
+		o.matmul_path = MatmulPath::Auto;
+		o.hip_vram_budget_gb = 2.0f;
 		std::string err;
 		DualGpuEngine eng;
 		CHECK(eng.init(o, &err) == 0);
@@ -17544,9 +17579,9 @@ void run_tests(const std::string &mock_lib_path)
 		 * side already exhausts the shared HIP VRAM budget (16M KV tokens * 64 B/tok = 1 GiB > 0.9 GB).
 		 */
 		EngineOptions tight = o;
-		tight.decode_gpu         = GpuChoice::Hip;
-		tight.split_layer        = 0u;
-		tight.kv_pool_tokens     = 16000000u;
+		tight.decode_gpu = GpuChoice::Hip;
+		tight.split_layer = 0u;
+		tight.kv_pool_tokens = 16000000u;
 		tight.hip_vram_budget_gb = 1.0f;
 		err.clear();
 		DualGpuEngine eng_tight;

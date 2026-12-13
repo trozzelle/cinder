@@ -1628,7 +1628,7 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	} else if (out.arch_name == "deepseek2") {
 		out.arch = ArchKind::DeepSeekMla;
 	} else if (out.arch_name == "mistral3" || out.arch_name == "ministral" ||
-		   out.arch_name == "ministral3") {
+	           out.arch_name == "ministral3") {
 		out.arch = ArchKind::Mistral;
 	} else if (out.arch_name == "bert") {
 		out.arch = ArchKind::Bert;
@@ -2270,7 +2270,9 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		std::vector<uint32_t> swa_arr;
 		if (get_u32_array(p + "attention.sliding_window", swa_arr)) {
 			if (swa_arr.size() != out.n_layers) {
-				set_err(err, "'" + p + "attention.sliding_window' array length must match block_count");
+				set_err(err, "'" + p +
+				                     "attention.sliding_window' array length must "
+				                     "match block_count");
 				return -EINVAL;
 			}
 			out.layer_sliding_windows = std::move(swa_arr);
@@ -2287,7 +2289,9 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			uint32_t period = 0u;
 			if (get_u32_array(p + "attention.sliding_window_pattern", pat)) {
 				if (pat.size() != out.n_layers) {
-					set_err(err, "'" + p + "attention.sliding_window_pattern' array length must match block_count");
+					set_err(err, "'" + p +
+					                     "attention.sliding_window_pattern' "
+					                     "array length must match block_count");
 					return -EINVAL;
 				}
 				out.layer_sliding_windows.resize(out.n_layers, 0u);
@@ -2321,7 +2325,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 
 		/* Generalized RoPE scaling (Linear / Llama 3 / YaRN) */
 		std::string rs_type;
-		if (get_string(p + "rope.scaling.type", rs_type) && !rs_type.empty() && rs_type != "none") {
+		if (get_string(p + "rope.scaling.type", rs_type) && !rs_type.empty() &&
+		    rs_type != "none") {
 			if (rs_type == "linear") {
 				out.rope_scaling.type = RopeScalingType::Linear;
 			} else if (rs_type == "yarn") {
@@ -2329,25 +2334,31 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			} else if (rs_type == "llama3") {
 				out.rope_scaling.type = RopeScalingType::Llama3;
 			} else {
-				set_err(err, "unsupported '" + p + "rope.scaling.type' '" + rs_type + "'");
+				set_err(err, "unsupported '" + p + "rope.scaling.type' '" +
+				                     rs_type + "'");
 				return -ENOTSUP;
 			}
 			get_f32(p + "rope.scaling.factor", out.rope_scaling.factor);
-			get_u32(p + "rope.scaling.original_context_length", out.rope_scaling.orig_ctx);
+			get_u32(p + "rope.scaling.original_context_length",
+			        out.rope_scaling.orig_ctx);
 			get_f32(p + "rope.scaling.yarn_beta_fast", out.rope_scaling.beta_fast);
 			get_f32(p + "rope.scaling.yarn_beta_slow", out.rope_scaling.beta_slow);
 			float yarn_log_mul = 0.0f;
-			if (get_f32(p + "rope.scaling.yarn_log_multiplier", yarn_log_mul) && yarn_log_mul > 0.0f)
+			if (get_f32(p + "rope.scaling.yarn_log_multiplier", yarn_log_mul) &&
+			    yarn_log_mul > 0.0f)
 				out.rope_scaling.mscale_all_dim = yarn_log_mul;
 			get_f32(p + "rope.scaling.attn_factor", out.rope_scaling.attention_factor);
-			get_f32(p + "rope.scaling.low_freq_factor", out.rope_scaling.low_freq_factor);
-			get_f32(p + "rope.scaling.high_freq_factor", out.rope_scaling.high_freq_factor);
+			get_f32(p + "rope.scaling.low_freq_factor",
+			        out.rope_scaling.low_freq_factor);
+			get_f32(p + "rope.scaling.high_freq_factor",
+			        out.rope_scaling.high_freq_factor);
 
 			const uint32_t rdim = (out.rotary_dim > 0u) ? out.rotary_dim : out.head_dim;
 			std::vector<float> tmp_inv;
 			float tmp_ms = 1.0f;
 			if (rdim >= 2u &&
-			    compute_rope_inv_freq(rdim, out.rope_theta, out.rope_scaling, tmp_inv, tmp_ms) != 0) {
+			    compute_rope_inv_freq(rdim, out.rope_theta, out.rope_scaling, tmp_inv,
+			                          tmp_ms) != 0) {
 				set_err(err, "invalid '" + p + "rope.scaling.*' parameters");
 				return -EINVAL;
 			}
@@ -2355,7 +2366,7 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		float temp_scale = 0.0f;
 		if (get_f32(p + "attention.temperature_scale", temp_scale) && temp_scale != 0.0f) {
 			set_err(err, "position-dependent attention temperature scaling ('" + p +
-				     "attention.temperature_scale') is not yet supported");
+			                     "attention.temperature_scale') is not yet supported");
 			return -ENOTSUP;
 		}
 	}

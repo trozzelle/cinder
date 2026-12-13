@@ -1026,37 +1026,48 @@ void test_cpu_prefill_decode_multislot_export_import()
 	CHECK(shared.init(256u * 1024u), "init shared transfer buf");
 
 	const KvCacheType kv_types[] = {
-		KvCacheType::F16, KvCacheType::BF16, KvCacheType::F8_E4M3,
-		KvCacheType::Q8_0, KvCacheType::Q4_0, KvCacheType::TQ4, KvCacheType::TQ3,
+		KvCacheType::F16,  KvCacheType::BF16, KvCacheType::F8_E4M3, KvCacheType::Q8_0,
+		KvCacheType::Q4_0, KvCacheType::TQ4,  KvCacheType::TQ3,
 	};
 
 	for (KvCacheType kt : kv_types) {
 		auto prod = create_cpu_backend();
 		auto cons = create_cpu_backend();
 		CHECK(prod->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
-		      cons->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0,
+		              cons->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0,
 		      "load multislot prod/cons backends");
-		const KvPoolConfig pcfg{64u, 1u, 64u, kt, kt,
-					RecurrentStateFormat::Bf16, RecurrentStateFormat::Q8_0};
-		const KvPoolConfig ccfg{64u, 4u, 256u, kt, kt,
-					RecurrentStateFormat::Bf16, RecurrentStateFormat::Q8_0};
+		const KvPoolConfig pcfg{64u,
+		                        1u,
+		                        64u,
+		                        kt,
+		                        kt,
+		                        RecurrentStateFormat::Bf16,
+		                        RecurrentStateFormat::Q8_0};
+		const KvPoolConfig ccfg{64u,
+		                        4u,
+		                        256u,
+		                        kt,
+		                        kt,
+		                        RecurrentStateFormat::Bf16,
+		                        RecurrentStateFormat::Q8_0};
 		CHECK(prod->alloc_state_paged(pcfg) == 0 && cons->alloc_state_paged(ccfg) == 0,
 		      "alloc multislot prod/cons paged");
 
 		/* Populate consumer slot 1 with an unrelated sequence and capture its reference next-token logits */
 		auto ref_s1 = create_cpu_backend();
 		CHECK(ref_s1->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
-		      ref_s1->alloc_state_paged(pcfg) == 0, "init ref_s1");
+		              ref_s1->alloc_state_paged(pcfg) == 0,
+		      "init ref_s1");
 		CHECK(cons->embed_tokens(slot1_prompt.data(), 6u) == 0 &&
-		      cons->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 6u) == 0,
+		              cons->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 6u) == 0,
 		      "prefill consumer slot 1");
 		CHECK(ref_s1->embed_tokens(slot1_prompt.data(), 6u) == 0 &&
-		      ref_s1->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 6u) == 0,
+		              ref_s1->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 6u) == 0,
 		      "prefill ref_s1");
 
 		/* Prefill prompt on producer slot 0 */
 		CHECK(prod->embed_tokens(prompt.data(), 22u) == 0 &&
-		      prod->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 22u) == 0,
+		              prod->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 22u) == 0,
 		      "prefill prod slot 0");
 
 		/* Stream producer slot 0 -> consumer slot 2 across all layers */
@@ -1076,11 +1087,13 @@ void test_cpu_prefill_decode_multislot_export_import()
 		const int32_t dec_tok = 11;
 		std::vector<float> lg_p(cfg.vocab_size), lg_c2(cfg.vocab_size);
 		CHECK(prod->embed_tokens(&dec_tok, 1u) == 0 &&
-		      prod->run_layer_range_slot(0u, cfg.n_layers, 0u, 22u, 1u) == 0 &&
-		      prod->final_norm_and_lm_head(1u, true, lg_p.data()) == 0, "prod decode");
+		              prod->run_layer_range_slot(0u, cfg.n_layers, 0u, 22u, 1u) == 0 &&
+		              prod->final_norm_and_lm_head(1u, true, lg_p.data()) == 0,
+		      "prod decode");
 		CHECK(cons->embed_tokens(&dec_tok, 1u) == 0 &&
-		      cons->run_layer_range_slot(0u, cfg.n_layers, 2u, 22u, 1u) == 0 &&
-		      cons->final_norm_and_lm_head(1u, true, lg_c2.data()) == 0, "cons slot 2 decode");
+		              cons->run_layer_range_slot(0u, cfg.n_layers, 2u, 22u, 1u) == 0 &&
+		              cons->final_norm_and_lm_head(1u, true, lg_c2.data()) == 0,
+		      "cons slot 2 decode");
 		CHECK(max_abs_diff(lg_p, lg_c2) == 0.0f,
 		      "slot0->slot2 export/import decode bit-exact across KV/recurrent types");
 
@@ -1088,15 +1101,19 @@ void test_cpu_prefill_decode_multislot_export_import()
 		const int32_t s1_tok = 15;
 		std::vector<float> lg_s1(cfg.vocab_size), lg_ref1(cfg.vocab_size);
 		CHECK(cons->embed_tokens(&s1_tok, 1u) == 0 &&
-		      cons->run_layer_range_slot(0u, cfg.n_layers, 1u, 6u, 1u) == 0 &&
-		      cons->final_norm_and_lm_head(1u, true, lg_s1.data()) == 0, "cons slot 1 decode");
+		              cons->run_layer_range_slot(0u, cfg.n_layers, 1u, 6u, 1u) == 0 &&
+		              cons->final_norm_and_lm_head(1u, true, lg_s1.data()) == 0,
+		      "cons slot 1 decode");
 		CHECK(ref_s1->embed_tokens(&s1_tok, 1u) == 0 &&
-		      ref_s1->run_layer_range_slot(0u, cfg.n_layers, 0u, 6u, 1u) == 0 &&
-		      ref_s1->final_norm_and_lm_head(1u, true, lg_ref1.data()) == 0, "ref_s1 decode");
-		CHECK(max_abs_diff(lg_s1, lg_ref1) == 0.0f, "consumer slot 1 undisturbed by slot 2 import");
+		              ref_s1->run_layer_range_slot(0u, cfg.n_layers, 0u, 6u, 1u) == 0 &&
+		              ref_s1->final_norm_and_lm_head(1u, true, lg_ref1.data()) == 0,
+		      "ref_s1 decode");
+		CHECK(max_abs_diff(lg_s1, lg_ref1) == 0.0f,
+		      "consumer slot 1 undisturbed by slot 2 import");
 	}
 
-	std::printf("[PASS] test_cpu_prefill_decode_multislot_export_import (7 KV types + BF16/Q8_0 recurrent)\n");
+	std::printf("[PASS] test_cpu_prefill_decode_multislot_export_import (7 KV types + "
+	            "BF16/Q8_0 recurrent)\n");
 }
 
 void test_state_snapshot_prefix_slice_restore()
@@ -1115,29 +1132,36 @@ void test_state_snapshot_prefix_slice_restore()
 		prompt[i] = static_cast<int32_t>(3u + (i * 7u) % (cfg.vocab_size - 4u));
 	const int32_t next_tok = 10;
 
-	const RecurrentStateFormat cached_fmts[2] = {RecurrentStateFormat::Fp32, RecurrentStateFormat::Q8_0};
+	const RecurrentStateFormat cached_fmts[2] = {RecurrentStateFormat::Fp32,
+	                                             RecurrentStateFormat::Q8_0};
 	for (RecurrentStateFormat cfmt : cached_fmts) {
 		auto full_be = create_cpu_backend();
 		auto part_be = create_cpu_backend();
 		auto tail_be = create_cpu_backend();
 		CHECK(full_be->load_model(gguf, cfg, 0u, 2u, true, true) == 0 &&
-		      part_be->load_model(gguf, cfg, 0u, 1u, true, false) == 0 &&
-		      tail_be->load_model(gguf, cfg, 1u, 2u, false, true) == 0,
+		              part_be->load_model(gguf, cfg, 0u, 1u, true, false) == 0 &&
+		              tail_be->load_model(gguf, cfg, 1u, 2u, false, true) == 0,
 		      "load full / prefix / tail backends");
 
-		const KvPoolConfig kv_cfg{64u, 2u, 128u, KvCacheType::Q8_0, KvCacheType::Q8_0,
-					  RecurrentStateFormat::Fp32, cfmt};
+		const KvPoolConfig kv_cfg{64u,
+		                          2u,
+		                          128u,
+		                          KvCacheType::Q8_0,
+		                          KvCacheType::Q8_0,
+		                          RecurrentStateFormat::Fp32,
+		                          cfmt};
 		CHECK(full_be->alloc_state_paged(kv_cfg) == 0 &&
-		      part_be->alloc_state_paged(kv_cfg) == 0 &&
-		      tail_be->alloc_state_paged(kv_cfg) == 0,
+		              part_be->alloc_state_paged(kv_cfg) == 0 &&
+		              tail_be->alloc_state_paged(kv_cfg) == 0,
 		      "alloc full / prefix / tail paged");
 
 		CHECK(full_be->embed_tokens(prompt.data(), 20u) == 0 &&
-		      full_be->run_layer_range_slot(0u, 2u, 0u, 0u, 20u) == 0,
+		              full_be->run_layer_range_slot(0u, 2u, 0u, 0u, 20u) == 0,
 		      "prefill full_be");
 
 		StateSnapshot full_snap;
-		CHECK(full_be->capture_state_snapshot_slot(0u, 20u, 0u, full_snap) == 0, "capture full_snap");
+		CHECK(full_be->capture_state_snapshot_slot(0u, 20u, 0u, full_snap) == 0,
+		      "capture full_snap");
 
 		/* Simulate cross-backend snapshot captured on Metal (kSnapMagicMetal) */
 		StateSnapshot xbe_snap = full_snap;
@@ -1153,23 +1177,26 @@ void test_state_snapshot_prefix_slice_restore()
 		/* Full [0, 2) backend also restores directly from cross-backend snapshot */
 		auto full_peer = create_cpu_backend();
 		CHECK(full_peer->load_model(gguf, cfg, 0u, 2u, true, true) == 0 &&
-		      full_peer->alloc_state_paged(kv_cfg) == 0, "init full_peer");
+		              full_peer->alloc_state_paged(kv_cfg) == 0,
+		      "init full_peer");
 		CHECK(full_peer->restore_state_snapshot_prefix_slot(1u, xbe_snap, 20u, 0u) == 0,
 		      "restore_state_snapshot_prefix_slot [0, 2) into slot 1");
 
 		/* Compare next-token logits: full_be (restored cleanly) vs full_peer slot 1 */
 		auto full_ref = create_cpu_backend();
 		CHECK(full_ref->load_model(gguf, cfg, 0u, 2u, true, true) == 0 &&
-		      full_ref->alloc_state_paged(kv_cfg) == 0 &&
-		      full_ref->restore_state_snapshot_slot(0u, full_snap, 20u, 0u) == 0,
+		              full_ref->alloc_state_paged(kv_cfg) == 0 &&
+		              full_ref->restore_state_snapshot_slot(0u, full_snap, 20u, 0u) == 0,
 		      "full_ref exact restore");
 		std::vector<float> lg_ref(cfg.vocab_size), lg_peer(cfg.vocab_size);
 		CHECK(full_ref->embed_tokens(&next_tok, 1u) == 0 &&
-		      full_ref->run_layer_range_slot(0u, 2u, 0u, 20u, 1u) == 0 &&
-		      full_ref->final_norm_and_lm_head(1u, true, lg_ref.data()) == 0, "full_ref step");
+		              full_ref->run_layer_range_slot(0u, 2u, 0u, 20u, 1u) == 0 &&
+		              full_ref->final_norm_and_lm_head(1u, true, lg_ref.data()) == 0,
+		      "full_ref step");
 		CHECK(full_peer->embed_tokens(&next_tok, 1u) == 0 &&
-		      full_peer->run_layer_range_slot(0u, 2u, 1u, 20u, 1u) == 0 &&
-		      full_peer->final_norm_and_lm_head(1u, true, lg_peer.data()) == 0, "full_peer step");
+		              full_peer->run_layer_range_slot(0u, 2u, 1u, 20u, 1u) == 0 &&
+		              full_peer->final_norm_and_lm_head(1u, true, lg_peer.data()) == 0,
+		      "full_peer step");
 		CHECK(max_abs_diff(lg_ref, lg_peer) == 0.0f,
 		      "cross-backend prefix-slice restore matches exact restore bit-for-bit");
 
@@ -1178,17 +1205,23 @@ void test_state_snapshot_prefix_slice_restore()
 		CHECK(hbuf_part.init(64u * 1024u) && hbuf_ref.init(64u * 1024u), "hbuf");
 		auto ref_l0 = create_cpu_backend();
 		CHECK(ref_l0->load_model(gguf, cfg, 0u, 2u, true, true) == 0 &&
-		      ref_l0->alloc_state_paged(kv_cfg) == 0 &&
-		      ref_l0->restore_state_snapshot_slot(0u, full_snap, 20u, 0u) == 0, "ref_l0 exact restore");
+		              ref_l0->alloc_state_paged(kv_cfg) == 0 &&
+		              ref_l0->restore_state_snapshot_slot(0u, full_snap, 20u, 0u) == 0,
+		      "ref_l0 exact restore");
 		CHECK(part_be->embed_tokens(&next_tok, 1u) == 0 &&
-		      part_be->run_layer_range_slot(0u, 1u, 0u, 20u, 1u) == 0 &&
-		      part_be->write_hidden_to_shared(hbuf_part.buf(), 0u, 1u, true) == 0, "part_be layer 0");
+		              part_be->run_layer_range_slot(0u, 1u, 0u, 20u, 1u) == 0 &&
+		              part_be->write_hidden_to_shared(hbuf_part.buf(), 0u, 1u, true) == 0,
+		      "part_be layer 0");
 		CHECK(ref_l0->embed_tokens(&next_tok, 1u) == 0 &&
-		      ref_l0->run_layer_range_slot(0u, 1u, 0u, 20u, 1u) == 0 &&
-		      ref_l0->write_hidden_to_shared(hbuf_ref.buf(), 0u, 1u, true) == 0, "ref_l0 layer 0");
+		              ref_l0->run_layer_range_slot(0u, 1u, 0u, 20u, 1u) == 0 &&
+		              ref_l0->write_hidden_to_shared(hbuf_ref.buf(), 0u, 1u, true) == 0,
+		      "ref_l0 layer 0");
 		struct macrdna_metal_buf_info ip{}, ir{};
-		CHECK(macrdna_metal_buf_get_info(hbuf_part.buf(), &ip) == 0 && ip.cpu_ptr != nullptr &&
-		      macrdna_metal_buf_get_info(hbuf_ref.buf(), &ir) == 0 && ir.cpu_ptr != nullptr, "hbuf info");
+		CHECK(macrdna_metal_buf_get_info(hbuf_part.buf(), &ip) == 0 &&
+		              ip.cpu_ptr != nullptr &&
+		              macrdna_metal_buf_get_info(hbuf_ref.buf(), &ir) == 0 &&
+		              ir.cpu_ptr != nullptr,
+		      "hbuf info");
 		const float *hp = static_cast<const float *>(ip.cpu_ptr);
 		const float *hr = static_cast<const float *>(ir.cpu_ptr);
 		std::vector<float> v_part(hp, hp + cfg.residual_dim());
@@ -1200,17 +1233,26 @@ void test_state_snapshot_prefix_slice_restore()
 		      "non-zero layer_start backend rejected by prefix-slice restore");
 		StateSnapshot trunc_snap = xbe_snap;
 		trunc_snap.payload.resize(sizeof(StateSnapshotHeader) + 4u);
-		CHECK(part_be->restore_state_snapshot_prefix_slot(0u, trunc_snap, 20u, 0u) == -EINVAL,
+		CHECK(part_be->restore_state_snapshot_prefix_slot(0u, trunc_snap, 20u, 0u) ==
+		              -EINVAL,
 		      "truncated snapshot rejected by prefix-slice restore");
 		/* Verify state format mismatch rejected */
 		auto mismatch_be = create_cpu_backend();
-		const RecurrentStateFormat other_fmt =
-			(cfmt == RecurrentStateFormat::Fp32) ? RecurrentStateFormat::Q8_0 : RecurrentStateFormat::Fp32;
-		const KvPoolConfig bad_cfg{64u, 1u, 64u, KvCacheType::Q8_0, KvCacheType::Q8_0,
-					   RecurrentStateFormat::Fp32, other_fmt};
+		const RecurrentStateFormat other_fmt = (cfmt == RecurrentStateFormat::Fp32)
+		                                               ? RecurrentStateFormat::Q8_0
+		                                               : RecurrentStateFormat::Fp32;
+		const KvPoolConfig bad_cfg{64u,
+		                           1u,
+		                           64u,
+		                           KvCacheType::Q8_0,
+		                           KvCacheType::Q8_0,
+		                           RecurrentStateFormat::Fp32,
+		                           other_fmt};
 		CHECK(mismatch_be->load_model(gguf, cfg, 0u, 1u, true, false) == 0 &&
-		      mismatch_be->alloc_state_paged(bad_cfg) == 0, "init mismatch_be");
-		CHECK(mismatch_be->restore_state_snapshot_prefix_slot(0u, xbe_snap, 20u, 0u) == -EINVAL,
+		              mismatch_be->alloc_state_paged(bad_cfg) == 0,
+		      "init mismatch_be");
+		CHECK(mismatch_be->restore_state_snapshot_prefix_slot(0u, xbe_snap, 20u, 0u) ==
+		              -EINVAL,
 		      "mismatched cached_state_format rejected by prefix-slice restore");
 	}
 
@@ -1225,20 +1267,25 @@ void test_state_snapshot_prefix_slice_restore()
 		auto part_l = create_cpu_backend();
 		const KvPoolConfig lcfg{64u, 1u, 64u, KvCacheType::F16, KvCacheType::F16};
 		CHECK(full_l->load_model(gguf_l, cfg_l, 0u, cfg_l.n_layers, true, true) == 0 &&
-		      full_l->alloc_state_paged(lcfg) == 0 &&
-		      part_l->load_model(gguf_l, cfg_l, 0u, 1u, true, false) == 0 &&
-		      part_l->alloc_state_paged(lcfg) == 0, "load pure-KV llama");
+		              full_l->alloc_state_paged(lcfg) == 0 &&
+		              part_l->load_model(gguf_l, cfg_l, 0u, 1u, true, false) == 0 &&
+		              part_l->alloc_state_paged(lcfg) == 0,
+		      "load pure-KV llama");
 		CHECK(full_l->embed_tokens(prompt.data(), 20u) == 0 &&
-		      full_l->run_layer_range_slot(0u, cfg_l.n_layers, 0u, 0u, 20u) == 0, "prefill full_l");
+		              full_l->run_layer_range_slot(0u, cfg_l.n_layers, 0u, 0u, 20u) == 0,
+		      "prefill full_l");
 		StateSnapshot lsnap;
-		CHECK(full_l->capture_state_snapshot_slot(0u, 20u, 0u, lsnap) == 0, "capture lsnap");
+		CHECK(full_l->capture_state_snapshot_slot(0u, 20u, 0u, lsnap) == 0,
+		      "capture lsnap");
 		/* Pre-populate block 0 on part_l and commit it, then skip_kv_blocks=1 restore */
 		CHECK(part_l->embed_tokens(prompt.data(), 16u) == 0 &&
-		      part_l->run_layer_range_slot(0u, 1u, 0u, 0u, 16u) == 0 &&
-		      part_l->commit_full_kv_blocks(0u, prompt.data(), 0u, 16u) == 0, "commit block 0");
+		              part_l->run_layer_range_slot(0u, 1u, 0u, 0u, 16u) == 0 &&
+		              part_l->commit_full_kv_blocks(0u, prompt.data(), 0u, 16u) == 0,
+		      "commit block 0");
 		part_l->reset_slot(0u);
 		uint32_t matched = 0u;
-		CHECK(part_l->match_and_pin_prefix_blocks(0u, prompt.data(), 20u, matched) == 0 && matched == 16u,
+		CHECK(part_l->match_and_pin_prefix_blocks(0u, prompt.data(), 20u, matched) == 0 &&
+		              matched == 16u,
 		      "pin block 0 on part_l");
 		CHECK(part_l->restore_state_snapshot_prefix_slot(0u, lsnap, 20u, 1u) == 0,
 		      "prefix-slice restore with skip_kv_blocks=1");
@@ -1246,14 +1293,19 @@ void test_state_snapshot_prefix_slice_restore()
 		ScopedSharedBuf lbuf_part, lbuf_ref;
 		CHECK(lbuf_part.init(64u * 1024u) && lbuf_ref.init(64u * 1024u), "lbuf");
 		CHECK(part_l->embed_tokens(&next_tok, 1u) == 0 &&
-		      part_l->run_layer_range_slot(0u, 1u, 0u, 20u, 1u) == 0 &&
-		      part_l->write_hidden_to_shared(lbuf_part.buf(), 0u, 1u, true) == 0, "part_l step");
+		              part_l->run_layer_range_slot(0u, 1u, 0u, 20u, 1u) == 0 &&
+		              part_l->write_hidden_to_shared(lbuf_part.buf(), 0u, 1u, true) == 0,
+		      "part_l step");
 		CHECK(full_l->embed_tokens(&next_tok, 1u) == 0 &&
-		      full_l->run_layer_range_slot(0u, 1u, 0u, 20u, 1u) == 0 &&
-		      full_l->write_hidden_to_shared(lbuf_ref.buf(), 0u, 1u, true) == 0, "full_l step");
+		              full_l->run_layer_range_slot(0u, 1u, 0u, 20u, 1u) == 0 &&
+		              full_l->write_hidden_to_shared(lbuf_ref.buf(), 0u, 1u, true) == 0,
+		      "full_l step");
 		struct macrdna_metal_buf_info ilp{}, ilr{};
-		CHECK(macrdna_metal_buf_get_info(lbuf_part.buf(), &ilp) == 0 && ilp.cpu_ptr != nullptr &&
-		      macrdna_metal_buf_get_info(lbuf_ref.buf(), &ilr) == 0 && ilr.cpu_ptr != nullptr, "lbuf info");
+		CHECK(macrdna_metal_buf_get_info(lbuf_part.buf(), &ilp) == 0 &&
+		              ilp.cpu_ptr != nullptr &&
+		              macrdna_metal_buf_get_info(lbuf_ref.buf(), &ilr) == 0 &&
+		              ilr.cpu_ptr != nullptr,
+		      "lbuf info");
 		const float *lp = static_cast<const float *>(ilp.cpu_ptr);
 		const float *lr = static_cast<const float *>(ilr.cpu_ptr);
 		std::vector<float> vl_part(lp, lp + cfg_l.residual_dim());
@@ -1262,7 +1314,8 @@ void test_state_snapshot_prefix_slice_restore()
 		      "pure-KV skip_kv_blocks=1 prefix-slice restore matches full_l bit-for-bit");
 	}
 
-	std::printf("[PASS] test_state_snapshot_prefix_slice_restore (v2/v3 cross-backend + skip_kv_blocks)\n");
+	std::printf("[PASS] test_state_snapshot_prefix_slice_restore (v2/v3 cross-backend + "
+	            "skip_kv_blocks)\n");
 }
 
 void test_cpu_qsa_paged_and_tight_pool_enospc()
@@ -1895,8 +1948,16 @@ void test_backend_defaults_and_snapshot_v2_validation()
 		int write_hidden_to_shared(macrdna_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
 		int read_hidden_from_shared(macrdna_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
 		size_t layer_state_bytes(uint32_t, uint32_t) const override { return 0u; }
-		int export_layer_state_slot(uint32_t, uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override { return 0; }
-		int import_layer_state_slot(uint32_t, uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override { return 0; }
+		int export_layer_state_slot(uint32_t, uint32_t, uint32_t, uint32_t,
+		                            macrdna_metal_buf_t *, size_t) override
+		{
+			return 0;
+		}
+		int import_layer_state_slot(uint32_t, uint32_t, uint32_t, uint32_t,
+		                            macrdna_metal_buf_t *, size_t) override
+		{
+			return 0;
+		}
 		int sync() override { return 0; }
 	};
 

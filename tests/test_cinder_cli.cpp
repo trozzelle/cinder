@@ -211,7 +211,8 @@ void test_daemon_check_modes_and_json_probe()
 	assert(engine_args_require_hip({"--mode", "prefill-decode"}));
 	assert(!engine_args_require_hip({"--mode", "prefill-decode", "--prefill-gpu", "metal", "--decode-gpu", "cpu"}));
 	assert(engine_args_require_hip({"--mode", "prefill-accel"}));
-	assert(!engine_args_require_hip({"--mode", "prefill-accel", "--prefill-gpu", "metal", "--decode-gpu", "cpu"}));
+	assert(!engine_args_require_hip(
+		{"--mode", "prefill-accel", "--prefill-gpu", "metal", "--decode-gpu", "cpu"}));
 	assert(engine_args_require_hip({"--mode", "speculative"}));
 	assert(!engine_args_require_hip({"--mode", "speculative", "--draft-gpu", "cpu", "--target-gpu", "metal"}));
 

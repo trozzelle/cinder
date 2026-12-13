@@ -218,8 +218,8 @@ struct CpuPagedKvLayer {
 	/* Head-major paged KV pools: [num_blocks, n_kv_heads, kKvBlockSize, row_bytes] */
 	std::vector<uint8_t> k_pool;
 	std::vector<uint8_t> v_pool;
-	uint32_t             sliding_window = 0u;
-	uint32_t             ring_blocks    = 0u;
+	uint32_t sliding_window = 0u;
+	uint32_t ring_blocks = 0u;
 };
 
 struct CpuLayerState {
@@ -391,17 +391,18 @@ public:
 		if (cfg_.uses_mla())
 			mla_rope_inv_freq(cfg_.mla, cfg_.rope_theta, mla_inv_freq_);
 		else if (!cfg_.is_inkling2() && cfg_.encoder.use_rope) {
-			const uint32_t rdim = (cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
+			const uint32_t rdim =
+				(cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
 			if (rdim >= 2u) {
 				rc = compute_rope_inv_freq(rdim, cfg_.rope_theta, cfg_.rope_scaling,
-							   rope_inv_freq_, rope_mscale_);
+				                           rope_inv_freq_, rope_mscale_);
 				if (rc != 0)
 					goto fail;
 				if (cfg_.rope_theta_local > 0.0f) {
 					float local_ms = 1.0f;
 					rc = compute_rope_inv_freq(rdim, cfg_.rope_theta_local,
-								   RopeScalingParams{},
-								   rope_inv_freq_local_, local_ms);
+					                           RopeScalingParams{},
+					                           rope_inv_freq_local_, local_ms);
 					if (rc != 0)
 						goto fail;
 				}
@@ -440,10 +441,11 @@ public:
 				for (size_t i = 0u; i < layers_.size(); i++) {
 					const auto &lw = layers_[i];
 					StateLayerDesc ld{};
-					ld.kind           = lw.kind;
-					ld.has_qsa        = (lw.has_qsa && lw.qsa_kpool > 0u);
-					ld.qsa_kpool      = lw.qsa_kpool;
-					ld.sliding_window = cfg_.layer_sliding_window(layer_start_ + static_cast<uint32_t>(i));
+					ld.kind = lw.kind;
+					ld.has_qsa = (lw.has_qsa && lw.qsa_kpool > 0u);
+					ld.qsa_kpool = lw.qsa_kpool;
+					ld.sliding_window = cfg_.layer_sliding_window(
+						layer_start_ + static_cast<uint32_t>(i));
 					if (lw.kind == LayerKind::LinearAttention) {
 						ld.conv_bytes = conv_b;
 						ld.s_elems    = s_b / sizeof(float);
@@ -768,7 +770,8 @@ public:
 			return 0;
 		}
 
-		if (int swa_rc = validate_swa_ring_chunk(layer_start, layer_end, n_tokens); swa_rc != 0)
+		if (int swa_rc = validate_swa_ring_chunk(layer_start, layer_end, n_tokens);
+		    swa_rc != 0)
 			return swa_rc;
 
 		if (range_has_full_attn(layer_start, layer_end)) {
@@ -1423,26 +1426,20 @@ public:
 		return state_coord_.layer_state_bytes(cfg_, layer, n_tokens);
 	}
 
-	int export_layer_state_slot(uint32_t slot_id,
-				    uint32_t layer,
-				    uint32_t pos_start,
-				    uint32_t n_tokens,
-				    macrdna_metal_buf_t *shared,
-				    size_t byte_offset) override
+	int export_layer_state_slot(uint32_t slot_id, uint32_t layer, uint32_t pos_start,
+	                            uint32_t n_tokens, macrdna_metal_buf_t *shared,
+	                            size_t byte_offset) override
 	{
-		return state_coord_.transfer_layer_state(
-			cfg_, slot_id, layer, pos_start, n_tokens, shared, byte_offset, true, *this);
+		return state_coord_.transfer_layer_state(cfg_, slot_id, layer, pos_start, n_tokens,
+		                                         shared, byte_offset, true, *this);
 	}
 
-	int import_layer_state_slot(uint32_t slot_id,
-				    uint32_t layer,
-				    uint32_t pos_start,
-				    uint32_t n_tokens,
-				    macrdna_metal_buf_t *shared,
-				    size_t byte_offset) override
+	int import_layer_state_slot(uint32_t slot_id, uint32_t layer, uint32_t pos_start,
+	                            uint32_t n_tokens, macrdna_metal_buf_t *shared,
+	                            size_t byte_offset) override
 	{
-		return state_coord_.transfer_layer_state(
-			cfg_, slot_id, layer, pos_start, n_tokens, shared, byte_offset, false, *this);
+		return state_coord_.transfer_layer_state(cfg_, slot_id, layer, pos_start, n_tokens,
+		                                         shared, byte_offset, false, *this);
 	}
 
 	int capture_state_snapshot_slot(uint32_t slot_id,
@@ -1462,10 +1459,9 @@ public:
 			slot_id, snap, restore_seq_len, skip_kv_blocks, *this);
 	}
 
-	int restore_state_snapshot_prefix_slot(uint32_t slot_id,
-					       const StateSnapshot &snap,
-					       uint32_t restore_seq_len = 0u,
-					       uint32_t skip_kv_blocks = 0u) override
+	int restore_state_snapshot_prefix_slot(uint32_t slot_id, const StateSnapshot &snap,
+	                                       uint32_t restore_seq_len = 0u,
+	                                       uint32_t skip_kv_blocks = 0u) override
 	{
 		return state_coord_.restore_state_snapshot_prefix_slot(
 			slot_id, snap, restore_seq_len, skip_kv_blocks, *this);
@@ -2203,18 +2199,21 @@ private:
 				if (!layer_kind_has_kv(layers_[idx].kind))
 					continue;
 				const uint32_t rblks = (idx < plan.layer_swa_ring_blocks.size())
-							       ? plan.layer_swa_ring_blocks[idx]
-							       : 0u;
+				                               ? plan.layer_swa_ring_blocks[idx]
+				                               : 0u;
 				if (rblks > 0u) {
-					paged_kv_layers_[idx].k_pool.assign(plan.layer_swa_k_bytes[idx], 0u);
-					paged_kv_layers_[idx].v_pool.assign(plan.layer_swa_v_bytes[idx], 0u);
-					paged_kv_layers_[idx].ring_blocks    = rblks;
-					paged_kv_layers_[idx].sliding_window = cfg_.layer_sliding_window(
-						layer_start_ + static_cast<uint32_t>(idx));
+					paged_kv_layers_[idx].k_pool.assign(
+						plan.layer_swa_k_bytes[idx], 0u);
+					paged_kv_layers_[idx].v_pool.assign(
+						plan.layer_swa_v_bytes[idx], 0u);
+					paged_kv_layers_[idx].ring_blocks = rblks;
+					paged_kv_layers_[idx].sliding_window =
+						cfg_.layer_sliding_window(
+							layer_start_ + static_cast<uint32_t>(idx));
 				} else if (plan.has_paged_kv) {
 					paged_kv_layers_[idx].k_pool.assign(plan.k_pool_bytes, 0u);
 					paged_kv_layers_[idx].v_pool.assign(plan.v_pool_bytes, 0u);
-					paged_kv_layers_[idx].ring_blocks    = 0u;
+					paged_kv_layers_[idx].ring_blocks = 0u;
 					paged_kv_layers_[idx].sliding_window = 0u;
 				}
 			}
@@ -2379,13 +2378,15 @@ private:
 			return false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const size_t idx = l - layer_start_;
-			if (layer_kind_has_kv(layers_[idx].kind) && state_coord_.layer_swa_ring_blocks(idx) == 0u)
+			if (layer_kind_has_kv(layers_[idx].kind) &&
+			    state_coord_.layer_swa_ring_blocks(idx) == 0u)
 				return true;
 		}
 		return false;
 	}
 
-	int validate_swa_ring_chunk(uint32_t layer_start, uint32_t layer_end, uint32_t n_tokens) const
+	int validate_swa_ring_chunk(uint32_t layer_start, uint32_t layer_end,
+	                            uint32_t n_tokens) const
 	{
 		if (!state_coord_.has_swa_ring() || n_tokens == 0u || max_seq_len_ == 0u)
 			return 0;
@@ -2395,9 +2396,11 @@ private:
 			if (idx >= paged_kv_layers_.size())
 				continue;
 			const auto &pk = paged_kv_layers_[idx];
-			if (pk.ring_blocks == 0u || pk.sliding_window == 0u || pk.ring_blocks >= max_blocks)
+			if (pk.ring_blocks == 0u || pk.sliding_window == 0u ||
+			    pk.ring_blocks >= max_blocks)
 				continue;
-			if (KvBlockPool::swa_ring_blocks_for(pk.sliding_window, max_seq_len_, n_tokens) > pk.ring_blocks)
+			if (KvBlockPool::swa_ring_blocks_for(pk.sliding_window, max_seq_len_,
+			                                     n_tokens) > pk.ring_blocks)
 				return -EINVAL;
 		}
 		return 0;
@@ -3185,15 +3188,15 @@ private:
 		if (half == 0u)
 			return;
 		const bool use_local = (global_layer != 0xFFFFFFFFu) &&
-				       rope_uses_local_table(cfg_, global_layer) &&
-				       rope_inv_freq_local_.size() == half;
+		                       rope_uses_local_table(cfg_, global_layer) &&
+		                       rope_inv_freq_local_.size() == half;
 		const std::vector<float> &tbl = use_local ? rope_inv_freq_local_ : rope_inv_freq_;
 		if (tbl.size() == half) {
 			const float mscale = use_local ? 1.0f : rope_mscale_;
 			for (uint32_t i = 0u; i < half; i++) {
 				const float ang = static_cast<float>(pos) * tbl[i];
-				const float c   = std::cosf(ang) * mscale;
-				const float s   = std::sinf(ang) * mscale;
+				const float c = std::cosf(ang) * mscale;
+				const float s = std::sinf(ang) * mscale;
 				const uint32_t idx0 = cfg_.rope_neox ? i : (2u * i);
 				const uint32_t idx1 = cfg_.rope_neox ? (i + half) : (2u * i + 1u);
 				const float x0 = vec[idx0];
@@ -4670,7 +4673,7 @@ private:
 		const auto &lw       = layers_[layer_idx];
 		auto &st             = slot_states_[slot_id][layer_idx];
 		auto &pk             = paged_kv_layers_[layer_idx];
-		const bool is_ring   = (pk.ring_blocks > 0u && pk.sliding_window > 0u);
+		const bool is_ring = (pk.ring_blocks > 0u && pk.sliding_window > 0u);
 		if (!is_ring && !state_coord_.has_paged_kv())
 			return -EINVAL;
 		const uint32_t global_layer = layer_start_ + static_cast<uint32_t>(layer_idx);
@@ -4844,11 +4847,13 @@ private:
 					selected_pos.push_back(s);
 			}
 
-			const uint32_t min_pos  = (!use_sparse && pk.sliding_window > 0u && seq_len > pk.sliding_window)
-							  ? (seq_len - pk.sliding_window)
-							  : 0u;
-			const uint32_t n_attend = use_sparse ? static_cast<uint32_t>(selected_pos.size())
-							     : (seq_len - min_pos);
+			const uint32_t min_pos = (!use_sparse && pk.sliding_window > 0u &&
+			                          seq_len > pk.sliding_window)
+			                                 ? (seq_len - pk.sliding_window)
+			                                 : 0u;
+			const uint32_t n_attend =
+				use_sparse ? static_cast<uint32_t>(selected_pos.size())
+					   : (seq_len - min_pos);
 			scores.resize(n_attend);
 			const bool k_rot = kv_type_is_rotated(kv_tk);
 			const bool v_rot = kv_type_is_rotated(kv_tv);
@@ -4868,11 +4873,13 @@ private:
 
 				float max_s = -std::numeric_limits<float>::infinity();
 				for (uint32_t idx_s = 0; idx_s < n_attend; idx_s++) {
-					const uint32_t s = use_sparse ? selected_pos[idx_s] : (min_pos + idx_s);
+					const uint32_t s = use_sparse ? selected_pos[idx_s]
+					                              : (min_pos + idx_s);
 					const uint32_t blk_s = s >> kKvBlockShift;
-					const uint32_t phys_blk = is_ring
-									  ? (slot_id * pk.ring_blocks + (blk_s % pk.ring_blocks))
-									  : kv_pool.lookup_block(slot_id, blk_s);
+					const uint32_t phys_blk =
+						is_ring ? (slot_id * pk.ring_blocks +
+					                   (blk_s % pk.ring_blocks))
+							: kv_pool.lookup_block(slot_id, blk_s);
 					if (phys_blk == kInvalidKvBlock)
 						return -EINVAL;
 					const uint32_t off_in_blk = s & (kKvBlockSize - 1u);
@@ -4895,12 +4902,14 @@ private:
 				float *oh = attn_out.data() + (static_cast<size_t>(t) * nh + h) * hd;
 				std::memset(oh, 0, hd * sizeof(float));
 				for (uint32_t idx_s = 0; idx_s < n_attend; idx_s++) {
-					const uint32_t s = use_sparse ? selected_pos[idx_s] : (min_pos + idx_s);
+					const uint32_t s = use_sparse ? selected_pos[idx_s]
+					                              : (min_pos + idx_s);
 					const float p = scores[idx_s] * inv_sum;
 					const uint32_t blk_s = s >> kKvBlockShift;
-					const uint32_t phys_blk = is_ring
-									  ? (slot_id * pk.ring_blocks + (blk_s % pk.ring_blocks))
-									  : kv_pool.lookup_block(slot_id, blk_s);
+					const uint32_t phys_blk =
+						is_ring ? (slot_id * pk.ring_blocks +
+					                   (blk_s % pk.ring_blocks))
+							: kv_pool.lookup_block(slot_id, blk_s);
 					const uint32_t off_in_blk = s & (kKvBlockSize - 1u);
 					const uint64_t v_off = kv_pool_row_offset(
 						phys_blk, kvh, off_in_blk, nkvh, v_rb);
@@ -5847,9 +5856,9 @@ private:
 	std::vector<std::vector<CpuLayerState>>  slot_states_;
 	std::vector<float>                       hidden_;
 	std::vector<float>                       mla_inv_freq_; /* RoPE pair frequencies of the MLA rotary branch */
-	std::vector<float>                       rope_inv_freq_;       /* Generalized RoPE inv_freq [rotary_dim / 2] */
-	std::vector<float>                       rope_inv_freq_local_; /* Optional SWA-local RoPE inv_freq */
-	float                                    rope_mscale_ = 1.0f;  /* YaRN cos/sin magnitude scale */
+	std::vector<float> rope_inv_freq_;       /* Generalized RoPE inv_freq [rotary_dim / 2] */
+	std::vector<float> rope_inv_freq_local_; /* Optional SWA-local RoPE inv_freq */
+	float rope_mscale_ = 1.0f;               /* YaRN cos/sin magnitude scale */
 
 	/* PLE shared table (single or sharded, pre-validated) & per-slot token history */
 	PleShardedTable                                ple_table_;
