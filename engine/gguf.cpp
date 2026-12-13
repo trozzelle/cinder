@@ -1781,12 +1781,9 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	if (!get_u32(p + "rope.dimension_count", out.rotary_dim))
 		out.rotary_dim = out.head_dim;
 
-	out.rope_neox = (out.arch == ArchKind::Qwen2 ||
-			 out.arch == ArchKind::Qwen3 ||
-			 out.arch == ArchKind::Qwen35 ||
-			 out.arch == ArchKind::Qwen35Moe ||
-			 out.arch == ArchKind::Qwen4Exp ||
-			 out.arch == ArchKind::Gemma);
+	out.rope_neox = (out.arch == ArchKind::Qwen2 || out.arch == ArchKind::Qwen3 ||
+	                 out.arch == ArchKind::Qwen35 || out.arch == ArchKind::Qwen35Moe ||
+	                 out.arch == ArchKind::Qwen4Exp || out.arch == ArchKind::Gemma);
 
 	if (const TensorView *emb = find_tensor("token_embd.weight");
 	    emb && emb->ndims >= 2 &&
@@ -2173,19 +2170,19 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		}
 		if (out.arch == ArchKind::Gemma) {
 			out.embed_scale = std::sqrt(static_cast<float>(out.d_model));
-			out.ffn_act     = FfnActivation::GeGluTanh;
+			out.ffn_act = FfnActivation::GeGluTanh;
 			const bool has_gemma_post_norms =
 				(find_tensor("blk.0.attn_post_norm.weight") != nullptr ||
-				 find_tensor("blk.0.post_attention_norm.weight") != nullptr) &&
+			         find_tensor("blk.0.post_attention_norm.weight") != nullptr) &&
 				(find_tensor("blk.0.ffn_post_norm.weight") != nullptr ||
-				 find_tensor("blk.0.post_ffw_norm.weight") != nullptr);
+			         find_tensor("blk.0.post_ffw_norm.weight") != nullptr);
 			out.has_post_norms = (out.arch_name != "gemma") || has_gemma_post_norms;
 
 			if (get_f32(p + "attn_logit_softcapping", out.attn_logit_softcap)) {
 				if (!std::isfinite(out.attn_logit_softcap) ||
 				    out.attn_logit_softcap < 0.0f) {
 					set_err(err, "invalid negative or non-finite '" + p +
-						     "attn_logit_softcapping'");
+					                     "attn_logit_softcapping'");
 					return -EINVAL;
 				}
 			}
@@ -2193,7 +2190,7 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 				if (!std::isfinite(out.final_logit_softcap) ||
 				    out.final_logit_softcap < 0.0f) {
 					set_err(err, "invalid negative or non-finite '" + p +
-						     "final_logit_softcapping'");
+					                     "final_logit_softcapping'");
 					return -EINVAL;
 				}
 			}
@@ -2201,7 +2198,7 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 				if (!std::isfinite(out.rope_theta_local) ||
 				    out.rope_theta_local < 0.0f) {
 					set_err(err, "invalid negative or non-finite '" + p +
-						     "rope.freq_base_swa'");
+					                     "rope.freq_base_swa'");
 					return -EINVAL;
 				}
 			}
@@ -2226,18 +2223,18 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 				out.rope_theta_local = 10000.0f;
 
 			float explicit_scale = 0.0f;
-			float qpas           = 0.0f;
+			float qpas = 0.0f;
 			if (get_f32(p + "attention.scale", explicit_scale)) {
 				if (!std::isfinite(explicit_scale) || explicit_scale <= 0.0f) {
 					set_err(err, "invalid non-positive or non-finite '" + p +
-						     "attention.scale'");
+					                     "attention.scale'");
 					return -EINVAL;
 				}
 				out.attn_scale_override = explicit_scale;
 			} else if (get_f32(p + "attention.query_pre_attn_scalar", qpas)) {
 				if (!std::isfinite(qpas) || qpas <= 0.0f) {
 					set_err(err, "invalid non-positive or non-finite '" + p +
-						     "attention.query_pre_attn_scalar'");
+					                     "attention.query_pre_attn_scalar'");
 					return -EINVAL;
 				}
 				out.attn_scale_override = 1.0f / std::sqrt(qpas);

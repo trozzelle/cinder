@@ -524,10 +524,11 @@ struct ModelConfig {
 	bool     has_attn_output_gate = false; /* qwen35/35moe/4exp full-attn gated Q projection */
 	bool     tied_embeddings      = false;
 	/* Gemma 1 / 2 / 3 (and reusable) orthogonal model capabilities */
-	float embed_scale = 1.0f;         /* > 0: post-embed_tokens multiplier (sqrt(d_model) for Gemma) */
-	bool has_post_norms = false;      /* true: 4-norm block (attn_post_norm + ffn_post_norm) */
+	float embed_scale = 1.0f; /* > 0: post-embed_tokens multiplier (sqrt(d_model) for Gemma) */
+	bool has_post_norms = false; /* true: 4-norm block (attn_post_norm + ffn_post_norm) */
 	FfnActivation ffn_act = FfnActivation::SwiGlu;
-	float attn_scale_override = 0.0f; /* > 0: replaces 1/sqrt(head_dim), e.g. 1/sqrt(query_pre_attn_scalar) */
+	float attn_scale_override =
+		0.0f; /* > 0: replaces 1/sqrt(head_dim), e.g. 1/sqrt(query_pre_attn_scalar) */
 	float attn_logit_softcap = 0.0f;  /* > 0: cap * tanh(score / cap) pre-mask */
 	float final_logit_softcap = 0.0f; /* > 0: cap * tanh(logit / cap) post-lm_head */
 

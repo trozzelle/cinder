@@ -676,8 +676,8 @@ bool hf_map_to_canonical(const std::string &stripped,
 
 bool hf_is_zero_centered_norm(ArchKind arch, const std::string &canon)
 {
-	if (arch != ArchKind::Qwen35 && arch != ArchKind::Qwen35Moe &&
-	    arch != ArchKind::Qwen4Exp && arch != ArchKind::Gemma)
+	if (arch != ArchKind::Qwen35 && arch != ArchKind::Qwen35Moe && arch != ArchKind::Qwen4Exp &&
+	    arch != ArchKind::Gemma)
 		return false;
 	if (canon == "output_norm.weight" ||
 	    ends_with(canon, ".attn_norm.weight") ||
@@ -741,7 +741,7 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.arch = ArchKind::Mistral;
 	else if (mtype == "gemma3n" || mtype == "gemma3n_text") {
 		set_err(err, "unsupported model_type: '" + mtype +
-			     "' (Gemma 3n MatFormer/AltUp/Laurel is not yet supported)");
+		                     "' (Gemma 3n MatFormer/AltUp/Laurel is not yet supported)");
 		return -ENOTSUP;
 	} else if (mtype == "gemma" || mtype == "gemma2" || mtype == "gemma3" ||
 	           mtype == "gemma3_text")
@@ -1122,14 +1122,14 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			if (out_cfg.d_model > 0u)
 				out_cfg.embed_scale =
 					std::sqrt(static_cast<float>(out_cfg.d_model));
-			out_cfg.ffn_act        = FfnActivation::GeGluTanh;
+			out_cfg.ffn_act = FfnActivation::GeGluTanh;
 			out_cfg.has_post_norms = (mtype != "gemma");
 
 			float qpas = 0.0f;
 			if (get_f32_any(tc, rt, "query_pre_attn_scalar", qpas)) {
 				if (!std::isfinite(qpas) || qpas <= 0.0f) {
 					set_err(err, "invalid non-positive or non-finite "
-						     "query_pre_attn_scalar in config.json");
+					             "query_pre_attn_scalar in config.json");
 					return -EINVAL;
 				}
 				out_cfg.attn_scale_override = 1.0f / std::sqrt(qpas);
@@ -1139,7 +1139,7 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 				if (!std::isfinite(out_cfg.attn_logit_softcap) ||
 				    out_cfg.attn_logit_softcap < 0.0f) {
 					set_err(err, "invalid negative or non-finite "
-						     "attn_logit_softcapping in config.json");
+					             "attn_logit_softcapping in config.json");
 					return -EINVAL;
 				}
 			}
@@ -1148,13 +1148,12 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 				if (!std::isfinite(out_cfg.final_logit_softcap) ||
 				    out_cfg.final_logit_softcap < 0.0f) {
 					set_err(err, "invalid negative or non-finite "
-						     "final_logit_softcapping in config.json");
+					             "final_logit_softcapping in config.json");
 					return -EINVAL;
 				}
 			}
 
-			if (out_cfg.sliding_window > 0u &&
-			    out_cfg.layer_sliding_windows.empty()) {
+			if (out_cfg.sliding_window > 0u && out_cfg.layer_sliding_windows.empty()) {
 				if (mtype == "gemma2") {
 					out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
 					for (uint32_t l = 0u; l < out_cfg.n_layers; l++)

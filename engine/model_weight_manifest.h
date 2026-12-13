@@ -220,10 +220,10 @@ struct LayerWeightManifest {
 	MhcWeightManifest        hc_ffn;
 	Glm5HcWeightManifest     glm5_hc_attn;
 	Glm5HcWeightManifest     glm5_hc_ffn;
-	const TensorView        *attn_norm      = nullptr;
-	const TensorView        *attn_post_norm = nullptr; /* required when cfg.has_post_norms */
-	const TensorView        *ffn_norm       = nullptr;
-	const TensorView        *ffn_post_norm  = nullptr; /* required when cfg.has_post_norms */
+	const TensorView *attn_norm = nullptr;
+	const TensorView *attn_post_norm = nullptr; /* required when cfg.has_post_norms */
+	const TensorView *ffn_norm = nullptr;
+	const TensorView *ffn_post_norm = nullptr; /* required when cfg.has_post_norms */
 	PleLayerWeightManifest   ple;
 	FullAttnWeightManifest   full_attn;
 	LinearAttnWeightManifest linear_attn;
