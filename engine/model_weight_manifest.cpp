@@ -1007,13 +1007,13 @@ int resolve_layer_weights(const ModelStore &store,
 	const bool is_two_matrix_ffn = (cfg.encoder.ffn_act == FfnActivation::GeluExact ||
 	                                cfg.encoder.ffn_act == FfnActivation::GeluTanh);
 	uint32_t d_ff = cfg.d_ff;
-	/* llama.cpp modern-bert GGUFs store fused Wi as ffn_up.weight with 2 * d_ff rows. */
-	const bool fu_is_fused_geglu =
-		(!fgu && !fg && fu && cfg.is_modernbert() && d_ff > 0u && fu->ndims >= 2u &&
+	/* llama.cpp phi3 and modern-bert GGUFs store fused gate+up as ffn_up.weight with 2 * d_ff rows. */
+	const bool fu_is_fused_gate_up =
+		(!fgu && !fg && fu && !is_two_matrix_ffn && d_ff > 0u && fu->ndims >= 2u &&
 	         fu->dims[1] == 2u * static_cast<uint64_t>(d_ff));
-	const TensorView *fused_gu = fgu ? fgu : (fu_is_fused_geglu ? fu : nullptr);
+	const TensorView *fused_gu = fgu ? fgu : (fu_is_fused_gate_up ? fu : nullptr);
 	const char *fused_gu_bias_name = fgu ? "ffn_gate_up.bias" : "ffn_up.bias";
-	if (fused_gu && (!fg || !fu || fu_is_fused_geglu)) {
+	if (fused_gu && (!fg || !fu || fu_is_fused_gate_up)) {
 		if (d_ff == 0u && fused_gu->ndims >= 2u && (fused_gu->dims[1] % 2u) == 0u)
 			d_ff = static_cast<uint32_t>(fused_gu->dims[1] / 2u);
 		if (d_ff == 0u ||

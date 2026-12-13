@@ -500,6 +500,18 @@ public:
 
 	int alloc_state_paged(const KvPoolConfig &cfg) override
 	{
+		if (cfg_.rope_scaling.type == RopeScalingType::LongRope && !cfg_.uses_mla() &&
+		    !cfg_.is_inkling2() && cfg_.encoder.use_rope) {
+			const uint32_t rdim =
+				(cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
+			if (rdim >= 2u) {
+				int rrc = compute_rope_inv_freq(rdim, cfg_.rope_theta,
+				                                cfg_.rope_scaling, rope_inv_freq_,
+				                                rope_mscale_, cfg.max_seq_len);
+				if (rrc != 0)
+					return rrc;
+			}
+		}
 		return state_coord_.alloc_state_paged(cfg, *this);
 	}
 
@@ -4965,9 +4977,24 @@ private:
 		std::vector<float> k_buf(static_cast<size_t>(n_tokens) * kv_dim);
 		std::vector<float> v_buf(static_cast<size_t>(n_tokens) * kv_dim);
 
-		matmul(x_norm, n_tokens, lw.attn_q, &lw.attn_q_bias, q_raw.data());
-		matmul(x_norm, n_tokens, lw.attn_k, &lw.attn_k_bias, k_buf.data());
-		matmul(x_norm, n_tokens, lw.attn_v, &lw.attn_v_bias, v_buf.data());
+		if (lw.has_fused_qkv) {
+			const uint32_t qkv_dim = q_out_dim + 2u * kv_dim;
+			std::vector<float> qkv(static_cast<size_t>(n_tokens) * qkv_dim);
+			matmul(x_norm, n_tokens, lw.attn_qkv_full, &lw.attn_qkv_bias, qkv.data());
+			for (uint32_t t = 0u; t < n_tokens; t++) {
+				const float *src = qkv.data() + static_cast<size_t>(t) * qkv_dim;
+				std::memcpy(q_raw.data() + static_cast<size_t>(t) * q_out_dim, src,
+				            q_out_dim * sizeof(float));
+				std::memcpy(k_buf.data() + static_cast<size_t>(t) * kv_dim,
+				            src + q_out_dim, kv_dim * sizeof(float));
+				std::memcpy(v_buf.data() + static_cast<size_t>(t) * kv_dim,
+				            src + q_out_dim + kv_dim, kv_dim * sizeof(float));
+			}
+		} else {
+			matmul(x_norm, n_tokens, lw.attn_q, &lw.attn_q_bias, q_raw.data());
+			matmul(x_norm, n_tokens, lw.attn_k, &lw.attn_k_bias, k_buf.data());
+			matmul(x_norm, n_tokens, lw.attn_v, &lw.attn_v_bias, v_buf.data());
+		}
 
 		std::vector<float> q_buf(static_cast<size_t>(n_tokens) * nh * hd);
 		std::vector<float> gate_buf;
@@ -5231,9 +5258,24 @@ private:
 		std::vector<float> k_buf(static_cast<size_t>(n_tokens) * kv_dim);
 		std::vector<float> v_buf(static_cast<size_t>(n_tokens) * kv_dim);
 
-		matmul(x_norm, n_tokens, lw.attn_q, &lw.attn_q_bias, q_raw.data());
-		matmul(x_norm, n_tokens, lw.attn_k, &lw.attn_k_bias, k_buf.data());
-		matmul(x_norm, n_tokens, lw.attn_v, &lw.attn_v_bias, v_buf.data());
+		if (lw.has_fused_qkv) {
+			const uint32_t qkv_dim = q_out_dim + 2u * kv_dim;
+			std::vector<float> qkv(static_cast<size_t>(n_tokens) * qkv_dim);
+			matmul(x_norm, n_tokens, lw.attn_qkv_full, &lw.attn_qkv_bias, qkv.data());
+			for (uint32_t t = 0u; t < n_tokens; t++) {
+				const float *src = qkv.data() + static_cast<size_t>(t) * qkv_dim;
+				std::memcpy(q_raw.data() + static_cast<size_t>(t) * q_out_dim, src,
+				            q_out_dim * sizeof(float));
+				std::memcpy(k_buf.data() + static_cast<size_t>(t) * kv_dim,
+				            src + q_out_dim, kv_dim * sizeof(float));
+				std::memcpy(v_buf.data() + static_cast<size_t>(t) * kv_dim,
+				            src + q_out_dim + kv_dim, kv_dim * sizeof(float));
+			}
+		} else {
+			matmul(x_norm, n_tokens, lw.attn_q, &lw.attn_q_bias, q_raw.data());
+			matmul(x_norm, n_tokens, lw.attn_k, &lw.attn_k_bias, k_buf.data());
+			matmul(x_norm, n_tokens, lw.attn_v, &lw.attn_v_bias, v_buf.data());
+		}
 
 		std::vector<float> q_buf(static_cast<size_t>(n_tokens) * nh * hd);
 		std::vector<float> gate_buf;
@@ -5615,25 +5657,45 @@ private:
 			    uint32_t n_tokens,
 			    float *out_ffn) const
 	{
-		const uint32_t d_ff = static_cast<uint32_t>(lw.ffn_gate.dims[1]);
+		const uint32_t d_ff = lw.has_fused_gate_up
+		                              ? static_cast<uint32_t>(lw.ffn_gate_up.dims[1] / 2u)
+		                              : static_cast<uint32_t>(lw.ffn_gate.dims[1]);
 		const size_t n_ff = static_cast<size_t>(n_tokens) * d_ff;
 		std::vector<float> gate(n_ff);
-		std::vector<float> up(n_ff);
-
-		matmul(x_norm, n_tokens, lw.ffn_gate, nullptr, gate.data());
-		matmul(x_norm, n_tokens, lw.ffn_up,   nullptr, up.data());
 
 		/* GLM-5.3 clamps its dense SwiGLU like the experts' (swiglu_limit); Gemma uses GeGLU tanh. */
 		const bool clamp = cfg_.is_glm5() && cfg_.swiglu_limit > 0.0f;
-		if (cfg_.ffn_act == FfnActivation::GeGluTanh) {
-			for (size_t i = 0; i < n_ff; i++)
-				gate[i] = gelu_tanh_f32(gate[i]) * up[i];
+		if (lw.has_fused_gate_up) {
+			std::vector<float> gu(static_cast<size_t>(n_tokens) * 2u * d_ff);
+			matmul(x_norm, n_tokens, lw.ffn_gate_up, &lw.ffn_gate_up_bias, gu.data());
+			for (uint32_t t = 0u; t < n_tokens; t++) {
+				const float *row = gu.data() + static_cast<size_t>(t) * 2u * d_ff;
+				float *dst = gate.data() + static_cast<size_t>(t) * d_ff;
+				if (cfg_.ffn_act == FfnActivation::GeGluTanh) {
+					for (uint32_t j = 0u; j < d_ff; j++)
+						dst[j] = gelu_tanh_f32(row[j]) * row[d_ff + j];
+				} else {
+					for (uint32_t j = 0u; j < d_ff; j++)
+						dst[j] = clamp ? mla_swiglu(row[j], row[d_ff + j],
+						                            cfg_.swiglu_limit)
+						               : silu_f32(row[j]) * row[d_ff + j];
+				}
+			}
 		} else {
-			for (size_t i = 0; i < n_ff; i++)
-				gate[i] = clamp ? mla_swiglu(gate[i], up[i], cfg_.swiglu_limit)
-				                : silu_f32(gate[i]) * up[i];
+			std::vector<float> up(n_ff);
+			matmul(x_norm, n_tokens, lw.ffn_gate, nullptr, gate.data());
+			matmul(x_norm, n_tokens, lw.ffn_up, &lw.ffn_up_bias, up.data());
+			if (cfg_.ffn_act == FfnActivation::GeGluTanh) {
+				for (size_t i = 0; i < n_ff; i++)
+					gate[i] = gelu_tanh_f32(gate[i]) * up[i];
+			} else {
+				for (size_t i = 0; i < n_ff; i++)
+					gate[i] = clamp ? mla_swiglu(gate[i], up[i],
+					                             cfg_.swiglu_limit)
+					                : silu_f32(gate[i]) * up[i];
+			}
 		}
-		matmul(gate.data(), n_tokens, lw.ffn_down, nullptr, out_ffn);
+		matmul(gate.data(), n_tokens, lw.ffn_down, &lw.ffn_down_bias, out_ffn);
 	}
 
 	void run_moe_router(const CpuLayerWeights &lw,

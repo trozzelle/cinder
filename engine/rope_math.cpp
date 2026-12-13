@@ -26,8 +26,19 @@ float rope_yarn_get_mscale(float factor, float mscale)
 		0.1 * static_cast<double>(mscale) * std::log(static_cast<double>(factor)) + 1.0);
 }
 
+bool rope_longrope_uses_long(const RopeScalingParams &scaling, uint32_t runtime_ctx_len)
+{
+	if (scaling.type != RopeScalingType::LongRope || scaling.orig_ctx == 0u ||
+	    scaling.long_factors.empty())
+		return false;
+	const uint32_t eff_ctx =
+		(runtime_ctx_len > 0u) ? runtime_ctx_len : scaling.longrope_max_pos;
+	return eff_ctx > scaling.orig_ctx;
+}
+
 int compute_rope_inv_freq(uint32_t rotary_dim, float rope_theta, const RopeScalingParams &scaling,
-                          std::vector<float> &inv_freq_out, float &mscale_out)
+                          std::vector<float> &inv_freq_out, float &mscale_out,
+                          uint32_t runtime_ctx_len)
 {
 	inv_freq_out.clear();
 	mscale_out = 1.0f;
@@ -142,8 +153,53 @@ int compute_rope_inv_freq(uint32_t rotary_dim, float rope_theta, const RopeScali
 		}
 		return 0;
 	}
-	}
+	case RopeScalingType::LongRope: {
+		if (scaling.orig_ctx == 0u)
+			return -EINVAL;
+		auto validate_factors = [&](const std::vector<float> &fv) -> bool {
+			if (fv.empty())
+				return true;
+			if (fv.size() != half)
+				return false;
+			for (float f : fv) {
+				if (!std::isfinite(f) || !(f > 0.0f))
+					return false;
+			}
+			return true;
+		};
+		if (!validate_factors(scaling.short_factors) ||
+		    !validate_factors(scaling.long_factors))
+			return -EINVAL;
 
+		const bool use_long = rope_longrope_uses_long(scaling, runtime_ctx_len);
+		const std::vector<float> &active =
+			use_long ? scaling.long_factors : scaling.short_factors;
+		for (uint32_t i = 0u; i < half; i++) {
+			const double f = active.empty() ? 1.0 : static_cast<double>(active[i]);
+			inv_freq_out[i] = static_cast<float>(base[i] / f);
+		}
+
+		if (scaling.attention_factor > 0.0f) {
+			mscale_out = scaling.attention_factor;
+		} else {
+			const uint32_t eff_ctx =
+				(runtime_ctx_len > 0u) ? runtime_ctx_len : scaling.longrope_max_pos;
+			const uint32_t max_pos = (scaling.longrope_max_pos > 0u)
+			                                 ? scaling.longrope_max_pos
+			                                 : eff_ctx;
+			const double scale = static_cast<double>(max_pos) /
+			                     static_cast<double>(scaling.orig_ctx);
+			if (scale > 1.0 && scaling.orig_ctx > 1u) {
+				mscale_out = static_cast<float>(std::sqrt(
+					1.0 + std::log(scale) / std::log(static_cast<double>(
+									scaling.orig_ctx))));
+			} else {
+				mscale_out = 1.0f;
+			}
+		}
+		return 0;
+	}
+	}
 	return -EINVAL;
 }
 
