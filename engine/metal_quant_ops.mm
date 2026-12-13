@@ -1778,7 +1778,7 @@ bool fp8_scale_plane_metrics(PlaneDtype dt,
 	out_layout_code     = 0u;
 	out_scale_row_elems = 1u;
 	out_min_bytes       = 0u;
-	if (!plane_dtype_is_float(dt) || K == 0u || R == 0u)
+	if (!plane_dtype_is_fp8_scale(dt) || K == 0u || R == 0u)
 		return false;
 	const uint64_t elem = static_cast<uint64_t>(plane_dtype_bytes(dt));
 	if (elem == 0u)
