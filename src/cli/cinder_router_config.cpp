@@ -1208,7 +1208,7 @@ void apply_ollama_overlay(const RouterProfile &profile, bool is_generate, JsonVa
 			if (profile.temperature && absent(o, "temperature"))
 				o["temperature"] = *profile.temperature;
 			if (profile.top_p && absent(o, "top_p"))
-				o["top_p"] = *profile.top_p;
+				o["top_p"] = std::max(*profile.top_p, 0.01);
 			if (profile.top_k && absent(o, "top_k"))
 				o["top_k"] = static_cast<int64_t>(*profile.top_k);
 			if (profile.min_p && absent(o, "min_p"))
@@ -1494,6 +1494,9 @@ void apply_profile_overlay(const RouterProfile &profile,
 	if (dialect == ProfileApiDialect::AnthropicMessages) {
 		if (profile.max_tokens && absent(body, "max_tokens"))
 			body["max_tokens"] = static_cast<int64_t>(*profile.max_tokens);
+		int32_t profile_budget = effort_tier_budget(profile.reasoning_effort);
+		if (profile.thinking_token_budget && *profile.thinking_token_budget >= 0)
+			profile_budget = *profile.thinking_token_budget;
 		const JsonValue *existing_th = body.find("thinking");
 		if (!existing_th || existing_th->is_null()) {
 			if (profile.enable_thinking && !*profile.enable_thinking) {
@@ -1506,14 +1509,10 @@ void apply_profile_overlay(const RouterProfile &profile,
 					th["type"] = "disabled";
 				} else {
 					th["type"] = "enabled";
-					const int32_t budget =
-						(profile.thinking_token_budget &&
-						 *profile.thinking_token_budget >= 0)
-					                ? *profile.thinking_token_budget
-					                : effort_tier_budget(
-								  profile.reasoning_effort);
-					if (budget >= 0)
-						th["budget_tokens"] = static_cast<int64_t>(budget);
+					if (profile_budget >= 0) {
+						th["budget_tokens"] =
+							static_cast<int64_t>(profile_budget);
+					}
 				}
 				body["thinking"] = std::move(th);
 			} else if (profile.thinking_token_budget) {
@@ -1539,12 +1538,13 @@ void apply_profile_overlay(const RouterProfile &profile,
 				body["thinking"] = std::move(th);
 			}
 		} else if (existing_th->is_object() && absent(*existing_th, "budget_tokens") &&
-		           profile.thinking_token_budget && *profile.thinking_token_budget >= 0) {
+		           profile_budget >= 0) {
 			const JsonValue *tt = existing_th->find("type");
 			if (tt && tt->is_string() &&
-			    (tt->as_string() == "enabled" || tt->as_string() == "adaptive"))
+			    (tt->as_string() == "enabled" || tt->as_string() == "adaptive")) {
 				body["thinking"]["budget_tokens"] =
-					static_cast<int64_t>(*profile.thinking_token_budget);
+					static_cast<int64_t>(profile_budget);
+			}
 		}
 		if (!profile.system_prompt.empty())
 			prepend_anthropic_system(body, profile.system_prompt);
@@ -1561,19 +1561,28 @@ void apply_profile_overlay(const RouterProfile &profile,
 		body["presence_penalty"] = *profile.presence_penalty;
 	if (profile.frequency_penalty && absent(body, "frequency_penalty"))
 		body["frequency_penalty"] = *profile.frequency_penalty;
-	if (profile.thinking_token_budget && absent(body, "thinking_token_budget"))
-		body["thinking_token_budget"] =
-			static_cast<int64_t>(*profile.thinking_token_budget);
-	if (!profile.reasoning_effort.empty() && absent(body, "reasoning_effort"))
-		body["reasoning_effort"] = profile.reasoning_effort;
-	if (profile.enable_thinking) {
-		const JsonValue *kw = body.find("chat_template_kwargs");
-		if (!kw || kw->is_null()) {
-			JsonValue o = JsonValue::make_object();
-			o["enable_thinking"] = *profile.enable_thinking;
-			body["chat_template_kwargs"] = std::move(o);
-		} else if (kw->is_object() && absent(*kw, "enable_thinking")) {
-			body["chat_template_kwargs"]["enable_thinking"] = *profile.enable_thinking;
+	/* Treat OpenAI thinking controls as one group so profile defaults never override an
+	 * explicit client reasoning_effort, thinking_token_budget, or enable_thinking. */
+	const JsonValue *kw = body.find("chat_template_kwargs");
+	const bool client_set_kw_think = kw && kw->is_object() && !absent(*kw, "enable_thinking");
+	const bool client_set_thinking = !absent(body, "thinking_token_budget") ||
+	                                 !absent(body, "reasoning_effort") || client_set_kw_think;
+	if (!client_set_thinking) {
+		if (profile.thinking_token_budget) {
+			body["thinking_token_budget"] =
+				static_cast<int64_t>(*profile.thinking_token_budget);
+		}
+		if (!profile.reasoning_effort.empty())
+			body["reasoning_effort"] = profile.reasoning_effort;
+		if (profile.enable_thinking) {
+			if (!kw || kw->is_null()) {
+				JsonValue o = JsonValue::make_object();
+				o["enable_thinking"] = *profile.enable_thinking;
+				body["chat_template_kwargs"] = std::move(o);
+			} else if (kw->is_object()) {
+				body["chat_template_kwargs"]["enable_thinking"] =
+					*profile.enable_thinking;
+			}
 		}
 	}
 	if (!profile.system_prompt.empty())

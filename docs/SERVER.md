@@ -202,7 +202,7 @@ repeat_last_n = 128
 temperature = 0.6
 ```
 
-Requests targeting `coder:fast` or `qwen-coder:fast` route to the already-loaded `coder` child and overlay omitted sampling/thinking fields (`temperature`, `top_p`, `top_k`, `min_p`, `typical_p`, `repeat_penalty`, `repeat_last_n`, `presence_penalty`, `frequency_penalty`, `max_tokens`, `enable_thinking`, `thinking_token_budget`, `reasoning_effort`, and `system_prompt`) across OpenAI, Anthropic, Responses, and Ollama payloads without reloading weights.
+Requests targeting `coder:fast` or `qwen-coder:fast` route to the already-loaded `coder` child and overlay omitted fields without reloading weights: `temperature`, `top_p`, `top_k`, `min_p`, `typical_p`, `repeat_penalty`, `repeat_last_n`, `presence_penalty`, `frequency_penalty`, `max_tokens`, `enable_thinking`, `reasoning_effort`, and `system_prompt` map into each endpoint's dialect (OpenAI, Anthropic, Responses, or Ollama `options`/`think`), and `thinking_token_budget` applies to OpenAI and Anthropic (setting `0` also disables `think` on Ollama).
 
 Router models accept `draft_mode = "external"` or `"mtp"`; DFlash2 (`--draft-mode dflash2`) is not supported in `router.toml` yet, so run it with a standalone `cinder serve`. Set the drafter with the `draft_mode`, `draft_model` and `mtp_model` keys: `extra_args` cannot carry `--draft-mode`, `--draft-model`, `--mtp-model` or `--dflash2-model`. Speculative placement (`--draft-gpu`, `--target-gpu`) still goes through `extra_args`.
 

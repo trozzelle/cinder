@@ -1592,6 +1592,40 @@ system_prompt = "Be exact."
 	CHECK(body.find("think")->is_bool() && !body.find("think")->as_bool(true));
 	CHECK(body.find("options") == nullptr); /* no empty options object added */
 
+	/* OpenAI thinking-control group: client reasoning_effort / budget / enable_thinking suppresses all profile thinking fields. */
+	RouterProfile heavy = p;
+	heavy.enable_thinking = true;
+	body = parse_json(
+		R"({"model":"qwen:precise","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]})");
+	apply_profile_overlay(heavy, "qwen", ProfileApiDialect::OpenAiChat, body);
+	CHECK_STR(body.find("reasoning_effort")->as_string(), "high");
+	CHECK(body.find("thinking_token_budget") == nullptr);
+	CHECK(body.find("chat_template_kwargs") == nullptr);
+
+	body = parse_json(
+		R"({"model":"qwen:precise","reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]})");
+	apply_profile_overlay(heavy, "qwen", ProfileApiDialect::OpenAiChat, body);
+	CHECK_STR(body.find("reasoning_effort")->as_string(), "none");
+	CHECK(body.find("thinking_token_budget") == nullptr);
+	CHECK(body.find("chat_template_kwargs") == nullptr);
+
+	/* Anthropic client thinking={"type":"enabled"} without budget_tokens inherits profile reasoning_effort tier budget. */
+	RouterProfile effort_only;
+	effort_only.name = "effort";
+	effort_only.reasoning_effort = "low";
+	body = parse_json(
+		R"({"model":"qwen:effort","thinking":{"type":"enabled"},"messages":[{"role":"user","content":"hi"}]})");
+	apply_profile_overlay(effort_only, "qwen", ProfileApiDialect::AnthropicMessages, body);
+	CHECK(body.find("thinking")->find("budget_tokens")->as_int() == 1024);
+
+	/* Ollama clamps profile top_p = 0.0 to 0.01 so Ollama's (0, 1] validation accepts it. */
+	RouterProfile zero_top_p;
+	zero_top_p.name = "z";
+	zero_top_p.top_p = 0.0;
+	body = parse_json(R"({"model":"qwen:z","prompt":"hi"})");
+	apply_profile_overlay(zero_top_p, "qwen", ProfileApiDialect::OllamaGenerate, body);
+	CHECK(body.find("options")->find("top_p")->as_double() == 0.01);
+
 	std::printf("  [PASS] extended profile keys & Ollama overlays\n");
 }
 

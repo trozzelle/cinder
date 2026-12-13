@@ -824,7 +824,7 @@ void inspect_model_disk_meta(const std::string &path, int64_t &out_size,
 	out_format = ends_with_ci(path, ".gguf") ? "gguf" : "";
 	if (path.empty())
 		return;
-	struct stat st{};
+	struct stat st = {};
 	if (::stat(path.c_str(), &st) != 0)
 		return;
 	out_modified_at = format_rfc3339_utc(st.st_mtime);
@@ -844,7 +844,7 @@ void inspect_model_disk_meta(const std::string &path, int64_t &out_size,
 			    std::strcmp(ent->d_name, "..") == 0)
 				continue;
 			const std::string child = path + "/" + ent->d_name;
-			struct stat cst{};
+			struct stat cst = {};
 			if (::stat(child.c_str(), &cst) == 0 && S_ISREG(cst.st_mode)) {
 				total += static_cast<int64_t>(cst.st_size);
 				if (out_format.empty()) {
@@ -1597,23 +1597,25 @@ void CinderRouterServer::handle_connection(int client_fd)
 	int rrc = read_http_request(client_fd, req);
 	if (rrc == -EAGAIN)
 		return;
+	const ErrorEnvelope err_env =
+		req.path.empty() ? ErrorEnvelope::OpenAi : error_envelope_for_path(req.path);
 	if (rrc == -EFBIG) {
-		send_error_json(client_fd, 413, false, "invalid_request_error", "payload_too_large",
-				"invalid_request_error", "request payload too large", "", false);
+		send_error_envelope(client_fd, 413, err_env, "invalid_request_error",
+		                    "payload_too_large", "request_too_large",
+		                    "request payload too large", "", false);
 		return;
 	}
 	if (rrc == -ETIMEDOUT) {
-		send_error_json(client_fd, 408, false, "invalid_request_error", "request_timeout",
-				"invalid_request_error", "request timed out", "", false);
+		send_error_envelope(client_fd, 408, err_env, "invalid_request_error",
+		                    "request_timeout", "invalid_request_error", "request timed out",
+		                    "", false);
 		return;
 	}
 	if (rrc != 0) {
-		send_error_json(client_fd, 400, false, "invalid_request_error", "bad_request",
-				"invalid_request_error", "malformed HTTP request", "", false);
+		send_error_envelope(client_fd, 400, err_env, "invalid_request_error", "bad_request",
+		                    "invalid_request_error", "malformed HTTP request", "", false);
 		return;
 	}
-
-	const ErrorEnvelope err_env = error_envelope_for_path(req.path);
 
 	/* Block DNS rebinding on loopback listeners (matching cinder-serve). */
 	if (bound_loopback_) {
@@ -1833,10 +1835,9 @@ void CinderRouterServer::handle_connection(int client_fd)
 			int64_t disk_size = 0;
 			std::string modified_at, fmt;
 			inspect_model_disk_meta(m.model_path, disk_size, modified_at, fmt);
-			const int64_t ctx_len =
-				(sl && sl->plan_valid)
-			                ? static_cast<int64_t>(sl->plan.resolved_context_len)
-			                : static_cast<int64_t>(m.context_len);
+			int64_t ctx_len = static_cast<int64_t>(m.context_len);
+			if (sl && sl->plan_valid)
+				ctx_len = static_cast<int64_t>(sl->plan.resolved_context_len);
 			const bool loaded = sl && sl->state == SlotState::Ready;
 
 			auto make_tag = [&](const std::string &name, const std::string &profile_of,
@@ -1902,14 +1903,17 @@ void CinderRouterServer::handle_connection(int client_fd)
 			if (m)
 				inspect_model_disk_meta(m->model_path, disk_size, modified_at, fmt);
 			const uint64_t vram_bytes = sl.metal_reserved_bytes + sl.hip_reserved_bytes;
-			const int64_t ctx_len =
-				sl.plan_valid ? static_cast<int64_t>(sl.plan.resolved_context_len)
-				              : static_cast<int64_t>(m ? m->context_len : 0u);
+			int64_t ctx_len = static_cast<int64_t>(m ? m->context_len : 0u);
+			if (sl.plan_valid)
+				ctx_len = static_cast<int64_t>(sl.plan.resolved_context_len);
 
 			JsonValue item = JsonValue::make_object();
 			item["name"] = sl.id;
 			item["model"] = sl.id;
-			item["size"] = disk_size > 0 ? disk_size : static_cast<int64_t>(vram_bytes);
+			int64_t ps_size = disk_size;
+			if (vram_bytes > 0u)
+				ps_size = static_cast<int64_t>(vram_bytes);
+			item["size"] = ps_size;
 			item["size_vram"] = static_cast<int64_t>(vram_bytes);
 			item["metal_vram_bytes"] = static_cast<int64_t>(sl.metal_reserved_bytes);
 			item["hip_vram_bytes"] = static_cast<int64_t>(sl.hip_reserved_bytes);
@@ -2247,7 +2251,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 	const bool is_tok_util = (req.path == "/tokenize" || req.path == "/detokenize");
 
 	const JsonValue *mv = req_json.find("model");
-	if (is_show && (!mv || mv->is_null())) {
+	if (is_show && (!mv || mv->is_null() || (mv->is_string() && mv->as_string().empty()))) {
 		if (const JsonValue *nv = req_json.find("name"); nv && !nv->is_null()) {
 			mv = nv;
 			model_field_key = "name";

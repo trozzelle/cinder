@@ -453,11 +453,10 @@ struct MockChildServer {
 
 		const bool is_ollama_stream_path =
 			(target == "/api/chat" || target == "/api/generate");
-		const bool ollama_stream =
-			is_ollama_stream_path &&
-			!(parsed.find("stream") && parsed.find("stream")->is_bool() &&
-			  !parsed.find("stream")->as_bool(true));
-
+		const JsonValue *stream_v = parsed.find("stream");
+		const bool ollama_stream_off =
+			stream_v && stream_v->is_bool() && !stream_v->as_bool(true);
+		const bool ollama_stream = is_ollama_stream_path && !ollama_stream_off;
 		if (ollama_stream) {
 			const std::string hdr = "HTTP/1.1 200 OK\r\n"
 						"Content-Type: application/x-ndjson\r\n"
@@ -1759,7 +1758,7 @@ bool test_extended_routes_ollama_and_profiles()
 		                               "{\"model\":\"default\",\"prompt\":\"abc\"}", auth);
 		CHECK(emb_legacy.status == 200, "/api/embeddings must return 200");
 
-		/* /api/show supports both "model" and legacy "name" */
+		/* /api/show supports "model", legacy "name", and empty "model" falling back to "name" */
 		auto show1 =
 			http_request(port, "POST", "/api/show", "{\"model\":\"default\"}", auth);
 		CHECK(show1.status == 200, "/api/show with model must return 200");
@@ -1772,7 +1771,44 @@ bool test_extended_routes_ollama_and_profiles()
 			              fwd["name"].as_string() == "coder",
 			      "/api/show legacy name rewritten to canonical id");
 		}
+		auto show3 = http_request(port, "POST", "/api/show",
+		                          "{\"model\":\"\",\"name\":\"default\"}", auth);
+		CHECK(show3.status == 200, "/api/show empty model falls back to name");
 
+		/* Ollama 405, unknown Ollama route 404, and oversized 413 use flat {"error": ...} */
+		auto m405 = http_request(port, "POST", "/api/tags", "{}", auth);
+		CHECK(m405.status == 405, "POST /api/tags must return 405");
+		JsonValue m405j;
+		CHECK(json_parse(m405.body, m405j) == 0 && m405j.find("error") &&
+		              m405j["error"].is_string(),
+		      "Ollama 405 must use flat error envelope");
+
+		auto u404 = http_request(port, "GET", "/api/nonexistent", "", auth);
+		CHECK(u404.status == 404, "unknown /api/* route must return 404");
+		JsonValue u404j;
+		CHECK(json_parse(u404.body, u404j) == 0 && u404j.find("error") &&
+		              u404j["error"].is_string(),
+		      "unknown /api/* 404 must use flat error envelope");
+
+		CHECK(raw_http_status(port, "POST /api/chat HTTP/1.1\r\n"
+		                            "Host: 127.0.0.1\r\n"
+		                            "Authorization: Bearer router-key\r\n"
+		                            "Content-Length: 20000000\r\n"
+		                            "Connection: close\r\n\r\n") == 413,
+		      "oversized /api/chat must return 413");
+
+		/* GET /api/ps reports size == size_vram for GPU-resident models */
+		auto ps_chk = http_request(port, "GET", "/api/ps", "", auth);
+		CHECK(ps_chk.status == 200, "GET /api/ps check succeeds");
+		JsonValue ps_chk_j;
+		CHECK(json_parse(ps_chk.body, ps_chk_j) == 0 &&
+		              ps_chk_j["models"].as_array().size() == 2u,
+		      "GET /api/ps lists 2 loaded models");
+		for (auto &pm : ps_chk_j["models"].as_array()) {
+			CHECK(pm["size"].as_int() == pm["size_vram"].as_int() &&
+			              pm["size_vram"].as_int() > 0,
+			      "GPU-resident /api/ps entry must report size == size_vram");
+		}
 		/* GET /api/ps now lists both loaded children */
 		auto ps2 = http_request(port, "GET", "/api/ps", "", auth);
 		CHECK(ps2.status == 200, "GET /api/ps after load must return 200");
