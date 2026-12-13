@@ -8,6 +8,7 @@
 #include "model_fit.h"
 
 #include "dflash2_model.h"
+#include "encoder_model.h"
 #include "json.h"
 #include "inkling2_model.h"
 #include "mla_model.h"
@@ -552,6 +553,13 @@ void set_fit_err(std::string *err, std::string msg)
 /* Allocator slack plus activation scratch of one backend holding a model of `cfg`. */
 uint64_t runtime_overhead_bytes(const ModelConfig &cfg)
 {
+	if (cfg.is_bidirectional()) {
+		const uint64_t seq =
+			std::min<uint64_t>(std::max<uint32_t>(cfg.max_seq_len, 512u), 8192u);
+		const uint64_t act_scratch =
+			seq * static_cast<uint64_t>(std::max<uint32_t>(cfg.d_model, 256u)) * 32ull;
+		return 128ull * kMiB + act_scratch;
+	}
 	const uint64_t act_scratch = static_cast<uint64_t>(std::max<uint32_t>(cfg.d_model, 1024u)) * 128ull * 64ull;
 	return 512ull * kMiB + act_scratch;
 }
@@ -892,7 +900,9 @@ int inspect_model_footprint_store(const ModelStore &store,
 	/* Compute KV bytes/token and recurrent/fixed per-slot state bytes across all layers. */
 	uint64_t kv_per_tok = 0u;
 	uint64_t rec_per_slot = 0u;
-	for (uint32_t l = 0u; l < cfg.n_layers; ++l) {
+	out.task = cfg.encoder.task;
+	out.bidirectional = cfg.is_bidirectional();
+	for (uint32_t l = 0u; !cfg.is_bidirectional() && l < cfg.n_layers; ++l) {
 		const LayerKind kind = cfg.layer_kind(l);
 		if (cfg.is_inkling2()) {
 			const uint32_t visits = inkling2_layer_visits(cfg.inkling2, l);
@@ -1077,6 +1087,12 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp,
 			return fail("explicit single-hip: model (" + fmt_gib(fp.total_weight_bytes) +
 				    " weights + state) exceeds available R9700 budget (" + fmt_gib(avail_hip) + ")");
 		}
+		if (fp.bidirectional) {
+			return fail(std::string("explicit ") +
+			            fit_exec_mode_name(req.explicit_mode) +
+			            ": bidirectional encoder models support only single-cpu, "
+			            "single-metal, and single-hip");
+		}
 		auto dev_avail = [&](FitGpuChoice g) -> uint64_t {
 			if (g == FitGpuChoice::Metal)
 				return avail_metal;
@@ -1234,7 +1250,7 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp,
 	}
 
 	auto try_dual = [&]() -> bool {
-		if (!hw.hip_available)
+		if (!hw.hip_available || fp.bidirectional)
 			return false;
 		if (fp.is_moe && fp.routed_expert_bytes > 0u &&
 		    try_expert_split(fp, req, avail_metal, avail_hip, FitGpuChoice::Metal, FitGpuChoice::Hip,
@@ -1464,6 +1480,8 @@ std::string format_fit_plan_json(const ModelFootprint &fp,
 
 	JsonValue model = JsonValue::make_object();
 	model["arch"]                     = fit_arch_name(fp.arch);
+	model["task"] = model_task_name(fp.task);
+	model["bidirectional"] = fp.bidirectional;
 	model["weight_format"]            = fp.weight_format_label;
 	model["is_moe"]                   = fp.is_moe;
 	model["n_layers"]                 = static_cast<int64_t>(fp.n_layers);

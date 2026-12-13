@@ -76,10 +76,11 @@ With `--prefix-cache-disk-mb <M>` greater than `0`, prefix snapshots survive pro
 | Endpoint | Description |
 | --- | --- |
 | `GET /health` | Returns `503` while loading, `200` (`"status":"ok"`) once ready, or `200` (`"status":"dormant"`) after idle memory release (always public). |
-| `GET /v1/models` | OpenAI model listing with `context_length`, `max_model_len`, `architecture`, and `reasoning` capability metadata (plus router placement, `aliases`, and `profiles` in `--router` mode). |
+| `GET /v1/models` | OpenAI model listing with `context_length`, `max_model_len`, `architecture`, `task` (`generation`, `embedding`, or `rerank`), and `reasoning` capability metadata (plus router placement, `aliases`, and `profiles` in `--router` mode). |
 | `POST /v1/chat/completions` | Streaming SSE and non-streaming chat completions (`<think>` → `reasoning_content`, `stream_options.include_usage`, `chat_template_kwargs`, `min_p`, `typical_p`, `repeat_penalty`, `repeat_last_n`, `xtc_*`, `dry_*`, `frequency_penalty`, `presence_penalty`, `logit_bias`, `logprobs`/`top_logprobs`, `thinking_token_budget`, `reasoning_effort`, `return_progress`, periodic `: keep-alive` SSE comments during long prefills, tool calling, structured outputs). |
 | `POST /v1/completions` | Text completions (extended samplers, `frequency_penalty`, `presence_penalty`, `logit_bias`, integer `logprobs`, `return_progress`). |
-| `POST /v1/embeddings` | Single or batched (up to 64) string or token-ID embeddings across all backends and execution modes (`mean`/`last` pooling, optional Matryoshka `dimensions`, `float`/`base64` encoding). |
+| `POST /v1/embeddings` | Single or batched (up to 64) string or token-ID embeddings across causal LLMs and dedicated bidirectional encoders (`auto`/`mean`/`last`/`cls` pooling, SentenceTransformers `Dense` projection stacks, optional Matryoshka `dimensions`, `float`/`base64` encoding). |
+| `POST /v1/rerank`, `/rerank` | Cohere / Jina / TEI-compatible document reranking (up to 1024 documents per request) across cross-encoder rerankers and causal yes/no rerankers (`query`, `documents` as strings or `{"text": ...}`, `top_n`, `return_documents`, `instruction`, `raw_scores`). |
 | `POST /v1/messages` | Anthropic Messages API adapter (streaming SSE with `event: ping` prefill keep-alives and non-streaming, `thinking.budget_tokens`, `cache_control` validation with `cache_creation_input_tokens` / `cache_read_input_tokens`, `min_p`, `repeat_penalty`, tool definitions and `tool_use`/`tool_result` mapping). |
 | `POST /v1/messages/count_tokens` | Anthropic exact prompt token count (`{"input_tokens": N}`) using the same chat template, tool declarations, and thinking mode as `POST /v1/messages` without running inference. |
 | `POST /v1/responses` | Stateless OpenAI Responses API adapter (streaming SSE and non-streaming, `instructions`, multi-item `input` with `reasoning` and `function_call`/`function_call_output`, `reasoning.effort` thinking budgets, extended samplers, function tools, structured outputs; `previous_response_id` is not stored). |
@@ -92,6 +93,16 @@ With `--prefix-cache-disk-mb <M>` greater than `0`, prefix snapshots survive pro
 | `POST /v1/memory/release` | Immediately unload weights into `dormant` state when idle (returns `409` if requests are active). |
 | `GET /metrics` | Prometheus text exposition metrics (queue depth, batch utilization, KV pool usage, prefix cache RAM/SSD counters). |
 | `GET /scope/*` | Cinder Scope interpretability UI and `/scope/api/*` endpoints (loopback only, never cross-origin). |
+
+## Dedicated Embeddings, Bidirectional Encoders & Reranking (`/v1/rerank`)
+
+Cinder runs dedicated embedding and reranker checkpoints natively across CPU, Apple Silicon Metal 4, and AMD R9700 HIP 7 without allocating unused KV cache blocks for bidirectional encoders:
+
+- **Supported families:** BERT (including WordPiece tokenization and `BertForSequenceClassification`), RoBERTa / XLM-RoBERTa / BGE-M3 / `bge-reranker-v2-m3`, ModernBERT (global + local sliding-window attention, fused `Wqkv`/`Wi`, GeGLU/SiLU, `ModernBertForSequenceClassification`), bidirectional EmbeddingGemma (`gemma3_text` with `use_bidirectional_attention`, pre+post RMSNorm, QK-norm, dual-theta RoPE, and SentenceTransformers `modules.json` `Dense` stacks), headless `Qwen3-Embedding`, and causal `Qwen3-Reranker`.
+- **Pooling & framing:** `POST /v1/embeddings` and Ollama `/api/embed` default to `pooling: "auto"` (honoring each checkpoint's convention: `cls` for BERT/XLM-R/BGE-M3, `mean` for EmbeddingGemma/ModernBERT/general LLMs, `last` for `Qwen3-Embedding`), and accept explicit `"auto"`, `"mean"`, `"last"`, or `"cls"`. String inputs are automatically framed with model special tokens and segment IDs; pre-tokenized integer arrays are passed through verbatim. `dimensions` validates against the post-`Dense` output width and re-normalizes Matryoshka prefixes.
+- **Reranking (`POST /v1/rerank` / `POST /rerank`):** Cross-encoder checkpoints evaluate bidirectional `(query, document)` pairs with query-preserving truncation; causal rerankers (`Qwen3-Reranker` or general causal LLMs) score `sigmoid(logit("yes") - logit("no"))` (or raw logit when `raw_scores: true`) and reuse a single shared-query KV prefix across all documents on pure full-attention models. Results are sorted by descending `relevance_score`, tie-broken by ascending `index`, and `GET /metrics` exposes `cinder_serve_rerank_requests_total`.
+- **Task guards:** Generation routes (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/responses`, `/api/chat`, `/api/generate`) return HTTP `400` when serving an embedding or cross-encoder reranker model, and `/v1/rerank` returns HTTP `400` on dedicated non-reranker embedding models.
+
 ## Vision, Images & PDFs
 
 Vision-language models (Qwen-VL Qwen3 / 3.5 / 3.6 / 3.8 / 4, Pixtral / Ministral, Gemma 3 / 4, and LLaVA-SigLIP) accept images (PNG, JPEG, WebP, GIF, HEIC) and PDFs. Vision weights are read from Safetensors checkpoints and FITQ files directly, or from a GGUF multimodal projector supplied with `--mmproj <path>`. Sending media to a model without a vision encoder returns `400`. `GET /v1/models` and `GET /v1/status` report `vision`, `vision_arch`, `vision_device`, and `vision_memory_mb`.
@@ -256,7 +267,15 @@ thinking_token_budget = 8192
 repeat_penalty = 1.05
 repeat_last_n = 128
 temperature = 0.6
+
+[[models]]
+id = "embed"
+model = "google/embeddinggemma-300m"
+role = "embed"          # auto | chat | embed | rerank (defaults auto placement to Metal UMA)
+pin = true              # keep pinned on Metal alongside primary LLMs on R9700
 ```
+
+When a router runs with global `auto_policy = "hip-first"`, models whose detected task is `embedding` or `rerank`—or that declare `role = "embed"` or `role = "rerank"`—automatically default to `metal-first` placement under `mode = "auto"`, keeping small RAG encoders/rerankers co-resident on Apple Silicon unified memory without evicting large LLMs on the R9700 (falling back to HIP if Metal memory is full). Explicit `mode = "single-hip"` or per-model `auto_policy = "hip-first"` always overrides this default.
 
 Requests targeting `coder:fast` or `qwen-coder:fast` route to the already-loaded `coder` child and overlay omitted fields without reloading weights: `temperature`, `top_p`, `top_k`, `min_p`, `typical_p`, `repeat_penalty`, `repeat_last_n`, `presence_penalty`, `frequency_penalty`, `max_tokens`, `enable_thinking`, `reasoning_effort`, and `system_prompt` map into each endpoint's dialect (OpenAI, Anthropic, Responses, or Ollama `options`/`think`), and `thinking_token_budget` applies to OpenAI and Anthropic (setting `0` also disables `think` on Ollama).
 
@@ -279,7 +298,7 @@ Router models accept `draft_mode = "external"` or `"mtp"`; DFlash2 (`--draft-mod
 
 ### Router Endpoints & Lifecycle
 
-- **OpenAI / Anthropic / utility proxy:** `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1/responses`, `POST /tokenize`, and `POST /detokenize` (transparent SSE streaming with client-disconnect cancellation, automatic lazy load, and per-device LRU eviction of idle unpinned models). For `/tokenize` and `/detokenize`, `model` may be omitted when exactly one model is currently loaded or configured.
+- **OpenAI / Anthropic / utility proxy:** `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/rerank`, `POST /rerank`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1/responses`, `POST /tokenize`, and `POST /detokenize` (transparent SSE streaming with client-disconnect cancellation, automatic lazy load, and per-device LRU eviction of idle unpinned models). For `/tokenize` and `/detokenize`, `model` may be omitted when exactly one model is currently loaded or configured.
 - **Ollama proxy & aggregation:** `POST /api/chat`, `POST /api/generate`, `POST /api/embed`, `POST /api/embeddings`, and `POST /api/show` (accepting `model` or legacy `name`) forward to the target child with incremental NDJSON streaming and `<model>:<profile>` overlays. `GET /api/version`, `GET /api/tags` (all configured and cache-discovered models without waking dormant children), and `GET /api/ps` (currently loaded children with VRAM usage, device mode, and context length) are served natively by the router.
 - **Model catalog:** `GET /v1/models` lists configured models, aliases, and `<id>:<profile>` / `<alias>:<profile>` virtual entries with `context_length`, `max_model_len`, placement mode, and profile/alias metadata.
 - **Lifecycle & observability (API-key gated):**

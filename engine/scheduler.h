@@ -13,6 +13,7 @@
 #include <macrdna/metal.h>
 #include <macrdna/metal_ring.h>
 #include "model_config.h"
+#include "encoder_model.h"
 #include "inkling2_model.h"
 #include "draft_hybrid.h"
 #include "model_store.h"
@@ -512,6 +513,17 @@ struct ScoreSequenceResult {
 	std::vector<std::vector<float>>   top_logprobs;    /* [j][<=top_k], descending logprob */
 };
 
+struct RerankOptions {
+	std::string instruction; /* Optional task instruction for causal rerankers */
+	bool raw_scores = false; /* false: sigmoid probability in [0,1]; true: raw logit */
+	const std::atomic<bool> *cancel_flag = nullptr;
+};
+
+struct RerankResult {
+	std::vector<float> scores; /* Parallel to input documents */
+	uint64_t prompt_tokens = 0u;
+};
+
 class DualGpuEngine {
 public:
 	DualGpuEngine();
@@ -527,6 +539,14 @@ public:
 	const Tokenizer   &tokenizer() const { return tok_; }
 	const EngineOptions &options() const { return opts_; }
 	bool               is_zero_copy() const { return shared_zero_copy_; }
+	uint32_t embedding_dim() const
+	{
+		return encoder_output_dim(cfg_);
+	}
+	ModelTask model_task() const
+	{
+		return cfg_.encoder.task;
+	}
 	uint32_t           max_batch_slots() const { return effective_slots_; }
 	uint32_t           effective_kv_seq_limit() const
 	{
@@ -564,11 +584,20 @@ public:
 	 * step_batch() while no request is in flight (-EBUSY otherwise): the server's worker loop drains the
 	 * engine first, so an embedding can never collide with an active generation slot.
 	 */
-	int embed_sequence(const std::vector<int32_t> &ids,
-			   EmbedPoolMode pool,
-			   bool l2_normalize,
-			   std::vector<float> &out,
-			   std::string *err = nullptr);
+	int embed_sequence(const std::vector<int32_t> &ids, EmbedPoolMode pool, bool l2_normalize,
+	                   std::vector<float> &out, std::string *err = nullptr,
+	                   const std::vector<int32_t> *token_type_ids = nullptr);
+
+	/*
+	 * Score `documents` against `query` for POST /v1/rerank.
+	 * Cross-encoder models (BERT / XLM-R / ModernBERT) run bidirectional pair classification;
+	 * causal models (Qwen3-Reranker / general LLMs) score P(yes)/(P(yes)+P(no)) with shared-query
+	 * KV prefix reuse across documents when the model is pure full-attention.
+	 * Rejects dedicated non-reranker embedding models with -ENOTSUP.
+	 */
+	int rerank_documents(const std::string &query, const std::vector<std::string> &documents,
+	                     const RerankOptions &opts, RerankResult &out,
+	                     std::string *err = nullptr);
 
 	/*
 	 * Teacher-forced chunked sequence scoring for PLE/Engram counterfactual lookup
@@ -646,6 +675,7 @@ private:
 	ModelConfig                 cfg_;
 	ModelConfig                 draft_cfg_;
 	Tokenizer                   tok_;
+	EncoderHeadWeights encoder_heads_;
 	std::unique_ptr<PrefixCache> prefix_cache_;
 	std::unique_ptr<ExecState>   exec_;
 

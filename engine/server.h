@@ -174,14 +174,33 @@ private:
 	 */
 	struct EmbedJob {
 		std::vector<std::vector<int32_t>> inputs;
-		EmbedPoolMode                     pool = EmbedPoolMode::Mean;
-		std::vector<std::vector<float>>   out; /* one L2-normalized d_model vector per input */
+		std::vector<std::vector<int32_t>> token_type_ids;
+		EmbedPoolMode pool = EmbedPoolMode::Auto;
+		bool l2_normalize = true;
+		std::vector<std::vector<float>> out; /* one embedding vector per input */
 		std::atomic<bool>                 cancel_flag{false};
 		std::mutex                        mu;
 		std::condition_variable           cv;
 		bool                              done = false;
 		int                               rc   = 0;
 		std::string                       err;
+	};
+
+	/*
+	 * One POST /v1/rerank (or /rerank) request. Shares the idle-engine scheduling turn
+	 * with EmbedJob so rerank batches alternate fairly with chat generation.
+	 */
+	struct RerankJob {
+		std::string query;
+		std::vector<std::string> documents;
+		RerankOptions opts;
+		RerankResult out;
+		std::atomic<bool> cancel_flag{false};
+		std::mutex mu;
+		std::condition_variable cv;
+		bool done = false;
+		int rc = 0;
+		std::string err;
 	};
 
 	/*
@@ -230,6 +249,7 @@ private:
 	std::condition_variable  queue_cv_;
 	std::deque<std::shared_ptr<PendingJob>> queue_;
 	std::deque<std::shared_ptr<EmbedJob>> embed_queue_; /* guarded by queue_mu_ */
+	std::deque<std::shared_ptr<RerankJob>> rerank_queue_;        /* guarded by queue_mu_ */
 	std::deque<std::shared_ptr<ExclusiveTask>> exclusive_queue_; /* guarded by queue_mu_ */
 	std::shared_ptr<ExclusiveTask> exclusive_lease_task_; /* guarded by queue_mu_ */
 	bool        exclusive_lease_active_ = false;           /* guarded by queue_mu_ */
@@ -296,6 +316,7 @@ private:
 	std::atomic<uint64_t>    constrained_requests_total_{0u};
 	std::atomic<uint64_t>    tool_calls_total_{0u};
 	std::atomic<uint64_t>    embedding_requests_total_{0u};
+	std::atomic<uint64_t> rerank_requests_total_{0u};
 
 	/* Shared token trie and thinking tag IDs (built on first use, cleared on unload/stop). */
 	std::mutex trie_mu_;
@@ -331,6 +352,7 @@ private:
 		uint32_t context_length = 0u; /* the active --context-len */
 		uint32_t max_model_len = 0u;  /* the checkpoint's max_seq_len */
 		std::string architecture;
+		std::string task = "generation";
 		bool reasoning = false;
 	};
 	mutable std::mutex meta_mu_;
@@ -341,6 +363,8 @@ private:
 			       const char *err_msg) const;
 	void fail_pending_embed_jobs(std::deque<std::shared_ptr<EmbedJob>> &jobs,
 				     const char *err_msg) const;
+	void fail_pending_rerank_jobs(std::deque<std::shared_ptr<RerankJob>> &jobs,
+	                              const char *err_msg) const;
 	void fail_pending_exclusive_tasks(std::deque<std::shared_ptr<ExclusiveTask>> &tasks,
 					  const char *err_msg) const;
 	void record_job_metrics(const RunStats &st, uint64_t dur_us);
@@ -352,6 +376,9 @@ private:
 				   const std::shared_ptr<EmbedJob> &job,
 				   std::string &reject_msg);
 	void run_embed_job(const std::shared_ptr<EmbedJob> &job);
+	int enqueue_rerank_and_wait(int fd, const std::shared_ptr<RerankJob> &job,
+	                            std::string &reject_msg);
+	void run_rerank_job(const std::shared_ptr<RerankJob> &job);
 	int  run_exclusive_engine_task(std::function<int(DualGpuEngine &, std::string *)> fn,
 				       std::atomic<bool> *cancel_flag,
 				       std::string *err);
@@ -405,6 +432,7 @@ private:
 	void handle_completions(int fd, const std::string &body,
 				const std::unordered_map<std::string, std::string> &headers);
 	void handle_embeddings(int fd, const std::string &body);
+	void handle_rerank(int fd, const std::string &body);
 	void handle_anthropic_messages(int fd, const std::string &body,
 				       const std::unordered_map<std::string, std::string> &headers);
 	void handle_anthropic_count_tokens(int fd, const std::string &body);
