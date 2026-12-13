@@ -185,7 +185,7 @@ Driver management, power/fan tuning, multi-device GPU scheduling (`macrdna gpu`)
 | Family | Examples & features |
 | --- | --- |
 | **Llama** | Llama 2 / 3 / 3.x dense models |
-| **Gemma 1 / 2 / 3** | Gemma 1, Gemma 2, and Gemma 3 text (4-norm, GeGLU, softcapping, 1:1 / 5:1 bounded-ring SWA, local/global RoPE, QK-norm, text-only loading of multimodal checkpoints) |
+| **Gemma 1 / 2 / 3** | Gemma 1, Gemma 2, and Gemma 3 text decoder (4-norm, GeGLU, softcapping, 1:1 / 5:1 bounded-ring SWA, local/global RoPE, QK-norm; multimodal Gemma 3 checkpoints also load their SigLIP vision encoder) |
 | **Qwen 2 / 2.5 / 3** | Dense Qwen2, Qwen2.5, and Qwen3 models |
 | **Qwen 3.5 / 3.6** | Hybrid Gated DeltaNet + Full Attention, MoE, embedded MTP |
 | **Qwen 4** | mHC, QSA, PLE, MoE, standalone or embedded MTP |
