@@ -1104,8 +1104,8 @@ struct MlaRouterParams {
 struct SwigluLimitParams {
 	cinder_u32 count;
 	float      limit;
-	cinder_u32 pad0;
-	cinder_u32 pad1;
+	cinder_u32 d_ff;
+	cinder_u32 fused;
 };
 
 /* mla_moe_gate_up_limit: routed-expert gate / up (FP16 [n_local][d_ff_exp][d_model]) with the limited SwiGLU. */

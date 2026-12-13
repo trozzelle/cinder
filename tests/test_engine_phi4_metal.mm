@@ -305,7 +305,7 @@ struct SynthPhi4 {
 		}
 	}
 
-	bool write_gguf(const fs::path &path, bool fused) const
+	bool write_gguf(const fs::path &path, bool fused, bool include_ffn_bias = false) const
 	{
 		GgufWriter g;
 		g.kv_str("general.architecture", "phi3");
@@ -370,9 +370,19 @@ struct SynthPhi4 {
 				gu.insert(gu.end(), lw.wg.begin(), lw.wg.end());
 				gu.insert(gu.end(), lw.wu.begin(), lw.wu.end());
 				g.f32_tensor(p + "ffn_up.weight", {d_model, 2u * d_ff}, gu);
+				if (include_ffn_bias) {
+					g.f32_tensor(p + "ffn_up.bias", {2u * d_ff}, lw.bgu);
+				}
 			} else {
 				g.f32_tensor(p + "ffn_gate.weight", {d_model, d_ff}, lw.wg);
 				g.f32_tensor(p + "ffn_up.weight", {d_model, d_ff}, lw.wu);
+				if (include_ffn_bias) {
+					std::vector<float> bg(lw.bgu.begin(),
+					                      lw.bgu.begin() + d_ff);
+					std::vector<float> bu(lw.bgu.begin() + d_ff, lw.bgu.end());
+					g.f32_tensor(p + "ffn_gate.bias", {d_ff}, bg);
+					g.f32_tensor(p + "ffn_up.bias", {d_ff}, bu);
+				}
 			}
 			g.f32_tensor(p + "ffn_down.weight", {d_ff, d_model}, lw.wd);
 			g.f32_tensor(p + "ffn_down.bias", {d_model}, lw.bd);
@@ -463,23 +473,10 @@ struct Scenario {
 	bool batched_tail = false;
 };
 
-bool run_scenario(ComputeBackend &be, const ModelStore &store, const ModelConfig &cfg,
-                  const Scenario &sc, std::vector<float> &out)
+bool run_loaded_scenario_body(ComputeBackend &be, const ModelConfig &cfg, const Scenario &sc,
+                              std::vector<float> &out)
 {
 	out.clear();
-	if (be.load_model(store, cfg, 0u, cfg.n_layers, true, true) != 0)
-		return false;
-	if (be.kind() == BackendKind::Metal && be.set_matmul_path(sc.path) != 0)
-		return false;
-	KvPoolConfig kv{};
-	kv.max_seq_len = sc.max_seq;
-	kv.max_slots = sc.max_slots;
-	kv.kv_type_k = sc.kv_type;
-	kv.kv_type_v = sc.kv_type;
-	kv.prefill_chunk = sc.prefill_chunk;
-	if (be.alloc_state_paged(kv) != 0)
-		return false;
-
 	const uint32_t V = cfg.vocab_size;
 	std::vector<float> row(V);
 	std::vector<uint32_t> lens(sc.max_slots);
@@ -534,6 +531,25 @@ bool run_scenario(ComputeBackend &be, const ModelStore &store, const ModelConfig
 	return true;
 }
 
+bool run_scenario(ComputeBackend &be, const ModelStore &store, const ModelConfig &cfg,
+                  const Scenario &sc, std::vector<float> &out)
+{
+	out.clear();
+	if (be.load_model(store, cfg, 0u, cfg.n_layers, true, true) != 0)
+		return false;
+	if (be.kind() == BackendKind::Metal && be.set_matmul_path(sc.path) != 0)
+		return false;
+	KvPoolConfig kv{};
+	kv.max_seq_len = sc.max_seq;
+	kv.max_slots = sc.max_slots;
+	kv.kv_type_k = sc.kv_type;
+	kv.kv_type_v = sc.kv_type;
+	kv.prefill_chunk = sc.prefill_chunk;
+	if (be.alloc_state_paged(kv) != 0)
+		return false;
+	return run_loaded_scenario_body(be, cfg, sc, out);
+}
+
 void expect_parity(const char *label, const ModelStore &store, const ModelConfig &cfg,
                    const Scenario &sc, double tol)
 {
@@ -567,6 +583,8 @@ void test_phi4_gguf_and_hf_parity()
 	TempDir td("parity");
 	const fs::path gguf_fused = td.path / "phi4_fused.gguf";
 	const fs::path gguf_split = td.path / "phi4_split.gguf";
+	const fs::path gguf_fused_bgu = td.path / "phi4_fused_bgu.gguf";
+	const fs::path gguf_split_bgu = td.path / "phi4_split_bgu.gguf";
 	const fs::path hf_dir = td.path / "phi4_hf";
 	const fs::path hf_bias_dir = td.path / "phi4_hf_bgu";
 	fs::create_directories(hf_dir);
@@ -574,13 +592,17 @@ void test_phi4_gguf_and_hf_parity()
 
 	CHECK(m.write_gguf(gguf_fused, true), "write fused GGUF");
 	CHECK(m.write_gguf(gguf_split, false), "write split GGUF");
+	CHECK(m.write_gguf(gguf_fused_bgu, true, true), "write fused FFN-bias GGUF");
+	CHECK(m.write_gguf(gguf_split_bgu, false, true), "write split FFN-bias GGUF");
 	m.write_hf_dir(hf_dir, false);
 	m.write_hf_dir(hf_bias_dir, true);
 
-	std::unique_ptr<ModelStore> s_fused, s_split, s_hf, s_hf_bias;
-	ModelConfig c_fused{}, c_split{}, c_hf{}, c_hf_bias{};
+	std::unique_ptr<ModelStore> s_fused, s_split, s_fused_bgu, s_split_bgu, s_hf, s_hf_bias;
+	ModelConfig c_fused{}, c_split{}, c_fused_bgu{}, c_split_bgu{}, c_hf{}, c_hf_bias{};
 	open_phi4(gguf_fused, s_fused, c_fused);
 	open_phi4(gguf_split, s_split, c_split);
+	open_phi4(gguf_fused_bgu, s_fused_bgu, c_fused_bgu);
+	open_phi4(gguf_split_bgu, s_split_bgu, c_split_bgu);
 	open_phi4(hf_dir, s_hf, c_hf);
 	open_phi4(hf_bias_dir, s_hf_bias, c_hf_bias);
 
@@ -594,6 +616,10 @@ void test_phi4_gguf_and_hf_parity()
 		sc.path = MatmulPath::Auto;
 		expect_parity("phi4 gguf-fused short flash+decode", *s_fused, c_fused, sc, 3e-3);
 		expect_parity("phi4 gguf-split short flash+decode", *s_split, c_split, sc, 3e-3);
+		expect_parity("phi4 gguf-fused-bgu short flash+decode", *s_fused_bgu, c_fused_bgu,
+		              sc, 3e-3);
+		expect_parity("phi4 gguf-split-bgu short flash+decode", *s_split_bgu, c_split_bgu,
+		              sc, 3e-3);
 		expect_parity("phi4 hf-bgu short flash+decode", *s_hf_bias, c_hf_bias, sc, 3e-3);
 	}
 
@@ -607,47 +633,111 @@ void test_phi4_gguf_and_hf_parity()
 		sc.path = MatmulPath::Scalar;
 		expect_parity("phi4 gguf-fused long scalar", *s_fused, c_fused, sc, 2e-3);
 		expect_parity("phi4 gguf-split long scalar", *s_split, c_split, sc, 2e-3);
+		expect_parity("phi4 gguf-fused-bgu long scalar", *s_fused_bgu, c_fused_bgu, sc,
+		              2e-3);
+		expect_parity("phi4 gguf-split-bgu long scalar", *s_split_bgu, c_split_bgu, sc,
+		              2e-3);
 		expect_parity("phi4 hf-safetensors long scalar", *s_hf, c_hf, sc, 2e-3);
 		expect_parity("phi4 hf-bgu long scalar", *s_hf_bias, c_hf_bias, sc, 2e-3);
 
 		auto mf = create_metal_backend(nullptr);
 		auto ms = create_metal_backend(nullptr);
 		auto mh = create_metal_backend(nullptr);
-		CHECK(mf && ms && mh, "create Metal backends for fused/split parity");
-		std::vector<float> out_fused, out_split, out_hf;
+		auto mfb = create_metal_backend(nullptr);
+		auto msb = create_metal_backend(nullptr);
+		auto mhb = create_metal_backend(nullptr);
+		CHECK(mf && ms && mh && mfb && msb && mhb,
+		      "create Metal backends for fused/split parity");
+		std::vector<float> out_fused, out_split, out_hf, out_fused_bgu, out_split_bgu,
+			out_hf_bgu;
 		CHECK(run_scenario(*mf, *s_fused, c_fused, sc, out_fused) &&
 		              run_scenario(*ms, *s_split, c_split, sc, out_split) &&
-		              run_scenario(*mh, *s_hf, c_hf, sc, out_hf),
+		              run_scenario(*mh, *s_hf, c_hf, sc, out_hf) &&
+		              run_scenario(*mfb, *s_fused_bgu, c_fused_bgu, sc, out_fused_bgu) &&
+		              run_scenario(*msb, *s_split_bgu, c_split_bgu, sc, out_split_bgu) &&
+		              run_scenario(*mhb, *s_hf_bias, c_hf_bias, sc, out_hf_bgu),
 		      "run Metal fused/split/HF scenarios");
 		const double peak = std::max(1.0, ref_peak(out_fused));
 		const double diff_fs = max_abs(out_fused, out_split) / peak;
 		const double diff_fh = max_abs(out_fused, out_hf) / peak;
+		const double peak_bgu = std::max(1.0, ref_peak(out_fused_bgu));
+		const double diff_fs_bgu = max_abs(out_fused_bgu, out_split_bgu) / peak_bgu;
+		const double diff_fh_bgu = max_abs(out_fused_bgu, out_hf_bgu) / peak_bgu;
 		std::printf("  %-44s norm_diff=%.3e\n", "phi4 metal fused vs split", diff_fs);
 		std::printf("  %-44s norm_diff=%.3e\n", "phi4 metal fused gguf vs hf", diff_fh);
+		std::printf("  %-44s norm_diff=%.3e\n", "phi4 metal fused vs split (bgu)",
+		            diff_fs_bgu);
+		std::printf("  %-44s norm_diff=%.3e\n", "phi4 metal fused gguf vs hf (bgu)",
+		            diff_fh_bgu);
 		CHECK(diff_fs <= 1e-4, "Metal fused vs split parity");
 		CHECK(diff_fh <= 1e-4, "Metal fused GGUF vs HF parity");
+		CHECK(diff_fs_bgu <= 1e-4, "Metal split ffn_gate.bias+ffn_up.bias vs fused bgu");
+		CHECK(diff_fh_bgu <= 1e-4, "Metal fused GGUF vs HF FFN-bias parity");
 	}
 
-	/* 3. Verify LongRoPE short vs. long regime produces distinct logits on Metal */
+	/* 3. Single-instance LongRoPE regime switching and rejected alloc_state_paged preservation */
 	{
 		Scenario sc_short;
 		sc_short.max_seq = 64u;
 		sc_short.prefill_chunk = 16u;
 		sc_short.seq_len = 20u;
 		sc_short.n_decode = 1u;
+		sc_short.path = MatmulPath::Scalar;
 
 		Scenario sc_long = sc_short;
 		sc_long.max_seq = 128u;
 
-		auto m0 = create_metal_backend(nullptr);
-		auto m1 = create_metal_backend(nullptr);
+		auto cpu_s = create_cpu_backend();
+		auto cpu_l = create_cpu_backend();
+		auto m_switch = create_metal_backend(nullptr);
+		CHECK(cpu_s && cpu_l && m_switch, "create backends for LongRoPE switch test");
+
+		std::vector<float> ref_short, ref_long;
+		CHECK(run_scenario(*cpu_s, *s_fused, c_fused, sc_short, ref_short) &&
+		              run_scenario(*cpu_l, *s_fused, c_fused, sc_long, ref_long),
+		      "run CPU LongRoPE short and long baselines");
+
+		CHECK(m_switch->load_model(*s_fused, c_fused, 0u, c_fused.n_layers, true, true) ==
+		              0,
+		      "load Metal backend for LongRoPE switch");
+		CHECK(m_switch->set_matmul_path(sc_short.path) == 0, "set Metal scalar path");
+
+		KvPoolConfig kv_short{};
+		kv_short.max_seq_len = sc_short.max_seq;
+		kv_short.max_slots = sc_short.max_slots;
+		kv_short.kv_type_k = sc_short.kv_type;
+		kv_short.kv_type_v = sc_short.kv_type;
+		kv_short.prefill_chunk = sc_short.prefill_chunk;
+		CHECK(m_switch->alloc_state_paged(kv_short) == 0, "alloc_state_paged short regime");
+
+		KvPoolConfig kv_bad = kv_short;
+		kv_bad.max_seq_len = 0u;
+		CHECK(m_switch->alloc_state_paged(kv_bad) == -EINVAL,
+		      "reject alloc_state_paged with max_seq_len == 0");
+
 		std::vector<float> out_short, out_long;
-		CHECK(run_scenario(*m0, *s_fused, c_fused, sc_short, out_short) &&
-		              run_scenario(*m1, *s_fused, c_fused, sc_long, out_long),
-		      "run Metal LongRoPE short vs long");
+		CHECK(run_loaded_scenario_body(*m_switch, c_fused, sc_short, out_short),
+		      "run short regime after rejected alloc_state_paged");
+		const double diff_short =
+			max_abs(ref_short, out_short) / std::max(1.0, ref_peak(ref_short));
+		std::printf("  %-44s norm_diff=%.3e\n", "phi4 metal switch short (post-reject)",
+		            diff_short);
+		CHECK(diff_short <= 2e-3,
+		      "rejected alloc_state_paged preserves short-regime Metal parity");
+
+		KvPoolConfig kv_long = kv_short;
+		kv_long.max_seq_len = sc_long.max_seq;
+		CHECK(m_switch->alloc_state_paged(kv_long) == 0,
+		      "re-allocate single Metal backend to long regime");
+		CHECK(run_loaded_scenario_body(*m_switch, c_fused, sc_long, out_long),
+		      "run long regime after single-instance switch");
+		const double diff_long =
+			max_abs(ref_long, out_long) / std::max(1.0, ref_peak(ref_long));
 		const double regime_diff = max_abs(out_short, out_long);
+		std::printf("  %-44s norm_diff=%.3e\n", "phi4 metal switch long", diff_long);
 		std::printf("  %-44s abs_diff=%.3e\n", "phi4 metal longrope short vs long",
 		            regime_diff);
+		CHECK(diff_long <= 2e-3, "single-instance switched Metal long-regime parity");
 		CHECK(regime_diff > 1e-4, "LongRoPE short vs. long regime changes Metal logits");
 	}
 

@@ -454,6 +454,7 @@ struct MetalLayerWeights {
 	bool has_ffn_gate_up = false;
 	MetalWeight ffn_gate_up;
 	id<MTLBuffer> ffn_gate_up_bias = nil;
+	id<MTLBuffer> ffn_gate_bias = nil;
 	id<MTLBuffer> ffn_up_bias = nil;
 	id<MTLBuffer> ffn_down_bias = nil;
 
@@ -1065,26 +1066,43 @@ public:
 
 	int alloc_state_paged(const KvPoolConfig &cfg) override
 	{
-		if (cfg_.rope_scaling.type == RopeScalingType::LongRope && !cfg_.uses_mla() &&
-		    !cfg_.is_inkling2() && cfg_.encoder.use_rope) {
+		id<MTLBuffer> new_rope_buf = nil;
+		float new_rope_mscale = rope_mscale_;
+		bool update_longrope = false;
+		if ((!layers_.empty() || mtp_.loaded) && cfg.max_seq_len > 0u &&
+		    cfg_.rope_scaling.type == RopeScalingType::LongRope && !cfg_.uses_mla() &&
+		    !cfg_.is_inkling2() && (!cfg_.is_bidirectional() || cfg_.encoder.use_rope)) {
 			const uint32_t rdim =
 				(cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
 			if (rdim >= 2u) {
-				int rrc = sync();
-				if (rrc != 0)
-					return rrc;
 				std::vector<float> tbl;
-				rrc = compute_rope_inv_freq(rdim, cfg_.rope_theta,
-				                            cfg_.rope_scaling, tbl, rope_mscale_,
-				                            cfg.max_seq_len);
+				const int rrc = compute_rope_inv_freq(
+					rdim, cfg_.rope_theta, cfg_.rope_scaling, tbl,
+					new_rope_mscale, cfg.max_seq_len);
 				if (rrc != 0)
 					return rrc;
-				rrc = upload_rope_table(tbl, rope_inv_freq_buf_);
-				if (rrc != 0)
-					return rrc;
+				new_rope_buf = alloc_shared_buf(tbl.size() * sizeof(float));
+				if (new_rope_buf == nil)
+					return -ENOMEM;
+				std::memcpy([new_rope_buf contents], tbl.data(),
+				            tbl.size() * sizeof(float));
+				update_longrope = true;
 			}
 		}
-		return state_coord_.alloc_state_paged(cfg, *this);
+		const int rc = state_coord_.alloc_state_paged(cfg, *this);
+		if (rc != 0) {
+			release_buf(new_rope_buf);
+			return rc;
+		}
+		if (update_longrope) {
+			const int sync_rc = sync();
+			release_buf(rope_inv_freq_buf_);
+			rope_inv_freq_buf_ = new_rope_buf;
+			rope_mscale_ = new_rope_mscale;
+			if (sync_rc != 0)
+				return sync_rc;
+		}
+		return 0;
 	}
 
 	bool can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const override
@@ -4177,6 +4195,7 @@ private:
 		release_buf(lw.ffn_post_norm_b);
 		release_weight(lw.ffn_gate_up);
 		release_buf(lw.ffn_gate_up_bias);
+		release_buf(lw.ffn_gate_bias);
 		release_buf(lw.ffn_up_bias);
 		release_buf(lw.ffn_down_bias);
 		lw.has_ffn_gate_up = false;
@@ -5790,6 +5809,10 @@ private:
 				return rc;
 		}
 		if ((rc = upload_matrix_weight(*m.dense_ffn.down, lw.ffn_down)) != 0)
+			return rc;
+		if (m.dense_ffn.gate_bias &&
+		    (rc = upload_f32_tensor(m.dense_ffn.gate_bias, m.dense_ffn.d_ff,
+		                            lw.ffn_gate_bias)) != 0)
 			return rc;
 		if (m.dense_ffn.up_bias &&
 		    (rc = upload_f32_tensor(m.dense_ffn.up_bias, m.dense_ffn.d_ff,
@@ -7476,17 +7499,37 @@ private:
 			encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_gate_up,
 			              lw.ffn_gate_up_bias, fused_gate_up_buf_);
 
-			MetalGeGluParams gp{};
-			gp.n_rows = n_tokens;
-			gp.d_ff = d_ff;
-			gp.mode = (cfg_.ffn_act == FfnActivation::GeGluTanh) ? 1u : 2u;
-			gp.fused = 1u;
-			[enc setComputePipelineState:pso_geglu_];
-			[enc setBuffer:fused_gate_up_buf_ offset:0 atIndex:0];
-			[enc setBuffer:dummy_buf_ offset:0 atIndex:1];
-			[enc setBuffer:ffn_gate_buf_ offset:0 atIndex:2];
-			[enc setBytes:&gp length:sizeof(gp) atIndex:3];
-			dispatch_1d(enc, pso_geglu_, n_ff);
+			if (cfg_.ffn_act != FfnActivation::GeGluTanh &&
+			    cfg_.ffn_act != FfnActivation::GeGluExact && cfg_.is_glm5() &&
+			    cfg_.swiglu_limit > 0.0f) {
+				SwigluLimitParams sp{};
+				sp.count = n_ff;
+				sp.limit = cfg_.swiglu_limit;
+				sp.d_ff = d_ff;
+				sp.fused = 1u;
+				[enc setComputePipelineState:pso_swiglu_limit_];
+				[enc setBuffer:fused_gate_up_buf_ offset:0 atIndex:0];
+				[enc setBuffer:dummy_buf_ offset:0 atIndex:1];
+				[enc setBuffer:ffn_gate_buf_ offset:0 atIndex:2];
+				[enc setBytes:&sp length:sizeof(sp) atIndex:3];
+				dispatch_1d(enc, pso_swiglu_limit_, n_ff);
+			} else {
+				MetalGeGluParams gp{};
+				gp.n_rows = n_tokens;
+				gp.d_ff = d_ff;
+				gp.mode =
+					(cfg_.ffn_act == FfnActivation::GeGluExact)
+						? 0u
+						: ((cfg_.ffn_act == FfnActivation::GeGluTanh) ? 1u
+				                                                              : 2u);
+				gp.fused = 1u;
+				[enc setComputePipelineState:pso_geglu_];
+				[enc setBuffer:fused_gate_up_buf_ offset:0 atIndex:0];
+				[enc setBuffer:dummy_buf_ offset:0 atIndex:1];
+				[enc setBuffer:ffn_gate_buf_ offset:0 atIndex:2];
+				[enc setBytes:&gp length:sizeof(gp) atIndex:3];
+				dispatch_1d(enc, pso_geglu_, n_ff);
+			}
 
 			encode_matmul(enc, ffn_gate_buf_, n_tokens, lw.ffn_down, lw.ffn_down_bias,
 			              out_buf);
@@ -7496,7 +7539,8 @@ private:
 		const uint32_t d_ff = lw.ffn_gate.R;
 		const uint32_t n_ff = n_tokens * d_ff;
 
-		encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_gate, nil, ffn_gate_buf_);
+		encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_gate, lw.ffn_gate_bias,
+		              ffn_gate_buf_);
 		encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_up, lw.ffn_up_bias, ffn_up_buf_);
 
 		if (cfg_.is_glm5() && cfg_.swiglu_limit > 0.0f) {
@@ -7689,7 +7733,8 @@ private:
 			dispatch_1d(enc, pso_gelu_, n_ff);
 			act_buf = ffn_up_buf_;
 		} else {
-			encode_matmul(enc, ffn_in, n_tokens, lw.ffn_gate, nil, ffn_gate_buf_);
+			encode_matmul(enc, ffn_in, n_tokens, lw.ffn_gate, lw.ffn_gate_bias,
+			              ffn_gate_buf_);
 			encode_matmul(enc, ffn_in, n_tokens, lw.ffn_up, lw.ffn_up_bias,
 			              ffn_up_buf_);
 			if (act == FfnActivation::SwiGlu) {
