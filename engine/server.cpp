@@ -1032,6 +1032,10 @@ int ingest_video(std::string_view uri, VisionDetailLevel detail, const JsonValue
 		err = at + ": system messages cannot contain videos";
 		return -EINVAL;
 	}
+	if (cm.role != "user") {
+		err = at + ": only user messages can contain videos";
+		return -EINVAL;
+	}
 	VideoLoadOptions vopt = base_opt;
 	if (fps_v && !fps_v->is_null()) {
 		if (!fps_v->is_number()) {
@@ -1045,7 +1049,8 @@ int ingest_video(std::string_view uri, VisionDetailLevel detail, const JsonValue
 		}
 		vopt.fps = fv;
 	}
-	if (max_frames_v && !max_frames_v->is_null()) {
+	const bool explicit_max_frames = (max_frames_v && !max_frames_v->is_null());
+	if (explicit_max_frames) {
 		if (!max_frames_v->is_int()) {
 			err = at + ".max_frames: must be an integer";
 			return -EINVAL;
@@ -1063,7 +1068,17 @@ int ingest_video(std::string_view uri, VisionDetailLevel detail, const JsonValue
 			return -EINVAL;
 		}
 	} else {
-		vopt.max_frames = std::min<uint32_t>(vopt.max_frames, static_cast<uint32_t>(kMaxRequestImages));
+		if (ing.images.size() >= kMaxRequestImages) {
+			err = "too many images/frames in one request (at most " + std::to_string(kMaxRequestImages) + ")";
+			return -EINVAL;
+		}
+		const uint32_t remaining = static_cast<uint32_t>(kMaxRequestImages - ing.images.size());
+		if (explicit_max_frames && vopt.max_frames > remaining) {
+			err = "too many images/frames in one request (at most " + std::to_string(kMaxRequestImages) + ")";
+			return -EINVAL;
+		}
+		vopt.max_frames = std::min<uint32_t>(vopt.max_frames, remaining);
+		vopt.min_frames = std::min<uint32_t>(vopt.min_frames, vopt.max_frames);
 	}
 
 	DecodedVideo vid;

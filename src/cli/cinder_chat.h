@@ -55,7 +55,7 @@ struct ChatMessage {
 /* Maximum raw size of one --image / /image file. */
 constexpr uint64_t kChatMaxImageFileBytes = 32u * 1024u * 1024u;
 /* Maximum raw size of one --video / /video file. */
-constexpr uint64_t kChatMaxVideoFileBytes = 64u * 1024u * 1024u;
+constexpr uint64_t kChatMaxVideoFileBytes = 256u * 1024u * 1024u;
 
 /* Read `path`, detect PNG/JPEG/WebP/GIF/HEIC/PDF (magic bytes, then extension) and produce a
  * `data:<mime>;base64,...` URI. Returns 0, or a negative errno with a message in `err`. */

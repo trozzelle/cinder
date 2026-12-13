@@ -160,6 +160,8 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 				return reject(err, pat + ": input_video requires a vision-capable model (one loaded with an mmproj or embedded vision tensors)");
 			if (m.role == "system")
 				return reject(err, pat + ": system messages cannot contain videos");
+			if (m.role != "user")
+				return reject(err, pat + ": only user messages can contain videos");
 			const JsonValue *vu  = p.find("video_url");
 			const JsonValue *url = vu;
 			const JsonValue *det = p.find("detail");
@@ -182,7 +184,8 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 					return reject(err, pat + ".fps: must be in [0.1, 30.0]");
 				vopt.fps = fv;
 			}
-			if (mf && !mf->is_null()) {
+			const bool explicit_max_frames = (mf && !mf->is_null());
+			if (explicit_max_frames) {
 				if (!mf->is_int())
 					return reject(err, pat + ".max_frames: must be an integer");
 				const int64_t mv = mf->as_int(0);
@@ -196,8 +199,15 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 					return reject(err, "too many videos in one request (at most " +
 								   std::to_string(kMaxResponsesVideos) + ")");
 			} else {
-				vopt.max_frames = std::min<uint32_t>(
-					vopt.max_frames, static_cast<uint32_t>(std::max<size_t>(media.max_images, 1u)));
+				if (media.images.size() >= media.max_images)
+					return reject(err, "too many images/frames in one request (at most " +
+								   std::to_string(media.max_images) + ")");
+				const uint32_t remaining = static_cast<uint32_t>(media.max_images - media.images.size());
+				if (explicit_max_frames && vopt.max_frames > remaining)
+					return reject(err, "too many images/frames in one request (at most " +
+								   std::to_string(media.max_images) + ")");
+				vopt.max_frames = std::min<uint32_t>(vopt.max_frames, remaining);
+				vopt.min_frames = std::min<uint32_t>(vopt.min_frames, vopt.max_frames);
 			}
 			DecodedVideo vid;
 			std::string  ve;
@@ -252,7 +262,8 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 }
 
 /* An array of text parts (input_text / output_text / text / refusal), joined into out. */
-int parse_text_parts(const JsonValue &parts, const std::string &at, std::string &out, std::string &err)
+int parse_text_parts(const JsonValue &parts, const std::string &at, std::string &out, std::string &err,
+		     bool vision_enabled = false, std::string_view role = {})
 {
 	out.clear();
 	for (size_t i = 0u; i < parts.as_array().size(); i++) {
@@ -269,9 +280,13 @@ int parse_text_parts(const JsonValue &parts, const std::string &at, std::string 
 			key = "text";
 		else if (t == "refusal")
 			key = "refusal";
-		else if (t == "input_image" || t == "input_video" || t == "input_file")
+		else if (t == "input_image" || t == "input_video" || t == "input_file") {
+			if (vision_enabled)
+				return reject(err, pat + ": " +
+							   std::string(role.empty() ? "this" : role) +
+							   " messages cannot contain " + t);
 			return reject(err, pat + ": " + t + " requires a vision-capable model (one loaded with an mmproj or embedded vision tensors)");
-		else
+		} else
 			return reject(err, pat + ": unsupported content part type '" + t + "' (only text parts are supported)");
 		const JsonValue *text = p.find(key);
 		if (!text || !text->is_string())
@@ -359,7 +374,7 @@ int InputTranslator::add_item(const JsonValue &item, const std::string &at, std:
 		} else if (content->is_string()) {
 			text = content->as_string();
 		} else if (content->is_array()) {
-			if (parse_text_parts(*content, at + ".content", text, err) != 0)
+			if (parse_text_parts(*content, at + ".content", text, err, media_.opt != nullptr, r) != 0)
 				return -EINVAL;
 		} else {
 			return reject(err, at + ".content: must be a string or an array of content parts");
@@ -413,7 +428,7 @@ int InputTranslator::add_item(const JsonValue &item, const std::string &at, std:
 		if (output->is_string()) {
 			m.content = output->as_string();
 		} else if (output->is_array()) {
-			if (parse_text_parts(*output, at + ".output", m.content, err) != 0)
+			if (parse_text_parts(*output, at + ".output", m.content, err, media_.opt != nullptr, "tool") != 0)
 				return -EINVAL;
 		} else {
 			return reject(err, at + ".output: must be a string or an array of text parts");

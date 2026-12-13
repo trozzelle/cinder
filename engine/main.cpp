@@ -294,15 +294,23 @@ int load_cli_images(const std::vector<std::string> &paths, const EngineOptions &
 int load_cli_videos(const std::vector<std::string> &paths, const EngineOptions &opts, bool native_video,
 		    std::vector<DecodedImage> &images, std::vector<DecodedVideo> &videos)
 {
-	VideoLoadOptions vopt;
-	vopt.allow_local_files = true;
-	vopt.fps               = opts.video_fps;
-	vopt.min_frames        = 2u;
-	vopt.max_frames        = native_video
-					 ? opts.max_video_frames
-					 : std::min<uint32_t>(opts.max_video_frames, static_cast<uint32_t>(kMaxCliImages));
-	vopt.max_raw_bytes     = opts.max_video_bytes;
+	VideoLoadOptions base_vopt;
+	base_vopt.allow_local_files = true;
+	base_vopt.fps               = opts.video_fps;
+	base_vopt.min_frames        = 2u;
+	base_vopt.max_frames        = opts.max_video_frames;
+	base_vopt.max_raw_bytes     = opts.max_video_bytes;
 	for (const std::string &path : paths) {
+		VideoLoadOptions vopt = base_vopt;
+		if (!native_video) {
+			if (images.size() >= kMaxCliImages) {
+				std::fprintf(stderr, "Error: too many images/frames (max %zu per request)\n", kMaxCliImages);
+				return -1;
+			}
+			const uint32_t remaining = static_cast<uint32_t>(kMaxCliImages - images.size());
+			vopt.max_frames = std::min<uint32_t>(vopt.max_frames, remaining);
+			vopt.min_frames = std::min<uint32_t>(vopt.min_frames, vopt.max_frames);
+		}
 		DecodedVideo vid;
 		std::string  verr;
 		if (vision_load_video_file(path, vopt, vid, &verr) != 0) {

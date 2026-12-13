@@ -929,12 +929,30 @@ static std::string detect_video_mime(const std::string &bytes, const std::string
 {
 	const auto *p = reinterpret_cast<const unsigned char *>(bytes.data());
 	const size_t n = bytes.size();
+	/* Reject known still-image / document magic bytes even if misnamed with a video extension. */
+	if ((n >= 8u && p[0] == 0x89u && p[1] == 'P' && p[2] == 'N' && p[3] == 'G' &&
+	     p[4] == 0x0Du && p[5] == 0x0Au && p[6] == 0x1Au && p[7] == 0x0Au) ||
+	    (n >= 3u && p[0] == 0xFFu && p[1] == 0xD8u && p[2] == 0xFFu) ||
+	    (n >= 12u && std::memcmp(p, "RIFF", 4u) == 0 && std::memcmp(p + 8, "WEBP", 4u) == 0) ||
+	    (n >= 5u && std::memcmp(p, "%PDF-", 5u) == 0) ||
+	    (n >= 2u && p[0] == 'B' && p[1] == 'M') ||
+	    (n >= 4u && ((p[0] == 'I' && p[1] == 'I' && p[2] == 0x2Au && p[3] == 0x00u) ||
+			 (p[0] == 'M' && p[1] == 'M' && p[2] == 0x00u && p[3] == 0x2Au)))) {
+		return {};
+	}
 	if (n >= 6u && (std::memcmp(p, "GIF87a", 6u) == 0 || std::memcmp(p, "GIF89a", 6u) == 0))
 		return "image/gif";
 	if (n >= 4u && p[0] == 0x1Au && p[1] == 0x45u && p[2] == 0xDFu && p[3] == 0xA3u)
 		return "video/webm";
 	if (n >= 12u && std::memcmp(p + 4, "ftyp", 4u) == 0) {
-		if (std::memcmp(p + 8, "qt  ", 4u) == 0)
+		const unsigned char *b = p + 8;
+		if (std::memcmp(b, "heic", 4u) == 0 || std::memcmp(b, "heix", 4u) == 0 ||
+		    std::memcmp(b, "hevc", 4u) == 0 || std::memcmp(b, "hevx", 4u) == 0 ||
+		    std::memcmp(b, "mif1", 4u) == 0 || std::memcmp(b, "msf1", 4u) == 0 ||
+		    std::memcmp(b, "avif", 4u) == 0 || std::memcmp(b, "avis", 4u) == 0) {
+			return {};
+		}
+		if (std::memcmp(b, "qt  ", 4u) == 0)
 			return "video/quicktime";
 		return "video/mp4";
 	}
@@ -969,7 +987,7 @@ int encode_video_file_as_data_uri(const std::string &path, std::string &out_uri,
 		return -EIO;
 	}
 	if (static_cast<uint64_t>(size) > kChatMaxVideoFileBytes) {
-		err = "video file is larger than 64 MiB: " + path;
+		err = "video file is larger than 256 MiB: " + path;
 		return -EFBIG;
 	}
 	std::string bytes(static_cast<size_t>(size), '\0');

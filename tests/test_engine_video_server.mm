@@ -12,6 +12,7 @@
  */
 #include "cli/cinder_chat.h"
 #include "cli/cinder_device_pool.h"
+#include "cli/cinder_router.h"
 #include "cli/cinder_router_config.h"
 #include "cli_options.h"
 #include "json.h"
@@ -738,6 +739,28 @@ void test_qwen3vl_http_video(const fs::path &model_dir, const std::string &mp4_u
 			R"({"type":"video_url","video_url":{"url":"http://127.0.0.1/clip.mp4"}}]}]})";
 		CHECK_MSG(is_status(http_post(port, "/v1/chat/completions", body), 400), "remote url off");
 	}
+	/* 6. assistant-role video_url rejected before decode with role error */
+	{
+		const std::string body =
+			R"({"model":"qwen-vid","max_tokens":2,"messages":[{"role":"assistant","content":[)"
+			R"({"type":"video_url","video_url":{"url":"data:video/mp4;base64,NOT_VALID_VIDEO"}}]},)"
+			R"({"role":"user","content":"hi"}]})";
+		const std::string r = http_post(port, "/v1/chat/completions", body);
+		CHECK_MSG(is_status(r, 400), http_body(r));
+		CHECK_MSG(http_body(r).find("only user messages can contain videos") != std::string::npos, http_body(r));
+	}
+	/* 7. assistant-role input_video on /v1/responses rejected with role error (not missing-vision error) */
+	{
+		const std::string body =
+			R"({"model":"qwen-vid","max_output_tokens":2,"input":[{"role":"assistant","content":[)"
+			R"({"type":"input_video","video_url":")" + mp4_uri + R"("}]},)"
+			R"({"role":"user","content":"hi"}]})";
+		const std::string r = http_post(port, "/v1/responses", body);
+		CHECK_MSG(is_status(r, 400), http_body(r));
+		CHECK_MSG(http_body(r).find("assistant messages cannot contain input_video") != std::string::npos,
+			  http_body(r));
+		CHECK_MSG(http_body(r).find("vision-capable") == std::string::npos, http_body(r));
+	}
 
 	srv.stop();
 }
@@ -757,6 +780,45 @@ void test_siglip_frame_expansion(const fs::path &siglip_dir, const std::string &
 		R"({"type":"text","text":"describe"}]}]})";
 	const std::string r = http_post(port, "/v1/chat/completions", body);
 	CHECK_MSG(is_status(r, 200), http_body(r));
+
+	/* Remaining-slot clamping & fail-fast on non-native video expansion (kMaxRequestImages = 32):
+	 * 31 single-frame GIFs leave 1 slot -> unspecified max_frames clamps to 1 and succeeds;
+	 * 32 images + 1 video fails fast before decode; explicit max_frames > remaining fails fast. */
+	auto build_gif_img_parts = [&](size_t count) {
+		std::string s;
+		for (size_t i = 0u; i < count; ++i) {
+			if (i > 0u) s += ",";
+			s += R"({"type":"image_url","image_url":{"url":")" + gif_uri + R"("}})";
+		}
+		return s;
+	};
+	{
+		const std::string b =
+			R"({"model":"siglip-vid","max_tokens":2,"temperature":0,"messages":[{"role":"user","content":[)" +
+			build_gif_img_parts(31u) +
+			R"(,{"type":"video_url","video_url":{"url":")" + gif_uri + R"("}},)"
+			R"({"type":"text","text":"describe"}]}]})";
+		const std::string r31 = http_post(port, "/v1/chat/completions", b);
+		CHECK_MSG(is_status(r31, 200), http_body(r31));
+	}
+	{
+		const std::string b =
+			R"({"model":"siglip-vid","max_tokens":2,"temperature":0,"messages":[{"role":"user","content":[)" +
+			build_gif_img_parts(32u) +
+			R"(,{"type":"video_url","video_url":{"url":"data:video/mp4;base64,NOT_DECODED"}}]}]})";
+		const std::string r32 = http_post(port, "/v1/chat/completions", b);
+		CHECK_MSG(is_status(r32, 400), http_body(r32));
+		CHECK_MSG(http_body(r32).find("too many images/frames") != std::string::npos, http_body(r32));
+	}
+	{
+		const std::string b =
+			R"({"model":"siglip-vid","max_tokens":2,"temperature":0,"messages":[{"role":"user","content":[)" +
+			build_gif_img_parts(30u) +
+			R"(,{"type":"video_url","video_url":{"url":"data:video/mp4;base64,NOT_DECODED","max_frames":4}}]}]})";
+		const std::string r30 = http_post(port, "/v1/chat/completions", b);
+		CHECK_MSG(is_status(r30, 400), http_body(r30));
+		CHECK_MSG(http_body(r30).find("too many images/frames") != std::string::npos, http_body(r30));
+	}
 
 	srv.stop();
 }
@@ -818,6 +880,20 @@ void test_cli_chat_and_router_video(const fs::path &root, const fs::path &mp4_pa
 		CHECK(cli::encode_video_file_as_data_uri(mp4_path.string(), uri, err) == 0);
 		CHECK(uri.rfind("data:video/mp4;base64,", 0u) == 0u);
 
+		/* Reject still-image / document magic bytes even when misnamed .mp4 */
+		{
+			std::string bad_uri;
+			const fs::path fake_png = root / "not_a_video.mp4";
+			const std::string png_hdr("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", 16u);
+			write_text(fake_png, png_hdr);
+			CHECK(cli::encode_video_file_as_data_uri(fake_png.string(), bad_uri, err) == -EINVAL);
+
+			const fs::path fake_heic = root / "photo_as_mp4.mp4";
+			const std::string heic_hdr("\x00\x00\x00\x18""ftypheic\x00\x00\x00\x00mif1", 20u);
+			write_text(fake_heic, heic_hdr);
+			CHECK(cli::encode_video_file_as_data_uri(fake_heic.string(), bad_uri, err) == -EINVAL);
+		}
+
 		std::vector<cli::ChatMessage> hist;
 		hist.push_back(cli::ChatMessage{"user", "what happens?", {}, {uri}});
 		const std::string body = cli::build_chat_request_json("my-model", opts, "", hist);
@@ -864,6 +940,54 @@ void test_cli_chat_and_router_video(const fs::path &root, const fs::path &mp4_pa
 			   "model = \"" + model_dir.string() + "\"\nextra_args = [\"--video-fps\", \"2\"]\n");
 		cli::RouterConfig bad_rc;
 		CHECK(cli::load_router_config(bad_cfg.string(), "", false, bad_rc, &err) != 0);
+
+		/* Dynamic router HTTP body cap scales above 128 MiB for max_video_bytes > 96 MiB and updates on reload. */
+		{
+			cli::RouterServerOptions rso;
+			rso.config.host                    = "127.0.0.1";
+			rso.config.port                    = 0u;
+			rso.config.discover_cache          = false;
+			rso.enable_daemon_telemetry        = false;
+			cli::RouterModelConfig rm;
+			rm.id              = "vlm-big";
+			rm.model           = model_dir.string();
+			rm.model_path      = model_dir.string();
+			rm.mode            = FitExecMode::SingleCpu;
+			rm.mode_auto       = false;
+			rm.max_video_bytes = 256ull * 1024ull * 1024ull;
+			rso.config.models.push_back(rm);
+
+			cli::ChildProcessOps mock_ops;
+			mock_ops.spawn_and_wait_ready = [](const cli::RouterModelConfig &, const FitPlan &,
+							   const std::string &, uint16_t &, pid_t &,
+							   std::string &) { return -ENOTSUP; };
+			mock_ops.stop_and_reap = [](pid_t) {};
+			mock_ops.is_alive      = [](pid_t) { return false; };
+			mock_ops.probe_hardware = []() {
+				HardwareProfile hw;
+				hw.host_ram_bytes = 16ull * 1024ull * 1024ull * 1024ull;
+				return hw;
+			};
+			mock_ops.inspect_model = [](const std::string &p, KvCacheType k, KvCacheType v,
+						    ModelFootprint &fp, std::string *e) {
+				return inspect_model_footprint(p, k, v, fp, e);
+			};
+
+			cli::CinderRouterServer router(cli::InstallPaths{}, rso, mock_ops);
+			std::string rerr;
+			REQUIRE(router.start(&rerr) == 0);
+			const size_t expected_256m =
+				(((256ull * 1024ull * 1024ull) + 2ull) / 3ull) * 4ull + 4ull * 1024ull * 1024ull;
+			CHECK(router.max_request_body_bytes() == expected_256m);
+			CHECK(router.max_request_body_bytes() > 128u * 1024u * 1024u);
+
+			/* Reload with smaller max_video_bytes shrinks back down to the 128 MiB floor. */
+			cli::RouterConfig smaller = rso.config;
+			smaller.models[0].max_video_bytes = 64ull * 1024ull * 1024ull;
+			CHECK_MSG(router.reload_config(smaller, &rerr) == 0, rerr);
+			CHECK(router.max_request_body_bytes() == 128u * 1024u * 1024u);
+			router.stop();
+		}
 	}
 }
 

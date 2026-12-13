@@ -1432,15 +1432,15 @@ bool test_round1_security_and_hardening()
 		CHECK(r.status == 403, "cross-site POST must return 403");
 	}
 
-	/* M2: >64 MiB Content-Length returns 413 without touching any child */
+	/* M2: >128 MiB Content-Length returns 413 without touching any child */
 	{
 		CHECK(raw_http_status(port,
 			"POST /v1/chat/completions HTTP/1.1\r\n"
 			"Host: 127.0.0.1\r\n"
 			"Authorization: Bearer secret\r\n"
-			"Content-Length: 70000000\r\n"
+			"Content-Length: 140000000\r\n"
 			"Connection: close\r\n\r\n") == 413,
-		      ">64 MiB request must return 413");
+		      ">128 MiB request must return 413");
 	}
 
 	/* M5: alias/profile rewriting preserves JSON key order (z_last stays before a_first) */
@@ -1793,7 +1793,7 @@ bool test_extended_routes_ollama_and_profiles()
 		CHECK(raw_http_status(port, "POST /api/chat HTTP/1.1\r\n"
 		                            "Host: 127.0.0.1\r\n"
 		                            "Authorization: Bearer router-key\r\n"
-		                            "Content-Length: 70000000\r\n"
+		                            "Content-Length: 140000000\r\n"
 		                            "Connection: close\r\n\r\n") == 413,
 		      "oversized /api/chat must return 413");
 

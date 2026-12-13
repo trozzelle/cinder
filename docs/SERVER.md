@@ -160,14 +160,14 @@ curl http://127.0.0.1:18080/api/chat -d '{
 ### Security and limits
 
 - **Remote URLs are off by default.** With `--allow-image-urls`, fetches are guarded against SSRF: loopback, private, link-local, and other non-public addresses are rejected. Without it, `http(s)` image URLs return `400` and only `data:` URIs are accepted.
-- **Body cap & limits:** `cinder-serve` scales its HTTP body limit dynamically from `--max-video-bytes` (`max(64 MiB, ceil(max_video_bytes * 4/3) + 4 MiB)`); `cinder serve --router` proxies bodies up to 128 MiB. Oversized bodies return `413`. Each image/PDF item is limited to 32 MiB (max 32 images/pages per request), each video to `--max-video-bytes` (default 64 MiB, max 4 native videos per request), and total decoded pixels across images and video frames are capped at 64 MP. Videos in `system` messages are rejected with `400`.
+- **Body cap & limits:** `cinder-serve` scales its HTTP body limit dynamically from `--max-video-bytes` (`max(64 MiB, ceil(max_video_bytes * 4/3) + 4 MiB)`); `cinder serve --router` scales its proxy body limit dynamically from the largest configured `max_video_bytes` across models (minimum 128 MiB). Oversized bodies return `413`. Each image/PDF item is limited to 32 MiB (max 32 images/pages per request), each video to `--max-video-bytes` (default 64 MiB, up to 256 MiB; max 4 native videos per request), and total decoded pixels across images and video frames are capped at 64 MP. Videos in non-`user` messages (`system`, `assistant`, `tool`) are rejected with `400`.
 - **Per-family video encoding:** Qwen3-VL / Qwen3.5 / Qwen3.6 models pack sampled frames into `temporal_patch_size = 2` tubelets encoded in one batched ViT call and framed with upstream `<{t:.1f} seconds>` interleaved timestamps; Pixtral and SigLIP / Gemma 3 models expand sampled video frames into sequential image spans automatically.
 - Corrupt files, unsupported types, and exceeded limits return `400` with a descriptive message.
 - Images and videos are content-hashed, so repeated turns that reference the same media reuse the RAM and SSD prefix cache.
 
 ### Terminal chat
 
-`cinder chat --image <path>` (repeatable, up to 32 MiB) attaches images or PDFs and `--video <path>` (repeatable, up to 64 MiB) attaches videos or animated GIFs to the first message; `/image <path>` and `/video <path>` queue files interactively for the next message.
+`cinder chat --image <path>` (repeatable, up to 32 MiB) attaches images or PDFs and `--video <path>` (repeatable, up to 256 MiB) attaches videos or animated GIFs to the first message; `/image <path>` and `/video <path>` queue files interactively for the next message.
 
 ## Authentication & Browser-Origin Security
 
