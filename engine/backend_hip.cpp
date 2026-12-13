@@ -1354,7 +1354,7 @@ public:
 				if (rc != 0)
 					goto fail;
 			} else {
-				lm_head_         = {};
+				lm_head_ = {};
 				lm_head_aliased_ = false;
 			}
 		}

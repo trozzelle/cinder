@@ -43,8 +43,8 @@ struct BackendStateGeometry {
 	bool     latent_kv          = false; /* MLA: one latent K row per token in the K pool, no V pool / plane */
 	bool     require_mtl_buffer = false; /* Metal requires info.mtl_buffer != nullptr */
 	uint32_t mtp_dsa_idx_dim    = 0u;    /* MTP block is a DSA layer: its per-token indexer row is 2 * this many floats */
-	bool     supports_swa_ring  = false; /* True once backend implements per-layer SWA ring KV */
-	bool     bidirectional      = false; /* True for bidirectional encoders (KV-cache-free) */
+	bool supports_swa_ring = false; /* True once backend implements per-layer SWA ring KV */
+	bool bidirectional = false;     /* True for bidirectional encoders (KV-cache-free) */
 	std::vector<StateLayerDesc> layers;  /* size == layer_end - layer_start (empty if experts_only) */
 };
 

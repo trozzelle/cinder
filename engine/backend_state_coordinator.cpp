@@ -301,7 +301,7 @@ int BackendStateCoordinator::alloc_state_paged(const KvPoolConfig &cfg,
 		return -EINVAL;
 
 	bool owns_full_attn = false;
-	bool owns_swa_ring  = false;
+	bool owns_swa_ring = false;
 	if (!geom_.experts_only && !geom_.bidirectional) {
 		for (const auto &ld : geom_.layers) {
 			if (layer_kind_has_kv(ld.kind)) {

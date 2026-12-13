@@ -21,8 +21,10 @@
 #include <limits>
 #include <sys/stat.h>
 
-namespace cinder {
-namespace {
+namespace cinder
+{
+namespace
+{
 
 void set_err(std::string *err, const std::string &msg)
 {
@@ -51,7 +53,8 @@ bool get_u32_any(const JsonValue *a, const JsonValue *b, const char *key, uint32
 			continue;
 		if (const JsonValue *v = obj->find(key); v && v->is_number()) {
 			int64_t x = v->as_int(-1);
-			if (x >= 0 && x <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+			if (x >= 0 &&
+			    x <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
 				out = static_cast<uint32_t>(x);
 				return true;
 			}
@@ -134,11 +137,8 @@ bool has_architecture_exact(const JsonValue &root, const char *exact)
 	return false;
 }
 
-int load_tensor_1d_f32(const ModelStore &store,
-		       const TensorView *tv,
-		       uint32_t expected_len,
-		       std::vector<float> &out,
-		       std::string *err)
+int load_tensor_1d_f32(const ModelStore &store, const TensorView *tv, uint32_t expected_len,
+                       std::vector<float> &out, std::string *err)
 {
 	out.clear();
 	if (!tv)
@@ -157,11 +157,8 @@ int load_tensor_1d_f32(const ModelStore &store,
 	return 0;
 }
 
-int load_linear_f32(const ModelStore &store,
-		    const TensorView *w_tv,
-		    const TensorView *b_tv,
-		    EncoderLinearF32 &out,
-		    std::string *err)
+int load_linear_f32(const ModelStore &store, const TensorView *w_tv, const TensorView *b_tv,
+                    EncoderLinearF32 &out, std::string *err)
 {
 	out = EncoderLinearF32{};
 	if (!w_tv)
@@ -170,7 +167,7 @@ int load_linear_f32(const ModelStore &store,
 		set_err(err, "invalid 2D weight shape on '" + w_tv->name + "'");
 		return -EINVAL;
 	}
-	const uint64_t in_dim  = w_tv->dims[0];
+	const uint64_t in_dim = w_tv->dims[0];
 	const uint64_t out_dim = w_tv->dims[1];
 	if (in_dim > 65536u || out_dim > 65536u) {
 		set_err(err, "encoder head matrix too large on '" + w_tv->name + "'");
@@ -181,12 +178,13 @@ int load_linear_f32(const ModelStore &store,
 	int rc = store.materialize_bundle(*w_tv, scratch, wb, err);
 	if (rc != 0)
 		return rc;
-	out.in_dim  = static_cast<uint32_t>(in_dim);
+	out.in_dim = static_cast<uint32_t>(in_dim);
 	out.out_dim = static_cast<uint32_t>(out_dim);
 	out.weight.resize(static_cast<size_t>(in_dim) * static_cast<size_t>(out_dim));
 	for (uint64_t r = 0u; r < out_dim; r++) {
 		dequant_weight_row(wb, r, in_dim,
-				   out.weight.data() + static_cast<size_t>(r) * static_cast<size_t>(in_dim));
+		                   out.weight.data() +
+		                           static_cast<size_t>(r) * static_cast<size_t>(in_dim));
 	}
 	if (b_tv) {
 		rc = load_tensor_1d_f32(store, b_tv, out.out_dim, out.bias, err);
@@ -208,11 +206,8 @@ void matvec_f32(const EncoderLinearF32 &lin, const float *in, std::vector<float>
 	}
 }
 
-void layernorm_1d_f32(const std::vector<float> &in,
-		      const std::vector<float> &w,
-		      const std::vector<float> &b,
-		      float eps,
-		      std::vector<float> &out)
+void layernorm_1d_f32(const std::vector<float> &in, const std::vector<float> &w,
+                      const std::vector<float> &b, float eps, std::vector<float> &out)
 {
 	const size_t n = in.size();
 	out.resize(n);
@@ -256,10 +251,14 @@ StDenseActivation parse_st_dense_act(const std::string &name)
 const char *model_task_name(ModelTask t)
 {
 	switch (t) {
-	case ModelTask::Generation:         return "generation";
-	case ModelTask::Embedding:          return "embedding";
-	case ModelTask::CrossEncoderRerank: return "rerank";
-	case ModelTask::CausalRerank:       return "rerank";
+	case ModelTask::Generation:
+		return "generation";
+	case ModelTask::Embedding:
+		return "embedding";
+	case ModelTask::CrossEncoderRerank:
+		return "rerank";
+	case ModelTask::CausalRerank:
+		return "rerank";
 	}
 	return "generation";
 }
@@ -267,29 +266,27 @@ const char *model_task_name(ModelTask t)
 const char *embed_pool_mode_name(EmbedPoolMode m)
 {
 	switch (m) {
-	case EmbedPoolMode::Mean:      return "mean";
-	case EmbedPoolMode::LastToken: return "last";
-	case EmbedPoolMode::Cls:       return "cls";
-	case EmbedPoolMode::Auto:      return "auto";
+	case EmbedPoolMode::Mean:
+		return "mean";
+	case EmbedPoolMode::LastToken:
+		return "last";
+	case EmbedPoolMode::Cls:
+		return "cls";
+	case EmbedPoolMode::Auto:
+		return "auto";
 	}
 	return "mean";
 }
 
 bool encoder_hf_model_type_supported(const std::string &mtype)
 {
-	return mtype == "bert" ||
-	       mtype == "xlm-roberta" ||
-	       mtype == "roberta" ||
-	       mtype == "camembert" ||
-	       mtype == "modernbert" ||
-	       mtype == "gemma3_text" ||
+	return mtype == "bert" || mtype == "xlm-roberta" || mtype == "roberta" ||
+	       mtype == "camembert" || mtype == "modernbert" || mtype == "gemma3_text" ||
 	       mtype == "gemma3";
 }
 
-int encoder_parse_hf_config(const JsonValue &root,
-			    const JsonValue *tc,
-			    ModelConfig &cfg,
-			    std::string *err)
+int encoder_parse_hf_config(const JsonValue &root, const JsonValue *tc, ModelConfig &cfg,
+                            std::string *err)
 {
 	const JsonValue *rt = &root;
 	std::string mtype;
@@ -299,7 +296,7 @@ int encoder_parse_hf_config(const JsonValue &root,
 	}
 
 	const bool is_seq_cls = has_architecture_suffix(root, "ForSequenceClassification");
-	EncoderParams &enc    = cfg.encoder;
+	EncoderParams &enc = cfg.encoder;
 	if (encoder_hf_model_type_supported(mtype)) {
 		uint32_t u = 0u;
 		if (cfg.vocab_size == 0u && get_u32_any(tc, rt, "vocab_size", u))
@@ -328,23 +325,24 @@ int encoder_parse_hf_config(const JsonValue &root,
 			cfg.max_seq_len = u;
 	}
 
-	if (mtype == "bert" || mtype == "xlm-roberta" || mtype == "roberta" || mtype == "camembert") {
+	if (mtype == "bert" || mtype == "xlm-roberta" || mtype == "roberta" ||
+	    mtype == "camembert") {
 		const bool is_roberta = (mtype != "bert");
-		cfg.arch               = ArchKind::Bert;
-		cfg.arch_name          = mtype;
-		enc.bidirectional      = true;
-		enc.task               = is_seq_cls ? ModelTask::CrossEncoderRerank : ModelTask::Embedding;
-		enc.use_layer_norm     = true;
-		enc.norm_has_bias      = true;
-		enc.post_norm          = true;
-		enc.use_rope           = false;
-		enc.has_pos_embd       = true;
-		enc.has_embd_norm      = true;
+		cfg.arch = ArchKind::Bert;
+		cfg.arch_name = mtype;
+		enc.bidirectional = true;
+		enc.task = is_seq_cls ? ModelTask::CrossEncoderRerank : ModelTask::Embedding;
+		enc.use_layer_norm = true;
+		enc.norm_has_bias = true;
+		enc.post_norm = true;
+		enc.use_rope = false;
+		enc.has_pos_embd = true;
+		enc.has_embd_norm = true;
 		enc.is_roberta_framing = is_roberta;
-		enc.default_pool       = EmbedPoolMode::Cls;
+		enc.default_pool = EmbedPoolMode::Cls;
 		enc.normalize_embeddings = true;
-		cfg.has_qkv_bias       = true;
-		cfg.rope_neox          = false;
+		cfg.has_qkv_bias = true;
+		cfg.rope_neox = false;
 
 		float ln_eps = 1e-12f;
 		if (get_f32_any(tc, rt, "layer_norm_eps", ln_eps))
@@ -355,9 +353,9 @@ int encoder_parse_hf_config(const JsonValue &root,
 		std::string hidden_act;
 		get_str_any(tc, rt, "hidden_act", hidden_act);
 		enc.ffn_act = (hidden_act == "gelu_new" || hidden_act == "gelu_pytorch_tanh" ||
-			       hidden_act == "gelu_fast")
-				      ? FfnActivation::GeluTanh
-				      : FfnActivation::GeluExact;
+		               hidden_act == "gelu_fast")
+		                      ? FfnActivation::GeluTanh
+		                      : FfnActivation::GeluExact;
 
 		uint32_t pad_id = is_roberta ? 1u : 0u;
 		get_u32_any(tc, rt, "pad_token_id", pad_id);
@@ -368,12 +366,12 @@ int encoder_parse_hf_config(const JsonValue &root,
 		enc.max_pos_embeddings = max_pos;
 		/* RoBERTa / XLM-RoBERTa reserve pos_embd_offset leading rows (e.g. 514 rows -> 512 tokens, 8194 -> 8192). */
 		cfg.max_seq_len = (is_roberta && max_pos > enc.pos_embd_offset)
-					  ? (max_pos - enc.pos_embd_offset)
-					  : max_pos;
+		                          ? (max_pos - enc.pos_embd_offset)
+		                          : max_pos;
 
 		uint32_t type_vocab = 0u;
 		if (get_u32_any(tc, rt, "type_vocab_size", type_vocab)) {
-			enc.type_vocab_size     = type_vocab;
+			enc.type_vocab_size = type_vocab;
 			enc.has_token_type_embd = (type_vocab > 0u);
 		}
 
@@ -384,42 +382,44 @@ int encoder_parse_hf_config(const JsonValue &root,
 			if (enc.num_labels == 0u)
 				enc.num_labels = 1u;
 			enc.classifier_kind = is_roberta ? ClassifierHeadKind::Roberta
-							 : ClassifierHeadKind::BertPooler;
+			                                 : ClassifierHeadKind::BertPooler;
 		}
 		return 0;
 	}
 
 	if (mtype == "modernbert") {
-		cfg.arch                   = ArchKind::ModernBert;
-		cfg.arch_name              = mtype;
-		enc.bidirectional          = true;
-		enc.task                   = is_seq_cls ? ModelTask::CrossEncoderRerank : ModelTask::Embedding;
-		enc.use_layer_norm         = true;
-		enc.norm_has_bias          = false;
-		enc.post_norm              = false;
-		enc.skip_layer0_attn_norm  = true;
-		enc.ffn_act                = FfnActivation::GeGluExact;
+		cfg.arch = ArchKind::ModernBert;
+		cfg.arch_name = mtype;
+		enc.bidirectional = true;
+		enc.task = is_seq_cls ? ModelTask::CrossEncoderRerank : ModelTask::Embedding;
+		enc.use_layer_norm = true;
+		enc.norm_has_bias = false;
+		enc.post_norm = false;
+		enc.skip_layer0_attn_norm = true;
+		enc.ffn_act = FfnActivation::GeGluExact;
 		std::string hact;
 		if (get_str_any(tc, rt, "hidden_activation", hact) ||
 		    get_str_any(tc, rt, "hidden_act", hact)) {
 			if (hact == "silu" || hact == "swiglu")
 				enc.ffn_act = FfnActivation::SwiGlu;
-			else if (hact == "gelu_pytorch_tanh" || hact == "gelu_new" || hact == "gelu_fast")
+			else if (hact == "gelu_pytorch_tanh" || hact == "gelu_new" ||
+			         hact == "gelu_fast")
 				enc.ffn_act = FfnActivation::GeGluTanh;
 			else if (hact != "gelu" && hact != "geglu" && !hact.empty()) {
-				set_err(err, "unsupported ModernBERT hidden_activation: '" + hact + "'");
+				set_err(err,
+				        "unsupported ModernBERT hidden_activation: '" + hact + "'");
 				return -ENOTSUP;
 			}
 		}
-		enc.use_rope               = true;
-		enc.has_pos_embd           = false;
-		enc.has_token_type_embd    = false;
-		enc.has_embd_norm          = true;
-		enc.swa_inclusive_half     = true;
-		enc.is_roberta_framing     = false;
-		enc.default_pool           = EmbedPoolMode::Mean;
-		enc.normalize_embeddings   = true;
-		cfg.rope_neox              = true;
+		enc.use_rope = true;
+		enc.has_pos_embd = false;
+		enc.has_token_type_embd = false;
+		enc.has_embd_norm = true;
+		enc.swa_inclusive_half = true;
+		enc.is_roberta_framing = false;
+		enc.default_pool = EmbedPoolMode::Mean;
+		enc.normalize_embeddings = true;
+		cfg.rope_neox = true;
 
 		float norm_eps = 1e-5f;
 		if (get_f32_any(tc, rt, "norm_eps", norm_eps))
@@ -431,10 +431,10 @@ int encoder_parse_hf_config(const JsonValue &root,
 			enc.norm_has_bias = norm_bias;
 
 		float global_theta = 160000.0f;
-		float local_theta  = 10000.0f;
+		float local_theta = 10000.0f;
 		get_f32_any(tc, rt, "global_rope_theta", global_theta);
 		get_f32_any(tc, rt, "local_rope_theta", local_theta);
-		cfg.rope_theta       = global_theta;
+		cfg.rope_theta = global_theta;
 		cfg.rope_theta_local = local_theta;
 
 		uint32_t local_attn = 128u;
@@ -474,28 +474,29 @@ int encoder_parse_hf_config(const JsonValue &root,
 		bool use_bidir = false;
 		get_bool_any(tc, rt, "use_bidirectional_attention", use_bidir);
 		if (!use_bidir) {
-			set_err(err, "causal Gemma 3 text generation is not supported in this encoder path; "
-				     "only bidirectional EmbeddingGemma checkpoints are enabled");
+			set_err(err, "causal Gemma 3 text generation is not supported in this "
+			             "encoder path; "
+			             "only bidirectional EmbeddingGemma checkpoints are enabled");
 			return -ENOTSUP;
 		}
-		cfg.arch                   = ArchKind::Gemma3;
-		cfg.arch_name              = mtype;
-		enc.bidirectional          = true;
-		enc.task                   = ModelTask::Embedding;
-		enc.use_layer_norm         = false;
-		enc.norm_has_bias          = false;
-		enc.post_norm              = false;
+		cfg.arch = ArchKind::Gemma3;
+		cfg.arch_name = mtype;
+		enc.bidirectional = true;
+		enc.task = ModelTask::Embedding;
+		enc.use_layer_norm = false;
+		enc.norm_has_bias = false;
+		enc.post_norm = false;
 		enc.has_post_sublayer_norm = true;
-		enc.ffn_act                = FfnActivation::GeGluTanh;
-		enc.use_rope               = true;
-		enc.has_pos_embd           = false;
-		enc.has_token_type_embd    = false;
-		enc.has_embd_norm          = false;
-		enc.swa_inclusive_half     = true;
-		enc.default_pool           = EmbedPoolMode::Mean;
-		enc.normalize_embeddings   = true;
-		cfg.rope_neox              = true;
-		cfg.has_qk_norm            = true;
+		enc.ffn_act = FfnActivation::GeGluTanh;
+		enc.use_rope = true;
+		enc.has_pos_embd = false;
+		enc.has_token_type_embd = false;
+		enc.has_embd_norm = false;
+		enc.swa_inclusive_half = true;
+		enc.default_pool = EmbedPoolMode::Mean;
+		enc.normalize_embeddings = true;
+		cfg.rope_neox = true;
+		cfg.has_qk_norm = true;
 
 		uint32_t d_model = 0u;
 		get_u32_any(tc, rt, "hidden_size", d_model);
@@ -536,7 +537,8 @@ int encoder_parse_hf_config(const JsonValue &root,
 			if (pattern == 0u)
 				pattern = 6u;
 			for (uint32_t l = 0u; l < n_layers; l++) {
-				cfg.layer_sliding_windows[l] = (((l + 1u) % pattern) == 0u) ? 0u : sw;
+				cfg.layer_sliding_windows[l] =
+					(((l + 1u) % pattern) == 0u) ? 0u : sw;
 			}
 		}
 		return 0;
@@ -545,10 +547,10 @@ int encoder_parse_hf_config(const JsonValue &root,
 	/* Qwen3 dedicated embedding / reranker enrichment (called after base Qwen3 parse). */
 	if (cfg.arch == ArchKind::Qwen3) {
 		const bool is_qwen3_bare = has_architecture_exact(root, "Qwen3Model") &&
-					   !has_architecture_exact(root, "Qwen3ForCausalLM");
+		                           !has_architecture_exact(root, "Qwen3ForCausalLM");
 		if (is_qwen3_bare) {
-			enc.task                 = ModelTask::Embedding;
-			enc.default_pool         = EmbedPoolMode::LastToken;
+			enc.task = ModelTask::Embedding;
+			enc.default_pool = EmbedPoolMode::LastToken;
 			enc.append_eos_for_embed = true;
 			enc.normalize_embeddings = true;
 		}
@@ -557,8 +559,8 @@ int encoder_parse_hf_config(const JsonValue &root,
 			if (contains_ci(name_or_path, "reranker"))
 				enc.task = ModelTask::CausalRerank;
 			else if (contains_ci(name_or_path, "embedding")) {
-				enc.task                 = ModelTask::Embedding;
-				enc.default_pool         = EmbedPoolMode::LastToken;
+				enc.task = ModelTask::Embedding;
+				enc.default_pool = EmbedPoolMode::LastToken;
 				enc.append_eos_for_embed = true;
 			}
 		}
@@ -568,9 +570,8 @@ int encoder_parse_hf_config(const JsonValue &root,
 	return 0;
 }
 
-void encoder_discover_st_modules(const std::string &dir_path,
-				 ModelConfig &cfg,
-				 std::vector<StDenseModuleFile> *out_dense_files)
+void encoder_discover_st_modules(const std::string &dir_path, ModelConfig &cfg,
+                                 std::vector<StDenseModuleFile> *out_dense_files)
 {
 	if (out_dense_files)
 		out_dense_files->clear();
@@ -588,8 +589,8 @@ void encoder_discover_st_modules(const std::string &dir_path,
 		if (contains_ci(base, "reranker"))
 			cfg.encoder.task = ModelTask::CausalRerank;
 		else if (contains_ci(base, "embedding")) {
-			cfg.encoder.task                 = ModelTask::Embedding;
-			cfg.encoder.default_pool         = EmbedPoolMode::LastToken;
+			cfg.encoder.task = ModelTask::Embedding;
+			cfg.encoder.default_pool = EmbedPoolMode::LastToken;
 			cfg.encoder.append_eos_for_embed = true;
 		}
 	}
@@ -605,7 +606,7 @@ void encoder_discover_st_modules(const std::string &dir_path,
 	if (cfg.encoder.task == ModelTask::Generation) {
 		cfg.encoder.task = ModelTask::Embedding;
 		if (cfg.arch == ArchKind::Qwen3) {
-			cfg.encoder.default_pool         = EmbedPoolMode::LastToken;
+			cfg.encoder.default_pool = EmbedPoolMode::LastToken;
 			cfg.encoder.append_eos_for_embed = true;
 		}
 	}
@@ -628,13 +629,17 @@ void encoder_discover_st_modules(const std::string &dir_path,
 
 		if (mtype.find("Pooling") != std::string::npos && !mpath.empty()) {
 			std::string praw;
-			if (hf_read_file_string(hf_join_path(hf_join_path(dir_path, mpath), "config.json"), praw)) {
+			if (hf_read_file_string(
+				    hf_join_path(hf_join_path(dir_path, mpath), "config.json"),
+				    praw)) {
 				JsonValue pj;
 				if (json_parse(praw, pj, nullptr) == 0 && pj.is_object()) {
 					bool p_cls = false, p_mean = false, p_last = false;
 					get_bool_any(&pj, nullptr, "pooling_mode_cls_token", p_cls);
-					get_bool_any(&pj, nullptr, "pooling_mode_mean_tokens", p_mean);
-					get_bool_any(&pj, nullptr, "pooling_mode_lasttoken", p_last);
+					get_bool_any(&pj, nullptr, "pooling_mode_mean_tokens",
+					             p_mean);
+					get_bool_any(&pj, nullptr, "pooling_mode_lasttoken",
+					             p_last);
 					if (p_last)
 						cfg.encoder.default_pool = EmbedPoolMode::LastToken;
 					else if (p_cls && !p_mean)
@@ -670,9 +675,9 @@ void encoder_discover_st_modules(const std::string &dir_path,
 			cfg.encoder.st_dense_layers.push_back(spec);
 			if (out_dense_files) {
 				StDenseModuleFile f;
-				f.index    = dense_idx;
+				f.index = dense_idx;
 				f.rel_path = hf_join_path(mpath, "model.safetensors");
-				f.spec     = spec;
+				f.spec = spec;
 				out_dense_files->push_back(std::move(f));
 			}
 			dense_idx++;
@@ -680,21 +685,15 @@ void encoder_discover_st_modules(const std::string &dir_path,
 	}
 }
 
-void encoder_reconcile_post_load(ModelConfig &cfg,
-				 bool has_output_weight,
-				 bool has_cls_pooler,
-				 bool has_cls_norm,
-				 bool has_cls_output,
-				 uint32_t cls_num_labels,
-				 bool has_pos_embd,
-				 bool has_token_type_embd,
-				 bool has_embd_norm)
+void encoder_reconcile_post_load(ModelConfig &cfg, bool has_output_weight, bool has_cls_pooler,
+                                 bool has_cls_norm, bool has_cls_output, uint32_t cls_num_labels,
+                                 bool has_pos_embd, bool has_token_type_embd, bool has_embd_norm)
 {
 	EncoderParams &enc = cfg.encoder;
 	if (cfg.is_bidirectional()) {
-		enc.has_pos_embd        = has_pos_embd;
+		enc.has_pos_embd = has_pos_embd;
 		enc.has_token_type_embd = has_token_type_embd;
-		enc.has_embd_norm       = has_embd_norm;
+		enc.has_embd_norm = has_embd_norm;
 		if (has_cls_output) {
 			enc.task = ModelTask::CrossEncoderRerank;
 			if (cls_num_labels > 0u)
@@ -705,8 +704,10 @@ void encoder_reconcile_post_load(ModelConfig &cfg,
 				if (cfg.is_modernbert() && has_cls_pooler && has_cls_norm)
 					enc.classifier_kind = ClassifierHeadKind::ModernBert;
 				else if (has_cls_pooler)
-					enc.classifier_kind = enc.is_roberta_framing ? ClassifierHeadKind::Roberta
-										     : ClassifierHeadKind::BertPooler;
+					enc.classifier_kind =
+						enc.is_roberta_framing
+							? ClassifierHeadKind::Roberta
+							: ClassifierHeadKind::BertPooler;
 				else
 					enc.classifier_kind = ClassifierHeadKind::Linear;
 			}
@@ -715,8 +716,8 @@ void encoder_reconcile_post_load(ModelConfig &cfg,
 		}
 	} else if (cfg.arch == ArchKind::Qwen3 && !has_output_weight && !cfg.tied_embeddings) {
 		/* Headless Qwen3Model checkpoint (e.g. Qwen3-Embedding without lm_head.weight). */
-		enc.task                 = ModelTask::Embedding;
-		enc.default_pool         = EmbedPoolMode::LastToken;
+		enc.task = ModelTask::Embedding;
+		enc.default_pool = EmbedPoolMode::LastToken;
 		enc.append_eos_for_embed = true;
 		enc.normalize_embeddings = true;
 	}
@@ -775,11 +776,8 @@ float encoder_sigmoid(float x)
 	return e / (1.0f + e);
 }
 
-int encoder_pool_hidden(const float *hidden_rows,
-			uint32_t n_tokens,
-			uint32_t d_model,
-			EmbedPoolMode mode,
-			std::vector<float> &out)
+int encoder_pool_hidden(const float *hidden_rows, uint32_t n_tokens, uint32_t d_model,
+                        EmbedPoolMode mode, std::vector<float> &out)
 {
 	out.clear();
 	if (!hidden_rows || n_tokens == 0u || d_model == 0u)
@@ -824,10 +822,8 @@ void encoder_l2_normalize(std::vector<float> &v)
 	}
 }
 
-int encoder_load_head_weights(const ModelStore &store,
-			      const ModelConfig &cfg,
-			      EncoderHeadWeights &out,
-			      std::string *err)
+int encoder_load_head_weights(const ModelStore &store, const ModelConfig &cfg,
+                              EncoderHeadWeights &out, std::string *err)
 {
 	out = EncoderHeadWeights{};
 	const EncoderParams &enc = cfg.encoder;
@@ -836,16 +832,17 @@ int encoder_load_head_weights(const ModelStore &store,
 	if (!enc.st_dense_layers.empty()) {
 		out.st_dense.resize(enc.st_dense_layers.size());
 		for (size_t i = 0u; i < enc.st_dense_layers.size(); i++) {
-			const std::string pfx  = "st_dense." + std::to_string(i) + ".";
+			const std::string pfx = "st_dense." + std::to_string(i) + ".";
 			const std::string gpfx = "dense_" + std::to_string(i + 2u) + ".";
-			const TensorView *wt   = store.find_tensor(pfx + "weight");
-			const TensorView *bt   = store.find_tensor(pfx + "bias");
+			const TensorView *wt = store.find_tensor(pfx + "weight");
+			const TensorView *bt = store.find_tensor(pfx + "bias");
 			if (!wt) {
 				wt = store.find_tensor(gpfx + "weight");
 				bt = store.find_tensor(gpfx + "bias");
 			}
 			if (!wt) {
-				set_err(err, "missing SentenceTransformers dense weight '" + pfx + "weight'");
+				set_err(err, "missing SentenceTransformers dense weight '" + pfx +
+				                     "weight'");
 				return -EINVAL;
 			}
 			int rc = load_linear_f32(store, wt, bt, out.st_dense[i], err);
@@ -853,7 +850,8 @@ int encoder_load_head_weights(const ModelStore &store,
 				return rc;
 			if (out.st_dense[i].in_dim != enc.st_dense_layers[i].in_features ||
 			    out.st_dense[i].out_dim != enc.st_dense_layers[i].out_features) {
-				set_err(err, "SentenceTransformers dense shape mismatch on '" + wt->name + "'");
+				set_err(err, "SentenceTransformers dense shape mismatch on '" +
+				                     wt->name + "'");
 				return -EINVAL;
 			}
 		}
@@ -865,8 +863,8 @@ int encoder_load_head_weights(const ModelStore &store,
 		const TensorView *pool_b = store.find_tensor("cls.pooler.bias");
 		const TensorView *norm_w = store.find_tensor("cls.norm.weight");
 		const TensorView *norm_b = store.find_tensor("cls.norm.bias");
-		const TensorView *out_w  = store.find_tensor("cls.output.weight");
-		const TensorView *out_b  = store.find_tensor("cls.output.bias");
+		const TensorView *out_w = store.find_tensor("cls.output.weight");
+		const TensorView *out_b = store.find_tensor("cls.output.bias");
 		if (out_w && !pool_w) {
 			/* llama.cpp GGUF cross-encoder convention: cls.{weight,bias} = pooler/dense, cls.output.* = out_proj. */
 			pool_w = store.find_tensor("cls.weight");
@@ -888,7 +886,8 @@ int encoder_load_head_weights(const ModelStore &store,
 				return rc;
 		}
 		if (norm_w) {
-			const uint32_t dim = out.cls_pooler.valid() ? out.cls_pooler.out_dim : cfg.d_model;
+			const uint32_t dim =
+				out.cls_pooler.valid() ? out.cls_pooler.out_dim : cfg.d_model;
 			rc = load_tensor_1d_f32(store, norm_w, dim, out.cls_norm_w, err);
 			if (rc != 0)
 				return rc;
@@ -903,11 +902,8 @@ int encoder_load_head_weights(const ModelStore &store,
 	return 0;
 }
 
-int encoder_apply_st_dense(const EncoderHeadWeights &hw,
-			   const ModelConfig &cfg,
-			   const std::vector<float> &in,
-			   std::vector<float> &out,
-			   std::string *err)
+int encoder_apply_st_dense(const EncoderHeadWeights &hw, const ModelConfig &cfg,
+                           const std::vector<float> &in, std::vector<float> &out, std::string *err)
 {
 	if (hw.st_dense.empty()) {
 		out = in;
@@ -948,12 +944,9 @@ int encoder_apply_st_dense(const EncoderHeadWeights &hw,
 	return 0;
 }
 
-int encoder_apply_classifier_head(const EncoderHeadWeights &hw,
-				  const ModelConfig &cfg,
-				  const std::vector<float> &pooled,
-				  bool raw_score,
-				  float &out_score,
-				  std::string *err)
+int encoder_apply_classifier_head(const EncoderHeadWeights &hw, const ModelConfig &cfg,
+                                  const std::vector<float> &pooled, bool raw_score,
+                                  float &out_score, std::string *err)
 {
 	out_score = 0.0f;
 	if (!hw.cls_output.valid()) {
@@ -985,7 +978,8 @@ int encoder_apply_classifier_head(const EncoderHeadWeights &hw,
 			for (float &x : tmp)
 				x = encoder_gelu_exact(x);
 			if (!hw.cls_norm_w.empty()) {
-				layernorm_1d_f32(tmp, hw.cls_norm_w, hw.cls_norm_b, cfg.rms_eps, feat);
+				layernorm_1d_f32(tmp, hw.cls_norm_w, hw.cls_norm_b, cfg.rms_eps,
+				                 feat);
 			} else {
 				feat.swap(tmp);
 			}
@@ -1011,13 +1005,9 @@ int encoder_apply_classifier_head(const EncoderHeadWeights &hw,
 	return 0;
 }
 
-int encode_embedding_sequence(const Tokenizer &tok,
-			      const ModelConfig &cfg,
-			      const std::string &text,
-			      uint32_t max_len,
-			      std::vector<int32_t> &out_ids,
-			      std::vector<int32_t> &out_type_ids,
-			      bool truncate)
+int encode_embedding_sequence(const Tokenizer &tok, const ModelConfig &cfg, const std::string &text,
+                              uint32_t max_len, std::vector<int32_t> &out_ids,
+                              std::vector<int32_t> &out_type_ids, bool truncate)
 {
 	out_ids.clear();
 	out_type_ids.clear();
@@ -1057,7 +1047,8 @@ int encode_embedding_sequence(const Tokenizer &tok,
 	if (cfg.encoder.append_eos_for_embed) {
 		int32_t eos_tok = -1;
 		{
-			std::vector<int32_t> eot = tok.encode("<|endoftext|>", /*add_bos=*/false, /*parse_special=*/true);
+			std::vector<int32_t> eot = tok.encode("<|endoftext|>", /*add_bos=*/false,
+			                                      /*parse_special=*/true);
 			if (eot.size() == 1u && eot[0] >= 0)
 				eos_tok = eot[0];
 		}
@@ -1065,7 +1056,7 @@ int encode_embedding_sequence(const Tokenizer &tok,
 			eos_tok = tok.pad_id();
 		if (eos_tok < 0)
 			eos_tok = tok.eos_id();
-		const bool need_eos   = (eos_tok >= 0 && (body.empty() || body.back() != eos_tok));
+		const bool need_eos = (eos_tok >= 0 && (body.empty() || body.back() != eos_tok));
 		const size_t overhead = need_eos ? 1u : 0u;
 		if (truncate && cap > overhead && body.size() > cap - overhead)
 			body.resize(cap - overhead);
@@ -1081,13 +1072,9 @@ int encode_embedding_sequence(const Tokenizer &tok,
 	return 0;
 }
 
-int encode_rerank_pair(const Tokenizer &tok,
-		       const ModelConfig &cfg,
-		       const std::string &query,
-		       const std::string &doc,
-		       uint32_t max_len,
-		       std::vector<int32_t> &out_ids,
-		       std::vector<int32_t> &out_type_ids)
+int encode_rerank_pair(const Tokenizer &tok, const ModelConfig &cfg, const std::string &query,
+                       const std::string &doc, uint32_t max_len, std::vector<int32_t> &out_ids,
+                       std::vector<int32_t> &out_type_ids)
 {
 	out_ids.clear();
 	out_type_ids.clear();
@@ -1096,13 +1083,13 @@ int encode_rerank_pair(const Tokenizer &tok,
 	const int32_t sep_tok = (tok.sep_id() >= 0) ? tok.sep_id() : tok.eos_id();
 	const bool double_sep = cfg.encoder.is_roberta_framing;
 
-	const size_t specials = (cls_tok >= 0 ? 1u : 0u) +
-				(sep_tok >= 0 ? (double_sep ? 3u : 2u) : 0u);
+	const size_t specials =
+		(cls_tok >= 0 ? 1u : 0u) + (sep_tok >= 0 ? (double_sep ? 3u : 2u) : 0u);
 	if (cap <= specials)
 		return -EINVAL;
 
 	std::vector<int32_t> q_ids = tok.encode(query, /*add_bos=*/false, /*parse_special=*/false);
-	std::vector<int32_t> d_ids = tok.encode(doc,   /*add_bos=*/false, /*parse_special=*/false);
+	std::vector<int32_t> d_ids = tok.encode(doc, /*add_bos=*/false, /*parse_special=*/false);
 
 	const size_t budget = cap - specials;
 	if (q_ids.size() + d_ids.size() > budget) {
@@ -1150,40 +1137,42 @@ int encode_rerank_pair(const Tokenizer &tok,
 	return 0;
 }
 
-int encode_causal_rerank_prompt(const Tokenizer &tok,
-				const ModelConfig &cfg,
-				const std::string &instruction,
-				const std::string &query,
-				const std::string &doc,
-				uint32_t max_len,
-				std::vector<int32_t> &out_prefix_ids,
-				std::vector<int32_t> &out_suffix_ids)
+int encode_causal_rerank_prompt(const Tokenizer &tok, const ModelConfig &cfg,
+                                const std::string &instruction, const std::string &query,
+                                const std::string &doc, uint32_t max_len,
+                                std::vector<int32_t> &out_prefix_ids,
+                                std::vector<int32_t> &out_suffix_ids)
 {
 	out_prefix_ids.clear();
 	out_suffix_ids.clear();
 
-	const std::string eff_inst = instruction.empty()
-		? std::string("Given a web search query, retrieve relevant passages that answer the query")
-		: instruction;
+	const std::string eff_inst =
+		instruction.empty() ? std::string("Given a web search query, retrieve relevant "
+	                                          "passages that answer the query")
+				    : instruction;
 
 	const uint32_t cap = (max_len > 0u) ? max_len : cfg.max_seq_len;
 
 	/* Build query-invariant prefix and document-dependent suffix using trusted special tokens. */
 	const std::string sys_hdr =
 		"<|im_start|>system\n"
-		"Judge whether the Document meets the requirements based on the Query and the Instruct provided. "
+		"Judge whether the Document meets the requirements based on the Query and the "
+		"Instruct provided. "
 		"Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n"
 		"<|im_start|>user\n";
 	const std::string doc_prefix = "<Document>: ";
-	const std::string tail_tpl =
-		"<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+	const std::string tail_tpl = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
 
-	std::vector<int32_t> hdr_ids   = tok.encode(sys_hdr, /*add_bos=*/false, /*parse_special=*/true);
-	std::vector<int32_t> iq_ids    = tok.encode("<Instruct>: " + eff_inst + "\n<Query>: " + query + "\n",
-						    /*add_bos=*/false, /*parse_special=*/false);
-	std::vector<int32_t> doc_p_ids = tok.encode(doc_prefix, /*add_bos=*/false, /*parse_special=*/false);
-	std::vector<int32_t> doc_ids   = tok.encode(doc, /*add_bos=*/false, /*parse_special=*/false);
-	std::vector<int32_t> tail_ids  = tok.encode(tail_tpl, /*add_bos=*/false, /*parse_special=*/true);
+	std::vector<int32_t> hdr_ids =
+		tok.encode(sys_hdr, /*add_bos=*/false, /*parse_special=*/true);
+	std::vector<int32_t> iq_ids =
+		tok.encode("<Instruct>: " + eff_inst + "\n<Query>: " + query + "\n",
+	                   /*add_bos=*/false, /*parse_special=*/false);
+	std::vector<int32_t> doc_p_ids =
+		tok.encode(doc_prefix, /*add_bos=*/false, /*parse_special=*/false);
+	std::vector<int32_t> doc_ids = tok.encode(doc, /*add_bos=*/false, /*parse_special=*/false);
+	std::vector<int32_t> tail_ids =
+		tok.encode(tail_tpl, /*add_bos=*/false, /*parse_special=*/true);
 
 	const size_t fixed_min = hdr_ids.size() + doc_p_ids.size() + tail_ids.size();
 	if (cap <= fixed_min)
@@ -1193,7 +1182,7 @@ int encode_causal_rerank_prompt(const Tokenizer &tok,
 	if (iq_ids.size() + doc_ids.size() > budget) {
 		const size_t half = std::max<size_t>(1u, budget / 2u);
 		const size_t doc_keep = std::min(doc_ids.size(), budget - half);
-		const size_t iq_keep  = std::max(half, budget - doc_keep);
+		const size_t iq_keep = std::max(half, budget - doc_keep);
 		if (iq_ids.size() > iq_keep)
 			iq_ids.resize(iq_keep);
 		if (doc_ids.size() > budget - iq_ids.size())
@@ -1214,7 +1203,7 @@ int encode_causal_rerank_prompt(const Tokenizer &tok,
 bool encoder_resolve_yes_no_tokens(const Tokenizer &tok, int32_t &yes_id, int32_t &no_id)
 {
 	yes_id = -1;
-	no_id  = -1;
+	no_id = -1;
 	for (const char *y : {"yes", "Yes"}) {
 		std::vector<int32_t> v = tok.encode(y, /*add_bos=*/false, /*parse_special=*/false);
 		if (v.size() == 1u && v[0] >= 0) {
