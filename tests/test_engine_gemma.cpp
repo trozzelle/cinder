@@ -23,9 +23,9 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
-
 using namespace cinder;
 
 namespace
@@ -706,6 +706,89 @@ void test_gemma_gguf_loaders()
 	}
 }
 
+void test_gemma_tokenizer()
+{
+	/* 1. GGUF tokenizer marks <end_of_turn> as EOS and formats Gemma chat fallback */
+	{
+		const std::string path =
+			"/tmp/cinder_test_gemma_tok_" + std::to_string(::getpid()) + ".gguf";
+		MiniGgufWriter w;
+		w.add_str("general.architecture", "gemma2");
+		w.add_str("tokenizer.ggml.model", "llama");
+		w.add_str_arr("tokenizer.ggml.tokens",
+		              {"<pad>", "<eos>", "<bos>", "hi", "<start_of_turn>", "<end_of_turn>"});
+		w.add_u32("tokenizer.ggml.bos_token_id", 2u);
+		w.add_u32("tokenizer.ggml.eos_token_id", 1u);
+		CHECK(w.write_file(path), "write gemma tok gguf");
+
+		GgufFile    g;
+		Tokenizer   tok;
+		std::string err;
+		CHECK(g.open(path, &err) == 0 && tok.load_from_gguf(g, &err) == 0,
+		      "load gemma gguf tokenizer");
+		CHECK(tok.is_eos(1), "gguf eos_token_id 1 is EOS");
+		CHECK(tok.is_eos(5), "gguf <end_of_turn> id 5 is EOS");
+		CHECK(!tok.is_eos(3), "ordinary token is not EOS");
+		CHECK(tok.format_chat_prompt(ArchKind::Gemma, "Hi", "Be brief.") ==
+		              "<start_of_turn>user\nBe brief.\n\nHi<end_of_turn>\n<start_of_turn>model\n",
+		      "Gemma chat prompt with system");
+		CHECK(tok.format_chat_prompt(ArchKind::Gemma, "Hi", "") ==
+		              "<start_of_turn>user\nHi<end_of_turn>\n<start_of_turn>model\n",
+		      "Gemma chat prompt without system");
+		::unlink(path.c_str());
+	}
+
+	/* 2. HF directory with config.json + generation_config.json array EOS + <end_of_turn> */
+	{
+		const std::string dir =
+			"/tmp/cinder_test_gemma_hf_tok_" + std::to_string(::getpid());
+		::mkdir(dir.c_str(), 0755);
+		auto write_txt = [&](const std::string &name, const std::string &body) {
+			FILE *f = std::fopen((dir + "/" + name).c_str(), "wb");
+			CHECK(f != nullptr, "open hf tok file");
+			if (f) {
+				std::fwrite(body.data(), 1u, body.size(), f);
+				std::fclose(f);
+			}
+		};
+		write_txt("tokenizer.json", R"({
+			"model": {
+				"type": "BPE",
+				"vocab": {
+					"<pad>": 0,
+					"<eos>": 1,
+					"<bos>": 2,
+					"hello": 3,
+					"<custom_stop>": 4,
+					"<end_of_turn>": 5
+				},
+				"merges": []
+			},
+			"added_tokens": [
+				{"id": 1, "content": "<eos>", "special": true},
+				{"id": 2, "content": "<bos>", "special": true},
+				{"id": 4, "content": "<custom_stop>", "special": true},
+				{"id": 5, "content": "<end_of_turn>", "special": true}
+			]
+		})");
+		write_txt("config.json", R"({"bos_token_id": 2, "eos_token_id": 1})");
+		write_txt("generation_config.json", R"({"eos_token_id": [1, 4]})");
+
+		Tokenizer   tok;
+		std::string err;
+		CHECK(tok.load_from_hf_json(dir, &err) == 0, "load HF gemma tokenizer");
+		CHECK(tok.is_eos(1), "HF config.json eos_token_id 1 is EOS");
+		CHECK(tok.is_eos(4), "HF generation_config.json array eos_token_id 4 is EOS");
+		CHECK(tok.is_eos(5), "HF <end_of_turn> id 5 is EOS");
+		CHECK(!tok.is_eos(3), "HF normal token is not EOS");
+
+		::unlink((dir + "/tokenizer.json").c_str());
+		::unlink((dir + "/config.json").c_str());
+		::unlink((dir + "/generation_config.json").c_str());
+		::rmdir(dir.c_str());
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -713,6 +796,7 @@ int main()
 	test_gemma_contracts_and_manifest();
 	test_gemma_hf_loaders();
 	test_gemma_gguf_loaders();
+	test_gemma_tokenizer();
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_gemma: %d failure(s)\n", g_failures);
 		return 1;
