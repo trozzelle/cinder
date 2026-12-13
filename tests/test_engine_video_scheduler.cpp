@@ -532,11 +532,231 @@ void run_tests(const fs::path &model_dir)
 		RunStats st;
 		CHECK(engine.generate(bad_idx, st, nullptr, &err) == -EINVAL);
 	}
+	/* Test 5b: Malformed video span geometry, alignment, token count, and frame buffer checks return -EINVAL. */
 	{
-		GenerateRequest missing_vid = req_a;
-		missing_vid.videos.clear();
+		GenerateRequest bad_grid = req_a;
+		bad_grid.image_spans[0].grid_h = 1u;
+		bad_grid.image_spans[0].grid_w = 4u; /* product matches n_tokens=4, but grid_h/w mismatch 2x2 */
 		RunStats st;
-		CHECK(engine.generate(missing_vid, st, nullptr, &err) == -EINVAL);
+		CHECK(engine.generate(bad_grid, st, nullptr, &err) == -EINVAL);
+	}
+	{
+		GenerateRequest bad_align = req_a;
+		bad_align.image_spans[0].slice_offset = 2u; /* 2 + 4 <= 8, but not a multiple of slice_tokens=4 */
+		RunStats st;
+		CHECK(engine.generate(bad_align, st, nullptr, &err) == -EINVAL);
+	}
+	{
+		GenerateRequest bad_ntok = req_a;
+		bad_ntok.image_spans[0].n_tokens = 2u; /* != grid_t(1) * slice_tokens(4) */
+		RunStats st;
+		CHECK(engine.generate(bad_ntok, st, nullptr, &err) == -EINVAL);
+	}
+	{
+		GenerateRequest bad_gt = req_a;
+		bad_gt.image_spans[0].grid_t = 0u;
+		RunStats st;
+		CHECK(engine.generate(bad_gt, st, nullptr, &err) == -EINVAL);
+	}
+	{
+		GenerateRequest bad_rgb = req_a;
+		bad_rgb.videos[0].frames[1].rgb.pop_back();
+		RunStats st;
+		CHECK(engine.generate(bad_rgb, st, nullptr, &err) == -EINVAL);
+	}
+
+	/* Test 6: Multi-chunk (prefill_chunk = 5u) parity against unchunked execution across mid-slice and cross-slice boundaries. */
+	{
+		EngineOptions eo_chunk = eo;
+		eo_chunk.prefill_chunk          = 5u;
+		eo_chunk.prefill_chunk_explicit = true;
+		eo_chunk.prefix_cache_slots     = 0u;
+		eo_chunk.prefix_cache_mb        = 0u;
+
+		DualGpuEngine chunk_engine;
+		REQUIRE(chunk_engine.init(eo_chunk, &err) == 0);
+
+		RunStats s_chunk;
+		CHECK_MSG(chunk_engine.generate(req_a, s_chunk, nullptr, &err) == 0, err);
+		CHECK(s_chunk.generated_ids == s1.generated_ids);
+		REQUIRE(s_chunk.last_logits.size() == s1.last_logits.size());
+		float max_diff_a = 0.0f;
+		for (size_t i = 0u; i < s_chunk.last_logits.size(); i++)
+			max_diff_a = std::max(max_diff_a, std::fabs(s_chunk.last_logits[i] - s1.last_logits[i]));
+		CHECK(max_diff_a <= 1e-5f);
+
+		/* Also build a compact multi-slice prompt where slice 0 and slice 1 are 1 token apart so one 5-token chunk spans both slices. */
+		GenerateRequest req_cross;
+		const int32_t video_pad_id = engine.tokenizer().find_special_token_id("<|video_pad|>");
+		const int32_t vis_start_id = engine.tokenizer().find_special_token_id("<|vision_start|>");
+		const int32_t vis_end_id   = engine.tokenizer().find_special_token_id("<|vision_end|>");
+		REQUIRE(video_pad_id >= 0 && vis_start_id >= 0 && vis_end_id >= 0);
+
+		req_cross.prompt_ids = {
+			vis_start_id,
+			video_pad_id, video_pad_id, video_pad_id, video_pad_id,
+			vis_end_id,
+			video_pad_id, video_pad_id, video_pad_id, video_pad_id,
+			vis_end_id,
+		};
+		const std::vector<int32_t> tail_ids = engine.tokenizer().encode("describe", false);
+		req_cross.prompt_ids.insert(req_cross.prompt_ids.end(), tail_ids.begin(), tail_ids.end());
+
+		VisionImageSpan sp0;
+		sp0.token_offset = 1u;
+		sp0.n_tokens     = 4u;
+		sp0.grid_t       = 1u;
+		sp0.grid_h       = 2u;
+		sp0.grid_w       = 2u;
+		sp0.is_video     = true;
+		sp0.video_index  = 0u;
+		sp0.slice_offset = 0u;
+
+		VisionImageSpan sp1 = sp0;
+		sp1.token_offset    = 6u; /* Chunk [5, 10) covers vis_end(5) + sp1[0..3](6..9), while [0,5) covers sp0[0..3](1..4) */
+		sp1.slice_offset    = 4u;
+
+		/* Also shift by 2 prefix tokens so chunk [5, 10) straddles sp0[2..3](5..6), vis_end(7), sp1[0..1](8..9). */
+		req_cross.prompt_ids.insert(req_cross.prompt_ids.begin(), {vis_start_id, vis_start_id});
+		sp0.token_offset += 2u;
+		sp1.token_offset += 2u;
+
+		req_cross.image_spans = {sp0, sp1};
+		req_cross.videos      = {vid_a};
+		req_cross.video_details = {VisionDetailLevel::Auto};
+		req_cross.max_tokens  = 4u;
+
+		engine.clear_prefix_cache();
+		RunStats s_unchunked_cross;
+		CHECK_MSG(engine.generate(req_cross, s_unchunked_cross, nullptr, &err) == 0, err);
+		RunStats s_chunked_cross;
+		CHECK_MSG(chunk_engine.generate(req_cross, s_chunked_cross, nullptr, &err) == 0, err);
+		CHECK(s_chunked_cross.generated_ids == s_unchunked_cross.generated_ids);
+		REQUIRE(s_chunked_cross.last_logits.size() == s_unchunked_cross.last_logits.size());
+		float max_diff_cross = 0.0f;
+		for (size_t i = 0u; i < s_chunked_cross.last_logits.size(); i++) {
+			max_diff_cross = std::max(
+				max_diff_cross, std::fabs(s_chunked_cross.last_logits[i] - s_unchunked_cross.last_logits[i]));
+		}
+		CHECK(max_diff_cross <= 1e-5f);
+
+		chunk_engine.shutdown();
+	}
+
+	/* Test 7: All-zero sha256 auto-hash & image-vs-video cache/prefix-key domain separation. */
+	{
+		EngineOptions eo_iso = eo;
+		eo_iso.prefix_cache_slots = 4u;
+		eo_iso.prefix_cache_mb    = 64u;
+		eo_iso.vision_cache_mb    = 64u;
+		DualGpuEngine iso_engine;
+		REQUIRE(iso_engine.init(eo_iso, &err) == 0);
+
+		const DecodedImage img_same = make_image(16u, 16u, 901u);
+		DecodedVideo vid_1f;
+		vid_1f.source_fps     = 1.0;
+		vid_1f.duration_sec   = 1.0;
+		vid_1f.frames         = {img_same};
+		vid_1f.timestamps_sec = {0.0};
+		vision_compute_video_sha256(vid_1f);
+
+		const std::vector<ChatContentPart> img_parts = {
+			ChatContentPart{ChatContentPart::Kind::Image, "", 0u, 0u},
+			ChatContentPart{ChatContentPart::Kind::Text, "what is this", 0u, 0u},
+		};
+		const std::vector<ChatContentPart> vid1_parts = {
+			ChatContentPart{ChatContentPart::Kind::Video, "", 0u, 0u},
+			ChatContentPart{ChatContentPart::Kind::Text, "what is this", 0u, 0u},
+		};
+
+		GenerateRequest req_img;
+		REQUIRE(build_video_request(iso_engine, "what is this", {img_same}, {}, img_parts, req_img, &err));
+
+		GenerateRequest req_img_zero = req_img;
+		req_img_zero.images[0].sha256.fill(0u);
+
+		RunStats si1;
+		CHECK_MSG(iso_engine.generate(req_img, si1, nullptr, &err) == 0, err);
+		{
+			const VisionEmbedCacheStats cs = iso_engine.vision_embed_cache_stats();
+			CHECK(cs.misses == 1u);
+			CHECK(cs.hits == 0u);
+			CHECK(cs.entries == 1u);
+		}
+
+		/* All-zero image sha256 auto-hashes identically and hits both VisionEmbedCache and PrefixCache. */
+		RunStats si_zero;
+		CHECK_MSG(iso_engine.generate(req_img_zero, si_zero, nullptr, &err) == 0, err);
+		CHECK(si_zero.prefix_cache_hit);
+		CHECK(si_zero.generated_ids == si1.generated_ids);
+		{
+			const VisionEmbedCacheStats cs = iso_engine.vision_embed_cache_stats();
+			CHECK(cs.misses == 1u);
+			CHECK(cs.hits == 1u);
+			CHECK(cs.entries == 1u);
+		}
+
+		/* 1-frame video of the exact same pixels (grid_t == 1, n_tokens == 4) must NOT collide with still image. */
+		GenerateRequest req_vid1;
+		REQUIRE(build_video_request(iso_engine, "what is this", {}, {vid_1f}, vid1_parts, req_vid1, &err));
+		RunStats sv1;
+		CHECK_MSG(iso_engine.generate(req_vid1, sv1, nullptr, &err) == 0, err);
+		{
+			const VisionEmbedCacheStats cs = iso_engine.vision_embed_cache_stats();
+			CHECK(cs.misses == 2u);
+			CHECK(cs.hits == 1u);
+			CHECK(cs.entries == 2u);
+		}
+
+		/* All-zero video sha256 + all-zero frame sha256 auto-hashes identically and hits the video cache entries. */
+		GenerateRequest req_vid1_zero = req_vid1;
+		req_vid1_zero.videos[0].sha256.fill(0u);
+		req_vid1_zero.videos[0].frames[0].sha256.fill(0u);
+		RunStats sv_zero;
+		CHECK_MSG(iso_engine.generate(req_vid1_zero, sv_zero, nullptr, &err) == 0, err);
+		CHECK(sv_zero.prefix_cache_hit);
+		CHECK(sv_zero.generated_ids == sv1.generated_ids);
+		{
+			const VisionEmbedCacheStats cs = iso_engine.vision_embed_cache_stats();
+			CHECK(cs.misses == 2u);
+			CHECK(cs.hits == 2u);
+			CHECK(cs.entries == 2u);
+		}
+
+		/* Even with identical prompt_ids and forced equal sha256, image vs. video spans must never alias in either cache. */
+		iso_engine.clear_prefix_cache();
+		GenerateRequest req_alias_img = req_img;
+		GenerateRequest req_alias_vid = req_img;
+		req_alias_vid.images.clear();
+		req_alias_vid.image_details.clear();
+		DecodedVideo forced_vid = vid_1f;
+		forced_vid.sha256 = img_same.sha256;
+		req_alias_vid.videos = {forced_vid};
+		req_alias_vid.video_details = {VisionDetailLevel::Auto};
+		req_alias_vid.image_spans[0].is_video    = true;
+		req_alias_vid.image_spans[0].image_index = 0u;
+		req_alias_vid.image_spans[0].video_index = 0u;
+		req_alias_vid.image_spans[0].grid_t      = 1u;
+
+		/* Populate fresh image cache under a distinct pixel seed so neither cache already holds it. */
+		const DecodedImage img_fresh = make_image(16u, 16u, 902u);
+		req_alias_img.images[0]                = img_fresh;
+		req_alias_vid.videos[0].frames[0]      = img_fresh;
+		req_alias_vid.videos[0].sha256         = img_fresh.sha256;
+
+		const VisionEmbedCacheStats before_alias = iso_engine.vision_embed_cache_stats();
+		RunStats sa_img, sa_vid;
+		CHECK_MSG(iso_engine.generate(req_alias_img, sa_img, nullptr, &err) == 0, err);
+		CHECK_MSG(iso_engine.generate(req_alias_vid, sa_vid, nullptr, &err) == 0, err);
+		{
+			const VisionEmbedCacheStats after_alias = iso_engine.vision_embed_cache_stats();
+			CHECK(after_alias.misses == before_alias.misses + 2u);
+			CHECK(after_alias.hits == before_alias.hits);
+			CHECK(after_alias.entries == before_alias.entries + 2u);
+		}
+		CHECK(sa_vid.cached_prompt_tokens <= req_alias_img.image_spans[0].token_offset);
+
+		iso_engine.shutdown();
 	}
 
 	engine.shutdown();
