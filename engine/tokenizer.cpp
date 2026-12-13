@@ -1310,6 +1310,8 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 		 * prompt is the neutral default.
 		 */
 		break;
+	case ArchKind::Gemma:
+		break;
 	}
 	return user_prompt;
 }
@@ -1672,6 +1674,8 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 		return ToolCallFormat::None;
 	case ArchKind::Mistral:
 		return ToolCallFormat::Mistral;
+	case ArchKind::Gemma:
+		return ToolCallFormat::Gemma;
 	}
 	return ToolCallFormat::None;
 }

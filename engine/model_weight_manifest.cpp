@@ -587,6 +587,21 @@ int resolve_layer_weights(const ModelStore &store,
 			return -EINVAL;
 		lw.ffn_norm = fnorm;
 	}
+	if (cfg.has_post_norms && !lw.hc_attn.valid && !lw.hc_ffn.valid) {
+		const TensorView *apnorm = store.find_tensor(pfx + "attn_post_norm.weight");
+		if (!apnorm)
+			return -ENOENT;
+		if (validate_f32_vector_tensor(apnorm, cfg.d_model) != 0)
+			return -EINVAL;
+		lw.attn_post_norm = apnorm;
+
+		const TensorView *fpnorm = store.find_tensor(pfx + "ffn_post_norm.weight");
+		if (!fpnorm)
+			return -ENOENT;
+		if (validate_f32_vector_tensor(fpnorm, cfg.d_model) != 0)
+			return -EINVAL;
+		lw.ffn_post_norm = fpnorm;
+	}
 
 	/* Optional PLE per-layer weights */
 	if (!is_mtp_layer && cfg.is_ple_layer(layer_index)) {
