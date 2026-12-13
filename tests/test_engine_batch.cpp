@@ -2825,6 +2825,93 @@ void test_mtp_same_gpu_hybrid_prompt_copy(bool cpu_only)
 		    static_cast<unsigned long long>(hyb.spec_drafted));
 }
 
+void test_prefill_progress_and_cache_created(bool cpu_only)
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 960u));
+
+	EngineOptions opts{};
+	opts.mode = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+	opts.model_path = tmp.path();
+	opts.context_len = 32u;
+	opts.prefill_chunk = 4u;
+	opts.temperature = 0.0f;
+	opts.max_batch_size = 2u;
+	opts.prefix_cache_slots = 4u;
+	opts.prefix_cache_mb = 64u;
+
+	DualGpuEngine eng;
+	std::string err;
+	CHECK(eng.init(opts, &err) == 0, err.c_str());
+
+	struct Progress {
+		uint32_t processed, total, cached;
+	};
+	auto run = [&](const std::vector<int32_t> &prompt, uint32_t ckpt, RunStats &st,
+	               std::vector<Progress> &prog) {
+		bool done = false;
+		BatchSubmitItem item{};
+		item.req.prompt_ids = prompt;
+		item.req.max_tokens = 2u;
+		item.req.temperature = 0.0f;
+		item.req.prefix_checkpoint_pos = ckpt;
+		item.on_prefill_progress = [&](uint32_t processed, uint32_t total,
+		                               uint32_t cached) {
+			prog.push_back({processed, total, cached});
+		};
+		item.on_done = [&](int rc, const RunStats &s, const std::string &) {
+			CHECK(rc == 0, "prefill progress request");
+			st = s;
+			done = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(item)) == 0, "progress submit");
+		uint32_t g = 0u;
+		while (eng.step_batch(&err) && g++ < 256u) {}
+		CHECK(done && g < 256u, "progress drain");
+	};
+
+	const std::vector<int32_t> prompt = {3, 7, 11, 15, 19, 23, 27, 31, 35, 39};
+	RunStats cold{};
+	std::vector<Progress> cold_prog;
+	run(prompt, 8u, cold, cold_prog);
+	CHECK(!cold.prefix_cache_hit && cold.cached_prompt_tokens == 0u,
+	      "first request is a cold prefill");
+	CHECK(cold.cache_created_tokens >= 8u,
+	      "a stored checkpoint is reported as cache_created_tokens");
+	CHECK(cold.cache_created_tokens <= cold.prompt_tokens + cold.generated_tokens,
+	      "cache_created_tokens stays bounded");
+	CHECK(!cold_prog.empty(), "prefill progress fires after each chunk");
+	uint32_t prev = 0u;
+	for (const Progress &pr : cold_prog) {
+		CHECK(pr.total == prompt.size() && pr.cached == 0u,
+		      "cold progress reports total and no cached tokens");
+		CHECK(pr.processed > prev && pr.processed <= pr.total,
+		      "progress is strictly increasing within the prompt");
+		prev = pr.processed;
+	}
+	CHECK(cold_prog.back().processed == prompt.size(),
+	      "the last progress event covers the whole prompt");
+
+	std::vector<int32_t> longer = prompt;
+	longer.push_back(43);
+	longer.push_back(47);
+	RunStats warm{};
+	std::vector<Progress> warm_prog;
+	run(longer, 0u, warm, warm_prog);
+	CHECK(warm.prefix_cache_hit && warm.cached_prompt_tokens > 0u,
+	      "second request restores the checkpoint");
+	CHECK(!warm_prog.empty() && warm_prog.front().processed == warm.cached_prompt_tokens &&
+	              warm_prog.front().cached == warm.cached_prompt_tokens,
+	      "a prefix-cache hit emits one progress event with processed == cached");
+	CHECK(warm_prog.back().processed == longer.size() &&
+	              warm_prog.back().cached == warm.cached_prompt_tokens,
+	      "progress after a hit still ends at the full prompt");
+
+	std::printf("[PASS] prefill_progress_and_cache_created (%s): created=%u cold_events=%zu "
+	            "warm_events=%zu\n",
+	            cpu_only ? "cpu" : "metal", cold.cache_created_tokens, cold_prog.size(),
+	            warm_prog.size());
+}
+
 void test_batcher_sampling_and_boundaries(bool cpu_only)
 {
 	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 960u));
@@ -4341,6 +4428,7 @@ int main()
 	test_cli_dflash2_and_hybrid_flags();
 	test_mtp_same_gpu_hybrid_prompt_copy(/*cpu_only=*/true);
 	test_batcher_sampling_and_boundaries(/*cpu_only=*/true);
+	test_prefill_progress_and_cache_created(/*cpu_only=*/true);
 	test_option2_concurrent_submit_waiters_and_cancel_all(/*cpu_only=*/true);
 	test_batch_cow_prefix_sharing(/*cpu_only=*/true);
 	test_batch_forced_preemption(/*cpu_only=*/true);

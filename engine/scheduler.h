@@ -323,6 +323,8 @@ struct RunStats {
 	/* Prefix cache stats (Stage 2b.3a) */
 	bool     prefix_cache_hit        = false;
 	uint32_t cached_prompt_tokens    = 0;
+	uint32_t cache_created_tokens =
+		0; /* prompt tokens newly stored (or extended) in the PrefixCache by this request */
 	uint32_t prefill_tokens_computed = 0;
 	bool     cancelled               = false;
 	bool     stopped_by_sequence     = false;
@@ -428,12 +430,18 @@ uint32_t resolve_hip_experts(const ModelStore &store,
 			     const ModelConfig &cfg,
 			     const EngineOptions &opts);
 
+/* Prefill progress: tokens of the prompt processed so far (cached ones included), the prompt size and the cached part. */
+using PrefillProgressCallback = std::function<void(uint32_t processed_tokens, uint32_t total_tokens,
+                                                   uint32_t cached_tokens)>;
+
 struct BatchSubmitItem {
 	GenerateRequest      req;
 	TokenCallback        on_token;
 	TokenLogprobCallback on_logprob;       /* optional; only called when req.include_logprobs */
 	ScopePrefillCallback on_scope_prefill; /* optional; prefill progress for scope observers */
 	ScopeTokenCallback   on_scope_token;   /* optional; per-token telemetry for scope observers */
+	PrefillProgressCallback
+		on_prefill_progress; /* optional; after each prefill chunk and once on a prefix-cache hit */
 	std::function<void(int rc, const RunStats &stats, const std::string &err)> on_done;
 };
 

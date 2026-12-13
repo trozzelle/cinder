@@ -119,6 +119,73 @@ int tool_result_text(const JsonValue &block, const std::string &at, std::string 
 	return 0;
 }
 
+/* An optional cache_control object: {"type":"ephemeral"} with an optional ttl of "5m" or "1h". */
+int check_cache_control(const JsonValue &holder, const std::string &at, bool &has, std::string &err)
+{
+	if (!holder.is_object())
+		return 0;
+	const JsonValue *cc = holder.find("cache_control");
+	if (!cc || cc->is_null())
+		return 0;
+	if (!cc->is_object())
+		return reject(err, at + ".cache_control: must be an object");
+	const JsonValue *type = cc->find("type");
+	if (!type || !type->is_string())
+		return reject(err, at + ".cache_control.type: Field required");
+	if (type->as_string() != "ephemeral")
+		return reject(err, at + ".cache_control.type: unsupported type '" +
+		                           type->as_string() + "' (only \"ephemeral\")");
+	if (const JsonValue *ttl = cc->find("ttl"); ttl && !ttl->is_null()) {
+		if (!ttl->is_string() || (ttl->as_string() != "5m" && ttl->as_string() != "1h"))
+			return reject(err, at + ".cache_control.ttl: must be \"5m\" or \"1h\"");
+	}
+	has = true;
+	return 0;
+}
+
+/* cache_control on every system block, message content block (tool_result content included) and tool. */
+int check_cache_controls(const JsonValue &body, bool &has, std::string &err)
+{
+	auto scan_blocks = [&](const JsonValue &blocks, const std::string &where) -> int {
+		if (!blocks.is_array())
+			return 0;
+		for (size_t i = 0u; i < blocks.as_array().size(); i++) {
+			const JsonValue &b = blocks.as_array()[i];
+			const std::string at = index_of(where, i);
+			if (check_cache_control(b, at, has, err) != 0)
+				return -EINVAL;
+			if (const JsonValue *inner = b.is_object() ? b.find("content") : nullptr;
+			    inner && inner->is_array()) {
+				for (size_t k = 0u; k < inner->as_array().size(); k++) {
+					if (check_cache_control(inner->as_array()[k],
+					                        index_of(at + ".content", k), has,
+					                        err) != 0)
+						return -EINVAL;
+				}
+			}
+		}
+		return 0;
+	};
+	if (const JsonValue *sys = body.find("system"); sys && scan_blocks(*sys, "system") != 0)
+		return -EINVAL;
+	if (const JsonValue *msgs = body.find("messages"); msgs && msgs->is_array()) {
+		for (size_t i = 0u; i < msgs->as_array().size(); i++) {
+			const JsonValue &m = msgs->as_array()[i];
+			if (const JsonValue *c = m.is_object() ? m.find("content") : nullptr;
+			    c && scan_blocks(*c, index_of("messages", i) + ".content") != 0)
+				return -EINVAL;
+		}
+	}
+	if (const JsonValue *tools = body.find("tools"); tools && tools->is_array()) {
+		for (size_t i = 0u; i < tools->as_array().size(); i++) {
+			if (check_cache_control(tools->as_array()[i], index_of("tools", i), has,
+			                        err) != 0)
+				return -EINVAL;
+		}
+	}
+	return 0;
+}
+
 int parse_user_blocks(const JsonValue &content, const std::string &where, std::vector<ChatMessage> &out, std::string &err)
 {
 	std::vector<ChatMessage> tool_results;
@@ -359,6 +426,9 @@ int parse_thinking(const JsonValue &thinking, AnthropicParseResult &out, std::st
 		int64_t v = 0;
 		if (!as_integer(*b, v) || v < 0)
 			return reject(err, "thinking.budget_tokens: must be a non-negative integer");
+		if (t != "disabled")
+			out.thinking_budget_tokens = static_cast<int32_t>(
+				std::min<int64_t>(v, std::numeric_limits<int32_t>::max()));
 	}
 	out.enable_thinking = t != "disabled";
 	return 0;
@@ -381,6 +451,18 @@ int parse_sampling(const JsonValue &body, AnthropicParseResult &out, std::string
 		if (!as_integer(*k, v) || v < 0)
 			return reject(err, "top_k: must be a non-negative integer");
 		out.top_k = static_cast<int32_t>(std::min<int64_t>(v, std::numeric_limits<int32_t>::max()));
+	}
+	if (const JsonValue *m = body.find("min_p"); m && !m->is_null()) {
+		if (!m->is_number() || !(m->as_double() >= 0.0 && m->as_double() <= 1.0))
+			return reject(err, "min_p: must be a number between 0 and 1");
+		out.min_p = static_cast<float>(m->as_double());
+	}
+	if (const JsonValue *r = body.find("repeat_penalty"); r && !r->is_null()) {
+		if (!r->is_number() || !(r->as_double() > 0.0 && r->as_double() <= 10.0))
+			return reject(
+				err,
+				"repeat_penalty: must be a number greater than 0 and at most 10");
+		out.repeat_penalty = static_cast<float>(r->as_double());
 	}
 	if (const JsonValue *s = body.find("stop_sequences"); s && !s->is_null()) {
 		if (!s->is_array())
@@ -557,9 +639,8 @@ std::string block_stop_frame(size_t index)
 	return sse_frame("content_block_stop", o);
 }
 
-} /* namespace */
-
-int parse_anthropic_messages_request(const JsonValue &body, AnthropicParseResult &out, std::string &err)
+int parse_request(const JsonValue &body, AnthropicParseResult &out, std::string &err,
+                  bool require_max_tokens)
 {
 	out = AnthropicParseResult{};
 	err.clear();
@@ -571,12 +652,16 @@ int parse_anthropic_messages_request(const JsonValue &body, AnthropicParseResult
 		return reject(err, "model: must be a non-empty string");
 
 	const JsonValue *mt = body.find("max_tokens");
-	if (!mt || mt->is_null())
-		return reject(err, "max_tokens: Field required");
-	int64_t max_tokens = 0;
-	if (!as_integer(*mt, max_tokens) || max_tokens < 1)
-		return reject(err, "max_tokens: must be a positive integer");
-	out.max_tokens = static_cast<uint32_t>(std::min<int64_t>(max_tokens, std::numeric_limits<int32_t>::max()));
+	if (!mt || mt->is_null()) {
+		if (require_max_tokens)
+			return reject(err, "max_tokens: Field required");
+	} else {
+		int64_t max_tokens = 0;
+		if (!as_integer(*mt, max_tokens) || max_tokens < 1)
+			return reject(err, "max_tokens: must be a positive integer");
+		out.max_tokens = static_cast<uint32_t>(
+			std::min<int64_t>(max_tokens, std::numeric_limits<int32_t>::max()));
+	}
 
 	if (const JsonValue *sys = body.find("system"); sys && !sys->is_null()) {
 		if (parse_system(*sys, out.messages, err) != 0)
@@ -605,7 +690,23 @@ int parse_anthropic_messages_request(const JsonValue &body, AnthropicParseResult
 		if (parse_thinking(*th, out, err) != 0)
 			return -EINVAL;
 	}
-	return parse_sampling(body, out, err);
+	if (parse_sampling(body, out, err) != 0)
+		return -EINVAL;
+	return check_cache_controls(body, out.has_cache_control, err);
+}
+
+} /* namespace */
+
+int parse_anthropic_messages_request(const JsonValue &body, AnthropicParseResult &out,
+                                     std::string &err)
+{
+	return parse_request(body, out, err, /*require_max_tokens=*/true);
+}
+
+int parse_anthropic_count_tokens_request(const JsonValue &body, AnthropicParseResult &out,
+                                         std::string &err)
+{
+	return parse_request(body, out, err, /*require_max_tokens=*/false);
 }
 
 std::string format_anthropic_error(const std::string &type, const std::string &msg)
@@ -648,11 +749,14 @@ const char *anthropic_stop_reason(bool hit_length, bool stopped_by_sequence, boo
 	return stopped_by_sequence ? "stop_sequence" : "end_turn";
 }
 
-AnthropicUsage anthropic_usage(uint32_t prompt_tokens, uint32_t cached_prompt_tokens, uint32_t generated_tokens)
+AnthropicUsage anthropic_usage(uint32_t prompt_tokens, uint32_t cached_prompt_tokens,
+                               uint32_t cache_created_tokens, uint32_t generated_tokens)
 {
 	AnthropicUsage u;
 	u.cache_read_input_tokens = std::min(cached_prompt_tokens, prompt_tokens);
-	u.input_tokens            = prompt_tokens - u.cache_read_input_tokens;
+	u.cache_creation_input_tokens =
+		std::min(cache_created_tokens, prompt_tokens - u.cache_read_input_tokens);
+	u.input_tokens = prompt_tokens - u.cache_read_input_tokens - u.cache_creation_input_tokens;
 	u.output_tokens           = generated_tokens;
 	return u;
 }

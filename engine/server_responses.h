@@ -31,6 +31,29 @@
 
 namespace cinder {
 
+/*
+ * Optional sampler controls a request may carry (the llama.cpp / OpenAI-compatible names). An unset field keeps its
+ * sentinel, which the engine reads as "use the server default"; the engine's validate_sampling_* then range-checks
+ * the merged values. JSON nulls count as absent.
+ */
+struct OpenAiSamplerFields {
+	float min_p = -1.0f;
+	float typical_p = -1.0f;
+	float repeat_penalty = -1.0f;
+	int32_t repeat_last_n = -2;
+	float xtc_probability = -1.0f;
+	float xtc_threshold = -1.0f;
+	float dry_multiplier = -1.0f;
+	float dry_base = -1.0f;
+	uint32_t dry_allowed_length = UINT32_MAX;
+	int32_t dry_penalty_last_n = -2;
+	std::vector<std::string> dry_sequence_breakers;
+	bool has_dry_sequence_breakers = false;
+};
+
+/* Reads the controls above from a request body: -EINVAL with a message naming the field when one has the wrong type. */
+int parse_openai_sampler_fields(const JsonValue &body, OpenAiSamplerFields &out, std::string &err);
+
 /* `text.format`: plain text, a JSON object, or JSON matching a schema (a grammar constrains the output). */
 struct ResponsesTextFormat {
 	enum class Kind : uint8_t {
@@ -55,6 +78,9 @@ struct ResponsesParseResult {
 	float                     top_p               = -1.0f;
 	bool                      stream              = false;
 	std::optional<bool>       enable_thinking;             /* reasoning.effort "none": off, any other effort: on; unset: server default */
+	std::string
+		reasoning_effort; /* reasoning.effort as sent ("" when absent): the handler maps it to a thinking budget */
+	OpenAiSamplerFields samplers;
 	ResponsesTextFormat       text_format;
 	JsonValue                 echo; /* the request settings every Response object repeats (tools, tool_choice, ...) */
 };

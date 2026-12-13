@@ -10,7 +10,10 @@
  *   - usage.input_tokens counts only the prompt tokens that were not served from the prefix cache (those are
  *     usage.cache_read_input_tokens), so input + cache_read + cache_creation is the size of the prompt.
  *   - thinking blocks carry an empty signature: the model's reasoning is not signed, and signatures sent
- *     back in a conversation are ignored. thinking.budget_tokens is accepted but not enforced.
+ *     back in a conversation are ignored. thinking.budget_tokens caps the model's reasoning (the handler forces
+ *     the closing </think> once it is spent).
+ *   - cache_control breakpoints are validated and accepted; the prefix cache decides what is actually cached,
+ *     and usage.cache_creation_input_tokens reports the prompt tokens newly stored for later requests.
  *   - a final assistant message is conversation history, not a prefill to continue.
  */
 #ifndef CINDER_ENGINE_SERVER_ANTHROPIC_H
@@ -39,6 +42,11 @@ struct AnthropicParseResult {
 	int32_t                   top_k               = -1;
 	bool                      stream              = false;
 	bool                      enable_thinking     = false; /* thinking.type enabled or adaptive; absent means off */
+	int32_t thinking_budget_tokens = -1; /* thinking.budget_tokens; negative: unlimited */
+	bool has_cache_control =
+		false;       /* some system / content / tool block carried cache_control */
+	float min_p = -1.0f; /* negative: the server default */
+	float repeat_penalty = -1.0f;
 	std::vector<std::string>  stop_sequences;
 };
 
@@ -48,6 +56,13 @@ struct AnthropicParseResult {
  * content (image / document blocks, server tools, ...) is rejected rather than silently dropped.
  */
 int parse_anthropic_messages_request(const JsonValue &body, AnthropicParseResult &out, std::string &err);
+
+/*
+ * Validates a /v1/messages/count_tokens body: the same checks as parse_anthropic_messages_request, except that
+ * max_tokens is optional (and still validated when present).
+ */
+int parse_anthropic_count_tokens_request(const JsonValue &body, AnthropicParseResult &out,
+                                         std::string &err);
 
 /* {"type":"error","error":{"type":<type>,"message":<msg>}} */
 std::string format_anthropic_error(const std::string &type, const std::string &msg);
@@ -75,8 +90,13 @@ struct AnthropicUsage {
 	uint32_t cache_creation_input_tokens = 0u;
 };
 
-/* Splits the prompt into uncached input and cache reads (cached_prompt_tokens is clamped to prompt_tokens). */
-AnthropicUsage anthropic_usage(uint32_t prompt_tokens, uint32_t cached_prompt_tokens, uint32_t generated_tokens);
+/*
+ * Splits the prompt into cache reads (cached_prompt_tokens, clamped to prompt_tokens), cache creations
+ * (cache_created_tokens, clamped to what remains) and uncached input, so that
+ * input_tokens + cache_read_input_tokens + cache_creation_input_tokens == prompt_tokens.
+ */
+AnthropicUsage anthropic_usage(uint32_t prompt_tokens, uint32_t cached_prompt_tokens,
+                               uint32_t cache_created_tokens, uint32_t generated_tokens);
 
 /* One content block of an assistant message. */
 struct AnthropicBlock {

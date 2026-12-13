@@ -12,6 +12,7 @@
 #include "scope_server.h"
 #include "server_anthropic.h"
 #include "server_responses.h"
+#include "thinking_budget.h"
 #include "tool_call.h"
 
 #include <algorithm>
@@ -29,6 +30,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sstream>
+#include <string_view>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -475,6 +477,12 @@ struct SseStream {
 			return false;
 		}
 		return true;
+	}
+
+	/* An SSE comment: every EventSource / SDK parser ignores it, a proxy or client read timeout sees traffic. */
+	bool send_keepalive_comment()
+	{
+		return send_raw(": keep-alive\n\n");
 	}
 
 	void finish_done()
@@ -1157,6 +1165,115 @@ int parse_sampling_controls(const JsonValue &j, uint32_t vocab_size, bool legacy
 	return 0;
 }
 
+/* Chat-completions thinking controls: reasoning_effort (a string) and thinking_token_budget (an integer >= -1). */
+struct ChatThinkingControls {
+	std::string effort;
+	int32_t budget_tokens = -1;
+};
+
+int parse_chat_thinking_controls(const JsonValue &j, ChatThinkingControls &out, std::string &err)
+{
+	if (const JsonValue *e = j.find("reasoning_effort"); e && !e->is_null()) {
+		if (!e->is_string()) {
+			err = "'reasoning_effort' must be a string";
+			return -EINVAL;
+		}
+		out.effort = e->as_string();
+		if (!resolve_reasoning_effort(out.effort).valid) {
+			err = "'reasoning_effort' must be one of none, minimal, low, medium, high";
+			return -EINVAL;
+		}
+	}
+	if (const JsonValue *b = j.find("thinking_token_budget"); b && !b->is_null()) {
+		int64_t v = 0;
+		if (!json_integer(*b, v) || v < -1) {
+			err = "'thinking_token_budget' must be an integer >= -1 (-1 is unlimited)";
+			return -EINVAL;
+		}
+		out.budget_tokens = static_cast<int32_t>(
+			std::min<int64_t>(v, std::numeric_limits<int32_t>::max()));
+	}
+	return 0;
+}
+
+/* llama.cpp's prompt_progress object: total prompt tokens, cached ones, processed so far (cache included), age. */
+JsonValue prompt_progress_value(uint32_t total, uint32_t cached, uint32_t processed, double time_ms)
+{
+	JsonValue o = JsonValue::make_object();
+	o["total"] = static_cast<int64_t>(total);
+	o["cache"] = static_cast<int64_t>(cached);
+	o["processed"] = static_cast<int64_t>(processed);
+	o["time_ms"] = time_ms;
+	return o;
+}
+
+/* `return_progress` (llama.cpp): a boolean; only streamed requests act on it. */
+int parse_return_progress(const JsonValue &j, bool &out, std::string &err)
+{
+	out = false;
+	if (const JsonValue *v = j.find("return_progress"); v && !v->is_null()) {
+		if (!v->is_bool()) {
+			err = "'return_progress' must be a boolean";
+			return -EINVAL;
+		}
+		out = v->as_bool(false);
+	}
+	return 0;
+}
+
+/*
+ * Copies the request's extra sampler controls (min_p, typical_p, repeat_*, xtc_*, dry_*) into the engine request and
+ * range-checks them against the values they will run with (the request's, else the server's defaults), so an
+ * out-of-range control is a 400 naming the field instead of a failed generation.
+ */
+int apply_sampler_fields(const OpenAiSamplerFields &f, const EngineOptions &defaults,
+                         uint32_t vocab_size, GenerateRequest &req, std::string &err)
+{
+	req.min_p = f.min_p;
+	req.typical_p = f.typical_p;
+	req.repeat_penalty = f.repeat_penalty;
+	req.repeat_last_n = f.repeat_last_n;
+	req.xtc_probability = f.xtc_probability;
+	req.xtc_threshold = f.xtc_threshold;
+	req.dry_multiplier = f.dry_multiplier;
+	req.dry_base = f.dry_base;
+	req.dry_allowed_length = f.dry_allowed_length;
+	req.dry_penalty_last_n = f.dry_penalty_last_n;
+	req.dry_sequence_breakers = f.dry_sequence_breakers;
+	req.has_dry_sequence_breakers = f.has_dry_sequence_breakers;
+
+	SamplingPenalties pen;
+	pen.frequency_penalty = req.frequency_penalty;
+	pen.presence_penalty = req.presence_penalty;
+	pen.repeat_penalty = f.repeat_penalty > 0.0f ? f.repeat_penalty : defaults.repeat_penalty;
+	pen.repeat_last_n = f.repeat_last_n >= -1 ? f.repeat_last_n : defaults.repeat_last_n;
+	pen.dry_multiplier = f.dry_multiplier >= 0.0f ? f.dry_multiplier : defaults.dry_multiplier;
+	pen.dry_base = f.dry_base > 0.0f ? f.dry_base : defaults.dry_base;
+	pen.dry_allowed_length = f.dry_allowed_length != UINT32_MAX ? f.dry_allowed_length
+	                                                            : defaults.dry_allowed_length;
+	pen.dry_penalty_last_n =
+		f.dry_penalty_last_n >= -1 ? f.dry_penalty_last_n : defaults.dry_penalty_last_n;
+	pen.dry_sequence_breakers = f.has_dry_sequence_breakers ? f.dry_sequence_breakers
+	                                                        : defaults.dry_sequence_breakers;
+	if (validate_sampling_penalties(pen, vocab_size, &err) != 0)
+		return -EINVAL;
+
+	SamplingFilters filt = sampling_filters_from_options(defaults);
+	if (req.temperature >= 0.0f)
+		filt.temperature = req.temperature;
+	if (req.top_p > 0.0f)
+		filt.top_p = req.top_p;
+	if (f.min_p >= 0.0f)
+		filt.min_p = f.min_p;
+	if (f.typical_p > 0.0f)
+		filt.typical_p = f.typical_p;
+	if (f.xtc_probability >= 0.0f)
+		filt.xtc_probability = f.xtc_probability;
+	if (f.xtc_threshold >= 0.0f)
+		filt.xtc_threshold = f.xtc_threshold;
+	return validate_sampling_filters(filt, &err);
+}
+
 /*
  * JSON strings must be valid UTF-8, but a byte-level token can be one half of a multi-byte character: keep
  * the valid bytes and replace every invalid one with U+FFFD (the exact bytes still travel in "bytes").
@@ -1367,6 +1484,12 @@ std::string base64_encode(const uint8_t *data, size_t n)
 }
 
 /* ---- Protocol adapters (/v1/messages, /v1/responses) ---- */
+
+/* The Anthropic-style endpoints: their errors use the {"type":"error",...} envelope. */
+bool is_anthropic_path(std::string_view path)
+{
+	return path == "/v1/messages" || path == "/v1/messages/count_tokens";
+}
 
 void send_anthropic_error(int fd, int code, const std::string &msg)
 {
@@ -1817,6 +1940,7 @@ void CinderServer::stop()
 		/* The trie belongs to this model's tokenizer; a restart may load another model. */
 		std::lock_guard<std::mutex> lk(trie_mu_);
 		token_trie_.reset();
+		thinking_ids_.reset();
 	}
 
 	if (listen_fd_ >= 0) {
@@ -2030,6 +2154,19 @@ int CinderServer::init_engine_and_scope(std::string *err)
 		resolved_chat_template_source_ = chat_template_source_name(engine_.tokenizer().chat_template_source());
 		resolved_tool_call_parser_     = tool_call_format_name(rtf.format);
 	}
+	if (rc == 0) {
+		/* Kept across Phase::Dormant: /v1/models still describes the model while its memory is released. */
+		ModelMetadata meta;
+		meta.valid = true;
+		meta.context_length = engine_.options().context_len;
+		meta.max_model_len = engine_.config().max_seq_len;
+		meta.architecture = engine_.config().arch_name.empty()
+		                            ? fit_arch_name(engine_.config().arch)
+		                            : engine_.config().arch_name;
+		meta.reasoning = reasoning_enabled_for_model();
+		std::lock_guard<std::mutex> mlk(meta_mu_);
+		model_meta_ = std::move(meta);
+	}
 	zero_copy_.store(rc == 0 && engine_.is_zero_copy(), std::memory_order_release);
 	return rc;
 }
@@ -2061,6 +2198,7 @@ void CinderServer::unload_engine_to_dormant()
 		/* The trie belongs to this model's tokenizer; the reload rebuilds it on first use. */
 		std::lock_guard<std::mutex> lk(trie_mu_);
 		token_trie_.reset();
+		thinking_ids_.reset();
 	}
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
@@ -2317,6 +2455,18 @@ void CinderServer::worker_loop()
 				bitem.on_logprob = make_queued_on_logprob(job);
 			bitem.on_scope_prefill = job->on_scope_prefill;
 			bitem.on_scope_token   = job->on_scope_token;
+			if (job->on_prefill) {
+				bitem.on_prefill_progress = [job](uint32_t processed,
+				                                  uint32_t total, uint32_t cached) {
+					{
+						std::lock_guard<std::mutex> jlk(job->mu);
+						job->prefill_queue.push_back(
+							{processed, total, cached,
+							 std::chrono::steady_clock::now()});
+					}
+					job->cv.notify_all();
+				};
+			}
 			bitem.on_done  = [this, job, t0](int jrc,
 							 const RunStats &st,
 							 const std::string &jerr) {
@@ -2513,6 +2663,17 @@ std::string CinderServer::format_models_json() const
 		m["object"]   = "model";
 		m["created"]  = static_cast<int64_t>(std::time(nullptr));
 		m["owned_by"] = "cinder";
+		{
+			std::lock_guard<std::mutex> lk(meta_mu_);
+			if (model_meta_.valid) {
+				m["context_length"] =
+					static_cast<int64_t>(model_meta_.context_length);
+				m["max_model_len"] =
+					static_cast<int64_t>(model_meta_.max_model_len);
+				m["architecture"] = model_meta_.architecture;
+				m["reasoning"] = model_meta_.reasoning;
+			}
+		}
 		data.push_back(std::move(m));
 	}
 	root["data"] = std::move(data);
@@ -2720,6 +2881,70 @@ std::shared_ptr<const TokenTrie> CinderServer::token_trie()
 	return token_trie_;
 }
 
+std::shared_ptr<const ThinkingTokenIds> CinderServer::thinking_ids()
+{
+	std::lock_guard<std::mutex> lk(trie_mu_);
+	if (!thinking_ids_)
+		thinking_ids_ = std::make_shared<const ThinkingTokenIds>(
+			resolve_thinking_token_ids(engine_.tokenizer()));
+	return thinking_ids_;
+}
+
+int CinderServer::resolve_thinking_plan(int32_t explicit_budget, std::string_view effort,
+                                        bool enable_thinking, ThinkingPlan &plan,
+                                        std::string &err) const
+{
+	plan = ThinkingPlan{};
+	plan.strict_thinking = opts_.strict_thinking;
+	plan.max_thinking_tokens = opts_.thinking_token_budget;
+	if (explicit_budget >= 0) {
+		plan.max_thinking_tokens = explicit_budget;
+	} else if (!effort.empty()) {
+		const ReasoningEffortResolution r = resolve_reasoning_effort(effort);
+		if (!r.valid) {
+			err = "reasoning effort must be one of none, minimal, low, medium, high";
+			return 400;
+		}
+		plan.max_thinking_tokens = r.budget_tokens;
+		plan.strict_thinking = plan.strict_thinking || r.strict_thinking;
+	}
+	/* Strict mode: with thinking off the model may not open a <think> block at all. */
+	if (plan.strict_thinking && !enable_thinking && plan.max_thinking_tokens < 0)
+		plan.max_thinking_tokens = 0;
+	return 0;
+}
+
+std::shared_ptr<TokenConstraint>
+CinderServer::compose_thinking_constraint(const ThinkingPlan &plan, bool enable_thinking,
+                                          const std::vector<int32_t> &prompt_ids,
+                                          std::shared_ptr<TokenConstraint> inner)
+{
+	if (!(plan.max_thinking_tokens >= 0 || (plan.strict_thinking && !enable_thinking)))
+		return inner;
+	const std::shared_ptr<const ThinkingTokenIds> ids = thinking_ids();
+	if (ids->open_ids.empty() && ids->close_ids.empty())
+		return inner; /* the model has no <think> tags: nothing to budget */
+
+	ThinkingBudgetConfig cfg;
+	cfg.max_thinking_tokens = plan.max_thinking_tokens;
+	cfg.strict_thinking = plan.strict_thinking;
+	cfg.open_think_ids = ids->open_ids;
+	cfg.close_think_ids = ids->close_ids;
+	cfg.leading_whitespace = ids->leading_whitespace;
+	/* The chat template may have opened the block already: the prompt then ends with <think> (and whitespace). */
+	if (enable_thinking && !ids->open_ids.empty()) {
+		size_t end = prompt_ids.size();
+		while (end > 0u && ids->leading_whitespace.count(prompt_ids[end - 1u]) != 0u)
+			end--;
+		const size_t n = ids->open_ids.size();
+		cfg.prompt_prefilled_think =
+			end >= n &&
+			std::equal(ids->open_ids.begin(), ids->open_ids.end(),
+			           prompt_ids.begin() + static_cast<ptrdiff_t>(end - n));
+	}
+	return std::make_shared<ThinkingBudgetConstraint>(std::move(cfg), std::move(inner));
+}
+
 void CinderServer::handle_connection(int fd)
 {
 	ScopedCorsReplyPolicy cors_guard{CorsReplyPolicy{}};
@@ -2729,7 +2954,7 @@ void CinderServer::handle_connection(int fd)
 		return;
 	if (rrc > 0) {
 		/* The request line may have named the endpoint already: its clients expect its own error envelope. */
-		if (req.path == "/v1/messages")
+		if (is_anthropic_path(req.path))
 			send_anthropic_error(fd, rrc, http_status_text(rrc));
 		else
 			send_json_error(fd, rrc, http_status_text(rrc));
@@ -2766,7 +2991,7 @@ void CinderServer::handle_connection(int fd)
 
 	auto send_forbidden = [&](const std::string &msg) {
 		g_cors_reply_policy = CorsReplyPolicy{};
-		if (req.path == "/v1/messages")
+		if (is_anthropic_path(req.path))
 			send_anthropic_error(fd, 403, msg);
 		else
 			send_json_error(fd, 403, msg, "forbidden");
@@ -2819,7 +3044,7 @@ void CinderServer::handle_connection(int fd)
 		return;
 	}
 	if (!opts_.api_key.empty() && !verify_request_api_key(req.headers, opts_.api_key)) {
-		if (req.path == "/v1/messages")
+		if (is_anthropic_path(req.path))
 			send_anthropic_error(fd, 401, "invalid or missing API key");
 		else
 			send_json_error(fd, 401, "invalid or missing API key", "authentication_error");
@@ -2893,6 +3118,26 @@ void CinderServer::handle_connection(int fd)
 		handle_anthropic_messages(fd, req.body, req.headers);
 		return;
 	}
+	if (req.path == "/v1/messages/count_tokens") {
+		if (req.method != "POST") {
+			send_anthropic_error(fd, 405, "method not allowed");
+			return;
+		}
+		handle_anthropic_count_tokens(fd, req.body);
+		return;
+	}
+	if (req.path == "/tokenize") {
+		if (!require_method("POST"))
+			return;
+		handle_tokenize(fd, req.body);
+		return;
+	}
+	if (req.path == "/detokenize") {
+		if (!require_method("POST"))
+			return;
+		handle_detokenize(fd, req.body);
+		return;
+	}
 	if (req.path == "/v1/responses") {
 		if (!require_method("POST"))
 			return;
@@ -2960,6 +3205,9 @@ struct CinderServer::AdapterJobSpec {
 	float                            top_p               = -1.0f;
 	int32_t                          top_k               = -1;
 	const std::vector<std::string>  *stop_sequences      = nullptr;
+	const OpenAiSamplerFields *samplers = nullptr; /* null: the server defaults */
+	int32_t thinking_budget_tokens = -1; /* explicit cap on reasoning tokens; negative: none */
+	std::string_view reasoning_effort;   /* symbolic effort ("" when absent) */
 };
 
 struct CinderServer::PreparedAdapterJob {
@@ -3005,6 +3253,15 @@ int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapte
 	job->req.top_k       = spec.top_k;
 	if (spec.stop_sequences)
 		job->req.stop_strings = *spec.stop_sequences;
+	if (spec.samplers && apply_sampler_fields(*spec.samplers, opts_.engine,
+	                                          engine_.config().vocab_size, job->req, err) != 0)
+		return 400;
+	ThinkingPlan thinking;
+	if (const int code =
+	            resolve_thinking_plan(spec.thinking_budget_tokens, spec.reasoning_effort,
+	                                  spec.enable_thinking, thinking, err);
+	    code != 0)
+		return code;
 
 	uint32_t sys_prefix_len = 0u;
 	if (engine_.tokenizer().format_messages(engine_.config().arch, *spec.messages, true, spec.enable_thinking,
@@ -3030,7 +3287,8 @@ int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapte
 		return 400;
 	}
 	job->req.cancel_flag = &job->cancel_flag;
-	job->req.constraint  = out.constraint;
+	job->req.constraint = compose_thinking_constraint(thinking, spec.enable_thinking,
+	                                                  job->req.prompt_ids, out.constraint);
 	out.job              = std::move(job);
 	return 0;
 }
@@ -3066,23 +3324,57 @@ int CinderServer::enqueue_and_wait(int fd,
 	 * draining job->token_queue outside job->mu so worker_thread_ never blocks
 	 * in ::send() on a slow or stalled client socket. Always wait for job->done
 	 * even after cancellation/error so the worker releases the slot cleanly.
+	 *
+	 * A streaming request that is still queued or prefilling gets a keep-alive frame every
+	 * ServerOptions::sse_keepalive_ms of silence, so proxies and client read timeouts see traffic; a failed
+	 * write cancels the job. Prefill chunk events are handed to job->on_prefill (return_progress) here too.
 	 */
+	using Clock = std::chrono::steady_clock;
+	const Clock::time_point queued_at = Clock::now();
+	const auto keepalive = std::chrono::milliseconds(opts_.sse_keepalive_ms);
+	const bool use_ka = opts_.sse_keepalive_ms > 0u && static_cast<bool>(job->on_keepalive);
+	const auto poll_period = use_ka ? std::min(std::chrono::milliseconds(25), keepalive)
+	                                : std::chrono::milliseconds(25);
+	Clock::time_point last_write = queued_at;
+	bool first_token = false;
 	std::deque<QueuedToken> local_tokens;
+	std::deque<PrefillEvent> local_events;
 	for (;;) {
 		bool is_done = false;
 		{
 			std::unique_lock<std::mutex> jlk(job->mu);
-			if (job->token_queue.empty() && !job->done) {
-				job->cv.wait_for(jlk, std::chrono::milliseconds(25), [&]() {
-					return !job->token_queue.empty() || job->done;
+			if (job->token_queue.empty() && job->prefill_queue.empty() && !job->done) {
+				job->cv.wait_for(jlk, poll_period, [&]() {
+					return !job->token_queue.empty() ||
+					       !job->prefill_queue.empty() || job->done;
 				});
 			}
 			if (!job->token_queue.empty())
 				local_tokens.swap(job->token_queue);
+			if (!job->prefill_queue.empty())
+				local_events.swap(job->prefill_queue);
 			is_done = job->done;
 		}
 
+		if (!local_events.empty()) {
+			try {
+				for (const PrefillEvent &ev : local_events) {
+					if (job->cancel_flag.load(std::memory_order_relaxed))
+						break;
+					if (!first_token && job->on_prefill) {
+						job->on_prefill(ev, queued_at);
+						last_write = Clock::now();
+					}
+				}
+			} catch (...) {
+				job->cancel_flag.store(true, std::memory_order_relaxed);
+				queue_cv_.notify_one();
+			}
+			local_events.clear();
+		}
+
 		if (!local_tokens.empty()) {
+			first_token = true;
 			try {
 				for (const auto &tk : local_tokens) {
 					if (job->cancel_flag.load(std::memory_order_relaxed))
@@ -3103,6 +3395,20 @@ int CinderServer::enqueue_and_wait(int fd,
 
 		if (is_done)
 			break;
+
+		if (use_ka && !first_token && !job->cancel_flag.load(std::memory_order_relaxed) &&
+		    Clock::now() - last_write >= keepalive) {
+			last_write = Clock::now();
+			bool sent = false;
+			try {
+				sent = job->on_keepalive();
+			} catch (...) {
+			}
+			if (!sent) {
+				job->cancel_flag.store(true, std::memory_order_relaxed);
+				queue_cv_.notify_one();
+			}
+		}
 
 		if (!job->cancel_flag.load(std::memory_order_relaxed) && peer_disconnected(fd)) {
 			job->cancel_flag.store(true, std::memory_order_relaxed);
@@ -3635,7 +3941,26 @@ void CinderServer::handle_chat_completions(int fd,
 			include_usage = iu->as_bool(false);
 	}
 
+	ChatThinkingControls thinking_in;
+	if (parse_chat_thinking_controls(j, thinking_in, perr) != 0) {
+		send_json_error(fd, 400, perr);
+		return;
+	}
+	bool return_progress = false;
+	if (parse_return_progress(j, return_progress, perr) != 0) {
+		send_json_error(fd, 400, perr);
+		return;
+	}
+	OpenAiSamplerFields sampler_in;
+	if (parse_openai_sampler_fields(j, sampler_in, perr) != 0) {
+		send_json_error(fd, 400, perr);
+		return;
+	}
+
 	bool             enable_thinking = opts_.default_enable_thinking;
+	if (!thinking_in.effort.empty())
+		enable_thinking = resolve_reasoning_effort(thinking_in.effort)
+		                          .enable_thinking; /* chat_template_kwargs wins below */
 	JsonValue        ctk_norm;
 	const JsonValue *ctk = j.find("chat_template_kwargs");
 	if (ctk && !ctk->is_null()) {
@@ -3719,8 +4044,18 @@ void CinderServer::handle_chat_completions(int fd,
 
 	auto job = std::make_shared<PendingJob>();
 	parse_common_sampling(j, job->req, opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
-	if (parse_sampling_controls(j, engine_.config().vocab_size, /*legacy_logprobs=*/false, job->req, perr) != 0) {
+	if (parse_sampling_controls(j, engine_.config().vocab_size, /*legacy_logprobs=*/false,
+	                            job->req, perr) != 0 ||
+	    apply_sampler_fields(sampler_in, opts_.engine, engine_.config().vocab_size, job->req,
+	                         perr) != 0) {
 		send_json_error(fd, 400, perr);
+		return;
+	}
+	ThinkingPlan thinking_plan;
+	if (const int code = resolve_thinking_plan(thinking_in.budget_tokens, thinking_in.effort,
+	                                           enable_thinking, thinking_plan, perr);
+	    code != 0) {
+		send_json_error(fd, code, perr);
 		return;
 	}
 
@@ -3747,7 +4082,8 @@ void CinderServer::handle_chat_completions(int fd,
 	}
 
 	job->req.cancel_flag = &job->cancel_flag;
-	job->req.constraint  = constraint;
+	job->req.constraint = compose_thinking_constraint(thinking_plan, enable_thinking,
+	                                                  job->req.prompt_ids, constraint);
 	scope::ScopeHookError scope_err;
 	auto scope_guard = scope_server_
 	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
@@ -3890,6 +4226,32 @@ void CinderServer::handle_chat_completions(int fd,
 		}
 	};
 
+	if (stream) {
+		job->on_keepalive = [&]() { return sse.send_keepalive_comment(); };
+		if (return_progress) {
+			job->on_prefill = [&](const PrefillEvent &ev,
+			                      std::chrono::steady_clock::time_point queued_at) {
+				JsonValue chunk = JsonValue::make_object();
+				chunk["id"] = comp_id;
+				chunk["object"] = "chat.completion.chunk";
+				chunk["created"] = created_ts;
+				chunk["model"] = model_alias_;
+				JsonValue ch = JsonValue::make_object();
+				ch["index"] = 0;
+				ch["delta"] = JsonValue::make_object();
+				ch["finish_reason"] = JsonValue(nullptr);
+				JsonValue choices = JsonValue::make_array();
+				choices.push_back(std::move(ch));
+				chunk["choices"] = std::move(choices);
+				chunk["prompt_progress"] = prompt_progress_value(
+					ev.total, ev.cached, ev.processed,
+					std::chrono::duration<double, std::milli>(ev.at - queued_at)
+						.count());
+				(void)sse.send_json(chunk);
+			};
+		}
+	}
+
 	std::string reject_msg;
 	if (int rej = enqueue_and_wait(fd, job, reject_msg); rej != 0) {
 		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable", "service_unavailable");
@@ -4030,7 +4392,14 @@ void CinderServer::handle_completions(int fd,
 	auto job = std::make_shared<PendingJob>();
 	parse_common_sampling(j, job->req, opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
 	std::string sampling_err;
-	if (parse_sampling_controls(j, engine_.config().vocab_size, /*legacy_logprobs=*/true, job->req, sampling_err) != 0) {
+	OpenAiSamplerFields sampler_in;
+	bool return_progress = false;
+	if (parse_sampling_controls(j, engine_.config().vocab_size, /*legacy_logprobs=*/true,
+	                            job->req, sampling_err) != 0 ||
+	    parse_openai_sampler_fields(j, sampler_in, sampling_err) != 0 ||
+	    apply_sampler_fields(sampler_in, opts_.engine, engine_.config().vocab_size, job->req,
+	                         sampling_err) != 0 ||
+	    parse_return_progress(j, return_progress, sampling_err) != 0) {
 		send_json_error(fd, 400, sampling_err);
 		return;
 	}
@@ -4133,6 +4502,32 @@ void CinderServer::handle_completions(int fd,
 		}
 	};
 
+	if (stream) {
+		job->on_keepalive = [&]() { return sse.send_keepalive_comment(); };
+		if (return_progress) {
+			job->on_prefill = [&](const PrefillEvent &ev,
+			                      std::chrono::steady_clock::time_point queued_at) {
+				JsonValue chunk = JsonValue::make_object();
+				chunk["id"] = comp_id;
+				chunk["object"] = "text_completion";
+				chunk["created"] = created_ts;
+				chunk["model"] = model_alias_;
+				JsonValue ch = JsonValue::make_object();
+				ch["index"] = 0;
+				ch["text"] = "";
+				ch["finish_reason"] = JsonValue(nullptr);
+				JsonValue choices = JsonValue::make_array();
+				choices.push_back(std::move(ch));
+				chunk["choices"] = std::move(choices);
+				chunk["prompt_progress"] = prompt_progress_value(
+					ev.total, ev.cached, ev.processed,
+					std::chrono::duration<double, std::milli>(ev.at - queued_at)
+						.count());
+				(void)sse.send_json(chunk);
+			};
+		}
+	}
+
 	std::string reject_msg;
 	if (int rej = enqueue_and_wait(fd, job, reject_msg); rej != 0) {
 		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable", "service_unavailable");
@@ -4226,6 +4621,11 @@ void CinderServer::handle_anthropic_messages(int fd,
 	spec.top_p               = p.top_p;
 	spec.top_k               = p.top_k;
 	spec.stop_sequences      = &p.stop_sequences;
+	OpenAiSamplerFields samplers;
+	samplers.min_p = p.min_p;
+	samplers.repeat_penalty = p.repeat_penalty;
+	spec.samplers = &samplers;
+	spec.thinking_budget_tokens = p.thinking_budget_tokens;
 	PreparedAdapterJob prep;
 	if (const int code = prepare_adapter_job(spec, prep, perr); code != 0) {
 		send_anthropic_error(fd, code, perr);
@@ -4280,6 +4680,11 @@ void CinderServer::handle_anthropic_messages(int fd,
 		router.feed(piece);
 	};
 
+	if (p.stream)
+		job->on_keepalive = [&]() {
+			return sse.send_raw("event: ping\ndata: {\"type\":\"ping\"}\n\n");
+		};
+
 	std::string reject_msg;
 	if (int rej = enqueue_and_wait(fd, job, reject_msg); rej != 0) {
 		send_anthropic_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable");
@@ -4316,7 +4721,8 @@ void CinderServer::handle_anthropic_messages(int fd,
 	const char *stop_reason = anthropic_stop_reason(hit_length, st.stopped_by_sequence, n_calls > 0u);
 	const std::string stop_sequence =
 		std::strcmp(stop_reason, "stop_sequence") == 0 ? st.matched_stop : std::string();
-	const AnthropicUsage usage = anthropic_usage(st.prompt_tokens, st.cached_prompt_tokens, st.generated_tokens);
+	const AnthropicUsage usage = anthropic_usage(st.prompt_tokens, st.cached_prompt_tokens,
+	                                             st.cache_created_tokens, st.generated_tokens);
 	emit(builder.finish(stop_reason, stop_sequence, usage));
 	if (p.stream) {
 		sse.finish_eof();
@@ -4325,6 +4731,129 @@ void CinderServer::handle_anthropic_messages(int fd,
 	send_http_response(fd, 200, "application/json",
 			   format_anthropic_message_response(builder.id(), model_alias_, builder.blocks(), stop_reason,
 							     stop_sequence, usage));
+}
+
+void CinderServer::handle_anthropic_count_tokens(int fd, const std::string &body)
+{
+	JsonValue j;
+	EngineLease lease;
+	if (!parse_ready_json_request(fd, body, j, lease, ApiErrorStyle::Anthropic))
+		return;
+	AnthropicParseResult p;
+	std::string perr;
+	if (parse_anthropic_count_tokens_request(j, p, perr) != 0) {
+		send_anthropic_error(fd, 400, perr);
+		return;
+	}
+	/* The prompt /v1/messages would feed the engine: the same template, tools and thinking flag. */
+	const bool tools_active = !p.tools.empty() && p.tool_choice.mode != ToolChoiceMode::None;
+	if (tools_active) {
+		const ResolvedToolFormat resolved = resolve_tool_call_format(
+			opts_.tool_call_parser, engine_.tokenizer().chat_template(),
+			engine_.tokenizer(), engine_.config().arch);
+		if (resolved.format == ToolCallFormat::None) {
+			send_anthropic_error(
+				fd, 400,
+				"tool calling is not supported for this model's chat template");
+			return;
+		}
+	}
+	std::vector<int32_t> ids;
+	uint32_t sys_prefix_len = 0u;
+	if (engine_.tokenizer().format_messages(
+		    engine_.config().arch, p.messages, true, p.enable_thinking, ids,
+		    &sys_prefix_len, tools_active ? &p.chat_tools : nullptr, nullptr, &perr) != 0) {
+		send_anthropic_error(fd, 400,
+		                     perr.empty() ? "failed to render chat template" : perr);
+		return;
+	}
+	JsonValue root = JsonValue::make_object();
+	root["input_tokens"] = static_cast<int64_t>(ids.size());
+	send_http_response(fd, 200, "application/json", json_stringify(root));
+}
+
+void CinderServer::handle_tokenize(int fd, const std::string &body)
+{
+	JsonValue j;
+	EngineLease lease;
+	if (!parse_ready_json_request(fd, body, j, lease))
+		return;
+	const JsonValue *content = j.find("content");
+	if (!content || content->is_null())
+		content = j.find("prompt");
+	if (!content || !content->is_string()) {
+		send_json_error(fd, 400, "'content' must be a string");
+		return;
+	}
+	bool add_special = false, with_pieces = false;
+	for (const auto &[key, dst] :
+	     {std::pair<const char *, bool *>{"add_special", &add_special},
+	      std::pair<const char *, bool *>{"with_pieces", &with_pieces}}) {
+		if (const JsonValue *v = j.find(key); v && !v->is_null()) {
+			if (!v->is_bool()) {
+				send_json_error(fd, 400,
+				                std::string("'") + key + "' must be a boolean");
+				return;
+			}
+			*dst = v->as_bool(false);
+		}
+	}
+	const std::vector<int32_t> ids =
+		engine_.tokenizer().encode(content->as_string(), add_special);
+	JsonValue tokens = JsonValue::make_array();
+	JsonValue pieces = JsonValue::make_array();
+	for (int32_t id : ids) {
+		tokens.push_back(static_cast<int64_t>(id));
+		if (with_pieces) {
+			JsonValue pc = JsonValue::make_object();
+			pc["id"] = static_cast<int64_t>(id);
+			pc["piece"] = utf8_lossy(engine_.tokenizer().decode_token(id));
+			pieces.push_back(std::move(pc));
+		}
+	}
+	JsonValue root = JsonValue::make_object();
+	root["tokens"] = std::move(tokens);
+	root["count"] = static_cast<int64_t>(ids.size());
+	if (with_pieces)
+		root["pieces"] = std::move(pieces);
+	send_http_response(fd, 200, "application/json", json_stringify(root));
+}
+
+void CinderServer::handle_detokenize(int fd, const std::string &body)
+{
+	JsonValue j;
+	EngineLease lease;
+	if (!parse_ready_json_request(fd, body, j, lease))
+		return;
+	const JsonValue *tv = j.find("tokens");
+	if (!tv || !tv->is_array()) {
+		send_json_error(fd, 400, "'tokens' must be an array of token ids");
+		return;
+	}
+	const uint32_t vocab = engine_.config().vocab_size;
+	const size_t cap =
+		static_cast<size_t>(std::max<uint32_t>(engine_.options().context_len, 1u)) * 2u;
+	if (tv->as_array().size() > cap) {
+		send_json_error(fd, 400,
+		                "'tokens' accepts at most " + std::to_string(cap) + " entries");
+		return;
+	}
+	std::string text;
+	for (size_t i = 0u; i < tv->as_array().size(); i++) {
+		int64_t id = 0;
+		if (!json_integer(tv->as_array()[i], id) || id < 0 ||
+		    id >= static_cast<int64_t>(vocab)) {
+			send_json_error(fd, 400,
+			                "'tokens[" + std::to_string(i) +
+			                        "]' must be an integer in [0, " +
+			                        std::to_string(vocab) + ")");
+			return;
+		}
+		text += engine_.tokenizer().decode_token(static_cast<int32_t>(id));
+	}
+	JsonValue root = JsonValue::make_object();
+	root["content"] = utf8_lossy(text);
+	send_http_response(fd, 200, "application/json", json_stringify(root));
 }
 
 void CinderServer::handle_responses(int fd,
@@ -4358,6 +4887,8 @@ void CinderServer::handle_responses(int fd,
 	spec.max_tokens      = p.max_output_tokens;
 	spec.temperature     = p.temperature;
 	spec.top_p           = p.top_p;
+	spec.samplers = &p.samplers;
+	spec.reasoning_effort = p.reasoning_effort;
 	PreparedAdapterJob prep;
 	if (const int code = prepare_adapter_job(spec, prep, perr); code != 0) {
 		send_json_error(fd, code, perr);
@@ -4411,6 +4942,9 @@ void CinderServer::handle_responses(int fd,
 		}
 		router.feed(piece);
 	};
+
+	if (p.stream)
+		job->on_keepalive = [&]() { return sse.send_keepalive_comment(); };
 
 	std::string reject_msg;
 	if (int rej = enqueue_and_wait(fd, job, reject_msg); rej != 0) {

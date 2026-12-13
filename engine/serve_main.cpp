@@ -152,6 +152,10 @@ void print_usage(const char *prog)
 		"default: -1)\n"
 		"  --dry-sequence-breaker <s>  Repeatable DRY sequence breaker string (default: "
 		"\\n : \" *)\n"
+		"  --thinking-token-budget <N> Default max tokens inside <think>...</think> (-1 = "
+		"unlimited, default: -1)\n"
+		"  --strict-thinking           Forbid unsolicited <think> blocks when thinking is "
+		"disabled\n"
 		"  --prefix-cache-slots <N>    Max prefix cache snapshots (0 disables, default: "
 		"4)\n"
 		"  --prefix-cache-mb <M>       Prefix cache host RAM cap in MiB (default: 4096)\n"
@@ -314,6 +318,18 @@ int main(int argc, char **argv)
 				std::fprintf(stderr, "Error: invalid --default-enable-thinking\n");
 				return 2;
 			}
+		} else if (a == "--thinking-token-budget") {
+			const char *v = req_arg(i, "--thinking-token-budget");
+			int32_t budget = -1;
+			if (!v || !cli::parse_i32(v, budget) || budget < -1) {
+				std::fprintf(
+					stderr,
+					"Error: invalid --thinking-token-budget (must be >= -1)\n");
+				return 2;
+			}
+			sopts.thinking_token_budget = budget;
+		} else if (a == "--strict-thinking") {
+			sopts.strict_thinking = true;
 		} else if (a == "--tool-call-parser") {
 			const char *v = req_arg(i, "--tool-call-parser");
 			if (!v) return 2;
