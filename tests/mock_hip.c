@@ -458,6 +458,12 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn,
 			g_st.launch_kv_write_legacy++;
 		else if (strcmp(nm, "gqa_attention") == 0)
 			g_st.launch_gqa_legacy++;
+		else if (strcmp(nm, "vec_scale") == 0)
+			g_st.launch_vec_scale++;
+		else if (strcmp(nm, "geglu_mul") == 0)
+			g_st.launch_geglu_mul++;
+		else if (strcmp(nm, "logit_softcap") == 0)
+			g_st.launch_logit_softcap++;
 		else if (strcmp(nm, "scope_steer_apply_row") == 0 && params != NULL) {
 			float       *hidden       = *(float **)params[0];
 			const float *remove_basis = *(const float **)params[1];

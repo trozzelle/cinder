@@ -741,9 +741,9 @@ struct HipLayerWeights {
 	/* Encoder (BERT / ModernBERT / EmbeddingGemma) LayerNorm biases and post-sublayer norms */
 	void *attn_norm_b = nullptr;
 	void *ffn_norm_b = nullptr;
-	void *attn_post_norm_w = nullptr;
+	void *attn_post_norm_w = nullptr; /* Gemma 2/3 & encoders: post-attention norm weight */
 	void *attn_post_norm_b = nullptr;
-	void *ffn_post_norm_w = nullptr;
+	void *ffn_post_norm_w = nullptr; /* Gemma 2/3 & encoders: post-FFN norm weight */
 	void *ffn_post_norm_b = nullptr;
 	HipMhcWeights hc_attn;
 	HipMhcWeights hc_ffn;
@@ -1256,15 +1256,6 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
-		if (cfg.embed_scale != 1.0f || cfg.has_post_norms ||
-		    cfg.ffn_act != FfnActivation::SwiGlu || cfg.attn_scale_override > 0.0f ||
-		    cfg.attn_logit_softcap > 0.0f || cfg.final_logit_softcap > 0.0f) {
-			std::fprintf(stderr,
-			             "%s: Gemma model capabilities are not yet supported on this "
-			             "backend\n",
-			             spec_.tag);
-			return -ENOTSUP;
-		}
 		if (!slice.experts_only) {
 			for (uint32_t l = layer_start; l < layer_end && l < cfg.n_layers; l++) {
 				if (cfg.qsa_compress_ratio(l) > 0u &&
@@ -1962,6 +1953,13 @@ public:
 		rc = launch_embed(emb_dst, n_tokens, single_tok_id);
 		if (rc != 0)
 			return rc;
+		if (cfg_.embed_scale != 1.0f) {
+			rc = launch_vec_scale(emb_dst,
+			                      static_cast<uint64_t>(n_tokens) * cfg_.d_model,
+			                      cfg_.embed_scale);
+			if (rc != 0)
+				return rc;
+		}
 
 		if (cfg_.has_mhc())
 			rc = launch_mhc_broadcast(x_norm_buf_, hidden_buf_, n_tokens);
@@ -2323,6 +2321,10 @@ public:
 		rc = launch_matmul(lm_in, out_tokens, lm_head_, nullptr, logits_buf_);
 		if (rc != 0)
 			return rc;
+		rc = launch_final_logit_softcap(logits_buf_, static_cast<uint64_t>(out_tokens) *
+		                                                     cfg_.vocab_size);
+		if (rc != 0)
+			return rc;
 
 		rc = memcpy_async(logits_out, logits_buf_, logits_bytes, kHipMemcpyDeviceToHost);
 		if (rc != 0)
@@ -2432,7 +2434,19 @@ public:
 		if (rc != 0)
 			return rc;
 
-		return sync();
+		rc = sync();
+		if (rc != 0)
+			return rc;
+		/* tanh is monotonic, so the screen's top-k order is unchanged: cap only the gathered logits. */
+		if (cfg_.final_logit_softcap > 0.0f) {
+			const float cap = cfg_.final_logit_softcap;
+			for (uint32_t row = 0u; row < out_tokens; row++) {
+				CompactLogitRow &r = out_rows[row];
+				for (uint32_t i = 0u; i < r.count && i < kCompactLogitMaxK; i++)
+					r.logits[i] = cap * std::tanh(r.logits[i] / cap);
+			}
+		}
+		return 0;
 	}
 
 	int extract_last_hidden(uint32_t n_tokens, float *out_hidden) override
@@ -2891,6 +2905,9 @@ public:
 				lm_in = x_norm_buf_;
 			}
 			rc = launch_matmul(lm_in, chunk, lm_head_, nullptr, logits_buf_);
+			if (rc == 0)
+				rc = launch_final_logit_softcap(
+					logits_buf_, static_cast<uint64_t>(chunk) * vocab);
 			if (rc != 0) {
 				(void)sync();
 				return rc;
@@ -4908,93 +4925,98 @@ private:
 		if (qrc != 0)
 			return qrc;
 		static const KernelSpec kSpecs[] = {
-			{"split_q_gate",                      &HipBackend::fn_split_q_},
-			{"rope_apply",                        &HipBackend::fn_rope_},
-			{"rope_apply_batched",                &HipBackend::fn_rope_batched_},
-			{"kv_cache_write",                    &HipBackend::fn_kv_write_},
-			{"kv_cache_write_paged",              &HipBackend::fn_kv_write_paged_},
-			{"gqa_attention",                     &HipBackend::fn_gqa_attn_},
-			{"gqa_attention_paged",               &HipBackend::fn_gqa_paged_},
-			{"gqa_attention_paged_splitk",        &HipBackend::fn_gqa_paged_splitk_},
-			{"gqa_attention_paged_splitk_gqa",    &HipBackend::fn_gqa_paged_splitk_gqa_},
-			{"gqa_splitk_reduce",                 &HipBackend::fn_gqa_splitk_reduce_},
-			{"swiglu_mul",                        &HipBackend::fn_swiglu_},
-			{"add_residual",                      &HipBackend::fn_add_res_},
-			{"zero_f32",                          &HipBackend::fn_zero_f32_},
-			{"concat_2d",                         &HipBackend::fn_concat_2d_},
-			{"deltanet_conv1d_silu",              &HipBackend::fn_conv1d_},
-			{"deltanet_conv1d_silu_batched",      &HipBackend::fn_conv1d_batched_},
-			{"deltanet_recurrence_norm",          &HipBackend::fn_deltanet_},
-			{"deltanet_recurrence_norm_batched",  &HipBackend::fn_deltanet_batched_},
-			{"pack_fp32_to_fp16",                 &HipBackend::fn_pack_f16_},
-			{"unpack_fp16_to_fp32",               &HipBackend::fn_unpack_f16_},
-			{"add_fp16_to_fp32",                  &HipBackend::fn_add_f16_},
-			{"moe_router_topk",                   &HipBackend::fn_moe_router_},
-			{"shared_expert_gate_add",            &HipBackend::fn_shexp_gate_add_},
-			{"mhc_broadcast_embed",               &HipBackend::fn_mhc_broadcast_},
-			{"mhc_rmsnorm",                       &HipBackend::fn_mhc_rmsnorm_},
-			{"mhc_split_scale_silu",              &HipBackend::fn_mhc_scale_silu_},
-			{"mhc_mix_gated",                     &HipBackend::fn_mhc_mix_gated_},
-			{"mhc_post_combine",                  &HipBackend::fn_mhc_post_combine_},
-			{"mhc_mean_collapse",                 &HipBackend::fn_mhc_mean_collapse_},
-			{"qsa_write_raw_k",                   &HipBackend::fn_qsa_write_raw_},
-			{"qsa_pool_keys",                     &HipBackend::fn_qsa_pool_},
-			{"qsa_select_blocks",                 &HipBackend::fn_qsa_select_},
-			{"gqa_attention_sparse",              &HipBackend::fn_gqa_attn_sparse_},
-			{"gqa_attention_sparse_splitk",       &HipBackend::fn_gqa_attn_sparse_splitk_},
-			{"ple_gate_value",                    &HipBackend::fn_ple_gate_value_},
-			{"ple_dilated_conv1d_silu",           &HipBackend::fn_ple_conv1d_},
-			{"ple_add_residual",                  &HipBackend::fn_ple_add_res_},
-			{"moe_group_tokens",                  &HipBackend::fn_moe_group_},
-			{"moe_gather_sorted_x",               &HipBackend::fn_moe_gather_},
-			{"moe_ungroup_weighted_reduce",       &HipBackend::fn_moe_ungroup_},
-			{"moe_scatter_sorted_weights",        &HipBackend::fn_moe_scatter_weights_},
-			{"moe_combine_i32_to_f32",            &HipBackend::fn_moe_combine_i32_},
-			{"moe_reset_ovf_count",               &HipBackend::fn_moe_reset_ovf_},
-			{"gqa_attention_paged_flash_d64",     &HipBackend::fn_gqa_paged_flash_d64_},
-			{"gqa_attention_paged_flash_d128",    &HipBackend::fn_gqa_paged_flash_d128_},
-			{"gqa_attention_paged_flash_d256",    &HipBackend::fn_gqa_paged_flash_d256_},
-			{"deltanet_chunk_wy_prep",            &HipBackend::fn_deltanet_chunk_wy_prep_},
-			{"deltanet_chunk_state_out_k64",      &HipBackend::fn_deltanet_chunk_state_k64_},
-			{"deltanet_chunk_state_out_k128",     &HipBackend::fn_deltanet_chunk_state_k128_},
-			{"deltanet_rms_norm_gate",            &HipBackend::fn_deltanet_rms_norm_gate_},
-			{"mla_rope_interleaved",              &HipBackend::fn_mla_rope_},
-			{"mla_kv_commit",                     &HipBackend::fn_mla_kv_commit_},
-			{"mla_gather_latent",                 &HipBackend::fn_mla_gather_},
-			{"mla_absorb_q_proj",                 &HipBackend::fn_mla_absorb_q_},
-			{"mla_absorb_o_proj",                 &HipBackend::fn_mla_absorb_o_},
-			{"mla_decode_splitk_p1",              &HipBackend::fn_mla_p1_},
-			{"mla_decode_splitk_p2",              &HipBackend::fn_mla_p2_},
-			{"mla_prefill_flash",                 &HipBackend::fn_mla_flash_},
-			{"moe_router_noaux_tc",               &HipBackend::fn_moe_router_noaux_},
-			{"mla_swiglu_limit",                  &HipBackend::fn_mla_swiglu_limit_},
-			{"glm5_hc_mix_dot",                   &HipBackend::fn_glm5_hc_mix_dot_},
-			{"glm5_hc_pre",                       &HipBackend::fn_glm5_hc_pre_},
-			{"glm5_hc_post",                      &HipBackend::fn_glm5_hc_post_},
-			{"kda_decay_gate",                    &HipBackend::fn_kda_decay_gate_},
-			{"kda_conv_silu",                     &HipBackend::fn_kda_conv_silu_},
-			{"kda_decode_step",                   &HipBackend::fn_kda_decode_step_},
-			{"kda_chunk_wy_prep",                 &HipBackend::fn_kda_wy_prep_},
-			{"kda_chunk_wy_state",                &HipBackend::fn_kda_wy_state_},
-			{"kda_o_norm_gate",                   &HipBackend::fn_kda_o_norm_gate_},
-			{"dsa_k_norm_rope_commit",            &HipBackend::fn_dsa_k_commit_},
-			{"dsa_kpool_compress",                &HipBackend::fn_dsa_kpool_},
-			{"dsa_index_score",                   &HipBackend::fn_dsa_score_},
-			{"dsa_topk_select",                   &HipBackend::fn_dsa_topk_},
-			{"mla_decode_sparse_splitk_p1",       &HipBackend::fn_mla_sparse_p1_},
-			{"mla_decode_sparse_splitk_p2",       &HipBackend::fn_mla_sparse_p2_},
-			{"glm5_moe_gather_rows",              &HipBackend::fn_glm5_moe_gather_},
-			{"glm5_moe_scatter_add",              &HipBackend::fn_glm5_moe_scatter_},
-			{"glm5_swiglu_limit_fused",           &HipBackend::fn_glm5_swiglu_fused_},
-			{"scope_steer_apply_row",                 &HipBackend::fn_scope_steer_},
-			{"add_residual_rmsnorm",                  &HipBackend::fn_add_res_rmsnorm_},
-			{"shared_expert_gate_add_residual",       &HipBackend::fn_shexp_gate_add_res_},
-			{"shared_expert_gate_add_residual_rmsnorm", &HipBackend::fn_shexp_gate_add_res_rmsnorm_},
-			{"head_screen_4b",                        &HipBackend::fn_head_screen_4b_},
-			{"head_screen_mark_topk",                 &HipBackend::fn_head_screen_mark_topk_},
-			{"head_screen_refine_2b",                 &HipBackend::fn_head_screen_refine_2b_},
-			{"head_screen_gather_topk",               &HipBackend::fn_head_screen_gather_topk_},
-			{"head_screen_draft_2b",                  &HipBackend::fn_head_screen_draft_2b_},
+			{"split_q_gate", &HipBackend::fn_split_q_},
+			{"rope_apply", &HipBackend::fn_rope_},
+			{"rope_apply_batched", &HipBackend::fn_rope_batched_},
+			{"kv_cache_write", &HipBackend::fn_kv_write_},
+			{"kv_cache_write_paged", &HipBackend::fn_kv_write_paged_},
+			{"gqa_attention", &HipBackend::fn_gqa_attn_},
+			{"gqa_attention_paged", &HipBackend::fn_gqa_paged_},
+			{"gqa_attention_paged_splitk", &HipBackend::fn_gqa_paged_splitk_},
+			{"gqa_attention_paged_splitk_gqa", &HipBackend::fn_gqa_paged_splitk_gqa_},
+			{"gqa_splitk_reduce", &HipBackend::fn_gqa_splitk_reduce_},
+			{"swiglu_mul", &HipBackend::fn_swiglu_},
+			{"geglu_mul", &HipBackend::fn_geglu_},
+			{"vec_scale", &HipBackend::fn_vec_scale_},
+			{"logit_softcap", &HipBackend::fn_logit_softcap_},
+			{"add_residual", &HipBackend::fn_add_res_},
+			{"zero_f32", &HipBackend::fn_zero_f32_},
+			{"concat_2d", &HipBackend::fn_concat_2d_},
+			{"deltanet_conv1d_silu", &HipBackend::fn_conv1d_},
+			{"deltanet_conv1d_silu_batched", &HipBackend::fn_conv1d_batched_},
+			{"deltanet_recurrence_norm", &HipBackend::fn_deltanet_},
+			{"deltanet_recurrence_norm_batched", &HipBackend::fn_deltanet_batched_},
+			{"pack_fp32_to_fp16", &HipBackend::fn_pack_f16_},
+			{"unpack_fp16_to_fp32", &HipBackend::fn_unpack_f16_},
+			{"add_fp16_to_fp32", &HipBackend::fn_add_f16_},
+			{"moe_router_topk", &HipBackend::fn_moe_router_},
+			{"shared_expert_gate_add", &HipBackend::fn_shexp_gate_add_},
+			{"mhc_broadcast_embed", &HipBackend::fn_mhc_broadcast_},
+			{"mhc_rmsnorm", &HipBackend::fn_mhc_rmsnorm_},
+			{"mhc_split_scale_silu", &HipBackend::fn_mhc_scale_silu_},
+			{"mhc_mix_gated", &HipBackend::fn_mhc_mix_gated_},
+			{"mhc_post_combine", &HipBackend::fn_mhc_post_combine_},
+			{"mhc_mean_collapse", &HipBackend::fn_mhc_mean_collapse_},
+			{"qsa_write_raw_k", &HipBackend::fn_qsa_write_raw_},
+			{"qsa_pool_keys", &HipBackend::fn_qsa_pool_},
+			{"qsa_select_blocks", &HipBackend::fn_qsa_select_},
+			{"gqa_attention_sparse", &HipBackend::fn_gqa_attn_sparse_},
+			{"gqa_attention_sparse_splitk", &HipBackend::fn_gqa_attn_sparse_splitk_},
+			{"ple_gate_value", &HipBackend::fn_ple_gate_value_},
+			{"ple_dilated_conv1d_silu", &HipBackend::fn_ple_conv1d_},
+			{"ple_add_residual", &HipBackend::fn_ple_add_res_},
+			{"moe_group_tokens", &HipBackend::fn_moe_group_},
+			{"moe_gather_sorted_x", &HipBackend::fn_moe_gather_},
+			{"moe_ungroup_weighted_reduce", &HipBackend::fn_moe_ungroup_},
+			{"moe_scatter_sorted_weights", &HipBackend::fn_moe_scatter_weights_},
+			{"moe_combine_i32_to_f32", &HipBackend::fn_moe_combine_i32_},
+			{"moe_reset_ovf_count", &HipBackend::fn_moe_reset_ovf_},
+			{"gqa_attention_paged_flash_d64", &HipBackend::fn_gqa_paged_flash_d64_},
+			{"gqa_attention_paged_flash_d128", &HipBackend::fn_gqa_paged_flash_d128_},
+			{"gqa_attention_paged_flash_d256", &HipBackend::fn_gqa_paged_flash_d256_},
+			{"deltanet_chunk_wy_prep", &HipBackend::fn_deltanet_chunk_wy_prep_},
+			{"deltanet_chunk_state_out_k64", &HipBackend::fn_deltanet_chunk_state_k64_},
+			{"deltanet_chunk_state_out_k128",
+		         &HipBackend::fn_deltanet_chunk_state_k128_},
+			{"deltanet_rms_norm_gate", &HipBackend::fn_deltanet_rms_norm_gate_},
+			{"mla_rope_interleaved", &HipBackend::fn_mla_rope_},
+			{"mla_kv_commit", &HipBackend::fn_mla_kv_commit_},
+			{"mla_gather_latent", &HipBackend::fn_mla_gather_},
+			{"mla_absorb_q_proj", &HipBackend::fn_mla_absorb_q_},
+			{"mla_absorb_o_proj", &HipBackend::fn_mla_absorb_o_},
+			{"mla_decode_splitk_p1", &HipBackend::fn_mla_p1_},
+			{"mla_decode_splitk_p2", &HipBackend::fn_mla_p2_},
+			{"mla_prefill_flash", &HipBackend::fn_mla_flash_},
+			{"moe_router_noaux_tc", &HipBackend::fn_moe_router_noaux_},
+			{"mla_swiglu_limit", &HipBackend::fn_mla_swiglu_limit_},
+			{"glm5_hc_mix_dot", &HipBackend::fn_glm5_hc_mix_dot_},
+			{"glm5_hc_pre", &HipBackend::fn_glm5_hc_pre_},
+			{"glm5_hc_post", &HipBackend::fn_glm5_hc_post_},
+			{"kda_decay_gate", &HipBackend::fn_kda_decay_gate_},
+			{"kda_conv_silu", &HipBackend::fn_kda_conv_silu_},
+			{"kda_decode_step", &HipBackend::fn_kda_decode_step_},
+			{"kda_chunk_wy_prep", &HipBackend::fn_kda_wy_prep_},
+			{"kda_chunk_wy_state", &HipBackend::fn_kda_wy_state_},
+			{"kda_o_norm_gate", &HipBackend::fn_kda_o_norm_gate_},
+			{"dsa_k_norm_rope_commit", &HipBackend::fn_dsa_k_commit_},
+			{"dsa_kpool_compress", &HipBackend::fn_dsa_kpool_},
+			{"dsa_index_score", &HipBackend::fn_dsa_score_},
+			{"dsa_topk_select", &HipBackend::fn_dsa_topk_},
+			{"mla_decode_sparse_splitk_p1", &HipBackend::fn_mla_sparse_p1_},
+			{"mla_decode_sparse_splitk_p2", &HipBackend::fn_mla_sparse_p2_},
+			{"glm5_moe_gather_rows", &HipBackend::fn_glm5_moe_gather_},
+			{"glm5_moe_scatter_add", &HipBackend::fn_glm5_moe_scatter_},
+			{"glm5_swiglu_limit_fused", &HipBackend::fn_glm5_swiglu_fused_},
+			{"scope_steer_apply_row", &HipBackend::fn_scope_steer_},
+			{"add_residual_rmsnorm", &HipBackend::fn_add_res_rmsnorm_},
+			{"shared_expert_gate_add_residual", &HipBackend::fn_shexp_gate_add_res_},
+			{"shared_expert_gate_add_residual_rmsnorm",
+		         &HipBackend::fn_shexp_gate_add_res_rmsnorm_},
+			{"head_screen_4b", &HipBackend::fn_head_screen_4b_},
+			{"head_screen_mark_topk", &HipBackend::fn_head_screen_mark_topk_},
+			{"head_screen_refine_2b", &HipBackend::fn_head_screen_refine_2b_},
+			{"head_screen_gather_topk", &HipBackend::fn_head_screen_gather_topk_},
+			{"head_screen_draft_2b", &HipBackend::fn_head_screen_draft_2b_},
 		};
 		for (const auto &spec : kSpecs) {
 			const int krc = get_kernel(spec.name, this->*(spec.slot));
@@ -7627,6 +7649,23 @@ private:
 			n_tokens, cfg_.d_model, single_tok_id);
 	}
 
+	int launch_vec_scale(void *x, uint64_t count, float scale) const
+	{
+		if (count == 0u)
+			return 0;
+		return launch(fn_vec_scale_, static_cast<unsigned int>((count + 255u) / 256u), 1u,
+		              256u, 0u, x, count, scale);
+	}
+
+	/* Gemma final-logit soft-cap, applied in place to a device logits buffer. */
+	int launch_final_logit_softcap(void *logits, uint64_t count) const
+	{
+		if (cfg_.final_logit_softcap <= 0.0f || count == 0u)
+			return 0;
+		return launch(fn_logit_softcap_, static_cast<unsigned int>((count + 255u) / 256u),
+		              1u, 256u, 0u, logits, count, cfg_.final_logit_softcap);
+	}
+
 	int launch_rmsnorm(void *x,
 			   uint32_t x_elem_offset,
 			   void *w,
@@ -8125,7 +8164,8 @@ private:
 		const uint32_t nh         = cfg_.n_heads;
 		const uint32_t nkvh       = cfg_.n_kv_heads;
 		const uint32_t hd         = cfg_.head_dim;
-		const float    attn_scale = 1.0f / std::sqrtf(static_cast<float>(hd));
+		const float attn_scale = cfg_.effective_attn_scale();
+		const float softcap = cfg_.attn_logit_softcap;
 		const unsigned int sh     = align16_u32(4u * static_cast<size_t>(hd) * sizeof(float));
 		const uint32_t has_gate   = has_output_gate ? 1u : 0u;
 		const uint32_t batched_u  = is_batched ? 1u : 0u;
@@ -8152,8 +8192,8 @@ private:
 				return launch(fn_flash, nh, flash_gy, 128u, 0u, q_in, k_pool,
 				              v_pool, block_table_buf_, gate_p, out_buf, n_items,
 				              nh, nkvh, slot_id, pos_base, max_blks, kv_tk, kv_tv,
-				              k_rb, v_rb, has_gate, attn_scale, sliding_window,
-				              ring_blocks);
+				              k_rb, v_rb, has_gate, attn_scale, softcap,
+				              sliding_window, ring_blocks);
 			}
 		}
 
@@ -8168,13 +8208,13 @@ private:
 				return launch(fn_gqa_paged_ind_, nh, n_items, 128u, sh, q_in,
 				              k_pool, v_pool, block_table_buf_, gate_p, out_buf,
 				              d_step_args_, n_items, nh, nkvh, hd, max_blks, kv_tk,
-				              kv_tv, k_rb, v_rb, has_gate, attn_scale,
+				              kv_tv, k_rb, v_rb, has_gate, attn_scale, softcap,
 				              sliding_window, ring_blocks);
 			return launch(fn_gqa_paged_, nh, n_items, 128u, sh, q_in, k_pool, v_pool,
 			              block_table_buf_, gate_p, out_buf, slots_p, pos_p, n_items,
 			              nh, nkvh, hd, slot_id, pos_base, max_blks, kv_tk, kv_tv, k_rb,
-			              v_rb, has_gate, batched_u, attn_scale, sliding_window,
-			              ring_blocks);
+			              v_rb, has_gate, batched_u, attn_scale, softcap,
+			              sliding_window, ring_blocks);
 		}
 
 		const uint32_t grp_sz          = gqa_splitk_group_size();
@@ -8188,26 +8228,27 @@ private:
 			                    n_splits, 128u, sh, q_in, k_pool, v_pool,
 			                    block_table_buf_, splitk_o_buf_, splitk_ml_buf_,
 			                    d_step_args_, n_items, nh, nkvh, hd, max_blks, kv_tk,
-			                    kv_tv, k_rb, v_rb, n_splits, attn_scale, sliding_window,
-			                    ring_blocks)
+			                    kv_tv, k_rb, v_rb, n_splits, attn_scale, softcap,
+			                    sliding_window, ring_blocks)
 			         : launch3d(fn_gqa_paged_splitk_gqa_, n_groups, n_items, n_splits,
 			                    128u, sh, q_in, k_pool, v_pool, block_table_buf_,
 			                    splitk_o_buf_, splitk_ml_buf_, slots_p, pos_p, n_items,
 			                    nh, nkvh, hd, slot_id, pos_base, max_blks, kv_tk, kv_tv,
-			                    k_rb, v_rb, batched_u, n_splits, attn_scale,
+			                    k_rb, v_rb, batched_u, n_splits, attn_scale, softcap,
 			                    sliding_window, ring_blocks);
 		} else {
 			rc = ind ? launch3d(fn_gqa_paged_splitk_ind_, nh, n_items, n_splits, 128u,
 			                    sh, q_in, k_pool, v_pool, block_table_buf_,
 			                    splitk_o_buf_, splitk_ml_buf_, d_step_args_, n_items,
 			                    nh, nkvh, hd, max_blks, kv_tk, kv_tv, k_rb, v_rb,
-			                    n_splits, attn_scale, sliding_window, ring_blocks)
+			                    n_splits, attn_scale, softcap, sliding_window,
+			                    ring_blocks)
 			         : launch3d(fn_gqa_paged_splitk_, nh, n_items, n_splits, 128u, sh,
 			                    q_in, k_pool, v_pool, block_table_buf_, splitk_o_buf_,
 			                    splitk_ml_buf_, slots_p, pos_p, n_items, nh, nkvh, hd,
 			                    slot_id, pos_base, max_blks, kv_tk, kv_tv, k_rb, v_rb,
-			                    batched_u, n_splits, attn_scale, sliding_window,
-			                    ring_blocks);
+			                    batched_u, n_splits, attn_scale, softcap,
+			                    sliding_window, ring_blocks);
 		}
 		if (rc != 0)
 			return rc;
@@ -9538,6 +9579,13 @@ private:
 		if (rc != 0)
 			return rc;
 
+		if (lw.attn_post_norm_w) {
+			rc = launch_rmsnorm(proj_buf_, 0u, lw.attn_post_norm_w, proj_buf_, n_tokens,
+			                    cfg_.d_model, cfg_.rms_eps);
+			if (rc != 0)
+				return rc;
+		}
+
 		if (lw.glm5_hc_attn.valid)
 			return run_glm5_hc_post(proj_buf_, n_tokens);
 		if (lw.hc_attn.valid)
@@ -9573,7 +9621,8 @@ private:
 		const uint32_t d_ff = lw.ffn_gate.R;
 		const uint32_t n_ff = n_tokens * d_ff;
 		int rc = -ENOTSUP;
-		if (cfg_.swiglu_limit <= 0.0f && n_ff > 0u) {
+		const bool geglu = cfg_.ffn_act == FfnActivation::GeGluTanh;
+		if (cfg_.swiglu_limit <= 0.0f && n_ff > 0u && !geglu) {
 			rc = quant_registry_.launch_gate_up_swiglu(
 				quant_launch_ctx(), x_norm_buf_, n_tokens, lw.ffn_gate, lw.ffn_up, ffn_gate_buf_);
 		}
@@ -9591,8 +9640,10 @@ private:
 					rc = launch(fn_mla_swiglu_limit_, (n_ff + 255u) / 256u, 1u, 256u, 0u,
 						    ffn_gate_buf_, ffn_up_buf_, ffn_gate_buf_, n_ff, cfg_.swiglu_limit);
 				} else {
-					rc = launch(fn_swiglu_, (n_ff + 255u) / 256u, 1u, 256u, 0u,
-						    ffn_gate_buf_, ffn_up_buf_, ffn_gate_buf_, n_ff);
+					rc = launch(geglu ? fn_geglu_ : fn_swiglu_,
+					            (n_ff + 255u) / 256u, 1u, 256u, 0u,
+					            ffn_gate_buf_, ffn_up_buf_, ffn_gate_buf_,
+					            n_ff);
 				}
 				if (rc != 0)
 					return rc;
@@ -10155,6 +10206,12 @@ private:
 			rc = run_dense_swiglu_body(lw, n_tokens, proj_buf_);
 			if (rc != 0)
 				return rc;
+			if (lw.ffn_post_norm_w) {
+				rc = launch_rmsnorm(proj_buf_, 0u, lw.ffn_post_norm_w, proj_buf_,
+				                    n_tokens, cfg_.d_model, cfg_.rms_eps);
+				if (rc != 0)
+					return rc;
+			}
 		}
 
 		if (post_ffn_done)
@@ -10902,6 +10959,9 @@ private:
 	hipFunction_t fn_kv_write_          = nullptr;
 	hipFunction_t fn_gqa_attn_          = nullptr;
 	hipFunction_t fn_swiglu_            = nullptr;
+	hipFunction_t fn_geglu_ = nullptr;
+	hipFunction_t fn_vec_scale_ = nullptr;
+	hipFunction_t fn_logit_softcap_ = nullptr;
 	hipFunction_t fn_add_res_           = nullptr;
 	hipFunction_t fn_zero_f32_          = nullptr;
 	hipFunction_t fn_concat_2d_         = nullptr;

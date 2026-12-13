@@ -271,6 +271,7 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 							       uint32_t        v_row_bytes,
 							       uint32_t        has_output_gate,
 							       float           scale,
+							       float           attn_logit_softcap,
 							       uint32_t        sliding_window,
 							       uint32_t        ring_blocks)
 {
@@ -375,6 +376,8 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 				const uint32_t row = wave_row0 + wmma_c_row(lane, e);
 				const uint32_t col = wmma_c_col(lane, e);
 				float          v   = s[e] * scale;
+				if (attn_logit_softcap > 0.0f)
+					v = attn_logit_softcap * tanhf(v / attn_logit_softcap);
 				if (masked) {
 					const uint32_t t = q0 + row;
 					/* Visible iff 0 <= q_pos - kv_pos < sliding_window. One unsigned compare covers the
@@ -497,13 +500,14 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_flash_d64(
 	uint32_t        v_row_bytes,
 	uint32_t        has_output_gate,
 	float           scale,
+	float           attn_logit_softcap,
 	uint32_t        sliding_window,
 	uint32_t        ring_blocks)
 {
 	gqa_attention_paged_flash_impl<64u>(q, k_pool, v_pool, block_tables, gate, out, n_items, n_heads,
 					    n_kv_heads, slot_id, pos_base, max_blocks_per_slot,
 					    kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
-					    has_output_gate, scale, sliding_window, ring_blocks);
+					    has_output_gate, scale, attn_logit_softcap, sliding_window, ring_blocks);
 }
 
 extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_flash_d128(
@@ -525,13 +529,14 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_flash_d128
 	uint32_t        v_row_bytes,
 	uint32_t        has_output_gate,
 	float           scale,
+	float           attn_logit_softcap,
 	uint32_t        sliding_window,
 	uint32_t        ring_blocks)
 {
 	gqa_attention_paged_flash_impl<128u>(q, k_pool, v_pool, block_tables, gate, out, n_items, n_heads,
 					     n_kv_heads, slot_id, pos_base, max_blocks_per_slot,
 					     kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
-					     has_output_gate, scale, sliding_window, ring_blocks);
+					     has_output_gate, scale, attn_logit_softcap, sliding_window, ring_blocks);
 }
 
 extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_flash_d256(
@@ -553,13 +558,14 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_flash_d256
 	uint32_t        v_row_bytes,
 	uint32_t        has_output_gate,
 	float           scale,
+	float           attn_logit_softcap,
 	uint32_t        sliding_window,
 	uint32_t        ring_blocks)
 {
 	gqa_attention_paged_flash_impl<256u>(q, k_pool, v_pool, block_tables, gate, out, n_items, n_heads,
 					     n_kv_heads, slot_id, pos_base, max_blocks_per_slot,
 					     kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
-					     has_output_gate, scale, sliding_window, ring_blocks);
+					     has_output_gate, scale, attn_logit_softcap, sliding_window, ring_blocks);
 }
 
 #endif /* CINDER_HIP_FLASH_ATTN_HIP */
