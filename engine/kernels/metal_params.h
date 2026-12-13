@@ -1389,6 +1389,97 @@ struct MetalFitqMoeParams {
 	cinder_u32 pad2;
 };
 
+/* -------------------------------------------------------------------------- */
+/* Multimodal text-decoder hooks (3D MRoPE, visual-row injection, DeepStack)   */
+/* -------------------------------------------------------------------------- */
+
+struct RopeMropeParams {
+	cinder_u32 n_tokens;
+	cinder_u32 n_heads;
+	cinder_u32 head_dim;
+	cinder_u32 rotary_dim;
+	float      mscale; /* cos / sin attention-magnitude scale (YaRN); 1.0 otherwise */
+	cinder_u32 rope_neox;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct InjectRowsParams {
+	cinder_u32 n_rows;   /* rows in the (row_indices, emb) staging arrays */
+	cinder_u32 hc_mult;  /* residual streams per token (1 for non-mHC models) */
+	cinder_u32 d_model;
+	cinder_u32 n_tokens; /* rows of the hidden buffer in this chunk (bounds guard) */
+};
+
+/* -------------------------------------------------------------------------- */
+/* Vision encoder (ViT) kernels: engine/kernels/vision_ops.metal               */
+/* -------------------------------------------------------------------------- */
+
+struct VisionGemmParams {
+	cinder_u32 M;
+	cinder_u32 N;
+	cinder_u32 K;
+	cinder_u32 has_bias;
+};
+
+struct VisionNormParams {
+	cinder_u32 rows;
+	cinder_u32 dim;
+	float      eps;
+	cinder_u32 has_weight;
+	cinder_u32 has_bias;
+	cinder_u32 add_one; /* rmsnorm: use 1 + weight (Gemma) */
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct VisionRopeParams {
+	cinder_u32 n_tokens;
+	cinder_u32 hidden; /* D = n_heads * head_dim; qkv row stride is 3 * D */
+	cinder_u32 n_heads;
+	cinder_u32 head_dim;
+};
+
+struct VisionAttnParams {
+	cinder_u32 n_tokens;
+	cinder_u32 seg_len; /* bidirectional attention inside contiguous segments of seg_len tokens */
+	cinder_u32 hidden;
+	cinder_u32 n_heads;
+	cinder_u32 head_dim;
+	float      scale;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct VisionEltParams {
+	cinder_u32 n;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+struct VisionPoolParams {
+	cinder_u32 grid_t;
+	cinder_u32 grid_h;
+	cinder_u32 grid_w;
+	cinder_u32 k;
+	cinder_u32 dim;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+struct VisionUnfoldParams {
+	cinder_u32 grid_t;
+	cinder_u32 grid_h;
+	cinder_u32 grid_w;
+	cinder_u32 m;
+	cinder_u32 dim;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(MetalMoeTileDesc) == 16u, "MetalMoeTileDesc must stay layout-identical to MoeGroupTileDesc");
 static_assert(sizeof(MetalMoeIndirectArgs) == 32u, "MetalMoeIndirectArgs holds two 16-byte dispatch records");
@@ -1420,6 +1511,15 @@ static_assert(sizeof(Ink2SoftcapParams) % 16u == 0u, "Ink2SoftcapParams must be 
 static_assert(sizeof(MoeGateUpSituParams) % 16u == 0u, "MoeGateUpSituParams must be 16-byte multiple");
 static_assert(sizeof(MetalMoeGroupedGgmlSituParams) % 16u == 0u, "MetalMoeGroupedGgmlSituParams must be 16-byte multiple");
 static_assert(sizeof(RopeParams) % 16u == 0u, "RopeParams must be 16-byte multiple");
+static_assert(sizeof(RopeMropeParams) % 16u == 0u, "RopeMropeParams must be 16-byte multiple");
+static_assert(sizeof(InjectRowsParams) % 16u == 0u, "InjectRowsParams must be 16-byte multiple");
+static_assert(sizeof(VisionGemmParams) % 16u == 0u, "VisionGemmParams must be 16-byte multiple");
+static_assert(sizeof(VisionNormParams) % 16u == 0u, "VisionNormParams must be 16-byte multiple");
+static_assert(sizeof(VisionRopeParams) % 16u == 0u, "VisionRopeParams must be 16-byte multiple");
+static_assert(sizeof(VisionAttnParams) % 16u == 0u, "VisionAttnParams must be 16-byte multiple");
+static_assert(sizeof(VisionEltParams) % 16u == 0u, "VisionEltParams must be 16-byte multiple");
+static_assert(sizeof(VisionPoolParams) % 16u == 0u, "VisionPoolParams must be 16-byte multiple");
+static_assert(sizeof(VisionUnfoldParams) % 16u == 0u, "VisionUnfoldParams must be 16-byte multiple");
 static_assert(sizeof(KvWritePagedParams) % 16u == 0u,
               "KvWritePagedParams must be 16-byte multiple");
 static_assert(sizeof(AttnPagedParams) % 16u == 0u, "AttnPagedParams must be 16-byte multiple");
