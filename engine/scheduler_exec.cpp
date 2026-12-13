@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -906,14 +907,20 @@ int vision_stage_chunk(ComputeBackend *be,
 	std::vector<std::pair<uint32_t, uint32_t>> srcs;
 	for (uint32_t si = 0u; si < pv.spans.size(); si++) {
 		const VisionImageSpan &sp = pv.spans[si];
+		if (si >= pv.outputs.size() || !pv.outputs[si])
+			return -EINVAL;
 		const VisionOutput &o = *pv.outputs[si];
-		for (uint32_t k = 0u; k < o.n_tokens; k++) {
+		if (sp.slice_offset > o.n_tokens || sp.n_tokens > o.n_tokens - sp.slice_offset)
+			return -EINVAL;
+		if (!sp.explicit_token_offsets.empty() && sp.explicit_token_offsets.size() != sp.n_tokens)
+			return -EINVAL;
+		for (uint32_t k = 0u; k < sp.n_tokens; k++) {
 			const uint32_t row = sp.explicit_token_offsets.empty() ? sp.token_offset + k
 									      : sp.explicit_token_offsets[k];
 			if (row < p || row >= p + n)
 				continue;
 			rows.push_back(row - p);
-			srcs.emplace_back(si, k);
+			srcs.emplace_back(si, sp.slice_offset + k);
 		}
 	}
 	if (!rows.empty()) {
@@ -6021,12 +6028,12 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 {
 	GenerateRequest &req = item.req;
 	if (!vision_backend_) {
-		set_err(err, "request contains images but no vision model is loaded");
+		set_err(err, "request contains multimodal media but no vision model is loaded");
 		return -ENOTSUP;
 	}
 	const uint32_t n_prompt = static_cast<uint32_t>(req.prompt_ids.size());
 	if (req.image_spans.empty()) {
-		set_err(err, "request contains images but no image spans");
+		set_err(err, "request contains multimodal media but no image spans");
 		return -EINVAL;
 	}
 
@@ -6035,17 +6042,74 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 	pv->spans   = req.image_spans;
 	pv->outputs.reserve(req.image_spans.size());
 
-	/* Per-request memo so one image referenced by several spans is encoded once even with the cache disabled. */
-	std::vector<std::shared_ptr<const VisionOutput>> memo(req.images.size());
-	std::vector<uint32_t> memo_w(req.images.size(), 0u), memo_h(req.images.size(), 0u);
-	std::vector<uint32_t> span_w(req.image_spans.size(), 0u), span_h(req.image_spans.size(), 0u);
+	/* Per-request memos so one image or video referenced by several spans is encoded once even with cache off. */
+	std::vector<std::shared_ptr<const VisionOutput>> img_memo(req.images.size());
+	std::vector<uint32_t> img_w(req.images.size(), 0u), img_h(req.images.size(), 0u);
+	std::vector<std::shared_ptr<const VisionOutput>> vid_memo(req.videos.size());
+	std::vector<uint32_t> vid_w(req.videos.size(), 0u), vid_h(req.videos.size(), 0u),
+		vid_gt(req.videos.size(), 0u);
+	std::vector<uint32_t> span_w(req.image_spans.size(), 0u), span_h(req.image_spans.size(), 0u),
+		span_gt(req.image_spans.size(), 1u);
+
+	auto validate_vision_output = [&](const VisionOutput &vo, const VisionGridGeometry &geom) -> int {
+		if (vo.d_model != cfg_.d_model ||
+		    vo.n_tokens != geom.n_visual_tokens ||
+		    vo.embeddings.size() != static_cast<size_t>(vo.n_tokens) * vo.d_model) {
+			set_err(err, "vision embedding shape does not match the text model");
+			return -EINVAL;
+		}
+		for (const auto &ds : vo.deepstack) {
+			if (ds.first >= cfg_.n_layers || ds.second.size() != vo.embeddings.size()) {
+				set_err(err, "invalid DeepStack embedding output");
+				return -EINVAL;
+			}
+		}
+		return 0;
+	};
+
+	auto encode_or_cache = [&](const std::array<uint8_t, 32> &content_sha256,
+				   const VisionGridGeometry &geom,
+				   const auto &preprocess_fn,
+				   std::shared_ptr<const VisionOutput> &out) -> int {
+		VisionEmbedCacheKey ck;
+		ck.model_fp     = vision_model_fp_;
+		ck.image_sha256 = content_sha256;
+		ck.resized_w    = geom.resized_w;
+		ck.resized_h    = geom.resized_h;
+		ck.grid_t       = geom.grid_t;
+		if (vision_embed_cache_ && vision_embed_cache_->enabled())
+			out = vision_embed_cache_->get(ck);
+		if (!out) {
+			std::string verr;
+			PreprocessedImage pre;
+			auto fresh = std::make_shared<VisionOutput>();
+			int rc;
+			{
+				std::lock_guard<std::mutex> lk(vision_encode_mu_);
+				rc = preprocess_fn(pre, &verr);
+				if (rc == 0)
+					rc = vision_backend_->encode(pre, *fresh, &verr);
+			}
+			if (rc != 0) {
+				set_err(err, "vision encode failed: " + verr);
+				return rc;
+			}
+			rc = validate_vision_output(*fresh, geom);
+			if (rc != 0)
+				return rc;
+			out = std::move(fresh);
+			if (vision_embed_cache_ && vision_embed_cache_->enabled())
+				vision_embed_cache_->put(ck, out);
+		} else {
+			const int rc = validate_vision_output(*out, geom);
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
+	};
 
 	for (size_t si = 0u; si < req.image_spans.size(); si++) {
 		const VisionImageSpan &sp = req.image_spans[si];
-		if (sp.image_index >= req.images.size()) {
-			set_err(err, "image span references a missing image");
-			return -EINVAL;
-		}
 		if (sp.n_tokens == 0u) {
 			set_err(err, "image span has no visual tokens");
 			return -EINVAL;
@@ -6066,82 +6130,126 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 			return -EINVAL;
 		}
 
-		const uint32_t ii = sp.image_index;
-		const DecodedImage &img = req.images[ii];
-		const VisionDetailLevel detail =
-			(ii < req.image_details.size()) ? req.image_details[ii] : VisionDetailLevel::Auto;
-		if (!memo[ii]) {
-			std::string verr;
-			VisionGridGeometry geom;
-			if (vision_compute_grid(vision_cfg_, img.width, img.height, detail, geom, &verr) != 0) {
-				set_err(err, "image geometry failed: " + verr);
+		if (!sp.is_video) {
+			if (sp.image_index >= req.images.size()) {
+				set_err(err, "image span references a missing image");
 				return -EINVAL;
 			}
-			VisionEmbedCacheKey ck;
-			ck.model_fp     = vision_model_fp_;
-			ck.image_sha256 = img.sha256;
-			ck.resized_w    = geom.resized_w;
-			ck.resized_h    = geom.resized_h;
-			std::shared_ptr<const VisionOutput> out;
-			if (vision_embed_cache_ && vision_embed_cache_->enabled())
-				out = vision_embed_cache_->get(ck);
-			if (!out) {
-				PreprocessedImage pre;
-				auto fresh = std::make_shared<VisionOutput>();
-				int rc;
-				{
-					std::lock_guard<std::mutex> lk(vision_encode_mu_);
-					rc = vision_preprocess_image(vision_cfg_, img, detail, pre, &verr);
-					if (rc == 0)
-						rc = vision_backend_->encode(pre, *fresh, &verr);
-				}
-				if (rc != 0) {
-					set_err(err, "vision encode failed: " + verr);
-					return rc;
-				}
-				out = std::move(fresh);
-				if (vision_embed_cache_ && vision_embed_cache_->enabled())
-					vision_embed_cache_->put(ck, out);
-			}
-			if (out->d_model != cfg_.d_model ||
-			    out->embeddings.size() != static_cast<size_t>(out->n_tokens) * out->d_model) {
-				set_err(err, "vision embedding shape does not match the text model");
+			if (sp.slice_offset != 0u) {
+				set_err(err, "image span must have slice_offset == 0");
 				return -EINVAL;
 			}
-			for (const auto &ds : out->deepstack) {
-				if (ds.first >= cfg_.n_layers || ds.second.size() != out->embeddings.size()) {
-					set_err(err, "invalid DeepStack embedding output");
+			const uint32_t ii = sp.image_index;
+			const DecodedImage &img = req.images[ii];
+			const VisionDetailLevel detail =
+				(ii < req.image_details.size()) ? req.image_details[ii] : VisionDetailLevel::Auto;
+			if (!img_memo[ii]) {
+				std::string verr;
+				VisionGridGeometry geom;
+				if (vision_compute_grid(vision_cfg_, img.width, img.height, detail, geom, &verr) != 0) {
+					set_err(err, "image geometry failed: " + verr);
 					return -EINVAL;
 				}
+				std::shared_ptr<const VisionOutput> out;
+				const int rc = encode_or_cache(
+					img.sha256, geom,
+					[&](PreprocessedImage &pre, std::string *e) {
+						return vision_preprocess_image(vision_cfg_, img, detail, pre, e);
+					},
+					out);
+				if (rc != 0)
+					return rc;
+				img_memo[ii] = std::move(out);
+				img_w[ii]    = geom.resized_w;
+				img_h[ii]    = geom.resized_h;
 			}
-			memo[ii]   = std::move(out);
-			memo_w[ii] = geom.resized_w;
-			memo_h[ii] = geom.resized_h;
+			if (img_memo[ii]->n_tokens != sp.n_tokens) {
+				set_err(err, "image span token count (" + std::to_string(sp.n_tokens) +
+						     ") does not match encoded visual tokens (" +
+						     std::to_string(img_memo[ii]->n_tokens) + ")");
+				return -EINVAL;
+			}
+			pv->outputs.push_back(img_memo[ii]);
+			span_w[si]  = img_w[ii];
+			span_h[si]  = img_h[ii];
+			span_gt[si] = 1u;
+		} else {
+			if (sp.video_index >= req.videos.size()) {
+				set_err(err, "video span references a missing video");
+				return -EINVAL;
+			}
+			const uint32_t vi = sp.video_index;
+			const DecodedVideo &vid = req.videos[vi];
+			const VisionDetailLevel detail =
+				(vi < req.video_details.size()) ? req.video_details[vi] : VisionDetailLevel::Auto;
+			if (!vid_memo[vi]) {
+				if (vid.frames.empty() ||
+				    vid.frames.size() > std::numeric_limits<uint32_t>::max()) {
+					set_err(err, "video has invalid frame count");
+					return -EINVAL;
+				}
+				const uint32_t n_frames = static_cast<uint32_t>(vid.frames.size());
+				const uint32_t w = vid.frames[0].width;
+				const uint32_t h = vid.frames[0].height;
+				if (w == 0u || h == 0u) {
+					set_err(err, "video has empty frame");
+					return -EINVAL;
+				}
+				const size_t expected_rgb = static_cast<size_t>(w) * h * 3u;
+				for (const DecodedImage &f : vid.frames) {
+					if (f.width != w || f.height != h || f.rgb.size() != expected_rgb) {
+						set_err(err, "video frames must have uniform dimensions and valid RGB8 buffers");
+						return -EINVAL;
+					}
+				}
+				std::string verr;
+				VisionGridGeometry geom;
+				if (vision_compute_video_grid(vision_cfg_, n_frames, w, h, detail, geom, &verr) != 0) {
+					set_err(err, "video geometry failed: " + verr);
+					return -EINVAL;
+				}
+				std::shared_ptr<const VisionOutput> out;
+				const int rc = encode_or_cache(
+					vid.sha256, geom,
+					[&](PreprocessedImage &pre, std::string *e) {
+						return vision_preprocess_video(vision_cfg_, vid, detail, pre, e);
+					},
+					out);
+				if (rc != 0)
+					return rc;
+				vid_memo[vi] = std::move(out);
+				vid_w[vi]    = geom.resized_w;
+				vid_h[vi]    = geom.resized_h;
+				vid_gt[vi]   = geom.grid_t;
+			}
+			if (sp.slice_offset > vid_memo[vi]->n_tokens ||
+			    sp.n_tokens > vid_memo[vi]->n_tokens - sp.slice_offset) {
+				set_err(err, "video span slice_offset/n_tokens out of range");
+				return -EINVAL;
+			}
+			pv->outputs.push_back(vid_memo[vi]);
+			span_w[si]  = vid_w[vi];
+			span_h[si]  = vid_h[vi];
+			span_gt[si] = vid_gt[vi];
 		}
-		if (memo[ii]->n_tokens != sp.n_tokens) {
-			set_err(err, "image span token count (" + std::to_string(sp.n_tokens) +
-					     ") does not match encoded visual tokens (" +
-					     std::to_string(memo[ii]->n_tokens) + ")");
-			return -EINVAL;
-		}
-		pv->outputs.push_back(memo[ii]);
-		span_w[si] = memo_w[ii];
-		span_h[si] = memo_h[ii];
 	}
 
-	/* Collision-free cache keys: every visual row becomes a negative id derived from the image content. */
+	/* Collision-free cache keys: every visual row becomes a negative id derived from the media content. */
 	req.prefix_key_ids = req.prompt_ids;
 	for (size_t si = 0u; si < req.image_spans.size(); si++) {
 		const VisionImageSpan &sp = req.image_spans[si];
-		const DecodedImage &img = req.images[sp.image_index];
+		const std::array<uint8_t, 32> &digest =
+			sp.is_video ? req.videos[sp.video_index].sha256 : req.images[sp.image_index].sha256;
 		/* Bound to the exact vision store + shape config: another mmproj never reuses these rows. */
-		uint8_t buf[16 + 32 + 3 * sizeof(uint32_t)];
+		uint8_t buf[16 + 32 + 4 * sizeof(uint32_t)];
 		std::memcpy(buf, vision_model_fp_.data(), 16u);
-		std::memcpy(buf + 16, img.sha256.data(), 32u);
+		std::memcpy(buf + 16, digest.data(), 32u);
 		std::memcpy(buf + 48, &span_w[si], sizeof(uint32_t));
 		std::memcpy(buf + 52, &span_h[si], sizeof(uint32_t));
+		std::memcpy(buf + 56, &span_gt[si], sizeof(uint32_t));
 		for (uint32_t k = 0u; k < sp.n_tokens; k++) {
-			std::memcpy(buf + 56, &k, sizeof(uint32_t));
+			const uint32_t row_idx = sp.slice_offset + k;
+			std::memcpy(buf + 60, &row_idx, sizeof(uint32_t));
 			const Digest32 h = sha256_bytes(buf, sizeof(buf));
 			uint32_t hv = 0u;
 			std::memcpy(&hv, h.data(), sizeof(hv));
@@ -6162,8 +6270,9 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 	}
 
 	item.vision = std::move(pv);
-	/* Every embedding is in item.vision; free the raw RGB buffers now instead of holding them for the generation. */
+	/* Every embedding is in item.vision; free the raw media buffers now instead of holding them for the generation. */
 	std::vector<DecodedImage>().swap(item.req.images);
+	std::vector<DecodedVideo>().swap(item.req.videos);
 	return 0;
 }
 
@@ -6173,7 +6282,7 @@ int DualGpuEngine::submit_batch_request(BatchSubmitItem item)
 		return -ENOTSUP;
 	if (cfg_.is_encoder_only())
 		return -ENOTSUP;
-	if (!item.req.images.empty()) {
+	if (!item.req.images.empty() || !item.req.videos.empty() || !item.req.image_spans.empty()) {
 		std::string verr;
 		const int rc = prepare_vision_request(item, &verr);
 		if (rc != 0) {

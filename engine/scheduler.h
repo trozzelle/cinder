@@ -23,6 +23,7 @@
 #include "scope_types.h"
 #include "vision_config.h"
 #include "vision_image.h"
+#include "vision_video.h"
 #include "vision_backend.h"
 #include "vision_embed_cache.h"
 
@@ -190,6 +191,9 @@ struct EngineOptions {
 	uint32_t        max_pdf_pages    = 16u;
 	uint32_t        pdf_dpi          = 150u;
 	bool            allow_image_urls = false;                 /* allow http(s) image_url fetches */
+	double          video_fps        = 1.0;                   /* --video-fps [0.1, 30.0] */
+	uint32_t        max_video_frames = 32u;                   /* --max-video-frames [1, 128] */
+	size_t          max_video_bytes  = 64u * 1024u * 1024u;   /* --max-video-bytes [1 MiB, 256 MiB] */
 	uint32_t    cache_history_spacing        = 512u;  /* min token gap to keep superseded checkpoints on SSD (0 = keep all) */
 	/* Stage 2b.3b Continuous batching options */
 	uint32_t    max_batch_size     = 1u;    /* 1 = single-request FIFO; 2..kMaxBatchSlots = continuous batching */
@@ -275,11 +279,13 @@ struct GenerateRequest {
 	uint32_t             max_tokens            = 64u;
 	uint32_t             prefix_checkpoint_pos = 0u; /* optional system-prompt boundary */
 
-	/* Multimodal: decoded images, per-image detail, and expanded placeholder spans in prompt_ids. */
+	/* Multimodal: decoded images/videos, per-item detail, and expanded placeholder spans in prompt_ids. */
 	std::vector<DecodedImage>       images;
 	std::vector<VisionDetailLevel>  image_details;
+	std::vector<DecodedVideo>       videos;
+	std::vector<VisionDetailLevel>  video_details;
 	std::vector<VisionImageSpan>    image_spans;
-	/* Optional collision-free PrefixCache key tokens (same length as prompt_ids); built by the engine when images are present. */
+	/* Optional collision-free PrefixCache key tokens (same length as prompt_ids); built by the engine when media is present. */
 	std::vector<int32_t>            prefix_key_ids;
 
 	/* Optional per-request sampling overrides (negative / 0 = use EngineOptions default) */
@@ -473,7 +479,7 @@ struct PreparedVision {
 
 struct BatchSubmitItem {
 	GenerateRequest      req;
-	std::shared_ptr<const PreparedVision> vision; /* set by submit_batch_request() when req.images is non-empty */
+	std::shared_ptr<const PreparedVision> vision; /* set by submit_batch_request() when multimodal media is present */
 	TokenCallback        on_token;
 	TokenLogprobCallback on_logprob;       /* optional; only called when req.include_logprobs */
 	ScopePrefillCallback on_scope_prefill; /* optional; prefill progress for scope observers */
