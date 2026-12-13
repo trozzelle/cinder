@@ -2484,6 +2484,7 @@ int GgufFile::parse_vision_config(VisionConfig &out, std::string *err) const
 		if (out.projector_kind == VisionProjectorKind::SigLipAvgPoolRms) {
 			out.mm_tokens_per_image = 256u;
 			out.soft_emb_norm_offset_applied = true;
+			out.use_bilinear_resize = true;
 		}
 	} else {
 		set_err(err, "unsupported clip.projector_type '" + proj + "'");
@@ -2505,9 +2506,10 @@ int GgufFile::parse_vision_config(VisionConfig &out, std::string *err) const
 	get_u32("clip.vision.mm_tokens_per_image", out.mm_tokens_per_image);
 	{
 		uint32_t px = 0u;
-		if (get_u32(v + "min_pixels", px) && px > 0u)
+		if ((get_u32(v + "image_min_pixels", px) || get_u32(v + "min_pixels", px)) && px > 0u)
 			out.min_pixels = px;
-		if (get_u32(v + "max_pixels", px) && px > 0u)
+		px = 0u;
+		if ((get_u32(v + "image_max_pixels", px) || get_u32(v + "max_pixels", px)) && px > 0u)
 			out.max_pixels = px;
 		get_i32(v + "image_break_token_id", out.image_break_token_id);
 		get_i32(v + "image_end_token_id", out.image_end_token_id);

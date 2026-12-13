@@ -207,8 +207,18 @@ int decode_pdf(const uint8_t *data, size_t len, const MediaLoadOptions &opt,
 			return fail(err, "PDF has no pages", -EINVAL);
 		const size_t n_render = std::min<size_t>(pages, opt.max_pdf_pages);
 		const double scale = static_cast<double>(std::clamp<uint32_t>(opt.pdf_dpi, 72u, 300u)) / 72.0;
-		uint64_t total_remaining = kMaxTotalPixels;
-
+		struct PdfPagePlan {
+			CGPDFPageRef page  = nullptr;
+			CGRect       box{};
+			int          rot   = 0;
+			double       rot_w = 0.0;
+			double       rot_h = 0.0;
+			double       bw    = 0.0;
+			double       bh    = 0.0;
+		};
+		std::vector<PdfPagePlan> plans;
+		plans.reserve(n_render);
+		double total_planned_pixels = 0.0;
 		for (size_t pi = 1u; pi <= n_render; ++pi) {
 			CGPDFPageRef page = CGPDFDocumentGetPage(doc.p, pi); /* not owned */
 			if (!page)
@@ -232,22 +242,35 @@ int decode_pdf(const uint8_t *data, size_t len, const MediaLoadOptions &opt,
 				bw *= k;
 				bh *= k;
 			}
-			/* Per-page and aggregate pixel budgets: scale down uniformly. */
-			const uint64_t cap = std::min<uint64_t>(kMaxPixels, total_remaining);
-			if (cap == 0u)
-				return fail(err, "PDF pages exceed aggregate decompression limits", -EFBIG);
-			if (bw * bh > static_cast<double>(cap)) {
-				const double k = std::sqrt(static_cast<double>(cap) / (bw * bh)) * 0.999;
+			if (bw * bh > static_cast<double>(kMaxPixels)) {
+				const double k = std::sqrt(static_cast<double>(kMaxPixels) / (bw * bh)) * 0.999;
 				bw *= k;
 				bh *= k;
 			}
+			total_planned_pixels += bw * bh;
+			plans.push_back(PdfPagePlan{page, box, rot, rot_w, rot_h, bw, bh});
+		}
+		const double global_scale =
+			(total_planned_pixels > static_cast<double>(kMaxTotalPixels))
+				? (std::sqrt(static_cast<double>(kMaxTotalPixels) / total_planned_pixels) * 0.999)
+				: 1.0;
+		uint64_t total_used_pixels = 0u;
+
+		for (const PdfPagePlan &plan : plans) {
+			CGPDFPageRef page  = plan.page;
+			const CGRect box   = plan.box;
+			const int    rot   = plan.rot;
+			const double box_w = box.size.width, box_h = box.size.height;
+			const double rot_w = plan.rot_w, rot_h = plan.rot_h;
+			const double bw    = plan.bw * global_scale;
+			const double bh    = plan.bh * global_scale;
 			const uint32_t w = std::max<uint32_t>(1u, static_cast<uint32_t>(std::floor(bw + 0.5)));
 			const uint32_t h = std::max<uint32_t>(1u, static_cast<uint32_t>(std::floor(bh + 0.5)));
-			if (w > opt.max_image_dim || h > opt.max_image_dim ||
-			    static_cast<uint64_t>(w) * h > cap)
+			const uint64_t px = static_cast<uint64_t>(w) * h;
+			if (w > opt.max_image_dim || h > opt.max_image_dim || px > kMaxPixels ||
+			    total_used_pixels + px > kMaxTotalPixels)
 				return fail(err, "PDF page exceeds decompression limits", -EFBIG);
-			total_remaining -= static_cast<uint64_t>(w) * h;
-
+			total_used_pixels += px;
 			std::vector<uint8_t> buf;
 			CtxPtr ctx;
 			CFPtr<CGColorSpaceRef> cs;
@@ -463,6 +486,10 @@ didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics
 	(void)session;
 	bool blocked = false;
 	for (NSURLSessionTaskTransactionMetrics *tm in [metrics transactionMetrics]) {
+		if ([tm isProxyConnection]) {
+			blocked = true;
+			break;
+		}
 		NSString *ra = [tm remoteAddress];
 		if (!ra || [ra length] == 0u)
 			continue;
@@ -522,6 +549,7 @@ int fetch_url(const std::string &url_str, const MediaLoadOptions &opt,
 		cfg.timeoutIntervalForResource = secs;
 		cfg.HTTPCookieStorage = nil;
 		cfg.URLCache = nil;
+		cfg.connectionProxyDictionary = @{};
 
 		CinderFetchDelegate *del = [[CinderFetchDelegate alloc] initWithMaxBytes:opt.max_raw_bytes];
 		NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:del delegateQueue:nil];

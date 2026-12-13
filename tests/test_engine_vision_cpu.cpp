@@ -1332,8 +1332,8 @@ static void test_review_round1_vision_configs()
 		w.add_u32("clip.vision.patch_size", 4u);
 		w.add_u32("clip.vision.image_size", 16u);
 		w.add_u32("clip.vision.mm_tokens_per_image", 4u);
-		w.add_u32("clip.vision.min_pixels", 1234u);
-		w.add_u32("clip.vision.max_pixels", 99999u);
+		w.add_u32("clip.vision.image_min_pixels", 1234u);
+		w.add_u32("clip.vision.image_max_pixels", 99999u);
 		w.add_tensor_f32("v.patch_embd.weight", {4u, 4u, 3u, 16u}, det_weights(4u * 4u * 3u * 16u, 1u));
 		CHECK(w.write(path));
 		GgufFile g;
@@ -1342,6 +1342,7 @@ static void test_review_round1_vision_configs()
 		CHECK(g.parse_vision_config(gv, &err) == 0);
 		CHECK(gv.projector_kind == VisionProjectorKind::SigLipAvgPoolRms);
 		CHECK(gv.soft_emb_norm_offset_applied);
+		CHECK(gv.use_bilinear_resize);
 		CHECK(!gv.vision_rope_interleaved);
 		CHECK(gv.min_pixels == 1234u && gv.max_pixels == 99999u);
 		g.close();
