@@ -608,9 +608,14 @@ int resolve_layer_weights(const ModelStore &store,
 		}
 	}
 	if (!lw.hc_ffn.valid) {
-		const TensorView *fnorm = find_tensor_any(store, pfx, {
-			"ffn_norm.weight", "post_attention_norm.weight",
-		});
+		const TensorView *fnorm =
+			(cfg.has_post_norms || cfg.encoder.has_post_sublayer_norm)
+				? store.find_tensor(pfx + "ffn_norm.weight")
+				: find_tensor_any(store, pfx,
+				                  {
+							  "ffn_norm.weight",
+							  "post_attention_norm.weight",
+						  });
 		if (!fnorm && !cfg.encoder.post_norm)
 			return -ENOENT;
 		if (fnorm) {
@@ -640,6 +645,29 @@ int resolve_layer_weights(const ModelStore &store,
 				return -EINVAL;
 			lw.ffn_post_norm_bias = fpnb;
 		}
+	}
+	if (cfg.has_post_norms && !lw.hc_attn.valid && !lw.hc_ffn.valid) {
+		const TensorView *apnorm = find_tensor_any(store, pfx,
+		                                           {
+								   "attn_post_norm.weight",
+								   "post_attention_norm.weight",
+							   });
+		if (!apnorm)
+			return -ENOENT;
+		if (validate_f32_vector_tensor(apnorm, cfg.d_model) != 0)
+			return -EINVAL;
+		lw.attn_post_norm = apnorm;
+
+		const TensorView *fpnorm = find_tensor_any(store, pfx,
+		                                           {
+								   "ffn_post_norm.weight",
+								   "post_ffw_norm.weight",
+							   });
+		if (!fpnorm)
+			return -ENOENT;
+		if (validate_f32_vector_tensor(fpnorm, cfg.d_model) != 0)
+			return -EINVAL;
+		lw.ffn_post_norm = fpnorm;
 	}
 
 	/* Optional PLE per-layer weights */
@@ -1258,6 +1286,8 @@ int resolve_model_weights(const ModelStore &store,
 			uint32_t max_shard_id = 0u;
 			bool     bad_shard_name = false;
 			store.for_each_tensor([&](const std::string &name, const TensorView &) {
+				if (is_vision_canonical_name(name))
+					return;
 				if (name.size() <= kShardPfx.size() + kShardSuf.size() ||
 				    name.compare(0u, kShardPfx.size(), kShardPfx) != 0 ||
 				    name.compare(name.size() - kShardSuf.size(), kShardSuf.size(), kShardSuf) != 0)

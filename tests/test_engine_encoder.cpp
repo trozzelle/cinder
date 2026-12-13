@@ -1611,6 +1611,12 @@ void test_round1_review_regressions()
 		MiniGgufWriter w;
 		w.add_str("general.architecture", "gemma3");
 		w.add_u32("gemma3.block_count", 1u);
+		w.add_u32("gemma3.embedding_length", 16u);
+		w.add_u32("gemma3.feed_forward_length", 32u);
+		w.add_u32("gemma3.attention.head_count", 2u);
+		w.add_u32("gemma3.attention.head_count_kv", 2u);
+		w.add_u32("gemma3.attention.key_length", 8u);
+		w.add_u32("gemma3.vocab_size", 32u);
 		w.add_bool("gemma3.attention.causal", true);
 		w.add_u32("gemma3.pooling_type", 1u);
 		const std::string gp = td.path + "/causal_gemma3.gguf";
@@ -1618,7 +1624,9 @@ void test_round1_review_regressions()
 		GgufFile gf;
 		CHECK(gf.open(gp, &err) == 0, err.c_str());
 		ModelConfig cfg{};
-		CHECK(gf.parse_model_config(cfg, &err) == -ENOTSUP, "causal gemma3 GGUF with pooling_type rejected");
+		CHECK(gf.parse_model_config(cfg, &err) == 0, "causal gemma3 GGUF parses as causal Gemma");
+		CHECK(cfg.arch == ArchKind::Gemma && !cfg.is_bidirectional(),
+		      "causal gemma3 GGUF does not route to bidirectional EmbeddingGemma");
 	}
 
 	/* I1 & I2: llama.cpp modern-bert GGUF (fused ffn_up 2*d_ff, rope.freq_base_swa, dense-first SWA, cls+cls.output) */

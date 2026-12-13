@@ -11,6 +11,7 @@
 #ifndef CINDER_ENGINE_MODEL_CONFIG_H
 #define CINDER_ENGINE_MODEL_CONFIG_H
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -24,14 +25,23 @@ enum class ArchKind : uint32_t {
 	Qwen3 = 2,
 	Qwen35 = 3,
 	Qwen35Moe = 4, /* Qwen3.5/3.6-35B-A3B hybrid DeltaNet + FullAttn + MoE */
-	Qwen4Exp  = 5, /* Qwen3.8-Flash-Next: mHC + QSA + PLE + MoE + GDN(sigmoid) */
-	Inkling2Loop = 6, /* Inkling 2 Mini: looped core + AttnRes + relative-bias/sink attention + MoE */
-	DeepSeekMla  = 7, /* DeepSeek-V2/V3/R1, GLM-4.7-Flash, Kimi-K2: MLA compressed-KV attention + noaux_tc MoE (+ MTP) */
-	Glm5Next     = 8, /* GLM-5.3-Flash: KDA linear attention + DSA sparse NoPE MLA + generalized mHC + noaux_tc MoE (+ MTP) */
-	Mistral      = 9, /* Mistral / Ministral / Mixtral (dense, SWA, MoE) */
-	Bert         = 10, /* BERT / RoBERTa / XLM-RoBERTa (BGE-M3, bge-reranker-v2-m3, MiniLM, e5) */
-	ModernBert   = 11, /* ModernBERT / gte-modernbert / modernbert-reranker */
-	Gemma3       = 12, /* Bidirectional EmbeddingGemma (Gemma 3 backbone) */
+	Qwen4Exp     = 5,  /* Qwen3.8-Flash-Next: mHC + QSA + PLE + MoE + GDN(sigmoid) */
+	Inkling2Loop = 6,  /* Inkling 2 Mini: looped core + AttnRes + relative-bias/sink attention + MoE */
+	DeepSeekMla  = 7,  /* DeepSeek-V2/V3/R1, GLM-4.7-Flash, Kimi-K2: MLA compressed-KV attention + noaux_tc MoE (+ MTP) */
+	Glm5Next     = 8,  /* GLM-5.3-Flash: KDA linear attention + DSA sparse NoPE MLA + generalized mHC + noaux_tc MoE (+ MTP) */
+	Mistral      = 9,  /* Mistral / Ministral / Mixtral (dense, SWA, MoE) */
+	Gemma        = 10, /* Gemma 1 / Gemma 2 / Gemma 3 text (GeGLU, 4-norm, softcap, SWA) */
+	Bert         = 11, /* BERT / RoBERTa / XLM-RoBERTa (BGE-M3, bge-reranker-v2-m3, MiniLM, e5) */
+	ModernBert   = 12, /* ModernBERT / gte-modernbert / modernbert-reranker */
+	Gemma3       = 13, /* Bidirectional EmbeddingGemma (Gemma 3 backbone) */
+};
+
+enum class FfnActivation : uint8_t {
+	SwiGlu     = 0, /* silu(gate) * up (default for decoders) */
+	GeGluTanh  = 1, /* gelu_tanh(gate) * up (Gemma 1/2/3, EmbeddingGemma) */
+	GeluExact  = 2, /* 0.5 * x * (1 + erf(x / sqrt(2))) — 2-matrix BERT/XLM-R */
+	GeluTanh   = 3, /* 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))) */
+	GeGluExact = 4, /* gelu_exact(gate) * up — ModernBERT */
 };
 
 enum class LayerKind : uint32_t {
@@ -494,14 +504,6 @@ enum class ModelTask : uint8_t {
 	CausalRerank       = 3, /* Causal LM configured as yes/no reranker (e.g. Qwen3-Reranker) */
 };
 
-enum class FfnActivation : uint8_t {
-	SwiGlu     = 0, /* silu(gate) * up (default for decoders) */
-	GeluExact  = 1, /* 0.5 * x * (1 + erf(x / sqrt(2))) — 2-matrix BERT/XLM-R */
-	GeluTanh   = 2, /* 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))) */
-	GeGluExact = 3, /* gelu_exact(gate) * up — ModernBERT */
-	GeGluTanh  = 4, /* gelu_tanh(gate) * up — EmbeddingGemma / Gemma 3 */
-};
-
 /* How embed_sequence() pools the per-token final hidden states into one vector. */
 enum class EmbedPoolMode : uint32_t {
 	Mean      = 0u, /* average over every input token */
@@ -560,6 +562,13 @@ struct EncoderParams {
 	std::vector<StDenseLayerSpec> st_dense_layers;     /* SentenceTransformers 2_Dense / 3_Dense stack */
 };
 
+/* 3D Multimodal RoPE (Qwen2-VL / Qwen3-VL / Qwen3.5 / Qwen3.6 / Qwen3.8 / Qwen4). */
+struct MropeParams {
+	bool     enabled     = false;
+	bool     interleaved = false; /* true: Qwen3.5/3.6/3.8/4 interleaved; false: contiguous */
+	uint32_t section[3]  = {0u, 0u, 0u}; /* rotary pairs assigned to (T, H, W) */
+};
+
 struct ModelConfig {
 	ArchKind    arch = ArchKind::Llama;
 	std::string arch_name;
@@ -580,6 +589,10 @@ struct ModelConfig {
 	bool     rope_neox     = false; /* true for qwen2 / qwen3 / qwen35 / qwen35moe / qwen4exp */
 	RopeScalingParams rope_scaling{};
 	float rope_theta_local = 0.0f; /* > 0: unscaled RoPE base freq for SWA layers */
+	MropeParams mrope{};
+	int32_t     image_token_id        = -1;
+	int32_t     vision_start_token_id = -1;
+	int32_t     vision_end_token_id   = -1;
 
 	/* Generalized per-layer Sliding Window Attention (0 = full causal attention) */
 	uint32_t sliding_window = 0u;                /* Default window for SWA layers */
@@ -589,6 +602,14 @@ struct ModelConfig {
 	bool     has_qk_norm          = false;
 	bool     has_attn_output_gate = false; /* qwen35/35moe/4exp full-attn gated Q projection */
 	bool     tied_embeddings      = false;
+	/* Gemma 1 / 2 / 3 (and reusable) orthogonal model capabilities */
+	float embed_scale = 1.0f; /* > 0: post-embed_tokens multiplier (sqrt(d_model) for Gemma) */
+	bool has_post_norms = false; /* true: 4-norm block (attn_post_norm + ffn_post_norm) */
+	FfnActivation ffn_act = FfnActivation::SwiGlu;
+	float attn_scale_override =
+		0.0f; /* > 0: replaces 1/sqrt(head_dim), e.g. 1/sqrt(query_pre_attn_scalar) */
+	float attn_logit_softcap = 0.0f;  /* > 0: cap * tanh(score / cap) pre-mask */
+	float final_logit_softcap = 0.0f; /* > 0: cap * tanh(logit / cap) post-lm_head */
 
 	/* Qwen3.5 / Qwen3.6 / Qwen3.8 hybrid Gated DeltaNet fields */
 	uint32_t full_attention_interval = 1;
@@ -669,6 +690,7 @@ struct ModelConfig {
 	bool has_mhc() const { return hc_mult > 1u; }
 	bool has_ple() const { return ple_n_heads > 0u && !ple_layers.empty(); }
 	bool has_mtp() const { return n_mtp_layers > 0u; }
+	bool has_mrope() const { return mrope.enabled; }
 	bool is_inkling2() const { return arch == ArchKind::Inkling2Loop; }
 	bool is_deepseek_mla() const { return arch == ArchKind::DeepSeekMla; }
 	bool is_glm5() const { return arch == ArchKind::Glm5Next; }
@@ -784,6 +806,13 @@ struct ModelConfig {
 		if (l < compress_ratios.size())
 			return compress_ratios[l];
 		return 0u;
+	}
+
+	float effective_attn_scale() const
+	{
+		if (attn_scale_override > 0.0f)
+			return attn_scale_override;
+		return (head_dim > 0u) ? (1.0f / std::sqrt(static_cast<float>(head_dim))) : 1.0f;
 	}
 };
 

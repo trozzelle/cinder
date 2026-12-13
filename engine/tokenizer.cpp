@@ -916,7 +916,9 @@ int Tokenizer::load_from_gguf(const GgufFile &gguf, std::string *err)
 	if (gguf.get_u32("tokenizer.ggml.eot_token_id", tmp) && tmp < vocab_.size())
 		eos_ids_.insert(static_cast<int32_t>(tmp));
 
-	const char *extra_eos[] = {"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"};
+	const char *extra_eos[] = {
+		"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "<end_of_turn>",
+	};
 	for (const char *tok : extra_eos) {
 		auto it = token_to_id_.find(tok);
 		if (it != token_to_id_.end())
@@ -1685,6 +1687,16 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 		 * prompt is the neutral default.
 		 */
 		break;
+	case ArchKind::Gemma: {
+		std::string out = "<start_of_turn>user\n";
+		if (!system_prompt.empty()) {
+			out += system_prompt;
+			out += "\n\n";
+		}
+		out += user_prompt;
+		out += "<end_of_turn>\n<start_of_turn>model\n";
+		return out;
+	}
 	}
 	return user_prompt;
 }
@@ -2033,59 +2045,69 @@ int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
 
 	set_chat_template(std::move(chat_tmpl));
 
+	auto scan_eos = [&](const JsonValue &obj) {
+		auto valid_id = [&](const JsonValue &v, int32_t &out_id) -> bool {
+			if (!v.is_number())
+				return false;
+			int64_t raw = v.as_int(-1);
+			if (raw < 0 || static_cast<uint64_t>(raw) >= n_vocab)
+				return false;
+			out_id = static_cast<int32_t>(raw);
+			return true;
+		};
+		if (const JsonValue *ev = obj.find("eos_token_id")) {
+			int32_t id = -1;
+			if (valid_id(*ev, id)) {
+				if (eos_id_ < 0)
+					eos_id_ = id;
+				eos_ids_.insert(id);
+			} else if (ev->is_array()) {
+				for (const JsonValue &e : ev->as_array()) {
+					if (valid_id(e, id)) {
+						if (eos_id_ < 0)
+							eos_id_ = id;
+						eos_ids_.insert(id);
+					}
+				}
+			}
+		}
+		if (bos_id_ < 0) {
+			if (const JsonValue *bv = obj.find("bos_token_id")) {
+				int32_t id = -1;
+				if (valid_id(*bv, id))
+					bos_id_ = id;
+			}
+		}
+		if (pad_id_ < 0) {
+			if (const JsonValue *pv = obj.find("pad_token_id")) {
+				int32_t id = -1;
+				if (valid_id(*pv, id))
+					pad_id_ = id;
+			}
+		}
+	};
+
 	std::string cfg_raw;
 	if (read_text_file(join_path(dir_path, "config.json"), cfg_raw)) {
 		JsonValue cfg;
 		if (json_parse(cfg_raw, cfg, nullptr) == 0 && cfg.is_object()) {
-			auto scan_eos = [&](const JsonValue &obj) {
-				auto valid_id = [&](const JsonValue &v, int32_t &out_id) -> bool {
-					if (!v.is_number())
-						return false;
-					int64_t raw = v.as_int(-1);
-					if (raw < 0 || static_cast<uint64_t>(raw) >= n_vocab)
-						return false;
-					out_id = static_cast<int32_t>(raw);
-					return true;
-				};
-				if (const JsonValue *ev = obj.find("eos_token_id")) {
-					int32_t id = -1;
-					if (valid_id(*ev, id)) {
-						if (eos_id_ < 0)
-							eos_id_ = id;
-						eos_ids_.insert(id);
-					} else if (ev->is_array()) {
-						for (const JsonValue &e : ev->as_array()) {
-							if (valid_id(e, id)) {
-								if (eos_id_ < 0)
-									eos_id_ = id;
-								eos_ids_.insert(id);
-							}
-						}
-					}
-				}
-				if (bos_id_ < 0) {
-					if (const JsonValue *bv = obj.find("bos_token_id")) {
-						int32_t id = -1;
-						if (valid_id(*bv, id))
-							bos_id_ = id;
-					}
-				}
-				if (pad_id_ < 0) {
-					if (const JsonValue *pv = obj.find("pad_token_id")) {
-						int32_t id = -1;
-						if (valid_id(*pv, id))
-							pad_id_ = id;
-					}
-				}
-			};
 			scan_eos(cfg);
 			if (const JsonValue *tc = cfg.find("text_config"); tc && tc->is_object())
 				scan_eos(*tc);
 		}
 	}
 
+	std::string gcfg_raw;
+	if (read_text_file(join_path(dir_path, "generation_config.json"), gcfg_raw)) {
+		JsonValue gcfg;
+		if (json_parse(gcfg_raw, gcfg, nullptr) == 0 && gcfg.is_object())
+			scan_eos(gcfg);
+	}
+
 	/* Standard stop tokens */
-	const char *kCommonEos[] = {"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"};
+	const char *kCommonEos[] = {
+		"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "<end_of_turn>",
+	};
 	for (const char *s : kCommonEos)
 		register_eos_by_str(s);
 	if (const JsonValue *ut = model->find("unk_token"); unk_id_ < 0 && ut && ut->is_string()) {
@@ -2137,6 +2159,8 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 		return ToolCallFormat::None;
 	case ArchKind::Mistral:
 		return ToolCallFormat::Mistral;
+	case ArchKind::Gemma:
+		return ToolCallFormat::Gemma;
 	case ArchKind::Bert:
 	case ArchKind::ModernBert:
 	case ArchKind::Gemma3:

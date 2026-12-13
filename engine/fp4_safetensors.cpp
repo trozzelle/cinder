@@ -312,6 +312,7 @@ void Fp4SafetensorsStore::close()
 {
 	archive_.close();
 	recipes_.clear();
+	has_vision_ = false;
 	recipe_index_.clear();
 }
 
@@ -910,9 +911,19 @@ int Fp4SafetensorsStore::build_canonical_recipes(std::string *err)
 		rec.transform   = TransformKind::Direct;
 		rec.view.format = WeightFormat::GgmlBlock;
 		rec.view.type   = gt;
-		rec.view.ndims  = static_cast<uint32_t>(std::min<size_t>(rt.shape.size(), 4u));
-		for (uint32_t i = 0u; i < rec.view.ndims; i++)
-			rec.view.dims[i] = rt.shape[rec.view.ndims - 1u - i];
+		if (canon == "vision.patch_embed.weight" && rt.shape.size() > 2u) {
+			/* Conv patch kernel [out, in, (t,) kh, kw] -> 2D [in_flat, out]. */
+			uint64_t in_flat = 1u;
+			for (size_t i = 1u; i < rt.shape.size(); i++)
+				in_flat *= rt.shape[i];
+			rec.view.ndims   = 2u;
+			rec.view.dims[0] = in_flat;
+			rec.view.dims[1] = rt.shape[0];
+		} else {
+			rec.view.ndims = static_cast<uint32_t>(std::min<size_t>(rt.shape.size(), 4u));
+			for (uint32_t i = 0u; i < rec.view.ndims; i++)
+				rec.view.dims[i] = rt.shape[rec.view.ndims - 1u - i];
+		}
 		rec.view.data   = rt.data;
 		rec.view.nbytes = rt.nbytes;
 		rec.view.bundle = weight_bundle_from_tensor_view(rec.view);
@@ -926,9 +937,6 @@ int Fp4SafetensorsStore::build_canonical_recipes(std::string *err)
 	std::sort(sorted_names.begin(), sorted_names.end());
 
 	for (const std::string &raw_name : sorted_names) {
-		if (hf_is_vision_key(raw_name))
-			continue;
-
 		std::string raw_stem, raw_suf;
 		const bool has_suf = fp4_split_suffix(raw_name, raw_stem, raw_suf);
 		if (has_suf && is_fp4_aux_suffix(raw_suf))
@@ -938,9 +946,14 @@ int Fp4SafetensorsStore::build_canonical_recipes(std::string *err)
 		int32_t     exp_idx   = -1;
 		std::string exp_kind;
 		uint32_t    exp_layer = 0u;
-		if (!fp4_map_to_canonical(raw_name, raw_stem, raw_suf, has_suf, cfg,
-					  canon, &exp_idx, &exp_kind, &exp_layer))
+		if (hf_is_vision_key(raw_name)) {
+			if (!hf_map_vision_tensor_name(raw_name, canon))
+				continue;
+			has_vision_ = true;
+		} else if (!fp4_map_to_canonical(raw_name, raw_stem, raw_suf, has_suf, cfg,
+						  canon, &exp_idx, &exp_kind, &exp_layer)) {
 			continue;
+		}
 
 		TensorRecipe rec;
 		int rc = build_single_recipe(raw_name, raw_stem, raw_suf, has_suf,
@@ -1127,6 +1140,19 @@ int Fp4SafetensorsStore::parse_model_config(ModelConfig &out, std::string *err) 
 	}
 	out = archive_.config();
 	return 0;
+}
+
+int Fp4SafetensorsStore::parse_vision_config(VisionConfig &out, std::string *err) const
+{
+	if (!is_open()) {
+		set_err(err, "Fp4SafetensorsStore is not open");
+		return -EINVAL;
+	}
+	if (!has_vision_) {
+		set_err(err, "model store does not contain a vision encoder");
+		return -ENOTSUP;
+	}
+	return hf_parse_vision_config(archive_.dir_path(), archive_.config_json(), out, err);
 }
 
 int Fp4SafetensorsStore::load_tokenizer(Tokenizer &tok, std::string *err) const

@@ -2363,13 +2363,18 @@ void test_store_ignores_vision_tower_and_duplicate_mtp_tensors()
 			return;
 		if (!manifest_matches(o, c, mlx ? "mlx-lm with a vision tower" : "original with a vision tower"))
 			return;
-		bool saw_visual = false;
+		bool saw_raw_visual = false;
+		bool saw_canonical_qkv = false;
 		o.store->for_each_tensor([&](const std::string &name, const TensorView &) {
-			saw_visual = saw_visual || name.find("visual") != std::string::npos || name.find("vision") != std::string::npos;
+			if (name == "vision.blk.0.attn_qkv.weight")
+				saw_canonical_qkv = true;
+			else if (name.find("visual") != std::string::npos || name.find("vision_tower") != std::string::npos)
+				saw_raw_visual = true;
 		});
-		CHECK(!saw_visual, "vision-tower tensors never reach the canonical store");
+		CHECK(saw_canonical_qkv, "mapped vision-tower tensor registers under canonical vision.*");
+		CHECK(!saw_raw_visual, "raw unmapped vision-tower names never leak into the canonical store");
 	}
-	std::printf("[PASS] vision tower and duplicated MTP embedding / head tensors are ignored\n");
+	std::printf("[PASS] vision tower tensors map canonically (ignored by text manifest) and duplicated MTP tensors are ignored\n");
 }
 
 /* ------------------------------------------------------------------------- */

@@ -315,6 +315,15 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 		append_val(buf, cfg->rope_scaling.mscale);
 		append_val(buf, cfg->rope_scaling.mscale_all_dim);
 		append_val(buf, cfg->rope_scaling.attention_factor);
+		/* Gemma / reusable forward-pass capabilities */
+		append_val(buf, cfg->embed_scale);
+		const uint8_t hpn = cfg->has_post_norms ? 1u : 0u;
+		append_val(buf, hpn);
+		const uint8_t ffa = static_cast<uint8_t>(cfg->ffn_act);
+		append_val(buf, ffa);
+		append_val(buf, cfg->attn_scale_override);
+		append_val(buf, cfg->attn_logit_softcap);
+		append_val(buf, cfg->final_logit_softcap);
 	}
 	if (tok) {
 		append_val(buf, tok->vocab_size());
