@@ -13,6 +13,9 @@
 #   CINDER_RELEASE_BASE_URL  Override download base URL (for mirrors or offline tests)
 #   MACRDNA_HOME             External macrdna SDK prefix (auto-detected if unset)
 
+if [ -n "${ZSH_VERSION:-}" ]; then
+  emulate sh
+fi
 set -eu
 
 if [ -n "${HOMEBREW_PREFIX:-}" ] && [ -d "${HOMEBREW_PREFIX}/bin" ]; then
@@ -56,7 +59,7 @@ Usage: install.sh [options]
 Install prebuilt Cinder release binaries for Apple Silicon macOS (macOS 15.0+).
 
 Options:
-  --version VER     Release version to install (e.g. 0.2.0; default: latest)
+  --version VER     Release version to install (e.g. 0.1.0; default: latest)
   --prefix PATH     Installation prefix (default: \$CINDER_HOME or ~/.local/cinder)
   --bin-dir PATH    Directory for 'cinder' symlink (default: ~/.local/bin)
   --no-symlink      Do not create <bin-dir>/cinder symlink
@@ -119,6 +122,55 @@ detect_macrdna_prefix() {
   return 1
 }
 
+# Collapse a run of leading slashes to one ('//usr' names '/usr').
+collapse_leading_slashes() {
+  case "$1" in
+    //*) printf '/%s\n' "${1#"${1%%[!/]*}"}" ;;
+    *)   printf '%s\n' "$1" ;;
+  esac
+}
+# Print the physical path of an existing directory. 'pwd -P' keeps a leading '//' (a path
+# reached through a symlink to '/' resolves to '//usr'), so leading slashes are collapsed.
+physical_dir() {
+  _pd="$(CDPATH='' cd -P -- "$1" && pwd -P)" || return 1
+  collapse_leading_slashes "$_pd"
+}
+# ASCII lowercase, for the case-insensitive spelling match.
+lowercase() { printf '%s\n' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'; }
+# True when $1 and $2 both exist and are one file (same device and inode). Older shellcheck
+# releases flag '-ef' under sh (SC3013), even though POSIX.1-2024 and every macOS /bin/sh support it.
+same_file() {
+  # shellcheck disable=SC3013
+  [ "$1" -ef "$2" ]
+}
+
+# Resolve an absolute path to its physical form: drop '.' segments, resolve every existing
+# directory component (symlinks included) with 'pwd -P', and apply '..' to the resolved path so
+# the result names the directory the installer would actually touch. Components that do not
+# exist yet are kept literally.
+canonical_path() {
+  _cp_out=""
+  _cp_ifs="$IFS"
+  IFS=/
+  set -f
+  for _cp_seg in $1; do
+    case "$_cp_seg" in
+      ""|".") continue ;;
+      "..") _cp_out="${_cp_out%/*}"; continue ;;
+    esac
+    _cp_next="${_cp_out%/}/${_cp_seg}"
+    if [ -d "$_cp_next" ]; then
+      _cp_next="$(physical_dir "$_cp_next")" || die "cannot resolve '$_cp_next'"
+    elif [ -e "$_cp_next" ] || [ -L "$_cp_next" ]; then
+      die "'$_cp_next' is not a directory"
+    fi
+    _cp_out="$_cp_next"
+  done
+  set +f
+  IFS="$_cp_ifs"
+  printf '%s\n' "${_cp_out:-/}"
+}
+
 # Normalize and validate PREFIX and BIN_DIR (resolve relative paths to absolute).
 while [ "$PREFIX" != "/" ] && [ "${PREFIX%/}" != "$PREFIX" ]; do
   PREFIX="${PREFIX%/}"
@@ -131,6 +183,109 @@ esac
 case "$(basename "$PREFIX")" in
   ""|"."|"..") die "invalid --prefix: '$PREFIX'" ;;
 esac
+if [ -L "$PREFIX" ] && [ ! -e "$PREFIX" ]; then
+  _pdir="$(canonical_path "$(dirname "$PREFIX")")"
+  PREFIX="${_pdir%/}/$(basename "$PREFIX")"
+else
+  PREFIX="$(canonical_path "$PREFIX")"
+fi
+
+# The installer replaces PREFIX wholesale, so it must never be a home, system, or shared
+# directory, and an existing non-empty PREFIX must already be a Cinder installation.
+SYSTEM_DIRS="/ /Users /usr /usr/local /opt /opt/homebrew /tmp /private /private/tmp /var \
+/private/var /Applications /Library /System /Volumes /bin /sbin /etc /private/etc /dev"
+HOME_SUBDIRS="/.local /.local/bin /.local/share /.local/state /.config /.cache /Desktop \
+/Documents /Downloads /Library /Applications"
+SYSTEM_DIRS_LC="$(lowercase "$SYSTEM_DIRS")"
+HOME_SUBDIRS_LC="$(lowercase "$HOME_SUBDIRS")"
+_home_norm="$(collapse_leading_slashes "${HOME:-}")"
+while [ "$_home_norm" != "/" ] && [ "${_home_norm%/}" != "$_home_norm" ]; do
+  _home_norm="${_home_norm%/}"
+done
+_home_phys=""
+if [ -n "$_home_norm" ] && [ -d "$_home_norm" ]; then
+  _home_phys="$(physical_dir "$_home_norm" 2>/dev/null)" || _home_phys=""
+fi
+# Name the protected directory $2 that PREFIX matched ($1 says what kind it is).
+refuse_protected() {
+  _named=""
+  [ "$PREFIX" = "$2" ] || _named="'$PREFIX' names it; "
+  die "refusing to install into $1'$2' (${_named}choose a dedicated prefix such as ~/.local/cinder)"
+}
+# Refuse system directories and protected HOME directories (under HOME's logical and physical
+# spellings alike). A path matches by spelling, ASCII case-insensitively as on the default APFS
+# volume, or by file identity: '-ef' compares device and inode, so it also catches Unicode
+# normalization variants and a symlink to a protected directory. A dangling symlink matches
+# nothing and is replaced.
+check_protected_prefix() {
+  _prefix_lc="$(lowercase "$PREFIX")"
+  case "$_prefix_lc" in
+    /system/*|/bin/*|/sbin/*|/usr/bin/*|/usr/sbin/*|/usr/lib/*|/etc/*|/private/etc/*|/dev/*)
+      die "refusing to install into system directory '$PREFIX'" ;;
+  esac
+  for _protected in $SYSTEM_DIRS_LC; do
+    if [ "$_prefix_lc" = "$_protected" ]; then
+      refuse_protected "system directory " "$PREFIX"
+    fi
+  done
+  for _protected in $SYSTEM_DIRS; do
+    if same_file "$PREFIX" "$_protected"; then
+      refuse_protected "system directory " "$_protected"
+    fi
+  done
+  for _home in "$_home_norm" "$_home_phys"; do
+    [ -n "$_home" ] || continue
+    _home_lc="$(lowercase "${_home%/}")"
+    for _sfx in "" $HOME_SUBDIRS_LC; do
+      if [ "$_prefix_lc" = "${_home_lc}${_sfx}" ]; then
+        refuse_protected "" "$PREFIX"
+      fi
+    done
+  done
+  [ -n "$_home_norm" ] || return 0
+  for _sfx in "" $HOME_SUBDIRS; do
+    _protected="${_home_norm%/}${_sfx}"
+    if same_file "$PREFIX" "$_protected"; then
+      refuse_protected "" "$_protected"
+    fi
+  done
+}
+check_protected_prefix
+
+# A source checkout is never an install prefix.
+is_source_checkout() {
+  [ -e "$1/.git" ] || [ -L "$1/.git" ] || { [ -e "$1/Makefile" ] && [ -e "$1/engine/server.cpp" ]; }
+}
+is_cinder_prefix() {
+  ! is_source_checkout "$1" &&
+    { [ -f "$1/share/cinder/VERSION" ] || [ -f "$1/libexec/cinder/cinder-infer" ]; }
+}
+# Refuse to replace an existing, non-empty directory unless it is a Cinder installation.
+check_existing_prefix() {
+  if [ -L "$PREFIX" ] && [ ! -e "$PREFIX" ]; then
+    return 0
+  fi
+  [ -e "$PREFIX" ] || return 0
+  if [ ! -d "$PREFIX" ]; then
+    die "--prefix '$PREFIX' exists and is not a directory; refusing to replace it"
+  fi
+  # A directory that cannot be listed is never assumed empty.
+  if [ ! -r "$PREFIX" ] || [ ! -x "$PREFIX" ]; then
+    die "cannot read existing directory '$PREFIX'; refusing to replace it (check its permissions)"
+  fi
+  _entries="$(ls -A "$PREFIX")" ||
+    die "cannot list existing directory '$PREFIX'; refusing to replace it"
+  if [ -z "$_entries" ]; then
+    return 0
+  fi
+  if is_source_checkout "$PREFIX"; then
+    die "'$PREFIX' is a source checkout, not a Cinder installation; refusing to replace it (unset CINDER_HOME or pass --prefix ~/.local/cinder)"
+  fi
+  if ! is_cinder_prefix "$PREFIX"; then
+    die "'$PREFIX' is not empty and is not a Cinder installation (no share/cinder/VERSION or libexec/cinder/cinder-infer); refusing to replace it"
+  fi
+}
+check_existing_prefix
 
 while [ "$BIN_DIR" != "/" ] && [ "${BIN_DIR%/}" != "$BIN_DIR" ]; do
   BIN_DIR="${BIN_DIR%/}"
@@ -172,7 +327,7 @@ if [ -z "$VERSION" ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     VERSION="latest"
   else
-    _latest_url="$(/usr/bin/curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${CINDER_REPO}/releases/latest")" ||
+    _latest_url="$(/usr/bin/curl -fsSLI --connect-timeout 15 --max-time 60 -o /dev/null -w '%{url_effective}' "https://github.com/${CINDER_REPO}/releases/latest")" ||
       die "failed to resolve latest release for ${CINDER_REPO}"
     _latest_tag="${_latest_url##*/}"
     case "$_latest_url" in
@@ -228,7 +383,7 @@ if [ -z "$MACRDNA_PREFIX" ] && [ "$NO_DEPS" -eq 0 ]; then
   if command -v brew >/dev/null 2>&1; then
     brew install trozzelle/tap/macrdna
   else
-    /usr/bin/curl -fsSL https://github.com/trozzelle/macrdna/releases/latest/download/install.sh | sh
+    /usr/bin/curl -fsSL --connect-timeout 15 --max-time 60 https://github.com/trozzelle/macrdna/releases/latest/download/install.sh | sh
   fi
   MACRDNA_PREFIX="$(detect_macrdna_prefix || true)"
   if [ -z "$MACRDNA_PREFIX" ]; then
@@ -237,10 +392,12 @@ if [ -z "$MACRDNA_PREFIX" ] && [ "$NO_DEPS" -eq 0 ]; then
 elif [ -z "$MACRDNA_PREFIX" ] && [ "$NO_DEPS" -eq 1 ]; then
   printf 'cinder-install: warning: macrdna was not detected (--no-deps). cinder-infer/cinder-serve require libmacrdna_metal.dylib from macrdna; re-run this installer after installing macrdna if it is placed outside /opt/homebrew/opt/macrdna/libexec or /opt/macrdna.\n' >&2
 fi
+
 WORK_DIR=""
 STAGE_DIR=""
 BACKUP_DIR=""
 cleanup() {
+  trap '' INT TERM HUP
   if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
     rm -rf "$WORK_DIR"
   fi
@@ -255,15 +412,20 @@ cleanup() {
     fi
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cinder-install.XXXXXX")"
 ARCHIVE_PATH="${WORK_DIR}/${ARCHIVE_NAME}"
 SUMS_PATH="${WORK_DIR}/SHA256SUMS"
 
 step "Downloading Cinder ${VERSION} (macOS arm64)"
-/usr/bin/curl -fsSL "$ARCHIVE_URL" -o "$ARCHIVE_PATH" || die "failed to download ${ARCHIVE_URL}"
-/usr/bin/curl -fsSL "$SUMS_URL" -o "$SUMS_PATH" || die "failed to download ${SUMS_URL}"
+/usr/bin/curl -fsSL --connect-timeout 15 --max-time 600 "$ARCHIVE_URL" -o "$ARCHIVE_PATH" ||
+  die "failed to download ${ARCHIVE_URL}"
+/usr/bin/curl -fsSL --connect-timeout 15 --max-time 120 "$SUMS_URL" -o "$SUMS_PATH" ||
+  die "failed to download ${SUMS_URL}"
 
 step "Verifying SHA-256 checksum"
 EXPECTED_SHA="$(awk -v f="$ARCHIVE_NAME" '$2 == f || $2 == "*" f { print tolower($1); exit }' "$SUMS_PATH")"
@@ -282,8 +444,11 @@ printf '  verified: %s\n' "$ACTUAL_SHA"
 step "Installing into ${PREFIX}"
 PREFIX_PARENT="$(dirname "$PREFIX")"
 mkdir -p "$PREFIX_PARENT"
-PREFIX_PARENT="$(cd "$PREFIX_PARENT" && pwd)"
-PREFIX="${PREFIX_PARENT}/$(basename "$PREFIX")"
+PREFIX_PARENT="$(physical_dir "$PREFIX_PARENT")"
+PREFIX="${PREFIX_PARENT%/}/$(basename "$PREFIX")"
+# Re-check against the physical parent (PREFIX may now name a different path) before writing next to it.
+check_protected_prefix
+check_existing_prefix
 STAGE_DIR="${PREFIX}.tmp.$$"
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
@@ -292,6 +457,9 @@ mkdir -p "$STAGE_DIR"
   die "failed to extract ${ARCHIVE_NAME}"
 if [ ! -x "${STAGE_DIR}/bin/cinder" ]; then
   die "extracted archive is missing executable bin/cinder"
+fi
+if ! is_cinder_prefix "$STAGE_DIR"; then
+  die "extracted archive is missing share/cinder/VERSION and libexec/cinder/cinder-infer"
 fi
 
 # Link libmacrdna_metal.dylib when macrdna is installed outside baked system rpaths.

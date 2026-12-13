@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+    font-size: 13px;
+    line-height: 1.5;
+    margin: 12px 16px;
+  }
+  h1 { font-size: 17px; margin: 0 0 10px 0; }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+  }
+  ul { padding-left: 20px; }
+</style>
+</head>
+<body>
+  <h1>Cinder @VERSION@</h1>
+  <p>This installer installs <strong>Cinder</strong>, a native Apple Silicon Metal 4 and Thunderbolt eGPU LLM inference engine, HTTP server, and CLI for macOS.</p>
+  <p><strong>What will be installed:</strong></p>
+  <ul>
+    <li><code>/opt/cinder</code> &mdash; <code>cinder</code> CLI, <code>cinder-infer</code>, <code>cinder-serve</code>, Metal 3.1 / Metal 4 libraries, precompiled R9700 HSACO kernels, and third-party license notices.</li>
+    <li><code>/etc/paths.d/cinder</code> &mdash; adds <code>/opt/cinder/bin</code> to <code>PATH</code> in new terminal windows.</li>
+  </ul>
+  <p><strong>Requirements:</strong> Apple Silicon Mac (<code>arm64</code>), macOS 15.0 or newer, with System Integrity Protection (SIP) enabled. Installing <strong>macrdna</strong> (<code>brew install trozzelle/tap/macrdna</code> or via its installer) provides <code>libmacrdna_metal.dylib</code> required by <code>cinder-infer</code> and <code>cinder-serve</code>.</p>
+</body>
+</html>

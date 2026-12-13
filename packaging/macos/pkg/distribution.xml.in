@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Cinder @VERSION@</title>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+    <allowed-os-versions>
+        <os-version min="15.0"/>
+    </allowed-os-versions>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <license file="license.txt" mime-type="text/plain"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <choices-outline>
+        <line choice="com.cinder.pkg.core"/>
+    </choices-outline>
+    <choice id="com.cinder.pkg.core"
+            title="Cinder @VERSION@"
+            description="Native Apple Silicon Metal 4 and Thunderbolt eGPU LLM inference engine and CLI (/opt/cinder)">
+        <pkg-ref id="com.cinder.pkg.core"/>
+    </choice>
+    <pkg-ref id="com.cinder.pkg.core" version="@VERSION@" onConclusion="none">@COMPONENT_PKG@</pkg-ref>
+</installer-gui-script>

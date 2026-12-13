@@ -28,18 +28,18 @@ fail() {
 echo "=== test_cinder_install.sh ==="
 
 # 1. ./install.sh --dry-run (default)
-echo "  [1/8] testing ./install.sh --dry-run (default)"
+echo "  [1/9] testing ./install.sh --dry-run (default)"
 dry_default="$(bash "$ROOT/install.sh" --dry-run)"
 grep -q "macrdna SDK:" <<<"$dry_default" || fail "default dry-run missing macrdna SDK status"
 grep -q "install-prefix.sh" <<<"$dry_default" || fail "default dry-run missing install-prefix.sh"
 
 # 2. ./install.sh --dry-run --no-hip
-echo "  [2/8] testing ./install.sh --dry-run --no-hip"
+echo "  [2/9] testing ./install.sh --dry-run --no-hip"
 dry_no_hip="$(bash "$ROOT/install.sh" --dry-run --no-hip)"
 grep -q "R9700 HSACO:   skipped" <<<"$dry_no_hip" || fail "--no-hip dry-run did not mark HSACO skipped"
 
 # 3. Build core artifacts needed for staging check
-echo "  [3/8] building cli, cinder-infer, and cinder-serve"
+echo "  [3/9] building cli, cinder-infer, and cinder-serve"
 make -C "$ROOT" -s -j"$(sysctl -n hw.ncpu)" cli engine serve
 
 METAL_LIB="$ROOT/build/engine/metal_ops.metallib"
@@ -58,7 +58,7 @@ fi
 # 4. Stage into temp prefix + temp bin-dir using --stage-existing --no-hip
 TMP_PREFIX="$TMP_ROOT/prefix"
 TMP_BIN="$TMP_ROOT/bin"
-echo "  [4/8] staging into temp prefix via scripts/install-prefix.sh --stage-existing"
+echo "  [4/9] staging into temp prefix via scripts/install-prefix.sh --stage-existing"
 bash "$ROOT/scripts/install-prefix.sh" \
   --prefix "$TMP_PREFIX" \
   --bin-dir "$TMP_BIN" \
@@ -100,7 +100,7 @@ for engine_bin in "$TMP_PREFIX/libexec/cinder/cinder-infer" "$TMP_PREFIX/libexec
 done
 
 # 5. Invoke staged binaries directly and via symlink from /tmp
-echo "  [5/8] invoking staged cinder, cinder-infer, and cinder-serve from /tmp"
+echo "  [5/9] invoking staged cinder, cinder-infer, and cinder-serve from /tmp"
 ver_out="$(cd /tmp && "$TMP_PREFIX/bin/cinder" --version)"
 grep -q "0.1.0-test" <<<"$ver_out" || fail "cinder --version output unexpected: $ver_out"
 
@@ -120,7 +120,7 @@ PYEOF
 # 6. Verify release archive generation (--dist-dir --stage-existing)
 TMP_DIST="$TMP_ROOT/dist"
 TMP_EXTRACT="$TMP_ROOT/extract"
-echo "  [6/8] verifying --dist-dir release archive + SHA256SUMS + Homebrew formula"
+echo "  [6/9] verifying --dist-dir release archive + SHA256SUMS + Homebrew formula"
 bash "$ROOT/scripts/install-prefix.sh" \
   --dist-dir "$TMP_DIST" \
   --version "0.1.0-test" \
@@ -174,17 +174,19 @@ grep -q 'releases/download/v0.1.0-test/cinder-0.1.0-test-macos-arm64.tar.gz' "$R
 grep -q "sha256 \"${DIST_SHA256}\"" "$RENDERED_FORMULA" || fail "rendered formula missing lowercase sha256"
 grep -q 'depends_on macos: :sequoia' "$RENDERED_FORMULA" || fail "rendered formula missing depends_on macos: :sequoia"
 grep -q 'depends_on "trozzelle/tap/macrdna"' "$RENDERED_FORMULA" || fail "rendered formula missing macrdna dependency"
+grep -q 'preserve_rpath' "$RENDERED_FORMULA" || fail "rendered formula missing preserve_rpath"
 grep -q 'license "MIT"' "$RENDERED_FORMULA" || fail "rendered formula missing MIT license"
 grep -q 'cinder doctor --help' "$RENDERED_FORMULA" || fail "rendered formula missing cinder doctor --help smoke test"
+grep -q 'cinder-infer --help' "$RENDERED_FORMULA" || fail "rendered formula missing cinder-infer --help smoke test"
+grep -q 'cinder-serve --help' "$RENDERED_FORMULA" || fail "rendered formula missing cinder-serve --help smoke test"
 
 if command -v ruby >/dev/null 2>&1; then
   ruby -c "$RENDERED_FORMULA" >/dev/null || fail "rendered formula failed ruby -c"
 fi
 
 # 7. Release binary installer (scripts/install-release.sh) offline tests
-echo "  [7/8] testing scripts/install-release.sh (rendered, relative prefix, dangling symlink, tamper)"
+echo "  [7/9] testing scripts/install-release.sh (rendered, relative prefix, protected dirs, zsh, tamper)"
 sh -n "$ROOT/scripts/install-release.sh" || fail "POSIX sh syntax error in scripts/install-release.sh"
-
 RENDERED_INSTALL="$TMP_ROOT/install-rendered.sh"
 sed -e "s|@VERSION@|0.1.0-test|g" -e "s|@GITHUB_REPO@|trozzelle/cinder|g" \
   "$ROOT/scripts/install-release.sh" > "$RENDERED_INSTALL"
@@ -205,8 +207,10 @@ REL_PREFIX="$TMP_ROOT/rel_cwd/rel_prefix"
 [[ ! -e "$TMP_ROOT/dummy_dir/cinder" ]] || fail "ln -sfn followed existing directory symlink"
 rel_ver="$(cd /tmp && "$REL_BIN/cinder" --version)"
 grep -q "0.1.0-test" <<<"$rel_ver" || fail "installed release binary --version mismatch: $rel_ver"
+rel_json="$(cd /tmp && "$REL_BIN/cinder" version --json)"
+grep -q '"build_id"' <<<"$rel_json" || fail "installed release binary version --json missing build_id: $rel_json"
 (cd /tmp && "$REL_PREFIX/libexec/cinder/cinder-infer" --help >/dev/null) || fail "release-installed cinder-infer --help failed"
-
+(cd /tmp && "$REL_PREFIX/libexec/cinder/cinder-serve" --help >/dev/null) || fail "release-installed cinder-serve --help failed"
 CINDER_RELEASE_BASE_URL="file://$TMP_DIST" \
   sh "$RENDERED_INSTALL" --no-deps --prefix "$REL_PREFIX" --bin-dir "$REL_BIN" >/dev/null
 [[ -x "$REL_PREFIX/bin/cinder" ]] || fail "in-place upgrade lost bin/cinder"
@@ -240,12 +244,46 @@ if CINDER_REPO="../evil" sh "$ROOT/scripts/install-release.sh" --version "0.1.0"
   fail "install-release.sh should reject invalid CINDER_REPO"
 fi
 
+# Protected system / HOME / symlink / case-insensitive / source-checkout / non-Cinder refusal
+for bad_pfx in "/tmp" "/TMP" "/opt" "$HOME" "$HOME/.local"; do
+  if CINDER_RELEASE_BASE_URL="file://$TMP_DIST" sh "$RENDERED_INSTALL" --no-deps --prefix "$bad_pfx" --dry-run >/dev/null 2>&1; then
+    fail "install-release.sh must refuse protected prefix: $bad_pfx"
+  fi
+done
+
+SYMLINK_TO_TMP="$TMP_ROOT/link_to_tmp"
+ln -s /tmp "$SYMLINK_TO_TMP"
+if CINDER_RELEASE_BASE_URL="file://$TMP_DIST" sh "$RENDERED_INSTALL" --no-deps --prefix "$SYMLINK_TO_TMP" --dry-run >/dev/null 2>&1; then
+  fail "install-release.sh must refuse symlink pointing to protected directory"
+fi
+
+FAKE_SRC_CHECKOUT="$TMP_ROOT/fake_checkout"
+mkdir -p "$FAKE_SRC_CHECKOUT/engine"
+: > "$FAKE_SRC_CHECKOUT/Makefile"
+: > "$FAKE_SRC_CHECKOUT/engine/server.cpp"
+if CINDER_RELEASE_BASE_URL="file://$TMP_DIST" sh "$RENDERED_INSTALL" --no-deps --prefix "$FAKE_SRC_CHECKOUT" --dry-run >/dev/null 2>&1; then
+  fail "install-release.sh must refuse source checkout prefix"
+fi
+
+NON_CINDER_DIR="$TMP_ROOT/non_cinder_dir"
+mkdir -p "$NON_CINDER_DIR"
+printf 'keep me\n' > "$NON_CINDER_DIR/user.txt"
+if CINDER_RELEASE_BASE_URL="file://$TMP_DIST" sh "$RENDERED_INSTALL" --no-deps --prefix "$NON_CINDER_DIR" --dry-run >/dev/null 2>&1; then
+  fail "install-release.sh must refuse non-empty non-Cinder directory"
+fi
+
+if command -v zsh >/dev/null 2>&1; then
+  ZSH_PREFIX="$TMP_ROOT/zsh_prefix"
+  CINDER_RELEASE_BASE_URL="file://$TMP_DIST" \
+    zsh "$RENDERED_INSTALL" --no-deps --prefix "$ZSH_PREFIX" --no-symlink >/dev/null
+  [[ -x "$ZSH_PREFIX/bin/cinder" ]] || fail "zsh install-release.sh failed to install bin/cinder"
+fi
+
 # 8. Release signing & notarization helper (scripts/sign-release.sh) offline tests
-echo "  [8/8] testing scripts/sign-release.sh (entitlements, notarytool JSON, checksums)"
+echo "  [8/9] testing scripts/sign-release.sh (team-id, entitlements, notarytool JSON, checksums)"
 bash -n "$ROOT/scripts/sign-release.sh" || fail "bash syntax error in scripts/sign-release.sh"
 plutil -lint "$ROOT/packaging/macos/entitlements.plist" >/dev/null ||
   fail "packaging/macos/entitlements.plist failed plutil -lint"
-
 SIGN_VERIFY_DIR="$TMP_ROOT/sign_verify"
 mkdir -p "$SIGN_VERIFY_DIR"
 tar -xzf "$TMP_DIST/cinder-0.1.0-test-macos-arm64.tar.gz" -C "$SIGN_VERIFY_DIR"
@@ -266,12 +304,30 @@ cat > "$SIGN_STUB_DIR/fake-codesign" <<'STUBEOF'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >> "$FAKE_CODESIGN_LOG"
+want_entitlements=0
 for a in "$@"; do
+  if [[ "$a" == "--entitlements" ]]; then
+    want_entitlements=1
+  fi
+done
+for a in "$@"; do
+  if [[ "$a" == "-d" && "$want_entitlements" -eq 1 ]]; then
+    if [[ -n "${FAKE_ENTITLEMENTS_XML:-}" ]]; then
+      printf '%s\n' "$FAKE_ENTITLEMENTS_XML"
+    else
+      cat <<'ENTEOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>com.apple.security.cs.disable-library-validation</key><true/></dict></plist>
+ENTEOF
+    fi
+    exit 0
+  fi
   if [[ "$a" == "-dvv" ]]; then
     cat >&2 <<'DVEOF'
 Executable=/tmp/fake
 CodeDirectory v=20500 size=100 flags=0x10000(runtime) hashes=1+2 location=embedded
 Authority=Developer ID Application: Test Signer (TEAM123456)
+TeamIdentifier=TEAM123456
 Timestamp=Dec 6, 2026 at 12:00:00 PM
 DVEOF
   fi
@@ -320,10 +376,10 @@ TMPDIR="$SIGN_TMP_SANDBOX" \
   bash "$ROOT/scripts/sign-release.sh" \
     --archive "$SIGN_DIST/cinder-0.1.0-test-macos-arm64.tar.gz" \
     --identity "Developer ID Application: Test Signer (TEAM123456)" \
+    --team-id "TEAM123456" \
     --notarize \
     --notary-key "$FAKE_KEY" \
     --notary-key-id "TESTKEY123" >/dev/null
-
 [[ -z "$(ls -A "$SIGN_TMP_SANDBOX")" ]] || fail "sign-release.sh leaked temp dir after success"
 (cd "$SIGN_DIST" && shasum -a 256 -c SHA256SUMS >/dev/null && shasum -a 256 -c cinder-0.1.0-test-macos-arm64.tar.gz.sha256 >/dev/null)
 
@@ -385,5 +441,121 @@ grep -q "status=parse_error, id=unknown): Error: HTTP 401 unauthorized" "$raw_er
 grep -q -- "--keychain-profile cinder-notary --keychain $FAKE_KEYCHAIN" "$XCRUN_LOG" || \
   fail "sign-release.sh did not forward --keychain with --notary-profile"
 [[ -z "$(ls -A "$SIGN_TMP_SANDBOX")" ]] || fail "sign-release.sh leaked temp dir after non-JSON notarization failure"
+
+# Verify --team-id mismatch and forbidden entitlement rejections
+if CINDER_CODESIGN_BIN="$SIGN_STUB_DIR/fake-codesign" \
+    FAKE_CODESIGN_LOG="$CODESIGN_LOG" \
+    bash "$ROOT/scripts/sign-release.sh" \
+      --verify-dir "$SIGN_VERIFY_DIR/cinder-0.1.0-test-macos-arm64" \
+      --require-developer-id \
+      --team-id "WRONG12345" >/dev/null 2>&1; then
+  fail "sign-release.sh must reject mismatched --team-id"
+fi
+if CINDER_CODESIGN_BIN="$SIGN_STUB_DIR/fake-codesign" \
+    FAKE_CODESIGN_LOG="$CODESIGN_LOG" \
+    FAKE_ENTITLEMENTS_XML="<plist><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>" \
+    bash "$ROOT/scripts/sign-release.sh" \
+      --verify-dir "$SIGN_VERIFY_DIR/cinder-0.1.0-test-macos-arm64" >/dev/null 2>&1; then
+  fail "sign-release.sh must reject get-task-allow entitlement"
+fi
+if CINDER_CODESIGN_BIN="$SIGN_STUB_DIR/fake-codesign" \
+    FAKE_CODESIGN_LOG="$CODESIGN_LOG" \
+    FAKE_ENTITLEMENTS_XML="<plist><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>" \
+    bash "$ROOT/scripts/sign-release.sh" \
+      --verify-dir "$SIGN_VERIFY_DIR/cinder-0.1.0-test-macos-arm64" >/dev/null 2>&1; then
+  fail "sign-release.sh must reject unexpected com.apple.security.cs.* entitlement"
+fi
+
+# 9. macOS .pkg installer builder (scripts/build-pkg.sh) offline tests
+echo "  [9/9] testing scripts/build-pkg.sh (unsigned .pkg payload + mock signed/notarized)"
+bash -n "$ROOT/scripts/build-pkg.sh" || fail "bash syntax error in scripts/build-pkg.sh"
+
+if bash "$ROOT/scripts/build-pkg.sh" \
+    --archive "$TMP_DIST/cinder-0.1.0-test-macos-arm64.tar.gz" \
+    --version "0.1.0-test" \
+    --output "$TMP_ROOT/bad.pkg" \
+    --sign-identity "-" >/dev/null 2>&1; then
+  fail "build-pkg.sh must reject ad-hoc '-' signing identity"
+fi
+
+PKG_OUT="$TMP_ROOT/pkg_out/cinder-0.1.0-test-macos-arm64.pkg"
+bash "$ROOT/scripts/build-pkg.sh" \
+  --archive "$TMP_DIST/cinder-0.1.0-test-macos-arm64.tar.gz" \
+  --version "0.1.0-test" \
+  --output "$PKG_OUT" >/dev/null
+[[ -f "$PKG_OUT" && -f "${PKG_OUT}.sha256" ]] || fail "build-pkg.sh did not produce .pkg and .sha256"
+(cd "$(dirname "$PKG_OUT")" && shasum -a 256 -c "$(basename "${PKG_OUT}.sha256")" >/dev/null)
+
+PKG_EXPAND="$TMP_ROOT/pkg_expand"
+pkgutil --expand-full "$PKG_OUT" "$PKG_EXPAND"
+grep -q 'hostArchitectures="arm64"' "$PKG_EXPAND/Distribution" || fail ".pkg Distribution missing arm64"
+grep -q 'min="15.0"' "$PKG_EXPAND/Distribution" || fail ".pkg Distribution missing min=15.0"
+PKG_PAYLOAD="$PKG_EXPAND/cinder-core-0.1.0-test.pkg/Payload"
+[[ -x "$PKG_PAYLOAD/opt/cinder/bin/cinder" ]] || fail ".pkg payload missing /opt/cinder/bin/cinder"
+[[ -x "$PKG_PAYLOAD/opt/cinder/libexec/cinder/cinder-infer" ]] || fail ".pkg payload missing cinder-infer"
+[[ -x "$PKG_PAYLOAD/opt/cinder/libexec/cinder/cinder-serve" ]] || fail ".pkg payload missing cinder-serve"
+[[ "$(cat "$PKG_PAYLOAD/etc/paths.d/cinder")" == "/opt/cinder/bin" ]] || fail ".pkg payload /etc/paths.d/cinder mismatch"
+
+# Mock signed + notarized + stapled .pkg flow
+PKG_STUB_DIR="$TMP_ROOT/pkg_stubs"
+mkdir -p "$PKG_STUB_DIR"
+PKG_MOCK_LOG="$PKG_STUB_DIR/pkg.log"
+: > "$PKG_MOCK_LOG"
+cat > "$PKG_STUB_DIR/fake-pkgbuild" <<'STUBEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'pkgbuild %s\n' "$*" >> "$FAKE_PKG_LOG"
+out="${@: -1}"
+printf 'mock-component-pkg\n' > "$out"
+STUBEOF
+cat > "$PKG_STUB_DIR/fake-productbuild" <<'STUBEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'productbuild %s\n' "$*" >> "$FAKE_PKG_LOG"
+out="${@: -1}"
+printf 'mock-product-pkg\n' > "$out"
+STUBEOF
+cat > "$PKG_STUB_DIR/fake-pkgutil" <<'STUBEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'pkgutil %s\n' "$*" >> "$FAKE_PKG_LOG"
+STUBEOF
+cat > "$PKG_STUB_DIR/fake-xcrun" <<'STUBEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'xcrun %s\n' "$*" >> "$FAKE_PKG_LOG"
+if [[ "$1" == "notarytool" && "$2" == "submit" ]]; then
+  printf '{"id":"pkg-sub-123","status":"Accepted","message":"ok"}\n'
+  exit 0
+fi
+if [[ "$1" == "stapler" && ( "$2" == "staple" || "$2" == "validate" ) ]]; then
+  exit 0
+fi
+exit 1
+STUBEOF
+chmod +x "$PKG_STUB_DIR"/fake-*
+
+MOCK_PKG_OUT="$TMP_ROOT/pkg_mock_out/cinder-0.1.0-test-macos-arm64.pkg"
+CINDER_PKGBUILD_BIN="$PKG_STUB_DIR/fake-pkgbuild" \
+  CINDER_PRODUCTBUILD_BIN="$PKG_STUB_DIR/fake-productbuild" \
+  CINDER_PKGUTIL_BIN="$PKG_STUB_DIR/fake-pkgutil" \
+  CINDER_XCRUN_BIN="$PKG_STUB_DIR/fake-xcrun" \
+  FAKE_PKG_LOG="$PKG_MOCK_LOG" \
+  bash "$ROOT/scripts/build-pkg.sh" \
+    --archive "$TMP_DIST/cinder-0.1.0-test-macos-arm64.tar.gz" \
+    --version "0.1.0-test" \
+    --output "$MOCK_PKG_OUT" \
+    --sign-identity "Developer ID Installer: Test Signer (TEAM123456)" \
+    --keychain "$FAKE_KEYCHAIN" \
+    --notarize \
+    --notary-key "$FAKE_KEY" \
+    --notary-key-id "TESTKEY123" >/dev/null
+
+grep -q 'productbuild .*--sign Developer ID Installer: Test Signer (TEAM123456) --timestamp --keychain' "$PKG_MOCK_LOG" ||
+  fail "build-pkg.sh did not pass signing/keychain flags to productbuild"
+grep -q 'pkgutil --check-signature' "$PKG_MOCK_LOG" || fail "build-pkg.sh did not verify package signature"
+grep -q 'xcrun notarytool submit' "$PKG_MOCK_LOG" || fail "build-pkg.sh did not submit .pkg to notarytool"
+grep -q 'xcrun stapler staple' "$PKG_MOCK_LOG" || fail "build-pkg.sh did not staple notarization ticket"
+grep -q 'xcrun stapler validate' "$PKG_MOCK_LOG" || fail "build-pkg.sh did not validate stapled ticket"
 
 echo "=== ALL test_cinder_install.sh PASSED ==="
