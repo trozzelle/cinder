@@ -215,6 +215,7 @@ struct KvPoolConfig {
 	KvCacheType          kv_type_v           = KvCacheType::F16;
 	RecurrentStateFormat live_state_format   = RecurrentStateFormat::Fp32;
 	RecurrentStateFormat cached_state_format = RecurrentStateFormat::Fp32;
+	uint32_t             prefill_chunk       = 128u; /* Max tokens per prefill forward call (sizes SWA rings) */
 };
 
 struct KvPoolStats {
@@ -262,6 +263,28 @@ public:
 		if (total > 0xFFFFFFFFull)
 			return 0u;
 		return static_cast<uint32_t>(total);
+	}
+
+	/*
+	 * Bounded per-slot ring block count for a Sliding Window Attention layer of width
+	 * `sliding_window` executing prefill chunks up to `max_chunk_tokens`.
+	 *
+	 * A chunk writes [pos, pos + chunk) before running attention where query `pos` reads
+	 * back to `pos + 1 - W`, spanning at most `W + chunk - 1` consecutive tokens across
+	 * 16-token block boundaries (at most ceil((W + chunk - 1) / 16) + 1 blocks). Clamped
+	 * to blocks_for_tokens(max_seq_len) so short contexts never over-allocate.
+	 */
+	static uint32_t swa_ring_blocks_for(uint32_t sliding_window,
+					    uint32_t max_seq_len,
+					    uint32_t max_chunk_tokens)
+	{
+		if (sliding_window == 0u || max_seq_len == 0u)
+			return 0u;
+		const uint32_t max_blocks = blocks_for_tokens(max_seq_len);
+		const uint64_t chunk      = (max_chunk_tokens > 0u) ? max_chunk_tokens : 1ull;
+		const uint64_t span       = static_cast<uint64_t>(sliding_window) + chunk - 1ull;
+		const uint64_t need       = (span + kKvBlockSize - 1ull) / kKvBlockSize + 1ull;
+		return static_cast<uint32_t>(std::min<uint64_t>(need, max_blocks));
 	}
 
 	int  init(uint32_t max_slots,
