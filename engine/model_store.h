@@ -8,6 +8,9 @@
 #define CINDER_ENGINE_MODEL_STORE_H
 
 #include "model_config.h"
+#include "vision_config.h"
+
+#include <cerrno>
 
 #include <cstddef>
 #include <cstdint>
@@ -42,6 +45,14 @@ public:
 		const std::function<void(const std::string &, const TensorView &)> &fn) const = 0;
 	virtual int parse_model_config(ModelConfig &out, std::string *err = nullptr) const = 0;
 	virtual int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const = 0;
+	virtual bool has_vision_weights() const { return false; }
+	virtual int  parse_vision_config(VisionConfig &out, std::string *err = nullptr) const
+	{
+		(void)out;
+		if (err)
+			*err = "model store does not contain a vision encoder";
+		return -ENOTSUP;
+	}
 
 	/*
 	 * Obtain contiguous raw bytes matching tv.type and tv.dims for 1-plane

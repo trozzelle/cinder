@@ -494,6 +494,13 @@ struct RopeScalingParams {
 	float attention_factor = 0.0f; /* Explicit cos/sin magnitude override (> 0 wins) */
 };
 
+/* 3D Multimodal RoPE (Qwen2-VL / Qwen3-VL / Qwen3.5 / Qwen3.6 / Qwen3.8 / Qwen4). */
+struct MropeParams {
+	bool     enabled     = false;
+	bool     interleaved = false; /* true: Qwen3.5/3.6/3.8/4 interleaved; false: contiguous */
+	uint32_t section[3]  = {0u, 0u, 0u}; /* rotary pairs assigned to (T, H, W) */
+};
+
 struct ModelConfig {
 	ArchKind    arch = ArchKind::Llama;
 	std::string arch_name;
@@ -514,6 +521,10 @@ struct ModelConfig {
 	bool     rope_neox     = false; /* true for qwen2 / qwen3 / qwen35 / qwen35moe / qwen4exp */
 	RopeScalingParams rope_scaling{};
 	float rope_theta_local = 0.0f; /* > 0: unscaled RoPE base freq for SWA layers */
+	MropeParams mrope{};
+	int32_t     image_token_id        = -1;
+	int32_t     vision_start_token_id = -1;
+	int32_t     vision_end_token_id   = -1;
 
 	/* Generalized per-layer Sliding Window Attention (0 = full causal attention) */
 	uint32_t sliding_window = 0u;                /* Default window for SWA layers */
@@ -608,6 +619,7 @@ struct ModelConfig {
 	bool has_mhc() const { return hc_mult > 1u; }
 	bool has_ple() const { return ple_n_heads > 0u && !ple_layers.empty(); }
 	bool has_mtp() const { return n_mtp_layers > 0u; }
+	bool has_mrope() const { return mrope.enabled; }
 	bool is_inkling2() const { return arch == ArchKind::Inkling2Loop; }
 	bool is_deepseek_mla() const { return arch == ArchKind::DeepSeekMla; }
 	bool is_glm5() const { return arch == ArchKind::Glm5Next; }

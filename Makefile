@@ -135,7 +135,13 @@ ENGINE_STORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/jinja.o \
 	$(ENGINE_OBJ_DIR)/tokenizer.o \
 	$(ENGINE_OBJ_DIR)/head_screen.o \
-	$(ENGINE_OBJ_DIR)/model_fit.o
+	$(ENGINE_OBJ_DIR)/model_fit.o \
+	$(ENGINE_OBJ_DIR)/vision_preprocess.o
+ENGINE_VISION_OBJS := \
+	$(ENGINE_OBJ_DIR)/vision_image.o \
+	$(ENGINE_OBJ_DIR)/vision_cpu.o \
+	$(ENGINE_OBJ_DIR)/vision_embed_cache.o
+ENGINE_VISION_LDFLAGS := -framework ImageIO -framework CoreGraphics -framework Foundation
 ENGINE_CORE_OBJS := \
 	$(ENGINE_STORE_OBJS) \
 	$(ENGINE_OBJ_DIR)/grammar.o \
@@ -180,7 +186,7 @@ ENGINE_SERVER_OBJS := \
 	$(ENGINE_OBJ_DIR)/server_anthropic.o \
 	$(ENGINE_OBJ_DIR)/server_ollama.o \
 	$(ENGINE_OBJ_DIR)/server_responses.o
-ENGINE_DEPS := $(ENGINE_CORE_OBJS:.o=.d) $(ENGINE_SERVER_OBJS:.o=.d) $(ENGINE_OBJ_DIR)/main.d $(ENGINE_OBJ_DIR)/serve_main.d
+ENGINE_DEPS := $(ENGINE_CORE_OBJS:.o=.d) $(ENGINE_VISION_OBJS:.o=.d) $(ENGINE_SERVER_OBJS:.o=.d) $(ENGINE_OBJ_DIR)/main.d $(ENGINE_OBJ_DIR)/serve_main.d
 
 # Unified native C++20 cinder CLI
 CINDER_GIT_VERSION := $(shell git describe --tags --always 2>/dev/null | sed -E 's/^v([0-9])/\1/')
@@ -290,7 +296,8 @@ ASAN_ENGINE_STORE_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_jinja.o \
 	$(ASAN_OBJ_DIR)/engine_tokenizer.o \
 	$(ASAN_OBJ_DIR)/engine_head_screen.o \
-	$(ASAN_OBJ_DIR)/engine_model_fit.o
+	$(ASAN_OBJ_DIR)/engine_model_fit.o \
+	$(ASAN_OBJ_DIR)/engine_vision_preprocess.o
 
 ASAN_ENGINE_CPU_OBJS := \
 	$(ASAN_ENGINE_STORE_OBJS) \
@@ -361,6 +368,10 @@ $(ASAN_OBJ_DIR)/engine_mm_%.o: engine/%.mm $(ENGINE_METAL_EMBED) | check-macrdna
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_OBJCXXFLAGS) -c $< -o $@
 
+$(ASAN_OBJ_DIR)/engine_vision_image.o: engine/vision_image.mm engine/vision_image.h engine/prefix_disk_store.h | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
+
 $(ASAN_OBJ_DIR)/cli_cinder_paths.o: src/cli/cinder_paths.cpp $(CINDER_VERSION_STAMP)
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) $(ASAN_CXXFLAGS) $(CINDER_VERSION_FLAG) -c $< -o $@
@@ -427,6 +438,10 @@ $(ASAN_DIR)/test_engine_mla: $(ASAN_OBJ_DIR)/test_cpp_test_engine_mla.o $(ASAN_E
 $(ASAN_DIR)/test_engine_swa_rope: $(ASAN_OBJ_DIR)/test_cpp_test_engine_swa_rope.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_swa_rope.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_engine_vision_cpu: $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_cpu.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_vision_image.o $(ASAN_OBJ_DIR)/engine_vision_cpu.o $(ASAN_OBJ_DIR)/engine_vision_embed_cache.o | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_cpu.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_vision_image.o $(ASAN_OBJ_DIR)/engine_vision_cpu.o $(ASAN_OBJ_DIR)/engine_vision_embed_cache.o $(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -lpthread -o $@
 
 $(ASAN_DIR)/test_engine_gemma: $(ASAN_OBJ_DIR)/test_cpp_test_engine_gemma.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -639,6 +654,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_head_screen \
 	$(ASAN_DIR)/test_engine_mla \
 	$(ASAN_DIR)/test_engine_swa_rope \
+	$(ASAN_DIR)/test_engine_vision_cpu \
 	$(ASAN_DIR)/test_engine_gemma \
 	$(ASAN_DIR)/test_engine_glm5 \
 	$(ASAN_DIR)/test_engine_inkling2 \
@@ -712,6 +728,7 @@ run-asan-cpu-tests: $(ASAN_CPU_TEST_BINS)
 	./$(ASAN_DIR)/test_engine_head_screen
 	./$(ASAN_DIR)/test_engine_mla
 	./$(ASAN_DIR)/test_engine_swa_rope
+	./$(ASAN_DIR)/test_engine_vision_cpu
 	./$(ASAN_DIR)/test_engine_gemma
 	./$(ASAN_DIR)/test_engine_glm5
 	./$(ASAN_DIR)/test_engine_inkling2
@@ -876,6 +893,9 @@ test-engine-mla: build/test_engine_mla
 	./build/test_engine_mla
 test-engine-swa-rope: build/test_engine_swa_rope
 	./build/test_engine_swa_rope
+.PHONY: test-engine-vision-cpu
+test-engine-vision-cpu: build/test_engine_vision_cpu
+	./build/test_engine_vision_cpu
 test-engine-gemma: build/test_engine_gemma
 	./build/test_engine_gemma
 test-engine-glm5: build/test_engine_glm5
@@ -1071,7 +1091,7 @@ $(ENGINE_OBJ_DIR)/model_weight_manifest.o: engine/model_weight_manifest.cpp engi
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/backend_cpu.o: engine/backend_cpu.cpp engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/ggml_dequant.h engine/quant_format.h engine/model_store.h engine/gguf.h engine/model_config.h
+$(ENGINE_OBJ_DIR)/backend_cpu.o: engine/backend_cpu.cpp engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/ggml_dequant.h engine/quant_format.h engine/model_store.h engine/gguf.h engine/model_config.h engine/vision_preprocess.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1084,6 +1104,22 @@ $(ENGINE_OBJ_DIR)/mla_model.o: engine/mla_model.cpp engine/mla_model.h engine/js
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/rope_math.o: engine/rope_math.cpp engine/rope_math.h engine/model_config.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/vision_preprocess.o: engine/vision_preprocess.cpp engine/vision_preprocess.h engine/vision_config.h engine/vision_image.h engine/model_config.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/vision_image.o: engine/vision_image.mm engine/vision_image.h engine/prefix_disk_store.h | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) -ObjC++ -fno-objc-arc $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/vision_cpu.o: engine/vision_cpu.cpp engine/vision_backend.h engine/vision_config.h engine/vision_preprocess.h engine/quant_format.h engine/model_store.h engine/cpu_parallel.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/vision_embed_cache.o: engine/vision_embed_cache.cpp engine/vision_embed_cache.h engine/vision_backend.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1226,18 +1262,24 @@ $(ENGINE_OBJ_DIR)/serve_main.o: engine/serve_main.cpp engine/cli_options.h engin
 
 -include $(ENGINE_DEPS)
 
-build/cinder-infer: $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/scope_store.o $(ENGINE_OBJ_DIR)/scope_steer.o $(ENGINE_OBJ_DIR)/main.o | check-macrdna-sdk
+build/cinder-infer: $(ENGINE_CORE_OBJS) $(ENGINE_VISION_OBJS) $(ENGINE_OBJ_DIR)/scope_store.o $(ENGINE_OBJ_DIR)/scope_steer.o $(ENGINE_OBJ_DIR)/main.o | check-macrdna-sdk
 	@mkdir -p build
-	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/scope_store.o $(ENGINE_OBJ_DIR)/scope_steer.o $(ENGINE_OBJ_DIR)/main.o \
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_CORE_OBJS) $(ENGINE_VISION_OBJS) $(ENGINE_OBJ_DIR)/scope_store.o $(ENGINE_OBJ_DIR)/scope_steer.o $(ENGINE_OBJ_DIR)/main.o \
 		$(MACRDNA_METAL_LDFLAGS) -Wl,-rpath,@executable_path/../../lib $(MACOS_HEADERPAD_FLAG) \
-		-framework Metal -framework Foundation -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
+		-framework Metal $(ENGINE_VISION_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/cinder-serve: $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(ENGINE_OBJ_DIR)/serve_main.o | check-macrdna-sdk
+build/cinder-serve: $(ENGINE_CORE_OBJS) $(ENGINE_VISION_OBJS) $(ENGINE_SERVER_OBJS) $(ENGINE_OBJ_DIR)/serve_main.o | check-macrdna-sdk
 	@mkdir -p build
-	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(ENGINE_OBJ_DIR)/serve_main.o \
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_CORE_OBJS) $(ENGINE_VISION_OBJS) $(ENGINE_SERVER_OBJS) $(ENGINE_OBJ_DIR)/serve_main.o \
 		$(MACRDNA_METAL_LDFLAGS) -Wl,-rpath,@executable_path/../../lib $(MACOS_HEADERPAD_FLAG) \
-		-framework Metal -framework Foundation -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
+		-framework Metal $(ENGINE_VISION_LDFLAGS) -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_vision_cpu: tests/test_engine_vision_cpu.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/backend_cpu.o $(ENGINE_OBJ_DIR)/prefix_disk_store.o $(ENGINE_VISION_OBJS) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_vision_cpu.cpp $(filter %.o,$^) \
+		$(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -lpthread -o $@
 	@echo "Built $@"
 build/test_engine_gguf: tests/test_engine_gguf.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/backend_cpu.o | check-macrdna-sdk
 	@mkdir -p build

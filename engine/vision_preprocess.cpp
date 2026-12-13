@@ -1,0 +1,413 @@
+/*
+ * Cinder: engine/vision_preprocess.cpp
+ *
+ * Pure C++20 ViT preprocessing (deterministic bicubic resize, per-family
+ * geometry + patch packing) and 3D MRoPE helpers.
+ */
+#include "vision_preprocess.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+
+namespace cinder {
+
+namespace {
+
+int fail(std::string *err, const char *msg, int code = -EINVAL)
+{
+	if (err)
+		*err = msg;
+	return code;
+}
+
+uint32_t isqrt_u32(uint32_t n)
+{
+	uint32_t r = static_cast<uint32_t>(std::sqrt(static_cast<double>(n)));
+	while (static_cast<uint64_t>(r) * r > n)
+		--r;
+	while (static_cast<uint64_t>(r + 1u) * (r + 1u) <= n)
+		++r;
+	return r;
+}
+
+/* Keys cubic convolution kernel, a = -0.75. */
+inline double cubic_w(double x)
+{
+	constexpr double a = -0.75;
+	x = std::fabs(x);
+	if (x < 1.0)
+		return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0;
+	if (x < 2.0)
+		return (((x - 5.0) * x + 8.0) * x - 4.0) * a;
+	return 0.0;
+}
+
+/* Triangle (bilinear / PIL BILINEAR) kernel. */
+inline double triangle_w(double x)
+{
+	x = std::fabs(x);
+	return x < 1.0 ? 1.0 - x : 0.0;
+}
+
+struct AxisTaps {
+	std::vector<int32_t> first;  /* first source index per output */
+	std::vector<uint32_t> count; /* tap count per output */
+	std::vector<float>   w;      /* stride = max_taps */
+	uint32_t             stride = 0u;
+};
+
+AxisTaps build_taps(uint32_t in, uint32_t out, bool bilinear)
+{
+	AxisTaps t;
+	const double scale = static_cast<double>(in) / static_cast<double>(out);
+	const double fscale = std::max(scale, 1.0);
+	const double support = (bilinear ? 1.0 : 2.0) * fscale;
+	t.stride = static_cast<uint32_t>(std::ceil(support)) * 2u + 2u;
+	t.first.resize(out);
+	t.count.resize(out);
+	t.w.assign(static_cast<size_t>(out) * t.stride, 0.0f);
+	for (uint32_t i = 0u; i < out; ++i) {
+		const double center = (static_cast<double>(i) + 0.5) * scale;
+		int64_t lo = static_cast<int64_t>(std::floor(center - support));
+		int64_t hi = static_cast<int64_t>(std::ceil(center + support));
+		lo = std::max<int64_t>(lo, 0);
+		hi = std::min<int64_t>(hi, static_cast<int64_t>(in));
+		if (hi <= lo) {
+			lo = std::min<int64_t>(std::max<int64_t>(static_cast<int64_t>(center), 0), in - 1);
+			hi = lo + 1;
+		}
+		const uint32_t n = static_cast<uint32_t>(std::min<int64_t>(hi - lo, t.stride));
+		double sum = 0.0;
+		double tmp[64];
+		std::vector<double> big;
+		double *wp = tmp;
+		if (n > 64u) {
+			big.resize(n);
+			wp = big.data();
+		}
+		for (uint32_t j = 0u; j < n; ++j) {
+			const double d = (static_cast<double>(lo + j) + 0.5 - center) / fscale;
+			wp[j] = bilinear ? triangle_w(d) : cubic_w(d);
+			sum += wp[j];
+		}
+		t.first[i] = static_cast<int32_t>(lo);
+		t.count[i] = n;
+		float *dst = &t.w[static_cast<size_t>(i) * t.stride];
+		if (sum == 0.0) {
+			dst[0] = 1.0f;
+			t.count[i] = 1u;
+			continue;
+		}
+		for (uint32_t j = 0u; j < n; ++j)
+			dst[j] = static_cast<float>(wp[j] / sum);
+	}
+	return t;
+}
+
+/* Separable bicubic (or bilinear) RGB8 resize, output clamped and rounded to [0, 255]. */
+void resize_rgb8(const uint8_t *src, uint32_t sw, uint32_t sh,
+		 uint32_t dw, uint32_t dh, bool bilinear, std::vector<uint8_t> &dst)
+{
+	dst.resize(static_cast<size_t>(dw) * dh * 3u);
+	if (sw == dw && sh == dh) {
+		std::copy(src, src + dst.size(), dst.begin());
+		return;
+	}
+	const AxisTaps tx = build_taps(sw, dw, bilinear);
+	const AxisTaps ty = build_taps(sh, dh, bilinear);
+	std::vector<float> mid(static_cast<size_t>(dw) * sh * 3u);
+	for (uint32_t y = 0u; y < sh; ++y) {
+		const uint8_t *row = src + static_cast<size_t>(y) * sw * 3u;
+		float *mrow = &mid[static_cast<size_t>(y) * dw * 3u];
+		for (uint32_t x = 0u; x < dw; ++x) {
+			const float *w = &tx.w[static_cast<size_t>(x) * tx.stride];
+			const uint8_t *p = row + static_cast<size_t>(tx.first[x]) * 3u;
+			float r = 0.0f, g = 0.0f, b = 0.0f;
+			for (uint32_t k = 0u; k < tx.count[x]; ++k) {
+				r += w[k] * p[k * 3u + 0u];
+				g += w[k] * p[k * 3u + 1u];
+				b += w[k] * p[k * 3u + 2u];
+			}
+			mrow[x * 3u + 0u] = r;
+			mrow[x * 3u + 1u] = g;
+			mrow[x * 3u + 2u] = b;
+		}
+	}
+	const size_t rowf = static_cast<size_t>(dw) * 3u;
+	for (uint32_t y = 0u; y < dh; ++y) {
+		const float *w = &ty.w[static_cast<size_t>(y) * ty.stride];
+		const float *base = &mid[static_cast<size_t>(ty.first[y]) * rowf];
+		uint8_t *orow = &dst[static_cast<size_t>(y) * rowf];
+		for (size_t i = 0u; i < rowf; ++i) {
+			float acc = 0.0f;
+			for (uint32_t k = 0u; k < ty.count[y]; ++k)
+				acc += w[k] * base[static_cast<size_t>(k) * rowf + i];
+			acc = std::min(255.0f, std::max(0.0f, acc));
+			orow[i] = static_cast<uint8_t>(std::lrintf(acc));
+		}
+	}
+}
+
+uint32_t round_to_factor(double v, uint32_t factor)
+{
+	return static_cast<uint32_t>(std::nearbyint(v / factor)) * factor;
+}
+
+} /* namespace */
+
+int vision_compute_grid(const VisionConfig &cfg, uint32_t src_w, uint32_t src_h,
+			VisionDetailLevel detail, VisionGridGeometry &out, std::string *err)
+{
+	out = VisionGridGeometry{};
+	if (src_w == 0u || src_h == 0u)
+		return fail(err, "empty image");
+	if (cfg.patch_size == 0u || cfg.spatial_merge_size == 0u)
+		return fail(err, "invalid vision config: patch_size/spatial_merge_size");
+
+	const uint32_t P = cfg.patch_size;
+	const uint32_t m = cfg.spatial_merge_size;
+	const uint32_t factor = P * m;
+
+	switch (cfg.arch) {
+	case VisionArch::Qwen3Vl: {
+		uint64_t min_px = cfg.min_pixels ? cfg.min_pixels : 65536ull;
+		uint64_t max_px = cfg.max_pixels ? cfg.max_pixels : 16777216ull;
+		if (detail == VisionDetailLevel::Low)
+			max_px = std::min<uint64_t>(max_px, 262144ull);
+		const double h = src_h, w = src_w;
+		if (std::max(h, w) / std::min(h, w) > 200.0)
+			return fail(err, "absolute aspect ratio must be smaller than 200");
+		uint64_t hb = std::max<uint64_t>(factor, round_to_factor(h, factor));
+		uint64_t wb = std::max<uint64_t>(factor, round_to_factor(w, factor));
+		if (hb * wb > max_px) {
+			const double beta = std::sqrt(h * w / static_cast<double>(max_px));
+			hb = std::max<uint64_t>(factor, static_cast<uint64_t>(std::floor(h / beta / factor)) * factor);
+			wb = std::max<uint64_t>(factor, static_cast<uint64_t>(std::floor(w / beta / factor)) * factor);
+		} else if (hb * wb < min_px) {
+			const double beta = std::sqrt(static_cast<double>(min_px) / (h * w));
+			hb = static_cast<uint64_t>(std::ceil(h * beta / factor)) * factor;
+			wb = static_cast<uint64_t>(std::ceil(w * beta / factor)) * factor;
+		}
+		if (hb > 0xffffffffull || wb > 0xffffffffull)
+			return fail(err, "resized image too large");
+		out.resized_h = static_cast<uint32_t>(hb);
+		out.resized_w = static_cast<uint32_t>(wb);
+		out.grid_t = 1u;
+		out.grid_h = out.resized_h / P;
+		out.grid_w = out.resized_w / P;
+		out.merged_h = out.grid_h / m;
+		out.merged_w = out.grid_w / m;
+		out.n_visual_tokens = out.merged_h * out.merged_w;
+		out.n_prompt_tokens = out.n_visual_tokens;
+		break;
+	}
+	case VisionArch::Pixtral: {
+		uint32_t max_side = cfg.image_size ? cfg.image_size : 1024u;
+		if (detail == VisionDetailLevel::Low)
+			max_side = std::min(max_side, 512u);
+		max_side = std::max(factor, (max_side / factor) * factor);
+		const uint32_t longest = std::max(src_w, src_h);
+		double sw = src_w, sh = src_h;
+		if (longest > max_side) {
+			const double s = static_cast<double>(max_side) / longest;
+			sw = std::max(1.0, std::floor(sw * s));
+			sh = std::max(1.0, std::floor(sh * s));
+		}
+		auto up = [&](double v) {
+			uint64_t r = static_cast<uint64_t>(std::ceil(v / factor)) * factor;
+			return static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(r, factor), max_side));
+		};
+		out.resized_w = up(sw);
+		out.resized_h = up(sh);
+		out.grid_t = 1u;
+		out.grid_h = out.resized_h / P;
+		out.grid_w = out.resized_w / P;
+		out.merged_h = out.grid_h / m;
+		out.merged_w = out.grid_w / m;
+		out.n_visual_tokens = out.merged_h * out.merged_w;
+		out.n_prompt_tokens = out.n_visual_tokens;
+		if (cfg.image_break_token_id >= 0)
+			out.n_prompt_tokens += (out.merged_h - 1u) + 1u;
+		break;
+	}
+	case VisionArch::SigLip: {
+		const uint32_t side = cfg.image_size ? cfg.image_size : 384u;
+		if (side < P)
+			return fail(err, "image_size smaller than patch_size");
+		out.resized_w = out.resized_h = side;
+		out.grid_t = 1u;
+		out.grid_h = side / P;
+		out.grid_w = side / P;
+		if (cfg.projector_kind == VisionProjectorKind::SigLipAvgPoolRms) {
+			out.n_visual_tokens = cfg.mm_tokens_per_image ? cfg.mm_tokens_per_image
+								      : out.grid_h * out.grid_w;
+			out.merged_h = out.merged_w = isqrt_u32(out.n_visual_tokens);
+		} else {
+			out.n_visual_tokens = out.grid_h * out.grid_w;
+			out.merged_h = out.grid_h;
+			out.merged_w = out.grid_w;
+		}
+		out.n_prompt_tokens = out.n_visual_tokens;
+		break;
+	}
+	default:
+		return fail(err, "unsupported vision architecture");
+	}
+	if (out.grid_h == 0u || out.grid_w == 0u || out.merged_h == 0u || out.merged_w == 0u)
+		return fail(err, "degenerate vision grid");
+	out.n_patches = out.grid_t * out.grid_h * out.grid_w;
+	return 0;
+}
+
+int vision_preprocess_image(const VisionConfig &cfg, const DecodedImage &img,
+			    VisionDetailLevel detail, PreprocessedImage &out, std::string *err)
+{
+	out = PreprocessedImage{};
+	if (img.width == 0u || img.height == 0u ||
+	    img.rgb.size() != static_cast<size_t>(img.width) * img.height * 3u)
+		return fail(err, "malformed decoded image");
+	if (cfg.in_channels != 3u)
+		return fail(err, "vision preprocessing requires in_channels == 3");
+	int rc = vision_compute_grid(cfg, img.width, img.height, detail, out.geom, err);
+	if (rc != 0)
+		return rc;
+
+	const VisionGridGeometry &g = out.geom;
+	const uint32_t P = cfg.patch_size;
+	const uint32_t T = (cfg.arch == VisionArch::Qwen3Vl) ? cfg.temporal_patch_size : 1u;
+	out.patch_dim = 3u * T * P * P;
+	out.image_sha256 = img.sha256;
+
+	std::vector<uint8_t> px;
+	resize_rgb8(img.rgb.data(), img.width, img.height, g.resized_w, g.resized_h,
+		   cfg.use_bilinear_resize, px);
+
+	auto norm = [&](uint32_t y, uint32_t x, int c) {
+		const float v = static_cast<float>(px[(static_cast<size_t>(y) * g.resized_w + x) * 3u + c]);
+		return (v / 255.0f - cfg.image_mean[c]) / (cfg.image_std[c] != 0.0f ? cfg.image_std[c] : 1.0f);
+	};
+
+	out.patches.assign(static_cast<size_t>(g.n_patches) * out.patch_dim, 0.0f);
+
+	auto pack_patch = [&](float *dst, uint32_t prow, uint32_t pcol) {
+		for (int c = 0; c < 3; ++c)
+			for (uint32_t t = 0u; t < T; ++t)
+				for (uint32_t py = 0u; py < P; ++py)
+					for (uint32_t pxx = 0u; pxx < P; ++pxx)
+						*dst++ = norm(prow * P + py, pcol * P + pxx, c);
+	};
+
+	size_t idx = 0u;
+	if (cfg.arch == VisionArch::Qwen3Vl) {
+		const uint32_t m = cfg.spatial_merge_size;
+		for (uint32_t bh = 0u; bh < g.merged_h; ++bh)
+			for (uint32_t bw = 0u; bw < g.merged_w; ++bw)
+				for (uint32_t mh = 0u; mh < m; ++mh)
+					for (uint32_t mw = 0u; mw < m; ++mw)
+						pack_patch(&out.patches[idx++ * out.patch_dim],
+							   bh * m + mh, bw * m + mw);
+	} else {
+		for (uint32_t r = 0u; r < g.grid_h; ++r)
+			for (uint32_t c = 0u; c < g.grid_w; ++c)
+				pack_patch(&out.patches[idx++ * out.patch_dim], r, c);
+	}
+	return 0;
+}
+
+int vision_build_mrope_positions(uint32_t n_tokens, const std::vector<VisionImageSpan> &spans,
+				 std::vector<int32_t> &out_pos_3d, int32_t &out_delta, std::string *err)
+{
+	out_pos_3d.assign(static_cast<size_t>(n_tokens) * 3u, 0);
+	out_delta = 0;
+
+	std::vector<const VisionImageSpan *> order;
+	order.reserve(spans.size());
+	for (const auto &s : spans)
+		order.push_back(&s);
+	std::stable_sort(order.begin(), order.end(),
+			 [](const VisionImageSpan *a, const VisionImageSpan *b) {
+				 return a->token_offset < b->token_offset;
+			 });
+
+	uint32_t cur = 0u;
+	uint32_t pos = 0u;
+	auto put = [&](uint32_t i, uint32_t t, uint32_t h, uint32_t w) {
+		out_pos_3d[static_cast<size_t>(i) * 3u + 0u] = static_cast<int32_t>(t);
+		out_pos_3d[static_cast<size_t>(i) * 3u + 1u] = static_cast<int32_t>(h);
+		out_pos_3d[static_cast<size_t>(i) * 3u + 2u] = static_cast<int32_t>(w);
+	};
+	auto text_until = [&](uint32_t end) {
+		for (; pos < end; ++pos, ++cur)
+			put(pos, cur, cur, cur);
+	};
+
+	for (const VisionImageSpan *s : order) {
+		const uint64_t count = static_cast<uint64_t>(s->grid_t) * s->grid_h * s->grid_w;
+		if (count == 0u)
+			return fail(err, "image span has empty grid");
+		if (!s->explicit_token_offsets.empty() && s->explicit_token_offsets.size() != count)
+			return fail(err, "image span explicit offsets do not match grid");
+		if (s->token_offset < pos)
+			return fail(err, "overlapping image spans");
+
+		uint32_t first = s->token_offset;
+		uint64_t last = static_cast<uint64_t>(s->token_offset) + count; /* exclusive */
+		if (!s->explicit_token_offsets.empty()) {
+			first = *std::min_element(s->explicit_token_offsets.begin(), s->explicit_token_offsets.end());
+			last = static_cast<uint64_t>(*std::max_element(s->explicit_token_offsets.begin(),
+								      s->explicit_token_offsets.end())) + 1u;
+			if (first < pos)
+				return fail(err, "overlapping image spans");
+		}
+		if (last > n_tokens)
+			return fail(err, "image span exceeds prompt length");
+
+		text_until(first);
+		/* Non-visual tokens interior to the span (e.g. Pixtral breaks) share the span base. */
+		for (uint32_t i = first; i < last; ++i)
+			put(i, cur, cur, cur);
+
+		uint32_t idx = 0u;
+		for (uint32_t t = 0u; t < s->grid_t; ++t)
+			for (uint32_t h = 0u; h < s->grid_h; ++h)
+				for (uint32_t w = 0u; w < s->grid_w; ++w, ++idx) {
+					const uint32_t at = s->explicit_token_offsets.empty()
+								    ? s->token_offset + idx
+								    : s->explicit_token_offsets[idx];
+					put(at, cur + t, cur + h, cur + w);
+				}
+		cur += std::max(s->grid_t, std::max(s->grid_h, s->grid_w));
+		pos = static_cast<uint32_t>(last);
+	}
+	text_until(n_tokens);
+	out_delta = static_cast<int32_t>(cur) - static_cast<int32_t>(n_tokens);
+	return 0;
+}
+
+void vision_build_mrope_axis_lut(const MropeParams &mrope, uint32_t rotary_dim,
+				 std::vector<uint8_t> &out_lut)
+{
+	const uint32_t half_r = rotary_dim / 2u;
+	out_lut.assign(half_r, 0u);
+	const uint32_t s0 = mrope.section[0], s1 = mrope.section[1], s2 = mrope.section[2];
+	if (mrope.interleaved) {
+		for (uint32_t k = 0u; k < s1; ++k)
+			if (1u + 3u * k < half_r)
+				out_lut[1u + 3u * k] = 1u;
+		for (uint32_t k = 0u; k < s2; ++k)
+			if (2u + 3u * k < half_r)
+				out_lut[2u + 3u * k] = 2u;
+		return;
+	}
+	for (uint32_t i = 0u; i < half_r; ++i) {
+		if (i < s0)
+			out_lut[i] = 0u;
+		else if (i < s0 + s1)
+			out_lut[i] = 1u;
+		else if (i < s0 + s1 + s2)
+			out_lut[i] = 2u;
+	}
+}
+
+} /* namespace cinder */

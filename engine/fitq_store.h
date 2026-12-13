@@ -10,6 +10,7 @@
 #ifndef CINDER_ENGINE_FITQ_STORE_H
 #define CINDER_ENGINE_FITQ_STORE_H
 
+#include "json.h"
 #include "model_store.h"
 #include "quant_fitq.h"
 
@@ -51,6 +52,8 @@ public:
 		const std::function<void(const std::string &, const TensorView &)> &fn) const override;
 	int parse_model_config(ModelConfig &out, std::string *err = nullptr) const override;
 	int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override;
+	bool has_vision_weights() const override { return has_vision_; }
+	int  parse_vision_config(VisionConfig &out, std::string *err = nullptr) const override;
 
 	int materialize_tensor(const TensorView &tv,
 			       std::vector<uint8_t> &scratch,
@@ -130,6 +133,8 @@ private:
 	size_t                                            header_sig_nbytes_ = 0u;
 	std::string                                       dir_path_;
 	ModelConfig                                       cfg_;
+	JsonValue                                         config_json_;
+	bool                                              has_vision_ = false;
 	bool                                              has_source_files_ = false;
 	bool                                              payload_verified_ = false;
 	std::unordered_map<std::string, SourceFileEntry>  source_files_;

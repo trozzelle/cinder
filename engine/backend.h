@@ -125,6 +125,8 @@ struct StateSnapshot {
 	std::vector<int32_t> ple_tail_tokens;
 	/* Boundary trunk hidden state h[seq_len - 1] (wire format) for native/standalone MTP */
 	std::vector<uint8_t> mtp_boundary_h;
+	/* Scalar MRoPE decode offset (rope_pos = max(0, kv_pos + mrope_delta)) for VLMs. */
+	int32_t              mrope_delta = 0;
 
 	bool   empty() const { return payload.empty(); }
 	size_t byte_size() const
@@ -565,6 +567,39 @@ public:
 	 *   - n_items == 0 is a valid no-op returning 0.
 	 */
 	virtual int embed_tokens(const int32_t *token_ids, uint32_t n_tokens) = 0;
+	/*
+	 * Multimodal vision hooks (all no-ops on text-only prompts):
+	 *   - inject_token_embeddings(): overwrites selected rows of the internal FP32 hidden
+	 *     buffer [n_tokens, hc_mult * d_model] after embed_tokens(), broadcasting across
+	 *     hc_mult streams when cfg.has_mhc().
+	 *   - set_deepstack_embeddings(): registers optional Qwen3-VL DeepStack visual residuals
+	 *     to add after `layer` completes during the immediately following run_layer_range_slot().
+	 *   - set_mrope_positions(): supplies explicit 3D MRoPE coordinates [n_tokens * 3] = (t, h, w)
+	 *     for the immediately following run_layer_range_slot() / run_layer_split_moe_begin_slot().
+	 *   - set_slot_mrope_delta() / slot_mrope_delta(): per-slot scalar decode RoPE offset.
+	 */
+	virtual int inject_token_embeddings(uint32_t /*n_tokens*/,
+					    const uint32_t * /*row_indices*/,
+					    const float * /*embeddings*/,
+					    uint32_t /*n_rows*/)
+	{
+		return -ENOTSUP;
+	}
+	virtual int set_deepstack_embeddings(uint32_t /*layer*/,
+					     uint32_t /*n_tokens*/,
+					     const uint32_t * /*row_indices*/,
+					     const float * /*embeddings*/,
+					     uint32_t /*n_rows*/)
+	{
+		return -ENOTSUP;
+	}
+	virtual int set_mrope_positions(const int32_t * /*pos_3d*/,
+					uint32_t /*n_tokens*/)
+	{
+		return -ENOTSUP;
+	}
+	virtual void    set_slot_mrope_delta(uint32_t /*slot_id*/, int32_t /*delta*/) {}
+	virtual int32_t slot_mrope_delta(uint32_t /*slot_id*/) const { return 0; }
 	int run_layer_range(uint32_t layer_start,
 			    uint32_t layer_end,
 			    uint32_t pos,
