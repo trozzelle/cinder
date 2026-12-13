@@ -106,13 +106,13 @@ inline void rope_apply_pair(device float       *vec,
 			    uint                h,
 			    uint                i,
 			    uint                pos_t,
+			    device const float *inv_freq,
 			    constant RopeParams &p)
 {
 	const uint half_r = p.rotary_dim >> 1;
-	const float freq = 1.0f / pow(p.rope_theta, 2.0f * float(i) / float(p.rotary_dim));
-	const float ang  = float(pos_t) * freq;
-	const float c    = cos(ang);
-	const float s    = sin(ang);
+	const float ang  = float(pos_t) * inv_freq[i];
+	const float c    = cos(ang) * p.mscale;
+	const float s    = sin(ang) * p.mscale;
 
 	const ulong base = (ulong(t) * ulong(p.n_heads) + ulong(h)) * ulong(p.head_dim);
 	const uint idx0  = (p.rope_neox != 0u) ? i : (2u * i);
@@ -124,8 +124,9 @@ inline void rope_apply_pair(device float       *vec,
 	vec[base + idx1] = x0 * s + x1 * c;
 }
 
-kernel void rope_apply(device float       *vec [[buffer(0)]],
-		       constant RopeParams &p  [[buffer(1)]],
+kernel void rope_apply(device float       *vec      [[buffer(0)]],
+		       device const float *inv_freq [[buffer(1)]],
+		       constant RopeParams &p       [[buffer(2)]],
 		       uint gid                [[thread_position_in_grid]])
 {
 	const uint half_r = p.rotary_dim >> 1;
@@ -137,12 +138,13 @@ kernel void rope_apply(device float       *vec [[buffer(0)]],
 	const uint th = gid / half_r;
 	const uint t  = th / p.n_heads;
 	const uint h  = th % p.n_heads;
-	rope_apply_pair(vec, t, h, i, p.pos + t, p);
+	rope_apply_pair(vec, t, h, i, p.pos + t, inv_freq, p);
 }
 
 kernel void rope_apply_batched(device float        *vec       [[buffer(0)]],
 			       constant uint       *positions [[buffer(1)]],
-			       constant RopeParams &p         [[buffer(2)]],
+			       device const float  *inv_freq  [[buffer(2)]],
+			       constant RopeParams &p         [[buffer(3)]],
 			       uint gid                       [[thread_position_in_grid]])
 {
 	const uint half_r = p.rotary_dim >> 1;
@@ -154,7 +156,7 @@ kernel void rope_apply_batched(device float        *vec       [[buffer(0)]],
 	const uint th = gid / half_r;
 	const uint t  = th / p.n_heads;
 	const uint h  = th % p.n_heads;
-	rope_apply_pair(vec, t, h, i, positions[t], p);
+	rope_apply_pair(vec, t, h, i, positions[t], inv_freq, p);
 }
 
 kernel void kv_cache_write(device const float    *k_in    [[buffer(0)]],
@@ -206,7 +208,10 @@ kernel void kv_cache_write_paged(device const float          *k_in         [[buf
 		const uint grp = rem % n_groups;
 		const uint sid = (p.is_batched != 0u) ? slot_ids[tok] : p.slot_id;
 		const uint pos = (p.is_batched != 0u) ? positions[tok] : (p.pos_base + tok);
-		const uint phys = block_tables[ulong(sid) * ulong(p.max_blocks_per_slot) + ulong(pos >> 4)];
+		const uint blk = pos >> 4;
+		const uint phys = (p.ring_blocks > 0u)
+					  ? (sid * p.ring_blocks + (blk % p.ring_blocks))
+					  : block_tables[ulong(sid) * ulong(p.max_blocks_per_slot) + ulong(blk)];
 		const uint off_in_blk = pos & 15u;
 
 		const ulong src_off = (ulong(tok) * ulong(p.n_kv_heads) + ulong(kvh)) * ulong(p.head_dim) +
@@ -233,7 +238,10 @@ kernel void kv_cache_write_paged(device const float          *k_in         [[buf
 	const uint d   = rem % p.head_dim;
 	const uint sid = (p.is_batched != 0u) ? slot_ids[tok] : p.slot_id;
 	const uint pos = (p.is_batched != 0u) ? positions[tok] : (p.pos_base + tok);
-	const uint phys = block_tables[ulong(sid) * ulong(p.max_blocks_per_slot) + ulong(pos >> 4)];
+	const uint blk = pos >> 4;
+	const uint phys = (p.ring_blocks > 0u)
+				  ? (sid * p.ring_blocks + (blk % p.ring_blocks))
+				  : block_tables[ulong(sid) * ulong(p.max_blocks_per_slot) + ulong(blk)];
 	const uint off_in_blk = pos & 15u;
 
 	const ulong k_row_off = kv_pool_row_offset(phys, kvh, off_in_blk, p.n_kv_heads, p.k_row_bytes);
@@ -398,6 +406,9 @@ inline void gqa_paged_block_range_accum(device const float   *qh,
 					uint                  seq_len,
 					uint                  b0,
 					uint                  b1,
+					uint                  min_pos,
+					uint                  sid,
+					uint                  ring_blocks,
 					uint                  n_kv_heads,
 					uint                  hd,
 					uint                  kv_type_k,
@@ -432,7 +443,7 @@ inline void gqa_paged_block_range_accum(device const float   *qh,
 			q_reg[j] = qv;
 		}
 		for (uint b = b0; b < b1; b++) {
-			const uint phys = bt[b];
+			const uint phys = (ring_blocks > 0u) ? (sid * ring_blocks + (b % ring_blocks)) : bt[b];
 			const uint blk_start = b << 4;
 			const uint blk_len = min(KV_BLOCK_SIZE, seq_len - blk_start);
 			const ulong head_blk_idx = ulong(phys) * ulong(n_kv_heads) + ulong(kvh);
@@ -440,6 +451,8 @@ inline void gqa_paged_block_range_accum(device const float   *qh,
 			device const uchar *v_blk = v_pool + head_blk_idx * v_blk_stride;
 
 			for (uint off = sg; off < blk_len; off += n_sg) {
+				if (blk_start + off < min_pos)
+					continue;
 				device const uchar *ks = k_blk + ulong(off) * ulong(k_row_bytes);
 				device const uchar *vs = v_blk + ulong(off) * ulong(v_row_bytes);
 
@@ -467,7 +480,7 @@ inline void gqa_paged_block_range_accum(device const float   *qh,
 		}
 	} else {
 		for (uint b = b0; b < b1; b++) {
-			const uint phys = bt[b];
+			const uint phys = (ring_blocks > 0u) ? (sid * ring_blocks + (b % ring_blocks)) : bt[b];
 			const uint blk_start = b << 4;
 			const uint blk_len = min(KV_BLOCK_SIZE, seq_len - blk_start);
 			const ulong head_blk_idx = ulong(phys) * ulong(n_kv_heads) + ulong(kvh);
@@ -475,6 +488,8 @@ inline void gqa_paged_block_range_accum(device const float   *qh,
 			device const uchar *v_blk = v_pool + head_blk_idx * v_blk_stride;
 
 			for (uint off = sg; off < blk_len; off += n_sg) {
+				if (blk_start + off < min_pos)
+					continue;
 				device const uchar *ks = k_blk + ulong(off) * ulong(k_row_bytes);
 				device const uchar *vs = v_blk + ulong(off) * ulong(v_row_bytes);
 
@@ -541,10 +556,13 @@ kernel void gqa_attention_paged(device const float      *q            [[buffer(0
 	device const float *qh = q + q_base;
 	device const uint  *bt = block_tables + ulong(sid) * ulong(p.max_blocks_per_slot);
 
+	const uint min_pos = (p.sliding_window > 0u && seq_len > p.sliding_window) ? (seq_len - p.sliding_window) : 0u;
+	const uint b_first = min_pos >> 4;
+
 	threadgroup float tg_m[8];
 	threadgroup float tg_l[8];
 	gqa_paged_block_range_accum(qh, k_pool, v_pool, bt, tg_o, tg_m, tg_l,
-				    kvh, seq_len, 0u, total_blks,
+				    kvh, seq_len, b_first, total_blks, min_pos, sid, p.ring_blocks,
 				    p.n_kv_heads, hd, p.kv_type_k, p.kv_type_v,
 				    p.k_row_bytes, p.v_row_bytes, p.scale,
 				    sg, lane, n_sg);
@@ -622,8 +640,11 @@ kernel void gqa_attention_paged_splitk(device const float      *q            [[b
 	const uint sid     = (p.is_batched != 0u) ? slot_ids[t] : p.slot_id;
 	const uint seq_len = (p.is_batched != 0u) ? (positions[t] + 1u) : (p.pos_base + t + 1u);
 	const uint total_blks     = (seq_len + 15u) >> 4;
-	const uint blks_per_split = (total_blks + p.n_splits - 1u) / p.n_splits;
-	const uint b0             = split * blks_per_split;
+	const uint min_pos        = (p.sliding_window > 0u && seq_len > p.sliding_window) ? (seq_len - p.sliding_window) : 0u;
+	const uint b_first        = min_pos >> 4;
+	const uint n_active       = total_blks - b_first;
+	const uint blks_per_split = (n_active + p.n_splits - 1u) / p.n_splits;
+	const uint b0             = b_first + split * blks_per_split;
 	const ulong split_idx     = (ulong(t) * ulong(p.n_heads) + ulong(h)) * ulong(p.n_splits) + ulong(split);
 
 	if (b0 >= total_blks) {
@@ -645,7 +666,7 @@ kernel void gqa_attention_paged_splitk(device const float      *q            [[b
 	threadgroup float tg_m[8];
 	threadgroup float tg_l[8];
 	gqa_paged_block_range_accum(qh, k_pool, v_pool, bt, tg_o, tg_m, tg_l,
-				    kvh, seq_len, b0, b1,
+				    kvh, seq_len, b0, b1, min_pos, sid, p.ring_blocks,
 				    p.n_kv_heads, hd, p.kv_type_k, p.kv_type_v,
 				    p.k_row_bytes, p.v_row_bytes, p.scale,
 				    sg, lane, n_sg);

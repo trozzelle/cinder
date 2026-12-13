@@ -88,7 +88,8 @@ static_assert(sizeof(FlashAttnTg<64u>) <= 32768u &&
 /*
  * Stage one 16 x D paged KV tile (physical block `phys`, KV head `kvh`) into sh_KV as half with
  * row stride D + FA_PAD. Consecutive threads take consecutive elements of a row. Rows whose
- * position kv_start + j is beyond q_max are zero: no query of the tile can see them, but they may
+ * position kv_start + j is beyond q_max, or before the tile's first visible sliding-window position
+ * tile_min_pos (possibly a stale ring slot), are zero: no query of the tile can see them, but they may
  * be unwritten pool memory and a zero softmax weight times a NaN bit pattern would still poison
  * the P @ V accumulation.
  */
@@ -98,6 +99,7 @@ inline void flash_attn_stage_kv(threadgroup half     *sh_KV,
 				uint                  phys,
 				uint                  kvh,
 				uint                  kv_start,
+				uint                  tile_min_pos,
 				uint                  q_max,
 				uint                  n_kv_heads,
 				uint                  row_bytes,
@@ -110,7 +112,7 @@ inline void flash_attn_stage_kv(threadgroup half     *sh_KV,
 		const uint j   = idx / D;
 		const uint d   = idx % D;
 		float v = 0.0f;
-		if (kv_start + j <= q_max) {
+		if (kv_start + j >= tile_min_pos && kv_start + j <= q_max) {
 			device const uchar *row =
 				pool + kv_pool_row_offset(phys, kvh, j, n_kv_heads, row_bytes);
 			v = kv_load_elem(kv_type, row, d);
@@ -151,6 +153,12 @@ inline void gqa_attention_paged_flash_impl(device const float         *q,
 	/* Last query position of the tile; KV blocks 0 .. q_max >> 4 are the only visible ones. */
 	const uint q_max = p.pos_base + min(q0 + FA_BR, p.n_items) - 1u;
 	const uint n_blk = (q_max >> 4) + 1u;
+
+	/* Sliding window: the tile's first query sees positions >= q_min + 1 - W; earlier blocks are skipped. */
+	const uint q_min        = p.pos_base + q0;
+	const uint tile_min_pos = (p.sliding_window > 0u && q_min + 1u > p.sliding_window)
+					  ? (q_min + 1u - p.sliding_window) : 0u;
+	const uint b_first      = tile_min_pos >> 4;
 
 	device const uint *bt = block_tables + ulong(p.slot_id) * ulong(p.max_blocks_per_slot);
 
@@ -204,12 +212,14 @@ inline void gqa_attention_paged_flash_impl(device const float         *q,
 	const uint r  = sg * 8u + rr;
 	const uint qd = lane & 3u;
 
-	for (uint blk_idx = 0u; blk_idx < n_blk; blk_idx++) {
-		const uint phys     = bt[blk_idx];
+	for (uint blk_idx = b_first; blk_idx < n_blk; blk_idx++) {
+		const uint phys     = (p.ring_blocks > 0u)
+					      ? (p.slot_id * p.ring_blocks + (blk_idx % p.ring_blocks))
+					      : bt[blk_idx];
 		const uint kv_start = blk_idx << 4;
 
 		/* 1. K tile -> sh_KV (the barrier also publishes sh_Q / sh_m / sh_l on the first pass). */
-		flash_attn_stage_kv<D>(sh_KV, k_pool, phys, kvh, kv_start, q_max,
+		flash_attn_stage_kv<D>(sh_KV, k_pool, phys, kvh, kv_start, tile_min_pos, q_max,
 				       p.n_kv_heads, p.k_row_bytes, p.kv_type_k, tid);
 		threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -233,14 +243,19 @@ inline void gqa_attention_paged_flash_impl(device const float         *q,
 
 		/* 3. Exact FP32 online softmax over this simdgroup's 8 rows. */
 		float4 sv = tg.sh_S[r * 4u + qd] * p.scale;
-		/* Only blocks reaching past the tile's first query position need the causal mask. */
-		if (kv_start + (FA_BC - 1u) > p.pos_base + q0) {
+		/* Only blocks reaching past the tile's first query position need the causal mask; only blocks
+		 * touching the lower window edge of some query of the tile need the sliding-window mask. */
+		const bool need_swa = (p.sliding_window > 0u) && (q_max >= p.sliding_window) &&
+				      (kv_start <= q_max - p.sliding_window);
+		if ((kv_start + (FA_BC - 1u) > p.pos_base + q0) || need_swa) {
 			const uint q_pos = p.pos_base + q0 + r;
 			const uint kv_c  = kv_start + 4u * qd;
-			sv.x = (kv_c + 0u > q_pos) ? -INFINITY : sv.x;
-			sv.y = (kv_c + 1u > q_pos) ? -INFINITY : sv.y;
-			sv.z = (kv_c + 2u > q_pos) ? -INFINITY : sv.z;
-			sv.w = (kv_c + 3u > q_pos) ? -INFINITY : sv.w;
+			const bool swa   = (p.sliding_window > 0u) && (q_pos >= p.sliding_window);
+			const uint lo    = swa ? (q_pos - p.sliding_window) : 0u;
+			sv.x = (kv_c + 0u > q_pos || (swa && kv_c + 0u <= lo)) ? -INFINITY : sv.x;
+			sv.y = (kv_c + 1u > q_pos || (swa && kv_c + 1u <= lo)) ? -INFINITY : sv.y;
+			sv.z = (kv_c + 2u > q_pos || (swa && kv_c + 2u <= lo)) ? -INFINITY : sv.z;
+			sv.w = (kv_c + 3u > q_pos || (swa && kv_c + 3u <= lo)) ? -INFINITY : sv.w;
 		}
 
 		float mx = max(max(sv.x, sv.y), max(sv.z, sv.w));
@@ -291,7 +306,7 @@ inline void gqa_attention_paged_flash_impl(device const float         *q,
 
 		/* 5. V tile -> sh_KV. Every simdgroup must be done reading K before it is overwritten. */
 		threadgroup_barrier(mem_flags::mem_threadgroup);
-		flash_attn_stage_kv<D>(sh_KV, v_pool, phys, kvh, kv_start, q_max,
+		flash_attn_stage_kv<D>(sh_KV, v_pool, phys, kvh, kv_start, tile_min_pos, q_max,
 				       p.n_kv_heads, p.v_row_bytes, p.kv_type_v, tid);
 		threadgroup_barrier(mem_flags::mem_threadgroup);
 
