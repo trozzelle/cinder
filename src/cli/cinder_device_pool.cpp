@@ -96,11 +96,20 @@ const char *device_names(bool metal, bool hip)
 }
 
 /* The planner input for one model: pinned reservations are locked so placement works around them. */
-FitRequest make_fit_request(const RouterModelConfig &m, AutoPolicy router_policy, uint64_t locked_metal,
-			    uint64_t locked_hip)
+FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp, AutoPolicy router_policy,
+			    uint64_t locked_metal, uint64_t locked_hip)
 {
 	FitRequest r;
-	r.policy                = m.auto_policy.value_or(router_policy);
+	AutoPolicy eff_policy = router_policy;
+	if (m.auto_policy.has_value()) {
+		eff_policy = *m.auto_policy;
+	} else if (m.mode_auto) {
+		const bool is_aux_role = (m.role == RouterModelRole::Embed || m.role == RouterModelRole::Rerank) ||
+					 (m.role == RouterModelRole::Auto && fp.task != ModelTask::Generation);
+		if (is_aux_role)
+			eff_policy = AutoPolicy::MetalFirst;
+	}
+	r.policy                = eff_policy;
 	r.mode_explicit         = !m.mode_auto;
 	r.explicit_mode         = m.mode;
 	r.requested_context_len = m.context_len;
@@ -295,7 +304,7 @@ FitRequest DevicePoolManager::make_fit_request_locked(const Slot &slot) const
 	uint64_t pinned_metal = 0u;
 	uint64_t pinned_hip   = 0u;
 	pinned_locked(pinned_metal, pinned_hip);
-	return make_fit_request(slot.cfg, policy_, pinned_metal, pinned_hip);
+	return make_fit_request(slot.cfg, slot.footprint, policy_, pinned_metal, pinned_hip);
 }
 
 uint32_t DevicePoolManager::idle_ttl_locked(const Slot &slot) const
@@ -456,7 +465,7 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 		if (irc != 0)
 			return fail(irc, "cannot inspect pinned model '" + m->id + "': " + ierr);
 
-		const FitRequest req  = make_fit_request(*m, cfg.auto_policy, locked_metal, locked_hip);
+		const FitRequest req  = make_fit_request(*m, fp, cfg.auto_policy, locked_metal, locked_hip);
 		const FitPlan    plan = plan_model_fit(fp, hw, req);
 		if (plan.fits) {
 			locked_metal += plan.metal_bytes;
@@ -466,7 +475,7 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 		}
 
 		/* Would it fit alone? That separates "too big for this machine" from "pins collide". */
-		const FitPlan alone = plan_model_fit(fp, hw, make_fit_request(*m, cfg.auto_policy, 0u, 0u));
+		const FitPlan alone = plan_model_fit(fp, hw, make_fit_request(*m, fp, cfg.auto_policy, 0u, 0u));
 		if (!alone.fits) {
 			return fail(-ENOMEM, "pinned model '" + m->id + "' cannot be placed on this hardware: " + alone.reason);
 		}

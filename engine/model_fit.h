@@ -105,6 +105,8 @@ struct FitRequest {
 
 struct ModelFootprint {
 	ArchKind              arch                     = ArchKind::Llama;
+	ModelTask             task                     = ModelTask::Generation;
+	bool                  bidirectional            = false;
 	std::string           weight_format_label;
 	bool                  is_moe                   = false;
 	uint32_t              n_layers                 = 0u;
