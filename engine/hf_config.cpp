@@ -1086,6 +1086,7 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 				get_f32_any(rs, nullptr, "high_freq_factor", out_cfg.rope_scaling.high_freq_factor);
 				get_f32_any(rs, nullptr, "beta_fast", out_cfg.rope_scaling.beta_fast);
 				get_f32_any(rs, nullptr, "beta_slow", out_cfg.rope_scaling.beta_slow);
+				out_cfg.rope_scaling.mscale = 0.0f;
 				get_f32_any(rs, nullptr, "mscale", out_cfg.rope_scaling.mscale);
 				get_f32_any(rs, nullptr, "mscale_all_dim", out_cfg.rope_scaling.mscale_all_dim);
 				get_f32_any(rs, nullptr, "attention_factor", out_cfg.rope_scaling.attention_factor);

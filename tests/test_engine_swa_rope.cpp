@@ -153,11 +153,16 @@ void test_rope_math_oracle()
 	p_yarn.mscale_all_dim   = 1.0f;
 	CHECK(compute_rope_inv_freq(64u, 150000.0f, p_yarn, inv, mscale) == 0, "YaRN mscale_all_dim succeeds");
 	CHECK(std::fabs(mscale - 1.0f) < 1e-6f, "YaRN mscale == mscale_all_dim -> 1.0");
-	/* Explicit mscale=0 with mscale_all_dim>0 matches HF truthy guard -> 1.0 (not < 1.0) */
+	/* Explicit mscale=0 with mscale_all_dim>0 matches HF truthy guard -> get_mscale(factor, 1.0) */
 	p_yarn.mscale         = 0.0f;
 	p_yarn.mscale_all_dim = 1.0f;
 	CHECK(compute_rope_inv_freq(64u, 150000.0f, p_yarn, inv, mscale) == 0, "YaRN mscale=0 mscale_all_dim=1 succeeds");
-	CHECK(std::fabs(mscale - 1.0f) < 1e-6f, "YaRN explicit mscale=0 -> 1.0");
+	CHECK(std::fabs(mscale - exp_ms) < 1e-6f, "YaRN fallback uses get_mscale(factor, 1.0)");
+	/* Non-1 mscale without mscale_all_dim also falls back to get_mscale(factor, 1.0) */
+	p_yarn.mscale         = 2.0f;
+	p_yarn.mscale_all_dim = 0.0f;
+	CHECK(compute_rope_inv_freq(64u, 150000.0f, p_yarn, inv, mscale) == 0, "YaRN mscale=2 mscale_all_dim=0 succeeds");
+	CHECK(std::fabs(mscale - exp_ms) < 1e-6f, "YaRN mscale without mscale_all_dim uses get_mscale(factor, 1.0)");
 }
 
 void test_model_config_swa_helpers()

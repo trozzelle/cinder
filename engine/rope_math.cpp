@@ -136,7 +136,7 @@ int compute_rope_inv_freq(uint32_t rotary_dim,
 			const float den = rope_yarn_get_mscale(scaling.factor, scaling.mscale_all_dim);
 			mscale_out      = (den > 0.0f) ? (num / den) : 1.0f;
 		} else {
-			mscale_out = rope_yarn_get_mscale(scaling.factor, scaling.mscale);
+			mscale_out = rope_yarn_get_mscale(scaling.factor, 1.0f);
 		}
 		return 0;
 	}
