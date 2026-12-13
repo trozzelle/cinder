@@ -24,6 +24,7 @@
 #include "quant_format.h"
 #include "rope_math.h"
 #include "scope_types.h"
+#include "vision_preprocess.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -53,6 +54,21 @@ inline float silu_f32(float x)
 inline float sigmoid_f32(float x)
 {
 	return 1.0f / (1.0f + std::expf(-x));
+}
+
+inline float gelu_tanh_f32(float x)
+{
+	constexpr float kSqrt2OverPi = 0.7978845608028654f;
+	constexpr float kCoeff = 0.044715f;
+	return 0.5f * x * (1.0f + std::tanh(kSqrt2OverPi * (x + kCoeff * x * x * x)));
+}
+
+inline void apply_logit_softcap(float *data, size_t count, float cap)
+{
+	if (cap <= 0.0f)
+		return;
+	for (size_t i = 0; i < count; i++)
+		data[i] = cap * std::tanh(data[i] / cap);
 }
 
 inline TensorView expert_slice_2d(const TensorView &t3d,
@@ -103,6 +119,7 @@ struct CpuLayerWeights {
 	std::vector<float> ffn_norm_b;
 	std::vector<float> ffn_post_norm_w;
 	std::vector<float> ffn_post_norm_b;
+
 	/* mHC weights (when uses_mhc) */
 	CpuHcBlock hc_attn;
 	CpuHcBlock hc_ffn;
@@ -129,8 +146,8 @@ struct CpuLayerWeights {
 	std::vector<float> attn_output_bias;
 	std::vector<float> attn_q_norm_w;
 	std::vector<float> attn_k_norm_w;
-	bool               has_fused_qkv = false;
-	TensorView         attn_qkv_full; /* fused QKV for FullAttention (ModernBERT) */
+	bool has_fused_qkv = false;
+	TensorView attn_qkv_full; /* fused QKV for FullAttention (ModernBERT) */
 	std::vector<float> attn_qkv_bias;
 	bool               has_output_gate = false;
 
@@ -187,11 +204,11 @@ struct CpuLayerWeights {
 	std::vector<float> dsa_ape;      /* [kpool][head_dim] */
 
 	/* Dense FFN (SwiGLU, 2-matrix GELU, or fused GeGLU) */
-	bool               has_fused_gate_up = false;
-	TensorView         ffn_gate;
-	TensorView         ffn_up;
-	TensorView         ffn_gate_up;
-	TensorView         ffn_down;
+	bool has_fused_gate_up = false;
+	TensorView ffn_gate;
+	TensorView ffn_up;
+	TensorView ffn_gate_up;
+	TensorView ffn_down;
 	std::vector<float> ffn_gate_up_bias;
 	std::vector<float> ffn_up_bias;
 	std::vector<float> ffn_down_bias;
@@ -218,8 +235,8 @@ struct CpuPagedKvLayer {
 	/* Head-major paged KV pools: [num_blocks, n_kv_heads, kKvBlockSize, row_bytes] */
 	std::vector<uint8_t> k_pool;
 	std::vector<uint8_t> v_pool;
-	uint32_t             sliding_window = 0u;
-	uint32_t             ring_blocks    = 0u;
+	uint32_t sliding_window = 0u;
+	uint32_t ring_blocks = 0u;
 };
 
 struct CpuLayerState {
@@ -318,30 +335,34 @@ public:
 			}
 			token_embd_ = *emb;
 			if (manifest.position_embd) {
-				const TensorView *pe = materialize_view(store, manifest.position_embd);
+				const TensorView *pe =
+					materialize_view(store, manifest.position_embd);
 				if (!pe) {
 					rc = -EIO;
 					goto fail;
 				}
-				position_embd_     = *pe;
+				position_embd_ = *pe;
 				has_position_embd_ = true;
 			}
 			if (manifest.token_type_embd) {
-				const TensorView *te = materialize_view(store, manifest.token_type_embd);
+				const TensorView *te =
+					materialize_view(store, manifest.token_type_embd);
 				if (!te) {
 					rc = -EIO;
 					goto fail;
 				}
-				token_type_embd_     = *te;
+				token_type_embd_ = *te;
 				has_token_type_embd_ = true;
 			}
 			if (manifest.token_embd_norm) {
-				rc = load_f32_vec(store, manifest.token_embd_norm, token_embd_norm_w_);
+				rc = load_f32_vec(store, manifest.token_embd_norm,
+				                  token_embd_norm_w_);
 				if (rc != 0)
 					goto fail;
 			}
 			if (manifest.token_embd_norm_bias) {
-				rc = load_f32_vec(store, manifest.token_embd_norm_bias, token_embd_norm_b_);
+				rc = load_f32_vec(store, manifest.token_embd_norm_bias,
+				                  token_embd_norm_b_);
 				if (rc != 0)
 					goto fail;
 			}
@@ -358,7 +379,8 @@ public:
 				if (rc != 0)
 					goto fail;
 				if (manifest.output_norm_bias) {
-					rc = load_f32_vec(store, manifest.output_norm_bias, output_norm_b_);
+					rc = load_f32_vec(store, manifest.output_norm_bias,
+					                  output_norm_b_);
 					if (rc != 0)
 						goto fail;
 				}
@@ -370,7 +392,7 @@ public:
 					rc = -EIO;
 					goto fail;
 				}
-				lm_head_     = *head;
+				lm_head_ = *head;
 				has_lm_head_ = true;
 			}
 		}
@@ -391,21 +413,28 @@ public:
 		if (cfg_.uses_mla())
 			mla_rope_inv_freq(cfg_.mla, cfg_.rope_theta, mla_inv_freq_);
 		else if (!cfg_.is_inkling2() && cfg_.encoder.use_rope) {
-			const uint32_t rdim = (cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
+			const uint32_t rdim =
+				(cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
 			if (rdim >= 2u) {
 				rc = compute_rope_inv_freq(rdim, cfg_.rope_theta, cfg_.rope_scaling,
-							   rope_inv_freq_, rope_mscale_);
+				                           rope_inv_freq_, rope_mscale_);
 				if (rc != 0)
 					goto fail;
 				if (cfg_.rope_theta_local > 0.0f) {
 					float local_ms = 1.0f;
 					rc = compute_rope_inv_freq(rdim, cfg_.rope_theta_local,
-								   RopeScalingParams{},
-								   rope_inv_freq_local_, local_ms);
+					                           RopeScalingParams{},
+					                           rope_inv_freq_local_, local_ms);
 					if (rc != 0)
 						goto fail;
 				}
 			}
+		}
+
+		mrope_axis_lut_.clear();
+		if (cfg_.has_mrope()) {
+			const uint32_t mrdim = (cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
+			vision_build_mrope_axis_lut(cfg_.mrope, mrdim, mrope_axis_lut_);
 		}
 
 		{
@@ -423,7 +452,7 @@ public:
 			geom.mtp_dsa_idx_dim  = (has_mtp_ && cfg_.is_glm5()) ? cfg_.glm5.dsa.head_dim : 0u;
 			geom.has_ple          = cfg_.has_ple();
 			geom.supports_swa_ring = true;
-			geom.bidirectional    = cfg_.is_bidirectional();
+			geom.bidirectional = cfg_.is_bidirectional();
 			if (!experts_only_) {
 				const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
 								 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
@@ -440,10 +469,11 @@ public:
 				for (size_t i = 0u; i < layers_.size(); i++) {
 					const auto &lw = layers_[i];
 					StateLayerDesc ld{};
-					ld.kind           = lw.kind;
-					ld.has_qsa        = (lw.has_qsa && lw.qsa_kpool > 0u);
-					ld.qsa_kpool      = lw.qsa_kpool;
-					ld.sliding_window = cfg_.layer_sliding_window(layer_start_ + static_cast<uint32_t>(i));
+					ld.kind = lw.kind;
+					ld.has_qsa = (lw.has_qsa && lw.qsa_kpool > 0u);
+					ld.qsa_kpool = lw.qsa_kpool;
+					ld.sliding_window = cfg_.layer_sliding_window(
+						layer_start_ + static_cast<uint32_t>(i));
 					if (lw.kind == LayerKind::LinearAttention) {
 						ld.conv_bytes = conv_b;
 						ld.s_elems    = s_b / sizeof(float);
@@ -677,9 +707,8 @@ public:
 		return embed_tokens_with_types(token_ids, nullptr, n_tokens);
 	}
 
-	int embed_tokens_with_types(const int32_t *token_ids,
-				    const int32_t *token_type_ids,
-				    uint32_t n_tokens) override
+	int embed_tokens_with_types(const int32_t *token_ids, const int32_t *token_type_ids,
+	                            uint32_t n_tokens) override
 	{
 		if (!has_embed_ || !token_ids || n_tokens == 0u)
 			return -EINVAL;
@@ -689,10 +718,13 @@ public:
 		const size_t res_dim = cfg_.residual_dim();
 		const WeightBundle emb_b = weight_bundle_from_tensor_view(token_embd_);
 		const WeightBundle pos_b = has_position_embd_
-			? weight_bundle_from_tensor_view(position_embd_) : WeightBundle{};
-		const WeightBundle typ_b = has_token_type_embd_
-			? weight_bundle_from_tensor_view(token_type_embd_) : WeightBundle{};
-		const float emb_scale = cfg_.encoder.embed_scale;
+		                                   ? weight_bundle_from_tensor_view(position_embd_)
+		                                   : WeightBundle{};
+		const WeightBundle typ_b =
+			has_token_type_embd_ ? weight_bundle_from_tensor_view(token_type_embd_)
+					     : WeightBundle{};
+		const float emb_scale =
+			cfg_.is_bidirectional() ? cfg_.encoder.embed_scale : cfg_.embed_scale;
 		std::vector<float> row_tmp;
 		if (has_position_embd_ || has_token_type_embd_)
 			row_tmp.resize(d);
@@ -711,7 +743,8 @@ public:
 					dst0[i] *= emb_scale;
 			}
 			if (has_position_embd_) {
-				const uint64_t pos_idx = static_cast<uint64_t>(cfg_.encoder.pos_embd_offset) + t;
+				const uint64_t pos_idx =
+					static_cast<uint64_t>(cfg_.encoder.pos_embd_offset) + t;
 				if (pos_idx >= position_embd_.dims[1])
 					return -EINVAL;
 				dequant_weight_row(pos_b, pos_idx, d, row_tmp.data());
@@ -720,21 +753,96 @@ public:
 			}
 			if (has_token_type_embd_) {
 				const int32_t tid = token_type_ids ? token_type_ids[t] : 0;
-				if (tid < 0 || static_cast<uint64_t>(tid) >= token_type_embd_.dims[1])
+				if (tid < 0 ||
+				    static_cast<uint64_t>(tid) >= token_type_embd_.dims[1])
 					return -EINVAL;
-				dequant_weight_row(typ_b, static_cast<uint64_t>(tid), d, row_tmp.data());
+				dequant_weight_row(typ_b, static_cast<uint64_t>(tid), d,
+				                   row_tmp.data());
 				for (size_t i = 0; i < d; i++)
 					dst0[i] += row_tmp[i];
 			}
 			if (!token_embd_norm_w_.empty()) {
 				layernorm_vec(dst0, token_embd_norm_w_.data(),
-					      token_embd_norm_b_.empty() ? nullptr : token_embd_norm_b_.data(),
-					      dst0, static_cast<uint32_t>(d), cfg_.rms_eps);
+				              token_embd_norm_b_.empty()
+				                      ? nullptr
+				                      : token_embd_norm_b_.data(),
+				              dst0, static_cast<uint32_t>(d), cfg_.rms_eps);
 			}
 			for (size_t c = 1; c < hc; c++)
 				std::memcpy(dst0 + c * d, dst0, d * sizeof(float));
 		}
 		return 0;
+	}
+
+	int inject_token_embeddings(uint32_t n_tokens,
+				    const uint32_t *row_indices,
+				    const float *embeddings,
+				    uint32_t n_rows) override
+	{
+		if (n_rows == 0u)
+			return 0;
+		if (!has_embed_ || !row_indices || !embeddings || n_tokens == 0u)
+			return -EINVAL;
+		const size_t d       = cfg_.d_model;
+		const size_t hc      = cfg_.hc_mult;
+		const size_t res_dim = cfg_.residual_dim();
+		if (hidden_.size() < static_cast<size_t>(n_tokens) * res_dim)
+			return -EINVAL;
+		for (uint32_t i = 0u; i < n_rows; i++) {
+			if (row_indices[i] >= n_tokens)
+				return -EINVAL;
+		}
+		for (uint32_t i = 0u; i < n_rows; i++) {
+			float *dst = hidden_.data() + static_cast<size_t>(row_indices[i]) * res_dim;
+			const float *src = embeddings + static_cast<size_t>(i) * d;
+			for (size_t c = 0u; c < hc; c++)
+				std::memcpy(dst + c * d, src, d * sizeof(float));
+		}
+		return 0;
+	}
+
+	int set_deepstack_embeddings(uint32_t layer,
+				     uint32_t n_tokens,
+				     const uint32_t *row_indices,
+				     const float *embeddings,
+				     uint32_t n_rows) override
+	{
+		if (n_rows == 0u) {
+			pending_deepstack_.erase(layer);
+			return 0;
+		}
+		if (!has_embed_ || !row_indices || !embeddings || n_tokens == 0u)
+			return -EINVAL;
+		for (uint32_t i = 0u; i < n_rows; i++) {
+			if (row_indices[i] >= n_tokens)
+				return -EINVAL;
+		}
+		DeepStackEntry &e = pending_deepstack_[layer];
+		e.rows.assign(row_indices, row_indices + n_rows);
+		e.emb.assign(embeddings, embeddings + static_cast<size_t>(n_rows) * cfg_.d_model);
+		return 0;
+	}
+
+	int set_mrope_positions(const int32_t *pos_3d, uint32_t n_tokens) override
+	{
+		pending_mrope_pos_.clear();
+		if (n_tokens == 0u)
+			return 0;
+		if (!pos_3d || !cfg_.has_mrope() || mrope_axis_lut_.empty())
+			return -EINVAL;
+		pending_mrope_pos_.assign(pos_3d, pos_3d + static_cast<size_t>(n_tokens) * 3u);
+		return 0;
+	}
+
+	void set_slot_mrope_delta(uint32_t slot_id, int32_t delta) override
+	{
+		if (slot_id < slot_mrope_delta_.size())
+			slot_mrope_delta_[slot_id] = delta;
+	}
+
+	int32_t slot_mrope_delta(uint32_t slot_id) const override
+	{
+		return slot_id < slot_mrope_delta_.size() ? slot_mrope_delta_[slot_id] : 0;
 	}
 
 	int run_layer_range_slot(uint32_t layer_start,
@@ -743,6 +851,18 @@ public:
 				 uint32_t pos,
 				 uint32_t n_tokens) override
 	{
+		/* Transient multimodal inputs only apply to this chunk. */
+		struct PendingGuard {
+			CpuRefBackend *self;
+			~PendingGuard()
+			{
+				self->pending_mrope_pos_.clear();
+				self->pending_deepstack_.clear();
+			}
+		} pending_guard{this};
+		if (!pending_mrope_pos_.empty() &&
+		    pending_mrope_pos_.size() != static_cast<size_t>(n_tokens) * 3u)
+			return -EINVAL;
 		if (experts_only_ || slot_id >= slot_states_.size())
 			return -EINVAL;
 		if (layer_start < layer_start_ || layer_end > layer_end_ ||
@@ -768,7 +888,8 @@ public:
 			return 0;
 		}
 
-		if (int swa_rc = validate_swa_ring_chunk(layer_start, layer_end, n_tokens); swa_rc != 0)
+		if (int swa_rc = validate_swa_ring_chunk(layer_start, layer_end, n_tokens);
+		    swa_rc != 0)
 			return swa_rc;
 
 		if (range_has_full_attn(layer_start, layer_end)) {
@@ -806,6 +927,21 @@ public:
 				return rc;
 			run_layer_post_attn_and_ffn(l, layers_[idx], n_tokens, /*batched=*/false,
 						    x_norm, block_out, inject);
+			if (!pending_deepstack_.empty()) {
+				auto ds = pending_deepstack_.find(l);
+				if (ds != pending_deepstack_.end()) {
+					const DeepStackEntry &e = ds->second;
+					for (size_t r = 0u; r < e.rows.size(); r++) {
+						if (e.rows[r] >= n_tokens)
+							continue;
+						float *dst = hidden_.data() + static_cast<size_t>(e.rows[r]) * res_dim;
+						const float *src = e.emb.data() + r * d;
+						for (uint32_t c = 0u; c < cfg_.hc_mult; c++)
+							for (uint32_t i = 0u; i < d; i++)
+								dst[static_cast<size_t>(c) * d + i] += src[i];
+					}
+				}
+			}
 			scope_apply_steering(l, pos, nullptr, n_tokens, /*batched=*/false);
 			if (tap_capture && !cfg_.has_mhc())
 				tap_stage_capture(l, n_tokens);
@@ -826,6 +962,8 @@ public:
 				    const BatchItem *items,
 				    uint32_t n_items) override
 	{
+		pending_mrope_pos_.clear();
+		pending_deepstack_.clear();
 		if (n_items == 0u)
 			return 0;
 		if (experts_only_ || slot_states_.empty())
@@ -928,6 +1066,8 @@ public:
 		}
 
 		matmul(normed.data(), out_tokens, lm_head_, nullptr, logits_out);
+		apply_logit_softcap(logits_out, static_cast<size_t>(out_tokens) * cfg_.vocab_size,
+		                    cfg_.final_logit_softcap);
 		return 0;
 	}
 
@@ -947,11 +1087,11 @@ public:
 			run_hc_mix(hidden_.data(), output_hc_head_, n_tokens, out_hidden, nullptr);
 		} else if (output_norm_w_.empty()) {
 			std::memcpy(out_hidden, hidden_.data(),
-				    static_cast<size_t>(n_tokens) * d * sizeof(float));
+			            static_cast<size_t>(n_tokens) * d * sizeof(float));
 		} else if (cfg_.encoder.use_layer_norm) {
 			layernorm_rows(hidden_.data(), output_norm_w_.data(),
-				       output_norm_b_.empty() ? nullptr : output_norm_b_.data(),
-				       out_hidden, n_tokens, d, cfg_.rms_eps);
+			               output_norm_b_.empty() ? nullptr : output_norm_b_.data(),
+			               out_hidden, n_tokens, d, cfg_.rms_eps);
 		} else {
 			rmsnorm_rows(hidden_.data(), output_norm_w_.data(), out_hidden, n_tokens, d, cfg_.rms_eps);
 		}
@@ -1034,6 +1174,8 @@ public:
 		rmsnorm_rows(d_model_rows, output_norm_w_.data(), normed.data(),
 			     n_rows, d, cfg_.rms_eps);
 		matmul(normed.data(), n_rows, lm_head_, nullptr, logits_out);
+		apply_logit_softcap(logits_out, static_cast<size_t>(n_rows) * cfg_.vocab_size,
+		                    cfg_.final_logit_softcap);
 		return 0;
 	}
 
@@ -1423,26 +1565,20 @@ public:
 		return state_coord_.layer_state_bytes(cfg_, layer, n_tokens);
 	}
 
-	int export_layer_state_slot(uint32_t slot_id,
-				    uint32_t layer,
-				    uint32_t pos_start,
-				    uint32_t n_tokens,
-				    macrdna_metal_buf_t *shared,
-				    size_t byte_offset) override
+	int export_layer_state_slot(uint32_t slot_id, uint32_t layer, uint32_t pos_start,
+	                            uint32_t n_tokens, macrdna_metal_buf_t *shared,
+	                            size_t byte_offset) override
 	{
-		return state_coord_.transfer_layer_state(
-			cfg_, slot_id, layer, pos_start, n_tokens, shared, byte_offset, true, *this);
+		return state_coord_.transfer_layer_state(cfg_, slot_id, layer, pos_start, n_tokens,
+		                                         shared, byte_offset, true, *this);
 	}
 
-	int import_layer_state_slot(uint32_t slot_id,
-				    uint32_t layer,
-				    uint32_t pos_start,
-				    uint32_t n_tokens,
-				    macrdna_metal_buf_t *shared,
-				    size_t byte_offset) override
+	int import_layer_state_slot(uint32_t slot_id, uint32_t layer, uint32_t pos_start,
+	                            uint32_t n_tokens, macrdna_metal_buf_t *shared,
+	                            size_t byte_offset) override
 	{
-		return state_coord_.transfer_layer_state(
-			cfg_, slot_id, layer, pos_start, n_tokens, shared, byte_offset, false, *this);
+		return state_coord_.transfer_layer_state(cfg_, slot_id, layer, pos_start, n_tokens,
+		                                         shared, byte_offset, false, *this);
 	}
 
 	int capture_state_snapshot_slot(uint32_t slot_id,
@@ -1450,7 +1586,10 @@ public:
 					uint32_t mtp_seq_len,
 					StateSnapshot &out) override
 	{
-		return state_coord_.capture_state_snapshot_slot(slot_id, seq_len, mtp_seq_len, out, *this);
+		const int rc = state_coord_.capture_state_snapshot_slot(slot_id, seq_len, mtp_seq_len, out, *this);
+		if (rc == 0)
+			out.mrope_delta = slot_mrope_delta(slot_id);
+		return rc;
 	}
 
 	int restore_state_snapshot_slot(uint32_t slot_id,
@@ -1458,17 +1597,22 @@ public:
 					uint32_t restore_seq_len = 0u,
 					uint32_t skip_kv_blocks = 0u) override
 	{
-		return state_coord_.restore_state_snapshot_slot(
+		const int rc = state_coord_.restore_state_snapshot_slot(
 			slot_id, snap, restore_seq_len, skip_kv_blocks, *this);
+		if (rc == 0)
+			set_slot_mrope_delta(slot_id, snap.mrope_delta);
+		return rc;
 	}
 
-	int restore_state_snapshot_prefix_slot(uint32_t slot_id,
-					       const StateSnapshot &snap,
-					       uint32_t restore_seq_len = 0u,
-					       uint32_t skip_kv_blocks = 0u) override
+	int restore_state_snapshot_prefix_slot(uint32_t slot_id, const StateSnapshot &snap,
+	                                       uint32_t restore_seq_len = 0u,
+	                                       uint32_t skip_kv_blocks = 0u) override
 	{
-		return state_coord_.restore_state_snapshot_prefix_slot(
+		const int rc = state_coord_.restore_state_snapshot_prefix_slot(
 			slot_id, snap, restore_seq_len, skip_kv_blocks, *this);
+		if (rc == 0)
+			set_slot_mrope_delta(slot_id, snap.mrope_delta);
+		return rc;
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -1492,6 +1636,12 @@ public:
 		split_layer_    = 0xFFFFFFFFu;
 		split_n_tokens_ = 0u;
 		split_local_out_.clear();
+		if (!pending_mrope_pos_.empty() &&
+		    pending_mrope_pos_.size() != static_cast<size_t>(n_tokens) * 3u) {
+			pending_mrope_pos_.clear();
+			pending_deepstack_.clear();
+			return -EINVAL;
+		}
 		if (experts_only_ || !shared || !out_remote_active || n_tokens == 0u ||
 		    slot_id >= slot_states_.size())
 			return -EINVAL;
@@ -1571,6 +1721,9 @@ public:
 	{
 		if (out_remote_active)
 			*out_remote_active = 0u;
+		/* Multimodal inputs are single-slot only; never leak them into a batched step. */
+		pending_mrope_pos_.clear();
+		pending_deepstack_.clear();
 		if (n_items == 0u)
 			return 0;
 		split_layer_    = 0xFFFFFFFFu;
@@ -1714,6 +1867,26 @@ public:
 		} else {
 			for (size_t i = 0; i < n_elems; i++)
 				hidden_[i] += split_local_out_[i];
+		}
+		if (!pending_deepstack_.empty()) {
+			auto ds = pending_deepstack_.find(layer);
+			if (ds != pending_deepstack_.end()) {
+				const uint32_t res_dim = cfg_.residual_dim();
+				const DeepStackEntry &e = ds->second;
+				for (size_t r = 0u; r < e.rows.size(); r++) {
+					if (e.rows[r] >= n_tokens)
+						continue;
+					float *dst = hidden_.data() + static_cast<size_t>(e.rows[r]) * res_dim;
+					const float *src = e.emb.data() + r * d;
+					for (uint32_t c = 0u; c < cfg_.hc_mult; c++)
+						for (uint32_t i = 0u; i < d; i++)
+							dst[static_cast<size_t>(c) * d + i] += src[i];
+				}
+			}
+		}
+		if (layer + 1u >= layer_end_) {
+			pending_mrope_pos_.clear();
+			pending_deepstack_.clear();
 		}
 		scope_apply_steering(layer, split_pos_,
 				     split_batched_ ? split_batch_items_.data() : nullptr,
@@ -2203,18 +2376,21 @@ private:
 				if (!layer_kind_has_kv(layers_[idx].kind))
 					continue;
 				const uint32_t rblks = (idx < plan.layer_swa_ring_blocks.size())
-							       ? plan.layer_swa_ring_blocks[idx]
-							       : 0u;
+				                               ? plan.layer_swa_ring_blocks[idx]
+				                               : 0u;
 				if (rblks > 0u) {
-					paged_kv_layers_[idx].k_pool.assign(plan.layer_swa_k_bytes[idx], 0u);
-					paged_kv_layers_[idx].v_pool.assign(plan.layer_swa_v_bytes[idx], 0u);
-					paged_kv_layers_[idx].ring_blocks    = rblks;
-					paged_kv_layers_[idx].sliding_window = cfg_.layer_sliding_window(
-						layer_start_ + static_cast<uint32_t>(idx));
+					paged_kv_layers_[idx].k_pool.assign(
+						plan.layer_swa_k_bytes[idx], 0u);
+					paged_kv_layers_[idx].v_pool.assign(
+						plan.layer_swa_v_bytes[idx], 0u);
+					paged_kv_layers_[idx].ring_blocks = rblks;
+					paged_kv_layers_[idx].sliding_window =
+						cfg_.layer_sliding_window(
+							layer_start_ + static_cast<uint32_t>(idx));
 				} else if (plan.has_paged_kv) {
 					paged_kv_layers_[idx].k_pool.assign(plan.k_pool_bytes, 0u);
 					paged_kv_layers_[idx].v_pool.assign(plan.v_pool_bytes, 0u);
-					paged_kv_layers_[idx].ring_blocks    = 0u;
+					paged_kv_layers_[idx].ring_blocks = 0u;
 					paged_kv_layers_[idx].sliding_window = 0u;
 				}
 			}
@@ -2224,6 +2400,7 @@ private:
 		slot_states_.resize(plan.max_slots);
 		slot_ple_tok_hist_.clear();
 		slot_ple_tok_hist_.resize(plan.max_slots);
+		slot_mrope_delta_.assign(plan.max_slots, 0);
 
 		const int32_t fill_tok = ple_fill_token();
 		for (uint32_t s = 0u; s < plan.max_slots; s++) {
@@ -2251,6 +2428,7 @@ private:
 	{
 		if (slot_id >= slot_states_.size())
 			return;
+		slot_mrope_delta_[slot_id] = 0;
 		if (!slot_ple_tok_hist_[slot_id].empty()) {
 			std::fill(slot_ple_tok_hist_[slot_id].begin(),
 				  slot_ple_tok_hist_[slot_id].end(), ple_fill_token());
@@ -2379,13 +2557,15 @@ private:
 			return false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const size_t idx = l - layer_start_;
-			if (layer_kind_has_kv(layers_[idx].kind) && state_coord_.layer_swa_ring_blocks(idx) == 0u)
+			if (layer_kind_has_kv(layers_[idx].kind) &&
+			    state_coord_.layer_swa_ring_blocks(idx) == 0u)
 				return true;
 		}
 		return false;
 	}
 
-	int validate_swa_ring_chunk(uint32_t layer_start, uint32_t layer_end, uint32_t n_tokens) const
+	int validate_swa_ring_chunk(uint32_t layer_start, uint32_t layer_end,
+	                            uint32_t n_tokens) const
 	{
 		if (!state_coord_.has_swa_ring() || n_tokens == 0u || max_seq_len_ == 0u)
 			return 0;
@@ -2395,9 +2575,11 @@ private:
 			if (idx >= paged_kv_layers_.size())
 				continue;
 			const auto &pk = paged_kv_layers_[idx];
-			if (pk.ring_blocks == 0u || pk.sliding_window == 0u || pk.ring_blocks >= max_blocks)
+			if (pk.ring_blocks == 0u || pk.sliding_window == 0u ||
+			    pk.ring_blocks >= max_blocks)
 				continue;
-			if (KvBlockPool::swa_ring_blocks_for(pk.sliding_window, max_seq_len_, n_tokens) > pk.ring_blocks)
+			if (KvBlockPool::swa_ring_blocks_for(pk.sliding_window, max_seq_len_,
+			                                     n_tokens) > pk.ring_blocks)
 				return -EINVAL;
 		}
 		return 0;
@@ -2535,6 +2717,10 @@ private:
 		if (lw.uses_mhc) {
 			layer_post(hidden_.data(), block_out.data(), inject.data(), n_tokens);
 		} else {
+			if (cfg_.has_post_norms && !lw.attn_post_norm_w.empty()) {
+				rmsnorm_rows(block_out.data(), lw.attn_post_norm_w.data(),
+				             block_out.data(), n_tokens, d, cfg_.rms_eps);
+			}
 			for (size_t i = 0; i < block_out.size(); i++)
 				hidden_[i] += block_out[i];
 		}
@@ -2562,6 +2748,10 @@ private:
 		if (lw.uses_mhc) {
 			layer_post(hidden_.data(), block_out.data(), inject.data(), n_tokens);
 		} else {
+			if (cfg_.has_post_norms && !lw.ffn_post_norm_w.empty()) {
+				rmsnorm_rows(block_out.data(), lw.ffn_post_norm_w.data(),
+				             block_out.data(), n_tokens, d, cfg_.rms_eps);
+			}
 			for (size_t i = 0; i < block_out.size(); i++)
 				hidden_[i] += block_out[i];
 		}
@@ -2678,14 +2868,14 @@ private:
 	void clear_weights()
 	{
 		clear_dflash2();
-		token_embd_      = TensorView{};
-		position_embd_   = TensorView{};
+		token_embd_ = TensorView{};
+		position_embd_ = TensorView{};
 		token_type_embd_ = TensorView{};
-		has_position_embd_   = false;
+		has_position_embd_ = false;
 		has_token_type_embd_ = false;
 		token_embd_norm_w_.clear();
 		token_embd_norm_b_.clear();
-		lm_head_     = TensorView{};
+		lm_head_ = TensorView{};
 		has_lm_head_ = false;
 		ple_table_.clear();
 		ple_table_shard_scratch_.clear();
@@ -2694,6 +2884,10 @@ private:
 		mla_inv_freq_.clear();
 		rope_inv_freq_.clear();
 		rope_inv_freq_local_.clear();
+		mrope_axis_lut_.clear();
+		slot_mrope_delta_.clear();
+		pending_mrope_pos_.clear();
+		pending_deepstack_.clear();
 		rope_mscale_ = 1.0f;
 		output_hc_head_ = CpuHcBlock{};
 		layers_.clear();
@@ -2774,12 +2968,8 @@ private:
 		}
 	}
 
-	static void layernorm_vec(const float *x,
-				  const float *w,
-				  const float *b,
-				  float *out,
-				  uint32_t n,
-				  float eps)
+	static void layernorm_vec(const float *x, const float *w, const float *b, float *out,
+	                          uint32_t n, float eps)
 	{
 		double mean = 0.0;
 		for (uint32_t i = 0; i < n; i++)
@@ -2802,17 +2992,12 @@ private:
 		}
 	}
 
-	static void layernorm_rows(const float *x,
-				   const float *w,
-				   const float *b,
-				   float *out,
-				   uint32_t n_tokens,
-				   uint32_t d,
-				   float eps)
+	static void layernorm_rows(const float *x, const float *w, const float *b, float *out,
+	                           uint32_t n_tokens, uint32_t d, float eps)
 	{
 		for (uint32_t t = 0; t < n_tokens; t++) {
 			layernorm_vec(x + static_cast<size_t>(t) * d, w, b,
-				      out + static_cast<size_t>(t) * d, d, eps);
+			              out + static_cast<size_t>(t) * d, d, eps);
 		}
 	}
 
@@ -2833,26 +3018,27 @@ private:
 
 	int run_bidir_layer_cpu(uint32_t layer_idx, uint32_t n_tokens)
 	{
-		const auto &lw  = layers_[layer_idx - layer_start_];
-		const uint32_t d    = cfg_.d_model;
-		const uint32_t H    = cfg_.n_heads;
-		const uint32_t KV   = cfg_.n_kv_heads;
-		const uint32_t HD   = cfg_.head_dim;
+		const auto &lw = layers_[layer_idx - layer_start_];
+		const uint32_t d = cfg_.d_model;
+		const uint32_t H = cfg_.n_heads;
+		const uint32_t KV = cfg_.n_kv_heads;
+		const uint32_t HD = cfg_.head_dim;
 		const uint32_t qdim = H * HD;
 		const uint32_t kvdim = KV * HD;
-		const uint32_t gqa  = H / KV;
-		const size_t n_d    = static_cast<size_t>(n_tokens) * d;
+		const uint32_t gqa = H / KV;
+		const size_t n_d = static_cast<size_t>(n_tokens) * d;
 
 		std::vector<float> x_norm(n_d);
 		const float *attn_in = hidden_.data();
 		if (!cfg_.encoder.post_norm && !lw.attn_norm_w.empty()) {
 			if (cfg_.encoder.use_layer_norm) {
 				layernorm_rows(hidden_.data(), lw.attn_norm_w.data(),
-					       lw.attn_norm_b.empty() ? nullptr : lw.attn_norm_b.data(),
-					       x_norm.data(), n_tokens, d, cfg_.rms_eps);
+				               lw.attn_norm_b.empty() ? nullptr
+				                                      : lw.attn_norm_b.data(),
+				               x_norm.data(), n_tokens, d, cfg_.rms_eps);
 			} else {
-				rmsnorm_rows(hidden_.data(), lw.attn_norm_w.data(),
-					     x_norm.data(), n_tokens, d, cfg_.rms_eps);
+				rmsnorm_rows(hidden_.data(), lw.attn_norm_w.data(), x_norm.data(),
+				             n_tokens, d, cfg_.rms_eps);
 			}
 			attn_in = x_norm.data();
 		}
@@ -2866,9 +3052,12 @@ private:
 			matmul(attn_in, n_tokens, lw.attn_qkv_full, &lw.attn_qkv_bias, qkv.data());
 			for (uint32_t t = 0u; t < n_tokens; t++) {
 				const float *src = qkv.data() + static_cast<size_t>(t) * qkv_dim;
-				std::memcpy(q.data() + static_cast<size_t>(t) * qdim,  src, qdim * sizeof(float));
-				std::memcpy(k.data() + static_cast<size_t>(t) * kvdim, src + qdim, kvdim * sizeof(float));
-				std::memcpy(v.data() + static_cast<size_t>(t) * kvdim, src + qdim + kvdim, kvdim * sizeof(float));
+				std::memcpy(q.data() + static_cast<size_t>(t) * qdim, src,
+				            qdim * sizeof(float));
+				std::memcpy(k.data() + static_cast<size_t>(t) * kvdim, src + qdim,
+				            kvdim * sizeof(float));
+				std::memcpy(v.data() + static_cast<size_t>(t) * kvdim,
+				            src + qdim + kvdim, kvdim * sizeof(float));
 			}
 		} else {
 			matmul(attn_in, n_tokens, lw.attn_q, &lw.attn_q_bias, q.data());
@@ -2879,46 +3068,54 @@ private:
 		if (!lw.attn_q_norm_w.empty()) {
 			for (uint32_t t = 0u; t < n_tokens; t++) {
 				for (uint32_t h = 0u; h < H; h++) {
-					float *qh = q.data() + (static_cast<size_t>(t) * H + h) * HD;
-					rmsnorm_vec(qh, lw.attn_q_norm_w.data(), qh, HD, cfg_.rms_eps);
+					float *qh =
+						q.data() + (static_cast<size_t>(t) * H + h) * HD;
+					rmsnorm_vec(qh, lw.attn_q_norm_w.data(), qh, HD,
+					            cfg_.rms_eps);
 				}
 			}
 		}
 		if (!lw.attn_k_norm_w.empty()) {
 			for (uint32_t t = 0u; t < n_tokens; t++) {
 				for (uint32_t h = 0u; h < KV; h++) {
-					float *kh = k.data() + (static_cast<size_t>(t) * KV + h) * HD;
-					rmsnorm_vec(kh, lw.attn_k_norm_w.data(), kh, HD, cfg_.rms_eps);
+					float *kh =
+						k.data() + (static_cast<size_t>(t) * KV + h) * HD;
+					rmsnorm_vec(kh, lw.attn_k_norm_w.data(), kh, HD,
+					            cfg_.rms_eps);
 				}
 			}
 		}
 		if (cfg_.encoder.use_rope) {
 			for (uint32_t t = 0u; t < n_tokens; t++) {
 				for (uint32_t h = 0u; h < H; h++)
-					apply_rope(q.data() + (static_cast<size_t>(t) * H + h) * HD, t, layer_idx);
+					apply_rope(q.data() + (static_cast<size_t>(t) * H + h) * HD,
+					           t, layer_idx);
 				for (uint32_t h = 0u; h < KV; h++)
-					apply_rope(k.data() + (static_cast<size_t>(t) * KV + h) * HD, t, layer_idx);
+					apply_rope(k.data() +
+					                   (static_cast<size_t>(t) * KV + h) * HD,
+					           t, layer_idx);
 			}
 		}
 
 		const float scale = (cfg_.encoder.attn_scale_override > 0.0f)
-					    ? cfg_.encoder.attn_scale_override
-					    : (1.0f / std::sqrtf(static_cast<float>(HD)));
+		                            ? cfg_.encoder.attn_scale_override
+		                            : (1.0f / std::sqrtf(static_cast<float>(HD)));
 		const uint32_t swa_r = encoder_swa_radius(cfg_, layer_idx);
 
 		std::vector<float> attn_out(static_cast<size_t>(n_tokens) * qdim, 0.0f);
 		std::vector<float> scores(n_tokens);
 		for (uint32_t qt = 0u; qt < n_tokens; qt++) {
 			const uint32_t k_start = (swa_r > 0u && qt > swa_r) ? (qt - swa_r) : 0u;
-			const uint32_t k_end   = (swa_r > 0u)
-							 ? std::min<uint32_t>(n_tokens - 1u, qt + swa_r)
-							 : (n_tokens - 1u);
+			const uint32_t k_end =
+				(swa_r > 0u) ? std::min<uint32_t>(n_tokens - 1u, qt + swa_r)
+					     : (n_tokens - 1u);
 			for (uint32_t h = 0u; h < H; h++) {
 				const uint32_t kvh = h / gqa;
 				const float *qh = q.data() + (static_cast<size_t>(qt) * H + h) * HD;
 				float max_s = -std::numeric_limits<float>::infinity();
 				for (uint32_t kt = k_start; kt <= k_end; kt++) {
-					const float *kh = k.data() + (static_cast<size_t>(kt) * KV + kvh) * HD;
+					const float *kh = k.data() +
+					                  (static_cast<size_t>(kt) * KV + kvh) * HD;
 					float dot = 0.0f;
 					for (uint32_t i = 0u; i < HD; i++)
 						dot += qh[i] * kh[i];
@@ -2933,11 +3130,13 @@ private:
 					sum_e += scores[kt];
 				}
 				const float inv_s = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
-				float *oh = attn_out.data() + (static_cast<size_t>(qt) * H + h) * HD;
+				float *oh =
+					attn_out.data() + (static_cast<size_t>(qt) * H + h) * HD;
 				std::fill(oh, oh + HD, 0.0f);
 				for (uint32_t kt = k_start; kt <= k_end; kt++) {
 					const float w = scores[kt] * inv_s;
-					const float *vh = v.data() + (static_cast<size_t>(kt) * KV + kvh) * HD;
+					const float *vh = v.data() +
+					                  (static_cast<size_t>(kt) * KV + kvh) * HD;
 					for (uint32_t i = 0u; i < HD; i++)
 						oh[i] += w * vh[i];
 				}
@@ -2945,16 +3144,18 @@ private:
 		}
 
 		std::vector<float> proj_out(n_d);
-		matmul(attn_out.data(), n_tokens, lw.attn_output, &lw.attn_output_bias, proj_out.data());
+		matmul(attn_out.data(), n_tokens, lw.attn_output, &lw.attn_output_bias,
+		       proj_out.data());
 		if (cfg_.encoder.post_norm) {
 			for (size_t i = 0u; i < n_d; i++)
 				hidden_[i] += proj_out[i];
 			layernorm_rows(hidden_.data(), lw.attn_post_norm_w.data(),
-				       lw.attn_post_norm_b.empty() ? nullptr : lw.attn_post_norm_b.data(),
-				       hidden_.data(), n_tokens, d, cfg_.rms_eps);
+			               lw.attn_post_norm_b.empty() ? nullptr
+			                                           : lw.attn_post_norm_b.data(),
+			               hidden_.data(), n_tokens, d, cfg_.rms_eps);
 		} else if (cfg_.encoder.has_post_sublayer_norm) {
-			rmsnorm_rows(proj_out.data(), lw.attn_post_norm_w.data(),
-				     proj_out.data(), n_tokens, d, cfg_.rms_eps);
+			rmsnorm_rows(proj_out.data(), lw.attn_post_norm_w.data(), proj_out.data(),
+			             n_tokens, d, cfg_.rms_eps);
 			for (size_t i = 0u; i < n_d; i++)
 				hidden_[i] += proj_out[i];
 		} else {
@@ -2967,11 +3168,12 @@ private:
 		if (!cfg_.encoder.post_norm && !lw.ffn_norm_w.empty()) {
 			if (cfg_.encoder.use_layer_norm) {
 				layernorm_rows(hidden_.data(), lw.ffn_norm_w.data(),
-					       lw.ffn_norm_b.empty() ? nullptr : lw.ffn_norm_b.data(),
-					       x_norm.data(), n_tokens, d, cfg_.rms_eps);
+				               lw.ffn_norm_b.empty() ? nullptr
+				                                     : lw.ffn_norm_b.data(),
+				               x_norm.data(), n_tokens, d, cfg_.rms_eps);
 			} else {
-				rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(),
-					     x_norm.data(), n_tokens, d, cfg_.rms_eps);
+				rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), x_norm.data(),
+				             n_tokens, d, cfg_.rms_eps);
 			}
 			ffn_in = x_norm.data();
 		}
@@ -2986,7 +3188,8 @@ private:
 				const float *u = g + d_ff;
 				float *dst = act.data() + static_cast<size_t>(t) * d_ff;
 				for (uint32_t j = 0u; j < d_ff; j++)
-					dst[j] = apply_encoder_ffn_act(cfg_.encoder.ffn_act, g[j]) * u[j];
+					dst[j] = apply_encoder_ffn_act(cfg_.encoder.ffn_act, g[j]) *
+					         u[j];
 			}
 		} else if (lw.ffn_gate.ndims == 0u) {
 			matmul(ffn_in, n_tokens, lw.ffn_up, &lw.ffn_up_bias, act.data());
@@ -2998,7 +3201,8 @@ private:
 			matmul(ffn_in, n_tokens, lw.ffn_gate, nullptr, gate.data());
 			matmul(ffn_in, n_tokens, lw.ffn_up, &lw.ffn_up_bias, up.data());
 			for (size_t i = 0u; i < act.size(); i++)
-				act[i] = apply_encoder_ffn_act(cfg_.encoder.ffn_act, gate[i]) * up[i];
+				act[i] = apply_encoder_ffn_act(cfg_.encoder.ffn_act, gate[i]) *
+				         up[i];
 		}
 
 		matmul(act.data(), n_tokens, lw.ffn_down, &lw.ffn_down_bias, proj_out.data());
@@ -3006,11 +3210,12 @@ private:
 			for (size_t i = 0u; i < n_d; i++)
 				hidden_[i] += proj_out[i];
 			layernorm_rows(hidden_.data(), lw.ffn_post_norm_w.data(),
-				       lw.ffn_post_norm_b.empty() ? nullptr : lw.ffn_post_norm_b.data(),
-				       hidden_.data(), n_tokens, d, cfg_.rms_eps);
+			               lw.ffn_post_norm_b.empty() ? nullptr
+			                                          : lw.ffn_post_norm_b.data(),
+			               hidden_.data(), n_tokens, d, cfg_.rms_eps);
 		} else if (cfg_.encoder.has_post_sublayer_norm) {
-			rmsnorm_rows(proj_out.data(), lw.ffn_post_norm_w.data(),
-				     proj_out.data(), n_tokens, d, cfg_.rms_eps);
+			rmsnorm_rows(proj_out.data(), lw.ffn_post_norm_w.data(), proj_out.data(),
+			             n_tokens, d, cfg_.rms_eps);
 			for (size_t i = 0u; i < n_d; i++)
 				hidden_[i] += proj_out[i];
 		} else {
@@ -3185,15 +3390,15 @@ private:
 		if (half == 0u)
 			return;
 		const bool use_local = (global_layer != 0xFFFFFFFFu) &&
-				       rope_uses_local_table(cfg_, global_layer) &&
-				       rope_inv_freq_local_.size() == half;
+		                       rope_uses_local_table(cfg_, global_layer) &&
+		                       rope_inv_freq_local_.size() == half;
 		const std::vector<float> &tbl = use_local ? rope_inv_freq_local_ : rope_inv_freq_;
 		if (tbl.size() == half) {
 			const float mscale = use_local ? 1.0f : rope_mscale_;
 			for (uint32_t i = 0u; i < half; i++) {
 				const float ang = static_cast<float>(pos) * tbl[i];
-				const float c   = std::cosf(ang) * mscale;
-				const float s   = std::sinf(ang) * mscale;
+				const float c = std::cosf(ang) * mscale;
+				const float s = std::sinf(ang) * mscale;
 				const uint32_t idx0 = cfg_.rope_neox ? i : (2u * i);
 				const uint32_t idx1 = cfg_.rope_neox ? (i + half) : (2u * i + 1u);
 				const float x0 = vec[idx0];
@@ -3204,6 +3409,53 @@ private:
 			return;
 		}
 		apply_rope_vec(vec, rdim, pos, cfg_.rope_theta, cfg_.rope_neox);
+	}
+
+	/* RoPE position for a token at KV index kv_pos; KV storage stays linear. */
+	uint32_t rope_position(uint32_t slot_id, uint32_t kv_pos) const
+	{
+		const int64_t delta = slot_id < slot_mrope_delta_.size() ? slot_mrope_delta_[slot_id] : 0;
+		return static_cast<uint32_t>(std::max<int64_t>(0, static_cast<int64_t>(kv_pos) + delta));
+	}
+
+	/* Rotate pair i by pos3[axis_lut[i]] (3D MRoPE). */
+	void apply_rope_mrope(float *vec, const int32_t *pos3, uint32_t global_layer) const
+	{
+		const uint32_t rdim = cfg_.rotary_dim > 0u ? cfg_.rotary_dim : cfg_.head_dim;
+		const uint32_t half = rdim / 2u;
+		if (half == 0u || mrope_axis_lut_.size() != half) {
+			apply_rope(vec, static_cast<uint32_t>(std::max<int32_t>(0, pos3[0])), global_layer);
+			return;
+		}
+		const bool use_local = (global_layer != 0xFFFFFFFFu) &&
+				       rope_uses_local_table(cfg_, global_layer) &&
+				       rope_inv_freq_local_.size() == half;
+		const std::vector<float> &tbl = use_local ? rope_inv_freq_local_ : rope_inv_freq_;
+		const float mscale = (use_local || tbl.size() != half) ? 1.0f : rope_mscale_;
+		const float inv_rdim = 1.0f / static_cast<float>(rdim);
+		for (uint32_t i = 0u; i < half; i++) {
+			const float freq = (tbl.size() == half)
+						   ? tbl[i]
+						   : 1.0f / std::powf(cfg_.rope_theta, 2.0f * static_cast<float>(i) * inv_rdim);
+			const float ang = static_cast<float>(std::max<int32_t>(0, pos3[mrope_axis_lut_[i]])) * freq;
+			const float c   = std::cosf(ang) * mscale;
+			const float s   = std::sinf(ang) * mscale;
+			const uint32_t idx0 = cfg_.rope_neox ? i : (2u * i);
+			const uint32_t idx1 = cfg_.rope_neox ? (i + half) : (2u * i + 1u);
+			const float x0 = vec[idx0];
+			const float x1 = vec[idx1];
+			vec[idx0] = x0 * c - x1 * s;
+			vec[idx1] = x0 * s + x1 * c;
+		}
+	}
+
+	/* Full-attention RoPE for chunk token t: explicit 3D coordinates when pending, else scalar. */
+	void apply_rope_chunk_token(float *vec, uint32_t t, uint32_t rope_pos, uint32_t global_layer) const
+	{
+		if (!pending_mrope_pos_.empty())
+			apply_rope_mrope(vec, pending_mrope_pos_.data() + static_cast<size_t>(t) * 3u, global_layer);
+		else
+			apply_rope(vec, rope_pos, global_layer);
 	}
 
 	int load_hc_from_manifest(const ModelStore &store,
@@ -3445,21 +3697,36 @@ private:
 			    (rc = load_hc_from_manifest(store, m.hc_ffn, lw.hc_ffn)) != 0)
 				return rc;
 		} else {
-			if (m.attn_norm && (rc = load_f32_vec(store, m.attn_norm, lw.attn_norm_w)) != 0)
+			if (m.attn_norm &&
+			    (rc = load_f32_vec(store, m.attn_norm, lw.attn_norm_w)) != 0)
 				return rc;
-			if (m.attn_norm_bias && (rc = load_f32_vec(store, m.attn_norm_bias, lw.attn_norm_b)) != 0)
+			if (m.attn_norm_bias &&
+			    (rc = load_f32_vec(store, m.attn_norm_bias, lw.attn_norm_b)) != 0)
 				return rc;
-			if (m.attn_post_norm && (rc = load_f32_vec(store, m.attn_post_norm, lw.attn_post_norm_w)) != 0)
+			if (m.attn_post_norm &&
+			    (rc = load_f32_vec(store, m.attn_post_norm, lw.attn_post_norm_w)) != 0)
 				return rc;
-			if (m.attn_post_norm_bias && (rc = load_f32_vec(store, m.attn_post_norm_bias, lw.attn_post_norm_b)) != 0)
+			if (m.attn_post_norm_bias &&
+			    (rc = load_f32_vec(store, m.attn_post_norm_bias,
+			                       lw.attn_post_norm_b)) != 0)
 				return rc;
-			if (m.ffn_norm && (rc = load_f32_vec(store, m.ffn_norm, lw.ffn_norm_w)) != 0)
+			if (m.ffn_norm &&
+			    (rc = load_f32_vec(store, m.ffn_norm, lw.ffn_norm_w)) != 0)
 				return rc;
-			if (m.ffn_norm_bias && (rc = load_f32_vec(store, m.ffn_norm_bias, lw.ffn_norm_b)) != 0)
+			if (m.ffn_norm_bias &&
+			    (rc = load_f32_vec(store, m.ffn_norm_bias, lw.ffn_norm_b)) != 0)
 				return rc;
-			if (m.ffn_post_norm && (rc = load_f32_vec(store, m.ffn_post_norm, lw.ffn_post_norm_w)) != 0)
+			if (m.ffn_post_norm &&
+			    (rc = load_f32_vec(store, m.ffn_post_norm, lw.ffn_post_norm_w)) != 0)
 				return rc;
-			if (m.ffn_post_norm_bias && (rc = load_f32_vec(store, m.ffn_post_norm_bias, lw.ffn_post_norm_b)) != 0)
+			if (m.ffn_post_norm_bias && (rc = load_f32_vec(store, m.ffn_post_norm_bias,
+			                                               lw.ffn_post_norm_b)) != 0)
+				return rc;
+			if (m.attn_post_norm &&
+			    (rc = load_f32_vec(store, m.attn_post_norm, lw.attn_post_norm_w)) != 0)
+				return rc;
+			if (m.ffn_post_norm &&
+			    (rc = load_f32_vec(store, m.ffn_post_norm, lw.ffn_post_norm_w)) != 0)
 				return rc;
 		}
 
@@ -3510,7 +3777,8 @@ private:
 				lw.has_fused_qkv = true;
 				lw.attn_qkv_full = *wqkv;
 				if (m.full_attn.qkv_bias &&
-				    (rc = load_f32_vec(store, m.full_attn.qkv_bias, lw.attn_qkv_bias)) != 0)
+				    (rc = load_f32_vec(store, m.full_attn.qkv_bias,
+				                       lw.attn_qkv_bias)) != 0)
 					return rc;
 			} else {
 				const TensorView *wq = materialize_view(store, m.full_attn.q);
@@ -3519,14 +3787,20 @@ private:
 				if (!wq || !wk || !wv)
 					return -EIO;
 				lw.has_output_gate = m.full_attn.has_output_gate;
-				lw.attn_q          = *wq;
-				lw.attn_k          = *wk;
-				lw.attn_v          = *wv;
-				if (m.full_attn.q_bias && (rc = load_f32_vec(store, m.full_attn.q_bias, lw.attn_q_bias)) != 0)
+				lw.attn_q = *wq;
+				lw.attn_k = *wk;
+				lw.attn_v = *wv;
+				if (m.full_attn.q_bias &&
+				    (rc = load_f32_vec(store, m.full_attn.q_bias,
+				                       lw.attn_q_bias)) != 0)
 					return rc;
-				if (m.full_attn.k_bias && (rc = load_f32_vec(store, m.full_attn.k_bias, lw.attn_k_bias)) != 0)
+				if (m.full_attn.k_bias &&
+				    (rc = load_f32_vec(store, m.full_attn.k_bias,
+				                       lw.attn_k_bias)) != 0)
 					return rc;
-				if (m.full_attn.v_bias && (rc = load_f32_vec(store, m.full_attn.v_bias, lw.attn_v_bias)) != 0)
+				if (m.full_attn.v_bias &&
+				    (rc = load_f32_vec(store, m.full_attn.v_bias,
+				                       lw.attn_v_bias)) != 0)
 					return rc;
 			}
 			if (m.full_attn.output_bias && (rc = load_f32_vec(store, m.full_attn.output_bias, lw.attn_output_bias)) != 0)
@@ -3627,9 +3901,10 @@ private:
 			if (!fgu)
 				return -EIO;
 			lw.has_fused_gate_up = true;
-			lw.ffn_gate_up       = *fgu;
+			lw.ffn_gate_up = *fgu;
 			if (m.dense_ffn.gate_up_bias &&
-			    (rc = load_f32_vec(store, m.dense_ffn.gate_up_bias, lw.ffn_gate_up_bias)) != 0)
+			    (rc = load_f32_vec(store, m.dense_ffn.gate_up_bias,
+			                       lw.ffn_gate_up_bias)) != 0)
 				return rc;
 		} else {
 			const TensorView *fu = materialize_view(store, m.dense_ffn.up);
@@ -4670,7 +4945,7 @@ private:
 		const auto &lw       = layers_[layer_idx];
 		auto &st             = slot_states_[slot_id][layer_idx];
 		auto &pk             = paged_kv_layers_[layer_idx];
-		const bool is_ring   = (pk.ring_blocks > 0u && pk.sliding_window > 0u);
+		const bool is_ring = (pk.ring_blocks > 0u && pk.sliding_window > 0u);
 		if (!is_ring && !state_coord_.has_paged_kv())
 			return -EINVAL;
 		const uint32_t global_layer = layer_start_ + static_cast<uint32_t>(layer_idx);
@@ -4701,6 +4976,7 @@ private:
 
 		for (uint32_t t = 0; t < n_tokens; t++) {
 			const uint32_t cur_pos = pos + t;
+			const uint32_t rope_pos = rope_position(slot_id, cur_pos);
 			const uint32_t blk = cur_pos >> kKvBlockShift;
 			uint32_t phys_blk = kInvalidKvBlock;
 			if (is_ring) {
@@ -4729,7 +5005,7 @@ private:
 
 				if (!lw.attn_q_norm_w.empty())
 					rmsnorm_vec(qh, lw.attn_q_norm_w.data(), qh, hd, cfg_.rms_eps);
-				apply_rope(qh, cur_pos, global_layer);
+				apply_rope_chunk_token(qh, t, rope_pos, global_layer);
 			}
 
 			for (uint32_t kvh = 0; kvh < nkvh; kvh++) {
@@ -4738,7 +5014,7 @@ private:
 
 				if (!lw.attn_k_norm_w.empty())
 					rmsnorm_vec(kh, lw.attn_k_norm_w.data(), kh, hd, cfg_.rms_eps);
-				apply_rope(kh, cur_pos, global_layer);
+				apply_rope_chunk_token(kh, t, rope_pos, global_layer);
 
 				const uint64_t k_off = kv_pool_row_offset(
 					phys_blk, kvh, off_in_blk, nkvh, k_rb);
@@ -4781,7 +5057,7 @@ private:
 		std::vector<float> scores;
 		std::vector<uint32_t> selected_pos;
 		std::vector<std::pair<float, uint32_t>> blk_scores;
-		const float scale = 1.0f / std::sqrtf(static_cast<float>(hd));
+		const float scale = cfg_.effective_attn_scale();
 		const uint32_t gqa_ratio = (nkvh > 0u) ? (nh / nkvh) : 1u;
 
 		for (uint32_t t = 0; t < n_tokens; t++) {
@@ -4844,11 +5120,13 @@ private:
 					selected_pos.push_back(s);
 			}
 
-			const uint32_t min_pos  = (!use_sparse && pk.sliding_window > 0u && seq_len > pk.sliding_window)
-							  ? (seq_len - pk.sliding_window)
-							  : 0u;
-			const uint32_t n_attend = use_sparse ? static_cast<uint32_t>(selected_pos.size())
-							     : (seq_len - min_pos);
+			const uint32_t min_pos = (!use_sparse && pk.sliding_window > 0u &&
+			                          seq_len > pk.sliding_window)
+			                                 ? (seq_len - pk.sliding_window)
+			                                 : 0u;
+			const uint32_t n_attend =
+				use_sparse ? static_cast<uint32_t>(selected_pos.size())
+					   : (seq_len - min_pos);
 			scores.resize(n_attend);
 			const bool k_rot = kv_type_is_rotated(kv_tk);
 			const bool v_rot = kv_type_is_rotated(kv_tv);
@@ -4868,17 +5146,25 @@ private:
 
 				float max_s = -std::numeric_limits<float>::infinity();
 				for (uint32_t idx_s = 0; idx_s < n_attend; idx_s++) {
-					const uint32_t s = use_sparse ? selected_pos[idx_s] : (min_pos + idx_s);
+					const uint32_t s = use_sparse ? selected_pos[idx_s]
+					                              : (min_pos + idx_s);
 					const uint32_t blk_s = s >> kKvBlockShift;
-					const uint32_t phys_blk = is_ring
-									  ? (slot_id * pk.ring_blocks + (blk_s % pk.ring_blocks))
-									  : kv_pool.lookup_block(slot_id, blk_s);
+					const uint32_t phys_blk =
+						is_ring ? (slot_id * pk.ring_blocks +
+					                   (blk_s % pk.ring_blocks))
+							: kv_pool.lookup_block(slot_id, blk_s);
 					if (phys_blk == kInvalidKvBlock)
 						return -EINVAL;
 					const uint32_t off_in_blk = s & (kKvBlockSize - 1u);
 					const uint64_t k_off = kv_pool_row_offset(
 						phys_blk, kvh, off_in_blk, nkvh, k_rb);
-					const float sc = dot_kv_row_rotated(kv_tk, pk.k_pool.data() + k_off, qh_use, hd) * scale;
+					float sc =
+						dot_kv_row_rotated(kv_tk, pk.k_pool.data() + k_off,
+					                           qh_use, hd) *
+						scale;
+					if (cfg_.attn_logit_softcap > 0.0f)
+						sc = cfg_.attn_logit_softcap *
+						     std::tanh(sc / cfg_.attn_logit_softcap);
 					scores[idx_s] = sc;
 					if (sc > max_s)
 						max_s = sc;
@@ -4895,12 +5181,14 @@ private:
 				float *oh = attn_out.data() + (static_cast<size_t>(t) * nh + h) * hd;
 				std::memset(oh, 0, hd * sizeof(float));
 				for (uint32_t idx_s = 0; idx_s < n_attend; idx_s++) {
-					const uint32_t s = use_sparse ? selected_pos[idx_s] : (min_pos + idx_s);
+					const uint32_t s = use_sparse ? selected_pos[idx_s]
+					                              : (min_pos + idx_s);
 					const float p = scores[idx_s] * inv_sum;
 					const uint32_t blk_s = s >> kKvBlockShift;
-					const uint32_t phys_blk = is_ring
-									  ? (slot_id * pk.ring_blocks + (blk_s % pk.ring_blocks))
-									  : kv_pool.lookup_block(slot_id, blk_s);
+					const uint32_t phys_blk =
+						is_ring ? (slot_id * pk.ring_blocks +
+					                   (blk_s % pk.ring_blocks))
+							: kv_pool.lookup_block(slot_id, blk_s);
 					const uint32_t off_in_blk = s & (kKvBlockSize - 1u);
 					const uint64_t v_off = kv_pool_row_offset(
 						phys_blk, kvh, off_in_blk, nkvh, v_rb);
@@ -4954,6 +5242,7 @@ private:
 
 		for (uint32_t t = 0; t < n_tokens; t++) {
 			const uint32_t cur_pos = pos + t;
+			const uint32_t rope_pos = rope_position(0u, cur_pos);
 
 			for (uint32_t h = 0; h < nh; h++) {
 				float *qh = q_buf.data() + (static_cast<size_t>(t) * nh + h) * hd;
@@ -4970,7 +5259,7 @@ private:
 
 				if (!lw.attn_q_norm_w.empty())
 					rmsnorm_vec(qh, lw.attn_q_norm_w.data(), qh, hd, cfg_.rms_eps);
-				apply_rope(qh, cur_pos);
+				apply_rope(qh, rope_pos);
 			}
 
 			for (uint32_t kvh = 0; kvh < nkvh; kvh++) {
@@ -4979,7 +5268,7 @@ private:
 
 				if (!lw.attn_k_norm_w.empty())
 					rmsnorm_vec(kh, lw.attn_k_norm_w.data(), kh, hd, cfg_.rms_eps);
-				apply_rope(kh, cur_pos);
+				apply_rope(kh, rope_pos);
 
 				const size_t dst_off = (static_cast<size_t>(cur_pos) * nkvh + kvh) * hd;
 				for (uint32_t i = 0; i < hd; i++) {
@@ -5021,7 +5310,7 @@ private:
 		std::vector<float> scores;
 		std::vector<uint32_t> selected_pos;
 		std::vector<std::pair<float, uint32_t>> blk_scores;
-		const float scale = 1.0f / std::sqrtf(static_cast<float>(hd));
+		const float scale = cfg_.effective_attn_scale();
 		const uint32_t gqa_ratio = (nkvh > 0u) ? (nh / nkvh) : 1u;
 
 		for (uint32_t t = 0; t < n_tokens; t++) {
@@ -5099,7 +5388,10 @@ private:
 					float dot = 0.0f;
 					for (uint32_t i = 0; i < hd; i++)
 						dot += qh[i] * f16_to_f32(ks[i]);
-					const float sc = dot * scale;
+					float sc = dot * scale;
+					if (cfg_.attn_logit_softcap > 0.0f)
+						sc = cfg_.attn_logit_softcap *
+						     std::tanh(sc / cfg_.attn_logit_softcap);
 					scores[idx_s] = sc;
 					if (sc > max_s)
 						max_s = sc;
@@ -5331,11 +5623,16 @@ private:
 		matmul(x_norm, n_tokens, lw.ffn_gate, nullptr, gate.data());
 		matmul(x_norm, n_tokens, lw.ffn_up,   nullptr, up.data());
 
-		/* GLM-5.3 clamps its dense SwiGLU like the experts' (swiglu_limit). */
+		/* GLM-5.3 clamps its dense SwiGLU like the experts' (swiglu_limit); Gemma uses GeGLU tanh. */
 		const bool clamp = cfg_.is_glm5() && cfg_.swiglu_limit > 0.0f;
-		for (size_t i = 0; i < n_ff; i++)
-			gate[i] = clamp ? mla_swiglu(gate[i], up[i], cfg_.swiglu_limit) : silu_f32(gate[i]) * up[i];
-
+		if (cfg_.ffn_act == FfnActivation::GeGluTanh) {
+			for (size_t i = 0; i < n_ff; i++)
+				gate[i] = gelu_tanh_f32(gate[i]) * up[i];
+		} else {
+			for (size_t i = 0; i < n_ff; i++)
+				gate[i] = clamp ? mla_swiglu(gate[i], up[i], cfg_.swiglu_limit)
+				                : silu_f32(gate[i]) * up[i];
+		}
 		matmul(gate.data(), n_tokens, lw.ffn_down, nullptr, out_ffn);
 	}
 
@@ -5822,6 +6119,16 @@ private:
 	bool        experts_only_ = false;
 	uint32_t    max_seq_len_  = 0u;
 	bool        has_embed_    = false;
+
+	/* Multimodal vision: 3D MRoPE axis LUT, per-slot decode offsets and transient chunk inputs. */
+	struct DeepStackEntry {
+		std::vector<uint32_t> rows;
+		std::vector<float>    emb; /* [rows.size(), d_model] */
+	};
+	std::vector<uint8_t>                          mrope_axis_lut_;
+	std::vector<int32_t>                          slot_mrope_delta_;
+	std::vector<int32_t>                          pending_mrope_pos_;
+	std::unordered_map<uint32_t, DeepStackEntry>  pending_deepstack_;
 	bool        has_head_     = false;
 
 	/* Zero-replay recurrent history ring config */
@@ -5830,16 +6137,16 @@ private:
 
 	/* Core weights */
 	TensorView                               token_embd_;
-	TensorView                               position_embd_;
-	TensorView                               token_type_embd_;
-	bool                                     has_position_embd_   = false;
-	bool                                     has_token_type_embd_ = false;
-	std::vector<float>                       token_embd_norm_w_;
-	std::vector<float>                       token_embd_norm_b_;
+	TensorView position_embd_;
+	TensorView token_type_embd_;
+	bool has_position_embd_ = false;
+	bool has_token_type_embd_ = false;
+	std::vector<float> token_embd_norm_w_;
+	std::vector<float> token_embd_norm_b_;
 	TensorView                               lm_head_;
-	bool                                     has_lm_head_ = false;
+	bool has_lm_head_ = false;
 	std::vector<float>                       output_norm_w_;
-	std::vector<float>                       output_norm_b_;
+	std::vector<float> output_norm_b_;
 	CpuHcBlock                               output_hc_head_;
 	std::vector<CpuLayerWeights>             layers_;
 	std::vector<CpuPagedKvLayer>             paged_kv_layers_;
@@ -5847,9 +6154,9 @@ private:
 	std::vector<std::vector<CpuLayerState>>  slot_states_;
 	std::vector<float>                       hidden_;
 	std::vector<float>                       mla_inv_freq_; /* RoPE pair frequencies of the MLA rotary branch */
-	std::vector<float>                       rope_inv_freq_;       /* Generalized RoPE inv_freq [rotary_dim / 2] */
-	std::vector<float>                       rope_inv_freq_local_; /* Optional SWA-local RoPE inv_freq */
-	float                                    rope_mscale_ = 1.0f;  /* YaRN cos/sin magnitude scale */
+	std::vector<float> rope_inv_freq_;       /* Generalized RoPE inv_freq [rotary_dim / 2] */
+	std::vector<float> rope_inv_freq_local_; /* Optional SWA-local RoPE inv_freq */
+	float rope_mscale_ = 1.0f;               /* YaRN cos/sin magnitude scale */
 
 	/* PLE shared table (single or sharded, pre-validated) & per-slot token history */
 	PleShardedTable                                ple_table_;

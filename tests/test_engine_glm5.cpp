@@ -2363,13 +2363,18 @@ void test_store_ignores_vision_tower_and_duplicate_mtp_tensors()
 			return;
 		if (!manifest_matches(o, c, mlx ? "mlx-lm with a vision tower" : "original with a vision tower"))
 			return;
-		bool saw_visual = false;
+		bool saw_raw_visual = false;
+		bool saw_canonical_qkv = false;
 		o.store->for_each_tensor([&](const std::string &name, const TensorView &) {
-			saw_visual = saw_visual || name.find("visual") != std::string::npos || name.find("vision") != std::string::npos;
+			if (name == "vision.blk.0.attn_qkv.weight")
+				saw_canonical_qkv = true;
+			else if (name.find("visual") != std::string::npos || name.find("vision_tower") != std::string::npos)
+				saw_raw_visual = true;
 		});
-		CHECK(!saw_visual, "vision-tower tensors never reach the canonical store");
+		CHECK(saw_canonical_qkv, "mapped vision-tower tensor registers under canonical vision.*");
+		CHECK(!saw_raw_visual, "raw unmapped vision-tower names never leak into the canonical store");
 	}
-	std::printf("[PASS] vision tower and duplicated MTP embedding / head tensors are ignored\n");
+	std::printf("[PASS] vision tower tensors map canonically (ignored by text manifest) and duplicated MTP tensors are ignored\n");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -3959,21 +3964,22 @@ void test_engine_placement_and_kv_validation()
 	/* 3b. PrefillAccel auto split_layer accounts for HIP FP32 kv_b expansion vs Metal FP16 kv_b. */
 	{
 		SynthCfg all_dsa_c = sparse_cfg(2u, 8u);
-		all_dsa_c.layers   = 4u;
+		all_dsa_c.layers = 4u;
 		all_dsa_c.dsa_layer = {1u, 1u, 1u, 1u};
-		all_dsa_c.mtp      = false;
+		all_dsa_c.mtp = false;
 		std::string dsa_path;
-		if (!materialize(gen_model(all_dsa_c, 7102u, QuantKind::None), QuantKind::None, td, "m_dsa", dsa_path))
+		if (!materialize(gen_model(all_dsa_c, 7102u, QuantKind::None), QuantKind::None, td,
+		                 "m_dsa", dsa_path))
 			return;
 		SizingModel sm;
 		if (!open_glm5_sizing_model(dsa_path, 4u, /*all_dsa=*/true, sm))
 			return;
 		EngineOptions o;
-		o.mode          = ExecMode::PrefillAccel;
-		o.context_len   = 128u;
+		o.mode = ExecMode::PrefillAccel;
+		o.context_len = 128u;
 		o.prefill_chunk = 128u;
-		o.matmul_path   = MatmulPath::Scalar;
-		o.split_layer   = 0u;
+		o.matmul_path = MatmulPath::Scalar;
+		o.split_layer = 0u;
 		/*
 		 * Each DSA layer expands kv_b to 32*512*256*4 = 16 MiB on HIP vs 8 MiB on Metal.
 		 * Pick a budget where 3 layers fit at Metal FP16 kv_b but strictly fewer fit at HIP FP32 kv_b.
@@ -3987,13 +3993,17 @@ void test_engine_placement_and_kv_validation()
 				break;
 			}
 		}
-		CHECK(metal_3_budget > 0u, "Metal prefill-accel finds minimal budget fitting 3 DSA layers");
+		CHECK(metal_3_budget > 0u,
+		      "Metal prefill-accel finds minimal budget fitting 3 DSA layers");
 		o.prefill_gpu = GpuChoice::Metal;
-		const uint32_t k_metal = resolve_prefill_accel_split_layer(*sm.store, sm.cfg, o, metal_3_budget);
+		const uint32_t k_metal =
+			resolve_prefill_accel_split_layer(*sm.store, sm.cfg, o, metal_3_budget);
 		o.prefill_gpu = GpuChoice::Hip;
-		const uint32_t k_hip = resolve_prefill_accel_split_layer(*sm.store, sm.cfg, o, metal_3_budget);
+		const uint32_t k_hip =
+			resolve_prefill_accel_split_layer(*sm.store, sm.cfg, o, metal_3_budget);
 		const uint32_t k_hip_plus = resolve_prefill_accel_split_layer(
-			*sm.store, sm.cfg, o, metal_3_budget + 3u * hip_delta_per_layer + (2ull << 20));
+			*sm.store, sm.cfg, o,
+			metal_3_budget + 3u * hip_delta_per_layer + (2ull << 20));
 		CHECK(k_metal == 3u && k_hip < k_metal && k_hip_plus == 3u,
 		      "PrefillAccel HIP auto split_layer charges FP32 MLA kv_b expansion");
 	}
@@ -4131,15 +4141,19 @@ void test_engine_cpu_topologies()
 		/* PrefillAccel: partial-layer [0, K) remote prefill + mHC residual_dim() BoundaryHidden handoff */
 		for (int variant = 0; variant < 2; variant++) {
 			EngineOptions o = single;
-			o.mode          = ExecMode::PrefillAccel;
-			o.split_layer   = 2u;
-			o.wire_f32      = (variant == 1);
+			o.mode = ExecMode::PrefillAccel;
+			o.split_layer = 2u;
+			o.wire_f32 = (variant == 1);
 			o.prefill_chunk = (variant == 0) ? 64u : 6u;
-			const std::string what = tag + (variant == 0 ? " / prefill-accel" : " / prefill-accel, chunked+f32");
+			const std::string what =
+				tag + (variant == 0 ? " / prefill-accel"
+			                            : " / prefill-accel, chunked+f32");
 			RunStats st;
-			if (!engine_run(o, prompt, st, what) || !same_generation(st, ref, 2e-3, what))
+			if (!engine_run(o, prompt, st, what) ||
+			    !same_generation(st, ref, 2e-3, what))
 				return;
-			CHECK(st.state_transfer_bytes > 0u, "prefill-accel streams [0, K) state and mHC boundary hidden");
+			CHECK(st.state_transfer_bytes > 0u,
+			      "prefill-accel streams [0, K) state and mHC boundary hidden");
 		}
 
 		/* Native MTP speculation: embedded block, standalone checkpoint, chunked prefill (exercises d_model MTP handoff!) */

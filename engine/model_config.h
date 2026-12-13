@@ -11,6 +11,7 @@
 #ifndef CINDER_ENGINE_MODEL_CONFIG_H
 #define CINDER_ENGINE_MODEL_CONFIG_H
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -19,19 +20,31 @@
 namespace cinder {
 
 enum class ArchKind : uint32_t {
-	Llama     = 0,
-	Qwen2     = 1,
-	Qwen3     = 2,
-	Qwen35    = 3,
+	Llama = 0,
+	Qwen2 = 1,
+	Qwen3 = 2,
+	Qwen35 = 3,
 	Qwen35Moe = 4, /* Qwen3.5/3.6-35B-A3B hybrid DeltaNet + FullAttn + MoE */
-	Qwen4Exp  = 5, /* Qwen3.8-Flash-Next: mHC + QSA + PLE + MoE + GDN(sigmoid) */
-	Inkling2Loop = 6, /* Inkling 2 Mini: looped core + AttnRes + relative-bias/sink attention + MoE */
-	DeepSeekMla  = 7, /* DeepSeek-V2/V3/R1, GLM-4.7-Flash, Kimi-K2: MLA compressed-KV attention + noaux_tc MoE (+ MTP) */
-	Glm5Next     = 8, /* GLM-5.3-Flash: KDA linear attention + DSA sparse NoPE MLA + generalized mHC + noaux_tc MoE (+ MTP) */
-	Mistral      = 9, /* Mistral / Ministral / Mixtral (dense, SWA, MoE) */
-	Bert         = 10, /* BERT / RoBERTa / XLM-RoBERTa (BGE-M3, bge-reranker-v2-m3, MiniLM, e5) */
-	ModernBert   = 11, /* ModernBERT / gte-modernbert / modernbert-reranker */
-	Gemma3       = 12, /* Bidirectional EmbeddingGemma (Gemma 3 backbone) */
+	Qwen4Exp = 5,  /* Qwen3.8-Flash-Next: mHC + QSA + PLE + MoE + GDN(sigmoid) */
+	Inkling2Loop =
+		6, /* Inkling 2 Mini: looped core + AttnRes + relative-bias/sink attention + MoE */
+	DeepSeekMla =
+		7, /* DeepSeek-V2/V3/R1, GLM-4.7-Flash, Kimi-K2: MLA compressed-KV attention + noaux_tc MoE (+ MTP) */
+	Glm5Next =
+		8, /* GLM-5.3-Flash: KDA linear attention + DSA sparse NoPE MLA + generalized mHC + noaux_tc MoE (+ MTP) */
+	Mistral = 9,     /* Mistral / Ministral / Mixtral (dense, SWA, MoE) */
+	Gemma = 10,      /* Gemma 1 / Gemma 2 / Gemma 3 text (GeGLU, 4-norm, softcap, SWA) */
+	Bert = 11,       /* BERT / RoBERTa / XLM-RoBERTa (BGE-M3, bge-reranker-v2-m3, MiniLM, e5) */
+	ModernBert = 12, /* ModernBERT / gte-modernbert / modernbert-reranker */
+	Gemma3 = 13,     /* Bidirectional EmbeddingGemma (Gemma 3 backbone) */
+};
+
+enum class FfnActivation : uint8_t {
+	SwiGlu = 0,     /* silu(gate) * up (default for decoders) */
+	GeGluTanh = 1,  /* gelu_tanh(gate) * up (Gemma 1/2/3, EmbeddingGemma) */
+	GeluExact = 2,  /* 0.5 * x * (1 + erf(x / sqrt(2))) — 2-matrix BERT/XLM-R */
+	GeluTanh = 3,   /* 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))) */
+	GeGluExact = 4, /* gelu_exact(gate) * up — ModernBERT */
 };
 
 enum class LayerKind : uint32_t {
@@ -468,96 +481,101 @@ struct Glm5Params {
 
 /* Generalized RoPE frequency scaling parameters (Standard / Linear / Llama 3 / YaRN). */
 enum class RopeScalingType : uint8_t {
-	None   = 0,
+	None = 0,
 	Linear = 1,
 	Llama3 = 2,
-	Yarn   = 3,
+	Yarn = 3,
 };
 
 struct RopeScalingParams {
-	RopeScalingType type             = RopeScalingType::None;
-	float           factor           = 1.0f;
-	uint32_t        orig_ctx         = 0u;    /* original_max_position_embeddings */
-	float           low_freq_factor  = 1.0f;  /* Llama 3 */
-	float           high_freq_factor = 4.0f;  /* Llama 3 */
-	float           beta_fast        = 32.0f; /* YaRN */
-	float           beta_slow        = 1.0f;  /* YaRN */
-	float           mscale           = 1.0f;  /* YaRN mscale */
-	float           mscale_all_dim   = 0.0f;  /* YaRN mscale_all_dim (0 = omitted) */
-	float           attention_factor = 0.0f;  /* Explicit cos/sin magnitude override (> 0 wins) */
+	RopeScalingType type = RopeScalingType::None;
+	float factor = 1.0f;
+	uint32_t orig_ctx = 0u;        /* original_max_position_embeddings */
+	float low_freq_factor = 1.0f;  /* Llama 3 */
+	float high_freq_factor = 4.0f; /* Llama 3 */
+	float beta_fast = 32.0f;       /* YaRN */
+	float beta_slow = 1.0f;        /* YaRN */
+	float mscale = 1.0f;           /* YaRN mscale */
+	float mscale_all_dim = 0.0f;   /* YaRN mscale_all_dim (0 = omitted) */
+	float attention_factor = 0.0f; /* Explicit cos/sin magnitude override (> 0 wins) */
 };
 
 enum class ModelTask : uint8_t {
-	Generation         = 0, /* Standard causal LM (chat/completions; also supports causal embeddings & rerank) */
-	Embedding          = 1, /* Dedicated embedding model (bidirectional encoder or headless causal embedder) */
+	Generation =
+		0, /* Standard causal LM (chat/completions; also supports causal embeddings & rerank) */
+	Embedding =
+		1, /* Dedicated embedding model (bidirectional encoder or headless causal embedder) */
 	CrossEncoderRerank = 2, /* Bidirectional cross-encoder with sequence classification head */
-	CausalRerank       = 3, /* Causal LM configured as yes/no reranker (e.g. Qwen3-Reranker) */
-};
-
-enum class FfnActivation : uint8_t {
-	SwiGlu     = 0, /* silu(gate) * up (default for decoders) */
-	GeluExact  = 1, /* 0.5 * x * (1 + erf(x / sqrt(2))) — 2-matrix BERT/XLM-R */
-	GeluTanh   = 2, /* 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))) */
-	GeGluExact = 3, /* gelu_exact(gate) * up — ModernBERT */
-	GeGluTanh  = 4, /* gelu_tanh(gate) * up — EmbeddingGemma / Gemma 3 */
+	CausalRerank = 3,       /* Causal LM configured as yes/no reranker (e.g. Qwen3-Reranker) */
 };
 
 /* How embed_sequence() pools the per-token final hidden states into one vector. */
 enum class EmbedPoolMode : uint32_t {
-	Mean      = 0u, /* average over every input token */
+	Mean = 0u,      /* average over every input token */
 	LastToken = 1u, /* the final token's hidden state */
-	Cls       = 2u, /* first token ([CLS] / <s>) hidden state */
-	Auto      = 3u, /* resolve to cfg.encoder.default_pool */
+	Cls = 2u,       /* first token ([CLS] / <s>) hidden state */
+	Auto = 3u,      /* resolve to cfg.encoder.default_pool */
 };
 
 enum class StDenseActivation : uint8_t {
 	Identity = 0,
-	Tanh     = 1,
-	Gelu     = 2,
-	Relu     = 3,
+	Tanh = 1,
+	Gelu = 2,
+	Relu = 3,
 };
 
 struct StDenseLayerSpec {
-	uint32_t          in_features  = 0u;
-	uint32_t          out_features = 0u;
-	bool              has_bias     = false;
-	StDenseActivation activation   = StDenseActivation::Identity;
+	uint32_t in_features = 0u;
+	uint32_t out_features = 0u;
+	bool has_bias = false;
+	StDenseActivation activation = StDenseActivation::Identity;
 };
 
 enum class ClassifierHeadKind : uint8_t {
-	None       = 0,
+	None = 0,
 	BertPooler = 1, /* pooler.dense(h[0]) -> tanh -> classifier */
-	Roberta    = 2, /* classifier.dense(h[0]) -> tanh -> classifier.out_proj */
+	Roberta = 2,    /* classifier.dense(h[0]) -> tanh -> classifier.out_proj */
 	ModernBert = 3, /* head.dense(pool) -> gelu -> head.norm -> classifier */
-	Linear     = 4, /* direct linear(pool) -> logit(s) (e.g. GGUF cls.weight/bias) */
+	Linear = 4,     /* direct linear(pool) -> logit(s) (e.g. GGUF cls.weight/bias) */
 };
 
 struct EncoderParams {
-	ModelTask          task                   = ModelTask::Generation;
-	bool               bidirectional          = false;
-	bool               use_layer_norm         = false; /* true: LayerNorm; false: RMSNorm */
-	bool               norm_has_bias          = false; /* true: BERT/XLM-R; false: ModernBERT/RMSNorm */
-	bool               post_norm              = false; /* true: BERT/XLM-R x = norm(x + sublayer(x)) */
-	bool               has_post_sublayer_norm = false; /* true: Gemma 3 x += post_norm(sublayer(pre_norm(x))) */
-	bool               skip_layer0_attn_norm  = false; /* true: ModernBERT layer 0 identity attn_norm */
-	FfnActivation      ffn_act                = FfnActivation::SwiGlu;
-	bool               use_rope               = true;  /* false for BERT/XLM-R */
-	bool               has_pos_embd           = false; /* true for BERT/XLM-R */
-	bool               has_token_type_embd    = false; /* true when type_vocab_size > 0 and tensor present */
-	bool               has_embd_norm          = false; /* true for BERT/XLM-R/ModernBERT */
-	uint32_t           pos_embd_offset        = 0u;    /* pad_token_id + 1 for RoBERTa/XLM-R; 0 for BERT */
-	uint32_t           type_vocab_size        = 0u;
-	uint32_t           max_pos_embeddings     = 0u;    /* rows of position_embeddings table */
-	float              embed_scale            = 1.0f;  /* sqrt(d_model) for EmbeddingGemma */
-	float              attn_scale_override    = 0.0f;  /* >0: 1/sqrt(query_pre_attn_scalar) */
-	bool               swa_inclusive_half     = false; /* true: |q-k| <= w/2 (ModernBERT & EmbeddingGemma); false: |q-k| < w */
-	bool               is_roberta_framing     = false; /* true: <s> q </s></s> d </s>; false: [CLS] q [SEP] d [SEP] */
-	bool               append_eos_for_embed   = false; /* true: Qwen3-Embedding */
-	EmbedPoolMode      default_pool           = EmbedPoolMode::Mean;
-	bool               normalize_embeddings   = true;
-	ClassifierHeadKind classifier_kind        = ClassifierHeadKind::None;
-	uint32_t           num_labels             = 0u;
-	std::vector<StDenseLayerSpec> st_dense_layers;     /* SentenceTransformers 2_Dense / 3_Dense stack */
+	ModelTask task = ModelTask::Generation;
+	bool bidirectional = false;
+	bool use_layer_norm = false; /* true: LayerNorm; false: RMSNorm */
+	bool norm_has_bias = false;  /* true: BERT/XLM-R; false: ModernBERT/RMSNorm */
+	bool post_norm = false;      /* true: BERT/XLM-R x = norm(x + sublayer(x)) */
+	bool has_post_sublayer_norm =
+		false; /* true: Gemma 3 x += post_norm(sublayer(pre_norm(x))) */
+	bool skip_layer0_attn_norm = false; /* true: ModernBERT layer 0 identity attn_norm */
+	FfnActivation ffn_act = FfnActivation::SwiGlu;
+	bool use_rope = true;             /* false for BERT/XLM-R */
+	bool has_pos_embd = false;        /* true for BERT/XLM-R */
+	bool has_token_type_embd = false; /* true when type_vocab_size > 0 and tensor present */
+	bool has_embd_norm = false;       /* true for BERT/XLM-R/ModernBERT */
+	uint32_t pos_embd_offset = 0u;    /* pad_token_id + 1 for RoBERTa/XLM-R; 0 for BERT */
+	uint32_t type_vocab_size = 0u;
+	uint32_t max_pos_embeddings = 0u; /* rows of position_embeddings table */
+	float embed_scale = 1.0f;         /* sqrt(d_model) for EmbeddingGemma */
+	float attn_scale_override = 0.0f; /* >0: 1/sqrt(query_pre_attn_scalar) */
+	bool swa_inclusive_half =
+		false; /* true: |q-k| <= w/2 (ModernBERT & EmbeddingGemma); false: |q-k| < w */
+	bool is_roberta_framing =
+		false; /* true: <s> q </s></s> d </s>; false: [CLS] q [SEP] d [SEP] */
+	bool append_eos_for_embed = false; /* true: Qwen3-Embedding */
+	EmbedPoolMode default_pool = EmbedPoolMode::Mean;
+	bool normalize_embeddings = true;
+	ClassifierHeadKind classifier_kind = ClassifierHeadKind::None;
+	uint32_t num_labels = 0u;
+	std::vector<StDenseLayerSpec>
+		st_dense_layers; /* SentenceTransformers 2_Dense / 3_Dense stack */
+};
+
+/* 3D Multimodal RoPE (Qwen2-VL / Qwen3-VL / Qwen3.5 / Qwen3.6 / Qwen3.8 / Qwen4). */
+struct MropeParams {
+	bool     enabled     = false;
+	bool     interleaved = false; /* true: Qwen3.5/3.6/3.8/4 interleaved; false: contiguous */
+	uint32_t section[3]  = {0u, 0u, 0u}; /* rotary pairs assigned to (T, H, W) */
 };
 
 struct ModelConfig {
@@ -579,16 +597,28 @@ struct ModelConfig {
 	float    rope_theta    = 10000.0f;
 	bool     rope_neox     = false; /* true for qwen2 / qwen3 / qwen35 / qwen35moe / qwen4exp */
 	RopeScalingParams rope_scaling{};
-	float    rope_theta_local = 0.0f; /* > 0: unscaled RoPE base freq for SWA layers */
+	float rope_theta_local = 0.0f; /* > 0: unscaled RoPE base freq for SWA layers */
+	MropeParams mrope{};
+	int32_t     image_token_id        = -1;
+	int32_t     vision_start_token_id = -1;
+	int32_t     vision_end_token_id   = -1;
 
 	/* Generalized per-layer Sliding Window Attention (0 = full causal attention) */
-	uint32_t              sliding_window = 0u; /* Default window for SWA layers */
+	uint32_t sliding_window = 0u;                /* Default window for SWA layers */
 	std::vector<uint32_t> layer_sliding_windows; /* Per-layer window (0 = full, > 0 = SWA) */
 
 	bool     has_qkv_bias         = false;
 	bool     has_qk_norm          = false;
 	bool     has_attn_output_gate = false; /* qwen35/35moe/4exp full-attn gated Q projection */
 	bool     tied_embeddings      = false;
+	/* Gemma 1 / 2 / 3 (and reusable) orthogonal model capabilities */
+	float embed_scale = 1.0f; /* > 0: post-embed_tokens multiplier (sqrt(d_model) for Gemma) */
+	bool has_post_norms = false; /* true: 4-norm block (attn_post_norm + ffn_post_norm) */
+	FfnActivation ffn_act = FfnActivation::SwiGlu;
+	float attn_scale_override =
+		0.0f; /* > 0: replaces 1/sqrt(head_dim), e.g. 1/sqrt(query_pre_attn_scalar) */
+	float attn_logit_softcap = 0.0f;  /* > 0: cap * tanh(score / cap) pre-mask */
+	float final_logit_softcap = 0.0f; /* > 0: cap * tanh(logit / cap) post-lm_head */
 
 	/* Qwen3.5 / Qwen3.6 / Qwen3.8 hybrid Gated DeltaNet fields */
 	uint32_t full_attention_interval = 1;
@@ -649,7 +679,6 @@ struct ModelConfig {
 	/* Dedicated embedding / bidirectional encoder / cross-encoder parameters */
 	EncoderParams encoder;
 
-
 	/*
 	 * DeepSeek-family MoE routing (noaux_tc / group_limited_greedy) and expert
 	 * activation. n_experts / n_experts_used / d_ff_expert / d_ff_shared /
@@ -669,13 +698,26 @@ struct ModelConfig {
 	bool has_mhc() const { return hc_mult > 1u; }
 	bool has_ple() const { return ple_n_heads > 0u && !ple_layers.empty(); }
 	bool has_mtp() const { return n_mtp_layers > 0u; }
+	bool has_mrope() const { return mrope.enabled; }
 	bool is_inkling2() const { return arch == ArchKind::Inkling2Loop; }
 	bool is_deepseek_mla() const { return arch == ArchKind::DeepSeekMla; }
 	bool is_glm5() const { return arch == ArchKind::Glm5Next; }
-	bool is_bert() const { return arch == ArchKind::Bert; }
-	bool is_modernbert() const { return arch == ArchKind::ModernBert; }
-	bool is_gemma3() const { return arch == ArchKind::Gemma3; }
-	bool is_bidirectional() const { return encoder.bidirectional; }
+	bool is_bert() const
+	{
+		return arch == ArchKind::Bert;
+	}
+	bool is_modernbert() const
+	{
+		return arch == ArchKind::ModernBert;
+	}
+	bool is_gemma3() const
+	{
+		return arch == ArchKind::Gemma3;
+	}
+	bool is_bidirectional() const
+	{
+		return encoder.bidirectional;
+	}
 	bool is_encoder_only() const
 	{
 		return encoder.task == ModelTask::Embedding ||
@@ -741,9 +783,10 @@ struct ModelConfig {
 				bytes += static_cast<size_t>(n_tokens) * mla.kv_row_elems() * sizeof(uint16_t);
 			} else {
 				const uint32_t sw = layer_sliding_window(layer);
-				const uint32_t eff_toks = (sw > 0u && n_tokens > sw) ? sw : n_tokens;
-				bytes += 2u * static_cast<size_t>(eff_toks) *
-					 n_kv_heads * head_dim * sizeof(uint16_t);
+				const uint32_t eff_toks =
+					(sw > 0u && n_tokens > sw) ? sw : n_tokens;
+				bytes += 2u * static_cast<size_t>(eff_toks) * n_kv_heads *
+				         head_dim * sizeof(uint16_t);
 			}
 			if (qsa_compress_ratio(layer) > 0u && indexer_head_dim > 0u) {
 				bytes += static_cast<size_t>(n_tokens) *
@@ -783,6 +826,13 @@ struct ModelConfig {
 		if (l < compress_ratios.size())
 			return compress_ratios[l];
 		return 0u;
+	}
+
+	float effective_attn_scale() const
+	{
+		if (attn_scale_override > 0.0f)
+			return attn_scale_override;
+		return (head_dim > 0u) ? (1.0f / std::sqrt(static_cast<float>(head_dim))) : 1.0f;
 	}
 };
 

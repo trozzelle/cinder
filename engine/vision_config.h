@@ -1,0 +1,164 @@
+/*
+ * Cinder: engine/vision_config.h
+ *
+ * Plain-data multimodal vision configuration, canonical vision.* tensor naming
+ * helpers, and vision geometry descriptors shared across ModelStore loaders,
+ * preprocessors, and CPU / Metal / HIP VisionBackend implementations.
+ */
+#ifndef CINDER_ENGINE_VISION_CONFIG_H
+#define CINDER_ENGINE_VISION_CONFIG_H
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace cinder {
+
+enum class VisionArch : uint32_t {
+	None    = 0u,
+	Qwen3Vl = 1u, /* Qwen3-VL / Qwen3.5 / Qwen3.6 / Qwen3.8 / Qwen4 ViT */
+	Pixtral = 2u, /* Mistral / Ministral Pixtral ViT */
+	SigLip  = 3u, /* Gemma 3/4 / LLaVA-SigLIP ViT */
+};
+
+enum class VisionNormKind : uint8_t {
+	LayerNorm = 0u,
+	RmsNorm   = 1u,
+};
+
+enum class VisionActKind : uint8_t {
+	GeluTanh  = 0u, /* gelu_pytorch_tanh */
+	GeluExact = 1u, /* erf GELU */
+	SiluGated = 2u, /* SwiGLU (gate + up -> silu(gate) * up) */
+};
+
+enum class VisionPosEmbedKind : uint8_t {
+	None              = 0u, /* Pixtral: 2D RoPE only */
+	Learned2DBilinear = 1u, /* Qwen3-VL: align_corners=true bilinear 2D pos_embed + 2D RoPE */
+	Learned2DBicubic  = 2u, /* SigLIP: fixed or bicubic-resized 2D pos_embed */
+};
+
+enum class VisionProjectorKind : uint8_t {
+	QwenSpatialMerger = 0u, /* 2x2 concat -> LN -> FC1 -> exact GELU -> FC2 */
+	PixtralMergerMlp  = 1u, /* optional spatial patch merger + FC1 -> GELU -> FC2 */
+	SigLipAvgPoolRms  = 2u, /* 2D avg-pool -> Gemma (1+w) RMSNorm -> Linear */
+	Mlp2LayerGelu     = 3u, /* FC1 -> GELU -> FC2 (LLaVA-SigLIP / generic) */
+};
+
+enum class VisionDetailLevel : uint8_t {
+	Auto = 0u,
+	Low  = 1u,
+	High = 2u,
+};
+
+inline const char *vision_arch_name(VisionArch a)
+{
+	switch (a) {
+	case VisionArch::None:    return "none";
+	case VisionArch::Qwen3Vl: return "qwen3_vl";
+	case VisionArch::Pixtral: return "pixtral";
+	case VisionArch::SigLip:  return "siglip";
+	}
+	return "unknown";
+}
+
+inline bool is_vision_canonical_name(std::string_view name)
+{
+	return name.size() >= 7u && name.compare(0u, 7u, "vision.") == 0;
+}
+
+struct VisionConfig {
+	VisionArch          arch           = VisionArch::None;
+	VisionNormKind      norm_kind      = VisionNormKind::LayerNorm;
+	VisionActKind       act_kind       = VisionActKind::GeluTanh;
+	VisionPosEmbedKind  pos_embed_kind = VisionPosEmbedKind::None;
+	VisionProjectorKind projector_kind = VisionProjectorKind::QwenSpatialMerger;
+
+	bool has_pre_norm             = false; /* Pixtral ln_pre */
+	bool has_post_norm            = false; /* SigLIP post_layernorm */
+	bool has_qkv_bias             = true;
+	bool has_mlp_bias             = true;
+	bool has_patch_bias           = true;
+	bool has_spatial_patch_merger = false; /* Pixtral 3 / Ministral 3 spatial merger */
+	bool soft_emb_norm_offset_applied = false; /* GGUF Gemma3: mm.soft_emb_norm.weight already has +1 baked in */
+	bool vision_rope_interleaved      = false; /* GGUF Pixtral: Q/K stored as interleaved RoPE pairs */
+	bool patch_embed_channels_last    = false; /* MLX VLM: kernel stored [out,(kT,)kH,kW,in] */
+	bool use_bilinear_resize          = false; /* Gemma 3 / HF resample==2 */
+	int32_t vision_feature_layer      = -1;    /* HF hidden_states index; -1 = all blocks */
+
+	uint32_t depth                   = 0u;
+	uint32_t hidden_size             = 0u;
+	uint32_t intermediate_size       = 0u;
+	uint32_t out_hidden_size         = 0u;
+	uint32_t num_heads               = 0u;
+	uint32_t in_channels             = 3u;
+	uint32_t patch_size              = 16u;
+	uint32_t temporal_patch_size     = 1u; /* 2 for Qwen3Vl, 1 for Pixtral/SigLIP */
+	uint32_t spatial_merge_size      = 1u; /* 2 for Qwen3Vl (and Pixtral w/ merger) */
+	uint32_t num_position_embeddings = 0u; /* e.g. 2304 (48x48) for Qwen3Vl */
+	uint32_t image_size              = 0u; /* e.g. 896 for Gemma 3, 1024 for Pixtral */
+	uint32_t mm_tokens_per_image     = 0u; /* e.g. 256 for Gemma 3 (16x16 post avg-pool) */
+	uint64_t min_pixels              = 0u; /* Qwen3Vl shortest_edge (default 65536) */
+	uint64_t max_pixels              = 0u; /* Qwen3Vl longest_edge (default 16777216) */
+
+	float rope_theta = 10000.0f;
+	float norm_eps   = 1e-6f;
+
+	float image_mean[3] = {0.5f, 0.5f, 0.5f};
+	float image_std[3]  = {0.5f, 0.5f, 0.5f};
+
+	/* Optional Qwen3-VL DeepStack intermediate ViT block indices (0-based). */
+	std::vector<uint32_t> deepstack_visual_indexes;
+
+	/* Optional multimodal framing token IDs (-1 when unset). */
+	int32_t image_token_id        = -1;
+	int32_t vision_start_token_id = -1;
+	int32_t vision_end_token_id   = -1;
+	int32_t image_break_token_id  = -1;
+	int32_t image_end_token_id    = -1;
+
+	uint32_t head_dim() const
+	{
+		return (num_heads > 0u) ? (hidden_size / num_heads) : 0u;
+	}
+
+	uint32_t patch_input_dim() const
+	{
+		return in_channels * temporal_patch_size * patch_size * patch_size;
+	}
+
+	bool valid() const
+	{
+		if (arch == VisionArch::None)
+			return false;
+		if (depth == 0u || hidden_size == 0u || intermediate_size == 0u ||
+		    out_hidden_size == 0u || num_heads == 0u ||
+		    (hidden_size % num_heads) != 0u)
+			return false;
+		if (in_channels == 0u || patch_size == 0u ||
+		    temporal_patch_size == 0u || spatial_merge_size == 0u)
+			return false;
+		return true;
+	}
+};
+
+/*
+ * Descriptor of one expanded image placeholder span inside a multimodal prompt's
+ * token sequence. Used for visual embedding injection, 3D MRoPE, and collision-free
+ * multimodal PrefixCache key construction.
+ */
+struct VisionImageSpan {
+	uint32_t token_offset = 0u; /* First visual placeholder token index in prompt_ids */
+	uint32_t n_tokens     = 0u; /* Number of visual embeddings injected (may be < span if Pixtral breaks) */
+	uint32_t grid_t       = 1u; /* Post-merge temporal count (1 for still images) */
+	uint32_t grid_h       = 0u; /* Post-merge height (merged_h) */
+	uint32_t grid_w       = 0u; /* Post-merge width (merged_w) */
+	uint32_t image_index  = 0u; /* Index into GenerateRequest::images */
+	/* Optional per-embedding prompt offsets when visual tokens are non-contiguous (e.g. Pixtral IMG_BREAK). */
+	std::vector<uint32_t> explicit_token_offsets;
+};
+
+} /* namespace cinder */
+
+#endif /* CINDER_ENGINE_VISION_CONFIG_H */
