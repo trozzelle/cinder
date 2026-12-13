@@ -141,6 +141,11 @@ public:
 };
 
 std::unique_ptr<VisionBackend> create_cpu_vision_backend();
+/*
+ * Metal ViT backend (FP16 linear weights + FP32 activations on Apple Silicon). Returns nullptr
+ * when no Metal device or kernel library is available. Implemented in engine/vision_metal.mm.
+ */
+std::unique_ptr<VisionBackend> create_metal_vision_backend();
 
 } /* namespace cinder */
 
