@@ -109,9 +109,8 @@ public:
 	 * Re-inserting an existing key keeps the draft state (secondary snapshot, MTP rows and boundary hidden state
 	 * of the primary snapshot) the new snapshot lacks.
 	 */
-	void insert(std::vector<int32_t> tokens,
-		    StateSnapshot primary_snap,
-		    StateSnapshot secondary_snap);
+	bool insert(std::vector<int32_t> tokens, StateSnapshot primary_snap,
+	            StateSnapshot secondary_snap);
 
 	/*
 	 * Persist dirty non-superseded RAM entries to SSD (most-recently-used /

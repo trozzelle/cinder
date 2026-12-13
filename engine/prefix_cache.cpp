@@ -356,13 +356,11 @@ void PrefixCache::record_miss()
 	misses_++;
 }
 
-void PrefixCache::insert(std::vector<int32_t> tokens,
-			 StateSnapshot primary_snap,
-			 StateSnapshot secondary_snap)
+bool PrefixCache::insert(std::vector<int32_t> tokens, StateSnapshot primary_snap,
+                         StateSnapshot secondary_snap)
 {
 	if (!enabled() || tokens.empty() || primary_snap.empty())
-		return;
-
+		return false;
 	auto entry = std::make_shared<PrefixCacheEntry>();
 	entry->tokens         = std::move(tokens);
 	entry->primary_snap   = std::move(primary_snap);
@@ -391,7 +389,7 @@ void PrefixCache::insert(std::vector<int32_t> tokens,
 					entry->primary_snap = old.primary_snap;
 				new_bytes = entry->byte_size();
 				if (new_bytes > max_bytes_)
-					return;
+					return false;
 				Slot slot{std::move(entry), ++use_clock_, new_bytes,
 					  /*dirty=*/true, /*disk_hit_pending=*/false};
 				cur_bytes_ -= entries_[i].bytes;
@@ -403,7 +401,7 @@ void PrefixCache::insert(std::vector<int32_t> tokens,
 		}
 
 		if (new_bytes > max_bytes_)
-			return;
+			return false;
 
 		Slot slot{std::move(entry), ++use_clock_, new_bytes,
 			  /*dirty=*/true, /*disk_hit_pending=*/false};
@@ -415,6 +413,7 @@ void PrefixCache::insert(std::vector<int32_t> tokens,
 spill_out:
 	if (!dirty_victims.empty())
 		spill_victims(dirty_victims, start_disk_gen);
+	return true;
 }
 
 void PrefixCache::evict_if_needed_locked(

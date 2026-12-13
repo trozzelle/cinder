@@ -1692,7 +1692,13 @@ void DualGpuEngine::ExecState::save_slot_checkpoint(SlotCtx &slot,
 	}
 
 	std::vector<int32_t> key(slot.processed.begin(), slot.processed.begin() + seq_n);
-	eng_.prefix_cache_->insert(std::move(key), std::move(ps), std::move(ss));
+	if (eng_.prefix_cache_->insert(std::move(key), std::move(ps), std::move(ss))) {
+		uint32_t created = 0u;
+		if (seq_n > slot.stats.cached_prompt_tokens)
+			created = seq_n - slot.stats.cached_prompt_tokens;
+		slot.stats.cache_created_tokens =
+			std::max(slot.stats.cache_created_tokens, created);
+	}
 }
 
 void DualGpuEngine::ExecState::finish_slot(uint32_t slot_id, int rc, const std::string &err_msg)
@@ -2604,6 +2610,8 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 		slot.state          = SlotState::Prefilling;
 		slot.prefill_t0     = SteadyClock::now();
 		slot.prefill_timing = true;
+		if (cached_len > 0u && slot.item.on_prefill_progress)
+			slot.item.on_prefill_progress(cached_len, prompt_len, cached_len);
 	}
 	update_status_gauges(has_external_waiters);
 }
@@ -3557,6 +3565,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			feed_copy_history(slot, slot.processed.data(), slot.processed.size());
 			if (slot.ckpt_target <= late_cached)
 				slot.ckpt_target = 0u;
+			if (slot.item.on_prefill_progress)
+				slot.item.on_prefill_progress(late_cached, prompt_len, late_cached);
 		}
 	}
 
@@ -3785,6 +3795,9 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 	feed_copy_history(slot, prompt_ids.data() + p, n);
 	if (slot.item.on_scope_prefill)
 		slot.item.on_scope_prefill(slot.pos);
+	if (slot.item.on_prefill_progress)
+		slot.item.on_prefill_progress(slot.pos, static_cast<uint32_t>(prompt_ids.size()),
+		                              slot.stats.cached_prompt_tokens);
 
 	/* Seal all completed 16-token blocks for immediate in-VRAM CoW prefix sharing */
 	commit_slot_kv_blocks(slot.id, slot.processed.data(), p, n,

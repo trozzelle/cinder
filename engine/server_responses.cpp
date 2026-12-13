@@ -601,11 +601,84 @@ int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &
 			if (!effort->is_string())
 				return reject(err, "reasoning.effort: must be a string");
 			out.enable_thinking = effort->as_string() != "none";
+			out.reasoning_effort = effort->as_string();
 		}
 	}
-	if (parse_sampling(body, out, err) != 0)
+	if (parse_sampling(body, out, err) != 0 ||
+	    parse_openai_sampler_fields(body, out.samplers, err) != 0)
 		return -EINVAL;
 	out.echo = build_echo(body, instructions, out);
+	return 0;
+}
+
+int parse_openai_sampler_fields(const JsonValue &body, OpenAiSamplerFields &out, std::string &err)
+{
+	out = OpenAiSamplerFields{};
+	/* The lower bounds also keep an explicit value from colliding with the "unset" sentinels (-1, 0 for >0 fields). */
+	auto number = [&](const char *key, float &dst, double lo, bool lo_inclusive) -> int {
+		const JsonValue *v = body.find(key);
+		if (!v || v->is_null())
+			return 0;
+		if (!v->is_number() || !std::isfinite(v->as_double()))
+			return reject(err, std::string(key) + ": must be a finite number");
+		const double d = v->as_double();
+		if (lo_inclusive ? d < lo : d <= lo)
+			return reject(err, std::string(key) + ": must be " +
+			                           (lo_inclusive ? ">= " : "> ") +
+			                           std::to_string(static_cast<int>(lo)));
+		dst = static_cast<float>(std::min(d, 1.0e30));
+		return 0;
+	};
+	auto integer = [&](const char *key, int64_t lo, int64_t hi, int64_t &dst,
+	                   bool &set) -> int {
+		const JsonValue *v = body.find(key);
+		set = false;
+		if (!v || v->is_null())
+			return 0;
+		int64_t n = 0;
+		if (!as_integer(*v, n))
+			return reject(err, std::string(key) + ": must be an integer");
+		if (n < lo)
+			return reject(err, std::string(key) +
+			                           ": must be an integer >= " + std::to_string(lo));
+		dst = std::min(n, hi);
+		set = true;
+		return 0;
+	};
+	if (number("min_p", out.min_p, 0.0, true) != 0 ||
+	    number("typical_p", out.typical_p, 0.0, false) != 0 ||
+	    number("repeat_penalty", out.repeat_penalty, 0.0, false) != 0 ||
+	    number("xtc_probability", out.xtc_probability, 0.0, true) != 0 ||
+	    number("xtc_threshold", out.xtc_threshold, 0.0, true) != 0 ||
+	    number("dry_multiplier", out.dry_multiplier, 0.0, true) != 0 ||
+	    number("dry_base", out.dry_base, 0.0, false) != 0)
+		return -EINVAL;
+	/* A value clamped to the int range stays out of range for the engine's own validation, which names the field. */
+	int64_t n = 0;
+	bool set = false;
+	if (integer("repeat_last_n", -1, 1000000, n, set) != 0)
+		return -EINVAL;
+	if (set)
+		out.repeat_last_n = static_cast<int32_t>(n);
+	if (integer("dry_penalty_last_n", -1, 1000000, n, set) != 0)
+		return -EINVAL;
+	if (set)
+		out.dry_penalty_last_n = static_cast<int32_t>(n);
+	if (integer("dry_allowed_length", 0, 1000000, n, set) != 0)
+		return -EINVAL;
+	if (set)
+		out.dry_allowed_length = static_cast<uint32_t>(n);
+	if (const JsonValue *b = body.find("dry_sequence_breakers"); b && !b->is_null()) {
+		if (!b->is_array())
+			return reject(err, "dry_sequence_breakers: must be an array of strings");
+		for (size_t i = 0u; i < b->as_array().size(); i++) {
+			if (!b->as_array()[i].is_string())
+				return reject(err, "dry_sequence_breakers[" + std::to_string(i) +
+				                           "]: must be a string");
+			out.dry_sequence_breakers.push_back(b->as_array()[i].as_string());
+		}
+		out.has_dry_sequence_breakers = true;
+	}
 	return 0;
 }
 

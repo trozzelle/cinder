@@ -20,8 +20,10 @@
 
 #include "grammar.h"
 #include "scheduler.h"
+#include "thinking_budget.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -61,6 +63,8 @@ struct ServerOptions {
 		-1; /* -1 = unlimited, 0 = forbid/close immediately (--thinking-token-budget) */
 	bool strict_thinking =
 		false; /* forbid <think> when thinking is disabled (--strict-thinking) */
+	uint32_t sse_keepalive_ms =
+		5000u; /* keep-alive frame interval while a streamed request is queued or prefilling; 0 = off */
 	std::string     scope_dir;
 	std::string     cors_origin; /* empty = loopback browser origins only; "*" or comma-separated http(s) origins */
 	std::string     api_key;     /* optional shared secret for Authorization: Bearer / X-Api-Key */
@@ -126,6 +130,14 @@ private:
 		TokenLogprob logprob;
 	};
 
+	/* One prefill chunk completed (PrefillProgressCallback), stamped on the worker thread. */
+	struct PrefillEvent {
+		uint32_t processed = 0u;
+		uint32_t total = 0u;
+		uint32_t cached = 0u;
+		std::chrono::steady_clock::time_point at;
+	};
+
 	struct PendingJob {
 		GenerateRequest req;
 		RunStats        stats;
@@ -133,10 +145,21 @@ private:
 		TokenLogprobCallback on_logprob;
 		ScopePrefillCallback on_scope_prefill;
 		ScopeTokenCallback   on_scope_token;
+		/*
+		 * Streaming handlers only; both run on the handler thread inside enqueue_and_wait. on_keepalive writes one
+		 * keep-alive frame (false: the peer is gone) and fires while no token has arrived for
+		 * ServerOptions::sse_keepalive_ms. on_prefill receives every prefill chunk event (the engine is only asked
+		 * to report them when it is set); `queued_at` is when the job entered the queue.
+		 */
+		std::function<bool()> on_keepalive;
+		std::function<void(const PrefillEvent &,
+		                   std::chrono::steady_clock::time_point queued_at)>
+			on_prefill;
 		std::atomic<bool> cancel_flag{false};
 		std::mutex      mu;
 		std::condition_variable cv;
 		std::deque<QueuedToken> token_queue;
+		std::deque<PrefillEvent> prefill_queue;
 		bool            done = false;
 		int             rc   = 0;
 		std::string     err;
@@ -275,6 +298,10 @@ private:
 	std::shared_ptr<const TokenTrie> token_trie_;
 	std::shared_ptr<const TokenTrie> token_trie();
 
+	/* Token ids of <think> / </think> for the thinking-budget constraint (resolved on first use, like the trie). */
+	std::shared_ptr<const ThinkingTokenIds> thinking_ids_;
+	std::shared_ptr<const ThinkingTokenIds> thinking_ids();
+
 	void worker_loop();
 	void accept_loop();
 	void handle_connection(int client_fd);
@@ -296,6 +323,17 @@ private:
 	std::string format_metrics(bool engine_resident) const;
 	std::string format_status_json(bool engine_resident) const;
 	std::string format_models_json() const;
+
+	/* What GET /v1/models reports about the loaded model; captured at every load, so it survives Phase::Dormant. */
+	struct ModelMetadata {
+		bool valid = false;
+		uint32_t context_length = 0u; /* the active --context-len */
+		uint32_t max_model_len = 0u;  /* the checkpoint's max_seq_len */
+		std::string architecture;
+		bool reasoning = false;
+	};
+	mutable std::mutex meta_mu_;
+	ModelMetadata model_meta_;
 	std::string format_health_json(int &http_code) const;
 
 	void fail_pending_jobs(std::deque<std::shared_ptr<PendingJob>> &jobs,
@@ -340,6 +378,23 @@ private:
 
 	bool parse_ready_json_request(int fd, const std::string &body, JsonValue &out, EngineLease &lease,
 				      ApiErrorStyle style = ApiErrorStyle::OpenAi);
+	/*
+	 * Per-request thinking budget: the effective cap on <think> tokens (-1: unlimited) and whether <think> is
+	 * forbidden outright. resolve_thinking_plan applies the precedence explicit budget (budget_tokens /
+	 * thinking_token_budget) > symbolic reasoning effort > ServerOptions::thinking_token_budget, and returns 0 or
+	 * 400 with the reason in err. compose_thinking_constraint wraps `inner` (a grammar constraint or null) in a
+	 * ThinkingBudgetConstraint whenever the plan is active, and returns `inner` untouched otherwise.
+	 */
+	struct ThinkingPlan {
+		int32_t max_thinking_tokens = -1;
+		bool strict_thinking = false;
+	};
+	int resolve_thinking_plan(int32_t explicit_budget, std::string_view effort,
+	                          bool enable_thinking, ThinkingPlan &plan, std::string &err) const;
+	std::shared_ptr<TokenConstraint>
+	compose_thinking_constraint(const ThinkingPlan &plan, bool enable_thinking,
+	                            const std::vector<int32_t> &prompt_ids,
+	                            std::shared_ptr<TokenConstraint> inner);
 	/* Returns 0, or the HTTP status of a rejected request with the reason in err. */
 	int  prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapterJob &out, std::string &err);
 
@@ -350,6 +405,9 @@ private:
 	void handle_embeddings(int fd, const std::string &body);
 	void handle_anthropic_messages(int fd, const std::string &body,
 				       const std::unordered_map<std::string, std::string> &headers);
+	void handle_anthropic_count_tokens(int fd, const std::string &body);
+	void handle_tokenize(int fd, const std::string &body);
+	void handle_detokenize(int fd, const std::string &body);
 	void handle_responses(int fd, const std::string &body,
 			      const std::unordered_map<std::string, std::string> &headers);
 };
