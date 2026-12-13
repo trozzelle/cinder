@@ -1,0 +1,715 @@
+/*
+ * Cinder: engine/vision_image.mm
+ *
+ * ImageIO / CoreGraphics raster + PDF decoder, strict base64, SSRF-guarded
+ * HTTP(S) loader. Compiled with -ObjC++ -fno-objc-arc: every CF/ObjC object is
+ * released manually (CFPtr RAII for CF, explicit release for ObjC).
+ */
+#include "vision_image.h"
+#include "prefix_disk_store.h"
+
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
+
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace cinder {
+
+namespace {
+
+constexpr uint64_t kMaxPixels = 64ull * 1024ull * 1024ull;
+constexpr int      kMaxRedirects = 5;
+
+int fail(std::string *err, const char *msg, int code)
+{
+	if (err)
+		*err = msg;
+	return code;
+}
+
+template <class T>
+struct CFPtr {
+	T p = nullptr;
+	CFPtr() = default;
+	explicit CFPtr(T v) : p(v) {}
+	CFPtr(const CFPtr &) = delete;
+	CFPtr &operator=(const CFPtr &) = delete;
+	~CFPtr()
+	{
+		if (p)
+			CFRelease(p);
+	}
+	operator T() const { return p; }
+};
+
+/* Release-once helper for CGColorSpace/CGContext which have dedicated releasers. */
+struct CtxPtr {
+	CGContextRef p = nullptr;
+	~CtxPtr()
+	{
+		if (p)
+			CGContextRelease(p);
+	}
+};
+
+bool is_pdf(const uint8_t *d, size_t n, std::string_view mime)
+{
+	if (n >= 5u && std::memcmp(d, "%PDF-", 5u) == 0)
+		return true;
+	constexpr std::string_view pdf = "application/pdf";
+	if (mime.size() >= pdf.size()) {
+		for (size_t i = 0u; i < pdf.size(); ++i)
+			if (std::tolower(static_cast<unsigned char>(mime[i])) != pdf[i])
+				return false;
+		return true;
+	}
+	return false;
+}
+
+/* Strip the X byte from RGBX and publish a DecodedImage. */
+void publish_rgbx(const std::vector<uint8_t> &rgbx, uint32_t w, uint32_t h,
+		  std::vector<DecodedImage> &out)
+{
+	DecodedImage img;
+	img.width  = w;
+	img.height = h;
+	img.rgb.resize(static_cast<size_t>(w) * h * 3u);
+	const uint8_t *s = rgbx.data();
+	uint8_t *d = img.rgb.data();
+	for (size_t i = 0u, n = static_cast<size_t>(w) * h; i < n; ++i, s += 4, d += 3) {
+		d[0] = s[0];
+		d[1] = s[1];
+		d[2] = s[2];
+	}
+	vision_compute_image_sha256(img);
+	out.push_back(std::move(img));
+}
+
+/* White-filled sRGB RGBX8 context over `buf`. */
+bool make_context(std::vector<uint8_t> &buf, uint32_t w, uint32_t h, CtxPtr &ctx,
+		  CFPtr<CGColorSpaceRef> &cs)
+{
+	cs.p = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+	if (!cs.p)
+		return false;
+	buf.assign(static_cast<size_t>(w) * h * 4u, 0xFFu);
+	ctx.p = CGBitmapContextCreate(buf.data(), w, h, 8u, static_cast<size_t>(w) * 4u, cs.p,
+				      static_cast<uint32_t>(kCGImageAlphaNoneSkipLast) |
+				      static_cast<uint32_t>(kCGBitmapByteOrder32Big));
+	if (!ctx.p)
+		return false;
+	CGContextSetRGBFillColor(ctx.p, 1.0, 1.0, 1.0, 1.0);
+	CGContextFillRect(ctx.p, CGRectMake(0, 0, w, h));
+	CGContextSetInterpolationQuality(ctx.p, kCGInterpolationHigh);
+	return true;
+}
+
+bool cf_number_u32(CFDictionaryRef d, CFStringRef key, int64_t &v)
+{
+	if (!d)
+		return false;
+	CFTypeRef n = CFDictionaryGetValue(d, key);
+	if (!n || CFGetTypeID(n) != CFNumberGetTypeID())
+		return false;
+	return CFNumberGetValue(static_cast<CFNumberRef>(n), kCFNumberSInt64Type, &v);
+}
+
+/* EXIF orientation -> affine transform mapping source (W x H, y-up) into the output canvas. */
+CGAffineTransform orientation_transform(int o, double W, double H)
+{
+	switch (o) {
+	case 2: return CGAffineTransformMake(-1, 0, 0, 1, W, 0);
+	case 3: return CGAffineTransformMake(-1, 0, 0, -1, W, H);
+	case 4: return CGAffineTransformMake(1, 0, 0, -1, 0, H);
+	case 5: return CGAffineTransformMake(0, -1, -1, 0, H, W);
+	case 6: return CGAffineTransformMake(0, -1, 1, 0, 0, W);
+	case 7: return CGAffineTransformMake(0, 1, 1, 0, 0, 0);
+	case 8: return CGAffineTransformMake(0, 1, -1, 0, H, 0);
+	default: return CGAffineTransformIdentity;
+	}
+}
+
+int decode_raster(const uint8_t *data, size_t len, const MediaLoadOptions &opt,
+		  std::vector<DecodedImage> &out, std::string *err)
+{
+	@autoreleasepool {
+		CFPtr<CFDataRef> cfd(CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, data,
+								static_cast<CFIndex>(len), kCFAllocatorNull));
+		if (!cfd.p)
+			return fail(err, "failed to wrap image bytes", -ENOMEM);
+		CFPtr<CGImageSourceRef> src(CGImageSourceCreateWithData(cfd.p, nullptr));
+		if (!src.p || CGImageSourceGetCount(src.p) == 0u)
+			return fail(err, "unsupported or corrupt image data", -EINVAL);
+
+		/* Decompression-bomb guard: inspect header properties before decoding. */
+		CFPtr<CFDictionaryRef> props(CGImageSourceCopyPropertiesAtIndex(src.p, 0u, nullptr));
+		int64_t pw = 0, ph = 0, orient = 1;
+		if (!cf_number_u32(props.p, kCGImagePropertyPixelWidth, pw) ||
+		    !cf_number_u32(props.p, kCGImagePropertyPixelHeight, ph) || pw <= 0 || ph <= 0)
+			return fail(err, "cannot determine image dimensions", -EINVAL);
+		if (pw > static_cast<int64_t>(opt.max_image_dim) || ph > static_cast<int64_t>(opt.max_image_dim) ||
+		    static_cast<uint64_t>(pw) * static_cast<uint64_t>(ph) > kMaxPixels)
+			return fail(err, "image dimensions exceed decompression limits", -EFBIG);
+		cf_number_u32(props.p, kCGImagePropertyOrientation, orient);
+		if (orient < 1 || orient > 8)
+			orient = 1;
+
+		CFPtr<CGImageRef> img(CGImageSourceCreateImageAtIndex(src.p, 0u, nullptr));
+		if (!img.p)
+			return fail(err, "image decode failed", -EINVAL);
+		const size_t iw = CGImageGetWidth(img.p), ih = CGImageGetHeight(img.p);
+		if (iw == 0u || ih == 0u || iw > opt.max_image_dim || ih > opt.max_image_dim ||
+		    static_cast<uint64_t>(iw) * ih > kMaxPixels)
+			return fail(err, "image dimensions exceed decompression limits", -EFBIG);
+
+		const bool swap = orient >= 5;
+		const uint32_t ow = static_cast<uint32_t>(swap ? ih : iw);
+		const uint32_t oh = static_cast<uint32_t>(swap ? iw : ih);
+		std::vector<uint8_t> buf;
+		CtxPtr ctx;
+		CFPtr<CGColorSpaceRef> cs;
+		if (!make_context(buf, ow, oh, ctx, cs))
+			return fail(err, "failed to create bitmap context", -ENOMEM);
+		CGContextConcatCTM(ctx.p, orientation_transform(static_cast<int>(orient),
+								static_cast<double>(iw), static_cast<double>(ih)));
+		CGContextDrawImage(ctx.p, CGRectMake(0, 0, static_cast<CGFloat>(iw), static_cast<CGFloat>(ih)), img.p);
+		publish_rgbx(buf, ow, oh, out);
+		return 0;
+	}
+}
+
+int decode_pdf(const uint8_t *data, size_t len, const MediaLoadOptions &opt,
+	       std::vector<DecodedImage> &out, std::string *err)
+{
+	@autoreleasepool {
+		CFPtr<CGDataProviderRef> prov(CGDataProviderCreateWithData(nullptr, data, len, nullptr));
+		if (!prov.p)
+			return fail(err, "failed to wrap PDF bytes", -ENOMEM);
+		CFPtr<CGPDFDocumentRef> doc(CGPDFDocumentCreateWithProvider(prov.p));
+		if (!doc.p)
+			return fail(err, "invalid PDF document", -EINVAL);
+		if (CGPDFDocumentIsEncrypted(doc.p) && !CGPDFDocumentUnlockWithPassword(doc.p, ""))
+			return fail(err, "encrypted PDF documents are not supported", -EPERM);
+		const size_t pages = CGPDFDocumentGetNumberOfPages(doc.p);
+		if (pages == 0u)
+			return fail(err, "PDF has no pages", -EINVAL);
+		const size_t n_render = std::min<size_t>(pages, opt.max_pdf_pages);
+		const double scale = static_cast<double>(std::clamp<uint32_t>(opt.pdf_dpi, 72u, 300u)) / 72.0;
+
+		for (size_t pi = 1u; pi <= n_render; ++pi) {
+			CGPDFPageRef page = CGPDFDocumentGetPage(doc.p, pi); /* not owned */
+			if (!page)
+				return fail(err, "failed to load PDF page", -EINVAL);
+			const CGRect box = CGPDFPageGetBoxRect(page, kCGPDFCropBox);
+			double bw = box.size.width * scale, bh = box.size.height * scale;
+			const int rot = ((CGPDFPageGetRotationAngle(page) % 360) + 360) % 360;
+			if (rot == 90 || rot == 270)
+				std::swap(bw, bh);
+			if (!(bw >= 1.0) || !(bh >= 1.0))
+				return fail(err, "degenerate PDF page size", -EINVAL);
+			const double longest = std::max(bw, bh);
+			if (longest > opt.max_image_dim) {
+				const double k = static_cast<double>(opt.max_image_dim) / longest;
+				bw *= k;
+				bh *= k;
+			}
+			const uint32_t w = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(bw)));
+			const uint32_t h = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(bh)));
+			if (w > opt.max_image_dim || h > opt.max_image_dim ||
+			    static_cast<uint64_t>(w) * h > kMaxPixels)
+				return fail(err, "PDF page exceeds decompression limits", -EFBIG);
+
+			std::vector<uint8_t> buf;
+			CtxPtr ctx;
+			CFPtr<CGColorSpaceRef> cs;
+			if (!make_context(buf, w, h, ctx, cs))
+				return fail(err, "failed to create bitmap context", -ENOMEM);
+			CGContextSaveGState(ctx.p);
+			CGContextConcatCTM(ctx.p, CGPDFPageGetDrawingTransform(page, kCGPDFCropBox,
+									       CGRectMake(0, 0, w, h), 0, true));
+			CGContextDrawPDFPage(ctx.p, page);
+			CGContextRestoreGState(ctx.p);
+			publish_rgbx(buf, w, h, out);
+		}
+		return 0;
+	}
+}
+
+/* Resolve host and reject if any address is in the SSRF blocklist. */
+int check_host_ssrf(const char *host, const char *port, std::string *err)
+{
+	struct addrinfo hints;
+	std::memset(&hints, 0, sizeof(hints));
+	hints.ai_family   = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	struct addrinfo *res = nullptr;
+	const int rc = getaddrinfo(host, port, &hints, &res);
+	if (rc != 0 || !res) {
+		if (res)
+			freeaddrinfo(res);
+		return fail(err, "failed to resolve image URL host", -EHOSTUNREACH);
+	}
+	bool blocked = false;
+	for (struct addrinfo *a = res; a; a = a->ai_next)
+		if (vision_is_ip_ssrf_blocked(a->ai_addr)) {
+			blocked = true;
+			break;
+		}
+	freeaddrinfo(res);
+	if (blocked)
+		return fail(err, "image URL resolves to a blocked (private/loopback/link-local) address", -EPERM);
+	return 0;
+}
+
+int check_url_ssrf(NSURL *url, std::string *err)
+{
+	NSString *scheme = [[url scheme] lowercaseString];
+	if (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"])
+		return fail(err, "unsupported image URL scheme", -EINVAL);
+	NSString *host = [url host];
+	if (!host || [host length] == 0u)
+		return fail(err, "image URL has no host", -EINVAL);
+	NSNumber *p = [url port];
+	const int port = p ? [p intValue] : ([scheme isEqualToString:@"https"] ? 443 : 80);
+	char portbuf[16];
+	std::snprintf(portbuf, sizeof(portbuf), "%d", port);
+	return check_host_ssrf([host UTF8String], portbuf, err);
+}
+
+} /* namespace */
+} /* namespace cinder */
+
+/* ---- NSURLSession delegate (global scope; manual retain/release) ---- */
+
+@interface CinderFetchDelegate : NSObject <NSURLSessionDataDelegate> {
+@public
+	NSMutableData     *body;
+	size_t             maxBytes;
+	int                redirects;
+	int                status;     /* 0 = ok, else negative errno */
+	std::string        message;
+	dispatch_semaphore_t done;
+}
+@end
+
+@implementation CinderFetchDelegate
+
+- (instancetype)initWithMaxBytes:(size_t)m
+{
+	if ((self = [super init])) {
+		body      = [[NSMutableData alloc] init];
+		maxBytes  = m;
+		redirects = 0;
+		status    = 0;
+		done      = dispatch_semaphore_create(0);
+	}
+	return self;
+}
+
+- (void)dealloc
+{
+	[body release];
+	dispatch_release(done);
+	[super dealloc];
+}
+
+- (void)URLSession:(NSURLSession *)session
+	      task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+	newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest *_Nullable))completionHandler
+{
+	(void)session;
+	(void)response;
+	std::string err;
+	int rc = 0;
+	@synchronized(self) {
+		if (++redirects > cinder::kMaxRedirects) {
+			rc = -ELOOP;
+			err = "too many redirects fetching image URL";
+		} else {
+			rc = cinder::check_url_ssrf([request URL], &err);
+		}
+		if (rc != 0) {
+			status  = rc;
+			message = err;
+		}
+	}
+	if (rc != 0) {
+		[task cancel];
+		completionHandler(nil);
+		return;
+	}
+	completionHandler(request);
+}
+
+- (void)URLSession:(NSURLSession *)session
+	  dataTask:(NSURLSessionDataTask *)task
+didReceiveResponse:(NSURLResponse *)response
+ completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler
+{
+	(void)session;
+	(void)task;
+	bool ok = true;
+	@synchronized(self) {
+		if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+			const NSInteger code = [(NSHTTPURLResponse *)response statusCode];
+			if (code < 200 || code >= 300) {
+				status  = -EIO;
+				message = "image URL returned HTTP status " + std::to_string((long)code);
+				ok = false;
+			}
+		}
+		const long long exp = [response expectedContentLength];
+		if (ok && exp > 0 && static_cast<unsigned long long>(exp) > maxBytes) {
+			status  = -EFBIG;
+			message = "image URL content exceeds max_raw_bytes";
+			ok = false;
+		}
+	}
+	completionHandler(ok ? NSURLSessionResponseAllow : NSURLSessionResponseCancel);
+}
+
+- (void)URLSession:(NSURLSession *)session
+	  dataTask:(NSURLSessionDataTask *)task
+    didReceiveData:(NSData *)data
+{
+	(void)session;
+	bool over = false;
+	@synchronized(self) {
+		if ([body length] + [data length] > maxBytes) {
+			status  = -EFBIG;
+			message = "image URL content exceeds max_raw_bytes";
+			over    = true;
+		} else {
+			[body appendData:data];
+		}
+	}
+	if (over)
+		[task cancel];
+}
+
+- (void)URLSession:(NSURLSession *)session
+	      task:(NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error
+{
+	(void)session;
+	(void)task;
+	@synchronized(self) {
+		if (error && status == 0) {
+			status  = ([error code] == NSURLErrorTimedOut) ? -ETIMEDOUT : -EIO;
+			message = std::string("image URL fetch failed: ") +
+				  [[error localizedDescription] UTF8String];
+		}
+	}
+	dispatch_semaphore_signal(done);
+}
+
+@end
+
+namespace cinder {
+
+namespace {
+
+int fetch_url(const std::string &url_str, const MediaLoadOptions &opt,
+	      std::vector<uint8_t> &bytes, std::string *err)
+{
+	@autoreleasepool {
+		NSString *s = [NSString stringWithUTF8String:url_str.c_str()];
+		NSURL *url = s ? [NSURL URLWithString:s] : nil;
+		if (!url)
+			return fail(err, "malformed image URL", -EINVAL);
+		int rc = check_url_ssrf(url, err);
+		if (rc != 0)
+			return rc;
+
+		NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+		const double secs = std::max<uint32_t>(opt.url_timeout_ms, 1u) / 1000.0;
+		cfg.timeoutIntervalForRequest  = secs;
+		cfg.timeoutIntervalForResource = secs;
+		cfg.HTTPCookieStorage = nil;
+		cfg.URLCache = nil;
+
+		CinderFetchDelegate *del = [[CinderFetchDelegate alloc] initWithMaxBytes:opt.max_raw_bytes];
+		NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:del delegateQueue:nil];
+		NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
+								   cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+							       timeoutInterval:secs];
+		NSURLSessionDataTask *task = [session dataTaskWithRequest:req];
+		[task resume];
+
+		const int64_t wait_ns = static_cast<int64_t>(secs * 1e9) + 1000000000ll;
+		if (dispatch_semaphore_wait(del->done, dispatch_time(DISPATCH_TIME_NOW, wait_ns)) != 0) {
+			@synchronized(del) {
+				if (del->status == 0) {
+					del->status  = -ETIMEDOUT;
+					del->message = "image URL fetch timed out";
+				}
+			}
+			[task cancel];
+			dispatch_semaphore_wait(del->done, dispatch_time(DISPATCH_TIME_NOW, 5000000000ll));
+		}
+		[session finishTasksAndInvalidate];
+
+		int status;
+		std::string msg;
+		@synchronized(del) {
+			status = del->status;
+			msg    = del->message;
+			if (status == 0) {
+				const uint8_t *p = static_cast<const uint8_t *>([del->body bytes]);
+				bytes.assign(p, p + [del->body length]);
+			}
+		}
+		[del release];
+		if (status != 0)
+			return fail(err, msg.c_str(), status);
+		if (bytes.empty())
+			return fail(err, "image URL returned an empty body", -EINVAL);
+		return 0;
+	}
+}
+
+inline void put_le32(uint8_t *p, uint32_t v)
+{
+	p[0] = static_cast<uint8_t>(v);
+	p[1] = static_cast<uint8_t>(v >> 8);
+	p[2] = static_cast<uint8_t>(v >> 16);
+	p[3] = static_cast<uint8_t>(v >> 24);
+}
+
+bool ci_prefix(std::string_view s, std::string_view p)
+{
+	if (s.size() < p.size())
+		return false;
+	for (size_t i = 0u; i < p.size(); ++i)
+		if (std::tolower(static_cast<unsigned char>(s[i])) != p[i])
+			return false;
+	return true;
+}
+
+} /* namespace */
+
+void vision_compute_image_sha256(DecodedImage &img)
+{
+	std::vector<uint8_t> buf(8u + img.rgb.size());
+	put_le32(buf.data(), img.width);
+	put_le32(buf.data() + 4u, img.height);
+	if (!img.rgb.empty())
+		std::memcpy(buf.data() + 8u, img.rgb.data(), img.rgb.size());
+	img.sha256 = sha256_bytes(buf.data(), buf.size());
+}
+
+static bool ipv4_blocked(uint32_t a /* host order */)
+{
+	const uint32_t o1 = a >> 24;
+	const uint32_t o2 = (a >> 16) & 0xFFu;
+	if (o1 == 127u || o1 == 0u || o1 == 10u)
+		return true;
+	if (o1 == 172u && (o2 & 0xF0u) == 16u)
+		return true;
+	if (o1 == 192u && o2 == 168u)
+		return true;
+	if (o1 == 169u && o2 == 254u)
+		return true;
+	if (o1 == 100u && (o2 & 0xC0u) == 64u)
+		return true;
+	if (o1 >= 224u) /* multicast 224/4 and reserved/broadcast 240/4 */
+		return true;
+	return false;
+}
+
+bool vision_is_ip_ssrf_blocked(const struct sockaddr *sa)
+{
+	if (!sa)
+		return true;
+	if (sa->sa_family == AF_INET) {
+		const auto *s4 = reinterpret_cast<const struct sockaddr_in *>(sa);
+		return ipv4_blocked(ntohl(s4->sin_addr.s_addr));
+	}
+	if (sa->sa_family == AF_INET6) {
+		const auto *s6 = reinterpret_cast<const struct sockaddr_in6 *>(sa);
+		const uint8_t *b = s6->sin6_addr.s6_addr;
+		bool zeros10 = true;
+		for (int i = 0; i < 10; ++i)
+			zeros10 = zeros10 && b[i] == 0u;
+		if (zeros10 && b[10] == 0xFFu && b[11] == 0xFFu) {
+			const uint32_t v4 = (uint32_t(b[12]) << 24) | (uint32_t(b[13]) << 16) |
+					    (uint32_t(b[14]) << 8) | uint32_t(b[15]);
+			return ipv4_blocked(v4);
+		}
+		bool zeros15 = zeros10 && b[10] == 0u && b[11] == 0u && b[12] == 0u && b[13] == 0u && b[14] == 0u;
+		if (zeros15 && (b[15] == 0u || b[15] == 1u)) /* :: and ::1 */
+			return true;
+		if ((b[0] & 0xFEu) == 0xFCu) /* fc00::/7 */
+			return true;
+		if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u) /* fe80::/10 */
+			return true;
+		if (b[0] == 0xFFu) /* ff00::/8 */
+			return true;
+		return false;
+	}
+	return true;
+}
+
+int vision_decode_base64(std::string_view b64, std::vector<uint8_t> &out, size_t max_bytes,
+			 std::string *err)
+{
+	out.clear();
+	auto val = [](unsigned char c) -> int {
+		if (c >= 'A' && c <= 'Z') return c - 'A';
+		if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+		if (c >= '0' && c <= '9') return c - '0' + 52;
+		if (c == '+') return 62;
+		if (c == '/') return 63;
+		return -1;
+	};
+	uint32_t acc = 0u;
+	int      nq  = 0;    /* data chars in current quantum */
+	int      pad = 0;    /* '=' seen in current quantum */
+	bool     finished = false;
+	for (const char ch : b64) {
+		const unsigned char c = static_cast<unsigned char>(ch);
+		if (c == '\r' || c == '\n' || c == '\t' || c == ' ')
+			continue;
+		if (finished)
+			return fail(err, "base64: data after final padding", -EINVAL);
+		if (c == '=') {
+			if (nq < 2)
+				return fail(err, "base64: misplaced padding", -EINVAL);
+			++pad;
+			if (nq + pad > 4)
+				return fail(err, "base64: excess padding", -EINVAL);
+			if (nq + pad == 4)
+				finished = true;
+			else
+				continue;
+		} else {
+			if (pad != 0)
+				return fail(err, "base64: data after padding", -EINVAL);
+			const int v = val(c);
+			if (v < 0)
+				return fail(err, "base64: illegal character", -EINVAL);
+			acc = (acc << 6) | static_cast<uint32_t>(v);
+			if (++nq < 4)
+				continue;
+		}
+		/* Complete quantum: nq data chars + pad '=' == 4. */
+		const int nbytes = nq - 1;
+		if (out.size() + static_cast<size_t>(nbytes) > max_bytes)
+			return fail(err, "base64: decoded data exceeds size limit", -EFBIG);
+		acc <<= 6 * pad;
+		if (nbytes >= 1) out.push_back(static_cast<uint8_t>(acc >> 16));
+		if (nbytes >= 2) out.push_back(static_cast<uint8_t>(acc >> 8));
+		if (nbytes >= 3) out.push_back(static_cast<uint8_t>(acc));
+		acc = 0u;
+		nq = 0;
+		if (!finished)
+			continue;
+		pad = 0;
+		/* only whitespace may follow; keep `finished` to reject more data */
+	}
+	if (nq != 0 || (pad != 0 && !finished))
+		return fail(err, "base64: truncated or unpadded input", -EINVAL);
+	if (out.empty())
+		return fail(err, "base64: empty payload", -EINVAL);
+	return 0;
+}
+
+int vision_decode_bytes(const uint8_t *data, size_t len, std::string_view mime_hint,
+			const MediaLoadOptions &opt, std::vector<DecodedImage> &out, std::string *err)
+{
+	if (!data || len == 0u)
+		return fail(err, "empty media payload", -EINVAL);
+	if (len > opt.max_raw_bytes)
+		return fail(err, "media payload exceeds max_raw_bytes", -EFBIG);
+	if (is_pdf(data, len, mime_hint))
+		return decode_pdf(data, len, opt, out, err);
+	return decode_raster(data, len, opt, out, err);
+}
+
+int vision_load_media_uri(std::string_view uri, const MediaLoadOptions &opt,
+			  std::vector<DecodedImage> &out, std::string *err, bool allow_raw_base64)
+{
+	if (ci_prefix(uri, "data:")) {
+		const size_t comma = uri.find(',');
+		if (comma == std::string_view::npos)
+			return fail(err, "malformed data URI", -EINVAL);
+		std::string_view header = uri.substr(5u, comma - 5u);
+		const size_t semi = header.find(';');
+		std::string_view mime = header.substr(0u, semi);
+		const bool b64 = header.size() >= 7u && ci_prefix(header.substr(header.size() - 7u), ";base64");
+		if (!b64)
+			return fail(err, "data URI must be base64-encoded", -EINVAL);
+		std::vector<uint8_t> bytes;
+		int rc = vision_decode_base64(uri.substr(comma + 1u), bytes, opt.max_raw_bytes, err);
+		if (rc != 0)
+			return rc;
+		return vision_decode_bytes(bytes.data(), bytes.size(), mime, opt, out, err);
+	}
+	if (ci_prefix(uri, "http://") || ci_prefix(uri, "https://")) {
+		if (!opt.allow_remote_urls)
+			return fail(err,
+				    "remote image URLs are disabled; pass data: base64 or enable --allow-image-urls",
+				    -EPERM);
+		std::vector<uint8_t> bytes;
+		int rc = fetch_url(std::string(uri), opt, bytes, err);
+		if (rc != 0)
+			return rc;
+		return vision_decode_bytes(bytes.data(), bytes.size(), {}, opt, out, err);
+	}
+	if (allow_raw_base64 && uri.find(':') == std::string_view::npos) {
+		std::vector<uint8_t> bytes;
+		int rc = vision_decode_base64(uri, bytes, opt.max_raw_bytes, err);
+		if (rc != 0)
+			return rc;
+		return vision_decode_bytes(bytes.data(), bytes.size(), {}, opt, out, err);
+	}
+	return fail(err, "unsupported media URI (expected data:, http(s)://, or raw base64)", -EINVAL);
+}
+
+int vision_load_media_file(const std::string &path, const MediaLoadOptions &opt,
+			   std::vector<DecodedImage> &out, std::string *err)
+{
+	if (!opt.allow_local_files)
+		return fail(err, "local file access is disabled for media inputs", -EPERM);
+	FILE *f = std::fopen(path.c_str(), "rb");
+	if (!f) {
+		const int e = errno ? errno : EIO;
+		return fail(err, "cannot open media file", -e);
+	}
+	std::vector<uint8_t> bytes;
+	uint8_t chunk[65536];
+	int rc = 0;
+	for (;;) {
+		const size_t n = std::fread(chunk, 1u, sizeof(chunk), f);
+		if (n > 0u) {
+			if (bytes.size() + n > opt.max_raw_bytes) {
+				rc = fail(err, "media file exceeds max_raw_bytes", -EFBIG);
+				break;
+			}
+			bytes.insert(bytes.end(), chunk, chunk + n);
+		}
+		if (n < sizeof(chunk)) {
+			if (std::ferror(f))
+				rc = fail(err, "error reading media file", -EIO);
+			break;
+		}
+	}
+	std::fclose(f);
+	if (rc != 0)
+		return rc;
+	return vision_decode_bytes(bytes.data(), bytes.size(), {}, opt, out, err);
+}
+
+} /* namespace cinder */
