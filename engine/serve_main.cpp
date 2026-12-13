@@ -87,10 +87,14 @@ void print_usage(const char *prog)
 		"(MLX/FP8/NVFP4/compressed-tensors/EXL3) (required)\n"
 		"  --draft-model <path>        External draft model path (speculative mode)\n"
 		"  --mtp-model <path>          Separate MTP model path (--draft-mode mtp)\n"
-		"  --dflash2-model <dir>       DFlash2DraftModel checkpoint directory (--draft-mode dflash2; draft-gpu must equal target-gpu)\n"
-		"  --mode <mode>               auto | single-cpu | single-metal | single-hip | single-cuda |\n"
-		"                              layer-split | expert-split | speculative | prefill-decode | prefill-accel\n"
-		"  --auto-policy <policy>      hip-first | metal-first | unified-first | metal-only\n"
+		"  --dflash2-model <dir>       DFlash2DraftModel checkpoint directory "
+		"(--draft-mode dflash2; draft-gpu must equal target-gpu)\n"
+		"  --mode <mode>               auto | single-cpu | single-metal | single-hip | "
+		"single-cuda |\n"
+		"                              layer-split | expert-split | speculative | "
+		"prefill-decode | prefill-accel\n"
+		"  --auto-policy <policy>      hip-first | metal-first | unified-first | "
+		"metal-only\n"
 		"                              (default: $CINDER_AUTO_POLICY or hip-first)\n"
 		"  --estimate-only             Print preflight memory/placement plan and exit (0 "
 		"fits, 3 no fit)\n"
@@ -106,7 +110,8 @@ void print_usage(const char *prog)
 		"auto)\n"
 		"  --first-gpu / --second-gpu  cpu | metal | hip\n"
 		"  --prefill-gpu / --decode-gpu cpu | metal | hip\n"
-		"  --pd-min-prompt-tokens <N>  Short-prompt/suffix decode-GPU bypass threshold (default: 256; 0 = always offload)\n"
+		"  --pd-min-prompt-tokens <N>  Short-prompt/suffix decode-GPU bypass threshold "
+		"(default: 256; 0 = always offload)\n"
 		"  --draft-mode <mode>         external | mtp | dflash2 (default: external)\n"
 		"  --draft-gpu / --target-gpu  cpu | metal | hip\n"
 		"  --draft-tokens <K>          Speculative draft tokens per round (default: 4; "
@@ -362,8 +367,9 @@ int main(int argc, char **argv)
 	}
 	if (sopts.engine.prefix_cache_disk_mb > 0u) {
 		if (sopts.engine.prefix_cache_slots == 0u || sopts.engine.prefix_cache_mb == 0u) {
-			std::fprintf(stderr,
-				     "[cinder-serve] warning: --prefix-cache-disk-mb has no effect when host-RAM prefix caching is disabled (--prefix-cache-slots 0 or --prefix-cache-mb 0)\n");
+			std::fprintf(stderr, "[cinder-serve] warning: --prefix-cache-disk-mb has "
+			                     "no effect when host-RAM prefix caching is disabled "
+			                     "(--prefix-cache-slots 0 or --prefix-cache-mb 0)\n");
 		}
 	}
 	if (sopts.engine.max_batch_size == 0u)

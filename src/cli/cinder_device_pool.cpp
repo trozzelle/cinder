@@ -120,11 +120,12 @@ FitRequest make_fit_request(const RouterModelConfig &m, AutoPolicy router_policy
 		r.second_gpu     = m.second_gpu.value_or(r.second_gpu);
 		r.split_layer    = m.split_layer.value_or(0u);
 		r.expert_ratio   = static_cast<float>(m.expert_ratio.value_or(0.0));
-	} else if (!m.mode_auto && (m.mode == FitExecMode::PrefillDecode || m.mode == FitExecMode::PrefillAccel)) {
-		r.has_first_gpu  = m.prefill_gpu.has_value();
-		r.first_gpu      = m.prefill_gpu.value_or(r.first_gpu);
+	} else if (!m.mode_auto &&
+	           (m.mode == FitExecMode::PrefillDecode || m.mode == FitExecMode::PrefillAccel)) {
+		r.has_first_gpu = m.prefill_gpu.has_value();
+		r.first_gpu = m.prefill_gpu.value_or(r.first_gpu);
 		r.has_second_gpu = m.decode_gpu.has_value();
-		r.second_gpu     = m.decode_gpu.value_or(r.second_gpu);
+		r.second_gpu = m.decode_gpu.value_or(r.second_gpu);
 		if (m.mode == FitExecMode::PrefillAccel)
 			r.split_layer = m.split_layer.value_or(0u);
 	}
@@ -1080,8 +1081,8 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m,
 	 * settings from the config reach the child only through the plan (the planner honors explicit
 	 * ones), so the launched layout is always the reserved one. */
 	add("--mode", fit_exec_mode_name(plan.chosen_mode));
-	const bool layer_split   = plan.chosen_mode == FitExecMode::LayerSplit;
-	const bool expert_split  = plan.chosen_mode == FitExecMode::ExpertSplit;
+	const bool layer_split = plan.chosen_mode == FitExecMode::LayerSplit;
+	const bool expert_split = plan.chosen_mode == FitExecMode::ExpertSplit;
 	const bool prefill_accel = plan.chosen_mode == FitExecMode::PrefillAccel;
 	if (layer_split || expert_split) {
 		add("--first-gpu", fit_gpu_choice_name(plan.first_gpu));

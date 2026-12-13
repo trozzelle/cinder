@@ -3522,15 +3522,19 @@ void test_engine_modes_match_single_cpu()
 		/* prefill-accel: partial-layer [0, K) remote prefill + BoundaryHidden handoff to secondary [K, L) */
 		for (int variant = 0; variant < 2; variant++) {
 			EngineOptions o = single;
-			o.mode          = ExecMode::PrefillAccel;
-			o.split_layer   = 1u;
-			o.wire_f32      = (variant == 1);
+			o.mode = ExecMode::PrefillAccel;
+			o.split_layer = 1u;
+			o.wire_f32 = (variant == 1);
 			o.prefill_chunk = (variant == 0) ? 64u : 6u;
-			const std::string what = tag + (variant == 0 ? " / prefill-accel" : " / prefill-accel, chunked+f32");
+			const std::string what =
+				tag + (variant == 0 ? " / prefill-accel"
+			                            : " / prefill-accel, chunked+f32");
 			RunStats st;
-			if (!engine_run(o, prompt, st, what) || !same_generation(st, ref, 2e-3, what))
+			if (!engine_run(o, prompt, st, what) ||
+			    !same_generation(st, ref, 2e-3, what))
 				return;
-			CHECK(st.state_transfer_bytes > 0u, "prefill-accel streams [0, K) state and boundary hidden");
+			CHECK(st.state_transfer_bytes > 0u,
+			      "prefill-accel streams [0, K) state and boundary hidden");
 		}
 
 		/* native MTP speculation: embedded block, standalone MTP checkpoint, chunk-by-chunk MTP prefill */
@@ -3672,13 +3676,13 @@ void test_engine_embeddings_match_oracle()
 		uint32_t    chunk;
 	};
 	const Case cases[] = {{"single-cpu", ExecMode::SingleCpu, 64u},
-			      {"single-cpu, chunked prefill", ExecMode::SingleCpu, 6u},
-			      {"layer-split", ExecMode::LayerSplit, 64u},
-			      {"layer-split, chunked prefill", ExecMode::LayerSplit, 6u},
-			      {"expert-split", ExecMode::ExpertSplit, 64u},
-			      {"prefill-decode", ExecMode::PrefillDecode, 64u},
-			      {"prefill-accel", ExecMode::PrefillAccel, 64u},
-			      {"native MTP target", ExecMode::Speculative, 64u}};
+	                      {"single-cpu, chunked prefill", ExecMode::SingleCpu, 6u},
+	                      {"layer-split", ExecMode::LayerSplit, 64u},
+	                      {"layer-split, chunked prefill", ExecMode::LayerSplit, 6u},
+	                      {"expert-split", ExecMode::ExpertSplit, 64u},
+	                      {"prefill-decode", ExecMode::PrefillDecode, 64u},
+	                      {"prefill-accel", ExecMode::PrefillAccel, 64u},
+	                      {"native MTP target", ExecMode::Speculative, 64u}};
 	for (const Case &k : cases) {
 		EngineOptions o = single;
 		o.mode          = k.mode;
