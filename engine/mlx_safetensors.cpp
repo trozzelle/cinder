@@ -66,6 +66,8 @@ void MlxSafetensorsStore::close()
 {
 	archive_.close();
 	recipes_.clear();
+	has_vision_ = false;
+	patch_embed_channels_last_ = false;
 	recipe_index_.clear();
 }
 
@@ -598,9 +600,11 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 				set_err(err, "RMSNorm byte size overflow on '" + raw_name + "'");
 				return -EINVAL;
 			}
-			rec.transform    = (has_mlx_quant && cfg.arch != ArchKind::Gemma3)
-							 ? TransformKind::CastF32
-							 : TransformKind::NormAddOneF32;
+			const bool mlx_prebaked_plus_one = has_mlx_quant &&
+			                                   (cfg.arch != ArchKind::Gemma) &&
+			                                   (cfg.arch != ArchKind::Gemma3);
+			rec.transform = mlx_prebaked_plus_one ? TransformKind::CastF32
+			                                      : TransformKind::NormAddOneF32;
 			rec.view.format  = WeightFormat::GgmlBlock;
 			rec.view.type    = GgmlType::F32;
 			rec.view.ndims   = 1u;
@@ -643,9 +647,33 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		rec.transform   = TransformKind::Direct;
 		rec.view.format = WeightFormat::GgmlBlock;
 		rec.view.type   = gt;
-		rec.view.ndims  = static_cast<uint32_t>(std::min<size_t>(rt.shape.size(), 4u));
-		for (uint32_t i = 0; i < rec.view.ndims; i++)
-			rec.view.dims[i] = rt.shape[rec.view.ndims - 1u - i];
+		if (canon == "vision.patch_embed.weight" && rt.shape.size() > 2u) {
+			/* Conv patch kernel [out, in, (t,) kh, kw] -> 2D [in_flat, out]. MLX VLM
+			 * exports store it channels-last: [out, (t,) kh, kw, in]. */
+			if (rt.shape.size() >= 4u) {
+				uint64_t in_ch = 3u;
+				if (const JsonValue *vc = config_json.find("vision_config"); vc && vc->is_object()) {
+					for (const char *k : {"in_channels", "in_chans", "num_channels"}) {
+						if (const JsonValue *v = vc->find(k); v && v->is_number() && v->as_int(0) > 0) {
+							in_ch = static_cast<uint64_t>(v->as_int(0));
+							break;
+						}
+					}
+				}
+				if (rt.shape.back() == in_ch && rt.shape[1] != in_ch)
+					patch_embed_channels_last_ = true;
+			}
+			uint64_t in_flat = 1u;
+			for (size_t i = 1u; i < rt.shape.size(); i++)
+				in_flat *= rt.shape[i];
+			rec.view.ndims   = 2u;
+			rec.view.dims[0] = in_flat;
+			rec.view.dims[1] = rt.shape[0];
+		} else {
+			rec.view.ndims = static_cast<uint32_t>(std::min<size_t>(rt.shape.size(), 4u));
+			for (uint32_t i = 0u; i < rec.view.ndims; i++)
+				rec.view.dims[i] = rt.shape[rec.view.ndims - 1u - i];
+		}
 		rec.view.data   = rt.data;
 		rec.view.nbytes = rt.nbytes;
 		rec.view.bundle = weight_bundle_from_tensor_view(rec.view);
@@ -654,8 +682,6 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 
 	for (const auto &kv : raw_tensors) {
 		const std::string &raw_name = kv.first;
-		if (hf_is_vision_key(raw_name))
-			continue;
 		if (ends_with(raw_name, ".scales") || ends_with(raw_name, ".biases"))
 			continue;
 
@@ -664,8 +690,13 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		int32_t exp_idx = -1;
 		std::string exp_kind;
 		uint32_t exp_layer = 0;
-		if (!hf_map_to_canonical(stripped, cfg, canon, &exp_idx, &exp_kind, &exp_layer))
+		if (hf_is_vision_key(raw_name)) {
+			if (!hf_map_vision_tensor_name(raw_name, canon))
+				continue;
+			has_vision_ = true;
+		} else if (!hf_map_to_canonical(stripped, cfg, canon, &exp_idx, &exp_kind, &exp_layer)) {
 			continue;
+		}
 
 		TensorRecipe rec;
 		int rc = build_single_recipe(raw_name, canon, kv.second, rec);
@@ -811,6 +842,22 @@ int MlxSafetensorsStore::parse_model_config(ModelConfig &out, std::string *err) 
 	}
 	out = archive_.config();
 	return 0;
+}
+
+int MlxSafetensorsStore::parse_vision_config(VisionConfig &out, std::string *err) const
+{
+	if (!is_open()) {
+		set_err(err, "MlxSafetensorsStore is not open");
+		return -EINVAL;
+	}
+	if (!has_vision_) {
+		set_err(err, "model store does not contain a vision encoder");
+		return -ENOTSUP;
+	}
+	const int rc = hf_parse_vision_config(archive_.dir_path(), archive_.config_json(), out, err);
+	if (rc == 0)
+		out.patch_embed_channels_last = patch_embed_channels_last_;
+	return rc;
 }
 
 int MlxSafetensorsStore::load_tokenizer(Tokenizer &tok, std::string *err) const

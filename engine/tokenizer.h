@@ -150,10 +150,22 @@ public:
 	uint32_t vocab_size() const { return static_cast<uint32_t>(vocab_.size()); }
 	int32_t  bos_id() const { return bos_id_; }
 	int32_t  eos_id() const { return eos_id_; }
-	int32_t  cls_id() const { return cls_id_; }
-	int32_t  sep_id() const { return sep_id_; }
-	int32_t  pad_id() const { return pad_id_; }
-	int32_t  unk_id() const { return unk_id_; }
+	int32_t cls_id() const
+	{
+		return cls_id_;
+	}
+	int32_t sep_id() const
+	{
+		return sep_id_;
+	}
+	int32_t pad_id() const
+	{
+		return pad_id_;
+	}
+	int32_t unk_id() const
+	{
+		return unk_id_;
+	}
 	bool     is_eos(int32_t id) const;
 	std::vector<int32_t> eos_token_ids() const;
 	/*
@@ -164,7 +176,10 @@ public:
 	/* True for Llama 3.x header-token vocabularies (<|start_header_id|> chat format). */
 	bool     has_llama3_chat_tokens() const;
 	bool     is_gpt2_bpe() const { return is_gpt2_; }
-	bool     is_wordpiece() const { return is_wordpiece_; }
+	bool is_wordpiece() const
+	{
+		return is_wordpiece_;
+	}
 	bool     add_bos_default() const { return add_bos_default_; }
 	bool     should_add_bos(const std::string &text) const;
 	/* The model's Jinja chat template (explicit file, GGUF tokenizer.chat_template, HF chat_template.jinja or tokenizer_config.json); empty if none. */
@@ -183,17 +198,17 @@ private:
 
 	int32_t bos_id_  = -1;
 	int32_t eos_id_  = -1;
-	int32_t cls_id_  = -1;
-	int32_t sep_id_  = -1;
-	int32_t pad_id_  = -1;
-	int32_t unk_id_  = -1;
-	bool    is_wordpiece_      = false;
-	bool    wp_lowercase_      = true;
-	bool    wp_strip_accents_  = true;
-	bool    wp_handle_chinese_ = true;
-	bool    wp_gguf_phantom_space_ = false;
-	std::string wp_prefix_     = "##";
-	uint32_t    wp_max_word_chars_ = 100u;
+	int32_t cls_id_ = -1;
+	int32_t sep_id_ = -1;
+	int32_t pad_id_ = -1;
+	int32_t unk_id_ = -1;
+	bool is_wordpiece_ = false;
+	bool wp_lowercase_ = true;
+	bool wp_strip_accents_ = true;
+	bool wp_handle_chinese_ = true;
+	bool wp_gguf_phantom_space_ = false;
+	std::string wp_prefix_ = "##";
+	uint32_t wp_max_word_chars_ = 100u;
 	bool    is_gpt2_ = false;
 	bool    pre_o200k_ = false;
 	bool    add_bos_default_ = false;

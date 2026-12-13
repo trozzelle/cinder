@@ -33,16 +33,17 @@
 
 using namespace cinder;
 
-namespace {
+namespace
+{
 
 int g_failures = 0;
 
-#define CHECK(cond, msg)                                                                        \
-	do {                                                                                    \
-		if (!(cond)) {                                                                  \
-			std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
-			g_failures++;                                                           \
-		}                                                                               \
+#define CHECK(cond, msg)                                                                           \
+	do {                                                                                       \
+		if (!(cond)) {                                                                     \
+			std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));     \
+			g_failures++;                                                              \
+		}                                                                                  \
 	} while (0)
 
 void test_swa_ring_sizing()
@@ -69,18 +70,22 @@ void test_rope_math_oracle()
 	/* 1. Validation failures */
 	RopeScalingParams bad{};
 	CHECK(compute_rope_inv_freq(0u, 10000.0f, bad, inv, mscale) == -EINVAL, "dim=0 rejected");
-	CHECK(compute_rope_inv_freq(63u, 10000.0f, bad, inv, mscale) == -EINVAL, "odd dim rejected");
+	CHECK(compute_rope_inv_freq(63u, 10000.0f, bad, inv, mscale) == -EINVAL,
+	      "odd dim rejected");
 	CHECK(compute_rope_inv_freq(64u, 0.0f, bad, inv, mscale) == -EINVAL, "theta=0 rejected");
 	bad.factor = 0.0f;
-	CHECK(compute_rope_inv_freq(64u, 10000.0f, bad, inv, mscale) == -EINVAL, "factor=0 rejected");
+	CHECK(compute_rope_inv_freq(64u, 10000.0f, bad, inv, mscale) == -EINVAL,
+	      "factor=0 rejected");
 	bad = RopeScalingParams{};
 	bad.type = RopeScalingType::Llama3;
 	bad.orig_ctx = 0u;
-	CHECK(compute_rope_inv_freq(64u, 500000.0f, bad, inv, mscale) == -EINVAL, "llama3 orig_ctx=0 rejected");
+	CHECK(compute_rope_inv_freq(64u, 500000.0f, bad, inv, mscale) == -EINVAL,
+	      "llama3 orig_ctx=0 rejected");
 	bad.orig_ctx = 8192u;
 	bad.low_freq_factor = 4.0f;
 	bad.high_freq_factor = 4.0f;
-	CHECK(compute_rope_inv_freq(64u, 500000.0f, bad, inv, mscale) == -EINVAL, "llama3 high<=low rejected");
+	CHECK(compute_rope_inv_freq(64u, 500000.0f, bad, inv, mscale) == -EINVAL,
+	      "llama3 high<=low rejected");
 
 	/* 2. Standard None */
 	RopeScalingParams p_none{};
@@ -93,7 +98,7 @@ void test_rope_math_oracle()
 
 	/* 3. Linear */
 	RopeScalingParams p_lin{};
-	p_lin.type   = RopeScalingType::Linear;
+	p_lin.type = RopeScalingType::Linear;
 	p_lin.factor = 8.0f;
 	CHECK(compute_rope_inv_freq(64u, 1000000.0f, p_lin, inv, mscale) == 0, "Linear succeeds");
 	CHECK(std::fabs(mscale - 1.0f) < 1e-6f, "Linear mscale=1");
@@ -104,10 +109,10 @@ void test_rope_math_oracle()
 
 	/* 4. Llama 3 wavelength bands */
 	RopeScalingParams p_l3{};
-	p_l3.type             = RopeScalingType::Llama3;
-	p_l3.factor           = 8.0f;
-	p_l3.orig_ctx         = 8192u;
-	p_l3.low_freq_factor  = 1.0f;
+	p_l3.type = RopeScalingType::Llama3;
+	p_l3.factor = 8.0f;
+	p_l3.orig_ctx = 8192u;
+	p_l3.low_freq_factor = 1.0f;
 	p_l3.high_freq_factor = 4.0f;
 	CHECK(compute_rope_inv_freq(128u, 500000.0f, p_l3, inv, mscale) == 0, "Llama3 succeeds");
 	CHECK(inv.size() == 64u && std::fabs(mscale - 1.0f) < 1e-6f, "Llama3 size/mscale");
@@ -119,19 +124,19 @@ void test_rope_math_oracle()
 
 	/* 5. YaRN matches mla_rope_inv_freq bit-for-bit */
 	RopeScalingParams p_yarn{};
-	p_yarn.type           = RopeScalingType::Yarn;
-	p_yarn.factor         = 32.0f;
-	p_yarn.orig_ctx       = 4096u;
-	p_yarn.beta_fast      = 32.0f;
-	p_yarn.beta_slow      = 1.0f;
-	p_yarn.mscale         = 1.0f;
+	p_yarn.type = RopeScalingType::Yarn;
+	p_yarn.factor = 32.0f;
+	p_yarn.orig_ctx = 4096u;
+	p_yarn.beta_fast = 32.0f;
+	p_yarn.beta_slow = 1.0f;
+	p_yarn.mscale = 1.0f;
 	p_yarn.mscale_all_dim = 0.0f;
 	CHECK(compute_rope_inv_freq(64u, 150000.0f, p_yarn, inv, mscale) == 0, "YaRN succeeds");
 
 	MlaParams mp{};
-	mp.qk_rope_head_dim    = 64u;
-	mp.rope_yarn_factor    = 32.0f;
-	mp.rope_yarn_orig_ctx  = 4096u;
+	mp.qk_rope_head_dim = 64u;
+	mp.rope_yarn_factor = 32.0f;
+	mp.rope_yarn_orig_ctx = 4096u;
 	mp.rope_yarn_beta_fast = 32.0f;
 	mp.rope_yarn_beta_slow = 1.0f;
 	std::vector<float> mla_inv;
@@ -144,36 +149,41 @@ void test_rope_math_oracle()
 
 	/* YaRN explicit attention_factor overrides mscale */
 	p_yarn.attention_factor = 1.25f;
-	CHECK(compute_rope_inv_freq(64u, 150000.0f, p_yarn, inv, mscale) == 0, "YaRN attn_factor succeeds");
+	CHECK(compute_rope_inv_freq(64u, 150000.0f, p_yarn, inv, mscale) == 0,
+	      "YaRN attn_factor succeeds");
 	CHECK(std::fabs(mscale - 1.25f) < 1e-6f, "YaRN explicit attention_factor wins");
 
 	/* YaRN mscale_all_dim ratio */
 	p_yarn.attention_factor = 0.0f;
-	p_yarn.mscale           = 1.0f;
-	p_yarn.mscale_all_dim   = 1.0f;
-	CHECK(compute_rope_inv_freq(64u, 150000.0f, p_yarn, inv, mscale) == 0, "YaRN mscale_all_dim succeeds");
+	p_yarn.mscale = 1.0f;
+	p_yarn.mscale_all_dim = 1.0f;
+	CHECK(compute_rope_inv_freq(64u, 150000.0f, p_yarn, inv, mscale) == 0,
+	      "YaRN mscale_all_dim succeeds");
 	CHECK(std::fabs(mscale - 1.0f) < 1e-6f, "YaRN mscale == mscale_all_dim -> 1.0");
 	/* Explicit mscale=0 with mscale_all_dim>0 matches HF truthy guard -> get_mscale(factor, 1.0) */
-	p_yarn.mscale         = 0.0f;
+	p_yarn.mscale = 0.0f;
 	p_yarn.mscale_all_dim = 1.0f;
-	CHECK(compute_rope_inv_freq(64u, 150000.0f, p_yarn, inv, mscale) == 0, "YaRN mscale=0 mscale_all_dim=1 succeeds");
+	CHECK(compute_rope_inv_freq(64u, 150000.0f, p_yarn, inv, mscale) == 0,
+	      "YaRN mscale=0 mscale_all_dim=1 succeeds");
 	CHECK(std::fabs(mscale - exp_ms) < 1e-6f, "YaRN fallback uses get_mscale(factor, 1.0)");
 	/* Non-1 mscale without mscale_all_dim also falls back to get_mscale(factor, 1.0) */
-	p_yarn.mscale         = 2.0f;
+	p_yarn.mscale = 2.0f;
 	p_yarn.mscale_all_dim = 0.0f;
-	CHECK(compute_rope_inv_freq(64u, 150000.0f, p_yarn, inv, mscale) == 0, "YaRN mscale=2 mscale_all_dim=0 succeeds");
-	CHECK(std::fabs(mscale - exp_ms) < 1e-6f, "YaRN mscale without mscale_all_dim uses get_mscale(factor, 1.0)");
+	CHECK(compute_rope_inv_freq(64u, 150000.0f, p_yarn, inv, mscale) == 0,
+	      "YaRN mscale=2 mscale_all_dim=0 succeeds");
+	CHECK(std::fabs(mscale - exp_ms) < 1e-6f,
+	      "YaRN mscale without mscale_all_dim uses get_mscale(factor, 1.0)");
 }
 
 void test_model_config_swa_helpers()
 {
 	ModelConfig cfg{};
-	cfg.n_layers       = 4u;
-	cfg.n_kv_heads     = 4u;
-	cfg.head_dim       = 64u;
+	cfg.n_layers = 4u;
+	cfg.n_kv_heads = 4u;
+	cfg.head_dim = 64u;
 	cfg.sliding_window = 128u;
 	cfg.layer_sliding_windows = {128u, 0u, 128u, 0u};
-	cfg.rope_theta_local      = 10000.0f;
+	cfg.rope_theta_local = 10000.0f;
 
 	CHECK(cfg.has_any_swa(), "hybrid has_any_swa");
 	CHECK(cfg.has_any_full_kv(), "hybrid has_any_full_kv");
@@ -184,9 +194,9 @@ void test_model_config_swa_helpers()
 
 	/* layer_state_bytes caps SWA layers at W */
 	const size_t full_b = cfg.layer_state_bytes(1u, 1000u);
-	const size_t swa_b  = cfg.layer_state_bytes(0u, 1000u);
+	const size_t swa_b = cfg.layer_state_bytes(0u, 1000u);
 	CHECK(full_b == 2u * 1000u * 4u * 64u * 2u, "full layer state bytes");
-	CHECK(swa_b  == 2u * 128u * 4u * 64u * 2u, "SWA layer state bytes capped at W");
+	CHECK(swa_b == 2u * 128u * 4u * 64u * 2u, "SWA layer state bytes capped at W");
 	CHECK(tool_call_format_for(ArchKind::Mistral, false) == ToolCallFormat::Mistral,
 	      "ArchKind::Mistral auto tool call format");
 }
@@ -201,11 +211,13 @@ struct MiniGgufWriter {
 
 	static void push_u32(std::vector<uint8_t> &b, uint32_t v)
 	{
-		for (int i = 0; i < 4; i++) b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+		for (int i = 0; i < 4; i++)
+			b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
 	}
 	static void push_u64(std::vector<uint8_t> &b, uint64_t v)
 	{
-		for (int i = 0; i < 8; i++) b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+		for (int i = 0; i < 8; i++)
+			b.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
 	}
 	static void push_f32(std::vector<uint8_t> &b, float v)
 	{
@@ -246,7 +258,8 @@ struct MiniGgufWriter {
 		push_u32(kv_buf, 9u); /* GGUF_TYPE_ARRAY */
 		push_u32(kv_buf, 4u); /* UINT32 */
 		push_u64(kv_buf, arr.size());
-		for (uint32_t x : arr) push_u32(kv_buf, x);
+		for (uint32_t x : arr)
+			push_u32(kv_buf, x);
 		n_kv++;
 	}
 	void add_str_arr(const std::string &k, const std::vector<std::string> &vals)
@@ -255,17 +268,20 @@ struct MiniGgufWriter {
 		push_u32(kv_buf, 9u); /* GGUF_TYPE_ARRAY */
 		push_u32(kv_buf, 8u); /* GGUF_TYPE_STRING */
 		push_u64(kv_buf, vals.size());
-		for (const std::string &s : vals) push_str(kv_buf, s);
+		for (const std::string &s : vals)
+			push_str(kv_buf, s);
 		n_kv++;
 	}
 	void add_f32_tensor_vals(const std::string &name, const std::vector<uint64_t> &dims,
-				 const std::vector<float> &vals)
+	                         const std::vector<float> &vals)
 	{
-		while ((data_buf.size() & 31u) != 0u) data_buf.push_back(0u);
+		while ((data_buf.size() & 31u) != 0u)
+			data_buf.push_back(0u);
 		const uint64_t off = data_buf.size();
 		push_str(ti_buf, name);
 		push_u32(ti_buf, static_cast<uint32_t>(dims.size()));
-		for (uint64_t d : dims) push_u64(ti_buf, d);
+		for (uint64_t d : dims)
+			push_u64(ti_buf, d);
 		push_u32(ti_buf, 0u); /* F32 */
 		push_u64(ti_buf, off);
 		const size_t nb = vals.size() * sizeof(float);
@@ -276,12 +292,16 @@ struct MiniGgufWriter {
 	}
 	void add_f32_tensor(const std::string &name, const std::vector<uint64_t> &dims)
 	{
-		while ((data_buf.size() & 31u) != 0u) data_buf.push_back(0u);
+		while ((data_buf.size() & 31u) != 0u)
+			data_buf.push_back(0u);
 		const uint64_t off = data_buf.size();
 		push_str(ti_buf, name);
 		push_u32(ti_buf, static_cast<uint32_t>(dims.size()));
 		uint64_t ne = 1u;
-		for (uint64_t d : dims) { push_u64(ti_buf, d); ne *= d; }
+		for (uint64_t d : dims) {
+			push_u64(ti_buf, d);
+			ne *= d;
+		}
 		push_u32(ti_buf, 0u); /* F32 */
 		push_u64(ti_buf, off);
 		data_buf.resize(data_buf.size() + static_cast<size_t>(ne * 4u), 0u);
@@ -297,10 +317,12 @@ struct MiniGgufWriter {
 		push_u64(out, n_kv);
 		out.insert(out.end(), kv_buf.begin(), kv_buf.end());
 		out.insert(out.end(), ti_buf.begin(), ti_buf.end());
-		while ((out.size() & 31u) != 0u) out.push_back(0u);
+		while ((out.size() & 31u) != 0u)
+			out.push_back(0u);
 		out.insert(out.end(), data_buf.begin(), data_buf.end());
 		FILE *f = std::fopen(path.c_str(), "wb");
-		if (!f) return false;
+		if (!f)
+			return false;
 		const bool ok = (std::fwrite(out.data(), 1u, out.size(), f) == out.size());
 		std::fclose(f);
 		return ok;
@@ -368,22 +390,27 @@ void test_gguf_loaders()
 		CHECK(!cfg.rope_neox, "mistral3 GGUF uses interleaved RoPE");
 		CHECK(cfg.layer_sliding_window(0u) == 128u && cfg.layer_sliding_window(3u) == 0u,
 		      "mistral3 per-layer SWA array");
-		CHECK(cfg.rope_scaling.type == RopeScalingType::Yarn, "mistral3 YaRN scaling parsed");
+		CHECK(cfg.rope_scaling.type == RopeScalingType::Yarn,
+		      "mistral3 YaRN scaling parsed");
 		CHECK(std::fabs(cfg.rope_scaling.factor - 16.0f) < 1e-6f, "mistral3 YaRN factor");
 		CHECK(cfg.rope_scaling.orig_ctx == 16384u, "mistral3 YaRN orig_ctx");
-		CHECK(std::fabs(cfg.rope_scaling.mscale - 1.0f) < 1e-5f, "mistral3 YaRN default mscale=1");
+		CHECK(std::fabs(cfg.rope_scaling.mscale - 1.0f) < 1e-5f,
+		      "mistral3 YaRN default mscale=1");
 		CHECK(std::fabs(cfg.rope_scaling.mscale_all_dim - 1.0f) < 1e-5f,
 		      "mistral3 yarn_log_multiplier maps to mscale_all_dim=1");
 		std::vector<float> inv;
 		float mscale_out = 0.0f;
-		CHECK(compute_rope_inv_freq(16u, cfg.rope_theta, cfg.rope_scaling, inv, mscale_out) == 0,
+		CHECK(compute_rope_inv_freq(16u, cfg.rope_theta, cfg.rope_scaling, inv,
+		                            mscale_out) == 0,
 		      "compute ministral3 YaRN inv_freq");
-		CHECK(std::fabs(mscale_out - 1.0f) < 1e-6f, "ministral3 YaRN mscale_out == 1.0 for factor=16");
+		CHECK(std::fabs(mscale_out - 1.0f) < 1e-6f,
+		      "ministral3 YaRN mscale_out == 1.0 for factor=16");
 	}
 	::unlink(p2.c_str());
 
 	/* 2b. Ministral 3 GGUF attention.temperature_scale fails fast with -ENOTSUP */
-	const std::string p2b = "/tmp/cinder_test_mistral3_ts_" + std::to_string(::getpid()) + ".gguf";
+	const std::string p2b =
+		"/tmp/cinder_test_mistral3_ts_" + std::to_string(::getpid()) + ".gguf";
 	{
 		MiniGgufWriter w;
 		w.add_str("general.architecture", "mistral3");
@@ -424,7 +451,8 @@ void test_gguf_loaders()
 		ModelConfig cfg;
 		CHECK(gf.parse_model_config(cfg, &err) == 0, "parse llama SWA gguf");
 		CHECK(cfg.layer_sliding_window(0u) == 4096u && cfg.layer_sliding_window(1u) == 0u &&
-		      cfg.layer_sliding_window(2u) == 4096u && cfg.layer_sliding_window(3u) == 0u,
+		              cfg.layer_sliding_window(2u) == 4096u &&
+		              cfg.layer_sliding_window(3u) == 0u,
 		      "llama SWA scalar period=2 alternating");
 	}
 	::unlink(p3.c_str());
@@ -458,7 +486,8 @@ void test_hf_loaders_and_mixtral_mapping()
 		CHECK(cfg.n_experts == 8u && cfg.n_experts_used == 2u, "mixtral num_local_experts");
 		CHECK(cfg.d_ff_expert == 128u, "mixtral d_ff_expert fallback");
 		CHECK(cfg.expert_weights_norm, "mixtral expert_weights_norm default true");
-		CHECK(cfg.layer_sliding_window(0u) == 4096u && cfg.layer_sliding_window(1u) == 4096u,
+		CHECK(cfg.layer_sliding_window(0u) == 4096u &&
+		              cfg.layer_sliding_window(1u) == 4096u,
 		      "mixtral pure SWA 4096");
 		CHECK(!cfg.has_any_full_kv(), "mixtral pure SWA has no full KV");
 
@@ -469,16 +498,23 @@ void test_hf_loaders_and_mixtral_mapping()
 		      "map mixtral gate");
 		CHECK(canon == "blk.1.ffn_gate_inp.weight", "mixtral gate canonical");
 		CHECK(hf_map_to_canonical("layers.0.block_sparse_moe.experts.5.w1.weight", cfg,
-					  canon, &eidx, &ekind, &elayer), "map mixtral w1");
-		CHECK(canon == "blk.0.ffn_gate_exps.weight" && eidx == 5 && ekind == "gate" && elayer == 0u,
+		                          canon, &eidx, &ekind, &elayer),
+		      "map mixtral w1");
+		CHECK(canon == "blk.0.ffn_gate_exps.weight" && eidx == 5 && ekind == "gate" &&
+		              elayer == 0u,
 		      "mixtral w1 canonical");
 		CHECK(hf_map_to_canonical("layers.0.block_sparse_moe.experts.5.w3.weight", cfg,
-					  canon, &eidx, &ekind, &elayer), "map mixtral w3");
-		CHECK(canon == "blk.0.ffn_up_exps.weight" && eidx == 5 && ekind == "up", "mixtral w3 canonical");
+		                          canon, &eidx, &ekind, &elayer),
+		      "map mixtral w3");
+		CHECK(canon == "blk.0.ffn_up_exps.weight" && eidx == 5 && ekind == "up",
+		      "mixtral w3 canonical");
 		CHECK(hf_map_to_canonical("layers.0.block_sparse_moe.experts.5.w2.weight", cfg,
-					  canon, &eidx, &ekind, &elayer), "map mixtral w2");
-		CHECK(canon == "blk.0.ffn_down_exps.weight" && eidx == 5 && ekind == "down", "mixtral w2 canonical");
-		CHECK(hf_map_to_canonical("layers.0.block_sparse_moe.switch_mlp.gate_proj.weight", cfg, canon),
+		                          canon, &eidx, &ekind, &elayer),
+		      "map mixtral w2");
+		CHECK(canon == "blk.0.ffn_down_exps.weight" && eidx == 5 && ekind == "down",
+		      "mixtral w2 canonical");
+		CHECK(hf_map_to_canonical("layers.0.block_sparse_moe.switch_mlp.gate_proj.weight",
+		                          cfg, canon),
 		      "map mixtral switch_mlp");
 		CHECK(canon == "blk.0.ffn_gate_exps.weight", "mixtral switch_mlp canonical");
 	}
@@ -516,10 +552,14 @@ void test_hf_loaders_and_mixtral_mapping()
 		ModelConfig cfg;
 		CHECK(hf_parse_model_config_json(root, cfg, &err) == 0, "hf parse ministral3");
 		CHECK(cfg.arch == ArchKind::Mistral, "ministral3 -> ArchKind::Mistral");
-		CHECK(cfg.layer_sliding_window(0u) == 1024u && cfg.layer_sliding_window(2u) == 1024u &&
-		      cfg.layer_sliding_window(3u) == 0u, "ministral3 layer_types SWA");
-		CHECK(std::fabs(cfg.rope_theta_local - 10000.0f) < 1e-3f, "rope_local_base_freq parsed");
-		CHECK(cfg.rope_scaling.type == RopeScalingType::Yarn && cfg.rope_scaling.orig_ctx == 16384u,
+		CHECK(cfg.layer_sliding_window(0u) == 1024u &&
+		              cfg.layer_sliding_window(2u) == 1024u &&
+		              cfg.layer_sliding_window(3u) == 0u,
+		      "ministral3 layer_types SWA");
+		CHECK(std::fabs(cfg.rope_theta_local - 10000.0f) < 1e-3f,
+		      "rope_local_base_freq parsed");
+		CHECK(cfg.rope_scaling.type == RopeScalingType::Yarn &&
+		              cfg.rope_scaling.orig_ctx == 16384u,
 		      "ministral3 YaRN rope_parameters");
 	}
 
@@ -539,7 +579,8 @@ void test_hf_loaders_and_mixtral_mapping()
 		std::string err;
 		CHECK(json_parse(js, root, &err) == 0, "parse bad rope json");
 		ModelConfig cfg;
-		CHECK(hf_parse_model_config_json(root, cfg, &err) == -ENOTSUP, "unknown rope_type -> -ENOTSUP");
+		CHECK(hf_parse_model_config_json(root, cfg, &err) == -ENOTSUP,
+		      "unknown rope_type -> -ENOTSUP");
 	}
 	/* 4. Qwen2-style use_sliding_window: false disables scalar sliding_window */
 	{
@@ -559,7 +600,8 @@ void test_hf_loaders_and_mixtral_mapping()
 		std::string err;
 		CHECK(json_parse(js, root, &err) == 0, "parse qwen2 use_swa=false json");
 		ModelConfig cfg;
-		CHECK(hf_parse_model_config_json(root, cfg, &err) == 0, "hf parse qwen2 use_swa=false");
+		CHECK(hf_parse_model_config_json(root, cfg, &err) == 0,
+		      "hf parse qwen2 use_swa=false");
 		CHECK(!cfg.has_any_swa() && cfg.sliding_window == 0u,
 		      "use_sliding_window=false disables SWA despite sliding_window=4096");
 	}
@@ -582,9 +624,11 @@ void test_hf_loaders_and_mixtral_mapping()
 		std::string err;
 		CHECK(json_parse(js, root, &err) == 0, "parse qwen2 use_swa=true json");
 		ModelConfig cfg;
-		CHECK(hf_parse_model_config_json(root, cfg, &err) == 0, "hf parse qwen2 use_swa=true");
+		CHECK(hf_parse_model_config_json(root, cfg, &err) == 0,
+		      "hf parse qwen2 use_swa=true");
 		CHECK(cfg.layer_sliding_window(0u) == 0u && cfg.layer_sliding_window(1u) == 0u &&
-		      cfg.layer_sliding_window(2u) == 4096u && cfg.layer_sliding_window(3u) == 4096u,
+		              cfg.layer_sliding_window(2u) == 4096u &&
+		              cfg.layer_sliding_window(3u) == 4096u,
 		      "use_sliding_window=true applies SWA to layers >= max_window_layers");
 	}
 
@@ -605,7 +649,8 @@ void test_hf_loaders_and_mixtral_mapping()
 		std::string err;
 		CHECK(json_parse(js_full, root, &err) == 0, "parse all-full layer_types json");
 		ModelConfig cfg;
-		CHECK(hf_parse_model_config_json(root, cfg, &err) == 0, "hf parse all-full layer_types");
+		CHECK(hf_parse_model_config_json(root, cfg, &err) == 0,
+		      "hf parse all-full layer_types");
 		CHECK(!cfg.has_any_swa() && cfg.sliding_window == 0u,
 		      "all full_attention layer_types disables scalar sliding_window");
 
@@ -655,31 +700,58 @@ void test_hf_loaders_and_mixtral_mapping()
 void test_model_fit_swa_accounting()
 {
 	/* Synthetic minimal ModelStore to exercise inspect_model_footprint_store */
-	class EmptyStore : public ModelStore {
+	class EmptyStore : public ModelStore
+	{
 	public:
-		bool   is_open() const override { return true; }
-		size_t file_size() const override { return 0u; }
-		size_t shard_count() const override { return 1u; }
-		int parse_model_config(ModelConfig &, std::string *) const override { return -ENOTSUP; }
-		int load_tokenizer(Tokenizer &, std::string *) const override { return -ENOTSUP; }
-		const TensorView *find_tensor(const std::string &) const override { return nullptr; }
-		void for_each_tensor(const std::function<void(const std::string &, const TensorView &)> &) const override {}
-		int materialize_tensor(const TensorView &, std::vector<uint8_t> &, const uint8_t **, size_t *, std::string *) const override { return -ENOTSUP; }
+		bool is_open() const override
+		{
+			return true;
+		}
+		size_t file_size() const override
+		{
+			return 0u;
+		}
+		size_t shard_count() const override
+		{
+			return 1u;
+		}
+		int parse_model_config(ModelConfig &, std::string *) const override
+		{
+			return -ENOTSUP;
+		}
+		int load_tokenizer(Tokenizer &, std::string *) const override
+		{
+			return -ENOTSUP;
+		}
+		const TensorView *find_tensor(const std::string &) const override
+		{
+			return nullptr;
+		}
+		void for_each_tensor(const std::function<void(const std::string &,
+		                                              const TensorView &)> &) const override
+		{
+		}
+		int materialize_tensor(const TensorView &, std::vector<uint8_t> &, const uint8_t **,
+		                       size_t *, std::string *) const override
+		{
+			return -ENOTSUP;
+		}
 	};
 	EmptyStore store;
 
 	/* 1. Pure SWA 32 layers, 128k context, W=4096 -> kv_bytes_per_token == 0, bounded rec_per_slot */
 	ModelConfig pure{};
-	pure.arch           = ArchKind::Mistral;
-	pure.n_layers       = 32u;
-	pure.n_heads        = 32u;
-	pure.n_kv_heads     = 8u;
-	pure.head_dim       = 128u;
-	pure.max_seq_len    = 131072u;
+	pure.arch = ArchKind::Mistral;
+	pure.n_layers = 32u;
+	pure.n_heads = 32u;
+	pure.n_kv_heads = 8u;
+	pure.head_dim = 128u;
+	pure.max_seq_len = 131072u;
 	pure.sliding_window = 4096u;
 
 	ModelFootprint fp_pure{};
-	CHECK(inspect_model_footprint_store(store, pure, KvCacheType::F16, KvCacheType::F16, fp_pure) == 0,
+	CHECK(inspect_model_footprint_store(store, pure, KvCacheType::F16, KvCacheType::F16,
+	                                    fp_pure) == 0,
 	      "footprint pure SWA");
 	CHECK(fp_pure.kv_bytes_per_token == 0u, "pure SWA has 0 unbounded kv_bytes_per_token");
 	const uint64_t row_bytes = 8ull * (256ull + 256ull);
@@ -692,7 +764,8 @@ void test_model_fit_swa_accounting()
 	hyb.n_layers = 6u;
 	hyb.layer_sliding_windows = {1024u, 1024u, 1024u, 1024u, 1024u, 0u};
 	ModelFootprint fp_hyb{};
-	CHECK(inspect_model_footprint_store(store, hyb, KvCacheType::F16, KvCacheType::F16, fp_hyb) == 0,
+	CHECK(inspect_model_footprint_store(store, hyb, KvCacheType::F16, KvCacheType::F16,
+	                                    fp_hyb) == 0,
 	      "footprint hybrid SWA");
 	CHECK(fp_hyb.kv_bytes_per_token == row_bytes, "5:1 hybrid charges 1 full layer per token");
 	const uint64_t exp_hyb_blks = KvBlockPool::swa_ring_blocks_for(1024u, 131072u, 512u);
@@ -704,14 +777,15 @@ void test_model_fit_swa_accounting()
 /* Task 4: BackendStateCoordinator bounded SWA ring & snapshot unit tests     */
 /* -------------------------------------------------------------------------- */
 
-class FakeSwaAdapter : public DeviceStateAdapter {
+class FakeSwaAdapter : public DeviceStateAdapter
+{
 public:
 	struct LayerBuf {
 		std::vector<uint8_t> k;
 		std::vector<uint8_t> v;
 	};
 	std::vector<LayerBuf> layers;
-	DeviceStateAllocPlan  last_plan{};
+	DeviceStateAllocPlan last_plan{};
 
 	int alloc_device_state(const DeviceStateAllocPlan &plan, const KvBlockPool &) override
 	{
@@ -739,7 +813,7 @@ public:
 			if (op.layer_idx >= layers.size())
 				return -EINVAL;
 			transfer_kv_range_direct(batch, op, layers[op.layer_idx].k.data(),
-						 layers[op.layer_idx].v.data());
+			                         layers[op.layer_idx].v.data());
 		}
 		return 0;
 	}
@@ -750,14 +824,14 @@ void test_state_coordinator_swa_ring()
 	/* 1. Reject SWA ring when backend has supports_swa_ring == false */
 	{
 		BackendStateGeometry geom{};
-		geom.magic             = kSnapMagicCpu;
-		geom.layer_start       = 0u;
-		geom.layer_end         = 1u;
-		geom.n_kv_heads        = 2u;
-		geom.head_dim          = 32u;
+		geom.magic = kSnapMagicCpu;
+		geom.layer_start = 0u;
+		geom.layer_end = 1u;
+		geom.n_kv_heads = 2u;
+		geom.head_dim = 32u;
 		geom.supports_swa_ring = false;
 		StateLayerDesc ld{};
-		ld.kind           = LayerKind::FullAttention;
+		ld.kind = LayerKind::FullAttention;
 		ld.sliding_window = 32u;
 		geom.layers.push_back(ld);
 
@@ -765,8 +839,8 @@ void test_state_coordinator_swa_ring()
 		coord.configure(geom);
 		FakeSwaAdapter adapter;
 		KvPoolConfig kv{};
-		kv.max_seq_len   = 256u;
-		kv.max_slots     = 2u;
+		kv.max_seq_len = 256u;
+		kv.max_slots = 2u;
 		kv.prefill_chunk = 16u;
 		CHECK(coord.alloc_state_paged(kv, adapter) == -ENOTSUP,
 		      "SWA ring rejected with -ENOTSUP when !supports_swa_ring");
@@ -775,15 +849,15 @@ void test_state_coordinator_swa_ring()
 	/* 2. Pure-SWA allocates 0 full-KV blocks and bounded ring */
 	{
 		BackendStateGeometry geom{};
-		geom.magic             = kSnapMagicCpu;
-		geom.layer_start       = 0u;
-		geom.layer_end         = 2u;
-		geom.n_kv_heads        = 2u;
-		geom.head_dim          = 32u;
+		geom.magic = kSnapMagicCpu;
+		geom.layer_start = 0u;
+		geom.layer_end = 2u;
+		geom.n_kv_heads = 2u;
+		geom.head_dim = 32u;
 		geom.supports_swa_ring = true;
 		for (int i = 0; i < 2; i++) {
 			StateLayerDesc ld{};
-			ld.kind           = LayerKind::FullAttention;
+			ld.kind = LayerKind::FullAttention;
 			ld.sliding_window = 24u;
 			geom.layers.push_back(ld);
 		}
@@ -791,8 +865,8 @@ void test_state_coordinator_swa_ring()
 		coord.configure(geom);
 		FakeSwaAdapter adapter;
 		KvPoolConfig kv{};
-		kv.max_seq_len   = 256u;
-		kv.max_slots     = 2u;
+		kv.max_seq_len = 256u;
+		kv.max_slots = 2u;
 		kv.prefill_chunk = 16u;
 		CHECK(coord.alloc_state_paged(kv, adapter) == 0, "pure SWA alloc succeeds");
 		CHECK(!coord.has_paged_kv(), "pure SWA has no shared full-KV pool");
@@ -804,20 +878,20 @@ void test_state_coordinator_swa_ring()
 
 	/* 3. Hybrid SWA+Full snapshot capture/restore past 3*W */
 	{
-		const uint32_t W       = 24u;
+		const uint32_t W = 24u;
 		const uint32_t seq_len = 3u * W + 7u; /* 79 tokens -> multiple ring wraps */
 		BackendStateGeometry geom{};
-		geom.magic             = kSnapMagicCpu;
-		geom.layer_start       = 0u;
-		geom.layer_end         = 2u;
-		geom.n_kv_heads        = 2u;
-		geom.head_dim          = 32u;
+		geom.magic = kSnapMagicCpu;
+		geom.layer_start = 0u;
+		geom.layer_end = 2u;
+		geom.n_kv_heads = 2u;
+		geom.head_dim = 32u;
 		geom.supports_swa_ring = true;
 		StateLayerDesc l0{};
-		l0.kind           = LayerKind::FullAttention;
+		l0.kind = LayerKind::FullAttention;
 		l0.sliding_window = W;
 		StateLayerDesc l1{};
-		l1.kind           = LayerKind::FullAttention;
+		l1.kind = LayerKind::FullAttention;
 		l1.sliding_window = 0u;
 		geom.layers = {l0, l1};
 
@@ -825,26 +899,37 @@ void test_state_coordinator_swa_ring()
 		coord.configure(geom);
 		FakeSwaAdapter adapter;
 		KvPoolConfig kv{};
-		kv.max_seq_len   = 256u;
-		kv.max_slots     = 2u;
+		kv.max_seq_len = 256u;
+		kv.max_slots = 2u;
 		kv.prefill_chunk = 16u;
 		CHECK(coord.alloc_state_paged(kv, adapter) == 0, "hybrid SWA+Full alloc");
-		CHECK(coord.has_paged_kv() && coord.has_swa_ring(), "hybrid owns both full and ring");
-		CHECK(coord.ensure_writable_slot_blocks(0u, 0u, seq_len) == 0, "reserve full blocks slot 0");
+		CHECK(coord.has_paged_kv() && coord.has_swa_ring(),
+		      "hybrid owns both full and ring");
+		CHECK(coord.ensure_writable_slot_blocks(0u, 0u, seq_len) == 0,
+		      "reserve full blocks slot 0");
 
 		const uint32_t rblks = coord.layer_swa_ring_blocks(0u);
-		const size_t   rb    = coord.k_row_bytes();
+		const size_t rb = coord.k_row_bytes();
 		for (uint32_t p = 0u; p < seq_len; p++) {
 			const uint32_t blk = p >> kKvBlockShift;
 			const uint32_t off = p & (kKvBlockSize - 1u);
-			const uint32_t p0  = 0u * rblks + (blk % rblks);
-			const uint32_t p1  = coord.kv_pool().lookup_block(0u, blk);
+			const uint32_t p0 = 0u * rblks + (blk % rblks);
+			const uint32_t p1 = coord.kv_pool().lookup_block(0u, blk);
 			for (uint32_t kvh = 0u; kvh < 2u; kvh++) {
-				const uint8_t tag = static_cast<uint8_t>((p * 13u + kvh * 7u) & 0xFFu);
-				std::memset(adapter.layers[0].k.data() + kv_pool_row_offset(p0, kvh, off, 2u, rb), tag, rb);
-				std::memset(adapter.layers[0].v.data() + kv_pool_row_offset(p0, kvh, off, 2u, rb), tag ^ 0x5Au, rb);
-				std::memset(adapter.layers[1].k.data() + kv_pool_row_offset(p1, kvh, off, 2u, rb), tag ^ 0xA5u, rb);
-				std::memset(adapter.layers[1].v.data() + kv_pool_row_offset(p1, kvh, off, 2u, rb), tag ^ 0xFFu, rb);
+				const uint8_t tag =
+					static_cast<uint8_t>((p * 13u + kvh * 7u) & 0xFFu);
+				std::memset(adapter.layers[0].k.data() +
+				                    kv_pool_row_offset(p0, kvh, off, 2u, rb),
+				            tag, rb);
+				std::memset(adapter.layers[0].v.data() +
+				                    kv_pool_row_offset(p0, kvh, off, 2u, rb),
+				            tag ^ 0x5Au, rb);
+				std::memset(adapter.layers[1].k.data() +
+				                    kv_pool_row_offset(p1, kvh, off, 2u, rb),
+				            tag ^ 0xA5u, rb);
+				std::memset(adapter.layers[1].v.data() +
+				                    kv_pool_row_offset(p1, kvh, off, 2u, rb),
+				            tag ^ 0xFFu, rb);
 			}
 		}
 
@@ -852,11 +937,13 @@ void test_state_coordinator_swa_ring()
 		CHECK(coord.capture_state_snapshot_slot(0u, seq_len, 0u, snap, adapter) == 0,
 		      "capture hybrid SWA snapshot");
 		const size_t expect_bytes = sizeof(StateSnapshotHeader) +
-					    static_cast<size_t>(W) * 2u * 2u * rb +
-					    static_cast<size_t>(seq_len) * 2u * 2u * rb;
-		CHECK(snap.payload.size() == expect_bytes, "hybrid snapshot stores W rows for SWA and seq_len for full");
+		                            static_cast<size_t>(W) * 2u * 2u * rb +
+		                            static_cast<size_t>(seq_len) * 2u * 2u * rb;
+		CHECK(snap.payload.size() == expect_bytes,
+		      "hybrid snapshot stores W rows for SWA and seq_len for full");
 
-		CHECK(coord.restore_state_snapshot_slot(1u, snap, seq_len - 1u, 0u, adapter) == -EINVAL,
+		CHECK(coord.restore_state_snapshot_slot(1u, snap, seq_len - 1u, 0u, adapter) ==
+		              -EINVAL,
 		      "truncated restore rejected for SWA ring snapshot");
 
 		CHECK(coord.restore_state_snapshot_slot(1u, snap, seq_len, 0u, adapter) == 0,
@@ -865,23 +952,31 @@ void test_state_coordinator_swa_ring()
 		for (uint32_t p = seq_len - W; p < seq_len; p++) {
 			const uint32_t blk = p >> kKvBlockShift;
 			const uint32_t off = p & (kKvBlockSize - 1u);
-			const uint32_t p0  = 1u * rblks + (blk % rblks);
+			const uint32_t p0 = 1u * rblks + (blk % rblks);
 			for (uint32_t kvh = 0u; kvh < 2u; kvh++) {
-				const uint8_t tag = static_cast<uint8_t>((p * 13u + kvh * 7u) & 0xFFu);
-				const uint8_t *kp = adapter.layers[0].k.data() + kv_pool_row_offset(p0, kvh, off, 2u, rb);
-				const uint8_t *vp = adapter.layers[0].v.data() + kv_pool_row_offset(p0, kvh, off, 2u, rb);
-				CHECK(kp[0] == tag && kp[rb - 1u] == tag, "restored SWA ring K matches");
-				CHECK(vp[0] == static_cast<uint8_t>(tag ^ 0x5Au), "restored SWA ring V matches");
+				const uint8_t tag =
+					static_cast<uint8_t>((p * 13u + kvh * 7u) & 0xFFu);
+				const uint8_t *kp = adapter.layers[0].k.data() +
+				                    kv_pool_row_offset(p0, kvh, off, 2u, rb);
+				const uint8_t *vp = adapter.layers[0].v.data() +
+				                    kv_pool_row_offset(p0, kvh, off, 2u, rb);
+				CHECK(kp[0] == tag && kp[rb - 1u] == tag,
+				      "restored SWA ring K matches");
+				CHECK(vp[0] == static_cast<uint8_t>(tag ^ 0x5Au),
+				      "restored SWA ring V matches");
 			}
 		}
 		for (uint32_t p = 0u; p < seq_len; p++) {
 			const uint32_t blk = p >> kKvBlockShift;
 			const uint32_t off = p & (kKvBlockSize - 1u);
-			const uint32_t p1  = coord.kv_pool().lookup_block(1u, blk);
+			const uint32_t p1 = coord.kv_pool().lookup_block(1u, blk);
 			for (uint32_t kvh = 0u; kvh < 2u; kvh++) {
-				const uint8_t tag = static_cast<uint8_t>((p * 13u + kvh * 7u) & 0xFFu);
-				const uint8_t *kp = adapter.layers[1].k.data() + kv_pool_row_offset(p1, kvh, off, 2u, rb);
-				CHECK(kp[0] == static_cast<uint8_t>(tag ^ 0xA5u), "restored full KV K matches");
+				const uint8_t tag =
+					static_cast<uint8_t>((p * 13u + kvh * 7u) & 0xFFu);
+				const uint8_t *kp = adapter.layers[1].k.data() +
+				                    kv_pool_row_offset(p1, kvh, off, 2u, rb);
+				CHECK(kp[0] == static_cast<uint8_t>(tag ^ 0xA5u),
+				      "restored full KV K matches");
 			}
 		}
 	}
@@ -891,16 +986,18 @@ void test_state_coordinator_swa_ring()
 /* Task 5: CpuRefBackend SWA ring & generalized RoPE end-to-end oracle tests  */
 /* -------------------------------------------------------------------------- */
 
-class SyntheticSwaStore : public ModelStore {
+class SyntheticSwaStore : public ModelStore
+{
 public:
-	explicit SyntheticSwaStore(const ModelConfig &cfg, uint32_t seed = 42u) : cfg_(cfg), state_(seed)
+	explicit SyntheticSwaStore(const ModelConfig &cfg, uint32_t seed = 42u)
+	    : cfg_(cfg), state_(seed)
 	{
-		const uint32_t d    = cfg.d_model;
+		const uint32_t d = cfg.d_model;
 		const uint32_t d_ff = cfg.d_ff;
-		const uint32_t nh   = cfg.n_heads;
+		const uint32_t nh = cfg.n_heads;
 		const uint32_t nkvh = cfg.n_kv_heads;
-		const uint32_t hd   = cfg.head_dim;
-		const uint32_t v    = cfg.vocab_size;
+		const uint32_t hd = cfg.head_dim;
+		const uint32_t v = cfg.vocab_size;
 
 		add_f32("token_embd.weight", {d, v}, 0.15f);
 		add_ones("output_norm.weight", {d});
@@ -917,9 +1014,12 @@ public:
 			add_f32(p + "attn_output.weight", {nh * hd, d}, 0.12f);
 			if (cfg.is_moe()) {
 				add_f32(p + "ffn_gate_inp.weight", {d, cfg.n_experts}, 0.15f);
-				add_f32(p + "ffn_gate_exps.weight", {d, cfg.d_ff_expert, cfg.n_experts}, 0.10f);
-				add_f32(p + "ffn_up_exps.weight", {d, cfg.d_ff_expert, cfg.n_experts}, 0.10f);
-				add_f32(p + "ffn_down_exps.weight", {cfg.d_ff_expert, d, cfg.n_experts}, 0.10f);
+				add_f32(p + "ffn_gate_exps.weight",
+				        {d, cfg.d_ff_expert, cfg.n_experts}, 0.10f);
+				add_f32(p + "ffn_up_exps.weight",
+				        {d, cfg.d_ff_expert, cfg.n_experts}, 0.10f);
+				add_f32(p + "ffn_down_exps.weight",
+				        {cfg.d_ff_expert, d, cfg.n_experts}, 0.10f);
 			} else {
 				add_f32(p + "ffn_gate.weight", {d, d_ff}, 0.10f);
 				add_f32(p + "ffn_up.weight", {d, d_ff}, 0.10f);
@@ -928,28 +1028,43 @@ public:
 		}
 	}
 
-	bool   is_open() const override { return true; }
-	size_t file_size() const override { return 0u; }
-	size_t shard_count() const override { return 1u; }
-	int parse_model_config(ModelConfig &out, std::string *) const override { out = cfg_; return 0; }
-	int load_tokenizer(Tokenizer &, std::string *) const override { return -ENOTSUP; }
+	bool is_open() const override
+	{
+		return true;
+	}
+	size_t file_size() const override
+	{
+		return 0u;
+	}
+	size_t shard_count() const override
+	{
+		return 1u;
+	}
+	int parse_model_config(ModelConfig &out, std::string *) const override
+	{
+		out = cfg_;
+		return 0;
+	}
+	int load_tokenizer(Tokenizer &, std::string *) const override
+	{
+		return -ENOTSUP;
+	}
 	const TensorView *find_tensor(const std::string &name) const override
 	{
 		auto it = views_.find(name);
 		return (it != views_.end()) ? &it->second : nullptr;
 	}
-	void for_each_tensor(const std::function<void(const std::string &, const TensorView &)> &fn) const override
+	void for_each_tensor(const std::function<void(const std::string &, const TensorView &)> &fn)
+		const override
 	{
 		for (const auto &kv : views_)
 			fn(kv.first, kv.second);
 	}
-	int materialize_tensor(const TensorView &tv,
-			       std::vector<uint8_t> &,
-			       const uint8_t **out_ptr,
-			       size_t *out_nbytes,
-			       std::string *) const override
+	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &,
+	                       const uint8_t **out_ptr, size_t *out_nbytes,
+	                       std::string *) const override
 	{
-		*out_ptr    = tv.data;
+		*out_ptr = tv.data;
 		*out_nbytes = tv.nbytes;
 		return 0;
 	}
@@ -964,7 +1079,8 @@ private:
 	void add_f32(const std::string &name, const std::vector<uint64_t> &dims, float scale)
 	{
 		uint64_t ne = 1u;
-		for (uint64_t d : dims) ne *= d;
+		for (uint64_t d : dims)
+			ne *= d;
 		auto buf = std::make_unique<std::vector<float>>(static_cast<size_t>(ne));
 		for (size_t i = 0; i < buf->size(); i++)
 			(*buf)[i] = next_f(scale);
@@ -973,43 +1089,41 @@ private:
 	void add_ones(const std::string &name, const std::vector<uint64_t> &dims)
 	{
 		uint64_t ne = 1u;
-		for (uint64_t d : dims) ne *= d;
+		for (uint64_t d : dims)
+			ne *= d;
 		auto buf = std::make_unique<std::vector<float>>(static_cast<size_t>(ne), 1.0f);
 		register_view(name, dims, std::move(buf));
 	}
-	void register_view(const std::string &name,
-			   const std::vector<uint64_t> &dims,
-			   std::unique_ptr<std::vector<float>> buf)
+	void register_view(const std::string &name, const std::vector<uint64_t> &dims,
+	                   std::unique_ptr<std::vector<float>> buf)
 	{
 		TensorView tv{};
-		tv.name   = name;
+		tv.name = name;
 		tv.format = WeightFormat::GgmlBlock;
-		tv.type   = GgmlType::F32;
-		tv.ndims  = static_cast<uint32_t>(dims.size());
-		for (size_t i = 0; i < dims.size() && i < 4u; i++) tv.dims[i] = dims[i];
-		tv.data   = reinterpret_cast<const uint8_t *>(buf->data());
+		tv.type = GgmlType::F32;
+		tv.ndims = static_cast<uint32_t>(dims.size());
+		for (size_t i = 0; i < dims.size() && i < 4u; i++)
+			tv.dims[i] = dims[i];
+		tv.data = reinterpret_cast<const uint8_t *>(buf->data());
 		tv.nbytes = buf->size() * sizeof(float);
 		blobs_.push_back(std::move(buf));
 		views_[name] = tv;
 	}
 
-	ModelConfig                                     cfg_;
-	uint32_t                                        state_;
+	ModelConfig cfg_;
+	uint32_t state_;
 	std::vector<std::unique_ptr<std::vector<float>>> blobs_;
-	std::map<std::string, TensorView>               views_;
+	std::map<std::string, TensorView> views_;
 };
 
-float run_cpu_sequence(ComputeBackend &be,
-		       const std::vector<int32_t> &tokens,
-		       uint32_t chunk,
-		       uint32_t slot_id,
-		       std::vector<float> &last_logits,
-		       uint32_t vocab_size)
+float run_cpu_sequence(ComputeBackend &be, const std::vector<int32_t> &tokens, uint32_t chunk,
+                       uint32_t slot_id, std::vector<float> &last_logits, uint32_t vocab_size)
 {
 	uint32_t pos = 0u;
 	uint32_t last_n = 1u;
 	while (pos < tokens.size()) {
-		const uint32_t n = std::min<uint32_t>(chunk, static_cast<uint32_t>(tokens.size() - pos));
+		const uint32_t n =
+			std::min<uint32_t>(chunk, static_cast<uint32_t>(tokens.size() - pos));
 		if (be.embed_tokens(tokens.data() + pos, n) != 0)
 			return -1.0f;
 		if (be.run_layer_range_slot(0u, 2u, slot_id, pos, n) != 0)
@@ -1026,18 +1140,18 @@ float run_cpu_sequence(ComputeBackend &be,
 void test_cpu_swa_ring_and_rope_oracle()
 {
 	ModelConfig cfg{};
-	cfg.arch           = ArchKind::Mistral;
-	cfg.vocab_size     = 64u;
-	cfg.n_layers       = 2u;
-	cfg.d_model        = 64u;
-	cfg.d_ff           = 128u;
-	cfg.n_heads        = 2u;
-	cfg.n_kv_heads     = 2u;
-	cfg.head_dim       = 32u;
-	cfg.rotary_dim     = 32u;
-	cfg.max_seq_len    = 256u;
-	cfg.rope_theta     = 100000.0f;
-	cfg.rope_neox      = true;
+	cfg.arch = ArchKind::Mistral;
+	cfg.vocab_size = 64u;
+	cfg.n_layers = 2u;
+	cfg.d_model = 64u;
+	cfg.d_ff = 128u;
+	cfg.n_heads = 2u;
+	cfg.n_kv_heads = 2u;
+	cfg.head_dim = 32u;
+	cfg.rotary_dim = 32u;
+	cfg.max_seq_len = 256u;
+	cfg.rope_theta = 100000.0f;
+	cfg.rope_neox = true;
 	cfg.sliding_window = 24u;
 	cfg.layer_sliding_windows = {24u, 0u}; /* hybrid: L0 SWA(24), L1 Full */
 
@@ -1050,22 +1164,37 @@ void test_cpu_swa_ring_and_rope_oracle()
 	/* 1. Compare bounded ring (chunk=16 -> 4 ring blocks) vs un-wrapped ring (chunk=256 -> 16 blocks)
 	 *    across all 7 KvCacheType formats */
 	const KvCacheType types[] = {
-		KvCacheType::F16, KvCacheType::BF16, KvCacheType::F8_E4M3,
-		KvCacheType::Q8_0, KvCacheType::Q4_0, KvCacheType::TQ4, KvCacheType::TQ3,
+		KvCacheType::F16,  KvCacheType::BF16, KvCacheType::F8_E4M3, KvCacheType::Q8_0,
+		KvCacheType::Q4_0, KvCacheType::TQ4,  KvCacheType::TQ3,
 	};
 	for (KvCacheType kt : types) {
 		auto be_ring = create_cpu_backend();
-		auto be_ref  = create_cpu_backend();
+		auto be_ref = create_cpu_backend();
 		CHECK(be_ring->load_model(store, cfg, 0u, 2u, true, true) == 0, "load cpu ring");
 		CHECK(be_ref->load_model(store, cfg, 0u, 2u, true, true) == 0, "load cpu ref");
 
-		KvPoolConfig kv_ring{256u, 2u, 0u, kt, kt, RecurrentStateFormat::Fp32, RecurrentStateFormat::Fp32, 16u};
-		KvPoolConfig kv_ref {256u, 2u, 0u, kt, kt, RecurrentStateFormat::Fp32, RecurrentStateFormat::Fp32, 256u};
+		KvPoolConfig kv_ring{256u,
+		                     2u,
+		                     0u,
+		                     kt,
+		                     kt,
+		                     RecurrentStateFormat::Fp32,
+		                     RecurrentStateFormat::Fp32,
+		                     16u};
+		KvPoolConfig kv_ref{256u,
+		                    2u,
+		                    0u,
+		                    kt,
+		                    kt,
+		                    RecurrentStateFormat::Fp32,
+		                    RecurrentStateFormat::Fp32,
+		                    256u};
 		CHECK(be_ring->alloc_state_paged(kv_ring) == 0, "alloc cpu ring");
 		CHECK(be_ref->alloc_state_paged(kv_ref) == 0, "alloc cpu ref");
 
 		std::vector<float> logits_ring, logits_ref;
-		CHECK(run_cpu_sequence(*be_ring, toks, 16u, 0u, logits_ring, cfg.vocab_size) == 0.0f,
+		CHECK(run_cpu_sequence(*be_ring, toks, 16u, 0u, logits_ring, cfg.vocab_size) ==
+		              0.0f,
 		      "run cpu ring chunked");
 		CHECK(run_cpu_sequence(*be_ref, toks, 1u, 0u, logits_ref, cfg.vocab_size) == 0.0f,
 		      "run cpu ref token-by-token");
@@ -1073,7 +1202,8 @@ void test_cpu_swa_ring_and_rope_oracle()
 		float max_diff = 0.0f;
 		for (uint32_t v = 0u; v < cfg.vocab_size; v++)
 			max_diff = std::max(max_diff, std::fabs(logits_ring[v] - logits_ref[v]));
-		CHECK(max_diff < 1e-5f, "bounded ring matches unwrapped masked reference across KV types");
+		CHECK(max_diff < 1e-5f,
+		      "bounded ring matches unwrapped masked reference across KV types");
 	}
 
 	/* 2. Verify SWA actually masks old keys (logits differ from full causal model once seq_len > W) */
@@ -1081,21 +1211,31 @@ void test_cpu_swa_ring_and_rope_oracle()
 		ModelConfig full_cfg = cfg;
 		full_cfg.sliding_window = 0u;
 		full_cfg.layer_sliding_windows.clear();
-		auto be_swa  = create_cpu_backend();
+		auto be_swa = create_cpu_backend();
 		auto be_full = create_cpu_backend();
 		CHECK(be_swa->load_model(store, cfg, 0u, 2u, true, true) == 0, "load swa");
 		CHECK(be_full->load_model(store, full_cfg, 0u, 2u, true, true) == 0, "load full");
-		KvPoolConfig kv{256u, 2u, 0u, KvCacheType::F16, KvCacheType::F16,
-				RecurrentStateFormat::Fp32, RecurrentStateFormat::Fp32, 16u};
-		CHECK(be_swa->alloc_state_paged(kv) == 0 && be_full->alloc_state_paged(kv) == 0, "alloc swa & full");
+		KvPoolConfig kv{256u,
+		                2u,
+		                0u,
+		                KvCacheType::F16,
+		                KvCacheType::F16,
+		                RecurrentStateFormat::Fp32,
+		                RecurrentStateFormat::Fp32,
+		                16u};
+		CHECK(be_swa->alloc_state_paged(kv) == 0 && be_full->alloc_state_paged(kv) == 0,
+		      "alloc swa & full");
 
 		std::vector<float> l_swa, l_full;
-		CHECK(run_cpu_sequence(*be_swa, toks, 16u, 0u, l_swa, cfg.vocab_size) == 0.0f, "run swa");
-		CHECK(run_cpu_sequence(*be_full, toks, 16u, 0u, l_full, cfg.vocab_size) == 0.0f, "run full");
+		CHECK(run_cpu_sequence(*be_swa, toks, 16u, 0u, l_swa, cfg.vocab_size) == 0.0f,
+		      "run swa");
+		CHECK(run_cpu_sequence(*be_full, toks, 16u, 0u, l_full, cfg.vocab_size) == 0.0f,
+		      "run full");
 		float max_diff = 0.0f;
 		for (uint32_t v = 0u; v < cfg.vocab_size; v++)
 			max_diff = std::max(max_diff, std::fabs(l_swa[v] - l_full[v]));
-		CHECK(max_diff > 1e-4f, "SWA masking produces distinct logits from full causal past W");
+		CHECK(max_diff > 1e-4f,
+		      "SWA masking produces distinct logits from full causal past W");
 
 		/* Oversized chunk guard: ring allocated for chunk=16 (4 blocks); n_tokens=64 must fail with -EINVAL */
 		CHECK(be_swa->embed_tokens(toks.data(), 64u) == 0, "embed 64");
@@ -1104,16 +1244,20 @@ void test_cpu_swa_ring_and_rope_oracle()
 
 		/* Snapshot round-trip on live CpuRefBackend: capture slot 0 at seq_len, restore to slot 1, decode next */
 		StateSnapshot snap;
-		CHECK(be_swa->capture_state_snapshot_slot(0u, seq_len, 0u, snap) == 0, "cpu capture SWA snap");
-		CHECK(be_swa->restore_state_snapshot_slot(1u, snap, seq_len, 0u) == 0, "cpu restore SWA snap");
+		CHECK(be_swa->capture_state_snapshot_slot(0u, seq_len, 0u, snap) == 0,
+		      "cpu capture SWA snap");
+		CHECK(be_swa->restore_state_snapshot_slot(1u, snap, seq_len, 0u) == 0,
+		      "cpu restore SWA snap");
 		const int32_t next_tok = 7;
 		std::vector<float> d0(cfg.vocab_size), d1(cfg.vocab_size);
 		CHECK(be_swa->embed_tokens(&next_tok, 1u) == 0 &&
-		      be_swa->run_layer_range_slot(0u, 2u, 0u, seq_len, 1u) == 0 &&
-		      be_swa->final_norm_and_lm_head(1u, true, d0.data()) == 0, "decode slot 0 after snap");
+		              be_swa->run_layer_range_slot(0u, 2u, 0u, seq_len, 1u) == 0 &&
+		              be_swa->final_norm_and_lm_head(1u, true, d0.data()) == 0,
+		      "decode slot 0 after snap");
 		CHECK(be_swa->embed_tokens(&next_tok, 1u) == 0 &&
-		      be_swa->run_layer_range_slot(0u, 2u, 1u, seq_len, 1u) == 0 &&
-		      be_swa->final_norm_and_lm_head(1u, true, d1.data()) == 0, "decode slot 1 after restore");
+		              be_swa->run_layer_range_slot(0u, 2u, 1u, seq_len, 1u) == 0 &&
+		              be_swa->final_norm_and_lm_head(1u, true, d1.data()) == 0,
+		      "decode slot 1 after restore");
 		float snap_diff = 0.0f;
 		for (uint32_t v = 0u; v < cfg.vocab_size; v++)
 			snap_diff = std::max(snap_diff, std::fabs(d0[v] - d1[v]));
@@ -1124,50 +1268,64 @@ void test_cpu_swa_ring_and_rope_oracle()
 		const int32_t btoks[2] = {9, 9};
 		std::vector<float> bl(2u * cfg.vocab_size);
 		CHECK(be_swa->embed_tokens(btoks, 2u) == 0 &&
-		      be_swa->run_layer_range_batched(0u, 2u, items, 2u) == 0 &&
-		      be_swa->final_norm_and_lm_head(2u, false, bl.data()) == 0, "batched decode SWA");
+		              be_swa->run_layer_range_batched(0u, 2u, items, 2u) == 0 &&
+		              be_swa->final_norm_and_lm_head(2u, false, bl.data()) == 0,
+		      "batched decode SWA");
 		float batch_diff = 0.0f;
 		for (uint32_t v = 0u; v < cfg.vocab_size; v++)
-			batch_diff = std::max(batch_diff, std::fabs(bl[v] - bl[cfg.vocab_size + v]));
-		CHECK(batch_diff == 0.0f, "batched decode across SWA ring slots matches identically");
+			batch_diff =
+				std::max(batch_diff, std::fabs(bl[v] - bl[cfg.vocab_size + v]));
+		CHECK(batch_diff == 0.0f,
+		      "batched decode across SWA ring slots matches identically");
 	}
 
 	/* 3. Pure-SWA + Mixtral MoE + YaRN + rope_theta_local end-to-end on CpuRefBackend */
 	{
 		ModelConfig moe_cfg = cfg;
-		moe_cfg.n_experts      = 4u;
+		moe_cfg.n_experts = 4u;
 		moe_cfg.n_experts_used = 2u;
-		moe_cfg.d_ff_expert    = 64u;
+		moe_cfg.d_ff_expert = 64u;
 		moe_cfg.sliding_window = 24u;
 		moe_cfg.layer_sliding_windows.clear(); /* pure SWA on all layers */
-		moe_cfg.rope_theta_local      = 10000.0f;
-		moe_cfg.rope_scaling.type     = RopeScalingType::Yarn;
-		moe_cfg.rope_scaling.factor   = 8.0f;
+		moe_cfg.rope_theta_local = 10000.0f;
+		moe_cfg.rope_scaling.type = RopeScalingType::Yarn;
+		moe_cfg.rope_scaling.factor = 8.0f;
 		moe_cfg.rope_scaling.orig_ctx = 64u;
 
 		SyntheticSwaStore moe_store(moe_cfg, 999u);
 		auto be = create_cpu_backend();
-		CHECK(be->load_model(moe_store, moe_cfg, 0u, 2u, true, true) == 0, "load pure-SWA MoE YaRN");
-		KvPoolConfig kv{256u, 2u, 0u, KvCacheType::F16, KvCacheType::F16,
-				RecurrentStateFormat::Fp32, RecurrentStateFormat::Fp32, 16u};
+		CHECK(be->load_model(moe_store, moe_cfg, 0u, 2u, true, true) == 0,
+		      "load pure-SWA MoE YaRN");
+		KvPoolConfig kv{256u,
+		                2u,
+		                0u,
+		                KvCacheType::F16,
+		                KvCacheType::F16,
+		                RecurrentStateFormat::Fp32,
+		                RecurrentStateFormat::Fp32,
+		                16u};
 		CHECK(be->alloc_state_paged(kv) == 0, "alloc pure-SWA MoE YaRN");
 		std::vector<float> logits;
 		CHECK(run_cpu_sequence(*be, toks, 16u, 0u, logits, moe_cfg.vocab_size) == 0.0f,
 		      "run pure-SWA MoE YaRN past 3*W");
 		bool all_finite = true;
-		for (float x : logits) all_finite = all_finite && std::isfinite(x);
+		for (float x : logits)
+			all_finite = all_finite && std::isfinite(x);
 		CHECK(all_finite, "pure-SWA MoE YaRN logits all finite");
 	}
 }
 void test_dual_gpu_engine_hybrid_swa_prefix_cache()
 {
-	const std::string path = "/tmp/cinder_test_hyb_swa_prefix_" + std::to_string(::getpid()) + ".gguf";
+	const std::string path =
+		"/tmp/cinder_test_hyb_swa_prefix_" + std::to_string(::getpid()) + ".gguf";
 	const uint32_t V = 32u, D = 32u, Dff = 64u, Nh = 2u, Nkvh = 2u, Hd = 16u;
 	auto make_vals = [](size_t n, uint32_t seed, float scale) {
 		std::vector<float> v(n);
 		uint32_t s = seed ? seed : 1u;
 		for (size_t i = 0u; i < n; i++) {
-			s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+			s ^= s << 13;
+			s ^= s >> 17;
+			s ^= s << 5;
 			v[i] = (static_cast<float>(s & 0xFFFFu) / 32768.0f - 1.0f) * scale;
 		}
 		return v;
@@ -1185,10 +1343,12 @@ void test_dual_gpu_engine_hybrid_swa_prefix_cache()
 		w.add_u32("mistral3.context_length", 128u);
 		w.add_f32("mistral3.rope.freq_base", 10000.0f);
 		w.add_f32("mistral3.attention.layer_norm_rms_epsilon", 1e-5f);
-		w.add_u32_arr("mistral3.attention.sliding_window", {16u, 0u}); /* Layer 0 SWA(16), Layer 1 Full */
+		w.add_u32_arr("mistral3.attention.sliding_window",
+		              {16u, 0u}); /* Layer 0 SWA(16), Layer 1 Full */
 		std::vector<std::string> vocab;
 		vocab.reserve(V);
-		for (uint32_t i = 0u; i < V; i++) vocab.push_back("t" + std::to_string(i));
+		for (uint32_t i = 0u; i < V; i++)
+			vocab.push_back("t" + std::to_string(i));
 		w.add_str_arr("tokenizer.ggml.tokens", vocab);
 		w.add_u32("tokenizer.ggml.bos_token_id", 0u);
 		w.add_u32("tokenizer.ggml.eos_token_id", 31u);
@@ -1200,31 +1360,42 @@ void test_dual_gpu_engine_hybrid_swa_prefix_cache()
 			const std::string p = "blk." + std::to_string(l) + ".";
 			const uint32_t b = 100u + l * 31u;
 			w.add_f32_tensor_vals(p + "attn_norm.weight", {D}, make_ones(D));
-			w.add_f32_tensor_vals(p + "attn_q.weight", {D, Nh * Hd}, make_vals(Nh * Hd * D, b + 1u, 0.15f));
-			w.add_f32_tensor_vals(p + "attn_k.weight", {D, Nkvh * Hd}, make_vals(Nkvh * Hd * D, b + 2u, 0.15f));
-			w.add_f32_tensor_vals(p + "attn_v.weight", {D, Nkvh * Hd}, make_vals(Nkvh * Hd * D, b + 3u, 0.15f));
-			w.add_f32_tensor_vals(p + "attn_output.weight", {Nh * Hd, D}, make_vals(D * Nh * Hd, b + 4u, 0.15f));
+			w.add_f32_tensor_vals(p + "attn_q.weight", {D, Nh * Hd},
+			                      make_vals(Nh * Hd * D, b + 1u, 0.15f));
+			w.add_f32_tensor_vals(p + "attn_k.weight", {D, Nkvh * Hd},
+			                      make_vals(Nkvh * Hd * D, b + 2u, 0.15f));
+			w.add_f32_tensor_vals(p + "attn_v.weight", {D, Nkvh * Hd},
+			                      make_vals(Nkvh * Hd * D, b + 3u, 0.15f));
+			w.add_f32_tensor_vals(p + "attn_output.weight", {Nh * Hd, D},
+			                      make_vals(D * Nh * Hd, b + 4u, 0.15f));
 			w.add_f32_tensor_vals(p + "ffn_norm.weight", {D}, make_ones(D));
-			w.add_f32_tensor_vals(p + "ffn_gate.weight", {D, Dff}, make_vals(Dff * D, b + 5u, 0.15f));
-			w.add_f32_tensor_vals(p + "ffn_up.weight", {D, Dff}, make_vals(Dff * D, b + 6u, 0.15f));
-			w.add_f32_tensor_vals(p + "ffn_down.weight", {Dff, D}, make_vals(D * Dff, b + 7u, 0.15f));
+			w.add_f32_tensor_vals(p + "ffn_gate.weight", {D, Dff},
+			                      make_vals(Dff * D, b + 5u, 0.15f));
+			w.add_f32_tensor_vals(p + "ffn_up.weight", {D, Dff},
+			                      make_vals(Dff * D, b + 6u, 0.15f));
+			w.add_f32_tensor_vals(p + "ffn_down.weight", {Dff, D},
+			                      make_vals(D * Dff, b + 7u, 0.15f));
 		}
 		CHECK(w.write_file(path), "write hybrid SWA prefix-cache GGUF");
 	}
 
 	/* Prompt A (24 tokens > W=16) populates cache; Prompt B shares 20-token prefix (> W=16) with different tail */
 	std::vector<int32_t> prompt_a(24u);
-	for (uint32_t i = 0u; i < 24u; i++) prompt_a[i] = static_cast<int32_t>((i % 20u) + 1u);
+	for (uint32_t i = 0u; i < 24u; i++)
+		prompt_a[i] = static_cast<int32_t>((i % 20u) + 1u);
 	std::vector<int32_t> prompt_b(prompt_a.begin(), prompt_a.begin() + 20);
-	prompt_b.push_back(25); prompt_b.push_back(26); prompt_b.push_back(27); prompt_b.push_back(28);
+	prompt_b.push_back(25);
+	prompt_b.push_back(26);
+	prompt_b.push_back(27);
+	prompt_b.push_back(28);
 
 	auto run_one = [&](DualGpuEngine &eng, const std::vector<int32_t> &prompt,
-			   uint32_t checkpoint_pos, std::vector<int32_t> &out_toks) -> int {
+	                   uint32_t checkpoint_pos, std::vector<int32_t> &out_toks) -> int {
 		GenerateRequest req{};
-		req.prompt_ids            = prompt;
-		req.max_tokens            = 6u;
+		req.prompt_ids = prompt;
+		req.max_tokens = 6u;
 		req.prefix_checkpoint_pos = checkpoint_pos;
-		req.temperature           = 0.0f;
+		req.temperature = 0.0f;
 		RunStats stats{};
 		out_toks.clear();
 		return eng.generate(req, stats, [&](int32_t tid, const std::string &) {
@@ -1234,21 +1405,22 @@ void test_dual_gpu_engine_hybrid_swa_prefix_cache()
 	};
 
 	EngineOptions opts_cached{};
-	opts_cached.model_path             = path;
-	opts_cached.mode                   = ExecMode::SingleCpu;
-	opts_cached.context_len            = 128u;
-	opts_cached.prefill_chunk          = 16u;
+	opts_cached.model_path = path;
+	opts_cached.mode = ExecMode::SingleCpu;
+	opts_cached.context_len = 128u;
+	opts_cached.prefill_chunk = 16u;
 	opts_cached.prefill_chunk_explicit = true;
-	opts_cached.max_batch_size         = 2u;
-	opts_cached.prefix_cache_slots     = 4u;
-	opts_cached.temperature            = 0.0f;
+	opts_cached.max_batch_size = 2u;
+	opts_cached.prefix_cache_slots = 4u;
+	opts_cached.temperature = 0.0f;
 
 	DualGpuEngine eng_cached;
 	std::string err;
 	CHECK(eng_cached.init(opts_cached, &err) == 0, "init hybrid SWA DualGpuEngine (cached)");
 	std::vector<int32_t> toks_a, toks_b_cached;
 	CHECK(run_one(eng_cached, prompt_a, 20u, toks_a) == 0, "generate prompt A (hybrid SWA)");
-	CHECK(run_one(eng_cached, prompt_b, 20u, toks_b_cached) == 0, "generate prompt B (hybrid SWA cached)");
+	CHECK(run_one(eng_cached, prompt_b, 20u, toks_b_cached) == 0,
+	      "generate prompt B (hybrid SWA cached)");
 	CHECK(eng_cached.prefix_cache_stats().hits >= 1u, "hybrid SWA prefix cache recorded a hit");
 
 	EngineOptions opts_plain = opts_cached;
@@ -1256,7 +1428,8 @@ void test_dual_gpu_engine_hybrid_swa_prefix_cache()
 	DualGpuEngine eng_plain;
 	CHECK(eng_plain.init(opts_plain, &err) == 0, "init hybrid SWA DualGpuEngine (uncached)");
 	std::vector<int32_t> toks_b_plain;
-	CHECK(run_one(eng_plain, prompt_b, 0u, toks_b_plain) == 0, "generate prompt B (hybrid SWA uncached)");
+	CHECK(run_one(eng_plain, prompt_b, 0u, toks_b_plain) == 0,
+	      "generate prompt B (hybrid SWA uncached)");
 	CHECK(toks_b_cached == toks_b_plain && !toks_b_plain.empty(),
 	      "hybrid SWA+Full cached prefix reuse matches uncached generation bit-for-bit");
 

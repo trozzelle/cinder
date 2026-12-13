@@ -11,6 +11,7 @@
 
 #include "json.h"
 #include "model_config.h"
+#include "vision_config.h"
 
 #include <cstdint>
 #include <functional>
@@ -25,6 +26,7 @@ std::string hf_join_path(const std::string &dir, const std::string &name);
 std::string hf_parent_dir(const std::string &path);
 std::string hf_strip_prefix(const std::string &raw);
 bool        hf_is_vision_key(const std::string &raw);
+bool        hf_map_vision_tensor_name(const std::string &raw, std::string &out_canon);
 bool        hf_split_quant_suffix(const std::string &name,
 				  std::string &stem,
 				  std::string &suffix);
@@ -41,6 +43,11 @@ bool        hf_is_zero_centered_norm(ArchKind arch, const std::string &canon);
 int hf_parse_model_config_json(const JsonValue &config_json,
 			       ModelConfig &out_cfg,
 			       std::string *err = nullptr);
+
+int hf_parse_vision_config(const std::string &dir_path,
+			   const JsonValue &config_json,
+			   VisionConfig &out_cfg,
+			   std::string *err = nullptr);
 
 int hf_load_tokenizer_from_dir(const std::string &dir_path,
 			       Tokenizer &tok,
