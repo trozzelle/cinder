@@ -2121,12 +2121,17 @@ public:
 			clear_pending_multimodal();
 			return -EINVAL;
 		}
-		if (slot_id >= max_slots_ || pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
+		if (slot_id >= max_slots_ || pos > max_seq_len_ || n_tokens > max_seq_len_ - pos) {
+			clear_pending_multimodal();
 			return -EINVAL;
-		return run_layer_split_moe_begin_impl(layer, SlotBatchSpec::single(slot_id, pos, n_tokens),
-						      remote_exp_start, remote_exp_end,
-						      shared, in_offset, route_offset,
-						      wire_f32, out_remote_active);
+		}
+		const int rc = run_layer_split_moe_begin_impl(layer, SlotBatchSpec::single(slot_id, pos, n_tokens),
+							      remote_exp_start, remote_exp_end,
+							      shared, in_offset, route_offset,
+							      wire_f32, out_remote_active);
+		if (rc != 0)
+			clear_pending_multimodal();
+		return rc;
 	}
 
 	int run_layer_split_moe_begin_batched(uint32_t layer,

@@ -897,6 +897,9 @@ static void test_scope_capture_order(bool mhc)
 	scope::SteerOp op;
 	op.layer   = 0u;
 	op.add_vec = det_weights(cfg.d_model, 777u, 0.4f);
+	std::vector<float> u0(cfg.d_model, 0.0f);
+	u0[0] = 1.0f;
+	op.remove_basis.push_back(u0);
 	plan.steer_ops.push_back(op);
 
 	LlmTrace cpu_tr;
