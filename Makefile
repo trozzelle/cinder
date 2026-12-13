@@ -1479,7 +1479,7 @@ build/test_engine_gemma_hip: tests/test_engine_gemma_hip.cpp $(ENGINE_CORE_OBJS)
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_gemma_hip.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
-		-framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
+		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 
 build/test_engine_glm5: tests/test_engine_glm5.cpp $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
