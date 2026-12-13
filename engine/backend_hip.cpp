@@ -1240,6 +1240,8 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
+		if (cfg.is_bidirectional())
+			return -ENOTSUP;
 		if (cfg.embed_scale != 1.0f || cfg.has_post_norms ||
 		    cfg.ffn_act != FfnActivation::SwiGlu || cfg.attn_scale_override > 0.0f ||
 		    cfg.attn_logit_softcap > 0.0f || cfg.final_logit_softcap > 0.0f) {
@@ -1349,11 +1351,14 @@ public:
 			if (manifest.tied_lm_head && token_embd_.valid()) {
 				lm_head_         = token_embd_;
 				lm_head_aliased_ = true;
-			} else {
+			} else if (manifest.has_lm_head && manifest.lm_head) {
 				lm_head_aliased_ = false;
 				rc = upload_matrix_weight(*manifest.lm_head, lm_head_);
 				if (rc != 0)
 					goto fail;
+			} else {
+				lm_head_ = {};
+				lm_head_aliased_ = false;
 			}
 		}
 
@@ -2223,6 +2228,8 @@ public:
 	{
 		if (!logits_out)
 			return -EINVAL;
+		if (!lm_head_.valid())
+			return -ENOTSUP;
 		uint32_t out_tokens = 0u;
 		void    *lm_in      = nullptr;
 		int      rc         = prepare_lm_head_input(n_tokens, last_token_only, out_tokens, lm_in);

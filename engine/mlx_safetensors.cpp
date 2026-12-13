@@ -600,8 +600,9 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 				set_err(err, "RMSNorm byte size overflow on '" + raw_name + "'");
 				return -EINVAL;
 			}
-			const bool mlx_prebaked_plus_one =
-				has_mlx_quant && (cfg.arch != ArchKind::Gemma);
+			const bool mlx_prebaked_plus_one = has_mlx_quant &&
+			                                   (cfg.arch != ArchKind::Gemma) &&
+			                                   (cfg.arch != ArchKind::Gemma3);
 			rec.transform = mlx_prebaked_plus_one ? TransformKind::CastF32
 			                                      : TransformKind::NormAddOneF32;
 			rec.view.format  = WeightFormat::GgmlBlock;
@@ -797,28 +798,7 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		recipes_.push_back(std::move(stacked));
 	}
 
-	if (find_tensor("output.weight") == nullptr)
-		cfg.tied_embeddings = true;
-	for (uint32_t l = 0; l < cfg.n_layers; l++) {
-		if (cfg.layer_kind(l) == LayerKind::FullAttention) {
-			if (find_tensor("blk." + std::to_string(l) + ".attn_q_norm.weight") != nullptr)
-				cfg.has_qk_norm = true;
-			if (const TensorView *qv = find_tensor("blk." + std::to_string(l) + ".attn_q.weight")) {
-				uint64_t q_out = qv->dims[1];
-				uint64_t base_q = static_cast<uint64_t>(cfg.n_heads) * cfg.head_dim;
-				if (q_out == base_q * 2u)
-					cfg.has_attn_output_gate = true;
-				else if (q_out == base_q)
-					cfg.has_attn_output_gate = false;
-			}
-			break;
-		}
-	}
-	if (cfg.n_mtp_layers > 0u) {
-		std::string mtp_pfx = "blk." + std::to_string(cfg.n_layers) + ".";
-		if (find_tensor(mtp_pfx + "nextn.eh_proj.weight") == nullptr)
-			cfg.n_mtp_layers = 0u;
-	}
+	hf_reconcile_model_config([&](const std::string &name) { return find_tensor(name); }, cfg);
 
 	return 0;
 }
