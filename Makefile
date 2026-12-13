@@ -162,6 +162,7 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/backend_hip.o \
 	$(ENGINE_OBJ_DIR)/inkling2_hip.o \
 	$(ENGINE_OBJ_DIR)/sampling.o \
+	$(ENGINE_OBJ_DIR)/thinking_budget.o \
 	$(ENGINE_OBJ_DIR)/scope_lens.o \
 	$(ENGINE_OBJ_DIR)/draft_hybrid.o \
 	$(ENGINE_OBJ_DIR)/scheduler.o \
@@ -313,6 +314,7 @@ ASAN_ENGINE_FULL_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_backend_hip.o \
 	$(ASAN_OBJ_DIR)/engine_inkling2_hip.o \
 	$(ASAN_OBJ_DIR)/engine_sampling.o \
+	$(ASAN_OBJ_DIR)/engine_thinking_budget.o \
 	$(ASAN_OBJ_DIR)/engine_scope_lens.o \
 	$(ASAN_OBJ_DIR)/engine_scheduler.o \
 	$(ASAN_OBJ_DIR)/engine_scheduler_exec.o
@@ -508,6 +510,9 @@ $(ASAN_DIR)/test_engine_grammar: $(ASAN_OBJ_DIR)/test_cpp_test_engine_grammar.o 
 $(ASAN_DIR)/test_engine_jinja: $(ASAN_OBJ_DIR)/test_cpp_test_engine_jinja.o $(ASAN_ENGINE_STORE_OBJS)
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
+$(ASAN_DIR)/test_engine_sampling: $(ASAN_OBJ_DIR)/test_cpp_test_engine_sampling.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_sampling.o $(ASAN_OBJ_DIR)/engine_thinking_budget.o $(ASAN_OBJ_DIR)/engine_grammar.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
 
 $(ASAN_DIR)/test_prefix_disk_store: $(ASAN_OBJ_DIR)/test_cpp_test_prefix_disk_store.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_kv_block_pool.o $(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_prefix_cache.o | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -636,6 +641,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_scope_server \
 	$(ASAN_DIR)/test_engine_grammar \
 	$(ASAN_DIR)/test_engine_jinja \
+	$(ASAN_DIR)/test_engine_sampling \
 	$(ASAN_DIR)/test_cinder_cli \
 	$(ASAN_DIR)/test_cinder_models_chat \
 	$(ASAN_DIR)/test_cinder_service_runtime \
@@ -702,6 +708,7 @@ run-asan-cpu-tests: $(ASAN_CPU_TEST_BINS)
 	./$(ASAN_DIR)/test_scope_server
 	./$(ASAN_DIR)/test_engine_grammar
 	./$(ASAN_DIR)/test_engine_jinja
+	./$(ASAN_DIR)/test_engine_sampling
 	./$(ASAN_DIR)/test_cinder_cli
 	./$(ASAN_DIR)/test_cinder_models_chat
 	./$(ASAN_DIR)/test_cinder_service_runtime
@@ -911,6 +918,10 @@ test-engine-grammar: build/test_engine_grammar
 test-engine-jinja: build/test_engine_jinja
 	./build/test_engine_jinja
 
+.PHONY: test-engine-sampling
+test-engine-sampling: build/test_engine_sampling
+	./build/test_engine_sampling
+
 $(ENGINE_OBJ_DIR)/json.o: engine/json.cpp engine/json.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
@@ -1110,6 +1121,10 @@ $(ENGINE_OBJ_DIR)/scheduler_exec.o: engine/scheduler_exec.cpp engine/scheduler.h
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/sampling.o: engine/sampling.cpp engine/sampling.h engine/scheduler.h engine/scope_types.h engine/backend.h engine/tokenizer.h engine/model_config.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/thinking_budget.o: engine/thinking_budget.cpp engine/thinking_budget.h engine/token_constraint.h engine/tokenizer.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1433,6 +1448,11 @@ build/test_engine_grammar: tests/test_engine_grammar.cpp tests/test_engine_gramm
 build/test_engine_jinja: tests/test_engine_jinja.cpp $(ENGINE_STORE_OBJS)
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_jinja.cpp $(filter %.o,$^) -o $@
+	@echo "Built $@"
+
+build/test_engine_sampling: tests/test_engine_sampling.cpp $(ENGINE_STORE_OBJS) $(ENGINE_OBJ_DIR)/sampling.o $(ENGINE_OBJ_DIR)/thinking_budget.o $(ENGINE_OBJ_DIR)/grammar.o
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_sampling.cpp $(filter %.o,$^) -o $@
 	@echo "Built $@"
 
 build/test_mock_hip.dylib: tests/mock_hip.c tests/mock_hip.h

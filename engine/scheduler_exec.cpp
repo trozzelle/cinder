@@ -134,6 +134,28 @@ inline EngineOptions effective_opts_for(const EngineOptions &base, const Generat
 		eff.top_k = static_cast<uint32_t>(req.top_k);
 	if (req.has_seed)
 		eff.seed = req.seed;
+	if (req.min_p >= 0.0f)
+		eff.min_p = req.min_p;
+	if (req.typical_p > 0.0f)
+		eff.typical_p = req.typical_p;
+	if (req.repeat_penalty > 0.0f)
+		eff.repeat_penalty = req.repeat_penalty;
+	if (req.repeat_last_n >= -1)
+		eff.repeat_last_n = req.repeat_last_n;
+	if (req.xtc_probability >= 0.0f)
+		eff.xtc_probability = req.xtc_probability;
+	if (req.xtc_threshold >= 0.0f)
+		eff.xtc_threshold = req.xtc_threshold;
+	if (req.dry_multiplier >= 0.0f)
+		eff.dry_multiplier = req.dry_multiplier;
+	if (req.dry_base > 0.0f)
+		eff.dry_base = req.dry_base;
+	if (req.dry_allowed_length != UINT32_MAX)
+		eff.dry_allowed_length = req.dry_allowed_length;
+	if (req.dry_penalty_last_n >= -1)
+		eff.dry_penalty_last_n = req.dry_penalty_last_n;
+	if (req.has_dry_sequence_breakers)
+		eff.dry_sequence_breakers = req.dry_sequence_breakers;
 	return eff;
 }
 
@@ -157,6 +179,7 @@ struct SlotSampling {
 	SamplingPenalties                     penalties;
 	bool                                  penalties_active = false;
 	std::unordered_map<int32_t, uint32_t> gen_counts;
+	std::vector<int32_t> recent_tokens;
 	std::deque<PendingLogprob>            pending;
 	std::deque<PendingScopeEvent>         scope_pending;
 	uint32_t                              scope_token_idx = 0u;
@@ -386,7 +409,9 @@ inline int32_t sample_request_token(float *logits, uint32_t vocab, const Generat
 				    TokenLogprob *lp_out, uint32_t top_k_override = 0u)
 {
 	if (samp.penalties_active)
-		apply_sampling_penalties_and_bias(logits, vocab, samp.penalties, samp.gen_counts);
+		apply_sampling_penalties_and_bias(
+			logits, vocab, samp.penalties, samp.gen_counts,
+			samp.penalties.needs_history() ? &samp.recent_tokens : nullptr);
 	TokenConstraint *c = req.constraint.get();
 	if (c)
 		c->mask_logits(logits, vocab);
@@ -421,6 +446,14 @@ inline uint32_t compact_topk_needed(const GenerateRequest &req,
 		return 0u;
 	/* Nucleus top_p needs the full-vocabulary normalizer: use dense logits. */
 	if (std::isfinite(eff_opts.top_p) && eff_opts.top_p > 0.0f && eff_opts.top_p < 1.0f)
+		return 0u;
+	/* min_p, typical_p, and XTC need the full-vocabulary distribution: use dense logits. */
+	if (std::isfinite(eff_opts.min_p) && eff_opts.min_p > 0.0f)
+		return 0u;
+	if (std::isfinite(eff_opts.typical_p) && eff_opts.typical_p > 0.0f &&
+	    eff_opts.typical_p < 1.0f)
+		return 0u;
+	if (std::isfinite(eff_opts.xtc_probability) && eff_opts.xtc_probability > 0.0f)
 		return 0u;
 	return eff_opts.top_k;
 }
@@ -678,8 +711,9 @@ void verify_constrained_drafts(TokenConstraint &constraint, const Tokenizer &tok
 			replacement = argmax_token(row, vocab_size);
 			accepted    = (replacement == d_tok);
 		} else {
-			build_filtered_probs(row, vocab_size, eff_opts.temperature, eff_opts.top_k, eff_opts.top_p,
-					     target_p);
+			build_filtered_probs(row, vocab_size,
+			                     sampling_filters_from_options(eff_opts), target_p,
+			                     nullptr);
 			const bool d_ok = (d_tok >= 0 && static_cast<uint32_t>(d_tok) < vocab_size);
 			const float px  = d_ok ? target_p[static_cast<size_t>(d_tok)] : 0.0f;
 			const float qx  = (d_ok && i < draft_probs.size() &&
@@ -1514,8 +1548,21 @@ void DualGpuEngine::ExecState::emit_token(SlotCtx &slot,
 {
 	slot.stats.generated_ids.push_back(tok_id);
 	slot.stats.generated_tokens++;
-	if (slot.samp.penalties_active)
+	if (slot.samp.penalties_active) {
 		slot.samp.gen_counts[tok_id]++;
+		if (slot.samp.penalties.needs_history()) {
+			slot.samp.recent_tokens.push_back(tok_id);
+			if (slot.samp.recent_tokens.size() >
+			    static_cast<size_t>(kMaxRepeatWindow)) {
+				const size_t excess = slot.samp.recent_tokens.size() -
+				                      static_cast<size_t>(kMaxRepeatWindow);
+				slot.samp.recent_tokens.erase(
+					slot.samp.recent_tokens.begin(),
+					slot.samp.recent_tokens.begin() +
+						static_cast<ptrdiff_t>(excess));
+			}
+		}
+	}
 
 	std::string piece = eng_.tok_.decode_token(tok_id);
 	const bool is_eos       = tok_id >= 0 && eng_.tok_.is_eos(tok_id);
@@ -2436,22 +2483,37 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 		 * Sampling controls beyond the HTTP caps are refused before any backend slot is touched (the server
 		 * already answers 400; this protects every other caller of the engine API).
 		 */
+		const EngineOptions eff_preview = effective_opts_for(eng_.opts_, item.req);
 		SamplingPenalties pen;
 		pen.frequency_penalty = item.req.frequency_penalty;
-		pen.presence_penalty  = item.req.presence_penalty;
-		pen.logit_bias        = item.req.logit_bias;
+		pen.presence_penalty = item.req.presence_penalty;
+		pen.repeat_penalty = eff_preview.repeat_penalty;
+		pen.repeat_last_n = eff_preview.repeat_last_n;
+		pen.dry_multiplier = eff_preview.dry_multiplier;
+		pen.dry_base = eff_preview.dry_base;
+		pen.dry_allowed_length = eff_preview.dry_allowed_length;
+		pen.dry_penalty_last_n = eff_preview.dry_penalty_last_n;
+		pen.dry_sequence_breakers = eff_preview.dry_sequence_breakers;
+		pen.logit_bias = item.req.logit_bias;
+		const SamplingFilters eff_filters = sampling_filters_from_options(eff_preview);
 		std::string samp_err;
 		if (validate_sampling_penalties(pen, eng_.cfg_.vocab_size, &samp_err) != 0 ||
-		    validate_logprobs_request(item.req.include_logprobs, item.req.top_logprobs, &samp_err) != 0) {
+		    validate_sampling_filters(eff_filters, &samp_err) != 0 ||
+		    validate_logprobs_request(item.req.include_logprobs, item.req.top_logprobs,
+		                              &samp_err) != 0) {
 			update_status_gauges(has_external_waiters);
 			if (item.on_done)
 				item.on_done(-EINVAL, err_stats, samp_err);
 			continue;
 		}
-		/* Penalties, bias, logprobs and scope tracing are exact only on the row a token is sampled from: no solo speculation. */
+		if (pen.has_dry())
+			pen.dry_breaker_ids =
+				build_dry_breaker_ids(eng_.tok_, pen.dry_sequence_breakers);
+		/* Penalties, bias, XTC, logprobs and scope tracing are exact only on the row a token is sampled from: no solo speculation. */
 		const bool scope_active = (item.req.scope_plan && item.req.scope_plan->active()) ||
 					  static_cast<bool>(item.on_scope_token);
-		const bool needs_exact_decode = !pen.empty() || item.req.include_logprobs || scope_active;
+		const bool needs_exact_decode = !pen.empty() || eff_filters.has_xtc() ||
+		                                item.req.include_logprobs || scope_active;
 
 		/*
 		 * Option 2 Hybrid Speculative Auto-Switch:
@@ -2471,14 +2533,22 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 
 		auto &slot = *slots_[free_sid];
 		slot.clear();
-		slot.id                   = free_sid;
-		slot.item                 = std::move(item);
-		slot.eff_opts             = effective_opts_for(eng_.opts_, slot.item.req);
+		slot.id = free_sid;
+		slot.item = std::move(item);
+		slot.eff_opts = eff_preview;
 		slot.rng.seed(slot.eff_opts.seed);
-		slot.stop_filter          = StopSequenceFilter(slot.item.req.stop_strings);
+		slot.stop_filter = StopSequenceFilter(slot.item.req.stop_strings);
 		slot.samp.penalties_active = !pen.empty();
-		slot.samp.penalties        = std::move(pen);
-		slot.stats                = RunStats{};
+		if (pen.needs_history() && !slot.item.req.prompt_ids.empty()) {
+			const size_t total = slot.item.req.prompt_ids.size();
+			const size_t keep =
+				std::min<size_t>(total, static_cast<size_t>(kMaxRepeatWindow));
+			slot.samp.recent_tokens.assign(slot.item.req.prompt_ids.end() -
+			                                       static_cast<ptrdiff_t>(keep),
+			                               slot.item.req.prompt_ids.end());
+		}
+		slot.samp.penalties = std::move(pen);
+		slot.stats = RunStats{};
 		slot.stats.prompt_tokens  = static_cast<uint32_t>(slot.item.req.prompt_ids.size());
 		slot.stats.shared_zero_copy = eng_.shared_zero_copy_;
 		if (eng_.opts_.mode == ExecMode::ExpertSplit)
