@@ -35,6 +35,7 @@
 #include "quant_format.h"
 #include "rope_math.h"
 #include "scope_types.h"
+#include "vision_preprocess.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -52,6 +53,7 @@
 #include <mutex>
 #include <string>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace cinder {
@@ -1013,6 +1015,7 @@ public:
 			free_dev(dummy_buf_);
 			free_dev(batch_slots_buf_);
 			free_dev(batch_positions_buf_);
+			free_multimodal_buffers();
 			free_dev(d_step_args_);
 			quant_registry_.reset();
 
@@ -1383,6 +1386,18 @@ public:
 			}
 		}
 
+		/* MRoPE axis LUT: also on shards without full-attention layers, so set_mrope_positions() accepts them. */
+		if (!experts_only_ && !cfg_.uses_mla() && !cfg_.is_inkling2() && cfg_.has_mrope()) {
+			const uint32_t rdim = (cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
+			if (rdim >= 2u) {
+				std::vector<uint8_t> lut;
+				vision_build_mrope_axis_lut(cfg_.mrope, rdim, lut);
+				rc = upload_raw_dev_rc(lut.data(), lut.size(), mrope_axis_lut_buf_);
+				if (rc != 0)
+					goto fail;
+			}
+		}
+
 		/* Generalized RoPE (None / Linear / Llama 3 / YaRN) inverse-frequency tables, shared with CpuRefBackend. */
 		if (!experts_only_ && !cfg_.uses_mla() && !cfg_.is_inkling2() &&
 		    (has_any_full_ ||
@@ -1564,7 +1579,10 @@ public:
 
 	int alloc_state_paged(const KvPoolConfig &cfg) override
 	{
-		return state_coord_.alloc_state_paged(cfg, *this);
+		const int rc = state_coord_.alloc_state_paged(cfg, *this);
+		if (rc == 0)
+			slot_mrope_delta_.assign(max_slots(), 0);
+		return rc;
 	}
 
 	bool can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const override
@@ -1616,12 +1634,15 @@ public:
 	void reset_state() override
 	{
 		invalidate_graphs();
+		std::fill(slot_mrope_delta_.begin(), slot_mrope_delta_.end(), 0);
 		state_coord_.reset_state(*this);
 	}
 
 	void reset_slot(uint32_t slot_id) override
 	{
 		invalidate_graphs();
+		if (slot_id < slot_mrope_delta_.size())
+			slot_mrope_delta_[slot_id] = 0;
 		state_coord_.reset_slot(slot_id, *this);
 	}
 
@@ -1880,12 +1901,127 @@ public:
 		return rc;
 	}
 
+	/* ------------------------------------------------------------------ */
+	/* Multimodal hooks: embedding injection, DeepStack residuals, 3D MRoPE  */
+	/* ------------------------------------------------------------------ */
+
+	int inject_token_embeddings(uint32_t n_tokens,
+				    const uint32_t *row_indices,
+				    const float *embeddings,
+				    uint32_t n_rows) override
+	{
+		if (n_rows == 0u)
+			return 0;
+		if (!has_embed_ || !row_indices || !embeddings || n_tokens == 0u || !hidden_buf_ ||
+		    scratch_tokens_ < n_tokens)
+			return -EINVAL;
+		int rc = validate_hidden_rows(n_tokens, row_indices, n_rows);
+		if (rc != 0)
+			return rc;
+		rc = resolve_multimodal_kernels();
+		if (rc != 0)
+			return rc;
+		const size_t rows_bytes = static_cast<size_t>(n_rows) * sizeof(uint32_t);
+		const size_t emb_bytes  = static_cast<size_t>(n_rows) * cfg_.d_model * sizeof(float);
+		rc = ensure_mm_buf(mm_rows_buf_, mm_rows_cap_, rows_bytes);
+		if (rc == 0)
+			rc = ensure_mm_buf(mm_emb_buf_, mm_emb_cap_, emb_bytes);
+		if (rc != 0)
+			return rc;
+		rc = upload_mm_sync(mm_rows_buf_, row_indices, rows_bytes);
+		if (rc == 0)
+			rc = upload_mm_sync(mm_emb_buf_, embeddings, emb_bytes);
+		if (rc != 0)
+			return rc;
+		return launch_hidden_rows(fn_inject_rows_, hidden_buf_, mm_rows_buf_, mm_emb_buf_, n_rows);
+	}
+
+	int set_deepstack_embeddings(uint32_t layer,
+				     uint32_t n_tokens,
+				     const uint32_t *row_indices,
+				     const float *embeddings,
+				     uint32_t n_rows) override
+	{
+		release_pending_deepstack(layer);
+		if (n_rows == 0u)
+			return 0;
+		if (!has_embed_ || !row_indices || !embeddings || n_tokens == 0u)
+			return -EINVAL;
+		int rc = validate_hidden_rows(n_tokens, row_indices, n_rows);
+		if (rc != 0)
+			return rc;
+		rc = resolve_multimodal_kernels();
+		if (rc != 0)
+			return rc;
+		DeepStackDev e{};
+		e.n_rows   = n_rows;
+		e.n_tokens = n_tokens;
+		const size_t rows_bytes = static_cast<size_t>(n_rows) * sizeof(uint32_t);
+		const size_t emb_bytes  = static_cast<size_t>(n_rows) * cfg_.d_model * sizeof(float);
+		e.rows = alloc_dev(rows_bytes);
+		e.emb  = e.rows ? alloc_dev(emb_bytes) : nullptr;
+		rc     = (e.rows && e.emb) ? 0 : -ENOMEM;
+		if (rc == 0)
+			rc = upload_mm_sync(e.rows, row_indices, rows_bytes);
+		if (rc == 0)
+			rc = upload_mm_sync(e.emb, embeddings, emb_bytes);
+		if (rc != 0) {
+			free_dev(e.rows);
+			free_dev(e.emb);
+			return rc;
+		}
+		pending_deepstack_[layer] = e;
+		return 0;
+	}
+
+	int set_mrope_positions(const int32_t *pos_3d, uint32_t n_tokens) override
+	{
+		pending_mrope_tokens_ = 0u;
+		if (n_tokens == 0u)
+			return 0;
+		if (!pos_3d || !cfg_.has_mrope() || !mrope_axis_lut_buf_)
+			return -EINVAL;
+		int rc = resolve_multimodal_kernels();
+		if (rc != 0)
+			return rc;
+		const size_t bytes = static_cast<size_t>(n_tokens) * 3u * sizeof(int32_t);
+		rc = ensure_mm_buf(mrope_pos_buf_, mrope_pos_cap_, bytes);
+		if (rc == 0)
+			rc = upload_mm_sync(mrope_pos_buf_, pos_3d, bytes);
+		if (rc != 0)
+			return rc;
+		pending_mrope_tokens_ = n_tokens;
+		return 0;
+	}
+
+	void set_slot_mrope_delta(uint32_t slot_id, int32_t delta) override
+	{
+		if (slot_id < slot_mrope_delta_.size())
+			slot_mrope_delta_[slot_id] = delta;
+	}
+
+	int32_t slot_mrope_delta(uint32_t slot_id) const override
+	{
+		return slot_id < slot_mrope_delta_.size() ? slot_mrope_delta_[slot_id] : 0;
+	}
+
 	int run_layer_range_slot(uint32_t layer_start,
 				 uint32_t layer_end,
 				 uint32_t slot_id,
 				 uint32_t pos,
 				 uint32_t n_tokens) override
 	{
+		/* Transient multimodal inputs apply to this chunk only, whatever the exit path. */
+		struct MmPendingGuard {
+			HipBackend *self;
+			~MmPendingGuard() { self->clear_pending_multimodal(); }
+		} mm_guard{this};
+		if (pending_mrope_tokens_ != 0u && pending_mrope_tokens_ != n_tokens)
+			return -EINVAL;
+		for (const auto &ds : pending_deepstack_) {
+			if (ds.second.n_tokens > n_tokens)
+				return -EINVAL;
+		}
 		if (experts_only_ || layer_start < layer_start_ || layer_end > layer_end_ ||
 		    layer_start > layer_end || n_tokens == 0u || slot_id >= max_slots_)
 			return -EINVAL;
@@ -1924,7 +2060,8 @@ public:
 		int  trc         = d2_tap_begin(layer_start, layer_end, slot_id, pos, n_tokens, tap_capture);
 		if (trc != 0)
 			return trc;
-		if (!want_scope && !tap_capture && graph_decode_eligible(layer_start, layer_end, n_tokens))
+		if (!want_scope && !tap_capture && pending_mrope_tokens_ == 0u && pending_deepstack_.empty() &&
+		    graph_decode_eligible(layer_start, layer_end, n_tokens))
 			return run_layers_graphed(layer_start, layer_end, slot_id, pos);
 		trc = run_layer_loop(layer_start, layer_end, pos, n_tokens, slot_id, nullptr, want_scope, tap_capture);
 		if (trc == 0 && tap_capture)
@@ -1937,6 +2074,7 @@ public:
 				    const BatchItem *items,
 				    uint32_t n_items) override
 	{
+		clear_pending_multimodal();
 		if (n_items == 0u)
 			return 0;
 		if (experts_only_ || layer_start < layer_start_ || layer_end > layer_end_ ||
@@ -2462,7 +2600,10 @@ public:
 					uint32_t mtp_seq_len,
 					StateSnapshot &out) override
 	{
-		return state_coord_.capture_state_snapshot_slot(slot_id, seq_len, mtp_seq_len, out, *this);
+		const int rc = state_coord_.capture_state_snapshot_slot(slot_id, seq_len, mtp_seq_len, out, *this);
+		if (rc == 0)
+			out.mrope_delta = slot_mrope_delta(slot_id);
+		return rc;
 	}
 
 	int restore_state_snapshot_slot(uint32_t slot_id,
@@ -2470,16 +2611,22 @@ public:
 					uint32_t restore_seq_len = 0u,
 					uint32_t skip_kv_blocks = 0u) override
 	{
-		return state_coord_.restore_state_snapshot_slot(
+		const int rc = state_coord_.restore_state_snapshot_slot(
 			slot_id, snap, restore_seq_len, skip_kv_blocks, *this);
+		if (rc == 0)
+			set_slot_mrope_delta(slot_id, snap.mrope_delta);
+		return rc;
 	}
 
 	int restore_state_snapshot_prefix_slot(uint32_t slot_id, const StateSnapshot &snap,
 	                                       uint32_t restore_seq_len = 0u,
 	                                       uint32_t skip_kv_blocks = 0u) override
 	{
-		return state_coord_.restore_state_snapshot_prefix_slot(
+		const int rc = state_coord_.restore_state_snapshot_prefix_slot(
 			slot_id, snap, restore_seq_len, skip_kv_blocks, *this);
+		if (rc == 0)
+			set_slot_mrope_delta(slot_id, snap.mrope_delta);
+		return rc;
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -2498,11 +2645,23 @@ public:
 					   bool wire_f32,
 					   uint32_t *out_remote_active) override
 	{
-		return run_layer_split_moe_begin_impl(layer, slot_id, pos, n_tokens,
-						      nullptr,
-						      remote_exp_start, remote_exp_end,
-						      shared, in_offset, route_offset,
-						      wire_f32, out_remote_active);
+		/* Pending multimodal inputs must match this chunk; any error drops them. */
+		int rc = 0;
+		if (pending_mrope_tokens_ != 0u && pending_mrope_tokens_ != n_tokens)
+			rc = -EINVAL;
+		for (const auto &ds : pending_deepstack_) {
+			if (ds.second.n_tokens > n_tokens)
+				rc = -EINVAL;
+		}
+		if (rc == 0)
+			rc = run_layer_split_moe_begin_impl(layer, slot_id, pos, n_tokens,
+							    nullptr,
+							    remote_exp_start, remote_exp_end,
+							    shared, in_offset, route_offset,
+							    wire_f32, out_remote_active);
+		if (rc != 0)
+			clear_pending_multimodal();
+		return rc;
 	}
 
 	int run_layer_split_moe_begin_batched(uint32_t layer,
@@ -2518,6 +2677,8 @@ public:
 	{
 		if (out_remote_active)
 			*out_remote_active = 0u;
+		/* Multimodal inputs are single-slot only; never leak them into a batched step. */
+		clear_pending_multimodal();
 		if (n_items == 0u)
 			return 0;
 		if (!items)
@@ -2749,6 +2910,17 @@ public:
 				       bool has_remote,
 				       bool wire_f32) override
 	{
+		/* Multimodal inputs end with the last layer of the range or with any error. */
+		struct MmFinishGuard {
+			HipBackend *self;
+			uint32_t    layer;
+			bool        ok = false;
+			~MmFinishGuard()
+			{
+				if (!ok || layer + 1u >= self->layer_end_)
+					self->clear_pending_multimodal();
+			}
+		} mm_guard{this, layer};
 		if (experts_only_ || n_tokens == 0u)
 			return -EINVAL;
 		if (layer < layer_start_ || layer >= layer_end_)
@@ -2818,6 +2990,8 @@ public:
 		}
 
 		int rc = run_post_ffn_residual(lw, n_tokens, proj_buf_);
+		if (rc == 0 && !pending_deepstack_.empty())
+			rc = apply_deepstack(layer, n_tokens);
 		if (rc == 0) {
 			rc = scope_apply_steering(layer, split_pos_,
 						  split_batched_ ? split_batch_items_.data() : nullptr,
@@ -2839,6 +3013,7 @@ public:
 			split_batched_ = false;
 			split_pos_ = 0u;
 			split_batch_items_.clear();
+			mm_guard.ok = true;
 		}
 		return rc;
 	}
@@ -4697,7 +4872,7 @@ private:
 			if (rc != 0)
 				return rc;
 		}
-		h_step_args_ = DecodeStepArgs{pos, pos + 1u, slot_id, 0u};
+		h_step_args_ = DecodeStepArgs{pos, pos + 1u, slot_id, 0u, rope_position(slot_id, pos)};
 		int rc = memcpy_async(d_step_args_, &h_step_args_, sizeof(h_step_args_), kHipMemcpyHostToDevice);
 		if (rc != 0)
 			return rc;
@@ -4738,7 +4913,10 @@ private:
 							    /*batched=*/false);
 				pre_attn_norm_done = false;
 			} else {
-				void *next_norm_w = next_layer_fused_norm_w(l, layer_end, layers_[idx]);
+				/* A DeepStack residual lands after the layer, so the next layer's fused norm cannot be reused. */
+				void *next_norm_w = pending_deepstack_.count(l) != 0u
+							    ? nullptr
+							    : next_layer_fused_norm_w(l, layer_end, layers_[idx]);
 				rc = run_full_layer_impl(layers_[idx], states_[idx], pos, n_tokens, slot_id,
 							 nullptr, nullptr, false, ind, nullptr,
 							 pre_attn_norm_done, next_norm_w);
@@ -4746,6 +4924,11 @@ private:
 			}
 			if (rc != 0)
 				break;
+			if (!capture_scope && !pending_deepstack_.empty()) {
+				rc = apply_deepstack(l, n_tokens);
+				if (rc != 0)
+					break;
+			}
 			if (capture_taps && !cfg_.has_mhc()) {
 				rc = d2_capture_taps(l, n_tokens);
 				if (rc != 0)
@@ -5279,6 +5462,7 @@ private:
 		release_mhc(hc_head_);
 		free_dev(mla_inv_freq_buf_);
 		free_dev(d_rope_inv_freq_);
+		free_dev(mrope_axis_lut_buf_);
 		free_dev(d_rope_inv_freq_local_);
 		free_dev(d_qsa_rope_inv_freq_);
 		rope_mscale_ = 1.0f;
@@ -5430,9 +5614,16 @@ private:
 		if (!slot_ids || !positions || n_items > kMaxBatchSlots)
 			return -EINVAL;
 		const size_t bytes = static_cast<size_t>(n_items) * sizeof(uint32_t);
+		const bool   mrope = cfg_.has_mrope();
+		uint32_t     rope_pos[kMaxBatchSlots];
+		if (mrope) {
+			for (uint32_t i = 0u; i < n_items; i++)
+				rope_pos[i] = rope_position(slot_ids[i], positions[i]);
+		}
 		if (batch_meta_cached_n_ == n_items &&
 		    std::memcmp(host_batch_slots_, slot_ids, bytes) == 0 &&
-		    std::memcmp(host_batch_positions_, positions, bytes) == 0) {
+		    std::memcmp(host_batch_positions_, positions, bytes) == 0 &&
+		    (!mrope || std::memcmp(host_batch_rope_positions_, rope_pos, bytes) == 0)) {
 			return 0;
 		}
 		if (batch_meta_pending_) {
@@ -5453,6 +5644,23 @@ private:
 		if (rc != 0) {
 			(void)sync();
 			return rc;
+		}
+		if (mrope) {
+			if (!batch_rope_positions_buf_) {
+				batch_rope_positions_buf_ =
+					alloc_zero_dev(static_cast<size_t>(kMaxBatchSlots) * sizeof(uint32_t));
+				if (!batch_rope_positions_buf_) {
+					(void)sync();
+					return -ENOMEM;
+				}
+			}
+			std::memcpy(host_batch_rope_positions_, rope_pos, bytes);
+			rc = memcpy_async(batch_rope_positions_buf_, host_batch_rope_positions_, bytes,
+					  kHipMemcpyHostToDevice);
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
 		}
 		batch_meta_cached_n_ = n_items;
 		return 0;
@@ -5479,6 +5687,150 @@ private:
 		last_hidden_tokens_  = 0u;
 		mtp_h_tokens_        = 0u;
 		batch_meta_cached_n_ = 0u;
+		slot_mrope_delta_.clear();
+	}
+
+	/* RoPE position of the token at KV row kv_pos of a slot; KV storage stays linear. */
+	uint32_t rope_position(uint32_t slot_id, uint32_t kv_pos) const
+	{
+		const int64_t delta = slot_id < slot_mrope_delta_.size() ? slot_mrope_delta_[slot_id] : 0;
+		return static_cast<uint32_t>(std::max<int64_t>(0, static_cast<int64_t>(kv_pos) + delta));
+	}
+
+	/* The multimodal kernels are resolved on first use, so text-only runs never touch them. */
+	int resolve_multimodal_kernels()
+	{
+		static const KernelSpec kMmSpecs[] = {
+			{"rope_apply_mrope",   &HipBackend::fn_rope_mrope_},
+			{"inject_hidden_rows", &HipBackend::fn_inject_rows_},
+			{"add_hidden_rows",    &HipBackend::fn_add_rows_},
+		};
+		for (const auto &spec : kMmSpecs) {
+			hipFunction_t &fn = this->*(spec.slot);
+			if (fn)
+				continue;
+			const int rc = get_kernel(spec.name, fn);
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
+	}
+
+	/* Rows must be unique (the kernels write them concurrently) and inside the chunk. */
+	static int validate_hidden_rows(uint32_t n_tokens, const uint32_t *rows, uint32_t n_rows)
+	{
+		if (n_rows > n_tokens)
+			return -EINVAL;
+		std::vector<uint8_t> seen(n_tokens, 0u);
+		for (uint32_t i = 0u; i < n_rows; i++) {
+			if (rows[i] >= n_tokens || seen[rows[i]] != 0u)
+				return -EINVAL;
+			seen[rows[i]] = 1u;
+		}
+		return 0;
+	}
+
+	/* Grows a persistent multimodal staging buffer; the old one is freed only once the stream is idle. */
+	int ensure_mm_buf(void *&buf, size_t &cap, size_t bytes)
+	{
+		if (buf && cap >= bytes)
+			return 0;
+		if (buf) {
+			int rc = sync();
+			if (rc != 0)
+				return rc;
+			free_dev(buf);
+			cap = 0u;
+		}
+		buf = alloc_dev(bytes);
+		if (!buf)
+			return -ENOMEM;
+		cap = bytes;
+		return 0;
+	}
+
+	/* Host-to-device copy that completes before returning, so the caller's memory may be released at once. */
+	int upload_mm_sync(void *dst, const void *src, size_t bytes)
+	{
+		int rc = memcpy_async(dst, src, bytes, kHipMemcpyHostToDevice);
+		if (rc != 0)
+			return rc;
+		return sync();
+	}
+
+	/* hidden[rows[r]] (all hc_mult streams) = / += emb[r] for r < n_rows, in stream order. */
+	int launch_hidden_rows(hipFunction_t fn, void *hidden, const void *rows, const void *emb, uint32_t n_rows) const
+	{
+		const uint32_t d     = cfg_.d_model;
+		const uint32_t hc    = std::max<uint32_t>(1u, cfg_.hc_mult);
+		const uint64_t total = static_cast<uint64_t>(n_rows) * hc * d;
+		if (total == 0u)
+			return 0;
+		return launch(fn, static_cast<unsigned int>((total + 255u) / 256u), 1u, 256u, 0u,
+			      hidden, rows, emb, n_rows, d, hc);
+	}
+
+	int apply_deepstack(uint32_t layer, uint32_t n_tokens) const
+	{
+		const auto it = pending_deepstack_.find(layer);
+		if (it == pending_deepstack_.end())
+			return 0;
+		if (it->second.n_tokens > n_tokens)
+			return -EINVAL;
+		return launch_hidden_rows(fn_add_rows_, hidden_buf_, it->second.rows, it->second.emb, it->second.n_rows);
+	}
+
+	/* 3D MRoPE rotation of n_tokens x n_heads vectors from the pending (t, h, w) coordinates. */
+	int launch_rope_mrope(void *vec,
+			      uint32_t n_tokens,
+			      uint32_t n_heads,
+			      uint32_t hd,
+			      uint32_t rdim,
+			      uint32_t neox,
+			      const void *inv_freq,
+			      float mscale) const
+	{
+		const uint32_t total = n_tokens * n_heads * (rdim >> 1);
+		if (total == 0u)
+			return 0;
+		return launch(fn_rope_mrope_, (total + 255u) / 256u, 1u, 256u, 0u,
+			      vec, mrope_pos_buf_, mrope_axis_lut_buf_, n_tokens, n_heads, hd, rdim,
+			      inv_freq, mscale, neox);
+	}
+
+	void release_pending_deepstack(uint32_t layer)
+	{
+		auto it = pending_deepstack_.find(layer);
+		if (it == pending_deepstack_.end())
+			return;
+		(void)sync(); /* a layer of the previous chunk may still read these buffers */
+		free_dev(it->second.rows);
+		free_dev(it->second.emb);
+		pending_deepstack_.erase(it);
+	}
+
+	/* Drops the transient per-chunk multimodal inputs (3D MRoPE coordinates, DeepStack residuals). */
+	void clear_pending_multimodal()
+	{
+		pending_mrope_tokens_ = 0u;
+		if (pending_deepstack_.empty())
+			return;
+		(void)sync();
+		for (auto &kv : pending_deepstack_) {
+			free_dev(kv.second.rows);
+			free_dev(kv.second.emb);
+		}
+		pending_deepstack_.clear();
+	}
+
+	void free_multimodal_buffers()
+	{
+		clear_pending_multimodal();
+		free_dev(mrope_pos_buf_);
+		free_dev(mm_rows_buf_);
+		free_dev(mm_emb_buf_);
+		free_dev(batch_rope_positions_buf_);
+		mrope_pos_cap_ = mm_rows_cap_ = mm_emb_cap_ = 0u;
 	}
 
 	void free_history_buffers()
@@ -7437,14 +7789,24 @@ private:
 
 			const void *inv_freq = rope_table_for(st);
 			const float mscale = rope_mscale_for(st);
-			rc = launch_rope(q_active, n_tokens, nh, hd, rdim, pos, neox,
-			                 ind != nullptr, inv_freq, mscale);
-			if (rc != 0)
-				return rc;
-			rc = launch_rope(k_buf_, n_tokens, nkvh, hd, rdim, pos, neox,
-			                 ind != nullptr, inv_freq, mscale);
-			if (rc != 0)
-				return rc;
+			if (pending_mrope_tokens_ == n_tokens && !ind) {
+				rc = launch_rope_mrope(q_active, n_tokens, nh, hd, rdim, neox, inv_freq, mscale);
+				if (rc != 0)
+					return rc;
+				rc = launch_rope_mrope(k_buf_, n_tokens, nkvh, hd, rdim, neox, inv_freq, mscale);
+				if (rc != 0)
+					return rc;
+			} else {
+				const uint32_t rope_pos = rope_position(slot_id, pos);
+				rc = launch_rope(q_active, n_tokens, nh, hd, rdim, rope_pos, neox, ind != nullptr,
+						 inv_freq, mscale);
+				if (rc != 0)
+					return rc;
+				rc = launch_rope(k_buf_, n_tokens, nkvh, hd, rdim, rope_pos, neox, ind != nullptr,
+						 inv_freq, mscale);
+				if (rc != 0)
+					return rc;
+			}
 		}
 
 		/* Slot-0-only MTP uses legacy contiguous FP16 KV cache */
@@ -7609,12 +7971,15 @@ private:
 		if (rdim >= 2u) {
 			const uint32_t half_r = rdim >> 1;
 			const uint32_t neox   = cfg_.rope_neox ? 1u : 0u;
+			/* KV rows keep the linear batch positions; only RoPE reads the MRoPE-shifted ones. */
+			void *rope_pos_buf = (cfg_.has_mrope() && batch_rope_positions_buf_) ? batch_rope_positions_buf_
+											     : batch_positions_buf_;
 
 			const uint32_t q_total = n_items * nh * half_r;
 			if (q_total > 0u) {
 				rc = launch(fn_rope_batched_, (q_total + 255u) / 256u, 1u, 256u, 0u,
-				            q_active, batch_positions_buf_, n_items, nh, hd, rdim,
-				            rope_table_for(st), rope_mscale_for(st), neox);
+					    q_active, rope_pos_buf, n_items, nh, hd, rdim,
+					    rope_table_for(st), rope_mscale_for(st), neox);
 				if (rc != 0)
 					return rc;
 			}
@@ -7622,8 +7987,8 @@ private:
 			const uint32_t k_total = n_items * nkvh * half_r;
 			if (k_total > 0u) {
 				rc = launch(fn_rope_batched_, (k_total + 255u) / 256u, 1u, 256u, 0u,
-				            k_buf_, batch_positions_buf_, n_items, nkvh, hd, rdim,
-				            rope_table_for(st), rope_mscale_for(st), neox);
+					    k_buf_, rope_pos_buf, n_items, nkvh, hd, rdim,
+					    rope_table_for(st), rope_mscale_for(st), neox);
 				if (rc != 0)
 					return rc;
 			}
@@ -9324,6 +9689,12 @@ private:
 					 batch_slots, batch_positions, false, ind, &scope_ctx);
 		if (rc != 0)
 			return rc;
+		/* DeepStack lands before steering and capture, so they observe the post-DeepStack residual. */
+		if (!pending_deepstack_.empty()) {
+			rc = apply_deepstack(layer, n_tokens);
+			if (rc != 0)
+				return rc;
+		}
 		rc = scope_apply_steering_positions(layer, pos, batch_positions, n_tokens, batched);
 		if (rc != 0)
 			return rc;
@@ -9695,6 +10066,8 @@ private:
 	void reset_slot_non_kv(uint32_t slot_id, bool do_sync) override
 	{
 		(void)bind_thread();
+		if (slot_id < slot_mrope_delta_.size())
+			slot_mrope_delta_[slot_id] = 0;
 		for (auto &st : states_)
 			reset_layer_state_slot(st, slot_id);
 		if (slot_id == 0u && mtp_.loaded)
@@ -10048,6 +10421,9 @@ private:
 	hipFunction_t fn_deltanet_chunk_state_k128_ = nullptr;
 	hipFunction_t fn_deltanet_rms_norm_gate_   = nullptr;
 	hipFunction_t fn_rope_ind_                 = nullptr;
+	hipFunction_t fn_rope_mrope_               = nullptr; /* multimodal kernels, resolved on first use */
+	hipFunction_t fn_inject_rows_              = nullptr;
+	hipFunction_t fn_add_rows_                 = nullptr;
 	hipFunction_t fn_kv_write_paged_ind_       = nullptr;
 	hipFunction_t fn_gqa_paged_ind_            = nullptr;
 	hipFunction_t fn_gqa_paged_splitk_ind_        = nullptr;
@@ -10154,8 +10530,10 @@ private:
 	uint32_t             batch_meta_cached_n_ = 0u;
 	uint32_t             host_batch_slots_[kMaxBatchSlots]{};
 	uint32_t             host_batch_positions_[kMaxBatchSlots]{};
+	uint32_t             host_batch_rope_positions_[kMaxBatchSlots]{};
 	void                *batch_slots_buf_     = nullptr;
 	void                *batch_positions_buf_ = nullptr;
+	void                *batch_rope_positions_buf_ = nullptr; /* MRoPE models: max(0, pos + mrope_delta) per item */
 	std::vector<int32_t> host_token_ids_;
 	std::vector<float>   host_ple_emb_;
 	std::vector<int32_t> host_moe_ids_;
@@ -10438,10 +10816,29 @@ private:
 	/* DeepSeek-family MLA scratch (see ensure_scratch): projections, absorbed decode, decompressed prefill chunk */
 	/* Generalized RoPE inverse-frequency tables (float [rotary_dim / 2]); the local table serves SWA layers, the QSA
 	 * table is the plain-theta table of the indexer rotary slice. */
-	void *d_rope_inv_freq_ = nullptr;
-	void *d_rope_inv_freq_local_ = nullptr;
-	void *d_qsa_rope_inv_freq_ = nullptr;
-	float rope_mscale_ = 1.0f;
+	void    *d_rope_inv_freq_       = nullptr;
+	void    *d_rope_inv_freq_local_ = nullptr;
+	void    *d_qsa_rope_inv_freq_   = nullptr;
+
+	/* Multimodal state: per-slot scalar decode RoPE offset, the 3D MRoPE axis table, and the transient per-chunk
+	 * coordinates / DeepStack residuals (device-resident, cleared on every exit of run_layer_range_slot). */
+	struct DeepStackDev {
+		void    *rows     = nullptr; /* uint32 [n_rows] */
+		void    *emb      = nullptr; /* float [n_rows, d_model] */
+		uint32_t n_rows   = 0u;
+		uint32_t n_tokens = 0u;
+	};
+	std::vector<int32_t>                         slot_mrope_delta_;
+	void                                        *mrope_axis_lut_buf_  = nullptr; /* uint8 [rotary_dim / 2] */
+	void                                        *mrope_pos_buf_       = nullptr; /* int32 [n_tokens, 3] */
+	size_t                                       mrope_pos_cap_       = 0u;
+	void                                        *mm_rows_buf_         = nullptr;
+	size_t                                       mm_rows_cap_         = 0u;
+	void                                        *mm_emb_buf_          = nullptr;
+	size_t                                       mm_emb_cap_          = 0u;
+	uint32_t                                     pending_mrope_tokens_ = 0u;
+	std::unordered_map<uint32_t, DeepStackDev>   pending_deepstack_;
+	float    rope_mscale_           = 1.0f;
 	void    *mla_inv_freq_buf_ = nullptr; /* float [rope_dim / 2]: YaRN-aware RoPE pair frequencies (weights-level) */
 	void    *mla_q_buf_        = nullptr; /* float [cap, n_heads * qk_head_dim] */
 	void    *mla_qa_buf_       = nullptr; /* float [cap, q_lora_rank]: q_a output */

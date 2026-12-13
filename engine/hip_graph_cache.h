@@ -107,16 +107,19 @@ struct HipGraphKey {
 };
 
 /*
- * Per-step values the indirect decode kernels read from device memory (d_step_args[0..3]), so the
- * recorded kernels stay valid at every position. 16 bytes at the start of a 64-byte buffer.
+ * Per-step values the indirect decode kernels read from device memory (d_step_args[0..4]), so the
+ * recorded kernels stay valid at every position. 20 bytes at the start of a 64-byte buffer.
  */
 struct DecodeStepArgs {
 	uint32_t pos     = 0u; /* position of the decoded token */
 	uint32_t n_kv    = 0u; /* KV rows visible to it, itself included (pos + 1) */
 	uint32_t slot_id = 0u; /* KV state slot */
 	uint32_t flags   = 0u; /* reserved, zero */
+	/* RoPE position of the decoded token, max(0, pos + mrope_delta); equals pos for text-only slots. KV writes
+	 * and attention read pos / n_kv, only the rotary kernels read this word. */
+	uint32_t rope_pos = 0u;
 };
-static_assert(sizeof(DecodeStepArgs) == 16u, "DecodeStepArgs is read by device code as uint32_t[4]");
+static_assert(sizeof(DecodeStepArgs) == 20u, "DecodeStepArgs is read by device code as uint32_t[5]");
 
 /* Size of the device buffer DecodeStepArgs is uploaded into (the unused tail is reserved). */
 inline constexpr size_t kDecodeStepArgsBufferBytes = 64u;
