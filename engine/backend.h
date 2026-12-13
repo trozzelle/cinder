@@ -157,7 +157,9 @@ inline int validate_state_snapshot_header(const StateSnapshot &snap,
 					  KvCacheType expected_kv_v = KvCacheType::F16,
 					  bool allow_portable_kv = false,
 					  RecurrentStateFormat expected_state_fmt = RecurrentStateFormat::Fp32,
-					  size_t *header_bytes_out = nullptr)
+					  size_t *header_bytes_out = nullptr,
+					  bool allow_prefix_slice = false,
+					  bool prefix_slice_has_delta_s = true)
 {
 	copy_seq_out = 0u;
 	mtp_copy_out = 0u;
@@ -168,13 +170,19 @@ inline int validate_state_snapshot_header(const StateSnapshot &snap,
 
 	StateSnapshotHeader hdr{};
 	std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
-	const bool portable_magic =
-		allow_portable_kv && !has_owned_recurrent && !has_mtp && !experts_only &&
+	const bool any_known_magic =
 		(hdr.magic == kSnapMagicCpu || hdr.magic == kSnapMagicMetal ||
 		 hdr.magic == kSnapMagicHip || hdr.magic == kSnapMagicCuda);
+	const bool portable_magic =
+		(allow_prefix_slice || (allow_portable_kv && !has_owned_recurrent && !has_mtp)) &&
+		!experts_only && any_known_magic;
+	const bool layer_range_ok = allow_prefix_slice
+					    ? (layer_start == 0u && hdr.layer_start == 0u &&
+					       layer_end <= hdr.layer_end && !experts_only)
+					    : (hdr.layer_start == layer_start && hdr.layer_end == layer_end);
+	const bool mtp_ok = allow_prefix_slice ? !has_mtp : (hdr.has_mtp == (has_mtp ? 1u : 0u));
 	if ((hdr.magic != expected_magic && !portable_magic) ||
-	    hdr.layer_start != layer_start || hdr.layer_end != layer_end ||
-	    hdr.has_mtp != (has_mtp ? 1u : 0u) ||
+	    !layer_range_ok || !mtp_ok ||
 	    hdr.experts_only != (experts_only ? 1u : 0u) ||
 	    hdr.kv_type_k != static_cast<uint32_t>(expected_kv_k) ||
 	    hdr.kv_type_v != static_cast<uint32_t>(expected_kv_v))
@@ -182,20 +190,32 @@ inline int validate_state_snapshot_header(const StateSnapshot &snap,
 
 	size_t hdr_bytes = sizeof(StateSnapshotHeader);
 	if (hdr.version == 2u) {
-		if (expected_state_fmt != RecurrentStateFormat::Fp32)
+		if ((!allow_prefix_slice || prefix_slice_has_delta_s) &&
+		    expected_state_fmt != RecurrentStateFormat::Fp32)
 			return -EINVAL;
 	} else if (hdr.version == 3u) {
-		if (!header_bytes_out || !has_owned_recurrent ||
-		    expected_state_fmt == RecurrentStateFormat::Fp32)
+		if (!header_bytes_out)
+			return -EINVAL;
+		if (!allow_prefix_slice &&
+		    (!has_owned_recurrent || expected_state_fmt == RecurrentStateFormat::Fp32))
 			return -EINVAL;
 		hdr_bytes = sizeof(StateSnapshotHeader) + sizeof(StateSnapshotHeaderV3Ext);
 		if (snap.payload.size() < hdr_bytes)
 			return -EINVAL;
 		StateSnapshotHeaderV3Ext ext{};
 		std::memcpy(&ext, snap.payload.data() + sizeof(StateSnapshotHeader), sizeof(ext));
-		if (ext.reserved != 0u ||
-		    ext.state_format != static_cast<uint32_t>(expected_state_fmt))
+		if (ext.reserved != 0u)
 			return -EINVAL;
+		if (!allow_prefix_slice || prefix_slice_has_delta_s) {
+			if (expected_state_fmt == RecurrentStateFormat::Fp32 ||
+			    ext.state_format != static_cast<uint32_t>(expected_state_fmt))
+				return -EINVAL;
+		} else {
+			const auto sf = static_cast<RecurrentStateFormat>(ext.state_format);
+			if (!recurrent_state_format_is_valid_cached(sf) ||
+			    sf == RecurrentStateFormat::Fp32)
+				return -EINVAL;
+		}
 	} else {
 		return -EINVAL;
 	}
@@ -478,6 +498,18 @@ public:
 	{
 		return -ENOSYS;
 	}
+	/*
+	 * Restore prefix layers [0, layer_end) from a full-model StateSnapshot captured on any
+	 * backend (layer_start == 0, layer_end <= hdr.layer_end). Used by PrefillDecode and
+	 * PrefillAccel so the prefill GPU restores directly from the decode GPU's single snapshot.
+	 */
+	virtual int restore_state_snapshot_prefix_slot(uint32_t /*slot_id*/,
+						       const StateSnapshot & /*snap*/,
+						       uint32_t /*restore_seq_len*/ = 0u,
+						       uint32_t /*skip_kv_blocks*/ = 0u)
+	{
+		return -ENOTSUP;
+	}
 
 	/* Legacy 1-slot snapshot/restore (Stage 2b.1 compatibility; slot-0-only primitive). */
 	virtual int snapshot_recurrent_state() = 0;
@@ -616,23 +648,39 @@ public:
 					    bool wire_f32) = 0;
 
 	/*
-	 * Per-layer state export/import for prefill-decode mode (slot-0-only primitives):
-	 *   - FullAttention:   K + V in the backend's configured KV format (F16 / Q8_0 / Q4_0,
-	 *                      plus QSA indexer keys if enabled)
-	 *   - LinearAttention: fixed-size FP32 conv1d + DeltaNet S (+ PLE conv if PLE layer)
+	 * Per-layer state export/import for prefill-decode and prefill-accel modes:
+	 *   - FullAttention:   K + V in the backend's configured KV format (plus QSA/DSA indexer keys)
+	 *   - LinearAttention: fixed-size conv1d + DeltaNet/KDA S (+ PLE conv if PLE layer)
 	 */
 	virtual size_t layer_state_bytes(uint32_t layer, uint32_t n_tokens) const = 0;
-	virtual int    export_layer_state(uint32_t layer,
-					  uint32_t pos_start,
-					  uint32_t n_tokens,
-					  macrdna_metal_buf_t *shared,
-					  size_t byte_offset) = 0;
-	virtual int    import_layer_state(uint32_t layer,
-					  uint32_t pos_start,
-					  uint32_t n_tokens,
-					  macrdna_metal_buf_t *shared,
-					  size_t byte_offset) = 0;
-
+	virtual int    export_layer_state_slot(uint32_t slot_id,
+					       uint32_t layer,
+					       uint32_t pos_start,
+					       uint32_t n_tokens,
+					       macrdna_metal_buf_t *shared,
+					       size_t byte_offset) = 0;
+	virtual int    import_layer_state_slot(uint32_t slot_id,
+					       uint32_t layer,
+					       uint32_t pos_start,
+					       uint32_t n_tokens,
+					       macrdna_metal_buf_t *shared,
+					       size_t byte_offset) = 0;
+	int export_layer_state(uint32_t layer,
+			       uint32_t pos_start,
+			       uint32_t n_tokens,
+			       macrdna_metal_buf_t *shared,
+			       size_t byte_offset)
+	{
+		return export_layer_state_slot(0u, layer, pos_start, n_tokens, shared, byte_offset);
+	}
+	int import_layer_state(uint32_t layer,
+			       uint32_t pos_start,
+			       uint32_t n_tokens,
+			       macrdna_metal_buf_t *shared,
+			       size_t byte_offset)
+	{
+		return import_layer_state_slot(0u, layer, pos_start, n_tokens, shared, byte_offset);
+	}
 	/*
 	 * Stage 2b.2 Heterogeneous MoE expert-split primitives:
 	 *   1. primary_->run_layer_split_moe_begin(): runs attention/GDN + pre-FFN norm/mHC +

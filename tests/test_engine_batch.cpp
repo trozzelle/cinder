@@ -1040,8 +1040,8 @@ public:
 	int write_hidden_to_shared(macrdna_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
 	int read_hidden_from_shared(macrdna_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
 	size_t layer_state_bytes(uint32_t, uint32_t) const override { return 0u; }
-	int export_layer_state(uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override { return 0; }
-	int import_layer_state(uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override { return 0; }
+	int export_layer_state_slot(uint32_t, uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override { return 0; }
+	int import_layer_state_slot(uint32_t, uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override { return 0; }
 	int sync() override { return 0; }
 
 	uint32_t last_alloc_seq = 0u;

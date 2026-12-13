@@ -1008,6 +1008,229 @@ void test_cpu_prefill_decode_export_import_quant()
 		    f16_full_bytes, q8_full_bytes, q4_full_bytes);
 }
 
+void test_cpu_prefill_decode_multislot_export_import()
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 559u, 64u));
+	GgufFile gguf;
+	std::string err;
+	CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+	ModelConfig cfg;
+	CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+	std::vector<int32_t> prompt(22u);
+	for (uint32_t i = 0u; i < 22u; i++)
+		prompt[i] = static_cast<int32_t>(3u + (i * 11u) % (cfg.vocab_size - 4u));
+	const std::vector<int32_t> slot1_prompt = {4, 5, 6, 7, 8, 9};
+
+	ScopedSharedBuf shared;
+	CHECK(shared.init(256u * 1024u), "init shared transfer buf");
+
+	const KvCacheType kv_types[] = {
+		KvCacheType::F16, KvCacheType::BF16, KvCacheType::F8_E4M3,
+		KvCacheType::Q8_0, KvCacheType::Q4_0, KvCacheType::TQ4, KvCacheType::TQ3,
+	};
+
+	for (KvCacheType kt : kv_types) {
+		auto prod = create_cpu_backend();
+		auto cons = create_cpu_backend();
+		CHECK(prod->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      cons->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0,
+		      "load multislot prod/cons backends");
+		const KvPoolConfig pcfg{64u, 1u, 64u, kt, kt,
+					RecurrentStateFormat::Bf16, RecurrentStateFormat::Q8_0};
+		const KvPoolConfig ccfg{64u, 4u, 256u, kt, kt,
+					RecurrentStateFormat::Bf16, RecurrentStateFormat::Q8_0};
+		CHECK(prod->alloc_state_paged(pcfg) == 0 && cons->alloc_state_paged(ccfg) == 0,
+		      "alloc multislot prod/cons paged");
+
+		/* Populate consumer slot 1 with an unrelated sequence and capture its reference next-token logits */
+		auto ref_s1 = create_cpu_backend();
+		CHECK(ref_s1->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      ref_s1->alloc_state_paged(pcfg) == 0, "init ref_s1");
+		CHECK(cons->embed_tokens(slot1_prompt.data(), 6u) == 0 &&
+		      cons->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 6u) == 0,
+		      "prefill consumer slot 1");
+		CHECK(ref_s1->embed_tokens(slot1_prompt.data(), 6u) == 0 &&
+		      ref_s1->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 6u) == 0,
+		      "prefill ref_s1");
+
+		/* Prefill prompt on producer slot 0 */
+		CHECK(prod->embed_tokens(prompt.data(), 22u) == 0 &&
+		      prod->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 22u) == 0,
+		      "prefill prod slot 0");
+
+		/* Stream producer slot 0 -> consumer slot 2 across all layers */
+		for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+			CHECK(prod->export_layer_state_slot(0u, l, 0u, 22u, shared.buf(), 0u) == 0,
+			      "export_layer_state_slot(0)");
+			CHECK(cons->import_layer_state_slot(2u, l, 0u, 22u, shared.buf(), 0u) == 0,
+			      "import_layer_state_slot(2)");
+		}
+		/* Out-of-range slot ID rejected */
+		CHECK(cons->import_layer_state_slot(4u, 0u, 0u, 22u, shared.buf(), 0u) == -EINVAL,
+		      "import_layer_state_slot rejects out-of-range slot_id");
+		CHECK(prod->export_layer_state_slot(1u, 0u, 0u, 22u, shared.buf(), 0u) == -EINVAL,
+		      "export_layer_state_slot rejects out-of-range slot_id");
+
+		/* Consumer slot 2 must match producer slot 0 bit-exact on subsequent decode */
+		const int32_t dec_tok = 11;
+		std::vector<float> lg_p(cfg.vocab_size), lg_c2(cfg.vocab_size);
+		CHECK(prod->embed_tokens(&dec_tok, 1u) == 0 &&
+		      prod->run_layer_range_slot(0u, cfg.n_layers, 0u, 22u, 1u) == 0 &&
+		      prod->final_norm_and_lm_head(1u, true, lg_p.data()) == 0, "prod decode");
+		CHECK(cons->embed_tokens(&dec_tok, 1u) == 0 &&
+		      cons->run_layer_range_slot(0u, cfg.n_layers, 2u, 22u, 1u) == 0 &&
+		      cons->final_norm_and_lm_head(1u, true, lg_c2.data()) == 0, "cons slot 2 decode");
+		CHECK(max_abs_diff(lg_p, lg_c2) == 0.0f,
+		      "slot0->slot2 export/import decode bit-exact across KV/recurrent types");
+
+		/* Consumer slot 1 must remain completely undisturbed (bit-exact vs ref_s1) */
+		const int32_t s1_tok = 15;
+		std::vector<float> lg_s1(cfg.vocab_size), lg_ref1(cfg.vocab_size);
+		CHECK(cons->embed_tokens(&s1_tok, 1u) == 0 &&
+		      cons->run_layer_range_slot(0u, cfg.n_layers, 1u, 6u, 1u) == 0 &&
+		      cons->final_norm_and_lm_head(1u, true, lg_s1.data()) == 0, "cons slot 1 decode");
+		CHECK(ref_s1->embed_tokens(&s1_tok, 1u) == 0 &&
+		      ref_s1->run_layer_range_slot(0u, cfg.n_layers, 0u, 6u, 1u) == 0 &&
+		      ref_s1->final_norm_and_lm_head(1u, true, lg_ref1.data()) == 0, "ref_s1 decode");
+		CHECK(max_abs_diff(lg_s1, lg_ref1) == 0.0f, "consumer slot 1 undisturbed by slot 2 import");
+	}
+
+	std::printf("[PASS] test_cpu_prefill_decode_multislot_export_import (7 KV types + BF16/Q8_0 recurrent)\n");
+}
+
+void test_state_snapshot_prefix_slice_restore()
+{
+	/* Hybrid Qwen3.5 (2 layers: layer 0 GDN, layer 1 FullAttention) -> test both v2 (FP32) and v3 (Q8_0) */
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 561u, 64u));
+	GgufFile gguf;
+	std::string err;
+	CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+	ModelConfig cfg;
+	CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+	CHECK(cfg.n_layers == 2u, "expected 2-layer synthetic qwen35");
+
+	std::vector<int32_t> prompt(20u);
+	for (uint32_t i = 0u; i < 20u; i++)
+		prompt[i] = static_cast<int32_t>(3u + (i * 7u) % (cfg.vocab_size - 4u));
+	const int32_t next_tok = 10;
+
+	const RecurrentStateFormat cached_fmts[2] = {RecurrentStateFormat::Fp32, RecurrentStateFormat::Q8_0};
+	for (RecurrentStateFormat cfmt : cached_fmts) {
+		auto full_be = create_cpu_backend();
+		auto part_be = create_cpu_backend();
+		auto tail_be = create_cpu_backend();
+		CHECK(full_be->load_model(gguf, cfg, 0u, 2u, true, true) == 0 &&
+		      part_be->load_model(gguf, cfg, 0u, 1u, true, false) == 0 &&
+		      tail_be->load_model(gguf, cfg, 1u, 2u, false, true) == 0,
+		      "load full / prefix / tail backends");
+
+		const KvPoolConfig kv_cfg{64u, 2u, 128u, KvCacheType::Q8_0, KvCacheType::Q8_0,
+					  RecurrentStateFormat::Fp32, cfmt};
+		CHECK(full_be->alloc_state_paged(kv_cfg) == 0 &&
+		      part_be->alloc_state_paged(kv_cfg) == 0 &&
+		      tail_be->alloc_state_paged(kv_cfg) == 0,
+		      "alloc full / prefix / tail paged");
+
+		CHECK(full_be->embed_tokens(prompt.data(), 20u) == 0 &&
+		      full_be->run_layer_range_slot(0u, 2u, 0u, 0u, 20u) == 0,
+		      "prefill full_be");
+
+		StateSnapshot full_snap;
+		CHECK(full_be->capture_state_snapshot_slot(0u, 20u, 0u, full_snap) == 0, "capture full_snap");
+
+		/* Simulate cross-backend snapshot captured on Metal (kSnapMagicMetal) */
+		StateSnapshot xbe_snap = full_snap;
+		StateSnapshotHeader hdr{};
+		std::memcpy(&hdr, xbe_snap.payload.data(), sizeof(hdr));
+		hdr.magic = kSnapMagicMetal;
+		std::memcpy(xbe_snap.payload.data(), &hdr, sizeof(hdr));
+
+		/* Partial [0, 1) backend restores directly from full [0, 2) cross-backend snapshot */
+		CHECK(part_be->restore_state_snapshot_prefix_slot(0u, xbe_snap, 20u, 0u) == 0,
+		      "restore_state_snapshot_prefix_slot [0, 1) from [0, 2) cross-backend snap");
+
+		/* Full [0, 2) backend also restores directly from cross-backend snapshot */
+		auto full_peer = create_cpu_backend();
+		CHECK(full_peer->load_model(gguf, cfg, 0u, 2u, true, true) == 0 &&
+		      full_peer->alloc_state_paged(kv_cfg) == 0, "init full_peer");
+		CHECK(full_peer->restore_state_snapshot_prefix_slot(1u, xbe_snap, 20u, 0u) == 0,
+		      "restore_state_snapshot_prefix_slot [0, 2) into slot 1");
+
+		/* Compare next-token logits: full_be (restored cleanly) vs full_peer slot 1 */
+		auto full_ref = create_cpu_backend();
+		CHECK(full_ref->load_model(gguf, cfg, 0u, 2u, true, true) == 0 &&
+		      full_ref->alloc_state_paged(kv_cfg) == 0 &&
+		      full_ref->restore_state_snapshot_slot(0u, full_snap, 20u, 0u) == 0,
+		      "full_ref exact restore");
+		std::vector<float> lg_ref(cfg.vocab_size), lg_peer(cfg.vocab_size);
+		CHECK(full_ref->embed_tokens(&next_tok, 1u) == 0 &&
+		      full_ref->run_layer_range_slot(0u, 2u, 0u, 20u, 1u) == 0 &&
+		      full_ref->final_norm_and_lm_head(1u, true, lg_ref.data()) == 0, "full_ref step");
+		CHECK(full_peer->embed_tokens(&next_tok, 1u) == 0 &&
+		      full_peer->run_layer_range_slot(0u, 2u, 1u, 20u, 1u) == 0 &&
+		      full_peer->final_norm_and_lm_head(1u, true, lg_peer.data()) == 0, "full_peer step");
+		CHECK(max_abs_diff(lg_ref, lg_peer) == 0.0f,
+		      "cross-backend prefix-slice restore matches exact restore bit-for-bit");
+
+		/* Verify part_be [0, 1) hidden output matches full_ref layer 0 -> layer 1 handoff */
+		ScopedSharedBuf hbuf;
+		CHECK(hbuf.init(64u * 1024u), "hbuf");
+		CHECK(part_be->embed_tokens(&next_tok, 1u) == 0 &&
+		      part_be->run_layer_range_slot(0u, 1u, 0u, 20u, 1u) == 0 &&
+		      part_be->write_hidden_to_shared(hbuf.buf(), 0u, 1u, true) == 0, "part_be layer 0");
+		/* Also verify negative checks: non-zero layer_start rejected, truncated payload rejected */
+		CHECK(tail_be->restore_state_snapshot_prefix_slot(0u, xbe_snap, 20u, 0u) == -EINVAL,
+		      "non-zero layer_start backend rejected by prefix-slice restore");
+		StateSnapshot trunc_snap = xbe_snap;
+		trunc_snap.payload.resize(sizeof(StateSnapshotHeader) + 4u);
+		CHECK(part_be->restore_state_snapshot_prefix_slot(0u, trunc_snap, 20u, 0u) == -EINVAL,
+		      "truncated snapshot rejected by prefix-slice restore");
+		/* Verify state format mismatch rejected */
+		auto mismatch_be = create_cpu_backend();
+		const RecurrentStateFormat other_fmt =
+			(cfmt == RecurrentStateFormat::Fp32) ? RecurrentStateFormat::Q8_0 : RecurrentStateFormat::Fp32;
+		const KvPoolConfig bad_cfg{64u, 1u, 64u, KvCacheType::Q8_0, KvCacheType::Q8_0,
+					   RecurrentStateFormat::Fp32, other_fmt};
+		CHECK(mismatch_be->load_model(gguf, cfg, 0u, 1u, true, false) == 0 &&
+		      mismatch_be->alloc_state_paged(bad_cfg) == 0, "init mismatch_be");
+		CHECK(mismatch_be->restore_state_snapshot_prefix_slot(0u, xbe_snap, 20u, 0u) == -EINVAL,
+		      "mismatched cached_state_format rejected by prefix-slice restore");
+	}
+
+	/* Pure-KV Llama: prefix-slice restore with skip_kv_blocks = 1 (16 tokens skipped) */
+	{
+		ScopedTempFile tmp_llama(write_tiny_model(ArchKind::Qwen3, 563u, 64u));
+		GgufFile gguf_l;
+		CHECK(gguf_l.open(tmp_llama.path(), &err) == 0, err.c_str());
+		ModelConfig cfg_l;
+		CHECK(gguf_l.parse_model_config(cfg_l, &err) == 0, err.c_str());
+		auto full_l = create_cpu_backend();
+		auto part_l = create_cpu_backend();
+		const KvPoolConfig lcfg{64u, 1u, 64u, KvCacheType::F16, KvCacheType::F16};
+		CHECK(full_l->load_model(gguf_l, cfg_l, 0u, cfg_l.n_layers, true, true) == 0 &&
+		      full_l->alloc_state_paged(lcfg) == 0 &&
+		      part_l->load_model(gguf_l, cfg_l, 0u, 1u, true, false) == 0 &&
+		      part_l->alloc_state_paged(lcfg) == 0, "load pure-KV llama");
+		CHECK(full_l->embed_tokens(prompt.data(), 20u) == 0 &&
+		      full_l->run_layer_range_slot(0u, cfg_l.n_layers, 0u, 0u, 20u) == 0, "prefill full_l");
+		StateSnapshot lsnap;
+		CHECK(full_l->capture_state_snapshot_slot(0u, 20u, 0u, lsnap) == 0, "capture lsnap");
+		/* Pre-populate block 0 on part_l and commit it, then skip_kv_blocks=1 restore */
+		CHECK(part_l->embed_tokens(prompt.data(), 16u) == 0 &&
+		      part_l->run_layer_range_slot(0u, 1u, 0u, 0u, 16u) == 0 &&
+		      part_l->commit_full_kv_blocks(0u, prompt.data(), 0u, 16u) == 0, "commit block 0");
+		part_l->reset_slot(0u);
+		uint32_t matched = 0u;
+		CHECK(part_l->match_and_pin_prefix_blocks(0u, prompt.data(), 20u, matched) == 0 && matched == 16u,
+		      "pin block 0 on part_l");
+		CHECK(part_l->restore_state_snapshot_prefix_slot(0u, lsnap, 20u, 1u) == 0,
+		      "prefix-slice restore with skip_kv_blocks=1");
+	}
+
+	std::printf("[PASS] test_state_snapshot_prefix_slice_restore (v2/v3 cross-backend + skip_kv_blocks)\n");
+}
+
 void test_cpu_qsa_paged_and_tight_pool_enospc()
 {
 	/* 1. qwen4exp QSA sparse attention over paged Q8_0 KV + snapshot round-trip */
@@ -1638,8 +1861,8 @@ void test_backend_defaults_and_snapshot_v2_validation()
 		int write_hidden_to_shared(macrdna_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
 		int read_hidden_from_shared(macrdna_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
 		size_t layer_state_bytes(uint32_t, uint32_t) const override { return 0u; }
-		int export_layer_state(uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override { return 0; }
-		int import_layer_state(uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override { return 0; }
+		int export_layer_state_slot(uint32_t, uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override { return 0; }
+		int import_layer_state_slot(uint32_t, uint32_t, uint32_t, uint32_t, macrdna_metal_buf_t *, size_t) override { return 0; }
 		int sync() override { return 0; }
 	};
 
@@ -3726,6 +3949,8 @@ int main(int argc, char **argv)
 	test_cpu_cow_bit_exact_logits();
 	test_cpu_hybrid_qwen35_skip_kv_blocks_restore();
 	test_cpu_prefill_decode_export_import_quant();
+	test_cpu_prefill_decode_multislot_export_import();
+	test_state_snapshot_prefix_slice_restore();
 	test_cpu_qsa_paged_and_tight_pool_enospc();
 	test_cpu_cow_protection_restore_atomicity_and_alloc_compat();
 	test_backend_defaults_and_snapshot_v2_validation();

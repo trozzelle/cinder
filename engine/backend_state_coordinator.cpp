@@ -611,6 +611,7 @@ size_t BackendStateCoordinator::layer_state_bytes(const ModelConfig &cfg,
 }
 
 int BackendStateCoordinator::transfer_layer_state(const ModelConfig &cfg,
+						  uint32_t slot_id,
 						  uint32_t layer,
 						  uint32_t pos_start,
 						  uint32_t n_tokens,
@@ -619,7 +620,7 @@ int BackendStateCoordinator::transfer_layer_state(const ModelConfig &cfg,
 						  bool is_export,
 						  DeviceStateAdapter &adapter)
 {
-	if (!allocated_ || geom_.experts_only || !shared ||
+	if (!allocated_ || geom_.experts_only || !shared || slot_id >= max_slots_ ||
 	    layer < geom_.layer_start || layer >= geom_.layer_end)
 		return -EINVAL;
 	const size_t idx = static_cast<size_t>(layer - geom_.layer_start);
@@ -671,21 +672,21 @@ int BackendStateCoordinator::transfer_layer_state(const ModelConfig &cfg,
 			size_t phys_off = batch.phys_blocks.size();
 			if (!is_ring) {
 				if (is_export) {
-					if (kv_pool_.slot_num_blocks(0u) < b_end)
+					if (kv_pool_.slot_num_blocks(slot_id) < b_end)
 						return -EINVAL;
 				} else {
-					if (!kv_range_writable(0u, xfer_start, xfer_toks))
+					if (!kv_range_writable(slot_id, xfer_start, xfer_toks))
 						return -EINVAL;
-					int erc = kv_pool_.ensure_slot_blocks(0u, xfer_start + xfer_toks);
+					int erc = kv_pool_.ensure_slot_blocks(slot_id, xfer_start + xfer_toks);
 					if (erc != 0)
 						return erc;
 				}
 
 				batch.phys_blocks.reserve(phys_off + static_cast<size_t>(b_end - b_start));
 				for (uint32_t b = b_start; b < b_end; b++) {
-					if (!is_export && !kv_pool_.is_block_writable(0u, b))
+					if (!is_export && !kv_pool_.is_block_writable(slot_id, b))
 						return -EINVAL;
-					const uint32_t phys = kv_pool_.lookup_block(0u, b);
+					const uint32_t phys = kv_pool_.lookup_block(slot_id, b);
 					if (phys == kInvalidKvBlock)
 						return -EINVAL;
 					batch.phys_blocks.push_back(phys);
@@ -698,7 +699,7 @@ int BackendStateCoordinator::transfer_layer_state(const ModelConfig &cfg,
 			StateTransferOp kv_op{};
 			kv_op.kind               = StateTransferKind::KvRange;
 			kv_op.layer_idx          = static_cast<uint32_t>(idx);
-			kv_op.slot_id            = 0u;
+			kv_op.slot_id            = slot_id;
 			kv_op.pos_start          = xfer_start;
 			kv_op.n_tokens           = xfer_toks;
 			kv_op.block_start        = b_start;
@@ -721,7 +722,7 @@ int BackendStateCoordinator::transfer_layer_state(const ModelConfig &cfg,
 			qop.kind               = StateTransferKind::AuxSlice;
 			qop.aux_kind           = StateAuxKind::QsaIdxK;
 			qop.layer_idx          = static_cast<uint32_t>(idx);
-			qop.slot_id            = 0u;
+			qop.slot_id            = slot_id;
 			qop.dev_byte_offset    = qsa_off;
 			qop.bytes              = qsa_bytes;
 			qop.host_ptr           = shared_base ? (shared_base + cur_off) : nullptr;
@@ -738,7 +739,7 @@ int BackendStateCoordinator::transfer_layer_state(const ModelConfig &cfg,
 			dop.kind               = StateTransferKind::AuxSlice;
 			dop.aux_kind           = StateAuxKind::DsaIdx;
 			dop.layer_idx          = static_cast<uint32_t>(idx);
-			dop.slot_id            = 0u;
+			dop.slot_id            = slot_id;
 			dop.dev_byte_offset    = static_cast<size_t>(pos_start) * row_bytes;
 			dop.bytes              = dsa_bytes;
 			dop.host_ptr           = shared_base ? (shared_base + cur_off) : nullptr;
@@ -753,7 +754,7 @@ int BackendStateCoordinator::transfer_layer_state(const ModelConfig &cfg,
 			cop.kind               = StateTransferKind::AuxSlice;
 			cop.aux_kind           = StateAuxKind::ConvState;
 			cop.layer_idx          = static_cast<uint32_t>(idx);
-			cop.slot_id            = 0u;
+			cop.slot_id            = slot_id;
 			cop.bytes              = ld.conv_bytes;
 			cop.host_ptr           = shared_base ? (shared_base + cur_off) : nullptr;
 			cop.shared_info        = &info;
@@ -767,7 +768,7 @@ int BackendStateCoordinator::transfer_layer_state(const ModelConfig &cfg,
 			sop.kind               = StateTransferKind::AuxSlice;
 			sop.aux_kind           = StateAuxKind::DeltaS;
 			sop.layer_idx          = static_cast<uint32_t>(idx);
-			sop.slot_id            = 0u;
+			sop.slot_id            = slot_id;
 			sop.bytes              = live_s_b;
 			sop.host_ptr           = shared_base ? (shared_base + cur_off) : nullptr;
 			sop.shared_info        = &info;
@@ -782,7 +783,7 @@ int BackendStateCoordinator::transfer_layer_state(const ModelConfig &cfg,
 		pop.kind               = StateTransferKind::AuxSlice;
 		pop.aux_kind           = StateAuxKind::PleConv;
 		pop.layer_idx          = static_cast<uint32_t>(idx);
-		pop.slot_id            = 0u;
+		pop.slot_id            = slot_id;
 		pop.bytes              = ld.ple_conv_bytes;
 		pop.host_ptr           = shared_base ? (shared_base + cur_off) : nullptr;
 		pop.shared_info        = &info;
@@ -798,7 +799,7 @@ int BackendStateCoordinator::transfer_layer_state(const ModelConfig &cfg,
 			StateTransferOp rop{};
 			rop.kind       = StateTransferKind::QsaRepool;
 			rop.layer_idx  = static_cast<uint32_t>(idx);
-			rop.slot_id    = 0u;
+			rop.slot_id    = slot_id;
 			rop.pool_start = p_start;
 			rop.pool_end   = p_end;
 			batch.ops.push_back(rop);
@@ -1064,6 +1065,27 @@ int BackendStateCoordinator::restore_state_snapshot_slot(uint32_t slot_id,
 							 uint32_t skip_kv_blocks,
 							 DeviceStateAdapter &adapter)
 {
+	return restore_state_snapshot_slot_impl(slot_id, snap, restore_seq_len, skip_kv_blocks,
+						/*prefix_slice=*/false, adapter);
+}
+
+int BackendStateCoordinator::restore_state_snapshot_prefix_slot(uint32_t slot_id,
+								const StateSnapshot &snap,
+								uint32_t restore_seq_len,
+								uint32_t skip_kv_blocks,
+								DeviceStateAdapter &adapter)
+{
+	return restore_state_snapshot_slot_impl(slot_id, snap, restore_seq_len, skip_kv_blocks,
+						/*prefix_slice=*/true, adapter);
+}
+
+int BackendStateCoordinator::restore_state_snapshot_slot_impl(uint32_t slot_id,
+							      const StateSnapshot &snap,
+							      uint32_t restore_seq_len,
+							      uint32_t skip_kv_blocks,
+							      bool prefix_slice,
+							      DeviceStateAdapter &adapter)
+{
 	if (!allocated_ || slot_id >= max_slots_)
 		return -EINVAL;
 
@@ -1071,14 +1093,15 @@ int BackendStateCoordinator::restore_state_snapshot_slot(uint32_t slot_id,
 	uint32_t copy_seq = 0u;
 	uint32_t mtp_copy = 0u;
 	size_t   hdr_bytes = 0u;
+	const bool owned_delta_s = has_owned_delta_s();
 	const RecurrentStateFormat expected_state_fmt =
-		has_owned_delta_s() ? cached_state_format_ : RecurrentStateFormat::Fp32;
+		owned_delta_s ? cached_state_format_ : RecurrentStateFormat::Fp32;
 	int vrc = validate_state_snapshot_header(
 		snap, geom_.magic, geom_.layer_start, geom_.layer_end,
 		geom_.has_mtp, geom_.experts_only, has_owned_recurrent() || has_owned_swa_ring(),
 		max_seq_len_, restore_seq_len, hdr, copy_seq, mtp_copy,
-		slot_id == 0u, kv_type_k_, kv_type_v_, is_portable_pure_kv(),
-		expected_state_fmt, &hdr_bytes);
+		!prefix_slice && slot_id == 0u, kv_type_k_, kv_type_v_, is_portable_pure_kv(),
+		expected_state_fmt, &hdr_bytes, prefix_slice, owned_delta_s);
 	if (vrc != 0)
 		return vrc;
 	if (geom_.experts_only) {
@@ -1140,7 +1163,7 @@ int BackendStateCoordinator::restore_state_snapshot_slot(uint32_t slot_id,
 			if (ld.ple_conv_bytes > 0u && !advance(ld.ple_conv_bytes))
 				return -EINVAL;
 		}
-		if (geom_.has_mtp && hdr.mtp_seq_len > 0u) {
+		if (!prefix_slice && geom_.has_mtp && hdr.mtp_seq_len > 0u) {
 			const size_t stored_kv = static_cast<size_t>(hdr.mtp_seq_len) * kv_stride16 * sizeof(uint16_t);
 			if (!advance(stored_kv) || (!geom_.latent_kv && !advance(stored_kv)))
 				return -EINVAL;
@@ -1325,7 +1348,7 @@ int BackendStateCoordinator::restore_state_snapshot_slot(uint32_t slot_id,
 		}
 	}
 
-	if (geom_.has_mtp && hdr.mtp_seq_len > 0u) {
+	if (!prefix_slice && geom_.has_mtp && hdr.mtp_seq_len > 0u) {
 		const uint32_t eff_mtp_copy = (slot_id == 0u) ? mtp_copy : 0u;
 		const size_t   stored_kv    = static_cast<size_t>(hdr.mtp_seq_len) * kv_stride16 * sizeof(uint16_t);
 		const size_t   copy_kv      = static_cast<size_t>(eff_mtp_copy) * kv_stride16 * sizeof(uint16_t);

@@ -2406,24 +2406,26 @@ public:
 		return state_coord_.layer_state_bytes(cfg_, layer, n_tokens);
 	}
 
-	int export_layer_state(uint32_t layer,
-			       uint32_t pos_start,
-			       uint32_t n_tokens,
-			       macrdna_metal_buf_t *shared,
-			       size_t byte_offset) override
+	int export_layer_state_slot(uint32_t slot_id,
+				    uint32_t layer,
+				    uint32_t pos_start,
+				    uint32_t n_tokens,
+				    macrdna_metal_buf_t *shared,
+				    size_t byte_offset) override
 	{
 		return state_coord_.transfer_layer_state(
-			cfg_, layer, pos_start, n_tokens, shared, byte_offset, true, *this);
+			cfg_, slot_id, layer, pos_start, n_tokens, shared, byte_offset, true, *this);
 	}
 
-	int import_layer_state(uint32_t layer,
-			       uint32_t pos_start,
-			       uint32_t n_tokens,
-			       macrdna_metal_buf_t *shared,
-			       size_t byte_offset) override
+	int import_layer_state_slot(uint32_t slot_id,
+				    uint32_t layer,
+				    uint32_t pos_start,
+				    uint32_t n_tokens,
+				    macrdna_metal_buf_t *shared,
+				    size_t byte_offset) override
 	{
 		return state_coord_.transfer_layer_state(
-			cfg_, layer, pos_start, n_tokens, shared, byte_offset, false, *this);
+			cfg_, slot_id, layer, pos_start, n_tokens, shared, byte_offset, false, *this);
 	}
 
 	int capture_state_snapshot_slot(uint32_t slot_id,
@@ -2440,6 +2442,15 @@ public:
 					uint32_t skip_kv_blocks = 0u) override
 	{
 		return state_coord_.restore_state_snapshot_slot(
+			slot_id, snap, restore_seq_len, skip_kv_blocks, *this);
+	}
+
+	int restore_state_snapshot_prefix_slot(uint32_t slot_id,
+					       const StateSnapshot &snap,
+					       uint32_t restore_seq_len = 0u,
+					       uint32_t skip_kv_blocks = 0u) override
+	{
+		return state_coord_.restore_state_snapshot_prefix_slot(
 			slot_id, snap, restore_seq_len, skip_kv_blocks, *this);
 	}
 
