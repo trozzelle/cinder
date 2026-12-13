@@ -759,6 +759,17 @@ void test_engine_causal_reranker_prefix_reuse(const fs::path &root)
 		      "causal prob == sigmoid(raw)");
 	}
 	CHECK(batch_raw.prompt_tokens == sum_tokens, "prompt_tokens matches sum of per-doc prompt lengths");
+
+	/* Cancellation mid-request returns -ECANCELED cleanly and resets slot 0. */
+	std::atomic<bool> cancel_now{true};
+	ro.cancel_flag = &cancel_now;
+	RerankResult cancelled_res;
+	CHECK(eng.rerank_documents("alpha query", docs, ro, cancelled_res, &err) == -ECANCELED,
+	      "pre-cancelled causal rerank returns -ECANCELED");
+	ro.cancel_flag = nullptr;
+	RerankResult after_cancel;
+	CHECK(eng.rerank_documents("alpha query", {docs[0]}, ro, after_cancel, &err) == 0,
+	      "engine remains usable after cancelled rerank");
 	std::printf("[PASS] test_engine_causal_reranker_prefix_reuse\n");
 }
 
@@ -944,6 +955,40 @@ void test_footprint_and_router_config(const fs::path &root)
 	CHECK(bfp.bidirectional && bfp.task == ModelTask::CrossEncoderRerank && bfp.kv_bytes_per_token == 0u,
 	      "BERT reranker footprint fields");
 
+	/* Bidirectional footprint never plans dual-GPU LayerSplit/ExpertSplit, and JSON preserves n_layers. */
+	{
+		constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+		HardwareProfile hw = make_test_hw();
+		ModelFootprint big_bidir = bfp;
+		big_bidir.n_layers           = 24u;
+		big_bidir.total_weight_bytes = 50ull * kGiB; /* exceeds both 43.2 GiB Metal and 23.5 GiB HIP individually, fits combined */
+		big_bidir.shared_trunk_bytes = 50ull * kGiB;
+		big_bidir.per_layer_bytes.assign(24u, (50ull * kGiB) / 24u);
+
+		FitRequest freq{};
+		freq.policy = AutoPolicy::MetalFirst;
+		FitPlan p_auto = plan_model_fit(big_bidir, hw, freq);
+		CHECK(!p_auto.fits, "oversized bidirectional encoder must NOT fall back to LayerSplit");
+
+		FitRequest fexp{};
+		fexp.mode_explicit = true;
+		fexp.explicit_mode = FitExecMode::LayerSplit;
+		FitPlan p_exp = plan_model_fit(bfp, hw, fexp);
+		CHECK(!p_exp.fits, "explicit LayerSplit rejected for bidirectional encoder");
+
+		FitRequest fok{};
+		fok.policy = AutoPolicy::MetalFirst;
+		FitPlan p_ok = plan_model_fit(bfp, hw, fok);
+		CHECK(p_ok.fits, "small bidirectional encoder fits Metal");
+		const std::string fjson = format_fit_plan_json(bfp, hw, p_ok);
+		JsonValue fj;
+		CHECK(json_parse(fjson, fj, &err) == 0, "parse fit plan JSON");
+		CHECK(fj["model"]["n_layers"].as_int() == static_cast<int64_t>(bfp.n_layers),
+		      "fit plan JSON preserves model.n_layers");
+		CHECK(fj["model"]["task"].as_string() == "rerank" && fj["model"]["bidirectional"].as_bool(),
+		      "fit plan JSON includes task and bidirectional");
+	}
+
 	/* Valid role values in router.toml */
 	const fs::path ok_toml = root / "router_ok.toml";
 	const std::string ok_cfg =
@@ -1101,6 +1146,34 @@ void test_device_pool_auto_metal_placement()
 	r_ep.lease.release();
 
 	pool.shutdown_all();
+
+	/* 5. Global auto_policy = "metal-only" is preserved even when HIP is available and Metal is full */
+	{
+		RouterConfig mo_cfg{};
+		mo_cfg.auto_policy = AutoPolicy::MetalOnly;
+		mo_cfg.max_loaded  = 4u;
+		RouterModelConfig em;
+		em.id         = "big-embed";
+		em.model      = "/m/big_embed";
+		em.model_path = "/m/big_embed";
+		em.role       = RouterModelRole::Embed;
+		em.mode_auto  = true;
+		mo_cfg.models.push_back(em);
+		/* Make Metal too small (10 GiB) while HIP has 23.5 GiB available */
+		fps["/m/big_embed"] = make_fp(15ull * kGiB, ModelTask::Embedding, true);
+		ChildProcessOps mo_ops = ops;
+		mo_ops.probe_hardware = []() {
+			HardwareProfile hw = make_test_hw();
+			hw.metal_working_set_bytes = 10ull * kGiB; /* 9 GiB budget < 15 GiB, while HIP has 23.5 GiB */
+			return hw;
+		};
+		DevicePoolManager mo_pool(mo_ops);
+		CHECK(mo_pool.init(mo_cfg, &err) == 0, "metal-only pool.init: " + err);
+		AcquireResult r_mo = mo_pool.acquire("big-embed", 5000u);
+		CHECK(!r_mo.ok() && r_mo.error == AcquireError::ModelTooLarge,
+		      "metal-only router must NOT fall back to HIP for embed model");
+		mo_pool.shutdown_all();
+	}
 	std::printf("[PASS] test_device_pool_auto_metal_placement\n");
 }
 

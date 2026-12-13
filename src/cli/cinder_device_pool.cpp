@@ -103,7 +103,7 @@ FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp
 	AutoPolicy eff_policy = router_policy;
 	if (m.auto_policy.has_value()) {
 		eff_policy = *m.auto_policy;
-	} else if (m.mode_auto) {
+	} else if (m.mode_auto && router_policy == AutoPolicy::HipFirst) {
 		const bool is_aux_role = (m.role == RouterModelRole::Embed || m.role == RouterModelRole::Rerank) ||
 					 (m.role == RouterModelRole::Auto && fp.task != ModelTask::Generation);
 		if (is_aux_role)

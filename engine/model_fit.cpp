@@ -1025,6 +1025,10 @@ FitPlan plan_model_fit(const ModelFootprint &fp,
 			return fail("explicit single-hip: model (" + fmt_gib(fp.total_weight_bytes) +
 				    " weights + state) exceeds available R9700 budget (" + fmt_gib(avail_hip) + ")");
 		}
+		if (fp.bidirectional) {
+			return fail(std::string("explicit ") + fit_exec_mode_name(req.explicit_mode) +
+				    ": bidirectional encoder models support only single-cpu, single-metal, and single-hip");
+		}
 		auto dev_avail = [&](FitGpuChoice g) -> uint64_t {
 			if (g == FitGpuChoice::Metal)
 				return avail_metal;
@@ -1177,7 +1181,7 @@ FitPlan plan_model_fit(const ModelFootprint &fp,
 	}
 
 	auto try_dual = [&]() -> bool {
-		if (!hw.hip_available)
+		if (!hw.hip_available || fp.bidirectional)
 			return false;
 		if (fp.is_moe && fp.routed_expert_bytes > 0u &&
 		    try_expert_split(fp, req, avail_metal, avail_hip, FitGpuChoice::Metal, FitGpuChoice::Hip,
@@ -1382,6 +1386,7 @@ std::string format_fit_plan_json(const ModelFootprint &fp,
 	model["bidirectional"]            = fp.bidirectional;
 	model["weight_format"]            = fp.weight_format_label;
 	model["is_moe"]                   = fp.is_moe;
+	model["n_layers"]                 = static_cast<int64_t>(fp.n_layers);
 	model["n_experts"]                = static_cast<int64_t>(fp.n_experts);
 	model["max_model_context"]        = static_cast<int64_t>(fp.max_model_context);
 	model["total_weight_bytes"]       = static_cast<int64_t>(fp.total_weight_bytes);

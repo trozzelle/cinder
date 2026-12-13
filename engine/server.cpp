@@ -2361,6 +2361,7 @@ void CinderServer::worker_loop()
 	uint32_t max_slots = std::max<uint32_t>(1u, engine_.max_batch_slots());
 	bool more_work = false;
 	bool generation_turn = false; /* an embedding just ran: admit waiting generation before the next one */
+	uint32_t aux_rr = 0u; /* round-robin across embed_queue_, rerank_queue_, exclusive_queue_ */
 	for (;;) {
 		std::deque<std::shared_ptr<PendingJob>> newly_queued;
 		std::deque<std::shared_ptr<PendingJob>> cancelled_queued;
@@ -2465,15 +2466,26 @@ void CinderServer::worker_loop()
 					 * next turn belongs to generation, so chat requests cannot be starved. */
 					free_slots = 0u;
 					if (engine_idle) {
-						if (!embed_queue_.empty()) {
-							embed_job = std::move(embed_queue_.front());
-							embed_queue_.pop_front();
-						} else if (!rerank_queue_.empty()) {
-							rerank_job = std::move(rerank_queue_.front());
-							rerank_queue_.pop_front();
-						} else if (!exclusive_queue_.empty()) {
-							exclusive_task = std::move(exclusive_queue_.front());
-							exclusive_queue_.pop_front();
+						for (uint32_t step = 0u; step < 3u; step++) {
+							const uint32_t qidx = (aux_rr + step) % 3u;
+							if (qidx == 0u && !embed_queue_.empty()) {
+								embed_job = std::move(embed_queue_.front());
+								embed_queue_.pop_front();
+								aux_rr = 1u;
+								break;
+							}
+							if (qidx == 1u && !rerank_queue_.empty()) {
+								rerank_job = std::move(rerank_queue_.front());
+								rerank_queue_.pop_front();
+								aux_rr = 2u;
+								break;
+							}
+							if (qidx == 2u && !exclusive_queue_.empty()) {
+								exclusive_task = std::move(exclusive_queue_.front());
+								exclusive_queue_.pop_front();
+								aux_rr = 0u;
+								break;
+							}
 						}
 					}
 				}
@@ -3708,7 +3720,9 @@ void CinderServer::run_rerank_job(const std::shared_ptr<RerankJob> &job)
 		rc  = -ECANCELED;
 		err = "request cancelled";
 	} else {
-		rc = engine_.rerank_documents(job->query, job->documents, job->opts, job->out, &err);
+		RerankOptions ro = job->opts;
+		ro.cancel_flag   = &job->cancel_flag;
+		rc = engine_.rerank_documents(job->query, job->documents, ro, job->out, &err);
 	}
 	if (rc == 0)
 		prompt_tokens_total_.fetch_add(job->out.prompt_tokens, std::memory_order_relaxed);

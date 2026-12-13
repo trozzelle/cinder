@@ -5547,6 +5547,10 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 	};
 
 	out.scores.assign(documents.size(), 0.0f);
+	auto is_cancelled = [&]() -> bool {
+		return (opts.cancel_flag && opts.cancel_flag->load(std::memory_order_relaxed)) ||
+		       cancel_all_flag_.load(std::memory_order_acquire);
+	};
 
 	/* Cross-encoder bidirectional reranker (BERT / XLM-RoBERTa / ModernBERT). */
 	if (eng_.cfg_.encoder.task == ModelTask::CrossEncoderRerank) {
@@ -5557,6 +5561,10 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 		std::vector<float>   rows;
 		std::vector<float>   pooled;
 		for (size_t i = 0u; i < documents.size(); i++) {
+			if (is_cancelled()) {
+				set_err(err, "rerank cancelled");
+				return -ECANCELED;
+			}
 			int rc = encode_rerank_pair(eng_.tok_, eng_.cfg_, query, documents[i], max_len, ids, type_ids);
 			if (rc != 0 || ids.empty()) {
 				set_err(err, "failed to encode rerank document pair");
@@ -5583,7 +5591,7 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 			float score = 0.0f;
 			rc = encoder_apply_classifier_head(eng_.encoder_heads_, eng_.cfg_, pooled, opts.raw_scores, score, err);
 			if (rc != 0)
-				return rc;
+				return -EIO;
 			if (!std::isfinite(score)) {
 				set_err(err, "non-finite rerank score");
 				return -EIO;
@@ -5645,6 +5653,10 @@ int DualGpuEngine::ExecState::rerank_documents(const std::string &query,
 	auto run_causal_seq = [&](const int32_t *seq_ids, uint32_t start_pos, uint32_t len,
 				  float *last_logits_out) -> int {
 		for (uint32_t off = 0u; off < len;) {
+			if (is_cancelled()) {
+				set_err(err, "rerank cancelled");
+				return -ECANCELED;
+			}
 			const uint32_t n    = std::min(chunk_cap, len - off);
 			const bool     last = (off + n == len);
 			const uint32_t p    = start_pos + off;

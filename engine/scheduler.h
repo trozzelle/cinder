@@ -480,8 +480,9 @@ struct ScoreSequenceResult {
 };
 
 struct RerankOptions {
-	std::string instruction;        /* Optional task instruction for causal rerankers */
-	bool        raw_scores = false; /* false: sigmoid probability in [0,1]; true: raw logit */
+	std::string              instruction;        /* Optional task instruction for causal rerankers */
+	bool                     raw_scores  = false; /* false: sigmoid probability in [0,1]; true: raw logit */
+	const std::atomic<bool> *cancel_flag = nullptr;
 };
 
 struct RerankResult {
