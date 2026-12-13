@@ -1237,9 +1237,15 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
-		if (cfg.has_any_swa() || cfg.rope_scaling.type != RopeScalingType::None || cfg.rope_theta_local > 0.0f) {
-			std::fprintf(stderr, "HipBackend: generalized SWA and RoPE scaling are not yet supported\n");
-			return -ENOTSUP;
+		if (!slice.experts_only) {
+			for (uint32_t l = layer_start; l < layer_end && l < cfg.n_layers; l++) {
+				if (cfg.qsa_compress_ratio(l) > 0u && cfg.layer_sliding_window(l) > 0u) {
+					std::fprintf(stderr,
+						     "%s: combined QSA sparse attention and sliding-window layer %u is not supported\n",
+						     spec_.tag, l);
+					return -ENOTSUP;
+				}
+			}
 		}
 		ModelWeightManifest manifest;
 		WeightLoadPlan plan{layer_start, layer_end, load_embed, load_head, slice};
