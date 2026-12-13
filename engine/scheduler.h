@@ -100,6 +100,8 @@ enum class EmbedPoolMode : uint32_t {
 
 /* Prefill chunk (tokens per forward pass) used unless the caller sets one; a chunk of 0 is read as this default. */
 inline constexpr uint32_t kDefaultPrefillChunk = 128u;
+/* Default short-prompt/short-suffix bypass threshold for prefill-decode / prefill-accel CLI invocations. */
+inline constexpr uint32_t kDefaultPdMinPromptTokens = 256u;
 
 struct EngineOptions {
 	ExecMode    mode          = ExecMode::SingleMetal;
@@ -123,6 +125,7 @@ struct EngineOptions {
 	/* Prefill-decode options */
 	GpuChoice prefill_gpu = GpuChoice::Hip;
 	GpuChoice decode_gpu  = GpuChoice::Metal;
+	uint32_t  pd_min_prompt_tokens = 0u; /* 0 = always offload to prefill GPU; CLI defaults to 256 */
 
 	/* Speculative decoding options */
 	DraftMode draft_mode   = DraftMode::External;

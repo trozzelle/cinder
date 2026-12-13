@@ -4154,7 +4154,7 @@ void test_unified_prefill_decode_step_and_busy_guard(bool cpu_only)
 		opts.context_len        = 64u;
 		opts.prefill_chunk      = 4u;
 		opts.temperature        = 0.0f;
-		opts.prefix_cache_slots = 4u; /* must be safely ignored by PrefillDecode */
+		opts.prefix_cache_slots = 4u; /* enabled in PrefillDecode; pd_min_prompt_tokens == 0 forces offload */
 
 		DualGpuEngine eng;
 		CHECK(eng.init(opts, &err) == 0, err.c_str());
@@ -4790,6 +4790,201 @@ void test_batch_swa_prefix_cache_and_disk_store(bool cpu_only)
 	            cpu_only ? "cpu" : "metal");
 }
 
+void test_prefill_decode_prefix_cache_and_short_bypass()
+{
+	/* 1. CLI default (256) and explicit override (--pd-min-prompt-tokens 0 / 64) */
+	{
+		EngineOptions opts{};
+		cli::EngineCliState st{};
+		cli::finalize_engine_options(opts, st);
+		CHECK(opts.pd_min_prompt_tokens == kDefaultPdMinPromptTokens,
+		      "finalize_engine_options must default pd_min_prompt_tokens to 256");
+
+		EngineOptions opts0{};
+		cli::EngineCliState st0{};
+		char a0[] = "cinder-serve", a1[] = "--pd-min-prompt-tokens", a2[] = "0";
+		char *argv[] = {a0, a1, a2};
+		int idx = 1;
+		CHECK(cli::try_parse_engine_flag(3, argv, idx, opts0, st0) == 1, "parse --pd-min-prompt-tokens 0");
+		cli::finalize_engine_options(opts0, st0);
+		CHECK(opts0.pd_min_prompt_tokens == 0u, "explicit --pd-min-prompt-tokens 0 must be preserved");
+	}
+
+	/* 2. Pure-attention Qwen3: short bypass, cold offload, partial hit short bypass,
+	 *    partial hit long suffix offload (RAM + primary CoW), and VRAM-only reverse-stream fallback */
+	{
+		ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen3, 41414u));
+		std::string err;
+
+		std::vector<int32_t> short_p(10u), cold_long_p(36u), hit_short_suf(38u), hit_long_suf(60u);
+		for (size_t i = 0; i < 60u; i++) {
+			int32_t tok = static_cast<int32_t>(3u + (i * 5u) % 24u);
+			if (i < short_p.size()) short_p[i] = static_cast<int32_t>(20u + (i % 8u));
+			if (i < cold_long_p.size()) cold_long_p[i] = tok;
+			if (i < hit_short_suf.size()) hit_short_suf[i] = (i < 32u) ? tok : static_cast<int32_t>(18u + (i - 32u) % 10u);
+			hit_long_suf[i] = (i < 32u) ? tok : static_cast<int32_t>(12u + (i - 32u) % 16u);
+		}
+
+		auto run_ref = [&](const std::vector<int32_t> &p, RunStats &rs) {
+			EngineOptions ro{};
+			ro.mode = ExecMode::SingleCpu;
+			ro.model_path = tmp.path();
+			ro.context_len = 128u;
+			ro.prefill_chunk = 16u;
+			ro.temperature = 0.0f;
+			ro.prefix_cache_slots = 0u;
+			DualGpuEngine re;
+			CHECK(re.init(ro, &err) == 0, err.c_str());
+			CHECK(re.generate(p, 4u, rs, nullptr, &err) == 0, err.c_str());
+		};
+		RunStats ref_short{}, ref_cold{}, ref_hsuf{}, ref_lsuf{};
+		run_ref(short_p, ref_short);
+		run_ref(cold_long_p, ref_cold);
+		run_ref(hit_short_suf, ref_hsuf);
+		run_ref(hit_long_suf, ref_lsuf);
+
+		EngineOptions opts{};
+		opts.mode                 = ExecMode::PrefillDecode;
+		opts.model_path           = tmp.path();
+		opts.prefill_gpu          = GpuChoice::Cpu;
+		opts.decode_gpu           = GpuChoice::Cpu;
+		opts.context_len          = 128u;
+		opts.prefill_chunk        = 16u;
+		opts.temperature          = 0.0f;
+		opts.prefix_cache_slots   = 4u;
+		opts.pd_min_prompt_tokens = 20u;
+
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+
+		/* 2a. Short prompt (10 < 20): local bypass on decode GPU, zero transfer */
+		RunStats st_short{};
+		CHECK(eng.generate(short_p, 4u, st_short, nullptr, &err) == 0, err.c_str());
+		CHECK(st_short.generated_ids == ref_short.generated_ids, "PD short bypass parity");
+		CHECK(st_short.state_transfer_bytes == 0u, "PD short bypass must have zero state transfer");
+
+		/* 2b. Cold long prompt (36 >= 20): offloaded to prefill GPU */
+		RunStats st_cold{};
+		CHECK(eng.generate(cold_long_p, 4u, st_cold, nullptr, &err) == 0, err.c_str());
+		CHECK(st_cold.generated_ids == ref_cold.generated_ids, "PD cold long offload parity");
+		CHECK(!st_cold.prefix_cache_hit, "cold prompt must not hit unrelated short_p cache");
+		CHECK(st_cold.state_transfer_bytes > 0u, "PD cold long offload must transfer state");
+
+		/* 2c. Partial prefix hit (32 cached) + short suffix (6 < 20): local bypass! */
+		RunStats st_hsuf{};
+		CHECK(eng.generate(hit_short_suf, 4u, st_hsuf, nullptr, &err) == 0, err.c_str());
+		CHECK(st_hsuf.generated_ids == ref_hsuf.generated_ids, "PD prefix hit + short suffix parity");
+		CHECK(st_hsuf.prefix_cache_hit && st_hsuf.cached_prompt_tokens >= 32u, "PD prefix hit recorded");
+		CHECK(st_hsuf.state_transfer_bytes == 0u, "PD short suffix after prefix hit must bypass TB5");
+
+		/* 2d. Partial prefix hit (32 cached) + long suffix (28 >= 20): offloaded, only suffix streamed! */
+		RunStats st_lsuf{};
+		CHECK(eng.generate(hit_long_suf, 4u, st_lsuf, nullptr, &err) == 0, err.c_str());
+		CHECK(st_lsuf.generated_ids == ref_lsuf.generated_ids, "PD prefix hit + long suffix parity");
+		CHECK(st_lsuf.prefix_cache_hit && st_lsuf.cached_prompt_tokens >= 32u, "PD long suffix prefix hit");
+		CHECK(st_lsuf.state_transfer_bytes > 0u && st_lsuf.state_transfer_bytes < st_cold.state_transfer_bytes,
+		      "PD long suffix must stream strictly fewer bytes than full cold prompt");
+
+		/* 2e. VRAM-only CoW hit (prefix_cache_slots = 0) + reverse-stream fallback:
+		 *     first run a short prompt (24 tokens < 26) locally on secondary_ so ONLY secondary_ has
+		 *     block 0 (16 tokens) in warm VRAM CoW, then run a 44-token prompt sharing block 0
+		 *     (suffix 28 >= 26) -> triggers reverse-stream from secondary_ -> primary_! */
+		{
+			EngineOptions vopts = opts;
+			vopts.prefix_cache_slots   = 0u;
+			vopts.pd_min_prompt_tokens = 26u;
+			DualGpuEngine veng;
+			CHECK(veng.init(vopts, &err) == 0, err.c_str());
+			std::vector<int32_t> local_seed(cold_long_p.begin(), cold_long_p.begin() + 24);
+			std::vector<int32_t> rev_prompt(hit_long_suf.begin(), hit_long_suf.begin() + 44);
+			RunStats ref_rev{};
+			run_ref(rev_prompt, ref_rev);
+			RunStats st_seed{}, st_rev{};
+			CHECK(veng.generate(local_seed, 2u, st_seed, nullptr, &err) == 0, err.c_str());
+			CHECK(st_seed.state_transfer_bytes == 0u, "local seed stays on secondary_");
+			CHECK(veng.generate(rev_prompt, 4u, st_rev, nullptr, &err) == 0, err.c_str());
+			CHECK(st_rev.prefix_cache_hit && st_rev.cached_prompt_tokens == 16u,
+			      "VRAM-only CoW hit on secondary_");
+			CHECK(st_rev.state_transfer_bytes > 0u, "long suffix after VRAM-only hit offloads to primary_");
+			CHECK(st_rev.generated_ids == ref_rev.generated_ids,
+			      "VRAM-only CoW hit + reverse-stream fallback greedy parity");
+		}
+	}
+
+	/* 3. Hybrid Qwen3.5 + persistent SSD PrefixDiskStore in PrefillDecode (cross-restart hit + offload) */
+	{
+		ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 42424u));
+		const std::string cache_dir = "/tmp/cinder_pd_disk_test_" + std::to_string(getpid());
+		std::error_code ec;
+		std::filesystem::remove_all(cache_dir, ec);
+		std::string err;
+
+		std::vector<int32_t> p1(24u), p2(44u);
+		for (size_t i = 0; i < 44u; i++) {
+			int32_t tok = static_cast<int32_t>(3u + (i * 7u) % 24u);
+			if (i < 24u) p1[i] = tok;
+			p2[i] = (i < 16u) ? tok : static_cast<int32_t>(10u + (i - 16u) % 18u);
+		}
+
+		EngineOptions ro{};
+		ro.mode = ExecMode::SingleCpu;
+		ro.model_path = tmp.path();
+		ro.context_len = 128u;
+		ro.prefill_chunk = 16u;
+		ro.temperature = 0.0f;
+		ro.prefix_cache_slots = 0u;
+		DualGpuEngine re;
+		CHECK(re.init(ro, &err) == 0, err.c_str());
+		RunStats ref_p2{};
+		CHECK(re.generate(p2, 4u, ref_p2, nullptr, &err) == 0, err.c_str());
+
+		EngineOptions opts{};
+		opts.mode                 = ExecMode::PrefillDecode;
+		opts.model_path           = tmp.path();
+		opts.prefill_gpu          = GpuChoice::Cpu;
+		opts.decode_gpu           = GpuChoice::Cpu;
+		opts.context_len          = 128u;
+		opts.prefill_chunk        = 16u;
+		opts.temperature          = 0.0f;
+		opts.prefix_cache_slots   = 4u;
+		opts.prefix_cache_disk_mb = 64u;
+		opts.prefix_cache_dir     = cache_dir;
+		opts.pd_min_prompt_tokens = 20u;
+
+		/* Engine 1: save checkpoint at 16 tokens and flush to SSD on shutdown */
+		{
+			DualGpuEngine eng1;
+			CHECK(eng1.init(opts, &err) == 0, err.c_str());
+			CHECK(eng1.prefix_cache_stats().disk_enabled, "PrefillDecode must enable PrefixDiskStore");
+			GenerateRequest req{};
+			req.prompt_ids            = p1;
+			req.max_tokens            = 2u;
+			req.prefix_checkpoint_pos = 16u;
+			RunStats st1{};
+			CHECK(eng1.generate(req, st1, nullptr, &err) == 0, err.c_str());
+			eng1.shutdown();
+		}
+
+		/* Engine 2 (cold restart): restore 16-token hybrid checkpoint from SSD and offload 28-token suffix */
+		{
+			DualGpuEngine eng2;
+			CHECK(eng2.init(opts, &err) == 0, err.c_str());
+			RunStats st2{};
+			CHECK(eng2.generate(p2, 4u, st2, nullptr, &err) == 0, err.c_str());
+			CHECK(st2.prefix_cache_hit && st2.cached_prompt_tokens == 16u,
+			      "PrefillDecode cold restart hit 16-token hybrid checkpoint from SSD");
+			CHECK(eng2.prefix_cache_stats().disk_hits > 0u, "PrefillDecode SSD disk_hits > 0");
+			CHECK(st2.state_transfer_bytes > 0u, "PrefillDecode offloaded 28-token suffix after SSD hit");
+			CHECK(st2.generated_ids == ref_p2.generated_ids,
+			      "PrefillDecode hybrid SSD hit + suffix offload greedy parity");
+		}
+
+		std::filesystem::remove_all(cache_dir, ec);
+	}
+
+	std::printf("[PASS] test_prefill_decode_prefix_cache_and_short_bypass\n");
+}
+
 } /* namespace */
 
 int main()
@@ -4826,6 +5021,7 @@ int main()
 	test_batch_hybrid_cow_prefix_cache(/*cpu_only=*/true);
 	test_batch_speculative_cow_rejected_draft_isolation(/*cpu_only=*/true);
 	test_unified_prefill_decode_step_and_busy_guard(/*cpu_only=*/true);
+	test_prefill_decode_prefix_cache_and_short_bypass();
 	test_auto_prefill_chunk_engine_modes(/*cpu_only=*/true);
 	test_batch_swa_layersplit_and_prefill_decode(/*cpu_only=*/true);
 	test_batch_swa_prefix_cache_and_disk_store(/*cpu_only=*/true);

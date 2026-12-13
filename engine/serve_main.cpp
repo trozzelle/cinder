@@ -111,6 +111,7 @@ void print_usage(const char *prog)
 		"auto)\n"
 		"  --first-gpu / --second-gpu  cpu | metal | hip\n"
 		"  --prefill-gpu / --decode-gpu cpu | metal | hip\n"
+		"  --pd-min-prompt-tokens <N>  Short-prompt/suffix decode-GPU bypass threshold (default: 256; 0 = always offload)\n"
 		"  --draft-mode <mode>         external | mtp | dflash2 (default: external)\n"
 		"  --draft-gpu / --target-gpu  cpu | metal | hip\n"
 		"  --draft-tokens <K>          Speculative draft tokens per round (default: 4; "
@@ -368,9 +369,6 @@ int main(int argc, char **argv)
 		if (sopts.engine.prefix_cache_slots == 0u || sopts.engine.prefix_cache_mb == 0u) {
 			std::fprintf(stderr,
 				     "[cinder-serve] warning: --prefix-cache-disk-mb has no effect when host-RAM prefix caching is disabled (--prefix-cache-slots 0 or --prefix-cache-mb 0)\n");
-		} else if (sopts.engine.mode == ExecMode::PrefillDecode && !sopts.engine.auto_mode) {
-			std::fprintf(stderr,
-				     "[cinder-serve] warning: --prefix-cache-disk-mb is not supported in --mode prefill-decode\n");
 		}
 	}
 	if (sopts.engine.mode == ExecMode::PrefillDecode && !sopts.engine.auto_mode) {

@@ -185,6 +185,7 @@ struct EngineCliState {
 	bool kv_type_v_set        = false;
 	bool prefix_cache_dir_set = false;
 	bool hybrid_agree_set     = false;
+	bool pd_min_prompt_tokens_set = false;
 };
 
 /*
@@ -705,6 +706,15 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		opts.dry_sequence_breakers.emplace_back(v);
 		return 1;
 	}
+	if (arg == "--pd-min-prompt-tokens") {
+		const char *v = require_arg("--pd-min-prompt-tokens");
+		if (!v || !parse_u32(v, opts.pd_min_prompt_tokens)) {
+			std::fprintf(stderr, "Error: invalid --pd-min-prompt-tokens (expected a token count >= 0)\n");
+			return -1;
+		}
+		state.pd_min_prompt_tokens_set = true;
+		return 1;
+	}
 	return 0;
 }
 
@@ -725,6 +735,8 @@ inline void finalize_engine_options(EngineOptions &opts, const EngineCliState &s
 	if (opts.mode == ExecMode::Speculative && opts.draft_mode != DraftMode::External &&
 	    opts.draft_gpu != opts.target_gpu && !state.hybrid_agree_set)
 		opts.hybrid_draft.enable_prompt_copy = false;
+	if (!state.pd_min_prompt_tokens_set)
+		opts.pd_min_prompt_tokens = kDefaultPdMinPromptTokens;
 }
 
 } /* namespace cinder::cli */
