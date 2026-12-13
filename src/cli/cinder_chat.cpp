@@ -762,6 +762,76 @@ int parse_tools_flag(const std::string &path, std::string &text,
 	return 0;
 }
 
+std::string base64_encode_bytes(const unsigned char *p, size_t n)
+{
+	static const char kAlpha[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	std::string out;
+	out.reserve((n + 2u) / 3u * 4u);
+	size_t i = 0u;
+	for (; i + 3u <= n; i += 3u) {
+		const uint32_t v = (static_cast<uint32_t>(p[i]) << 16) | (static_cast<uint32_t>(p[i + 1u]) << 8) | p[i + 2u];
+		out.push_back(kAlpha[(v >> 18) & 63u]);
+		out.push_back(kAlpha[(v >> 12) & 63u]);
+		out.push_back(kAlpha[(v >> 6) & 63u]);
+		out.push_back(kAlpha[v & 63u]);
+	}
+	if (n - i == 1u) {
+		const uint32_t v = static_cast<uint32_t>(p[i]) << 16;
+		out.push_back(kAlpha[(v >> 18) & 63u]);
+		out.push_back(kAlpha[(v >> 12) & 63u]);
+		out += "==";
+	} else if (n - i == 2u) {
+		const uint32_t v = (static_cast<uint32_t>(p[i]) << 16) | (static_cast<uint32_t>(p[i + 1u]) << 8);
+		out.push_back(kAlpha[(v >> 18) & 63u]);
+		out.push_back(kAlpha[(v >> 12) & 63u]);
+		out.push_back(kAlpha[(v >> 6) & 63u]);
+		out.push_back('=');
+	}
+	return out;
+}
+
+/* MIME type from magic bytes, else from the file extension; empty when unsupported. */
+std::string detect_image_mime(const std::string &bytes, const std::string &path)
+{
+	auto at = [&](size_t off, const char *lit) {
+		const size_t n = std::strlen(lit);
+		return bytes.size() >= off + n && bytes.compare(off, n, lit) == 0;
+	};
+	if (at(0u, "\x89PNG\r\n\x1a\n"))
+		return "image/png";
+	if (at(0u, "\xff\xd8\xff"))
+		return "image/jpeg";
+	if (at(0u, "RIFF") && at(8u, "WEBP"))
+		return "image/webp";
+	if (at(0u, "GIF87a") || at(0u, "GIF89a"))
+		return "image/gif";
+	if (at(0u, "%PDF"))
+		return "application/pdf";
+	if (at(4u, "ftyp")) {
+		for (const char *brand : {"heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1"}) {
+			if (at(8u, brand))
+				return "image/heic";
+		}
+	}
+	const size_t dot = path.rfind('.');
+	if (dot == std::string::npos)
+		return {};
+	const std::string ext = lower_ascii(std::string_view(path).substr(dot + 1u));
+	if (ext == "png")
+		return "image/png";
+	if (ext == "jpg" || ext == "jpeg")
+		return "image/jpeg";
+	if (ext == "webp")
+		return "image/webp";
+	if (ext == "gif")
+		return "image/gif";
+	if (ext == "heic" || ext == "heif")
+		return "image/heic";
+	if (ext == "pdf")
+		return "application/pdf";
+	return {};
+}
+
 std::string strip_trailing_slashes(std::string s)
 {
 	while (s.size() > 1u && s.back() == '/')
@@ -788,6 +858,8 @@ void print_chat_usage()
 		"  --json-object              Constrain replies to a JSON object (response_format json_object)\n"
 		"  --tools <file.json>        Send OpenAI function tool definitions (JSON array)\n"
 		"  --tool-choice <mode>       auto | required | none | <function name> (requires --tools)\n"
+		"  --image <path>             Attach an image or PDF (PNG, JPEG, WebP, GIF, HEIC, PDF) to the first\n"
+		"                             message; repeatable (vision-capable models only)\n"
 		"  --stats                    Print prefill/decode tok/s and token counts after each reply (stderr)\n"
 		"  --startup-timeout <sec>    Max seconds to wait for managed cinder-serve /health (default: 120)\n"
 		"  --no-pull                  Do not auto-pull an uncached owner/repo[@rev][:quant] model\n"
@@ -798,6 +870,7 @@ void print_chat_usage()
 		"  /help                      Show REPL commands\n"
 		"  /clear                     Clear conversation history\n"
 		"  /system <text>             Update system prompt (omit text to clear)\n"
+		"  /image <path>              Attach an image or PDF to the next message\n"
 		"  /bye                       Exit chat (or press Ctrl-D)\n");
 }
 
@@ -808,11 +881,45 @@ void print_repl_help()
 		"  /help            Show this help\n"
 		"  /clear           Reset conversation history\n"
 		"  /system <text>   Set system prompt (or '/system' with no text to clear)\n"
+		"  /image <path>    Attach an image or PDF to the next message\n"
 		"  /bye             Exit (also /exit, /quit, or Ctrl-D)\n"
 		"  Ctrl-C           Cancel the active streaming response\n");
 }
 
 } /* namespace */
+
+int encode_image_file_as_data_uri(const std::string &path, std::string &out_uri, std::string &err)
+{
+	out_uri.clear();
+	std::ifstream f(path, std::ios::binary | std::ios::ate);
+	if (!f) {
+		err = "cannot open image file: " + path;
+		return -ENOENT;
+	}
+	const std::streamoff size = f.tellg();
+	if (size < 0) {
+		err = "cannot read image file: " + path;
+		return -EIO;
+	}
+	if (static_cast<uint64_t>(size) > kChatMaxImageFileBytes) {
+		err = "image file is larger than 32 MiB: " + path;
+		return -EFBIG;
+	}
+	std::string bytes(static_cast<size_t>(size), '\0');
+	f.seekg(0, std::ios::beg);
+	if (size > 0 && !f.read(bytes.data(), size)) {
+		err = "cannot read image file: " + path;
+		return -EIO;
+	}
+	const std::string mime = detect_image_mime(bytes, path);
+	if (mime.empty()) {
+		err = "unsupported image type (expected PNG, JPEG, WebP, GIF, HEIC or PDF): " + path;
+		return -EINVAL;
+	}
+	out_uri = "data:" + mime + ";base64," +
+		  base64_encode_bytes(reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size());
+	return 0;
+}
 
 std::string build_chat_request_json(const std::string &model_id,
 				    const ChatOptions &opts,
@@ -884,8 +991,33 @@ std::string build_chat_request_json(const std::string &model_id,
 	}
 	for (const auto &m : history) {
 		JsonValue jm = JsonValue::make_object();
-		jm["role"]    = m.role;
-		jm["content"] = m.content;
+		jm["role"] = m.role;
+		if (m.role == "user" && !m.image_data_uris.empty()) {
+			JsonValue parts = JsonValue::make_array();
+			for (const auto &uri : m.image_data_uris) {
+				JsonValue part = JsonValue::make_object();
+				if (uri.rfind("data:application/pdf;", 0u) == 0u) {
+					JsonValue file = JsonValue::make_object();
+					file["filename"]  = "document.pdf";
+					file["file_data"] = uri;
+					part["type"] = "file";
+					part["file"] = std::move(file);
+				} else {
+					JsonValue img = JsonValue::make_object();
+					img["url"]        = uri;
+					part["type"]      = "image_url";
+					part["image_url"] = std::move(img);
+				}
+				parts.push_back(std::move(part));
+			}
+			JsonValue text = JsonValue::make_object();
+			text["type"] = "text";
+			text["text"] = m.content;
+			parts.push_back(std::move(text));
+			jm["content"] = std::move(parts);
+		} else {
+			jm["content"] = m.content;
+		}
 		msgs.push_back(std::move(jm));
 	}
 	req["messages"] = std::move(msgs);
@@ -1034,6 +1166,19 @@ int parse_chat_args(const std::vector<std::string> &args, ChatOptions &out, std:
 				out.tool_choice = a.substr(14u);
 			}
 			tool_choice_set = true;
+		} else if (a == "--image" || a.rfind("--image=", 0u) == 0u) {
+			std::string raw;
+			if (a == "--image") {
+				if (!need_val(i, "--image", raw))
+					return -EINVAL;
+			} else {
+				raw = a.substr(8u);
+			}
+			if (raw.empty()) {
+				err = "--image requires a non-empty path";
+				return -EINVAL;
+			}
+			out.images.push_back(std::move(raw));
 		} else if (a == "--stats") {
 			out.show_stats = true;
 		} else if (a == "--show-thinking") {
@@ -1487,6 +1632,17 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 		return 0;
 	}
 
+	/* Encode --image files up front so a bad path fails before any server is started. */
+	std::vector<std::string> pending_images;
+	for (const auto &img : opts.images) {
+		std::string uri;
+		if (encode_image_file_as_data_uri(img, uri, err) != 0) {
+			std::fprintf(stderr, "cinder chat: %s\n", err.c_str());
+			return 2;
+		}
+		pending_images.push_back(std::move(uri));
+	}
+
 	std::signal(SIGPIPE, SIG_IGN);
 	struct sigaction sa{};
 	struct sigaction old_sa{};
@@ -1683,7 +1839,7 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 			if (prompt.empty())
 				return 0;
 		}
-		history.push_back(ChatMessage{"user", prompt});
+		history.push_back(ChatMessage{"user", prompt, std::move(pending_images)});
 		const std::string req_json = build_chat_request_json(model_id, opts, system_prompt, history);
 
 		std::string reply;
@@ -1774,6 +1930,22 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 			std::fprintf(stderr, "Conversation history cleared.\n");
 			continue;
 		}
+		if (trimmed == "/image" || trimmed.rfind("/image ", 0u) == 0u) {
+			const std::string path = trim_ws(std::string_view(trimmed).substr(6u));
+			if (path.empty()) {
+				std::fprintf(stderr, "Usage: /image <path>\n");
+				continue;
+			}
+			std::string uri, ierr;
+			if (encode_image_file_as_data_uri(path, uri, ierr) != 0) {
+				std::fprintf(stderr, "cinder chat: %s\n", ierr.c_str());
+				continue;
+			}
+			pending_images.push_back(std::move(uri));
+			std::fprintf(stderr, "Attached %s (%zu queued for the next message).\n", path.c_str(),
+				     pending_images.size());
+			continue;
+		}
 		if (trimmed == "/system" || trimmed.rfind("/system ", 0u) == 0u) {
 			system_prompt = (trimmed.size() > 8u) ? trim_ws(trimmed.substr(8u)) : "";
 			if (system_prompt.empty())
@@ -1783,7 +1955,8 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 			continue;
 		}
 
-		history.push_back(ChatMessage{"user", trimmed});
+		history.push_back(ChatMessage{"user", trimmed, std::move(pending_images)});
+		pending_images.clear();
 		const std::string req_json = build_chat_request_json(model_id, opts, system_prompt, history);
 
 		std::string assistant_reply;

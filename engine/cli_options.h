@@ -159,6 +159,19 @@ inline bool parse_i32(const char *s, int32_t &out)
 	return true;
 }
 
+/* Help text for the shared multimodal flags, appended to each binary's usage output. */
+inline const char *vision_usage_text()
+{
+	return "Vision (multimodal):\n"
+	       "  --mmproj <path>             External mmproj GGUF / safetensors vision projector (default: embedded vision.* tensors)\n"
+	       "  --vision-gpu <dev>          Vision encoder device: auto | metal | hip | cpu | none | off | disabled (default: auto)\n"
+	       "  --no-vision                 Disable the vision encoder (equivalent to --vision-gpu disabled)\n"
+	       "  --vision-cache-mb <N>       Host RAM cap for the encoded-image embedding cache in MiB (default: 512)\n"
+	       "  --max-pdf-pages <N>         Max PDF pages rasterized per document, 1..32 (default: 16)\n"
+	       "  --pdf-dpi <N>               PDF rasterization DPI, 72..300 (default: 150)\n"
+	       "  --allow-image-urls          Let the HTTP server fetch http(s) image URLs (default: off; SSRF-guarded)\n";
+}
+
 inline void apply_engine_env_defaults(EngineOptions &opts)
 {
 	if (const char *env_hip = std::getenv("CINDER_HIP_LIB"); env_hip && env_hip[0] != '\0')
@@ -708,6 +721,63 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			return -1;
 		}
 		opts.dry_sequence_breakers.emplace_back(v);
+		return 1;
+	}
+	if (arg == "--mmproj") {
+		const char *v = require_arg("--mmproj");
+		if (!v || v[0] == '\0') {
+			std::fprintf(stderr, "Error: invalid --mmproj\n");
+			return -1;
+		}
+		opts.mmproj_path = v;
+		return 1;
+	}
+	if (arg == "--vision-gpu") {
+		const char *v = require_arg("--vision-gpu");
+		if (!v || !parse_vision_gpu(v, opts.vision_gpu)) {
+			std::fprintf(stderr,
+				     "Error: invalid --vision-gpu '%s' (expected auto|metal|hip|cpu|none|off|disabled)\n",
+				     v ? v : "");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--no-vision") {
+		opts.vision_gpu = VisionGpuChoice::Disabled;
+		return 1;
+	}
+	if (arg == "--vision-cache-mb") {
+		const char *v = require_arg("--vision-cache-mb");
+		uint32_t mb = 0u;
+		if (!v || !parse_u32(v, mb)) {
+			std::fprintf(stderr, "Error: invalid --vision-cache-mb\n");
+			return -1;
+		}
+		opts.vision_cache_mb = mb;
+		return 1;
+	}
+	if (arg == "--max-pdf-pages") {
+		const char *v = require_arg("--max-pdf-pages");
+		uint32_t pages = 0u;
+		if (!v || !parse_u32(v, pages) || pages < 1u || pages > 32u) {
+			std::fprintf(stderr, "Error: invalid --max-pdf-pages (must be in 1..32)\n");
+			return -1;
+		}
+		opts.max_pdf_pages = pages;
+		return 1;
+	}
+	if (arg == "--pdf-dpi") {
+		const char *v = require_arg("--pdf-dpi");
+		uint32_t dpi = 0u;
+		if (!v || !parse_u32(v, dpi) || dpi < 72u || dpi > 300u) {
+			std::fprintf(stderr, "Error: invalid --pdf-dpi (must be in 72..300)\n");
+			return -1;
+		}
+		opts.pdf_dpi = dpi;
+		return 1;
+	}
+	if (arg == "--allow-image-urls") {
+		opts.allow_image_urls = true;
 		return 1;
 	}
 	if (arg == "--pd-min-prompt-tokens") {

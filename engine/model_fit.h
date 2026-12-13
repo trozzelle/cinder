@@ -11,6 +11,7 @@
 #include "kv_block_pool.h"
 #include "model_config.h"
 #include "model_store.h"
+#include "vision_config.h"
 
 #include <cstdint>
 #include <string>
@@ -101,6 +102,8 @@ struct FitRequest {
 	bool         spec_draft_sized              = false;
 	uint64_t     spec_draft_fixed_bytes        = 0u;
 	uint64_t     spec_draft_kv_bytes_per_token = 0u;
+	/* Where the vision tower runs; Auto resolves to Metal. Disabled/Cpu charge no GPU memory. */
+	VisionGpuChoice vision_gpu                 = VisionGpuChoice::Auto;
 };
 
 struct ModelFootprint {
@@ -117,6 +120,8 @@ struct ModelFootprint {
 	uint64_t              kv_bytes_per_token       = 0u;
 	uint64_t              recurrent_state_per_slot = 0u;
 	uint64_t              runtime_overhead_bytes   = 0u;
+	uint64_t              vision_bytes             = 0u; /* vision.* weights (FP16) + scratch; excluded from total_weight_bytes */
+	bool                  has_vision               = false;
 };
 
 struct FitPlan {

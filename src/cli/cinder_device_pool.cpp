@@ -111,6 +111,8 @@ FitRequest make_fit_request(const RouterModelConfig &m, AutoPolicy router_policy
 	r.metal_vram_budget_gb  = static_cast<float>(m.metal_vram_budget_gb.value_or(0.0));
 	r.metal_locked_bytes    = locked_metal;
 	r.hip_locked_bytes      = locked_hip;
+	if (!m.vision_gpu.empty())
+		parse_vision_gpu(m.vision_gpu, r.vision_gpu);
 	/* Explicit split settings: budget exactly the layout the child is launched with (the planner
 	 * honors them only in explicit modes; the other dual-GPU modes keep their own GPU options). */
 	if (!m.mode_auto && (m.mode == FitExecMode::LayerSplit || m.mode == FitExecMode::ExpertSplit)) {
@@ -1125,6 +1127,18 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m,
 		add("--draft-model", m.draft_model_path);
 	if (!m.mtp_model_path.empty())
 		add("--mtp-model", m.mtp_model_path);
+	if (!m.mmproj_path.empty())
+		add("--mmproj", m.mmproj_path);
+	if (m.vision_gpu == "disabled")
+		a.push_back("--no-vision");
+	else if (!m.vision_gpu.empty())
+		add("--vision-gpu", m.vision_gpu);
+	if (m.allow_image_urls && *m.allow_image_urls)
+		a.push_back("--allow-image-urls");
+	if (m.max_pdf_pages)
+		add("--max-pdf-pages", std::to_string(*m.max_pdf_pages));
+	if (m.pdf_dpi)
+		add("--pdf-dpi", std::to_string(*m.pdf_dpi));
 	if (!m.draft_mode.empty())
 		add("--draft-mode", m.draft_mode);
 	if (m.draft_tokens)

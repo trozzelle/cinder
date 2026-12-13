@@ -845,11 +845,15 @@ int inspect_model_footprint_store(const ModelStore &store,
 
 	uint64_t routed_bytes = 0u;
 	uint64_t total_bytes  = 0u;
+	uint64_t vision_bytes = 0u;
 	std::map<std::string, uint64_t> format_bytes;
 
 	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
-		if (is_vision_canonical_name(name))
-			return; /* text-decoder accounting only */
+		if (is_vision_canonical_name(name)) {
+			/* Tower weights run as FP16 (1D biases/norms F32); tallied apart from the text decoder. */
+			vision_bytes += tv.nelements() * (tv.ndims >= 2u ? 2u : 4u);
+			return;
+		}
 		const uint64_t tb = tv.total_nbytes();
 		total_bytes += tb;
 		const WeightBundle wb = weight_bundle_from_tensor_view(tv);
@@ -875,6 +879,9 @@ int inspect_model_footprint_store(const ModelStore &store,
 	out.total_weight_bytes  = total_bytes;
 	out.routed_expert_bytes = routed_bytes;
 	out.shared_trunk_bytes  = sat_sub(total_bytes, routed_bytes);
+	out.has_vision          = store.has_vision_weights();
+	if (out.has_vision)
+		out.vision_bytes = vision_bytes + 128ull * 1024ull * 1024ull;
 
 	/* Compute KV bytes/token and recurrent/fixed per-slot state bytes across all layers. */
 	uint64_t kv_per_tok = 0u;
@@ -976,9 +983,9 @@ int inspect_model_footprint(const std::string &model_path,
 	return inspect_model_footprint_store(*store, cfg, kv_k, kv_v, out, live_state_format);
 }
 
-FitPlan plan_model_fit(const ModelFootprint &fp,
-		       const HardwareProfile &hw,
-		       const FitRequest &req)
+static FitPlan plan_model_fit_text(const ModelFootprint &fp,
+				   const HardwareProfile &hw,
+				   const FitRequest &req)
 {
 	const uint64_t metal_budget = fit_resolve_metal_budget_bytes(req.metal_vram_budget_gb,
 								     hw.metal_working_set_bytes);
@@ -1261,6 +1268,31 @@ FitPlan plan_model_fit(const ModelFootprint &fp,
 	if (hw.hip_available && req.policy != AutoPolicy::MetalOnly)
 		msg << " and R9700 (" << fmt_gib(avail_hip) << ")";
 	return fail(msg.str());
+}
+
+FitPlan plan_model_fit(const ModelFootprint &fp,
+		       const HardwareProfile &hw,
+		       const FitRequest &req)
+{
+	if (!fp.has_vision || req.vision_gpu == VisionGpuChoice::Disabled ||
+	    req.vision_gpu == VisionGpuChoice::Cpu)
+		return plan_model_fit_text(fp, hw, req);
+
+	/* Auto and Metal resolve to Metal; only an explicit Hip charges the R9700. */
+	const bool on_hip = req.vision_gpu == VisionGpuChoice::Hip;
+	FitRequest r = req;
+	if (on_hip)
+		r.hip_locked_bytes += fp.vision_bytes;
+	else
+		r.metal_locked_bytes += fp.vision_bytes;
+	FitPlan plan = plan_model_fit_text(fp, hw, r);
+	if (plan.fits) {
+		if (on_hip)
+			plan.hip_bytes += fp.vision_bytes;
+		else
+			plan.metal_bytes += fp.vision_bytes;
+	}
+	return plan;
 }
 
 int build_engine_fit_request(const EngineOptions &opts,
