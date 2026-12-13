@@ -45,6 +45,7 @@
 #include "quant_exl3.hip"
 #include "quant_fitq.hip"
 #include "inkling2_ops.hip"
+#include "encoder_ops.hip"
 #include "vision_ops.hip"
 
 /* Fifth DecodeStepArgs word (inkling2_ops.hip documents words 0..3): the RoPE position of the decoded token,
