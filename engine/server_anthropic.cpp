@@ -63,6 +63,14 @@ bool valid_tool_name(const std::string &n)
 	       });
 }
 
+/* Where decoded image / document blocks go; opt == nullptr: media blocks are unsupported. */
+struct MediaSink {
+	const MediaLoadOptions        *opt = nullptr;
+	size_t                         max_images = 0u;
+	std::vector<DecodedImage>     &images;
+	std::vector<VisionDetailLevel> &details;
+};
+
 std::string index_of(const std::string &where, size_t i) { return where + "[" + std::to_string(i) + "]"; }
 
 /* A content block: an object with a string `type`. */
@@ -77,10 +85,16 @@ int block_type(const JsonValue &b, const std::string &at, std::string &type, std
 	return 0;
 }
 
-int unsupported_block(const std::string &at, const std::string &type, std::string &err)
+int unsupported_block(const std::string &at, const std::string &type, bool has_media, const std::string &role,
+		      std::string &err)
 {
+	if (type == "image" || type == "document") {
+		if (!has_media)
+			return reject(err, at + ": " + type + " blocks require a vision-capable model (one loaded with an mmproj or embedded vision tensors)");
+		return reject(err, at + ": " + type + " blocks are not supported in " + role + " messages");
+	}
 	return reject(err, at + ": unsupported content block type '" + type +
-				   "' (only text, thinking, tool_use and tool_result blocks are supported)");
+				   "' (only text, image, document, thinking, tool_use and tool_result blocks are supported)");
 }
 
 int text_of(const JsonValue &b, const std::string &at, std::string &out, std::string &err)
@@ -186,7 +200,56 @@ int check_cache_controls(const JsonValue &body, bool &has, std::string &err)
 	return 0;
 }
 
-int parse_user_blocks(const JsonValue &content, const std::string &where, std::vector<ChatMessage> &out, std::string &err)
+/* An image or document block: source {type: base64, media_type, data} or {type: url, url}. */
+int add_media_block(const JsonValue &b, const std::string &at, const std::string &type, MediaSink &media,
+		    ChatMessage &user, std::string &err)
+{
+	const JsonValue *src = b.find("source");
+	if (!src || !src->is_object())
+		return reject(err, at + ".source: must be an object");
+	const JsonValue *st = src->find("type");
+	if (!st || !st->is_string())
+		return reject(err, at + ".source.type: Field required");
+	std::vector<DecodedImage> decoded;
+	std::string               e;
+	if (st->as_string() == "base64") {
+		const JsonValue *mt = src->find("media_type"), *data = src->find("data");
+		if (!mt || !mt->is_string())
+			return reject(err, at + ".source.media_type: must be a string");
+		if (!data || !data->is_string())
+			return reject(err, at + ".source.data: must be a base64 string");
+		std::vector<uint8_t> bytes;
+		if (vision_decode_base64(data->as_string(), bytes, media.opt->max_raw_bytes, &e) != 0)
+			return reject(err, at + ".source.data: " + (e.empty() ? std::string("invalid base64") : e));
+		if (vision_decode_bytes(bytes.data(), bytes.size(), mt->as_string(), *media.opt, decoded, &e) != 0)
+			return reject(err, at + ".source: " + (e.empty() ? std::string("cannot decode " + type) : e));
+	} else if (st->as_string() == "url") {
+		const JsonValue *url = src->find("url");
+		if (!url || !url->is_string())
+			return reject(err, at + ".source.url: must be a string");
+		if (vision_load_media_uri(url->as_string(), *media.opt, decoded, &e, false) != 0)
+			return reject(err, at + ".source.url: " + (e.empty() ? std::string("cannot load " + type) : e));
+	} else {
+		return reject(err, at + ".source.type: unsupported source type '" + st->as_string() +
+					   "' (only base64 and url are supported)");
+	}
+	if (media.images.size() + decoded.size() > media.max_images)
+		return reject(err, "too many images/pages in one request (at most " + std::to_string(media.max_images) + ")");
+	if (!vision_decoded_pixels_within_budget(media.images, decoded))
+		return reject(err, "total decoded image pixels in request exceed 64 MP limit");
+	for (DecodedImage &im : decoded) {
+		ChatContentPart part;
+		part.kind        = ChatContentPart::Kind::Image;
+		part.image_index = media.images.size();
+		user.parts.push_back(std::move(part));
+		media.images.push_back(std::move(im));
+		media.details.push_back(VisionDetailLevel::Auto);
+	}
+	return 0;
+}
+
+int parse_user_blocks(const JsonValue &content, const std::string &where, std::vector<ChatMessage> &out,
+		      MediaSink &media, std::string &err)
 {
 	std::vector<ChatMessage> tool_results;
 	ChatMessage              user;
@@ -199,6 +262,12 @@ int parse_user_blocks(const JsonValue &content, const std::string &where, std::v
 			return -EINVAL;
 		if (type == "text") {
 			if (text_of(b, at, user.content, err) != 0)
+				return -EINVAL;
+			ChatContentPart part;
+			part.text = b.find("text")->as_string();
+			user.parts.push_back(std::move(part));
+		} else if ((type == "image" || type == "document") && media.opt) {
+			if (add_media_block(b, at, type, media, user, err) != 0)
 				return -EINVAL;
 		} else if (type == "tool_result") {
 			const JsonValue *id = b.find("tool_use_id");
@@ -213,18 +282,23 @@ int parse_user_blocks(const JsonValue &content, const std::string &where, std::v
 		} else if (type == "tool_use") {
 			return reject(err, at + ": tool_use blocks are only allowed in assistant messages");
 		} else {
-			return unsupported_block(at, type, err);
+			return unsupported_block(at, type, media.opt != nullptr, "user", err);
 		}
 	}
 	/* The API puts tool_result blocks first; each is its own tool message, the remaining text the user's turn. */
 	for (ChatMessage &tm : tool_results)
 		out.push_back(std::move(tm));
-	if (tool_results.empty() || !user.content.empty())
+	const bool has_image = std::any_of(user.parts.begin(), user.parts.end(), [](const ChatContentPart &p) {
+		return p.kind == ChatContentPart::Kind::Image;
+	});
+	if (!has_image)
+		user.parts.clear();
+	if (tool_results.empty() || !user.content.empty() || has_image)
 		out.push_back(std::move(user));
 	return 0;
 }
 
-int parse_assistant_blocks(const JsonValue &content, const std::string &where, std::vector<ChatMessage> &out, std::string &err)
+int parse_assistant_blocks(const JsonValue &content, const std::string &where, std::vector<ChatMessage> &out, bool has_media, std::string &err)
 {
 	ChatMessage am;
 	am.role = "assistant";
@@ -260,14 +334,14 @@ int parse_assistant_blocks(const JsonValue &content, const std::string &where, s
 		} else if (type == "tool_result") {
 			return reject(err, at + ": tool_result blocks are only allowed in user messages");
 		} else {
-			return unsupported_block(at, type, err);
+			return unsupported_block(at, type, has_media, "assistant", err);
 		}
 	}
 	out.push_back(std::move(am));
 	return 0;
 }
 
-int parse_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, std::string &err)
+int parse_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, MediaSink &media, std::string &err)
 {
 	for (size_t i = 0u; i < msgs.as_array().size(); i++) {
 		const JsonValue &m     = msgs.as_array()[i];
@@ -287,7 +361,7 @@ int parse_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, std::st
 			cm.content = content->as_string();
 			out.push_back(std::move(cm));
 		} else if (content->is_array()) {
-			if ((assistant ? parse_assistant_blocks(*content, where, out, err) : parse_user_blocks(*content, where, out, err)) != 0)
+			if ((assistant ? parse_assistant_blocks(*content, where, out, media.opt != nullptr, err) : parse_user_blocks(*content, where, out, media, err)) != 0)
 				return -EINVAL;
 		} else {
 			return reject(err, where + ".content: must be a string or an array of content blocks");
@@ -640,7 +714,7 @@ std::string block_stop_frame(size_t index)
 }
 
 int parse_request(const JsonValue &body, AnthropicParseResult &out, std::string &err,
-                  bool require_max_tokens)
+                  bool require_max_tokens, const MediaLoadOptions *media_opt, size_t max_images)
 {
 	out = AnthropicParseResult{};
 	err.clear();
@@ -672,7 +746,8 @@ int parse_request(const JsonValue &body, AnthropicParseResult &out, std::string 
 		return reject(err, "messages: Field required");
 	if (!msgs->is_array() || msgs->as_array().empty())
 		return reject(err, "messages: must be a non-empty array");
-	if (parse_messages(*msgs, out.messages, err) != 0)
+	MediaSink media{media_opt, max_images, out.images, out.image_details};
+	if (parse_messages(*msgs, out.messages, media, err) != 0)
 		return -EINVAL;
 	if (out.messages.back().role == "assistant")
 		return reject(err, "messages: the last message must have role \"user\" (assistant response prefill is not supported)");
@@ -698,15 +773,16 @@ int parse_request(const JsonValue &body, AnthropicParseResult &out, std::string 
 } /* namespace */
 
 int parse_anthropic_messages_request(const JsonValue &body, AnthropicParseResult &out,
-                                     std::string &err)
+                                     std::string &err, const MediaLoadOptions *media, size_t max_images)
 {
-	return parse_request(body, out, err, /*require_max_tokens=*/true);
+	return parse_request(body, out, err, /*require_max_tokens=*/true, media, max_images);
 }
 
 int parse_anthropic_count_tokens_request(const JsonValue &body, AnthropicParseResult &out,
-                                         std::string &err)
+                                         std::string &err, const MediaLoadOptions *media,
+                                         size_t max_images)
 {
-	return parse_request(body, out, err, /*require_max_tokens=*/false);
+	return parse_request(body, out, err, /*require_max_tokens=*/false, media, max_images);
 }
 
 std::string format_anthropic_error(const std::string &type, const std::string &msg)

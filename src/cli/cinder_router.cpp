@@ -34,7 +34,7 @@ namespace cinder::cli {
 namespace {
 
 constexpr size_t kMaxHeaderBytes      = 64u * 1024u;
-constexpr size_t kMaxRequestBodyBytes = 16u * 1024u * 1024u;
+constexpr size_t kMaxRequestBodyBytes = 64u * 1024u * 1024u;
 constexpr size_t kMaxChunkLineBytes   = 128u;
 
 uint32_t saturate_sec_to_ms(uint32_t sec)
@@ -2314,6 +2314,8 @@ void CinderRouterServer::handle_connection(int client_fd)
 	std::string       cur_model_path  = m_ptr->model_path;
 	std::string       cur_draft_path  = m_ptr->draft_model_path;
 	std::string       cur_mtp_path    = m_ptr->mtp_model_path;
+	std::string       mmproj_ref      = m_ptr->mmproj;
+	std::string       cur_mmproj_path = m_ptr->mmproj_path;
 	std::optional<RouterProfile> profile_copy;
 	if (prof_ptr)
 		profile_copy = *prof_ptr;
@@ -2335,6 +2337,8 @@ void CinderRouterServer::handle_connection(int client_fd)
 					cur_model_path  = entry.model_path;
 					cur_draft_path  = entry.draft_model_path;
 					cur_mtp_path    = entry.mtp_model_path;
+					mmproj_ref      = entry.mmproj;
+					cur_mmproj_path = entry.mmproj_path;
 					break;
 				}
 			}
@@ -2373,10 +2377,11 @@ void CinderRouterServer::handle_connection(int client_fd)
 				return !out_path.empty();
 			};
 
-			std::string resolved_model, resolved_draft, resolved_mtp, pull_err;
+			std::string resolved_model, resolved_draft, resolved_mtp, resolved_mmproj, pull_err;
 			if (!pull_if_unresolved(model_ref, cur_model_path, resolved_model, pull_err) ||
 			    !pull_if_unresolved(draft_model_ref, cur_draft_path, resolved_draft, pull_err) ||
-			    !pull_if_unresolved(mtp_model_ref, cur_mtp_path, resolved_mtp, pull_err)) {
+			    !pull_if_unresolved(mtp_model_ref, cur_mtp_path, resolved_mtp, pull_err) ||
+			    !pull_if_unresolved(mmproj_ref, cur_mmproj_path, resolved_mmproj, pull_err)) {
 				send_error_envelope(client_fd, 502, err_env, "server_error",
 				                    "model_pull_failed", "api_error",
 				                    pull_err.empty() ? ("failed to pull model '" +
@@ -2399,6 +2404,8 @@ void CinderRouterServer::handle_connection(int client_fd)
 							entry.draft_model_path = resolved_draft;
 						if (entry.mtp_model_path.empty() && !resolved_mtp.empty())
 							entry.mtp_model_path = resolved_mtp;
+						if (entry.mmproj_path.empty() && !resolved_mmproj.empty())
+							entry.mmproj_path = resolved_mmproj;
 						entry.pending_pull = false;
 						break;
 					}

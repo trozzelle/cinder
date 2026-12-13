@@ -107,6 +107,27 @@ Point any OpenAI-, Anthropic-, Cohere/Jina rerank-, or Ollama-compatible client 
 
 The server listens on localhost without authentication by default. For LAN access, set `CINDER_API_KEY` (or `--api-key`) and configure `--cors-origin` as needed. See [docs/SERVER.md](docs/SERVER.md) for endpoints, auth/CORS, schema limits, and `llama-swap` configuration.
 
+## Images and PDFs
+
+Vision-language models accept images (PNG, JPEG, WebP, GIF, HEIC) and PDFs through the OpenAI (`/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), and Ollama (`/api/chat`, `/api/generate`) endpoints. Text-only models and text-only requests are unaffected.
+
+```sh
+# Serve a vision model (GGUF checkpoints take a separate projector via --mmproj)
+cinder serve owner/vision-model-gguf:Q4_K_M --mmproj mmproj.gguf
+
+# OpenAI-style image request
+curl http://127.0.0.1:18080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Describe this image."},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,<BASE64>"}}]}]}'
+
+# Attach files in the terminal chat
+cinder chat owner/vision-model --image photo.png --prompt "What is in this picture?"
+```
+
+In interactive `cinder chat`, `/image <path>` attaches an image or PDF to your next message. The vision encoder runs on Metal by default, so an R9700 can hold only the text decoder; pin it explicitly with `--vision-gpu <auto|metal|hip|cpu>` or turn it off with `--no-vision`. Remote image URLs are disabled unless you pass `--allow-image-urls`, and request bodies are capped at 64 MiB. See [docs/SERVER.md](docs/SERVER.md#vision-images--pdfs) for per-API examples and limits.
+
 ## Dual-GPU and AMD R9700 eGPU
 
 ```text
@@ -170,6 +191,11 @@ Driver management, power/fan tuning, multi-device GPU scheduling (`macrdna gpu`)
 | **DeepSeek / GLM-4.7 / Kimi-K2** | DeepSeek-V2/V3/R1, GLM-4.7-Flash, Kimi-K2 (MLA latent KV, absorbed decode, MTP) |
 | **GLM-5.3-Flash** | 4-stream mHC, KDA + DeepSeek Sparse Attention, MoE, MTP |
 | **Inkling 2 Mini** | Looped transformer (depth residuals, SiTU MoE) |
+| **Qwen-VL (Qwen3 / 3.5 / 3.6 / 3.8 / 4)** | Vision-language models with 3D MRoPE and DeepStack visual features (images and PDFs) |
+| **Pixtral / Ministral** | Vision-language models with a Pixtral ViT encoder |
+| **Gemma 3 / 4 and LLaVA-SigLIP** | Vision-language models with a SigLIP encoder |
+
+Vision weights load from Safetensors checkpoints, FITQ files, or a separate GGUF multimodal projector passed with `--mmproj`.
 
 ### Weight formats
 

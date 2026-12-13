@@ -105,6 +105,12 @@ struct RouterModelConfig {
 		pd_min_prompt_tokens; /* prefill-decode / prefill-accel short-suffix bypass threshold */
 	std::string                 draft_model;      /* as written */
 	std::string                 draft_model_path; /* resolved; empty when unset or pending_pull */
+	std::string                 mmproj;           /* as written; GGUF multimodal projector */
+	std::string                 mmproj_path;      /* resolved; empty when unset or pending_pull */
+	std::string                 vision_gpu;       /* "" | auto | metal | hip | cpu | disabled */
+	std::optional<bool>         allow_image_urls;
+	std::optional<uint32_t>     max_pdf_pages;    /* 1..32 */
+	std::optional<uint32_t>     pdf_dpi;          /* 72..300 */
 	std::string                 mtp_model;
 	std::string                 mtp_model_path;
 	std::string                 draft_mode;       /* "" | "external" | "mtp" */

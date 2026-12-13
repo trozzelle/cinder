@@ -10,6 +10,7 @@
 
 #include "cli/cinder_models.h"
 #include "cli/cinder_toml.h"
+#include "vision_config.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -570,6 +571,12 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--draft-mode", "draft_mode"},
 	{"--draft-model", "draft_model"},
 	{"--mtp-model", "mtp_model"},
+	{"--mmproj", "mmproj"},
+	{"--vision-gpu", "vision_gpu"},
+	{"--no-vision", "vision_gpu"},
+	{"--allow-image-urls", "allow_image_urls"},
+	{"--max-pdf-pages", "max_pdf_pages"},
+	{"--pdf-dpi", "pdf_dpi"},
 	{"--dflash2-model", nullptr},
 };
 
@@ -750,6 +757,11 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	                                  "pd_min_prompt_tokens",
 	                                  "draft_model",
 	                                  "mtp_model",
+	                                  "mmproj",
+	                                  "vision_gpu",
+	                                  "allow_image_urls",
+	                                  "max_pdf_pages",
+	                                  "pdf_dpi",
 	                                  "draft_mode",
 	                                  "draft_tokens",
 	                                  "matmul_path",
@@ -969,6 +981,28 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		if (present)
 			m.default_enable_thinking = b;
 	}
+	{
+		bool b = false;
+		if (int rc = get_bool(d, t, "allow_image_urls", b, present))
+			return rc;
+		if (present)
+			m.allow_image_urls = b;
+		uint32_t pu = 0u;
+		if (int rc = get_uint(d, t, "max_pdf_pages", 1, 32, pu, present))
+			return rc;
+		if (present)
+			m.max_pdf_pages = pu;
+		if (int rc = get_uint(d, t, "pdf_dpi", 72, 300, pu, present))
+			return rc;
+		if (present)
+			m.pdf_dpi = pu;
+		if (const TomlValue *vv = t.find("vision_gpu")) {
+			VisionGpuChoice choice{};
+			if (!vv->is_string() || !parse_vision_gpu(vv->str, choice))
+				return d.fail(vv->line, "'vision_gpu' must be auto, metal, hip, cpu or disabled");
+			m.vision_gpu = vision_gpu_name(choice);
+		}
+	}
 	if (int rc = parse_extra_args(d, t, m.extra_args))
 		return rc;
 
@@ -1005,6 +1039,8 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	if (int rc = resolve_optional("draft_model", m.draft_model, m.draft_model_path))
 		return rc;
 	if (int rc = resolve_optional("mtp_model", m.mtp_model, m.mtp_model_path))
+		return rc;
+	if (int rc = resolve_optional("mmproj", m.mmproj, m.mmproj_path))
 		return rc;
 	return 0;
 }
