@@ -21,6 +21,7 @@
 #include "mla_model.h"
 #include "model_weight_manifest.h"
 #include "quant_format.h"
+#include "rope_math.h"
 #include "scope_types.h"
 
 #include <algorithm>
@@ -204,6 +205,8 @@ struct CpuPagedKvLayer {
 	/* Head-major paged KV pools: [num_blocks, n_kv_heads, kKvBlockSize, row_bytes] */
 	std::vector<uint8_t> k_pool;
 	std::vector<uint8_t> v_pool;
+	uint32_t             sliding_window = 0u;
+	uint32_t             ring_blocks    = 0u;
 };
 
 struct CpuLayerState {
@@ -338,6 +341,23 @@ public:
 
 		if (cfg_.uses_mla())
 			mla_rope_inv_freq(cfg_.mla, cfg_.rope_theta, mla_inv_freq_);
+		else if (!cfg_.is_inkling2()) {
+			const uint32_t rdim = (cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
+			if (rdim >= 2u) {
+				rc = compute_rope_inv_freq(rdim, cfg_.rope_theta, cfg_.rope_scaling,
+							   rope_inv_freq_, rope_mscale_);
+				if (rc != 0)
+					goto fail;
+				if (cfg_.rope_theta_local > 0.0f) {
+					float local_ms = 1.0f;
+					rc = compute_rope_inv_freq(rdim, cfg_.rope_theta_local,
+								   RopeScalingParams{},
+								   rope_inv_freq_local_, local_ms);
+					if (rc != 0)
+						goto fail;
+				}
+			}
+		}
 
 		{
 			BackendStateGeometry geom{};
@@ -353,6 +373,7 @@ public:
 			geom.has_mtp          = has_mtp_;
 			geom.mtp_dsa_idx_dim  = (has_mtp_ && cfg_.is_glm5()) ? cfg_.glm5.dsa.head_dim : 0u;
 			geom.has_ple          = cfg_.has_ple();
+			geom.supports_swa_ring = true;
 			if (!experts_only_) {
 				const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
 								 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
@@ -366,11 +387,13 @@ public:
 								      : 0u;
 				const size_t ple_b  = static_cast<size_t>(cfg_.residual_dim()) * ple_h * sizeof(float);
 				geom.layers.reserve(layers_.size());
-				for (const auto &lw : layers_) {
+				for (size_t i = 0u; i < layers_.size(); i++) {
+					const auto &lw = layers_[i];
 					StateLayerDesc ld{};
-					ld.kind      = lw.kind;
-					ld.has_qsa   = (lw.has_qsa && lw.qsa_kpool > 0u);
-					ld.qsa_kpool = lw.qsa_kpool;
+					ld.kind           = lw.kind;
+					ld.has_qsa        = (lw.has_qsa && lw.qsa_kpool > 0u);
+					ld.qsa_kpool      = lw.qsa_kpool;
+					ld.sliding_window = cfg_.layer_sliding_window(layer_start_ + static_cast<uint32_t>(i));
 					if (lw.kind == LayerKind::LinearAttention) {
 						ld.conv_bytes = conv_b;
 						ld.s_elems    = s_b / sizeof(float);
@@ -642,6 +665,9 @@ public:
 		const uint32_t res_dim = cfg_.residual_dim();
 		if (hidden_.size() < static_cast<size_t>(n_tokens) * res_dim)
 			return -EINVAL;
+
+		if (int swa_rc = validate_swa_ring_chunk(layer_start, layer_end, n_tokens); swa_rc != 0)
+			return swa_rc;
 
 		if (range_has_full_attn(layer_start, layer_end)) {
 			int erc = state_coord_.ensure_writable_slot_blocks(slot_id, pos, n_tokens);
@@ -1365,7 +1391,10 @@ public:
 		if (vrc != 0)
 			return vrc;
 
-		if (layer_kind_has_kv(lw.kind) && state_coord_.has_paged_kv()) {
+		if (int swa_rc = validate_swa_ring_chunk(layer, layer + 1u, n_tokens); swa_rc != 0)
+			return swa_rc;
+		if (layer_kind_has_kv(lw.kind) && state_coord_.has_paged_kv() &&
+		    state_coord_.layer_swa_ring_blocks(idx) == 0u) {
 			int erc = state_coord_.ensure_writable_slot_blocks(slot_id, pos, n_tokens);
 			if (erc != 0)
 				return erc;
@@ -2045,12 +2074,25 @@ private:
 	{
 		max_seq_len_ = plan.max_seq_len;
 		paged_kv_layers_.clear();
-		if (plan.has_paged_kv) {
+		if (plan.has_paged_kv || plan.has_swa_ring) {
 			paged_kv_layers_.resize(layers_.size());
 			for (size_t idx = 0; idx < layers_.size(); idx++) {
-				if (layer_kind_has_kv(layers_[idx].kind)) {
+				if (!layer_kind_has_kv(layers_[idx].kind))
+					continue;
+				const uint32_t rblks = (idx < plan.layer_swa_ring_blocks.size())
+							       ? plan.layer_swa_ring_blocks[idx]
+							       : 0u;
+				if (rblks > 0u) {
+					paged_kv_layers_[idx].k_pool.assign(plan.layer_swa_k_bytes[idx], 0u);
+					paged_kv_layers_[idx].v_pool.assign(plan.layer_swa_v_bytes[idx], 0u);
+					paged_kv_layers_[idx].ring_blocks    = rblks;
+					paged_kv_layers_[idx].sliding_window = cfg_.layer_sliding_window(
+						layer_start_ + static_cast<uint32_t>(idx));
+				} else if (plan.has_paged_kv) {
 					paged_kv_layers_[idx].k_pool.assign(plan.k_pool_bytes, 0u);
 					paged_kv_layers_[idx].v_pool.assign(plan.v_pool_bytes, 0u);
+					paged_kv_layers_[idx].ring_blocks    = 0u;
+					paged_kv_layers_[idx].sliding_window = 0u;
 				}
 			}
 		}
@@ -2213,10 +2255,29 @@ private:
 		if (!state_coord_.has_paged_kv())
 			return false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
-			if (layer_kind_has_kv(layers_[l - layer_start_].kind))
+			const size_t idx = l - layer_start_;
+			if (layer_kind_has_kv(layers_[idx].kind) && state_coord_.layer_swa_ring_blocks(idx) == 0u)
 				return true;
 		}
 		return false;
+	}
+
+	int validate_swa_ring_chunk(uint32_t layer_start, uint32_t layer_end, uint32_t n_tokens) const
+	{
+		if (!state_coord_.has_swa_ring() || n_tokens == 0u || max_seq_len_ == 0u)
+			return 0;
+		const uint32_t max_blocks = KvBlockPool::blocks_for_tokens(max_seq_len_);
+		for (uint32_t l = layer_start; l < layer_end; l++) {
+			const size_t idx = l - layer_start_;
+			if (idx >= paged_kv_layers_.size())
+				continue;
+			const auto &pk = paged_kv_layers_[idx];
+			if (pk.ring_blocks == 0u || pk.sliding_window == 0u || pk.ring_blocks >= max_blocks)
+				continue;
+			if (KvBlockPool::swa_ring_blocks_for(pk.sliding_window, max_seq_len_, n_tokens) > pk.ring_blocks)
+				return -EINVAL;
+		}
+		return 0;
 	}
 
 	void reset_mtp_state()
@@ -2500,6 +2561,9 @@ private:
 		ple_table_shard_scratch_.clear();
 		output_norm_w_.clear();
 		mla_inv_freq_.clear();
+		rope_inv_freq_.clear();
+		rope_inv_freq_local_.clear();
+		rope_mscale_ = 1.0f;
 		output_hc_head_ = CpuHcBlock{};
 		layers_.clear();
 		paged_kv_layers_.clear();
@@ -2737,9 +2801,31 @@ private:
 		return -EINVAL;
 	}
 
-	void apply_rope(float *vec, uint32_t pos) const
+	void apply_rope(float *vec, uint32_t pos, uint32_t global_layer = 0xFFFFFFFFu) const
 	{
 		const uint32_t rdim = cfg_.rotary_dim > 0u ? cfg_.rotary_dim : cfg_.head_dim;
+		const uint32_t half = rdim / 2u;
+		if (half == 0u)
+			return;
+		const bool use_local = (global_layer != 0xFFFFFFFFu) &&
+				       rope_uses_local_table(cfg_, global_layer) &&
+				       rope_inv_freq_local_.size() == half;
+		const std::vector<float> &tbl = use_local ? rope_inv_freq_local_ : rope_inv_freq_;
+		if (tbl.size() == half) {
+			const float mscale = use_local ? 1.0f : rope_mscale_;
+			for (uint32_t i = 0u; i < half; i++) {
+				const float ang = static_cast<float>(pos) * tbl[i];
+				const float c   = std::cosf(ang) * mscale;
+				const float s   = std::sinf(ang) * mscale;
+				const uint32_t idx0 = cfg_.rope_neox ? i : (2u * i);
+				const uint32_t idx1 = cfg_.rope_neox ? (i + half) : (2u * i + 1u);
+				const float x0 = vec[idx0];
+				const float x1 = vec[idx1];
+				vec[idx0] = x0 * c - x1 * s;
+				vec[idx1] = x0 * s + x1 * c;
+			}
+			return;
+		}
 		apply_rope_vec(vec, rdim, pos, cfg_.rope_theta, cfg_.rope_neox);
 	}
 
@@ -4154,11 +4240,15 @@ private:
 				     uint32_t n_tokens,
 				     float *out_proj)
 	{
-		if (!state_coord_.has_paged_kv() || layer_idx >= paged_kv_layers_.size())
+		if (layer_idx >= paged_kv_layers_.size())
 			return -EINVAL;
 		const auto &lw       = layers_[layer_idx];
 		auto &st             = slot_states_[slot_id][layer_idx];
 		auto &pk             = paged_kv_layers_[layer_idx];
+		const bool is_ring   = (pk.ring_blocks > 0u && pk.sliding_window > 0u);
+		if (!is_ring && !state_coord_.has_paged_kv())
+			return -EINVAL;
+		const uint32_t global_layer = layer_start_ + static_cast<uint32_t>(layer_idx);
 		const auto &kv_pool  = state_coord_.kv_pool();
 		const auto  kv_tk    = state_coord_.kv_type_k();
 		const auto  kv_tv    = state_coord_.kv_type_v();
@@ -4187,11 +4277,16 @@ private:
 		for (uint32_t t = 0; t < n_tokens; t++) {
 			const uint32_t cur_pos = pos + t;
 			const uint32_t blk = cur_pos >> kKvBlockShift;
-			if (!kv_pool.is_block_writable(slot_id, blk))
-				return -EINVAL;
-			const uint32_t phys_blk = kv_pool.lookup_block(slot_id, blk);
-			if (phys_blk == kInvalidKvBlock)
-				return -EINVAL;
+			uint32_t phys_blk = kInvalidKvBlock;
+			if (is_ring) {
+				phys_blk = slot_id * pk.ring_blocks + (blk % pk.ring_blocks);
+			} else {
+				if (!kv_pool.is_block_writable(slot_id, blk))
+					return -EINVAL;
+				phys_blk = kv_pool.lookup_block(slot_id, blk);
+				if (phys_blk == kInvalidKvBlock)
+					return -EINVAL;
+			}
 			const uint32_t off_in_blk = cur_pos & (kKvBlockSize - 1u);
 
 			for (uint32_t h = 0; h < nh; h++) {
@@ -4209,7 +4304,7 @@ private:
 
 				if (!lw.attn_q_norm_w.empty())
 					rmsnorm_vec(qh, lw.attn_q_norm_w.data(), qh, hd, cfg_.rms_eps);
-				apply_rope(qh, cur_pos);
+				apply_rope(qh, cur_pos, global_layer);
 			}
 
 			for (uint32_t kvh = 0; kvh < nkvh; kvh++) {
@@ -4218,7 +4313,7 @@ private:
 
 				if (!lw.attn_k_norm_w.empty())
 					rmsnorm_vec(kh, lw.attn_k_norm_w.data(), kh, hd, cfg_.rms_eps);
-				apply_rope(kh, cur_pos);
+				apply_rope(kh, cur_pos, global_layer);
 
 				const uint64_t k_off = kv_pool_row_offset(
 					phys_blk, kvh, off_in_blk, nkvh, k_rb);
@@ -4324,7 +4419,11 @@ private:
 					selected_pos.push_back(s);
 			}
 
-			const uint32_t n_attend = use_sparse ? static_cast<uint32_t>(selected_pos.size()) : seq_len;
+			const uint32_t min_pos  = (!use_sparse && pk.sliding_window > 0u && seq_len > pk.sliding_window)
+							  ? (seq_len - pk.sliding_window)
+							  : 0u;
+			const uint32_t n_attend = use_sparse ? static_cast<uint32_t>(selected_pos.size())
+							     : (seq_len - min_pos);
 			scores.resize(n_attend);
 			const bool k_rot = kv_type_is_rotated(kv_tk);
 			const bool v_rot = kv_type_is_rotated(kv_tv);
@@ -4344,8 +4443,11 @@ private:
 
 				float max_s = -std::numeric_limits<float>::infinity();
 				for (uint32_t idx_s = 0; idx_s < n_attend; idx_s++) {
-					const uint32_t s = use_sparse ? selected_pos[idx_s] : idx_s;
-					const uint32_t phys_blk = kv_pool.lookup_block(slot_id, s >> kKvBlockShift);
+					const uint32_t s = use_sparse ? selected_pos[idx_s] : (min_pos + idx_s);
+					const uint32_t blk_s = s >> kKvBlockShift;
+					const uint32_t phys_blk = is_ring
+									  ? (slot_id * pk.ring_blocks + (blk_s % pk.ring_blocks))
+									  : kv_pool.lookup_block(slot_id, blk_s);
 					if (phys_blk == kInvalidKvBlock)
 						return -EINVAL;
 					const uint32_t off_in_blk = s & (kKvBlockSize - 1u);
@@ -4368,9 +4470,12 @@ private:
 				float *oh = attn_out.data() + (static_cast<size_t>(t) * nh + h) * hd;
 				std::memset(oh, 0, hd * sizeof(float));
 				for (uint32_t idx_s = 0; idx_s < n_attend; idx_s++) {
-					const uint32_t s = use_sparse ? selected_pos[idx_s] : idx_s;
+					const uint32_t s = use_sparse ? selected_pos[idx_s] : (min_pos + idx_s);
 					const float p = scores[idx_s] * inv_sum;
-					const uint32_t phys_blk = kv_pool.lookup_block(slot_id, s >> kKvBlockShift);
+					const uint32_t blk_s = s >> kKvBlockShift;
+					const uint32_t phys_blk = is_ring
+									  ? (slot_id * pk.ring_blocks + (blk_s % pk.ring_blocks))
+									  : kv_pool.lookup_block(slot_id, blk_s);
 					const uint32_t off_in_blk = s & (kKvBlockSize - 1u);
 					const uint64_t v_off = kv_pool_row_offset(
 						phys_blk, kvh, off_in_blk, nkvh, v_rb);
@@ -5309,6 +5414,9 @@ private:
 	std::vector<std::vector<CpuLayerState>>  slot_states_;
 	std::vector<float>                       hidden_;
 	std::vector<float>                       mla_inv_freq_; /* RoPE pair frequencies of the MLA rotary branch */
+	std::vector<float>                       rope_inv_freq_;       /* Generalized RoPE inv_freq [rotary_dim / 2] */
+	std::vector<float>                       rope_inv_freq_local_; /* Optional SWA-local RoPE inv_freq */
+	float                                    rope_mscale_ = 1.0f;  /* YaRN cos/sin magnitude scale */
 
 	/* PLE shared table (single or sharded, pre-validated) & per-slot token history */
 	PleShardedTable                                ple_table_;

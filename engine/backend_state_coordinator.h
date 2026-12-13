@@ -25,6 +25,7 @@ struct StateLayerDesc {
 	size_t    s_elems        = 0u; /* LinearAttention / KDA DeltaNet S state element count per slot */
 	size_t    ple_conv_bytes = 0u; /* PLE conv1d state bytes per slot (0 if none) */
 	uint32_t  dsa_idx_dim    = 0u; /* DsaMla: per-token indexer row of 2 * dsa_idx_dim floats ([key | pool gate]) */
+	uint32_t  sliding_window = 0u; /* Generalized SWA window (> 0: bounded per-slot ring KV) */
 };
 
 /* Static model/partition geometry configured on load_model(). */
@@ -42,6 +43,7 @@ struct BackendStateGeometry {
 	bool     latent_kv          = false; /* MLA: one latent K row per token in the K pool, no V pool / plane */
 	bool     require_mtl_buffer = false; /* Metal requires info.mtl_buffer != nullptr */
 	uint32_t mtp_dsa_idx_dim    = 0u;    /* MTP block is a DSA layer: its per-token indexer row is 2 * this many floats */
+	bool     supports_swa_ring  = false; /* True once backend implements per-layer SWA ring KV */
 	std::vector<StateLayerDesc> layers;  /* size == layer_end - layer_start (empty if experts_only) */
 };
 
@@ -59,6 +61,10 @@ struct DeviceStateAllocPlan {
 	size_t               v_row_bytes         = 0u;
 	size_t               k_pool_bytes        = 0u;
 	size_t               v_pool_bytes        = 0u;
+	bool                  has_swa_ring = false;
+	std::vector<uint32_t> layer_swa_ring_blocks; /* Per local layer: 0 = shared paged pool, >0 = ring blocks/slot */
+	std::vector<size_t>   layer_swa_k_bytes;     /* Per local layer: total K ring buffer bytes across all slots */
+	std::vector<size_t>   layer_swa_v_bytes;     /* Per local layer: total V ring buffer bytes across all slots */
 };
 enum class StateAuxKind : uint8_t {
 	QsaIdxK   = 0,
@@ -90,6 +96,8 @@ struct StateTransferOp {
 	uint32_t          block_count = 0u; /* number of logical blocks covered */
 	size_t            phys_offset = 0u; /* start offset into batch.phys_blocks */
 	bool              whole_blocks = false; /* true when destination blocks are freshly allocated (snapshot restore) */
+	bool              is_swa_ring = false; /* True when layer uses bounded per-slot ring addressing */
+	uint32_t          ring_blocks = 0u;    /* Blocks per slot in the ring (when is_swa_ring) */
 	uint8_t          *host_k      = nullptr; /* token-major [n_tokens, nkvh, k_row_bytes] */
 	uint8_t          *host_v      = nullptr; /* token-major [n_tokens, nkvh, v_row_bytes] */
 
@@ -241,6 +249,8 @@ public:
 
 	bool                 is_allocated() const { return allocated_; }
 	bool                 has_paged_kv() const { return has_paged_kv_; }
+	bool                 has_swa_ring() const { return has_swa_ring_; }
+	uint32_t             layer_swa_ring_blocks(size_t local_layer) const;
 	bool                 is_portable_pure_kv() const;
 	uint32_t             max_seq_len() const { return max_seq_len_; }
 	uint32_t             max_slots() const { return max_slots_ > 0u ? max_slots_ : 1u; }
@@ -257,11 +267,14 @@ public:
 private:
 	bool has_owned_recurrent() const;
 	bool has_owned_delta_s() const;
+	bool has_owned_swa_ring() const;
 
 	BackendStateGeometry geom_{};
 	KvBlockPool          kv_pool_{};
 	bool                 allocated_           = false;
 	bool                 has_paged_kv_        = false;
+	bool                  has_swa_ring_ = false;
+	std::vector<uint32_t> layer_swa_ring_blocks_;
 	uint32_t             max_seq_len_         = 0u;
 	uint32_t             max_slots_           = 0u;
 	KvCacheType          kv_type_k_           = KvCacheType::F16;

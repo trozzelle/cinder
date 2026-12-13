@@ -16,6 +16,9 @@
 #include "model_fit.h"
 #include "model_store.h"
 #include <unistd.h>
+#include "backend.h"
+#include <map>
+#include <memory>
 #include "rope_math.h"
 #include "tokenizer.h"
 
@@ -523,6 +526,466 @@ void test_model_fit_swa_accounting()
 	      "5:1 hybrid charges 5 SWA rings");
 }
 
+/* -------------------------------------------------------------------------- */
+/* Task 4: BackendStateCoordinator bounded SWA ring & snapshot unit tests     */
+/* -------------------------------------------------------------------------- */
+
+class FakeSwaAdapter : public DeviceStateAdapter {
+public:
+	struct LayerBuf {
+		std::vector<uint8_t> k;
+		std::vector<uint8_t> v;
+	};
+	std::vector<LayerBuf> layers;
+	DeviceStateAllocPlan  last_plan{};
+
+	int alloc_device_state(const DeviceStateAllocPlan &plan, const KvBlockPool &) override
+	{
+		last_plan = plan;
+		layers.clear();
+		layers.resize(plan.layer_swa_ring_blocks.size());
+		for (size_t i = 0u; i < layers.size(); i++) {
+			if (plan.layer_swa_ring_blocks[i] > 0u) {
+				layers[i].k.assign(plan.layer_swa_k_bytes[i], 0u);
+				layers[i].v.assign(plan.layer_swa_v_bytes[i], 0u);
+			} else if (plan.has_paged_kv) {
+				layers[i].k.assign(plan.k_pool_bytes, 0u);
+				layers[i].v.assign(plan.v_pool_bytes, 0u);
+			}
+		}
+		return 0;
+	}
+	void reset_slot_non_kv(uint32_t, bool) override {}
+	void reset_all_non_kv() override {}
+	int transfer_batch(const StateTransferBatch &batch) override
+	{
+		for (const auto &op : batch.ops) {
+			if (op.kind != StateTransferKind::KvRange)
+				continue;
+			if (op.layer_idx >= layers.size())
+				return -EINVAL;
+			transfer_kv_range_direct(batch, op, layers[op.layer_idx].k.data(),
+						 layers[op.layer_idx].v.data());
+		}
+		return 0;
+	}
+};
+
+void test_state_coordinator_swa_ring()
+{
+	/* 1. Reject SWA ring when backend has supports_swa_ring == false */
+	{
+		BackendStateGeometry geom{};
+		geom.magic             = kSnapMagicCpu;
+		geom.layer_start       = 0u;
+		geom.layer_end         = 1u;
+		geom.n_kv_heads        = 2u;
+		geom.head_dim          = 32u;
+		geom.supports_swa_ring = false;
+		StateLayerDesc ld{};
+		ld.kind           = LayerKind::FullAttention;
+		ld.sliding_window = 32u;
+		geom.layers.push_back(ld);
+
+		BackendStateCoordinator coord;
+		coord.configure(geom);
+		FakeSwaAdapter adapter;
+		KvPoolConfig kv{};
+		kv.max_seq_len   = 256u;
+		kv.max_slots     = 2u;
+		kv.prefill_chunk = 16u;
+		CHECK(coord.alloc_state_paged(kv, adapter) == -ENOTSUP,
+		      "SWA ring rejected with -ENOTSUP when !supports_swa_ring");
+	}
+
+	/* 2. Pure-SWA allocates 0 full-KV blocks and bounded ring */
+	{
+		BackendStateGeometry geom{};
+		geom.magic             = kSnapMagicCpu;
+		geom.layer_start       = 0u;
+		geom.layer_end         = 2u;
+		geom.n_kv_heads        = 2u;
+		geom.head_dim          = 32u;
+		geom.supports_swa_ring = true;
+		for (int i = 0; i < 2; i++) {
+			StateLayerDesc ld{};
+			ld.kind           = LayerKind::FullAttention;
+			ld.sliding_window = 24u;
+			geom.layers.push_back(ld);
+		}
+		BackendStateCoordinator coord;
+		coord.configure(geom);
+		FakeSwaAdapter adapter;
+		KvPoolConfig kv{};
+		kv.max_seq_len   = 256u;
+		kv.max_slots     = 2u;
+		kv.prefill_chunk = 16u;
+		CHECK(coord.alloc_state_paged(kv, adapter) == 0, "pure SWA alloc succeeds");
+		CHECK(!coord.has_paged_kv(), "pure SWA has no shared full-KV pool");
+		CHECK(coord.has_swa_ring(), "pure SWA has_swa_ring");
+		CHECK(!coord.is_portable_pure_kv(), "pure SWA is not portable pure KV");
+		CHECK(adapter.last_plan.num_blocks == 0u, "pure SWA allocates 0 shared blocks");
+		CHECK(coord.layer_swa_ring_blocks(0u) == 4u, "W=24 chunk=16 -> 4 ring blocks/slot");
+	}
+
+	/* 3. Hybrid SWA+Full snapshot capture/restore past 3*W */
+	{
+		const uint32_t W       = 24u;
+		const uint32_t seq_len = 3u * W + 7u; /* 79 tokens -> multiple ring wraps */
+		BackendStateGeometry geom{};
+		geom.magic             = kSnapMagicCpu;
+		geom.layer_start       = 0u;
+		geom.layer_end         = 2u;
+		geom.n_kv_heads        = 2u;
+		geom.head_dim          = 32u;
+		geom.supports_swa_ring = true;
+		StateLayerDesc l0{};
+		l0.kind           = LayerKind::FullAttention;
+		l0.sliding_window = W;
+		StateLayerDesc l1{};
+		l1.kind           = LayerKind::FullAttention;
+		l1.sliding_window = 0u;
+		geom.layers = {l0, l1};
+
+		BackendStateCoordinator coord;
+		coord.configure(geom);
+		FakeSwaAdapter adapter;
+		KvPoolConfig kv{};
+		kv.max_seq_len   = 256u;
+		kv.max_slots     = 2u;
+		kv.prefill_chunk = 16u;
+		CHECK(coord.alloc_state_paged(kv, adapter) == 0, "hybrid SWA+Full alloc");
+		CHECK(coord.has_paged_kv() && coord.has_swa_ring(), "hybrid owns both full and ring");
+		CHECK(coord.ensure_writable_slot_blocks(0u, 0u, seq_len) == 0, "reserve full blocks slot 0");
+
+		const uint32_t rblks = coord.layer_swa_ring_blocks(0u);
+		const size_t   rb    = coord.k_row_bytes();
+		for (uint32_t p = 0u; p < seq_len; p++) {
+			const uint32_t blk = p >> kKvBlockShift;
+			const uint32_t off = p & (kKvBlockSize - 1u);
+			const uint32_t p0  = 0u * rblks + (blk % rblks);
+			const uint32_t p1  = coord.kv_pool().lookup_block(0u, blk);
+			for (uint32_t kvh = 0u; kvh < 2u; kvh++) {
+				const uint8_t tag = static_cast<uint8_t>((p * 13u + kvh * 7u) & 0xFFu);
+				std::memset(adapter.layers[0].k.data() + kv_pool_row_offset(p0, kvh, off, 2u, rb), tag, rb);
+				std::memset(adapter.layers[0].v.data() + kv_pool_row_offset(p0, kvh, off, 2u, rb), tag ^ 0x5Au, rb);
+				std::memset(adapter.layers[1].k.data() + kv_pool_row_offset(p1, kvh, off, 2u, rb), tag ^ 0xA5u, rb);
+				std::memset(adapter.layers[1].v.data() + kv_pool_row_offset(p1, kvh, off, 2u, rb), tag ^ 0xFFu, rb);
+			}
+		}
+
+		StateSnapshot snap;
+		CHECK(coord.capture_state_snapshot_slot(0u, seq_len, 0u, snap, adapter) == 0,
+		      "capture hybrid SWA snapshot");
+		const size_t expect_bytes = sizeof(StateSnapshotHeader) +
+					    static_cast<size_t>(W) * 2u * 2u * rb +
+					    static_cast<size_t>(seq_len) * 2u * 2u * rb;
+		CHECK(snap.payload.size() == expect_bytes, "hybrid snapshot stores W rows for SWA and seq_len for full");
+
+		CHECK(coord.restore_state_snapshot_slot(1u, snap, seq_len - 1u, 0u, adapter) == -EINVAL,
+		      "truncated restore rejected for SWA ring snapshot");
+
+		CHECK(coord.restore_state_snapshot_slot(1u, snap, seq_len, 0u, adapter) == 0,
+		      "restore hybrid SWA snapshot into slot 1");
+
+		for (uint32_t p = seq_len - W; p < seq_len; p++) {
+			const uint32_t blk = p >> kKvBlockShift;
+			const uint32_t off = p & (kKvBlockSize - 1u);
+			const uint32_t p0  = 1u * rblks + (blk % rblks);
+			for (uint32_t kvh = 0u; kvh < 2u; kvh++) {
+				const uint8_t tag = static_cast<uint8_t>((p * 13u + kvh * 7u) & 0xFFu);
+				const uint8_t *kp = adapter.layers[0].k.data() + kv_pool_row_offset(p0, kvh, off, 2u, rb);
+				const uint8_t *vp = adapter.layers[0].v.data() + kv_pool_row_offset(p0, kvh, off, 2u, rb);
+				CHECK(kp[0] == tag && kp[rb - 1u] == tag, "restored SWA ring K matches");
+				CHECK(vp[0] == static_cast<uint8_t>(tag ^ 0x5Au), "restored SWA ring V matches");
+			}
+		}
+		for (uint32_t p = 0u; p < seq_len; p++) {
+			const uint32_t blk = p >> kKvBlockShift;
+			const uint32_t off = p & (kKvBlockSize - 1u);
+			const uint32_t p1  = coord.kv_pool().lookup_block(1u, blk);
+			for (uint32_t kvh = 0u; kvh < 2u; kvh++) {
+				const uint8_t tag = static_cast<uint8_t>((p * 13u + kvh * 7u) & 0xFFu);
+				const uint8_t *kp = adapter.layers[1].k.data() + kv_pool_row_offset(p1, kvh, off, 2u, rb);
+				CHECK(kp[0] == static_cast<uint8_t>(tag ^ 0xA5u), "restored full KV K matches");
+			}
+		}
+	}
+}
+
+/* -------------------------------------------------------------------------- */
+/* Task 5: CpuRefBackend SWA ring & generalized RoPE end-to-end oracle tests  */
+/* -------------------------------------------------------------------------- */
+
+class SyntheticSwaStore : public ModelStore {
+public:
+	explicit SyntheticSwaStore(const ModelConfig &cfg, uint32_t seed = 42u) : cfg_(cfg), state_(seed)
+	{
+		const uint32_t d    = cfg.d_model;
+		const uint32_t d_ff = cfg.d_ff;
+		const uint32_t nh   = cfg.n_heads;
+		const uint32_t nkvh = cfg.n_kv_heads;
+		const uint32_t hd   = cfg.head_dim;
+		const uint32_t v    = cfg.vocab_size;
+
+		add_f32("token_embd.weight", {d, v}, 0.15f);
+		add_ones("output_norm.weight", {d});
+		if (!cfg.tied_embeddings)
+			add_f32("output.weight", {d, v}, 0.15f);
+
+		for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+			const std::string p = "blk." + std::to_string(l) + ".";
+			add_ones(p + "attn_norm.weight", {d});
+			add_ones(p + "ffn_norm.weight", {d});
+			add_f32(p + "attn_q.weight", {d, nh * hd}, 0.12f);
+			add_f32(p + "attn_k.weight", {d, nkvh * hd}, 0.12f);
+			add_f32(p + "attn_v.weight", {d, nkvh * hd}, 0.12f);
+			add_f32(p + "attn_output.weight", {nh * hd, d}, 0.12f);
+			if (cfg.is_moe()) {
+				add_f32(p + "ffn_gate_inp.weight", {d, cfg.n_experts}, 0.15f);
+				add_f32(p + "ffn_gate_exps.weight", {d, cfg.d_ff_expert, cfg.n_experts}, 0.10f);
+				add_f32(p + "ffn_up_exps.weight", {d, cfg.d_ff_expert, cfg.n_experts}, 0.10f);
+				add_f32(p + "ffn_down_exps.weight", {cfg.d_ff_expert, d, cfg.n_experts}, 0.10f);
+			} else {
+				add_f32(p + "ffn_gate.weight", {d, d_ff}, 0.10f);
+				add_f32(p + "ffn_up.weight", {d, d_ff}, 0.10f);
+				add_f32(p + "ffn_down.weight", {d_ff, d}, 0.10f);
+			}
+		}
+	}
+
+	bool   is_open() const override { return true; }
+	size_t file_size() const override { return 0u; }
+	size_t shard_count() const override { return 1u; }
+	int parse_model_config(ModelConfig &out, std::string *) const override { out = cfg_; return 0; }
+	int load_tokenizer(Tokenizer &, std::string *) const override { return -ENOTSUP; }
+	const TensorView *find_tensor(const std::string &name) const override
+	{
+		auto it = views_.find(name);
+		return (it != views_.end()) ? &it->second : nullptr;
+	}
+	void for_each_tensor(const std::function<void(const std::string &, const TensorView &)> &fn) const override
+	{
+		for (const auto &kv : views_)
+			fn(kv.first, kv.second);
+	}
+	int materialize_tensor(const TensorView &tv,
+			       std::vector<uint8_t> &,
+			       const uint8_t **out_ptr,
+			       size_t *out_nbytes,
+			       std::string *) const override
+	{
+		*out_ptr    = tv.data;
+		*out_nbytes = tv.nbytes;
+		return 0;
+	}
+
+private:
+	float next_f(float scale)
+	{
+		state_ = state_ * 1664525u + 1013904223u;
+		const float u = static_cast<float>(state_ >> 8) / static_cast<float>(1u << 24);
+		return (u * 2.0f - 1.0f) * scale;
+	}
+	void add_f32(const std::string &name, const std::vector<uint64_t> &dims, float scale)
+	{
+		uint64_t ne = 1u;
+		for (uint64_t d : dims) ne *= d;
+		auto buf = std::make_unique<std::vector<float>>(static_cast<size_t>(ne));
+		for (size_t i = 0; i < buf->size(); i++)
+			(*buf)[i] = next_f(scale);
+		register_view(name, dims, std::move(buf));
+	}
+	void add_ones(const std::string &name, const std::vector<uint64_t> &dims)
+	{
+		uint64_t ne = 1u;
+		for (uint64_t d : dims) ne *= d;
+		auto buf = std::make_unique<std::vector<float>>(static_cast<size_t>(ne), 1.0f);
+		register_view(name, dims, std::move(buf));
+	}
+	void register_view(const std::string &name,
+			   const std::vector<uint64_t> &dims,
+			   std::unique_ptr<std::vector<float>> buf)
+	{
+		TensorView tv{};
+		tv.name   = name;
+		tv.format = WeightFormat::GgmlBlock;
+		tv.type   = GgmlType::F32;
+		tv.ndims  = static_cast<uint32_t>(dims.size());
+		for (size_t i = 0; i < dims.size() && i < 4u; i++) tv.dims[i] = dims[i];
+		tv.data   = reinterpret_cast<const uint8_t *>(buf->data());
+		tv.nbytes = buf->size() * sizeof(float);
+		blobs_.push_back(std::move(buf));
+		views_[name] = tv;
+	}
+
+	ModelConfig                                     cfg_;
+	uint32_t                                        state_;
+	std::vector<std::unique_ptr<std::vector<float>>> blobs_;
+	std::map<std::string, TensorView>               views_;
+};
+
+float run_cpu_sequence(ComputeBackend &be,
+		       const std::vector<int32_t> &tokens,
+		       uint32_t chunk,
+		       uint32_t slot_id,
+		       std::vector<float> &last_logits,
+		       uint32_t vocab_size)
+{
+	uint32_t pos = 0u;
+	uint32_t last_n = 1u;
+	while (pos < tokens.size()) {
+		const uint32_t n = std::min<uint32_t>(chunk, static_cast<uint32_t>(tokens.size() - pos));
+		if (be.embed_tokens(tokens.data() + pos, n) != 0)
+			return -1.0f;
+		if (be.run_layer_range_slot(0u, 2u, slot_id, pos, n) != 0)
+			return -1.0f;
+		pos += n;
+		last_n = n;
+	}
+	last_logits.resize(vocab_size);
+	if (be.final_norm_and_lm_head(last_n, /*last_token_only=*/true, last_logits.data()) != 0)
+		return -1.0f;
+	return 0.0f;
+}
+
+void test_cpu_swa_ring_and_rope_oracle()
+{
+	ModelConfig cfg{};
+	cfg.arch           = ArchKind::Mistral;
+	cfg.vocab_size     = 64u;
+	cfg.n_layers       = 2u;
+	cfg.d_model        = 64u;
+	cfg.d_ff           = 128u;
+	cfg.n_heads        = 2u;
+	cfg.n_kv_heads     = 2u;
+	cfg.head_dim       = 32u;
+	cfg.rotary_dim     = 32u;
+	cfg.max_seq_len    = 256u;
+	cfg.rope_theta     = 100000.0f;
+	cfg.rope_neox      = true;
+	cfg.sliding_window = 24u;
+	cfg.layer_sliding_windows = {24u, 0u}; /* hybrid: L0 SWA(24), L1 Full */
+
+	SyntheticSwaStore store(cfg, 1234u);
+	const uint32_t seq_len = 3u * 24u + 19u; /* 91 tokens -> 3+ ring wraps */
+	std::vector<int32_t> toks(seq_len);
+	for (uint32_t i = 0u; i < seq_len; i++)
+		toks[i] = static_cast<int32_t>((i * 11u + 3u) % cfg.vocab_size);
+
+	/* 1. Compare bounded ring (chunk=16 -> 4 ring blocks) vs un-wrapped ring (chunk=256 -> 16 blocks)
+	 *    across all 7 KvCacheType formats */
+	const KvCacheType types[] = {
+		KvCacheType::F16, KvCacheType::BF16, KvCacheType::F8_E4M3,
+		KvCacheType::Q8_0, KvCacheType::Q4_0, KvCacheType::TQ4, KvCacheType::TQ3,
+	};
+	for (KvCacheType kt : types) {
+		auto be_ring = create_cpu_backend();
+		auto be_ref  = create_cpu_backend();
+		CHECK(be_ring->load_model(store, cfg, 0u, 2u, true, true) == 0, "load cpu ring");
+		CHECK(be_ref->load_model(store, cfg, 0u, 2u, true, true) == 0, "load cpu ref");
+
+		KvPoolConfig kv_ring{256u, 2u, 0u, kt, kt, RecurrentStateFormat::Fp32, RecurrentStateFormat::Fp32, 16u};
+		KvPoolConfig kv_ref {256u, 2u, 0u, kt, kt, RecurrentStateFormat::Fp32, RecurrentStateFormat::Fp32, 256u};
+		CHECK(be_ring->alloc_state_paged(kv_ring) == 0, "alloc cpu ring");
+		CHECK(be_ref->alloc_state_paged(kv_ref) == 0, "alloc cpu ref");
+
+		std::vector<float> logits_ring, logits_ref;
+		CHECK(run_cpu_sequence(*be_ring, toks, 16u, 0u, logits_ring, cfg.vocab_size) == 0.0f,
+		      "run cpu ring chunked");
+		CHECK(run_cpu_sequence(*be_ref, toks, 1u, 0u, logits_ref, cfg.vocab_size) == 0.0f,
+		      "run cpu ref token-by-token");
+
+		float max_diff = 0.0f;
+		for (uint32_t v = 0u; v < cfg.vocab_size; v++)
+			max_diff = std::max(max_diff, std::fabs(logits_ring[v] - logits_ref[v]));
+		CHECK(max_diff < 1e-5f, "bounded ring matches unwrapped masked reference across KV types");
+	}
+
+	/* 2. Verify SWA actually masks old keys (logits differ from full causal model once seq_len > W) */
+	{
+		ModelConfig full_cfg = cfg;
+		full_cfg.sliding_window = 0u;
+		full_cfg.layer_sliding_windows.clear();
+		auto be_swa  = create_cpu_backend();
+		auto be_full = create_cpu_backend();
+		CHECK(be_swa->load_model(store, cfg, 0u, 2u, true, true) == 0, "load swa");
+		CHECK(be_full->load_model(store, full_cfg, 0u, 2u, true, true) == 0, "load full");
+		KvPoolConfig kv{256u, 2u, 0u, KvCacheType::F16, KvCacheType::F16,
+				RecurrentStateFormat::Fp32, RecurrentStateFormat::Fp32, 16u};
+		CHECK(be_swa->alloc_state_paged(kv) == 0 && be_full->alloc_state_paged(kv) == 0, "alloc swa & full");
+
+		std::vector<float> l_swa, l_full;
+		CHECK(run_cpu_sequence(*be_swa, toks, 16u, 0u, l_swa, cfg.vocab_size) == 0.0f, "run swa");
+		CHECK(run_cpu_sequence(*be_full, toks, 16u, 0u, l_full, cfg.vocab_size) == 0.0f, "run full");
+		float max_diff = 0.0f;
+		for (uint32_t v = 0u; v < cfg.vocab_size; v++)
+			max_diff = std::max(max_diff, std::fabs(l_swa[v] - l_full[v]));
+		CHECK(max_diff > 1e-4f, "SWA masking produces distinct logits from full causal past W");
+
+		/* Oversized chunk guard: ring allocated for chunk=16 (4 blocks); n_tokens=64 must fail with -EINVAL */
+		CHECK(be_swa->embed_tokens(toks.data(), 64u) == 0, "embed 64");
+		CHECK(be_swa->run_layer_range_slot(0u, 2u, 1u, 0u, 64u) == -EINVAL,
+		      "oversized prefill chunk exceeding SWA ring rejected with -EINVAL");
+
+		/* Snapshot round-trip on live CpuRefBackend: capture slot 0 at seq_len, restore to slot 1, decode next */
+		StateSnapshot snap;
+		CHECK(be_swa->capture_state_snapshot_slot(0u, seq_len, 0u, snap) == 0, "cpu capture SWA snap");
+		CHECK(be_swa->restore_state_snapshot_slot(1u, snap, seq_len, 0u) == 0, "cpu restore SWA snap");
+		const int32_t next_tok = 7;
+		std::vector<float> d0(cfg.vocab_size), d1(cfg.vocab_size);
+		CHECK(be_swa->embed_tokens(&next_tok, 1u) == 0 &&
+		      be_swa->run_layer_range_slot(0u, 2u, 0u, seq_len, 1u) == 0 &&
+		      be_swa->final_norm_and_lm_head(1u, true, d0.data()) == 0, "decode slot 0 after snap");
+		CHECK(be_swa->embed_tokens(&next_tok, 1u) == 0 &&
+		      be_swa->run_layer_range_slot(0u, 2u, 1u, seq_len, 1u) == 0 &&
+		      be_swa->final_norm_and_lm_head(1u, true, d1.data()) == 0, "decode slot 1 after restore");
+		float snap_diff = 0.0f;
+		for (uint32_t v = 0u; v < cfg.vocab_size; v++)
+			snap_diff = std::max(snap_diff, std::fabs(d0[v] - d1[v]));
+		CHECK(snap_diff == 0.0f, "snapshot restore continues bit-exact decode past 3*W");
+
+		/* Batched decode on both slots simultaneously */
+		BatchItem items[2] = {{0u, seq_len + 1u}, {1u, seq_len + 1u}};
+		const int32_t btoks[2] = {9, 9};
+		std::vector<float> bl(2u * cfg.vocab_size);
+		CHECK(be_swa->embed_tokens(btoks, 2u) == 0 &&
+		      be_swa->run_layer_range_batched(0u, 2u, items, 2u) == 0 &&
+		      be_swa->final_norm_and_lm_head(2u, false, bl.data()) == 0, "batched decode SWA");
+		float batch_diff = 0.0f;
+		for (uint32_t v = 0u; v < cfg.vocab_size; v++)
+			batch_diff = std::max(batch_diff, std::fabs(bl[v] - bl[cfg.vocab_size + v]));
+		CHECK(batch_diff == 0.0f, "batched decode across SWA ring slots matches identically");
+	}
+
+	/* 3. Pure-SWA + Mixtral MoE + YaRN + rope_theta_local end-to-end on CpuRefBackend */
+	{
+		ModelConfig moe_cfg = cfg;
+		moe_cfg.n_experts      = 4u;
+		moe_cfg.n_experts_used = 2u;
+		moe_cfg.d_ff_expert    = 64u;
+		moe_cfg.sliding_window = 24u;
+		moe_cfg.layer_sliding_windows.clear(); /* pure SWA on all layers */
+		moe_cfg.rope_theta_local      = 10000.0f;
+		moe_cfg.rope_scaling.type     = RopeScalingType::Yarn;
+		moe_cfg.rope_scaling.factor   = 8.0f;
+		moe_cfg.rope_scaling.orig_ctx = 64u;
+
+		SyntheticSwaStore moe_store(moe_cfg, 999u);
+		auto be = create_cpu_backend();
+		CHECK(be->load_model(moe_store, moe_cfg, 0u, 2u, true, true) == 0, "load pure-SWA MoE YaRN");
+		KvPoolConfig kv{256u, 2u, 0u, KvCacheType::F16, KvCacheType::F16,
+				RecurrentStateFormat::Fp32, RecurrentStateFormat::Fp32, 16u};
+		CHECK(be->alloc_state_paged(kv) == 0, "alloc pure-SWA MoE YaRN");
+		std::vector<float> logits;
+		CHECK(run_cpu_sequence(*be, toks, 16u, 0u, logits, moe_cfg.vocab_size) == 0.0f,
+		      "run pure-SWA MoE YaRN past 3*W");
+		bool all_finite = true;
+		for (float x : logits) all_finite = all_finite && std::isfinite(x);
+		CHECK(all_finite, "pure-SWA MoE YaRN logits all finite");
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -533,6 +996,8 @@ int main()
 	test_hf_loaders_and_mixtral_mapping();
 	test_model_fit_swa_accounting();
 	test_model_config_swa_helpers();
+	test_state_coordinator_swa_ring();
+	test_cpu_swa_ring_and_rope_oracle();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "FAILED: %d check(s)\n", g_failures);
