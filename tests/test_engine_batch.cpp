@@ -4410,8 +4410,10 @@ std::string write_tiny_swa_model(uint32_t seed, const std::vector<uint32_t> &lay
 		return "";
 	close(fd);
 	std::string path(tmpl);
-	if (!w.write(path))
+	if (!w.write(path)) {
+		::unlink(path.c_str());
 		return "";
+	}
 	return path;
 }
 
@@ -4638,7 +4640,7 @@ void test_batch_swa_prefix_cache_and_disk_store(bool cpu_only)
 			co.prefill_chunk_explicit = true;
 			co.max_batch_size = 2u;
 			co.temperature = 0.0f;
-			co.prefix_cache_slots = 1u;
+			co.prefix_cache_slots = 2u;
 			co.prefix_cache_mb = 32u;
 			co.prefix_cache_disk_mb = 16u;
 			co.prefix_cache_dir = disk_dir.string();
@@ -4653,9 +4655,12 @@ void test_batch_swa_prefix_cache_and_disk_store(bool cpu_only)
 			CHECK(run_req(eng, prompt_b, 40u, st_b_ram, err) == 0, err.c_str());
 			CHECK(st_b_ram.prefix_cache_hit && st_b_ram.cached_prompt_tokens == 40u,
 			      "SWA RAM PrefixCache hit at 40 tokens (> 2 * W)");
+			CHECK(eng.prefix_cache_stats().disk_hits == 0u,
+			      "SWA RAM PrefixCache hit must be served from host RAM without disk "
+			      "read");
 			CHECK(st_b_ram.generated_ids == ref_b, "SWA RAM PrefixCache greedy parity");
 
-			/* Unrelated prompt_c evicts the 1-slot RAM entry to PrefixDiskStore (.cpx) */
+			/* Unrelated prompt_c inserts a checkpoint + end-of-turn snapshot, evicting the 40-token RAM entry to SSD */
 			CHECK(run_req(eng, prompt_c, 40u, st_c, err) == 0, err.c_str());
 			CHECK(eng.prefix_cache_stats().disk_writes >= 1u,
 			      "SWA RAM eviction must spill snapshot to PrefixDiskStore");
