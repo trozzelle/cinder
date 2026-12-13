@@ -1093,7 +1093,8 @@ struct DualGpuEngine::ExecState {
 	ComputeBackend *head_backend_for_step(bool is_prefill) const;
 	bool is_disagg_mode() const
 	{
-		return eng_.opts_.mode == ExecMode::PrefillDecode;
+		return eng_.opts_.mode == ExecMode::PrefillDecode ||
+		       eng_.opts_.mode == ExecMode::PrefillAccel;
 	}
 	ComputeBackend *decode_state_backend() const
 	{
@@ -2238,6 +2239,8 @@ ComputeBackend *DualGpuEngine::ExecState::head_backend_for_step(bool is_prefill)
 {
 	if (eng_.opts_.mode == ExecMode::PrefillDecode)
 		return is_prefill ? eng_.primary_.get() : eng_.secondary_.get();
+	if (eng_.opts_.mode == ExecMode::PrefillAccel)
+		return eng_.secondary_.get();
 	if (eng_.opts_.mode == ExecMode::LayerSplit) {
 		if (eng_.cfg_.is_inkling2() && !eng_.inkling2_segments_.empty())
 			return (eng_.inkling2_segments_.back().owner_gpu == 0u) ? eng_.primary_.get()
@@ -4885,7 +4888,7 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 	if (dec_compact_topk == 0u)
 		batch_logits_.resize(static_cast<size_t>(B) * V);
 
-	ComputeBackend *dec_primary = (eng_.opts_.mode == ExecMode::PrefillDecode)
+	ComputeBackend *dec_primary = is_disagg_mode()
 					      ? eng_.secondary_.get()
 					      : eng_.primary_.get();
 	int rc = dec_primary->bind_thread();
@@ -5019,7 +5022,8 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		break;
 	}
 
-	case ExecMode::PrefillDecode: {
+	case ExecMode::PrefillDecode:
+	case ExecMode::PrefillAccel: {
 		ScopedBackendScope s_scope(any_dec_scope ? eng_.secondary_.get() : nullptr,
 					   dec_plans, dec_cap_ptrs, B);
 		rc = set_batched_ple(eng_.secondary_.get());
@@ -5164,7 +5168,10 @@ bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_wai
 				if (suffix_len < eng_.opts_.pd_min_prompt_tokens) {
 					rc = run_prefill_chunk(slot, has_external_waiters, &step_err);
 				} else {
-					rc = launch_pd_remote_prefill(slot, eng_.cfg_.n_layers, /*is_accel=*/false, &step_err);
+					const bool     is_accel = (eng_.opts_.mode == ExecMode::PrefillAccel);
+					const uint32_t k_layers = is_accel ? eng_.resolved_split_layer_
+									   : eng_.cfg_.n_layers;
+					rc = launch_pd_remote_prefill(slot, k_layers, is_accel, &step_err);
 				}
 				if (rc != 0) {
 					set_err(err, step_err);
@@ -5259,14 +5266,16 @@ int DualGpuEngine::ExecState::run_embed_chunk(const int32_t *ids,
 					      std::string *err)
 {
 	constexpr uint32_t kSlot = 0u;
-	int rc = eng_.primary_->bind_thread();
+	ComputeBackend *util_be = (eng_.opts_.mode == ExecMode::PrefillAccel)
+					  ? eng_.secondary_.get()
+					  : eng_.primary_.get();
+	int rc = util_be->bind_thread();
 	if (rc != 0) {
-		set_err(err, "embedding primary bind_thread failed");
+		set_err(err, "embedding backend bind_thread failed");
 		return rc;
 	}
 	/* The backend that owns the output head also produces the hidden rows. */
-	ComputeBackend *head = eng_.primary_.get();
-
+	ComputeBackend *head = util_be;
 	switch (eng_.opts_.mode) {
 	case ExecMode::SingleCpu:
 	case ExecMode::SingleMetal:
@@ -5274,12 +5283,13 @@ int DualGpuEngine::ExecState::run_embed_chunk(const int32_t *ids,
 	case ExecMode::SingleCuda:
 	case ExecMode::Speculative:    /* the target model; the draft side is never touched */
 	case ExecMode::PrefillDecode:  /* the prefill GPU holds the whole model */
+	case ExecMode::PrefillAccel:   /* secondary_ holds the full model [0, n_layers) */
 		if (eng_.cfg_.has_ple())
-			rc = eng_.primary_->set_ple_tokens_slot(kSlot, ids, p, n);
+			rc = util_be->set_ple_tokens_slot(kSlot, ids, p, n);
 		if (rc == 0)
-			rc = eng_.primary_->embed_tokens(ids, n);
+			rc = util_be->embed_tokens(ids, n);
 		if (rc == 0)
-			rc = eng_.primary_->run_layer_range_slot(0u, eng_.cfg_.n_layers, kSlot, p, n);
+			rc = util_be->run_layer_range_slot(0u, eng_.cfg_.n_layers, kSlot, p, n);
 		break;
 
 	case ExecMode::LayerSplit: {
@@ -5366,12 +5376,15 @@ int DualGpuEngine::ExecState::embed_sequence(const std::vector<int32_t> &ids,
 	const uint32_t d         = eng_.cfg_.d_model;
 	const uint32_t n_total   = static_cast<uint32_t>(ids.size());
 	const uint32_t chunk_cap = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
-	const bool dual_kv       = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+	const bool      dual_kv  = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+	ComputeBackend *util_be  = (eng_.opts_.mode == ExecMode::PrefillAccel)
+					   ? eng_.secondary_.get()
+					   : eng_.primary_.get();
 
 	/* The engine is idle, so slot 0 is free: run there and give its KV blocks back afterwards. */
 	auto reset_slot0 = [&]() {
-		if (eng_.primary_->bind_thread() == 0)
-			eng_.primary_->reset_slot(0u);
+		if (util_be->bind_thread() == 0)
+			util_be->reset_slot(0u);
 		if (dual_kv && eng_.secondary_->bind_thread() == 0)
 			eng_.secondary_->reset_slot(0u);
 	};
@@ -5388,9 +5401,9 @@ int DualGpuEngine::ExecState::embed_sequence(const std::vector<int32_t> &ids,
 			rows.resize(static_cast<size_t>(n) * d);
 
 		const BatchItem item{0u, p + n - 1u};
-		rc = eng_.primary_->bind_thread();
+		rc = util_be->bind_thread();
 		if (rc == 0)
-			rc = eng_.primary_->reserve_batch_kv_blocks(&item, 1u);
+			rc = util_be->reserve_batch_kv_blocks(&item, 1u);
 		if (rc == 0 && dual_kv) {
 			rc = eng_.secondary_->bind_thread();
 			if (rc == 0)
@@ -5521,16 +5534,19 @@ int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids,
 {
 	constexpr uint32_t kSlot = 0u;
 	const bool skip_ple = (scope_plan != nullptr && scope_plan->disable_lookup);
-	int rc = eng_.primary_->bind_thread();
+	ComputeBackend *util_be = (eng_.opts_.mode == ExecMode::PrefillAccel)
+					  ? eng_.secondary_.get()
+					  : eng_.primary_.get();
+	int rc = util_be->bind_thread();
 	if (rc != 0) {
-		set_err(err, "score_sequence primary bind_thread failed");
+		set_err(err, "score_sequence backend bind_thread failed");
 		return rc;
 	}
-	ComputeBackend *head = eng_.primary_.get();
+	ComputeBackend *head = util_be;
 	scope::ScopeStepCapture primary_cap;
 	scope::ScopeStepCapture secondary_cap;
 	const bool want_cap = (scope_plan != nullptr && capture_out != nullptr);
-	ScopedBackendScope p_scope(scope_plan ? eng_.primary_.get() : nullptr,
+	ScopedBackendScope p_scope(scope_plan ? util_be : nullptr,
 				   scope_plan,
 				   want_cap ? &primary_cap : nullptr);
 	ScopedBackendScope s_scope((scope_plan && eng_.opts_.mode == ExecMode::LayerSplit)
@@ -5546,12 +5562,13 @@ int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids,
 	case ExecMode::SingleCuda:
 	case ExecMode::Speculative:
 	case ExecMode::PrefillDecode:
+	case ExecMode::PrefillAccel:
 		if (eng_.cfg_.has_ple() && !skip_ple)
-			rc = eng_.primary_->set_ple_tokens_slot(kSlot, ids, p, n);
+			rc = util_be->set_ple_tokens_slot(kSlot, ids, p, n);
 		if (rc == 0)
-			rc = eng_.primary_->embed_tokens(ids, n);
+			rc = util_be->embed_tokens(ids, n);
 		if (rc == 0)
-			rc = eng_.primary_->run_layer_range_slot(0u, eng_.cfg_.n_layers, kSlot, p, n);
+			rc = util_be->run_layer_range_slot(0u, eng_.cfg_.n_layers, kSlot, p, n);
 		break;
 
 	case ExecMode::LayerSplit: {
@@ -5688,9 +5705,12 @@ int DualGpuEngine::ExecState::score_sequence(const std::vector<int32_t> &all_tok
 	out.top_ids.reserve(n_scored);
 	out.top_logprobs.reserve(n_scored);
 
+	ComputeBackend *util_be = (eng_.opts_.mode == ExecMode::PrefillAccel)
+					  ? eng_.secondary_.get()
+					  : eng_.primary_.get();
 	auto reset_slot0 = [&]() {
-		if (eng_.primary_->bind_thread() == 0)
-			eng_.primary_->reset_slot(0u);
+		if (util_be->bind_thread() == 0)
+			util_be->reset_slot(0u);
 		if (dual_kv && eng_.secondary_->bind_thread() == 0)
 			eng_.secondary_->reset_slot(0u);
 	};
@@ -5710,9 +5730,9 @@ int DualGpuEngine::ExecState::score_sequence(const std::vector<int32_t> &all_tok
 			opts.on_progress(p, p + n, feed_len);
 
 		const BatchItem item{0u, p + n - 1u};
-		rc = eng_.primary_->bind_thread();
+		rc = util_be->bind_thread();
 		if (rc == 0)
-			rc = eng_.primary_->reserve_batch_kv_blocks(&item, 1u);
+			rc = util_be->reserve_batch_kv_blocks(&item, 1u);
 		if (rc == 0 && dual_kv) {
 			rc = eng_.secondary_->bind_thread();
 			if (rc == 0)
@@ -5889,8 +5909,13 @@ int DualGpuEngine::ExecState::harvest_hidden_sequence(const std::vector<int32_t>
 	}
 	const uint32_t stride    = std::max<uint32_t>(1u, opts.stride);
 	const uint32_t chunk_cap = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
-	const bool     dual_kv   = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
-	ComputeBackend *head     = dual_kv ? eng_.secondary_.get() : eng_.primary_.get();
+	const bool      dual_kv  = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+	ComputeBackend *util_be  = (eng_.opts_.mode == ExecMode::PrefillAccel)
+					   ? eng_.secondary_.get()
+					   : eng_.primary_.get();
+	ComputeBackend *head     = (dual_kv || eng_.opts_.mode == ExecMode::PrefillAccel)
+					   ? eng_.secondary_.get()
+					   : eng_.primary_.get();
 	const uint32_t d_model   = eng_.cfg_.d_model;
 	const uint32_t rdim      = eng_.cfg_.residual_dim();
 
@@ -5901,8 +5926,8 @@ int DualGpuEngine::ExecState::harvest_hidden_sequence(const std::vector<int32_t>
 	cap_plan.lens_layers = layers;
 
 	auto reset_slot0 = [&]() {
-		if (eng_.primary_->bind_thread() == 0)
-			eng_.primary_->reset_slot(0u);
+		if (util_be->bind_thread() == 0)
+			util_be->reset_slot(0u);
 		if (dual_kv && eng_.secondary_->bind_thread() == 0)
 			eng_.secondary_->reset_slot(0u);
 	};
@@ -5910,9 +5935,9 @@ int DualGpuEngine::ExecState::harvest_hidden_sequence(const std::vector<int32_t>
 
 	auto reserve_up_to = [&](uint32_t end_pos) -> int {
 		const BatchItem item{0u, end_pos};
-		int r = eng_.primary_->bind_thread();
+		int r = util_be->bind_thread();
 		if (r == 0)
-			r = eng_.primary_->reserve_batch_kv_blocks(&item, 1u);
+			r = util_be->reserve_batch_kv_blocks(&item, 1u);
 		if (r == 0 && dual_kv) {
 			r = eng_.secondary_->bind_thread();
 			if (r == 0)
@@ -6053,7 +6078,8 @@ int DualGpuEngine::ExecState::project_hidden_to_logits(const float *d_model_rows
 		set_err(err, "engine has active batch work");
 		return -EBUSY;
 	}
-	ComputeBackend *head = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_)
+	ComputeBackend *head = ((eng_.opts_.mode == ExecMode::LayerSplit ||
+				 eng_.opts_.mode == ExecMode::PrefillAccel) && eng_.secondary_)
 				       ? eng_.secondary_.get()
 				       : eng_.primary_.get();
 	int rc = head->bind_thread();

@@ -1305,6 +1305,36 @@ static void test_qwen35_hybrid_all_modes()
 			fail("qwen35 PrefillDecode expected state_transfer_bytes > 0");
 	}
 
+	/* 3b. PrefillAccel (partial-layer [0, K) remote prefill + BoundaryHidden handoff,
+	 *     covering single-chunk, multi-chunk, wire_f32=false/true, force_staged=true, auto & explicit K) */
+	for (int variant = 0; variant < 3; variant++) {
+		EngineOptions pa = base;
+		pa.mode          = ExecMode::PrefillAccel;
+		pa.prefill_gpu   = (variant == 1) ? peer_gpu : GpuChoice::Cpu;
+		pa.decode_gpu    = (variant == 1) ? GpuChoice::Cpu : peer_gpu;
+		pa.split_layer   = (variant == 0) ? 0u : 2u; /* 0 = auto, 2 = explicit */
+		pa.prefill_chunk = (variant == 0) ? 16u : 3u;
+		pa.wire_f32      = (variant != 1);
+		pa.force_staged  = (variant == 2);
+		pa.pd_min_prompt_tokens = 0u;
+
+		RunStats pa_st;
+		const char *label = (variant == 0) ? "qwen35 PA(autoK,single,f32)"
+				  : (variant == 1) ? "qwen35 PA(rev,chunk,f16)"
+						   : "qwen35 PA(staged,chunk,f32)";
+		run_engine_or_fail(pa, prompt, pa_st, label);
+
+		const float err_pa = max_abs_diff(ref_st.last_logits, pa_st.last_logits);
+		std::printf("[PASS] %s: max_logit_err=%.3e state_bytes=%zu\n",
+			    label, err_pa, pa_st.state_transfer_bytes);
+		if (!tokens_equal(ref_st.generated_ids, pa_st.generated_ids))
+			fail(std::string(label) + " token mismatch");
+		if (err_pa >= 3e-3f)
+			fail(std::string(label) + " logit error: " + std::to_string(err_pa));
+		if (pa_st.state_transfer_bytes == 0u)
+			fail(std::string(label) + " expected state_transfer_bytes > 0");
+	}
+
 	/* 4. Speculative (perturbed drafter forcing DeltaNet rollback) */
 	{
 		EngineOptions sp = base;
@@ -2387,6 +2417,27 @@ static void test_qwen4exp_all_modes()
 			fail("qwen4exp PrefillDecode expected state_transfer_bytes > 0");
 	}
 
+	/* PrefillAccel (Cpu -> peer: partial [0, K) state + 4x mHC BoundaryHidden + PLE on secondary) */
+	{
+		EngineOptions pa = base;
+		pa.mode                 = ExecMode::PrefillAccel;
+		pa.prefill_gpu          = GpuChoice::Cpu;
+		pa.decode_gpu           = peer_gpu;
+		pa.split_layer          = 2u;
+		pa.prefill_chunk        = 4u;
+		pa.wire_f32             = true;
+		pa.pd_min_prompt_tokens = 0u;
+		RunStats pa_st;
+		run_engine_or_fail(pa, prompt, pa_st, "qwen4exp PrefillAccel(Cpu->peer)");
+		const float err_pa = max_abs_diff(ref_st.last_logits, pa_st.last_logits);
+		std::printf("[PASS] qwen4exp PrefillAccel(Cpu->peer): max_logit_err=%.3e state_bytes=%zu\n",
+			    err_pa, pa_st.state_transfer_bytes);
+		if (!tokens_equal(ref_st.generated_ids, pa_st.generated_ids) || err_pa >= 2e-3f)
+			fail("qwen4exp PrefillAccel mismatch: " + std::to_string(err_pa));
+		if (pa_st.state_transfer_bytes == 0u)
+			fail("qwen4exp PrefillAccel expected state_transfer_bytes > 0");
+	}
+
 	/* Zero-Replay Speculative (forced rejection verifying BOTH DeltaNet + PLE dilated-conv rollback!) */
 	{
 		EngineOptions sp = base;
@@ -2801,6 +2852,18 @@ static void test_auto_placement_and_invalidation()
 		const uint32_t sp_pd = resolve_split_layer(g, big_cfg, ms_pd);
 		if (sp_pd != sp_b8)
 			fail("resolve_split_layer PrefillDecode should honor max_batch_size, got " + std::to_string(sp_pd));
+
+		/* resolve_prefill_accel_split_layer: respects budget cap and rejects impossible budget */
+		EngineOptions pa_opt = ms_fwd;
+		pa_opt.mode        = ExecMode::PrefillAccel;
+		pa_opt.split_layer = 0u;
+		const uint32_t k_big   = resolve_prefill_accel_split_layer(g, big_cfg, pa_opt, 100ull * 1024 * 1024 * 1024);
+		const uint32_t k_small = resolve_prefill_accel_split_layer(g, big_cfg, pa_opt, 1024ull * 1024 * 1024);
+		const uint32_t k_zero  = resolve_prefill_accel_split_layer(g, big_cfg, pa_opt, 1024ull);
+		if (!(k_big == big_cfg.n_layers - 1u && k_small > 0u && k_small < k_big && k_zero == 0u)) {
+			fail("resolve_prefill_accel_split_layer scaling mismatch: big=" + std::to_string(k_big) +
+			     " small=" + std::to_string(k_small) + " tiny=" + std::to_string(k_zero));
+		}
 
 		/* Reverse direction (Metal -> Hip): higher batch_size shrinks tail layers on HIP */
 		EngineOptions ms_rev = ms_fwd;

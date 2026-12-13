@@ -4086,6 +4086,20 @@ void test_engine_cpu_topologies()
 			      "prefill-decode streams KDA recurrent state once per layer and DSA latent+indexer rows without V");
 		}
 
+		/* PrefillAccel: partial-layer [0, K) remote prefill + mHC residual_dim() BoundaryHidden handoff */
+		for (int variant = 0; variant < 2; variant++) {
+			EngineOptions o = single;
+			o.mode          = ExecMode::PrefillAccel;
+			o.split_layer   = 2u;
+			o.wire_f32      = (variant == 1);
+			o.prefill_chunk = (variant == 0) ? 64u : 6u;
+			const std::string what = tag + (variant == 0 ? " / prefill-accel" : " / prefill-accel, chunked+f32");
+			RunStats st;
+			if (!engine_run(o, prompt, st, what) || !same_generation(st, ref, 2e-3, what))
+				return;
+			CHECK(st.state_transfer_bytes > 0u, "prefill-accel streams [0, K) state and mHC boundary hidden");
+		}
+
 		/* Native MTP speculation: embedded block, standalone checkpoint, chunked prefill (exercises d_model MTP handoff!) */
 		if (V.cfg.mtp) {
 			for (int variant = 0; variant < 3; variant++) {
@@ -4367,6 +4381,7 @@ void test_engine_embeddings_match_oracle()
 		{"layer-split, chunked prefill", ExecMode::LayerSplit, 6u},
 		{"expert-split", ExecMode::ExpertSplit, 64u},
 		{"prefill-decode", ExecMode::PrefillDecode, 64u},
+		{"prefill-accel", ExecMode::PrefillAccel, 64u},
 		{"native MTP target", ExecMode::Speculative, 64u},
 	};
 	for (const Case &k : cases) {

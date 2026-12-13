@@ -31,6 +31,7 @@ enum class FitExecMode : uint32_t {
 	Speculative   = 4,
 	PrefillDecode = 5,
 	ExpertSplit   = 6,
+	PrefillAccel  = 8, /* reserve 7 for SingleCuda to preserve ExecMode ABI */
 };
 
 enum class FitGpuChoice : uint32_t {

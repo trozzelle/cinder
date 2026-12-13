@@ -346,7 +346,8 @@ Digest16 compute_prefix_namespace(const EngineOptions &opts,
 		 opts.mode == ExecMode::SingleHip) &&
 		primary && !secondary && !draft_store;
 	const bool disagg_full =
-		(opts.mode == ExecMode::PrefillDecode) &&
+		(opts.mode == ExecMode::PrefillDecode ||
+		 opts.mode == ExecMode::PrefillAccel) &&
 		secondary && !draft_store;
 	const ComputeBackend *owner_be = disagg_full ? secondary : primary;
 	/* --fast-prefill KV comes from lossy INT8-activation prefill: keep it out of the shared portable namespace. */
@@ -1339,12 +1340,14 @@ bool store_has_mtp_block(const ModelStore &store, const ModelConfig &cfg)
 
 size_t compute_prefill_decode_slot_stride(const ModelConfig &cfg,
 					  const ComputeBackend *backend,
+					  uint32_t layer_end,
 					  uint32_t context_len)
 {
 	constexpr size_t kMaxFullSlot = 4u * 1024u * 1024u;
 	size_t stride = MACRDNA_METAL_PAGE_SIZE;
+	const uint32_t end = std::min(layer_end, cfg.n_layers);
 
-	for (uint32_t l = 0; l < cfg.n_layers; l++) {
+	for (uint32_t l = 0; l < end; l++) {
 		if (layer_kind_is_recurrent(cfg.layer_kind(l))) {
 			stride = std::max(stride, backend->layer_state_bytes(l, 1u));
 		} else {
@@ -1366,6 +1369,7 @@ static_assert(static_cast<uint32_t>(FitExecMode::LayerSplit)    == static_cast<u
 static_assert(static_cast<uint32_t>(FitExecMode::Speculative)   == static_cast<uint32_t>(ExecMode::Speculative));
 static_assert(static_cast<uint32_t>(FitExecMode::PrefillDecode) == static_cast<uint32_t>(ExecMode::PrefillDecode));
 static_assert(static_cast<uint32_t>(FitExecMode::ExpertSplit)   == static_cast<uint32_t>(ExecMode::ExpertSplit));
+static_assert(static_cast<uint32_t>(FitExecMode::PrefillAccel)  == static_cast<uint32_t>(ExecMode::PrefillAccel));
 static_assert(static_cast<uint32_t>(FitGpuChoice::Cpu)          == static_cast<uint32_t>(GpuChoice::Cpu));
 static_assert(static_cast<uint32_t>(FitGpuChoice::Metal)        == static_cast<uint32_t>(GpuChoice::Metal));
 static_assert(static_cast<uint32_t>(FitGpuChoice::Hip)          == static_cast<uint32_t>(GpuChoice::Hip));
@@ -1425,7 +1429,8 @@ AutoChunkDevice auto_prefill_chunk_device(const EngineOptions &opts)
 	case ExecMode::SingleMetal:
 		return AutoChunkDevice::Metal;
 	case ExecMode::PrefillDecode:
-		/* Only the prefill GPU runs prefill chunks; the decode GPU's scratch follows the batch width. */
+	case ExecMode::PrefillAccel:
+		/* Only the prefill GPU runs remote prefill chunks; the decode GPU owns batched decode. */
 		if (opts.prefill_gpu == GpuChoice::Hip)
 			return AutoChunkDevice::Hip;
 		if (opts.prefill_gpu == GpuChoice::Metal)
@@ -1598,6 +1603,33 @@ uint32_t resolve_split_layer(const ModelStore &store,
 	return std::clamp<uint32_t>(cfg.n_layers - hip_layers, 1u, max_split);
 }
 
+uint32_t resolve_prefill_accel_split_layer(const ModelStore &store,
+					   const ModelConfig &cfg,
+					   const EngineOptions &opts,
+					   uint64_t prefill_budget_bytes)
+{
+	if (cfg.n_layers < 2u)
+		return 0u;
+	if (opts.split_layer > 0u)
+		return (opts.split_layer < cfg.n_layers) ? opts.split_layer : 0u;
+	if (prefill_budget_bytes == 0u)
+		return std::max<uint32_t>(1u, cfg.n_layers / 2u);
+
+	const uint32_t ctx_len  = effective_context_len(cfg, opts);
+	const uint32_t kv_toks  = (opts.kv_pool_tokens > 0u) ? opts.kv_pool_tokens : ctx_len;
+	const EngineOptions sized_opts = with_prefill_chunk(
+		opts, (opts.prefill_chunk > 0u) ? opts.prefill_chunk : kDefaultPrefillChunk);
+
+	for (uint32_t k = cfg.n_layers - 1u; k >= 1u; k--) {
+		MetalSideSpec side = full_model_side(store, cfg, /*n_slots=*/1u, /*hist_slots=*/0u, kv_toks);
+		side.layer_end = k;
+		side.has_head  = false;
+		if (estimate_metal_side_bytes(sized_opts, side) <= prefill_budget_bytes)
+			return k;
+	}
+	return 0u;
+}
+
 uint32_t resolve_hip_experts(const ModelStore &store,
 			     const ModelConfig &cfg,
 			     const EngineOptions &opts)
@@ -1765,6 +1797,7 @@ uint32_t DualGpuEngine::compute_effective_kv_seq_limit() const
 	}
 	if ((opts_.mode == ExecMode::LayerSplit ||
 	     opts_.mode == ExecMode::PrefillDecode ||
+	     opts_.mode == ExecMode::PrefillAccel ||
 	     (opts_.mode == ExecMode::Speculative && opts_.draft_mode == DraftMode::External)) &&
 	    secondary_) {
 		const KvPoolStats ss = secondary_->kv_pool_stats();
@@ -1780,7 +1813,7 @@ uint32_t DualGpuEngine::compute_effective_kv_seq_limit() const
 void DualGpuEngine::refresh_kv_pool_stats()
 {
 	KvPoolStats st{};
-	if (opts_.mode == ExecMode::PrefillDecode) {
+	if (opts_.mode == ExecMode::PrefillDecode || opts_.mode == ExecMode::PrefillAccel) {
 		if (secondary_)
 			st = secondary_->kv_pool_stats();
 	} else if (primary_) {
@@ -1990,7 +2023,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		 (opts_.first_gpu == GpuChoice::Cuda || opts_.second_gpu == GpuChoice::Cuda)) ||
 		(opts_.mode == ExecMode::ExpertSplit &&
 		 (opts_.first_gpu == GpuChoice::Cuda || opts_.second_gpu == GpuChoice::Cuda)) ||
-		(opts_.mode == ExecMode::PrefillDecode &&
+		((opts_.mode == ExecMode::PrefillDecode || opts_.mode == ExecMode::PrefillAccel) &&
 		 (opts_.prefill_gpu == GpuChoice::Cuda || opts_.decode_gpu == GpuChoice::Cuda)) ||
 		(opts_.mode == ExecMode::Speculative &&
 		 (opts_.draft_gpu == GpuChoice::Cuda || opts_.target_gpu == GpuChoice::Cuda));
@@ -2896,7 +2929,170 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		}
 
 		const size_t slot_stride = compute_prefill_decode_slot_stride(
-			cfg_, primary_.get(), opts_.context_len);
+			cfg_, primary_.get(), cfg_.n_layers, opts_.context_len);
+		const uint32_t slot_count = 4u;
+		rc = alloc_shared_arena(slot_stride * slot_count, slot_count, slot_stride, err);
+		if (rc != 0) {
+			shutdown();
+			return rc;
+		}
+		prefill_decode_slot_stride_ = slot_stride;
+		break;
+	}
+
+	case ExecMode::PrefillAccel: {
+		if (cfg_.n_layers < 2u) {
+			set_err(err, "prefill-accel requires a model with at least 2 layers");
+			shutdown();
+			return -EINVAL;
+		}
+		if (opts_.split_layer >= cfg_.n_layers) {
+			set_err(err, "prefill-accel requires --split-layer < n_layers; use --mode prefill-decode "
+				     "when all layers fit on the prefill GPU");
+			shutdown();
+			return -EINVAL;
+		}
+		primary_   = make_backend(opts_.prefill_gpu, err);
+		secondary_ = make_backend(opts_.decode_gpu, err);
+		if (!primary_ || !secondary_) {
+			shutdown();
+			return -EIO;
+		}
+		/* Partial-layer prefill producer loads [0, K) without lm_head: skip HeadScreen upload. */
+		primary_->set_head_screen_mode(HeadScreenMode::Off);
+
+		resolve_auto_hip_budget(opts_, std::max(hip_total_vram_bytes(opts_.prefill_gpu, primary_.get()),
+							hip_total_vram_bytes(opts_.decode_gpu, secondary_.get())));
+		const bool pri_discrete = (opts_.prefill_gpu == GpuChoice::Hip || opts_.prefill_gpu == GpuChoice::Cuda);
+		const bool sec_discrete = (opts_.decode_gpu == GpuChoice::Hip || opts_.decode_gpu == GpuChoice::Cuda);
+		const uint32_t sec_pool_tokens = clamp_kv_pool_to_buffer_limit(
+			cfg_, opts_,
+			(opts_.kv_pool_tokens > 0u)
+				? opts_.kv_pool_tokens
+				: resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
+							      sec_discrete, 0u, cfg_.n_layers, true, true),
+			opts_.decode_gpu == GpuChoice::Metal ? secondary_->max_buffer_length() : 0u);
+		const MetalSideSpec dec_side = full_model_side(*store_, cfg_, effective_slots_, 0u, sec_pool_tokens);
+		const uint64_t initial_dec_bytes = estimate_metal_side_bytes(
+			with_prefill_chunk(opts_, std::max(effective_slots_, opts_.prefill_chunk)), dec_side);
+
+		uint64_t prefill_budget_bytes = 0u;
+		if (opts_.prefill_gpu == GpuChoice::Hip) {
+			prefill_budget_bytes = static_cast<uint64_t>(resolve_hip_budget_bytes(opts_));
+		} else if (opts_.prefill_gpu == GpuChoice::Metal) {
+			const uint64_t mb = metal_budget_bytes_for(opts_, GpuChoice::Metal, primary_.get());
+			if (mb > 0u) {
+				if (opts_.decode_gpu == GpuChoice::Metal) {
+					if (initial_dec_bytes >= mb) {
+						rc = check_metal_working_set_preflight(
+							initial_dec_bytes, mb, opts_.mode, opts_.split_layer,
+							opts_.expert_ratio, err);
+						shutdown();
+						return rc != 0 ? rc : -ENOMEM;
+					}
+					prefill_budget_bytes = mb - initial_dec_bytes;
+				} else {
+					prefill_budget_bytes = mb;
+				}
+			}
+		}
+
+		resolved_split_layer_ = resolve_prefill_accel_split_layer(
+			*store_, cfg_, opts_, prefill_budget_bytes);
+		if (resolved_split_layer_ == 0u || resolved_split_layer_ >= cfg_.n_layers) {
+			set_err(err, "prefill-accel: layer 0 does not fit within the prefill GPU VRAM budget");
+			shutdown();
+			return -ENOMEM;
+		}
+
+		const uint32_t pri_pool_tokens = clamp_kv_pool_to_buffer_limit(
+			cfg_, opts_,
+			(opts_.kv_pool_tokens > 0u)
+				? opts_.kv_pool_tokens
+				: resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, /*n_slots=*/1u,
+							      pri_discrete, 0u, resolved_split_layer_,
+							      /*has_embed=*/true, /*has_head=*/false),
+			opts_.prefill_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
+
+		if (auto_chunk) {
+			opts_.prefill_chunk = resolve_auto_prefill_chunk(
+				auto_prefill_chunk_device(opts_), *store_, cfg_, opts_, /*effective_slots=*/1u,
+				pri_pool_tokens,
+				metal_budget_bytes_for(opts_, opts_.prefill_gpu, primary_.get()),
+				opts_.decode_gpu == GpuChoice::Metal ? initial_dec_bytes : 0u);
+			opts_.prefill_chunk = clamp_auto_prefill_chunk(
+				opts_.prefill_chunk, primary_->max_grouped_moe_prefill_tokens());
+		}
+		/* Keep BoundaryHidden ring payloads within 16 MiB per slot (64 MiB 4-slot DART arena). */
+		constexpr size_t kMaxPrefillAccelSlot = 16u * 1024u * 1024u;
+		const size_t h_elem_bytes = opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
+		const size_t h_tok_bytes  = static_cast<size_t>(cfg_.residual_dim()) * h_elem_bytes;
+		if (h_tok_bytes > 0u) {
+			const uint32_t max_chunk = std::max<uint32_t>(
+				1u, static_cast<uint32_t>(kMaxPrefillAccelSlot / h_tok_bytes));
+			if (opts_.prefill_chunk > max_chunk)
+				opts_.prefill_chunk = max_chunk;
+		}
+
+		MetalSideSpec pri_side = full_model_side(*store_, cfg_, /*n_slots=*/1u, 0u, pri_pool_tokens);
+		pri_side.layer_end = resolved_split_layer_;
+		pri_side.has_head  = false;
+		const uint64_t decode_side_bytes = estimate_metal_side_bytes(
+			with_prefill_chunk(opts_, std::max(effective_slots_, opts_.prefill_chunk)), dec_side);
+
+		uint64_t metal_estimate = 0u;
+		uint64_t metal_budget   = 0u;
+		if (opts_.prefill_gpu == GpuChoice::Metal) {
+			metal_estimate += estimate_metal_side_bytes(opts_, pri_side);
+			metal_budget = std::max(metal_budget, metal_budget_bytes_for(opts_, opts_.prefill_gpu, primary_.get()));
+		}
+		if (opts_.decode_gpu == GpuChoice::Metal) {
+			metal_estimate += decode_side_bytes;
+			metal_budget = std::max(metal_budget, metal_budget_bytes_for(opts_, opts_.decode_gpu, secondary_.get()));
+		}
+		rc = check_metal_working_set_preflight(metal_estimate, metal_budget, opts_.mode,
+						       resolved_split_layer_, opts_.expert_ratio, err);
+		if (rc != 0) {
+			shutdown();
+			return rc;
+		}
+
+		rc = primary_->load_model(*store_, cfg_, 0u, resolved_split_layer_,
+					  /*load_embed=*/true, /*load_head=*/false);
+		if (rc != 0) {
+			set_err(err, "prefill-accel primary load_model failed (" + std::to_string(rc) + ")");
+			shutdown();
+			return rc;
+		}
+		rc = secondary_->load_model(*store_, cfg_, 0u, cfg_.n_layers,
+					    /*load_embed=*/true, /*load_head=*/true);
+		if (rc != 0) {
+			set_err(err, "prefill-accel secondary load_model failed (" + std::to_string(rc) + ")");
+			shutdown();
+			return rc;
+		}
+
+		const KvPoolConfig pri_kv_cfg{opts_.context_len, /*max_slots=*/1u, pri_pool_tokens,
+					      opts_.kv_type_k, opts_.kv_type_v,
+					      opts_.state_format, opts_.resolved_cached_state_format()};
+		const KvPoolConfig sec_kv_cfg{opts_.context_len, effective_slots_, sec_pool_tokens,
+					      opts_.kv_type_k, opts_.kv_type_v,
+					      opts_.state_format, opts_.resolved_cached_state_format()};
+		rc = primary_->alloc_state_paged(pri_kv_cfg);
+		if (rc == 0)
+			rc = secondary_->alloc_state_paged(sec_kv_cfg);
+		if (rc != 0) {
+			set_err(err, "prefill-accel alloc_state_paged failed (" + std::to_string(rc) + ")");
+			shutdown();
+			return rc;
+		}
+
+		const size_t state_stride  = compute_prefill_decode_slot_stride(
+			cfg_, primary_.get(), resolved_split_layer_, opts_.context_len);
+		const size_t hidden_stride = static_cast<size_t>(opts_.prefill_chunk) * h_tok_bytes;
+		const size_t slot_stride   = align_up(
+			std::max({state_stride, hidden_stride, static_cast<size_t>(MACRDNA_METAL_PAGE_SIZE)}),
+			MACRDNA_METAL_PAGE_SIZE);
 		const uint32_t slot_count = 4u;
 		rc = alloc_shared_arena(slot_stride * slot_count, slot_count, slot_stride, err);
 		if (rc != 0) {

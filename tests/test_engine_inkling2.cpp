@@ -664,7 +664,7 @@ void test_rejections()
 	CHECK(be->final_norm_and_lm_head(1u, true, dummy_logits.data()) == -ENOTSUP,
 	      "lm_head without load_head is rejected");
 
-	for (ExecMode bad_mode : {ExecMode::Speculative, ExecMode::PrefillDecode}) {
+	for (ExecMode bad_mode : {ExecMode::Speculative, ExecMode::PrefillDecode, ExecMode::PrefillAccel}) {
 		EngineOptions opts{};
 		opts.model_path       = p;
 		opts.draft_model_path = p;
@@ -672,7 +672,7 @@ void test_rejections()
 		opts.context_len      = 32u;
 		DualGpuEngine eng;
 		CHECK(eng.init(opts, &err) == -ENOTSUP,
-		      "speculative and prefill-decode remain gated for inkling2_loop");
+		      "speculative, prefill-decode, and prefill-accel remain gated for inkling2_loop");
 	}
 
 	const std::string q = tmp_path("rej_missing");

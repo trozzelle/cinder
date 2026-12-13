@@ -2,7 +2,7 @@
  * Cinder Stage 2b.1 / 2b.2: engine/scheduler.h
  *
  * DualGpuEngine orchestrating all 6 execution modes (single-metal, single-hip,
- * layer-split, expert-split, speculative [external & native MTP], prefill-decode)
+ * layer-split, expert-split, speculative [external & native MTP], prefill-decode, prefill-accel)
  * plus single-cpu reference over ComputeBackend + Stage 2a libmacrdna_metal /
  * macrdna_metal_ring.
  */
@@ -67,6 +67,7 @@ enum class ExecMode : uint32_t {
 	PrefillDecode = 5,
 	ExpertSplit   = 6, /* Stage 2b.2 heterogeneous MoE expert-split */
 	SingleCuda    = 7,
+	PrefillAccel  = 8, /* Partial-layer disaggregated prefill accelerator */
 };
 
 inline const char *exec_mode_name(ExecMode m)
@@ -80,6 +81,7 @@ inline const char *exec_mode_name(ExecMode m)
 	case ExecMode::Speculative:   return "speculative";
 	case ExecMode::PrefillDecode: return "prefill-decode";
 	case ExecMode::SingleCuda:    return "single-cuda";
+	case ExecMode::PrefillAccel:  return "prefill-accel";
 	}
 	return "unknown";
 }
@@ -429,6 +431,10 @@ uint32_t        clamp_auto_prefill_chunk(uint32_t chunk, uint32_t backend_cap_to
 uint32_t resolve_split_layer(const ModelStore &store,
 			     const ModelConfig &cfg,
 			     const EngineOptions &opts);
+uint32_t resolve_prefill_accel_split_layer(const ModelStore &store,
+					   const ModelConfig &cfg,
+					   const EngineOptions &opts,
+					   uint64_t prefill_budget_bytes);
 uint32_t resolve_hip_experts(const ModelStore &store,
 			     const ModelConfig &cfg,
 			     const EngineOptions &opts);
