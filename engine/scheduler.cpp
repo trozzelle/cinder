@@ -1753,6 +1753,13 @@ void DualGpuEngine::shutdown()
 	}
 	secondary_.reset();
 	primary_.reset();
+	if (vision_backend_) {
+		vision_backend_->unload();
+		vision_backend_.reset();
+	}
+	vision_embed_cache_.reset();
+	vision_cfg_ = VisionConfig{};
+	vision_model_fp_.fill(0u);
 	if (mctx_) {
 		macrdna_metal_ctx_destroy(mctx_);
 		mctx_ = nullptr;
@@ -1785,6 +1792,21 @@ void DualGpuEngine::shutdown()
 		std::lock_guard<std::mutex> lk(jlens_mu_);
 		active_jlens_.reset();
 	}
+}
+
+std::string DualGpuEngine::vision_device_name() const
+{
+	return vision_backend_ ? vision_backend_->device_name() : std::string();
+}
+
+size_t DualGpuEngine::vision_memory_bytes() const
+{
+	return vision_backend_ ? vision_backend_->memory_bytes() : 0u;
+}
+
+VisionEmbedCacheStats DualGpuEngine::vision_embed_cache_stats() const
+{
+	return vision_embed_cache_ ? vision_embed_cache_->stats() : VisionEmbedCacheStats{};
 }
 
 PrefixCacheStats DualGpuEngine::prefix_cache_stats() const
@@ -2099,6 +2121,106 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		set_err(err, "cached recurrent state format (q8_0) requires recurrent state element count % 32 == 0");
 		shutdown();
 		return -EINVAL;
+	}
+
+	if (opts_.vision_gpu != VisionGpuChoice::Disabled) {
+		std::unique_ptr<ModelStore> mmproj_store;
+		const ModelStore *vstore = nullptr;
+		std::string verr;
+		if (!opts_.mmproj_path.empty()) {
+			rc = open_model_store(opts_.mmproj_path, mmproj_store, &verr);
+			if (rc != 0 || !mmproj_store) {
+				set_err(err, "failed to open mmproj '" + opts_.mmproj_path + "': " + verr);
+				shutdown();
+				return rc != 0 ? rc : -EIO;
+			}
+			if (!mmproj_store->has_vision_weights()) {
+				set_err(err, "mmproj '" + opts_.mmproj_path + "' contains no vision weights");
+				shutdown();
+				return -EINVAL;
+			}
+			vstore = mmproj_store.get();
+		} else if (store_->has_vision_weights()) {
+			vstore = store_.get();
+		}
+
+		if (vstore) {
+			vision_cfg_ = VisionConfig{};
+			rc = vstore->parse_vision_config(vision_cfg_, &verr);
+			if (rc != 0) {
+				set_err(err, "failed to parse vision config: " + verr);
+				shutdown();
+				return rc;
+			}
+			if (!vision_cfg_.valid()) {
+				set_err(err, "invalid vision config (arch/dimensions)");
+				shutdown();
+				return -EINVAL;
+			}
+			if (vision_cfg_.out_hidden_size != cfg_.d_model) {
+				set_err(err, "vision out_hidden_size (" + std::to_string(vision_cfg_.out_hidden_size) +
+						     ") != text d_model (" + std::to_string(cfg_.d_model) + ")");
+				shutdown();
+				return -EINVAL;
+			}
+
+			VisionGpuChoice vchoice = opts_.vision_gpu;
+			if (vchoice == VisionGpuChoice::Auto) {
+				/* Metal-pinned default for every GPU mode (keeps R9700 VRAM free); Cpu when metal is unavailable. */
+				if (opts_.mode == ExecMode::SingleCpu) {
+					vchoice = VisionGpuChoice::Cpu;
+				} else {
+					vision_backend_ = create_metal_vision_backend();
+					vchoice = vision_backend_ ? VisionGpuChoice::Metal : VisionGpuChoice::Cpu;
+				}
+			}
+			if (!vision_backend_) {
+				switch (vchoice) {
+				case VisionGpuChoice::Metal: vision_backend_ = create_metal_vision_backend(); break;
+				case VisionGpuChoice::Hip:   vision_backend_ = create_hip_vision_backend(); break;
+				case VisionGpuChoice::Cpu:   vision_backend_ = create_cpu_vision_backend(); break;
+				default: break;
+				}
+			}
+			if (!vision_backend_) {
+				set_err(err, std::string("vision backend '") + vision_gpu_name(vchoice) + "' is unavailable");
+				shutdown();
+				return -ENODEV;
+			}
+			rc = vision_backend_->load(*vstore, vision_cfg_, &verr);
+			if (rc != 0) {
+				set_err(err, "vision backend load failed: " + verr);
+				shutdown();
+				return rc;
+			}
+
+			/* Deterministic model fingerprint: vision weights content + every shape-affecting config field. */
+			const Digest32 vfp = compute_store_fingerprint(*vstore, nullptr, nullptr);
+			std::vector<uint8_t> fb;
+			append_str(fb, "cinder:vision-fp:v1");
+			fb.insert(fb.end(), vfp.begin(), vfp.end());
+			const uint32_t fields[] = {
+				static_cast<uint32_t>(vision_cfg_.arch), vision_cfg_.depth, vision_cfg_.hidden_size,
+				vision_cfg_.intermediate_size, vision_cfg_.out_hidden_size, vision_cfg_.num_heads,
+				vision_cfg_.patch_size, vision_cfg_.temporal_patch_size, vision_cfg_.spatial_merge_size,
+				vision_cfg_.num_position_embeddings, vision_cfg_.image_size, vision_cfg_.mm_tokens_per_image,
+				static_cast<uint32_t>(vision_cfg_.deepstack_visual_indexes.size()),
+			};
+			const auto *fbytes = reinterpret_cast<const uint8_t *>(fields);
+			fb.insert(fb.end(), fbytes, fbytes + sizeof(fields));
+			for (uint32_t di : vision_cfg_.deepstack_visual_indexes) {
+				const auto *d = reinterpret_cast<const uint8_t *>(&di);
+				fb.insert(fb.end(), d, d + sizeof(di));
+			}
+			const uint64_t px[2] = {vision_cfg_.min_pixels, vision_cfg_.max_pixels};
+			const auto *pxb = reinterpret_cast<const uint8_t *>(px);
+			fb.insert(fb.end(), pxb, pxb + sizeof(px));
+			const Digest16 mfp = sha256_prefix16(fb.data(), fb.size());
+			std::copy(mfp.begin(), mfp.end(), vision_model_fp_.begin());
+
+			vision_embed_cache_ = std::make_unique<VisionEmbedCache>(opts_.vision_cache_mb * 1024u * 1024u);
+		}
+		/* mmproj_store (if any) is released here; the backend owns its materialized weights. */
 	}
 
 	fit_reason_.clear();

@@ -10,6 +10,7 @@
 
 #include "scheduler.h"
 #include "prefix_cache.h"
+#include "prefix_disk_store.h"
 #include "reasoning_parser.h"
 #include "sampling.h"
 #include "scope_lens.h"
@@ -875,6 +876,95 @@ int prefill_chunks_slot0(ComputeBackend *backend,
 	return 0;
 }
 
+/* Prefix-cache / paged-KV hash keys: collision-free multimodal keys when present, else the prompt itself (zero copy). */
+inline const std::vector<int32_t> &prefix_keys(const GenerateRequest &req)
+{
+	return (!req.prefix_key_ids.empty() && req.prefix_key_ids.size() == req.prompt_ids.size())
+		       ? req.prefix_key_ids
+		       : req.prompt_ids;
+}
+
+/*
+ * Stage the multimodal inputs of prompt rows [p, p + n) on `be`: visual embedding rows (inject == true, call after
+ * embed_tokens()), DeepStack residuals for layers in [layer_begin, layer_end), and explicit 3D MRoPE coordinates.
+ * Backends clear all of it once the next run_layer_range_slot() consumes it.
+ */
+int vision_stage_chunk(ComputeBackend *be,
+		       const PreparedVision &pv,
+		       uint32_t p,
+		       uint32_t n,
+		       bool inject,
+		       uint32_t layer_begin = 0u,
+		       uint32_t layer_end = UINT32_MAX)
+{
+	if (!be || n == 0u)
+		return -EINVAL;
+	const size_t d = pv.d_model;
+	std::vector<uint32_t> rows;
+	std::vector<float>    emb;
+	/* (span index, embedding index) for every visual row inside this chunk, in span order. */
+	std::vector<std::pair<uint32_t, uint32_t>> srcs;
+	for (uint32_t si = 0u; si < pv.spans.size(); si++) {
+		const VisionImageSpan &sp = pv.spans[si];
+		const VisionOutput &o = *pv.outputs[si];
+		for (uint32_t k = 0u; k < o.n_tokens; k++) {
+			const uint32_t row = sp.explicit_token_offsets.empty() ? sp.token_offset + k
+									      : sp.explicit_token_offsets[k];
+			if (row < p || row >= p + n)
+				continue;
+			rows.push_back(row - p);
+			srcs.emplace_back(si, k);
+		}
+	}
+	if (!rows.empty()) {
+		const uint32_t nrows = static_cast<uint32_t>(rows.size());
+		if (inject) {
+			emb.resize(static_cast<size_t>(nrows) * d);
+			for (uint32_t i = 0u; i < nrows; i++) {
+				const VisionOutput &o = *pv.outputs[srcs[i].first];
+				std::memcpy(emb.data() + static_cast<size_t>(i) * d,
+					    o.embeddings.data() + static_cast<size_t>(srcs[i].second) * d,
+					    d * sizeof(float));
+			}
+			int rc = be->inject_token_embeddings(n, rows.data(), emb.data(), nrows);
+			if (rc != 0)
+				return rc;
+		}
+		/* DeepStack: one residual buffer per target layer, zero rows where a span lacks that layer. */
+		std::vector<uint32_t> layers;
+		for (const auto &o : pv.outputs) {
+			for (const auto &ds : o->deepstack) {
+				if (ds.first >= layer_begin && ds.first < layer_end &&
+				    std::find(layers.begin(), layers.end(), ds.first) == layers.end())
+					layers.push_back(ds.first);
+			}
+		}
+		for (uint32_t layer : layers) {
+			emb.assign(static_cast<size_t>(nrows) * d, 0.0f);
+			for (uint32_t i = 0u; i < nrows; i++) {
+				const VisionOutput &o = *pv.outputs[srcs[i].first];
+				for (const auto &ds : o.deepstack) {
+					if (ds.first != layer)
+						continue;
+					std::memcpy(emb.data() + static_cast<size_t>(i) * d,
+						    ds.second.data() + static_cast<size_t>(srcs[i].second) * d,
+						    d * sizeof(float));
+					break;
+				}
+			}
+			int rc = be->set_deepstack_embeddings(layer, n, rows.data(), emb.data(), nrows);
+			if (rc != 0)
+				return rc;
+		}
+	}
+	if (!pv.mrope_pos_3d.empty()) {
+		int rc = be->set_mrope_positions(pv.mrope_pos_3d.data() + static_cast<size_t>(p) * 3u, n);
+		if (rc != 0)
+			return rc;
+	}
+	return 0;
+}
+
 } /* anonymous namespace */
 
 enum class SlotState : uint8_t {
@@ -973,6 +1063,8 @@ struct DualGpuEngine::ExecState {
 		uint32_t compact_topk = 0u;
 		uint32_t ring_dir = 0u;
 		std::vector<int32_t> prompt_ids;
+		std::vector<int32_t> key_ids; /* collision-free multimodal KV/prefix keys; empty for text-only */
+		std::shared_ptr<const PreparedVision> vision;
 		std::vector<PdTransferPacket> packets;
 		std::vector<std::pair<size_t, size_t>> layer_pkt_range;
 		std::vector<PdChunkPlan> chunk_plans;
@@ -1008,6 +1100,8 @@ struct DualGpuEngine::ExecState {
 			compact_topk = 0u;
 			ring_dir = 0u;
 			prompt_ids.clear();
+			key_ids.clear();
+			vision.reset();
 			packets.clear();
 			layer_pkt_range.clear();
 			chunk_plans.clear();
@@ -1125,6 +1219,7 @@ struct DualGpuEngine::ExecState {
 	int run_spec_ext_solo_prefill(SlotCtx &slot, uint32_t p, uint32_t target_end,
 				      bool compute_logits, bool &cancelled_out, std::string *err);
 	int run_prefill_chunk(SlotCtx &slot, bool has_external_waiters, std::string *err);
+	void apply_slot_mrope_delta(const SlotCtx &slot);
 	int run_decode_batch(const std::vector<uint32_t> &dec_slots, std::string *err);
 	int commit_speculative_round_state(SlotCtx &slot,
 					   const std::vector<int32_t> &verify_tokens,
@@ -1468,14 +1563,22 @@ void DualGpuEngine::ExecState::pd_worker_run_job()
 		if (rc == 0)
 			rc = eng_.primary_->embed_tokens(job.prompt_ids.data() + job.start_pos,
 			                                 suffix_len);
+		if (rc == 0 && job.vision)
+			rc = vision_stage_chunk(eng_.primary_.get(), *job.vision, job.start_pos,
+			                        suffix_len, /*inject=*/true, 0u, 1u);
 
 		for (uint32_t l = 0u; rc == 0 && l < job.k_layers; l++) {
 			if (cancelled_now()) {
 				rc = -ECANCELED;
 				break;
 			}
-			rc = eng_.primary_->run_layer_range_slot(l, l + 1u, 0u, job.start_pos,
-			                                         suffix_len);
+			/* Staged multimodal inputs are consumed by every run_layer_range_slot() call: restage per layer. */
+			if (job.vision && l > 0u)
+				rc = vision_stage_chunk(eng_.primary_.get(), *job.vision, job.start_pos,
+				                        suffix_len, /*inject=*/false, l, l + 1u);
+			if (rc == 0)
+				rc = eng_.primary_->run_layer_range_slot(l, l + 1u, 0u, job.start_pos,
+				                                         suffix_len);
 			if (rc == 0)
 				rc = eng_.primary_->sync();
 			if (rc != 0)
@@ -1510,6 +1613,9 @@ void DualGpuEngine::ExecState::pd_worker_run_job()
 			if (rc == 0)
 				rc = eng_.primary_->embed_tokens(
 					job.prompt_ids.data() + cp.pos_start, cp.n_tokens);
+			if (rc == 0 && job.vision)
+				rc = vision_stage_chunk(eng_.primary_.get(), *job.vision, cp.pos_start,
+				                        cp.n_tokens, /*inject=*/true, 0u, job.k_layers);
 			if (rc == 0)
 				rc = eng_.primary_->run_layer_range_slot(0u, job.k_layers, 0u,
 				                                         cp.pos_start, cp.n_tokens);
@@ -1536,8 +1642,9 @@ void DualGpuEngine::ExecState::pd_worker_run_job()
 
 	if (rc == 0 && !cancelled_now()) {
 		if (!job.isolate_prefix && eng_.primary_->kv_pool_stats().total_blocks > 0u) {
-			(void)eng_.primary_->commit_full_kv_blocks(0u, job.prompt_ids.data(),
-			                                           job.start_pos, suffix_len);
+			(void)eng_.primary_->commit_full_kv_blocks(
+				0u, job.vision ? job.key_ids.data() : job.prompt_ids.data(),
+				job.start_pos, suffix_len);
 		}
 	} else {
 		(void)eng_.primary_->sync();
@@ -1616,6 +1723,11 @@ int DualGpuEngine::ExecState::launch_pd_remote_prefill(SlotCtx &slot, uint32_t k
 	                       ? MACRDNA_METAL_DIR_METAL_TO_R9700
 	                       : MACRDNA_METAL_DIR_R9700_TO_METAL;
 	job.prompt_ids = prompt_ids;
+	if (slot.item.vision) {
+		job.key_ids = prefix_keys(slot.item.req);
+		job.vision  = slot.item.vision;
+	}
+	apply_slot_mrope_delta(slot);
 
 	auto append_kv_layer_packets = [&](uint32_t l, uint32_t pos0, uint32_t ntoks) -> int {
 		const size_t per_tok = eng_.primary_->layer_state_bytes(l, 1u);
@@ -1843,6 +1955,11 @@ int DualGpuEngine::ExecState::drain_pd_ring(bool has_decoding_slots, std::string
 					irc = eng_.secondary_->set_ple_tokens_slot(
 						job.slot_id, job.prompt_ids.data() + pkt.pos_start,
 						pkt.pos_start, pkt.n_tokens);
+				if (irc == 0 && job.vision)
+					irc = vision_stage_chunk(eng_.secondary_.get(), *job.vision,
+					                         pkt.pos_start, pkt.n_tokens,
+					                         /*inject=*/false, job.k_layers,
+					                         eng_.cfg_.n_layers);
 				if (irc == 0)
 					irc = eng_.secondary_->run_layer_range_slot(
 						job.k_layers, eng_.cfg_.n_layers, job.slot_id,
@@ -1905,8 +2022,9 @@ int DualGpuEngine::ExecState::drain_pd_ring(bool has_decoding_slots, std::string
 			                         false);
 	}
 
-	slot.processed.insert(slot.processed.end(), slot.item.req.prompt_ids.begin() + start_pos,
-	                      slot.item.req.prompt_ids.begin() + target_end);
+	const auto &pd_keys = prefix_keys(slot.item.req);
+	slot.processed.insert(slot.processed.end(), pd_keys.begin() + start_pos,
+	                      pd_keys.begin() + target_end);
 	slot.prompt_pos = target_end;
 	slot.pos = target_end;
 	feed_copy_history(slot, slot.item.req.prompt_ids.data() + start_pos, suffix_len);
@@ -2627,7 +2745,7 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 	if (!owner)
 		return 0u;
 
-	const auto &prompt_ids = slot.item.req.prompt_ids;
+	const auto &prompt_ids = prefix_keys(slot.item.req);
 	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
 	const bool is_mtp_spec = (solo_spec && eng_.opts_.draft_mode == DraftMode::Mtp);
 	/* With draft_gpu == target_gpu the MTP rows and the boundary hidden state live in the primary snapshot. */
@@ -3227,7 +3345,7 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 					uint32_t shared_blks = 0u;
 					if (!is_hybrid && !isolate_kv && prompt_len > kKvBlockSize) {
 						shared_blks = count_shared_prefix_blocks(
-							front_req.prompt_ids.data(), prompt_len - 1u);
+							prefix_keys(front_req).data(), prompt_len - 1u);
 					}
 					const uint32_t unshared_blks =
 						(prompt_blks > shared_blks) ? (prompt_blks - shared_blks) : 0u;
@@ -3336,7 +3454,7 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 		const bool solo_spec = (eng_.opts_.mode == ExecMode::Speculative &&
 					free_sid == 0u && prior_active == 0u &&
 					remaining_after == 0u && !has_external_waiters &&
-					!needs_exact_decode);
+					!needs_exact_decode && !item.vision);
 
 		auto &slot = *slots_[free_sid];
 		slot.clear();
@@ -3386,8 +3504,8 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 		slot.prompt_pos = cached_len;
 		slot.pos        = cached_len;
 		if (cached_len > 0u) {
-			slot.processed.assign(slot.item.req.prompt_ids.begin(),
-					      slot.item.req.prompt_ids.begin() + cached_len);
+			const auto &keys = prefix_keys(slot.item.req);
+			slot.processed.assign(keys.begin(), keys.begin() + cached_len);
 		}
 		if (solo_spec && eng_.opts_.draft_mode == DraftMode::DFlash2)
 			arm_dflash2_taps(slot);
@@ -3737,7 +3855,7 @@ int DualGpuEngine::ExecState::prepare_primary_prefix_from_secondary(SlotCtx &slo
 	if (cached_len == 0u)
 		return 0;
 
-	const auto &prompt_ids = slot.item.req.prompt_ids;
+	const auto &prompt_ids = prefix_keys(slot.item.req);
 	const bool is_hybrid = is_slot_hybrid(/*solo_spec=*/false);
 	const bool isolate =
 		(slot.item.req.scope_plan && slot.item.req.scope_plan->isolates_prefix_cache());
@@ -4105,6 +4223,24 @@ int DualGpuEngine::ExecState::run_spec_ext_solo_prefill(SlotCtx &slot,
 	return 0;
 }
 
+/*
+ * Scalar MRoPE decode offset of this request on every backend that may decode it (restored prefix snapshots carry the
+ * delta of the request that produced them). Text-only requests on MRoPE models only clear a stale non-zero delta;
+ * models without MRoPE never reach any backend call.
+ */
+void DualGpuEngine::ExecState::apply_slot_mrope_delta(const SlotCtx &slot)
+{
+	if (!eng_.cfg_.has_mrope())
+		return;
+	const int32_t delta = slot.item.vision ? slot.item.vision->mrope_delta : 0;
+	for (ComputeBackend *be : {eng_.primary_.get(), eng_.secondary_.get()}) {
+		if (!be)
+			continue;
+		if (delta != 0 || be->slot_mrope_delta(slot.id) != 0)
+			be->set_slot_mrope_delta(slot.id, delta);
+	}
+}
+
 int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 						bool has_external_waiters,
 						std::string *err)
@@ -4124,7 +4260,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			slot.stats.prefill_tokens_computed = prompt_len - late_cached;
 			slot.prompt_pos = late_cached;
 			slot.pos        = late_cached;
-			slot.processed.assign(prompt_ids.begin(), prompt_ids.begin() + late_cached);
+			const auto &keys = prefix_keys(slot.item.req);
+			slot.processed.assign(keys.begin(), keys.begin() + late_cached);
 			feed_copy_history(slot, slot.processed.data(), slot.processed.size());
 			if (slot.ckpt_target <= late_cached)
 				slot.ckpt_target = 0u;
@@ -4132,6 +4269,9 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 				slot.item.on_prefill_progress(late_cached, prompt_len, late_cached);
 		}
 	}
+
+	apply_slot_mrope_delta(slot);
+	const PreparedVision *pv = slot.item.vision.get();
 
 	const uint32_t target_end = (!slot.checkpoint_saved && slot.ckpt_target > slot.prompt_pos)
 					    ? slot.ckpt_target
@@ -4160,12 +4300,12 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 				      eng_.inkling2_segments_[1].owner_gpu == 1u);
 	const bool use_ls_solo_pipe = (eng_.opts_.mode == ExecMode::LayerSplit &&
 				       ls_two_segments &&
-				       solo_uncontended &&
+				       solo_uncontended && !pv &&
 				       (target_end - p) > chunk_cap);
 	const bool use_spec_ext_solo = (eng_.opts_.mode == ExecMode::Speculative &&
 					is_external && slot.speculative_eligible &&
 					slot.id == 0u && eng_.secondary_ != nullptr &&
-					solo_uncontended);
+					solo_uncontended && !pv);
 	const uint32_t local_chunk_cap =
 		use_pd_local ? std::min(chunk_cap, kDefaultPrefillChunk) : chunk_cap;
 	const uint32_t n = (use_ls_solo_pipe || use_spec_ext_solo)
@@ -4219,6 +4359,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 					slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
 				rc = eng_.secondary_->embed_tokens(prompt_ids.data() + p, n);
+			if (rc == 0 && pv)
+				rc = vision_stage_chunk(eng_.secondary_.get(), *pv, p, n, /*inject=*/true);
 			if (rc == 0)
 				rc = eng_.secondary_->run_layer_range_slot(0u, eng_.cfg_.n_layers,
 				                                           slot.id, p, n);
@@ -4252,6 +4394,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
 				rc = eng_.primary_->embed_tokens(prompt_ids.data() + p, n);
+			if (rc == 0 && pv)
+				rc = vision_stage_chunk(eng_.primary_.get(), *pv, p, n, /*inject=*/true);
 			if (rc == 0)
 				rc = eng_.primary_->run_layer_range_slot(0u, eng_.cfg_.n_layers, slot.id, p, n);
 			if (rc == 0 && is_last_chunk)
@@ -4276,6 +4420,9 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
 				rc = eng_.primary_->embed_tokens(prompt_ids.data() + p, n);
+			if (rc == 0 && pv)
+				rc = vision_stage_chunk(eng_.primary_.get(), *pv, p, n, /*inject=*/true,
+							0u, eng_.resolved_split_layer_);
 			if (rc == 0)
 				rc = eng_.primary_->run_layer_range_slot(0u, eng_.resolved_split_layer_, slot.id, p, n);
 			if (rc == 0)
@@ -4283,6 +4430,9 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 							     slot.stats.handoff_count, err);
 			if (rc == 0 && eng_.cfg_.has_ple() && !pf_skip_ple)
 				rc = eng_.secondary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
+			if (rc == 0 && pv)
+				rc = vision_stage_chunk(eng_.secondary_.get(), *pv, p, n, /*inject=*/false,
+							eng_.resolved_split_layer_, eng_.cfg_.n_layers);
 			if (rc == 0)
 				rc = eng_.secondary_->run_layer_range_slot(
 					eng_.resolved_split_layer_, eng_.cfg_.n_layers, slot.id, p, n);
@@ -4300,6 +4450,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
 				rc = eng_.primary_->embed_tokens(prompt_ids.data() + p, n);
+			if (rc == 0 && pv)
+				rc = vision_stage_chunk(eng_.primary_.get(), *pv, p, n, /*inject=*/true);
 			if (rc == 0)
 				rc = run_expert_split_layers(nullptr, slot.id, p, n, {slot.id}, err);
 			if (rc == 0 && is_last_chunk)
@@ -4316,6 +4468,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
 				rc = eng_.primary_->embed_tokens(prompt_ids.data() + p, n);
+			if (rc == 0 && pv)
+				rc = vision_stage_chunk(eng_.primary_.get(), *pv, p, n, /*inject=*/true);
 			if (rc == 0)
 				rc = eng_.primary_->run_layer_range_slot(0u, eng_.cfg_.n_layers, slot.id, p, n);
 			if (rc == 0 && is_last_chunk)
@@ -4372,9 +4526,10 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 		return rc;
 	}
 
+	const auto &chunk_keys = prefix_keys(slot.item.req);
 	slot.processed.insert(slot.processed.end(),
-			      prompt_ids.begin() + p,
-			      prompt_ids.begin() + p + n);
+			      chunk_keys.begin() + p,
+			      chunk_keys.begin() + p + n);
 	slot.prompt_pos += n;
 	slot.pos        += n;
 	feed_copy_history(slot, prompt_ids.data() + p, n);
@@ -5212,10 +5367,9 @@ bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_wai
 							prompt_len - late_cached;
 						slot.prompt_pos = late_cached;
 						slot.pos = late_cached;
-						slot.processed.assign(
-							slot.item.req.prompt_ids.begin(),
-							slot.item.req.prompt_ids.begin() +
-								late_cached);
+						const auto &keys = prefix_keys(slot.item.req);
+						slot.processed.assign(keys.begin(),
+						                      keys.begin() + late_cached);
 						feed_copy_history(slot, slot.processed.data(),
 						                  slot.processed.size());
 						if (slot.ckpt_target <= late_cached)
@@ -5549,10 +5703,168 @@ uint64_t DualGpuEngine::exec_preemptions_total() const
 	return exec_ ? exec_->preemptions_total() : 0u;
 }
 
+int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *err)
+{
+	GenerateRequest &req = item.req;
+	if (!vision_backend_) {
+		set_err(err, "request contains images but no vision model is loaded");
+		return -ENOTSUP;
+	}
+	const uint32_t n_prompt = static_cast<uint32_t>(req.prompt_ids.size());
+	if (req.image_spans.empty()) {
+		set_err(err, "request contains images but no image spans");
+		return -EINVAL;
+	}
+
+	auto pv = std::make_shared<PreparedVision>();
+	pv->d_model = cfg_.d_model;
+	pv->spans   = req.image_spans;
+	pv->outputs.reserve(req.image_spans.size());
+
+	/* Per-request memo so one image referenced by several spans is encoded once even with the cache disabled. */
+	std::vector<std::shared_ptr<const VisionOutput>> memo(req.images.size());
+	std::vector<uint32_t> memo_w(req.images.size(), 0u), memo_h(req.images.size(), 0u);
+	std::vector<uint32_t> span_w(req.image_spans.size(), 0u), span_h(req.image_spans.size(), 0u);
+
+	for (size_t si = 0u; si < req.image_spans.size(); si++) {
+		const VisionImageSpan &sp = req.image_spans[si];
+		if (sp.image_index >= req.images.size()) {
+			set_err(err, "image span references a missing image");
+			return -EINVAL;
+		}
+		if (sp.n_tokens == 0u) {
+			set_err(err, "image span has no visual tokens");
+			return -EINVAL;
+		}
+		if (!sp.explicit_token_offsets.empty()) {
+			if (sp.explicit_token_offsets.size() != sp.n_tokens) {
+				set_err(err, "image span explicit offsets do not match n_tokens");
+				return -EINVAL;
+			}
+			for (uint32_t off : sp.explicit_token_offsets) {
+				if (off >= n_prompt) {
+					set_err(err, "image span offset outside prompt");
+					return -EINVAL;
+				}
+			}
+		} else if (sp.token_offset >= n_prompt || sp.n_tokens > n_prompt - sp.token_offset) {
+			set_err(err, "image span outside prompt");
+			return -EINVAL;
+		}
+
+		const uint32_t ii = sp.image_index;
+		const DecodedImage &img = req.images[ii];
+		const VisionDetailLevel detail =
+			(ii < req.image_details.size()) ? req.image_details[ii] : VisionDetailLevel::Auto;
+		if (!memo[ii]) {
+			std::string verr;
+			VisionGridGeometry geom;
+			if (vision_compute_grid(vision_cfg_, img.width, img.height, detail, geom, &verr) != 0) {
+				set_err(err, "image geometry failed: " + verr);
+				return -EINVAL;
+			}
+			VisionEmbedCacheKey ck;
+			ck.model_fp     = vision_model_fp_;
+			ck.image_sha256 = img.sha256;
+			ck.resized_w    = geom.resized_w;
+			ck.resized_h    = geom.resized_h;
+			std::shared_ptr<const VisionOutput> out;
+			if (vision_embed_cache_ && vision_embed_cache_->enabled())
+				out = vision_embed_cache_->get(ck);
+			if (!out) {
+				PreprocessedImage pre;
+				auto fresh = std::make_shared<VisionOutput>();
+				int rc;
+				{
+					std::lock_guard<std::mutex> lk(vision_encode_mu_);
+					rc = vision_preprocess_image(vision_cfg_, img, detail, pre, &verr);
+					if (rc == 0)
+						rc = vision_backend_->encode(pre, *fresh, &verr);
+				}
+				if (rc != 0) {
+					set_err(err, "vision encode failed: " + verr);
+					return rc;
+				}
+				out = std::move(fresh);
+				if (vision_embed_cache_ && vision_embed_cache_->enabled())
+					vision_embed_cache_->put(ck, out);
+			}
+			if (out->d_model != cfg_.d_model ||
+			    out->embeddings.size() != static_cast<size_t>(out->n_tokens) * out->d_model) {
+				set_err(err, "vision embedding shape does not match the text model");
+				return -EINVAL;
+			}
+			for (const auto &ds : out->deepstack) {
+				if (ds.first >= cfg_.n_layers || ds.second.size() != out->embeddings.size()) {
+					set_err(err, "invalid DeepStack embedding output");
+					return -EINVAL;
+				}
+			}
+			memo[ii]   = std::move(out);
+			memo_w[ii] = geom.resized_w;
+			memo_h[ii] = geom.resized_h;
+		}
+		if (memo[ii]->n_tokens != sp.n_tokens) {
+			set_err(err, "image span token count (" + std::to_string(sp.n_tokens) +
+					     ") does not match encoded visual tokens (" +
+					     std::to_string(memo[ii]->n_tokens) + ")");
+			return -EINVAL;
+		}
+		pv->outputs.push_back(memo[ii]);
+		span_w[si] = memo_w[ii];
+		span_h[si] = memo_h[ii];
+	}
+
+	/* Collision-free cache keys: every visual row becomes a negative id derived from the image content. */
+	req.prefix_key_ids = req.prompt_ids;
+	for (size_t si = 0u; si < req.image_spans.size(); si++) {
+		const VisionImageSpan &sp = req.image_spans[si];
+		const DecodedImage &img = req.images[sp.image_index];
+		uint8_t buf[32 + 3 * sizeof(uint32_t)];
+		std::memcpy(buf, img.sha256.data(), 32u);
+		std::memcpy(buf + 32, &span_w[si], sizeof(uint32_t));
+		std::memcpy(buf + 36, &span_h[si], sizeof(uint32_t));
+		for (uint32_t k = 0u; k < sp.n_tokens; k++) {
+			std::memcpy(buf + 40, &k, sizeof(uint32_t));
+			const Digest32 h = sha256_bytes(buf, sizeof(buf));
+			uint32_t hv = 0u;
+			std::memcpy(&hv, h.data(), sizeof(hv));
+			const uint32_t row = sp.explicit_token_offsets.empty() ? sp.token_offset + k
+									       : sp.explicit_token_offsets[k];
+			req.prefix_key_ids[row] = -static_cast<int32_t>((hv & 0x7FFFFFFEu) | 1u);
+		}
+	}
+
+	if (cfg_.has_mrope()) {
+		std::string merr;
+		const int rc = vision_build_mrope_positions(n_prompt, req.image_spans, pv->mrope_pos_3d,
+							    pv->mrope_delta, &merr);
+		if (rc != 0) {
+			set_err(err, "MRoPE position build failed: " + merr);
+			return rc;
+		}
+	}
+
+	item.vision = std::move(pv);
+	return 0;
+}
+
 int DualGpuEngine::submit_batch_request(BatchSubmitItem item)
 {
 	if (!exec_)
 		return -ENOTSUP;
+	if (!item.req.images.empty()) {
+		std::string verr;
+		const int rc = prepare_vision_request(item, &verr);
+		if (rc != 0) {
+			if (!item.on_done)
+				return rc;
+			RunStats st;
+			st.prompt_tokens = static_cast<uint32_t>(item.req.prompt_ids.size());
+			item.on_done(rc, st, verr);
+			return 0;
+		}
+	}
 	return exec_->submit(std::move(item));
 }
 
