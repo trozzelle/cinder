@@ -57,8 +57,9 @@ struct RopeParams {
 	cinder_u32 head_dim;
 	cinder_u32 rotary_dim;
 	cinder_u32 pos;
-	float      rope_theta;
+	float      mscale; /* cos / sin attention-magnitude scale (YaRN); 1.0 otherwise */
 	cinder_u32 rope_neox;
+	cinder_u32 pad0;
 };
 
 struct KvWriteParams {
@@ -91,6 +92,10 @@ struct KvWritePagedParams {
 	cinder_u32 v_row_bytes;
 	cinder_u32 is_batched;
 	cinder_u32 use_group32; /* 1 when head_dim % 32 == 0 */
+	cinder_u32 ring_blocks; /* > 0: bounded per-slot SWA ring, block = sid * ring_blocks + blk % ring_blocks */
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
 };
 
 struct AttnPagedParams {
@@ -109,7 +114,11 @@ struct AttnPagedParams {
 	cinder_u32 is_batched;
 	cinder_u32 n_splits;
 	float      scale;
-	cinder_u32 pad;
+	cinder_u32 sliding_window; /* > 0: attend only to the last sliding_window positions */
+	cinder_u32 ring_blocks;    /* > 0: bounded per-slot SWA ring addressing */
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
 };
 
 struct AttnSplitKReduceParams {
@@ -1409,6 +1418,9 @@ static_assert(sizeof(Ink2RouterParams) % 16u == 0u, "Ink2RouterParams must be 16
 static_assert(sizeof(Ink2SoftcapParams) % 16u == 0u, "Ink2SoftcapParams must be 16-byte multiple");
 static_assert(sizeof(MoeGateUpSituParams) % 16u == 0u, "MoeGateUpSituParams must be 16-byte multiple");
 static_assert(sizeof(MetalMoeGroupedGgmlSituParams) % 16u == 0u, "MetalMoeGroupedGgmlSituParams must be 16-byte multiple");
+static_assert(sizeof(RopeParams) % 16u == 0u, "RopeParams must be 16-byte multiple");
+static_assert(sizeof(KvWritePagedParams) % 16u == 0u, "KvWritePagedParams must be 16-byte multiple");
+static_assert(sizeof(AttnPagedParams) % 16u == 0u, "AttnPagedParams must be 16-byte multiple");
 static_assert(sizeof(MlaRopeParams) % 16u == 0u, "MlaRopeParams must be 16-byte multiple");
 static_assert(sizeof(MlaCommitParams) % 16u == 0u, "MlaCommitParams must be 16-byte multiple");
 static_assert(sizeof(MlaAbsorbParams) % 16u == 0u, "MlaAbsorbParams must be 16-byte multiple");
