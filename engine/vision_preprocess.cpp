@@ -43,6 +43,13 @@ inline double cubic_w(double x)
 	return 0.0;
 }
 
+/* Triangle (bilinear / PIL BILINEAR) kernel. */
+inline double triangle_w(double x)
+{
+	x = std::fabs(x);
+	return x < 1.0 ? 1.0 - x : 0.0;
+}
+
 struct AxisTaps {
 	std::vector<int32_t> first;  /* first source index per output */
 	std::vector<uint32_t> count; /* tap count per output */
@@ -50,12 +57,12 @@ struct AxisTaps {
 	uint32_t             stride = 0u;
 };
 
-AxisTaps build_taps(uint32_t in, uint32_t out)
+AxisTaps build_taps(uint32_t in, uint32_t out, bool bilinear)
 {
 	AxisTaps t;
 	const double scale = static_cast<double>(in) / static_cast<double>(out);
 	const double fscale = std::max(scale, 1.0);
-	const double support = 2.0 * fscale;
+	const double support = (bilinear ? 1.0 : 2.0) * fscale;
 	t.stride = static_cast<uint32_t>(std::ceil(support)) * 2u + 2u;
 	t.first.resize(out);
 	t.count.resize(out);
@@ -80,7 +87,8 @@ AxisTaps build_taps(uint32_t in, uint32_t out)
 			wp = big.data();
 		}
 		for (uint32_t j = 0u; j < n; ++j) {
-			wp[j] = cubic_w((static_cast<double>(lo + j) + 0.5 - center) / fscale);
+			const double d = (static_cast<double>(lo + j) + 0.5 - center) / fscale;
+			wp[j] = bilinear ? triangle_w(d) : cubic_w(d);
 			sum += wp[j];
 		}
 		t.first[i] = static_cast<int32_t>(lo);
@@ -97,17 +105,17 @@ AxisTaps build_taps(uint32_t in, uint32_t out)
 	return t;
 }
 
-/* Separable bicubic RGB8 resize, output clamped and rounded to [0, 255]. */
-void resize_bicubic_rgb8(const uint8_t *src, uint32_t sw, uint32_t sh,
-			 uint32_t dw, uint32_t dh, std::vector<uint8_t> &dst)
+/* Separable bicubic (or bilinear) RGB8 resize, output clamped and rounded to [0, 255]. */
+void resize_rgb8(const uint8_t *src, uint32_t sw, uint32_t sh,
+		 uint32_t dw, uint32_t dh, bool bilinear, std::vector<uint8_t> &dst)
 {
 	dst.resize(static_cast<size_t>(dw) * dh * 3u);
 	if (sw == dw && sh == dh) {
 		std::copy(src, src + dst.size(), dst.begin());
 		return;
 	}
-	const AxisTaps tx = build_taps(sw, dw);
-	const AxisTaps ty = build_taps(sh, dh);
+	const AxisTaps tx = build_taps(sw, dw, bilinear);
+	const AxisTaps ty = build_taps(sh, dh, bilinear);
 	std::vector<float> mid(static_cast<size_t>(dw) * sh * 3u);
 	for (uint32_t y = 0u; y < sh; ++y) {
 		const uint8_t *row = src + static_cast<size_t>(y) * sw * 3u;
@@ -168,6 +176,8 @@ int vision_compute_grid(const VisionConfig &cfg, uint32_t src_w, uint32_t src_h,
 		if (detail == VisionDetailLevel::Low)
 			max_px = std::min<uint64_t>(max_px, 262144ull);
 		const double h = src_h, w = src_w;
+		if (std::max(h, w) / std::min(h, w) > 200.0)
+			return fail(err, "absolute aspect ratio must be smaller than 200");
 		uint64_t hb = std::max<uint64_t>(factor, round_to_factor(h, factor));
 		uint64_t wb = std::max<uint64_t>(factor, round_to_factor(w, factor));
 		if (hb * wb > max_px) {
@@ -270,7 +280,8 @@ int vision_preprocess_image(const VisionConfig &cfg, const DecodedImage &img,
 	out.image_sha256 = img.sha256;
 
 	std::vector<uint8_t> px;
-	resize_bicubic_rgb8(img.rgb.data(), img.width, img.height, g.resized_w, g.resized_h, px);
+	resize_rgb8(img.rgb.data(), img.width, img.height, g.resized_w, g.resized_h,
+		   cfg.use_bilinear_resize, px);
 
 	auto norm = [&](uint32_t y, uint32_t x, int c) {
 		const float v = static_cast<float>(px[(static_cast<size_t>(y) * g.resized_w + x) * 3u + c]);

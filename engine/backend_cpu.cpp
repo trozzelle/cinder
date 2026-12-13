@@ -1468,8 +1468,11 @@ public:
 					       uint32_t restore_seq_len = 0u,
 					       uint32_t skip_kv_blocks = 0u) override
 	{
-		return state_coord_.restore_state_snapshot_prefix_slot(
+		const int rc = state_coord_.restore_state_snapshot_prefix_slot(
 			slot_id, snap, restore_seq_len, skip_kv_blocks, *this);
+		if (rc == 0)
+			set_slot_mrope_delta(slot_id, snap.mrope_delta);
+		return rc;
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -1493,6 +1496,12 @@ public:
 		split_layer_    = 0xFFFFFFFFu;
 		split_n_tokens_ = 0u;
 		split_local_out_.clear();
+		if (!pending_mrope_pos_.empty() &&
+		    pending_mrope_pos_.size() != static_cast<size_t>(n_tokens) * 3u) {
+			pending_mrope_pos_.clear();
+			pending_deepstack_.clear();
+			return -EINVAL;
+		}
 		if (experts_only_ || !shared || !out_remote_active || n_tokens == 0u ||
 		    slot_id >= slot_states_.size())
 			return -EINVAL;
@@ -1572,6 +1581,9 @@ public:
 	{
 		if (out_remote_active)
 			*out_remote_active = 0u;
+		/* Multimodal inputs are single-slot only; never leak them into a batched step. */
+		pending_mrope_pos_.clear();
+		pending_deepstack_.clear();
 		if (n_items == 0u)
 			return 0;
 		split_layer_    = 0xFFFFFFFFu;
@@ -1715,6 +1727,26 @@ public:
 		} else {
 			for (size_t i = 0; i < n_elems; i++)
 				hidden_[i] += split_local_out_[i];
+		}
+		if (!pending_deepstack_.empty()) {
+			auto ds = pending_deepstack_.find(layer);
+			if (ds != pending_deepstack_.end()) {
+				const uint32_t res_dim = cfg_.residual_dim();
+				const DeepStackEntry &e = ds->second;
+				for (size_t r = 0u; r < e.rows.size(); r++) {
+					if (e.rows[r] >= n_tokens)
+						continue;
+					float *dst = hidden_.data() + static_cast<size_t>(e.rows[r]) * res_dim;
+					const float *src = e.emb.data() + r * d;
+					for (uint32_t c = 0u; c < cfg_.hc_mult; c++)
+						for (uint32_t i = 0u; i < d; i++)
+							dst[static_cast<size_t>(c) * d + i] += src[i];
+				}
+			}
+		}
+		if (layer + 1u >= layer_end_) {
+			pending_mrope_pos_.clear();
+			pending_deepstack_.clear();
 		}
 		scope_apply_steering(layer, split_pos_,
 				     split_batched_ ? split_batch_items_.data() : nullptr,

@@ -8,6 +8,7 @@
 #include "vision_image.h"
 #include "prefix_disk_store.h"
 
+#import <CommonCrypto/CommonDigest.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
@@ -28,6 +29,7 @@ namespace cinder {
 namespace {
 
 constexpr uint64_t kMaxPixels = 64ull * 1024ull * 1024ull;
+constexpr uint64_t kMaxTotalPixels = 64ull * 1024ull * 1024ull; /* aggregate across all PDF pages */
 constexpr int      kMaxRedirects = 5;
 
 int fail(std::string *err, const char *msg, int code)
@@ -205,16 +207,23 @@ int decode_pdf(const uint8_t *data, size_t len, const MediaLoadOptions &opt,
 			return fail(err, "PDF has no pages", -EINVAL);
 		const size_t n_render = std::min<size_t>(pages, opt.max_pdf_pages);
 		const double scale = static_cast<double>(std::clamp<uint32_t>(opt.pdf_dpi, 72u, 300u)) / 72.0;
+		uint64_t total_remaining = kMaxTotalPixels;
 
 		for (size_t pi = 1u; pi <= n_render; ++pi) {
 			CGPDFPageRef page = CGPDFDocumentGetPage(doc.p, pi); /* not owned */
 			if (!page)
 				return fail(err, "failed to load PDF page", -EINVAL);
-			const CGRect box = CGPDFPageGetBoxRect(page, kCGPDFCropBox);
-			double bw = box.size.width * scale, bh = box.size.height * scale;
+			CGRect box = CGPDFPageGetBoxRect(page, kCGPDFCropBox);
+			if (CGRectIsEmpty(box) || CGRectIsNull(box))
+				box = CGPDFPageGetBoxRect(page, kCGPDFMediaBox);
+			const double box_w = box.size.width, box_h = box.size.height;
+			if (!(box_w > 0.0) || !(box_h > 0.0))
+				return fail(err, "degenerate PDF page size", -EINVAL);
 			const int rot = ((CGPDFPageGetRotationAngle(page) % 360) + 360) % 360;
-			if (rot == 90 || rot == 270)
-				std::swap(bw, bh);
+			const bool swapped = (rot == 90 || rot == 270);
+			const double rot_w = swapped ? box_h : box_w;
+			const double rot_h = swapped ? box_w : box_h;
+			double bw = rot_w * scale, bh = rot_h * scale;
 			if (!(bw >= 1.0) || !(bh >= 1.0))
 				return fail(err, "degenerate PDF page size", -EINVAL);
 			const double longest = std::max(bw, bh);
@@ -223,20 +232,42 @@ int decode_pdf(const uint8_t *data, size_t len, const MediaLoadOptions &opt,
 				bw *= k;
 				bh *= k;
 			}
-			const uint32_t w = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(bw)));
-			const uint32_t h = std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(bh)));
+			/* Per-page and aggregate pixel budgets: scale down uniformly. */
+			const uint64_t cap = std::min<uint64_t>(kMaxPixels, total_remaining);
+			if (cap == 0u)
+				return fail(err, "PDF pages exceed aggregate decompression limits", -EFBIG);
+			if (bw * bh > static_cast<double>(cap)) {
+				const double k = std::sqrt(static_cast<double>(cap) / (bw * bh)) * 0.999;
+				bw *= k;
+				bh *= k;
+			}
+			const uint32_t w = std::max<uint32_t>(1u, static_cast<uint32_t>(std::floor(bw + 0.5)));
+			const uint32_t h = std::max<uint32_t>(1u, static_cast<uint32_t>(std::floor(bh + 0.5)));
 			if (w > opt.max_image_dim || h > opt.max_image_dim ||
-			    static_cast<uint64_t>(w) * h > kMaxPixels)
+			    static_cast<uint64_t>(w) * h > cap)
 				return fail(err, "PDF page exceeds decompression limits", -EFBIG);
+			total_remaining -= static_cast<uint64_t>(w) * h;
 
 			std::vector<uint8_t> buf;
 			CtxPtr ctx;
 			CFPtr<CGColorSpaceRef> cs;
 			if (!make_context(buf, w, h, ctx, cs))
 				return fail(err, "failed to create bitmap context", -ENOMEM);
+			/* Explicit CTM: translate crop origin to 0, apply /Rotate (clockwise), then scale to fill. */
+			CGAffineTransform rotm;
+			switch (rot) {
+			case 90:  rotm = CGAffineTransformMake(0, -1, 1, 0, 0, box_w); break;
+			case 180: rotm = CGAffineTransformMake(-1, 0, 0, -1, box_w, box_h); break;
+			case 270: rotm = CGAffineTransformMake(0, 1, -1, 0, box_h, 0); break;
+			default:  rotm = CGAffineTransformIdentity; break;
+			}
+			CGAffineTransform ctm = CGAffineTransformMakeTranslation(-box.origin.x, -box.origin.y);
+			ctm = CGAffineTransformConcat(ctm, rotm);
+			ctm = CGAffineTransformConcat(ctm, CGAffineTransformMakeScale(static_cast<CGFloat>(w) / rot_w,
+										      static_cast<CGFloat>(h) / rot_h));
 			CGContextSaveGState(ctx.p);
-			CGContextConcatCTM(ctx.p, CGPDFPageGetDrawingTransform(page, kCGPDFCropBox,
-									       CGRectMake(0, 0, w, h), 0, true));
+			CGContextConcatCTM(ctx.p, ctm);
+			CGContextClipToRect(ctx.p, CGRectMake(box.origin.x, box.origin.y, box_w, box_h));
 			CGContextDrawPDFPage(ctx.p, page);
 			CGContextRestoreGState(ctx.p);
 			publish_rgbx(buf, w, h, out);
@@ -271,6 +302,29 @@ int check_host_ssrf(const char *host, const char *port, std::string *err)
 	return 0;
 }
 
+bool ip_string_ssrf_blocked(const char *text)
+{
+	if (!text)
+		return true;
+	std::string t(text);
+	const size_t pct = t.find('%'); /* strip IPv6 zone id */
+	if (pct != std::string::npos)
+		t.resize(pct);
+	struct sockaddr_in  s4;
+	struct sockaddr_in6 s6;
+	std::memset(&s4, 0, sizeof(s4));
+	std::memset(&s6, 0, sizeof(s6));
+	if (inet_pton(AF_INET, t.c_str(), &s4.sin_addr) == 1) {
+		s4.sin_family = AF_INET;
+		return vision_is_ip_ssrf_blocked(reinterpret_cast<const struct sockaddr *>(&s4));
+	}
+	if (inet_pton(AF_INET6, t.c_str(), &s6.sin6_addr) == 1) {
+		s6.sin6_family = AF_INET6;
+		return vision_is_ip_ssrf_blocked(reinterpret_cast<const struct sockaddr *>(&s6));
+	}
+	return true; /* unparseable remote address: fail closed */
+}
+
 int check_url_ssrf(NSURL *url, std::string *err)
 {
 	NSString *scheme = [[url scheme] lowercaseString];
@@ -297,6 +351,7 @@ int check_url_ssrf(NSURL *url, std::string *err)
 	size_t             maxBytes;
 	int                redirects;
 	int                status;     /* 0 = ok, else negative errno */
+	BOOL               ssrfBlocked;
 	std::string        message;
 	dispatch_semaphore_t done;
 }
@@ -311,6 +366,7 @@ int check_url_ssrf(NSURL *url, std::string *err)
 		maxBytes  = m;
 		redirects = 0;
 		status    = 0;
+		ssrfBlocked = NO;
 		done      = dispatch_semaphore_create(0);
 	}
 	return self;
@@ -399,6 +455,33 @@ didReceiveResponse:(NSURLResponse *)response
 		[task cancel];
 }
 
+/* Close the DNS-rebinding TOCTOU: validate every address the transport actually connected to. */
+- (void)URLSession:(NSURLSession *)session
+	      task:(NSURLSessionTask *)task
+didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics
+{
+	(void)session;
+	bool blocked = false;
+	for (NSURLSessionTaskTransactionMetrics *tm in [metrics transactionMetrics]) {
+		NSString *ra = [tm remoteAddress];
+		if (!ra || [ra length] == 0u)
+			continue;
+		if (cinder::ip_string_ssrf_blocked([ra UTF8String])) {
+			blocked = true;
+			break;
+		}
+	}
+	if (!blocked)
+		return;
+	@synchronized(self) {
+		ssrfBlocked = YES;
+		status      = -EPERM;
+		message     = "image URL connected to a blocked (private/loopback/link-local) address";
+		[body setLength:0];
+	}
+	[task cancel];
+}
+
 - (void)URLSession:(NSURLSession *)session
 	      task:(NSURLSessionTask *)task
 didCompleteWithError:(NSError *)error
@@ -464,6 +547,8 @@ int fetch_url(const std::string &url_str, const MediaLoadOptions &opt,
 		int status;
 		std::string msg;
 		@synchronized(del) {
+			if (del->ssrfBlocked)
+				del->status = -EPERM;
 			status = del->status;
 			msg    = del->message;
 			if (status == 0) {
@@ -502,18 +587,33 @@ bool ci_prefix(std::string_view s, std::string_view p)
 
 void vision_compute_image_sha256(DecodedImage &img)
 {
-	std::vector<uint8_t> buf(8u + img.rgb.size());
-	put_le32(buf.data(), img.width);
-	put_le32(buf.data() + 4u, img.height);
-	if (!img.rgb.empty())
-		std::memcpy(buf.data() + 8u, img.rgb.data(), img.rgb.size());
-	img.sha256 = sha256_bytes(buf.data(), buf.size());
+	uint8_t hdr[8];
+	put_le32(hdr, img.width);
+	put_le32(hdr + 4u, img.height);
+	CC_SHA256_CTX c;
+	CC_SHA256_Init(&c);
+	CC_SHA256_Update(&c, hdr, sizeof(hdr));
+	/* CC_LONG is 32-bit: feed large buffers in bounded chunks. */
+	const uint8_t *p = img.rgb.data();
+	size_t left = img.rgb.size();
+	while (left > 0u) {
+		const size_t n = std::min<size_t>(left, 1u << 30);
+		CC_SHA256_Update(&c, p, static_cast<CC_LONG>(n));
+		p += n;
+		left -= n;
+	}
+	CC_SHA256_Final(img.sha256.data(), &c);
 }
 
 static bool ipv4_blocked(uint32_t a /* host order */)
 {
 	const uint32_t o1 = a >> 24;
 	const uint32_t o2 = (a >> 16) & 0xFFu;
+	const uint32_t o3 = (a >> 8) & 0xFFu;
+	if (o1 == 198u && (o2 & 0xFEu) == 18u) /* 198.18.0.0/15 benchmarking */
+		return true;
+	if (o1 == 192u && o2 == 0u && o3 == 0u) /* 192.0.0.0/24 IETF protocol assignments */
+		return true;
 	if (o1 == 127u || o1 == 0u || o1 == 10u)
 		return true;
 	if (o1 == 172u && (o2 & 0xF0u) == 16u)
@@ -548,6 +648,24 @@ bool vision_is_ip_ssrf_blocked(const struct sockaddr *sa)
 					    (uint32_t(b[14]) << 8) | uint32_t(b[15]);
 			return ipv4_blocked(v4);
 		}
+		auto be32 = [&](int i) {
+			return (uint32_t(b[i]) << 24) | (uint32_t(b[i + 1]) << 16) |
+			       (uint32_t(b[i + 2]) << 8) | uint32_t(b[i + 3]);
+		};
+		/* NAT64 64:ff9b::/96 */
+		if (b[0] == 0x00u && b[1] == 0x64u && b[2] == 0xFFu && b[3] == 0x9Bu) {
+			bool z = true;
+			for (int i = 4; i < 12; ++i)
+				z = z && b[i] == 0u;
+			if (z && ipv4_blocked(be32(12)))
+				return true;
+		}
+		/* 6to4 2002::/16 embeds the IPv4 address in bytes 2..5 */
+		if (b[0] == 0x20u && b[1] == 0x02u && ipv4_blocked(be32(2)))
+			return true;
+		/* IPv4-compatible ::a.b.c.d */
+		if (zeros10 && b[10] == 0u && b[11] == 0u && be32(12) > 1u && ipv4_blocked(be32(12)))
+			return true;
 		bool zeros15 = zeros10 && b[10] == 0u && b[11] == 0u && b[12] == 0u && b[13] == 0u && b[14] == 0u;
 		if (zeros15 && (b[15] == 0u || b[15] == 1u)) /* :: and ::1 */
 			return true;

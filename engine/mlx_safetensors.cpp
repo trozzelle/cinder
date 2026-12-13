@@ -67,6 +67,7 @@ void MlxSafetensorsStore::close()
 	archive_.close();
 	recipes_.clear();
 	has_vision_ = false;
+	patch_embed_channels_last_ = false;
 	recipe_index_.clear();
 }
 
@@ -644,7 +645,21 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		rec.view.format = WeightFormat::GgmlBlock;
 		rec.view.type   = gt;
 		if (canon == "vision.patch_embed.weight" && rt.shape.size() > 2u) {
-			/* Conv patch kernel [out, in, (t,) kh, kw] -> 2D [in_flat, out]. */
+			/* Conv patch kernel [out, in, (t,) kh, kw] -> 2D [in_flat, out]. MLX VLM
+			 * exports store it channels-last: [out, (t,) kh, kw, in]. */
+			if (rt.shape.size() >= 4u) {
+				uint64_t in_ch = 3u;
+				if (const JsonValue *vc = config_json.find("vision_config"); vc && vc->is_object()) {
+					for (const char *k : {"in_channels", "in_chans", "num_channels"}) {
+						if (const JsonValue *v = vc->find(k); v && v->is_number() && v->as_int(0) > 0) {
+							in_ch = static_cast<uint64_t>(v->as_int(0));
+							break;
+						}
+					}
+				}
+				if (rt.shape.back() == in_ch && rt.shape[1] != in_ch)
+					patch_embed_channels_last_ = true;
+			}
 			uint64_t in_flat = 1u;
 			for (size_t i = 1u; i < rt.shape.size(); i++)
 				in_flat *= rt.shape[i];
@@ -857,7 +872,10 @@ int MlxSafetensorsStore::parse_vision_config(VisionConfig &out, std::string *err
 		set_err(err, "model store does not contain a vision encoder");
 		return -ENOTSUP;
 	}
-	return hf_parse_vision_config(archive_.dir_path(), archive_.config_json(), out, err);
+	const int rc = hf_parse_vision_config(archive_.dir_path(), archive_.config_json(), out, err);
+	if (rc == 0)
+		out.patch_embed_channels_last = patch_embed_channels_last_;
+	return rc;
 }
 
 int MlxSafetensorsStore::load_tokenizer(Tokenizer &tok, std::string *err) const

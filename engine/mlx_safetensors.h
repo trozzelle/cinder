@@ -84,6 +84,7 @@ private:
 	std::vector<TensorRecipe>               recipes_;
 	std::unordered_map<std::string, size_t> recipe_index_;
 	bool                                    has_vision_ = false;
+	bool                                    patch_embed_channels_last_ = false;
 
 	int build_canonical_recipes(std::string *err);
 	int materialize_recipe(const TensorRecipe &rec,

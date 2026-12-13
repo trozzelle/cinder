@@ -322,6 +322,24 @@ int vision_load_materialized_weights(const ModelStore &store,
 					     " columns, expected " + std::to_string(K));
 			return -EINVAL;
 		}
+		if (cfg.patch_embed_channels_last && sh.cols == K) {
+			/* MLX kernels flatten as (t, py, px, c); canonical order is (c, t, py, px). */
+			const uint64_t T  = cfg.temporal_patch_size;
+			const uint64_t P  = cfg.patch_size;
+			const uint64_t C  = cfg.in_channels;
+			std::vector<float> perm(static_cast<size_t>(D * K));
+			for (uint64_t d = 0u; d < D; d++) {
+				const float *src = out.patch_w.data() + d * K;
+				float       *dst = perm.data() + d * K;
+				for (uint64_t t = 0u; t < T; t++)
+					for (uint64_t py = 0u; py < P; py++)
+						for (uint64_t px = 0u; px < P; px++)
+							for (uint64_t c = 0u; c < C; c++)
+								dst[((c * T + t) * P + py) * P + px] =
+									src[((t * P + py) * P + px) * C + c];
+			}
+			out.patch_w = std::move(perm);
+		}
 	}
 	if ((rc = load_vec(store, "vision.patch_embed.bias", D, out.patch_b, true, err)) != 0)
 		return rc;
@@ -343,6 +361,34 @@ int vision_load_materialized_weights(const ModelStore &store,
 		if ((rc = load_block(store, cfg, L, out.blocks[L], err)) != 0)
 			return rc;
 	}
+
+	if (cfg.vision_rope_interleaved) {
+		/* Interleaved RoPE pairs (2k, 2k+1) -> rotate-half (k, hd/2 + k) in Q and K rows. */
+		const size_t hd = cfg.head_dim();
+		const size_t Ds = D;
+		auto unperm_rows = [&](std::vector<float> &w, size_t row_len, size_t row0) {
+			std::vector<float> tmpw(hd * row_len);
+			for (size_t h = 0u; h < cfg.num_heads; h++) {
+				const size_t base = row0 + h * hd;
+				for (size_t k = 0u; k < hd / 2u; k++)
+					for (size_t j = 0u; j < 2u; j++) {
+						const size_t src = (base + 2u * k + j) * row_len;
+						const size_t dst = (j * (hd / 2u) + k) * row_len;
+						std::memcpy(tmpw.data() + dst, w.data() + src, row_len * sizeof(float));
+					}
+				std::memcpy(w.data() + base * row_len, tmpw.data(), hd * row_len * sizeof(float));
+			}
+			};
+		for (VisionBlockWeights &blk : out.blocks) {
+			for (size_t r0 : {size_t{0}, Ds}) {
+				unperm_rows(blk.qkv_w, Ds, r0);
+				if (!blk.qkv_b.empty())
+					unperm_rows(blk.qkv_b, 1u, r0);
+			}
+		}
+	}
+	out.cfg.patch_embed_channels_last = false;
+	out.cfg.vision_rope_interleaved   = false;
 
 	if ((rc = load_norm(store, "vision.post_ln", D, out.post_ln_w, out.post_ln_b, cfg.has_post_norm, err)) != 0)
 		return rc;
@@ -921,7 +967,15 @@ public:
 		if (cfg.act_kind == VisionActKind::SiluGated)
 			h2.resize(N * I);
 
-		for (uint32_t L = 0u; L < cfg.depth; L++) {
+		/* HF hidden_states[vision_feature_layer]: index 0 is the embeddings, depth the last block. */
+		uint32_t effective_depth = cfg.depth;
+		if (cfg.vision_feature_layer < -1) {
+			const int64_t e = static_cast<int64_t>(cfg.depth) + 1 + cfg.vision_feature_layer;
+			effective_depth = static_cast<uint32_t>(std::clamp<int64_t>(e, 1, cfg.depth));
+		} else if (cfg.vision_feature_layer >= 1) {
+			effective_depth = std::min<uint32_t>(cfg.depth, static_cast<uint32_t>(cfg.vision_feature_layer));
+		}
+		for (uint32_t L = 0u; L < effective_depth; L++) {
 			const VisionBlockWeights &b = w_.blocks[L];
 			apply_norm(cfg, x.data(), N, D, b.ln1_w, b.ln1_b, tmp.data());
 			gemm_nt(tmp.data(), N, D, b.qkv_w, b.qkv_b, 3u * D, qkv.data());
@@ -1047,7 +1101,8 @@ public:
 							dst[d] *= inv_area;
 					}
 			std::vector<float> normed(Np * D);
-			rmsnorm_rows(pooled.data(), Np, D, w_.soft_emb_norm_w, cfg.norm_eps, true, normed.data());
+			rmsnorm_rows(pooled.data(), Np, D, w_.soft_emb_norm_w, cfg.norm_eps,
+				     !cfg.soft_emb_norm_offset_applied, normed.data());
 			out.embeddings.resize(Np * O);
 			gemm_nt(normed.data(), Np, D, w_.input_proj_w, {}, O, out.embeddings.data());
 			out.grid_h = static_cast<uint32_t>(oh);

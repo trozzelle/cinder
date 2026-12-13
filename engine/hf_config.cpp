@@ -1496,6 +1496,7 @@ int hf_parse_vision_config(const std::string &dir_path,
 		break;
 	}
 
+	bool resample_bilinear = false;
 	/* Preprocessor sidecar overrides defaults; vision_config below is authoritative. */
 	{
 		JsonValue   pp_root;
@@ -1514,6 +1515,8 @@ int hf_parse_vision_config(const std::string &dir_path,
 		if (pp) {
 			json_f32x3(pp, "image_mean", out_cfg.image_mean);
 			json_f32x3(pp, "image_std", out_cfg.image_std);
+			if (const JsonValue *rs = pp->find("resample"); rs && rs->is_number() && rs->as_int(-1) == 2)
+				resample_bilinear = true;
 			uint32_t u = 0u;
 			if (get_u32_any(pp, nullptr, "patch_size", u) && u > 0u)
 				out_cfg.patch_size = u;
@@ -1584,6 +1587,9 @@ int hf_parse_vision_config(const std::string &dir_path,
 		}
 	}
 
+	if (resample_bilinear)
+		out_cfg.use_bilinear_resize = true;
+
 	uint32_t text_hidden = 0u;
 	get_u32_any(tc, nullptr, "hidden_size", text_hidden);
 
@@ -1605,6 +1611,7 @@ int hf_parse_vision_config(const std::string &dir_path,
 		get_u32_any(rt, nullptr, "mm_tokens_per_image", out_cfg.mm_tokens_per_image);
 		if (out_cfg.mm_tokens_per_image != 0u) {
 			out_cfg.projector_kind = VisionProjectorKind::SigLipAvgPoolRms;
+			out_cfg.use_bilinear_resize = true;
 			/* Pooling kernel = patches-per-side / sqrt(mm_tokens_per_image). */
 			const uint32_t side = (out_cfg.patch_size > 0u) ? out_cfg.image_size / out_cfg.patch_size : 0u;
 			uint32_t       tok_side = 0u;
@@ -1614,6 +1621,8 @@ int hf_parse_vision_config(const std::string &dir_path,
 			    side % tok_side == 0u)
 				out_cfg.spatial_merge_size = side / tok_side;
 		}
+		if (out_cfg.projector_kind == VisionProjectorKind::Mlp2LayerGelu)
+			out_cfg.has_post_norm = false;
 		break;
 	}
 	case VisionArch::None:
@@ -1633,6 +1642,16 @@ int hf_parse_vision_config(const std::string &dir_path,
 		json_i32_any(rt, tc, "image_token_index", out_cfg.image_token_id);
 	json_i32_any(rt, tc, "vision_start_token_id", out_cfg.vision_start_token_id);
 	json_i32_any(rt, tc, "vision_end_token_id", out_cfg.vision_end_token_id);
+	json_i32_any(vc, rt, "image_break_token_id", out_cfg.image_break_token_id);
+	json_i32_any(vc, rt, "image_end_token_id", out_cfg.image_end_token_id);
+	for (const JsonValue *o : {vc, rt}) {
+		if (const JsonValue *v = o->find("vision_feature_layer"); v && v->is_number()) {
+			const int64_t x = v->as_int(-1);
+			if (x >= std::numeric_limits<int32_t>::min() && x <= std::numeric_limits<int32_t>::max())
+				out_cfg.vision_feature_layer = static_cast<int32_t>(x);
+			break;
+		}
+	}
 
 	if (!out_cfg.valid()) {
 		set_err(err, "incomplete vision_config in config.json");

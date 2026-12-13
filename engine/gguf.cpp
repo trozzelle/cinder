@@ -2407,6 +2407,7 @@ void GgufFile::register_vision_aliases()
 	alias("mm.soft_emb_norm.weight", "vision.merger.soft_emb_norm.weight");
 	alias("mm.input_projection.weight", "vision.merger.input_proj.weight");
 	alias_wb("mm.norm", "vision.merger.norm");
+	alias_wb("mm.input_norm", "vision.merger.norm");
 
 	std::string proj;
 	get_string("clip.projector_type", proj);
@@ -2470,6 +2471,7 @@ int GgufFile::parse_vision_config(VisionConfig &out, std::string *err) const
 		out.act_kind = VisionActKind::SiluGated;
 		out.pos_embed_kind = VisionPosEmbedKind::None;
 		out.projector_kind = VisionProjectorKind::PixtralMergerMlp;
+		out.vision_rope_interleaved = true;
 		out.rope_theta = 10000.0f;
 	} else if (proj == "gemma3" || proj == "gemma3n" || proj == "siglip" || proj == "mlp") {
 		out.arch = VisionArch::SigLip;
@@ -2479,8 +2481,10 @@ int GgufFile::parse_vision_config(VisionConfig &out, std::string *err) const
 		out.projector_kind = (proj == "gemma3" || proj == "gemma3n")
 					     ? VisionProjectorKind::SigLipAvgPoolRms
 					     : VisionProjectorKind::Mlp2LayerGelu;
-		if (out.projector_kind == VisionProjectorKind::SigLipAvgPoolRms)
+		if (out.projector_kind == VisionProjectorKind::SigLipAvgPoolRms) {
 			out.mm_tokens_per_image = 256u;
+			out.soft_emb_norm_offset_applied = true;
+		}
 	} else {
 		set_err(err, "unsupported clip.projector_type '" + proj + "'");
 		return -ENOTSUP;
@@ -2499,6 +2503,15 @@ int GgufFile::parse_vision_config(VisionConfig &out, std::string *err) const
 	get_f32(v + "rope_theta", out.rope_theta);
 	get_u32(v + "spatial_merge_size", out.spatial_merge_size);
 	get_u32("clip.vision.mm_tokens_per_image", out.mm_tokens_per_image);
+	{
+		uint32_t px = 0u;
+		if (get_u32(v + "min_pixels", px) && px > 0u)
+			out.min_pixels = px;
+		if (get_u32(v + "max_pixels", px) && px > 0u)
+			out.max_pixels = px;
+		get_i32(v + "image_break_token_id", out.image_break_token_id);
+		get_i32(v + "image_end_token_id", out.image_end_token_id);
+	}
 	std::vector<float> arr;
 	if (get_f32_array(v + "image_mean", arr) && arr.size() >= 3u)
 		for (int c = 0; c < 3; c++)

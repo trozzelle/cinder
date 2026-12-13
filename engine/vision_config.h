@@ -81,6 +81,11 @@ struct VisionConfig {
 	bool has_mlp_bias             = true;
 	bool has_patch_bias           = true;
 	bool has_spatial_patch_merger = false; /* Pixtral 3 / Ministral 3 spatial merger */
+	bool soft_emb_norm_offset_applied = false; /* GGUF Gemma3: mm.soft_emb_norm.weight already has +1 baked in */
+	bool vision_rope_interleaved      = false; /* GGUF Pixtral: Q/K stored as interleaved RoPE pairs */
+	bool patch_embed_channels_last    = false; /* MLX VLM: kernel stored [out,(kT,)kH,kW,in] */
+	bool use_bilinear_resize          = false; /* Gemma 3 / HF resample==2 */
+	int32_t vision_feature_layer      = -1;    /* HF hidden_states index; -1 = all blocks */
 
 	uint32_t depth                   = 0u;
 	uint32_t hidden_size             = 0u;
