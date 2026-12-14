@@ -2640,6 +2640,30 @@ int main()
 			CHECK(reg.validate_bundle(bad_ag, 64u, 32u, false) == -EINVAL,
 			      "AwqGptq rejects non-float scale dtype");
 
+			WeightBundle wb_gemv{};
+			wb_gemv.format = WeightFormat::AwqGptq;
+			wb_gemv.ggml_type = GgmlType::Unknown;
+			wb_gemv.n_planes = 2u;
+			wb_gemv.bits = 4u;
+			wb_gemv.group_size = 32u;
+			wb_gemv.format_flags = kAwqGptqKindAwqGemv;
+			wb_gemv.format_meta[0] = 0u;
+			wb_gemv.format_meta[1] = 0u;
+			wb_gemv.materialized = false;
+			wb_gemv.planes[0].dtype = PlaneDtype::I32;
+			wb_gemv.planes[0].layout = PlaneLayout::RowMajor;
+			wb_gemv.planes[0].row_bytes = (64u / 8u) * 4u;
+			wb_gemv.planes[0].nbytes = 32u * wb_gemv.planes[0].row_bytes;
+			wb_gemv.planes[1].dtype = PlaneDtype::F16;
+			wb_gemv.planes[1].layout = PlaneLayout::RowMajor;
+			wb_gemv.planes[1].row_bytes = 2u * 2u;
+			wb_gemv.planes[1].nbytes = 32u * wb_gemv.planes[1].row_bytes;
+			CHECK(reg.validate_bundle(wb_gemv, 64u, 32u, false) == 0,
+			      "valid AwqGemv bundle requires format_meta[0] == 0");
+			wb_gemv.format_meta[0] = 32u;
+			CHECK(reg.validate_bundle(wb_gemv, 64u, 32u, false) == -EINVAL,
+			      "AwqGemv rejects non-zero format_meta[0]");
+
 			MetalWeight emb_ag{};
 			emb_ag.format = WeightFormat::AwqGptq;
 			emb_ag.n_planes = 3u;

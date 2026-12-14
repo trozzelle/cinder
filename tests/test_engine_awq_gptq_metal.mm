@@ -690,7 +690,7 @@ struct AwqGptqHostMatrix {
 		tv.bundle.bits = bits;
 		tv.bundle.group_size = gs;
 		tv.bundle.format_flags = flags;
-		tv.bundle.format_meta[0] = R;
+		tv.bundle.format_meta[0] = (kind == kAwqGptqKindAwqGemv) ? 0u : R;
 		tv.bundle.format_meta[1] = 0u;
 		tv.bundle.materialized = true;
 		tv.bundle.planes[0] = WeightPlane{pl.qweight.bytes.data(),
@@ -828,7 +828,7 @@ struct AwqGptqHostExpert {
 		tv.bundle.bits = bits;
 		tv.bundle.group_size = gs;
 		tv.bundle.format_flags = flags;
-		tv.bundle.format_meta[0] = R;
+		tv.bundle.format_meta[0] = (kind == kAwqGptqKindAwqGemv) ? 0u : R;
 		tv.bundle.format_meta[1] = 0u;
 		tv.bundle.materialized = true;
 		tv.bundle.planes[0] =
@@ -1175,6 +1175,145 @@ void test_dense_matmul_parity(id<MTLDevice> dev, id<MTLCommandQueue> queue,
 
 	[dummy_buf release];
 	std::printf("[PASS] awq_gptq_metal_dense_matmul_parity (GEMV/Scalar=%.3e, MMA%s=%.3e)\n",
+	            worst_scalar, have_mpp ? "/MPP" : "", worst_mc);
+}
+
+void test_awq_gemv_row_slice_parity(id<MTLDevice> dev, id<MTLCommandQueue> queue,
+                                    const MetalQuantRegistry &reg, bool have_mpp)
+{
+	std::mt19937 rng(8309u);
+	std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+
+	const uint32_t K = 128u;
+	const uint32_t R = 96u;
+	const uint32_t row_off = 19u;
+	const uint32_t n_rows = 67u;
+	const uint32_t gs = 16u;
+
+	AwqGptqHostMatrix hm;
+	hm.init(K, R, kAwqGptqKindAwqGemv, 4u, gs, true, false, false, PlaneDtype::BF16, rng);
+	CHECK(hm.tv.bundle.format_meta[0] == 0u, "AwqGemv bundle format_meta[0] == 0");
+	CHECK(reg.validate_bundle(hm.tv.bundle, K, R, false) == 0,
+	      "AwqGemv parent bundle validates");
+
+	WeightBundle bad_wb = hm.tv.bundle;
+	bad_wb.format_meta[0] = R;
+	CHECK(reg.validate_bundle(bad_wb, K, R, false) == -EINVAL,
+	      "AwqGemv validate_bundle rejects non-zero format_meta[0]");
+
+	TensorView sliced_tv{};
+	CHECK(slice_weight_rows(hm.tv, row_off, n_rows, sliced_tv) == 0,
+	      "slice_weight_rows succeeds on AwqGemv");
+	CHECK(sliced_tv.bundle.format_meta[0] == 0u,
+	      "sliced AwqGemv bundle preserves format_meta[0] == 0");
+	CHECK(reg.validate_bundle(sliced_tv.bundle, K, n_rows, false) == 0,
+	      "sliced AwqGemv bundle validates");
+
+	/* Simulate MetalBackend::upload_matrix_row_ranges with non-zero byte offsets */
+	MetalWeight slice_mw{};
+	slice_mw.format = hm.tv.bundle.format;
+	slice_mw.type = GgmlType::Unknown;
+	slice_mw.n_planes = hm.tv.bundle.n_planes;
+	slice_mw.bits = hm.tv.bundle.bits;
+	slice_mw.group_size = hm.tv.bundle.group_size;
+	slice_mw.format_flags = hm.tv.bundle.format_flags;
+	slice_mw.format_meta[0] = hm.tv.bundle.format_meta[0];
+	slice_mw.format_meta[1] = hm.tv.bundle.format_meta[1];
+	slice_mw.K = K;
+	slice_mw.R = n_rows;
+
+	for (uint32_t p = 0u; p < hm.tv.bundle.n_planes; p++) {
+		const WeightPlane &pl = hm.tv.bundle.planes[p];
+		size_t off = 0u, bytes = 0u;
+		uint16_t phase = 0u;
+		CHECK(weight_plane_row_slice_span(pl, R, row_off, n_rows, off, bytes, &phase) == 0,
+		      "weight_plane_row_slice_span succeeds");
+		CHECK(off > 0u && phase == 0u, "AwqGemv slice has non-zero offset and zero phase");
+		slice_mw.bufs[p] = new_buf(dev, pl.data + off, bytes);
+		slice_mw.plane_dtypes[p] = pl.dtype;
+		slice_mw.plane_layouts[p] = pl.layout;
+		slice_mw.row_bytes[p] = pl.row_bytes;
+		slice_mw.plane_bytes[p] = bytes;
+		slice_mw.tile_r[p] = pl.tile_r;
+		slice_mw.tile_k[p] = pl.tile_k;
+		slice_mw.tile_row_phase[p] = phase;
+	}
+
+	CHECK(reg.supports_weight(slice_mw), "row-sliced AwqGemv MetalWeight supported");
+	{
+		MetalWeight bad_mw = slice_mw;
+		bad_mw.format_meta[0] = n_rows;
+		CHECK(!reg.supports_weight(bad_mw),
+		      "AwqGemv MetalWeight rejects format_meta[0] == n_rows");
+		bad_mw.format_meta[0] = R;
+		CHECK(!reg.supports_weight(bad_mw),
+		      "AwqGemv MetalWeight rejects format_meta[0] == parent R");
+	}
+
+	struct RunSpec {
+		uint32_t n_tokens;
+		MatmulPath path;
+		bool is_mc;
+	};
+	std::vector<RunSpec> runs = {
+		{1u, MatmulPath::Auto, false},
+		{7u, MatmulPath::Scalar, false},
+		{32u, MatmulPath::Wmma, true},
+	};
+	if (have_mpp)
+		runs.push_back({65u, MatmulPath::Mpp, true});
+
+	const uint32_t max_tok = have_mpp ? 65u : 32u;
+	std::vector<float> x_host(static_cast<size_t>(max_tok) * K);
+	for (float &v : x_host)
+		v = xdist(rng);
+
+	id<MTLBuffer> x_buf = new_buf(dev, x_host.data(), x_host.size() * sizeof(float));
+	id<MTLBuffer> y_buf =
+		new_buf(dev, nullptr,
+	                (static_cast<size_t>(max_tok) * n_rows + kSentinelTail) * sizeof(float));
+	id<MTLBuffer> dummy_buf = new_buf(dev, nullptr, 64u);
+
+	double worst_scalar = 0.0, worst_mc = 0.0;
+	for (const RunSpec &rs : runs) {
+		std::vector<float> ref(static_cast<size_t>(rs.n_tokens) * n_rows);
+		for (uint32_t t = 0u; t < rs.n_tokens; t++) {
+			const float *xt = x_host.data() + static_cast<size_t>(t) * K;
+			for (uint32_t r = 0u; r < n_rows; r++) {
+				const float parent_dot =
+					dot_weight_row(hm.tv.bundle, row_off + r, xt, K);
+				const float slice_dot = dot_weight_row(sliced_tv.bundle, r, xt, K);
+				CHECK(parent_dot == slice_dot,
+				      "CPU parent vs sliced AwqGemv dot_weight_row exact match");
+				ref[static_cast<size_t>(t) * n_rows + r] = slice_dot;
+			}
+		}
+
+		fill_sentinel(y_buf);
+		int rc = -1;
+		const bool ok = gpu_run(queue, [&](id<MTLComputeCommandEncoder> enc) {
+			rc = reg.encode_matmul(enc, x_buf, 0u, rs.n_tokens, slice_mw, nil,
+			                       dummy_buf, y_buf, rs.path);
+			return rc;
+		});
+		CHECK(ok && rc == 0, "sliced AwqGemv matmul completed");
+		CHECK(written_exactly(y_buf, ref.size()),
+		      "sliced AwqGemv matmul wrote exact bounds");
+
+		const Err e = compare(static_cast<const float *>([y_buf contents]), ref.data(),
+		                      ref.size());
+		if (rs.is_mc)
+			worst_mc = std::max(worst_mc, e.max_abs);
+		else
+			worst_scalar = std::max(worst_scalar, e.max_abs);
+		CHECK(within(e, rs.is_mc), "sliced AwqGemv matmul parity vs CPU oracle");
+	}
+
+	[x_buf release];
+	[y_buf release];
+	[dummy_buf release];
+	slice_mw.release();
+	std::printf("[PASS] awq_gemv_row_slice_parity (GEMV/Scalar=%.3e, MMA%s=%.3e)\n",
 	            worst_scalar, have_mpp ? "/MPP" : "", worst_mc);
 }
 
@@ -1975,6 +2114,7 @@ int main()
 			test_registry_validation_and_rollback(dev, queue, lib, lib4, reg,
 			                                      reg_no_mpp);
 			test_dense_matmul_parity(dev, queue, reg, have_mpp);
+			test_awq_gemv_row_slice_parity(dev, queue, reg, have_mpp);
 			test_moe_decode_parity(dev, queue, reg);
 			test_grouped_moe_parity(dev, queue, reg, have_mpp);
 		}

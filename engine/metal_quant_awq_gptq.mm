@@ -229,10 +229,12 @@ template <typename W> bool awq_gptq_mtl_geom(const W &w, AwqGptqGeom &g)
 		return false;
 	if ((w.format_flags & ~kAwqGptqKnownFlagsMask) != 0u)
 		return false;
-	if (w.format_meta[0] != static_cast<uint64_t>(w.R) || w.format_meta[1] != 0u)
-		return false;
 
 	const uint32_t kind = awq_gptq_kind(w.format_flags);
+	const uint64_t expected_meta0 =
+		(kind == kAwqGptqKindAwqGemv) ? 0u : static_cast<uint64_t>(w.R);
+	if (w.format_meta[0] != expected_meta0 || w.format_meta[1] != 0u)
+		return false;
 	const bool has_qz = awq_gptq_has_qzeros(w.format_flags);
 	const bool z_plus_1 = awq_gptq_zero_plus_one(w.format_flags);
 	const bool has_gidx = awq_gptq_has_g_idx(w.format_flags);
