@@ -570,12 +570,12 @@ int decode_gif_bytes(const uint8_t *data, size_t len, const VideoLoadOptions &op
 			(duration_sec > 0.0) ? (static_cast<double>(n_src) / duration_sec) : 10.0;
 		const uint32_t total_frames_u32 =
 			(n_src > static_cast<size_t>(std::numeric_limits<uint32_t>::max()))
-		                ? std::numeric_limits<uint32_t>::max()
-		                : static_cast<uint32_t>(n_src);
+				? std::numeric_limits<uint32_t>::max()
+				: static_cast<uint32_t>(n_src);
 
 		const std::vector<double> sample_times =
 			vision_plan_video_sample_times(duration_sec, source_fps, total_frames_u32,
-			                               opt.fps, opt.min_frames, opt.max_frames);
+		                                       opt.fps, opt.min_frames, opt.max_frames);
 		if (sample_times.empty())
 			return fail(err, "failed to plan GIF sample timestamps", -EINVAL);
 		if (frame_px == 0u || sample_times.size() > kMaxRequestDecodedPixels / frame_px)
@@ -675,7 +675,7 @@ int decode_avfoundation_url(NSURL *url, const VideoLoadOptions &opt, DecodedVide
 		dispatch_retain(track_block_sem);
 		[asset.p loadTracksWithMediaType:AVMediaTypeVideo
 			       completionHandler:^(NSArray<AVAssetTrack *> *loaded,
-			                           NSError *loadErr) {
+		                                   NSError *loadErr) {
 				 track_ptr->tracks = loaded ? [loaded retain] : nil;
 				 track_ptr->error = loadErr ? [loadErr retain] : nil;
 				 dispatch_semaphore_signal(track_block_sem);
@@ -723,14 +723,14 @@ int decode_avfoundation_url(NSURL *url, const VideoLoadOptions &opt, DecodedVide
 		const double total_frames_d = std::floor(duration_sec * source_fps + 0.5);
 		const uint32_t total_frames =
 			(total_frames_d >=
-			 static_cast<double>(std::numeric_limits<uint32_t>::max()))
-		                ? std::numeric_limits<uint32_t>::max()
-		                : ((total_frames_d >= 1.0) ? static_cast<uint32_t>(total_frames_d)
+		         static_cast<double>(std::numeric_limits<uint32_t>::max()))
+				? std::numeric_limits<uint32_t>::max()
+				: ((total_frames_d >= 1.0) ? static_cast<uint32_t>(total_frames_d)
 		                                           : 1u);
 
 		const std::vector<double> sample_times =
 			vision_plan_video_sample_times(duration_sec, source_fps, total_frames,
-			                               opt.fps, opt.min_frames, opt.max_frames);
+		                                       opt.fps, opt.min_frames, opt.max_frames);
 		if (sample_times.empty())
 			return fail(err, "failed to plan video sample timestamps", -EINVAL);
 
@@ -769,8 +769,8 @@ int decode_avfoundation_url(NSURL *url, const VideoLoadOptions &opt, DecodedVide
 
 			[gen.p generateCGImageAsynchronouslyForTime:req_time
 						  completionHandler:^(CGImageRef img,
-						                      CMTime actualTime,
-						                      NSError *genErr) {
+			                                              CMTime actualTime,
+			                                              NSError *genErr) {
 						    frame_ptr->image =
 							    img ? CGImageRetain(img) : nullptr;
 						    frame_ptr->actualTime = actualTime;
@@ -796,8 +796,8 @@ int decode_avfoundation_url(NSURL *url, const VideoLoadOptions &opt, DecodedVide
 			if (!cg_img.p) {
 				const std::string msg =
 					gen_err.p ? (std::string("failed to decode video frame: ") +
-					             [[gen_err.p localizedDescription] UTF8String])
-					          : std::string("failed to decode video frame");
+				                     [[gen_err.p localizedDescription] UTF8String])
+						  : std::string("failed to decode video frame");
 				return fail(err, msg.c_str(), -EINVAL);
 			}
 
@@ -941,7 +941,8 @@ int vision_load_video_file(const std::string &path, const VideoLoadOptions &opt,
 		const int e = errno ? errno : EIO;
 		return fail(err, "cannot open video file", -e);
 	}
-	struct stat st{};
+	struct stat st {
+	};
 	if (::fstat(fg.fd, &st) != 0) {
 		const int e = errno ? errno : EIO;
 		return fail(err, "cannot stat video file", -e);

@@ -297,9 +297,9 @@ CGImageRef create_solid_cgimage(int w, int h, uint8_t r, uint8_t g, uint8_t b, u
 	}
 	CGContextRef ctx =
 		CGBitmapContextCreate(rgba.data(), static_cast<size_t>(w), static_cast<size_t>(h),
-		                      8u, static_cast<size_t>(w) * 4u, cs.p,
-		                      static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) |
-		                              static_cast<uint32_t>(kCGBitmapByteOrder32Big));
+	                              8u, static_cast<size_t>(w) * 4u, cs.p,
+	                              static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) |
+	                                      static_cast<uint32_t>(kCGBitmapByteOrder32Big));
 	if (!ctx)
 		return nullptr;
 	CGImageRef img = CGBitmapContextCreateImage(ctx);
