@@ -930,7 +930,95 @@ void test_gptoss_metal_dual_gpu_modes()
 			CHECK(st.generated_ids == ref.generated_ids,
 			      std::string(tag) + " ExpertSplit matches SingleCpu");
 		}
-		std::printf("  %-44s greedy tokens match (SingleMetal/LayerSplit/ExpertSplit)\n",
+		for (int dir = 0; dir < 2; dir++) {
+			EngineOptions pd = base;
+			pd.mode = ExecMode::PrefillDecode;
+			pd.prefill_gpu = (dir == 0) ? GpuChoice::Metal : GpuChoice::Cpu;
+			pd.decode_gpu = (dir == 0) ? GpuChoice::Cpu : GpuChoice::Metal;
+			DualGpuEngine eng;
+			RunStats st;
+			CHECK(eng.init(pd, &err) == 0 &&
+			              eng.generate(prompt, 6u, st, nullptr, &err) == 0,
+			      std::string(tag) + " PrefillDecode (dir=" + std::to_string(dir) +
+			              "): " + err);
+			CHECK(st.generated_ids == ref.generated_ids,
+			      std::string(tag) + " PrefillDecode (dir=" + std::to_string(dir) +
+			              ") matches SingleCpu");
+		}
+		{
+			EngineOptions pa = base;
+			pa.mode = ExecMode::PrefillAccel;
+			pa.prefill_gpu = GpuChoice::Metal;
+			pa.decode_gpu = GpuChoice::Cpu;
+			pa.split_layer = 1u;
+			DualGpuEngine eng;
+			RunStats st;
+			CHECK(eng.init(pa, &err) == 0 &&
+			              eng.generate(prompt, 6u, st, nullptr, &err) == 0,
+			      std::string(tag) + " PrefillAccel (Metal->Cpu): " + err);
+			CHECK(st.generated_ids == ref.generated_ids,
+			      std::string(tag) + " PrefillAccel matches SingleCpu");
+		}
+
+		/* RAM + .cpx SSD PrefixCache parity on SingleMetal (preserves alternating SWA ring + sinks). */
+		std::vector<int32_t> p2 = prompt;
+		std::vector<int32_t> p3 = prompt;
+		for (size_t i = 16u; i < p2.size(); i++) {
+			p2[i] = static_cast<int32_t>(4u + (i * 7u + 3u) % (w.vocab - 4u));
+			p3[i] = static_cast<int32_t>(4u + (i * 11u + 5u) % (w.vocab - 4u));
+		}
+		RunStats ref_p2, ref_p3;
+		{
+			DualGpuEngine eng;
+			CHECK(eng.init(base, &err) == 0 &&
+			              eng.generate(p2, 6u, ref_p2, nullptr, &err) == 0 &&
+			              eng.generate(p3, 6u, ref_p3, nullptr, &err) == 0,
+			      std::string(tag) + " SingleCpu uncached p2/p3: " + err);
+		}
+		const fs::path cache_dir = td.path / (std::string("cpx_") + tag);
+		EngineOptions cached = base;
+		cached.mode = ExecMode::SingleMetal;
+		cached.prefix_cache_slots = 4u;
+		cached.prefix_cache_dir = cache_dir.string();
+		cached.prefix_cache_disk_mb = 32u;
+		{
+			DualGpuEngine eng;
+			GenerateRequest req1{};
+			req1.prompt_ids = prompt;
+			req1.max_tokens = 6u;
+			req1.prefix_checkpoint_pos = 16u;
+			RunStats st1, st2;
+			CHECK(eng.init(cached, &err) == 0 &&
+			              eng.generate(req1, st1, nullptr, &err) == 0 &&
+			              eng.generate(p2, 6u, st2, nullptr, &err) == 0,
+			      std::string(tag) + " SingleMetal RAM PrefixCache: " + err);
+			CHECK(st1.generated_ids == ref.generated_ids,
+			      std::string(tag) + " SingleMetal cached prompt matches SingleCpu");
+			CHECK(st2.prefix_cache_hit && st2.cached_prompt_tokens == 16u,
+			      std::string(tag) + " SingleMetal RAM PrefixCache hit == 16 tokens");
+			CHECK(st2.generated_ids == ref_p2.generated_ids,
+			      std::string(tag) +
+			              " SingleMetal RAM PrefixCache p2 matches SingleCpu");
+			eng.shutdown();
+		}
+		{
+			/* Fresh engine instance reloads checkpoint from .cpx SSD PrefixCache. */
+			DualGpuEngine eng2;
+			RunStats st3;
+			CHECK(eng2.init(cached, &err) == 0 &&
+			              eng2.generate(p3, 6u, st3, nullptr, &err) == 0,
+			      std::string(tag) + " SingleMetal .cpx SSD PrefixCache: " + err);
+			CHECK(st3.prefix_cache_hit && st3.cached_prompt_tokens == 16u,
+			      std::string(tag) +
+			              " SingleMetal .cpx SSD PrefixCache hit == 16 tokens");
+			CHECK(eng2.prefix_cache_stats().disk_hits > 0u,
+			      std::string(tag) + " SingleMetal .cpx disk_hits > 0");
+			CHECK(st3.generated_ids == ref_p3.generated_ids,
+			      std::string(tag) +
+			              " SingleMetal .cpx SSD PrefixCache p3 matches SingleCpu");
+		}
+		std::printf("  %-44s greedy match (SingleMetal/LayerSplit/ExpertSplit/"
+		            "PrefillDecode/PrefillAccel/PrefixCache)\n",
 		            tag);
 	};
 
