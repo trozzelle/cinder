@@ -495,12 +495,14 @@ int vision_compute_video_grid(const VisionConfig &cfg,
 	if (out.grid_h == 0u || out.grid_w == 0u || out.merged_h == 0u || out.merged_w == 0u)
 		return fail(err, "degenerate video vision grid");
 
-	const uint64_t n_patches = static_cast<uint64_t>(out.grid_t) * out.grid_h * out.grid_w;
-	const uint64_t n_vis     = static_cast<uint64_t>(out.grid_t) * out.merged_h * out.merged_w;
-	if (n_patches > 0xffffffffull || n_vis > 0xffffffffull)
+	const unsigned __int128 n_patches_128 =
+		static_cast<unsigned __int128>(out.grid_t) * out.grid_h * out.grid_w;
+	const unsigned __int128 n_vis_128 =
+		static_cast<unsigned __int128>(out.grid_t) * out.merged_h * out.merged_w;
+	if (n_patches_128 > 0xffffffffull || n_vis_128 > 0xffffffffull)
 		return fail(err, "video patch grid overflow");
-	out.n_patches       = static_cast<uint32_t>(n_patches);
-	out.n_visual_tokens = static_cast<uint32_t>(n_vis);
+	out.n_patches       = static_cast<uint32_t>(n_patches_128);
+	out.n_visual_tokens = static_cast<uint32_t>(n_vis_128);
 	out.n_prompt_tokens = out.n_visual_tokens;
 	return 0;
 }
@@ -536,11 +538,11 @@ int vision_preprocess_video(const VisionConfig &cfg,
 	const uint32_t P = cfg.patch_size;
 	const uint32_t T = cfg.temporal_patch_size;
 	const uint32_t m = cfg.spatial_merge_size;
-	const uint64_t p2 = static_cast<uint64_t>(P) * P;
-	const uint64_t pdim_u64 = (p2 <= 0xffffffffull) ? (3ull * T * p2) : (0xffffffffull + 1ull);
-	if (pdim_u64 == 0u || pdim_u64 > 0xffffffffull)
+	const unsigned __int128 pdim_128 =
+		static_cast<unsigned __int128>(3u) * T * P * P;
+	if (pdim_128 == 0u || pdim_128 > 0xffffffffull)
 		return fail(err, "vision patch_dim overflow");
-	out.patch_dim    = static_cast<uint32_t>(pdim_u64);
+	out.patch_dim    = static_cast<uint32_t>(pdim_128);
 	out.image_sha256 = video.sha256;
 
 	std::vector<std::vector<uint8_t>> resized(n_frames);

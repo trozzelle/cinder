@@ -420,6 +420,21 @@ void test_video_grid_and_tubelet_packing()
 		dummy.frames.push_back(make_solid_frame(16u, 16u, 1u, 2u, 3u));
 		PreprocessedImage dummy_pre;
 		CHECK(vision_preprocess_video(ov, dummy, VisionDetailLevel::Auto, dummy_pre, &err) == -EINVAL);
+
+		/* 3-way 64-bit wraparound vector in n_patches/n_vis */
+		VisionConfig gwrap = vc;
+		gwrap.video_min_pixels = 4611686018427387904ull;
+		gwrap.video_max_pixels = 4611686018427387904ull;
+		VisionGridGeometry gwrap_out;
+		CHECK(vision_compute_video_grid(gwrap, 8192u, 2147483648u, 2147483648u,
+						VisionDetailLevel::Auto, gwrap_out, &err) == -EINVAL);
+
+		/* 3-way 64-bit wraparound vector in patch_dim (3 * T * P^2 wraps mod 2^64) */
+		VisionConfig pwrap = vc;
+		pwrap.patch_size = 40960u;
+		pwrap.temporal_patch_size = 3665038760u;
+		CHECK(!pwrap.valid());
+		CHECK(vision_preprocess_video(pwrap, dummy, VisionDetailLevel::Auto, dummy_pre, &err) == -EINVAL);
 	}
 
 	/* Tubelet packing check: 3 solid 64x64 frames -> R, G, B (frame 2 duplicated into t=0,1 of slice 1) */
