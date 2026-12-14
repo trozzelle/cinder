@@ -1352,6 +1352,230 @@ void test_cuda_llama4_smoke(const std::string &mock_path, mock_cuda_state *(*get
 	CHECK(get_state()->active_allocs == 0);
 }
 
+void test_cuda_gemma4_smoke(const std::string &mock_path, mock_cuda_state *(*get_state)(),
+                            void (*reset_state)())
+{
+	TempFile elf_cubin;
+	std::vector<uint8_t> elf_data(128u, 0u);
+	elf_data[0] = 0x7Fu;
+	elf_data[1] = 'E';
+	elf_data[2] = 'L';
+	elf_data[3] = 'F';
+	CHECK(elf_cubin.write_bytes(elf_data.data(), elf_data.size()));
+
+	/* 1. E2B/E4B: hd=512 global + hd=256 SWA, KV sharing, k_eq_v, token PLE, CUDA Graph capture. */
+	{
+		const uint32_t d = 128u, nh = 4u, swa_hd = 256u, full_hd = 512u;
+		const uint32_t ple_dim = 16u, vocab = 32u, n_layers = 4u;
+		TempFile tf;
+		cinder::test_synth::MiniGgufWriter w;
+		w.add_str("general.architecture", "gemma4");
+		w.add_u32("gemma4.context_length", 128u);
+		w.add_u32("gemma4.embedding_length", d);
+		w.add_u32("gemma4.block_count", n_layers);
+		w.add_u32("gemma4.attention.head_count", nh);
+		w.add_u32_arr("gemma4.attention.head_count_kv", {2u, 1u, 2u, 1u});
+		w.add_u32("gemma4.attention.key_length", full_hd);
+		w.add_u32("gemma4.attention.key_length_swa", swa_hd);
+		w.add_u32("gemma4.attention.sliding_window", 4u);
+		w.add_u32_arr("gemma4.attention.sliding_window_pattern", {1u, 0u, 1u, 0u});
+		w.add_u32("gemma4.attention.shared_kv_layers", 2u);
+		w.add_u32_arr("gemma4.feed_forward_length", {128u, 128u, 256u, 256u});
+		w.add_u32("gemma4.embedding_length_per_layer_input", ple_dim);
+		w.add_u32("gemma4.rope.dimension_count", full_hd);
+		w.add_f32("gemma4.rope.freq_base", 1000000.0f);
+		w.add_f32("gemma4.rope.freq_base_swa", 10000.0f);
+		w.add_f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+
+		std::mt19937 rng(7070u);
+		w.add_f32_tensor("token_embd.weight", {d, vocab},
+		                 cinder::test_synth::rvec(rng, d * vocab, 0.1f));
+		w.add_f32_tensor("output_norm.weight", {d}, std::vector<float>(d, 1.0f));
+		w.add_f32_tensor("output.weight", {d, vocab},
+		                 cinder::test_synth::rvec(rng, d * vocab, 0.1f));
+		w.add_f32_tensor("per_layer_token_embd.weight", {n_layers * ple_dim, vocab},
+		                 cinder::test_synth::rvec(rng, n_layers * ple_dim * vocab, 0.1f));
+		w.add_f32_tensor("per_layer_model_proj.weight", {d, n_layers * ple_dim},
+		                 cinder::test_synth::rvec(rng, d * n_layers * ple_dim, 0.1f));
+		w.add_f32_tensor("per_layer_proj_norm.weight", {ple_dim},
+		                 std::vector<float>(ple_dim, 1.0f));
+
+		for (uint32_t l = 0u; l < n_layers; l++) {
+			const std::string p = "blk." + std::to_string(l) + ".";
+			const bool is_swa = (l % 2u) == 0u;
+			const bool owns_kv = (l < 2u);
+			const uint32_t hd = is_swa ? swa_hd : full_hd;
+			const uint32_t kvh = is_swa ? 2u : 1u;
+			const uint32_t d_ff = (l >= 2u) ? 256u : 128u;
+			w.add_f32_tensor(p + "attn_norm.weight", {d}, std::vector<float>(d, 1.0f));
+			w.add_f32_tensor(p + "attn_post_norm.weight", {d},
+			                 std::vector<float>(d, 1.0f));
+			w.add_f32_tensor(p + "ffn_norm.weight", {d}, std::vector<float>(d, 1.0f));
+			w.add_f32_tensor(p + "ffn_post_norm.weight", {d},
+			                 std::vector<float>(d, 1.0f));
+			w.add_f32_tensor(p + "attn_q.weight", {d, nh * hd},
+			                 cinder::test_synth::rvec(rng, d * nh * hd, 0.05f));
+			w.add_f32_tensor(p + "attn_q_norm.weight", {hd},
+			                 std::vector<float>(hd, 1.0f));
+			if (owns_kv) {
+				w.add_f32_tensor(
+					p + "attn_k.weight", {d, kvh * hd},
+					cinder::test_synth::rvec(rng, d * kvh * hd, 0.05f));
+				w.add_f32_tensor(p + "attn_k_norm.weight", {hd},
+				                 std::vector<float>(hd, 1.0f));
+				if (is_swa) {
+					w.add_f32_tensor(
+						p + "attn_v.weight", {d, kvh * hd},
+						cinder::test_synth::rvec(rng, d * kvh * hd, 0.05f));
+				}
+			}
+			w.add_f32_tensor(p + "attn_output.weight", {nh * hd, d},
+			                 cinder::test_synth::rvec(rng, nh * hd * d, 0.05f));
+			w.add_f32_tensor(p + "ffn_gate.weight", {d, d_ff},
+			                 cinder::test_synth::rvec(rng, d * d_ff, 0.05f));
+			w.add_f32_tensor(p + "ffn_up.weight", {d, d_ff},
+			                 cinder::test_synth::rvec(rng, d * d_ff, 0.05f));
+			w.add_f32_tensor(p + "ffn_down.weight", {d_ff, d},
+			                 cinder::test_synth::rvec(rng, d_ff * d, 0.05f));
+			w.add_f32_tensor(p + "inp_gate.weight", {d, ple_dim},
+			                 cinder::test_synth::rvec(rng, d * ple_dim, 0.05f));
+			w.add_f32_tensor(p + "proj.weight", {ple_dim, d},
+			                 cinder::test_synth::rvec(rng, ple_dim * d, 0.05f));
+			w.add_f32_tensor(p + "post_norm.weight", {d}, std::vector<float>(d, 1.0f));
+			w.add_f32_tensor(p + "layer_output_scale.weight", {1u},
+			                 std::vector<float>(1u, 0.8f));
+		}
+		CHECK(w.write(tf.path));
+
+		GgufFile gguf;
+		ModelConfig cfg;
+		CHECK(gguf.open(tf.path) == 0);
+		CHECK(gguf.parse_model_config(cfg) == 0);
+
+		reset_state();
+		auto cu = create_cuda_backend(mock_path, elf_cubin.path);
+		CHECK(cu != nullptr);
+		CHECK(cu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(cu->alloc_state_paged(
+			      KvPoolConfig{64u, 1u, 64u, KvCacheType::F16, KvCacheType::F16}) == 0);
+
+		const int32_t tok = 1;
+		CHECK(cu->set_ple_tokens_slot(0u, &tok, 0u, 1u) == 0);
+		CHECK(cu->embed_tokens(&tok, 1u) == 0);
+		CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 1u) == 0);
+		mock_cuda_state *st = get_state();
+		CHECK(st->captures == 1);
+		CHECK(st->illegal_capture_ops == 0);
+		CHECK(count_cuda_graph_nodes(st, "gqa_attention_paged_ind") +
+		              count_cuda_graph_nodes(st, "gqa_attention_paged_splitk_ind") >=
+		      2);
+		CHECK(count_cuda_graph_nodes(st, "gelu_tanh_mul") == 4);
+		CHECK(count_cuda_graph_nodes(st, "vec_scale") >= 4);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 2. 26B-A4B MoE: parallel dense + GeGluTanh experts + Gemma4TextRouter. */
+	{
+		const uint32_t d = 128u, nh = 4u, hd = 256u, d_ff = 128u, d_ff_exp = 64u;
+		const uint32_t n_exp = 4u, vocab = 32u;
+		TempFile tf;
+		cinder::test_synth::MiniGgufWriter w;
+		w.add_str("general.architecture", "gemma4");
+		w.add_u32("gemma4.context_length", 128u);
+		w.add_u32("gemma4.embedding_length", d);
+		w.add_u32("gemma4.block_count", 2u);
+		w.add_u32("gemma4.attention.head_count", nh);
+		w.add_u32_arr("gemma4.attention.head_count_kv", {2u, 1u});
+		w.add_u32("gemma4.attention.key_length", hd);
+		w.add_u32("gemma4.attention.key_length_swa", hd);
+		w.add_u32("gemma4.attention.sliding_window", 4u);
+		w.add_u32_arr("gemma4.attention.sliding_window_pattern", {1u, 0u});
+		w.add_u32("gemma4.feed_forward_length", d_ff);
+		w.add_u32("gemma4.expert_count", n_exp);
+		w.add_u32("gemma4.expert_used_count", 2u);
+		w.add_u32("gemma4.expert_feed_forward_length", d_ff_exp);
+		w.add_u32("gemma4.rope.dimension_count", hd);
+		w.add_f32("gemma4.rope.freq_base", 1000000.0f);
+		w.add_f32("gemma4.rope.freq_base_swa", 10000.0f);
+		w.add_f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+
+		std::mt19937 rng(8080u);
+		w.add_f32_tensor("token_embd.weight", {d, vocab},
+		                 cinder::test_synth::rvec(rng, d * vocab, 0.1f));
+		w.add_f32_tensor("output_norm.weight", {d}, std::vector<float>(d, 1.0f));
+		w.add_f32_tensor("output.weight", {d, vocab},
+		                 cinder::test_synth::rvec(rng, d * vocab, 0.1f));
+		for (uint32_t l = 0u; l < 2u; l++) {
+			const std::string p = "blk." + std::to_string(l) + ".";
+			const bool is_swa = (l == 0u);
+			const uint32_t kvh = is_swa ? 2u : 1u;
+			w.add_f32_tensor(p + "attn_norm.weight", {d}, std::vector<float>(d, 1.0f));
+			w.add_f32_tensor(p + "attn_post_norm.weight", {d},
+			                 std::vector<float>(d, 1.0f));
+			w.add_f32_tensor(p + "attn_q_norm.weight", {hd},
+			                 std::vector<float>(hd, 1.0f));
+			w.add_f32_tensor(p + "attn_k_norm.weight", {hd},
+			                 std::vector<float>(hd, 1.0f));
+			w.add_f32_tensor(p + "ffn_norm.weight", {d}, std::vector<float>(d, 1.0f));
+			w.add_f32_tensor(p + "ffn_post_norm.weight", {d},
+			                 std::vector<float>(d, 1.0f));
+			w.add_f32_tensor(p + "post_ffw_norm_1.weight", {d},
+			                 std::vector<float>(d, 1.0f));
+			w.add_f32_tensor(p + "pre_ffw_norm_2.weight", {d},
+			                 std::vector<float>(d, 1.0f));
+			w.add_f32_tensor(p + "post_ffw_norm_2.weight", {d},
+			                 std::vector<float>(d, 1.0f));
+			w.add_f32_tensor(p + "attn_q.weight", {d, nh * hd},
+			                 cinder::test_synth::rvec(rng, d * nh * hd, 0.05f));
+			w.add_f32_tensor(p + "attn_k.weight", {d, kvh * hd},
+			                 cinder::test_synth::rvec(rng, d * kvh * hd, 0.05f));
+			if (is_swa) {
+				w.add_f32_tensor(
+					p + "attn_v.weight", {d, kvh * hd},
+					cinder::test_synth::rvec(rng, d * kvh * hd, 0.05f));
+			}
+			w.add_f32_tensor(p + "attn_output.weight", {nh * hd, d},
+			                 cinder::test_synth::rvec(rng, nh * hd * d, 0.05f));
+			w.add_f32_tensor(p + "ffn_gate.weight", {d, d_ff},
+			                 cinder::test_synth::rvec(rng, d * d_ff, 0.05f));
+			w.add_f32_tensor(p + "ffn_up.weight", {d, d_ff},
+			                 cinder::test_synth::rvec(rng, d * d_ff, 0.05f));
+			w.add_f32_tensor(p + "ffn_down.weight", {d_ff, d},
+			                 cinder::test_synth::rvec(rng, d_ff * d, 0.05f));
+			w.add_f32_tensor(p + "ffn_gate_inp.weight", {d, n_exp},
+			                 cinder::test_synth::rvec(rng, d * n_exp, 0.1f));
+			w.add_f32_tensor(p + "ffn_gate_inp.scale", {d},
+			                 std::vector<float>(d, 0.5f));
+			w.add_f32_tensor(p + "ffn_down_exps.scale", {n_exp},
+			                 std::vector<float>(n_exp, 1.25f));
+			w.add_f32_tensor(
+				p + "ffn_gate_up_exps.weight", {d, 2u * d_ff_exp, n_exp},
+				cinder::test_synth::rvec(rng, n_exp * 2u * d_ff_exp * d, 0.05f));
+			w.add_f32_tensor(
+				p + "ffn_down_exps.weight", {d_ff_exp, d, n_exp},
+				cinder::test_synth::rvec(rng, n_exp * d * d_ff_exp, 0.05f));
+		}
+		CHECK(w.write(tf.path));
+
+		GgufFile gguf;
+		ModelConfig cfg;
+		CHECK(gguf.open(tf.path) == 0);
+		CHECK(gguf.parse_model_config(cfg) == 0);
+
+		reset_state();
+		auto cu = create_cuda_backend(mock_path, elf_cubin.path);
+		CHECK(cu != nullptr);
+		CHECK(cu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(cu->alloc_state_paged(
+			      KvPoolConfig{64u, 1u, 64u, KvCacheType::F16, KvCacheType::F16}) == 0);
+
+		const int32_t tok = 2;
+		CHECK(cu->embed_tokens(&tok, 1u) == 0);
+		CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 1u) == 0);
+	}
+	CHECK(get_state()->active_allocs == 0);
+}
+
 void run_tests(const std::string &mock_path)
 {
 	void *dl = dlopen(mock_path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -1369,6 +1593,7 @@ void run_tests(const std::string &mock_path)
 	test_cuda_phi3_smoke(mock_path, get_state, reset_state);
 	test_cuda_gptoss_smoke(mock_path, get_state, reset_state);
 	test_cuda_llama4_smoke(mock_path, get_state, reset_state);
+	test_cuda_gemma4_smoke(mock_path, get_state, reset_state);
 
 	if (g_failures == 0) {
 		std::printf("[PASS] test_engine_cuda_mock: all CUDA backend, scheduler, graph, FP8 f16 fallback, and dual-GPU rejection checks passed\n");

@@ -182,6 +182,9 @@ struct mock_hip_state {
 	int launch_moe_scale_x_slots;
 	int launch_moe_sum_slots;
 	int launch_moe_scale_rows;
+	int launch_rmsnorm_unit_scale;
+	int launch_gelu_tanh_mul;
+	int launch_geglu_mul_rows_f32;
 };
 
 struct mock_hip_state *mock_hip_get_state(void);
