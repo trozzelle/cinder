@@ -11,6 +11,7 @@
 #include "model_config.h"
 
 #include <cstdint>
+#include <cstring>
 
 namespace cinder {
 
@@ -71,6 +72,22 @@ int register_quant_cpu_ops(const QuantCpuOps *ops);
 float fp8_e4m3fn_to_f32(uint8_t b);
 /* Bit-exact IEEE/OCP FP32 -> FP8 E4M3FN encoder (RNE, saturating +/-448, NaN -> 0x7F/0xFF). */
 uint8_t f32_to_fp8_e4m3fn(float v);
+
+/*
+ * Exact OCP MX E8M0 biased-127 exponent decoder:
+ *   e == 0        -> 2^-127 (IEEE-754 FP32 subnormal 0x00400000)
+ *   1 <= e <= 254 -> 2^(e - 127) (IEEE-754 FP32 normal e << 23)
+ *   e == 0xFF     -> 0.0f NaN guard (rejected explicitly by validators/loaders)
+ */
+inline float e8m0_to_f32(uint8_t e)
+{
+	if (e == 0xFFu)
+		return 0.0f;
+	const uint32_t bits = (e == 0u) ? 0x00400000u : (static_cast<uint32_t>(e) << 23);
+	float out = 0.0f;
+	std::memcpy(&out, &bits, sizeof(out));
+	return out;
+}
 
 /* Shared MLX Affine (WeightFormat::MlxAffine) geometry helpers (bits in {2,3,4,5,6,8}, gs in {32,64,128}). */
 inline constexpr uint32_t kMlxAffineBitVariants = 6u;
