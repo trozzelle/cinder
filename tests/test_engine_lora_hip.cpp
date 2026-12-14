@@ -32,6 +32,8 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <random>
@@ -763,6 +765,416 @@ void test_head_screen_bypass_when_lm_head_lora_active(const std::string &mock_pa
 	std::printf("  [PASS] mock-HIP HeadScreen bypass when LmHead LoRA is active\n");
 }
 
+void write_direct_q_mla_gguf(const TempFile &tf)
+{
+	const uint32_t d = 32u, d_ff = 64u, nh = 2u, nope = 8u, rope = 8u;
+	const uint32_t dq = nope + rope, kvl = 16u, v = 16u, vocab = 32u;
+	test_synth::MiniGgufWriter w;
+	w.add_str("general.architecture", "deepseek2");
+	w.add_u32("deepseek2.block_count", 1u);
+	w.add_u32("deepseek2.context_length", 64u);
+	w.add_u32("deepseek2.embedding_length", d);
+	w.add_u32("deepseek2.feed_forward_length", d_ff);
+	w.add_u32("deepseek2.attention.head_count", nh);
+	w.add_u32("deepseek2.attention.head_count_kv", 1u);
+	w.add_f32("deepseek2.attention.layer_norm_rms_epsilon", 1e-5f);
+	w.add_f32("deepseek2.rope.freq_base", 10000.0f);
+	w.add_u32("deepseek2.leading_dense_block_count", 1u);
+	w.add_u32("deepseek2.attention.q_lora_rank", 0u);
+	w.add_u32("deepseek2.attention.kv_lora_rank", kvl);
+	w.add_u32("deepseek2.attention.key_length", kvl + rope);
+	w.add_u32("deepseek2.attention.value_length", kvl);
+	w.add_u32("deepseek2.attention.key_length_mla", dq);
+	w.add_u32("deepseek2.attention.value_length_mla", v);
+	w.add_u32("deepseek2.rope.dimension_count", rope);
+
+	std::mt19937 rng(77u);
+	w.add_matrix_quant("token_embd.weight", d, vocab, GgmlType::F32,
+	                   test_synth::rvec(rng, static_cast<size_t>(vocab) * d, 0.05f));
+	w.add_f32_tensor("output_norm.weight", {d}, test_synth::nvec(rng, d));
+	w.add_matrix_quant("output.weight", d, vocab, GgmlType::F32,
+	                   test_synth::rvec(rng, static_cast<size_t>(vocab) * d, 0.05f));
+	w.add_f32_tensor("blk.0.attn_norm.weight", {d}, test_synth::nvec(rng, d));
+	w.add_matrix_quant("blk.0.attn_q.weight", d, nh * dq, GgmlType::F32,
+	                   test_synth::rvec(rng, static_cast<size_t>(nh) * dq * d, 0.05f));
+	w.add_matrix_quant("blk.0.attn_kv_a_mqa.weight", d, kvl + rope, GgmlType::F32,
+	                   test_synth::rvec(rng, static_cast<size_t>(kvl + rope) * d, 0.05f));
+	w.add_f32_tensor("blk.0.attn_kv_a_norm.weight", {kvl}, test_synth::nvec(rng, kvl));
+	w.add_matrix_quant(
+		"blk.0.attn_kv_b.weight", kvl, nh * (nope + v), GgmlType::F32,
+		test_synth::rvec(rng, static_cast<size_t>(nh) * (nope + v) * kvl, 0.05f));
+	w.add_matrix_quant("blk.0.attn_output.weight", nh * v, d, GgmlType::F32,
+	                   test_synth::rvec(rng, static_cast<size_t>(d) * nh * v, 0.05f));
+	w.add_f32_tensor("blk.0.ffn_norm.weight", {d}, test_synth::nvec(rng, d));
+	w.add_matrix_quant("blk.0.ffn_gate.weight", d, d_ff, GgmlType::F32,
+	                   test_synth::rvec(rng, static_cast<size_t>(d_ff) * d, 0.05f));
+	w.add_matrix_quant("blk.0.ffn_up.weight", d, d_ff, GgmlType::F32,
+	                   test_synth::rvec(rng, static_cast<size_t>(d_ff) * d, 0.05f));
+	w.add_matrix_quant("blk.0.ffn_down.weight", d_ff, d, GgmlType::F32,
+	                   test_synth::rvec(rng, static_cast<size_t>(d) * d_ff, 0.05f));
+	if (!w.write(tf.path))
+		std::abort();
+}
+
+void test_direct_q_mla_attn_q(const std::string &mock_path, const std::string &hsaco_path)
+{
+	reset_mock();
+	TempFile tf;
+	write_direct_q_mla_gguf(tf);
+	GgufFile gguf;
+	ModelConfig cfg;
+	CHECK_EQ(gguf.open(tf.path), 0);
+	CHECK_EQ(gguf.parse_model_config(cfg), 0);
+	CHECK_EQ(cfg.mla.q_lora_rank, 0u);
+
+	{
+		auto hip = create_hip_backend(mock_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK_EQ(hip->load_model(gguf, cfg, 0u, cfg.n_layers, true, true), 0);
+		CHECK_EQ(hip->alloc_state_paged(KvPoolConfig{16u, 2u, 16u}), 0);
+
+		LoraAdapter ad;
+		ad.tensors.push_back(make_lora_tensor("blk.0.attn_q.weight", 32u, 32u, 4u, 1.25f));
+		std::string err;
+		CHECK_EQ(hip->load_lora_adapter(1u, ad, &err), 0);
+
+		const ActiveLoraBinding b{1u, 1.0f};
+		CHECK_EQ(hip->set_active_loras(&b, 1u), 0);
+
+		const int32_t tok = 2;
+		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
+		clear_logs();
+		CHECK_EQ(hip->run_layer_range(0u, cfg.n_layers, 0u, 1u), 0);
+		CHECK_EQ(count_launches_named("lora_project_a_f16"), 1);
+		CHECK_EQ(count_launches_named("lora_project_b_add_f16"), 1);
+
+		const mock_hip_launch_record *la = find_launch("lora_project_a_f16");
+		const mock_hip_launch_record *lb = find_launch("lora_project_b_add_f16");
+		CHECK(la != nullptr && lb != nullptr);
+		CHECK_EQ(la->args[3], 32ULL); /* in_dim */
+		CHECK_EQ(la->args[4], 4ULL);  /* rank */
+		CHECK_EQ(la->args[5], 1ULL);  /* rows */
+		CHECK_EQ(lb->args[3], 4ULL);  /* rank */
+		CHECK_EQ(lb->args[4], 32ULL); /* out_dim */
+		CHECK_EQ(lb->args[5], 32ULL); /* out_stride */
+		CHECK_EQ(lb->args[6], 0ULL);  /* out_offset */
+		CHECK_EQ(lb->args[7], 1ULL);  /* rows */
+		CHECK(std::fabs(u32_bits_to_f32(static_cast<uint32_t>(lb->args[8])) - 1.25f) <
+		      1e-6f);
+	}
+
+	CHECK_EQ(st()->active_allocs, 0);
+	CHECK_EQ(st()->host_malloc_count, st()->host_free_count);
+	CHECK_EQ(st()->free_while_async_pending, 0);
+	std::printf("  [PASS] mock-HIP direct-Q MLA (lw.mla_q) AttnQ LoRA\n");
+}
+
+struct ScopedTempDir {
+	std::string path;
+	explicit ScopedTempDir(const std::string &tag)
+	{
+		path = "/tmp/cinder_lora_hip_" + tag + "_" + std::to_string(::getpid());
+		std::error_code ec;
+		std::filesystem::remove_all(path, ec);
+		std::filesystem::create_directories(path, ec);
+	}
+	~ScopedTempDir()
+	{
+		std::error_code ec;
+		std::filesystem::remove_all(path, ec);
+	}
+};
+
+void write_modernbert_model_dir(const std::string &dir)
+{
+	const std::string cfg = R"({
+		"model_type": "modernbert",
+		"architectures": ["ModernBertModel"],
+		"hidden_size": 32,
+		"num_hidden_layers": 1,
+		"num_attention_heads": 4,
+		"intermediate_size": 64,
+		"vocab_size": 64,
+		"max_position_embeddings": 64,
+		"norm_eps": 1e-5,
+		"global_rope_theta": 160000.0,
+		"local_rope_theta": 10000.0,
+		"global_attn_every_n_layers": 1,
+		"local_attention": 4
+	})";
+	std::ofstream cf(dir + "/config.json", std::ios::binary | std::ios::trunc);
+	cf.write(cfg.data(), static_cast<std::streamsize>(cfg.size()));
+	cf.close();
+
+	struct StEntry {
+		std::string name;
+		std::vector<uint64_t> shape;
+		std::vector<float> vals;
+	};
+	std::vector<StEntry> entries;
+	auto add_zero = [&](const std::string &name, std::vector<uint64_t> shape) {
+		uint64_t ne = 1u;
+		for (uint64_t d : shape)
+			ne *= d;
+		entries.push_back({name, std::move(shape), std::vector<float>(ne, 0.01f)});
+	};
+	add_zero("model.embeddings.tok_embeddings.weight", {64u, 32u});
+	add_zero("model.embeddings.norm.weight", {32u});
+	add_zero("model.layers.0.attn.Wqkv.weight", {96u, 32u});
+	add_zero("model.layers.0.attn.Wo.weight", {32u, 32u});
+	add_zero("model.layers.0.mlp_norm.weight", {32u});
+	add_zero("model.layers.0.mlp.Wi.weight", {128u, 32u});
+	add_zero("model.layers.0.mlp.Wo.weight", {32u, 64u});
+	add_zero("model.final_norm.weight", {32u});
+
+	std::string hdr = "{";
+	uint64_t off = 0u;
+	for (size_t i = 0; i < entries.size(); i++) {
+		const uint64_t nb = static_cast<uint64_t>(entries[i].vals.size()) * sizeof(float);
+		if (i > 0)
+			hdr += ",";
+		hdr += "\"" + entries[i].name + "\":{\"dtype\":\"F32\",\"shape\":[";
+		for (size_t j = 0; j < entries[i].shape.size(); j++) {
+			if (j > 0)
+				hdr += ",";
+			hdr += std::to_string(entries[i].shape[j]);
+		}
+		hdr += "],\"data_offsets\":[" + std::to_string(off) + "," +
+		       std::to_string(off + nb) + "]}";
+		off += nb;
+	}
+	hdr += "}";
+	const uint64_t hlen = hdr.size();
+	std::ofstream sf(dir + "/model.safetensors", std::ios::binary | std::ios::trunc);
+	sf.write(reinterpret_cast<const char *>(&hlen), sizeof(hlen));
+	sf.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+	for (const StEntry &e : entries) {
+		sf.write(reinterpret_cast<const char *>(e.vals.data()),
+		         static_cast<std::streamsize>(e.vals.size() * sizeof(float)));
+	}
+}
+
+void test_bidirectional_split_wqkv(const std::string &mock_path, const std::string &hsaco_path)
+{
+	reset_mock();
+	ScopedTempDir td("modernbert");
+	write_modernbert_model_dir(td.path);
+
+	ModelConfig cfg;
+	std::unique_ptr<ModelStore> store;
+	std::string err;
+	CHECK_EQ(open_model_store(td.path, store, &err), 0);
+	CHECK_EQ(store->parse_model_config(cfg, &err), 0);
+	CHECK(cfg.is_bidirectional());
+
+	{
+		auto hip = create_hip_backend(mock_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK_EQ(hip->load_model(*store, cfg, 0u, cfg.n_layers, true, false), 0);
+		CHECK_EQ(hip->alloc_state_paged(KvPoolConfig{16u, 1u, 16u}), 0);
+
+		/* Shape mismatch on split Wqkv is rejected cleanly */
+		LoraAdapter bad_shape;
+		bad_shape.tensors.push_back(
+			make_lora_tensor("blk.0.attn_qkv.weight", 32u, 64u, 4u, 1.0f));
+		const int allocs_before = st()->active_allocs;
+		CHECK_EQ(hip->load_lora_adapter(1u, bad_shape, &err), -EINVAL);
+		CHECK_EQ(st()->active_allocs, allocs_before);
+
+		/* Mid-upload OOM on the 2nd split target rolls back all device allocations */
+		LoraAdapter good;
+		good.tensors.push_back(
+			make_lora_tensor("blk.0.attn_qkv.weight", 32u, 96u, 4u, 1.5f));
+		st()->fail_malloc_after = 3; /* Q A+B succeed, K A succeeds, K B fails */
+		CHECK_EQ(hip->load_lora_adapter(1u, good, &err), -ENOMEM);
+		st()->fail_malloc_after = -1;
+		CHECK_EQ(st()->active_allocs, allocs_before);
+
+		/* Successful split Wqkv load dispatches 3 LoRA residuals with out_offset = 0 */
+		CHECK_EQ(hip->load_lora_adapter(1u, good, &err), 0);
+		const ActiveLoraBinding b{1u, 1.0f};
+		CHECK_EQ(hip->set_active_loras(&b, 1u), 0);
+
+		const int32_t toks[2] = {1, 2};
+		CHECK_EQ(hip->embed_tokens(toks, 2u), 0);
+		clear_logs();
+		CHECK_EQ(hip->run_layer_range(0u, cfg.n_layers, 0u, 2u), 0);
+		CHECK_EQ(count_launches_named("lora_project_a_f16"), 3);
+		CHECK_EQ(count_launches_named("lora_project_b_add_f16"), 3);
+
+		const mock_hip_launch_record *lb0 = find_launch("lora_project_b_add_f16", 0);
+		const mock_hip_launch_record *lb1 = find_launch("lora_project_b_add_f16", 1);
+		const mock_hip_launch_record *lb2 = find_launch("lora_project_b_add_f16", 2);
+		CHECK(lb0 != nullptr && lb1 != nullptr && lb2 != nullptr);
+		const mock_hip_launch_record *lbs[3] = {lb0, lb1, lb2};
+		for (int i = 0; i < 3; i++) {
+			CHECK_EQ(lbs[i]->args[3], 4ULL);  /* rank */
+			CHECK_EQ(lbs[i]->args[4], 32ULL); /* out_dim */
+			CHECK_EQ(lbs[i]->args[5], 32ULL); /* out_stride */
+			CHECK_EQ(lbs[i]->args[6], 0ULL);  /* out_offset */
+			CHECK_EQ(lbs[i]->args[7], 2ULL);  /* rows */
+			CHECK(std::fabs(u32_bits_to_f32(static_cast<uint32_t>(lbs[i]->args[8])) -
+			                1.5f) < 1e-6f);
+		}
+		CHECK(lb0->args[1] != lb1->args[1] && lb1->args[1] != lb2->args[1] &&
+		      lb0->args[1] != lb2->args[1]);
+	}
+
+	CHECK_EQ(st()->active_allocs, 0);
+	CHECK_EQ(st()->host_malloc_count, st()->host_free_count);
+	CHECK_EQ(st()->free_while_async_pending, 0);
+	std::printf("  [PASS] mock-HIP bidirectional split Wqkv LoRA & OOM rollback\n");
+}
+
+void test_scratch_growth_oom_rollback_and_graph_safety(const std::string &mock_path,
+                                                       const std::string &hsaco_path)
+{
+	reset_mock();
+	TempFile tf;
+	write_qwen3_test_gguf(tf);
+	GgufFile gguf;
+	ModelConfig cfg;
+	CHECK_EQ(gguf.open(tf.path), 0);
+	CHECK_EQ(gguf.parse_model_config(cfg), 0);
+
+	{
+		auto hip = create_hip_backend(mock_path, hsaco_path);
+		CHECK(hip != nullptr);
+		hip->set_hip_graph_enabled(true);
+		CHECK_EQ(hip->load_model(gguf, cfg, 0u, cfg.n_layers, true, true), 0);
+		CHECK_EQ(hip->alloc_state_paged(KvPoolConfig{16u, 2u, 16u}), 0);
+
+		LoraAdapter ad_r4;
+		ad_r4.tensors.push_back(
+			make_lora_tensor("blk.0.attn_q.weight", 32u, 32u, 4u, 1.5f));
+		LoraAdapter ad_r8;
+		ad_r8.tensors.push_back(
+			make_lora_tensor("blk.0.attn_q.weight", 32u, 32u, 8u, 1.0f));
+		LoraAdapter ad_r16;
+		ad_r16.tensors.push_back(
+			make_lora_tensor("blk.0.attn_q.weight", 32u, 32u, 16u, 2.0f));
+
+		std::string err;
+		CHECK_EQ(hip->load_lora_adapter(1u, ad_r4, &err), 0);
+		CHECK_EQ(hip->load_lora_adapter(2u, ad_r8, &err), 0);
+
+		const ActiveLoraBinding b_r4{1u, 1.0f};
+		CHECK_EQ(hip->set_active_loras(&b_r4, 1u), 0);
+
+		int32_t tok = 1;
+		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
+		CHECK_EQ(hip->run_layer_range(0u, cfg.n_layers, 0u, 1u), 0);
+		CHECK_EQ(st()->captures, 1);
+		CHECK_EQ(st()->live_graph_execs, 1);
+		CHECK_EQ(st()->illegal_capture_ops, 0);
+
+		/* 1. OOM growing scratch in set_active_loras preserves rank-4 buffer & graph safety */
+		const int allocs_with_r4 = st()->active_allocs;
+		const ActiveLoraBinding b_r8{2u, 1.0f};
+		st()->fail_malloc_after = 0;
+		CHECK_EQ(hip->set_active_loras(&b_r8, 1u), -ENOMEM);
+		st()->fail_malloc_after = -1;
+		CHECK_EQ(st()->active_allocs, allocs_with_r4);
+
+		/* Rolled-back adapter 1 remains capture-safe on scale change */
+		const ActiveLoraBinding b_r4_scaled{1u, 0.5f};
+		CHECK_EQ(hip->set_active_loras(&b_r4_scaled, 1u), 0);
+		clear_logs();
+		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
+		CHECK_EQ(hip->run_layer_range(0u, cfg.n_layers, 1u, 1u), 0);
+		CHECK_EQ(st()->captures, 2);
+		CHECK_EQ(st()->illegal_capture_ops, 0);
+		CHECK_EQ(count_graph_nodes_named("lora_project_a_f16"), 1);
+
+		/* 2. OOM growing scratch during active reload preserves old adapter & scratch */
+		const int allocs_before_reload = st()->active_allocs;
+		st()->fail_malloc_after = 2; /* A + B upload succeed, scratch realloc fails */
+		CHECK_EQ(hip->load_lora_adapter(1u, ad_r16, &err), -ENOMEM);
+		st()->fail_malloc_after = -1;
+		CHECK_EQ(st()->active_allocs, allocs_before_reload);
+
+		/* Old adapter 1 (rank 4, scale 1.5 * 0.5 = 0.75) still runs capture-safely */
+		const ActiveLoraBinding b_r4_recheck{1u, 0.25f};
+		CHECK_EQ(hip->set_active_loras(&b_r4_recheck, 1u), 0);
+		clear_logs();
+		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
+		CHECK_EQ(hip->run_layer_range(0u, cfg.n_layers, 2u, 1u), 0);
+		CHECK_EQ(st()->captures, 3);
+		CHECK_EQ(st()->illegal_capture_ops, 0);
+		CHECK_EQ(count_graph_nodes_named("lora_project_a_f16"), 1);
+		bool saw_r4_old = false;
+		for (int i = 0; i < st()->graph_node_log_count; i++) {
+			if (std::strcmp(st()->graph_node_log[i].name, "lora_project_b_add_f16") ==
+			            0 &&
+			    st()->graph_node_log[i].args[3] == 4ULL &&
+			    std::fabs(u32_bits_to_f32(static_cast<uint32_t>(
+					      st()->graph_node_log[i].args[8])) -
+			              0.375f) < 1e-6f) {
+				saw_r4_old = true;
+			}
+		}
+		CHECK(saw_r4_old);
+
+		/* 3. Subsequent successful growth to rank 8 updates scratch without token-buf teardown */
+		CHECK_EQ(hip->set_active_loras(&b_r8, 1u), 0);
+		clear_logs();
+		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
+		CHECK_EQ(hip->run_layer_range(0u, cfg.n_layers, 3u, 1u), 0);
+		CHECK_EQ(st()->captures, 4);
+		CHECK_EQ(st()->illegal_capture_ops, 0);
+		CHECK_EQ(count_graph_nodes_named("lora_project_a_f16"), 1);
+	}
+
+	CHECK_EQ(st()->live_graphs, 0);
+	CHECK_EQ(st()->live_graph_execs, 0);
+	CHECK_EQ(st()->graph_bad_destroys, 0);
+	CHECK_EQ(st()->active_allocs, 0);
+	CHECK_EQ(st()->host_malloc_count, st()->host_free_count);
+	CHECK_EQ(st()->free_while_async_pending, 0);
+	std::printf("  [PASS] mock-HIP LoRA scratch-growth OOM rollback & graph capture safety\n");
+}
+
+void test_embed_only_shard_lora_noop(const std::string &mock_path, const std::string &hsaco_path)
+{
+	reset_mock();
+	TempFile tf;
+	write_qwen3_test_gguf(tf);
+	GgufFile gguf;
+	ModelConfig cfg;
+	CHECK_EQ(gguf.open(tf.path), 0);
+	CHECK_EQ(gguf.parse_model_config(cfg), 0);
+
+	{
+		auto hip = create_hip_backend(mock_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK_EQ(hip->load_model(gguf, cfg, 0u, 0u, /*load_embed=*/true,
+		                         /*load_head=*/false),
+		         0);
+		CHECK_EQ(hip->alloc_state_paged(KvPoolConfig{16u, 1u, 16u}), 0);
+
+		LoraAdapter ad;
+		ad.tensors.push_back(make_lora_tensor("blk.0.attn_q.weight", 32u, 32u, 4u, 1.0f));
+		ad.tensors.push_back(make_lora_tensor("output.weight", 32u, 32u, 4u, 1.0f));
+
+		std::string err;
+		const int allocs_before = st()->active_allocs;
+		CHECK_EQ(hip->load_lora_adapter(1u, ad, &err), 0);
+		CHECK_EQ(st()->active_allocs, allocs_before);
+
+		const ActiveLoraBinding b{1u, 1.0f};
+		CHECK_EQ(hip->set_active_loras(&b, 1u), 0);
+		const int32_t tok = 1;
+		CHECK_EQ(hip->embed_tokens(&tok, 1u), 0);
+		hip->unload_lora_adapter(1u);
+		CHECK_EQ(hip->set_active_loras(nullptr, 0u), 0);
+	}
+
+	CHECK_EQ(st()->active_allocs, 0);
+	CHECK_EQ(st()->host_malloc_count, st()->host_free_count);
+	CHECK_EQ(st()->free_while_async_pending, 0);
+	std::printf("  [PASS] mock-HIP embed-only pipeline shard LoRA zero-target no-op\n");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -796,6 +1208,10 @@ int main(int argc, char **argv)
 	test_prefill_decode_dispatch_stacked_and_fused(mock_path, elf_hsaco.path);
 	test_hip_graph_invalidation_on_adapter_switch(mock_path, elf_hsaco.path);
 	test_head_screen_bypass_when_lm_head_lora_active(mock_path, elf_hsaco.path);
+	test_direct_q_mla_attn_q(mock_path, elf_hsaco.path);
+	test_bidirectional_split_wqkv(mock_path, elf_hsaco.path);
+	test_scratch_growth_oom_rollback_and_graph_safety(mock_path, elf_hsaco.path);
+	test_embed_only_shard_lora_noop(mock_path, elf_hsaco.path);
 
 	if (g_failures != 0) {
 		std::fprintf(stderr, "test_engine_lora_hip: %d FAILED\n", g_failures);
