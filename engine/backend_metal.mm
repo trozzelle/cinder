@@ -5043,7 +5043,7 @@ private:
 		if (n_tokens <= scratch_tokens_ && x_norm_buf_ != nil &&
 		    qsa_scores_max_blk_ >= need_qsa_blk && qsa_sel_max_blk_ >= need_qsa_sel &&
 		    dsa_scores_max_blk_ >= need_dsa_blk &&
-		    (!moe_group_scratch_wanted() || moe_sorted_x_buf_ != nil) &&
+		    (!moe_group_scratch_wanted() || moe_indirect_buf_ != nil) &&
 		    (!custom_moe_scratch_wanted() ||
 		     (moe_raw_gu_buf_ != nil && moe_sorted_x_buf_ != nil && moe_ones_buf_ != nil &&
 		      moe_indirect_gu_buf_ != nil)) &&
@@ -6947,6 +6947,7 @@ private:
 			offset:(lw.has_output_gate ? q_off : 0u) atIndex:2];
 		[enc setBuffer:attn_out_buf_ offset:q_off atIndex:3];
 		[enc setBytes:&rp length:sizeof(rp) atIndex:4];
+		[enc setBuffer:dummy_buf_ offset:0 atIndex:5];
 		[enc dispatchThreadgroups:MTLSizeMake(nh, n_tokens, 1u)
 		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 	}

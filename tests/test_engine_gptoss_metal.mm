@@ -802,6 +802,20 @@ void test_gptoss_metal_formats_and_attn_paths()
 		std::printf("  %-44s norm_diff=%.3e\n", "gptoss metal fused vs hf-f32", fh_diff);
 		CHECK(fs_diff <= 1e-4, "Metal fused interleaved matches Metal split");
 		CHECK(fh_diff <= 1e-4, "Metal GGUF fused matches Metal HF F32");
+
+		/* Switching an already-loaded backend from Scalar -> Auto with n_tokens <= scratch_tokens_
+		 * must allocate grouped-MoE indirect scratch and preserve parity. */
+		CHECK(mf->set_matmul_path(MatmulPath::Auto) == 0,
+		      "switch loaded Metal backend from Scalar to Auto");
+		mf->reset_slot(0u);
+		std::vector<float> out_after_switch;
+		CHECK(run_loaded_scenario_body(*mf, c_fused, sc, out_after_switch),
+		      "run loaded gptoss backend after Scalar->Auto switch");
+		const double sw_diff =
+			max_abs(out_fused, out_after_switch) / std::max(1.0, ref_peak(out_fused));
+		std::printf("  %-44s norm_diff=%.3e\n", "gptoss metal Scalar->Auto switch",
+		            sw_diff);
+		CHECK(sw_diff <= 2e-3, "Metal Scalar->Auto switch matches Scalar output");
 	}
 
 	/* 3. Split-K decode (seq_len >= 512) + FlashAttention prefill (Auto) */
