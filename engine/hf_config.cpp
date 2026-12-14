@@ -738,6 +738,10 @@ bool hf_map_to_canonical(const std::string &stripped,
 	if (sub == "self_attn.o_proj.bias")   { out_canon = pfx + "attn_output.bias"; return true; }
 	if (sub == "self_attn.q_norm.weight") { out_canon = pfx + "attn_q_norm.weight"; return true; }
 	if (sub == "self_attn.k_norm.weight") { out_canon = pfx + "attn_k_norm.weight"; return true; }
+	if (sub == "self_attn.sinks" || sub == "self_attn.sinks.weight") {
+		out_canon = pfx + "attn_sinks.weight";
+		return true;
+	}
 
 	/* DeepSeek-family MLA attention (kv_a_proj_with_mqa emits [kv_lora_rank | rope] rows). */
 	if (sub == "self_attn.q_a_proj.weight")           { out_canon = pfx + "attn_q_a.weight"; return true; }
@@ -788,9 +792,69 @@ bool hf_map_to_canonical(const std::string &stripped,
 	}
 
 	if (sub == "mlp.gate.weight")                   { out_canon = pfx + "ffn_gate_inp.weight"; return true; }
+	if (sub == "mlp.router.weight") {
+		out_canon = pfx + "ffn_gate_inp.weight";
+		return true;
+	}
+	if (sub == "mlp.router.bias") {
+		out_canon = pfx + "ffn_gate_inp.bias";
+		return true;
+	}
+	if (sub == "mlp.switch_mlp.gate_up_proj.weight") {
+		out_canon = pfx + "ffn_gate_up_exps.weight";
+		return true;
+	}
+	if (sub == "mlp.switch_mlp.gate_up_proj.bias") {
+		out_canon = pfx + "ffn_gate_up_exps.bias";
+		return true;
+	}
 	if (sub == "mlp.switch_mlp.gate_proj.weight")   { out_canon = pfx + "ffn_gate_exps.weight"; return true; }
+	if (sub == "mlp.switch_mlp.gate_proj.bias") {
+		out_canon = pfx + "ffn_gate_exps.bias";
+		return true;
+	}
 	if (sub == "mlp.switch_mlp.up_proj.weight")     { out_canon = pfx + "ffn_up_exps.weight"; return true; }
+	if (sub == "mlp.switch_mlp.up_proj.bias") {
+		out_canon = pfx + "ffn_up_exps.bias";
+		return true;
+	}
 	if (sub == "mlp.switch_mlp.down_proj.weight")   { out_canon = pfx + "ffn_down_exps.weight"; return true; }
+	if (sub == "mlp.switch_mlp.down_proj.bias") {
+		out_canon = pfx + "ffn_down_exps.bias";
+		return true;
+	}
+	if (sub == "mlp.experts.gate_up_proj.weight") {
+		out_canon = pfx + "ffn_gate_up_exps.weight";
+		return true;
+	}
+	if (sub == "mlp.experts.gate_up_proj.bias" || sub == "mlp.experts.gate_up_proj_bias") {
+		out_canon = pfx + "ffn_gate_up_exps.bias";
+		return true;
+	}
+	if (sub == "mlp.experts.gate_proj.weight") {
+		out_canon = pfx + "ffn_gate_exps.weight";
+		return true;
+	}
+	if (sub == "mlp.experts.gate_proj.bias" || sub == "mlp.experts.gate_proj_bias") {
+		out_canon = pfx + "ffn_gate_exps.bias";
+		return true;
+	}
+	if (sub == "mlp.experts.up_proj.weight") {
+		out_canon = pfx + "ffn_up_exps.weight";
+		return true;
+	}
+	if (sub == "mlp.experts.up_proj.bias" || sub == "mlp.experts.up_proj_bias") {
+		out_canon = pfx + "ffn_up_exps.bias";
+		return true;
+	}
+	if (sub == "mlp.experts.down_proj.weight") {
+		out_canon = pfx + "ffn_down_exps.weight";
+		return true;
+	}
+	if (sub == "mlp.experts.down_proj.bias" || sub == "mlp.experts.down_proj_bias") {
+		out_canon = pfx + "ffn_down_exps.bias";
+		return true;
+	}
 	if (sub == "mlp.shared_expert_gate.weight")     { out_canon = pfx + "ffn_gate_inp_shexp.weight"; return true; }
 	if (sub == "mlp.shared_expert.gate_proj.weight"){ out_canon = pfx + "ffn_gate_shexp.weight"; return true; }
 	if (sub == "mlp.shared_expert.up_proj.weight")  { out_canon = pfx + "ffn_up_shexp.weight"; return true; }
@@ -1024,6 +1088,8 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.arch = ArchKind::Gemma;
 	else if (mtype == "phi3" || mtype == "phi4")
 		out_cfg.arch = ArchKind::Phi3;
+	else if (mtype == "gpt_oss")
+		out_cfg.arch = ArchKind::GptOss;
 	else if (glm5_hf_model_type_supported(mtype))
 		out_cfg.arch = ArchKind::Glm5Next;
 	else if (mla_hf_model_type_supported(mtype, tc, rt))
@@ -1103,7 +1169,8 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 
 	if (!get_u32_any(tc, rt, "num_experts", out_cfg.n_experts))
 		get_u32_any(tc, rt, "num_local_experts", out_cfg.n_experts);
-	get_u32_any(tc, rt, "num_experts_per_tok", out_cfg.n_experts_used);
+	if (!get_u32_any(tc, rt, "num_experts_per_tok", out_cfg.n_experts_used))
+		get_u32_any(tc, rt, "experts_per_token", out_cfg.n_experts_used);
 	get_u32_any(tc, rt, "moe_intermediate_size", out_cfg.d_ff_expert);
 	if (out_cfg.n_experts > 0u && out_cfg.d_ff_expert == 0u)
 		out_cfg.d_ff_expert = out_cfg.d_ff;
@@ -1432,6 +1499,30 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		    out_cfg.max_seq_len > 0u && out_cfg.sliding_window >= out_cfg.max_seq_len) {
 			/* Phi-3.5 / Phi-4-mini ship sentinel sliding_window >= max_seq_len for full attention. */
 			out_cfg.sliding_window = 0u;
+		}
+		if (out_cfg.arch == ArchKind::GptOss) {
+			out_cfg.has_attn_sinks = true;
+			out_cfg.moe_softmax_after_topk = true;
+			out_cfg.moe_router_bias_pre_gate = true;
+			out_cfg.moe_gate_up_interleaved = true;
+			out_cfg.ffn_act = FfnActivation::GptOssSwiGlu;
+			out_cfg.swiglu_limit = 7.0f;
+			out_cfg.swiglu_alpha = 1.702f;
+			out_cfg.swiglu_up_bias = 1.0f;
+			if (get_f32_any(tc, rt, "swiglu_limit", out_cfg.swiglu_limit)) {
+				if (!std::isfinite(out_cfg.swiglu_limit) ||
+				    out_cfg.swiglu_limit < 0.0f) {
+					set_err(err, "invalid negative or non-finite swiglu_limit "
+					             "in config.json");
+					return -EINVAL;
+				}
+			}
+			if (out_cfg.sliding_window > 0u && out_cfg.layer_sliding_windows.empty()) {
+				out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
+				for (uint32_t l = 0u; l < out_cfg.n_layers; l++)
+					out_cfg.layer_sliding_windows[l] =
+						((l & 1u) == 0u) ? out_cfg.sliding_window : 0u;
+			}
 		}
 		if (out_cfg.arch == ArchKind::Gemma) {
 			if (out_cfg.d_model > 0u)
@@ -2263,6 +2354,9 @@ void hf_reconcile_model_config(
 		if (find_tensor(mtp_pfx + "nextn.eh_proj.weight") == nullptr)
 			cfg.n_mtp_layers = 0u;
 	}
+	if (cfg.arch == ArchKind::GptOss)
+		cfg.moe_gate_up_interleaved =
+			(find_tensor("blk.0.ffn_gate_up_exps.weight") != nullptr);
 
 	std::vector<uint32_t> found_ple;
 	for (uint32_t l = 0u; l < cfg.n_layers; l++) {

@@ -147,8 +147,9 @@ struct CpuLayerWeights {
 	std::vector<float> attn_q_norm_w;
 	std::vector<float> attn_k_norm_w;
 	bool has_fused_qkv = false;
-	TensorView attn_qkv_full; /* fused QKV for FullAttention (ModernBERT) */
+	TensorView attn_qkv_full; /* fused QKV for FullAttention (ModernBERT / Phi-3/4) */
 	std::vector<float> attn_qkv_bias;
+	std::vector<float> attn_sinks; /* [n_heads] per-head attention sink logits (gpt-oss) */
 	bool               has_output_gate = false;
 
 	/* MLA attention (cfg.arch == DeepSeekMla): replaces the FullAttention projections above */
@@ -222,6 +223,10 @@ struct CpuLayerWeights {
 	bool       fused_gate_up_exps = false;
 	TensorView ffn_down_exps;     /* [d_ff_expert, d_model, n_experts] */
 	uint32_t   d_ff_expert        = 0u;
+	std::vector<float> ffn_gate_up_exps_bias; /* [n_experts * 2 * d_ff_expert] (optional) */
+	std::vector<float> ffn_gate_exps_bias;    /* [n_experts * d_ff_expert] (optional) */
+	std::vector<float> ffn_up_exps_bias;      /* [n_experts * d_ff_expert] (optional) */
+	std::vector<float> ffn_down_exps_bias;    /* [n_experts * d_model] (optional) */
 
 	/* MoE Shared Expert */
 	bool               has_shared_expert = false;
@@ -3028,6 +3033,7 @@ private:
 	{
 		switch (act) {
 		case FfnActivation::SwiGlu:
+		case FfnActivation::GptOssSwiGlu:
 			return x / (1.0f + std::expf(-x));
 		case FfnActivation::GeluExact:
 		case FfnActivation::GeGluExact:
@@ -3648,6 +3654,27 @@ private:
 		lw.d_ff_expert   = m.d_ff_expert;
 		lw.is_moe        = true;
 
+		if (m.gate_up_exps_bias) {
+			int rc = load_f32_vec(store, m.gate_up_exps_bias, lw.ffn_gate_up_exps_bias);
+			if (rc != 0)
+				return rc;
+		}
+		if (m.gate_exps_bias) {
+			int rc = load_f32_vec(store, m.gate_exps_bias, lw.ffn_gate_exps_bias);
+			if (rc != 0)
+				return rc;
+		}
+		if (m.up_exps_bias) {
+			int rc = load_f32_vec(store, m.up_exps_bias, lw.ffn_up_exps_bias);
+			if (rc != 0)
+				return rc;
+		}
+		if (m.down_exps_bias) {
+			int rc = load_f32_vec(store, m.down_exps_bias, lw.ffn_down_exps_bias);
+			if (rc != 0)
+				return rc;
+		}
+
 		if (!m.router)
 			return 0; /* experts_only */
 
@@ -3831,6 +3858,9 @@ private:
 			if (m.full_attn.q_norm && (rc = load_f32_vec(store, m.full_attn.q_norm, lw.attn_q_norm_w)) != 0)
 				return rc;
 			if (m.full_attn.k_norm && (rc = load_f32_vec(store, m.full_attn.k_norm, lw.attn_k_norm_w)) != 0)
+				return rc;
+			if (m.full_attn.sinks &&
+			    (rc = load_f32_vec(store, m.full_attn.sinks, lw.attn_sinks)) != 0)
 				return rc;
 
 			if (m.full_attn.qsa.present) {
@@ -5211,8 +5241,12 @@ private:
 					if (sc > max_s)
 						max_s = sc;
 				}
+				const bool has_sink = (lw.attn_sinks.size() == nh);
+				const float sink_val = has_sink ? lw.attn_sinks[h] : 0.0f;
+				if (has_sink && sink_val > max_s)
+					max_s = sink_val;
 
-				float sum_e = 0.0f;
+				float sum_e = has_sink ? std::expf(sink_val - max_s) : 0.0f;
 				for (uint32_t idx_s = 0; idx_s < n_attend; idx_s++) {
 					const float e = std::expf(scores[idx_s] - max_s);
 					scores[idx_s] = e;
@@ -5453,8 +5487,12 @@ private:
 					if (sc > max_s)
 						max_s = sc;
 				}
+				const bool has_sink = (lw.attn_sinks.size() == nh);
+				const float sink_val = has_sink ? lw.attn_sinks[h] : 0.0f;
+				if (has_sink && sink_val > max_s)
+					max_s = sink_val;
 
-				float sum_e = 0.0f;
+				float sum_e = has_sink ? std::expf(sink_val - max_s) : 0.0f;
 				for (uint32_t idx_s = 0; idx_s < n_attend; idx_s++) {
 					const float e = std::expf(scores[idx_s] - max_s);
 					scores[idx_s] = e;
@@ -5723,7 +5761,11 @@ private:
 		const uint32_t top_k = cfg_.n_experts_used;
 
 		std::vector<float> logits(static_cast<size_t>(n_tokens) * n_exp);
-		matmul(x_norm, n_tokens, lw.ffn_gate_inp, nullptr, logits.data());
+		const std::vector<float> *pre_gate_bias =
+			(cfg_.moe_router_bias_pre_gate && lw.router_bias.size() == n_exp)
+				? &lw.router_bias
+				: nullptr;
+		matmul(x_norm, n_tokens, lw.ffn_gate_inp, pre_gate_bias, logits.data());
 
 		if (cfg_.uses_mla()) {
 			/* DeepSeek routing: sigmoid + score-correction bias + group limit (noaux_tc) or V2 softmax. */
@@ -5750,6 +5792,37 @@ private:
 		std::vector<std::pair<float, uint32_t>> probs(n_exp);
 		for (uint32_t t = 0; t < n_tokens; t++) {
 			const float *lt = logits.data() + static_cast<size_t>(t) * n_exp;
+			if (cfg_.moe_softmax_after_topk) {
+				for (uint32_t e = 0; e < n_exp; e++)
+					probs[e] = {lt[e], e};
+				std::partial_sort(probs.begin(),
+				                  probs.begin() + static_cast<ptrdiff_t>(top_k),
+				                  probs.end(), [](const auto &a, const auto &b) {
+							  if (a.first != b.first)
+								  return a.first > b.first;
+							  return a.second < b.second;
+						  });
+				float max_k = -std::numeric_limits<float>::infinity();
+				for (uint32_t k = 0; k < top_k; k++) {
+					if (probs[k].first > max_k)
+						max_k = probs[k].first;
+				}
+				float sum_k = 0.0f;
+				for (uint32_t k = 0; k < top_k; k++) {
+					probs[k].first = std::expf(probs[k].first - max_k);
+					sum_k += probs[k].first;
+				}
+				const float inv_k =
+					(sum_k > 0.0f) ? (cfg_.expert_weights_scale / sum_k) : 0.0f;
+				for (uint32_t k = 0; k < top_k; k++) {
+					exp_ids[static_cast<size_t>(t) * top_k + k] =
+						static_cast<int32_t>(probs[k].second);
+					exp_weights[static_cast<size_t>(t) * top_k + k] =
+						probs[k].first * inv_k;
+				}
+				continue;
+			}
+
 			float max_l = -std::numeric_limits<float>::infinity();
 			for (uint32_t e = 0; e < n_exp; e++) {
 				if (lt[e] > max_l)
@@ -5805,7 +5878,19 @@ private:
 
 		std::vector<float> gate(d_ff_exp);
 		std::vector<float> up(d_ff_exp);
+		std::vector<float> gate_up;
+		if (lw.fused_gate_up_exps && cfg_.moe_gate_up_interleaved)
+			gate_up.resize(static_cast<size_t>(2u) * d_ff_exp);
 		std::vector<float> down(d);
+		const bool use_gptoss_act = (cfg_.ffn_act == FfnActivation::GptOssSwiGlu);
+		const bool has_gu_bias = (lw.ffn_gate_up_exps_bias.size() ==
+		                          static_cast<size_t>(cfg_.n_experts) * 2u * d_ff_exp);
+		const bool has_g_bias = (lw.ffn_gate_exps_bias.size() ==
+		                         static_cast<size_t>(cfg_.n_experts) * d_ff_exp);
+		const bool has_u_bias = (lw.ffn_up_exps_bias.size() ==
+		                         static_cast<size_t>(cfg_.n_experts) * d_ff_exp);
+		const bool has_d_bias =
+			(lw.ffn_down_exps_bias.size() == static_cast<size_t>(cfg_.n_experts) * d);
 
 		for (uint32_t t = 0; t < n_tokens; t++) {
 			const float *xt = x_norm + static_cast<size_t>(t) * d;
@@ -5820,24 +5905,95 @@ private:
 					continue;
 				const float w = exp_weights[static_cast<size_t>(t) * top_k + k];
 
-				TensorView wg, wu;
-				if (lw.fused_gate_up_exps) {
-					wg = expert_slice_2d(lw.ffn_gate_up_exps, eid, 0u, d_ff_exp);
-					wu = expert_slice_2d(lw.ffn_gate_up_exps, eid, d_ff_exp, d_ff_exp);
+				if (lw.fused_gate_up_exps && cfg_.moe_gate_up_interleaved) {
+					TensorView wgu = expert_slice_2d(lw.ffn_gate_up_exps, eid,
+					                                 0u, 2u * d_ff_exp);
+					matmul(xt, 1u, wgu, nullptr, gate_up.data());
+					if (has_gu_bias) {
+						const float *bgu =
+							lw.ffn_gate_up_exps_bias.data() +
+							static_cast<size_t>(eid) * 2u * d_ff_exp;
+						for (uint32_t r = 0u; r < 2u * d_ff_exp; r++)
+							gate_up[r] += bgu[r];
+					}
+					for (uint32_t i = 0u; i < d_ff_exp; i++) {
+						const float g = gate_up[2u * i];
+						const float u = gate_up[2u * i + 1u];
+						gate[i] =
+							use_gptoss_act
+								? gpt_oss_swiglu_f32(
+									  g, u, cfg_.swiglu_limit,
+									  cfg_.swiglu_alpha,
+									  cfg_.swiglu_up_bias)
+								: ((cfg_.swiglu_limit > 0.0f)
+						                           ? mla_swiglu(
+										     g, u,
+										     cfg_.swiglu_limit)
+						                           : silu_f32(g) * u);
+					}
 				} else {
-					wg = expert_slice_2d(lw.ffn_gate_exps, eid);
-					wu = expert_slice_2d(lw.ffn_up_exps, eid);
+					TensorView wg, wu;
+					if (lw.fused_gate_up_exps) {
+						wg = expert_slice_2d(lw.ffn_gate_up_exps, eid, 0u,
+						                     d_ff_exp);
+						wu = expert_slice_2d(lw.ffn_gate_up_exps, eid,
+						                     d_ff_exp, d_ff_exp);
+					} else {
+						wg = expert_slice_2d(lw.ffn_gate_exps, eid);
+						wu = expert_slice_2d(lw.ffn_up_exps, eid);
+					}
+					matmul(xt, 1u, wg, nullptr, gate.data());
+					matmul(xt, 1u, wu, nullptr, up.data());
+					if (lw.fused_gate_up_exps && has_gu_bias) {
+						const float *bgu =
+							lw.ffn_gate_up_exps_bias.data() +
+							static_cast<size_t>(eid) * 2u * d_ff_exp;
+						for (uint32_t i = 0u; i < d_ff_exp; i++) {
+							gate[i] += bgu[i];
+							up[i] += bgu[d_ff_exp + i];
+						}
+					} else {
+						if (has_g_bias) {
+							const float *bg =
+								lw.ffn_gate_exps_bias.data() +
+								static_cast<size_t>(eid) * d_ff_exp;
+							for (uint32_t i = 0u; i < d_ff_exp; i++)
+								gate[i] += bg[i];
+						}
+						if (has_u_bias) {
+							const float *bu =
+								lw.ffn_up_exps_bias.data() +
+								static_cast<size_t>(eid) * d_ff_exp;
+							for (uint32_t i = 0u; i < d_ff_exp; i++)
+								up[i] += bu[i];
+						}
+					}
+					for (uint32_t i = 0u; i < d_ff_exp; i++) {
+						gate[i] =
+							use_gptoss_act
+								? gpt_oss_swiglu_f32(
+									  gate[i], up[i],
+									  cfg_.swiglu_limit,
+									  cfg_.swiglu_alpha,
+									  cfg_.swiglu_up_bias)
+								: ((cfg_.swiglu_limit > 0.0f)
+						                           ? mla_swiglu(
+										     gate[i], up[i],
+										     cfg_.swiglu_limit)
+						                           : silu_f32(gate[i]) *
+						                                     up[i]);
+					}
 				}
 				TensorView wd = expert_slice_2d(lw.ffn_down_exps, eid);
-
-				matmul(xt, 1u, wg, nullptr, gate.data());
-				matmul(xt, 1u, wu, nullptr, up.data());
-				for (uint32_t i = 0; i < d_ff_exp; i++)
-					gate[i] = (cfg_.swiglu_limit > 0.0f) ? mla_swiglu(gate[i], up[i], cfg_.swiglu_limit)
-									     : silu_f32(gate[i]) * up[i];
 				matmul(gate.data(), 1u, wd, nullptr, down.data());
+				if (has_d_bias) {
+					const float *bd = lw.ffn_down_exps_bias.data() +
+					                  static_cast<size_t>(eid) * d;
+					for (uint32_t i = 0u; i < d; i++)
+						down[i] += bd[i];
+				}
 
-				for (uint32_t i = 0; i < d; i++)
+				for (uint32_t i = 0u; i < d; i++)
 					yt[i] += w * down[i];
 			}
 		}

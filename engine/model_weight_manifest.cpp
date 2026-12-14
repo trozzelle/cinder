@@ -38,6 +38,17 @@ int validate_f32_vector_tensor(const TensorView *tv, uint64_t expected_elems)
 	return 0;
 }
 
+int validate_expert_bias_tensor(const TensorView *tv, uint64_t d_out, uint32_t n_experts)
+{
+	if (!tv)
+		return -ENOENT;
+	if (tv->type != GgmlType::F32 && tv->type != GgmlType::F16 && tv->type != GgmlType::BF16)
+		return -EINVAL;
+	if (tv->ndims != 2u || tv->dims[0] != d_out || tv->dims[1] != n_experts)
+		return -EINVAL;
+	return 0;
+}
+
 int validate_conv1d_tensor_shape(const TensorView *conv, uint32_t conv_k, uint32_t channels)
 {
 	if (!conv)
@@ -428,6 +439,12 @@ int resolve_moe_weights(const ModelStore &store,
 		} else if (cfg.has_router_bias) {
 			return -ENOENT;
 		}
+	} else if (!experts_only && cfg.moe_router_bias_pre_gate) {
+		if (const TensorView *rb = store.find_tensor(pfx + "ffn_gate_inp.bias")) {
+			if (validate_f32_vector_tensor(rb, cfg.n_experts) != 0)
+				return -EINVAL;
+			out.router_bias = rb;
+		}
 	}
 
 	const TensorView *gu_exps = store.find_tensor(pfx + "ffn_gate_up_exps.weight");
@@ -462,6 +479,31 @@ int resolve_moe_weights(const ModelStore &store,
 	}
 	out.down_exps   = d_exps;
 	out.d_ff_expert = d_ff_exp;
+
+	if (out.fused_gate_up) {
+		if (const TensorView *bg = store.find_tensor(pfx + "ffn_gate_up_exps.bias")) {
+			if (validate_expert_bias_tensor(bg, 2u * static_cast<uint64_t>(d_ff_exp),
+			                                cfg.n_experts) != 0)
+				return -EINVAL;
+			out.gate_up_exps_bias = bg;
+		}
+	} else {
+		if (const TensorView *bg = store.find_tensor(pfx + "ffn_gate_exps.bias")) {
+			if (validate_expert_bias_tensor(bg, d_ff_exp, cfg.n_experts) != 0)
+				return -EINVAL;
+			out.gate_exps_bias = bg;
+		}
+		if (const TensorView *bu = store.find_tensor(pfx + "ffn_up_exps.bias")) {
+			if (validate_expert_bias_tensor(bu, d_ff_exp, cfg.n_experts) != 0)
+				return -EINVAL;
+			out.up_exps_bias = bu;
+		}
+	}
+	if (const TensorView *bd = store.find_tensor(pfx + "ffn_down_exps.bias")) {
+		if (validate_expert_bias_tensor(bd, cfg.d_model, cfg.n_experts) != 0)
+			return -EINVAL;
+		out.down_exps_bias = bd;
+	}
 
 	if (!experts_only) {
 		const TensorView *sg  = store.find_tensor(pfx + "ffn_gate_shexp.weight");
@@ -857,6 +899,14 @@ int resolve_layer_weights(const ModelStore &store,
 			if (validate_f32_vector_tensor(kn, cfg.head_dim) != 0)
 				return -EINVAL;
 			lw.full_attn.k_norm = kn;
+		}
+		if (const TensorView *sinks =
+		            find_tensor_any(store, pfx, {"attn_sinks.weight", "attn_sinks"})) {
+			if (validate_f32_vector_tensor(sinks, cfg.n_heads) != 0)
+				return -EINVAL;
+			lw.full_attn.sinks = sinks;
+		} else if (cfg.has_attn_sinks) {
+			return -ENOENT;
 		}
 
 		/* Optional QSA Sparse Indexer weights (split q_proj+k_proj or fused qk_proj) */

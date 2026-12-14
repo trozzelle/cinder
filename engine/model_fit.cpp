@@ -768,6 +768,8 @@ const char *fit_arch_name(ArchKind a)
 		return "gemma3";
 	case ArchKind::Phi3:
 		return "phi3";
+	case ArchKind::GptOss:
+		return "gpt-oss";
 	}
 	return "unknown";
 }
