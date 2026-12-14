@@ -84,7 +84,11 @@ void print_usage(const char *prog)
 		"Prompt & Sampling:\n"
 		"  --prompt <text>             Input prompt (default: \"Hello\")\n"
 		"  --system <text>             Optional system prompt for chat template\n"
-		"  --image <path>              Attach an image or PDF (repeatable; max 32 decoded images/pages;\n"
+		"  --image <path>              Attach an image or PDF (repeatable; max 32 decoded "
+		"images/pages;\n"
+		"                              requires a vision-capable model or --mmproj)\n"
+		"  --video <path>              Attach a video or animated GIF (MP4, MOV, M4V, "
+		"WebM, GIF; repeatable;\n"
 		"                              requires a vision-capable model or --mmproj)\n"
 		"  --no-chat / --raw           Pass prompt directly without chat template\n"
 		"  --chat                      Wrap prompt in model chat template (default)\n"
@@ -249,6 +253,28 @@ bool raw_image_marker(const Tokenizer &tok, const VisionConfig &vcfg, std::vecto
 	return true;
 }
 
+bool raw_video_marker(const Tokenizer &tok, const VisionConfig &cfg, std::vector<int32_t> &out)
+{
+	out.clear();
+	int32_t vid_id = cfg.video_token_id;
+	if (vid_id < 0)
+		vid_id = tok.find_special_token_id("<|video_pad|>");
+	if (vid_id < 0)
+		return false;
+	const int32_t s = cfg.vision_start_token_id >= 0
+	                          ? cfg.vision_start_token_id
+	                          : tok.find_special_token_id("<|vision_start|>");
+	const int32_t e = cfg.vision_end_token_id >= 0
+	                          ? cfg.vision_end_token_id
+	                          : tok.find_special_token_id("<|vision_end|>");
+	if (s >= 0)
+		out.push_back(s);
+	out.push_back(vid_id);
+	if (e >= 0)
+		out.push_back(e);
+	return true;
+}
+
 /* Loads every --image path (images or PDFs, one DecodedImage per image/page). Returns 0 or -1 (message on stderr). */
 int load_cli_images(const std::vector<std::string> &paths, const EngineOptions &opts,
 		    std::vector<DecodedImage> &decoded)
@@ -273,6 +299,61 @@ int load_cli_images(const std::vector<std::string> &paths, const EngineOptions &
 	return 0;
 }
 
+int load_cli_videos(const std::vector<std::string> &paths, const EngineOptions &opts,
+                    bool native_video, std::vector<DecodedImage> &images,
+                    std::vector<DecodedVideo> &videos)
+{
+	VideoLoadOptions base_vopt;
+	base_vopt.allow_local_files = true;
+	base_vopt.fps = opts.video_fps;
+	base_vopt.min_frames = 2u;
+	base_vopt.max_frames = opts.max_video_frames;
+	base_vopt.max_raw_bytes = opts.max_video_bytes;
+	for (const std::string &path : paths) {
+		VideoLoadOptions vopt = base_vopt;
+		if (!native_video) {
+			if (images.size() >= kMaxCliImages) {
+				std::fprintf(
+					stderr,
+					"Error: too many images/frames (max %zu per request)\n",
+					kMaxCliImages);
+				return -1;
+			}
+			const uint32_t remaining =
+				static_cast<uint32_t>(kMaxCliImages - images.size());
+			vopt.max_frames = std::min<uint32_t>(vopt.max_frames, remaining);
+			vopt.min_frames = std::min<uint32_t>(vopt.min_frames, vopt.max_frames);
+		}
+		DecodedVideo vid;
+		std::string verr;
+		if (vision_load_video_file(path, vopt, vid, &verr) != 0) {
+			std::fprintf(stderr, "Error: failed to load --video '%s': %s\n",
+			             path.c_str(), verr.empty() ? "decode failed" : verr.c_str());
+			return -1;
+		}
+		if (!vision_decoded_video_pixels_within_budget(images, videos, vid)) {
+			std::fprintf(
+				stderr,
+				"Error: total decoded image/video pixels exceed 64 MP limit\n");
+			return -1;
+		}
+		if (native_video) {
+			videos.push_back(std::move(vid));
+		} else {
+			if (images.size() + vid.frames.size() > kMaxCliImages) {
+				std::fprintf(
+					stderr,
+					"Error: too many images/frames (max %zu per request)\n",
+					kMaxCliImages);
+				return -1;
+			}
+			for (DecodedImage &f : vid.frames)
+				images.push_back(std::move(f));
+		}
+	}
+	return 0;
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char **argv)
@@ -290,6 +371,7 @@ int main(int argc, char **argv)
 	std::string scope_model;
 	bool        disable_lookup = false;
 	std::vector<std::string> image_paths;
+	std::vector<std::string> video_paths;
 
 	auto require_arg = [&](int &i, const char *flag) -> const char * {
 		if (i + 1 >= argc) {
@@ -326,6 +408,13 @@ int main(int argc, char **argv)
 				return 2;
 			}
 			image_paths.emplace_back(v);
+		} else if (arg == "--video") {
+			const char *v = require_arg(i, "--video");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: invalid --video\n");
+				return 2;
+			}
+			video_paths.emplace_back(v);
 		} else if (arg == "--no-chat" || arg == "--raw") {
 			use_chat = false;
 		} else if (arg == "--chat") {
@@ -405,16 +494,26 @@ int main(int argc, char **argv)
 	const ModelConfig &cfg = engine.config();
 	const Tokenizer &tok = engine.tokenizer();
 
-	std::vector<DecodedImage>      images;
+	std::vector<DecodedImage> images;
+	std::vector<DecodedVideo> videos;
 	std::vector<VisionGridGeometry> geoms;
-	if (!image_paths.empty()) {
+	std::vector<VideoPromptSpec> vspecs;
+	if (!image_paths.empty() || !video_paths.empty()) {
 		if (!engine.has_vision()) {
-			std::fprintf(stderr, "Error: --image requires a vision-capable model (embedded vision.* "
-					     "tensors or --mmproj) and vision enabled (not --no-vision)\n");
+			std::fprintf(stderr,
+			             "Error: --image/--video requires a vision-capable model "
+			             "(embedded vision.* "
+			             "tensors or --mmproj) and vision enabled (not --no-vision)\n");
 			engine.shutdown();
 			return 1;
 		}
-		if (load_cli_images(image_paths, opts, images) != 0) {
+		if (!image_paths.empty() && load_cli_images(image_paths, opts, images) != 0) {
+			engine.shutdown();
+			return 1;
+		}
+		const bool native_vid = vision_uses_native_video(engine.vision_config());
+		if (!video_paths.empty() &&
+		    load_cli_videos(video_paths, opts, native_vid, images, videos) != 0) {
 			engine.shutdown();
 			return 1;
 		}
@@ -427,6 +526,26 @@ int main(int argc, char **argv)
 				engine.shutdown();
 				return 1;
 			}
+		}
+		vspecs.resize(videos.size());
+		for (size_t k = 0; k < videos.size(); k++) {
+			std::string gerr;
+			if (videos[k].frames.empty() ||
+			    vision_compute_video_grid(
+				    engine.vision_config(),
+				    static_cast<uint32_t>(videos[k].frames.size()),
+				    videos[k].frames[0].width, videos[k].frames[0].height,
+				    VisionDetailLevel::Auto, vspecs[k].geom, &gerr) != 0) {
+				std::fprintf(stderr, "Error: video %zu geometry: %s\n", k,
+				             gerr.empty() ? "invalid video" : gerr.c_str());
+				engine.shutdown();
+				return 1;
+			}
+			vspecs[k].slice_timestamps_sec = vision_video_slice_timestamps(
+				videos[k].timestamps_sec,
+				engine.vision_config().temporal_patch_size);
+			if (vspecs[k].slice_timestamps_sec.size() != vspecs[k].geom.grid_t)
+				vspecs[k].slice_timestamps_sec.assign(vspecs[k].geom.grid_t, 0.0);
 		}
 	}
 
@@ -442,7 +561,13 @@ int main(int argc, char **argv)
 			part.image_index = k;
 			user_msg.parts.push_back(std::move(part));
 		}
-		if (!images.empty()) {
+		for (size_t k = 0; k < videos.size(); k++) {
+			ChatContentPart part;
+			part.kind = ChatContentPart::Kind::Video;
+			part.video_index = k;
+			user_msg.parts.push_back(std::move(part));
+		}
+		if (!images.empty() || !videos.empty()) {
 			ChatContentPart text;
 			text.kind = ChatContentPart::Kind::Text;
 			text.text = prompt;
@@ -459,32 +584,46 @@ int main(int argc, char **argv)
 	} else {
 		const bool add_bos = tok.should_add_bos(prompt);
 		prompt_ids = tok.encode(prompt, add_bos);
-		if (!images.empty()) {
-			std::vector<int32_t> marker;
-			if (!raw_image_marker(tok, engine.vision_config(), marker)) {
+		if (!images.empty() || !videos.empty()) {
+			std::vector<int32_t> imarker, vmarker;
+			if (!images.empty() &&
+			    !raw_image_marker(tok, engine.vision_config(), imarker)) {
 				std::fprintf(stderr, "Error: image placeholder token not found in vocabulary\n");
 				engine.shutdown();
 				return 1;
 			}
-			std::vector<int32_t> with_images;
-			with_images.reserve(prompt_ids.size() + images.size() * marker.size());
+			if (!videos.empty() &&
+			    !raw_video_marker(tok, engine.vision_config(), vmarker)) {
+				std::fprintf(
+					stderr,
+					"Error: video placeholder token not found in vocabulary\n");
+				engine.shutdown();
+				return 1;
+			}
+			std::vector<int32_t> with_media;
+			with_media.reserve(prompt_ids.size() + images.size() * imarker.size() +
+			                   videos.size() * vmarker.size());
 			size_t head = (add_bos && !prompt_ids.empty()) ? 1u : 0u;
-			with_images.insert(with_images.end(), prompt_ids.begin(),
-					   prompt_ids.begin() + static_cast<ptrdiff_t>(head));
+			with_media.insert(with_media.end(), prompt_ids.begin(),
+			                  prompt_ids.begin() + static_cast<ptrdiff_t>(head));
 			for (size_t k = 0; k < images.size(); k++)
-				with_images.insert(with_images.end(), marker.begin(), marker.end());
-			with_images.insert(with_images.end(), prompt_ids.begin() + static_cast<ptrdiff_t>(head),
-					   prompt_ids.end());
-			prompt_ids = std::move(with_images);
+				with_media.insert(with_media.end(), imarker.begin(), imarker.end());
+			for (size_t k = 0; k < videos.size(); k++)
+				with_media.insert(with_media.end(), vmarker.begin(), vmarker.end());
+			with_media.insert(with_media.end(),
+			                  prompt_ids.begin() + static_cast<ptrdiff_t>(head),
+			                  prompt_ids.end());
+			prompt_ids = std::move(with_media);
 		}
 	}
 	std::vector<VisionImageSpan> image_spans;
-	if (!images.empty()) {
+	if (!images.empty() || !videos.empty()) {
 		std::vector<int32_t> expanded;
 		std::string          xerr;
-		if (tok.expand_multimodal_prompt(engine.vision_config(), geoms, prompt_ids, expanded, image_spans,
-						 &xerr) != 0) {
-			std::fprintf(stderr, "Error expanding image placeholders: %s\n", xerr.c_str());
+		if (tok.expand_multimodal_prompt(engine.vision_config(), geoms, vspecs, prompt_ids,
+		                                 expanded, image_spans, &xerr) != 0) {
+			std::fprintf(stderr, "Error expanding multimodal placeholders: %s\n",
+			             xerr.c_str());
 			engine.shutdown();
 			return 1;
 		}
@@ -499,9 +638,11 @@ int main(int argc, char **argv)
 	GenerateRequest req;
 	req.prompt_ids = prompt_ids;
 	req.max_tokens = opts.max_tokens;
-	if (!images.empty()) {
+	if (!images.empty() || !videos.empty()) {
 		req.image_details.assign(images.size(), VisionDetailLevel::Auto);
-		req.images      = std::move(images);
+		req.images = std::move(images);
+		req.video_details.assign(videos.size(), VisionDetailLevel::Auto);
+		req.videos = std::move(videos);
 		req.image_spans = std::move(image_spans);
 	}
 	if (!steer_spec.empty() || disable_lookup) {

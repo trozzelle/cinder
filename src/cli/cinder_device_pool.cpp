@@ -1159,6 +1159,12 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m,
 		add("--max-pdf-pages", std::to_string(*m.max_pdf_pages));
 	if (m.pdf_dpi)
 		add("--pdf-dpi", std::to_string(*m.pdf_dpi));
+	if (m.video_fps)
+		add("--video-fps", fmt_double(*m.video_fps, "%.15g"));
+	if (m.max_video_frames)
+		add("--max-video-frames", std::to_string(*m.max_video_frames));
+	if (m.max_video_bytes)
+		add("--max-video-bytes", std::to_string(*m.max_video_bytes));
 	if (!m.draft_mode.empty())
 		add("--draft-mode", m.draft_mode);
 	if (m.draft_tokens)

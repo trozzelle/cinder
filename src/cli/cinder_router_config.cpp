@@ -577,6 +577,9 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--allow-image-urls", "allow_image_urls"},
 	{"--max-pdf-pages", "max_pdf_pages"},
 	{"--pdf-dpi", "pdf_dpi"},
+	{"--video-fps", "video_fps"},
+	{"--max-video-frames", "max_video_frames"},
+	{"--max-video-bytes", "max_video_bytes"},
 	{"--dflash2-model", nullptr},
 };
 
@@ -762,6 +765,9 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	                                  "allow_image_urls",
 	                                  "max_pdf_pages",
 	                                  "pdf_dpi",
+	                                  "video_fps",
+	                                  "max_video_frames",
+	                                  "max_video_bytes",
 	                                  "draft_mode",
 	                                  "draft_tokens",
 	                                  "matmul_path",
@@ -996,6 +1002,19 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			return rc;
 		if (present)
 			m.pdf_dpi = pu;
+		double vf = 0.0;
+		if (int rc = get_double(d, t, "video_fps", 0.1, 30.0, vf, present))
+			return rc;
+		if (present)
+			m.video_fps = vf;
+		if (int rc = get_uint(d, t, "max_video_frames", 1, 128, pu, present))
+			return rc;
+		if (present)
+			m.max_video_frames = pu;
+		if (int rc = get_uint(d, t, "max_video_bytes", 1048576, 268435456, pu, present))
+			return rc;
+		if (present)
+			m.max_video_bytes = pu;
 		if (const TomlValue *vv = t.find("vision_gpu")) {
 			VisionGpuChoice choice{};
 			if (!vv->is_string() || !parse_vision_gpu(vv->str, choice))
