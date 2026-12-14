@@ -83,6 +83,15 @@ struct ChildProcessOps {
 	std::function<int(const std::string &model_path, KvCacheType k, KvCacheType v, ModelFootprint &out,
 			  std::string *err)>
 		inspect_model;
+	/*
+	 * Optional ISQ-aware inspection (populated by make_posix_child_ops). When set and
+	 * model.weights is non-empty and not "none", computes the post-ISQ footprint (resolving
+	 * weights = "auto" against hw and locked bytes) and returns the resolved scheme string.
+	 */
+	std::function<int(const RouterModelConfig &model, const HardwareProfile &hw,
+	                  AutoPolicy policy, uint64_t locked_metal, uint64_t locked_hip,
+	                  ModelFootprint &out, std::string &out_resolved_weights, std::string *err)>
+		inspect_model_isq;
 	/* Monotonic milliseconds; drives LRU order and idle TTLs (defaults to steady_clock). */
 	std::function<int64_t()> now_ms;
 	/*

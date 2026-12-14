@@ -894,6 +894,11 @@ int inspect_model_footprint_store(const ModelStore &store,
 		}
 	}
 	out.weight_format_label = std::move(dominant_fmt);
+	if (const auto *isq_store = dynamic_cast<const IsqModelStore *>(&store);
+	    isq_store && isq_store->quantized_tensor_count() > 0u) {
+		out.weight_format_label +=
+			std::string(" (ISQ ") + isq_scheme_name(isq_store->scheme()) + ")";
+	}
 	out.total_weight_bytes  = total_bytes;
 	out.routed_expert_bytes = routed_bytes;
 	out.shared_trunk_bytes  = sat_sub(total_bytes, routed_bytes);
@@ -985,12 +990,9 @@ int inspect_model_footprint_store(const ModelStore &store,
 	return 0;
 }
 
-int inspect_model_footprint(const std::string &model_path,
-			    KvCacheType kv_k,
-			    KvCacheType kv_v,
-			    ModelFootprint &out,
-			    std::string *err,
-			    RecurrentStateFormat live_state_format)
+int inspect_model_footprint(const std::string &model_path, KvCacheType kv_k, KvCacheType kv_v,
+                            ModelFootprint &out, std::string *err,
+                            RecurrentStateFormat live_state_format, const IsqOptions &isq)
 {
 	std::unique_ptr<ModelStore> store;
 	int rc = open_model_store(model_path, store, err, ModelStoreOpenMode::Metadata);
@@ -1000,6 +1002,8 @@ int inspect_model_footprint(const std::string &model_path,
 	rc = store->parse_model_config(cfg, err);
 	if (rc != 0)
 		return rc;
+	if (!isq.is_auto && isq.scheme != IsqScheme::None)
+		store = wrap_model_store_isq(std::move(store), isq);
 	return inspect_model_footprint_store(*store, cfg, kv_k, kv_v, out, live_state_format);
 }
 

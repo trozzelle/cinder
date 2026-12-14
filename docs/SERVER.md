@@ -33,6 +33,7 @@ Common server flags:
 | `--pd-min-prompt-tokens <N>` | `256` | Short-prompt / uncached-suffix decode-GPU bypass threshold for `prefill-decode` and `prefill-accel` (`0` = always offload). |
 | `--max-queue <N>` | `16` | Maximum queued HTTP requests before returning `503`. |
 | `--context-len <N>` | `4096` | KV cache context length per sequence. `auto` (or `0`) sizes it to the free memory and fails to start with the planner's reason if no context fits. |
+| `--weights <mode>` | `none` | Load-time in-situ quantization for `F32`/`F16`/`BF16` checkpoints (`none`, `auto`, `q8_0`, `fp8`, `q4_0`, `mlx8`, `mlx4`, `mxfp4`). `auto` selects the highest precision in `[none, q8_0, mlx4, q4_0]` that fits available VRAM; already-quantized checkpoints pass through untouched. |
 | `--kv-type <type>` | `f16` | KV cache format for K and V (`f16`, `bf16`, `f8_e4m3` / `fp8`, `q8_0`, `q4_0`, `tq4`, `tq3`); override individually with `--kv-type-k` / `--kv-type-v`. `tq4` and `tq3` apply an orthogonal block-32 Randomized Walsh-Hadamard transform (RHT32) to improve low-bit outlier accuracy. |
 | `--state-format <fmt>` | `fp32` | Live recurrent state storage format for GDN and KDA layers (`fp32`, `bf16`). `bf16` halves live recurrent state VRAM while keeping causal conv states and inner chunk math in FP32. |
 | `--cached-state-format <fmt>` | `auto` | Cached snapshot recurrent state format (`auto`, `fp32`, `bf16`, `q8_0`). `auto` matches `--state-format`; `q8_0` compresses cached recurrent snapshots in host RAM and `.cpx` SSD files by ~3.8x vs FP32. |
@@ -263,6 +264,7 @@ mode = "auto"           # auto | single-hip | single-metal | layer-split | exper
 auto_policy = "hip-first"
 pin = true              # preloaded at startup; exempt from LRU eviction & idle TTL
 context_len = 8192
+weights = "auto"        # none | auto | q8_0 | fp8 | q4_0 | mlx8 | mlx4 | mxfp4 (optional [router] default)
 kv_type = "q8_0"
 
 [models.profiles.fast]

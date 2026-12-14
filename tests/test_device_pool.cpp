@@ -1505,6 +1505,17 @@ void test_child_args()
 	CHECK_STR(flag_value(x, "--second-gpu"), "hip");
 	CHECK_STR(flag_value(x, "--split-layer"), "<absent>");
 
+	/* ISQ --weights forwarding: emitted for active schemes/auto, omitted for empty or "none". */
+	RouterModelConfig isq_m = tuned;
+	isq_m.weights = "mlx4";
+	CHECK_STR(flag_value(build_child_serve_args(isq_m, single, "/p"), "--weights"), "mlx4");
+	isq_m.weights = "auto";
+	CHECK_STR(flag_value(build_child_serve_args(isq_m, single, "/p"), "--weights"), "auto");
+	isq_m.weights = "none";
+	CHECK_STR(flag_value(build_child_serve_args(isq_m, single, "/p"), "--weights"), "<absent>");
+	isq_m.weights.clear();
+	CHECK_STR(flag_value(build_child_serve_args(isq_m, single, "/p"), "--weights"), "<absent>");
+
 	/* The router never leaks the external key or CORS settings to a child and never asks it to
 	 * choose its own placement. */
 	for (const auto &arg : expected_layer) {

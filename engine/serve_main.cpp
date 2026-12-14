@@ -168,6 +168,12 @@ void print_usage(const char *prog)
 		"unlimited, default: 20)\n"
 		"  --cache-history-spacing <N> Min token spacing for superseded SSD checkpoints (0 "
 		"= keep all, default: 512)\n"
+		"  --weights <mode>            Load-time in-situ quantization (ISQ) for "
+		"F32/F16/BF16 "
+		"checkpoints:\n"
+		"                              none | auto | q8_0 | fp8 | q4_0 | mlx8 | mlx4 | "
+		"mxfp4 "
+		"(default: none)\n"
 		"  --kv-type <type>            KV cache format for K and V: f16 | bf16 | f8_e4m3 | "
 		"fp8 | q8_0 | q4_0 | tq4 | tq3 (default: f16)\n"
 		"  --kv-type-k <type>          Override K cache format: f16 | bf16 | f8_e4m3 | fp8 "
@@ -384,16 +390,20 @@ int main(int argc, char **argv)
 			frc = -EIO;
 		if (frc == 0)
 			frc = store->parse_model_config(cfg, &ferr);
-		ModelFootprint fp;
-		if (frc == 0)
-			frc = inspect_model_footprint_store(*store, cfg, sopts.engine.kv_type_k, sopts.engine.kv_type_v,
-							    fp, sopts.engine.state_format);
+		uint64_t extra_vision_bytes = 0u;
 		if (frc == 0 && !sopts.engine.mmproj_path.empty() &&
 		    sopts.engine.vision_gpu != VisionGpuChoice::Disabled)
-			frc = apply_mmproj_footprint(sopts.engine.mmproj_path, fp, &ferr);
+			frc = inspect_mmproj_vision_bytes(sopts.engine.mmproj_path,
+			                                  extra_vision_bytes, &ferr);
 		FitRequest freq;
 		if (frc == 0)
 			frc = build_engine_fit_request(sopts.engine, *store, cfg, freq, &ferr);
+		if (frc == 0 && sopts.engine.isq.is_auto && !sopts.engine.auto_mode &&
+		    sopts.engine.mode == ExecMode::SingleCuda) {
+			ferr = "--weights auto is not supported for single-cuda; "
+			       "specify an explicit scheme (e.g. --weights q8_0 or --weights mlx4)";
+			frc = -ENOTSUP;
+		}
 		if (frc != 0) {
 			std::fprintf(stderr, "Error: %s\n", ferr.empty() ? std::strerror(-frc) : ferr.c_str());
 			return 1;
@@ -404,6 +414,32 @@ int main(int argc, char **argv)
 		if (fit_request_needs_hip(freq))
 			hip_online = probe_hip_device_vram(sopts.engine.hip_lib_path, hip_total, hip_free);
 		const HardwareProfile hw = detect_host_hardware_profile(hip_online, hip_total, hip_free, 0u);
+		if (sopts.engine.isq.is_auto) {
+			IsqScheme resolved = IsqScheme::None;
+			frc = resolve_auto_isq_scheme(*store, cfg, hw, freq, sopts.engine.isq,
+			                              resolved, nullptr, sopts.engine.state_format,
+			                              extra_vision_bytes);
+			if (frc != 0) {
+				std::fprintf(stderr, "Error: auto ISQ resolution failed\n");
+				return 1;
+			}
+			sopts.engine.isq.is_auto = false;
+			sopts.engine.isq.scheme = resolved;
+		}
+		if (sopts.engine.isq.scheme != IsqScheme::None)
+			store = wrap_model_store_isq(std::move(store), sopts.engine.isq);
+		ModelFootprint fp;
+		frc = inspect_model_footprint_store(*store, cfg, sopts.engine.kv_type_k,
+		                                    sopts.engine.kv_type_v, fp,
+		                                    sopts.engine.state_format);
+		if (frc != 0) {
+			std::fprintf(stderr, "Error: %s\n", std::strerror(-frc));
+			return 1;
+		}
+		if (extra_vision_bytes > 0u) {
+			fp.vision_bytes = extra_vision_bytes;
+			fp.has_vision = true;
+		}
 		const FitPlan plan = plan_model_fit(fp, hw, freq);
 		const std::string out = json_output
 						? (format_fit_plan_json(fp, hw, plan) + "\n")

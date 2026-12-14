@@ -887,6 +887,7 @@ void test_router_config_forbidden_extra_args()
 		{"--auto-policy", "auto_policy"},
 		{"--context-len", "context_len"},
 		{"--context", "context_len"},
+		{"--weights", "weights"},
 		{"--kv-type", "kv_type"},
 		{"--kv-type-k", "kv_type_k"},
 		{"--kv-type-v", "kv_type_v"},
@@ -1644,6 +1645,52 @@ system_prompt = "Be exact."
 	std::printf("  [PASS] extended profile keys & Ollama overlays\n");
 }
 
+void test_router_config_weights_isq()
+{
+	ConfigFixture fx;
+	const std::string model_file = fx.td.at("m.gguf");
+	write_file(model_file, "GGUF");
+	RouterConfig cfg;
+	std::string err;
+	const std::string toml = "[router]\n"
+	                         "discover_cache = false\n"
+	                         "weights = \"auto\"\n"
+	                         "\n"
+	                         "[[models]]\n"
+	                         "id = \"inherited\"\n"
+	                         "model = \"" +
+	                         model_file +
+	                         "\"\n"
+	                         "\n"
+	                         "[[models]]\n"
+	                         "id = \"explicit_fp8\"\n"
+	                         "model = \"" +
+	                         model_file +
+	                         "\"\n"
+	                         "weights = \"F8_E4M3\"\n"
+	                         "\n"
+	                         "[[models]]\n"
+	                         "id = \"opt_out\"\n"
+	                         "model = \"" +
+	                         model_file +
+	                         "\"\n"
+	                         "weights = \"none\"\n";
+	CHECK(fx.load(toml, cfg, err) == 0);
+	CHECK(cfg.weights == "auto");
+	CHECK(cfg.models.size() == 3u);
+	CHECK_STR(cfg.models[0].weights, "auto");
+	CHECK_STR(cfg.models[1].weights, "fp8");
+	CHECK_STR(cfg.models[2].weights, "none");
+
+	RouterConfig bad;
+	std::string berr;
+	CHECK(fx.load("[router]\nweights = \"int3\"\n", bad, berr) == -EINVAL);
+	CHECK(fx.load("[[models]]\nid = \"m\"\nmodel = \"" + model_file +
+	                      "\"\nweights = \"bogus\"\n",
+	              bad, berr) == -EINVAL);
+	std::printf("  [PASS] router config ISQ weights inheritance, normalization & validation\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1666,6 +1713,7 @@ int main()
 	test_overlay_anthropic();
 	test_overlay_responses();
 	test_profile_extended_samplers_and_ollama_overlay();
+	test_router_config_weights_isq();
 	std::printf("[PASS] test_cinder_toml: TOML subset parser, router config loader, routes and profile overlays\n");
 	return 0;
 }

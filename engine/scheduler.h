@@ -212,6 +212,9 @@ struct EngineOptions {
 		return cached_state_format_auto ? state_format : cached_state_format;
 	}
 
+	/* Load-time in-situ quantization (--weights none|auto|q8_0|fp8|q4_0|mlx8|mlx4|mxfp4) */
+	IsqOptions isq{};
+
 	/* Matrix-core GEMM path selection (applied to every created backend) */
 	MatmulPath  matmul_path        = MatmulPath::Auto;
 
