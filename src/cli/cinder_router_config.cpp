@@ -590,6 +590,8 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--video-fps", "video_fps"},
 	{"--max-video-frames", "max_video_frames"},
 	{"--max-video-bytes", "max_video_bytes"},
+	{"--max-audio-bytes", "max_audio_bytes"},
+	{"--max-audio-seconds", "max_audio_seconds"},
 	{"--dflash2-model", nullptr},
 };
 
@@ -779,6 +781,8 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	                                  "video_fps",
 	                                  "max_video_frames",
 	                                  "max_video_bytes",
+	                                  "max_audio_bytes",
+	                                  "max_audio_seconds",
 	                                  "draft_mode",
 	                                  "draft_tokens",
 	                                  "matmul_path",
@@ -858,12 +862,16 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 				out_role = RouterModelRole::Rerank;
 				return true;
 			}
+			if (s == "stt" || s == "audio") {
+				out_role = RouterModelRole::Stt;
+				return true;
+			}
 			return false;
 		};
 		RouterModelRole role = RouterModelRole::Auto;
 		bool has = false;
-		if (int rc = get_enum(d, t, "role", "auto, chat, embed or rerank", parse_role, role,
-		                      has))
+		if (int rc = get_enum(d, t, "role", "auto, chat, embed, rerank or stt", parse_role,
+		                      role, has))
 			return rc;
 		if (has)
 			m.role = role;
@@ -1029,6 +1037,14 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			return rc;
 		if (present)
 			m.max_video_bytes = pu;
+		if (int rc = get_uint(d, t, "max_audio_bytes", 1048576, 268435456, pu, present))
+			return rc;
+		if (present)
+			m.max_audio_bytes = pu;
+		if (int rc = get_uint(d, t, "max_audio_seconds", 1, 28800, pu, present))
+			return rc;
+		if (present)
+			m.max_audio_seconds = pu;
 		if (const TomlValue *vv = t.find("vision_gpu")) {
 			VisionGpuChoice choice{};
 			if (!vv->is_string() || !parse_vision_gpu(vv->str, choice))

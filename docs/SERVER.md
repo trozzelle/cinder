@@ -77,11 +77,12 @@ With `--prefix-cache-disk-mb <M>` greater than `0`, prefix snapshots survive pro
 | Endpoint | Description |
 | --- | --- |
 | `GET /health` | Returns `503` while loading, `200` (`"status":"ok"`) once ready, or `200` (`"status":"dormant"`) after idle memory release (always public). |
-| `GET /v1/models` | OpenAI model listing with `context_length`, `max_model_len`, `architecture`, `task` (`generation`, `embedding`, or `rerank`), and `reasoning` capability metadata (plus router placement, `aliases`, and `profiles` in `--router` mode). |
+| `GET /v1/models` | OpenAI model listing with `context_length`, `max_model_len`, `architecture`, `task` (`generation`, `embedding`, `rerank`, or `audio_transcription`), `audio`, `vision`, `video`, and `reasoning` capability metadata (plus router placement, `aliases`, and `profiles` in `--router` mode). |
 | `POST /v1/chat/completions` | Streaming SSE and non-streaming chat completions (`<think>` → `reasoning_content`, `stream_options.include_usage`, `chat_template_kwargs`, `min_p`, `typical_p`, `repeat_penalty`, `repeat_last_n`, `xtc_*`, `dry_*`, `frequency_penalty`, `presence_penalty`, `logit_bias`, `logprobs`/`top_logprobs`, `thinking_token_budget`, `reasoning_effort`, `return_progress`, periodic `: keep-alive` SSE comments during long prefills, tool calling, structured outputs). |
 | `POST /v1/completions` | Text completions (extended samplers, `frequency_penalty`, `presence_penalty`, `logit_bias`, integer `logprobs`, `return_progress`). |
 | `POST /v1/embeddings` | Single or batched (up to 64) string or token-ID embeddings across causal LLMs and dedicated bidirectional encoders (`auto`/`mean`/`last`/`cls` pooling, SentenceTransformers `Dense` projection stacks, optional Matryoshka `dimensions`, `float`/`base64` encoding). |
 | `POST /v1/rerank`, `/rerank` | Cohere / Jina / TEI-compatible document reranking (up to 1024 documents per request) across cross-encoder rerankers and causal yes/no rerankers (`query`, `documents` as strings or `{"text": ...}`, `top_n`, `return_documents`, `instruction`, `raw_scores`). |
+| `POST /v1/audio/transcriptions`, `/v1/audio/translations` | OpenAI-compatible Whisper speech-to-text (`multipart/form-data` with `file`, `model`, `language`, `prompt`, `response_format` = `json\|text\|srt\|vtt\|verbose_json`, `temperature`, `timestamp_granularities[]=segment`, and `stream=true` SSE `transcript.text.delta`/`transcript.text.done`). |
 | `POST /v1/messages` | Anthropic Messages API adapter (streaming SSE with `event: ping` prefill keep-alives and non-streaming, `thinking.budget_tokens`, `cache_control` validation with `cache_creation_input_tokens` / `cache_read_input_tokens`, `min_p`, `repeat_penalty`, tool definitions and `tool_use`/`tool_result` mapping). |
 | `POST /v1/messages/count_tokens` | Anthropic exact prompt token count (`{"input_tokens": N}`) using the same chat template, tool declarations, and thinking mode as `POST /v1/messages` without running inference. |
 | `POST /v1/responses` | Stateless OpenAI Responses API adapter (streaming SSE and non-streaming, `instructions`, multi-item `input` with `reasoning` and `function_call`/`function_call_output`, `reasoning.effort` thinking budgets, extended samplers, function tools, structured outputs; `previous_response_id` is not stored). |
@@ -169,6 +170,24 @@ curl http://127.0.0.1:18080/api/chat -d '{
 ### Terminal chat
 
 `cinder chat --image <path>` (repeatable, up to 32 MiB) attaches images or PDFs and `--video <path>` (repeatable, up to 256 MiB) attaches videos or animated GIFs to the first message; `/image <path>` and `/video <path>` queue files interactively for the next message.
+
+## Speech-to-Text (`/v1/audio/transcriptions` & `/v1/audio/translations`)
+
+Cinder runs Whisper speech-to-text checkpoints (`whisper-tiny` through `whisper-large-v3`, `whisper-large-v3-turbo`, and `distil-whisper` in Hugging Face Safetensors and `mlx-community` formats) natively across CPU, Apple Silicon Metal 4, and AMD R9700 HIP 7:
+
+- **Audio decoding:** Decodes WAV, MP3, M4A, AAC, FLAC, AIFF, CAF, MP4, MOV, and M4V directly into 16 kHz mono FP32 PCM using macOS `AudioToolbox` with an `AVFoundation` fallback for container tracks.
+- **Flags:** `--max-audio-bytes <N>` (default `25 MiB`, range `1 MiB..256 MiB`) caps raw audio uploads; `--max-audio-seconds <N>` (default `7200`, range `1..28800`) caps decoded duration. `cinder-serve` scales its HTTP body limit dynamically when a Whisper checkpoint is loaded (`max(64 MiB, max_audio_bytes + 8 MiB)`), while keeping text-only servers at `64 MiB`.
+- **Formats & streaming:** Supports `json` (default), `text`, `srt`, `vtt`, and `verbose_json` (segment timestamps, `avg_logprob`, `compression_ratio`, `no_speech_prob`, and `temperature`), plus `stream=true` SSE (`transcript.text.delta` / `transcript.text.done`, supported with `json` and `text`; `srt`, `vtt`, and `verbose_json` return `400`) with client-disconnect cancellation. `timestamp_granularities[]=segment` is supported; `word` returns `400`.
+- **Long-form & heuristics:** Audio longer than 30 seconds is processed in timestamp-anchored sliding windows with optional `<|startofprev|>` conditioning and automatic temperature fallback (`0.0..1.0`) on high compression ratio or low average log-probability.
+- **Lifecycle & guards:** `GET /v1/models` reports `"task": "audio_transcription"` and `"audio": true`; `/metrics` exposes `cinder_serve_audio_requests_total`; `--idle-release` and `POST /v1/memory/release` unload and transparently reload the Whisper engine on the next request. Calling `/v1/audio/*` on a non-Whisper server or text/embedding routes on a Whisper server returns `400`.
+
+```sh
+curl -s http://127.0.0.1:18080/v1/audio/transcriptions \
+  -F file=@clip.m4a \
+  -F model=whisper-turbo \
+  -F response_format=verbose_json \
+  -F 'timestamp_granularities[]=segment'
+```
 
 ## Authentication & Browser-Origin Security
 
@@ -307,15 +326,18 @@ pdf_dpi = 150                 # 72..300
 video_fps = 1.0               # 0.1..30.0
 max_video_frames = 32         # 1..128
 max_video_bytes = 67108864    # 1 MiB..256 MiB
+role = "stt"                  # auto | chat | embed | rerank | stt (alias: audio)
+max_audio_bytes = 26214400    # 1 MiB..256 MiB (Whisper STT models)
+max_audio_seconds = 7200      # 1..28800 (Whisper STT models)
 ```
 
-The router budgets the vision encoder on the Metal working set (or R9700 VRAM with `vision_gpu = "hip"`) when placing the model, and scales its proxy body limit dynamically from the largest configured `max_video_bytes` across models (minimum 128 MiB) so base64 images, PDFs, and videos pass through. `extra_args` cannot carry `--mmproj`, `--vision-gpu`, `--no-vision`, `--allow-image-urls`, `--max-pdf-pages`, `--pdf-dpi`, `--video-fps`, `--max-video-frames`, or `--max-video-bytes`.
+The router budgets the vision encoder on the Metal working set (or R9700 VRAM with `vision_gpu = "hip"`) when placing the model, and scales its proxy body limit dynamically from the largest configured `max_video_bytes` or `max_audio_bytes` across models (minimum 128 MiB) so base64 images, PDFs, videos, and multipart audio uploads pass through. `extra_args` cannot carry `--mmproj`, `--vision-gpu`, `--no-vision`, `--allow-image-urls`, `--max-pdf-pages`, `--pdf-dpi`, `--video-fps`, `--max-video-frames`, `--max-video-bytes`, `--max-audio-bytes`, or `--max-audio-seconds`.
 
 Router models accept `draft_mode = "external"` or `"mtp"`; DFlash2 (`--draft-mode dflash2`) is not supported in `router.toml` yet, so run it with a standalone `cinder serve`. Set the drafter with the `draft_mode`, `draft_model` and `mtp_model` keys: `extra_args` cannot carry `--draft-mode`, `--draft-model`, `--mtp-model` or `--dflash2-model`. Speculative placement (`--draft-gpu`, `--target-gpu`) still goes through `extra_args`.
 
 ### Router Endpoints & Lifecycle
 
-- **OpenAI / Anthropic / utility proxy:** `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/rerank`, `POST /rerank`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1/responses`, `POST /tokenize`, and `POST /detokenize` (transparent SSE streaming with client-disconnect cancellation, automatic lazy load, and per-device LRU eviction of idle unpinned models). For `/tokenize` and `/detokenize`, `model` may be omitted when exactly one model is currently loaded or configured.
+- **OpenAI / Anthropic / utility proxy:** `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/rerank`, `POST /rerank`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations` (transparent `multipart/form-data` binary and SSE forwarding), `POST /v1/messages`, `POST /v1/messages/count_tokens`, `POST /v1/responses`, `POST /tokenize`, and `POST /detokenize` (transparent SSE streaming with client-disconnect cancellation, automatic lazy load, and per-device LRU eviction of idle unpinned models). For `/tokenize` and `/detokenize`, `model` may be omitted when exactly one model is currently loaded or configured.
 - **Ollama proxy & aggregation:** `POST /api/chat`, `POST /api/generate`, `POST /api/embed`, `POST /api/embeddings`, and `POST /api/show` (accepting `model` or legacy `name`) forward to the target child with incremental NDJSON streaming and `<model>:<profile>` overlays. `GET /api/version`, `GET /api/tags` (all configured and cache-discovered models without waking dormant children), and `GET /api/ps` (currently loaded children with VRAM usage, device mode, and context length) are served natively by the router.
 - **Model catalog:** `GET /v1/models` lists configured models, aliases, and `<id>:<profile>` / `<alias>:<profile>` virtual entries with `context_length`, `max_model_len`, placement mode, and profile/alias metadata.
 - **Lifecycle & observability (API-key gated):**

@@ -104,9 +104,12 @@ FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp
 	if (m.auto_policy.has_value()) {
 		eff_policy = *m.auto_policy;
 	} else if (m.mode_auto && router_policy == AutoPolicy::HipFirst) {
-		const bool is_aux_role =
-			(m.role == RouterModelRole::Embed || m.role == RouterModelRole::Rerank) ||
-			(m.role == RouterModelRole::Auto && fp.task != ModelTask::Generation);
+		bool is_aux_role =
+			m.role == RouterModelRole::Auto && fp.task != ModelTask::Generation;
+		if (m.role == RouterModelRole::Embed || m.role == RouterModelRole::Rerank)
+			is_aux_role = true;
+		if (m.role == RouterModelRole::Stt)
+			is_aux_role = true;
 		if (is_aux_role)
 			eff_policy = AutoPolicy::MetalFirst;
 	}
@@ -1210,6 +1213,10 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m,
 		add("--max-video-frames", std::to_string(*m.max_video_frames));
 	if (m.max_video_bytes)
 		add("--max-video-bytes", std::to_string(*m.max_video_bytes));
+	if (m.max_audio_bytes)
+		add("--max-audio-bytes", std::to_string(*m.max_audio_bytes));
+	if (m.max_audio_seconds)
+		add("--max-audio-seconds", std::to_string(*m.max_audio_seconds));
 	if (!m.draft_mode.empty())
 		add("--draft-mode", m.draft_mode);
 	if (m.draft_tokens)

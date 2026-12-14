@@ -194,6 +194,9 @@ struct EngineOptions {
 	double video_fps = 1.0;                                   /* --video-fps [0.1, 30.0] */
 	uint32_t max_video_frames = 32u;                          /* --max-video-frames [1, 128] */
 	size_t max_video_bytes = 64u * 1024u * 1024u;     /* --max-video-bytes [1 MiB, 256 MiB] */
+	/* Speech-to-text audio upload/decode caps (Whisper) */
+	size_t max_audio_bytes = kDefaultMaxAudioBytes;   /* --max-audio-bytes [1 MiB, 256 MiB] */
+	uint32_t max_audio_seconds = kDefaultMaxAudioSec; /* --max-audio-seconds [1, 28800] */
 	uint32_t    cache_history_spacing        = 512u;  /* min token gap to keep superseded checkpoints on SSD (0 = keep all) */
 	/* Stage 2b.3b Continuous batching options */
 	uint32_t    max_batch_size     = 1u;    /* 1 = single-request FIFO; 2..kMaxBatchSlots = continuous batching */

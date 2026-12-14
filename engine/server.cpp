@@ -5,8 +5,12 @@
  * Anthropic Messages (/v1/messages) and OpenAI Responses (/v1/responses) adapters over the same engine queue.
  */
 #include "server.h"
+#include "audio_decode.h"
+#include "http_multipart.h"
 #include "json.h"
 #include "model_alias.h"
+#include "model_fit.h"
+#include "model_store.h"
 #include "reasoning_parser.h"
 #include "sampling.h"
 #include "scope_server.h"
@@ -16,6 +20,8 @@
 #include "thinking_budget.h"
 #include "tool_call.h"
 #include "vision_preprocess.h"
+#include "whisper_backend.h"
+#include "whisper_model.h"
 
 #include <algorithm>
 #include <cctype>
@@ -40,21 +46,37 @@
 
 namespace cinder {
 
+size_t compute_max_http_body_bytes(const EngineOptions &e, bool has_vision, bool has_audio)
+{
+	constexpr size_t kFloorBytes = 64u * 1024u * 1024u; /* floor for base64 images / PDFs */
+	size_t cap = kFloorBytes;
+	if (has_vision) {
+		const size_t b64 = (e.max_video_bytes / 3u + 1u) * 4u + 4u * 1024u * 1024u;
+		cap = std::max<size_t>(cap, b64);
+	}
+	if (has_audio) {
+		const size_t audio_cap = e.max_audio_bytes + 8u * 1024u * 1024u;
+		cap = std::max<size_t>(cap, audio_cap);
+	}
+	return cap;
+}
+
 namespace {
 
 constexpr size_t kMaxHttpHeaderBytes = 64u * 1024u;
-constexpr size_t kMaxHttpBodyBytes = 64u * 1024u * 1024u; /* floor for base64 images / PDFs */
 constexpr uint64_t kMaxRequestDecodedPixels =
 	64ull * 1024ull * 1024ull;          /* summed over a request's images/video frames */
 constexpr size_t kMaxRequestImages   = 32u; /* decoded images + PDF pages per request, all adapters */
 constexpr size_t kMaxRequestVideos = 4u;    /* native video clips per request */
 
-size_t compute_max_http_body_bytes(const EngineOptions &e, bool has_vision)
+OllamaModelDetails ollama_details(const std::string &model_path, const std::string &arch_name)
 {
-	if (!has_vision)
-		return kMaxHttpBodyBytes;
-	const size_t b64 = (e.max_video_bytes / 3u + 1u) * 4u + 4u * 1024u * 1024u;
-	return std::max<size_t>(kMaxHttpBodyBytes, b64);
+	OllamaModelDetails d;
+	const bool gguf = model_path.size() >= 5u &&
+	                  model_path.compare(model_path.size() - 5u, 5u, ".gguf") == 0;
+	d.format = gguf ? "gguf" : "safetensors";
+	d.family = arch_name;
+	return d;
 }
 
 void set_err(std::string *err, const std::string &msg)
@@ -2230,6 +2252,7 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 	reloading_.store(false, std::memory_order_release);
 	zero_copy_.store(false, std::memory_order_release);
 	vision_capable_.store(false, std::memory_order_release);
+	audio_capable_.store(false, std::memory_order_release);
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
 		engine_leases_     = 0u;
@@ -2308,6 +2331,32 @@ void CinderServer::fail_pending_rerank_jobs(std::deque<std::shared_ptr<RerankJob
 	jobs.clear();
 }
 
+struct CinderServer::AudioJob {
+	DecodedAudio audio;
+	WhisperRequest req;
+	WhisperResult result;
+	std::atomic<bool> cancel_flag{false};
+	std::mutex mu;
+	std::condition_variable cv;
+	std::deque<std::string> delta_queue;
+	bool done = false;
+	int rc = 0;
+	std::string err;
+};
+
+void CinderServer::fail_pending_audio_jobs(std::deque<std::shared_ptr<AudioJob>> &jobs,
+                                           const char *err_msg) const
+{
+	for (auto &j : jobs) {
+		std::lock_guard<std::mutex> jlk(j->mu);
+		j->rc = -ECANCELED;
+		j->err = err_msg ? err_msg : "request cancelled";
+		j->done = true;
+		j->cv.notify_all();
+	}
+	jobs.clear();
+}
+
 void CinderServer::fail_pending_exclusive_tasks(std::deque<std::shared_ptr<ExclusiveTask>> &tasks,
 						const char *err_msg) const
 {
@@ -2359,12 +2408,14 @@ void CinderServer::stop()
 	std::deque<std::shared_ptr<PendingJob>>    drained_queue;
 	std::deque<std::shared_ptr<EmbedJob>>      drained_embeds;
 	std::deque<std::shared_ptr<RerankJob>> drained_reranks;
+	std::deque<std::shared_ptr<AudioJob>> drained_audio;
 	std::deque<std::shared_ptr<ExclusiveTask>> drained_exclusive;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
 		drained_queue.swap(queue_);
 		drained_embeds.swap(embed_queue_);
 		drained_reranks.swap(rerank_queue_);
+		drained_audio.swap(audio_queue_);
 		drained_exclusive.swap(exclusive_queue_);
 		if (exclusive_lease_task_)
 			drained_exclusive.push_back(std::move(exclusive_lease_task_));
@@ -2372,6 +2423,7 @@ void CinderServer::stop()
 	fail_pending_jobs(drained_queue, "server shutting down");
 	fail_pending_embed_jobs(drained_embeds, "server shutting down");
 	fail_pending_rerank_jobs(drained_reranks, "server shutting down");
+	fail_pending_audio_jobs(drained_audio, "server shutting down");
 	fail_pending_exclusive_tasks(drained_exclusive, "server shutting down");
 	queue_cv_.notify_all();
 
@@ -2401,6 +2453,7 @@ void CinderServer::stop()
 		scope_server_->unbind_and_flush();
 
 	/* All HTTP and worker threads are stopped: safe to shut down engine now. */
+	whisper_engine_.reset();
 	engine_.shutdown();
 	{
 		/* The trie and thinking IDs belong to this model's tokenizer; a restart may load another model. */
@@ -2522,7 +2575,8 @@ int CinderServer::request_memory_release(std::string &msg)
 		 * response (or was just admitted): it drops the lease in moments, so give it a grace period. A multi-step
 		 * Scope job holds no lease between its engine steps, yet releasing would cancel it: it counts as work. */
 		const bool working = !queue_.empty() || !embed_queue_.empty() ||
-		                     !rerank_queue_.empty() || !exclusive_queue_.empty() ||
+		                     !rerank_queue_.empty() || !audio_queue_.empty() ||
+		                     !exclusive_queue_.empty() ||
 		                     exclusive_lease_task_ != nullptr || exclusive_lease_active_ ||
 		                     (engine_leases_ > 0u &&
 		                      active_requests_.load(std::memory_order_relaxed) > 0u) ||
@@ -2565,10 +2619,11 @@ int CinderServer::request_memory_release(std::string &msg)
  */
 bool CinderServer::begin_engine_release_locked(bool engine_idle)
 {
-	const bool quiet =
-		engine_idle && queue_.empty() && embed_queue_.empty() && rerank_queue_.empty() &&
-		exclusive_queue_.empty() && !exclusive_lease_task_ && !exclusive_lease_active_ &&
-		engine_leases_ == 0u && !(scope_server_ && scope_server_->has_active_job());
+	const bool quiet = engine_idle && queue_.empty() && embed_queue_.empty() &&
+	                   rerank_queue_.empty() && audio_queue_.empty() &&
+	                   exclusive_queue_.empty() && !exclusive_lease_task_ &&
+	                   !exclusive_lease_active_ && engine_leases_ == 0u &&
+	                   !(scope_server_ && scope_server_->has_active_job());
 	bool release = false;
 	if (release_requested_) {
 		release_requested_ = false;
@@ -2590,6 +2645,139 @@ bool CinderServer::begin_engine_release_locked(bool engine_idle)
 /* Loads the engine and binds Cinder Scope to it. Worker thread only: the first load and every reload after a release. */
 int CinderServer::init_engine_and_scope(std::string *err)
 {
+	/* Probe for dedicated Whisper STT checkpoints before DualGpuEngine::init(). */
+	{
+		std::unique_ptr<ModelStore> probe_store;
+		std::string perr;
+		if (open_model_store(opts_.engine.model_path, probe_store, &perr,
+		                     ModelStoreOpenMode::Metadata) == 0 &&
+		    probe_store) {
+			ModelConfig probe_cfg{};
+			if (probe_store->parse_model_config(probe_cfg, &perr) == 0 &&
+			    probe_cfg.is_whisper()) {
+				std::unique_ptr<ModelStore> wstore;
+				int wrc = open_model_store(opts_.engine.model_path, wstore, err);
+				if (wrc != 0 || !wstore)
+					return wrc != 0 ? wrc : -EIO;
+				ModelConfig wcfg{};
+				wrc = wstore->parse_model_config(wcfg, err);
+				if (wrc != 0)
+					return wrc;
+				Tokenizer wtok;
+				wrc = wstore->load_tokenizer(wtok, err);
+				if (wrc != 0)
+					return wrc;
+				ExecMode chosen = opts_.engine.mode;
+				std::string fit_reason;
+				if (opts_.engine.auto_mode) {
+					ModelFootprint fp{};
+					wrc = inspect_model_footprint_store(
+						*wstore, wcfg, opts_.engine.kv_type_k,
+						opts_.engine.kv_type_v, fp);
+					if (wrc != 0) {
+						set_err(err, "failed to inspect Whisper model "
+						             "footprint");
+						return wrc;
+					}
+					FitRequest freq{};
+					freq.policy = opts_.engine.auto_policy;
+					freq.hip_vram_budget_gb = opts_.engine.hip_vram_budget_gb;
+					freq.metal_vram_budget_gb =
+						opts_.engine.metal_vram_budget_gb;
+					bool hip_avail = false;
+					uint64_t hip_total = 0u;
+					uint64_t hip_free = 0u;
+					if (fit_request_needs_hip(freq)) {
+						hip_avail = probe_hip_device_vram(
+							opts_.engine.hip_lib_path, hip_total,
+							hip_free);
+					}
+					const HardwareProfile hw = detect_host_hardware_profile(
+						hip_avail, hip_total, hip_free, 0u);
+					const FitPlan plan = plan_model_fit(fp, hw, freq);
+					if (!plan.fits) {
+						std::string fit_err = plan.reason;
+						if (fit_err.empty()) {
+							fit_err = "Whisper model does not fit ";
+							fit_err += "available device memory";
+						}
+						set_err(err, fit_err);
+						return -ENOMEM;
+					}
+					chosen = static_cast<ExecMode>(plan.chosen_mode);
+					fit_reason = plan.reason;
+				}
+				std::unique_ptr<WhisperBackend> wb;
+				if (chosen == ExecMode::SingleCpu) {
+					wb = create_cpu_whisper_backend();
+				} else if (chosen == ExecMode::SingleMetal) {
+					wb = create_metal_whisper_backend();
+				} else if (chosen == ExecMode::SingleHip) {
+					wb = create_hip_whisper_backend();
+				} else {
+					set_err(err, std::string("Whisper speech-to-text models "
+					                         "support only "
+					                         "single-cpu, single-metal, and "
+					                         "single-hip (got ") +
+					                     exec_mode_name(chosen) + ")");
+					return -EINVAL;
+				}
+				if (!wb) {
+					set_err(err, "failed to create Whisper backend");
+					return -ENOMEM;
+				}
+				wrc = wb->init(*wstore, wcfg.whisper, err);
+				if (wrc != 0)
+					return wrc;
+				auto weng = std::make_unique<WhisperEngine>();
+				wrc = weng->init(std::move(wb), wcfg.whisper, std::move(wtok), err);
+				if (wrc != 0)
+					return wrc;
+				whisper_engine_ = std::move(weng);
+				resolved_mode_.store(chosen, std::memory_order_release);
+				auto ollama_show = std::make_shared<OllamaShowInfo>();
+				ollama_show->modelfile =
+					"# Modelfile served by cinder\nFROM " + model_alias_ + "\n";
+				ollama_show->details =
+					ollama_details(opts_.engine.model_path, "whisper");
+				ollama_show->model_info["general.architecture"] = "whisper";
+				ollama_show->model_info["whisper.context_length"] =
+					static_cast<int64_t>(wcfg.whisper.max_target_positions);
+				ollama_show->model_info["whisper.embedding_length"] =
+					static_cast<int64_t>(wcfg.whisper.d_model);
+				const uint32_t total_layers =
+					wcfg.whisper.encoder_layers + wcfg.whisper.decoder_layers;
+				ollama_show->model_info["whisper.block_count"] =
+					static_cast<int64_t>(total_layers);
+				ollama_show->model_info["whisper.attention.head_count"] =
+					static_cast<int64_t>(wcfg.whisper.decoder_attention_heads);
+				ollama_show->capabilities.push_back("audio_transcription");
+				{
+					std::lock_guard<std::mutex> lk(phase_mu_);
+					resolved_fit_reason_ = std::move(fit_reason);
+					resolved_chat_template_source_.clear();
+					resolved_tool_call_parser_.clear();
+					cached_ollama_show_ = std::move(ollama_show);
+				}
+				{
+					ModelMetadata meta;
+					meta.valid = true;
+					meta.context_length = wcfg.whisper.max_target_positions;
+					meta.max_model_len = wcfg.whisper.max_target_positions;
+					meta.architecture = "whisper";
+					meta.task = model_task_name(ModelTask::SpeechToText);
+					meta.reasoning = false;
+					std::lock_guard<std::mutex> mlk(meta_mu_);
+					model_meta_ = std::move(meta);
+				}
+				zero_copy_.store(false, std::memory_order_release);
+				vision_capable_.store(false, std::memory_order_release);
+				audio_capable_.store(true, std::memory_order_release);
+				return 0;
+			}
+		}
+	}
+
 	int rc = engine_.init(opts_.engine, err);
 	if (rc == 0 && !stop_requested_.load(std::memory_order_acquire) && scope_server_) {
 		std::string scope_err;
@@ -2670,6 +2858,7 @@ void CinderServer::unload_engine_to_dormant()
 {
 	if (scope_server_)
 		scope_server_->unbind_and_flush();
+	whisper_engine_.reset();
 	engine_.shutdown();
 	zero_copy_.store(false, std::memory_order_release);
 	{
@@ -2768,37 +2957,44 @@ void CinderServer::worker_loop()
 		};
 	};
 
-	uint32_t max_slots = std::max<uint32_t>(1u, engine_.max_batch_slots());
+	uint32_t max_slots = audio_capable_.load(std::memory_order_acquire)
+	                             ? 1u
+	                             : std::max<uint32_t>(1u, engine_.max_batch_slots());
 	bool more_work = false;
 	bool generation_turn = false; /* an embedding just ran: admit waiting generation before the next one */
 	uint32_t aux_rr = 0u; /* round-robin across embed_queue_, rerank_queue_, exclusive_queue_ */
 	for (;;) {
+		const bool is_audio = audio_capable_.load(std::memory_order_acquire);
 		std::deque<std::shared_ptr<PendingJob>> newly_queued;
 		std::deque<std::shared_ptr<PendingJob>> cancelled_queued;
 		std::deque<std::shared_ptr<EmbedJob>> cancelled_embeds;
 		std::shared_ptr<EmbedJob> embed_job;
 		std::deque<std::shared_ptr<RerankJob>> cancelled_reranks;
 		std::shared_ptr<RerankJob> rerank_job;
+		std::deque<std::shared_ptr<AudioJob>> cancelled_audio;
+		std::shared_ptr<AudioJob> audio_job;
 		std::deque<std::shared_ptr<ExclusiveTask>> cancelled_exclusive;
 		std::shared_ptr<ExclusiveTask>             exclusive_task;
 		bool has_external_waiters = false;
 		bool release_engine = false;
-		const BatchRuntimeStatus bstat = engine_.batch_status();
+		const BatchRuntimeStatus bstat =
+			is_audio ? BatchRuntimeStatus{} : engine_.batch_status();
 		const uint32_t cur_active = bstat.active_slots;
 		const bool engine_idle = !more_work && cur_active == 0u && bstat.pending_slots == 0u;
-		uint32_t free_slots = (bstat.pending_slots == 0u && max_slots > cur_active)
-					      ? (max_slots - cur_active)
-					      : 0u;
+		uint32_t free_slots = 0u;
+		if (!is_audio && bstat.pending_slots == 0u && max_slots > cur_active)
+			free_slots = max_slots - cur_active;
 		{
 			std::unique_lock<std::mutex> lk(queue_mu_);
 			if (!more_work && queue_.empty() && embed_queue_.empty() &&
-			    rerank_queue_.empty() && exclusive_queue_.empty() &&
-			    !exclusive_lease_task_ && !release_requested_ &&
+			    rerank_queue_.empty() && audio_queue_.empty() &&
+			    exclusive_queue_.empty() && !exclusive_lease_task_ &&
+			    !release_requested_ &&
 			    !stop_requested_.load(std::memory_order_acquire)) {
 				const auto woken = [&]() {
 					return stop_requested_.load(std::memory_order_acquire) ||
 					       !queue_.empty() || !embed_queue_.empty() ||
-					       !rerank_queue_.empty() ||
+					       !rerank_queue_.empty() || !audio_queue_.empty() ||
 					       !exclusive_queue_.empty() ||
 					       exclusive_lease_task_ != nullptr ||
 					       release_requested_;
@@ -2815,10 +3011,12 @@ void CinderServer::worker_loop()
 				}
 			}
 			if (stop_requested_.load(std::memory_order_acquire)) {
-				engine_.cancel_all_batch_requests();
+				if (!is_audio)
+					engine_.cancel_all_batch_requests();
 				cancelled_queued.swap(queue_);
 				cancelled_embeds.swap(embed_queue_);
 				cancelled_reranks.swap(rerank_queue_);
+				cancelled_audio.swap(audio_queue_);
 				cancelled_exclusive.swap(exclusive_queue_);
 				if (exclusive_lease_task_)
 					cancelled_exclusive.push_back(std::move(exclusive_lease_task_));
@@ -2854,6 +3052,18 @@ void CinderServer::worker_loop()
 					} else {
 						++rit;
 					}
+				}
+				for (auto ait = audio_queue_.begin(); ait != audio_queue_.end();) {
+					if ((*ait)->cancel_flag.load(std::memory_order_relaxed)) {
+						cancelled_audio.push_back(*ait);
+						ait = audio_queue_.erase(ait);
+					} else {
+						++ait;
+					}
+				}
+				if (is_audio && engine_idle && !audio_queue_.empty()) {
+					audio_job = std::move(audio_queue_.front());
+					audio_queue_.pop_front();
 				}
 				for (auto xit = exclusive_queue_.begin(); xit != exclusive_queue_.end();) {
 					if ((*xit)->cancel_flag &&
@@ -2920,7 +3130,7 @@ void CinderServer::worker_loop()
 				has_external_waiters = !queue_.empty();
 				release_engine = begin_engine_release_locked(
 					engine_idle && newly_queued.empty() && !embed_job &&
-					!rerank_job && !exclusive_task);
+					!rerank_job && !audio_job && !exclusive_task);
 			}
 		}
 
@@ -2936,10 +3146,19 @@ void CinderServer::worker_loop()
 		                         stop_requested_.load(std::memory_order_acquire)
 		                                 ? "server shutting down"
 		                                 : "request cancelled while queued");
+		const char *audio_cancel_msg = "request cancelled while queued";
+		if (stop_requested_.load(std::memory_order_acquire))
+			audio_cancel_msg = "server shutting down";
+		fail_pending_audio_jobs(cancelled_audio, audio_cancel_msg);
 		fail_pending_exclusive_tasks(cancelled_exclusive,
 					     stop_requested_.load(std::memory_order_acquire)
 						     ? "server shutting down"
 						     : "task cancelled while queued");
+		if (audio_job) {
+			run_audio_job(audio_job);
+			touch_activity();
+			continue;
+		}
 		if (embed_job) {
 			run_embed_job(embed_job);
 			touch_activity();
@@ -2965,7 +3184,9 @@ void CinderServer::worker_loop()
 			unload_engine_to_dormant();
 			if (!wake_engine())
 				break;
-			max_slots = std::max<uint32_t>(1u, engine_.max_batch_slots());
+			max_slots = audio_capable_.load(std::memory_order_acquire)
+			                    ? 1u
+			                    : std::max<uint32_t>(1u, engine_.max_batch_slots());
 			continue;
 		}
 
@@ -3234,16 +3455,18 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
 		queued = queue_.size() + embed_queue_.size() + rerank_queue_.size() +
-		         exclusive_queue_.size() + (exclusive_lease_task_ ? 1u : 0u);
+		         audio_queue_.size() + exclusive_queue_.size() +
+		         (exclusive_lease_task_ ? 1u : 0u);
 	}
 
+	const bool is_audio = audio_capable_.load(std::memory_order_acquire);
 	PrefixCacheStats pcs{};
 	BatchRuntimeStatus bs{};
 	KvPoolRuntimeStats kvs{};
-	bs.max_slots = opts_.engine.max_batch_size;
+	bs.max_slots = is_audio ? 1u : opts_.engine.max_batch_size;
 	kvs.pool.kv_type_k = opts_.engine.kv_type_k;
 	kvs.pool.kv_type_v = opts_.engine.kv_type_v;
-	if (engine_resident) {
+	if (engine_resident && !is_audio) {
 		pcs = engine_.prefix_cache_stats();
 		bs  = engine_.batch_status();
 		kvs = engine_.kv_pool_stats();
@@ -3316,7 +3539,8 @@ std::string CinderServer::format_status_json(bool engine_resident) const
 			cobj["tool_call_parser"] = resolved_tool_call_parser_;
 	}
 	cobj["zero_copy"]    = engine_resident && zero_copy_.load(std::memory_order_acquire);
-	add_vision_fields(cobj, engine_resident ? &engine_ : nullptr);
+	cobj["audio"] = is_audio;
+	add_vision_fields(cobj, (engine_resident && !is_audio) ? &engine_ : nullptr);
 	cobj["status"]       = std::move(st);
 	cobj["prefix_cache"] = std::move(pc);
 	cobj["batch"]        = std::move(bo);
@@ -3342,13 +3566,15 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
 		queued = queue_.size() + embed_queue_.size() + rerank_queue_.size() +
-		         exclusive_queue_.size() + (exclusive_lease_task_ ? 1u : 0u);
+		         audio_queue_.size() + exclusive_queue_.size() +
+		         (exclusive_lease_task_ ? 1u : 0u);
 	}
+	const bool is_audio = audio_capable_.load(std::memory_order_acquire);
 	PrefixCacheStats pcs{};
 	BatchRuntimeStatus bs{};
 	KvPoolRuntimeStats kvs{};
-	bs.max_slots = opts_.engine.max_batch_size;
-	if (engine_resident) {
+	bs.max_slots = is_audio ? 1u : opts_.engine.max_batch_size;
+	if (engine_resident && !is_audio) {
 		pcs = engine_.prefix_cache_stats();
 		bs  = engine_.batch_status();
 		kvs = engine_.kv_pool_stats();
@@ -3424,7 +3650,10 @@ std::string CinderServer::format_metrics(bool engine_resident) const
 	   << embedding_requests_total_.load(std::memory_order_relaxed) << "\n"
 	   << "# TYPE cinder_serve_rerank_requests_total counter\n"
 	   << "cinder_serve_rerank_requests_total "
-	   << rerank_requests_total_.load(std::memory_order_relaxed) << "\n";
+	   << rerank_requests_total_.load(std::memory_order_relaxed) << "\n"
+	   << "# TYPE cinder_serve_audio_requests_total counter\n"
+	   << "cinder_serve_audio_requests_total "
+	   << audio_requests_total_.load(std::memory_order_relaxed) << "\n";
 	return ss.str();
 }
 
@@ -3506,8 +3735,9 @@ void CinderServer::handle_connection(int fd)
 	HttpRequest req;
 	const bool vision_capable = (opts_.engine.vision_gpu != VisionGpuChoice::Disabled) &&
 	                            vision_capable_.load(std::memory_order_acquire);
-	int rrc = read_http_request(fd, req,
-	                            compute_max_http_body_bytes(opts_.engine, vision_capable));
+	const bool audio_capable = audio_capable_.load(std::memory_order_acquire);
+	int rrc = read_http_request(
+		fd, req, compute_max_http_body_bytes(opts_.engine, vision_capable, audio_capable));
 	if (rrc < 0)
 		return;
 	if (rrc > 0) {
@@ -3630,9 +3860,12 @@ void CinderServer::handle_connection(int fd)
 		}
 		{
 			EngineLease lease;
-			const bool  resident = acquire_engine_lease(lease, /*wake=*/false);
-			for (JsonValue &m : root["data"].as_array())
-				add_vision_fields(m, resident ? &engine_ : nullptr);
+			const bool resident = acquire_engine_lease(lease, /*wake=*/false);
+			const bool is_audio = audio_capable_.load(std::memory_order_acquire);
+			for (JsonValue &m : root["data"].as_array()) {
+				m["audio"] = is_audio;
+				add_vision_fields(m, (resident && !is_audio) ? &engine_ : nullptr);
+			}
 		}
 		send_http_response(fd, 200, "application/json", json_stringify(root));
 		return;
@@ -3695,6 +3928,13 @@ void CinderServer::handle_connection(int fd)
 		if (!require_method("POST"))
 			return;
 		handle_rerank(fd, req.body);
+		return;
+	}
+	if (req.path == "/v1/audio/transcriptions" || req.path == "/v1/audio/translations") {
+		if (!require_method("POST"))
+			return;
+		handle_audio_transcription(fd, req.body, req.headers,
+		                           req.path == "/v1/audio/translations");
 		return;
 	}
 	if (req.path == "/v1/messages") {
@@ -3787,6 +4027,13 @@ bool CinderServer::parse_ready_json_request(int fd, const std::string &body, Jso
 				why += ": " + init_error_;
 		}
 		reject(503, why, "service_unavailable");
+		return false;
+	}
+	if (audio_capable_.load(std::memory_order_acquire)) {
+		reject(400,
+		       "loaded model is a speech-to-text model (use /v1/audio/transcriptions or "
+		       "/v1/audio/translations)",
+		       "invalid_request_error");
 		return false;
 	}
 	{
@@ -4233,6 +4480,135 @@ void CinderServer::run_rerank_job(const std::shared_ptr<RerankJob> &job)
 		std::lock_guard<std::mutex> lk(job->mu);
 		job->rc = rc;
 		job->err = err;
+		job->done = true;
+	}
+	job->cv.notify_all();
+}
+
+int CinderServer::enqueue_audio_and_wait(int fd, const std::shared_ptr<AudioJob> &job,
+                                         const std::function<bool(const std::string &)> &on_delta,
+                                         const std::function<bool()> &on_keepalive,
+                                         std::string &reject_msg)
+{
+	{
+		std::lock_guard<std::mutex> lk(queue_mu_);
+		if (stop_requested_.load(std::memory_order_acquire) ||
+		    phase_.load(std::memory_order_acquire) != Phase::Ready) {
+			reject_msg = "server shutting down";
+			return 503;
+		}
+		if (exclusive_lease_active_) {
+			reject_msg = exclusive_pause_reason_.empty()
+			                     ? "server is paused for an exclusive scope job"
+			                     : exclusive_pause_reason_;
+			return 503;
+		}
+		if (audio_queue_.size() >= opts_.max_queue) {
+			reject_msg = "inference queue full";
+			return 503;
+		}
+		audio_queue_.push_back(job);
+	}
+	queue_cv_.notify_one();
+
+	auto last_wire = std::chrono::steady_clock::now();
+	for (;;) {
+		std::deque<std::string> deltas;
+		bool is_done = false;
+		{
+			std::unique_lock<std::mutex> jlk(job->mu);
+			if (!job->done && job->delta_queue.empty()) {
+				job->cv.wait_for(jlk, std::chrono::milliseconds(25), [&]() {
+					return job->done || !job->delta_queue.empty();
+				});
+			}
+			deltas.swap(job->delta_queue);
+			is_done = job->done;
+		}
+		if (on_delta && !job->cancel_flag.load(std::memory_order_relaxed)) {
+			for (const std::string &d : deltas) {
+				if (!on_delta(d)) {
+					job->cancel_flag.store(true, std::memory_order_relaxed);
+					queue_cv_.notify_one();
+					break;
+				}
+				last_wire = std::chrono::steady_clock::now();
+			}
+			if (!is_done && opts_.sse_keepalive_ms > 0u && deltas.empty() &&
+			    on_keepalive && !job->cancel_flag.load(std::memory_order_relaxed)) {
+				const auto now = std::chrono::steady_clock::now();
+				const auto elapsed_ms =
+					std::chrono::duration_cast<std::chrono::milliseconds>(
+						now - last_wire)
+						.count();
+				if (elapsed_ms >= static_cast<int64_t>(opts_.sse_keepalive_ms)) {
+					if (!on_keepalive()) {
+						job->cancel_flag.store(true,
+						                       std::memory_order_relaxed);
+						queue_cv_.notify_one();
+					} else {
+						last_wire = now;
+					}
+				}
+			}
+		}
+		if (is_done)
+			break;
+		if (!job->cancel_flag.load(std::memory_order_relaxed) && peer_disconnected(fd)) {
+			job->cancel_flag.store(true, std::memory_order_relaxed);
+			queue_cv_.notify_one();
+		}
+	}
+	return 0;
+}
+
+void CinderServer::run_audio_job(const std::shared_ptr<AudioJob> &job)
+{
+	requests_total_.fetch_add(1u, std::memory_order_relaxed);
+	audio_requests_total_.fetch_add(1u, std::memory_order_relaxed);
+	active_requests_.store(1u, std::memory_order_relaxed);
+	const auto t0 = std::chrono::steady_clock::now();
+
+	int rc = 0;
+	std::string err;
+	if (stop_requested_.load(std::memory_order_acquire)) {
+		rc = -ECANCELED;
+		err = "server shutting down";
+	} else if (job->cancel_flag.load(std::memory_order_relaxed)) {
+		rc = -ECANCELED;
+		err = "request cancelled";
+	} else if (!whisper_engine_ || !whisper_engine_->is_ready()) {
+		rc = -ENODEV;
+		err = "whisper engine not ready";
+	} else {
+		WhisperRequest wreq = job->req;
+		wreq.on_text_delta = [this, job](std::string_view delta) -> bool {
+			if (stop_requested_.load(std::memory_order_acquire) ||
+			    job->cancel_flag.load(std::memory_order_relaxed))
+				return false;
+			if (!delta.empty()) {
+				std::lock_guard<std::mutex> jlk(job->mu);
+				job->delta_queue.emplace_back(delta.data(), delta.size());
+			}
+			job->cv.notify_all();
+			return true;
+		};
+		rc = whisper_engine_->transcribe(job->audio.pcm.data(), job->audio.pcm.size(), wreq,
+		                                 job->result, &err);
+	}
+
+	const auto t1 = std::chrono::steady_clock::now();
+	const uint64_t dur_us = static_cast<uint64_t>(
+		std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+	request_duration_us_total_.fetch_add(dur_us, std::memory_order_relaxed);
+	if (rc == 0)
+		output_tokens_total_.fetch_add(job->result.decode_tokens,
+		                               std::memory_order_relaxed);
+	active_requests_.store(0u, std::memory_order_relaxed);
+	{
+		std::lock_guard<std::mutex> lk(job->mu);
+		job->rc = rc;
+		job->err = std::move(err);
 		job->done = true;
 	}
 	job->cv.notify_all();
@@ -4825,6 +5201,252 @@ void CinderServer::handle_rerank(int fd, const std::string &body)
 	out += R"(],"usage":{"prompt_tokens":)" + std::to_string(job->out.prompt_tokens) +
 	       R"(,"total_tokens":)" + std::to_string(job->out.prompt_tokens) + "}}";
 	send_http_response(fd, 200, "application/json", out);
+}
+
+void CinderServer::handle_audio_transcription(
+	int fd, const std::string &body,
+	const std::unordered_map<std::string, std::string> &headers, bool translate)
+{
+	EngineLease lease;
+	if (!acquire_engine_lease(lease, /*wake=*/true)) {
+		std::string why = "server not ready";
+		if (phase_.load(std::memory_order_acquire) == Phase::Failed) {
+			std::lock_guard<std::mutex> lk(phase_mu_);
+			if (!init_error_.empty())
+				why += ": " + init_error_;
+		}
+		send_json_error(fd, 503, why, "service_unavailable");
+		return;
+	}
+	if (!audio_capable_.load(std::memory_order_acquire)) {
+		send_json_error(
+			fd, 400,
+			"loaded model is not a speech-to-text model (load a Whisper checkpoint to "
+			"use /v1/audio/transcriptions or /v1/audio/translations)");
+		return;
+	}
+
+	auto ct_it = headers.find("content-type");
+	if (ct_it == headers.end()) {
+		send_json_error(fd, 400, "missing Content-Type: multipart/form-data header");
+		return;
+	}
+	std::string boundary;
+	std::string perr;
+	if (parse_multipart_content_type(ct_it->second, boundary, &perr) != 0) {
+		send_json_error(fd, 400, perr.empty() ? "invalid multipart Content-Type" : perr);
+		return;
+	}
+	std::vector<MultipartPart> parts;
+	if (parse_multipart_form_data(body, boundary, parts, &perr) != 0) {
+		send_json_error(fd, 400, perr.empty() ? "invalid multipart/form-data body" : perr);
+		return;
+	}
+
+	const MultipartPart *file_part = nullptr;
+	std::string language;
+	std::string prompt;
+	std::string response_format = "json";
+	float temperature = 0.0f;
+	bool stream = false;
+
+	for (const MultipartPart &p : parts) {
+		if (p.name == "file") {
+			file_part = &p;
+		} else if (p.name == "language") {
+			language.assign(p.data.data(), p.data.size());
+		} else if (p.name == "prompt") {
+			prompt.assign(p.data.data(), p.data.size());
+		} else if (p.name == "response_format") {
+			response_format.assign(p.data.data(), p.data.size());
+		} else if (p.name == "temperature") {
+			const std::string ts(p.data.data(), p.data.size());
+			char *endp = nullptr;
+			errno = 0;
+			const float v = std::strtof(ts.c_str(), &endp);
+			if (ts.empty() || errno != 0 || !endp || *endp != '\0' ||
+			    !std::isfinite(v) || v < 0.0f || v > 1.0f) {
+				send_json_error(
+					fd, 400,
+					"temperature must be a finite number in [0.0, 1.0]");
+				return;
+			}
+			temperature = v;
+		} else if (p.name == "stream") {
+			const std::string sv = lower_ascii(trim_ws(p.data));
+			if (sv == "true" || sv == "1") {
+				stream = true;
+			} else if (sv == "false" || sv == "0" || sv.empty()) {
+				stream = false;
+			} else {
+				send_json_error(fd, 400, "stream must be 'true' or 'false'");
+				return;
+			}
+		} else if (p.name == "timestamp_granularities[]" ||
+		           p.name == "timestamp_granularities") {
+			const std::string g = lower_ascii(trim_ws(p.data));
+			if (g == "word") {
+				send_json_error(
+					fd, 400,
+					"timestamp_granularities[]=word is not supported (only "
+					"'segment' is supported)");
+				return;
+			}
+			if (g != "segment") {
+				send_json_error(fd, 400,
+				                "unsupported timestamp granularity '" + g +
+				                        "' (only 'segment' is supported)");
+				return;
+			}
+		}
+	}
+
+	if (!file_part || file_part->data.empty()) {
+		send_json_error(fd, 400, "missing non-empty 'file' part in multipart/form-data");
+		return;
+	}
+	if (file_part->data.size() > opts_.engine.max_audio_bytes) {
+		send_json_error(fd, 413,
+		                "audio file exceeds max_audio_bytes (" +
+		                        std::to_string(opts_.engine.max_audio_bytes) + " bytes)",
+		                "payload_too_large");
+		return;
+	}
+	if (response_format != "json" && response_format != "text" && response_format != "srt" &&
+	    response_format != "vtt" && response_format != "verbose_json") {
+		send_json_error(fd, 400,
+		                "unsupported response_format '" + response_format +
+		                        "' (expected json, text, srt, vtt, or verbose_json)");
+		return;
+	}
+	if (stream && (response_format == "srt" || response_format == "vtt" ||
+	               response_format == "verbose_json")) {
+		send_json_error(fd, 400,
+		                "stream=true is not supported with response_format='" +
+		                        response_format +
+		                        "' (streaming only supports 'json' or 'text')");
+		return;
+	}
+
+	std::string norm_lang;
+	if (!translate && !language.empty()) {
+		norm_lang = whisper_normalize_language(language);
+		if (norm_lang.empty()) {
+			send_json_error(fd, 400, "unsupported Whisper language '" + language + "'");
+			return;
+		}
+	}
+
+	auto job = std::make_shared<AudioJob>();
+	AudioDecodeOptions dopt{};
+	dopt.target_sample_rate = 16000u;
+	dopt.max_raw_bytes = opts_.engine.max_audio_bytes;
+	dopt.max_duration_sec = opts_.engine.max_audio_seconds;
+	std::string derr;
+	const int drc = audio_decode_bytes(
+		reinterpret_cast<const uint8_t *>(file_part->data.data()), file_part->data.size(),
+		file_part->filename, dopt, job->audio, &derr);
+	if (drc != 0) {
+		if (drc == -EFBIG) {
+			send_json_error(fd, 413,
+			                derr.empty() ? "audio exceeds configured size/duration cap"
+			                             : derr,
+			                "payload_too_large");
+		} else {
+			send_json_error(fd, 400,
+			                derr.empty() ? "failed to decode audio payload" : derr);
+		}
+		return;
+	}
+
+	job->req.language = std::move(norm_lang);
+	job->req.prompt = std::move(prompt);
+	job->req.translate = translate;
+	job->req.temperature = temperature;
+
+	SseStream sse{fd, job->cancel_flag};
+	std::function<bool(const std::string &)> on_delta;
+	std::function<bool()> on_keepalive;
+	if (stream) {
+		on_delta = [&](const std::string &d) -> bool {
+			JsonValue ev = JsonValue::make_object();
+			ev["type"] = "transcript.text.delta";
+			ev["delta"] = d;
+			const std::string frame =
+				"event: transcript.text.delta\ndata: " + json_stringify(ev) +
+				"\n\n";
+			return sse.send_raw(frame);
+		};
+		on_keepalive = [&]() -> bool { return sse.send_keepalive_comment(); };
+	}
+
+	std::string reject_msg;
+	if (int rej = enqueue_audio_and_wait(fd, job, on_delta, on_keepalive, reject_msg);
+	    rej != 0) {
+		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable",
+		                "service_unavailable");
+		return;
+	}
+
+	if (job->rc != 0) {
+		if (job->cancel_flag.load(std::memory_order_relaxed) || (stream && !sse.ok)) {
+			if (stream)
+				sse.finish_eof();
+			return;
+		}
+		int status = 500;
+		const char *etype = "server_error";
+		std::string msg = job->err;
+		if (job->rc == -ECANCELED || job->rc == -ENODEV) {
+			status = 503;
+			etype = "service_unavailable";
+			if (msg.empty())
+				msg = "request cancelled";
+		} else if (job->rc == -EINVAL) {
+			status = 400;
+			etype = "invalid_request_error";
+			if (msg.empty())
+				msg = "invalid transcription request";
+		} else {
+			if (msg.empty())
+				msg = "transcription failed";
+		}
+		if (stream && sse.started)
+			sse.send_error_and_finish(msg, etype);
+		else
+			send_json_error(fd, status, msg, etype);
+		return;
+	}
+
+	if (stream) {
+		if (!job->cancel_flag.load(std::memory_order_relaxed) && sse.ok) {
+			JsonValue done = JsonValue::make_object();
+			done["type"] = "transcript.text.done";
+			done["text"] = job->result.text;
+			const std::string frame =
+				"event: transcript.text.done\ndata: " + json_stringify(done) +
+				"\n\n";
+			(void)sse.send_raw(frame);
+		}
+		sse.finish_eof();
+		return;
+	}
+
+	if (response_format == "json") {
+		send_http_response(fd, 200, "application/json", whisper_format_json(job->result));
+	} else if (response_format == "verbose_json") {
+		send_http_response(fd, 200, "application/json",
+		                   whisper_format_verbose_json(job->result));
+	} else if (response_format == "srt") {
+		send_http_response(fd, 200, "text/plain; charset=utf-8",
+		                   whisper_format_srt(job->result));
+	} else if (response_format == "vtt") {
+		send_http_response(fd, 200, "text/vtt; charset=utf-8",
+		                   whisper_format_vtt(job->result));
+	} else {
+		send_http_response(fd, 200, "text/plain; charset=utf-8",
+		                   whisper_format_text(job->result));
+	}
 }
 
 void CinderServer::handle_chat_completions(int fd,
@@ -6037,16 +6659,6 @@ bool prompt_ends_in_open_think(const Tokenizer &tok, const std::vector<int32_t> 
 	       tail.compare(tail.size() - kOpen.size(), kOpen.size(), kOpen) == 0;
 }
 
-OllamaModelDetails ollama_details(const std::string &model_path, const std::string &arch_name)
-{
-	OllamaModelDetails d;
-	const bool gguf = model_path.size() >= 5u &&
-	                  model_path.compare(model_path.size() - 5u, 5u, ".gguf") == 0;
-	d.format = gguf ? "gguf" : "safetensors";
-	d.family = arch_name;
-	return d;
-}
-
 } /* namespace */
 
 /* An /api/chat or /api/generate request in engine terms; run_ollama_generation prepares, runs and answers it. */
@@ -6078,8 +6690,16 @@ void CinderServer::list_ollama_models(std::vector<OllamaModelEntry> &out, bool r
 	if (::stat(opts_.engine.model_path.c_str(), &st) == 0)
 		mtime_s = static_cast<int64_t>(st.st_mtime);
 	m.modified_at = format_ollama_timestamp(mtime_s * 1000000000);
+	const bool is_audio = audio_capable_.load(std::memory_order_acquire);
 	std::string family;
-	if (resident) {
+	int64_t audio_ctx_len = 0;
+	if (is_audio) {
+		std::lock_guard<std::mutex> mlk(meta_mu_);
+		if (model_meta_.valid) {
+			family = model_meta_.architecture;
+			audio_ctx_len = static_cast<int64_t>(model_meta_.context_length);
+		}
+	} else if (resident) {
 		family = engine_.config().arch_name;
 	} else {
 		std::lock_guard<std::mutex> lk(phase_mu_);
@@ -6092,7 +6712,8 @@ void CinderServer::list_ollama_models(std::vector<OllamaModelEntry> &out, bool r
 			m.size_vram = 0;
 		else
 			m.size_vram = m.size;
-		m.context_length = static_cast<int64_t>(engine_.options().context_len);
+		m.context_length = is_audio ? audio_ctx_len
+		                            : static_cast<int64_t>(engine_.options().context_len);
 	}
 	out.push_back(std::move(m));
 }

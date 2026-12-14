@@ -6,11 +6,17 @@
  * (external & native MTP), and prefill-decode modes.
  */
 
+#include "audio_decode.h"
 #include "cli_options.h"
-#include "scheduler.h"
 #include "model_alias.h"
+#include "model_fit.h"
+#include "model_store.h"
+#include "scheduler.h"
 #include "scope_steer.h"
 #include "scope_store.h"
+#include "whisper_backend.h"
+#include "whisper_model.h"
+#include <fstream>
 
 #include <algorithm>
 #include <cmath>
@@ -90,6 +96,18 @@ void print_usage(const char *prog)
 		"  --video <path>              Attach a video or animated GIF (MP4, MOV, M4V, "
 		"WebM, GIF; repeatable;\n"
 		"                              requires a vision-capable model or --mmproj)\n"
+		"  --audio <path>              Transcribe or translate an audio/video file using a "
+		"Whisper model\n"
+		"  --language <code>           Force Whisper language (ISO-639-1 code or name; "
+		"default: auto-detect)\n"
+		"  --translate                 Translate Whisper output to English\n"
+		"  --audio-format <fmt>        Whisper output format: text | json | verbose_json | "
+		"srt | vtt (default: text)\n"
+		"  --output <path>             Write Whisper transcription output to a file\n"
+		"  --max-audio-bytes <N>       Max raw audio file size in bytes (default: "
+		"26214400)\n"
+		"  --max-audio-seconds <N>     Max decoded audio duration in seconds (default: "
+		"7200)\n"
 		"  --no-chat / --raw           Pass prompt directly without chat template\n"
 		"  --chat                      Wrap prompt in model chat template (default)\n"
 		"  --chat-template-file <path> Override chat template with an explicit Jinja2 "
@@ -380,6 +398,12 @@ int main(int argc, char **argv)
 	bool        disable_lookup = false;
 	std::vector<std::string> image_paths;
 	std::vector<std::string> video_paths;
+	std::string audio_path;
+	std::string audio_language;
+	bool audio_translate = false;
+	std::string audio_format = "text";
+	std::string audio_output_path;
+	bool prompt_explicit = false;
 
 	auto require_arg = [&](int &i, const char *flag) -> const char * {
 		if (i + 1 >= argc) {
@@ -405,6 +429,7 @@ int main(int argc, char **argv)
 			const char *v = require_arg(i, "--prompt");
 			if (!v) return 2;
 			prompt = v;
+			prompt_explicit = true;
 		} else if (arg == "--system") {
 			const char *v = require_arg(i, "--system");
 			if (!v) return 2;
@@ -423,6 +448,40 @@ int main(int argc, char **argv)
 				return 2;
 			}
 			video_paths.emplace_back(v);
+		} else if (arg == "--audio") {
+			const char *v = require_arg(i, "--audio");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: invalid --audio\n");
+				return 2;
+			}
+			audio_path = v;
+		} else if (arg == "--language") {
+			const char *v = require_arg(i, "--language");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: invalid --language\n");
+				return 2;
+			}
+			audio_language = v;
+		} else if (arg == "--translate") {
+			audio_translate = true;
+		} else if (arg == "--audio-format") {
+			const char *v = require_arg(i, "--audio-format");
+			if (!v || (std::string_view(v) != "text" && std::string_view(v) != "json" &&
+			           std::string_view(v) != "verbose_json" &&
+			           std::string_view(v) != "srt" && std::string_view(v) != "vtt")) {
+				std::fprintf(stderr,
+				             "Error: invalid --audio-format (must be text, json, "
+				             "verbose_json, srt, or vtt)\n");
+				return 2;
+			}
+			audio_format = v;
+		} else if (arg == "--output") {
+			const char *v = require_arg(i, "--output");
+			if (!v || v[0] == '\0') {
+				std::fprintf(stderr, "Error: invalid --output\n");
+				return 2;
+			}
+			audio_output_path = v;
 		} else if (arg == "--no-chat" || arg == "--raw") {
 			use_chat = false;
 		} else if (arg == "--chat") {
@@ -488,6 +547,228 @@ int main(int argc, char **argv)
 		if (scope::parse_steer_header(steer_spec, parsed_steer, &perr) != 0) {
 			std::fprintf(stderr, "Error: invalid --steer spec: %s\n", perr.c_str());
 			return 2;
+		}
+	}
+
+	/* Detect dedicated Whisper STT checkpoints (or explicit --audio). */
+	{
+		std::unique_ptr<ModelStore> probe_store;
+		std::string perr;
+		if (open_model_store(opts.model_path, probe_store, &perr,
+		                     ModelStoreOpenMode::Metadata) == 0 &&
+		    probe_store) {
+			ModelConfig probe_cfg{};
+			if (probe_store->parse_model_config(probe_cfg, &perr) == 0) {
+				if (probe_cfg.is_whisper()) {
+					if (audio_path.empty()) {
+						std::fprintf(stderr,
+						             "Error: Whisper speech-to-text models "
+						             "require --audio <path>\n");
+						return 2;
+					}
+					std::string norm_lang;
+					if (!audio_language.empty()) {
+						norm_lang =
+							whisper_normalize_language(audio_language);
+						if (norm_lang.empty()) {
+							std::fprintf(stderr,
+							             "Error: unsupported Whisper "
+							             "language '%s'\n",
+							             audio_language.c_str());
+							return 2;
+						}
+					}
+					std::unique_ptr<ModelStore> wstore;
+					std::string werr;
+					if (open_model_store(opts.model_path, wstore, &werr) != 0 ||
+					    !wstore) {
+						std::fprintf(stderr,
+						             "Error opening Whisper model: %s\n",
+						             werr.c_str());
+						return 1;
+					}
+					ModelConfig wcfg{};
+					if (wstore->parse_model_config(wcfg, &werr) != 0 ||
+					    !wcfg.is_whisper()) {
+						std::fprintf(stderr,
+						             "Error parsing Whisper config: %s\n",
+						             werr.c_str());
+						return 1;
+					}
+					Tokenizer wtok;
+					if (wstore->load_tokenizer(wtok, &werr) != 0) {
+						std::fprintf(
+							stderr,
+							"Error loading Whisper tokenizer: %s\n",
+							werr.c_str());
+						return 1;
+					}
+					ExecMode chosen = opts.mode;
+					if (opts.auto_mode) {
+						ModelFootprint fp{};
+						const int frc = inspect_model_footprint_store(
+							*wstore, wcfg, opts.kv_type_k,
+							opts.kv_type_v, fp);
+						if (frc != 0) {
+							std::fprintf(
+								stderr,
+								"Error inspecting Whisper model "
+								"footprint (%d)\n",
+								frc);
+							return 1;
+						}
+						FitRequest freq{};
+						freq.policy = opts.auto_policy;
+						freq.hip_vram_budget_gb = opts.hip_vram_budget_gb;
+						freq.metal_vram_budget_gb =
+							opts.metal_vram_budget_gb;
+						bool hip_avail = false;
+						uint64_t hip_total = 0u;
+						uint64_t hip_free = 0u;
+						if (fit_request_needs_hip(freq)) {
+							hip_avail = probe_hip_device_vram(
+								opts.hip_lib_path, hip_total,
+								hip_free);
+						}
+						const HardwareProfile hw =
+							detect_host_hardware_profile(
+								hip_avail, hip_total, hip_free, 0u);
+						const FitPlan plan = plan_model_fit(fp, hw, freq);
+						if (!plan.fits) {
+							std::string reason = plan.reason;
+							if (reason.empty()) {
+								reason = "Whisper model does not ";
+								reason += "fit available device ";
+								reason += "memory";
+							}
+							std::fprintf(stderr, "Error: %s\n",
+							             reason.c_str());
+							return 1;
+						}
+						chosen = static_cast<ExecMode>(plan.chosen_mode);
+					}
+					std::unique_ptr<WhisperBackend> wb;
+					if (chosen == ExecMode::SingleCpu) {
+						wb = create_cpu_whisper_backend();
+					} else if (chosen == ExecMode::SingleMetal) {
+						wb = create_metal_whisper_backend();
+					} else if (chosen == ExecMode::SingleHip) {
+						wb = create_hip_whisper_backend();
+					} else {
+						std::fprintf(
+							stderr,
+							"Error: Whisper models support only "
+							"single-cpu, single-metal, and single-hip "
+							"(got %s)\n",
+							exec_mode_name(chosen));
+						return 2;
+					}
+					if (!wb || wb->init(*wstore, wcfg.whisper, &werr) != 0) {
+						std::fprintf(
+							stderr,
+							"Error initializing Whisper backend: %s\n",
+							werr.c_str());
+						return 1;
+					}
+					WhisperEngine weng;
+					if (weng.init(std::move(wb), wcfg.whisper, std::move(wtok),
+					              &werr) != 0) {
+						std::fprintf(
+							stderr,
+							"Error initializing Whisper engine: %s\n",
+							werr.c_str());
+						return 1;
+					}
+					AudioDecodeOptions dopt{};
+					dopt.target_sample_rate = wcfg.whisper.sample_rate;
+					dopt.max_raw_bytes = opts.max_audio_bytes;
+					dopt.max_duration_sec = opts.max_audio_seconds;
+					DecodedAudio audio{};
+					if (audio_decode_file(audio_path, dopt, audio, &werr) !=
+					    0) {
+						std::fprintf(stderr,
+						             "Error decoding audio '%s': %s\n",
+						             audio_path.c_str(), werr.c_str());
+						return 1;
+					}
+					WhisperRequest wreq{};
+					wreq.language = norm_lang;
+					wreq.prompt = prompt_explicit ? prompt : std::string();
+					wreq.translate = audio_translate;
+					wreq.temperature = opts.temperature;
+					wreq.seed = opts.seed;
+					const bool stream_stdout = (audio_format == "text" &&
+					                            audio_output_path.empty());
+					if (stream_stdout) {
+						wreq.on_text_delta = [](std::string_view delta) {
+							if (!delta.empty()) {
+								std::fwrite(delta.data(), 1u,
+								            delta.size(), stdout);
+								std::fflush(stdout);
+							}
+							return true;
+						};
+					}
+					WhisperResult wres{};
+					if (weng.transcribe(audio.pcm.data(), audio.pcm.size(),
+					                    wreq, wres, &werr) != 0) {
+						std::fprintf(stderr,
+						             "Error transcribing audio: %s\n",
+						             werr.c_str());
+						return 1;
+					}
+					if (stream_stdout) {
+						std::fputc('\n', stdout);
+						std::fflush(stdout);
+						return 0;
+					}
+					std::string formatted;
+					if (audio_format == "json")
+						formatted = whisper_format_json(wres) + "\n";
+					else if (audio_format == "verbose_json")
+						formatted =
+							whisper_format_verbose_json(wres) + "\n";
+					else if (audio_format == "srt")
+						formatted = whisper_format_srt(wres);
+					else if (audio_format == "vtt")
+						formatted = whisper_format_vtt(wres);
+					else
+						formatted = whisper_format_text(wres);
+					if (!audio_output_path.empty()) {
+						std::ofstream outf(audio_output_path,
+						                   std::ios::binary |
+						                           std::ios::trunc);
+						if (!outf) {
+							std::fprintf(
+								stderr,
+								"Error opening output file '%s'\n",
+								audio_output_path.c_str());
+							return 1;
+						}
+						outf.write(formatted.data(),
+						           static_cast<std::streamsize>(
+								   formatted.size()));
+						if (!outf.good()) {
+							std::fprintf(
+								stderr,
+								"Error writing output file '%s'\n",
+								audio_output_path.c_str());
+							return 1;
+						}
+					} else {
+						std::fwrite(formatted.data(), 1u, formatted.size(),
+						            stdout);
+						std::fflush(stdout);
+					}
+					return 0;
+				} else if (!audio_path.empty()) {
+					std::fprintf(
+						stderr,
+						"Error: --audio requires a Whisper speech-to-text "
+						"model\n");
+					return 2;
+				}
+			}
 		}
 	}
 

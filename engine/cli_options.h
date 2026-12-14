@@ -193,7 +193,12 @@ inline const char *vision_usage_text()
 	       "(default: 1.0)\n"
 	       "  --max-video-frames <N>      Max frames sampled per video, 1..128 (default: 32)\n"
 	       "  --max-video-bytes <N>       Max raw video payload bytes, 1 MiB..256 MiB "
-	       "(default: 67108864)\n";
+	       "(default: 67108864)\n"
+	       "\nAudio (speech-to-text):\n"
+	       "  --max-audio-bytes <N>       Max raw audio upload size, 1 MiB..256 MiB "
+	       "(default: 26214400)\n"
+	       "  --max-audio-seconds <N>     Max decoded audio duration in seconds, 1..28800 "
+	       "(default: 7200)\n";
 }
 
 inline void apply_engine_env_defaults(EngineOptions &opts)
@@ -847,6 +852,31 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			return -1;
 		}
 		opts.max_video_bytes = static_cast<size_t>(mb);
+		return 1;
+	}
+	if (arg == "--max-audio-bytes") {
+		const char *v = require_arg("--max-audio-bytes");
+		uint64_t mb = 0u;
+		if (!v || !parse_u64(v, mb) || mb < kMinMaxAudioBytes || mb > kMaxMaxAudioBytes) {
+			std::fprintf(stderr,
+			             "Error: invalid --max-audio-bytes (must be in %llu..%llu)\n",
+			             static_cast<unsigned long long>(kMinMaxAudioBytes),
+			             static_cast<unsigned long long>(kMaxMaxAudioBytes));
+			return -1;
+		}
+		opts.max_audio_bytes = static_cast<size_t>(mb);
+		return 1;
+	}
+	if (arg == "--max-audio-seconds") {
+		const char *v = require_arg("--max-audio-seconds");
+		uint32_t sec = 0u;
+		if (!v || !parse_u32(v, sec) || sec < 1u || sec > kMaxAudioSec) {
+			std::fprintf(stderr,
+			             "Error: invalid --max-audio-seconds (must be in 1..%u)\n",
+			             kMaxAudioSec);
+			return -1;
+		}
+		opts.max_audio_seconds = sec;
 		return 1;
 	}
 	if (arg == "--pd-min-prompt-tokens") {

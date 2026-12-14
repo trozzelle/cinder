@@ -63,6 +63,7 @@ enum class RouterModelRole : uint8_t {
 	Chat = 1,
 	Embed = 2,
 	Rerank = 3,
+	Stt = 4,
 };
 
 struct RouterModelConfig {
@@ -79,7 +80,7 @@ struct RouterModelConfig {
 	bool                      mode_auto = true;                  /* mode = "auto": the pool picks the placement */
 	FitExecMode               mode      = FitExecMode::SingleMetal; /* used when !mode_auto */
 	std::optional<AutoPolicy> auto_policy;                       /* overrides the router-wide policy */
-	RouterModelRole role = RouterModelRole::Auto; /* auto | chat | embed | rerank */
+	RouterModelRole role = RouterModelRole::Auto; /* auto | chat | embed | rerank | stt */
 	bool                      pin = false;                       /* never evicted or idle-reaped */
 	std::optional<uint32_t>   idle_ttl_sec;                      /* unset: inherit the router default; 0 = never idle out */
 
@@ -114,6 +115,8 @@ struct RouterModelConfig {
 	std::optional<double> video_fps;              /* 0.1..30.0 */
 	std::optional<uint32_t> max_video_frames;     /* 1..128 */
 	std::optional<uint32_t> max_video_bytes;      /* 1 MiB..256 MiB */
+	std::optional<uint32_t> max_audio_bytes;      /* 1 MiB..256 MiB */
+	std::optional<uint32_t> max_audio_seconds;    /* 1..28800 */
 	std::string                 mtp_model;
 	std::string                 mtp_model_path;
 	std::string                 draft_mode;       /* "" | "external" | "mtp" */
