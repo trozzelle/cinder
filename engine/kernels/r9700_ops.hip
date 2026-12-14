@@ -2895,7 +2895,10 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float *l
 			uint32_t best_e = 0xFFFFFFFFu;
 			for (uint32_t e = lane; e < n_experts; e += 32u) {
 				const float pv = sh_probs[e];
-				if (pv > best_v || (pv == best_v && e < best_e)) {
+				if (isnan(pv))
+					continue;
+				if (best_e == 0xFFFFFFFFu || pv > best_v ||
+				    (pv == best_v && e < best_e)) {
 					best_v = pv;
 					best_e = e;
 				}
@@ -2903,14 +2906,16 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float *l
 			for (uint32_t delta = 16u; delta > 0u; delta >>= 1) {
 				const float    ov = gpu_shfl_down(best_v, static_cast<int>(delta));
 				const uint32_t oe = gpu_shfl_down(best_e, static_cast<int>(delta));
-				if (ov > best_v || (ov == best_v && oe < best_e)) {
+				if (oe != 0xFFFFFFFFu &&
+				    (best_e == 0xFFFFFFFFu || ov > best_v ||
+				     (ov == best_v && oe < best_e))) {
 					best_v = ov;
 					best_e = oe;
 				}
 			}
 			if (lane == 0u) {
 				if (best_e < n_experts) {
-					sh_probs[best_e] = -INFINITY;
+					sh_probs[best_e] = NAN;
 					expert_ids[out_base + k] = static_cast<int32_t>(best_e);
 					expert_weights[out_base + k] = best_v;
 					w_sum += best_v;
@@ -2930,10 +2935,15 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float *l
 						max_k = expert_weights[out_base + k];
 				}
 				float sum_k = 0.0f;
-				for (uint32_t k = 0u; k < top_k; k++) {
-					const float ev = expf(expert_weights[out_base + k] - max_k);
-					expert_weights[out_base + k] = ev;
-					sum_k += ev;
+				if (max_k > -INFINITY) {
+					for (uint32_t k = 0u; k < top_k; k++) {
+						const float ev = expf(expert_weights[out_base + k] - max_k);
+						expert_weights[out_base + k] = ev;
+						sum_k += ev;
+					}
+				} else {
+					for (uint32_t k = 0u; k < top_k; k++)
+						expert_weights[out_base + k] = 0.0f;
 				}
 				const float scale = (sum_k > 0.0f) ? (weights_scale / sum_k) : 0.0f;
 				for (uint32_t k = 0u; k < top_k; k++)

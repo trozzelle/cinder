@@ -6681,8 +6681,9 @@ private:
 		free_dev(moe_lim_u_buf_);
 		free_dev(moe_lim_rows_buf_);
 		free_dev(moe_lim_w_buf_);
-		scratch_tokens_     = 0u;
-		h_nextn_tokens_     = 0u;
+		scratch_tokens_ = 0u;
+		scratch_d_ff_expert_ = 0u;
+		h_nextn_tokens_ = 0u;
 		last_hidden_tokens_ = 0u;
 		qsa_scores_max_blk_ = 0u;
 		qsa_sel_max_blk_    = 0u;
@@ -6770,8 +6771,17 @@ private:
 		const size_t need_dsa_blk = dsa_scratch_wanted()
 					    ? (std::max<size_t>(max_seq_len_, cfg_.max_seq_len) / cfg_.glm5.dsa.kpool + 2u)
 					    : 0u;
+		const bool need_moe_scratch = has_any_moe_ || (mtp_.loaded && mtp_.layer.is_moe);
+		uint32_t need_d_ff_exp = cfg_.d_ff_expert;
+		if (need_moe_scratch) {
+			for (const HipLayerWeights &lw : layers_)
+				need_d_ff_exp = std::max(need_d_ff_exp, lw.moe_d_ff_expert);
+			if (mtp_.loaded && mtp_.layer.is_moe)
+				need_d_ff_exp = std::max(need_d_ff_exp, mtp_.layer.moe_d_ff_expert);
+		}
 		if (n_tokens <= scratch_tokens_ && x_norm_buf_ != nullptr &&
 		    qsa_scores_max_blk_ >= need_qsa_blk && qsa_sel_max_blk_ >= need_qsa_sel &&
+		    (!need_moe_scratch || scratch_d_ff_expert_ >= need_d_ff_exp) &&
 		    (moe_tile_map_buf_ != nullptr || !moe_group_scratch_wanted()) &&
 		    (dn_q_norm_buf_ != nullptr || !dn_chunk_scratch_wanted()) &&
 		    (mla_q_buf_ != nullptr || !mla_scratch_wanted()) &&
@@ -6839,11 +6849,13 @@ private:
 				goto oom;
 		}
 
-		if (has_any_moe_ || (mtp_.loaded && mtp_.layer.is_moe)) {
+		if (need_moe_scratch) {
 			const size_t top_k = std::max<uint32_t>(1u, cfg_.n_experts_used);
+			const size_t d_ff_exp = need_d_ff_exp;
 			moe_exp_ids_buf_     = alloc_dev(static_cast<size_t>(cap) * top_k * sizeof(int32_t));
 			moe_exp_weights_buf_ = alloc_dev(static_cast<size_t>(cap) * top_k * sizeof(float));
-			moe_act_buf_         = alloc_dev(static_cast<size_t>(cap) * top_k * cfg_.d_ff_expert * sizeof(float));
+			moe_act_buf_ = alloc_dev(static_cast<size_t>(cap) * top_k * d_ff_exp *
+			                         sizeof(float));
 			if (!moe_exp_ids_buf_ || !moe_exp_weights_buf_ || !moe_act_buf_)
 				goto oom;
 			if (!experts_only_) {
@@ -6854,8 +6866,10 @@ private:
 			if (moe_limit_scratch_wanted()) {
 				/* clamped-SwiGLU experts run one at a time over the tokens routed to them (run_moe_limited_experts) */
 				moe_lim_x_buf_    = alloc_dev(static_cast<size_t>(cap) * d * sizeof(float));
-				moe_lim_g_buf_    = alloc_dev(static_cast<size_t>(cap) * 2u * cfg_.d_ff_expert * sizeof(float));
-				moe_lim_u_buf_    = alloc_dev(static_cast<size_t>(cap) * cfg_.d_ff_expert * sizeof(float));
+				moe_lim_g_buf_ = alloc_dev(static_cast<size_t>(cap) * 2u *
+				                           d_ff_exp * sizeof(float));
+				moe_lim_u_buf_ = alloc_dev(static_cast<size_t>(cap) * d_ff_exp *
+				                           sizeof(float));
 				moe_lim_rows_buf_ = alloc_dev(static_cast<size_t>(cap) * top_k * sizeof(uint32_t));
 				moe_lim_w_buf_    = alloc_dev(static_cast<size_t>(cap) * top_k * sizeof(float));
 				if (!moe_lim_x_buf_ || !moe_lim_g_buf_ || !moe_lim_u_buf_ || !moe_lim_rows_buf_ || !moe_lim_w_buf_)
@@ -7111,6 +7125,7 @@ private:
 		}
 
 		scratch_tokens_ = cap;
+		scratch_d_ff_expert_ = need_moe_scratch ? need_d_ff_exp : 0u;
 		return 0;
 
 	oom:
@@ -10021,8 +10036,8 @@ private:
 			(lw.moe_d_ff_expert > 0u) ? lw.moe_d_ff_expert : cfg_.d_ff_expert;
 		const uint32_t n_local = lw.exp_end - lw.exp_start;
 		const size_t   total   = static_cast<size_t>(n_tokens) * top_k;
-		if (!moe_lim_x_buf_ || !moe_lim_g_buf_ || !moe_lim_u_buf_ || !moe_lim_rows_buf_ || !moe_lim_w_buf_ ||
-		    top_k == 0u || d_ff == 0u)
+		if (!moe_lim_x_buf_ || !moe_lim_g_buf_ || !moe_lim_u_buf_ || !moe_lim_rows_buf_ ||
+		    !moe_lim_w_buf_ || top_k == 0u || d_ff == 0u || d_ff > scratch_d_ff_expert_)
 			return -EINVAL;
 
 		host_lim_ids_.resize(total);
@@ -11480,7 +11495,9 @@ private:
 	uint32_t              mla_splitk_cap_      = 1u; /* largest Split-K count the MLA decode scratch holds */
 
 	/* Dynamic VRAM scratch buffers */
-	uint32_t             scratch_tokens_    = 0u;
+	uint32_t scratch_tokens_ = 0u;
+	uint32_t scratch_d_ff_expert_ = 0u;
+
 	size_t               logits_cap_        = 0u;
 	size_t               wire_f16_cap_      = 0u;
 	size_t               scope_res_cap_     = 0u;
