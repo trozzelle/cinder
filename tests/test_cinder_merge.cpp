@@ -537,12 +537,254 @@ void test_dequantize_mlx4_merge()
 	std::printf("[PASS] dequantize_mlx4_merge (max_diff=%.2e)\n", max_diff);
 }
 
+void test_dequantize_per_expert_moe_and_qwen35_norm()
+{
+	/*
+	 * 1. Per-expert 2D quantized MoE (qwen3_moe with MLX4 experts.<e>.{gate,up,down}_proj.*):
+	 *    --dequantize must emit 2D [R, K] per-expert tensors (NOT 3D [E, R, K] per expert)
+	 *    that reload cleanly via open_model_store() and match MLX4 + runtime LoRA.
+	 */
+	const uint32_t V = 32u, D = 64u, FF = 64u, NH = 4u, NKV = 2u, HD = 16u, E = 2u;
+	std::mt19937 rng(777888u);
+	std::normal_distribution<float> dist(0.0f, 0.05f);
+	auto rvec = [&](size_t n) {
+		std::vector<float> v(n);
+		for (float &x : v)
+			x = dist(rng);
+		return v;
+	};
+	auto add_mlx4 = [&](std::vector<SfTensor> &ts, const std::string &stem, uint32_t R,
+	                    uint32_t K) {
+		auto f = rvec(static_cast<size_t>(R) * K);
+		SfTensor tw, tsc, tb;
+		tw.name = stem + ".weight";
+		tw.dtype = "U32";
+		tw.shape = {R, K / 8u};
+		tw.bytes.resize(static_cast<size_t>(R) * (K / 2u));
+		tsc.name = stem + ".scales";
+		tsc.dtype = "F16";
+		tsc.shape = {R, K / 64u};
+		tsc.bytes.resize(static_cast<size_t>(R) * (K / 64u) * 2u);
+		tb.name = stem + ".biases";
+		tb.dtype = "F16";
+		tb.shape = {R, K / 64u};
+		tb.bytes.resize(static_cast<size_t>(R) * (K / 64u) * 2u);
+		for (uint32_t r = 0u; r < R; r++) {
+			isq_quantize_row_mlx4(
+				f.data() + static_cast<size_t>(r) * K, K,
+				tw.bytes.data() + static_cast<size_t>(r) * (K / 2u),
+				tsc.bytes.data() + static_cast<size_t>(r) * (K / 64u) * 2u,
+				tb.bytes.data() + static_cast<size_t>(r) * (K / 64u) * 2u);
+		}
+		ts.push_back(std::move(tw));
+		ts.push_back(std::move(tsc));
+		ts.push_back(std::move(tb));
+	};
+
+	{
+		TempDir qdir("moe_mlx4_base"), ldir("moe_lora"), odir("moe_deq");
+		JsonValue cfg = JsonValue::make_object();
+		cfg["model_type"] = "qwen3_moe";
+		cfg["vocab_size"] = static_cast<int64_t>(V);
+		cfg["num_hidden_layers"] = 1;
+		cfg["hidden_size"] = static_cast<int64_t>(D);
+		cfg["intermediate_size"] = static_cast<int64_t>(FF);
+		cfg["moe_intermediate_size"] = static_cast<int64_t>(FF);
+		cfg["num_experts"] = static_cast<int64_t>(E);
+		cfg["num_experts_per_tok"] = 2;
+		cfg["decoder_sparse_step"] = 1;
+		cfg["num_attention_heads"] = static_cast<int64_t>(NH);
+		cfg["num_key_value_heads"] = static_cast<int64_t>(NKV);
+		cfg["head_dim"] = static_cast<int64_t>(HD);
+		cfg["rms_norm_eps"] = 1e-6;
+		cfg["rope_theta"] = 10000.0;
+		cfg["tie_word_embeddings"] = false;
+		JsonValue qcfg = JsonValue::make_object();
+		qcfg["group_size"] = 64;
+		qcfg["bits"] = 4;
+		cfg["quantization"] = std::move(qcfg);
+		write_text(qdir.path / "config.json", json_stringify(cfg));
+
+		std::vector<SfTensor> ts;
+		add_f32_st(ts, "model.embed_tokens.weight", {V, D}, rvec(V * D));
+		add_f32_st(ts, "model.norm.weight", {D}, std::vector<float>(D, 1.0f));
+		add_f32_st(ts, "lm_head.weight", {V, D}, rvec(V * D));
+		add_f32_st(ts, "model.layers.0.input_layernorm.weight", {D},
+		           std::vector<float>(D, 1.0f));
+		add_f32_st(ts, "model.layers.0.post_attention_layernorm.weight", {D},
+		           std::vector<float>(D, 1.0f));
+		add_f32_st(ts, "model.layers.0.self_attn.q_norm.weight", {HD},
+		           std::vector<float>(HD, 1.0f));
+		add_f32_st(ts, "model.layers.0.self_attn.k_norm.weight", {HD},
+		           std::vector<float>(HD, 1.0f));
+		add_f32_st(ts, "model.layers.0.mlp.gate.weight", {E, D}, rvec(E * D));
+		add_mlx4(ts, "model.layers.0.self_attn.q_proj", NH * HD, D);
+		add_mlx4(ts, "model.layers.0.self_attn.k_proj", NKV * HD, D);
+		add_mlx4(ts, "model.layers.0.self_attn.v_proj", NKV * HD, D);
+		add_mlx4(ts, "model.layers.0.self_attn.o_proj", D, NH * HD);
+		for (uint32_t e = 0u; e < E; e++) {
+			const std::string ep =
+				"model.layers.0.mlp.experts." + std::to_string(e) + ".";
+			add_mlx4(ts, ep + "gate_proj", FF, D);
+			add_mlx4(ts, ep + "up_proj", FF, D);
+			add_mlx4(ts, ep + "down_proj", D, FF);
+		}
+		write_safetensors_file(qdir.path / "model.safetensors", ts);
+
+		write_text(ldir.path / "adapter_config.json",
+		           R"({"peft_type":"LORA","r":4,"lora_alpha":4})");
+		std::vector<SfTensor> lt;
+		add_f32_st(lt, "model.layers.0.self_attn.q_proj.lora_A.weight", {4, D},
+		           rvec(4u * D));
+		add_f32_st(lt, "model.layers.0.self_attn.q_proj.lora_B.weight", {NH * HD, 4},
+		           rvec(NH * HD * 4u));
+		write_safetensors_file(ldir.path / "adapter_model.safetensors", lt);
+
+		MergeOptions opts;
+		opts.base_model_path = qdir.path.string();
+		opts.output_dir = odir.path.string();
+		opts.overwrite = true;
+		opts.dequantize = true;
+		opts.dtype = MergeDtype::F32;
+		opts.loras = {{"", ldir.path.string(), 1.0f, true}};
+		std::string err;
+		CHECK(merge_lora_to_safetensors(opts, nullptr, &err) == 0, err.c_str());
+
+		/* Verify per-expert output tensors are 2D [R, K] and reload cleanly. */
+		SafetensorsHfArchive out_arch;
+		CHECK(out_arch.open(odir.path.string(), &err) == 0, err.c_str());
+		const auto it0 = out_arch.raw_tensors().find(
+			"model.layers.0.mlp.experts.0.gate_proj.weight");
+		CHECK(it0 != out_arch.raw_tensors().end() && it0->second.shape.size() == 2u &&
+		              it0->second.shape[0] == FF && it0->second.shape[1] == D,
+		      "per-expert dequantized tensor must have 2D [FF, D] shape");
+
+		std::unique_ptr<ModelStore> st_q, st_m;
+		CHECK(open_model_store(qdir.path.string(), st_q, &err) == 0, err.c_str());
+		CHECK(open_model_store(odir.path.string(), st_m, &err) == 0, err.c_str());
+		ModelConfig mcfg{};
+		CHECK(st_q->parse_model_config(mcfg, &err) == 0, err.c_str());
+		LoraAdapter ad;
+		CHECK(load_lora_adapter(ldir.path.string(), &mcfg, ad, &err) == 0, err.c_str());
+		auto cpu_q = create_cpu_backend();
+		auto cpu_m = create_cpu_backend();
+		CHECK(cpu_q->load_model(*st_q, mcfg, 0u, 1u, true, true) == 0 &&
+		              cpu_q->alloc_state(16u) == 0 &&
+		              cpu_q->load_lora_adapter(1u, ad, &err) == 0,
+		      "load MLX4 MoE + LoRA");
+		const ActiveLoraBinding b{1u, 1.0f};
+		CHECK(cpu_q->set_active_loras(&b, 1u) == 0, "activate LoRA");
+		CHECK(cpu_m->load_model(*st_m, mcfg, 0u, 1u, true, true) == 0 &&
+		              cpu_m->alloc_state(16u) == 0,
+		      "load dequantized MoE");
+		const int32_t toks[2] = {1, 7};
+		std::vector<float> q_out(V), m_out(V);
+		CHECK(cpu_q->embed_tokens(toks, 2u) == 0 &&
+		              cpu_q->run_layer_range(0u, 1u, 0u, 2u) == 0 &&
+		              cpu_q->final_norm_and_lm_head(2u, true, q_out.data()) == 0,
+		      "MLX4 MoE forward");
+		CHECK(cpu_m->embed_tokens(toks, 2u) == 0 &&
+		              cpu_m->run_layer_range(0u, 1u, 0u, 2u) == 0 &&
+		              cpu_m->final_norm_and_lm_head(2u, true, m_out.data()) == 0,
+		      "dequantized MoE forward");
+		double max_diff = 0.0;
+		for (uint32_t i = 0u; i < V; i++)
+			max_diff = std::max<double>(max_diff, std::fabs(q_out[i] - m_out[i]));
+		CHECK(max_diff < 1e-4, "dequantized per-expert MoE must match MLX4 + runtime LoRA");
+	}
+
+	/*
+	 * 2. MLX quantized Qwen3.5 zero-centered RMSNorm re-centering:
+	 *    MLX quantized checkpoint stores pre-baked effective norm (1 + w = 1.25).
+	 *    After --dequantize strips quantization, the raw safetensors norm must be
+	 *    zero-centered (w = 0.25) so reloading adds +1.0 once (effective 1.25, not 2.25).
+	 */
+	{
+		TempDir qdir("q35_mlx4_base"), ldir("q35_lora"), odir("q35_deq");
+		JsonValue cfg = JsonValue::make_object();
+		cfg["model_type"] = "qwen3_5_text";
+		cfg["vocab_size"] = static_cast<int64_t>(V);
+		cfg["num_hidden_layers"] = 1;
+		cfg["hidden_size"] = static_cast<int64_t>(D);
+		cfg["intermediate_size"] = static_cast<int64_t>(FF);
+		cfg["num_attention_heads"] = static_cast<int64_t>(NH);
+		cfg["num_key_value_heads"] = static_cast<int64_t>(NKV);
+		cfg["head_dim"] = static_cast<int64_t>(HD);
+		cfg["rms_norm_eps"] = 1e-6;
+		cfg["rope_theta"] = 10000.0;
+		cfg["tie_word_embeddings"] = false;
+		JsonValue lt_arr = JsonValue::make_array();
+		lt_arr.push_back("full_attention");
+		cfg["layer_types"] = std::move(lt_arr);
+		JsonValue qcfg = JsonValue::make_object();
+		qcfg["group_size"] = 64;
+		qcfg["bits"] = 4;
+		cfg["quantization"] = std::move(qcfg);
+		write_text(qdir.path / "config.json", json_stringify(cfg));
+
+		std::vector<SfTensor> ts;
+		add_f32_st(ts, "model.embed_tokens.weight", {V, D}, rvec(V * D));
+		add_f32_st(ts, "model.norm.weight", {D}, std::vector<float>(D, 1.25f));
+		add_f32_st(ts, "lm_head.weight", {V, D}, rvec(V * D));
+		add_f32_st(ts, "model.layers.0.input_layernorm.weight", {D},
+		           std::vector<float>(D, 1.25f));
+		add_f32_st(ts, "model.layers.0.post_attention_layernorm.weight", {D},
+		           std::vector<float>(D, 1.25f));
+		add_f32_st(ts, "model.layers.0.self_attn.q_norm.weight", {HD},
+		           std::vector<float>(HD, 1.25f));
+		add_f32_st(ts, "model.layers.0.self_attn.k_norm.weight", {HD},
+		           std::vector<float>(HD, 1.25f));
+		add_mlx4(ts, "model.layers.0.self_attn.q_proj", 2u * NH * HD, D);
+		add_mlx4(ts, "model.layers.0.self_attn.k_proj", NKV * HD, D);
+		add_mlx4(ts, "model.layers.0.self_attn.v_proj", NKV * HD, D);
+		add_mlx4(ts, "model.layers.0.self_attn.o_proj", D, NH * HD);
+		add_mlx4(ts, "model.layers.0.mlp.gate_proj", FF, D);
+		add_mlx4(ts, "model.layers.0.mlp.up_proj", FF, D);
+		add_mlx4(ts, "model.layers.0.mlp.down_proj", D, FF);
+		write_safetensors_file(qdir.path / "model.safetensors", ts);
+
+		write_text(ldir.path / "adapter_config.json",
+		           R"({"peft_type":"LORA","r":4,"lora_alpha":4})");
+		std::vector<SfTensor> lt;
+		add_f32_st(lt, "model.layers.0.mlp.gate_proj.lora_A.weight", {4, D}, rvec(4u * D));
+		add_f32_st(lt, "model.layers.0.mlp.gate_proj.lora_B.weight", {FF, 4},
+		           rvec(FF * 4u));
+		write_safetensors_file(ldir.path / "adapter_model.safetensors", lt);
+
+		MergeOptions opts;
+		opts.base_model_path = qdir.path.string();
+		opts.output_dir = odir.path.string();
+		opts.overwrite = true;
+		opts.dequantize = true;
+		opts.dtype = MergeDtype::F32;
+		opts.loras = {{"", ldir.path.string(), 1.0f, true}};
+		std::string err;
+		CHECK(merge_lora_to_safetensors(opts, nullptr, &err) == 0, err.c_str());
+
+		/* Reload dequantized checkpoint and verify effective norm is still 1.25 (not 2.25). */
+		std::unique_ptr<ModelStore> st_m;
+		CHECK(open_model_store(odir.path.string(), st_m, &err) == 0, err.c_str());
+		const TensorView *norm_tv = st_m->find_tensor("output_norm.weight");
+		CHECK(norm_tv != nullptr, "dequantized output_norm.weight exists");
+		std::vector<uint8_t> sc;
+		const uint8_t *ptr = nullptr;
+		size_t nb = 0u;
+		CHECK(st_m->materialize_tensor(*norm_tv, sc, &ptr, &nb, &err) == 0, err.c_str());
+		const auto *fv = reinterpret_cast<const float *>(ptr);
+		CHECK(std::fabs(fv[0] - 1.25f) < 1e-5f,
+		      "reloaded dequantized Qwen3.5 RMSNorm effective weight must remain 1.25");
+	}
+
+	std::printf("[PASS] dequantize_per_expert_moe_and_qwen35_norm\n");
+}
+
 } /* namespace */
 
 int main()
 {
 	test_streaming_merge_and_multi_shard_equivalence();
 	test_dequantize_mlx4_merge();
+	test_dequantize_per_expert_moe_and_qwen35_norm();
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_cinder_merge: %d FAILURES\n", g_fails);

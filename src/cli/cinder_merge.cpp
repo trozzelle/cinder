@@ -266,6 +266,9 @@ struct OutputTensorPlan {
 	uint64_t out_nbytes = 0u;
 	const SafetensorsRawTensor *raw = nullptr; /* non-null for raw safetensors source */
 	const TensorView *deq_tv = nullptr;        /* non-null when dequantized from ModelStore */
+	int32_t deq_expert_idx = -1;               /* >= 0 when per-expert 2D slice of 3D deq_tv */
+	const TensorView *zero_center_norm_tv =
+		nullptr; /* non-null to re-center 1D zero-centered RMSNorm weights on --dequantize */
 	std::vector<MergeDeltaRef> deltas;
 };
 
@@ -514,12 +517,13 @@ int merge_lora_to_safetensors(const MergeOptions &opts, MergeStats *stats, std::
 
 		/* Map raw tensor name to canonical Cinder name when possible. */
 		std::string canon;
+		int32_t expert_idx = -1;
 		if (has_split) {
 			const std::string stripped = hf_strip_prefix(stem + ".weight");
-			(void)hf_map_to_canonical(stripped, cfg, canon);
+			(void)hf_map_to_canonical(stripped, cfg, canon, &expert_idx);
 		} else {
 			const std::string stripped = hf_strip_prefix(rt->raw_name);
-			(void)hf_map_to_canonical(stripped, cfg, canon);
+			(void)hf_map_to_canonical(stripped, cfg, canon, &expert_idx);
 		}
 
 		OutputTensorPlan p;
@@ -532,26 +536,50 @@ int merge_lora_to_safetensors(const MergeOptions &opts, MergeStats *stats, std::
 		if (is_quant_parent && opts.dequantize) {
 			const TensorView *tv =
 				canon.empty() ? nullptr : base_store->find_tensor(canon);
-			if (!tv || (tv->ndims != 2u && tv->ndims != 3u)) {
-				set_err(err,
-				        "--dequantize cannot dequantize unmapped or unsupported "
-				        "quantized tensor '" +
-				                rt->raw_name + "'");
-				return -ENOTSUP;
-			}
-			p.deq_tv = tv;
-			p.out_dtype = resolve_out_dtype(opts.dtype, PlaneDtype::BF16);
-			if (tv->ndims == 2u) {
+			if (expert_idx >= 0) {
+				if (!tv || tv->ndims != 3u ||
+				    static_cast<uint64_t>(expert_idx) >= tv->dims[2]) {
+					set_err(err, "--dequantize cannot dequantize per-expert "
+					             "quantized tensor '" +
+					                     rt->raw_name + "'");
+					return -ENOTSUP;
+				}
+				p.deq_tv = tv;
+				p.deq_expert_idx = expert_idx;
+				p.out_dtype = resolve_out_dtype(opts.dtype, PlaneDtype::BF16);
 				p.shape = {tv->dims[1], tv->dims[0]};
 				p.out_nbytes = tv->dims[1] * tv->dims[0] *
 				               plane_dtype_elem_bytes(p.out_dtype);
 			} else {
-				p.shape = {tv->dims[2], tv->dims[1], tv->dims[0]};
-				p.out_nbytes = tv->dims[2] * tv->dims[1] * tv->dims[0] *
-				               plane_dtype_elem_bytes(p.out_dtype);
+				if (!tv || (tv->ndims != 2u && tv->ndims != 3u)) {
+					set_err(err, "--dequantize cannot dequantize unmapped or "
+					             "unsupported quantized tensor '" +
+					                     rt->raw_name + "'");
+					return -ENOTSUP;
+				}
+				p.deq_tv = tv;
+				p.out_dtype = resolve_out_dtype(opts.dtype, PlaneDtype::BF16);
+				if (tv->ndims == 2u) {
+					p.shape = {tv->dims[1], tv->dims[0]};
+					p.out_nbytes = tv->dims[1] * tv->dims[0] *
+					               plane_dtype_elem_bytes(p.out_dtype);
+				} else {
+					p.shape = {tv->dims[2], tv->dims[1], tv->dims[0]};
+					p.out_nbytes = tv->dims[2] * tv->dims[1] * tv->dims[0] *
+					               plane_dtype_elem_bytes(p.out_dtype);
+				}
 			}
 		} else {
 			p.shape = rt->shape;
+			if (opts.dequantize && !canon.empty() &&
+			    hf_is_zero_centered_norm(cfg.arch, canon) &&
+			    is_float_plane_dtype(rt->dtype)) {
+				const TensorView *tv = base_store->find_tensor(canon);
+				if (tv && tv->ndims == 1u && rt->shape.size() == 1u &&
+				    tv->dims[0] == rt->shape[0]) {
+					p.zero_center_norm_tv = tv;
+				}
+			}
 			if (is_float_plane_dtype(rt->dtype) && opts.dtype != MergeDtype::Auto) {
 				p.out_dtype = resolve_out_dtype(opts.dtype, rt->dtype);
 				uint64_t nelem = 1u;
@@ -719,16 +747,39 @@ int merge_lora_to_safetensors(const MergeOptions &opts, MergeStats *stats, std::
 		ofs.write(hdr_str.data(), static_cast<std::streamsize>(hdr_str.size()));
 		st.total_bytes_written += 8u + hdr_len;
 
+		/* Cache the last materialized 3D bundle so consecutive per-expert 2D slices reuse it. */
+		const TensorView *cached_3d_tv = nullptr;
+		std::vector<std::vector<uint8_t>> cached_3d_psc;
+		WeightBundle cached_3d_wb{};
+
 		/* Stream one tensor at a time into the shard file. */
 		for (size_t pi : shards[si]) {
 			const OutputTensorPlan &p = plans[pi];
 			if (p.deq_tv != nullptr) {
 				/* Dequantize quantized base tensor via format-agnostic ModelStore + QuantCpuOps. */
-				std::vector<std::vector<uint8_t>> psc;
-				WeightBundle wb{};
-				rc = base_store->materialize_bundle(*p.deq_tv, psc, wb, err);
-				if (rc != 0)
-					return rc;
+				std::vector<std::vector<uint8_t>> local_psc;
+				WeightBundle local_wb{};
+				const WeightBundle *wb_ptr = nullptr;
+				if (p.deq_expert_idx >= 0 && cached_3d_tv == p.deq_tv) {
+					wb_ptr = &cached_3d_wb;
+				} else if (p.deq_expert_idx >= 0) {
+					cached_3d_tv = nullptr;
+					cached_3d_psc.clear();
+					cached_3d_wb = WeightBundle{};
+					rc = base_store->materialize_bundle(
+						*p.deq_tv, cached_3d_psc, cached_3d_wb, err);
+					if (rc != 0)
+						return rc;
+					cached_3d_tv = p.deq_tv;
+					wb_ptr = &cached_3d_wb;
+				} else {
+					rc = base_store->materialize_bundle(*p.deq_tv, local_psc,
+					                                    local_wb, err);
+					if (rc != 0)
+						return rc;
+					wb_ptr = &local_wb;
+				}
+				const WeightBundle &wb = *wb_ptr;
 				const QuantCpuOps *qops = find_quant_cpu_ops(wb.format);
 				if (!qops || !qops->dequant_row) {
 					set_err(err, "no CPU dequantizer for base tensor: " +
@@ -747,14 +798,23 @@ int merge_lora_to_safetensors(const MergeOptions &opts, MergeStats *stats, std::
 					tv_mat.bundle = wb;
 					tv_mat.data = wb.planes[0].data;
 					tv_mat.nbytes = wb.planes[0].nbytes;
-					const uint32_t E = static_cast<uint32_t>(p.shape[0]);
-					const uint32_t R = static_cast<uint32_t>(p.shape[1]);
-					const uint32_t K = static_cast<uint32_t>(p.shape[2]);
+					const uint32_t e_begin =
+						(p.deq_expert_idx >= 0)
+							? static_cast<uint32_t>(p.deq_expert_idx)
+							: 0u;
+					const uint32_t e_end =
+						(p.deq_expert_idx >= 0)
+							? (e_begin + 1u)
+							: static_cast<uint32_t>(p.shape[0]);
+					const uint32_t R = static_cast<uint32_t>(
+						(p.deq_expert_idx >= 0) ? p.shape[0] : p.shape[1]);
+					const uint32_t K = static_cast<uint32_t>(
+						(p.deq_expert_idx >= 0) ? p.shape[1] : p.shape[2]);
 					const size_t rb = static_cast<size_t>(K) *
 					                  plane_dtype_elem_bytes(p.out_dtype);
 					std::vector<float> row_f32(K);
 					std::vector<uint8_t> row_out(rb);
-					for (uint32_t e = 0u; e < E; e++) {
+					for (uint32_t e = e_begin; e < e_end; e++) {
 						TensorView exp_tv{};
 						rc = qops->slice_expert(tv_mat, e, 0u, R, exp_tv);
 						if (rc != 0) {
@@ -831,6 +891,34 @@ int merge_lora_to_safetensors(const MergeOptions &opts, MergeStats *stats, std::
 				compute_merged_matrix_bytes(base_f32.data(), R, K, p.deltas,
 				                            p.out_dtype, out_buf);
 				st.merged_tensors++;
+				ofs.write(reinterpret_cast<const char *>(out_buf.data()),
+				          static_cast<std::streamsize>(out_buf.size()));
+			} else if (p.zero_center_norm_tv != nullptr) {
+				/*
+				 * Convert effective RMSNorm scale (1 + w) back to zero-centered
+				 * HF safetensors convention (w = eff - 1) so reloading the
+				 * dequantized checkpoint does not apply +1.0 twice.
+				 */
+				std::vector<uint8_t> nsc;
+				const uint8_t *nptr = nullptr;
+				size_t nbytes = 0u;
+				rc = base_store->materialize_tensor(*p.zero_center_norm_tv, nsc,
+				                                    &nptr, &nbytes, err);
+				if (rc != 0)
+					return rc;
+				const uint32_t N = static_cast<uint32_t>(p.shape[0]);
+				if (nbytes < static_cast<size_t>(N) * sizeof(float)) {
+					set_err(err,
+					        "unexpected norm byte size for: " + p.out_name);
+					return -EIO;
+				}
+				std::vector<float> zero_centered(N);
+				const auto *eff = reinterpret_cast<const float *>(nptr);
+				for (uint32_t i = 0u; i < N; i++)
+					zero_centered[i] = eff[i] - 1.0f;
+				std::vector<uint8_t> out_buf(static_cast<size_t>(p.out_nbytes));
+				encode_float_row(zero_centered.data(), N, p.out_dtype,
+				                 out_buf.data());
 				ofs.write(reinterpret_cast<const char *>(out_buf.data()),
 				          static_cast<std::streamsize>(out_buf.size()));
 			} else if (p.out_dtype != p.src_dtype &&
