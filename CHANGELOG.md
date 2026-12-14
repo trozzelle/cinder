@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-13
+
 ### Added
 - **Generalized Per-Layer Sliding Window Attention (Bounded Ring KV Storage):**
   - Lifted sliding-window attention into first-class per-layer `ModelConfig` metadata (`sliding_window`, `layer_sliding_windows`) with fixed per-slot ring buffers (`swa_ring_blocks_for()`) across CPU, Metal 3.1/4, and R9700 HIP 7 / CUDA for all 7 KV cache formats (`F16`, `BF16`, `F8_E4M3`, `Q8_0`, `Q4_0`, `TQ4`, `TQ3`), including paged decode, batched decode, Split-K FlashDecoding, tiled FlashAttention prefill, and HIP Graph decode capture.
@@ -35,13 +37,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Gemma 1 / Gemma 2 / Gemma 3 Text Support (`ArchKind::Gemma`):**
   - Added `ArchKind::Gemma` across GGUF (`gemma`, `gemma2`, `gemma3`) and Safetensors (`gemma`, `gemma2`, `gemma3`, `gemma3_text`, including sparse Gemma 3 `text_config` defaults, transformers v5 nested `rope_parameters`, `language_model.model.` multimodal stripping, and zero-centered `+1.0` RMSNorm across all ADR 0002 loaders).
   - Added symmetric CPU, Metal 3.1/4, and R9700 HIP 7 / CUDA support for `sqrt(d_model)` embedding scaling, GeGLU tanh, 4-norm pre/post RMSNorm blocks, attention and final logit softcapping (paged, Split-K, FlashAttention, HIP Graph `_ind`, and `head_screen_topk`), 1:1 / 5:1 bounded-ring SWA + local/global RoPE, `<end_of_turn>` stop registration, Gemma tool-call parser auto-detection, `model_fit` bounded ring sizing, and RAM + `.cpx` SSD prefix caching.
-
-### Fixed
-- Normalized IEEE-754 `-0.0` in `json_stringify` so compact JSON round-tripping is byte-identical across libFuzzer and serializer tests.
-
-## [0.2.0] - 2026-12-12
-
-### Added
 - **CI/CD, Fuzzing, Coverage, Build Identity, and macOS `.pkg` Release Pipeline:**
   - Added SHA-pinned GitHub Actions with `persist-credentials: false`, Dependabot for `github-actions`, `.clang-format`, `.editorconfig`, `.gitattributes`, `.pre-commit-config.yaml`, and `.github/ISSUE_TEMPLATE/config.yml`.
   - Added `make lint` (`shellcheck`, `ruff`, `actionlint`, `lychee`), `make format` / `make format-check` (`git-clang-format` + `ruff format`), `make coverage` (`llvm-cov`), and `make fuzz` with four portable libFuzzer + ASan/UBSan harnesses (`tests/fuzz/{fuzz_json,fuzz_toml,fuzz_jinja,fuzz_grammar}.cpp`) plus standalone replay fallback, wired into a new `ubuntu-24.04` `lint` CI job alongside Conventional Commits PR title checks.
@@ -72,6 +67,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - `--context-len auto` now fails to start with the planner's reason when no context fits, instead of falling back to the checkpoint's full context.
+
+### Fixed
+- Normalized IEEE-754 `-0.0` in `json_stringify` so compact JSON round-tripping is byte-identical across libFuzzer and serializer tests.
 
 ## [0.1.0] - 2026-12-06
 

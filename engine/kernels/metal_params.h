@@ -51,6 +51,13 @@ struct SplitQGateParams {
 	cinder_u32 head_dim;
 };
 
+struct SplitQkvParams {
+	cinder_u32 n_tokens;
+	cinder_u32 q_dim;
+	cinder_u32 kv_dim;
+	cinder_u32 pad0;
+};
+
 struct RopeParams {
 	cinder_u32 n_tokens;
 	cinder_u32 n_heads;
@@ -1108,8 +1115,8 @@ struct MlaRouterParams {
 struct SwigluLimitParams {
 	cinder_u32 count;
 	float      limit;
-	cinder_u32 pad0;
-	cinder_u32 pad1;
+	cinder_u32 d_ff;
+	cinder_u32 fused;
 };
 
 /* mla_moe_gate_up_limit: routed-expert gate / up (FP16 [n_local][d_ff_exp][d_model]) with the limited SwiGLU. */
@@ -1622,6 +1629,7 @@ static_assert(sizeof(MetalPosTypeEmbedParams) % 16u == 0u,
               "MetalPosTypeEmbedParams must be 16-byte multiple");
 static_assert(sizeof(MetalBidirAttnParams) % 16u == 0u,
               "MetalBidirAttnParams must be 16-byte multiple");
+static_assert(sizeof(SplitQkvParams) % 16u == 0u, "SplitQkvParams must be 16-byte multiple");
 #endif
 
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */

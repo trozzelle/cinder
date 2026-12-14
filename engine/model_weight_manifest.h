@@ -132,8 +132,9 @@ struct DenseFfnWeightManifest {
 	uint32_t d_ff = 0u;
 	const TensorView *gate = nullptr;    /* null for 2-matrix GELU FFN or fused gate_up */
 	const TensorView *up = nullptr;      /* null when gate_up is fused */
-	const TensorView *gate_up = nullptr; /* fused [d_model, 2 * d_ff] (ModernBERT) */
+	const TensorView *gate_up = nullptr; /* fused [d_model, 2 * d_ff] (ModernBERT / Phi-3/4) */
 	const TensorView *gate_up_bias = nullptr;
+	const TensorView *gate_bias = nullptr;
 	const TensorView *up_bias = nullptr;
 	const TensorView *down = nullptr;
 	const TensorView *down_bias = nullptr;

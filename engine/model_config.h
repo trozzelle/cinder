@@ -37,6 +37,7 @@ enum class ArchKind : uint32_t {
 	Bert = 11,       /* BERT / RoBERTa / XLM-RoBERTa (BGE-M3, bge-reranker-v2-m3, MiniLM, e5) */
 	ModernBert = 12, /* ModernBERT / gte-modernbert / modernbert-reranker */
 	Gemma3 = 13,     /* Bidirectional EmbeddingGemma (Gemma 3 backbone) */
+	Phi3 = 14,       /* Phi-3 / Phi-4 (fused QKV & gate_up, partial RoPE, LongRoPE) */
 };
 
 enum class FfnActivation : uint8_t {
@@ -220,17 +221,17 @@ enum class WeightFormat : uint32_t {
 };
 
 enum class PlaneDtype : uint8_t {
-	Unknown  = 0,
-	F32      = 1,
-	F16      = 2,
-	BF16     = 3,
-	U32      = 4,
-	I32      = 5,
-	U8       = 6,
+	Unknown = 0,
+	F32 = 1,
+	F16 = 2,
+	BF16 = 3,
+	U32 = 4,
+	I32 = 5,
+	U8 = 6,
 	RawBlock = 7, /* packed GGML block bytes */
-	F8E4M3   = 8, /* IEEE/OCP FP8 E4M3FN (finite + NaN, bias 7, max 448.0) */
-	I16      = 9, /* Signed 16-bit integer (EXL3 trellis words / legacy packed signs) */
-	E8M0     = 10, /* OCP MX E8M0 biased-127 power-of-two scale (1 byte; 0xFF = NaN) */
+	F8E4M3 = 8,   /* IEEE/OCP FP8 E4M3FN (finite + NaN, bias 7, max 448.0) */
+	I16 = 9,      /* Signed 16-bit integer (EXL3 trellis words / legacy packed signs) */
+	E8M0 = 10,    /* OCP MX E8M0 biased-127 power-of-two scale (1 byte; 0xFF = NaN) */
 };
 
 /*
@@ -258,7 +259,8 @@ inline size_t plane_dtype_bytes(PlaneDtype dt)
 	case PlaneDtype::U8:     return 1u;
 	case PlaneDtype::F8E4M3: return 1u;
 	case PlaneDtype::I16:    return 2u;
-	case PlaneDtype::E8M0:   return 1u;
+	case PlaneDtype::E8M0:
+		return 1u;
 	default:                 return 0u;
 	}
 }
@@ -486,12 +488,13 @@ struct Glm5Params {
 	float            hc_eps         = 1e-6f;
 };
 
-/* Generalized RoPE frequency scaling parameters (Standard / Linear / Llama 3 / YaRN). */
+/* Generalized RoPE frequency scaling parameters (Standard / Linear / Llama 3 / YaRN / LongRoPE). */
 enum class RopeScalingType : uint8_t {
 	None = 0,
 	Linear = 1,
 	Llama3 = 2,
 	Yarn = 3,
+	LongRope = 4,
 };
 
 struct RopeScalingParams {
@@ -505,6 +508,9 @@ struct RopeScalingParams {
 	float mscale = 1.0f;           /* YaRN mscale */
 	float mscale_all_dim = 0.0f;   /* YaRN mscale_all_dim (0 = omitted) */
 	float attention_factor = 0.0f; /* Explicit cos/sin magnitude override (> 0 wins) */
+	std::vector<float> short_factors; /* LongRoPE short-context factors [rotary_dim / 2] */
+	std::vector<float> long_factors;  /* LongRoPE long-context factors [rotary_dim / 2] */
+	uint32_t longrope_max_pos = 0u;   /* LongRoPE checkpoint max_position_embeddings */
 };
 
 enum class ModelTask : uint8_t {
