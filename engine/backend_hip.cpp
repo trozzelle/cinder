@@ -6843,7 +6843,8 @@ private:
 			}
 		}
 
-		if (!experts_only_ && d_ff > 0u && cfg_.has_any_dense_ffn_layer() &&
+		if (!experts_only_ && d_ff > 0u &&
+		    (max_d_ff_ > 0u || cfg_.has_any_dense_ffn_layer()) &&
 		    (!layers_.empty() || mtp_.loaded)) {
 			ffn_gate_buf_ = alloc_dev(static_cast<size_t>(cap) * d_ff * sizeof(float));
 			ffn_up_buf_   = alloc_dev(static_cast<size_t>(cap) * d_ff * sizeof(float));
@@ -8332,11 +8333,11 @@ private:
 		if (use_step_args)
 			return launch(fn_q_temp_scale_ind_, grid_x, 1u, 256u, 0u, q, d_step_args_,
 			              n_tokens, n_heads, hd, cfg_.attn_temp_scale,
-			              cfg_.attn_temp_floor_scale);
+			              cfg_.attn_temp_floor_scale, cfg_.attn_temp_pos_offset);
 		return launch(fn_q_temp_scale_, grid_x, 1u, 256u, 0u, q,
 		              is_batched ? batch_positions_buf_ : dummy_buf_, n_tokens, n_heads, hd,
 		              pos_base, is_batched ? 1u : 0u, cfg_.attn_temp_scale,
-		              cfg_.attn_temp_floor_scale);
+		              cfg_.attn_temp_floor_scale, cfg_.attn_temp_pos_offset);
 	}
 
 	int launch_kv_write_paged(void *k_in, void *v_in, void *k_pool, void *v_pool,
@@ -10314,19 +10315,19 @@ private:
 				void *wts  = ptr_add_bytes(moe_lim_w_buf_, (static_cast<size_t>(o) + r0) * sizeof(float));
 				rc = launch(fn_glm5_moe_gather_, (d + 255u) / 256u, cc, 256u, 0u,
 					    x_norm_buf_, rows, moe_lim_x_buf_, cc, d);
+				if (rc == 0 && cfg_.moe_scale_input) {
+					const uint64_t sc_tot = static_cast<uint64_t>(cc) *
+					                        static_cast<uint64_t>(d);
+					rc = launch(fn_moe_scale_rows_,
+					            static_cast<unsigned int>((sc_tot + 255ull) /
+					                                      256ull),
+					            1u, 256u, 0u, moe_lim_x_buf_, wts, nullptr, 0u,
+					            cc, d);
+				}
 				if (fused) {
 					if (rc == 0)
 						rc = launch_matmul(moe_lim_x_buf_, cc, wg, bgu,
 						                   moe_lim_g_buf_);
-					if (rc == 0 && cfg_.moe_scale_input) {
-						const uint64_t sc_tot =
-							static_cast<uint64_t>(cc) * 2ull * d_ff;
-						rc = launch(fn_moe_scale_rows_,
-						            static_cast<unsigned int>(
-								    (sc_tot + 255ull) / 256ull),
-						            1u, 256u, 0u, moe_lim_g_buf_, wts,
-						            nullptr, 0u, cc, 2u * d_ff);
-					}
 					if (rc == 0) {
 						if (!use_gptoss_act && interleaved_u32 == 0u &&
 						    cfg_.swiglu_limit > 0.0f) {
@@ -10354,20 +10355,6 @@ private:
 					if (rc == 0)
 						rc = launch_matmul(moe_lim_x_buf_, cc, wu, bu,
 						                   moe_lim_u_buf_);
-					if (rc == 0 && cfg_.moe_scale_input) {
-						const unsigned int sc_gx =
-							static_cast<unsigned int>(
-								(static_cast<uint64_t>(n_act) +
-						                 255ull) /
-								256ull);
-						rc = launch(fn_moe_scale_rows_, sc_gx, 1u, 256u, 0u,
-						            moe_lim_g_buf_, wts, nullptr, 0u, cc,
-						            d_ff);
-						if (rc == 0)
-							rc = launch(fn_moe_scale_rows_, sc_gx, 1u,
-							            256u, 0u, moe_lim_u_buf_, wts,
-							            nullptr, 0u, cc, d_ff);
-					}
 					if (rc == 0) {
 						if (use_gptoss_act) {
 							rc = launch(fn_gpt_oss_swiglu_,

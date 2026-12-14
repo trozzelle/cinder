@@ -1332,6 +1332,7 @@ void test_cuda_llama4_smoke(const std::string &mock_path, mock_cuda_state *(*get
 	m3_cfg.layer_use_rope.clear();
 	m3_cfg.qk_norm_weightless = false;
 	m3_cfg.swa_is_chunked = false;
+	m3_cfg.attn_temp_pos_offset = 0.0f;
 	m3_cfg.attn_temp_nope_only = false;
 	reset_state();
 	{

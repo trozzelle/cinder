@@ -59,6 +59,31 @@ static constexpr uint32_t FA_THREADS = 128u; /* 4 wave32s                       
 static_assert(FA_BC == KV_BLOCK_SIZE, "FlashAttention key tile must equal the paged KV block size");
 static_assert(FA_BC == 16u, "one P @ V WMMA k-step must cover exactly one KV block");
 static_assert(FA_BR == (FA_THREADS >> 5) * 16u, "each wave32 owns 16 query rows");
+#ifdef __CUDACC__
+static_assert((FA_P_LD - FA_BC) * sizeof(gpu_f16) >= sizeof(uint32_t),
+	      "sh_P row padding must fit one 32-bit min_k bound per query row");
+
+__device__ __forceinline__ void fa_store_min_k(gpu_f16 *sh_P, uint32_t row, uint32_t v)
+{
+	gpu_memcpy(sh_P + row * FA_P_LD + FA_BC, &v, sizeof(v));
+}
+
+__device__ __forceinline__ uint32_t fa_load_min_k(const gpu_f16 *sh_P, uint32_t row)
+{
+	uint32_t v;
+	gpu_memcpy(&v, sh_P + row * FA_P_LD + FA_BC, sizeof(v));
+	return v;
+}
+#define FA_DECL_MIN_K()          /* aliased into sh_P row tail (0 B extra static shared) */
+#define FA_STORE_MIN_K(row, val) fa_store_min_k(sh_P, (row), (val))
+#define FA_LOAD_MIN_K(row)       fa_load_min_k(sh_P, (row))
+#else
+/* On gfx1201 (64 KiB LDS), a dedicated 256 B array avoids non-power-of-two FA_P_LD address
+ * arithmetic inside the D = 256 inner loop, preserving zero VGPR scratch across all kernels. */
+#define FA_DECL_MIN_K()          __shared__ uint32_t sh_min_k[FA_BR] __attribute__((aligned(16)))
+#define FA_STORE_MIN_K(row, val) (sh_min_k[(row)] = (val))
+#define FA_LOAD_MIN_K(row)       (sh_min_k[(row)])
+#endif
 
 
 /*
@@ -317,7 +342,7 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 	__shared__ gpu_f16  sh_KV[(D * FA_P_LD > FA_BC * FA_LD) ? (D * FA_P_LD) : (FA_BC * FA_LD)]
 		__attribute__((aligned(16)));
 	__shared__ gpu_f16  sh_P[FA_BR * FA_P_LD] __attribute__((aligned(16)));
-	__shared__ uint32_t sh_min_k[FA_BR] __attribute__((aligned(16)));
+	FA_DECL_MIN_K();
 
 	const uint32_t tid  = threadIdx.x;
 	const uint32_t wave = tid >> 5;
@@ -333,9 +358,10 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 	const uint32_t q_max   = pos_base + q0 + valid_q - 1u;
 	const uint32_t n_blk   = (q_max >> KV_BLOCK_SHIFT) + 1u;
 
-	/* Per-row inclusive lower key bound staged in LDS (keeps udiv + SWA state out of inner VGPRs). */
+	/* Per-row inclusive lower key bound staged in LDS (sh_P row tail on CUDA to stay <= 48 KiB
+	 * static shared memory for D = 256; dedicated 256 B sh_min_k on gfx1201 for 0 B scratch). */
 	if (tid < FA_BR)
-		sh_min_k[tid] = fa_min_key_pos(pos_base + q0 + tid, sliding_window, swa_is_chunked);
+		FA_STORE_MIN_K(tid, fa_min_key_pos(pos_base + q0 + tid, sliding_window, swa_is_chunked));
 
 	/* Per-wave reach: a wave whose rows all precede a KV block (or that has no valid rows at all)
 	 * skips that block's math, which would be an exact no-op (p = 0, alpha = 1); it still takes part
@@ -353,7 +379,7 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 		fa_stage_q_tile<D>(sh_Q, q, q0, n_items, n_heads, h, tid);
 	__syncthreads();
 
-	const uint32_t b_first = sh_min_k[0] >> KV_BLOCK_SHIFT;
+	const uint32_t b_first = FA_LOAD_MIN_K(0u) >> KV_BLOCK_SHIFT;
 
 	f32x8 o[N_DT];
 	float m_reg[8];
@@ -374,9 +400,9 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 						  ? (slot_id * ring_blocks + (blk_idx % ring_blocks))
 						  : slot_bt[blk_idx];
 		const uint32_t n_rows   = (q_max - kv_start < FA_BC - 1u) ? (q_max - kv_start + 1u) : FA_BC;
-		const uint32_t tile_min_pos = sh_min_k[0];
+		const uint32_t tile_min_pos = FA_LOAD_MIN_K(0u);
 		const uint32_t n_lo         = (tile_min_pos > kv_start) ? (tile_min_pos - kv_start) : 0u;
-		const uint32_t wave_min_pos = sh_min_k[wave_row0];
+		const uint32_t wave_min_pos = FA_LOAD_MIN_K(wave_row0);
 		const bool     run          = wave_live && (kv_start <= wave_q_max) &&
 					      (kv_start + (FA_BC - 1u) >= wave_min_pos);
 
@@ -410,7 +436,7 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 					const uint32_t t     = q0 + row;
 					const uint32_t q_pos = pos_base + t;
 					const uint32_t k_pos = kv_start + col;
-					if (t >= n_items || k_pos > q_pos || k_pos < sh_min_k[row])
+					if (t >= n_items || k_pos > q_pos || k_pos < FA_LOAD_MIN_K(row))
 						v = -INFINITY;
 				}
 				sv[e] = v;

@@ -290,6 +290,7 @@ ModelConfig make_llama4_cfg(const Scenario &sc)
 	if (sc.mistral3) {
 		cfg.attn_temp_scale = 0.15f;
 		cfg.attn_temp_floor_scale = 64.0f;
+		cfg.attn_temp_pos_offset = 0.0f;
 		cfg.attn_temp_nope_only = false;
 		cfg.sliding_window = sc.sw;
 		cfg.swa_is_chunked = false;

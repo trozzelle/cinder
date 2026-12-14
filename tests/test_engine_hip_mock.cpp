@@ -11876,7 +11876,7 @@ bool register_graph_signatures(void *mock)
 	auto set_signature =
 		reinterpret_cast<int (*)(const char *, const char *)>(dlsym(mock, "mock_hip_set_signature"));
 	return set_signature != nullptr && set_signature("rope_apply_ind", "ppuuuupfu") == 0 &&
-	       set_signature("q_temp_scale_ind", "ppuuuff") == 0 &&
+	       set_signature("q_temp_scale_ind", "ppuuufff") == 0 &&
 	       set_signature("kv_cache_write_paged_ind", "ppppppuuuuuuuuuu") == 0 &&
 	       set_signature("gqa_attention_paged_ind", "pppppppuuuuuuuuuuffuupuu") == 0 &&
 	       set_signature("gqa_attention_paged_splitk_ind", "pppppppuuuuuuuuuuffuuu") == 0 &&
@@ -17840,7 +17840,7 @@ bool register_signatures(void *mock)
 		dlsym(mock, "mock_hip_set_signature"));
 	return set_signature != nullptr && gptoss_mock::register_signatures(mock) &&
 	       set_signature("rmsnorm", "pppuufu") == 0 &&
-	       set_signature("q_temp_scale", "ppuuuuuff") == 0 &&
+	       set_signature("q_temp_scale", "ppuuuuufff") == 0 &&
 	       set_signature("moe_scale_x_slots", "pppuuu") == 0 &&
 	       set_signature("moe_sum_slots", "ppuuu") == 0 &&
 	       set_signature("moe_scale_rows", "pppuuu") == 0;
@@ -18096,6 +18096,7 @@ void test_hip_mock_llama4(const std::string &lib, const std::string &hsaco,
 		m3_cfg.layer_use_rope.clear();
 		m3_cfg.qk_norm_weightless = false;
 		m3_cfg.swa_is_chunked = false;
+		m3_cfg.attn_temp_pos_offset = 0.0f;
 		m3_cfg.attn_temp_nope_only = false;
 
 		ScopedGraphEnv on(nullptr);
@@ -18199,7 +18200,7 @@ void test_hip_mock_llama4(const std::string &lib, const std::string &hsaco,
 		s->launch_moe_scale_rows = 0;
 		CHECK_EQ(work->run_moe_experts_from_shared(1u, 1u, shared, 0u, 4096u, 8192u, true),
 		         0);
-		CHECK_EQ(s->launch_moe_scale_rows, 2); /* split gate + up */
+		CHECK_EQ(s->launch_moe_scale_rows, 1); /* pre-scaled gathered input once */
 		CHECK_EQ(prim->run_layer_split_moe_finish(1u, 1u, shared, 8192u, true, true), 0);
 
 		CHECK_EQ(macrdna_metal_buf_destroy(shared), 0);

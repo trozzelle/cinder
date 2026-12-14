@@ -389,14 +389,16 @@ extern "C" __global__ __launch_bounds__(256) void rope_apply_batched(float      
 }
 
 /* Position-dependent Q temperature scaling (Llama 4 NoPE layers & Mistral 3):
- *   tau(pos) = 1.0 + attn_temp_scale * log1p(floor((pos + 1.0) / attn_temp_floor_scale)) */
+ *   tau(pos) = 1.0 + attn_temp_scale * log1p(floor((pos + attn_temp_pos_offset) / attn_temp_floor_scale)) */
 __device__ __forceinline__ float attn_temp_multiplier_dev(uint32_t pos,
 							  float    attn_temp_scale,
-							  float    attn_temp_floor_scale)
+							  float    attn_temp_floor_scale,
+							  float    attn_temp_pos_offset)
 {
 	if (attn_temp_scale <= 0.0f || attn_temp_floor_scale <= 0.0f)
 		return 1.0f;
-	const float bucket = floorf((static_cast<float>(pos) + 1.0f) / attn_temp_floor_scale);
+	const float bucket =
+		floorf((static_cast<float>(pos) + attn_temp_pos_offset) / attn_temp_floor_scale);
 	return 1.0f + attn_temp_scale * log1pf(bucket);
 }
 
@@ -408,7 +410,8 @@ extern "C" __global__ __launch_bounds__(256) void q_temp_scale(float          *q
 								uint32_t        pos_base,
 								uint32_t        is_batched,
 								float           attn_temp_scale,
-								float           attn_temp_floor_scale)
+								float           attn_temp_floor_scale,
+								float           attn_temp_pos_offset)
 {
 	const uint64_t gid       = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 	const uint64_t row_elems = static_cast<uint64_t>(n_heads) * static_cast<uint64_t>(head_dim);
@@ -417,7 +420,8 @@ extern "C" __global__ __launch_bounds__(256) void q_temp_scale(float          *q
 		return;
 	const uint32_t t = static_cast<uint32_t>(gid / row_elems);
 	const uint32_t p = (is_batched != 0u) ? positions[t] : (pos_base + t);
-	q[gid] *= attn_temp_multiplier_dev(p, attn_temp_scale, attn_temp_floor_scale);
+	q[gid] *= attn_temp_multiplier_dev(p, attn_temp_scale, attn_temp_floor_scale,
+					   attn_temp_pos_offset);
 }
 
 extern "C" __global__ __launch_bounds__(256) void q_temp_scale_ind(float          *q,
@@ -426,7 +430,8 @@ extern "C" __global__ __launch_bounds__(256) void q_temp_scale_ind(float        
 								    uint32_t        n_heads,
 								    uint32_t        head_dim,
 								    float           attn_temp_scale,
-								    float           attn_temp_floor_scale)
+								    float           attn_temp_floor_scale,
+								    float           attn_temp_pos_offset)
 {
 	const uint64_t gid       = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 	const uint64_t row_elems = static_cast<uint64_t>(n_heads) * static_cast<uint64_t>(head_dim);
@@ -435,7 +440,8 @@ extern "C" __global__ __launch_bounds__(256) void q_temp_scale_ind(float        
 		return;
 	const uint32_t t = static_cast<uint32_t>(gid / row_elems);
 	const uint32_t p = d_step_args[DECODE_STEP_ARG_POS] + t;
-	q[gid] *= attn_temp_multiplier_dev(p, attn_temp_scale, attn_temp_floor_scale);
+	q[gid] *= attn_temp_multiplier_dev(p, attn_temp_scale, attn_temp_floor_scale,
+					   attn_temp_pos_offset);
 }
 
 extern "C" __global__ __launch_bounds__(256) void kv_cache_write(const float *k_in,
@@ -3002,7 +3008,7 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float *l
 				} else {
 					expert_ids[out_base + k] = 0;
 					expert_weights[out_base + k] =
-						(sigmoid == 0u && softmax_after_topk != 0u) ? -INFINITY : 0.0f;
+						(sigmoid != 0u || softmax_after_topk != 0u) ? -INFINITY : 0.0f;
 				}
 			}
 			__threadfence_block();
