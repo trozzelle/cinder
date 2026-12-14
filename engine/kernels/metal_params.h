@@ -125,7 +125,7 @@ struct AttnPagedParams {
 	cinder_u32 sliding_window; /* > 0: attend only to the last sliding_window positions */
 	cinder_u32 ring_blocks;    /* > 0: bounded per-slot SWA ring addressing */
 	float attn_logit_softcap;  /* > 0: score = cap * tanh(score / cap) after scaling */
-	cinder_u32 pad1;
+	cinder_u32 has_attn_sinks; /* > 0: fold per-head sink logit sinks[h] once into softmax */
 	cinder_u32 pad2;
 };
 
@@ -136,6 +136,8 @@ struct AttnSplitKReduceParams {
 	cinder_u32 n_splits;
 	cinder_u32 has_output_gate;
 	cinder_u32 kv_type_v;
+	cinder_u32 has_attn_sinks;
+	cinder_u32 pad0;
 };
 
 struct ElemParams {
@@ -200,6 +202,9 @@ struct MoeRouterParams {
 	cinder_u32 top_k;
 	cinder_u32 norm_weights;
 	float      weights_scale;
+	cinder_u32 softmax_after_topk;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
 };
 
 struct MoeGateUpParams {
@@ -615,6 +620,43 @@ struct MetalMoeUngroupParams {
 	cinder_u32 top_k;
 	cinder_u32 d_model;
 	cinder_u32 pad;
+};
+
+struct MoeRepeatXParams {
+	cinder_u32 n_tokens;
+	cinder_u32 top_k;
+	cinder_u32 d_model;
+	cinder_u32 pad0;
+};
+
+struct MoeGptOssSwiGluParams {
+	cinder_u32 n_rows; /* decode: n_tokens * top_k; grouped: unused (uses tile_map) */
+	cinder_u32 top_k;  /* decode: top_k */
+	cinder_u32 d_ff_exp;
+	cinder_u32 exp_start;
+	cinder_u32 exp_end;
+	cinder_u32 is_fused;       /* 1: gate+up in raw_gu; 0: gate in out_act, up in raw_gu */
+	cinder_u32 is_interleaved; /* 1 (when is_fused): even=gate, odd=up */
+	cinder_u32 use_gptoss_act; /* 1: GptOssSwiGlu; 0: SwiGLU (or clamped SwiGLU if limit > 0) */
+	cinder_u32 has_gu_bias;    /* 1: fused gate_up_exps_bias [n_local, 2 * d_ff_exp] */
+	cinder_u32 has_g_bias;     /* 1: split gate_exps_bias [n_local, d_ff_exp] */
+	cinder_u32 has_u_bias;     /* 1: split up_exps_bias [n_local, d_ff_exp] */
+	cinder_u32 pad0;
+	float limit;
+	float alpha;
+	float up_bias;
+	float pad1;
+};
+
+struct MoeDownBiasParams {
+	cinder_u32 n_tokens;
+	cinder_u32 top_k;
+	cinder_u32 d_model;
+	cinder_u32 exp_start;
+	cinder_u32 exp_end;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
 };
 
 /* -------------------------------------------------------------------------- */
@@ -1693,6 +1735,13 @@ static_assert(sizeof(VisionUnfoldParams) % 16u == 0u, "VisionUnfoldParams must b
 static_assert(sizeof(KvWritePagedParams) % 16u == 0u,
               "KvWritePagedParams must be 16-byte multiple");
 static_assert(sizeof(AttnPagedParams) % 16u == 0u, "AttnPagedParams must be 16-byte multiple");
+static_assert(sizeof(AttnSplitKReduceParams) % 16u == 0u,
+              "AttnSplitKReduceParams must be 16-byte multiple");
+static_assert(sizeof(MoeRouterParams) % 16u == 0u, "MoeRouterParams must be 16-byte multiple");
+static_assert(sizeof(MoeRepeatXParams) % 16u == 0u, "MoeRepeatXParams must be 16-byte multiple");
+static_assert(sizeof(MoeGptOssSwiGluParams) % 16u == 0u,
+              "MoeGptOssSwiGluParams must be 16-byte multiple");
+static_assert(sizeof(MoeDownBiasParams) % 16u == 0u, "MoeDownBiasParams must be 16-byte multiple");
 static_assert(sizeof(MlaRopeParams) % 16u == 0u, "MlaRopeParams must be 16-byte multiple");
 static_assert(sizeof(MlaCommitParams) % 16u == 0u, "MlaCommitParams must be 16-byte multiple");
 static_assert(sizeof(MlaAbsorbParams) % 16u == 0u, "MlaAbsorbParams must be 16-byte multiple");
