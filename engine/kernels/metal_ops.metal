@@ -643,6 +643,7 @@ kernel void gqa_attention_paged(device const float      *q            [[buffer(0
 				constant uint           *slot_ids     [[buffer(6)]],
 				constant uint           *positions    [[buffer(7)]],
 				constant AttnPagedParams &p           [[buffer(8)]],
+				device const float      *sinks        [[buffer(9)]],
 				threadgroup float       *tg_o         [[threadgroup(0)]],
 				uint2 tgid                            [[threadgroup_position_in_grid]],
 				uint  tid                             [[thread_index_in_threadgroup]],
@@ -687,8 +688,14 @@ kernel void gqa_attention_paged(device const float      *q            [[buffer(0
 			have_m = true;
 		}
 	}
+	const bool  has_sink = (p.has_attn_sinks != 0u);
+	const float sink_val = has_sink ? sinks[h] : 0.0f;
+	if (has_sink) {
+		m_global = have_m ? max(m_global, sink_val) : sink_val;
+		have_m = true;
+	}
 
-	float l_global = 0.0f;
+	float l_global = has_sink ? exp(sink_val - m_global) : 0.0f;
 	float sg_scale[8];
 	for (uint k = 0u; k < n_sg; k++) {
 		if (tg_l[k] > 0.0f) {
@@ -822,6 +829,7 @@ kernel void gqa_splitk_reduce(device const float             *o_in  [[buffer(0)]
 			      device const float             *gate  [[buffer(2)]],
 			      device float                   *out   [[buffer(3)]],
 			      constant AttnSplitKReduceParams &p    [[buffer(4)]],
+			      device const float             *sinks [[buffer(5)]],
 			      uint2 tgid                            [[threadgroup_position_in_grid]],
 			      uint  tid                             [[thread_index_in_threadgroup]],
 			      uint2 tg_size2                        [[threads_per_threadgroup]],
@@ -853,9 +861,15 @@ kernel void gqa_splitk_reduce(device const float             *o_in  [[buffer(0)]
 			have_m = true;
 		}
 	}
+	const bool  has_sink = (p.has_attn_sinks != 0u);
+	const float sink_val = has_sink ? sinks[h] : 0.0f;
+	if (has_sink) {
+		m_global = have_m ? max(m_global, sink_val) : sink_val;
+		have_m = true;
+	}
 
 	float w_s[32];
-	float l_sum = 0.0f;
+	float l_sum = has_sink ? exp(sink_val - m_global) : 0.0f;
 	for (uint s = 0u; s < n_splits; s++) {
 		if (sh_ml[s].y > 0.0f) {
 			const float w = sh_ml[s].y * exp(sh_ml[s].x - m_global);
@@ -1423,48 +1437,54 @@ kernel void moe_router_topk(device const float       *logits          [[buffer(0
 	threadgroup float tg_red[32];
 	threadgroup float tg_red2[32];
 
-	/* 1. Parallel max */
-	float lmax = -INFINITY;
-	for (uint e = tid; e < p.n_experts; e += tg_size)
-		lmax = max(lmax, row[e]);
-	lmax = simd_max(lmax);
-	if (lane == 0u)
-		tg_red[sg] = lmax;
-	threadgroup_barrier(mem_flags::mem_threadgroup);
-
-	if (sg == 0u) {
-		float v = (lane < n_sg) ? tg_red[lane] : -INFINITY;
-		v = simd_max(v);
+	if (p.softmax_after_topk != 0u) {
+		for (uint e = tid; e < p.n_experts; e += tg_size)
+			tg_probs[e] = row[e];
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	} else {
+		/* 1. Parallel max */
+		float lmax = -INFINITY;
+		for (uint e = tid; e < p.n_experts; e += tg_size)
+			lmax = max(lmax, row[e]);
+		lmax = simd_max(lmax);
 		if (lane == 0u)
-			tg_red[0] = v;
-	}
-	threadgroup_barrier(mem_flags::mem_threadgroup);
-	const float max_v = tg_red[0];
+			tg_red[sg] = lmax;
+		threadgroup_barrier(mem_flags::mem_threadgroup);
 
-	/* 2. Parallel exp + sum */
-	float lsum = 0.0f;
-	for (uint e = tid; e < p.n_experts; e += tg_size) {
-		const float ev = exp(row[e] - max_v);
-		tg_probs[e] = ev;
-		lsum += ev;
-	}
-	lsum = simd_sum(lsum);
-	if (lane == 0u)
-		tg_red2[sg] = lsum;
-	threadgroup_barrier(mem_flags::mem_threadgroup);
+		if (sg == 0u) {
+			float v = (lane < n_sg) ? tg_red[lane] : -INFINITY;
+			v = simd_max(v);
+			if (lane == 0u)
+				tg_red[0] = v;
+		}
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		const float max_v = tg_red[0];
 
-	if (sg == 0u) {
-		float v = (lane < n_sg) ? tg_red2[lane] : 0.0f;
-		v = simd_sum(v);
+		/* 2. Parallel exp + sum */
+		float lsum = 0.0f;
+		for (uint e = tid; e < p.n_experts; e += tg_size) {
+			const float ev = exp(row[e] - max_v);
+			tg_probs[e] = ev;
+			lsum += ev;
+		}
+		lsum = simd_sum(lsum);
 		if (lane == 0u)
-			tg_red2[0] = (v > 0.0f) ? (1.0f / v) : 0.0f;
-	}
-	threadgroup_barrier(mem_flags::mem_threadgroup);
-	const float inv_sum = tg_red2[0];
+			tg_red2[sg] = lsum;
+		threadgroup_barrier(mem_flags::mem_threadgroup);
 
-	for (uint e = tid; e < p.n_experts; e += tg_size)
-		tg_probs[e] *= inv_sum;
-	threadgroup_barrier(mem_flags::mem_threadgroup);
+		if (sg == 0u) {
+			float v = (lane < n_sg) ? tg_red2[lane] : 0.0f;
+			v = simd_sum(v);
+			if (lane == 0u)
+				tg_red2[0] = (v > 0.0f) ? (1.0f / v) : 0.0f;
+		}
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		const float inv_sum = tg_red2[0];
+
+		for (uint e = tid; e < p.n_experts; e += tg_size)
+			tg_probs[e] *= inv_sum;
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
 
 	/* 3. Deterministic top-K selection (tie-break: smaller expert index) */
 	if (sg == 0u) {
@@ -1505,11 +1525,27 @@ kernel void moe_router_topk(device const float       *logits          [[buffer(0
 		}
 
 		if (lane == 0u) {
-			const float scale = (p.norm_weights != 0u && w_sum > 0.0f)
-					    ? (p.weights_scale / w_sum)
-					    : p.weights_scale;
-			for (uint k = 0u; k < p.top_k; k++)
-				expert_weights[out_base + k] *= scale;
+			if (p.softmax_after_topk != 0u) {
+				float max_k = -INFINITY;
+				for (uint k = 0u; k < p.top_k; k++)
+					max_k = max(max_k, expert_weights[out_base + k]);
+				float sum_k = 0.0f;
+				for (uint k = 0u; k < p.top_k; k++) {
+					const float ew = exp(expert_weights[out_base + k] - max_k);
+					expert_weights[out_base + k] = ew;
+					sum_k += ew;
+				}
+				const float inv_k =
+					(sum_k > 0.0f) ? (p.weights_scale / sum_k) : 0.0f;
+				for (uint k = 0u; k < p.top_k; k++)
+					expert_weights[out_base + k] *= inv_k;
+			} else {
+				const float scale = (p.norm_weights != 0u && w_sum > 0.0f)
+						    ? (p.weights_scale / w_sum)
+						    : p.weights_scale;
+				for (uint k = 0u; k < p.top_k; k++)
+					expert_weights[out_base + k] *= scale;
+			}
 		}
 	}
 }
@@ -1721,6 +1757,195 @@ kernel void moe_ungroup_weighted_reduce(device const float            *sorted_ou
 		acc = fma(sorted_out[ulong(s) * ulong(p.d_model) + ulong(col)], expert_weights[slot], acc);
 	}
 	out[ulong(t) * ulong(p.d_model) + ulong(col)] = acc;
+}
+
+/*
+ * moe_ungroup_weighted_reduce_bias:
+ *   Same as moe_ungroup_weighted_reduce, adding down_bias[le, col] BEFORE weighting by w_k.
+ */
+kernel void moe_ungroup_weighted_reduce_bias(device const float         *sorted_out         [[buffer(0)]],
+					     device const uint          *tok_slot_to_sorted [[buffer(1)]],
+					     device const float         *expert_weights     [[buffer(2)]],
+					     device const int           *expert_ids         [[buffer(3)]],
+					     device const float         *down_bias          [[buffer(4)]],
+					     device float               *out                [[buffer(5)]],
+					     constant MoeDownBiasParams &p                  [[buffer(6)]],
+					     uint2 tgid                                     [[threadgroup_position_in_grid]],
+					     uint  tid                                      [[thread_index_in_threadgroup]])
+{
+	const uint t   = tgid.y;
+	const uint col = tgid.x * 256u + tid;
+	if (t >= p.n_tokens || col >= p.d_model)
+		return;
+	float acc = 0.0f;
+	for (uint k = 0u; k < p.top_k; k++) {
+		const uint slot = t * p.top_k + k;
+		const uint s    = tok_slot_to_sorted[slot];
+		if (s == MOE_INVALID_SORTED)
+			continue;
+		const int eid = expert_ids[slot];
+		float val = sorted_out[ulong(s) * ulong(p.d_model) + ulong(col)];
+		if (eid >= 0 && uint(eid) >= p.exp_start && uint(eid) < p.exp_end) {
+			const uint le = uint(eid) - p.exp_start;
+			val += down_bias[ulong(le) * ulong(p.d_model) + ulong(col)];
+		}
+		acc = fma(val, expert_weights[slot], acc);
+	}
+	out[ulong(t) * ulong(p.d_model) + ulong(col)] = acc;
+}
+
+kernel void moe_repeat_x_topk(device const float        *x     [[buffer(0)]],
+			      device float              *x_rep [[buffer(1)]],
+			      constant MoeRepeatXParams &p     [[buffer(2)]],
+			      uint2 tgid                       [[threadgroup_position_in_grid]],
+			      uint  tid                        [[thread_index_in_threadgroup]])
+{
+	const uint col = tgid.x * 256u + tid;
+	const uint tk  = tgid.y;
+	if (col >= p.d_model || tk >= p.n_tokens * p.top_k)
+		return;
+	const uint t = tk / p.top_k;
+	x_rep[ulong(tk) * ulong(p.d_model) + ulong(col)] =
+		x[ulong(t) * ulong(p.d_model) + ulong(col)];
+}
+
+kernel void moe_set_indirect_gu_args(device const uint *src_indirect [[buffer(0)]],
+				     device uint       *dst_indirect [[buffer(1)]],
+				     constant uint     &cols         [[buffer(2)]],
+				     uint tid                        [[thread_position_in_grid]])
+{
+	if (tid == 0u) {
+		dst_indirect[4] = (cols + 63u) / 64u;
+		dst_indirect[5] = src_indirect[1];
+		dst_indirect[6] = 1u;
+		dst_indirect[7] = 0u;
+	}
+}
+
+inline float gpt_oss_swiglu_metal(float g, float u, float limit, float alpha, float up_bias)
+{
+	const float g_c = (limit > 0.0f) ? min(g, limit) : g;
+	const float u_c = (limit > 0.0f) ? clamp(u, -limit, limit) : u;
+	const float sig = 1.0f / (1.0f + exp(-alpha * g_c));
+	return (g_c * sig) * (u_c + up_bias);
+}
+
+inline void moe_apply_bias_and_act_row(device const float             *raw_gu,
+				       device const float             *gu_bias,
+				       device const float             *g_bias,
+				       device const float             *u_bias,
+				       device float                   *out_act,
+				       constant MoeGptOssSwiGluParams &p,
+				       ulong                           row,
+				       uint                            le,
+				       uint                            col)
+{
+	const ulong act_idx = row * ulong(p.d_ff_exp) + ulong(col);
+	float g, u;
+	if (p.is_fused != 0u) {
+		const ulong row_off = row * ulong(2u * p.d_ff_exp);
+		if (p.is_interleaved != 0u) {
+			const ulong gi = 2ul * ulong(col);
+			g = raw_gu[row_off + gi];
+			u = raw_gu[row_off + gi + 1ul];
+			if (p.has_gu_bias != 0u) {
+				const ulong b_off = ulong(le) * ulong(2u * p.d_ff_exp);
+				g += gu_bias[b_off + gi];
+				u += gu_bias[b_off + gi + 1ul];
+			}
+		} else {
+			g = raw_gu[row_off + ulong(col)];
+			u = raw_gu[row_off + ulong(p.d_ff_exp) + ulong(col)];
+			if (p.has_gu_bias != 0u) {
+				const ulong b_off = ulong(le) * ulong(2u * p.d_ff_exp);
+				g += gu_bias[b_off + ulong(col)];
+				u += gu_bias[b_off + ulong(p.d_ff_exp) + ulong(col)];
+			}
+		}
+	} else {
+		g = out_act[act_idx];
+		u = raw_gu[act_idx];
+		if (p.has_g_bias != 0u)
+			g += g_bias[ulong(le) * ulong(p.d_ff_exp) + ulong(col)];
+		if (p.has_u_bias != 0u)
+			u += u_bias[ulong(le) * ulong(p.d_ff_exp) + ulong(col)];
+	}
+
+	if (p.use_gptoss_act != 0u) {
+		out_act[act_idx] = gpt_oss_swiglu_metal(g, u, p.limit, p.alpha, p.up_bias);
+	} else {
+		if (p.limit > 0.0f) {
+			g = min(g, p.limit);
+			u = clamp(u, -p.limit, p.limit);
+		}
+		out_act[act_idx] = silu_f32(g) * u;
+	}
+}
+
+kernel void moe_gptoss_swiglu_decode(device const float             *raw_gu     [[buffer(0)]],
+				     device const float             *gu_bias    [[buffer(1)]],
+				     device const float             *g_bias     [[buffer(2)]],
+				     device const float             *u_bias     [[buffer(3)]],
+				     device const int               *expert_ids [[buffer(4)]],
+				     device float                   *out_act    [[buffer(5)]],
+				     constant MoeGptOssSwiGluParams &p          [[buffer(6)]],
+				     uint2 tgid                                 [[threadgroup_position_in_grid]],
+				     uint  tid                                  [[thread_index_in_threadgroup]])
+{
+	const uint col = tgid.x * 256u + tid;
+	const uint row = tgid.y;
+	if (col >= p.d_ff_exp || row >= p.n_rows)
+		return;
+	const int eid = expert_ids[row];
+	if (eid < 0 || uint(eid) < p.exp_start || uint(eid) >= p.exp_end)
+		return;
+	const uint le = uint(eid) - p.exp_start;
+	moe_apply_bias_and_act_row(raw_gu, gu_bias, g_bias, u_bias, out_act, p, ulong(row), le, col);
+}
+
+kernel void moe_gptoss_swiglu_grouped(device const float             *raw_gu   [[buffer(0)]],
+				      device const float             *gu_bias  [[buffer(1)]],
+				      device const float             *g_bias   [[buffer(2)]],
+				      device const float             *u_bias   [[buffer(3)]],
+				      device const MetalMoeTileDesc  *tile_map [[buffer(4)]],
+				      device float                   *out_act  [[buffer(5)]],
+				      constant MoeGptOssSwiGluParams &p        [[buffer(6)]],
+				      uint2 tgid                               [[threadgroup_position_in_grid]],
+				      uint  tid                                [[thread_index_in_threadgroup]])
+{
+	const uint col = tgid.x * 64u + tid;
+	if (col >= p.d_ff_exp)
+		return;
+	const MetalMoeTileDesc td = tile_map[tgid.y];
+	for (uint m = 0u; m < td.m_len; m++) {
+		moe_apply_bias_and_act_row(raw_gu, gu_bias, g_bias, u_bias, out_act, p,
+					   ulong(td.m_start + m), td.local_exp, col);
+	}
+}
+
+kernel void moe_add_weighted_down_bias(device const float         *down_bias      [[buffer(0)]],
+				       device const int           *expert_ids     [[buffer(1)]],
+				       device const float         *expert_weights [[buffer(2)]],
+				       device float               *out_buf        [[buffer(3)]],
+				       constant MoeDownBiasParams &p              [[buffer(4)]],
+				       uint2 tgid                                 [[threadgroup_position_in_grid]],
+				       uint  tid                                  [[thread_index_in_threadgroup]])
+{
+	const uint col = tgid.x * 256u + tid;
+	const uint t   = tgid.y;
+	if (col >= p.d_model || t >= p.n_tokens)
+		return;
+	float acc = 0.0f;
+	for (uint k = 0u; k < p.top_k; k++) {
+		const uint slot = t * p.top_k + k;
+		const int  eid  = expert_ids[slot];
+		if (eid < 0 || uint(eid) < p.exp_start || uint(eid) >= p.exp_end)
+			continue;
+		const uint le = uint(eid) - p.exp_start;
+		acc = fma(down_bias[ulong(le) * ulong(p.d_model) + ulong(col)],
+			  expert_weights[slot], acc);
+	}
+	out_buf[ulong(t) * ulong(p.d_model) + ulong(col)] += acc;
 }
 
 

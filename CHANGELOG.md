@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- **OpenAI `gpt-oss` Architecture Support (`ArchKind::GptOss`):**
+  - Added `ArchKind::GptOss` across GGUF (`gpt-oss`) and all ADR 0002 Safetensors loaders (`gpt_oss`, including native zero-repack 4D MXFP4 `*_blocks`/`*_scales`, alternating bounded-ring SWA, `experts_per_token`, `swiglu_limit`, and cross-store `hf_reconcile_gptoss_moe_layout()`), with Harmony `<|return|>` EOG registration (keeping `<|end|>` non-EOG when `<|return|>` is present) and built-in Harmony chat fallback.
+  - Added per-head virtual attention sinks across prefill, paged/batched decode, Split-K reduction, and FlashAttention (all 7 KV cache dtypes), pre-gate router bias & softmax-after-topK MoE routing, `FfnActivation::GptOssSwiGlu` (asymmetric clamping, `alpha = 1.702`, `up_bias = 1.0`) across split, fused-contiguous, and fused-interleaved gate/up layouts, and `ExpertSplit`-safe per-expert biases symmetrically across CPU, Metal 3.1/4, and R9700 HIP 7 / CUDA.
 - **Phi-3 / Phi-4 Architecture Support (`ArchKind::Phi3`) & LongRoPE:**
   - Added `ArchKind::Phi3` across GGUF (`phi3`, including `rope_factors_{short,long}.weight`) and all ADR 0002 Safetensors loaders (`phi3`, `phi4`, including fused `qkv_proj` / `gate_up_proj`, `partial_rotary_factor`, `longrope`/`su` scaling, and sentinel `sliding_window >= max_seq_len` clamping), with `<|end|>` EOG stop registration and built-in `<|system|>`/`<|user|>`/`<|assistant|>` chat fallback.
   - Added `RopeScalingType::LongRope` dynamic short/long factor switching with transactional table refresh and `PrefixCache` regime isolation, plus causal fused QKV (`split_qkv_rows`), fused `2 * d_ff` `gate_up` FFN, and split `ffn_gate_bias` symmetrically across CPU, Metal 3.1/4, and R9700 HIP 7 / CUDA.

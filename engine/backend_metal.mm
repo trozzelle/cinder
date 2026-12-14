@@ -400,6 +400,7 @@ struct MetalLayerWeights {
 	id<MTLBuffer> attn_qkv_bias = nil;
 	id<MTLBuffer> attn_q_norm_w    = nil;
 	id<MTLBuffer> attn_k_norm_w    = nil;
+	id<MTLBuffer> attn_sinks = nil;
 	bool          has_output_gate  = false;
 
 	/* Bidirectional encoder: LayerNorm biases and post-sublayer norms */
@@ -468,9 +469,14 @@ struct MetalLayerWeights {
 	MetalExpertWeight ffn_up_exps;
 	MetalExpertWeight ffn_gate_up_exps;
 	MetalExpertWeight ffn_down_exps;
-	id<MTLBuffer>     moe_router_bias   = nil; /* e_score_correction_bias [n_experts] (noaux_tc) */
-	id<MTLBuffer>     moe_gate_f16      = nil; /* swiglu_limit layers: FP16 [n_local][d_ff_exp][d_model] */
-	id<MTLBuffer>     moe_up_f16        = nil;
+	id<MTLBuffer> moe_router_bias = nil;       /* [n_experts] (noaux_tc or pre-gate bias) */
+	id<MTLBuffer> moe_gate_up_exps_bias = nil; /* [n_local, 2 * d_ff_exp] FP32 */
+	id<MTLBuffer> moe_gate_exps_bias = nil;    /* [n_local, d_ff_exp] FP32 */
+	id<MTLBuffer> moe_up_exps_bias = nil;      /* [n_local, d_ff_exp] FP32 */
+	id<MTLBuffer> moe_down_exps_bias = nil;    /* [n_local, d_model] FP32 */
+	id<MTLBuffer> moe_gate_f16 =
+		nil; /* swiglu_limit layers: FP16 [n_local][d_ff_exp][d_model] */
+	id<MTLBuffer> moe_up_f16 = nil;
 
 	bool          has_shared_expert  = false;
 	id<MTLBuffer> ffn_gate_inp_shexp = nil;
@@ -3512,6 +3518,12 @@ private:
 			{"moe_group_tokens", &MetalBackend::pso_moe_group_},
 			{"moe_gather_sorted_x", &MetalBackend::pso_moe_gather_},
 			{"moe_ungroup_weighted_reduce", &MetalBackend::pso_moe_ungroup_},
+			{"moe_ungroup_weighted_reduce_bias", &MetalBackend::pso_moe_ungroup_bias_},
+			{"moe_repeat_x_topk", &MetalBackend::pso_moe_repeat_x_},
+			{"moe_set_indirect_gu_args", &MetalBackend::pso_moe_set_gu_indirect_},
+			{"moe_gptoss_swiglu_decode", &MetalBackend::pso_moe_gptoss_swiglu_dec_},
+			{"moe_gptoss_swiglu_grouped", &MetalBackend::pso_moe_gptoss_swiglu_grp_},
+			{"moe_add_weighted_down_bias", &MetalBackend::pso_moe_add_down_bias_},
 			{"scope_steer_apply_row", &MetalBackend::pso_scope_steer_},
 			{"layernorm_rows_f32", &MetalBackend::pso_layernorm_},
 			{"gelu_rows_f32", &MetalBackend::pso_gelu_},
@@ -4109,6 +4121,30 @@ private:
 		return 0;
 	}
 
+	int upload_expert_bias_slice(const TensorView *tv, uint32_t exp_start, uint32_t exp_end,
+	                             uint32_t rows_per_exp, id<MTLBuffer> &out_buf)
+	{
+		if (!tv || exp_end <= exp_start || rows_per_exp == 0u)
+			return 0;
+		if (exp_end > cfg_.n_experts)
+			return -EINVAL;
+		std::vector<float> tmp;
+		int rc = load_tensor_f32_from_store(active_store_, tv, upload_scratch_, tmp);
+		if (rc != 0)
+			return rc;
+		const size_t expected = static_cast<size_t>(cfg_.n_experts) * rows_per_exp;
+		if (tmp.size() != expected)
+			return -EINVAL;
+		const size_t n_local = exp_end - exp_start;
+		const size_t off = static_cast<size_t>(exp_start) * rows_per_exp;
+		const size_t count = n_local * rows_per_exp;
+		id<MTLBuffer> buf = upload_raw_buf(tmp.data() + off, count * sizeof(float));
+		if (buf == nil)
+			return -ENOMEM;
+		out_buf = buf;
+		return 0;
+	}
+
 	void release_weight(MetalWeight &w)
 	{
 		w.release();
@@ -4158,6 +4194,7 @@ private:
 		lw.has_fused_qkv = false;
 		release_buf(lw.attn_q_norm_w);
 		release_buf(lw.attn_k_norm_w);
+		release_buf(lw.attn_sinks);
 
 		release_weight(lw.idx_q);
 		release_weight(lw.idx_k);
@@ -4224,6 +4261,10 @@ private:
 		lw.mla.present    = false;
 		lw.mla.has_q_lora = false;
 		release_buf(lw.moe_router_bias);
+		release_buf(lw.moe_gate_up_exps_bias);
+		release_buf(lw.moe_gate_exps_bias);
+		release_buf(lw.moe_up_exps_bias);
+		release_buf(lw.moe_down_exps_bias);
 		release_buf(lw.moe_gate_f16);
 		release_buf(lw.moe_up_f16);
 
@@ -4370,6 +4411,7 @@ private:
 		has_any_linear_     = false;
 		has_any_gate_       = false;
 		has_any_moe_        = false;
+		has_any_moe_gu_bias_ = false;
 		has_any_shexp_      = false;
 		has_any_qsa_        = false;
 		has_any_ple_        = false;
@@ -4469,7 +4511,10 @@ private:
 		release_buf(moe_tok_slot_buf_);
 		release_buf(moe_tile_map_buf_);
 		release_buf(moe_indirect_buf_);
+		release_buf(moe_indirect_gu_buf_);
 		release_buf(moe_sorted_x_buf_);
+		release_buf(moe_raw_gu_buf_);
+		release_buf(moe_ones_buf_);
 		moe_group_experts_cap_ = 0u;
 		release_buf(shexp_gate_buf_);
 		release_buf(shexp_up_buf_);
@@ -4687,6 +4732,16 @@ private:
 	{
 		return (has_any_moe_ || cfg_.is_moe()) && cfg_.n_experts > 0u &&
 		       cfg_.n_experts_used > 0u && active_matmul_path() != MatmulPath::Scalar;
+	}
+
+	bool custom_moe_scratch_wanted() const
+	{
+		if (!(has_any_moe_ || cfg_.is_moe()) || cfg_.n_experts == 0u ||
+		    cfg_.n_experts_used == 0u)
+			return false;
+		return cfg_.ffn_act == FfnActivation::GptOssSwiGlu ||
+		       cfg_.moe_gate_up_interleaved ||
+		       (!cfg_.uses_mla() && cfg_.swiglu_limit > 0.0f) || has_any_moe_gu_bias_;
 	}
 
 	/* Chunked DeltaNet prefill scratch is only needed while a matrix-core path can be selected. */
@@ -4986,10 +5041,12 @@ private:
 					    ? std::max<size_t>(1u, std::max<size_t>(max_seq_len_, cfg_.max_seq_len) / cfg_.glm5.dsa.kpool + 1u)
 					    : 0u;
 		if (n_tokens <= scratch_tokens_ && x_norm_buf_ != nil &&
-		    qsa_scores_max_blk_ >= need_qsa_blk &&
-		    qsa_sel_max_blk_ >= need_qsa_sel &&
+		    qsa_scores_max_blk_ >= need_qsa_blk && qsa_sel_max_blk_ >= need_qsa_sel &&
 		    dsa_scores_max_blk_ >= need_dsa_blk &&
-		    (!moe_group_scratch_wanted() || moe_sorted_x_buf_ != nil) &&
+		    (!moe_group_scratch_wanted() || moe_indirect_buf_ != nil) &&
+		    (!custom_moe_scratch_wanted() ||
+		     (moe_raw_gu_buf_ != nil && moe_sorted_x_buf_ != nil && moe_ones_buf_ != nil &&
+		      moe_indirect_gu_buf_ != nil)) &&
 		    (!dn_chunk_scratch_wanted() || dn_q_norm_buf_ != nil))
 			return 0;
 
@@ -5077,6 +5134,24 @@ private:
 					    !moe_sorted_x_buf_)
 						goto oom;
 					moe_group_experts_cap_ = static_cast<uint32_t>(cap_exp);
+				}
+				if (custom_moe_scratch_wanted()) {
+					const size_t rows = static_cast<size_t>(cap) * top_k;
+					if (moe_sorted_x_buf_ == nil)
+						moe_sorted_x_buf_ =
+							alloc_shared_buf(rows * d * sizeof(float));
+					moe_raw_gu_buf_ = alloc_shared_buf(rows * 2u * d_ff_exp *
+					                                   sizeof(float));
+					moe_ones_buf_ = alloc_shared_buf(rows * sizeof(float));
+					moe_indirect_gu_buf_ =
+						alloc_shared_buf(sizeof(MetalMoeIndirectArgs));
+					if (!moe_sorted_x_buf_ || !moe_raw_gu_buf_ ||
+					    !moe_ones_buf_ || !moe_indirect_gu_buf_)
+						goto oom;
+					float *ones =
+						static_cast<float *>([moe_ones_buf_ contents]);
+					for (size_t i = 0u; i < rows; i++)
+						ones[i] = 1.0f;
 				}
 			}
 
@@ -5580,6 +5655,33 @@ private:
 		if ((rc = upload_expert_slice(*m.down_exps, m.exp_start, m.exp_end, lw.ffn_down_exps)) != 0)
 			return rc;
 
+		if (m.fused_gate_up && m.gate_up_exps_bias) {
+			if ((rc = upload_expert_bias_slice(m.gate_up_exps_bias, m.exp_start,
+			                                   m.exp_end, 2u * m.d_ff_expert,
+			                                   lw.moe_gate_up_exps_bias)) != 0)
+				return rc;
+			has_any_moe_gu_bias_ = true;
+		} else {
+			if (m.gate_exps_bias) {
+				if ((rc = upload_expert_bias_slice(m.gate_exps_bias, m.exp_start,
+				                                   m.exp_end, m.d_ff_expert,
+				                                   lw.moe_gate_exps_bias)) != 0)
+					return rc;
+				has_any_moe_gu_bias_ = true;
+			}
+			if (m.up_exps_bias) {
+				if ((rc = upload_expert_bias_slice(m.up_exps_bias, m.exp_start,
+				                                   m.exp_end, m.d_ff_expert,
+				                                   lw.moe_up_exps_bias)) != 0)
+					return rc;
+				has_any_moe_gu_bias_ = true;
+			}
+		}
+		if (m.down_exps_bias &&
+		    (rc = upload_expert_bias_slice(m.down_exps_bias, m.exp_start, m.exp_end,
+		                                   cfg_.d_model, lw.moe_down_exps_bias)) != 0)
+			return rc;
+
 		if (m.has_shared_expert) {
 			if (m.shared_fused_gate_up) {
 				if ((rc = upload_matrix_split_rows(*m.shared_gate_up, m.d_ff_shared, m.d_ff_shared,
@@ -5733,6 +5835,10 @@ private:
 				return rc;
 			if (m.full_attn.k_norm &&
 			    (rc = upload_f32_tensor(m.full_attn.k_norm, cfg_.head_dim, lw.attn_k_norm_w)) != 0)
+				return rc;
+			if (m.full_attn.sinks &&
+			    (rc = upload_f32_tensor(m.full_attn.sinks, cfg_.n_heads,
+			                            lw.attn_sinks)) != 0)
 				return rc;
 			if (m.full_attn.qsa.present) {
 				if (m.full_attn.qsa.fused_qk) {
@@ -6636,6 +6742,8 @@ private:
 		ap.attn_logit_softcap = cfg_.attn_logit_softcap;
 		ap.sliding_window = st.sliding_window;
 		ap.ring_blocks = st.ring_blocks;
+		ap.has_attn_sinks = (lw.attn_sinks != nil) ? 1u : 0u;
+		id<MTLBuffer> sinks_buf = (lw.attn_sinks != nil) ? lw.attn_sinks : dummy_buf_;
 
 		const size_t tg_bytes = align16(4u * static_cast<size_t>(hd) * sizeof(float));
 
@@ -6654,6 +6762,7 @@ private:
 			[enc setBuffer:attn_out_buf_ offset:q_off atIndex:4];
 			[enc setBuffer:bt_buf() offset:0 atIndex:5];
 			[enc setBytes:&ap length:sizeof(ap) atIndex:6];
+			[enc setBuffer:sinks_buf offset:0 atIndex:7];
 			[enc dispatchThreadgroups:MTLSizeMake(nh, (n_items + 31u) / 32u, 1u)
 			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 			return;
@@ -6676,6 +6785,7 @@ private:
 				[enc setBuffer:dummy_buf_ offset:0 atIndex:7];
 			}
 			[enc setBytes:&ap length:sizeof(ap) atIndex:8];
+			[enc setBuffer:sinks_buf offset:0 atIndex:9];
 			[enc setThreadgroupMemoryLength:static_cast<NSUInteger>(tg_bytes) atIndex:0];
 			[enc dispatchThreadgroups:MTLSizeMake(nh, n_items, 1u)
 			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
@@ -6710,6 +6820,7 @@ private:
 		rp.n_splits        = n_splits;
 		rp.has_output_gate = lw.has_output_gate ? 1u : 0u;
 		rp.kv_type_v       = static_cast<uint32_t>(state_coord_.kv_type_v());
+		rp.has_attn_sinks = (lw.attn_sinks != nil) ? 1u : 0u;
 
 		[enc setComputePipelineState:pso_gqa_splitk_reduce_];
 		[enc setBuffer:splitk_o_buf_ offset:0 atIndex:0];
@@ -6718,6 +6829,7 @@ private:
 			offset:(lw.has_output_gate ? q_off : 0u) atIndex:2];
 		[enc setBuffer:attn_out_buf_ offset:q_off atIndex:3];
 		[enc setBytes:&rp length:sizeof(rp) atIndex:4];
+		[enc setBuffer:sinks_buf offset:0 atIndex:5];
 		[enc dispatchThreadgroups:MTLSizeMake(nh, n_items, 1u)
 		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 	}
@@ -6835,6 +6947,7 @@ private:
 			offset:(lw.has_output_gate ? q_off : 0u) atIndex:2];
 		[enc setBuffer:attn_out_buf_ offset:q_off atIndex:3];
 		[enc setBytes:&rp length:sizeof(rp) atIndex:4];
+		[enc setBuffer:dummy_buf_ offset:0 atIndex:5];
 		[enc dispatchThreadgroups:MTLSizeMake(nh, n_tokens, 1u)
 		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 	}
@@ -7796,11 +7909,12 @@ private:
 	void encode_moe_router_topk(id<MTLComputeCommandEncoder> enc, uint32_t n_tokens) const
 	{
 		MoeRouterParams rp{};
-		rp.n_tokens      = n_tokens;
-		rp.n_experts     = cfg_.n_experts;
-		rp.top_k         = cfg_.n_experts_used;
-		rp.norm_weights  = cfg_.expert_weights_norm ? 1u : 0u;
+		rp.n_tokens = n_tokens;
+		rp.n_experts = cfg_.n_experts;
+		rp.top_k = cfg_.n_experts_used;
+		rp.norm_weights = cfg_.expert_weights_norm ? 1u : 0u;
 		rp.weights_scale = cfg_.expert_weights_scale;
+		rp.softmax_after_topk = cfg_.moe_softmax_after_topk ? 1u : 0u;
 
 		[enc setComputePipelineState:pso_moe_router_];
 		[enc setBuffer:moe_logits_buf_ offset:0 atIndex:0];
@@ -7822,7 +7936,12 @@ private:
 			      const MetalLayerWeights &lw,
 			      uint32_t n_tokens) const
 	{
-		encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_gate_inp, nil, moe_logits_buf_);
+		id<MTLBuffer> pre_gate_bias =
+			(cfg_.moe_router_bias_pre_gate && lw.moe_router_bias != nil)
+				? lw.moe_router_bias
+				: nil;
+		encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_gate_inp, pre_gate_bias,
+		              moe_logits_buf_);
 		if (!cfg_.uses_mla()) {
 			encode_moe_router_topk(enc, n_tokens);
 			return;
@@ -7862,20 +7981,55 @@ private:
 	 * path, more than 512 local experts, formats without grouped kernels, mixed
 	 * gate/up quantization).
 	 */
+	bool layer_uses_custom_moe_gu(const MetalLayerWeights &lw) const
+	{
+		return (cfg_.ffn_act == FfnActivation::GptOssSwiGlu) ||
+		       (lw.moe_fused_gate_up && cfg_.moe_gate_up_interleaved) ||
+		       (!cfg_.uses_mla() && cfg_.swiglu_limit > 0.0f) ||
+		       lw.moe_gate_up_exps_bias != nil || lw.moe_gate_exps_bias != nil ||
+		       lw.moe_up_exps_bias != nil;
+	}
+
+	MoeGptOssSwiGluParams make_moe_swiglu_params(const MetalLayerWeights &lw,
+	                                             uint32_t n_rows) const
+	{
+		MoeGptOssSwiGluParams sp{};
+		sp.n_rows = n_rows;
+		sp.top_k = cfg_.n_experts_used;
+		sp.d_ff_exp = cfg_.d_ff_expert;
+		sp.exp_start = lw.exp_start;
+		sp.exp_end = lw.exp_end;
+		sp.is_fused = lw.moe_fused_gate_up ? 1u : 0u;
+		sp.is_interleaved =
+			(lw.moe_fused_gate_up && cfg_.moe_gate_up_interleaved) ? 1u : 0u;
+		sp.use_gptoss_act = (cfg_.ffn_act == FfnActivation::GptOssSwiGlu) ? 1u : 0u;
+		sp.has_gu_bias =
+			(lw.moe_fused_gate_up && lw.moe_gate_up_exps_bias != nil) ? 1u : 0u;
+		sp.has_g_bias = (!lw.moe_fused_gate_up && lw.moe_gate_exps_bias != nil) ? 1u : 0u;
+		sp.has_u_bias = (!lw.moe_fused_gate_up && lw.moe_up_exps_bias != nil) ? 1u : 0u;
+		sp.limit = cfg_.swiglu_limit;
+		sp.alpha = cfg_.swiglu_alpha;
+		sp.up_bias = cfg_.swiglu_up_bias;
+		return sp;
+	}
+
 	bool encode_moe_grouped_experts(id<MTLComputeCommandEncoder> enc,
 					const MetalLayerWeights &lw,
 					uint32_t n_tokens,
 					id<MTLBuffer> out_buf) const
 	{
-		const MatmulPath path     = active_matmul_path();
-		const uint32_t   n_local  = lw.exp_end - lw.exp_start;
-		const uint32_t   top_k    = cfg_.n_experts_used;
-		const uint32_t   d_ff_exp = cfg_.d_ff_expert;
-		const uint32_t   d_model  = cfg_.d_model;
+		const MatmulPath path = active_matmul_path();
+		const uint32_t n_local = lw.exp_end - lw.exp_start;
+		const uint32_t top_k = cfg_.n_experts_used;
+		const uint32_t d_ff_exp = cfg_.d_ff_expert;
+		const uint32_t d_model = cfg_.d_model;
+		const bool custom_gu = layer_uses_custom_moe_gu(lw);
 		if (n_tokens < kMoeGroupMinTokens || path == MatmulPath::Scalar || top_k == 0u ||
 		    n_local == 0u || n_local > METAL_MOE_GROUP_MAX_LOCAL_EXPERTS ||
 		    n_local > moe_group_experts_cap_ ||
 		    moe_sorted_x_buf_ == nil || n_tokens > scratch_tokens_)
+			return false;
+		if (custom_gu && (moe_raw_gu_buf_ == nil || moe_indirect_gu_buf_ == nil))
 			return false;
 		/* Under Auto, stay on per-token MoE until experts average >= 4 routed rows
 		 * (engages grouped MoE at default M=128 prefill chunks on 256-expert models
@@ -7927,13 +8081,69 @@ private:
 		[enc dispatchThreadgroups:MTLSizeMake((d_model + 255u) / 256u, n_rows, 1u)
 		    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-		/* sorted_act reuses moe_act_buf_; sorted_out reuses moe_sorted_x_buf_ (dead after gate/up) */
-		int rc = quant_reg_.encode_moe_grouped_gate_up(enc, moe_sorted_x_buf_, gate_w, up_w,
-							       lw.moe_fused_gate_up,
-							       moe_tile_map_buf_, moe_indirect_buf_,
-							       moe_act_buf_, d_model, d_ff_exp, path, n_rows);
-		if (rc == -ENOTSUP)
-			return false;
+		int rc = 0;
+		if (custom_gu) {
+			const uint32_t gu_cols = lw.moe_fused_gate_up ? (2u * d_ff_exp) : d_ff_exp;
+			[enc setComputePipelineState:pso_moe_set_gu_indirect_];
+			[enc setBuffer:moe_indirect_buf_ offset:0 atIndex:0];
+			[enc setBuffer:moe_indirect_gu_buf_ offset:0 atIndex:1];
+			[enc setBytes:&gu_cols length:sizeof(gu_cols) atIndex:2];
+			[enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
+				threadsPerThreadgroup:MTLSizeMake(1u, 1u, 1u)];
+
+			if (lw.moe_fused_gate_up) {
+				rc = quant_reg_.encode_moe_grouped_down(
+					enc, moe_sorted_x_buf_, lw.ffn_gate_up_exps,
+					moe_tile_map_buf_, moe_indirect_gu_buf_, moe_raw_gu_buf_,
+					d_model, 2u * d_ff_exp, path, n_rows);
+			} else {
+				rc = quant_reg_.encode_moe_grouped_down(
+					enc, moe_sorted_x_buf_, lw.ffn_gate_exps, moe_tile_map_buf_,
+					moe_indirect_gu_buf_, moe_act_buf_, d_model, d_ff_exp, path,
+					n_rows);
+				if (rc == 0) {
+					rc = quant_reg_.encode_moe_grouped_down(
+						enc, moe_sorted_x_buf_, lw.ffn_up_exps,
+						moe_tile_map_buf_, moe_indirect_gu_buf_,
+						moe_raw_gu_buf_, d_model, d_ff_exp, path, n_rows);
+				}
+			}
+			if (rc == -ENOTSUP)
+				return false;
+			if (rc == 0) {
+				const MoeGptOssSwiGluParams sp = make_moe_swiglu_params(lw, n_rows);
+				[enc setComputePipelineState:pso_moe_gptoss_swiglu_grp_];
+				[enc setBuffer:moe_raw_gu_buf_ offset:0 atIndex:0];
+				[enc setBuffer:(lw.moe_gate_up_exps_bias != nil
+				                        ? lw.moe_gate_up_exps_bias
+				                        : dummy_buf_)
+					 offset:0
+					atIndex:1];
+				[enc setBuffer:(lw.moe_gate_exps_bias != nil ? lw.moe_gate_exps_bias
+				                                             : dummy_buf_)
+					 offset:0
+					atIndex:2];
+				[enc setBuffer:(lw.moe_up_exps_bias != nil ? lw.moe_up_exps_bias
+				                                           : dummy_buf_)
+					 offset:0
+					atIndex:3];
+				[enc setBuffer:moe_tile_map_buf_ offset:0 atIndex:4];
+				[enc setBuffer:moe_act_buf_ offset:0 atIndex:5];
+				[enc setBytes:&sp length:sizeof(sp) atIndex:6];
+				[enc dispatchThreadgroupsWithIndirectBuffer:moe_indirect_buf_
+						       indirectBufferOffset:0
+						      threadsPerThreadgroup:MTLSizeMake(64u, 1u,
+				                                                        1u)];
+			}
+		} else {
+			/* sorted_act reuses moe_act_buf_; sorted_out reuses moe_sorted_x_buf_ (dead after gate/up) */
+			rc = quant_reg_.encode_moe_grouped_gate_up(
+				enc, moe_sorted_x_buf_, gate_w, up_w, lw.moe_fused_gate_up,
+				moe_tile_map_buf_, moe_indirect_buf_, moe_act_buf_, d_model,
+				d_ff_exp, path, n_rows);
+			if (rc == -ENOTSUP)
+				return false;
+		}
 		if (rc == 0) {
 			rc = quant_reg_.encode_moe_grouped_down(enc, moe_act_buf_, down_w,
 								moe_tile_map_buf_, moe_indirect_buf_,
@@ -7949,18 +8159,37 @@ private:
 			return true;
 		}
 
-		MetalMoeUngroupParams ug{};
-		ug.n_tokens = n_tokens;
-		ug.top_k    = top_k;
-		ug.d_model  = d_model;
-		[enc setComputePipelineState:pso_moe_ungroup_];
-		[enc setBuffer:moe_sorted_x_buf_ offset:0 atIndex:0];
-		[enc setBuffer:moe_tok_slot_buf_ offset:0 atIndex:1];
-		[enc setBuffer:moe_exp_weights_buf_ offset:0 atIndex:2];
-		[enc setBuffer:out_buf offset:0 atIndex:3];
-		[enc setBytes:&ug length:sizeof(ug) atIndex:4];
-		[enc dispatchThreadgroups:MTLSizeMake((d_model + 255u) / 256u, n_tokens, 1u)
-		    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+		if (lw.moe_down_exps_bias != nil) {
+			MoeDownBiasParams db{};
+			db.n_tokens = n_tokens;
+			db.top_k = top_k;
+			db.d_model = d_model;
+			db.exp_start = lw.exp_start;
+			db.exp_end = lw.exp_end;
+			[enc setComputePipelineState:pso_moe_ungroup_bias_];
+			[enc setBuffer:moe_sorted_x_buf_ offset:0 atIndex:0];
+			[enc setBuffer:moe_tok_slot_buf_ offset:0 atIndex:1];
+			[enc setBuffer:moe_exp_weights_buf_ offset:0 atIndex:2];
+			[enc setBuffer:moe_exp_ids_buf_ offset:0 atIndex:3];
+			[enc setBuffer:lw.moe_down_exps_bias offset:0 atIndex:4];
+			[enc setBuffer:out_buf offset:0 atIndex:5];
+			[enc setBytes:&db length:sizeof(db) atIndex:6];
+			[enc dispatchThreadgroups:MTLSizeMake((d_model + 255u) / 256u, n_tokens, 1u)
+				threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+		} else {
+			MetalMoeUngroupParams ug{};
+			ug.n_tokens = n_tokens;
+			ug.top_k = top_k;
+			ug.d_model = d_model;
+			[enc setComputePipelineState:pso_moe_ungroup_];
+			[enc setBuffer:moe_sorted_x_buf_ offset:0 atIndex:0];
+			[enc setBuffer:moe_tok_slot_buf_ offset:0 atIndex:1];
+			[enc setBuffer:moe_exp_weights_buf_ offset:0 atIndex:2];
+			[enc setBuffer:out_buf offset:0 atIndex:3];
+			[enc setBytes:&ug length:sizeof(ug) atIndex:4];
+			[enc dispatchThreadgroups:MTLSizeMake((d_model + 255u) / 256u, n_tokens, 1u)
+				threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+		}
 		return true;
 	}
 
@@ -7983,14 +8212,74 @@ private:
 		const uint32_t top_k    = cfg_.n_experts_used;
 		const uint32_t d_ff_exp = cfg_.d_ff_expert;
 
-		/* 1. Fused gate + up + SwiGLU for active local experts */
+		/* 1. Gate + up + activation for active local experts */
 		const MetalExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
 		const MetalExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
-		int rc = quant_reg_.encode_moe_gate_up(enc, x_norm_buf_, gate_w, up_w,
-						       lw.moe_fused_gate_up,
-						       moe_exp_ids_buf_, moe_act_buf_,
-						       n_tokens, top_k, cfg_.d_model, d_ff_exp,
-						       lw.exp_start, lw.exp_end);
+		int rc = 0;
+		if (layer_uses_custom_moe_gu(lw)) {
+			if (moe_sorted_x_buf_ == nil || moe_raw_gu_buf_ == nil ||
+			    moe_ones_buf_ == nil) {
+				pending_error_ = true;
+				return;
+			}
+			const uint32_t n_rows = n_tokens * top_k;
+			MoeRepeatXParams rxp{n_tokens, top_k, cfg_.d_model, 0u};
+			[enc setComputePipelineState:pso_moe_repeat_x_];
+			[enc setBuffer:x_norm_buf_ offset:0 atIndex:0];
+			[enc setBuffer:moe_sorted_x_buf_ offset:0 atIndex:1];
+			[enc setBytes:&rxp length:sizeof(rxp) atIndex:2];
+			[enc dispatchThreadgroups:MTLSizeMake((cfg_.d_model + 255u) / 256u, n_rows,
+			                                      1u)
+				threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+			if (lw.moe_fused_gate_up) {
+				rc = quant_reg_.encode_moe_down(
+					enc, moe_sorted_x_buf_, lw.ffn_gate_up_exps,
+					moe_exp_ids_buf_, moe_ones_buf_, moe_raw_gu_buf_, n_rows,
+					1u, cfg_.d_model, 2u * d_ff_exp, lw.exp_start, lw.exp_end);
+			} else {
+				rc = quant_reg_.encode_moe_down(
+					enc, moe_sorted_x_buf_, lw.ffn_gate_exps, moe_exp_ids_buf_,
+					moe_ones_buf_, moe_act_buf_, n_rows, 1u, cfg_.d_model,
+					d_ff_exp, lw.exp_start, lw.exp_end);
+				if (rc == 0) {
+					rc = quant_reg_.encode_moe_down(
+						enc, moe_sorted_x_buf_, lw.ffn_up_exps,
+						moe_exp_ids_buf_, moe_ones_buf_, moe_raw_gu_buf_,
+						n_rows, 1u, cfg_.d_model, d_ff_exp, lw.exp_start,
+						lw.exp_end);
+				}
+			}
+			if (rc == 0) {
+				const MoeGptOssSwiGluParams sp = make_moe_swiglu_params(lw, n_rows);
+				[enc setComputePipelineState:pso_moe_gptoss_swiglu_dec_];
+				[enc setBuffer:moe_raw_gu_buf_ offset:0 atIndex:0];
+				[enc setBuffer:(lw.moe_gate_up_exps_bias != nil
+				                        ? lw.moe_gate_up_exps_bias
+				                        : dummy_buf_)
+					 offset:0
+					atIndex:1];
+				[enc setBuffer:(lw.moe_gate_exps_bias != nil ? lw.moe_gate_exps_bias
+				                                             : dummy_buf_)
+					 offset:0
+					atIndex:2];
+				[enc setBuffer:(lw.moe_up_exps_bias != nil ? lw.moe_up_exps_bias
+				                                           : dummy_buf_)
+					 offset:0
+					atIndex:3];
+				[enc setBuffer:moe_exp_ids_buf_ offset:0 atIndex:4];
+				[enc setBuffer:moe_act_buf_ offset:0 atIndex:5];
+				[enc setBytes:&sp length:sizeof(sp) atIndex:6];
+				[enc dispatchThreadgroups:MTLSizeMake((d_ff_exp + 255u) / 256u,
+				                                      n_rows, 1u)
+					threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+			}
+		} else {
+			rc = quant_reg_.encode_moe_gate_up(
+				enc, x_norm_buf_, gate_w, up_w, lw.moe_fused_gate_up,
+				moe_exp_ids_buf_, moe_act_buf_, n_tokens, top_k, cfg_.d_model,
+				d_ff_exp, lw.exp_start, lw.exp_end);
+		}
 		if (rc != 0) {
 			std::fprintf(stderr,
 				     "MetalBackend: encode_moe_gate_up failed (rc=%d, fmt=%u)\n",
@@ -8009,6 +8298,24 @@ private:
 				     "MetalBackend: encode_moe_down failed (rc=%d, fmt=%u)\n",
 				     rc, static_cast<unsigned>(lw.ffn_down_exps.format));
 			pending_error_ = true;
+			return;
+		}
+		if (lw.moe_down_exps_bias != nil) {
+			MoeDownBiasParams db{};
+			db.n_tokens = n_tokens;
+			db.top_k = top_k;
+			db.d_model = cfg_.d_model;
+			db.exp_start = lw.exp_start;
+			db.exp_end = lw.exp_end;
+			[enc setComputePipelineState:pso_moe_add_down_bias_];
+			[enc setBuffer:lw.moe_down_exps_bias offset:0 atIndex:0];
+			[enc setBuffer:moe_exp_ids_buf_ offset:0 atIndex:1];
+			[enc setBuffer:moe_exp_weights_buf_ offset:0 atIndex:2];
+			[enc setBuffer:out_buf offset:0 atIndex:3];
+			[enc setBytes:&db length:sizeof(db) atIndex:4];
+			[enc dispatchThreadgroups:MTLSizeMake((cfg_.d_model + 255u) / 256u,
+			                                      n_tokens, 1u)
+				threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 		}
 	}
 
@@ -9805,9 +10112,15 @@ private:
 	id<MTLComputePipelineState> pso_add_f16_          = nil;
 	id<MTLComputePipelineState> pso_moe_router_       = nil;
 	id<MTLComputePipelineState> pso_shexp_gate_add_   = nil;
-	id<MTLComputePipelineState> pso_moe_group_        = nil;
-	id<MTLComputePipelineState> pso_moe_gather_       = nil;
-	id<MTLComputePipelineState> pso_moe_ungroup_      = nil;
+	id<MTLComputePipelineState> pso_moe_group_ = nil;
+	id<MTLComputePipelineState> pso_moe_gather_ = nil;
+	id<MTLComputePipelineState> pso_moe_ungroup_ = nil;
+	id<MTLComputePipelineState> pso_moe_ungroup_bias_ = nil;
+	id<MTLComputePipelineState> pso_moe_repeat_x_ = nil;
+	id<MTLComputePipelineState> pso_moe_set_gu_indirect_ = nil;
+	id<MTLComputePipelineState> pso_moe_gptoss_swiglu_dec_ = nil;
+	id<MTLComputePipelineState> pso_moe_gptoss_swiglu_grp_ = nil;
+	id<MTLComputePipelineState> pso_moe_add_down_bias_ = nil;
 
 	id<MTLComputePipelineState> pso_mhc_broadcast_      = nil;
 	id<MTLComputePipelineState> pso_mhc_rmsnorm_        = nil;
@@ -9937,6 +10250,7 @@ private:
 	bool        has_any_linear_        = false;
 	bool        has_any_gate_          = false;
 	bool        has_any_moe_           = false;
+	bool has_any_moe_gu_bias_ = false;
 	bool        has_any_shexp_         = false;
 	bool        has_any_qsa_           = false;
 	bool        has_any_ple_           = false;
@@ -10023,7 +10337,11 @@ private:
 	id<MTLBuffer> moe_tok_slot_buf_       = nil; /* uint32 [n_tokens * top_k] */
 	id<MTLBuffer> moe_tile_map_buf_       = nil; /* MetalMoeTileDesc [max tiles at BM = 32] */
 	id<MTLBuffer> moe_indirect_buf_       = nil; /* MetalMoeIndirectArgs (gate_up + down records) */
+	id<MTLBuffer> moe_indirect_gu_buf_ =
+		nil; /* MetalMoeIndirectArgs (custom gate/up linear dispatch) */
 	id<MTLBuffer> moe_sorted_x_buf_       = nil; /* float [n_tokens * top_k, d_model]; reused as sorted_out */
+	id<MTLBuffer> moe_raw_gu_buf_ = nil;         /* float [n_tokens * top_k, 2 * d_ff_exp] */
+	id<MTLBuffer> moe_ones_buf_ = nil;           /* float [n_tokens * top_k] of 1.0f */
 	id<MTLBuffer> shexp_gate_buf_      = nil;
 	id<MTLBuffer> shexp_up_buf_        = nil;
 	id<MTLBuffer> shexp_out_buf_       = nil;
