@@ -123,6 +123,18 @@ inline void flash_attn_stage_kv(threadgroup half     *sh_KV,
 	}
 }
 
+inline float flash_attn_inv_l(float m_old, float l_old, bool has_sink, float sink_val)
+{
+	if (l_old <= 0.0f)
+		return 0.0f;
+	if (!has_sink)
+		return 1.0f / l_old;
+	const float m_new = max(m_old, sink_val);
+	const float alpha = exp(m_old - m_new);
+	const float l_new = l_old * alpha + exp(sink_val - m_new);
+	return (l_new > 0.0f) ? (alpha / l_new) : 0.0f;
+}
+
 template <uint D>
 inline void gqa_attention_paged_flash_impl(device const float         *q,
 					   device const uchar         *k_pool,
@@ -131,6 +143,7 @@ inline void gqa_attention_paged_flash_impl(device const float         *q,
 					   device float               *out,
 					   device const uint          *block_tables,
 					   constant AttnPagedParams   &p,
+					   device const float         *sinks,
 					   threadgroup FlashAttnTg<D> &tg,
 					   uint2                       tgid,
 					   uint                        tid,
@@ -335,19 +348,19 @@ inline void gqa_attention_paged_flash_impl(device const float         *q,
 	 * owns tile elements lane (row er) and lane + 32 (row er + 4) of every 8x8 O tile, read back
 	 * through the simdgroup-private o_fix tile. sh_l is final: the loop ends in a barrier.
 	 */
-	const uint  er     = lane >> 3;
-	const uint  r_lo   = sg * 8u + er;
-	const uint  r_hi   = r_lo + 4u;
-	const float l_lo   = tg.sh_l[r_lo];
-	const float l_hi   = tg.sh_l[r_hi];
-	const float inv_lo = (l_lo > 0.0f) ? (1.0f / l_lo) : 0.0f;
-	const float inv_hi = (l_hi > 0.0f) ? (1.0f / l_hi) : 0.0f;
-	const bool  ok_lo  = (q0 + r_lo) < p.n_items;
-	const bool  ok_hi  = (q0 + r_hi) < p.n_items;
-	const bool  gated  = p.has_output_gate != 0u;
-	const ulong col    = head_off + ulong(lane & 7u);
-	const ulong off_lo = ulong(q0 + r_lo) * q_row_stride + col;
-	const ulong off_hi = ulong(q0 + r_hi) * q_row_stride + col;
+	const uint  er       = lane >> 3;
+	const uint  r_lo     = sg * 8u + er;
+	const uint  r_hi     = r_lo + 4u;
+	const bool  has_sink = (p.has_attn_sinks != 0u);
+	const float sink_val = has_sink ? sinks[h] : 0.0f;
+	const float inv_lo   = flash_attn_inv_l(tg.sh_m[r_lo], tg.sh_l[r_lo], has_sink, sink_val);
+	const float inv_hi   = flash_attn_inv_l(tg.sh_m[r_hi], tg.sh_l[r_hi], has_sink, sink_val);
+	const bool  ok_lo    = (q0 + r_lo) < p.n_items;
+	const bool  ok_hi    = (q0 + r_hi) < p.n_items;
+	const bool  gated    = p.has_output_gate != 0u;
+	const ulong col      = head_off + ulong(lane & 7u);
+	const ulong off_lo   = ulong(q0 + r_lo) * q_row_stride + col;
+	const ulong off_hi   = ulong(q0 + r_hi) * q_row_stride + col;
 	if (kv_type_is_rotated(p.kv_type_v)) {
 		constexpr uint N_GRP = D / 32u;
 		threadgroup float *o_grp = tg.sh_O_rot + sg * 256u;
@@ -360,8 +373,8 @@ inline void gqa_attention_paged_flash_impl(device const float         *q,
 				const uint row = sg * 8u + rr_o;
 				if (q0 + row >= p.n_items)
 					continue;
-				const float l_row   = tg.sh_l[row];
-				const float inv_row = (l_row > 0.0f) ? (1.0f / l_row) : 0.0f;
+				const float inv_row =
+					flash_attn_inv_l(tg.sh_m[row], tg.sh_l[row], has_sink, sink_val);
 				float val = kv_rht32_inverse_wave(o_grp[rr_o * 32u + lane] * inv_row, lane);
 				const ulong off = ulong(q0 + row) * q_row_stride + head_off + ulong(g * 32u + lane);
 				if (gated)
@@ -400,14 +413,15 @@ kernel void gqa_attention_paged_flash_d64(device const float       *q           
 					  device float             *out          [[buffer(4)]],
 					  device const uint        *block_tables [[buffer(5)]],
 					  constant AttnPagedParams &p            [[buffer(6)]],
+					  device const float       *sinks        [[buffer(7)]],
 					  uint2 tgid                             [[threadgroup_position_in_grid]],
 					  uint  tid                              [[thread_index_in_threadgroup]],
 					  uint  sg                               [[simdgroup_index_in_threadgroup]],
 					  uint  lane                             [[thread_index_in_simdgroup]])
 {
 	threadgroup FlashAttnTg<64u> tg;
-	gqa_attention_paged_flash_impl<64u>(q, k_pool, v_pool, gate, out, block_tables, p, tg,
-					    tgid, tid, sg, lane);
+	gqa_attention_paged_flash_impl<64u>(q, k_pool, v_pool, gate, out, block_tables, p, sinks,
+					    tg, tgid, tid, sg, lane);
 }
 
 kernel void gqa_attention_paged_flash_d128(device const float       *q            [[buffer(0)]],
@@ -417,14 +431,15 @@ kernel void gqa_attention_paged_flash_d128(device const float       *q          
 					   device float             *out          [[buffer(4)]],
 					   device const uint        *block_tables [[buffer(5)]],
 					   constant AttnPagedParams &p            [[buffer(6)]],
+					   device const float       *sinks        [[buffer(7)]],
 					   uint2 tgid                             [[threadgroup_position_in_grid]],
 					   uint  tid                              [[thread_index_in_threadgroup]],
 					   uint  sg                               [[simdgroup_index_in_threadgroup]],
 					   uint  lane                             [[thread_index_in_simdgroup]])
 {
 	threadgroup FlashAttnTg<128u> tg;
-	gqa_attention_paged_flash_impl<128u>(q, k_pool, v_pool, gate, out, block_tables, p, tg,
-					     tgid, tid, sg, lane);
+	gqa_attention_paged_flash_impl<128u>(q, k_pool, v_pool, gate, out, block_tables, p, sinks,
+					     tg, tgid, tid, sg, lane);
 }
 
 kernel void gqa_attention_paged_flash_d256(device const float       *q            [[buffer(0)]],
@@ -434,14 +449,15 @@ kernel void gqa_attention_paged_flash_d256(device const float       *q          
 					   device float             *out          [[buffer(4)]],
 					   device const uint        *block_tables [[buffer(5)]],
 					   constant AttnPagedParams &p            [[buffer(6)]],
+					   device const float       *sinks        [[buffer(7)]],
 					   uint2 tgid                             [[threadgroup_position_in_grid]],
 					   uint  tid                              [[thread_index_in_threadgroup]],
 					   uint  sg                               [[simdgroup_index_in_threadgroup]],
 					   uint  lane                             [[thread_index_in_simdgroup]])
 {
 	threadgroup FlashAttnTg<256u> tg;
-	gqa_attention_paged_flash_impl<256u>(q, k_pool, v_pool, gate, out, block_tables, p, tg,
-					     tgid, tid, sg, lane);
+	gqa_attention_paged_flash_impl<256u>(q, k_pool, v_pool, gate, out, block_tables, p, sinks,
+					     tg, tgid, tid, sg, lane);
 }
 
 #endif /* CINDER_METAL_FLASH_ATTN_METAL */
