@@ -7115,7 +7115,7 @@ WeightBundle awq_gptq_test_bundle(const AwqGptqTestSpec &s, uint32_t K, uint32_t
 	wb.bits = s.bits;
 	wb.group_size = s.gs;
 	wb.format_flags = flags;
-	wb.format_meta[0] = R;
+	wb.format_meta[0] = (s.kind == kAwqGptqKindAwqGemv) ? 0u : R;
 	wb.format_meta[1] = 0u;
 	wb.materialized = false;
 
@@ -7363,6 +7363,9 @@ void test_hip_awq_gptq_registry()
 			WeightBundle bad = awq_gptq_test_bundle(sp_awq_gemm, 64u, 48u, 1u);
 			bad.format_meta[0] = 40u; /* R mismatch */
 			CHECK(reg.validate_bundle(bad, 64u, 48u, false) == -EINVAL);
+			bad = awq_gptq_test_bundle(sp_awq_gemv, 128u, 48u, 1u);
+			bad.format_meta[0] = 48u; /* AwqGemv requires format_meta[0] == 0 */
+			CHECK(reg.validate_bundle(bad, 128u, 48u, false) == -EINVAL);
 			bad = awq_gptq_test_bundle(sp_awq_gemm, 64u, 48u, 1u);
 			bad.format_meta[1] = 1u; /* reserved meta must be 0 */
 			CHECK(reg.validate_bundle(bad, 64u, 48u, false) == -EINVAL);
@@ -7482,6 +7485,95 @@ void test_hip_awq_gptq_registry()
 		bad_w.bufs[3] = nullptr;
 		CHECK(reg.launch_matmul(lc, x_ptr, 4u, bad_w, nullptr, y_ptr) == -EINVAL);
 		CHECK(cap.launches.empty());
+
+		/* Row-sliced 2D AwqGemv regression (simulates HipBackend::upload_matrix_row_ranges) */
+		{
+			const uint32_t K = 128u;
+			const uint32_t R_parent = 96u;
+			WeightBundle parent_wb = awq_gptq_test_bundle(sp_awq_gemv, K, R_parent, 1u);
+			CHECK(parent_wb.format_meta[0] == 0u);
+			std::vector<uint8_t> p0_buf(parent_wb.planes[0].nbytes, 0u);
+			std::vector<uint8_t> p1_buf(parent_wb.planes[1].nbytes, 0u);
+			std::vector<uint8_t> p2_buf(parent_wb.planes[2].nbytes, 0u);
+			parent_wb.materialized = true;
+			parent_wb.planes[0].data = p0_buf.data();
+			parent_wb.planes[1].data = p1_buf.data();
+			parent_wb.planes[2].data = p2_buf.data();
+			CHECK(reg.validate_bundle(parent_wb, K, R_parent, false) == 0);
+
+			const uint32_t slice_rows[2] = {32u, 64u};
+			uint64_t row_off = 0u;
+			for (uint32_t s = 0u; s < 2u; s++) {
+				size_t offs[kMaxWeightPlanes]{};
+				size_t bytes[kMaxWeightPlanes]{};
+				uint16_t phases[kMaxWeightPlanes]{};
+				for (uint32_t p = 0u; p < parent_wb.n_planes; p++) {
+					CHECK(weight_plane_row_slice_span(
+						      parent_wb.planes[p], R_parent, row_off,
+						      slice_rows[s], offs[p], bytes[p],
+						      &phases[p]) == 0);
+				}
+				const WeightBundle wb_slice =
+					make_sliced_weight_bundle(parent_wb, offs, bytes, phases);
+				CHECK(wb_slice.format_meta[0] == 0u);
+				CHECK(reg.validate_bundle(wb_slice, K, slice_rows[s], false) == 0);
+
+				WeightBundle wb_bad = wb_slice;
+				wb_bad.format_meta[0] = R_parent;
+				CHECK(reg.validate_bundle(wb_bad, K, slice_rows[s], false) ==
+				      -EINVAL);
+				wb_bad.format_meta[0] = slice_rows[s];
+				CHECK(reg.validate_bundle(wb_bad, K, slice_rows[s], false) ==
+				      -EINVAL);
+
+				HipWeight hw_slice{};
+				hw_slice.format = wb_slice.format;
+				hw_slice.type = wb_slice.ggml_type;
+				hw_slice.n_planes = wb_slice.n_planes;
+				hw_slice.bits = wb_slice.bits;
+				hw_slice.group_size = wb_slice.group_size;
+				hw_slice.format_flags = wb_slice.format_flags;
+				hw_slice.format_meta[0] = wb_slice.format_meta[0];
+				hw_slice.format_meta[1] = wb_slice.format_meta[1];
+				hw_slice.K = K;
+				hw_slice.R = slice_rows[s];
+				for (uint32_t p = 0u; p < wb_slice.n_planes; p++) {
+					hw_slice.plane_dtypes[p] = wb_slice.planes[p].dtype;
+					hw_slice.plane_layouts[p] = wb_slice.planes[p].layout;
+					hw_slice.bufs[p] = wmma_ptr(0x2000u + 0x100u * p);
+					hw_slice.row_bytes[p] = wb_slice.planes[p].row_bytes;
+					hw_slice.plane_bytes[p] = bytes[p];
+					hw_slice.tile_r[p] = wb_slice.planes[p].tile_r;
+					hw_slice.tile_k[p] = wb_slice.planes[p].tile_k;
+					hw_slice.tile_row_phase[p] = phases[p];
+				}
+
+				cap.launches.clear();
+				CHECK(reg.launch_matmul(lc, x_ptr, 1u, hw_slice, nullptr, y_ptr) ==
+				      0);
+				CHECK(cap.launches.size() == 1u &&
+				      cap.launches[0].name == "matmul_awq_gptq_gemv" &&
+				      cap.launches[0].args[9] == slice_rows[s]);
+				cap.launches.clear();
+				CHECK(reg.launch_matmul(lc, x_ptr, 8u, hw_slice, nullptr, y_ptr) ==
+				      0);
+				CHECK(cap.launches.size() == 1u &&
+				      cap.launches[0].name == "matmul_awq_gptq_wmma" &&
+				      cap.launches[0].args[9] == slice_rows[s]);
+
+				HipWeight hw_bad = hw_slice;
+				hw_bad.format_meta[0] = R_parent;
+				cap.launches.clear();
+				CHECK(reg.launch_matmul(lc, x_ptr, 1u, hw_bad, nullptr, y_ptr) ==
+				      -EINVAL);
+				hw_bad.format_meta[0] = slice_rows[s];
+				CHECK(reg.launch_matmul(lc, x_ptr, 1u, hw_bad, nullptr, y_ptr) ==
+				      -EINVAL);
+				CHECK(cap.launches.empty());
+
+				row_off += slice_rows[s];
+			}
+		}
 	}
 
 	/* 6. MoE decode (separate mixed variants, fused gate_up, shared vs per-expert g_idx) */
