@@ -7,6 +7,7 @@
 
 #include "quant_format.h"
 #include "ggml_dequant.h"
+#include "quant_awq_gptq.h"
 #include "quant_exl3.h"
 #include "quant_fitq.h"
 #include "quant_fp4.h"
@@ -1561,6 +1562,8 @@ const QuantCpuOps *find_quant_cpu_ops(WeightFormat fmt)
 		return &fp4_cpu_ops();
 	if (fmt == WeightFormat::Fitq)
 		return &fitq_cpu_ops();
+	if (fmt == WeightFormat::AwqGptq)
+		return &awq_gptq_cpu_ops();
 	CustomQuantRegistry &reg = custom_registry();
 	std::lock_guard<std::mutex> lk(reg.mu);
 	for (size_t i = 0u; i < reg.count; i++) {
@@ -1577,12 +1580,10 @@ int register_quant_cpu_ops(const QuantCpuOps *ops)
 	    !ops->slice_rows || !ops->slice_expert ||
 	    !ops->dequant_row || !ops->dot_row)
 		return -EINVAL;
-	if (ops->format == WeightFormat::GgmlBlock ||
-	    ops->format == WeightFormat::MlxAffine ||
-	    ops->format == WeightFormat::Fp8Block2D ||
-	    ops->format == WeightFormat::Exl3 ||
-	    ops->format == WeightFormat::Fp4 ||
-	    ops->format == WeightFormat::Fitq)
+	if (ops->format == WeightFormat::GgmlBlock || ops->format == WeightFormat::MlxAffine ||
+	    ops->format == WeightFormat::Fp8Block2D || ops->format == WeightFormat::Exl3 ||
+	    ops->format == WeightFormat::Fp4 || ops->format == WeightFormat::Fitq ||
+	    ops->format == WeightFormat::AwqGptq)
 		return -EEXIST;
 	CustomQuantRegistry &reg = custom_registry();
 	std::lock_guard<std::mutex> lk(reg.mu);
