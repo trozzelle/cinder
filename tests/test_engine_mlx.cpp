@@ -1122,7 +1122,7 @@ void test_model_weight_manifest_with_fake_store()
 void test_format_seam_zero_copy_bundle_and_factory()
 {
 	/* 1. Factory rejects recognized unsupported quantization methods with -ENOTSUP */
-	for (const char *qm : {"exl2", "awq", "gptq"}) {
+	for (const char *qm : {"exl2"}) {
 		TempDir td(std::string("reject_") + qm);
 		write_text(td.path / "config.json",
 			   std::string(R"({"model_type":"qwen3","vocab_size":64,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":64,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"quantization_config":{"quant_method":")") +

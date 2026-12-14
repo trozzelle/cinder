@@ -246,6 +246,14 @@ int Fp8SafetensorsStore::build_canonical_recipes(std::string *err)
 			cfg_br = static_cast<uint16_t>(br_raw);
 			cfg_bk = static_cast<uint16_t>(bk_raw);
 		}
+		if (const JsonValue *ub = qcfg->find("activation_scale_ub"); ub && !ub->is_null()) {
+			const double ub_val = ub->as_double(-1.0);
+			if (!ub->is_number() || !std::isfinite(ub_val) || ub_val <= 0.0) {
+				set_err(err, "invalid fbgemm_fp8 activation_scale_ub (expected "
+				             "positive finite number)");
+				return -EINVAL;
+			}
+		}
 	}
 
 	struct ExpertKey {
