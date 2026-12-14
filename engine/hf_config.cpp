@@ -1260,6 +1260,8 @@ bool hf_map_to_canonical(const std::string &stripped,
 		exp_pfx_len = 12u;
 	else if (starts_with(sub, "feed_forward.experts."))
 		exp_pfx_len = 21u;
+	else if (starts_with(sub, "experts."))
+		exp_pfx_len = 8u;
 	if (exp_pfx_len > 0u) {
 		size_t edot = sub.find('.', exp_pfx_len);
 		if (edot != std::string::npos) {
@@ -1555,7 +1557,7 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.head_dim = out_cfg.d_model / out_cfg.n_heads;
 	get_u32_any(tc, rt, "max_position_embeddings", out_cfg.max_seq_len);
 	get_f32_any(tc, rt, "rms_norm_eps", out_cfg.rms_eps);
-	get_f32_any(tc, rt, "rope_theta", out_cfg.rope_theta);
+	bool has_explicit_rope_theta = get_f32_any(tc, rt, "rope_theta", out_cfg.rope_theta);
 	if (out_cfg.arch == ArchKind::Gemma || out_cfg.arch == ArchKind::Gemma4)
 		out_cfg.tied_embeddings = true;
 	get_bool_any(tc, rt, "tie_word_embeddings", out_cfg.tied_embeddings);
@@ -1564,12 +1566,17 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 
 	float partial_rotary = 1.0f;
 	bool has_partial_rotary = get_f32_any(tc, rt, "partial_rotary_factor", partial_rotary);
-	if (const JsonValue *rp = tc->find("rope_parameters"); rp && rp->is_object()) {
-		const JsonValue *rp_full = rp;
-		if (const JsonValue *fa = rp->find("full_attention"); fa && fa->is_object())
+	const JsonValue *rp_top = tc->find("rope_parameters");
+	if ((!rp_top || !rp_top->is_object()) && rt != tc)
+		rp_top = rt->find("rope_parameters");
+	if (rp_top && rp_top->is_object()) {
+		const JsonValue *rp_full = rp_top;
+		if (const JsonValue *fa = rp_top->find("full_attention"); fa && fa->is_object())
 			rp_full = fa;
-		if (const JsonValue *th = rp_full->find("rope_theta"); th && th->is_number())
+		if (const JsonValue *th = rp_full->find("rope_theta"); th && th->is_number()) {
 			out_cfg.rope_theta = static_cast<float>(th->as_double(out_cfg.rope_theta));
+			has_explicit_rope_theta = true;
+		}
 		if (const JsonValue *prf = rp_full->find("partial_rotary_factor");
 		    prf && prf->is_number()) {
 			partial_rotary = static_cast<float>(prf->as_double(partial_rotary));
@@ -2180,6 +2187,9 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 					out_cfg.layer_sliding_windows[l] =
 						is_full ? 0u : out_cfg.sliding_window;
 				}
+			} else if (!out_cfg.layer_sliding_windows.empty()) {
+				/* Upstream Gemma4TextConfig.__post_init__ forces the final layer to full_attention. */
+				out_cfg.layer_sliding_windows.back() = 0u;
 			}
 			if (out_cfg.has_any_swa() && out_cfg.rope_theta_local == 0.0f)
 				out_cfg.rope_theta_local = 10000.0f;
@@ -2292,7 +2302,16 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 					out_cfg.gemma4_ple_vocab_size = out_cfg.vocab_size;
 			}
 
-			/* Proportional global RoPE fallback when rope_type omitted but partial_rotary_factor < 1. */
+			/* Upstream Gemma4TextConfig default full_attention proportional RoPE when omitted. */
+			const bool has_explicit_rope_cfg =
+				(find_val_any("rope_parameters") != nullptr ||
+			         find_val_any("rope_scaling") != nullptr);
+			if (!has_explicit_rope_theta)
+				out_cfg.rope_theta = 1000000.0f;
+			if (!has_explicit_rope_cfg && !has_partial_rotary) {
+				partial_rotary = 0.25f;
+				has_partial_rotary = true;
+			}
 			if (has_partial_rotary && partial_rotary < 1.0f) {
 				out_cfg.rope_scaling.type = RopeScalingType::Proportional;
 				out_cfg.rope_scaling.partial_rotary_factor = partial_rotary;
@@ -3228,13 +3247,17 @@ void hf_reconcile_model_config(
 		if (cfg.layer_kind(l) == LayerKind::FullAttention) {
 			if (find_tensor("blk." + std::to_string(l) + ".attn_q_norm.weight") != nullptr)
 				cfg.has_qk_norm = true;
-			if (const TensorView *qv = find_tensor("blk." + std::to_string(l) + ".attn_q.weight")) {
-				const uint64_t q_out  = qv->dims[1];
-				const uint64_t base_q = static_cast<uint64_t>(cfg.n_heads) * cfg.head_dim;
-				if (q_out == base_q * 2u)
-					cfg.has_attn_output_gate = true;
-				else if (q_out == base_q)
-					cfg.has_attn_output_gate = false;
+			if (cfg.arch != ArchKind::Gemma4) {
+				if (const TensorView *qv = find_tensor("blk." + std::to_string(l) +
+				                                       ".attn_q.weight")) {
+					const uint64_t q_out = qv->dims[1];
+					const uint64_t base_q = static_cast<uint64_t>(cfg.n_heads) *
+					                        cfg.head_dim_for_layer(l);
+					if (q_out == base_q * 2u)
+						cfg.has_attn_output_gate = true;
+					else if (q_out == base_q)
+						cfg.has_attn_output_gate = false;
+				}
 			}
 			break;
 		}
@@ -3254,7 +3277,7 @@ void hf_reconcile_model_config(
 	}
 	if (!found_ple.empty())
 		cfg.ple_layers = std::move(found_ple);
-	if (cfg.ple_head_dim == 0u) {
+	if (cfg.ple_head_dim == 0u && !cfg.has_gemma4_ple() && cfg.arch != ArchKind::Gemma4) {
 		const TensorView *pt = find_tensor("per_layer_token_embd.weight");
 		if (!pt)
 			pt = find_tensor("per_layer_token_embd.shard.0.weight");

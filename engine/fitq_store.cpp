@@ -1830,14 +1830,21 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 				rec.view.type   = (pd == PlaneDtype::F32)  ? GgmlType::F32
 						: (pd == PlaneDtype::F16)  ? GgmlType::F16
 									   : GgmlType::BF16;
-				rec.view.ndims  = static_cast<uint32_t>(pr.shape.size());
-				if (rec.view.ndims > 4u) {
-					set_err(err, "rank > 4 on exact record '" + rname + "'");
-					return -EINVAL;
+				if (pr.shape.empty() && rec.exact_src.nbytes > 0u) {
+					rec.view.ndims = 1u;
+					rec.view.dims[0] = 1u;
+				} else {
+					rec.view.ndims = static_cast<uint32_t>(pr.shape.size());
+					if (rec.view.ndims > 4u) {
+						set_err(err,
+						        "rank > 4 on exact record '" + rname + "'");
+						return -EINVAL;
+					}
+					/* Convert HF row-major [d0, ..., d_{n-1}] to GGML innermost-first dims */
+					for (uint32_t i = 0u; i < rec.view.ndims; i++)
+						rec.view.dims[i] =
+							pr.shape[rec.view.ndims - 1u - i];
 				}
-				/* Convert HF row-major [d0, ..., d_{n-1}] to GGML innermost-first dims */
-				for (uint32_t i = 0u; i < rec.view.ndims; i++)
-					rec.view.dims[i] = pr.shape[rec.view.ndims - 1u - i];
 				rec.view.data   = rec.exact_src.data;
 				rec.view.nbytes = rec.exact_src.nbytes;
 			}

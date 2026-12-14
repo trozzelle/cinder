@@ -34,6 +34,7 @@
 #include "quant_format.h"
 #include "rope_math.h"
 #include "scheduler.h"
+#include "scope_types.h"
 #include "tokenizer.h"
 
 #include <algorithm>
@@ -570,6 +571,38 @@ void test_hf_config_tokenizer_and_fit()
 	CHECK(hf_parse_model_config_json(j, d31_cfg, &err) == 0, "hf_parse_config 31B: " + err);
 	CHECK(!d31_cfg.is_moe() && d31_cfg.d_ff_expert == 0u && !d31_cfg.moe_parallel_dense,
 	      "enable_moe_block=false suppresses MoE fields");
+	CHECK(d31_cfg.rope_scaling.type == RopeScalingType::Proportional &&
+	              std::fabs(d31_cfg.rope_scaling.partial_rotary_factor - 0.25f) < 1e-6f &&
+	              std::fabs(d31_cfg.rope_theta - 1000000.0f) < 1.0f,
+	      "Gemma 4 omitted rope_parameters defaults to proportional 0.25 / theta=1e6");
+
+	/* Final layer forced to full_attention even when layer_types ends in sliding_attention. */
+	const std::string trailing_swa_json = R"({
+		"model_type": "gemma4_text",
+		"vocab_size": 32, "hidden_size": 16, "intermediate_size": 12,
+		"num_hidden_layers": 3, "num_attention_heads": 4, "num_key_value_heads": 2,
+		"head_dim": 8, "global_head_dim": 16, "sliding_window": 4,
+		"layer_types": ["sliding_attention", "sliding_attention", "sliding_attention"],
+		"max_position_embeddings": 128
+	})";
+	CHECK(json_parse(trailing_swa_json, j, &err) == 0, "parse trailing_swa JSON");
+	ModelConfig tswa_cfg{};
+	CHECK(hf_parse_model_config_json(j, tswa_cfg, &err) == 0, "hf_parse trailing_swa");
+	CHECK(tswa_cfg.is_swa_layer(0u) && tswa_cfg.is_swa_layer(1u) && !tswa_cfg.is_swa_layer(2u),
+	      "Gemma 4 forces final layer full_attention");
+
+	/* Per-expert Gemma 4 2D stacking key mapping + GGUF model tensor whitelist. */
+	{
+		std::string canon;
+		int32_t eidx = -1;
+		std::string ekind;
+		uint32_t elayer = 99u;
+		CHECK(hf_map_to_canonical("layers.0.experts.2.gate_proj.weight", moe_cfg, canon,
+		                          &eidx, &ekind, &elayer),
+		      "hf_map_to_canonical maps layers.0.experts.2.gate_proj.weight");
+		CHECK(eidx == 2 && elayer == 0u && ekind == "gate",
+		      "per-expert Gemma 4 expert index/layer/kind decoded");
+	}
 
 	/* 2c: Negative config validation */
 	const std::string bad_shared_json = R"({
@@ -676,7 +709,8 @@ struct E2bSpec {
 	float softcap = 30.0f;
 };
 
-void build_synthetic_e2b(const E2bSpec &s, const fs::path &gguf_path, const fs::path &hf_dir)
+void build_synthetic_e2b(const E2bSpec &s, const fs::path &gguf_path, const fs::path &hf_dir,
+                         bool tok_ple_3d = false)
 {
 	MiniGgufWriter g;
 	MiniSafetensorsWriter sf;
@@ -741,8 +775,19 @@ void build_synthetic_e2b(const E2bSpec &s, const fs::path &gguf_path, const fs::
 	add_vec("output_norm.weight", "model.language_model.norm.weight", s.d);
 
 	const uint64_t ple_total = static_cast<uint64_t>(s.n_layers) * s.ple_dim;
-	add_mat("per_layer_token_embd.weight", "model.language_model.embed_tokens_per_layer.weight",
-	        ple_total, s.vocab);
+	{
+		auto w = det_weights(static_cast<size_t>(ple_total * s.vocab), seed++, 0.14f);
+		if (tok_ple_3d) {
+			g.add_f32_tensor("per_layer_token_embd.weight",
+			                 {s.ple_dim, s.n_layers, s.vocab}, w);
+			sf.add_f32("model.language_model.embed_tokens_per_layer.weight",
+			           {s.vocab, s.n_layers, s.ple_dim}, w);
+		} else {
+			g.add_f32_tensor("per_layer_token_embd.weight", {ple_total, s.vocab}, w);
+			sf.add_f32("model.language_model.embed_tokens_per_layer.weight",
+			           {s.vocab, ple_total}, w);
+		}
+	}
 	add_mat("per_layer_model_proj.weight",
 	        "model.language_model.per_layer_model_projection.weight", s.d, ple_total);
 	add_vec("per_layer_proj_norm.weight",
@@ -788,7 +833,8 @@ void build_synthetic_e2b(const E2bSpec &s, const fs::path &gguf_path, const fs::
 
 		const std::vector<float> ls = {0.85f + 0.04f * static_cast<float>(l)};
 		g.add_f32_tensor(gp + "layer_output_scale.weight", {1u}, ls);
-		sf.add_f32(hp + "layer_scalar", {1u}, ls);
+		sf.add_f32(hp + "layer_scalar",
+		           tok_ple_3d ? std::vector<uint64_t>{} : std::vector<uint64_t>{1u}, ls);
 	}
 
 	/* Add multimodal vision & audio tensors in HF safetensors to verify clean stripping. */
@@ -1052,6 +1098,8 @@ void test_e2b_end_to_end()
 	ModelConfig g_cfg{}, h_cfg{};
 	CHECK(g_store->parse_model_config(g_cfg, &err) == 0, "parse E2B GGUF config: " + err);
 	CHECK(h_store->parse_model_config(h_cfg, &err) == 0, "parse E2B HF config: " + err);
+	CHECK(g_cfg.ple_head_dim == 0u && h_cfg.ple_head_dim == 0u,
+	      "Gemma 4 does not populate Qwen4 ple_head_dim");
 
 	/* ModelFootprint inspection: host PLE excluded from VRAM weights, max_split_layer == 2 */
 	{
@@ -1106,6 +1154,130 @@ void test_e2b_end_to_end()
 	const float gh_diff = max_abs_diff(g_logits, h_logits);
 	CHECK(gh_diff < 1e-4f,
 	      "E2B GGUF vs HF exact parity (diff=" + std::to_string(gh_diff) + ")");
+
+	/* 3D per_layer_token_embd.weight + 0-D layer_scalar parity with 2D E2B. */
+	{
+		const fs::path g3d_path = dir.path / "e2b_3d.gguf";
+		const fs::path h3d_dir = dir.path / "e2b_3d_hf";
+		fs::create_directories(h3d_dir);
+		build_synthetic_e2b(spec, g3d_path, h3d_dir, /*tok_ple_3d=*/true);
+		std::unique_ptr<ModelStore> g3d_store, h3d_store;
+		CHECK(open_model_store(g3d_path.string(), g3d_store, &err) == 0 && g3d_store,
+		      "open 3D-PLE E2B GGUF: " + err);
+		CHECK(open_model_store(h3d_dir.string(), h3d_store, &err) == 0 && h3d_store,
+		      "open 3D-PLE E2B HF: " + err);
+		if (g3d_store && h3d_store) {
+			ModelConfig g3d_cfg{}, h3d_cfg{};
+			CHECK(g3d_store->parse_model_config(g3d_cfg, &err) == 0,
+			      "parse 3D-PLE E2B GGUF cfg");
+			CHECK(h3d_store->parse_model_config(h3d_cfg, &err) == 0,
+			      "parse 3D-PLE E2B HF cfg");
+			std::vector<float> g3d_logits, h3d_logits;
+			run_cpu_prefill(*g3d_store, g3d_cfg, g3d_logits);
+			run_cpu_prefill(*h3d_store, h3d_cfg, h3d_logits);
+			CHECK(max_abs_diff(g_logits, g3d_logits) < 1e-4f,
+			      "3D per_layer_token_embd GGUF matches 2D exactly");
+			CHECK(max_abs_diff(g_logits, h3d_logits) < 1e-4f,
+			      "3D per_layer_token_embd + 0-D layer_scalar HF matches 2D exactly");
+		}
+	}
+
+	/* ScopePlan::disable_lookup on Gemma 4 token-PLE (fresh solo, stale-free opt_off, mixed batch). */
+	{
+		auto b = create_cpu_backend();
+		CHECK(b->load_model(*g_store, g_cfg, 0u, g_cfg.n_layers, true, true) == 0,
+		      "E2B disable_lookup load");
+		KvPoolConfig kvc{};
+		kvc.max_slots = 2u;
+		kvc.max_seq_len = 128u;
+		kvc.kv_type_k = KvCacheType::F16;
+		kvc.kv_type_v = KvCacheType::F16;
+		kvc.prefill_chunk = 16u;
+		CHECK(b->alloc_state_paged(kvc) == 0, "E2B disable_lookup alloc");
+
+		scope::ScopePlan off_plan{};
+		off_plan.disable_lookup = true;
+
+		/* Fresh solo run with disable_lookup=true and NO set_ple_tokens_slot call. */
+		BatchItem bi0{0u, static_cast<uint32_t>(prompt.size() - 1u)};
+		CHECK(b->reserve_batch_kv_blocks(&bi0, 1u) == 0, "E2B opt_off reserve");
+		b->set_scope_context(&off_plan, nullptr);
+		CHECK(b->embed_tokens(prompt.data(), static_cast<uint32_t>(prompt.size())) == 0,
+		      "E2B opt_off embed");
+		CHECK(b->run_layer_range_slot(0u, g_cfg.n_layers, 0u, 0u,
+		                              static_cast<uint32_t>(prompt.size())) == 0,
+		      "E2B fresh opt_off run_layer_range_slot");
+		std::vector<float> off_fresh(g_cfg.vocab_size);
+		CHECK(b->final_norm_and_lm_head(static_cast<uint32_t>(prompt.size()), true,
+		                                off_fresh.data()) == 0,
+		      "E2B opt_off head");
+		CHECK(max_abs_diff(g_logits, off_fresh) > 1e-3f,
+		      "E2B disable_lookup meaningfully ablates PLE");
+
+		/* Run opt_on (populates gemma4_ple_cur_), then run opt_off again without set_ple_tokens_slot. */
+		b->set_scope_context(nullptr, nullptr);
+		b->reset_slot(0u);
+		CHECK(b->reserve_batch_kv_blocks(&bi0, 1u) == 0, "E2B opt_on reserve");
+		CHECK(b->set_ple_tokens_slot(0u, prompt.data(), 0u,
+		                             static_cast<uint32_t>(prompt.size())) == 0,
+		      "E2B opt_on set_ple");
+		CHECK(b->embed_tokens(prompt.data(), static_cast<uint32_t>(prompt.size())) == 0,
+		      "E2B opt_on embed");
+		CHECK(b->run_layer_range_slot(0u, g_cfg.n_layers, 0u, 0u,
+		                              static_cast<uint32_t>(prompt.size())) == 0,
+		      "E2B opt_on run");
+		b->reset_slot(0u);
+		CHECK(b->reserve_batch_kv_blocks(&bi0, 1u) == 0, "E2B opt_off2 reserve");
+		b->set_scope_context(&off_plan, nullptr);
+		CHECK(b->embed_tokens(prompt.data(), static_cast<uint32_t>(prompt.size())) == 0,
+		      "E2B opt_off2 embed");
+		CHECK(b->run_layer_range_slot(0u, g_cfg.n_layers, 0u, 0u,
+		                              static_cast<uint32_t>(prompt.size())) == 0,
+		      "E2B post-opt_on opt_off run");
+		std::vector<float> off_after_on(g_cfg.vocab_size);
+		CHECK(b->final_norm_and_lm_head(static_cast<uint32_t>(prompt.size()), true,
+		                                off_after_on.data()) == 0,
+		      "E2B opt_off2 head");
+		CHECK(max_abs_diff(off_fresh, off_after_on) < 1e-6f,
+		      "E2B opt_off after opt_on does not reuse stale PLE buffer");
+
+		/* Mixed decode batch: item 0 disable_lookup=true, item 1 disable_lookup=false. */
+		b->set_scope_context(nullptr, nullptr);
+		b->reset_slot(0u);
+		b->reset_slot(1u);
+		BatchItem p0{0u, 4u}, p1{1u, 4u};
+		CHECK(b->reserve_batch_kv_blocks(&p0, 1u) == 0 &&
+		              b->reserve_batch_kv_blocks(&p1, 1u) == 0,
+		      "E2B mixed reserve");
+		b->set_scope_context(&off_plan, nullptr);
+		CHECK(b->embed_tokens(prompt.data(), 5u) == 0 &&
+		              b->run_layer_range_slot(0u, g_cfg.n_layers, 0u, 0u, 5u) == 0,
+		      "E2B mixed slot0 prefill off");
+		b->set_scope_context(nullptr, nullptr);
+		CHECK(b->set_ple_tokens_slot(1u, prompt.data(), 0u, 5u) == 0 &&
+		              b->embed_tokens(prompt.data(), 5u) == 0 &&
+		              b->run_layer_range_slot(0u, g_cfg.n_layers, 1u, 0u, 5u) == 0,
+		      "E2B mixed slot1 prefill on");
+		const BatchItem mitems[2] = {{0u, 5u}, {1u, 5u}};
+		const int32_t mtoks[2] = {prompt[5], prompt[5]};
+		const scope::ScopePlan *mplans[2] = {&off_plan, nullptr};
+		CHECK(b->reserve_batch_kv_blocks(mitems, 2u) == 0, "E2B mixed step reserve");
+		b->set_scope_context_batched(mplans, nullptr, 2u);
+		CHECK(b->set_ple_tokens_batched(mitems, mtoks, 2u) == 0,
+		      "E2B mixed set_ple_tokens_batched");
+		CHECK(b->embed_tokens(mtoks, 2u) == 0, "E2B mixed embed");
+		CHECK(b->run_layer_range_batched(0u, g_cfg.n_layers, mitems, 2u) == 0,
+		      "E2B mixed run_layer_range_batched");
+		std::vector<float> mlogits(2u * g_cfg.vocab_size);
+		CHECK(b->final_norm_and_lm_head(2u, false, mlogits.data()) == 0, "E2B mixed head");
+		std::vector<float> m0(mlogits.begin(), mlogits.begin() + g_cfg.vocab_size);
+		std::vector<float> m1(mlogits.begin() + g_cfg.vocab_size, mlogits.end());
+		CHECK(max_abs_diff(off_fresh, m0) < 1e-4f,
+		      "E2B mixed batch item0 (disable_lookup=true) matches solo opt_off");
+		CHECK(max_abs_diff(g_logits, m1) < 1e-4f,
+		      "E2B mixed batch item1 (disable_lookup=false) matches solo opt_on");
+		b->set_scope_context_batched(nullptr, nullptr, 0u);
+	}
 
 	/* Token-by-token decode + batched 2-slot decode parity. */
 	{

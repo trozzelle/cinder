@@ -715,14 +715,22 @@ uint64_t kv_pool_token_bytes(const ModelConfig &cfg, const EngineOptions &opts)
 {
 	if (cfg.uses_mla())
 		return kv_row_bytes(opts.kv_type_k, kv_cache_row_elems(cfg));
-	uint64_t worst = static_cast<uint64_t>(cfg.n_kv_heads) *
-	                 (kv_row_bytes(opts.kv_type_k, cfg.head_dim) +
-	                  kv_row_bytes(opts.kv_type_v, cfg.head_dim));
+	uint64_t worst = 0u;
 	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
-		if (cfg.layer_owns_kv(l))
+		if (layer_kind_has_kv(cfg.layer_kind(l)) && cfg.layer_owns_kv(l) &&
+		    !cfg.is_swa_layer(l))
 			worst = std::max(worst, kv_pool_token_bytes_for_layer(cfg, l, opts));
 	}
-	return worst;
+	if (worst > 0u)
+		return worst;
+	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+		if (layer_kind_has_kv(cfg.layer_kind(l)) && cfg.layer_owns_kv(l))
+			worst = std::max(worst, kv_pool_token_bytes_for_layer(cfg, l, opts));
+	}
+	if (worst > 0u)
+		return worst;
+	return static_cast<uint64_t>(cfg.n_kv_heads) * (kv_row_bytes(opts.kv_type_k, cfg.head_dim) +
+	                                                kv_row_bytes(opts.kv_type_v, cfg.head_dim));
 }
 
 /* The requested K / V cache types can store the model's cached rows (MLA caches K only). */
@@ -824,8 +832,8 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 
 	const LayerKind kind = cfg.layer_kind(layer);
 	if (layer_kind_has_kv(kind)) {
-		if (include_paged_kv && cfg.layer_owns_kv(layer)) {
-			/* Paged + quantized K + V block pool (MLA: one compressed latent row per token, K plane only) */
+		if (cfg.layer_owns_kv(layer)) {
+			/* Fixed bounded SWA ring is always resident; paged global KV pool is gated on include_paged_kv. */
 			const uint64_t tok_b = kv_pool_token_bytes_for_layer(cfg, layer, opts);
 			const uint32_t sw = cfg.layer_sliding_window(layer);
 			if (sw > 0u) {
@@ -834,7 +842,7 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 					(opts.prefill_chunk > 0u) ? opts.prefill_chunk : 512u);
 				bytes +=
 					slots * rblks * static_cast<uint64_t>(kKvBlockSize) * tok_b;
-			} else {
+			} else if (include_paged_kv) {
 				uint64_t num_blocks = KvBlockPool::default_pool_blocks(
 					static_cast<uint32_t>(slots), ctx_len, opts.kv_pool_tokens);
 				if (num_blocks == 0u) {
@@ -1123,7 +1131,8 @@ uint64_t count_paged_kv_layers(const ModelConfig &cfg, uint32_t layer_start, uin
 			/* Every visit of a table-addressed layer holds a K / V array over the pool's blocks. */
 			if (!inkling2_layer_uses_ring(cfg.inkling2, l))
 				n += inkling2_layer_visits(cfg.inkling2, l);
-		} else if (layer_kind_has_kv(cfg.layer_kind(l))) {
+		} else if (layer_kind_has_kv(cfg.layer_kind(l)) && cfg.layer_owns_kv(l) &&
+		           !cfg.is_swa_layer(l)) {
 			n++;
 		}
 	}
@@ -1405,20 +1414,36 @@ uint32_t clamp_kv_pool_to_buffer_limit(const ModelConfig &cfg,
 {
 	if (max_buffer_bytes == 0u)
 		return pool_tokens;
-	uint64_t k_bytes = cfg.uses_mla() ? kv_row_bytes(opts.kv_type_k, kv_cache_row_elems(cfg))
-	                                  : static_cast<uint64_t>(cfg.n_kv_heads) *
-	                                            kv_row_bytes(opts.kv_type_k, cfg.head_dim);
-	uint64_t v_bytes = cfg.uses_mla() ? 0u
-	                                  : static_cast<uint64_t>(cfg.n_kv_heads) *
-	                                            kv_row_bytes(opts.kv_type_v, cfg.head_dim);
+	uint64_t k_bytes =
+		cfg.uses_mla() ? kv_row_bytes(opts.kv_type_k, kv_cache_row_elems(cfg)) : 0u;
+	uint64_t v_bytes = 0u;
 	if (!cfg.uses_mla()) {
 		for (uint32_t l = 0u; l < cfg.n_layers; l++) {
-			if (!cfg.layer_owns_kv(l))
+			if (!layer_kind_has_kv(cfg.layer_kind(l)) || !cfg.layer_owns_kv(l) ||
+			    cfg.is_swa_layer(l))
 				continue;
 			const uint64_t nkvh = cfg.n_kv_heads_for_layer(l);
 			const uint32_t hd = cfg.head_dim_for_layer(l);
 			k_bytes = std::max(k_bytes, nkvh * kv_row_bytes(opts.kv_type_k, hd));
 			v_bytes = std::max(v_bytes, nkvh * kv_row_bytes(opts.kv_type_v, hd));
+		}
+		if (k_bytes == 0u && v_bytes == 0u) {
+			for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+				if (!layer_kind_has_kv(cfg.layer_kind(l)) || !cfg.layer_owns_kv(l))
+					continue;
+				const uint64_t nkvh = cfg.n_kv_heads_for_layer(l);
+				const uint32_t hd = cfg.head_dim_for_layer(l);
+				k_bytes =
+					std::max(k_bytes, nkvh * kv_row_bytes(opts.kv_type_k, hd));
+				v_bytes =
+					std::max(v_bytes, nkvh * kv_row_bytes(opts.kv_type_v, hd));
+			}
+		}
+		if (k_bytes == 0u && v_bytes == 0u) {
+			k_bytes = static_cast<uint64_t>(cfg.n_kv_heads) *
+			          kv_row_bytes(opts.kv_type_k, cfg.head_dim);
+			v_bytes = static_cast<uint64_t>(cfg.n_kv_heads) *
+			          kv_row_bytes(opts.kv_type_v, cfg.head_dim);
 		}
 	}
 	const uint64_t per_token = std::max<uint64_t>(1u, std::max(k_bytes, v_bytes));

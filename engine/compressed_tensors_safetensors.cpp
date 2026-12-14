@@ -1248,6 +1248,9 @@ int CompressedTensorsSafetensorsStore::build_plain_recipe(const std::string &raw
 		rec.view.ndims   = 2u;
 		rec.view.dims[0] = in_flat;
 		rec.view.dims[1] = rt.shape[0];
+	} else if (rt.shape.empty() && rt.nbytes > 0u) {
+		rec.view.ndims = 1u;
+		rec.view.dims[0] = 1u;
 	} else {
 		rec.view.ndims = static_cast<uint32_t>(std::min<size_t>(rt.shape.size(), 4u));
 		for (uint32_t i = 0u; i < rec.view.ndims; i++)
@@ -1453,7 +1456,8 @@ int CompressedTensorsSafetensorsStore::build_canonical_recipes(std::string *err)
 				cfg.has_qk_norm = true;
 			if (const TensorView *qv = find_tensor("blk." + std::to_string(l) + ".attn_q.weight")) {
 				const uint64_t q_out  = qv->dims[1];
-				const uint64_t base_q = static_cast<uint64_t>(cfg.n_heads) * cfg.head_dim;
+				const uint64_t base_q = static_cast<uint64_t>(cfg.n_heads) *
+				                        cfg.head_dim_for_layer(l);
 				if (q_out == base_q * 2u)
 					cfg.has_attn_output_gate = true;
 				else if (q_out == base_q)

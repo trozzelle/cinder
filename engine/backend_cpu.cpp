@@ -1000,9 +1000,9 @@ public:
 		    swa_rc != 0)
 			return swa_rc;
 
-		if (has_gemma4_ple_ && gemma4_ple_cur_.size() != static_cast<size_t>(n_tokens) *
-		                                                         layers_.size() *
-		                                                         cfg_.gemma4_ple_dim)
+		if (has_gemma4_ple_ && !scope_disable_lookup_slot() &&
+		    gemma4_ple_cur_.size() !=
+		            static_cast<size_t>(n_tokens) * layers_.size() * cfg_.gemma4_ple_dim)
 			return -EINVAL;
 
 		if (range_has_full_attn(layer_start, layer_end)) {
@@ -1096,10 +1096,19 @@ public:
 		if (hidden_.size() < static_cast<size_t>(n_items) * res_dim)
 			return -EINVAL;
 
-		if (has_gemma4_ple_ && gemma4_ple_cur_.size() != static_cast<size_t>(n_items) *
-		                                                         layers_.size() *
-		                                                         cfg_.gemma4_ple_dim)
-			return -EINVAL;
+		if (has_gemma4_ple_) {
+			bool any_ple = false;
+			for (uint32_t i = 0u; i < n_items; i++) {
+				if (!scope_disable_lookup_item(i)) {
+					any_ple = true;
+					break;
+				}
+			}
+			if (any_ple && gemma4_ple_cur_.size() != static_cast<size_t>(n_items) *
+			                                                 layers_.size() *
+			                                                 cfg_.gemma4_ple_dim)
+				return -EINVAL;
+		}
 
 		if (range_has_full_attn(layer_start, layer_end)) {
 			int erc = state_coord_.ensure_writable_batch_blocks(items, n_items);
@@ -2009,7 +2018,7 @@ public:
 				hidden_[i] += split_local_out_[i];
 		}
 		if (lw.has_gemma4_ple)
-			apply_gemma4_ple_layer(layer - layer_start_, lw, n_tokens);
+			apply_gemma4_ple_layer(layer - layer_start_, lw, n_tokens, split_batched_);
 		if (lw.layer_output_scale != 1.0f) {
 			const size_t total = static_cast<size_t>(n_tokens) * cfg_.residual_dim();
 			for (size_t i = 0u; i < total; i++)
@@ -2949,7 +2958,7 @@ private:
 		}
 
 		if (lw.has_gemma4_ple)
-			apply_gemma4_ple_layer(layer - layer_start_, lw, n_tokens);
+			apply_gemma4_ple_layer(layer - layer_start_, lw, n_tokens, batched);
 		if (lw.layer_output_scale != 1.0f) {
 			const size_t total = static_cast<size_t>(n_tokens) * cfg_.residual_dim();
 			for (size_t i = 0u; i < total; i++)
@@ -2973,23 +2982,19 @@ private:
 		const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(d));
 		const float inv_sqrt_2 = 1.0f / std::sqrt(2.0f);
 
-		WeightBundle emb_b = weight_bundle_from_tensor_view(gemma4_ple_host_embed_);
-		WeightBundle pt_b = weight_bundle_from_tensor_view(gemma4_ple_tok_embd_);
-		if (gemma4_ple_tok_embd_.ndims == 3u) {
-			/* Flatten [ple_dim, n_layers, vocab_ple] -> [n_layers * ple_dim, vocab_ple] for row gather. */
-			TensorView flat = gemma4_ple_tok_embd_;
-			flat.ndims = 2u;
-			flat.dims[0] = total_ple_cols;
-			flat.dims[1] = ple_vocab;
-			pt_b = weight_bundle_from_tensor_view(flat);
-		}
+		const bool is_3d_tok = (gemma4_ple_tok_embd_.ndims == 3u);
+		const WeightBundle emb_b = weight_bundle_from_tensor_view(gemma4_ple_host_embed_);
+		const WeightBundle pt_b =
+			is_3d_tok ? WeightBundle{}
+				  : weight_bundle_from_tensor_view(gemma4_ple_tok_embd_);
 
 		std::vector<float> inp_emb(static_cast<size_t>(n_tokens) * d, 0.0f);
-		std::vector<float> tok_row(static_cast<size_t>(total_ple_cols), 0.0f);
+		std::vector<float> tok_row(is_3d_tok ? 0u : static_cast<size_t>(total_ple_cols),
+		                           0.0f);
 		gemma4_ple_cur_.assign(static_cast<size_t>(n_tokens) * n_local * ple_d, 0.0f);
 
 		for (uint32_t t = 0u; t < n_tokens; t++) {
-			if (batched && scope_disable_lookup_item(t))
+			if (batched ? scope_disable_lookup_item(t) : scope_disable_lookup_slot())
 				continue;
 			const int32_t tid = token_ids[t];
 			if (tid < 0 || static_cast<uint64_t>(tid) >= cfg_.vocab_size)
@@ -3000,16 +3005,35 @@ private:
 				erow[j] *= emb_scale;
 
 			if (static_cast<uint64_t>(tid) < ple_vocab) {
-				dequant_weight_row(pt_b, static_cast<uint64_t>(tid), total_ple_cols,
-				                   tok_row.data());
-				for (uint32_t i = 0u; i < n_local; i++) {
-					const uint32_t gl = layer_start_ + i;
-					const float *src =
-						tok_row.data() + static_cast<size_t>(gl) * ple_d;
-					float *dst = gemma4_ple_cur_.data() +
-					             (static_cast<size_t>(t) * n_local + i) * ple_d;
-					for (uint32_t j = 0u; j < ple_d; j++)
-						dst[j] = src[j] * tok_ple_scale;
+				if (is_3d_tok) {
+					TensorView tok_2d = expert_slice_2d(
+						gemma4_ple_tok_embd_, static_cast<uint32_t>(tid));
+					if (tok_2d.ndims == 0u)
+						return -EINVAL;
+					const WeightBundle tok_b =
+						weight_bundle_from_tensor_view(tok_2d);
+					for (uint32_t i = 0u; i < n_local; i++) {
+						const uint32_t gl = layer_start_ + i;
+						float *dst = gemma4_ple_cur_.data() +
+						             (static_cast<size_t>(t) * n_local +
+						              i) * ple_d;
+						dequant_weight_row(tok_b, gl, ple_d, dst);
+						for (uint32_t j = 0u; j < ple_d; j++)
+							dst[j] *= tok_ple_scale;
+					}
+				} else {
+					dequant_weight_row(pt_b, static_cast<uint64_t>(tid),
+					                   total_ple_cols, tok_row.data());
+					for (uint32_t i = 0u; i < n_local; i++) {
+						const uint32_t gl = layer_start_ + i;
+						const float *src = tok_row.data() +
+						                   static_cast<size_t>(gl) * ple_d;
+						float *dst = gemma4_ple_cur_.data() +
+						             (static_cast<size_t>(t) * n_local +
+						              i) * ple_d;
+						for (uint32_t j = 0u; j < ple_d; j++)
+							dst[j] = src[j] * tok_ple_scale;
+					}
 				}
 			}
 		}
@@ -3019,7 +3043,8 @@ private:
 			matmul(inp_emb.data(), n_tokens, gemma4_ple_model_proj_layers_[i], nullptr,
 			       proj_out.data());
 			for (uint32_t t = 0u; t < n_tokens; t++) {
-				if (batched && scope_disable_lookup_item(t))
+				if (batched ? scope_disable_lookup_item(t)
+				            : scope_disable_lookup_slot())
 					continue;
 				float *pr = proj_out.data() + static_cast<size_t>(t) * ple_d;
 				for (uint32_t j = 0u; j < ple_d; j++)
@@ -3035,8 +3060,23 @@ private:
 		return 0;
 	}
 
-	void apply_gemma4_ple_layer(size_t local_idx, const CpuLayerWeights &lw, uint32_t n_tokens)
+	void apply_gemma4_ple_layer(size_t local_idx, const CpuLayerWeights &lw, uint32_t n_tokens,
+	                            bool batched)
 	{
+		if (!batched && scope_disable_lookup_slot())
+			return;
+		bool any_enabled = !batched;
+		if (batched) {
+			for (uint32_t t = 0u; t < n_tokens; t++) {
+				if (!scope_disable_lookup_item(t)) {
+					any_enabled = true;
+					break;
+				}
+			}
+		}
+		if (!any_enabled)
+			return;
+
 		const uint32_t d = cfg_.d_model;
 		const uint32_t ple_d = cfg_.gemma4_ple_dim;
 		const size_t n_local = layers_.size();
@@ -3044,6 +3084,10 @@ private:
 		matmul(hidden_.data(), n_tokens, lw.gemma4_ple_inp_gate, nullptr, gate.data());
 		for (uint32_t t = 0u; t < n_tokens; t++) {
 			float *gt = gate.data() + static_cast<size_t>(t) * ple_d;
+			if (batched && scope_disable_lookup_item(t)) {
+				std::memset(gt, 0, static_cast<size_t>(ple_d) * sizeof(float));
+				continue;
+			}
 			const float *pt = gemma4_ple_cur_.data() +
 			                  (static_cast<size_t>(t) * n_local + local_idx) * ple_d;
 			for (uint32_t j = 0u; j < ple_d; j++)
@@ -3053,8 +3097,14 @@ private:
 		matmul(gate.data(), n_tokens, lw.gemma4_ple_proj, nullptr, proj.data());
 		rmsnorm_rows(proj.data(), lw.gemma4_ple_post_norm_w.data(), proj.data(), n_tokens,
 		             d, cfg_.rms_eps);
-		for (size_t i = 0u; i < proj.size(); i++)
-			hidden_[i] += proj[i];
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			if (batched && scope_disable_lookup_item(t))
+				continue;
+			float *hdst = hidden_.data() + static_cast<size_t>(t) * d;
+			const float *psrc = proj.data() + static_cast<size_t>(t) * d;
+			for (uint32_t j = 0u; j < d; j++)
+				hdst[j] += psrc[j];
+		}
 	}
 
 	int validate_split_moe_shared(macrdna_metal_buf_t *shared,

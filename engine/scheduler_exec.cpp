@@ -5360,7 +5360,11 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 			ple_toks[n_ple]  = toks[i];
 			n_ple++;
 		}
-		return (n_ple > 0u) ? be->set_ple_tokens_batched(ple_items, ple_toks, n_ple) : 0;
+		if (n_ple == 0u)
+			return 0;
+		if (eng_.cfg_.has_gemma4_ple())
+			return be->set_ple_tokens_batched(items, toks, B);
+		return be->set_ple_tokens_batched(ple_items, ple_toks, n_ple);
 	};
 
 	switch (eng_.opts_.mode) {

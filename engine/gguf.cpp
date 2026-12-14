@@ -606,7 +606,9 @@ bool is_model_tensor_name(const std::string &name, uint32_t total_blocks)
 	    name == "output_hc_norm.weight" || name == "output_hc_down.weight" ||
 	    name == "output_hc_up.weight" || name == "hc_head_norm.weight" ||
 	    name == "hc_head_down.weight" || name == "hc_head_up.weight" ||
-	    name == "per_layer_token_embd.weight" || name == "per_layer_tok_embd.weight")
+	    name == "per_layer_token_embd.weight" || name == "per_layer_tok_embd.weight" ||
+	    name == "per_layer_model_proj.weight" || name == "per_layer_proj_norm.weight" ||
+	    name == "rope_freqs.weight")
 		return true;
 
 	if (name.rfind("blk.", 0) == 0) {
@@ -2073,7 +2075,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	}
 
 	/* Per-Layer N-Gram Hash Embeddings (qwen4exp PLE) */
-	if (get_u32_array(p + "ple.layers", out.ple_layers) && !out.ple_layers.empty()) {
+	if (out.arch != ArchKind::Gemma4 && get_u32_array(p + "ple.layers", out.ple_layers) &&
+	    !out.ple_layers.empty()) {
 		get_u32(p + "ple.ngram_size", out.ple_ngram_size);
 		get_u32(p + "ple.heads_per_ngram", out.ple_heads_per_ngram);
 		constexpr uint32_t kMaxPleNgram = 64u;
