@@ -6208,7 +6208,7 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 					img.sha256, geom,
 					[&](PreprocessedImage &pre, std::string *e) {
 						return vision_preprocess_image(vision_cfg_, img,
-						                               detail, pre, e);
+					                                       detail, pre, e);
 					},
 					out);
 				if (rc != 0)
@@ -6289,7 +6289,7 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 					cache_sha, geom,
 					[&](PreprocessedImage &pre, std::string *e) {
 						return vision_preprocess_video(vision_cfg_, vid,
-						                               detail, pre, e);
+					                                       detail, pre, e);
 					},
 					out);
 				if (rc != 0)

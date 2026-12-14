@@ -196,7 +196,7 @@ bool create_qwen3_vl_synth_dir(const fs::path &dir)
 		const std::string_view sv(added[i]);
 		a["special"] =
 			(sv == "<|im_start|>" || sv == "<|im_end|>" || sv == "<|vision_start|>" ||
-			 sv == "<|image_pad|>" || sv == "<|video_pad|>" || sv == "<|vision_end|>");
+		         sv == "<|image_pad|>" || sv == "<|video_pad|>" || sv == "<|vision_end|>");
 		add_arr.push_back(std::move(a));
 	}
 	JsonValue m = JsonValue::make_object();
