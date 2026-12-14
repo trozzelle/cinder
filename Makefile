@@ -75,6 +75,7 @@ ENGINE_METAL_KERNEL_SRCS := \
 	engine/kernels/glm5_ops.metal \
 	engine/kernels/encoder_ops.metal \
 	engine/kernels/vision_ops.metal \
+	engine/kernels/whisper_ops.metal \
 	engine/kernels/metal_ops.metal
 # Companion Metal 4 (-std=metal4.0) library: MetalPerformancePrimitives matmul2d kernels.
 # metal4_quant_<fmt>.metal re-use their own quant_<fmt>.metal tile loaders, so those are
@@ -158,6 +159,7 @@ ENGINE_VISION_OBJS := \
 	$(ENGINE_OBJ_DIR)/vision_embed_cache.o \
 	$(ENGINE_OBJ_DIR)/vision_metal.o
 ENGINE_VIDEO_LDFLAGS := -framework AVFoundation -framework CoreMedia -framework CoreVideo
+ENGINE_AUDIO_LDFLAGS := $(ENGINE_VIDEO_LDFLAGS) -framework AudioToolbox -framework Foundation
 ENGINE_IMAGE_LDFLAGS := -framework ImageIO -framework CoreGraphics $(ENGINE_VIDEO_LDFLAGS)
 ENGINE_VISION_LDFLAGS := $(ENGINE_IMAGE_LDFLAGS) -framework Foundation -framework Metal
 ENGINE_WHISPER_CPU_OBJS := \
@@ -427,6 +429,14 @@ $(ASAN_OBJ_DIR)/engine_vision_video.o: engine/vision_video.mm engine/vision_vide
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
 
+$(ASAN_OBJ_DIR)/engine_audio_decode.o: engine/audio_decode.mm engine/audio_decode.h engine/audio_config.h | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/test_mm_test_engine_audio_decode.o: tests/test_engine_audio_decode.mm engine/audio_decode.h engine/audio_config.h | check-macrdna-sdk
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
+
 $(ASAN_OBJ_DIR)/test_mm_test_engine_video_decode.o: tests/test_engine_video_decode.mm engine/vision_video.h engine/vision_image.h | check-macrdna-sdk
 	@mkdir -p $(ASAN_OBJ_DIR)
 	$(CXX) -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -c $< -o $@
@@ -517,6 +527,10 @@ $(ASAN_DIR)/test_engine_encoder: $(ASAN_OBJ_DIR)/test_cpp_test_engine_encoder.o 
 $(ASAN_DIR)/test_engine_vision_cpu: $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_cpu.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_vision_image.o $(ASAN_OBJ_DIR)/engine_vision_cpu.o $(ASAN_OBJ_DIR)/engine_vision_embed_cache.o | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_cpu.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_prefix_disk_store.o $(ASAN_OBJ_DIR)/engine_vision_image.o $(ASAN_OBJ_DIR)/engine_vision_cpu.o $(ASAN_OBJ_DIR)/engine_vision_embed_cache.o $(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -lpthread -o $@
+
+$(ASAN_DIR)/test_engine_audio_decode: $(ASAN_OBJ_DIR)/test_mm_test_engine_audio_decode.o $(ASAN_OBJ_DIR)/engine_audio_decode.o | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_audio_decode.o $(ASAN_OBJ_DIR)/engine_audio_decode.o $(ENGINE_AUDIO_LDFLAGS) -lpthread -o $@
 
 $(ASAN_DIR)/test_engine_whisper_cpu: $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_cpu.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
@@ -712,6 +726,10 @@ $(ASAN_DIR)/test_engine_vision_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_visio
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 
+$(ASAN_DIR)/test_engine_whisper_metal: $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_whisper_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_whisper_metal.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_ENGINE_WHISPER_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_mm_whisper_metal.o $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lz -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_engine_gemma_metal: $(ASAN_OBJ_DIR)/test_mm_test_engine_gemma_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_gemma_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
@@ -807,6 +825,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_vision_hip \
 	$(ASAN_DIR)/test_engine_vision_server \
 	$(ASAN_DIR)/test_engine_video_server \
+	$(ASAN_DIR)/test_engine_audio_decode \
 	$(ASAN_DIR)/test_engine_whisper_cpu \
 	$(ASAN_DIR)/test_engine_whisper_hip \
 	$(ASAN_DIR)/test_engine_gemma \
@@ -872,7 +891,8 @@ ASAN_METAL_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_scope_metal \
 	$(ASAN_DIR)/test_engine_scope_steer_metal \
 	$(ASAN_DIR)/test_prefix_cache_metal \
-	$(ASAN_DIR)/test_engine_vision_metal
+	$(ASAN_DIR)/test_engine_vision_metal \
+	$(ASAN_DIR)/test_engine_whisper_metal
 
 ASAN_TEST_BINS := $(ASAN_CPU_TEST_BINS) $(ASAN_METAL_TEST_BINS)
 
@@ -947,6 +967,7 @@ test-asan: test-asan-cpu
 	./$(ASAN_DIR)/test_engine_swa_metal
 	./$(ASAN_DIR)/test_engine_encoder_metal
 	./$(ASAN_DIR)/test_engine_vision_metal
+	./$(ASAN_DIR)/test_engine_whisper_metal
 	./$(ASAN_DIR)/test_engine_gemma_metal
 	./$(ASAN_DIR)/test_engine_phi4_metal
 	./$(ASAN_DIR)/test_engine_gptoss_metal
@@ -1087,9 +1108,17 @@ test-engine-vision-cpu: build/test_engine_vision_cpu
 test-engine-video-core: build/test_engine_video_core
 	./build/test_engine_video_core
 
+.PHONY: test-engine-audio-decode
+test-engine-audio-decode: build/test_engine_audio_decode
+	./build/test_engine_audio_decode
+
 .PHONY: test-engine-whisper-cpu
 test-engine-whisper-cpu: build/test_engine_whisper_cpu
 	./build/test_engine_whisper_cpu
+
+.PHONY: test-engine-whisper-metal
+test-engine-whisper-metal: build/test_engine_whisper_metal
+	./build/test_engine_whisper_metal
 .PHONY: test-engine-whisper-hip
 test-engine-whisper-hip: build/test_engine_whisper_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_whisper_hip
@@ -1388,6 +1417,14 @@ $(ENGINE_OBJ_DIR)/whisper_cpu.o: engine/whisper_cpu.cpp engine/whisper_backend.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
+$(ENGINE_OBJ_DIR)/audio_decode.o: engine/audio_decode.mm engine/audio_decode.h engine/audio_config.h | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) -ObjC++ -fno-objc-arc $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/whisper_metal.o: engine/whisper_metal.mm engine/whisper_backend.h engine/audio_config.h engine/artifact_paths.h $(ENGINE_METAL_EMBED) | check-macrdna-sdk
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
 $(ENGINE_OBJ_DIR)/whisper_hip.o: engine/whisper_hip.cpp engine/whisper_backend.h engine/audio_config.h engine/model_store.h engine/artifact_paths.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
@@ -1573,11 +1610,24 @@ build/test_engine_video_core: tests/test_engine_video_core.cpp $(ENGINE_STORE_OB
 		$(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -lpthread -o $@
 	@echo "Built $@"
 
+build/test_engine_audio_decode: tests/test_engine_audio_decode.mm $(ENGINE_OBJ_DIR)/audio_decode.o | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) -ObjC++ -fno-objc-arc $(ENGINE_CXXFLAGS) tests/test_engine_audio_decode.mm $(ENGINE_OBJ_DIR)/audio_decode.o \
+		$(ENGINE_AUDIO_LDFLAGS) -lpthread -o $@
+	@echo "Built $@"
+
 build/test_engine_whisper_cpu: tests/test_engine_whisper_cpu.cpp $(ENGINE_STORE_OBJS) $(ENGINE_WHISPER_CPU_OBJS) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_whisper_cpu.cpp $(filter %.o,$^) \
 		$(MACRDNA_METAL_LDFLAGS) -lz -lpthread -o $@
 	@echo "Built $@"
+
+build/test_engine_whisper_metal: tests/test_engine_whisper_metal.cpp $(ENGINE_STORE_OBJS) $(ENGINE_WHISPER_CPU_OBJS) $(ENGINE_OBJ_DIR)/whisper_metal.o $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_whisper_metal.cpp $(filter %.o,$^) \
+		$(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -lz -lpthread -ldl -o $@
+	@echo "Built $@"
+
 build/test_engine_whisper_hip: tests/test_engine_whisper_hip.cpp tests/mock_hip.h engine/whisper_backend.h $(ENGINE_STORE_OBJS) $(ENGINE_WHISPER_CPU_OBJS) $(ENGINE_OBJ_DIR)/whisper_hip.o | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_whisper_hip.cpp $(filter %.o,$^) \
