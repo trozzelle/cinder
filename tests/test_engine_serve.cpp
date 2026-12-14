@@ -5639,8 +5639,12 @@ void test_embedding_telemetry_single_slot(const fs::path &tmp_root)
 			work();
 			finished.store(true, std::memory_order_release);
 		});
-		for (bool use_status = false; !finished.load(std::memory_order_acquire); use_status = !use_status)
+		for (bool use_status = false; !finished.load(std::memory_order_acquire);
+		     use_status = !use_status) {
 			snaps.push_back(sample(use_status));
+			/* Pace polling so parallel loopback tests do not exhaust macOS ephemeral ports. */
+			usleep(2000);
+		}
 		runner.join();
 		return snaps;
 	};
@@ -9278,13 +9282,34 @@ void test_serve_tokenize_and_models(const fs::path &tmp_root)
 int main(int argc, char **argv)
 {
 	bool cpu_only = false;
+	std::string suite = "all";
 	for (int i = 1; i < argc; i++) {
-		if (std::strcmp(argv[i], "--cpu-only") == 0)
+		if (std::strcmp(argv[i], "--cpu-only") == 0) {
 			cpu_only = true;
+		} else if (std::strncmp(argv[i], "--suite=", 8) == 0) {
+			suite = argv[i] + 8;
+		} else if (std::strcmp(argv[i], "--suite") == 0 && i + 1 < argc) {
+			suite = argv[++i];
+		} else {
+			std::fprintf(stderr, "FAIL: unknown argument '%s'\n", argv[i]);
+			return 1;
+		}
 	}
+	if (suite != "all" && suite != "core" && suite != "inkling-embed" && suite != "adapters") {
+		std::fprintf(
+			stderr,
+			"FAIL: unknown --suite '%s' (expected all|core|inkling-embed|adapters)\n",
+			suite.c_str());
+		return 1;
+	}
+	const bool run_core = (suite == "all" || suite == "core");
+	const bool run_inkling_embed = (suite == "all" || suite == "inkling-embed");
+	const bool run_adapters = (suite == "all" || suite == "adapters");
 
-	test_json();
-	test_reasoning_and_stop_filters();
+	if (run_core) {
+		test_json();
+		test_reasoning_and_stop_filters();
+	}
 
 	fs::path tmp_dir = fs::temp_directory_path() / ("cinder_serve_test_" + std::to_string(getpid()));
 	fs::remove_all(tmp_dir);
@@ -9302,64 +9327,75 @@ int main(int argc, char **argv)
 	const fs::path scope_dir = tmp_dir / "scope";
 	fs::create_directories(scope_dir);
 	::setenv("CINDER_SCOPE_DIR", scope_dir.c_str(), 1);
-	test_default_model_alias(tmp_dir);
 	fs::path q35_dir = tmp_dir / "q35";
 	create_tiny_qwen35_dir(q35_dir);
 	fs::path q3_json_dir = tmp_dir / "q3_json";
-	create_tiny_qwen3_dir(q3_json_dir, false, /*json_vocab=*/true);
 	fs::path q35_json_dir = tmp_dir / "q35_json";
-	create_tiny_qwen35_dir(q35_json_dir, /*json_vocab=*/true);
+	if (run_core || run_adapters) {
+		create_tiny_qwen3_dir(q3_json_dir, false, /*json_vocab=*/true);
+		create_tiny_qwen35_dir(q35_json_dir, /*json_vocab=*/true);
+	}
 
-	test_stop_filter_with_eos(tmp_dir);
-	test_hybrid_prefix_cache_parity(q35_dir, cpu_only);
-	test_prefix_cache_extended(tmp_dir, q35_dir, cpu_only);
-	test_loopback_http_server(q35_dir);
-	test_utf8_streaming_no_stop(tmp_dir);
-	test_loopback_concurrent_batch_sse(q35_dir, cpu_only);
-	test_batched_backpressure_and_queued_cancel(q35_dir);
-	test_batched_stop_under_active_load(q35_dir);
-	test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/true);
-	test_cpx_recurrent_namespace_isolation_and_validation(tmp_dir, q3_json_dir, q35_dir);
-	test_serve_single_slot_kv_pool_cap_and_cleanup(q35_dir, /*cpu_only=*/true);
-	test_serve_structured_outputs(q3_json_dir);
-	test_serve_tool_calls(q3_json_dir, q35_json_dir);
-	test_serve_inkling2_tool_calls(tmp_dir);
-	test_constrained_requests_use_speculation(tmp_dir);
-	test_sampling_penalties_unit();
-	test_sampling_validation_unit();
-	test_sampling_logprob_unit();
-	test_sampling_engine_parity(q35_dir, cpu_only);
-	test_sampling_logprobs_with_stop_sequences(q35_json_dir);
-	test_sampling_exact_in_every_mode(tmp_dir, q35_dir);
-	test_sampling_engine_admission(q35_dir);
-	test_sampling_survives_preemption(q35_dir);
-	test_serve_sampling_http(q35_dir);
-	test_embed_sequence_engine(q35_dir, tmp_dir, cpu_only);
-	test_embed_sequence_inkling2(tmp_dir, cpu_only);
-	test_serve_embeddings(q35_dir, cpu_only);
-	test_embedding_telemetry_single_slot(tmp_dir);
-	test_anthropic_request_translation();
-	test_anthropic_message_builder();
-	test_serve_anthropic_scripted(tmp_dir);
-	test_serve_anthropic_scripted_tools(tmp_dir);
-	test_serve_anthropic_grammar(q3_json_dir, q35_json_dir);
-	test_responses_request_translation();
-	test_responses_builder();
-	test_serve_responses_scripted(tmp_dir);
-	test_serve_responses_scripted_tools(tmp_dir);
-	test_serve_responses_grammar(q3_json_dir, q35_json_dir);
-	test_serve_adapters_utf8(tmp_dir);
-	test_serve_adapters_limits(q35_dir);
-	test_serve_adapters_http_framing(q35_dir);
-	test_serve_adapters_backpressure_and_disconnect(q3_json_dir);
-	test_anthropic_2a_translation();
-	test_responses_2a_translation();
-	test_serve_thinking_budget_and_samplers(tmp_dir);
-	test_serve_cache_control_and_count_tokens(tmp_dir);
-	test_serve_keepalive_and_progress(q3_json_dir);
-	test_serve_tokenize_and_models(tmp_dir);
+	if (run_core) {
+		test_default_model_alias(tmp_dir);
+		test_stop_filter_with_eos(tmp_dir);
+		test_hybrid_prefix_cache_parity(q35_dir, cpu_only);
+		test_prefix_cache_extended(tmp_dir, q35_dir, cpu_only);
+		test_loopback_http_server(q35_dir);
+		test_utf8_streaming_no_stop(tmp_dir);
+		test_loopback_concurrent_batch_sse(q35_dir, cpu_only);
+		test_batched_backpressure_and_queued_cancel(q35_dir);
+		test_batched_stop_under_active_load(q35_dir);
+		test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/true);
+		test_cpx_recurrent_namespace_isolation_and_validation(tmp_dir, q3_json_dir,
+		                                                      q35_dir);
+		test_serve_single_slot_kv_pool_cap_and_cleanup(q35_dir, /*cpu_only=*/true);
+		test_serve_structured_outputs(q3_json_dir);
+		test_serve_tool_calls(q3_json_dir, q35_json_dir);
+		test_constrained_requests_use_speculation(tmp_dir);
+		test_sampling_penalties_unit();
+		test_sampling_validation_unit();
+		test_sampling_logprob_unit();
+		test_sampling_engine_parity(q35_dir, cpu_only);
+		test_sampling_logprobs_with_stop_sequences(q35_json_dir);
+		test_sampling_exact_in_every_mode(tmp_dir, q35_dir);
+		test_sampling_engine_admission(q35_dir);
+		test_sampling_survives_preemption(q35_dir);
+		test_serve_sampling_http(q35_dir);
+	}
+	if (run_inkling_embed) {
+		test_serve_inkling2_tool_calls(tmp_dir);
+		test_embed_sequence_engine(q35_dir, tmp_dir, cpu_only);
+		test_embed_sequence_inkling2(tmp_dir, cpu_only);
+		test_serve_embeddings(q35_dir, cpu_only);
+		test_embedding_telemetry_single_slot(tmp_dir);
+	}
+	if (run_adapters) {
+		test_anthropic_request_translation();
+		test_anthropic_message_builder();
+		test_serve_anthropic_scripted(tmp_dir);
+		test_serve_anthropic_scripted_tools(tmp_dir);
+		test_serve_anthropic_grammar(q3_json_dir, q35_json_dir);
+		test_responses_request_translation();
+		test_responses_builder();
+		test_serve_responses_scripted(tmp_dir);
+		test_serve_responses_scripted_tools(tmp_dir);
+		test_serve_responses_grammar(q3_json_dir, q35_json_dir);
+		test_serve_adapters_utf8(tmp_dir);
+		test_serve_adapters_limits(q35_dir);
+		test_serve_adapters_http_framing(q35_dir);
+		test_serve_adapters_backpressure_and_disconnect(q3_json_dir);
+		test_anthropic_2a_translation();
+		test_responses_2a_translation();
+		test_serve_thinking_budget_and_samplers(tmp_dir);
+		test_serve_cache_control_and_count_tokens(tmp_dir);
+		test_serve_keepalive_and_progress(q3_json_dir);
+		test_serve_tokenize_and_models(tmp_dir);
+	}
 	/* Explicit --cors-origin policy: allowlist, wildcard, invalid rejection, and /scope isolation */
 	[&]() {
+		if (!run_adapters)
+			return;
 		ServerOptions bad_opts = constrained_server_opts(q35_dir, "cors-bad");
 		bad_opts.cors_origin   = "not-a-valid-origin";
 		CinderServer bad_srv;
@@ -9432,6 +9468,8 @@ int main(int argc, char **argv)
 	}();
 	/* Optional API key authentication (--api-key / $CINDER_API_KEY) */
 	[&]() {
+		if (!run_adapters)
+			return;
 		ServerOptions bad_key_opts = constrained_server_opts(q35_dir, "auth-bad");
 		bad_key_opts.api_key       = "bad key\r\n";
 		CinderServer bad_srv;
@@ -9551,15 +9589,17 @@ int main(int argc, char **argv)
 		srv.stop();
 		std::printf("[PASS] serve_api_key_auth\n");
 	}();
-	test_serve_chat_template_and_tool_parser(tmp_dir, q3_json_dir);
-	if (!cpu_only) {
+	if (run_adapters)
+		test_serve_chat_template_and_tool_parser(tmp_dir, q3_json_dir);
+	if (run_core && !cpu_only) {
 		test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/false);
 		test_serve_single_slot_kv_pool_cap_and_cleanup(q35_dir, /*cpu_only=*/false);
 	}
 	if (g_fails != 0) {
-		std::fprintf(stderr, "test_engine_serve: %d FAILURES\n", g_fails);
+		std::fprintf(stderr, "test_engine_serve (%s): %d FAILURES\n", suite.c_str(),
+		             g_fails);
 		return 1;
 	}
-	std::printf("test_engine_serve: ALL TESTS PASSED\n");
+	std::printf("test_engine_serve (%s): ALL TESTS PASSED\n", suite.c_str());
 	return 0;
 }

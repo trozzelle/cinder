@@ -3295,12 +3295,19 @@ static void check_first_choice_distribution(const std::string &label, const Engi
 		    runs, p_a, temp, static_cast<unsigned long long>(drafted));
 }
 
-static void test_constrained_speculative_parity()
+enum class SpecSuite { All, External, Mtp };
+
+static void test_constrained_speculative_parity(SpecSuite which = SpecSuite::All)
 {
-	ScopedFile target_sf(write_synthetic_qwen35(GgmlType::Q4_K, 777u, false, true));
+	const bool run_ext = (which == SpecSuite::All || which == SpecSuite::External);
+	const bool run_mtp = (which == SpecSuite::All || which == SpecSuite::Mtp);
+	ScopedFile target_sf(run_ext ? write_synthetic_qwen35(GgmlType::Q4_K, 777u, false, true)
+	                             : std::string());
 	/* Head-flipped drafter: proposes the least likely legal token wherever the grammar leaves a choice. */
-	ScopedFile flipped_sf(write_synthetic_qwen35(GgmlType::Q4_K, 777u, true, true));
-	ScopedFile mtp_sf(write_synthetic_qwen35moe(1337u, false, false, true));
+	ScopedFile flipped_sf(run_ext ? write_synthetic_qwen35(GgmlType::Q4_K, 777u, true, true)
+	                              : std::string());
+	ScopedFile mtp_sf(run_mtp ? write_synthetic_qwen35moe(1337u, false, false, true)
+	                          : std::string());
 	const std::vector<int32_t> prompt = {3, 17, 29, 8, 52, 11, 44};
 	const GpuChoice peer_gpu = g_cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
 	const auto rich = schema_grammar_or_fail(kRichSchema);
@@ -3313,15 +3320,21 @@ static void test_constrained_speculative_parity()
 		bool               drafter_is_target;
 		bool               eos_mid_window; /* exact drafter: the EOS must fall inside a draft window, not end it */
 		int                choice_runs;    /* samples of the free-choice distribution check */
+		bool enabled;
 	};
 	const Config configs[] = {
-		{"external exact drafter", &target_sf.path, &target_sf.path, 3u, true, false, 0},
-		{"external exact drafter, EOS inside a window", &target_sf.path, &target_sf.path, 5u, true, true, 0},
-		{"external perturbed drafter", &target_sf.path, &flipped_sf.path, 4u, false, false, 400},
-		{"native MTP", &mtp_sf.path, nullptr, 3u, false, false, 150},
+		{"external exact drafter", &target_sf.path, &target_sf.path, 3u, true, false, 0,
+	         run_ext},
+		{"external exact drafter, EOS inside a window", &target_sf.path, &target_sf.path,
+	         5u, true, true, 0, run_ext},
+		{"external perturbed drafter", &target_sf.path, &flipped_sf.path, 4u, false, false,
+	         400, run_ext},
+		{"native MTP", &mtp_sf.path, nullptr, 3u, false, false, 150, run_mtp},
 	};
 
 	for (const Config &c : configs) {
+		if (!c.enabled)
+			continue;
 		EngineOptions base;
 		base.model_path         = *c.model;
 		base.context_len        = 128;
@@ -3763,26 +3776,51 @@ int main(int argc, char **argv)
 {
 	g_try_hip = env_enabled("CINDER_TEST_HIP");
 	g_require_hip = env_enabled("CINDER_REQUIRE_HIP");
+	std::string suite = "all";
 	for (int i = 1; i < argc; i++) {
-		if (std::strcmp(argv[i], "--cpu-only") == 0)
+		if (std::strcmp(argv[i], "--cpu-only") == 0) {
 			g_cpu_only = true;
-		else if (std::strcmp(argv[i], "--hip") == 0)
+		} else if (std::strcmp(argv[i], "--hip") == 0) {
 			g_try_hip = true;
+		} else if (std::strncmp(argv[i], "--suite=", 8) == 0) {
+			suite = argv[i] + 8;
+		} else if (std::strcmp(argv[i], "--suite") == 0 && i + 1 < argc) {
+			suite = argv[++i];
+		} else {
+			std::fprintf(stderr, "FAIL: unknown argument '%s'\n", argv[i]);
+			return 1;
+		}
 	}
+	if (suite != "all" && suite != "core" && suite != "spec-ext" && suite != "spec-mtp") {
+		std::fprintf(stderr,
+		             "FAIL: unknown --suite '%s' (expected all|core|spec-ext|spec-mtp)\n",
+		             suite.c_str());
+		return 1;
+	}
+	const bool run_core = (suite == "all" || suite == "core");
 	try {
-		test_qwen3_all_quants();
-		test_llama_and_qwen2_arches();
-		test_qwen35_hybrid_all_modes();
-		test_hardening_and_telemetry();
-		test_qwen35moe_all_modes();
-		test_constrained_speculative_parity();
-		test_qwen4exp_all_modes();
-		test_auto_placement_and_invalidation();
-		test_swa_rope_mistral_and_qwen3moe_parity();
+		if (run_core) {
+			test_qwen3_all_quants();
+			test_llama_and_qwen2_arches();
+			test_qwen35_hybrid_all_modes();
+			test_hardening_and_telemetry();
+			test_qwen35moe_all_modes();
+		}
+		if (suite == "all")
+			test_constrained_speculative_parity(SpecSuite::All);
+		else if (suite == "spec-ext")
+			test_constrained_speculative_parity(SpecSuite::External);
+		else if (suite == "spec-mtp")
+			test_constrained_speculative_parity(SpecSuite::Mtp);
+		if (run_core) {
+			test_qwen4exp_all_modes();
+			test_auto_placement_and_invalidation();
+			test_swa_rope_mistral_and_qwen3moe_parity();
+		}
 	} catch (const std::exception &e) {
 		std::fprintf(stderr, "FAIL: %s\n", e.what());
 		return 1;
 	}
-	std::printf("test_engine_parity: ALL TESTS PASSED\n");
+	std::printf("test_engine_parity (%s): ALL TESTS PASSED\n", suite.c_str());
 	return 0;
 }

@@ -50,7 +50,9 @@ MACNV_PREFIX ?= $(shell \
 MACNV_NVCC := $(MACNV_PREFIX)/bin/macnv-nvcc
 MACNV_STAT := $(MACNV_PREFIX)/bin/macnv-stat
 
-CINDER_MOD_CFLAGS := $(MACOS_MIN_FLAG) -std=gnu11 -Wall -Wextra -Werror -O2 -g -Isrc
+DEBUG_FLAGS ?= -g
+ASAN_DEBUG_FLAGS ?= -g
+CINDER_MOD_CFLAGS := $(MACOS_MIN_FLAG) -std=gnu11 -Wall -Wextra -Werror -O2 $(DEBUG_FLAGS) -Isrc
 
 # cinder-infer (Stage 2b.1 dual-GPU GGUF inference engine)
 ENGINE_OBJ_DIR := build/engine/obj
@@ -120,7 +122,7 @@ ENGINE_HIP_KERNEL_SRCS := \
 	engine/kernels/encoder_ops.hip \
 	engine/kernels/lora_ops.hip \
 	engine/kernels/r9700_ops.hip
-ENGINE_CXXFLAGS := $(MACOS_MIN_FLAG) -std=c++20 -O2 -g -Wall -Wextra -Werror -Isrc -Iengine $(MACRDNA_METAL_CFLAGS)
+ENGINE_CXXFLAGS := $(MACOS_MIN_FLAG) -std=c++20 -O2 $(DEBUG_FLAGS) -Wall -Wextra -Werror -Isrc -Iengine $(MACRDNA_METAL_CFLAGS)
 ENGINE_DEPFLAGS := -MMD -MP
 ENGINE_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ENGINE_CXXFLAGS) -Ibuild/engine
 ENGINE_STORE_OBJS := \
@@ -251,7 +253,7 @@ $(strip $(call _cinder_validate_token,CINDER_BUILD_ID))
 CINDER_VERSION_FLAG := -DCINDER_VERSION_STRING=\"$(CINDER_VERSION)\" -DCINDER_BUILD_ID=\"$(CINDER_BUILD_ID)\"
 CINDER_VERSION_STAMP := build/cli/version.stamp
 CLI_OBJ_DIR := build/cli/obj
-CLI_CXXFLAGS := $(MACOS_MIN_FLAG) -std=c++20 -O2 -g -Wall -Wextra -Werror -Isrc -Iengine
+CLI_CXXFLAGS := $(MACOS_MIN_FLAG) -std=c++20 -O2 $(DEBUG_FLAGS) -Wall -Wextra -Werror -Isrc -Iengine
 CLI_CORE_OBJS := \
 	$(CLI_OBJ_DIR)/cinder_paths.o \
 	$(CLI_OBJ_DIR)/cinder_daemon_check.o \
@@ -306,7 +308,7 @@ check-format-seams:
 	bash scripts/check-format-seams.sh --self-test
 ASAN_DIR         ?= build/asan
 ASAN_OBJ_DIR     := $(ASAN_DIR)/obj
-ASAN_SAN_FLAGS   ?= -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+ASAN_SAN_FLAGS   ?= -O1 $(ASAN_DEBUG_FLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer
 ASAN_SAN_LDFLAGS ?= -fsanitize=address,undefined
 ASAN_CXXFLAGS    := $(MACOS_MIN_FLAG) -std=c++20 -Wall -Wextra -Werror $(ASAN_SAN_FLAGS) -Isrc -Iengine -MMD -MP $(MACRDNA_METAL_CFLAGS)
 ASAN_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -Ibuild/engine
@@ -958,25 +960,57 @@ ASAN_METAL_TEST_BINS := \
 
 ASAN_TEST_BINS := $(ASAN_CPU_TEST_BINS) $(ASAN_METAL_TEST_BINS)
 
+# Shard the two largest CPU ASAN test binaries across parallel Make targets so
+# multi-core test runs saturate all cores without a long single-core tail.
+ASAN_CPU_SHARDED_BINS := test_engine_parity test_engine_serve
+ASAN_CPU_SHARD_NAMES := \
+	test_engine_parity-spec-ext \
+	test_engine_parity-spec-mtp \
+	test_engine_parity-core \
+	test_engine_serve-inkling-embed \
+	test_engine_serve-adapters \
+	test_engine_serve-core
+
 # Schedule slowest CPU ASAN tests first (Longest-Processing-Time-First) so
-# `make -j$(N) test-asan-cpu` saturates all cores without a straggler tail.
+# `make -j$(N) run-asan-cpu-tests` saturates all cores without a straggler tail.
 ASAN_CPU_TEST_SLOW_FIRST := \
-	test_engine_serve \
-	test_engine_parity \
-	test_engine_prefill_math \
+	test_engine_parity-spec-ext \
+	test_engine_serve-inkling-embed \
+	test_engine_parity-spec-mtp \
+	test_engine_serve-adapters \
 	test_engine_kv_pool \
 	test_engine_fitq \
 	test_engine_inkling2 \
-	test_engine_hip_mock \
 	test_engine_grammar \
+	test_engine_serve-core \
+	test_engine_lora_serve \
+	test_engine_hip_mock \
+	test_server_idle_release \
+	test_engine_ollama \
 	test_engine_exl3 \
-	test_server_idle_release
+	test_engine_parity-core \
+	test_engine_glm5 \
+	test_engine_prefill_math
 
-ASAN_CPU_TEST_ALL_NAMES := $(filter-out %.dylib,$(notdir $(ASAN_CPU_TEST_BINS)))
+ASAN_CPU_UNSHARDED_NAMES := $(filter-out $(ASAN_CPU_SHARDED_BINS),$(filter-out %.dylib,$(notdir $(ASAN_CPU_TEST_BINS))))
+ASAN_CPU_TEST_ALL_NAMES  := $(ASAN_CPU_UNSHARDED_NAMES) $(ASAN_CPU_SHARD_NAMES)
 ASAN_CPU_TEST_NAMES := \
 	$(filter $(ASAN_CPU_TEST_ALL_NAMES),$(ASAN_CPU_TEST_SLOW_FIRST)) \
 	$(filter-out $(ASAN_CPU_TEST_SLOW_FIRST),$(ASAN_CPU_TEST_ALL_NAMES))
 ASAN_CPU_RUN_TARGETS := $(addprefix asan-cpu-run-,$(ASAN_CPU_TEST_NAMES))
+
+ASAN_CPU_BIN_test_engine_parity-spec-ext      := test_engine_parity
+ASAN_CPU_ARGS_test_engine_parity-spec-ext     := --cpu-only --suite=spec-ext
+ASAN_CPU_BIN_test_engine_parity-spec-mtp      := test_engine_parity
+ASAN_CPU_ARGS_test_engine_parity-spec-mtp     := --cpu-only --suite=spec-mtp
+ASAN_CPU_BIN_test_engine_parity-core          := test_engine_parity
+ASAN_CPU_ARGS_test_engine_parity-core         := --cpu-only --suite=core
+ASAN_CPU_BIN_test_engine_serve-inkling-embed  := test_engine_serve
+ASAN_CPU_ARGS_test_engine_serve-inkling-embed := --cpu-only --suite=inkling-embed
+ASAN_CPU_BIN_test_engine_serve-adapters       := test_engine_serve
+ASAN_CPU_ARGS_test_engine_serve-adapters      := --cpu-only --suite=adapters
+ASAN_CPU_BIN_test_engine_serve-core           := test_engine_serve
+ASAN_CPU_ARGS_test_engine_serve-core          := --cpu-only --suite=core
 
 ASAN_CPU_ARGS_test_engine_kv_pool           := --cpu-only
 ASAN_CPU_ARGS_test_engine_hip_mock          := ./$(ASAN_DIR)/test_mock_hip.dylib
@@ -986,9 +1020,13 @@ ASAN_CPU_ARGS_test_engine_inkling2_hip_mock := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_scope_hip_mock    := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_lora_hip          := ./$(ASAN_DIR)/test_mock_hip.dylib
 ASAN_CPU_ARGS_test_engine_cuda_mock         := ./$(ASAN_DIR)/test_mock_cuda.dylib
-ASAN_CPU_ARGS_test_engine_parity            := --cpu-only
-ASAN_CPU_ARGS_test_engine_serve             := --cpu-only
 
+asan-cpu-run-test_engine_parity-spec-ext:      $(ASAN_DIR)/test_engine_parity
+asan-cpu-run-test_engine_parity-spec-mtp:      $(ASAN_DIR)/test_engine_parity
+asan-cpu-run-test_engine_parity-core:          $(ASAN_DIR)/test_engine_parity
+asan-cpu-run-test_engine_serve-inkling-embed:  $(ASAN_DIR)/test_engine_serve
+asan-cpu-run-test_engine_serve-adapters:       $(ASAN_DIR)/test_engine_serve
+asan-cpu-run-test_engine_serve-core:           $(ASAN_DIR)/test_engine_serve
 asan-cpu-run-test_engine_hip_mock: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_vision_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_whisper_hip: $(ASAN_DIR)/test_mock_hip.dylib
@@ -997,17 +1035,25 @@ asan-cpu-run-test_engine_scope_hip_mock: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_lora_hip: $(ASAN_DIR)/test_mock_hip.dylib
 asan-cpu-run-test_engine_cuda_mock: $(ASAN_DIR)/test_mock_cuda.dylib
 
-.PHONY: test-asan-cpu-bins run-asan-cpu-tests $(ASAN_CPU_RUN_TARGETS)
-test-asan-cpu-bins: $(ASAN_CPU_TEST_BINS)
+$(addprefix asan-cpu-run-,$(ASAN_CPU_UNSHARDED_NAMES)): asan-cpu-run-%: $(ASAN_DIR)/%
 
-test-asan-cpu: check-format-seams $(ASAN_TEST_BINS) run-asan-cpu-tests
+.PHONY: test-asan-cpu-bins test-asan-metal-bins run-asan-cpu-tests $(ASAN_CPU_RUN_TARGETS)
+test-asan-cpu-bins: $(ASAN_CPU_TEST_BINS)
+test-asan-metal-bins: $(ASAN_METAL_TEST_BINS)
+
+# Two-phase build-then-run guarantees all binaries exist before LPT test scheduling starts,
+# preventing slow binaries from being deferred behind shorter tests.
+test-asan-cpu: check-format-seams
+	@$(MAKE) --no-print-directory test-asan-cpu-bins
+	@$(MAKE) --no-print-directory run-asan-cpu-tests
 
 run-asan-cpu-tests: $(ASAN_CPU_RUN_TARGETS)
 
-$(ASAN_CPU_RUN_TARGETS): asan-cpu-run-%: $(ASAN_DIR)/%
-	@log="$(ASAN_DIR)/.run-$*.log"; \
+$(ASAN_CPU_RUN_TARGETS): asan-cpu-run-%:
+	@bin="$(or $(ASAN_CPU_BIN_$*),$*)"; \
+	log="$(ASAN_DIR)/.run-$*.log"; \
 	t0=$$(date +%s); \
-	if ./$(ASAN_DIR)/$* $(ASAN_CPU_ARGS_$*) >"$$log" 2>&1; then \
+	if ./$(ASAN_DIR)/$$bin $(ASAN_CPU_ARGS_$*) >"$$log" 2>&1; then \
 		dt=$$(($$(date +%s) - t0)); \
 		rm -f "$$log"; \
 		printf '[PASS] %s (%ds)\n' '$*' "$$dt"; \
@@ -1019,7 +1065,9 @@ $(ASAN_CPU_RUN_TARGETS): asan-cpu-run-%: $(ASAN_DIR)/%
 		exit "$$rc"; \
 	fi
 
-test-asan: test-asan-cpu
+test-asan: check-format-seams
+	@$(MAKE) --no-print-directory test-asan-cpu-bins test-asan-metal-bins
+	@$(MAKE) --no-print-directory run-asan-cpu-tests
 	./$(ASAN_DIR)/test_engine_metal_quant
 	./$(ASAN_DIR)/test_engine_fp8_metal
 	./$(ASAN_DIR)/test_engine_fp4_metal
@@ -2231,7 +2279,12 @@ build/test_engine_cuda_mock: tests/test_engine_cuda_mock.cpp tests/mock_cuda.h e
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 .PHONY: FORCE
+_CINDER_STAMP_WANT := $(CINDER_VERSION) $(CINDER_BUILD_ID)
+_CINDER_STAMP_CUR  := $(shell cat $(CINDER_VERSION_STAMP) 2>/dev/null)
+ifneq ($(_CINDER_STAMP_CUR),$(_CINDER_STAMP_WANT))
 $(CINDER_VERSION_STAMP): FORCE
+endif
+$(CINDER_VERSION_STAMP):
 	@mkdir -p $(dir $@)
 	@if ! printf '%s %s\n' '$(CINDER_VERSION)' '$(CINDER_BUILD_ID)' | cmp -s - $@ 2>/dev/null; then \
 		max_m=0; \
@@ -2369,49 +2422,117 @@ coverage:
 
 UNAME_S := $(shell uname -s)
 FUZZ_DIR := build/fuzz
+FUZZ_OBJ_DIR := $(FUZZ_DIR)/obj
+FUZZ_MODE_FILE := $(FUZZ_DIR)/.libfuzzer
 FUZZ_SECONDS ?= 10
 FUZZ_CXX ?= $(or $(firstword $(wildcard /opt/homebrew/opt/llvm@22/bin/clang++ /opt/homebrew/opt/llvm/bin/clang++ /usr/local/opt/llvm@22/bin/clang++ /usr/local/opt/llvm/bin/clang++)),clang++)
 FUZZ_OS_FLAGS := $(if $(filter Darwin,$(UNAME_S)),$(MACOS_MIN_FLAG),-D_GNU_SOURCE)
-FUZZ_CXXFLAGS := $(FUZZ_OS_FLAGS) -std=c++20 -Wall -Wextra -Werror -O1 -g -fno-omit-frame-pointer -Isrc -Iengine
+FUZZ_CXXFLAGS := $(FUZZ_OS_FLAGS) -std=c++20 -Wall -Wextra -Werror -O1 $(ASAN_DEBUG_FLAGS) -fno-omit-frame-pointer -Isrc -Iengine -MMD -MP
 FUZZ_BINS := $(FUZZ_DIR)/fuzz_json $(FUZZ_DIR)/fuzz_toml $(FUZZ_DIR)/fuzz_jinja $(FUZZ_DIR)/fuzz_grammar
+FUZZ_RUN_TARGETS := $(addprefix fuzz-run-,$(notdir $(FUZZ_BINS)))
 
-# $(call fuzz_build,<compiler + flags>,<sources and libraries>)
-# Builds a libFuzzer target, or a standalone ASan/UBSan replay binary (marked by
-# <target>.standalone) when the compiler ships no libFuzzer runtime.
-define fuzz_build
+_FUZZ_MODE_CUR_CXX := $(shell sed -n '2p' $(FUZZ_MODE_FILE) 2>/dev/null)
+ifneq ($(_FUZZ_MODE_CUR_CXX),$(FUZZ_CXX))
+$(FUZZ_MODE_FILE): FORCE
+endif
+$(FUZZ_MODE_FILE):
+	@mkdir -p $(FUZZ_DIR)
+	@if [ -d "$(FUZZ_OBJ_DIR)" ]; then \
+		max_m=0; \
+		for f in $(FUZZ_OBJ_DIR)/*.o; do \
+			[ -e "$$f" ] || continue; \
+			m=$$(stat -f %m "$$f" 2>/dev/null || stat -c %Y "$$f" 2>/dev/null || echo 0); \
+			[ "$$m" -gt "$$max_m" ] && max_m=$$m; \
+		done; \
+		n=0; \
+		while [ "$$n" -lt 15 ] && [ "$$(date +%s)" -le "$$max_m" ]; do \
+			sleep 0.1; \
+			n=$$((n + 1)); \
+		done; \
+	fi
+	@if printf 'extern "C" int LLVMFuzzerTestOneInput(const unsigned char *, unsigned long) { return 0; }\n' | \
+		$(FUZZ_CXX) -x c++ -fsanitize=fuzzer,address,undefined - -o $(FUZZ_DIR)/.probe 2>/dev/null; then \
+		printf '1\n%s\n' '$(FUZZ_CXX)' > $@; \
+	else \
+		printf '0\n%s\n' '$(FUZZ_CXX)' > $@; \
+	fi
+	@rm -f $(FUZZ_DIR)/.probe
+
+# Compile individual translation units (-c) so shared objects (engine/json.cpp)
+# build once and ccache caches every fuzz object across CI runs.
+define fuzz_compile
 @mkdir -p $(@D)
-@rm -f $@ $@.standalone
-@if $(1) -fsanitize=fuzzer,address,undefined $(2) -o $@ 2>/dev/null; then \
-	echo "built libFuzzer target $@"; \
+@if [ "$$(sed -n '1p' $(FUZZ_MODE_FILE))" = "1" ]; then \
+	$(FUZZ_CXX) $(FUZZ_CXXFLAGS) -fsanitize=fuzzer-no-link,address,undefined -c $< -o $@; \
 else \
-	$(1) -DCINDER_FUZZ_STANDALONE -fsanitize=address,undefined $(2) -o $@ && touch $@.standalone && \
-	echo "built standalone ASan/UBSan fuzz target $@ (no libFuzzer in $(firstword $(1)))"; \
+	$(FUZZ_CXX) $(FUZZ_CXXFLAGS) -DCINDER_FUZZ_STANDALONE -fsanitize=address,undefined -c $< -o $@; \
 fi
 endef
 
-$(FUZZ_DIR)/fuzz_json: tests/fuzz/fuzz_json.cpp engine/json.cpp engine/json.h
-	$(call fuzz_build,$(FUZZ_CXX) $(FUZZ_CXXFLAGS),tests/fuzz/fuzz_json.cpp engine/json.cpp)
+define fuzz_link
+@mkdir -p $(@D)
+@rm -f $@ $@.standalone
+@if [ "$$(sed -n '1p' $(FUZZ_MODE_FILE))" = "1" ]; then \
+	$(FUZZ_CXX) $(FUZZ_OS_FLAGS) -fsanitize=fuzzer,address,undefined $(filter %.o,$^) -o $@ && \
+	echo "built libFuzzer target $@"; \
+else \
+	$(FUZZ_CXX) $(FUZZ_OS_FLAGS) -fsanitize=address,undefined $(filter %.o,$^) -o $@ && touch $@.standalone && \
+	echo "built standalone ASan/UBSan fuzz target $@ (no libFuzzer in $(firstword $(FUZZ_CXX)))"; \
+fi
+endef
 
-$(FUZZ_DIR)/fuzz_toml: tests/fuzz/fuzz_toml.cpp src/cli/cinder_toml.cpp src/cli/cinder_toml.h
-	$(call fuzz_build,$(FUZZ_CXX) $(FUZZ_CXXFLAGS),tests/fuzz/fuzz_toml.cpp src/cli/cinder_toml.cpp)
+$(FUZZ_OBJ_DIR)/fuzz_%.o: tests/fuzz/fuzz_%.cpp $(FUZZ_MODE_FILE)
+	$(fuzz_compile)
 
-$(FUZZ_DIR)/fuzz_jinja: tests/fuzz/fuzz_jinja.cpp engine/jinja.cpp engine/jinja.h engine/json.cpp engine/json.h engine/tokenizer.h
-	$(call fuzz_build,$(FUZZ_CXX) $(FUZZ_CXXFLAGS),tests/fuzz/fuzz_jinja.cpp engine/jinja.cpp engine/json.cpp)
+$(FUZZ_OBJ_DIR)/engine_%.o: engine/%.cpp $(FUZZ_MODE_FILE)
+	$(fuzz_compile)
 
-$(FUZZ_DIR)/fuzz_grammar: tests/fuzz/fuzz_grammar.cpp engine/grammar.cpp engine/grammar.h engine/json.cpp engine/json.h engine/tokenizer.h
-	$(call fuzz_build,$(FUZZ_CXX) $(FUZZ_CXXFLAGS),tests/fuzz/fuzz_grammar.cpp engine/grammar.cpp engine/json.cpp)
+$(FUZZ_OBJ_DIR)/cli_%.o: src/cli/%.cpp $(FUZZ_MODE_FILE)
+	$(fuzz_compile)
 
-.PHONY: fuzz
-fuzz: $(FUZZ_BINS)
-	@for bin in $(FUZZ_BINS); do \
-		if [ -e "$$bin.standalone" ]; then \
-			echo "==> $$bin (standalone replay corpus)"; \
-			./$$bin || exit 1; \
-		else \
-			echo "==> $$bin (-max_total_time=$(FUZZ_SECONDS))"; \
-			./$$bin -max_total_time=$(FUZZ_SECONDS) -artifact_prefix="$(FUZZ_DIR)/" -print_final_stats=1 || exit 1; \
-		fi; \
-	done
+-include $(wildcard $(FUZZ_OBJ_DIR)/*.d)
+
+$(FUZZ_DIR)/fuzz_json: $(FUZZ_OBJ_DIR)/fuzz_json.o $(FUZZ_OBJ_DIR)/engine_json.o $(FUZZ_MODE_FILE)
+	$(fuzz_link)
+
+$(FUZZ_DIR)/fuzz_toml: $(FUZZ_OBJ_DIR)/fuzz_toml.o $(FUZZ_OBJ_DIR)/cli_cinder_toml.o $(FUZZ_MODE_FILE)
+	$(fuzz_link)
+
+$(FUZZ_DIR)/fuzz_jinja: $(FUZZ_OBJ_DIR)/fuzz_jinja.o $(FUZZ_OBJ_DIR)/engine_jinja.o $(FUZZ_OBJ_DIR)/engine_json.o $(FUZZ_MODE_FILE)
+	$(fuzz_link)
+
+$(FUZZ_DIR)/fuzz_grammar: $(FUZZ_OBJ_DIR)/fuzz_grammar.o $(FUZZ_OBJ_DIR)/engine_grammar.o $(FUZZ_OBJ_DIR)/engine_json.o $(FUZZ_MODE_FILE)
+	$(fuzz_link)
+
+.PHONY: fuzz-bins run-fuzz $(FUZZ_RUN_TARGETS) fuzz
+fuzz-bins: $(FUZZ_BINS)
+run-fuzz: $(FUZZ_RUN_TARGETS)
+
+$(FUZZ_RUN_TARGETS): fuzz-run-%: $(FUZZ_DIR)/%
+	@log="$(FUZZ_DIR)/.run-$*.log"; \
+	t0=$$(date +%s); \
+	if [ -e "$(FUZZ_DIR)/$*.standalone" ]; then \
+		./$(FUZZ_DIR)/$* >"$$log" 2>&1; \
+		rc=$$?; \
+	else \
+		./$(FUZZ_DIR)/$* -max_total_time=$(FUZZ_SECONDS) -artifact_prefix="$(FUZZ_DIR)/$*-" -print_final_stats=1 >"$$log" 2>&1; \
+		rc=$$?; \
+	fi; \
+	dt=$$(($$(date +%s) - t0)); \
+	if [ "$$rc" -eq 0 ]; then \
+		summary=$$(grep -E 'DONE|stat::number_of_executed_units|PASS' "$$log" | tail -n 2 | tr '\n' ' '); \
+		rm -f "$$log"; \
+		printf '[PASS] %s (%ds) %s\n' '$*' "$$dt" "$$summary"; \
+	else \
+		printf '[FAIL] %s (exit %d)\n' '$*' "$$rc" >&2; \
+		cat "$$log" >&2; \
+		rm -f "$$log"; \
+		exit "$$rc"; \
+	fi
+
+fuzz:
+	@$(MAKE) --no-print-directory fuzz-bins
+	@$(MAKE) --no-print-directory run-fuzz
 
 # ---------------------------------------------------------------------------
 # Linting and formatting
