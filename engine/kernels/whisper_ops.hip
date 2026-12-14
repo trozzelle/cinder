@@ -50,7 +50,9 @@ __device__ __forceinline__ float whisper_block_sum256(float v, float *sh)
 			sh[0] = s;
 	}
 	__syncthreads();
-	return sh[0];
+	const float total = sh[0];
+	__syncthreads();
+	return total;
 }
 
 /* Load up to 16 consecutive u16 elements at p, zero-padding past avail. */

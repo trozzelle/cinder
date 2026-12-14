@@ -342,6 +342,32 @@ int count_launches(const mock_hip_state *s, const char *name)
 	return n;
 }
 
+std::vector<const mock_hip_launch_record *> find_launches(const mock_hip_state *s, const char *name)
+{
+	std::vector<const mock_hip_launch_record *> out;
+	for (int i = 0; i < s->launch_log_count; ++i) {
+		if (std::strcmp(s->launch_log[i].name, name) == 0)
+			out.push_back(&s->launch_log[i]);
+	}
+	return out;
+}
+
+size_t lookup_alloc_size(const mock_hip_state *s, unsigned long long ptr)
+{
+	for (int i = s->alloc_log_count - 1; i >= 0; --i) {
+		if (reinterpret_cast<unsigned long long>(s->alloc_log[i].ptr) == ptr)
+			return s->alloc_log[i].bytes;
+	}
+	return 0u;
+}
+
+uint32_t f32_bits(float v)
+{
+	uint32_t u = 0u;
+	std::memcpy(&u, &v, sizeof(u));
+	return u;
+}
+
 int count_copies_kind(const mock_hip_state *s, int kind)
 {
 	int n = 0;
@@ -424,21 +450,103 @@ void run_mock_case(const MockCtx &mc, WhisperCase &c)
 	REQUIRE(be->encode_mel(c.mel.data(), c.cfg.num_mel_bins, c.mel_frames, &err) == 0);
 	CHECK_EQ(s->pending_async_ops, 0);
 	CHECK_EQ(s->free_while_async_pending, 0);
-	CHECK_EQ(count_launches(s, "whisper_conv1d_gelu_f16"), 2);
-	CHECK_EQ(count_launches(s, "whisper_add_pos_f16"), 1);
-	CHECK_EQ(count_launches(s, "whisper_layernorm_f16"),
-	         static_cast<int>(c.cfg.encoder_layers * 2u + 1u));
-	CHECK_EQ(count_launches(s, "whisper_mha_encoder_f16"),
-	         static_cast<int>(c.cfg.encoder_layers));
-	CHECK_EQ(count_launches(s, "whisper_gemm_bias_f16"),
-	         static_cast<int>(c.cfg.encoder_layers * 6u + c.cfg.decoder_layers * 2u));
+	const auto conv_launches = find_launches(s, "whisper_conv1d_gelu_f16");
+	const auto add_pos_launches = find_launches(s, "whisper_add_pos_f16");
+	const auto enc_ln_launches = find_launches(s, "whisper_layernorm_f16");
+	const auto mha_enc_launches = find_launches(s, "whisper_mha_encoder_f16");
+	const auto enc_gemm_launches = find_launches(s, "whisper_gemm_bias_f16");
+	REQUIRE(conv_launches.size() == 2u);
+	REQUIRE(add_pos_launches.size() == 1u);
+	REQUIRE(enc_ln_launches.size() == static_cast<size_t>(c.cfg.encoder_layers * 2u + 1u));
+	REQUIRE(mha_enc_launches.size() == static_cast<size_t>(c.cfg.encoder_layers));
+	REQUIRE(enc_gemm_launches.size() ==
+	        static_cast<size_t>(c.cfg.encoder_layers * 6u + c.cfg.decoder_layers * 2u));
 	CHECK(count_copies_kind(s, MOCK_HIP_COPY_H2D) >= 1);
 	CHECK_EQ(s->memset_count - memset_before_enc, static_cast<int>(c.cfg.decoder_layers * 2u));
 
+	/* Verify decoded kernel arguments for Conv1/Conv2, add_pos, LayerNorm, MHA, and GEMMs. */
+	CHECK_EQ(conv_launches[0]->n_args, 9);
+	CHECK_EQ(conv_launches[0]->args[4], c.cfg.num_mel_bins);
+	CHECK_EQ(conv_launches[0]->args[5], c.mel_frames);
+	CHECK_EQ(conv_launches[0]->args[6], c.cfg.d_model);
+	CHECK_EQ(conv_launches[0]->args[7], c.mel_frames);
+	CHECK_EQ(conv_launches[0]->args[8], 1u);
+	CHECK_EQ(conv_launches[1]->n_args, 9);
+	CHECK_EQ(conv_launches[1]->args[0], conv_launches[0]->args[3]);
+	CHECK_EQ(conv_launches[1]->args[4], c.cfg.d_model);
+	CHECK_EQ(conv_launches[1]->args[5], c.mel_frames);
+	CHECK_EQ(conv_launches[1]->args[6], c.cfg.d_model);
+	CHECK_EQ(conv_launches[1]->args[7], c.enc_frames);
+	CHECK_EQ(conv_launches[1]->args[8], 2u);
+
+	CHECK_EQ(add_pos_launches[0]->n_args, 5);
+	CHECK_EQ(add_pos_launches[0]->args[0], conv_launches[1]->args[3]);
+	CHECK_EQ(add_pos_launches[0]->args[3], c.enc_frames);
+	CHECK_EQ(add_pos_launches[0]->args[4], c.cfg.d_model);
+
+	const uint32_t ln_eps_bits = f32_bits(c.cfg.layer_norm_eps);
+	for (const auto *rec : enc_ln_launches) {
+		CHECK_EQ(rec->n_args, 7);
+		CHECK_EQ(rec->args[4], c.enc_frames);
+		CHECK_EQ(rec->args[5], c.cfg.d_model);
+		CHECK_EQ(rec->args[6], ln_eps_bits);
+	}
+
+	const uint32_t enc_scale_bits =
+		f32_bits(1.0f / std::sqrt(static_cast<float>(c.cfg.encoder_head_dim())));
+	for (const auto *rec : mha_enc_launches) {
+		CHECK_EQ(rec->n_args, 8);
+		CHECK_EQ(rec->gx, c.enc_frames);
+		CHECK_EQ(rec->gy, c.cfg.encoder_attention_heads);
+		CHECK_EQ(rec->args[4], c.enc_frames);
+		CHECK_EQ(rec->args[5], c.cfg.encoder_attention_heads);
+		CHECK_EQ(rec->args[6], c.cfg.encoder_head_dim());
+		CHECK_EQ(rec->args[7], enc_scale_bits);
+	}
+
+	for (uint32_t l = 0u; l < c.cfg.encoder_layers; ++l) {
+		const size_t base = static_cast<size_t>(l) * 6u;
+		const uint64_t exp_gelu[6] = {0u, 0u, 0u, 0u, 1u, 0u};
+		const uint64_t exp_res[6] = {0u, 0u, 0u, 1u, 0u, 1u};
+		for (size_t k = 0u; k < 6u; ++k) {
+			const auto *g = enc_gemm_launches[base + k];
+			CHECK_EQ(g->n_args, 10);
+			CHECK_EQ(g->args[4], c.enc_frames);
+			CHECK_EQ(g->args[7], 1u);
+			CHECK_EQ(g->args[8], exp_gelu[k]);
+			CHECK_EQ(g->args[9], exp_res[k]);
+		}
+		CHECK_EQ(enc_gemm_launches[base + 4u]->args[5], c.cfg.encoder_ffn_dim);
+		CHECK_EQ(enc_gemm_launches[base + 5u]->args[6], c.cfg.encoder_ffn_dim);
+	}
+
+	std::vector<unsigned long long> enc_cross_k_ptrs(c.cfg.decoder_layers, 0ull);
+	std::vector<unsigned long long> enc_cross_v_ptrs(c.cfg.decoder_layers, 0ull);
+	for (uint32_t l = 0u; l < c.cfg.decoder_layers; ++l) {
+		const size_t base = static_cast<size_t>(c.cfg.encoder_layers) * 6u +
+		                    static_cast<size_t>(l) * 2u;
+		const auto *ck = enc_gemm_launches[base];
+		const auto *cv = enc_gemm_launches[base + 1u];
+		CHECK_EQ(ck->args[4], c.enc_frames);
+		CHECK_EQ(ck->args[7], 1u);
+		CHECK_EQ(ck->args[8], 0u);
+		CHECK_EQ(ck->args[9], 0u);
+		CHECK_EQ(cv->args[4], c.enc_frames);
+		CHECK_EQ(cv->args[7], 1u);
+		CHECK_EQ(cv->args[8], 0u);
+		CHECK_EQ(cv->args[9], 0u);
+		enc_cross_k_ptrs[l] = ck->args[3];
+		enc_cross_v_ptrs[l] = cv->args[3];
+		CHECK(enc_cross_k_ptrs[l] != 0ull);
+		CHECK(enc_cross_v_ptrs[l] != 0ull);
+	}
+
 	/* Second encode_mel of the same frame count reuses all encoder scratch (zero new mallocs). */
 	const int allocs_after_first_enc = s->malloc_count;
+	const int frees_after_first_enc = s->free_count;
 	REQUIRE(be->encode_mel(c.mel.data(), c.cfg.num_mel_bins, c.mel_frames, &err) == 0);
 	CHECK_EQ(s->malloc_count, allocs_after_first_enc);
+	CHECK_EQ(s->free_count, frees_after_first_enc);
 
 	/* 2. debug_copy_encoder_hidden */
 	s->copy_log_count = 0;
@@ -452,35 +560,149 @@ void run_mock_case(const MockCtx &mc, WhisperCase &c)
 	s->launch_log_count = 0;
 	s->copy_log_count = 0;
 	std::vector<float> logits;
-	REQUIRE(be->decode_tokens(c.prompt.data(), static_cast<uint32_t>(c.prompt.size()), 0u,
-	                          logits, &err) == 0);
+	const uint32_t prompt_len = static_cast<uint32_t>(c.prompt.size());
+	REQUIRE(be->decode_tokens(c.prompt.data(), prompt_len, 0u, logits, &err) == 0);
 	CHECK_EQ(logits.size(), c.cfg.vocab_size);
 	CHECK_EQ(s->pending_async_ops, 0);
-	CHECK_EQ(count_launches(s, "whisper_embed_tokens_f16"), 1);
-	CHECK_EQ(count_launches(s, "whisper_gemm_bias_f16"),
-	         static_cast<int>(c.cfg.decoder_layers * 8u));
+	const auto embed_launches = find_launches(s, "whisper_embed_tokens_f16");
+	const auto dec_gemm_launches = find_launches(s, "whisper_gemm_bias_f16");
+	const auto dec_self_launches = find_launches(s, "whisper_mha_self_causal_f16");
+	const auto dec_cross_launches = find_launches(s, "whisper_mha_cross_f16");
+	const auto dec_ln_launches = find_launches(s, "whisper_layernorm_f16");
+	const auto lm_launches = find_launches(s, "whisper_lm_head_f16");
+	REQUIRE(embed_launches.size() == 1u);
+	REQUIRE(dec_gemm_launches.size() == static_cast<size_t>(c.cfg.decoder_layers * 8u));
 	CHECK_EQ(count_launches(s, "whisper_gemv_bias_f16"), 0);
-	CHECK_EQ(count_launches(s, "whisper_mha_self_causal_f16"),
-	         static_cast<int>(c.cfg.decoder_layers));
-	CHECK_EQ(count_launches(s, "whisper_mha_cross_f16"),
-	         static_cast<int>(c.cfg.decoder_layers));
-	CHECK_EQ(count_launches(s, "whisper_layernorm_f16"),
-	         static_cast<int>(c.cfg.decoder_layers * 3u + 1u));
-	CHECK_EQ(count_launches(s, "whisper_lm_head_f16"), 1);
+	REQUIRE(dec_self_launches.size() == static_cast<size_t>(c.cfg.decoder_layers));
+	REQUIRE(dec_cross_launches.size() == static_cast<size_t>(c.cfg.decoder_layers));
+	REQUIRE(dec_ln_launches.size() == static_cast<size_t>(c.cfg.decoder_layers * 3u + 1u));
+	REQUIRE(lm_launches.size() == 1u);
 	CHECK_EQ(count_copies_kind(s, MOCK_HIP_COPY_H2D), 1);
 	CHECK_EQ(count_copies_kind(s, MOCK_HIP_COPY_D2H), 1);
+
+	CHECK_EQ(embed_launches[0]->n_args, 8);
+	CHECK_EQ(embed_launches[0]->args[4], prompt_len);
+	CHECK_EQ(embed_launches[0]->args[5], 0u);
+	CHECK_EQ(embed_launches[0]->args[6], c.cfg.d_model);
+	CHECK_EQ(embed_launches[0]->args[7], c.cfg.vocab_size);
+	const unsigned long long tok_emb_ptr = embed_launches[0]->args[1];
+	CHECK(tok_emb_ptr != 0ull);
+
+	for (size_t i = 0u; i < dec_ln_launches.size(); ++i) {
+		const auto *rec = dec_ln_launches[i];
+		CHECK_EQ(rec->n_args, 7);
+		const uint32_t exp_rows = (i + 1u < dec_ln_launches.size()) ? prompt_len : 1u;
+		CHECK_EQ(rec->args[4], exp_rows);
+		CHECK_EQ(rec->args[5], c.cfg.d_model);
+		CHECK_EQ(rec->args[6], ln_eps_bits);
+	}
+
+	std::vector<unsigned long long> self_k_ptrs(c.cfg.decoder_layers, 0ull);
+	std::vector<unsigned long long> self_v_ptrs(c.cfg.decoder_layers, 0ull);
+	const uint32_t dec_scale_bits =
+		f32_bits(1.0f / std::sqrt(static_cast<float>(c.cfg.decoder_head_dim())));
+	for (uint32_t l = 0u; l < c.cfg.decoder_layers; ++l) {
+		const size_t base = static_cast<size_t>(l) * 8u;
+		const uint64_t exp_gelu[8] = {0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u};
+		const uint64_t exp_res[8] = {0u, 0u, 0u, 1u, 0u, 1u, 0u, 1u};
+		for (size_t k = 0u; k < 8u; ++k) {
+			const auto *g = dec_gemm_launches[base + k];
+			CHECK_EQ(g->n_args, 10);
+			CHECK_EQ(g->args[4], prompt_len);
+			CHECK_EQ(g->args[7], 1u);
+			CHECK_EQ(g->args[8], exp_gelu[k]);
+			CHECK_EQ(g->args[9], exp_res[k]);
+		}
+		CHECK_EQ(dec_gemm_launches[base + 6u]->args[5], c.cfg.decoder_ffn_dim);
+		CHECK_EQ(dec_gemm_launches[base + 7u]->args[6], c.cfg.decoder_ffn_dim);
+		self_k_ptrs[l] = dec_gemm_launches[base + 1u]->args[3];
+		self_v_ptrs[l] = dec_gemm_launches[base + 2u]->args[3];
+
+		const auto *sc = dec_self_launches[l];
+		CHECK_EQ(sc->n_args, 10);
+		CHECK_EQ(sc->args[1], self_k_ptrs[l]);
+		CHECK_EQ(sc->args[2], self_v_ptrs[l]);
+		CHECK_EQ(sc->args[4], prompt_len);
+		CHECK_EQ(sc->args[5], prompt_len);
+		CHECK_EQ(sc->args[6], 0u);
+		CHECK_EQ(sc->args[7], c.cfg.decoder_attention_heads);
+		CHECK_EQ(sc->args[8], c.cfg.decoder_head_dim());
+		CHECK_EQ(sc->args[9], dec_scale_bits);
+
+		const auto *cr = dec_cross_launches[l];
+		CHECK_EQ(cr->n_args, 9);
+		CHECK_EQ(cr->args[1], enc_cross_k_ptrs[l]);
+		CHECK_EQ(cr->args[2], enc_cross_v_ptrs[l]);
+		CHECK_EQ(cr->args[4], prompt_len);
+		CHECK_EQ(cr->args[5], c.enc_frames);
+		CHECK_EQ(cr->args[6], c.cfg.decoder_attention_heads);
+		CHECK_EQ(cr->args[7], c.cfg.decoder_head_dim());
+		CHECK_EQ(cr->args[8], dec_scale_bits);
+	}
+
+	CHECK_EQ(lm_launches[0]->n_args, 5);
+	CHECK_EQ(lm_launches[0]->args[3], c.cfg.vocab_size);
+	CHECK_EQ(lm_launches[0]->args[4], c.cfg.d_model);
+	if (c.cfg.tied_embeddings) {
+		CHECK_EQ(lm_launches[0]->args[1], tok_emb_ptr);
+	} else {
+		CHECK(lm_launches[0]->args[1] != 0ull);
+		CHECK(lm_launches[0]->args[1] != tok_emb_ptr);
+	}
+	CHECK_EQ(lookup_alloc_size(s, lm_launches[0]->args[1]),
+	         static_cast<size_t>(c.cfg.vocab_size) * c.cfg.d_model * sizeof(uint16_t));
 
 	/* 4. Single-token step decode_tokens (n_tokens = 1 -> uses GEMV, zero new mallocs) */
 	const int allocs_after_prefill = s->malloc_count;
 	for (uint32_t i = 0u; i < c.step_tokens.size(); ++i) {
 		s->launch_log_count = 0;
-		const uint32_t pos = static_cast<uint32_t>(c.prompt.size()) + i;
+		const uint32_t pos = prompt_len + i;
 		REQUIRE(be->decode_tokens(&c.step_tokens[i], 1u, pos, logits, &err) == 0);
 		CHECK_EQ(s->malloc_count, allocs_after_prefill);
-		CHECK_EQ(count_launches(s, "whisper_gemv_bias_f16"),
-		         static_cast<int>(c.cfg.decoder_layers * 8u));
+		const auto step_embed = find_launches(s, "whisper_embed_tokens_f16");
+		const auto step_gemv = find_launches(s, "whisper_gemv_bias_f16");
+		const auto step_self = find_launches(s, "whisper_mha_self_causal_f16");
+		const auto step_cross = find_launches(s, "whisper_mha_cross_f16");
+		const auto step_lm = find_launches(s, "whisper_lm_head_f16");
+		REQUIRE(step_embed.size() == 1u);
+		REQUIRE(step_gemv.size() == static_cast<size_t>(c.cfg.decoder_layers * 8u));
 		CHECK_EQ(count_launches(s, "whisper_gemm_bias_f16"), 0);
-		CHECK_EQ(count_launches(s, "whisper_lm_head_f16"), 1);
+		REQUIRE(step_self.size() == static_cast<size_t>(c.cfg.decoder_layers));
+		REQUIRE(step_cross.size() == static_cast<size_t>(c.cfg.decoder_layers));
+		REQUIRE(step_lm.size() == 1u);
+
+		CHECK_EQ(step_embed[0]->args[1], tok_emb_ptr);
+		CHECK_EQ(step_embed[0]->args[4], 1u);
+		CHECK_EQ(step_embed[0]->args[5], pos);
+		CHECK_EQ(step_lm[0]->args[1], lm_launches[0]->args[1]);
+
+		for (uint32_t l = 0u; l < c.cfg.decoder_layers; ++l) {
+			const size_t base = static_cast<size_t>(l) * 8u;
+			const uint64_t exp_gelu[8] = {0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u};
+			const uint64_t exp_res[8] = {0u, 0u, 0u, 1u, 0u, 1u, 0u, 1u};
+			for (size_t k = 0u; k < 8u; ++k) {
+				const auto *gv = step_gemv[base + k];
+				CHECK_EQ(gv->n_args, 9);
+				CHECK_EQ(gv->args[6], 1u);
+				CHECK_EQ(gv->args[7], exp_gelu[k]);
+				CHECK_EQ(gv->args[8], exp_res[k]);
+			}
+			const size_t kv_off =
+				static_cast<size_t>(pos) * c.cfg.d_model * sizeof(float);
+			CHECK_EQ(step_gemv[base + 1u]->args[3], self_k_ptrs[l] + kv_off);
+			CHECK_EQ(step_gemv[base + 2u]->args[3], self_v_ptrs[l] + kv_off);
+
+			CHECK_EQ(step_self[l]->args[1], self_k_ptrs[l]);
+			CHECK_EQ(step_self[l]->args[2], self_v_ptrs[l]);
+			CHECK_EQ(step_self[l]->args[4], 1u);
+			CHECK_EQ(step_self[l]->args[5], pos + 1u);
+			CHECK_EQ(step_self[l]->args[6], pos);
+
+			CHECK_EQ(step_cross[l]->args[1], enc_cross_k_ptrs[l]);
+			CHECK_EQ(step_cross[l]->args[2], enc_cross_v_ptrs[l]);
+			CHECK_EQ(step_cross[l]->args[4], 1u);
+			CHECK_EQ(step_cross[l]->args[5], c.enc_frames);
+		}
 	}
 
 	/* 5. Invalid decode_tokens args */
@@ -501,13 +723,110 @@ void run_mock_case(const MockCtx &mc, WhisperCase &c)
 	         static_cast<int>(c.cfg.decoder_layers * 2u));
 	CHECK_EQ(s->pending_async_ops, 0);
 	s->launch_log_count = 0;
-	REQUIRE(be->decode_tokens(c.prompt.data(), static_cast<uint32_t>(c.prompt.size()), 0u,
-	                          logits, &err) == 0);
+	REQUIRE(be->decode_tokens(c.prompt.data(), prompt_len, 0u, logits, &err) == 0);
 	CHECK_EQ(s->malloc_count, allocs_before_reset);
-	CHECK_EQ(count_launches(s, "whisper_mha_cross_f16"),
-	         static_cast<int>(c.cfg.decoder_layers));
+	const auto replay_embed = find_launches(s, "whisper_embed_tokens_f16");
+	const auto replay_self = find_launches(s, "whisper_mha_self_causal_f16");
+	const auto replay_cross = find_launches(s, "whisper_mha_cross_f16");
+	REQUIRE(replay_embed.size() == 1u);
+	REQUIRE(replay_self.size() == static_cast<size_t>(c.cfg.decoder_layers));
+	REQUIRE(replay_cross.size() == static_cast<size_t>(c.cfg.decoder_layers));
+	CHECK_EQ(replay_embed[0]->args[4], prompt_len);
+	CHECK_EQ(replay_embed[0]->args[5], 0u);
+	for (uint32_t l = 0u; l < c.cfg.decoder_layers; ++l) {
+		CHECK_EQ(replay_self[l]->args[1], self_k_ptrs[l]);
+		CHECK_EQ(replay_self[l]->args[2], self_v_ptrs[l]);
+		CHECK_EQ(replay_self[l]->args[4], prompt_len);
+		CHECK_EQ(replay_self[l]->args[5], prompt_len);
+		CHECK_EQ(replay_self[l]->args[6], 0u);
+		CHECK_EQ(replay_cross[l]->args[1], enc_cross_k_ptrs[l]);
+		CHECK_EQ(replay_cross[l]->args[2], enc_cross_v_ptrs[l]);
+		CHECK_EQ(replay_cross[l]->args[4], prompt_len);
+		CHECK_EQ(replay_cross[l]->args[5], c.enc_frames);
+	}
 
-	/* 7. Teardown releases all device buffers and module handle cleanly */
+	/* 7. reserve() buffer growth on larger mel_frames and longer token slices */
+	{
+		const uint32_t mel_frames_big = c.mel_frames + 16u;
+		const uint32_t enc_frames_big = (mel_frames_big + 2u - 3u) / 2u + 1u;
+		const std::vector<float> mel_big = det_weights(
+			static_cast<size_t>(c.cfg.num_mel_bins) * mel_frames_big, 9001u, 0.5f);
+		const int enc_malloc_before = s->malloc_count;
+		const int enc_free_before = s->free_count;
+		const int enc_active_before = s->active_allocs;
+		s->launch_log_count = 0;
+		REQUIRE(be->encode_mel(mel_big.data(), c.cfg.num_mel_bins, mel_frames_big, &err) ==
+		        0);
+		CHECK(s->malloc_count > enc_malloc_before);
+		CHECK(s->free_count > enc_free_before);
+		CHECK_EQ(s->active_allocs, enc_active_before);
+		CHECK_EQ(s->free_while_async_pending, 0);
+		CHECK_EQ(s->pending_async_ops, 0);
+
+		const auto big_mha_enc = find_launches(s, "whisper_mha_encoder_f16");
+		REQUIRE(big_mha_enc.size() == static_cast<size_t>(c.cfg.encoder_layers));
+		for (const auto *rec : big_mha_enc)
+			CHECK_EQ(rec->args[4], enc_frames_big);
+
+		std::vector<float> enc_hidden_big;
+		REQUIRE(be->debug_copy_encoder_hidden(enc_hidden_big, &err) == 0);
+		CHECK_EQ(enc_hidden_big.size(),
+		         static_cast<size_t>(enc_frames_big) * c.cfg.d_model);
+
+		/* Subsequent encode with smaller mel_frames reuses grown buffers. */
+		const int enc_malloc_grown = s->malloc_count;
+		const int enc_free_grown = s->free_count;
+		REQUIRE(be->encode_mel(c.mel.data(), c.cfg.num_mel_bins, c.mel_frames, &err) == 0);
+		CHECK_EQ(s->malloc_count, enc_malloc_grown);
+		CHECK_EQ(s->free_count, enc_free_grown);
+
+		/* Longer token slice grows decoder scratch buffers cleanly. */
+		std::vector<int32_t> long_prompt = c.prompt;
+		long_prompt.insert(long_prompt.end(), c.prompt.begin(), c.prompt.end());
+		const uint32_t long_len = static_cast<uint32_t>(long_prompt.size());
+		be->reset_decoder_kv();
+		const int dec_malloc_before = s->malloc_count;
+		const int dec_free_before = s->free_count;
+		const int dec_active_before = s->active_allocs;
+		s->launch_log_count = 0;
+		REQUIRE(be->decode_tokens(long_prompt.data(), long_len, 0u, logits, &err) == 0);
+		CHECK(s->malloc_count > dec_malloc_before);
+		CHECK(s->free_count > dec_free_before);
+		CHECK_EQ(s->active_allocs, dec_active_before);
+		CHECK_EQ(s->free_while_async_pending, 0);
+		CHECK_EQ(s->pending_async_ops, 0);
+
+		const auto long_embed = find_launches(s, "whisper_embed_tokens_f16");
+		const auto long_self = find_launches(s, "whisper_mha_self_causal_f16");
+		const auto long_cross = find_launches(s, "whisper_mha_cross_f16");
+		const auto long_lm = find_launches(s, "whisper_lm_head_f16");
+		REQUIRE(long_embed.size() == 1u);
+		REQUIRE(long_self.size() == static_cast<size_t>(c.cfg.decoder_layers));
+		REQUIRE(long_cross.size() == static_cast<size_t>(c.cfg.decoder_layers));
+		REQUIRE(long_lm.size() == 1u);
+		CHECK_EQ(long_embed[0]->args[4], long_len);
+		CHECK_EQ(long_embed[0]->args[5], 0u);
+		CHECK_EQ(long_lm[0]->args[1], lm_launches[0]->args[1]);
+		for (uint32_t l = 0u; l < c.cfg.decoder_layers; ++l) {
+			CHECK_EQ(long_self[l]->args[4], long_len);
+			CHECK_EQ(long_self[l]->args[5], long_len);
+			CHECK_EQ(long_self[l]->args[6], 0u);
+			CHECK_EQ(long_cross[l]->args[1], enc_cross_k_ptrs[l]);
+			CHECK_EQ(long_cross[l]->args[2], enc_cross_v_ptrs[l]);
+			CHECK_EQ(long_cross[l]->args[4], long_len);
+			CHECK_EQ(long_cross[l]->args[5], c.enc_frames);
+		}
+
+		/* Shorter token slice after reset reuses grown decoder scratch. */
+		be->reset_decoder_kv();
+		const int dec_malloc_grown = s->malloc_count;
+		const int dec_free_grown = s->free_count;
+		REQUIRE(be->decode_tokens(c.prompt.data(), prompt_len, 0u, logits, &err) == 0);
+		CHECK_EQ(s->malloc_count, dec_malloc_grown);
+		CHECK_EQ(s->free_count, dec_free_grown);
+	}
+
+	/* 8. Teardown releases all device buffers and module handle cleanly */
 	be.reset();
 	CHECK_EQ(s->active_allocs, 0);
 	CHECK_EQ(s->module_unload_count, s->module_load_count);
@@ -602,6 +921,31 @@ void run_mock_error_rollback(const MockCtx &mc, WhisperCase &c)
 		CHECK_EQ(s->module_unload_count, s->module_load_count);
 		CHECK_EQ(s->free_while_async_pending, 0);
 	}
+
+	/* Injected partial hipMemsetAsync failure syncs stream and leaves zero pending ops/leaks */
+	{
+		mc.reset_state();
+		auto be = create_hip_whisper_backend();
+		REQUIRE(be->init(c.store, c.cfg, &err) == 0);
+		REQUIRE(be->encode_mel(c.mel.data(), c.cfg.num_mel_bins, c.mel_frames, &err) == 0);
+
+		/* Partial failure inside reset_decoder_kv() still drains pending async memsets */
+		s->fail_memset_after = 1;
+		be->reset_decoder_kv();
+		s->fail_memset_after = -1;
+		CHECK_EQ(s->pending_async_ops, 0);
+
+		/* Partial failure inside encode_mel() returns non-zero and drains pending ops */
+		s->fail_memset_after = 1;
+		CHECK(be->encode_mel(c.mel.data(), c.cfg.num_mel_bins, c.mel_frames, &err) != 0);
+		s->fail_memset_after = -1;
+		CHECK_EQ(s->pending_async_ops, 0);
+
+		be.reset();
+		CHECK_EQ(s->active_allocs, 0);
+		CHECK_EQ(s->module_unload_count, s->module_load_count);
+		CHECK_EQ(s->free_while_async_pending, 0);
+	}
 }
 
 void test_mock(const std::string &mock_path)
@@ -625,17 +969,20 @@ void test_mock(const std::string &mock_path)
 	::setenv("CINDER_HSACO", hsaco.path.c_str(), 1);
 
 	mc.set_signature("whisper_conv1d_gelu_f16", "ppppuuuuu");
+	mc.set_signature("whisper_add_pos_f16", "pppuu");
+	mc.set_signature("whisper_embed_tokens_f16", "ppppuuuu");
+	mc.set_signature("whisper_layernorm_f16", "ppppuuf");
 	mc.set_signature("whisper_gemm_bias_f16", "ppppuuuuuu");
 	mc.set_signature("whisper_gemv_bias_f16", "ppppuuuuu");
 	mc.set_signature("whisper_mha_encoder_f16", "ppppuuuf");
 	mc.set_signature("whisper_mha_self_causal_f16", "ppppuuuuuf");
-	mc.set_signature("whisper_mha_cross_f16", "ppppuuuf");
+	mc.set_signature("whisper_mha_cross_f16", "ppppuuuuf");
 	mc.set_signature("whisper_lm_head_f16", "pppuu");
 
-	auto c80 = make_whisper_case("80mel_tied", 80u, true, 64u, 4u, 128u, 2u, 2u, 32u, 24u, 64u,
-	                             32u, 100u);
-	auto c128 = make_whisper_case("128mel_untied", 128u, false, 64u, 4u, 128u, 2u, 2u, 32u, 24u,
-	                              75u, 45u, 5000u);
+	auto c80 = make_whisper_case("80mel_tied", 80u, true, 64u, 4u, 128u, 2u, 2u, 1500u, 24u,
+	                             64u, 32u, 100u);
+	auto c128 = make_whisper_case("128mel_untied", 128u, false, 64u, 4u, 128u, 2u, 2u, 1500u,
+	                              24u, 75u, 45u, 5000u);
 	run_mock_case(mc, *c80);
 	run_mock_case(mc, *c128);
 	run_mock_error_rollback(mc, *c80);
@@ -784,12 +1131,12 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
-	auto c80 = make_whisper_case("80mel_tied", 80u, true, 128u, 4u, 256u, 2u, 2u, 32u, 24u, 75u,
-	                             45u, 200u);
+	auto c80 = make_whisper_case("80mel_tied", 80u, true, 128u, 4u, 256u, 2u, 2u, 1500u, 24u,
+	                             75u, 45u, 200u);
 	if (!run_live_case(*c80))
 		return 0;
-	auto c128 = make_whisper_case("128mel_untied", 128u, false, 64u, 2u, 192u, 2u, 2u, 32u, 24u,
-	                              96u, 32u, 7000u);
+	auto c128 = make_whisper_case("128mel_untied", 128u, false, 64u, 2u, 192u, 2u, 2u, 1500u,
+	                              24u, 96u, 32u, 7000u);
 	run_live_case(*c128);
 
 	if (g_failures > 0) {

@@ -221,8 +221,8 @@ public:
 	{
 		if (!initialized_)
 			return;
-		if (reset_decoder_kv_locked() == 0)
-			(void)sync();
+		(void)reset_decoder_kv_locked();
+		(void)sync();
 	}
 
 	int decode_tokens(const int32_t *token_ids, uint32_t n_tokens, uint32_t start_pos,
