@@ -99,16 +99,24 @@ bool file_is_mapped(const fs::path &file)
 		return false;
 	mach_vm_address_t addr = 0;
 	for (;;) {
-		mach_vm_size_t                 size   = 0;
-		vm_region_basic_info_data_64_t info{};
-		mach_msg_type_number_t         count  = VM_REGION_BASIC_INFO_COUNT_64;
-		mach_port_t                    object = MACH_PORT_NULL;
-		if (mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
-				   reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS)
+		mach_vm_size_t size = 0;
+		natural_t depth = 0;
+		vm_region_submap_short_info_data_64_t info{};
+		mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+		if (mach_vm_region_recurse(mach_task_self(), &addr, &size, &depth,
+		                           reinterpret_cast<vm_region_recurse_info_t>(&info),
+		                           &count) != KERN_SUCCESS)
 			return false;
-		char path[PROC_PIDPATHINFO_MAXSIZE];
-		if (proc_regionfilename(getpid(), addr, path, sizeof(path)) > 0 && want == path)
-			return true;
+		/* Only file-backed (external-pager) top-level regions can match an mmap'd weight file; skipping
+		 * anonymous regions avoids thousands of proc_regionfilename syscalls across ASan's shadow map. */
+		if (!info.is_submap && info.external_pager) {
+			char path[PROC_PIDPATHINFO_MAXSIZE];
+			if (proc_regionfilename(getpid(), addr, path, sizeof(path)) > 0 &&
+			    want == path)
+				return true;
+		}
+		if (size == 0 || addr > UINT64_MAX - size)
+			return false;
 		addr += size;
 	}
 }

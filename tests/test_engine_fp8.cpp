@@ -2181,8 +2181,8 @@ void test_fp8_e8m0_scales()
 	CHECK(!plane_dtype_is_float(PlaneDtype::E8M0), "E8M0 is not float");
 	CHECK(plane_dtype_is_fp8_scale(PlaneDtype::E8M0), "E8M0 is valid FP8 scale dtype");
 	CHECK(plane_dtype_is_fp8_scale(PlaneDtype::F32) &&
-	      plane_dtype_is_fp8_scale(PlaneDtype::F16) &&
-	      plane_dtype_is_fp8_scale(PlaneDtype::BF16),
+	              plane_dtype_is_fp8_scale(PlaneDtype::F16) &&
+	              plane_dtype_is_fp8_scale(PlaneDtype::BF16),
 	      "float dtypes remain valid FP8 scale dtypes");
 
 	uint32_t sub_bits = 0u;
@@ -2198,7 +2198,8 @@ void test_fp8_e8m0_scales()
 	/* 2D [R=4, K=64] MXFP8 Tiled2D(tile_r=1, tile_k=32) */
 	const uint32_t R = 4u, K = 64u, gs = 32u;
 	std::vector<uint8_t> w_bytes(R * K);
-	static constexpr uint8_t kSamples[8] = {0x00u, 0x60u, 0x68u, 0x6cu, 0x70u, 0x74u, 0x78u, 0x7cu};
+	static constexpr uint8_t kSamples[8] = {0x00u, 0x60u, 0x68u, 0x6cu,
+	                                        0x70u, 0x74u, 0x78u, 0x7cu};
 	for (uint32_t r = 0u; r < R; r++) {
 		for (uint32_t k = 0u; k < K; k++)
 			w_bytes[r * K + k] = kSamples[(r + k) & 7u] ^ ((k & 8u) ? 0x80u : 0x00u);
@@ -2209,24 +2210,38 @@ void test_fp8_e8m0_scales()
 		w_bytes[3u * K + k] = 0x00u;
 
 	TensorView tv{};
-	tv.name    = "test.mxfp8.weight";
-	tv.format  = WeightFormat::Fp8Block2D;
-	tv.type    = GgmlType::Unknown;
-	tv.ndims   = 2u;
+	tv.name = "test.mxfp8.weight";
+	tv.format = WeightFormat::Fp8Block2D;
+	tv.type = GgmlType::Unknown;
+	tv.ndims = 2u;
 	tv.dims[0] = K;
 	tv.dims[1] = R;
-	tv.data    = w_bytes.data();
-	tv.nbytes  = w_bytes.size();
-	tv.bundle.format       = WeightFormat::Fp8Block2D;
-	tv.bundle.ggml_type    = GgmlType::Unknown;
-	tv.bundle.n_planes     = 2u;
-	tv.bundle.bits         = 8u;
-	tv.bundle.group_size   = gs;
+	tv.data = w_bytes.data();
+	tv.nbytes = w_bytes.size();
+	tv.bundle.format = WeightFormat::Fp8Block2D;
+	tv.bundle.ggml_type = GgmlType::Unknown;
+	tv.bundle.n_planes = 2u;
+	tv.bundle.bits = 8u;
+	tv.bundle.group_size = gs;
 	tv.bundle.materialized = true;
-	tv.bundle.planes[0]    = WeightPlane{w_bytes.data(), w_bytes.size(), K, w_bytes.size(),
-					     PlaneDtype::F8E4M3, PlaneLayout::RowMajor, 1u, 1u, 0u};
-	tv.bundle.planes[1]    = WeightPlane{s_bytes.data(), s_bytes.size(), K / gs, s_bytes.size(),
-					     PlaneDtype::E8M0, PlaneLayout::Tiled2D, 1u, static_cast<uint16_t>(gs), 0u};
+	tv.bundle.planes[0] = WeightPlane{w_bytes.data(),
+	                                  w_bytes.size(),
+	                                  K,
+	                                  w_bytes.size(),
+	                                  PlaneDtype::F8E4M3,
+	                                  PlaneLayout::RowMajor,
+	                                  1u,
+	                                  1u,
+	                                  0u};
+	tv.bundle.planes[1] = WeightPlane{s_bytes.data(),
+	                                  s_bytes.size(),
+	                                  K / gs,
+	                                  s_bytes.size(),
+	                                  PlaneDtype::E8M0,
+	                                  PlaneLayout::Tiled2D,
+	                                  1u,
+	                                  static_cast<uint16_t>(gs),
+	                                  0u};
 
 	CHECK(validate_weight_matrix(&tv, K, R) == 0, "validate_weight_matrix E8M0");
 
@@ -2240,7 +2255,7 @@ void test_fp8_e8m0_scales()
 		float ref_dot = 0.0f;
 		for (uint32_t k = 0u; k < K; k++) {
 			const float exp_v = fp8_e4m3fn_to_f32(w_bytes[r * K + k]) *
-					    e8m0_to_f32(s_bytes[r * (K / gs) + (k / gs)]);
+			                    e8m0_to_f32(s_bytes[r * (K / gs) + (k / gs)]);
 			CHECK(dq[k] == exp_v, "E8M0 dequant_weight_row bit-exact");
 			ref_dot += x[k] * exp_v;
 		}
@@ -2274,25 +2289,33 @@ void test_fp8_e8m0_scales()
 	es[s_bytes.size()] = 0x81u; /* distinct scale for expert 1 row 0 block 0 */
 
 	TensorView tev{};
-	tev.name    = "test.mxfp8.exps";
-	tev.format  = WeightFormat::Fp8Block2D;
-	tev.type    = GgmlType::Unknown;
-	tev.ndims   = 3u;
+	tev.name = "test.mxfp8.exps";
+	tev.format = WeightFormat::Fp8Block2D;
+	tev.type = GgmlType::Unknown;
+	tev.ndims = 3u;
 	tev.dims[0] = K;
 	tev.dims[1] = R;
 	tev.dims[2] = E;
-	tev.data    = ew.data();
-	tev.nbytes  = ew.size();
-	tev.bundle.format       = WeightFormat::Fp8Block2D;
-	tev.bundle.ggml_type    = GgmlType::Unknown;
-	tev.bundle.n_planes     = 2u;
-	tev.bundle.bits         = 8u;
-	tev.bundle.group_size   = gs;
+	tev.data = ew.data();
+	tev.nbytes = ew.size();
+	tev.bundle.format = WeightFormat::Fp8Block2D;
+	tev.bundle.ggml_type = GgmlType::Unknown;
+	tev.bundle.n_planes = 2u;
+	tev.bundle.bits = 8u;
+	tev.bundle.group_size = gs;
 	tev.bundle.materialized = true;
-	tev.bundle.planes[0]    = WeightPlane{ew.data(), ew.size(), K, w_bytes.size(),
-					      PlaneDtype::F8E4M3, PlaneLayout::RowMajor, 1u, 1u, 0u};
-	tev.bundle.planes[1]    = WeightPlane{es.data(), es.size(), K / gs, s_bytes.size(),
-					      PlaneDtype::E8M0, PlaneLayout::Tiled2D, 1u, static_cast<uint16_t>(gs), 0u};
+	tev.bundle.planes[0] = WeightPlane{
+		ew.data(), ew.size(), K, w_bytes.size(), PlaneDtype::F8E4M3, PlaneLayout::RowMajor,
+		1u,        1u,        0u};
+	tev.bundle.planes[1] = WeightPlane{es.data(),
+	                                   es.size(),
+	                                   K / gs,
+	                                   s_bytes.size(),
+	                                   PlaneDtype::E8M0,
+	                                   PlaneLayout::Tiled2D,
+	                                   1u,
+	                                   static_cast<uint16_t>(gs),
+	                                   0u};
 
 	CHECK(validate_weight_expert(&tev, K, R, E) == 0, "validate_weight_expert E8M0");
 	TensorView e1{};
@@ -2301,7 +2324,8 @@ void test_fp8_e8m0_scales()
 	CHECK(dq[1] == fp8_e4m3fn_to_f32(w_bytes[1]) * e8m0_to_f32(0x81u), "expert 1 E8M0 scale");
 
 	es[s_bytes.size() + 3u] = 0xFFu;
-	CHECK(validate_weight_expert(&tev, K, R, E) == -EINVAL, "3D E8M0 0xFF in expert 1 rejected");
+	CHECK(validate_weight_expert(&tev, K, R, E) == -EINVAL,
+	      "3D E8M0 0xFF in expert 1 rejected");
 
 	std::printf("[PASS] fp8_e8m0_scales\n");
 }
