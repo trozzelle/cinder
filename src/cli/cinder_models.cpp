@@ -877,7 +877,10 @@ void print_info_usage()
 		"  --auto-policy <p>      hip-first | metal-first | unified-first | metal-only\n"
 		"  --mode <mode>          Evaluate an explicit mode instead of auto placement\n"
 		"  --context-len <N|auto> Context length (default: auto)\n"
-		"  --kv-type <type>       KV cache format: f16|bf16|f8_e4m3|fp8|q8_0|q4_0|tq4|tq3 (default: f16)\n"
+		"  --weights <mode>       Load-time ISQ: none|auto|q8_0|fp8|q4_0|mlx8|mlx4|mxfp4 "
+		"(default: none)\n"
+		"  --kv-type <type>       KV cache format: f16|bf16|f8_e4m3|fp8|q8_0|q4_0|tq4|tq3 "
+		"(default: f16)\n"
 		"  --max-batch-size <N>   Concurrent batch slots (default: 4)\n"
 		"  --dir <path>           Override local model cache directory\n"
 		"  --json                 Output machine-readable JSON\n"
@@ -2088,6 +2091,7 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 	std::string model_arg;
 	std::string models_dir = default_models_dir();
 	bool json_out = false;
+	cinder::IsqOptions isq{};
 	cinder::FitRequest freq;
 	if (const char *ep = std::getenv("CINDER_AUTO_POLICY"); ep && ep[0] != '\0')
 		(void)cinder::parse_auto_policy(ep, freq.policy);
@@ -2144,6 +2148,15 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 				}
 				freq.requested_context_len = static_cast<uint32_t>(n);
 			}
+		} else if (a == "--weights" && i + 1u < args.size()) {
+			const std::string &v = args[++i];
+			if (!cinder::parse_isq_option(v, isq)) {
+				std::fprintf(stderr,
+				             "cinder info: invalid --weights '%s' (expected "
+				             "none|auto|q8_0|fp8|q4_0|mlx8|mlx4|mxfp4)\n",
+				             v.c_str());
+				return 2;
+			}
 		} else if (a == "--kv-type" && i + 1u < args.size()) {
 			const std::string &v = args[++i];
 			cinder::KvCacheType kv{};
@@ -2192,14 +2205,44 @@ int cmd_info(const InstallPaths &paths, const std::vector<std::string> &args)
 		return 1;
 	}
 
+	const cinder::HardwareProfile hw = probe_cli_hardware(
+		!freq.mode_explicit && freq.policy == cinder::AutoPolicy::MetalOnly);
 	cinder::ModelFootprint fp;
 	std::string ferr;
-	if (cinder::inspect_model_footprint(resolved, freq.kv_type_k, freq.kv_type_v, fp, &ferr) != 0) {
-		std::fprintf(stderr, "cinder info: %s\n", ferr.c_str());
-		return 1;
+	if (isq.is_auto) {
+		std::unique_ptr<cinder::ModelStore> store;
+		int rc = cinder::open_model_store(resolved, store, &ferr,
+		                                  cinder::ModelStoreOpenMode::Metadata);
+		if (rc == 0 && !store)
+			rc = -EIO;
+		cinder::ModelConfig cfg;
+		if (rc == 0)
+			rc = store->parse_model_config(cfg, &ferr);
+		cinder::IsqScheme resolved_scheme = cinder::IsqScheme::None;
+		if (rc == 0)
+			rc = cinder::resolve_auto_isq_scheme(*store, cfg, hw, freq, isq,
+			                                     resolved_scheme);
+		if (rc == 0) {
+			isq.is_auto = false;
+			isq.scheme = resolved_scheme;
+			if (isq.scheme != cinder::IsqScheme::None)
+				store = cinder::wrap_model_store_isq(std::move(store), isq);
+			rc = cinder::inspect_model_footprint_store(*store, cfg, freq.kv_type_k,
+			                                           freq.kv_type_v, fp);
+		}
+		if (rc != 0) {
+			std::fprintf(stderr, "cinder info: %s\n",
+			             ferr.empty() ? std::strerror(-rc) : ferr.c_str());
+			return 1;
+		}
+	} else {
+		if (cinder::inspect_model_footprint(resolved, freq.kv_type_k, freq.kv_type_v, fp,
+		                                    &ferr, cinder::RecurrentStateFormat::Fp32,
+		                                    isq) != 0) {
+			std::fprintf(stderr, "cinder info: %s\n", ferr.c_str());
+			return 1;
+		}
 	}
-	const cinder::HardwareProfile hw = probe_cli_hardware(!freq.mode_explicit &&
-							      freq.policy == cinder::AutoPolicy::MetalOnly);
 	const cinder::FitPlan plan = cinder::plan_model_fit(fp, hw, freq);
 	const std::string out = json_out
 					? (cinder::format_fit_plan_json(fp, hw, plan) + "\n")

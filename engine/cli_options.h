@@ -505,6 +505,17 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		}
 		return 1;
 	}
+	if (arg == "--weights") {
+		const char *v = require_arg("--weights");
+		if (!v || !parse_isq_option(v, opts.isq)) {
+			std::fprintf(stderr,
+			             "Error: invalid --weights '%s' (expected "
+			             "none|auto|q8_0|fp8|q4_0|mlx8|mlx4|mxfp4)\n",
+			             v ? v : "");
+			return -1;
+		}
+		return 1;
+	}
 	if (arg == "--kv-type") {
 		const char *v = require_arg("--kv-type");
 		KvCacheType t{};

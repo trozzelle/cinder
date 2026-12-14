@@ -2272,6 +2272,94 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		/* mmproj_store (if any) is released here; the backend owns its materialized weights. */
 	}
 
+	/* Load-time in-situ quantization (--weights auto|q8_0|fp8|q4_0|mlx8|mlx4|mxfp4). */
+	if (opts_.isq.active()) {
+		if (opts_.isq.is_auto) {
+			if (!opts_.auto_mode && opts_.mode == ExecMode::SingleCuda) {
+				set_err(err, "--weights auto is not supported for single-cuda; "
+				             "specify an explicit scheme (e.g. --weights q8_0 or "
+				             "--weights mlx4)");
+				shutdown();
+				return -ENOTSUP;
+			}
+			FitRequest freq;
+			rc = build_engine_fit_request(opts_, *store_, cfg_, freq, err);
+			if (rc != 0) {
+				shutdown();
+				return rc;
+			}
+			uint64_t extra_vision_bytes = 0u;
+			if (!opts_.mmproj_path.empty() &&
+			    opts_.vision_gpu != VisionGpuChoice::Disabled) {
+				std::string merr;
+				rc = inspect_mmproj_vision_bytes(opts_.mmproj_path,
+				                                 extra_vision_bytes, &merr);
+				if (rc != 0) {
+					set_err(err, "failed to size mmproj '" + opts_.mmproj_path +
+					                     "': " + merr);
+					shutdown();
+					return rc;
+				}
+			}
+			bool hip_avail = false;
+			uint64_t hip_total = 0u;
+			uint64_t hip_free = 0u;
+			if (fit_request_needs_hip(freq))
+				hip_avail = probe_hip_device_vram(opts_.hip_lib_path, hip_total,
+				                                  hip_free);
+			const HardwareProfile hw =
+				detect_host_hardware_profile(hip_avail, hip_total, hip_free, 0u);
+			IsqScheme resolved = IsqScheme::None;
+			rc = resolve_auto_isq_scheme(*store_, cfg_, hw, freq, opts_.isq, resolved,
+			                             nullptr, opts_.state_format,
+			                             extra_vision_bytes);
+			if (rc != 0) {
+				set_err(err, "auto ISQ resolution failed");
+				shutdown();
+				return rc;
+			}
+			opts_.isq.is_auto = false;
+			opts_.isq.scheme = resolved;
+			if (resolved == IsqScheme::None) {
+				std::fprintf(
+					stderr,
+					"[cinder] ISQ (auto): keeping native checkpoint weights\n");
+			} else {
+				std::fprintf(stderr, "[cinder] ISQ (auto): selected scheme '%s'\n",
+				             isq_scheme_name(resolved));
+			}
+		}
+		if (opts_.isq.scheme != IsqScheme::None) {
+			store_ = wrap_model_store_isq(std::move(store_), opts_.isq);
+			if (const auto *isq_store =
+			            dynamic_cast<const IsqModelStore *>(store_.get())) {
+				if (isq_store->quantized_tensor_count() > 0u) {
+					constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+					std::fprintf(stderr,
+					             "[cinder] ISQ (%s): %zu tensors (%.2f GiB -> "
+					             "%.2f GiB, "
+					             "saved %.2f GiB)\n",
+					             isq_scheme_name(isq_store->scheme()),
+					             isq_store->quantized_tensor_count(),
+					             static_cast<double>(
+							     isq_store->original_weight_bytes()) /
+					                     kGiB,
+					             static_cast<double>(
+							     isq_store->quantized_weight_bytes()) /
+					                     kGiB,
+					             static_cast<double>(isq_store->saved_bytes()) /
+					                     kGiB);
+				} else {
+					std::fprintf(stderr,
+					             "[cinder] ISQ (%s): no eligible unquantized "
+					             "tensors "
+					             "(keeping checkpoint weights as-is)\n",
+					             isq_scheme_name(isq_store->scheme()));
+				}
+			}
+		}
+	}
+
 	fit_reason_.clear();
 	if (opts_.auto_mode || opts_.context_len == 0u) {
 		ModelFootprint fp;

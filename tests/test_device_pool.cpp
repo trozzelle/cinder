@@ -1505,6 +1505,17 @@ void test_child_args()
 	CHECK_STR(flag_value(x, "--second-gpu"), "hip");
 	CHECK_STR(flag_value(x, "--split-layer"), "<absent>");
 
+	/* ISQ --weights forwarding: emitted for active schemes/auto, omitted for empty or "none". */
+	RouterModelConfig isq_m = tuned;
+	isq_m.weights = "mlx4";
+	CHECK_STR(flag_value(build_child_serve_args(isq_m, single, "/p"), "--weights"), "mlx4");
+	isq_m.weights = "auto";
+	CHECK_STR(flag_value(build_child_serve_args(isq_m, single, "/p"), "--weights"), "auto");
+	isq_m.weights = "none";
+	CHECK_STR(flag_value(build_child_serve_args(isq_m, single, "/p"), "--weights"), "<absent>");
+	isq_m.weights.clear();
+	CHECK_STR(flag_value(build_child_serve_args(isq_m, single, "/p"), "--weights"), "<absent>");
+
 	/* The router never leaks the external key or CORS settings to a child and never asks it to
 	 * choose its own placement. */
 	for (const auto &arg : expected_layer) {
@@ -1567,6 +1578,122 @@ void test_child_args_disk_prefix_cache()
 	      !has_flag(only_cap, "--cache-history-spacing"));
 
 	std::printf("  [PASS] build_child_serve_args: SSD prefix cache flags only when enabled\n");
+}
+
+void test_auto_isq_cache_invalidation()
+{
+	FakeCluster fc;
+	fc.hw.hip_available = false;
+	fc.hw.metal_working_set_bytes = 40ull * kGiB; /* 90% = 36 GiB Metal budget */
+	fc.footprints["/models/pin.gguf"] = make_footprint(24ull * kGiB);
+	fc.footprints["/models/auto.gguf"] = make_footprint(20ull * kGiB);
+
+	int isq_inspect_calls = 0;
+	ChildProcessOps ops = fc.ops();
+	ops.inspect_model_isq = [&](const RouterModelConfig &m, const HardwareProfile &hw,
+	                            AutoPolicy, uint64_t locked_metal, uint64_t,
+	                            ModelFootprint &out, std::string &out_resolved,
+	                            std::string *) -> int {
+		++isq_inspect_calls;
+		const uint64_t budget = fit_resolve_metal_budget_bytes(
+			static_cast<float>(m.metal_vram_budget_gb.value_or(0.0)),
+			hw.metal_working_set_bytes);
+		const uint64_t avail = budget > locked_metal ? (budget - locked_metal) : 0u;
+		if (20ull * kGiB <= avail) {
+			out = make_footprint(20ull * kGiB);
+			out_resolved = "none";
+		} else {
+			out = make_footprint(8ull * kGiB);
+			out_resolved = "mlx4";
+		}
+		return 0;
+	};
+
+	RouterConfig cfg;
+	cfg.auto_policy = AutoPolicy::MetalOnly;
+	cfg.max_loaded = 4u;
+	{
+		RouterModelConfig m;
+		m.id = "auto_m";
+		m.model = "/models/auto.gguf";
+		m.model_path = "/models/auto.gguf";
+		m.weights = "auto";
+		cfg.models.push_back(m);
+	}
+
+	DevicePoolManager pool(ops);
+	std::string err;
+	CHECK(pool.init(cfg, &err) == 0);
+
+	/* 1. No pinned models: 20 GiB fits in 36 GiB -> resolves to "none", no --weights flag. */
+	{
+		auto r = pool.acquire("auto_m", 1000u);
+		CHECK(r.ok());
+		CHECK(isq_inspect_calls == 1);
+		CHECK_STR(flag_value(fc.args[r.lease.pid()], "--weights"), "<absent>");
+	}
+	CHECK(pool.unload_model("auto_m", false, &err) == 0);
+
+	/* 2. Config reload lowering metal_vram_budget_gb on auto_m MUST invalidate its cached
+	 *    20 GiB footprint even though model_path/kv_type/weights did not change. */
+	cfg.models[0].metal_vram_budget_gb = 12.0;
+	CHECK(pool.reload_config(cfg, &err) == 0);
+	{
+		auto r = pool.acquire("auto_m", 1000u);
+		CHECK(r.ok());
+		CHECK(isq_inspect_calls == 2);
+		CHECK(r.plan.metal_bytes == 8ull * kGiB);
+		CHECK_STR(flag_value(fc.args[r.lease.pid()], "--weights"), "mlx4");
+	}
+	CHECK(pool.unload_model("auto_m", false, &err) == 0);
+
+	/* 3. Restore budget and add a 24 GiB pinned model; acquire auto_m first (none, 20 GiB),
+	 *    unload it, then load pin_m (24 GiB locked) WITHOUT another reload: re-acquiring
+	 *    auto_m MUST detect pinned_locked() changed and downgrade to "mlx4" (8 GiB). */
+	cfg.models[0].metal_vram_budget_gb.reset();
+	{
+		RouterModelConfig p;
+		p.id = "pin_m";
+		p.model = "/models/pin.gguf";
+		p.model_path = "/models/pin.gguf";
+		p.pin = true;
+		cfg.models.push_back(p);
+	}
+	CHECK(pool.reload_config(cfg, &err) == 0);
+	{
+		auto r = pool.acquire("auto_m", 1000u);
+		CHECK(r.ok());
+		CHECK(isq_inspect_calls == 3);
+		CHECK(r.plan.metal_bytes == 20ull * kGiB);
+	}
+	CHECK(pool.unload_model("auto_m", false, &err) == 0);
+	{
+		auto rp = pool.acquire("pin_m", 1000u);
+		CHECK(rp.ok());
+	}
+	{
+		auto r = pool.acquire("auto_m", 1000u);
+		CHECK(r.ok());
+		CHECK(isq_inspect_calls == 4);
+		CHECK(r.plan.metal_bytes == 8ull * kGiB);
+		CHECK_STR(flag_value(fc.args[r.lease.pid()], "--weights"), "mlx4");
+	}
+	CHECK(pool.unload_model("auto_m", false, &err) == 0);
+
+	/* 4. Unloading the pinned model changes pinned_locked() back to 0 without a reload:
+	 *    re-acquiring auto_m MUST detect the change and upgrade back to "none" (20 GiB). */
+	CHECK(pool.unload_model("pin_m", true, &err) == 0);
+	{
+		auto r = pool.acquire("auto_m", 1000u);
+		CHECK(r.ok());
+		CHECK(isq_inspect_calls == 5);
+		CHECK(r.plan.metal_bytes == 20ull * kGiB);
+		CHECK_STR(flag_value(fc.args[r.lease.pid()], "--weights"), "<absent>");
+	}
+
+	pool.shutdown_all();
+	std::printf(
+		"  [PASS] auto-ISQ footprint invalidation on reload and pin reservation changes\n");
 }
 
 void test_runtime_files()
@@ -1998,6 +2125,7 @@ int main(int argc, char **argv)
 	test_lease_generations_survive_readd();
 	test_child_args();
 	test_child_args_disk_prefix_cache();
+	test_auto_isq_cache_invalidation();
 	test_runtime_files();
 	test_posix_child_ops();
 	std::printf("[PASS] test_device_pool: device-aware pool, eviction, pinning, TTL, crash recovery, POSIX child ops\n");

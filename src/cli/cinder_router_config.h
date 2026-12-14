@@ -118,6 +118,7 @@ struct RouterModelConfig {
 	std::string                 mtp_model_path;
 	std::string                 draft_mode;       /* "" | "external" | "mtp" */
 	std::optional<uint32_t>     draft_tokens;
+	std::string weights; /* "" | none | auto | q8_0 | fp8 | q4_0 | mlx8 | mlx4 | mxfp4 */
 	std::string                 matmul_path;      /* "" | auto | scalar | wmma | mpp */
 	std::string                 reasoning_format; /* "" | auto | deepseek | none */
 	std::optional<bool>         default_enable_thinking;
@@ -142,6 +143,7 @@ struct RouterConfig {
 	std::string prefix_cache_dir;             /* router-wide SSD prefix cache directory; "" = engine default */
 	uint32_t    prefix_cache_disk_writes_gb = 20u; /* router-wide rolling 24h SSD write cap (GiB); 0 = unlimited */
 	uint32_t    cache_history_spacing = 512u; /* default checkpoint spacing (tokens); 0 = keep all */
+	std::string weights; /* default load-time ISQ for models that omit `weights` */
 	std::string config_path;                  /* source file ("" for the zero-config defaults) */
 
 	/* Explicit [[models]] entries in file order, then discovered cache entries sorted by id. */

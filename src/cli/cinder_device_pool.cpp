@@ -248,6 +248,9 @@ struct DevicePoolManager::Slot {
 	FitPlan           plan;
 	bool              plan_valid       = false;
 	ModelFootprint    footprint;
+	std::string resolved_weights;
+	uint64_t inspected_pinned_metal = 0u;
+	uint64_t inspected_pinned_hip = 0u;
 	bool              footprint_valid  = false;
 	bool              inspecting       = false;
 	uint64_t          footprint_epoch  = 0u; /* bumped when the config makes a cached footprint stale */
@@ -382,8 +385,14 @@ void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const Hardw
 						[&](const std::unique_ptr<Slot> &p) { return p.get() == it->second; });
 			slot = std::move(*pos);
 			const RouterModelConfig &old = slot->cfg;
-			if (old.model_path != m.model_path || old.kv_type_k != m.kv_type_k || old.kv_type_v != m.kv_type_v) {
+			if (old.model_path != m.model_path || old.kv_type_k != m.kv_type_k ||
+			    old.kv_type_v != m.kv_type_v || old.weights != m.weights ||
+			    old.mmproj_path != m.mmproj_path || old.vision_gpu != m.vision_gpu ||
+			    m.weights == "auto") {
 				slot->footprint_valid = false;
+				slot->resolved_weights.clear();
+				slot->inspected_pinned_metal = 0u;
+				slot->inspected_pinned_hip = 0u;
 				++slot->footprint_epoch;
 			}
 			slot->cfg     = m;
@@ -464,8 +473,16 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 			return fail(-ENOENT, "pinned model '" + m->id + "' is not cached yet (waiting for auto-pull)");
 		ModelFootprint fp;
 		std::string    ierr;
-		const int      irc = ops_.inspect_model(m->model_path, m->kv_type_k.value_or(KvCacheType::F16),
-							m->kv_type_v.value_or(KvCacheType::F16), fp, &ierr);
+		std::string resolved_w;
+		int irc = 0;
+		if (ops_.inspect_model_isq && !m->weights.empty() && m->weights != "none") {
+			irc = ops_.inspect_model_isq(*m, hw, cfg.auto_policy, locked_metal,
+			                             locked_hip, fp, resolved_w, &ierr);
+		} else {
+			irc = ops_.inspect_model(
+				m->model_path, m->kv_type_k.value_or(KvCacheType::F16),
+				m->kv_type_v.value_or(KvCacheType::F16), fp, &ierr);
+		}
 		if (irc != 0)
 			return fail(irc, "cannot inspect pinned model '" + m->id + "': " + ierr);
 		if (m->vision_gpu != "disabled") {
@@ -579,22 +596,37 @@ int DevicePoolManager::init(const RouterConfig &cfg, std::string *err)
  */
 int DevicePoolManager::inspect_footprint_locked(std::unique_lock<std::mutex> &lk, Slot &slot, std::string *err)
 {
-	slot.inspecting         = true;
-	const std::string path  = slot.cfg.model_path;
-	const KvCacheType kv_k  = slot.cfg.kv_type_k.value_or(KvCacheType::F16);
-	const KvCacheType kv_v  = slot.cfg.kv_type_v.value_or(KvCacheType::F16);
+	slot.inspecting = true;
+	const RouterModelConfig m = slot.cfg;
+	const HardwareProfile hw = hw_;
+	const AutoPolicy pol = policy_;
+	uint64_t pinned_metal = 0u;
+	uint64_t pinned_hip = 0u;
+	pinned_locked(pinned_metal, pinned_hip);
+	const KvCacheType kv_k = m.kv_type_k.value_or(KvCacheType::F16);
+	const KvCacheType kv_v = m.kv_type_v.value_or(KvCacheType::F16);
 	const uint64_t    epoch = slot.footprint_epoch;
-	const std::string mmproj = slot.cfg.vision_gpu == "disabled" ? std::string() : slot.cfg.mmproj_path;
+	const std::string mmproj = m.vision_gpu == "disabled" ? std::string() : m.mmproj_path;
 	lk.unlock();
 	ModelFootprint fp;
 	std::string    ierr;
-	int            rc = ops_.inspect_model(path, kv_k, kv_v, fp, &ierr);
+	std::string resolved_w;
+	int rc = 0;
+	if (ops_.inspect_model_isq && !m.weights.empty() && m.weights != "none") {
+		rc = ops_.inspect_model_isq(m, hw, pol, pinned_metal, pinned_hip, fp, resolved_w,
+		                            &ierr);
+	} else {
+		rc = ops_.inspect_model(m.model_path, kv_k, kv_v, fp, &ierr);
+	}
 	if (rc == 0)
 		rc = apply_mmproj_footprint(mmproj, fp, &ierr);
 	lk.lock();
 	slot.inspecting = false;
 	if (rc == 0 && slot.footprint_epoch == epoch) {
-		slot.footprint       = std::move(fp);
+		slot.footprint = std::move(fp);
+		slot.resolved_weights = std::move(resolved_w);
+		slot.inspected_pinned_metal = pinned_metal;
+		slot.inspected_pinned_hip = pinned_hip;
 		slot.footprint_valid = true;
 	}
 	cv_.notify_all(); /* requests queued behind this inspection */
@@ -662,6 +694,17 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 		if (s->cfg.pending_pull || s->cfg.model_path.empty()) {
 			return fail(AcquireError::LoadFailed,
 				    "model '" + model_id + "' is not cached yet (waiting for auto-pull)");
+		}
+		if (s->footprint_valid && s->cfg.weights == "auto") {
+			uint64_t cur_pm = 0u;
+			uint64_t cur_ph = 0u;
+			pinned_locked(cur_pm, cur_ph);
+			if (cur_pm != s->inspected_pinned_metal ||
+			    cur_ph != s->inspected_pinned_hip) {
+				s->footprint_valid = false;
+				s->resolved_weights.clear();
+				++s->footprint_epoch;
+			}
 		}
 		if (!s->footprint_valid) {
 			if (s->inspecting) { /* another request is reading this checkpoint's header */
@@ -785,7 +828,9 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 		s->has_load_failure = false;
 		s->last_error.clear();
 		const uint64_t          my_gen   = s->gen;
-		const RouterModelConfig cfg_copy = s->cfg;
+		RouterModelConfig cfg_copy = s->cfg;
+		if (!s->resolved_weights.empty())
+			cfg_copy.weights = s->resolved_weights;
 		res.evicted                      = static_cast<uint32_t>(victims.size());
 
 		reap_locked(lk, victim_refs); /* every victim is gone before the new child starts */
@@ -1169,6 +1214,8 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m,
 		add("--draft-mode", m.draft_mode);
 	if (m.draft_tokens)
 		add("--draft-tokens", std::to_string(*m.draft_tokens));
+	if (!m.weights.empty() && m.weights != "none")
+		add("--weights", m.weights);
 	if (!m.matmul_path.empty())
 		add("--matmul-path", m.matmul_path);
 	if (!m.reasoning_format.empty())
@@ -1618,6 +1665,55 @@ ChildProcessOps make_posix_child_ops(const InstallPaths &paths,
 	ops.probe_hardware = probe_host_hardware;
 	ops.inspect_model  = [](const std::string &path, KvCacheType k, KvCacheType v, ModelFootprint &out,
 				std::string *err) { return inspect_model_footprint(path, k, v, out, err); };
+	ops.inspect_model_isq = [](const RouterModelConfig &m, const HardwareProfile &hw,
+	                           AutoPolicy policy, uint64_t locked_metal, uint64_t locked_hip,
+	                           ModelFootprint &out, std::string &out_resolved_weights,
+	                           std::string *err) -> int {
+		IsqOptions isq{};
+		if (!parse_isq_option(m.weights, isq)) {
+			if (err)
+				*err = "invalid weights option: " + m.weights;
+			return -EINVAL;
+		}
+		const KvCacheType kv_k = m.kv_type_k.value_or(KvCacheType::F16);
+		const KvCacheType kv_v = m.kv_type_v.value_or(KvCacheType::F16);
+		if (!isq.is_auto) {
+			out_resolved_weights = isq_scheme_name(isq.scheme);
+			return inspect_model_footprint(m.model_path, kv_k, kv_v, out, err,
+			                               RecurrentStateFormat::Fp32, isq);
+		}
+		std::unique_ptr<ModelStore> store;
+		int rc = open_model_store(m.model_path, store, err, ModelStoreOpenMode::Metadata);
+		if (rc != 0 || !store)
+			return rc != 0 ? rc : -EIO;
+		ModelConfig cfg;
+		rc = store->parse_model_config(cfg, err);
+		if (rc != 0)
+			return rc;
+		ModelFootprint raw_fp;
+		rc = inspect_model_footprint_store(*store, cfg, kv_k, kv_v, raw_fp);
+		if (rc != 0)
+			return rc;
+		uint64_t extra_vision_bytes = 0u;
+		if (m.vision_gpu != "disabled" && !m.mmproj_path.empty()) {
+			rc = inspect_mmproj_vision_bytes(m.mmproj_path, extra_vision_bytes, err);
+			if (rc != 0)
+				return rc;
+		}
+		const FitRequest req =
+			make_fit_request(m, raw_fp, policy, locked_metal, locked_hip);
+		IsqScheme resolved = IsqScheme::None;
+		rc = resolve_auto_isq_scheme(*store, cfg, hw, req, isq, resolved, nullptr,
+		                             RecurrentStateFormat::Fp32, extra_vision_bytes);
+		if (rc != 0)
+			return rc;
+		isq.is_auto = false;
+		isq.scheme = resolved;
+		out_resolved_weights = isq_scheme_name(resolved);
+		if (resolved != IsqScheme::None)
+			store = wrap_model_store_isq(std::move(store), isq);
+		return inspect_model_footprint_store(*store, cfg, kv_k, kv_v, out);
+	};
 	ops.now_ms         = steady_now_ms;
 	ops.cancel_spawns  = [st]() { st->cancelled.store(true); };
 	return ops;

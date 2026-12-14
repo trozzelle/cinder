@@ -217,6 +217,7 @@ All formats load natively across CPU, Metal 4, R9700 HIP 7, and RTX 3090 CUDA wi
 | **AWQ / GPTQ Safetensors** | Native zero-copy AutoAWQ (`gemm` and `gemv`, 4-bit) and AutoGPTQ / GPTQModel (`gptq` and `gptq_v2`, 4-bit and 8-bit, symmetric and asymmetric, `group_size` including `-1`, `desc_act` per-channel `g_idx`, `config.json` and `quantize_config.json`) |
 | **EXL3 Safetensors** | ExLlamaV3 (`3inst`, `mcg`, `mul1` codebooks; integer `1..8` bpw and half-bit rates) |
 | **FITQ v1.0 (`.fitq`)** | Single-file SHA-256 verified binary containers (`t2`–`t6` trellis codes, `plain8`, `int8row`/`packedrow` embeddings and sharded PLE tables, Sylvester FWHT rotations, homogeneous and mixed-expert MoE with grouped matrix-core prefill) |
+| **Load-Time ISQ (`--weights`)** | On-the-fly streaming quantization of unquantized `F32`/`F16`/`BF16` safetensors or GGUF checkpoints into `q8_0`, `fp8`, `q4_0`, `mlx8`, `mlx4`, or `mxfp4` at load time (`--weights auto` picks the highest precision in `[none, q8_0, mlx4, q4_0]` that fits available VRAM) |
 
 ## Settings
 
@@ -228,6 +229,7 @@ Common `cinder serve` options (run `cinder serve --help` or see [docs/SERVER.md]
 | `--auto-policy <policy>` | `hip-first` | Auto placement policy (`hip-first`, `metal-first`, `unified-first`, `metal-only`) |
 | `--idle-release <dur>` | `off` | Release model memory into `dormant` state after inactivity (`90s`, `10m`, `1.5h`); transparently reloads on next request |
 | `--context-len <N>` | `4096` | KV cache context window per sequence (`auto` / `0` sizes to available budget and fails to start if nothing fits) |
+| `--weights <mode>` | `none` | Load-time in-situ quantization for `F32`/`F16`/`BF16` checkpoints (`none`, `auto`, `q8_0`, `fp8`, `q4_0`, `mlx8`, `mlx4`, `mxfp4`) |
 | `--kv-type <fmt>` | `f16` | Paged KV cache format (`f16`, `bf16`, `f8_e4m3`/`fp8`, `q8_0`, `q4_0`, `tq4`, `tq3`); override K/V individually with `--kv-type-k` / `--kv-type-v` |
 | `--state-format <fmt>` | `fp32` | Live GDN/KDA recurrent state format (`fp32`, `bf16`; halves live recurrent VRAM) |
 | `--cached-state-format <fmt>` | `auto` | Cached snapshot recurrent state format (`auto`, `fp32`, `bf16`, `q8_0`; ~3.8x smaller `.cpx`/RAM snapshots) |

@@ -11,6 +11,7 @@
 #include "kv_block_pool.h"
 #include "model_config.h"
 #include "model_store.h"
+#include "quant_isq.h"
 #include "vision_config.h"
 
 #include <cstdint>
@@ -154,12 +155,10 @@ int inspect_model_footprint_store(const ModelStore &store,
 				  ModelFootprint &out,
 				  RecurrentStateFormat live_state_format = RecurrentStateFormat::Fp32);
 
-int inspect_model_footprint(const std::string &model_path,
-			    KvCacheType kv_k,
-			    KvCacheType kv_v,
-			    ModelFootprint &out,
-			    std::string *err = nullptr,
-			    RecurrentStateFormat live_state_format = RecurrentStateFormat::Fp32);
+int inspect_model_footprint(const std::string &model_path, KvCacheType kv_k, KvCacheType kv_v,
+                            ModelFootprint &out, std::string *err = nullptr,
+                            RecurrentStateFormat live_state_format = RecurrentStateFormat::Fp32,
+                            const IsqOptions &isq = {});
 
 /* Vision bytes (FP16 vision.* weights + scratch) an external mmproj GGUF adds on the GPU. */
 int inspect_mmproj_vision_bytes(const std::string &mmproj_path, uint64_t &out_bytes, std::string *err = nullptr);

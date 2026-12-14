@@ -350,6 +350,15 @@ bool parse_draft_mode_name(const std::string &s, std::string &out)
 	return true;
 }
 
+bool parse_weights_name(const std::string &s, std::string &out)
+{
+	IsqOptions opts{};
+	if (!parse_isq_option(s, opts))
+		return false;
+	out = isq_options_label(opts);
+	return true;
+}
+
 bool parse_matmul_name(const std::string &s, std::string &out)
 {
 	if (s != "auto" && s != "scalar" && s != "wmma" && s != "mpp")
@@ -557,6 +566,7 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--auto-policy", "auto_policy"},
 	{"--context-len", "context_len"},
 	{"--context", "context_len"},
+	{"--weights", "weights"},
 	{"--kv-type", "kv_type"},
 	{"--kv-type-k", "kv_type_k"},
 	{"--kv-type-v", "kv_type_v"},
@@ -743,6 +753,7 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	                                  "pin",
 	                                  "idle_ttl",
 	                                  "context_len",
+	                                  "weights",
 	                                  "kv_type",
 	                                  "kv_type_k",
 	                                  "kv_type_v",
@@ -975,6 +986,9 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	}
 	if (int rc = get_enum(d, t, "draft_mode", "external or mtp (dflash2 router profiles are not supported yet)", parse_draft_mode_name, m.draft_mode, present))
 		return rc;
+	if (int rc = get_enum(d, t, "weights", "none, auto, q8_0, fp8, q4_0, mlx8, mlx4 or mxfp4",
+	                      parse_weights_name, m.weights, present))
+		return rc;
 	if (int rc = get_enum(d, t, "matmul_path", "auto, scalar, wmma or mpp", parse_matmul_name, m.matmul_path, present))
 		return rc;
 	if (int rc = get_enum(d, t, "reasoning_format", "auto, deepseek or none", parse_reasoning_name,
@@ -1069,10 +1083,12 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 int parse_router_table(const Diag &d, const TomlTable &t, const std::string &config_dir, RouterConfig &cfg)
 {
 	if (int rc = reject_unknown_keys(d, t,
-					 {"host", "port", "auto_policy", "discover_cache", "max_loaded", "idle_ttl",
-					  "load_wait_timeout", "shutdown_timeout", "prefix_cache_disk_mb", "prefix_cache_dir",
-					  "prefix_cache_disk_writes_gb", "cache_history_spacing"},
-					 "[router]"))
+	                                 {"host", "port", "auto_policy", "discover_cache",
+	                                  "max_loaded", "idle_ttl", "load_wait_timeout",
+	                                  "shutdown_timeout", "prefix_cache_disk_mb",
+	                                  "prefix_cache_dir", "prefix_cache_disk_writes_gb",
+	                                  "cache_history_spacing", "weights"},
+	                                 "[router]"))
 		return rc;
 
 	bool present = false;
@@ -1130,6 +1146,9 @@ int parse_router_table(const Diag &d, const TomlTable &t, const std::string &con
 		return rc;
 	if (present)
 		cfg.cache_history_spacing = u;
+	if (int rc = get_enum(d, t, "weights", "none, auto, q8_0, fp8, q4_0, mlx8, mlx4 or mxfp4",
+	                      parse_weights_name, cfg.weights, present))
+		return rc;
 	if (const TomlValue *pv = t.find("prefix_cache_dir")) {
 		bool ok = pv->is_string() && !pv->str.empty();
 		if (ok) {
@@ -1506,6 +1525,8 @@ int load_router_config(const std::string &toml_path,
 	/* [router] SSD prefix-cache cap is global across the shared directory so no single model can
 	 * shrink another model's quota; individual models opt out via `prefix_cache_disk = false`. */
 	for (RouterModelConfig &m : cfg.models) {
+		if (m.weights.empty() && !cfg.weights.empty())
+			m.weights = cfg.weights;
 		const bool opted_out = m.prefix_cache_disk.has_value() && !*m.prefix_cache_disk;
 		if (opted_out || cfg.prefix_cache_disk_mb == 0u) {
 			m.prefix_cache_disk_mb = std::nullopt;
