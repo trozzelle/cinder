@@ -4,6 +4,7 @@
  * Device-aware multi-model HTTP/1.1 + SSE reverse proxy (`cinder serve --router`).
  */
 #include "cli/cinder_router.h"
+#include "http_multipart.h"
 
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_models.h"
@@ -41,13 +42,18 @@ constexpr size_t kMaxChunkLineBytes = 128u;
 size_t compute_router_max_request_body_bytes(const RouterConfig &cfg)
 {
 	uint64_t max_video = 64ull * 1024ull * 1024ull;
+	uint64_t max_audio = 25ull * 1024ull * 1024ull;
 	for (const RouterModelConfig &m : cfg.models) {
 		if (m.max_video_bytes.has_value() && *m.max_video_bytes > max_video)
 			max_video = *m.max_video_bytes;
+		if (m.max_audio_bytes.has_value() && *m.max_audio_bytes > max_audio)
+			max_audio = *m.max_audio_bytes;
 	}
 	const uint64_t b64_bytes = ((max_video + 2ull) / 3ull) * 4ull;
-	const uint64_t needed = b64_bytes + 4ull * 1024ull * 1024ull;
-	return static_cast<size_t>(std::max<uint64_t>(kMinRouterRequestBodyBytes, needed));
+	const uint64_t video_needed = b64_bytes + 4ull * 1024ull * 1024ull;
+	const uint64_t audio_needed = max_audio + 8ull * 1024ull * 1024ull;
+	return static_cast<size_t>(std::max<uint64_t>(kMinRouterRequestBodyBytes,
+	                                              std::max(video_needed, audio_needed)));
 }
 
 uint32_t saturate_sec_to_ms(uint32_t sec)
@@ -964,14 +970,20 @@ void remove_dir_files_and_rmdir(const std::string &dir)
 	(void)::rmdir(dir.c_str());
 }
 
+bool is_audio_multipart_path(std::string_view path)
+{
+	return path == "/v1/audio/transcriptions" || path == "/v1/audio/translations";
+}
+
 bool is_forwarded_inference_path(std::string_view path)
 {
 	return path == "/v1/chat/completions" || path == "/v1/completions" ||
 	       path == "/v1/embeddings" || path == "/v1/rerank" || path == "/rerank" ||
-	       path == "/v1/messages" || path == "/v1/messages/count_tokens" ||
-	       path == "/v1/responses" || path == "/tokenize" || path == "/detokenize" ||
-	       path == "/api/chat" || path == "/api/generate" || path == "/api/embed" ||
-	       path == "/api/embeddings" || path == "/api/show";
+	       is_audio_multipart_path(path) || path == "/v1/messages" ||
+	       path == "/v1/messages/count_tokens" || path == "/v1/responses" ||
+	       path == "/tokenize" || path == "/detokenize" || path == "/api/chat" ||
+	       path == "/api/generate" || path == "/api/embed" || path == "/api/embeddings" ||
+	       path == "/api/show";
 }
 
 bool is_profile_overlay_path(std::string_view path)
@@ -2257,67 +2269,117 @@ void CinderRouterServer::handle_connection(int client_fd)
 		return;
 	}
 
+	const bool is_audio_multipart = is_audio_multipart_path(req.path);
 	JsonValue req_json;
-	if (json_parse(req.body, req_json, nullptr, JsonParseOptions{.preserve_key_order = true}) != 0 ||
-	    !req_json.is_object()) {
-		send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
-		                    "invalid_json", "invalid_request_error",
-		                    "request body must be a JSON object", cors.allow_origin,
-		                    cors.vary);
-		return;
-	}
-
 	RouterConfig cfg = copy_config();
 	std::string requested_model;
 	std::string model_field_key = "model";
-	const bool is_show = (req.path == "/api/show");
-	const bool is_tok_util = (req.path == "/tokenize" || req.path == "/detokenize");
+	std::string outbound_content_type = "application/json";
 
-	const JsonValue *mv = req_json.find("model");
-	if (is_show && (!mv || mv->is_null() || (mv->is_string() && mv->as_string().empty()))) {
-		if (const JsonValue *nv = req_json.find("name"); nv && !nv->is_null()) {
-			mv = nv;
-			model_field_key = "name";
+	if (is_audio_multipart) {
+		auto ct_it = req.headers.find("content-type");
+		if (ct_it == req.headers.end()) {
+			send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
+			                    "invalid_request", "invalid_request_error",
+			                    "missing Content-Type: multipart/form-data header",
+			                    cors.allow_origin, cors.vary);
+			return;
 		}
-	}
-
-	if (!mv || mv->is_null()) {
-		if (is_tok_util) {
-			const PoolStatusSnapshot snap = pool_->snapshot();
-			std::string sole_ready;
-			size_t ready_count = 0u;
-			for (const auto &sl : snap.slots) {
-				if (sl.state == SlotState::Ready) {
-					sole_ready = sl.id;
-					++ready_count;
-				}
+		outbound_content_type = ct_it->second;
+		std::string boundary;
+		std::string merr;
+		if (parse_multipart_content_type(ct_it->second, boundary, &merr) != 0) {
+			send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
+			                    "invalid_request", "invalid_request_error",
+			                    merr.empty() ? "invalid multipart Content-Type" : merr,
+			                    cors.allow_origin, cors.vary);
+			return;
+		}
+		std::vector<MultipartPart> parts;
+		if (parse_multipart_form_data(req.body, boundary, parts, &merr) != 0) {
+			send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
+			                    "invalid_request", "invalid_request_error",
+			                    merr.empty() ? "invalid multipart/form-data body"
+			                                 : merr,
+			                    cors.allow_origin, cors.vary);
+			return;
+		}
+		for (const MultipartPart &p : parts) {
+			if (p.name == "model") {
+				requested_model.assign(p.data.data(), p.data.size());
+				break;
 			}
-			if (ready_count == 1u) {
-				requested_model = sole_ready;
-			} else if (cfg.models.size() == 1u) {
-				requested_model = cfg.models[0].id;
+		}
+		if (requested_model.empty()) {
+			send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
+			                    "model_required", "invalid_request_error",
+			                    "multipart/form-data request must include a non-empty "
+			                    "'model' field",
+			                    cors.allow_origin, cors.vary);
+			return;
+		}
+	} else {
+		if (json_parse(req.body, req_json, nullptr,
+		               JsonParseOptions{.preserve_key_order = true}) != 0 ||
+		    !req_json.is_object()) {
+			send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
+			                    "invalid_json", "invalid_request_error",
+			                    "request body must be a JSON object", cors.allow_origin,
+			                    cors.vary);
+			return;
+		}
+
+		const bool is_show = (req.path == "/api/show");
+		const bool is_tok_util = (req.path == "/tokenize" || req.path == "/detokenize");
+
+		const JsonValue *mv = req_json.find("model");
+		if (is_show &&
+		    (!mv || mv->is_null() || (mv->is_string() && mv->as_string().empty()))) {
+			if (const JsonValue *nv = req_json.find("name"); nv && !nv->is_null()) {
+				mv = nv;
+				model_field_key = "name";
+			}
+		}
+
+		if (!mv || mv->is_null()) {
+			if (is_tok_util) {
+				const PoolStatusSnapshot snap = pool_->snapshot();
+				std::string sole_ready;
+				size_t ready_count = 0u;
+				for (const auto &sl : snap.slots) {
+					if (sl.state == SlotState::Ready) {
+						sole_ready = sl.id;
+						++ready_count;
+					}
+				}
+				if (ready_count == 1u) {
+					requested_model = sole_ready;
+				} else if (cfg.models.size() == 1u) {
+					requested_model = cfg.models[0].id;
+				} else {
+					send_error_envelope(
+						client_fd, 400, err_env, "invalid_request_error",
+						"model_required", "invalid_request_error",
+						"model is required", cors.allow_origin, cors.vary);
+					return;
+				}
 			} else {
-				send_error_envelope(client_fd, 400, err_env,
-				                    "invalid_request_error", "model_required",
-				                    "invalid_request_error", "model is required",
-				                    cors.allow_origin, cors.vary);
+				send_error_envelope(
+					client_fd, 400, err_env, "invalid_request_error",
+					"model_required", "invalid_request_error",
+					"request must include a non-empty 'model' field",
+					cors.allow_origin, cors.vary);
 				return;
 			}
-		} else {
+		} else if (!mv->is_string() || mv->as_string().empty()) {
 			send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
 			                    "model_required", "invalid_request_error",
 			                    "request must include a non-empty 'model' field",
 			                    cors.allow_origin, cors.vary);
 			return;
+		} else {
+			requested_model = mv->as_string();
 		}
-	} else if (!mv->is_string() || mv->as_string().empty()) {
-		send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
-		                    "model_required", "invalid_request_error",
-		                    "request must include a non-empty 'model' field",
-		                    cors.allow_origin, cors.vary);
-		return;
-	} else {
-		requested_model = mv->as_string();
 	}
 
 	const RouterModelConfig *m_ptr = nullptr;
@@ -2450,9 +2512,9 @@ void CinderRouterServer::handle_connection(int client_fd)
 		}
 	}
 
-	const bool need_model_rewrite = (requested_model != canonical_id);
+	const bool need_model_rewrite = !is_audio_multipart && (requested_model != canonical_id);
 	std::string outbound_body;
-	if (profile_copy.has_value() && is_profile_overlay_path(req.path)) {
+	if (!is_audio_multipart && profile_copy.has_value() && is_profile_overlay_path(req.path)) {
 		ProfileApiDialect dialect = ProfileApiDialect::OpenAiChat;
 		if (is_anthropic_path(req.path))
 			dialect = ProfileApiDialect::AnthropicMessages;
@@ -2522,7 +2584,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 	std::ostringstream up_req;
 	up_req << "POST " << req.target << " HTTP/1.1\r\n"
 	       << "Host: 127.0.0.1:" << child_port << "\r\n"
-	       << "Content-Type: application/json\r\n"
+	       << "Content-Type: " << outbound_content_type << "\r\n"
 	       << "Content-Length: " << outbound_body.size() << "\r\n"
 	       << "Authorization: Bearer " << acq.lease.child_token() << "\r\n"
 	       << "Connection: close\r\n";

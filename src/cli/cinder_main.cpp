@@ -16,6 +16,7 @@
 #include "cli/cinder_router.h"
 #include "cli/cinder_scope.h"
 #include "cli/cinder_service.h"
+#include "cli/cinder_transcribe.h"
 #include "json.h"
 
 #include <cerrno>
@@ -32,33 +33,47 @@ namespace {
 
 void print_usage()
 {
-	std::printf(
-		"Cinder — heterogeneous Apple Silicon Metal 4 + AMD RDNA LLM engine\n"
-		"\n"
-		"Usage: cinder <command> [args...]\n"
-		"\n"
-		"Inference & Chat:\n"
-		"  serve   [MODEL|--router] ...  Start OpenAI/Anthropic HTTP/SSE server (single-model or --router)\n"
-		"  chat    <MODEL|--url U> ...   Interactive streaming chat (managed server or --url)\n"
-		"  infer   [MODEL] [flags...]    Run single-shot / parity CLI inference\n"
-		"  bench   <MODEL|--url U> ...   Benchmark prefill/decode throughput across modes & lengths\n"
-		"  launch  <agent> [MODEL] ...   Launch Claude Code, Codex, OpenCode, Pi, or OMP against Cinder\n"
-		"  scope   <subcmd> [...]        Cinder Scope: status, switch, traces, experts, import, concept, jlens, jobs\n"
-		"\n"
-		"Models:\n"
-		"  pull    <repo[@rev]> [...]    Download GGUF/MLX/FP8/NVFP4/EXL3 model from Hugging Face into cache\n"
-		"  models  [list|path|rm] [...]  Manage locally cached models\n"
-		"  info    <MODEL> [options]     Inspect checkpoint memory footprint & auto-fit placement\n"
-		"  (serve/chat/infer auto-pull uncached owner/repo[@rev][:quant]; opt out with --no-pull or CINDER_NO_AUTO_PULL=1)\n"
-		"\n"
-		"Services & Diagnostics:\n"
-		"  doctor  [--json]              Verify host, Cinder prefix, macrdna SDK, and macrdnad\n"
-		"  service <install|status|...>  Manage macOS launchd LaunchAgents (cinder-serve, dock-agent)\n"
-		"  logs    [service] [-n N] [-f] View LaunchAgent logs under ~/Library/Logs/Cinder\n"
-		"  version [--json]              Print version, install prefix, and detected macrdna SDK\n"
-		"\n"
-		"AMD eGPU driver commands (daemon, status, power, gpu, runtime, exec, hipcc) live in `macrdna`.\n"
-		"Run `cinder <command> --help` for command-specific options.\n");
+	std::printf("Cinder — heterogeneous Apple Silicon Metal 4 + AMD RDNA LLM engine\n"
+	            "\n"
+	            "Usage: cinder <command> [args...]\n"
+	            "\n"
+	            "Inference & Chat:\n"
+	            "  serve   [MODEL|--router] ...  Start OpenAI/Anthropic HTTP/SSE server "
+	            "(single-model or --router)\n"
+	            "  chat    <MODEL|--url U> ...   Interactive streaming chat (managed server or "
+	            "--url)\n"
+	            "  infer   [MODEL] [flags...]    Run single-shot / parity CLI inference\n"
+	            "  transcribe <FILE> [flags...]  Transcribe or translate audio via Whisper "
+	            "(local or --server)\n"
+	            "  bench   <MODEL|--url U> ...   Benchmark prefill/decode throughput across "
+	            "modes & lengths\n"
+	            "  launch  <agent> [MODEL] ...   Launch Claude Code, Codex, OpenCode, Pi, or "
+	            "OMP against Cinder\n"
+	            "  scope   <subcmd> [...]        Cinder Scope: status, switch, traces, "
+	            "experts, import, concept, jlens, jobs\n"
+	            "\n"
+	            "Models:\n"
+	            "  pull    <repo[@rev]> [...]    Download GGUF/MLX/FP8/NVFP4/EXL3 model from "
+	            "Hugging Face into cache\n"
+	            "  models  [list|path|rm] [...]  Manage locally cached models\n"
+	            "  info    <MODEL> [options]     Inspect checkpoint memory footprint & "
+	            "auto-fit placement\n"
+	            "  (serve/chat/infer auto-pull uncached owner/repo[@rev][:quant]; opt out with "
+	            "--no-pull or CINDER_NO_AUTO_PULL=1)\n"
+	            "\n"
+	            "Services & Diagnostics:\n"
+	            "  doctor  [--json]              Verify host, Cinder prefix, macrdna SDK, and "
+	            "macrdnad\n"
+	            "  service <install|status|...>  Manage macOS launchd LaunchAgents "
+	            "(cinder-serve, dock-agent)\n"
+	            "  logs    [service] [-n N] [-f] View LaunchAgent logs under "
+	            "~/Library/Logs/Cinder\n"
+	            "  version [--json]              Print version, install prefix, and detected "
+	            "macrdna SDK\n"
+	            "\n"
+	            "AMD eGPU driver commands (daemon, status, power, gpu, runtime, exec, hipcc) "
+	            "live in `macrdna`.\n"
+	            "Run `cinder <command> --help` for command-specific options.\n");
 }
 
 int exec_binary(const std::string &bin_path, const std::vector<std::string> &args)
@@ -317,6 +332,8 @@ int main(int argc, char **argv)
 		return cmd_chat(paths, sub_args);
 	if (cmd == "infer")
 		return cmd_engine_passthrough(paths, "cinder-infer", sub_args);
+	if (cmd == "transcribe")
+		return cmd_transcribe(paths, sub_args);
 	if (cmd == "bench")
 		return cmd_bench(paths, sub_args);
 	if (cmd == "launch")

@@ -874,12 +874,13 @@ int inspect_model_footprint_store(const ModelStore &store,
 			vision_bytes += tv.nelements() * (tv.ndims >= 2u ? 2u : 4u);
 			return;
 		}
-		const uint64_t tb = tv.total_nbytes();
+		const uint64_t tb = cfg.is_whisper() ? (tv.nelements() * (tv.ndims >= 2u ? 2u : 4u))
+		                                     : tv.total_nbytes();
 		total_bytes += tb;
 		const WeightBundle wb = weight_bundle_from_tensor_view(tv);
 		const QuantCpuOps *ops = find_quant_cpu_ops(wb.format);
 		if (ops && ops->name)
-			format_bytes[ops->name] += tb;
+			format_bytes[ops->name] += tv.total_nbytes();
 		if (is_routed_expert_tensor_name(name))
 			routed_bytes += tb;
 		uint32_t layer_idx = 0u;
@@ -913,7 +914,24 @@ int inspect_model_footprint_store(const ModelStore &store,
 	uint64_t rec_per_slot = 0u;
 	out.task = cfg.encoder.task;
 	out.bidirectional = cfg.is_bidirectional();
-	for (uint32_t l = 0u; !cfg.is_bidirectional() && l < cfg.n_layers; ++l) {
+	if (cfg.is_whisper()) {
+		const WhisperConfig &wc = cfg.whisper;
+		out.n_layers = wc.encoder_layers + wc.decoder_layers;
+		out.max_model_context =
+			wc.max_target_positions > 0u ? wc.max_target_positions : 448u;
+		const uint64_t cross_kv = 2ull * static_cast<uint64_t>(wc.decoder_layers) *
+		                          static_cast<uint64_t>(wc.max_source_positions) *
+		                          static_cast<uint64_t>(wc.d_model) * sizeof(float);
+		const uint64_t self_kv = 2ull * static_cast<uint64_t>(wc.decoder_layers) *
+		                         static_cast<uint64_t>(wc.max_target_positions) *
+		                         static_cast<uint64_t>(wc.d_model) * sizeof(float);
+		const uint64_t peak_w = std::max<uint64_t>(4ull * wc.d_model, wc.encoder_ffn_dim);
+		const uint64_t scratch = 3ull * static_cast<uint64_t>(wc.max_source_positions) *
+		                         peak_w * sizeof(float);
+		rec_per_slot = cross_kv + self_kv + scratch;
+	}
+	for (uint32_t l = 0u; !cfg.is_bidirectional() && !cfg.is_whisper() && l < cfg.n_layers;
+	     ++l) {
 		const LayerKind kind = cfg.layer_kind(l);
 		if (cfg.is_inkling2()) {
 			const uint32_t visits = inkling2_layer_visits(cfg.inkling2, l);
@@ -1097,11 +1115,13 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp,
 			return fail("explicit single-hip: model (" + fmt_gib(fp.total_weight_bytes) +
 				    " weights + state) exceeds available R9700 budget (" + fmt_gib(avail_hip) + ")");
 		}
-		if (fp.bidirectional) {
+		if (fp.bidirectional || fp.arch == ArchKind::Whisper) {
+			const char *kind = (fp.arch == ArchKind::Whisper)
+			                           ? "Whisper speech-to-text models"
+			                           : "bidirectional encoder models";
 			return fail(std::string("explicit ") +
-			            fit_exec_mode_name(req.explicit_mode) +
-			            ": bidirectional encoder models support only single-cpu, "
-			            "single-metal, and single-hip");
+			            fit_exec_mode_name(req.explicit_mode) + ": " + kind +
+			            " support only single-cpu, single-metal, and single-hip");
 		}
 		auto dev_avail = [&](FitGpuChoice g) -> uint64_t {
 			if (g == FitGpuChoice::Metal)
@@ -1260,7 +1280,7 @@ static FitPlan plan_model_fit_text(const ModelFootprint &fp,
 	}
 
 	auto try_dual = [&]() -> bool {
-		if (!hw.hip_available || fp.bidirectional)
+		if (!hw.hip_available || fp.bidirectional || fp.arch == ArchKind::Whisper)
 			return false;
 		if (fp.is_moe && fp.routed_expert_bytes > 0u &&
 		    try_expert_split(fp, req, avail_metal, avail_hip, FitGpuChoice::Metal, FitGpuChoice::Hip,

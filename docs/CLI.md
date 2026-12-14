@@ -77,6 +77,7 @@ cinder infer /path/to/qwen3vl-model --video clip.mp4 --video-fps 1.0 --max-video
 | BERT / RoBERTa / XLM-R / BGE-M3 | `bert` | `bert`, `roberta`, `xlm-roberta`, `camembert` | Bidirectional encoder (zero KV cache), WordPiece / Unigram, `cls`/`mean` embeddings & cross-encoder reranking |
 | ModernBERT | `modern-bert`, `modernbert` | `modernbert` | Bidirectional global + local SWA, RoPE, GeGLU/SiLU embeddings & cross-encoder reranking |
 | EmbeddingGemma | `gemma-embedding` | `gemma3`, `gemma3_text` (`use_bidirectional_attention`) | Bidirectional 4-norm Gemma 3 backbone, QK-norm, dual-theta RoPE, SentenceTransformers `Dense` projection stacks |
+| Whisper (v1/v2/v3/turbo/distil) | — | `whisper` (HF & `mlx-community`) | Dedicated encoder-decoder speech-to-text (80/128-bin Slaney Mel, CPU / Metal 4 / R9700 HIP 7, `/v1/audio/{transcriptions,translations}`) |
 
 Supported checkpoint formats across model families: single/multi-shard GGUF (26 `GgmlType` codecs including `MXFP4` / `NVFP4`), MLX safetensors (Affine 2–8-bit + non-affine `mxfp4`/`nvfp4`/`mxfp8`), HF FP8 (`fp8` / `fbgemm_fp8`), `compressed-tensors` FP8 & NVFP4, native NVFP4 / MXFP4 safetensors, AutoAWQ (`gemm`/`gemv`) & AutoGPTQ/GPTQModel (`gptq`/`gptq_v2`), ExLlamaV3 (`EXL3`), native FITQ v1.0 (`.fitq`), plus load-time in-situ quantization (`--weights`) for unquantized `F32`/`F16`/`BF16` checkpoints.
 
@@ -121,6 +122,23 @@ prefix_cache_disk = false          # opt this model out of the persistent cache
 ```
 
 `[router]` sets the shared directory, global size cap (`prefix_cache_disk_mb`), and daily write cap for all supervised models (relative `prefix_cache_dir` paths resolve against the config file directory); `[[models]]` entries may override `cache_history_spacing` or opt out with `prefix_cache_disk = false`.
+
+## Speech-to-Text Transcription (`transcribe`)
+
+`cinder transcribe <audio-file>` transcribes or translates local audio/video files (WAV, MP3, M4A, AAC, FLAC, AIFF, CAF, MP4, MOV, M4V) either directly against a local Whisper checkpoint (`--model`, delegating to `cinder-infer --audio`) or by uploading `multipart/form-data` to a running `cinder serve` / `--router` instance (`--server`):
+
+```sh
+# Local Whisper checkpoint on Metal 4 / R9700 HIP 7 / CPU
+cinder transcribe meeting.m4a --model mlx-community/whisper-large-v3-turbo --format srt --output meeting.srt
+
+# Remote upload to cinder serve or cinder serve --router with SSE streaming
+cinder transcribe interview.mp3 --server http://127.0.0.1:18080 --model whisper-turbo --stream
+
+# Translate non-English speech to English
+cinder transcribe lecture.wav --model mlx-community/whisper-large-v3-turbo --translate --format verbose_json
+```
+
+Key flags: `--model <path|ref>`, `--server <url>`, `--api-key <key>` (or `$CINDER_API_KEY`), `--language <code>`, `--translate`, `--prompt <text>`, `--format <text|json|verbose_json|srt|vtt>`, `--temperature <0.0..1.0>`, `--stream`, `--output <path>`, `--mode <auto|single-metal|single-hip|single-cpu>`, `--max-audio-bytes <N>`, `--max-audio-seconds <N>`, and `--no-pull`.
 
 ## Benchmarking (`bench`)
 

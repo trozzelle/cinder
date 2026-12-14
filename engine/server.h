@@ -40,6 +40,7 @@
 namespace cinder {
 
 class JsonValue;
+class WhisperEngine;
 struct OllamaModelEntry;
 struct OllamaShowInfo;
 struct ThinkingTokenIds;
@@ -240,7 +241,9 @@ private:
 	std::string              resolved_tool_call_parser_;
 	std::shared_ptr<const OllamaShowInfo> cached_ollama_show_;
 
+	struct AudioJob;
 	DualGpuEngine            engine_;
+	std::unique_ptr<WhisperEngine> whisper_engine_;
 	std::thread              worker_thread_;
 	std::unique_ptr<scope::ScopeServer> scope_server_;
 	std::thread              accept_thread_;
@@ -250,6 +253,7 @@ private:
 	std::deque<std::shared_ptr<PendingJob>> queue_;
 	std::deque<std::shared_ptr<EmbedJob>> embed_queue_; /* guarded by queue_mu_ */
 	std::deque<std::shared_ptr<RerankJob>> rerank_queue_;        /* guarded by queue_mu_ */
+	std::deque<std::shared_ptr<AudioJob>> audio_queue_;          /* guarded by queue_mu_ */
 	std::deque<std::shared_ptr<ExclusiveTask>> exclusive_queue_; /* guarded by queue_mu_ */
 	std::shared_ptr<ExclusiveTask> exclusive_lease_task_; /* guarded by queue_mu_ */
 	bool        exclusive_lease_active_ = false;           /* guarded by queue_mu_ */
@@ -297,6 +301,8 @@ private:
 	std::atomic<bool>       zero_copy_{false};          /* engine_.is_zero_copy() of the resident engine, readable without a lease */
 	std::atomic<bool> vision_capable_{
 		false}; /* engine_.has_vision() latched on load, survives dormancy for HTTP body cap */
+	std::atomic<bool> audio_capable_{
+		false}; /* dedicated Whisper STT model latched on load, survives dormancy */
 	std::atomic<int64_t>    last_activity_ns_{0};       /* steady clock: the last request, job or lease start or finish */
 
 	/* Active HTTP client handler threads & sockets */
@@ -319,6 +325,7 @@ private:
 	std::atomic<uint64_t>    tool_calls_total_{0u};
 	std::atomic<uint64_t>    embedding_requests_total_{0u};
 	std::atomic<uint64_t> rerank_requests_total_{0u};
+	std::atomic<uint64_t> audio_requests_total_{0u};
 
 	/* Shared token trie and thinking tag IDs (built on first use, cleared on unload/stop). */
 	std::mutex trie_mu_;
@@ -367,6 +374,8 @@ private:
 				     const char *err_msg) const;
 	void fail_pending_rerank_jobs(std::deque<std::shared_ptr<RerankJob>> &jobs,
 	                              const char *err_msg) const;
+	void fail_pending_audio_jobs(std::deque<std::shared_ptr<AudioJob>> &jobs,
+	                             const char *err_msg) const;
 	void fail_pending_exclusive_tasks(std::deque<std::shared_ptr<ExclusiveTask>> &tasks,
 					  const char *err_msg) const;
 	void record_job_metrics(const RunStats &st, uint64_t dur_us);
@@ -381,6 +390,9 @@ private:
 	int enqueue_rerank_and_wait(int fd, const std::shared_ptr<RerankJob> &job,
 	                            std::string &reject_msg);
 	void run_rerank_job(const std::shared_ptr<RerankJob> &job);
+	int enqueue_audio_and_wait(int fd, const std::shared_ptr<AudioJob> &job, bool stream_sse,
+	                           std::string &reject_msg);
+	void run_audio_job(const std::shared_ptr<AudioJob> &job);
 	int  run_exclusive_engine_task(std::function<int(DualGpuEngine &, std::string *)> fn,
 				       std::atomic<bool> *cancel_flag,
 				       std::string *err);
@@ -435,6 +447,9 @@ private:
 				const std::unordered_map<std::string, std::string> &headers);
 	void handle_embeddings(int fd, const std::string &body);
 	void handle_rerank(int fd, const std::string &body);
+	void handle_audio_transcription(int fd, const std::string &body,
+	                                const std::unordered_map<std::string, std::string> &headers,
+	                                bool translate);
 	void handle_anthropic_messages(int fd, const std::string &body,
 				       const std::unordered_map<std::string, std::string> &headers);
 	void handle_anthropic_count_tokens(int fd, const std::string &body);
