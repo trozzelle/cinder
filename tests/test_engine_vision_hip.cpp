@@ -635,6 +635,18 @@ static void test_mock_vision(const MockCtx &mc)
 	mock_vision_case(mc, *qwen);
 	mock_vision_case(mc, *pixtral);
 	mock_vision_case(mc, *siglip);
+
+	/* Multi-slice video grid_t=3 dispatch check on HipVisionBackend mock. */
+	{
+		auto qvid = make_qwen_case(6u, 8u);
+		qvid->prep.geom.grid_t = 3u;
+		qvid->prep.geom.n_patches = 3u * 48u;
+		qvid->prep.geom.n_visual_tokens = 3u * 12u;
+		qvid->prep.patches = det_weights(static_cast<size_t>(qvid->prep.geom.n_patches) *
+		                                         qvid->prep.patch_dim,
+		                                 777u, 0.5f);
+		mock_vision_case(mc, *qvid);
+	}
 	mock_siglip_variants(mc);
 
 	/* Missing code object / runtime library are reported, not fatal. */
