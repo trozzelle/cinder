@@ -113,9 +113,9 @@ constexpr size_t kSymFp8Wmma       = 270u;
 constexpr size_t kSymExl3          = 277u;
 constexpr size_t kSymExl3A8        = 333u; /* EXL3 INT8-activation group (mandatory) */
 constexpr size_t kSymFp4           = 336u;
-constexpr size_t kSymFitq          = 344u;
-constexpr size_t kSymFitqA8        = 361u; /* FITQ INT8-activation group (mandatory) */
-constexpr size_t kSymTotal         = 364u;
+constexpr size_t kSymFitq = 344u;
+constexpr size_t kSymFitqA8 = 361u; /* FITQ INT8-activation group (mandatory) */
+constexpr size_t kSymTotal = 364u;
 
 struct TempFile {
 	std::string path;
@@ -2964,35 +2964,39 @@ void test_hip_fp8_quant_registry()
 
 		/* E8M0 Tiled2D(1, 32) embed lookup (single token + token_ids_buf) */
 		HipWeight emb_mx8{};
-		emb_mx8.format           = WeightFormat::Fp8Block2D;
-		emb_mx8.type             = GgmlType::Unknown;
-		emb_mx8.n_planes         = 2u;
-		emb_mx8.bits             = 8u;
-		emb_mx8.plane_dtypes[0]  = PlaneDtype::F8E4M3;
+		emb_mx8.format = WeightFormat::Fp8Block2D;
+		emb_mx8.type = GgmlType::Unknown;
+		emb_mx8.n_planes = 2u;
+		emb_mx8.bits = 8u;
+		emb_mx8.plane_dtypes[0] = PlaneDtype::F8E4M3;
 		emb_mx8.plane_layouts[0] = PlaneLayout::RowMajor;
-		emb_mx8.plane_dtypes[1]  = PlaneDtype::E8M0;
+		emb_mx8.plane_dtypes[1] = PlaneDtype::E8M0;
 		emb_mx8.plane_layouts[1] = PlaneLayout::Tiled2D;
-		emb_mx8.bufs[0]          = fake_ptr(0x1800u);
-		emb_mx8.bufs[1]          = fake_ptr(0x2800u);
-		emb_mx8.row_bytes[0]     = 128u;
-		emb_mx8.row_bytes[1]     = 4u;
-		emb_mx8.tile_r[1]        = 1u;
-		emb_mx8.tile_k[1]        = 32u;
-		emb_mx8.K                = 128u;
-		emb_mx8.R                = 64u;
+		emb_mx8.bufs[0] = fake_ptr(0x1800u);
+		emb_mx8.bufs[1] = fake_ptr(0x2800u);
+		emb_mx8.row_bytes[0] = 128u;
+		emb_mx8.row_bytes[1] = 4u;
+		emb_mx8.tile_r[1] = 1u;
+		emb_mx8.tile_k[1] = 32u;
+		emb_mx8.K = 128u;
+		emb_mx8.R = 64u;
 		CHECK(reg.launch_embed(lc, emb_mx8, nullptr, fake_ptr(0x4800u), 1u, 128u, 5) == 0);
 		CHECK(cap.fn_name == "embed_lookup_fp8" && cap.gx == 1u && cap.bx == 256u);
 		CHECK(cap.ptrs[0] == 0x1800u && cap.ptrs[1] == 0x2800u);
-		CHECK(cap.ptrs[2] == reinterpret_cast<uintptr_t>(&dummy_sentinel) && cap.ptrs[3] == 0x4800u);
+		CHECK(cap.ptrs[2] == reinterpret_cast<uintptr_t>(&dummy_sentinel) &&
+		      cap.ptrs[3] == 0x4800u);
 		CHECK(cap.u32s[0] == 1u && cap.u32s[1] == 128u);
 		CHECK(cap.u32s[2] == static_cast<uint32_t>(PlaneDtype::E8M0));
 		CHECK(cap.u32s[3] == 2u && cap.u32s[4] == 128u);
-		CHECK(cap.u32s[5] == 1u && cap.u32s[6] == 32u && cap.u32s[7] == 4u && cap.u32s[8] == 0u);
+		CHECK(cap.u32s[5] == 1u && cap.u32s[6] == 32u && cap.u32s[7] == 4u &&
+		      cap.u32s[8] == 0u);
 		CHECK(cap.single_tok == 5);
 
-		CHECK(reg.launch_embed(lc, emb_mx8, fake_ptr(0x3800u), fake_ptr(0x4800u), 4u, 128u, -1) == 0);
+		CHECK(reg.launch_embed(lc, emb_mx8, fake_ptr(0x3800u), fake_ptr(0x4800u), 4u, 128u,
+		                       -1) == 0);
 		CHECK(cap.fn_name == "embed_lookup_fp8" && cap.gx == 4u && cap.ptrs[2] == 0x3800u &&
-		      cap.u32s[2] == static_cast<uint32_t>(PlaneDtype::E8M0) && cap.single_tok == -1);
+		      cap.u32s[2] == static_cast<uint32_t>(PlaneDtype::E8M0) &&
+		      cap.single_tok == -1);
 
 		/* Null-pointer launcher guards on launch_embed */
 		CHECK(reg.launch_embed(lc, emb, nullptr, fake_ptr(0x4000u), 2u, 195u, -1) == -EINVAL);
@@ -4511,19 +4515,35 @@ void test_hip_wmma_registry()
 
 		/* PlaneDtype::E8M0 Tiled2D(1, 32): GEMV at n=1 and native matmul_fp8_wmma_fp8 at n>=8 */
 		{
-			const HipWeight   w = wmma_fp8_weight(PlaneLayout::Tiled2D, PlaneDtype::E8M0, 1u, 32u, 0u, K, R, 0x1000u);
+			const HipWeight w = wmma_fp8_weight(PlaneLayout::Tiled2D, PlaneDtype::E8M0,
+			                                    1u, 32u, 0u, K, R, 0x1000u);
 			const WmmaFp8Meta m = wmma_fp8_meta(PlaneLayout::Tiled2D, 1u, 32u, K);
 			auto args = [&](uint32_t n) -> std::vector<uint64_t> {
-				return {0xA000u, 0x1000u, 0x1100u, dummy_p, 0xC000u, n, K, R,
-					static_cast<uint32_t>(PlaneDtype::E8M0), m.layout, w.row_bytes[0], m.tile_r, m.tile_k,
-					m.row_elems, 0u, 0u};
+				return {0xA000u,
+				        0x1000u,
+				        0x1100u,
+				        dummy_p,
+				        0xC000u,
+				        n,
+				        K,
+				        R,
+				        static_cast<uint32_t>(PlaneDtype::E8M0),
+				        m.layout,
+				        w.row_bytes[0],
+				        m.tile_r,
+				        m.tile_k,
+				        m.row_elems,
+				        0u,
+				        0u};
 			};
 			cap.launches.clear();
 			CHECK(reg.launch_matmul(lc, x_ptr, 1u, w, nullptr, y_ptr) == 0);
-			CHECK(wmma_expect_launch(cap, "matmul_fp8_gemv", (R + 3u) / 4u, 1u, 128u, args(1u)));
+			CHECK(wmma_expect_launch(cap, "matmul_fp8_gemv", (R + 3u) / 4u, 1u, 128u,
+			                         args(1u)));
 			cap.launches.clear();
 			CHECK(reg.launch_matmul(lc, x_ptr, 16u, w, nullptr, y_ptr) == 0);
-			CHECK(wmma_expect_launch(cap, "matmul_fp8_wmma_fp8", (R + 63u) / 64u, 1u, 128u, args(16u)));
+			CHECK(wmma_expect_launch(cap, "matmul_fp8_wmma_fp8", (R + 63u) / 64u, 1u,
+			                         128u, args(16u)));
 		}
 	}
 
@@ -4784,19 +4804,30 @@ void test_hip_wmma_registry()
 		}
 		/* PlaneDtype::E8M0 Tiled2D(1, 32) grouped MoE -> native FP8 x FP8 WMMA */
 		{
-			const HipExpertWeight g_mx8 = wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::E8M0, 1u, 32u, K, dff, 4u, 0x2000u);
-			const HipExpertWeight u_mx8 = wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::E8M0, 1u, 32u, K, dff, 4u, 0x3000u);
-			const HipExpertWeight d_mx8 = wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::E8M0, 1u, 32u, dff, K, 4u, 0x4000u);
+			const HipExpertWeight g_mx8 =
+				wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::E8M0, 1u, 32u, K,
+			                        dff, 4u, 0x2000u);
+			const HipExpertWeight u_mx8 =
+				wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::E8M0, 1u, 32u, K,
+			                        dff, 4u, 0x3000u);
+			const HipExpertWeight d_mx8 =
+				wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::E8M0, 1u, 32u,
+			                        dff, K, 4u, 0x4000u);
 			CHECK(reg.supports_grouped_moe_layer(g_mx8, u_mx8, false, d_mx8));
-			CHECK(gu_launch_ok(g_mx8, u_mx8, false, dff, true, 1u, 32u, PlaneLayout::Tiled2D, 1u, 32u, PlaneLayout::Tiled2D));
+			CHECK(gu_launch_ok(g_mx8, u_mx8, false, dff, true, 1u, 32u,
+			                   PlaneLayout::Tiled2D, 1u, 32u, PlaneLayout::Tiled2D));
 			const WmmaFp8Meta dm = wmma_fp8_meta(PlaneLayout::Tiled2D, 1u, 32u, dff);
 			cap.sig = kSigFp8Down;
 			cap.launches.clear();
-			CHECK(reg.launch_moe_grouped_down(lc, act, d_mx8, tile_map, tile_cnt, out, max_tiles, dff, K) == 0);
-			CHECK(wmma_expect_launch(cap, "moe_grouped_down_fp8_wmma_fp8", (K + 63u) / 64u, max_tiles, 128u,
-						 {0x8000u, 0x4000u, 0x4100u, 0x6000u, 0x7000u, 0x9000u, dff, K,
-						  static_cast<uint32_t>(PlaneDtype::E8M0), dm.layout, d_mx8.row_bytes[0],
-						  dm.tile_r, dm.tile_k, dm.row_elems, d_mx8.expert_stride[0], d_mx8.expert_stride[1]}));
+			CHECK(reg.launch_moe_grouped_down(lc, act, d_mx8, tile_map, tile_cnt, out,
+			                                  max_tiles, dff, K) == 0);
+			CHECK(wmma_expect_launch(
+				cap, "moe_grouped_down_fp8_wmma_fp8", (K + 63u) / 64u, max_tiles,
+				128u,
+				{0x8000u, 0x4000u, 0x4100u, 0x6000u, 0x7000u, 0x9000u, dff, K,
+			         static_cast<uint32_t>(PlaneDtype::E8M0), dm.layout,
+			         d_mx8.row_bytes[0], dm.tile_r, dm.tile_k, dm.row_elems,
+			         d_mx8.expert_stride[0], d_mx8.expert_stride[1]}));
 		}
 
 		const HipExpertWeight d0 = wmma_fp8_expert(PlaneLayout::InputVec, PlaneDtype::BF16, 1u, 1u, dff, K, 4u, 0x4000u);
@@ -6475,19 +6506,20 @@ void test_hip_exl3_registry()
 /* Native FP4 (NVFP4 block-16 & OCP MXFP4 block-32) HIP registry + E2E tests  */
 /* -------------------------------------------------------------------------- */
 
-constexpr const char *kSigFp4Embed   = "ppppp" "uuuuuuu";
+constexpr const char *kSigFp4Embed = "ppppp"
+				     "uuuuuuu";
 constexpr const char *kSigFp4Dense   = "pppppp" "uuuuuuu";
 constexpr const char *kSigFp4GateUp  = "ppppppppp" "uuuuuuuuuuuuu" "qqqqqq";
 constexpr const char *kSigFp4Down    = "ppppppp" "uuuuuuuuu" "qqq";
 constexpr const char *kSigFp4GroupGU = "pppppppppp" "uuuuuuuuu" "qqqqqq";
 constexpr const char *kSigFp4GroupDn = "ppppppp" "uuuuu" "qqq";
 static_assert(std::char_traits<char>::length(kSigFp4Embed) == 12u &&
-	      std::char_traits<char>::length(kSigFp4Dense) == 13u &&
-	      std::char_traits<char>::length(kSigFp4GateUp) == 28u &&
-	      std::char_traits<char>::length(kSigFp4Down) == 19u &&
-	      std::char_traits<char>::length(kSigFp4GroupGU) == 25u &&
-	      std::char_traits<char>::length(kSigFp4GroupDn) == 15u,
-	      "FP4 signature string lengths must match quant_fp4.hip parameter lists");
+                      std::char_traits<char>::length(kSigFp4Dense) == 13u &&
+                      std::char_traits<char>::length(kSigFp4GateUp) == 28u &&
+                      std::char_traits<char>::length(kSigFp4Down) == 19u &&
+                      std::char_traits<char>::length(kSigFp4GroupGU) == 25u &&
+                      std::char_traits<char>::length(kSigFp4GroupDn) == 15u,
+              "FP4 signature string lengths must match quant_fp4.hip parameter lists");
 
 struct Fp4TestSpec {
 	bool        is_mxfp4       = false;
@@ -6776,34 +6808,35 @@ void test_hip_fp4_registry()
 		cap.launches.clear();
 		CHECK(reg.launch_embed(lc, emb_mx, nullptr, out_buf, 1u, 64u, 5) == 0);
 		CHECK(wmma_expect_launch(cap, "embed_lookup_fp4", 1u, 1u, 256u,
-					 {0x1000u, 0x1100u, dummy_p, dummy_p, 0x300u,
-					  1u, 64u, 80u, emb_mx.row_bytes[0], emb_mx.row_bytes[1], kFp4FlagMxfp4, 5u}));
+		                         {0x1000u, 0x1100u, dummy_p, dummy_p, 0x300u, 1u, 64u, 80u,
+		                          emb_mx.row_bytes[0], emb_mx.row_bytes[1], kFp4FlagMxfp4,
+		                          5u}));
 
 		/* Multi-token NVFP4 2-plane (no global scale) */
 		const HipWeight emb_nv2 = fp4_test_weight(nv4_2pl, 48u, 80u, 0x1000u);
 		cap.launches.clear();
 		CHECK(reg.launch_embed(lc, emb_nv2, tok_buf, out_buf, 8u, 48u, -1) == 0);
 		CHECK(wmma_expect_launch(cap, "embed_lookup_fp4", 8u, 1u, 256u,
-					 {0x1000u, 0x1100u, dummy_p, 0x400u, 0x300u,
-					  8u, 48u, 80u, emb_nv2.row_bytes[0], emb_nv2.row_bytes[1], 0u,
-					  static_cast<uint32_t>(-1)}));
+		                         {0x1000u, 0x1100u, dummy_p, 0x400u, 0x300u, 8u, 48u, 80u,
+		                          emb_nv2.row_bytes[0], emb_nv2.row_bytes[1], 0u,
+		                          static_cast<uint32_t>(-1)}));
 
 		/* Multi-token NVFP4 3-plane with global scale */
 		const HipWeight emb_nv3 = fp4_test_weight(nv4_gsc, 48u, 80u, 0x1000u);
 		cap.launches.clear();
 		CHECK(reg.launch_embed(lc, emb_nv3, tok_buf, out_buf, 3u, 48u, -1) == 0);
 		CHECK(wmma_expect_launch(cap, "embed_lookup_fp4", 3u, 1u, 256u,
-					 {0x1000u, 0x1100u, 0x1200u, 0x400u, 0x300u,
-					  3u, 48u, 80u, emb_nv3.row_bytes[0], emb_nv3.row_bytes[1],
-					  kFp4FlagHasGlobalScale, static_cast<uint32_t>(-1)}));
+		                         {0x1000u, 0x1100u, 0x1200u, 0x400u, 0x300u, 3u, 48u, 80u,
+		                          emb_nv3.row_bytes[0], emb_nv3.row_bytes[1],
+		                          kFp4FlagHasGlobalScale, static_cast<uint32_t>(-1)}));
 
 		/* Multi-token NVFP4 4-plane (input_scale flag masked out of kernel flags) */
 		cap.launches.clear();
 		CHECK(reg.launch_embed(lc, fw, tok_buf, out_buf, 4u, 64u, -1) == 0);
 		CHECK(wmma_expect_launch(cap, "embed_lookup_fp4", 4u, 1u, 256u,
-					 {0x1000u, 0x1100u, 0x1200u, 0x400u, 0x300u,
-					  4u, 64u, 80u, fw.row_bytes[0], fw.row_bytes[1],
-					  kFp4FlagHasGlobalScale, static_cast<uint32_t>(-1)}));
+		                         {0x1000u, 0x1100u, 0x1200u, 0x400u, 0x300u, 4u, 64u, 80u,
+		                          fw.row_bytes[0], fw.row_bytes[1], kFp4FlagHasGlobalScale,
+		                          static_cast<uint32_t>(-1)}));
 
 		/* Negative checks: d_model != emb.K, null out_ptr, missing token_ids_buf, invalid weight */
 		cap.launches.clear();
@@ -6988,8 +7021,9 @@ void test_hip_fp4_registry()
 		CHECK(ops.format == WeightFormat::Fp4);
 		CHECK(std::strcmp(ops.name, "fp4") == 0);
 		auto empty = [](const Fp4HipState &s) -> bool {
-			return !s.fn_embed && !s.fn_gemv && !s.fn_wmma && !s.fn_moe_gu && !s.fn_moe_down &&
-			       !s.fn_moe_grouped_gu_wmma && !s.fn_moe_grouped_down_wmma && !s.fn_matmul_blocks;
+			return !s.fn_embed && !s.fn_gemv && !s.fn_wmma && !s.fn_moe_gu &&
+			       !s.fn_moe_down && !s.fn_moe_grouped_gu_wmma &&
+			       !s.fn_moe_grouped_down_wmma && !s.fn_matmul_blocks;
 		};
 		Fp4HipState st{};
 		MockLoader  ok;

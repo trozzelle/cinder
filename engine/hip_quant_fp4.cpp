@@ -76,14 +76,14 @@ int fp4_hip_load_functions(void *state,
 		hipFunction_t Fp4HipState::*slot;
 	};
 	static const Spec kSpecs[] = {
-		{"embed_lookup_fp4",                    &Fp4HipState::fn_embed},
-		{"matmul_fp4_gemv",                     &Fp4HipState::fn_gemv},
-		{"matmul_fp4_wmma",                     &Fp4HipState::fn_wmma},
-		{"moe_gate_up_swiglu_fp4",              &Fp4HipState::fn_moe_gu},
-		{"moe_down_weighted_reduce_fp4",        &Fp4HipState::fn_moe_down},
+		{"embed_lookup_fp4", &Fp4HipState::fn_embed},
+		{"matmul_fp4_gemv", &Fp4HipState::fn_gemv},
+		{"matmul_fp4_wmma", &Fp4HipState::fn_wmma},
+		{"moe_gate_up_swiglu_fp4", &Fp4HipState::fn_moe_gu},
+		{"moe_down_weighted_reduce_fp4", &Fp4HipState::fn_moe_down},
 		{"moe_grouped_gate_up_swiglu_fp4_wmma", &Fp4HipState::fn_moe_grouped_gu_wmma},
-		{"moe_grouped_down_fp4_wmma",           &Fp4HipState::fn_moe_grouped_down_wmma},
-		{"matmul_fp4_blocks",                   &Fp4HipState::fn_matmul_blocks},
+		{"moe_grouped_down_fp4_wmma", &Fp4HipState::fn_moe_grouped_down_wmma},
+		{"matmul_fp4_blocks", &Fp4HipState::fn_matmul_blocks},
 	};
 
 	Fp4HipState loaded{};
@@ -192,14 +192,9 @@ uint64_t fp4_global_scale_stride(const HipExpertWeight &w)
 /* Launchers                                                                  */
 /* -------------------------------------------------------------------------- */
 
-int fp4_hip_launch_embed(const void *state,
-			 const HipQuantLaunchCtx &lc,
-			 const HipWeight &emb,
-			 void *token_ids_buf,
-			 void *out_ptr,
-			 uint32_t n_tokens,
-			 uint32_t d_model,
-			 int32_t single_tok_id)
+int fp4_hip_launch_embed(const void *state, const HipQuantLaunchCtx &lc, const HipWeight &emb,
+                         void *token_ids_buf, void *out_ptr, uint32_t n_tokens, uint32_t d_model,
+                         int32_t single_tok_id)
 {
 	if (n_tokens == 0u || d_model == 0u)
 		return 0;
@@ -212,19 +207,17 @@ int fp4_hip_launch_embed(const void *state,
 	if (rc != 0)
 		return rc;
 
-	void    *w_buf      = emb.bufs[0];
-	void    *s_buf      = emb.bufs[1];
-	void    *gs_buf     = fp4_global_scale_ptr(emb, lc.dummy_buf);
-	void    *tok_ptr    = token_ids_buf ? token_ids_buf : lc.dummy_buf;
+	void *w_buf = emb.bufs[0];
+	void *s_buf = emb.bufs[1];
+	void *gs_buf = fp4_global_scale_ptr(emb, lc.dummy_buf);
+	void *tok_ptr = token_ids_buf ? token_ids_buf : lc.dummy_buf;
 	uint32_t vocab_size = emb.R;
-	uint32_t w_rb       = emb.row_bytes[0];
-	uint32_t s_rb       = emb.row_bytes[1];
-	uint32_t flags      = emb.format_flags & kFp4KernelMask;
+	uint32_t w_rb = emb.row_bytes[0];
+	uint32_t s_rb = emb.row_bytes[1];
+	uint32_t flags = emb.format_flags & kFp4KernelMask;
 
-	void *params[] = {
-		&w_buf, &s_buf, &gs_buf, &tok_ptr, &out_ptr,
-		&n_tokens, &d_model, &vocab_size, &w_rb, &s_rb, &flags, &single_tok_id
-	};
+	void *params[] = {&w_buf,   &s_buf,      &gs_buf, &tok_ptr, &out_ptr, &n_tokens,
+	                  &d_model, &vocab_size, &w_rb,   &s_rb,    &flags,   &single_tok_id};
 	return lc.launch_kernel(lc.ctx, st.fn_embed, n_tokens, 1u, 1u, 256u, 1u, 1u, 0u, params);
 }
 
