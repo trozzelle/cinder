@@ -187,6 +187,7 @@ Driver management, power/fan tuning, multi-device GPU scheduling (`macrdna gpu`)
 | --- | --- |
 | **Llama** | Llama 2 / 3 / 3.x dense models |
 | **Phi-3 / Phi-4** | Dense Phi-3, Phi-3.5, Phi-4, and Phi-4-mini (fused `qkv_proj` / `gate_up_proj`, partial RoPE, LongRoPE short/long switching, `<|end|>` stop token) |
+| **gpt-oss** | OpenAI `gpt-oss-20b` / `gpt-oss-120b` MoE (per-head attention sinks, alternating bounded-ring SWA, pre-gate router bias & softmax-after-topK, `GptOssSwiGlu` & per-expert biases, native 4D MXFP4 safetensors & GGUF, Harmony `<|return|>` stop token) |
 | **Mistral / Ministral / Mixtral** | Dense, pure & hybrid bounded-ring SWA, Mixtral MoE, `[INST]` & Mistral tool calling |
 | **Gemma 1 / 2 / 3** | Gemma 1, Gemma 2, and Gemma 3 text decoder (4-norm, GeGLU, softcapping, 1:1 / 5:1 bounded-ring SWA, local/global RoPE, QK-norm; multimodal Gemma 3 checkpoints also load their SigLIP vision encoder) |
 | **Qwen 2 / 2.5 / 3** | Dense Qwen2, Qwen2.5, and Qwen3 models |
