@@ -396,6 +396,7 @@ struct MetalLayerWeights {
 	id<MTLBuffer> attn_v_bias      = nil;
 	id<MTLBuffer> attn_output_bias = nil;
 	bool has_fused_qkv = false;
+	bool split_fused_qkv = false;
 	MetalWeight attn_qkv_full;
 	id<MTLBuffer> attn_qkv_bias = nil;
 	id<MTLBuffer> attn_q_norm_w    = nil;
@@ -2199,6 +2200,11 @@ public:
 				*err = "Metal device not initialized";
 			return -ENODEV;
 		}
+		if (layers_.empty() && !has_head_ && !has_embed_) {
+			if (err)
+				*err = "cannot load LoRA adapter before loading a base model";
+			return -EINVAL;
+		}
 
 		MetalLoraAdapter loaded;
 		loaded.targets.reserve(adapter.tensors.size());
@@ -2230,6 +2236,7 @@ public:
 
 				bool fused_qkv = false;
 				bool fused_gu = false;
+				bool split_qkv = false;
 				if (t.key.layer_idx >= 0) {
 					const size_t local_idx =
 						static_cast<size_t>(t.key.layer_idx) - layer_start_;
@@ -2238,12 +2245,91 @@ public:
 					const MetalLayerWeights &lw = layers_[local_idx];
 					fused_qkv = lw.has_fused_qkv && lw.attn_qkv_full.valid();
 					fused_gu = lw.has_ffn_gate_up && lw.ffn_gate_up.valid();
+					split_qkv = lw.split_fused_qkv;
 				}
 
 				ResolvedLoraTarget resolved{};
 				if (!resolve_lora_target_for_model(t, cfg_, fused_qkv, fused_gu,
 				                                   resolved, err))
 					return -EINVAL;
+
+				if (t.key.target == LoraTarget::AttnQkv && split_qkv) {
+					const MetalLayerWeights &lw =
+						layers_[static_cast<size_t>(t.key.layer_idx) -
+					                layer_start_];
+					if (!lw.attn_q.valid() || !lw.attn_k.valid() ||
+					    !lw.attn_v.valid()) {
+						if (err) {
+							*err = "LoRA target '" + t.canonical_name +
+							       "' does not match a loaded "
+							       "projection on Metal backend";
+						}
+						return -EINVAL;
+					}
+					const uint64_t expected_out =
+						static_cast<uint64_t>(lw.attn_q.R) + lw.attn_k.R +
+						lw.attn_v.R;
+					if (lw.attn_q.K != t.in_dim || lw.attn_k.K != t.in_dim ||
+					    lw.attn_v.K != t.in_dim || expected_out != t.out_dim) {
+						if (err) {
+							*err = "LoRA shape mismatch for '" +
+							       t.canonical_name + "' (adapter in=" +
+							       std::to_string(t.in_dim) +
+							       " out=" + std::to_string(t.out_dim) +
+							       ", base in=" +
+							       std::to_string(lw.attn_q.K) +
+							       " out=" +
+							       std::to_string(expected_out) + ")";
+						}
+						return -EINVAL;
+					}
+					id<MTLBuffer> shared_a = upload_raw_buf(
+						t.a_f16.data(), t.a_f16.size() * sizeof(uint16_t));
+					if (shared_a == nil) {
+						if (err)
+							*err = "failed to allocate Metal buffer "
+							       "for LoRA adapter";
+						return -ENOMEM;
+					}
+					struct SplitSlice {
+						LoraTarget target;
+						uint32_t row_off;
+						uint32_t out_dim;
+					};
+					const SplitSlice slices[3] = {
+						{LoraTarget::AttnQ, 0u, lw.attn_q.R},
+						{LoraTarget::AttnK, lw.attn_q.R, lw.attn_k.R},
+						{LoraTarget::AttnV, lw.attn_q.R + lw.attn_k.R,
+					         lw.attn_v.R},
+					};
+					for (const SplitSlice &sl : slices) {
+						MetalLoraTarget mt;
+						mt.base_key =
+							LoraSlotKey{t.key.layer_idx, sl.target};
+						mt.in_dim = t.in_dim;
+						mt.out_dim = sl.out_dim;
+						mt.out_offset = 0u;
+						mt.rank = t.rank;
+						mt.base_scale = t.base_scale;
+						mt.a_buf = [shared_a retain];
+						mt.b_buf = upload_raw_buf(
+							t.b_f16.data() +
+								static_cast<size_t>(sl.row_off) *
+									t.rank,
+							static_cast<size_t>(sl.out_dim) * t.rank *
+								sizeof(uint16_t));
+						if (mt.b_buf == nil) {
+							release_buf(shared_a);
+							if (err)
+								*err = "failed to allocate Metal "
+								       "buffer for LoRA adapter";
+							return -ENOMEM;
+						}
+						loaded.targets.push_back(std::move(mt));
+					}
+					release_buf(shared_a);
+					continue;
+				}
 
 				const MetalWeight *base =
 					find_loaded_base_weight(resolved.base_key);
@@ -4445,6 +4531,7 @@ private:
 		release_weight(lw.attn_qkv_full);
 		release_buf(lw.attn_qkv_bias);
 		lw.has_fused_qkv = false;
+		lw.split_fused_qkv = false;
 		release_buf(lw.attn_q_norm_w);
 		release_buf(lw.attn_k_norm_w);
 		release_buf(lw.attn_sinks);
@@ -6216,6 +6303,7 @@ private:
 				if (cfg_.is_bidirectional()) {
 					if ((rc = upload_fused_qkv(m.full_attn, lw)) != 0)
 						return rc;
+					lw.split_fused_qkv = true;
 				} else {
 					if ((rc = upload_matrix_weight(*m.full_attn.qkv,
 					                               lw.attn_qkv_full)) != 0)

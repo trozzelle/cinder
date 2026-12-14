@@ -771,12 +771,382 @@ void run_parity_for_store(const SyntheticLoraSuite &s, const ModelStore &store, 
 	            test_lifecycle ? " + lifecycle" : "");
 }
 
+void test_metal_lora_unloaded_rejects(const LoraAdapter &ad)
+{
+	std::string err;
+	auto mtl_empty = create_metal_backend(nullptr);
+	CHECK(mtl_empty != nullptr, "create_metal_backend");
+	CHECK(mtl_empty->load_lora_adapter(1u, ad, &err) == -EINVAL,
+	      "load_lora_adapter before load_model must fail with -EINVAL");
+	CHECK(err.find("before loading a base model") != std::string::npos,
+	      "unloaded error message should mention missing base model");
+	std::printf("[PASS] metal_lora_unloaded_rejects\n");
+}
+
+void test_metal_lora_fused_causal()
+{
+	std::mt19937 rng(20261215u);
+	std::normal_distribution<float> wdist(0.0f, 0.06f);
+	auto rand_vec = [&](size_t n) {
+		std::vector<float> v(n);
+		for (float &x : v)
+			x = wdist(rng);
+		return v;
+	};
+	auto rand_f16_exact = [&](size_t n) {
+		std::vector<float> v(n);
+		for (float &x : v)
+			x = f16_to_f32(f32_to_f16(wdist(rng)));
+		return v;
+	};
+
+	SyntheticLoraSuite s;
+	const uint32_t q_dim = s.NH * s.HD;
+	const uint32_t kv_dim = s.NKV * s.HD;
+	const uint32_t qkv_dim = q_dim + 2u * kv_dim;
+
+	JsonValue cfg = JsonValue::make_object();
+	cfg["model_type"] = "qwen3";
+	cfg["vocab_size"] = static_cast<int64_t>(s.V);
+	cfg["num_hidden_layers"] = static_cast<int64_t>(s.L);
+	cfg["hidden_size"] = static_cast<int64_t>(s.D);
+	cfg["intermediate_size"] = static_cast<int64_t>(s.FF);
+	cfg["num_attention_heads"] = static_cast<int64_t>(s.NH);
+	cfg["num_key_value_heads"] = static_cast<int64_t>(s.NKV);
+	cfg["head_dim"] = static_cast<int64_t>(s.HD);
+	cfg["rms_norm_eps"] = 1e-6;
+	cfg["rope_theta"] = 10000.0;
+	cfg["max_position_embeddings"] = 2048;
+	cfg["bos_token_id"] = 2;
+	cfg["eos_token_id"] = 1;
+	cfg["tie_word_embeddings"] = false;
+	write_text(s.base_dir.path / "config.json", json_stringify(cfg));
+	write_minimal_tokenizer(s.base_dir.path, s.V);
+
+	std::vector<SfTensor> ts;
+	add_bf16_tensor(ts, "model.embed_tokens.weight", {s.V, s.D}, rand_vec(s.V * s.D));
+	add_bf16_tensor(ts, "model.norm.weight", {s.D}, std::vector<float>(s.D, 1.0f));
+	add_bf16_tensor(ts, "lm_head.weight", {s.V, s.D}, rand_vec(s.V * s.D));
+	for (uint32_t l = 0u; l < s.L; l++) {
+		const std::string lp = "model.layers." + std::to_string(l) + ".";
+		add_bf16_tensor(ts, lp + "input_layernorm.weight", {s.D},
+		                std::vector<float>(s.D, 1.0f));
+		add_bf16_tensor(ts, lp + "post_attention_layernorm.weight", {s.D},
+		                std::vector<float>(s.D, 1.0f));
+		add_bf16_tensor(ts, lp + "self_attn.q_norm.weight", {s.HD},
+		                std::vector<float>(s.HD, 1.0f));
+		add_bf16_tensor(ts, lp + "self_attn.k_norm.weight", {s.HD},
+		                std::vector<float>(s.HD, 1.0f));
+		add_bf16_tensor(ts, lp + "self_attn.qkv_proj.weight", {qkv_dim, s.D},
+		                rand_vec(qkv_dim * s.D));
+		add_bf16_tensor(ts, lp + "self_attn.o_proj.weight", {s.D, q_dim},
+		                rand_vec(s.D * q_dim));
+		add_bf16_tensor(ts, lp + "mlp.gate_up_proj.weight", {2u * s.FF, s.D},
+		                rand_vec(2u * s.FF * s.D));
+		add_bf16_tensor(ts, lp + "mlp.down_proj.weight", {s.D, s.FF}, rand_vec(s.D * s.FF));
+	}
+	write_safetensors_file(s.base_dir.path / "model.safetensors", ts);
+
+	/* Adapter 1: separate LoRA targets resolving onto fused attn_qkv and ffn_gate_up with out_offset. */
+	const uint32_t R1 = 4u;
+	std::vector<SfTensor> ad1_ts;
+	for (uint32_t l = 0u; l < s.L; l++) {
+		const std::string lp = "model.layers." + std::to_string(l) + ".";
+		struct TargetDims {
+			std::string stem;
+			uint32_t out_d;
+			uint32_t in_d;
+		};
+		const TargetDims tlist[] = {
+			{lp + "self_attn.q_proj", q_dim, s.D},
+			{lp + "self_attn.k_proj", kv_dim, s.D},
+			{lp + "self_attn.v_proj", kv_dim, s.D},
+			{lp + "mlp.gate_proj", s.FF, s.D},
+			{lp + "mlp.up_proj", s.FF, s.D},
+		};
+		for (const auto &td : tlist) {
+			add_f32_tensor(ad1_ts, "base_model.model." + td.stem + ".lora_A.weight",
+			               {R1, td.in_d}, rand_f16_exact(R1 * td.in_d));
+			add_f32_tensor(ad1_ts, "base_model.model." + td.stem + ".lora_B.weight",
+			               {td.out_d, R1}, rand_f16_exact(td.out_d * R1));
+		}
+	}
+	write_text(s.ad1_dir.path / "adapter_config.json",
+	           R"({"peft_type":"LORA","r":4,"lora_alpha":6})");
+	write_safetensors_file(s.ad1_dir.path / "adapter_model.safetensors", ad1_ts);
+
+	/* Adapter 2: direct fused LoRA targets (self_attn.qkv_proj + mlp.gate_up_proj). */
+	const uint32_t R2 = 3u;
+	std::vector<SfTensor> ad2_ts;
+	for (uint32_t l = 0u; l < s.L; l++) {
+		const std::string lp = "model.layers." + std::to_string(l) + ".";
+		add_f32_tensor(ad2_ts,
+		               "base_model.model." + lp + "self_attn.qkv_proj.lora_A.weight",
+		               {R2, s.D}, rand_f16_exact(R2 * s.D));
+		add_f32_tensor(ad2_ts,
+		               "base_model.model." + lp + "self_attn.qkv_proj.lora_B.weight",
+		               {qkv_dim, R2}, rand_f16_exact(qkv_dim * R2));
+		add_f32_tensor(ad2_ts, "base_model.model." + lp + "mlp.gate_up_proj.lora_A.weight",
+		               {R2, s.D}, rand_f16_exact(R2 * s.D));
+		add_f32_tensor(ad2_ts, "base_model.model." + lp + "mlp.gate_up_proj.lora_B.weight",
+		               {2u * s.FF, R2}, rand_f16_exact(2u * s.FF * R2));
+	}
+	write_text(s.ad2_dir.path / "adapter_config.json",
+	           R"({"peft_type":"LORA","r":3,"lora_alpha":6})");
+	write_safetensors_file(s.ad2_dir.path / "adapter_model.safetensors", ad2_ts);
+
+	std::unique_ptr<ModelStore> store;
+	std::string err;
+	CHECK(open_model_store(s.base_dir.path.string(), store, &err) == 0, err.c_str());
+	CHECK(store->parse_model_config(s.cfg, &err) == 0, err.c_str());
+	CHECK(load_lora_adapter(s.ad1_dir.path.string(), &s.cfg, s.ad1, &err) == 0, err.c_str());
+	CHECK(load_lora_adapter(s.ad2_dir.path.string(), &s.cfg, s.ad2, &err) == 0, err.c_str());
+
+	run_parity_for_store(s, *store, "fused_causal", true);
+}
+
+void test_metal_lora_modernbert_split_qkv()
+{
+	std::mt19937 rng(20261216u);
+	std::normal_distribution<float> wdist(0.0f, 0.06f);
+	auto rand_vec = [&](size_t n) {
+		std::vector<float> v(n);
+		for (float &x : v)
+			x = wdist(rng);
+		return v;
+	};
+	auto rand_f16_exact = [&](size_t n) {
+		std::vector<float> v(n);
+		for (float &x : v)
+			x = f16_to_f32(f32_to_f16(wdist(rng)));
+		return v;
+	};
+
+	const uint32_t V = 64u, L = 2u, D = 128u, FF = 128u, NH = 4u, HD = 32u;
+	TempDir base_dir{"mbert_base"};
+	TempDir ad1_dir{"mbert_ad1"};
+	TempDir ad2_dir{"mbert_ad2"};
+
+	const std::string cfg_json = "{\n"
+				     "\t\"model_type\": \"modernbert\",\n"
+				     "\t\"architectures\": [\"ModernBertModel\"],\n"
+				     "\t\"hidden_size\": 128,\n"
+				     "\t\"num_hidden_layers\": 2,\n"
+				     "\t\"num_attention_heads\": 4,\n"
+				     "\t\"intermediate_size\": 128,\n"
+				     "\t\"vocab_size\": 64,\n"
+				     "\t\"max_position_embeddings\": 256,\n"
+				     "\t\"norm_eps\": 1e-5,\n"
+				     "\t\"global_rope_theta\": 160000.0,\n"
+				     "\t\"local_rope_theta\": 10000.0,\n"
+				     "\t\"global_attn_every_n_layers\": 2,\n"
+				     "\t\"local_attention\": 16,\n"
+				     "\t\"classifier_pooling\": \"mean\"\n"
+				     "}";
+	write_text(base_dir.path / "config.json", cfg_json);
+	write_minimal_tokenizer(base_dir.path, V);
+
+	std::vector<SfTensor> ts;
+	add_bf16_tensor(ts, "model.embeddings.tok_embeddings.weight", {V, D}, rand_vec(V * D));
+	add_bf16_tensor(ts, "model.embeddings.norm.weight", {D}, std::vector<float>(D, 1.0f));
+	for (uint32_t l = 0u; l < L; l++) {
+		const std::string lp = "model.layers." + std::to_string(l) + ".";
+		if (l > 0u)
+			add_bf16_tensor(ts, lp + "attn_norm.weight", {D},
+			                std::vector<float>(D, 1.0f));
+		add_bf16_tensor(ts, lp + "attn.Wqkv.weight", {3u * D, D}, rand_vec(3u * D * D));
+		add_f32_tensor(ts, lp + "attn.Wqkv.bias", {3u * D}, rand_vec(3u * D));
+		add_bf16_tensor(ts, lp + "attn.Wo.weight", {D, D}, rand_vec(D * D));
+		add_bf16_tensor(ts, lp + "mlp_norm.weight", {D}, std::vector<float>(D, 1.0f));
+		add_bf16_tensor(ts, lp + "mlp.Wi.weight", {2u * FF, D}, rand_vec(2u * FF * D));
+		add_bf16_tensor(ts, lp + "mlp.Wo.weight", {D, FF}, rand_vec(D * FF));
+	}
+	add_bf16_tensor(ts, "model.final_norm.weight", {D}, std::vector<float>(D, 1.0f));
+	write_safetensors_file(base_dir.path / "model.safetensors", ts);
+
+	/* Adapter 1: fused ModernBERT Wqkv + Wi + Wo projections across all layers. */
+	const uint32_t R1 = 4u;
+	std::vector<SfTensor> ad1_ts;
+	for (uint32_t l = 0u; l < L; l++) {
+		const std::string lp = "model.layers." + std::to_string(l) + ".";
+		struct TargetDims {
+			std::string stem;
+			uint32_t out_d;
+			uint32_t in_d;
+		};
+		const TargetDims tlist[] = {
+			{lp + "attn.Wqkv", 3u * D, D},
+			{lp + "attn.Wo", D, D},
+			{lp + "mlp.Wi", 2u * FF, D},
+			{lp + "mlp.Wo", D, FF},
+		};
+		for (const auto &td : tlist) {
+			add_f32_tensor(ad1_ts, "base_model.model." + td.stem + ".lora_A.weight",
+			               {R1, td.in_d}, rand_f16_exact(R1 * td.in_d));
+			add_f32_tensor(ad1_ts, "base_model.model." + td.stem + ".lora_B.weight",
+			               {td.out_d, R1}, rand_f16_exact(td.out_d * R1));
+		}
+	}
+	write_text(ad1_dir.path / "adapter_config.json",
+	           R"({"peft_type":"LORA","r":4,"lora_alpha":8})");
+	write_safetensors_file(ad1_dir.path / "adapter_model.safetensors", ad1_ts);
+
+	/* Adapter 2: second stacked Wqkv/Wi adapter on layer 0 + split q_proj/up_proj on layer 1. */
+	const uint32_t R2 = 2u;
+	std::vector<SfTensor> ad2_ts;
+	{
+		const std::string lp0 = "model.layers.0.";
+		add_f32_tensor(ad2_ts, "base_model.model." + lp0 + "attn.Wqkv.lora_A.weight",
+		               {R2, D}, rand_f16_exact(R2 * D));
+		add_f32_tensor(ad2_ts, "base_model.model." + lp0 + "attn.Wqkv.lora_B.weight",
+		               {3u * D, R2}, rand_f16_exact(3u * D * R2));
+		add_f32_tensor(ad2_ts, "base_model.model." + lp0 + "mlp.Wi.lora_A.weight", {R2, D},
+		               rand_f16_exact(R2 * D));
+		add_f32_tensor(ad2_ts, "base_model.model." + lp0 + "mlp.Wi.lora_B.weight",
+		               {2u * FF, R2}, rand_f16_exact(2u * FF * R2));
+		const std::string lp1 = "model.layers.1.";
+		add_f32_tensor(ad2_ts, "base_model.model." + lp1 + "self_attn.q_proj.lora_A.weight",
+		               {R2, D}, rand_f16_exact(R2 * D));
+		add_f32_tensor(ad2_ts, "base_model.model." + lp1 + "self_attn.q_proj.lora_B.weight",
+		               {NH * HD, R2}, rand_f16_exact(NH * HD * R2));
+		add_f32_tensor(ad2_ts, "base_model.model." + lp1 + "mlp.up_proj.lora_A.weight",
+		               {R2, D}, rand_f16_exact(R2 * D));
+		add_f32_tensor(ad2_ts, "base_model.model." + lp1 + "mlp.up_proj.lora_B.weight",
+		               {FF, R2}, rand_f16_exact(FF * R2));
+	}
+	write_text(ad2_dir.path / "adapter_config.json",
+	           R"({"peft_type":"LORA","r":2,"lora_alpha":4})");
+	write_safetensors_file(ad2_dir.path / "adapter_model.safetensors", ad2_ts);
+
+	std::unique_ptr<ModelStore> store;
+	std::string err;
+	CHECK(open_model_store(base_dir.path.string(), store, &err) == 0, err.c_str());
+	ModelConfig cfg{};
+	CHECK(store->parse_model_config(cfg, &err) == 0, err.c_str());
+	CHECK(cfg.is_bidirectional(), "ModernBERT config must be bidirectional");
+
+	LoraAdapter ad1, ad2;
+	CHECK(load_lora_adapter(ad1_dir.path.string(), &cfg, ad1, &err) == 0, err.c_str());
+	CHECK(load_lora_adapter(ad2_dir.path.string(), &cfg, ad2, &err) == 0, err.c_str());
+
+	const std::vector<int32_t> toks = {2, 7, 13, 19, 27, 35, 44, 59};
+	const uint32_t N = static_cast<uint32_t>(toks.size());
+	const ActiveLoraBinding stack[2] = {{1u, 0.75f}, {2u, 1.25f}};
+
+	auto cpu = create_cpu_backend();
+	CHECK(cpu != nullptr, "create_cpu_backend");
+	CHECK(cpu->load_model(*store, cfg, 0u, L, true, true) == 0, "cpu load modernbert");
+	KvPoolConfig kpc{};
+	kpc.max_seq_len = cfg.max_seq_len;
+	kpc.max_slots = 1u;
+	CHECK(cpu->alloc_state_paged(kpc) == 0, "cpu alloc_state_paged modernbert");
+
+	std::vector<float> cpu_base(static_cast<size_t>(N) * D, 0.0f);
+	cpu->reset_slot(0u);
+	CHECK(cpu->embed_tokens(toks.data(), N) == 0 &&
+	              cpu->run_layer_range_slot(0u, L, 0u, 0u, N) == 0 &&
+	              cpu->extract_last_hidden(N, cpu_base.data()) == 0,
+	      "cpu base modernbert");
+
+	CHECK(cpu->load_lora_adapter(1u, ad1, &err) == 0, err.c_str());
+	CHECK(cpu->load_lora_adapter(2u, ad2, &err) == 0, err.c_str());
+	CHECK(cpu->set_active_loras(stack, 2u) == 0, "cpu activate modernbert LoRAs");
+	std::vector<float> cpu_lora(static_cast<size_t>(N) * D, 0.0f);
+	cpu->reset_slot(0u);
+	CHECK(cpu->embed_tokens(toks.data(), N) == 0 &&
+	              cpu->run_layer_range_slot(0u, L, 0u, 0u, N) == 0 &&
+	              cpu->extract_last_hidden(N, cpu_lora.data()) == 0,
+	      "cpu lora modernbert");
+
+	double cpu_shift = 0.0;
+	for (size_t i = 0u; i < cpu_lora.size(); i++)
+		cpu_shift = std::max<double>(cpu_shift, std::fabs(cpu_lora[i] - cpu_base[i]));
+	CHECK(cpu_shift > 1e-3, "ModernBERT LoRA must shift hidden states relative to base");
+
+	static constexpr MatmulPath kPaths[] = {
+		MatmulPath::Auto,
+		MatmulPath::Scalar,
+		MatmulPath::Wmma,
+		MatmulPath::Mpp,
+	};
+	for (MatmulPath mp : kPaths) {
+		auto mtl = create_metal_backend(nullptr);
+		CHECK(mtl != nullptr, "create_metal_backend");
+		const int mrc = mtl->set_matmul_path(mp);
+		if (mp == MatmulPath::Mpp && mrc == -ENOTSUP)
+			continue;
+		CHECK(mrc == 0, "set_matmul_path");
+		CHECK(mtl->load_model(*store, cfg, 0u, L, true, true) == 0,
+		      "metal load modernbert");
+		CHECK(mtl->alloc_state_paged(kpc) == 0, "metal alloc_state_paged modernbert");
+
+		std::vector<float> mtl_base(static_cast<size_t>(N) * D, 0.0f);
+		mtl->reset_slot(0u);
+		CHECK(mtl->embed_tokens(toks.data(), N) == 0 &&
+		              mtl->run_layer_range_slot(0u, L, 0u, 0u, N) == 0 &&
+		              mtl->extract_last_hidden(N, mtl_base.data()) == 0,
+		      "metal base modernbert");
+
+		CHECK(mtl->load_lora_adapter(1u, ad1, &err) == 0, err.c_str());
+		CHECK(mtl->load_lora_adapter(2u, ad2, &err) == 0, err.c_str());
+		CHECK(mtl->set_active_loras(stack, 2u) == 0, "metal activate modernbert LoRAs");
+
+		std::vector<float> mtl_lora(static_cast<size_t>(N) * D, 0.0f);
+		mtl->reset_slot(0u);
+		CHECK(mtl->embed_tokens(toks.data(), N) == 0 &&
+		              mtl->run_layer_range_slot(0u, L, 0u, 0u, N) == 0 &&
+		              mtl->extract_last_hidden(N, mtl_lora.data()) == 0,
+		      "metal lora modernbert");
+
+		const ParityErr ep = compare_logits(mtl_lora, cpu_lora);
+		const double max_rel = (mp == MatmulPath::Scalar) ? 2e-3 : 1e-2;
+		if (!ep.finite || ep.rel_l2 > max_rel) {
+			std::fprintf(stderr,
+			             "[FAIL] modernbert path=%s: fin=%d rel=%.5g abs=%.5g "
+			             "limit=%.5g\n",
+			             path_name(mp), ep.finite ? 1 : 0, ep.rel_l2, ep.max_abs,
+			             max_rel);
+			g_fails++;
+		}
+
+		if (mp == MatmulPath::Auto) {
+			CHECK(mtl->set_active_loras(nullptr, 0u) == 0,
+			      "metal deactivate modernbert LoRAs");
+			std::vector<float> restored(static_cast<size_t>(N) * D, 0.0f);
+			mtl->reset_slot(0u);
+			CHECK(mtl->embed_tokens(toks.data(), N) == 0 &&
+			              mtl->run_layer_range_slot(0u, L, 0u, 0u, N) == 0 &&
+			              mtl->extract_last_hidden(N, restored.data()) == 0,
+			      "metal restored modernbert");
+			for (size_t i = 0u; i < restored.size(); i++) {
+				CHECK(restored[i] == mtl_base[i],
+				      "deactivated ModernBERT hidden states must match base "
+				      "bit-for-bit");
+			}
+
+			LoraAdapter bad = ad1;
+			for (LoraTensor &lt : bad.tensors) {
+				if (lt.key.target == LoraTarget::AttnQkv) {
+					lt.out_dim -= 16u;
+					lt.b_f16.resize(static_cast<size_t>(lt.out_dim) * lt.rank);
+					break;
+				}
+			}
+			CHECK(mtl->load_lora_adapter(99u, bad, &err) == -EINVAL,
+			      "split Wqkv shape mismatch must fail with -EINVAL");
+		}
+	}
+	std::printf("[PASS] metal_lora_modernbert_split_qkv (Wqkv + Wi, Scalar/Wmma/Mpp/Auto)\n");
+}
+
 void test_metal_lora_bf16_and_quantized()
 {
 	SyntheticLoraSuite suite;
 	build_synthetic_suite(suite);
 	if (g_fails != 0)
 		return;
+
+	test_metal_lora_unloaded_rejects(suite.ad1);
 
 	std::unique_ptr<ModelStore> bf16_store;
 	std::string err;
@@ -802,6 +1172,8 @@ int main()
 {
 	test_metal_lora_kernels_direct();
 	test_metal_lora_bf16_and_quantized();
+	test_metal_lora_fused_causal();
+	test_metal_lora_modernbert_split_qkv();
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_lora_metal: %d FAILURES\n", g_fails);
