@@ -10,6 +10,7 @@
 
 #include "cli/cinder_models.h"
 #include "cli/cinder_toml.h"
+#include "lora.h"
 #include "vision_config.h"
 
 #include <algorithm>
@@ -567,6 +568,7 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--context-len", "context_len"},
 	{"--context", "context_len"},
 	{"--weights", "weights"},
+	{"--lora", "loras"},
 	{"--kv-type", "kv_type"},
 	{"--kv-type-k", "kv_type_k"},
 	{"--kv-type-v", "kv_type_v"},
@@ -756,6 +758,7 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	                                  "idle_ttl",
 	                                  "context_len",
 	                                  "weights",
+	                                  "loras",
 	                                  "kv_type",
 	                                  "kv_type_k",
 	                                  "kv_type_v",
@@ -1091,6 +1094,73 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 		return rc;
 	if (int rc = resolve_optional("mmproj", m.mmproj, m.mmproj_path))
 		return rc;
+
+	if (const TomlValue *lv = t.find("loras")) {
+		if (!lv->is_array())
+			return d.fail(lv->line, "loras must be an array of strings");
+		std::set<std::string> seen_names;
+		for (const TomlValue &el : lv->items) {
+			if (!el.is_string() || el.str.empty())
+				return d.fail(el.line,
+				              "each entry in loras must be a non-empty string");
+			LoraSpec spec{};
+			std::string lerr;
+			if (!parse_lora_spec(el.str, spec, &lerr))
+				return d.fail(el.line,
+				              "invalid loras entry '" + el.str + "': " + lerr);
+			std::string resolved_path = spec.path;
+			if (!resolved_path.empty() && resolved_path[0] == '~') {
+				if (const char *home = std::getenv("HOME");
+				    home && home[0] != '\0') {
+					if (resolved_path.size() == 1u)
+						resolved_path = home;
+					else if (resolved_path[1] == '/')
+						resolved_path = std::string(home) +
+						                resolved_path.substr(1u);
+				}
+			} else if (!resolved_path.empty() && resolved_path[0] != '/' &&
+			           !ctx.config_dir.empty()) {
+				resolved_path =
+					normalize_lexical(ctx.config_dir + "/" + resolved_path);
+			}
+			struct stat st = {};
+			if (::stat(resolved_path.c_str(), &st) != 0) {
+				return d.fail(el.line, "loras path not found: " + resolved_path,
+				              -ENOENT);
+			}
+			if (!spec.name.empty()) {
+				if (spec.name.rfind("__default_", 0u) == 0u) {
+					return d.fail(el.line,
+					              "loras adapter name prefix '__default_' is "
+					              "reserved");
+				}
+				if (!seen_names.insert(spec.name).second) {
+					return d.fail(el.line, "duplicate LoRA adapter name '" +
+					                               spec.name + "' on model '" +
+					                               m.id + "'");
+				}
+				if (int rc = register_name(d, routes, m.id + ":" + spec.name,
+				                           el.line))
+					return rc;
+				for (const auto &alias : m.aliases) {
+					if (int rc = register_name(
+						    d, routes, alias + ":" + spec.name, el.line))
+						return rc;
+				}
+				m.lora_names.push_back(spec.name);
+			}
+			char scale_buf[32];
+			std::snprintf(scale_buf, sizeof(scale_buf), "%.9g",
+			              static_cast<double>(spec.scale));
+			std::string out_spec;
+			if (!spec.name.empty())
+				out_spec = spec.name + "=";
+			out_spec += resolved_path;
+			out_spec += ":";
+			out_spec += scale_buf;
+			m.loras.push_back(std::move(out_spec));
+		}
+	}
 	return 0;
 }
 
@@ -1563,13 +1633,14 @@ int load_router_config(const std::string &toml_path,
 	return 0;
 }
 
-bool resolve_router_model_name(const RouterConfig &cfg,
-			       std::string_view requested,
-			       const RouterModelConfig *&out_model,
-			       const RouterProfile *&out_profile)
+bool resolve_router_model_name(const RouterConfig &cfg, std::string_view requested,
+                               const RouterModelConfig *&out_model,
+                               const RouterProfile *&out_profile, std::string *out_lora_name)
 {
 	out_model   = nullptr;
 	out_profile = nullptr;
+	if (out_lora_name)
+		out_lora_name->clear();
 	if (requested.empty())
 		return false;
 
@@ -1599,6 +1670,14 @@ bool resolve_router_model_name(const RouterConfig &cfg,
 			if (p.name == prof) {
 				out_model   = &m;
 				out_profile = &p;
+				return true;
+			}
+		}
+		for (const auto &ln : m.lora_names) {
+			if (ln == prof) {
+				out_model = &m;
+				if (out_lora_name)
+					*out_lora_name = ln;
 				return true;
 			}
 		}

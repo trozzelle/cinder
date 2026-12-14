@@ -462,6 +462,11 @@ private:
 	void handle_detokenize(int fd, const std::string &body);
 	void handle_responses(int fd, const std::string &body,
 			      const std::unordered_map<std::string, std::string> &headers);
+	void handle_loras_list(int fd);
+	void handle_loras_load(int fd, const std::string &body);
+	void handle_loras_delete(int fd, const std::string &name);
+	int parse_request_lora_selection(const JsonValue &j, GenerateRequest &req,
+	                                 std::string &err) const;
 
 	/* Ollama-compatible /api routes (engine/server_ollama.h); defined at the end of server.cpp. */
 	void handle_ollama_tags(int fd);

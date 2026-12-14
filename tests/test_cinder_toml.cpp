@@ -1691,6 +1691,63 @@ void test_router_config_weights_isq()
 	std::printf("  [PASS] router config ISQ weights inheritance, normalization & validation\n");
 }
 
+void test_router_config_loras()
+{
+	unsetenv("CINDER_AUTO_POLICY");
+	ConfigFixture fx;
+	const std::string model_file = fx.td.at("conf/m.gguf");
+	const std::string lora_a = fx.td.at("conf/lora_a.gguf");
+	const std::string lora_b = fx.td.at("conf/lora_b.gguf");
+	write_file(model_file, "gguf");
+	write_file(lora_a, "lora-a");
+	write_file(lora_b, "lora-b");
+
+	RouterConfig cfg;
+	std::string err;
+	const std::string toml = "[[models]]\n"
+				 "id = \"qwen\"\n"
+				 "aliases = [\"default\"]\n"
+				 "model = \"./m.gguf\"\n"
+				 "loras = [\"coder=./lora_a.gguf:0.75\", \"./lora_b.gguf:0.5\"]\n";
+	CHECK(fx.load(toml, cfg, err) == 0);
+	const RouterModelConfig *m = find_model(cfg, "qwen");
+	CHECK(m != nullptr && m->loras.size() == 2u && m->lora_names.size() == 1u);
+	CHECK_STR(m->lora_names[0], "coder");
+	CHECK(m->loras[0] == "coder=" + lora_a + ":0.75");
+	CHECK(m->loras[1] == lora_b + ":0.5");
+
+	/* Resolve <model>:<lora_name> and <alias>:<lora_name> */
+	const RouterModelConfig *rm = nullptr;
+	const RouterProfile *rp = nullptr;
+	std::string lora_name;
+	CHECK(resolve_router_model_name(cfg, "qwen:coder", rm, rp, &lora_name));
+	CHECK(rm == m && rp == nullptr && lora_name == "coder");
+	CHECK(resolve_router_model_name(cfg, "default:coder", rm, rp, &lora_name));
+	CHECK(rm == m && rp == nullptr && lora_name == "coder");
+
+	/* Forbid --lora in extra_args */
+	RouterConfig bad;
+	std::string berr;
+	CHECK(fx.load("[[models]]\nid = \"qwen\"\nmodel = \"./m.gguf\"\nextra_args = [\"--lora\", "
+	              "\"./lora_a.gguf\"]\n",
+	              bad, berr) == -EINVAL);
+	CHECK_CONTAINS(berr, "loras");
+
+	/* Reject profile / LoRA name collision */
+	CHECK(fx.load("[[models]]\nid = \"qwen\"\nmodel = \"./m.gguf\"\nloras = "
+	              "[\"fast=./lora_a.gguf\"]\n"
+	              "[models.profiles.fast]\ntemperature = 0.2\n",
+	              bad, berr) == -EINVAL);
+
+	/* Reject missing LoRA path */
+	CHECK(fx.load("[[models]]\nid = \"qwen\"\nmodel = \"./m.gguf\"\nloras = "
+	              "[\"coder=./missing.gguf\"]\n",
+	              bad, berr) == -ENOENT);
+
+	std::printf(
+		"  [PASS] router config loras resolution, route registration, and validation\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1714,6 +1771,7 @@ int main()
 	test_overlay_responses();
 	test_profile_extended_samplers_and_ollama_overlay();
 	test_router_config_weights_isq();
+	test_router_config_loras();
 	std::printf("[PASS] test_cinder_toml: TOML subset parser, router config loader, routes and profile overlays\n");
 	return 0;
 }

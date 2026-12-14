@@ -8,6 +8,7 @@
 
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_paths.h"
+#include "lora.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -36,6 +37,34 @@ namespace {
 constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
 
 uint64_t sat_sub(uint64_t a, uint64_t b) { return a > b ? a - b : 0u; }
+
+int apply_loras_footprint(const std::vector<std::string> &loras, ModelFootprint &fp,
+                          std::string *err)
+{
+	if (loras.empty())
+		return 0;
+	uint64_t total_lora_bytes = 0u;
+	for (const std::string &spec_str : loras) {
+		LoraSpec sp{};
+		std::string lerr;
+		if (!parse_lora_spec(spec_str, sp, &lerr)) {
+			if (err)
+				*err = "invalid LoRA spec '" + spec_str + "': " + lerr;
+			return -EINVAL;
+		}
+		LoraAdapter ad;
+		const int rc = load_lora_adapter(sp.path, nullptr, ad, &lerr);
+		if (rc != 0) {
+			if (err)
+				*err = "failed to inspect LoRA adapter '" + sp.path + "': " + lerr;
+			return rc;
+		}
+		total_lora_bytes += static_cast<uint64_t>(ad.memory_bytes());
+	}
+	fp.shared_trunk_bytes += total_lora_bytes;
+	fp.total_weight_bytes += total_lora_bytes;
+	return 0;
+}
 
 std::string hex_encode(const unsigned char *data, size_t n)
 {
@@ -390,8 +419,8 @@ void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const Hardw
 			const RouterModelConfig &old = slot->cfg;
 			if (old.model_path != m.model_path || old.kv_type_k != m.kv_type_k ||
 			    old.kv_type_v != m.kv_type_v || old.weights != m.weights ||
-			    old.mmproj_path != m.mmproj_path || old.vision_gpu != m.vision_gpu ||
-			    m.weights == "auto") {
+			    old.loras != m.loras || old.mmproj_path != m.mmproj_path ||
+			    old.vision_gpu != m.vision_gpu || m.weights == "auto") {
 				slot->footprint_valid = false;
 				slot->resolved_weights.clear();
 				slot->inspected_pinned_metal = 0u;
@@ -492,6 +521,12 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 			const int mrc = apply_mmproj_footprint(m->mmproj_path, fp, &ierr);
 			if (mrc != 0)
 				return fail(mrc, "cannot inspect mmproj of pinned model '" + m->id + "': " + ierr);
+		}
+		if (!m->loras.empty()) {
+			const int lrc = apply_loras_footprint(m->loras, fp, &ierr);
+			if (lrc != 0)
+				return fail(lrc, "cannot inspect loras of pinned model '" + m->id +
+				                         "': " + ierr);
 		}
 
 		const FitRequest req =
@@ -623,6 +658,8 @@ int DevicePoolManager::inspect_footprint_locked(std::unique_lock<std::mutex> &lk
 	}
 	if (rc == 0)
 		rc = apply_mmproj_footprint(mmproj, fp, &ierr);
+	if (rc == 0 && !m.loras.empty())
+		rc = apply_loras_footprint(m.loras, fp, &ierr);
 	lk.lock();
 	slot.inspecting = false;
 	if (rc == 0 && slot.footprint_epoch == epoch) {
@@ -1223,6 +1260,8 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m,
 		add("--draft-tokens", std::to_string(*m.draft_tokens));
 	if (!m.weights.empty() && m.weights != "none")
 		add("--weights", m.weights);
+	for (const std::string &lspec : m.loras)
+		add("--lora", lspec);
 	if (!m.matmul_path.empty())
 		add("--matmul-path", m.matmul_path);
 	if (!m.reasoning_format.empty())

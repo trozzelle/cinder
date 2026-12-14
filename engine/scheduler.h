@@ -10,6 +10,7 @@
 #define CINDER_ENGINE_SCHEDULER_H
 
 #include "backend.h"
+#include "lora.h"
 #include <macrdna/metal.h>
 #include <macrdna/metal_ring.h>
 #include "model_config.h"
@@ -253,6 +254,27 @@ struct EngineOptions {
 	std::string cubin_path;
 	/* Optional explicit Jinja2 chat template file (--chat-template-file). */
 	std::string chat_template_file;
+	/* Startup runtime LoRA adapters (--lora [<name>=]<path>[:<scale>]). */
+	std::vector<LoraSpec> loras;
+};
+
+struct LoraRequestItem {
+	std::string name;
+	float scale = 1.0f;
+	bool has_scale = false; /* false = use adapter's registered default_scale */
+};
+
+struct LoadedLoraInfo {
+	uint32_t id = 0u;
+	std::string name;
+	std::string path;
+	LoraFormat format = LoraFormat::HfPeft;
+	float default_scale = 1.0f;
+	bool default_active = false;
+	uint32_t rank_max = 0u;
+	size_t target_count = 0u;
+	size_t memory_bytes = 0u;
+	bool draining = false;
 };
 
 /*
@@ -291,8 +313,12 @@ struct GenerateRequest {
 	std::vector<DecodedVideo> videos;
 	std::vector<VisionDetailLevel> video_details;
 	std::vector<VisionImageSpan>    image_spans;
-	/* Optional collision-free PrefixCache key tokens (same length as prompt_ids); built by the engine when media is present. */
+	/* Optional collision-free PrefixCache key tokens (same length as prompt_ids); built by the engine when media or LoRAs are present. */
 	std::vector<int32_t>            prefix_key_ids;
+
+	/* Optional per-request runtime LoRA selection. When has_explicit_loras is false, default-active startup adapters apply. */
+	std::vector<LoraRequestItem> loras;
+	bool has_explicit_loras = false;
 
 	/* Optional per-request sampling overrides (negative / 0 = use EngineOptions default) */
 	float    temperature    = -1.0f;
@@ -487,6 +513,10 @@ struct BatchSubmitItem {
 	GenerateRequest      req;
 	std::shared_ptr<const PreparedVision>
 		vision; /* set by submit_batch_request() when multimodal media is present */
+	std::vector<ActiveLoraBinding>
+		resolved_loras; /* resolved & ref-counted by submit_batch_request() */
+	uint64_t lora_sig =
+		0u; /* non-zero deterministic hash of resolved_loras for KV/prefix isolation */
 	TokenCallback        on_token;
 	TokenLogprobCallback on_logprob;       /* optional; only called when req.include_logprobs */
 	ScopePrefillCallback on_scope_prefill; /* optional; prefill progress for scope observers */
@@ -671,6 +701,12 @@ public:
 				std::vector<float> &output_norm_out,
 				std::string *err = nullptr) const;
 
+	/* Runtime LoRA adapter registry (load/unload must run on the scheduler/worker thread or before batching). */
+	int load_lora(const std::string &name, const std::string &path, float default_scale,
+	              bool default_active, std::string *err = nullptr);
+	int unload_lora(const std::string &name, std::string *err = nullptr);
+	std::vector<LoadedLoraInfo> list_loras() const;
+
 	/* Stage 2b.3b continuous batching API */
 	int                submit_batch_request(BatchSubmitItem item);
 	bool               step_batch(std::string *err = nullptr, bool has_external_waiters = false);
@@ -718,6 +754,33 @@ private:
 	KvPoolStats                     cached_kv_stats_{};
 	mutable std::mutex                        jlens_mu_;
 	std::shared_ptr<const scope::LoadedJlens> active_jlens_;
+
+	/* Multi-adapter runtime LoRA registry */
+	struct RegisteredLora {
+		uint32_t id = 0u;
+		std::string name;
+		std::string path;
+		LoraFormat format = LoraFormat::HfPeft;
+		float default_scale = 1.0f;
+		bool default_active = false;
+		uint32_t rank_max = 0u;
+		size_t target_count = 0u;
+		size_t memory_bytes = 0u;
+		std::array<uint8_t, 16> fingerprint{};
+		bool draining = false;
+		uint32_t active_refs = 0u;
+	};
+	mutable std::mutex lora_mu_;
+	std::vector<RegisteredLora> lora_registry_;
+	uint32_t next_lora_id_ = 1u;
+	std::atomic<uint64_t> lora_generation_{0u};
+
+	int resolve_request_loras(const GenerateRequest &req,
+	                          std::vector<ActiveLoraBinding> &out_bindings, uint64_t &out_sig,
+	                          std::string *err);
+	void release_request_loras(std::vector<ActiveLoraBinding> &bindings);
+	std::vector<ActiveLoraBinding> default_active_loras() const;
+	void sweep_draining_loras();
 	uint32_t                        effective_kv_seq_limit_ = 0u;
 	uint32_t                        compute_effective_kv_seq_limit() const;
 	void                            refresh_kv_pool_stats();

@@ -3862,12 +3862,44 @@ void CinderServer::handle_connection(int fd)
 			EngineLease lease;
 			const bool resident = acquire_engine_lease(lease, /*wake=*/false);
 			const bool is_audio = audio_capable_.load(std::memory_order_acquire);
-			for (JsonValue &m : root["data"].as_array()) {
+			auto &arr = root["data"].as_array();
+			for (JsonValue &m : arr) {
 				m["audio"] = is_audio;
 				add_vision_fields(m, (resident && !is_audio) ? &engine_ : nullptr);
 			}
+			if (resident && !is_audio && !arr.empty()) {
+				const JsonValue base_entry = arr[0];
+				for (const LoadedLoraInfo &li : engine_.list_loras()) {
+					if (li.draining || li.name.rfind("__default_", 0u) == 0u)
+						continue;
+					JsonValue lm = base_entry;
+					lm["id"] = model_alias_ + ":" + li.name;
+					lm["parent"] = model_alias_;
+					lm["lora"] = li.name;
+					arr.push_back(std::move(lm));
+				}
+			}
+
 		}
 		send_http_response(fd, 200, "application/json", json_stringify(root));
+		return;
+	}
+	if (req.path == "/v1/loras") {
+		if (req.method == "GET") {
+			handle_loras_list(fd);
+			return;
+		}
+		if (req.method == "POST") {
+			handle_loras_load(fd, req.body);
+			return;
+		}
+		send_json_error(fd, 405, "method not allowed", "invalid_request_error");
+		return;
+	}
+	if (req.path.size() > 10u && req.path.compare(0u, 10u, "/v1/loras/") == 0) {
+		if (!require_method("DELETE"))
+			return;
+		handle_loras_delete(fd, req.path.substr(10u));
 		return;
 	}
 	if (req.path == "/v1/status") {
@@ -5638,6 +5670,11 @@ void CinderServer::handle_chat_completions(int fd,
 		send_json_error(fd, 400, "prompt exceeds --kv-pool-tokens capacity", "invalid_request_error");
 		return;
 	}
+	if (const int lcode = parse_request_lora_selection(j, job->req, perr); lcode != 0) {
+		send_json_error(fd, lcode, perr,
+		                lcode == 404 ? "not_found_error" : "invalid_request_error");
+		return;
+	}
 
 	job->req.cancel_flag = &job->cancel_flag;
 	job->req.constraint = compose_thinking_constraint(thinking_plan, enable_thinking,
@@ -5821,8 +5858,12 @@ void CinderServer::handle_chat_completions(int fd,
 		return;
 	}
 	if (job->rc != 0) {
-		const int code = (job->rc == -ENOSPC) ? 400 : 500;
-		const char *type = (job->rc == -ENOSPC) ? "invalid_request_error" : "server_error";
+		const int code = (job->rc == -ENOENT)
+		                         ? 404
+		                         : ((job->rc == -ENOSPC || job->rc == -EINVAL) ? 400 : 500);
+		const char *type =
+			(code == 404) ? "not_found_error"
+				      : ((code == 400) ? "invalid_request_error" : "server_error");
 		std::string msg = job->err;
 		if (msg.empty())
 			msg = (job->rc == -ENOSPC) ? "prompt exceeds KV pool capacity"
@@ -5980,6 +6021,11 @@ void CinderServer::handle_completions(int fd,
 		send_json_error(fd, 400, "prompt exceeds --kv-pool-tokens capacity", "invalid_request_error");
 		return;
 	}
+	if (const int lcode = parse_request_lora_selection(j, job->req, sampling_err); lcode != 0) {
+		send_json_error(fd, lcode, sampling_err,
+		                lcode == 404 ? "not_found_error" : "invalid_request_error");
+		return;
+	}
 
 	job->req.cancel_flag = &job->cancel_flag;
 	scope::ScopeHookError scope_err;
@@ -6099,8 +6145,12 @@ void CinderServer::handle_completions(int fd,
 		return;
 	}
 	if (job->rc != 0) {
-		const int code = (job->rc == -ENOSPC) ? 400 : 500;
-		const char *type = (job->rc == -ENOSPC) ? "invalid_request_error" : "server_error";
+		const int code = (job->rc == -ENOENT)
+		                         ? 404
+		                         : ((job->rc == -ENOSPC || job->rc == -EINVAL) ? 400 : 500);
+		const char *type =
+			(code == 404) ? "not_found_error"
+				      : ((code == 400) ? "invalid_request_error" : "server_error");
 		std::string msg = job->err;
 		if (msg.empty())
 			msg = (job->rc == -ENOSPC) ? "prompt exceeds KV pool capacity"
@@ -6197,6 +6247,10 @@ void CinderServer::handle_anthropic_messages(int fd,
 		return;
 	}
 	const std::shared_ptr<PendingJob> job = prep.job;
+	if (const int lcode = parse_request_lora_selection(j, job->req, perr); lcode != 0) {
+		send_anthropic_error(fd, lcode, perr);
+		return;
+	}
 	scope::ScopeHookError scope_err;
 	auto scope_guard = scope_server_
 	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
@@ -6490,6 +6544,11 @@ void CinderServer::handle_responses(int fd,
 	PreparedAdapterJob prep;
 	if (const int code = prepare_adapter_job(spec, prep, perr); code != 0) {
 		send_json_error(fd, code, perr);
+		return;
+	}
+	if (const int lcode = parse_request_lora_selection(j, prep.job->req, perr); lcode != 0) {
+		send_json_error(fd, lcode, perr,
+		                lcode == 404 ? "not_found_error" : "invalid_request_error");
 		return;
 	}
 	scope::ScopeHookError scope_err;
@@ -7206,6 +7265,287 @@ void CinderServer::handle_ollama_generate(
 		g.spec.format.schema = &p.format.schema;
 	}
 	run_ollama_generation(fd, g);
+}
+
+static JsonValue lora_info_to_json(const LoadedLoraInfo &li)
+{
+	JsonValue o = JsonValue::make_object();
+	o["id"] = static_cast<int64_t>(li.id);
+	o["name"] = li.name;
+	o["path"] = li.path;
+	o["format"] = lora_format_name(li.format);
+	o["default_scale"] = static_cast<double>(li.default_scale);
+	o["default_active"] = li.default_active;
+	o["rank_max"] = static_cast<int64_t>(li.rank_max);
+	o["target_count"] = static_cast<int64_t>(li.target_count);
+	o["memory_bytes"] = static_cast<int64_t>(li.memory_bytes);
+	o["draining"] = li.draining;
+	return o;
+}
+
+int CinderServer::parse_request_lora_selection(const JsonValue &j, GenerateRequest &req,
+                                               std::string &err) const
+{
+	req.loras.clear();
+	req.has_explicit_loras = false;
+
+	const JsonValue *jlora = j.find("lora");
+	const JsonValue *jadapters = j.find("adapters");
+	const bool has_lora = (jlora != nullptr);
+	const bool has_adapters = (jadapters != nullptr);
+
+	if (has_lora && has_adapters && !jlora->is_null() && !jadapters->is_null()) {
+		err = "cannot specify both 'lora' and 'adapters' in the same request";
+		return 400;
+	}
+
+	if (has_lora) {
+		req.has_explicit_loras = true;
+		if (jlora->is_null())
+			return 0; /* explicit base-only */
+		if (!jlora->is_string()) {
+			err = "'lora' must be a string adapter name or null";
+			return 400;
+		}
+		const std::string &name = jlora->as_string();
+		if (name.empty())
+			return 0; /* explicit base-only */
+		req.loras.push_back(LoraRequestItem{name, 1.0f, false});
+	} else if (has_adapters) {
+		req.has_explicit_loras = true;
+		if (jadapters->is_null())
+			return 0;
+		if (!jadapters->is_array()) {
+			err = "'adapters' must be an array of adapter names or {name, scale} "
+			      "objects";
+			return 400;
+		}
+		const auto &arr = jadapters->as_array();
+		if (arr.size() > 16u) {
+			err = "too many adapters in a single request (max 16)";
+			return 400;
+		}
+		for (const JsonValue &el : arr) {
+			if (el.is_string()) {
+				const std::string &name = el.as_string();
+				if (name.empty()) {
+					err = "adapter name in 'adapters' cannot be empty";
+					return 400;
+				}
+				req.loras.push_back(LoraRequestItem{name, 1.0f, false});
+			} else if (el.is_object()) {
+				const JsonValue *nv = el.find("name");
+				if (!nv || !nv->is_string() || nv->as_string().empty()) {
+					err = "each object in 'adapters' must have a non-empty "
+					      "string 'name'";
+					return 400;
+				}
+				LoraRequestItem item;
+				item.name = nv->as_string();
+				if (const JsonValue *sv = el.find("scale"); sv && !sv->is_null()) {
+					if (!sv->is_number()) {
+						err = "adapter 'scale' must be a finite number";
+						return 400;
+					}
+					const double d = sv->as_double();
+					if (!std::isfinite(d) ||
+					    std::fabs(d) >
+					            static_cast<double>(
+							    std::numeric_limits<float>::max())) {
+						err = "adapter 'scale' must be a finite float";
+						return 400;
+					}
+					item.scale = static_cast<float>(d);
+					item.has_scale = true;
+				}
+				req.loras.push_back(std::move(item));
+			} else {
+				err = "each entry in 'adapters' must be a string or {name, scale} "
+				      "object";
+				return 400;
+			}
+		}
+	} else if (const JsonValue *jm = j.find("model"); jm && jm->is_string()) {
+		const std::string &ms = jm->as_string();
+		const std::string prefix = model_alias_ + ":";
+		if (ms.size() > prefix.size() && ms.compare(0u, prefix.size(), prefix) == 0) {
+			const std::string adapter_name = ms.substr(prefix.size());
+			req.has_explicit_loras = true;
+			req.loras.push_back(LoraRequestItem{adapter_name, 1.0f, false});
+		}
+	}
+
+	if (!req.has_explicit_loras || req.loras.empty())
+		return 0;
+
+	/* Validate requested adapter names upfront against currently loaded adapters. */
+	const std::vector<LoadedLoraInfo> loaded = engine_.list_loras();
+	std::unordered_set<std::string> seen;
+	for (const LoraRequestItem &want : req.loras) {
+		if (!seen.insert(want.name).second) {
+			err = "duplicate LoRA adapter in request: " + want.name;
+			return 400;
+		}
+		bool found = false;
+		for (const LoadedLoraInfo &li : loaded) {
+			if (li.name == want.name && !li.draining) {
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			err = "LoRA adapter not found: " + want.name;
+			return 404;
+		}
+	}
+	return 0;
+}
+
+void CinderServer::handle_loras_list(int fd)
+{
+	JsonValue root = JsonValue::make_object();
+	root["object"] = "list";
+	JsonValue data = JsonValue::make_array();
+	{
+		EngineLease lease;
+		if (acquire_engine_lease(lease, /*wake=*/false)) {
+			for (const LoadedLoraInfo &li : engine_.list_loras())
+				data.push_back(lora_info_to_json(li));
+		}
+	}
+	root["data"] = std::move(data);
+	send_http_response(fd, 200, "application/json", json_stringify(root));
+}
+
+void CinderServer::handle_loras_load(int fd, const std::string &body)
+{
+	if (opts_.api_key.empty() && !scope::is_loopback_peer(fd)) {
+		send_json_error(
+			fd, 403,
+			"POST /v1/loras requires loopback access or --api-key authentication",
+			"permission_error");
+		return;
+	}
+	JsonValue j;
+	EngineLease lease;
+	if (!parse_ready_json_request(fd, body, j, lease))
+		return;
+
+	const JsonValue *nv = j.find("name");
+	const JsonValue *pv = j.find("path");
+	if (!nv || !nv->is_string() || nv->as_string().empty()) {
+		send_json_error(fd, 400, "missing or invalid string field 'name'");
+		return;
+	}
+	if (!pv || !pv->is_string() || pv->as_string().empty()) {
+		send_json_error(fd, 400, "missing or invalid string field 'path'");
+		return;
+	}
+	const std::string name = nv->as_string();
+	const std::string path = pv->as_string();
+	if (name.rfind("__default_", 0u) == 0u) {
+		send_json_error(fd, 400, "adapter name prefix '__default_' is reserved");
+		return;
+	}
+
+	float scale = 1.0f;
+	if (const JsonValue *sv = j.find("scale"); sv && !sv->is_null()) {
+		if (!sv->is_number()) {
+			send_json_error(fd, 400, "'scale' must be a finite number");
+			return;
+		}
+		const double d = sv->as_double();
+		if (!std::isfinite(d) ||
+		    std::fabs(d) > static_cast<double>(std::numeric_limits<float>::max())) {
+			send_json_error(fd, 400, "'scale' must be a finite float");
+			return;
+		}
+		scale = static_cast<float>(d);
+	}
+	bool default_active = false;
+	if (const JsonValue *dv = j.find("default_active"); dv && !dv->is_null()) {
+		if (!dv->is_bool()) {
+			send_json_error(fd, 400, "'default_active' must be a boolean");
+			return;
+		}
+		default_active = dv->as_bool(false);
+	}
+
+	std::string lerr;
+	LoadedLoraInfo loaded_info{};
+	const int rc = run_exclusive_engine_task(
+		[&](DualGpuEngine &eng, std::string *terr) -> int {
+			int r = eng.load_lora(name, path, scale, default_active, terr);
+			if (r == 0) {
+				for (const LoadedLoraInfo &li : eng.list_loras()) {
+					if (li.name == name) {
+						loaded_info = li;
+						break;
+					}
+				}
+			}
+			return r;
+		},
+		nullptr, &lerr);
+	if (rc != 0) {
+		int http_code = 500;
+		const char *etype = "server_error";
+		if (rc == -EEXIST) {
+			http_code = 409;
+			etype = "conflict";
+		} else if (rc == -ENOENT) {
+			http_code = 404;
+			etype = "not_found_error";
+		} else if (rc == -EINVAL || rc == -ENOTSUP) {
+			http_code = 400;
+			etype = "invalid_request_error";
+		} else if (rc == -EBUSY || rc == -ECANCELED) {
+			http_code = 503;
+			etype = "service_unavailable";
+		}
+		send_json_error(fd, http_code, lerr.empty() ? "failed to load LoRA adapter" : lerr,
+		                etype);
+		return;
+	}
+	send_http_response(fd, 200, "application/json",
+	                   json_stringify(lora_info_to_json(loaded_info)));
+}
+
+void CinderServer::handle_loras_delete(int fd, const std::string &name)
+{
+	if (opts_.api_key.empty() && !scope::is_loopback_peer(fd)) {
+		send_json_error(
+			fd, 403,
+			"DELETE /v1/loras requires loopback access or --api-key authentication",
+			"permission_error");
+		return;
+	}
+	if (name.empty() || name.find('/') != std::string::npos) {
+		send_json_error(fd, 400, "invalid LoRA adapter name");
+		return;
+	}
+	EngineLease lease;
+	if (!acquire_engine_lease(lease, /*wake=*/true)) {
+		send_json_error(fd, 503, "server not ready", "service_unavailable");
+		return;
+	}
+	std::string lerr;
+	const int rc = run_exclusive_engine_task(
+		[&](DualGpuEngine &eng, std::string *terr) -> int {
+			return eng.unload_lora(name, terr);
+		},
+		nullptr, &lerr);
+	if (rc != 0) {
+		const int http_code = (rc == -ENOENT) ? 404 : ((rc == -EBUSY) ? 503 : 400);
+		send_json_error(fd, http_code,
+		                lerr.empty() ? "failed to unload LoRA adapter" : lerr,
+		                http_code == 404 ? "not_found_error" : "invalid_request_error");
+		return;
+	}
+	JsonValue resp = JsonValue::make_object();
+	resp["deleted"] = true;
+	resp["name"] = name;
+	send_http_response(fd, 200, "application/json", json_stringify(resp));
 }
 
 } /* namespace cinder */

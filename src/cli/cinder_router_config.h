@@ -127,6 +127,8 @@ struct RouterModelConfig {
 	std::optional<bool>         default_enable_thinking;
 	std::optional<double>       hip_vram_budget_gb;
 	std::optional<double>       metal_vram_budget_gb;
+	std::vector<std::string> loras;      /* resolved `[<name>=]<path>[:<scale>]` specs */
+	std::vector<std::string> lora_names; /* explicit `<name>` entries from `loras` */
 	std::vector<std::string>    extra_args;       /* raw cinder-serve flags that have no dedicated key */
 
 	std::vector<RouterProfile> profiles;          /* sorted by name */
@@ -190,10 +192,10 @@ int load_router_config(const std::string &toml_path,
  * selects the model plus one of its profiles. On success out_model is never null and out_profile
  * is null unless a profile was named. On failure both are null.
  */
-bool resolve_router_model_name(const RouterConfig &cfg,
-			       std::string_view requested,
-			       const RouterModelConfig *&out_model,
-			       const RouterProfile *&out_profile);
+bool resolve_router_model_name(const RouterConfig &cfg, std::string_view requested,
+                               const RouterModelConfig *&out_model,
+                               const RouterProfile *&out_profile,
+                               std::string *out_lora_name = nullptr);
 
 /* The request schema apply_profile_overlay() edits. */
 enum class ProfileApiDialect : uint8_t {
