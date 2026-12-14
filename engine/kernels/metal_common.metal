@@ -37,6 +37,7 @@ constant uint GGML_NVFP4   = 40u;
 constant uint PLANE_F32   = 1u;
 constant uint PLANE_F16   = 2u;
 constant uint PLANE_BF16  = 3u;
+constant uint PLANE_E8M0  = 10u;
 
 constant uint MATMUL_TILE_T = 4u;
 
@@ -63,6 +64,20 @@ inline float ue4m3_to_f32(uint x)
 	if (e == 0u)
 		return float(m) * 0.0009765625f; /* m * 2^-9 * 0.5 */
 	return as_type<float>(((e + 119u) << 23) | (m << 20)); /* (1 + m / 8) * 2^(e - 7) * 0.5 */
+}
+
+/*
+ * Exact OCP MX E8M0 biased-127 exponent decoder:
+ *   e == 0        -> 2^-127 (IEEE-754 FP32 subnormal 0x00400000)
+ *   1 <= e <= 254 -> 2^(e - 127) (IEEE-754 FP32 normal e << 23)
+ *   e == 0xFF     -> 0.0f NaN guard
+ */
+inline float e8m0_to_f32(uchar e)
+{
+	if (e == 0xFFu)
+		return 0.0f;
+	const uint bits = (e == 0u) ? 0x00400000u : (uint(e) << 23);
+	return as_type<float>(bits);
 }
 
 /* Upstream ggml E8M0 half-scale (0.5 * 2^(x - 127)) matching kvalues_nvfp4 (2 * E2M1). */
@@ -154,6 +169,8 @@ inline float read_plane_scalar_f32(device const uchar *base, uint dtype, ulong i
 		return float(*(device const half *)(base + idx * 2ul));
 	if (dtype == PLANE_BF16)
 		return bf16_bits_to_f32(*(device const ushort *)(base + idx * 2ul));
+	if (dtype == PLANE_E8M0)
+		return e8m0_to_f32(base[idx]);
 	return 0.0f;
 }
 

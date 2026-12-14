@@ -27,18 +27,9 @@ inline float fp4_e2m1_decode(uint nibble)
 	return kFp4E2M1Lut[nibble & 0x0Fu];
 }
 
-/*
- * Exact OCP MX E8M0 biased-127 exponent decoder:
- *   e == 0        -> 2^-127 (IEEE-754 FP32 subnormal 0x00400000)
- *   1 <= e <= 254 -> 2^(e - 127) (IEEE-754 FP32 normal e << 23)
- *   e == 0xFF     -> 0.0f NaN guard
- */
 inline float fp4_e8m0_to_f32(uchar e)
 {
-	if (e == 0xFFu)
-		return 0.0f;
-	const uint bits = (e == 0u) ? 0x00400000u : (uint(e) << 23);
-	return as_type<float>(bits);
+	return e8m0_to_f32(e);
 }
 
 /* Exact OCP FP8 E4M3FN -> FP32 scalar decoder (bias 7, max +/-448.0, 0x7F/0xFF NaN). */
@@ -106,6 +97,42 @@ inline void fp4_load_b_tile(threadgroup T_TILE *sh_B,
 }
 
 #ifndef CINDER_METAL4_COMPANION
+
+/* -------------------------------------------------------------------------- */
+/* 0. embed_lookup_fp4: zero-copy 2-4 plane FP4 embedding lookup              */
+/*    Grid: (ceil(d_model / 256), n_tokens, 1) TGs, 256 threads               */
+/* -------------------------------------------------------------------------- */
+
+kernel void embed_lookup_fp4(device const uchar          *W         [[buffer(0)]],
+			     device const uchar          *scales    [[buffer(1)]],
+			     device const float          *g_scale   [[buffer(2)]],
+			     device const int            *token_ids [[buffer(3)]],
+			     device float                *out       [[buffer(4)]],
+			     constant MetalFp4EmbedParams &p        [[buffer(5)]],
+			     uint2 tgid                             [[threadgroup_position_in_grid]],
+			     uint  tid                              [[thread_index_in_threadgroup]],
+			     uint2 tg_size                          [[threads_per_threadgroup]])
+{
+	const uint t   = tgid.y;
+	const uint col = tgid.x * tg_size.x + tid;
+	if (t >= p.n_tokens || col >= p.d_model)
+		return;
+
+	const int raw_tok = token_ids[t];
+	if (raw_tok < 0 || uint(raw_tok) >= p.vocab_size) {
+		out[ulong(t) * ulong(p.d_model) + ulong(col)] = 0.0f;
+		return;
+	}
+	const uint tok     = uint(raw_tok);
+	const uchar packed = W[ulong(tok) * ulong(p.w_row_bytes) + ulong(col >> 1)];
+	const uint nib     = ((col & 1u) == 0u) ? (packed & 0x0Fu) : (packed >> 4);
+	const uint blk     = (p.is_mxfp4 != 0u) ? (col >> 5) : (col >> 4);
+	const uchar sb     = scales[ulong(tok) * ulong(p.s_row_bytes) + ulong(blk)];
+	const float sc     = (p.is_mxfp4 != 0u)
+			     ? e8m0_to_f32(sb)
+			     : (fp4_f8e4m3_to_f32(sb) * ((p.has_global_scale != 0u) ? g_scale[0] : 1.0f));
+	out[ulong(t) * ulong(p.d_model) + ulong(col)] = fp4_e2m1_decode(nib) * sc;
+}
 
 /* -------------------------------------------------------------------------- */
 /* Vectorized simdgroup dot-product primitives (32 lanes -> scalar sum)       */

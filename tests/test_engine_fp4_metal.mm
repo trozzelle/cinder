@@ -703,12 +703,31 @@ void test_registry_and_validation(id<MTLDevice> dev,
 		CHECK(!reg.supports_expert_weight(bad), "n_experts exceeding buffer length rejected");
 	}
 
-	/* encode_embed returns -ENOTSUP */
+	/* encode_embed argument & bounds validation */
 	{
 		const int32_t tok = 0;
 		id<MTLBuffer> out = new_buf(dev, nullptr, 80u * sizeof(float));
-		CHECK(reg.encode_embed(nil, mn, &tok, nil, out, 1u, 80u) == -ENOTSUP,
-		      "FP4 encode_embed must return -ENOTSUP");
+		id<MTLBuffer> tb = new_buf(dev, &tok, sizeof(int32_t));
+		CHECK(reg.encode_embed(nil, mn, &tok, nil, out, 1u, 80u) == -EINVAL,
+		      "FP4 encode_embed with nil encoder returns -EINVAL");
+		int rc_dim = 0, rc_zero = 0, rc_notok = 0, rc_big_inline = 0, rc_short_out = 0,
+		    rc_short_tb = 0;
+		gpu_run(queue, [&](id<MTLComputeCommandEncoder> enc) {
+			rc_dim = reg.encode_embed(enc, mn, &tok, nil, out, 1u, 64u);
+			rc_zero = reg.encode_embed(enc, mn, &tok, nil, out, 0u, 80u);
+			rc_notok = reg.encode_embed(enc, mn, nullptr, nil, out, 1u, 80u);
+			rc_big_inline = reg.encode_embed(enc, mn, &tok, nil, out, 1025u, 80u);
+			rc_short_out = reg.encode_embed(enc, mn, &tok, nil, out, 2u, 80u);
+			rc_short_tb = reg.encode_embed(enc, mn, nullptr, tb, out, 2u, 80u);
+			return 0;
+		});
+		CHECK(rc_dim == -EINVAL, "FP4 encode_embed rejects d_model != emb.K");
+		CHECK(rc_zero == -EINVAL, "FP4 encode_embed rejects n_tokens == 0");
+		CHECK(rc_notok == -EINVAL, "FP4 encode_embed rejects missing token_ids");
+		CHECK(rc_big_inline == -EINVAL, "FP4 encode_embed rejects inline > 4096 bytes");
+		CHECK(rc_short_out == -EINVAL, "FP4 encode_embed rejects undersized out_buf");
+		CHECK(rc_short_tb == -EINVAL, "FP4 encode_embed rejects undersized token_ids_buf");
+		[tb release];
 		[out release];
 	}
 
@@ -750,6 +769,88 @@ void test_registry_and_validation(id<MTLDevice> dev,
 	me_nv.release();
 	me_mx.release();
 	std::printf("[PASS] fp4_metal_registry_validation_and_rollback\n");
+}
+
+void test_fp4_embed_metal_parity(id<MTLDevice> dev, id<MTLCommandQueue> queue,
+                                 const MetalQuantRegistry &reg)
+{
+	std::mt19937 rng(7201u);
+	struct EmbedCfg {
+		bool is_mxfp4;
+		bool with_global;
+		const char *label;
+	};
+	const EmbedCfg cfgs[] = {
+		{true, false, "mxfp4_2plane"},
+		{false, false, "nvfp4_2plane"},
+		{false, true, "nvfp4_3plane_global"},
+	};
+
+	const uint32_t V = 73u;
+	const uint32_t D = 288u; /* > 256 threads/TG, divisible by 16 and 32 */
+	const std::vector<int32_t> toks = {0,
+	                                   1,
+	                                   15,
+	                                   31,
+	                                   32,
+	                                   72,
+	                                   -1,
+	                                   -5,
+	                                   static_cast<int32_t>(V),
+	                                   static_cast<int32_t>(V + 11u)};
+	const uint32_t n_tok = static_cast<uint32_t>(toks.size());
+
+	id<MTLBuffer> tok_buf = new_buf(dev, toks.data(), toks.size() * sizeof(int32_t));
+	id<MTLBuffer> out_buf = new_buf(
+		dev, nullptr, (static_cast<size_t>(n_tok) * D + kSentinelTail) * sizeof(float));
+
+	float worst = 0.0f;
+	for (const EmbedCfg &ec : cfgs) {
+		Fp4HostMatrix hm;
+		hm.init(D, V, ec.is_mxfp4, ec.with_global, false, PlaneLayout::InputVec, rng);
+		MetalWeight mw = hm.upload(dev);
+		CHECK(reg.supports_weight(mw), "FP4 embed weight supported");
+
+		for (int use_buf = 0; use_buf < 2; use_buf++) {
+			fill_sentinel(out_buf);
+			int rc = -1;
+			const bool ok = gpu_run(queue, [&](id<MTLComputeCommandEncoder> enc) {
+				rc = reg.encode_embed(enc, mw, use_buf ? nullptr : toks.data(),
+				                      use_buf ? tok_buf : nil, out_buf, n_tok, D);
+				return rc;
+			});
+			CHECK(ok && rc == 0, ec.label);
+			CHECK(written_exactly(out_buf, static_cast<size_t>(n_tok) * D),
+			      "embed_lookup_fp4 wrote exact output bounds");
+
+			const float *got = static_cast<const float *>([out_buf contents]);
+			std::vector<float> ref(D, 0.0f);
+			for (uint32_t t = 0u; t < n_tok; t++) {
+				if (toks[t] < 0 || static_cast<uint32_t>(toks[t]) >= V) {
+					std::fill(ref.begin(), ref.end(), 0.0f);
+				} else {
+					dequant_weight_row(hm.tv.bundle,
+					                   static_cast<uint64_t>(toks[t]), D,
+					                   ref.data());
+				}
+				for (uint32_t c = 0u; c < D; c++) {
+					const float g = got[static_cast<size_t>(t) * D + c];
+					if (toks[t] < 0 || static_cast<uint32_t>(toks[t]) >= V)
+						CHECK(g == 0.0f, "FP4 OOB embed must be 0.0f");
+					const float diff = std::fabs(g - ref[c]);
+					worst = std::max(worst, diff);
+					CHECK(diff < 1e-6f, "embed_lookup_fp4 parity mismatch");
+				}
+			}
+		}
+		mw.release();
+	}
+
+	[tok_buf release];
+	[out_buf release];
+	std::printf("[PASS] fp4_embed_metal_parity (mxfp4/nvfp4-2p/nvfp4-3p, inline+buf, OOB, "
+	            "max_diff=%.3e)\n",
+	            worst);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1685,6 +1786,126 @@ void test_e2e_qwen35_moe(bool is_mxfp4, bool have_mpp)
 		      *store, mcfg, L, V, prefill, 15, have_mpp);
 }
 
+void test_e2e_mlx_non_affine(bool have_mpp)
+{
+	struct MlxModeCfg {
+		const char *mode;
+		uint32_t bits;
+		uint32_t gs;
+		WeightFormat fmt;
+		PlaneDtype scale_dt;
+	};
+	const MlxModeCfg modes[] = {
+		{"mxfp4", 4u, 32u, WeightFormat::Fp4, PlaneDtype::U8},
+		{"nvfp4", 4u, 16u, WeightFormat::Fp4, PlaneDtype::F8E4M3},
+		{"mxfp8", 8u, 32u, WeightFormat::Fp8Block2D, PlaneDtype::E8M0},
+	};
+
+	const uint32_t V = 64u, D = 64u, FF = 96u, NH = 4u, NKV = 2u, HD = 16u, L = 2u;
+
+	auto add_mlx_2d = [](std::vector<SfTensor> &ts, const std::string &stem, uint32_t R,
+	                     uint32_t K, const MlxModeCfg &mc, std::mt19937 &rng) {
+		const uint64_t elems_per_u32 = 32u / mc.bits;
+		const uint64_t w_cols = K / elems_per_u32;
+		const uint64_t s_cols = K / mc.gs;
+
+		SfTensor wt;
+		wt.name = stem + ".weight";
+		wt.dtype = "U32";
+		wt.shape = {R, w_cols};
+		wt.bytes.resize(static_cast<size_t>(R) * (mc.bits == 4u ? (K / 2u) : K));
+		if (mc.bits == 4u) {
+			for (uint8_t &b : wt.bytes)
+				b = random_fp4_byte(rng);
+		} else {
+			std::uniform_int_distribution<uint32_t> sdist(0u, 1u);
+			std::uniform_int_distribution<uint32_t> edist(0u, 9u);
+			std::uniform_int_distribution<uint32_t> mdist(0u, 7u);
+			for (uint8_t &b : wt.bytes)
+				b = static_cast<uint8_t>((sdist(rng) << 7) | (edist(rng) << 3) |
+				                         mdist(rng));
+		}
+
+		SfTensor sc;
+		sc.name = stem + ".scales";
+		sc.dtype = "U8";
+		sc.shape = {R, s_cols};
+		sc.bytes.resize(static_cast<size_t>(R) * s_cols);
+		for (uint8_t &b : sc.bytes)
+			b = (mc.scale_dt == PlaneDtype::F8E4M3) ? random_nvfp4_scale(rng)
+			                                        : random_mxfp4_scale(rng);
+
+		ts.push_back(std::move(wt));
+		ts.push_back(std::move(sc));
+	};
+
+	for (size_t mi = 0u; mi < sizeof(modes) / sizeof(modes[0]); mi++) {
+		const MlxModeCfg &mc = modes[mi];
+		TempDir td(std::string("e2e_mlx_") + mc.mode);
+		std::mt19937 rng(9801u + static_cast<uint32_t>(mi));
+
+		JsonValue qcfg = JsonValue::make_object();
+		qcfg["mode"] = mc.mode;
+		qcfg["bits"] = static_cast<int64_t>(mc.bits);
+		qcfg["group_size"] = static_cast<int64_t>(mc.gs);
+
+		JsonValue cfg = JsonValue::make_object();
+		cfg["model_type"] = "qwen3";
+		cfg["vocab_size"] = static_cast<int64_t>(V);
+		cfg["num_hidden_layers"] = static_cast<int64_t>(L);
+		cfg["hidden_size"] = static_cast<int64_t>(D);
+		cfg["intermediate_size"] = static_cast<int64_t>(FF);
+		cfg["num_attention_heads"] = static_cast<int64_t>(NH);
+		cfg["num_key_value_heads"] = static_cast<int64_t>(NKV);
+		cfg["head_dim"] = static_cast<int64_t>(HD);
+		cfg["rms_norm_eps"] = 1e-6;
+		cfg["rope_theta"] = 10000.0;
+		cfg["tie_word_embeddings"] = true;
+		cfg["quantization"] = qcfg;
+		cfg["quantization_config"] = std::move(qcfg);
+		write_text(td.path / "config.json", json_stringify(cfg));
+
+		std::vector<SfTensor> ts;
+		/* Quantized embed_tokens (and tied lm_head) exercising embed_lookup_fp4 / embed_lookup_fp8 */
+		add_mlx_2d(ts, "model.embed_tokens", V, D, mc, rng);
+		add_float_sf(ts, "model.norm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
+
+		for (uint32_t l = 0u; l < L; l++) {
+			const std::string p = "model.layers." + std::to_string(l) + ".";
+			add_float_sf(ts, p + "input_layernorm.weight", {D},
+			             std::vector<float>(D, 1.0f), "BF16");
+			add_float_sf(ts, p + "post_attention_layernorm.weight", {D},
+			             std::vector<float>(D, 1.0f), "BF16");
+			add_float_sf(ts, p + "self_attn.q_norm.weight", {HD},
+			             std::vector<float>(HD, 1.0f), "BF16");
+			add_float_sf(ts, p + "self_attn.k_norm.weight", {HD},
+			             std::vector<float>(HD, 1.0f), "BF16");
+			add_mlx_2d(ts, p + "self_attn.q_proj", NH * HD, D, mc, rng);
+			add_mlx_2d(ts, p + "self_attn.k_proj", NKV * HD, D, mc, rng);
+			add_mlx_2d(ts, p + "self_attn.v_proj", NKV * HD, D, mc, rng);
+			add_mlx_2d(ts, p + "self_attn.o_proj", D, NH * HD, mc, rng);
+			add_mlx_2d(ts, p + "mlp.gate_proj", FF, D, mc, rng);
+			add_mlx_2d(ts, p + "mlp.up_proj", FF, D, mc, rng);
+			add_mlx_2d(ts, p + "mlp.down_proj", D, FF, mc, rng);
+		}
+		write_safetensors_file(td.path / "model.safetensors", ts);
+
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
+		ModelConfig mcfg{};
+		CHECK(store->parse_model_config(mcfg, &err) == 0, err.c_str());
+		const TensorView *emb = store->find_tensor("token_embd.weight");
+		CHECK(emb != nullptr && emb->format == mc.fmt && emb->bundle.n_planes == 2u &&
+		              emb->bundle.planes[1].dtype == mc.scale_dt,
+		      "MLX quantized embed_tokens format matches mode");
+
+		const std::vector<int32_t> prefill = {1, 7, 13, 29, 4, 19, 35, 51, 2, 11, 23, 47};
+		run_e2e_paths((std::string("mlx_") + mc.mode).c_str(), *store, mcfg, L, V, prefill,
+		              9, have_mpp);
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -1719,6 +1940,7 @@ int main()
 				g_fails++;
 			} else {
 				test_registry_and_validation(dev, queue, lib31, lib4, reg, reg_no_mpp);
+				test_fp4_embed_metal_parity(dev, queue, reg);
 				test_dense_matmul_parity(dev, queue, reg, have_mpp);
 				test_unaligned_split_row_parity(dev, queue, reg, have_mpp);
 				test_moe_decode_parity(dev, queue, reg);
@@ -1730,6 +1952,7 @@ int main()
 		test_e2e_dense(/*is_mxfp4=*/true, have_mpp);
 		test_e2e_qwen35_moe(/*is_mxfp4=*/false, have_mpp);
 		test_e2e_qwen35_moe(/*is_mxfp4=*/true, have_mpp);
+		test_e2e_mlx_non_affine(have_mpp);
 
 		if (lib4 != nil) [lib4 release];
 		[lib31 release];
