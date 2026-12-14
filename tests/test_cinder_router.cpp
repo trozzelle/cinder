@@ -1512,6 +1512,7 @@ bool test_extended_routes_ollama_and_profiles()
 	precise.max_tokens = 200u;
 	precise.system_prompt = "Stay exact.";
 	opts.config.models[1].profiles.push_back(precise);
+	opts.config.models[1].lora_names = {"peft"};
 
 	cluster.weight_bytes_by_path["/mock/metal.gguf"] = 3ull * kGiB;
 	cluster.weight_bytes_by_path["/mock/hip.gguf"] = 14ull * kGiB;
@@ -1523,7 +1524,7 @@ bool test_extended_routes_ollama_and_profiles()
 	const std::vector<std::pair<std::string, std::string>> auth = {
 		{"Authorization", "Bearer router-key"}};
 
-	/* 1. Enriched GET /v1/models exposes max_model_len, aliases, and profiles */
+	/* 1. Enriched GET /v1/models exposes max_model_len, aliases, profiles, and LoRAs with parent+lora */
 	{
 		auto r = http_request(port, "GET", "/v1/models", "", auth);
 		CHECK(r.status == 200, "GET /v1/models must return 200");
@@ -1531,8 +1532,11 @@ bool test_extended_routes_ollama_and_profiles()
 		CHECK(json_parse(r.body, doc) == 0 && doc["data"].is_array(),
 		      "/v1/models JSON valid");
 		bool saw_coder = false;
+		bool saw_coder_peft = false;
+		bool saw_alias_peft = false;
 		for (auto &it : doc["data"].as_array()) {
-			if (it["id"].as_string() == "coder") {
+			const std::string id = it["id"].as_string();
+			if (id == "coder") {
 				saw_coder = true;
 				CHECK(it.find("max_model_len") != nullptr,
 				      "coder must have max_model_len");
@@ -1542,9 +1546,24 @@ bool test_extended_routes_ollama_and_profiles()
 				CHECK(it.find("profiles") && it["profiles"].is_array() &&
 				              it["profiles"].as_array().size() == 2u,
 				      "coder must list profiles");
+				CHECK(it.find("loras") && it["loras"].is_array() &&
+				              it["loras"].as_array().size() == 1u,
+				      "coder must list loras");
+			} else if (id == "coder:peft" || id == "default:peft") {
+				if (id == "coder:peft")
+					saw_coder_peft = true;
+				else
+					saw_alias_peft = true;
+				CHECK(it.find("profile_of") == nullptr,
+				      "LoRA model entry must not set profile_of");
+				CHECK(it.find("parent") && it["parent"].as_string() == "coder",
+				      "LoRA model entry must set parent=coder");
+				CHECK(it.find("lora") && it["lora"].as_string() == "peft",
+				      "LoRA model entry must set lora=peft");
 			}
 		}
-		CHECK(saw_coder, "coder must appear in /v1/models");
+		CHECK(saw_coder && saw_coder_peft && saw_alias_peft,
+		      "coder, coder:peft, and default:peft must appear in /v1/models");
 	}
 
 	/* 2. Ollama native endpoints: /api/version, /api/tags (no wake), /api/ps (only loaded) */
@@ -1568,17 +1587,43 @@ bool test_extended_routes_ollama_and_profiles()
 		JsonValue tj;
 		CHECK(json_parse(tags.body, tj) == 0 && tj["models"].is_array(),
 		      "/api/tags models array");
-		bool saw_helper = false, saw_coder_precise = false;
+		bool saw_helper = false, saw_coder_precise = false, saw_coder_peft = false,
+		     saw_alias_peft = false;
 		for (auto &m : tj["models"].as_array()) {
-			if (m["name"].as_string() == "helper")
+			const std::string nm = m["name"].as_string();
+			if (nm == "helper")
 				saw_helper = true;
-			if (m["name"].as_string() == "coder:precise")
+			if (nm == "coder:precise")
 				saw_coder_precise = true;
+			if (nm == "coder:peft") {
+				saw_coder_peft = true;
+				CHECK(m.find("profile_of") == nullptr,
+				      "/api/tags LoRA entry must not set profile_of");
+			}
+			if (nm == "default:peft") {
+				saw_alias_peft = true;
+				CHECK(m.find("profile_of") == nullptr,
+				      "/api/tags alias LoRA entry must not set profile_of");
+			}
 		}
-		CHECK(saw_helper && saw_coder_precise,
-		      "/api/tags must include configured models and profiles");
+		CHECK(saw_helper && saw_coder_precise && saw_coder_peft && saw_alias_peft,
+		      "/api/tags must include configured models, profiles, and LoRA tags");
 		CHECK(cluster.child_for("coder") == nullptr,
 		      "GET /api/tags must not wake dormant children");
+
+		/* Embeddings / rerank / /api/embed reject explicit LoRA selection with 400 before spawning */
+		auto emb_bad = http_request(port, "POST", "/v1/embeddings",
+		                            R"({"model":"coder:peft","input":"hello"})", auth);
+		CHECK(emb_bad.status == 400, "/v1/embeddings with <model>:<lora> must return 400");
+		auto rrk_bad = http_request(
+			port, "POST", "/v1/rerank",
+			R"({"model":"coder","lora":"peft","query":"q","documents":["a"]})", auth);
+		CHECK(rrk_bad.status == 400, "/v1/rerank with lora field must return 400");
+		auto oemb_bad = http_request(port, "POST", "/api/embed",
+		                             R"({"model":"coder:peft","input":"hello"})", auth);
+		CHECK(oemb_bad.status == 400, "/api/embed with <model>:<lora> must return 400");
+		CHECK(cluster.child_for("coder") == nullptr,
+		      "rejected LoRA embedding/rerank requests must not wake coder");
 
 		auto ps = http_request(port, "GET", "/api/ps", "", auth);
 		CHECK(ps.status == 200, "GET /api/ps must return 200");

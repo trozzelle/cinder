@@ -174,6 +174,8 @@ void print_usage(const char *prog)
 		"                              none | auto | q8_0 | fp8 | q4_0 | mlx8 | mlx4 | "
 		"mxfp4 "
 		"(default: none)\n"
+		"  --lora <spec>               Repeatable runtime LoRA adapter: "
+		"[<name>=]<path>[:<scale>] (HF PEFT, MLX-LM, or GGUF)\n"
 		"  --kv-type <type>            KV cache format for K and V: f16 | bf16 | f8_e4m3 | "
 		"fp8 | q8_0 | q4_0 | tq4 | tq3 (default: f16)\n"
 		"  --kv-type-k <type>          Override K cache format: f16 | bf16 | f8_e4m3 | fp8 "

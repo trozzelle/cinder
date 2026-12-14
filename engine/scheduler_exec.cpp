@@ -876,12 +876,47 @@ int prefill_chunks_slot0(ComputeBackend *backend,
 	return 0;
 }
 
-/* Prefix-cache / paged-KV hash keys: collision-free multimodal keys when present, else the prompt itself (zero copy). */
+/* Prefix-cache / paged-KV hash keys: collision-free multimodal / LoRA keys when present, else the prompt itself (zero copy). */
 inline const std::vector<int32_t> &prefix_keys(const GenerateRequest &req)
 {
 	return (!req.prefix_key_ids.empty() && req.prefix_key_ids.size() == req.prompt_ids.size())
 		       ? req.prefix_key_ids
 		       : req.prompt_ids;
+}
+
+/*
+ * Domain-separated SplitMix64 mixing of a non-zero active LoRA signature into a
+ * prefix-cache / CoW KV token key. Preserves exact sharing between requests with the
+ * same active LoRA set & scales while isolating them from base-only and differently
+ * adapted requests (negative ID space distinct from non-negative vocab token IDs).
+ */
+inline int32_t lora_prefix_key(uint64_t lora_sig, int32_t raw_key)
+{
+	if (lora_sig == 0u)
+		return raw_key;
+	uint64_t z = lora_sig ^ (static_cast<uint64_t>(static_cast<uint32_t>(raw_key)) *
+	                         0x9E3779B97F4A7C15ull);
+	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+	z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+	z ^= (z >> 31);
+	return -static_cast<int32_t>((static_cast<uint32_t>(z) & 0x7FFFFFFEu) | 1u);
+}
+
+inline bool lora_bindings_equal(const std::vector<ActiveLoraBinding> &a,
+                                const std::vector<ActiveLoraBinding> &b)
+{
+	if (a.size() != b.size())
+		return false;
+	for (size_t i = 0u; i < a.size(); i++) {
+		if (a[i].adapter_id != b[i].adapter_id)
+			return false;
+		uint32_t sa = 0u, sb = 0u;
+		std::memcpy(&sa, &a[i].scale, sizeof(sa));
+		std::memcpy(&sb, &b[i].scale, sizeof(sb));
+		if (sa != sb)
+			return false;
+	}
+	return true;
 }
 
 /*
@@ -1076,8 +1111,9 @@ struct DualGpuEngine::ExecState {
 		uint32_t compact_topk = 0u;
 		uint32_t ring_dir = 0u;
 		std::vector<int32_t> prompt_ids;
-		std::vector<int32_t> key_ids; /* collision-free multimodal KV/prefix keys; empty for text-only */
+		std::vector<int32_t> key_ids; /* collision-free multimodal / LoRA KV/prefix keys */
 		std::shared_ptr<const PreparedVision> vision;
+		std::vector<ActiveLoraBinding> resolved_loras;
 		std::vector<PdTransferPacket> packets;
 		std::vector<std::pair<size_t, size_t>> layer_pkt_range;
 		std::vector<PdChunkPlan> chunk_plans;
@@ -1115,6 +1151,7 @@ struct DualGpuEngine::ExecState {
 			prompt_ids.clear();
 			key_ids.clear();
 			vision.reset();
+			resolved_loras.clear();
 			packets.clear();
 			layer_pkt_range.clear();
 			chunk_plans.clear();
@@ -1157,6 +1194,10 @@ struct DualGpuEngine::ExecState {
 	BatchRuntimeStatus status() const;
 	uint64_t           preemptions_total() const { return kv_preemptions_total_.load(std::memory_order_relaxed); }
 	bool               has_work() const;
+	bool is_pd_active() const
+	{
+		return pd_job_.active;
+	}
 
 	void ensure_expert_worker();
 	void stop_expert_worker();
@@ -1315,6 +1356,68 @@ struct DualGpuEngine::ExecState {
 	std::vector<std::string> cached_dry_breakers_;
 	std::unordered_set<int32_t> cached_dry_breaker_ids_;
 	bool has_cached_dry_breakers_ = false;
+
+	/* Per-backend cached active LoRA bindings to avoid redundant set_active_loras() calls */
+	uint64_t applied_lora_gen_ = 0u;
+	bool primary_lora_valid_ = false;
+	bool secondary_lora_valid_ = false;
+	std::vector<ActiveLoraBinding> applied_primary_loras_;
+	std::vector<ActiveLoraBinding> applied_secondary_loras_;
+
+	int apply_backend_loras(ComputeBackend *be, const std::vector<ActiveLoraBinding> &bindings)
+	{
+		if (!be)
+			return 0;
+		const uint64_t gen = eng_.lora_generation_.load(std::memory_order_acquire);
+		if (gen != applied_lora_gen_) {
+			primary_lora_valid_ = false;
+			secondary_lora_valid_ = false;
+			applied_lora_gen_ = gen;
+		}
+		bool *valid = nullptr;
+		std::vector<ActiveLoraBinding> *cache = nullptr;
+		if (be == eng_.primary_.get()) {
+			valid = &primary_lora_valid_;
+			cache = &applied_primary_loras_;
+		} else if (be == eng_.secondary_.get()) {
+			valid = &secondary_lora_valid_;
+			cache = &applied_secondary_loras_;
+		}
+		if (valid && *valid && lora_bindings_equal(*cache, bindings))
+			return 0;
+		int rc = be->bind_thread();
+		if (rc == 0)
+			rc = be->set_active_loras(bindings.empty() ? nullptr : bindings.data(),
+			                          bindings.size());
+		if (rc == 0 && valid && cache) {
+			*cache = bindings;
+			*valid = true;
+		}
+		return rc;
+	}
+
+	int apply_loras_for_step(const std::vector<ActiveLoraBinding> &bindings,
+	                         bool include_primary, bool include_secondary, std::string *err)
+	{
+		if (include_primary && eng_.primary_) {
+			int rc = apply_backend_loras(eng_.primary_.get(), bindings);
+			if (rc != 0) {
+				set_err(err, "primary backend set_active_loras failed");
+				return rc;
+			}
+		}
+		if (include_secondary && eng_.secondary_ &&
+		    eng_.opts_.mode != ExecMode::Speculative) {
+			int rc = apply_backend_loras(eng_.secondary_.get(), bindings);
+			if (rc != 0) {
+				set_err(err, "secondary backend set_active_loras failed");
+				return rc;
+			}
+		}
+		return 0;
+	}
+
+	int run_decode_batches_grouped(const std::vector<uint32_t> &dec_slots, std::string *err);
 };
 
 struct DualGpuEngine::ExecState::SlotCtx {
@@ -1526,6 +1629,11 @@ void DualGpuEngine::ExecState::pd_worker_run_job()
 	auto &job = pd_job_;
 	const uint32_t V = eng_.cfg_.vocab_size;
 	int rc = eng_.primary_->bind_thread();
+	if (rc == 0) {
+		rc = eng_.primary_->set_active_loras(
+			job.resolved_loras.empty() ? nullptr : job.resolved_loras.data(),
+			job.resolved_loras.size());
+	}
 	if (rc != 0) {
 		job.worker_rc = rc;
 		return;
@@ -1660,7 +1768,8 @@ void DualGpuEngine::ExecState::pd_worker_run_job()
 	if (rc == 0 && !cancelled_now()) {
 		if (!job.isolate_prefix && eng_.primary_->kv_pool_stats().total_blocks > 0u) {
 			(void)eng_.primary_->commit_full_kv_blocks(
-				0u, job.vision ? job.key_ids.data() : job.prompt_ids.data(),
+				0u,
+				!job.key_ids.empty() ? job.key_ids.data() : job.prompt_ids.data(),
 				job.start_pos, suffix_len);
 		}
 	} else {
@@ -1740,10 +1849,11 @@ int DualGpuEngine::ExecState::launch_pd_remote_prefill(SlotCtx &slot, uint32_t k
 	                       ? MACRDNA_METAL_DIR_METAL_TO_R9700
 	                       : MACRDNA_METAL_DIR_R9700_TO_METAL;
 	job.prompt_ids = prompt_ids;
-	if (slot.item.vision) {
+	if (slot.item.vision || slot.item.lora_sig != 0u)
 		job.key_ids = prefix_keys(slot.item.req);
-		job.vision  = slot.item.vision;
-	}
+	if (slot.item.vision)
+		job.vision = slot.item.vision;
+	job.resolved_loras = slot.item.resolved_loras;
 	apply_slot_mrope_delta(slot);
 
 	auto append_kv_layer_packets = [&](uint32_t l, uint32_t pos0, uint32_t ntoks) -> int {
@@ -1843,6 +1953,9 @@ int DualGpuEngine::ExecState::launch_pd_remote_prefill(SlotCtx &slot, uint32_t k
 		(void)macrdna_metal_ring_reset(eng_.ring_);
 
 	ensure_pd_worker();
+	/* pd_worker_run_job calls primary_->set_active_loras() on pd_thread_; invalidate cached primary state. */
+	primary_lora_valid_ = false;
+	applied_primary_loras_.clear();
 	job.active = true;
 	slot.state = SlotState::RemotePrefilling;
 	{
@@ -1977,6 +2090,9 @@ int DualGpuEngine::ExecState::drain_pd_ring(bool has_decoding_slots, std::string
 					                         pkt.pos_start, pkt.n_tokens,
 					                         /*inject=*/false, job.k_layers,
 					                         eng_.cfg_.n_layers);
+				if (irc == 0)
+					irc = apply_backend_loras(eng_.secondary_.get(),
+					                          job.resolved_loras);
 				if (irc == 0)
 					irc = eng_.secondary_->run_layer_range_slot(
 						job.k_layers, eng_.cfg_.n_layers, job.slot_id,
@@ -2648,7 +2764,9 @@ void DualGpuEngine::ExecState::finish_slot(uint32_t slot_id, int rc, const std::
 		}
 	}
 
+	eng_.release_request_loras(slot.item.resolved_loras);
 	slot.clear();
+	eng_.sweep_draining_loras();
 	update_status_gauges();
 
 	if (cb)
@@ -2715,6 +2833,7 @@ void DualGpuEngine::ExecState::sweep_cancelled()
 			p->prefill_timing = false;
 		}
 		p->stats.cancelled = true;
+		eng_.release_request_loras(p->item.resolved_loras);
 		if (p->item.on_done)
 			p->item.on_done(0, p->stats, "");
 	}
@@ -2723,6 +2842,7 @@ void DualGpuEngine::ExecState::sweep_cancelled()
 		RunStats st{};
 		st.prompt_tokens = static_cast<uint32_t>(it.req.prompt_ids.size());
 		st.cancelled = true;
+		eng_.release_request_loras(it.resolved_loras);
 		if (it.on_done)
 			it.on_done(0, st, "");
 	}
@@ -3250,6 +3370,8 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 				emit_stop_tail(failed->stop_filter, failed->samp, failed->item);
 			if (failed->stats.stopped_by_sequence)
 				failed->stats.cancelled = false;
+			eng_.release_request_loras(failed->item.resolved_loras);
+			eng_.sweep_draining_loras();
 			auto cb = std::move(failed->item.on_done);
 			RunStats st = std::move(failed->stats);
 			update_status_gauges(has_external_waiters);
@@ -3385,12 +3507,14 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 		RunStats err_stats{};
 		err_stats.prompt_tokens = static_cast<uint32_t>(item.req.prompt_ids.size());
 		if (item.req.prompt_ids.empty()) {
+			eng_.release_request_loras(item.resolved_loras);
 			update_status_gauges(has_external_waiters);
 			if (item.on_done)
 				item.on_done(-EINVAL, err_stats, "prompt_ids is empty");
 			continue;
 		}
 		if (item.req.prompt_ids.size() > eng_.opts_.context_len) {
+			eng_.release_request_loras(item.resolved_loras);
 			update_status_gauges(has_external_waiters);
 			if (item.on_done)
 				item.on_done(-EINVAL, err_stats, "prompt length exceeds context_len");
@@ -3398,6 +3522,7 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 		}
 		if (is_req_cancelled(item.req) || cancel_all_flag_.load(std::memory_order_acquire)) {
 			err_stats.cancelled = true;
+			eng_.release_request_loras(item.resolved_loras);
 			update_status_gauges(has_external_waiters);
 			if (item.on_done)
 				item.on_done(0, err_stats, "");
@@ -3406,6 +3531,7 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 		if (total_blks > 0u) {
 			const uint32_t prompt_blks = KvBlockPool::blocks_for_tokens(err_stats.prompt_tokens);
 			if (prompt_blks > total_blks) {
+				eng_.release_request_loras(item.resolved_loras);
 				update_status_gauges(has_external_waiters);
 				if (item.on_done)
 					item.on_done(-ENOSPC, err_stats,
@@ -3436,6 +3562,7 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 		    validate_sampling_filters(eff_filters, &samp_err) != 0 ||
 		    validate_logprobs_request(item.req.include_logprobs, item.req.top_logprobs,
 		                              &samp_err) != 0) {
+			eng_.release_request_loras(item.resolved_loras);
 			update_status_gauges(has_external_waiters);
 			if (item.on_done)
 				item.on_done(-EINVAL, err_stats, samp_err);
@@ -3527,7 +3654,7 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 		if (solo_spec && eng_.opts_.draft_mode == DraftMode::DFlash2)
 			arm_dflash2_taps(slot);
 		if (cached_len > 0u)
-			feed_copy_history(slot, slot.processed.data(), slot.processed.size());
+			feed_copy_history(slot, slot.item.req.prompt_ids.data(), cached_len);
 		if (eng_.prefix_cache_ && eng_.prefix_cache_->enabled() &&
 		    slot.item.req.prefix_checkpoint_pos > cached_len &&
 		    slot.item.req.prefix_checkpoint_pos < prompt_len) {
@@ -4279,7 +4406,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			slot.pos        = late_cached;
 			const auto &keys = prefix_keys(slot.item.req);
 			slot.processed.assign(keys.begin(), keys.begin() + late_cached);
-			feed_copy_history(slot, slot.processed.data(), slot.processed.size());
+			feed_copy_history(slot, slot.item.req.prompt_ids.data(), late_cached);
 			if (slot.ckpt_target <= late_cached)
 				slot.ckpt_target = 0u;
 			if (slot.item.on_prefill_progress)
@@ -4287,6 +4414,14 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 		}
 	}
 
+	{
+		const bool pri = !is_disagg_mode();
+		const bool sec = is_disagg_mode() || (eng_.opts_.mode == ExecMode::LayerSplit) ||
+		                 (eng_.opts_.mode == ExecMode::ExpertSplit);
+		int lrc = apply_loras_for_step(slot.item.resolved_loras, pri, sec, err);
+		if (lrc != 0)
+			return lrc;
+	}
 	apply_slot_mrope_delta(slot);
 	const PreparedVision *pv = slot.item.vision.get();
 
@@ -4796,7 +4931,10 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 		return run_decode_batch({0u}, err);
 	}
 
-	int rc = 0;
+	int rc = apply_loras_for_step(slot.item.resolved_loras, /*include_primary=*/true,
+	                              /*include_secondary=*/false, err);
+	if (rc != 0)
+		return rc;
 	if (!slot.target_zero_replay && has_recurrent_state(eng_.cfg_)) {
 		rc = eng_.primary_->bind_thread();
 		if (rc == 0)
@@ -5033,7 +5171,7 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 
 	const uint32_t prev_pos = slot.pos;
 	for (uint32_t j = 0u; j < accepted_prefix_len; j++)
-		slot.processed.push_back(verify_tokens_[j]);
+		slot.processed.push_back(lora_prefix_key(slot.item.lora_sig, verify_tokens_[j]));
 	slot.pos += accepted_prefix_len;
 	slot.cur_tok = bonus_tok;
 	if (!done && hybrid_copy_enabled(slot)) {
@@ -5064,6 +5202,50 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 		    slot.pos < eng_.opts_.context_len)
 			save_slot_checkpoint(slot, slot.pos, true, slot.cur_mtp_h_offset);
 		finish_slot(slot.id, 0, "");
+	}
+	return 0;
+}
+
+int DualGpuEngine::ExecState::run_decode_batches_grouped(const std::vector<uint32_t> &dec_slots,
+                                                         std::string *err)
+{
+	if (dec_slots.empty())
+		return 0;
+	/* Fast path: single homogeneous group when all decoding slots share the same LoRA bindings */
+	const auto &first_b = slots_[dec_slots[0]]->item.resolved_loras;
+	bool all_same = true;
+	for (size_t i = 1u; i < dec_slots.size(); i++) {
+		if (!lora_bindings_equal(first_b, slots_[dec_slots[i]]->item.resolved_loras)) {
+			all_same = false;
+			break;
+		}
+	}
+	if (all_same)
+		return run_decode_batch(dec_slots, err);
+
+	/* Partition active decoding slots into homogeneous sub-batches by active LoRA set */
+	std::vector<std::vector<uint32_t>> groups;
+	for (uint32_t sid : dec_slots) {
+		const auto &b = slots_[sid]->item.resolved_loras;
+		bool placed = false;
+		for (auto &g : groups) {
+			if (lora_bindings_equal(b, slots_[g[0]]->item.resolved_loras)) {
+				g.push_back(sid);
+				placed = true;
+				break;
+			}
+		}
+		if (!placed)
+			groups.push_back({sid});
+	}
+	for (const auto &g : groups) {
+		std::string gerr;
+		int rc = run_decode_batch(g, &gerr);
+		if (rc != 0) {
+			set_err(err, gerr);
+			for (uint32_t sid : g)
+				finish_slot(sid, rc, gerr);
+		}
 	}
 	return 0;
 }
@@ -5122,7 +5304,15 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 
 	ComputeBackend *dec_primary =
 		is_disagg_mode() ? eng_.secondary_.get() : eng_.primary_.get();
-	int rc = dec_primary->bind_thread();
+	int rc = apply_loras_for_step(slots_[dec_slots[0]]->item.resolved_loras,
+	                              /*include_primary=*/!is_disagg_mode(),
+	                              /*include_secondary=*/is_disagg_mode() ||
+	                                      (eng_.opts_.mode == ExecMode::LayerSplit) ||
+	                                      (eng_.opts_.mode == ExecMode::ExpertSplit),
+	                              err);
+	if (rc != 0)
+		return rc;
+	rc = dec_primary->bind_thread();
 	if (rc != 0) {
 		set_err(err, "decode backend bind_thread failed");
 		return rc;
@@ -5287,7 +5477,7 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		const uint32_t sid = dec_slots[i];
 		auto &slot = *slots_[sid];
 		const uint32_t prev_pos = slot.pos;
-		slot.processed.push_back(slot.cur_tok);
+		slot.processed.push_back(lora_prefix_key(slot.item.lora_sig, slot.cur_tok));
 		slot.pos++;
 		if ((slot.pos & (kKvBlockSize - 1u)) == 0u)
 			commit_slot_kv_blocks(sid, slot.processed.data(), prev_pos, 1u);
@@ -5339,6 +5529,7 @@ bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_wai
 	admit_pending(has_external_waiters);
 
 	if (count_active_slots() == 0u) {
+		eng_.sweep_draining_loras();
 		update_status_gauges(has_external_waiters);
 		return has_work();
 	}
@@ -5352,6 +5543,7 @@ bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_wai
 			set_err(err, step_err);
 			finish_slot(0u, rc, step_err);
 		}
+		eng_.sweep_draining_loras();
 		update_status_gauges(has_external_waiters);
 		return has_work();
 	}
@@ -5387,8 +5579,9 @@ bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_wai
 						const auto &keys = prefix_keys(slot.item.req);
 						slot.processed.assign(keys.begin(),
 						                      keys.begin() + late_cached);
-						feed_copy_history(slot, slot.processed.data(),
-						                  slot.processed.size());
+						feed_copy_history(slot,
+						                  slot.item.req.prompt_ids.data(),
+						                  late_cached);
 						if (slot.ckpt_target <= late_cached)
 							slot.ckpt_target = 0u;
 					}
@@ -5438,7 +5631,7 @@ bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_wai
 		if (!dec_slots.empty()) {
 			spec_mode_active_.store(false, std::memory_order_relaxed);
 			std::string step_err;
-			int rc = run_decode_batch(dec_slots, &step_err);
+			int rc = run_decode_batches_grouped(dec_slots, &step_err);
 			if (rc != 0) {
 				set_err(err, step_err);
 				for (uint32_t sid : dec_slots)
@@ -5446,6 +5639,7 @@ bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_wai
 			}
 		}
 
+		eng_.sweep_draining_loras();
 		update_status_gauges(has_external_waiters);
 		return has_work();
 	}
@@ -5484,7 +5678,7 @@ bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_wai
 				transition_slot0_from_spec(*slots_[0]);
 			spec_mode_active_.store(false, std::memory_order_relaxed);
 			std::string step_err;
-			int rc = run_decode_batch(dec_slots, &step_err);
+			int rc = run_decode_batches_grouped(dec_slots, &step_err);
 			if (rc != 0) {
 				set_err(err, step_err);
 				for (uint32_t sid : dec_slots)
@@ -5493,6 +5687,7 @@ bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_wai
 		}
 	}
 
+	eng_.sweep_draining_loras();
 	update_status_gauges(has_external_waiters);
 	return has_work();
 }
@@ -5505,6 +5700,15 @@ int DualGpuEngine::ExecState::run_embed_chunk(const int32_t *ids, uint32_t p, ui
 	ComputeBackend *util_be = (eng_.opts_.mode == ExecMode::PrefillAccel)
 	                                  ? eng_.secondary_.get()
 	                                  : eng_.primary_.get();
+	if (int lrc = apply_loras_for_step(
+		    eng_.default_active_loras(),
+		    /*include_primary=*/eng_.opts_.mode != ExecMode::PrefillAccel,
+		    /*include_secondary=*/eng_.opts_.mode == ExecMode::PrefillAccel ||
+			    eng_.opts_.mode == ExecMode::LayerSplit ||
+			    eng_.opts_.mode == ExecMode::ExpertSplit,
+		    err);
+	    lrc != 0)
+		return lrc;
 	int rc = util_be->bind_thread();
 	if (rc != 0) {
 		set_err(err, "embedding backend bind_thread failed");
@@ -6025,6 +6229,11 @@ bool DualGpuEngine::exec_has_work() const
 	return exec_ && exec_->has_work();
 }
 
+bool DualGpuEngine::exec_pd_active() const
+{
+	return exec_ && exec_->is_pd_active();
+}
+
 uint64_t DualGpuEngine::exec_preemptions_total() const
 {
 	return exec_ ? exec_->preemptions_total() : 0u;
@@ -6395,6 +6604,25 @@ int DualGpuEngine::submit_batch_request(BatchSubmitItem item)
 			return 0;
 		}
 	}
+	{
+		std::string lerr;
+		const int lrc =
+			resolve_request_loras(item.req, item.resolved_loras, item.lora_sig, &lerr);
+		if (lrc != 0) {
+			if (!item.on_done)
+				return lrc;
+			RunStats st;
+			st.prompt_tokens = static_cast<uint32_t>(item.req.prompt_ids.size());
+			item.on_done(lrc, st, lerr);
+			return 0;
+		}
+		if (item.lora_sig != 0u) {
+			if (item.req.prefix_key_ids.size() != item.req.prompt_ids.size())
+				item.req.prefix_key_ids = item.req.prompt_ids;
+			for (int32_t &k : item.req.prefix_key_ids)
+				k = lora_prefix_key(item.lora_sig, k);
+		}
+	}
 	return exec_->submit(std::move(item));
 }
 
@@ -6453,6 +6681,15 @@ int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids, uint32_t p, ui
 {
 	constexpr uint32_t kSlot = 0u;
 	const bool skip_ple = (scope_plan != nullptr && scope_plan->disable_lookup);
+	if (int lrc = apply_loras_for_step(
+		    eng_.default_active_loras(),
+		    /*include_primary=*/eng_.opts_.mode != ExecMode::PrefillAccel,
+		    /*include_secondary=*/eng_.opts_.mode == ExecMode::PrefillAccel ||
+			    eng_.opts_.mode == ExecMode::LayerSplit ||
+			    eng_.opts_.mode == ExecMode::ExpertSplit,
+		    err);
+	    lrc != 0)
+		return lrc;
 	ComputeBackend *util_be = (eng_.opts_.mode == ExecMode::PrefillAccel)
 	                                  ? eng_.secondary_.get()
 	                                  : eng_.primary_.get();
@@ -7005,7 +7242,12 @@ int DualGpuEngine::ExecState::project_hidden_to_logits(const float *d_model_rows
 	                        eng_.secondary_)
 	                               ? eng_.secondary_.get()
 	                               : eng_.primary_.get();
-	int rc = head->bind_thread();
+	int rc = apply_backend_loras(head, eng_.default_active_loras());
+	if (rc != 0) {
+		set_err(err, "project_hidden_to_logits set_active_loras failed");
+		return rc;
+	}
+	rc = head->bind_thread();
 	if (rc == 0)
 		rc = head->project_hidden_to_logits(d_model_rows, n_rows, logits_out);
 	if (rc != 0)

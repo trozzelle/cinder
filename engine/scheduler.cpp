@@ -460,6 +460,18 @@ Digest16 compute_prefix_namespace(const EngineOptions &opts, const ModelConfig &
 				append_str(buf, std::string("state:") + recurrent_state_format_name(cached_sf));
 		}
 	}
+	if (!opts.loras.empty()) {
+		append_str(buf, "loras");
+		for (const LoraSpec &sp : opts.loras) {
+			append_str(buf, sp.name);
+			append_str(buf, sp.path);
+			uint32_t sb = 0u;
+			std::memcpy(&sb, &sp.scale, sizeof(sb));
+			append_val(buf, sb);
+			const uint8_t da = sp.default_active ? 1u : 0u;
+			append_val(buf, da);
+		}
+	}
 	return sha256_prefix16(buf.data(), buf.size());
 }
 
@@ -1846,6 +1858,12 @@ void DualGpuEngine::shutdown()
 	{
 		std::lock_guard<std::mutex> lk(jlens_mu_);
 		active_jlens_.reset();
+	}
+	{
+		std::lock_guard<std::mutex> lk(lora_mu_);
+		lora_registry_.clear();
+		next_lora_id_ = 1u;
+		lora_generation_.fetch_add(1u, std::memory_order_acq_rel);
 	}
 }
 
@@ -3611,9 +3629,22 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		prefix_cache_ = std::make_unique<PrefixCache>(pcfg);
 	}
 
+	/* Load startup runtime LoRA adapters (--lora [<name>=]<path>[:<scale>]) before HeadScreen claims residual VRAM. */
+	size_t unnamed_idx = 0u;
+	for (const LoraSpec &spec : opts_.loras) {
+		const std::string reg_name =
+			spec.name.empty() ? ("__default_" + std::to_string(unnamed_idx++))
+					  : spec.name;
+		int lrc = load_lora(reg_name, spec.path, spec.scale, spec.default_active, err);
+		if (lrc != 0) {
+			shutdown();
+			return lrc;
+		}
+	}
+
 	/*
-	 * The optional HeadScreen index goes last so it only uses VRAM left after weights and KV, and leaves room for the
-	 * prefill scratch allocated on first use. An external draft model only ever runs its dense head.
+	 * The optional HeadScreen index goes last so it only uses VRAM left after weights, KV, and startup LoRAs, and
+	 * leaves room for the prefill scratch allocated on first use. An external draft model only ever runs its dense head.
 	 */
 	if (!cfg_.is_encoder_only()) {
 		const uint64_t hs_reserve = estimate_scratch_vram_bytes(cfg_, opts_, /*experts_only=*/false,
@@ -3628,6 +3659,316 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	effective_kv_seq_limit_ = compute_effective_kv_seq_limit();
 	refresh_kv_pool_stats();
 	return 0;
+}
+
+int DualGpuEngine::load_lora(const std::string &name, const std::string &path, float default_scale,
+                             bool default_active, std::string *err)
+{
+	if (!primary_) {
+		set_err(err, "engine not initialized");
+		return -EINVAL;
+	}
+	if (exec_pd_active()) {
+		set_err(err, "cannot load LoRA adapter while disaggregated prefill is active");
+		return -EBUSY;
+	}
+	if (name.empty() || name.size() > 128u || name[0] == '-' || name == "." || name == "..") {
+		set_err(err, "invalid LoRA adapter name '" + name + "'");
+		return -EINVAL;
+	}
+	for (unsigned char c : name) {
+		if (!(std::isalnum(c) || c == '_' || c == '-' || c == '.')) {
+			set_err(err, "invalid LoRA adapter name '" + name + "'");
+			return -EINVAL;
+		}
+	}
+	if (!std::isfinite(default_scale)) {
+		set_err(err, "LoRA scale must be finite");
+		return -EINVAL;
+	}
+
+	/* Ensure no active/draining entry shares the same name before loading weights. */
+	uint32_t new_id = 0u;
+	{
+		std::lock_guard<std::mutex> lk(lora_mu_);
+		for (const RegisteredLora &r : lora_registry_) {
+			if (r.name == name) {
+				set_err(err, "LoRA adapter '" + name + "' is already loaded");
+				return -EEXIST;
+			}
+		}
+		new_id = next_lora_id_++;
+		if (new_id == 0u)
+			new_id = next_lora_id_++;
+	}
+
+	LoraAdapter adapter;
+	int rc = load_lora_adapter(path, &cfg_, adapter, err);
+	if (rc != 0)
+		return rc;
+
+	const bool load_secondary = (secondary_ != nullptr && opts_.mode != ExecMode::Speculative);
+	if (primary_->bind_thread() != 0) {
+		set_err(err, "primary backend bind_thread failed while loading LoRA");
+		return -EIO;
+	}
+	rc = primary_->load_lora_adapter(new_id, adapter, err);
+	if (rc != 0)
+		return rc;
+	if (load_secondary) {
+		if (secondary_->bind_thread() != 0) {
+			primary_->unload_lora_adapter(new_id);
+			set_err(err, "secondary backend bind_thread failed while loading LoRA");
+			return -EIO;
+		}
+		rc = secondary_->load_lora_adapter(new_id, adapter, err);
+		if (rc != 0) {
+			primary_->unload_lora_adapter(new_id);
+			return rc;
+		}
+	}
+
+	uint32_t rank_max = 0u;
+	for (const LoraTensor &t : adapter.tensors)
+		rank_max = std::max(rank_max, t.rank);
+
+	RegisteredLora entry;
+	entry.id = new_id;
+	entry.name = name;
+	entry.path = path;
+	entry.format = adapter.format;
+	entry.default_scale = default_scale;
+	entry.default_active = default_active;
+	entry.rank_max = rank_max;
+	entry.target_count = adapter.tensors.size();
+	entry.memory_bytes = adapter.memory_bytes();
+	entry.fingerprint = adapter.content_fingerprint;
+	entry.draining = false;
+	entry.active_refs = 0u;
+
+	{
+		std::lock_guard<std::mutex> lk(lora_mu_);
+		for (const RegisteredLora &r : lora_registry_) {
+			if (r.name == name) {
+				primary_->unload_lora_adapter(new_id);
+				if (load_secondary)
+					secondary_->unload_lora_adapter(new_id);
+				set_err(err, "LoRA adapter '" + name + "' is already loaded");
+				return -EEXIST;
+			}
+		}
+		lora_registry_.push_back(std::move(entry));
+		lora_generation_.fetch_add(1u, std::memory_order_acq_rel);
+	}
+	return 0;
+}
+
+int DualGpuEngine::unload_lora(const std::string &name, std::string *err)
+{
+	if (!primary_) {
+		set_err(err, "engine not initialized");
+		return -EINVAL;
+	}
+	bool unload_now = false;
+	uint32_t unload_id = 0u;
+	{
+		std::lock_guard<std::mutex> lk(lora_mu_);
+		auto it = std::find_if(lora_registry_.begin(), lora_registry_.end(),
+		                       [&](const RegisteredLora &r) { return r.name == name; });
+		if (it == lora_registry_.end()) {
+			set_err(err, "LoRA adapter not found: " + name);
+			return -ENOENT;
+		}
+		it->draining = true;
+		it->default_active = false;
+		if (it->active_refs == 0u && !exec_pd_active()) {
+			unload_id = it->id;
+			unload_now = true;
+			lora_registry_.erase(it);
+		}
+		lora_generation_.fetch_add(1u, std::memory_order_acq_rel);
+	}
+	if (unload_now) {
+		if (primary_ && primary_->bind_thread() == 0)
+			primary_->unload_lora_adapter(unload_id);
+		if (secondary_ && opts_.mode != ExecMode::Speculative &&
+		    secondary_->bind_thread() == 0)
+			secondary_->unload_lora_adapter(unload_id);
+	}
+	return 0;
+}
+
+std::vector<LoadedLoraInfo> DualGpuEngine::list_loras() const
+{
+	std::vector<LoadedLoraInfo> out;
+	std::lock_guard<std::mutex> lk(lora_mu_);
+	out.reserve(lora_registry_.size());
+	for (const RegisteredLora &r : lora_registry_) {
+		LoadedLoraInfo info;
+		info.id = r.id;
+		info.name = r.name;
+		info.path = r.path;
+		info.format = r.format;
+		info.default_scale = r.default_scale;
+		info.default_active = r.default_active;
+		info.rank_max = r.rank_max;
+		info.target_count = r.target_count;
+		info.memory_bytes = r.memory_bytes;
+		info.draining = r.draining;
+		out.push_back(std::move(info));
+	}
+	return out;
+}
+
+int DualGpuEngine::resolve_request_loras(const GenerateRequest &req,
+                                         std::vector<ActiveLoraBinding> &out_bindings,
+                                         uint64_t &out_sig, std::string *err)
+{
+	out_bindings.clear();
+	out_sig = 0u;
+
+	struct SigItem {
+		uint32_t id = 0u;
+		float scale = 1.0f;
+		std::array<uint8_t, 16> fp{};
+	};
+	std::vector<SigItem> selected;
+	{
+		std::lock_guard<std::mutex> lk(lora_mu_);
+		if (req.has_explicit_loras) {
+			std::vector<size_t> matched_indices;
+			matched_indices.reserve(req.loras.size());
+			for (const LoraRequestItem &want : req.loras) {
+				if (want.has_scale && !std::isfinite(want.scale)) {
+					set_err(err, "LoRA scale must be finite");
+					return -EINVAL;
+				}
+				auto it = std::find_if(lora_registry_.begin(), lora_registry_.end(),
+				                       [&](const RegisteredLora &r) {
+							       return r.name == want.name &&
+					                              !r.draining;
+						       });
+				if (it == lora_registry_.end()) {
+					set_err(err, "LoRA adapter not found: " + want.name);
+					return -ENOENT;
+				}
+				const size_t idx = static_cast<size_t>(it - lora_registry_.begin());
+				if (std::find(matched_indices.begin(), matched_indices.end(),
+				              idx) != matched_indices.end()) {
+					set_err(err,
+					        "duplicate LoRA adapter in request: " + want.name);
+					return -EINVAL;
+				}
+				matched_indices.push_back(idx);
+				const float eff_scale =
+					want.has_scale ? want.scale : it->default_scale;
+				if (eff_scale != 0.0f) {
+					selected.push_back(
+						SigItem{it->id, eff_scale, it->fingerprint});
+				}
+			}
+			for (const SigItem &s : selected) {
+				for (RegisteredLora &r : lora_registry_) {
+					if (r.id == s.id) {
+						r.active_refs++;
+						break;
+					}
+				}
+			}
+		} else {
+			for (RegisteredLora &r : lora_registry_) {
+				if (r.default_active && !r.draining && r.default_scale != 0.0f) {
+					r.active_refs++;
+					selected.push_back(
+						SigItem{r.id, r.default_scale, r.fingerprint});
+				}
+			}
+		}
+	}
+
+	if (selected.empty())
+		return 0;
+
+	std::sort(selected.begin(), selected.end(),
+	          [](const SigItem &a, const SigItem &b) { return a.id < b.id; });
+	out_bindings.reserve(selected.size());
+	std::vector<uint8_t> hbuf;
+	hbuf.reserve(32u + selected.size() * 20u);
+	append_str(hbuf, "cinder:lora_sig:v1");
+	for (const SigItem &s : selected) {
+		out_bindings.push_back(ActiveLoraBinding{s.id, s.scale});
+		append_pod(hbuf, s.fp.data(), s.fp.size());
+		uint32_t sb = 0u;
+		std::memcpy(&sb, &s.scale, sizeof(sb));
+		append_val(hbuf, sb);
+	}
+	const Digest16 dig = sha256_prefix16(hbuf.data(), hbuf.size());
+	uint64_t sig = 0u;
+	std::memcpy(&sig, dig.data(), sizeof(sig));
+	out_sig = (sig == 0u) ? 1u : sig;
+	return 0;
+}
+
+void DualGpuEngine::release_request_loras(std::vector<ActiveLoraBinding> &bindings)
+{
+	if (bindings.empty())
+		return;
+	std::lock_guard<std::mutex> lk(lora_mu_);
+	for (const ActiveLoraBinding &b : bindings) {
+		for (RegisteredLora &r : lora_registry_) {
+			if (r.id == b.adapter_id && r.active_refs > 0u) {
+				r.active_refs--;
+				break;
+			}
+		}
+	}
+	bindings.clear();
+}
+
+std::vector<ActiveLoraBinding> DualGpuEngine::default_active_loras() const
+{
+	std::vector<ActiveLoraBinding> out;
+	{
+		std::lock_guard<std::mutex> lk(lora_mu_);
+		for (const RegisteredLora &r : lora_registry_) {
+			if (r.default_active && !r.draining && r.default_scale != 0.0f)
+				out.push_back(ActiveLoraBinding{r.id, r.default_scale});
+		}
+	}
+	std::sort(out.begin(), out.end(),
+	          [](const ActiveLoraBinding &a, const ActiveLoraBinding &b) {
+			  return a.adapter_id < b.adapter_id;
+		  });
+	return out;
+}
+
+void DualGpuEngine::sweep_draining_loras()
+{
+	if (exec_pd_active())
+		return;
+	std::vector<uint32_t> to_unload;
+
+	{
+		std::lock_guard<std::mutex> lk(lora_mu_);
+		auto it = lora_registry_.begin();
+		while (it != lora_registry_.end()) {
+			if (it->draining && it->active_refs == 0u) {
+				to_unload.push_back(it->id);
+				it = lora_registry_.erase(it);
+			} else {
+				++it;
+			}
+		}
+		if (!to_unload.empty())
+			lora_generation_.fetch_add(1u, std::memory_order_acq_rel);
+	}
+	for (uint32_t id : to_unload) {
+		if (primary_ && primary_->bind_thread() == 0)
+			primary_->unload_lora_adapter(id);
+		if (secondary_ && opts_.mode != ExecMode::Speculative &&
+		    secondary_->bind_thread() == 0)
+			secondary_->unload_lora_adapter(id);
+	}
 }
 
 int DualGpuEngine::generate(const std::vector<int32_t> &prompt_ids,

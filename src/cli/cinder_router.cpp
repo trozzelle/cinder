@@ -1760,11 +1760,10 @@ void CinderRouterServer::handle_connection(int client_fd)
 			slot_by_id[sl.id] = &sl;
 
 		JsonValue data = JsonValue::make_array();
-		auto make_entry = [&](const std::string &entry_id,
-				      const RouterModelConfig &m,
-				      const SlotStatus *sl,
-				      const std::string &profile_of,
-				      const std::string &alias_of) -> JsonValue {
+		auto make_entry = [&](const std::string &entry_id, const RouterModelConfig &m,
+		                      const SlotStatus *sl, const std::string &profile_of,
+		                      const std::string &alias_of,
+		                      const std::string &lora_name = "") -> JsonValue {
 			JsonValue item = JsonValue::make_object();
 			item["id"]       = entry_id;
 			item["object"]   = "model";
@@ -1793,7 +1792,11 @@ void CinderRouterServer::handle_connection(int client_fd)
 				item["profile_of"] = profile_of;
 			if (!alias_of.empty())
 				item["alias_of"] = alias_of;
-			if (profile_of.empty() && alias_of.empty()) {
+			if (!lora_name.empty()) {
+				item["parent"] = m.id;
+				item["lora"] = lora_name;
+			}
+			if (profile_of.empty() && alias_of.empty() && lora_name.empty()) {
 				if (!m.aliases.empty()) {
 					JsonValue al = JsonValue::make_array();
 					for (const auto &a : m.aliases)
@@ -1805,6 +1808,12 @@ void CinderRouterServer::handle_connection(int client_fd)
 					for (const auto &p : m.profiles)
 						pr.push_back(p.name);
 					item["profiles"] = std::move(pr);
+				}
+				if (!m.lora_names.empty()) {
+					JsonValue lr = JsonValue::make_array();
+					for (const auto &ln : m.lora_names)
+						lr.push_back(ln);
+					item["loras"] = std::move(lr);
 				}
 			}
 			return item;
@@ -1821,6 +1830,12 @@ void CinderRouterServer::handle_connection(int client_fd)
 				data.push_back(make_entry(m.id + ":" + prof.name, m, sl, m.id, ""));
 				for (const auto &alias : m.aliases)
 					data.push_back(make_entry(alias + ":" + prof.name, m, sl, m.id, ""));
+			}
+			for (const auto &ln : m.lora_names) {
+				data.push_back(make_entry(m.id + ":" + ln, m, sl, "", "", ln));
+				for (const auto &alias : m.aliases)
+					data.push_back(
+						make_entry(alias + ":" + ln, m, sl, "", "", ln));
 			}
 		}
 		JsonValue root = JsonValue::make_object();
@@ -1902,6 +1917,11 @@ void CinderRouterServer::handle_connection(int client_fd)
 				for (const auto &alias : m.aliases)
 					models.push_back(
 						make_tag(alias + ":" + prof.name, m.id, ""));
+			}
+			for (const auto &ln : m.lora_names) {
+				models.push_back(make_tag(m.id + ":" + ln, "", ""));
+				for (const auto &alias : m.aliases)
+					models.push_back(make_tag(alias + ":" + ln, "", ""));
 			}
 		}
 		JsonValue root = JsonValue::make_object();
@@ -2384,11 +2404,22 @@ void CinderRouterServer::handle_connection(int client_fd)
 
 	const RouterModelConfig *m_ptr = nullptr;
 	const RouterProfile *prof_ptr  = nullptr;
-	if (!resolve_router_model_name(cfg, requested_model, m_ptr, prof_ptr)) {
+	std::string selected_lora;
+	if (!resolve_router_model_name(cfg, requested_model, m_ptr, prof_ptr, &selected_lora)) {
 		send_error_envelope(client_fd, 404, err_env, "invalid_request_error",
 		                    "model_not_found", "not_found_error",
 		                    "model not found: " + requested_model, cors.allow_origin,
 		                    cors.vary);
+		return;
+	}
+	if ((req.path == "/v1/embeddings" || req.path == "/v1/rerank" || req.path == "/rerank" ||
+	     req.path == "/api/embed" || req.path == "/api/embeddings") &&
+	    (!selected_lora.empty() || req_json.find("lora") != nullptr ||
+	     req_json.find("adapters") != nullptr)) {
+		send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
+		                    "unsupported_lora_selection", "invalid_request_error",
+		                    "per-request LoRA selection is not supported on " + req.path,
+		                    cors.allow_origin, cors.vary);
 		return;
 	}
 	const std::string canonical_id    = m_ptr->id;
@@ -2512,7 +2543,10 @@ void CinderRouterServer::handle_connection(int client_fd)
 		}
 	}
 
-	const bool need_model_rewrite = !is_audio_multipart && (requested_model != canonical_id);
+	const std::string target_child_model =
+		selected_lora.empty() ? canonical_id : (canonical_id + ":" + selected_lora);
+	const bool need_model_rewrite =
+		!is_audio_multipart && (requested_model != target_child_model);
 	std::string outbound_body;
 	if (!is_audio_multipart && profile_copy.has_value() && is_profile_overlay_path(req.path)) {
 		ProfileApiDialect dialect = ProfileApiDialect::OpenAiChat;
@@ -2524,10 +2558,10 @@ void CinderRouterServer::handle_connection(int client_fd)
 			dialect = ProfileApiDialect::OllamaChat;
 		else if (req.path == "/api/generate")
 			dialect = ProfileApiDialect::OllamaGenerate;
-		apply_profile_overlay(*profile_copy, canonical_id, dialect, req_json);
+		apply_profile_overlay(*profile_copy, target_child_model, dialect, req_json);
 		outbound_body = json_dumps_python(req_json, JsonDumpsOptions{.compact = true});
 	} else if (need_model_rewrite) {
-		req_json[model_field_key] = canonical_id;
+		req_json[model_field_key] = target_child_model;
 		outbound_body = json_dumps_python(req_json, JsonDumpsOptions{.compact = true});
 	} else {
 		outbound_body = req.body;

@@ -8,6 +8,7 @@
 
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_paths.h"
+#include "lora.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -36,6 +37,41 @@ namespace {
 constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
 
 uint64_t sat_sub(uint64_t a, uint64_t b) { return a > b ? a - b : 0u; }
+
+int apply_loras_footprint(const std::vector<std::string> &loras, ModelFootprint &fp,
+                          std::string *err)
+{
+	if (loras.empty())
+		return 0;
+	uint64_t total_lora_bytes = 0u;
+	for (const std::string &spec_str : loras) {
+		LoraSpec sp{};
+		std::string lerr;
+		if (!parse_lora_spec(spec_str, sp, &lerr)) {
+			if (err)
+				*err = "invalid LoRA spec '" + spec_str + "': " + lerr;
+			return -EINVAL;
+		}
+		LoraAdapter ad;
+		const int rc = load_lora_adapter(sp.path, nullptr, ad, &lerr);
+		if (rc != 0) {
+			if (err)
+				*err = "failed to inspect LoRA adapter '" + sp.path + "': " + lerr;
+			return rc;
+		}
+		for (const LoraTensor &t : ad.tensors) {
+			const uint64_t tb = static_cast<uint64_t>(t.payload_bytes());
+			total_lora_bytes += tb;
+			if (t.key.layer_idx >= 0 &&
+			    static_cast<size_t>(t.key.layer_idx) < fp.per_layer_bytes.size()) {
+				fp.per_layer_bytes[static_cast<size_t>(t.key.layer_idx)] += tb;
+			}
+		}
+	}
+	fp.shared_trunk_bytes += total_lora_bytes;
+	fp.total_weight_bytes += total_lora_bytes;
+	return 0;
+}
 
 std::string hex_encode(const unsigned char *data, size_t n)
 {
@@ -390,8 +426,8 @@ void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const Hardw
 			const RouterModelConfig &old = slot->cfg;
 			if (old.model_path != m.model_path || old.kv_type_k != m.kv_type_k ||
 			    old.kv_type_v != m.kv_type_v || old.weights != m.weights ||
-			    old.mmproj_path != m.mmproj_path || old.vision_gpu != m.vision_gpu ||
-			    m.weights == "auto") {
+			    old.loras != m.loras || old.mmproj_path != m.mmproj_path ||
+			    old.vision_gpu != m.vision_gpu || m.weights == "auto") {
 				slot->footprint_valid = false;
 				slot->resolved_weights.clear();
 				slot->inspected_pinned_metal = 0u;
@@ -492,6 +528,12 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 			const int mrc = apply_mmproj_footprint(m->mmproj_path, fp, &ierr);
 			if (mrc != 0)
 				return fail(mrc, "cannot inspect mmproj of pinned model '" + m->id + "': " + ierr);
+		}
+		if (!m->loras.empty()) {
+			const int lrc = apply_loras_footprint(m->loras, fp, &ierr);
+			if (lrc != 0)
+				return fail(lrc, "cannot inspect loras of pinned model '" + m->id +
+				                         "': " + ierr);
 		}
 
 		const FitRequest req =
@@ -623,6 +665,8 @@ int DevicePoolManager::inspect_footprint_locked(std::unique_lock<std::mutex> &lk
 	}
 	if (rc == 0)
 		rc = apply_mmproj_footprint(mmproj, fp, &ierr);
+	if (rc == 0 && !m.loras.empty())
+		rc = apply_loras_footprint(m.loras, fp, &ierr);
 	lk.lock();
 	slot.inspecting = false;
 	if (rc == 0 && slot.footprint_epoch == epoch) {
@@ -1223,6 +1267,8 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m,
 		add("--draft-tokens", std::to_string(*m.draft_tokens));
 	if (!m.weights.empty() && m.weights != "none")
 		add("--weights", m.weights);
+	for (const std::string &lspec : m.loras)
+		add("--lora", lspec);
 	if (!m.matmul_path.empty())
 		add("--matmul-path", m.matmul_path);
 	if (!m.reasoning_format.empty())
@@ -1707,19 +1753,94 @@ ChildProcessOps make_posix_child_ops(const InstallPaths &paths,
 			if (rc != 0)
 				return rc;
 		}
-		const FitRequest req =
-			make_fit_request(m, raw_fp, policy, locked_metal, locked_hip);
-		IsqScheme resolved = IsqScheme::None;
-		rc = resolve_auto_isq_scheme(*store, cfg, hw, req, isq, resolved, nullptr,
-		                             RecurrentStateFormat::Fp32, extra_vision_bytes);
+		if (m.loras.empty()) {
+			const FitRequest req =
+				make_fit_request(m, raw_fp, policy, locked_metal, locked_hip);
+			IsqScheme resolved = IsqScheme::None;
+			rc = resolve_auto_isq_scheme(*store, cfg, hw, req, isq, resolved, nullptr,
+			                             RecurrentStateFormat::Fp32,
+			                             extra_vision_bytes);
+			if (rc != 0)
+				return rc;
+			isq.is_auto = false;
+			isq.scheme = resolved;
+			out_resolved_weights = isq_scheme_name(resolved);
+			if (resolved != IsqScheme::None)
+				store = wrap_model_store_isq(std::move(store), isq);
+			return inspect_model_footprint_store(*store, cfg, kv_k, kv_v, out);
+		}
+
+		/* Include configured LoRA bytes while resolving auto-ISQ so callers never overflow after apply_loras_footprint(). */
+		ModelFootprint lora_delta;
+		lora_delta.per_layer_bytes.assign(cfg.n_layers, 0u);
+		rc = apply_loras_footprint(m.loras, lora_delta, err);
 		if (rc != 0)
 			return rc;
-		isq.is_auto = false;
-		isq.scheme = resolved;
-		out_resolved_weights = isq_scheme_name(resolved);
-		if (resolved != IsqScheme::None)
-			store = wrap_model_store_isq(std::move(store), isq);
-		return inspect_model_footprint_store(*store, cfg, kv_k, kv_v, out);
+		auto append_extras = [&](ModelFootprint &fp) {
+			if (extra_vision_bytes > 0u) {
+				fp.vision_bytes += extra_vision_bytes;
+				fp.has_vision = true;
+			}
+			fp.total_weight_bytes += lora_delta.total_weight_bytes;
+			fp.shared_trunk_bytes += lora_delta.shared_trunk_bytes;
+			const size_t n_layers = std::min(fp.per_layer_bytes.size(),
+			                                 lora_delta.per_layer_bytes.size());
+			for (size_t i = 0u; i < n_layers; ++i)
+				fp.per_layer_bytes[i] += lora_delta.per_layer_bytes[i];
+		};
+
+		ModelFootprint test_none = raw_fp;
+		append_extras(test_none);
+		if (plan_model_fit(test_none, hw,
+		                   make_fit_request(m, test_none, policy, locked_metal, locked_hip))
+		            .fits) {
+			out_resolved_weights = isq_scheme_name(IsqScheme::None);
+			out = std::move(raw_fp);
+			return 0;
+		}
+
+		static constexpr IsqScheme kLadder[] = {
+			IsqScheme::Q8_0,
+			IsqScheme::Mlx4,
+			IsqScheme::Q4_0,
+		};
+		IsqScheme chosen_scheme = IsqScheme::None;
+		ModelFootprint chosen_fp = raw_fp;
+		bool any_eligible = false;
+		for (IsqScheme cand : kLadder) {
+			std::unique_ptr<ModelStore> cand_store;
+			rc = open_model_store(m.model_path, cand_store, err,
+			                      ModelStoreOpenMode::Metadata);
+			if (rc != 0 || !cand_store)
+				return rc != 0 ? rc : -EIO;
+			IsqOptions cand_opts = isq;
+			cand_opts.is_auto = false;
+			cand_opts.scheme = cand;
+			cand_store = wrap_model_store_isq(std::move(cand_store), cand_opts);
+			const auto *isq_ptr = dynamic_cast<const IsqModelStore *>(cand_store.get());
+			if (!isq_ptr || isq_ptr->quantized_tensor_count() == 0u)
+				continue;
+			any_eligible = true;
+
+			ModelFootprint cand_fp;
+			rc = inspect_model_footprint_store(*cand_store, cfg, kv_k, kv_v, cand_fp);
+			if (rc != 0)
+				return rc;
+			ModelFootprint test_fp = cand_fp;
+			append_extras(test_fp);
+			chosen_scheme = cand;
+			chosen_fp = std::move(cand_fp);
+			if (plan_model_fit(
+				    test_fp, hw,
+				    make_fit_request(m, test_fp, policy, locked_metal, locked_hip))
+			            .fits)
+				break;
+		}
+		if (!any_eligible)
+			chosen_scheme = IsqScheme::None;
+		out_resolved_weights = isq_scheme_name(chosen_scheme);
+		out = std::move(chosen_fp);
+		return 0;
 	};
 	ops.now_ms         = steady_now_ms;
 	ops.cancel_spawns  = [st]() { st->cancelled.store(true); };

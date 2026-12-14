@@ -521,6 +521,18 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		}
 		return 1;
 	}
+	if (arg == "--lora") {
+		const char *v = require_arg("--lora");
+		LoraSpec spec{};
+		std::string lerr;
+		if (!v || !parse_lora_spec(v, spec, &lerr)) {
+			std::fprintf(stderr, "Error: invalid --lora '%s': %s\n", v ? v : "",
+			             lerr.c_str());
+			return -1;
+		}
+		opts.loras.push_back(std::move(spec));
+		return 1;
+	}
 	if (arg == "--kv-type") {
 		const char *v = require_arg("--kv-type");
 		KvCacheType t{};
