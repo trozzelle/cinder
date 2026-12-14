@@ -928,10 +928,8 @@ void test_slaney_mel_and_log_mel()
 	for (uint32_t m = 0u; m < 80u; ++m) {
 		const double clamped = std::max(ref_log[m], ref_max_log - 8.0);
 		const double expected = (clamped + 4.0) / 4.0;
-		max_abs_diff = std::max(
-			max_abs_diff,
-			std::fabs(expected -
-			          static_cast<double>(mel[static_cast<size_t>(m) * 3000u + 50u])));
+		const double got = static_cast<double>(mel[static_cast<size_t>(m) * 3000u + 50u]);
+		max_abs_diff = std::max(max_abs_diff, std::fabs(expected - got));
 	}
 	CHECK(max_abs_diff < 1e-4);
 
@@ -1183,9 +1181,9 @@ void test_whisper_cpu_hf_and_mlx_checkpoints()
 void test_whisper_engine_decode_rules_heuristics_and_formats()
 {
 	/* Compression ratio */
-	const float rep =
-		whisper_compression_ratio("the cat sat on the mat the cat sat on the mat the cat "
-		                          "sat on the mat the cat sat on the mat");
+	std::string rep_text = "the cat sat on the mat the cat sat on the mat ";
+	rep_text += "the cat sat on the mat the cat sat on the mat";
+	const float rep = whisper_compression_ratio(rep_text);
 	const float varied = whisper_compression_ratio("Quick brown fox jumps over 12 lazy dogs!");
 	CHECK(rep > 2.4f);
 	CHECK(varied < 2.0f);

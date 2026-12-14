@@ -248,10 +248,9 @@ void whisper_resolve_tokenizer_ids(const Tokenizer &tok, WhisperConfig &cfg)
 	    (cfg.eos_token_id < 0 || tok.decode_token(cfg.eos_token_id) != "<|endoftext|>")) {
 		cfg.eos_token_id = tok_eot;
 	}
-	const int32_t tok_vocab_i32 =
-		tok.vocab_size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())
-	                ? std::numeric_limits<int32_t>::max()
-	                : static_cast<int32_t>(tok.vocab_size());
+	int32_t tok_vocab_i32 = std::numeric_limits<int32_t>::max();
+	if (tok.vocab_size() < static_cast<size_t>(tok_vocab_i32))
+		tok_vocab_i32 = static_cast<int32_t>(tok.vocab_size());
 	auto should_sync_eos = [&](int32_t cur) {
 		if (cur < 0)
 			return true;
@@ -688,10 +687,10 @@ int WhisperEngine::transcribe(const float *pcm, size_t n_samples, const WhisperR
 		std::vector<int32_t> committed_text_toks;
 
 		if (!silent_chunk && !chosen.tokens.empty()) {
-			auto commit_segment =
-				[&](double seg_start, double seg_end, const std::string &stext,
-				    const std::vector<int32_t> &seg_toks,
-				    const std::vector<int32_t> &seg_text_toks) -> int {
+			auto commit_segment = [&](double seg_start, double seg_end,
+			                          const std::string &stext,
+			                          const std::vector<int32_t> &seg_toks,
+			                          const std::vector<int32_t> &seg_text_toks) {
 				if (trim_copy(stext).empty())
 					return 0;
 				WhisperSegment seg;

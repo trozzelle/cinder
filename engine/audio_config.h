@@ -74,9 +74,9 @@ struct WhisperConfig {
 		const uint64_t samples = static_cast<uint64_t>(sample_rate) *
 		                         static_cast<uint64_t>(chunk_length_sec);
 		const uint64_t frames = samples / static_cast<uint64_t>(hop_length);
-		return frames > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())
-			       ? 0u
-			       : static_cast<uint32_t>(frames);
+		if (frames > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
+			return 0u;
+		return static_cast<uint32_t>(frames);
 	}
 
 	uint32_t encoder_head_dim() const

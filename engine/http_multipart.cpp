@@ -303,10 +303,9 @@ int parse_multipart_form_data(std::string_view body, std::string_view boundary,
 		size_t hpos = 0u;
 		while (hpos <= hdr_block.size()) {
 			const size_t line_end = hdr_block.find("\r\n", hpos);
-			const std::string_view line =
-				(line_end == std::string_view::npos)
-			                ? hdr_block.substr(hpos)
-			                : hdr_block.substr(hpos, line_end - hpos);
+			std::string_view line = hdr_block.substr(hpos);
+			if (line_end != std::string_view::npos)
+				line = hdr_block.substr(hpos, line_end - hpos);
 			const size_t colon = line.find(':');
 			if (colon == std::string_view::npos ||
 			    trim_sv(line.substr(0u, colon)).empty())
