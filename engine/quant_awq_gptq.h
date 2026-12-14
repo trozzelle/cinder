@@ -21,7 +21,9 @@
  *   plane 2 or 3 (optional, kAwqGptqFlagHasGIdx, Gptq only): g_idx (I32)
  *     - InputVec [K] (per-input-channel group index, validated 0 <= g_idx[k] < ng)
  *
- * format_meta[0] carries logical output row count R (validated against R).
+ * format_meta[0] carries logical output row count R for non-row-sliceable
+ * OpaqueBlob layouts (AwqGemm, Gptq) and must be 0 for RowMajor AwqGemv (so
+ * zero-copy RowMajor row slicing stays format-agnostic).
  * format_meta[1] is reserved and must be 0.
  */
 #ifndef CINDER_ENGINE_QUANT_AWQ_GPTQ_H

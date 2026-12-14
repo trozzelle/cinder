@@ -60,10 +60,12 @@ int validate_bundle_impl(const WeightBundle &wb, uint32_t K, uint32_t R, bool is
 		return -EINVAL;
 	if ((wb.format_flags & ~kAwqGptqKnownFlagsMask) != 0u)
 		return -EINVAL;
-	if (wb.format_meta[0] != static_cast<uint64_t>(R) || wb.format_meta[1] != 0u)
-		return -EINVAL;
 
 	const uint32_t kind = awq_gptq_kind(wb.format_flags);
+	const uint64_t expected_meta0 =
+		(kind == kAwqGptqKindAwqGemv) ? 0u : static_cast<uint64_t>(R);
+	if (wb.format_meta[0] != expected_meta0 || wb.format_meta[1] != 0u)
+		return -EINVAL;
 	const bool has_qz = awq_gptq_has_qzeros(wb.format_flags);
 	const bool z_plus_1 = awq_gptq_zero_plus_one(wb.format_flags);
 	const bool has_gidx = awq_gptq_has_g_idx(wb.format_flags);
@@ -307,7 +309,7 @@ int awq_gptq_slice_rows_op(const TensorView &mat, uint64_t row_off, uint64_t n_r
 	res.dims[1] = n_rows;
 	res.dims[2] = 1u;
 	res.dims[3] = 1u;
-	res.bundle.format_meta[0] = n_rows;
+	res.bundle.format_meta[0] = 0u;
 
 	for (uint32_t p = 0u; p < mat.bundle.n_planes; p++) {
 		size_t byte_off = 0u, byte_len = 0u;
@@ -380,13 +382,22 @@ int awq_gptq_slice_expert_op(const TensorView &t3d, uint32_t expert_idx, uint64_
 inline bool row_bundle_ok(const WeightBundle &b, uint64_t row_idx, uint64_t ne0, uint32_t &out_K,
                           uint32_t &out_R)
 {
-	if (!b.materialized || ne0 == 0u || ne0 > kU32Max || b.format_meta[0] == 0u ||
-	    b.format_meta[0] > kU32Max)
+	if (!b.materialized || ne0 == 0u || ne0 > kU32Max)
 		return false;
 	const uint32_t K = static_cast<uint32_t>(ne0);
-	const uint32_t R = static_cast<uint32_t>(b.format_meta[0]);
-	if (row_idx >= static_cast<uint64_t>(R))
+	const uint32_t kind = awq_gptq_kind(b.format_flags);
+	uint64_t r_u64 = 0u;
+	if (kind == kAwqGptqKindAwqGemv) {
+		if (b.planes[0].row_bytes == 0u)
+			return false;
+		r_u64 = static_cast<uint64_t>(b.planes[0].nbytes) /
+		        static_cast<uint64_t>(b.planes[0].row_bytes);
+	} else {
+		r_u64 = b.format_meta[0];
+	}
+	if (r_u64 == 0u || r_u64 > kU32Max || row_idx >= r_u64)
 		return false;
+	const uint32_t R = static_cast<uint32_t>(r_u64);
 	if (validate_bundle_impl(b, K, R, /*is_expert=*/false, 1u, /*scan_g_idx=*/false) != 0)
 		return false;
 	out_K = K;

@@ -580,7 +580,7 @@ void test_cpu_oracle_all_variants_and_slicing()
 		wb.bits = vc.bits;
 		wb.group_size = vc.gs;
 		wb.format_flags = flags;
-		wb.format_meta[0] = vc.R;
+		wb.format_meta[0] = (vc.kind == kAwqGptqKindAwqGemv) ? 0u : vc.R;
 		wb.materialized = true;
 		wb.planes[0] = WeightPlane{pl.qweight.bytes.data(),
 		                           pl.qweight.bytes.size(),
@@ -686,9 +686,26 @@ void test_cpu_oracle_all_variants_and_slicing()
 
 		/* Corrupt format_meta[0] and OOB g_idx rejected by validate_weight_matrix */
 		TensorView bad_meta = tv;
-		bad_meta.bundle.format_meta[0] = vc.R + 1u;
+		bad_meta.bundle.format_meta[0] =
+			(vc.kind == kAwqGptqKindAwqGemv) ? vc.R : (vc.R + 1u);
 		CHECK(validate_weight_matrix(&bad_meta, vc.K, vc.R) == -EINVAL,
 		      "mismatched format_meta[0] rejected");
+
+		/* For RowMajor AwqGemv, verify format-agnostic row slicing (leaving format_meta untouched) validates cleanly */
+		if (vc.kind == kAwqGptqKindAwqGemv) {
+			WeightBundle agnostic = tv.bundle;
+			for (uint32_t p = 0u; p < agnostic.n_planes; p++) {
+				size_t off = 0u, len = 0u;
+				CHECK(weight_plane_row_slice_span(tv.bundle.planes[p], vc.R, 2u, 4u,
+				                                  off, len) == 0,
+				      "weight_plane_row_slice_span AwqGemv");
+				agnostic.planes[p].data = tv.bundle.planes[p].data + off;
+				agnostic.planes[p].nbytes = len;
+			}
+			CHECK(awq_gptq_validate_bundle(agnostic, vc.K, 4u, false, 1u) == 0,
+			      "format-agnostic AwqGemv row slice validates cleanly with "
+			      "format_meta[0]==0");
+		}
 
 		if (vc.has_gidx) {
 			std::vector<uint8_t> bad_gi = pl.g_idx.bytes;
@@ -1250,6 +1267,111 @@ void test_negative_cases()
 	std::printf("[PASS] awq_gptq_negative_cases\n");
 }
 
+void test_reconciliation_and_edge_cases()
+{
+	/* 1. hf_reconcile_model_config: tied embeddings inferred when lm_head.weight absent,
+	 *    has_qk_norm inferred from attn_q_norm.weight, parse_vision_config == -ENOTSUP when
+	 *    no vision weights, for_each_tensor(nullptr) safe no-op, and eidx > INT32_MAX ignored. */
+	{
+		TempDir td("reconcile");
+		write_text(
+			td.path / "config.json",
+			R"({"model_type":"llama","vocab_size":32,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":64,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"quantization_config":{"quant_method":"awq","bits":4,"group_size":32,"version":"gemm"}})");
+		std::vector<SfTensor> ts;
+		add_float_tensor(ts, "model.embed_tokens.weight", {32u, 64u},
+		                 std::vector<float>(32u * 64u, 0.1f), PlaneDtype::BF16);
+		add_float_tensor(ts, "model.norm.weight", {64u}, std::vector<float>(64u, 1.0f),
+		                 PlaneDtype::BF16);
+		add_float_tensor(ts, "model.layers.0.self_attn.q_norm.weight", {16u},
+		                 std::vector<float>(16u, 1.0f), PlaneDtype::BF16);
+		/* Expert index > INT32_MAX must not wrap negative and masquerade as blk.0.ffn_gate_up_exps.weight */
+		add_float_tensor(ts, "model.layers.0.mlp.experts.2147483648.gate_up_proj.weight",
+		                 {32u, 64u}, std::vector<float>(32u * 64u, 0.0f), PlaneDtype::BF16);
+		write_safetensors_file(td.path / "model.safetensors", ts);
+
+		std::unique_ptr<ModelStore> st;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), st, &err) == 0, err.c_str());
+		ModelConfig cfg{};
+		CHECK(st->parse_model_config(cfg, &err) == 0, err.c_str());
+		CHECK(cfg.tied_embeddings, "hf_reconcile_model_config must infer tied_embeddings");
+		CHECK(cfg.has_qk_norm, "hf_reconcile_model_config must infer has_qk_norm");
+		CHECK(st->find_tensor("blk.0.ffn_gate_up_exps.weight") == nullptr,
+		      "expert index > INT32_MAX must not register as 3D canonical tensor");
+		st->for_each_tensor(nullptr);
+		VisionConfig vcfg{};
+		CHECK(st->parse_vision_config(vcfg, &err) == -ENOTSUP,
+		      "parse_vision_config without vision weights must return -ENOTSUP");
+	}
+
+	/* 2. Case 2 transforms: accept [C, K, 1] and [C, K] ssm_conv1d, reject non-float I32 ssm_a / conv1d */
+	{
+		const std::string q35_cfg =
+			R"({"model_type":"qwen3_5","vocab_size":32,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":64,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"linear_conv_kernel_dim":4,"linear_num_key_heads":2,"linear_num_value_heads":2,"linear_key_head_dim":16,"linear_value_head_dim":16,"quantization_config":{"quant_method":"awq","bits":4,"group_size":32,"version":"gemm"}})";
+		for (const std::vector<uint64_t> &sh :
+		     std::vector<std::vector<uint64_t>>{{96u, 4u, 1u}, {96u, 4u}, {96u, 1u, 4u}}) {
+			TempDir td("conv1d_ok");
+			write_text(td.path / "config.json", q35_cfg);
+			std::vector<SfTensor> ts;
+			add_float_tensor(ts, "model.layers.0.linear_attn.conv1d.weight", sh,
+			                 std::vector<float>(96u * 4u, 0.25f), PlaneDtype::BF16);
+			write_safetensors_file(td.path / "model.safetensors", ts);
+			std::unique_ptr<ModelStore> st;
+			std::string err;
+			CHECK(open_model_store(td.path.string(), st, &err) == 0, err.c_str());
+			const TensorView *tv = st->find_tensor("blk.0.ssm_conv1d.weight");
+			CHECK(tv != nullptr && tv->ndims == 2u && tv->dims[0] == 4u &&
+			              tv->dims[1] == 96u,
+			      "ssm_conv1d accepts [C,K,1], [C,K], and [C,1,K]");
+		}
+
+		/* Non-float Case 2 dtype rejected with -EINVAL */
+		{
+			TempDir td("conv1d_bad_dtype");
+			write_text(td.path / "config.json", q35_cfg);
+			SfTensor bad{"model.layers.0.linear_attn.A_log",
+			             "I32",
+			             {2u},
+			             encode_i32s({1, 2})};
+			write_safetensors_file(td.path / "model.safetensors", {bad});
+			std::unique_ptr<ModelStore> st;
+			std::string err;
+			CHECK(open_model_store(td.path.string(), st, &err) == -EINVAL,
+			      "non-float ssm_a dtype must return -EINVAL");
+		}
+	}
+
+	/* 3. Unquantized per-expert StackedExperts must carry a valid 1-plane WeightBundle */
+	{
+		TempDir td("unquant_stacked_exps");
+		write_text(
+			td.path / "config.json",
+			R"({"model_type":"qwen3_moe","vocab_size":32,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":32,"moe_intermediate_size":32,"num_experts":2,"num_experts_per_tok":1,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"quantization_config":{"quant_method":"awq","bits":4,"group_size":32,"version":"gemm"}})");
+		std::vector<SfTensor> ts;
+		add_float_tensor(ts, "model.layers.0.mlp.experts.0.gate_proj.weight", {32u, 64u},
+		                 std::vector<float>(32u * 64u, 0.5f), PlaneDtype::BF16);
+		add_float_tensor(ts, "model.layers.0.mlp.experts.1.gate_proj.weight", {32u, 64u},
+		                 std::vector<float>(32u * 64u, -0.5f), PlaneDtype::BF16);
+		write_safetensors_file(td.path / "model.safetensors", ts);
+
+		std::unique_ptr<ModelStore> st;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), st, &err) == 0, err.c_str());
+		const TensorView *tv = st->find_tensor("blk.0.ffn_gate_exps.weight");
+		CHECK(tv != nullptr && tv->format == WeightFormat::GgmlBlock &&
+		              tv->bundle.n_planes == 1u &&
+		              validate_weight_expert(tv, 64u, 32u, 2u) == 0,
+		      "unquantized StackedExperts must expose valid 1-plane bundle");
+		std::vector<std::vector<uint8_t>> psc;
+		WeightBundle wb{};
+		CHECK(st->materialize_bundle(*tv, psc, wb, &err) == 0 && wb.materialized &&
+		              wb.n_planes == 1u && wb.planes[0].nbytes == 2u * 32u * 64u * 2u,
+		      "unquantized StackedExperts materialize_bundle must succeed");
+	}
+
+	std::printf("[PASS] awq_gptq_reconciliation_and_edge_cases\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1258,6 +1380,7 @@ int main()
 	test_dense_e2e_all_modes();
 	test_moe_3d_and_stacked_experts();
 	test_negative_cases();
+	test_reconciliation_and_edge_cases();
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_awq_gptq: %d FAILURES\n", g_fails);

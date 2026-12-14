@@ -169,7 +169,8 @@ bool awq_gptq_map_to_canonical(const std::string &raw_name, const std::string &r
 					break;
 				}
 				eidx_u64 = eidx_u64 * 10u + static_cast<uint64_t>(c - '0');
-				if (eidx_u64 > kU32Max) {
+				if (eidx_u64 >
+				    static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
 					ok = false;
 					break;
 				}
@@ -856,7 +857,7 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 			wb.bits = qcfg.bits;
 			wb.group_size = static_cast<uint32_t>(gs);
 			wb.format_flags = flags;
-			wb.format_meta[0] = R;
+			wb.format_meta[0] = (qcfg.kind == kAwqGptqKindAwqGemv) ? 0u : R;
 			wb.format_meta[1] = 0u;
 			wb.materialized = true;
 
@@ -893,6 +894,10 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 
 		/* Case 2: Special unquantized 1D/SSM/conv1d transforms (Qwen3.5+ / Gemma) */
 		if (ends_with(canon, ".ssm_a")) {
+			if (!plane_dtype_is_float(rt.dtype)) {
+				set_err(err, "non-float ssm_a dtype on '" + raw_name + "'");
+				return -EINVAL;
+			}
 			if (rt.shape.size() != 1u) {
 				set_err(err, "unexpected ssm_a rank on '" + raw_name + "'");
 				return -EINVAL;
@@ -913,12 +918,30 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 			return 0;
 		}
 		if (ends_with(canon, ".ssm_conv1d.weight")) {
-			if (rt.shape.size() != 3u || rt.shape[1] != 1u) {
+			if (!plane_dtype_is_float(rt.dtype)) {
+				set_err(err, "non-float ssm_conv1d dtype on '" + raw_name + "'");
+				return -EINVAL;
+			}
+			if (rt.shape.size() < 2u || rt.shape.size() > 3u) {
 				set_err(err, "unexpected ssm_conv1d shape on '" + raw_name + "'");
 				return -EINVAL;
 			}
 			const uint64_t C = rt.shape[0];
-			const uint64_t K = rt.shape[2];
+			uint64_t K = 0u;
+			if (rt.shape.size() == 3u) {
+				if (rt.shape[1] == 1u)
+					K = rt.shape[2];
+				else if (rt.shape[2] == 1u)
+					K = rt.shape[1];
+				else {
+					set_err(err, "3D ssm_conv1d weight must have a singleton "
+					             "dim on '" +
+					                     raw_name + "'");
+					return -EINVAL;
+				}
+			} else {
+				K = rt.shape[1];
+			}
 			uint64_t elems = 0u, nb = 0u;
 			if (!checked_mul_u64(C, K, elems) || !checked_mul_u64(elems, 4u, nb) ||
 			    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
@@ -936,6 +959,10 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 			return 0;
 		}
 		if (hf_is_zero_centered_norm(cfg.arch, canon)) {
+			if (!plane_dtype_is_float(rt.dtype)) {
+				set_err(err, "non-float RMSNorm dtype on '" + raw_name + "'");
+				return -EINVAL;
+			}
 			if (rt.shape.size() != 1u) {
 				set_err(err, "unexpected RMSNorm rank on '" + raw_name + "'");
 				return -EINVAL;
@@ -956,6 +983,10 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 			return 0;
 		}
 		if (ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight")) {
+			if (!plane_dtype_is_float(rt.dtype)) {
+				set_err(err, "non-float 1D SSM tensor dtype on '" + raw_name + "'");
+				return -EINVAL;
+			}
 			if (rt.shape.size() != 1u) {
 				set_err(err, "unexpected 1D SSM tensor rank on '" + raw_name + "'");
 				return -EINVAL;
@@ -1144,7 +1175,9 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 			wb.bits = first.view.bundle.bits;
 			wb.group_size = first.view.bundle.group_size;
 			wb.format_flags = stacked_flags;
-			wb.format_meta[0] = first.view.dims[1];
+			wb.format_meta[0] = (awq_gptq_kind(stacked_flags) == kAwqGptqKindAwqGemv)
+			                            ? 0u
+			                            : first.view.dims[1];
 			wb.format_meta[1] = 0u;
 			wb.materialized = false;
 
@@ -1198,7 +1231,29 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 			}
 			stacked.view.data = nullptr;
 			stacked.view.nbytes = total_b;
-			stacked.view.bundle = weight_bundle_from_tensor_view(stacked.view);
+			WeightBundle wb = first.view.bundle;
+			if (wb.n_planes == 0u)
+				wb = weight_bundle_from_tensor_view(first.view);
+			if (wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes) {
+				set_err(err,
+				        "invalid unquantized expert bundle on '" + canon + "'");
+				return -EINVAL;
+			}
+			wb.materialized = false;
+			for (uint32_t p = 0u; p < wb.n_planes; p++) {
+				size_t p_total = 0u;
+				if (!checked_mul_size(static_cast<size_t>(E), wb.planes[p].nbytes,
+				                      p_total)) {
+					set_err(err,
+					        "stacked expert plane overflow on '" + canon + "'");
+					return -EINVAL;
+				}
+				wb.planes[p].expert_stride =
+					static_cast<uint64_t>(wb.planes[p].nbytes);
+				wb.planes[p].nbytes = p_total;
+				wb.planes[p].data = nullptr;
+			}
+			stacked.view.bundle = wb;
 		}
 
 		stacked.expert_recipes.reserve(E);
@@ -1220,6 +1275,8 @@ int AwqGptqSafetensorsStore::build_canonical_recipes(std::string *err)
 			}
 		}
 	}
+
+	hf_reconcile_model_config([&](const std::string &name) { return find_tensor(name); }, cfg);
 
 	return 0;
 }
@@ -1247,6 +1304,8 @@ const TensorView *AwqGptqSafetensorsStore::find_tensor(const std::string &name) 
 void AwqGptqSafetensorsStore::for_each_tensor(
 	const std::function<void(const std::string &, const TensorView &)> &fn) const
 {
+	if (!fn)
+		return;
 	for (const TensorRecipe &rec : recipes_)
 		fn(rec.view.name, rec.view);
 }
@@ -1272,6 +1331,10 @@ int AwqGptqSafetensorsStore::parse_vision_config(VisionConfig &out, std::string 
 	if (!archive_.is_open()) {
 		set_err(err, "AwqGptqSafetensorsStore is not open");
 		return -EINVAL;
+	}
+	if (!has_vision_) {
+		set_err(err, "checkpoint contains no vision weights");
+		return -ENOTSUP;
 	}
 	return hf_parse_vision_config(archive_.dir_path(), archive_.config_json(), out, err);
 }
