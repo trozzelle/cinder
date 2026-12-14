@@ -6,6 +6,7 @@
  */
 
 #include "model_store.h"
+#include "awq_gptq_safetensors.h"
 #include "compressed_tensors_safetensors.h"
 #include "exl3_safetensors.h"
 #include "fitq_store.h"
@@ -101,20 +102,39 @@ void inspect_safetensors_quant_info(const std::string &dir_path,
 		}
 	}
 
-	/* Fallback: standalone quantization_config.json (e.g. ExLlamaV3 / ModelOpt checkpoints). */
-	std::string q_raw;
-	if (!hf_read_file_string(hf_join_path(dir_path, "quantization_config.json"), q_raw))
-		return;
-	JsonValue q_root;
-	if (json_parse(q_raw, q_root, nullptr) != 0 || !q_root.is_object())
-		return;
-	if (const JsonValue *qm = q_root.find("quant_method");
-	    qm && qm->is_string() && !qm->as_string().empty()) {
-		out_method = qm->as_string();
-		out_algo   = extract_quant_algo_from_obj(&q_root);
-		return;
+	/* Fallback: standalone quantization_config.json (ExLlamaV3 / ModelOpt) or
+	 * quantize_config.json (AutoGPTQ / AutoAWQ checkpoints). */
+	for (const char *fname : {"quantization_config.json", "quantize_config.json"}) {
+		std::string q_raw;
+		if (!hf_read_file_string(hf_join_path(dir_path, fname), q_raw))
+			continue;
+		JsonValue q_root;
+		if (json_parse(q_raw, q_root, nullptr) != 0 || !q_root.is_object())
+			continue;
+		if (const JsonValue *qm = q_root.find("quant_method");
+		    qm && qm->is_string() && !qm->as_string().empty()) {
+			out_method = qm->as_string();
+			out_algo = extract_quant_algo_from_obj(&q_root);
+			return;
+		}
+		if (find_quant_info_in_obj(&q_root, out_method, out_algo))
+			return;
+		/* Legacy AutoGPTQ / AutoAWQ quantize_config.json files may omit quant_method. */
+		if (std::strcmp(fname, "quantize_config.json") == 0) {
+			if (q_root.find("zero_point") != nullptr ||
+			    q_root.find("version") != nullptr) {
+				out_method = "awq";
+				return;
+			}
+			if (q_root.find("bits") != nullptr &&
+			    (q_root.find("desc_act") != nullptr || q_root.find("sym") != nullptr ||
+			     q_root.find("damp_percent") != nullptr ||
+			     q_root.find("checkpoint_format") != nullptr)) {
+				out_method = "gptq";
+				return;
+			}
+		}
 	}
-	find_quant_info_in_obj(&q_root, out_method, out_algo);
 }
 
 /* Metadata-mode facade: forwards config/tensor-shape queries and refuses weight access for every format. */
@@ -222,7 +242,7 @@ int open_detected_store(const std::string &path,
 		std::string qmethod;
 		std::string qalgo;
 		inspect_safetensors_quant_info(dir, qmethod, qalgo);
-		if (qmethod == "fp8") {
+		if (qmethod == "fp8" || qmethod == "fbgemm_fp8") {
 			auto store = std::make_unique<Fp8SafetensorsStore>();
 			int rc = store->open(path, err);
 			if (rc != 0)
@@ -268,9 +288,15 @@ int open_detected_store(const std::string &path,
 			out = std::move(store);
 			return 0;
 		}
-		if (qmethod == "exl2" ||
-		    qmethod == "awq" || qmethod == "gptq" ||
-		    qmethod == "fbgemm_fp8") {
+		if (qmethod == "awq" || qmethod == "gptq") {
+			auto store = std::make_unique<AwqGptqSafetensorsStore>();
+			int rc = store->open(path, err);
+			if (rc != 0)
+				return rc;
+			out = std::move(store);
+			return 0;
+		}
+		if (qmethod == "exl2") {
 			set_err(err, "unsupported safetensors quantization method '" + qmethod +
 				     "' in " + dir + " (format handler not registered)");
 			return -ENOTSUP;
