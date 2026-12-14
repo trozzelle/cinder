@@ -1919,7 +1919,15 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 
 			/* Chunked local attention applies to RoPE layers; NoPE layers stay full causal. */
 			uint32_t chunk_sz = 8192u;
-			get_u32_any(tc, rt, "attention_chunk_size", chunk_sz);
+			const JsonValue *acs = tc->find("attention_chunk_size");
+			if (!acs && rt != tc)
+				acs = rt->find("attention_chunk_size");
+			if (acs) {
+				if (acs->is_null())
+					chunk_sz = 0u;
+				else
+					get_u32_any(tc, rt, "attention_chunk_size", chunk_sz);
+			}
 			out_cfg.sliding_window = chunk_sz;
 			out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
 			for (uint32_t l = 0u; l < out_cfg.n_layers; l++)
@@ -1950,6 +1958,7 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			if (use_temp && a_scale > 0.0f) {
 				out_cfg.attn_temp_scale = a_scale;
 				out_cfg.attn_temp_floor_scale = fl_scale;
+				out_cfg.attn_temp_pos_offset = 1.0f;
 				out_cfg.attn_temp_nope_only = true;
 			}
 
@@ -2075,7 +2084,7 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 				}
 			}
 		}
-		if (has_llama4_beta) {
+		if (has_llama4_beta && out_cfg.arch != ArchKind::Llama4) {
 			if (!std::isfinite(llama4_beta) || llama4_beta < 0.0f) {
 				set_err(err, "invalid negative or non-finite llama_4_scaling_beta");
 				return -EINVAL;
@@ -2093,6 +2102,7 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 			if (llama4_beta > 0.0f) {
 				out_cfg.attn_temp_scale = llama4_beta;
 				out_cfg.attn_temp_floor_scale = llama4_floor;
+				out_cfg.attn_temp_pos_offset = 0.0f;
 				out_cfg.attn_temp_nope_only = false;
 			}
 		}

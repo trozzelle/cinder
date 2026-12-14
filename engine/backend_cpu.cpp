@@ -5066,7 +5066,8 @@ private:
 			const float temp_mult =
 				use_attn_temp
 					? attn_temp_multiplier_f32(cur_pos, cfg_.attn_temp_scale,
-			                                           cfg_.attn_temp_floor_scale)
+			                                           cfg_.attn_temp_floor_scale,
+			                                           cfg_.attn_temp_pos_offset)
 					: 1.0f;
 			const uint32_t blk = cur_pos >> kKvBlockShift;
 			uint32_t phys_blk = kInvalidKvBlock;
@@ -5966,6 +5967,10 @@ private:
 					TensorView wgu = expert_slice_2d(lw.ffn_gate_up_exps, eid,
 					                                 0u, 2u * d_ff_exp);
 					matmul(xt, 1u, wgu, nullptr, gate_up.data());
+					if (cfg_.moe_scale_input) {
+						for (uint32_t r = 0u; r < 2u * d_ff_exp; r++)
+							gate_up[r] *= w;
+					}
 					if (has_gu_bias) {
 						const float *bgu =
 							lw.ffn_gate_up_exps_bias.data() +
@@ -5974,12 +5979,8 @@ private:
 							gate_up[r] += bgu[r];
 					}
 					for (uint32_t i = 0u; i < d_ff_exp; i++) {
-						const float g = cfg_.moe_scale_input
-						                        ? (w * gate_up[2u * i])
-						                        : gate_up[2u * i];
-						const float u = cfg_.moe_scale_input
-						                        ? (w * gate_up[2u * i + 1u])
-						                        : gate_up[2u * i + 1u];
+						const float g = gate_up[2u * i];
+						const float u = gate_up[2u * i + 1u];
 						gate[i] =
 							use_gptoss_act
 								? gpt_oss_swiglu_f32(
@@ -6005,6 +6006,12 @@ private:
 					}
 					matmul(xt, 1u, wg, nullptr, gate.data());
 					matmul(xt, 1u, wu, nullptr, up.data());
+					if (cfg_.moe_scale_input) {
+						for (uint32_t i = 0u; i < d_ff_exp; i++) {
+							gate[i] *= w;
+							up[i] *= w;
+						}
+					}
 					if (lw.fused_gate_up_exps && has_gu_bias) {
 						const float *bgu =
 							lw.ffn_gate_up_exps_bias.data() +
@@ -6030,10 +6037,8 @@ private:
 						}
 					}
 					for (uint32_t i = 0u; i < d_ff_exp; i++) {
-						const float g = cfg_.moe_scale_input ? (w * gate[i])
-						                                     : gate[i];
-						const float u =
-							cfg_.moe_scale_input ? (w * up[i]) : up[i];
+						const float g = gate[i];
+						const float u = up[i];
 						gate[i] =
 							use_gptoss_act
 								? gpt_oss_swiglu_f32(

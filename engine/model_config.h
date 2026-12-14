@@ -736,8 +736,10 @@ struct ModelConfig {
 	bool qk_norm_weightless =
 		false; /* parameterless per-head RMSNorm post-RoPE on RoPE layers */
 	float attn_temp_scale =
-		0.0f; /* > 0: 1 + s * log1p(floor((pos + 1) / attn_temp_floor_scale)) */
+		0.0f; /* > 0: 1 + s * log1p(floor((pos + offset) / attn_temp_floor_scale)) */
 	float attn_temp_floor_scale = 8192.0f;
+	float attn_temp_pos_offset =
+		1.0f; /* 1.0: Llama 4 floor((pos+1)/floor); 0.0: Mistral 3 floor(pos/floor) */
 	bool attn_temp_nope_only =
 		true; /* true: Llama 4 NoPE layers; false: all layers (Mistral 3) */
 	bool moe_scale_input =
@@ -971,14 +973,17 @@ inline float gpt_oss_swiglu_f32(float g, float u, float limit, float alpha, floa
 
 /*
  * Position-dependent query temperature scaling (Llama 4 NoPE layers & Mistral 3):
- *   tau(pos) = 1.0 + attn_temp_scale * log1p(floor((pos + 1.0) / attn_temp_floor_scale))
+ *   tau(pos) = 1.0 + attn_temp_scale * log1p(floor((pos + pos_offset) / attn_temp_floor_scale))
+ *   Llama 4 uses pos_offset = 1.0f; Mistral 3 / Ministral 3 uses pos_offset = 0.0f.
  */
 inline float attn_temp_multiplier_f32(uint32_t pos, float attn_temp_scale,
-                                      float attn_temp_floor_scale)
+                                      float attn_temp_floor_scale,
+                                      float attn_temp_pos_offset = 1.0f)
 {
 	if (attn_temp_scale <= 0.0f || attn_temp_floor_scale <= 0.0f)
 		return 1.0f;
-	const float bucket = std::floor((static_cast<float>(pos) + 1.0f) / attn_temp_floor_scale);
+	const float bucket = std::floor((static_cast<float>(pos) + attn_temp_pos_offset) /
+	                                attn_temp_floor_scale);
 	return 1.0f + attn_temp_scale * std::log1p(bucket);
 }
 

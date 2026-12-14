@@ -2410,10 +2410,17 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			get_bool(p + "expert_weights_norm", out.expert_weights_norm);
 			out.norm_topk_prob = out.expert_weights_norm;
 
-			/* iRoPE: no_rope_layer_step (default 4) or explicit rope.no_rope_layers. */
+			/* iRoPE: explicit attention.rope_pattern / rope.no_rope_layers, or no_rope_layer_step (default 4). */
 			std::vector<uint32_t> nr_arr;
-			if (get_u32_array(p + "rope.no_rope_layers", nr_arr) &&
-			    nr_arr.size() == out.n_layers) {
+			const bool has_rope_pat =
+				get_u32_array(p + "attention.rope_pattern", nr_arr) ||
+				get_u32_array(p + "rope.no_rope_layers", nr_arr);
+			if (has_rope_pat) {
+				if (nr_arr.size() != out.n_layers) {
+					set_err(err, "Llama 4 RoPE layer mask length does not "
+					             "match block_count in GGUF");
+					return -EINVAL;
+				}
 				out.layer_use_rope.resize(out.n_layers, 1u);
 				for (uint32_t l = 0u; l < out.n_layers; l++)
 					out.layer_use_rope[l] = (nr_arr[l] != 0u) ? 1u : 0u;
@@ -2429,8 +2436,11 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			}
 
 			/* Chunked local attention applies to RoPE layers; NoPE layers stay full causal. */
+			const bool has_sw_meta =
+				(find_meta(p + "attention.sliding_window") != nullptr);
 			uint32_t chunk_sz = out.sliding_window;
-			if (!get_u32(p + "attention.chunk_size", chunk_sz) && chunk_sz == 0u)
+			if (!get_u32(p + "attention.chunk_size", chunk_sz) && !has_sw_meta &&
+			    chunk_sz == 0u)
 				chunk_sz = 8192u;
 			out.sliding_window = chunk_sz;
 			out.layer_sliding_windows.assign(out.n_layers, 0u);
@@ -2438,7 +2448,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 				out.layer_sliding_windows[l] =
 					out.layer_uses_rope(l) ? chunk_sz : 0u;
 
-			bool use_qkn = true;
+			/* Upstream GGUF omits use_qk_norm; Maverick 17B-128E disables QK-norm, Scout enables it. */
+			bool use_qkn = (out.n_experts != 128u);
 			if (!get_bool(p + "use_qk_norm", use_qkn))
 				get_bool(p + "attention.use_qk_norm", use_qkn);
 			out.qk_norm_weightless = use_qkn;
@@ -2448,8 +2459,7 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			float fl_scale = 8192.0f;
 			float a_scale = 0.1f;
 			get_f32(p + "attention.floor_scale", fl_scale);
-			if (!get_f32(p + "attention.temperature_scale", a_scale))
-				get_f32(p + "attention.scale", a_scale);
+			get_f32(p + "attention.temperature_scale", a_scale);
 			if (!std::isfinite(fl_scale) || fl_scale <= 0.0f ||
 			    !std::isfinite(a_scale) || a_scale < 0.0f) {
 				set_err(err, "invalid Llama 4 attention temperature tuning "
@@ -2459,6 +2469,7 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			if (use_temp && a_scale > 0.0f) {
 				out.attn_temp_scale = a_scale;
 				out.attn_temp_floor_scale = fl_scale;
+				out.attn_temp_pos_offset = 1.0f;
 				out.attn_temp_nope_only = true;
 			}
 
@@ -2614,7 +2625,9 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 				}
 				if (temp_scale > 0.0f) {
 					float fl_scale = 8192.0f;
-					if (!get_f32(p + "attention.floor_scale", fl_scale)) {
+					if (!get_f32(p + "attention.floor_scale", fl_scale) &&
+					    !get_f32(p + "attention.temperature_length",
+					             fl_scale)) {
 						uint32_t orig_ctx = 0u;
 						if (get_u32(p + "rope.scaling.original_context_"
 						                "length",
@@ -2629,6 +2642,7 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 					}
 					out.attn_temp_scale = temp_scale;
 					out.attn_temp_floor_scale = fl_scale;
+					out.attn_temp_pos_offset = 0.0f;
 					out.attn_temp_nope_only = false;
 				}
 			}

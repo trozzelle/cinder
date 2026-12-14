@@ -353,6 +353,11 @@ void test_llama4_math_and_helpers()
 	      "attn_temp pos=65535 -> bucket 8 -> 1 + 0.1 * ln(9)");
 	CHECK(std::fabs(attn_temp_multiplier_f32(10000u, 0.0f, 8192.0f) - 1.0f) < 1e-6f,
 	      "attn_temp disabled when scale == 0");
+	/* Mistral 3 offset = 0.0f: pos=8191 stays in bucket 0, pos=8192 enters bucket 1 */
+	CHECK(std::fabs(attn_temp_multiplier_f32(8191u, 0.1f, 8192.0f, 0.0f) - 1.0f) < 1e-6f,
+	      "Mistral 3 attn_temp pos=8191 (offset=0) -> bucket 0 -> 1.0");
+	CHECK(std::fabs(attn_temp_multiplier_f32(8192u, 0.1f, 8192.0f, 0.0f) - expect_b1) < 1e-6f,
+	      "Mistral 3 attn_temp pos=8192 (offset=0) -> bucket 1 -> 1 + 0.1 * ln(2)");
 
 	/* 2. Sliding vs. chunked lower key bound */
 	CHECK(swa_min_key_pos(0u, 4u, false) == 0u, "sliding q=0 W=4 -> 0");
@@ -548,8 +553,88 @@ void test_llama4_loaders_validation_tokenizer()
 		CHECK(hf_parse_model_config_json(m3, m3_cfg, &err) == 0 &&
 		              std::fabs(m3_cfg.attn_temp_scale - 0.12f) < 1e-6f &&
 		              std::fabs(m3_cfg.attn_temp_floor_scale - 16384.0f) < 1e-3f &&
+		              std::fabs(m3_cfg.attn_temp_pos_offset - 0.0f) < 1e-6f &&
 		              !m3_cfg.attn_temp_nope_only && m3_cfg.layer_uses_attn_temp(0u),
-		      "Mistral 3 llama_4_scaling configures all-layer temp scaling");
+		      "Mistral 3 llama_4_scaling configures all-layer temp scaling with offset=0");
+
+		/* Explicit null attention_chunk_size in HF JSON disables chunking (full causal). */
+		JsonValue l4_null_chunk;
+		CHECK(json_parse(R"({
+			"model_type": "llama4_text",
+			"vocab_size": 1024, "hidden_size": 64, "intermediate_size": 32,
+			"num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2,
+			"head_dim": 16, "num_local_experts": 4, "num_experts_per_tok": 1,
+			"attention_chunk_size": null
+		})",
+		                 l4_null_chunk, &err) == 0,
+		      "parse Llama 4 null attention_chunk_size json");
+		ModelConfig l4_nc_cfg;
+		CHECK(hf_parse_model_config_json(l4_null_chunk, l4_nc_cfg, &err) == 0 &&
+		              l4_nc_cfg.sliding_window == 0u && !l4_nc_cfg.has_any_swa() &&
+		              std::fabs(l4_nc_cfg.attn_temp_pos_offset - 1.0f) < 1e-6f,
+		      "Llama 4 null attention_chunk_size preserves full causal attention");
+	}
+
+	/* 2b. GGUF Maverick 128E default use_qk_norm=false, attention.scale isolation,
+	 *     attention.rope_pattern + wrong-length rejection, explicit sliding_window=0 */
+	{
+		TempDir td("gguf_compat");
+		auto make_min_gguf = [&](const std::string &fname, uint32_t n_exp,
+		                         bool add_bad_rope_pat, bool add_good_rope_pat) {
+			MiniGgufWriter w;
+			w.add_str("general.architecture", "llama4");
+			w.add_u32("llama4.block_count", 4u);
+			w.add_u32("llama4.embedding_length", 32u);
+			w.add_u32("llama4.feed_forward_length", 32u);
+			w.add_u32("llama4.expert_count", n_exp);
+			w.add_u32("llama4.expert_used_count", 1u);
+			w.add_u32("llama4.expert_feed_forward_length", 16u);
+			w.add_u32("llama4.attention.head_count", 2u);
+			w.add_u32("llama4.attention.head_count_kv", 2u);
+			w.add_u32("llama4.attention.key_length", 16u);
+			w.add_u32("llama4.attention.value_length", 16u);
+			w.add_u32("llama4.context_length", 64u);
+			w.add_f32("llama4.attention.layer_norm_rms_epsilon", 1e-5f);
+			w.add_f32("llama4.rope.freq_base", 500000.0f);
+			/* Softmax KQ attention.scale must NOT be mistaken for attn_temp_scale. */
+			w.add_f32("llama4.attention.scale", 0.25f);
+			/* Explicit sliding_window=0 disables chunking instead of reverting to 8192. */
+			w.add_u32("llama4.attention.sliding_window", 0u);
+			if (add_bad_rope_pat)
+				w.add_u32_array("llama4.attention.rope_pattern", {1u, 0u});
+			else if (add_good_rope_pat)
+				w.add_u32_array("llama4.attention.rope_pattern", {0u, 1u, 0u, 1u});
+			w.add_str("tokenizer.ggml.model", "gpt2");
+			w.add_str_array("tokenizer.ggml.tokens", {"a", "b", "c", "d"});
+			w.add_f32_tensor("token_embd.weight", {32u, 4u},
+			                 std::vector<float>(32u * 4u, 0.0f));
+			const fs::path p = td.path / fname;
+			CHECK(w.write(p), "write " + fname);
+			return p;
+		};
+		std::string err;
+		GgufFile g1;
+		ModelConfig c1;
+		CHECK(g1.open(make_min_gguf("mav128.gguf", 128u, false, true).string(), &err) ==
+		                      0 &&
+		              g1.parse_model_config(c1, &err) == 0,
+		      "parse Maverick 128E GGUF: " + err);
+		CHECK(!c1.qk_norm_weightless,
+		      "Maverick 128E GGUF defaults qk_norm_weightless=false when omitted");
+		CHECK(std::fabs(c1.attn_temp_scale - 0.1f) < 1e-6f &&
+		              std::fabs(c1.attn_temp_pos_offset - 1.0f) < 1e-6f,
+		      "GGUF attention.scale does not overwrite Llama 4 attn_temp_scale");
+		CHECK(c1.sliding_window == 0u && !c1.has_any_swa(),
+		      "GGUF explicit llama4.attention.sliding_window=0 stays full causal");
+		CHECK(!c1.layer_uses_rope(0u) && c1.layer_uses_rope(1u) &&
+		              !c1.layer_uses_rope(2u) && c1.layer_uses_rope(3u),
+		      "GGUF llama4.attention.rope_pattern applied");
+
+		GgufFile g2;
+		ModelConfig c2;
+		CHECK(g2.open(make_min_gguf("badpat.gguf", 16u, true, false).string(), &err) == 0 &&
+		              g2.parse_model_config(c2, &err) == -EINVAL,
+		      "GGUF wrong-length attention.rope_pattern rejected with -EINVAL");
 	}
 
 	/* 3. Transposed HF BF16 [E, in, out] expert guard -> -ENOTSUP (store + manifest) */
@@ -592,6 +677,28 @@ void test_llama4_loaders_validation_tokenizer()
 		                "be helpful<|eot|><|header_start|>user<|header_end|>\n\n"
 		                "hi<|eot|><|header_start|>assistant<|header_end|>\n\n",
 		      "Llama 4 single-turn chat fallback: " + prompt);
+
+		/* Native Llama 4 builtin fallback must not claim tool support / skew prefix count. */
+		JsonValue tools;
+		CHECK(json_parse(R"([{"type":"function","function":{"name":"f","parameters":{}}}])",
+		                 tools, &err) == 0,
+		      "parse dummy tools json");
+		std::vector<ChatMessage> msgs;
+		ChatMessage sys_m;
+		sys_m.role = "system";
+		sys_m.content = "be helpful";
+		msgs.push_back(sys_m);
+		ChatMessage usr_m;
+		usr_m.role = "user";
+		usr_m.content = "hi";
+		msgs.push_back(usr_m);
+		size_t sys_segs_no_tools = 0u, sys_segs_with_tools = 0u;
+		const auto s0 = tok.render_messages(ArchKind::Llama4, msgs, true, false, nullptr,
+		                                    &sys_segs_no_tools);
+		const auto s1 = tok.render_messages(ArchKind::Llama4, msgs, true, false, &tools,
+		                                    &sys_segs_with_tools);
+		CHECK(s0.size() == s1.size() && sys_segs_no_tools == sys_segs_with_tools,
+		      "Llama 4 builtin render_messages does not falsely enable tools");
 	}
 }
 

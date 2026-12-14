@@ -3069,7 +3069,7 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 	         has_llama3_chat_tokens());
 	const bool is_phi3 = (arch == ArchKind::Phi3);
 	const bool is_gptoss = (arch == ArchKind::GptOss);
-	const ToolCallFormat fmt = tool_call_format_for(arch, is_llama3 || is_llama4);
+	const ToolCallFormat fmt = tool_call_format_for(arch, is_llama3);
 	const bool has_tools = tools && tools->is_array() && !tools->as_array().empty() &&
 			       fmt != ToolCallFormat::None;
 

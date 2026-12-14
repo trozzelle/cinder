@@ -205,6 +205,7 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 		append_val(buf, flags);
 		append_val(buf, cfg->attn_temp_scale);
 		append_val(buf, cfg->attn_temp_floor_scale);
+		append_val(buf, cfg->attn_temp_pos_offset);
 		const uint32_t nur = static_cast<uint32_t>(cfg->layer_use_rope.size());
 		append_val(buf, nur);
 		if (!cfg->layer_use_rope.empty())
