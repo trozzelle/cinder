@@ -1944,14 +1944,18 @@ void test_mlx_affine_mixed_precision_and_loader_edge_cases()
 
 	{
 		JsonValue q = JsonValue::make_object();
-		q["bits"] = static_cast<int64_t>(4); q["group_size"] = static_cast<int64_t>(32); q["mode"] = "mxfp4";
+		q["bits"] = static_cast<int64_t>(4);
+		q["group_size"] = static_cast<int64_t>(32);
+		q["mode"] = "int4_unknown";
 		make_minimal_bad_store("cinder_mlx_bad_mode_", q, 4u, 32u, -ENOTSUP);
 	}
 	{
 		JsonValue q = JsonValue::make_object();
 		q["bits"] = static_cast<int64_t>(4); q["group_size"] = static_cast<int64_t>(64);
 		JsonValue ov = JsonValue::make_object();
-		ov["bits"] = static_cast<int64_t>(4); ov["group_size"] = static_cast<int64_t>(32); ov["mode"] = "nvfp4";
+		ov["bits"] = static_cast<int64_t>(4);
+		ov["group_size"] = static_cast<int64_t>(32);
+		ov["mode"] = "unknown_mode";
 		q["model.layers.0.self_attn.q_proj"] = std::move(ov);
 		make_minimal_bad_store("cinder_mlx_bad_mod_mode_", q, 4u, 32u, -ENOTSUP);
 	}
@@ -1988,8 +1992,8 @@ void test_mlx_affine_mixed_precision_and_loader_edge_cases()
 	}
 	/* Round 1 regression tests: 2-tensor non-affine mode (-ENOTSUP), invalid top-level defaults, overflow/float bits, non-MLX config ignore, model.language_model. prefix */
 	{
-		/* 2-tensor (U32 weight + U8 scales, NO .biases) per-module mode="mxfp4" must fail with -ENOTSUP, not -EINVAL */
-		TempDir td("cinder_mlx_2tensor_mxfp4_");
+		/* 2-tensor (U32 weight + U8 scales, NO .biases) per-module unknown mode must fail with -ENOTSUP, not -EINVAL */
+		TempDir td("cinder_mlx_2tensor_unknown_mode_");
 		const uint32_t D = 128u, V = 32u;
 		JsonValue cfg = JsonValue::make_object();
 		cfg["model_type"] = "qwen3";
@@ -2003,7 +2007,9 @@ void test_mlx_affine_mixed_precision_and_loader_edge_cases()
 		JsonValue q = JsonValue::make_object();
 		q["bits"] = static_cast<int64_t>(4); q["group_size"] = static_cast<int64_t>(64); q["mode"] = "affine";
 		JsonValue ov = JsonValue::make_object();
-		ov["bits"] = static_cast<int64_t>(4); ov["group_size"] = static_cast<int64_t>(32); ov["mode"] = "mxfp4";
+		ov["bits"] = static_cast<int64_t>(4);
+		ov["group_size"] = static_cast<int64_t>(32);
+		ov["mode"] = "mxfp6";
 		q["model.layers.0.self_attn.q_proj"] = std::move(ov);
 		cfg["quantization"] = std::move(q);
 		write_text(td.path / "config.json", json_stringify(cfg));
@@ -2021,7 +2027,7 @@ void test_mlx_affine_mixed_precision_and_loader_edge_cases()
 		std::unique_ptr<ModelStore> store;
 		std::string err;
 		CHECK(open_model_store(td.path.string(), store, &err) == -ENOTSUP,
-		      "2-tensor mxfp4 per-module override must return -ENOTSUP before .biases check");
+		      "2-tensor unknown per-module mode must return -ENOTSUP before .biases check");
 	}
 	{
 		/* Standalone invalid top-level bits=7 must NOT be bypassed by Priority 2 (exp_in > 0) */
@@ -2123,6 +2129,374 @@ void test_mlx_affine_mixed_precision_and_loader_edge_cases()
 	std::printf("[PASS] mlx_affine_mixed_precision_and_loader_edge_cases (2/3/5/6/8-bit + false + collisions + fail-fast ok)\n");
 }
 
+void test_mlx_non_affine_modes_and_mixed_checkpoints()
+{
+	const uint32_t D = 64u, V = 32u, E = 2u;
+	auto make_base_cfg = [&](bool is_qwen35_moe) -> JsonValue {
+		JsonValue cfg = JsonValue::make_object();
+		if (is_qwen35_moe) {
+			cfg["model_type"] = "qwen3_5_moe";
+			cfg["num_experts"] = static_cast<int64_t>(E);
+			cfg["num_experts_per_tok"] = static_cast<int64_t>(1);
+			cfg["moe_intermediate_size"] = static_cast<int64_t>(D);
+			cfg["shared_expert_intermediate_size"] = static_cast<int64_t>(D);
+			cfg["full_attention_interval"] = static_cast<int64_t>(1);
+		} else {
+			cfg["model_type"] = "qwen3";
+		}
+		cfg["hidden_size"] = static_cast<int64_t>(D);
+		cfg["intermediate_size"] = static_cast<int64_t>(D);
+		cfg["num_hidden_layers"] = static_cast<int64_t>(1);
+		cfg["num_attention_heads"] = static_cast<int64_t>(2);
+		cfg["num_key_value_heads"] = static_cast<int64_t>(2);
+		cfg["head_dim"] = static_cast<int64_t>(32);
+		cfg["vocab_size"] = static_cast<int64_t>(V);
+		return cfg;
+	};
+
+	/* Known MLX 0.31.2 bit-exact patterns for [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0, -0.5, ..., -6] */
+	static constexpr uint8_t kFp4Pattern[8] = {0x10u, 0x32u, 0x54u, 0x76u,
+	                                           0x98u, 0xbau, 0xdcu, 0xfeu};
+	static constexpr uint8_t kFp8Pattern[16] = {
+		0x00u, 0x60u, 0x68u, 0x6cu, 0x70u, 0x74u, 0x78u, 0x7cu,
+		0x80u, 0xe0u, 0xe8u, 0xecu, 0xf0u, 0xf4u, 0xf8u, 0xfcu,
+	};
+	static constexpr float kExpected16[16] = {
+		0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+		-0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+	};
+
+	auto add_mlx_fp4 = [&](std::vector<SfTensor> &ts, const std::string &stem,
+	                       std::vector<uint64_t> logical_shape, uint32_t gs,
+	                       uint8_t scale_byte) {
+		const uint64_t K = logical_shape.back();
+		uint64_t rows = 1u;
+		for (size_t i = 0u; i + 1u < logical_shape.size(); i++)
+			rows *= logical_shape[i];
+		SfTensor wt;
+		wt.name = stem + ".weight";
+		wt.dtype = "U32";
+		wt.shape = logical_shape;
+		wt.shape.back() = K / 8u;
+		wt.bytes.resize(rows * (K / 2u));
+		for (size_t i = 0u; i < wt.bytes.size(); i++)
+			wt.bytes[i] = kFp4Pattern[i & 7u];
+		SfTensor sc;
+		sc.name = stem + ".scales";
+		sc.dtype = "U8";
+		sc.shape = logical_shape;
+		sc.shape.back() = K / gs;
+		sc.bytes.assign(rows * (K / gs), scale_byte);
+		ts.push_back(std::move(wt));
+		ts.push_back(std::move(sc));
+	};
+
+	auto add_mlx_mxfp8 = [&](std::vector<SfTensor> &ts, const std::string &stem,
+	                         std::vector<uint64_t> logical_shape, uint8_t scale_byte) {
+		const uint64_t K = logical_shape.back();
+		uint64_t rows = 1u;
+		for (size_t i = 0u; i + 1u < logical_shape.size(); i++)
+			rows *= logical_shape[i];
+		SfTensor wt;
+		wt.name = stem + ".weight";
+		wt.dtype = "U32";
+		wt.shape = logical_shape;
+		wt.shape.back() = K / 4u;
+		wt.bytes.resize(rows * K);
+		for (size_t i = 0u; i < wt.bytes.size(); i++)
+			wt.bytes[i] = kFp8Pattern[i & 15u];
+		SfTensor sc;
+		sc.name = stem + ".scales";
+		sc.dtype = "U8";
+		sc.shape = logical_shape;
+		sc.shape.back() = K / 32u;
+		sc.bytes.assign(rows * (K / 32u), scale_byte);
+		ts.push_back(std::move(wt));
+		ts.push_back(std::move(sc));
+	};
+
+	/* 1. Pure mxfp4 + nvfp4 + mxfp8 checkpoints with 2D weights, quantized embed, stacked & 3D MoE, and Qwen3.5+ prebaked norm */
+	struct ModeCase {
+		const char *mode;
+		uint32_t bits;
+		uint32_t gs;
+		uint8_t scale_byte;
+		WeightFormat fmt;
+		PlaneDtype s_dt;
+	};
+	const ModeCase kCases[3] = {
+		{"mxfp4", 4u, 32u, 0x7Fu, WeightFormat::Fp4, PlaneDtype::U8},
+		{"nvfp4", 4u, 16u, 0x38u, WeightFormat::Fp4, PlaneDtype::F8E4M3},
+		{"mxfp8", 8u, 32u, 0x79u, WeightFormat::Fp8Block2D, PlaneDtype::E8M0},
+	};
+	for (const ModeCase &mc : kCases) {
+		TempDir td(std::string("cinder_mlx_non_affine_") + mc.mode + "_");
+		JsonValue cfg = make_base_cfg(/*is_qwen35_moe=*/true);
+		JsonValue q = JsonValue::make_object();
+		q["mode"] = mc.mode;
+		q["bits"] = static_cast<int64_t>(mc.bits);
+		q["group_size"] = static_cast<int64_t>(mc.gs);
+		cfg["quantization"] = q;
+		cfg["quantization_config"] = std::move(q);
+		write_text(td.path / "config.json", json_stringify(cfg));
+		write_tiny_hf_tokenizer(td.path, V);
+
+		std::vector<SfTensor> ts;
+		auto add_q = [&](const std::string &stem, std::vector<uint64_t> sh) {
+			if (mc.fmt == WeightFormat::Fp8Block2D)
+				add_mlx_mxfp8(ts, stem, std::move(sh), mc.scale_byte);
+			else
+				add_mlx_fp4(ts, stem, std::move(sh), mc.gs, mc.scale_byte);
+		};
+		add_q("model.embed_tokens", {V, D});
+		add_q("model.layers.0.self_attn.q_proj", {D, D});
+		/* Pre-stacked 3D MoE switch_mlp */
+		add_q("model.layers.0.mlp.switch_mlp.gate_proj", {E, D, D});
+		/* Per-expert 2D stacked MoE */
+		add_q("model.layers.0.mlp.experts.0.down_proj", {D, D});
+		add_q("model.layers.0.mlp.experts.1.down_proj", {D, D});
+		/* Qwen3.5+ RMSNorm: MLX checkpoints pre-bake +1.0, so 1.5 stays 1.5 (not 2.5) */
+		add_f32_tensor(ts, "model.layers.0.input_layernorm.weight", {D},
+		               std::vector<float>(D, 1.5f), "BF16");
+		write_safetensors_file(td.path / "model.safetensors", ts);
+
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == 0,
+		      (std::string("open ") + mc.mode + " failed: " + err).c_str());
+
+		const TensorView *emb = store->find_tensor("token_embd.weight");
+		const TensorView *qv = store->find_tensor("blk.0.attn_q.weight");
+		const TensorView *ge = store->find_tensor("blk.0.ffn_gate_exps.weight");
+		const TensorView *de = store->find_tensor("blk.0.ffn_down_exps.weight");
+		const TensorView *nm = store->find_tensor("blk.0.attn_norm.weight");
+		CHECK(emb && qv && ge && de && nm, "all non-affine tensors found");
+		CHECK(qv->format == mc.fmt && qv->type == GgmlType::Unknown &&
+		              qv->bundle.n_planes == 2u && qv->bundle.bits == mc.bits &&
+		              qv->bundle.group_size == mc.gs &&
+		              qv->bundle.planes[1].dtype == mc.s_dt,
+		      "2D non-affine bundle descriptor matches");
+		CHECK(qv->total_nbytes() ==
+		              qv->bundle.planes[0].nbytes + qv->bundle.planes[1].nbytes,
+		      "2D total_nbytes accounts for both planes");
+		CHECK(de->total_nbytes() ==
+		              de->bundle.planes[0].nbytes + de->bundle.planes[1].nbytes,
+		      "stacked expert total_nbytes accounts for both planes");
+
+		/* materialize_tensor must fail fast with -ENOTSUP for both 2D and stacked experts */
+		std::vector<uint8_t> raw_sc;
+		const uint8_t *raw_p = nullptr;
+		size_t raw_n = 0u;
+		CHECK(store->materialize_tensor(*qv, raw_sc, &raw_p, &raw_n, &err) == -ENOTSUP,
+		      "2D non-affine materialize_tensor returns -ENOTSUP");
+		CHECK(store->materialize_tensor(*de, raw_sc, &raw_p, &raw_n, &err) == -ENOTSUP,
+		      "stacked non-affine materialize_tensor returns -ENOTSUP");
+
+		/* Zero-copy materialize_bundle for 2D and pre-stacked 3D; stacked 2D materializes both planes */
+		std::vector<std::vector<uint8_t>> psc;
+		WeightBundle qwb{}, gewb{}, dewb{};
+		CHECK(store->materialize_bundle(*qv, psc, qwb, &err) == 0 && psc.empty(),
+		      "2D non-affine materialize_bundle is zero-copy");
+		CHECK(store->materialize_bundle(*ge, psc, gewb, &err) == 0 && psc.empty(),
+		      "3D switch_mlp non-affine materialize_bundle is zero-copy");
+		CHECK(store->materialize_bundle(*de, psc, dewb, &err) == 0 && psc.size() == 2u,
+		      "stacked experts non-affine materialize_bundle populates 2 planes");
+
+		/* Bit-exact dequant_weight_row and dot_weight_row check */
+		std::vector<float> dq(D, 0.0f);
+		dequant_weight_row(qwb, 0u, D, dq.data());
+		for (uint32_t k = 0u; k < D; k++)
+			CHECK(dq[k] == kExpected16[k & 15u],
+			      "non-affine dequant_weight_row matches MLX golden");
+
+		std::vector<float> xv(D, 1.0f);
+		const float dot = dot_weight_row(qwb, 0u, xv.data(), D);
+		CHECK(std::fabs(dot) < 1e-5f, "symmetric +/- pattern dot sum == 0");
+
+		/* Verify Qwen3.5+ RMSNorm preserved pre-baked +1.0 (has_mlx_quant == true) */
+		std::vector<float> nm_f32;
+		CHECK(store->materialize_tensor(*nm, raw_sc, &raw_p, &raw_n, &err) == 0 &&
+		              raw_n == D * 4u,
+		      "norm materializes to F32");
+		float nm0 = 0.0f;
+		std::memcpy(&nm0, raw_p, 4u);
+		CHECK(std::fabs(nm0 - 1.5f) < 1e-3f,
+		      "non-affine MLX checkpoint preserves prebaked +1 RMSNorm");
+	}
+
+	/* 2. Mixed-mode checkpoint: top-level mxfp4 + affine 8-bit lm_head + mxfp8 down_proj + BF16 unquantized o_proj */
+	{
+		TempDir td("cinder_mlx_mixed_modes_");
+		std::mt19937 rng(777u);
+		JsonValue cfg = make_base_cfg(/*is_qwen35_moe=*/false);
+		JsonValue q = JsonValue::make_object();
+		q["mode"] = "mxfp4";
+		q["bits"] = static_cast<int64_t>(4);
+		q["group_size"] = static_cast<int64_t>(32);
+		JsonValue ov_aff = JsonValue::make_object();
+		ov_aff["mode"] = "affine";
+		ov_aff["bits"] = static_cast<int64_t>(8);
+		ov_aff["group_size"] = static_cast<int64_t>(64);
+		q["lm_head"] = std::move(ov_aff);
+		JsonValue ov_fp8 = JsonValue::make_object();
+		ov_fp8["mode"] = "mxfp8";
+		ov_fp8["bits"] = static_cast<int64_t>(8);
+		ov_fp8["group_size"] = static_cast<int64_t>(32);
+		q["model.layers.0.mlp.down_proj"] = std::move(ov_fp8);
+		q["model.layers.0.self_attn.o_proj"] = false;
+		cfg["quantization"] = std::move(q);
+		write_text(td.path / "config.json", json_stringify(cfg));
+		write_tiny_hf_tokenizer(td.path, V);
+
+		std::vector<SfTensor> ts;
+		add_mlx_fp4(ts, "model.layers.0.self_attn.q_proj", {D, D}, 32u, 0x7Fu);
+		add_mlx_quant_tensor(ts, "lm_head", {V, D}, 8u, 64u, "BF16", rng);
+		add_mlx_mxfp8(ts, "model.layers.0.mlp.down_proj", {D, D}, 0x79u);
+		add_f32_tensor(ts, "model.layers.0.self_attn.o_proj.weight", {D, D},
+		               std::vector<float>(D * D, 0.25f), "BF16");
+		write_safetensors_file(td.path / "model.safetensors", ts);
+
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == 0,
+		      ("mixed-mode open failed: " + err).c_str());
+		const TensorView *qv = store->find_tensor("blk.0.attn_q.weight");
+		const TensorView *lm = store->find_tensor("output.weight");
+		const TensorView *dn = store->find_tensor("blk.0.ffn_down.weight");
+		const TensorView *ov = store->find_tensor("blk.0.attn_output.weight");
+		CHECK(qv && qv->format == WeightFormat::Fp4 && qv->bundle.group_size == 32u,
+		      "mixed q_proj -> mxfp4");
+		CHECK(lm && lm->format == WeightFormat::MlxAffine && lm->bundle.bits == 8u,
+		      "mixed lm_head -> affine 8-bit");
+		CHECK(dn && dn->format == WeightFormat::Fp8Block2D &&
+		              dn->bundle.planes[1].dtype == PlaneDtype::E8M0,
+		      "mixed down_proj -> mxfp8");
+		CHECK(ov && ov->format == WeightFormat::GgmlBlock && ov->type == GgmlType::BF16,
+		      "mixed o_proj -> BF16");
+	}
+
+	/* 3. Config-less inference from (w_cols, s_cols) ratio without quantization config */
+	{
+		TempDir td("cinder_mlx_non_affine_no_cfg_");
+		JsonValue cfg = make_base_cfg(/*is_qwen35_moe=*/false);
+		write_text(td.path / "config.json", json_stringify(cfg));
+		write_tiny_hf_tokenizer(td.path, V);
+
+		std::vector<SfTensor> ts;
+		add_mlx_fp4(ts, "model.layers.0.self_attn.q_proj", {D, D}, 32u, 0x7Fu);
+		add_mlx_fp4(ts, "model.layers.0.self_attn.k_proj", {D, D}, 16u, 0x38u);
+		add_mlx_mxfp8(ts, "model.layers.0.self_attn.v_proj", {D, D}, 0x79u);
+		write_safetensors_file(td.path / "model.safetensors", ts);
+
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == 0,
+		      ("config-less non-affine open failed: " + err).c_str());
+		CHECK(store->find_tensor("blk.0.attn_q.weight")->format == WeightFormat::Fp4 &&
+		              store->find_tensor("blk.0.attn_q.weight")->bundle.group_size == 32u,
+		      "inferred mxfp4");
+		CHECK(store->find_tensor("blk.0.attn_k.weight")->format == WeightFormat::Fp4 &&
+		              store->find_tensor("blk.0.attn_k.weight")->bundle.group_size == 16u,
+		      "inferred nvfp4");
+		CHECK(store->find_tensor("blk.0.attn_v.weight")->format ==
+		                      WeightFormat::Fp8Block2D &&
+		              store->find_tensor("blk.0.attn_v.weight")->bundle.planes[1].dtype ==
+		                      PlaneDtype::E8M0,
+		      "inferred mxfp8");
+	}
+
+	/* 4. Negative cases: unexpected .biases, wrong group_size, NaN scale bytes, non-U8 scales, mixed expert modes */
+	auto expect_fail = [&](const char *tag, JsonValue cfg, std::vector<SfTensor> ts,
+	                       int want_rc) {
+		TempDir td(tag);
+		write_text(td.path / "config.json", json_stringify(cfg));
+		write_tiny_hf_tokenizer(td.path, V);
+		write_safetensors_file(td.path / "model.safetensors", ts);
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		int rc = open_model_store(td.path.string(), store, &err);
+		CHECK(rc == want_rc,
+		      (std::string(tag) + " unexpected rc=" + std::to_string(rc) + " err=" + err)
+		              .c_str());
+	};
+
+	{
+		/* mxfp4 with unexpected .biases -> -EINVAL */
+		JsonValue cfg = make_base_cfg(false);
+		JsonValue q = JsonValue::make_object();
+		q["mode"] = "mxfp4";
+		q["bits"] = static_cast<int64_t>(4);
+		q["group_size"] = static_cast<int64_t>(32);
+		cfg["quantization"] = std::move(q);
+		std::vector<SfTensor> ts;
+		add_mlx_fp4(ts, "model.layers.0.self_attn.q_proj", {D, D}, 32u, 0x7Fu);
+		add_f32_tensor(ts, "model.layers.0.self_attn.q_proj.biases", {D, D / 32u},
+		               std::vector<float>(D * (D / 32u), 0.0f), "F16");
+		expect_fail("cinder_mlx_mxfp4_with_biases_", std::move(cfg), std::move(ts),
+		            -EINVAL);
+	}
+	{
+		/* nvfp4 with wrong group_size=32 -> -ENOTSUP */
+		JsonValue cfg = make_base_cfg(false);
+		JsonValue q = JsonValue::make_object();
+		q["mode"] = "nvfp4";
+		q["bits"] = static_cast<int64_t>(4);
+		q["group_size"] = static_cast<int64_t>(32);
+		cfg["quantization"] = std::move(q);
+		std::vector<SfTensor> ts;
+		add_mlx_fp4(ts, "model.layers.0.self_attn.q_proj", {D, D}, 16u, 0x38u);
+		expect_fail("cinder_mlx_nvfp4_bad_gs_", std::move(cfg), std::move(ts), -ENOTSUP);
+	}
+	{
+		/* mxfp4 with 0xFF E8M0 NaN scale -> -EINVAL */
+		JsonValue cfg = make_base_cfg(false);
+		JsonValue q = JsonValue::make_object();
+		q["mode"] = "mxfp4";
+		cfg["quantization"] = std::move(q);
+		std::vector<SfTensor> ts;
+		add_mlx_fp4(ts, "model.layers.0.self_attn.q_proj", {D, D}, 32u, 0x7Fu);
+		ts[1].bytes[3] = 0xFFu;
+		expect_fail("cinder_mlx_mxfp4_nan_", std::move(cfg), std::move(ts), -EINVAL);
+	}
+	{
+		/* mxfp8 with 0xFF E8M0 NaN scale -> -EINVAL */
+		JsonValue cfg = make_base_cfg(false);
+		JsonValue q = JsonValue::make_object();
+		q["mode"] = "mxfp8";
+		cfg["quantization"] = std::move(q);
+		std::vector<SfTensor> ts;
+		add_mlx_mxfp8(ts, "model.layers.0.self_attn.q_proj", {D, D}, 0x79u);
+		ts[1].bytes[2] = 0xFFu;
+		expect_fail("cinder_mlx_mxfp8_nan_", std::move(cfg), std::move(ts), -EINVAL);
+	}
+	{
+		/* nvfp4 with 0x7F FP8 NaN scale -> -EINVAL */
+		JsonValue cfg = make_base_cfg(false);
+		JsonValue q = JsonValue::make_object();
+		q["mode"] = "nvfp4";
+		cfg["quantization"] = std::move(q);
+		std::vector<SfTensor> ts;
+		add_mlx_fp4(ts, "model.layers.0.self_attn.q_proj", {D, D}, 16u, 0x38u);
+		ts[1].bytes[1] = 0x7Fu;
+		expect_fail("cinder_mlx_nvfp4_nan_", std::move(cfg), std::move(ts), -EINVAL);
+	}
+	{
+		/* mxfp8 with F16 scales instead of U8 -> -EINVAL */
+		JsonValue cfg = make_base_cfg(false);
+		JsonValue q = JsonValue::make_object();
+		q["mode"] = "mxfp8";
+		cfg["quantization"] = std::move(q);
+		std::vector<SfTensor> ts;
+		add_mlx_mxfp8(ts, "model.layers.0.self_attn.q_proj", {D, D}, 0x79u);
+		ts[1].dtype = "F16";
+		ts[1].bytes.assign(D * (D / 32u) * 2u, 0u);
+		expect_fail("cinder_mlx_mxfp8_f16_scales_", std::move(cfg), std::move(ts), -EINVAL);
+	}
+
+	std::printf("[PASS] mlx_non_affine_modes_and_mixed_checkpoints (mxfp4 + nvfp4 + mxfp8 + "
+	            "mixed + negative ok)\n");
+}
+
 } /* namespace */
 
 int main()
@@ -2142,6 +2516,7 @@ int main()
 	test_qwen35_fused_mlx_projections();
 	test_mlx_affine_all_bit_widths_and_golden();
 	test_mlx_affine_mixed_precision_and_loader_edge_cases();
+	test_mlx_non_affine_modes_and_mixed_checkpoints();
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_mlx: %d FAILURES\n", g_fails);

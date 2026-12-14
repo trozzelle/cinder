@@ -101,6 +101,29 @@ kernel void split_q_gate(device const float       *q_raw    [[buffer(0)]],
 	gate_out[gid] = q_raw[src_base + hd + d];
 }
 
+kernel void split_qkv_rows(device const float      *qkv [[buffer(0)]],
+			   device float            *q   [[buffer(1)]],
+			   device float            *k   [[buffer(2)]],
+			   device float            *v   [[buffer(3)]],
+			   constant SplitQkvParams &p   [[buffer(4)]],
+			   uint gid                     [[thread_position_in_grid]])
+{
+	const uint row_dim = p.q_dim + 2u * p.kv_dim;
+	const ulong total  = ulong(p.n_tokens) * ulong(row_dim);
+	if (ulong(gid) >= total)
+		return;
+
+	const uint t = gid / row_dim;
+	const uint c = gid - t * row_dim;
+	if (c < p.q_dim) {
+		q[ulong(t) * ulong(p.q_dim) + ulong(c)] = qkv[gid];
+	} else if (c < p.q_dim + p.kv_dim) {
+		k[ulong(t) * ulong(p.kv_dim) + ulong(c - p.q_dim)] = qkv[gid];
+	} else {
+		v[ulong(t) * ulong(p.kv_dim) + ulong(c - p.q_dim - p.kv_dim)] = qkv[gid];
+	}
+}
+
 inline void rope_apply_pair(device float       *vec,
 			    uint                t,
 			    uint                h,

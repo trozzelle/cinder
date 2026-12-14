@@ -720,6 +720,14 @@ bool hf_map_to_canonical(const std::string &stripped,
 		}
 	}
 
+	if (sub == "self_attn.qkv_proj.weight") {
+		out_canon = pfx + "attn_qkv.weight";
+		return true;
+	}
+	if (sub == "self_attn.qkv_proj.bias") {
+		out_canon = pfx + "attn_qkv.bias";
+		return true;
+	}
 	if (sub == "self_attn.q_proj.weight") { out_canon = pfx + "attn_q.weight"; return true; }
 	if (sub == "self_attn.q_proj.bias")   { out_canon = pfx + "attn_q.bias"; return true; }
 	if (sub == "self_attn.k_proj.weight") { out_canon = pfx + "attn_k.weight"; return true; }
@@ -755,9 +763,29 @@ bool hf_map_to_canonical(const std::string &stripped,
 	if (sub == "linear_attn.dt_bias")             { out_canon = pfx + "ssm_dt.bias"; return true; }
 	if (sub == "linear_attn.norm.weight")         { out_canon = pfx + "ssm_norm.weight"; return true; }
 
+	if (sub == "mlp.gate_up_proj.weight") {
+		out_canon = pfx + "ffn_gate_up.weight";
+		return true;
+	}
+	if (sub == "mlp.gate_up_proj.bias") {
+		out_canon = pfx + "ffn_gate_up.bias";
+		return true;
+	}
 	if (sub == "mlp.gate_proj.weight") { out_canon = pfx + "ffn_gate.weight"; return true; }
+	if (sub == "mlp.gate_proj.bias") {
+		out_canon = pfx + "ffn_gate.bias";
+		return true;
+	}
 	if (sub == "mlp.up_proj.weight")   { out_canon = pfx + "ffn_up.weight"; return true; }
+	if (sub == "mlp.up_proj.bias") {
+		out_canon = pfx + "ffn_up.bias";
+		return true;
+	}
 	if (sub == "mlp.down_proj.weight") { out_canon = pfx + "ffn_down.weight"; return true; }
+	if (sub == "mlp.down_proj.bias") {
+		out_canon = pfx + "ffn_down.bias";
+		return true;
+	}
 
 	if (sub == "mlp.gate.weight")                   { out_canon = pfx + "ffn_gate_inp.weight"; return true; }
 	if (sub == "mlp.switch_mlp.gate_proj.weight")   { out_canon = pfx + "ffn_gate_exps.weight"; return true; }
@@ -994,6 +1022,8 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	} else if (mtype == "gemma" || mtype == "gemma2" || mtype == "gemma3" ||
 	           mtype == "gemma3_text")
 		out_cfg.arch = ArchKind::Gemma;
+	else if (mtype == "phi3" || mtype == "phi4")
+		out_cfg.arch = ArchKind::Phi3;
 	else if (glm5_hf_model_type_supported(mtype))
 		out_cfg.arch = ArchKind::Glm5Next;
 	else if (mla_hf_model_type_supported(mtype, tc, rt))
@@ -1042,7 +1072,7 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	get_u32_any(tc, rt, "mtp_num_hidden_layers", out_cfg.n_mtp_layers);
 
 	float partial_rotary = 1.0f;
-	get_f32_any(tc, rt, "partial_rotary_factor", partial_rotary);
+	bool has_partial_rotary = get_f32_any(tc, rt, "partial_rotary_factor", partial_rotary);
 	if (const JsonValue *rp = tc->find("rope_parameters"); rp && rp->is_object()) {
 		const JsonValue *rp_full = rp;
 		if (const JsonValue *fa = rp->find("full_attention"); fa && fa->is_object())
@@ -1050,12 +1080,22 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		if (const JsonValue *th = rp_full->find("rope_theta"); th && th->is_number())
 			out_cfg.rope_theta = static_cast<float>(th->as_double(out_cfg.rope_theta));
 		if (const JsonValue *prf = rp_full->find("partial_rotary_factor");
-		    prf && prf->is_number())
+		    prf && prf->is_number()) {
 			partial_rotary = static_cast<float>(prf->as_double(partial_rotary));
+			has_partial_rotary = true;
+		}
 	}
-	if (!std::isfinite(partial_rotary) || partial_rotary <= 0.0f || partial_rotary > 1.0f)
-		partial_rotary = 1.0f;
+	if (has_partial_rotary &&
+	    (!std::isfinite(partial_rotary) || partial_rotary <= 0.0f || partial_rotary > 1.0f)) {
+		set_err(err, "invalid partial_rotary_factor in config.json");
+		return -EINVAL;
+	}
 	out_cfg.rotary_dim = static_cast<uint32_t>(std::lround(out_cfg.head_dim * partial_rotary));
+	if (has_partial_rotary && (out_cfg.rotary_dim < 2u || (out_cfg.rotary_dim & 1u) != 0u ||
+	                           out_cfg.rotary_dim > out_cfg.head_dim)) {
+		set_err(err, "partial_rotary_factor yields invalid odd or out-of-range rotary_dim");
+		return -EINVAL;
+	}
 	if (out_cfg.rotary_dim == 0u || out_cfg.rotary_dim > out_cfg.head_dim)
 		out_cfg.rotary_dim = out_cfg.head_dim;
 
@@ -1388,6 +1428,11 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 				}
 			}
 		}
+		if (out_cfg.arch == ArchKind::Phi3 && out_cfg.layer_sliding_windows.empty() &&
+		    out_cfg.max_seq_len > 0u && out_cfg.sliding_window >= out_cfg.max_seq_len) {
+			/* Phi-3.5 / Phi-4-mini ship sentinel sliding_window >= max_seq_len for full attention. */
+			out_cfg.sliding_window = 0u;
+		}
 		if (out_cfg.arch == ArchKind::Gemma) {
 			if (out_cfg.d_model > 0u)
 				out_cfg.embed_scale =
@@ -1482,14 +1527,63 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 					out_cfg.rope_scaling.type = RopeScalingType::Llama3;
 				} else if (rtype == "yarn") {
 					out_cfg.rope_scaling.type = RopeScalingType::Yarn;
+				} else if (rtype == "longrope" || rtype == "su") {
+					out_cfg.rope_scaling.type = RopeScalingType::LongRope;
+					out_cfg.rope_scaling.longrope_max_pos = out_cfg.max_seq_len;
+					auto parse_factor_arr =
+						[&](const char *key,
+					            std::vector<float> &dst) -> int {
+						const JsonValue *arr = rs->find(key);
+						if (!arr || arr->is_null())
+							return 0;
+						if (!arr->is_array()) {
+							set_err(err, std::string("rope_scaling.") +
+							                     key +
+							                     " must be an array");
+							return -EINVAL;
+						}
+						dst.clear();
+						dst.reserve(arr->as_array().size());
+						for (const JsonValue &elem : arr->as_array()) {
+							if (!elem.is_number()) {
+								set_err(err,
+								        std::string(
+										"non-numeric "
+										"entry in "
+										"rope_scaling.") +
+								                key);
+								return -EINVAL;
+							}
+							dst.push_back(static_cast<float>(
+								elem.as_double(0.0)));
+						}
+						return 0;
+					};
+					if (int frc = parse_factor_arr(
+						    "short_factor",
+						    out_cfg.rope_scaling.short_factors);
+					    frc != 0)
+						return frc;
+					if (int frc = parse_factor_arr(
+						    "long_factor",
+						    out_cfg.rope_scaling.long_factors);
+					    frc != 0)
+						return frc;
 				} else {
 					set_err(err,
 					        "unsupported rope_scaling type '" + rtype + "'");
 					return -ENOTSUP;
 				}
 				get_f32_any(rs, nullptr, "factor", out_cfg.rope_scaling.factor);
-				get_u32_any(rs, nullptr, "original_max_position_embeddings",
-				            out_cfg.rope_scaling.orig_ctx);
+				if (!get_u32_any(rs, nullptr, "original_max_position_embeddings",
+				                 out_cfg.rope_scaling.orig_ctx)) {
+					get_u32_any(tc, rt, "original_max_position_embeddings",
+					            out_cfg.rope_scaling.orig_ctx);
+				}
+				if (out_cfg.rope_scaling.type == RopeScalingType::LongRope &&
+				    out_cfg.rope_scaling.orig_ctx == 0u) {
+					out_cfg.rope_scaling.orig_ctx = out_cfg.max_seq_len;
+				}
 				get_f32_any(rs, nullptr, "low_freq_factor",
 				            out_cfg.rope_scaling.low_freq_factor);
 				get_f32_any(rs, nullptr, "high_freq_factor",
@@ -1915,13 +2009,14 @@ int hf_parse_vision_config(const std::string &dir_path,
 	/* Preprocessor sidecar overrides defaults; vision_config below is authoritative. */
 	{
 		JsonValue   pp_root;
-		JsonValue   vp_root;
-		JsonValue   proc_root;
+		JsonValue vp_root;
+		JsonValue proc_root;
 		std::string raw;
 		const JsonValue *pp = nullptr;
 		const JsonValue *vp = nullptr;
 		if (!dir_path.empty() &&
-		    hf_read_file_string(hf_join_path(dir_path, "video_preprocessor_config.json"), raw) &&
+		    hf_read_file_string(hf_join_path(dir_path, "video_preprocessor_config.json"),
+		                        raw) &&
 		    json_parse(raw, vp_root, nullptr) == 0 && vp_root.is_object()) {
 			vp = &vp_root;
 		}
@@ -1930,7 +2025,8 @@ int hf_parse_vision_config(const std::string &dir_path,
 		    hf_read_file_string(hf_join_path(dir_path, "processor_config.json"), raw) &&
 		    json_parse(raw, proc_root, nullptr) == 0 && proc_root.is_object()) {
 			if (!vp) {
-				if (const JsonValue *vpo = proc_root.find("video_processor"); vpo && vpo->is_object())
+				if (const JsonValue *vpo = proc_root.find("video_processor");
+				    vpo && vpo->is_object())
 					vp = vpo;
 			}
 		}
@@ -1940,7 +2036,8 @@ int hf_parse_vision_config(const std::string &dir_path,
 		    json_parse(raw, pp_root, nullptr) == 0 && pp_root.is_object()) {
 			pp = &pp_root;
 		} else if (proc_root.is_object()) {
-			if (const JsonValue *ip = proc_root.find("image_processor"); ip && ip->is_object())
+			if (const JsonValue *ip = proc_root.find("image_processor");
+			    ip && ip->is_object())
 				pp = ip;
 		}
 		if (vp && out_cfg.arch == VisionArch::Qwen3Vl) {
@@ -1949,14 +2046,20 @@ int hf_parse_vision_config(const std::string &dir_path,
 				out_cfg.temporal_patch_size = u;
 			const JsonValue *vsz = vp->find("size");
 			if (vsz && vsz->is_object()) {
-				if (const JsonValue *v = vsz->find("shortest_edge"); v && v->is_number() && v->as_int(0) > 0)
-					out_cfg.video_min_pixels = static_cast<uint64_t>(v->as_int(0));
-				if (const JsonValue *v = vsz->find("longest_edge"); v && v->is_number() && v->as_int(0) > 0)
-					out_cfg.video_max_pixels = static_cast<uint64_t>(v->as_int(0));
+				if (const JsonValue *v = vsz->find("shortest_edge");
+				    v && v->is_number() && v->as_int(0) > 0)
+					out_cfg.video_min_pixels =
+						static_cast<uint64_t>(v->as_int(0));
+				if (const JsonValue *v = vsz->find("longest_edge");
+				    v && v->is_number() && v->as_int(0) > 0)
+					out_cfg.video_max_pixels =
+						static_cast<uint64_t>(v->as_int(0));
 			}
-			if (const JsonValue *v = vp->find("min_pixels"); v && v->is_number() && v->as_int(0) > 0)
+			if (const JsonValue *v = vp->find("min_pixels");
+			    v && v->is_number() && v->as_int(0) > 0)
 				out_cfg.video_min_pixels = static_cast<uint64_t>(v->as_int(0));
-			if (const JsonValue *v = vp->find("max_pixels"); v && v->is_number() && v->as_int(0) > 0)
+			if (const JsonValue *v = vp->find("max_pixels");
+			    v && v->is_number() && v->as_int(0) > 0)
 				out_cfg.video_max_pixels = static_cast<uint64_t>(v->as_int(0));
 		}
 		if (pp) {

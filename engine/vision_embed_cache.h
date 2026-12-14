@@ -24,7 +24,7 @@ struct VisionEmbedCacheKey {
 	std::array<uint8_t, 32> image_sha256{};
 	uint32_t                resized_w = 0u;
 	uint32_t                resized_h = 0u;
-	uint32_t                grid_t    = 1u;
+	uint32_t grid_t = 1u;
 
 	bool operator==(const VisionEmbedCacheKey &o) const
 	{
