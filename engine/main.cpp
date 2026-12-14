@@ -198,6 +198,8 @@ const char *arch_fallback_name(const ModelConfig &cfg)
 		return "gemma3";
 	case ArchKind::Phi3:
 		return "phi3";
+	case ArchKind::GptOss:
+		return "gpt-oss";
 	}
 	return "unknown";
 }

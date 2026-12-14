@@ -87,6 +87,7 @@ struct FullAttnWeightManifest {
 	const TensorView *output_bias     = nullptr;
 	const TensorView *q_norm          = nullptr;
 	const TensorView *k_norm          = nullptr;
+	const TensorView *sinks = nullptr; /* per-head attention sink logits [n_heads] (gpt-oss) */
 	QsaWeightManifest qsa;
 };
 
@@ -125,7 +126,13 @@ struct MoeWeightManifest {
 	const TensorView *shared_up            = nullptr;
 	const TensorView *shared_down          = nullptr;
 	const TensorView *shared_gate_inp      = nullptr;
-	const TensorView *router_bias          = nullptr; /* e_score_correction_bias [n_experts] (DeepSeek noaux_tc) */
+	const TensorView *router_bias =
+		nullptr; /* [n_experts]: DeepSeek noaux_tc or gpt-oss pre-gate bias */
+	const TensorView *gate_up_exps_bias =
+		nullptr; /* [2 * d_ff_expert, n_experts] (optional, gpt-oss) */
+	const TensorView *gate_exps_bias = nullptr; /* [d_ff_expert, n_experts] (optional) */
+	const TensorView *up_exps_bias = nullptr;   /* [d_ff_expert, n_experts] (optional) */
+	const TensorView *down_exps_bias = nullptr; /* [d_model, n_experts] (optional, gpt-oss) */
 };
 
 struct DenseFfnWeightManifest {
