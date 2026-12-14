@@ -62,6 +62,14 @@ void hf_reconcile_model_config(
 	const std::function<const TensorView *(const std::string &)> &find_tensor,
 	ModelConfig &cfg);
 
+/*
+ * Reconcile ArchKind::GptOss fused-interleaved vs. split MoE layout from the
+ * first MoE layer present in the store (rather than assuming layer 0 is MoE).
+ */
+void hf_reconcile_gptoss_moe_layout(
+	const std::function<const TensorView *(const std::string &)> &find_tensor,
+	ModelConfig &cfg);
+
 } /* namespace cinder */
 
 #endif /* CINDER_ENGINE_HF_CONFIG_H */

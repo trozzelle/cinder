@@ -176,25 +176,28 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 		append_val(buf, cfg->rotary_dim);
 		append_val(buf, cfg->rms_eps);
 		append_val(buf, cfg->rope_theta);
-		const uint32_t flags =
-			(cfg->rope_neox ? (1u << 0) : 0u) |
-			(cfg->has_qkv_bias ? (1u << 1) : 0u) |
-			(cfg->has_qk_norm ? (1u << 2) : 0u) |
-			(cfg->has_attn_output_gate ? (1u << 3) : 0u) |
-			(cfg->tied_embeddings ? (1u << 4) : 0u) |
-			(cfg->ssm_gate_sigmoid ? (1u << 5) : 0u) |
-			(cfg->ssm_v_head_interleaved ? (1u << 6) : 0u) |
-			(cfg->has_shared_expert ? (1u << 7) : 0u) |
-			(cfg->expert_weights_norm ? (1u << 8) : 0u) |
-			(cfg->mla.mla_use_nope ? (1u << 9) : 0u) |
-			(cfg->mla.rope_interleave ? (1u << 10) : 0u) |
-			(cfg->norm_topk_prob ? (1u << 11) : 0u) |
-			(cfg->moe_router_sigmoid ? (1u << 12) : 0u) |
-			(cfg->has_router_bias ? (1u << 13) : 0u) |
-			(cfg->glm5.dsa.always_select_tail ? (1u << 14) : 0u) |
-			(cfg->glm5.dsa.compress ? (1u << 15) : 0u) |
-			(cfg->glm5.dsa.rope_interleave ? (1u << 16) : 0u) |
-			(cfg->glm5.dsa.share_for_mtp ? (1u << 17) : 0u);
+		const uint32_t flags = (cfg->rope_neox ? (1u << 0) : 0u) |
+		                       (cfg->has_qkv_bias ? (1u << 1) : 0u) |
+		                       (cfg->has_qk_norm ? (1u << 2) : 0u) |
+		                       (cfg->has_attn_output_gate ? (1u << 3) : 0u) |
+		                       (cfg->tied_embeddings ? (1u << 4) : 0u) |
+		                       (cfg->ssm_gate_sigmoid ? (1u << 5) : 0u) |
+		                       (cfg->ssm_v_head_interleaved ? (1u << 6) : 0u) |
+		                       (cfg->has_shared_expert ? (1u << 7) : 0u) |
+		                       (cfg->expert_weights_norm ? (1u << 8) : 0u) |
+		                       (cfg->mla.mla_use_nope ? (1u << 9) : 0u) |
+		                       (cfg->mla.rope_interleave ? (1u << 10) : 0u) |
+		                       (cfg->norm_topk_prob ? (1u << 11) : 0u) |
+		                       (cfg->moe_router_sigmoid ? (1u << 12) : 0u) |
+		                       (cfg->has_router_bias ? (1u << 13) : 0u) |
+		                       (cfg->glm5.dsa.always_select_tail ? (1u << 14) : 0u) |
+		                       (cfg->glm5.dsa.compress ? (1u << 15) : 0u) |
+		                       (cfg->glm5.dsa.rope_interleave ? (1u << 16) : 0u) |
+		                       (cfg->glm5.dsa.share_for_mtp ? (1u << 17) : 0u) |
+		                       (cfg->has_attn_sinks ? (1u << 18) : 0u) |
+		                       (cfg->moe_softmax_after_topk ? (1u << 19) : 0u) |
+		                       (cfg->moe_router_bias_pre_gate ? (1u << 20) : 0u) |
+		                       (cfg->moe_gate_up_interleaved ? (1u << 21) : 0u);
 		append_val(buf, flags);
 		append_val(buf, cfg->full_attention_interval);
 		const uint32_t nlk = static_cast<uint32_t>(cfg->layer_kinds.size());
@@ -220,6 +223,8 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 		append_val(buf, cfg->topk_group);
 		append_val(buf, cfg->routed_scaling_factor);
 		append_val(buf, cfg->swiglu_limit);
+		append_val(buf, cfg->swiglu_alpha);
+		append_val(buf, cfg->swiglu_up_bias);
 		/* mHC / QSA / PLE */
 		append_val(buf, cfg->hc_mult);
 		append_val(buf, cfg->hc_low_rank);
@@ -556,10 +561,9 @@ std::vector<uint64_t> estimate_layer_bytes(const ModelStore &store,
 uint64_t estimate_expert_bytes_in_layers(const ModelStore &store, uint32_t layer_start, uint32_t layer_end)
 {
 	static const char *const kExpSuffixes[] = {
-		"ffn_gate_exps.weight",
-		"ffn_up_exps.weight",
-		"ffn_gate_up_exps.weight",
-		"ffn_down_exps.weight",
+		"ffn_gate_exps.weight",  "ffn_up_exps.weight", "ffn_gate_up_exps.weight",
+		"ffn_down_exps.weight",  "ffn_gate_exps.bias", "ffn_up_exps.bias",
+		"ffn_gate_up_exps.bias", "ffn_down_exps.bias",
 	};
 	uint64_t total = 0u;
 	for (uint32_t l = layer_start; l < layer_end; l++) {

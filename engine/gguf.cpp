@@ -1636,6 +1636,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		out.arch = causal ? ArchKind::Gemma : ArchKind::Gemma3;
 	} else if (out.arch_name == "phi3") {
 		out.arch = ArchKind::Phi3;
+	} else if (out.arch_name == "gpt-oss") {
+		out.arch = ArchKind::GptOss;
 	} else {
 		set_err(err, "unsupported general.architecture '" + out.arch_name + "'");
 		return -ENOTSUP;
@@ -1749,6 +1751,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			   exp_down->dims[0] <= std::numeric_limits<uint32_t>::max()) {
 			out.d_ff_expert = static_cast<uint32_t>(exp_down->dims[0]);
 		}
+		if (out.n_experts > 0u && out.d_ff_expert == 0u && out.d_ff > 0u)
+			out.d_ff_expert = out.d_ff;
 	}
 
 	const TensorView *shexp_gate = find_tensor(moe_blk + "ffn_gate_shexp.weight");
@@ -1847,7 +1851,7 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	                 out.arch == ArchKind::Qwen35 || out.arch == ArchKind::Qwen35Moe ||
 	                 out.arch == ArchKind::Qwen4Exp || out.arch == ArchKind::Gemma ||
 	                 out.arch == ArchKind::ModernBert || out.arch == ArchKind::Gemma3 ||
-	                 out.arch == ArchKind::Phi3);
+	                 out.arch == ArchKind::Phi3 || out.arch == ArchKind::GptOss);
 
 	if (const TensorView *emb = find_tensor("token_embd.weight");
 	    emb && emb->ndims >= 2 &&
@@ -2368,6 +2372,32 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		    out.max_seq_len > 0u && out.sliding_window >= out.max_seq_len) {
 			/* Phi-3.5 / Phi-4-mini ship sentinel sliding_window >= max_seq_len for full attention. */
 			out.sliding_window = 0u;
+		}
+		if (out.arch == ArchKind::GptOss) {
+			out.has_attn_sinks = true;
+			out.moe_softmax_after_topk = true;
+			out.moe_router_bias_pre_gate = true;
+			out.moe_gate_up_interleaved =
+				(find_tensor(moe_blk + "ffn_gate_up_exps.weight") != nullptr);
+
+			out.ffn_act = FfnActivation::GptOssSwiGlu;
+			out.swiglu_limit = 7.0f;
+			out.swiglu_alpha = 1.702f;
+			out.swiglu_up_bias = 1.0f;
+			if (get_f32(p + "swiglu_limit", out.swiglu_limit) ||
+			    get_f32(p + "expert_swiglu_limit", out.swiglu_limit)) {
+				if (!std::isfinite(out.swiglu_limit) || out.swiglu_limit < 0.0f) {
+					set_err(err, "invalid negative or non-finite '" + p +
+					                     "swiglu_limit'");
+					return -EINVAL;
+				}
+			}
+			if (out.sliding_window > 0u && out.layer_sliding_windows.empty()) {
+				out.layer_sliding_windows.assign(out.n_layers, 0u);
+				for (uint32_t l = 0u; l < out.n_layers; l++)
+					out.layer_sliding_windows[l] =
+						((l & 1u) == 0u) ? out.sliding_window : 0u;
+			}
 		}
 
 		/* Generalized RoPE scaling (Linear / Llama 3 / YaRN / LongRoPE) */

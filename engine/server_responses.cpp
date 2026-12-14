@@ -73,11 +73,17 @@ bool present(const JsonValue &body, const char *key)
 
 /* Where decoded media goes; opt == nullptr: media parts are unsupported. */
 struct MediaSink {
-	const MediaLoadOptions         *opt        = nullptr;
-	size_t                          max_images = 0u;
+	const MediaLoadOptions *opt = nullptr;
+	size_t max_images = 0u;
 	std::vector<DecodedImage>      &images;
 	std::vector<VisionDetailLevel> &details;
+	const VideoLoadOptions *video_opt = nullptr;
+	bool native_video = false;
+	std::vector<DecodedVideo> &videos;
+	std::vector<VisionDetailLevel> &video_details;
 };
+
+constexpr size_t kMaxResponsesVideos = 4u;
 
 VisionDetailLevel parse_detail(const JsonValue *d)
 {
@@ -99,8 +105,12 @@ int add_media(std::string_view uri, bool allow_raw_base64, VisionDetailLevel det
 		return reject(err, at + ": " + (e.empty() ? std::string("cannot load media") : e));
 	if (media.images.size() + decoded.size() > media.max_images)
 		return reject(err, "too many images/pages in one request (at most " + std::to_string(media.max_images) + ")");
-	if (!vision_decoded_pixels_within_budget(media.images, decoded))
-		return reject(err, "total decoded image pixels in request exceed 64 MP limit");
+	{
+		DecodedVideo probe;
+		probe.frames = decoded;
+		if (!vision_decoded_video_pixels_within_budget(media.images, media.videos, probe))
+			return reject(err, "total decoded pixels in request exceed 64 MP limit");
+	}
 	for (DecodedImage &im : decoded) {
 		ChatContentPart part;
 		part.kind        = ChatContentPart::Kind::Image;
@@ -145,6 +155,111 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 				return reject(err, pat + ".image_url: must be a string (file_id is not supported)");
 			if (add_media(url->as_string(), false, parse_detail(det), media, m, pat + ".image_url", err) != 0)
 				return -EINVAL;
+		} else if (t == "input_video") {
+			if (!media.video_opt)
+				return reject(
+					err,
+					pat + ": input_video requires a vision-capable model (one "
+					      "loaded with an mmproj or embedded vision tensors)");
+			if (m.role == "system")
+				return reject(err, pat + ": system messages cannot contain videos");
+			if (m.role != "user")
+				return reject(err, pat + ": only user messages can contain videos");
+			const JsonValue *vu = p.find("video_url");
+			const JsonValue *url = vu;
+			const JsonValue *det = p.find("detail");
+			const JsonValue *fps = p.find("fps");
+			const JsonValue *mf = p.find("max_frames");
+			if (vu && vu->is_object()) {
+				url = vu->find("url");
+				if (!det)
+					det = vu->find("detail");
+				if (!fps)
+					fps = vu->find("fps");
+				if (!mf)
+					mf = vu->find("max_frames");
+			}
+			if (!url || !url->is_string())
+				return reject(err, pat + ".video_url: must be a string (file_id is "
+				                         "not supported)");
+			VideoLoadOptions vopt = *media.video_opt;
+			if (fps && !fps->is_null()) {
+				if (!fps->is_number())
+					return reject(
+						err, pat + ".fps: must be a number in [0.1, 30.0]");
+				const double fv = fps->as_double(0.0);
+				if (!std::isfinite(fv) || fv < 0.1 || fv > 30.0)
+					return reject(err, pat + ".fps: must be in [0.1, 30.0]");
+				vopt.fps = fv;
+			}
+			const bool explicit_max_frames = (mf && !mf->is_null());
+			if (explicit_max_frames) {
+				if (!mf->is_int())
+					return reject(err, pat + ".max_frames: must be an integer");
+				const int64_t mv = mf->as_int(0);
+				if (mv < 1 || static_cast<uint64_t>(mv) > vopt.max_frames)
+					return reject(err, pat + ".max_frames: must be in [1, " +
+					                           std::to_string(vopt.max_frames) +
+					                           "]");
+				vopt.max_frames = static_cast<uint32_t>(mv);
+			}
+			if (media.native_video) {
+				if (media.videos.size() >= kMaxResponsesVideos)
+					return reject(err,
+					              "too many videos in one request (at most " +
+					                      std::to_string(kMaxResponsesVideos) +
+					                      ")");
+			} else {
+				if (media.images.size() >= media.max_images)
+					return reject(
+						err,
+						"too many images/frames in one request (at most " +
+							std::to_string(media.max_images) + ")");
+				const uint32_t remaining = static_cast<uint32_t>(
+					media.max_images - media.images.size());
+				if (explicit_max_frames && vopt.max_frames > remaining)
+					return reject(
+						err,
+						"too many images/frames in one request (at most " +
+							std::to_string(media.max_images) + ")");
+				vopt.max_frames = std::min<uint32_t>(vopt.max_frames, remaining);
+				vopt.min_frames =
+					std::min<uint32_t>(vopt.min_frames, vopt.max_frames);
+			}
+			DecodedVideo vid;
+			std::string ve;
+			if (vision_load_video_uri(url->as_string(), vopt, vid, &ve) != 0)
+				return reject(err,
+				              pat + ".video_url: " +
+				                      (ve.empty() ? std::string("cannot load video")
+				                                  : ve));
+			if (!vision_decoded_video_pixels_within_budget(media.images, media.videos,
+			                                               vid))
+				return reject(err,
+				              "total decoded pixels in request exceed 64 MP limit");
+			const VisionDetailLevel detail = parse_detail(det);
+			if (media.native_video) {
+				ChatContentPart part;
+				part.kind = ChatContentPart::Kind::Video;
+				part.video_index = media.videos.size();
+				m.parts.push_back(std::move(part));
+				media.videos.push_back(std::move(vid));
+				media.video_details.push_back(detail);
+			} else {
+				if (media.images.size() + vid.frames.size() > media.max_images)
+					return reject(
+						err,
+						"too many images/frames in one request (at most " +
+							std::to_string(media.max_images) + ")");
+				for (DecodedImage &im : vid.frames) {
+					ChatContentPart part;
+					part.kind = ChatContentPart::Kind::Image;
+					part.image_index = media.images.size();
+					m.parts.push_back(std::move(part));
+					media.images.push_back(std::move(im));
+					media.details.push_back(detail);
+				}
+			}
 		} else if (t == "input_file") {
 			const JsonValue *data = p.find("file_data");
 			const JsonValue *url  = p.find("file_url");
@@ -159,19 +274,23 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 			}
 		} else {
 			return reject(err, pat + ": unsupported content part type '" + t +
-						   "' (only input_text, input_image and input_file parts are supported)");
+			                           "' (only input_text, input_image, input_video "
+			                           "and input_file parts are supported)");
 		}
 	}
-	const bool has_image = std::any_of(m.parts.begin(), m.parts.end(), [](const ChatContentPart &p) {
-		return p.kind == ChatContentPart::Kind::Image;
-	});
-	if (!has_image)
+	const bool has_media =
+		std::any_of(m.parts.begin(), m.parts.end(), [](const ChatContentPart &p) {
+			return p.kind == ChatContentPart::Kind::Image ||
+		               p.kind == ChatContentPart::Kind::Video;
+		});
+	if (!has_media)
 		m.parts.clear();
 	return 0;
 }
 
 /* An array of text parts (input_text / output_text / text / refusal), joined into out. */
-int parse_text_parts(const JsonValue &parts, const std::string &at, std::string &out, std::string &err)
+int parse_text_parts(const JsonValue &parts, const std::string &at, std::string &out,
+                     std::string &err, bool vision_enabled = false, std::string_view role = {})
 {
 	out.clear();
 	for (size_t i = 0u; i < parts.as_array().size(); i++) {
@@ -188,9 +307,14 @@ int parse_text_parts(const JsonValue &parts, const std::string &at, std::string 
 			key = "text";
 		else if (t == "refusal")
 			key = "refusal";
-		else if (t == "input_image" || t == "input_file")
+		else if (t == "input_image" || t == "input_video" || t == "input_file") {
+			if (vision_enabled)
+				return reject(err,
+				              pat + ": " +
+				                      std::string(role.empty() ? "this" : role) +
+				                      " messages cannot contain " + t);
 			return reject(err, pat + ": " + t + " requires a vision-capable model (one loaded with an mmproj or embedded vision tensors)");
-		else
+		} else
 			return reject(err, pat + ": unsupported content part type '" + t + "' (only text parts are supported)");
 		const JsonValue *text = p.find(key);
 		if (!text || !text->is_string())
@@ -278,7 +402,8 @@ int InputTranslator::add_item(const JsonValue &item, const std::string &at, std:
 		} else if (content->is_string()) {
 			text = content->as_string();
 		} else if (content->is_array()) {
-			if (parse_text_parts(*content, at + ".content", text, err) != 0)
+			if (parse_text_parts(*content, at + ".content", text, err,
+			                     media_.opt != nullptr, r) != 0)
 				return -EINVAL;
 		} else {
 			return reject(err, at + ".content: must be a string or an array of content parts");
@@ -332,7 +457,8 @@ int InputTranslator::add_item(const JsonValue &item, const std::string &at, std:
 		if (output->is_string()) {
 			m.content = output->as_string();
 		} else if (output->is_array()) {
-			if (parse_text_parts(*output, at + ".output", m.content, err) != 0)
+			if (parse_text_parts(*output, at + ".output", m.content, err,
+			                     media_.opt != nullptr, "tool") != 0)
 				return -EINVAL;
 		} else {
 			return reject(err, at + ".output: must be a string or an array of text parts");
@@ -648,8 +774,10 @@ JsonValue item_json(const ResponsesItem &it, const char *status, bool announce)
 
 } /* namespace */
 
-int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &out, std::string &err,
-				   const MediaLoadOptions *media_opt, size_t max_images)
+int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &out,
+                                   std::string &err, const MediaLoadOptions *media_opt,
+                                   size_t max_images, const VideoLoadOptions *video_opt,
+                                   bool native_video)
 {
 	out = ResponsesParseResult{};
 	err.clear();
@@ -685,7 +813,8 @@ int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &
 			out.messages.push_back(std::move(sm));
 		}
 	}
-	MediaSink media{media_opt, max_images, out.images, out.image_details};
+	MediaSink media{media_opt, max_images,   out.images, out.image_details,
+	                video_opt, native_video, out.videos, out.video_details};
 	if (parse_input(body, out.messages, media, err) != 0)
 		return -EINVAL;
 

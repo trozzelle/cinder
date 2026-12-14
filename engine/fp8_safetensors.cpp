@@ -778,11 +778,14 @@ int Fp8SafetensorsStore::build_canonical_recipes(std::string *err)
 		if (find_tensor(mtp_pfx + "nextn.eh_proj.weight") == nullptr)
 			cfg.n_mtp_layers = 0u;
 	}
+	hf_reconcile_gptoss_moe_layout(
+		[this](const std::string &name) { return find_tensor(name); }, cfg);
 
 	return 0;
 }
 
 int Fp8SafetensorsStore::open(const std::string &path, std::string *err)
+
 {
 	close();
 	int rc = archive_.open(path, err);
