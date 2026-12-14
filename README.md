@@ -89,7 +89,7 @@ cinder serve mlx-community/Qwen3-8B-4bit --mode auto
 cinder serve --router --port 18080
 ```
 
-`cinder chat`, `cinder serve`, and `cinder infer` automatically download uncached Hugging Face checkpoints (`owner/repo[@rev][:quant]`) into `~/.cache/cinder/models` across MLX, GGUF, FP8, FP4, `compressed-tensors`, and EXL3 formats. Use `cinder pull`, `cinder models --fit`, and `cinder info <model>` to manage the cache and inspect hardware placement without loading weights, or opt out of auto-pull with `--no-pull` or `CINDER_NO_AUTO_PULL=1`.
+`cinder chat`, `cinder serve`, and `cinder infer` automatically download uncached Hugging Face checkpoints (`owner/repo[@rev][:quant]`) into `~/.cache/cinder/models` across MLX, GGUF, FP8 (`fp8` / `fbgemm_fp8`), FP4, `compressed-tensors`, AWQ, GPTQ, and EXL3 formats. Use `cinder pull`, `cinder models --fit`, and `cinder info <model>` to manage the cache and inspect hardware placement without loading weights, or opt out of auto-pull with `--no-pull` or `CINDER_NO_AUTO_PULL=1`.
 
 ## Use the API
 
@@ -210,9 +210,10 @@ All formats load natively across CPU, Metal 4, R9700 HIP 7, and RTX 3090 CUDA wi
 | --- | --- |
 | **GGUF** | Single- and multi-shard across 26 codecs (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`), including general `NVFP4` and companion `.scale` / `.input_scale` tensors |
 | **MLX Safetensors** | Native 3-plane 2-, 3-, 4-, 5-, 6-, and 8-bit `affine` (`group_size` 32 / 64 / 128) plus 2-plane `mxfp4`, `nvfp4`, and `mxfp8` with mixed-mode / per-module overrides (including quantized embeddings and unquantized `F16`/`BF16`/`F32` modules) |
-| **FP8 Safetensors** | Hugging Face `fp8` E4M3FN (2D block-scaled `weight_scale_inv`, per-channel, per-tensor) |
+| **FP8 Safetensors** | Hugging Face `fp8` and `fbgemm_fp8` E4M3FN (2D block-scaled `weight_scale_inv`, per-channel `OutputVec` `weight_scale`, per-tensor) |
 | **Compressed-Tensors** | `compressed-tensors` FP8 and NVFP4 safetensors |
 | **FP4 Safetensors** | Native 4-bit floating-point safetensors (ModelOpt/HF NVFP4 and OCP MXFP4) |
+| **AWQ / GPTQ Safetensors** | Native zero-copy AutoAWQ (`gemm` and `gemv`, 4-bit) and AutoGPTQ / GPTQModel (`gptq` and `gptq_v2`, 4-bit and 8-bit, symmetric and asymmetric, `group_size` including `-1`, `desc_act` per-channel `g_idx`, `config.json` and `quantize_config.json`) |
 | **EXL3 Safetensors** | ExLlamaV3 (`3inst`, `mcg`, `mul1` codebooks; integer `1..8` bpw and half-bit rates) |
 | **FITQ v1.0 (`.fitq`)** | Single-file SHA-256 verified binary containers (`t2`–`t6` trellis codes, `plain8`, `int8row`/`packedrow` embeddings and sharded PLE tables, Sylvester FWHT rotations, homogeneous and mixed-expert MoE with grouped matrix-core prefill) |
 

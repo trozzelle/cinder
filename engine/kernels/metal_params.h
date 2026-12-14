@@ -1590,6 +1590,106 @@ struct VisionUnfoldParams {
 	cinder_u32 pad2;
 };
 
+/* -------------------------------------------------------------------------- */
+/* Native AutoAWQ (gemm / gemv) and AutoGPTQ / GPTQModel (4/8-bit):           */
+/* quant_awq_gptq.metal / metal4_quant_awq_gptq.metal.                        */
+/* -------------------------------------------------------------------------- */
+
+struct MetalAwqGptqMatmulParams {
+	cinder_u32 K;
+	cinder_u32 R;
+	cinder_u32 n_tokens;
+	cinder_u32 has_bias;
+	cinder_u32 kind; /* 0 = AwqGemm, 1 = AwqGemv, 2 = Gptq */
+	cinder_u32 bits; /* 4 or 8 */
+	cinder_u32 group_size;
+	cinder_u32 n_groups;      /* K / group_size */
+	cinder_u32 scale_dtype;   /* PLANE_F32 = 1, PLANE_F16 = 2, PLANE_BF16 = 3 */
+	cinder_u32 has_qzeros;    /* 1 when plane 2 holds qzeros */
+	cinder_u32 zero_plus_one; /* 1 for GPTQ v1 (qzeros stored as z - 1) */
+	cinder_u32 has_g_idx;     /* 1 when g_idx plane is active (Gptq desc_act) */
+};
+
+/*
+ * Per-token AwqGptq MoE decode kernels. For moe_gate_up_swiglu_awq_gptq:
+ * K = d_model, R = d_ff_exp; for moe_down_weighted_reduce_awq_gptq:
+ * K = d_ff_exp, R = d_model and the down weight rides in the g_* fields.
+ */
+struct MetalAwqGptqMoeParams {
+	cinder_u64 g_w_stride;
+	cinder_u64 g_s_stride;
+	cinder_u64 g_qz_stride;
+	cinder_u64 g_gi_stride;
+	cinder_u64 u_w_stride;
+	cinder_u64 u_s_stride;
+	cinder_u64 u_qz_stride;
+	cinder_u64 u_gi_stride;
+	cinder_u32 K;
+	cinder_u32 R;
+	cinder_u32 n_tokens;
+	cinder_u32 top_k;
+	cinder_u32 exp_start;
+	cinder_u32 exp_end;
+	cinder_u32 fused_gate_up;
+	cinder_u32 g_R;
+	cinder_u32 g_kind;
+	cinder_u32 g_bits;
+	cinder_u32 g_group_size;
+	cinder_u32 g_n_groups;
+	cinder_u32 g_scale_dtype;
+	cinder_u32 g_has_qzeros;
+	cinder_u32 g_zero_plus_one;
+	cinder_u32 g_has_g_idx;
+	cinder_u32 u_R;
+	cinder_u32 u_kind;
+	cinder_u32 u_bits;
+	cinder_u32 u_group_size;
+	cinder_u32 u_n_groups;
+	cinder_u32 u_scale_dtype;
+	cinder_u32 u_has_qzeros;
+	cinder_u32 u_zero_plus_one;
+	cinder_u32 u_has_g_idx;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+/* Token-grouped AwqGptq MoE prefill GEMMs (down weight rides in g_* fields). */
+struct MetalMoeGroupedAwqGptqParams {
+	cinder_u64 g_w_stride;
+	cinder_u64 g_s_stride;
+	cinder_u64 g_qz_stride;
+	cinder_u64 g_gi_stride;
+	cinder_u64 u_w_stride;
+	cinder_u64 u_s_stride;
+	cinder_u64 u_qz_stride;
+	cinder_u64 u_gi_stride;
+	cinder_u32 K;
+	cinder_u32 R;
+	cinder_u32 fused_gate_up;
+	cinder_u32 pad0;
+	cinder_u32 g_R;
+	cinder_u32 g_kind;
+	cinder_u32 g_bits;
+	cinder_u32 g_group_size;
+	cinder_u32 g_n_groups;
+	cinder_u32 g_scale_dtype;
+	cinder_u32 g_has_qzeros;
+	cinder_u32 g_zero_plus_one;
+	cinder_u32 g_has_g_idx;
+	cinder_u32 u_R;
+	cinder_u32 u_kind;
+	cinder_u32 u_bits;
+	cinder_u32 u_group_size;
+	cinder_u32 u_n_groups;
+	cinder_u32 u_scale_dtype;
+	cinder_u32 u_has_qzeros;
+	cinder_u32 u_zero_plus_one;
+	cinder_u32 u_has_g_idx;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(MetalMoeTileDesc) == 16u, "MetalMoeTileDesc must stay layout-identical to MoeGroupTileDesc");
 static_assert(sizeof(MetalMoeIndirectArgs) == 32u, "MetalMoeIndirectArgs holds two 16-byte dispatch records");
@@ -1680,6 +1780,12 @@ static_assert(sizeof(MetalPosTypeEmbedParams) % 16u == 0u,
 static_assert(sizeof(MetalBidirAttnParams) % 16u == 0u,
               "MetalBidirAttnParams must be 16-byte multiple");
 static_assert(sizeof(SplitQkvParams) % 16u == 0u, "SplitQkvParams must be 16-byte multiple");
+static_assert(sizeof(MetalAwqGptqMatmulParams) % 16u == 0u,
+              "MetalAwqGptqMatmulParams must be 16-byte multiple");
+static_assert(sizeof(MetalAwqGptqMoeParams) % 16u == 0u,
+              "MetalAwqGptqMoeParams must be 16-byte multiple");
+static_assert(sizeof(MetalMoeGroupedAwqGptqParams) % 16u == 0u,
+              "MetalMoeGroupedAwqGptqParams must be 16-byte multiple");
 #endif
 
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */

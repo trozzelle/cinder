@@ -252,6 +252,21 @@ __device__ __forceinline__ void fa_stage_kv_block(gpu_f16       *sh,
 						   n_valid, n_lo, tid);
 }
 
+__device__ __forceinline__ float fa_output_scale(float    m_old,
+						 float    l_old,
+						 uint32_t has_sinks,
+						 float    s_h)
+{
+	if (l_old <= 0.0f)
+		return 0.0f;
+	if (has_sinks == 0u)
+		return 1.0f / l_old;
+	const float m_new = fmaxf(m_old, s_h);
+	const float alpha = expf(m_old - m_new);
+	const float l_new = l_old * alpha + expf(s_h - m_new);
+	return (l_new > 0.0f) ? (alpha / l_new) : 0.0f;
+}
+
 template <uint32_t D>
 __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q,
 							       const uint8_t  *k_pool,
@@ -273,7 +288,9 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 							       float           scale,
 							       float           attn_logit_softcap,
 							       uint32_t        sliding_window,
-							       uint32_t        ring_blocks)
+							       uint32_t        ring_blocks,
+							       const float    *sinks,
+							       uint32_t        has_sinks)
 {
 	static_assert(D == 64u || D == 128u || D == 256u, "head_dim must be 64, 128 or 256");
 	constexpr uint32_t FA_LD = D + 8u;  /* Q / K tile row stride (elements) */
@@ -414,8 +431,9 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 		__syncthreads();
 	}
 
-	/* Epilogue: normalize by the softmax denominator, apply the optional sigmoid output gate. */
-	const bool rot_v = kv_type_is_rotated(kv_type_v);
+	/* Epilogue: fold optional attention sink, normalize by the softmax denominator, apply sigmoid output gate. */
+	const bool  rot_v = kv_type_is_rotated(kv_type_v);
+	const float s_h   = (has_sinks != 0u) ? sinks[h] : 0.0f;
 	if (!rot_v) {
 #pragma unroll
 		for (uint32_t e = 0u; e < 8u; e++) {
@@ -423,7 +441,7 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 			if (t >= n_items)
 				continue;
 			const uint32_t col    = wmma_c_col(lane, e);
-			const float    inv_l  = (l_reg[e] > 0.0f) ? (1.0f / l_reg[e]) : 0.0f;
+			const float    inv_l  = fa_output_scale(m_reg[e], l_reg[e], has_sinks, s_h);
 			const uint64_t q_base = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
 						 static_cast<uint64_t>(h)) * static_cast<uint64_t>(D);
 #pragma unroll
@@ -451,7 +469,7 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 				if ((r >> 3) != half || (q0 + wave_row0 + r) >= n_items)
 					continue;
 				const uint32_t col   = wmma_c_col(lane, e);
-				const float    inv_l = (l_reg[e] > 0.0f) ? (1.0f / l_reg[e]) : 0.0f;
+				const float    inv_l = fa_output_scale(m_reg[e], l_reg[e], has_sinks, s_h);
 				float         *orow  = sh_O + (r & 7u) * D;
 #pragma unroll
 				for (uint32_t dt = 0u; dt < N_DT; dt++)
@@ -502,12 +520,15 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_flash_d64(
 	float           scale,
 	float           attn_logit_softcap,
 	uint32_t        sliding_window,
-	uint32_t        ring_blocks)
+	uint32_t        ring_blocks,
+	const float    *sinks,
+	uint32_t        has_sinks)
 {
 	gqa_attention_paged_flash_impl<64u>(q, k_pool, v_pool, block_tables, gate, out, n_items, n_heads,
 					    n_kv_heads, slot_id, pos_base, max_blocks_per_slot,
 					    kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
-					    has_output_gate, scale, attn_logit_softcap, sliding_window, ring_blocks);
+					    has_output_gate, scale, attn_logit_softcap, sliding_window, ring_blocks,
+					    sinks, has_sinks);
 }
 
 extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_flash_d128(
@@ -531,12 +552,15 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_flash_d128
 	float           scale,
 	float           attn_logit_softcap,
 	uint32_t        sliding_window,
-	uint32_t        ring_blocks)
+	uint32_t        ring_blocks,
+	const float    *sinks,
+	uint32_t        has_sinks)
 {
 	gqa_attention_paged_flash_impl<128u>(q, k_pool, v_pool, block_tables, gate, out, n_items, n_heads,
 					     n_kv_heads, slot_id, pos_base, max_blocks_per_slot,
 					     kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
-					     has_output_gate, scale, attn_logit_softcap, sliding_window, ring_blocks);
+					     has_output_gate, scale, attn_logit_softcap, sliding_window, ring_blocks,
+					     sinks, has_sinks);
 }
 
 extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_flash_d256(
@@ -560,12 +584,15 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_flash_d256
 	float           scale,
 	float           attn_logit_softcap,
 	uint32_t        sliding_window,
-	uint32_t        ring_blocks)
+	uint32_t        ring_blocks,
+	const float    *sinks,
+	uint32_t        has_sinks)
 {
 	gqa_attention_paged_flash_impl<256u>(q, k_pool, v_pool, block_tables, gate, out, n_items, n_heads,
 					     n_kv_heads, slot_id, pos_base, max_blocks_per_slot,
 					     kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
-					     has_output_gate, scale, attn_logit_softcap, sliding_window, ring_blocks);
+					     has_output_gate, scale, attn_logit_softcap, sliding_window, ring_blocks,
+					     sinks, has_sinks);
 }
 
 #endif /* CINDER_HIP_FLASH_ATTN_HIP */

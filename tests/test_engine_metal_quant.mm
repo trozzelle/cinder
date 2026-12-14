@@ -21,6 +21,7 @@
 #include "metal_quant_ops.h"
 #include "model_config.h"
 #include "moe_grouping.h"
+#include "quant_awq_gptq.h"
 #include "quant_exl3.h"
 #include "quant_format.h"
 #include "quant_fp4.h"
@@ -2599,6 +2600,79 @@ int main()
 			      "FITQ rejects non-InputVec sign_in plane");
 		}
 
+		/* Built-in AwqGptq: registration, validate_bundle(), and embedding guard */
+		CHECK(reg.find_ops(WeightFormat::AwqGptq) != nullptr,
+		      "AwqGptq registered as a built-in Metal handler");
+		{
+			WeightBundle wb_ag{};
+			wb_ag.format = WeightFormat::AwqGptq;
+			wb_ag.ggml_type = GgmlType::Unknown;
+			wb_ag.n_planes = 3u;
+			wb_ag.bits = 4u;
+			wb_ag.group_size = 32u;
+			wb_ag.format_flags = kAwqGptqKindAwqGemm | kAwqGptqFlagHasQzeros;
+			wb_ag.format_meta[0] = 32u;
+			wb_ag.format_meta[1] = 0u;
+			wb_ag.materialized = false;
+			wb_ag.planes[0].dtype = PlaneDtype::I32;
+			wb_ag.planes[0].layout = PlaneLayout::OpaqueBlob;
+			wb_ag.planes[0].nbytes = 64u * 4u * 4u;
+			wb_ag.planes[0].expert_stride = wb_ag.planes[0].nbytes;
+			wb_ag.planes[1].dtype = PlaneDtype::F16;
+			wb_ag.planes[1].layout = PlaneLayout::OpaqueBlob;
+			wb_ag.planes[1].nbytes = 2u * 32u * 2u;
+			wb_ag.planes[1].expert_stride = wb_ag.planes[1].nbytes;
+			wb_ag.planes[2].dtype = PlaneDtype::I32;
+			wb_ag.planes[2].layout = PlaneLayout::OpaqueBlob;
+			wb_ag.planes[2].nbytes = 2u * 4u * 4u;
+			wb_ag.planes[2].expert_stride = wb_ag.planes[2].nbytes;
+			CHECK(reg.validate_bundle(wb_ag, 64u, 32u, false) == 0,
+			      "valid AwqGptq 3-plane bundle");
+			CHECK(reg.validate_bundle(wb_ag, 64u, 32u, true) == 0,
+			      "valid AwqGptq 3-plane expert bundle");
+
+			WeightBundle bad_ag = wb_ag;
+			bad_ag.format_meta[0] = 16u;
+			CHECK(reg.validate_bundle(bad_ag, 64u, 32u, false) == -EINVAL,
+			      "AwqGptq rejects mismatched format_meta[0]");
+			bad_ag = wb_ag;
+			bad_ag.planes[1].dtype = PlaneDtype::I32;
+			CHECK(reg.validate_bundle(bad_ag, 64u, 32u, false) == -EINVAL,
+			      "AwqGptq rejects non-float scale dtype");
+
+			WeightBundle wb_gemv{};
+			wb_gemv.format = WeightFormat::AwqGptq;
+			wb_gemv.ggml_type = GgmlType::Unknown;
+			wb_gemv.n_planes = 2u;
+			wb_gemv.bits = 4u;
+			wb_gemv.group_size = 32u;
+			wb_gemv.format_flags = kAwqGptqKindAwqGemv;
+			wb_gemv.format_meta[0] = 0u;
+			wb_gemv.format_meta[1] = 0u;
+			wb_gemv.materialized = false;
+			wb_gemv.planes[0].dtype = PlaneDtype::I32;
+			wb_gemv.planes[0].layout = PlaneLayout::RowMajor;
+			wb_gemv.planes[0].row_bytes = (64u / 8u) * 4u;
+			wb_gemv.planes[0].nbytes = 32u * wb_gemv.planes[0].row_bytes;
+			wb_gemv.planes[1].dtype = PlaneDtype::F16;
+			wb_gemv.planes[1].layout = PlaneLayout::RowMajor;
+			wb_gemv.planes[1].row_bytes = 2u * 2u;
+			wb_gemv.planes[1].nbytes = 32u * wb_gemv.planes[1].row_bytes;
+			CHECK(reg.validate_bundle(wb_gemv, 64u, 32u, false) == 0,
+			      "valid AwqGemv bundle requires format_meta[0] == 0");
+			wb_gemv.format_meta[0] = 32u;
+			CHECK(reg.validate_bundle(wb_gemv, 64u, 32u, false) == -EINVAL,
+			      "AwqGemv rejects non-zero format_meta[0]");
+
+			MetalWeight emb_ag{};
+			emb_ag.format = WeightFormat::AwqGptq;
+			emb_ag.n_planes = 3u;
+			const int32_t emb_tok_ag = 0;
+			CHECK(reg.encode_embed(nil, emb_ag, &emb_tok_ag, nil, nil, 1u, 64u) ==
+			              -ENOTSUP,
+			      "AwqGptq encode_embed must be -ENOTSUP");
+		}
+
 		/* 2. register_ops() validation, duplicate rejection, and custom Tiled2D+aux dispatch */
 		CustomMetalState cst{};
 		{
@@ -2711,8 +2785,8 @@ int main()
 				      "custom supports_grouped_moe_layer veto returns false");
 			}
 
-			/* Verify -ENOSPC when filling remaining slots (built-ins use 6 of 16, plus 3 custom above) */
-			for (uint32_t slot = 0u; slot < 7u; slot++) {
+			/* Verify -ENOSPC when filling remaining slots (built-ins use 7 of 16, plus 3 custom above) */
+			for (uint32_t slot = 0u; slot < 6u; slot++) {
 				MetalQuantOps extra = ops;
 				extra.format = static_cast<WeightFormat>(100u + slot);
 				CHECK(reg2.register_ops(extra, &cst) == 0, "register up to kMaxEntries");
@@ -2721,8 +2795,9 @@ int main()
 			overflow_ops.format = static_cast<WeightFormat>(200u);
 			CHECK(reg2.register_ops(overflow_ops, &cst) == -ENOSPC, "overflow returns -ENOSPC");
 		}
-		/* Destructor invokes release_pipelines() for all 10 custom entries registered in reg2 */
-		CHECK(cst.release_calls == 10, "destructor calls release_pipelines on registered ops");
+		/* Destructor invokes release_pipelines() for all 9 custom entries registered in reg2 */
+		CHECK(cst.release_calls == 9,
+		      "destructor calls release_pipelines on registered ops");
 
 		/* 3. Balanced retain/release on MetalWeight shared InputVec buffer (when Metal device exists) */
 		id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
