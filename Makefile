@@ -771,66 +771,62 @@ ASAN_METAL_TEST_BINS := \
 
 ASAN_TEST_BINS := $(ASAN_CPU_TEST_BINS) $(ASAN_METAL_TEST_BINS)
 
-.PHONY: test-asan-cpu-bins run-asan-cpu-tests
+# Schedule slowest CPU ASAN tests first (Longest-Processing-Time-First) so
+# `make -j$(N) test-asan-cpu` saturates all cores without a straggler tail.
+ASAN_CPU_TEST_SLOW_FIRST := \
+	test_engine_serve \
+	test_engine_parity \
+	test_engine_prefill_math \
+	test_engine_kv_pool \
+	test_engine_fitq \
+	test_engine_inkling2 \
+	test_engine_hip_mock \
+	test_engine_grammar \
+	test_engine_exl3 \
+	test_server_idle_release
+
+ASAN_CPU_TEST_ALL_NAMES := $(filter-out %.dylib,$(notdir $(ASAN_CPU_TEST_BINS)))
+ASAN_CPU_TEST_NAMES := \
+	$(filter $(ASAN_CPU_TEST_ALL_NAMES),$(ASAN_CPU_TEST_SLOW_FIRST)) \
+	$(filter-out $(ASAN_CPU_TEST_SLOW_FIRST),$(ASAN_CPU_TEST_ALL_NAMES))
+ASAN_CPU_RUN_TARGETS := $(addprefix asan-cpu-run-,$(ASAN_CPU_TEST_NAMES))
+
+ASAN_CPU_ARGS_test_engine_kv_pool           := --cpu-only
+ASAN_CPU_ARGS_test_engine_hip_mock          := ./$(ASAN_DIR)/test_mock_hip.dylib
+ASAN_CPU_ARGS_test_engine_vision_hip        := --mock ./$(ASAN_DIR)/test_mock_hip.dylib
+ASAN_CPU_ARGS_test_engine_inkling2_hip_mock := ./$(ASAN_DIR)/test_mock_hip.dylib
+ASAN_CPU_ARGS_test_engine_scope_hip_mock    := ./$(ASAN_DIR)/test_mock_hip.dylib
+ASAN_CPU_ARGS_test_engine_cuda_mock         := ./$(ASAN_DIR)/test_mock_cuda.dylib
+ASAN_CPU_ARGS_test_engine_parity            := --cpu-only
+ASAN_CPU_ARGS_test_engine_serve             := --cpu-only
+
+asan-cpu-run-test_engine_hip_mock: $(ASAN_DIR)/test_mock_hip.dylib
+asan-cpu-run-test_engine_vision_hip: $(ASAN_DIR)/test_mock_hip.dylib
+asan-cpu-run-test_engine_inkling2_hip_mock: $(ASAN_DIR)/test_mock_hip.dylib
+asan-cpu-run-test_engine_scope_hip_mock: $(ASAN_DIR)/test_mock_hip.dylib
+asan-cpu-run-test_engine_cuda_mock: $(ASAN_DIR)/test_mock_cuda.dylib
+
+.PHONY: test-asan-cpu-bins run-asan-cpu-tests $(ASAN_CPU_RUN_TARGETS)
 test-asan-cpu-bins: $(ASAN_CPU_TEST_BINS)
 
 test-asan-cpu: check-format-seams $(ASAN_TEST_BINS) run-asan-cpu-tests
 
-run-asan-cpu-tests: $(ASAN_CPU_TEST_BINS)
-	./$(ASAN_DIR)/test_engine_gguf
-	./$(ASAN_DIR)/test_engine_mlx
-	./$(ASAN_DIR)/test_engine_fp8
-	./$(ASAN_DIR)/test_engine_fp4
-	./$(ASAN_DIR)/test_engine_compressed_tensors
-	./$(ASAN_DIR)/test_engine_exl3
-	./$(ASAN_DIR)/test_engine_fitq
-	./$(ASAN_DIR)/test_engine_head_screen
-	./$(ASAN_DIR)/test_engine_mla
-	./$(ASAN_DIR)/test_engine_swa_rope
-	./$(ASAN_DIR)/test_engine_encoder
-	./$(ASAN_DIR)/test_engine_vision_cpu
-	./$(ASAN_DIR)/test_engine_vision_server
-	./$(ASAN_DIR)/test_engine_gemma
-	./$(ASAN_DIR)/test_engine_phi4
-	./$(ASAN_DIR)/test_engine_glm5
-	./$(ASAN_DIR)/test_engine_inkling2
-	./$(ASAN_DIR)/test_engine_moe_grouping
-	./$(ASAN_DIR)/test_engine_prefill_math
-	./$(ASAN_DIR)/test_engine_draft_hybrid
-	./$(ASAN_DIR)/test_engine_dflash2
-	./$(ASAN_DIR)/test_engine_kv_pool --cpu-only
-	./$(ASAN_DIR)/test_prefix_disk_store
-	./$(ASAN_DIR)/test_engine_hip_mock ./$(ASAN_DIR)/test_mock_hip.dylib
-	./$(ASAN_DIR)/test_engine_vision_hip --mock ./$(ASAN_DIR)/test_mock_hip.dylib
-	./$(ASAN_DIR)/test_engine_inkling2_hip_mock ./$(ASAN_DIR)/test_mock_hip.dylib
-	./$(ASAN_DIR)/test_engine_scope_hip_mock ./$(ASAN_DIR)/test_mock_hip.dylib
-	./$(ASAN_DIR)/test_engine_cuda_mock ./$(ASAN_DIR)/test_mock_cuda.dylib
-	./$(ASAN_DIR)/test_engine_batch
-	./$(ASAN_DIR)/test_engine_scope
-	./$(ASAN_DIR)/test_scope_store
-	./$(ASAN_DIR)/test_scope_steer
-	./$(ASAN_DIR)/test_scope_jobs
-	./$(ASAN_DIR)/test_engine_parity --cpu-only
-	./$(ASAN_DIR)/test_engine_serve --cpu-only
-	./$(ASAN_DIR)/test_engine_rerank
-	./$(ASAN_DIR)/test_server_idle_release
-	./$(ASAN_DIR)/test_scope_live
-	./$(ASAN_DIR)/test_scope_server
-	./$(ASAN_DIR)/test_engine_grammar
-	./$(ASAN_DIR)/test_engine_jinja
-	./$(ASAN_DIR)/test_engine_ollama
-	./$(ASAN_DIR)/test_engine_sampling
-	./$(ASAN_DIR)/test_cinder_cli
-	./$(ASAN_DIR)/test_cinder_models_chat
-	./$(ASAN_DIR)/test_cinder_service_runtime
-	./$(ASAN_DIR)/test_cinder_toml
-	./$(ASAN_DIR)/test_device_pool
-	./$(ASAN_DIR)/test_cinder_router
-	./$(ASAN_DIR)/test_cinder_scope_cli
-	./$(ASAN_DIR)/test_model_fit
-	./$(ASAN_DIR)/test_cinder_http_client
-	./$(ASAN_DIR)/test_cinder_bench
-	./$(ASAN_DIR)/test_cinder_launch
+run-asan-cpu-tests: $(ASAN_CPU_RUN_TARGETS)
+
+$(ASAN_CPU_RUN_TARGETS): asan-cpu-run-%: $(ASAN_DIR)/%
+	@log="$(ASAN_DIR)/.run-$*.log"; \
+	t0=$$(date +%s); \
+	if ./$(ASAN_DIR)/$* $(ASAN_CPU_ARGS_$*) >"$$log" 2>&1; then \
+		dt=$$(($$(date +%s) - t0)); \
+		rm -f "$$log"; \
+		printf '[PASS] %s (%ds)\n' '$*' "$$dt"; \
+	else \
+		rc=$$?; \
+		printf '[FAIL] %s (exit %d)\n' '$*' "$$rc" >&2; \
+		cat "$$log" >&2; \
+		rm -f "$$log"; \
+		exit "$$rc"; \
+	fi
 
 test-asan: test-asan-cpu
 	./$(ASAN_DIR)/test_engine_metal_quant
