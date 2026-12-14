@@ -79,23 +79,27 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 	const auto &raw_tensors      = archive_.raw_tensors();
 
 	enum class MlxQuantMode : uint8_t {
-		Unset  = 0,
+		Unset = 0,
 		Affine = 1,
-		Mxfp4  = 2,
-		Mxfp8  = 3,
-		Nvfp4  = 4,
+		Mxfp4 = 2,
+		Mxfp8 = 3,
+		Nvfp4 = 4,
 	};
 
 	auto mode_is_non_affine = [](MlxQuantMode m) -> bool {
-		return m == MlxQuantMode::Mxfp4 || m == MlxQuantMode::Mxfp8 || m == MlxQuantMode::Nvfp4;
+		return m == MlxQuantMode::Mxfp4 || m == MlxQuantMode::Mxfp8 ||
+		       m == MlxQuantMode::Nvfp4;
 	};
 	auto non_affine_fixed_params = [](MlxQuantMode m, uint32_t &bits, uint32_t &gs) {
 		if (m == MlxQuantMode::Mxfp4) {
-			bits = 4u; gs = 32u;
+			bits = 4u;
+			gs = 32u;
 		} else if (m == MlxQuantMode::Nvfp4) {
-			bits = 4u; gs = 16u;
+			bits = 4u;
+			gs = 16u;
 		} else {
-			bits = 8u; gs = 32u;
+			bits = 8u;
+			gs = 32u;
 		}
 	};
 
@@ -133,7 +137,7 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		collect_qcfgs(tc);
 
 	auto parse_mode_field = [&](const JsonValue *obj, const std::string &ctx,
-				    MlxQuantMode &out_mode) -> int {
+	                            MlxQuantMode &out_mode) -> int {
 		out_mode = MlxQuantMode::Unset;
 		if (!obj || !obj->is_object())
 			return 0;
@@ -147,10 +151,22 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		const std::string &ms = mv->as_string();
 		if (ms.empty())
 			return 0;
-		if (ms == "affine") { out_mode = MlxQuantMode::Affine; return 0; }
-		if (ms == "mxfp4")  { out_mode = MlxQuantMode::Mxfp4;  return 0; }
-		if (ms == "mxfp8")  { out_mode = MlxQuantMode::Mxfp8;  return 0; }
-		if (ms == "nvfp4")  { out_mode = MlxQuantMode::Nvfp4;  return 0; }
+		if (ms == "affine") {
+			out_mode = MlxQuantMode::Affine;
+			return 0;
+		}
+		if (ms == "mxfp4") {
+			out_mode = MlxQuantMode::Mxfp4;
+			return 0;
+		}
+		if (ms == "mxfp8") {
+			out_mode = MlxQuantMode::Mxfp8;
+			return 0;
+		}
+		if (ms == "nvfp4") {
+			out_mode = MlxQuantMode::Nvfp4;
+			return 0;
+		}
 		set_err(err, "unsupported MLX quantization mode '" + ms + "'" + ctx);
 		return -ENOTSUP;
 	};
@@ -168,7 +184,8 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			if (!has_raw_def_bits && !bad_raw_def_bits) {
 				if (bv->is_int()) {
 					const int64_t b_raw = bv->as_int(-1);
-					if (b_raw > 0 && b_raw <= static_cast<int64_t>(UINT32_MAX)) {
+					if (b_raw > 0 &&
+					    b_raw <= static_cast<int64_t>(UINT32_MAX)) {
 						raw_def_bits = static_cast<uint32_t>(b_raw);
 						has_raw_def_bits = true;
 					} else {
@@ -183,7 +200,8 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			if (!has_raw_def_group && !bad_raw_def_group) {
 				if (gv->is_int()) {
 					const int64_t g_raw = gv->as_int(-1);
-					if (g_raw > 0 && g_raw <= static_cast<int64_t>(UINT32_MAX)) {
+					if (g_raw > 0 &&
+					    g_raw <= static_cast<int64_t>(UINT32_MAX)) {
 						raw_def_group = static_cast<uint32_t>(g_raw);
 						has_raw_def_group = true;
 					} else {
@@ -219,7 +237,8 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		}
 	}
 
-	const bool qcfg_is_mlx_affine     = (!mode_is_non_affine(def_mode) && has_def_bits && has_def_group);
+	const bool qcfg_is_mlx_affine =
+		(!mode_is_non_affine(def_mode) && has_def_bits && has_def_group);
 	const bool qcfg_is_mlx_non_affine = mode_is_non_affine(def_mode);
 
 	bool has_mlx_affine_tensors = false;
@@ -234,7 +253,7 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 				has_mlx_affine_tensors = true;
 			}
 		} else if (!has_mlx_non_affine_tensors && ends_with(kv.first, ".scales") &&
-			   kv.second.dtype == PlaneDtype::U8) {
+		           kv.second.dtype == PlaneDtype::U8) {
 			std::string stem = kv.first.substr(0u, kv.first.size() - 7u);
 			auto it_w = raw_tensors.find(stem + ".weight");
 			auto it_b = raw_tensors.find(stem + ".biases");
@@ -247,7 +266,7 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			break;
 	}
 	const bool has_mlx_quant = qcfg_is_mlx_affine || qcfg_is_mlx_non_affine ||
-				   has_mlx_affine_tensors || has_mlx_non_affine_tensors;
+	                           has_mlx_affine_tensors || has_mlx_non_affine_tensors;
 
 	auto find_module_override = [&](const std::string &raw_stem) -> const JsonValue * {
 		const std::string stripped = hf_strip_prefix(raw_stem);
@@ -268,15 +287,11 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		return nullptr;
 	};
 
-	auto infer_quant = [&](const std::string &raw_name,
-			       const std::string &raw_stem,
-			       const std::string &canon,
-			       const SafetensorsRawTensor &w,
-			       const SafetensorsRawTensor &sc,
-			       const JsonValue *ov,
-			       bool inherit_affine_defaults,
-			       uint32_t &out_bits,
-			       uint32_t &out_group) -> int {
+	auto infer_quant = [&](const std::string &raw_name, const std::string &raw_stem,
+	                       const std::string &canon, const SafetensorsRawTensor &w,
+	                       const SafetensorsRawTensor &sc, const JsonValue *ov,
+	                       bool inherit_affine_defaults, uint32_t &out_bits,
+	                       uint32_t &out_group) -> int {
 		if (w.shape.size() < 2u || sc.shape.size() != w.shape.size()) {
 			set_err(err, "unsupported MLX affine quant shape on '" + raw_name + "'");
 			return -EINVAL;
@@ -295,15 +310,16 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		}
 
 		const uint64_t exp_in = hf_expected_in_dim_for_canonical(canon, cfg);
-		const bool use_def_bits  = inherit_affine_defaults && has_def_bits;
+		const bool use_def_bits = inherit_affine_defaults && has_def_bits;
 		const bool use_def_group = inherit_affine_defaults && has_def_group;
-		const bool bad_def_bits  = inherit_affine_defaults && invalid_def_bits;
+		const bool bad_def_bits = inherit_affine_defaults && invalid_def_bits;
 		const bool bad_def_group = inherit_affine_defaults && invalid_def_group;
 
 		/* Priority 1: explicit per-module override in quantization / quantization_config */
 		if (ov && ov->is_object()) {
 			MlxQuantMode dummy_mode = MlxQuantMode::Unset;
-			if (int mrc = parse_mode_field(ov, " on '" + raw_name + "'", dummy_mode); mrc != 0)
+			if (int mrc = parse_mode_field(ov, " on '" + raw_name + "'", dummy_mode);
+			    mrc != 0)
 				return mrc;
 			bool has_ob = false, has_og = false;
 			uint32_t ob = def_bits, og = def_group;
@@ -357,7 +373,8 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 						     raw_name + "'");
 					return -ENOTSUP;
 				}
-				if (use_def_group && mlx_affine_dims_match(w_cols, s_cols, ob, def_group) &&
+				if (use_def_group &&
+				    mlx_affine_dims_match(w_cols, s_cols, ob, def_group) &&
 				    exp_in_ok(def_group)) {
 					out_bits = ob;
 					out_group = def_group;
@@ -385,7 +402,8 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 						     raw_name + "'");
 					return -ENOTSUP;
 				}
-				if (use_def_bits && mlx_affine_dims_match(w_cols, s_cols, def_bits, og) &&
+				if (use_def_bits &&
+				    mlx_affine_dims_match(w_cols, s_cols, def_bits, og) &&
 				    exp_in_ok(og)) {
 					out_bits = def_bits;
 					out_group = og;
@@ -512,31 +530,39 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		if (has_suf && raw_suf == "weight" && rt.dtype == PlaneDtype::U32) {
 			MlxQuantMode ov_mode = MlxQuantMode::Unset;
 			if (mod_ov && mod_ov->is_object()) {
-				if (int mrc = parse_mode_field(mod_ov, " on '" + raw_name + "'", ov_mode); mrc != 0)
+				if (int mrc = parse_mode_field(mod_ov, " on '" + raw_name + "'",
+				                               ov_mode);
+				    mrc != 0)
 					return mrc;
 			}
 
 			auto it_s = raw_tensors.find(raw_stem + ".scales");
 			auto it_b = raw_tensors.find(raw_stem + ".biases");
-			MlxQuantMode eff_mode = (ov_mode != MlxQuantMode::Unset) ? ov_mode : def_mode;
+			MlxQuantMode eff_mode =
+				(ov_mode != MlxQuantMode::Unset) ? ov_mode : def_mode;
 
 			if (eff_mode == MlxQuantMode::Unset) {
 				if (it_s == raw_tensors.end()) {
-					set_err(err, "quantized weight '" + raw_name + "' missing .scales");
+					set_err(err, "quantized weight '" + raw_name +
+					                     "' missing .scales");
 					return -EINVAL;
 				}
 				if (it_b != raw_tensors.end()) {
 					eff_mode = MlxQuantMode::Affine;
 				} else if (it_s->second.dtype == PlaneDtype::U8) {
 					const SafetensorsRawTensor &sc = it_s->second;
-					if (rt.shape.size() < 2u || sc.shape.size() != rt.shape.size()) {
-						set_err(err, "unsupported MLX non-affine quant shape on '" + raw_name + "'");
+					if (rt.shape.size() < 2u ||
+					    sc.shape.size() != rt.shape.size()) {
+						set_err(err, "unsupported MLX non-affine quant "
+						             "shape on '" +
+						                     raw_name + "'");
 						return -EINVAL;
 					}
 					const uint64_t wc = rt.shape.back();
 					const uint64_t sc_cols = sc.shape.back();
 					if (wc == 0u || sc_cols == 0u) {
-						set_err(err, "zero-width MLX non-affine tensor '" + raw_name + "'");
+						set_err(err, "zero-width MLX non-affine tensor '" +
+						                     raw_name + "'");
 						return -EINVAL;
 					}
 					uint64_t x2 = 0u, x4 = 0u, x8 = 0u;
@@ -547,11 +573,14 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 					else if (checked_mul_u64(sc_cols, 8ull, x8) && wc == x8)
 						eff_mode = MlxQuantMode::Mxfp8;
 					else {
-						set_err(err, "unsupported MLX non-affine quant shape on '" + raw_name + "'");
+						set_err(err, "unsupported MLX non-affine quant "
+						             "shape on '" +
+						                     raw_name + "'");
 						return -EINVAL;
 					}
 				} else {
-					set_err(err, "quantized weight '" + raw_name + "' missing .biases");
+					set_err(err, "quantized weight '" + raw_name +
+					                     "' missing .biases");
 					return -EINVAL;
 				}
 			}
@@ -562,107 +591,142 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 
 				bool ov_has_bits = false, ov_has_gs = false;
 				if (mod_ov && mod_ov->is_object()) {
-					if (const JsonValue *bv = mod_ov->find("bits"); bv && !bv->is_null()) {
+					if (const JsonValue *bv = mod_ov->find("bits");
+					    bv && !bv->is_null()) {
 						if (!bv->is_int()) {
-							set_err(err, "invalid non-integer MLX bits override on '" + raw_name + "'");
+							set_err(err, "invalid non-integer MLX bits "
+							             "override on '" +
+							                     raw_name + "'");
 							return -EINVAL;
 						}
-						if (bv->as_int(-1) != static_cast<int64_t>(mode_bits)) {
-							set_err(err, "unsupported MLX non-affine bits override on '" + raw_name + "'");
+						if (bv->as_int(-1) !=
+						    static_cast<int64_t>(mode_bits)) {
+							set_err(err, "unsupported MLX non-affine "
+							             "bits override on '" +
+							                     raw_name + "'");
 							return -ENOTSUP;
 						}
 						ov_has_bits = true;
 					}
-					if (const JsonValue *gv = mod_ov->find("group_size"); gv && !gv->is_null()) {
+					if (const JsonValue *gv = mod_ov->find("group_size");
+					    gv && !gv->is_null()) {
 						if (!gv->is_int()) {
-							set_err(err, "invalid non-integer MLX group_size override on '" + raw_name + "'");
+							set_err(err, "invalid non-integer MLX "
+							             "group_size override on '" +
+							                     raw_name + "'");
 							return -EINVAL;
 						}
-						if (gv->as_int(-1) != static_cast<int64_t>(mode_gs)) {
-							set_err(err, "unsupported MLX non-affine group_size override on '" + raw_name + "'");
+						if (gv->as_int(-1) !=
+						    static_cast<int64_t>(mode_gs)) {
+							set_err(err, "unsupported MLX non-affine "
+							             "group_size override on '" +
+							                     raw_name + "'");
 							return -ENOTSUP;
 						}
 						ov_has_gs = true;
 					}
 				}
 				if (ov_mode == MlxQuantMode::Unset) {
-					if (!ov_has_bits && (bad_raw_def_bits ||
-							     (has_raw_def_bits && raw_def_bits != mode_bits))) {
-						set_err(err, "unsupported MLX non-affine default bits on '" + raw_name + "'");
+					if (!ov_has_bits &&
+					    (bad_raw_def_bits ||
+					     (has_raw_def_bits && raw_def_bits != mode_bits))) {
+						set_err(err, "unsupported MLX non-affine default "
+						             "bits on '" +
+						                     raw_name + "'");
 						return -ENOTSUP;
 					}
-					if (!ov_has_gs && (bad_raw_def_group ||
-							   (has_raw_def_group && raw_def_group != mode_gs))) {
-						set_err(err, "unsupported MLX non-affine default group_size on '" + raw_name + "'");
+					if (!ov_has_gs &&
+					    (bad_raw_def_group ||
+					     (has_raw_def_group && raw_def_group != mode_gs))) {
+						set_err(err, "unsupported MLX non-affine default "
+						             "group_size on '" +
+						                     raw_name + "'");
 						return -ENOTSUP;
 					}
 				}
 
 				if (it_b != raw_tensors.end()) {
-					set_err(err, "non-affine MLX quantized weight '" + raw_name +
-						     "' must not have .biases");
+					set_err(err, "non-affine MLX quantized weight '" +
+					                     raw_name + "' must not have .biases");
 					return -EINVAL;
 				}
 				if (it_s == raw_tensors.end()) {
-					set_err(err, "non-affine MLX quantized weight '" + raw_name + "' missing .scales");
+					set_err(err, "non-affine MLX quantized weight '" +
+					                     raw_name + "' missing .scales");
 					return -EINVAL;
 				}
 				const SafetensorsRawTensor &sc = it_s->second;
 				if (sc.dtype != PlaneDtype::U8) {
-					set_err(err, "non-affine MLX .scales must be U8 on '" + raw_name + "'");
+					set_err(err, "non-affine MLX .scales must be U8 on '" +
+					                     raw_name + "'");
 					return -EINVAL;
 				}
 				if ((rt.shape.size() != 2u && rt.shape.size() != 3u) ||
 				    sc.shape.size() != rt.shape.size()) {
-					set_err(err, "unsupported MLX non-affine tensor rank on '" + raw_name + "'");
+					set_err(err, "unsupported MLX non-affine tensor rank on '" +
+					                     raw_name + "'");
 					return -EINVAL;
 				}
 				for (size_t i = 0u; i + 1u < rt.shape.size(); i++) {
 					if (sc.shape[i] != rt.shape[i]) {
-						set_err(err, "mismatched .weight/.scales shape on '" + raw_name + "'");
+						set_err(err,
+						        "mismatched .weight/.scales shape on '" +
+						                raw_name + "'");
 						return -EINVAL;
 					}
 				}
 				const uint64_t w_cols = rt.shape.back();
 				const uint64_t s_cols = sc.shape.back();
-				const uint64_t elems_per_u32 = 32ull / static_cast<uint64_t>(mode_bits);
+				const uint64_t elems_per_u32 =
+					32ull / static_cast<uint64_t>(mode_bits);
 				uint64_t in_dim = 0u;
 				if (w_cols == 0u || s_cols == 0u ||
 				    !checked_mul_u64(w_cols, elems_per_u32, in_dim) ||
 				    (in_dim % static_cast<uint64_t>(mode_gs)) != 0u ||
 				    s_cols != (in_dim / static_cast<uint64_t>(mode_gs))) {
-					set_err(err, "mismatched MLX non-affine .weight/.scales width on '" + raw_name + "'");
+					set_err(err, "mismatched MLX non-affine .weight/.scales "
+					             "width on '" +
+					                     raw_name + "'");
 					return -EINVAL;
 				}
-				const uint64_t exp_in = hf_expected_in_dim_for_canonical(canon, cfg);
+				const uint64_t exp_in =
+					hf_expected_in_dim_for_canonical(canon, cfg);
 				if (exp_in > 0u && in_dim != exp_in) {
-					set_err(err, "MLX non-affine input dim conflicts with model config on '" + raw_name + "'");
+					set_err(err, "MLX non-affine input dim conflicts with "
+					             "model config on '" +
+					                     raw_name + "'");
 					return -EINVAL;
 				}
 
 				uint64_t w_rb = 0u;
-				if (!checked_mul_u64(w_cols, 4ull, w_rb) ||
-				    w_rb == 0u || s_cols == 0u ||
-				    w_rb > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) ||
-				    s_cols > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-					set_err(err, "MLX non-affine plane row_bytes overflow on '" + raw_name + "'");
+				if (!checked_mul_u64(w_cols, 4ull, w_rb) || w_rb == 0u ||
+				    s_cols == 0u ||
+				    w_rb > static_cast<uint64_t>(
+						   std::numeric_limits<uint32_t>::max()) ||
+				    s_cols > static_cast<uint64_t>(
+						     std::numeric_limits<uint32_t>::max())) {
+					set_err(err,
+					        "MLX non-affine plane row_bytes overflow on '" +
+					                raw_name + "'");
 					return -EINVAL;
 				}
 
-				const uint64_t out_rows = (rt.shape.size() == 2u) ? rt.shape[0] : rt.shape[1];
-				const uint64_t n_exp    = (rt.shape.size() == 2u) ? 1u : rt.shape[0];
+				const uint64_t out_rows =
+					(rt.shape.size() == 2u) ? rt.shape[0] : rt.shape[1];
+				const uint64_t n_exp = (rt.shape.size() == 2u) ? 1u : rt.shape[0];
 				uint64_t w_exp = 0u, s_exp = 0u;
 				if (out_rows == 0u || n_exp == 0u ||
 				    !checked_mul_u64(out_rows, w_rb, w_exp) ||
 				    !checked_mul_u64(out_rows, s_cols, s_exp)) {
-					set_err(err, "MLX non-affine plane stride overflow on '" + raw_name + "'");
+					set_err(err, "MLX non-affine plane stride overflow on '" +
+					                     raw_name + "'");
 					return -EINVAL;
 				}
 
-				rec.scales     = sc;
-				rec.bits       = mode_bits;
+				rec.scales = sc;
+				rec.bits = mode_bits;
 				rec.group_size = mode_gs;
-				rec.view.type  = GgmlType::Unknown;
+				rec.view.type = GgmlType::Unknown;
 				rec.view.ndims = static_cast<uint32_t>(rt.shape.size());
 				rec.view.dims[0] = in_dim;
 				rec.view.dims[1] = out_rows;
@@ -670,45 +734,73 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 				rec.view.dims[3] = 1u;
 
 				WeightBundle &wb = rec.view.bundle;
-				wb.ggml_type    = GgmlType::Unknown;
-				wb.n_planes     = 2u;
-				wb.bits         = mode_bits;
-				wb.group_size   = mode_gs;
+				wb.ggml_type = GgmlType::Unknown;
+				wb.n_planes = 2u;
+				wb.bits = mode_bits;
+				wb.group_size = mode_gs;
 				wb.materialized = true;
 
 				if (eff_mode == MlxQuantMode::Mxfp8) {
-					rec.transform   = TransformKind::MlxFp8;
+					rec.transform = TransformKind::MlxFp8;
 					rec.view.format = WeightFormat::Fp8Block2D;
-					wb.format       = WeightFormat::Fp8Block2D;
+					wb.format = WeightFormat::Fp8Block2D;
 					wb.format_flags = 0u;
-					wb.planes[0]    = WeightPlane{rt.data, rt.nbytes, static_cast<uint32_t>(w_rb),
-								      w_exp, PlaneDtype::F8E4M3, PlaneLayout::RowMajor,
-								      1u, 1u, 0u};
-					wb.planes[1]    = WeightPlane{sc.data, sc.nbytes, static_cast<uint32_t>(s_cols),
-								      s_exp, PlaneDtype::E8M0, PlaneLayout::Tiled2D,
-								      1u, 32u, 0u};
+					wb.planes[0] = WeightPlane{rt.data,
+					                           rt.nbytes,
+					                           static_cast<uint32_t>(w_rb),
+					                           w_exp,
+					                           PlaneDtype::F8E4M3,
+					                           PlaneLayout::RowMajor,
+					                           1u,
+					                           1u,
+					                           0u};
+					wb.planes[1] = WeightPlane{sc.data,
+					                           sc.nbytes,
+					                           static_cast<uint32_t>(s_cols),
+					                           s_exp,
+					                           PlaneDtype::E8M0,
+					                           PlaneLayout::Tiled2D,
+					                           1u,
+					                           32u,
+					                           0u};
 				} else {
 					const bool is_mx = (eff_mode == MlxQuantMode::Mxfp4);
-					rec.transform   = TransformKind::MlxFp4;
+					rec.transform = TransformKind::MlxFp4;
 					rec.view.format = WeightFormat::Fp4;
-					wb.format       = WeightFormat::Fp4;
+					wb.format = WeightFormat::Fp4;
 					wb.format_flags = is_mx ? kFp4FlagMxfp4 : 0u;
-					wb.planes[0]    = WeightPlane{rt.data, rt.nbytes, static_cast<uint32_t>(w_rb),
-								      w_exp, PlaneDtype::U8, PlaneLayout::RowMajor,
-								      1u, 1u, 0u};
-					wb.planes[1]    = WeightPlane{sc.data, sc.nbytes, static_cast<uint32_t>(s_cols),
-								      s_exp, is_mx ? PlaneDtype::U8 : PlaneDtype::F8E4M3,
-								      PlaneLayout::Tiled2D, 1u,
-								      static_cast<uint16_t>(mode_gs), 0u};
+					wb.planes[0] = WeightPlane{rt.data,
+					                           rt.nbytes,
+					                           static_cast<uint32_t>(w_rb),
+					                           w_exp,
+					                           PlaneDtype::U8,
+					                           PlaneLayout::RowMajor,
+					                           1u,
+					                           1u,
+					                           0u};
+					wb.planes[1] = WeightPlane{sc.data,
+					                           sc.nbytes,
+					                           static_cast<uint32_t>(s_cols),
+					                           s_exp,
+					                           is_mx ? PlaneDtype::U8
+					                                 : PlaneDtype::F8E4M3,
+					                           PlaneLayout::Tiled2D,
+					                           1u,
+					                           static_cast<uint16_t>(mode_gs),
+					                           0u};
 				}
-				rec.view.data   = rt.data;
+				rec.view.data = rt.data;
 				rec.view.nbytes = rt.nbytes;
 
 				const int vrc = (rt.shape.size() == 2u)
-						? validate_weight_matrix(&rec.view, in_dim, out_rows)
-						: validate_weight_expert(&rec.view, in_dim, out_rows, n_exp);
+				                        ? validate_weight_matrix(&rec.view, in_dim,
+				                                                 out_rows)
+				                        : validate_weight_expert(&rec.view, in_dim,
+				                                                 out_rows, n_exp);
 				if (vrc != 0) {
-					set_err(err, "invalid MLX non-affine weight or NaN scale on '" + raw_name + "'");
+					set_err(err,
+					        "invalid MLX non-affine weight or NaN scale on '" +
+					                raw_name + "'");
 					return vrc;
 				}
 				return 0;
@@ -730,7 +822,7 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			const bool inherit_affine_defaults = !mode_is_non_affine(def_mode);
 			uint32_t bits = 0, gs = 0;
 			int qrc = infer_quant(raw_name, raw_stem, canon, rt, it_s->second, mod_ov,
-					      inherit_affine_defaults, bits, gs);
+			                      inherit_affine_defaults, bits, gs);
 			if (qrc != 0)
 				return qrc;
 			rec.transform  = TransformKind::MlxAffine;
@@ -1047,12 +1139,9 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 				return -EINVAL;
 			}
 			const TensorView &ev = it->second.view;
-			if (ev.ndims != 2u ||
-			    ev.dims[0] != first.view.dims[0] ||
-			    ev.dims[1] != first.view.dims[1] ||
-			    ev.format != first.view.format ||
-			    ev.type != first.view.type ||
-			    ev.nbytes != first.view.nbytes ||
+			if (ev.ndims != 2u || ev.dims[0] != first.view.dims[0] ||
+			    ev.dims[1] != first.view.dims[1] || ev.format != first.view.format ||
+			    ev.type != first.view.type || ev.nbytes != first.view.nbytes ||
 			    ev.bundle.n_planes != first.view.bundle.n_planes ||
 			    ev.bundle.bits != first.view.bundle.bits ||
 			    ev.bundle.group_size != first.view.bundle.group_size ||
@@ -1160,7 +1249,7 @@ int MlxSafetensorsStore::materialize_recipe(const TensorRecipe &rec,
 	case TransformKind::MlxFp4:
 	case TransformKind::MlxFp8:
 		set_err(err, "multi-plane MLX tensor '" + rec.view.name +
-			     "' requires materialize_bundle() (1D repack removed)");
+		                     "' requires materialize_bundle() (1D repack removed)");
 		return -ENOTSUP;
 
 	case TransformKind::NormAddOneF32:
@@ -1195,7 +1284,7 @@ int MlxSafetensorsStore::materialize_recipe(const TensorRecipe &rec,
 	case TransformKind::StackedExperts: {
 		if (rec.view.bundle.n_planes > 1u || rec.view.format != WeightFormat::GgmlBlock) {
 			set_err(err, "multi-plane MLX stacked expert tensor '" + rec.view.name +
-				     "' requires materialize_bundle() (1D repack removed)");
+			                     "' requires materialize_bundle() (1D repack removed)");
 			return -ENOTSUP;
 		}
 		scratch.clear();

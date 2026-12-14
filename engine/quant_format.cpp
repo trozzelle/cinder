@@ -1201,7 +1201,8 @@ int fp8_validate_expert(const TensorView &tv,
 				if (eoff > static_cast<uint64_t>(p1.nbytes) ||
 				    s_per_exp > static_cast<uint64_t>(p1.nbytes) - eoff)
 					return -EINVAL;
-				if (std::memchr(p1.data + static_cast<size_t>(eoff), 0xFF, scan_n) != nullptr)
+				if (std::memchr(p1.data + static_cast<size_t>(eoff), 0xFF,
+				                scan_n) != nullptr)
 					return -EINVAL;
 			}
 		}
