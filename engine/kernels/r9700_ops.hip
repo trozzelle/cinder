@@ -49,6 +49,7 @@
 #include "inkling2_ops.hip"
 #include "encoder_ops.hip"
 #include "vision_ops.hip"
+#include "whisper_ops.hip"
 
 /* Fifth DecodeStepArgs word (inkling2_ops.hip documents words 0..3): the RoPE position of the decoded token,
  * max(0, pos + mrope_delta). It differs from DECODE_STEP_ARG_POS (the KV row) only for VLM slots whose decode
