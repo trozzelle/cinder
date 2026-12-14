@@ -42,6 +42,7 @@ enum class ArchKind : uint32_t {
 	Phi3 = 14,       /* Phi-3 / Phi-4 (fused QKV & gate_up, partial RoPE, LongRoPE) */
 	GptOss = 15,  /* OpenAI gpt-oss (attention sinks, softmax-after-top-k MoE, GptOssSwiGlu) */
 	Whisper = 16, /* OpenAI Whisper encoder-decoder speech-to-text */
+	Llama4 = 17,  /* Meta Llama 4 (iRoPE, chunked attn, temp tuning, weightless QK-norm, MoE) */
 };
 
 enum class FfnActivation : uint8_t {
@@ -728,7 +729,81 @@ struct ModelConfig {
 	float swiglu_alpha = 1.0f;             /* sigmoid gain (1.702 for gpt-oss) */
 	float swiglu_up_bias = 0.0f;           /* additive offset on clamped up (1.0 for gpt-oss) */
 
+	/* Meta Llama 4 (and reusable Mistral 3) iRoPE, chunked attn, temp tuning, interleaved MoE */
+	std::vector<uint8_t> layer_use_rope; /* empty = all RoPE; 0 = NoPE, 1 = RoPE */
+	std::vector<uint8_t> layer_is_moe;   /* empty = is_moe() && l >= first_k_dense_replace */
+	bool swa_is_chunked = false;         /* chunked local attn: min_pos = (q / W) * W */
+	bool qk_norm_weightless =
+		false; /* parameterless per-head RMSNorm post-RoPE on RoPE layers */
+	float attn_temp_scale =
+		0.0f; /* > 0: 1 + s * log1p(floor((pos + 1) / attn_temp_floor_scale)) */
+	float attn_temp_floor_scale = 8192.0f;
+	bool attn_temp_nope_only =
+		true; /* true: Llama 4 NoPE layers; false: all layers (Mistral 3) */
+	bool moe_scale_input =
+		false; /* Llama 4: scale routed expert (gate, up) by sigmoid score before SwiGLU */
+
 	bool is_moe() const { return n_experts > 0u; }
+	bool layer_uses_rope(uint32_t l) const
+	{
+		return layer_use_rope.empty() ||
+		       (l < layer_use_rope.size() && layer_use_rope[l] != 0u);
+	}
+	bool is_moe_layer(uint32_t l) const
+	{
+		if (!is_moe() || l >= n_layers)
+			return false;
+		if (!layer_is_moe.empty())
+			return l < layer_is_moe.size() && layer_is_moe[l] != 0u;
+		return l >= first_k_dense_replace;
+	}
+	bool has_any_dense_ffn_layer() const
+	{
+		if (!is_moe())
+			return true;
+		for (uint32_t l = 0u; l < n_layers; l++) {
+			if (!is_moe_layer(l))
+				return true;
+		}
+		return false;
+	}
+	uint32_t moe_layer_count(uint32_t limit_layers = 0xFFFFFFFFu) const
+	{
+		if (!is_moe() || n_experts_used == 0u)
+			return 0u;
+		const uint32_t end = std::min(n_layers, limit_layers);
+		if (is_inkling2())
+			return end;
+		uint32_t cnt = 0u;
+		for (uint32_t l = 0u; l < end; l++) {
+			if (is_moe_layer(l))
+				cnt++;
+		}
+		return cnt;
+	}
+	uint32_t moe_layer_index(uint32_t l) const
+	{
+		if (!is_moe() || n_experts_used == 0u)
+			return 0xFFFFFFFFu;
+		if (is_inkling2())
+			return (l < n_layers) ? l : 0xFFFFFFFFu;
+		if (!is_moe_layer(l))
+			return 0xFFFFFFFFu;
+		uint32_t idx = 0u;
+		for (uint32_t i = 0u; i < l; i++) {
+			if (is_moe_layer(i))
+				idx++;
+		}
+		return idx;
+	}
+	bool layer_uses_attn_temp(uint32_t l) const
+	{
+		return attn_temp_scale > 0.0f && (!attn_temp_nope_only || !layer_uses_rope(l));
+	}
+	bool layer_uses_weightless_qk_norm(uint32_t l) const
+	{
+		return qk_norm_weightless && layer_uses_rope(l);
+	}
 	bool has_mhc() const { return hc_mult > 1u; }
 	bool has_ple() const { return ple_n_heads > 0u && !ple_layers.empty(); }
 	bool has_mtp() const { return n_mtp_layers > 0u; }
@@ -892,6 +967,33 @@ inline float gpt_oss_swiglu_f32(float g, float u, float limit, float alpha, floa
 	}
 	const float sig = 1.0f / (1.0f + std::exp(-alpha * g));
 	return (g * sig) * (u + up_bias);
+}
+
+/*
+ * Position-dependent query temperature scaling (Llama 4 NoPE layers & Mistral 3):
+ *   tau(pos) = 1.0 + attn_temp_scale * log1p(floor((pos + 1.0) / attn_temp_floor_scale))
+ */
+inline float attn_temp_multiplier_f32(uint32_t pos, float attn_temp_scale,
+                                      float attn_temp_floor_scale)
+{
+	if (attn_temp_scale <= 0.0f || attn_temp_floor_scale <= 0.0f)
+		return 1.0f;
+	const float bucket = std::floor((static_cast<float>(pos) + 1.0f) / attn_temp_floor_scale);
+	return 1.0f + attn_temp_scale * std::log1p(bucket);
+}
+
+/*
+ * Lower inclusive key position bound for sliding-window vs. chunked local attention:
+ *   is_chunked == false: (q_pos >= W) ? (q_pos + 1 - W) : 0
+ *   is_chunked == true:  (q_pos / W) * W
+ */
+inline uint32_t swa_min_key_pos(uint32_t q_pos, uint32_t window, bool is_chunked)
+{
+	if (window == 0u)
+		return 0u;
+	if (is_chunked)
+		return (q_pos / window) * window;
+	return (q_pos >= window) ? (q_pos + 1u - window) : 0u;
 }
 
 } /* namespace cinder */

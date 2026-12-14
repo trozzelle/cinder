@@ -79,7 +79,7 @@ int compute_rope_inv_freq(uint32_t rotary_dim, float rope_theta, const RopeScali
 	case RopeScalingType::Llama3: {
 		if (scaling.orig_ctx == 0u || !std::isfinite(scaling.low_freq_factor) ||
 		    !std::isfinite(scaling.high_freq_factor) || !(scaling.low_freq_factor > 0.0f) ||
-		    !(scaling.high_freq_factor > scaling.low_freq_factor))
+		    !(scaling.high_freq_factor >= scaling.low_freq_factor))
 			return -EINVAL;
 
 		const double factor = static_cast<double>(scaling.factor);
@@ -93,16 +93,17 @@ int compute_rope_inv_freq(uint32_t rotary_dim, float rope_theta, const RopeScali
 			const double freq = base[i];
 			const double wl = kTwoPi / freq;
 			double out = freq;
-			if (wl < high_wl) {
-				out = freq;
-			} else if (wl > low_wl) {
+			if (wl > low_wl) {
 				out = freq / factor;
+			} else if (wl < high_wl || high_f == low_f) {
+				out = freq;
 			} else {
 				const double smooth = (orig_ctx / wl - low_f) / (high_f - low_f);
 				out = (1.0 - smooth) * (freq / factor) + smooth * freq;
 			}
 			inv_freq_out[i] = static_cast<float>(out);
 		}
+
 		mscale_out = (scaling.attention_factor > 0.0f) ? scaling.attention_factor : 1.0f;
 		return 0;
 	}

@@ -329,7 +329,7 @@ uint32_t scope_moe_layer_count_cfg(const ModelConfig &cfg, uint32_t n_depth)
 		return 0u;
 	if (cfg.is_inkling2())
 		return n_depth;
-	return (n_depth > cfg.first_k_dense_replace) ? (n_depth - cfg.first_k_dense_replace) : 0u;
+	return cfg.moe_layer_count(n_depth);
 }
 
 } /* namespace */

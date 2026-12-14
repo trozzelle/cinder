@@ -197,8 +197,22 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 		                       (cfg->has_attn_sinks ? (1u << 18) : 0u) |
 		                       (cfg->moe_softmax_after_topk ? (1u << 19) : 0u) |
 		                       (cfg->moe_router_bias_pre_gate ? (1u << 20) : 0u) |
-		                       (cfg->moe_gate_up_interleaved ? (1u << 21) : 0u);
+		                       (cfg->moe_gate_up_interleaved ? (1u << 21) : 0u) |
+		                       (cfg->swa_is_chunked ? (1u << 22) : 0u) |
+		                       (cfg->qk_norm_weightless ? (1u << 23) : 0u) |
+		                       (cfg->attn_temp_nope_only ? (1u << 24) : 0u) |
+		                       (cfg->moe_scale_input ? (1u << 25) : 0u);
 		append_val(buf, flags);
+		append_val(buf, cfg->attn_temp_scale);
+		append_val(buf, cfg->attn_temp_floor_scale);
+		const uint32_t nur = static_cast<uint32_t>(cfg->layer_use_rope.size());
+		append_val(buf, nur);
+		if (!cfg->layer_use_rope.empty())
+			append_pod(buf, cfg->layer_use_rope.data(), cfg->layer_use_rope.size());
+		const uint32_t nlm = static_cast<uint32_t>(cfg->layer_is_moe.size());
+		append_val(buf, nlm);
+		if (!cfg->layer_is_moe.empty())
+			append_pod(buf, cfg->layer_is_moe.data(), cfg->layer_is_moe.size());
 		append_val(buf, cfg->full_attention_interval);
 		const uint32_t nlk = static_cast<uint32_t>(cfg->layer_kinds.size());
 		append_val(buf, nlk);
@@ -923,8 +937,8 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 			bytes += (cap * (2ull * id + ih) + kGlm5SparseItems * (ih * id + max_blk)) * sizeof(float);
 			bytes += kGlm5SparseItems * (keep + 1ull) * sizeof(uint32_t);
 		}
-		/* Dense FFN scratch: every layer of a dense model, the leading dense layers of a DeepSeek-style MoE. */
-		if ((!cfg.is_moe() || cfg.first_k_dense_replace > 0u) && cfg.d_ff > 0u)
+		/* Dense FFN scratch: dense models plus any dense layers of an MoE model (leading or interleaved). */
+		if (cfg.has_any_dense_ffn_layer() && cfg.d_ff > 0u)
 			bytes += 2ull * cap * cfg.d_ff * sizeof(float);
 		if (cfg.has_mhc()) {
 			if (cfg.is_glm5()) {
@@ -2189,7 +2203,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				return -EINVAL;
 			}
 			vstore = mmproj_store.get();
-		} else if (store_->has_vision_weights()) {
+		} else if (cfg_.arch != ArchKind::Llama4 && store_->has_vision_weights()) {
 			vstore = store_.get();
 		}
 

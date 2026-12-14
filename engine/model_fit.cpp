@@ -785,7 +785,10 @@ const char *fit_arch_name(ArchKind a)
 		return "gpt-oss";
 	case ArchKind::Whisper:
 		return "whisper";
+	case ArchKind::Llama4:
+		return "llama4";
 	}
+
 	return "unknown";
 }
 

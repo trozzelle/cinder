@@ -904,7 +904,8 @@ int Tokenizer::load_from_gguf(const GgufFile &gguf, std::string *err)
 
 	const bool has_harmony_return = (token_to_id_.find("<|return|>") != token_to_id_.end());
 	const char *extra_eos[] = {
-		"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "<end_of_turn>", "<|return|>",
+		"<|im_end|>",      "<|endoftext|>", "<|eot_id|>",    "<|eot|>",    "<|eom|>",
+		"<|end_of_text|>", "</s>",          "<end_of_turn>", "<|return|>",
 	};
 	for (const char *tok : extra_eos) {
 		auto it = token_to_id_.find(tok);
@@ -1669,6 +1670,26 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 		out += "<|im_end|>\n<|im_start|>assistant\n";
 		return out;
 	}
+	case ArchKind::Llama4: {
+		if (token_to_id_.find("<|header_start|>") != token_to_id_.end() &&
+		    token_to_id_.find("<|header_end|>") != token_to_id_.end() &&
+		    token_to_id_.find("<|eot|>") != token_to_id_.end()) {
+			std::string out =
+				(token_to_id_.find("<|begin_of_text|>") != token_to_id_.end())
+					? "<|begin_of_text|>"
+					: "";
+			if (!system_prompt.empty()) {
+				out += "<|header_start|>system<|header_end|>\n\n";
+				out += system_prompt;
+				out += "<|eot|>";
+			}
+			out += "<|header_start|>user<|header_end|>\n\n";
+			out += user_prompt;
+			out += "<|eot|><|header_start|>assistant<|header_end|>\n\n";
+			return out;
+		}
+		[[fallthrough]];
+	}
 	case ArchKind::Llama: {
 		if (token_to_id_.find("<|begin_of_text|>") != token_to_id_.end() &&
 		    token_to_id_.find("<|start_header_id|>") != token_to_id_.end()) {
@@ -2265,7 +2286,8 @@ int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
 		(token_to_id_.find("<|return|>") != token_to_id_.end() ||
 	         special_tokens_.find("<|return|>") != special_tokens_.end());
 	const char *kCommonEos[] = {
-		"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "<end_of_turn>", "<|return|>",
+		"<|im_end|>",      "<|endoftext|>", "<|eot_id|>",    "<|eot|>",    "<|eom|>",
+		"<|end_of_text|>", "</s>",          "<end_of_turn>", "<|return|>",
 	};
 	for (const char *s : kCommonEos)
 		register_eos_by_str(s);
@@ -2311,6 +2333,7 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 	case ArchKind::Qwen4Exp:
 		return ToolCallFormat::QwenXml;
 	case ArchKind::Llama:
+	case ArchKind::Llama4:
 		return llama3_chat_tokens ? ToolCallFormat::Llama3Json : ToolCallFormat::None;
 	case ArchKind::Inkling2Loop:
 		return ToolCallFormat::Inkling2;
@@ -3037,10 +3060,16 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 			      arch == ArchKind::Qwen4Exp);
 	const bool is_qwen_thinking_arch = (arch == ArchKind::Qwen3 || arch == ArchKind::Qwen35 ||
 					    arch == ArchKind::Qwen35Moe || arch == ArchKind::Qwen4Exp);
-	const bool is_llama3 = (arch == ArchKind::Llama && has_llama3_chat_tokens());
+	const bool has_llama4_tokens =
+		(has_special_token("<|header_start|>") && has_special_token("<|header_end|>") &&
+	         has_special_token("<|eot|>"));
+	const bool is_llama4 = (arch == ArchKind::Llama4 && has_llama4_tokens);
+	const bool is_llama3 =
+		((arch == ArchKind::Llama || (arch == ArchKind::Llama4 && !is_llama4)) &&
+	         has_llama3_chat_tokens());
 	const bool is_phi3 = (arch == ArchKind::Phi3);
 	const bool is_gptoss = (arch == ArchKind::GptOss);
-	const ToolCallFormat fmt = tool_call_format_for(arch, is_llama3);
+	const ToolCallFormat fmt = tool_call_format_for(arch, is_llama3 || is_llama4);
 	const bool has_tools = tools && tools->is_array() && !tools->as_array().empty() &&
 			       fmt != ToolCallFormat::None;
 
@@ -3099,6 +3128,12 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 			usr(role + "\n");
 			emit_content(m);
 			lit("<|im_end|>\n");
+		} else if (is_llama4) {
+			lit("<|header_start|>");
+			usr(role);
+			lit("<|header_end|>\n\n");
+			emit_content(m);
+			lit("<|eot|>");
 		} else if (is_llama3) {
 			lit("<|start_header_id|>");
 			usr(role);
@@ -3172,7 +3207,7 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 		lit("<|im_end|>\n");
 	};
 
-	if (is_llama3)
+	if (is_llama3 || (is_llama4 && has_special_token("<|begin_of_text|>")))
 		lit("<|begin_of_text|>");
 	else if (add_bos_default_ && bos_id_ >= 0)
 		out.push_back(ChatSegment{std::string(), true, bos_id_});
@@ -3273,6 +3308,8 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 			lit("<|im_start|>assistant\n");
 			if (is_qwen_thinking_arch && !enable_thinking)
 				lit("<think>\n\n</think>\n\n");
+		} else if (is_llama4) {
+			lit("<|header_start|>assistant<|header_end|>\n\n");
 		} else if (is_llama3) {
 			lit("<|start_header_id|>assistant<|end_header_id|>\n\n");
 		} else if (is_phi3) {

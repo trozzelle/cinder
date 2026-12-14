@@ -460,6 +460,16 @@ int resolve_moe_weights(const ModelStore &store,
 	if (d_ff_exp == 0u)
 		return -EINVAL;
 
+	/* Fail fast with -ENOTSUP on transposed HF BF16 Llama 4 [E, in, out] expert layout. */
+	if (d_exps->ndims >= 3u && d_ff_exp != cfg.d_model && d_exps->dims[0] == cfg.d_model &&
+	    d_exps->dims[1] == d_ff_exp && d_exps->dims[2] == cfg.n_experts)
+		return -ENOTSUP;
+	if (gu_exps && gu_exps->ndims >= 3u &&
+	    cfg.d_model != 2u * static_cast<uint64_t>(d_ff_exp) &&
+	    gu_exps->dims[0] == 2u * static_cast<uint64_t>(d_ff_exp) &&
+	    gu_exps->dims[1] == cfg.d_model && gu_exps->dims[2] == cfg.n_experts)
+		return -ENOTSUP;
+
 	if (validate_weight_expert(d_exps, d_ff_exp, cfg.d_model, cfg.n_experts) != 0)
 		return -EINVAL;
 
@@ -575,9 +585,12 @@ int resolve_layer_weights(const ModelStore &store,
 	if (experts_only) {
 		if (!cfg.is_moe())
 			return -EINVAL;
-		/* Leading dense layers (first_k_dense_replace) hold no experts for a worker to serve. */
-		if (cfg.uses_mla() && !store.find_tensor(pfx + "ffn_gate_inp.weight") &&
-		    store.find_tensor(pfx + "ffn_gate.weight")) {
+		/* Dense layers (leading or interleaved) hold no experts for a worker to serve. */
+		if ((!cfg.layer_is_moe.empty() && !cfg.is_moe_layer(layer_index)) ||
+		    (!store.find_tensor(pfx + "ffn_gate_inp.weight") &&
+		     (store.find_tensor(pfx + "ffn_gate.weight") ||
+		      store.find_tensor(pfx + "ffn_gate_up.weight") ||
+		      store.find_tensor(pfx + "ffn_down.weight")))) {
 			return 0;
 		}
 		return resolve_moe_weights(store, cfg, pfx, true, exp_start, exp_end,
@@ -1040,9 +1053,13 @@ int resolve_layer_weights(const ModelStore &store,
 	}
 
 	/* FFN: MoE vs Dense SwiGLU */
-	const bool layer_has_moe = cfg.is_moe() &&
-				   (store.find_tensor(pfx + "ffn_gate_inp.weight") != nullptr);
+	const bool layer_has_moe =
+		!cfg.layer_is_moe.empty()
+			? cfg.is_moe_layer(layer_index)
+			: (cfg.is_moe() &&
+	                   (store.find_tensor(pfx + "ffn_gate_inp.weight") != nullptr));
 	if (layer_has_moe) {
+
 		return resolve_moe_weights(store, cfg, pfx, false, exp_start, exp_end,
 					   lw.moe, manifest);
 	}

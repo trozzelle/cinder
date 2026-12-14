@@ -1638,6 +1638,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		out.arch = ArchKind::Phi3;
 	} else if (out.arch_name == "gpt-oss") {
 		out.arch = ArchKind::GptOss;
+	} else if (out.arch_name == "llama4") {
+		out.arch = ArchKind::Llama4;
 	} else {
 		set_err(err, "unsupported general.architecture '" + out.arch_name + "'");
 		return -ENOTSUP;
@@ -2399,8 +2401,101 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 						((l & 1u) == 0u) ? out.sliding_window : 0u;
 			}
 		}
+		if (out.arch == ArchKind::Llama4) {
+			out.swa_is_chunked = true;
+			out.moe_router_sigmoid = true;
+			out.moe_scale_input = true;
+			out.norm_topk_prob = false;
+			out.expert_weights_norm = false;
+			get_bool(p + "expert_weights_norm", out.expert_weights_norm);
+			out.norm_topk_prob = out.expert_weights_norm;
+
+			/* iRoPE: no_rope_layer_step (default 4) or explicit rope.no_rope_layers. */
+			std::vector<uint32_t> nr_arr;
+			if (get_u32_array(p + "rope.no_rope_layers", nr_arr) &&
+			    nr_arr.size() == out.n_layers) {
+				out.layer_use_rope.resize(out.n_layers, 1u);
+				for (uint32_t l = 0u; l < out.n_layers; l++)
+					out.layer_use_rope[l] = (nr_arr[l] != 0u) ? 1u : 0u;
+			} else {
+				uint32_t nr_step = 4u;
+				get_u32(p + "no_rope_layer_step", nr_step);
+				if (nr_step > 0u) {
+					out.layer_use_rope.resize(out.n_layers, 1u);
+					for (uint32_t l = 0u; l < out.n_layers; l++)
+						out.layer_use_rope[l] =
+							(((l + 1u) % nr_step) == 0u) ? 0u : 1u;
+				}
+			}
+
+			/* Chunked local attention applies to RoPE layers; NoPE layers stay full causal. */
+			uint32_t chunk_sz = out.sliding_window;
+			if (!get_u32(p + "attention.chunk_size", chunk_sz) && chunk_sz == 0u)
+				chunk_sz = 8192u;
+			out.sliding_window = chunk_sz;
+			out.layer_sliding_windows.assign(out.n_layers, 0u);
+			for (uint32_t l = 0u; l < out.n_layers; l++)
+				out.layer_sliding_windows[l] =
+					out.layer_uses_rope(l) ? chunk_sz : 0u;
+
+			bool use_qkn = true;
+			if (!get_bool(p + "use_qk_norm", use_qkn))
+				get_bool(p + "attention.use_qk_norm", use_qkn);
+			out.qk_norm_weightless = use_qkn;
+
+			bool use_temp = true;
+			get_bool(p + "attention.use_temperature_tuning", use_temp);
+			float fl_scale = 8192.0f;
+			float a_scale = 0.1f;
+			get_f32(p + "attention.floor_scale", fl_scale);
+			if (!get_f32(p + "attention.temperature_scale", a_scale))
+				get_f32(p + "attention.scale", a_scale);
+			if (!std::isfinite(fl_scale) || fl_scale <= 0.0f ||
+			    !std::isfinite(a_scale) || a_scale < 0.0f) {
+				set_err(err, "invalid Llama 4 attention temperature tuning "
+				             "parameters in GGUF");
+				return -EINVAL;
+			}
+			if (use_temp && a_scale > 0.0f) {
+				out.attn_temp_scale = a_scale;
+				out.attn_temp_floor_scale = fl_scale;
+				out.attn_temp_nope_only = true;
+			}
+
+			if (out.n_experts > 0u) {
+				bool any_router_tensor = false;
+				out.layer_is_moe.assign(out.n_layers, 0u);
+				for (uint32_t l = 0u; l < out.n_layers; l++) {
+					if (find_tensor("blk." + std::to_string(l) +
+					                ".ffn_gate_inp.weight") != nullptr) {
+						out.layer_is_moe[l] = 1u;
+						any_router_tensor = true;
+					}
+				}
+				if (!any_router_tensor) {
+					uint32_t step = 1u;
+					if (get_u32(p + "interleave_moe_layer_step", step)) {
+						if (step == 0u) {
+							set_err(err,
+							        "invalid llama4."
+							        "interleave_moe_layer_step == 0");
+							return -EINVAL;
+						}
+						for (uint32_t l = 0u; l < out.n_layers; l++) {
+							if (((l + 1u) % step) == 0u)
+								out.layer_is_moe[l] = 1u;
+						}
+					} else {
+						for (uint32_t l = first_moe_layer; l < out.n_layers;
+						     l++)
+							out.layer_is_moe[l] = 1u;
+					}
+				}
+			}
+		}
 
 		/* Generalized RoPE scaling (Linear / Llama 3 / YaRN / LongRoPE) */
+
 		std::string rs_type;
 		const bool has_rs_type = get_string(p + "rope.scaling.type", rs_type) &&
 		                         !rs_type.empty() && rs_type != "none";
@@ -2509,12 +2604,36 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 				return -EINVAL;
 			}
 		}
-		float temp_scale = 0.0f;
-		if (get_f32(p + "attention.temperature_scale", temp_scale) && temp_scale != 0.0f) {
-			set_err(err, "position-dependent attention temperature scaling ('" + p +
-			                     "attention.temperature_scale') is not yet supported");
-			return -ENOTSUP;
+		if (out.arch != ArchKind::Llama4) {
+			float temp_scale = 0.0f;
+			if (get_f32(p + "attention.temperature_scale", temp_scale)) {
+				if (!std::isfinite(temp_scale) || temp_scale < 0.0f) {
+					set_err(err,
+					        "invalid '" + p + "attention.temperature_scale'");
+					return -EINVAL;
+				}
+				if (temp_scale > 0.0f) {
+					float fl_scale = 8192.0f;
+					if (!get_f32(p + "attention.floor_scale", fl_scale)) {
+						uint32_t orig_ctx = 0u;
+						if (get_u32(p + "rope.scaling.original_context_"
+						                "length",
+						            orig_ctx) &&
+						    orig_ctx > 0u)
+							fl_scale = static_cast<float>(orig_ctx);
+					}
+					if (!std::isfinite(fl_scale) || fl_scale <= 0.0f) {
+						set_err(err, "invalid attention temperature "
+						             "floor_scale in GGUF");
+						return -EINVAL;
+					}
+					out.attn_temp_scale = temp_scale;
+					out.attn_temp_floor_scale = fl_scale;
+					out.attn_temp_nope_only = false;
+				}
+			}
 		}
+
 		if (out.arch == ArchKind::Gemma) {
 			out.embed_scale = std::sqrt(static_cast<float>(out.d_model));
 			out.ffn_act = FfnActivation::GeGluTanh;
