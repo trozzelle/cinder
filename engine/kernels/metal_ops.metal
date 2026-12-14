@@ -38,6 +38,36 @@ using namespace metal;
 /*    Grid: (n_rows, 1, 1) threadgroups, <= 256 threads per threadgroup       */
 /* -------------------------------------------------------------------------- */
 
+inline float rmsnorm_row_inv(device const float *xr,
+			     uint                dim,
+			     float               eps,
+			     threadgroup float  *tg_sum,
+			     uint                tid,
+			     uint                tg_size,
+			     uint                sg,
+			     uint                lane,
+			     uint                n_sg)
+{
+	float ss = 0.0f;
+	for (uint i = tid; i < dim; i += tg_size) {
+		const float v = xr[i];
+		ss = fma(v, v, ss);
+	}
+	ss = simd_sum(ss);
+	if (lane == 0u)
+		tg_sum[sg] = ss;
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+
+	if (sg == 0u) {
+		float val = (lane < n_sg) ? tg_sum[lane] : 0.0f;
+		val = simd_sum(val);
+		if (lane == 0u)
+			tg_sum[0] = rsqrt(val / float(dim) + eps);
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	return tg_sum[0];
+}
+
 kernel void rmsnorm(device const float    *x   [[buffer(0)]],
 		    device const float    *w   [[buffer(1)]],
 		    device float          *out [[buffer(2)]],
@@ -54,30 +84,31 @@ kernel void rmsnorm(device const float    *x   [[buffer(0)]],
 
 	device const float *xr = x + ulong(p.x_elem_offset) + ulong(tgid) * ulong(p.dim);
 	device float *yr = out + ulong(tgid) * ulong(p.dim);
-
-	float ss = 0.0f;
-	for (uint i = tid; i < p.dim; i += tg_size) {
-		float v = xr[i];
-		ss = fma(v, v, ss);
-	}
-
-	ss = simd_sum(ss);
 	threadgroup float tg_sum[32];
-	if (lane == 0u)
-		tg_sum[sg] = ss;
-	threadgroup_barrier(mem_flags::mem_threadgroup);
-
-	if (sg == 0u) {
-		float val = (lane < n_sg) ? tg_sum[lane] : 0.0f;
-		val = simd_sum(val);
-		if (lane == 0u)
-			tg_sum[0] = rsqrt(val / float(p.dim) + p.eps);
-	}
-	threadgroup_barrier(mem_flags::mem_threadgroup);
-
-	const float inv = tg_sum[0];
+	const float inv = rmsnorm_row_inv(xr, p.dim, p.eps, tg_sum, tid, tg_size, sg, lane, n_sg);
 	for (uint i = tid; i < p.dim; i += tg_size)
 		yr[i] = xr[i] * inv * w[i];
+}
+
+kernel void rmsnorm_unit(device const float    *x   [[buffer(0)]],
+			 device float          *out [[buffer(1)]],
+			 constant RmsNormParams &p  [[buffer(2)]],
+			 uint tgid                  [[threadgroup_position_in_grid]],
+			 uint tid                   [[thread_index_in_threadgroup]],
+			 uint tg_size               [[threads_per_threadgroup]],
+			 uint sg                    [[simdgroup_index_in_threadgroup]],
+			 uint lane                  [[thread_index_in_simdgroup]],
+			 uint n_sg                  [[simdgroups_per_threadgroup]])
+{
+	if (tgid >= p.n_rows)
+		return;
+
+	device const float *xr = x + ulong(p.x_elem_offset) + ulong(tgid) * ulong(p.dim);
+	device float *yr = out + ulong(tgid) * ulong(p.dim);
+	threadgroup float tg_sum[32];
+	const float inv = rmsnorm_row_inv(xr, p.dim, p.eps, tg_sum, tid, tg_size, sg, lane, n_sg);
+	for (uint i = tid; i < p.dim; i += tg_size)
+		yr[i] = xr[i] * inv;
 }
 
 
@@ -219,6 +250,27 @@ kernel void rope_apply_mrope(device float          *vec      [[buffer(0)]],
 	const float x1 = vec[base + idx1];
 	vec[base + idx0] = x0 * c - x1 * s;
 	vec[base + idx1] = x0 * s + x1 * c;
+}
+
+/*
+ * q_attn_temp_scale: position-dependent Q temperature scaling (Llama 4 NoPE / Mistral 3):
+ *   tau(pos) = 1.0 + attn_temp_scale * log1p(floor((pos + attn_temp_pos_offset) / attn_temp_floor_scale))
+ */
+kernel void q_attn_temp_scale(device float             *q         [[buffer(0)]],
+			      constant uint            *positions [[buffer(1)]],
+			      constant QAttnTempParams &p         [[buffer(2)]],
+			      uint gid                            [[thread_position_in_grid]])
+{
+	const uint  row_dim = p.n_heads * p.head_dim;
+	const ulong total   = ulong(p.n_tokens) * ulong(row_dim);
+	if (ulong(gid) >= total || p.attn_temp_scale <= 0.0f || p.attn_temp_floor_scale <= 0.0f)
+		return;
+
+	const uint  t      = gid / row_dim;
+	const uint  pos    = (p.is_batched != 0u) ? positions[t] : (p.pos_base + t);
+	const float bucket = floor((float(pos) + p.attn_temp_pos_offset) / p.attn_temp_floor_scale);
+	const float mult   = 1.0f + p.attn_temp_scale * log(1.0f + bucket);
+	q[gid] *= mult;
 }
 
 /*
@@ -634,6 +686,15 @@ inline void gqa_paged_block_range_accum(device const float   *qh,
 	threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
+inline uint swa_min_key_pos_metal(uint q_pos, uint window, uint is_chunked)
+{
+	if (window == 0u)
+		return 0u;
+	if (is_chunked != 0u)
+		return (q_pos / window) * window;
+	return (q_pos >= window) ? (q_pos + 1u - window) : 0u;
+}
+
 kernel void gqa_attention_paged(device const float      *q            [[buffer(0)]],
 				device const uchar      *k_pool       [[buffer(1)]],
 				device const uchar      *v_pool       [[buffer(2)]],
@@ -669,7 +730,7 @@ kernel void gqa_attention_paged(device const float      *q            [[buffer(0
 	device const float *qh = q + q_base;
 	device const uint  *bt = block_tables + ulong(sid) * ulong(p.max_blocks_per_slot);
 
-	const uint min_pos = (p.sliding_window > 0u && seq_len > p.sliding_window) ? (seq_len - p.sliding_window) : 0u;
+	const uint min_pos = swa_min_key_pos_metal(seq_len - 1u, p.sliding_window, p.swa_is_chunked);
 	const uint b_first = min_pos >> 4;
 
 	threadgroup float tg_m[8];
@@ -759,7 +820,7 @@ kernel void gqa_attention_paged_splitk(device const float      *q            [[b
 	const uint sid     = (p.is_batched != 0u) ? slot_ids[t] : p.slot_id;
 	const uint seq_len = (p.is_batched != 0u) ? (positions[t] + 1u) : (p.pos_base + t + 1u);
 	const uint total_blks     = (seq_len + 15u) >> 4;
-	const uint min_pos        = (p.sliding_window > 0u && seq_len > p.sliding_window) ? (seq_len - p.sliding_window) : 0u;
+	const uint min_pos        = swa_min_key_pos_metal(seq_len - 1u, p.sliding_window, p.swa_is_chunked);
 	const uint b_first        = min_pos >> 4;
 	const uint n_active       = total_blks - b_first;
 	const uint blks_per_split = (n_active + p.n_splits - 1u) / p.n_splits;
@@ -1435,18 +1496,26 @@ kernel void moe_router_topk(device const float       *logits          [[buffer(0
 		return;
 
 	device const float *row = logits + ulong(t) * ulong(p.n_experts);
+	threadgroup uchar  *tg_picked = (threadgroup uchar *)(tg_probs + p.n_experts);
 	threadgroup float tg_red[32];
 	threadgroup float tg_red2[32];
 
-	if (p.softmax_after_topk != 0u) {
+	for (uint e = tid; e < p.n_experts; e += tg_size)
+		tg_picked[e] = 0u;
+
+	const bool raw_topk = (p.softmax_after_topk != 0u) || (p.sigmoid != 0u);
+	if (raw_topk) {
 		for (uint e = tid; e < p.n_experts; e += tg_size)
 			tg_probs[e] = row[e];
 		threadgroup_barrier(mem_flags::mem_threadgroup);
 	} else {
 		/* 1. Parallel max */
 		float lmax = -INFINITY;
-		for (uint e = tid; e < p.n_experts; e += tg_size)
-			lmax = max(lmax, row[e]);
+		for (uint e = tid; e < p.n_experts; e += tg_size) {
+			const float rv = row[e];
+			if (!isnan(rv))
+				lmax = max(lmax, rv);
+		}
 		lmax = simd_max(lmax);
 		if (lane == 0u)
 			tg_red[sg] = lmax;
@@ -1487,7 +1556,7 @@ kernel void moe_router_topk(device const float       *logits          [[buffer(0
 		threadgroup_barrier(mem_flags::mem_threadgroup);
 	}
 
-	/* 3. Deterministic top-K selection (tie-break: smaller expert index) */
+	/* 3. Deterministic top-K selection (tie-break: smaller expert index, -INFINITY/NAN safe) */
 	if (sg == 0u) {
 		const ulong out_base = ulong(t) * ulong(p.top_k);
 		float w_sum = 0.0f;
@@ -1496,8 +1565,15 @@ kernel void moe_router_topk(device const float       *logits          [[buffer(0
 			float best_v = -INFINITY;
 			uint  best_e = 0xFFFFFFFFu;
 			for (uint e = lane; e < p.n_experts; e += 32u) {
+				if (tg_picked[e] != 0u)
+					continue;
 				const float pv = tg_probs[e];
-				if (pv > best_v || (pv == best_v && e < best_e)) {
+				const bool better =
+					(best_e == 0xFFFFFFFFu) ||
+					(!isnan(pv) && (isnan(best_v) || pv > best_v ||
+							(pv == best_v && e < best_e))) ||
+					(isnan(pv) && isnan(best_v) && e < best_e);
+				if (better) {
 					best_v = pv;
 					best_e = e;
 				}
@@ -1506,14 +1582,20 @@ kernel void moe_router_topk(device const float       *logits          [[buffer(0
 			for (ushort delta = 16u; delta > 0u; delta >>= 1) {
 				const float ov = simd_shuffle_down(best_v, delta);
 				const uint  oe = simd_shuffle_down(best_e, delta);
-				if (ov > best_v || (ov == best_v && oe < best_e)) {
+				const bool better =
+					(oe != 0xFFFFFFFFu) &&
+					((best_e == 0xFFFFFFFFu) ||
+					 (!isnan(ov) && (isnan(best_v) || ov > best_v ||
+							 (ov == best_v && oe < best_e))) ||
+					 (isnan(ov) && isnan(best_v) && oe < best_e));
+				if (better) {
 					best_v = ov;
 					best_e = oe;
 				}
 			}
 			if (lane == 0u) {
 				if (best_e < p.n_experts) {
-					tg_probs[best_e] = -INFINITY;
+					tg_picked[best_e] = 1u;
 					expert_ids[out_base + k] = int(best_e);
 					expert_weights[out_base + k] = best_v;
 					w_sum += best_v;
@@ -1526,7 +1608,20 @@ kernel void moe_router_topk(device const float       *logits          [[buffer(0
 		}
 
 		if (lane == 0u) {
-			if (p.softmax_after_topk != 0u) {
+			if (p.sigmoid != 0u) {
+				const uint n_valid = min(p.top_k, p.n_experts);
+				float top_sum = 0.0f;
+				for (uint k = 0u; k < n_valid; k++) {
+					const float ew = sigmoid_f32(expert_weights[out_base + k]);
+					expert_weights[out_base + k] = ew;
+					top_sum += ew;
+				}
+				const float scale = (p.norm_weights != 0u && top_sum > 0.0f)
+						    ? (p.weights_scale / top_sum)
+						    : p.weights_scale;
+				for (uint k = 0u; k < n_valid; k++)
+					expert_weights[out_base + k] *= scale;
+			} else if (p.softmax_after_topk != 0u) {
 				float max_k = -INFINITY;
 				for (uint k = 0u; k < p.top_k; k++)
 					max_k = max(max_k, expert_weights[out_base + k]);
@@ -1810,6 +1905,19 @@ kernel void moe_repeat_x_topk(device const float        *x     [[buffer(0)]],
 		x[ulong(t) * ulong(p.d_model) + ulong(col)];
 }
 
+kernel void moe_scatter_sorted_weights(device const uint  *tok_slot_to_sorted [[buffer(0)]],
+				       device const float *expert_weights     [[buffer(1)]],
+				       device float       *sorted_weights     [[buffer(2)]],
+				       constant uint      &n_slots            [[buffer(3)]],
+				       uint gid                               [[thread_position_in_grid]])
+{
+	if (gid >= n_slots)
+		return;
+	const uint s = tok_slot_to_sorted[gid];
+	if (s != MOE_INVALID_SORTED)
+		sorted_weights[s] = expert_weights[gid];
+}
+
 kernel void moe_set_indirect_gu_args(device const uint *src_indirect [[buffer(0)]],
 				     device uint       *dst_indirect [[buffer(1)]],
 				     constant uint     &cols         [[buffer(2)]],
@@ -1836,27 +1944,29 @@ inline void moe_apply_bias_and_act_row(device const float             *raw_gu,
 				       device const float             *g_bias,
 				       device const float             *u_bias,
 				       device float                   *out_act,
+				       device const float             *row_weights,
 				       constant MoeGptOssSwiGluParams &p,
 				       ulong                           row,
 				       uint                            le,
 				       uint                            col)
 {
 	const ulong act_idx = row * ulong(p.d_ff_exp) + ulong(col);
+	const float in_scale = (p.scale_input != 0u) ? row_weights[row] : 1.0f;
 	float g, u;
 	if (p.is_fused != 0u) {
 		const ulong row_off = row * ulong(2u * p.d_ff_exp);
 		if (p.is_interleaved != 0u) {
 			const ulong gi = 2ul * ulong(col);
-			g = raw_gu[row_off + gi];
-			u = raw_gu[row_off + gi + 1ul];
+			g = raw_gu[row_off + gi] * in_scale;
+			u = raw_gu[row_off + gi + 1ul] * in_scale;
 			if (p.has_gu_bias != 0u) {
 				const ulong b_off = ulong(le) * ulong(2u * p.d_ff_exp);
 				g += gu_bias[b_off + gi];
 				u += gu_bias[b_off + gi + 1ul];
 			}
 		} else {
-			g = raw_gu[row_off + ulong(col)];
-			u = raw_gu[row_off + ulong(p.d_ff_exp) + ulong(col)];
+			g = raw_gu[row_off + ulong(col)] * in_scale;
+			u = raw_gu[row_off + ulong(p.d_ff_exp) + ulong(col)] * in_scale;
 			if (p.has_gu_bias != 0u) {
 				const ulong b_off = ulong(le) * ulong(2u * p.d_ff_exp);
 				g += gu_bias[b_off + ulong(col)];
@@ -1864,8 +1974,8 @@ inline void moe_apply_bias_and_act_row(device const float             *raw_gu,
 			}
 		}
 	} else {
-		g = out_act[act_idx];
-		u = raw_gu[act_idx];
+		g = out_act[act_idx] * in_scale;
+		u = raw_gu[act_idx] * in_scale;
 		if (p.has_g_bias != 0u)
 			g += g_bias[ulong(le) * ulong(p.d_ff_exp) + ulong(col)];
 		if (p.has_u_bias != 0u)
@@ -1883,15 +1993,16 @@ inline void moe_apply_bias_and_act_row(device const float             *raw_gu,
 	}
 }
 
-kernel void moe_gptoss_swiglu_decode(device const float             *raw_gu     [[buffer(0)]],
-				     device const float             *gu_bias    [[buffer(1)]],
-				     device const float             *g_bias     [[buffer(2)]],
-				     device const float             *u_bias     [[buffer(3)]],
-				     device const int               *expert_ids [[buffer(4)]],
-				     device float                   *out_act    [[buffer(5)]],
-				     constant MoeGptOssSwiGluParams &p          [[buffer(6)]],
-				     uint2 tgid                                 [[threadgroup_position_in_grid]],
-				     uint  tid                                  [[thread_index_in_threadgroup]])
+kernel void moe_gptoss_swiglu_decode(device const float             *raw_gu      [[buffer(0)]],
+				     device const float             *gu_bias     [[buffer(1)]],
+				     device const float             *g_bias      [[buffer(2)]],
+				     device const float             *u_bias      [[buffer(3)]],
+				     device const int               *expert_ids  [[buffer(4)]],
+				     device float                   *out_act     [[buffer(5)]],
+				     constant MoeGptOssSwiGluParams &p           [[buffer(6)]],
+				     device const float             *row_weights [[buffer(7)]],
+				     uint2 tgid                                  [[threadgroup_position_in_grid]],
+				     uint  tid                                   [[thread_index_in_threadgroup]])
 {
 	const uint col = tgid.x * 256u + tid;
 	const uint row = tgid.y;
@@ -1901,25 +2012,27 @@ kernel void moe_gptoss_swiglu_decode(device const float             *raw_gu     
 	if (eid < 0 || uint(eid) < p.exp_start || uint(eid) >= p.exp_end)
 		return;
 	const uint le = uint(eid) - p.exp_start;
-	moe_apply_bias_and_act_row(raw_gu, gu_bias, g_bias, u_bias, out_act, p, ulong(row), le, col);
+	moe_apply_bias_and_act_row(raw_gu, gu_bias, g_bias, u_bias, out_act, row_weights, p,
+				   ulong(row), le, col);
 }
 
-kernel void moe_gptoss_swiglu_grouped(device const float             *raw_gu   [[buffer(0)]],
-				      device const float             *gu_bias  [[buffer(1)]],
-				      device const float             *g_bias   [[buffer(2)]],
-				      device const float             *u_bias   [[buffer(3)]],
-				      device const MetalMoeTileDesc  *tile_map [[buffer(4)]],
-				      device float                   *out_act  [[buffer(5)]],
-				      constant MoeGptOssSwiGluParams &p        [[buffer(6)]],
-				      uint2 tgid                               [[threadgroup_position_in_grid]],
-				      uint  tid                                [[thread_index_in_threadgroup]])
+kernel void moe_gptoss_swiglu_grouped(device const float             *raw_gu      [[buffer(0)]],
+				      device const float             *gu_bias     [[buffer(1)]],
+				      device const float             *g_bias      [[buffer(2)]],
+				      device const float             *u_bias      [[buffer(3)]],
+				      device const MetalMoeTileDesc  *tile_map    [[buffer(4)]],
+				      device float                   *out_act     [[buffer(5)]],
+				      constant MoeGptOssSwiGluParams &p           [[buffer(6)]],
+				      device const float             *row_weights [[buffer(7)]],
+				      uint2 tgid                                  [[threadgroup_position_in_grid]],
+				      uint  tid                                   [[thread_index_in_threadgroup]])
 {
 	const uint col = tgid.x * 64u + tid;
 	if (col >= p.d_ff_exp)
 		return;
 	const MetalMoeTileDesc td = tile_map[tgid.y];
 	for (uint m = 0u; m < td.m_len; m++) {
-		moe_apply_bias_and_act_row(raw_gu, gu_bias, g_bias, u_bias, out_act, p,
+		moe_apply_bias_and_act_row(raw_gu, gu_bias, g_bias, u_bias, out_act, row_weights, p,
 					   ulong(td.m_start + m), td.local_exp, col);
 	}
 }
