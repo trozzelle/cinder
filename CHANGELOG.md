@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Phi-3 / Phi-4 Architecture Support (`ArchKind::Phi3`) & LongRoPE:**
+  - Added `ArchKind::Phi3` across GGUF (`phi3`, including `rope_factors_{short,long}.weight`) and all ADR 0002 Safetensors loaders (`phi3`, `phi4`, including fused `qkv_proj` / `gate_up_proj`, `partial_rotary_factor`, `longrope`/`su` scaling, and sentinel `sliding_window >= max_seq_len` clamping), with `<|end|>` EOG stop registration and built-in `<|system|>`/`<|user|>`/`<|assistant|>` chat fallback.
+  - Added `RopeScalingType::LongRope` dynamic short/long factor switching with transactional table refresh and `PrefixCache` regime isolation, plus causal fused QKV (`split_qkv_rows`), fused `2 * d_ff` `gate_up` FFN, and split `ffn_gate_bias` symmetrically across CPU, Metal 3.1/4, and R9700 HIP 7 / CUDA.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added

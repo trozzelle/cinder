@@ -1807,7 +1807,7 @@ bool fp8_planes_valid(GgmlType ggml_type,
 		return false;
 	if (row_bytes[0] != K)
 		return false;
-	if (!plane_dtype_is_float(dtypes[1]))
+	if (!plane_dtype_is_fp8_scale(dtypes[1]))
 		return false;
 
 	const uint64_t s_elem = static_cast<uint64_t>(plane_dtype_bytes(dtypes[1]));

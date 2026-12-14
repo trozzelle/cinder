@@ -187,6 +187,7 @@ static constexpr uint32_t GGML_NVFP4  = 40u;
 static constexpr uint32_t PLANE_F32  = 1u;
 static constexpr uint32_t PLANE_F16  = 2u;
 static constexpr uint32_t PLANE_BF16 = 3u;
+static constexpr uint32_t PLANE_E8M0 = 10u;
 
 static constexpr uint32_t MATMUL_TILE_T = 8u;
 
@@ -343,8 +344,22 @@ __device__ __forceinline__ void write_u16_le(uint8_t *p, uint16_t v)
 }
 
 /*
- * Read element `idx` from a naturally-aligned F16 / BF16 / F32 plane buffer
- * (e.g. MLX Affine per-group scales or biases) and decode directly to FP32.
+ * Exact OCP MX E8M0 biased-127 exponent decoder (matches engine/quant_format.h):
+ *   e == 0        -> 2^-127 (IEEE-754 FP32 subnormal 0x00400000)
+ *   1 <= e <= 254 -> 2^(e - 127) (IEEE-754 FP32 normal e << 23)
+ *   e == 0xFF     -> 0.0f NaN guard (rejected explicitly by validators/loaders)
+ */
+__device__ __forceinline__ float e8m0_to_f32(uint8_t e)
+{
+	if (e == 0xFFu)
+		return 0.0f;
+	const uint32_t bits = (e == 0u) ? 0x00400000u : (static_cast<uint32_t>(e) << 23);
+	return __uint_as_float(bits);
+}
+
+/*
+ * Read element `idx` from a naturally-aligned F16 / BF16 / F32 / E8M0 plane buffer
+ * (e.g. MLX Affine or FP8 per-group scales or biases) and decode directly to FP32.
  */
 __device__ __forceinline__ float read_plane_scalar_f32(const uint8_t *base,
 						       uint32_t       dtype,
@@ -356,6 +371,8 @@ __device__ __forceinline__ float read_plane_scalar_f32(const uint8_t *base,
 		return bf16_bits_to_f32(reinterpret_cast<const uint16_t *>(base)[idx]);
 	if (dtype == PLANE_F32)
 		return reinterpret_cast<const float *>(base)[idx];
+	if (dtype == PLANE_E8M0)
+		return e8m0_to_f32(base[idx]);
 	return 0.0f;
 }
 
