@@ -22,6 +22,7 @@
 #include "http_multipart.h"
 #include "json.h"
 #include "model_fit.h"
+#include "scripted_qwen3_synth.h"
 #include "server.h"
 
 #include <arpa/inet.h>
@@ -38,6 +39,7 @@
 #include <sstream>
 #include <string>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -462,7 +464,8 @@ void test_whisper_model_fit(const fs::path &ckpt_dir)
 	CHECK(fp.arch == ArchKind::Whisper);
 	CHECK(fp.task == ModelTask::SpeechToText);
 	CHECK(fp.total_weight_bytes > 0u);
-	CHECK(fp.recurrent_state_per_slot > 0u);
+	CHECK(fp.recurrent_state_per_slot == 0u);
+	CHECK(fp.runtime_overhead_bytes > 128ull * 1024ull * 1024ull);
 	CHECK(fp.max_model_context == 32u);
 
 	HardwareProfile hw{};
@@ -472,15 +475,20 @@ void test_whisper_model_fit(const fs::path &ckpt_dir)
 	hw.hip_vram_total_bytes = 32ull * kTestGiB;
 	hw.hip_vram_free_bytes = 30ull * kTestGiB;
 
-	/* Single-device placements succeed */
+	/* Single-device placements succeed & footprint stays invariant across max_batch_size */
 	for (FitExecMode m :
 	     {FitExecMode::SingleCpu, FitExecMode::SingleMetal, FitExecMode::SingleHip}) {
 		FitRequest req{};
 		req.mode_explicit = true;
 		req.explicit_mode = m;
-		const FitPlan p = plan_model_fit(fp, hw, req);
-		CHECK(p.fits);
-		CHECK(p.chosen_mode == m);
+		req.max_batch_size = 1u;
+		const FitPlan p1 = plan_model_fit(fp, hw, req);
+		req.max_batch_size = 16u;
+		const FitPlan p16 = plan_model_fit(fp, hw, req);
+		CHECK(p1.fits && p16.fits);
+		CHECK(p1.chosen_mode == m);
+		CHECK(p1.metal_bytes == p16.metal_bytes);
+		CHECK(p1.hip_bytes == p16.hip_bytes);
 	}
 	/* Split / speculative / PD modes rejected cleanly */
 	for (FitExecMode m :
@@ -694,6 +702,97 @@ void test_whisper_server_and_router(const fs::path &ckpt_dir)
 		}
 	}
 
+	/* 6b. Stream=true + srt|vtt|verbose_json -> 400 Bad Request */
+	for (const char *bad_fmt : {"srt", "vtt", "verbose_json"}) {
+		TranscribeCliOptions topts{};
+		topts.model = "whisper-tiny";
+		topts.format = bad_fmt;
+		topts.stream = true;
+		const auto r = post_audio(port, "/v1/audio/transcriptions", topts, wav,
+		                          "test-child-token");
+		CHECK(r.status == 400);
+	}
+
+	/* 6c. Ollama /api/tags, /api/ps, /api/show on Ready Whisper server */
+	{
+		const auto tags =
+			http_request(port, "GET", "/api/tags", "", "", "test-child-token");
+		CHECK(tags.status == 200);
+		JsonValue tj;
+		CHECK(json_parse(tags.body, tj) == 0);
+		REQUIRE(tj.find("models") && tj["models"].is_array() &&
+		        !tj["models"].as_array().empty());
+		const JsonValue &tm0 = tj["models"].as_array()[0];
+		const JsonValue *td0 = tm0.find("details");
+		CHECK(td0 && td0->find("family") && td0->find("family")->as_string() == "whisper");
+
+		const auto ps = http_request(port, "GET", "/api/ps", "", "", "test-child-token");
+		CHECK(ps.status == 200);
+		JsonValue pj;
+		CHECK(json_parse(ps.body, pj) == 0);
+		REQUIRE(pj.find("models") && pj["models"].is_array() &&
+		        !pj["models"].as_array().empty());
+		const JsonValue &pm0 = pj["models"].as_array()[0];
+		const JsonValue *pd0 = pm0.find("details");
+		CHECK(pd0 && pd0->find("family") && pd0->find("family")->as_string() == "whisper");
+		CHECK(pm0.find("context_length") && pm0.find("context_length")->as_int(0) == 32);
+
+		const auto show = http_request(port, "POST", "/api/show", "application/json",
+		                               R"({"model":"whisper-tiny"})", "test-child-token");
+		CHECK(show.status == 200);
+		JsonValue sj;
+		CHECK(json_parse(show.body, sj) == 0);
+		const JsonValue *sd0 = sj.find("details");
+		CHECK(sd0 && sd0->find("family") && sd0->find("family")->as_string() == "whisper");
+		REQUIRE(sj.find("model_info") && sj["model_info"].is_object());
+		const JsonValue &mi = sj["model_info"];
+		CHECK(mi.find("general.architecture") &&
+		      mi.find("general.architecture")->as_string() == "whisper");
+		CHECK(mi.find("whisper.context_length") &&
+		      mi.find("whisper.context_length")->as_int(0) == 32);
+		CHECK(mi.find("whisper.embedding_length") &&
+		      mi.find("whisper.embedding_length")->as_int(0) == 32);
+		CHECK(mi.find("whisper.block_count") &&
+		      mi.find("whisper.block_count")->as_int(0) == 2);
+	}
+
+	/* 6d. cmd_transcribe against live Whisper server (JSON & SSE streaming + invalid URLs) */
+	{
+		TempDir cli_td("cli_live");
+		const fs::path wav_path = cli_td.path / "clip.wav";
+		write_text_file(wav_path, wav);
+
+		const fs::path json_out = cli_td.path / "out.json";
+		const std::string srv_url = "http://127.0.0.1:" + std::to_string(port);
+		CHECK(cmd_transcribe(InstallPaths{}, {wav_path.string(), "--server", srv_url,
+		                                      "--api-key", "test-child-token", "--format",
+		                                      "json", "--output", json_out.string()}) == 0);
+		{
+			std::ifstream ifs(json_out, std::ios::binary);
+			std::string content((std::istreambuf_iterator<char>(ifs)),
+			                    std::istreambuf_iterator<char>());
+			CHECK(content.find("hello world") != std::string::npos);
+		}
+
+		const fs::path sse_out = cli_td.path / "out_stream.txt";
+		CHECK(cmd_transcribe(InstallPaths{}, {wav_path.string(), "--server", srv_url,
+		                                      "--api-key", "test-child-token", "--stream",
+		                                      "--output", sse_out.string()}) == 0);
+		{
+			std::ifstream ifs(sse_out, std::ios::binary);
+			std::string content((std::istreambuf_iterator<char>(ifs)),
+			                    std::istreambuf_iterator<char>());
+			CHECK(content.find("hello world") != std::string::npos);
+		}
+
+		/* CRLF / query / invalid URL rejection */
+		CHECK(cmd_transcribe(InstallPaths{}, {wav_path.string(), "--server",
+		                                      "http://127.0.0.1:18080\r\nX-Inject: 1"}) ==
+		      2);
+		CHECK(cmd_transcribe(InstallPaths{}, {wav_path.string(), "--server",
+		                                      "http://127.0.0.1:18080?q=1"}) == 2);
+	}
+
 	/* 7. Router config (role="stt"|"audio", max_audio_bytes, body cap) + live multipart proxy */
 	{
 		TempDir rtd("router_toml");
@@ -830,40 +929,366 @@ void test_whisper_server_and_router(const fs::path &ckpt_dir)
 	srv.stop();
 }
 
+void test_non_stt_server_guards_and_cap_isolation()
+{
+	EngineOptions eo{};
+	eo.max_audio_bytes = 256u * 1024u * 1024u;
+	CHECK(compute_max_http_body_bytes(eo, false, false) == 64u * 1024u * 1024u);
+	CHECK(compute_max_http_body_bytes(eo, false, true) ==
+	      eo.max_audio_bytes + 8u * 1024u * 1024u);
+
+	TempDir td("non_stt");
+	REQUIRE(scripted_synth::create_scripted_qwen3_dir(td.path, {"o", "k"}, {}));
+	ServerOptions sopts{};
+	sopts.host = "127.0.0.1";
+	sopts.port = 0u;
+	sopts.model_alias = "qwen3-tiny";
+	sopts.engine.model_path = td.path.string();
+	sopts.engine.mode = ExecMode::SingleCpu;
+	sopts.engine.auto_mode = false;
+	sopts.engine.context_len = 512u;
+	sopts.engine.max_tokens = 16u;
+	sopts.engine.max_batch_size = 1u;
+	sopts.engine.max_audio_bytes = 256u * 1024u * 1024u;
+
+	CinderServer srv;
+	std::string err;
+	REQUIRE(srv.start(sopts, &err) == 0);
+	REQUIRE(srv.wait_ready(15000u, &err) == 0);
+	const uint16_t port = srv.bound_port();
+	REQUIRE(port > 0u);
+
+	/* Non-STT server rejects /v1/audio/transcriptions with 400 */
+	{
+		const auto r = http_request(port, "POST", "/v1/audio/transcriptions",
+		                            "application/json", "{}");
+		CHECK(r.status == 400);
+	}
+
+	/* Non-STT server enforces 64 MiB HTTP body cap even when max_audio_bytes is 256 MiB */
+	{
+		const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+		REQUIRE(fd >= 0);
+		sockaddr_in addr{};
+		addr.sin_family = AF_INET;
+		addr.sin_port = htons(port);
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		REQUIRE(::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+		std::ostringstream req;
+		req << "POST /v1/chat/completions HTTP/1.1\r\n"
+		    << "Host: 127.0.0.1:" << port << "\r\n"
+		    << "Content-Type: application/json\r\n"
+		    << "Content-Length: " << (64u * 1024u * 1024u + 1u) << "\r\n"
+		    << "Connection: close\r\n\r\n";
+		const std::string hdr = req.str();
+		CHECK(send_all(fd, hdr.data(), hdr.size()));
+		std::string raw;
+		char buf[4096];
+		for (;;) {
+			const ssize_t r = ::recv(fd, buf, sizeof(buf), 0);
+			if (r < 0 && errno == EINTR)
+				continue;
+			if (r <= 0)
+				break;
+			raw.append(buf, static_cast<size_t>(r));
+		}
+		::close(fd);
+		CHECK(raw.find("413") != std::string::npos);
+	}
+
+	srv.stop();
+}
+
+/* Ephemeral TCP server helper for testing cmd_transcribe edge cases (IPv6, chunked, SSE errors). */
+int start_oneshot_mock_server(bool ipv6, uint16_t &out_port,
+                              std::function<void(int, const std::string &)> handler,
+                              std::thread &out_thread)
+{
+	const int sfd = ::socket(ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+	if (sfd < 0)
+		return -errno;
+	int one = 1;
+	(void)::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	if (ipv6) {
+		sockaddr_in6 addr6{};
+		addr6.sin6_family = AF_INET6;
+		addr6.sin6_addr = in6addr_loopback;
+		addr6.sin6_port = htons(0);
+		if (::bind(sfd, reinterpret_cast<sockaddr *>(&addr6), sizeof(addr6)) != 0 ||
+		    ::listen(sfd, 4) != 0) {
+			const int e = -errno;
+			::close(sfd);
+			return e;
+		}
+		socklen_t len = sizeof(addr6);
+		if (::getsockname(sfd, reinterpret_cast<sockaddr *>(&addr6), &len) != 0) {
+			const int e = -errno;
+			::close(sfd);
+			return e;
+		}
+		out_port = ntohs(addr6.sin6_port);
+	} else {
+		sockaddr_in addr4{};
+		addr4.sin_family = AF_INET;
+		addr4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		addr4.sin_port = htons(0);
+		if (::bind(sfd, reinterpret_cast<sockaddr *>(&addr4), sizeof(addr4)) != 0 ||
+		    ::listen(sfd, 4) != 0) {
+			const int e = -errno;
+			::close(sfd);
+			return e;
+		}
+		socklen_t len = sizeof(addr4);
+		if (::getsockname(sfd, reinterpret_cast<sockaddr *>(&addr4), &len) != 0) {
+			const int e = -errno;
+			::close(sfd);
+			return e;
+		}
+		out_port = ntohs(addr4.sin_port);
+	}
+
+	out_thread = std::thread([sfd, handler = std::move(handler)]() {
+		const int cfd = ::accept(sfd, nullptr, nullptr);
+		::close(sfd);
+		if (cfd < 0)
+			return;
+		struct timeval tv{};
+		tv.tv_sec = 5;
+		(void)::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		std::string req;
+		char buf[4096];
+		while (req.find("\r\n\r\n") == std::string::npos) {
+			const ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
+			if (r <= 0)
+				break;
+			req.append(buf, static_cast<size_t>(r));
+		}
+		handler(cfd, req);
+		::close(cfd);
+	});
+	return 0;
+}
+
+void test_transcribe_remote_edge_cases()
+{
+	TempDir td("cli_edge");
+	const std::string wav = make_wav_pcm16(16000u, 0.25f);
+	const fs::path wav_path = td.path / "clip.wav";
+	write_text_file(wav_path, wav);
+
+	/* 1. IPv6 [::1] Host header formatting + valid chunked trailers */
+	{
+		uint16_t port = 0u;
+		std::string seen_req;
+		std::thread th;
+		const int rc = start_oneshot_mock_server(
+			true, port,
+			[&](int cfd, const std::string &req_hdr) {
+				seen_req = req_hdr;
+				const std::string resp =
+					"HTTP/1.1 200 OK\r\n"
+					"Transfer-Encoding: chunked\r\n"
+					"Connection: close\r\n\r\n"
+					"5;ext=1\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n";
+				(void)send_all(cfd, resp.data(), resp.size());
+			},
+			th);
+		if (rc == 0) {
+			const fs::path out_p = td.path / "ipv6.txt";
+			const std::string url = "http://[::1]:" + std::to_string(port);
+			CHECK(cmd_transcribe(InstallPaths{}, {wav_path.string(), "--server", url,
+			                                      "--output", out_p.string()}) == 0);
+			th.join();
+			const std::string expected_host =
+				"Host: [::1]:" + std::to_string(port) + "\r\n";
+			CHECK(seen_req.find(expected_host) != std::string::npos);
+			std::ifstream ifs(out_p, std::ios::binary);
+			std::string out_s((std::istreambuf_iterator<char>(ifs)),
+			                  std::istreambuf_iterator<char>());
+			CHECK(out_s == "hello\n");
+		}
+	}
+
+	/* 2. Chunked integer overflow / huge chunk size rejection */
+	{
+		uint16_t port = 0u;
+		std::thread th;
+		REQUIRE(start_oneshot_mock_server(
+				false, port,
+				[](int cfd, const std::string &) {
+					const std::string resp =
+						"HTTP/1.1 200 OK\r\n"
+						"Transfer-Encoding: chunked\r\n\r\n"
+						"ffffffffffffffff\r\n";
+					(void)send_all(cfd, resp.data(), resp.size());
+				},
+				th) == 0);
+		const fs::path out_p = td.path / "ovf.txt";
+		const std::string url = "http://127.0.0.1:" + std::to_string(port);
+		CHECK(cmd_transcribe(InstallPaths{}, {wav_path.string(), "--server", url,
+		                                      "--output", out_p.string()}) == 1);
+		th.join();
+	}
+
+	/* 3. Truncated chunked response rejection */
+	{
+		uint16_t port = 0u;
+		std::thread th;
+		REQUIRE(start_oneshot_mock_server(
+				false, port,
+				[](int cfd, const std::string &) {
+					const std::string resp =
+						"HTTP/1.1 200 OK\r\n"
+						"Transfer-Encoding: chunked\r\n\r\n"
+						"5\r\nhello\r\n";
+					(void)send_all(cfd, resp.data(), resp.size());
+				},
+				th) == 0);
+		const fs::path out_p = td.path / "trunc_chunk.txt";
+		const std::string url = "http://127.0.0.1:" + std::to_string(port);
+		CHECK(cmd_transcribe(InstallPaths{}, {wav_path.string(), "--server", url,
+		                                      "--output", out_p.string()}) == 1);
+		th.join();
+	}
+
+	/* 4. Truncated Content-Length response rejection */
+	{
+		uint16_t port = 0u;
+		std::thread th;
+		REQUIRE(start_oneshot_mock_server(
+				false, port,
+				[](int cfd, const std::string &) {
+					const std::string resp = "HTTP/1.1 200 OK\r\n"
+								 "Content-Length: 100\r\n\r\nabc";
+					(void)send_all(cfd, resp.data(), resp.size());
+				},
+				th) == 0);
+		const fs::path out_p = td.path / "trunc_cl.txt";
+		const std::string url = "http://127.0.0.1:" + std::to_string(port);
+		CHECK(cmd_transcribe(InstallPaths{}, {wav_path.string(), "--server", url,
+		                                      "--output", out_p.string()}) == 1);
+		th.join();
+	}
+
+	/* 5. SSE error propagation returns exit code 1 */
+	{
+		uint16_t port = 0u;
+		std::thread th;
+		REQUIRE(start_oneshot_mock_server(
+				false, port,
+				[](int cfd, const std::string &) {
+					const std::string ev1 =
+						"event: transcript.text.delta\n"
+						"data: "
+						"{\"type\":\"transcript.text.delta\",\"delta\":"
+						"\"hi\"}\n\n";
+					const std::string ev2 =
+						"data: "
+						"{\"error\":{\"message\":\"decoder failed\","
+						"\"type\":\"server_error\"}}\n\n";
+					auto mk_chunk = [](const std::string &s) {
+						char hx[32];
+						std::snprintf(hx, sizeof(hx), "%zx\r\n", s.size());
+						return std::string(hx) + s + "\r\n";
+					};
+					const std::string resp =
+						"HTTP/1.1 200 OK\r\n"
+						"Content-Type: text/event-stream; charset=utf-8\r\n"
+						"Transfer-Encoding: chunked\r\n\r\n" +
+						mk_chunk(ev1) + mk_chunk(ev2) + "0\r\n\r\n";
+					(void)send_all(cfd, resp.data(), resp.size());
+				},
+				th) == 0);
+		const fs::path out_p = td.path / "sse_err.txt";
+		const std::string url = "http://127.0.0.1:" + std::to_string(port);
+		CHECK(cmd_transcribe(InstallPaths{}, {wav_path.string(), "--server", url,
+		                                      "--stream", "--output", out_p.string()}) ==
+		      1);
+		th.join();
+	}
+
+	/* 6. Early 413 response while sending body (SO_NOSIGPIPE + read response on EPIPE) */
+	{
+		const std::string big_wav = make_wav_pcm16(16000u, 15.0f);
+		const fs::path big_path = td.path / "big.wav";
+		write_text_file(big_path, big_wav);
+		uint16_t port = 0u;
+		std::thread th;
+		REQUIRE(start_oneshot_mock_server(
+				false, port,
+				[](int cfd, const std::string &) {
+					const std::string resp =
+						"HTTP/1.1 413 Payload Too Large\r\n"
+						"Content-Length: 9\r\n"
+						"Connection: close\r\n\r\ntoo large";
+					(void)send_all(cfd, resp.data(), resp.size());
+				},
+				th) == 0);
+		const fs::path out_p = td.path / "early_413.txt";
+		const std::string url = "http://127.0.0.1:" + std::to_string(port);
+		CHECK(cmd_transcribe(InstallPaths{}, {big_path.string(), "--server", url,
+		                                      "--output", out_p.string()}) == 1);
+		th.join();
+	}
+}
+
 void test_transcribe_cli_and_multipart()
 {
 	TranscribeCliOptions opts{};
 	std::string err;
 	CHECK(parse_transcribe_cli_args({"sample.wav", "--server", "http://127.0.0.1:18080",
 	                                 "--model", "whisper-tiny", "--language", "en", "--format",
-	                                 "srt", "--temperature", "0.2", "--stream", "--output",
-	                                 "out.srt"},
+	                                 "srt", "--temperature", "0.2", "--output", "out.srt"},
 	                                opts, err) == 0);
 	CHECK(opts.audio_path == "sample.wav");
 	CHECK(opts.server_url == "http://127.0.0.1:18080");
 	CHECK(opts.model == "whisper-tiny");
 	CHECK(opts.language == "en");
 	CHECK(opts.format == "srt");
-	CHECK(opts.stream);
+	CHECK(!opts.stream);
 	CHECK(opts.output_path == "out.srt");
 
-	/* Reject missing target / bad format / bad temperature */
+	TranscribeCliOptions stream_opts{};
+	CHECK(parse_transcribe_cli_args(
+		      {"sample.wav", "--server", "http://127.0.0.1:18080", "--stream"}, stream_opts,
+		      err) == 0);
+	CHECK(stream_opts.stream);
+	CHECK(stream_opts.format == "text");
+
+	/* Reject missing target / bad format / bad temperature / --stream incompatibilities / CRLF */
 	TranscribeCliOptions bad{};
 	CHECK(parse_transcribe_cli_args({"sample.wav"}, bad, err) != 0);
 	CHECK(parse_transcribe_cli_args({"sample.wav", "--model", "m", "--format", "xml"}, bad,
 	                                err) != 0);
 	CHECK(parse_transcribe_cli_args({"sample.wav", "--model", "m", "--temperature", "2.0"}, bad,
 	                                err) != 0);
+	CHECK(parse_transcribe_cli_args({"sample.wav", "--model", "m", "--stream"}, bad, err) != 0);
+	for (const char *fmt : {"srt", "vtt", "verbose_json", "json"}) {
+		CHECK(parse_transcribe_cli_args({"sample.wav", "--server", "http://127.0.0.1:18080",
+		                                 "--format", fmt, "--stream"},
+		                                bad, err) != 0);
+	}
+	CHECK(parse_transcribe_cli_args(
+		      {"sample.wav", "--server", "http://127.0.0.1:18080\r\nX-Inject: 1"}, bad,
+		      err) != 0);
+	CHECK(parse_transcribe_cli_args(
+		      {"sample.wav", "--server", "http://[::1]:18080", "--api-key", "bad\r\nkey"},
+		      bad, err) != 0);
+	CHECK(parse_transcribe_cli_args({"sample.wav", "--server", "http://::1:18080"}, bad, err) !=
+	      0);
 
-	/* Binary-safe multipart builder + collision avoidance + filename sanitization */
+	/* Binary-safe multipart builder + collision avoidance across audio & string fields */
+	TranscribeCliOptions col_opts = opts;
+	col_opts.prompt = "----CinderTranscribeBoundary7e9a3c1f_0";
 	std::string tricky_payload("RIFF\x00\x01----CinderTranscribeBoundary7e9a3c1f\r\nDATA\x00",
 	                           50u);
 	std::string ct, body;
-	CHECK(build_multipart_audio_request(opts, "bad\"\r\nX-Inject: 1.wav", tricky_payload, ct,
-	                                    body, &err) == 0);
+	CHECK(build_multipart_audio_request(col_opts, "bad\"\r\nX-Inject: 1.wav", tricky_payload,
+	                                    ct, body, &err) == 0);
 	std::string boundary;
 	CHECK(parse_multipart_content_type(ct, boundary, &err) == 0);
 	CHECK(tricky_payload.find(boundary) == std::string::npos);
+	CHECK(col_opts.prompt.find(boundary) == std::string::npos);
 
 	std::vector<MultipartPart> parts;
 	CHECK(parse_multipart_form_data(body, boundary, parts, &err) == 0);
@@ -892,6 +1317,8 @@ int main()
 
 	test_whisper_model_fit(td.path);
 	test_whisper_server_and_router(td.path);
+	test_non_stt_server_guards_and_cap_isolation();
+	test_transcribe_remote_edge_cases();
 	test_transcribe_cli_and_multipart();
 
 	if (g_fails == 0) {

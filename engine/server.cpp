@@ -46,18 +46,10 @@
 
 namespace cinder {
 
-namespace {
-
-constexpr size_t kMaxHttpHeaderBytes = 64u * 1024u;
-constexpr size_t kMaxHttpBodyBytes = 64u * 1024u * 1024u; /* floor for base64 images / PDFs */
-constexpr uint64_t kMaxRequestDecodedPixels =
-	64ull * 1024ull * 1024ull;          /* summed over a request's images/video frames */
-constexpr size_t kMaxRequestImages   = 32u; /* decoded images + PDF pages per request, all adapters */
-constexpr size_t kMaxRequestVideos = 4u;    /* native video clips per request */
-
 size_t compute_max_http_body_bytes(const EngineOptions &e, bool has_vision, bool has_audio)
 {
-	size_t cap = kMaxHttpBodyBytes;
+	constexpr size_t kFloorBytes = 64u * 1024u * 1024u; /* floor for base64 images / PDFs */
+	size_t cap = kFloorBytes;
 	if (has_vision) {
 		const size_t b64 = (e.max_video_bytes / 3u + 1u) * 4u + 4u * 1024u * 1024u;
 		cap = std::max<size_t>(cap, b64);
@@ -67,6 +59,24 @@ size_t compute_max_http_body_bytes(const EngineOptions &e, bool has_vision, bool
 		cap = std::max<size_t>(cap, audio_cap);
 	}
 	return cap;
+}
+
+namespace {
+
+constexpr size_t kMaxHttpHeaderBytes = 64u * 1024u;
+constexpr uint64_t kMaxRequestDecodedPixels =
+	64ull * 1024ull * 1024ull;          /* summed over a request's images/video frames */
+constexpr size_t kMaxRequestImages   = 32u; /* decoded images + PDF pages per request, all adapters */
+constexpr size_t kMaxRequestVideos = 4u;    /* native video clips per request */
+
+OllamaModelDetails ollama_details(const std::string &model_path, const std::string &arch_name)
+{
+	OllamaModelDetails d;
+	const bool gguf = model_path.size() >= 5u &&
+	                  model_path.compare(model_path.size() - 5u, 5u, ".gguf") == 0;
+	d.format = gguf ? "gguf" : "safetensors";
+	d.family = arch_name;
+	return d;
 }
 
 void set_err(std::string *err, const std::string &msg)
@@ -2723,12 +2733,28 @@ int CinderServer::init_engine_and_scope(std::string *err)
 					return wrc;
 				whisper_engine_ = std::move(weng);
 				resolved_mode_.store(chosen, std::memory_order_release);
+				auto ollama_show = std::make_shared<OllamaShowInfo>();
+				ollama_show->modelfile =
+					"# Modelfile served by cinder\nFROM " + model_alias_ + "\n";
+				ollama_show->details =
+					ollama_details(opts_.engine.model_path, "whisper");
+				ollama_show->model_info["general.architecture"] = "whisper";
+				ollama_show->model_info["whisper.context_length"] =
+					static_cast<int64_t>(wcfg.whisper.max_target_positions);
+				ollama_show->model_info["whisper.embedding_length"] =
+					static_cast<int64_t>(wcfg.whisper.d_model);
+				ollama_show->model_info["whisper.block_count"] =
+					static_cast<int64_t>(wcfg.whisper.encoder_layers +
+					                     wcfg.whisper.decoder_layers);
+				ollama_show->model_info["whisper.attention.head_count"] =
+					static_cast<int64_t>(wcfg.whisper.decoder_attention_heads);
+				ollama_show->capabilities.push_back("audio_transcription");
 				{
 					std::lock_guard<std::mutex> lk(phase_mu_);
 					resolved_fit_reason_ = std::move(fit_reason);
 					resolved_chat_template_source_.clear();
 					resolved_tool_call_parser_.clear();
-					cached_ollama_show_.reset();
+					cached_ollama_show_ = std::move(ollama_show);
 				}
 				{
 					ModelMetadata meta;
@@ -4458,7 +4484,9 @@ void CinderServer::run_rerank_job(const std::shared_ptr<RerankJob> &job)
 }
 
 int CinderServer::enqueue_audio_and_wait(int fd, const std::shared_ptr<AudioJob> &job,
-                                         bool stream_sse, std::string &reject_msg)
+                                         const std::function<bool(const std::string &)> &on_delta,
+                                         const std::function<bool()> &on_keepalive,
+                                         std::string &reject_msg)
 {
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
@@ -4481,11 +4509,6 @@ int CinderServer::enqueue_audio_and_wait(int fd, const std::shared_ptr<AudioJob>
 	}
 	queue_cv_.notify_one();
 
-	if (stream_sse && !start_sse_response(fd)) {
-		job->cancel_flag.store(true, std::memory_order_relaxed);
-		queue_cv_.notify_one();
-	}
-
 	auto last_wire = std::chrono::steady_clock::now();
 	for (;;) {
 		std::deque<std::string> deltas;
@@ -4500,14 +4523,9 @@ int CinderServer::enqueue_audio_and_wait(int fd, const std::shared_ptr<AudioJob>
 			deltas.swap(job->delta_queue);
 			is_done = job->done;
 		}
-		if (stream_sse && !job->cancel_flag.load(std::memory_order_relaxed)) {
+		if (on_delta && !job->cancel_flag.load(std::memory_order_relaxed)) {
 			for (const std::string &d : deltas) {
-				JsonValue ev = JsonValue::make_object();
-				ev["type"] = "transcript.text.delta";
-				ev["delta"] = d;
-				const std::string frame = "event: transcript.text.delta\ndata: " +
-				                          json_stringify(ev) + "\n\n";
-				if (!send_chunk(fd, frame)) {
+				if (!on_delta(d)) {
 					job->cancel_flag.store(true, std::memory_order_relaxed);
 					queue_cv_.notify_one();
 					break;
@@ -4515,14 +4533,14 @@ int CinderServer::enqueue_audio_and_wait(int fd, const std::shared_ptr<AudioJob>
 				last_wire = std::chrono::steady_clock::now();
 			}
 			if (!is_done && opts_.sse_keepalive_ms > 0u && deltas.empty() &&
-			    !job->cancel_flag.load(std::memory_order_relaxed)) {
+			    on_keepalive && !job->cancel_flag.load(std::memory_order_relaxed)) {
 				const auto now = std::chrono::steady_clock::now();
 				const auto elapsed_ms =
 					std::chrono::duration_cast<std::chrono::milliseconds>(
 						now - last_wire)
 						.count();
 				if (elapsed_ms >= static_cast<int64_t>(opts_.sse_keepalive_ms)) {
-					if (!send_chunk(fd, ": keep-alive\n\n")) {
+					if (!on_keepalive()) {
 						job->cancel_flag.store(true,
 						                       std::memory_order_relaxed);
 						queue_cv_.notify_one();
@@ -5299,6 +5317,14 @@ void CinderServer::handle_audio_transcription(
 		                        "' (expected json, text, srt, vtt, or verbose_json)");
 		return;
 	}
+	if (stream && (response_format == "srt" || response_format == "vtt" ||
+	               response_format == "verbose_json")) {
+		send_json_error(fd, 400,
+		                "stream=true is not supported with response_format='" +
+		                        response_format +
+		                        "' (streaming only supports 'json' or 'text')");
+		return;
+	}
 
 	std::string norm_lang;
 	if (!translate && !language.empty()) {
@@ -5336,43 +5362,71 @@ void CinderServer::handle_audio_transcription(
 	job->req.translate = translate;
 	job->req.temperature = temperature;
 
+	SseStream sse{fd, job->cancel_flag};
+	std::function<bool(const std::string &)> on_delta;
+	std::function<bool()> on_keepalive;
+	if (stream) {
+		on_delta = [&](const std::string &d) -> bool {
+			JsonValue ev = JsonValue::make_object();
+			ev["type"] = "transcript.text.delta";
+			ev["delta"] = d;
+			const std::string frame =
+				"event: transcript.text.delta\ndata: " + json_stringify(ev) +
+				"\n\n";
+			return sse.send_raw(frame);
+		};
+		on_keepalive = [&]() -> bool { return sse.send_keepalive_comment(); };
+	}
+
 	std::string reject_msg;
-	if (int rej = enqueue_audio_and_wait(fd, job, stream, reject_msg); rej != 0) {
+	if (int rej = enqueue_audio_and_wait(fd, job, on_delta, on_keepalive, reject_msg);
+	    rej != 0) {
 		send_json_error(fd, rej, !reject_msg.empty() ? reject_msg : "service unavailable",
 		                "service_unavailable");
 		return;
 	}
 
+	if (job->rc != 0) {
+		if (job->cancel_flag.load(std::memory_order_relaxed) || (stream && !sse.ok)) {
+			if (stream)
+				sse.finish_eof();
+			return;
+		}
+		int status = 500;
+		const char *etype = "server_error";
+		std::string msg = job->err;
+		if (job->rc == -ECANCELED || job->rc == -ENODEV) {
+			status = 503;
+			etype = "service_unavailable";
+			if (msg.empty())
+				msg = "request cancelled";
+		} else if (job->rc == -EINVAL) {
+			status = 400;
+			etype = "invalid_request_error";
+			if (msg.empty())
+				msg = "invalid transcription request";
+		} else {
+			if (msg.empty())
+				msg = "transcription failed";
+		}
+		if (stream && sse.started)
+			sse.send_error_and_finish(msg, etype);
+		else
+			send_json_error(fd, status, msg, etype);
+		return;
+	}
+
 	if (stream) {
-		if (job->rc == 0 && !job->cancel_flag.load(std::memory_order_relaxed)) {
+		if (!job->cancel_flag.load(std::memory_order_relaxed) && sse.ok) {
 			JsonValue done = JsonValue::make_object();
 			done["type"] = "transcript.text.done";
 			done["text"] = job->result.text;
 			const std::string frame =
 				"event: transcript.text.done\ndata: " + json_stringify(done) +
 				"\n\n";
-			(void)send_chunk(fd, frame);
+			(void)sse.send_raw(frame);
 		}
-		(void)send_chunk_eof(fd);
-		return;
-	}
-
-	if (job->rc != 0) {
-		if (job->rc == -ECANCELED) {
-			if (!job->cancel_flag.load(std::memory_order_relaxed)) {
-				send_json_error(fd, 503,
-				                job->err.empty() ? "request cancelled" : job->err,
-				                "service_unavailable");
-			}
-		} else if (job->rc == -EINVAL) {
-			send_json_error(fd, 400,
-			                job->err.empty() ? "invalid transcription request"
-			                                 : job->err);
-		} else {
-			send_json_error(fd, 500,
-			                job->err.empty() ? "transcription failed" : job->err,
-			                "server_error");
-		}
+		sse.finish_eof();
 		return;
 	}
 
@@ -6603,16 +6657,6 @@ bool prompt_ends_in_open_think(const Tokenizer &tok, const std::vector<int32_t> 
 	       tail.compare(tail.size() - kOpen.size(), kOpen.size(), kOpen) == 0;
 }
 
-OllamaModelDetails ollama_details(const std::string &model_path, const std::string &arch_name)
-{
-	OllamaModelDetails d;
-	const bool gguf = model_path.size() >= 5u &&
-	                  model_path.compare(model_path.size() - 5u, 5u, ".gguf") == 0;
-	d.format = gguf ? "gguf" : "safetensors";
-	d.family = arch_name;
-	return d;
-}
-
 } /* namespace */
 
 /* An /api/chat or /api/generate request in engine terms; run_ollama_generation prepares, runs and answers it. */
@@ -6644,8 +6688,16 @@ void CinderServer::list_ollama_models(std::vector<OllamaModelEntry> &out, bool r
 	if (::stat(opts_.engine.model_path.c_str(), &st) == 0)
 		mtime_s = static_cast<int64_t>(st.st_mtime);
 	m.modified_at = format_ollama_timestamp(mtime_s * 1000000000);
+	const bool is_audio = audio_capable_.load(std::memory_order_acquire);
 	std::string family;
-	if (resident) {
+	int64_t audio_ctx_len = 0;
+	if (is_audio) {
+		std::lock_guard<std::mutex> mlk(meta_mu_);
+		if (model_meta_.valid) {
+			family = model_meta_.architecture;
+			audio_ctx_len = static_cast<int64_t>(model_meta_.context_length);
+		}
+	} else if (resident) {
 		family = engine_.config().arch_name;
 	} else {
 		std::lock_guard<std::mutex> lk(phase_mu_);
@@ -6658,7 +6710,8 @@ void CinderServer::list_ollama_models(std::vector<OllamaModelEntry> &out, bool r
 			m.size_vram = 0;
 		else
 			m.size_vram = m.size;
-		m.context_length = static_cast<int64_t>(engine_.options().context_len);
+		m.context_length = is_audio ? audio_ctx_len
+		                            : static_cast<int64_t>(engine_.options().context_len);
 	}
 	out.push_back(std::move(m));
 }

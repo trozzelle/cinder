@@ -553,6 +553,19 @@ void set_fit_err(std::string *err, std::string msg)
 /* Allocator slack plus activation scratch of one backend holding a model of `cfg`. */
 uint64_t runtime_overhead_bytes(const ModelConfig &cfg)
 {
+	if (cfg.is_whisper()) {
+		const WhisperConfig &wc = cfg.whisper;
+		const uint64_t cross_kv = 2ull * static_cast<uint64_t>(wc.decoder_layers) *
+		                          static_cast<uint64_t>(wc.max_source_positions) *
+		                          static_cast<uint64_t>(wc.d_model) * sizeof(float);
+		const uint64_t self_kv = 2ull * static_cast<uint64_t>(wc.decoder_layers) *
+		                         static_cast<uint64_t>(wc.max_target_positions) *
+		                         static_cast<uint64_t>(wc.d_model) * sizeof(float);
+		const uint64_t peak_w = std::max<uint64_t>(4ull * wc.d_model, wc.encoder_ffn_dim);
+		const uint64_t scratch = 3ull * static_cast<uint64_t>(wc.max_source_positions) *
+		                         peak_w * sizeof(float);
+		return 128ull * kMiB + cross_kv + self_kv + scratch;
+	}
 	if (cfg.is_bidirectional()) {
 		const uint64_t seq =
 			std::min<uint64_t>(std::max<uint32_t>(cfg.max_seq_len, 512u), 8192u);
@@ -919,16 +932,6 @@ int inspect_model_footprint_store(const ModelStore &store,
 		out.n_layers = wc.encoder_layers + wc.decoder_layers;
 		out.max_model_context =
 			wc.max_target_positions > 0u ? wc.max_target_positions : 448u;
-		const uint64_t cross_kv = 2ull * static_cast<uint64_t>(wc.decoder_layers) *
-		                          static_cast<uint64_t>(wc.max_source_positions) *
-		                          static_cast<uint64_t>(wc.d_model) * sizeof(float);
-		const uint64_t self_kv = 2ull * static_cast<uint64_t>(wc.decoder_layers) *
-		                         static_cast<uint64_t>(wc.max_target_positions) *
-		                         static_cast<uint64_t>(wc.d_model) * sizeof(float);
-		const uint64_t peak_w = std::max<uint64_t>(4ull * wc.d_model, wc.encoder_ffn_dim);
-		const uint64_t scratch = 3ull * static_cast<uint64_t>(wc.max_source_positions) *
-		                         peak_w * sizeof(float);
-		rec_per_slot = cross_kv + self_kv + scratch;
 	}
 	for (uint32_t l = 0u; !cfg.is_bidirectional() && !cfg.is_whisper() && l < cfg.n_layers;
 	     ++l) {

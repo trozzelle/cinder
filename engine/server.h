@@ -84,6 +84,9 @@ struct ServerOptions {
  */
 bool parse_idle_release_duration(std::string_view text, uint32_t &seconds_out);
 
+/* Compute the dynamic HTTP request body limit (64 MiB floor; scales up only for vision/audio). */
+size_t compute_max_http_body_bytes(const EngineOptions &e, bool has_vision, bool has_audio);
+
 class CinderServer {
 public:
 	CinderServer();
@@ -390,7 +393,9 @@ private:
 	int enqueue_rerank_and_wait(int fd, const std::shared_ptr<RerankJob> &job,
 	                            std::string &reject_msg);
 	void run_rerank_job(const std::shared_ptr<RerankJob> &job);
-	int enqueue_audio_and_wait(int fd, const std::shared_ptr<AudioJob> &job, bool stream_sse,
+	int enqueue_audio_and_wait(int fd, const std::shared_ptr<AudioJob> &job,
+	                           const std::function<bool(const std::string &)> &on_delta,
+	                           const std::function<bool()> &on_keepalive,
 	                           std::string &reject_msg);
 	void run_audio_job(const std::shared_ptr<AudioJob> &job);
 	int  run_exclusive_engine_task(std::function<int(DualGpuEngine &, std::string *)> fn,

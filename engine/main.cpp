@@ -606,34 +606,46 @@ int main(int argc, char **argv)
 					ExecMode chosen = opts.mode;
 					if (opts.auto_mode) {
 						ModelFootprint fp{};
-						if (inspect_model_footprint_store(
-							    *wstore, wcfg, opts.kv_type_k,
-							    opts.kv_type_v, fp) == 0) {
-							FitRequest freq{};
-							freq.policy = opts.auto_policy;
-							freq.hip_vram_budget_gb =
-								opts.hip_vram_budget_gb;
-							freq.metal_vram_budget_gb =
-								opts.metal_vram_budget_gb;
-							bool hip_avail = false;
-							uint64_t hip_total = 0u;
-							uint64_t hip_free = 0u;
-							if (fit_request_needs_hip(freq)) {
-								hip_avail = probe_hip_device_vram(
-									opts.hip_lib_path,
-									hip_total, hip_free);
-							}
-							const HardwareProfile hw =
-								detect_host_hardware_profile(
-									hip_avail, hip_total,
-									hip_free, 0u);
-							const FitPlan plan =
-								plan_model_fit(fp, hw, freq);
-							if (plan.fits) {
-								chosen = static_cast<ExecMode>(
-									plan.chosen_mode);
-							}
+						const int frc = inspect_model_footprint_store(
+							*wstore, wcfg, opts.kv_type_k,
+							opts.kv_type_v, fp);
+						if (frc != 0) {
+							std::fprintf(
+								stderr,
+								"Error inspecting Whisper model "
+								"footprint (%d)\n",
+								frc);
+							return 1;
 						}
+						FitRequest freq{};
+						freq.policy = opts.auto_policy;
+						freq.hip_vram_budget_gb = opts.hip_vram_budget_gb;
+						freq.metal_vram_budget_gb =
+							opts.metal_vram_budget_gb;
+						bool hip_avail = false;
+						uint64_t hip_total = 0u;
+						uint64_t hip_free = 0u;
+						if (fit_request_needs_hip(freq)) {
+							hip_avail = probe_hip_device_vram(
+								opts.hip_lib_path, hip_total,
+								hip_free);
+						}
+						const HardwareProfile hw =
+							detect_host_hardware_profile(
+								hip_avail, hip_total, hip_free, 0u);
+						const FitPlan plan = plan_model_fit(fp, hw, freq);
+						if (!plan.fits) {
+							const std::string reason =
+								plan.reason.empty()
+							                ? "Whisper model does not "
+							                  "fit available device "
+							                  "memory"
+							                : plan.reason;
+							std::fprintf(stderr, "Error: %s\n",
+							             reason.c_str());
+							return 1;
+						}
+						chosen = static_cast<ExecMode>(plan.chosen_mode);
 					}
 					std::unique_ptr<WhisperBackend> wb;
 					if (chosen == ExecMode::SingleCpu) {

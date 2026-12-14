@@ -138,7 +138,7 @@ cinder transcribe interview.mp3 --server http://127.0.0.1:18080 --model whisper-
 cinder transcribe lecture.wav --model mlx-community/whisper-large-v3-turbo --translate --format verbose_json
 ```
 
-Key flags: `--model <path|ref>`, `--server <url>`, `--api-key <key>` (or `$CINDER_API_KEY`), `--language <code>`, `--translate`, `--prompt <text>`, `--format <text|json|verbose_json|srt|vtt>`, `--temperature <0.0..1.0>`, `--stream`, `--output <path>`, `--mode <auto|single-metal|single-hip|single-cpu>`, `--max-audio-bytes <N>`, `--max-audio-seconds <N>`, and `--no-pull`.
+Key flags: `--model <path|ref>`, `--server <url>`, `--api-key <key>` (or `$CINDER_API_KEY`), `--language <code>`, `--translate`, `--prompt <text>`, `--format <text|json|verbose_json|srt|vtt>`, `--temperature <0.0..1.0>`, `--stream` (`--server` mode with `--format text`), `--output <path>`, `--mode <auto|single-metal|single-hip|single-cpu>`, `--max-audio-bytes <N>`, `--max-audio-seconds <N>`, and `--no-pull`.
 
 ## Benchmarking (`bench`)
 
