@@ -8,6 +8,7 @@
 #ifndef CINDER_ENGINE_AUDIO_CONFIG_H
 #define CINDER_ENGINE_AUDIO_CONFIG_H
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -94,7 +95,7 @@ struct WhisperConfig {
 			return false;
 		if (max_source_positions == 0u || max_source_positions > 8192u)
 			return false;
-		if (max_target_positions == 0u || max_target_positions > 4096u)
+		if (max_target_positions < 8u || max_target_positions > 4096u)
 			return false;
 		if (d_model == 0u || d_model > 8192u)
 			return false;
@@ -109,9 +110,17 @@ struct WhisperConfig {
 			return false;
 		if (vocab_size == 0u || vocab_size > 1000000u)
 			return false;
-		if (sample_rate == 0u || n_fft == 0u || hop_length == 0u || chunk_length_sec == 0u)
+		if (sample_rate == 0u || n_fft < 2u || (n_fft % 2u) != 0u || hop_length == 0u ||
+		    chunk_length_sec == 0u)
 			return false;
-		if (mel_frames_per_chunk() == 0u)
+		if (!std::isfinite(layer_norm_eps) || layer_norm_eps <= 0.0f)
+			return false;
+		const uint32_t mel_frames = mel_frames_per_chunk();
+		if (mel_frames == 0u)
+			return false;
+		const uint64_t enc_frames =
+			(static_cast<uint64_t>(mel_frames) + 2ull - 3ull) / 2ull + 1ull;
+		if (enc_frames > static_cast<uint64_t>(max_source_positions))
 			return false;
 		return true;
 	}

@@ -236,13 +236,36 @@ std::string whisper_normalize_language(std::string_view raw)
 
 void whisper_resolve_tokenizer_ids(const Tokenizer &tok, WhisperConfig &cfg)
 {
-	if (cfg.decoder_start_token_id < 0)
-		cfg.decoder_start_token_id = find_tok_id(tok, "<|startoftranscript|>");
-	if (cfg.eos_token_id < 0)
-		cfg.eos_token_id = find_tok_id(tok, "<|endoftext|>");
-	if (cfg.bos_token_id < 0)
+	const int32_t tok_sot = find_tok_id(tok, "<|startoftranscript|>");
+	if (tok_sot >= 0 &&
+	    (cfg.decoder_start_token_id < 0 ||
+	     tok.decode_token(cfg.decoder_start_token_id) != "<|startoftranscript|>")) {
+		cfg.decoder_start_token_id = tok_sot;
+	}
+	const int32_t old_eos = cfg.eos_token_id;
+	const int32_t tok_eot = find_tok_id(tok, "<|endoftext|>");
+	if (tok_eot >= 0 &&
+	    (cfg.eos_token_id < 0 || tok.decode_token(cfg.eos_token_id) != "<|endoftext|>")) {
+		cfg.eos_token_id = tok_eot;
+	}
+	const int32_t tok_vocab_i32 =
+		tok.vocab_size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())
+	                ? std::numeric_limits<int32_t>::max()
+	                : static_cast<int32_t>(tok.vocab_size());
+	auto should_sync_eos = [&](int32_t cur) {
+		if (cur < 0)
+			return true;
+		if (tok_vocab_i32 > 0 && cur >= tok_vocab_i32)
+			return true;
+		if (cur == old_eos && cfg.eos_token_id >= 0 && cfg.eos_token_id != old_eos)
+			return true;
+		if (tok_eot >= 0 && cur == 50257 && tok.decode_token(cur) != "<|endoftext|>")
+			return true;
+		return false;
+	};
+	if (should_sync_eos(cfg.bos_token_id))
 		cfg.bos_token_id = cfg.eos_token_id;
-	if (cfg.pad_token_id < 0)
+	if (should_sync_eos(cfg.pad_token_id))
 		cfg.pad_token_id = cfg.eos_token_id;
 	if (cfg.translate_token_id < 0)
 		cfg.translate_token_id = find_tok_id(tok, "<|translate|>");
@@ -295,33 +318,55 @@ void whisper_apply_logit_rules(const WhisperConfig &cfg,
 {
 	const float neg_inf = -std::numeric_limits<float>::infinity();
 	const int32_t V = static_cast<int32_t>(logits.size());
-
-	for (int32_t id : cfg.suppress_tokens) {
+	auto mask_id = [&](int32_t id) {
 		if (id >= 0 && id < V)
 			logits[static_cast<size_t>(id)] = neg_inf;
-	}
+	};
+
+	for (int32_t id : cfg.suppress_tokens)
+		mask_id(id);
 	if (generated_tokens.empty()) {
-		for (int32_t id : cfg.begin_suppress_tokens) {
-			if (id >= 0 && id < V)
-				logits[static_cast<size_t>(id)] = neg_inf;
-		}
+		for (int32_t id : cfg.begin_suppress_tokens)
+			mask_id(id);
 	}
 
-	if (!timestamps_enabled || cfg.timestamp_begin_id < 0 || cfg.timestamp_begin_id >= V)
+	/* Always mask Whisper control/task/language special tokens during generation. */
+	mask_id(cfg.decoder_start_token_id);
+	mask_id(cfg.translate_token_id);
+	mask_id(cfg.transcribe_token_id);
+	mask_id(cfg.startofprev_token_id);
+	mask_id(cfg.startoflm_token_id);
+	mask_id(cfg.no_speech_token_id);
+	mask_id(cfg.no_timestamps_token_id);
+	for (const auto &kv : cfg.lang_to_id)
+		mask_id(kv.second);
+
+	if (cfg.timestamp_begin_id < 0 || cfg.timestamp_begin_id >= V)
 		return;
 
 	const int32_t ts_begin = cfg.timestamp_begin_id;
-	const int32_t ts_end =
-		std::min<int32_t>(V, ts_begin + static_cast<int32_t>(cfg.num_timestamp_tokens));
-	if (cfg.no_timestamps_token_id >= 0 && cfg.no_timestamps_token_id < V)
-		logits[static_cast<size_t>(cfg.no_timestamps_token_id)] = neg_inf;
+	const int64_t ts_end_i64 =
+		static_cast<int64_t>(ts_begin) + static_cast<int64_t>(cfg.num_timestamp_tokens);
+	const int32_t ts_end = static_cast<int32_t>(std::min<int64_t>(V, ts_end_i64));
+
+	/* Mask padded vocabulary rows above the timestamp range. */
+	for (int32_t i = ts_end; i < V; ++i)
+		logits[static_cast<size_t>(i)] = neg_inf;
+
+	if (!timestamps_enabled) {
+		for (int32_t i = ts_begin; i < ts_end; ++i)
+			logits[static_cast<size_t>(i)] = neg_inf;
+		return;
+	}
 
 	/* Step 0: must begin with a timestamp token in [0.00, max_initial_timestamp]. */
 	if (generated_tokens.empty()) {
 		for (int32_t i = 0; i < ts_begin; ++i)
 			logits[static_cast<size_t>(i)] = neg_inf;
-		const int32_t max_init = std::min<int32_t>(
-			ts_end, ts_begin + static_cast<int32_t>(max_initial_timestamp_idx) + 1);
+		const int64_t max_init_i64 = static_cast<int64_t>(ts_begin) +
+		                             static_cast<int64_t>(max_initial_timestamp_idx) + 1;
+		const int32_t max_init =
+			static_cast<int32_t>(std::min<int64_t>(ts_end, max_init_i64));
 		for (int32_t i = max_init; i < V; ++i)
 			logits[static_cast<size_t>(i)] = neg_inf;
 		return;
@@ -438,11 +483,13 @@ int WhisperEngine::transcribe(const float *pcm, size_t n_samples, const WhisperR
 	const size_t chunk_samples = static_cast<size_t>(target_frames) * cfg_.hop_length;
 	const bool use_ts = req.timestamps && (cfg_.timestamp_begin_id >= 0);
 
+	const uint32_t half_tgt = cfg_.max_target_positions / 2u;
+	const size_t max_prev = half_tgt > 16u ? static_cast<size_t>(half_tgt - 16u) : 0u;
+
 	/* Optional initial user prompt tokens for <|startofprev|>. */
 	std::vector<int32_t> prev_tokens;
-	if (!req.prompt.empty() && cfg_.startofprev_token_id >= 0) {
+	if (!req.prompt.empty() && cfg_.startofprev_token_id >= 0 && max_prev > 0u) {
 		prev_tokens = tok_.encode(req.prompt, /*add_bos=*/false, /*parse_special=*/false);
-		const size_t max_prev = std::max<size_t>(1u, cfg_.max_target_positions / 2u - 16u);
 		if (prev_tokens.size() > max_prev)
 			prev_tokens.erase(
 				prev_tokens.begin(),
@@ -571,8 +618,12 @@ int WhisperEngine::transcribe(const float *pcm, size_t n_samples, const WhisperR
 			}
 
 			double sum_logprob = 0.0;
+			size_t scored_tokens = 0u;
 			uint32_t pos = static_cast<uint32_t>(prefix.size());
-			const bool is_single_attempt = (temps.size() == 1u);
+			const bool can_stream_live =
+				(temps.size() == 1u) &&
+				!(use_ts && seek_sample + win_samples < n_samples) &&
+				(cur.no_speech_prob <= 0.6f);
 
 			for (uint32_t step = 0u; step < max_gen; ++step) {
 				whisper_apply_logit_rules(cfg_, cur.tokens, use_ts,
@@ -581,13 +632,14 @@ int WhisperEngine::transcribe(const float *pcm, size_t n_samples, const WhisperR
 				const int32_t next_id =
 					sample_token_and_logprob(logits, temp, rng, lp);
 				out.decode_tokens++;
+				sum_logprob += static_cast<double>(lp);
+				++scored_tokens;
 				if (next_id == cfg_.eos_token_id)
 					break;
 				cur.tokens.push_back(next_id);
-				sum_logprob += static_cast<double>(lp);
 
-				/* Stream token deltas immediately when there's a single attempt (no rollback needed). */
-				if (is_single_attempt && req.on_text_delta &&
+				/* Stream per-token only when single-attempt, non-silent, and no seek tail discard can happen. */
+				if (can_stream_live && req.on_text_delta &&
 				    !is_timestamp_token(cfg_, next_id)) {
 					const std::string piece = tok_.decode_token(next_id);
 					if (!piece.empty() && !req.on_text_delta(piece))
@@ -610,7 +662,8 @@ int WhisperEngine::transcribe(const float *pcm, size_t n_samples, const WhisperR
 			}
 			cur.text = tok_.decode(text_ids);
 			cur.avg_logprob = static_cast<float>(
-				sum_logprob / static_cast<double>(cur.tokens.size() + 1u));
+				sum_logprob /
+				static_cast<double>(std::max<size_t>(scored_tokens, 1u)));
 			cur.compression_ratio = whisper_compression_ratio(cur.text);
 
 			const bool bad_compression = (cur.compression_ratio > 2.4f);
@@ -625,22 +678,44 @@ int WhisperEngine::transcribe(const float *pcm, size_t n_samples, const WhisperR
 		}
 		(void)accepted;
 
-		/* If multi-attempt fallback ran, emit text delta now that the winning attempt is finalized. */
-		if (temps.size() > 1u && req.on_text_delta) {
-			const bool is_silence =
-				(chosen.no_speech_prob > 0.6f && chosen.avg_logprob < -1.0f);
-			if (!is_silence && !chosen.text.empty()) {
-				if (!req.on_text_delta(chosen.text))
-					return -ECANCELED;
-			}
-		}
-
+		const bool did_stream_live = (temps.size() == 1u) &&
+		                             !(use_ts && seek_sample + win_samples < n_samples) &&
+		                             (chosen.no_speech_prob <= 0.6f);
 		const bool silent_chunk =
 			(chosen.no_speech_prob > 0.6f && chosen.avg_logprob < -1.0f);
 		size_t advance_samples = win_samples;
 		const uint32_t seek_frames = static_cast<uint32_t>(seek_sample / cfg_.hop_length);
+		std::vector<int32_t> committed_text_toks;
 
 		if (!silent_chunk && !chosen.tokens.empty()) {
+			auto commit_segment =
+				[&](double seg_start, double seg_end, const std::string &stext,
+				    const std::vector<int32_t> &seg_toks,
+				    const std::vector<int32_t> &seg_text_toks) -> int {
+				if (trim_copy(stext).empty())
+					return 0;
+				WhisperSegment seg;
+				seg.id = next_seg_id++;
+				seg.seek = seek_frames;
+				seg.start_sec = seg_start;
+				seg.end_sec = seg_end;
+				seg.text = stext;
+				seg.tokens = seg_toks;
+				seg.temperature = chosen.temp;
+				seg.avg_logprob = chosen.avg_logprob;
+				seg.compression_ratio = chosen.compression_ratio;
+				seg.no_speech_prob = chosen.no_speech_prob;
+				out.segments.push_back(std::move(seg));
+				out.text += stext;
+				committed_text_toks.insert(committed_text_toks.end(),
+				                           seg_text_toks.begin(),
+				                           seg_text_toks.end());
+				if (!did_stream_live && req.on_text_delta &&
+				    !req.on_text_delta(stext))
+					return -ECANCELED;
+				return 0;
+			};
+
 			if (use_ts) {
 				/* Parse paired timestamp segments [ts_start, text..., ts_end]. */
 				double cur_start = 0.0;
@@ -661,28 +736,13 @@ int WhisperEngine::transcribe(const float *pcm, size_t n_samples, const WhisperR
 							seg_toks.push_back(id);
 							const std::string stext =
 								tok_.decode(seg_text_toks);
-							if (!trim_copy(stext).empty()) {
-								WhisperSegment seg;
-								seg.id = next_seg_id++;
-								seg.seek = seek_frames;
-								seg.start_sec =
-									win_offset_sec + cur_start;
-								seg.end_sec =
-									win_offset_sec +
-									std::max(t, cur_start);
-								seg.text = stext;
-								seg.tokens = seg_toks;
-								seg.temperature = chosen.temp;
-								seg.avg_logprob =
-									chosen.avg_logprob;
-								seg.compression_ratio =
-									chosen.compression_ratio;
-								seg.no_speech_prob =
-									chosen.no_speech_prob;
-								out.segments.push_back(
-									std::move(seg));
-								out.text += stext;
-							}
+							rc = commit_segment(
+								win_offset_sec + cur_start,
+								win_offset_sec +
+									std::max(t, cur_start),
+								stext, seg_toks, seg_text_toks);
+							if (rc != 0)
+								return rc;
 							last_closed_ts = t;
 							has_start = false;
 							seg_toks.clear();
@@ -702,61 +762,48 @@ int WhisperEngine::transcribe(const float *pcm, size_t n_samples, const WhisperR
 				    (seek_sample + win_samples >= n_samples ||
 				     last_closed_ts < 0.0)) {
 					const std::string stext = tok_.decode(seg_text_toks);
-					if (!trim_copy(stext).empty()) {
-						WhisperSegment seg;
-						seg.id = next_seg_id++;
-						seg.seek = seek_frames;
-						seg.start_sec = win_offset_sec +
-						                (has_start ? cur_start : 0.0);
-						seg.end_sec = win_offset_sec + win_dur_sec;
-						seg.text = stext;
-						seg.tokens = seg_toks;
-						seg.temperature = chosen.temp;
-						seg.avg_logprob = chosen.avg_logprob;
-						seg.compression_ratio = chosen.compression_ratio;
-						seg.no_speech_prob = chosen.no_speech_prob;
-						out.segments.push_back(std::move(seg));
-						out.text += stext;
-					}
+					rc = commit_segment(win_offset_sec +
+					                            (has_start ? cur_start : 0.0),
+					                    win_offset_sec + win_dur_sec, stext,
+					                    seg_toks, seg_text_toks);
+					if (rc != 0)
+						return rc;
 				}
-				if (last_closed_ts > 0.0 && seek_sample + win_samples < n_samples) {
+				if (has_start && last_closed_ts > 0.0 &&
+				    seek_sample + win_samples < n_samples) {
 					const size_t ts_samples = static_cast<size_t>(std::llround(
 						last_closed_ts *
 						static_cast<double>(cfg_.sample_rate)));
 					if (ts_samples > 0u && ts_samples < win_samples)
 						advance_samples = ts_samples;
 				}
-			} else if (!trim_copy(chosen.text).empty()) {
-				WhisperSegment seg;
-				seg.id = next_seg_id++;
-				seg.seek = seek_frames;
-				seg.start_sec = win_offset_sec;
-				seg.end_sec = win_offset_sec + win_dur_sec;
-				seg.text = chosen.text;
-				seg.tokens = chosen.tokens;
-				seg.temperature = chosen.temp;
-				seg.avg_logprob = chosen.avg_logprob;
-				seg.compression_ratio = chosen.compression_ratio;
-				seg.no_speech_prob = chosen.no_speech_prob;
-				out.segments.push_back(std::move(seg));
-				out.text += chosen.text;
-			}
-
-			/* Carry decoded text tokens into next window's <|startofprev|> prompt if enabled. */
-			if (req.condition_on_previous_text && cfg_.startofprev_token_id >= 0 &&
-			    chosen.temp < 0.5f) {
+			} else {
+				std::vector<int32_t> text_toks;
+				text_toks.reserve(chosen.tokens.size());
 				for (int32_t id : chosen.tokens) {
 					if (!is_timestamp_token(cfg_, id))
-						prev_tokens.push_back(id);
+						text_toks.push_back(id);
 				}
-				const size_t max_prev =
-					std::max<size_t>(1u, cfg_.max_target_positions / 2u - 16u);
-				if (prev_tokens.size() > max_prev)
-					prev_tokens.erase(
-						prev_tokens.begin(),
-						prev_tokens.begin() +
-							static_cast<ptrdiff_t>(prev_tokens.size() -
-							                       max_prev));
+				rc = commit_segment(win_offset_sec, win_offset_sec + win_dur_sec,
+				                    chosen.text, chosen.tokens, text_toks);
+				if (rc != 0)
+					return rc;
+			}
+		}
+
+		/* Carry only committed segment text tokens into next window's <|startofprev|>;
+		 * reset context when conditioning is disabled or temperature >= 0.5. */
+		if (!req.condition_on_previous_text || cfg_.startofprev_token_id < 0 ||
+		    chosen.temp >= 0.5f || max_prev == 0u) {
+			prev_tokens.clear();
+		} else if (!committed_text_toks.empty()) {
+			prev_tokens.insert(prev_tokens.end(), committed_text_toks.begin(),
+			                   committed_text_toks.end());
+			if (prev_tokens.size() > max_prev) {
+				prev_tokens.erase(prev_tokens.begin(),
+				                  prev_tokens.begin() +
+				                          static_cast<ptrdiff_t>(
+								  prev_tokens.size() - max_prev));
 			}
 		}
 

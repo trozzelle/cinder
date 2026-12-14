@@ -276,10 +276,21 @@ int audio_compute_log_mel(const float *pcm, size_t n_samples, uint32_t sample_ra
 		const float s = pcm[i];
 		padded[pad + i] = std::isfinite(s) ? s : 0.0f;
 	}
-	if (chunk_samples > pad) {
+	if (chunk_samples == 1u) {
 		for (size_t i = 0u; i < pad; ++i) {
-			padded[pad - 1u - i] = padded[pad + 1u + i];
-			padded[pad + chunk_samples + i] = padded[pad + chunk_samples - 2u - i];
+			padded[pad - 1u - i] = padded[pad];
+			padded[pad + 1u + i] = padded[pad];
+		}
+	} else if (chunk_samples >= 2u) {
+		const size_t period = 2u * (chunk_samples - 1u);
+		auto reflect_idx = [chunk_samples, period](size_t dist) -> size_t {
+			const size_t m = dist % period;
+			return (m < chunk_samples) ? m : (period - m);
+		};
+		for (size_t i = 0u; i < pad; ++i) {
+			padded[pad - 1u - i] = padded[pad + reflect_idx(i + 1u)];
+			padded[pad + chunk_samples + i] =
+				padded[pad + reflect_idx(chunk_samples + i)];
 		}
 	}
 

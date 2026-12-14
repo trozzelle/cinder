@@ -667,6 +667,21 @@ void test_whisper_config_and_sidecars()
 	bad = mc.whisper;
 	bad.hop_length = 0u;
 	CHECK(!bad.valid());
+	bad = mc.whisper;
+	bad.layer_norm_eps = 0.0f;
+	CHECK(!bad.valid());
+	bad = mc.whisper;
+	bad.layer_norm_eps = std::numeric_limits<float>::quiet_NaN();
+	CHECK(!bad.valid());
+	bad = mc.whisper;
+	bad.n_fft = 401u;
+	CHECK(!bad.valid());
+	bad = mc.whisper;
+	bad.max_target_positions = 7u;
+	CHECK(!bad.valid());
+	bad = mc.whisper;
+	bad.max_source_positions = 1499u;
+	CHECK(!bad.valid());
 
 	/* Sidecars */
 	TempDir td("sidecars");
@@ -766,6 +781,67 @@ void test_tokenizer_vocab_merges_fallback()
 		CHECK(!enc.empty());
 		const std::string dec = tok.decode({20, 21});
 		CHECK(dec == " hello world");
+	}
+
+	/* merges.txt `#` rule (only leading #version skipped) + added_tokens_decoder special:false priority */
+	{
+		TempDir td("tok_hash_merge");
+		JsonValue vocab = JsonValue::make_object();
+		vocab["#"] = 0;
+		vocab["##"] = 1;
+		vocab["a"] = 2;
+		write_text_file(td.path / "vocab.json", json_stringify(vocab));
+		write_text_file(td.path / "merges.txt", "#version: 0.2\n# #\n");
+
+		JsonValue added = JsonValue::make_object();
+		added["custom_tok"] = 3;
+		added["<|sp|>"] = 4;
+		write_text_file(td.path / "added_tokens.json", json_stringify(added));
+
+		JsonValue tc = JsonValue::make_object();
+		JsonValue atd = JsonValue::make_object();
+		JsonValue entry = JsonValue::make_object();
+		entry["content"] = "custom_tok";
+		entry["special"] = false;
+		atd["3"] = std::move(entry);
+		tc["added_tokens_decoder"] = std::move(atd);
+		write_text_file(td.path / "tokenizer_config.json", json_stringify(tc));
+
+		Tokenizer tok;
+		std::string err;
+		CHECK(tok.load_from_hf_json(td.path.string(), &err) == 0);
+		const std::vector<int32_t> hash_ids =
+			tok.encode("##", /*add_bos=*/false, /*parse_special=*/false);
+		CHECK(hash_ids.size() == 1u && hash_ids[0] == 1);
+		CHECK(!tok.is_control_token(3));
+		CHECK(tok.is_control_token(4));
+		CHECK(tok.decode({3}) == "custom_tok");
+	}
+
+	/* .en-style vocab resolution overriding multilingual defaults on WhisperConfig{} */
+	{
+		TempDir td("tok_en");
+		JsonValue vocab = JsonValue::make_object();
+		vocab["a"] = 0;
+		write_text_file(td.path / "vocab.json", json_stringify(vocab));
+		write_text_file(td.path / "merges.txt", "#version: 0.2\n");
+		JsonValue added = JsonValue::make_object();
+		added["<|endoftext|>"] = 50256;
+		added["<|startoftranscript|>"] = 50257;
+		added["<|en|>"] = 50258;
+		write_text_file(td.path / "added_tokens.json", json_stringify(added));
+
+		Tokenizer tok;
+		std::string err;
+		CHECK(tok.load_from_hf_json(td.path.string(), &err) == 0);
+
+		WhisperConfig en_cfg{};
+		whisper_resolve_tokenizer_ids(tok, en_cfg);
+		CHECK(en_cfg.eos_token_id == 50256);
+		CHECK(en_cfg.decoder_start_token_id == 50257);
+		CHECK(en_cfg.bos_token_id == 50256);
+		CHECK(en_cfg.pad_token_id == 50256);
+		CHECK(en_cfg.lang_to_id.at("en") == 50258);
 	}
 }
 
@@ -873,6 +949,28 @@ void test_slaney_mel_and_log_mel()
 	                            &err) == 0);
 	CHECK(mel.size() == 128u * 3000u);
 	CHECK(std::isfinite(mel[0]));
+
+	/* Modular bounce reflect-padding when chunk_samples < n_fft / 2 (pad = 200) */
+	{
+		std::vector<float> one(1u, 1.0f);
+		std::vector<float> four(4u, 1.0f);
+		std::vector<float> mel_one, mel_four;
+		CHECK(audio_compute_log_mel(one.data(), one.size(), 16000u, 80u, 400u, 1u, 1u,
+		                            mel_one, &err) == 0);
+		CHECK(audio_compute_log_mel(four.data(), four.size(), 16000u, 80u, 400u, 4u, 1u,
+		                            mel_four, &err) == 0);
+		CHECK(mel_one.size() == 80u && mel_four.size() == 80u);
+		for (size_t m = 0u; m < 80u; ++m)
+			CHECK_NEAR(mel_one[m], mel_four[m], 1e-5);
+
+		std::vector<float> tiny_wave = {1.0f, -1.0f, 0.5f, -0.5f};
+		std::vector<float> mel_wave;
+		CHECK(audio_compute_log_mel(tiny_wave.data(), tiny_wave.size(), 16000u, 80u, 400u,
+		                            2u, 2u, mel_wave, &err) == 0);
+		CHECK(mel_wave.size() == 160u);
+		for (float v : mel_wave)
+			CHECK(std::isfinite(v));
+	}
 }
 
 void test_http_multipart_parser()
@@ -937,6 +1035,68 @@ void test_http_multipart_parser()
 	std::string big_hdr = "--B\r\nContent-Disposition: form-data; name=\"a\"\r\nX-Pad: " +
 	                      std::string(17000u, 'A') + "\r\n\r\nx\r\n--B--\r\n";
 	CHECK(parse_multipart_form_data(big_hdr, "B", parts, &err) == -EINVAL);
+
+	/* False boundary prefix matches inside preamble and binary payload */
+	{
+		std::string tricky_bin = "head\r\n--BOUNDxyz\r\nmid\r\n--BOUND--xyz\r\ntail";
+		std::string tricky_body = "preamble\r\n--BOUNDxyz\r\n--BOUND\r\n"
+		                          "Content-Disposition: form-data; flag; name=\"file\"; "
+		                          "filename=\"my\\\"clip.wav\"\r\n\r\n" +
+		                          tricky_bin + "\r\n--BOUND--\r\n";
+		CHECK(parse_multipart_form_data(tricky_body, "BOUND", parts, &err) == 0);
+		CHECK(parts.size() == 1u);
+		if (parts.size() == 1u) {
+			CHECK(parts[0].name == "file");
+			CHECK(parts[0].filename == "my\"clip.wav");
+			CHECK(parts[0].data == tricky_bin);
+		}
+	}
+
+	/* Reject invalid closing boundary line ending */
+	{
+		std::string bad_close =
+			"--BOUND\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n"
+			"--BOUND--xyz\r\n";
+		CHECK(parse_multipart_form_data(bad_close, "BOUND", parts, &err) != 0);
+	}
+
+	/* Reject empty header block (headerless part smuggling) and colon-less header line */
+	{
+		std::string smuggled =
+			"--BOUND\r\n\r\nfake\r\n--BOUND\r\n"
+			"Content-Disposition: form-data; name=\"a\"\r\n\r\nreal\r\n--BOUND--\r\n";
+		CHECK(parse_multipart_form_data(smuggled, "BOUND", parts, &err) != 0);
+
+		std::string colonless =
+			"--BOUND\r\nX-Ok: 1\r\n--BOUND\r\n"
+			"Content-Disposition: form-data; name=\"a\"\r\n\r\nreal\r\n--BOUND--\r\n";
+		CHECK(parse_multipart_form_data(colonless, "BOUND", parts, &err) != 0);
+	}
+
+	/* Header parameter edge cases: bare flag param, unclosed quote, trailing garbage */
+	{
+		std::string b;
+		CHECK(parse_multipart_content_type(
+			      "multipart/form-data; charset=utf-8; flag; boundary=\"goodB\"", b,
+			      &err) == 0 &&
+		      b == "goodB");
+		CHECK(parse_multipart_content_type("multipart/form-data; boundary=\"unclosed", b,
+		                                   &err) != 0);
+		CHECK(parse_multipart_content_type("multipart/form-data; boundary=\"abc\"garbage",
+		                                   b, &err) != 0);
+		CHECK(parse_multipart_content_type("multipart/form-data; boundary=\"a\\\"b\"", b,
+		                                   &err) != 0);
+
+		std::string bad_cd1 =
+			"--B\r\nContent-Disposition: form-data; name=\"a\"; filename=\"unclosed"
+			"\r\n\r\nx\r\n--B--\r\n";
+		CHECK(parse_multipart_form_data(bad_cd1, "B", parts, &err) != 0);
+
+		std::string bad_cd2 =
+			"--B\r\nContent-Disposition: form-data; name=\"a\"garbage\r\n\r\nx\r\n"
+			"--B--\r\n";
+		CHECK(parse_multipart_form_data(bad_cd2, "B", parts, &err) != 0);
+	}
 }
 
 void test_whisper_cpu_hf_and_mlx_checkpoints()
@@ -949,7 +1109,7 @@ void test_whisper_cpu_hf_and_mlx_checkpoints()
 			td.path, mlx_layout,
 			/*n_mels=*/16u, /*d_model=*/32u, /*ffn_dim=*/128u,
 			/*n_heads=*/4u, /*enc_layers=*/2u, /*dec_layers=*/2u,
-			/*max_src_pos=*/16u, /*max_tgt_pos=*/32u, vocab_size);
+			/*max_src_pos=*/1500u, /*max_tgt_pos=*/32u, vocab_size);
 
 		std::unique_ptr<ModelStore> store;
 		std::string err;
@@ -1083,6 +1243,35 @@ void test_whisper_engine_decode_rules_heuristics_and_formats()
 		CHECK(std::isfinite(logits[90]));
 		CHECK(std::isfinite(logits[30])); /* EOT */
 	}
+	{
+		/* Control special tokens, padded vocab rows, !timestamps_enabled, and UINT32_MAX max_initial_timestamp_idx */
+		WhisperConfig lcfg = wcfg;
+		lcfg.startoflm_token_id = 29;
+		const uint32_t V_pad = V + 8u;
+		std::vector<float> logits(V_pad, 0.0f);
+		whisper_apply_logit_rules(lcfg, {40, 20}, /*timestamps_enabled=*/true, 50u, logits);
+		for (int32_t ctrl : {29, 31, 32, 33, 34, 35, 36, 37, 38, 39})
+			CHECK(std::isinf(logits[static_cast<size_t>(ctrl)]) &&
+			      logits[static_cast<size_t>(ctrl)] < 0.0f);
+		for (uint32_t i = V; i < V_pad; ++i)
+			CHECK(std::isinf(logits[i]) && logits[i] < 0.0f);
+
+		logits.assign(V_pad, 0.0f);
+		whisper_apply_logit_rules(lcfg, {}, /*timestamps_enabled=*/false, 50u, logits);
+		for (int32_t ctrl : {29, 31, 32, 33, 34, 35, 36, 37, 38, 39})
+			CHECK(std::isinf(logits[static_cast<size_t>(ctrl)]) &&
+			      logits[static_cast<size_t>(ctrl)] < 0.0f);
+		for (uint32_t i = 40u; i < V_pad; ++i)
+			CHECK(std::isinf(logits[i]) && logits[i] < 0.0f);
+		CHECK(std::isfinite(logits[20]));
+
+		logits.assign(V_pad, 0.0f);
+		whisper_apply_logit_rules(lcfg, {}, /*timestamps_enabled=*/true, UINT32_MAX,
+		                          logits);
+		CHECK(std::isfinite(logits[40]));
+		CHECK(std::isfinite(logits[V - 1u]));
+		CHECK(std::isinf(logits[V]) && logits[V] < 0.0f);
+	}
 
 	/* End-to-end WhisperEngine: auto language, prompt conditioning, temperature fallback, long-form 45s audio */
 	auto scripted = std::make_unique<ScriptedWhisperBackend>();
@@ -1178,6 +1367,175 @@ void test_whisper_engine_decode_rules_heuristics_and_formats()
 	cancel_opt.on_text_delta = [&](std::string_view) { return false; };
 	WhisperResult cancel_res{};
 	CHECK(eng.transcribe(pcm45.data(), 16000u, cancel_opt, cancel_res, &err) == -ECANCELED);
+
+	/* Clean single-timestamp ending in Window 0 advances full 30.0s (no seek back to 5.0s) */
+	{
+		auto sb = std::make_unique<ScriptedWhisperBackend>();
+		sb->vocab_size_ = V;
+		ScriptedWhisperBackend::WindowScript sw0;
+		sw0.attempts.push_back({40, 20, 40 + 250, 30}); /* <|0.00|> hello <|5.00|> EOT */
+		ScriptedWhisperBackend::WindowScript sw1;
+		sw1.attempts.push_back({40, 21, 40 + 100, 30}); /* <|0.00|> world <|2.00|> EOT */
+		sb->scripts = {sw0, sw1};
+
+		WhisperEngine e2;
+		CHECK(e2.init(std::move(sb), wcfg, tok, &err) == 0);
+		WhisperRequest r2{};
+		r2.language = "en";
+		r2.temperature_fallback = false;
+		WhisperResult out2{};
+		CHECK(e2.transcribe(pcm45.data(), pcm45.size(), r2, out2, &err) == 0);
+		CHECK(out2.segments.size() == 2u);
+		if (out2.segments.size() == 2u) {
+			CHECK_NEAR(out2.segments[0].start_sec, 0.0, 1e-3);
+			CHECK_NEAR(out2.segments[0].end_sec, 5.0, 1e-3);
+			CHECK_NEAR(out2.segments[1].start_sec, 30.0, 1e-3);
+			CHECK_NEAR(out2.segments[1].end_sec, 32.0, 1e-3);
+			CHECK(out2.segments[1].seek == 3000u);
+		}
+	}
+
+	/* Unclosed trailing segment on seek: neither leaked to prev_tokens nor duplicated in on_text_delta */
+	{
+		auto sb = std::make_unique<ScriptedWhisperBackend>();
+		sb->vocab_size_ = V;
+		ScriptedWhisperBackend::WindowScript sw0;
+		/* Window 0 commits [0.00..25.00] " hello" and leaves unclosed <|25.00|> " world" */
+		sw0.attempts.push_back({40, 20, 40 + 1250, 40 + 1250, 21, 30});
+		ScriptedWhisperBackend::WindowScript sw1;
+		/* Window 1 starts at 25.0s and commits " world" */
+		sw1.attempts.push_back({40, 21, 40 + 250, 30});
+		sb->scripts = {sw0, sw1};
+		ScriptedWhisperBackend *raw_sb = sb.get();
+
+		WhisperEngine e3;
+		CHECK(e3.init(std::move(sb), wcfg, tok, &err) == 0);
+		std::string deltas;
+		WhisperRequest r3{};
+		r3.language = "en";
+		r3.temperature_fallback = false;
+		r3.on_text_delta = [&](std::string_view d) {
+			deltas.append(d.data(), d.size());
+			return true;
+		};
+		WhisperResult out3{};
+		CHECK(e3.transcribe(pcm45.data(), pcm45.size(), r3, out3, &err) == 0);
+		CHECK(out3.text == "hello world");
+		CHECK(deltas == " hello world");
+		CHECK(raw_sb->recorded_prompts.size() == 2u);
+		if (raw_sb->recorded_prompts.size() == 2u) {
+			const auto &p1 = raw_sb->recorded_prompts[1];
+			CHECK(p1[0] == 37); /* <|startofprev|> */
+			CHECK(std::find(p1.begin(), p1.end(), 20) != p1.end());
+			CHECK(std::find(p1.begin(), p1.end(), 21) == p1.end());
+		}
+	}
+
+	/* chosen.temp >= 0.5f clears prev_tokens; small max_target_positions < 32 avoids underflow */
+	{
+		auto sb = std::make_unique<ScriptedWhisperBackend>();
+		sb->vocab_size_ = V;
+		/* Window 0 (0..30s): succeeds at temp=0.0 -> puts token 20 in prev_tokens */
+		ScriptedWhisperBackend::WindowScript sw0;
+		sw0.attempts.push_back({40, 20, 40 + 1250, 40 + 1250, 30});
+		/* Window 1 (25..55s): temp 0.0, 0.2, 0.4 repeat token 20 -> fallback to temp=0.6 */
+		ScriptedWhisperBackend::WindowScript sw1;
+		sw1.attempts.push_back(bad_rep);
+		sw1.attempts.push_back(bad_rep);
+		sw1.attempts.push_back(bad_rep);
+		sw1.attempts.push_back({40, 21, 40 + 1250, 40 + 1250, 30});
+		/* Window 2 (50..70s): should NOT have <|startofprev|> because Window 1 used temp=0.6 >= 0.5 */
+		ScriptedWhisperBackend::WindowScript sw2;
+		sw2.attempts.push_back({40, 22, 40 + 100, 30});
+		sb->scripts = {sw0, sw1, sw2};
+		ScriptedWhisperBackend *raw_sb = sb.get();
+
+		WhisperEngine e4;
+		CHECK(e4.init(std::move(sb), wcfg, tok, &err) == 0);
+		std::vector<float> pcm70(70u * 16000u, 0.001f);
+		WhisperRequest r4{};
+		r4.language = "en";
+		WhisperResult out4{};
+		CHECK(e4.transcribe(pcm70.data(), pcm70.size(), r4, out4, &err) == 0);
+		CHECK(raw_sb->recorded_prompts.size() == 6u);
+		if (raw_sb->recorded_prompts.size() == 6u) {
+			CHECK(raw_sb->recorded_prompts[1][0] == 37);
+			CHECK(raw_sb->recorded_prompts.back()[0] == 31); /* no <|startofprev|> */
+		}
+
+		/* Small max_target_positions < 32 with prompt (half <= 16 -> max_prev == 0, no underflow) */
+		WhisperConfig small_tgt = wcfg;
+		small_tgt.max_target_positions = 16u;
+		auto sb_small = std::make_unique<ScriptedWhisperBackend>();
+		sb_small->vocab_size_ = V;
+		sb_small->scripts = {sw2};
+		WhisperEngine e5;
+		CHECK(e5.init(std::move(sb_small), small_tgt, tok, &err) == 0);
+		WhisperRequest r5{};
+		r5.language = "en";
+		r5.prompt = "Hello";
+		r5.temperature_fallback = false;
+		WhisperResult out5{};
+		CHECK(e5.transcribe(pcm45.data(), 16000u, r5, out5, &err) == 0);
+	}
+
+	/* EOS logprob is included in avg_logprob */
+	{
+		class EosLogprobBackend final : public WhisperBackend
+		{
+		public:
+			uint32_t V_ = 0u;
+			int step_ = 0;
+			const char *name() const override
+			{
+				return "eos-lp";
+			}
+			int init(const ModelStore &, const WhisperConfig &cfg,
+			         std::string *) override
+			{
+				V_ = cfg.vocab_size;
+				return 0;
+			}
+			int encode_mel(const float *, uint32_t, uint32_t, std::string *) override
+			{
+				return 0;
+			}
+			void reset_decoder_kv() override
+			{
+				step_ = 0;
+			}
+			int decode_tokens(const int32_t *, uint32_t, uint32_t,
+			                  std::vector<float> &logits_out, std::string *) override
+			{
+				logits_out.assign(V_, -40.0f);
+				if (step_ == 0) {
+					logits_out[40] = 12.0f; /* <|0.00|> */
+				} else if (step_ == 1) {
+					logits_out[20] = 12.0f; /* " hello" */
+				} else {
+					/* At EOS step: EOS=1.0, competitor=0.0 -> logprob = -log(1 + e^-1) = -0.3132617 */
+					logits_out[30] = 1.0f;
+					logits_out[21] = 0.0f;
+				}
+				step_++;
+				return 0;
+			}
+		};
+		auto eb = std::make_unique<EosLogprobBackend>();
+		eb->V_ = V;
+		WhisperEngine e6;
+		CHECK(e6.init(std::move(eb), wcfg, tok, &err) == 0);
+		WhisperRequest r6{};
+		r6.language = "en";
+		r6.temperature_fallback = false;
+		WhisperResult out6{};
+		CHECK(e6.transcribe(pcm45.data(), 16000u, r6, out6, &err) == 0);
+		CHECK(out6.segments.size() == 1u);
+		if (out6.segments.size() == 1u) {
+			const double expected_avg = -std::log1p(std::exp(-1.0)) / 3.0;
+			CHECK_NEAR(out6.segments[0].avg_logprob, expected_avg, 1e-4);
+		}
+	}
 }
 
 } /* namespace */

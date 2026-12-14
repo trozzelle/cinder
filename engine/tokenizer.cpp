@@ -1840,36 +1840,23 @@ int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
 		if (read_text_file(join_path(dir_path, "merges.txt"), merges_raw)) {
 			std::istringstream mss(merges_raw);
 			std::string mline;
+			bool seen_non_empty = false;
 			while (std::getline(mss, mline)) {
 				if (!mline.empty() && mline.back() == '\r')
 					mline.pop_back();
-				if (mline.empty() || mline[0] == '#')
+				if (mline.empty())
 					continue;
+				if (!seen_non_empty) {
+					seen_non_empty = true;
+					if (mline.rfind("#version", 0u) == 0u)
+						continue;
+				}
 				if (mline.find(' ') != std::string::npos)
 					merges_arr.push_back(JsonValue(mline));
 			}
 		}
 		JsonValue added_arr = JsonValue::make_array();
 		std::unordered_map<int64_t, bool> seen_added;
-		std::string added_raw;
-		if (read_text_file(join_path(dir_path, "added_tokens.json"), added_raw)) {
-			JsonValue aobj;
-			if (json_parse(added_raw, aobj, nullptr) == 0 && aobj.is_object()) {
-				for (const auto &kv : aobj.as_object()) {
-					if (!kv.second.is_number())
-						continue;
-					const int64_t id = kv.second.as_int(-1);
-					if (id < 0)
-						continue;
-					JsonValue e = JsonValue::make_object();
-					e["id"] = id;
-					e["content"] = kv.first;
-					e["special"] = true;
-					added_arr.push_back(std::move(e));
-					seen_added[id] = true;
-				}
-			}
-		}
 		std::string tc_raw;
 		if (read_text_file(join_path(dir_path, "tokenizer_config.json"), tc_raw)) {
 			JsonValue tcobj;
@@ -1897,6 +1884,25 @@ int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
 						added_arr.push_back(std::move(e));
 						seen_added[id] = true;
 					}
+				}
+			}
+		}
+		std::string added_raw;
+		if (read_text_file(join_path(dir_path, "added_tokens.json"), added_raw)) {
+			JsonValue aobj;
+			if (json_parse(added_raw, aobj, nullptr) == 0 && aobj.is_object()) {
+				for (const auto &kv : aobj.as_object()) {
+					if (!kv.second.is_number())
+						continue;
+					const int64_t id = kv.second.as_int(-1);
+					if (id < 0 || seen_added.count(id))
+						continue;
+					JsonValue e = JsonValue::make_object();
+					e["id"] = id;
+					e["content"] = kv.first;
+					e["special"] = true;
+					added_arr.push_back(std::move(e));
+					seen_added[id] = true;
 				}
 			}
 		}
