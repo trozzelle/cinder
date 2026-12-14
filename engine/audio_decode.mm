@@ -536,14 +536,13 @@ int decode_avfoundation_url(NSURL *url, const AudioDecodeOptions &opt, uint64_t 
 		TrackLoadResult *track_ptr = &track_res;
 		dispatch_semaphore_t track_block_sem = track_sem.s;
 		dispatch_retain(track_block_sem);
-		[asset.p loadTracksWithMediaType:AVMediaTypeAudio
-			       completionHandler:^(NSArray<AVAssetTrack *> *loaded,
-			                           NSError *load_err) {
-				 track_ptr->tracks = loaded ? [loaded retain] : nil;
-				 track_ptr->error = load_err ? [load_err retain] : nil;
-				 dispatch_semaphore_signal(track_block_sem);
-				 dispatch_release(track_block_sem);
-			       }];
+		auto load_handler = ^(NSArray<AVAssetTrack *> *loaded, NSError *load_err) {
+		  track_ptr->tracks = loaded ? [loaded retain] : nil;
+		  track_ptr->error = load_err ? [load_err retain] : nil;
+		  dispatch_semaphore_signal(track_block_sem);
+		  dispatch_release(track_block_sem);
+		};
+		[asset.p loadTracksWithMediaType:AVMediaTypeAudio completionHandler:load_handler];
 
 		const int64_t track_timeout_ns = 30ll * 1000000000ll;
 		if (dispatch_semaphore_wait(
@@ -585,10 +584,11 @@ int decode_avfoundation_url(NSURL *url, const AudioDecodeOptions &opt, uint64_t 
 		ObjCPtr<AVAssetReader *> reader([[AVAssetReader alloc] initWithAsset:asset.p
 									       error:&reader_err]);
 		if (!reader.p) {
-			const std::string msg =
-				reader_err ? (std::string("failed to create AVAssetReader: ") +
-				              [[reader_err localizedDescription] UTF8String])
-				           : std::string("failed to create AVAssetReader");
+			std::string msg = "failed to create AVAssetReader";
+			if (reader_err) {
+				msg += ": ";
+				msg += [[reader_err localizedDescription] UTF8String];
+			}
 			return fail(err, msg.c_str(), -EINVAL);
 		}
 
@@ -613,10 +613,11 @@ int decode_avfoundation_url(NSURL *url, const AudioDecodeOptions &opt, uint64_t 
 
 		if (![reader.p startReading]) {
 			NSError *st_err = [reader.p error];
-			const std::string msg =
-				st_err ? (std::string("AVAssetReader failed to start: ") +
-				          [[st_err localizedDescription] UTF8String])
-				       : std::string("AVAssetReader failed to start");
+			std::string msg = "AVAssetReader failed to start";
+			if (st_err) {
+				msg += ": ";
+				msg += [[st_err localizedDescription] UTF8String];
+			}
 			return fail(err, msg.c_str(), -EINVAL);
 		}
 
@@ -645,10 +646,11 @@ int decode_avfoundation_url(NSURL *url, const AudioDecodeOptions &opt, uint64_t 
 
 		if ([reader.p status] != AVAssetReaderStatusCompleted) {
 			NSError *rd_err = [reader.p error];
-			const std::string msg =
-				rd_err ? (std::string("AVAssetReader failed: ") +
-				          [[rd_err localizedDescription] UTF8String])
-				       : std::string("AVAssetReader did not complete");
+			std::string msg = "AVAssetReader did not complete";
+			if (rd_err) {
+				msg = "AVAssetReader failed: ";
+				msg += [[rd_err localizedDescription] UTF8String];
+			}
 			out = DecodedAudio{};
 			return fail(err, msg.c_str(), -EINVAL);
 		}
@@ -762,7 +764,8 @@ int audio_decode_file(const std::string &path, const AudioDecodeOptions &opt, De
 		return fail(err, "cannot open audio file", -e);
 	}
 
-	struct stat st{};
+	struct stat st;
+	std::memset(&st, 0, sizeof(st));
 	if (::fstat(fg.fd, &st) != 0) {
 		const int e = errno ? errno : EIO;
 		return fail(err, "cannot stat audio file", -e);
