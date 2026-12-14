@@ -157,7 +157,7 @@ struct QAttnTempParams {
 	float attn_temp_scale;
 	float attn_temp_floor_scale;
 	cinder_u32 is_batched;
-	cinder_u32 pad0;
+	float attn_temp_pos_offset;
 };
 
 struct Conv1dParams {

@@ -254,7 +254,7 @@ kernel void rope_apply_mrope(device float          *vec      [[buffer(0)]],
 
 /*
  * q_attn_temp_scale: position-dependent Q temperature scaling (Llama 4 NoPE / Mistral 3):
- *   tau(pos) = 1.0 + attn_temp_scale * log1p(floor((pos + 1.0) / attn_temp_floor_scale))
+ *   tau(pos) = 1.0 + attn_temp_scale * log1p(floor((pos + attn_temp_pos_offset) / attn_temp_floor_scale))
  */
 kernel void q_attn_temp_scale(device float             *q         [[buffer(0)]],
 			      constant uint            *positions [[buffer(1)]],
@@ -268,7 +268,7 @@ kernel void q_attn_temp_scale(device float             *q         [[buffer(0)]],
 
 	const uint  t      = gid / row_dim;
 	const uint  pos    = (p.is_batched != 0u) ? positions[t] : (p.pos_base + t);
-	const float bucket = floor((float(pos) + 1.0f) / p.attn_temp_floor_scale);
+	const float bucket = floor((float(pos) + p.attn_temp_pos_offset) / p.attn_temp_floor_scale);
 	const float mult   = 1.0f + p.attn_temp_scale * log(1.0f + bucket);
 	q[gid] *= mult;
 }
@@ -1951,21 +1951,22 @@ inline void moe_apply_bias_and_act_row(device const float             *raw_gu,
 				       uint                            col)
 {
 	const ulong act_idx = row * ulong(p.d_ff_exp) + ulong(col);
+	const float in_scale = (p.scale_input != 0u) ? row_weights[row] : 1.0f;
 	float g, u;
 	if (p.is_fused != 0u) {
 		const ulong row_off = row * ulong(2u * p.d_ff_exp);
 		if (p.is_interleaved != 0u) {
 			const ulong gi = 2ul * ulong(col);
-			g = raw_gu[row_off + gi];
-			u = raw_gu[row_off + gi + 1ul];
+			g = raw_gu[row_off + gi] * in_scale;
+			u = raw_gu[row_off + gi + 1ul] * in_scale;
 			if (p.has_gu_bias != 0u) {
 				const ulong b_off = ulong(le) * ulong(2u * p.d_ff_exp);
 				g += gu_bias[b_off + gi];
 				u += gu_bias[b_off + gi + 1ul];
 			}
 		} else {
-			g = raw_gu[row_off + ulong(col)];
-			u = raw_gu[row_off + ulong(p.d_ff_exp) + ulong(col)];
+			g = raw_gu[row_off + ulong(col)] * in_scale;
+			u = raw_gu[row_off + ulong(p.d_ff_exp) + ulong(col)] * in_scale;
 			if (p.has_gu_bias != 0u) {
 				const ulong b_off = ulong(le) * ulong(2u * p.d_ff_exp);
 				g += gu_bias[b_off + ulong(col)];
@@ -1973,18 +1974,12 @@ inline void moe_apply_bias_and_act_row(device const float             *raw_gu,
 			}
 		}
 	} else {
-		g = out_act[act_idx];
-		u = raw_gu[act_idx];
+		g = out_act[act_idx] * in_scale;
+		u = raw_gu[act_idx] * in_scale;
 		if (p.has_g_bias != 0u)
 			g += g_bias[ulong(le) * ulong(p.d_ff_exp) + ulong(col)];
 		if (p.has_u_bias != 0u)
 			u += u_bias[ulong(le) * ulong(p.d_ff_exp) + ulong(col)];
-	}
-
-	if (p.scale_input != 0u) {
-		const float w = row_weights[row];
-		g *= w;
-		u *= w;
 	}
 
 	if (p.use_gptoss_act != 0u) {

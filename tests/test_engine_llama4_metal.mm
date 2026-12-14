@@ -858,10 +858,11 @@ void test_llama4_metal_feature_isolation_and_mistral3()
 		sc.path = MatmulPath::Auto;
 		expect_parity("llama4 NoPE temp scaling (Auto)", *store, c_nope, sc, 1e-3);
 
-		/* Mistral 3: RoPE layer with attn_temp_nope_only = false across Auto, Scalar, and batched2 */
+		/* Mistral 3: RoPE layer with attn_temp_nope_only = false, pos_offset = 0.0f */
 		ModelConfig c_m3 = c_nope;
 		c_m3.layer_use_rope = {1u};
 		c_m3.qk_norm_weightless = false;
+		c_m3.attn_temp_pos_offset = 0.0f;
 		c_m3.attn_temp_nope_only = false;
 		expect_parity("mistral3 all-layer temp (Auto)", *store, c_m3, sc, 1e-3);
 

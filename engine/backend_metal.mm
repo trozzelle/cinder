@@ -6129,6 +6129,7 @@ private:
 		qp.attn_temp_scale = cfg_.attn_temp_scale;
 		qp.attn_temp_floor_scale = cfg_.attn_temp_floor_scale;
 		qp.is_batched = batch_positions ? 1u : 0u;
+		qp.attn_temp_pos_offset = cfg_.attn_temp_pos_offset;
 
 		[enc setComputePipelineState:pso_q_attn_temp_];
 		[enc setBuffer:q_buf offset:0 atIndex:0];
