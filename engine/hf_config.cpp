@@ -253,10 +253,169 @@ bool hf_split_quant_suffix(const std::string &name, std::string &stem, std::stri
 	return false;
 }
 
+bool hf_map_whisper_tensor_name(const std::string &raw, std::string &out_canon)
+{
+	std::string s = raw;
+	if (starts_with(s, "model."))
+		s.erase(0u, 6u);
+
+	if (s == "proj_out.weight") {
+		out_canon = "whisper.proj_out.weight";
+		return true;
+	}
+	if (s == "encoder.conv1.weight" || s == "encoder.conv1.bias" ||
+	    s == "encoder.conv2.weight" || s == "encoder.conv2.bias") {
+		out_canon = "whisper." + s;
+		return true;
+	}
+	if (s == "encoder.embed_positions.weight" || s == "encoder.positional_embedding") {
+		out_canon = "whisper.encoder.embed_positions.weight";
+		return true;
+	}
+	if (s == "encoder.layer_norm.weight" || s == "encoder.ln_post.weight") {
+		out_canon = "whisper.encoder.layer_norm.weight";
+		return true;
+	}
+	if (s == "encoder.layer_norm.bias" || s == "encoder.ln_post.bias") {
+		out_canon = "whisper.encoder.layer_norm.bias";
+		return true;
+	}
+	if (s == "decoder.embed_tokens.weight" || s == "decoder.token_embedding.weight") {
+		out_canon = "whisper.decoder.embed_tokens.weight";
+		return true;
+	}
+	if (s == "decoder.embed_positions.weight" || s == "decoder.positional_embedding") {
+		out_canon = "whisper.decoder.embed_positions.weight";
+		return true;
+	}
+	if (s == "decoder.layer_norm.weight" || s == "decoder.ln.weight") {
+		out_canon = "whisper.decoder.layer_norm.weight";
+		return true;
+	}
+	if (s == "decoder.layer_norm.bias" || s == "decoder.ln.bias") {
+		out_canon = "whisper.decoder.layer_norm.bias";
+		return true;
+	}
+
+	auto map_layer_sub = [](const std::string &sub, bool is_decoder,
+	                        std::string &mapped) -> bool {
+		/* Standard HF naming */
+		if (sub == "self_attn_layer_norm.weight" || sub == "self_attn_layer_norm.bias" ||
+		    sub == "final_layer_norm.weight" || sub == "final_layer_norm.bias" ||
+		    sub == "self_attn.q_proj.weight" || sub == "self_attn.q_proj.bias" ||
+		    sub == "self_attn.k_proj.weight" || sub == "self_attn.k_proj.bias" ||
+		    sub == "self_attn.v_proj.weight" || sub == "self_attn.v_proj.bias" ||
+		    sub == "self_attn.out_proj.weight" || sub == "self_attn.out_proj.bias" ||
+		    sub == "fc1.weight" || sub == "fc1.bias" || sub == "fc2.weight" ||
+		    sub == "fc2.bias") {
+			mapped = sub;
+			return true;
+		}
+		if (is_decoder &&
+		    (sub == "encoder_attn_layer_norm.weight" ||
+		     sub == "encoder_attn_layer_norm.bias" || sub == "encoder_attn.q_proj.weight" ||
+		     sub == "encoder_attn.q_proj.bias" || sub == "encoder_attn.k_proj.weight" ||
+		     sub == "encoder_attn.k_proj.bias" || sub == "encoder_attn.v_proj.weight" ||
+		     sub == "encoder_attn.v_proj.bias" || sub == "encoder_attn.out_proj.weight" ||
+		     sub == "encoder_attn.out_proj.bias")) {
+			mapped = sub;
+			return true;
+		}
+		/* MLX Whisper naming */
+		static const struct {
+			const char *mlx;
+			const char *hf;
+			bool dec_only;
+		} kMlxMap[] = {
+			{"attn_ln.weight", "self_attn_layer_norm.weight", false},
+			{"attn_ln.bias", "self_attn_layer_norm.bias", false},
+			{"attn.query.weight", "self_attn.q_proj.weight", false},
+			{"attn.query.bias", "self_attn.q_proj.bias", false},
+			{"attn.key.weight", "self_attn.k_proj.weight", false},
+			{"attn.key.bias", "self_attn.k_proj.bias", false},
+			{"attn.value.weight", "self_attn.v_proj.weight", false},
+			{"attn.value.bias", "self_attn.v_proj.bias", false},
+			{"attn.out.weight", "self_attn.out_proj.weight", false},
+			{"attn.out.bias", "self_attn.out_proj.bias", false},
+			{"mlp_ln.weight", "final_layer_norm.weight", false},
+			{"mlp_ln.bias", "final_layer_norm.bias", false},
+			{"mlp1.weight", "fc1.weight", false},
+			{"mlp1.bias", "fc1.bias", false},
+			{"mlp2.weight", "fc2.weight", false},
+			{"mlp2.bias", "fc2.bias", false},
+			{"cross_attn_ln.weight", "encoder_attn_layer_norm.weight", true},
+			{"cross_attn_ln.bias", "encoder_attn_layer_norm.bias", true},
+			{"cross_attn.query.weight", "encoder_attn.q_proj.weight", true},
+			{"cross_attn.query.bias", "encoder_attn.q_proj.bias", true},
+			{"cross_attn.key.weight", "encoder_attn.k_proj.weight", true},
+			{"cross_attn.key.bias", "encoder_attn.k_proj.bias", true},
+			{"cross_attn.value.weight", "encoder_attn.v_proj.weight", true},
+			{"cross_attn.value.bias", "encoder_attn.v_proj.bias", true},
+			{"cross_attn.out.weight", "encoder_attn.out_proj.weight", true},
+			{"cross_attn.out.bias", "encoder_attn.out_proj.bias", true},
+		};
+		for (const auto &e : kMlxMap) {
+			if (e.dec_only && !is_decoder)
+				continue;
+			if (sub == e.mlx) {
+				mapped = e.hf;
+				return true;
+			}
+		}
+		return false;
+	};
+
+	const struct {
+		const char *pfx;
+		bool is_dec;
+	} kPrefixes[] = {
+		{"encoder.layers.", false},
+		{"encoder.blocks.", false},
+		{"decoder.layers.", true},
+		{"decoder.blocks.", true},
+	};
+	for (const auto &p : kPrefixes) {
+		const size_t plen = std::strlen(p.pfx);
+		if (!starts_with(s, p.pfx))
+			continue;
+		const size_t dot = s.find('.', plen);
+		if (dot == std::string::npos || dot <= plen)
+			return false;
+		uint64_t lidx = 0u;
+		for (size_t i = plen; i < dot; ++i) {
+			if (s[i] < '0' || s[i] > '9')
+				return false;
+			lidx = lidx * 10u + static_cast<uint64_t>(s[i] - '0');
+			if (lidx > 1024u)
+				return false;
+		}
+		std::string mapped;
+		if (!map_layer_sub(s.substr(dot + 1u), p.is_dec, mapped))
+			return false;
+		out_canon = std::string(p.is_dec ? "whisper.decoder.layers."
+		                                 : "whisper.encoder.layers.") +
+		            std::to_string(lidx) + "." + mapped;
+		return true;
+	}
+	return false;
+}
+
 uint64_t hf_expected_in_dim_for_canonical(const std::string &canon, const ModelConfig &cfg)
 {
 	if (starts_with(canon, "vision."))
 		return 0u; /* ViT widths are unrelated to the text decoder's d_model */
+	if (starts_with(canon, "whisper.")) {
+		if (ends_with(canon, ".fc2.weight")) {
+			return starts_with(canon, "whisper.encoder.") ? cfg.whisper.encoder_ffn_dim
+			                                              : cfg.whisper.decoder_ffn_dim;
+		}
+		if (canon == "whisper.decoder.embed_tokens.weight" ||
+		    canon == "whisper.proj_out.weight" || ends_with(canon, "_proj.weight") ||
+		    ends_with(canon, ".fc1.weight")) {
+			return cfg.whisper.d_model;
+		}
+		return 0u;
+	}
 	if (canon == "token_embd.weight" || canon == "output.weight" ||
 	    canon == "position_embd.weight" || canon == "token_type_embd.weight" ||
 	    canon == "cls.pooler.weight" || canon == "cls.output.weight")
@@ -1038,6 +1197,102 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		mtype = mt->as_string();
 	else if (const JsonValue *mt2 = rt->find("model_type"); mt2 && mt2->is_string())
 		mtype = mt2->as_string();
+
+	bool is_whisper_arch = (mtype == "whisper");
+	if (!is_whisper_arch) {
+		if (const JsonValue *archs = rt->find("architectures");
+		    archs && archs->is_array()) {
+			for (const JsonValue &a : archs->as_array()) {
+				if (a.is_string() &&
+				    a.as_string() == "WhisperForConditionalGeneration") {
+					is_whisper_arch = true;
+					break;
+				}
+			}
+		}
+		/* MLX Whisper exports may omit model_type and use n_audio_state + n_text_state + n_mels. */
+		if (!is_whisper_arch && mtype.empty() && rt->find("n_mels") &&
+		    rt->find("n_audio_state") && rt->find("n_text_state")) {
+			is_whisper_arch = true;
+		}
+	}
+	if (is_whisper_arch) {
+		out_cfg.arch = ArchKind::Whisper;
+		out_cfg.arch_name = "whisper";
+		out_cfg.encoder.task = ModelTask::SpeechToText;
+		WhisperConfig &w = out_cfg.whisper;
+		w = WhisperConfig{};
+
+		get_u32_any(rt, tc, "num_mel_bins", w.num_mel_bins);
+		get_u32_any(rt, tc, "n_mels", w.num_mel_bins);
+		get_u32_any(rt, tc, "max_source_positions", w.max_source_positions);
+		get_u32_any(rt, tc, "n_audio_ctx", w.max_source_positions);
+		get_u32_any(rt, tc, "max_target_positions", w.max_target_positions);
+		get_u32_any(rt, tc, "n_text_ctx", w.max_target_positions);
+		get_u32_any(rt, tc, "d_model", w.d_model);
+		if (w.d_model == 0u)
+			get_u32_any(rt, tc, "n_audio_state", w.d_model);
+		if (w.d_model == 0u)
+			get_u32_any(rt, tc, "n_text_state", w.d_model);
+		get_u32_any(rt, tc, "encoder_layers", w.encoder_layers);
+		if (w.encoder_layers == 0u)
+			get_u32_any(rt, tc, "n_audio_layer", w.encoder_layers);
+		get_u32_any(rt, tc, "encoder_attention_heads", w.encoder_attention_heads);
+		if (w.encoder_attention_heads == 0u)
+			get_u32_any(rt, tc, "n_audio_head", w.encoder_attention_heads);
+		get_u32_any(rt, tc, "encoder_ffn_dim", w.encoder_ffn_dim);
+		if (w.encoder_ffn_dim == 0u && w.d_model > 0u)
+			w.encoder_ffn_dim = w.d_model * 4u;
+		get_u32_any(rt, tc, "decoder_layers", w.decoder_layers);
+		if (w.decoder_layers == 0u)
+			get_u32_any(rt, tc, "n_text_layer", w.decoder_layers);
+		get_u32_any(rt, tc, "decoder_attention_heads", w.decoder_attention_heads);
+		if (w.decoder_attention_heads == 0u)
+			get_u32_any(rt, tc, "n_text_head", w.decoder_attention_heads);
+		get_u32_any(rt, tc, "decoder_ffn_dim", w.decoder_ffn_dim);
+		if (w.decoder_ffn_dim == 0u && w.d_model > 0u)
+			w.decoder_ffn_dim = w.d_model * 4u;
+		get_u32_any(rt, tc, "vocab_size", w.vocab_size);
+		if (w.vocab_size == 0u)
+			get_u32_any(rt, tc, "n_vocab", w.vocab_size);
+
+		json_i32_any(rt, tc, "bos_token_id", w.bos_token_id);
+		json_i32_any(rt, tc, "eos_token_id", w.eos_token_id);
+		json_i32_any(rt, tc, "decoder_start_token_id", w.decoder_start_token_id);
+		json_i32_any(rt, tc, "pad_token_id", w.pad_token_id);
+		if (w.vocab_size > 0u)
+			w.is_multilingual = (w.vocab_size >= 51865u);
+		if (const JsonValue *ml = rt->find("is_multilingual"); ml && ml->is_bool())
+			w.is_multilingual = ml->as_bool();
+
+		auto parse_i32_vec = [](const JsonValue *arr, std::vector<int32_t> &dst) {
+			if (!arr || !arr->is_array())
+				return;
+			dst.clear();
+			for (const JsonValue &v : arr->as_array()) {
+				if (v.is_number())
+					dst.push_back(static_cast<int32_t>(v.as_int(0)));
+			}
+		};
+		parse_i32_vec(rt->find("suppress_tokens"), w.suppress_tokens);
+		parse_i32_vec(rt->find("begin_suppress_tokens"), w.begin_suppress_tokens);
+
+		if (!w.valid()) {
+			set_err(err, "incomplete or invalid Whisper config.json");
+			return -EINVAL;
+		}
+		/* Mirror key dimensions on ModelConfig for shared telemetry/metadata. */
+		out_cfg.vocab_size = w.vocab_size;
+		out_cfg.d_model = w.d_model;
+		out_cfg.n_layers = w.decoder_layers;
+		out_cfg.n_heads = w.decoder_attention_heads;
+		out_cfg.n_kv_heads = w.decoder_attention_heads;
+		out_cfg.head_dim = w.decoder_head_dim();
+		out_cfg.d_ff = w.decoder_ffn_dim;
+		out_cfg.max_seq_len = w.max_target_positions;
+		out_cfg.tied_embeddings = w.tied_embeddings;
+		return 0;
+	}
 
 	bool is_bidir_gemma3 = false;
 	if (mtype == "gemma3_text" || mtype == "gemma3")
@@ -2342,12 +2597,108 @@ void hf_reconcile_gptoss_moe_layout(
 	cfg.moe_gate_up_interleaved = false;
 }
 
+int hf_parse_whisper_sidecars(const std::string &dir_path, WhisperConfig &out_cfg, std::string *err)
+{
+	if (dir_path.empty())
+		return 0;
+	/* Optional preprocessor_config.json */
+	{
+		std::string raw;
+		if (hf_read_file_string(hf_join_path(dir_path, "preprocessor_config.json"), raw)) {
+			JsonValue pp;
+			if (json_parse(raw, pp, err) != 0 || !pp.is_object()) {
+				if (err && err->empty())
+					*err = "invalid Whisper preprocessor_config.json";
+				return -EINVAL;
+			}
+			uint32_t v = 0u;
+			if (get_u32_any(&pp, &pp, "feature_size", v) && v > 0u)
+				out_cfg.num_mel_bins = v;
+			if (get_u32_any(&pp, &pp, "sampling_rate", v) && v > 0u)
+				out_cfg.sample_rate = v;
+			if (get_u32_any(&pp, &pp, "n_fft", v) && v > 0u)
+				out_cfg.n_fft = v;
+			if (get_u32_any(&pp, &pp, "hop_length", v) && v > 0u)
+				out_cfg.hop_length = v;
+			if (get_u32_any(&pp, &pp, "chunk_length", v) && v > 0u)
+				out_cfg.chunk_length_sec = v;
+		}
+	}
+	/* Optional generation_config.json */
+	{
+		std::string raw;
+		if (hf_read_file_string(hf_join_path(dir_path, "generation_config.json"), raw)) {
+			JsonValue gc;
+			if (json_parse(raw, gc, err) != 0 || !gc.is_object()) {
+				if (err && err->empty())
+					*err = "invalid Whisper generation_config.json";
+				return -EINVAL;
+			}
+			json_i32_any(&gc, &gc, "bos_token_id", out_cfg.bos_token_id);
+			json_i32_any(&gc, &gc, "eos_token_id", out_cfg.eos_token_id);
+			json_i32_any(&gc, &gc, "decoder_start_token_id",
+			             out_cfg.decoder_start_token_id);
+			json_i32_any(&gc, &gc, "pad_token_id", out_cfg.pad_token_id);
+			json_i32_any(&gc, &gc, "no_timestamps_token_id",
+			             out_cfg.no_timestamps_token_id);
+			if (const JsonValue *ml = gc.find("is_multilingual"); ml && ml->is_bool())
+				out_cfg.is_multilingual = ml->as_bool();
+			auto parse_i32_vec = [](const JsonValue *arr, std::vector<int32_t> &dst) {
+				if (!arr || !arr->is_array())
+					return;
+				dst.clear();
+				for (const JsonValue &v : arr->as_array()) {
+					if (v.is_number())
+						dst.push_back(static_cast<int32_t>(v.as_int(0)));
+				}
+			};
+			parse_i32_vec(gc.find("suppress_tokens"), out_cfg.suppress_tokens);
+			parse_i32_vec(gc.find("begin_suppress_tokens"),
+			              out_cfg.begin_suppress_tokens);
+			if (const JsonValue *lm = gc.find("lang_to_id"); lm && lm->is_object()) {
+				for (const auto &kv : lm->as_object()) {
+					if (!kv.second.is_number())
+						continue;
+					std::string code = kv.first;
+					if (code.size() >= 4u && code.substr(0u, 2u) == "<|" &&
+					    code.substr(code.size() - 2u) == "|>") {
+						code = code.substr(2u, code.size() - 4u);
+					}
+					if (!code.empty())
+						out_cfg.lang_to_id[code] =
+							static_cast<int32_t>(kv.second.as_int(-1));
+				}
+			}
+			if (const JsonValue *tm = gc.find("task_to_id"); tm && tm->is_object()) {
+				if (const JsonValue *tr = tm->find("transcribe");
+				    tr && tr->is_number())
+					out_cfg.transcribe_token_id =
+						static_cast<int32_t>(tr->as_int(-1));
+				if (const JsonValue *tl = tm->find("translate");
+				    tl && tl->is_number())
+					out_cfg.translate_token_id =
+						static_cast<int32_t>(tl->as_int(-1));
+			}
+		}
+	}
+	if (!out_cfg.valid()) {
+		set_err(err, "invalid Whisper sidecar configuration");
+		return -EINVAL;
+	}
+	return 0;
+}
+
 void hf_reconcile_model_config(
 	const std::function<const TensorView *(const std::string &)> &find_tensor,
 	ModelConfig &cfg)
 {
 	if (!find_tensor)
 		return;
+	if (cfg.arch == ArchKind::Whisper) {
+		cfg.whisper.tied_embeddings = (find_tensor("whisper.proj_out.weight") == nullptr);
+		cfg.tied_embeddings = cfg.whisper.tied_embeddings;
+		return;
+	}
 	const bool has_output_weight = (find_tensor("output.weight") != nullptr);
 	const TensorView *cls_out = find_tensor("cls.output.weight");
 	const uint32_t cls_num_labels = (cls_out && cls_out->ndims >= 2u &&
