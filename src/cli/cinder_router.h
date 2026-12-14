@@ -96,6 +96,7 @@ public:
 	int reload_config(const RouterConfig &new_cfg, std::string *err = nullptr);
 
 	uint16_t           bound_port() const;
+	size_t max_request_body_bytes() const;
 	PoolStatusSnapshot pool_snapshot() const;
 
 private:
@@ -135,6 +136,7 @@ private:
 	int               listen_fd_   = -1;
 	int               wake_pipe_[2] = {-1, -1};
 	std::atomic<uint16_t> bound_port_{0u};
+	std::atomic<size_t> max_request_body_bytes_{128u * 1024u * 1024u};
 	std::atomic<bool> stop_requested_{false};
 	bool              started_ = false;
 
