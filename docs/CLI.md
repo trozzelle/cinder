@@ -62,6 +62,7 @@ cinder infer /path/to/vision-model.gguf --mmproj /path/to/mmproj.gguf \
 | Family | GGUF `general.architecture` | HF / Safetensors `model_type` | Attention, RoPE & MoE Highlights |
 | --- | --- | --- | --- |
 | Llama (incl. legacy Mistral / Mixtral `llama` GGUFs) | `llama` | `llama` | Interleaved RoPE, `Linear` / `Llama 3` / `YaRN` RoPE scaling, GQA, optional per-layer SWA & MoE |
+| Phi-3 / Phi-4 | `phi3` | `phi3`, `phi4` | Fused `qkv_proj` / `gate_up_proj` (and split projections), NeoX partial RoPE, `LongRoPE` short/long dynamic switching, optional bounded-ring SWA, `<|end|>` stop token & Phi chat fallback |
 | Mistral / Ministral / Mixtral | `mistral3`, `ministral`, `ministral3` | `mistral`, `mistral3`, `ministral`, `ministral3`, `mixtral` | Per-layer bounded-ring SWA (pure & hybrid SWA + full), `YaRN` / `Linear` RoPE scaling, Mixtral `block_sparse_moe` / `switch_mlp`, `[INST]` fallback & Mistral tool parser |
 | Gemma 1 / Gemma 2 / Gemma 3 (text) | `gemma`, `gemma2`, `gemma3` | `gemma`, `gemma2`, `gemma3`, `gemma3_text` | `sqrt(d_model)` embedding scaling, GeGLU tanh, 4-norm blocks (`gemma2`/`gemma3`), attention & final logit softcapping + 1:1 bounded-ring SWA (`gemma2`), 5:1 bounded-ring SWA + local/global RoPE + QK-norm (`gemma3`; multimodal checkpoints also load their SigLIP vision encoder), `<end_of_turn>` stop token & Gemma tool parser |
 | Qwen 2 / Qwen 3 / Qwen3-MoE | `qwen2`, `qwen3`, `qwen3moe` | `qwen2`, `qwen3`, `qwen3_moe` | NeoX RoPE, QKV bias (`qwen2`), QK-norm (`qwen3`/`qwen3moe`), routed MoE (`qwen3moe`) |

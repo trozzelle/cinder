@@ -16,6 +16,7 @@
 #include "kv_block_pool.h"
 #include "model_config.h"
 #include "model_store.h"
+#include "scheduler.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -781,12 +782,201 @@ void test_phi4_gguf_and_hf_parity()
 	}
 }
 
+/*
+ * Phi-4 DualGpuEngine Metal integration:
+ *   - SingleMetal, LayerSplit (Metal+Cpu), PrefillDecode (Metal<->Cpu), PrefillAccel (Metal->Cpu)
+ *   - Host-RAM and persistent .cpx SSD PrefixCache + LongRoPE short/long namespace isolation
+ */
+void test_phi4_metal_dual_gpu_and_prefix_cache()
+{
+	TempDir td("dual_gpu_cpx");
+	SynthPhi4 w(2026u);
+	for (uint32_t eos_id : {1u, 2u}) {
+		std::fill(w.lm_head.begin() + static_cast<size_t>(eos_id) * w.d_model,
+		          w.lm_head.begin() + static_cast<size_t>(eos_id + 1u) * w.d_model, 0.0f);
+	}
+	const fs::path gguf_path = td.path / "phi4_fused.gguf";
+	const fs::path cache_dir = td.path / "cpx_cache";
+	CHECK(w.write_gguf(gguf_path, /*fused=*/true, /*include_ffn_bias=*/true),
+	      "write phi4 Metal integration GGUF");
+
+	/* 16-token shared prefix + three distinct 8-token suffixes (24 tokens <= orig_ctx=64). */
+	std::vector<int32_t> p1(24u), p2(24u), p3(24u);
+	for (size_t i = 0u; i < 16u; i++) {
+		const int32_t tok = static_cast<int32_t>(3u + (i * 5u + 1u) % (w.vocab - 3u));
+		p1[i] = tok;
+		p2[i] = tok;
+		p3[i] = tok;
+	}
+	for (size_t i = 16u; i < 24u; i++) {
+		p1[i] = static_cast<int32_t>(3u + (i * 3u + 2u) % (w.vocab - 3u));
+		p2[i] = static_cast<int32_t>(3u + (i * 11u + 1u) % (w.vocab - 3u));
+		p3[i] = static_cast<int32_t>(3u + (i * 13u + 5u) % (w.vocab - 3u));
+	}
+
+	EngineOptions ref_opts{};
+	ref_opts.model_path = gguf_path.string();
+	ref_opts.mode = ExecMode::SingleCpu;
+	ref_opts.context_len = 128u; /* > orig_ctx=64 -> LongRoPE long regime */
+	ref_opts.prefill_chunk = 16u;
+	ref_opts.prefix_cache_slots = 0u;
+	ref_opts.temperature = 0.0f;
+	ref_opts.matmul_path = MatmulPath::Scalar;
+
+	std::string err;
+	RunStats ref_long, ref_long_p3, ref_short_p3;
+	{
+		DualGpuEngine eng;
+		CHECK(eng.init(ref_opts, &err) == 0 &&
+		              eng.generate(p2, 6u, ref_long, nullptr, &err) == 0,
+		      "phi4 Metal integration CPU long ref: " + err);
+		CHECK(ref_long.generated_ids.size() == 6u, "phi4 CPU long ref 6 tokens");
+		CHECK(eng.generate(p3, 6u, ref_long_p3, nullptr, &err) == 0,
+		      "phi4 Metal integration CPU long p3 ref: " + err);
+		CHECK(ref_long_p3.generated_ids.size() == 6u, "phi4 CPU long p3 ref 6 tokens");
+	}
+	{
+		EngineOptions so = ref_opts;
+		so.context_len = 64u; /* <= orig_ctx=64 -> LongRoPE short regime */
+		DualGpuEngine eng;
+		CHECK(eng.init(so, &err) == 0 &&
+		              eng.generate(p3, 6u, ref_short_p3, nullptr, &err) == 0,
+		      "phi4 Metal integration CPU short ref: " + err);
+		CHECK(ref_short_p3.generated_ids.size() == 6u, "phi4 CPU short ref 6 tokens");
+	}
+
+	/* SingleMetal (Auto) */
+	{
+		EngineOptions mo = ref_opts;
+		mo.mode = ExecMode::SingleMetal;
+		mo.matmul_path = MatmulPath::Auto;
+		DualGpuEngine eng;
+		RunStats st;
+		CHECK(eng.init(mo, &err) == 0 && eng.generate(p2, 6u, st, nullptr, &err) == 0,
+		      "phi4 SingleMetal generate: " + err);
+		CHECK(st.generated_ids == ref_long.generated_ids,
+		      "phi4 SingleMetal matches SingleCpu greedy tokens");
+	}
+
+	/* LayerSplit (Metal + Cpu, split_layer=1) */
+	{
+		EngineOptions ls = ref_opts;
+		ls.mode = ExecMode::LayerSplit;
+		ls.first_gpu = GpuChoice::Metal;
+		ls.second_gpu = GpuChoice::Cpu;
+		ls.split_layer = 1u;
+		ls.matmul_path = MatmulPath::Auto;
+		DualGpuEngine eng;
+		RunStats st;
+		CHECK(eng.init(ls, &err) == 0 && eng.generate(p2, 6u, st, nullptr, &err) == 0,
+		      "phi4 LayerSplit Metal+Cpu generate: " + err);
+		CHECK(st.generated_ids == ref_long.generated_ids,
+		      "phi4 LayerSplit Metal+Cpu matches SingleCpu greedy tokens");
+	}
+
+	/* PrefillDecode (Metal -> Cpu and Cpu -> Metal) */
+	for (int dir = 0; dir < 2; dir++) {
+		EngineOptions pd = ref_opts;
+		pd.mode = ExecMode::PrefillDecode;
+		pd.prefill_gpu = (dir == 0) ? GpuChoice::Metal : GpuChoice::Cpu;
+		pd.decode_gpu = (dir == 0) ? GpuChoice::Cpu : GpuChoice::Metal;
+		pd.pd_min_prompt_tokens = 0u;
+		pd.matmul_path = MatmulPath::Auto;
+		DualGpuEngine eng;
+		RunStats st;
+		CHECK(eng.init(pd, &err) == 0 && eng.generate(p2, 6u, st, nullptr, &err) == 0,
+		      "phi4 PrefillDecode generate: " + err);
+		CHECK(st.generated_ids == ref_long.generated_ids,
+		      "phi4 PrefillDecode matches SingleCpu greedy tokens");
+	}
+
+	/* PrefillAccel (Metal -> Cpu, split_layer=1) */
+	{
+		EngineOptions pa = ref_opts;
+		pa.mode = ExecMode::PrefillAccel;
+		pa.prefill_gpu = GpuChoice::Metal;
+		pa.decode_gpu = GpuChoice::Cpu;
+		pa.split_layer = 1u;
+		pa.pd_min_prompt_tokens = 0u;
+		pa.matmul_path = MatmulPath::Auto;
+		DualGpuEngine eng;
+		RunStats st;
+		CHECK(eng.init(pa, &err) == 0 && eng.generate(p2, 6u, st, nullptr, &err) == 0,
+		      "phi4 PrefillAccel Metal->Cpu generate: " + err);
+		CHECK(st.generated_ids == ref_long.generated_ids,
+		      "phi4 PrefillAccel Metal->Cpu matches SingleCpu greedy tokens");
+	}
+
+	/* Host-RAM + .cpx SSD PrefixCache on SingleMetal + LongRoPE regime isolation */
+	EngineOptions mo = ref_opts;
+	mo.mode = ExecMode::SingleMetal;
+	mo.matmul_path = MatmulPath::Auto;
+	mo.prefix_cache_slots = 4u;
+	mo.prefix_cache_disk_mb = 32u;
+	mo.prefix_cache_dir = cache_dir.string();
+
+	{
+		DualGpuEngine eng1;
+		CHECK(eng1.init(mo, &err) == 0, "phi4 Metal prefix-cache eng1 init: " + err);
+		CHECK(eng1.prefix_cache_stats().disk_enabled,
+		      "phi4 SingleMetal enables PrefixDiskStore");
+		GenerateRequest req1{};
+		req1.prompt_ids = p1;
+		req1.max_tokens = 2u;
+		req1.prefix_checkpoint_pos = 16u;
+		RunStats st1;
+		CHECK(eng1.generate(req1, st1, nullptr, &err) == 0,
+		      "phi4 Metal prefix-cache p1 cold: " + err);
+
+		RunStats st_ram;
+		CHECK(eng1.generate(p2, 6u, st_ram, nullptr, &err) == 0,
+		      "phi4 Metal prefix-cache p2 RAM hit: " + err);
+		CHECK(st_ram.prefix_cache_hit && st_ram.cached_prompt_tokens == 16u,
+		      "phi4 Metal RAM prefix cache hit 16-token checkpoint");
+		CHECK(st_ram.generated_ids == ref_long.generated_ids,
+		      "phi4 Metal RAM prefix cache matches SingleCpu greedy tokens");
+		eng1.shutdown();
+	}
+
+	{
+		DualGpuEngine eng2;
+		CHECK(eng2.init(mo, &err) == 0, "phi4 Metal prefix-cache eng2 init: " + err);
+		RunStats st_ssd;
+		CHECK(eng2.generate(p3, 6u, st_ssd, nullptr, &err) == 0,
+		      "phi4 Metal prefix-cache p3 SSD hit: " + err);
+		CHECK(st_ssd.prefix_cache_hit && st_ssd.cached_prompt_tokens == 16u,
+		      "phi4 Metal .cpx SSD prefix cache hit 16-token checkpoint");
+		CHECK(eng2.prefix_cache_stats().disk_hits > 0u,
+		      "phi4 Metal .cpx SSD prefix cache disk_hits > 0");
+		CHECK(st_ssd.generated_ids == ref_long_p3.generated_ids,
+		      "phi4 Metal .cpx SSD prefix cache matches SingleCpu greedy tokens");
+	}
+
+	{
+		EngineOptions mo_short = mo;
+		mo_short.context_len = 64u; /* short LongRoPE regime must NOT reuse long .cpx */
+		DualGpuEngine eng3;
+		CHECK(eng3.init(mo_short, &err) == 0,
+		      "phi4 Metal prefix-cache eng3 short init: " + err);
+		RunStats st_short;
+		CHECK(eng3.generate(p3, 6u, st_short, nullptr, &err) == 0,
+		      "phi4 Metal prefix-cache eng3 short generate: " + err);
+		CHECK(!st_short.prefix_cache_hit && st_short.cached_prompt_tokens == 0u,
+		      "phi4 Metal short LongRoPE regime isolated from long-regime .cpx");
+		CHECK(st_short.generated_ids == ref_short_p3.generated_ids,
+		      "phi4 Metal short-regime matches short SingleCpu greedy tokens");
+		std::printf("  %-44s greedy tokens match\n",
+		            "phi4 DualGpuEngine + RAM/SSD .cpx (Metal)");
+	}
+}
+
 } /* namespace */
 
 int main()
 {
 	@autoreleasepool {
 		test_phi4_gguf_and_hf_parity();
+		test_phi4_metal_dual_gpu_and_prefix_cache();
 	}
 	std::printf("worst normalized diff: %.3e\n", g_worst);
 	if (g_fails != 0) {
