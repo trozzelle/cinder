@@ -111,6 +111,7 @@ ENGINE_HIP_KERNEL_SRCS := \
 	engine/kernels/quant_fp4.hip \
 	engine/kernels/quant_exl3.hip \
 	engine/kernels/quant_fitq.hip \
+	engine/kernels/quant_awq_gptq.hip \
 	engine/kernels/vision_ops.hip \
 	engine/kernels/inkling2_ops.hip \
 	engine/kernels/encoder_ops.hip \
@@ -181,6 +182,7 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/hip_quant_exl3.o \
 	$(ENGINE_OBJ_DIR)/hip_quant_fp4.o \
 	$(ENGINE_OBJ_DIR)/hip_quant_fitq.o \
+	$(ENGINE_OBJ_DIR)/hip_quant_awq_gptq.o \
 	$(ENGINE_OBJ_DIR)/hip_graph_cache.o \
 	$(ENGINE_OBJ_DIR)/backend_hip.o \
 	$(ENGINE_OBJ_DIR)/inkling2_hip.o \
@@ -348,6 +350,7 @@ ASAN_ENGINE_FULL_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_exl3.o \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_fp4.o \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_fitq.o \
+	$(ASAN_OBJ_DIR)/engine_hip_quant_awq_gptq.o \
 	$(ASAN_OBJ_DIR)/engine_hip_graph_cache.o \
 	$(ASAN_OBJ_DIR)/engine_backend_hip.o \
 	$(ASAN_OBJ_DIR)/engine_inkling2_hip.o \
@@ -1357,7 +1360,7 @@ $(ENGINE_OBJ_DIR)/inkling2_metal.o: engine/inkling2_metal.mm engine/artifact_pat
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/hip_quant_ops.o: engine/hip_quant_ops.cpp engine/hip_quant_ops.h engine/hip_quant_exl3.h engine/hip_quant_fitq.h engine/hip_quant_fp4.h engine/model_config.h
+$(ENGINE_OBJ_DIR)/hip_quant_ops.o: engine/hip_quant_ops.cpp engine/hip_quant_ops.h engine/hip_quant_awq_gptq.h engine/hip_quant_exl3.h engine/hip_quant_fitq.h engine/hip_quant_fp4.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1370,6 +1373,10 @@ $(ENGINE_OBJ_DIR)/hip_quant_fp4.o: engine/hip_quant_fp4.cpp engine/hip_quant_fp4
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/hip_quant_fitq.o: engine/hip_quant_fitq.cpp engine/hip_quant_fitq.h engine/hip_quant_ops.h engine/quant_fitq.h engine/quant_format.h engine/model_config.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/hip_quant_awq_gptq.o: engine/hip_quant_awq_gptq.cpp engine/hip_quant_awq_gptq.h engine/hip_quant_ops.h engine/quant_awq_gptq.h engine/quant_format.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 

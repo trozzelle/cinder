@@ -21,6 +21,7 @@
 #include <macrdna/metal_hip.h>
 #include "gguf.h"
 #include "hip_graph_cache.h"
+#include "hip_quant_awq_gptq.h"
 #include "hip_quant_exl3.h"
 #include "hip_quant_fitq.h"
 #include "hip_quant_fp4.h"
@@ -29,6 +30,7 @@
 #include "mini_gguf.h"
 #include "mock_hip.h"
 #include "model_store.h"
+#include "quant_awq_gptq.h"
 #include "quant_exl3.h"
 #include "quant_fitq.h"
 #include "quant_format.h"
@@ -99,7 +101,7 @@ int g_failures = 0;
  * order, scalar kernels first, then the matrix-core (WMMA / grouped) ones.
  *   GGML 80 scalar + 78 WMMA + 26 SiTU + 26 grouped SiTU + 9 decode-opt + 1 blocks,
  *   MLX 20 + 18 + 6 + 1, FP8 5 + 6 + 1, EXL3 56 + 3 `_a8`, FP4 8,
- *   FITQ 17 + 3 `_a8` = 364 symbols (every `_a8` symbol is mandatory).
+ *   FITQ 17 + 3 `_a8`, AWQ/GPTQ 6 = 370 symbols (every `_a8` symbol is mandatory).
  */
 constexpr size_t kSymGgmlWmma      = 80u;
 constexpr size_t kSymGgmlSitu      = 158u;
@@ -115,7 +117,8 @@ constexpr size_t kSymExl3A8        = 333u; /* EXL3 INT8-activation group (mandat
 constexpr size_t kSymFp4           = 336u;
 constexpr size_t kSymFitq = 344u;
 constexpr size_t kSymFitqA8 = 361u; /* FITQ INT8-activation group (mandatory) */
-constexpr size_t kSymTotal = 364u;
+constexpr size_t kSymAwqGptq = 364u;
+constexpr size_t kSymTotal = 370u;
 
 struct TempFile {
 	std::string path;
@@ -1323,6 +1326,12 @@ void test_hip_quant_registry()
 	CHECK(loader.names[kSymFitqA8] == "matmul_fitq_wmma_a8");
 	CHECK(loader.names[kSymFitqA8 + 1u] == "moe_grouped_gate_up_fitq_wmma_a8");
 	CHECK(loader.names[kSymFitqA8 + 2u] == "moe_grouped_down_fitq_wmma_a8");
+	CHECK(loader.names[kSymAwqGptq] == "matmul_awq_gptq_gemv");
+	CHECK(loader.names[kSymAwqGptq + 1u] == "matmul_awq_gptq_wmma");
+	CHECK(loader.names[kSymAwqGptq + 2u] == "moe_gate_up_swiglu_awq_gptq");
+	CHECK(loader.names[kSymAwqGptq + 3u] == "moe_down_weighted_reduce_awq_gptq");
+	CHECK(loader.names[kSymAwqGptq + 4u] == "moe_grouped_gate_up_swiglu_awq_gptq_wmma");
+	CHECK(loader.names[kSymAwqGptq + 5u] == "moe_grouped_down_awq_gptq_wmma");
 
 	cap.loader = &loader;
 
@@ -7043,6 +7052,826 @@ void test_hip_fp4_registry()
 	}
 }
 
+/* -------------------------------------------------------------------------- */
+/* Native AWQ & GPTQ (AwqGemm, AwqGemv, Gptq 4/8-bit) HIP registry tests      */
+/* -------------------------------------------------------------------------- */
+
+constexpr const char *kSigAwqGptqDense = "ppppppp"
+					 "uuuuuuuuuuu";
+constexpr const char *kSigAwqGptqGateUp = "ppppppppppp"
+					  "uuuuuuuuuuuuuuuuuuuuu"
+					  "qqqqqqqq";
+constexpr const char *kSigAwqGptqDown = "pppppppp"
+					"uuuuuuuuuuuuu"
+					"qqqq";
+constexpr const char *kSigAwqGptqGroupGU = "pppppppppppp"
+					   "uuuuuuuuuuuuuuuuu"
+					   "qqqqqqqq";
+constexpr const char *kSigAwqGptqGroupDn = "pppppppp"
+					   "uuuuuuuuu"
+					   "qqqq";
+static_assert(std::char_traits<char>::length(kSigAwqGptqDense) == 18u &&
+                      std::char_traits<char>::length(kSigAwqGptqGateUp) == 40u &&
+                      std::char_traits<char>::length(kSigAwqGptqDown) == 25u &&
+                      std::char_traits<char>::length(kSigAwqGptqGroupGU) == 37u &&
+                      std::char_traits<char>::length(kSigAwqGptqGroupDn) == 21u,
+              "AwqGptq signature string lengths must match quant_awq_gptq.hip parameter lists");
+
+struct AwqGptqTestSpec {
+	uint32_t kind = kAwqGptqKindAwqGemm;
+	uint32_t bits = 4u;
+	uint32_t gs = 32u;
+	PlaneDtype scale_dt = PlaneDtype::F16;
+	bool has_qzeros = true;
+	bool zero_plus_one = false;
+	bool has_gidx = false;
+	bool per_exp_gidx = false;
+};
+
+uint32_t awq_gptq_test_flags(const AwqGptqTestSpec &s)
+{
+	uint32_t f = s.kind & kAwqGptqKindMask;
+	if (s.has_qzeros)
+		f |= kAwqGptqFlagHasQzeros;
+	if (s.zero_plus_one)
+		f |= kAwqGptqFlagZeroPlusOne;
+	if (s.has_gidx)
+		f |= kAwqGptqFlagHasGIdx;
+	return f;
+}
+
+WeightBundle awq_gptq_test_bundle(const AwqGptqTestSpec &s, uint32_t K, uint32_t R,
+                                  uint32_t n_exp = 1u)
+{
+	const uint32_t flags = awq_gptq_test_flags(s);
+	const uint32_t ng = K / s.gs;
+	const uint32_t pack = 32u / s.bits;
+	const size_t s_elem = plane_dtype_bytes(s.scale_dt);
+
+	WeightBundle wb{};
+	wb.format = WeightFormat::AwqGptq;
+	wb.ggml_type = GgmlType::Unknown;
+	wb.n_planes = awq_gptq_expected_n_planes(flags);
+	wb.bits = s.bits;
+	wb.group_size = s.gs;
+	wb.format_flags = flags;
+	wb.format_meta[0] = (s.kind == kAwqGptqKindAwqGemv) ? 0u : R;
+	wb.format_meta[1] = 0u;
+	wb.materialized = false;
+
+	auto set_plane = [&](uint32_t idx, PlaneDtype dt, PlaneLayout lay, uint32_t rb,
+	                     uint64_t per_exp, uint64_t exp_str, size_t nbytes) {
+		WeightPlane &pl = wb.planes[idx];
+		pl.dtype = dt;
+		pl.layout = lay;
+		pl.row_bytes = rb;
+		pl.tile_r = 1u;
+		pl.tile_k = 1u;
+		pl.tile_row_phase = 0u;
+		pl.expert_stride = exp_str;
+		pl.nbytes = (nbytes > 0u) ? nbytes : static_cast<size_t>(per_exp * n_exp);
+	};
+
+	if (s.kind == kAwqGptqKindAwqGemm) {
+		const uint64_t p0_exp = static_cast<uint64_t>(K) * (R / 8u) * 4u;
+		const uint64_t p1_exp = static_cast<uint64_t>(ng) * R * s_elem;
+		set_plane(0u, PlaneDtype::I32, PlaneLayout::OpaqueBlob, 0u, p0_exp,
+		          (n_exp > 1u) ? p0_exp : 0u, 0u);
+		set_plane(1u, s.scale_dt, PlaneLayout::OpaqueBlob, 0u, p1_exp,
+		          (n_exp > 1u) ? p1_exp : 0u, 0u);
+		if (s.has_qzeros) {
+			const uint64_t p2_exp = static_cast<uint64_t>(ng) * (R / 8u) * 4u;
+			set_plane(2u, PlaneDtype::I32, PlaneLayout::OpaqueBlob, 0u, p2_exp,
+			          (n_exp > 1u) ? p2_exp : 0u, 0u);
+		}
+	} else if (s.kind == kAwqGptqKindAwqGemv) {
+		const uint32_t p0_rb = (K / 8u) * 4u;
+		const uint32_t p1_rb = ng * static_cast<uint32_t>(s_elem);
+		const uint64_t p0_exp = static_cast<uint64_t>(R) * p0_rb;
+		const uint64_t p1_exp = static_cast<uint64_t>(R) * p1_rb;
+		set_plane(0u, PlaneDtype::I32, PlaneLayout::RowMajor, p0_rb, p0_exp,
+		          (n_exp > 1u) ? p0_exp : 0u, 0u);
+		set_plane(1u, s.scale_dt, PlaneLayout::RowMajor, p1_rb, p1_exp,
+		          (n_exp > 1u) ? p1_exp : 0u, 0u);
+		if (s.has_qzeros) {
+			const uint32_t p2_rb = (ng / 8u) * 4u;
+			const uint64_t p2_exp = static_cast<uint64_t>(R) * p2_rb;
+			set_plane(2u, PlaneDtype::I32, PlaneLayout::RowMajor, p2_rb, p2_exp,
+			          (n_exp > 1u) ? p2_exp : 0u, 0u);
+		}
+	} else {
+		const uint64_t p0_exp = static_cast<uint64_t>(K / pack) * R * 4u;
+		const uint64_t p1_exp = static_cast<uint64_t>(ng) * R * s_elem;
+		set_plane(0u, PlaneDtype::I32, PlaneLayout::OpaqueBlob, 0u, p0_exp,
+		          (n_exp > 1u) ? p0_exp : 0u, 0u);
+		set_plane(1u, s.scale_dt, PlaneLayout::OpaqueBlob, 0u, p1_exp,
+		          (n_exp > 1u) ? p1_exp : 0u, 0u);
+		if (s.has_qzeros) {
+			const uint64_t p2_exp = static_cast<uint64_t>(ng) * (R / pack) * 4u;
+			set_plane(2u, PlaneDtype::I32, PlaneLayout::OpaqueBlob, 0u, p2_exp,
+			          (n_exp > 1u) ? p2_exp : 0u, 0u);
+		}
+		if (s.has_gidx) {
+			const uint32_t gp = awq_gptq_g_idx_plane(flags);
+			const uint64_t gi_exp = static_cast<uint64_t>(K) * 4u;
+			const uint64_t gi_str = (n_exp > 1u && s.per_exp_gidx) ? gi_exp : 0u;
+			const size_t gi_len = static_cast<size_t>(
+				gi_exp * ((n_exp > 1u && s.per_exp_gidx) ? n_exp : 1u));
+			set_plane(gp, PlaneDtype::I32, PlaneLayout::InputVec, 0u, gi_exp, gi_str,
+			          gi_len);
+		}
+	}
+	return wb;
+}
+
+HipWeight awq_gptq_test_weight(const AwqGptqTestSpec &s, uint32_t K, uint32_t R, uintptr_t base)
+{
+	const WeightBundle wb = awq_gptq_test_bundle(s, K, R, 1u);
+	HipWeight w{};
+	w.format = wb.format;
+	w.type = wb.ggml_type;
+	w.n_planes = wb.n_planes;
+	w.bits = wb.bits;
+	w.group_size = wb.group_size;
+	w.format_flags = wb.format_flags;
+	w.format_meta[0] = wb.format_meta[0];
+	w.format_meta[1] = wb.format_meta[1];
+	for (uint32_t p = 0u; p < wb.n_planes; p++) {
+		w.plane_dtypes[p] = wb.planes[p].dtype;
+		w.plane_layouts[p] = wb.planes[p].layout;
+		w.bufs[p] = wmma_ptr(base + 0x100u * p);
+		w.row_bytes[p] = wb.planes[p].row_bytes;
+		w.plane_bytes[p] = wb.planes[p].nbytes;
+		w.tile_r[p] = wb.planes[p].tile_r;
+		w.tile_k[p] = wb.planes[p].tile_k;
+		w.tile_row_phase[p] = 0u;
+	}
+	w.K = K;
+	w.R = R;
+	return w;
+}
+
+HipExpertWeight awq_gptq_test_expert(const AwqGptqTestSpec &s, uint32_t K, uint32_t R,
+                                     uint32_t n_local, uintptr_t base)
+{
+	const WeightBundle wb = awq_gptq_test_bundle(s, K, R, n_local);
+	HipExpertWeight e{};
+	e.format = wb.format;
+	e.type = wb.ggml_type;
+	e.n_planes = wb.n_planes;
+	e.bits = wb.bits;
+	e.group_size = wb.group_size;
+	e.format_flags = wb.format_flags;
+	e.format_meta[0] = wb.format_meta[0];
+	e.format_meta[1] = wb.format_meta[1];
+	for (uint32_t p = 0u; p < wb.n_planes; p++) {
+		const WeightPlane &pl = wb.planes[p];
+		e.plane_dtypes[p] = pl.dtype;
+		e.plane_layouts[p] = pl.layout;
+		e.bufs[p] = wmma_ptr(base + 0x100u * p);
+		e.row_bytes[p] = pl.row_bytes;
+		e.plane_bytes[p] = pl.nbytes;
+		e.tile_r[p] = pl.tile_r;
+		e.tile_k[p] = pl.tile_k;
+		e.expert_stride[p] = pl.expert_stride;
+	}
+	e.K = K;
+	e.R = R;
+	e.n_local = n_local;
+	return e;
+}
+
+void test_hip_awq_gptq_registry()
+{
+	std::printf("[test_hip_awq_gptq_registry]\n");
+
+	struct MockLoader {
+		std::vector<std::string> names;
+		int fail_at = -1;
+	};
+	auto mock_get_fn = [](void *ctx, const char *name, hipFunction_t &out) -> int {
+		auto &ml = *static_cast<MockLoader *>(ctx);
+		const int idx = static_cast<int>(ml.names.size());
+		if (ml.fail_at == idx)
+			return -ENOENT;
+		ml.names.emplace_back(name);
+		out = reinterpret_cast<hipFunction_t>(static_cast<uintptr_t>(idx + 1));
+		return 0;
+	};
+
+	WmmaCapture cap;
+	int dummy = 0;
+	const uint64_t dummy_p = reinterpret_cast<uintptr_t>(&dummy);
+	HipQuantLaunchCtx lc{};
+	lc.ctx = &cap;
+	lc.dummy_buf = &dummy;
+	lc.launch_kernel = wmma_capture_launch;
+	auto with_path = [&](MatmulPath p) {
+		HipQuantLaunchCtx c = lc;
+		c.matmul_path = p;
+		return c;
+	};
+
+	static const char *const kAwqGptqSymbols[6] = {
+		"matmul_awq_gptq_gemv",
+		"matmul_awq_gptq_wmma",
+		"moe_gate_up_swiglu_awq_gptq",
+		"moe_down_weighted_reduce_awq_gptq",
+		"moe_grouped_gate_up_swiglu_awq_gptq_wmma",
+		"moe_grouped_down_awq_gptq_wmma",
+	};
+
+	const AwqGptqTestSpec sp_awq_gemm{
+		kAwqGptqKindAwqGemm, 4u, 32u, PlaneDtype::F16, true, false, false, false};
+	const AwqGptqTestSpec sp_awq_gemv{
+		kAwqGptqKindAwqGemv, 4u, 16u, PlaneDtype::BF16, true, false, false, false};
+	const AwqGptqTestSpec sp_gptq4_v1_no_gi{
+		kAwqGptqKindGptq, 4u, 32u, PlaneDtype::F16, true, true, false, false};
+	const AwqGptqTestSpec sp_gptq4_v1_gi{
+		kAwqGptqKindGptq, 4u, 32u, PlaneDtype::F32, true, true, true, false};
+	const AwqGptqTestSpec sp_gptq4_v2_sym{
+		kAwqGptqKindGptq, 4u, 32u, PlaneDtype::BF16, false, false, false, false};
+	const AwqGptqTestSpec sp_gptq8_gi{
+		kAwqGptqKindGptq, 8u, 32u, PlaneDtype::F16, true, false, true, true};
+
+	/* 1. Registry presence, symbol table order, and capabilities */
+	HipQuantRegistry reg;
+	MockLoader loader;
+	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
+	CHECK(loader.names.size() == kSymTotal);
+	cap.names = &loader.names;
+
+	CHECK(reg.find(WeightFormat::AwqGptq) != nullptr);
+	CHECK(std::strcmp(reg.find(WeightFormat::AwqGptq)->name, "awq_gptq") == 0);
+	CHECK(reg.supports_grouped_moe(WeightFormat::AwqGptq));
+	CHECK(!reg.supports_matmul_blocks(WeightFormat::AwqGptq));
+	for (size_t i = 0u; i < 6u; i++)
+		CHECK_EQ_STR(loader.names[kSymAwqGptq + i], kAwqGptqSymbols[i]);
+
+	/* 2. Symbol-load rollback across all AwqGptq slots + reset() */
+	void *const x_ptr = wmma_ptr(0xA000u);
+	void *const y_ptr = wmma_ptr(0xC000u);
+	const HipWeight fw = awq_gptq_test_weight(sp_gptq4_v1_gi, 64u, 80u, 0x1000u);
+	auto awq_gptq_unloaded = [&](const HipQuantRegistry &r) -> bool {
+		cap.launches.clear();
+		bool ok = true;
+		ok = ok && r.launch_matmul(lc, x_ptr, 1u, fw, nullptr, y_ptr) < 0;
+		ok = ok && r.launch_matmul(lc, x_ptr, 8u, fw, nullptr, y_ptr) < 0;
+		const HipExpertWeight fe =
+			awq_gptq_test_expert(sp_gptq4_v1_gi, 64u, 64u, 4u, 0x2000u);
+		ok = ok && r.launch_moe_gate_up(lc, x_ptr, fe, fe, false, wmma_ptr(0xD000u),
+		                                wmma_ptr(0xE000u), 2u, 64u, 64u, 2u, 0u, 4u) < 0;
+		ok = ok && r.launch_moe_down(lc, wmma_ptr(0xE000u), fe, wmma_ptr(0xD000u),
+		                             wmma_ptr(0xF000u), wmma_ptr(0x9000u), 2u, 64u, 64u, 2u,
+		                             0u, 4u) < 0;
+		ok = ok && r.launch_moe_grouped_gate_up(lc, wmma_ptr(0x5000u), fe, fe, false,
+		                                        wmma_ptr(0x6000u), wmma_ptr(0x7000u),
+		                                        wmma_ptr(0x8000u), 4u, 64u, 64u) < 0;
+		ok = ok && r.launch_moe_grouped_down(lc, wmma_ptr(0x8000u), fe, wmma_ptr(0x6000u),
+		                                     wmma_ptr(0x7000u), wmma_ptr(0x9000u), 4u, 64u,
+		                                     64u) < 0;
+		ok = ok && !r.supports_grouped_moe_layer(fe, fe, false, fe);
+		return ok && cap.launches.empty();
+	};
+	for (size_t slot = kSymAwqGptq; slot < kSymTotal; slot++) {
+		HipQuantRegistry r;
+		MockLoader fl;
+		fl.fail_at = static_cast<int>(slot);
+		CHECK(r.load_functions(&fl, mock_get_fn) == -ENOENT);
+		CHECK(fl.names.size() == slot);
+		CHECK(awq_gptq_unloaded(r));
+	}
+	reg.reset();
+	CHECK(awq_gptq_unloaded(reg));
+	loader.names.clear();
+	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
+	CHECK(loader.names.size() == kSymTotal);
+
+	/* 3. Bundle validation (dense + 3D experts + materialized g_idx bounds + negative cases) */
+	{
+		for (const AwqGptqTestSpec &sp : {sp_awq_gemm, sp_awq_gemv, sp_gptq4_v1_no_gi,
+		                                  sp_gptq4_v1_gi, sp_gptq4_v2_sym, sp_gptq8_gi}) {
+			const uint32_t K = (sp.kind == kAwqGptqKindAwqGemv) ? 128u : 64u;
+			const uint32_t R = 48u;
+			CHECK(reg.validate_bundle(awq_gptq_test_bundle(sp, K, R, 1u), K, R,
+			                          false) == 0);
+			CHECK(reg.validate_bundle(awq_gptq_test_bundle(sp, K, R, 4u), K, R, true) ==
+			      0);
+		}
+		/* Negative geometry / metadata / g_idx checks */
+		{
+			WeightBundle bad = awq_gptq_test_bundle(sp_awq_gemm, 64u, 48u, 1u);
+			bad.format_meta[0] = 40u; /* R mismatch */
+			CHECK(reg.validate_bundle(bad, 64u, 48u, false) == -EINVAL);
+			bad = awq_gptq_test_bundle(sp_awq_gemv, 128u, 48u, 1u);
+			bad.format_meta[0] = 48u; /* AwqGemv requires format_meta[0] == 0 */
+			CHECK(reg.validate_bundle(bad, 128u, 48u, false) == -EINVAL);
+			bad = awq_gptq_test_bundle(sp_awq_gemm, 64u, 48u, 1u);
+			bad.format_meta[1] = 1u; /* reserved meta must be 0 */
+			CHECK(reg.validate_bundle(bad, 64u, 48u, false) == -EINVAL);
+			bad = awq_gptq_test_bundle(sp_awq_gemm, 64u, 48u, 1u);
+			bad.format_flags |= kAwqGptqFlagHasGIdx; /* AwqGemm cannot have g_idx */
+			CHECK(reg.validate_bundle(bad, 64u, 48u, false) == -EINVAL);
+			bad = awq_gptq_test_bundle(sp_gptq4_v2_sym, 64u, 48u, 1u);
+			bad.format_flags |=
+				kAwqGptqFlagZeroPlusOne; /* zero_plus_one requires qzeros */
+			CHECK(reg.validate_bundle(bad, 64u, 48u, false) == -EINVAL);
+
+			/* Materialized g_idx out-of-range rejected */
+			std::vector<int32_t> p0(8u * 48u, 0);
+			std::vector<float> p1(2u * 48u, 1.0f);
+			std::vector<int32_t> p2(2u * 6u, 0);
+			std::vector<int32_t> gi(64u, 0);
+			WeightBundle mat = awq_gptq_test_bundle(sp_gptq4_v1_gi, 64u, 48u, 1u);
+			mat.materialized = true;
+			mat.planes[0].data = reinterpret_cast<const uint8_t *>(p0.data());
+			mat.planes[1].data = reinterpret_cast<const uint8_t *>(p1.data());
+			mat.planes[2].data = reinterpret_cast<const uint8_t *>(p2.data());
+			mat.planes[3].data = reinterpret_cast<const uint8_t *>(gi.data());
+			CHECK(reg.validate_bundle(mat, 64u, 48u, false) == 0);
+			gi[17] = 2; /* >= ng (64 / 32 = 2) */
+			CHECK(reg.validate_bundle(mat, 64u, 48u, false) == -EINVAL);
+			gi[17] = -1;
+			CHECK(reg.validate_bundle(mat, 64u, 48u, false) == -EINVAL);
+		}
+	}
+
+	/* 4. launch_embed and launch_matmul_blocks return -ENOTSUP */
+	{
+		cap.launches.clear();
+		CHECK(reg.launch_embed(lc, fw, wmma_ptr(0x400u), wmma_ptr(0x300u), 2u, 64u, -1) ==
+		      -ENOTSUP);
+		CHECK(reg.launch_matmul_blocks(lc, x_ptr, 1u, fw, y_ptr, 80u, 1u, wmma_ptr(0xD100u),
+		                               wmma_ptr(0xD200u), wmma_ptr(0xD300u), 1u,
+		                               false) == -ENOTSUP);
+		CHECK(cap.launches.empty());
+	}
+
+	/* 5. Dense GEMV & WMMA routing + exact args across all AWQ/GPTQ variants */
+	{
+		cap.sig = kSigAwqGptqDense;
+		for (const AwqGptqTestSpec &sp : {sp_awq_gemm, sp_awq_gemv, sp_gptq4_v1_no_gi,
+		                                  sp_gptq4_v1_gi, sp_gptq4_v2_sym, sp_gptq8_gi}) {
+			const uint32_t K = (sp.kind == kAwqGptqKindAwqGemv) ? 128u : 64u;
+			const uint32_t R = 72u; /* multiple of 8 (AwqGemm/Gptq), unaligned to 64 */
+			const HipWeight w = awq_gptq_test_weight(sp, K, R, 0x1000u);
+			const uint64_t qz_addr = sp.has_qzeros ? (0x1000u + 0x200u) : dummy_p;
+			const uint64_t gi_addr =
+				sp.has_gidx
+					? (0x1000u + 0x100u * awq_gptq_g_idx_plane(w.format_flags))
+					: dummy_p;
+			const uint32_t z_rb = sp.has_qzeros ? w.row_bytes[2] : 0u;
+			auto args = [&](uint32_t n, bool bias) -> std::vector<uint64_t> {
+				return {0xA000u,
+				        0x1000u,
+				        0x1100u,
+				        qz_addr,
+				        gi_addr,
+				        bias ? 0xB000u : dummy_p,
+				        0xC000u,
+				        n,
+				        K,
+				        R,
+				        w.bits,
+				        w.group_size,
+				        static_cast<uint32_t>(w.plane_dtypes[1]),
+				        w.format_flags,
+				        w.row_bytes[0],
+				        w.row_bytes[1],
+				        z_rb,
+				        bias ? 1u : 0u};
+			};
+			for (uint32_t n : {1u, 4u, 7u}) {
+				cap.launches.clear();
+				CHECK(reg.launch_matmul(lc, x_ptr, n, w, wmma_ptr(0xB000u),
+				                        y_ptr) == 0);
+				CHECK(wmma_expect_launch(cap, "matmul_awq_gptq_gemv", (R + 3u) / 4u,
+				                         n, 128u, args(n, true)));
+			}
+			for (uint32_t n : {8u, 16u, 64u, 65u}) {
+				cap.launches.clear();
+				CHECK(reg.launch_matmul(lc, x_ptr, n, w, nullptr, y_ptr) == 0);
+				CHECK(wmma_expect_launch(cap, "matmul_awq_gptq_wmma",
+				                         (R + 63u) / 64u, (n + 63u) / 64u, 128u,
+				                         args(n, false)));
+			}
+		}
+
+		/* Explicit MatmulPath overrides: Scalar -> GEMV, Wmma -> WMMA, Mpp -> -ENOTSUP for n >= 8 */
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(with_path(MatmulPath::Scalar), x_ptr, 64u, fw, nullptr,
+		                        y_ptr) == 0);
+		CHECK(cap.launches.size() == 1u && cap.launches[0].name == "matmul_awq_gptq_gemv" &&
+		      cap.launches[0].gx == (fw.R + 3u) / 4u && cap.launches[0].gy == 64u);
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(with_path(MatmulPath::Wmma), x_ptr, 8u, fw, nullptr,
+		                        y_ptr) == 0);
+		CHECK(cap.launches.size() == 1u && cap.launches[0].name == "matmul_awq_gptq_wmma" &&
+		      cap.launches[0].gx == 2u && cap.launches[0].gy == 1u);
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(with_path(MatmulPath::Mpp), x_ptr, 8u, fw, nullptr,
+		                        y_ptr) == -ENOTSUP);
+		CHECK(cap.launches.empty());
+		CHECK(reg.launch_matmul(with_path(MatmulPath::Mpp), x_ptr, 7u, fw, nullptr,
+		                        y_ptr) == 0);
+		CHECK(cap.launches.size() == 1u && cap.launches[0].name == "matmul_awq_gptq_gemv");
+
+		/* Guards */
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(lc, x_ptr, 0u, fw, nullptr, y_ptr) == 0);
+		CHECK(reg.launch_matmul(lc, nullptr, 4u, fw, nullptr, y_ptr) == -EINVAL);
+		CHECK(reg.launch_matmul(lc, x_ptr, 4u, fw, nullptr, nullptr) == -EINVAL);
+		HipWeight bad_w = fw;
+		bad_w.bufs[3] = nullptr;
+		CHECK(reg.launch_matmul(lc, x_ptr, 4u, bad_w, nullptr, y_ptr) == -EINVAL);
+		CHECK(cap.launches.empty());
+
+		/* Row-sliced 2D AwqGemv regression (simulates HipBackend::upload_matrix_row_ranges) */
+		{
+			const uint32_t K = 128u;
+			const uint32_t R_parent = 96u;
+			WeightBundle parent_wb = awq_gptq_test_bundle(sp_awq_gemv, K, R_parent, 1u);
+			CHECK(parent_wb.format_meta[0] == 0u);
+			std::vector<uint8_t> p0_buf(parent_wb.planes[0].nbytes, 0u);
+			std::vector<uint8_t> p1_buf(parent_wb.planes[1].nbytes, 0u);
+			std::vector<uint8_t> p2_buf(parent_wb.planes[2].nbytes, 0u);
+			parent_wb.materialized = true;
+			parent_wb.planes[0].data = p0_buf.data();
+			parent_wb.planes[1].data = p1_buf.data();
+			parent_wb.planes[2].data = p2_buf.data();
+			CHECK(reg.validate_bundle(parent_wb, K, R_parent, false) == 0);
+
+			const uint32_t slice_rows[2] = {32u, 64u};
+			uint64_t row_off = 0u;
+			for (uint32_t s = 0u; s < 2u; s++) {
+				size_t offs[kMaxWeightPlanes]{};
+				size_t bytes[kMaxWeightPlanes]{};
+				uint16_t phases[kMaxWeightPlanes]{};
+				for (uint32_t p = 0u; p < parent_wb.n_planes; p++) {
+					CHECK(weight_plane_row_slice_span(
+						      parent_wb.planes[p], R_parent, row_off,
+						      slice_rows[s], offs[p], bytes[p],
+						      &phases[p]) == 0);
+				}
+				const WeightBundle wb_slice =
+					make_sliced_weight_bundle(parent_wb, offs, bytes, phases);
+				CHECK(wb_slice.format_meta[0] == 0u);
+				CHECK(reg.validate_bundle(wb_slice, K, slice_rows[s], false) == 0);
+
+				WeightBundle wb_bad = wb_slice;
+				wb_bad.format_meta[0] = R_parent;
+				CHECK(reg.validate_bundle(wb_bad, K, slice_rows[s], false) ==
+				      -EINVAL);
+				wb_bad.format_meta[0] = slice_rows[s];
+				CHECK(reg.validate_bundle(wb_bad, K, slice_rows[s], false) ==
+				      -EINVAL);
+
+				HipWeight hw_slice{};
+				hw_slice.format = wb_slice.format;
+				hw_slice.type = wb_slice.ggml_type;
+				hw_slice.n_planes = wb_slice.n_planes;
+				hw_slice.bits = wb_slice.bits;
+				hw_slice.group_size = wb_slice.group_size;
+				hw_slice.format_flags = wb_slice.format_flags;
+				hw_slice.format_meta[0] = wb_slice.format_meta[0];
+				hw_slice.format_meta[1] = wb_slice.format_meta[1];
+				hw_slice.K = K;
+				hw_slice.R = slice_rows[s];
+				for (uint32_t p = 0u; p < wb_slice.n_planes; p++) {
+					hw_slice.plane_dtypes[p] = wb_slice.planes[p].dtype;
+					hw_slice.plane_layouts[p] = wb_slice.planes[p].layout;
+					hw_slice.bufs[p] = wmma_ptr(0x2000u + 0x100u * p);
+					hw_slice.row_bytes[p] = wb_slice.planes[p].row_bytes;
+					hw_slice.plane_bytes[p] = bytes[p];
+					hw_slice.tile_r[p] = wb_slice.planes[p].tile_r;
+					hw_slice.tile_k[p] = wb_slice.planes[p].tile_k;
+					hw_slice.tile_row_phase[p] = phases[p];
+				}
+
+				cap.launches.clear();
+				CHECK(reg.launch_matmul(lc, x_ptr, 1u, hw_slice, nullptr, y_ptr) ==
+				      0);
+				CHECK(cap.launches.size() == 1u &&
+				      cap.launches[0].name == "matmul_awq_gptq_gemv" &&
+				      cap.launches[0].args[9] == slice_rows[s]);
+				cap.launches.clear();
+				CHECK(reg.launch_matmul(lc, x_ptr, 8u, hw_slice, nullptr, y_ptr) ==
+				      0);
+				CHECK(cap.launches.size() == 1u &&
+				      cap.launches[0].name == "matmul_awq_gptq_wmma" &&
+				      cap.launches[0].args[9] == slice_rows[s]);
+
+				HipWeight hw_bad = hw_slice;
+				hw_bad.format_meta[0] = R_parent;
+				cap.launches.clear();
+				CHECK(reg.launch_matmul(lc, x_ptr, 1u, hw_bad, nullptr, y_ptr) ==
+				      -EINVAL);
+				hw_bad.format_meta[0] = slice_rows[s];
+				CHECK(reg.launch_matmul(lc, x_ptr, 1u, hw_bad, nullptr, y_ptr) ==
+				      -EINVAL);
+				CHECK(cap.launches.empty());
+
+				row_off += slice_rows[s];
+			}
+		}
+	}
+
+	/* 6. MoE decode (separate mixed variants, fused gate_up, shared vs per-expert g_idx) */
+	{
+		const uint32_t d_model = 128u, d_ff = 96u, top_k = 2u, n_tokens = 3u;
+		void *const ids = wmma_ptr(0xD000u), *const act = wmma_ptr(0xE000u);
+		void *const wts = wmma_ptr(0xF000u), *const out = wmma_ptr(0x9000u);
+		const HipExpertWeight g_v1 =
+			awq_gptq_test_expert(sp_gptq4_v1_gi, d_model, d_ff, 4u, 0x2000u);
+		const HipExpertWeight u_gemm =
+			awq_gptq_test_expert(sp_awq_gemm, d_model, d_ff, 4u, 0x3000u);
+		const HipExpertWeight d_q8 =
+			awq_gptq_test_expert(sp_gptq8_gi, d_ff, d_model, 4u, 0x4000u);
+		const HipExpertWeight d_sym =
+			awq_gptq_test_expert(sp_gptq4_v2_sym, d_ff, d_model, 4u, 0x4800u);
+		CHECK(g_v1.expert_stride[3] == 0u);
+		CHECK(d_q8.expert_stride[3] == static_cast<uint64_t>(d_ff) * 4u);
+
+		cap.sig = kSigAwqGptqGateUp;
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g_v1, u_gemm, false, ids, act, n_tokens,
+		                             d_model, d_ff, top_k, 1u, 3u) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_gate_up_swiglu_awq_gptq", (d_ff + 3u) / 4u,
+		                         n_tokens * top_k, 128u,
+		                         {0xA000u,
+		                          0x2000u,
+		                          0x2100u,
+		                          0x2200u,
+		                          0x2300u,
+		                          0x3000u,
+		                          0x3100u,
+		                          0x3200u,
+		                          dummy_p,
+		                          0xD000u,
+		                          0xE000u,
+		                          n_tokens,
+		                          d_model,
+		                          d_ff,
+		                          top_k,
+		                          1u,
+		                          3u,
+		                          0u,
+		                          g_v1.bits,
+		                          g_v1.group_size,
+		                          static_cast<uint32_t>(g_v1.plane_dtypes[1]),
+		                          g_v1.format_flags,
+		                          g_v1.row_bytes[0],
+		                          g_v1.row_bytes[1],
+		                          g_v1.row_bytes[2],
+		                          u_gemm.bits,
+		                          u_gemm.group_size,
+		                          static_cast<uint32_t>(u_gemm.plane_dtypes[1]),
+		                          u_gemm.format_flags,
+		                          u_gemm.row_bytes[0],
+		                          u_gemm.row_bytes[1],
+		                          u_gemm.row_bytes[2],
+		                          g_v1.expert_stride[0],
+		                          g_v1.expert_stride[1],
+		                          g_v1.expert_stride[2],
+		                          0u,
+		                          u_gemm.expert_stride[0],
+		                          u_gemm.expert_stride[1],
+		                          u_gemm.expert_stride[2],
+		                          0u}));
+
+		/* Fused gate+up AwqGemv */
+		const HipExpertWeight gf_gemv =
+			awq_gptq_test_expert(sp_awq_gemv, d_model, 2u * d_ff, 4u, 0x2400u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, gf_gemv, gf_gemv, true, ids, act, n_tokens,
+		                             d_model, d_ff, top_k, 0u, 4u) == 0);
+		CHECK(cap.launches.size() == 1u &&
+		      cap.launches[0].name == "moe_gate_up_swiglu_awq_gptq" &&
+		      cap.launches[0].args[17] == 1u);
+
+		/* MoE down: GPTQ 8-bit with per-expert g_idx (stride = d_ff * 4) + GPTQ 4-bit v2 symmetric */
+		cap.sig = kSigAwqGptqDown;
+		cap.launches.clear();
+		CHECK(reg.launch_moe_down(lc, act, d_q8, ids, wts, out, n_tokens, d_model, d_ff,
+		                          top_k, 0u, 4u) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_down_weighted_reduce_awq_gptq",
+		                         (d_model + 3u) / 4u, n_tokens, 128u,
+		                         {0xE000u,
+		                          0x4000u,
+		                          0x4100u,
+		                          0x4200u,
+		                          0x4300u,
+		                          0xD000u,
+		                          0xF000u,
+		                          0x9000u,
+		                          n_tokens,
+		                          d_model,
+		                          d_ff,
+		                          top_k,
+		                          0u,
+		                          4u,
+		                          d_q8.bits,
+		                          d_q8.group_size,
+		                          static_cast<uint32_t>(d_q8.plane_dtypes[1]),
+		                          d_q8.format_flags,
+		                          d_q8.row_bytes[0],
+		                          d_q8.row_bytes[1],
+		                          d_q8.row_bytes[2],
+		                          d_q8.expert_stride[0],
+		                          d_q8.expert_stride[1],
+		                          d_q8.expert_stride[2],
+		                          d_q8.expert_stride[3]}));
+
+		cap.launches.clear();
+		CHECK(reg.launch_moe_down(lc, act, d_sym, ids, wts, out, n_tokens, d_model, d_ff,
+		                          top_k, 2u, 4u) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_down_weighted_reduce_awq_gptq",
+		                         (d_model + 3u) / 4u, n_tokens, 128u,
+		                         {0xE000u,
+		                          0x4800u,
+		                          0x4900u,
+		                          dummy_p,
+		                          dummy_p,
+		                          0xD000u,
+		                          0xF000u,
+		                          0x9000u,
+		                          n_tokens,
+		                          d_model,
+		                          d_ff,
+		                          top_k,
+		                          2u,
+		                          4u,
+		                          d_sym.bits,
+		                          d_sym.group_size,
+		                          static_cast<uint32_t>(d_sym.plane_dtypes[1]),
+		                          d_sym.format_flags,
+		                          d_sym.row_bytes[0],
+		                          d_sym.row_bytes[1],
+		                          0u,
+		                          d_sym.expert_stride[0],
+		                          d_sym.expert_stride[1],
+		                          0u,
+		                          0u}));
+
+		/* Guards */
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g_v1, u_gemm, false, ids, act, n_tokens,
+		                             d_model, d_ff, top_k, 0u, 5u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, act, d_q8, ids, wts, out, n_tokens, d_model, d_ff,
+		                          top_k, 3u, 2u) == -EINVAL);
+		const HipExpertWeight ggml_up =
+			wmma_ggml_expert(GgmlType::F32, d_model, d_ff, 4u, 0x3000u);
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g_v1, ggml_up, false, ids, act, n_tokens,
+		                             d_model, d_ff, top_k, 0u, 4u) == -ENOTSUP);
+		CHECK(cap.launches.empty());
+	}
+
+	/* 7. Token-grouped MoE prefill WMMA + per-layer grouped veto */
+	{
+		const uint32_t d_model = 128u, d_ff = 96u, max_tiles = 5u;
+		void *const sorted_x = wmma_ptr(0x5000u), *const tile_map = wmma_ptr(0x6000u);
+		void *const tile_cnt = wmma_ptr(0x7000u), *const act = wmma_ptr(0x8000u),
+			    *const out = wmma_ptr(0x9000u);
+		const HipExpertWeight g =
+			awq_gptq_test_expert(sp_gptq4_v1_gi, d_model, d_ff, 4u, 0x2000u);
+		const HipExpertWeight u =
+			awq_gptq_test_expert(sp_awq_gemv, d_model, d_ff, 4u, 0x3000u);
+		const HipExpertWeight d =
+			awq_gptq_test_expert(sp_gptq8_gi, d_ff, d_model, 4u, 0x4000u);
+		const HipExpertWeight gf =
+			awq_gptq_test_expert(sp_awq_gemm, d_model, 2u * d_ff, 4u, 0x2000u);
+
+		CHECK(reg.supports_grouped_moe_layer(g, u, false, d));
+		CHECK(reg.supports_grouped_moe_layer(gf, gf, true, d));
+		CHECK(!reg.supports_grouped_moe_layer(
+			g, awq_gptq_test_expert(sp_awq_gemv, d_model, 64u, 4u, 0x3000u), false, d));
+		CHECK(!reg.supports_grouped_moe_layer(
+			g, u, false, awq_gptq_test_expert(sp_gptq8_gi, 64u, d_model, 4u, 0x4000u)));
+		{
+			HipExpertWeight odd_fused =
+				awq_gptq_test_expert(sp_awq_gemv, d_model, 65u, 4u, 0x2000u);
+			CHECK(!reg.supports_grouped_moe_layer(odd_fused, odd_fused, true, d));
+		}
+
+		cap.sig = kSigAwqGptqGroupGU;
+		cap.launches.clear();
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, false, tile_map, tile_cnt,
+		                                     act, max_tiles, d_model, d_ff) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_grouped_gate_up_swiglu_awq_gptq_wmma",
+		                         (d_ff + 63u) / 64u, max_tiles, 128u,
+		                         {0x5000u,
+		                          0x2000u,
+		                          0x2100u,
+		                          0x2200u,
+		                          0x2300u,
+		                          0x3000u,
+		                          0x3100u,
+		                          0x3200u,
+		                          dummy_p,
+		                          0x6000u,
+		                          0x7000u,
+		                          0x8000u,
+		                          d_model,
+		                          d_ff,
+		                          0u,
+		                          g.bits,
+		                          g.group_size,
+		                          static_cast<uint32_t>(g.plane_dtypes[1]),
+		                          g.format_flags,
+		                          g.row_bytes[0],
+		                          g.row_bytes[1],
+		                          g.row_bytes[2],
+		                          u.bits,
+		                          u.group_size,
+		                          static_cast<uint32_t>(u.plane_dtypes[1]),
+		                          u.format_flags,
+		                          u.row_bytes[0],
+		                          u.row_bytes[1],
+		                          u.row_bytes[2],
+		                          g.expert_stride[0],
+		                          g.expert_stride[1],
+		                          g.expert_stride[2],
+		                          0u,
+		                          u.expert_stride[0],
+		                          u.expert_stride[1],
+		                          u.expert_stride[2],
+		                          0u}));
+
+		cap.launches.clear();
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, gf, gf, true, tile_map, tile_cnt,
+		                                     act, max_tiles, d_model, d_ff) == 0);
+		CHECK(cap.launches.size() == 1u &&
+		      cap.launches[0].name == "moe_grouped_gate_up_swiglu_awq_gptq_wmma" &&
+		      cap.launches[0].args[14] == 1u);
+
+		cap.sig = kSigAwqGptqGroupDn;
+		cap.launches.clear();
+		CHECK(reg.launch_moe_grouped_down(lc, act, d, tile_map, tile_cnt, out, max_tiles,
+		                                  d_ff, d_model) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_grouped_down_awq_gptq_wmma",
+		                         (d_model + 63u) / 64u, max_tiles, 128u,
+		                         {0x8000u,
+		                          0x4000u,
+		                          0x4100u,
+		                          0x4200u,
+		                          0x4300u,
+		                          0x6000u,
+		                          0x7000u,
+		                          0x9000u,
+		                          d_ff,
+		                          d_model,
+		                          d.bits,
+		                          d.group_size,
+		                          static_cast<uint32_t>(d.plane_dtypes[1]),
+		                          d.format_flags,
+		                          d.row_bytes[0],
+		                          d.row_bytes[1],
+		                          d.row_bytes[2],
+		                          d.expert_stride[0],
+		                          d.expert_stride[1],
+		                          d.expert_stride[2],
+		                          d.expert_stride[3]}));
+
+		/* Scalar / Mpp rejected for grouped MoE */
+		cap.launches.clear();
+		for (MatmulPath p : {MatmulPath::Scalar, MatmulPath::Mpp}) {
+			CHECK(reg.launch_moe_grouped_gate_up(with_path(p), sorted_x, g, u, false,
+			                                     tile_map, tile_cnt, act, max_tiles,
+			                                     d_model, d_ff) == -ENOTSUP);
+			CHECK(reg.launch_moe_grouped_down(with_path(p), act, d, tile_map, tile_cnt,
+			                                  out, max_tiles, d_ff,
+			                                  d_model) == -ENOTSUP);
+		}
+		CHECK(cap.launches.empty());
+	}
+
+	/* 8. Direct hip_awq_gptq_quant_ops() partial load rollback */
+	{
+		const HipQuantOps &ops = hip_awq_gptq_quant_ops();
+		CHECK(ops.format == WeightFormat::AwqGptq);
+		CHECK(std::strcmp(ops.name, "awq_gptq") == 0);
+		auto empty = [](const AwqGptqHipState &s) -> bool {
+			return !s.fn_gemv && !s.fn_wmma && !s.fn_moe_gu && !s.fn_moe_down &&
+			       !s.fn_moe_grouped_gu_wmma && !s.fn_moe_grouped_down_wmma;
+		};
+		AwqGptqHipState st{};
+		MockLoader ok;
+		CHECK(ops.load_functions(&st, &ok, mock_get_fn, nullptr) == 0);
+		CHECK(ok.names.size() == 6u);
+		for (size_t i = 0u; i < 6u; i++)
+			CHECK_EQ_STR(ok.names[i], kAwqGptqSymbols[i]);
+		for (int slot = 0; slot < 6; slot++) {
+			MockLoader fl;
+			AwqGptqHipState again = st;
+			fl.fail_at = slot;
+			CHECK(ops.load_functions(&again, &fl, mock_get_fn, nullptr) == -ENOENT);
+			CHECK(empty(again));
+		}
+		ops.reset(&st, nullptr);
+		CHECK(empty(st));
+	}
+}
+
 /* Native FITQ v1.0 (Packed t2..t6, Plain8, Int8Row, PackedRow, uniform & mixed MoE) HIP handler & registry tests */
 void test_hip_fitq_registry()
 {
@@ -7216,7 +8045,7 @@ void test_hip_fitq_registry()
 		return u;
 	};
 
-	/* 1. Built-in WeightFormat::Fitq registration + kMaxEntries saturation (6 built-in + 10 custom = 16, 17th => -ENOSPC) */
+	/* 1. Built-in WeightFormat::Fitq registration + kMaxEntries saturation (7 built-in + 9 custom = 16, 17th => -ENOSPC) */
 	{
 		HipQuantRegistry r;
 		const HipQuantOps *found = r.find(WeightFormat::Fitq);
@@ -7251,7 +8080,7 @@ void test_hip_fitq_registry()
 			return o;
 		};
 		int dummy_st = 0;
-		for (uint32_t s = 0u; s < 10u; s++) {
+		for (uint32_t s = 0u; s < 9u; s++) {
 			CHECK(r.register_ops(make_custom(static_cast<WeightFormat>(91u + s), "custom_slot"), &dummy_st) == 0);
 		}
 		CHECK(r.register_ops(make_custom(static_cast<WeightFormat>(110u), "custom_overflow"), &dummy_st) == -ENOSPC);
@@ -13671,6 +14500,7 @@ void test_hip_head_screen(const std::string &mock_lib_path,
 		CHECK(reg.supports_matmul_blocks(WeightFormat::Fp4));
 		CHECK(!reg.supports_matmul_blocks(WeightFormat::Exl3));
 		CHECK(!reg.supports_matmul_blocks(WeightFormat::Fitq));
+		CHECK(!reg.supports_matmul_blocks(WeightFormat::AwqGptq));
 
 		struct Cap {
 			struct Rec { hipFunction_t fn; unsigned int gx, gy, bx; } last{};
@@ -18330,6 +19160,9 @@ void run_tests(const std::string &mock_lib_path)
 	/* 16. Native FP4 (NVFP4 block-16 & OCP MXFP4 block-32) registry, multi-plane accounting, GEMV/WMMA & MoE */
 	test_hip_fp4_registry();
 	test_hip_fp4_end_to_end(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+
+	/* 16b. Native AWQ & GPTQ (AwqGemm, AwqGemv, Gptq 4/8-bit) HIP registry, validation & MoE */
+	test_hip_awq_gptq_registry();
 
 	/* 17. Native FITQ v1.0 (t2..t6, plain8, int8row, packedrow, rotated & mixed-expert MoE) HIP registry & PLE E2E */
 	test_hip_fitq_registry();
