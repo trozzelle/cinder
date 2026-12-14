@@ -734,6 +734,7 @@ struct HipGlm5Hc {
 
 struct HipLayerWeights {
 	LayerKind kind = LayerKind::FullAttention;
+	uint32_t layer_index = 0u;
 
 	void         *attn_norm_w = nullptr;
 	void         *ffn_norm_w  = nullptr;
@@ -3309,7 +3310,11 @@ public:
 				rc = run_shared_expert_add(lw, n_tokens, proj_buf_);
 			return rc;
 		}
-		return run_dense_swiglu_body(lw, n_tokens, proj_buf_);
+		int rc = run_dense_swiglu_body(lw, n_tokens, proj_buf_);
+		if (rc == 0 && lw.ffn_post_norm_w)
+			rc = launch_rmsnorm(proj_buf_, 0u, lw.ffn_post_norm_w, proj_buf_, n_tokens,
+			                    cfg_.d_model, cfg_.rms_eps);
+		return rc;
 	}
 
 	int run_layer_split_moe_finish(uint32_t layer,
@@ -4952,6 +4957,7 @@ private:
 			{"split_qkv_rows", &HipBackend::fn_split_qkv_},
 			{"rope_apply", &HipBackend::fn_rope_},
 			{"rope_apply_batched", &HipBackend::fn_rope_batched_},
+			{"q_temp_scale", &HipBackend::fn_q_temp_scale_},
 			{"kv_cache_write", &HipBackend::fn_kv_write_},
 			{"kv_cache_write_paged", &HipBackend::fn_kv_write_paged_},
 			{"gqa_attention", &HipBackend::fn_gqa_attn_},
@@ -4995,6 +5001,9 @@ private:
 			{"moe_gather_sorted_x", &HipBackend::fn_moe_gather_},
 			{"moe_ungroup_weighted_reduce", &HipBackend::fn_moe_ungroup_},
 			{"moe_scatter_sorted_weights", &HipBackend::fn_moe_scatter_weights_},
+			{"moe_scale_x_slots", &HipBackend::fn_moe_scale_x_slots_},
+			{"moe_sum_slots", &HipBackend::fn_moe_sum_slots_},
+			{"moe_scale_rows", &HipBackend::fn_moe_scale_rows_},
 			{"moe_combine_i32_to_f32", &HipBackend::fn_moe_combine_i32_},
 			{"moe_reset_ovf_count", &HipBackend::fn_moe_reset_ovf_},
 			{"gqa_attention_paged_flash_d64", &HipBackend::fn_gqa_paged_flash_d64_},
@@ -5059,11 +5068,13 @@ private:
 	bool resolve_graph_kernels()
 	{
 		static const KernelSpec kGraphSpecs[] = {
-			{"rope_apply_ind",                 &HipBackend::fn_rope_ind_},
-			{"kv_cache_write_paged_ind",       &HipBackend::fn_kv_write_paged_ind_},
-			{"gqa_attention_paged_ind",            &HipBackend::fn_gqa_paged_ind_},
-			{"gqa_attention_paged_splitk_ind",     &HipBackend::fn_gqa_paged_splitk_ind_},
-			{"gqa_attention_paged_splitk_gqa_ind", &HipBackend::fn_gqa_paged_splitk_gqa_ind_},
+			{"rope_apply_ind", &HipBackend::fn_rope_ind_},
+			{"q_temp_scale_ind", &HipBackend::fn_q_temp_scale_ind_},
+			{"kv_cache_write_paged_ind", &HipBackend::fn_kv_write_paged_ind_},
+			{"gqa_attention_paged_ind", &HipBackend::fn_gqa_paged_ind_},
+			{"gqa_attention_paged_splitk_ind", &HipBackend::fn_gqa_paged_splitk_ind_},
+			{"gqa_attention_paged_splitk_gqa_ind",
+		         &HipBackend::fn_gqa_paged_splitk_gqa_ind_},
 		};
 		for (const auto &spec : kGraphSpecs) {
 			hipFunction_t &fn = this->*(spec.slot);
@@ -6605,6 +6616,9 @@ private:
 		free_dev(moe_logits_buf_);
 		free_dev(moe_exp_ids_buf_);
 		free_dev(moe_exp_weights_buf_);
+		free_dev(moe_ones_weights_buf_);
+		free_dev(moe_scaled_x_buf_);
+		free_dev(moe_slot_out_buf_);
 		free_dev(moe_act_buf_);
 		free_dev(moe_expert_offsets_buf_);
 		free_dev(moe_sorted_tok_idx_buf_);
@@ -6782,7 +6796,12 @@ private:
 		if (n_tokens <= scratch_tokens_ && x_norm_buf_ != nullptr &&
 		    qsa_scores_max_blk_ >= need_qsa_blk && qsa_sel_max_blk_ >= need_qsa_sel &&
 		    (!need_moe_scratch || scratch_d_ff_expert_ >= need_d_ff_exp) &&
+		    (!need_moe_scratch || !cfg_.moe_scale_input ||
+		     (moe_ones_weights_buf_ != nullptr && moe_scaled_x_buf_ != nullptr &&
+		      (cfg_.n_experts_used <= 1u || moe_slot_out_buf_ != nullptr))) &&
 		    (moe_tile_map_buf_ != nullptr || !moe_group_scratch_wanted()) &&
+		    (!moe_group_scratch_wanted() || !cfg_.moe_scale_input ||
+		     moe_sorted_weights_buf_ != nullptr) &&
 		    (dn_q_norm_buf_ != nullptr || !dn_chunk_scratch_wanted()) &&
 		    (mla_q_buf_ != nullptr || !mla_scratch_wanted()) &&
 		    (mla_kvb_buf_ != nullptr || !mla_prefill_scratch_wanted()) &&
@@ -6824,7 +6843,8 @@ private:
 			}
 		}
 
-		if (!experts_only_ && d_ff > 0u && (!layers_.empty() || mtp_.loaded)) {
+		if (!experts_only_ && d_ff > 0u && cfg_.has_any_dense_ffn_layer() &&
+		    (!layers_.empty() || mtp_.loaded)) {
 			ffn_gate_buf_ = alloc_dev(static_cast<size_t>(cap) * d_ff * sizeof(float));
 			ffn_up_buf_   = alloc_dev(static_cast<size_t>(cap) * d_ff * sizeof(float));
 			if (!ffn_gate_buf_ || !ffn_up_buf_)
@@ -6863,6 +6883,23 @@ private:
 				if (!moe_logits_buf_)
 					goto oom;
 			}
+			if (cfg_.moe_scale_input) {
+				const size_t n_slots = static_cast<size_t>(cap) * top_k;
+				moe_ones_weights_buf_ = alloc_dev(n_slots * sizeof(float));
+				moe_scaled_x_buf_ = alloc_dev(n_slots * d * sizeof(float));
+				if (top_k > 1u)
+					moe_slot_out_buf_ = alloc_dev(n_slots * d * sizeof(float));
+				if (!moe_ones_weights_buf_ || !moe_scaled_x_buf_ ||
+				    (top_k > 1u && !moe_slot_out_buf_))
+					goto oom;
+				std::vector<float> ones(n_slots, 1.0f);
+				rc = memcpy_async(moe_ones_weights_buf_, ones.data(),
+				                  n_slots * sizeof(float), kHipMemcpyHostToDevice);
+				if (rc == 0)
+					rc = sync();
+				if (rc != 0)
+					goto oom;
+			}
 			if (moe_limit_scratch_wanted()) {
 				/* clamped-SwiGLU experts run one at a time over the tokens routed to them (run_moe_limited_experts) */
 				moe_lim_x_buf_    = alloc_dev(static_cast<size_t>(cap) * d * sizeof(float));
@@ -6897,6 +6934,11 @@ private:
 			    !moe_tile_map_buf_ || !moe_tile_count_buf_ || !moe_sorted_x_buf_)
 				goto oom;
 			moe_group_n_local_ = n_local;
+			if (cfg_.moe_scale_input) {
+				moe_sorted_weights_buf_ = alloc_dev(n_slots * sizeof(float));
+				if (!moe_sorted_weights_buf_)
+					goto oom;
+			}
 			if (cfg_.d_model >= 512u) {
 				constexpr uint32_t kL3MaxTok = 32u;
 				constexpr size_t   kOvfCap   = 262144u;
@@ -6907,7 +6949,9 @@ private:
 				 * moe_ungroup_weighted_reduce path. alloc_zero_dev drains stream_ after each memset, so a
 				 * rollback never frees a slab while a memset on it is still in flight.
 				 */
-				void *sw  = alloc_dev(n_slots * sizeof(float));
+				void *sw = moe_sorted_weights_buf_
+				                   ? moe_sorted_weights_buf_
+				                   : alloc_dev(n_slots * sizeof(float));
 				void *acc = sw ? alloc_zero_dev(acc_bytes) : nullptr;
 				void *ovf = acc ? alloc_dev(kOvfBytes) : nullptr;
 				void *cnt = ovf ? alloc_zero_dev(sizeof(uint32_t)) : nullptr;
@@ -6917,7 +6961,8 @@ private:
 					moe_ovf_log_slab_       = {ovf, kOvfBytes, true};
 					moe_ovf_count_slab_     = {cnt, sizeof(uint32_t), true};
 				} else {
-					free_dev(sw);
+					if (sw != moe_sorted_weights_buf_)
+						free_dev(sw);
 					free_dev(acc);
 					free_dev(ovf);
 				}
@@ -7496,6 +7541,7 @@ private:
 	int upload_layer(const LayerWeightManifest &m, HipLayerWeights &lw)
 	{
 		lw.kind = m.kind;
+		lw.layer_index = m.layer_index;
 		if (m.experts_only) {
 			/* Leading dense layers hold no experts for a worker to serve. */
 			return m.moe.present ? upload_moe_weights(m.moe, lw) : 0;
@@ -8274,6 +8320,25 @@ private:
 		              inv_freq, mscale, neox);
 	}
 
+	/* Position-dependent Q temperature scaling (Llama 4 NoPE layers & Mistral 3). */
+	int launch_q_temp_scale(void *q, uint32_t n_tokens, uint32_t n_heads, uint32_t hd,
+	                        uint32_t pos_base, bool is_batched, bool use_step_args) const
+	{
+		const uint64_t total = static_cast<uint64_t>(n_tokens) *
+		                       static_cast<uint64_t>(n_heads) * static_cast<uint64_t>(hd);
+		if (total == 0u)
+			return 0;
+		const unsigned int grid_x = static_cast<unsigned int>((total + 255ull) / 256ull);
+		if (use_step_args)
+			return launch(fn_q_temp_scale_ind_, grid_x, 1u, 256u, 0u, q, d_step_args_,
+			              n_tokens, n_heads, hd, cfg_.attn_temp_scale,
+			              cfg_.attn_temp_floor_scale);
+		return launch(fn_q_temp_scale_, grid_x, 1u, 256u, 0u, q,
+		              is_batched ? batch_positions_buf_ : dummy_buf_, n_tokens, n_heads, hd,
+		              pos_base, is_batched ? 1u : 0u, cfg_.attn_temp_scale,
+		              cfg_.attn_temp_floor_scale);
+	}
+
 	int launch_kv_write_paged(void *k_in, void *v_in, void *k_pool, void *v_pool,
 	                          uint32_t n_tokens, uint32_t slot_id, uint32_t pos_base,
 	                          bool is_batched, uint32_t ring_blocks,
@@ -8332,6 +8397,7 @@ private:
 		const uint32_t kv_tv      = static_cast<uint32_t>(state_coord_.kv_type_v());
 		const uint32_t k_rb       = static_cast<uint32_t>(state_coord_.k_row_bytes());
 		const uint32_t v_rb       = static_cast<uint32_t>(state_coord_.v_row_bytes());
+		const uint32_t chunked_u = cfg_.swa_is_chunked ? 1u : 0u;
 		void *slots_p             = is_batched ? batch_slots_buf_ : dummy_buf_;
 		void *pos_p               = is_batched ? batch_positions_buf_ : dummy_buf_;
 		void *gate_p              = has_output_gate ? gate_in : dummy_buf_;
@@ -8352,7 +8418,8 @@ private:
 				              v_pool, block_table_buf_, gate_p, out_buf, n_items,
 				              nh, nkvh, slot_id, pos_base, max_blks, kv_tk, kv_tv,
 				              k_rb, v_rb, has_gate, attn_scale, softcap,
-				              sliding_window, ring_blocks, sinks_p, has_sinks);
+				              sliding_window, ring_blocks, sinks_p, has_sinks,
+				              chunked_u);
 			}
 		}
 
@@ -8368,12 +8435,13 @@ private:
 				              k_pool, v_pool, block_table_buf_, gate_p, out_buf,
 				              d_step_args_, n_items, nh, nkvh, hd, max_blks, kv_tk,
 				              kv_tv, k_rb, v_rb, has_gate, attn_scale, softcap,
-				              sliding_window, ring_blocks, sinks_p, has_sinks);
+				              sliding_window, ring_blocks, sinks_p, has_sinks,
+				              chunked_u);
 			return launch(fn_gqa_paged_, nh, n_items, 128u, sh, q_in, k_pool, v_pool,
 			              block_table_buf_, gate_p, out_buf, slots_p, pos_p, n_items,
 			              nh, nkvh, hd, slot_id, pos_base, max_blks, kv_tk, kv_tv, k_rb,
 			              v_rb, has_gate, batched_u, attn_scale, softcap,
-			              sliding_window, ring_blocks, sinks_p, has_sinks);
+			              sliding_window, ring_blocks, sinks_p, has_sinks, chunked_u);
 		}
 
 		const uint32_t grp_sz          = gqa_splitk_group_size();
@@ -8388,26 +8456,26 @@ private:
 			                    block_table_buf_, splitk_o_buf_, splitk_ml_buf_,
 			                    d_step_args_, n_items, nh, nkvh, hd, max_blks, kv_tk,
 			                    kv_tv, k_rb, v_rb, n_splits, attn_scale, softcap,
-			                    sliding_window, ring_blocks)
+			                    sliding_window, ring_blocks, chunked_u)
 			         : launch3d(fn_gqa_paged_splitk_gqa_, n_groups, n_items, n_splits,
 			                    128u, sh, q_in, k_pool, v_pool, block_table_buf_,
 			                    splitk_o_buf_, splitk_ml_buf_, slots_p, pos_p, n_items,
 			                    nh, nkvh, hd, slot_id, pos_base, max_blks, kv_tk, kv_tv,
 			                    k_rb, v_rb, batched_u, n_splits, attn_scale, softcap,
-			                    sliding_window, ring_blocks);
+			                    sliding_window, ring_blocks, chunked_u);
 		} else {
 			rc = ind ? launch3d(fn_gqa_paged_splitk_ind_, nh, n_items, n_splits, 128u,
 			                    sh, q_in, k_pool, v_pool, block_table_buf_,
 			                    splitk_o_buf_, splitk_ml_buf_, d_step_args_, n_items,
 			                    nh, nkvh, hd, max_blks, kv_tk, kv_tv, k_rb, v_rb,
 			                    n_splits, attn_scale, softcap, sliding_window,
-			                    ring_blocks)
+			                    ring_blocks, chunked_u)
 			         : launch3d(fn_gqa_paged_splitk_, nh, n_items, n_splits, 128u, sh,
 			                    q_in, k_pool, v_pool, block_table_buf_, splitk_o_buf_,
 			                    splitk_ml_buf_, slots_p, pos_p, n_items, nh, nkvh, hd,
 			                    slot_id, pos_base, max_blks, kv_tk, kv_tv, k_rb, v_rb,
 			                    batched_u, n_splits, attn_scale, softcap,
-			                    sliding_window, ring_blocks);
+			                    sliding_window, ring_blocks, chunked_u);
 		}
 		if (rc != 0)
 			return rc;
@@ -8511,7 +8579,7 @@ private:
 		if (rc != 0)
 			return rc;
 
-		if (rdim >= 2u) {
+		if (cfg_.layer_uses_rope(lw.layer_index) && rdim >= 2u) {
 			const uint32_t neox = cfg_.rope_neox ? 1u : 0u;
 
 			const void *inv_freq = rope_table_for(st);
@@ -8534,6 +8602,22 @@ private:
 				if (rc != 0)
 					return rc;
 			}
+		}
+		if (cfg_.layer_uses_weightless_qk_norm(lw.layer_index)) {
+			rc = launch_rmsnorm(q_active, 0u, nullptr, q_active, n_tokens * nh, hd,
+			                    cfg_.rms_eps);
+			if (rc != 0)
+				return rc;
+			rc = launch_rmsnorm(k_buf_, 0u, nullptr, k_buf_, n_tokens * nkvh, hd,
+			                    cfg_.rms_eps);
+			if (rc != 0)
+				return rc;
+		}
+		if (cfg_.layer_uses_attn_temp(lw.layer_index)) {
+			rc = launch_q_temp_scale(q_active, n_tokens, nh, hd, pos,
+			                         /*is_batched=*/false, ind != nullptr);
+			if (rc != 0)
+				return rc;
 		}
 
 		/* Slot-0-only MTP uses legacy contiguous FP16 KV cache */
@@ -8696,7 +8780,7 @@ private:
 		if (rc != 0)
 			return rc;
 
-		if (rdim >= 2u) {
+		if (cfg_.layer_uses_rope(lw.layer_index) && rdim >= 2u) {
 			const uint32_t half_r = rdim >> 1;
 			const uint32_t neox   = cfg_.rope_neox ? 1u : 0u;
 			/* KV rows keep the linear batch positions; only RoPE reads the MRoPE-shifted ones. */
@@ -8720,6 +8804,22 @@ private:
 				if (rc != 0)
 					return rc;
 			}
+		}
+		if (cfg_.layer_uses_weightless_qk_norm(lw.layer_index)) {
+			rc = launch_rmsnorm(q_active, 0u, nullptr, q_active, n_items * nh, hd,
+			                    cfg_.rms_eps);
+			if (rc != 0)
+				return rc;
+			rc = launch_rmsnorm(k_buf_, 0u, nullptr, k_buf_, n_items * nkvh, hd,
+			                    cfg_.rms_eps);
+			if (rc != 0)
+				return rc;
+		}
+		if (cfg_.layer_uses_attn_temp(lw.layer_index)) {
+			rc = launch_q_temp_scale(q_active, n_items, nh, hd, 0u,
+			                         /*is_batched=*/true, /*use_step_args=*/false);
+			if (rc != 0)
+				return rc;
 		}
 
 		rc = launch_kv_write_paged(k_buf_, v_buf_, st.k_pool, st.v_pool, n_items, 0u, 0u,
@@ -9943,12 +10043,16 @@ private:
 		void *wts = moe_exp_weights_buf_;
 		uint32_t n_exp = cfg_.n_experts;
 		uint32_t top_k = cfg_.n_experts_used;
-		uint32_t norm_w = cfg_.expert_weights_norm ? 1u : 0u;
+		uint32_t norm_w =
+			(cfg_.moe_router_sigmoid ? cfg_.norm_topk_prob : cfg_.expert_weights_norm)
+				? 1u
+				: 0u;
 		float wscale = cfg_.expert_weights_scale;
 		uint32_t softmax_after_topk = cfg_.moe_softmax_after_topk ? 1u : 0u;
+		uint32_t sigmoid = cfg_.moe_router_sigmoid ? 1u : 0u;
 
-		void *params[] = {&logits, &ids,    &wts,    &n_tokens,          &n_exp,
-		                  &top_k,  &norm_w, &wscale, &softmax_after_topk};
+		void *params[] = {&logits, &ids,    &wts,    &n_tokens,           &n_exp,
+		                  &top_k,  &norm_w, &wscale, &softmax_after_topk, &sigmoid};
 		const unsigned int sh = align16_u32(static_cast<size_t>(n_exp) * sizeof(float));
 		return launch_kernel(fn_moe_router_, n_tokens, 1u, 1u, 128u, 1u, 1u, sh, params);
 	}
@@ -9972,6 +10076,72 @@ private:
 			const int grc = run_moe_grouped_experts(lw, n_tokens, out_buf, gate_w, up_w);
 			if (grc != -ENOTSUP)
 				return grc;
+		}
+
+		if (cfg_.moe_scale_input) {
+			const uint32_t top_k = cfg_.n_experts_used;
+			if (top_k == 0u)
+				return launch_zero_f32(out_buf, n_tokens * cfg_.d_model);
+			if (!moe_scaled_x_buf_ || !moe_ones_weights_buf_ ||
+			    (top_k > 1u && !moe_slot_out_buf_))
+				return -EINVAL;
+			const uint32_t tok_chunk = std::max<uint32_t>(1u, 65535u / top_k);
+			for (uint32_t t0 = 0u; t0 < n_tokens; t0 += tok_chunk) {
+				const uint32_t tc = std::min(tok_chunk, n_tokens - t0);
+				const uint32_t n_slots = tc * top_k;
+				void *x_p = ptr_add_bytes(x_norm_buf_, static_cast<size_t>(t0) *
+				                                               cfg_.d_model *
+				                                               sizeof(float));
+				void *ids_p = ptr_add_bytes(moe_exp_ids_buf_,
+				                            static_cast<size_t>(t0) * top_k *
+				                                    sizeof(int32_t));
+				void *wts_p = ptr_add_bytes(moe_exp_weights_buf_,
+				                            static_cast<size_t>(t0) * top_k *
+				                                    sizeof(float));
+				void *out_p = ptr_add_bytes(out_buf, static_cast<size_t>(t0) *
+				                                             cfg_.d_model *
+				                                             sizeof(float));
+				const uint64_t scale_total = static_cast<uint64_t>(n_slots) *
+				                             static_cast<uint64_t>(cfg_.d_model);
+				int rc = launch(
+					fn_moe_scale_x_slots_,
+					static_cast<unsigned int>((scale_total + 255ull) / 256ull),
+					1u, 256u, 0u, x_p, wts_p, moe_scaled_x_buf_, tc,
+					cfg_.d_model, top_k);
+				if (rc != 0)
+					return rc;
+				rc = quant_registry_.launch_moe_gate_up(
+					lc, moe_scaled_x_buf_, gate_w, up_w, lw.moe_fused_gate_up,
+					ids_p, moe_act_buf_, n_slots, cfg_.d_model,
+					cfg_.d_ff_expert, 1u, lw.exp_start, lw.exp_end);
+				if (rc != 0)
+					return rc;
+				if (top_k == 1u) {
+					rc = quant_registry_.launch_moe_down(
+						lc, moe_act_buf_, lw.ffn_down_exps, ids_p,
+						moe_ones_weights_buf_, out_p, tc, cfg_.d_model,
+						cfg_.d_ff_expert, 1u, lw.exp_start, lw.exp_end);
+				} else {
+					rc = quant_registry_.launch_moe_down(
+						lc, moe_act_buf_, lw.ffn_down_exps, ids_p,
+						moe_ones_weights_buf_, moe_slot_out_buf_, n_slots,
+						cfg_.d_model, cfg_.d_ff_expert, 1u, lw.exp_start,
+						lw.exp_end);
+					if (rc == 0) {
+						const uint64_t sum_total =
+							static_cast<uint64_t>(tc) *
+							static_cast<uint64_t>(cfg_.d_model);
+						rc = launch(fn_moe_sum_slots_,
+						            static_cast<unsigned int>(
+								    (sum_total + 255ull) / 256ull),
+						            1u, 256u, 0u, moe_slot_out_buf_, out_p,
+						            tc, cfg_.d_model, top_k);
+					}
+				}
+				if (rc != 0)
+					return rc;
+			}
+			return 0;
 		}
 
 		/* 1. Fused gate + up + SwiGLU for active local experts */
@@ -10148,6 +10318,15 @@ private:
 					if (rc == 0)
 						rc = launch_matmul(moe_lim_x_buf_, cc, wg, bgu,
 						                   moe_lim_g_buf_);
+					if (rc == 0 && cfg_.moe_scale_input) {
+						const uint64_t sc_tot =
+							static_cast<uint64_t>(cc) * 2ull * d_ff;
+						rc = launch(fn_moe_scale_rows_,
+						            static_cast<unsigned int>(
+								    (sc_tot + 255ull) / 256ull),
+						            1u, 256u, 0u, moe_lim_g_buf_, wts,
+						            nullptr, 0u, cc, 2u * d_ff);
+					}
 					if (rc == 0) {
 						if (!use_gptoss_act && interleaved_u32 == 0u &&
 						    cfg_.swiglu_limit > 0.0f) {
@@ -10175,6 +10354,20 @@ private:
 					if (rc == 0)
 						rc = launch_matmul(moe_lim_x_buf_, cc, wu, bu,
 						                   moe_lim_u_buf_);
+					if (rc == 0 && cfg_.moe_scale_input) {
+						const unsigned int sc_gx =
+							static_cast<unsigned int>(
+								(static_cast<uint64_t>(n_act) +
+						                 255ull) /
+								256ull);
+						rc = launch(fn_moe_scale_rows_, sc_gx, 1u, 256u, 0u,
+						            moe_lim_g_buf_, wts, nullptr, 0u, cc,
+						            d_ff);
+						if (rc == 0)
+							rc = launch(fn_moe_scale_rows_, sc_gx, 1u,
+							            256u, 0u, moe_lim_u_buf_, wts,
+							            nullptr, 0u, cc, d_ff);
+					}
 					if (rc == 0) {
 						if (use_gptoss_act) {
 							rc = launch(fn_gpt_oss_swiglu_,
@@ -10202,9 +10395,13 @@ private:
 						rc = launch_matmul(moe_lim_g_buf_, cc, wd, bd,
 						                   moe_lim_x_buf_);
 				}
-				if (rc == 0)
-					rc = launch(fn_glm5_moe_scatter_, (d + 255u) / 256u, cc, 256u, 0u,
-						    moe_lim_x_buf_, rows, wts, out_buf, cc, d);
+				if (rc == 0) {
+					void *scatter_wts =
+						cfg_.moe_scale_input ? moe_ones_weights_buf_ : wts;
+					rc = launch(fn_glm5_moe_scatter_, (d + 255u) / 256u, cc,
+					            256u, 0u, moe_lim_x_buf_, rows, scatter_wts,
+					            out_buf, cc, d);
+				}
 				if (rc != 0)
 					return rc;
 			}
@@ -10318,6 +10515,28 @@ private:
 				return rc;
 		}
 
+		if (cfg_.moe_scale_input) {
+			if (!moe_sorted_weights_buf_ || !moe_ones_weights_buf_)
+				return -EINVAL;
+			void *slot_map = moe_tok_slot_map_buf_;
+			void *weights = moe_exp_weights_buf_;
+			void *sw = moe_sorted_weights_buf_;
+			uint32_t ns = n_slots;
+			void *sp[] = {&slot_map, &weights, &sw, &ns};
+			int rc = launch_kernel(fn_moe_scatter_weights_, (n_slots + 255u) / 256u, 1u,
+			                       1u, 256u, 1u, 1u, 0u, sp);
+			if (rc != 0)
+				return rc;
+			const uint64_t sc_tot =
+				static_cast<uint64_t>(n_slots) * static_cast<uint64_t>(d_model);
+			rc = launch(fn_moe_scale_rows_,
+			            static_cast<unsigned int>((sc_tot + 255ull) / 256ull), 1u, 256u,
+			            0u, moe_sorted_x_buf_, moe_sorted_weights_buf_,
+			            moe_expert_offsets_buf_, n_local, n_slots, d_model);
+			if (rc != 0)
+				return rc;
+		}
+
 		/* 3. Grouped gate + up + SwiGLU -> sorted_act (moe_act_buf_) */
 		int rc = quant_registry_.launch_moe_grouped_gate_up(
 			lc, moe_sorted_x_buf_, gate_w, up_w, lw.moe_fused_gate_up,
@@ -10355,7 +10574,8 @@ private:
 				moe_l3_acc_dirty_ = false;
 			}
 			void    *slot_map = moe_tok_slot_map_buf_;
-			void    *weights  = moe_exp_weights_buf_;
+			void *weights =
+				cfg_.moe_scale_input ? moe_ones_weights_buf_ : moe_exp_weights_buf_;
 			void    *sw       = moe_sorted_weights_buf_;
 			uint32_t ns       = n_slots;
 			void    *sp[]     = { &slot_map, &weights, &sw, &ns };
@@ -10406,7 +10626,7 @@ private:
 		/* 5. Deterministic weighted un-group: out[t] = sum_k w[t, k] * sorted_out[row(t, k)] */
 		void *sorted_out = moe_sorted_x_buf_;
 		void *slot       = moe_tok_slot_map_buf_;
-		void *weights    = moe_exp_weights_buf_;
+		void *weights = cfg_.moe_scale_input ? moe_ones_weights_buf_ : moe_exp_weights_buf_;
 		void *out        = out_buf;
 		void *params[]   = { &sorted_out, &slot, &weights, &out, &n_tokens, &d_model, &top_k };
 		return launch_kernel(fn_moe_ungroup_, (d_model + 255u) / 256u, n_tokens, 1u,
@@ -11364,6 +11584,7 @@ private:
 	hipFunction_t fn_head_screen_gather_topk_ = nullptr;
 	hipFunction_t fn_head_screen_draft_2b_    = nullptr;
 	hipFunction_t fn_rope_batched_      = nullptr;
+	hipFunction_t fn_q_temp_scale_ = nullptr;
 	hipFunction_t fn_kv_write_paged_    = nullptr;
 	hipFunction_t fn_gqa_paged_         = nullptr;
 	hipFunction_t fn_gqa_paged_splitk_     = nullptr;
@@ -11375,6 +11596,9 @@ private:
 	hipFunction_t fn_moe_gather_        = nullptr;
 	hipFunction_t fn_moe_ungroup_       = nullptr;
 	hipFunction_t fn_moe_scatter_weights_ = nullptr;
+	hipFunction_t fn_moe_scale_x_slots_ = nullptr;
+	hipFunction_t fn_moe_sum_slots_ = nullptr;
+	hipFunction_t fn_moe_scale_rows_ = nullptr;
 	hipFunction_t fn_moe_combine_i32_     = nullptr;
 	hipFunction_t fn_moe_reset_ovf_       = nullptr;
 	hipFunction_t fn_gqa_paged_flash_d64_      = nullptr;
@@ -11385,6 +11609,7 @@ private:
 	hipFunction_t fn_deltanet_chunk_state_k128_ = nullptr;
 	hipFunction_t fn_deltanet_rms_norm_gate_   = nullptr;
 	hipFunction_t fn_rope_ind_                 = nullptr;
+	hipFunction_t fn_q_temp_scale_ind_ = nullptr;
 	hipFunction_t fn_rope_mrope_               = nullptr; /* multimodal kernels, resolved on first use */
 	hipFunction_t fn_inject_rows_              = nullptr;
 	hipFunction_t fn_add_rows_                 = nullptr;
@@ -11546,6 +11771,9 @@ private:
 	void *moe_logits_buf_      = nullptr;
 	void *moe_exp_ids_buf_     = nullptr;
 	void *moe_exp_weights_buf_ = nullptr;
+	void *moe_ones_weights_buf_ = nullptr;
+	void *moe_scaled_x_buf_ = nullptr;
+	void *moe_slot_out_buf_ = nullptr;
 	void *moe_act_buf_         = nullptr;
 	void *moe_expert_offsets_buf_ = nullptr; /* uint32 [n_local + 1] */
 	void *moe_sorted_tok_idx_buf_ = nullptr; /* uint32 [cap * top_k] */
@@ -12171,7 +12399,7 @@ private:
 			}
 		}
 		if ((plan.flags & scope::kScopeCaptureRouting) != 0u && cfg_.is_moe() && cfg_.n_experts_used > 0u) {
-			const uint32_t l_moe = (L > cfg_.first_k_dense_replace) ? (L - cfg_.first_k_dense_replace) : 0u;
+			const uint32_t l_moe = cfg_.moe_layer_count(L);
 			const uint32_t k     = cfg_.n_experts_used;
 			cap.n_moe_layers     = l_moe;
 			cap.expert_k         = k;
@@ -12384,10 +12612,9 @@ private:
 				  bool batched,
 				  bool has_all_rows) const
 	{
-		if (!exp_ids || !exp_weights || !cfg_.is_moe() || cfg_.n_experts_used == 0u ||
-		    layer < cfg_.first_k_dense_replace || n_tokens == 0u)
+		const uint32_t moe_idx = cfg_.moe_layer_index(layer);
+		if (!exp_ids || !exp_weights || moe_idx == 0xFFFFFFFFu || n_tokens == 0u)
 			return;
-		const uint32_t moe_idx = layer - cfg_.first_k_dense_replace;
 		const uint32_t top_k   = cfg_.n_experts_used;
 		auto record_row = [&](const int32_t *ids, const float *wts,
 				      const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) {

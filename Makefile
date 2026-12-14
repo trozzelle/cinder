@@ -1192,13 +1192,15 @@ test-engine-swa-hip: build/test_engine_swa_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_swa_hip
 test-engine-encoder-hip: build/test_engine_encoder_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_encoder_hip
-.PHONY: test-engine-gemma-hip test-engine-phi4-hip test-engine-gptoss-hip
+.PHONY: test-engine-gemma-hip test-engine-phi4-hip test-engine-gptoss-hip test-engine-llama4-hip
 test-engine-gemma-hip: build/test_engine_gemma_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_gemma_hip
 test-engine-phi4-hip: build/test_engine_phi4_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_phi4_hip
 test-engine-gptoss-hip: build/test_engine_gptoss_hip build/engine/r9700_ops.hsaco
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_gptoss_hip
+test-engine-llama4-hip: build/test_engine_llama4_hip build/engine/r9700_ops.hsaco
+	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_llama4_hip
 test-engine-moe-grouping: build/test_engine_moe_grouping
 	./build/test_engine_moe_grouping
 
@@ -1809,6 +1811,13 @@ build/test_engine_phi4_hip: tests/test_engine_phi4_hip.cpp $(ENGINE_CORE_OBJS) |
 build/test_engine_gptoss_hip: tests/test_engine_gptoss_hip.cpp $(ENGINE_CORE_OBJS) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_gptoss_hip.cpp $(ENGINE_CORE_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) \
+		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_llama4_hip: tests/test_engine_llama4_hip.cpp $(ENGINE_CORE_OBJS) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_llama4_hip.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"

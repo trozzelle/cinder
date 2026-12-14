@@ -1182,6 +1182,175 @@ void test_cuda_gptoss_smoke(const std::string &mock_path, mock_cuda_state *(*get
 	CHECK(get_state()->active_allocs == 0);
 }
 
+void test_cuda_llama4_smoke(const std::string &mock_path, mock_cuda_state *(*get_state)(),
+                            void (*reset_state)())
+{
+	TempFile elf_cubin;
+	std::vector<uint8_t> elf_data(128u, 0u);
+	elf_data[0] = 0x7Fu;
+	elf_data[1] = 'E';
+	elf_data[2] = 'L';
+	elf_data[3] = 'F';
+	CHECK(elf_cubin.write_bytes(elf_data.data(), elf_data.size()));
+
+	const uint32_t d = 64u, d_ff = 96u, d_ff_exp = 64u, nh = 4u, nkv = 2u, hd = 64u;
+	const uint32_t vocab = 32u, n_layers = 4u, n_exp = 4u, top_k = 1u;
+	const uint32_t q_dim = nh * hd, kv_dim = nkv * hd;
+	TempFile tf;
+	cinder::test_synth::MiniGgufWriter w;
+	w.add_str("general.architecture", "llama4");
+	w.add_u32("llama4.context_length", 16384u);
+	w.add_u32("llama4.embedding_length", d);
+	w.add_u32("llama4.block_count", n_layers);
+	w.add_u32("llama4.feed_forward_length", d_ff);
+	w.add_u32("llama4.expert_feed_forward_length", d_ff_exp);
+	w.add_u32("llama4.expert_count", n_exp);
+	w.add_u32("llama4.expert_used_count", top_k);
+	w.add_u32("llama4.attention.head_count", nh);
+	w.add_u32("llama4.attention.head_count_kv", nkv);
+	w.add_u32("llama4.attention.key_length", hd);
+	w.add_u32("llama4.attention.sliding_window", 4u);
+	w.add_u32("llama4.no_rope_layer_interval", 4u);
+	w.add_u32("llama4.interleave_moe_layer_step", 2u);
+	w.add_u32("llama4.use_qk_norm", 1u);
+	w.add_f32("llama4.attention.layer_norm_rms_epsilon", 1e-5f);
+	w.add_f32("llama4.rope.freq_base", 500000.0f);
+	w.add_f32("llama4.attention.temperature_tuning_scale", 0.1f);
+	w.add_f32("llama4.attention.temperature_tuning_floor_scale", 8192.0f);
+
+	std::mt19937 rng(4242u);
+	w.add_f32_tensor("token_embd.weight", {d, vocab},
+	                 cinder::test_synth::rvec(rng, d * vocab, 0.1f));
+	w.add_f32_tensor("output_norm.weight", {d}, std::vector<float>(d, 1.0f));
+	w.add_f32_tensor("output.weight", {d, vocab},
+	                 cinder::test_synth::rvec(rng, d * vocab, 0.1f));
+	for (uint32_t l = 0u; l < n_layers; l++) {
+		const std::string p = "blk." + std::to_string(l) + ".";
+		w.add_f32_tensor(p + "attn_norm.weight", {d}, std::vector<float>(d, 1.0f));
+		w.add_f32_tensor(p + "ffn_norm.weight", {d}, std::vector<float>(d, 1.0f));
+		w.add_f32_tensor(p + "attn_q.weight", {d, q_dim},
+		                 cinder::test_synth::rvec(rng, d * q_dim, 0.1f));
+		w.add_f32_tensor(p + "attn_k.weight", {d, kv_dim},
+		                 cinder::test_synth::rvec(rng, d * kv_dim, 0.1f));
+		w.add_f32_tensor(p + "attn_v.weight", {d, kv_dim},
+		                 cinder::test_synth::rvec(rng, d * kv_dim, 0.1f));
+		w.add_f32_tensor(p + "attn_output.weight", {q_dim, d},
+		                 cinder::test_synth::rvec(rng, q_dim * d, 0.1f));
+		if ((l % 2u) == 1u) {
+			w.add_f32_tensor(p + "ffn_gate_inp.weight", {d, n_exp},
+			                 cinder::test_synth::rvec(rng, d * n_exp, 0.1f));
+			w.add_f32_tensor(
+				p + "ffn_gate_up_exps.weight", {d, 2u * d_ff_exp, n_exp},
+				cinder::test_synth::rvec(rng, n_exp * 2u * d_ff_exp * d, 0.1f));
+			w.add_f32_tensor(p + "ffn_down_exps.weight", {d_ff_exp, d, n_exp},
+			                 cinder::test_synth::rvec(rng, n_exp * d * d_ff_exp, 0.1f));
+		} else {
+			w.add_f32_tensor(p + "ffn_gate.weight", {d, d_ff},
+			                 cinder::test_synth::rvec(rng, d * d_ff, 0.1f));
+			w.add_f32_tensor(p + "ffn_up.weight", {d, d_ff},
+			                 cinder::test_synth::rvec(rng, d * d_ff, 0.1f));
+			w.add_f32_tensor(p + "ffn_down.weight", {d_ff, d},
+			                 cinder::test_synth::rvec(rng, d_ff * d, 0.1f));
+		}
+	}
+	CHECK(w.write(tf.path));
+
+	GgufFile gguf;
+	ModelConfig cfg;
+	CHECK(gguf.open(tf.path) == 0);
+	CHECK(gguf.parse_model_config(cfg) == 0);
+	CHECK(cfg.arch == ArchKind::Llama4);
+
+	/* 1. Eager prefill, decode & batched decode. */
+	::setenv(kCudaGraphDisableEnv, "1", 1);
+	reset_state();
+	{
+		auto cu = create_cuda_backend(mock_path, elf_cubin.path);
+		CHECK(cu != nullptr);
+		CHECK(cu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(cu->alloc_state_paged(KvPoolConfig{128u, 2u, 256u, KvCacheType::F16,
+		                                         KvCacheType::F16}) == 0);
+
+		mock_cuda_state *st = get_state();
+		st->launch_log_count = 0;
+		const std::vector<int32_t> prompt(16u, 2);
+		CHECK(cu->embed_tokens(prompt.data(), 16u) == 0);
+		CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 16u) == 0);
+		CHECK(count_cuda_launches(st, "gqa_attention_paged_flash_d64") == 4);
+		CHECK(count_cuda_launches(st, "rope_apply") == 6);
+		CHECK(count_cuda_launches(st, "q_temp_scale") == 1);
+		CHECK(count_cuda_launches(st, "moe_scale_rows") == 2);
+
+		st->launch_log_count = 0;
+		const int32_t dec = 3;
+		CHECK(cu->embed_tokens(&dec, 1u) == 0);
+		CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, 16u, 1u) == 0);
+		CHECK(count_cuda_launches(st, "gqa_attention_paged") == 4);
+		CHECK(count_cuda_launches(st, "rope_apply") == 6);
+		CHECK(count_cuda_launches(st, "q_temp_scale") == 1);
+		CHECK(count_cuda_launches(st, "moe_scale_x_slots") == 2);
+
+		st->launch_log_count = 0;
+		const int32_t btoks[2] = {4, 5};
+		const BatchItem bitems[2] = {{0u, 17u}, {1u, 0u}};
+		CHECK(cu->reserve_batch_kv_blocks(bitems, 2u) == 0);
+		CHECK(cu->embed_tokens(btoks, 2u) == 0);
+		CHECK(cu->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0);
+		CHECK(count_cuda_launches(st, "rope_apply_batched") == 6);
+		CHECK(count_cuda_launches(st, "q_temp_scale") == 1);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 2. CUDA Graph decode capture & replay preserves graph eligibility for Llama 4 and Mistral 3. */
+	::unsetenv(kCudaGraphDisableEnv);
+	reset_state();
+	{
+		auto cu = create_cuda_backend(mock_path, elf_cubin.path);
+		CHECK(cu != nullptr);
+		CHECK(cu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(cu->alloc_state_paged(KvPoolConfig{128u, 1u, 128u, KvCacheType::F16,
+		                                         KvCacheType::F16}) == 0);
+		for (uint32_t p = 0u; p < 3u; p++) {
+			const int32_t dec = static_cast<int32_t>(p + 1u);
+			CHECK(cu->embed_tokens(&dec, 1u) == 0);
+			CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, p, 1u) == 0);
+		}
+		mock_cuda_state *st = get_state();
+		CHECK(st->captures == 1);
+		CHECK(st->graph_launches == 3);
+		CHECK(st->illegal_capture_ops == 0);
+		CHECK(count_cuda_graph_nodes(st, "rope_apply_ind") == 6);
+		CHECK(count_cuda_graph_nodes(st, "q_temp_scale_ind") == 1);
+		CHECK(count_cuda_graph_nodes(st, "gqa_attention_paged_ind") == 4);
+		CHECK(count_cuda_graph_nodes(st, "moe_scale_x_slots") == 2);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 3. Mistral 3 all-layer temperature scaling (attn_temp_nope_only == false). */
+	ModelConfig m3_cfg = cfg;
+	m3_cfg.arch = ArchKind::Mistral;
+	m3_cfg.layer_use_rope.clear();
+	m3_cfg.qk_norm_weightless = false;
+	m3_cfg.swa_is_chunked = false;
+	m3_cfg.attn_temp_nope_only = false;
+	reset_state();
+	{
+		auto cu = create_cuda_backend(mock_path, elf_cubin.path);
+		CHECK(cu != nullptr);
+		CHECK(cu->load_model(gguf, m3_cfg, 0u, m3_cfg.n_layers, true, true) == 0);
+		CHECK(cu->alloc_state_paged(KvPoolConfig{128u, 1u, 128u, KvCacheType::F16,
+		                                         KvCacheType::F16}) == 0);
+		const int32_t dec = 2;
+		CHECK(cu->embed_tokens(&dec, 1u) == 0);
+		CHECK(cu->run_layer_range_slot(0u, m3_cfg.n_layers, 0u, 0u, 1u) == 0);
+		mock_cuda_state *st = get_state();
+		CHECK(st->captures == 1);
+		CHECK(count_cuda_graph_nodes(st, "rope_apply_ind") == 8);
+		CHECK(count_cuda_graph_nodes(st, "q_temp_scale_ind") == 4);
+	}
+	CHECK(get_state()->active_allocs == 0);
+}
+
 void run_tests(const std::string &mock_path)
 {
 	void *dl = dlopen(mock_path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -1198,6 +1367,7 @@ void run_tests(const std::string &mock_path)
 	test_cuda_gemma_2_3_smoke(mock_path, get_state, reset_state);
 	test_cuda_phi3_smoke(mock_path, get_state, reset_state);
 	test_cuda_gptoss_smoke(mock_path, get_state, reset_state);
+	test_cuda_llama4_smoke(mock_path, get_state, reset_state);
 
 	if (g_failures == 0) {
 		std::printf("[PASS] test_engine_cuda_mock: all CUDA backend, scheduler, graph, FP8 f16 fallback, and dual-GPU rejection checks passed\n");
