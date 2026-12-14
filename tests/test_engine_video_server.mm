@@ -986,6 +986,26 @@ void test_cli_chat_and_router_video(const fs::path &root, const fs::path &mp4_pa
 			smaller.models[0].max_video_bytes = 64ull * 1024ull * 1024ull;
 			CHECK_MSG(router.reload_config(smaller, &rerr) == 0, rerr);
 			CHECK(router.max_request_body_bytes() == 128u * 1024u * 1024u);
+
+			/* Disk-backed reload_config(&rerr) (used by POST /v1/router/reload and SIGHUP) also updates the cap. */
+			const fs::path dyn_cfg = root / "router_dyn.toml";
+			write_text(dyn_cfg,
+				   "[router]\ndiscover_cache = false\n\n[[models]]\nid = \"vlm-big\"\n"
+				   "model = \"" + model_dir.string() + "\"\nmode = \"single-cpu\"\n"
+				   "max_video_bytes = 268435456\n");
+			cli::RouterConfig with_path = smaller;
+			with_path.config_path       = dyn_cfg.string();
+			CHECK_MSG(router.reload_config(with_path, &rerr) == 0, rerr);
+			CHECK(router.max_request_body_bytes() == 128u * 1024u * 1024u);
+			CHECK_MSG(router.reload_config(&rerr) == 0, rerr);
+			CHECK(router.max_request_body_bytes() == expected_256m);
+
+			write_text(dyn_cfg,
+				   "[router]\ndiscover_cache = false\n\n[[models]]\nid = \"vlm-big\"\n"
+				   "model = \"" + model_dir.string() + "\"\nmode = \"single-cpu\"\n"
+				   "max_video_bytes = 67108864\n");
+			CHECK_MSG(router.reload_config(&rerr) == 0, rerr);
+			CHECK(router.max_request_body_bytes() == 128u * 1024u * 1024u);
 			router.stop();
 		}
 	}

@@ -1479,6 +1479,7 @@ int CinderRouterServer::reload_config(std::string *err)
 		std::lock_guard<std::mutex> lk(cfg_mu_);
 		cfg_ = next;
 	}
+	max_request_body_bytes_.store(compute_router_max_request_body_bytes(next), std::memory_order_release);
 	return 0;
 }
 

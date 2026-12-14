@@ -306,7 +306,7 @@ max_video_frames = 32         # 1..128
 max_video_bytes = 67108864    # 1 MiB..256 MiB
 ```
 
-The router budgets the vision encoder on the Metal working set (or R9700 VRAM with `vision_gpu = "hip"`) when placing the model, and proxies request bodies up to 128 MiB so base64 images, PDFs, and videos pass through. `extra_args` cannot carry `--mmproj`, `--vision-gpu`, `--no-vision`, `--allow-image-urls`, `--max-pdf-pages`, `--pdf-dpi`, `--video-fps`, `--max-video-frames`, or `--max-video-bytes`.
+The router budgets the vision encoder on the Metal working set (or R9700 VRAM with `vision_gpu = "hip"`) when placing the model, and scales its proxy body limit dynamically from the largest configured `max_video_bytes` across models (minimum 128 MiB) so base64 images, PDFs, and videos pass through. `extra_args` cannot carry `--mmproj`, `--vision-gpu`, `--no-vision`, `--allow-image-urls`, `--max-pdf-pages`, `--pdf-dpi`, `--video-fps`, `--max-video-frames`, or `--max-video-bytes`.
 
 Router models accept `draft_mode = "external"` or `"mtp"`; DFlash2 (`--draft-mode dflash2`) is not supported in `router.toml` yet, so run it with a standalone `cinder serve`. Set the drafter with the `draft_mode`, `draft_model` and `mtp_model` keys: `extra_args` cannot carry `--draft-mode`, `--draft-model`, `--mtp-model` or `--dflash2-model`. Speculative placement (`--draft-gpu`, `--target-gpu`) still goes through `extra_args`.
 
