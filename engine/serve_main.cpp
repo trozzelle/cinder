@@ -426,8 +426,17 @@ int main(int argc, char **argv)
 			sopts.engine.isq.is_auto = false;
 			sopts.engine.isq.scheme = resolved;
 		}
-		if (sopts.engine.isq.scheme != IsqScheme::None)
+		if (sopts.engine.isq.scheme != IsqScheme::None) {
 			store = wrap_model_store_isq(std::move(store), sopts.engine.isq);
+			/* Rebuild FitRequest against the wrapped store so cross-GPU embedded MTP drafters
+			 * budget post-ISQ weights identically to DualGpuEngine::init(). */
+			frc = build_engine_fit_request(sopts.engine, *store, cfg, freq, &ferr);
+			if (frc != 0) {
+				std::fprintf(stderr, "Error: %s\n",
+				             ferr.empty() ? std::strerror(-frc) : ferr.c_str());
+				return 1;
+			}
+		}
 		ModelFootprint fp;
 		frc = inspect_model_footprint_store(*store, cfg, sopts.engine.kv_type_k,
 		                                    sopts.engine.kv_type_v, fp,

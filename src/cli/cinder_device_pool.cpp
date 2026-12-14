@@ -249,6 +249,8 @@ struct DevicePoolManager::Slot {
 	bool              plan_valid       = false;
 	ModelFootprint    footprint;
 	std::string resolved_weights;
+	uint64_t inspected_pinned_metal = 0u;
+	uint64_t inspected_pinned_hip = 0u;
 	bool              footprint_valid  = false;
 	bool              inspecting       = false;
 	uint64_t          footprint_epoch  = 0u; /* bumped when the config makes a cached footprint stale */
@@ -384,9 +386,13 @@ void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const Hardw
 			slot = std::move(*pos);
 			const RouterModelConfig &old = slot->cfg;
 			if (old.model_path != m.model_path || old.kv_type_k != m.kv_type_k ||
-			    old.kv_type_v != m.kv_type_v || old.weights != m.weights) {
+			    old.kv_type_v != m.kv_type_v || old.weights != m.weights ||
+			    old.mmproj_path != m.mmproj_path || old.vision_gpu != m.vision_gpu ||
+			    m.weights == "auto") {
 				slot->footprint_valid = false;
 				slot->resolved_weights.clear();
+				slot->inspected_pinned_metal = 0u;
+				slot->inspected_pinned_hip = 0u;
 				++slot->footprint_epoch;
 			}
 			slot->cfg     = m;
@@ -619,6 +625,8 @@ int DevicePoolManager::inspect_footprint_locked(std::unique_lock<std::mutex> &lk
 	if (rc == 0 && slot.footprint_epoch == epoch) {
 		slot.footprint = std::move(fp);
 		slot.resolved_weights = std::move(resolved_w);
+		slot.inspected_pinned_metal = pinned_metal;
+		slot.inspected_pinned_hip = pinned_hip;
 		slot.footprint_valid = true;
 	}
 	cv_.notify_all(); /* requests queued behind this inspection */
@@ -686,6 +694,17 @@ AcquireResult DevicePoolManager::acquire(const std::string &model_id, uint32_t w
 		if (s->cfg.pending_pull || s->cfg.model_path.empty()) {
 			return fail(AcquireError::LoadFailed,
 				    "model '" + model_id + "' is not cached yet (waiting for auto-pull)");
+		}
+		if (s->footprint_valid && s->cfg.weights == "auto") {
+			uint64_t cur_pm = 0u;
+			uint64_t cur_ph = 0u;
+			pinned_locked(cur_pm, cur_ph);
+			if (cur_pm != s->inspected_pinned_metal ||
+			    cur_ph != s->inspected_pinned_hip) {
+				s->footprint_valid = false;
+				s->resolved_weights.clear();
+				++s->footprint_epoch;
+			}
 		}
 		if (!s->footprint_valid) {
 			if (s->inspecting) { /* another request is reading this checkpoint's header */
