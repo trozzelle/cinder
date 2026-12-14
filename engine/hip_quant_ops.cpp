@@ -5,11 +5,13 @@
  * native zero-copy 3-plane WeightFormat::MlxAffine, and native zero-copy
  * 2-plane WeightFormat::Fp8Block2D) and HipQuantRegistry, which also owns
  * WeightFormat::Exl3 (hip_quant_exl3.cpp), WeightFormat::Fp4
- * (hip_quant_fp4.cpp), and WeightFormat::Fitq (hip_quant_fitq.cpp).
+ * (hip_quant_fp4.cpp), WeightFormat::Fitq (hip_quant_fitq.cpp), and
+ * WeightFormat::AwqGptq (hip_quant_awq_gptq.cpp).
  */
 
 #include "hip_quant_ops.h"
 
+#include "hip_quant_awq_gptq.h"
 #include "hip_quant_exl3.h"
 #include "hip_quant_fitq.h"
 #include "hip_quant_fp4.h"
@@ -2502,6 +2504,7 @@ struct HipQuantRegistry::Impl {
 	Exl3HipState      exl3_state;
 	Fp4HipState       fp4_state;
 	FitqHipState      fitq_state;
+	AwqGptqHipState awq_gptq_state;
 	HipQuantDeviceOps dev_ops{};
 	bool              has_dev_ops = false;
 
@@ -2520,6 +2523,7 @@ struct HipQuantRegistry::Impl {
 		entries[count++] = Entry{exl3_hip_ops(), &exl3_state};
 		entries[count++] = Entry{hip_fp4_quant_ops(), &fp4_state};
 		entries[count++] = Entry{hip_fitq_quant_ops(), &fitq_state};
+		entries[count++] = Entry{hip_awq_gptq_quant_ops(), &awq_gptq_state};
 	}
 
 	const Entry *lookup(WeightFormat fmt) const

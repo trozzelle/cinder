@@ -18,6 +18,7 @@
  *       * quant_fp4.hip:  native zero-copy 2-4 plane FP4 E2M1 (NVFP4 block-16 & MXFP4 block-32)
  *       * quant_exl3.hip: native zero-copy 3-plane ExLlamaV3 trellis + Hadamard (3inst/mcg/mul1)
  *       * quant_fitq.hip: native zero-copy 2-4 plane FITQ v1.0 (packed/plain8/int8row/packedrow)
+ *       * quant_awq_gptq.hip: native zero-copy 2-4 plane AutoAWQ & AutoGPTQ/GPTQModel
  *   - Zero-replay per-token recurrent state ring (DeltaNet + PLE)
  *   - HIP Graph decode replay: rope_apply_ind, kv_cache_write_paged_ind, gqa_attention_paged_ind and
  *       gqa_attention_paged_splitk_ind (plus the ink2_*_ind kernels of inkling2_ops.hip) read the
@@ -44,6 +45,7 @@
 #include "quant_fp4.hip"
 #include "quant_exl3.hip"
 #include "quant_fitq.hip"
+#include "quant_awq_gptq.hip"
 #include "inkling2_ops.hip"
 #include "encoder_ops.hip"
 #include "vision_ops.hip"

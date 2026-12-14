@@ -6,7 +6,7 @@
  * owning all quant hipFunction_t handles for WeightFormat::GgmlBlock,
  * WeightFormat::MlxAffine (native zero-copy 3-plane),
  * WeightFormat::Fp8Block2D (native zero-copy 2-plane FP8 E4M3FN),
- * WeightFormat::Exl3, WeightFormat::Fp4, and WeightFormat::Fitq.
+ * WeightFormat::Exl3, WeightFormat::Fp4, WeightFormat::Fitq, and WeightFormat::AwqGptq.
  */
 #ifndef CINDER_ENGINE_HIP_QUANT_OPS_H
 #define CINDER_ENGINE_HIP_QUANT_OPS_H
