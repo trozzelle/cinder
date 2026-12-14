@@ -215,7 +215,7 @@ struct MoeRouterParams {
 	float      weights_scale;
 	cinder_u32 softmax_after_topk;
 	cinder_u32 sigmoid;
-	cinder_u32 pad1;
+	cinder_u32 has_per_expert_scale;
 };
 
 struct MoeGateUpParams {
@@ -656,7 +656,7 @@ struct MoeGptOssSwiGluParams {
 	float limit;
 	float alpha;
 	float up_bias;
-	float pad1;
+	cinder_u32 use_geglu_tanh; /* 1 (when use_gptoss_act == 0): gelu_tanh(g) * u */
 };
 
 struct MoeDownBiasParams {

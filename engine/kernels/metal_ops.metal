@@ -1008,6 +1008,13 @@ kernel void vec_scale(device float *x [[buffer(0)]],
 	x[gid] *= p.scale;
 }
 
+inline float gelu_tanh_f32(float g)
+{
+	/* tanh saturates to +-1 in fp32 well before |x| = 15; the clamp keeps fast-math tanh from overflowing. */
+	const float t = clamp(0.7978845608f * (g + 0.044715f * g * g * g), -15.0f, 15.0f);
+	return 0.5f * g * (1.0f + tanh(t));
+}
+
 kernel void geglu_mul(device const float *gate [[buffer(0)]],
 		      device const float *up   [[buffer(1)]],
 		      device float       *out  [[buffer(2)]],
@@ -1016,10 +1023,7 @@ kernel void geglu_mul(device const float *gate [[buffer(0)]],
 {
 	if (gid >= p.count)
 		return;
-	const float g = gate[gid];
-	/* tanh saturates to +-1 in fp32 well before |x| = 15; the clamp keeps fast-math tanh from overflowing. */
-	const float t = clamp(0.7978845608f * (g + 0.044715f * g * g * g), -15.0f, 15.0f);
-	out[gid] = 0.5f * g * (1.0f + tanh(t)) * up[gid];
+	out[gid] = gelu_tanh_f32(gate[gid]) * up[gid];
 }
 
 kernel void logit_softcap(device float *x [[buffer(0)]],
@@ -1048,6 +1052,16 @@ kernel void zero_f32(device float       *dst [[buffer(0)]],
 	if (gid >= p.count)
 		return;
 	dst[gid] = 0.0f;
+}
+
+kernel void copy_f32(device const float *src [[buffer(0)]],
+		     device float       *dst [[buffer(1)]],
+		     constant ElemParams &p  [[buffer(2)]],
+		     uint gid                [[thread_position_in_grid]])
+{
+	if (gid >= p.count)
+		return;
+	dst[gid] = src[gid];
 }
 
 kernel void concat_2d(device const float      *a   [[buffer(0)]],
@@ -1481,11 +1495,12 @@ kernel void add_fp16_to_fp32(device const half     *src [[buffer(0)]],
  *   Grid: (n_tokens, 1, 1) TGs, 128 threads (4 simdgroups)
  *   Dynamic threadgroup(0): n_experts * sizeof(float)
  */
-kernel void moe_router_topk(device const float       *logits          [[buffer(0)]],
-			    device int               *expert_ids      [[buffer(1)]],
-			    device float             *expert_weights  [[buffer(2)]],
-			    constant MoeRouterParams &p               [[buffer(3)]],
-			    threadgroup float        *tg_probs        [[threadgroup(0)]],
+kernel void moe_router_topk(device const float       *logits           [[buffer(0)]],
+			    device int               *expert_ids       [[buffer(1)]],
+			    device float             *expert_weights   [[buffer(2)]],
+			    constant MoeRouterParams &p                [[buffer(3)]],
+			    device const float       *per_expert_scale [[buffer(4)]],
+			    threadgroup float        *tg_probs         [[threadgroup(0)]],
 			    uint t                                    [[threadgroup_position_in_grid]],
 			    uint tid                                  [[thread_index_in_threadgroup]],
 			    uint tg_size                              [[threads_per_threadgroup]],
@@ -1642,6 +1657,16 @@ kernel void moe_router_topk(device const float       *logits          [[buffer(0
 						    : p.weights_scale;
 				for (uint k = 0u; k < p.top_k; k++)
 					expert_weights[out_base + k] *= scale;
+			}
+			if (p.has_per_expert_scale != 0u) {
+				const uint n_valid =
+					(p.sigmoid != 0u) ? min(p.top_k, p.n_experts) : p.top_k;
+				for (uint k = 0u; k < n_valid; k++) {
+					const int eid = expert_ids[out_base + k];
+					if (eid >= 0 && uint(eid) < p.n_experts)
+						expert_weights[out_base + k] *=
+							per_expert_scale[uint(eid)];
+				}
 			}
 		}
 	}
@@ -1990,7 +2015,8 @@ inline void moe_apply_bias_and_act_row(device const float             *raw_gu,
 			g = min(g, p.limit);
 			u = clamp(u, -p.limit, p.limit);
 		}
-		out_act[act_idx] = silu_f32(g) * u;
+		out_act[act_idx] =
+			(p.use_geglu_tanh != 0u) ? (gelu_tanh_f32(g) * u) : (silu_f32(g) * u);
 	}
 }
 
