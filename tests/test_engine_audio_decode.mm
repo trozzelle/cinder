@@ -393,40 +393,6 @@ bool write_synthetic_mp4_audio(const fs::path &path, AVFileType file_type, bool 
 			[writer.p addInput:video_in.p];
 		}
 
-		if (![writer.p startWriting])
-			return false;
-		[writer.p startSessionAtSourceTime:kCMTimeZero];
-
-		if (with_video) {
-			const int vframes =
-				std::max(1, static_cast<int>(std::llround(dur_sec * 5.0)));
-			for (int i = 0; i < vframes; ++i) {
-				int spins = 0;
-				while (![video_in.p isReadyForMoreMediaData] && spins < 5000) {
-					::usleep(1000);
-					++spins;
-				}
-				if (![video_in.p isReadyForMoreMediaData])
-					return false;
-				CVPixelBufferRef pb = nullptr;
-				if (CVPixelBufferCreate(kCFAllocatorDefault, 64, 64,
-				                        kCVPixelFormatType_32BGRA, nullptr,
-				                        &pb) != kCVReturnSuccess ||
-				    !pb)
-					return false;
-				CVPixelBufferLockBaseAddress(pb, 0);
-				std::memset(CVPixelBufferGetBaseAddress(pb), 0x80,
-				            CVPixelBufferGetBytesPerRow(pb) * 64u);
-				CVPixelBufferUnlockBaseAddress(pb, 0);
-				const BOOL ok = [adaptor.p appendPixelBuffer:pb
-							withPresentationTime:CMTimeMake(i, 5)];
-				CVPixelBufferRelease(pb);
-				if (!ok)
-					return false;
-			}
-			[video_in.p markAsFinished];
-		}
-
 		AudioStreamBasicDescription asbd{};
 		asbd.mSampleRate = 44100.0;
 		asbd.mFormatID = kAudioFormatLinearPCM;
@@ -449,26 +415,53 @@ bool write_synthetic_mp4_audio(const fs::path &path, AVFileType file_type, bool 
 		std::vector<float> pcm(static_cast<size_t>(total_frames) * channels);
 		constexpr double kTwoPi = 6.28318530717958647692;
 		for (uint32_t i = 0u; i < total_frames; ++i) {
-			pcm[static_cast<size_t>(i) * channels] =
-				amp_l *
-				static_cast<float>(std::sin(kTwoPi * freq_l_hz * i / 44100.0));
+			const double s_l = std::sin(kTwoPi * freq_l_hz * i / 44100.0);
+			pcm[static_cast<size_t>(i) * channels] = amp_l * static_cast<float>(s_l);
 			if (channels > 1u) {
+				const double s_r = std::sin(kTwoPi * freq_r_hz * i / 44100.0);
 				pcm[static_cast<size_t>(i) * channels + 1u] =
-					amp_r * static_cast<float>(
-							std::sin(kTwoPi * freq_r_hz * i / 44100.0));
+					amp_r * static_cast<float>(s_r);
 			}
 		}
 
-		uint32_t offset = 0u;
-		while (offset < total_frames) {
-			int spins = 0;
-			while (![audio_in.p isReadyForMoreMediaData] && spins < 5000) {
-				::usleep(1000);
-				++spins;
-			}
-			if (![audio_in.p isReadyForMoreMediaData])
-				return false;
+		if (![writer.p startWriting])
+			return false;
+		[writer.p startSessionAtSourceTime:kCMTimeZero];
 
+		const int vframes =
+			with_video ? std::max(1, static_cast<int>(std::llround(dur_sec * 5.0))) : 0;
+		int v_idx = 0;
+		uint32_t offset = 0u;
+		bool video_done = !with_video;
+		bool audio_done = (total_frames == 0u);
+		if (audio_done)
+			[audio_in.p markAsFinished];
+
+		auto append_one_video = [&]() -> bool {
+			CVPixelBufferRef pb = nullptr;
+			if (CVPixelBufferCreate(kCFAllocatorDefault, 64, 64,
+			                        kCVPixelFormatType_32BGRA, nullptr,
+			                        &pb) != kCVReturnSuccess ||
+			    !pb)
+				return false;
+			CVPixelBufferLockBaseAddress(pb, 0);
+			std::memset(CVPixelBufferGetBaseAddress(pb), 0x80,
+			            CVPixelBufferGetBytesPerRow(pb) * 64u);
+			CVPixelBufferUnlockBaseAddress(pb, 0);
+			const BOOL ok = [adaptor.p appendPixelBuffer:pb
+						withPresentationTime:CMTimeMake(v_idx, 5)];
+			CVPixelBufferRelease(pb);
+			if (!ok)
+				return false;
+			++v_idx;
+			if (v_idx >= vframes) {
+				[video_in.p markAsFinished];
+				video_done = true;
+			}
+			return true;
+		};
+
+		auto append_one_audio = [&]() -> bool {
 			const uint32_t chunk = std::min<uint32_t>(total_frames - offset, 2048u);
 			CMSampleBufferRef raw_sb = nullptr;
 			CMSampleTimingInfo timing{};
@@ -500,9 +493,39 @@ bool write_synthetic_mp4_audio(const fs::path &path, AVFileType file_type, bool 
 				return false;
 			}
 			offset += chunk;
-		}
+			if (offset >= total_frames) {
+				[audio_in.p markAsFinished];
+				audio_done = true;
+			}
+			return true;
+		};
 
-		[audio_in.p markAsFinished];
+		/* Interleave video and audio by presentation timestamp so AVAssetWriter's
+		 * track interleaver never stalls waiting for the lagging track. */
+		int idle_spins = 0;
+		while (!video_done || !audio_done) {
+			const bool v_ready = !video_done && [video_in.p isReadyForMoreMediaData];
+			const bool a_ready = !audio_done && [audio_in.p isReadyForMoreMediaData];
+			const double v_pts = static_cast<double>(v_idx) / 5.0;
+			const double a_pts = static_cast<double>(offset) / 44100.0;
+			bool progressed = false;
+			if (v_ready && (!a_ready || v_pts <= a_pts)) {
+				if (!append_one_video())
+					return false;
+				progressed = true;
+			} else if (a_ready) {
+				if (!append_one_audio())
+					return false;
+				progressed = true;
+			}
+			if (progressed) {
+				idle_spins = 0;
+			} else {
+				if (++idle_spins >= 15000)
+					return false;
+				::usleep(1000);
+			}
+		}
 		SemGuard sem(0);
 		if (!sem.s)
 			return false;
