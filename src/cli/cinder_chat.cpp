@@ -847,24 +847,34 @@ void print_chat_usage()
 		"  cinder chat --url <http://host:port> [MODEL] [chat options]\n"
 		"\n"
 		"Chat Options:\n"
-		"  --url <url>                Attach to an already running OpenAI-compatible server\n"
+		"  --url <url>                Attach to an already running OpenAI-compatible "
+		"server\n"
 		"  --system <text>            System prompt\n"
-		"  -p, --prompt <text>        Send a single prompt, print reply to stdout, and exit\n"
+		"  -p, --prompt <text>        Send a single prompt, print reply to stdout, and "
+		"exit\n"
 		"  --temperature <float>      Sampling temperature (0.0..2.0)\n"
 		"  --max-tokens <N>           Maximum tokens to generate per turn\n"
 		"  --show-thinking            Display model reasoning/thinking tokens dimmed\n"
 		"  --no-thinking              Request thinking disabled via chat_template_kwargs\n"
-		"  --json-schema <file|json>  Constrain replies to a JSON schema (response_format json_schema)\n"
-		"  --json-object              Constrain replies to a JSON object (response_format json_object)\n"
+		"  --json-schema <file|json>  Constrain replies to a JSON schema (response_format "
+		"json_schema)\n"
+		"  --json-object              Constrain replies to a JSON object (response_format "
+		"json_object)\n"
 		"  --tools <file.json>        Send OpenAI function tool definitions (JSON array)\n"
-		"  --tool-choice <mode>       auto | required | none | <function name> (requires --tools)\n"
-		"  --image <path>             Attach an image or PDF (PNG, JPEG, WebP, GIF, HEIC, PDF) to the first\n"
+		"  --tool-choice <mode>       auto | required | none | <function name> (requires "
+		"--tools)\n"
+		"  --image <path>             Attach an image or PDF (PNG, JPEG, WebP, GIF, HEIC, "
+		"PDF) to the first\n"
 		"                             message; repeatable (vision-capable models only)\n"
-		"  --video <path>             Attach a video or animated GIF (MP4, MOV, M4V, WebM, GIF) to the first\n"
+		"  --video <path>             Attach a video or animated GIF (MP4, MOV, M4V, WebM, "
+		"GIF) to the first\n"
 		"                             message; repeatable (vision-capable models only)\n"
-		"  --stats                    Print prefill/decode tok/s and token counts after each reply (stderr)\n"
-		"  --startup-timeout <sec>    Max seconds to wait for managed cinder-serve /health (default: 120)\n"
-		"  --no-pull                  Do not auto-pull an uncached owner/repo[@rev][:quant] model\n"
+		"  --stats                    Print prefill/decode tok/s and token counts after "
+		"each reply (stderr)\n"
+		"  --startup-timeout <sec>    Max seconds to wait for managed cinder-serve /health "
+		"(default: 120)\n"
+		"  --no-pull                  Do not auto-pull an uncached "
+		"owner/repo[@rev][:quant] model\n"
 		"                             (also: CINDER_NO_AUTO_PULL=1)\n"
 		"  -h, --help                 Show this help\n"
 		"\n"
@@ -879,15 +889,14 @@ void print_chat_usage()
 
 void print_repl_help()
 {
-	std::printf(
-		"Commands:\n"
-		"  /help            Show this help\n"
-		"  /clear           Reset conversation history\n"
-		"  /system <text>   Set system prompt (or '/system' with no text to clear)\n"
-		"  /image <path>    Attach an image or PDF to the next message\n"
-		"  /video <path>    Attach a video or animated GIF to the next message\n"
-		"  /bye             Exit (also /exit, /quit, or Ctrl-D)\n"
-		"  Ctrl-C           Cancel the active streaming response\n");
+	std::printf("Commands:\n"
+	            "  /help            Show this help\n"
+	            "  /clear           Reset conversation history\n"
+	            "  /system <text>   Set system prompt (or '/system' with no text to clear)\n"
+	            "  /image <path>    Attach an image or PDF to the next message\n"
+	            "  /video <path>    Attach a video or animated GIF to the next message\n"
+	            "  /bye             Exit (also /exit, /quit, or Ctrl-D)\n"
+	            "  Ctrl-C           Cancel the active streaming response\n");
 }
 
 } /* namespace */
@@ -937,7 +946,7 @@ static std::string detect_video_mime(const std::string &bytes, const std::string
 	    (n >= 5u && std::memcmp(p, "%PDF-", 5u) == 0) ||
 	    (n >= 2u && p[0] == 'B' && p[1] == 'M') ||
 	    (n >= 4u && ((p[0] == 'I' && p[1] == 'I' && p[2] == 0x2Au && p[3] == 0x00u) ||
-			 (p[0] == 'M' && p[1] == 'M' && p[2] == 0x00u && p[3] == 0x2Au)))) {
+	                 (p[0] == 'M' && p[1] == 'M' && p[2] == 0x00u && p[3] == 0x2Au)))) {
 		return {};
 	}
 	if (n >= 6u && (std::memcmp(p, "GIF87a", 6u) == 0 || std::memcmp(p, "GIF89a", 6u) == 0))
@@ -1002,7 +1011,8 @@ int encode_video_file_as_data_uri(const std::string &path, std::string &out_uri,
 		return -EINVAL;
 	}
 	out_uri = "data:" + mime + ";base64," +
-		  base64_encode_bytes(reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size());
+	          base64_encode_bytes(reinterpret_cast<const unsigned char *>(bytes.data()),
+	                              bytes.size());
 	return 0;
 }
 
@@ -1077,7 +1087,8 @@ std::string build_chat_request_json(const std::string &model_id,
 	for (const auto &m : history) {
 		JsonValue jm = JsonValue::make_object();
 		jm["role"] = m.role;
-		if (m.role == "user" && (!m.image_data_uris.empty() || !m.video_data_uris.empty())) {
+		if (m.role == "user" &&
+		    (!m.image_data_uris.empty() || !m.video_data_uris.empty())) {
 			JsonValue parts = JsonValue::make_array();
 			for (const auto &uri : m.image_data_uris) {
 				JsonValue part = JsonValue::make_object();
@@ -1097,9 +1108,9 @@ std::string build_chat_request_json(const std::string &model_id,
 			}
 			for (const auto &uri : m.video_data_uris) {
 				JsonValue part = JsonValue::make_object();
-				JsonValue vid  = JsonValue::make_object();
-				vid["url"]        = uri;
-				part["type"]      = "video_url";
+				JsonValue vid = JsonValue::make_object();
+				vid["url"] = uri;
+				part["type"] = "video_url";
 				part["video_url"] = std::move(vid);
 				parts.push_back(std::move(part));
 			}
@@ -1954,7 +1965,8 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 			if (prompt.empty())
 				return 0;
 		}
-		history.push_back(ChatMessage{"user", prompt, std::move(pending_images), std::move(pending_videos)});
+		history.push_back(ChatMessage{"user", prompt, std::move(pending_images),
+		                              std::move(pending_videos)});
 		const std::string req_json = build_chat_request_json(model_id, opts, system_prompt, history);
 
 		std::string reply;
@@ -2073,8 +2085,9 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 				continue;
 			}
 			pending_videos.push_back(std::move(uri));
-			std::fprintf(stderr, "Attached video %s (%zu queued for the next message).\n", path.c_str(),
-				     pending_videos.size());
+			std::fprintf(stderr,
+			             "Attached video %s (%zu queued for the next message).\n",
+			             path.c_str(), pending_videos.size());
 			continue;
 		}
 		if (trimmed == "/system" || trimmed.rfind("/system ", 0u) == 0u) {
@@ -2086,7 +2099,8 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 			continue;
 		}
 
-		history.push_back(ChatMessage{"user", trimmed, std::move(pending_images), std::move(pending_videos)});
+		history.push_back(ChatMessage{"user", trimmed, std::move(pending_images),
+		                              std::move(pending_videos)});
 		pending_images.clear();
 		pending_videos.clear();
 		const std::string req_json = build_chat_request_json(model_id, opts, system_prompt, history);

@@ -176,16 +176,24 @@ inline bool parse_i32(const char *s, int32_t &out)
 inline const char *vision_usage_text()
 {
 	return "Vision (multimodal):\n"
-	       "  --mmproj <path>             External mmproj GGUF / safetensors vision projector (default: embedded vision.* tensors)\n"
-	       "  --vision-gpu <dev>          Vision encoder device: auto | metal | hip | cpu | none | off | disabled (default: auto)\n"
-	       "  --no-vision                 Disable the vision encoder (equivalent to --vision-gpu disabled)\n"
-	       "  --vision-cache-mb <N>       Host RAM cap for the encoded-image embedding cache in MiB (default: 512)\n"
-	       "  --max-pdf-pages <N>         Max PDF pages rasterized per document, 1..32 (default: 16)\n"
+	       "  --mmproj <path>             External mmproj GGUF / safetensors vision projector "
+	       "(default: embedded vision.* tensors)\n"
+	       "  --vision-gpu <dev>          Vision encoder device: auto | metal | hip | cpu | "
+	       "none | off | disabled (default: auto)\n"
+	       "  --no-vision                 Disable the vision encoder (equivalent to "
+	       "--vision-gpu disabled)\n"
+	       "  --vision-cache-mb <N>       Host RAM cap for the encoded-image embedding cache "
+	       "in MiB (default: 512)\n"
+	       "  --max-pdf-pages <N>         Max PDF pages rasterized per document, 1..32 "
+	       "(default: 16)\n"
 	       "  --pdf-dpi <N>               PDF rasterization DPI, 72..300 (default: 150)\n"
-	       "  --allow-image-urls          Let the HTTP server fetch http(s) image/video URLs (default: off; SSRF-guarded)\n"
-	       "  --video-fps <F>             Default video frame sampling rate in FPS, 0.1..30.0 (default: 1.0)\n"
+	       "  --allow-image-urls          Let the HTTP server fetch http(s) image/video URLs "
+	       "(default: off; SSRF-guarded)\n"
+	       "  --video-fps <F>             Default video frame sampling rate in FPS, 0.1..30.0 "
+	       "(default: 1.0)\n"
 	       "  --max-video-frames <N>      Max frames sampled per video, 1..128 (default: 32)\n"
-	       "  --max-video-bytes <N>       Max raw video payload bytes, 1 MiB..256 MiB (default: 67108864)\n";
+	       "  --max-video-bytes <N>       Max raw video payload bytes, 1 MiB..256 MiB "
+	       "(default: 67108864)\n";
 }
 
 inline void apply_engine_env_defaults(EngineOptions &opts)
@@ -810,7 +818,8 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		const char *v = require_arg("--max-video-frames");
 		uint32_t mf = 0u;
 		if (!v || !parse_u32(v, mf) || mf < 1u || mf > 128u) {
-			std::fprintf(stderr, "Error: invalid --max-video-frames (must be in 1..128)\n");
+			std::fprintf(stderr,
+			             "Error: invalid --max-video-frames (must be in 1..128)\n");
 			return -1;
 		}
 		opts.max_video_frames = mf;
@@ -822,7 +831,8 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		constexpr uint64_t kMinVideoBytes = 1024ull * 1024ull;
 		constexpr uint64_t kMaxVideoBytes = 256ull * 1024ull * 1024ull;
 		if (!v || !parse_u64(v, mb) || mb < kMinVideoBytes || mb > kMaxVideoBytes) {
-			std::fprintf(stderr, "Error: invalid --max-video-bytes (must be in 1048576..268435456)\n");
+			std::fprintf(stderr, "Error: invalid --max-video-bytes (must be in "
+			                     "1048576..268435456)\n");
 			return -1;
 		}
 		opts.max_video_bytes = static_cast<size_t>(mb);

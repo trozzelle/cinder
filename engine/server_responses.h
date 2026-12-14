@@ -90,7 +90,7 @@ struct ResponsesParseResult {
 	std::vector<DecodedImage>      images;
 	std::vector<VisionDetailLevel> image_details; /* parallel to images */
 	/* Decoded native input_video clips in prompt order; ChatContentPart::video_index indexes these. */
-	std::vector<DecodedVideo>      videos;
+	std::vector<DecodedVideo> videos;
 	std::vector<VisionDetailLevel> video_details; /* parallel to videos */
 };
 
@@ -103,9 +103,10 @@ struct ResponsesParseResult {
  * `media` into out.images, at most max_images in total (more is an error). When media is null they are
  * rejected as unsupported content.
  */
-int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &out, std::string &err,
-				   const MediaLoadOptions *media = nullptr, size_t max_images = 0u,
-				   const VideoLoadOptions *video = nullptr, bool native_video = false);
+int parse_openai_responses_request(const JsonValue &body, ResponsesParseResult &out,
+                                   std::string &err, const MediaLoadOptions *media = nullptr,
+                                   size_t max_images = 0u, const VideoLoadOptions *video = nullptr,
+                                   bool native_video = false);
 
 /* "<prefix>" followed by 24 random hex digits (resp_, msg_, rs_, fc_). */
 std::string make_responses_id(const char *prefix);

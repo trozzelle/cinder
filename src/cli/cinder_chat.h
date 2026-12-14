@@ -38,7 +38,8 @@ struct ChatOptions {
 	bool                     show_stats       = false;  /* --stats */
 	bool                     no_pull          = false;  /* --no-pull: never auto-pull an uncached model */
 	std::vector<std::string> images;           /* --image <path> (repeatable): image/PDF files attached to the first user turn */
-	std::vector<std::string> videos;           /* --video <path> (repeatable): video/GIF files attached to the first user turn */
+	std::vector<std::string>
+		videos; /* --video <path> (repeatable): video/GIF files attached to the first user turn */
 	bool                     help             = false;
 	std::vector<std::string> serve_args;       /* flags after -- */
 };
@@ -49,7 +50,8 @@ struct ChatMessage {
 	std::string role;
 	std::string content;
 	std::vector<std::string> image_data_uris = {}; /* user messages only: data: URIs of attached images/PDFs */
-	std::vector<std::string> video_data_uris = {}; /* user messages only: data: URIs of attached videos/GIFs */
+	std::vector<std::string> video_data_uris =
+		{}; /* user messages only: data: URIs of attached videos/GIFs */
 };
 
 /* Maximum raw size of one --image / /image file. */

@@ -1434,12 +1434,11 @@ bool test_round1_security_and_hardening()
 
 	/* M2: >128 MiB Content-Length returns 413 without touching any child */
 	{
-		CHECK(raw_http_status(port,
-			"POST /v1/chat/completions HTTP/1.1\r\n"
-			"Host: 127.0.0.1\r\n"
-			"Authorization: Bearer secret\r\n"
-			"Content-Length: 140000000\r\n"
-			"Connection: close\r\n\r\n") == 413,
+		CHECK(raw_http_status(port, "POST /v1/chat/completions HTTP/1.1\r\n"
+		                            "Host: 127.0.0.1\r\n"
+		                            "Authorization: Bearer secret\r\n"
+		                            "Content-Length: 140000000\r\n"
+		                            "Connection: close\r\n\r\n") == 413,
 		      ">128 MiB request must return 413");
 	}
 

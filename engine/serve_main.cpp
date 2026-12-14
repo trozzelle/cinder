@@ -469,13 +469,15 @@ int main(int argc, char **argv)
 	}
 	std::fprintf(stderr, "[cinder-serve] ready: model=%s\n", server.model_alias().c_str());
 	if (!sopts.engine.mmproj_path.empty() && sopts.engine.vision_gpu != VisionGpuChoice::Disabled)
-		std::fprintf(stderr,
-			     "[cinder-serve] vision: mmproj=%s gpu=%s image-urls=%s max-pdf-pages=%u pdf-dpi=%u "
-			     "video-fps=%.1f max-video-frames=%u max-video-bytes=%zu cache=%zuMiB\n",
-			     sopts.engine.mmproj_path.c_str(), vision_gpu_name(sopts.engine.vision_gpu),
-			     sopts.engine.allow_image_urls ? "on" : "off", sopts.engine.max_pdf_pages,
-			     sopts.engine.pdf_dpi, sopts.engine.video_fps, sopts.engine.max_video_frames,
-			     sopts.engine.max_video_bytes, sopts.engine.vision_cache_mb);
+		std::fprintf(
+			stderr,
+			"[cinder-serve] vision: mmproj=%s gpu=%s image-urls=%s max-pdf-pages=%u "
+			"pdf-dpi=%u "
+			"video-fps=%.1f max-video-frames=%u max-video-bytes=%zu cache=%zuMiB\n",
+			sopts.engine.mmproj_path.c_str(), vision_gpu_name(sopts.engine.vision_gpu),
+			sopts.engine.allow_image_urls ? "on" : "off", sopts.engine.max_pdf_pages,
+			sopts.engine.pdf_dpi, sopts.engine.video_fps, sopts.engine.max_video_frames,
+			sopts.engine.max_video_bytes, sopts.engine.vision_cache_mb);
 
 	struct pollfd pfd{};
 	pfd.fd     = g_sig_pipe[0];

@@ -43,10 +43,11 @@ namespace cinder {
 namespace {
 
 constexpr size_t kMaxHttpHeaderBytes = 64u * 1024u;
-constexpr size_t kMaxHttpBodyBytes   = 64u * 1024u * 1024u; /* floor for base64 images / PDFs */
-constexpr uint64_t kMaxRequestDecodedPixels = 64ull * 1024ull * 1024ull; /* summed over a request's images/video frames */
+constexpr size_t kMaxHttpBodyBytes = 64u * 1024u * 1024u; /* floor for base64 images / PDFs */
+constexpr uint64_t kMaxRequestDecodedPixels =
+	64ull * 1024ull * 1024ull;          /* summed over a request's images/video frames */
 constexpr size_t kMaxRequestImages   = 32u; /* decoded images + PDF pages per request, all adapters */
-constexpr size_t kMaxRequestVideos   = 4u;  /* native video clips per request */
+constexpr size_t kMaxRequestVideos = 4u;    /* native video clips per request */
 
 size_t compute_max_http_body_bytes(const EngineOptions &e, bool has_vision)
 {
@@ -590,7 +591,8 @@ bool is_valid_http_header_name(std::string_view name)
 	return true;
 }
 
-int read_chunked_body(int fd, std::string &buf, size_t &cursor, std::string &out_body, size_t max_body_bytes)
+int read_chunked_body(int fd, std::string &buf, size_t &cursor, std::string &out_body,
+                      size_t max_body_bytes)
 {
 	char tmp[4096];
 	auto ensure_bytes = [&](size_t need) -> int {
@@ -928,12 +930,12 @@ std::string extract_message_text(const JsonValue &content_val)
 struct MediaIngest {
 	std::vector<DecodedImage>      images;
 	std::vector<VisionDetailLevel> details;
-	std::vector<DecodedVideo>      videos;
+	std::vector<DecodedVideo> videos;
 	std::vector<VisionDetailLevel> video_details;
 };
 
-const char *const kNoVisionMessage =
-	"image/video input requires a vision-capable model (one loaded with an mmproj or embedded vision tensors)";
+const char *const kNoVisionMessage = "image/video input requires a vision-capable model (one "
+				     "loaded with an mmproj or embedded vision tensors)";
 
 /* HTTP clients never read server files; remote URLs only behind --allow-image-urls. */
 MediaLoadOptions make_media_options(const EngineOptions &e)
@@ -951,10 +953,10 @@ VideoLoadOptions make_video_options(const EngineOptions &e)
 	VideoLoadOptions v;
 	v.allow_local_files = false;
 	v.allow_remote_urls = e.allow_image_urls;
-	v.fps               = e.video_fps;
-	v.min_frames        = 2u;
-	v.max_frames        = e.max_video_frames;
-	v.max_raw_bytes     = e.max_video_bytes;
+	v.fps = e.video_fps;
+	v.min_frames = 2u;
+	v.max_frames = e.max_video_frames;
+	v.max_raw_bytes = e.max_video_bytes;
 	return v;
 }
 
@@ -984,7 +986,8 @@ int check_request_pixels(uint64_t already, const std::vector<DecodedImage> &more
 	return 0;
 }
 
-uint64_t decoded_pixels(const std::vector<DecodedImage> &imgs, const std::vector<DecodedVideo> &vids = {})
+uint64_t decoded_pixels(const std::vector<DecodedImage> &imgs,
+                        const std::vector<DecodedVideo> &vids = {})
 {
 	uint64_t px = 0u;
 	for (const DecodedImage &im : imgs)
@@ -1025,8 +1028,8 @@ int ingest_media(std::string_view uri, bool allow_raw_base64, VisionDetailLevel 
 
 /* Loads one video URI and appends either a native DecodedVideo (Qwen3-VL) or sequential frames (Pixtral/SigLIP). */
 int ingest_video(std::string_view uri, VisionDetailLevel detail, const JsonValue *fps_v,
-		 const JsonValue *max_frames_v, const VideoLoadOptions &base_opt, bool native_video,
-		 MediaIngest &ing, ChatMessage &cm, const std::string &at, std::string &err)
+                 const JsonValue *max_frames_v, const VideoLoadOptions &base_opt, bool native_video,
+                 MediaIngest &ing, ChatMessage &cm, const std::string &at, std::string &err)
 {
 	if (cm.role == "system") {
 		err = at + ": system messages cannot contain videos";
@@ -1057,24 +1060,29 @@ int ingest_video(std::string_view uri, VisionDetailLevel detail, const JsonValue
 		}
 		const int64_t mv = max_frames_v->as_int(0);
 		if (mv < 1 || static_cast<uint64_t>(mv) > vopt.max_frames) {
-			err = at + ".max_frames: must be in [1, " + std::to_string(vopt.max_frames) + "]";
+			err = at + ".max_frames: must be in [1, " +
+			      std::to_string(vopt.max_frames) + "]";
 			return -EINVAL;
 		}
 		vopt.max_frames = static_cast<uint32_t>(mv);
 	}
 	if (native_video) {
 		if (ing.videos.size() >= kMaxRequestVideos) {
-			err = "too many videos in one request (at most " + std::to_string(kMaxRequestVideos) + ")";
+			err = "too many videos in one request (at most " +
+			      std::to_string(kMaxRequestVideos) + ")";
 			return -EINVAL;
 		}
 	} else {
 		if (ing.images.size() >= kMaxRequestImages) {
-			err = "too many images/frames in one request (at most " + std::to_string(kMaxRequestImages) + ")";
+			err = "too many images/frames in one request (at most " +
+			      std::to_string(kMaxRequestImages) + ")";
 			return -EINVAL;
 		}
-		const uint32_t remaining = static_cast<uint32_t>(kMaxRequestImages - ing.images.size());
+		const uint32_t remaining =
+			static_cast<uint32_t>(kMaxRequestImages - ing.images.size());
 		if (explicit_max_frames && vopt.max_frames > remaining) {
-			err = "too many images/frames in one request (at most " + std::to_string(kMaxRequestImages) + ")";
+			err = "too many images/frames in one request (at most " +
+			      std::to_string(kMaxRequestImages) + ")";
 			return -EINVAL;
 		}
 		vopt.max_frames = std::min<uint32_t>(vopt.max_frames, remaining);
@@ -1082,7 +1090,7 @@ int ingest_video(std::string_view uri, VisionDetailLevel detail, const JsonValue
 	}
 
 	DecodedVideo vid;
-	std::string  ve;
+	std::string ve;
 	if (vision_load_video_uri(uri, vopt, vid, &ve) != 0) {
 		err = at + ": " + (ve.empty() ? std::string("cannot load video") : ve);
 		return -EINVAL;
@@ -1094,19 +1102,20 @@ int ingest_video(std::string_view uri, VisionDetailLevel detail, const JsonValue
 	}
 	if (native_video) {
 		ChatContentPart part;
-		part.kind        = ChatContentPart::Kind::Video;
+		part.kind = ChatContentPart::Kind::Video;
 		part.video_index = ing.videos.size();
 		cm.parts.push_back(std::move(part));
 		ing.videos.push_back(std::move(vid));
 		ing.video_details.push_back(detail);
 	} else {
 		if (ing.images.size() + vid.frames.size() > kMaxRequestImages) {
-			err = "too many images/frames in one request (at most " + std::to_string(kMaxRequestImages) + ")";
+			err = "too many images/frames in one request (at most " +
+			      std::to_string(kMaxRequestImages) + ")";
 			return -EINVAL;
 		}
 		for (DecodedImage &im : vid.frames) {
 			ChatContentPart part;
-			part.kind        = ChatContentPart::Kind::Image;
+			part.kind = ChatContentPart::Kind::Image;
 			part.image_index = ing.images.size();
 			cm.parts.push_back(std::move(part));
 			ing.images.push_back(std::move(im));
@@ -1121,18 +1130,20 @@ int ingest_video(std::string_view uri, VisionDetailLevel detail, const JsonValue
  * from pure grid geometry (no pixel work, no ViT), and returns the spans.
  */
 int expand_media_prompt(const Tokenizer &tok, const VisionConfig &cfg,
-			const std::vector<DecodedImage> &images,
-			const std::vector<VisionDetailLevel> &image_details,
-			const std::vector<DecodedVideo> &videos,
-			const std::vector<VisionDetailLevel> &video_details,
-			std::vector<int32_t> &ids,
-			std::vector<VisionImageSpan> &spans, std::string &err)
+                        const std::vector<DecodedImage> &images,
+                        const std::vector<VisionDetailLevel> &image_details,
+                        const std::vector<DecodedVideo> &videos,
+                        const std::vector<VisionDetailLevel> &video_details,
+                        std::vector<int32_t> &ids, std::vector<VisionImageSpan> &spans,
+                        std::string &err)
 {
 	std::vector<VisionGridGeometry> geoms(images.size());
 	for (size_t i = 0u; i < images.size(); i++) {
 		err.clear();
-		const VisionDetailLevel d = (i < image_details.size()) ? image_details[i] : VisionDetailLevel::Auto;
-		if (vision_compute_grid(cfg, images[i].width, images[i].height, d, geoms[i], &err) != 0) {
+		const VisionDetailLevel d =
+			(i < image_details.size()) ? image_details[i] : VisionDetailLevel::Auto;
+		if (vision_compute_grid(cfg, images[i].width, images[i].height, d, geoms[i],
+		                        &err) != 0) {
 			if (err.empty())
 				err = "cannot compute the image grid";
 			return -EINVAL;
@@ -1145,16 +1156,17 @@ int expand_media_prompt(const Tokenizer &tok, const VisionConfig &cfg,
 			err = "empty video";
 			return -EINVAL;
 		}
-		const VisionDetailLevel d = (i < video_details.size()) ? video_details[i] : VisionDetailLevel::Auto;
+		const VisionDetailLevel d =
+			(i < video_details.size()) ? video_details[i] : VisionDetailLevel::Auto;
 		if (vision_compute_video_grid(cfg, static_cast<uint32_t>(videos[i].frames.size()),
-					      videos[i].frames[0].width, videos[i].frames[0].height, d,
-					      vspecs[i].geom, &err) != 0) {
+		                              videos[i].frames[0].width, videos[i].frames[0].height,
+		                              d, vspecs[i].geom, &err) != 0) {
 			if (err.empty())
 				err = "cannot compute the video grid";
 			return -EINVAL;
 		}
-		vspecs[i].slice_timestamps_sec =
-			vision_video_slice_timestamps(videos[i].timestamps_sec, cfg.temporal_patch_size);
+		vspecs[i].slice_timestamps_sec = vision_video_slice_timestamps(
+			videos[i].timestamps_sec, cfg.temporal_patch_size);
 		if (vspecs[i].slice_timestamps_sec.size() != vspecs[i].geom.grid_t)
 			vspecs[i].slice_timestamps_sec.assign(vspecs[i].geom.grid_t, 0.0);
 	}
@@ -1169,18 +1181,19 @@ int expand_media_prompt(const Tokenizer &tok, const VisionConfig &cfg,
 	return 0;
 }
 
-int expand_image_prompt(const Tokenizer &tok, const VisionConfig &cfg, const std::vector<DecodedImage> &images,
-			const std::vector<VisionDetailLevel> &details, std::vector<int32_t> &ids,
-			std::vector<VisionImageSpan> &spans, std::string &err)
+int expand_image_prompt(const Tokenizer &tok, const VisionConfig &cfg,
+                        const std::vector<DecodedImage> &images,
+                        const std::vector<VisionDetailLevel> &details, std::vector<int32_t> &ids,
+                        std::vector<VisionImageSpan> &spans, std::string &err)
 {
 	return expand_media_prompt(tok, cfg, images, details, {}, {}, ids, spans, err);
 }
 
 /* Expands req.prompt_ids and hands decoded images and videos to the engine request. */
-int attach_media(const Tokenizer &tok, const VisionConfig &cfg,
-		 std::vector<DecodedImage> &images, std::vector<VisionDetailLevel> &image_details,
-		 std::vector<DecodedVideo> &videos, std::vector<VisionDetailLevel> &video_details,
-		 GenerateRequest &req, std::string &err)
+int attach_media(const Tokenizer &tok, const VisionConfig &cfg, std::vector<DecodedImage> &images,
+                 std::vector<VisionDetailLevel> &image_details, std::vector<DecodedVideo> &videos,
+                 std::vector<VisionDetailLevel> &video_details, GenerateRequest &req,
+                 std::string &err)
 {
 	DecodedVideo empty_vid;
 	if (!vision_decoded_video_pixels_within_budget(images, videos, empty_vid)) {
@@ -1189,14 +1202,14 @@ int attach_media(const Tokenizer &tok, const VisionConfig &cfg,
 		return -EINVAL;
 	}
 	if (expand_media_prompt(tok, cfg, images, image_details, videos, video_details,
-				req.prompt_ids, req.image_spans, err) != 0)
+	                        req.prompt_ids, req.image_spans, err) != 0)
 		return -EINVAL;
 	/* The system prefix checkpoint is only valid ahead of the first visual span. */
 	if (!req.image_spans.empty() && req.prefix_checkpoint_pos > req.image_spans.front().token_offset)
 		req.prefix_checkpoint_pos = 0u;
 	req.images        = std::move(images);
 	req.image_details = std::move(image_details);
-	req.videos        = std::move(videos);
+	req.videos = std::move(videos);
 	req.video_details = std::move(video_details);
 	return 0;
 }
@@ -1221,8 +1234,8 @@ int32_t image_placeholder_id(const Tokenizer &tok, const VisionConfig &cfg)
 
 /* Parse OpenAI chat messages, including assistant tool_calls history and tool results. */
 int parse_chat_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, std::string &err,
-			const MediaLoadOptions *media, MediaIngest &ing,
-			const VideoLoadOptions *video_opt = nullptr, bool native_video = false)
+                        const MediaLoadOptions *media, MediaIngest &ing,
+                        const VideoLoadOptions *video_opt = nullptr, bool native_video = false)
 {
 	out.clear();
 	out.reserve(msgs.as_array().size());
@@ -1273,24 +1286,29 @@ int parse_chat_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, st
 							err = at + ": " + kNoVisionMessage;
 							return -EINVAL;
 						}
-						const JsonValue *vu  = part.find("video_url");
+						const JsonValue *vu = part.find("video_url");
 						const JsonValue *url = vu;
 						const JsonValue *det = part.find("detail");
 						const JsonValue *fps = part.find("fps");
-						const JsonValue *mf  = part.find("max_frames");
+						const JsonValue *mf = part.find("max_frames");
 						if (vu && vu->is_object()) {
 							url = vu->find("url");
-							if (!det) det = vu->find("detail");
-							if (!fps) fps = vu->find("fps");
-							if (!mf)  mf  = vu->find("max_frames");
+							if (!det)
+								det = vu->find("detail");
+							if (!fps)
+								fps = vu->find("fps");
+							if (!mf)
+								mf = vu->find("max_frames");
 						}
 						if (!url || !url->is_string()) {
-							err = at + ".video_url.url: must be a string";
+							err = at +
+							      ".video_url.url: must be a string";
 							return -EINVAL;
 						}
-						if (ingest_video(url->as_string(), parse_detail_level(det), fps, mf,
-								 *video_opt, native_video, ing, cm,
-								 at + ".video_url", err) != 0)
+						if (ingest_video(url->as_string(),
+						                 parse_detail_level(det), fps, mf,
+						                 *video_opt, native_video, ing, cm,
+						                 at + ".video_url", err) != 0)
 							return -EINVAL;
 					} else if (kind == "file") {
 						if (!media) {
@@ -1306,15 +1324,19 @@ int parse_chat_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, st
 						if (ingest_media(data->as_string(), true, VisionDetailLevel::Auto, *media, ing, cm,
 								 at + ".file.file_data", err) != 0)
 							return -EINVAL;
-					} else if (const JsonValue *t = part.find("text"); t && t->is_string()) {
+					} else if (const JsonValue *t = part.find("text");
+					           t && t->is_string()) {
 						ChatContentPart tp;
 						tp.text = t->as_string();
 						cm.parts.push_back(std::move(tp));
 					}
 				}
-				const bool has_media = std::any_of(cm.parts.begin(), cm.parts.end(), [](const ChatContentPart &p) {
-					return p.kind == ChatContentPart::Kind::Image || p.kind == ChatContentPart::Kind::Video;
-				});
+				const bool has_media = std::any_of(
+					cm.parts.begin(), cm.parts.end(),
+					[](const ChatContentPart &p) {
+						return p.kind == ChatContentPart::Kind::Image ||
+						       p.kind == ChatContentPart::Kind::Video;
+					});
 				if (!has_media)
 					cm.parts.clear();
 			}
@@ -3165,7 +3187,7 @@ static void add_vision_fields(JsonValue &obj, const DualGpuEngine *engine)
 {
 	const bool vision = engine && engine->has_vision();
 	obj["vision"]        = vision;
-	obj["video"]         = vision;
+	obj["video"] = vision;
 	obj["vision_arch"]   = std::string(vision ? vision_arch_name(engine->vision_config().arch) : "none");
 	obj["vision_device"] = vision ? engine->vision_device_name() : std::string();
 	obj["vision_memory_mb"] = vision ? static_cast<double>(engine->vision_memory_bytes()) / (1024.0 * 1024.0) : 0.0;
@@ -3483,8 +3505,9 @@ void CinderServer::handle_connection(int fd)
 	ScopedCorsReplyPolicy cors_guard{CorsReplyPolicy{}};
 	HttpRequest req;
 	const bool vision_capable = (opts_.engine.vision_gpu != VisionGpuChoice::Disabled) &&
-				    vision_capable_.load(std::memory_order_acquire);
-	int rrc = read_http_request(fd, req, compute_max_http_body_bytes(opts_.engine, vision_capable));
+	                            vision_capable_.load(std::memory_order_acquire);
+	int rrc = read_http_request(fd, req,
+	                            compute_max_http_body_bytes(opts_.engine, vision_capable));
 	if (rrc < 0)
 		return;
 	if (rrc > 0) {
@@ -3809,7 +3832,7 @@ struct CinderServer::AdapterJobSpec {
 	/* Decoded images/videos in marker order (moved into the request); raw prompts get placeholders prepended if absent. */
 	std::vector<DecodedImage>      *images        = nullptr;
 	std::vector<VisionDetailLevel> *image_details = nullptr;
-	std::vector<DecodedVideo>      *videos        = nullptr;
+	std::vector<DecodedVideo> *videos = nullptr;
 	std::vector<VisionDetailLevel> *video_details = nullptr;
 };
 
@@ -3898,16 +3921,16 @@ int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapte
 	}
 	job->req.prefix_checkpoint_pos = sys_prefix_len;
 	if (has_images || has_videos) {
-		std::vector<DecodedImage>      empty_imgs;
+		std::vector<DecodedImage> empty_imgs;
 		std::vector<VisionDetailLevel> empty_img_d;
-		std::vector<DecodedVideo>      empty_vids;
+		std::vector<DecodedVideo> empty_vids;
 		std::vector<VisionDetailLevel> empty_vid_d;
-		auto &imgs  = spec.images        ? *spec.images        : empty_imgs;
+		auto &imgs = spec.images ? *spec.images : empty_imgs;
 		auto &img_d = spec.image_details ? *spec.image_details : empty_img_d;
-		auto &vids  = spec.videos        ? *spec.videos        : empty_vids;
+		auto &vids = spec.videos ? *spec.videos : empty_vids;
 		auto &vid_d = spec.video_details ? *spec.video_details : empty_vid_d;
-		if (attach_media(engine_.tokenizer(), engine_.vision_config(), imgs, img_d, vids, vid_d,
-				 job->req, err) != 0)
+		if (attach_media(engine_.tokenizer(), engine_.vision_config(), imgs, img_d, vids,
+		                 vid_d, job->req, err) != 0)
 			return 400;
 	}
 	if (job->req.prompt_ids.empty()) {
@@ -4827,11 +4850,12 @@ void CinderServer::handle_chat_completions(int fd,
 	std::string perr;
 	const MediaLoadOptions media_opts = make_media_options(opts_.engine);
 	const VideoLoadOptions video_opts = make_video_options(opts_.engine);
-	const bool             native_vid = engine_.has_vision() && vision_uses_native_video(engine_.vision_config());
+	const bool native_vid =
+		engine_.has_vision() && vision_uses_native_video(engine_.vision_config());
 	MediaIngest            ingest;
 	if (parse_chat_messages(*msgs_v, messages, perr,
-				engine_.has_vision() ? &media_opts : nullptr, ingest,
-				engine_.has_vision() ? &video_opts : nullptr, native_vid) != 0) {
+	                        engine_.has_vision() ? &media_opts : nullptr, ingest,
+	                        engine_.has_vision() ? &video_opts : nullptr, native_vid) != 0) {
 		send_json_error(fd, 400, perr);
 		return;
 	}
@@ -4973,8 +4997,9 @@ void CinderServer::handle_chat_completions(int fd,
 	}
 	job->req.prefix_checkpoint_pos = sys_prefix_len;
 	if ((!ingest.images.empty() || !ingest.videos.empty()) &&
-	    attach_media(engine_.tokenizer(), engine_.vision_config(), ingest.images, ingest.details,
-			 ingest.videos, ingest.video_details, job->req, perr) != 0) {
+	    attach_media(engine_.tokenizer(), engine_.vision_config(), ingest.images,
+	                 ingest.details, ingest.videos, ingest.video_details, job->req,
+	                 perr) != 0) {
 		send_json_error(fd, 400, perr);
 		return;
 	}
@@ -5809,10 +5834,11 @@ void CinderServer::handle_responses(int fd,
 	std::string perr;
 	const MediaLoadOptions media_opts = make_media_options(opts_.engine);
 	const VideoLoadOptions video_opts = make_video_options(opts_.engine);
-	const bool             native_vid = engine_.has_vision() && vision_uses_native_video(engine_.vision_config());
-	if (parse_openai_responses_request(j, p, perr, engine_.has_vision() ? &media_opts : nullptr,
-					   kMaxRequestImages, engine_.has_vision() ? &video_opts : nullptr,
-					   native_vid) != 0) {
+	const bool native_vid =
+		engine_.has_vision() && vision_uses_native_video(engine_.vision_config());
+	if (parse_openai_responses_request(
+		    j, p, perr, engine_.has_vision() ? &media_opts : nullptr, kMaxRequestImages,
+		    engine_.has_vision() ? &video_opts : nullptr, native_vid) != 0) {
 		send_json_error(fd, 400, perr);
 		return;
 	}
@@ -5825,8 +5851,8 @@ void CinderServer::handle_responses(int fd,
 	spec.parallel_tool_calls = p.parallel_tool_calls;
 	spec.images              = &p.images;
 	spec.image_details       = &p.image_details;
-	spec.videos              = &p.videos;
-	spec.video_details       = &p.video_details;
+	spec.videos = &p.videos;
+	spec.video_details = &p.video_details;
 	if (p.text_format.kind == ResponsesTextFormat::Kind::JsonObject) {
 		spec.format.kind = ResponseFormat::Kind::JsonObject;
 	} else if (p.text_format.kind == ResponsesTextFormat::Kind::JsonSchema) {

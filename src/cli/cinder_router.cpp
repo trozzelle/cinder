@@ -33,9 +33,10 @@
 namespace cinder::cli {
 namespace {
 
-constexpr size_t kMaxHeaderBytes            = 64u * 1024u;
-constexpr size_t kMinRouterRequestBodyBytes = 128u * 1024u * 1024u; /* floor for base64 images, PDFs, and videos */
-constexpr size_t kMaxChunkLineBytes         = 128u;
+constexpr size_t kMaxHeaderBytes = 64u * 1024u;
+constexpr size_t kMinRouterRequestBodyBytes =
+	128u * 1024u * 1024u; /* floor for base64 images, PDFs, and videos */
+constexpr size_t kMaxChunkLineBytes = 128u;
 
 size_t compute_router_max_request_body_bytes(const RouterConfig &cfg)
 {
@@ -45,7 +46,7 @@ size_t compute_router_max_request_body_bytes(const RouterConfig &cfg)
 			max_video = *m.max_video_bytes;
 	}
 	const uint64_t b64_bytes = ((max_video + 2ull) / 3ull) * 4ull;
-	const uint64_t needed    = b64_bytes + 4ull * 1024ull * 1024ull;
+	const uint64_t needed = b64_bytes + 4ull * 1024ull * 1024ull;
 	return static_cast<size_t>(std::max<uint64_t>(kMinRouterRequestBodyBytes, needed));
 }
 
@@ -410,11 +411,8 @@ struct HttpRequest {
 	std::string                                  body;
 };
 
-int read_chunked_request_body(int fd,
-			      std::string &buf,
-			      size_t offset,
-			      size_t max_body_bytes,
-			      std::string &out_body)
+int read_chunked_request_body(int fd, std::string &buf, size_t offset, size_t max_body_bytes,
+                              std::string &out_body)
 {
 	out_body.clear();
 	size_t pos = offset;
@@ -1277,7 +1275,8 @@ int CinderRouterServer::start(std::string *err)
 		ops = make_posix_child_ops(paths_, runtime_dir_, popts);
 	}
 	bound_loopback_ = is_loopback_bind_host(cfg_.host);
-	max_request_body_bytes_.store(compute_router_max_request_body_bytes(cfg_), std::memory_order_release);
+	max_request_body_bytes_.store(compute_router_max_request_body_bytes(cfg_),
+	                              std::memory_order_release);
 	pool_ = std::make_unique<DevicePoolManager>(std::move(ops));
 	if (int rc = pool_->init(cfg_, err); rc != 0) {
 		pool_.reset();
@@ -1479,7 +1478,8 @@ int CinderRouterServer::reload_config(std::string *err)
 		std::lock_guard<std::mutex> lk(cfg_mu_);
 		cfg_ = next;
 	}
-	max_request_body_bytes_.store(compute_router_max_request_body_bytes(next), std::memory_order_release);
+	max_request_body_bytes_.store(compute_router_max_request_body_bytes(next),
+	                              std::memory_order_release);
 	return 0;
 }
 
@@ -1497,7 +1497,8 @@ int CinderRouterServer::reload_config(const RouterConfig &new_cfg, std::string *
 		std::lock_guard<std::mutex> lk(cfg_mu_);
 		cfg_ = new_cfg;
 	}
-	max_request_body_bytes_.store(compute_router_max_request_body_bytes(new_cfg), std::memory_order_release);
+	max_request_body_bytes_.store(compute_router_max_request_body_bytes(new_cfg),
+	                              std::memory_order_release);
 	return 0;
 }
 
@@ -1615,7 +1616,8 @@ void CinderRouterServer::accept_loop()
 void CinderRouterServer::handle_connection(int client_fd)
 {
 	HttpRequest req;
-	int rrc = read_http_request(client_fd, max_request_body_bytes_.load(std::memory_order_acquire), req);
+	int rrc = read_http_request(client_fd,
+	                            max_request_body_bytes_.load(std::memory_order_acquire), req);
 	if (rrc == -EAGAIN)
 		return;
 	const ErrorEnvelope err_env =
