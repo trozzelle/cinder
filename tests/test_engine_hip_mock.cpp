@@ -16761,7 +16761,7 @@ void test_hip_mock_gptoss(const std::string &lib, const std::string &hsaco,
 		CHECK_EQ(macrdna_metal_hip_alloc(mctx, work->hip_alloc_fns(), 65536u,
 		                                 MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared),
 		         0);
-		struct macrdna_metal_buf_info bi{};
+		macrdna_metal_buf_info bi{};
 		CHECK_EQ(macrdna_metal_buf_get_info(shared, &bi), 0);
 
 		const int32_t tok = 2;
