@@ -25,13 +25,18 @@ namespace cinder
 /* YaRN magnitude helper: (factor <= 1) ? 1.0 : (0.1 * mscale * ln(factor) + 1.0). */
 float rope_yarn_get_mscale(float factor, float mscale);
 
+/* True when LongRoPE selects long_factors for the given runtime context length. */
+bool rope_longrope_uses_long(const RopeScalingParams &scaling, uint32_t runtime_ctx_len);
+
 /*
  * Precompute the [rotary_dim / 2] inverse-frequency table and cosine/sine scale
  * (`mscale_out`) for the requested RoPE configuration.
+ * `runtime_ctx_len` (0 = use checkpoint longrope_max_pos) selects LongRoPE short vs. long factors.
  * Returns 0 on success or -EINVAL on invalid geometry/parameters.
  */
 int compute_rope_inv_freq(uint32_t rotary_dim, float rope_theta, const RopeScalingParams &scaling,
-                          std::vector<float> &inv_freq_out, float &mscale_out);
+                          std::vector<float> &inv_freq_out, float &mscale_out,
+                          uint32_t runtime_ctx_len = 0u);
 
 /* True when layer `l` should use the unscaled local SWA RoPE table (rope_theta_local). */
 bool rope_uses_local_table(const ModelConfig &cfg, uint32_t layer);

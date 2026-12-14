@@ -1105,7 +1105,18 @@ kernel void swiglu_limit(device const float       *gate [[buffer(0)]],
 {
 	if (gid >= p.count)
 		return;
-	out[gid] = mla_swiglu_limited(gate[gid], up[gid], p.limit);
+	float g, u;
+	if (p.fused != 0u && p.d_ff > 0u) {
+		const ulong row = ulong(gid) / ulong(p.d_ff);
+		const ulong col = ulong(gid) - row * ulong(p.d_ff);
+		const ulong base = row * 2ul * ulong(p.d_ff);
+		g = gate[base + col];
+		u = gate[base + ulong(p.d_ff) + col];
+	} else {
+		g = gate[gid];
+		u = up[gid];
+	}
+	out[gid] = mla_swiglu_limited(g, u, p.limit);
 }
 
 /*

@@ -58,12 +58,7 @@ inline float fp4_e2m1_decode(uint8_t nibble)
  */
 inline float fp4_e8m0_to_f32(uint8_t e)
 {
-	if (e == 0xFFu)
-		return 0.0f;
-	const uint32_t bits = (e == 0u) ? 0x00400000u : (static_cast<uint32_t>(e) << 23);
-	float out = 0.0f;
-	std::memcpy(&out, &bits, sizeof(out));
-	return out;
+	return e8m0_to_f32(e);
 }
 
 /* Exact OCP FP8 E4M3FN -> FP32 scalar decoder (bias 7, max +/-448, 0x7F/0xFF NaN). */

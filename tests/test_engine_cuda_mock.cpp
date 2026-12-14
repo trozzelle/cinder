@@ -16,6 +16,7 @@
 #include "gguf.h"
 #include "hip_graph_cache.h"
 #include "json.h"
+#include "mini_gguf.h"
 #include "mock_cuda.h"
 #include "model_store.h"
 #include "scheduler.h"
@@ -911,6 +912,160 @@ void test_cuda_gemma_2_3_smoke(const std::string &mock_path, mock_cuda_state *(*
 	::unsetenv(kCudaGraphDisableEnv);
 }
 
+int count_cuda_graph_nodes(const mock_cuda_state *s, const char *name)
+{
+	int n = 0;
+	for (int i = 0; i < s->graph_node_log_count; i++) {
+		if (std::strcmp(s->graph_node_log[i].name, name) == 0)
+			n++;
+	}
+	return n;
+}
+
+void write_minimal_phi3_gguf(const TempFile &tf)
+{
+	cinder::test_synth::MiniGgufWriter w;
+	const uint32_t d = 32u, d_ff = 64u, nh = 4u, nkv = 2u, hd = 16u, rdim = 8u;
+	const uint32_t vocab = 16u, n_layers = 2u, orig_ctx = 64u, max_seq = 128u;
+	const uint32_t q_dim = nh * hd, kv_dim = nkv * hd;
+
+	w.add_str("general.architecture", "phi3");
+	w.add_u32("phi3.context_length", max_seq);
+	w.add_u32("phi3.embedding_length", d);
+	w.add_u32("phi3.block_count", n_layers);
+	w.add_u32("phi3.feed_forward_length", d_ff);
+	w.add_u32("phi3.attention.head_count", nh);
+	w.add_u32("phi3.attention.head_count_kv", nkv);
+	w.add_u32("phi3.attention.key_length", hd);
+	w.add_u32("phi3.rope.dimension_count", rdim);
+	w.add_f32("phi3.attention.layer_norm_rms_epsilon", 1e-5f);
+	w.add_f32("phi3.rope.freq_base", 10000.0f);
+	w.add_u32("phi3.rope.scaling.original_context_length", orig_ctx);
+	w.add_str("tokenizer.ggml.model", "gpt2");
+	std::vector<std::string> toks(vocab);
+	for (uint32_t i = 0u; i < vocab; i++)
+		toks[i] = "t" + std::to_string(i);
+	w.add_str_arr("tokenizer.ggml.tokens", toks);
+
+	std::mt19937 rng(4242u);
+	w.add_f32_tensor("token_embd.weight", {d, vocab},
+	                 cinder::test_synth::rvec(rng, static_cast<size_t>(d) * vocab, 0.2f));
+	w.add_f32_tensor("output_norm.weight", {d}, std::vector<float>(d, 1.0f));
+	w.add_f32_tensor("output.weight", {d, vocab},
+	                 cinder::test_synth::rvec(rng, static_cast<size_t>(d) * vocab, 0.2f));
+	w.add_f32_tensor("rope_factors_short.weight", {rdim / 2u}, {1.0f, 1.5f, 2.0f, 2.5f});
+	w.add_f32_tensor("rope_factors_long.weight", {rdim / 2u}, {2.0f, 4.0f, 8.0f, 16.0f});
+
+	for (uint32_t l = 0u; l < n_layers; l++) {
+		const std::string p = "blk." + std::to_string(l) + ".";
+		w.add_f32_tensor(p + "attn_norm.weight", {d}, std::vector<float>(d, 1.0f));
+		w.add_f32_tensor(p + "ffn_norm.weight", {d}, std::vector<float>(d, 1.0f));
+		w.add_f32_tensor(
+			p + "attn_qkv.weight", {d, q_dim + 2u * kv_dim},
+			cinder::test_synth::rvec(
+				rng, static_cast<size_t>(d) * (q_dim + 2u * kv_dim), 0.1f));
+		w.add_f32_tensor(p + "attn_qkv.bias", {q_dim + 2u * kv_dim},
+		                 cinder::test_synth::rvec(rng, q_dim + 2u * kv_dim, 0.05f));
+		w.add_f32_tensor(
+			p + "attn_output.weight", {q_dim, d},
+			cinder::test_synth::rvec(rng, static_cast<size_t>(q_dim) * d, 0.1f));
+		w.add_f32_tensor(p + "attn_output.bias", {d},
+		                 cinder::test_synth::rvec(rng, d, 0.05f));
+		w.add_f32_tensor(
+			p + "ffn_up.weight", {d, 2u * d_ff},
+			cinder::test_synth::rvec(rng, static_cast<size_t>(d) * 2u * d_ff, 0.1f));
+		w.add_f32_tensor(
+			p + "ffn_down.weight", {d_ff, d},
+			cinder::test_synth::rvec(rng, static_cast<size_t>(d_ff) * d, 0.1f));
+		w.add_f32_tensor(p + "ffn_down.bias", {d}, cinder::test_synth::rvec(rng, d, 0.05f));
+	}
+	CHECK(w.write(tf.path));
+}
+
+/* Phi-3 / Phi-4 on CudaBackend: fused QKV, fused gate_up, LongRoPE, and CUDA Graph capture/replay. */
+void test_cuda_phi3_smoke(const std::string &mock_path, mock_cuda_state *(*get_state)(),
+                          void (*reset_state)())
+{
+	TempFile elf_cubin;
+	const std::vector<uint8_t> cubin_bytes = make_mock_elf_cubin(2048u);
+	CHECK(elf_cubin.write_bytes(cubin_bytes.data(), cubin_bytes.size()));
+
+	TempFile tf;
+	write_minimal_phi3_gguf(tf);
+	GgufFile gguf;
+	ModelConfig cfg;
+	CHECK(gguf.open(tf.path) == 0);
+	CHECK(gguf.parse_model_config(cfg) == 0);
+	CHECK(cfg.arch == ArchKind::Phi3);
+	CHECK(cfg.rope_scaling.type == RopeScalingType::LongRope);
+
+	const int L = static_cast<int>(cfg.n_layers);
+
+	/* 1. Eager prefill + decode + LongRoPE regime re-alloc. */
+	::setenv(kCudaGraphDisableEnv, "1", 1);
+	reset_state();
+	{
+		auto cu = create_cuda_backend(mock_path, elf_cubin.path);
+		CHECK(cu != nullptr);
+		CHECK(cu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(cu->alloc_state_paged(
+			      KvPoolConfig{32u, 2u, 64u, KvCacheType::F16, KvCacheType::F16}) == 0);
+
+		mock_cuda_state *st = get_state();
+		st->launch_log_count = 0;
+		const std::vector<int32_t> prompt = {1, 2, 3, 4};
+		std::vector<float> logits(cfg.vocab_size, 0.0f);
+		CHECK(cu->embed_tokens(prompt.data(), 4u) == 0);
+		CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 4u) == 0);
+		CHECK(cu->final_norm_and_lm_head(4u, true, logits.data()) == 0);
+		const int32_t dec = 5;
+		CHECK(cu->embed_tokens(&dec, 1u) == 0);
+		CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, 4u, 1u) == 0);
+		CHECK(cu->final_norm_and_lm_head(1u, true, logits.data()) == 0);
+
+		CHECK(count_cuda_launches(st, "split_qkv_rows") == 2 * L);
+		CHECK(count_cuda_launches(st, "geglu_mul_rows_f32") == 2 * L);
+		CHECK(count_cuda_launches(st, "swiglu_mul") == 0);
+
+		/* Long regime re-allocation (> orig_ctx = 64). */
+		CHECK(cu->alloc_state_paged(KvPoolConfig{128u, 2u, 256u, KvCacheType::F16,
+		                                         KvCacheType::F16}) == 0);
+		st->launch_log_count = 0;
+		CHECK(cu->embed_tokens(&dec, 1u) == 0);
+		CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 1u) == 0);
+		CHECK(count_cuda_launches(st, "split_qkv_rows") == L);
+		CHECK(count_cuda_launches(st, "geglu_mul_rows_f32") == L);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 2. CUDA Graph capture and replay. */
+	::unsetenv(kCudaGraphDisableEnv);
+	reset_state();
+	{
+		auto cu = create_cuda_backend(mock_path, elf_cubin.path);
+		CHECK(cu != nullptr);
+		CHECK(cu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(cu->alloc_state_paged(KvPoolConfig{128u, 2u, 256u, KvCacheType::F16,
+		                                         KvCacheType::F16}) == 0);
+		for (uint32_t pos = 0u; pos < 3u; pos++) {
+			const int32_t tok = static_cast<int32_t>(pos + 1u);
+			std::vector<float> logits(cfg.vocab_size, 0.0f);
+			CHECK(cu->embed_tokens(&tok, 1u) == 0);
+			CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, pos, 1u) == 0);
+			CHECK(cu->final_norm_and_lm_head(1u, true, logits.data()) == 0);
+		}
+		const mock_cuda_state *st = get_state();
+		CHECK(st->captures == 1);
+		CHECK(st->graph_launches == 3);
+		CHECK(st->illegal_capture_ops == 0);
+		CHECK(count_cuda_graph_nodes(st, "split_qkv_rows") == L);
+		CHECK(count_cuda_graph_nodes(st, "geglu_mul_rows_f32") == L);
+	}
+	CHECK(get_state()->active_allocs == 0);
+	CHECK(get_state()->live_graphs == 0);
+	CHECK(get_state()->live_graph_execs == 0);
+}
+
 void run_tests(const std::string &mock_path)
 {
 	void *dl = dlopen(mock_path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -925,6 +1080,7 @@ void run_tests(const std::string &mock_path)
 	test_fp8_wmma_f16_fallback(mock_path, get_state, reset_state);
 	test_cuda_kv_recurrent_compression(mock_path, get_state, reset_state);
 	test_cuda_gemma_2_3_smoke(mock_path, get_state, reset_state);
+	test_cuda_phi3_smoke(mock_path, get_state, reset_state);
 
 	if (g_failures == 0) {
 		std::printf("[PASS] test_engine_cuda_mock: all CUDA backend, scheduler, graph, FP8 f16 fallback, and dual-GPU rejection checks passed\n");
