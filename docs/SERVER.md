@@ -111,7 +111,7 @@ Cinder runs dedicated embedding and reranker checkpoints natively across CPU, Ap
 
 ## Vision, Images & PDFs
 
-Vision-language models (Qwen-VL Qwen3 / 3.5 / 3.6 / 3.8 / 4, Pixtral / Ministral, Gemma 3 / 4, and LLaVA-SigLIP) accept images (PNG, JPEG, WebP, GIF, HEIC), PDFs, and videos (MP4, MOV, M4V, WebM where supported by macOS media frameworks, and animated GIF). Vision weights are read from Safetensors checkpoints and FITQ files directly, or from a GGUF multimodal projector supplied with `--mmproj <path>`. Sending media to a model without a vision encoder returns `400`. `GET /v1/models` and `GET /v1/status` report `vision`, `video`, `vision_arch`, `vision_device`, and `vision_memory_mb`.
+Vision-language models (Qwen-VL Qwen3 / 3.5 / 3.6 / 3.8 / 4, Pixtral / Ministral, Gemma 3, and LLaVA-SigLIP; Gemma 4 multimodal checkpoints currently load as text-only, stripping vision and audio towers) accept images (PNG, JPEG, WebP, GIF, HEIC), PDFs, and videos (MP4, MOV, M4V, WebM where supported by macOS media frameworks, and animated GIF). Vision weights are read from Safetensors checkpoints and FITQ files directly, or from a GGUF multimodal projector supplied with `--mmproj <path>`. Sending media to a model without a vision encoder returns `400`. `GET /v1/models` and `GET /v1/status` report `vision`, `video`, `vision_arch`, `vision_device`, and `vision_memory_mb`.
 
 ### Flags
 
@@ -242,7 +242,7 @@ curl -s http://127.0.0.1:18080/v1/chat/completions -H 'Content-Type: application
   - `kimi-k2` (`<|tool_calls_section_begin|><|tool_call_begin|>functions.NAME:0<|tool_call_argument_begin|>{…}<|tool_call_end|><|tool_calls_section_end|>`)
   - `mistral` (v3 `[TOOL_CALLS] [{…}]` and v11 `[TOOL_CALLS]NAME[ARGS]{…}` with single-token `[TOOL_CALLS]` / `[ARGS]` framing)
   - `deepseek` (V3 `<｜tool▁calls▁begin｜>…function<｜tool▁sep｜>NAME\n```json\n{…}\n```…` and V3.1 `<｜tool▁call▁begin｜>NAME<｜tool▁sep｜>{…}<｜tool▁call▁end｜>`)
-  - `gemma` (`<start_function_call>call:NAME{k:<escape>v<escape>}<end_function_call>`, selected automatically for `gemma` / `gemma2` / `gemma3` checkpoints)
+  - `gemma` (`<start_function_call>call:NAME{k:<escape>v<escape>}<end_function_call>`, selected automatically when `<start_function_call>` is present in the chat template or vocabulary, such as `gemma` / `gemma2` / `gemma3` / `gemma4` checkpoints)
   - `minimax` (`<minimax:tool_call><invoke name="NAME"><parameter name="K">V</parameter></invoke></minimax:tool_call>`)
   Tool definitions, assistant `tool_calls` history, and `tool` role results are rendered by the active Jinja2 template (or the model's built-in renderer). Generated calls are returned as `message.tool_calls` with `finish_reason: "tool_calls"`; when streaming, each call arrives as one complete `delta.tool_calls` entry once it closes.
 - **`tool_choice: "auto"`:** Lets the model decide and parses calls incrementally across streaming chunks with malformed-output recovery across all 10 formats (for example: unclosed Qwen/GLM/MiniMax XML tags, Inkling 2 calls missing `<|end_message|>`, and Gemma `<escape>` value unescaping). With `"auto"` plus `response_format`, replies not starting with the active format's opening sentinel return JSON content; Llama 3 replies parse as a call only when matching `{"name": "<tool>", "parameters": {…}}` with a declared tool and no trailing text.
