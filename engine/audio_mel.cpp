@@ -1,0 +1,358 @@
+/*
+ * Cinder: engine/audio_mel.cpp
+ *
+ * Pure C++20 deterministic OpenAI Whisper log-Mel spectrogram frontend:
+ * Slaney Mel filterbank, periodic Hann window, reflect-padded STFT with
+ * fast exact mixed-radix 400-point (16x25) FFT (generic DFT fallback),
+ * and Whisper dynamic-range clamping + normalization.
+ */
+#include "audio_mel.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <limits>
+#include <vector>
+
+namespace cinder
+{
+namespace
+{
+
+constexpr double kPi = 3.14159265358979323846;
+
+int fail(std::string *err, const char *msg, int code = -EINVAL)
+{
+	if (err)
+		*err = msg;
+	return code;
+}
+
+/* Slaney Mel scale matching librosa (htk=False). */
+double hz_to_mel_slaney(double hz)
+{
+	constexpr double f_sp = 200.0 / 3.0;
+	constexpr double min_log_hz = 1000.0;
+	constexpr double min_log_mel = min_log_hz / f_sp; /* 15.0 */
+	const double logstep = std::log(6.4) / 27.0;
+	if (hz < min_log_hz)
+		return hz / f_sp;
+	return min_log_mel + std::log(hz / min_log_hz) / logstep;
+}
+
+double mel_to_hz_slaney(double mel)
+{
+	constexpr double f_sp = 200.0 / 3.0;
+	constexpr double min_log_hz = 1000.0;
+	constexpr double min_log_mel = min_log_hz / f_sp; /* 15.0 */
+	const double logstep = std::log(6.4) / 27.0;
+	if (mel < min_log_mel)
+		return mel * f_sp;
+	return min_log_hz * std::exp(logstep * (mel - min_log_mel));
+}
+
+struct Cpx {
+	float re = 0.0f;
+	float im = 0.0f;
+};
+
+inline Cpx c_add(Cpx a, Cpx b)
+{
+	return {a.re + b.re, a.im + b.im};
+}
+inline Cpx c_sub(Cpx a, Cpx b)
+{
+	return {a.re - b.re, a.im - b.im};
+}
+inline Cpx c_mul(Cpx a, Cpx b)
+{
+	return {a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re};
+}
+
+/* In-place 16-point radix-2 DIF/DIT FFT (forward, exp(-2*pi*i*k*n/16)). */
+void fft16(Cpx x[16], const Cpx tw16[8])
+{
+	/* Bit-reversal permutation for N=16 */
+	static constexpr int kBitRev[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+	Cpx t[16];
+	for (int i = 0; i < 16; ++i)
+		t[i] = x[kBitRev[i]];
+	for (int i = 0; i < 16; ++i)
+		x[i] = t[i];
+
+	for (int len = 2; len <= 16; len <<= 1) {
+		const int half = len >> 1;
+		const int step = 16 / len;
+		for (int i = 0; i < 16; i += len) {
+			for (int j = 0; j < half; ++j) {
+				const Cpx u = x[i + j];
+				const Cpx v = c_mul(x[i + j + half], tw16[j * step]);
+				x[i + j] = c_add(u, v);
+				x[i + j + half] = c_sub(u, v);
+			}
+		}
+	}
+}
+
+/* 5-point DFT (forward, exp(-2*pi*i*k*n/5)). */
+inline void dft5(const Cpx in[5], Cpx out[5], const Cpx tw5[5][5])
+{
+	for (int k = 0; k < 5; ++k) {
+		float re = in[0].re;
+		float im = in[0].im;
+		for (int n = 1; n < 5; ++n) {
+			const Cpx w = tw5[k][n];
+			re += in[n].re * w.re - in[n].im * w.im;
+			im += in[n].re * w.im + in[n].im * w.re;
+		}
+		out[k] = {re, im};
+	}
+}
+
+/* Precomputed twiddle tables for exact 400-point (16 x 25) Cooley-Tukey FFT. */
+struct Fft400Plan {
+	Cpx tw16[8];
+	Cpx tw5[5][5];
+	Cpx tw25[5][5];
+	Cpx tw400[16][25];
+
+	Fft400Plan()
+	{
+		for (int j = 0; j < 8; ++j) {
+			const double a = -2.0 * kPi * j / 16.0;
+			tw16[j] = {static_cast<float>(std::cos(a)),
+			           static_cast<float>(std::sin(a))};
+		}
+		for (int k = 0; k < 5; ++k) {
+			for (int n = 0; n < 5; ++n) {
+				const double a5 = -2.0 * kPi * (k * n) / 5.0;
+				tw5[k][n] = {static_cast<float>(std::cos(a5)),
+				             static_cast<float>(std::sin(a5))};
+				const double a25 = -2.0 * kPi * (k * n) / 25.0;
+				tw25[k][n] = {static_cast<float>(std::cos(a25)),
+				              static_cast<float>(std::sin(a25))};
+			}
+		}
+		for (int k1 = 0; k1 < 16; ++k1) {
+			for (int n2 = 0; n2 < 25; ++n2) {
+				const double a = -2.0 * kPi * (k1 * n2) / 400.0;
+				tw400[k1][n2] = {static_cast<float>(std::cos(a)),
+				                 static_cast<float>(std::sin(a))};
+			}
+		}
+	}
+
+	/* Compute power spectrum |X[k]|^2 for k = 0..200 of a real 400-sample frame. */
+	void real_power_400(const float frame[400], float out_power[201]) const
+	{
+		/* Step 1: 25 independent 16-point FFTs along n1 (stride 25). */
+		Cpx stage[16][25];
+		for (int n2 = 0; n2 < 25; ++n2) {
+			Cpx col[16];
+			for (int n1 = 0; n1 < 16; ++n1)
+				col[n1] = {frame[25 * n1 + n2], 0.0f};
+			fft16(col, tw16);
+			for (int k1 = 0; k1 < 16; ++k1)
+				stage[k1][n2] = c_mul(col[k1], tw400[k1][n2]);
+		}
+
+		/* Step 2: 16 independent 25-point (5x5) FFTs along n2; output index k = k1 + 16 * k2. */
+		for (int k1 = 0; k1 < 16; ++k1) {
+			Cpx sub[5][5];
+			for (int m2 = 0; m2 < 5; ++m2) {
+				Cpx in5[5];
+				for (int m1 = 0; m1 < 5; ++m1)
+					in5[m1] = stage[k1][5 * m1 + m2];
+				Cpx out5[5];
+				dft5(in5, out5, tw5);
+				for (int j1 = 0; j1 < 5; ++j1)
+					sub[j1][m2] = c_mul(out5[j1], tw25[j1][m2]);
+			}
+			for (int j1 = 0; j1 < 5; ++j1) {
+				Cpx out5[5];
+				dft5(sub[j1], out5, tw5);
+				for (int j2 = 0; j2 < 5; ++j2) {
+					const int k2 = j1 + 5 * j2;
+					const int k = k1 + 16 * k2;
+					if (k <= 200) {
+						out_power[k] = out5[j2].re * out5[j2].re +
+						               out5[j2].im * out5[j2].im;
+					}
+				}
+			}
+		}
+	}
+};
+
+const Fft400Plan &get_fft400_plan()
+{
+	static const Fft400Plan plan;
+	return plan;
+}
+
+} /* namespace */
+
+int audio_build_slaney_mel_filters(uint32_t n_fft, uint32_t n_mels, uint32_t sample_rate,
+                                   std::vector<float> &out_filters, std::string *err)
+{
+	out_filters.clear();
+	if (n_fft < 2u || n_fft > 16384u || (n_fft % 2u) != 0u)
+		return fail(err, "n_fft must be an even integer in [2, 16384]");
+	if (n_mels == 0u || n_mels > 512u)
+		return fail(err, "n_mels must be in [1, 512]");
+	if (sample_rate == 0u || sample_rate > 384000u)
+		return fail(err, "sample_rate must be in [1, 384000]");
+
+	const uint32_t n_bins = n_fft / 2u + 1u;
+	out_filters.assign(static_cast<size_t>(n_mels) * n_bins, 0.0f);
+
+	const double f_min = 0.0;
+	const double f_max = static_cast<double>(sample_rate) * 0.5;
+	const double m_min = hz_to_mel_slaney(f_min);
+	const double m_max = hz_to_mel_slaney(f_max);
+
+	std::vector<double> f_pts(static_cast<size_t>(n_mels) + 2u, 0.0);
+	for (uint32_t i = 0u; i < n_mels + 2u; ++i) {
+		const double frac = static_cast<double>(i) / static_cast<double>(n_mels + 1u);
+		f_pts[i] = mel_to_hz_slaney(m_min + frac * (m_max - m_min));
+	}
+
+	std::vector<double> fft_freqs(n_bins, 0.0);
+	for (uint32_t k = 0u; k < n_bins; ++k)
+		fft_freqs[k] = static_cast<double>(k) * static_cast<double>(sample_rate) /
+		               static_cast<double>(n_fft);
+
+	for (uint32_t m = 0u; m < n_mels; ++m) {
+		const double f_left = f_pts[m];
+		const double f_center = f_pts[m + 1u];
+		const double f_right = f_pts[m + 2u];
+		const double denom_l = f_center - f_left;
+		const double denom_r = f_right - f_center;
+		const double width = f_right - f_left;
+		if (denom_l <= 0.0 || denom_r <= 0.0 || width <= 0.0)
+			continue;
+		const double enorm = 2.0 / width;
+		float *row = &out_filters[static_cast<size_t>(m) * n_bins];
+		for (uint32_t k = 0u; k < n_bins; ++k) {
+			const double fk = fft_freqs[k];
+			const double lower = (fk - f_left) / denom_l;
+			const double upper = (f_right - fk) / denom_r;
+			const double w = std::max(0.0, std::min(lower, upper)) * enorm;
+			row[k] = static_cast<float>(w);
+		}
+	}
+	return 0;
+}
+
+int audio_compute_log_mel(const float *pcm, size_t n_samples, uint32_t sample_rate, uint32_t n_mels,
+                          uint32_t n_fft, uint32_t hop_length, uint32_t target_frames,
+                          std::vector<float> &out_mel, std::string *err)
+{
+	out_mel.clear();
+	if (!pcm && n_samples > 0u)
+		return fail(err, "null PCM buffer with non-zero length");
+	if (hop_length == 0u || hop_length > 16384u)
+		return fail(err, "hop_length must be in [1, 16384]");
+	if (target_frames == 0u || target_frames > 32768u)
+		return fail(err, "target_frames must be in [1, 32768]");
+
+	std::vector<float> filters;
+	const int frc = audio_build_slaney_mel_filters(n_fft, n_mels, sample_rate, filters, err);
+	if (frc != 0)
+		return frc;
+
+	const uint64_t chunk_samples_u64 =
+		static_cast<uint64_t>(target_frames) * static_cast<uint64_t>(hop_length);
+	if (chunk_samples_u64 > 64ull * 1024ull * 1024ull)
+		return fail(err, "mel window sample count exceeds limit");
+	const size_t chunk_samples = static_cast<size_t>(chunk_samples_u64);
+	const size_t pad = static_cast<size_t>(n_fft / 2u);
+	const uint32_t n_bins = n_fft / 2u + 1u;
+
+	/* Pad or trim input to exact chunk_samples, then center reflect-pad by n_fft / 2. */
+	std::vector<float> padded(chunk_samples + 2u * pad, 0.0f);
+	const size_t copy_n = std::min(n_samples, chunk_samples);
+	for (size_t i = 0u; i < copy_n; ++i) {
+		const float s = pcm[i];
+		padded[pad + i] = std::isfinite(s) ? s : 0.0f;
+	}
+	if (chunk_samples > pad) {
+		for (size_t i = 0u; i < pad; ++i) {
+			padded[pad - 1u - i] = padded[pad + 1u + i];
+			padded[pad + chunk_samples + i] = padded[pad + chunk_samples - 2u - i];
+		}
+	}
+
+	/* Periodic Hann window: 0.5 * (1 - cos(2*pi*n / n_fft)). */
+	std::vector<float> hann(n_fft, 0.0f);
+	for (uint32_t n = 0u; n < n_fft; ++n)
+		hann[n] = static_cast<float>(
+			0.5 * (1.0 - std::cos(2.0 * kPi * n / static_cast<double>(n_fft))));
+
+	/* Optional generic DFT tables for non-400 n_fft (used only in unit tests / custom configs). */
+	std::vector<float> gen_cos, gen_sin;
+	const bool use_fast_400 = (n_fft == 400u);
+	if (!use_fast_400) {
+		gen_cos.resize(static_cast<size_t>(n_bins) * n_fft);
+		gen_sin.resize(static_cast<size_t>(n_bins) * n_fft);
+		for (uint32_t k = 0u; k < n_bins; ++k) {
+			for (uint32_t n = 0u; n < n_fft; ++n) {
+				const double a = -2.0 * kPi * static_cast<double>(k) *
+				                 static_cast<double>(n) /
+				                 static_cast<double>(n_fft);
+				gen_cos[static_cast<size_t>(k) * n_fft + n] =
+					static_cast<float>(std::cos(a));
+				gen_sin[static_cast<size_t>(k) * n_fft + n] =
+					static_cast<float>(std::sin(a));
+			}
+		}
+	}
+
+	out_mel.assign(static_cast<size_t>(n_mels) * target_frames, 0.0f);
+	std::vector<float> frame_buf(n_fft, 0.0f);
+	std::vector<float> power_buf(n_bins, 0.0f);
+	const Fft400Plan *plan400 = use_fast_400 ? &get_fft400_plan() : nullptr;
+
+	float global_max = -std::numeric_limits<float>::infinity();
+	for (uint32_t t = 0u; t < target_frames; ++t) {
+		const size_t base = static_cast<size_t>(t) * hop_length;
+		for (uint32_t n = 0u; n < n_fft; ++n)
+			frame_buf[n] = padded[base + n] * hann[n];
+
+		if (use_fast_400) {
+			plan400->real_power_400(frame_buf.data(), power_buf.data());
+		} else {
+			for (uint32_t k = 0u; k < n_bins; ++k) {
+				const float *cr = &gen_cos[static_cast<size_t>(k) * n_fft];
+				const float *sr = &gen_sin[static_cast<size_t>(k) * n_fft];
+				float re = 0.0f, im = 0.0f;
+				for (uint32_t n = 0u; n < n_fft; ++n) {
+					re += frame_buf[n] * cr[n];
+					im += frame_buf[n] * sr[n];
+				}
+				power_buf[k] = re * re + im * im;
+			}
+		}
+
+		for (uint32_t m = 0u; m < n_mels; ++m) {
+			const float *frow = &filters[static_cast<size_t>(m) * n_bins];
+			float acc = 0.0f;
+			for (uint32_t k = 0u; k < n_bins; ++k)
+				acc += frow[k] * power_buf[k];
+			const float lv = std::log10(std::max(acc, 1e-10f));
+			out_mel[static_cast<size_t>(m) * target_frames + t] = lv;
+			if (lv > global_max)
+				global_max = lv;
+		}
+	}
+
+	const float floor_val = global_max - 8.0f;
+	for (float &v : out_mel) {
+		if (v < floor_val)
+			v = floor_val;
+		v = (v + 4.0f) * 0.25f;
+	}
+	return 0;
+}
+
+} /* namespace cinder */

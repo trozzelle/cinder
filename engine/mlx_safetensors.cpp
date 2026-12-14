@@ -78,6 +78,12 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 	ModelConfig &cfg             = archive_.mutable_config();
 	const auto &raw_tensors      = archive_.raw_tensors();
 
+	if (cfg.arch == ArchKind::Whisper) {
+		int wrc = hf_parse_whisper_sidecars(archive_.dir_path(), cfg.whisper, err);
+		if (wrc != 0)
+			return wrc;
+	}
+
 	enum class MlxQuantMode : uint8_t {
 		Unset = 0,
 		Affine = 1,
@@ -1060,11 +1066,15 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		int32_t exp_idx = -1;
 		std::string exp_kind;
 		uint32_t exp_layer = 0;
-		if (hf_is_vision_key(raw_name)) {
+		if (cfg.arch == ArchKind::Whisper) {
+			if (!hf_map_whisper_tensor_name(raw_name, canon))
+				continue;
+		} else if (hf_is_vision_key(raw_name)) {
 			if (!hf_map_vision_tensor_name(raw_name, canon))
 				continue;
 			has_vision_ = true;
-		} else if (!hf_map_to_canonical(stripped, cfg, canon, &exp_idx, &exp_kind, &exp_layer)) {
+		} else if (!hf_map_to_canonical(stripped, cfg, canon, &exp_idx, &exp_kind,
+		                                &exp_layer)) {
 			continue;
 		}
 

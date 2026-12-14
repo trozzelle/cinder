@@ -27,6 +27,7 @@ std::string hf_parent_dir(const std::string &path);
 std::string hf_strip_prefix(const std::string &raw);
 bool        hf_is_vision_key(const std::string &raw);
 bool        hf_map_vision_tensor_name(const std::string &raw, std::string &out_canon);
+bool hf_map_whisper_tensor_name(const std::string &raw, std::string &out_canon);
 bool        hf_split_quant_suffix(const std::string &name,
 				  std::string &stem,
 				  std::string &suffix);
@@ -48,6 +49,9 @@ int hf_parse_vision_config(const std::string &dir_path,
 			   const JsonValue &config_json,
 			   VisionConfig &out_cfg,
 			   std::string *err = nullptr);
+
+int hf_parse_whisper_sidecars(const std::string &dir_path, WhisperConfig &out_cfg,
+                              std::string *err = nullptr);
 
 int hf_load_tokenizer_from_dir(const std::string &dir_path,
 			       Tokenizer &tok,

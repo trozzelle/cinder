@@ -11,6 +11,8 @@
 #ifndef CINDER_ENGINE_MODEL_CONFIG_H
 #define CINDER_ENGINE_MODEL_CONFIG_H
 
+#include "audio_config.h"
+
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -38,7 +40,8 @@ enum class ArchKind : uint32_t {
 	ModernBert = 12, /* ModernBERT / gte-modernbert / modernbert-reranker */
 	Gemma3 = 13,     /* Bidirectional EmbeddingGemma (Gemma 3 backbone) */
 	Phi3 = 14,       /* Phi-3 / Phi-4 (fused QKV & gate_up, partial RoPE, LongRoPE) */
-	GptOss = 15, /* OpenAI gpt-oss (attention sinks, softmax-after-top-k MoE, GptOssSwiGlu) */
+	GptOss = 15,  /* OpenAI gpt-oss (attention sinks, softmax-after-top-k MoE, GptOssSwiGlu) */
+	Whisper = 16, /* OpenAI Whisper encoder-decoder speech-to-text */
 };
 
 enum class FfnActivation : uint8_t {
@@ -527,6 +530,7 @@ enum class ModelTask : uint8_t {
 		1, /* Dedicated embedding model (bidirectional encoder or headless causal embedder) */
 	CrossEncoderRerank = 2, /* Bidirectional cross-encoder with sequence classification head */
 	CausalRerank = 3,       /* Causal LM configured as yes/no reranker (e.g. Qwen3-Reranker) */
+	SpeechToText = 4,       /* Dedicated Whisper speech-to-text model */
 };
 
 /* How embed_sequence() pools the per-token final hidden states into one vector. */
@@ -698,6 +702,8 @@ struct ModelConfig {
 	Glm5Params glm5;
 	/* Dedicated embedding / bidirectional encoder / cross-encoder parameters */
 	EncoderParams encoder;
+	/* Dedicated Whisper speech-to-text parameters (arch == ArchKind::Whisper) */
+	WhisperConfig whisper;
 
 	/*
 	 * DeepSeek-family MoE routing (noaux_tc / group_limited_greedy) and expert
@@ -741,6 +747,10 @@ struct ModelConfig {
 	bool is_gemma3() const
 	{
 		return arch == ArchKind::Gemma3;
+	}
+	bool is_whisper() const
+	{
+		return arch == ArchKind::Whisper;
 	}
 	bool is_bidirectional() const
 	{

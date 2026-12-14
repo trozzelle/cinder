@@ -200,6 +200,8 @@ const char *arch_fallback_name(const ModelConfig &cfg)
 		return "phi3";
 	case ArchKind::GptOss:
 		return "gpt-oss";
+	case ArchKind::Whisper:
+		return "whisper";
 	}
 	return "unknown";
 }

@@ -1753,6 +1753,8 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 		out += "<|end|><|start|>assistant";
 		return out;
 	}
+	case ArchKind::Whisper:
+		return user_prompt;
 	}
 	return user_prompt;
 }
@@ -1809,19 +1811,105 @@ int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
 	special_start_.fill(false);
 	set_chat_template(std::string());
 
+	JsonValue root;
 	std::string tok_raw;
 	std::string tok_path = join_path(dir_path, "tokenizer.json");
-	if (!read_text_file(tok_path, tok_raw)) {
-		set_err(err, "failed to read " + tok_path);
-		return -ENOENT;
-	}
-
-	JsonValue root;
-	int rc = json_parse(tok_raw, root, err);
-	if (rc != 0 || !root.is_object()) {
-		if (err && err->empty())
-			set_err(err, "invalid tokenizer.json root object");
-		return -EINVAL;
+	if (read_text_file(tok_path, tok_raw)) {
+		int rc = json_parse(tok_raw, root, err);
+		if (rc != 0 || !root.is_object()) {
+			if (err && err->empty())
+				set_err(err, "invalid tokenizer.json root object");
+			return -EINVAL;
+		}
+	} else {
+		/* Fallback for HF / MLX GPT-2 ByteLevel BPE checkpoints (e.g. Whisper) shipping
+		 * vocab.json + merges.txt + optional added_tokens.json without tokenizer.json. */
+		std::string vocab_raw;
+		if (!read_text_file(join_path(dir_path, "vocab.json"), vocab_raw)) {
+			set_err(err, "failed to read " + tok_path);
+			return -ENOENT;
+		}
+		JsonValue vocab_obj;
+		if (json_parse(vocab_raw, vocab_obj, err) != 0 || !vocab_obj.is_object()) {
+			if (err && err->empty())
+				set_err(err, "invalid vocab.json root object");
+			return -EINVAL;
+		}
+		JsonValue merges_arr = JsonValue::make_array();
+		std::string merges_raw;
+		if (read_text_file(join_path(dir_path, "merges.txt"), merges_raw)) {
+			std::istringstream mss(merges_raw);
+			std::string mline;
+			while (std::getline(mss, mline)) {
+				if (!mline.empty() && mline.back() == '\r')
+					mline.pop_back();
+				if (mline.empty() || mline[0] == '#')
+					continue;
+				if (mline.find(' ') != std::string::npos)
+					merges_arr.push_back(JsonValue(mline));
+			}
+		}
+		JsonValue added_arr = JsonValue::make_array();
+		std::unordered_map<int64_t, bool> seen_added;
+		std::string added_raw;
+		if (read_text_file(join_path(dir_path, "added_tokens.json"), added_raw)) {
+			JsonValue aobj;
+			if (json_parse(added_raw, aobj, nullptr) == 0 && aobj.is_object()) {
+				for (const auto &kv : aobj.as_object()) {
+					if (!kv.second.is_number())
+						continue;
+					const int64_t id = kv.second.as_int(-1);
+					if (id < 0)
+						continue;
+					JsonValue e = JsonValue::make_object();
+					e["id"] = id;
+					e["content"] = kv.first;
+					e["special"] = true;
+					added_arr.push_back(std::move(e));
+					seen_added[id] = true;
+				}
+			}
+		}
+		std::string tc_raw;
+		if (read_text_file(join_path(dir_path, "tokenizer_config.json"), tc_raw)) {
+			JsonValue tcobj;
+			if (json_parse(tc_raw, tcobj, nullptr) == 0 && tcobj.is_object()) {
+				if (const JsonValue *atd = tcobj.find("added_tokens_decoder");
+				    atd && atd->is_object()) {
+					for (const auto &kv : atd->as_object()) {
+						if (!kv.second.is_object())
+							continue;
+						char *endp = nullptr;
+						long long id =
+							std::strtoll(kv.first.c_str(), &endp, 10);
+						if (!endp || *endp != '\0' || id < 0 ||
+						    seen_added.count(id))
+							continue;
+						const JsonValue *cv = kv.second.find("content");
+						if (!cv || !cv->is_string())
+							continue;
+						JsonValue e = JsonValue::make_object();
+						e["id"] = static_cast<int64_t>(id);
+						e["content"] = cv->as_string();
+						const JsonValue *sp = kv.second.find("special");
+						e["special"] = (sp && sp->is_bool()) ? sp->as_bool()
+						                                     : true;
+						added_arr.push_back(std::move(e));
+						seen_added[id] = true;
+					}
+				}
+			}
+		}
+		JsonValue model_obj = JsonValue::make_object();
+		model_obj["type"] = "BPE";
+		model_obj["vocab"] = std::move(vocab_obj);
+		model_obj["merges"] = std::move(merges_arr);
+		JsonValue pt_obj = JsonValue::make_object();
+		pt_obj["type"] = "ByteLevel";
+		root = JsonValue::make_object();
+		root["model"] = std::move(model_obj);
+		root["pre_tokenizer"] = std::move(pt_obj);
+		root["added_tokens"] = std::move(added_arr);
 	}
 
 	const JsonValue *model = root.find("model");
@@ -2233,6 +2321,7 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 	case ArchKind::Gemma3:
 	case ArchKind::Phi3:
 	case ArchKind::GptOss:
+	case ArchKind::Whisper:
 		return ToolCallFormat::None;
 	}
 	return ToolCallFormat::None;
