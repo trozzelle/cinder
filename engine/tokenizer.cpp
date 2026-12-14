@@ -904,8 +904,8 @@ int Tokenizer::load_from_gguf(const GgufFile &gguf, std::string *err)
 
 	const bool has_harmony_return = (token_to_id_.find("<|return|>") != token_to_id_.end());
 	const char *extra_eos[] = {
-		"<|im_end|>",      "<|endoftext|>", "<|eot_id|>",    "<|eot|>",    "<|eom|>",
-		"<|end_of_text|>", "</s>",          "<end_of_turn>", "<|return|>",
+		"<|im_end|>",      "<|endoftext|>", "<|eot_id|>",    "<|eot|>", "<|eom|>",
+		"<|end_of_text|>", "</s>",          "<end_of_turn>", "<turn|>", "<|return|>",
 	};
 	for (const char *tok : extra_eos) {
 		auto it = token_to_id_.find(tok);
@@ -1750,6 +1750,18 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 		out += "<end_of_turn>\n<start_of_turn>model\n";
 		return out;
 	}
+	case ArchKind::Gemma4: {
+		std::string out;
+		if (!system_prompt.empty()) {
+			out += "<|turn>system\n";
+			out += system_prompt;
+			out += "<turn|>\n";
+		}
+		out += "<|turn>user\n";
+		out += user_prompt;
+		out += "<turn|>\n<|turn>model\n";
+		return out;
+	}
 	case ArchKind::Phi3: {
 		std::string out;
 		if (!system_prompt.empty()) {
@@ -2286,8 +2298,8 @@ int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
 		(token_to_id_.find("<|return|>") != token_to_id_.end() ||
 	         special_tokens_.find("<|return|>") != special_tokens_.end());
 	const char *kCommonEos[] = {
-		"<|im_end|>",      "<|endoftext|>", "<|eot_id|>",    "<|eot|>",    "<|eom|>",
-		"<|end_of_text|>", "</s>",          "<end_of_turn>", "<|return|>",
+		"<|im_end|>",      "<|endoftext|>", "<|eot_id|>",    "<|eot|>", "<|eom|>",
+		"<|end_of_text|>", "</s>",          "<end_of_turn>", "<turn|>", "<|return|>",
 	};
 	for (const char *s : kCommonEos)
 		register_eos_by_str(s);
@@ -2348,6 +2360,7 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 	case ArchKind::Bert:
 	case ArchKind::ModernBert:
 	case ArchKind::Gemma3:
+	case ArchKind::Gemma4:
 	case ArchKind::Phi3:
 	case ArchKind::GptOss:
 	case ArchKind::Whisper:
@@ -3069,6 +3082,9 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 	         has_llama3_chat_tokens());
 	const bool is_phi3 = (arch == ArchKind::Phi3);
 	const bool is_gptoss = (arch == ArchKind::GptOss);
+	const bool has_gemma4_tokens =
+		(has_special_token("<|turn>") && has_special_token("<turn|>"));
+	const bool is_gemma4 = (arch == ArchKind::Gemma4 && has_gemma4_tokens);
 	const ToolCallFormat fmt = tool_call_format_for(arch, is_llama3);
 	const bool has_tools = tools && tools->is_array() && !tools->as_array().empty() &&
 			       fmt != ToolCallFormat::None;
@@ -3150,6 +3166,12 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 			lit("<|message|>");
 			emit_content(m);
 			lit("<|end|>");
+		} else if (is_gemma4) {
+			const std::string g_role = (role == "assistant") ? "model" : role;
+			lit("<|turn>");
+			usr(g_role + "\n");
+			emit_content(m);
+			lit("<turn|>\n");
 		} else if (!m.parts.empty()) {
 			if (!m.role.empty())
 				usr(m.role + ": ");
@@ -3316,6 +3338,8 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 			lit("<|assistant|>\n");
 		} else if (is_gptoss) {
 			lit("<|start|>assistant");
+		} else if (is_gemma4) {
+			lit("<|turn>model\n");
 		}
 	}
 	return out;

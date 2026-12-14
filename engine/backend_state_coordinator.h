@@ -26,6 +26,10 @@ struct StateLayerDesc {
 	size_t    ple_conv_bytes = 0u; /* PLE conv1d state bytes per slot (0 if none) */
 	uint32_t  dsa_idx_dim    = 0u; /* DsaMla: per-token indexer row of 2 * dsa_idx_dim floats ([key | pool gate]) */
 	uint32_t sliding_window = 0u;  /* Generalized SWA window (> 0: bounded per-slot ring KV) */
+	uint32_t n_kv_heads = 0u;      /* 0 = inherit BackendStateGeometry::n_kv_heads */
+	uint32_t head_dim = 0u;        /* 0 = inherit BackendStateGeometry::head_dim */
+	int32_t kv_source_layer =
+		-1; /* >= 0: KV-shared consumer (allocates/transfers 0 KV bytes) */
 };
 
 /* Static model/partition geometry configured on load_model(). */
@@ -58,6 +62,8 @@ struct DeviceStateAllocPlan {
 	KvCacheType          kv_type_v           = KvCacheType::F16;
 	RecurrentStateFormat live_state_format   = RecurrentStateFormat::Fp32;
 	RecurrentStateFormat cached_state_format = RecurrentStateFormat::Fp32;
+	uint32_t paged_n_kv_heads = 0u; /* Effective KV heads of the shared paged pool */
+	uint32_t paged_head_dim = 0u;   /* Effective head_dim of the shared paged pool */
 	size_t               k_row_bytes         = 0u;
 	size_t               v_row_bytes         = 0u;
 	size_t               k_pool_bytes        = 0u;
@@ -102,6 +108,9 @@ struct StateTransferOp {
 	bool              whole_blocks = false; /* true when destination blocks are freshly allocated (snapshot restore) */
 	bool is_swa_ring = false;  /* True when layer uses bounded per-slot ring addressing */
 	uint32_t ring_blocks = 0u; /* Blocks per slot in the ring (when is_swa_ring) */
+	uint32_t n_kv_heads = 0u;  /* 0 = inherit StateTransferBatch::n_kv_heads */
+	size_t k_row_bytes = 0u;   /* 0 = inherit StateTransferBatch::{k,v}_row_bytes */
+	size_t v_row_bytes = 0u;   /* used when k_row_bytes > 0 (0 = latent / no V) */
 	uint8_t          *host_k      = nullptr; /* token-major [n_tokens, nkvh, k_row_bytes] */
 	uint8_t          *host_v      = nullptr; /* token-major [n_tokens, nkvh, v_row_bytes] */
 

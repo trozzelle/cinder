@@ -209,12 +209,17 @@ bool fp4_map_to_canonical(const std::string &raw_name,
 		out_canon = pfx + "ffn_gate_up_shexp.weight";
 		return true;
 	}
-	if (starts_with(sub, "mlp.experts.")) {
-		const size_t edot = sub.find('.', 12u);
-		if (edot != std::string::npos && edot > 12u) {
+	size_t exp_pfx_len = 0u;
+	if (starts_with(sub, "mlp.experts."))
+		exp_pfx_len = 12u;
+	else if (starts_with(sub, "experts."))
+		exp_pfx_len = 8u;
+	if (exp_pfx_len > 0u) {
+		const size_t edot = sub.find('.', exp_pfx_len);
+		if (edot != std::string::npos && edot > exp_pfx_len) {
 			uint64_t eidx_u64 = 0u;
 			bool ok = true;
-			for (size_t i = 12u; i < edot; i++) {
+			for (size_t i = exp_pfx_len; i < edot; i++) {
 				const char c = sub[i];
 				if (c < '0' || c > '9') {
 					ok = false;
@@ -919,6 +924,9 @@ int Fp4SafetensorsStore::build_canonical_recipes(std::string *err)
 			rec.view.ndims   = 2u;
 			rec.view.dims[0] = in_flat;
 			rec.view.dims[1] = rt.shape[0];
+		} else if (rt.shape.empty() && rt.nbytes > 0u) {
+			rec.view.ndims = 1u;
+			rec.view.dims[0] = 1u;
 		} else {
 			rec.view.ndims = static_cast<uint32_t>(std::min<size_t>(rt.shape.size(), 4u));
 			for (uint32_t i = 0u; i < rec.view.ndims; i++)
@@ -947,7 +955,7 @@ int Fp4SafetensorsStore::build_canonical_recipes(std::string *err)
 		std::string exp_kind;
 		uint32_t    exp_layer = 0u;
 		if (hf_is_vision_key(raw_name)) {
-			if (cfg.arch == ArchKind::Llama4 ||
+			if (cfg.arch == ArchKind::Llama4 || cfg.arch == ArchKind::Gemma4 ||
 			    !hf_map_vision_tensor_name(raw_name, canon))
 				continue;
 			has_vision_ = true;
@@ -1085,7 +1093,8 @@ int Fp4SafetensorsStore::build_canonical_recipes(std::string *err)
 				cfg.has_qk_norm = true;
 			if (const TensorView *qv = find_tensor("blk." + std::to_string(l) + ".attn_q.weight")) {
 				const uint64_t q_out  = qv->dims[1];
-				const uint64_t base_q = static_cast<uint64_t>(cfg.n_heads) * cfg.head_dim;
+				const uint64_t base_q = static_cast<uint64_t>(cfg.n_heads) *
+				                        cfg.head_dim_for_layer(l);
 				if (q_out == base_q * 2u)
 					cfg.has_attn_output_gate = true;
 				else if (q_out == base_q)

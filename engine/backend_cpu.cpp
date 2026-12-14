@@ -235,6 +235,18 @@ struct CpuLayerWeights {
 	TensorView         ffn_up_shexp;       /* [d_model, d_ff_shared] */
 	TensorView         ffn_down_shexp;     /* [d_ff_shared, d_model] */
 	uint32_t           d_ff_shared         = 0u;
+
+	/* Gemma 4 parallel dense+MoE router scales, split post-norms, token PLE, and layer_scalar */
+	std::vector<float> router_scale;      /* [d_model] */
+	std::vector<float> per_expert_scale;  /* [n_experts] */
+	std::vector<float> ffn_pre_norm_2_w;  /* [d_model] */
+	std::vector<float> ffn_post_norm_1_w; /* [d_model] */
+	std::vector<float> ffn_post_norm_2_w; /* [d_model] */
+	bool has_gemma4_ple = false;
+	TensorView gemma4_ple_inp_gate;            /* [d_model, gemma4_ple_dim] */
+	TensorView gemma4_ple_proj;                /* [gemma4_ple_dim, d_model] */
+	std::vector<float> gemma4_ple_post_norm_w; /* [d_model] */
+	float layer_output_scale = 1.0f;
 };
 
 struct CpuPagedKvLayer {
@@ -333,6 +345,43 @@ public:
 			has_ple_embd_ = true;
 		}
 
+		if (manifest.gemma4_ple.present) {
+			const TensorView *pt =
+				materialize_view(store, manifest.gemma4_ple.token_embd);
+			const TensorView *mp =
+				materialize_view(store, manifest.gemma4_ple.model_proj);
+			const TensorView *he =
+				materialize_view(store, manifest.gemma4_ple.host_embed);
+			if (!pt || !mp || !he) {
+				rc = -EIO;
+				goto fail;
+			}
+			rc = load_f32_vec(store, manifest.gemma4_ple.proj_norm,
+			                  gemma4_ple_proj_norm_w_);
+			if (rc != 0)
+				goto fail;
+			gemma4_ple_tok_embd_ = *pt;
+			gemma4_ple_host_embed_ = *he;
+			const uint32_t n_local = layer_end_ - layer_start_;
+			gemma4_ple_model_proj_layers_.resize(n_local);
+			for (uint32_t i = 0u; i < n_local; i++) {
+				const uint32_t gl = layer_start_ + i;
+				if (mp->ndims == 2u) {
+					gemma4_ple_model_proj_layers_[i] = slice_matrix_rows(
+						*mp,
+						static_cast<uint64_t>(gl) * cfg_.gemma4_ple_dim,
+						cfg_.gemma4_ple_dim);
+				} else {
+					gemma4_ple_model_proj_layers_[i] = expert_slice_2d(*mp, gl);
+				}
+				if (gemma4_ple_model_proj_layers_[i].ndims == 0u) {
+					rc = -EINVAL;
+					goto fail;
+				}
+			}
+			has_gemma4_ple_ = true;
+		}
+
 		if (manifest.has_embed) {
 			const TensorView *emb = materialize_view(store, manifest.token_embd);
 			if (!emb) {
@@ -428,7 +477,18 @@ public:
 					goto fail;
 				if (cfg_.rope_theta_local > 0.0f) {
 					float local_ms = 1.0f;
-					rc = compute_rope_inv_freq(rdim, cfg_.rope_theta_local,
+					uint32_t local_rdim = rdim;
+					if (!cfg_.layer_head_dims.empty()) {
+						for (uint32_t l = 0u; l < cfg_.n_layers; l++) {
+							if (cfg_.is_swa_layer(l)) {
+								local_rdim =
+									cfg_.head_dim_for_layer(l);
+								break;
+							}
+						}
+					}
+					rc = compute_rope_inv_freq(local_rdim,
+					                           cfg_.rope_theta_local,
 					                           RopeScalingParams{},
 					                           rope_inv_freq_local_, local_ms);
 					if (rc != 0)
@@ -474,12 +534,16 @@ public:
 				geom.layers.reserve(layers_.size());
 				for (size_t i = 0u; i < layers_.size(); i++) {
 					const auto &lw = layers_[i];
+					const uint32_t gl = layer_start_ + static_cast<uint32_t>(i);
 					StateLayerDesc ld{};
 					ld.kind = lw.kind;
 					ld.has_qsa = (lw.has_qsa && lw.qsa_kpool > 0u);
 					ld.qsa_kpool = lw.qsa_kpool;
-					ld.sliding_window = cfg_.layer_sliding_window(
-						layer_start_ + static_cast<uint32_t>(i));
+					ld.sliding_window = cfg_.layer_sliding_window(gl);
+					ld.n_kv_heads = cfg_.n_kv_heads_for_layer(gl);
+					ld.head_dim = cfg_.uses_mla() ? cfg_.mla.kv_row_elems()
+					                              : cfg_.head_dim_for_layer(gl);
+					ld.kv_source_layer = cfg_.kv_source_layer(gl);
 					if (lw.kind == LayerKind::LinearAttention) {
 						ld.conv_bytes = conv_b;
 						ld.s_elems    = s_b / sizeof(float);
@@ -692,8 +756,15 @@ public:
 			return 0;
 		if (!token_ids)
 			return -EINVAL;
-		if (!cfg_.has_ple() || experts_only_)
+		if (!cfg_.needs_ple_tokens() || experts_only_)
 			return 0;
+		if (cfg_.has_gemma4_ple()) {
+			if (slot_id >= slot_states_.size())
+				return -EINVAL;
+			if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
+				return -EINVAL;
+			return compute_gemma4_ple_tokens(token_ids, n_tokens, false);
+		}
 		if (slot_id >= slot_ple_tok_hist_.size())
 			return -EINVAL;
 		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
@@ -713,8 +784,17 @@ public:
 			return 0;
 		if (!items || !token_ids)
 			return -EINVAL;
-		if (!cfg_.has_ple() || experts_only_)
+		if (!cfg_.needs_ple_tokens() || experts_only_)
 			return 0;
+		if (cfg_.has_gemma4_ple()) {
+			if (slot_states_.empty())
+				return -EINVAL;
+			int vrc = validate_batch_items(items, n_items, max_slots(), max_seq_len_,
+			                               false);
+			if (vrc != 0)
+				return vrc;
+			return compute_gemma4_ple_tokens(token_ids, n_items, true);
+		}
 		if (slot_ple_tok_hist_.empty())
 			return -EINVAL;
 		int vrc = validate_batch_items(items, n_items, max_slots(), max_seq_len_, false);
@@ -920,6 +1000,11 @@ public:
 		    swa_rc != 0)
 			return swa_rc;
 
+		if (has_gemma4_ple_ && !scope_disable_lookup_slot() &&
+		    gemma4_ple_cur_.size() !=
+		            static_cast<size_t>(n_tokens) * layers_.size() * cfg_.gemma4_ple_dim)
+			return -EINVAL;
+
 		if (range_has_full_attn(layer_start, layer_end)) {
 			int erc = state_coord_.ensure_writable_slot_blocks(slot_id, pos, n_tokens);
 			if (erc != 0)
@@ -1010,6 +1095,20 @@ public:
 		const uint32_t res_dim = cfg_.residual_dim();
 		if (hidden_.size() < static_cast<size_t>(n_items) * res_dim)
 			return -EINVAL;
+
+		if (has_gemma4_ple_) {
+			bool any_ple = false;
+			for (uint32_t i = 0u; i < n_items; i++) {
+				if (!scope_disable_lookup_item(i)) {
+					any_ple = true;
+					break;
+				}
+			}
+			if (any_ple && gemma4_ple_cur_.size() != static_cast<size_t>(n_items) *
+			                                                 layers_.size() *
+			                                                 cfg_.gemma4_ple_dim)
+				return -EINVAL;
+		}
 
 		if (range_has_full_attn(layer_start, layer_end)) {
 			int erc = state_coord_.ensure_writable_batch_blocks(items, n_items);
@@ -1892,9 +1991,38 @@ public:
 
 		if (lw.uses_mhc) {
 			layer_post(hidden_.data(), split_local_out_.data(), split_ffn_inject_.data(), n_tokens);
-		} else {
+		} else if (cfg_.moe_parallel_dense && lw.is_moe) {
+			rmsnorm_rows(split_local_out_.data(), lw.ffn_post_norm_2_w.data(),
+			             split_local_out_.data(), n_tokens, d, cfg_.rms_eps);
+			std::vector<float> dense_in(n_elems);
+			std::vector<float> dense_out(n_elems);
+			rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), dense_in.data(),
+			             n_tokens, d, cfg_.rms_eps);
+			run_swiglu_ffn(lw, dense_in.data(), n_tokens, dense_out.data());
+			rmsnorm_rows(dense_out.data(), lw.ffn_post_norm_1_w.data(),
+			             dense_out.data(), n_tokens, d, cfg_.rms_eps);
+			for (size_t i = 0; i < n_elems; i++)
+				split_local_out_[i] += dense_out[i];
+			if (cfg_.has_post_norms && !lw.ffn_post_norm_w.empty()) {
+				rmsnorm_rows(split_local_out_.data(), lw.ffn_post_norm_w.data(),
+				             split_local_out_.data(), n_tokens, d, cfg_.rms_eps);
+			}
 			for (size_t i = 0; i < n_elems; i++)
 				hidden_[i] += split_local_out_[i];
+		} else {
+			if (cfg_.has_post_norms && !lw.ffn_post_norm_w.empty()) {
+				rmsnorm_rows(split_local_out_.data(), lw.ffn_post_norm_w.data(),
+				             split_local_out_.data(), n_tokens, d, cfg_.rms_eps);
+			}
+			for (size_t i = 0; i < n_elems; i++)
+				hidden_[i] += split_local_out_[i];
+		}
+		if (lw.has_gemma4_ple)
+			apply_gemma4_ple_layer(layer - layer_start_, lw, n_tokens, split_batched_);
+		if (lw.layer_output_scale != 1.0f) {
+			const size_t total = static_cast<size_t>(n_tokens) * cfg_.residual_dim();
+			for (size_t i = 0u; i < total; i++)
+				hidden_[i] *= lw.layer_output_scale;
 		}
 		if (!pending_deepstack_.empty()) {
 			auto ds = pending_deepstack_.find(layer);
@@ -2403,6 +2531,13 @@ private:
 			for (size_t idx = 0; idx < layers_.size(); idx++) {
 				if (!layer_kind_has_kv(layers_[idx].kind))
 					continue;
+				const uint32_t gl = layer_start_ + static_cast<uint32_t>(idx);
+				if (!cfg_.layer_owns_kv(gl)) {
+					paged_kv_layers_[idx].ring_blocks = 0u;
+					paged_kv_layers_[idx].sliding_window =
+						cfg_.layer_sliding_window(gl);
+					continue;
+				}
 				const uint32_t rblks = (idx < plan.layer_swa_ring_blocks.size())
 				                               ? plan.layer_swa_ring_blocks[idx]
 				                               : 0u;
@@ -2413,8 +2548,7 @@ private:
 						plan.layer_swa_v_bytes[idx], 0u);
 					paged_kv_layers_[idx].ring_blocks = rblks;
 					paged_kv_layers_[idx].sliding_window =
-						cfg_.layer_sliding_window(
-							layer_start_ + static_cast<uint32_t>(idx));
+						cfg_.layer_sliding_window(gl);
 				} else if (plan.has_paged_kv) {
 					paged_kv_layers_[idx].k_pool.assign(plan.k_pool_bytes, 0u);
 					paged_kv_layers_[idx].v_pool.assign(plan.v_pool_bytes, 0u);
@@ -2585,7 +2719,7 @@ private:
 			return false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const size_t idx = l - layer_start_;
-			if (layer_kind_has_kv(layers_[idx].kind) &&
+			if (layer_kind_has_kv(layers_[idx].kind) && cfg_.layer_owns_kv(l) &&
 			    state_coord_.layer_swa_ring_blocks(idx) == 0u)
 				return true;
 		}
@@ -2753,35 +2887,223 @@ private:
 				hidden_[i] += block_out[i];
 		}
 
-		if (lw.uses_mhc) {
-			inject.resize(static_cast<size_t>(n_tokens) * hc_inject_width());
-			layer_pre(lw, true, hidden_.data(), n_tokens, x_norm.data(), inject.data());
-		} else {
-			rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), x_norm.data(),
-				     n_tokens, d, cfg_.rms_eps);
-		}
+		if (cfg_.moe_parallel_dense && lw.is_moe) {
+			/* Gemma 4 26B-A4B: parallel dense GeGLU MLP + routed GeGLU MoE from residual r. */
+			rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), x_norm.data(), n_tokens,
+			             d, cfg_.rms_eps);
+			std::vector<float> dense_out(static_cast<size_t>(n_tokens) * d);
+			run_swiglu_ffn(lw, x_norm.data(), n_tokens, dense_out.data());
+			rmsnorm_rows(dense_out.data(), lw.ffn_post_norm_1_w.data(),
+			             dense_out.data(), n_tokens, d, cfg_.rms_eps);
 
-		if (lw.is_moe) {
 			std::vector<int32_t> exp_ids;
 			std::vector<float> exp_weights;
-			const bool cap_route = scope_wants_routing(n_tokens, batched);
-			run_moe_ffn(lw, x_norm.data(), n_tokens, exp_start_, exp_end_, block_out.data(),
-				    cap_route ? &exp_ids : nullptr, cap_route ? &exp_weights : nullptr);
-			if (cap_route)
-				scope_record_routing(layer, exp_ids, exp_weights, n_tokens, batched);
-		} else {
-			run_swiglu_ffn(lw, x_norm.data(), n_tokens, block_out.data());
-		}
+			run_moe_router(lw, hidden_.data(), n_tokens, exp_ids, exp_weights);
+			if (scope_wants_routing(n_tokens, batched))
+				scope_record_routing(layer, exp_ids, exp_weights, n_tokens,
+				                     batched);
 
-		if (lw.uses_mhc) {
-			layer_post(hidden_.data(), block_out.data(), inject.data(), n_tokens);
-		} else {
+			rmsnorm_rows(hidden_.data(), lw.ffn_pre_norm_2_w.data(), x_norm.data(),
+			             n_tokens, d, cfg_.rms_eps);
+			std::memset(block_out.data(), 0, block_out.size() * sizeof(float));
+			run_moe_routed_subset(lw, x_norm.data(), n_tokens, exp_ids.data(),
+			                      exp_weights.data(), exp_start_, exp_end_,
+			                      block_out.data());
+			rmsnorm_rows(block_out.data(), lw.ffn_post_norm_2_w.data(),
+			             block_out.data(), n_tokens, d, cfg_.rms_eps);
+
+			for (size_t i = 0u; i < block_out.size(); i++)
+				block_out[i] += dense_out[i];
 			if (cfg_.has_post_norms && !lw.ffn_post_norm_w.empty()) {
 				rmsnorm_rows(block_out.data(), lw.ffn_post_norm_w.data(),
 				             block_out.data(), n_tokens, d, cfg_.rms_eps);
 			}
-			for (size_t i = 0; i < block_out.size(); i++)
+			for (size_t i = 0u; i < block_out.size(); i++)
 				hidden_[i] += block_out[i];
+		} else {
+			if (lw.uses_mhc) {
+				inject.resize(static_cast<size_t>(n_tokens) * hc_inject_width());
+				layer_pre(lw, true, hidden_.data(), n_tokens, x_norm.data(),
+				          inject.data());
+			} else {
+				rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), x_norm.data(),
+				             n_tokens, d, cfg_.rms_eps);
+			}
+
+			if (lw.is_moe) {
+				std::vector<int32_t> exp_ids;
+				std::vector<float> exp_weights;
+				const bool cap_route = scope_wants_routing(n_tokens, batched);
+				run_moe_ffn(lw, x_norm.data(), n_tokens, exp_start_, exp_end_,
+				            block_out.data(), cap_route ? &exp_ids : nullptr,
+				            cap_route ? &exp_weights : nullptr);
+				if (cap_route)
+					scope_record_routing(layer, exp_ids, exp_weights, n_tokens,
+					                     batched);
+			} else {
+				run_swiglu_ffn(lw, x_norm.data(), n_tokens, block_out.data());
+			}
+
+			if (lw.uses_mhc) {
+				layer_post(hidden_.data(), block_out.data(), inject.data(),
+				           n_tokens);
+			} else {
+				if (cfg_.has_post_norms && !lw.ffn_post_norm_w.empty()) {
+					rmsnorm_rows(block_out.data(), lw.ffn_post_norm_w.data(),
+					             block_out.data(), n_tokens, d, cfg_.rms_eps);
+				}
+				for (size_t i = 0; i < block_out.size(); i++)
+					hidden_[i] += block_out[i];
+			}
+		}
+
+		if (lw.has_gemma4_ple)
+			apply_gemma4_ple_layer(layer - layer_start_, lw, n_tokens, batched);
+		if (lw.layer_output_scale != 1.0f) {
+			const size_t total = static_cast<size_t>(n_tokens) * cfg_.residual_dim();
+			for (size_t i = 0u; i < total; i++)
+				hidden_[i] *= lw.layer_output_scale;
+		}
+	}
+
+	int compute_gemma4_ple_tokens(const int32_t *token_ids, uint32_t n_tokens, bool batched)
+	{
+		if (!has_gemma4_ple_)
+			return -EINVAL;
+		const uint32_t d = cfg_.d_model;
+		const uint32_t ple_d = cfg_.gemma4_ple_dim;
+		const uint32_t n_local = static_cast<uint32_t>(layers_.size());
+		const uint64_t ple_vocab = (cfg_.gemma4_ple_vocab_size > 0u)
+		                                   ? cfg_.gemma4_ple_vocab_size
+		                                   : cfg_.vocab_size;
+		const uint64_t total_ple_cols = static_cast<uint64_t>(cfg_.n_layers) * ple_d;
+		const float emb_scale = cfg_.embed_scale;
+		const float tok_ple_scale = std::sqrt(static_cast<float>(ple_d));
+		const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(d));
+		const float inv_sqrt_2 = 1.0f / std::sqrt(2.0f);
+
+		const bool is_3d_tok = (gemma4_ple_tok_embd_.ndims == 3u);
+		const WeightBundle emb_b = weight_bundle_from_tensor_view(gemma4_ple_host_embed_);
+		const WeightBundle pt_b =
+			is_3d_tok ? WeightBundle{}
+				  : weight_bundle_from_tensor_view(gemma4_ple_tok_embd_);
+
+		std::vector<float> inp_emb(static_cast<size_t>(n_tokens) * d, 0.0f);
+		std::vector<float> tok_row(is_3d_tok ? 0u : static_cast<size_t>(total_ple_cols),
+		                           0.0f);
+		gemma4_ple_cur_.assign(static_cast<size_t>(n_tokens) * n_local * ple_d, 0.0f);
+
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			if (batched ? scope_disable_lookup_item(t) : scope_disable_lookup_slot())
+				continue;
+			const int32_t tid = token_ids[t];
+			if (tid < 0 || static_cast<uint64_t>(tid) >= cfg_.vocab_size)
+				return -EINVAL;
+			float *erow = inp_emb.data() + static_cast<size_t>(t) * d;
+			dequant_weight_row(emb_b, static_cast<uint64_t>(tid), d, erow);
+			for (uint32_t j = 0u; j < d; j++)
+				erow[j] *= emb_scale;
+
+			if (static_cast<uint64_t>(tid) < ple_vocab) {
+				if (is_3d_tok) {
+					TensorView tok_2d = expert_slice_2d(
+						gemma4_ple_tok_embd_, static_cast<uint32_t>(tid));
+					if (tok_2d.ndims == 0u)
+						return -EINVAL;
+					const WeightBundle tok_b =
+						weight_bundle_from_tensor_view(tok_2d);
+					for (uint32_t i = 0u; i < n_local; i++) {
+						const uint32_t gl = layer_start_ + i;
+						float *dst = gemma4_ple_cur_.data() +
+						             (static_cast<size_t>(t) * n_local +
+						              i) * ple_d;
+						dequant_weight_row(tok_b, gl, ple_d, dst);
+						for (uint32_t j = 0u; j < ple_d; j++)
+							dst[j] *= tok_ple_scale;
+					}
+				} else {
+					dequant_weight_row(pt_b, static_cast<uint64_t>(tid),
+					                   total_ple_cols, tok_row.data());
+					for (uint32_t i = 0u; i < n_local; i++) {
+						const uint32_t gl = layer_start_ + i;
+						const float *src = tok_row.data() +
+						                   static_cast<size_t>(gl) * ple_d;
+						float *dst = gemma4_ple_cur_.data() +
+						             (static_cast<size_t>(t) * n_local +
+						              i) * ple_d;
+						for (uint32_t j = 0u; j < ple_d; j++)
+							dst[j] = src[j] * tok_ple_scale;
+					}
+				}
+			}
+		}
+
+		std::vector<float> proj_out(static_cast<size_t>(n_tokens) * ple_d);
+		for (uint32_t i = 0u; i < n_local; i++) {
+			matmul(inp_emb.data(), n_tokens, gemma4_ple_model_proj_layers_[i], nullptr,
+			       proj_out.data());
+			for (uint32_t t = 0u; t < n_tokens; t++) {
+				if (batched ? scope_disable_lookup_item(t)
+				            : scope_disable_lookup_slot())
+					continue;
+				float *pr = proj_out.data() + static_cast<size_t>(t) * ple_d;
+				for (uint32_t j = 0u; j < ple_d; j++)
+					pr[j] *= inv_sqrt_d;
+				rmsnorm_vec(pr, gemma4_ple_proj_norm_w_.data(), pr, ple_d,
+				            cfg_.rms_eps);
+				float *dst = gemma4_ple_cur_.data() +
+				             (static_cast<size_t>(t) * n_local + i) * ple_d;
+				for (uint32_t j = 0u; j < ple_d; j++)
+					dst[j] = (dst[j] + pr[j]) * inv_sqrt_2;
+			}
+		}
+		return 0;
+	}
+
+	void apply_gemma4_ple_layer(size_t local_idx, const CpuLayerWeights &lw, uint32_t n_tokens,
+	                            bool batched)
+	{
+		if (!batched && scope_disable_lookup_slot())
+			return;
+		bool any_enabled = !batched;
+		if (batched) {
+			for (uint32_t t = 0u; t < n_tokens; t++) {
+				if (!scope_disable_lookup_item(t)) {
+					any_enabled = true;
+					break;
+				}
+			}
+		}
+		if (!any_enabled)
+			return;
+
+		const uint32_t d = cfg_.d_model;
+		const uint32_t ple_d = cfg_.gemma4_ple_dim;
+		const size_t n_local = layers_.size();
+		std::vector<float> gate(static_cast<size_t>(n_tokens) * ple_d);
+		matmul(hidden_.data(), n_tokens, lw.gemma4_ple_inp_gate, nullptr, gate.data());
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			float *gt = gate.data() + static_cast<size_t>(t) * ple_d;
+			if (batched && scope_disable_lookup_item(t)) {
+				std::memset(gt, 0, static_cast<size_t>(ple_d) * sizeof(float));
+				continue;
+			}
+			const float *pt = gemma4_ple_cur_.data() +
+			                  (static_cast<size_t>(t) * n_local + local_idx) * ple_d;
+			for (uint32_t j = 0u; j < ple_d; j++)
+				gt[j] = gelu_tanh_f32(gt[j]) * pt[j];
+		}
+		std::vector<float> proj(static_cast<size_t>(n_tokens) * d);
+		matmul(gate.data(), n_tokens, lw.gemma4_ple_proj, nullptr, proj.data());
+		rmsnorm_rows(proj.data(), lw.gemma4_ple_post_norm_w.data(), proj.data(), n_tokens,
+		             d, cfg_.rms_eps);
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			if (batched && scope_disable_lookup_item(t))
+				continue;
+			float *hdst = hidden_.data() + static_cast<size_t>(t) * d;
+			const float *psrc = proj.data() + static_cast<size_t>(t) * d;
+			for (uint32_t j = 0u; j < d; j++)
+				hdst[j] += psrc[j];
 		}
 	}
 
@@ -2830,8 +3152,16 @@ private:
 		if (lw.uses_mhc) {
 			layer_post(hidden_.data(), block_out.data(), attn_inject.data(), n_tokens);
 		} else {
-			for (size_t i = 0; i < block_out.size(); i++)
-				hidden_[i] += block_out[i];
+			if (cfg_.has_post_norms && !lw.attn_post_norm_w.empty()) {
+				std::vector<float> attn_normed(block_out.size());
+				rmsnorm_rows(block_out.data(), lw.attn_post_norm_w.data(),
+				             attn_normed.data(), n_tokens, d, cfg_.rms_eps);
+				for (size_t i = 0; i < attn_normed.size(); i++)
+					hidden_[i] += attn_normed[i];
+			} else {
+				for (size_t i = 0; i < block_out.size(); i++)
+					hidden_[i] += block_out[i];
+			}
 		}
 		h_nextn_tokens_ = 0u;
 
@@ -2840,6 +3170,10 @@ private:
 		if (lw.uses_mhc) {
 			split_ffn_inject_.resize(static_cast<size_t>(n_tokens) * hc_inject_width());
 			layer_pre(lw, true, hidden_.data(), n_tokens, split_x_norm_.data(), split_ffn_inject_.data());
+		} else if (cfg_.moe_parallel_dense && lw.is_moe) {
+			split_ffn_inject_.clear();
+			rmsnorm_rows(hidden_.data(), lw.ffn_pre_norm_2_w.data(),
+			             split_x_norm_.data(), n_tokens, d, cfg_.rms_eps);
 		} else {
 			split_ffn_inject_.clear();
 			rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), split_x_norm_.data(),
@@ -2855,7 +3189,9 @@ private:
 
 		/* Router top-K */
 		const uint32_t top_k = cfg_.n_experts_used;
-		run_moe_router(lw, split_x_norm_.data(), n_tokens, split_exp_ids_, split_exp_weights_);
+		const float *router_in =
+			cfg_.moe_router_rms_scale ? hidden_.data() : split_x_norm_.data();
+		run_moe_router(lw, router_in, n_tokens, split_exp_ids_, split_exp_weights_);
 		if (scope_wants_routing(n_tokens, batched))
 			scope_record_routing(layer, split_exp_ids_, split_exp_weights_, n_tokens, batched);
 		uint32_t remote_active = 0u;
@@ -2910,6 +3246,12 @@ private:
 		has_lm_head_ = false;
 		ple_table_.clear();
 		ple_table_shard_scratch_.clear();
+		has_gemma4_ple_ = false;
+		gemma4_ple_tok_embd_ = TensorView{};
+		gemma4_ple_host_embed_ = TensorView{};
+		gemma4_ple_model_proj_layers_.clear();
+		gemma4_ple_proj_norm_w_.clear();
+		gemma4_ple_cur_.clear();
 		output_norm_w_.clear();
 		output_norm_b_.clear();
 		mla_inv_freq_.clear();
@@ -3622,7 +3964,12 @@ private:
 
 	void apply_rope(float *vec, uint32_t pos, uint32_t global_layer = 0xFFFFFFFFu) const
 	{
-		const uint32_t rdim = cfg_.rotary_dim > 0u ? cfg_.rotary_dim : cfg_.head_dim;
+		const uint32_t layer_hd = (global_layer != 0xFFFFFFFFu)
+		                                  ? cfg_.head_dim_for_layer(global_layer)
+		                                  : cfg_.head_dim;
+		const uint32_t rdim = !cfg_.layer_head_dims.empty()
+		                              ? layer_hd
+		                              : (cfg_.rotary_dim > 0u ? cfg_.rotary_dim : layer_hd);
 		const uint32_t half = rdim / 2u;
 		if (half == 0u)
 			return;
@@ -3896,6 +4243,31 @@ private:
 			if (rc != 0)
 				return rc;
 		}
+		if (m.router_scale) {
+			int rc = load_f32_vec(store, m.router_scale, lw.router_scale);
+			if (rc != 0)
+				return rc;
+		}
+		if (m.per_expert_scale) {
+			int rc = load_f32_vec(store, m.per_expert_scale, lw.per_expert_scale);
+			if (rc != 0)
+				return rc;
+		}
+		if (m.ffn_pre_norm_2) {
+			int rc = load_f32_vec(store, m.ffn_pre_norm_2, lw.ffn_pre_norm_2_w);
+			if (rc != 0)
+				return rc;
+		}
+		if (m.ffn_post_norm_1) {
+			int rc = load_f32_vec(store, m.ffn_post_norm_1, lw.ffn_post_norm_1_w);
+			if (rc != 0)
+				return rc;
+		}
+		if (m.ffn_post_norm_2) {
+			int rc = load_f32_vec(store, m.ffn_post_norm_2, lw.ffn_post_norm_2_w);
+			if (rc != 0)
+				return rc;
+		}
 
 		if (m.has_shared_expert) {
 			if (m.shared_fused_gate_up) {
@@ -4040,14 +4412,24 @@ private:
 					return rc;
 			} else {
 				const TensorView *wq = materialize_view(store, m.full_attn.q);
-				const TensorView *wk = materialize_view(store, m.full_attn.k);
-				const TensorView *wv = materialize_view(store, m.full_attn.v);
-				if (!wq || !wk || !wv)
+				if (!wq)
 					return -EIO;
 				lw.has_output_gate = m.full_attn.has_output_gate;
 				lw.attn_q = *wq;
-				lw.attn_k = *wk;
-				lw.attn_v = *wv;
+				if (m.full_attn.k) {
+					const TensorView *wk =
+						materialize_view(store, m.full_attn.k);
+					if (!wk)
+						return -EIO;
+					lw.attn_k = *wk;
+				}
+				if (m.full_attn.v) {
+					const TensorView *wv =
+						materialize_view(store, m.full_attn.v);
+					if (!wv)
+						return -EIO;
+					lw.attn_v = *wv;
+				}
 				if (m.full_attn.q_bias &&
 				    (rc = load_f32_vec(store, m.full_attn.q_bias,
 				                       lw.attn_q_bias)) != 0)
@@ -4150,46 +4532,73 @@ private:
 				return -EINVAL;
 		}
 
-		if (m.moe.present)
-			return load_moe_from_manifest(store, m.moe, lw);
-
-		const TensorView *fd = materialize_view(store, m.dense_ffn.down);
-		if (!fd)
-			return -EIO;
-		lw.ffn_down = *fd;
-		if (m.dense_ffn.gate_up) {
-			const TensorView *fgu = materialize_view(store, m.dense_ffn.gate_up);
-			if (!fgu)
-				return -EIO;
-			lw.has_fused_gate_up = true;
-			lw.ffn_gate_up = *fgu;
-			if (m.dense_ffn.gate_up_bias &&
-			    (rc = load_f32_vec(store, m.dense_ffn.gate_up_bias,
-			                       lw.ffn_gate_up_bias)) != 0)
-				return rc;
-		} else {
-			const TensorView *fu = materialize_view(store, m.dense_ffn.up);
-			if (!fu)
-				return -EIO;
-			lw.ffn_up = *fu;
-			if (m.dense_ffn.gate) {
-				const TensorView *fg = materialize_view(store, m.dense_ffn.gate);
-				if (!fg)
-					return -EIO;
-				lw.ffn_gate = *fg;
-			}
-			if (m.dense_ffn.gate_bias &&
-			    (rc = load_f32_vec(store, m.dense_ffn.gate_bias, lw.ffn_gate_bias)) !=
-			            0)
-				return rc;
-			if (m.dense_ffn.up_bias &&
-			    (rc = load_f32_vec(store, m.dense_ffn.up_bias, lw.ffn_up_bias)) != 0)
+		lw.is_moe = false;
+		if (m.moe.present) {
+			if ((rc = load_moe_from_manifest(store, m.moe, lw)) != 0)
 				return rc;
 		}
-		if (m.dense_ffn.down_bias &&
-		    (rc = load_f32_vec(store, m.dense_ffn.down_bias, lw.ffn_down_bias)) != 0)
-			return rc;
-		lw.is_moe = false;
+
+		if (!m.moe.present || cfg_.moe_parallel_dense) {
+			const TensorView *fd = materialize_view(store, m.dense_ffn.down);
+			if (!fd)
+				return -EIO;
+			lw.ffn_down = *fd;
+			if (m.dense_ffn.gate_up) {
+				const TensorView *fgu =
+					materialize_view(store, m.dense_ffn.gate_up);
+				if (!fgu)
+					return -EIO;
+				lw.has_fused_gate_up = true;
+				lw.ffn_gate_up = *fgu;
+				if (m.dense_ffn.gate_up_bias &&
+				    (rc = load_f32_vec(store, m.dense_ffn.gate_up_bias,
+				                       lw.ffn_gate_up_bias)) != 0)
+					return rc;
+			} else {
+				const TensorView *fu = materialize_view(store, m.dense_ffn.up);
+				if (!fu)
+					return -EIO;
+				lw.ffn_up = *fu;
+				if (m.dense_ffn.gate) {
+					const TensorView *fg =
+						materialize_view(store, m.dense_ffn.gate);
+					if (!fg)
+						return -EIO;
+					lw.ffn_gate = *fg;
+				}
+				if (m.dense_ffn.gate_bias &&
+				    (rc = load_f32_vec(store, m.dense_ffn.gate_bias,
+				                       lw.ffn_gate_bias)) != 0)
+					return rc;
+				if (m.dense_ffn.up_bias &&
+				    (rc = load_f32_vec(store, m.dense_ffn.up_bias,
+				                       lw.ffn_up_bias)) != 0)
+					return rc;
+			}
+			if (m.dense_ffn.down_bias &&
+			    (rc = load_f32_vec(store, m.dense_ffn.down_bias, lw.ffn_down_bias)) !=
+			            0)
+				return rc;
+		}
+
+		if (m.gemma4_ple.present) {
+			const TensorView *ig = materialize_view(store, m.gemma4_ple.inp_gate);
+			const TensorView *pr = materialize_view(store, m.gemma4_ple.proj);
+			if (!ig || !pr)
+				return -EIO;
+			if ((rc = load_f32_vec(store, m.gemma4_ple.post_norm,
+			                       lw.gemma4_ple_post_norm_w)) != 0)
+				return rc;
+			lw.gemma4_ple_inp_gate = *ig;
+			lw.gemma4_ple_proj = *pr;
+			lw.has_gemma4_ple = true;
+		}
+		if (m.layer_output_scale) {
+			std::vector<float> sc;
+			if ((rc = load_f32_vec(store, m.layer_output_scale, sc)) != 0 || sc.empty())
+				return rc != 0 ? rc : -EINVAL;
+			lw.layer_output_scale = sc[0];
+		}
 		return 0;
 	}
 
@@ -5209,26 +5618,40 @@ private:
 			return -EINVAL;
 		const auto &lw       = layers_[layer_idx];
 		auto &st             = slot_states_[slot_id][layer_idx];
-		auto &pk             = paged_kv_layers_[layer_idx];
+		const uint32_t global_layer = layer_start_ + static_cast<uint32_t>(layer_idx);
+		const int32_t kv_src = cfg_.kv_source_layer(global_layer);
+		const bool owns_kv = (kv_src < 0);
+		const bool k_eq_v = cfg_.layer_k_eq_v(global_layer);
+		size_t kv_layer_idx = layer_idx;
+		if (!owns_kv) {
+			const uint32_t src_gl = static_cast<uint32_t>(kv_src);
+			if (src_gl < layer_start_ || src_gl >= layer_end_)
+				return -EINVAL;
+			kv_layer_idx = src_gl - layer_start_;
+		}
+		auto &pk = paged_kv_layers_[kv_layer_idx];
 		const bool is_ring = (pk.ring_blocks > 0u && pk.sliding_window > 0u);
 		if (!is_ring && !state_coord_.has_paged_kv())
 			return -EINVAL;
-		const uint32_t global_layer = layer_start_ + static_cast<uint32_t>(layer_idx);
 		const auto &kv_pool  = state_coord_.kv_pool();
 		const auto  kv_tk    = state_coord_.kv_type_k();
-		const auto  kv_tv    = state_coord_.kv_type_v();
-		const size_t k_rb    = state_coord_.k_row_bytes();
-		const size_t v_rb    = state_coord_.v_row_bytes();
+		const auto kv_tv = state_coord_.kv_type_v();
 
 		const uint32_t nh   = cfg_.n_heads;
-		const uint32_t nkvh = cfg_.n_kv_heads;
-		const uint32_t hd   = cfg_.head_dim;
+		const uint32_t nkvh = cfg_.n_kv_heads_for_layer(global_layer);
+		const uint32_t hd = cfg_.head_dim_for_layer(global_layer);
+		const size_t k_rb = kv_row_bytes(kv_tk, hd);
+		const size_t v_rb = kv_row_bytes(kv_tv, hd);
 		const uint32_t q_out_dim = lw.has_output_gate ? (2u * nh * hd) : (nh * hd);
 		const uint32_t kv_dim    = nkvh * hd;
 
 		std::vector<float> q_raw(static_cast<size_t>(n_tokens) * q_out_dim);
-		std::vector<float> k_buf(static_cast<size_t>(n_tokens) * kv_dim);
-		std::vector<float> v_buf(static_cast<size_t>(n_tokens) * kv_dim);
+		std::vector<float> k_buf;
+		std::vector<float> v_buf;
+		if (owns_kv) {
+			k_buf.resize(static_cast<size_t>(n_tokens) * kv_dim);
+			v_buf.resize(static_cast<size_t>(n_tokens) * kv_dim);
+		}
 
 		if (lw.has_fused_qkv) {
 			const uint32_t qkv_dim = q_out_dim + 2u * kv_dim;
@@ -5238,15 +5661,25 @@ private:
 				const float *src = qkv.data() + static_cast<size_t>(t) * qkv_dim;
 				std::memcpy(q_raw.data() + static_cast<size_t>(t) * q_out_dim, src,
 				            q_out_dim * sizeof(float));
-				std::memcpy(k_buf.data() + static_cast<size_t>(t) * kv_dim,
-				            src + q_out_dim, kv_dim * sizeof(float));
-				std::memcpy(v_buf.data() + static_cast<size_t>(t) * kv_dim,
-				            src + q_out_dim + kv_dim, kv_dim * sizeof(float));
+				if (owns_kv) {
+					std::memcpy(k_buf.data() + static_cast<size_t>(t) * kv_dim,
+					            src + q_out_dim, kv_dim * sizeof(float));
+					std::memcpy(v_buf.data() + static_cast<size_t>(t) * kv_dim,
+					            src + q_out_dim + kv_dim,
+					            kv_dim * sizeof(float));
+				}
 			}
 		} else {
 			matmul(x_norm, n_tokens, lw.attn_q, &lw.attn_q_bias, q_raw.data());
-			matmul(x_norm, n_tokens, lw.attn_k, &lw.attn_k_bias, k_buf.data());
-			matmul(x_norm, n_tokens, lw.attn_v, &lw.attn_v_bias, v_buf.data());
+			if (owns_kv) {
+				matmul(x_norm, n_tokens, lw.attn_k, &lw.attn_k_bias, k_buf.data());
+				if (k_eq_v) {
+					v_buf = k_buf;
+				} else {
+					matmul(x_norm, n_tokens, lw.attn_v, &lw.attn_v_bias,
+					       v_buf.data());
+				}
+			}
 		}
 
 		const bool use_rope = cfg_.layer_uses_rope(global_layer);
@@ -5267,18 +5700,6 @@ private:
 			                                           cfg_.attn_temp_floor_scale,
 			                                           cfg_.attn_temp_pos_offset)
 					: 1.0f;
-			const uint32_t blk = cur_pos >> kKvBlockShift;
-			uint32_t phys_blk = kInvalidKvBlock;
-			if (is_ring) {
-				phys_blk = slot_id * pk.ring_blocks + (blk % pk.ring_blocks);
-			} else {
-				if (!kv_pool.is_block_writable(slot_id, blk))
-					return -EINVAL;
-				phys_blk = kv_pool.lookup_block(slot_id, blk);
-				if (phys_blk == kInvalidKvBlock)
-					return -EINVAL;
-			}
-			const uint32_t off_in_blk = cur_pos & (kKvBlockSize - 1u);
 
 			for (uint32_t h = 0; h < nh; h++) {
 				float *qh = q_buf.data() + (static_cast<size_t>(t) * nh + h) * hd;
@@ -5305,23 +5726,45 @@ private:
 				}
 			}
 
-			for (uint32_t kvh = 0; kvh < nkvh; kvh++) {
-				float *kh = k_buf.data() + (static_cast<size_t>(t) * nkvh + kvh) * hd;
-				const float *vh = v_buf.data() + (static_cast<size_t>(t) * nkvh + kvh) * hd;
+			if (owns_kv) {
+				const uint32_t blk = cur_pos >> kKvBlockShift;
+				uint32_t phys_blk = kInvalidKvBlock;
+				if (is_ring) {
+					phys_blk =
+						slot_id * pk.ring_blocks + (blk % pk.ring_blocks);
+				} else {
+					if (!kv_pool.is_block_writable(slot_id, blk))
+						return -EINVAL;
+					phys_blk = kv_pool.lookup_block(slot_id, blk);
+					if (phys_blk == kInvalidKvBlock)
+						return -EINVAL;
+				}
+				const uint32_t off_in_blk = cur_pos & (kKvBlockSize - 1u);
 
-				if (!lw.attn_k_norm_w.empty())
-					rmsnorm_vec(kh, lw.attn_k_norm_w.data(), kh, hd, cfg_.rms_eps);
-				if (use_rope)
-					apply_rope_chunk_token(kh, t, rope_pos, global_layer);
-				if (use_weightless_qk)
-					rmsnorm_vec_unit(kh, hd, cfg_.rms_eps);
+				for (uint32_t kvh = 0; kvh < nkvh; kvh++) {
+					float *kh = k_buf.data() +
+					            (static_cast<size_t>(t) * nkvh + kvh) * hd;
+					float *vh = v_buf.data() +
+					            (static_cast<size_t>(t) * nkvh + kvh) * hd;
 
-				const uint64_t k_off = kv_pool_row_offset(
-					phys_blk, kvh, off_in_blk, nkvh, k_rb);
-				const uint64_t v_off = kv_pool_row_offset(
-					phys_blk, kvh, off_in_blk, nkvh, v_rb);
-				quantize_kv_row(kv_tk, kh, pk.k_pool.data() + k_off, hd);
-				quantize_kv_row(kv_tv, vh, pk.v_pool.data() + v_off, hd);
+					if (!lw.attn_k_norm_w.empty())
+						rmsnorm_vec(kh, lw.attn_k_norm_w.data(), kh, hd,
+						            cfg_.rms_eps);
+					if (use_rope)
+						apply_rope_chunk_token(kh, t, rope_pos,
+						                       global_layer);
+					if (use_weightless_qk)
+						rmsnorm_vec_unit(kh, hd, cfg_.rms_eps);
+					if (cfg_.has_v_norm_weightless)
+						rmsnorm_vec_unit(vh, hd, cfg_.rms_eps);
+
+					const uint64_t k_off = kv_pool_row_offset(
+						phys_blk, kvh, off_in_blk, nkvh, k_rb);
+					const uint64_t v_off = kv_pool_row_offset(
+						phys_blk, kvh, off_in_blk, nkvh, v_rb);
+					quantize_kv_row(kv_tk, kh, pk.k_pool.data() + k_off, hd);
+					quantize_kv_row(kv_tv, vh, pk.v_pool.data() + v_off, hd);
+				}
 			}
 		}
 
@@ -5989,12 +6432,29 @@ private:
 		const uint32_t n_exp = cfg_.n_experts;
 		const uint32_t top_k = cfg_.n_experts_used;
 
+		const float *router_in = x_norm;
+		std::vector<float> router_scaled;
+		if (cfg_.moe_router_rms_scale) {
+			const uint32_t d = cfg_.d_model;
+			const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(d));
+			router_scaled.resize(static_cast<size_t>(n_tokens) * d);
+			for (uint32_t t = 0u; t < n_tokens; t++) {
+				const float *src = x_norm + static_cast<size_t>(t) * d;
+				float *dst = router_scaled.data() + static_cast<size_t>(t) * d;
+				std::memcpy(dst, src, static_cast<size_t>(d) * sizeof(float));
+				rmsnorm_vec_unit(dst, d, cfg_.rms_eps);
+				for (uint32_t i = 0u; i < d; i++)
+					dst[i] *= inv_sqrt_d * lw.router_scale[i];
+			}
+			router_in = router_scaled.data();
+		}
+
 		std::vector<float> logits(static_cast<size_t>(n_tokens) * n_exp);
 		const std::vector<float> *pre_gate_bias =
 			(cfg_.moe_router_bias_pre_gate && lw.router_bias.size() == n_exp)
 				? &lw.router_bias
 				: nullptr;
-		matmul(x_norm, n_tokens, lw.ffn_gate_inp, pre_gate_bias, logits.data());
+		matmul(router_in, n_tokens, lw.ffn_gate_inp, pre_gate_bias, logits.data());
 
 		if (cfg_.uses_mla()) {
 			/* DeepSeek routing: sigmoid + score-correction bias + group limit (noaux_tc) or V2 softmax. */
@@ -6111,10 +6571,13 @@ private:
 							 : cfg_.expert_weights_scale;
 
 			for (uint32_t k = 0; k < top_k; k++) {
+				const uint32_t eid = probs[k].second;
 				exp_ids[static_cast<size_t>(t) * top_k + k] =
-					static_cast<int32_t>(probs[k].second);
-				exp_weights[static_cast<size_t>(t) * top_k + k] =
-					probs[k].first * norm_scale;
+					static_cast<int32_t>(eid);
+				float wt = probs[k].first * norm_scale;
+				if (eid < lw.per_expert_scale.size())
+					wt *= lw.per_expert_scale[eid];
+				exp_weights[static_cast<size_t>(t) * top_k + k] = wt;
 			}
 		}
 	}
@@ -6139,6 +6602,7 @@ private:
 			gate_up.resize(static_cast<size_t>(2u) * d_ff_exp);
 		std::vector<float> down(d);
 		const bool use_gptoss_act = (cfg_.ffn_act == FfnActivation::GptOssSwiGlu);
+		const bool use_geglu_tanh = (cfg_.moe_ffn_act == FfnActivation::GeGluTanh);
 		const bool has_gu_bias = (lw.ffn_gate_up_exps_bias.size() ==
 		                          static_cast<size_t>(cfg_.n_experts) * 2u * d_ff_exp);
 		const bool has_g_bias = (lw.ffn_gate_exps_bias.size() ==
@@ -6185,11 +6649,17 @@ private:
 									  g, u, cfg_.swiglu_limit,
 									  cfg_.swiglu_alpha,
 									  cfg_.swiglu_up_bias)
-								: ((cfg_.swiglu_limit > 0.0f)
-						                           ? mla_swiglu(
-										     g, u,
-										     cfg_.swiglu_limit)
-						                           : silu_f32(g) * u);
+								: (use_geglu_tanh
+						                           ? (gelu_tanh_f32(g) * u)
+						                           : ((cfg_.swiglu_limit >
+						                               0.0f)
+						                                      ? mla_swiglu(
+												g,
+												u,
+												cfg_.swiglu_limit)
+						                                      : silu_f32(
+												g) *
+						                                                u));
 					}
 				} else {
 					TensorView wg, wu;
@@ -6243,11 +6713,17 @@ private:
 									  g, u, cfg_.swiglu_limit,
 									  cfg_.swiglu_alpha,
 									  cfg_.swiglu_up_bias)
-								: ((cfg_.swiglu_limit > 0.0f)
-						                           ? mla_swiglu(
-										     g, u,
-										     cfg_.swiglu_limit)
-						                           : silu_f32(g) * u);
+								: (use_geglu_tanh
+						                           ? (gelu_tanh_f32(g) * u)
+						                           : ((cfg_.swiglu_limit >
+						                               0.0f)
+						                                      ? mla_swiglu(
+												g,
+												u,
+												cfg_.swiglu_limit)
+						                                      : silu_f32(
+												g) *
+						                                                u));
 					}
 				}
 				TensorView wd = expert_slice_2d(lw.ffn_down_exps, eid);
@@ -6665,6 +7141,14 @@ private:
 	bool                              has_ple_embd_ = false;
 	float                             ple_scale_    = 1.0f;
 	std::vector<std::vector<int32_t>> slot_ple_tok_hist_;
+
+	/* Gemma 4 stateless token PLE (host-resident table + per-layer projection) */
+	bool has_gemma4_ple_ = false;
+	TensorView gemma4_ple_tok_embd_;
+	TensorView gemma4_ple_host_embed_;
+	std::vector<TensorView> gemma4_ple_model_proj_layers_;
+	std::vector<float> gemma4_ple_proj_norm_w_;
+	std::vector<float> gemma4_ple_cur_; /* [n_tokens, layers_.size(), gemma4_ple_dim] */
 
 	/* Expert-split staged scratch */
 	uint32_t             split_layer_    = 0xFFFFFFFFu;

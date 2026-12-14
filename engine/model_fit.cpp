@@ -317,7 +317,11 @@ bool try_layer_split(const ModelFootprint &fp,
 	uint64_t best_second = 0u;
 
 	uint64_t prefix_w = 0u;
-	for (uint32_t s = 1u; s < fp.n_layers; ++s) {
+	const uint32_t split_limit =
+		(fp.max_split_layer < fp.n_layers) ? (fp.max_split_layer + 1u) : fp.n_layers;
+	if (fixed_split > 0u && fixed_split >= split_limit)
+		return false;
+	for (uint32_t s = 1u; s < split_limit; ++s) {
 		const uint64_t lb = (s - 1u < fp.per_layer_bytes.size()) ? fp.per_layer_bytes[s - 1u] : avg_layer;
 		prefix_w += lb;
 		if (fixed_split > 0u && s != fixed_split)
@@ -787,6 +791,8 @@ const char *fit_arch_name(ArchKind a)
 		return "whisper";
 	case ArchKind::Llama4:
 		return "llama4";
+	case ArchKind::Gemma4:
+		return "gemma4";
 	}
 
 	return "unknown";
@@ -875,6 +881,8 @@ int inspect_model_footprint_store(const ModelStore &store,
 	out.arch              = cfg.arch;
 	out.is_moe            = cfg.n_experts > 0u;
 	out.n_layers          = cfg.n_layers;
+	if (cfg.has_kv_sharing())
+		out.max_split_layer = cfg.first_kv_producer_layer();
 	out.n_experts         = cfg.n_experts;
 	out.max_model_context = cfg.max_seq_len > 0u ? cfg.max_seq_len : 4096u;
 	out.per_layer_bytes.assign(cfg.n_layers, 0u);
@@ -890,6 +898,9 @@ int inspect_model_footprint_store(const ModelStore &store,
 			vision_bytes += tv.nelements() * (tv.ndims >= 2u ? 2u : 4u);
 			return;
 		}
+		/* Gemma 4 token PLE table stays host-mmap and is never uploaded to GPU VRAM. */
+		if (name == "per_layer_token_embd.weight")
+			return;
 		const uint64_t tb = cfg.is_whisper() ? (tv.nelements() * (tv.ndims >= 2u ? 2u : 4u))
 		                                     : tv.total_nbytes();
 		total_bytes += tb;
@@ -960,10 +971,12 @@ int inspect_model_footprint_store(const ModelStore &store,
 			if (cfg.uses_mla()) {
 				const uint32_t elems = static_cast<uint32_t>(mla_compressed_kv_row_elems(cfg.mla));
 				kv_per_tok += kv_row_bytes(kv_k, elems);
-			} else {
-				const uint64_t row = static_cast<uint64_t>(cfg.n_kv_heads) *
-				                     (kv_row_bytes(kv_k, cfg.head_dim) +
-				                      kv_row_bytes(kv_v, cfg.head_dim));
+			} else if (cfg.layer_owns_kv(l)) {
+				const uint32_t l_nkvh = cfg.n_kv_heads_for_layer(l);
+				const uint32_t l_hd = cfg.head_dim_for_layer(l);
+				const uint64_t row =
+					static_cast<uint64_t>(l_nkvh) *
+					(kv_row_bytes(kv_k, l_hd) + kv_row_bytes(kv_v, l_hd));
 				const uint32_t sw = cfg.layer_sliding_window(l);
 				if (sw > 0u) {
 					const uint64_t rblks = KvBlockPool::swa_ring_blocks_for(

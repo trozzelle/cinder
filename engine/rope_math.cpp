@@ -154,6 +154,34 @@ int compute_rope_inv_freq(uint32_t rotary_dim, float rope_theta, const RopeScali
 		}
 		return 0;
 	}
+	case RopeScalingType::Proportional: {
+		const double f = static_cast<double>(scaling.factor);
+		if (!scaling.rope_freqs_factors.empty()) {
+			if (scaling.rope_freqs_factors.size() != half)
+				return -EINVAL;
+			for (uint32_t i = 0u; i < half; i++) {
+				const float rf = scaling.rope_freqs_factors[i];
+				if (std::isfinite(rf) && rf > 0.0f && rf < 1e20f)
+					inv_freq_out[i] = static_cast<float>(
+						base[i] / (f * static_cast<double>(rf)));
+				else
+					inv_freq_out[i] = 0.0f;
+			}
+		} else {
+			if (!std::isfinite(scaling.partial_rotary_factor) ||
+			    !(scaling.partial_rotary_factor > 0.0f) ||
+			    scaling.partial_rotary_factor > 1.0f)
+				return -EINVAL;
+			const uint32_t rope_angles = static_cast<uint32_t>(std::floor(
+				static_cast<double>(scaling.partial_rotary_factor) * dim_d / 2.0));
+			for (uint32_t i = 0u; i < half; i++) {
+				inv_freq_out[i] =
+					(i < rope_angles) ? static_cast<float>(base[i] / f) : 0.0f;
+			}
+		}
+		mscale_out = (scaling.attention_factor > 0.0f) ? scaling.attention_factor : 1.0f;
+		return 0;
+	}
 	case RopeScalingType::LongRope: {
 		if (scaling.orig_ctx == 0u)
 			return -EINVAL;

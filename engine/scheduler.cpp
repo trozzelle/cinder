@@ -201,11 +201,47 @@ Digest32 compute_store_fingerprint(const ModelStore &store,
 		                       (cfg->swa_is_chunked ? (1u << 22) : 0u) |
 		                       (cfg->qk_norm_weightless ? (1u << 23) : 0u) |
 		                       (cfg->attn_temp_nope_only ? (1u << 24) : 0u) |
-		                       (cfg->moe_scale_input ? (1u << 25) : 0u);
+		                       (cfg->moe_scale_input ? (1u << 25) : 0u) |
+		                       (cfg->has_v_norm_weightless ? (1u << 26) : 0u) |
+		                       (cfg->attention_k_eq_v ? (1u << 27) : 0u) |
+		                       (cfg->has_layer_scalar ? (1u << 28) : 0u) |
+		                       (cfg->moe_parallel_dense ? (1u << 29) : 0u) |
+		                       (cfg->moe_router_rms_scale ? (1u << 30) : 0u);
 		append_val(buf, flags);
 		append_val(buf, cfg->attn_temp_scale);
 		append_val(buf, cfg->attn_temp_floor_scale);
 		append_val(buf, cfg->attn_temp_pos_offset);
+		const uint8_t mfa = static_cast<uint8_t>(cfg->moe_ffn_act);
+		append_val(buf, mfa);
+		append_val(buf, cfg->gemma4_ple_dim);
+		append_val(buf, cfg->gemma4_ple_vocab_size);
+		append_val(buf, cfg->rope_scaling.partial_rotary_factor);
+		const uint32_t nrff =
+			static_cast<uint32_t>(cfg->rope_scaling.rope_freqs_factors.size());
+		append_val(buf, nrff);
+		if (!cfg->rope_scaling.rope_freqs_factors.empty())
+			append_pod(buf, cfg->rope_scaling.rope_freqs_factors.data(),
+			           cfg->rope_scaling.rope_freqs_factors.size() * sizeof(float));
+		const uint32_t nlhd = static_cast<uint32_t>(cfg->layer_head_dims.size());
+		append_val(buf, nlhd);
+		if (!cfg->layer_head_dims.empty())
+			append_pod(buf, cfg->layer_head_dims.data(),
+			           cfg->layer_head_dims.size() * sizeof(uint32_t));
+		const uint32_t nlkvh = static_cast<uint32_t>(cfg->layer_n_kv_heads.size());
+		append_val(buf, nlkvh);
+		if (!cfg->layer_n_kv_heads.empty())
+			append_pod(buf, cfg->layer_n_kv_heads.data(),
+			           cfg->layer_n_kv_heads.size() * sizeof(uint32_t));
+		const uint32_t nldff = static_cast<uint32_t>(cfg->layer_d_ff.size());
+		append_val(buf, nldff);
+		if (!cfg->layer_d_ff.empty())
+			append_pod(buf, cfg->layer_d_ff.data(),
+			           cfg->layer_d_ff.size() * sizeof(uint32_t));
+		const uint32_t nlkvs = static_cast<uint32_t>(cfg->layer_kv_source.size());
+		append_val(buf, nlkvs);
+		if (!cfg->layer_kv_source.empty())
+			append_pod(buf, cfg->layer_kv_source.data(),
+			           cfg->layer_kv_source.size() * sizeof(int32_t));
 		const uint32_t nur = static_cast<uint32_t>(cfg->layer_use_rope.size());
 		append_val(buf, nur);
 		if (!cfg->layer_use_rope.empty())
@@ -662,12 +698,39 @@ uint32_t kv_cache_row_elems(const ModelConfig &cfg)
  * Bytes one cached token occupies in one attention layer's paged pool: the K and V rows of every KV head or,
  * for MLA, the single compressed latent row. An MLA pool has no V plane, so the V cache type never counts.
  */
+uint64_t kv_pool_token_bytes_for_layer(const ModelConfig &cfg, uint32_t layer,
+                                       const EngineOptions &opts)
+{
+	if (cfg.uses_mla())
+		return kv_row_bytes(opts.kv_type_k, kv_cache_row_elems(cfg));
+	if (!cfg.layer_owns_kv(layer))
+		return 0u;
+	const uint32_t nkvh = cfg.n_kv_heads_for_layer(layer);
+	const uint32_t hd = cfg.head_dim_for_layer(layer);
+	return static_cast<uint64_t>(nkvh) *
+	       (kv_row_bytes(opts.kv_type_k, hd) + kv_row_bytes(opts.kv_type_v, hd));
+}
+
 uint64_t kv_pool_token_bytes(const ModelConfig &cfg, const EngineOptions &opts)
 {
 	if (cfg.uses_mla())
 		return kv_row_bytes(opts.kv_type_k, kv_cache_row_elems(cfg));
-	return static_cast<uint64_t>(cfg.n_kv_heads) *
-	       (kv_row_bytes(opts.kv_type_k, cfg.head_dim) + kv_row_bytes(opts.kv_type_v, cfg.head_dim));
+	uint64_t worst = 0u;
+	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+		if (layer_kind_has_kv(cfg.layer_kind(l)) && cfg.layer_owns_kv(l) &&
+		    !cfg.is_swa_layer(l))
+			worst = std::max(worst, kv_pool_token_bytes_for_layer(cfg, l, opts));
+	}
+	if (worst > 0u)
+		return worst;
+	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+		if (layer_kind_has_kv(cfg.layer_kind(l)) && cfg.layer_owns_kv(l))
+			worst = std::max(worst, kv_pool_token_bytes_for_layer(cfg, l, opts));
+	}
+	if (worst > 0u)
+		return worst;
+	return static_cast<uint64_t>(cfg.n_kv_heads) * (kv_row_bytes(opts.kv_type_k, cfg.head_dim) +
+	                                                kv_row_bytes(opts.kv_type_v, cfg.head_dim));
 }
 
 /* The requested K / V cache types can store the model's cached rows (MLA caches K only). */
@@ -675,8 +738,18 @@ bool kv_types_fit_model(const ModelConfig &cfg, const EngineOptions &opts)
 {
 	if (cfg.uses_mla())
 		return kv_type_valid_for_head_dim(opts.kv_type_k, kv_cache_row_elems(cfg));
-	return kv_type_valid_for_head_dim(opts.kv_type_k, cfg.head_dim) &&
-	       kv_type_valid_for_head_dim(opts.kv_type_v, cfg.head_dim);
+	if (!kv_type_valid_for_head_dim(opts.kv_type_k, cfg.head_dim) ||
+	    !kv_type_valid_for_head_dim(opts.kv_type_v, cfg.head_dim))
+		return false;
+	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+		if (!cfg.layer_owns_kv(l))
+			continue;
+		const uint32_t hd = cfg.head_dim_for_layer(l);
+		if (!kv_type_valid_for_head_dim(opts.kv_type_k, hd) ||
+		    !kv_type_valid_for_head_dim(opts.kv_type_v, hd))
+			return false;
+	}
+	return true;
 }
 
 bool model_has_recurrent_delta_s(const ModelConfig &cfg)
@@ -759,15 +832,27 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 
 	const LayerKind kind = cfg.layer_kind(layer);
 	if (layer_kind_has_kv(kind)) {
-		if (include_paged_kv) {
-			/* Paged + quantized K + V block pool (MLA: one compressed latent row per token, K plane only) */
-			uint64_t num_blocks = KvBlockPool::default_pool_blocks(
-				static_cast<uint32_t>(slots), ctx_len, opts.kv_pool_tokens);
-			if (num_blocks == 0u) {
-				const uint64_t per_slot_blks = KvBlockPool::blocks_for_tokens(ctx_len);
-				num_blocks = std::max<uint64_t>(1ull, slots * per_slot_blks);
+		if (cfg.layer_owns_kv(layer)) {
+			/* Fixed bounded SWA ring is always resident; paged global KV pool is gated on include_paged_kv. */
+			const uint64_t tok_b = kv_pool_token_bytes_for_layer(cfg, layer, opts);
+			const uint32_t sw = cfg.layer_sliding_window(layer);
+			if (sw > 0u) {
+				const uint64_t rblks = KvBlockPool::swa_ring_blocks_for(
+					sw, ctx_len,
+					(opts.prefill_chunk > 0u) ? opts.prefill_chunk : 512u);
+				bytes +=
+					slots * rblks * static_cast<uint64_t>(kKvBlockSize) * tok_b;
+			} else if (include_paged_kv) {
+				uint64_t num_blocks = KvBlockPool::default_pool_blocks(
+					static_cast<uint32_t>(slots), ctx_len, opts.kv_pool_tokens);
+				if (num_blocks == 0u) {
+					const uint64_t per_slot_blks =
+						KvBlockPool::blocks_for_tokens(ctx_len);
+					num_blocks =
+						std::max<uint64_t>(1ull, slots * per_slot_blks);
+				}
+				bytes += num_blocks * static_cast<uint64_t>(kKvBlockSize) * tok_b;
 			}
-			bytes += num_blocks * static_cast<uint64_t>(kKvBlockSize) * kv_pool_token_bytes(cfg, opts);
 		}
 		const uint32_t kpool = cfg.qsa_compress_ratio(layer);
 		if (kpool > 0u && cfg.indexer_head_dim > 0u) {
@@ -950,9 +1035,9 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 			bytes += (cap * (2ull * id + ih) + kGlm5SparseItems * (ih * id + max_blk)) * sizeof(float);
 			bytes += kGlm5SparseItems * (keep + 1ull) * sizeof(uint32_t);
 		}
-		/* Dense FFN scratch: dense models plus any dense layers of an MoE model (leading or interleaved). */
-		if (cfg.has_any_dense_ffn_layer() && cfg.d_ff > 0u)
-			bytes += 2ull * cap * cfg.d_ff * sizeof(float);
+		/* Dense FFN scratch: dense models plus any dense layers of an MoE model (leading, interleaved, or parallel). */
+		if (cfg.has_any_dense_ffn_layer() && cfg.max_d_ff() > 0u)
+			bytes += 2ull * cap * cfg.max_d_ff() * sizeof(float);
 		if (cfg.has_mhc()) {
 			if (cfg.is_glm5()) {
 				const uint64_t hc = cfg.hc_mult;
@@ -1046,7 +1131,8 @@ uint64_t count_paged_kv_layers(const ModelConfig &cfg, uint32_t layer_start, uin
 			/* Every visit of a table-addressed layer holds a K / V array over the pool's blocks. */
 			if (!inkling2_layer_uses_ring(cfg.inkling2, l))
 				n += inkling2_layer_visits(cfg.inkling2, l);
-		} else if (layer_kind_has_kv(cfg.layer_kind(l))) {
+		} else if (layer_kind_has_kv(cfg.layer_kind(l)) && cfg.layer_owns_kv(l) &&
+		           !cfg.is_swa_layer(l)) {
 			n++;
 		}
 	}
@@ -1328,12 +1414,38 @@ uint32_t clamp_kv_pool_to_buffer_limit(const ModelConfig &cfg,
 {
 	if (max_buffer_bytes == 0u)
 		return pool_tokens;
-	const uint64_t k_bytes = cfg.uses_mla() ? kv_row_bytes(opts.kv_type_k, kv_cache_row_elems(cfg))
-						: static_cast<uint64_t>(cfg.n_kv_heads) *
-							  kv_row_bytes(opts.kv_type_k, cfg.head_dim);
-	const uint64_t v_bytes = cfg.uses_mla() ? 0u
-						: static_cast<uint64_t>(cfg.n_kv_heads) *
-							  kv_row_bytes(opts.kv_type_v, cfg.head_dim);
+	uint64_t k_bytes =
+		cfg.uses_mla() ? kv_row_bytes(opts.kv_type_k, kv_cache_row_elems(cfg)) : 0u;
+	uint64_t v_bytes = 0u;
+	if (!cfg.uses_mla()) {
+		for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+			if (!layer_kind_has_kv(cfg.layer_kind(l)) || !cfg.layer_owns_kv(l) ||
+			    cfg.is_swa_layer(l))
+				continue;
+			const uint64_t nkvh = cfg.n_kv_heads_for_layer(l);
+			const uint32_t hd = cfg.head_dim_for_layer(l);
+			k_bytes = std::max(k_bytes, nkvh * kv_row_bytes(opts.kv_type_k, hd));
+			v_bytes = std::max(v_bytes, nkvh * kv_row_bytes(opts.kv_type_v, hd));
+		}
+		if (k_bytes == 0u && v_bytes == 0u) {
+			for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+				if (!layer_kind_has_kv(cfg.layer_kind(l)) || !cfg.layer_owns_kv(l))
+					continue;
+				const uint64_t nkvh = cfg.n_kv_heads_for_layer(l);
+				const uint32_t hd = cfg.head_dim_for_layer(l);
+				k_bytes =
+					std::max(k_bytes, nkvh * kv_row_bytes(opts.kv_type_k, hd));
+				v_bytes =
+					std::max(v_bytes, nkvh * kv_row_bytes(opts.kv_type_v, hd));
+			}
+		}
+		if (k_bytes == 0u && v_bytes == 0u) {
+			k_bytes = static_cast<uint64_t>(cfg.n_kv_heads) *
+			          kv_row_bytes(opts.kv_type_k, cfg.head_dim);
+			v_bytes = static_cast<uint64_t>(cfg.n_kv_heads) *
+			          kv_row_bytes(opts.kv_type_v, cfg.head_dim);
+		}
+	}
 	const uint64_t per_token = std::max<uint64_t>(1u, std::max(k_bytes, v_bytes));
 	const uint64_t blocks = std::max<uint64_t>(1u, max_buffer_bytes / (per_token * kKvBlockSize));
 	const uint64_t cap = blocks * kKvBlockSize;
@@ -1583,10 +1695,14 @@ uint32_t resolve_split_layer(const ModelStore &store,
 		return best;
 	};
 
+	const uint32_t kv_split_cap =
+		cfg.has_kv_sharing() ? std::min(cfg.n_layers - 1u, cfg.first_kv_producer_layer())
+				     : (cfg.n_layers - 1u);
 	const bool first_is_hip  = (opts.first_gpu == GpuChoice::Hip);
 	const bool second_is_hip = (opts.second_gpu == GpuChoice::Hip);
 	if (first_is_hip == second_is_hip) {
-		const uint32_t half = std::max<uint32_t>(1u, cfg.n_layers / 2u);
+		const uint32_t half =
+			std::min(kv_split_cap, std::max<uint32_t>(1u, cfg.n_layers / 2u));
 		if (cfg.is_inkling2()) {
 			const uint32_t clean = pick_clean_inkling2_split(half, [](uint32_t) { return true; });
 			if (clean > 0u)
@@ -1599,7 +1715,7 @@ uint32_t resolve_split_layer(const ModelStore &store,
 	const uint32_t n_slots    = effective_batch_slots(opts);
 	const uint32_t hist_slots = (opts.mode == ExecMode::Speculative)
 				    ? spec_max_verify_rows(opts) : 0u;
-	const uint32_t max_split  = cfg.n_layers - 1u;
+	const uint32_t max_split = std::max<uint32_t>(1u, kv_split_cap);
 
 	const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg);
 	std::vector<uint64_t> per_layer_total(cfg.n_layers, 0u);
@@ -2222,7 +2338,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				return -EINVAL;
 			}
 			vstore = mmproj_store.get();
-		} else if (cfg_.arch != ArchKind::Llama4 && store_->has_vision_weights()) {
+		} else if (cfg_.arch != ArchKind::Llama4 && cfg_.arch != ArchKind::Gemma4 &&
+		           store_->has_vision_weights()) {
 			vstore = store_.get();
 		}
 
@@ -2589,6 +2706,18 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 							hip_total_vram_bytes(opts_.second_gpu, secondary_.get())));
 
 		resolved_split_layer_ = resolve_split_layer(*store_, cfg_, opts_);
+		if (cfg_.has_kv_sharing()) {
+			const uint32_t first_prod = cfg_.first_kv_producer_layer();
+			if (resolved_split_layer_ == 0u || resolved_split_layer_ > first_prod) {
+				set_err(err, "layer-split split_layer (" +
+				                     std::to_string(resolved_split_layer_) +
+				                     ") crosses KV-sharing producer boundary (must "
+				                     "be <= " +
+				                     std::to_string(first_prod) + ")");
+				shutdown();
+				return -EINVAL;
+			}
+		}
 		inkling2_segments_.clear();
 		if (cfg_.is_inkling2()) {
 			rc = inkling2_plan_layer_split_segments(cfg_, resolved_split_layer_, inkling2_segments_);
