@@ -1098,11 +1098,9 @@ void test_moe_kernels_parity(id<MTLDevice> dev,
 	std::printf("[PASS] fp8_metal_moe_kernels_parity (gate_up=%.3e, down=%.3e)\n", worst_gu, worst_dn);
 }
 
-void test_fp8_e8m0_metal_parity(id<MTLDevice> dev,
-				id<MTLCommandQueue> queue,
-				const MetalQuantRegistry &reg,
-				const MetalQuantRegistry &reg_no_mpp,
-				bool have_mpp)
+void test_fp8_e8m0_metal_parity(id<MTLDevice> dev, id<MTLCommandQueue> queue,
+                                const MetalQuantRegistry &reg, const MetalQuantRegistry &reg_no_mpp,
+                                bool have_mpp)
 {
 	std::mt19937 rng(6006u);
 	std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
@@ -1110,18 +1108,18 @@ void test_fp8_e8m0_metal_parity(id<MTLDevice> dev,
 	/* 1. Validation for PlaneDtype::E8M0 Tiled2D(1, 32) */
 	{
 		WeightBundle wb{};
-		wb.format              = WeightFormat::Fp8Block2D;
-		wb.ggml_type           = GgmlType::Unknown;
-		wb.n_planes            = 2u;
-		wb.bits                = 8u;
-		wb.group_size          = 32u;
-		wb.planes[0].dtype     = PlaneDtype::F8E4M3;
-		wb.planes[0].layout    = PlaneLayout::RowMajor;
+		wb.format = WeightFormat::Fp8Block2D;
+		wb.ggml_type = GgmlType::Unknown;
+		wb.n_planes = 2u;
+		wb.bits = 8u;
+		wb.group_size = 32u;
+		wb.planes[0].dtype = PlaneDtype::F8E4M3;
+		wb.planes[0].layout = PlaneLayout::RowMajor;
 		wb.planes[0].row_bytes = 192u;
-		wb.planes[1].dtype     = PlaneDtype::E8M0;
-		wb.planes[1].layout    = PlaneLayout::Tiled2D;
-		wb.planes[1].tile_r    = 1u;
-		wb.planes[1].tile_k    = 32u;
+		wb.planes[1].dtype = PlaneDtype::E8M0;
+		wb.planes[1].layout = PlaneLayout::Tiled2D;
+		wb.planes[1].tile_r = 1u;
+		wb.planes[1].tile_k = 32u;
 		wb.planes[1].row_bytes = 6u; /* 192 / 32 * 1B */
 		CHECK(reg.validate_bundle(wb, 192u, 131u, false) == 0,
 		      "valid E8M0 Tiled2D(1,32) matrix bundle");
@@ -1145,22 +1143,29 @@ void test_fp8_e8m0_metal_parity(id<MTLDevice> dev,
 		MetalWeight mw = hm.upload(dev);
 		CHECK(reg.supports_weight(mw), "E8M0 embed FP8 weight supported");
 
-		const std::vector<int32_t> toks = {0, 1, 32, 72, -1, -9, static_cast<int32_t>(V), static_cast<int32_t>(V + 5u)};
+		const std::vector<int32_t> toks = {0,
+		                                   1,
+		                                   32,
+		                                   72,
+		                                   -1,
+		                                   -9,
+		                                   static_cast<int32_t>(V),
+		                                   static_cast<int32_t>(V + 5u)};
 		const uint32_t n_tok = static_cast<uint32_t>(toks.size());
 		id<MTLBuffer> tok_buf = [dev newBufferWithBytes:toks.data()
 							 length:toks.size() * sizeof(int32_t)
 							options:MTLResourceStorageModeShared];
-		id<MTLBuffer> out_buf = [dev newBufferWithLength:static_cast<size_t>(n_tok) * D * sizeof(float)
-							 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> out_buf =
+			[dev newBufferWithLength:static_cast<size_t>(n_tok) * D * sizeof(float)
+					 options:MTLResourceStorageModeShared];
 
 		for (int use_buf = 0; use_buf < 2; use_buf++) {
-			std::memset([out_buf contents], 0x55, static_cast<size_t>(n_tok) * D * sizeof(float));
+			std::memset([out_buf contents], 0x55,
+			            static_cast<size_t>(n_tok) * D * sizeof(float));
 			id<MTLCommandBuffer> cb = [queue commandBuffer];
 			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-			int rc = reg.encode_embed(enc, mw,
-						  use_buf ? nullptr : toks.data(),
-						  use_buf ? tok_buf : nil,
-						  out_buf, n_tok, D);
+			int rc = reg.encode_embed(enc, mw, use_buf ? nullptr : toks.data(),
+			                          use_buf ? tok_buf : nil, out_buf, n_tok, D);
 			[enc endEncoding];
 			[cb commit];
 			[cb waitUntilCompleted];
@@ -1173,12 +1178,15 @@ void test_fp8_e8m0_metal_parity(id<MTLDevice> dev,
 				if (toks[t] < 0 || static_cast<uint32_t>(toks[t]) >= V) {
 					std::fill(ref.begin(), ref.end(), 0.0f);
 				} else {
-					dequant_weight_row(hm.tv.bundle, static_cast<uint64_t>(toks[t]), D, ref.data());
+					dequant_weight_row(hm.tv.bundle,
+					                   static_cast<uint64_t>(toks[t]), D,
+					                   ref.data());
 				}
 				for (uint32_t c = 0u; c < D; c++) {
 					const float diff = std::fabs(got[t * D + c] - ref[c]);
 					worst_emb = std::max(worst_emb, diff);
-					CHECK(diff < 1e-6f, "embed_lookup_fp8 E8M0 parity mismatch");
+					CHECK(diff < 1e-6f,
+					      "embed_lookup_fp8 E8M0 parity mismatch");
 				}
 			}
 		}
@@ -1198,9 +1206,11 @@ void test_fp8_e8m0_metal_parity(id<MTLDevice> dev,
 		CHECK(reg.supports_weight(mw), "E8M0 matmul FP8 weight supported");
 
 		std::vector<float> x_host(static_cast<size_t>(max_tok + pad_tok) * K);
-		for (float &v : x_host) v = xdist(rng);
+		for (float &v : x_host)
+			v = xdist(rng);
 		std::vector<float> bias_host(R);
-		for (float &v : bias_host) v = xdist(rng);
+		for (float &v : bias_host)
+			v = xdist(rng);
 
 		id<MTLBuffer> x_buf = [dev newBufferWithBytes:x_host.data()
 						       length:x_host.size() * sizeof(float)
@@ -1208,20 +1218,22 @@ void test_fp8_e8m0_metal_parity(id<MTLDevice> dev,
 		id<MTLBuffer> b_buf = [dev newBufferWithBytes:bias_host.data()
 						       length:bias_host.size() * sizeof(float)
 						      options:MTLResourceStorageModeShared];
-		id<MTLBuffer> dummy_buf = [dev newBufferWithLength:64u options:MTLResourceStorageModeShared];
-		id<MTLBuffer> y_buf = [dev newBufferWithLength:static_cast<size_t>(max_tok) * R * sizeof(float)
-						       options:MTLResourceStorageModeShared];
+		id<MTLBuffer> dummy_buf = [dev newBufferWithLength:64u
+							   options:MTLResourceStorageModeShared];
+		id<MTLBuffer> y_buf =
+			[dev newBufferWithLength:static_cast<size_t>(max_tok) * R * sizeof(float)
+					 options:MTLResourceStorageModeShared];
 
 		struct MatCase {
-			uint32_t   T;
+			uint32_t T;
 			MatmulPath path;
-			bool       mc;
+			bool mc;
 			const char *label;
 		};
 		std::vector<MatCase> cases = {
-			{1u,  MatmulPath::Scalar, false, "gemv_T1"},
-			{4u,  MatmulPath::Scalar, false, "gemm_T4"},
-			{32u, MatmulPath::Wmma,   true,  "mma_T32"},
+			{1u, MatmulPath::Scalar, false, "gemv_T1"},
+			{4u, MatmulPath::Scalar, false, "gemm_T4"},
+			{32u, MatmulPath::Wmma, true, "mma_T32"},
 		};
 		if (have_mpp) {
 			cases.push_back({32u, MatmulPath::Mpp, true, "mpp_T32"});
@@ -1229,7 +1241,8 @@ void test_fp8_e8m0_metal_parity(id<MTLDevice> dev,
 		} else {
 			id<MTLCommandBuffer> cb = [queue commandBuffer];
 			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-			int rc_mpp = reg_no_mpp.encode_matmul(enc, x_buf, 0u, 32u, mw, nil, dummy_buf, y_buf, MatmulPath::Mpp);
+			int rc_mpp = reg_no_mpp.encode_matmul(enc, x_buf, 0u, 32u, mw, nil,
+			                                      dummy_buf, y_buf, MatmulPath::Mpp);
 			[enc endEncoding];
 			[cb commit];
 			[cb waitUntilCompleted];
@@ -1239,12 +1252,14 @@ void test_fp8_e8m0_metal_parity(id<MTLDevice> dev,
 		for (const MatCase &mc : cases) {
 			for (int with_bias = 0; with_bias < 2; with_bias++) {
 				const uint32_t x_tok_off = with_bias ? 1u : 0u;
-				const size_t x_byte_off = static_cast<size_t>(x_tok_off) * K * sizeof(float);
+				const size_t x_byte_off =
+					static_cast<size_t>(x_tok_off) * K * sizeof(float);
 
 				id<MTLCommandBuffer> cb = [queue commandBuffer];
 				id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 				int rc = reg.encode_matmul(enc, x_buf, x_byte_off, mc.T, mw,
-							   with_bias ? b_buf : nil, dummy_buf, y_buf, mc.path);
+				                           with_bias ? b_buf : nil, dummy_buf,
+				                           y_buf, mc.path);
 				[enc endEncoding];
 				[cb commit];
 				[cb waitUntilCompleted];
@@ -1254,32 +1269,42 @@ void test_fp8_e8m0_metal_parity(id<MTLDevice> dev,
 				const float *got = static_cast<const float *>([y_buf contents]);
 				double num = 0.0, den = 0.0;
 				for (uint32_t t = 0u; t < mc.T; t++) {
-					const float *xt = x_host.data() + static_cast<size_t>(x_tok_off + t) * K;
+					const float *xt = x_host.data() +
+					                  static_cast<size_t>(x_tok_off + t) * K;
 					for (uint32_t r = 0u; r < R; r++) {
-						double ref = static_cast<double>(dot_weight_row(hm.tv.bundle, r, xt, K));
+						double ref = static_cast<double>(
+							dot_weight_row(hm.tv.bundle, r, xt, K));
 						if (with_bias)
 							ref += static_cast<double>(bias_host[r]);
-						const double g = static_cast<double>(got[t * R + r]);
-						CHECK(std::isfinite(g), "E8M0 matmul output finite");
+						const double g =
+							static_cast<double>(got[t * R + r]);
+						CHECK(std::isfinite(g),
+						      "E8M0 matmul output finite");
 						const double d = std::fabs(g - ref);
 						if (mc.mc) {
 							if (d > 2e-2 + 1e-2 * std::fabs(ref)) {
 								std::fprintf(stderr,
-									     "  E8M0 %s bias=%d t=%u r=%u got=%.6f ref=%.6f diff=%.6f\n",
-									     mc.label, with_bias, t, r, g, ref, d);
+								             "  E8M0 %s bias=%d "
+								             "t=%u r=%u got=%.6f "
+								             "ref=%.6f diff=%.6f\n",
+								             mc.label, with_bias, t,
+								             r, g, ref, d);
 							}
 							CHECK(d <= 2e-2 + 1e-2 * std::fabs(ref),
-							      "E8M0 matrix-core elementwise tolerance");
+							      "E8M0 matrix-core elementwise "
+							      "tolerance");
 							num += d * d;
 							den += ref * ref;
 						} else {
 							worst_scalar = std::max(worst_scalar, d);
-							CHECK(d < 1e-4, "E8M0 scalar matmul parity mismatch");
+							CHECK(d < 1e-4,
+							      "E8M0 scalar matmul parity mismatch");
 						}
 					}
 				}
 				if (mc.mc) {
-					const double rel = (den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
+					const double rel =
+						(den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
 					worst_mc_rel = std::max(worst_mc_rel, rel);
 					CHECK(rel <= 2e-3, "E8M0 matrix-core rel_l2 tolerance");
 				}
@@ -1299,50 +1324,61 @@ void test_fp8_e8m0_metal_parity(id<MTLDevice> dev,
 		const uint32_t K = 160u, DFF = 70u, E = 4u, exp_start = 1u, exp_end = 3u;
 		const uint32_t n_tokens = 3u, top_k = 2u;
 		const std::vector<int32_t> expert_ids = {0, 1, 2, 1, 0, 3};
-		const std::vector<float>   expert_wts = {0.6f, 0.4f, 0.7f, 0.3f, 0.5f, 0.5f};
+		const std::vector<float> expert_wts = {0.6f, 0.4f, 0.7f, 0.3f, 0.5f, 0.5f};
 
 		std::vector<float> x_host(n_tokens * K);
-		for (float &v : x_host) v = xdist(rng);
+		for (float &v : x_host)
+			v = xdist(rng);
 
-		id<MTLBuffer> x_buf = [dev newBufferWithBytes:x_host.data() length:x_host.size() * sizeof(float)
+		id<MTLBuffer> x_buf = [dev newBufferWithBytes:x_host.data()
+						       length:x_host.size() * sizeof(float)
 						      options:MTLResourceStorageModeShared];
-		id<MTLBuffer> eid_buf = [dev newBufferWithBytes:expert_ids.data() length:expert_ids.size() * sizeof(int32_t)
+		id<MTLBuffer> eid_buf = [dev newBufferWithBytes:expert_ids.data()
+							 length:expert_ids.size() * sizeof(int32_t)
 							options:MTLResourceStorageModeShared];
-		id<MTLBuffer> ew_buf = [dev newBufferWithBytes:expert_wts.data() length:expert_wts.size() * sizeof(float)
+		id<MTLBuffer> ew_buf = [dev newBufferWithBytes:expert_wts.data()
+							length:expert_wts.size() * sizeof(float)
 						       options:MTLResourceStorageModeShared];
-		id<MTLBuffer> act_buf = [dev newBufferWithLength:static_cast<size_t>(n_tokens) * top_k * DFF * sizeof(float)
+		id<MTLBuffer> act_buf = [dev newBufferWithLength:static_cast<size_t>(n_tokens) *
+								 top_k * DFF * sizeof(float)
 							 options:MTLResourceStorageModeShared];
-		id<MTLBuffer> out_buf = [dev newBufferWithLength:static_cast<size_t>(n_tokens) * K * sizeof(float)
-							 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> out_buf =
+			[dev newBufferWithLength:static_cast<size_t>(n_tokens) * K * sizeof(float)
+					 options:MTLResourceStorageModeShared];
 		auto silu = [](float v) { return v / (1.0f + std::exp(-v)); };
 
 		for (int fused = 0; fused < 2; fused++) {
 			Fp8HostExpert hg, hu, hd;
-			hg.init(K, fused ? (2u * DFF) : DFF, E, PlaneLayout::Tiled2D, PlaneDtype::E8M0, 1u, 32u, false, rng);
+			hg.init(K, fused ? (2u * DFF) : DFF, E, PlaneLayout::Tiled2D,
+			        PlaneDtype::E8M0, 1u, 32u, false, rng);
 			if (!fused)
-				hu.init(K, DFF, E, PlaneLayout::Tiled2D, PlaneDtype::E8M0, 1u, 32u, false, rng);
-			hd.init(DFF, K, E, PlaneLayout::Tiled2D, PlaneDtype::E8M0, 1u, 32u, false, rng);
+				hu.init(K, DFF, E, PlaneLayout::Tiled2D, PlaneDtype::E8M0, 1u, 32u,
+				        false, rng);
+			hd.init(DFF, K, E, PlaneLayout::Tiled2D, PlaneDtype::E8M0, 1u, 32u, false,
+			        rng);
 
 			MetalExpertWeight mg = hg.upload_slice(dev, exp_start, exp_end);
-			MetalExpertWeight mu = fused ? MetalExpertWeight{} : hu.upload_slice(dev, exp_start, exp_end);
+			MetalExpertWeight mu = fused ? MetalExpertWeight{}
+			                             : hu.upload_slice(dev, exp_start, exp_end);
 			MetalExpertWeight md = hd.upload_slice(dev, exp_start, exp_end);
 			CHECK(reg.supports_expert_weight(mg) && reg.supports_expert_weight(md) &&
-			      (fused || reg.supports_expert_weight(mu)),
+			              (fused || reg.supports_expert_weight(mu)),
 			      "E8M0 FP8 experts supported");
 
 			std::memset([act_buf contents], 0, [act_buf length]);
 			std::memset([out_buf contents], 0x55, [out_buf length]);
 			id<MTLCommandBuffer> cb = [queue commandBuffer];
 			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-			int rc1 = reg.encode_moe_gate_up(enc, x_buf, mg, mu, fused != 0,
-							 eid_buf, act_buf, n_tokens, top_k,
-							 K, DFF, exp_start, exp_end);
+			int rc1 = reg.encode_moe_gate_up(enc, x_buf, mg, mu, fused != 0, eid_buf,
+			                                 act_buf, n_tokens, top_k, K, DFF,
+			                                 exp_start, exp_end);
 			int rc2 = reg.encode_moe_down(enc, act_buf, md, eid_buf, ew_buf, out_buf,
-						      n_tokens, top_k, DFF, K, exp_start, exp_end);
+			                              n_tokens, top_k, DFF, K, exp_start, exp_end);
 			[enc endEncoding];
 			[cb commit];
 			[cb waitUntilCompleted];
-			CHECK(rc1 == 0 && rc2 == 0 && [cb status] == MTLCommandBufferStatusCompleted,
+			CHECK(rc1 == 0 && rc2 == 0 &&
+			              [cb status] == MTLCommandBufferStatusCompleted,
 			      "E8M0 FP8 MoE gate_up + down completed");
 
 			const float *got_act = static_cast<const float *>([act_buf contents]);
@@ -1350,18 +1386,23 @@ void test_fp8_e8m0_metal_parity(id<MTLDevice> dev,
 			std::vector<float> ref_act(n_tokens * top_k * DFF, 0.0f);
 			for (uint32_t tk = 0u; tk < n_tokens * top_k; tk++) {
 				const int eid = expert_ids[tk];
-				if (eid < static_cast<int>(exp_start) || eid >= static_cast<int>(exp_end))
+				if (eid < static_cast<int>(exp_start) ||
+				    eid >= static_cast<int>(exp_end))
 					continue;
 				const uint32_t t = tk / top_k;
 				TensorView g2d{}, u2d{};
-				CHECK(slice_weight_expert_2d(hg.tv, static_cast<uint32_t>(eid), 0u, DFF, g2d) == 0 &&
-				      slice_weight_expert_2d(fused ? hg.tv : hu.tv, static_cast<uint32_t>(eid),
-								 fused ? DFF : 0u, DFF, u2d) == 0,
+				CHECK(slice_weight_expert_2d(hg.tv, static_cast<uint32_t>(eid), 0u,
+				                             DFF, g2d) == 0 &&
+				              slice_weight_expert_2d(fused ? hg.tv : hu.tv,
+				                                     static_cast<uint32_t>(eid),
+				                                     fused ? DFF : 0u, DFF,
+				                                     u2d) == 0,
 				      "slice E8M0 gate/up expert");
 				const float *xt = x_host.data() + t * K;
 				for (uint32_t r = 0u; r < DFF; r++) {
-					const float rv = silu(dot_weight_row(g2d.bundle, r, xt, K)) *
-							 dot_weight_row(u2d.bundle, r, xt, K);
+					const float rv =
+						silu(dot_weight_row(g2d.bundle, r, xt, K)) *
+						dot_weight_row(u2d.bundle, r, xt, K);
 					ref_act[tk * DFF + r] = rv;
 					const float diff = std::fabs(got_act[tk * DFF + r] - rv);
 					worst_moe_gu = std::max(worst_moe_gu, diff);
@@ -1374,12 +1415,17 @@ void test_fp8_e8m0_metal_parity(id<MTLDevice> dev,
 					for (uint32_t s = 0u; s < top_k; s++) {
 						const uint32_t tk = t * top_k + s;
 						const int eid = expert_ids[tk];
-						if (eid < static_cast<int>(exp_start) || eid >= static_cast<int>(exp_end))
+						if (eid < static_cast<int>(exp_start) ||
+						    eid >= static_cast<int>(exp_end))
 							continue;
 						TensorView d2d{};
-						CHECK(slice_weight_expert_2d(hd.tv, static_cast<uint32_t>(eid), 0u, K, d2d) == 0,
+						CHECK(slice_weight_expert_2d(
+							      hd.tv, static_cast<uint32_t>(eid), 0u,
+							      K, d2d) == 0,
 						      "slice E8M0 down expert");
-						acc += dot_weight_row(d2d.bundle, r, ref_act.data() + tk * DFF, DFF) *
+						acc += dot_weight_row(d2d.bundle, r,
+						                      ref_act.data() + tk * DFF,
+						                      DFF) *
 						       expert_wts[tk];
 					}
 					const float diff = std::fabs(got_out[t * K + r] - acc);
@@ -1399,9 +1445,10 @@ void test_fp8_e8m0_metal_parity(id<MTLDevice> dev,
 		[out_buf release];
 	}
 
-	std::printf("[PASS] fp8_e8m0_metal_parity (embed=%.3e, scalar=%.3e, mc_rel=%.3e%s, moe_gu=%.3e, moe_dn=%.3e)\n",
-		    worst_emb, worst_scalar, worst_mc_rel, have_mpp ? ", mpp=ok" : "",
-		    worst_moe_gu, worst_moe_dn);
+	std::printf("[PASS] fp8_e8m0_metal_parity (embed=%.3e, scalar=%.3e, mc_rel=%.3e%s, "
+	            "moe_gu=%.3e, moe_dn=%.3e)\n",
+	            worst_emb, worst_scalar, worst_mc_rel, have_mpp ? ", mpp=ok" : "", worst_moe_gu,
+	            worst_moe_dn);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1844,7 +1891,8 @@ int main()
 		test_e2e_metal_vs_cpu_dense();
 		test_e2e_metal_vs_cpu_qwen35_moe();
 
-		if (lib4 != nil) [lib4 release];
+		if (lib4 != nil)
+			[lib4 release];
 		[lib release];
 		[queue release];
 		[dev release];

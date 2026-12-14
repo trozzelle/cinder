@@ -1563,7 +1563,8 @@ static_assert(sizeof(MetalMoeGroupedFp8Params) % 16u == 0u, "MetalMoeGroupedFp8P
 static_assert(sizeof(MetalMoeUngroupParams) % 16u == 0u, "MetalMoeUngroupParams must be 16-byte multiple");
 static_assert(sizeof(MetalExl3MoeParams) % 16u == 0u, "MetalExl3MoeParams must be 16-byte multiple");
 static_assert(sizeof(MetalExl3MoeGroupedParams) % 16u == 0u, "MetalExl3MoeGroupedParams must be 16-byte multiple");
-static_assert(sizeof(MetalFp4EmbedParams) % 16u == 0u, "MetalFp4EmbedParams must be 16-byte multiple");
+static_assert(sizeof(MetalFp4EmbedParams) % 16u == 0u,
+              "MetalFp4EmbedParams must be 16-byte multiple");
 static_assert(sizeof(MetalFp4MatmulParams) % 16u == 0u, "MetalFp4MatmulParams must be 16-byte multiple");
 static_assert(sizeof(MetalFp4MoeParams) % 16u == 0u, "MetalFp4MoeParams must be 16-byte multiple");
 static_assert(sizeof(MetalMoeGroupedFp4Params) % 16u == 0u, "MetalMoeGroupedFp4Params must be 16-byte multiple");

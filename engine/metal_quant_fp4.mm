@@ -120,7 +120,7 @@ void dispatch_grouped(id<MTLComputeCommandEncoder> enc,
 }
 
 struct Fp4MetalState {
-	id<MTLComputePipelineState> pso_embed                = nil;
+	id<MTLComputePipelineState> pso_embed = nil;
 	id<MTLComputePipelineState> pso_gemv                 = nil;
 	id<MTLComputePipelineState> pso_gemm                 = nil;
 	id<MTLComputePipelineState> pso_moe_gu               = nil;
@@ -138,22 +138,26 @@ struct Fp4MetalState {
 struct Fp4PsoSpec {
 	const char *name;
 	bool        metal4;
-	uint32_t    min_threads;
+	uint32_t min_threads;
 	id<MTLComputePipelineState> Fp4MetalState::*slot;
 };
 
 const Fp4PsoSpec kFp4PsoSpecs[] = {
-	{"embed_lookup_fp4",                   false, 256u,                 &Fp4MetalState::pso_embed},
-	{"matmul_fp4_gemv",                    false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_gemv},
-	{"matmul_fp4_gemm",                    false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_gemm},
-	{"moe_gate_up_swiglu_fp4",             false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_moe_gu},
-	{"moe_down_weighted_reduce_fp4",       false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_moe_down},
-	{"matmul_fp4_mma",                     false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_mma},
-	{"moe_grouped_gate_up_swiglu_fp4_mma", false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_moe_grouped_gu_mma},
-	{"moe_grouped_down_fp4_mma",           false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_moe_grouped_down_mma},
-	{"matmul_fp4_mpp",                     true,  METAL_MATMUL_THREADS, &Fp4MetalState::pso_mpp},
-	{"moe_grouped_gate_up_swiglu_fp4_mpp", true,  METAL_MATMUL_THREADS, &Fp4MetalState::pso_moe_grouped_gu_mpp},
-	{"moe_grouped_down_fp4_mpp",           true,  METAL_MATMUL_THREADS, &Fp4MetalState::pso_moe_grouped_down_mpp},
+	{"embed_lookup_fp4", false, 256u, &Fp4MetalState::pso_embed},
+	{"matmul_fp4_gemv", false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_gemv},
+	{"matmul_fp4_gemm", false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_gemm},
+	{"moe_gate_up_swiglu_fp4", false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_moe_gu},
+	{"moe_down_weighted_reduce_fp4", false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_moe_down},
+	{"matmul_fp4_mma", false, METAL_MATMUL_THREADS, &Fp4MetalState::pso_mma},
+	{"moe_grouped_gate_up_swiglu_fp4_mma", false, METAL_MATMUL_THREADS,
+         &Fp4MetalState::pso_moe_grouped_gu_mma},
+	{"moe_grouped_down_fp4_mma", false, METAL_MATMUL_THREADS,
+         &Fp4MetalState::pso_moe_grouped_down_mma},
+	{"matmul_fp4_mpp", true, METAL_MATMUL_THREADS, &Fp4MetalState::pso_mpp},
+	{"moe_grouped_gate_up_swiglu_fp4_mpp", true, METAL_MATMUL_THREADS,
+         &Fp4MetalState::pso_moe_grouped_gu_mpp},
+	{"moe_grouped_down_fp4_mpp", true, METAL_MATMUL_THREADS,
+         &Fp4MetalState::pso_moe_grouped_down_mpp},
 };
 
 void fp4_mtl_release_pipelines(void *raw)
@@ -190,11 +194,13 @@ int fp4_mtl_init_pipelines(void *raw,
 			return -EIO;
 		}
 		if ([pso maxTotalThreadsPerThreadgroup] < spec.min_threads) {
-			std::fprintf(stderr,
-				     "MetalQuantRegistry: PSO '%s' supports only %lu threads per threadgroup (need %u)\n",
-				     spec.name,
-				     static_cast<unsigned long>([pso maxTotalThreadsPerThreadgroup]),
-				     static_cast<unsigned>(spec.min_threads));
+			std::fprintf(
+				stderr,
+				"MetalQuantRegistry: PSO '%s' supports only %lu threads per "
+				"threadgroup (need %u)\n",
+				spec.name,
+				static_cast<unsigned long>([pso maxTotalThreadsPerThreadgroup]),
+				static_cast<unsigned>(spec.min_threads));
 			release_pso(pso);
 			fp4_mtl_release_pipelines(st);
 			return -EIO;
@@ -394,24 +400,17 @@ bool fp4_mtl_supports_expert_weight(const void *raw, const MetalExpertWeight &w)
 /* -------------------------------------------------------------------------- */
 
 /* Zero-copy 2-4 plane FP4 (NVFP4 / MXFP4) embedding lookup. */
-int fp4_mtl_encode_embed(const void *raw,
-			 id<MTLComputeCommandEncoder> enc,
-			 const MetalWeight &emb,
-			 const int32_t *token_ids_inline,
-			 id<MTLBuffer> token_ids_buf,
-			 id<MTLBuffer> out_buf,
-			 uint32_t n_tokens,
-			 uint32_t d_model)
+int fp4_mtl_encode_embed(const void *raw, id<MTLComputeCommandEncoder> enc, const MetalWeight &emb,
+                         const int32_t *token_ids_inline, id<MTLBuffer> token_ids_buf,
+                         id<MTLBuffer> out_buf, uint32_t n_tokens, uint32_t d_model)
 {
 	const auto *st = static_cast<const Fp4MetalState *>(raw);
-	if (!st || st->pso_embed == nil || enc == nil || out_buf == nil ||
-	    n_tokens == 0u || d_model == 0u || d_model != emb.K ||
-	    !fp4_mtl_supports_weight(raw, emb))
+	if (!st || st->pso_embed == nil || enc == nil || out_buf == nil || n_tokens == 0u ||
+	    d_model == 0u || d_model != emb.K || !fp4_mtl_supports_weight(raw, emb))
 		return -EINVAL;
 	if (!token_ids_inline && token_ids_buf == nil)
 		return -EINVAL;
-	if (token_ids_inline &&
-	    static_cast<uint64_t>(n_tokens) * sizeof(int32_t) > 4096u)
+	if (token_ids_inline && static_cast<uint64_t>(n_tokens) * sizeof(int32_t) > 4096u)
 		return -EINVAL;
 
 	Fp4Geom g;
@@ -420,23 +419,22 @@ int fp4_mtl_encode_embed(const void *raw,
 
 	uint64_t out_need = 0u;
 	if (__builtin_mul_overflow(static_cast<uint64_t>(n_tokens),
-				   static_cast<uint64_t>(d_model) * sizeof(float), &out_need) ||
+	                           static_cast<uint64_t>(d_model) * sizeof(float), &out_need) ||
 	    out_need > static_cast<uint64_t>([out_buf length]))
 		return -EINVAL;
-	if (!token_ids_inline &&
-	    static_cast<uint64_t>([token_ids_buf length]) <
-		    static_cast<uint64_t>(n_tokens) * sizeof(int32_t))
+	if (!token_ids_inline && static_cast<uint64_t>([token_ids_buf length]) <
+	                                 static_cast<uint64_t>(n_tokens) * sizeof(int32_t))
 		return -EINVAL;
 
 	MetalFp4EmbedParams p{};
-	p.d_model          = d_model;
-	p.n_tokens         = n_tokens;
-	p.vocab_size       = g.R;
-	p.is_mxfp4         = g.is_mxfp4 ? 1u : 0u;
+	p.d_model = d_model;
+	p.n_tokens = n_tokens;
+	p.vocab_size = g.R;
+	p.is_mxfp4 = g.is_mxfp4 ? 1u : 0u;
 	p.has_global_scale = g.has_global ? 1u : 0u;
-	p.w_row_bytes      = g.w_rb;
-	p.s_row_bytes      = g.s_rb;
-	p.pad0             = 0u;
+	p.w_row_bytes = g.w_rb;
+	p.s_row_bytes = g.s_rb;
+	p.pad0 = 0u;
 
 	id<MTLBuffer> gscale_buf = g.has_global ? emb.bufs[g.global_plane] : st->dummy_one_buf;
 
@@ -446,8 +444,8 @@ int fp4_mtl_encode_embed(const void *raw,
 	[enc setBuffer:gscale_buf offset:0 atIndex:2];
 	if (token_ids_inline) {
 		[enc setBytes:token_ids_inline
-		       length:static_cast<NSUInteger>(n_tokens) * sizeof(int32_t)
-		      atIndex:3];
+			 length:static_cast<NSUInteger>(n_tokens) * sizeof(int32_t)
+			atIndex:3];
 	} else {
 		[enc setBuffer:token_ids_buf offset:0 atIndex:3];
 	}
@@ -456,7 +454,7 @@ int fp4_mtl_encode_embed(const void *raw,
 
 	const uint32_t col_tgs = (d_model + 255u) / 256u;
 	[enc dispatchThreadgroups:MTLSizeMake(col_tgs, n_tokens, 1u)
-	    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+		threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 	return 0;
 }
 
