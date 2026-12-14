@@ -104,10 +104,12 @@ FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp
 	if (m.auto_policy.has_value()) {
 		eff_policy = *m.auto_policy;
 	} else if (m.mode_auto && router_policy == AutoPolicy::HipFirst) {
-		const bool is_aux_role =
-			(m.role == RouterModelRole::Embed || m.role == RouterModelRole::Rerank ||
-			 m.role == RouterModelRole::Stt) ||
-			(m.role == RouterModelRole::Auto && fp.task != ModelTask::Generation);
+		bool is_aux_role =
+			m.role == RouterModelRole::Auto && fp.task != ModelTask::Generation;
+		if (m.role == RouterModelRole::Embed || m.role == RouterModelRole::Rerank)
+			is_aux_role = true;
+		if (m.role == RouterModelRole::Stt)
+			is_aux_role = true;
 		if (is_aux_role)
 			eff_policy = AutoPolicy::MetalFirst;
 	}

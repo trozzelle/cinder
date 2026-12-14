@@ -581,9 +581,9 @@ void test_whisper_server_and_router(const fs::path &ckpt_dir)
 		TranscribeCliOptions topts{};
 		topts.model = "whisper-tiny";
 		topts.format = fmt;
-		const auto r =
-			post_audio(port, "/v1/audio/transcriptions", topts, wav, "test-child-token",
-			           "timestamp_granularities[]", "segment");
+		const char *ep = "/v1/audio/transcriptions";
+		const char *gk = "timestamp_granularities[]";
+		const auto r = post_audio(port, ep, topts, wav, "test-child-token", gk, "segment");
 		CHECK(r.status == 200);
 		CHECK(r.body.find("hello world") != std::string::npos);
 		if (std::strcmp(fmt, "json") == 0) {
@@ -667,9 +667,9 @@ void test_whisper_server_and_router(const fs::path &ckpt_dir)
 		/* Missing file part */
 		const std::string body = "--B\r\nContent-Disposition: form-data; "
 					 "name=\"model\"\r\n\r\nwhisper-tiny\r\n--B--\r\n";
-		const auto r =
-			http_request(port, "POST", "/v1/audio/transcriptions",
-			             "multipart/form-data; boundary=B", body, "test-child-token");
+		const char *ep = "/v1/audio/transcriptions";
+		const char *ct = "multipart/form-data; boundary=B";
+		const auto r = http_request(port, "POST", ep, ct, body, "test-child-token");
 		CHECK(r.status == 400);
 	}
 	{
@@ -1052,7 +1052,8 @@ int start_oneshot_mock_server(bool ipv6, uint16_t &out_port,
 		::close(sfd);
 		if (cfd < 0)
 			return;
-		struct timeval tv{};
+		struct timeval tv;
+		std::memset(&tv, 0, sizeof(tv));
 		tv.tv_sec = 5;
 		(void)::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 		std::string req;

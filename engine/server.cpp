@@ -2696,10 +2696,12 @@ int CinderServer::init_engine_and_scope(std::string *err)
 						hip_avail, hip_total, hip_free, 0u);
 					const FitPlan plan = plan_model_fit(fp, hw, freq);
 					if (!plan.fits) {
-						set_err(err, plan.reason.empty()
-								     ? "Whisper model does not fit "
-								       "available device memory"
-								     : plan.reason);
+						std::string fit_err = plan.reason;
+						if (fit_err.empty()) {
+							fit_err = "Whisper model does not fit ";
+							fit_err += "available device memory";
+						}
+						set_err(err, fit_err);
 						return -ENOMEM;
 					}
 					chosen = static_cast<ExecMode>(plan.chosen_mode);
@@ -2743,9 +2745,10 @@ int CinderServer::init_engine_and_scope(std::string *err)
 					static_cast<int64_t>(wcfg.whisper.max_target_positions);
 				ollama_show->model_info["whisper.embedding_length"] =
 					static_cast<int64_t>(wcfg.whisper.d_model);
+				const uint32_t total_layers =
+					wcfg.whisper.encoder_layers + wcfg.whisper.decoder_layers;
 				ollama_show->model_info["whisper.block_count"] =
-					static_cast<int64_t>(wcfg.whisper.encoder_layers +
-					                     wcfg.whisper.decoder_layers);
+					static_cast<int64_t>(total_layers);
 				ollama_show->model_info["whisper.attention.head_count"] =
 					static_cast<int64_t>(wcfg.whisper.decoder_attention_heads);
 				ollama_show->capabilities.push_back("audio_transcription");
@@ -2978,10 +2981,9 @@ void CinderServer::worker_loop()
 			is_audio ? BatchRuntimeStatus{} : engine_.batch_status();
 		const uint32_t cur_active = bstat.active_slots;
 		const bool engine_idle = !more_work && cur_active == 0u && bstat.pending_slots == 0u;
-		uint32_t free_slots =
-			(!is_audio && bstat.pending_slots == 0u && max_slots > cur_active)
-		                ? (max_slots - cur_active)
-		                : 0u;
+		uint32_t free_slots = 0u;
+		if (!is_audio && bstat.pending_slots == 0u && max_slots > cur_active)
+			free_slots = max_slots - cur_active;
 		{
 			std::unique_lock<std::mutex> lk(queue_mu_);
 			if (!more_work && queue_.empty() && embed_queue_.empty() &&
@@ -3144,10 +3146,10 @@ void CinderServer::worker_loop()
 		                         stop_requested_.load(std::memory_order_acquire)
 		                                 ? "server shutting down"
 		                                 : "request cancelled while queued");
-		fail_pending_audio_jobs(cancelled_audio,
-		                        stop_requested_.load(std::memory_order_acquire)
-						? "server shutting down"
-						: "request cancelled while queued");
+		const char *audio_cancel_msg = "request cancelled while queued";
+		if (stop_requested_.load(std::memory_order_acquire))
+			audio_cancel_msg = "server shutting down";
+		fail_pending_audio_jobs(cancelled_audio, audio_cancel_msg);
 		fail_pending_exclusive_tasks(cancelled_exclusive,
 					     stop_requested_.load(std::memory_order_acquire)
 						     ? "server shutting down"

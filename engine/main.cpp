@@ -635,12 +635,12 @@ int main(int argc, char **argv)
 								hip_avail, hip_total, hip_free, 0u);
 						const FitPlan plan = plan_model_fit(fp, hw, freq);
 						if (!plan.fits) {
-							const std::string reason =
-								plan.reason.empty()
-							                ? "Whisper model does not "
-							                  "fit available device "
-							                  "memory"
-							                : plan.reason;
+							std::string reason = plan.reason;
+							if (reason.empty()) {
+								reason = "Whisper model does not ";
+								reason += "fit available device ";
+								reason += "memory";
+							}
 							std::fprintf(stderr, "Error: %s\n",
 							             reason.c_str());
 							return 1;

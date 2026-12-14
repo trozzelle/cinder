@@ -283,7 +283,8 @@ int read_regular_audio_file(const std::string &path, size_t max_bytes, std::stri
 		err = "failed to open '" + path + "': " + std::strerror(e);
 		return -e;
 	}
-	struct stat st{};
+	struct stat st;
+	std::memset(&st, 0, sizeof(st));
 	if (::fstat(fd, &st) != 0) {
 		const int e = errno;
 		::close(fd);
@@ -507,7 +508,8 @@ int run_remote_transcribe(const TranscribeCliOptions &opts)
 		return 1;
 	}
 
-	struct addrinfo hints{};
+	struct addrinfo hints;
+	std::memset(&hints, 0, sizeof(hints));
 	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
 	struct addrinfo *res = nullptr;
@@ -535,7 +537,8 @@ int run_remote_transcribe(const TranscribeCliOptions &opts)
 	}
 	const int one = 1;
 	(void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-	struct timeval tv{};
+	struct timeval tv;
+	std::memset(&tv, 0, sizeof(tv));
 	tv.tv_sec = 600;
 	(void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	(void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -1073,9 +1076,9 @@ int cmd_transcribe(const InstallPaths &paths, const std::vector<std::string> &ar
 	const std::string models_dir = default_models_dir();
 	bool attempted = false;
 	std::string perr;
-	const bool allow_pull =
-		!opts.no_pull && !(std::getenv("CINDER_NO_AUTO_PULL") &&
-		                   std::strcmp(std::getenv("CINDER_NO_AUTO_PULL"), "1") == 0);
+	const char *no_auto_pull_env = std::getenv("CINDER_NO_AUTO_PULL");
+	const bool env_no_pull = no_auto_pull_env && std::strcmp(no_auto_pull_env, "1") == 0;
+	const bool allow_pull = !opts.no_pull && !env_no_pull;
 	std::string resolved_model = resolve_or_pull_model_arg(paths, opts.model, models_dir,
 	                                                       allow_pull, &attempted, &perr);
 	if (resolved_model.empty()) {
