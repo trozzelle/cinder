@@ -71,12 +71,12 @@ struct ChatContentPart {
 	Kind        kind = Kind::Text;
 	std::string text;
 	size_t      image_index = 0u;
-	size_t      video_index = 0u;
+	size_t video_index = 0u;
 };
 
 /* Per-video expansion descriptor for Tokenizer::expand_multimodal_prompt(). */
 struct VideoPromptSpec {
-	VisionGridGeometry  geom;
+	VisionGridGeometry geom;
 	std::vector<double> slice_timestamps_sec; /* length == geom.grid_t */
 };
 
@@ -213,11 +213,11 @@ public:
 	 * Returns 0 or -EINVAL (placeholder count != geoms.size(), unresolved token ids).
 	 */
 	int expand_multimodal_prompt(const VisionConfig &vcfg,
-				     const std::vector<VisionGridGeometry> &geoms,
-				     const std::vector<int32_t> &raw_ids,
-				     std::vector<int32_t> &out_ids,
-				     std::vector<VisionImageSpan> &out_spans,
-				     std::string *err = nullptr) const;
+	                             const std::vector<VisionGridGeometry> &geoms,
+	                             const std::vector<int32_t> &raw_ids,
+	                             std::vector<int32_t> &out_ids,
+	                             std::vector<VisionImageSpan> &out_spans,
+	                             std::string *err = nullptr) const;
 	/*
 	 * Interleaved image + video expansion. For Qwen3-VL video placeholders, collapses
 	 * `<|vision_start|><|video_pad|><|vision_end|>` into grid_t timestamped blocks
@@ -225,12 +225,13 @@ public:
 	 * VisionImageSpan per temporal slice with slice_offset into the batched VisionOutput.
 	 */
 	int expand_multimodal_prompt(const VisionConfig &vcfg,
-				     const std::vector<VisionGridGeometry> &image_geoms,
-				     const std::vector<VideoPromptSpec> &video_specs,
-				     const std::vector<int32_t> &raw_ids,
-				     std::vector<int32_t> &out_ids,
-				     std::vector<VisionImageSpan> &out_spans,
-				     std::string *err = nullptr) const;
+	                             const std::vector<VisionGridGeometry> &image_geoms,
+	                             const std::vector<VideoPromptSpec> &video_specs,
+	                             const std::vector<int32_t> &raw_ids,
+	                             std::vector<int32_t> &out_ids,
+	                             std::vector<VisionImageSpan> &out_spans,
+	                             std::string *err = nullptr) const;
+
 private:
 	std::vector<std::string>            vocab_;
 	std::vector<float>                  scores_;
