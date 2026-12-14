@@ -1634,6 +1634,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		if (out.arch_name == "gemma3")
 			get_bool(out.arch_name + ".attention.causal", causal);
 		out.arch = causal ? ArchKind::Gemma : ArchKind::Gemma3;
+	} else if (out.arch_name == "phi3") {
+		out.arch = ArchKind::Phi3;
 	} else {
 		set_err(err, "unsupported general.architecture '" + out.arch_name + "'");
 		return -ENOTSUP;
@@ -1844,7 +1846,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	out.rope_neox = (out.arch == ArchKind::Qwen2 || out.arch == ArchKind::Qwen3 ||
 	                 out.arch == ArchKind::Qwen35 || out.arch == ArchKind::Qwen35Moe ||
 	                 out.arch == ArchKind::Qwen4Exp || out.arch == ArchKind::Gemma ||
-	                 out.arch == ArchKind::ModernBert || out.arch == ArchKind::Gemma3);
+	                 out.arch == ArchKind::ModernBert || out.arch == ArchKind::Gemma3 ||
+	                 out.arch == ArchKind::Phi3);
 
 	if (const TensorView *emb = find_tensor("token_embd.weight");
 	    emb && emb->ndims >= 2 &&
@@ -1902,7 +1905,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			first_linear_layer = l;
 		}
 
-		if (find_tensor(blk + "attn_q.bias") != nullptr)
+		if (find_tensor(blk + "attn_q.bias") != nullptr ||
+		    find_tensor(blk + "attn_qkv.bias") != nullptr)
 			out.has_qkv_bias = true;
 		if (find_tensor(blk + "attn_q_norm.weight") != nullptr)
 			out.has_qk_norm = true;
@@ -2360,20 +2364,37 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			}
 		}
 
-		/* Generalized RoPE scaling (Linear / Llama 3 / YaRN) */
+		if (out.arch == ArchKind::Phi3 && out.layer_sliding_windows.empty() &&
+		    out.max_seq_len > 0u && out.sliding_window >= out.max_seq_len) {
+			/* Phi-3.5 / Phi-4-mini ship sentinel sliding_window >= max_seq_len for full attention. */
+			out.sliding_window = 0u;
+		}
+
+		/* Generalized RoPE scaling (Linear / Llama 3 / YaRN / LongRoPE) */
 		std::string rs_type;
-		if (get_string(p + "rope.scaling.type", rs_type) && !rs_type.empty() &&
-		    rs_type != "none") {
-			if (rs_type == "linear") {
-				out.rope_scaling.type = RopeScalingType::Linear;
-			} else if (rs_type == "yarn") {
-				out.rope_scaling.type = RopeScalingType::Yarn;
-			} else if (rs_type == "llama3") {
-				out.rope_scaling.type = RopeScalingType::Llama3;
+		const bool has_rs_type = get_string(p + "rope.scaling.type", rs_type) &&
+		                         !rs_type.empty() && rs_type != "none";
+		const TensorView *tv_rf_short = find_tensor("rope_factors_short.weight");
+		const TensorView *tv_rf_long = find_tensor("rope_factors_long.weight");
+		const bool has_rope_factor_tensors =
+			(tv_rf_short != nullptr || tv_rf_long != nullptr);
+		if (has_rs_type || has_rope_factor_tensors) {
+			if (has_rs_type) {
+				if (rs_type == "linear") {
+					out.rope_scaling.type = RopeScalingType::Linear;
+				} else if (rs_type == "yarn") {
+					out.rope_scaling.type = RopeScalingType::Yarn;
+				} else if (rs_type == "llama3") {
+					out.rope_scaling.type = RopeScalingType::Llama3;
+				} else if (rs_type == "longrope" || rs_type == "su") {
+					out.rope_scaling.type = RopeScalingType::LongRope;
+				} else {
+					set_err(err, "unsupported '" + p + "rope.scaling.type' '" +
+					                     rs_type + "'");
+					return -ENOTSUP;
+				}
 			} else {
-				set_err(err, "unsupported '" + p + "rope.scaling.type' '" +
-				                     rs_type + "'");
-				return -ENOTSUP;
+				out.rope_scaling.type = RopeScalingType::LongRope;
 			}
 			get_f32(p + "rope.scaling.factor", out.rope_scaling.factor);
 			get_u32(p + "rope.scaling.original_context_length",
@@ -2384,11 +2405,69 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			if (get_f32(p + "rope.scaling.yarn_log_multiplier", yarn_log_mul) &&
 			    yarn_log_mul > 0.0f)
 				out.rope_scaling.mscale_all_dim = yarn_log_mul;
-			get_f32(p + "rope.scaling.attn_factor", out.rope_scaling.attention_factor);
+			if (!get_f32(p + "rope.scaling.attn_factor",
+			             out.rope_scaling.attention_factor)) {
+				get_f32(p + "rope.scaling.attention_factor",
+				        out.rope_scaling.attention_factor);
+			}
 			get_f32(p + "rope.scaling.low_freq_factor",
 			        out.rope_scaling.low_freq_factor);
 			get_f32(p + "rope.scaling.high_freq_factor",
 			        out.rope_scaling.high_freq_factor);
+
+			if (out.rope_scaling.type == RopeScalingType::LongRope) {
+				out.rope_scaling.longrope_max_pos = out.max_seq_len;
+				if (out.rope_scaling.orig_ctx == 0u)
+					out.rope_scaling.orig_ctx = out.max_seq_len;
+				auto load_rf_vec = [&](const TensorView *tv,
+				                       std::vector<float> &dst) -> int {
+					if (!tv)
+						return 0;
+					if (tv->ndims == 0u || tv->nelements() == 0u ||
+					    tv->nelements() > 65536u) {
+						set_err(err, "invalid rope_factors tensor shape: " +
+						                     tv->name);
+						return -EINVAL;
+					}
+					std::vector<uint8_t> scratch;
+					const uint8_t *ptr = nullptr;
+					size_t nbytes = 0u;
+					int mrc = materialize_tensor(*tv, scratch, &ptr, &nbytes,
+					                             err);
+					if (mrc != 0)
+						return mrc;
+					const size_t n = static_cast<size_t>(tv->nelements());
+					dst.resize(n);
+					if (tv->type == GgmlType::F32 &&
+					    nbytes >= n * sizeof(float)) {
+						std::memcpy(dst.data(), ptr, n * sizeof(float));
+					} else if (tv->type == GgmlType::F16 &&
+					           nbytes >= n * sizeof(uint16_t)) {
+						for (size_t i = 0u; i < n; i++)
+							dst[i] = f16_to_f32(
+								read_u16_le(ptr + i * 2u));
+					} else if (tv->type == GgmlType::BF16 &&
+					           nbytes >= n * sizeof(uint16_t)) {
+						for (size_t i = 0u; i < n; i++)
+							dst[i] = bf16_to_f32(
+								read_u16_le(ptr + i * 2u));
+					} else {
+						set_err(err,
+						        "unsupported rope_factors tensor dtype: " +
+						                tv->name);
+						return -EINVAL;
+					}
+					return 0;
+				};
+				if (int lrc = load_rf_vec(tv_rf_short,
+				                          out.rope_scaling.short_factors);
+				    lrc != 0)
+					return lrc;
+				if (int lrc =
+				            load_rf_vec(tv_rf_long, out.rope_scaling.long_factors);
+				    lrc != 0)
+					return lrc;
+			}
 
 			const uint32_t rdim = (out.rotary_dim > 0u) ? out.rotary_dim : out.head_dim;
 			std::vector<float> tmp_inv;

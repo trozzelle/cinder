@@ -37,6 +37,7 @@ enum class ArchKind : uint32_t {
 	Bert = 11,       /* BERT / RoBERTa / XLM-RoBERTa (BGE-M3, bge-reranker-v2-m3, MiniLM, e5) */
 	ModernBert = 12, /* ModernBERT / gte-modernbert / modernbert-reranker */
 	Gemma3 = 13,     /* Bidirectional EmbeddingGemma (Gemma 3 backbone) */
+	Phi3 = 14,       /* Phi-3 / Phi-4 (fused QKV & gate_up, partial RoPE, LongRoPE) */
 };
 
 enum class FfnActivation : uint8_t {
@@ -486,12 +487,13 @@ struct Glm5Params {
 	float            hc_eps         = 1e-6f;
 };
 
-/* Generalized RoPE frequency scaling parameters (Standard / Linear / Llama 3 / YaRN). */
+/* Generalized RoPE frequency scaling parameters (Standard / Linear / Llama 3 / YaRN / LongRoPE). */
 enum class RopeScalingType : uint8_t {
 	None = 0,
 	Linear = 1,
 	Llama3 = 2,
 	Yarn = 3,
+	LongRope = 4,
 };
 
 struct RopeScalingParams {
@@ -505,6 +507,9 @@ struct RopeScalingParams {
 	float mscale = 1.0f;           /* YaRN mscale */
 	float mscale_all_dim = 0.0f;   /* YaRN mscale_all_dim (0 = omitted) */
 	float attention_factor = 0.0f; /* Explicit cos/sin magnitude override (> 0 wins) */
+	std::vector<float> short_factors; /* LongRoPE short-context factors [rotary_dim / 2] */
+	std::vector<float> long_factors;  /* LongRoPE long-context factors [rotary_dim / 2] */
+	uint32_t longrope_max_pos = 0u;   /* LongRoPE checkpoint max_position_embeddings */
 };
 
 enum class ModelTask : uint8_t {
