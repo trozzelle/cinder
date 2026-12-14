@@ -1751,6 +1751,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			   exp_down->dims[0] <= std::numeric_limits<uint32_t>::max()) {
 			out.d_ff_expert = static_cast<uint32_t>(exp_down->dims[0]);
 		}
+		if (out.n_experts > 0u && out.d_ff_expert == 0u && out.d_ff > 0u)
+			out.d_ff_expert = out.d_ff;
 	}
 
 	const TensorView *shexp_gate = find_tensor(moe_blk + "ffn_gate_shexp.weight");
@@ -2376,7 +2378,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			out.moe_softmax_after_topk = true;
 			out.moe_router_bias_pre_gate = true;
 			out.moe_gate_up_interleaved =
-				(find_tensor("blk.0.ffn_gate_up_exps.weight") != nullptr);
+				(find_tensor(moe_blk + "ffn_gate_up_exps.weight") != nullptr);
+
 			out.ffn_act = FfnActivation::GptOssSwiGlu;
 			out.swiglu_limit = 7.0f;
 			out.swiglu_alpha = 1.702f;

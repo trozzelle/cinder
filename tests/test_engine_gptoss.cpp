@@ -288,7 +288,8 @@ void quantize_mxfp4_3d(const std::vector<float> &src, uint32_t E, uint32_t R, ui
 					amax = std::max(amax, std::fabs(blk[i]));
 				int exp2_i = 0;
 				if (amax > 0.0f)
-					exp2_i = static_cast<int>(std::ceil(std::log2(amax / 6.0f)));
+					exp2_i =
+						static_cast<int>(std::ceil(std::log2(amax / 6.0f)));
 				const int e8m0_i = std::clamp(exp2_i + 127, 1, 254);
 				const uint8_t e8m0 = static_cast<uint8_t>(e8m0_i);
 				const float scale = std::ldexp(1.0f, e8m0_i - 127);
@@ -299,7 +300,8 @@ void quantize_mxfp4_3d(const std::vector<float> &src, uint32_t E, uint32_t R, ui
 				for (uint32_t j = 0u; j < 16u; j++) {
 					const uint8_t lo = encode_nibble(blk[2u * j] * inv_s);
 					const uint8_t hi = encode_nibble(blk[2u * j + 1u] * inv_s);
-					dst[j] = static_cast<uint8_t>((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
+					dst[j] = static_cast<uint8_t>((lo & 0x0Fu) |
+					                              ((hi & 0x0Fu) << 4));
 				}
 			}
 		}
@@ -445,9 +447,18 @@ void test_gptoss_loaders_manifest_tokenizer_fit()
 				fake_bias.nbytes = 5760u * 32u * 4u;
 				fake_bias.bundle = weight_bundle_from_tensor_view(fake_bias);
 			}
-			bool is_open() const override { return true; }
-			size_t file_size() const override { return fake_bias.nbytes; }
-			size_t shard_count() const override { return 1u; }
+			bool is_open() const override
+			{
+				return true;
+			}
+			size_t file_size() const override
+			{
+				return fake_bias.nbytes;
+			}
+			size_t shard_count() const override
+			{
+				return 1u;
+			}
 			int parse_model_config(ModelConfig &, std::string *) const override
 			{
 				return -ENOTSUP;
@@ -520,6 +531,61 @@ void test_gptoss_loaders_manifest_tokenizer_fit()
 		CHECK(hf_map_to_canonical("layers.1.mlp.switch_mlp.down_proj.bias", cfg, canon) &&
 		              canon == "blk.1.ffn_down_exps.bias",
 		      "map mlp.switch_mlp.down_proj.bias");
+		int32_t exp_idx = -1;
+		std::string exp_kind;
+		uint32_t exp_layer = 99u;
+		CHECK(hf_map_to_canonical("layers.1.mlp.experts.3.gate_up_proj.weight", cfg, canon,
+		                          &exp_idx, &exp_kind, &exp_layer) &&
+		              canon == "blk.1.ffn_gate_up_exps.weight" && exp_idx == 3 &&
+		              exp_kind == "gate_up" && exp_layer == 1u,
+		      "map per-expert mlp.experts.{e}.gate_up_proj.weight");
+
+		/* Reject experts_per_token > num_local_experts in config.json */
+		JsonValue bad_moe;
+		std::string bad_moe_err;
+		CHECK(json_parse(R"({
+			"model_type": "gpt_oss",
+			"vocab_size": 201088,
+			"hidden_size": 2880,
+			"intermediate_size": 2880,
+			"num_hidden_layers": 2,
+			"num_attention_heads": 64,
+			"num_key_value_heads": 8,
+			"head_dim": 64,
+			"num_local_experts": 4,
+			"experts_per_token": 8
+		})",
+		                 bad_moe, &bad_moe_err) == 0,
+		      "parse bad_moe json");
+		ModelConfig bad_moe_cfg;
+		CHECK(hf_parse_model_config_json(bad_moe, bad_moe_cfg, &bad_moe_err) == -EINVAL,
+		      "reject experts_per_token > num_local_experts");
+
+		/* Leading dense layer (blk.0 dense, blk.1 fused MoE) must preserve interleaved=true */
+		TensorView dummy_gu{};
+		dummy_gu.name = "blk.1.ffn_gate_up_exps.weight";
+		ModelConfig lead_cfg = cfg;
+		lead_cfg.n_layers = 2u;
+		lead_cfg.moe_gate_up_interleaved = false;
+		hf_reconcile_gptoss_moe_layout(
+			[&](const std::string &name) -> const TensorView * {
+				return (name == "blk.1.ffn_gate_up_exps.weight") ? &dummy_gu
+			                                                         : nullptr;
+			},
+			lead_cfg);
+		CHECK(lead_cfg.moe_gate_up_interleaved, "leading dense layer + blk.1 fused gate_up "
+		                                        "preserves moe_gate_up_interleaved");
+
+		/* Split MoE on blk.1 clears moe_gate_up_interleaved */
+		TensorView dummy_g{};
+		dummy_g.name = "blk.1.ffn_gate_exps.weight";
+		hf_reconcile_gptoss_moe_layout(
+			[&](const std::string &name) -> const TensorView * {
+				return (name == "blk.1.ffn_gate_exps.weight") ? &dummy_g : nullptr;
+			},
+			lead_cfg);
+		CHECK(!lead_cfg.moe_gate_up_interleaved,
+		      "leading dense layer + blk.1 split gate clears moe_gate_up_interleaved");
 	}
 
 	/* 3. Harmony tokenizer EOG (<|return|> stops, <|end|> is NOT EOG) & chat fallback */
@@ -629,7 +695,8 @@ struct SynthGptOss {
 			for (uint32_t h = 0u; h < n_heads; h++)
 				lw.sinks[h] = -0.5f + 0.9f * static_cast<float>(h) +
 				              0.3f * static_cast<float>(l);
-			lw.router_w = det_vec(static_cast<size_t>(n_experts) * d_model, b + 9u, 0.25f);
+			lw.router_w =
+				det_vec(static_cast<size_t>(n_experts) * d_model, b + 9u, 0.25f);
 			lw.router_b = det_vec(n_experts, b + 10u, 0.35f);
 			lw.gate_w = det_vec(static_cast<size_t>(n_experts) * d_ff_exp * d_model,
 			                    b + 11u, 0.25f);
@@ -637,9 +704,12 @@ struct SynthGptOss {
 			                  b + 12u, 0.25f);
 			lw.down_w = det_vec(static_cast<size_t>(n_experts) * d_model * d_ff_exp,
 			                    b + 13u, 0.25f);
-			lw.gate_b = det_vec(static_cast<size_t>(n_experts) * d_ff_exp, b + 14u, 0.30f);
-			lw.up_b = det_vec(static_cast<size_t>(n_experts) * d_ff_exp, b + 15u, 0.30f);
-			lw.down_b = det_vec(static_cast<size_t>(n_experts) * d_model, b + 16u, 0.20f);
+			lw.gate_b =
+				det_vec(static_cast<size_t>(n_experts) * d_ff_exp, b + 14u, 0.30f);
+			lw.up_b =
+				det_vec(static_cast<size_t>(n_experts) * d_ff_exp, b + 15u, 0.30f);
+			lw.down_b =
+				det_vec(static_cast<size_t>(n_experts) * d_model, b + 16u, 0.20f);
 		}
 	}
 
@@ -652,13 +722,12 @@ struct SynthGptOss {
 				                  (static_cast<size_t>(e) * d_ff_exp + j) * d_model;
 				const float *ur = lw.up_w.data() +
 				                  (static_cast<size_t>(e) * d_ff_exp + j) * d_model;
-				float *dg = out.data() +
-				            (static_cast<size_t>(e) * 2u * d_ff_exp + 2u * j) *
+				float *dg =
+					out.data() +
+					(static_cast<size_t>(e) * 2u * d_ff_exp + 2u * j) * d_model;
+				float *du = out.data() +
+				            (static_cast<size_t>(e) * 2u * d_ff_exp + 2u * j + 1u) *
 				                    d_model;
-				float *du =
-					out.data() + (static_cast<size_t>(e) * 2u * d_ff_exp +
-				                      2u * j + 1u) *
-				                             d_model;
 				std::memcpy(dg, gr, d_model * sizeof(float));
 				std::memcpy(du, ur, d_model * sizeof(float));
 			}
@@ -680,8 +749,8 @@ struct SynthGptOss {
 		return out;
 	}
 
-	bool write_gguf(const fs::path &path, bool fused_interleaved,
-	                bool omit_sinks = false, bool bad_exp_bias_shape = false) const
+	bool write_gguf(const fs::path &path, bool fused_interleaved, bool omit_sinks = false,
+	                bool bad_exp_bias_shape = false) const
 	{
 		MiniGgufWriter g;
 		g.add_str("general.architecture", "gpt-oss");
@@ -740,9 +809,9 @@ struct SynthGptOss {
 				                 {d_model, 2u * d_ff_exp, n_experts},
 				                 make_interleaved_gate_up_w(lw));
 				if (bad_exp_bias_shape && l == 0u) {
-					std::vector<float> bad_b(
-						static_cast<size_t>(n_experts) * (2u * d_ff_exp + 1u),
-						0.0f);
+					std::vector<float> bad_b(static_cast<size_t>(n_experts) *
+					                                 (2u * d_ff_exp + 1u),
+					                         0.0f);
 					g.add_f32_tensor(p + "ffn_gate_up_exps.bias",
 					                 {2u * d_ff_exp + 1u, n_experts}, bad_b);
 				} else {
@@ -990,8 +1059,7 @@ void test_gptoss_cpu_oracle_formats_and_modes()
 	CHECK(max_abs_diff(l_mxfp4, l_mxfp4_step) < 1e-4f,
 	      "HF MXFP4 4D prefill == step-by-step decode past 2*W");
 	/* MXFP4 dequantized logits should track F32 reference within quantization noise. */
-	CHECK(max_abs_diff(l_fused, l_mxfp4) < 0.35f,
-	      "HF MXFP4 4D logits track F32 reference");
+	CHECK(max_abs_diff(l_fused, l_mxfp4) < 0.35f, "HF MXFP4 4D logits track F32 reference");
 
 	/* Changing attn_sinks must meaningfully shift output logits. */
 	{

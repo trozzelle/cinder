@@ -1097,9 +1097,8 @@ int Fp4SafetensorsStore::build_canonical_recipes(std::string *err)
 		if (find_tensor(mtp_pfx + "nextn.eh_proj.weight") == nullptr)
 			cfg.n_mtp_layers = 0u;
 	}
-	if (cfg.arch == ArchKind::GptOss)
-		cfg.moe_gate_up_interleaved =
-			(find_tensor("blk.0.ffn_gate_up_exps.weight") != nullptr);
+	hf_reconcile_gptoss_moe_layout(
+		[this](const std::string &name) { return find_tensor(name); }, cfg);
 
 	return 0;
 }

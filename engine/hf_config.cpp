@@ -957,7 +957,9 @@ bool hf_map_to_canonical(const std::string &stripped,
 				if (proj == "gate_proj.weight") kind = "gate";
 				else if (proj == "up_proj.weight") kind = "up";
 				else if (proj == "down_proj.weight" || proj == "down" || proj == "down.weight") kind = "down";
-				else if (proj == "gate_up" || proj == "gate_up.weight") kind = "gate_up";
+				else if (proj == "gate_up" || proj == "gate_up.weight" ||
+				         proj == "gate_up_proj.weight")
+					kind = "gate_up";
 				if (!kind.empty()) {
 					out_canon = pfx + "ffn_" + kind + "_exps.weight";
 					if (out_expert_idx)   *out_expert_idx   = static_cast<int32_t>(eidx_u64);
@@ -1746,6 +1748,12 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		set_err(err, "incomplete model dimensions in config.json");
 		return -EINVAL;
 	}
+	if (out_cfg.n_experts > 0u &&
+	    (out_cfg.n_experts_used == 0u || out_cfg.n_experts_used > out_cfg.n_experts ||
+	     out_cfg.d_ff_expert == 0u)) {
+		set_err(err, "invalid MoE dimensions in config.json");
+		return -EINVAL;
+	}
 	if (out_cfg.arch == ArchKind::Qwen3) {
 		const int qrc = encoder_parse_hf_config(config_json, tc, out_cfg, err);
 		if (qrc != 0)
@@ -2314,6 +2322,26 @@ int hf_load_tokenizer_from_dir(const std::string &dir_path,
 	return tok.load_from_hf_json(dir_path, err);
 }
 
+void hf_reconcile_gptoss_moe_layout(
+	const std::function<const TensorView *(const std::string &)> &find_tensor, ModelConfig &cfg)
+{
+	if (!find_tensor || cfg.arch != ArchKind::GptOss)
+		return;
+	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+		const std::string pfx = "blk." + std::to_string(l) + ".";
+		if (find_tensor(pfx + "ffn_gate_up_exps.weight") != nullptr) {
+			cfg.moe_gate_up_interleaved = true;
+			return;
+		}
+		if (find_tensor(pfx + "ffn_gate_exps.weight") != nullptr ||
+		    find_tensor(pfx + "ffn_down_exps.weight") != nullptr) {
+			cfg.moe_gate_up_interleaved = false;
+			return;
+		}
+	}
+	cfg.moe_gate_up_interleaved = false;
+}
+
 void hf_reconcile_model_config(
 	const std::function<const TensorView *(const std::string &)> &find_tensor,
 	ModelConfig &cfg)
@@ -2354,11 +2382,10 @@ void hf_reconcile_model_config(
 		if (find_tensor(mtp_pfx + "nextn.eh_proj.weight") == nullptr)
 			cfg.n_mtp_layers = 0u;
 	}
-	if (cfg.arch == ArchKind::GptOss)
-		cfg.moe_gate_up_interleaved =
-			(find_tensor("blk.0.ffn_gate_up_exps.weight") != nullptr);
+	hf_reconcile_gptoss_moe_layout(find_tensor, cfg);
 
 	std::vector<uint32_t> found_ple;
+
 	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
 		if (find_tensor("blk." + std::to_string(l) + ".ple_key.weight") != nullptr)
 			found_ple.push_back(l);

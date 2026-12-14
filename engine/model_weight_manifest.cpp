@@ -412,7 +412,7 @@ int resolve_moe_weights(const ModelStore &store,
 			MoeWeightManifest &out,
 			ModelWeightManifest &manifest)
 {
-	if (cfg.n_experts == 0u || cfg.n_experts_used == 0u)
+	if (cfg.n_experts == 0u || cfg.n_experts_used == 0u || cfg.n_experts_used > cfg.n_experts)
 		return -EINVAL;
 
 	out = MoeWeightManifest{};
