@@ -167,10 +167,9 @@ inline void gqa_attention_paged_flash_impl(device const float         *q,
 	const uint q_max = p.pos_base + min(q0 + FA_BR, p.n_items) - 1u;
 	const uint n_blk = (q_max >> 4) + 1u;
 
-	/* Sliding window: the tile's first query sees positions >= q_min + 1 - W; earlier blocks are skipped. */
+	/* Sliding/chunked window: the tile's first query has minimum visible key tile_min_pos; earlier blocks are skipped. */
 	const uint q_min        = p.pos_base + q0;
-	const uint tile_min_pos = (p.sliding_window > 0u && q_min + 1u > p.sliding_window)
-					  ? (q_min + 1u - p.sliding_window) : 0u;
+	const uint tile_min_pos = swa_min_key_pos_metal(q_min, p.sliding_window, p.swa_is_chunked);
 	const uint b_first      = tile_min_pos >> 4;
 
 	device const uint *bt = block_tables + ulong(p.slot_id) * ulong(p.max_blocks_per_slot);
@@ -259,18 +258,17 @@ inline void gqa_attention_paged_flash_impl(device const float         *q,
 		if (p.attn_logit_softcap > 0.0f)
 			sv = p.attn_logit_softcap * tanh(clamp(sv / p.attn_logit_softcap, -15.0f, 15.0f));
 		/* Only blocks reaching past the tile's first query position need the causal mask; only blocks
-		 * touching the lower window edge of some query of the tile need the sliding-window mask. */
-		const bool need_swa = (p.sliding_window > 0u) && (q_max >= p.sliding_window) &&
-				      (kv_start <= q_max - p.sliding_window);
+		 * touching the lower window edge of some query of the tile need the sliding/chunked window mask. */
+		const uint max_min_pos = swa_min_key_pos_metal(q_max, p.sliding_window, p.swa_is_chunked);
+		const bool need_swa    = (max_min_pos > 0u) && (kv_start < max_min_pos);
 		if ((kv_start + (FA_BC - 1u) > p.pos_base + q0) || need_swa) {
-			const uint q_pos = p.pos_base + q0 + r;
-			const uint kv_c  = kv_start + 4u * qd;
-			const bool swa   = (p.sliding_window > 0u) && (q_pos >= p.sliding_window);
-			const uint lo    = swa ? (q_pos - p.sliding_window) : 0u;
-			sv.x = (kv_c + 0u > q_pos || (swa && kv_c + 0u <= lo)) ? -INFINITY : sv.x;
-			sv.y = (kv_c + 1u > q_pos || (swa && kv_c + 1u <= lo)) ? -INFINITY : sv.y;
-			sv.z = (kv_c + 2u > q_pos || (swa && kv_c + 2u <= lo)) ? -INFINITY : sv.z;
-			sv.w = (kv_c + 3u > q_pos || (swa && kv_c + 3u <= lo)) ? -INFINITY : sv.w;
+			const uint q_pos   = p.pos_base + q0 + r;
+			const uint kv_c    = kv_start + 4u * qd;
+			const uint min_pos = swa_min_key_pos_metal(q_pos, p.sliding_window, p.swa_is_chunked);
+			sv.x = (kv_c + 0u > q_pos || kv_c + 0u < min_pos) ? -INFINITY : sv.x;
+			sv.y = (kv_c + 1u > q_pos || kv_c + 1u < min_pos) ? -INFINITY : sv.y;
+			sv.z = (kv_c + 2u > q_pos || kv_c + 2u < min_pos) ? -INFINITY : sv.z;
+			sv.w = (kv_c + 3u > q_pos || kv_c + 3u < min_pos) ? -INFINITY : sv.w;
 		}
 
 		float mx = max(max(sv.x, sv.y), max(sv.z, sv.w));

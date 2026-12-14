@@ -126,7 +126,7 @@ struct AttnPagedParams {
 	cinder_u32 ring_blocks;    /* > 0: bounded per-slot SWA ring addressing */
 	float attn_logit_softcap;  /* > 0: score = cap * tanh(score / cap) after scaling */
 	cinder_u32 has_attn_sinks; /* > 0: fold per-head sink logit sinks[h] once into softmax */
-	cinder_u32 pad2;
+	cinder_u32 swa_is_chunked; /* > 0: chunked local attn min_pos = (q_pos / W) * W */
 };
 
 struct AttnSplitKReduceParams {
@@ -147,6 +147,17 @@ struct ElemParams {
 struct ScaleParams {
 	cinder_u32 count;
 	float scale;
+};
+
+struct QAttnTempParams {
+	cinder_u32 n_tokens;
+	cinder_u32 n_heads;
+	cinder_u32 head_dim;
+	cinder_u32 pos_base;
+	float attn_temp_scale;
+	float attn_temp_floor_scale;
+	cinder_u32 is_batched;
+	cinder_u32 pad0;
 };
 
 struct Conv1dParams {
@@ -203,7 +214,7 @@ struct MoeRouterParams {
 	cinder_u32 norm_weights;
 	float      weights_scale;
 	cinder_u32 softmax_after_topk;
-	cinder_u32 pad0;
+	cinder_u32 sigmoid;
 	cinder_u32 pad1;
 };
 
@@ -641,7 +652,7 @@ struct MoeGptOssSwiGluParams {
 	cinder_u32 has_gu_bias;    /* 1: fused gate_up_exps_bias [n_local, 2 * d_ff_exp] */
 	cinder_u32 has_g_bias;     /* 1: split gate_exps_bias [n_local, d_ff_exp] */
 	cinder_u32 has_u_bias;     /* 1: split up_exps_bias [n_local, d_ff_exp] */
-	cinder_u32 pad0;
+	cinder_u32 scale_input;    /* 1: scale (gate, up) by row_weights[row] before activation */
 	float limit;
 	float alpha;
 	float up_bias;
@@ -1735,6 +1746,7 @@ static_assert(sizeof(VisionUnfoldParams) % 16u == 0u, "VisionUnfoldParams must b
 static_assert(sizeof(KvWritePagedParams) % 16u == 0u,
               "KvWritePagedParams must be 16-byte multiple");
 static_assert(sizeof(AttnPagedParams) % 16u == 0u, "AttnPagedParams must be 16-byte multiple");
+static_assert(sizeof(QAttnTempParams) % 16u == 0u, "QAttnTempParams must be 16-byte multiple");
 static_assert(sizeof(AttnSplitKReduceParams) % 16u == 0u,
               "AttnSplitKReduceParams must be 16-byte multiple");
 static_assert(sizeof(MoeRouterParams) % 16u == 0u, "MoeRouterParams must be 16-byte multiple");
