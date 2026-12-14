@@ -369,6 +369,9 @@ private:
 	};
 	mutable std::mutex meta_mu_;
 	ModelMetadata model_meta_;
+	std::vector<LoadedLoraInfo> cached_loras_;
+	std::vector<std::string>
+		live_lora_names_; /* worker-thread only, parallel to opts_.engine.loras */
 	std::string format_health_json(int &http_code) const;
 
 	void fail_pending_jobs(std::deque<std::shared_ptr<PendingJob>> &jobs,
@@ -463,10 +466,14 @@ private:
 	void handle_responses(int fd, const std::string &body,
 			      const std::unordered_map<std::string, std::string> &headers);
 	void handle_loras_list(int fd);
-	void handle_loras_load(int fd, const std::string &body);
-	void handle_loras_delete(int fd, const std::string &name);
+	void handle_loras_load(int fd, const std::string &body,
+	                       const std::unordered_map<std::string, std::string> &headers);
+	void handle_loras_delete(int fd, const std::string &name,
+	                         const std::unordered_map<std::string, std::string> &headers);
 	int parse_request_lora_selection(const JsonValue &j, GenerateRequest &req,
 	                                 std::string &err) const;
+	bool reject_explicit_lora_selection(int fd, const JsonValue &j, ApiErrorStyle style,
+	                                    const char *route_label) const;
 
 	/* Ollama-compatible /api routes (engine/server_ollama.h); defined at the end of server.cpp. */
 	void handle_ollama_tags(int fd);

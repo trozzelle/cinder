@@ -1129,6 +1129,10 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 				              -ENOENT);
 			}
 			if (!spec.name.empty()) {
+				if (spec.name == "." || spec.name == "..") {
+					return d.fail(el.line,
+					              "loras adapter name cannot be '.' or '..'");
+				}
 				if (spec.name.rfind("__default_", 0u) == 0u) {
 					return d.fail(el.line,
 					              "loras adapter name prefix '__default_' is "

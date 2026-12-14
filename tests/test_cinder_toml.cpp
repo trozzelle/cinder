@@ -1744,6 +1744,14 @@ void test_router_config_loras()
 	              "[\"coder=./missing.gguf\"]\n",
 	              bad, berr) == -ENOENT);
 
+	/* Reject '.' and '..' adapter names */
+	CHECK(fx.load("[[models]]\nid = \"qwen\"\nmodel = \"./m.gguf\"\nloras = "
+	              "[\".=./lora_a.gguf\"]\n",
+	              bad, berr) == -EINVAL);
+	CHECK(fx.load("[[models]]\nid = \"qwen\"\nmodel = \"./m.gguf\"\nloras = "
+	              "[\"..=./lora_a.gguf\"]\n",
+	              bad, berr) == -EINVAL);
+
 	std::printf(
 		"  [PASS] router config loras resolution, route registration, and validation\n");
 }

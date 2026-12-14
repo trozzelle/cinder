@@ -3629,9 +3629,22 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		prefix_cache_ = std::make_unique<PrefixCache>(pcfg);
 	}
 
+	/* Load startup runtime LoRA adapters (--lora [<name>=]<path>[:<scale>]) before HeadScreen claims residual VRAM. */
+	size_t unnamed_idx = 0u;
+	for (const LoraSpec &spec : opts_.loras) {
+		const std::string reg_name =
+			spec.name.empty() ? ("__default_" + std::to_string(unnamed_idx++))
+					  : spec.name;
+		int lrc = load_lora(reg_name, spec.path, spec.scale, spec.default_active, err);
+		if (lrc != 0) {
+			shutdown();
+			return lrc;
+		}
+	}
+
 	/*
-	 * The optional HeadScreen index goes last so it only uses VRAM left after weights and KV, and leaves room for the
-	 * prefill scratch allocated on first use. An external draft model only ever runs its dense head.
+	 * The optional HeadScreen index goes last so it only uses VRAM left after weights, KV, and startup LoRAs, and
+	 * leaves room for the prefill scratch allocated on first use. An external draft model only ever runs its dense head.
 	 */
 	if (!cfg_.is_encoder_only()) {
 		const uint64_t hs_reserve = estimate_scratch_vram_bytes(cfg_, opts_, /*experts_only=*/false,
@@ -3645,19 +3658,6 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	init_exec_state();
 	effective_kv_seq_limit_ = compute_effective_kv_seq_limit();
 	refresh_kv_pool_stats();
-
-	/* Load startup runtime LoRA adapters (--lora [<name>=]<path>[:<scale>]). */
-	size_t unnamed_idx = 0u;
-	for (const LoraSpec &spec : opts_.loras) {
-		const std::string reg_name =
-			spec.name.empty() ? ("__default_" + std::to_string(unnamed_idx++))
-					  : spec.name;
-		int lrc = load_lora(reg_name, spec.path, spec.scale, spec.default_active, err);
-		if (lrc != 0) {
-			shutdown();
-			return lrc;
-		}
-	}
 	return 0;
 }
 
@@ -3668,7 +3668,7 @@ int DualGpuEngine::load_lora(const std::string &name, const std::string &path, f
 		set_err(err, "engine not initialized");
 		return -EINVAL;
 	}
-	if (name.empty() || name.size() > 128u || name[0] == '-') {
+	if (name.empty() || name.size() > 128u || name[0] == '-' || name == "." || name == "..") {
 		set_err(err, "invalid LoRA adapter name '" + name + "'");
 		return -EINVAL;
 	}

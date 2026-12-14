@@ -1764,7 +1764,8 @@ void DualGpuEngine::ExecState::pd_worker_run_job()
 	if (rc == 0 && !cancelled_now()) {
 		if (!job.isolate_prefix && eng_.primary_->kv_pool_stats().total_blocks > 0u) {
 			(void)eng_.primary_->commit_full_kv_blocks(
-				0u, job.vision ? job.key_ids.data() : job.prompt_ids.data(),
+				0u,
+				!job.key_ids.empty() ? job.key_ids.data() : job.prompt_ids.data(),
 				job.start_pos, suffix_len);
 		}
 	} else {
@@ -1948,6 +1949,9 @@ int DualGpuEngine::ExecState::launch_pd_remote_prefill(SlotCtx &slot, uint32_t k
 		(void)macrdna_metal_ring_reset(eng_.ring_);
 
 	ensure_pd_worker();
+	/* pd_worker_run_job calls primary_->set_active_loras() on pd_thread_; invalidate cached primary state. */
+	primary_lora_valid_ = false;
+	applied_primary_loras_.clear();
 	job.active = true;
 	slot.state = SlotState::RemotePrefilling;
 	{
@@ -4406,7 +4410,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 
 	{
 		const bool pri = !is_disagg_mode();
-		const bool sec = is_disagg_mode() || (eng_.opts_.mode == ExecMode::LayerSplit);
+		const bool sec = is_disagg_mode() || (eng_.opts_.mode == ExecMode::LayerSplit) ||
+		                 (eng_.opts_.mode == ExecMode::ExpertSplit);
 		int lrc = apply_loras_for_step(slot.item.resolved_loras, pri, sec, err);
 		if (lrc != 0)
 			return lrc;
@@ -5296,7 +5301,8 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 	int rc = apply_loras_for_step(slots_[dec_slots[0]]->item.resolved_loras,
 	                              /*include_primary=*/!is_disagg_mode(),
 	                              /*include_secondary=*/is_disagg_mode() ||
-	                                      (eng_.opts_.mode == ExecMode::LayerSplit),
+	                                      (eng_.opts_.mode == ExecMode::LayerSplit) ||
+	                                      (eng_.opts_.mode == ExecMode::ExpertSplit),
 	                              err);
 	if (rc != 0)
 		return rc;
@@ -5690,7 +5696,8 @@ int DualGpuEngine::ExecState::run_embed_chunk(const int32_t *ids, uint32_t p, ui
 		    eng_.default_active_loras(),
 		    /*include_primary=*/eng_.opts_.mode != ExecMode::PrefillAccel,
 		    /*include_secondary=*/eng_.opts_.mode == ExecMode::PrefillAccel ||
-			    eng_.opts_.mode == ExecMode::LayerSplit,
+			    eng_.opts_.mode == ExecMode::LayerSplit ||
+			    eng_.opts_.mode == ExecMode::ExpertSplit,
 		    err);
 	    lrc != 0)
 		return lrc;
@@ -6661,6 +6668,15 @@ int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids, uint32_t p, ui
 {
 	constexpr uint32_t kSlot = 0u;
 	const bool skip_ple = (scope_plan != nullptr && scope_plan->disable_lookup);
+	if (int lrc = apply_loras_for_step(
+		    eng_.default_active_loras(),
+		    /*include_primary=*/eng_.opts_.mode != ExecMode::PrefillAccel,
+		    /*include_secondary=*/eng_.opts_.mode == ExecMode::PrefillAccel ||
+			    eng_.opts_.mode == ExecMode::LayerSplit ||
+			    eng_.opts_.mode == ExecMode::ExpertSplit,
+		    err);
+	    lrc != 0)
+		return lrc;
 	ComputeBackend *util_be = (eng_.opts_.mode == ExecMode::PrefillAccel)
 	                                  ? eng_.secondary_.get()
 	                                  : eng_.primary_.get();
@@ -7213,7 +7229,12 @@ int DualGpuEngine::ExecState::project_hidden_to_logits(const float *d_model_rows
 	                        eng_.secondary_)
 	                               ? eng_.secondary_.get()
 	                               : eng_.primary_.get();
-	int rc = head->bind_thread();
+	int rc = apply_backend_loras(head, eng_.default_active_loras());
+	if (rc != 0) {
+		set_err(err, "project_hidden_to_logits set_active_loras failed");
+		return rc;
+	}
+	rc = head->bind_thread();
 	if (rc == 0)
 		rc = head->project_hidden_to_logits(d_model_rows, n_rows, logits_out);
 	if (rc != 0)

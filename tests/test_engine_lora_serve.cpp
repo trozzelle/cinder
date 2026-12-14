@@ -299,11 +299,13 @@ struct SynthFixture {
 
 struct HttpResp {
 	int status = 0;
+	std::string headers;
 	std::string body;
 };
 
 HttpResp http_call(uint16_t port, const std::string &method, const std::string &path,
-                   const std::string &body = "")
+                   const std::string &body = "",
+                   const std::vector<std::pair<std::string, std::string>> &extra_headers = {})
 {
 	HttpResp out;
 	int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -321,6 +323,8 @@ HttpResp http_call(uint16_t port, const std::string &method, const std::string &
 	req << method << " " << path << " HTTP/1.1\r\n"
 	    << "Host: 127.0.0.1:" << port << "\r\n"
 	    << "Connection: close\r\n";
+	for (const auto &kv : extra_headers)
+		req << kv.first << ": " << kv.second << "\r\n";
 	if (!body.empty()) {
 		req << "Content-Type: application/json\r\n"
 		    << "Content-Length: " << body.size() << "\r\n";
@@ -349,6 +353,7 @@ HttpResp http_call(uint16_t port, const std::string &method, const std::string &
 	const size_t sp1 = resp.find(' ');
 	if (sp1 != std::string::npos && sp1 + 4u <= sep)
 		out.status = std::atoi(resp.c_str() + sp1 + 1u);
+	out.headers = resp.substr(0u, sep);
 	out.body = resp.substr(sep + 4u);
 	return out;
 }
@@ -601,7 +606,7 @@ void test_server_http_lora_api_and_selection(const SynthFixture &fx)
 		st);
 	CHECK(st == 400, "specifying both lora and adapters returns 400");
 
-	/* Anthropic /v1/messages & OpenAI /v1/responses accept per-request model:a / lora */
+	/* Anthropic /v1/messages, OpenAI /v1/responses, and Ollama /api/chat + /api/generate + /api/tags */
 	{
 		const HttpResp ra = http_call(
 			port, "POST", "/v1/messages",
@@ -611,6 +616,104 @@ void test_server_http_lora_api_and_selection(const SynthFixture &fx)
 			port, "POST", "/v1/responses",
 			R"({"model":"test-model","lora":"b","max_output_tokens":4,"temperature":0,"input":"hi"})");
 		CHECK(rr.status == 200, "OpenAI /v1/responses with lora:b returns 200");
+
+		const HttpResp r_tags = http_call(port, "GET", "/api/tags");
+		CHECK(r_tags.status == 200 &&
+		              r_tags.body.find("\"test-model:a\"") != std::string::npos &&
+		              r_tags.body.find("\"test-model:b\"") != std::string::npos,
+		      "GET /api/tags advertises named LoRA tags");
+
+		auto ollama_chat_text = [&](const std::string &req_json,
+		                            int &out_status) -> std::string {
+			const HttpResp r = http_call(port, "POST", "/api/chat", req_json);
+			out_status = r.status;
+			if (r.status != 200)
+				return r.body;
+			JsonValue j;
+			if (json_parse(r.body, j) != 0 || !j.find("message"))
+				return "";
+			return j["message"]["content"].as_string();
+		};
+		auto ollama_gen_text = [&](const std::string &req_json,
+		                           int &out_status) -> std::string {
+			const HttpResp r = http_call(port, "POST", "/api/generate", req_json);
+			out_status = r.status;
+			if (r.status != 200)
+				return r.body;
+			JsonValue j;
+			if (json_parse(r.body, j) != 0 || !j.find("response"))
+				return "";
+			return j["response"].as_string();
+		};
+		int ost = 0;
+		const std::string oc_base = ollama_chat_text(
+			R"({"model":"test-model","stream":false,"options":{"num_predict":6,"temperature":0},"messages":[{"role":"user","content":"hello"}]})",
+			ost);
+		CHECK(ost == 200, "Ollama /api/chat base 200");
+		const std::string oc_a = ollama_chat_text(
+			R"({"model":"test-model:a","stream":false,"options":{"num_predict":6,"temperature":0},"messages":[{"role":"user","content":"hello"}]})",
+			ost);
+		CHECK(ost == 200 && oc_a != oc_base, "Ollama /api/chat model:a diverges from base");
+		const std::string oc_b = ollama_chat_text(
+			R"({"model":"test-model","lora":"b","stream":false,"options":{"num_predict":6,"temperature":0},"messages":[{"role":"user","content":"hello"}]})",
+			ost);
+		CHECK(ost == 200 && oc_b != oc_base && oc_b != oc_a,
+		      "Ollama /api/chat lora=b diverges from base and a");
+		(void)ollama_chat_text(
+			R"({"model":"test-model:missing","stream":false,"messages":[{"role":"user","content":"hello"}]})",
+			ost);
+		CHECK(ost == 404, "Ollama /api/chat unknown adapter returns 404");
+
+		const std::string og_base = ollama_gen_text(
+			R"({"model":"test-model","raw":true,"stream":false,"options":{"num_predict":6,"temperature":0},"prompt":"hello"})",
+			ost);
+		CHECK(ost == 200, "Ollama /api/generate base 200");
+		const std::string og_a = ollama_gen_text(
+			R"({"model":"test-model:a","raw":true,"stream":false,"options":{"num_predict":6,"temperature":0},"prompt":"hello"})",
+			ost);
+		CHECK(ost == 200 && og_a != og_base,
+		      "Ollama /api/generate model:a diverges from base");
+		(void)ollama_gen_text(
+			R"({"model":"test-model:missing","raw":true,"stream":false,"prompt":"hello"})",
+			ost);
+		CHECK(ost == 404, "Ollama /api/generate unknown adapter returns 404");
+
+		/* Embeddings and rerank reject explicit LoRA selection with 400 */
+		CHECK(http_call(port, "POST", "/v1/embeddings",
+		                R"({"model":"test-model:a","input":"hello"})")
+		                      .status == 400,
+		      "/v1/embeddings with model:a returns 400");
+		CHECK(http_call(
+			      port, "POST", "/v1/rerank",
+			      R"({"model":"test-model","lora":"a","query":"q","documents":["a"]})")
+		                      .status == 400,
+		      "/v1/rerank with lora returns 400");
+		CHECK(http_call(port, "POST", "/api/embed",
+		                R"({"model":"test-model:a","input":"hello"})")
+		                      .status == 400,
+		      "/api/embed with model:a returns 400");
+		CHECK(http_call(port, "POST", "/api/embeddings",
+		                R"({"model":"test-model","lora":"a","prompt":"hello"})")
+		                      .status == 400,
+		      "/api/embeddings with lora returns 400");
+	}
+
+	/* Reject '.' / '..' / percent-encoded adapter names on POST and DELETE /v1/loras */
+	{
+		for (const char *bad_name : {".", ".."}) {
+			JsonValue bad = JsonValue::make_object();
+			bad["name"] = bad_name;
+			bad["path"] = fx.lora_b_dir.path.string();
+			CHECK(http_call(port, "POST", "/v1/loras", json_stringify(bad)).status ==
+			              400,
+			      "POST /v1/loras rejects '.' and '..'");
+		}
+		CHECK(http_call(port, "DELETE", "/v1/loras/.").status == 400,
+		      "DELETE /v1/loras/. returns 400");
+		CHECK(http_call(port, "DELETE", "/v1/loras/..").status == 400,
+		      "DELETE /v1/loras/.. returns 400");
+		CHECK(http_call(port, "DELETE", "/v1/loras/%2e%2e").status == 400,
+		      "DELETE /v1/loras/%2e%2e returns 400");
 	}
 
 	/* 5. DELETE /v1/loras/b unloads 'b' cleanly and returns 404 on repeat */
@@ -630,13 +733,308 @@ void test_server_http_lora_api_and_selection(const SynthFixture &fx)
 	std::printf("[PASS] server_http_lora_api_and_selection\n");
 }
 
+void test_engine_score_and_project_loras(const SynthFixture &fx)
+{
+	EngineOptions opts;
+	opts.mode = ExecMode::SingleCpu;
+	opts.model_path = fx.base_dir.path.string();
+	opts.context_len = 128u;
+	opts.max_batch_size = 2u;
+	opts.temperature = 0.0f;
+
+	DualGpuEngine eng;
+	std::string err;
+	CHECK(eng.init(opts, &err) == 0, err.c_str());
+
+	/* Reject '.' and '..' adapter names at engine layer too. */
+	CHECK(eng.load_lora(".", fx.lora_a_dir.path.string(), 1.0f, false, &err) == -EINVAL,
+	      "load_lora('.') must fail with -EINVAL");
+	CHECK(eng.load_lora("..", fx.lora_a_dir.path.string(), 1.0f, false, &err) == -EINVAL,
+	      "load_lora('..') must fail with -EINVAL");
+
+	CHECK(eng.load_lora("a", fx.lora_a_dir.path.string(), 1.0f, false, &err) == 0, err.c_str());
+
+	std::vector<int32_t> tokens = {5, 6, 7, 8};
+	ScoreSequenceOptions sopts;
+	sopts.score_start_pos = 0u;
+	ScoreSequenceResult res_base;
+	CHECK(eng.score_sequence(tokens, sopts, res_base, &err) == 0, err.c_str());
+
+	std::vector<float> hidden(fx.D, 0.25f);
+	std::vector<float> proj_base(fx.V, 0.0f);
+	CHECK(eng.project_hidden_to_logits(hidden.data(), 1u, proj_base.data(), &err) == 0,
+	      err.c_str());
+
+	/* Activate adapter 'a' via a generation request so the backend holds non-default LoRA state. */
+	{
+		std::atomic<bool> done{false};
+		int jrc = -1;
+		BatchSubmitItem item;
+		item.req.prompt_ids = tokens;
+		item.req.max_tokens = 2u;
+		item.req.temperature = 0.0f;
+		item.req.loras = {{"a", 1.0f, false}};
+		item.req.has_explicit_loras = true;
+		item.on_done = [&](int rc, const RunStats &, const std::string &) {
+			jrc = rc;
+			done.store(true);
+		};
+		CHECK(eng.submit_batch_request(std::move(item)) == 0, "submit_batch_request");
+		while (!done.load() && eng.step_batch(&err)) {}
+		CHECK(jrc == 0, "per-request LoRA generation succeeded");
+	}
+
+	/* score_sequence and project_hidden_to_logits MUST reset active LoRAs back to default_active_loras() (base). */
+	ScoreSequenceResult res_after;
+	CHECK(eng.score_sequence(tokens, sopts, res_after, &err) == 0, err.c_str());
+	CHECK(res_after.target_logprobs.size() == res_base.target_logprobs.size(),
+	      "score logprobs size matches");
+	for (size_t i = 0u; i < res_base.target_logprobs.size(); ++i) {
+		CHECK(std::fabs(res_after.target_logprobs[i] - res_base.target_logprobs[i]) < 1e-4f,
+		      "score_sequence must reset stale per-request LoRA");
+	}
+	std::vector<float> proj_after(fx.V, 0.0f);
+	CHECK(eng.project_hidden_to_logits(hidden.data(), 1u, proj_after.data(), &err) == 0,
+	      err.c_str());
+	for (size_t i = 0u; i < proj_base.size(); ++i) {
+		CHECK(std::fabs(proj_after[i] - proj_base[i]) < 1e-4f,
+		      "project_hidden_to_logits must reset stale per-request LoRA");
+	}
+
+	/* Load default-active adapter 'd' and verify score_sequence + project_hidden_to_logits apply it. */
+	CHECK(eng.load_lora("d", fx.lora_b_dir.path.string(), 1.0f, true, &err) == 0, err.c_str());
+	ScoreSequenceResult res_def;
+	CHECK(eng.score_sequence(tokens, sopts, res_def, &err) == 0, err.c_str());
+	std::vector<float> proj_def(fx.V, 0.0f);
+	CHECK(eng.project_hidden_to_logits(hidden.data(), 1u, proj_def.data(), &err) == 0,
+	      err.c_str());
+	double max_score_diff = 0.0;
+	for (size_t i = 0u; i < res_base.target_logprobs.size(); ++i)
+		max_score_diff =
+			std::max(max_score_diff,
+		                 static_cast<double>(std::fabs(res_def.target_logprobs[i] -
+		                                               res_base.target_logprobs[i])));
+	double max_proj_diff = 0.0;
+	for (size_t i = 0u; i < proj_base.size(); ++i)
+		max_proj_diff = std::max(
+			max_proj_diff, static_cast<double>(std::fabs(proj_def[i] - proj_base[i])));
+	CHECK(max_score_diff > 1e-2, "score_sequence must apply default-active LoRA");
+	CHECK(max_proj_diff > 1e-2, "project_hidden_to_logits must apply default-active LoRA");
+
+	std::printf("[PASS] engine_score_and_project_loras\n");
+}
+
+void test_server_dormancy_cors_and_queue_errors(const SynthFixture &fx)
+{
+	/* 1. Default loopback CORS rejects cross-site / cross-origin DELETE and advertises DELETE in preflight. */
+	{
+		ServerOptions sopts;
+		sopts.host = "127.0.0.1";
+		sopts.port = 0u;
+		sopts.model_alias = "test-model";
+		sopts.engine.mode = ExecMode::SingleCpu;
+		sopts.engine.model_path = fx.base_dir.path.string();
+		sopts.engine.context_len = 128u;
+		sopts.engine.loras = {
+			LoraSpec{"startup", fx.lora_a_dir.path.string(), 1.0f, false}};
+
+		CinderServer srv;
+		std::string err;
+		CHECK(srv.start(sopts, &err) == 0, err.c_str());
+		CHECK(srv.wait_ready(15000u, &err) == 0, err.c_str());
+		const uint16_t port = srv.bound_port();
+
+		const HttpResp opt = http_call(port, "OPTIONS", "/v1/loras/startup", "",
+		                               {{"Origin", "http://127.0.0.1:3000"}});
+		CHECK(opt.status == 204 && opt.headers.find("DELETE") != std::string::npos,
+		      "CORS preflight includes DELETE in Access-Control-Allow-Methods");
+		CHECK(http_call(port, "DELETE", "/v1/loras/startup", "",
+		                {{"Sec-Fetch-Site", "cross-site"}})
+		                      .status == 403,
+		      "cross-site DELETE rejected with 403");
+		CHECK(http_call(port, "DELETE", "/v1/loras/startup", "",
+		                {{"Origin", "https://evil.example"}})
+		                      .status == 403,
+		      "cross-origin DELETE rejected with 403");
+		srv.stop();
+	}
+
+	/* 2. Unauthenticated --cors-origin * guard + dormancy persistence + queue-time -ENOENT -> 404. */
+	{
+		ServerOptions sopts;
+		sopts.host = "127.0.0.1";
+		sopts.port = 0u;
+		sopts.model_alias = "test-model";
+		sopts.cors_origin = "*";
+		sopts.engine.mode = ExecMode::SingleCpu;
+		sopts.engine.model_path = fx.base_dir.path.string();
+		sopts.engine.context_len = 4096u;
+		sopts.engine.max_batch_size = 1u;
+		sopts.engine.loras = {
+			LoraSpec{"startup", fx.lora_a_dir.path.string(), 1.0f, false},
+			LoraSpec{"gone", fx.lora_b_dir.path.string(), 1.0f, false},
+		};
+
+		CinderServer srv;
+		std::string err;
+		CHECK(srv.start(sopts, &err) == 0, err.c_str());
+		CHECK(srv.wait_ready(15000u, &err) == 0, err.c_str());
+		const uint16_t port = srv.bound_port();
+
+		/* Even with --cors-origin *, unauthenticated /v1/loras mutations reject cross-origin/cross-site headers. */
+		{
+			JsonValue req = JsonValue::make_object();
+			req["name"] = "hot";
+			req["path"] = fx.lora_b_dir.path.string();
+			CHECK(http_call(port, "POST", "/v1/loras", json_stringify(req),
+			                {{"Origin", "https://evil.example"}})
+			                      .status == 403,
+			      "POST /v1/loras rejects cross-origin tab even with --cors-origin *");
+			CHECK(http_call(port, "DELETE", "/v1/loras/startup", "",
+			                {{"Sec-Fetch-Site", "cross-site"}})
+			                      .status == 403,
+			      "DELETE /v1/loras rejects cross-site tab even with --cors-origin *");
+		}
+
+		/* Delete startup adapter 'gone' and hot-load 'hot'. */
+		CHECK(http_call(port, "DELETE", "/v1/loras/gone").status == 200,
+		      "DELETE /v1/loras/gone succeeds");
+		{
+			JsonValue req = JsonValue::make_object();
+			req["name"] = "hot";
+			req["path"] = fx.lora_b_dir.path.string();
+			CHECK(http_call(port, "POST", "/v1/loras", json_stringify(req)).status ==
+			              200,
+			      "POST /v1/loras hot-loads 'hot'");
+		}
+
+		/* Enter Phase::Dormant and verify /v1/models, /v1/loras, and /api/tags stay consistent. */
+		CHECK(http_call(port, "POST", "/v1/memory/release", "{}").status == 200,
+		      "POST /v1/memory/release enters dormant state");
+		{
+			const HttpResp rm = http_call(port, "GET", "/v1/models");
+			CHECK(rm.status == 200 &&
+			              rm.body.find("\"test-model:startup\"") != std::string::npos &&
+			              rm.body.find("\"test-model:hot\"") != std::string::npos &&
+			              rm.body.find("\"test-model:gone\"") == std::string::npos,
+			      "dormant /v1/models preserves startup+hot and hides deleted gone");
+			const HttpResp rl = http_call(port, "GET", "/v1/loras");
+			CHECK(rl.status == 200 &&
+			              rl.body.find("\"startup\"") != std::string::npos &&
+			              rl.body.find("\"hot\"") != std::string::npos &&
+			              rl.body.find("\"gone\"") == std::string::npos,
+			      "dormant /v1/loras preserves startup+hot and hides deleted gone");
+			const HttpResp rt = http_call(port, "GET", "/api/tags");
+			CHECK(rt.status == 200 &&
+			              rt.body.find("\"test-model:startup\"") != std::string::npos &&
+			              rt.body.find("\"test-model:hot\"") != std::string::npos &&
+			              rt.body.find("\"test-model:gone\"") == std::string::npos,
+			      "dormant /api/tags preserves startup+hot and hides deleted gone");
+		}
+
+		/* Wake via completion: 'hot' and 'startup' must reload, 'gone' must stay unloaded (404). */
+		CHECK(http_call(
+			      port, "POST", "/v1/completions",
+			      R"({"model":"test-model:hot","prompt":"hello","max_tokens":4,"temperature":0})")
+		                      .status == 200,
+		      "hot-loaded adapter 'hot' survives dormancy wake");
+		CHECK(http_call(
+			      port, "POST", "/v1/completions",
+			      R"({"model":"test-model:startup","prompt":"hello","max_tokens":4,"temperature":0})")
+		                      .status == 200,
+		      "startup adapter 'startup' survives dormancy wake");
+		CHECK(http_call(
+			      port, "POST", "/v1/completions",
+			      R"({"model":"test-model:gone","prompt":"hello","max_tokens":4,"temperature":0})")
+		                      .status == 404,
+		      "deleted startup adapter 'gone' stays unloaded after dormancy wake");
+
+		/* Queue-time unload -ENOENT -> 404 on /v1/messages and /v1/responses. */
+		auto run_queued_unload_test = [&](const std::string &path,
+		                                  const std::string &req_body,
+		                                  int &out_status) -> void {
+			out_status = 0;
+			const std::string long_prompt(800u, 'a');
+			const std::string blocker_body =
+				std::string(R"({"model":"test-model","prompt":")") + long_prompt +
+				R"(","max_tokens":3000,"temperature":0})";
+			HttpResp blocker_resp;
+			std::thread t_blocker([&]() {
+				blocker_resp =
+					http_call(port, "POST", "/v1/completions", blocker_body);
+			});
+			bool saw_active = false;
+			for (int i = 0; i < 1000; ++i) {
+				const HttpResp st = http_call(port, "GET", "/v1/status");
+				if (st.status == 200 &&
+				    st.body.find("\"active_requests\":1") != std::string::npos) {
+					saw_active = true;
+					break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			CHECK(saw_active, "blocker request became active in /v1/status");
+			HttpResp target_resp;
+			std::thread t_target(
+				[&]() { target_resp = http_call(port, "POST", path, req_body); });
+			bool saw_queued = false;
+			for (int i = 0; i < 1000; ++i) {
+				const HttpResp st = http_call(port, "GET", "/v1/status");
+				if (st.status == 200 &&
+				    st.body.find("\"queued_requests\":1") != std::string::npos) {
+					saw_queued = true;
+					break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			CHECK(saw_queued, "target request entered queue_ in /v1/status");
+			const HttpResp del_resp = http_call(port, "DELETE", "/v1/loras/hot");
+			t_target.join();
+			t_blocker.join();
+			CHECK(del_resp.status == 200, "DELETE /v1/loras/hot during queue race");
+			CHECK(blocker_resp.status == 200, "blocker completion finished");
+			out_status = target_resp.status;
+		};
+
+		int msg_rc = 0;
+		run_queued_unload_test(
+			"/v1/messages",
+			R"({"model":"test-model:hot","max_tokens":4,"temperature":0,"messages":[{"role":"user","content":"hi"}]})",
+			msg_rc);
+		CHECK(msg_rc == 404, "/v1/messages queued before DELETE /v1/loras/hot returns 404");
+
+		/* Re-load 'hot' and repeat for /v1/responses. */
+		{
+			JsonValue req = JsonValue::make_object();
+			req["name"] = "hot";
+			req["path"] = fx.lora_b_dir.path.string();
+			CHECK(http_call(port, "POST", "/v1/loras", json_stringify(req)).status ==
+			              200,
+			      "re-load 'hot' for /v1/responses queue race");
+		}
+		int resp_rc = 0;
+		run_queued_unload_test(
+			"/v1/responses",
+			R"({"model":"test-model:hot","max_output_tokens":4,"temperature":0,"input":"hi"})",
+			resp_rc);
+		CHECK(resp_rc == 404,
+		      "/v1/responses queued before DELETE /v1/loras/hot returns 404");
+
+		srv.stop();
+	}
+
+	std::printf("[PASS] server_dormancy_cors_and_queue_errors\n");
+}
+
 } /* namespace */
 
 int main()
 {
 	SynthFixture fx;
 	test_engine_subbatching_and_kv_isolation(fx);
+	test_engine_score_and_project_loras(fx);
 	test_server_http_lora_api_and_selection(fx);
+	test_server_dormancy_cors_and_queue_errors(fx);
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_lora_serve: %d FAILURES\n", g_fails);

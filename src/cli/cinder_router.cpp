@@ -1760,11 +1760,10 @@ void CinderRouterServer::handle_connection(int client_fd)
 			slot_by_id[sl.id] = &sl;
 
 		JsonValue data = JsonValue::make_array();
-		auto make_entry = [&](const std::string &entry_id,
-				      const RouterModelConfig &m,
-				      const SlotStatus *sl,
-				      const std::string &profile_of,
-				      const std::string &alias_of) -> JsonValue {
+		auto make_entry = [&](const std::string &entry_id, const RouterModelConfig &m,
+		                      const SlotStatus *sl, const std::string &profile_of,
+		                      const std::string &alias_of,
+		                      const std::string &lora_name = "") -> JsonValue {
 			JsonValue item = JsonValue::make_object();
 			item["id"]       = entry_id;
 			item["object"]   = "model";
@@ -1793,7 +1792,11 @@ void CinderRouterServer::handle_connection(int client_fd)
 				item["profile_of"] = profile_of;
 			if (!alias_of.empty())
 				item["alias_of"] = alias_of;
-			if (profile_of.empty() && alias_of.empty()) {
+			if (!lora_name.empty()) {
+				item["parent"] = m.id;
+				item["lora"] = lora_name;
+			}
+			if (profile_of.empty() && alias_of.empty() && lora_name.empty()) {
 				if (!m.aliases.empty()) {
 					JsonValue al = JsonValue::make_array();
 					for (const auto &a : m.aliases)
@@ -1829,10 +1832,10 @@ void CinderRouterServer::handle_connection(int client_fd)
 					data.push_back(make_entry(alias + ":" + prof.name, m, sl, m.id, ""));
 			}
 			for (const auto &ln : m.lora_names) {
-				data.push_back(make_entry(m.id + ":" + ln, m, sl, m.id, ""));
+				data.push_back(make_entry(m.id + ":" + ln, m, sl, "", "", ln));
 				for (const auto &alias : m.aliases)
 					data.push_back(
-						make_entry(alias + ":" + ln, m, sl, m.id, ""));
+						make_entry(alias + ":" + ln, m, sl, "", "", ln));
 			}
 		}
 		JsonValue root = JsonValue::make_object();
@@ -1914,6 +1917,11 @@ void CinderRouterServer::handle_connection(int client_fd)
 				for (const auto &alias : m.aliases)
 					models.push_back(
 						make_tag(alias + ":" + prof.name, m.id, ""));
+			}
+			for (const auto &ln : m.lora_names) {
+				models.push_back(make_tag(m.id + ":" + ln, "", ""));
+				for (const auto &alias : m.aliases)
+					models.push_back(make_tag(alias + ":" + ln, "", ""));
 			}
 		}
 		JsonValue root = JsonValue::make_object();
@@ -2402,6 +2410,16 @@ void CinderRouterServer::handle_connection(int client_fd)
 		                    "model_not_found", "not_found_error",
 		                    "model not found: " + requested_model, cors.allow_origin,
 		                    cors.vary);
+		return;
+	}
+	if ((req.path == "/v1/embeddings" || req.path == "/v1/rerank" || req.path == "/rerank" ||
+	     req.path == "/api/embed" || req.path == "/api/embeddings") &&
+	    (!selected_lora.empty() || req_json.find("lora") != nullptr ||
+	     req_json.find("adapters") != nullptr)) {
+		send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
+		                    "unsupported_lora_selection", "invalid_request_error",
+		                    "per-request LoRA selection is not supported on " + req.path,
+		                    cors.allow_origin, cors.vary);
 		return;
 	}
 	const std::string canonical_id    = m_ptr->id;

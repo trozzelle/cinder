@@ -13,6 +13,8 @@
  */
 #include "cli/cinder_device_pool.h"
 #include "cli/cinder_router_config.h"
+#include "json.h"
+#include "lora.h"
 #include "model_fit.h"
 
 #include <arpa/inet.h>
@@ -2091,6 +2093,245 @@ void test_posix_child_ops()
 		    "symlink-safe log, SIGKILL escalation, crash, cancel\n");
 }
 
+void test_lora_per_layer_footprint_and_auto_isq()
+{
+	char tmpl[] = "/tmp/cinder_pool_lora_XXXXXX";
+	CHECK(::mkdtemp(tmpl) != nullptr);
+	const std::string root = tmpl;
+	const std::string lora_dir = root + "/lora";
+	const std::string model_dir = root + "/model";
+	CHECK(::mkdir(lora_dir.c_str(), 0755) == 0);
+	CHECK(::mkdir(model_dir.c_str(), 0755) == 0);
+
+	struct TensorSpec {
+		std::string name;
+		std::string dtype;
+		std::vector<uint64_t> shape;
+		size_t nbytes;
+	};
+	auto write_sf = [](const std::string &path, const std::vector<TensorSpec> &specs) {
+		JsonValue hdr = JsonValue::make_object();
+		size_t off = 0u;
+		for (const auto &t : specs) {
+			JsonValue e = JsonValue::make_object();
+			e["dtype"] = t.dtype;
+			JsonValue sh = JsonValue::make_array();
+			for (uint64_t d : t.shape)
+				sh.push_back(static_cast<int64_t>(d));
+			e["shape"] = std::move(sh);
+			JsonValue offs = JsonValue::make_array();
+			offs.push_back(static_cast<int64_t>(off));
+			offs.push_back(static_cast<int64_t>(off + t.nbytes));
+			e["data_offsets"] = std::move(offs);
+			hdr[t.name] = std::move(e);
+			off += t.nbytes;
+		}
+		std::string hs = json_stringify(hdr);
+		while ((hs.size() % 8u) != 0u)
+			hs.push_back(' ');
+		std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+		const uint64_t hlen = hs.size();
+		ofs.write(reinterpret_cast<const char *>(&hlen), 8);
+		ofs.write(hs.data(), static_cast<std::streamsize>(hs.size()));
+		std::vector<uint8_t> zeros(off, 0u);
+		if (!zeros.empty())
+			ofs.write(reinterpret_cast<const char *>(zeros.data()),
+			          static_cast<std::streamsize>(zeros.size()));
+	};
+
+	/* LoRA: layer 0 has rank=256, dim=512 (2 * 256 * 512 * 2 = 524,288 B FP16),
+	 * non-layer lm_head has rank=128, dim=512 (2 * 128 * 512 * 2 = 262,144 B FP16). */
+	{
+		std::ofstream ac(lora_dir + "/adapter_config.json",
+		                 std::ios::binary | std::ios::trunc);
+		ac << R"({"peft_type":"LORA","r":256,"lora_alpha":256,"rank_pattern":{"lm_head":128},"alpha_pattern":{"lm_head":128}})";
+	}
+	const uint64_t layer0_lora_bytes = 2ull * 256ull * 512ull * sizeof(uint16_t);
+	const uint64_t head_lora_bytes = 2ull * 128ull * 512ull * sizeof(uint16_t);
+	write_sf(lora_dir + "/adapter_model.safetensors",
+	         {{"model.layers.0.self_attn.q_proj.lora_A.weight",
+	           "F32",
+	           {256, 512},
+	           256ull * 512ull * 4ull},
+	          {"model.layers.0.self_attn.q_proj.lora_B.weight",
+	           "F32",
+	           {512, 256},
+	           512ull * 256ull * 4ull},
+	          {"lm_head.lora_A.weight", "F32", {128, 512}, 128ull * 512ull * 4ull},
+	          {"lm_head.lora_B.weight", "F32", {512, 128}, 512ull * 128ull * 4ull}});
+
+	/* 1. Per-layer LoRA attribution on LayerSplit (split_layer = 2 of 4). */
+	{
+		FakeCluster fc;
+		const uint64_t base_w = 24ull * kGiB;
+		fc.footprints["/models/base.gguf"] = make_footprint(base_w, /*layers=*/4u);
+
+		auto make_ls_cfg = [&](const std::vector<std::string> &loras) {
+			RouterModelConfig m;
+			m.id = "ls";
+			m.model = "/models/base.gguf";
+			m.model_path = "/models/base.gguf";
+			m.mode_auto = false;
+			m.mode = FitExecMode::LayerSplit;
+			m.first_gpu = FitGpuChoice::Metal;
+			m.second_gpu = FitGpuChoice::Hip;
+			m.split_layer = 2u;
+			m.loras = loras;
+			RouterConfig cfg;
+			cfg.models.push_back(m);
+			return cfg;
+		};
+
+		DevicePoolManager pool_base(fc.ops());
+		std::string err;
+		CHECK(pool_base.init(make_ls_cfg({}), &err) == 0);
+		auto r_base = pool_base.acquire("ls", 0u);
+		CHECK(r_base.ok());
+		const uint64_t m_base = r_base.plan.metal_bytes;
+		const uint64_t h_base = r_base.plan.hip_bytes;
+		r_base.lease.release();
+		pool_base.shutdown_all();
+
+		DevicePoolManager pool_lora(fc.ops());
+		CHECK(pool_lora.init(make_ls_cfg({"peft=" + lora_dir + ":1"}), &err) == 0);
+		auto r_lora = pool_lora.acquire("ls", 0u);
+		CHECK(r_lora.ok());
+		/* Layer 0 LoRA goes 100% to Metal (first GPU); lm_head splits 50/50 as non-layer. */
+		CHECK(r_lora.plan.metal_bytes == m_base + layer0_lora_bytes + head_lora_bytes / 2u);
+		CHECK(r_lora.plan.hip_bytes == h_base + head_lora_bytes / 2u);
+		r_lora.lease.release();
+		pool_lora.shutdown_all();
+	}
+
+	/* 2. weights="auto" accounts for m.loras during inspect_model_isq. */
+	{
+		{
+			std::ofstream cfg_f(model_dir + "/config.json",
+			                    std::ios::binary | std::ios::trunc);
+			cfg_f << R"({"model_type":"qwen3","vocab_size":512,"num_hidden_layers":2,"hidden_size":512,"intermediate_size":1024,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"tie_word_embeddings":false})";
+		}
+		std::vector<TensorSpec> bts = {
+			{"model.embed_tokens.weight", "F32", {512, 512}, 512ull * 512ull * 4ull},
+			{"model.norm.weight", "F32", {512}, 512ull * 4ull},
+			{"lm_head.weight", "F32", {512, 512}, 512ull * 512ull * 4ull},
+		};
+		for (int l = 0; l < 2; ++l) {
+			const std::string p = "model.layers." + std::to_string(l) + ".";
+			bts.push_back({p + "input_layernorm.weight", "F32", {512}, 512ull * 4ull});
+			bts.push_back({p + "post_attention_layernorm.weight",
+			               "F32",
+			               {512},
+			               512ull * 4ull});
+			bts.push_back({p + "self_attn.q_norm.weight", "F32", {128}, 128ull * 4ull});
+			bts.push_back({p + "self_attn.k_norm.weight", "F32", {128}, 128ull * 4ull});
+			bts.push_back({p + "self_attn.q_proj.weight",
+			               "F32",
+			               {512, 512},
+			               512ull * 512ull * 4ull});
+			bts.push_back({p + "self_attn.k_proj.weight",
+			               "F32",
+			               {256, 512},
+			               256ull * 512ull * 4ull});
+			bts.push_back({p + "self_attn.v_proj.weight",
+			               "F32",
+			               {256, 512},
+			               256ull * 512ull * 4ull});
+			bts.push_back({p + "self_attn.o_proj.weight",
+			               "F32",
+			               {512, 512},
+			               512ull * 512ull * 4ull});
+			bts.push_back({p + "mlp.gate_proj.weight",
+			               "F32",
+			               {1024, 512},
+			               1024ull * 512ull * 4ull});
+			bts.push_back({p + "mlp.up_proj.weight",
+			               "F32",
+			               {1024, 512},
+			               1024ull * 512ull * 4ull});
+			bts.push_back({p + "mlp.down_proj.weight",
+			               "F32",
+			               {512, 1024},
+			               512ull * 1024ull * 4ull});
+		}
+		write_sf(model_dir + "/model.safetensors", bts);
+
+		/* Also write a larger 8 MiB LoRA so it pushes base F32 over budget while Q8_0 fits. */
+		const std::string big_lora_dir = root + "/big_lora";
+		CHECK(::mkdir(big_lora_dir.c_str(), 0755) == 0);
+		{
+			std::ofstream ac(big_lora_dir + "/adapter_config.json",
+			                 std::ios::binary | std::ios::trunc);
+			ac << R"({"peft_type":"LORA","r":2048,"lora_alpha":2048})";
+		}
+		write_sf(big_lora_dir + "/adapter_model.safetensors",
+		         {{"model.layers.0.self_attn.q_proj.lora_A.weight",
+		           "F32",
+		           {2048, 512},
+		           2048ull * 512ull * 4ull},
+		          {"model.layers.0.self_attn.q_proj.lora_B.weight",
+		           "F32",
+		           {512, 2048},
+		           512ull * 2048ull * 4ull}});
+
+		const ChildProcessOps pops = make_posix_child_ops(InstallPaths{}, root);
+		ModelFootprint base_fp;
+		std::string err;
+		CHECK(pops.inspect_model(model_dir, KvCacheType::F16, KvCacheType::F16, base_fp,
+		                         &err) == 0);
+		/* Base model: ~32 MiB F32 + 520 MiB overhead + tiny KV (~560 MiB).
+		 * LoRA adds 8 MiB FP16. Size Metal budget to fit base F32 alone, but require
+		 * ISQ once the 8 MiB LoRA is added! */
+		const uint64_t need_base = base_fp.total_weight_bytes +
+		                           base_fp.runtime_overhead_bytes +
+		                           base_fp.kv_bytes_per_token * 512ull + 2ull * kMiB;
+		HardwareProfile tight_hw;
+		tight_hw.hip_available = false;
+		/* fit_resolve_metal_budget_bytes takes 90% of metal_working_set_bytes. */
+		tight_hw.metal_working_set_bytes = (need_base * 10ull) / 9ull + 1024ull;
+
+		RouterModelConfig m;
+		m.id = "auto-lora";
+		m.model = model_dir;
+		m.model_path = model_dir;
+		m.mode_auto = false;
+		m.mode = FitExecMode::SingleMetal;
+		m.context_len = 512u;
+		m.max_batch_size = 1u;
+		m.weights = "auto";
+
+		ModelFootprint fp_no_lora;
+		std::string resolved_no_lora;
+		CHECK(pops.inspect_model_isq(m, tight_hw, AutoPolicy::MetalOnly, 0u, 0u, fp_no_lora,
+		                             resolved_no_lora, &err) == 0);
+		CHECK_STR(resolved_no_lora, "none");
+
+		m.loras = {"big=" + big_lora_dir + ":1"};
+		ModelFootprint fp_with_lora;
+		std::string resolved_with_lora;
+		CHECK(pops.inspect_model_isq(m, tight_hw, AutoPolicy::MetalOnly, 0u, 0u,
+		                             fp_with_lora, resolved_with_lora, &err) == 0);
+		CHECK(resolved_with_lora != "none");
+		/* After adding LoRA footprint, plan_model_fit MUST fit cleanly. */
+		const uint64_t lora_bytes = 2ull * 2048ull * 512ull * sizeof(uint16_t);
+		fp_with_lora.total_weight_bytes += lora_bytes;
+		fp_with_lora.shared_trunk_bytes += lora_bytes;
+		fp_with_lora.per_layer_bytes[0] += lora_bytes;
+		FitRequest freq;
+		freq.requested_context_len = m.context_len;
+		freq.max_batch_size = m.max_batch_size.value_or(1u);
+		freq.mode_explicit = true;
+		freq.explicit_mode = FitExecMode::SingleMetal;
+		freq.policy = AutoPolicy::MetalOnly;
+		CHECK(plan_model_fit(fp_with_lora, tight_hw, freq).fits);
+	}
+
+	const std::string cmd = "rm -rf '" + root + "'";
+	int rc = std::system(cmd.c_str());
+	(void)rc;
+	std::printf(
+		"  [PASS] per-layer LoRA footprint attribution and weights=auto LoRA accounting\n");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -2128,6 +2369,7 @@ int main(int argc, char **argv)
 	test_auto_isq_cache_invalidation();
 	test_runtime_files();
 	test_posix_child_ops();
+	test_lora_per_layer_footprint_and_auto_isq();
 	std::printf("[PASS] test_device_pool: device-aware pool, eviction, pinning, TTL, crash recovery, POSIX child ops\n");
 	return 0;
 }
