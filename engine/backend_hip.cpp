@@ -2518,6 +2518,7 @@ public:
 		case FfnActivation::GeGluTanh:
 			return 1u;
 		case FfnActivation::SwiGlu:
+		case FfnActivation::GptOssSwiGlu:
 			break;
 		}
 		return 2u;

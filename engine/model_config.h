@@ -38,6 +38,7 @@ enum class ArchKind : uint32_t {
 	ModernBert = 12, /* ModernBERT / gte-modernbert / modernbert-reranker */
 	Gemma3 = 13,     /* Bidirectional EmbeddingGemma (Gemma 3 backbone) */
 	Phi3 = 14,       /* Phi-3 / Phi-4 (fused QKV & gate_up, partial RoPE, LongRoPE) */
+	GptOss = 15, /* OpenAI gpt-oss (attention sinks, softmax-after-top-k MoE, GptOssSwiGlu) */
 };
 
 enum class FfnActivation : uint8_t {
@@ -46,6 +47,8 @@ enum class FfnActivation : uint8_t {
 	GeluExact = 2,  /* 0.5 * x * (1 + erf(x / sqrt(2))) — 2-matrix BERT/XLM-R */
 	GeluTanh = 3,   /* 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))) */
 	GeGluExact = 4, /* gelu_exact(gate) * up — ModernBERT */
+	GptOssSwiGlu =
+		5, /* (g' / (1 + exp(-alpha * g'))) * (u' + up_bias), g'=min(g,L), u'=clamp(u,-L,L) */
 };
 
 enum class LayerKind : uint32_t {
@@ -709,7 +712,15 @@ struct ModelConfig {
 	bool     norm_topk_prob        = false;
 	bool     moe_router_sigmoid    = false; /* sigmoid gating (noaux_tc); false: softmax gating */
 	bool     has_router_bias       = false; /* e_score_correction_bias: biases expert selection only */
-	float    swiglu_limit          = 0.0f;  /* > 0: silu(min(gate, L)) * clamp(up, -L, L) in MoE experts */
+	float swiglu_limit = 0.0f; /* > 0: clamp limit L on SwiGLU / GptOssSwiGlu experts */
+
+	/* OpenAI gpt-oss (and reusable) attention sinks & MoE routing/activation knobs */
+	bool has_attn_sinks = false;         /* per-head scalar sink logits attn_sinks [n_heads] */
+	bool moe_softmax_after_topk = false; /* pick top-K logits first, then softmax over K */
+	bool moe_router_bias_pre_gate = false; /* add ffn_gate_inp.bias before top-K and softmax */
+	bool moe_gate_up_interleaved = false;  /* fused gate_up_exps layout: even=gate, odd=up */
+	float swiglu_alpha = 1.0f;             /* sigmoid gain (1.702 for gpt-oss) */
+	float swiglu_up_bias = 0.0f;           /* additive offset on clamped up (1.0 for gpt-oss) */
 
 	bool is_moe() const { return n_experts > 0u; }
 	bool has_mhc() const { return hc_mult > 1u; }
@@ -852,6 +863,26 @@ struct ModelConfig {
 		return (head_dim > 0u) ? (1.0f / std::sqrt(static_cast<float>(head_dim))) : 1.0f;
 	}
 };
+
+/*
+ * Exact OpenAI gpt-oss SwiGLU activation:
+ *   g' = (limit > 0) ? min(g, limit) : g       (upper clamp only)
+ *   u' = (limit > 0) ? clamp(u, -limit, limit) : u
+ *   y  = (g' / (1 + exp(-alpha * g'))) * (u' + up_bias)
+ */
+inline float gpt_oss_swiglu_f32(float g, float u, float limit, float alpha, float up_bias)
+{
+	if (limit > 0.0f) {
+		if (g > limit)
+			g = limit;
+		if (u > limit)
+			u = limit;
+		else if (u < -limit)
+			u = -limit;
+	}
+	const float sig = 1.0f / (1.0f + std::exp(-alpha * g));
+	return (g * sig) * (u + up_bias);
+}
 
 } /* namespace cinder */
 
