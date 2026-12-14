@@ -2431,13 +2431,30 @@ FUZZ_CXXFLAGS := $(FUZZ_OS_FLAGS) -std=c++20 -Wall -Wextra -Werror -O1 $(ASAN_DE
 FUZZ_BINS := $(FUZZ_DIR)/fuzz_json $(FUZZ_DIR)/fuzz_toml $(FUZZ_DIR)/fuzz_jinja $(FUZZ_DIR)/fuzz_grammar
 FUZZ_RUN_TARGETS := $(addprefix fuzz-run-,$(notdir $(FUZZ_BINS)))
 
+_FUZZ_MODE_CUR_CXX := $(shell sed -n '2p' $(FUZZ_MODE_FILE) 2>/dev/null)
+ifneq ($(_FUZZ_MODE_CUR_CXX),$(FUZZ_CXX))
+$(FUZZ_MODE_FILE): FORCE
+endif
 $(FUZZ_MODE_FILE):
 	@mkdir -p $(FUZZ_DIR)
+	@if [ -d "$(FUZZ_OBJ_DIR)" ]; then \
+		max_m=0; \
+		for f in $(FUZZ_OBJ_DIR)/*.o; do \
+			[ -e "$$f" ] || continue; \
+			m=$$(stat -f %m "$$f" 2>/dev/null || stat -c %Y "$$f" 2>/dev/null || echo 0); \
+			[ "$$m" -gt "$$max_m" ] && max_m=$$m; \
+		done; \
+		n=0; \
+		while [ "$$n" -lt 15 ] && [ "$$(date +%s)" -le "$$max_m" ]; do \
+			sleep 0.1; \
+			n=$$((n + 1)); \
+		done; \
+	fi
 	@if printf 'extern "C" int LLVMFuzzerTestOneInput(const unsigned char *, unsigned long) { return 0; }\n' | \
 		$(FUZZ_CXX) -x c++ -fsanitize=fuzzer,address,undefined - -o $(FUZZ_DIR)/.probe 2>/dev/null; then \
-		echo 1 > $@; \
+		printf '1\n%s\n' '$(FUZZ_CXX)' > $@; \
 	else \
-		echo 0 > $@; \
+		printf '0\n%s\n' '$(FUZZ_CXX)' > $@; \
 	fi
 	@rm -f $(FUZZ_DIR)/.probe
 
@@ -2445,7 +2462,7 @@ $(FUZZ_MODE_FILE):
 # build once and ccache caches every fuzz object across CI runs.
 define fuzz_compile
 @mkdir -p $(@D)
-@if [ "$$(cat $(FUZZ_MODE_FILE))" = "1" ]; then \
+@if [ "$$(sed -n '1p' $(FUZZ_MODE_FILE))" = "1" ]; then \
 	$(FUZZ_CXX) $(FUZZ_CXXFLAGS) -fsanitize=fuzzer-no-link,address,undefined -c $< -o $@; \
 else \
 	$(FUZZ_CXX) $(FUZZ_CXXFLAGS) -DCINDER_FUZZ_STANDALONE -fsanitize=address,undefined -c $< -o $@; \
@@ -2455,7 +2472,7 @@ endef
 define fuzz_link
 @mkdir -p $(@D)
 @rm -f $@ $@.standalone
-@if [ "$$(cat $(FUZZ_MODE_FILE))" = "1" ]; then \
+@if [ "$$(sed -n '1p' $(FUZZ_MODE_FILE))" = "1" ]; then \
 	$(FUZZ_CXX) $(FUZZ_OS_FLAGS) -fsanitize=fuzzer,address,undefined $(filter %.o,$^) -o $@ && \
 	echo "built libFuzzer target $@"; \
 else \
