@@ -378,7 +378,7 @@ int check_url_ssrf(NSURL *url, std::string *err)
 	int                redirects;
 	int                status;     /* 0 = ok, else negative errno */
 	BOOL               ssrfBlocked;
-	std::string        mimeType;
+	std::string mimeType;
 	std::string        message;
 	dispatch_semaphore_t done;
 }
@@ -540,8 +540,8 @@ namespace cinder {
 
 namespace {
 
-int fetch_url(const std::string &url_str, const MediaLoadOptions &opt,
-	      std::vector<uint8_t> &bytes, std::string *out_mime, std::string *err)
+int fetch_url(const std::string &url_str, const MediaLoadOptions &opt, std::vector<uint8_t> &bytes,
+              std::string *out_mime, std::string *err)
 {
 	if (out_mime)
 		out_mime->clear();
@@ -666,15 +666,24 @@ std::string mime_from_path(const std::string &path)
 	std::string ext = path.substr(dot);
 	for (char &ch : ext)
 		ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-	if (ext == ".gif")  return "image/gif";
-	if (ext == ".mp4")  return "video/mp4";
-	if (ext == ".mov")  return "video/quicktime";
-	if (ext == ".m4v")  return "video/x-m4v";
-	if (ext == ".webm") return "video/webm";
-	if (ext == ".png")  return "image/png";
-	if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
-	if (ext == ".webp") return "image/webp";
-	if (ext == ".pdf")  return "application/pdf";
+	if (ext == ".gif")
+		return "image/gif";
+	if (ext == ".mp4")
+		return "video/mp4";
+	if (ext == ".mov")
+		return "video/quicktime";
+	if (ext == ".m4v")
+		return "video/x-m4v";
+	if (ext == ".webm")
+		return "video/webm";
+	if (ext == ".png")
+		return "image/png";
+	if (ext == ".jpg" || ext == ".jpeg")
+		return "image/jpeg";
+	if (ext == ".webp")
+		return "image/webp";
+	if (ext == ".pdf")
+		return "application/pdf";
 	return {};
 }
 
@@ -852,8 +861,8 @@ int vision_decode_bytes(const uint8_t *data, size_t len, std::string_view mime_h
 }
 
 int vision_load_raw_uri(std::string_view uri, const MediaLoadOptions &opt,
-			std::vector<uint8_t> &out_bytes, std::string &out_mime,
-			std::string *err, bool allow_raw_base64)
+                        std::vector<uint8_t> &out_bytes, std::string &out_mime, std::string *err,
+                        bool allow_raw_base64)
 {
 	out_bytes.clear();
 	out_mime.clear();
@@ -875,7 +884,8 @@ int vision_load_raw_uri(std::string_view uri, const MediaLoadOptions &opt,
 		std::string_view mime = header.substr(0u, semi);
 		if (mime.find(',') != std::string_view::npos)
 			return fail(err, "data URI must be base64-encoded", -EINVAL);
-		const int rc = vision_decode_base64(rest.substr(b64_pos + 8u), out_bytes, opt.max_raw_bytes, err);
+		const int rc = vision_decode_base64(rest.substr(b64_pos + 8u), out_bytes,
+		                                    opt.max_raw_bytes, err);
 		if (rc == 0)
 			out_mime.assign(mime.data(), mime.size());
 		return rc;
@@ -893,8 +903,7 @@ int vision_load_raw_uri(std::string_view uri, const MediaLoadOptions &opt,
 }
 
 int vision_load_raw_file(const std::string &path, size_t max_raw_bytes,
-			 std::vector<uint8_t> &out_bytes, std::string &out_mime,
-			 std::string *err)
+                         std::vector<uint8_t> &out_bytes, std::string &out_mime, std::string *err)
 {
 	out_bytes.clear();
 	out_mime.clear();
@@ -941,7 +950,7 @@ int vision_load_raw_file(const std::string &path, size_t max_raw_bytes,
 }
 
 int vision_load_media_uri(std::string_view uri, const MediaLoadOptions &opt,
-			  std::vector<DecodedImage> &out, std::string *err, bool allow_raw_base64)
+                          std::vector<DecodedImage> &out, std::string *err, bool allow_raw_base64)
 {
 	std::vector<uint8_t> bytes;
 	std::string mime;
@@ -952,7 +961,7 @@ int vision_load_media_uri(std::string_view uri, const MediaLoadOptions &opt,
 }
 
 int vision_load_media_file(const std::string &path, const MediaLoadOptions &opt,
-			   std::vector<DecodedImage> &out, std::string *err)
+                           std::vector<DecodedImage> &out, std::string *err)
 {
 	if (!opt.allow_local_files)
 		return fail(err, "local file access is disabled for media inputs", -EPERM);

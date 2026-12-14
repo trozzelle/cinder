@@ -30,9 +30,11 @@
 #include <string>
 #include <vector>
 
-namespace cinder {
+namespace cinder
+{
 
-namespace {
+namespace
+{
 
 int fail(std::string *err, const char *msg, int code)
 {
@@ -41,8 +43,7 @@ int fail(std::string *err, const char *msg, int code)
 	return code;
 }
 
-template <class T>
-struct CFPtr {
+template <class T> struct CFPtr {
 	T p = nullptr;
 	CFPtr() = default;
 	explicit CFPtr(T v) : p(v) {}
@@ -53,11 +54,13 @@ struct CFPtr {
 		if (p)
 			CFRelease(p);
 	}
-	operator T() const { return p; }
+	operator T() const
+	{
+		return p;
+	}
 };
 
-template <class T>
-struct ObjCPtr {
+template <class T> struct ObjCPtr {
 	T p = nil;
 	ObjCPtr() = default;
 	explicit ObjCPtr(T v) : p(v) {}
@@ -68,7 +71,10 @@ struct ObjCPtr {
 		if (p)
 			[p release];
 	}
-	operator T() const { return p; }
+	operator T() const
+	{
+		return p;
+	}
 };
 
 struct CtxPtr {
@@ -97,7 +103,10 @@ struct FdGuard {
 	explicit FdGuard(int f) : fd(f) {}
 	FdGuard(const FdGuard &) = delete;
 	FdGuard &operator=(const FdGuard &) = delete;
-	~FdGuard() { close_fd(); }
+	~FdGuard()
+	{
+		close_fd();
+	}
 	void close_fd()
 	{
 		if (fd >= 0) {
@@ -108,7 +117,7 @@ struct FdGuard {
 };
 
 struct TempFileGuard {
-	int         fd = -1;
+	int fd = -1;
 	std::string path;
 	TempFileGuard() = default;
 	TempFileGuard(const TempFileGuard &) = delete;
@@ -130,10 +139,8 @@ struct TempFileGuard {
 
 inline uint32_t read_be32(const uint8_t *p)
 {
-	return (static_cast<uint32_t>(p[0]) << 24) |
-	       (static_cast<uint32_t>(p[1]) << 16) |
-	       (static_cast<uint32_t>(p[2]) << 8) |
-	       static_cast<uint32_t>(p[3]);
+	return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+	       (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
 }
 
 bool ci_eq(std::string_view a, std::string_view b)
@@ -168,10 +175,14 @@ std::string lower_ext(const std::string &path)
 
 const char *mime_for_video_ext(std::string_view ext)
 {
-	if (ext == ".mp4")  return "video/mp4";
-	if (ext == ".mov")  return "video/quicktime";
-	if (ext == ".m4v")  return "video/x-m4v";
-	if (ext == ".webm") return "video/webm";
+	if (ext == ".mp4")
+		return "video/mp4";
+	if (ext == ".mov")
+		return "video/quicktime";
+	if (ext == ".m4v")
+		return "video/x-m4v";
+	if (ext == ".webm")
+		return "video/webm";
 	return nullptr;
 }
 
@@ -210,7 +221,8 @@ bool mime_allows_video(std::string_view mime)
  * Identify supported video container (.mp4, .mov, .m4v, .webm) from container
  * magic bytes (with MIME hint for sub-flavor selection). Rejects images/PDF/garbage.
  */
-bool detect_video_container_ext(const uint8_t *d, size_t n, std::string_view mime, std::string &out_ext)
+bool detect_video_container_ext(const uint8_t *d, size_t n, std::string_view mime,
+                                std::string &out_ext)
 {
 	out_ext.clear();
 	if (!d || n < 4u || has_non_video_magic(d, n) || !mime_allows_video(mime))
@@ -225,25 +237,24 @@ bool detect_video_container_ext(const uint8_t *d, size_t n, std::string_view mim
 	/* ISO Base Media File Format / QuickTime atom header */
 	if (n >= 8u) {
 		const uint32_t atom_sz = read_be32(d);
-		const bool valid_sz = (atom_sz == 0u) || (atom_sz == 1u && n >= 16u) || (atom_sz >= 8u);
+		const bool valid_sz =
+			(atom_sz == 0u) || (atom_sz == 1u && n >= 16u) || (atom_sz >= 8u);
 		if (!valid_sz)
 			return false;
 		if (std::memcmp(d + 4, "ftyp", 4u) == 0 && n >= 12u) {
 			if (std::memcmp(d + 8, "qt  ", 4u) == 0 || ci_eq(mime, "video/quicktime"))
 				out_ext = ".mov";
 			else if (std::memcmp(d + 8, "M4V ", 4u) == 0 ||
-				 std::memcmp(d + 8, "M4VH", 4u) == 0 ||
-				 std::memcmp(d + 8, "M4VP", 4u) == 0 ||
-				 ci_eq(mime, "video/x-m4v") || ci_eq(mime, "video/m4v"))
+			         std::memcmp(d + 8, "M4VH", 4u) == 0 ||
+			         std::memcmp(d + 8, "M4VP", 4u) == 0 ||
+			         ci_eq(mime, "video/x-m4v") || ci_eq(mime, "video/m4v"))
 				out_ext = ".m4v";
 			else
 				out_ext = ".mp4";
 			return true;
 		}
-		if (std::memcmp(d + 4, "moov", 4u) == 0 ||
-		    std::memcmp(d + 4, "mdat", 4u) == 0 ||
-		    std::memcmp(d + 4, "wide", 4u) == 0 ||
-		    std::memcmp(d + 4, "free", 4u) == 0 ||
+		if (std::memcmp(d + 4, "moov", 4u) == 0 || std::memcmp(d + 4, "mdat", 4u) == 0 ||
+		    std::memcmp(d + 4, "wide", 4u) == 0 || std::memcmp(d + 4, "free", 4u) == 0 ||
 		    std::memcmp(d + 4, "skip", 4u) == 0) {
 			if (ci_eq(mime, "video/mp4"))
 				out_ext = ".mp4";
@@ -277,8 +288,8 @@ bool cf_number_f64(CFDictionaryRef d, CFStringRef key, double &v)
 	return CFNumberGetValue(static_cast<CFNumberRef>(n), kCFNumberFloat64Type, &v);
 }
 
-void bounded_dimensions(uint64_t src_w, uint64_t src_h, uint32_t max_dim,
-			uint32_t &out_w, uint32_t &out_h)
+void bounded_dimensions(uint64_t src_w, uint64_t src_h, uint32_t max_dim, uint32_t &out_w,
+                        uint32_t &out_h)
 {
 	const uint64_t longest = std::max(src_w, src_h);
 	if (longest <= max_dim) {
@@ -287,10 +298,12 @@ void bounded_dimensions(uint64_t src_w, uint64_t src_h, uint32_t max_dim,
 		return;
 	}
 	const double scale = static_cast<double>(max_dim) / static_cast<double>(longest);
-	out_w = std::clamp<uint32_t>(static_cast<uint32_t>(std::floor(static_cast<double>(src_w) * scale + 0.5)),
-				     1u, max_dim);
-	out_h = std::clamp<uint32_t>(static_cast<uint32_t>(std::floor(static_cast<double>(src_h) * scale + 0.5)),
-				     1u, max_dim);
+	out_w = std::clamp<uint32_t>(
+		static_cast<uint32_t>(std::floor(static_cast<double>(src_w) * scale + 0.5)), 1u,
+		max_dim);
+	out_h = std::clamp<uint32_t>(
+		static_cast<uint32_t>(std::floor(static_cast<double>(src_h) * scale + 0.5)), 1u,
+		max_dim);
 }
 
 bool render_cgimage_rgb8(CGImageRef cg, uint32_t w, uint32_t h, DecodedImage &out)
@@ -303,16 +316,18 @@ bool render_cgimage_rgb8(CGImageRef cg, uint32_t w, uint32_t h, DecodedImage &ou
 	std::vector<uint8_t> rgbx(static_cast<size_t>(w) * h * 4u, 0xFFu);
 	CtxPtr ctx;
 	ctx.p = CGBitmapContextCreate(rgbx.data(), w, h, 8u, static_cast<size_t>(w) * 4u, cs.p,
-				      static_cast<uint32_t>(kCGImageAlphaNoneSkipLast) |
-				      static_cast<uint32_t>(kCGBitmapByteOrder32Big));
+	                              static_cast<uint32_t>(kCGImageAlphaNoneSkipLast) |
+	                                      static_cast<uint32_t>(kCGBitmapByteOrder32Big));
 	if (!ctx.p)
 		return false;
 	CGContextSetRGBFillColor(ctx.p, 1.0, 1.0, 1.0, 1.0);
-	CGContextFillRect(ctx.p, CGRectMake(0, 0, static_cast<CGFloat>(w), static_cast<CGFloat>(h)));
+	CGContextFillRect(ctx.p,
+	                  CGRectMake(0, 0, static_cast<CGFloat>(w), static_cast<CGFloat>(h)));
 	CGContextSetInterpolationQuality(ctx.p, kCGInterpolationHigh);
-	CGContextDrawImage(ctx.p, CGRectMake(0, 0, static_cast<CGFloat>(w), static_cast<CGFloat>(h)), cg);
+	CGContextDrawImage(ctx.p,
+	                   CGRectMake(0, 0, static_cast<CGFloat>(w), static_cast<CGFloat>(h)), cg);
 
-	out.width  = w;
+	out.width = w;
 	out.height = h;
 	out.rgb.resize(static_cast<size_t>(w) * h * 3u);
 	const uint8_t *s = rgbx.data();
@@ -332,8 +347,10 @@ int check_gif_descriptor_bounds(const uint8_t *data, size_t len, std::string *er
 {
 	if (!data || len < 13u || !has_gif_magic(data, len))
 		return 0;
-	const uint64_t lsd_w = static_cast<uint64_t>(data[6]) | (static_cast<uint64_t>(data[7]) << 8);
-	const uint64_t lsd_h = static_cast<uint64_t>(data[8]) | (static_cast<uint64_t>(data[9]) << 8);
+	const uint64_t lsd_w =
+		static_cast<uint64_t>(data[6]) | (static_cast<uint64_t>(data[7]) << 8);
+	const uint64_t lsd_h =
+		static_cast<uint64_t>(data[8]) | (static_cast<uint64_t>(data[9]) << 8);
 	if (lsd_w > static_cast<uint64_t>(kMaxGifRawDim) ||
 	    lsd_h > static_cast<uint64_t>(kMaxGifRawDim) ||
 	    lsd_w * lsd_h > kMaxRequestDecodedPixels)
@@ -373,13 +390,14 @@ int check_gif_descriptor_bounds(const uint8_t *data, size_t len, std::string *er
 			if (pos + 10u > len)
 				break;
 			const uint64_t fw = static_cast<uint64_t>(data[pos + 5u]) |
-					    (static_cast<uint64_t>(data[pos + 6u]) << 8);
+			                    (static_cast<uint64_t>(data[pos + 6u]) << 8);
 			const uint64_t fh = static_cast<uint64_t>(data[pos + 7u]) |
-					    (static_cast<uint64_t>(data[pos + 8u]) << 8);
+			                    (static_cast<uint64_t>(data[pos + 8u]) << 8);
 			if (fw > static_cast<uint64_t>(kMaxGifRawDim) ||
 			    fh > static_cast<uint64_t>(kMaxGifRawDim) ||
 			    fw * fh > kMaxRequestDecodedPixels)
-				return fail(err, "GIF frame dimensions exceed decompression limit", -EFBIG);
+				return fail(err, "GIF frame dimensions exceed decompression limit",
+				            -EFBIG);
 			const uint8_t packed = data[pos + 9u];
 			pos += 10u;
 			if (packed & 0x80u) {
@@ -400,15 +418,15 @@ int check_gif_descriptor_bounds(const uint8_t *data, size_t len, std::string *er
 }
 
 int decode_gif_bytes(const uint8_t *data, size_t len, const VideoLoadOptions &opt,
-		     DecodedVideo &out, std::string *err)
+                     DecodedVideo &out, std::string *err)
 {
 	const int desc_rc = check_gif_descriptor_bounds(data, len, err);
 	if (desc_rc != 0)
 		return desc_rc;
 
 	@autoreleasepool {
-		CFPtr<CFDataRef> cfd(CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, data,
-								 static_cast<CFIndex>(len), kCFAllocatorNull));
+		CFPtr<CFDataRef> cfd(CFDataCreateWithBytesNoCopy(
+			kCFAllocatorDefault, data, static_cast<CFIndex>(len), kCFAllocatorNull));
 		if (!cfd.p)
 			return fail(err, "failed to wrap GIF bytes", -ENOMEM);
 
@@ -429,24 +447,35 @@ int decode_gif_bytes(const uint8_t *data, size_t len, const VideoLoadOptions &op
 		CFPtr<CFDictionaryRef> cprops(CGImageSourceCopyProperties(src.p, nullptr));
 		CFArrayRef frame_info = nullptr;
 		if (cprops.p) {
-			CFTypeRef raw_cgif = CFDictionaryGetValue(cprops.p, kCGImagePropertyGIFDictionary);
+			CFTypeRef raw_cgif =
+				CFDictionaryGetValue(cprops.p, kCGImagePropertyGIFDictionary);
 			if (raw_cgif && CFGetTypeID(raw_cgif) == CFDictionaryGetTypeID()) {
 				CFDictionaryRef cgif = static_cast<CFDictionaryRef>(raw_cgif);
-				has_cw = cf_number_i64(cgif, kCGImagePropertyGIFCanvasPixelWidth, cw);
-				has_ch = cf_number_i64(cgif, kCGImagePropertyGIFCanvasPixelHeight, ch);
-				if ((has_cw && cw > kMaxGifRawDim) || (has_ch && ch > kMaxGifRawDim) ||
+				has_cw = cf_number_i64(cgif, kCGImagePropertyGIFCanvasPixelWidth,
+				                       cw);
+				has_ch = cf_number_i64(cgif, kCGImagePropertyGIFCanvasPixelHeight,
+				                       ch);
+				if ((has_cw && cw > kMaxGifRawDim) ||
+				    (has_ch && ch > kMaxGifRawDim) ||
 				    (has_cw && has_ch && cw > 0 && ch > 0 &&
-				     static_cast<uint64_t>(cw) * static_cast<uint64_t>(ch) > kMaxRequestDecodedPixels))
-					return fail(err, "GIF canvas dimensions exceed decompression limit", -EFBIG);
+				     static_cast<uint64_t>(cw) * static_cast<uint64_t>(ch) >
+				             kMaxRequestDecodedPixels))
+					return fail(
+						err,
+						"GIF canvas dimensions exceed decompression limit",
+						-EFBIG);
 				if ((has_cw && cw <= 0) || (has_ch && ch <= 0))
-					return fail(err, "GIF canvas has invalid dimensions", -EINVAL);
-				CFTypeRef raw_fi = CFDictionaryGetValue(cgif, kCGImagePropertyGIFFrameInfoArray);
+					return fail(err, "GIF canvas has invalid dimensions",
+					            -EINVAL);
+				CFTypeRef raw_fi = CFDictionaryGetValue(
+					cgif, kCGImagePropertyGIFFrameInfoArray);
 				if (raw_fi && CFGetTypeID(raw_fi) == CFArrayGetTypeID())
 					frame_info = static_cast<CFArrayRef>(raw_fi);
 			}
 		}
 
-		CFPtr<CFDictionaryRef> props0(CGImageSourceCopyPropertiesAtIndex(src.p, 0u, nullptr));
+		CFPtr<CFDictionaryRef> props0(
+			CGImageSourceCopyPropertiesAtIndex(src.p, 0u, nullptr));
 		int64_t pw = 0, ph = 0;
 		const bool has_p0_w = cf_number_i64(props0.p, kCGImagePropertyPixelWidth, pw);
 		const bool has_p0_h = cf_number_i64(props0.p, kCGImagePropertyPixelHeight, ph);
@@ -457,12 +486,13 @@ int decode_gif_bytes(const uint8_t *data, size_t len, const VideoLoadOptions &op
 		if (pw <= 0 || ph <= 0)
 			return fail(err, "cannot determine GIF frame dimensions", -EINVAL);
 		if (pw > kMaxGifRawDim || ph > kMaxGifRawDim ||
-		    static_cast<uint64_t>(pw) * static_cast<uint64_t>(ph) > kMaxRequestDecodedPixels)
+		    static_cast<uint64_t>(pw) * static_cast<uint64_t>(ph) >
+		            kMaxRequestDecodedPixels)
 			return fail(err, "GIF frame dimensions exceed decompression limit", -EFBIG);
 
 		uint32_t out_w = 0u, out_h = 0u;
 		bounded_dimensions(static_cast<uint64_t>(pw), static_cast<uint64_t>(ph),
-				   opt.max_frame_dim, out_w, out_h);
+		                   opt.max_frame_dim, out_w, out_h);
 		const uint64_t frame_px = static_cast<uint64_t>(out_w) * out_h;
 		if (frame_px > kMaxRequestDecodedPixels)
 			return fail(err, "GIF frame exceeds decoded pixel budget", -EFBIG);
@@ -474,28 +504,41 @@ int decode_gif_bytes(const uint8_t *data, size_t len, const VideoLoadOptions &op
 			start_times[i] = cum;
 			double delay = 0.1;
 			bool got_delay = false;
-			CFPtr<CFDictionaryRef> fprops(CGImageSourceCopyPropertiesAtIndex(src.p, i, nullptr));
+			CFPtr<CFDictionaryRef> fprops(
+				CGImageSourceCopyPropertiesAtIndex(src.p, i, nullptr));
 			if (fprops.p) {
 				int64_t fw = 0, fh = 0;
-				const bool has_fw = cf_number_i64(fprops.p, kCGImagePropertyPixelWidth, fw);
-				const bool has_fh = cf_number_i64(fprops.p, kCGImagePropertyPixelHeight, fh);
-				if ((has_fw && fw > kMaxGifRawDim) || (has_fh && fh > kMaxGifRawDim) ||
+				const bool has_fw =
+					cf_number_i64(fprops.p, kCGImagePropertyPixelWidth, fw);
+				const bool has_fh =
+					cf_number_i64(fprops.p, kCGImagePropertyPixelHeight, fh);
+				if ((has_fw && fw > kMaxGifRawDim) ||
+				    (has_fh && fh > kMaxGifRawDim) ||
 				    (has_fw && has_fh && fw > 0 && fh > 0 &&
-				     static_cast<uint64_t>(fw) * static_cast<uint64_t>(fh) > kMaxRequestDecodedPixels))
-					return fail(err, "GIF frame dimensions exceed decompression limit", -EFBIG);
+				     static_cast<uint64_t>(fw) * static_cast<uint64_t>(fh) >
+				             kMaxRequestDecodedPixels))
+					return fail(
+						err,
+						"GIF frame dimensions exceed decompression limit",
+						-EFBIG);
 				if ((has_fw && fw <= 0) || (has_fh && fh <= 0))
 					frame_invalid_dim[i] = true;
 
-				CFTypeRef raw_gif = CFDictionaryGetValue(fprops.p, kCGImagePropertyGIFDictionary);
+				CFTypeRef raw_gif = CFDictionaryGetValue(
+					fprops.p, kCGImagePropertyGIFDictionary);
 				if (raw_gif && CFGetTypeID(raw_gif) == CFDictionaryGetTypeID()) {
-					CFDictionaryRef gif_dict = static_cast<CFDictionaryRef>(raw_gif);
+					CFDictionaryRef gif_dict =
+						static_cast<CFDictionaryRef>(raw_gif);
 					double d = 0.0;
-					if (cf_number_f64(gif_dict, kCGImagePropertyGIFUnclampedDelayTime, d) &&
+					if (cf_number_f64(gif_dict,
+					                  kCGImagePropertyGIFUnclampedDelayTime,
+					                  d) &&
 					    std::isfinite(d) && d >= 0.01) {
 						delay = d;
 						got_delay = true;
-					} else if (cf_number_f64(gif_dict, kCGImagePropertyGIFDelayTime, d) &&
-						   std::isfinite(d) && d >= 0.01) {
+					} else if (cf_number_f64(gif_dict,
+					                         kCGImagePropertyGIFDelayTime, d) &&
+					           std::isfinite(d) && d >= 0.01) {
 						delay = d;
 						got_delay = true;
 					}
@@ -503,15 +546,19 @@ int decode_gif_bytes(const uint8_t *data, size_t len, const VideoLoadOptions &op
 			}
 			if (!got_delay && frame_info &&
 			    static_cast<CFIndex>(i) < CFArrayGetCount(frame_info)) {
-				CFTypeRef item = CFArrayGetValueAtIndex(frame_info, static_cast<CFIndex>(i));
+				CFTypeRef item =
+					CFArrayGetValueAtIndex(frame_info, static_cast<CFIndex>(i));
 				if (item && CFGetTypeID(item) == CFDictionaryGetTypeID()) {
 					CFDictionaryRef fdict = static_cast<CFDictionaryRef>(item);
 					double d = 0.0;
-					if (cf_number_f64(fdict, kCGImagePropertyGIFUnclampedDelayTime, d) &&
+					if (cf_number_f64(fdict,
+					                  kCGImagePropertyGIFUnclampedDelayTime,
+					                  d) &&
 					    std::isfinite(d) && d >= 0.01) {
 						delay = d;
-					} else if (cf_number_f64(fdict, kCGImagePropertyGIFDelayTime, d) &&
-						   std::isfinite(d) && d >= 0.01) {
+					} else if (cf_number_f64(fdict,
+					                         kCGImagePropertyGIFDelayTime, d) &&
+					           std::isfinite(d) && d >= 0.01) {
 						delay = d;
 					}
 				}
@@ -519,24 +566,23 @@ int decode_gif_bytes(const uint8_t *data, size_t len, const VideoLoadOptions &op
 			cum += delay;
 		}
 		const double duration_sec = cum;
-		const double source_fps = (duration_sec > 0.0)
-						  ? (static_cast<double>(n_src) / duration_sec)
-						  : 10.0;
+		const double source_fps =
+			(duration_sec > 0.0) ? (static_cast<double>(n_src) / duration_sec) : 10.0;
 		const uint32_t total_frames_u32 =
 			(n_src > static_cast<size_t>(std::numeric_limits<uint32_t>::max()))
-				? std::numeric_limits<uint32_t>::max()
-				: static_cast<uint32_t>(n_src);
+		                ? std::numeric_limits<uint32_t>::max()
+		                : static_cast<uint32_t>(n_src);
 
-		const std::vector<double> sample_times = vision_plan_video_sample_times(
-			duration_sec, source_fps, total_frames_u32,
-			opt.fps, opt.min_frames, opt.max_frames);
+		const std::vector<double> sample_times =
+			vision_plan_video_sample_times(duration_sec, source_fps, total_frames_u32,
+			                               opt.fps, opt.min_frames, opt.max_frames);
 		if (sample_times.empty())
 			return fail(err, "failed to plan GIF sample timestamps", -EINVAL);
 		if (frame_px == 0u || sample_times.size() > kMaxRequestDecodedPixels / frame_px)
 			return fail(err, "decoded GIF frames exceed pixel budget", -EFBIG);
 
 		DecodedVideo result;
-		result.source_fps   = source_fps;
+		result.source_fps = source_fps;
 		result.duration_sec = duration_sec;
 		result.frames.reserve(sample_times.size());
 		result.timestamps_sec.reserve(sample_times.size());
@@ -549,13 +595,14 @@ int decode_gif_bytes(const uint8_t *data, size_t len, const VideoLoadOptions &op
 
 			auto it = std::upper_bound(start_times.begin(), start_times.end(), t);
 			size_t idx = (it == start_times.begin())
-					     ? 0u
-					     : static_cast<size_t>((it - start_times.begin()) - 1);
+			                     ? 0u
+			                     : static_cast<size_t>((it - start_times.begin()) - 1);
 			if (idx >= n_src)
 				idx = n_src - 1u;
 
 			if (frame_invalid_dim[idx])
-				return fail(err, "sampled GIF frame has invalid dimensions", -EINVAL);
+				return fail(err, "sampled GIF frame has invalid dimensions",
+				            -EINVAL);
 
 			CFPtr<CGImageRef> cg(CGImageSourceCreateImageAtIndex(src.p, idx, nullptr));
 			if (!cg.p)
@@ -566,8 +613,12 @@ int decode_gif_bytes(const uint8_t *data, size_t len, const VideoLoadOptions &op
 				return fail(err, "decoded GIF frame has zero dimensions", -EINVAL);
 			if (iw > static_cast<size_t>(kMaxGifRawDim) ||
 			    ih > static_cast<size_t>(kMaxGifRawDim) ||
-			    static_cast<uint64_t>(iw) * static_cast<uint64_t>(ih) > kMaxRequestDecodedPixels)
-				return fail(err, "decoded GIF frame dimensions exceed decompression limit", -EFBIG);
+			    static_cast<uint64_t>(iw) * static_cast<uint64_t>(ih) >
+			            kMaxRequestDecodedPixels)
+				return fail(
+					err,
+					"decoded GIF frame dimensions exceed decompression limit",
+					-EFBIG);
 
 			DecodedImage frame;
 			if (!render_cgimage_rgb8(cg.p, out_w, out_h, frame))
@@ -585,25 +636,25 @@ int decode_gif_bytes(const uint8_t *data, size_t len, const VideoLoadOptions &op
 
 struct TrackLoadResult {
 	NSArray<AVAssetTrack *> *tracks = nil;
-	NSError                 *error  = nil;
+	NSError *error = nil;
 };
 
 struct FrameGenResult {
-	CGImageRef  image      = nullptr;
-	CMTime      actualTime = kCMTimeInvalid;
-	NSError    *error      = nil;
+	CGImageRef image = nullptr;
+	CMTime actualTime = kCMTimeInvalid;
+	NSError *error = nil;
 };
 
-int decode_avfoundation_url(NSURL *url, const VideoLoadOptions &opt,
-			    DecodedVideo &out, std::string *err,
-			    const char *override_mime = nullptr)
+int decode_avfoundation_url(NSURL *url, const VideoLoadOptions &opt, DecodedVideo &out,
+                            std::string *err, const char *override_mime = nullptr)
 {
 	if (!url)
 		return fail(err, "invalid video URL", -EINVAL);
 	@autoreleasepool {
 		NSMutableDictionary *assetOpts = [NSMutableDictionary dictionaryWithDictionary:@{
-			AVURLAssetPreferPreciseDurationAndTimingKey: @YES,
-			AVURLAssetReferenceRestrictionsKey: @(AVAssetReferenceRestrictionForbidAll),
+			AVURLAssetPreferPreciseDurationAndTimingKey : @YES,
+			AVURLAssetReferenceRestrictionsKey :
+				@(AVAssetReferenceRestrictionForbidAll),
 		}];
 		if (override_mime && override_mime[0] != '\0') {
 			NSString *ns_mime = [NSString stringWithUTF8String:override_mime];
@@ -623,16 +674,17 @@ int decode_avfoundation_url(NSURL *url, const VideoLoadOptions &opt,
 		dispatch_semaphore_t track_block_sem = track_sem.s;
 		dispatch_retain(track_block_sem);
 		[asset.p loadTracksWithMediaType:AVMediaTypeVideo
-			       completionHandler:^(NSArray<AVAssetTrack *> *loaded, NSError *loadErr) {
-			track_ptr->tracks = loaded ? [loaded retain] : nil;
-			track_ptr->error  = loadErr ? [loadErr retain] : nil;
-			dispatch_semaphore_signal(track_block_sem);
-			dispatch_release(track_block_sem);
-		}];
+			       completionHandler:^(NSArray<AVAssetTrack *> *loaded,
+			                           NSError *loadErr) {
+				 track_ptr->tracks = loaded ? [loaded retain] : nil;
+				 track_ptr->error = loadErr ? [loadErr retain] : nil;
+				 dispatch_semaphore_signal(track_block_sem);
+				 dispatch_release(track_block_sem);
+			       }];
 
 		const int64_t track_timeout_ns = 30ll * 1000000000ll;
-		if (dispatch_semaphore_wait(track_sem.s,
-					    dispatch_time(DISPATCH_TIME_NOW, track_timeout_ns)) != 0) {
+		if (dispatch_semaphore_wait(
+			    track_sem.s, dispatch_time(DISPATCH_TIME_NOW, track_timeout_ns)) != 0) {
 			[asset.p cancelLoading];
 			dispatch_semaphore_wait(track_sem.s, DISPATCH_TIME_FOREVER);
 			ObjCPtr<NSArray<AVAssetTrack *> *> drop_tracks(track_res.tracks);
@@ -644,7 +696,7 @@ int decode_avfoundation_url(NSURL *url, const VideoLoadOptions &opt,
 
 		if (track_err.p && (!tracks.p || [tracks.p count] == 0u)) {
 			const std::string msg = std::string("failed to load video track: ") +
-						[[track_err.p localizedDescription] UTF8String];
+			                        [[track_err.p localizedDescription] UTF8String];
 			return fail(err, msg.c_str(), -EINVAL);
 		}
 		if (!tracks.p || [tracks.p count] == 0u)
@@ -666,33 +718,36 @@ int decode_avfoundation_url(NSURL *url, const VideoLoadOptions &opt,
 
 		const float nominal_fps = [track nominalFrameRate];
 		const double source_fps = (std::isfinite(nominal_fps) && nominal_fps > 0.0f)
-						  ? static_cast<double>(nominal_fps)
-						  : 24.0;
+		                                  ? static_cast<double>(nominal_fps)
+		                                  : 24.0;
 		const double total_frames_d = std::floor(duration_sec * source_fps + 0.5);
 		const uint32_t total_frames =
-			(total_frames_d >= static_cast<double>(std::numeric_limits<uint32_t>::max()))
-				? std::numeric_limits<uint32_t>::max()
-				: ((total_frames_d >= 1.0) ? static_cast<uint32_t>(total_frames_d) : 1u);
+			(total_frames_d >=
+			 static_cast<double>(std::numeric_limits<uint32_t>::max()))
+		                ? std::numeric_limits<uint32_t>::max()
+		                : ((total_frames_d >= 1.0) ? static_cast<uint32_t>(total_frames_d)
+		                                           : 1u);
 
-		const std::vector<double> sample_times = vision_plan_video_sample_times(
-			duration_sec, source_fps, total_frames,
-			opt.fps, opt.min_frames, opt.max_frames);
+		const std::vector<double> sample_times =
+			vision_plan_video_sample_times(duration_sec, source_fps, total_frames,
+			                               opt.fps, opt.min_frames, opt.max_frames);
 		if (sample_times.empty())
 			return fail(err, "failed to plan video sample timestamps", -EINVAL);
 
-		ObjCPtr<AVAssetImageGenerator *> gen([[AVAssetImageGenerator alloc] initWithAsset:asset.p]);
+		ObjCPtr<AVAssetImageGenerator *> gen(
+			[[AVAssetImageGenerator alloc] initWithAsset:asset.p]);
 		if (!gen.p)
 			return fail(err, "failed to create AVAssetImageGenerator", -ENOMEM);
 
 		gen.p.appliesPreferredTrackTransform = YES;
 		gen.p.maximumSize = CGSizeMake(static_cast<CGFloat>(opt.max_frame_dim),
-					       static_cast<CGFloat>(opt.max_frame_dim));
+		                               static_cast<CGFloat>(opt.max_frame_dim));
 		const CMTime tol = CMTimeMakeWithSeconds(0.05, 600);
 		gen.p.requestedTimeToleranceBefore = tol;
-		gen.p.requestedTimeToleranceAfter  = tol;
+		gen.p.requestedTimeToleranceAfter = tol;
 
 		DecodedVideo result;
-		result.source_fps   = source_fps;
+		result.source_fps = source_fps;
 		result.duration_sec = duration_sec;
 		result.frames.reserve(sample_times.size());
 		result.timestamps_sec.reserve(sample_times.size());
@@ -713,17 +768,22 @@ int decode_avfoundation_url(NSURL *url, const VideoLoadOptions &opt,
 			dispatch_retain(frame_block_sem);
 
 			[gen.p generateCGImageAsynchronouslyForTime:req_time
-						  completionHandler:^(CGImageRef img, CMTime actualTime, NSError *genErr) {
-				frame_ptr->image      = img ? CGImageRetain(img) : nullptr;
-				frame_ptr->actualTime = actualTime;
-				frame_ptr->error      = genErr ? [genErr retain] : nil;
-				dispatch_semaphore_signal(frame_block_sem);
-				dispatch_release(frame_block_sem);
-			}];
+						  completionHandler:^(CGImageRef img,
+						                      CMTime actualTime,
+						                      NSError *genErr) {
+						    frame_ptr->image =
+							    img ? CGImageRetain(img) : nullptr;
+						    frame_ptr->actualTime = actualTime;
+						    frame_ptr->error =
+							    genErr ? [genErr retain] : nil;
+						    dispatch_semaphore_signal(frame_block_sem);
+						    dispatch_release(frame_block_sem);
+						  }];
 
 			const int64_t frame_timeout_ns = 60ll * 1000000000ll;
-			if (dispatch_semaphore_wait(frame_sem.s,
-						    dispatch_time(DISPATCH_TIME_NOW, frame_timeout_ns)) != 0) {
+			if (dispatch_semaphore_wait(frame_sem.s, dispatch_time(DISPATCH_TIME_NOW,
+			                                                       frame_timeout_ns)) !=
+			    0) {
 				[gen.p cancelAllCGImageGeneration];
 				dispatch_semaphore_wait(frame_sem.s, DISPATCH_TIME_FOREVER);
 				CFPtr<CGImageRef> drop_img(frame_res.image);
@@ -734,17 +794,18 @@ int decode_avfoundation_url(NSURL *url, const VideoLoadOptions &opt,
 			CFPtr<CGImageRef> cg_img(frame_res.image);
 			ObjCPtr<NSError *> gen_err(frame_res.error);
 			if (!cg_img.p) {
-				const std::string msg = gen_err.p
-					? (std::string("failed to decode video frame: ") +
-					   [[gen_err.p localizedDescription] UTF8String])
-					: std::string("failed to decode video frame");
+				const std::string msg =
+					gen_err.p ? (std::string("failed to decode video frame: ") +
+					             [[gen_err.p localizedDescription] UTF8String])
+					          : std::string("failed to decode video frame");
 				return fail(err, msg.c_str(), -EINVAL);
 			}
 
 			const size_t iw = CGImageGetWidth(cg_img.p);
 			const size_t ih = CGImageGetHeight(cg_img.p);
 			if (iw == 0u || ih == 0u)
-				return fail(err, "decoded video frame has zero dimensions", -EINVAL);
+				return fail(err, "decoded video frame has zero dimensions",
+				            -EINVAL);
 
 			if (i == 0u)
 				bounded_dimensions(iw, ih, opt.max_frame_dim, out_w, out_h);
@@ -752,7 +813,8 @@ int decode_avfoundation_url(NSURL *url, const VideoLoadOptions &opt,
 			const uint64_t frame_px = static_cast<uint64_t>(out_w) * out_h;
 			if (frame_px > kMaxRequestDecodedPixels ||
 			    total_pixels > kMaxRequestDecodedPixels - frame_px)
-				return fail(err, "decoded video frames exceed pixel budget", -EFBIG);
+				return fail(err, "decoded video frames exceed pixel budget",
+				            -EFBIG);
 			total_pixels += frame_px;
 
 			DecodedImage frame;
@@ -779,13 +841,13 @@ int decode_avfoundation_url(NSURL *url, const VideoLoadOptions &opt,
 }
 
 int decode_video_container_bytes(const uint8_t *data, size_t len, const std::string &ext,
-				 const VideoLoadOptions &opt, DecodedVideo &out, std::string *err)
+                                 const VideoLoadOptions &opt, DecodedVideo &out, std::string *err)
 {
 	@autoreleasepool {
 		NSString *ns_tmp = NSTemporaryDirectory();
 		std::string dir = (ns_tmp && [ns_tmp length] > 0u)
-					  ? std::string([ns_tmp UTF8String])
-					  : std::string("/tmp/");
+		                          ? std::string([ns_tmp UTF8String])
+		                          : std::string("/tmp/");
 		if (!dir.empty() && dir.back() != '/')
 			dir.push_back('/');
 
@@ -793,11 +855,12 @@ int decode_video_container_bytes(const uint8_t *data, size_t len, const std::str
 		TempFileGuard guard;
 		guard.fd = ::mkstemps(&tmpl[0], static_cast<int>(ext.size()));
 		if (guard.fd < 0)
-			return fail(err, "failed to create temporary video file", -(errno ? errno : EIO));
+			return fail(err, "failed to create temporary video file",
+			            -(errno ? errno : EIO));
 		guard.path = tmpl;
 		if (::fcntl(guard.fd, F_SETFD, FD_CLOEXEC) != 0)
 			return fail(err, "failed to set FD_CLOEXEC on temporary video file",
-				    -(errno ? errno : EIO));
+			            -(errno ? errno : EIO));
 
 		constexpr size_t kWriteChunk = 64u * 1024u * 1024u;
 		size_t off = 0u;
@@ -807,7 +870,8 @@ int decode_video_container_bytes(const uint8_t *data, size_t len, const std::str
 			if (w < 0) {
 				if (errno == EINTR)
 					continue;
-				return fail(err, "failed to write temporary video file", -(errno ? errno : EIO));
+				return fail(err, "failed to write temporary video file",
+				            -(errno ? errno : EIO));
 			}
 			if (w == 0)
 				return fail(err, "short write to temporary video file", -EIO);
@@ -824,7 +888,7 @@ int decode_video_container_bytes(const uint8_t *data, size_t len, const std::str
 } /* namespace */
 
 int vision_decode_video_bytes(const uint8_t *data, size_t len, std::string_view mime_hint,
-			      const VideoLoadOptions &opt, DecodedVideo &out, std::string *err)
+                              const VideoLoadOptions &opt, DecodedVideo &out, std::string *err)
 {
 	out = DecodedVideo{};
 	if (!data || len == 0u)
@@ -844,16 +908,16 @@ int vision_decode_video_bytes(const uint8_t *data, size_t len, std::string_view 
 	return decode_video_container_bytes(data, len, ext, opt, out, err);
 }
 
-int vision_load_video_uri(std::string_view uri, const VideoLoadOptions &opt,
-			  DecodedVideo &out, std::string *err, bool allow_raw_base64)
+int vision_load_video_uri(std::string_view uri, const VideoLoadOptions &opt, DecodedVideo &out,
+                          std::string *err, bool allow_raw_base64)
 {
 	out = DecodedVideo{};
 	MediaLoadOptions mopt;
 	mopt.allow_local_files = opt.allow_local_files;
 	mopt.allow_remote_urls = opt.allow_remote_urls;
-	mopt.max_raw_bytes     = opt.max_raw_bytes;
-	mopt.max_image_dim     = opt.max_frame_dim;
-	mopt.url_timeout_ms    = opt.url_timeout_ms;
+	mopt.max_raw_bytes = opt.max_raw_bytes;
+	mopt.max_image_dim = opt.max_frame_dim;
+	mopt.url_timeout_ms = opt.url_timeout_ms;
 
 	std::vector<uint8_t> bytes;
 	std::string mime;
@@ -863,8 +927,8 @@ int vision_load_video_uri(std::string_view uri, const VideoLoadOptions &opt,
 	return vision_decode_video_bytes(bytes.data(), bytes.size(), mime, opt, out, err);
 }
 
-int vision_load_video_file(const std::string &path, const VideoLoadOptions &opt,
-			   DecodedVideo &out, std::string *err)
+int vision_load_video_file(const std::string &path, const VideoLoadOptions &opt, DecodedVideo &out,
+                           std::string *err)
 {
 	out = DecodedVideo{};
 	if (!opt.allow_local_files)
@@ -935,7 +999,8 @@ int vision_load_video_file(const std::string &path, const VideoLoadOptions &opt,
 			bytes.insert(bytes.end(), chunk, chunk + got);
 		}
 		fg.close_fd();
-		return vision_decode_video_bytes(bytes.data(), bytes.size(), "image/gif", opt, out, err);
+		return vision_decode_video_bytes(bytes.data(), bytes.size(), "image/gif", opt, out,
+		                                 err);
 	}
 	fg.close_fd();
 

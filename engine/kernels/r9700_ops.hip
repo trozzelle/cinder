@@ -180,6 +180,32 @@ extern "C" __global__ __launch_bounds__(256) void split_q_gate(const float *q_ra
 	gate_out[gid] = q_raw[src_base + head_dim + d];
 }
 
+/* split_qkv_rows: split fused [n_tokens, q_dim + 2 * kv_dim] rows into separate q, k, v buffers. */
+extern "C" __global__ __launch_bounds__(256) void split_qkv_rows(const float *qkv,
+								  float       *q,
+								  float       *k,
+								  float       *v,
+								  uint32_t     n_tokens,
+								  uint32_t     q_dim,
+								  uint32_t     kv_dim)
+{
+	const uint64_t gid     = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	const uint64_t qkv_dim = static_cast<uint64_t>(q_dim) + 2ull * static_cast<uint64_t>(kv_dim);
+	const uint64_t total   = static_cast<uint64_t>(n_tokens) * qkv_dim;
+	if (gid >= total)
+		return;
+	const uint64_t t   = gid / qkv_dim;
+	const uint64_t col = gid - t * qkv_dim;
+	const float    val = qkv[gid];
+	if (col < q_dim) {
+		q[t * static_cast<uint64_t>(q_dim) + col] = val;
+	} else if (col < static_cast<uint64_t>(q_dim) + static_cast<uint64_t>(kv_dim)) {
+		k[t * static_cast<uint64_t>(kv_dim) + (col - q_dim)] = val;
+	} else {
+		v[t * static_cast<uint64_t>(kv_dim) + (col - q_dim - kv_dim)] = val;
+	}
+}
+
 __device__ __forceinline__ void rope_apply_pair(float   *vec,
 						uint32_t t,
 						uint32_t h,

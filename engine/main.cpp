@@ -194,6 +194,8 @@ const char *arch_fallback_name(const ModelConfig &cfg)
 		return "modernbert";
 	case ArchKind::Gemma3:
 		return "gemma3";
+	case ArchKind::Phi3:
+		return "phi3";
 	}
 	return "unknown";
 }

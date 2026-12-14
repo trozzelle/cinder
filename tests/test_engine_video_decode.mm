@@ -51,15 +51,16 @@ static int g_failures = 0;
 		const double _b = static_cast<double>(b);                                          \
 		if (!std::isfinite(_a) || !std::isfinite(_b) || std::fabs(_a - _b) > (eps)) {      \
 			std::fprintf(stderr, "FAIL %s:%d: %s (%.6f) != %s (%.6f), eps=%.6f\n",     \
-				     __FILE__, __LINE__, #a, _a, #b, _b, static_cast<double>(eps));\
+			             __FILE__, __LINE__, #a, _a, #b, _b,                           \
+			             static_cast<double>(eps));                                    \
 			g_failures++;                                                              \
 		}                                                                                  \
 	} while (0)
 
-namespace {
+namespace
+{
 
-template <class T>
-struct CFPtr {
+template <class T> struct CFPtr {
 	T p = nullptr;
 	CFPtr() = default;
 	explicit CFPtr(T v) : p(v) {}
@@ -72,8 +73,7 @@ struct CFPtr {
 	}
 };
 
-template <class T>
-struct ObjCPtr {
+template <class T> struct ObjCPtr {
 	T p = nil;
 	ObjCPtr() = default;
 	explicit ObjCPtr(T v) : p(v) {}
@@ -100,7 +100,8 @@ struct SemGuard {
 
 std::string base64_encode(const uint8_t *data, size_t len)
 {
-	static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	static const char tbl[] =
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 	std::string out;
 	out.reserve(((len + 2u) / 3u) * 4u);
 	for (size_t i = 0u; i < len; i += 3u) {
@@ -134,9 +135,8 @@ size_t count_cinder_vid_temps()
 {
 	@autoreleasepool {
 		NSString *ns_tmp = NSTemporaryDirectory();
-		fs::path dir = (ns_tmp && [ns_tmp length] > 0u)
-				       ? fs::path([ns_tmp UTF8String])
-				       : fs::path("/tmp");
+		fs::path dir = (ns_tmp && [ns_tmp length] > 0u) ? fs::path([ns_tmp UTF8String])
+		                                                : fs::path("/tmp");
 		std::error_code ec;
 		size_t count = 0u;
 		for (const auto &entry : fs::directory_iterator(dir, ec)) {
@@ -151,16 +151,22 @@ size_t count_cinder_vid_temps()
 void rgb_for_second(int sec, uint8_t &r, uint8_t &g, uint8_t &b)
 {
 	if (sec == 0) {
-		r = 255u; g = 0u; b = 0u;
+		r = 255u;
+		g = 0u;
+		b = 0u;
 	} else if (sec == 1) {
-		r = 0u; g = 255u; b = 0u;
+		r = 0u;
+		g = 255u;
+		b = 0u;
 	} else {
-		r = 0u; g = 0u; b = 255u;
+		r = 0u;
+		g = 0u;
+		b = 255u;
 	}
 }
 
 bool write_synthetic_mp4(const fs::path &path,
-			 CGAffineTransform transform = CGAffineTransformIdentity)
+                         CGAffineTransform transform = CGAffineTransformIdentity)
 {
 	@autoreleasepool {
 		std::error_code ec;
@@ -172,8 +178,9 @@ bool write_synthetic_mp4(const fs::path &path,
 			return false;
 
 		NSError *werr = nil;
-		ObjCPtr<AVAssetWriter *> writer(
-			[[AVAssetWriter alloc] initWithURL:url fileType:AVFileTypeMPEG4 error:&werr]);
+		ObjCPtr<AVAssetWriter *> writer([[AVAssetWriter alloc] initWithURL:url
+									  fileType:AVFileTypeMPEG4
+									     error:&werr]);
 		if (!writer.p || werr)
 			return false;
 
@@ -183,26 +190,26 @@ bool write_synthetic_mp4(const fs::path &path,
 		constexpr int kTotalFrames = 30;
 
 		NSDictionary *vid_settings = @{
-			AVVideoCodecKey: AVVideoCodecTypeH264,
-			AVVideoWidthKey: @(kWidth),
-			AVVideoHeightKey: @(kHeight),
+			AVVideoCodecKey : AVVideoCodecTypeH264,
+			AVVideoWidthKey : @(kWidth),
+			AVVideoHeightKey : @(kHeight),
 		};
-		ObjCPtr<AVAssetWriterInput *> input(
-			[[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeVideo
-						       outputSettings:vid_settings]);
+		ObjCPtr<AVAssetWriterInput *> input([[AVAssetWriterInput alloc]
+			initWithMediaType:AVMediaTypeVideo
+			   outputSettings:vid_settings]);
 		if (!input.p)
 			return false;
 		input.p.expectsMediaDataInRealTime = NO;
 		input.p.transform = transform;
 
 		NSDictionary *pix_attrs = @{
-			(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-			(id)kCVPixelBufferWidthKey: @(kWidth),
-			(id)kCVPixelBufferHeightKey: @(kHeight),
+			(id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
+			(id)kCVPixelBufferWidthKey : @(kWidth),
+			(id)kCVPixelBufferHeightKey : @(kHeight),
 		};
 		ObjCPtr<AVAssetWriterInputPixelBufferAdaptor *> adaptor(
 			[[AVAssetWriterInputPixelBufferAdaptor alloc]
-				initWithAssetWriterInput:input.p
+				   initWithAssetWriterInput:input.p
 				sourcePixelBufferAttributes:pix_attrs]);
 		if (!adaptor.p)
 			return false;
@@ -228,10 +235,11 @@ bool write_synthetic_mp4(const fs::path &path,
 			CVPixelBufferPoolRef pool = [adaptor.p pixelBufferPool];
 			CVReturn cvrc = kCVReturnError;
 			if (pool) {
-				cvrc = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb);
+				cvrc = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool,
+				                                          &pb);
 			} else {
 				cvrc = CVPixelBufferCreate(kCFAllocatorDefault, kWidth, kHeight,
-							   kCVPixelFormatType_32BGRA, nullptr, &pb);
+				                           kCVPixelFormatType_32BGRA, nullptr, &pb);
 			}
 			if (cvrc != kCVReturnSuccess || !pb)
 				return false;
@@ -267,8 +275,8 @@ bool write_synthetic_mp4(const fs::path &path,
 		dispatch_semaphore_t raw_sem = sem.s;
 		dispatch_retain(raw_sem);
 		[writer.p finishWritingWithCompletionHandler:^{
-			dispatch_semaphore_signal(raw_sem);
-			dispatch_release(raw_sem);
+		  dispatch_semaphore_signal(raw_sem);
+		  dispatch_release(raw_sem);
 		}];
 		dispatch_semaphore_wait(sem.s, DISPATCH_TIME_FOREVER);
 		return [writer.p status] == AVAssetWriterStatusCompleted;
@@ -287,11 +295,11 @@ CGImageRef create_solid_cgimage(int w, int h, uint8_t r, uint8_t g, uint8_t b, u
 		rgba[i * 4u + 2u] = static_cast<uint8_t>((static_cast<uint32_t>(b) * a) / 255u);
 		rgba[i * 4u + 3u] = a;
 	}
-	CGContextRef ctx = CGBitmapContextCreate(
-		rgba.data(), static_cast<size_t>(w), static_cast<size_t>(h), 8u,
-		static_cast<size_t>(w) * 4u, cs.p,
-		static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) |
-		static_cast<uint32_t>(kCGBitmapByteOrder32Big));
+	CGContextRef ctx =
+		CGBitmapContextCreate(rgba.data(), static_cast<size_t>(w), static_cast<size_t>(h),
+		                      8u, static_cast<size_t>(w) * 4u, cs.p,
+		                      static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) |
+		                              static_cast<uint32_t>(kCGBitmapByteOrder32Big));
 	if (!ctx)
 		return nullptr;
 	CGImageRef img = CGBitmapContextCreateImage(ctx);
@@ -315,20 +323,22 @@ bool write_synthetic_gif(const fs::path &path)
 		constexpr size_t kFrames = 6u;
 
 		CFPtr<CGImageDestinationRef> dest(CGImageDestinationCreateWithURL(
-			reinterpret_cast<CFURLRef>(url), CFSTR("com.compuserve.gif"), kFrames, nullptr));
+			reinterpret_cast<CFURLRef>(url), CFSTR("com.compuserve.gif"), kFrames,
+			nullptr));
 		if (!dest.p)
 			return false;
 
 		NSDictionary *file_props = @{
-			(id)kCGImagePropertyGIFDictionary: @{
-				(id)kCGImagePropertyGIFLoopCount: @0,
+			(id)kCGImagePropertyGIFDictionary : @{
+				(id)kCGImagePropertyGIFLoopCount : @0,
 			},
 		};
-		CGImageDestinationSetProperties(dest.p, reinterpret_cast<CFDictionaryRef>(file_props));
+		CGImageDestinationSetProperties(dest.p,
+		                                reinterpret_cast<CFDictionaryRef>(file_props));
 
 		NSDictionary *frame_props = @{
-			(id)kCGImagePropertyGIFDictionary: @{
-				(id)kCGImagePropertyGIFUnclampedDelayTime: @0.5,
+			(id)kCGImagePropertyGIFDictionary : @{
+				(id)kCGImagePropertyGIFUnclampedDelayTime : @0.5,
 			},
 		};
 
@@ -338,7 +348,8 @@ bool write_synthetic_gif(const fs::path &path)
 			CFPtr<CGImageRef> img(create_solid_cgimage(kWidth, kHeight, r, g, b, 255u));
 			if (!img.p)
 				return false;
-			CGImageDestinationAddImage(dest.p, img.p, reinterpret_cast<CFDictionaryRef>(frame_props));
+			CGImageDestinationAddImage(dest.p, img.p,
+			                           reinterpret_cast<CFDictionaryRef>(frame_props));
 		}
 		return CGImageDestinationFinalize(dest.p);
 	}
@@ -350,20 +361,21 @@ std::vector<uint8_t> make_gif_bytes(int w, int h, size_t n_frames)
 		CFPtr<CFMutableDataRef> data(CFDataCreateMutable(kCFAllocatorDefault, 0));
 		if (!data.p)
 			return {};
-		CFPtr<CGImageDestinationRef> dest(
-			CGImageDestinationCreateWithData(data.p, CFSTR("com.compuserve.gif"), n_frames, nullptr));
+		CFPtr<CGImageDestinationRef> dest(CGImageDestinationCreateWithData(
+			data.p, CFSTR("com.compuserve.gif"), n_frames, nullptr));
 		if (!dest.p)
 			return {};
 		NSDictionary *frame_props = @{
-			(id)kCGImagePropertyGIFDictionary: @{
-				(id)kCGImagePropertyGIFUnclampedDelayTime: @0.5,
+			(id)kCGImagePropertyGIFDictionary : @{
+				(id)kCGImagePropertyGIFUnclampedDelayTime : @0.5,
 			},
 		};
 		CFPtr<CGImageRef> img(create_solid_cgimage(w, h, 200u, 40u, 40u, 255u));
 		if (!img.p)
 			return {};
 		for (size_t i = 0u; i < n_frames; ++i)
-			CGImageDestinationAddImage(dest.p, img.p, reinterpret_cast<CFDictionaryRef>(frame_props));
+			CGImageDestinationAddImage(dest.p, img.p,
+			                           reinterpret_cast<CFDictionaryRef>(frame_props));
 		if (!CGImageDestinationFinalize(dest.p))
 			return {};
 		const uint8_t *p = CFDataGetBytePtr(data.p);
@@ -437,7 +449,7 @@ std::vector<uint8_t> make_test_png(uint32_t w, uint32_t h)
 		if (!dest.p)
 			return {};
 		CFPtr<CGImageRef> img(create_solid_cgimage(static_cast<int>(w), static_cast<int>(h),
-							   120u, 80u, 40u, 255u));
+		                                           120u, 80u, 40u, 255u));
 		if (!img.p)
 			return {};
 		CGImageDestinationAddImage(dest.p, img.p, nullptr);
@@ -459,9 +471,9 @@ void check_dominant_rgb(const DecodedImage &img, int sec)
 	const uint8_t r = img.rgb[idx + 0u];
 	const uint8_t g = img.rgb[idx + 1u];
 	const uint8_t b = img.rgb[idx + 2u];
-	const bool ok = (sec == 0) ? (r > 200u && g < 80u && b < 80u)
-			: (sec == 1) ? (g > 200u && r < 80u && b < 80u)
-				     : (b > 200u && r < 80u && g < 80u);
+	const bool ok = (sec == 0)   ? (r > 200u && g < 80u && b < 80u)
+	                : (sec == 1) ? (g > 200u && r < 80u && b < 80u)
+	                             : (b > 200u && r < 80u && g < 80u);
 	if (!ok)
 		std::fprintf(stderr, "sec=%d got rgb=(%u, %u, %u)\n", sec, r, g, b);
 	CHECK(ok);
@@ -472,10 +484,10 @@ void test_mp4_decode_and_uri(const fs::path &mp4_path)
 	std::string err;
 	VideoLoadOptions opt;
 	opt.allow_local_files = true;
-	opt.fps               = 1.0;
-	opt.min_frames        = 2u;
-	opt.max_frames        = 32u;
-	opt.max_frame_dim     = 4096u;
+	opt.fps = 1.0;
+	opt.min_frames = 2u;
+	opt.max_frames = 32u;
+	opt.max_frame_dim = 4096u;
 
 	DecodedVideo vid_file;
 	CHECK(vision_load_video_file(mp4_path.string(), opt, vid_file, &err) == 0);
@@ -500,13 +512,14 @@ void test_mp4_decode_and_uri(const fs::path &mp4_path)
 	/* URI decoding via data:video/mp4;base64,... with allow_local_files=false */
 	const std::vector<uint8_t> raw = read_file_bytes(mp4_path);
 	CHECK(!raw.empty());
-	const std::string data_uri = "data:video/mp4;base64," + base64_encode(raw.data(), raw.size());
+	const std::string data_uri =
+		"data:video/mp4;base64," + base64_encode(raw.data(), raw.size());
 
 	VideoLoadOptions uri_opt;
 	uri_opt.allow_local_files = false;
-	uri_opt.fps               = 1.0;
-	uri_opt.min_frames        = 2u;
-	uri_opt.max_frames        = 32u;
+	uri_opt.fps = 1.0;
+	uri_opt.min_frames = 2u;
+	uri_opt.max_frames = 32u;
 
 	DecodedVideo vid_uri;
 	CHECK(vision_load_video_uri(data_uri, uri_opt, vid_uri, &err) == 0);
@@ -523,7 +536,8 @@ void test_mp4_decode_and_uri(const fs::path &mp4_path)
 
 	std::vector<uint8_t> raw_from_file;
 	std::string mime_from_file;
-	CHECK(vision_load_raw_file(mp4_path.string(), opt.max_raw_bytes, raw_from_file, mime_from_file, &err) == 0);
+	CHECK(vision_load_raw_file(mp4_path.string(), opt.max_raw_bytes, raw_from_file,
+	                           mime_from_file, &err) == 0);
 	CHECK(raw_from_file == raw);
 	CHECK(mime_from_file == "video/mp4");
 
@@ -547,9 +561,9 @@ void test_gif_decode_and_uri(const fs::path &gif_path)
 	std::string err;
 	VideoLoadOptions opt;
 	opt.allow_local_files = true;
-	opt.fps               = 1.0;
-	opt.min_frames        = 2u;
-	opt.max_frames        = 32u;
+	opt.fps = 1.0;
+	opt.min_frames = 2u;
+	opt.max_frames = 32u;
 
 	DecodedVideo vid_file;
 	CHECK(vision_load_video_file(gif_path.string(), opt, vid_file, &err) == 0);
@@ -577,12 +591,13 @@ void test_gif_decode_and_uri(const fs::path &gif_path)
 	/* URI decoding via data:image/gif;base64,... */
 	const std::vector<uint8_t> raw = read_file_bytes(gif_path);
 	CHECK(!raw.empty());
-	const std::string data_uri = "data:image/gif;base64," + base64_encode(raw.data(), raw.size());
+	const std::string data_uri =
+		"data:image/gif;base64," + base64_encode(raw.data(), raw.size());
 	VideoLoadOptions uri_opt;
 	uri_opt.allow_local_files = false;
-	uri_opt.fps               = 1.0;
-	uri_opt.min_frames        = 2u;
-	uri_opt.max_frames        = 32u;
+	uri_opt.fps = 1.0;
+	uri_opt.min_frames = 2u;
+	uri_opt.max_frames = 32u;
 
 	DecodedVideo vid_uri;
 	CHECK(vision_load_video_uri(data_uri, uri_opt, vid_uri, &err) == 0);
@@ -601,17 +616,16 @@ void test_gif_decode_and_uri(const fs::path &gif_path)
 	}
 }
 
-void test_rotated_extensionless_and_codecs(const fs::path &root,
-					   const fs::path &mp4_path,
-					   const fs::path &gif_path)
+void test_rotated_extensionless_and_codecs(const fs::path &root, const fs::path &mp4_path,
+                                           const fs::path &gif_path)
 {
 	std::string err;
 	VideoLoadOptions opt;
 	opt.allow_local_files = true;
-	opt.fps               = 1.0;
-	opt.min_frames        = 2u;
-	opt.max_frames        = 32u;
-	opt.max_frame_dim     = 4096u;
+	opt.fps = 1.0;
+	opt.min_frames = 2u;
+	opt.max_frames = 32u;
+	opt.max_frame_dim = 4096u;
 
 	/* (a) Rotated 90-degree portrait MP4 -> appliesPreferredTrackTransform outputs height > width */
 	const fs::path portrait_path = root / "portrait_90.mp4";
@@ -638,9 +652,9 @@ void test_rotated_extensionless_and_codecs(const fs::path &root,
 
 	VideoLoadOptions uri_opt;
 	uri_opt.allow_local_files = false;
-	uri_opt.fps               = 1.0;
-	uri_opt.min_frames        = 2u;
-	uri_opt.max_frames        = 32u;
+	uri_opt.fps = 1.0;
+	uri_opt.min_frames = 2u;
+	uri_opt.max_frames = 32u;
 
 	const std::string codec_uri =
 		"data:video/mp4;codecs=avc1.42E01E,mp4a.40.2;base64," + b64_mp4;
@@ -654,19 +668,21 @@ void test_rotated_extensionless_and_codecs(const fs::path &root,
 	std::vector<uint8_t> raw_from_quoted;
 	std::string mime_from_quoted;
 	MediaLoadOptions mopt;
-	CHECK(vision_load_raw_uri(quoted_codec_uri, mopt, raw_from_quoted, mime_from_quoted, &err) == 0);
+	CHECK(vision_load_raw_uri(quoted_codec_uri, mopt, raw_from_quoted, mime_from_quoted,
+	                          &err) == 0);
 	CHECK(raw_from_quoted == raw_mp4);
 	CHECK(mime_from_quoted == "video/mp4");
 
 	/* Reject comma inside primary MIME type when not part of parameters */
 	std::vector<uint8_t> bad_bytes;
 	std::string bad_mime;
-	CHECK(vision_load_raw_uri("data:text/plain,hello;base64,AAAA", mopt, bad_bytes, bad_mime, &err) == -EINVAL);
+	CHECK(vision_load_raw_uri("data:text/plain,hello;base64,AAAA", mopt, bad_bytes, bad_mime,
+	                          &err) == -EINVAL);
 
 	/* (d) Extensionless local MP4, non-video extension local MP4, and extensionless local GIF */
 	std::error_code ec;
 	const fs::path noext_mp4 = root / "extensionless_clip";
-	const fs::path bin_mp4   = root / "clip.bin";
+	const fs::path bin_mp4 = root / "clip.bin";
 	const fs::path noext_gif = root / "extensionless_gif";
 	CHECK(fs::copy_file(mp4_path, noext_mp4, fs::copy_options::overwrite_existing, ec));
 	CHECK(fs::copy_file(mp4_path, bin_mp4, fs::copy_options::overwrite_existing, ec));
@@ -715,10 +731,12 @@ void test_errors_and_security(const fs::path &root, const fs::path &mp4_path)
 	CHECK(raw.size() > 64u);
 	VideoLoadOptions tiny_cap;
 	tiny_cap.allow_local_files = true;
-	tiny_cap.max_raw_bytes     = 64u;
+	tiny_cap.max_raw_bytes = 64u;
 	CHECK(vision_load_video_file(mp4_path.string(), tiny_cap, out, &err) == -EFBIG);
-	CHECK(vision_decode_video_bytes(raw.data(), raw.size(), "video/mp4", tiny_cap, out, &err) == -EFBIG);
-	const std::string data_uri = "data:video/mp4;base64," + base64_encode(raw.data(), raw.size());
+	CHECK(vision_decode_video_bytes(raw.data(), raw.size(), "video/mp4", tiny_cap, out, &err) ==
+	      -EFBIG);
+	const std::string data_uri =
+		"data:video/mp4;base64," + base64_encode(raw.data(), raw.size());
 	CHECK(vision_load_video_uri(data_uri, tiny_cap, out, &err) == -EFBIG);
 
 	/* Empty payload -> -EINVAL */
@@ -728,24 +746,27 @@ void test_errors_and_security(const fs::path &root, const fs::path &mp4_path)
 	/* Corrupt / garbage bytes -> -EINVAL */
 	const char garbage[] = "not a video container at all";
 	CHECK(vision_decode_video_bytes(reinterpret_cast<const uint8_t *>(garbage),
-					sizeof(garbage) - 1u, "", def_opt, out, &err) == -EINVAL);
+	                                sizeof(garbage) - 1u, "", def_opt, out, &err) == -EINVAL);
 	CHECK(vision_decode_video_bytes(reinterpret_cast<const uint8_t *>(garbage),
-					sizeof(garbage) - 1u, "video/mp4", def_opt, out, &err) == -EINVAL);
+	                                sizeof(garbage) - 1u, "video/mp4", def_opt, out,
+	                                &err) == -EINVAL);
 
 	/* PNG bytes rejected as video (even with video/mp4 or image/gif mime_hint) -> -EINVAL */
 	const std::vector<uint8_t> png = make_test_png(16u, 16u);
 	CHECK(!png.empty());
 	CHECK(vision_decode_video_bytes(png.data(), png.size(), "", def_opt, out, &err) == -EINVAL);
-	CHECK(vision_decode_video_bytes(png.data(), png.size(), "video/mp4", def_opt, out, &err) == -EINVAL);
-	CHECK(vision_decode_video_bytes(png.data(), png.size(), "image/gif", def_opt, out, &err) == -EINVAL);
+	CHECK(vision_decode_video_bytes(png.data(), png.size(), "video/mp4", def_opt, out, &err) ==
+	      -EINVAL);
+	CHECK(vision_decode_video_bytes(png.data(), png.size(), "image/gif", def_opt, out, &err) ==
+	      -EINVAL);
 
 	/* Corrupt ftyp MP4 header stages temp file and cleans it up on failure -> -EINVAL */
 	const uint8_t bad_mp4[] = {
-		0x00u, 0x00u, 0x00u, 0x14u, 'f', 't', 'y', 'p',
-		'i',   's',   'o',   'm',   0x00u, 0x00u, 0x02u, 0x00u,
-		'i',   's',   'o',   'm',   0xDEu, 0xADu, 0xBEu, 0xEFu,
+		0x00u, 0x00u, 0x00u, 0x14u, 'f', 't', 'y', 'p', 'i',   's',   'o',   'm',
+		0x00u, 0x00u, 0x02u, 0x00u, 'i', 's', 'o', 'm', 0xDEu, 0xADu, 0xBEu, 0xEFu,
 	};
-	CHECK(vision_decode_video_bytes(bad_mp4, sizeof(bad_mp4), "video/mp4", def_opt, out, &err) == -EINVAL);
+	CHECK(vision_decode_video_bytes(bad_mp4, sizeof(bad_mp4), "video/mp4", def_opt, out,
+	                                &err) == -EINVAL);
 
 	/* (e) FIFO / named-pipe and directory rejection without blocking */
 	const fs::path fifo_path = root / "test_pipe";
@@ -756,15 +777,16 @@ void test_errors_and_security(const fs::path &root, const fs::path &mp4_path)
 	CHECK(vision_load_video_file(root.string(), local_opt, out, &err) == -EISDIR);
 	std::vector<uint8_t> raw_fifo;
 	std::string mime_fifo;
-	CHECK(vision_load_raw_file(fifo_path.string(), 1024u, raw_fifo, mime_fifo, &err) == -EINVAL);
+	CHECK(vision_load_raw_file(fifo_path.string(), 1024u, raw_fifo, mime_fifo, &err) ==
+	      -EINVAL);
 	CHECK(vision_load_raw_file(root.string(), 1024u, raw_fifo, mime_fifo, &err) == -EISDIR);
 
 	/* (f) Oversized frame-1 GIF and oversized canvas GIF -> -EFBIG */
 	std::vector<uint8_t> bomb_frame1 = make_gif_bytes(8, 8, 2u);
 	CHECK(!bomb_frame1.empty());
 	CHECK(patch_gif_frame1_dims(bomb_frame1, 9000u, 9000u));
-	CHECK(vision_decode_video_bytes(bomb_frame1.data(), bomb_frame1.size(),
-					"image/gif", def_opt, out, &err) == -EFBIG);
+	CHECK(vision_decode_video_bytes(bomb_frame1.data(), bomb_frame1.size(), "image/gif",
+	                                def_opt, out, &err) == -EFBIG);
 
 	std::vector<uint8_t> bomb_canvas = make_gif_bytes(8, 8, 2u);
 	CHECK(bomb_canvas.size() >= 10u);
@@ -772,27 +794,28 @@ void test_errors_and_security(const fs::path &root, const fs::path &mp4_path)
 	bomb_canvas[7] = static_cast<uint8_t>((9000u >> 8) & 0xFFu);
 	bomb_canvas[8] = static_cast<uint8_t>(9000u & 0xFFu);
 	bomb_canvas[9] = static_cast<uint8_t>((9000u >> 8) & 0xFFu);
-	CHECK(vision_decode_video_bytes(bomb_canvas.data(), bomb_canvas.size(),
-					"image/gif", def_opt, out, &err) == -EFBIG);
+	CHECK(vision_decode_video_bytes(bomb_canvas.data(), bomb_canvas.size(), "image/gif",
+	                                def_opt, out, &err) == -EFBIG);
 
 	/* (b) Aggregate kMaxRequestDecodedPixels (64 MP) budget enforcement -> -EFBIG */
 	const std::vector<uint8_t> big_gif = make_gif_bytes(2048, 2048, 17u);
 	CHECK(!big_gif.empty());
 	VideoLoadOptions budget_opt;
-	budget_opt.fps           = 30.0;
-	budget_opt.min_frames    = 17u;
-	budget_opt.max_frames    = 17u;
+	budget_opt.fps = 30.0;
+	budget_opt.min_frames = 17u;
+	budget_opt.max_frames = 17u;
 	budget_opt.max_frame_dim = 4096u;
-	CHECK(vision_decode_video_bytes(big_gif.data(), big_gif.size(),
-					"image/gif", budget_opt, out, &err) == -EFBIG);
+	CHECK(vision_decode_video_bytes(big_gif.data(), big_gif.size(), "image/gif", budget_opt,
+	                                out, &err) == -EFBIG);
 }
 
 } /* namespace */
 
 int main()
 {
-	const fs::path root = fs::temp_directory_path() /
-			      ("cinder_video_decode_test_" + std::to_string(static_cast<long>(::getpid())));
+	const fs::path root =
+		fs::temp_directory_path() /
+		("cinder_video_decode_test_" + std::to_string(static_cast<long>(::getpid())));
 	std::error_code ec;
 	fs::remove_all(root, ec);
 	CHECK(fs::create_directories(root, ec));
