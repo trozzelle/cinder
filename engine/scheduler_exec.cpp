@@ -918,7 +918,8 @@ int vision_stage_chunk(ComputeBackend *be,
 		}
 		if (sp.slice_offset > o.n_tokens || sp.n_tokens > o.n_tokens - sp.slice_offset)
 			return -EINVAL;
-		if (!sp.explicit_token_offsets.empty() && sp.explicit_token_offsets.size() != sp.n_tokens)
+		if (!sp.explicit_token_offsets.empty() &&
+		    sp.explicit_token_offsets.size() != sp.n_tokens)
 			return -EINVAL;
 		for (uint32_t k = 0u; k < sp.n_tokens; k++) {
 			const uint32_t row = sp.explicit_token_offsets.empty() ? sp.token_offset + k
@@ -6030,7 +6031,8 @@ uint64_t DualGpuEngine::exec_preemptions_total() const
 	return exec_ ? exec_->preemptions_total() : 0u;
 }
 
-namespace {
+namespace
+{
 
 inline bool is_zero_sha256(const std::array<uint8_t, 32> &h)
 {
@@ -6085,14 +6087,13 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 	std::vector<std::shared_ptr<const VisionOutput>> vid_memo(req.videos.size());
 	std::vector<uint32_t> vid_w(req.videos.size(), 0u), vid_h(req.videos.size(), 0u),
 		vid_gt(req.videos.size(), 0u);
-	std::vector<uint32_t> span_w(req.image_spans.size(), 0u), span_h(req.image_spans.size(), 0u),
-		span_gt(req.image_spans.size(), 1u);
+	std::vector<uint32_t> span_w(req.image_spans.size(), 0u),
+		span_h(req.image_spans.size(), 0u), span_gt(req.image_spans.size(), 1u);
 
-	auto validate_vision_output = [&](const VisionOutput &vo, const VisionGridGeometry &geom) -> int {
-		if (vo.d_model != cfg_.d_model ||
-		    vo.n_tokens != geom.n_visual_tokens ||
-		    vo.grid_t != geom.grid_t ||
-		    vo.grid_h != geom.merged_h ||
+	auto validate_vision_output = [&](const VisionOutput &vo,
+	                                  const VisionGridGeometry &geom) -> int {
+		if (vo.d_model != cfg_.d_model || vo.n_tokens != geom.n_visual_tokens ||
+		    vo.grid_t != geom.grid_t || vo.grid_h != geom.merged_h ||
 		    vo.grid_w != geom.merged_w ||
 		    vo.embeddings.size() != static_cast<size_t>(vo.n_tokens) * vo.d_model) {
 			set_err(err, "vision embedding shape does not match the text model");
@@ -6108,15 +6109,14 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 	};
 
 	auto encode_or_cache = [&](const std::array<uint8_t, 32> &cache_sha256,
-				   const VisionGridGeometry &geom,
-				   const auto &preprocess_fn,
-				   std::shared_ptr<const VisionOutput> &out) -> int {
+	                           const VisionGridGeometry &geom, const auto &preprocess_fn,
+	                           std::shared_ptr<const VisionOutput> &out) -> int {
 		VisionEmbedCacheKey ck;
-		ck.model_fp     = vision_model_fp_;
+		ck.model_fp = vision_model_fp_;
 		ck.image_sha256 = cache_sha256;
-		ck.resized_w    = geom.resized_w;
-		ck.resized_h    = geom.resized_h;
-		ck.grid_t       = geom.grid_t;
+		ck.resized_w = geom.resized_w;
+		ck.resized_h = geom.resized_h;
+		ck.grid_t = geom.grid_t;
 		if (vision_embed_cache_ && vision_embed_cache_->enabled())
 			out = vision_embed_cache_->get(ck);
 		if (!out) {
@@ -6181,13 +6181,15 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 			}
 			const uint32_t ii = sp.image_index;
 			DecodedImage &img = req.images[ii];
-			const VisionDetailLevel detail =
-				(ii < req.image_details.size()) ? req.image_details[ii] : VisionDetailLevel::Auto;
+			const VisionDetailLevel detail = (ii < req.image_details.size())
+			                                         ? req.image_details[ii]
+			                                         : VisionDetailLevel::Auto;
 			if (!img_memo[ii]) {
-				const uint64_t img_px =
-					static_cast<uint64_t>(img.width) * static_cast<uint64_t>(img.height);
+				const uint64_t img_px = static_cast<uint64_t>(img.width) *
+				                        static_cast<uint64_t>(img.height);
 				if (img.width == 0u || img.height == 0u ||
-				    img_px > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / 3u) ||
+				    img_px > static_cast<uint64_t>(
+						     std::numeric_limits<size_t>::max() / 3u) ||
 				    img.rgb.size() != static_cast<size_t>(img_px) * 3u) {
 					set_err(err, "image has invalid dimensions or RGB8 buffer");
 					return -EINVAL;
@@ -6196,7 +6198,8 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 					vision_compute_image_sha256(img);
 				std::string verr;
 				VisionGridGeometry geom;
-				if (vision_compute_grid(vision_cfg_, img.width, img.height, detail, geom, &verr) != 0) {
+				if (vision_compute_grid(vision_cfg_, img.width, img.height, detail,
+				                        geom, &verr) != 0) {
 					set_err(err, "image geometry failed: " + verr);
 					return -EINVAL;
 				}
@@ -6204,24 +6207,26 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 				const int rc = encode_or_cache(
 					img.sha256, geom,
 					[&](PreprocessedImage &pre, std::string *e) {
-						return vision_preprocess_image(vision_cfg_, img, detail, pre, e);
+						return vision_preprocess_image(vision_cfg_, img,
+						                               detail, pre, e);
 					},
 					out);
 				if (rc != 0)
 					return rc;
 				img_memo[ii] = std::move(out);
-				img_w[ii]    = geom.resized_w;
-				img_h[ii]    = geom.resized_h;
+				img_w[ii] = geom.resized_w;
+				img_h[ii] = geom.resized_h;
 			}
 			if (img_memo[ii]->n_tokens != sp.n_tokens) {
-				set_err(err, "image span token count (" + std::to_string(sp.n_tokens) +
-						     ") does not match encoded visual tokens (" +
-						     std::to_string(img_memo[ii]->n_tokens) + ")");
+				set_err(err, "image span token count (" +
+				                     std::to_string(sp.n_tokens) +
+				                     ") does not match encoded visual tokens (" +
+				                     std::to_string(img_memo[ii]->n_tokens) + ")");
 				return -EINVAL;
 			}
 			pv->outputs.push_back(img_memo[ii]);
-			span_w[si]  = img_w[ii];
-			span_h[si]  = img_h[ii];
+			span_w[si] = img_w[ii];
+			span_h[si] = img_h[ii];
 			span_gt[si] = 1u;
 		} else {
 			if (sp.video_index >= req.videos.size()) {
@@ -6230,8 +6235,9 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 			}
 			const uint32_t vi = sp.video_index;
 			DecodedVideo &vid = req.videos[vi];
-			const VisionDetailLevel detail =
-				(vi < req.video_details.size()) ? req.video_details[vi] : VisionDetailLevel::Auto;
+			const VisionDetailLevel detail = (vi < req.video_details.size())
+			                                         ? req.video_details[vi]
+			                                         : VisionDetailLevel::Auto;
 			if (!vid_memo[vi]) {
 				if (vid.frames.empty() ||
 				    vid.frames.size() > std::numeric_limits<uint32_t>::max()) {
@@ -6247,15 +6253,18 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 				}
 				const uint64_t frame_px =
 					static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
-				if (frame_px > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / 3u) ||
+				if (frame_px > static_cast<uint64_t>(
+						       std::numeric_limits<size_t>::max() / 3u) ||
 				    n_frames > std::numeric_limits<uint64_t>::max() / frame_px) {
 					set_err(err, "video frame RGB buffer size overflow");
 					return -EINVAL;
 				}
 				const size_t expected_rgb = static_cast<size_t>(frame_px) * 3u;
 				for (const DecodedImage &f : vid.frames) {
-					if (f.width != w || f.height != h || f.rgb.size() != expected_rgb) {
-						set_err(err, "video frames must have uniform dimensions and valid RGB8 buffers");
+					if (f.width != w || f.height != h ||
+					    f.rgb.size() != expected_rgb) {
+						set_err(err, "video frames must have uniform "
+						             "dimensions and valid RGB8 buffers");
 						return -EINVAL;
 					}
 				}
@@ -6268,24 +6277,27 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 				}
 				std::string verr;
 				VisionGridGeometry geom;
-				if (vision_compute_video_grid(vision_cfg_, n_frames, w, h, detail, geom, &verr) != 0) {
+				if (vision_compute_video_grid(vision_cfg_, n_frames, w, h, detail,
+				                              geom, &verr) != 0) {
 					set_err(err, "video geometry failed: " + verr);
 					return -EINVAL;
 				}
-				const std::array<uint8_t, 32> cache_sha = domain_tag_video_sha256(vid.sha256);
+				const std::array<uint8_t, 32> cache_sha =
+					domain_tag_video_sha256(vid.sha256);
 				std::shared_ptr<const VisionOutput> out;
 				const int rc = encode_or_cache(
 					cache_sha, geom,
 					[&](PreprocessedImage &pre, std::string *e) {
-						return vision_preprocess_video(vision_cfg_, vid, detail, pre, e);
+						return vision_preprocess_video(vision_cfg_, vid,
+						                               detail, pre, e);
 					},
 					out);
 				if (rc != 0)
 					return rc;
 				vid_memo[vi] = std::move(out);
-				vid_w[vi]    = geom.resized_w;
-				vid_h[vi]    = geom.resized_h;
-				vid_gt[vi]   = geom.grid_t;
+				vid_w[vi] = geom.resized_w;
+				vid_h[vi] = geom.resized_h;
+				vid_gt[vi] = geom.grid_t;
 			}
 			const VisionOutput &vo = *vid_memo[vi];
 			const uint64_t slice_tokens =
@@ -6300,16 +6312,19 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 			}
 			for (const auto &ds : vo.deepstack) {
 				if (ds.first >= cfg_.n_layers ||
-				    ds.second.size() != static_cast<size_t>(vo.n_tokens) * vo.d_model ||
-				    (static_cast<uint64_t>(sp.slice_offset) + sp.n_tokens) * vo.d_model >
-					    ds.second.size()) {
-					set_err(err, "video span exceeds DeepStack embedding bounds");
+				    ds.second.size() !=
+				            static_cast<size_t>(vo.n_tokens) * vo.d_model ||
+				    (static_cast<uint64_t>(sp.slice_offset) + sp.n_tokens) *
+				                    vo.d_model >
+				            ds.second.size()) {
+					set_err(err,
+					        "video span exceeds DeepStack embedding bounds");
 					return -EINVAL;
 				}
 			}
 			pv->outputs.push_back(vid_memo[vi]);
-			span_w[si]  = vid_w[vi];
-			span_h[si]  = vid_h[vi];
+			span_w[si] = vid_w[vi];
+			span_h[si] = vid_h[vi];
 			span_gt[si] = vid_gt[vi];
 		}
 	}
@@ -6318,8 +6333,9 @@ int DualGpuEngine::prepare_vision_request(BatchSubmitItem &item, std::string *er
 	req.prefix_key_ids = req.prompt_ids;
 	for (size_t si = 0u; si < req.image_spans.size(); si++) {
 		const VisionImageSpan &sp = req.image_spans[si];
-		const std::array<uint8_t, 32> &digest =
-			sp.is_video ? req.videos[sp.video_index].sha256 : req.images[sp.image_index].sha256;
+		const std::array<uint8_t, 32> &digest = sp.is_video
+		                                                ? req.videos[sp.video_index].sha256
+		                                                : req.images[sp.image_index].sha256;
 		/* Bound to the exact vision store + shape config + media kind + span geometry. */
 		uint8_t buf[16u + 32u + 1u + 9u * sizeof(uint32_t)];
 		std::memcpy(buf, vision_model_fp_.data(), 16u);
