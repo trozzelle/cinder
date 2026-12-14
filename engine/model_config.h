@@ -43,6 +43,8 @@ enum class ArchKind : uint32_t {
 	GptOss = 15,  /* OpenAI gpt-oss (attention sinks, softmax-after-top-k MoE, GptOssSwiGlu) */
 	Whisper = 16, /* OpenAI Whisper encoder-decoder speech-to-text */
 	Llama4 = 17,  /* Meta Llama 4 (iRoPE, chunked attn, temp tuning, weightless QK-norm, MoE) */
+	Gemma4 =
+		18, /* Google Gemma 4 text (heterogeneous head_dim, k_eq_v, KV sharing, PLE, parallel MoE) */
 };
 
 enum class FfnActivation : uint8_t {
@@ -499,13 +501,14 @@ struct Glm5Params {
 	float            hc_eps         = 1e-6f;
 };
 
-/* Generalized RoPE frequency scaling parameters (Standard / Linear / Llama 3 / YaRN / LongRoPE). */
+/* Generalized RoPE frequency scaling parameters (Standard / Linear / Llama 3 / YaRN / LongRoPE / Proportional). */
 enum class RopeScalingType : uint8_t {
 	None = 0,
 	Linear = 1,
 	Llama3 = 2,
 	Yarn = 3,
 	LongRope = 4,
+	Proportional = 5, /* Gemma 4: rotate first floor(p * d / 2) pairs with denom d, zero tail */
 };
 
 struct RopeScalingParams {
@@ -522,6 +525,9 @@ struct RopeScalingParams {
 	std::vector<float> short_factors; /* LongRoPE short-context factors [rotary_dim / 2] */
 	std::vector<float> long_factors;  /* LongRoPE long-context factors [rotary_dim / 2] */
 	uint32_t longrope_max_pos = 0u;   /* LongRoPE checkpoint max_position_embeddings */
+	float partial_rotary_factor = 1.0f; /* Proportional RoPE: fraction of pairs rotated */
+	std::vector<float>
+		rope_freqs_factors; /* Optional GGUF rope_freqs.weight divisors [d / 2] */
 };
 
 enum class ModelTask : uint8_t {
@@ -745,7 +751,113 @@ struct ModelConfig {
 	bool moe_scale_input =
 		false; /* Llama 4: scale routed expert (gate, up) by sigmoid score before SwiGLU */
 
+	/* Google Gemma 4 heterogeneous per-layer geometry, KV sharing, parallel MoE, and token PLE */
+	std::vector<uint32_t> layer_head_dims;  /* empty = uniform head_dim */
+	std::vector<uint32_t> layer_n_kv_heads; /* empty = uniform n_kv_heads */
+	std::vector<uint32_t> layer_d_ff; /* empty = uniform d_ff (e.g. use_double_wide_mlp) */
+	std::vector<int32_t>
+		layer_kv_source;            /* empty or -1 = own KV; >= 0 = producer global layer */
+	bool has_v_norm_weightless = false; /* parameterless per-head RMSNorm on Value heads */
+	bool attention_k_eq_v = false;      /* global !is_swa layers reuse pre-norm K as V */
+	bool has_layer_scalar = false;     /* multiply layer output by blk.{i}.layer_output_scale */
+	bool moe_parallel_dense = false;   /* parallel dense MLP + MoE (Gemma 4 26B-A4B) */
+	bool moe_router_rms_scale = false; /* unit RMSNorm(r) * (1/sqrt(d)) * router_scale */
+	FfnActivation moe_ffn_act =
+		FfnActivation::SwiGlu; /* routed expert activation (GeGluTanh for Gemma 4) */
+	uint32_t gemma4_ple_dim = 0u;  /* > 0: stateless per-layer token embeddings (E2B/E4B) */
+	uint32_t gemma4_ple_vocab_size = 0u; /* rows of per_layer_token_embd (0 -> vocab_size) */
+
 	bool is_moe() const { return n_experts > 0u; }
+	uint32_t head_dim_for_layer(uint32_t l) const
+	{
+		if (l < layer_head_dims.size() && layer_head_dims[l] > 0u)
+			return layer_head_dims[l];
+		return head_dim;
+	}
+	uint32_t n_kv_heads_for_layer(uint32_t l) const
+	{
+		if (l < layer_n_kv_heads.size() && layer_n_kv_heads[l] > 0u)
+			return layer_n_kv_heads[l];
+		return n_kv_heads;
+	}
+	uint32_t d_ff_for_layer(uint32_t l) const
+	{
+		if (l < layer_d_ff.size() && layer_d_ff[l] > 0u)
+			return layer_d_ff[l];
+		return d_ff;
+	}
+	int32_t kv_source_layer(uint32_t l) const
+	{
+		if (l < layer_kv_source.size() && layer_kv_source[l] >= 0)
+			return layer_kv_source[l];
+		return -1;
+	}
+	bool layer_owns_kv(uint32_t l) const
+	{
+		return kv_source_layer(l) < 0;
+	}
+	bool has_kv_sharing() const
+	{
+		for (uint32_t l = 0u; l < n_layers; l++) {
+			if (!layer_owns_kv(l))
+				return true;
+		}
+		return false;
+	}
+	/* Lowest global layer index that produces KV reused by a later shared layer (n_layers if none). */
+	uint32_t first_kv_producer_layer() const
+	{
+		uint32_t first = n_layers;
+		for (uint32_t l = 0u; l < n_layers; l++) {
+			const int32_t src = kv_source_layer(l);
+			if (src >= 0 && static_cast<uint32_t>(src) < first)
+				first = static_cast<uint32_t>(src);
+		}
+		return first;
+	}
+	bool is_swa_layer(uint32_t l) const
+	{
+		return layer_sliding_window(l) > 0u;
+	}
+	bool layer_k_eq_v(uint32_t l) const
+	{
+		return attention_k_eq_v && layer_owns_kv(l) && !is_swa_layer(l);
+	}
+	uint32_t max_head_dim() const
+	{
+		uint32_t m = head_dim;
+		for (uint32_t d : layer_head_dims) {
+			if (d > m)
+				m = d;
+		}
+		return m;
+	}
+	uint32_t max_n_kv_heads() const
+	{
+		uint32_t m = n_kv_heads;
+		for (uint32_t h : layer_n_kv_heads) {
+			if (h > m)
+				m = h;
+		}
+		return m;
+	}
+	uint32_t max_d_ff() const
+	{
+		uint32_t m = d_ff;
+		for (uint32_t f : layer_d_ff) {
+			if (f > m)
+				m = f;
+		}
+		return m;
+	}
+	bool has_gemma4_ple() const
+	{
+		return gemma4_ple_dim > 0u;
+	}
+	bool needs_ple_tokens() const
+	{
+		return has_ple() || has_gemma4_ple();
+	}
 	bool layer_uses_rope(uint32_t l) const
 	{
 		return layer_use_rope.empty() ||
@@ -761,7 +873,7 @@ struct ModelConfig {
 	}
 	bool has_any_dense_ffn_layer() const
 	{
-		if (!is_moe())
+		if (!is_moe() || moe_parallel_dense)
 			return true;
 		for (uint32_t l = 0u; l < n_layers; l++) {
 			if (!is_moe_layer(l))

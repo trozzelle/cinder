@@ -230,6 +230,8 @@ const char *arch_fallback_name(const ModelConfig &cfg)
 		return "whisper";
 	case ArchKind::Llama4:
 		return "llama4";
+	case ArchKind::Gemma4:
+		return "gemma4";
 	}
 
 	return "unknown";

@@ -1364,7 +1364,7 @@ int FitqStore::parse_tensor_records(OpenCtx &ctx, std::string *err)
 		std::string exp_kind;
 		uint32_t    exp_layer = 0u;
 		const bool is_vision = rkv.second.role == "vision" || hf_is_vision_key(rname);
-		if (is_vision && cfg_.arch == ArchKind::Llama4)
+		if (is_vision && (cfg_.arch == ArchKind::Llama4 || cfg_.arch == ArchKind::Gemma4))
 			continue;
 		const bool mapped = is_vision
 			? hf_map_vision_tensor_name(rname, canon)

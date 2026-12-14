@@ -1305,7 +1305,7 @@ int CompressedTensorsSafetensorsStore::build_canonical_recipes(std::string *err)
 		std::string exp_kind;
 		uint32_t    exp_layer = 0u;
 		if (hf_is_vision_key(raw_name)) {
-			if (cfg.arch == ArchKind::Llama4 ||
+			if (cfg.arch == ArchKind::Llama4 || cfg.arch == ArchKind::Gemma4 ||
 			    !hf_map_vision_tensor_name(raw_name, canon))
 				continue;
 			has_vision_ = true;

@@ -860,9 +860,9 @@ int prefill_chunks_slot0(ComputeBackend *backend,
 					       scope_plan,
 					       is_last ? scope_cap : nullptr);
 		const bool skip_ple = (scope_plan != nullptr && scope_plan->disable_lookup);
-		int rc = (cfg.has_ple() && !skip_ple)
-				 ? backend->set_ple_tokens_slot(0u, prompt_ids.data() + pos, pos, n)
-				 : 0;
+		int rc = (cfg.needs_ple_tokens() && !skip_ple)
+		                 ? backend->set_ple_tokens_slot(0u, prompt_ids.data() + pos, pos, n)
+		                 : 0;
 		if (rc == 0)
 			rc = backend->embed_tokens(prompt_ids.data() + pos, n);
 		if (rc == 0)
@@ -1681,7 +1681,7 @@ void DualGpuEngine::ExecState::pd_worker_run_job()
 		                                           ? &job.primary_scope_cap
 		                                           : nullptr;
 		ScopedBackendScope pd_scope(eng_.primary_.get(), job.scope_plan, cap_ptr);
-		if (rc == 0 && eng_.cfg_.has_ple() && !job.skip_ple)
+		if (rc == 0 && eng_.cfg_.needs_ple_tokens() && !job.skip_ple)
 			rc = eng_.primary_->set_ple_tokens_slot(
 				0u, job.prompt_ids.data() + job.start_pos, job.start_pos,
 				suffix_len);
@@ -1731,7 +1731,7 @@ void DualGpuEngine::ExecState::pd_worker_run_job()
 					? &job.primary_scope_cap
 					: nullptr;
 			ScopedBackendScope pd_scope(eng_.primary_.get(), job.scope_plan, cap_ptr);
-			if (eng_.cfg_.has_ple() && !job.skip_ple)
+			if (eng_.cfg_.needs_ple_tokens() && !job.skip_ple)
 				rc = eng_.primary_->set_ple_tokens_slot(
 					0u, job.prompt_ids.data() + cp.pos_start, cp.pos_start,
 					cp.n_tokens);
@@ -2081,7 +2081,7 @@ int DualGpuEngine::ExecState::drain_pd_ring(bool has_decoding_slots, std::string
 						: nullptr;
 				ScopedBackendScope s_scope(eng_.secondary_.get(), job.scope_plan,
 				                           sec_cap);
-				if (eng_.cfg_.has_ple() && !job.skip_ple)
+				if (eng_.cfg_.needs_ple_tokens() && !job.skip_ple)
 					irc = eng_.secondary_->set_ple_tokens_slot(
 						job.slot_id, job.prompt_ids.data() + pkt.pos_start,
 						pkt.pos_start, pkt.n_tokens);
@@ -2147,7 +2147,7 @@ int DualGpuEngine::ExecState::drain_pd_ring(bool has_decoding_slots, std::string
 	slot.stats.handoff_total_us += wall_xfer_us;
 	slot.stats.handoff_count += job.xfer_hops;
 
-	if (!job.is_accel && eng_.cfg_.has_ple() && !job.skip_ple) {
+	if (!job.is_accel && eng_.cfg_.needs_ple_tokens() && !job.skip_ple) {
 		int ple_rc = eng_.secondary_->set_ple_tokens_slot(
 			sid, job.prompt_ids.data() + start_pos, start_pos, suffix_len);
 		if (ple_rc != 0)
@@ -4169,7 +4169,8 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 			const bool bind_this = cap_this || (scope_plan && scope_plan->has_intervention());
 			ScopedBackendScope p_scope_guard(bind_this ? eng_.primary_.get() : nullptr,
 							 scope_plan, cap_this ? &cap_primary : nullptr);
-			if (eng_.cfg_.has_ple() && !(scope_plan && scope_plan->disable_lookup))
+			if (eng_.cfg_.needs_ple_tokens() &&
+			    !(scope_plan && scope_plan->disable_lookup))
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
 				rc = eng_.primary_->embed_tokens(prompt_ids.data() + p, n);
@@ -4258,7 +4259,8 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 			const bool bind_this = cap_this || (scope_plan && scope_plan->has_intervention());
 			ScopedBackendScope s_scope_guard(bind_this ? eng_.secondary_.get() : nullptr,
 							 scope_plan, cap_this ? &cap_secondary : nullptr);
-			if (rc == 0 && eng_.cfg_.has_ple() && !(scope_plan && scope_plan->disable_lookup))
+			if (rc == 0 && eng_.cfg_.needs_ple_tokens() &&
+			    !(scope_plan && scope_plan->disable_lookup))
 				rc = eng_.secondary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
 				rc = eng_.secondary_->run_layer_range_slot(v1_start, v1_end, slot.id, p, n);
@@ -4506,7 +4508,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 		if (rc == 0) {
 			ScopedBackendScope s_scope(eng_.secondary_.get(), pf_scope_plan,
 			                           pf_scope_cap_ptr);
-			if (eng_.cfg_.has_ple() && !pf_skip_ple)
+			if (eng_.cfg_.needs_ple_tokens() && !pf_skip_ple)
 				rc = eng_.secondary_->set_ple_tokens_slot(
 					slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
@@ -4542,7 +4544,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 		case ExecMode::SingleHip:
 		case ExecMode::SingleCuda: {
 			ScopedBackendScope p_scope(eng_.primary_.get(), pf_scope_plan, pf_scope_cap_ptr);
-			if (eng_.cfg_.has_ple() && !pf_skip_ple)
+			if (eng_.cfg_.needs_ple_tokens() && !pf_skip_ple)
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
 				rc = eng_.primary_->embed_tokens(prompt_ids.data() + p, n);
@@ -4568,7 +4570,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 					nullptr, pf_compact_topk, &pf_used_compact);
 				break;
 			}
-			if (eng_.cfg_.has_ple() && !pf_skip_ple)
+			if (eng_.cfg_.needs_ple_tokens() && !pf_skip_ple)
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
 				rc = eng_.primary_->embed_tokens(prompt_ids.data() + p, n);
@@ -4580,7 +4582,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			if (rc == 0)
 				rc = run_layer_split_handoff(n, p, slot.stats.handoff_total_us,
 							     slot.stats.handoff_count, err);
-			if (rc == 0 && eng_.cfg_.has_ple() && !pf_skip_ple)
+			if (rc == 0 && eng_.cfg_.needs_ple_tokens() && !pf_skip_ple)
 				rc = eng_.secondary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0 && pv)
 				rc = vision_stage_chunk(eng_.secondary_.get(), *pv, p, n, /*inject=*/false,
@@ -4598,7 +4600,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 
 		case ExecMode::ExpertSplit: {
 			ScopedBackendScope p_scope(eng_.primary_.get(), pf_scope_plan, pf_scope_cap_ptr);
-			if (eng_.cfg_.has_ple() && !pf_skip_ple)
+			if (eng_.cfg_.needs_ple_tokens() && !pf_skip_ple)
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
 				rc = eng_.primary_->embed_tokens(prompt_ids.data() + p, n);
@@ -4616,7 +4618,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 
 		case ExecMode::Speculative: {
 			ScopedBackendScope p_scope(eng_.primary_.get(), pf_scope_plan, pf_scope_cap_ptr);
-			if (eng_.cfg_.has_ple() && !pf_skip_ple)
+			if (eng_.cfg_.needs_ple_tokens() && !pf_skip_ple)
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
 				rc = eng_.primary_->embed_tokens(prompt_ids.data() + p, n);
@@ -4636,7 +4638,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 				rc = eng_.primary_->sync();
 				if (rc == 0)
 					rc = eng_.secondary_->bind_thread();
-				if (rc == 0 && eng_.draft_cfg_.has_ple())
+				if (rc == 0 && eng_.draft_cfg_.needs_ple_tokens())
 					rc = eng_.secondary_->set_ple_tokens_slot(0u, prompt_ids.data() + p, p, n);
 				if (rc == 0)
 					rc = eng_.secondary_->embed_tokens(prompt_ids.data() + p, n);
@@ -4841,7 +4843,7 @@ int DualGpuEngine::ExecState::commit_speculative_round_state(SlotCtx &slot,
 			rc = eng_.primary_->commit_recurrent_slot(commit_idx);
 		} else if (commit_idx < K && target_has_rec) {
 			rc = eng_.primary_->rollback_recurrent_state();
-			if (rc == 0 && eng_.cfg_.has_ple())
+			if (rc == 0 && eng_.cfg_.needs_ple_tokens())
 				rc = eng_.primary_->set_ple_tokens(verify_tokens.data(), slot.pos, accepted_len);
 			if (rc == 0)
 				rc = eng_.primary_->embed_tokens(verify_tokens.data(), accepted_len);
@@ -4863,7 +4865,7 @@ int DualGpuEngine::ExecState::commit_speculative_round_state(SlotCtx &slot,
 				if (slot.draft_zero_replay)
 					rc = eng_.secondary_->commit_recurrent_slot(K - 1u);
 				const int32_t last_d = verify_tokens[K];
-				if (rc == 0 && eng_.draft_cfg_.has_ple())
+				if (rc == 0 && eng_.draft_cfg_.needs_ple_tokens())
 					rc = eng_.secondary_->set_ple_tokens(&last_d, slot.pos + K, 1u);
 				if (rc == 0)
 					rc = eng_.secondary_->embed_tokens(&last_d, 1u);
@@ -4877,7 +4879,7 @@ int DualGpuEngine::ExecState::commit_speculative_round_state(SlotCtx &slot,
 				rc = eng_.secondary_->commit_recurrent_slot(commit_idx);
 			} else if (accepted_len < K && draft_has_rec) {
 				rc = eng_.secondary_->rollback_recurrent_state();
-				if (rc == 0 && eng_.draft_cfg_.has_ple())
+				if (rc == 0 && eng_.draft_cfg_.needs_ple_tokens())
 					rc = eng_.secondary_->set_ple_tokens(verify_tokens.data(), slot.pos, accepted_len);
 				if (rc == 0)
 					rc = eng_.secondary_->embed_tokens(verify_tokens.data(), accepted_len);
@@ -5027,7 +5029,7 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 					rc = draft->sync();
 			} else {
 				rc = 0;
-				if (eng_.draft_cfg_.has_ple())
+				if (eng_.draft_cfg_.needs_ple_tokens())
 					rc = draft->set_ple_tokens(&d_in, slot.pos + i, 1u);
 				if (rc == 0)
 					rc = draft->embed_tokens(&d_in, 1u);
@@ -5085,7 +5087,7 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 		slot.item.req, slot.samp, slot.eff_opts, eng_.opts_.head_screen, eng_.opts_.dump_logits);
 	bool spec_used_compact = false;
 	rc = eng_.primary_->bind_thread();
-	if (rc == 0 && eng_.cfg_.has_ple())
+	if (rc == 0 && eng_.cfg_.needs_ple_tokens())
 		rc = eng_.primary_->set_ple_tokens(verify_tokens_.data(), slot.pos, K + 1u);
 	if (rc == 0)
 		rc = eng_.primary_->embed_tokens(verify_tokens_.data(), K + 1u);
@@ -5346,7 +5348,7 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		}
 	}
 	auto set_batched_ple = [&](ComputeBackend *be) -> int {
-		if (!eng_.cfg_.has_ple() || !be)
+		if (!eng_.cfg_.needs_ple_tokens() || !be)
 			return 0;
 		BatchItem ple_items[kMaxBatchSlots]{};
 		int32_t   ple_toks[kMaxBatchSlots]{};
@@ -5360,7 +5362,6 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		}
 		return (n_ple > 0u) ? be->set_ple_tokens_batched(ple_items, ple_toks, n_ple) : 0;
 	};
-
 
 	switch (eng_.opts_.mode) {
 	case ExecMode::SingleCpu:
@@ -5729,7 +5730,7 @@ int DualGpuEngine::ExecState::run_embed_chunk(const int32_t *ids, uint32_t p, ui
 	case ExecMode::Speculative:    /* the target model; the draft side is never touched */
 	case ExecMode::PrefillDecode:  /* the prefill GPU holds the whole model */
 	case ExecMode::PrefillAccel:   /* secondary_ holds the full model [0, n_layers) */
-		if (eng_.cfg_.has_ple())
+		if (eng_.cfg_.needs_ple_tokens())
 			rc = util_be->set_ple_tokens_slot(kSlot, ids, p, n);
 		if (rc == 0)
 			rc = embed_on(util_be);
@@ -5744,7 +5745,7 @@ int DualGpuEngine::ExecState::run_embed_chunk(const int32_t *ids, uint32_t p, ui
 							     hidden_out);
 		double h_us    = 0.0;
 		uint64_t h_cnt = 0u;
-		if (eng_.cfg_.has_ple())
+		if (eng_.cfg_.needs_ple_tokens())
 			rc = eng_.primary_->set_ple_tokens_slot(kSlot, ids, p, n);
 		if (rc == 0)
 			rc = embed_on(eng_.primary_.get());
@@ -5752,7 +5753,7 @@ int DualGpuEngine::ExecState::run_embed_chunk(const int32_t *ids, uint32_t p, ui
 			rc = eng_.primary_->run_layer_range_slot(0u, eng_.resolved_split_layer_, kSlot, p, n);
 		if (rc == 0)
 			rc = run_layer_split_handoff(n, p, h_us, h_cnt, err);
-		if (rc == 0 && eng_.cfg_.has_ple())
+		if (rc == 0 && eng_.cfg_.needs_ple_tokens())
 			rc = eng_.secondary_->set_ple_tokens_slot(kSlot, ids, p, n);
 		if (rc == 0)
 			rc = eng_.secondary_->run_layer_range_slot(eng_.resolved_split_layer_, eng_.cfg_.n_layers, kSlot, p, n);
@@ -5760,7 +5761,7 @@ int DualGpuEngine::ExecState::run_embed_chunk(const int32_t *ids, uint32_t p, ui
 	}
 
 	case ExecMode::ExpertSplit:
-		if (eng_.cfg_.has_ple())
+		if (eng_.cfg_.needs_ple_tokens())
 			rc = eng_.primary_->set_ple_tokens_slot(kSlot, ids, p, n);
 		if (rc == 0)
 			rc = embed_on(eng_.primary_.get());
@@ -6718,7 +6719,7 @@ int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids, uint32_t p, ui
 	case ExecMode::Speculative:
 	case ExecMode::PrefillDecode:
 	case ExecMode::PrefillAccel:
-		if (eng_.cfg_.has_ple() && !skip_ple)
+		if (eng_.cfg_.needs_ple_tokens() && !skip_ple)
 			rc = util_be->set_ple_tokens_slot(kSlot, ids, p, n);
 		if (rc == 0)
 			rc = util_be->embed_tokens(ids, n);
@@ -6766,7 +6767,7 @@ int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids, uint32_t p, ui
 		}
 		double   h_us  = 0.0;
 		uint64_t h_cnt = 0u;
-		if (eng_.cfg_.has_ple() && !skip_ple)
+		if (eng_.cfg_.needs_ple_tokens() && !skip_ple)
 			rc = eng_.primary_->set_ple_tokens_slot(kSlot, ids, p, n);
 		if (rc == 0)
 			rc = eng_.primary_->embed_tokens(ids, n);
@@ -6774,7 +6775,7 @@ int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids, uint32_t p, ui
 			rc = eng_.primary_->run_layer_range_slot(0u, eng_.resolved_split_layer_, kSlot, p, n);
 		if (rc == 0)
 			rc = run_layer_split_handoff(n, p, h_us, h_cnt, err);
-		if (rc == 0 && eng_.cfg_.has_ple() && !skip_ple)
+		if (rc == 0 && eng_.cfg_.needs_ple_tokens() && !skip_ple)
 			rc = eng_.secondary_->set_ple_tokens_slot(kSlot, ids, p, n);
 		if (rc == 0)
 			rc = eng_.secondary_->run_layer_range_slot(eng_.resolved_split_layer_, eng_.cfg_.n_layers,
@@ -6783,7 +6784,7 @@ int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids, uint32_t p, ui
 	}
 
 	case ExecMode::ExpertSplit:
-		if (eng_.cfg_.has_ple() && !skip_ple)
+		if (eng_.cfg_.needs_ple_tokens() && !skip_ple)
 			rc = eng_.primary_->set_ple_tokens_slot(kSlot, ids, p, n);
 		if (rc == 0)
 			rc = eng_.primary_->embed_tokens(ids, n);

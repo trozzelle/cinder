@@ -1045,6 +1045,10 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			rec.view.ndims   = 2u;
 			rec.view.dims[0] = in_flat;
 			rec.view.dims[1] = rt.shape[0];
+		} else if (rt.shape.empty() && rt.nbytes > 0u) {
+			/* 0-D scalar tensor (e.g. layer_scalar): expose as 1-element 1-D tensor. */
+			rec.view.ndims = 1u;
+			rec.view.dims[0] = 1u;
 		} else {
 			rec.view.ndims = static_cast<uint32_t>(std::min<size_t>(rt.shape.size(), 4u));
 			for (uint32_t i = 0u; i < rec.view.ndims; i++)
@@ -1070,8 +1074,8 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			if (!hf_map_whisper_tensor_name(raw_name, canon))
 				continue;
 		} else if (hf_is_vision_key(raw_name)) {
-			/* Text-only loading for multimodal Llama 4 checkpoints (MetaCLIP vision unsupported). */
-			if (cfg.arch == ArchKind::Llama4 ||
+			/* Text-only loading for multimodal Llama 4 / Gemma 4 checkpoints. */
+			if (cfg.arch == ArchKind::Llama4 || cfg.arch == ArchKind::Gemma4 ||
 			    !hf_map_vision_tensor_name(raw_name, canon))
 				continue;
 			has_vision_ = true;

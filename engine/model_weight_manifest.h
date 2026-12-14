@@ -133,6 +133,30 @@ struct MoeWeightManifest {
 	const TensorView *gate_exps_bias = nullptr; /* [d_ff_expert, n_experts] (optional) */
 	const TensorView *up_exps_bias = nullptr;   /* [d_ff_expert, n_experts] (optional) */
 	const TensorView *down_exps_bias = nullptr; /* [d_model, n_experts] (optional, gpt-oss) */
+	const TensorView *router_scale = nullptr;   /* [d_model] (Gemma 4 router.scale) */
+	const TensorView *per_expert_scale =
+		nullptr; /* [n_experts] (Gemma 4 router.per_expert_scale) */
+	const TensorView *ffn_pre_norm_2 =
+		nullptr; /* [d_model] (Gemma 4 pre_feedforward_layernorm_2) */
+	const TensorView *ffn_post_norm_1 =
+		nullptr; /* [d_model] (Gemma 4 post_feedforward_layernorm_1) */
+	const TensorView *ffn_post_norm_2 =
+		nullptr; /* [d_model] (Gemma 4 post_feedforward_layernorm_2) */
+};
+
+struct Gemma4PleLayerWeightManifest {
+	bool present = false;
+	const TensorView *inp_gate = nullptr;  /* [d_model, gemma4_ple_dim] */
+	const TensorView *proj = nullptr;      /* [gemma4_ple_dim, d_model] */
+	const TensorView *post_norm = nullptr; /* [d_model] */
+};
+
+struct Gemma4PleWeightManifest {
+	bool present = false;
+	const TensorView *token_embd = nullptr; /* host mmap [n_layers * ple_dim, vocab_ple] */
+	const TensorView *model_proj = nullptr; /* [d_model, n_layers * ple_dim] */
+	const TensorView *proj_norm = nullptr;  /* [ple_dim] */
+	const TensorView *host_embed = nullptr; /* host mmap token_embd for LayerSplit secondary */
 };
 
 struct DenseFfnWeightManifest {
@@ -251,8 +275,10 @@ struct LayerWeightManifest {
 	MlaAttnWeightManifest    mla_attn;
 	KdaAttnWeightManifest    kda_attn;
 	DsaIndexerWeightManifest dsa_indexer;
-	MoeWeightManifest        moe;
-	DenseFfnWeightManifest   dense_ffn;
+	MoeWeightManifest moe;
+	DenseFfnWeightManifest dense_ffn;
+	Gemma4PleLayerWeightManifest gemma4_ple;
+	const TensorView *layer_output_scale = nullptr; /* [1] (Gemma 4 layer_scalar) */
 };
 
 struct MtpWeightManifest {
@@ -299,6 +325,7 @@ struct ModelWeightManifest {
 	const TensorView               *ple_table       = nullptr;
 	std::vector<const TensorView *> ple_table_shards;
 	float                           ple_table_scale = 1.0f;
+	Gemma4PleWeightManifest gemma4_ple;
 
 	std::vector<LayerWeightManifest> layers;
 	MtpWeightManifest                mtp;
