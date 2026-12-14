@@ -221,8 +221,8 @@ jobs:
           (cd /tmp && "$EXTRACTED/bin/cinder" --version | grep -qF "$VERSION")
           (cd /tmp && "$EXTRACTED/bin/cinder" version --json | grep -qF '"build_id"')
           (cd /tmp && "$EXTRACTED/bin/cinder" doctor --help | grep -qF "Usage: cinder doctor")
-          (cd /tmp && "$EXTRACTED/libexec/cinder/cinder-infer" --help >/dev/null)
-          (cd /tmp && "$EXTRACTED/libexec/cinder/cinder-serve" --help >/dev/null)
+          (cd /tmp && DYLD_LIBRARY_PATH="$MACRDNA_HOME/lib" "$EXTRACTED/libexec/cinder/cinder-infer" --help >/dev/null)
+          (cd /tmp && DYLD_LIBRARY_PATH="$MACRDNA_HOME/lib" "$EXTRACTED/libexec/cinder/cinder-serve" --help >/dev/null)
 
           make test-cinder-install
 
