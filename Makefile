@@ -487,6 +487,10 @@ $(ASAN_DIR)/test_engine_video_decode: $(ASAN_OBJ_DIR)/test_mm_test_engine_video_
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_video_decode.o $(ASAN_OBJ_DIR)/engine_vision_image.o $(ASAN_OBJ_DIR)/engine_vision_video.o $(ASAN_OBJ_DIR)/engine_vision_preprocess.o $(ENGINE_VISION_LDFLAGS) -lpthread -o $@
 
+$(ASAN_DIR)/test_engine_video_scheduler: $(ASAN_OBJ_DIR)/test_cpp_test_engine_video_scheduler.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_video_scheduler.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) $(ENGINE_VISION_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_engine_vision_hip: $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_hip.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_vision_hip.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation -framework Accelerate $(ENGINE_VISION_LDFLAGS) -lpthread -ldl -o $@
@@ -724,6 +728,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_vision_cpu \
 	$(ASAN_DIR)/test_engine_video_core \
 	$(ASAN_DIR)/test_engine_video_decode \
+	$(ASAN_DIR)/test_engine_video_scheduler \
 	$(ASAN_DIR)/test_engine_vision_hip \
 	$(ASAN_DIR)/test_engine_vision_server \
 	$(ASAN_DIR)/test_engine_gemma \
@@ -807,6 +812,7 @@ run-asan-cpu-tests: $(ASAN_CPU_TEST_BINS)
 	./$(ASAN_DIR)/test_engine_vision_cpu
 	./$(ASAN_DIR)/test_engine_video_core
 	./$(ASAN_DIR)/test_engine_video_decode
+	./$(ASAN_DIR)/test_engine_video_scheduler
 	./$(ASAN_DIR)/test_engine_vision_server
 	./$(ASAN_DIR)/test_engine_gemma
 	./$(ASAN_DIR)/test_engine_glm5
