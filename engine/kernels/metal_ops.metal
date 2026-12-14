@@ -32,6 +32,7 @@ using namespace metal;
 #include "quant_fitq.metal"
 #include "quant_awq_gptq.metal"
 #include "inkling2_ops.metal"
+#include "lora_ops.metal"
 
 /* -------------------------------------------------------------------------- */
 /* 2. rmsnorm: per-row RMSNorm (supports in-place and x_elem_offset)          */

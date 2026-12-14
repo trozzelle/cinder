@@ -396,6 +396,7 @@ struct MetalLayerWeights {
 	id<MTLBuffer> attn_v_bias      = nil;
 	id<MTLBuffer> attn_output_bias = nil;
 	bool has_fused_qkv = false;
+	bool split_fused_qkv = false;
 	MetalWeight attn_qkv_full;
 	id<MTLBuffer> attn_qkv_bias = nil;
 	id<MTLBuffer> attn_q_norm_w    = nil;
@@ -498,6 +499,86 @@ struct MetalMtpWeights {
 	MetalWeight       eh_proj;
 	MetalMhcWeights   hc_head;
 	MetalLayerWeights layer;
+};
+
+struct LoraProjectAParams {
+	uint64_t x_byte_offset;
+	uint32_t in_dim;
+	uint32_t rank;
+	uint32_t n_tokens;
+	uint32_t pad0;
+	uint32_t pad1;
+	uint32_t pad2;
+};
+static_assert(sizeof(LoraProjectAParams) == 32u, "LoraProjectAParams must be 32 bytes");
+
+struct LoraProjectBParams {
+	uint64_t y_byte_offset;
+	uint32_t out_stride;
+	uint32_t out_offset;
+	uint32_t out_dim;
+	uint32_t rank;
+	uint32_t n_tokens;
+	float eff_scale;
+};
+static_assert(sizeof(LoraProjectBParams) == 32u, "LoraProjectBParams must be 32 bytes");
+
+struct MetalLoraTarget {
+	LoraSlotKey base_key{};
+	uint32_t in_dim = 0u;
+	uint32_t out_dim = 0u;
+	uint32_t out_offset = 0u;
+	uint32_t rank = 0u;
+	float base_scale = 1.0f;
+	id<MTLBuffer> a_buf = nil;
+	id<MTLBuffer> b_buf = nil;
+
+	MetalLoraTarget() = default;
+	MetalLoraTarget(const MetalLoraTarget &) = delete;
+	MetalLoraTarget &operator=(const MetalLoraTarget &) = delete;
+	MetalLoraTarget(MetalLoraTarget &&o) noexcept
+	    : base_key(o.base_key), in_dim(o.in_dim), out_dim(o.out_dim), out_offset(o.out_offset),
+	      rank(o.rank), base_scale(o.base_scale), a_buf(o.a_buf), b_buf(o.b_buf)
+	{
+		o.a_buf = nil;
+		o.b_buf = nil;
+	}
+	MetalLoraTarget &operator=(MetalLoraTarget &&o) noexcept
+	{
+		if (this != &o) {
+			release();
+			base_key = o.base_key;
+			in_dim = o.in_dim;
+			out_dim = o.out_dim;
+			out_offset = o.out_offset;
+			rank = o.rank;
+			base_scale = o.base_scale;
+			a_buf = o.a_buf;
+			b_buf = o.b_buf;
+			o.a_buf = nil;
+			o.b_buf = nil;
+		}
+		return *this;
+	}
+	~MetalLoraTarget()
+	{
+		release();
+	}
+
+	void release()
+	{
+		release_buf(a_buf);
+		release_buf(b_buf);
+	}
+};
+
+struct MetalLoraAdapter {
+	std::vector<MetalLoraTarget> targets;
+};
+
+struct ActiveMetalLoraEntry {
+	const MetalLoraTarget *target = nullptr;
+	float eff_scale = 1.0f;
 };
 
 struct MetalLayerState {
@@ -1006,6 +1087,8 @@ public:
 						goto fail;
 				}
 			}
+
+			rebuild_weight_slot_keys();
 
 			{
 				BackendStateGeometry geom{};
@@ -1998,6 +2081,11 @@ public:
 		int rc = ensure_logits_buf(logits_bytes);
 		if (rc != 0)
 			return rc;
+		if (!active_lora_by_key_.empty()) {
+			rc = ensure_lora_tmp_buf(out_tokens);
+			if (rc != 0)
+				return rc;
+		}
 
 		@autoreleasepool {
 			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
@@ -2102,6 +2190,239 @@ public:
 		scope_capture_ = capture;
 		scope_batch_plans_.clear();
 		scope_batch_captures_.clear();
+	}
+
+	int load_lora_adapter(uint32_t adapter_id, const LoraAdapter &adapter,
+	                      std::string *err = nullptr) override
+	{
+		if (device_ == nil) {
+			if (err)
+				*err = "Metal device not initialized";
+			return -ENODEV;
+		}
+		if (layers_.empty() && !has_head_ && !has_embed_) {
+			if (err)
+				*err = "cannot load LoRA adapter before loading a base model";
+			return -EINVAL;
+		}
+
+		MetalLoraAdapter loaded;
+		loaded.targets.reserve(adapter.tensors.size());
+		@autoreleasepool {
+			for (const LoraTensor &t : adapter.tensors) {
+				if (experts_only_)
+					continue;
+				if (t.key.target == LoraTarget::LmHead) {
+					if (!has_head_ || !lm_head_.valid())
+						continue;
+				} else {
+					if (t.key.layer_idx < 0 ||
+					    static_cast<uint32_t>(t.key.layer_idx) < layer_start_ ||
+					    static_cast<uint32_t>(t.key.layer_idx) >= layer_end_) {
+						continue;
+					}
+				}
+				if (t.rank == 0u || t.in_dim == 0u || t.out_dim == 0u ||
+				    !std::isfinite(t.base_scale) ||
+				    t.a_f16.size() != static_cast<size_t>(t.rank) * t.in_dim ||
+				    t.b_f16.size() != static_cast<size_t>(t.out_dim) * t.rank) {
+					if (err) {
+						*err = "invalid LoRA tensor dimensions or payload "
+						       "for '" +
+						       t.canonical_name + "'";
+					}
+					return -EINVAL;
+				}
+
+				bool fused_qkv = false;
+				bool fused_gu = false;
+				bool split_qkv = false;
+				if (t.key.layer_idx >= 0) {
+					const size_t local_idx =
+						static_cast<size_t>(t.key.layer_idx) - layer_start_;
+					if (local_idx >= layers_.size())
+						continue;
+					const MetalLayerWeights &lw = layers_[local_idx];
+					fused_qkv = lw.has_fused_qkv && lw.attn_qkv_full.valid();
+					fused_gu = lw.has_ffn_gate_up && lw.ffn_gate_up.valid();
+					split_qkv = lw.split_fused_qkv;
+				}
+
+				ResolvedLoraTarget resolved{};
+				if (!resolve_lora_target_for_model(t, cfg_, fused_qkv, fused_gu,
+				                                   resolved, err))
+					return -EINVAL;
+
+				if (t.key.target == LoraTarget::AttnQkv && split_qkv) {
+					const MetalLayerWeights &lw =
+						layers_[static_cast<size_t>(t.key.layer_idx) -
+					                layer_start_];
+					if (!lw.attn_q.valid() || !lw.attn_k.valid() ||
+					    !lw.attn_v.valid()) {
+						if (err) {
+							*err = "LoRA target '" + t.canonical_name +
+							       "' does not match a loaded "
+							       "projection on Metal backend";
+						}
+						return -EINVAL;
+					}
+					const uint64_t expected_out =
+						static_cast<uint64_t>(lw.attn_q.R) + lw.attn_k.R +
+						lw.attn_v.R;
+					if (lw.attn_q.K != t.in_dim || lw.attn_k.K != t.in_dim ||
+					    lw.attn_v.K != t.in_dim || expected_out != t.out_dim) {
+						if (err) {
+							*err = "LoRA shape mismatch for '" +
+							       t.canonical_name + "' (adapter in=" +
+							       std::to_string(t.in_dim) +
+							       " out=" + std::to_string(t.out_dim) +
+							       ", base in=" +
+							       std::to_string(lw.attn_q.K) +
+							       " out=" +
+							       std::to_string(expected_out) + ")";
+						}
+						return -EINVAL;
+					}
+					id<MTLBuffer> shared_a = upload_raw_buf(
+						t.a_f16.data(), t.a_f16.size() * sizeof(uint16_t));
+					if (shared_a == nil) {
+						if (err)
+							*err = "failed to allocate Metal buffer "
+							       "for LoRA adapter";
+						return -ENOMEM;
+					}
+					struct SplitSlice {
+						LoraTarget target;
+						uint32_t row_off;
+						uint32_t out_dim;
+					};
+					const SplitSlice slices[3] = {
+						{LoraTarget::AttnQ, 0u, lw.attn_q.R},
+						{LoraTarget::AttnK, lw.attn_q.R, lw.attn_k.R},
+						{LoraTarget::AttnV, lw.attn_q.R + lw.attn_k.R,
+					         lw.attn_v.R},
+					};
+					for (const SplitSlice &sl : slices) {
+						MetalLoraTarget mt;
+						mt.base_key =
+							LoraSlotKey{t.key.layer_idx, sl.target};
+						mt.in_dim = t.in_dim;
+						mt.out_dim = sl.out_dim;
+						mt.out_offset = 0u;
+						mt.rank = t.rank;
+						mt.base_scale = t.base_scale;
+						mt.a_buf = [shared_a retain];
+						mt.b_buf = upload_raw_buf(
+							t.b_f16.data() +
+								static_cast<size_t>(sl.row_off) *
+									t.rank,
+							static_cast<size_t>(sl.out_dim) * t.rank *
+								sizeof(uint16_t));
+						if (mt.b_buf == nil) {
+							release_buf(shared_a);
+							if (err)
+								*err = "failed to allocate Metal "
+								       "buffer for LoRA adapter";
+							return -ENOMEM;
+						}
+						loaded.targets.push_back(std::move(mt));
+					}
+					release_buf(shared_a);
+					continue;
+				}
+
+				const MetalWeight *base =
+					find_loaded_base_weight(resolved.base_key);
+				if (!base || !base->valid()) {
+					if (err) {
+						*err = "LoRA target '" + t.canonical_name +
+						       "' does not match a loaded projection on "
+						       "Metal backend";
+					}
+					return -EINVAL;
+				}
+				if (base->K != t.in_dim ||
+				    static_cast<uint64_t>(resolved.out_offset) + resolved.out_dim >
+				            base->R) {
+					if (err) {
+						*err = "LoRA shape mismatch for '" +
+						       t.canonical_name +
+						       "' (adapter in=" + std::to_string(t.in_dim) +
+						       " out=" + std::to_string(t.out_dim) +
+						       " off=" +
+						       std::to_string(resolved.out_offset) +
+						       ", base in=" + std::to_string(base->K) +
+						       " out=" + std::to_string(base->R) + ")";
+					}
+					return -EINVAL;
+				}
+
+				MetalLoraTarget mt;
+				mt.base_key = resolved.base_key;
+				mt.in_dim = t.in_dim;
+				mt.out_dim = resolved.out_dim;
+				mt.out_offset = resolved.out_offset;
+				mt.rank = t.rank;
+				mt.base_scale = t.base_scale;
+				mt.a_buf = upload_raw_buf(t.a_f16.data(),
+				                          t.a_f16.size() * sizeof(uint16_t));
+				mt.b_buf = upload_raw_buf(t.b_f16.data(),
+				                          t.b_f16.size() * sizeof(uint16_t));
+				if (mt.a_buf == nil || mt.b_buf == nil) {
+					if (err)
+						*err = "failed to allocate Metal buffer for LoRA "
+						       "adapter";
+					return -ENOMEM;
+				}
+				loaded.targets.push_back(std::move(mt));
+			}
+		}
+
+		lora_adapters_[adapter_id] = std::move(loaded);
+		rebuild_active_lora_map();
+		if (!active_lora_by_key_.empty()) {
+			const uint32_t cap = std::max<uint32_t>(scratch_tokens_, 128u);
+			int rc = ensure_lora_tmp_buf(cap);
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
+	}
+
+	void unload_lora_adapter(uint32_t adapter_id) override
+	{
+		lora_adapters_.erase(adapter_id);
+		active_lora_bindings_.erase(
+			std::remove_if(active_lora_bindings_.begin(), active_lora_bindings_.end(),
+		                       [adapter_id](const ActiveLoraBinding &b) {
+					       return b.adapter_id == adapter_id;
+				       }),
+			active_lora_bindings_.end());
+		rebuild_active_lora_map();
+	}
+
+	int set_active_loras(const ActiveLoraBinding *bindings, size_t count) override
+	{
+		if (count > 0u && !bindings)
+			return -EINVAL;
+		std::vector<ActiveLoraBinding> next;
+		next.reserve(count);
+		for (size_t i = 0u; i < count; i++) {
+			if (!std::isfinite(bindings[i].scale))
+				return -EINVAL;
+			if (lora_adapters_.find(bindings[i].adapter_id) == lora_adapters_.end())
+				return -ENOENT;
+			next.push_back(bindings[i]);
+		}
+		active_lora_bindings_ = std::move(next);
+		rebuild_active_lora_map();
+		if (!active_lora_by_key_.empty()) {
+			const uint32_t cap = std::max<uint32_t>(scratch_tokens_, 128u);
+			int rc = ensure_lora_tmp_buf(cap);
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
 	}
 
 	void set_scope_context_batched(const scope::ScopePlan *const *plans,
@@ -2212,6 +2533,11 @@ public:
 		const uint32_t out_cols  = std::max(vocab, lm_head_.R);
 		const uint32_t chunk_cap = std::min<uint32_t>(n_rows, 64u);
 		int rc = 0;
+		if (!active_lora_by_key_.empty()) {
+			rc = ensure_lora_tmp_buf(chunk_cap);
+			if (rc != 0)
+				return rc;
+		}
 		@autoreleasepool {
 			id<MTLBuffer> in_buf   = alloc_shared_buf(static_cast<size_t>(chunk_cap) * d * sizeof(float));
 			id<MTLBuffer> norm_buf = need_norm
@@ -2653,6 +2979,11 @@ public:
 			return -EINVAL;
 		if (scratch_tokens_ < n_tokens || x_norm_buf_ == nil)
 			return -EINVAL;
+		if (!active_lora_by_key_.empty()) {
+			int rc = ensure_lora_tmp_buf(n_tokens);
+			if (rc != 0)
+				return rc;
+		}
 
 		const auto &lw = layers_[layer - layer_start_];
 
@@ -3536,6 +3867,8 @@ private:
 			{"geglu_mul_rows_f32", &MetalBackend::pso_geglu_},
 			{"add_pos_type_embed_f32", &MetalBackend::pso_pos_type_embed_},
 			{"bidir_gqa_attention_f32", &MetalBackend::pso_bidir_attn_},
+			{"lora_project_a_f16", &MetalBackend::pso_lora_proj_a_},
+			{"lora_project_b_add_f16", &MetalBackend::pso_lora_proj_b_},
 		};
 		return kTable;
 	}
@@ -4198,6 +4531,7 @@ private:
 		release_weight(lw.attn_qkv_full);
 		release_buf(lw.attn_qkv_bias);
 		lw.has_fused_qkv = false;
+		lw.split_fused_qkv = false;
 		release_buf(lw.attn_q_norm_w);
 		release_buf(lw.attn_k_norm_w);
 		release_buf(lw.attn_sinks);
@@ -4453,6 +4787,7 @@ private:
 		mtp_.enorm_dim = 0u;
 		mtp_.hnorm_dim = 0u;
 
+		clear_lora_adapters();
 		ple_table_.clear();
 		ple_table_shard_scratch_.clear();
 		ple_table_scale_  = 1.0f;
@@ -4589,6 +4924,8 @@ private:
 	void clear_scratch()
 	{
 		clear_token_scratch();
+		release_buf(lora_tmp_buf_);
+		lora_tmp_cap_bytes_ = 0u;
 		release_buf(mtp_h_buf_);
 		mtp_h_cap_    = 0u;
 		mtp_h_tokens_ = 0u;
@@ -5059,8 +5396,11 @@ private:
 		     (moe_raw_gu_buf_ != nil && moe_sorted_x_buf_ != nil && moe_ones_buf_ != nil &&
 		      moe_indirect_gu_buf_ != nil &&
 		      (!cfg_.moe_scale_input || moe_sorted_weights_buf_ != nil))) &&
-		    (!dn_chunk_scratch_wanted() || dn_q_norm_buf_ != nil))
+		    (!dn_chunk_scratch_wanted() || dn_q_norm_buf_ != nil)) {
+			if (!active_lora_by_key_.empty())
+				return ensure_lora_tmp_buf(n_tokens);
 			return 0;
+		}
 
 		int rc = sync();
 		if (rc != 0)
@@ -5352,6 +5692,9 @@ private:
 					goto oom;
 			}
 
+			if (!active_lora_by_key_.empty() && ensure_lora_tmp_buf(cap) != 0)
+				goto oom;
+
 			scratch_tokens_ = cap;
 			return 0;
 
@@ -5359,6 +5702,155 @@ private:
 			clear_token_scratch();
 			return -ENOMEM;
 		}
+	}
+
+	int ensure_lora_tmp_buf(uint32_t n_tokens)
+	{
+		if (active_lora_by_key_.empty() || max_active_lora_rank_ == 0u || n_tokens == 0u)
+			return 0;
+		const uint64_t elems64 = static_cast<uint64_t>(n_tokens) *
+		                         static_cast<uint64_t>(max_active_lora_rank_);
+		if (elems64 > std::numeric_limits<size_t>::max() / sizeof(float))
+			return -EINVAL;
+		const size_t need_bytes = static_cast<size_t>(elems64) * sizeof(float);
+		if (need_bytes <= lora_tmp_cap_bytes_ && lora_tmp_buf_ != nil)
+			return 0;
+
+		int rc = sync();
+		if (rc != 0)
+			return rc;
+
+		const uint32_t cap = std::max<uint32_t>(128u, n_tokens);
+		const uint64_t cap_elems64 =
+			static_cast<uint64_t>(cap) * static_cast<uint64_t>(max_active_lora_rank_);
+		const size_t alloc_bytes =
+			(cap_elems64 <= std::numeric_limits<size_t>::max() / sizeof(float))
+				? static_cast<size_t>(cap_elems64) * sizeof(float)
+				: need_bytes;
+		@autoreleasepool {
+			release_buf(lora_tmp_buf_);
+			lora_tmp_cap_bytes_ = 0u;
+			lora_tmp_buf_ = alloc_shared_buf(alloc_bytes);
+			if (lora_tmp_buf_ == nil)
+				return -ENOMEM;
+			lora_tmp_cap_bytes_ = alloc_bytes;
+		}
+		return 0;
+	}
+
+	const MetalWeight *find_loaded_base_weight(LoraSlotKey key) const
+	{
+		if (experts_only_)
+			return nullptr;
+		if (key.target == LoraTarget::LmHead)
+			return (has_head_ && lm_head_.valid()) ? &lm_head_ : nullptr;
+		if (key.layer_idx < 0 || static_cast<uint32_t>(key.layer_idx) < layer_start_ ||
+		    static_cast<uint32_t>(key.layer_idx) >= layer_end_) {
+			return nullptr;
+		}
+		const size_t local_idx = static_cast<size_t>(key.layer_idx) - layer_start_;
+		if (local_idx >= layers_.size())
+			return nullptr;
+		const MetalLayerWeights &lw = layers_[local_idx];
+		switch (key.target) {
+		case LoraTarget::AttnQ:
+			if (lw.mla.present)
+				return (!lw.mla.has_q_lora && lw.mla.q.valid()) ? &lw.mla.q
+				                                                : nullptr;
+			return lw.attn_q.valid() ? &lw.attn_q : nullptr;
+		case LoraTarget::AttnK:
+			return lw.attn_k.valid() ? &lw.attn_k : nullptr;
+		case LoraTarget::AttnV:
+			return lw.attn_v.valid() ? &lw.attn_v : nullptr;
+		case LoraTarget::AttnO:
+			return lw.attn_output.valid() ? &lw.attn_output : nullptr;
+		case LoraTarget::AttnQkv:
+			if (lw.has_fused_qkv && lw.attn_qkv_full.valid())
+				return &lw.attn_qkv_full;
+			return lw.attn_qkv.valid() ? &lw.attn_qkv : nullptr;
+		case LoraTarget::AttnGate:
+			return lw.attn_gate.valid() ? &lw.attn_gate : nullptr;
+		case LoraTarget::AttnQA:
+			return (lw.mla.present && lw.mla.has_q_lora && lw.mla.q_a.valid())
+			               ? &lw.mla.q_a
+			               : nullptr;
+		case LoraTarget::AttnQB:
+			return (lw.mla.present && lw.mla.has_q_lora && lw.mla.q_b.valid())
+			               ? &lw.mla.q_b
+			               : nullptr;
+		case LoraTarget::AttnKvAMqa:
+			return (lw.mla.present && lw.mla.kv_a.valid()) ? &lw.mla.kv_a : nullptr;
+		case LoraTarget::FfnGate:
+			return lw.ffn_gate.valid() ? &lw.ffn_gate : nullptr;
+		case LoraTarget::FfnUp:
+			return lw.ffn_up.valid() ? &lw.ffn_up : nullptr;
+		case LoraTarget::FfnDown:
+			return lw.ffn_down.valid() ? &lw.ffn_down : nullptr;
+		case LoraTarget::FfnGateUp:
+			return (lw.has_ffn_gate_up && lw.ffn_gate_up.valid()) ? &lw.ffn_gate_up
+			                                                      : nullptr;
+		case LoraTarget::SsmOut:
+			return lw.ssm_out.valid() ? &lw.ssm_out : nullptr;
+		case LoraTarget::AttnKvB:
+		case LoraTarget::LmHead:
+		case LoraTarget::Unknown:
+			break;
+		}
+		return nullptr;
+	}
+
+	void rebuild_weight_slot_keys()
+	{
+		weight_slot_keys_.clear();
+		if (experts_only_)
+			return;
+		static constexpr LoraTarget kLayerTargets[] = {
+			LoraTarget::AttnQ,     LoraTarget::AttnK,   LoraTarget::AttnV,
+			LoraTarget::AttnO,     LoraTarget::AttnQkv, LoraTarget::AttnGate,
+			LoraTarget::AttnQA,    LoraTarget::AttnQB,  LoraTarget::AttnKvAMqa,
+			LoraTarget::FfnGate,   LoraTarget::FfnUp,   LoraTarget::FfnDown,
+			LoraTarget::FfnGateUp, LoraTarget::SsmOut,
+		};
+		if (has_head_ && lm_head_.valid())
+			weight_slot_keys_[&lm_head_] = LoraSlotKey{-1, LoraTarget::LmHead};
+		for (size_t i = 0u; i < layers_.size(); i++) {
+			const int32_t lid = static_cast<int32_t>(layer_start_ + i);
+			for (LoraTarget t : kLayerTargets) {
+				const LoraSlotKey key{lid, t};
+				const MetalWeight *w = find_loaded_base_weight(key);
+				if (w != nullptr)
+					weight_slot_keys_[w] = key;
+			}
+		}
+	}
+
+	void rebuild_active_lora_map()
+	{
+		active_lora_by_key_.clear();
+		max_active_lora_rank_ = 0u;
+		for (const ActiveLoraBinding &b : active_lora_bindings_) {
+			if (b.scale == 0.0f)
+				continue;
+			auto it = lora_adapters_.find(b.adapter_id);
+			if (it == lora_adapters_.end())
+				continue;
+			for (const MetalLoraTarget &mt : it->second.targets) {
+				const float eff = mt.base_scale * b.scale;
+				if (eff == 0.0f)
+					continue;
+				active_lora_by_key_[mt.base_key].push_back({&mt, eff});
+				max_active_lora_rank_ = std::max(max_active_lora_rank_, mt.rank);
+			}
+		}
+	}
+
+	void clear_lora_adapters()
+	{
+		lora_adapters_.clear();
+		active_lora_bindings_.clear();
+		active_lora_by_key_.clear();
+		weight_slot_keys_.clear();
+		max_active_lora_rank_ = 0u;
 	}
 
 	int ensure_logits_buf(size_t needed_bytes)
@@ -5811,6 +6303,7 @@ private:
 				if (cfg_.is_bidirectional()) {
 					if ((rc = upload_fused_qkv(m.full_attn, lw)) != 0)
 						return rc;
+					lw.split_fused_qkv = true;
 				} else {
 					if ((rc = upload_matrix_weight(*m.full_attn.qkv,
 					                               lw.attn_qkv_full)) != 0)
@@ -6144,6 +6637,73 @@ private:
 		dispatch_1d(enc, pso_q_attn_temp_, total);
 	}
 
+	void encode_lora_for_weight(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x,
+	                            size_t x_byte_offset, uint32_t n_tokens, const MetalWeight &w,
+	                            id<MTLBuffer> y, size_t y_byte_offset = 0u) const
+	{
+		const auto sit = weight_slot_keys_.find(&w);
+		if (sit == weight_slot_keys_.end())
+			return;
+		const auto lit = active_lora_by_key_.find(sit->second);
+		if (lit == active_lora_by_key_.end() || lit->second.empty())
+			return;
+
+		if (pso_lora_proj_a_ == nil || pso_lora_proj_b_ == nil) {
+			pending_error_ = true;
+			return;
+		}
+
+		const uint32_t tok_tgs = (n_tokens + 3u) / 4u;
+		for (const ActiveMetalLoraEntry &e : lit->second) {
+			const MetalLoraTarget *t = e.target;
+			if (!t || t->rank == 0u || t->in_dim == 0u || t->out_dim == 0u ||
+			    e.eff_scale == 0.0f) {
+				continue;
+			}
+			const size_t need_tmp =
+				static_cast<size_t>(n_tokens) * t->rank * sizeof(float);
+			if (lora_tmp_buf_ == nil || lora_tmp_cap_bytes_ < need_tmp) {
+				std::fprintf(
+					stderr,
+					"MetalBackend: lora_tmp_buf_ under-allocated (%zu < %zu)\n",
+					lora_tmp_cap_bytes_, need_tmp);
+				pending_error_ = true;
+				return;
+			}
+
+			LoraProjectAParams pa{};
+			pa.x_byte_offset = static_cast<uint64_t>(x_byte_offset);
+			pa.in_dim = t->in_dim;
+			pa.rank = t->rank;
+			pa.n_tokens = n_tokens;
+
+			[enc setComputePipelineState:pso_lora_proj_a_];
+			[enc setBuffer:x offset:0 atIndex:0];
+			[enc setBuffer:t->a_buf offset:0 atIndex:1];
+			[enc setBuffer:lora_tmp_buf_ offset:0 atIndex:2];
+			[enc setBytes:&pa length:sizeof(pa) atIndex:3];
+			[enc dispatchThreadgroups:MTLSizeMake((t->rank + 3u) / 4u, tok_tgs, 1u)
+				threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+			LoraProjectBParams pb{};
+			pb.y_byte_offset = static_cast<uint64_t>(y_byte_offset);
+			pb.out_stride = w.R;
+			pb.out_offset = t->out_offset;
+			pb.out_dim = t->out_dim;
+			pb.rank = t->rank;
+			pb.n_tokens = n_tokens;
+			pb.eff_scale = e.eff_scale;
+
+			[enc setComputePipelineState:pso_lora_proj_b_];
+			[enc setBuffer:lora_tmp_buf_ offset:0 atIndex:0];
+			[enc setBuffer:t->b_buf offset:0 atIndex:1];
+			[enc setBuffer:y offset:0 atIndex:2];
+			[enc setBytes:&pb length:sizeof(pb) atIndex:3];
+			[enc dispatchThreadgroups:MTLSizeMake((t->out_dim + 3u) / 4u, tok_tgs, 1u)
+				threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+		}
+	}
+
 	void encode_matmul(id<MTLComputeCommandEncoder> enc,
 			   id<MTLBuffer> x,
 			   uint32_t n_tokens,
@@ -6159,7 +6719,10 @@ private:
 				     "MetalBackend: encode_matmul failed (rc=%d, fmt=%u, type=%u)\n",
 				     rc, static_cast<unsigned>(w.format), static_cast<unsigned>(w.type));
 			pending_error_ = true;
+			return;
 		}
+		if (!active_lora_by_key_.empty() && n_tokens > 0u)
+			encode_lora_for_weight(enc, x, x_byte_offset, n_tokens, w, y);
 	}
 
 	void encode_add_residual(id<MTLComputeCommandEncoder> enc,
@@ -7970,6 +8533,11 @@ private:
 			return -EINVAL;
 		if (layer_start == layer_end)
 			return 0;
+		if (!active_lora_by_key_.empty()) {
+			int rc = ensure_lora_tmp_buf(n_tokens);
+			if (rc != 0)
+				return rc;
+		}
 
 		@autoreleasepool {
 			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
@@ -10305,6 +10873,8 @@ private:
 	id<MTLComputePipelineState> pso_dsa_pool_          = nil;
 	id<MTLComputePipelineState> pso_dsa_select_        = nil;
 	id<MTLComputePipelineState> pso_dsa_sparse_p1_     = nil;
+	id<MTLComputePipelineState> pso_lora_proj_a_ = nil;
+	id<MTLComputePipelineState> pso_lora_proj_b_ = nil;
 
 	/* Stage 2b.4 paged KV pool & Split-K FlashDecoding state */
 	static constexpr uint32_t kMaxSplitK     = 32u;
@@ -10522,6 +11092,16 @@ private:
 	id<MTLBuffer> logits_buf_          = nil;
 	id<MTLBuffer> steer_staging_buf_   = nil;
 	size_t        steer_staging_cap_   = 0u;
+
+	/* Runtime LoRA adapters, active slot map, and reusable FP32 intermediate buffer */
+	std::unordered_map<uint32_t, MetalLoraAdapter> lora_adapters_;
+	std::vector<ActiveLoraBinding> active_lora_bindings_;
+	std::unordered_map<LoraSlotKey, std::vector<ActiveMetalLoraEntry>, LoraSlotKeyHash>
+		active_lora_by_key_;
+	std::unordered_map<const MetalWeight *, LoraSlotKey> weight_slot_keys_;
+	uint32_t max_active_lora_rank_ = 0u;
+	id<MTLBuffer> lora_tmp_buf_ = nil;
+	size_t lora_tmp_cap_bytes_ = 0u;
 
 	/* Cinder Scope capture context & transient split-MoE pre-hidden state */
 	const scope::ScopePlan                *scope_plan_    = nullptr;
