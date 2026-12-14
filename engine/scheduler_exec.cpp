@@ -1194,6 +1194,10 @@ struct DualGpuEngine::ExecState {
 	BatchRuntimeStatus status() const;
 	uint64_t           preemptions_total() const { return kv_preemptions_total_.load(std::memory_order_relaxed); }
 	bool               has_work() const;
+	bool is_pd_active() const
+	{
+		return pd_job_.active;
+	}
 
 	void ensure_expert_worker();
 	void stop_expert_worker();
@@ -3366,6 +3370,8 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 				emit_stop_tail(failed->stop_filter, failed->samp, failed->item);
 			if (failed->stats.stopped_by_sequence)
 				failed->stats.cancelled = false;
+			eng_.release_request_loras(failed->item.resolved_loras);
+			eng_.sweep_draining_loras();
 			auto cb = std::move(failed->item.on_done);
 			RunStats st = std::move(failed->stats);
 			update_status_gauges(has_external_waiters);
@@ -5523,6 +5529,7 @@ bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_wai
 	admit_pending(has_external_waiters);
 
 	if (count_active_slots() == 0u) {
+		eng_.sweep_draining_loras();
 		update_status_gauges(has_external_waiters);
 		return has_work();
 	}
@@ -5536,6 +5543,7 @@ bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_wai
 			set_err(err, step_err);
 			finish_slot(0u, rc, step_err);
 		}
+		eng_.sweep_draining_loras();
 		update_status_gauges(has_external_waiters);
 		return has_work();
 	}
@@ -6219,6 +6227,11 @@ void DualGpuEngine::destroy_exec_state()
 bool DualGpuEngine::exec_has_work() const
 {
 	return exec_ && exec_->has_work();
+}
+
+bool DualGpuEngine::exec_pd_active() const
+{
+	return exec_ && exec_->is_pd_active();
 }
 
 uint64_t DualGpuEngine::exec_preemptions_total() const

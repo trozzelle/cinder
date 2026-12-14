@@ -3896,7 +3896,6 @@ void CinderServer::handle_connection(int fd)
 					arr.push_back(std::move(lm));
 				}
 			}
-
 		}
 		send_http_response(fd, 200, "application/json", json_stringify(root));
 		return;

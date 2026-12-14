@@ -806,6 +806,7 @@ private:
 	void     init_exec_state();
 	void     destroy_exec_state();
 	bool     exec_has_work() const;
+	bool exec_pd_active() const;
 	uint64_t exec_preemptions_total() const;
 };
 

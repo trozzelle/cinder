@@ -3668,6 +3668,10 @@ int DualGpuEngine::load_lora(const std::string &name, const std::string &path, f
 		set_err(err, "engine not initialized");
 		return -EINVAL;
 	}
+	if (exec_pd_active()) {
+		set_err(err, "cannot load LoRA adapter while disaggregated prefill is active");
+		return -EBUSY;
+	}
 	if (name.empty() || name.size() > 128u || name[0] == '-' || name == "." || name == "..") {
 		set_err(err, "invalid LoRA adapter name '" + name + "'");
 		return -EINVAL;
@@ -3777,7 +3781,7 @@ int DualGpuEngine::unload_lora(const std::string &name, std::string *err)
 		}
 		it->draining = true;
 		it->default_active = false;
-		if (it->active_refs == 0u) {
+		if (it->active_refs == 0u && !exec_pd_active()) {
 			unload_id = it->id;
 			unload_now = true;
 			lora_registry_.erase(it);
@@ -3940,7 +3944,10 @@ std::vector<ActiveLoraBinding> DualGpuEngine::default_active_loras() const
 
 void DualGpuEngine::sweep_draining_loras()
 {
+	if (exec_pd_active())
+		return;
 	std::vector<uint32_t> to_unload;
+
 	{
 		std::lock_guard<std::mutex> lk(lora_mu_);
 		auto it = lora_registry_.begin();

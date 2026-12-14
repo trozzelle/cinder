@@ -2545,7 +2545,8 @@ void CinderRouterServer::handle_connection(int client_fd)
 
 	const std::string target_child_model =
 		selected_lora.empty() ? canonical_id : (canonical_id + ":" + selected_lora);
-	const bool need_model_rewrite = !is_audio_multipart && (requested_model != target_child_model);
+	const bool need_model_rewrite =
+		!is_audio_multipart && (requested_model != target_child_model);
 	std::string outbound_body;
 	if (!is_audio_multipart && profile_copy.has_value() && is_profile_overlay_path(req.path)) {
 		ProfileApiDialect dialect = ProfileApiDialect::OpenAiChat;

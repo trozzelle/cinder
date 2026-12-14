@@ -1026,6 +1026,95 @@ void test_server_dormancy_cors_and_queue_errors(const SynthFixture &fx)
 	std::printf("[PASS] server_dormancy_cors_and_queue_errors\n");
 }
 
+void test_engine_lora_drain_and_preempt_cleanup(const SynthFixture &fx)
+{
+	/* 1. Pre-cancelled queued LoRA request + unload_lora must be reaped on step_once's count_active_slots()==0 early return. */
+	{
+		EngineOptions opts;
+		opts.mode = ExecMode::SingleCpu;
+		opts.model_path = fx.base_dir.path.string();
+		opts.context_len = 64u;
+		opts.max_batch_size = 2u;
+		opts.temperature = 0.0f;
+
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+		CHECK(eng.load_lora("a", fx.lora_a_dir.path.string(), 1.0f, false, &err) == 0,
+		      err.c_str());
+
+		std::atomic<bool> cancel_flag{true};
+		int done_rc = -1;
+		bool done_cancelled = false;
+		BatchSubmitItem item;
+		item.req.prompt_ids = {5, 6, 7};
+		item.req.max_tokens = 4u;
+		item.req.temperature = 0.0f;
+		item.req.cancel_flag = &cancel_flag;
+		item.req.loras = {{"a", 1.0f, false}};
+		item.req.has_explicit_loras = true;
+		item.on_done = [&](int rc, const RunStats &st, const std::string &) {
+			done_rc = rc;
+			done_cancelled = st.cancelled;
+		};
+		CHECK(eng.submit_batch_request(std::move(item)) == 0, "submit cancelled LoRA item");
+		/* Adapter has active_refs==1 while queued -> unload_lora marks it draining. */
+		CHECK(eng.unload_lora("a", &err) == 0, err.c_str());
+		CHECK(eng.list_loras().size() == 1u && eng.list_loras()[0].draining,
+		      "queued LoRA request holds adapter draining until swept");
+		/* step_batch() sweeps cancelled item and hits count_active_slots()==0 early return. */
+		(void)eng.step_batch(&err);
+		CHECK(done_rc == 0 && done_cancelled,
+		      "cancelled LoRA item swept cleanly with stats.cancelled==true");
+		CHECK(eng.list_loras().empty(),
+		      "draining LoRA swept on step_once early return after cancel sweep");
+		CHECK(eng.load_lora("a", fx.lora_a_dir.path.string(), 1.0f, false, &err) == 0,
+		      "re-loading swept adapter name succeeds without -EEXIST");
+	}
+
+	/* 2. Preemption under tight kv_pool_tokens with in-flight unload_lora must release all refcounts cleanly. */
+	{
+		EngineOptions opts;
+		opts.mode = ExecMode::SingleCpu;
+		opts.model_path = fx.base_dir.path.string();
+		opts.context_len = 64u;
+		opts.kv_pool_tokens = 32u;
+		opts.max_batch_size = 2u;
+		opts.temperature = 0.0f;
+
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+		CHECK(eng.load_lora("p", fx.lora_a_dir.path.string(), 1.0f, false, &err) == 0,
+		      err.c_str());
+
+		int done_count = 0;
+		for (int i = 0; i < 2; ++i) {
+			BatchSubmitItem item;
+			item.req.prompt_ids.assign(15u, 4 + i);
+			item.req.max_tokens = 20u;
+			item.req.temperature = 0.0f;
+			item.req.loras = {{"p", 1.0f, false}};
+			item.req.has_explicit_loras = true;
+			item.on_done = [&](int, const RunStats &, const std::string &) {
+				done_count++;
+			};
+			CHECK(eng.submit_batch_request(std::move(item)) == 0,
+			      "submit tight-KV LoRA item");
+		}
+		CHECK(eng.unload_lora("p", &err) == 0, "mark 'p' draining while 2 items queued");
+		int guard = 0;
+		while (eng.step_batch(&err) && ++guard < 256) {}
+		CHECK(done_count == 2, "both tight-KV LoRA items completed");
+		CHECK(eng.list_loras().empty(),
+		      "draining LoRA 'p' fully released after preemption/completion");
+		CHECK(eng.load_lora("p", fx.lora_a_dir.path.string(), 1.0f, false, &err) == 0,
+		      "re-loading 'p' after tight-KV preemption drain succeeds");
+	}
+
+	std::printf("[PASS] engine_lora_drain_and_preempt_cleanup\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1033,6 +1122,7 @@ int main()
 	SynthFixture fx;
 	test_engine_subbatching_and_kv_isolation(fx);
 	test_engine_score_and_project_loras(fx);
+	test_engine_lora_drain_and_preempt_cleanup(fx);
 	test_server_http_lora_api_and_selection(fx);
 	test_server_dormancy_cors_and_queue_errors(fx);
 
