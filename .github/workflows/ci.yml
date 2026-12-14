@@ -20,12 +20,46 @@ jobs:
     name: Lint and format check
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      ASAN_DEBUG_FLAGS: "-gline-tables-only"
+      CCACHE_MAXSIZE: 512M
+      CCACHE_COMPRESS: "true"
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Detect code changes
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          code=false
+          if [[ "$EVENT_NAME" != "pull_request" || -z "$PR_BASE_SHA" ]] || ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            code=true
+          else
+            count=0
+            while IFS= read -r f; do
+              [[ -n "$f" ]] || continue
+              count=$((count + 1))
+              case "$f" in
+                THIRD_PARTY_LICENSES.md) code=true; break ;;
+                *.md|docs/*|.github/ISSUE_TEMPLATE/*) ;;
+                *) code=true; break ;;
+              esac
+            done < <(git diff --name-only "${PR_BASE_SHA}...HEAD")
+            if [[ "$count" -eq 0 ]]; then
+              code=true
+            fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "code_changed=$code"
 
       - name: Check PR title follows Conventional Commits
         if: github.event_name == 'pull_request'
@@ -39,22 +73,71 @@ jobs:
             exit 1
           fi
 
+      - name: Cache lint tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/lint-tools
+          key: lint-tools-ubuntu24-v1-ruff0.15.14-actionlint1.7.12-lychee0.24.2
+
       - name: Install lint, format, and fuzz tools
+        env:
+          CODE_CHANGED: ${{ steps.changes.outputs.code }}
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends shellcheck clang clang-format
-          pipx install ruff==0.15.14
-          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
-          LYCHEE_VER="0.24.2"
-          LYCHEE_SHA256="1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a"
-          LYCHEE_TGZ="$(mktemp "${TMPDIR:-/tmp}/lychee.XXXXXX.tar.gz")"
-          curl -fsSL "https://github.com/lycheeverse/lychee/releases/download/lychee-v${LYCHEE_VER}/lychee-x86_64-unknown-linux-gnu.tar.gz" -o "$LYCHEE_TGZ"
-          printf '%s  %s\n' "$LYCHEE_SHA256" "$LYCHEE_TGZ" | sha256sum -c -
-          mkdir -p "$HOME/.local/bin"
-          tar -xzf "$LYCHEE_TGZ" -C "$HOME/.local/bin" --strip-components=1 lychee-x86_64-unknown-linux-gnu/lychee
-          rm -f "$LYCHEE_TGZ"
-          printf '%s\n' "$HOME/.local/bin" "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          LINT_ROOT="$HOME/.local/lint-tools"
+          LINT_BIN="$LINT_ROOT/bin"
+          mkdir -p "$LINT_BIN"
+          export PIPX_HOME="$LINT_ROOT/pipx"
+          export PIPX_BIN_DIR="$LINT_BIN"
+          export GOBIN="$LINT_BIN"
+
+          apt_pkgs=()
+          command -v shellcheck >/dev/null 2>&1 || apt_pkgs+=(shellcheck)
+          { command -v clang-format >/dev/null 2>&1 && command -v git-clang-format >/dev/null 2>&1; } || apt_pkgs+=(clang-format)
+          if [[ "$CODE_CHANGED" == "true" ]]; then
+            command -v clang++ >/dev/null 2>&1 || apt_pkgs+=(clang)
+            command -v ccache >/dev/null 2>&1 || apt_pkgs+=(ccache)
+          fi
+          if [[ ${#apt_pkgs[@]} -gt 0 ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${apt_pkgs[@]}"
+          fi
+
+          if [[ ! -x "$LINT_BIN/ruff" ]] || ! "$LINT_BIN/ruff" --version >/dev/null 2>&1; then
+            pipx install --force ruff==0.15.14
+          fi
+          if [[ ! -x "$LINT_BIN/actionlint" ]] || ! "$LINT_BIN/actionlint" -version >/dev/null 2>&1; then
+            go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          fi
+          if [[ ! -x "$LINT_BIN/lychee" ]] || ! "$LINT_BIN/lychee" --version >/dev/null 2>&1; then
+            LYCHEE_VER="0.24.2"
+            LYCHEE_SHA256="1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a"
+            LYCHEE_TGZ="$(mktemp "${TMPDIR:-/tmp}/lychee.XXXXXX.tar.gz")"
+            curl -fsSL "https://github.com/lycheeverse/lychee/releases/download/lychee-v${LYCHEE_VER}/lychee-x86_64-unknown-linux-gnu.tar.gz" -o "$LYCHEE_TGZ"
+            printf '%s  %s\n' "$LYCHEE_SHA256" "$LYCHEE_TGZ" | sha256sum -c -
+            tar -xzf "$LYCHEE_TGZ" -C "$LINT_BIN" --strip-components=1 lychee-x86_64-unknown-linux-gnu/lychee
+            rm -f "$LYCHEE_TGZ"
+          fi
+          printf '%s\n' "$LINT_BIN" >> "$GITHUB_PATH"
+
+          if [[ "$CODE_CHANGED" == "true" ]]; then
+            mkdir -p "$HOME/.local/ccache-bin"
+            CCACHE_BIN="$(command -v ccache)"
+            for tool in cc c++ clang clang++; do
+              ln -sf "$CCACHE_BIN" "$HOME/.local/ccache-bin/$tool"
+            done
+            printf '%s\n' "$HOME/.local/ccache-bin" >> "$GITHUB_PATH"
+            printf 'CCACHE_DIR=%s/ccache-fuzz\nCCACHE_BASEDIR=%s\n' "$RUNNER_TEMP" "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          fi
+
+      - name: Cache fuzz ccache objects
+        if: steps.changes.outputs.code == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-fuzz
+          key: ccache-ubuntu24-fuzz-v1-${{ github.sha }}
+          restore-keys: |
+            ccache-ubuntu24-fuzz-v1-
 
       - name: Run shell, Python, workflow, and Markdown linters
         run: make lint
@@ -76,7 +159,11 @@ jobs:
           make format-check FORMAT_BASE="$base"
 
       - name: Run libFuzzer smoke tests
-        run: make fuzz FUZZ_SECONDS=10
+        if: steps.changes.outputs.code == 'true'
+        run: |
+          ccache --zero-stats
+          make -j"$(nproc)" fuzz FUZZ_SECONDS=10
+          ccache --show-stats
 
   macos-arm64:
     name: macOS arm64 offline CI
@@ -85,7 +172,9 @@ jobs:
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
-      CCACHE_MAXSIZE: 1G
+      DEBUG_FLAGS: "-g0"
+      ASAN_DEBUG_FLAGS: "-gline-tables-only"
+      CCACHE_MAXSIZE: 2G
       CCACHE_COMPRESS: "true"
       CCACHE_COMPILERCHECK: content
       CCACHE_SLOPPINESS: time_macros
@@ -93,9 +182,43 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
+      - name: Detect code changes
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          code=false
+          if [[ "$EVENT_NAME" != "pull_request" || -z "$PR_BASE_SHA" ]] || ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            code=true
+          else
+            count=0
+            while IFS= read -r f; do
+              [[ -n "$f" ]] || continue
+              count=$((count + 1))
+              case "$f" in
+                THIRD_PARTY_LICENSES.md) code=true; break ;;
+                *.md|docs/*|.github/ISSUE_TEMPLATE/*) ;;
+                *) code=true; break ;;
+              esac
+            done < <(git diff --name-only "${PR_BASE_SHA}...HEAD")
+            if [[ "$count" -eq 0 ]]; then
+              code=true
+            fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "code_changed=$code"
+
+      - name: Skip build and tests on docs-only pull request
+        if: steps.changes.outputs.code != 'true'
+        run: echo "Docs-only pull request — skipping macOS build and test suite."
+
       - name: Print host and toolchain versions
+        if: steps.changes.outputs.code == 'true'
         run: |
           uname -a
           sw_vers
@@ -105,6 +228,7 @@ jobs:
           echo "hw.ncpu=$(sysctl -n hw.ncpu)"
 
       - name: Install ccache
+        if: steps.changes.outputs.code == 'true'
         run: |
           set -euo pipefail
           CCACHE_VER="4.14.4"
@@ -123,14 +247,16 @@ jobs:
           "$HOME/.local/bin/ccache" --version
 
       - name: Cache ccache objects
+        if: steps.changes.outputs.code == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-macos15-${{ github.sha }}
+          key: ccache-macos15-v2-${{ github.sha }}
           restore-keys: |
-            ccache-macos15-
+            ccache-macos15-v2-
 
       - name: Install external macrdna SDK (latest release)
+        if: steps.changes.outputs.code == 'true'
         run: |
           curl -fsSL https://github.com/trozzelle/macrdna/releases/latest/download/install.sh | sh -s -- --prefix "$HOME/.local/macrdna" --bin-dir "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
@@ -138,23 +264,33 @@ jobs:
           "$HOME/.local/bin/macrdna" version
 
       - name: Zero ccache stats
+        if: steps.changes.outputs.code == 'true'
         run: ccache --zero-stats
 
       - name: Check weight format encapsulation seams
+        if: steps.changes.outputs.code == 'true'
         run: make check-format-seams
 
       - name: Build cinder CLI and inference engine
+        if: steps.changes.outputs.code == 'true'
         run: make -j"$(sysctl -n hw.ncpu)" cli engine serve
 
-      - name: Build all ASAN tests and run headless CPU suite
-        run: make -j"$(sysctl -n hw.ncpu)" test-asan-cpu
+      - name: Build CPU ASAN test binaries
+        if: steps.changes.outputs.code == 'true'
+        run: make -j"$(sysctl -n hw.ncpu)" test-asan-cpu-bins
+
+      - name: Run headless CPU ASAN suite
+        if: steps.changes.outputs.code == 'true'
+        run: make -j"$(sysctl -n hw.ncpu)" run-asan-cpu-tests
 
       - name: Show ccache stats
-        if: always()
+        if: always() && steps.changes.outputs.code == 'true'
         run: ccache --show-stats
 
       - name: Run dock agent unit tests
+        if: steps.changes.outputs.code == 'true'
         run: python3 -m unittest tests/test_cinder_dock_agent.py
 
       - name: Verify installer, prefix relocatability, dist archive, and Homebrew formula
+        if: steps.changes.outputs.code == 'true'
         run: make test-cinder-install

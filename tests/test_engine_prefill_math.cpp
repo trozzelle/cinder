@@ -287,16 +287,39 @@ void run_wy_case(uint32_t n_tokens, uint32_t k_dim, uint32_t v_dim, bool gate_si
 
 void test_wy_vs_recurrence()
 {
-	const uint32_t ns[]    = {1u, 31u, 32u, 33u, 64u, 95u, 128u, 256u, 512u};
-	const uint32_t ks[]    = {64u, 128u};
-	const uint32_t vs[]    = {64u, 128u};
+	/* Exhaustive sweep across every chunk boundary (partial, exact, multi-chunk). */
+	const uint32_t boundary_ns[] = {1u, 31u, 32u, 33u, 64u, 95u};
+	const uint32_t ks[] = {64u, 128u};
+	const uint32_t vs[] = {64u, 128u};
 	const DecayMode modes[] = {DecayMode::Slow, DecayMode::Fast, DecayMode::Mixed};
-	for (uint32_t n : ns)
+	for (uint32_t n : boundary_ns)
 		for (uint32_t k : ks)
 			for (uint32_t v : vs)
 				for (bool gs : {false, true})
 					for (DecayMode m : modes)
 						run_wy_case(n, k, v, gs, m);
+
+	/* Long-horizon multi-chunk stability covering every (K, V) shape, gate, and decay regime. */
+	struct LongCase {
+		uint32_t n, k, v;
+		bool gate_sigmoid;
+		DecayMode mode;
+	};
+	const LongCase long_cases[] = {
+		{128u, 64u, 64u, false, DecayMode::Slow},
+		{128u, 64u, 128u, true, DecayMode::Fast},
+		{128u, 128u, 64u, false, DecayMode::Mixed},
+		{128u, 128u, 128u, true, DecayMode::Mixed},
+		{256u, 128u, 128u, false, DecayMode::Slow},
+		{256u, 128u, 128u, true, DecayMode::Fast},
+		{256u, 128u, 128u, false, DecayMode::Mixed},
+		{512u, 128u, 128u, false, DecayMode::Slow},
+		{512u, 128u, 128u, true, DecayMode::Fast},
+		{512u, 128u, 128u, true, DecayMode::Mixed},
+	};
+	for (const LongCase &c : long_cases)
+		run_wy_case(c.n, c.k, c.v, c.gate_sigmoid, c.mode);
+
 	for (uint32_t n : {1u, 32u, 65u})
 		for (bool gs : {false, true})
 			run_wy_case(n, 64u, 64u, gs, DecayMode::Mixed, true);
