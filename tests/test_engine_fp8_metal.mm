@@ -1852,6 +1852,138 @@ void test_e2e_metal_vs_cpu_qwen35_moe()
 		    max_prefill, max_decode);
 }
 
+void test_e2e_metal_vs_cpu_fbgemm_fp8()
+{
+	/* Synthetic 2-layer dense Qwen3 fbgemm_fp8 checkpoint:
+	 * OutputVec F32 per-row .weight_scale ([R, 1] and 1D [R]), activation_scale_ub,
+	 * and modules_to_not_convert BF16 passthrough modules. */
+	const uint32_t V = 64u, D = 64u, FF = 96u, NH = 4u, NKV = 2u, HD = 16u, L = 2u;
+	TempDir td("e2e_fbgemm_fp8");
+	std::mt19937 rng(20261215u);
+
+	JsonValue qcfg = JsonValue::make_object();
+	qcfg["quant_method"] = "fbgemm_fp8";
+	qcfg["activation_scale_ub"] = 1200.0;
+	JsonValue skip = JsonValue::make_array();
+	skip.push_back("lm_head");
+	skip.push_back("model.layers.0.self_attn.o_proj");
+	qcfg["modules_to_not_convert"] = std::move(skip);
+
+	JsonValue cfg = JsonValue::make_object();
+	cfg["model_type"] = "qwen3";
+	cfg["vocab_size"] = static_cast<int64_t>(V);
+	cfg["num_hidden_layers"] = static_cast<int64_t>(L);
+	cfg["hidden_size"] = static_cast<int64_t>(D);
+	cfg["intermediate_size"] = static_cast<int64_t>(FF);
+	cfg["num_attention_heads"] = static_cast<int64_t>(NH);
+	cfg["num_key_value_heads"] = static_cast<int64_t>(NKV);
+	cfg["head_dim"] = static_cast<int64_t>(HD);
+	cfg["rms_norm_eps"] = 1e-6;
+	cfg["rope_theta"] = 10000.0;
+	cfg["tie_word_embeddings"] = false;
+	cfg["quantization_config"] = std::move(qcfg);
+	write_text(td.path / "config.json", json_stringify(cfg));
+
+	std::uniform_real_distribution<float> fdist(-0.15f, 0.15f);
+	auto rand_vec = [&](size_t n) {
+		std::vector<float> v(n);
+		for (float &x : v)
+			x = fdist(rng);
+		return v;
+	};
+
+	std::vector<SfTensor> ts;
+	add_float_sf_tensor(ts, "model.embed_tokens.weight", {V, D}, rand_vec(V * D), "BF16");
+	add_float_sf_tensor(ts, "model.norm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
+	add_float_sf_tensor(ts, "lm_head.weight", {V, D}, rand_vec(V * D), "BF16");
+
+	for (uint32_t l = 0u; l < L; l++) {
+		std::string p = "model.layers." + std::to_string(l) + ".";
+		add_float_sf_tensor(ts, p + "input_layernorm.weight", {D},
+		                    std::vector<float>(D, 1.0f), "BF16");
+		add_float_sf_tensor(ts, p + "post_attention_layernorm.weight", {D},
+		                    std::vector<float>(D, 1.0f), "BF16");
+		add_float_sf_tensor(ts, p + "self_attn.q_norm.weight", {HD},
+		                    std::vector<float>(HD, 1.0f), "BF16");
+		add_float_sf_tensor(ts, p + "self_attn.k_norm.weight", {HD},
+		                    std::vector<float>(HD, 1.0f), "BF16");
+
+		add_fp8_sf_pair_2d(ts, p + "self_attn.q_proj", NH * HD, D, PlaneLayout::OutputVec,
+		                   PlaneDtype::F32, 1u, 1u, ".weight_scale", {NH * HD, 1u}, rng);
+		add_fp8_sf_pair_2d(ts, p + "self_attn.k_proj", NKV * HD, D, PlaneLayout::OutputVec,
+		                   PlaneDtype::F32, 1u, 1u, ".weight_scale", {NKV * HD}, rng);
+		add_fp8_sf_pair_2d(ts, p + "self_attn.v_proj", NKV * HD, D, PlaneLayout::OutputVec,
+		                   PlaneDtype::F32, 1u, 1u, ".weight_scale", {NKV * HD, 1u}, rng);
+		if (l == 0u) {
+			add_float_sf_tensor(ts, p + "self_attn.o_proj.weight", {D, NH * HD},
+			                    rand_vec(D * NH * HD), "BF16");
+		} else {
+			add_fp8_sf_pair_2d(ts, p + "self_attn.o_proj", D, NH * HD,
+			                   PlaneLayout::OutputVec, PlaneDtype::F32, 1u, 1u,
+			                   ".weight_scale", {D, 1u}, rng);
+		}
+		add_fp8_sf_pair_2d(ts, p + "mlp.gate_proj", FF, D, PlaneLayout::OutputVec,
+		                   PlaneDtype::F32, 1u, 1u, ".weight_scale", {FF, 1u}, rng);
+		add_fp8_sf_pair_2d(ts, p + "mlp.up_proj", FF, D, PlaneLayout::OutputVec,
+		                   PlaneDtype::F32, 1u, 1u, ".weight_scale", {FF}, rng);
+		add_fp8_sf_pair_2d(ts, p + "mlp.down_proj", D, FF, PlaneLayout::OutputVec,
+		                   PlaneDtype::F32, 1u, 1u, ".weight_scale", {D, 1u}, rng);
+	}
+
+	write_safetensors_file(td.path / "model.safetensors", ts);
+
+	std::unique_ptr<ModelStore> store;
+	std::string err;
+	CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
+	ModelConfig mcfg{};
+	CHECK(store->parse_model_config(mcfg, &err) == 0, err.c_str());
+
+	auto cpu = create_cpu_backend();
+	auto mtl = create_metal_backend(nullptr);
+	CHECK(cpu && mtl, "created CPU and Metal backends for fbgemm_fp8");
+	CHECK(cpu->load_model(*store, mcfg, 0u, L, true, true) == 0, "cpu load fbgemm_fp8");
+	CHECK(mtl->load_model(*store, mcfg, 0u, L, true, true) == 0, "metal load fbgemm_fp8");
+	CHECK(cpu->alloc_state(32u) == 0 && mtl->alloc_state(32u) == 0, "alloc_state fbgemm_fp8");
+
+	const int32_t prefill_toks[4] = {1, 7, 15, 29};
+	std::vector<float> logits_cpu(V, 0.0f), logits_mtl(V, 0.0f);
+	CHECK(cpu->embed_tokens(prefill_toks, 4u) == 0 &&
+	              cpu->run_layer_range(0u, L, 0u, 4u) == 0 &&
+	              cpu->final_norm_and_lm_head(4u, true, logits_cpu.data()) == 0,
+	      "cpu fbgemm_fp8 prefill");
+	CHECK(mtl->embed_tokens(prefill_toks, 4u) == 0 &&
+	              mtl->run_layer_range(0u, L, 0u, 4u) == 0 &&
+	              mtl->final_norm_and_lm_head(4u, true, logits_mtl.data()) == 0,
+	      "metal fbgemm_fp8 prefill");
+
+	float max_prefill = 0.0f;
+	for (uint32_t i = 0u; i < V; i++) {
+		CHECK(std::isfinite(logits_cpu[i]) && std::isfinite(logits_mtl[i]),
+		      "fbgemm_fp8 prefill logits must be finite");
+		max_prefill = std::max(max_prefill, std::fabs(logits_cpu[i] - logits_mtl[i]));
+	}
+	CHECK(max_prefill < 1e-3f, "fbgemm_fp8 Metal vs CPU prefill logit diff < 1e-3");
+
+	const int32_t dec_tok = 11;
+	CHECK(cpu->embed_tokens(&dec_tok, 1u) == 0 && cpu->run_layer_range(0u, L, 4u, 1u) == 0 &&
+	              cpu->final_norm_and_lm_head(1u, true, logits_cpu.data()) == 0,
+	      "cpu fbgemm_fp8 decode");
+	CHECK(mtl->embed_tokens(&dec_tok, 1u) == 0 && mtl->run_layer_range(0u, L, 4u, 1u) == 0 &&
+	              mtl->final_norm_and_lm_head(1u, true, logits_mtl.data()) == 0,
+	      "metal fbgemm_fp8 decode");
+
+	float max_decode = 0.0f;
+	for (uint32_t i = 0u; i < V; i++) {
+		CHECK(std::isfinite(logits_cpu[i]) && std::isfinite(logits_mtl[i]),
+		      "fbgemm_fp8 decode logits must be finite");
+		max_decode = std::max(max_decode, std::fabs(logits_cpu[i] - logits_mtl[i]));
+	}
+	CHECK(max_decode < 1e-3f, "fbgemm_fp8 Metal vs CPU decode logit diff < 1e-3");
+
+	std::printf("[PASS] fbgemm_fp8_metal_e2e_parity (prefill=%.3e, decode=%.3e)\n", max_prefill,
+	            max_decode);
+}
+
 } /* namespace */
 
 int main()
@@ -1890,6 +2022,7 @@ int main()
 
 		test_e2e_metal_vs_cpu_dense();
 		test_e2e_metal_vs_cpu_qwen35_moe();
+		test_e2e_metal_vs_cpu_fbgemm_fp8();
 
 		if (lib4 != nil)
 			[lib4 release];

@@ -14,6 +14,7 @@
  *       quant_exl3.metal (zero-copy 3-plane native EXL3 trellis + Hadamard: decode GEMV, 32x128 MMA, MoE)
  *       quant_fp4.metal  (zero-copy 2-4 plane native FP4 E2M1: NVFP4 block-16 & OCP MXFP4 block-32)
  *       quant_fitq.metal (zero-copy 2-4 plane native FITQ v1.0: t2..t6, plain8, int8row, packedrow)
+ *       quant_awq_gptq.metal (zero-copy 2-4 plane native AutoAWQ gemm/gemv & AutoGPTQ/GPTQModel 4/8-bit)
  *   - Inkling 2 (inkling2_loop) architecture kernels: inkling2_ops.metal
  */
 
@@ -29,6 +30,7 @@ using namespace metal;
 #include "quant_exl3.metal"
 #include "quant_fp4.metal"
 #include "quant_fitq.metal"
+#include "quant_awq_gptq.metal"
 #include "inkling2_ops.metal"
 
 /* -------------------------------------------------------------------------- */
