@@ -1332,7 +1332,9 @@ __device__ __forceinline__ void gqa_attention_paged_head(const float    *q,
 							 float           scale,
 							 float           attn_logit_softcap,
 							 uint32_t        sliding_window,
-							 uint32_t        ring_blocks)
+							 uint32_t        ring_blocks,
+							 const float    *sinks,
+							 uint32_t        has_sinks)
 {
 	const uint32_t tid        = threadIdx.x;
 	const uint32_t tg_size    = blockDim.x;
@@ -1361,12 +1363,23 @@ __device__ __forceinline__ void gqa_attention_paged_head(const float    *q,
 
 	const uint32_t lane  = tid & 31u;
 	const bool     rot_v = kv_type_is_rotated(kv_type_v) && ((head_dim & 31u) == 0u);
-	const float    inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+	float o_scale = 0.0f;
+	if (has_sinks != 0u) {
+		if (have_m) {
+			const float s_h   = sinks[h];
+			const float m_new = fmaxf(m_global, s_h);
+			const float alpha = expf(m_global - m_new);
+			const float l_new = l_global * alpha + expf(s_h - m_new);
+			o_scale = (l_new > 0.0f) ? (alpha / l_new) : 0.0f;
+		}
+	} else {
+		o_scale = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+	}
 	for (uint32_t i = tid; i < head_dim; i += tg_size) {
 		float acc = 0.0f;
 		for (uint32_t k = 0u; k < n_warps; k++)
 			acc = fmaf(sh_o[k * head_dim + i], sg_scale[k], acc);
-		float val = acc * inv_l;
+		float val = acc * o_scale;
 		if (rot_v)
 			val = kv_rht32_inverse_wave(val, lane);
 		if (has_output_gate != 0u)
@@ -1400,7 +1413,9 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged(
 	float           scale,
 	float           attn_logit_softcap,
 	uint32_t        sliding_window,
-	uint32_t        ring_blocks)
+	uint32_t        ring_blocks,
+	const float    *sinks,
+	uint32_t        has_sinks)
 {
 	const uint32_t h = blockIdx.x;
 	const uint32_t t = blockIdx.y;
@@ -1417,7 +1432,7 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged(
 	gqa_attention_paged_head(q, k_pool, v_pool, block_tables, gate, out, sh_o, sh_m, sh_l, h, t, sid,
 				 seq_len, n_heads, n_kv_heads, head_dim, max_blocks_per_slot, kv_type_k,
 				 kv_type_v, k_row_bytes, v_row_bytes, has_output_gate, scale, attn_logit_softcap, sliding_window,
-				 ring_blocks);
+				 ring_blocks, sinks, has_sinks);
 }
 
 /* gqa_attention_paged_ind: gqa_attention_paged for a HIP Graph decode replay (single sequence). The slot and
@@ -1444,7 +1459,9 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_ind(
 	float           scale,
 	float           attn_logit_softcap,
 	uint32_t        sliding_window,
-	uint32_t        ring_blocks)
+	uint32_t        ring_blocks,
+	const float    *sinks,
+	uint32_t        has_sinks)
 {
 	const uint32_t h = blockIdx.x;
 	const uint32_t t = blockIdx.y;
@@ -1458,7 +1475,8 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_ind(
 	gqa_attention_paged_head(q, k_pool, v_pool, block_tables, gate, out, sh_o, sh_m, sh_l, h, t,
 				 d_step_args[DECODE_STEP_ARG_SLOT], d_step_args[DECODE_STEP_ARG_N_KV] + t,
 				 n_heads, n_kv_heads, head_dim, max_blocks_per_slot, kv_type_k, kv_type_v,
-				 k_row_bytes, v_row_bytes, has_output_gate, scale, attn_logit_softcap, sliding_window, ring_blocks);
+				 k_row_bytes, v_row_bytes, has_output_gate, scale, attn_logit_softcap, sliding_window, ring_blocks,
+				 sinks, has_sinks);
 }
 
 /* One (head h, item t, split) partial of paged split-K attention over the first seq_len cached rows of slot sid;
@@ -2081,7 +2099,9 @@ extern "C" __global__ __launch_bounds__(128) void gqa_splitk_reduce(
 	uint32_t     head_dim,
 	uint32_t     n_splits,
 	uint32_t     has_output_gate,
-	uint32_t     kv_type_v)
+	uint32_t     kv_type_v,
+	const float *sinks,
+	uint32_t     has_sinks)
 {
 	const uint32_t h = blockIdx.x;
 	const uint32_t t = blockIdx.y;
@@ -2124,6 +2144,14 @@ extern "C" __global__ __launch_bounds__(128) void gqa_splitk_reduce(
 			} else {
 				sh_w[s] = 0.0f;
 			}
+		}
+		if (has_sinks != 0u && have_m) {
+			const float s_h   = sinks[h];
+			const float m_new = fmaxf(m_global, s_h);
+			const float alpha = expf(m_global - m_new);
+			for (uint32_t s = 0u; s < ns; s++)
+				sh_w[s] *= alpha;
+			l_sum = l_sum * alpha + expf(s_h - m_new);
 		}
 		sh_l[0] = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
 	}
@@ -2178,6 +2206,58 @@ extern "C" __global__ __launch_bounds__(256) void swiglu_mul(const float *gate,
 	if (gid >= count)
 		return;
 	out[gid] = silu_f32(gate[gid]) * up[gid];
+}
+
+__device__ __forceinline__ float gpt_oss_swiglu_dev(float g,
+						    float u,
+						    float limit,
+						    float alpha,
+						    float up_bias)
+{
+	if (limit > 0.0f) {
+		if (g > limit)
+			g = limit;
+		if (u > limit)
+			u = limit;
+		else if (u < -limit)
+			u = -limit;
+	}
+	const float sig = 1.0f / (1.0f + expf(-alpha * g));
+	return (g * sig) * (u + up_bias);
+}
+
+extern "C" __global__ __launch_bounds__(256) void gpt_oss_swiglu(const float *gate,
+								  const float *up,
+								  float       *out,
+								  uint32_t     count,
+								  float        limit,
+								  float        alpha,
+								  float        up_bias)
+{
+	const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+	if (gid >= count)
+		return;
+	out[gid] = gpt_oss_swiglu_dev(gate[gid], up[gid], limit, alpha, up_bias);
+}
+
+extern "C" __global__ __launch_bounds__(256) void gpt_oss_swiglu_fused(const float *gu,
+									float       *out,
+									uint32_t     n_rows,
+									uint32_t     d_ff,
+									float        limit,
+									float        alpha,
+									float        up_bias,
+									uint32_t     interleaved)
+{
+	const uint32_t r = blockIdx.y;
+	const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+	if (r >= n_rows || i >= d_ff)
+		return;
+	const float *row = gu + static_cast<uint64_t>(r) * 2ull * static_cast<uint64_t>(d_ff);
+	const float  g   = (interleaved != 0u) ? row[2u * i] : row[i];
+	const float  u   = (interleaved != 0u) ? row[2u * i + 1u] : row[d_ff + i];
+	out[static_cast<uint64_t>(r) * d_ff + i] =
+		gpt_oss_swiglu_dev(g, u, limit, alpha, up_bias);
 }
 
 /* Gemma GeGLU: out = gelu_tanh(gate) * up. */
@@ -2737,7 +2817,8 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float *l
 					   uint32_t     n_experts,
 					   uint32_t     top_k,
 					   uint32_t     norm_weights,
-					   float        weights_scale)
+					   float        weights_scale,
+					   uint32_t     softmax_after_topk)
 {
 	const uint32_t t       = blockIdx.x;
 	const uint32_t tid     = threadIdx.x;
@@ -2755,48 +2836,54 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float *l
 
 	const float *row = logits + static_cast<uint64_t>(t) * static_cast<uint64_t>(n_experts);
 
-	/* 1. Parallel max */
-	float lmax = -INFINITY;
-	for (uint32_t e = tid; e < n_experts; e += tg_size)
-		lmax = fmaxf(lmax, row[e]);
-	lmax = wave32_max(lmax);
-	if (lane == 0u)
-		sh_red[warp] = lmax;
-	__syncthreads();
-
-	if (warp == 0u) {
-		float v = (lane < n_warps) ? sh_red[lane] : -INFINITY;
-		v = wave32_max(v);
+	if (softmax_after_topk != 0u) {
+		for (uint32_t e = tid; e < n_experts; e += tg_size)
+			sh_probs[e] = row[e];
+		__syncthreads();
+	} else {
+		/* 1. Parallel max */
+		float lmax = -INFINITY;
+		for (uint32_t e = tid; e < n_experts; e += tg_size)
+			lmax = fmaxf(lmax, row[e]);
+		lmax = wave32_max(lmax);
 		if (lane == 0u)
-			sh_red[0] = v;
-	}
-	__syncthreads();
-	const float max_v = sh_red[0];
+			sh_red[warp] = lmax;
+		__syncthreads();
 
-	/* 2. Parallel exp + sum */
-	float lsum = 0.0f;
-	for (uint32_t e = tid; e < n_experts; e += tg_size) {
-		const float ev = expf(row[e] - max_v);
-		sh_probs[e] = ev;
-		lsum += ev;
-	}
-	lsum = wave32_sum(lsum);
-	if (lane == 0u)
-		sh_red2[warp] = lsum;
-	__syncthreads();
+		if (warp == 0u) {
+			float v = (lane < n_warps) ? sh_red[lane] : -INFINITY;
+			v = wave32_max(v);
+			if (lane == 0u)
+				sh_red[0] = v;
+		}
+		__syncthreads();
+		const float max_v = sh_red[0];
 
-	if (warp == 0u) {
-		float v = (lane < n_warps) ? sh_red2[lane] : 0.0f;
-		v = wave32_sum(v);
+		/* 2. Parallel exp + sum */
+		float lsum = 0.0f;
+		for (uint32_t e = tid; e < n_experts; e += tg_size) {
+			const float ev = expf(row[e] - max_v);
+			sh_probs[e] = ev;
+			lsum += ev;
+		}
+		lsum = wave32_sum(lsum);
 		if (lane == 0u)
-			sh_red2[0] = (v > 0.0f) ? (1.0f / v) : 0.0f;
-	}
-	__syncthreads();
-	const float inv_sum = sh_red2[0];
+			sh_red2[warp] = lsum;
+		__syncthreads();
 
-	for (uint32_t e = tid; e < n_experts; e += tg_size)
-		sh_probs[e] *= inv_sum;
-	__syncthreads();
+		if (warp == 0u) {
+			float v = (lane < n_warps) ? sh_red2[lane] : 0.0f;
+			v = wave32_sum(v);
+			if (lane == 0u)
+				sh_red2[0] = (v > 0.0f) ? (1.0f / v) : 0.0f;
+		}
+		__syncthreads();
+		const float inv_sum = sh_red2[0];
+
+		for (uint32_t e = tid; e < n_experts; e += tg_size)
+			sh_probs[e] *= inv_sum;
+		__syncthreads();
+	}
 
 	/* 3. Deterministic top-K selection (tie-break: smaller expert index) */
 	if (warp == 0u) {
@@ -2808,7 +2895,10 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float *l
 			uint32_t best_e = 0xFFFFFFFFu;
 			for (uint32_t e = lane; e < n_experts; e += 32u) {
 				const float pv = sh_probs[e];
-				if (pv > best_v || (pv == best_v && e < best_e)) {
+				if (isnan(pv))
+					continue;
+				if (best_e == 0xFFFFFFFFu || pv > best_v ||
+				    (pv == best_v && e < best_e)) {
 					best_v = pv;
 					best_e = e;
 				}
@@ -2816,31 +2906,55 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float *l
 			for (uint32_t delta = 16u; delta > 0u; delta >>= 1) {
 				const float    ov = gpu_shfl_down(best_v, static_cast<int>(delta));
 				const uint32_t oe = gpu_shfl_down(best_e, static_cast<int>(delta));
-				if (ov > best_v || (ov == best_v && oe < best_e)) {
+				if (oe != 0xFFFFFFFFu &&
+				    (best_e == 0xFFFFFFFFu || ov > best_v ||
+				     (ov == best_v && oe < best_e))) {
 					best_v = ov;
 					best_e = oe;
 				}
 			}
 			if (lane == 0u) {
 				if (best_e < n_experts) {
-					sh_probs[best_e] = -INFINITY;
+					sh_probs[best_e] = NAN;
 					expert_ids[out_base + k] = static_cast<int32_t>(best_e);
 					expert_weights[out_base + k] = best_v;
 					w_sum += best_v;
 				} else {
 					expert_ids[out_base + k] = 0;
-					expert_weights[out_base + k] = 0.0f;
+					expert_weights[out_base + k] = (softmax_after_topk != 0u) ? -INFINITY : 0.0f;
 				}
 			}
 			__threadfence_block();
 		}
 
 		if (lane == 0u) {
-			const float scale = (norm_weights != 0u && w_sum > 0.0f)
-					    ? (weights_scale / w_sum)
-					    : weights_scale;
-			for (uint32_t k = 0u; k < top_k; k++)
-				expert_weights[out_base + k] *= scale;
+			if (softmax_after_topk != 0u) {
+				float max_k = -INFINITY;
+				for (uint32_t k = 0u; k < top_k; k++) {
+					if (expert_weights[out_base + k] > max_k)
+						max_k = expert_weights[out_base + k];
+				}
+				float sum_k = 0.0f;
+				if (max_k > -INFINITY) {
+					for (uint32_t k = 0u; k < top_k; k++) {
+						const float ev = expf(expert_weights[out_base + k] - max_k);
+						expert_weights[out_base + k] = ev;
+						sum_k += ev;
+					}
+				} else {
+					for (uint32_t k = 0u; k < top_k; k++)
+						expert_weights[out_base + k] = 0.0f;
+				}
+				const float scale = (sum_k > 0.0f) ? (weights_scale / sum_k) : 0.0f;
+				for (uint32_t k = 0u; k < top_k; k++)
+					expert_weights[out_base + k] *= scale;
+			} else {
+				const float scale = (norm_weights != 0u && w_sum > 0.0f)
+						    ? (weights_scale / w_sum)
+						    : weights_scale;
+				for (uint32_t k = 0u; k < top_k; k++)
+					expert_weights[out_base + k] *= scale;
+			}
 		}
 	}
 }

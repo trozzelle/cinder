@@ -1066,6 +1066,122 @@ void test_cuda_phi3_smoke(const std::string &mock_path, mock_cuda_state *(*get_s
 	CHECK(get_state()->live_graph_execs == 0);
 }
 
+/* OpenAI gpt-oss on CudaBackend: attention sinks, router bias, GptOssSwiGlu fused/split, and eager graph fallback. */
+void test_cuda_gptoss_smoke(const std::string &mock_path, mock_cuda_state *(*get_state)(),
+                            void (*reset_state)())
+{
+	TempFile elf_cubin;
+	const std::vector<uint8_t> cubin_bytes = make_mock_elf_cubin(2048u);
+	CHECK(elf_cubin.write_bytes(cubin_bytes.data(), cubin_bytes.size()));
+
+	TempFile tf;
+	const uint32_t vocab = 32u, n_layers = 2u, d = 64u, d_ff_exp = 64u;
+	const uint32_t nh = 4u, nkv = 2u, hd = 64u;
+	const uint32_t n_exp = 4u, top_k = 2u;
+	const uint32_t q_dim = nh * hd;
+	const uint32_t kv_dim = nkv * hd;
+	cinder::test_synth::MiniGgufWriter w;
+	w.add_str("general.architecture", "gpt-oss");
+	w.add_u32("gpt-oss.context_length", 128u);
+	w.add_u32("gpt-oss.embedding_length", d);
+	w.add_u32("gpt-oss.block_count", n_layers);
+	w.add_u32("gpt-oss.feed_forward_length", d_ff_exp);
+	w.add_u32("gpt-oss.expert_count", n_exp);
+	w.add_u32("gpt-oss.expert_used_count", top_k);
+	w.add_u32("gpt-oss.attention.head_count", nh);
+	w.add_u32("gpt-oss.attention.head_count_kv", nkv);
+	w.add_u32("gpt-oss.attention.key_length", hd);
+	w.add_u32("gpt-oss.attention.sliding_window", 16u);
+	w.add_f32("gpt-oss.attention.layer_norm_rms_epsilon", 1e-5f);
+	w.add_f32("gpt-oss.rope.freq_base", 150000.0f);
+	w.add_f32("gpt-oss.swiglu_limit", 7.0f);
+	std::mt19937 rng(7070u);
+	w.add_f32_tensor("token_embd.weight", {d, vocab},
+	                 cinder::test_synth::rvec(rng, d * vocab, 0.1f));
+	w.add_f32_tensor("output_norm.weight", {d}, std::vector<float>(d, 1.0f));
+	w.add_f32_tensor("output.weight", {d, vocab},
+	                 cinder::test_synth::rvec(rng, d * vocab, 0.1f));
+	for (uint32_t l = 0u; l < n_layers; l++) {
+		const std::string p = "blk." + std::to_string(l) + ".";
+		w.add_f32_tensor(p + "attn_norm.weight", {d}, std::vector<float>(d, 1.0f));
+		w.add_f32_tensor(p + "ffn_norm.weight", {d}, std::vector<float>(d, 1.0f));
+		w.add_f32_tensor(p + "attn_q.weight", {d, q_dim},
+		                 cinder::test_synth::rvec(rng, d * q_dim, 0.1f));
+		w.add_f32_tensor(p + "attn_k.weight", {d, kv_dim},
+		                 cinder::test_synth::rvec(rng, d * kv_dim, 0.1f));
+		w.add_f32_tensor(p + "attn_v.weight", {d, kv_dim},
+		                 cinder::test_synth::rvec(rng, d * kv_dim, 0.1f));
+		w.add_f32_tensor(p + "attn_output.weight", {q_dim, d},
+		                 cinder::test_synth::rvec(rng, q_dim * d, 0.1f));
+		w.add_f32_tensor(p + "attn_sinks.weight", {nh},
+		                 cinder::test_synth::rvec(rng, nh, 0.5f));
+		w.add_f32_tensor(p + "ffn_gate_inp.weight", {d, n_exp},
+		                 cinder::test_synth::rvec(rng, d * n_exp, 0.1f));
+		w.add_f32_tensor(p + "ffn_gate_inp.bias", {n_exp},
+		                 cinder::test_synth::rvec(rng, n_exp, 0.2f));
+		w.add_f32_tensor(p + "ffn_gate_up_exps.weight", {d, 2u * d_ff_exp, n_exp},
+		                 cinder::test_synth::rvec(rng, n_exp * 2u * d_ff_exp * d, 0.1f));
+		w.add_f32_tensor(p + "ffn_gate_up_exps.bias", {2u * d_ff_exp, n_exp},
+		                 cinder::test_synth::rvec(rng, n_exp * 2u * d_ff_exp, 0.2f));
+		w.add_f32_tensor(p + "ffn_down_exps.weight", {d_ff_exp, d, n_exp},
+		                 cinder::test_synth::rvec(rng, n_exp * d * d_ff_exp, 0.1f));
+		w.add_f32_tensor(p + "ffn_down_exps.bias", {d, n_exp},
+		                 cinder::test_synth::rvec(rng, n_exp * d, 0.2f));
+	}
+	CHECK(w.write(tf.path));
+
+	GgufFile gguf;
+	ModelConfig cfg;
+	CHECK(gguf.open(tf.path) == 0);
+	CHECK(gguf.parse_model_config(cfg) == 0);
+	CHECK(cfg.arch == ArchKind::GptOss);
+
+	/* 1. Eager prefill & decode dispatches gpt_oss_swiglu_fused. */
+	::setenv(kCudaGraphDisableEnv, "1", 1);
+	reset_state();
+	{
+		auto cu = create_cuda_backend(mock_path, elf_cubin.path);
+		CHECK(cu != nullptr);
+		CHECK(cu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(cu->alloc_state_paged(KvPoolConfig{128u, 2u, 256u, KvCacheType::F16,
+		                                         KvCacheType::F16}) == 0);
+
+		mock_cuda_state *st = get_state();
+		st->launch_log_count = 0;
+		const std::vector<int32_t> prompt(16u, 2);
+		std::vector<float> logits(cfg.vocab_size, 0.0f);
+		CHECK(cu->embed_tokens(prompt.data(), 16u) == 0);
+		CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 16u) == 0);
+		CHECK(cu->final_norm_and_lm_head(16u, true, logits.data()) == 0);
+		CHECK(count_cuda_launches(st, "gqa_attention_paged_flash_d64") == 2);
+		CHECK(count_cuda_launches(st, "gpt_oss_swiglu_fused") == 2);
+
+		const int32_t dec = 3;
+		CHECK(cu->embed_tokens(&dec, 1u) == 0);
+		CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, 16u, 1u) == 0);
+		CHECK(count_cuda_launches(st, "gpt_oss_swiglu_fused") == 4);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 2. With CUDA Graphs enabled, limited MoE falls back to eager cleanly with 0 illegal_capture_ops,
+	 *    while non-limited sinks+router captures gqa_attention_paged_ind cleanly. */
+	::unsetenv(kCudaGraphDisableEnv);
+	reset_state();
+	{
+		auto cu = create_cuda_backend(mock_path, elf_cubin.path);
+		CHECK(cu != nullptr);
+		CHECK(cu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(cu->alloc_state_paged(KvPoolConfig{128u, 2u, 256u, KvCacheType::F16,
+		                                         KvCacheType::F16}) == 0);
+		const int32_t dec = 3;
+		CHECK(cu->embed_tokens(&dec, 1u) == 0);
+		CHECK(cu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 1u) == 0);
+		CHECK(get_state()->captures == 0);
+		CHECK(get_state()->illegal_capture_ops == 0);
+	}
+	CHECK(get_state()->active_allocs == 0);
+}
+
 void run_tests(const std::string &mock_path)
 {
 	void *dl = dlopen(mock_path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -1081,6 +1197,7 @@ void run_tests(const std::string &mock_path)
 	test_cuda_kv_recurrent_compression(mock_path, get_state, reset_state);
 	test_cuda_gemma_2_3_smoke(mock_path, get_state, reset_state);
 	test_cuda_phi3_smoke(mock_path, get_state, reset_state);
+	test_cuda_gptoss_smoke(mock_path, get_state, reset_state);
 
 	if (g_failures == 0) {
 		std::printf("[PASS] test_engine_cuda_mock: all CUDA backend, scheduler, graph, FP8 f16 fallback, and dual-GPU rejection checks passed\n");

@@ -762,6 +762,7 @@ struct HipLayerWeights {
 	void     *attn_output_bias = nullptr;
 	void     *attn_q_norm_w    = nullptr;
 	void     *attn_k_norm_w    = nullptr;
+	void *attn_sinks = nullptr; /* per-head attention sink logits [n_heads] (gpt-oss) */
 	bool      has_output_gate  = false;
 
 	/* QSA Sparse Indexer (qwen4exp) */
@@ -828,6 +829,7 @@ struct HipLayerWeights {
 	bool            has_shared_expert = false;
 	uint32_t        exp_start         = 0u;
 	uint32_t        exp_end           = 0u;
+	uint32_t moe_d_ff_expert = 0u;
 	HipWeight       ffn_gate_inp;
 	HipExpertWeight ffn_gate_exps;
 	HipExpertWeight ffn_up_exps;
@@ -836,8 +838,13 @@ struct HipLayerWeights {
 	HipWeight       ffn_gate_shexp;
 	HipWeight       ffn_up_shexp;
 	HipWeight       ffn_down_shexp;
-	void           *ffn_gate_inp_shexp = nullptr;
-	void           *moe_router_bias    = nullptr; /* DeepSeek e_score_correction_bias [n_experts] (noaux_tc) */
+	void *ffn_gate_inp_shexp = nullptr;
+	void *moe_router_bias =
+		nullptr; /* DeepSeek e_score_correction_bias or gpt-oss pre-gate bias [n_experts] */
+	void *moe_gate_up_exps_bias = nullptr; /* [n_local * 2 * d_ff_expert] FP32 (optional) */
+	void *moe_gate_exps_bias = nullptr;    /* [n_local * d_ff_expert] FP32 (optional) */
+	void *moe_up_exps_bias = nullptr;      /* [n_local * d_ff_expert] FP32 (optional) */
+	void *moe_down_exps_bias = nullptr;    /* [n_local * d_model] FP32 (optional) */
 
 	/* GLM-5.3 generalized mHC sites (attention / FFN); the layer norms above stay in use */
 	HipGlm5Hc glm5_hc_attn;
@@ -3218,7 +3225,11 @@ public:
 		if (!lw.is_moe)
 			return 0;
 
-		rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_gate_inp, nullptr, moe_logits_buf_);
+		void *router_bias = (cfg_.moe_router_bias_pre_gate && lw.moe_router_bias)
+		                            ? lw.moe_router_bias
+		                            : nullptr;
+		rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_gate_inp, router_bias,
+		                   moe_logits_buf_);
 		if (rc != 0)
 			return rc;
 		rc = launch_moe_router_topk(lw, n_tokens);
@@ -4949,6 +4960,8 @@ private:
 			{"gqa_attention_paged_splitk_gqa", &HipBackend::fn_gqa_paged_splitk_gqa_},
 			{"gqa_splitk_reduce", &HipBackend::fn_gqa_splitk_reduce_},
 			{"swiglu_mul", &HipBackend::fn_swiglu_},
+			{"gpt_oss_swiglu", &HipBackend::fn_gpt_oss_swiglu_},
+			{"gpt_oss_swiglu_fused", &HipBackend::fn_gpt_oss_swiglu_fused_},
 			{"geglu_mul", &HipBackend::fn_geglu_},
 			{"vec_scale", &HipBackend::fn_vec_scale_},
 			{"logit_softcap", &HipBackend::fn_logit_softcap_},
@@ -5250,6 +5263,8 @@ private:
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const HipLayerWeights &lw = layers_[l - layer_start_];
 			if (lw.has_qsa && !qsa_graph_ready_)
+				return false;
+			if (moe_layer_uses_limited_path(lw))
 				return false;
 		}
 		return true;
@@ -5776,6 +5791,30 @@ private:
 		return 0;
 	}
 
+	int upload_expert_bias_slice(const TensorView *tv, uint32_t d_out, uint32_t exp_start,
+	                             uint32_t exp_end, void *&out_buf)
+	{
+		if (!tv || exp_end <= exp_start)
+			return 0;
+		std::vector<float> tmp;
+		int rc = load_tensor_f32_from_store(active_store_, tv, upload_scratch_, tmp);
+		if (rc != 0)
+			return rc;
+		const size_t n_exp = static_cast<size_t>(cfg_.n_experts);
+		if (d_out == 0u || n_exp == 0u || exp_end > cfg_.n_experts ||
+		    tmp.size() != n_exp * static_cast<size_t>(d_out))
+			return -EINVAL;
+		const size_t n_local = exp_end - exp_start;
+		const size_t off = static_cast<size_t>(exp_start) * static_cast<size_t>(d_out);
+		const size_t nbytes = n_local * static_cast<size_t>(d_out) * sizeof(float);
+		void *buf = nullptr;
+		rc = upload_raw_dev_rc(tmp.data() + off, nbytes, buf);
+		if (rc != 0)
+			return rc;
+		out_buf = buf;
+		return 0;
+	}
+
 	int upload_conv1d_transposed(const TensorView *conv,
 				     uint32_t channels,
 				     uint32_t conv_k,
@@ -5850,6 +5889,7 @@ private:
 		free_dev(lw.attn_output_bias);
 		free_dev(lw.attn_q_norm_w);
 		free_dev(lw.attn_k_norm_w);
+		free_dev(lw.attn_sinks);
 		lw.has_fused_qkv = false;
 		release_weight(lw.idx_q);
 		release_weight(lw.idx_k);
@@ -5898,6 +5938,10 @@ private:
 		free_dev(lw.mla_q_a_bias);
 		free_dev(lw.mla_kv_a_bias);
 		free_dev(lw.moe_router_bias);
+		free_dev(lw.moe_gate_up_exps_bias);
+		free_dev(lw.moe_gate_exps_bias);
+		free_dev(lw.moe_up_exps_bias);
+		free_dev(lw.moe_down_exps_bias);
 		release_glm5_hc(lw.glm5_hc_attn);
 		release_glm5_hc(lw.glm5_hc_ffn);
 		release_weight(lw.kda_f_a);
@@ -6637,8 +6681,9 @@ private:
 		free_dev(moe_lim_u_buf_);
 		free_dev(moe_lim_rows_buf_);
 		free_dev(moe_lim_w_buf_);
-		scratch_tokens_     = 0u;
-		h_nextn_tokens_     = 0u;
+		scratch_tokens_ = 0u;
+		scratch_d_ff_expert_ = 0u;
+		h_nextn_tokens_ = 0u;
 		last_hidden_tokens_ = 0u;
 		qsa_scores_max_blk_ = 0u;
 		qsa_sel_max_blk_    = 0u;
@@ -6726,8 +6771,17 @@ private:
 		const size_t need_dsa_blk = dsa_scratch_wanted()
 					    ? (std::max<size_t>(max_seq_len_, cfg_.max_seq_len) / cfg_.glm5.dsa.kpool + 2u)
 					    : 0u;
+		const bool need_moe_scratch = has_any_moe_ || (mtp_.loaded && mtp_.layer.is_moe);
+		uint32_t need_d_ff_exp = cfg_.d_ff_expert;
+		if (need_moe_scratch) {
+			for (const HipLayerWeights &lw : layers_)
+				need_d_ff_exp = std::max(need_d_ff_exp, lw.moe_d_ff_expert);
+			if (mtp_.loaded && mtp_.layer.is_moe)
+				need_d_ff_exp = std::max(need_d_ff_exp, mtp_.layer.moe_d_ff_expert);
+		}
 		if (n_tokens <= scratch_tokens_ && x_norm_buf_ != nullptr &&
 		    qsa_scores_max_blk_ >= need_qsa_blk && qsa_sel_max_blk_ >= need_qsa_sel &&
+		    (!need_moe_scratch || scratch_d_ff_expert_ >= need_d_ff_exp) &&
 		    (moe_tile_map_buf_ != nullptr || !moe_group_scratch_wanted()) &&
 		    (dn_q_norm_buf_ != nullptr || !dn_chunk_scratch_wanted()) &&
 		    (mla_q_buf_ != nullptr || !mla_scratch_wanted()) &&
@@ -6795,11 +6849,13 @@ private:
 				goto oom;
 		}
 
-		if (has_any_moe_ || (mtp_.loaded && mtp_.layer.is_moe)) {
+		if (need_moe_scratch) {
 			const size_t top_k = std::max<uint32_t>(1u, cfg_.n_experts_used);
+			const size_t d_ff_exp = need_d_ff_exp;
 			moe_exp_ids_buf_     = alloc_dev(static_cast<size_t>(cap) * top_k * sizeof(int32_t));
 			moe_exp_weights_buf_ = alloc_dev(static_cast<size_t>(cap) * top_k * sizeof(float));
-			moe_act_buf_         = alloc_dev(static_cast<size_t>(cap) * top_k * cfg_.d_ff_expert * sizeof(float));
+			moe_act_buf_ = alloc_dev(static_cast<size_t>(cap) * top_k * d_ff_exp *
+			                         sizeof(float));
 			if (!moe_exp_ids_buf_ || !moe_exp_weights_buf_ || !moe_act_buf_)
 				goto oom;
 			if (!experts_only_) {
@@ -6810,8 +6866,10 @@ private:
 			if (moe_limit_scratch_wanted()) {
 				/* clamped-SwiGLU experts run one at a time over the tokens routed to them (run_moe_limited_experts) */
 				moe_lim_x_buf_    = alloc_dev(static_cast<size_t>(cap) * d * sizeof(float));
-				moe_lim_g_buf_    = alloc_dev(static_cast<size_t>(cap) * 2u * cfg_.d_ff_expert * sizeof(float));
-				moe_lim_u_buf_    = alloc_dev(static_cast<size_t>(cap) * cfg_.d_ff_expert * sizeof(float));
+				moe_lim_g_buf_ = alloc_dev(static_cast<size_t>(cap) * 2u *
+				                           d_ff_exp * sizeof(float));
+				moe_lim_u_buf_ = alloc_dev(static_cast<size_t>(cap) * d_ff_exp *
+				                           sizeof(float));
 				moe_lim_rows_buf_ = alloc_dev(static_cast<size_t>(cap) * top_k * sizeof(uint32_t));
 				moe_lim_w_buf_    = alloc_dev(static_cast<size_t>(cap) * top_k * sizeof(float));
 				if (!moe_lim_x_buf_ || !moe_lim_g_buf_ || !moe_lim_u_buf_ || !moe_lim_rows_buf_ || !moe_lim_w_buf_)
@@ -7067,6 +7125,7 @@ private:
 		}
 
 		scratch_tokens_ = cap;
+		scratch_d_ff_expert_ = need_moe_scratch ? need_d_ff_exp : 0u;
 		return 0;
 
 	oom:
@@ -7179,9 +7238,10 @@ private:
 
 	int upload_moe_weights(const MoeWeightManifest &m, HipLayerWeights &lw)
 	{
-		lw.is_moe    = true;
+		lw.is_moe = true;
 		lw.exp_start = m.exp_start;
-		lw.exp_end   = m.exp_end;
+		lw.exp_end = m.exp_end;
+		lw.moe_d_ff_expert = m.d_ff_expert;
 
 		int rc = 0;
 		if (m.router && (rc = upload_matrix_weight(*m.router, lw.ffn_gate_inp)) != 0)
@@ -7195,6 +7255,11 @@ private:
 						      lw.ffn_gate_up_exps)) != 0)
 				return rc;
 			lw.moe_fused_gate_up = true;
+			if (m.gate_up_exps_bias &&
+			    (rc = upload_expert_bias_slice(m.gate_up_exps_bias, 2u * m.d_ff_expert,
+			                                   m.exp_start, m.exp_end,
+			                                   lw.moe_gate_up_exps_bias)) != 0)
+				return rc;
 		} else {
 			if ((rc = upload_expert_slice(*m.gate_exps, m.exp_start, m.exp_end, lw.ffn_gate_exps)) != 0 ||
 			    (rc = upload_expert_slice(*m.up_exps, m.exp_start, m.exp_end, lw.ffn_up_exps)) != 0)
@@ -7202,8 +7267,21 @@ private:
 			if (m.exp_end > m.exp_start && lw.ffn_gate_exps.format != lw.ffn_up_exps.format)
 				return -ENOTSUP;
 			lw.moe_fused_gate_up = false;
+			if (m.gate_exps_bias &&
+			    (rc = upload_expert_bias_slice(m.gate_exps_bias, m.d_ff_expert,
+			                                   m.exp_start, m.exp_end,
+			                                   lw.moe_gate_exps_bias)) != 0)
+				return rc;
+			if (m.up_exps_bias && (rc = upload_expert_bias_slice(
+						       m.up_exps_bias, m.d_ff_expert, m.exp_start,
+						       m.exp_end, lw.moe_up_exps_bias)) != 0)
+				return rc;
 		}
 		if ((rc = upload_expert_slice(*m.down_exps, m.exp_start, m.exp_end, lw.ffn_down_exps)) != 0)
+			return rc;
+		if (m.down_exps_bias &&
+		    (rc = upload_expert_bias_slice(m.down_exps_bias, cfg_.d_model, m.exp_start,
+		                                   m.exp_end, lw.moe_down_exps_bias)) != 0)
 			return rc;
 
 		if (m.has_shared_expert) {
@@ -7579,6 +7657,10 @@ private:
 				return rc;
 			if (m.full_attn.k_norm &&
 			    (rc = upload_f32_tensor(m.full_attn.k_norm, cfg_.head_dim, lw.attn_k_norm_w)) != 0)
+				return rc;
+			if (m.full_attn.sinks &&
+			    (rc = upload_f32_tensor(m.full_attn.sinks, cfg_.n_heads,
+			                            lw.attn_sinks)) != 0)
 				return rc;
 			if (m.full_attn.qsa.present) {
 				if (m.full_attn.qsa.fused_qk) {
@@ -8233,7 +8315,7 @@ private:
 	                               void *out_buf, uint32_t n_items, uint32_t slot_id,
 	                               uint32_t pos_base, uint32_t max_seq, bool has_output_gate,
 	                               bool is_batched, uint32_t sliding_window,
-	                               uint32_t ring_blocks,
+	                               uint32_t ring_blocks, void *sinks = nullptr,
 	                               const GraphDecodeStep *ind = nullptr) const
 	{
 		const uint32_t nh         = cfg_.n_heads;
@@ -8244,6 +8326,7 @@ private:
 		const unsigned int sh     = align16_u32(4u * static_cast<size_t>(hd) * sizeof(float));
 		const uint32_t has_gate   = has_output_gate ? 1u : 0u;
 		const uint32_t batched_u  = is_batched ? 1u : 0u;
+		const uint32_t has_sinks = (sinks != nullptr) ? 1u : 0u;
 		const uint32_t max_blks   = state_coord_.kv_pool().max_blocks_per_slot();
 		const uint32_t kv_tk      = static_cast<uint32_t>(state_coord_.kv_type_k());
 		const uint32_t kv_tv      = static_cast<uint32_t>(state_coord_.kv_type_v());
@@ -8252,6 +8335,7 @@ private:
 		void *slots_p             = is_batched ? batch_slots_buf_ : dummy_buf_;
 		void *pos_p               = is_batched ? batch_positions_buf_ : dummy_buf_;
 		void *gate_p              = has_output_gate ? gate_in : dummy_buf_;
+		void *sinks_p = (has_sinks != 0u) ? sinks : dummy_buf_;
 
 		/* Tiled paged FlashAttention: single-sequence prefill of >= 16 tokens on a non-scalar path. */
 		if (active_matmul_path() != MatmulPath::Scalar && flash_attn_prefill_eligible(n_items, hd, is_batched)) {
@@ -8268,7 +8352,7 @@ private:
 				              v_pool, block_table_buf_, gate_p, out_buf, n_items,
 				              nh, nkvh, slot_id, pos_base, max_blks, kv_tk, kv_tv,
 				              k_rb, v_rb, has_gate, attn_scale, softcap,
-				              sliding_window, ring_blocks);
+				              sliding_window, ring_blocks, sinks_p, has_sinks);
 			}
 		}
 
@@ -8284,12 +8368,12 @@ private:
 				              k_pool, v_pool, block_table_buf_, gate_p, out_buf,
 				              d_step_args_, n_items, nh, nkvh, hd, max_blks, kv_tk,
 				              kv_tv, k_rb, v_rb, has_gate, attn_scale, softcap,
-				              sliding_window, ring_blocks);
+				              sliding_window, ring_blocks, sinks_p, has_sinks);
 			return launch(fn_gqa_paged_, nh, n_items, 128u, sh, q_in, k_pool, v_pool,
 			              block_table_buf_, gate_p, out_buf, slots_p, pos_p, n_items,
 			              nh, nkvh, hd, slot_id, pos_base, max_blks, kv_tk, kv_tv, k_rb,
 			              v_rb, has_gate, batched_u, attn_scale, softcap,
-			              sliding_window, ring_blocks);
+			              sliding_window, ring_blocks, sinks_p, has_sinks);
 		}
 
 		const uint32_t grp_sz          = gqa_splitk_group_size();
@@ -8327,9 +8411,9 @@ private:
 		}
 		if (rc != 0)
 			return rc;
-		return launch(fn_gqa_splitk_reduce_, nh, n_items, 128u, 0u,
-			      splitk_o_buf_, splitk_ml_buf_, gate_p, out_buf,
-			      n_items, nh, hd, n_splits, has_gate, kv_tv);
+		return launch(fn_gqa_splitk_reduce_, nh, n_items, 128u, 0u, splitk_o_buf_,
+		              splitk_ml_buf_, gate_p, out_buf, n_items, nh, hd, n_splits, has_gate,
+		              kv_tv, sinks_p, has_sinks);
 	}
 
 	int launch_qsa_sparse_attn(void *q_in,
@@ -8402,9 +8486,11 @@ private:
 		}
 		if (rc != 0)
 			return rc;
-		return launch(fn_gqa_splitk_reduce_, nh, n_tokens, 128u, 0u,
-			      splitk_o_buf_, splitk_ml_buf_, gate_p, out_buf,
-			      n_tokens, nh, hd, n_splits, has_gate, kv_tv);
+		void *sinks_p = dummy_buf_;
+		uint32_t has_sinks = 0u;
+		return launch(fn_gqa_splitk_reduce_, nh, n_tokens, 128u, 0u, splitk_o_buf_,
+		              splitk_ml_buf_, gate_p, out_buf, n_tokens, nh, hd, n_splits, has_gate,
+		              kv_tv, sinks_p, has_sinks);
 	}
 
 	int run_full_attention(const HipLayerWeights &lw,
@@ -8582,10 +8668,11 @@ private:
 
 		/* Paged causal GQA attention (single-pass or adaptive Split-K) */
 		if (!run_sparse) {
-			rc = launch_gqa_paged_or_splitk(
-				q_active, st.k_pool, st.v_pool, gate_buf_, attn_out_buf_, n_tokens,
-				slot_id, pos, pos + n_tokens, lw.has_output_gate,
-				/*is_batched=*/false, st.sliding_window, st.ring_blocks, ind);
+			rc = launch_gqa_paged_or_splitk(q_active, st.k_pool, st.v_pool, gate_buf_,
+			                                attn_out_buf_, n_tokens, slot_id, pos,
+			                                pos + n_tokens, lw.has_output_gate,
+			                                /*is_batched=*/false, st.sliding_window,
+			                                st.ring_blocks, lw.attn_sinks, ind);
 			if (rc != 0)
 				return rc;
 		}
@@ -8730,7 +8817,7 @@ private:
 							qp_i, st.k_pool, st.v_pool, gp_i, op_i, 1u,
 							sid, pos_i, pos_i + 1u, lw.has_output_gate,
 							/*is_batched=*/false, st.sliding_window,
-							st.ring_blocks);
+							st.ring_blocks, lw.attn_sinks);
 						if (rc != 0)
 							return rc;
 					}
@@ -8742,10 +8829,10 @@ private:
 			uint32_t max_seq = 0u;
 			for (uint32_t i = 0u; i < n_items; i++)
 				max_seq = std::max(max_seq, positions[i] + 1u);
-			rc = launch_gqa_paged_or_splitk(q_active, st.k_pool, st.v_pool, gate_buf_,
-			                                attn_out_buf_, n_items, 0u, 0u, max_seq,
-			                                lw.has_output_gate, /*is_batched=*/true,
-			                                st.sliding_window, st.ring_blocks);
+			rc = launch_gqa_paged_or_splitk(
+				q_active, st.k_pool, st.v_pool, gate_buf_, attn_out_buf_, n_items,
+				0u, 0u, max_seq, lw.has_output_gate, /*is_batched=*/true,
+				st.sliding_window, st.ring_blocks, lw.attn_sinks);
 			if (rc != 0)
 				return rc;
 		}
@@ -8978,10 +9065,29 @@ private:
 		return cfg_.is_glm5() && !experts_only_ && (has_any_dsa_ || (mtp_.loaded && mtp_.layer.has_dsa));
 	}
 
-	/* True when routed experts run the clamped SwiGLU (silu(min(gate, L)) * clamp(up, -L, L)) one expert at a time. */
+	bool moe_layer_uses_limited_path(const HipLayerWeights &lw) const
+	{
+		if (!lw.is_moe || lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid())
+			return false;
+		return cfg_.swiglu_limit > 0.0f || cfg_.ffn_act == FfnActivation::GptOssSwiGlu ||
+		       (lw.moe_fused_gate_up && cfg_.moe_gate_up_interleaved) ||
+		       lw.moe_gate_up_exps_bias != nullptr || lw.moe_gate_exps_bias != nullptr ||
+		       lw.moe_up_exps_bias != nullptr || lw.moe_down_exps_bias != nullptr;
+	}
+
+	/* True when routed experts run through the per-expert gather/matmul/scatter path instead of fused registry kernels. */
 	bool moe_limit_scratch_wanted() const
 	{
-		return cfg_.swiglu_limit > 0.0f && (has_any_moe_ || (mtp_.loaded && mtp_.layer.is_moe));
+		if (!(has_any_moe_ || (mtp_.loaded && mtp_.layer.is_moe)))
+			return false;
+		if (cfg_.swiglu_limit > 0.0f || cfg_.ffn_act == FfnActivation::GptOssSwiGlu ||
+		    cfg_.moe_gate_up_interleaved)
+			return true;
+		for (const auto &lw : layers_) {
+			if (moe_layer_uses_limited_path(lw))
+				return true;
+		}
+		return mtp_.loaded && moe_layer_uses_limited_path(mtp_.layer);
 	}
 
 	uint32_t mla_split_count(uint32_t n_items, uint32_t max_seq) const
@@ -9705,9 +9811,28 @@ private:
 			if (rc != 0)
 				return rc;
 			if (n_ff64 > 0u) {
-				if (cfg_.ffn_act != FfnActivation::GeGluTanh &&
-				    cfg_.ffn_act != FfnActivation::GeGluExact && cfg_.is_glm5() &&
-				    cfg_.swiglu_limit > 0.0f) {
+				if (cfg_.ffn_act == FfnActivation::GptOssSwiGlu) {
+					for (uint32_t t0 = 0u; t0 < n_tokens; t0 += 65535u) {
+						const uint32_t rows =
+							std::min(65535u, n_tokens - t0);
+						void *gu_chunk = ptr_add_bytes(
+							enc_gu_buf_, static_cast<size_t>(t0) * 2u *
+									     d_ff * sizeof(float));
+						void *out_chunk =
+							ptr_add_bytes(ffn_gate_buf_,
+						                      static_cast<size_t>(t0) *
+						                              d_ff * sizeof(float));
+						rc = launch(fn_gpt_oss_swiglu_fused_,
+						            (d_ff + 255u) / 256u, rows, 256u, 0u,
+						            gu_chunk, out_chunk, rows, d_ff,
+						            cfg_.swiglu_limit, cfg_.swiglu_alpha,
+						            cfg_.swiglu_up_bias, 0u);
+						if (rc != 0)
+							return rc;
+					}
+				} else if (cfg_.ffn_act != FfnActivation::GeGluTanh &&
+				           cfg_.ffn_act != FfnActivation::GeGluExact &&
+				           cfg_.is_glm5() && cfg_.swiglu_limit > 0.0f) {
 					for (uint32_t t0 = 0u; t0 < n_tokens; t0 += 65535u) {
 						const uint32_t rows =
 							std::min(65535u, n_tokens - t0);
@@ -9750,8 +9875,9 @@ private:
 		int rc = -ENOTSUP;
 		const bool geglu_tanh = (cfg_.ffn_act == FfnActivation::GeGluTanh);
 		const bool geglu_exact = (cfg_.ffn_act == FfnActivation::GeGluExact);
+		const bool gptoss_act = (cfg_.ffn_act == FfnActivation::GptOssSwiGlu);
 		if (cfg_.swiglu_limit <= 0.0f && n_ff > 0u && !geglu_tanh && !geglu_exact &&
-		    !lw.ffn_gate_bias && !lw.ffn_up_bias) {
+		    !gptoss_act && !lw.ffn_gate_bias && !lw.ffn_up_bias) {
 			rc = quant_registry_.launch_gate_up_swiglu(
 				quant_launch_ctx(), x_norm_buf_, n_tokens, lw.ffn_gate, lw.ffn_up, ffn_gate_buf_);
 		}
@@ -9773,6 +9899,11 @@ private:
 					            1u, 256u, 0u, ffn_gate_buf_, ffn_up_buf_,
 					            ffn_gate_buf_, n_tokens, d_ff, /*fused=*/0u,
 					            /*mode=*/0u);
+				} else if (gptoss_act) {
+					rc = launch(fn_gpt_oss_swiglu_, (n_ff + 255u) / 256u, 1u,
+					            256u, 0u, ffn_gate_buf_, ffn_up_buf_,
+					            ffn_gate_buf_, n_ff, cfg_.swiglu_limit,
+					            cfg_.swiglu_alpha, cfg_.swiglu_up_bias);
 				} else if (!geglu_tanh && cfg_.is_glm5() &&
 				           cfg_.swiglu_limit > 0.0f) {
 					/* GLM-5.3 clamps its dense SwiGLU like the experts': silu(min(gate, L)) * clamp(up, -L, L) */
@@ -9807,15 +9938,17 @@ private:
 				      lw.moe_router_bias ? 1u : 0u, cfg_.routed_scaling_factor);
 		}
 
-		void    *logits = moe_logits_buf_;
-		void    *ids    = moe_exp_ids_buf_;
-		void    *wts    = moe_exp_weights_buf_;
-		uint32_t n_exp  = cfg_.n_experts;
-		uint32_t top_k  = cfg_.n_experts_used;
+		void *logits = moe_logits_buf_;
+		void *ids = moe_exp_ids_buf_;
+		void *wts = moe_exp_weights_buf_;
+		uint32_t n_exp = cfg_.n_experts;
+		uint32_t top_k = cfg_.n_experts_used;
 		uint32_t norm_w = cfg_.expert_weights_norm ? 1u : 0u;
-		float    wscale = cfg_.expert_weights_scale;
+		float wscale = cfg_.expert_weights_scale;
+		uint32_t softmax_after_topk = cfg_.moe_softmax_after_topk ? 1u : 0u;
 
-		void *params[] = { &logits, &ids, &wts, &n_tokens, &n_exp, &top_k, &norm_w, &wscale };
+		void *params[] = {&logits, &ids,    &wts,    &n_tokens,          &n_exp,
+		                  &top_k,  &norm_w, &wscale, &softmax_after_topk};
 		const unsigned int sh = align16_u32(static_cast<size_t>(n_exp) * sizeof(float));
 		return launch_kernel(fn_moe_router_, n_tokens, 1u, 1u, 128u, 1u, 1u, sh, params);
 	}
@@ -9825,7 +9958,7 @@ private:
 		if (lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid())
 			return launch_zero_f32(out_buf, n_tokens * cfg_.d_model);
 
-		if (cfg_.swiglu_limit > 0.0f)
+		if (moe_layer_uses_limited_path(lw))
 			return run_moe_limited_experts(lw, n_tokens, out_buf);
 
 		const HipQuantLaunchCtx lc = quant_launch_ctx();
@@ -9899,11 +10032,12 @@ private:
 	{
 		const uint32_t top_k   = cfg_.n_experts_used;
 		const uint32_t d       = cfg_.d_model;
-		const uint32_t d_ff    = cfg_.d_ff_expert;
+		const uint32_t d_ff =
+			(lw.moe_d_ff_expert > 0u) ? lw.moe_d_ff_expert : cfg_.d_ff_expert;
 		const uint32_t n_local = lw.exp_end - lw.exp_start;
 		const size_t   total   = static_cast<size_t>(n_tokens) * top_k;
-		if (!moe_lim_x_buf_ || !moe_lim_g_buf_ || !moe_lim_u_buf_ || !moe_lim_rows_buf_ || !moe_lim_w_buf_ ||
-		    top_k == 0u || d_ff == 0u)
+		if (!moe_lim_x_buf_ || !moe_lim_g_buf_ || !moe_lim_u_buf_ || !moe_lim_rows_buf_ ||
+		    !moe_lim_w_buf_ || top_k == 0u || d_ff == 0u || d_ff > scratch_d_ff_expert_)
 			return -EINVAL;
 
 		host_lim_ids_.resize(total);
@@ -9959,7 +10093,11 @@ private:
 			return rc;
 		}
 
-		const bool             fused  = lw.moe_fused_gate_up;
+		const bool fused = lw.moe_fused_gate_up;
+		const bool use_gptoss_act = (cfg_.ffn_act == FfnActivation::GptOssSwiGlu);
+		const float act_alpha = use_gptoss_act ? cfg_.swiglu_alpha : 1.0f;
+		const float act_up_bias = use_gptoss_act ? cfg_.swiglu_up_bias : 0.0f;
+		const uint32_t interleaved_u32 = cfg_.moe_gate_up_interleaved ? 1u : 0u;
 		const HipExpertWeight &gate_w = fused ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
 		for (uint32_t e = 0u; e < n_local; e++) {
 			const uint32_t o = host_lim_offsets_[e];
@@ -9976,8 +10114,29 @@ private:
 				(void)sync_impl();
 				return rc;
 			}
-			/* A real router picks an expert once per token, so c <= n_tokens; the chunks only bound the gather scratch. */
-			const uint32_t chunk = std::max(1u, scratch_tokens_);
+			void *bgu = (fused && lw.moe_gate_up_exps_bias)
+			                    ? ptr_add_bytes(lw.moe_gate_up_exps_bias,
+			                                    static_cast<size_t>(e) * 2u * d_ff *
+			                                            sizeof(float))
+			                    : nullptr;
+			void *bg = (!fused && lw.moe_gate_exps_bias)
+			                   ? ptr_add_bytes(lw.moe_gate_exps_bias,
+			                                   static_cast<size_t>(e) * d_ff *
+			                                           sizeof(float))
+			                   : nullptr;
+			void *bu = (!fused && lw.moe_up_exps_bias)
+			                   ? ptr_add_bytes(lw.moe_up_exps_bias,
+			                                   static_cast<size_t>(e) * d_ff *
+			                                           sizeof(float))
+			                   : nullptr;
+			void *bd =
+				lw.moe_down_exps_bias
+					? ptr_add_bytes(lw.moe_down_exps_bias,
+			                                static_cast<size_t>(e) * d * sizeof(float))
+					: nullptr;
+			/* A real router picks an expert once per token, so c <= n_tokens; the chunks bound scratch and gridDim.y <= 65535. */
+			const uint32_t chunk =
+				std::min<uint32_t>(65535u, std::max<uint32_t>(1u, scratch_tokens_));
 			for (uint32_t r0 = 0u; r0 < c; r0 += chunk) {
 				const uint32_t cc    = std::min(chunk, c - r0);
 				const uint32_t n_act = cc * d_ff;
@@ -9986,24 +10145,62 @@ private:
 				rc = launch(fn_glm5_moe_gather_, (d + 255u) / 256u, cc, 256u, 0u,
 					    x_norm_buf_, rows, moe_lim_x_buf_, cc, d);
 				if (fused) {
-					/* one matmul of the [gate | up] rows, then the clamped activation of its two halves */
 					if (rc == 0)
-						rc = launch_matmul(moe_lim_x_buf_, cc, wg, nullptr, moe_lim_g_buf_);
+						rc = launch_matmul(moe_lim_x_buf_, cc, wg, bgu,
+						                   moe_lim_g_buf_);
+					if (rc == 0) {
+						if (!use_gptoss_act && interleaved_u32 == 0u &&
+						    cfg_.swiglu_limit > 0.0f) {
+							rc = launch(fn_glm5_swiglu_fused_,
+							            (d_ff + 255u) / 256u, cc, 256u,
+							            0u, moe_lim_g_buf_,
+							            moe_lim_u_buf_, cc, d_ff,
+							            cfg_.swiglu_limit);
+						} else {
+							rc = launch(fn_gpt_oss_swiglu_fused_,
+							            (d_ff + 255u) / 256u, cc, 256u,
+							            0u, moe_lim_g_buf_,
+							            moe_lim_u_buf_, cc, d_ff,
+							            cfg_.swiglu_limit, act_alpha,
+							            act_up_bias, interleaved_u32);
+						}
+					}
 					if (rc == 0)
-						rc = launch(fn_glm5_swiglu_fused_, (d_ff + 255u) / 256u, cc, 256u, 0u,
-							    moe_lim_g_buf_, moe_lim_u_buf_, cc, d_ff, cfg_.swiglu_limit);
-					if (rc == 0)
-						rc = launch_matmul(moe_lim_u_buf_, cc, wd, nullptr, moe_lim_x_buf_);
+						rc = launch_matmul(moe_lim_u_buf_, cc, wd, bd,
+						                   moe_lim_x_buf_);
 				} else {
 					if (rc == 0)
-						rc = launch_matmul(moe_lim_x_buf_, cc, wg, nullptr, moe_lim_g_buf_);
+						rc = launch_matmul(moe_lim_x_buf_, cc, wg, bg,
+						                   moe_lim_g_buf_);
 					if (rc == 0)
-						rc = launch_matmul(moe_lim_x_buf_, cc, wu, nullptr, moe_lim_u_buf_);
+						rc = launch_matmul(moe_lim_x_buf_, cc, wu, bu,
+						                   moe_lim_u_buf_);
+					if (rc == 0) {
+						if (use_gptoss_act) {
+							rc = launch(fn_gpt_oss_swiglu_,
+							            (n_act + 255u) / 256u, 1u, 256u,
+							            0u, moe_lim_g_buf_,
+							            moe_lim_u_buf_, moe_lim_g_buf_,
+							            n_act, cfg_.swiglu_limit,
+							            cfg_.swiglu_alpha,
+							            cfg_.swiglu_up_bias);
+						} else if (cfg_.swiglu_limit > 0.0f) {
+							rc = launch(fn_mla_swiglu_limit_,
+							            (n_act + 255u) / 256u, 1u, 256u,
+							            0u, moe_lim_g_buf_,
+							            moe_lim_u_buf_, moe_lim_g_buf_,
+							            n_act, cfg_.swiglu_limit);
+						} else {
+							rc = launch(fn_swiglu_,
+							            (n_act + 255u) / 256u, 1u, 256u,
+							            0u, moe_lim_g_buf_,
+							            moe_lim_u_buf_, moe_lim_g_buf_,
+							            n_act);
+						}
+					}
 					if (rc == 0)
-						rc = launch(fn_mla_swiglu_limit_, (n_act + 255u) / 256u, 1u, 256u, 0u,
-							    moe_lim_g_buf_, moe_lim_u_buf_, moe_lim_g_buf_, n_act, cfg_.swiglu_limit);
-					if (rc == 0)
-						rc = launch_matmul(moe_lim_g_buf_, cc, wd, nullptr, moe_lim_x_buf_);
+						rc = launch_matmul(moe_lim_g_buf_, cc, wd, bd,
+						                   moe_lim_x_buf_);
 				}
 				if (rc == 0)
 					rc = launch(fn_glm5_moe_scatter_, (d + 255u) / 256u, cc, 256u, 0u,
@@ -10017,6 +10214,8 @@ private:
 
 	bool moe_layer_supports_grouped(const HipLayerWeights &lw, uint32_t max_sorted_rows = 0u) const
 	{
+		if (moe_layer_uses_limited_path(lw))
+			return false;
 		if (!lw.is_moe || lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid())
 			return false;
 		const HipExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
@@ -10030,8 +10229,9 @@ private:
 	{
 		if (active_matmul_path() == MatmulPath::Scalar)
 			return false;
-		if (cfg_.swiglu_limit > 0.0f)
-			return false; /* the clamped-SwiGLU experts run one expert at a time (run_moe_limited_experts) */
+		if (cfg_.swiglu_limit > 0.0f || cfg_.ffn_act == FfnActivation::GptOssSwiGlu ||
+		    cfg_.moe_gate_up_interleaved)
+			return false; /* per-expert path runs via run_moe_limited_experts */
 		if (!has_any_moe_ && !(mtp_.loaded && mtp_.layer.is_moe))
 			return false;
 		const uint32_t n_local = (exp_end_ > exp_start_) ? (exp_end_ - exp_start_) : 0u;
@@ -10317,7 +10517,11 @@ private:
 
 		bool post_ffn_done = false;
 		if (lw.is_moe) {
-			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_gate_inp, nullptr, moe_logits_buf_);
+			void *router_bias = (cfg_.moe_router_bias_pre_gate && lw.moe_router_bias)
+			                            ? lw.moe_router_bias
+			                            : nullptr;
+			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_gate_inp, router_bias,
+			                   moe_logits_buf_);
 			if (rc != 0)
 				return rc;
 			rc = launch_moe_router_topk(lw, n_tokens);
@@ -11124,6 +11328,8 @@ private:
 	hipFunction_t fn_kv_write_          = nullptr;
 	hipFunction_t fn_gqa_attn_          = nullptr;
 	hipFunction_t fn_swiglu_            = nullptr;
+	hipFunction_t fn_gpt_oss_swiglu_ = nullptr;
+	hipFunction_t fn_gpt_oss_swiglu_fused_ = nullptr;
 	hipFunction_t fn_geglu_ = nullptr;
 	hipFunction_t fn_vec_scale_ = nullptr;
 	hipFunction_t fn_logit_softcap_ = nullptr;
@@ -11289,7 +11495,9 @@ private:
 	uint32_t              mla_splitk_cap_      = 1u; /* largest Split-K count the MLA decode scratch holds */
 
 	/* Dynamic VRAM scratch buffers */
-	uint32_t             scratch_tokens_    = 0u;
+	uint32_t scratch_tokens_ = 0u;
+	uint32_t scratch_d_ff_expert_ = 0u;
+
 	size_t               logits_cap_        = 0u;
 	size_t               wire_f16_cap_      = 0u;
 	size_t               scope_res_cap_     = 0u;
