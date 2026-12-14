@@ -59,6 +59,31 @@ static constexpr uint32_t FA_THREADS = 128u; /* 4 wave32s                       
 static_assert(FA_BC == KV_BLOCK_SIZE, "FlashAttention key tile must equal the paged KV block size");
 static_assert(FA_BC == 16u, "one P @ V WMMA k-step must cover exactly one KV block");
 static_assert(FA_BR == (FA_THREADS >> 5) * 16u, "each wave32 owns 16 query rows");
+#ifdef __CUDACC__
+static_assert((FA_P_LD - FA_BC) * sizeof(gpu_f16) >= sizeof(uint32_t),
+	      "sh_P row padding must fit one 32-bit min_k bound per query row");
+
+__device__ __forceinline__ void fa_store_min_k(gpu_f16 *sh_P, uint32_t row, uint32_t v)
+{
+	gpu_memcpy(sh_P + row * FA_P_LD + FA_BC, &v, sizeof(v));
+}
+
+__device__ __forceinline__ uint32_t fa_load_min_k(const gpu_f16 *sh_P, uint32_t row)
+{
+	uint32_t v;
+	gpu_memcpy(&v, sh_P + row * FA_P_LD + FA_BC, sizeof(v));
+	return v;
+}
+#define FA_DECL_MIN_K()          /* aliased into sh_P row tail (0 B extra static shared) */
+#define FA_STORE_MIN_K(row, val) fa_store_min_k(sh_P, (row), (val))
+#define FA_LOAD_MIN_K(row)       fa_load_min_k(sh_P, (row))
+#else
+/* On gfx1201 (64 KiB LDS), a dedicated 256 B array avoids non-power-of-two FA_P_LD address
+ * arithmetic inside the D = 256 inner loop, preserving zero VGPR scratch across all kernels. */
+#define FA_DECL_MIN_K()          __shared__ uint32_t sh_min_k[FA_BR] __attribute__((aligned(16)))
+#define FA_STORE_MIN_K(row, val) (sh_min_k[(row)] = (val))
+#define FA_LOAD_MIN_K(row)       (sh_min_k[(row)])
+#endif
 
 
 /*
@@ -252,6 +277,17 @@ __device__ __forceinline__ void fa_stage_kv_block(gpu_f16       *sh,
 						   n_valid, n_lo, tid);
 }
 
+__device__ __forceinline__ uint32_t fa_min_key_pos(uint32_t q_pos,
+						   uint32_t sliding_window,
+						   uint32_t swa_is_chunked)
+{
+	if (sliding_window == 0u)
+		return 0u;
+	if (swa_is_chunked != 0u)
+		return (q_pos / sliding_window) * sliding_window;
+	return (q_pos >= sliding_window) ? (q_pos + 1u - sliding_window) : 0u;
+}
+
 __device__ __forceinline__ float fa_output_scale(float    m_old,
 						 float    l_old,
 						 uint32_t has_sinks,
@@ -290,7 +326,8 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 							       uint32_t        sliding_window,
 							       uint32_t        ring_blocks,
 							       const float    *sinks,
-							       uint32_t        has_sinks)
+							       uint32_t        has_sinks,
+							       uint32_t        swa_is_chunked)
 {
 	static_assert(D == 64u || D == 128u || D == 256u, "head_dim must be 64, 128 or 256");
 	constexpr uint32_t FA_LD = D + 8u;  /* Q / K tile row stride (elements) */
@@ -301,10 +338,11 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 	if (h >= n_heads || q0 >= n_items)
 		return; /* block-uniform: precedes every barrier */
 
-	__shared__ gpu_f16 sh_Q[FA_BR * FA_LD] __attribute__((aligned(16)));
-	__shared__ gpu_f16 sh_KV[(D * FA_P_LD > FA_BC * FA_LD) ? (D * FA_P_LD) : (FA_BC * FA_LD)]
+	__shared__ gpu_f16  sh_Q[FA_BR * FA_LD] __attribute__((aligned(16)));
+	__shared__ gpu_f16  sh_KV[(D * FA_P_LD > FA_BC * FA_LD) ? (D * FA_P_LD) : (FA_BC * FA_LD)]
 		__attribute__((aligned(16)));
-	__shared__ gpu_f16 sh_P[FA_BR * FA_P_LD] __attribute__((aligned(16)));
+	__shared__ gpu_f16  sh_P[FA_BR * FA_P_LD] __attribute__((aligned(16)));
+	FA_DECL_MIN_K();
 
 	const uint32_t tid  = threadIdx.x;
 	const uint32_t wave = tid >> 5;
@@ -320,11 +358,10 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 	const uint32_t q_max   = pos_base + q0 + valid_q - 1u;
 	const uint32_t n_blk   = (q_max >> KV_BLOCK_SHIFT) + 1u;
 
-	/* Sliding window: the tile's first row sees keys >= tile_min_pos; earlier blocks are skipped. */
-	const uint32_t tile_min_pos = (sliding_window > 0u && pos_base + q0 + 1u > sliding_window)
-					      ? (pos_base + q0 + 1u - sliding_window)
-					      : 0u;
-	const uint32_t b_first      = tile_min_pos >> KV_BLOCK_SHIFT;
+	/* Per-row inclusive lower key bound staged in LDS (sh_P row tail on CUDA to stay <= 48 KiB
+	 * static shared memory for D = 256; dedicated 256 B sh_min_k on gfx1201 for 0 B scratch). */
+	if (tid < FA_BR)
+		FA_STORE_MIN_K(tid, fa_min_key_pos(pos_base + q0 + tid, sliding_window, swa_is_chunked));
 
 	/* Per-wave reach: a wave whose rows all precede a KV block (or that has no valid rows at all)
 	 * skips that block's math, which would be an exact no-op (p = 0, alpha = 1); it still takes part
@@ -334,14 +371,15 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 	const uint32_t wave_q_max = pos_base + q0 +
 				    ((wave_row0 + 15u < valid_q - 1u) ? (wave_row0 + 15u) : (valid_q - 1u));
 	const uint32_t wave_q_min = pos_base + q0 + wave_row0;
-	const uint32_t win        = (sliding_window > 0u && sliding_window < 0x80000000u)
-					    ? sliding_window
-					    : 0x80000000u;
+	const bool     has_window = sliding_window > 0u;
 
 	if (kv_type_is_rotated(kv_type_k))
 		fa_stage_q_tile_rotated<D>(sh_Q, q, q0, n_items, n_heads, h, wave, lane);
 	else
 		fa_stage_q_tile<D>(sh_Q, q, q0, n_items, n_heads, h, tid);
+	__syncthreads();
+
+	const uint32_t b_first = FA_LOAD_MIN_K(0u) >> KV_BLOCK_SHIFT;
 
 	f32x8 o[N_DT];
 	float m_reg[8];
@@ -362,12 +400,11 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 						  ? (slot_id * ring_blocks + (blk_idx % ring_blocks))
 						  : slot_bt[blk_idx];
 		const uint32_t n_rows   = (q_max - kv_start < FA_BC - 1u) ? (q_max - kv_start + 1u) : FA_BC;
-		const uint32_t n_lo     = (tile_min_pos > kv_start) ? (tile_min_pos - kv_start) : 0u;
-		const uint32_t wave_min_pos = (sliding_window > 0u && wave_q_min + 1u > sliding_window)
-						      ? (wave_q_min + 1u - sliding_window)
-						      : 0u;
-		const bool     run      = wave_live && (kv_start <= wave_q_max) &&
-					  (kv_start + (FA_BC - 1u) >= wave_min_pos);
+		const uint32_t tile_min_pos = FA_LOAD_MIN_K(0u);
+		const uint32_t n_lo         = (tile_min_pos > kv_start) ? (tile_min_pos - kv_start) : 0u;
+		const uint32_t wave_min_pos = FA_LOAD_MIN_K(wave_row0);
+		const bool     run          = wave_live && (kv_start <= wave_q_max) &&
+					      (kv_start + (FA_BC - 1u) >= wave_min_pos);
 
 		/* 1. K[16 x D] -> sh_KV. The barrier also publishes sh_Q (first iteration) and retires the
 		 *    previous iteration's V_t reads, which alias sh_KV. */
@@ -383,8 +420,8 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 				s = wmma_step(wmma_load_a_16x16<f16x8>(sh_Q, FA_LD, wave_row0, d, lane),
 					      wmma_load_b_16x16<f16x8>(sh_KV, FA_LD, 0u, d, lane), s);
 
-			/* Only blocks reaching past the wave's first row need the causal / tail mask. */
-			const bool masked = (sliding_window > 0u) || ((kv_start + (FA_BC - 1u)) > wave_q_min);
+			/* Only blocks reaching past the wave's first row or carrying a window need masking. */
+			const bool masked = has_window || ((kv_start + (FA_BC - 1u)) > wave_q_min);
 
 			/* 3-4. Mask, then warp-row online softmax entirely in registers. */
 			f32x8 sv;
@@ -396,12 +433,10 @@ __device__ __forceinline__ void gqa_attention_paged_flash_impl(const float    *q
 				if (attn_logit_softcap > 0.0f)
 					v = attn_logit_softcap * tanhf(v / attn_logit_softcap);
 				if (masked) {
-					const uint32_t t = q0 + row;
-					/* Visible iff 0 <= q_pos - kv_pos < sliding_window. One unsigned compare covers the
-					 * causal bound (kv_pos > q_pos wraps to >= 2^31) and the window bound
-					 * (kv_pos <= q_pos - W), with no underflow of q_pos - W. */
-					const uint32_t dist = (pos_base + t) - (kv_start + col);
-					if (dist >= win || t >= n_items)
+					const uint32_t t     = q0 + row;
+					const uint32_t q_pos = pos_base + t;
+					const uint32_t k_pos = kv_start + col;
+					if (t >= n_items || k_pos > q_pos || k_pos < FA_LOAD_MIN_K(row))
 						v = -INFINITY;
 				}
 				sv[e] = v;
@@ -522,13 +557,14 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_flash_d64(
 	uint32_t        sliding_window,
 	uint32_t        ring_blocks,
 	const float    *sinks,
-	uint32_t        has_sinks)
+	uint32_t        has_sinks,
+	uint32_t        swa_is_chunked)
 {
 	gqa_attention_paged_flash_impl<64u>(q, k_pool, v_pool, block_tables, gate, out, n_items, n_heads,
 					    n_kv_heads, slot_id, pos_base, max_blocks_per_slot,
 					    kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
 					    has_output_gate, scale, attn_logit_softcap, sliding_window, ring_blocks,
-					    sinks, has_sinks);
+					    sinks, has_sinks, swa_is_chunked);
 }
 
 extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_flash_d128(
@@ -554,13 +590,14 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_flash_d128
 	uint32_t        sliding_window,
 	uint32_t        ring_blocks,
 	const float    *sinks,
-	uint32_t        has_sinks)
+	uint32_t        has_sinks,
+	uint32_t        swa_is_chunked)
 {
 	gqa_attention_paged_flash_impl<128u>(q, k_pool, v_pool, block_tables, gate, out, n_items, n_heads,
 					     n_kv_heads, slot_id, pos_base, max_blocks_per_slot,
 					     kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
 					     has_output_gate, scale, attn_logit_softcap, sliding_window, ring_blocks,
-					     sinks, has_sinks);
+					     sinks, has_sinks, swa_is_chunked);
 }
 
 extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_flash_d256(
@@ -586,13 +623,14 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_flash_d256
 	uint32_t        sliding_window,
 	uint32_t        ring_blocks,
 	const float    *sinks,
-	uint32_t        has_sinks)
+	uint32_t        has_sinks,
+	uint32_t        swa_is_chunked)
 {
 	gqa_attention_paged_flash_impl<256u>(q, k_pool, v_pool, block_tables, gate, out, n_items, n_heads,
 					     n_kv_heads, slot_id, pos_base, max_blocks_per_slot,
 					     kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
 					     has_output_gate, scale, attn_logit_softcap, sliding_window, ring_blocks,
-					     sinks, has_sinks);
+					     sinks, has_sinks, swa_is_chunked);
 }
 
 #endif /* CINDER_HIP_FLASH_ATTN_HIP */

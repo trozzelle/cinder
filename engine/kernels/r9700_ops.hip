@@ -107,8 +107,13 @@ extern "C" __global__ __launch_bounds__(256) void rmsnorm(const float *x,
 	__syncthreads();
 
 	const float inv = sh_sum[0];
-	for (uint32_t i = tid; i < dim; i += tg_size)
-		yr[i] = xr[i] * inv * w[i];
+	if (w != nullptr) {
+		for (uint32_t i = tid; i < dim; i += tg_size)
+			yr[i] = xr[i] * inv * w[i];
+	} else {
+		for (uint32_t i = tid; i < dim; i += tg_size)
+			yr[i] = xr[i] * inv;
+	}
 }
 
 extern "C" __global__ __launch_bounds__(256) void add_residual_rmsnorm(float       *h,
@@ -381,6 +386,62 @@ extern "C" __global__ __launch_bounds__(256) void rope_apply_batched(float      
 	const uint32_t h  = th % n_heads;
 
 	rope_apply_pair(vec, t, h, i, positions[t], n_heads, head_dim, rotary_dim, inv_freq, mscale, rope_neox);
+}
+
+/* Position-dependent Q temperature scaling (Llama 4 NoPE layers & Mistral 3):
+ *   tau(pos) = 1.0 + attn_temp_scale * log1p(floor((pos + attn_temp_pos_offset) / attn_temp_floor_scale)) */
+__device__ __forceinline__ float attn_temp_multiplier_dev(uint32_t pos,
+							  float    attn_temp_scale,
+							  float    attn_temp_floor_scale,
+							  float    attn_temp_pos_offset)
+{
+	if (attn_temp_scale <= 0.0f || attn_temp_floor_scale <= 0.0f)
+		return 1.0f;
+	const float bucket =
+		floorf((static_cast<float>(pos) + attn_temp_pos_offset) / attn_temp_floor_scale);
+	return 1.0f + attn_temp_scale * log1pf(bucket);
+}
+
+extern "C" __global__ __launch_bounds__(256) void q_temp_scale(float          *q,
+								const uint32_t *positions,
+								uint32_t        n_tokens,
+								uint32_t        n_heads,
+								uint32_t        head_dim,
+								uint32_t        pos_base,
+								uint32_t        is_batched,
+								float           attn_temp_scale,
+								float           attn_temp_floor_scale,
+								float           attn_temp_pos_offset)
+{
+	const uint64_t gid       = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	const uint64_t row_elems = static_cast<uint64_t>(n_heads) * static_cast<uint64_t>(head_dim);
+	const uint64_t total     = static_cast<uint64_t>(n_tokens) * row_elems;
+	if (gid >= total)
+		return;
+	const uint32_t t = static_cast<uint32_t>(gid / row_elems);
+	const uint32_t p = (is_batched != 0u) ? positions[t] : (pos_base + t);
+	q[gid] *= attn_temp_multiplier_dev(p, attn_temp_scale, attn_temp_floor_scale,
+					   attn_temp_pos_offset);
+}
+
+extern "C" __global__ __launch_bounds__(256) void q_temp_scale_ind(float          *q,
+								    const uint32_t *d_step_args,
+								    uint32_t        n_tokens,
+								    uint32_t        n_heads,
+								    uint32_t        head_dim,
+								    float           attn_temp_scale,
+								    float           attn_temp_floor_scale,
+								    float           attn_temp_pos_offset)
+{
+	const uint64_t gid       = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	const uint64_t row_elems = static_cast<uint64_t>(n_heads) * static_cast<uint64_t>(head_dim);
+	const uint64_t total     = static_cast<uint64_t>(n_tokens) * row_elems;
+	if (gid >= total)
+		return;
+	const uint32_t t = static_cast<uint32_t>(gid / row_elems);
+	const uint32_t p = d_step_args[DECODE_STEP_ARG_POS] + t;
+	q[gid] *= attn_temp_multiplier_dev(p, attn_temp_scale, attn_temp_floor_scale,
+					   attn_temp_pos_offset);
 }
 
 extern "C" __global__ __launch_bounds__(256) void kv_cache_write(const float *k_in,
@@ -1307,6 +1368,17 @@ __device__ __forceinline__ void gqa_paged_block_range(const float    *qh,
 	l_global_out = l_global;
 }
 
+__device__ __forceinline__ uint32_t swa_min_key_pos_seq(uint32_t seq_len,
+							uint32_t sliding_window,
+							uint32_t swa_is_chunked)
+{
+	if (sliding_window == 0u || seq_len == 0u)
+		return 0u;
+	if (swa_is_chunked != 0u)
+		return ((seq_len - 1u) / sliding_window) * sliding_window;
+	return (seq_len > sliding_window) ? (seq_len - sliding_window) : 0u;
+}
+
 /* One (head h, item t) of paged GQA attention over the first seq_len cached rows of slot sid. sh_o is the
  * 4 * head_dim float LDS partial buffer; sh_m / sh_l hold 4 floats each. Shared by the launch-scalar kernel and
  * the DecodeStepArgs (_ind) kernel. */
@@ -1337,7 +1409,8 @@ __device__ __forceinline__ void gqa_attention_paged_head(const float    *q,
 							 uint32_t        sliding_window,
 							 uint32_t        ring_blocks,
 							 const float    *sinks,
-							 uint32_t        has_sinks)
+							 uint32_t        has_sinks,
+							 uint32_t        swa_is_chunked)
 {
 	const uint32_t tid        = threadIdx.x;
 	const uint32_t tg_size    = blockDim.x;
@@ -1356,7 +1429,7 @@ __device__ __forceinline__ void gqa_attention_paged_head(const float    *q,
 	float l_global = 0.0f;
 	float sg_scale[4];
 
-	const uint32_t min_pos = (sliding_window > 0u && seq_len > sliding_window) ? (seq_len - sliding_window) : 0u;
+	const uint32_t min_pos = swa_min_key_pos_seq(seq_len, sliding_window, swa_is_chunked);
 	const uint32_t b_first = min_pos >> KV_BLOCK_SHIFT;
 
 	gqa_paged_block_range(q + q_base, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l,
@@ -1418,7 +1491,8 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged(
 	uint32_t        sliding_window,
 	uint32_t        ring_blocks,
 	const float    *sinks,
-	uint32_t        has_sinks)
+	uint32_t        has_sinks,
+	uint32_t        swa_is_chunked)
 {
 	const uint32_t h = blockIdx.x;
 	const uint32_t t = blockIdx.y;
@@ -1435,7 +1509,7 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged(
 	gqa_attention_paged_head(q, k_pool, v_pool, block_tables, gate, out, sh_o, sh_m, sh_l, h, t, sid,
 				 seq_len, n_heads, n_kv_heads, head_dim, max_blocks_per_slot, kv_type_k,
 				 kv_type_v, k_row_bytes, v_row_bytes, has_output_gate, scale, attn_logit_softcap, sliding_window,
-				 ring_blocks, sinks, has_sinks);
+				 ring_blocks, sinks, has_sinks, swa_is_chunked);
 }
 
 /* gqa_attention_paged_ind: gqa_attention_paged for a HIP Graph decode replay (single sequence). The slot and
@@ -1464,7 +1538,8 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_ind(
 	uint32_t        sliding_window,
 	uint32_t        ring_blocks,
 	const float    *sinks,
-	uint32_t        has_sinks)
+	uint32_t        has_sinks,
+	uint32_t        swa_is_chunked)
 {
 	const uint32_t h = blockIdx.x;
 	const uint32_t t = blockIdx.y;
@@ -1479,7 +1554,7 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_ind(
 				 d_step_args[DECODE_STEP_ARG_SLOT], d_step_args[DECODE_STEP_ARG_N_KV] + t,
 				 n_heads, n_kv_heads, head_dim, max_blocks_per_slot, kv_type_k, kv_type_v,
 				 k_row_bytes, v_row_bytes, has_output_gate, scale, attn_logit_softcap, sliding_window, ring_blocks,
-				 sinks, has_sinks);
+				 sinks, has_sinks, swa_is_chunked);
 }
 
 /* One (head h, item t, split) partial of paged split-K attention over the first seq_len cached rows of slot sid;
@@ -1511,14 +1586,15 @@ __device__ __forceinline__ void gqa_attention_paged_splitk_head(const float    *
 								float           scale,
 								float           attn_logit_softcap,
 								uint32_t        sliding_window,
-								uint32_t        ring_blocks)
+								uint32_t        ring_blocks,
+								uint32_t        swa_is_chunked)
 {
 	const uint32_t tid     = threadIdx.x;
 	const uint32_t tg_size = blockDim.x;
 	const uint32_t n_warps = tg_size >> 5;
 
 	const uint32_t total_blks     = (seq_len + KV_BLOCK_SIZE - 1u) >> KV_BLOCK_SHIFT;
-	const uint32_t min_pos        = (sliding_window > 0u && seq_len > sliding_window) ? (seq_len - sliding_window) : 0u;
+	const uint32_t min_pos        = swa_min_key_pos_seq(seq_len, sliding_window, swa_is_chunked);
 	const uint32_t b_first        = min_pos >> KV_BLOCK_SHIFT;
 	const uint32_t n_active       = total_blks - b_first;
 	const uint32_t blks_per_split = (n_active + n_splits - 1u) / n_splits;
@@ -1594,7 +1670,8 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk(
 	float           scale,
 	float           attn_logit_softcap,
 	uint32_t        sliding_window,
-	uint32_t        ring_blocks)
+	uint32_t        ring_blocks,
+	uint32_t        swa_is_chunked)
 {
 	const uint32_t h     = blockIdx.x;
 	const uint32_t t     = blockIdx.y;
@@ -1612,7 +1689,7 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk(
 	gqa_attention_paged_splitk_head(q, k_pool, v_pool, block_tables, splitk_o, splitk_ml, sh_o, sh_m, sh_l,
 					h, t, split, sid, seq_len, n_heads, n_kv_heads, head_dim,
 					max_blocks_per_slot, kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
-					n_splits, scale, attn_logit_softcap, sliding_window, ring_blocks);
+					n_splits, scale, attn_logit_softcap, sliding_window, ring_blocks, swa_is_chunked);
 }
 
 /* gqa_attention_paged_splitk_ind: gqa_attention_paged_splitk for a HIP Graph decode replay (single sequence).
@@ -1640,7 +1717,8 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk_ind
 	float           scale,
 	float           attn_logit_softcap,
 	uint32_t        sliding_window,
-	uint32_t        ring_blocks)
+	uint32_t        ring_blocks,
+	uint32_t        swa_is_chunked)
 {
 	const uint32_t h     = blockIdx.x;
 	const uint32_t t     = blockIdx.y;
@@ -1656,7 +1734,7 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk_ind
 					h, t, split, d_step_args[DECODE_STEP_ARG_SLOT],
 					d_step_args[DECODE_STEP_ARG_N_KV] + t, n_heads, n_kv_heads, head_dim,
 					max_blocks_per_slot, kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
-					n_splits, scale, attn_logit_softcap, sliding_window, ring_blocks);
+					n_splits, scale, attn_logit_softcap, sliding_window, ring_blocks, swa_is_chunked);
 }
 
 /*
@@ -1948,7 +2026,8 @@ __device__ __forceinline__ void gqa_attention_paged_splitk_gqa_impl(const float 
 								    float           scale,
 								    float           attn_logit_softcap,
 								    uint32_t        sliding_window,
-								    uint32_t        ring_blocks)
+								    uint32_t        ring_blocks,
+								    uint32_t        swa_is_chunked)
 {
 	if (n_kv_heads == 0u || (n_heads % n_kv_heads) != 0u)
 		return;
@@ -1962,7 +2041,7 @@ __device__ __forceinline__ void gqa_attention_paged_splitk_gqa_impl(const float 
 	const uint32_t kvh = h0 / gqa_ratio;
 
 	const uint32_t total_blks     = (seq_len + KV_BLOCK_SIZE - 1u) >> KV_BLOCK_SHIFT;
-	const uint32_t min_pos        = (sliding_window > 0u && seq_len > sliding_window) ? (seq_len - sliding_window) : 0u;
+	const uint32_t min_pos        = swa_min_key_pos_seq(seq_len, sliding_window, swa_is_chunked);
 	const uint32_t b_first        = min_pos >> KV_BLOCK_SHIFT;
 	const uint32_t n_active       = total_blks - b_first;
 	const uint32_t blks_per_split = (n_active + n_splits - 1u) / n_splits;
@@ -2028,7 +2107,8 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk_gqa
 	float           scale,
 	float           attn_logit_softcap,
 	uint32_t        sliding_window,
-	uint32_t        ring_blocks)
+	uint32_t        ring_blocks,
+	uint32_t        swa_is_chunked)
 {
 	const uint32_t grp   = blockIdx.x;
 	const uint32_t t     = blockIdx.y;
@@ -2047,7 +2127,8 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk_gqa
 					    sh_buf, sh_m, sh_l, grp, t, split, sid, seq_len,
 					    n_heads, n_kv_heads, head_dim, max_blocks_per_slot,
 					    kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
-					    n_splits, scale, attn_logit_softcap, sliding_window, ring_blocks);
+					    n_splits, scale, attn_logit_softcap, sliding_window, ring_blocks,
+					    swa_is_chunked);
 }
 
 extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk_gqa_ind(
@@ -2071,7 +2152,8 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk_gqa
 	float           scale,
 	float           attn_logit_softcap,
 	uint32_t        sliding_window,
-	uint32_t        ring_blocks)
+	uint32_t        ring_blocks,
+	uint32_t        swa_is_chunked)
 {
 	const uint32_t grp   = blockIdx.x;
 	const uint32_t t     = blockIdx.y;
@@ -2089,7 +2171,7 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk_gqa
 					    d_step_args[DECODE_STEP_ARG_N_KV] + t, n_heads,
 					    n_kv_heads, head_dim, max_blocks_per_slot, kv_type_k,
 					    kv_type_v, k_row_bytes, v_row_bytes, n_splits, scale, attn_logit_softcap, sliding_window,
-					    ring_blocks);
+					    ring_blocks, swa_is_chunked);
 }
 
 extern "C" __global__ __launch_bounds__(128) void gqa_splitk_reduce(
@@ -2821,7 +2903,8 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float *l
 					   uint32_t     top_k,
 					   uint32_t     norm_weights,
 					   float        weights_scale,
-					   uint32_t     softmax_after_topk)
+					   uint32_t     softmax_after_topk,
+					   uint32_t     sigmoid)
 {
 	const uint32_t t       = blockIdx.x;
 	const uint32_t tid     = threadIdx.x;
@@ -2839,7 +2922,7 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float *l
 
 	const float *row = logits + static_cast<uint64_t>(t) * static_cast<uint64_t>(n_experts);
 
-	if (softmax_after_topk != 0u) {
+	if (sigmoid != 0u || softmax_after_topk != 0u) {
 		for (uint32_t e = tid; e < n_experts; e += tg_size)
 			sh_probs[e] = row[e];
 		__syncthreads();
@@ -2924,14 +3007,27 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float *l
 					w_sum += best_v;
 				} else {
 					expert_ids[out_base + k] = 0;
-					expert_weights[out_base + k] = (softmax_after_topk != 0u) ? -INFINITY : 0.0f;
+					expert_weights[out_base + k] =
+						(sigmoid != 0u || softmax_after_topk != 0u) ? -INFINITY : 0.0f;
 				}
 			}
 			__threadfence_block();
 		}
 
 		if (lane == 0u) {
-			if (softmax_after_topk != 0u) {
+			if (sigmoid != 0u) {
+				float top_sum = 0.0f;
+				for (uint32_t k = 0u; k < top_k; k++) {
+					const float sv = sigmoid_f32(expert_weights[out_base + k]);
+					expert_weights[out_base + k] = sv;
+					top_sum += sv;
+				}
+				const float scale = (norm_weights != 0u && top_sum > 0.0f)
+						    ? (weights_scale / top_sum)
+						    : weights_scale;
+				for (uint32_t k = 0u; k < top_k; k++)
+					expert_weights[out_base + k] *= scale;
+			} else if (softmax_after_topk != 0u) {
 				float max_k = -INFINITY;
 				for (uint32_t k = 0u; k < top_k; k++) {
 					if (expert_weights[out_base + k] > max_k)
@@ -3352,6 +3448,71 @@ extern "C" __global__ __launch_bounds__(256) void moe_scatter_sorted_weights(
 	const uint32_t pos = tok_slot_to_sorted[s];
 	if (pos != MOE_INVALID_SORTED_IDX)
 		sorted_weights[pos] = expert_weights[s];
+}
+
+/*
+ * moe_scale_x_slots: scaled_x[s, i] = x[s / top_k, i] * weights[s] for s < n_tokens * top_k.
+ *   Grid: (ceil(n_tokens * top_k * d_model / 256), 1, 1), Block: (256, 1, 1).
+ */
+extern "C" __global__ __launch_bounds__(256) void moe_scale_x_slots(const float *x,
+								     const float *weights,
+								     float       *scaled_x,
+								     uint32_t     n_tokens,
+								     uint32_t     d_model,
+								     uint32_t     top_k)
+{
+	const uint64_t gid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	const uint64_t total = static_cast<uint64_t>(n_tokens) * static_cast<uint64_t>(top_k) *
+			       static_cast<uint64_t>(d_model);
+	if (gid >= total)
+		return;
+	const uint64_t s = gid / d_model;
+	const uint32_t i = static_cast<uint32_t>(gid - s * d_model);
+	const uint64_t t = s / top_k;
+	scaled_x[gid] = x[t * d_model + i] * weights[s];
+}
+
+/*
+ * moe_sum_slots: out[t, i] = sum_{k = 0 .. top_k - 1} slot_out[(t * top_k + k) * d_model + i].
+ *   Grid: (ceil(n_tokens * d_model / 256), 1, 1), Block: (256, 1, 1).
+ */
+extern "C" __global__ __launch_bounds__(256) void moe_sum_slots(const float *slot_out,
+								 float       *out,
+								 uint32_t     n_tokens,
+								 uint32_t     d_model,
+								 uint32_t     top_k)
+{
+	const uint64_t gid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	const uint64_t total = static_cast<uint64_t>(n_tokens) * static_cast<uint64_t>(d_model);
+	if (gid >= total)
+		return;
+	const uint64_t t = gid / d_model;
+	const uint32_t i = static_cast<uint32_t>(gid - t * d_model);
+	float acc = 0.0f;
+	for (uint32_t k = 0u; k < top_k; k++)
+		acc += slot_out[(t * top_k + k) * d_model + i];
+	out[gid] = acc;
+}
+
+/*
+ * moe_scale_rows: rows[r, i] *= weights[r] for r < active_rows, where active_rows is
+ * (expert_offsets != nullptr) ? expert_offsets[n_local] : n_rows.
+ *   Grid: (ceil(n_rows * row_dim / 256), 1, 1), Block: (256, 1, 1).
+ */
+extern "C" __global__ __launch_bounds__(256) void moe_scale_rows(float          *rows,
+								  const float    *weights,
+								  const uint32_t *expert_offsets,
+								  uint32_t        n_local,
+								  uint32_t        n_rows,
+								  uint32_t        row_dim)
+{
+	const uint64_t gid = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	const uint32_t active_rows = (expert_offsets != nullptr) ? expert_offsets[n_local] : n_rows;
+	const uint64_t total = static_cast<uint64_t>(active_rows) * static_cast<uint64_t>(row_dim);
+	if (gid >= total)
+		return;
+	const uint32_t r = static_cast<uint32_t>(gid / row_dim);
+	rows[gid] *= weights[r];
 }
 
 /*

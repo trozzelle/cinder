@@ -177,6 +177,11 @@ struct mock_hip_state {
 	int launch_split_qkv;
 	int launch_gpt_oss_swiglu;
 	int launch_gpt_oss_swiglu_fused;
+	int launch_q_temp_scale;
+	int launch_q_temp_scale_ind;
+	int launch_moe_scale_x_slots;
+	int launch_moe_sum_slots;
+	int launch_moe_scale_rows;
 };
 
 struct mock_hip_state *mock_hip_get_state(void);
