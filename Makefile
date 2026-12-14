@@ -476,6 +476,10 @@ $(ASAN_DIR)/test_engine_gemma: $(ASAN_OBJ_DIR)/test_cpp_test_engine_gemma.o $(AS
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_gemma.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 
+$(ASAN_DIR)/test_engine_phi4: $(ASAN_OBJ_DIR)/test_cpp_test_engine_phi4.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_phi4.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_engine_glm5: $(ASAN_OBJ_DIR)/test_cpp_test_engine_glm5.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) | check-macrdna-sdk
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_glm5.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(MACRDNA_METAL_LDFLAGS) -framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
@@ -706,6 +710,7 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_vision_hip \
 	$(ASAN_DIR)/test_engine_vision_server \
 	$(ASAN_DIR)/test_engine_gemma \
+	$(ASAN_DIR)/test_engine_phi4 \
 	$(ASAN_DIR)/test_engine_glm5 \
 	$(ASAN_DIR)/test_engine_inkling2 \
 	$(ASAN_DIR)/test_engine_moe_grouping \
@@ -786,6 +791,7 @@ run-asan-cpu-tests: $(ASAN_CPU_TEST_BINS)
 	./$(ASAN_DIR)/test_engine_vision_cpu
 	./$(ASAN_DIR)/test_engine_vision_server
 	./$(ASAN_DIR)/test_engine_gemma
+	./$(ASAN_DIR)/test_engine_phi4
 	./$(ASAN_DIR)/test_engine_glm5
 	./$(ASAN_DIR)/test_engine_inkling2
 	./$(ASAN_DIR)/test_engine_moe_grouping
@@ -969,6 +975,8 @@ test-engine-vision-hip: build/test_engine_vision_hip build/engine/r9700_ops.hsac
 	CINDER_HSACO=$(abspath build/engine/r9700_ops.hsaco) ./build/test_engine_vision_hip
 test-engine-gemma: build/test_engine_gemma
 	./build/test_engine_gemma
+test-engine-phi4: build/test_engine_phi4
+	./build/test_engine_phi4
 test-engine-glm5: build/test_engine_glm5
 	./build/test_engine_glm5
 test-engine-inkling2: build/test_engine_inkling2
@@ -1457,6 +1465,13 @@ build/test_engine_swa_rope: tests/test_engine_swa_rope.cpp $(ENGINE_CORE_OBJS) $
 build/test_engine_gemma: tests/test_engine_gemma.cpp $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_gemma.cpp $(ENGINE_CORE_OBJS) \
+		$(MACRDNA_METAL_LDFLAGS) \
+		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_phi4: tests/test_engine_phi4.cpp $(ENGINE_CORE_OBJS) $(ENGINE_METALLIB) | check-macrdna-sdk
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_phi4.cpp $(ENGINE_CORE_OBJS) \
 		$(MACRDNA_METAL_LDFLAGS) \
 		-framework Metal -framework Foundation $(ENGINE_IMAGE_LDFLAGS) -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"

@@ -903,7 +903,7 @@ int Tokenizer::load_from_gguf(const GgufFile &gguf, std::string *err)
 		eos_ids_.insert(static_cast<int32_t>(tmp));
 
 	const char *extra_eos[] = {
-		"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "<end_of_turn>",
+		"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "<end_of_turn>", "<|end|>",
 	};
 	for (const char *tok : extra_eos) {
 		auto it = token_to_id_.find(tok);
@@ -1721,6 +1721,18 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 		out += "<end_of_turn>\n<start_of_turn>model\n";
 		return out;
 	}
+	case ArchKind::Phi3: {
+		std::string out;
+		if (!system_prompt.empty()) {
+			out += "<|system|>\n";
+			out += system_prompt;
+			out += "<|end|>\n";
+		}
+		out += "<|user|>\n";
+		out += user_prompt;
+		out += "<|end|>\n<|assistant|>\n";
+		return out;
+	}
 	}
 	return user_prompt;
 }
@@ -2136,7 +2148,7 @@ int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
 
 	/* Standard stop tokens */
 	const char *kCommonEos[] = {
-		"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "<end_of_turn>",
+		"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "<end_of_turn>", "<|end|>",
 	};
 	for (const char *s : kCommonEos)
 		register_eos_by_str(s);
@@ -2194,6 +2206,7 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 	case ArchKind::Bert:
 	case ArchKind::ModernBert:
 	case ArchKind::Gemma3:
+	case ArchKind::Phi3:
 		return ToolCallFormat::None;
 	}
 	return ToolCallFormat::None;
@@ -2800,6 +2813,7 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 	const bool is_qwen_thinking_arch = (arch == ArchKind::Qwen3 || arch == ArchKind::Qwen35 ||
 					    arch == ArchKind::Qwen35Moe || arch == ArchKind::Qwen4Exp);
 	const bool is_llama3 = (arch == ArchKind::Llama && has_llama3_chat_tokens());
+	const bool is_phi3 = (arch == ArchKind::Phi3);
 	const ToolCallFormat fmt = tool_call_format_for(arch, is_llama3);
 	const bool has_tools = tools && tools->is_array() && !tools->as_array().empty() &&
 			       fmt != ToolCallFormat::None;
@@ -2855,6 +2869,10 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 			lit("<|end_header_id|>\n\n");
 			emit_content(m);
 			lit("<|eot_id|>");
+		} else if (is_phi3) {
+			lit("<|" + role + "|>\n");
+			emit_content(m);
+			lit("<|end|>\n");
 		} else if (!m.parts.empty()) {
 			if (!m.role.empty())
 				usr(m.role + ": ");
@@ -3015,6 +3033,8 @@ std::vector<ChatSegment> Tokenizer::render_messages_builtin(ArchKind arch,
 				lit("<think>\n\n</think>\n\n");
 		} else if (is_llama3) {
 			lit("<|start_header_id|>assistant<|end_header_id|>\n\n");
+		} else if (is_phi3) {
+			lit("<|assistant|>\n");
 		}
 	}
 	return out;

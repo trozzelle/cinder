@@ -766,6 +766,8 @@ const char *fit_arch_name(ArchKind a)
 		return "modernbert";
 	case ArchKind::Gemma3:
 		return "gemma3";
+	case ArchKind::Phi3:
+		return "phi3";
 	}
 	return "unknown";
 }
