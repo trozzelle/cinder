@@ -26,8 +26,9 @@ cinder models rm owner/model-mlx
 # Attach to an existing OpenAI-compatible server with schema/tool options or stats
 cinder chat --url http://127.0.0.1:18080 --prompt "Explain Thunderbolt 5." --stats
 cinder chat --url http://127.0.0.1:18080 --json-schema schema.json --tools tools.json --tool-choice auto
-# Attach images or PDFs to a vision-capable model (repeatable; or use `/image <path>` interactively)
+# Attach images, PDFs, or videos to a vision-capable model (repeatable; or use `/image` / `/video` interactively)
 cinder chat owner/vision-model --image photo.png --prompt "What is in this picture?"
+cinder chat owner/vision-model --video clip.mp4 --prompt "What happens in this video?"
 ```
 
 ## Single-Shot Inference & Kernel Tuning (`infer`)
@@ -55,6 +56,8 @@ cinder infer /path/to/Qwen4-35B-A3B --mode speculative --draft-mode dflash2 \
 # Multimodal single-shot inference (Safetensors/FITQ vision checkpoint or GGUF with --mmproj)
 cinder infer /path/to/vision-model.gguf --mmproj /path/to/mmproj.gguf \
   --image photo.png --prompt "Describe this image." --max-tokens 128
+cinder infer /path/to/qwen3vl-model --video clip.mp4 --video-fps 1.0 --max-video-frames 16 \
+  --prompt "Describe this clip." --max-tokens 128
 ```
 
 ### Supported Model Architectures & Formats
