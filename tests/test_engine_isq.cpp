@@ -816,6 +816,245 @@ void test_moe_3d_isq_and_auto_fit_ladder()
 	std::printf("[PASS] isq_moe_3d_and_auto_fit_ladder\n");
 }
 
+void test_round1_regressions()
+{
+	/* 1. Eligibility: blk.0.attn_gate.weight included; multi-plane companion-scaled float excluded. */
+	{
+		IsqOptions q8{};
+		q8.scheme = IsqScheme::Q8_0;
+		TensorView gate{};
+		gate.name = "blk.0.attn_gate.weight";
+		gate.format = WeightFormat::GgmlBlock;
+		gate.type = GgmlType::BF16;
+		gate.ndims = 2u;
+		gate.dims[0] = 64u;
+		gate.dims[1] = 32u;
+		CHECK(isq_tensor_eligible(gate.name, gate, q8),
+		      "blk.0.attn_gate.weight must be eligible for ISQ");
+
+		TensorView scaled = gate;
+		scaled.name = "blk.0.attn_q.weight";
+		scaled.bundle.n_planes = 2u;
+		scaled.bundle.format_flags = kGgmlFlagHasGlobalScale;
+		CHECK(!isq_tensor_eligible(scaled.name, scaled, q8),
+		      "companion-scaled multi-plane GgmlBlock float tensor must be excluded");
+	}
+
+	/* 2. Extreme FP32/BF16 magnitudes (> 65504), NaN/Inf, and FLT_TRUE_MIN subnormals across all 6 quantizers. */
+	{
+		const uint32_t K = 64u;
+		std::vector<float> extreme(K, 0.0f);
+		extreme[0] = 1.0e10f;
+		extreme[1] = -1.0e10f;
+		extreme[2] = std::numeric_limits<float>::quiet_NaN();
+		extreme[3] = std::numeric_limits<float>::infinity();
+		extreme[4] = -std::numeric_limits<float>::infinity();
+		extreme[32] = 2.0f * std::numeric_limits<float>::denorm_min();
+		extreme[33] = -std::numeric_limits<float>::denorm_min();
+
+		std::vector<float> out(K, 0.0f);
+		auto check_all_finite = [&](const char *tag) {
+			for (float v : out) {
+				if (!std::isfinite(v)) {
+					std::fprintf(stderr,
+					             "FAIL [%s]: non-finite dequantized output\n",
+					             tag);
+					g_fails++;
+					return;
+				}
+			}
+		};
+
+		/* Q8_0 */
+		std::vector<uint8_t> q8_buf((K / 32u) * 34u);
+		isq_quantize_row_q8_0(extreme.data(), K, q8_buf.data());
+		dequantize_row(GgmlType::Q8_0, q8_buf.data(), K, out.data());
+		check_all_finite("q8_0 extreme");
+
+		/* Q4_0 */
+		std::vector<uint8_t> q4_buf((K / 32u) * 18u);
+		isq_quantize_row_q4_0(extreme.data(), K, q4_buf.data());
+		dequantize_row(GgmlType::Q4_0, q4_buf.data(), K, out.data());
+		check_all_finite("q4_0 extreme");
+
+		/* FP8 */
+		std::vector<uint8_t> fp8_w(K);
+		float fp8_s = 0.0f;
+		isq_quantize_row_fp8(extreme.data(), K, fp8_w.data(), &fp8_s);
+		CHECK(std::isfinite(fp8_s) && fp8_s > 0.0f, "fp8 extreme scale finite");
+		for (uint32_t k = 0u; k < K; k++)
+			out[k] = fp8_e4m3fn_to_f32(fp8_w[k]) * fp8_s;
+		check_all_finite("fp8 extreme");
+
+		/* MLX8 */
+		std::vector<uint8_t> m8_w(K), m8_s(2u), m8_b(2u);
+		isq_quantize_row_mlx8(extreme.data(), K, m8_w.data(), m8_s.data(), m8_b.data());
+		const float s8 = f16_to_f32(static_cast<uint16_t>(m8_s[0] | (m8_s[1] << 8)));
+		const float b8 = f16_to_f32(static_cast<uint16_t>(m8_b[0] | (m8_b[1] << 8)));
+		CHECK(std::isfinite(s8) && std::isfinite(b8), "mlx8 extreme scale/bias finite");
+		for (uint32_t k = 0u; k < K; k++)
+			out[k] = static_cast<float>(m8_w[k]) * s8 + b8;
+		check_all_finite("mlx8 extreme");
+
+		/* MLX4 */
+		std::vector<uint8_t> m4_w(K / 2u), m4_s(2u), m4_b(2u);
+		isq_quantize_row_mlx4(extreme.data(), K, m4_w.data(), m4_s.data(), m4_b.data());
+		const float s4 = f16_to_f32(static_cast<uint16_t>(m4_s[0] | (m4_s[1] << 8)));
+		const float b4 = f16_to_f32(static_cast<uint16_t>(m4_b[0] | (m4_b[1] << 8)));
+		CHECK(std::isfinite(s4) && std::isfinite(b4), "mlx4 extreme scale/bias finite");
+		for (uint32_t k = 0u; k < K; k++) {
+			const uint8_t nib = (k & 1u) ? (m4_w[k >> 1] >> 4) : (m4_w[k >> 1] & 0x0Fu);
+			out[k] = static_cast<float>(nib) * s4 + b4;
+		}
+		check_all_finite("mlx4 extreme");
+
+		/* MXFP4 (exercises 2 * FLT_TRUE_MIN subnormal in block 1 -> zero UB under UBSan) */
+		std::vector<uint8_t> mx_w(K / 2u), mx_s(K / 32u);
+		isq_quantize_row_mxfp4(extreme.data(), K, mx_w.data(), mx_s.data());
+		CHECK(mx_s[0] <= 254u && mx_s[1] <= 254u, "mxfp4 extreme/subnormal e8m0 finite");
+	}
+
+	/* 3. Metadata empty-fingerprint semantics, pointer-stable __cinder_isq__ tag, and alias forwarding. */
+	{
+		class FakeAliasedStore final : public ModelStore
+		{
+		public:
+			FakeAliasedStore(bool metadata_mode) : metadata_(metadata_mode)
+			{
+				q_tv_.name = "blk.0.attn_q.weight";
+				q_tv_.format = WeightFormat::GgmlBlock;
+				q_tv_.type = GgmlType::F32;
+				q_tv_.ndims = 2u;
+				q_tv_.dims[0] = 64u;
+				q_tv_.dims[1] = 4u;
+				q_tv_.nbytes = 64u * 4u * 4u;
+				q_tv_.bundle.format = WeightFormat::GgmlBlock;
+				q_tv_.bundle.n_planes = 1u;
+				q_tv_.bundle.planes[0].nbytes = q_tv_.nbytes;
+
+				vis_raw_.name = "v.patch_embd.weight";
+				vis_raw_.format = WeightFormat::GgmlBlock;
+				vis_raw_.type = GgmlType::F32;
+				vis_raw_.ndims = 2u;
+				vis_raw_.dims[0] = 8u;
+				vis_raw_.dims[1] = 4u;
+				vis_raw_.nbytes = 8u * 4u * 4u;
+				vis_raw_.bundle.format = WeightFormat::GgmlBlock;
+				vis_raw_.bundle.n_planes = 1u;
+				vis_raw_.bundle.planes[0].nbytes = vis_raw_.nbytes;
+
+				vis_bytes_.assign(vis_raw_.nbytes, 0x3Fu);
+			}
+			bool is_open() const override
+			{
+				return true;
+			}
+			size_t file_size() const override
+			{
+				return q_tv_.nbytes + vis_raw_.nbytes;
+			}
+			size_t shard_count() const override
+			{
+				return 1u;
+			}
+			const TensorView *find_tensor(const std::string &name) const override
+			{
+				if (name == q_tv_.name)
+					return &q_tv_;
+				if (name == vis_raw_.name || name == "vision.patch_embed.weight")
+					return &vis_raw_;
+				return nullptr;
+			}
+			void for_each_tensor(
+				const std::function<void(const std::string &, const TensorView &)>
+					&fn) const override
+			{
+				fn(q_tv_.name, q_tv_);
+				fn(vis_raw_.name, vis_raw_);
+			}
+			void for_each_fingerprint_source(
+				const std::function<void(const std::string &, const uint8_t *,
+			                                 size_t)> &fn) const override
+			{
+				if (!metadata_)
+					fn(vis_raw_.name, vis_bytes_.data(), vis_bytes_.size());
+			}
+			int parse_model_config(ModelConfig &, std::string *) const override
+			{
+				return 0;
+			}
+			bool has_vision_weights() const override
+			{
+				return true;
+			}
+			int load_tokenizer(Tokenizer &, std::string *) const override
+			{
+				return -ENOTSUP;
+			}
+			int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &,
+			                       const uint8_t **out_ptr, size_t *out_nbytes,
+			                       std::string *) const override
+			{
+				if (tv.name == vis_raw_.name) {
+					*out_ptr = vis_bytes_.data();
+					*out_nbytes = vis_bytes_.size();
+					return 0;
+				}
+				return -ENOENT;
+			}
+
+		private:
+			bool metadata_ = false;
+			TensorView q_tv_{};
+			TensorView vis_raw_{};
+			std::vector<uint8_t> vis_bytes_;
+		};
+
+		IsqOptions q8{};
+		q8.scheme = IsqScheme::Q8_0;
+
+		/* Metadata mode must emit ZERO fingerprint sources even when quantized_count > 0. */
+		auto meta_isq = wrap_model_store_isq(std::make_unique<FakeAliasedStore>(true), q8);
+		size_t meta_fp_count = 0u;
+		meta_isq->for_each_fingerprint_source(
+			[&](const std::string &, const uint8_t *, size_t) { meta_fp_count++; });
+		CHECK(meta_fp_count == 0u,
+		      "IsqModelStore over Metadata store must emit zero fingerprint sources");
+
+		/* Normal mode must emit pointer-stable __cinder_isq__ AND resolve vision aliases. */
+		auto live_isq = wrap_model_store_isq(std::make_unique<FakeAliasedStore>(false), q8);
+		const uint8_t *tag_ptr_1 = nullptr;
+		const uint8_t *tag_ptr_2 = nullptr;
+		size_t tag_len = 0u;
+		live_isq->for_each_fingerprint_source(
+			[&](const std::string &name, const uint8_t *p, size_t n) {
+				if (name == "__cinder_isq__") {
+					tag_ptr_1 = p;
+					tag_len = n;
+				}
+			});
+		live_isq->for_each_fingerprint_source(
+			[&](const std::string &name, const uint8_t *p, size_t) {
+				if (name == "__cinder_isq__")
+					tag_ptr_2 = p;
+			});
+		CHECK(tag_ptr_1 != nullptr && tag_ptr_1 == tag_ptr_2 && tag_len == 4u &&
+		              tag_ptr_1[0] == static_cast<uint8_t>(IsqScheme::Q8_0),
+		      "__cinder_isq__ fingerprint tag must be pointer-stable and persistent");
+
+		const TensorView *vis = live_isq->find_tensor("vision.patch_embed.weight");
+		CHECK(vis != nullptr && vis->name == "v.patch_embd.weight",
+		      "IsqModelStore::find_tensor must forward vision aliases through inner_");
+		std::vector<uint8_t> sc;
+		const uint8_t *vp = nullptr;
+		size_t vn = 0u;
+		CHECK(live_isq->materialize_tensor(*vis, sc, &vp, &vn) == 0 && vn == vis->nbytes,
+		      "aliased vision tensor must materialize cleanly");
+	}
+
+	std::printf("[PASS] isq_round1_regressions\n");
+}
+
 } /* namespace */
 
 int main()
@@ -824,6 +1063,7 @@ int main()
 	test_row_quantizers_accuracy_and_edge_cases();
 	test_store_metadata_fingerprints_and_cpu_e2e();
 	test_moe_3d_isq_and_auto_fit_ladder();
+	test_round1_regressions();
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_isq: %d FAILURES\n", g_fails);

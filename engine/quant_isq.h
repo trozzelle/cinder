@@ -163,6 +163,7 @@ private:
 	size_t quantized_count_ = 0u;
 	uint64_t orig_weight_bytes_ = 0u;
 	uint64_t quant_weight_bytes_ = 0u;
+	uint8_t fp_tag_[4] = {}; /* Persistent pointer-stable fingerprint source payload */
 
 	int quantize_entry(const Entry &e, std::vector<std::vector<uint8_t>> &plane_scratch,
 	                   WeightBundle &out, std::string *err) const;

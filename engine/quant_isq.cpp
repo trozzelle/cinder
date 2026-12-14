@@ -60,16 +60,14 @@ bool is_quantizable_blk_projection(const std::string &sub)
 	static constexpr const char *kAllowed[] = {
 		"attn_q.weight",         "attn_k.weight",
 		"attn_v.weight",         "attn_qkv.weight",
-		"attn_output.weight",    "attn_q_a.weight",
-		"attn_q_b.weight",       "attn_kv_a_mqa.weight",
-		"attn_kv_b.weight",      "attn_qkvz.weight",
-		"ssm_in.weight",         "ssm_out.weight",
+		"attn_gate.weight",      "attn_output.weight",
+		"attn_q_a.weight",       "attn_q_b.weight",
+		"attn_kv_a_mqa.weight",  "attn_kv_b.weight",
+		"attn_qkvz.weight",      "ssm_out.weight",
 		"ssm_alpha.weight",      "ssm_beta.weight",
-		"ssm_ba.weight",         "kda_q.weight",
-		"kda_k.weight",          "kda_v.weight",
-		"kda_f_a.weight",        "kda_f_b.weight",
-		"kda_g_a.weight",        "kda_g_b.weight",
-		"kda_b.weight",          "kda_o.weight",
+		"ssm_ba.weight",         "kda_f_a.weight",
+		"kda_f_b.weight",        "kda_g_a.weight",
+		"kda_g_b.weight",        "kda_b.weight",
 		"ffn_gate.weight",       "ffn_up.weight",
 		"ffn_down.weight",       "ffn_gate_up.weight",
 		"ffn_gate_shexp.weight", "ffn_up_shexp.weight",
@@ -184,7 +182,13 @@ public:
 	const TensorView *find_tensor(const std::string &name) const override
 	{
 		auto it = index_.find(name);
-		return it == index_.end() ? nullptr : &views_[it->second];
+		if (it != index_.end())
+			return &views_[it->second];
+		const TensorView *aliased = raw_.find_tensor(name);
+		if (!aliased)
+			return nullptr;
+		auto it2 = index_.find(aliased->name);
+		return it2 != index_.end() ? &views_[it2->second] : aliased;
 	}
 	void for_each_tensor(const std::function<void(const std::string &, const TensorView &)> &fn)
 		const override
@@ -332,6 +336,9 @@ bool isq_tensor_eligible(const std::string &canon_name, const TensorView &tv,
 	if (opts.scheme == IsqScheme::None)
 		return false;
 	if (tv.format != WeightFormat::GgmlBlock || !is_unquantized_float_type(tv.type))
+		return false;
+	/* Exclude companion-scaled multi-plane GgmlBlock float tensors (e.g. kGgmlFlagHasGlobalScale). */
+	if (tv.bundle.n_planes > 1u || tv.bundle.format_flags != 0u)
 		return false;
 	if (tv.ndims != 2u && tv.ndims != 3u)
 		return false;
@@ -584,6 +591,8 @@ int isq_transform_tensor_view(const std::string &canon_name, const TensorView &s
 	return 0;
 }
 
+static constexpr float kFp16MaxFinite = 65504.0f;
+
 void isq_quantize_row_q8_0(const float *src, uint32_t K, uint8_t *dst_blk)
 {
 	const uint32_t nb = K / 32u;
@@ -592,18 +601,23 @@ void isq_quantize_row_q8_0(const float *src, uint32_t K, uint8_t *dst_blk)
 		uint8_t *blk = dst_blk + static_cast<size_t>(b) * 34u;
 		float amax = 0.0f;
 		for (uint32_t i = 0u; i < 32u; i++) {
+			if (!std::isfinite(x[i]))
+				continue;
 			const float a = std::fabs(x[i]);
 			if (a > amax)
 				amax = a;
 		}
-		const uint16_t d16 = f32_to_f16(amax / 127.0f);
+		const float d_clamped = std::clamp(amax / 127.0f, 0.0f, kFp16MaxFinite);
+		const uint16_t d16 = f32_to_f16(d_clamped);
 		const float d_eff = f16_to_f32(d16);
-		const float inv = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
+		const float inv = (d_eff > 0.0f && std::isfinite(d_eff)) ? (1.0f / d_eff) : 0.0f;
 		write_u16_le(blk, d16);
 		auto *qs = reinterpret_cast<int8_t *>(blk + 2u);
 		for (uint32_t i = 0u; i < 32u; i++) {
-			const int q = static_cast<int>(std::lrintf(x[i] * inv));
-			qs[i] = static_cast<int8_t>(std::clamp(q, -127, 127));
+			const float s = std::isfinite(x[i])
+			                        ? std::clamp(x[i] * inv, -127.0f, 127.0f)
+			                        : 0.0f;
+			qs[i] = static_cast<int8_t>(std::lrintf(s));
 		}
 	}
 }
@@ -617,22 +631,29 @@ void isq_quantize_row_q4_0(const float *src, uint32_t K, uint8_t *dst_blk)
 		float amax = 0.0f;
 		float maxv = 0.0f;
 		for (uint32_t i = 0u; i < 32u; i++) {
+			if (!std::isfinite(x[i]))
+				continue;
 			const float a = std::fabs(x[i]);
 			if (a > amax) {
 				amax = a;
 				maxv = x[i];
 			}
 		}
-		const uint16_t d16 = f32_to_f16(maxv / -8.0f);
+		const float d_clamped = std::clamp(maxv / -8.0f, -kFp16MaxFinite, kFp16MaxFinite);
+		const uint16_t d16 = f32_to_f16(d_clamped);
 		const float d_eff = f16_to_f32(d16);
-		const float inv = (d_eff != 0.0f) ? (1.0f / d_eff) : 0.0f;
+		const float inv = (d_eff != 0.0f && std::isfinite(d_eff)) ? (1.0f / d_eff) : 0.0f;
 		write_u16_le(blk, d16);
 		uint8_t *qs = blk + 2u;
 		for (uint32_t l = 0u; l < 16u; l++) {
-			const int q0 =
-				std::clamp(static_cast<int>(std::floor(x[l] * inv + 8.5f)), 0, 15);
-			const int q1 = std::clamp(
-				static_cast<int>(std::floor(x[l + 16u] * inv + 8.5f)), 0, 15);
+			const float s0 = std::isfinite(x[l])
+			                         ? std::clamp(x[l] * inv + 8.5f, 0.0f, 15.0f)
+			                         : 8.0f;
+			const float s1 = std::isfinite(x[l + 16u])
+			                         ? std::clamp(x[l + 16u] * inv + 8.5f, 0.0f, 15.0f)
+			                         : 8.0f;
+			const int q0 = static_cast<int>(std::floor(s0));
+			const int q1 = static_cast<int>(std::floor(s1));
 			qs[l] = static_cast<uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
 		}
 	}
@@ -663,30 +684,45 @@ void isq_quantize_row_mlx8(const float *src, uint32_t K, uint8_t *dst_words,
 	const uint32_t ng = K / kMlxIsqGroupSize;
 	for (uint32_t g = 0u; g < ng; g++) {
 		const float *x = src + static_cast<size_t>(g) * kMlxIsqGroupSize;
-		float lo = x[0];
-		float hi = x[0];
-		for (uint32_t j = 1u; j < kMlxIsqGroupSize; j++) {
-			if (x[j] < lo)
-				lo = x[j];
-			if (x[j] > hi)
-				hi = x[j];
+		float lo = 0.0f;
+		float hi = 0.0f;
+		bool has_finite = false;
+		for (uint32_t j = 0u; j < kMlxIsqGroupSize; j++) {
+			if (!std::isfinite(x[j]))
+				continue;
+			if (!has_finite) {
+				lo = hi = x[j];
+				has_finite = true;
+			} else {
+				if (x[j] < lo)
+					lo = x[j];
+				if (x[j] > hi)
+					hi = x[j];
+			}
 		}
-		const uint16_t b16 = f32_to_f16(lo);
+		const uint16_t b16 = f32_to_f16(std::clamp(lo, -kFp16MaxFinite, kFp16MaxFinite));
 		const float b_eff = f16_to_f32(b16);
-		const float span = std::max(hi - b_eff, 0.0f);
-		const uint16_t s16 = f32_to_f16(span / 255.0f);
+		const double span =
+			std::max(static_cast<double>(hi) - static_cast<double>(b_eff), 0.0);
+		const float s_clamped = static_cast<float>(
+			std::clamp(span / 255.0, 0.0, static_cast<double>(kFp16MaxFinite)));
+		const uint16_t s16 = f32_to_f16(s_clamped);
 		const float s_eff = f16_to_f32(s16);
-		const float inv = (s_eff > 0.0f) ? (1.0f / s_eff) : 0.0f;
+		const double inv = (s_eff > 0.0f && std::isfinite(s_eff))
+		                           ? (1.0 / static_cast<double>(s_eff))
+		                           : 0.0;
 
 		write_u16_le(dst_scales_f16 + static_cast<size_t>(g) * 2u, s16);
 		write_u16_le(dst_biases_f16 + static_cast<size_t>(g) * 2u, b16);
 
 		uint8_t *wg = dst_words + static_cast<size_t>(g) * kMlxIsqGroupSize;
 		for (uint32_t j = 0u; j < kMlxIsqGroupSize; j++) {
-			const int q = (inv > 0.0f)
-			                      ? static_cast<int>(std::lrintf((x[j] - b_eff) * inv))
-			                      : 0;
-			wg[j] = static_cast<uint8_t>(std::clamp(q, 0, 255));
+			const double v = std::isfinite(x[j]) ? static_cast<double>(x[j]) : 0.0;
+			const double s =
+				(inv > 0.0) ? std::clamp((v - static_cast<double>(b_eff)) * inv,
+			                                 0.0, 255.0)
+					    : 0.0;
+			wg[j] = static_cast<uint8_t>(std::lrint(s));
 		}
 	}
 }
@@ -697,20 +733,33 @@ void isq_quantize_row_mlx4(const float *src, uint32_t K, uint8_t *dst_words,
 	const uint32_t ng = K / kMlxIsqGroupSize;
 	for (uint32_t g = 0u; g < ng; g++) {
 		const float *x = src + static_cast<size_t>(g) * kMlxIsqGroupSize;
-		float lo = x[0];
-		float hi = x[0];
-		for (uint32_t j = 1u; j < kMlxIsqGroupSize; j++) {
-			if (x[j] < lo)
-				lo = x[j];
-			if (x[j] > hi)
-				hi = x[j];
+		float lo = 0.0f;
+		float hi = 0.0f;
+		bool has_finite = false;
+		for (uint32_t j = 0u; j < kMlxIsqGroupSize; j++) {
+			if (!std::isfinite(x[j]))
+				continue;
+			if (!has_finite) {
+				lo = hi = x[j];
+				has_finite = true;
+			} else {
+				if (x[j] < lo)
+					lo = x[j];
+				if (x[j] > hi)
+					hi = x[j];
+			}
 		}
-		const uint16_t b16 = f32_to_f16(lo);
+		const uint16_t b16 = f32_to_f16(std::clamp(lo, -kFp16MaxFinite, kFp16MaxFinite));
 		const float b_eff = f16_to_f32(b16);
-		const float span = std::max(hi - b_eff, 0.0f);
-		const uint16_t s16 = f32_to_f16(span / 15.0f);
+		const double span =
+			std::max(static_cast<double>(hi) - static_cast<double>(b_eff), 0.0);
+		const float s_clamped = static_cast<float>(
+			std::clamp(span / 15.0, 0.0, static_cast<double>(kFp16MaxFinite)));
+		const uint16_t s16 = f32_to_f16(s_clamped);
 		const float s_eff = f16_to_f32(s16);
-		const float inv = (s_eff > 0.0f) ? (1.0f / s_eff) : 0.0f;
+		const double inv = (s_eff > 0.0f && std::isfinite(s_eff))
+		                           ? (1.0 / static_cast<double>(s_eff))
+		                           : 0.0;
 
 		write_u16_le(dst_scales_f16 + static_cast<size_t>(g) * 2u, s16);
 		write_u16_le(dst_biases_f16 + static_cast<size_t>(g) * 2u, b16);
@@ -718,15 +767,20 @@ void isq_quantize_row_mlx4(const float *src, uint32_t K, uint8_t *dst_words,
 		/* 64 x 4-bit = 32 bytes = 8 little-endian uint32_t words (2 nibbles/byte). */
 		uint8_t *wg = dst_words + static_cast<size_t>(g) * (kMlxIsqGroupSize / 2u);
 		for (uint32_t j = 0u; j < kMlxIsqGroupSize; j += 2u) {
-			const int q0 = (inv > 0.0f)
-			                       ? static_cast<int>(std::lrintf((x[j] - b_eff) * inv))
-			                       : 0;
-			const int q1 =
-				(inv > 0.0f)
-					? static_cast<int>(std::lrintf((x[j + 1u] - b_eff) * inv))
-					: 0;
-			wg[j >> 1] = static_cast<uint8_t>((std::clamp(q0, 0, 15) & 0x0F) |
-			                                  ((std::clamp(q1, 0, 15) & 0x0F) << 4));
+			const double v0 = std::isfinite(x[j]) ? static_cast<double>(x[j]) : 0.0;
+			const double v1 =
+				std::isfinite(x[j + 1u]) ? static_cast<double>(x[j + 1u]) : 0.0;
+			const double s0 =
+				(inv > 0.0) ? std::clamp((v0 - static_cast<double>(b_eff)) * inv,
+			                                 0.0, 15.0)
+					    : 0.0;
+			const double s1 =
+				(inv > 0.0) ? std::clamp((v1 - static_cast<double>(b_eff)) * inv,
+			                                 0.0, 15.0)
+					    : 0.0;
+			const int q0 = static_cast<int>(std::lrint(s0));
+			const int q1 = static_cast<int>(std::lrint(s1));
+			wg[j >> 1] = static_cast<uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
 		}
 	}
 }
@@ -744,9 +798,10 @@ void isq_quantize_row_mxfp4(const float *src, uint32_t K, uint8_t *dst_nibbles, 
 		}
 		uint8_t e8m0 = 127u; /* 2^0 = 1.0f for all-zero blocks */
 		if (amax > 0.0f) {
-			/* Choose smallest power-of-two scale >= amax / 6.0f, clamped to [0, 254] (never 0xFF NaN). */
-			const int exp_unbiased =
-				static_cast<int>(std::ceil(std::log2(amax / 6.0f)));
+			/* Choose smallest power-of-two scale >= amax / 6.0 (in double to prevent subnormal underflow),
+			 * clamped to [0, 254] (never 0xFF NaN). */
+			const int exp_unbiased = static_cast<int>(
+				std::ceil(std::log2(static_cast<double>(amax) / 6.0)));
 			e8m0 = static_cast<uint8_t>(std::clamp(exp_unbiased + 127, 0, 254));
 		}
 		dst_e8m0[b] = e8m0;
@@ -768,6 +823,10 @@ IsqModelStore::IsqModelStore(std::unique_ptr<ModelStore> inner, const IsqOptions
     : inner_(std::move(inner)), opts_(opts)
 {
 	opts_.is_auto = false; /* IsqModelStore always executes a concrete IsqScheme */
+	fp_tag_[0] = static_cast<uint8_t>(opts_.scheme);
+	fp_tag_[1] = static_cast<uint8_t>(opts_.quantize_embed ? 1u : 0u);
+	fp_tag_[2] = static_cast<uint8_t>(opts_.quantize_output ? 1u : 0u);
+	fp_tag_[3] = 1u; /* ISQ format version */
 	if (!inner_)
 		return;
 	inner_->for_each_tensor([&](const std::string &name, const TensorView &tv) {
@@ -790,7 +849,15 @@ IsqModelStore::IsqModelStore(std::unique_ptr<ModelStore> inner, const IsqOptions
 const TensorView *IsqModelStore::find_tensor(const std::string &name) const
 {
 	auto it = index_.find(name);
-	return it == index_.end() ? nullptr : &entries_[it->second].view;
+	if (it != index_.end())
+		return &entries_[it->second].view;
+	if (!inner_)
+		return nullptr;
+	const TensorView *aliased = inner_->find_tensor(name);
+	if (!aliased)
+		return nullptr;
+	auto it2 = index_.find(aliased->name);
+	return it2 != index_.end() ? &entries_[it2->second].view : aliased;
 }
 
 void IsqModelStore::for_each_tensor(
@@ -807,16 +874,17 @@ void IsqModelStore::for_each_fingerprint_source(
 {
 	if (!inner_ || !fn)
 		return;
-	inner_->for_each_fingerprint_source(fn);
-	if (quantized_count_ > 0u && opts_.scheme != IsqScheme::None) {
-		/* Domain-separate ISQ runs in .cpx prefix-cache namespaces without re-quantizing weights. */
-		const uint8_t tag[4] = {
-			static_cast<uint8_t>(opts_.scheme),
-			static_cast<uint8_t>(opts_.quantize_embed ? 1u : 0u),
-			static_cast<uint8_t>(opts_.quantize_output ? 1u : 0u),
-			1u, /* ISQ format version */
-		};
-		fn("__cinder_isq__", tag, sizeof(tag));
+	bool saw_inner = false;
+	inner_->for_each_fingerprint_source(
+		[&](const std::string &name, const uint8_t *data, size_t nbytes) {
+			if (nbytes > 0u)
+				saw_inner = true;
+			fn(name, data, nbytes);
+		});
+	if (saw_inner && quantized_count_ > 0u && opts_.scheme != IsqScheme::None) {
+		/* Domain-separate ISQ runs in .cpx prefix-cache namespaces using member-backed
+		 * pointer-stable storage; stay silent when wrapping a Metadata-mode store. */
+		fn("__cinder_isq__", fp_tag_, sizeof(fp_tag_));
 	}
 }
 
@@ -1010,8 +1078,16 @@ int IsqModelStore::materialize_tensor(const TensorView &tv, std::vector<uint8_t>
 
 	auto it = index_.find(tv.name);
 	if (it == index_.end()) {
-		set_err(err, "tensor not found in IsqModelStore: " + tv.name);
-		return -ENOENT;
+		if (const TensorView *aliased = inner_->find_tensor(tv.name)) {
+			auto it2 = index_.find(aliased->name);
+			if (it2 == index_.end())
+				return inner_->materialize_tensor(*aliased, scratch, out_ptr,
+				                                  out_nbytes, err);
+			it = it2;
+		} else {
+			set_err(err, "tensor not found in IsqModelStore: " + tv.name);
+			return -ENOENT;
+		}
 	}
 	const Entry &e = entries_[it->second];
 	if (!e.quantized)
@@ -1043,8 +1119,16 @@ int IsqModelStore::materialize_bundle(const TensorView &tv,
 		return -EINVAL;
 	auto it = index_.find(tv.name);
 	if (it == index_.end()) {
-		set_err(err, "tensor not found in IsqModelStore: " + tv.name);
-		return -ENOENT;
+		if (const TensorView *aliased = inner_->find_tensor(tv.name)) {
+			auto it2 = index_.find(aliased->name);
+			if (it2 == index_.end())
+				return inner_->materialize_bundle(*aliased, plane_scratch, out,
+				                                  err);
+			it = it2;
+		} else {
+			set_err(err, "tensor not found in IsqModelStore: " + tv.name);
+			return -ENOENT;
+		}
 	}
 	const Entry &e = entries_[it->second];
 	if (!e.quantized)
