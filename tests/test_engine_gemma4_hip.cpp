@@ -30,17 +30,17 @@
 
 using namespace cinder;
 
-namespace {
+namespace
+{
 
 int g_failures = 0;
 
-#define CHECK(cond, msg)                                                                 \
-	do {                                                                             \
-		if (!(cond)) {                                                           \
-			std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__,   \
-				     (msg));                                             \
-			g_failures++;                                                    \
-		}                                                                        \
+#define CHECK(cond, msg)                                                                           \
+	do {                                                                                       \
+		if (!(cond)) {                                                                     \
+			std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));     \
+			g_failures++;                                                              \
+		}                                                                                  \
 	} while (0)
 
 struct ScopedGraphEnv {
@@ -84,10 +84,11 @@ int32_t tok_at(uint32_t i, uint32_t vocab, uint32_t bias)
 	return static_cast<int32_t>(((i * 7u + 3u + bias) % (vocab - 1u)) + 1u);
 }
 
-class SyntheticGemma4Store final : public ModelStore {
+class SyntheticGemma4Store final : public ModelStore
+{
 public:
 	SyntheticGemma4Store(ModelConfig cfg, uint32_t seed, bool fused_exps)
-		: cfg_(std::move(cfg)), state_(seed)
+	    : cfg_(std::move(cfg)), state_(seed)
 	{
 		const uint32_t d = cfg_.d_model;
 		const uint32_t nh = cfg_.n_heads;
@@ -104,7 +105,8 @@ public:
 		if (cfg_.has_gemma4_ple()) {
 			const uint32_t ple_d = cfg_.gemma4_ple_dim;
 			const uint64_t ple_v = cfg_.gemma4_ple_vocab_size;
-			add_f32("per_layer_token_embd.weight", {cfg_.n_layers * ple_d, ple_v}, 0.06f);
+			add_f32("per_layer_token_embd.weight", {cfg_.n_layers * ple_d, ple_v},
+			        0.06f);
 			add_f32("per_layer_model_proj.weight", {d, cfg_.n_layers * ple_d}, 0.06f);
 			add_norm("per_layer_proj_norm.weight", {ple_d});
 		}
@@ -146,7 +148,8 @@ public:
 				add_norm(p + "ffn_gate_inp.scale", {d});
 				add_norm(p + "ffn_down_exps.scale", {ne});
 				if (fused_exps) {
-					add_f32(p + "ffn_gate_up_exps.weight", {d, 2u * edff, ne}, 0.05f);
+					add_f32(p + "ffn_gate_up_exps.weight", {d, 2u * edff, ne},
+					        0.05f);
 				} else {
 					add_f32(p + "ffn_gate_exps.weight", {d, edff, ne}, 0.05f);
 					add_f32(p + "ffn_up_exps.weight", {d, edff, ne}, 0.05f);
@@ -198,10 +201,8 @@ public:
 		for (const auto &kv : views_)
 			fn(kv.first, kv.second);
 	}
-	int materialize_tensor(const TensorView &tv,
-	                       std::vector<uint8_t> &,
-	                       const uint8_t **out_ptr,
-	                       size_t *out_nbytes,
+	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &,
+	                       const uint8_t **out_ptr, size_t *out_nbytes,
 	                       std::string *) const override
 	{
 		*out_ptr = tv.data;
@@ -270,13 +271,8 @@ std::unique_ptr<ComputeBackend> make_hip()
 	return create_hip_backend(env_or("CINDER_HIP_LIB", ""), env_or("CINDER_HSACO", ""));
 }
 
-int load_and_alloc(ComputeBackend &b,
-                   const ModelStore &st,
-                   const ModelConfig &cfg,
-                   uint32_t max_seq,
-                   uint32_t max_slots,
-                   uint32_t chunk,
-                   KvCacheType kv)
+int load_and_alloc(ComputeBackend &b, const ModelStore &st, const ModelConfig &cfg,
+                   uint32_t max_seq, uint32_t max_slots, uint32_t chunk, KvCacheType kv)
 {
 	int rc = b.load_model(st, cfg, 0u, cfg.n_layers, true, true);
 	if (rc != 0)
@@ -290,11 +286,8 @@ int load_and_alloc(ComputeBackend &b,
 	return b.alloc_state_paged(pc);
 }
 
-int prefill_gemma4(ComputeBackend &b,
-                   const ModelConfig &cfg,
-                   uint32_t slot,
-                   const std::vector<int32_t> &toks,
-                   uint32_t chunk)
+int prefill_gemma4(ComputeBackend &b, const ModelConfig &cfg, uint32_t slot,
+                   const std::vector<int32_t> &toks, uint32_t chunk)
 {
 	const uint32_t total = static_cast<uint32_t>(toks.size());
 	for (uint32_t off = 0u; off < total; off += chunk) {
@@ -314,12 +307,8 @@ int prefill_gemma4(ComputeBackend &b,
 	return 0;
 }
 
-int decode_one_gemma4(ComputeBackend &b,
-                      const ModelConfig &cfg,
-                      uint32_t slot,
-                      uint32_t pos,
-                      int32_t tok,
-                      std::vector<float> &logits)
+int decode_one_gemma4(ComputeBackend &b, const ModelConfig &cfg, uint32_t slot, uint32_t pos,
+                      int32_t tok, std::vector<float> &logits)
 {
 	if (cfg.needs_ple_tokens()) {
 		int rc = b.set_ple_tokens_slot(slot, &tok, pos, 1u);
@@ -446,9 +435,40 @@ void test_e2b_parity(KvCacheType kv, bool use_graphs)
 		      "cpu decode E2B");
 		CHECK(decode_one_gemma4(*hip, cfg, 0u, seq_len + step, tok, lh) == 0,
 		      "hip decode E2B");
-		const float tol = (kv == KvCacheType::F16 || kv == KvCacheType::BF16) ? 4e-3f : 2e-2f;
+		const float tol =
+			(kv == KvCacheType::F16 || kv == KvCacheType::BF16) ? 4e-3f : 2e-2f;
 		CHECK(rel_diff(lh, lc) <= tol, "E2B parity decode logits match CPU oracle");
 	}
+
+	/* 2-slot batched decode parity (exercises set_ple_tokens_batched + run_layer_range_batched). */
+	std::vector<int32_t> toks1(10u);
+	for (uint32_t i = 0u; i < 10u; i++)
+		toks1[i] = tok_at(i, cfg.vocab_size, 3u);
+	CHECK(prefill_gemma4(*cpu, cfg, 1u, toks1, 16u) == 0, "cpu slot1 prefill E2B");
+	CHECK(prefill_gemma4(*hip, cfg, 1u, toks1, 16u) == 0, "hip slot1 prefill E2B");
+	const BatchItem items[2] = {{0u, seq_len + 3u}, {1u, 10u}};
+	const int32_t btoks[2] = {tok_at(seq_len + 3u, cfg.vocab_size, 2u),
+	                          tok_at(10u, cfg.vocab_size, 4u)};
+	std::vector<float> bcpu(2u * cfg.vocab_size), bhip(2u * cfg.vocab_size);
+	auto run_batched = [&](ComputeBackend &be, std::vector<float> &out) -> int {
+		int rc = be.reserve_batch_kv_blocks(items, 2u);
+		if (rc != 0)
+			return rc;
+		rc = be.set_ple_tokens_batched(items, btoks, 2u);
+		if (rc != 0)
+			return rc;
+		rc = be.embed_tokens(btoks, 2u);
+		if (rc != 0)
+			return rc;
+		rc = be.run_layer_range_batched(0u, cfg.n_layers, items, 2u);
+		if (rc != 0)
+			return rc;
+		return be.final_norm_and_lm_head(2u, false, out.data());
+	};
+	CHECK(run_batched(*cpu, bcpu) == 0, "cpu batched decode E2B");
+	CHECK(run_batched(*hip, bhip) == 0, "hip batched decode E2B");
+	const float btol = (kv == KvCacheType::F16 || kv == KvCacheType::BF16) ? 4e-3f : 2e-2f;
+	CHECK(rel_diff(bhip, bcpu) <= btol, "E2B parity 2-slot batched decode matches CPU oracle");
 }
 
 void test_26b_moe_parity()
@@ -497,8 +517,7 @@ void test_26b_moe_parity()
 	      "es_cpu load");
 	const ExpertSlice ps{0u, 2u, false, false};
 	const ExpertSlice ws{2u, 4u, true, false};
-	CHECK(pri->load_model(fused_store, cfg, 0u, cfg.n_layers, true, true, ps) == 0,
-	      "pri load");
+	CHECK(pri->load_model(fused_store, cfg, 0u, cfg.n_layers, true, true, ps) == 0, "pri load");
 	CHECK(wrk->load_model(fused_store, cfg, 0u, cfg.n_layers, false, false, ws) == 0,
 	      "wrk load");
 	KvPoolConfig pc{128u, 1u, 16u, KvCacheType::F16, KvCacheType::F16};
@@ -514,13 +533,13 @@ void test_26b_moe_parity()
 	if (shared) {
 		const int32_t tok = 7;
 		CHECK(es_cpu->embed_tokens(&tok, 1u) == 0 &&
-		      es_cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 1u) == 0,
+		              es_cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 1u) == 0,
 		      "es_cpu step");
 		CHECK(pri->embed_tokens(&tok, 1u) == 0, "pri embed");
 		for (uint32_t l = 0u; l < cfg.n_layers; l++) {
 			uint32_t remote = 0u;
-			CHECK(pri->run_layer_split_moe_begin_slot(l, 0u, 0u, 1u, 2u, 4u, shared,
-			                                          0u, 4096u, true, &remote) == 0,
+			CHECK(pri->run_layer_split_moe_begin_slot(l, 0u, 0u, 1u, 2u, 4u, shared, 0u,
+			                                          4096u, true, &remote) == 0,
 			      "es begin");
 			CHECK(pri->run_layer_split_moe_local(l, 1u) == 0, "es local");
 			if (remote != 0u)
@@ -535,7 +554,7 @@ void test_26b_moe_parity()
 		ec.resize(cfg.vocab_size);
 		ep.resize(cfg.vocab_size);
 		CHECK(es_cpu->final_norm_and_lm_head(1u, true, ec.data()) == 0 &&
-		      pri->final_norm_and_lm_head(1u, true, ep.data()) == 0,
+		              pri->final_norm_and_lm_head(1u, true, ep.data()) == 0,
 		      "es final norm");
 		CHECK(rel_diff(ep, ec) <= 4e-3f, "26B ExpertSplit matches CPU oracle");
 		macrdna_metal_buf_destroy(shared);
@@ -553,9 +572,10 @@ int main()
 		if (!probe) {
 			const char *req = std::getenv("CINDER_REQUIRE_HIP");
 			if (req && req[0] && std::strcmp(req, "0") != 0) {
-				std::fprintf(stderr,
-				             "[FAIL] CINDER_REQUIRE_HIP=1 set but no live R9700 HIP "
-				             "device is available\n");
+				std::fprintf(
+					stderr,
+					"[FAIL] CINDER_REQUIRE_HIP=1 set but no live R9700 HIP "
+					"device is available\n");
 				return 1;
 			}
 			std::printf("[SKIP] No live R9700 HIP device available (set "

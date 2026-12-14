@@ -1526,11 +1526,8 @@ public:
 		    (!cfg_.is_bidirectional() || cfg_.encoder.use_rope) &&
 		    (has_any_full_ ||
 		     (mtp_.loaded && mtp_.layer.kind == LayerKind::FullAttention))) {
-			const uint32_t global_hd = cfg_.max_head_dim();
 			const uint32_t rdim =
-				!cfg_.layer_head_dims.empty()
-					? global_hd
-					: ((cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : global_hd);
+				(cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
 			if (rdim >= 2u) {
 				std::vector<float> tbl;
 				rc = compute_rope_inv_freq(rdim, cfg_.rope_theta, cfg_.rope_scaling,
@@ -1541,21 +1538,26 @@ public:
 				                       d_rope_inv_freq_);
 				if (rc != 0)
 					goto fail;
-				if (cfg_.rope_theta_local > 0.0f) {
-					float local_ms = 1.0f;
-					uint32_t local_rdim = rdim;
-					if (!cfg_.layer_head_dims.empty()) {
-						for (uint32_t l = 0u; l < cfg_.n_layers; l++) {
-							if (cfg_.is_swa_layer(l)) {
-								local_rdim =
-									cfg_.head_dim_for_layer(l);
-								break;
-							}
-						}
+				uint32_t local_rdim = rdim;
+				bool has_swa_layer = false;
+				for (uint32_t l = 0u; l < cfg_.n_layers; l++) {
+					if (cfg_.is_swa_layer(l)) {
+						has_swa_layer = true;
+						if (!cfg_.layer_head_dims.empty())
+							local_rdim = cfg_.head_dim_for_layer(l);
+						break;
 					}
-					rc = compute_rope_inv_freq(
-						local_rdim, cfg_.rope_theta_local,
-						RopeScalingParams{}, tbl, local_ms);
+				}
+				const bool need_local_tbl = (cfg_.rope_theta_local > 0.0f) ||
+				                            (has_swa_layer && local_rdim != rdim);
+				if (need_local_tbl && local_rdim >= 2u) {
+					float local_ms = 1.0f;
+					const float local_theta = (cfg_.rope_theta_local > 0.0f)
+					                                  ? cfg_.rope_theta_local
+					                                  : cfg_.rope_theta;
+					rc = compute_rope_inv_freq(local_rdim, local_theta,
+					                           RopeScalingParams{}, tbl,
+					                           local_ms);
 					if (rc != 0)
 						goto fail;
 					rc = upload_raw_dev_rc(tbl.data(),
@@ -1899,8 +1901,10 @@ public:
 			if (max_slots_ == 0u || slot_id >= max_slots() || pos > max_seq_len_ ||
 			    n_tokens > max_seq_len_ - pos)
 				return -EINVAL;
-			if (scope_disable_lookup_slot())
+			if (scope_disable_lookup_slot()) {
+				gemma4_ple_tokens_ = 0u;
 				return 0;
+			}
 			return compute_and_upload_gemma4_ple(token_ids, n_tokens, false);
 		}
 		if (!has_any_ple_)
@@ -1938,8 +1942,10 @@ public:
 		if (vrc != 0)
 			return vrc;
 		if (cfg_.has_gemma4_ple()) {
-			if (scope_gemma4_ple_all_disabled(n_items, true))
+			if (scope_gemma4_ple_all_disabled(n_items, true)) {
+				gemma4_ple_tokens_ = 0u;
 				return 0;
+			}
 			return compute_and_upload_gemma4_ple(token_ids, n_items, true);
 		}
 		if (!has_any_ple_)
@@ -2207,28 +2213,72 @@ public:
 		if (!lw.has_gemma4_ple || n_tokens == 0u ||
 		    scope_gemma4_ple_all_disabled(n_tokens, batched))
 			return 0;
+		if (!gemma4_ple_buf_ || !gemma4_ple_gate_buf_ || gemma4_ple_tokens_ != n_tokens)
+			return -EINVAL;
 		const uint32_t d = cfg_.d_model;
 		const uint32_t ple_d = cfg_.gemma4_ple_dim;
 		const uint32_t n_local = static_cast<uint32_t>(layers_.size());
-		int rc = launch_matmul(hidden_buf_, n_tokens, lw.gemma4_ple_inp_gate, nullptr,
-		                       gemma4_ple_gate_buf_);
-		if (rc != 0)
-			return rc;
-		const uint64_t total = static_cast<uint64_t>(n_tokens) * ple_d;
-		rc = launch(fn_gelu_tanh_mul_, static_cast<uint32_t>((total + 255ull) / 256ull), 1u,
-		            256u, 0u, gemma4_ple_gate_buf_, gemma4_ple_buf_, n_tokens, ple_d,
-		            n_local, local_idx);
-		if (rc != 0)
-			return rc;
-		rc = launch_matmul(gemma4_ple_gate_buf_, n_tokens, lw.gemma4_ple_proj, nullptr,
-		                   proj_buf_);
-		if (rc != 0)
-			return rc;
-		rc = launch_rmsnorm(proj_buf_, 0u, lw.gemma4_ple_post_norm_w, proj_buf_, n_tokens,
-		                    d, cfg_.rms_eps);
-		if (rc != 0)
-			return rc;
-		return launch_add_residual(hidden_buf_, proj_buf_, n_tokens * d);
+		bool has_disabled_item = false;
+		if (batched) {
+			for (uint32_t t = 0u; t < n_tokens; t++) {
+				if (scope_disable_lookup_item(t)) {
+					has_disabled_item = true;
+					break;
+				}
+			}
+		}
+		if (!has_disabled_item) {
+			int rc = launch_matmul(hidden_buf_, n_tokens, lw.gemma4_ple_inp_gate,
+			                       nullptr, gemma4_ple_gate_buf_);
+			if (rc != 0)
+				return rc;
+			const uint64_t total = static_cast<uint64_t>(n_tokens) * ple_d;
+			rc = launch(fn_gelu_tanh_mul_,
+			            static_cast<uint32_t>((total + 255ull) / 256ull), 1u, 256u, 0u,
+			            gemma4_ple_gate_buf_, gemma4_ple_buf_, n_tokens, ple_d, n_local,
+			            local_idx);
+			if (rc != 0)
+				return rc;
+			rc = launch_matmul(gemma4_ple_gate_buf_, n_tokens, lw.gemma4_ple_proj,
+			                   nullptr, proj_buf_);
+			if (rc != 0)
+				return rc;
+			rc = launch_rmsnorm(proj_buf_, 0u, lw.gemma4_ple_post_norm_w, proj_buf_,
+			                    n_tokens, d, cfg_.rms_eps);
+			if (rc != 0)
+				return rc;
+			return launch_add_residual(hidden_buf_, proj_buf_, n_tokens * d);
+		}
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			if (scope_disable_lookup_item(t))
+				continue;
+			void *h_row = ptr_add_bytes(hidden_buf_,
+			                            static_cast<size_t>(t) * d * sizeof(float));
+			void *ple_row =
+				ptr_add_bytes(gemma4_ple_buf_, static_cast<size_t>(t) * n_local *
+			                                               ple_d * sizeof(float));
+			int rc = launch_matmul(h_row, 1u, lw.gemma4_ple_inp_gate, nullptr,
+			                       gemma4_ple_gate_buf_);
+			if (rc != 0)
+				return rc;
+			rc = launch(fn_gelu_tanh_mul_, static_cast<uint32_t>((ple_d + 255u) / 256u),
+			            1u, 256u, 0u, gemma4_ple_gate_buf_, ple_row, 1u, ple_d, n_local,
+			            local_idx);
+			if (rc != 0)
+				return rc;
+			rc = launch_matmul(gemma4_ple_gate_buf_, 1u, lw.gemma4_ple_proj, nullptr,
+			                   proj_buf_);
+			if (rc != 0)
+				return rc;
+			rc = launch_rmsnorm(proj_buf_, 0u, lw.gemma4_ple_post_norm_w, proj_buf_, 1u,
+			                    d, cfg_.rms_eps);
+			if (rc != 0)
+				return rc;
+			rc = launch_add_residual(h_row, proj_buf_, d);
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
 	}
 
 	int embed_tokens(const int32_t *token_ids, uint32_t n_tokens) override
@@ -3437,6 +3487,9 @@ public:
 			return -EINVAL;
 		if (states_.size() != layers_.size() || max_slots_ == 0u || max_seq_len_ == 0u ||
 		    scratch_tokens_ < n_tokens || !hidden_buf_)
+			return -EINVAL;
+		if (has_gemma4_ple_ && !scope_gemma4_ple_all_disabled(n_tokens, batched) &&
+		    gemma4_ple_tokens_ != n_tokens)
 			return -EINVAL;
 
 		uint32_t batch_slots[kMaxBatchSlots];
@@ -6028,7 +6081,9 @@ private:
 		if (nlw.has_ple || nlw.glm5_hc_attn.valid || nlw.hc_attn.valid || !nlw.attn_norm_w)
 			return nullptr;
 		if (lw.is_moe && lw.has_shared_expert)
-			return fn_shexp_gate_add_res_rmsnorm_ ? nlw.attn_norm_w : nullptr;
+			return (!lw.ffn_post_norm_w && fn_shexp_gate_add_res_rmsnorm_)
+			               ? nlw.attn_norm_w
+			               : nullptr;
 		return fn_add_res_rmsnorm_ ? nlw.attn_norm_w : nullptr;
 	}
 
@@ -11714,9 +11769,12 @@ private:
 			if (rc != 0)
 				return rc;
 			if (lw.has_shared_expert) {
-				const bool can_fuse_shexp = !lw.glm5_hc_ffn.valid && !lw.hc_ffn.valid &&
-							    (fn_shexp_gate_add_res_ != nullptr ||
-							     (next_norm_w && fn_shexp_gate_add_res_rmsnorm_ != nullptr));
+				const bool can_fuse_shexp =
+					!lw.glm5_hc_ffn.valid && !lw.hc_ffn.valid &&
+					!lw.ffn_post_norm_w &&
+					(fn_shexp_gate_add_res_ != nullptr ||
+				         (next_norm_w &&
+				          fn_shexp_gate_add_res_rmsnorm_ != nullptr));
 				rc = run_shared_expert_add(lw, n_tokens, proj_buf_, can_fuse_shexp,
 							   can_fuse_shexp ? next_norm_w : nullptr);
 				if (rc != 0)
@@ -12155,9 +12213,14 @@ private:
 			if (rc != 0)
 				goto fail;
 			if (is_kv) {
+				const uint32_t global_rdim =
+					(cfg_.rotary_dim > 0u) ? cfg_.rotary_dim : cfg_.head_dim;
 				states_[idx].sliding_window = cfg_.layer_sliding_window(gl);
-				states_[idx].rope_local = rope_uses_local_table(cfg_, gl) &&
-				                          d_rope_inv_freq_local_ != nullptr;
+				states_[idx].rope_local =
+					(d_rope_inv_freq_local_ != nullptr) &&
+					(rope_uses_local_table(cfg_, gl) ||
+				         (cfg_.is_swa_layer(gl) &&
+				          cfg_.head_dim_for_layer(gl) != global_rdim));
 				if (owns_kv && ring_blks > 0u) {
 					states_[idx].ring_blocks = ring_blks;
 					states_[idx].ring_k_slot_bytes =

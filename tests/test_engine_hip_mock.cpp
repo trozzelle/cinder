@@ -18285,7 +18285,7 @@ bool register_signatures(void *mock)
 	       set_signature("geglu_mul", "pppu") == 0 && set_signature("vec_scale", "pQf") == 0;
 }
 
-void write_e2b_gguf(const std::string &path)
+void write_e2b_gguf(const std::string &path, bool ple_3d = false)
 {
 	/*
 	 * 4-layer Gemma 4 E2B/E4B-style model:
@@ -18338,10 +18338,19 @@ void write_e2b_gguf(const std::string &path)
 		rf[i] = std::pow(1000000.0f, static_cast<float>(i) / static_cast<float>(rot_pairs));
 	w.add_f32_tensor("rope_freqs.weight", {full_hd / 2u}, rf);
 
-	w.add_f32_tensor("per_layer_token_embd.weight", {n_layers * ple_dim, ple_vocab},
-	                 cinder::test_synth::rvec(rng, n_layers * ple_dim * ple_vocab, 0.1f));
-	w.add_f32_tensor("per_layer_model_proj.weight", {d, n_layers * ple_dim},
-	                 cinder::test_synth::rvec(rng, d * n_layers * ple_dim, 0.1f));
+	if (ple_3d) {
+		w.add_f32_tensor(
+			"per_layer_token_embd.weight", {ple_dim, n_layers, ple_vocab},
+			cinder::test_synth::rvec(rng, n_layers * ple_dim * ple_vocab, 0.1f));
+		w.add_f32_tensor("per_layer_model_proj.weight", {d, ple_dim, n_layers},
+		                 cinder::test_synth::rvec(rng, d * n_layers * ple_dim, 0.1f));
+	} else {
+		w.add_f32_tensor(
+			"per_layer_token_embd.weight", {n_layers * ple_dim, ple_vocab},
+			cinder::test_synth::rvec(rng, n_layers * ple_dim * ple_vocab, 0.1f));
+		w.add_f32_tensor("per_layer_model_proj.weight", {d, n_layers * ple_dim},
+		                 cinder::test_synth::rvec(rng, d * n_layers * ple_dim, 0.1f));
+	}
 	w.add_f32_tensor("per_layer_proj_norm.weight", {ple_dim},
 	                 std::vector<float>(ple_dim, 1.0f));
 
@@ -18749,6 +18758,88 @@ void test_hip_mock_gemma4(const std::string &lib, const std::string &hsaco,
 		get_state()->fail_malloc_after = 2;
 		CHECK(hip->set_ple_tokens_slot(0u, &tok, 0u, 1u) == -ENOMEM);
 		get_state()->fail_malloc_after = -1;
+		hip.reset();
+		CHECK_EQ(get_state()->active_allocs, 0);
+	}
+
+	/* 6. 3D per_layer_token_embd + 3D per_layer_model_proj + ScopePlan::disable_lookup ablation
+	 *    (fresh solo, disarm after early return, mixed bind-after batch, and ExpertSplit guard). */
+	{
+		TempFile e2b3d_tf;
+		gemma4_mock::write_e2b_gguf(e2b3d_tf.path, /*ple_3d=*/true);
+		GgufFile e2b3d_gguf;
+		ModelConfig e2b3d_cfg;
+		CHECK_EQ(e2b3d_gguf.open(e2b3d_tf.path), 0);
+		CHECK_EQ(e2b3d_gguf.parse_model_config(e2b3d_cfg), 0);
+
+		ScopedGraphEnv off("1");
+		reset_state();
+		auto hip = create_hip_backend(lib, hsaco);
+		CHECK(hip != nullptr);
+		CHECK_EQ(hip->load_model(e2b3d_gguf, e2b3d_cfg, 0u, e2b3d_cfg.n_layers, true, true),
+		         0);
+		CHECK_EQ(hip->alloc_state_paged(
+				 KvPoolConfig{64u, 2u, 64u, KvCacheType::F16, KvCacheType::F16}),
+		         0);
+
+		const int32_t toks[2] = {1, 2};
+		cinder::scope::ScopePlan off_plan{};
+		off_plan.disable_lookup = true;
+
+		/* Fresh solo disable_lookup=true without set_ple_tokens_slot succeeds and skips gelu_tanh_mul. */
+		hip->set_scope_context(&off_plan, nullptr);
+		get_state()->launch_gelu_tanh_mul = 0;
+		CHECK_EQ(hip->embed_tokens(toks, 2u), 0);
+		CHECK_EQ(hip->run_layer_range_slot(0u, e2b3d_cfg.n_layers, 0u, 0u, 2u), 0);
+		CHECK_EQ(get_state()->launch_gelu_tanh_mul, 0);
+
+		/* Enabled 3D PLE runs gelu_tanh_mul on all 4 layers. */
+		hip->set_scope_context(nullptr, nullptr);
+		get_state()->launch_gelu_tanh_mul = 0;
+		CHECK_EQ(hip->set_ple_tokens_slot(0u, toks, 2u, 2u), 0);
+		CHECK_EQ(hip->embed_tokens(toks, 2u), 0);
+		CHECK_EQ(hip->run_layer_range_slot(0u, e2b3d_cfg.n_layers, 0u, 2u, 2u), 0);
+		CHECK_EQ(get_state()->launch_gelu_tanh_mul, 4);
+
+		/* Calling set_ple_tokens_slot under disable_lookup disarms gemma4_ple_tokens_ so a
+		 * subsequent opt_on step without set_ple_tokens_slot fails with -EINVAL. */
+		hip->set_scope_context(&off_plan, nullptr);
+		CHECK_EQ(hip->set_ple_tokens_slot(0u, toks, 4u, 2u), 0);
+		hip->set_scope_context(nullptr, nullptr);
+		CHECK_EQ(hip->embed_tokens(toks, 2u), 0);
+		CHECK_EQ(hip->run_layer_range_slot(0u, e2b3d_cfg.n_layers, 0u, 4u, 2u), -EINVAL);
+
+		/* Mixed 2-slot batch with bind-after set_scope_context_batched: only enabled item
+		 * launches gelu_tanh_mul (1 slice per layer = 4 launches). */
+		const BatchItem mitems[2] = {{0u, 4u}, {1u, 0u}};
+		const cinder::scope::ScopePlan *mplans[2] = {&off_plan, nullptr};
+		CHECK_EQ(hip->set_ple_tokens_batched(mitems, toks, 2u), 0);
+		hip->set_scope_context_batched(mplans, nullptr, 2u);
+		get_state()->launch_gelu_tanh_mul = 0;
+		CHECK_EQ(hip->embed_tokens(toks, 2u), 0);
+		CHECK_EQ(hip->run_layer_range_batched(0u, e2b3d_cfg.n_layers, mitems, 2u), 0);
+		CHECK_EQ(get_state()->launch_gelu_tanh_mul, 4);
+		hip->set_scope_context_batched(nullptr, nullptr, 0u);
+
+		/* ExpertSplit guard: missing set_ple_tokens_slot rejected with -EINVAL in begin. */
+		hip->set_scope_context(&off_plan, nullptr);
+		CHECK_EQ(hip->set_ple_tokens_slot(0u, toks, 5u, 1u),
+		         0); /* disarms gemma4_ple_tokens_ */
+		hip->set_scope_context(nullptr, nullptr);
+		macrdna_metal_ctx_t *mctx = nullptr;
+		macrdna_metal_buf_t *shared = nullptr;
+		CHECK_EQ(macrdna_metal_ctx_create(&mctx), 0);
+		CHECK_EQ(macrdna_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
+		                                 MACRDNA_METAL_FLAG_ALLOW_STAGED, &shared),
+		         0);
+		uint32_t remote_active = 0u;
+		CHECK_EQ(hip->embed_tokens(toks, 1u), 0);
+		CHECK_EQ(hip->run_layer_split_moe_begin_slot(0u, 0u, 5u, 1u, 0u, 1u, shared, 0u,
+		                                             4096u, true, &remote_active),
+		         -EINVAL);
+		CHECK_EQ(macrdna_metal_buf_destroy(shared), 0);
+		macrdna_metal_ctx_destroy(mctx);
+
 		hip.reset();
 		CHECK_EQ(get_state()->active_allocs, 0);
 	}
