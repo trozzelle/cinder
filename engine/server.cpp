@@ -1335,7 +1335,7 @@ int parse_chat_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, st
 					cm.parts.begin(), cm.parts.end(),
 					[](const ChatContentPart &p) {
 						return p.kind == ChatContentPart::Kind::Image ||
-						       p.kind == ChatContentPart::Kind::Video;
+					               p.kind == ChatContentPart::Kind::Video;
 					});
 				if (!has_media)
 					cm.parts.clear();

@@ -281,7 +281,7 @@ int parse_media_parts(const JsonValue &parts, const std::string &at, ChatMessage
 	const bool has_media =
 		std::any_of(m.parts.begin(), m.parts.end(), [](const ChatContentPart &p) {
 			return p.kind == ChatContentPart::Kind::Image ||
-			       p.kind == ChatContentPart::Kind::Video;
+		               p.kind == ChatContentPart::Kind::Video;
 		});
 	if (!has_media)
 		m.parts.clear();
