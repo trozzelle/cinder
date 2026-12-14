@@ -85,6 +85,10 @@ jobs:
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      CCACHE_MAXSIZE: 1G
+      CCACHE_COMPRESS: "true"
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -100,12 +104,41 @@ jobs:
           ruby --version
           echo "hw.ncpu=$(sysctl -n hw.ncpu)"
 
+      - name: Install ccache
+        run: |
+          set -euo pipefail
+          CCACHE_VER="4.14.4"
+          CCACHE_SHA256="de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72"
+          CCACHE_TGZ="$(mktemp "${TMPDIR:-/tmp}/ccache.XXXXXX.tar.gz")"
+          curl -fsSL "https://github.com/ccache/ccache/releases/download/v${CCACHE_VER}/ccache-${CCACHE_VER}-darwin.tar.gz" -o "$CCACHE_TGZ"
+          printf '%s  %s\n' "$CCACHE_SHA256" "$CCACHE_TGZ" | shasum -a 256 -c -
+          mkdir -p "$HOME/.local/bin" "$HOME/.local/ccache-bin"
+          tar -xzf "$CCACHE_TGZ" -C "$HOME/.local/bin" --strip-components=1 "ccache-${CCACHE_VER}-darwin/ccache"
+          rm -f "$CCACHE_TGZ"
+          for tool in cc c++ clang clang++; do
+            ln -sf "$HOME/.local/bin/ccache" "$HOME/.local/ccache-bin/$tool"
+          done
+          printf '%s\n%s\n' "$HOME/.local/ccache-bin" "$HOME/.local/bin" >> "$GITHUB_PATH"
+          printf 'CCACHE_DIR=%s/ccache\nCCACHE_BASEDIR=%s\n' "$RUNNER_TEMP" "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          "$HOME/.local/bin/ccache" --version
+
+      - name: Cache ccache objects
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-macos15-${{ github.sha }}
+          restore-keys: |
+            ccache-macos15-
+
       - name: Install external macrdna SDK (latest release)
         run: |
           curl -fsSL https://github.com/trozzelle/macrdna/releases/latest/download/install.sh | sh -s -- --prefix "$HOME/.local/macrdna" --bin-dir "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           echo "MACRDNA_HOME=$HOME/.local/macrdna" >> "$GITHUB_ENV"
           "$HOME/.local/bin/macrdna" version
+
+      - name: Zero ccache stats
+        run: ccache --zero-stats
 
       - name: Check weight format encapsulation seams
         run: make check-format-seams
@@ -115,6 +148,10 @@ jobs:
 
       - name: Build all ASAN tests and run headless CPU suite
         run: make -j"$(sysctl -n hw.ncpu)" test-asan-cpu
+
+      - name: Show ccache stats
+        if: always()
+        run: ccache --show-stats
 
       - name: Run dock agent unit tests
         run: python3 -m unittest tests/test_cinder_dock_agent.py
