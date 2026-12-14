@@ -12,6 +12,7 @@
 #include <macrdna/metal.h>
 #include <macrdna/metal_hip.h>
 #include "kv_block_pool.h"
+#include "lora.h"
 #include "model_config.h"
 #include "model_store.h"
 
@@ -968,6 +969,31 @@ public:
 	}
 	virtual int reset_dflash2_state() { return 0; }
 	virtual uint32_t dflash2_block_size() const { return 0u; }
+
+	/*
+	 * Runtime LoRA adapter lifecycle (format-agnostic over any quantized or unquantized base
+	 * weights). Adapters are uploaded once via load_lora_adapter(), toggled/scaled per forward
+	 * batch via set_active_loras() (empty = zero-overhead fast path), and freed via
+	 * unload_lora_adapter().
+	 */
+	virtual int load_lora_adapter(uint32_t adapter_id, const LoraAdapter &adapter,
+	                              std::string *err = nullptr)
+	{
+		(void)adapter_id;
+		(void)adapter;
+		if (err)
+			*err = "runtime LoRA adapters are not supported on this backend";
+		return -ENOTSUP;
+	}
+	virtual void unload_lora_adapter(uint32_t adapter_id)
+	{
+		(void)adapter_id;
+	}
+	virtual int set_active_loras(const ActiveLoraBinding *bindings, size_t count)
+	{
+		(void)bindings;
+		return count == 0u ? 0 : -ENOTSUP;
+	}
 };
 
 std::unique_ptr<ComputeBackend> create_cpu_backend();

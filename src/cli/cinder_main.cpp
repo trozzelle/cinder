@@ -11,6 +11,7 @@
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_doctor.h"
 #include "cli/cinder_launch.h"
+#include "cli/cinder_merge.h"
 #include "cli/cinder_models.h"
 #include "cli/cinder_paths.h"
 #include "cli/cinder_router.h"
@@ -58,6 +59,9 @@ void print_usage()
 	            "  models  [list|path|rm] [...]  Manage locally cached models\n"
 	            "  info    <MODEL> [options]     Inspect checkpoint memory footprint & "
 	            "auto-fit placement\n"
+	            "  merge   <MODEL> --lora ...    Merge LoRA adapter(s) into a safetensors "
+	            "checkpoint offline\n"
+
 	            "  (serve/chat/infer auto-pull uncached owner/repo[@rev][:quant]; opt out with "
 	            "--no-pull or CINDER_NO_AUTO_PULL=1)\n"
 	            "\n"
@@ -346,6 +350,8 @@ int main(int argc, char **argv)
 		return cmd_models(paths, sub_args);
 	if (cmd == "info")
 		return cmd_info(paths, sub_args);
+	if (cmd == "merge")
+		return cmd_merge(paths, sub_args);
 	if (cmd == "doctor")
 		return cmd_doctor(paths, sub_args);
 	if (cmd == "service") {
