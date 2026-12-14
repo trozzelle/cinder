@@ -2009,13 +2009,14 @@ int hf_parse_vision_config(const std::string &dir_path,
 	/* Preprocessor sidecar overrides defaults; vision_config below is authoritative. */
 	{
 		JsonValue   pp_root;
-		JsonValue   vp_root;
-		JsonValue   proc_root;
+		JsonValue vp_root;
+		JsonValue proc_root;
 		std::string raw;
 		const JsonValue *pp = nullptr;
 		const JsonValue *vp = nullptr;
 		if (!dir_path.empty() &&
-		    hf_read_file_string(hf_join_path(dir_path, "video_preprocessor_config.json"), raw) &&
+		    hf_read_file_string(hf_join_path(dir_path, "video_preprocessor_config.json"),
+		                        raw) &&
 		    json_parse(raw, vp_root, nullptr) == 0 && vp_root.is_object()) {
 			vp = &vp_root;
 		}
@@ -2024,7 +2025,8 @@ int hf_parse_vision_config(const std::string &dir_path,
 		    hf_read_file_string(hf_join_path(dir_path, "processor_config.json"), raw) &&
 		    json_parse(raw, proc_root, nullptr) == 0 && proc_root.is_object()) {
 			if (!vp) {
-				if (const JsonValue *vpo = proc_root.find("video_processor"); vpo && vpo->is_object())
+				if (const JsonValue *vpo = proc_root.find("video_processor");
+				    vpo && vpo->is_object())
 					vp = vpo;
 			}
 		}
@@ -2034,7 +2036,8 @@ int hf_parse_vision_config(const std::string &dir_path,
 		    json_parse(raw, pp_root, nullptr) == 0 && pp_root.is_object()) {
 			pp = &pp_root;
 		} else if (proc_root.is_object()) {
-			if (const JsonValue *ip = proc_root.find("image_processor"); ip && ip->is_object())
+			if (const JsonValue *ip = proc_root.find("image_processor");
+			    ip && ip->is_object())
 				pp = ip;
 		}
 		if (vp && out_cfg.arch == VisionArch::Qwen3Vl) {
@@ -2043,14 +2046,20 @@ int hf_parse_vision_config(const std::string &dir_path,
 				out_cfg.temporal_patch_size = u;
 			const JsonValue *vsz = vp->find("size");
 			if (vsz && vsz->is_object()) {
-				if (const JsonValue *v = vsz->find("shortest_edge"); v && v->is_number() && v->as_int(0) > 0)
-					out_cfg.video_min_pixels = static_cast<uint64_t>(v->as_int(0));
-				if (const JsonValue *v = vsz->find("longest_edge"); v && v->is_number() && v->as_int(0) > 0)
-					out_cfg.video_max_pixels = static_cast<uint64_t>(v->as_int(0));
+				if (const JsonValue *v = vsz->find("shortest_edge");
+				    v && v->is_number() && v->as_int(0) > 0)
+					out_cfg.video_min_pixels =
+						static_cast<uint64_t>(v->as_int(0));
+				if (const JsonValue *v = vsz->find("longest_edge");
+				    v && v->is_number() && v->as_int(0) > 0)
+					out_cfg.video_max_pixels =
+						static_cast<uint64_t>(v->as_int(0));
 			}
-			if (const JsonValue *v = vp->find("min_pixels"); v && v->is_number() && v->as_int(0) > 0)
+			if (const JsonValue *v = vp->find("min_pixels");
+			    v && v->is_number() && v->as_int(0) > 0)
 				out_cfg.video_min_pixels = static_cast<uint64_t>(v->as_int(0));
-			if (const JsonValue *v = vp->find("max_pixels"); v && v->is_number() && v->as_int(0) > 0)
+			if (const JsonValue *v = vp->find("max_pixels");
+			    v && v->is_number() && v->as_int(0) > 0)
 				out_cfg.video_max_pixels = static_cast<uint64_t>(v->as_int(0));
 		}
 		if (pp) {

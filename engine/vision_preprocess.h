@@ -60,29 +60,23 @@ int vision_preprocess_image(const VisionConfig &cfg,
  * odd frame counts with the final timestamp), matching Qwen3VLProcessor.
  */
 std::vector<double> vision_video_slice_timestamps(const std::vector<double> &frame_timestamps,
-						  uint32_t temporal_patch_size);
+                                                  uint32_t temporal_patch_size);
 
 /*
  * Geometry-only calculation for a Qwen3-VL temporal video clip (smart_resize
  * with per-frame token cap, odd frame count padded to temporal_patch_size).
  */
-int vision_compute_video_grid(const VisionConfig &cfg,
-			      uint32_t n_frames,
-			      uint32_t src_w,
-			      uint32_t src_h,
-			      VisionDetailLevel detail,
-			      VisionGridGeometry &out,
-			      std::string *err = nullptr);
+int vision_compute_video_grid(const VisionConfig &cfg, uint32_t n_frames, uint32_t src_w,
+                              uint32_t src_h, VisionDetailLevel detail, VisionGridGeometry &out,
+                              std::string *err = nullptr);
 
 /*
  * Resize, normalize, and pack sampled RGB8 video frames into temporal tubelet
  * patch vectors [grid_t * grid_h * grid_w, 3 * T * P * P] matching Qwen3VLVideoProcessor.
  */
-int vision_preprocess_video(const VisionConfig &cfg,
-			    const DecodedVideo &video,
-			    VisionDetailLevel detail,
-			    PreprocessedImage &out,
-			    std::string *err = nullptr);
+int vision_preprocess_video(const VisionConfig &cfg, const DecodedVideo &video,
+                            VisionDetailLevel detail, PreprocessedImage &out,
+                            std::string *err = nullptr);
 
 /*
  * Build 3D MRoPE coordinates [n_tokens * 3] = (t, h, w) per prompt token and
