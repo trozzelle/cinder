@@ -2983,6 +2983,16 @@ private:
 			out[i] = x[i] * inv * w[i];
 	}
 
+	static void rmsnorm_vec_unit(float *x, uint32_t n, float eps)
+	{
+		float ss = 0.0f;
+		for (uint32_t i = 0; i < n; i++)
+			ss += x[i] * x[i];
+		const float inv = 1.0f / std::sqrtf(ss / static_cast<float>(n) + eps);
+		for (uint32_t i = 0; i < n; i++)
+			x[i] *= inv;
+	}
+
 	static void rmsnorm_rows(const float *x,
 				 const float *w,
 				 float *out,
@@ -5041,6 +5051,10 @@ private:
 			matmul(x_norm, n_tokens, lw.attn_v, &lw.attn_v_bias, v_buf.data());
 		}
 
+		const bool use_rope = cfg_.layer_uses_rope(global_layer);
+		const bool use_weightless_qk = cfg_.layer_uses_weightless_qk_norm(global_layer);
+		const bool use_attn_temp = cfg_.layer_uses_attn_temp(global_layer);
+
 		std::vector<float> q_buf(static_cast<size_t>(n_tokens) * nh * hd);
 		std::vector<float> gate_buf;
 		if (lw.has_output_gate)
@@ -5049,6 +5063,12 @@ private:
 		for (uint32_t t = 0; t < n_tokens; t++) {
 			const uint32_t cur_pos = pos + t;
 			const uint32_t rope_pos = rope_position(slot_id, cur_pos);
+			const float temp_mult =
+				use_attn_temp
+					? attn_temp_multiplier_f32(cur_pos, cfg_.attn_temp_scale,
+			                                           cfg_.attn_temp_floor_scale,
+			                                           cfg_.attn_temp_pos_offset)
+					: 1.0f;
 			const uint32_t blk = cur_pos >> kKvBlockShift;
 			uint32_t phys_blk = kInvalidKvBlock;
 			if (is_ring) {
@@ -5077,7 +5097,14 @@ private:
 
 				if (!lw.attn_q_norm_w.empty())
 					rmsnorm_vec(qh, lw.attn_q_norm_w.data(), qh, hd, cfg_.rms_eps);
-				apply_rope_chunk_token(qh, t, rope_pos, global_layer);
+				if (use_rope)
+					apply_rope_chunk_token(qh, t, rope_pos, global_layer);
+				if (use_weightless_qk)
+					rmsnorm_vec_unit(qh, hd, cfg_.rms_eps);
+				if (use_attn_temp) {
+					for (uint32_t i = 0u; i < hd; i++)
+						qh[i] *= temp_mult;
+				}
 			}
 
 			for (uint32_t kvh = 0; kvh < nkvh; kvh++) {
@@ -5086,7 +5113,10 @@ private:
 
 				if (!lw.attn_k_norm_w.empty())
 					rmsnorm_vec(kh, lw.attn_k_norm_w.data(), kh, hd, cfg_.rms_eps);
-				apply_rope_chunk_token(kh, t, rope_pos, global_layer);
+				if (use_rope)
+					apply_rope_chunk_token(kh, t, rope_pos, global_layer);
+				if (use_weightless_qk)
+					rmsnorm_vec_unit(kh, hd, cfg_.rms_eps);
 
 				const uint64_t k_off = kv_pool_row_offset(
 					phys_blk, kvh, off_in_blk, nkvh, k_rb);
@@ -5192,10 +5222,11 @@ private:
 					selected_pos.push_back(s);
 			}
 
-			const uint32_t min_pos = (!use_sparse && pk.sliding_window > 0u &&
-			                          seq_len > pk.sliding_window)
-			                                 ? (seq_len - pk.sliding_window)
-			                                 : 0u;
+			const uint32_t min_pos =
+				(!use_sparse && pk.sliding_window > 0u)
+					? swa_min_key_pos(pos + t, pk.sliding_window,
+			                                  cfg_.swa_is_chunked)
+					: 0u;
 			const uint32_t n_attend =
 				use_sparse ? static_cast<uint32_t>(selected_pos.size())
 					   : (seq_len - min_pos);
@@ -5792,6 +5823,33 @@ private:
 		std::vector<std::pair<float, uint32_t>> probs(n_exp);
 		for (uint32_t t = 0; t < n_tokens; t++) {
 			const float *lt = logits.data() + static_cast<size_t>(t) * n_exp;
+			if (cfg_.moe_router_sigmoid) {
+				for (uint32_t e = 0; e < n_exp; e++)
+					probs[e] = {lt[e], e};
+				std::partial_sort(probs.begin(),
+				                  probs.begin() + static_cast<ptrdiff_t>(top_k),
+				                  probs.end(), [](const auto &a, const auto &b) {
+							  if (a.first != b.first)
+								  return a.first > b.first;
+							  return a.second < b.second;
+						  });
+				float top_sum = 0.0f;
+				for (uint32_t k = 0; k < top_k; k++) {
+					probs[k].first = sigmoid_f32(probs[k].first);
+					top_sum += probs[k].first;
+				}
+				const float norm_scale =
+					(cfg_.norm_topk_prob && top_sum > 0.0f)
+						? (cfg_.expert_weights_scale / top_sum)
+						: cfg_.expert_weights_scale;
+				for (uint32_t k = 0; k < top_k; k++) {
+					exp_ids[static_cast<size_t>(t) * top_k + k] =
+						static_cast<int32_t>(probs[k].second);
+					exp_weights[static_cast<size_t>(t) * top_k + k] =
+						probs[k].first * norm_scale;
+				}
+				continue;
+			}
 			if (cfg_.moe_softmax_after_topk) {
 				for (uint32_t e = 0; e < n_exp; e++)
 					probs[e] = {lt[e], e};
@@ -5909,6 +5967,10 @@ private:
 					TensorView wgu = expert_slice_2d(lw.ffn_gate_up_exps, eid,
 					                                 0u, 2u * d_ff_exp);
 					matmul(xt, 1u, wgu, nullptr, gate_up.data());
+					if (cfg_.moe_scale_input) {
+						for (uint32_t r = 0u; r < 2u * d_ff_exp; r++)
+							gate_up[r] *= w;
+					}
 					if (has_gu_bias) {
 						const float *bgu =
 							lw.ffn_gate_up_exps_bias.data() +
@@ -5944,6 +6006,12 @@ private:
 					}
 					matmul(xt, 1u, wg, nullptr, gate.data());
 					matmul(xt, 1u, wu, nullptr, up.data());
+					if (cfg_.moe_scale_input) {
+						for (uint32_t i = 0u; i < d_ff_exp; i++) {
+							gate[i] *= w;
+							up[i] *= w;
+						}
+					}
 					if (lw.fused_gate_up_exps && has_gu_bias) {
 						const float *bgu =
 							lw.ffn_gate_up_exps_bias.data() +
@@ -5969,19 +6037,19 @@ private:
 						}
 					}
 					for (uint32_t i = 0u; i < d_ff_exp; i++) {
+						const float g = gate[i];
+						const float u = up[i];
 						gate[i] =
 							use_gptoss_act
 								? gpt_oss_swiglu_f32(
-									  gate[i], up[i],
-									  cfg_.swiglu_limit,
+									  g, u, cfg_.swiglu_limit,
 									  cfg_.swiglu_alpha,
 									  cfg_.swiglu_up_bias)
 								: ((cfg_.swiglu_limit > 0.0f)
 						                           ? mla_swiglu(
-										     gate[i], up[i],
+										     g, u,
 										     cfg_.swiglu_limit)
-						                           : silu_f32(gate[i]) *
-						                                     up[i]);
+						                           : silu_f32(g) * u);
 					}
 				}
 				TensorView wd = expert_slice_2d(lw.ffn_down_exps, eid);
@@ -5993,8 +6061,9 @@ private:
 						down[i] += bd[i];
 				}
 
+				const float out_w = cfg_.moe_scale_input ? 1.0f : w;
 				for (uint32_t i = 0u; i < d; i++)
-					yt[i] += w * down[i];
+					yt[i] += out_w * down[i];
 			}
 		}
 	}
@@ -6183,7 +6252,7 @@ private:
 			}
 		}
 		if ((plan.flags & scope::kScopeCaptureRouting) != 0u && cfg_.is_moe() && cfg_.n_experts_used > 0u) {
-			const uint32_t l_moe = (L > cfg_.first_k_dense_replace) ? (L - cfg_.first_k_dense_replace) : 0u;
+			const uint32_t l_moe = cfg_.moe_layer_count(L);
 			const uint32_t k     = cfg_.n_experts_used;
 			cap.n_moe_layers     = l_moe;
 			cap.expert_k         = k;
@@ -6257,9 +6326,10 @@ private:
 				  uint32_t n_tokens,
 				  bool batched) const
 	{
-		if (!cfg_.is_moe() || cfg_.n_experts_used == 0u || layer < cfg_.first_k_dense_replace)
+		const uint32_t moe_idx = cfg_.moe_layer_index(layer);
+		if (moe_idx == 0xFFFFFFFFu)
 			return;
-		const uint32_t moe_idx = layer - cfg_.first_k_dense_replace;
+
 		const uint32_t top_k   = cfg_.n_experts_used;
 		for_each_scope_token(n_tokens, batched, [&](uint32_t t, const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) {
 			if ((plan.flags & scope::kScopeCaptureRouting) == 0u || moe_idx >= cap.n_moe_layers || cap.expert_k != top_k)

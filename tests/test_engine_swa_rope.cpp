@@ -83,9 +83,15 @@ void test_rope_math_oracle()
 	      "llama3 orig_ctx=0 rejected");
 	bad.orig_ctx = 8192u;
 	bad.low_freq_factor = 4.0f;
-	bad.high_freq_factor = 4.0f;
+	bad.high_freq_factor = 2.0f;
 	CHECK(compute_rope_inv_freq(64u, 500000.0f, bad, inv, mscale) == -EINVAL,
-	      "llama3 high<=low rejected");
+	      "llama3 high<low rejected");
+	/* Equal low_freq_factor == high_freq_factor (e.g. Llama 4 Scout: 1.0 == 1.0) is valid. */
+	bad.low_freq_factor = 1.0f;
+	bad.high_freq_factor = 1.0f;
+	bad.factor = 16.0f;
+	CHECK(compute_rope_inv_freq(64u, 500000.0f, bad, inv, mscale) == 0,
+	      "llama3 high==low accepted");
 
 	/* 2. Standard None */
 	RopeScalingParams p_none{};
@@ -426,8 +432,12 @@ void test_gguf_loaders()
 		std::string err;
 		CHECK(gf.open(p2b, &err) == 0, "open mistral3 temp_scale gguf");
 		ModelConfig cfg;
-		CHECK(gf.parse_model_config(cfg, &err) == -ENOTSUP,
-		      "GGUF attention.temperature_scale -> -ENOTSUP");
+		CHECK(gf.parse_model_config(cfg, &err) == 0,
+		      "GGUF attention.temperature_scale parsed cleanly");
+		CHECK(std::fabs(cfg.attn_temp_scale - 0.1f) < 1e-6f &&
+		              std::fabs(cfg.attn_temp_floor_scale - 8192.0f) < 1e-3f &&
+		              !cfg.attn_temp_nope_only && cfg.layer_uses_attn_temp(0u),
+		      "GGUF attention.temperature_scale sets all-layer temp tuning");
 	}
 	::unlink(p2b.c_str());
 
@@ -671,7 +681,7 @@ void test_hf_loaders_and_mixtral_mapping()
 		      "wrong-length layer_types -> -EINVAL");
 	}
 
-	/* 7. llama_4_scaling_beta fails fast with -ENOTSUP (in text_config and in rope_parameters) */
+	/* 7. llama_4_scaling_beta populates Mistral 3 attention temperature tuning (all layers) */
 	{
 		const char *js_beta = R"({
 			"model_type": "ministral3",
@@ -692,8 +702,14 @@ void test_hf_loaders_and_mixtral_mapping()
 		std::string err;
 		CHECK(json_parse(js_beta, root, &err) == 0, "parse llama_4_scaling_beta json");
 		ModelConfig cfg;
-		CHECK(hf_parse_model_config_json(root, cfg, &err) == -ENOTSUP,
-		      "llama_4_scaling_beta != 0 -> -ENOTSUP");
+		CHECK(hf_parse_model_config_json(root, cfg, &err) == 0,
+		      "llama_4_scaling_beta parsed cleanly");
+
+		CHECK(std::fabs(cfg.attn_temp_scale - 0.1f) < 1e-6f &&
+		              std::fabs(cfg.attn_temp_floor_scale - 16384.0f) < 1e-3f &&
+		              !cfg.attn_temp_nope_only && cfg.layer_uses_attn_temp(0u) &&
+		              cfg.layer_uses_attn_temp(1u),
+		      "llama_4_scaling_beta configures all-layer attention temperature tuning");
 	}
 }
 

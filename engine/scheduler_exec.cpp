@@ -320,11 +320,10 @@ void merge_split_step_captures(const scope::ScopeStepCapture &primary_cap,
 			out.expert_ids.resize(tot, 0u);
 		if (out.expert_shares.size() < tot)
 			out.expert_shares.resize(tot, 0u);
-		const uint32_t dense_k = cfg.is_inkling2() ? 0u : cfg.first_k_dense_replace;
 		for (uint32_t l = v1_start; l < v1_end; l++) {
-			if (l < dense_k)
+			const uint32_t m = cfg.is_inkling2() ? l : cfg.moe_layer_index(l);
+			if (m == 0xFFFFFFFFu)
 				continue;
-			const uint32_t m = l - dense_k;
 			const size_t off = static_cast<size_t>(m) * ek;
 			if (off + ek <= secondary_cap.expert_ids.size() &&
 			    off + ek <= secondary_cap.expert_shares.size() &&

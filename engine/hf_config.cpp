@@ -950,6 +950,79 @@ bool hf_map_to_canonical(const std::string &stripped,
 		return true;
 	}
 
+	/* Meta Llama 4 dense & MoE feed_forward.* naming */
+	if (sub == "feed_forward.gate_up_proj.weight") {
+		out_canon = pfx + "ffn_gate_up.weight";
+		return true;
+	}
+	if (sub == "feed_forward.gate_up_proj.bias") {
+		out_canon = pfx + "ffn_gate_up.bias";
+		return true;
+	}
+	if (sub == "feed_forward.gate_proj.weight") {
+		out_canon = pfx + "ffn_gate.weight";
+		return true;
+	}
+	if (sub == "feed_forward.gate_proj.bias") {
+		out_canon = pfx + "ffn_gate.bias";
+		return true;
+	}
+	if (sub == "feed_forward.up_proj.weight") {
+		out_canon = pfx + "ffn_up.weight";
+		return true;
+	}
+	if (sub == "feed_forward.up_proj.bias") {
+		out_canon = pfx + "ffn_up.bias";
+		return true;
+	}
+	if (sub == "feed_forward.down_proj.weight") {
+		out_canon = pfx + "ffn_down.weight";
+		return true;
+	}
+	if (sub == "feed_forward.down_proj.bias") {
+		out_canon = pfx + "ffn_down.bias";
+		return true;
+	}
+	if (sub == "feed_forward.router.weight") {
+		out_canon = pfx + "ffn_gate_inp.weight";
+		return true;
+	}
+	if (sub == "feed_forward.shared_expert.gate_proj.weight") {
+		out_canon = pfx + "ffn_gate_shexp.weight";
+		return true;
+	}
+	if (sub == "feed_forward.shared_expert.up_proj.weight") {
+		out_canon = pfx + "ffn_up_shexp.weight";
+		return true;
+	}
+	if (sub == "feed_forward.shared_expert.down_proj.weight") {
+		out_canon = pfx + "ffn_down_shexp.weight";
+		return true;
+	}
+	if (sub == "feed_forward.experts.gate_up_proj" ||
+	    sub == "feed_forward.experts.gate_up_proj.weight" ||
+	    sub == "feed_forward.switch_mlp.gate_up_proj.weight") {
+		out_canon = pfx + "ffn_gate_up_exps.weight";
+		return true;
+	}
+	if (sub == "feed_forward.experts.gate_proj" ||
+	    sub == "feed_forward.experts.gate_proj.weight" ||
+	    sub == "feed_forward.switch_mlp.gate_proj.weight") {
+		out_canon = pfx + "ffn_gate_exps.weight";
+		return true;
+	}
+	if (sub == "feed_forward.experts.up_proj" || sub == "feed_forward.experts.up_proj.weight" ||
+	    sub == "feed_forward.switch_mlp.up_proj.weight") {
+		out_canon = pfx + "ffn_up_exps.weight";
+		return true;
+	}
+	if (sub == "feed_forward.experts.down_proj" ||
+	    sub == "feed_forward.experts.down_proj.weight" ||
+	    sub == "feed_forward.switch_mlp.down_proj.weight") {
+		out_canon = pfx + "ffn_down_exps.weight";
+		return true;
+	}
+
 	if (sub == "mlp.gate.weight")                   { out_canon = pfx + "ffn_gate_inp.weight"; return true; }
 	if (sub == "mlp.router.weight") {
 		out_canon = pfx + "ffn_gate_inp.weight";
@@ -1096,12 +1169,17 @@ bool hf_map_to_canonical(const std::string &stripped,
 		if (sub == "shared_head.norm.weight")  { out_canon = pfx + "nextn.shared_head_norm.weight"; return true; }
 	}
 
-	if (starts_with(sub, "mlp.experts.")) {
-		size_t edot = sub.find('.', 12u);
+	size_t exp_pfx_len = 0u;
+	if (starts_with(sub, "mlp.experts."))
+		exp_pfx_len = 12u;
+	else if (starts_with(sub, "feed_forward.experts."))
+		exp_pfx_len = 21u;
+	if (exp_pfx_len > 0u) {
+		size_t edot = sub.find('.', exp_pfx_len);
 		if (edot != std::string::npos) {
 			uint64_t eidx_u64 = 0u;
-			bool ok = (edot > 12u);
-			for (size_t i = 12u; i < edot; i++) {
+			bool ok = (edot > exp_pfx_len);
+			for (size_t i = exp_pfx_len; i < edot; i++) {
 				char c = sub[i];
 				if (c < '0' || c > '9') { ok = false; break; }
 				eidx_u64 = eidx_u64 * 10u + static_cast<uint64_t>(c - '0');
@@ -1347,6 +1425,8 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.arch = ArchKind::Phi3;
 	else if (mtype == "gpt_oss")
 		out_cfg.arch = ArchKind::GptOss;
+	else if (mtype == "llama4" || mtype == "llama4_text")
+		out_cfg.arch = ArchKind::Llama4;
 	else if (glm5_hf_model_type_supported(mtype))
 		out_cfg.arch = ArchKind::Glm5Next;
 	else if (mla_hf_model_type_supported(mtype, tc, rt))
@@ -1422,7 +1502,7 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 	if (out_cfg.rotary_dim == 0u || out_cfg.rotary_dim > out_cfg.head_dim)
 		out_cfg.rotary_dim = out_cfg.head_dim;
 
-	out_cfg.rope_neox = (out_cfg.arch != ArchKind::Llama);
+	out_cfg.rope_neox = (out_cfg.arch != ArchKind::Llama && out_cfg.arch != ArchKind::Llama4);
 
 	if (!get_u32_any(tc, rt, "num_experts", out_cfg.n_experts))
 		get_u32_any(tc, rt, "num_local_experts", out_cfg.n_experts);
@@ -1781,6 +1861,137 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 						((l & 1u) == 0u) ? out_cfg.sliding_window : 0u;
 			}
 		}
+		if (out_cfg.arch == ArchKind::Llama4) {
+			out_cfg.swa_is_chunked = true;
+			out_cfg.moe_router_sigmoid = true;
+			out_cfg.moe_scale_input = true;
+			out_cfg.has_shared_expert = (out_cfg.n_experts > 0u);
+			bool norm_tp = false;
+			get_bool_any(tc, rt, "norm_topk_prob", norm_tp);
+			out_cfg.norm_topk_prob = norm_tp;
+			out_cfg.expert_weights_norm = norm_tp;
+
+			/* In Llama4TextConfig, intermediate_size is the expert/shared width and
+			 * intermediate_size_mlp is the dense-layer FFN width. */
+			const uint32_t inter_exp = out_cfg.d_ff;
+			if (out_cfg.n_experts > 0u) {
+				if (out_cfg.d_ff_expert == 0u)
+					out_cfg.d_ff_expert = inter_exp;
+				if (out_cfg.d_ff_shared == 0u)
+					out_cfg.d_ff_shared = inter_exp;
+			}
+			uint32_t inter_mlp = 0u;
+			if (get_u32_any(tc, rt, "intermediate_size_mlp", inter_mlp) &&
+			    inter_mlp > 0u)
+				out_cfg.d_ff = inter_mlp;
+
+			/* iRoPE: no_rope_layers (1=RoPE, 0=NoPE) or no_rope_layer_interval (default 4). */
+			const JsonValue *nrl = find_val_any("no_rope_layers");
+			if (nrl && nrl->is_array() && !nrl->as_array().empty()) {
+				if (nrl->as_array().size() != out_cfg.n_layers) {
+					set_err(err, "no_rope_layers length does not match "
+					             "num_hidden_layers in config.json");
+					return -EINVAL;
+				}
+				out_cfg.layer_use_rope.resize(out_cfg.n_layers, 1u);
+				for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
+					const JsonValue &e = nrl->as_array()[l];
+					if (e.is_bool())
+						out_cfg.layer_use_rope[l] = e.as_bool() ? 1u : 0u;
+					else if (e.is_number())
+						out_cfg.layer_use_rope[l] =
+							(e.as_int(1) != 0) ? 1u : 0u;
+					else {
+						set_err(err, "invalid entry in no_rope_layers");
+						return -EINVAL;
+					}
+				}
+			} else {
+				uint32_t interval = 4u;
+				get_u32_any(tc, rt, "no_rope_layer_interval", interval);
+				if (interval > 0u) {
+					out_cfg.layer_use_rope.resize(out_cfg.n_layers, 1u);
+					for (uint32_t l = 0u; l < out_cfg.n_layers; l++)
+						out_cfg.layer_use_rope[l] =
+							(((l + 1u) % interval) == 0u) ? 0u : 1u;
+				}
+			}
+
+			/* Chunked local attention applies to RoPE layers; NoPE layers stay full causal. */
+			uint32_t chunk_sz = 8192u;
+			const JsonValue *acs = tc->find("attention_chunk_size");
+			if (!acs && rt != tc)
+				acs = rt->find("attention_chunk_size");
+			if (acs) {
+				if (acs->is_null())
+					chunk_sz = 0u;
+				else
+					get_u32_any(tc, rt, "attention_chunk_size", chunk_sz);
+			}
+			out_cfg.sliding_window = chunk_sz;
+			out_cfg.layer_sliding_windows.assign(out_cfg.n_layers, 0u);
+			for (uint32_t l = 0u; l < out_cfg.n_layers; l++)
+				out_cfg.layer_sliding_windows[l] =
+					out_cfg.layer_uses_rope(l) ? chunk_sz : 0u;
+
+			bool use_qkn = true;
+			get_bool_any(tc, rt, "use_qk_norm", use_qkn);
+			out_cfg.qk_norm_weightless = use_qkn;
+
+			bool use_temp = true;
+			if (const JsonValue *tv = find_val_any("attn_temperature_tuning")) {
+				if (tv->is_bool())
+					use_temp = tv->as_bool();
+				else if (tv->is_number())
+					use_temp = (tv->as_int(1) != 0);
+			}
+			float fl_scale = 8192.0f;
+			float a_scale = 0.1f;
+			get_f32_any(tc, rt, "floor_scale", fl_scale);
+			get_f32_any(tc, rt, "attn_scale", a_scale);
+			if (!std::isfinite(fl_scale) || fl_scale <= 0.0f ||
+			    !std::isfinite(a_scale) || a_scale < 0.0f) {
+				set_err(err, "invalid floor_scale or attn_scale in Llama 4 "
+				             "config.json");
+				return -EINVAL;
+			}
+			if (use_temp && a_scale > 0.0f) {
+				out_cfg.attn_temp_scale = a_scale;
+				out_cfg.attn_temp_floor_scale = fl_scale;
+				out_cfg.attn_temp_pos_offset = 1.0f;
+				out_cfg.attn_temp_nope_only = true;
+			}
+
+			if (out_cfg.n_experts > 0u) {
+				const JsonValue *ml = find_val_any("moe_layers");
+				if (ml && ml->is_array()) {
+					out_cfg.layer_is_moe.assign(out_cfg.n_layers, 0u);
+					for (const JsonValue &v : ml->as_array()) {
+						const int64_t idx = v.as_int(-1);
+						if (!v.is_number() || idx < 0 ||
+						    idx >= static_cast<int64_t>(out_cfg.n_layers)) {
+							set_err(err, "invalid layer index in "
+							             "moe_layers");
+							return -EINVAL;
+						}
+						out_cfg.layer_is_moe[static_cast<size_t>(idx)] = 1u;
+					}
+				} else {
+					uint32_t step = 1u;
+					get_u32_any(tc, rt, "interleave_moe_layer_step", step);
+					if (step == 0u) {
+						set_err(err,
+						        "interleave_moe_layer_step must be > 0");
+						return -EINVAL;
+					}
+					out_cfg.layer_is_moe.assign(out_cfg.n_layers, 0u);
+					for (uint32_t l = 0u; l < out_cfg.n_layers; l++) {
+						if (((l + 1u) % step) == 0u)
+							out_cfg.layer_is_moe[l] = 1u;
+					}
+				}
+			}
+		}
 		if (out_cfg.arch == ArchKind::Gemma) {
 			if (out_cfg.d_model > 0u)
 				out_cfg.embed_scale =
@@ -1838,11 +2049,16 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		}
 
 		float llama4_beta = 0.0f;
-		get_f32_any(tc, rt, "llama_4_scaling_beta", llama4_beta);
-		if (llama4_beta != 0.0f || !std::isfinite(llama4_beta)) {
-			set_err(err, "position-dependent attention temperature scaling "
-			             "(llama_4_scaling_beta) is not yet supported");
-			return -ENOTSUP;
+		bool has_llama4_beta = get_f32_any(tc, rt, "llama_4_scaling_beta", llama4_beta);
+		float llama4_floor = 8192.0f;
+		bool has_llama4_floor = false;
+		if (const JsonValue *l4s = find_val_any("llama_4_scaling");
+		    l4s && l4s->is_object()) {
+			if (get_f32_any(l4s, nullptr, "beta", llama4_beta))
+				has_llama4_beta = true;
+			if (get_f32_any(l4s, nullptr, "original_max_position_embeddings",
+			                llama4_floor))
+				has_llama4_floor = true;
 		}
 		const JsonValue *rs = find_val_any("rope_scaling");
 		if (!rs || !rs->is_object()) {
@@ -1855,12 +2071,42 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		}
 		if (rs && rs->is_object()) {
 			float rs_beta = 0.0f;
-			get_f32_any(rs, nullptr, "llama_4_scaling_beta", rs_beta);
-			if (rs_beta != 0.0f || !std::isfinite(rs_beta)) {
-				set_err(err, "position-dependent attention temperature scaling "
-				             "(llama_4_scaling_beta) is not yet supported");
-				return -ENOTSUP;
+			if (get_f32_any(rs, nullptr, "llama_4_scaling_beta", rs_beta)) {
+				llama4_beta = rs_beta;
+				has_llama4_beta = true;
 			}
+			if (!has_llama4_floor) {
+				float rs_orig = 0.0f;
+				if (get_f32_any(rs, nullptr, "original_max_position_embeddings",
+				                rs_orig)) {
+					llama4_floor = rs_orig;
+					has_llama4_floor = true;
+				}
+			}
+		}
+		if (has_llama4_beta && out_cfg.arch != ArchKind::Llama4) {
+			if (!std::isfinite(llama4_beta) || llama4_beta < 0.0f) {
+				set_err(err, "invalid negative or non-finite llama_4_scaling_beta");
+				return -EINVAL;
+			}
+			if (!has_llama4_floor) {
+				float orig = 0.0f;
+				if (get_f32_any(tc, rt, "original_max_position_embeddings", orig))
+					llama4_floor = orig;
+			}
+			if (!std::isfinite(llama4_floor) || llama4_floor <= 0.0f) {
+				set_err(err, "invalid original_max_position_embeddings for "
+				             "llama_4_scaling_beta");
+				return -EINVAL;
+			}
+			if (llama4_beta > 0.0f) {
+				out_cfg.attn_temp_scale = llama4_beta;
+				out_cfg.attn_temp_floor_scale = llama4_floor;
+				out_cfg.attn_temp_pos_offset = 0.0f;
+				out_cfg.attn_temp_nope_only = false;
+			}
+		}
+		if (rs && rs->is_object()) {
 
 			std::string rtype;
 			if (const JsonValue *rtv = rs->find("rope_type"); rtv && rtv->is_string())

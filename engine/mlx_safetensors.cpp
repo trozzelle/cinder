@@ -1070,12 +1070,33 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			if (!hf_map_whisper_tensor_name(raw_name, canon))
 				continue;
 		} else if (hf_is_vision_key(raw_name)) {
-			if (!hf_map_vision_tensor_name(raw_name, canon))
+			/* Text-only loading for multimodal Llama 4 checkpoints (MetaCLIP vision unsupported). */
+			if (cfg.arch == ArchKind::Llama4 ||
+			    !hf_map_vision_tensor_name(raw_name, canon))
 				continue;
 			has_vision_ = true;
 		} else if (!hf_map_to_canonical(stripped, cfg, canon, &exp_idx, &exp_kind,
 		                                &exp_layer)) {
 			continue;
+		}
+		if (cfg.arch == ArchKind::Llama4 && cfg.n_experts > 0u &&
+		    kv.second.shape.size() == 3u && kv.second.shape[0] == cfg.n_experts) {
+			const uint64_t r1 = kv.second.shape[1];
+			const uint64_t r2 = kv.second.shape[2];
+			if ((ends_with(canon, ".ffn_gate_up_exps.weight") &&
+			     cfg.d_model != 2u * static_cast<uint64_t>(cfg.d_ff_expert) &&
+			     r1 == cfg.d_model &&
+			     r2 == 2u * static_cast<uint64_t>(cfg.d_ff_expert)) ||
+			    (ends_with(canon, ".ffn_down_exps.weight") &&
+			     cfg.d_ff_expert != cfg.d_model && r1 == cfg.d_ff_expert &&
+			     r2 == cfg.d_model)) {
+				set_err(err, "Llama 4 transposed [E, in, out] HF BF16 expert "
+				             "layout on '" +
+				                     raw_name +
+				                     "' is not supported; use GGUF or "
+				                     "MLX/standard [E, out, in] checkpoints");
+				return -ENOTSUP;
+			}
 		}
 
 		TensorRecipe rec;
