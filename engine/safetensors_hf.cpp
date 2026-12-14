@@ -235,17 +235,21 @@ int SafetensorsHfArchive::build_config_from_json(std::string *err)
 
 int SafetensorsHfArchive::open(const std::string &path, std::string *err)
 {
-	return open_impl(path, true, err);
+	return open_impl(path, true, true, err);
 }
 
 int SafetensorsHfArchive::open_raw(const std::string &path, std::string *err)
 {
-	return open_impl(path, false, err);
+	return open_impl(path, false, true, err);
 }
 
-int SafetensorsHfArchive::open_impl(const std::string &path,
-				    bool parse_model_config,
-				    std::string *err)
+int SafetensorsHfArchive::open_weights_only(const std::string &path, std::string *err)
+{
+	return open_impl(path, false, false, err);
+}
+
+int SafetensorsHfArchive::open_impl(const std::string &path, bool parse_model_config,
+                                    bool require_config_json, std::string *err)
 {
 	close();
 
@@ -313,25 +317,27 @@ int SafetensorsHfArchive::open_impl(const std::string &path,
 		return -ENOENT;
 	}
 
-	std::string cfg_raw;
-	std::string cfg_path = hf_join_path(dir_path_, "config.json");
-	if (!hf_read_file_string(cfg_path, cfg_raw)) {
-		set_err(err, "missing config.json in " + dir_path_);
-		return -ENOENT;
-	}
-	int rc = json_parse(cfg_raw, config_json_, err);
-	if (rc != 0 || !config_json_.is_object()) {
-		if (err && err->empty())
-			set_err(err, "invalid config.json");
-		close();
-		return -EINVAL;
-	}
-
-	if (parse_model_config) {
-		rc = build_config_from_json(err);
-		if (rc != 0) {
+	int rc = 0;
+	if (require_config_json) {
+		std::string cfg_raw;
+		std::string cfg_path = hf_join_path(dir_path_, "config.json");
+		if (!hf_read_file_string(cfg_path, cfg_raw)) {
+			set_err(err, "missing config.json in " + dir_path_);
+			return -ENOENT;
+		}
+		rc = json_parse(cfg_raw, config_json_, err);
+		if (rc != 0 || !config_json_.is_object()) {
+			if (err && err->empty())
+				set_err(err, "invalid config.json");
 			close();
-			return rc;
+			return -EINVAL;
+		}
+		if (parse_model_config) {
+			rc = build_config_from_json(err);
+			if (rc != 0) {
+				close();
+				return rc;
+			}
 		}
 	}
 
