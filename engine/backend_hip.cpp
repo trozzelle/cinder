@@ -1433,6 +1433,7 @@ public:
 			if (rc != 0)
 				goto fail;
 		}
+		tag_model_lora_keys();
 
 		if (manifest.mtp.present) {
 			rc = upload_mtp_block(manifest.mtp);
@@ -2377,8 +2378,9 @@ public:
 			      sizeof(uint32_t) + 256u * sizeof(int32_t));
 
 		if (head_screen_mode_ == HeadScreenMode::Off || !head_screen_ready_ ||
-		    !quant_registry_.supports_matmul_blocks(lm_head_.format) ||
-		    top_k == 0u || top_k > kCompactLogitMaxK)
+		    has_active_lora_for_key(LoraSlotKey{-1, LoraTarget::LmHead}) ||
+		    !quant_registry_.supports_matmul_blocks(lm_head_.format) || top_k == 0u ||
+		    top_k > kCompactLogitMaxK)
 			return -ENOTSUP;
 		if (!out_rows)
 			return -EINVAL;
@@ -4027,6 +4029,219 @@ public:
 	}
 
 	uint32_t dflash2_block_size() const override { return d2_.loaded ? d2_.B : 0u; }
+
+	/* ------------------------------------------------------------------ */
+	/* Runtime LoRA adapter lifecycle                                     */
+	/* ------------------------------------------------------------------ */
+
+	int load_lora_adapter(uint32_t adapter_id, const LoraAdapter &adapter,
+	                      std::string *err = nullptr) override
+	{
+		if (!hip_ || !stream_ || !sync_ev_) {
+			if (err)
+				*err = std::string(spec_.tag) + ": backend is not initialized";
+			return -ENODEV;
+		}
+		int rc = bind_thread();
+		if (rc != 0)
+			return rc;
+		rc = resolve_lora_kernels(err);
+		if (rc != 0)
+			return rc;
+		if (layers_.empty() && !has_head_) {
+			if (err)
+				*err = std::string(spec_.tag) + ": no model loaded";
+			return -EINVAL;
+		}
+
+		HipLoraAdapter loaded;
+		loaded.targets.reserve(adapter.tensors.size());
+		struct AdapterGuard {
+			HipBackend *self;
+			HipLoraAdapter &a;
+			bool committed = false;
+			~AdapterGuard()
+			{
+				if (!committed)
+					self->release_lora_adapter(a);
+			}
+		} guard{this, loaded};
+
+		for (const LoraTensor &t : adapter.tensors) {
+			if (t.key.target == LoraTarget::LmHead) {
+				if (!has_head_ || !lm_head_.valid())
+					continue;
+			} else {
+				if (experts_only_ || t.key.layer_idx < 0 ||
+				    static_cast<uint32_t>(t.key.layer_idx) < layer_start_ ||
+				    static_cast<uint32_t>(t.key.layer_idx) >= layer_end_) {
+					continue;
+				}
+			}
+
+			bool fused_qkv = false;
+			bool fused_gu = false;
+			if (t.key.layer_idx >= 0) {
+				const HipLayerWeights &lw =
+					layers_[static_cast<size_t>(t.key.layer_idx) -
+				                layer_start_];
+				fused_qkv = lw.attn_qkv_full.valid();
+				fused_gu = lw.ffn_gate_up.valid();
+			}
+			ResolvedLoraTarget resolved{};
+			if (!resolve_lora_target_for_model(t, cfg_, fused_qkv, fused_gu, resolved,
+			                                   err))
+				return -EINVAL;
+
+			const HipWeight *base = find_loaded_base_weight(resolved.base_key);
+			if (!base || !base->valid()) {
+				if (err) {
+					*err = "LoRA target '" + t.canonical_name +
+					       "' does not match a loaded projection on HIP "
+					       "backend";
+				}
+				return -EINVAL;
+			}
+			if (t.rank == 0u || t.in_dim == 0u || resolved.out_dim == 0u ||
+			    t.a_f16.size() != static_cast<size_t>(t.rank) * t.in_dim ||
+			    t.b_f16.size() != static_cast<size_t>(resolved.out_dim) * t.rank) {
+				if (err) {
+					*err = "LoRA payload size mismatch for '" +
+					       t.canonical_name + "'";
+				}
+				return -EINVAL;
+			}
+			if (base->K != t.in_dim ||
+			    static_cast<uint64_t>(resolved.out_offset) + resolved.out_dim >
+			            base->R) {
+				if (err) {
+					*err = "LoRA shape mismatch for '" + t.canonical_name +
+					       "' (adapter in=" + std::to_string(t.in_dim) +
+					       " out=" + std::to_string(t.out_dim) +
+					       " off=" + std::to_string(resolved.out_offset) +
+					       ", base in=" + std::to_string(base->K) +
+					       " out=" + std::to_string(base->R) + ")";
+				}
+				return -EINVAL;
+			}
+			if (!std::isfinite(t.base_scale)) {
+				if (err)
+					*err = "LoRA base_scale is not finite for '" +
+					       t.canonical_name + "'";
+				return -EINVAL;
+			}
+
+			HipLoraTarget ht{};
+			ht.base_key = resolved.base_key;
+			ht.in_dim = t.in_dim;
+			ht.out_dim = resolved.out_dim;
+			ht.out_offset = resolved.out_offset;
+			ht.rank = t.rank;
+			ht.base_scale = t.base_scale;
+			rc = upload_raw_dev_rc(t.a_f16.data(), t.a_f16.size() * sizeof(uint16_t),
+			                       ht.a_dev);
+			if (rc != 0) {
+				if (err)
+					*err = "failed to upload LoRA A matrix for '" +
+					       t.canonical_name + "'";
+				return rc;
+			}
+			rc = upload_raw_dev_rc(t.b_f16.data(), t.b_f16.size() * sizeof(uint16_t),
+			                       ht.b_dev);
+			if (rc != 0) {
+				free_dev(ht.a_dev);
+				if (err)
+					*err = "failed to upload LoRA B matrix for '" +
+					       t.canonical_name + "'";
+				return rc;
+			}
+			loaded.targets.push_back(ht);
+		}
+
+		invalidate_graphs();
+		auto it = lora_adapters_.find(adapter_id);
+		if (it != lora_adapters_.end()) {
+			(void)sync();
+			release_lora_adapter(it->second);
+			it->second = std::move(loaded);
+		} else {
+			lora_adapters_[adapter_id] = std::move(loaded);
+		}
+		guard.committed = true;
+		rebuild_active_lora_map();
+		if (max_active_lora_rank_ > 0u) {
+			rc = ensure_lora_tmp_for_scratch();
+			if (rc != 0) {
+				if (err)
+					*err = "failed to allocate LoRA scratch buffer";
+				return rc;
+			}
+		}
+		return 0;
+	}
+
+	void unload_lora_adapter(uint32_t adapter_id) override
+	{
+		auto it = lora_adapters_.find(adapter_id);
+		const bool had_adapter = (it != lora_adapters_.end());
+		const size_t prev_bindings = active_lora_bindings_.size();
+		active_lora_bindings_.erase(
+			std::remove_if(active_lora_bindings_.begin(), active_lora_bindings_.end(),
+		                       [adapter_id](const ActiveLoraBinding &b) {
+					       return b.adapter_id == adapter_id;
+				       }),
+			active_lora_bindings_.end());
+		if (!had_adapter && active_lora_bindings_.size() == prev_bindings)
+			return;
+		invalidate_graphs();
+		if (hip_ && stream_ && sync_ev_) {
+			(void)bind_thread();
+			(void)sync();
+		}
+		if (had_adapter) {
+			release_lora_adapter(it->second);
+			lora_adapters_.erase(it);
+		}
+		rebuild_active_lora_map();
+	}
+
+	int set_active_loras(const ActiveLoraBinding *bindings, size_t count) override
+	{
+		if (count > 0u && !bindings)
+			return -EINVAL;
+		std::vector<ActiveLoraBinding> next;
+		next.reserve(count);
+		for (size_t i = 0u; i < count; i++) {
+			if (!std::isfinite(bindings[i].scale))
+				return -EINVAL;
+			if (lora_adapters_.find(bindings[i].adapter_id) == lora_adapters_.end())
+				return -ENOENT;
+			next.push_back(bindings[i]);
+		}
+		bool unchanged = (next.size() == active_lora_bindings_.size());
+		for (size_t i = 0u; unchanged && i < next.size(); i++) {
+			if (next[i].adapter_id != active_lora_bindings_[i].adapter_id ||
+			    next[i].scale != active_lora_bindings_[i].scale) {
+				unchanged = false;
+			}
+		}
+		if (unchanged)
+			return 0;
+
+		invalidate_graphs();
+		std::vector<ActiveLoraBinding> prev = std::move(active_lora_bindings_);
+		active_lora_bindings_ = std::move(next);
+		rebuild_active_lora_map();
+		if (max_active_lora_rank_ > 0u) {
+			const int rc = ensure_lora_tmp_for_scratch();
+			if (rc != 0) {
+				active_lora_bindings_ = std::move(prev);
+				rebuild_active_lora_map();
+				return rc;
+			}
+		}
+		return 0;
+	}
 
 private:
 	/* ------------------------------------------------------------------ */
@@ -5976,6 +6191,10 @@ private:
 	void clear_weights()
 	{
 		invalidate_graphs();
+		clear_lora_adapters();
+		free_dev(lora_tmp_dev_);
+		lora_tmp_bytes_ = 0u;
+		weight_lora_keys_.clear();
 		clear_dflash2();
 		if (lm_head_aliased_) {
 			lm_head_ = HipWeight{};
@@ -6717,10 +6936,12 @@ private:
 		clear_head_screen_scratch();
 		free_dev(scope_res_buf_);
 		free_dev(scope_steer_buf_);
+		free_dev(lora_tmp_dev_);
 		logits_cap_    = 0u;
 		wire_f16_cap_  = 0u;
 		scope_res_cap_ = 0u;
 		scope_steer_cap_ = 0u;
+		lora_tmp_bytes_ = 0u;
 		host_token_ids_.clear();
 		host_ple_emb_.clear();
 		host_moe_ids_.clear();
@@ -6793,6 +7014,12 @@ private:
 			if (mtp_.loaded && mtp_.layer.is_moe)
 				need_d_ff_exp = std::max(need_d_ff_exp, mtp_.layer.moe_d_ff_expert);
 		}
+		const size_t need_lora_bytes =
+			(max_active_lora_rank_ > 0u)
+				? static_cast<size_t>(std::min<uint32_t>(
+					  std::max<uint32_t>(128u, n_tokens), 65535u)) *
+					  static_cast<size_t>(max_active_lora_rank_) * sizeof(float)
+				: 0u;
 		if (n_tokens <= scratch_tokens_ && x_norm_buf_ != nullptr &&
 		    qsa_scores_max_blk_ >= need_qsa_blk && qsa_sel_max_blk_ >= need_qsa_sel &&
 		    (!need_moe_scratch || scratch_d_ff_expert_ >= need_d_ff_exp) &&
@@ -6810,7 +7037,8 @@ private:
 		    (moe_lim_x_buf_ != nullptr || !moe_limit_scratch_wanted()) &&
 		    (enc_gu_buf_ != nullptr || !needs_fused_gate_up_buf()) &&
 		    (fused_qkv_buf_ != nullptr || !needs_fused_qkv_buf()) &&
-		    (enc_type_ids_buf_ != nullptr || !enc_type_ids_wanted()))
+		    (enc_type_ids_buf_ != nullptr || !enc_type_ids_wanted()) &&
+		    (lora_tmp_bytes_ >= need_lora_bytes))
 			return 0;
 
 		int rc = sync();
@@ -7172,6 +7400,8 @@ private:
 
 		scratch_tokens_ = cap;
 		scratch_d_ff_expert_ = need_moe_scratch ? need_d_ff_exp : 0u;
+		if (max_active_lora_rank_ > 0u && ensure_lora_tmp_for_scratch() != 0)
+			goto oom;
 		return 0;
 
 	oom:
@@ -7865,8 +8095,10 @@ private:
 			  void *bias,
 			  void *y) const
 	{
-		return quant_registry_.launch_matmul(
-			quant_launch_ctx(), x, n_tokens, w, bias, y);
+		int rc = quant_registry_.launch_matmul(quant_launch_ctx(), x, n_tokens, w, bias, y);
+		if (rc == 0 && !active_lora_by_key_.empty())
+			rc = apply_active_loras_for_weight(x, n_tokens, w, y);
+		return rc;
 	}
 
 	/*
@@ -7881,7 +8113,10 @@ private:
 	{
 		HipQuantLaunchCtx lc = quant_launch_ctx();
 		lc.matmul_path       = MatmulPath::Scalar;
-		return quant_registry_.launch_matmul(lc, x, n_tokens, w, bias, y);
+		int rc = quant_registry_.launch_matmul(lc, x, n_tokens, w, bias, y);
+		if (rc == 0 && !active_lora_by_key_.empty())
+			rc = apply_active_loras_for_weight(x, n_tokens, w, y);
+		return rc;
 	}
 
 	int launch_add_residual(void *h, void *delta, uint32_t count) const
@@ -9977,8 +10212,10 @@ private:
 		const bool geglu_tanh = (cfg_.ffn_act == FfnActivation::GeGluTanh);
 		const bool geglu_exact = (cfg_.ffn_act == FfnActivation::GeGluExact);
 		const bool gptoss_act = (cfg_.ffn_act == FfnActivation::GptOssSwiGlu);
+		const bool has_gate_or_up_lora = has_active_lora_for_weight(&lw.ffn_gate) ||
+		                                 has_active_lora_for_weight(&lw.ffn_up);
 		if (cfg_.swiglu_limit <= 0.0f && n_ff > 0u && !geglu_tanh && !geglu_exact &&
-		    !gptoss_act && !lw.ffn_gate_bias && !lw.ffn_up_bias) {
+		    !gptoss_act && !lw.ffn_gate_bias && !lw.ffn_up_bias && !has_gate_or_up_lora) {
 			rc = quant_registry_.launch_gate_up_swiglu(
 				quant_launch_ctx(), x_norm_buf_, n_tokens, lw.ffn_gate, lw.ffn_up, ffn_gate_buf_);
 		}
@@ -11622,6 +11859,305 @@ private:
 	hipFunction_t fn_d2_attn_            = nullptr;
 	hipFunction_t fn_d2_topk_            = nullptr;
 	hipFunction_t fn_d2_greedy_          = nullptr;
+	hipFunction_t fn_lora_project_a_ = nullptr;
+	hipFunction_t fn_lora_project_b_add_ = nullptr;
+
+	/* Runtime LoRA adapters, active bindings, and reusable [n_tokens, rank] FP32 scratch */
+	struct HipLoraTarget {
+		LoraSlotKey base_key{};
+		uint32_t in_dim = 0u;
+		uint32_t out_dim = 0u;
+		uint32_t out_offset = 0u;
+		uint32_t rank = 0u;
+		float base_scale = 1.0f;
+		void *a_dev = nullptr;
+		void *b_dev = nullptr;
+	};
+	struct HipLoraAdapter {
+		std::vector<HipLoraTarget> targets;
+	};
+	struct ActiveHipLoraEntry {
+		const HipLoraTarget *target = nullptr;
+		float eff_scale = 1.0f;
+	};
+	std::unordered_map<const HipWeight *, LoraSlotKey> weight_lora_keys_;
+	std::unordered_map<uint32_t, HipLoraAdapter> lora_adapters_;
+	std::vector<ActiveLoraBinding> active_lora_bindings_;
+	std::unordered_map<LoraSlotKey, std::vector<ActiveHipLoraEntry>, LoraSlotKeyHash>
+		active_lora_by_key_;
+	uint32_t max_active_lora_rank_ = 0u;
+	mutable void *lora_tmp_dev_ = nullptr;
+	mutable size_t lora_tmp_bytes_ = 0u;
+
+	int resolve_lora_kernels(std::string *err)
+	{
+		if (fn_lora_project_a_ && fn_lora_project_b_add_)
+			return 0;
+		if (!hip_ || !module_) {
+			if (err)
+				*err = std::string(spec_.tag) + ": HIP module is not loaded";
+			return -ENOTSUP;
+		}
+		hipFunction_t fn_a = nullptr;
+		hipFunction_t fn_b = nullptr;
+		if (hip_->hipModuleGetFunction(&fn_a, module_, "lora_project_a_f16") !=
+		            kHipSuccess ||
+		    !fn_a) {
+			if (err) {
+				*err = std::string(spec_.tag) +
+				       ": code object lacks 'lora_project_a_f16' (rebuild "
+				       "r9700_ops.hsaco)";
+			}
+			return -ENOTSUP;
+		}
+		if (hip_->hipModuleGetFunction(&fn_b, module_, "lora_project_b_add_f16") !=
+		            kHipSuccess ||
+		    !fn_b) {
+			if (err) {
+				*err = std::string(spec_.tag) +
+				       ": code object lacks 'lora_project_b_add_f16' (rebuild "
+				       "r9700_ops.hsaco)";
+			}
+			return -ENOTSUP;
+		}
+		fn_lora_project_a_ = fn_a;
+		fn_lora_project_b_add_ = fn_b;
+		return 0;
+	}
+
+	void release_lora_adapter(HipLoraAdapter &a)
+	{
+		for (HipLoraTarget &t : a.targets) {
+			free_dev(t.a_dev);
+			free_dev(t.b_dev);
+		}
+		a.targets.clear();
+	}
+
+	void clear_lora_adapters()
+	{
+		if (lora_adapters_.empty() && active_lora_bindings_.empty() &&
+		    active_lora_by_key_.empty()) {
+			max_active_lora_rank_ = 0u;
+			return;
+		}
+		invalidate_graphs();
+		if (hip_ && stream_ && sync_ev_)
+			(void)sync();
+		for (auto &kv : lora_adapters_)
+			release_lora_adapter(kv.second);
+		lora_adapters_.clear();
+		active_lora_bindings_.clear();
+		active_lora_by_key_.clear();
+		max_active_lora_rank_ = 0u;
+	}
+
+	void tag_weight_lora_key(const HipWeight &w, LoraSlotKey key)
+	{
+		if (w.valid() && key.valid())
+			weight_lora_keys_[&w] = key;
+	}
+
+	void tag_model_lora_keys()
+	{
+		weight_lora_keys_.clear();
+		if (has_head_ && lm_head_.valid())
+			tag_weight_lora_key(lm_head_, LoraSlotKey{-1, LoraTarget::LmHead});
+		if (experts_only_)
+			return;
+		for (size_t i = 0u; i < layers_.size(); i++) {
+			const int32_t l = static_cast<int32_t>(layer_start_ + i);
+			const HipLayerWeights &lw = layers_[i];
+			tag_weight_lora_key(lw.attn_q, LoraSlotKey{l, LoraTarget::AttnQ});
+			tag_weight_lora_key(lw.attn_k, LoraSlotKey{l, LoraTarget::AttnK});
+			tag_weight_lora_key(lw.attn_v, LoraSlotKey{l, LoraTarget::AttnV});
+			tag_weight_lora_key(lw.attn_output, LoraSlotKey{l, LoraTarget::AttnO});
+			if (lw.attn_qkv_full.valid())
+				tag_weight_lora_key(lw.attn_qkv_full,
+				                    LoraSlotKey{l, LoraTarget::AttnQkv});
+			else
+				tag_weight_lora_key(lw.attn_qkv,
+				                    LoraSlotKey{l, LoraTarget::AttnQkv});
+			tag_weight_lora_key(lw.attn_gate, LoraSlotKey{l, LoraTarget::AttnGate});
+			tag_weight_lora_key(lw.mla_q_a, LoraSlotKey{l, LoraTarget::AttnQA});
+			tag_weight_lora_key(lw.mla_q_b, LoraSlotKey{l, LoraTarget::AttnQB});
+			tag_weight_lora_key(lw.mla_kv_a, LoraSlotKey{l, LoraTarget::AttnKvAMqa});
+			tag_weight_lora_key(lw.ffn_gate, LoraSlotKey{l, LoraTarget::FfnGate});
+			tag_weight_lora_key(lw.ffn_up, LoraSlotKey{l, LoraTarget::FfnUp});
+			tag_weight_lora_key(lw.ffn_down, LoraSlotKey{l, LoraTarget::FfnDown});
+			tag_weight_lora_key(lw.ffn_gate_up, LoraSlotKey{l, LoraTarget::FfnGateUp});
+			tag_weight_lora_key(lw.ssm_out, LoraSlotKey{l, LoraTarget::SsmOut});
+		}
+	}
+
+	const HipWeight *find_loaded_base_weight(LoraSlotKey key) const
+	{
+		if (key.target == LoraTarget::LmHead)
+			return (has_head_ && lm_head_.valid()) ? &lm_head_ : nullptr;
+		if (experts_only_ || key.layer_idx < 0 ||
+		    static_cast<uint32_t>(key.layer_idx) < layer_start_ ||
+		    static_cast<uint32_t>(key.layer_idx) >= layer_end_) {
+			return nullptr;
+		}
+		const HipLayerWeights &lw =
+			layers_[static_cast<size_t>(key.layer_idx) - layer_start_];
+		switch (key.target) {
+		case LoraTarget::AttnQ:
+			return lw.attn_q.valid() ? &lw.attn_q : nullptr;
+		case LoraTarget::AttnK:
+			return lw.attn_k.valid() ? &lw.attn_k : nullptr;
+		case LoraTarget::AttnV:
+			return lw.attn_v.valid() ? &lw.attn_v : nullptr;
+		case LoraTarget::AttnO:
+			return lw.attn_output.valid() ? &lw.attn_output : nullptr;
+		case LoraTarget::AttnQkv:
+			if (lw.attn_qkv_full.valid())
+				return &lw.attn_qkv_full;
+			return lw.attn_qkv.valid() ? &lw.attn_qkv : nullptr;
+		case LoraTarget::AttnGate:
+			return lw.attn_gate.valid() ? &lw.attn_gate : nullptr;
+		case LoraTarget::AttnQA:
+			return lw.mla_q_a.valid() ? &lw.mla_q_a : nullptr;
+		case LoraTarget::AttnQB:
+			return lw.mla_q_b.valid() ? &lw.mla_q_b : nullptr;
+		case LoraTarget::AttnKvAMqa:
+			return lw.mla_kv_a.valid() ? &lw.mla_kv_a : nullptr;
+		case LoraTarget::FfnGate:
+			return lw.ffn_gate.valid() ? &lw.ffn_gate : nullptr;
+		case LoraTarget::FfnUp:
+			return lw.ffn_up.valid() ? &lw.ffn_up : nullptr;
+		case LoraTarget::FfnDown:
+			return lw.ffn_down.valid() ? &lw.ffn_down : nullptr;
+		case LoraTarget::FfnGateUp:
+			return lw.ffn_gate_up.valid() ? &lw.ffn_gate_up : nullptr;
+		case LoraTarget::SsmOut:
+			return lw.ssm_out.valid() ? &lw.ssm_out : nullptr;
+		case LoraTarget::AttnKvB:
+		case LoraTarget::LmHead:
+		case LoraTarget::Unknown:
+			break;
+		}
+		return nullptr;
+	}
+
+	void rebuild_active_lora_map()
+	{
+		active_lora_by_key_.clear();
+		max_active_lora_rank_ = 0u;
+		for (const ActiveLoraBinding &b : active_lora_bindings_) {
+			if (b.scale == 0.0f)
+				continue;
+			auto it = lora_adapters_.find(b.adapter_id);
+			if (it == lora_adapters_.end())
+				continue;
+			for (const HipLoraTarget &lt : it->second.targets) {
+				const float eff = lt.base_scale * b.scale;
+				if (eff == 0.0f)
+					continue;
+				active_lora_by_key_[lt.base_key].push_back(
+					ActiveHipLoraEntry{&lt, eff});
+				if (lt.rank > max_active_lora_rank_)
+					max_active_lora_rank_ = lt.rank;
+			}
+		}
+	}
+
+	bool has_active_lora_for_key(LoraSlotKey key) const
+	{
+		return key.valid() && active_lora_by_key_.find(key) != active_lora_by_key_.end();
+	}
+
+	bool has_active_lora_for_weight(const HipWeight *w) const
+	{
+		if (!w || active_lora_by_key_.empty())
+			return false;
+		auto kit = weight_lora_keys_.find(w);
+		if (kit == weight_lora_keys_.end())
+			return false;
+		return active_lora_by_key_.find(kit->second) != active_lora_by_key_.end();
+	}
+
+	int ensure_lora_tmp_buf(size_t need_bytes) const
+	{
+		if (need_bytes == 0u)
+			return 0;
+		if (lora_tmp_dev_ && lora_tmp_bytes_ >= need_bytes)
+			return 0;
+		auto *self = const_cast<HipBackend *>(this);
+		self->invalidate_graphs();
+		int rc = sync_impl();
+		if (rc != 0)
+			return rc;
+		self->free_dev(self->lora_tmp_dev_);
+		self->lora_tmp_bytes_ = 0u;
+		self->lora_tmp_dev_ = self->alloc_dev(need_bytes);
+		if (!self->lora_tmp_dev_)
+			return -ENOMEM;
+		self->lora_tmp_bytes_ = need_bytes;
+		return 0;
+	}
+
+	int ensure_lora_tmp_for_scratch() const
+	{
+		if (max_active_lora_rank_ == 0u)
+			return 0;
+		const uint32_t cap = std::max<uint32_t>(128u, scratch_tokens_);
+		const size_t need_bytes = static_cast<size_t>(std::min<uint32_t>(cap, 65535u)) *
+		                          static_cast<size_t>(max_active_lora_rank_) *
+		                          sizeof(float);
+		return ensure_lora_tmp_buf(need_bytes);
+	}
+
+	int apply_active_loras_for_weight(const void *x, uint32_t n_tokens, const HipWeight &w,
+	                                  void *y) const
+	{
+		if (n_tokens == 0u || active_lora_by_key_.empty())
+			return 0;
+		auto kit = weight_lora_keys_.find(&w);
+		if (kit == weight_lora_keys_.end())
+			return 0;
+		auto ait = active_lora_by_key_.find(kit->second);
+		if (ait == active_lora_by_key_.end())
+			return 0;
+
+		for (const ActiveHipLoraEntry &entry : ait->second) {
+			const HipLoraTarget &lt = *entry.target;
+			if (!lt.a_dev || !lt.b_dev || lt.rank == 0u || lt.in_dim == 0u ||
+			    lt.out_dim == 0u || entry.eff_scale == 0.0f)
+				continue;
+			const uint32_t chunk_max = std::min<uint32_t>(n_tokens, 65535u);
+			const size_t need_bytes = static_cast<size_t>(chunk_max) *
+			                          static_cast<size_t>(lt.rank) * sizeof(float);
+			int rc = ensure_lora_tmp_buf(need_bytes);
+			if (rc != 0)
+				return rc;
+
+			const uint32_t out_stride = w.R;
+			for (uint32_t t0 = 0u; t0 < n_tokens; t0 += 65535u) {
+				const uint32_t rows = std::min<uint32_t>(65535u, n_tokens - t0);
+				const void *x_ptr =
+					static_cast<const uint8_t *>(x) +
+					static_cast<size_t>(t0) * lt.in_dim * sizeof(float);
+				void *y_ptr = ptr_add_bytes(y, static_cast<size_t>(t0) *
+				                                       out_stride * sizeof(float));
+				const unsigned int gx_a = (lt.rank + 7u) >> 3;
+				rc = launch(fn_lora_project_a_, gx_a, rows, 256u, 0u, x_ptr,
+				            static_cast<const void *>(lt.a_dev), lora_tmp_dev_,
+				            lt.in_dim, lt.rank, rows);
+				if (rc != 0)
+					return rc;
+				const unsigned int gx_b = (lt.out_dim + 255u) >> 8;
+				rc = launch(fn_lora_project_b_add_, gx_b, rows, 256u, 0u,
+				            static_cast<const void *>(lora_tmp_dev_),
+				            static_cast<const void *>(lt.b_dev), y_ptr, lt.rank,
+				            lt.out_dim, out_stride, lt.out_offset, rows,
+				            entry.eff_scale);
+				if (rc != 0)
+					return rc;
+			}
+		}
+		return 0;
+	}
 	/* DeepSeek-family MLA (mla_ops.hip): rope, compressed-KV commit / gather, absorbed Split-K decode, flash prefill, routing */
 	hipFunction_t fn_mla_rope_                 = nullptr;
 	hipFunction_t fn_mla_kv_commit_            = nullptr;
