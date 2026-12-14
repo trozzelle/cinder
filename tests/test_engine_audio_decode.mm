@@ -177,6 +177,46 @@ std::vector<uint8_t> make_sine_wav_pcm16(uint32_t sample_rate, uint16_t channels
 	return out;
 }
 
+std::vector<uint8_t> make_stereo_wav_pcm16(uint32_t sample_rate, double dur_sec, double freq_l_hz,
+                                           float amp_l, double freq_r_hz, float amp_r)
+{
+	constexpr uint16_t kChannels = 2u;
+	const uint32_t n_frames = static_cast<uint32_t>(std::llround(dur_sec * sample_rate));
+	const uint32_t data_bytes = n_frames * kChannels * 2u;
+	std::vector<uint8_t> out;
+	out.reserve(44u + data_bytes);
+
+	out.insert(out.end(), {'R', 'I', 'F', 'F'});
+	write_le32(out, 36u + data_bytes);
+	out.insert(out.end(), {'W', 'A', 'V', 'E'});
+	out.insert(out.end(), {'f', 'm', 't', ' '});
+	write_le32(out, 16u);
+	write_le16(out, 1u); /* PCM */
+	write_le16(out, kChannels);
+	write_le32(out, sample_rate);
+	write_le32(out, sample_rate * kChannels * 2u);
+	write_le16(out, static_cast<uint16_t>(kChannels * 2u));
+	write_le16(out, 16u);
+	out.insert(out.end(), {'d', 'a', 't', 'a'});
+	write_le32(out, data_bytes);
+
+	constexpr double kTwoPi = 6.28318530717958647692;
+	auto quant_sample = [](double s) -> uint16_t {
+		const int32_t q = std::clamp<int32_t>(
+			static_cast<int32_t>(std::llround(s * 32767.0)), -32768, 32767);
+		return static_cast<uint16_t>(static_cast<int16_t>(q));
+	};
+	for (uint32_t i = 0u; i < n_frames; ++i) {
+		const double sl =
+			amp_l * std::sin(kTwoPi * freq_l_hz * static_cast<double>(i) / sample_rate);
+		const double sr =
+			amp_r * std::sin(kTwoPi * freq_r_hz * static_cast<double>(i) / sample_rate);
+		write_le16(out, quant_sample(sl));
+		write_le16(out, quant_sample(sr));
+	}
+	return out;
+}
+
 double dft_magnitude(const std::vector<float> &pcm, uint32_t sr, double freq_hz)
 {
 	if (pcm.size() < 64u)
@@ -215,7 +255,9 @@ void check_spectral_peak(const DecodedAudio &aud, double expected_hz, double exp
 	CHECK(peak > off2 * 15.0);
 }
 
-bool write_synthetic_m4a(const fs::path &path, double dur_sec, double freq_hz)
+bool write_synthetic_m4a(const fs::path &path, double dur_sec, double freq_l_hz,
+                         uint32_t channels = 1u, double freq_r_hz = 0.0, float amp_l = 0.5f,
+                         float amp_r = 0.5f)
 {
 	@autoreleasepool {
 		std::error_code ec;
@@ -229,7 +271,7 @@ bool write_synthetic_m4a(const fs::path &path, double dur_sec, double freq_hz)
 		AudioStreamBasicDescription out_asbd{};
 		out_asbd.mFormatID = kAudioFormatMPEG4AAC;
 		out_asbd.mSampleRate = 44100.0;
-		out_asbd.mChannelsPerFrame = 1u;
+		out_asbd.mChannelsPerFrame = channels;
 
 		ExtAudioFileRef ext = nullptr;
 		OSStatus st = ExtAudioFileCreateWithURL((__bridge CFURLRef)url, kAudioFileM4AType,
@@ -243,10 +285,10 @@ bool write_synthetic_m4a(const fs::path &path, double dur_sec, double freq_hz)
 		in_asbd.mFormatID = kAudioFormatLinearPCM;
 		in_asbd.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
 		in_asbd.mBitsPerChannel = 32u;
-		in_asbd.mChannelsPerFrame = 1u;
+		in_asbd.mChannelsPerFrame = channels;
 		in_asbd.mFramesPerPacket = 1u;
-		in_asbd.mBytesPerFrame = sizeof(float);
-		in_asbd.mBytesPerPacket = sizeof(float);
+		in_asbd.mBytesPerFrame = channels * sizeof(float);
+		in_asbd.mBytesPerPacket = channels * sizeof(float);
 
 		st = ExtAudioFileSetProperty(ext, kExtAudioFileProperty_ClientDataFormat,
 		                             sizeof(in_asbd), &in_asbd);
@@ -257,11 +299,17 @@ bool write_synthetic_m4a(const fs::path &path, double dur_sec, double freq_hz)
 
 		const uint32_t total_frames =
 			static_cast<uint32_t>(std::llround(dur_sec * 44100.0));
-		std::vector<float> pcm(total_frames);
+		std::vector<float> pcm(static_cast<size_t>(total_frames) * channels);
 		constexpr double kTwoPi = 6.28318530717958647692;
 		for (uint32_t i = 0u; i < total_frames; ++i) {
-			pcm[i] =
-				0.5f * static_cast<float>(std::sin(kTwoPi * freq_hz * i / 44100.0));
+			pcm[static_cast<size_t>(i) * channels] =
+				amp_l *
+				static_cast<float>(std::sin(kTwoPi * freq_l_hz * i / 44100.0));
+			if (channels > 1u) {
+				pcm[static_cast<size_t>(i) * channels + 1u] =
+					amp_r * static_cast<float>(
+							std::sin(kTwoPi * freq_r_hz * i / 44100.0));
+			}
 		}
 
 		uint32_t offset = 0u;
@@ -269,9 +317,9 @@ bool write_synthetic_m4a(const fs::path &path, double dur_sec, double freq_hz)
 			const UInt32 chunk = std::min<UInt32>(total_frames - offset, 4096u);
 			AudioBufferList abl{};
 			abl.mNumberBuffers = 1u;
-			abl.mBuffers[0].mNumberChannels = 1u;
-			abl.mBuffers[0].mDataByteSize = chunk * sizeof(float);
-			abl.mBuffers[0].mData = pcm.data() + offset;
+			abl.mBuffers[0].mNumberChannels = channels;
+			abl.mBuffers[0].mDataByteSize = chunk * channels * sizeof(float);
+			abl.mBuffers[0].mData = pcm.data() + static_cast<size_t>(offset) * channels;
 			st = ExtAudioFileWrite(ext, chunk, &abl);
 			if (st != noErr) {
 				ExtAudioFileDispose(ext);
@@ -286,7 +334,8 @@ bool write_synthetic_m4a(const fs::path &path, double dur_sec, double freq_hz)
 }
 
 bool write_synthetic_mp4_audio(const fs::path &path, AVFileType file_type, bool with_video,
-                               double dur_sec, double freq_hz)
+                               double dur_sec, double freq_l_hz, uint32_t channels = 1u,
+                               double freq_r_hz = 0.0, float amp_l = 0.5f, float amp_r = 0.5f)
 {
 	@autoreleasepool {
 		std::error_code ec;
@@ -307,8 +356,8 @@ bool write_synthetic_mp4_audio(const fs::path &path, AVFileType file_type, bool 
 		NSDictionary *audio_settings = @{
 			AVFormatIDKey : @(kAudioFormatMPEG4AAC),
 			AVSampleRateKey : @44100.0,
-			AVNumberOfChannelsKey : @1,
-			AVEncoderBitRateKey : @64000,
+			AVNumberOfChannelsKey : @(channels),
+			AVEncoderBitRateKey : @(channels > 1u ? 128000 : 64000),
 		};
 		ObjCPtr<AVAssetWriterInput *> audio_in([[AVAssetWriterInput alloc]
 			initWithMediaType:AVMediaTypeAudio
@@ -383,10 +432,10 @@ bool write_synthetic_mp4_audio(const fs::path &path, AVFileType file_type, bool 
 		asbd.mFormatID = kAudioFormatLinearPCM;
 		asbd.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
 		asbd.mBitsPerChannel = 32u;
-		asbd.mChannelsPerFrame = 1u;
+		asbd.mChannelsPerFrame = channels;
 		asbd.mFramesPerPacket = 1u;
-		asbd.mBytesPerFrame = sizeof(float);
-		asbd.mBytesPerPacket = sizeof(float);
+		asbd.mBytesPerFrame = channels * sizeof(float);
+		asbd.mBytesPerPacket = channels * sizeof(float);
 
 		CMAudioFormatDescriptionRef raw_fmt = nullptr;
 		if (CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &asbd, 0u, nullptr, 0u,
@@ -397,11 +446,17 @@ bool write_synthetic_mp4_audio(const fs::path &path, AVFileType file_type, bool 
 
 		const uint32_t total_frames =
 			static_cast<uint32_t>(std::llround(dur_sec * 44100.0));
-		std::vector<float> pcm(total_frames);
+		std::vector<float> pcm(static_cast<size_t>(total_frames) * channels);
 		constexpr double kTwoPi = 6.28318530717958647692;
 		for (uint32_t i = 0u; i < total_frames; ++i) {
-			pcm[i] =
-				0.5f * static_cast<float>(std::sin(kTwoPi * freq_hz * i / 44100.0));
+			pcm[static_cast<size_t>(i) * channels] =
+				amp_l *
+				static_cast<float>(std::sin(kTwoPi * freq_l_hz * i / 44100.0));
+			if (channels > 1u) {
+				pcm[static_cast<size_t>(i) * channels + 1u] =
+					amp_r * static_cast<float>(
+							std::sin(kTwoPi * freq_r_hz * i / 44100.0));
+			}
 		}
 
 		uint32_t offset = 0u;
@@ -420,7 +475,7 @@ bool write_synthetic_mp4_audio(const fs::path &path, AVFileType file_type, bool 
 			timing.duration = CMTimeMake(1, 44100);
 			timing.presentationTimeStamp = CMTimeMake(offset, 44100);
 			timing.decodeTimeStamp = kCMTimeInvalid;
-			const size_t sample_size = sizeof(float);
+			const size_t sample_size = channels * sizeof(float);
 			if (CMSampleBufferCreate(kCFAllocatorDefault, nullptr, false, nullptr,
 			                         nullptr, fmt.p, static_cast<CMItemCount>(chunk), 1,
 			                         &timing, 1, &sample_size, &raw_sb) != noErr ||
@@ -430,9 +485,9 @@ bool write_synthetic_mp4_audio(const fs::path &path, AVFileType file_type, bool 
 
 			AudioBufferList abl{};
 			abl.mNumberBuffers = 1u;
-			abl.mBuffers[0].mNumberChannels = 1u;
-			abl.mBuffers[0].mDataByteSize = chunk * sizeof(float);
-			abl.mBuffers[0].mData = pcm.data() + offset;
+			abl.mBuffers[0].mNumberChannels = channels;
+			abl.mBuffers[0].mDataByteSize = chunk * channels * sizeof(float);
+			abl.mBuffers[0].mData = pcm.data() + static_cast<size_t>(offset) * channels;
 			if (CMSampleBufferSetDataBufferFromAudioBufferList(
 				    sb.p, kCFAllocatorDefault, kCFAllocatorDefault, 0u, &abl) !=
 			    noErr)
@@ -491,6 +546,26 @@ void test_wav_decode(const fs::path &root)
 	DecodedAudio aud_44k;
 	CHECK(audio_decode_bytes(wav_44k.data(), wav_44k.size(), "", opt, aud_44k, &err) == 0);
 	check_spectral_peak(aud_44k, 1000.0, 1.2);
+
+	/* Asymmetric stereo WAV: ch0 silent, ch1 carrying 900 Hz tone (AudioToolbox) */
+	const std::vector<uint8_t> wav_asym =
+		make_stereo_wav_pcm16(44100u, 1.2, 0.0, 0.0f, 900.0, 0.8f);
+	DecodedAudio aud_asym;
+	CHECK(audio_decode_bytes(wav_asym.data(), wav_asym.size(), "asym.wav", opt, aud_asym,
+	                         &err) == 0);
+	check_spectral_peak(aud_asym, 900.0, 1.2);
+
+	/* Distinct L/R stereo WAV: ch0 @ 600 Hz, ch1 @ 1100 Hz -> both survive mean downmix */
+	const std::vector<uint8_t> wav_dual =
+		make_stereo_wav_pcm16(44100u, 1.2, 600.0, 0.6f, 1100.0, 0.6f);
+	DecodedAudio aud_dual;
+	CHECK(audio_decode_bytes(wav_dual.data(), wav_dual.size(), "dual.wav", opt, aud_dual,
+	                         &err) == 0);
+	CHECK(aud_dual.sample_rate == 16000u);
+	CHECK_NEAR(aud_dual.duration_sec, 1.2, 0.15);
+	CHECK(dft_magnitude(aud_dual.pcm, aud_dual.sample_rate, 600.0) > 0.10);
+	CHECK(dft_magnitude(aud_dual.pcm, aud_dual.sample_rate, 1100.0) > 0.10);
+	CHECK(dft_magnitude(aud_dual.pcm, aud_dual.sample_rate, 300.0) < 0.01);
 }
 
 void test_m4a_and_mp4_decode(const fs::path &root)
@@ -542,6 +617,50 @@ void test_m4a_and_mp4_decode(const fs::path &root)
 	CHECK(audio_decode_bytes(mov_bytes.data(), mov_bytes.size(), "clip.mov", opt, mov_mem,
 	                         &err) == 0);
 	check_spectral_peak(mov_mem, 780.0, 1.2);
+
+	/* Asymmetric stereo M4A (ch0 silent, ch1 @ 850 Hz) -> AudioToolbox stereo downmix */
+	const fs::path m4a_asym_path = root / "synth_asym_stereo.m4a";
+	CHECK(write_synthetic_m4a(m4a_asym_path, 1.2, 0.0, 2u, 850.0, 0.0f, 0.8f));
+	const std::vector<uint8_t> m4a_asym_bytes = read_file_bytes(m4a_asym_path);
+	CHECK(!m4a_asym_bytes.empty());
+
+	DecodedAudio m4a_asym_file;
+	CHECK(audio_decode_file(m4a_asym_path.string(), opt, m4a_asym_file, &err) == 0);
+	check_spectral_peak(m4a_asym_file, 850.0, 1.2);
+
+	DecodedAudio m4a_asym_mem;
+	CHECK(audio_decode_bytes(m4a_asym_bytes.data(), m4a_asym_bytes.size(), "asym.m4a", opt,
+	                         m4a_asym_mem, &err) == 0);
+	check_spectral_peak(m4a_asym_mem, 850.0, 1.2);
+
+	/* Asymmetric stereo MOV with H.264 video + stereo AAC (ch0 silent, ch1 @ 780 Hz) ->
+	 * AVFoundation stereo downmix */
+	const fs::path mov_asym_path = root / "synth_asym_av.mov";
+	CHECK(write_synthetic_mp4_audio(mov_asym_path, AVFileTypeQuickTimeMovie, true, 1.2, 0.0, 2u,
+	                                780.0, 0.0f, 0.8f));
+	const std::vector<uint8_t> mov_asym_bytes = read_file_bytes(mov_asym_path);
+	CHECK(!mov_asym_bytes.empty());
+
+	DecodedAudio mov_asym_file;
+	CHECK(audio_decode_file(mov_asym_path.string(), opt, mov_asym_file, &err) == 0);
+	check_spectral_peak(mov_asym_file, 780.0, 1.2);
+
+	DecodedAudio mov_asym_mem;
+	CHECK(audio_decode_bytes(mov_asym_bytes.data(), mov_asym_bytes.size(), "asym.mov", opt,
+	                         mov_asym_mem, &err) == 0);
+	check_spectral_peak(mov_asym_mem, 780.0, 1.2);
+
+	/* Distinct L/R stereo MOV with video (ch0 @ 600 Hz, ch1 @ 1100 Hz) */
+	const fs::path mov_dual_path = root / "synth_dual_av.mov";
+	CHECK(write_synthetic_mp4_audio(mov_dual_path, AVFileTypeQuickTimeMovie, true, 1.2, 600.0,
+	                                2u, 1100.0, 0.6f, 0.6f));
+	DecodedAudio mov_dual_file;
+	CHECK(audio_decode_file(mov_dual_path.string(), opt, mov_dual_file, &err) == 0);
+	CHECK(mov_dual_file.sample_rate == 16000u);
+	CHECK_NEAR(mov_dual_file.duration_sec, 1.2, 0.15);
+	CHECK(dft_magnitude(mov_dual_file.pcm, mov_dual_file.sample_rate, 600.0) > 0.10);
+	CHECK(dft_magnitude(mov_dual_file.pcm, mov_dual_file.sample_rate, 1100.0) > 0.10);
+	CHECK(dft_magnitude(mov_dual_file.pcm, mov_dual_file.sample_rate, 300.0) < 0.01);
 }
 
 void test_errors_and_security(const fs::path &root)

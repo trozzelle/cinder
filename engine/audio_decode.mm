@@ -342,6 +342,30 @@ int validate_options(const AudioDecodeOptions &opt, std::string *err)
 	return 0;
 }
 
+void append_downmixed_interleaved_f32(const float *src, size_t n_frames, uint32_t channels,
+                                      std::vector<float> &dst)
+{
+	const size_t prev_sz = dst.size();
+	dst.resize(prev_sz + n_frames);
+	if (channels == 1u) {
+		for (size_t i = 0u; i < n_frames; ++i) {
+			const float s = src[i];
+			dst[prev_sz + i] = std::isfinite(s) ? s : 0.0f;
+		}
+		return;
+	}
+	for (size_t i = 0u; i < n_frames; ++i) {
+		float sum = 0.0f;
+		const size_t base = i * static_cast<size_t>(channels);
+		for (uint32_t c = 0u; c < channels; ++c) {
+			const float s = src[base + c];
+			sum += std::isfinite(s) ? s : 0.0f;
+		}
+		const float mean = sum / static_cast<float>(channels);
+		dst[prev_sz + i] = std::isfinite(mean) ? mean : 0.0f;
+	}
+}
+
 int decode_audiotoolbox_bytes(const uint8_t *data, size_t len, std::string_view filename_hint,
                               const AudioDecodeOptions &opt, uint64_t max_frames, DecodedAudio &out,
                               std::string *err)
@@ -388,26 +412,30 @@ int decode_audiotoolbox_bytes(const uint8_t *data, size_t len, std::string_view 
 			return fail(err, "audio duration exceeds max_duration_sec", -EFBIG);
 	}
 
+	const UInt32 ch = file_asbd.mChannelsPerFrame;
+	if (ch < 1u || ch > 64u)
+		return fail(err, "unsupported audio channel count", -EINVAL);
+
 	AudioStreamBasicDescription client_asbd{};
 	client_asbd.mSampleRate = static_cast<Float64>(opt.target_sample_rate);
 	client_asbd.mFormatID = kAudioFormatLinearPCM;
 	client_asbd.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
 	client_asbd.mBitsPerChannel = 32u;
-	client_asbd.mChannelsPerFrame = 1u;
+	client_asbd.mChannelsPerFrame = ch;
 	client_asbd.mFramesPerPacket = 1u;
-	client_asbd.mBytesPerFrame = sizeof(float);
-	client_asbd.mBytesPerPacket = sizeof(float);
+	client_asbd.mBytesPerFrame = ch * sizeof(float);
+	client_asbd.mBytesPerPacket = ch * sizeof(float);
 
 	st = ExtAudioFileSetProperty(ext.id, kExtAudioFileProperty_ClientDataFormat,
 	                             sizeof(client_asbd), &client_asbd);
 	if (st != noErr)
 		return fail(err, "failed to configure AudioToolbox PCM output format", -EINVAL);
 
-	std::vector<float> chunk(kAudioReadChunkFrames, 0.0f);
+	std::vector<float> chunk(static_cast<size_t>(kAudioReadChunkFrames) * ch, 0.0f);
 	for (;;) {
 		AudioBufferList abl{};
 		abl.mNumberBuffers = 1u;
-		abl.mBuffers[0].mNumberChannels = 1u;
+		abl.mBuffers[0].mNumberChannels = ch;
 		abl.mBuffers[0].mDataByteSize = static_cast<UInt32>(chunk.size() * sizeof(float));
 		abl.mBuffers[0].mData = chunk.data();
 
@@ -423,12 +451,7 @@ int decode_audiotoolbox_bytes(const uint8_t *data, size_t len, std::string_view 
 			out = DecodedAudio{};
 			return fail(err, "decoded audio duration exceeds max_duration_sec", -EFBIG);
 		}
-		const size_t prev_sz = out.pcm.size();
-		out.pcm.resize(prev_sz + io_frames);
-		for (UInt32 i = 0u; i < io_frames; ++i) {
-			const float s = chunk[i];
-			out.pcm[prev_sz + i] = std::isfinite(s) ? s : 0.0f;
-		}
+		append_downmixed_interleaved_f32(chunk.data(), io_frames, ch, out.pcm);
 	}
 
 	if (out.pcm.empty())
@@ -444,6 +467,43 @@ struct TrackLoadResult {
 	NSArray<AVAssetTrack *> *tracks = nil;
 	NSError *error = nil;
 };
+
+int append_avfoundation_sample_buffer(CMSampleBufferRef sb, uint64_t max_frames, DecodedAudio &out,
+                                      std::string *err)
+{
+	size_t needed_size = 0u;
+	OSStatus st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+		sb, &needed_size, nullptr, 0u, nullptr, nullptr, 0u, nullptr);
+	if (st != noErr || needed_size < sizeof(AudioBufferList))
+		return fail(err, "failed to inspect audio sample buffer", -EINVAL);
+
+	std::vector<uint8_t> abl_storage(needed_size, 0u);
+	AudioBufferList *abl = reinterpret_cast<AudioBufferList *>(abl_storage.data());
+	CMBlockBufferRef raw_bb = nullptr;
+	st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+		sb, nullptr, abl, needed_size, kCFAllocatorDefault, kCFAllocatorDefault,
+		kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &raw_bb);
+	CFPtr<CMBlockBufferRef> bb(raw_bb);
+	if (st != noErr)
+		return fail(err, "failed to read audio sample buffer", -EINVAL);
+
+	for (UInt32 b = 0u; b < abl->mNumberBuffers; ++b) {
+		const AudioBuffer &ab = abl->mBuffers[b];
+		if (!ab.mData || ab.mDataByteSize == 0u)
+			continue;
+		if (ab.mNumberChannels < 1u || ab.mNumberChannels > 64u)
+			return fail(err, "unsupported channel count from AVAssetReader", -EINVAL);
+		const size_t frame_bytes = static_cast<size_t>(ab.mNumberChannels) * sizeof(float);
+		if ((ab.mDataByteSize % frame_bytes) != 0u)
+			return fail(err, "unaligned PCM buffer from AVAssetReader", -EINVAL);
+		const size_t n_frames = ab.mDataByteSize / frame_bytes;
+		if (n_frames > max_frames - out.pcm.size())
+			return fail(err, "decoded audio duration exceeds max_duration_sec", -EFBIG);
+		append_downmixed_interleaved_f32(static_cast<const float *>(ab.mData), n_frames,
+		                                 ab.mNumberChannels, out.pcm);
+	}
+	return 0;
+}
 
 int decode_avfoundation_url(NSURL *url, const AudioDecodeOptions &opt, uint64_t max_frames,
                             DecodedAudio &out, std::string *err, const char *override_mime)
@@ -535,7 +595,6 @@ int decode_avfoundation_url(NSURL *url, const AudioDecodeOptions &opt, uint64_t 
 		NSDictionary *out_settings = @{
 			AVFormatIDKey : @(kAudioFormatLinearPCM),
 			AVSampleRateKey : @(static_cast<double>(opt.target_sample_rate)),
-			AVNumberOfChannelsKey : @1,
 			AVLinearPCMBitDepthKey : @32,
 			AVLinearPCMIsFloatKey : @YES,
 			AVLinearPCMIsBigEndianKey : @NO,
@@ -561,62 +620,27 @@ int decode_avfoundation_url(NSURL *url, const AudioDecodeOptions &opt, uint64_t 
 			return fail(err, msg.c_str(), -EINVAL);
 		}
 
+		int loop_rc = 0;
+		std::string loop_err;
 		for (;;) {
-			CFPtr<CMSampleBufferRef> sb([output.p copyNextSampleBuffer]);
-			if (!sb.p)
+			bool done = false;
+			@autoreleasepool {
+				CFPtr<CMSampleBufferRef> sb([output.p copyNextSampleBuffer]);
+				if (!sb.p) {
+					done = true;
+				} else {
+					loop_rc = append_avfoundation_sample_buffer(
+						sb.p, max_frames, out, &loop_err);
+					if (loop_rc != 0) {
+						[reader.p cancelReading];
+						out = DecodedAudio{};
+					}
+				}
+			}
+			if (loop_rc != 0)
+				return fail(err, loop_err.c_str(), loop_rc);
+			if (done)
 				break;
-
-			size_t needed_size = 0u;
-			OSStatus st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-				sb.p, &needed_size, nullptr, 0u, nullptr, nullptr, 0u, nullptr);
-			if (st != noErr || needed_size < sizeof(AudioBufferList)) {
-				[reader.p cancelReading];
-				out = DecodedAudio{};
-				return fail(err, "failed to inspect audio sample buffer", -EINVAL);
-			}
-
-			std::vector<uint8_t> abl_storage(needed_size, 0u);
-			AudioBufferList *abl =
-				reinterpret_cast<AudioBufferList *>(abl_storage.data());
-			CMBlockBufferRef raw_bb = nullptr;
-			st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-				sb.p, nullptr, abl, needed_size, kCFAllocatorDefault,
-				kCFAllocatorDefault,
-				kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &raw_bb);
-			CFPtr<CMBlockBufferRef> bb(raw_bb);
-			if (st != noErr) {
-				[reader.p cancelReading];
-				out = DecodedAudio{};
-				return fail(err, "failed to read audio sample buffer", -EINVAL);
-			}
-
-			for (UInt32 b = 0u; b < abl->mNumberBuffers; ++b) {
-				const AudioBuffer &ab = abl->mBuffers[b];
-				if (!ab.mData || ab.mDataByteSize == 0u)
-					continue;
-				if ((ab.mDataByteSize % sizeof(float)) != 0u) {
-					[reader.p cancelReading];
-					out = DecodedAudio{};
-					return fail(err, "unaligned PCM buffer from AVAssetReader",
-					            -EINVAL);
-				}
-				const size_t n_floats = ab.mDataByteSize / sizeof(float);
-				if (n_floats > max_frames - out.pcm.size()) {
-					[reader.p cancelReading];
-					out = DecodedAudio{};
-					return fail(
-						err,
-						"decoded audio duration exceeds max_duration_sec",
-						-EFBIG);
-				}
-				const float *src = static_cast<const float *>(ab.mData);
-				const size_t prev_sz = out.pcm.size();
-				out.pcm.resize(prev_sz + n_floats);
-				for (size_t i = 0u; i < n_floats; ++i) {
-					const float s = src[i];
-					out.pcm[prev_sz + i] = std::isfinite(s) ? s : 0.0f;
-				}
-			}
 		}
 
 		if ([reader.p status] != AVAssetReaderStatusCompleted) {
@@ -782,36 +806,7 @@ int audio_decode_file(const std::string &path, const AudioDecodeOptions &opt, De
 	if (bytes.empty())
 		return fail(err, "empty audio file", -EINVAL);
 
-	const uint64_t max_frames = static_cast<uint64_t>(opt.max_duration_sec) *
-	                            static_cast<uint64_t>(opt.target_sample_rate);
-
-	std::string at_err;
-	const int at_rc = decode_audiotoolbox_bytes(bytes.data(), bytes.size(), resolved_path, opt,
-	                                            max_frames, out, &at_err);
-	if (at_rc == 0)
-		return 0;
-	if (at_rc == -EFBIG || at_rc == -ENOMEM)
-		return fail(err, at_err.c_str(), at_rc);
-
-	const std::string ext_file = lower_ext(resolved_path);
-	const std::string ext_det = detect_container_ext(bytes.data(), bytes.size(), resolved_path);
-	const char *override_mime =
-		(ext_file == ext_det && !ext_file.empty()) ? nullptr : mime_for_audio_ext(ext_det);
-
-	@autoreleasepool {
-		NSString *ns_path = [NSString stringWithUTF8String:resolved_path.c_str()];
-		NSURL *url = ns_path ? [NSURL fileURLWithPath:ns_path] : nil;
-		std::string av_err;
-		const int av_rc =
-			decode_avfoundation_url(url, opt, max_frames, out, &av_err, override_mime);
-		if (av_rc == 0)
-			return 0;
-		if (av_rc == -EFBIG || av_rc == -ETIMEDOUT || av_rc == -ENOMEM)
-			return fail(err, av_err.c_str(), av_rc);
-		if (err)
-			*err = !av_err.empty() ? av_err : at_err;
-		return av_rc;
-	}
+	return audio_decode_bytes(bytes.data(), bytes.size(), resolved_path, opt, out, err);
 }
 
 } /* namespace cinder */

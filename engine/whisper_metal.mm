@@ -264,20 +264,24 @@ public:
 			return rc != 0 ? rc : -ENODEV;
 		void *raw_dev = macrdna_metal_ctx_mtl_device(mctx_);
 		void *raw_queue = macrdna_metal_ctx_mtl_queue(mctx_);
-		if (raw_dev == nullptr || raw_queue == nullptr)
+		if (raw_dev == nullptr || raw_queue == nullptr) {
+			shutdown();
 			return -ENODEV;
+		}
 
 		@autoreleasepool {
 			device_ = [static_cast<id<MTLDevice>>(raw_dev) retain];
 			queue_ = [static_cast<id<MTLCommandQueue>>(raw_queue) retain];
 			dummy_ = [device_ newBufferWithLength:64u
 						      options:MTLResourceStorageModeShared];
-			if (dummy_ == nil)
-				return -ENOMEM;
-			std::memset([dummy_ contents], 0, 64u);
-			rc = load_library();
-			if (rc == 0)
-				rc = build_pipelines();
+			if (dummy_ == nil) {
+				rc = -ENOMEM;
+			} else {
+				std::memset([dummy_ contents], 0, 64u);
+				rc = load_library();
+				if (rc == 0)
+					rc = build_pipelines();
+			}
 		}
 		if (rc != 0)
 			shutdown();
@@ -347,6 +351,7 @@ public:
 			return -EINVAL;
 		}
 
+		enc_frames_ = 0u;
 		@autoreleasepool {
 			int rc = ensure_enc_scratch(c1_len, c2_len);
 			if (rc != 0) {

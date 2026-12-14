@@ -467,14 +467,13 @@ int32_t argmax(const std::vector<float> &v)
 
 void run_parity_suite(const std::string &label, bool mlx_layout, bool tied, uint32_t n_mels,
                       uint32_t d_model, uint32_t ffn_dim, uint32_t n_heads, uint32_t enc_layers,
-                      uint32_t dec_layers, uint32_t n_mel_frames)
+                      uint32_t dec_layers, uint32_t max_src_pos, uint32_t vocab_size,
+                      uint32_t n_mel_frames, uint32_t second_n_mel_frames = 0u)
 {
 	TempDir td(label.c_str());
-	constexpr uint32_t kMaxSrcPos = 64u;
 	constexpr uint32_t kMaxTgtPos = 48u;
-	constexpr uint32_t kVocabSize = 128u;
 	write_synthetic_whisper(td.path, mlx_layout, tied, n_mels, d_model, ffn_dim, n_heads,
-	                        enc_layers, dec_layers, kMaxSrcPos, kMaxTgtPos, kVocabSize);
+	                        enc_layers, dec_layers, max_src_pos, kMaxTgtPos, vocab_size);
 
 	std::unique_ptr<ModelStore> store;
 	std::string err;
@@ -536,7 +535,7 @@ void run_parity_suite(const std::string &label, bool mlx_layout, bool tied, uint
 		CHECK(mtl->encode_mel(nullptr, n_mels, n_mel_frames, &err) == -EINVAL);
 		CHECK(mtl->encode_mel(mel.data(), n_mels + 1u, n_mel_frames, &err) == -EINVAL);
 		CHECK(mtl->encode_mel(mel.data(), n_mels, 0u, &err) == -EINVAL);
-		CHECK(mtl->encode_mel(mel.data(), n_mels, kMaxSrcPos * 2u + 2u, &err) == -EINVAL);
+		CHECK(mtl->encode_mel(mel.data(), n_mels, max_src_pos * 2u + 2u, &err) == -EINVAL);
 	}
 
 	CHECKF(mtl->encode_mel(mel.data(), n_mels, n_mel_frames, &err) == 0, "%s: metal encode: %s",
@@ -552,7 +551,7 @@ void run_parity_suite(const std::string &label, bool mlx_layout, bool tied, uint
 	{
 		std::vector<float> dummy_out;
 		const int32_t neg_tok = -1;
-		const int32_t oob_tok = static_cast<int32_t>(kVocabSize);
+		const int32_t oob_tok = static_cast<int32_t>(vocab_size);
 		CHECK(mtl->decode_tokens(nullptr, 1u, 0u, dummy_out, &err) == -EINVAL);
 		CHECK(mtl->decode_tokens(prefill.data(), 0u, 0u, dummy_out, &err) == -EINVAL);
 		CHECK(mtl->decode_tokens(prefill.data(), 1u, kMaxTgtPos, dummy_out, &err) ==
@@ -599,6 +598,57 @@ void run_parity_suite(const std::string &label, bool mlx_layout, bool tied, uint
 		CHECKF(max_abs_diff(replay_step, mtl_step_logits[s]) < 1e-6,
 		       "%s: reset_decoder_kv replay step %zu diverged", label.c_str(), s);
 	}
+
+	/* Optional second encode_mel on the same backend instance (scratch realloc + cross-K/V overwrite) */
+	if (second_n_mel_frames > 0u) {
+		const std::vector<float> mel2 =
+			det_vec(static_cast<size_t>(n_mels) * second_n_mel_frames, 888u, 0.5f);
+		CHECKF(cpu->encode_mel(mel2.data(), n_mels, second_n_mel_frames, &err) == 0,
+		       "%s: cpu encode2: %s", label.c_str(), err.c_str());
+		std::vector<float> cpu_enc2;
+		CHECK(cpu->debug_copy_encoder_hidden(cpu_enc2, &err) == 0);
+
+		std::vector<float> cpu_prefill2;
+		CHECK(cpu->decode_tokens(prefill.data(), static_cast<uint32_t>(prefill.size()), 0u,
+		                         cpu_prefill2, &err) == 0);
+		std::vector<std::vector<float>> cpu_steps2(steps.size());
+		for (size_t s = 0u; s < steps.size(); ++s) {
+			const uint32_t pos = static_cast<uint32_t>(prefill.size() + s);
+			CHECK(cpu->decode_tokens(&steps[s], 1u, pos, cpu_steps2[s], &err) == 0);
+		}
+
+		CHECKF(mtl->encode_mel(mel2.data(), n_mels, second_n_mel_frames, &err) == 0,
+		       "%s: metal encode2: %s", label.c_str(), err.c_str());
+		std::vector<float> mtl_enc2;
+		CHECK(mtl->debug_copy_encoder_hidden(mtl_enc2, &err) == 0);
+		const double enc2_diff = max_abs_diff(mtl_enc2, cpu_enc2);
+		CHECKF(enc2_diff < 5e-3, "%s: encode2 hidden max_abs=%.3e (>= 5e-3)", label.c_str(),
+		       enc2_diff);
+
+		std::vector<float> mtl_prefill2;
+		CHECKF(mtl->decode_tokens(prefill.data(), static_cast<uint32_t>(prefill.size()), 0u,
+		                          mtl_prefill2, &err) == 0,
+		       "%s: metal prefill2: %s", label.c_str(), err.c_str());
+		const double prefill2_diff = max_abs_diff(mtl_prefill2, cpu_prefill2);
+		CHECKF(prefill2_diff < 5e-3, "%s: prefill2 logits max_abs=%.3e (>= 5e-3)",
+		       label.c_str(), prefill2_diff);
+		CHECKF(argmax(mtl_prefill2) == argmax(cpu_prefill2),
+		       "%s: prefill2 argmax mismatch (%d vs %d)", label.c_str(),
+		       argmax(mtl_prefill2), argmax(cpu_prefill2));
+
+		for (size_t s = 0u; s < steps.size(); ++s) {
+			const uint32_t pos = static_cast<uint32_t>(prefill.size() + s);
+			std::vector<float> mtl_step2;
+			CHECKF(mtl->decode_tokens(&steps[s], 1u, pos, mtl_step2, &err) == 0,
+			       "%s: metal step2 %zu: %s", label.c_str(), s, err.c_str());
+			const double step2_diff = max_abs_diff(mtl_step2, cpu_steps2[s]);
+			CHECKF(step2_diff < 5e-3, "%s: step2 %zu logits max_abs=%.3e (>= 5e-3)",
+			       label.c_str(), s, step2_diff);
+			CHECKF(argmax(mtl_step2) == argmax(cpu_steps2[s]),
+			       "%s: step2 %zu argmax mismatch (%d vs %d)", label.c_str(), s,
+			       argmax(mtl_step2), argmax(cpu_steps2[s]));
+		}
+	}
 }
 
 } /* namespace */
@@ -608,15 +658,24 @@ int main()
 	const char *skip_env = std::getenv("CINDER_TEST_SKIP_METAL");
 	g_skip_metal = (skip_env && std::strcmp(skip_env, "1") == 0);
 
-	/* 1. 80-mel / untied proj_out, 10 encoder layers (exercises CB chunking) & 2 decoder layers */
+	/* 1. 80-mel / untied proj_out, 10 encoder & 9 decoder layers (CB chunking), odd vocab 131 */
 	run_parity_suite("80mel_untied", /*mlx_layout=*/false, /*tied=*/false, /*n_mels=*/80u,
 	                 /*d_model=*/64u, /*ffn_dim=*/256u, /*n_heads=*/4u, /*enc_layers=*/10u,
-	                 /*dec_layers=*/2u, /*n_mel_frames=*/32u);
+	                 /*dec_layers=*/9u, /*max_src_pos=*/1500u, /*vocab_size=*/131u,
+	                 /*n_mel_frames=*/32u);
 
 	/* 2. 128-mel / tied embeddings, MLX quantized layout + sinusoidal encoder pos_emb */
 	run_parity_suite("128mel_tied_mlx", /*mlx_layout=*/true, /*tied=*/true, /*n_mels=*/128u,
 	                 /*d_model=*/64u, /*ffn_dim=*/256u, /*n_heads=*/4u, /*enc_layers=*/2u,
-	                 /*dec_layers=*/2u, /*n_mel_frames=*/30u);
+	                 /*dec_layers=*/2u, /*max_src_pos=*/1500u, /*vocab_size=*/131u,
+	                 /*n_mel_frames=*/30u);
+
+	/* 3. Sequential short -> long (>= 520 mel frames -> >= 260 enc frames > 2*128 TG) realloc &
+	 * multi-tile online-softmax rescaling + 9 decoder layers + odd vocab 131 */
+	run_parity_suite("long_seq_realloc", /*mlx_layout=*/false, /*tied=*/true, /*n_mels=*/80u,
+	                 /*d_model=*/64u, /*ffn_dim=*/256u, /*n_heads=*/4u, /*enc_layers=*/2u,
+	                 /*dec_layers=*/9u, /*max_src_pos=*/1500u, /*vocab_size=*/131u,
+	                 /*n_mel_frames=*/32u, /*second_n_mel_frames=*/524u);
 
 	if (g_failures == 0)
 		std::printf("test_engine_whisper_metal: PASS%s\n",
