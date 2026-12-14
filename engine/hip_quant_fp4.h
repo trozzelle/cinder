@@ -13,8 +13,9 @@
 
 namespace cinder {
 
-/* Kernel handles resolved from the HSACO by load_functions (all 6 or none). */
+/* Kernel handles resolved from the HSACO by load_functions (all 8 or none). */
 struct Fp4HipState {
+	hipFunction_t fn_embed = nullptr;                 /* embed_lookup_fp4 */
 	hipFunction_t fn_gemv                  = nullptr; /* matmul_fp4_gemv */
 	hipFunction_t fn_wmma                  = nullptr; /* matmul_fp4_wmma */
 	hipFunction_t fn_moe_gu                = nullptr; /* moe_gate_up_swiglu_fp4 */

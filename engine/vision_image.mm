@@ -912,7 +912,8 @@ int vision_load_raw_file(const std::string &path, size_t max_raw_bytes,
 		const int e = errno ? errno : EIO;
 		return fail(err, "cannot open media file", -e);
 	}
-	struct stat st{};
+	struct stat st {
+	};
 	if (::fstat(fg.fd, &st) != 0) {
 		const int e = errno ? errno : EIO;
 		return fail(err, "cannot stat media file", -e);

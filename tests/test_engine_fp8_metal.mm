@@ -17,6 +17,7 @@
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <mach-o/dyld.h>
 
 #include "backend.h"
 #include "fp8_safetensors.h"
@@ -96,6 +97,15 @@ std::vector<uint8_t> encode_scales(const std::vector<float> &vals,
 			uint16_t h = f32_to_bf16(vals[i]);
 			std::memcpy(out.data() + i * 2u, &h, 2u);
 			roundtrip_f32[i] = bf16_to_f32(h);
+		}
+	} else if (dt == PlaneDtype::E8M0) {
+		out.resize(vals.size());
+		for (size_t i = 0u; i < vals.size(); i++) {
+			int exp = 0;
+			std::frexp(std::max(vals[i], 1e-6f), &exp);
+			const uint8_t e = static_cast<uint8_t>(std::clamp(exp + 126, 0, 254));
+			out[i] = e;
+			roundtrip_f32[i] = e8m0_to_f32(e);
 		}
 	} else {
 		out.resize(vals.size() * 2u);
@@ -380,6 +390,53 @@ id<MTLLibrary> load_test_metal_library(id<MTLDevice> dev)
 		std::fprintf(stderr, "Metal library compile failed: %s\n", desc);
 	}
 	return lib;
+}
+
+std::string executable_dir()
+{
+	char buf[4096];
+	uint32_t sz = sizeof(buf);
+	if (_NSGetExecutablePath(buf, &sz) != 0)
+		return std::string();
+	std::error_code ec;
+	fs::path p = fs::weakly_canonical(fs::path(buf), ec);
+	return ec ? std::string() : p.parent_path().string();
+}
+
+id<MTLLibrary> load_metal4_library(id<MTLDevice> dev)
+{
+#if defined(__MAC_26_0)
+	if (@available(macOS 26.0, *)) {
+		if (![dev supportsFamily:MTLGPUFamilyApple10])
+			return nil;
+	} else {
+		return nil;
+	}
+#else
+	(void)dev;
+	return nil;
+#endif
+	std::vector<std::string> candidates;
+	const char *env = std::getenv("CINDER_METAL4_METALLIB");
+	if (env && env[0] != '\0')
+		candidates.emplace_back(env);
+	const std::string exe = executable_dir();
+	if (!exe.empty()) {
+		candidates.push_back(exe + "/engine/metal4_ops.metallib");
+		candidates.push_back(exe + "/../engine/metal4_ops.metallib");
+		candidates.push_back(exe + "/metal4_ops.metallib");
+	}
+	candidates.emplace_back("build/engine/metal4_ops.metallib");
+	for (const auto &path : candidates) {
+		if (access(path.c_str(), R_OK) != 0)
+			continue;
+		NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+		NSError *err = nil;
+		id<MTLLibrary> lib = [dev newLibraryWithURL:url error:&err];
+		if (lib != nil)
+			return lib;
+	}
+	return nil;
 }
 
 void test_registry_and_validation(id<MTLDevice> dev, id<MTLLibrary> lib)
@@ -1041,6 +1098,359 @@ void test_moe_kernels_parity(id<MTLDevice> dev,
 	std::printf("[PASS] fp8_metal_moe_kernels_parity (gate_up=%.3e, down=%.3e)\n", worst_gu, worst_dn);
 }
 
+void test_fp8_e8m0_metal_parity(id<MTLDevice> dev, id<MTLCommandQueue> queue,
+                                const MetalQuantRegistry &reg, const MetalQuantRegistry &reg_no_mpp,
+                                bool have_mpp)
+{
+	std::mt19937 rng(6006u);
+	std::uniform_real_distribution<float> xdist(-1.0f, 1.0f);
+
+	/* 1. Validation for PlaneDtype::E8M0 Tiled2D(1, 32) */
+	{
+		WeightBundle wb{};
+		wb.format = WeightFormat::Fp8Block2D;
+		wb.ggml_type = GgmlType::Unknown;
+		wb.n_planes = 2u;
+		wb.bits = 8u;
+		wb.group_size = 32u;
+		wb.planes[0].dtype = PlaneDtype::F8E4M3;
+		wb.planes[0].layout = PlaneLayout::RowMajor;
+		wb.planes[0].row_bytes = 192u;
+		wb.planes[1].dtype = PlaneDtype::E8M0;
+		wb.planes[1].layout = PlaneLayout::Tiled2D;
+		wb.planes[1].tile_r = 1u;
+		wb.planes[1].tile_k = 32u;
+		wb.planes[1].row_bytes = 6u; /* 192 / 32 * 1B */
+		CHECK(reg.validate_bundle(wb, 192u, 131u, false) == 0,
+		      "valid E8M0 Tiled2D(1,32) matrix bundle");
+		CHECK(reg.validate_bundle(wb, 192u, 131u, true) == 0,
+		      "valid E8M0 Tiled2D(1,32) expert bundle");
+		wb.planes[1].row_bytes = 12u;
+		CHECK(reg.validate_bundle(wb, 192u, 131u, false) == -EINVAL,
+		      "E8M0 Tiled2D rejects wrong row_bytes");
+	}
+
+	/* 2. embed_lookup_fp8 with E8M0 Tiled2D(1, 32) (including 0x00 -> 2^-127 and OOB tokens) */
+	float worst_emb = 0.0f;
+	{
+		const uint32_t V = 73u, D = 288u;
+		Fp8HostMatrix hm;
+		hm.init(D, V, PlaneLayout::Tiled2D, PlaneDtype::E8M0, 1u, 32u, rng);
+		/* Inject boundary E8M0 codes (0x00 = 2^-127, 0x7F = 1.0, 0x81 = 4.0) */
+		hm.s_bytes[0] = 0x00u;
+		hm.s_bytes[1] = 0x7Fu;
+		hm.s_bytes[2] = 0x81u;
+		MetalWeight mw = hm.upload(dev);
+		CHECK(reg.supports_weight(mw), "E8M0 embed FP8 weight supported");
+
+		const std::vector<int32_t> toks = {0,
+		                                   1,
+		                                   32,
+		                                   72,
+		                                   -1,
+		                                   -9,
+		                                   static_cast<int32_t>(V),
+		                                   static_cast<int32_t>(V + 5u)};
+		const uint32_t n_tok = static_cast<uint32_t>(toks.size());
+		id<MTLBuffer> tok_buf = [dev newBufferWithBytes:toks.data()
+							 length:toks.size() * sizeof(int32_t)
+							options:MTLResourceStorageModeShared];
+		id<MTLBuffer> out_buf =
+			[dev newBufferWithLength:static_cast<size_t>(n_tok) * D * sizeof(float)
+					 options:MTLResourceStorageModeShared];
+
+		for (int use_buf = 0; use_buf < 2; use_buf++) {
+			std::memset([out_buf contents], 0x55,
+			            static_cast<size_t>(n_tok) * D * sizeof(float));
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+			int rc = reg.encode_embed(enc, mw, use_buf ? nullptr : toks.data(),
+			                          use_buf ? tok_buf : nil, out_buf, n_tok, D);
+			[enc endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+			CHECK(rc == 0 && [cb status] == MTLCommandBufferStatusCompleted,
+			      "embed_lookup_fp8 E8M0 completed");
+
+			const float *got = static_cast<const float *>([out_buf contents]);
+			std::vector<float> ref(D, 0.0f);
+			for (uint32_t t = 0u; t < n_tok; t++) {
+				if (toks[t] < 0 || static_cast<uint32_t>(toks[t]) >= V) {
+					std::fill(ref.begin(), ref.end(), 0.0f);
+				} else {
+					dequant_weight_row(hm.tv.bundle,
+					                   static_cast<uint64_t>(toks[t]), D,
+					                   ref.data());
+				}
+				for (uint32_t c = 0u; c < D; c++) {
+					const float diff = std::fabs(got[t * D + c] - ref[c]);
+					worst_emb = std::max(worst_emb, diff);
+					CHECK(diff < 1e-6f,
+					      "embed_lookup_fp8 E8M0 parity mismatch");
+				}
+			}
+		}
+		[tok_buf release];
+		[out_buf release];
+		mw.release();
+	}
+
+	/* 3. Matmul GEMV (T=1), GEMM (T=4), MMA (T=32), MPP (T=32/64) with E8M0 Tiled2D(1, 32) */
+	double worst_scalar = 0.0, worst_mc_rel = 0.0;
+	{
+		const uint32_t K = 192u, R = 131u;
+		const uint32_t max_tok = 64u, pad_tok = 1u;
+		Fp8HostMatrix hm;
+		hm.init(K, R, PlaneLayout::Tiled2D, PlaneDtype::E8M0, 1u, 32u, rng);
+		MetalWeight mw = hm.upload(dev);
+		CHECK(reg.supports_weight(mw), "E8M0 matmul FP8 weight supported");
+
+		std::vector<float> x_host(static_cast<size_t>(max_tok + pad_tok) * K);
+		for (float &v : x_host)
+			v = xdist(rng);
+		std::vector<float> bias_host(R);
+		for (float &v : bias_host)
+			v = xdist(rng);
+
+		id<MTLBuffer> x_buf = [dev newBufferWithBytes:x_host.data()
+						       length:x_host.size() * sizeof(float)
+						      options:MTLResourceStorageModeShared];
+		id<MTLBuffer> b_buf = [dev newBufferWithBytes:bias_host.data()
+						       length:bias_host.size() * sizeof(float)
+						      options:MTLResourceStorageModeShared];
+		id<MTLBuffer> dummy_buf = [dev newBufferWithLength:64u
+							   options:MTLResourceStorageModeShared];
+		id<MTLBuffer> y_buf =
+			[dev newBufferWithLength:static_cast<size_t>(max_tok) * R * sizeof(float)
+					 options:MTLResourceStorageModeShared];
+
+		struct MatCase {
+			uint32_t T;
+			MatmulPath path;
+			bool mc;
+			const char *label;
+		};
+		std::vector<MatCase> cases = {
+			{1u, MatmulPath::Scalar, false, "gemv_T1"},
+			{4u, MatmulPath::Scalar, false, "gemm_T4"},
+			{32u, MatmulPath::Wmma, true, "mma_T32"},
+		};
+		if (have_mpp) {
+			cases.push_back({32u, MatmulPath::Mpp, true, "mpp_T32"});
+			cases.push_back({64u, MatmulPath::Mpp, true, "mpp_T64"});
+		} else {
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+			int rc_mpp = reg_no_mpp.encode_matmul(enc, x_buf, 0u, 32u, mw, nil,
+			                                      dummy_buf, y_buf, MatmulPath::Mpp);
+			[enc endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+			CHECK(rc_mpp == -ENOTSUP, "FP8 E8M0 Mpp without Metal 4 returns -ENOTSUP");
+		}
+
+		for (const MatCase &mc : cases) {
+			for (int with_bias = 0; with_bias < 2; with_bias++) {
+				const uint32_t x_tok_off = with_bias ? 1u : 0u;
+				const size_t x_byte_off =
+					static_cast<size_t>(x_tok_off) * K * sizeof(float);
+
+				id<MTLCommandBuffer> cb = [queue commandBuffer];
+				id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+				int rc = reg.encode_matmul(enc, x_buf, x_byte_off, mc.T, mw,
+				                           with_bias ? b_buf : nil, dummy_buf,
+				                           y_buf, mc.path);
+				[enc endEncoding];
+				[cb commit];
+				[cb waitUntilCompleted];
+				CHECK(rc == 0 && [cb status] == MTLCommandBufferStatusCompleted,
+				      mc.label);
+
+				const float *got = static_cast<const float *>([y_buf contents]);
+				double num = 0.0, den = 0.0;
+				for (uint32_t t = 0u; t < mc.T; t++) {
+					const float *xt = x_host.data() +
+					                  static_cast<size_t>(x_tok_off + t) * K;
+					for (uint32_t r = 0u; r < R; r++) {
+						double ref = static_cast<double>(
+							dot_weight_row(hm.tv.bundle, r, xt, K));
+						if (with_bias)
+							ref += static_cast<double>(bias_host[r]);
+						const double g =
+							static_cast<double>(got[t * R + r]);
+						CHECK(std::isfinite(g),
+						      "E8M0 matmul output finite");
+						const double d = std::fabs(g - ref);
+						if (mc.mc) {
+							if (d > 2e-2 + 1e-2 * std::fabs(ref)) {
+								std::fprintf(stderr,
+								             "  E8M0 %s bias=%d "
+								             "t=%u r=%u got=%.6f "
+								             "ref=%.6f diff=%.6f\n",
+								             mc.label, with_bias, t,
+								             r, g, ref, d);
+							}
+							CHECK(d <= 2e-2 + 1e-2 * std::fabs(ref),
+							      "E8M0 matrix-core elementwise "
+							      "tolerance");
+							num += d * d;
+							den += ref * ref;
+						} else {
+							worst_scalar = std::max(worst_scalar, d);
+							CHECK(d < 1e-4,
+							      "E8M0 scalar matmul parity mismatch");
+						}
+					}
+				}
+				if (mc.mc) {
+					const double rel =
+						(den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
+					worst_mc_rel = std::max(worst_mc_rel, rel);
+					CHECK(rel <= 2e-3, "E8M0 matrix-core rel_l2 tolerance");
+				}
+			}
+		}
+
+		[x_buf release];
+		[b_buf release];
+		[dummy_buf release];
+		[y_buf release];
+		mw.release();
+	}
+
+	/* 4. MoE gate/up/down with E8M0 Tiled2D(1, 32) (separate and fused) */
+	float worst_moe_gu = 0.0f, worst_moe_dn = 0.0f;
+	{
+		const uint32_t K = 160u, DFF = 70u, E = 4u, exp_start = 1u, exp_end = 3u;
+		const uint32_t n_tokens = 3u, top_k = 2u;
+		const std::vector<int32_t> expert_ids = {0, 1, 2, 1, 0, 3};
+		const std::vector<float> expert_wts = {0.6f, 0.4f, 0.7f, 0.3f, 0.5f, 0.5f};
+
+		std::vector<float> x_host(n_tokens * K);
+		for (float &v : x_host)
+			v = xdist(rng);
+
+		id<MTLBuffer> x_buf = [dev newBufferWithBytes:x_host.data()
+						       length:x_host.size() * sizeof(float)
+						      options:MTLResourceStorageModeShared];
+		id<MTLBuffer> eid_buf = [dev newBufferWithBytes:expert_ids.data()
+							 length:expert_ids.size() * sizeof(int32_t)
+							options:MTLResourceStorageModeShared];
+		id<MTLBuffer> ew_buf = [dev newBufferWithBytes:expert_wts.data()
+							length:expert_wts.size() * sizeof(float)
+						       options:MTLResourceStorageModeShared];
+		id<MTLBuffer> act_buf = [dev newBufferWithLength:static_cast<size_t>(n_tokens) *
+								 top_k * DFF * sizeof(float)
+							 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> out_buf =
+			[dev newBufferWithLength:static_cast<size_t>(n_tokens) * K * sizeof(float)
+					 options:MTLResourceStorageModeShared];
+		auto silu = [](float v) { return v / (1.0f + std::exp(-v)); };
+
+		for (int fused = 0; fused < 2; fused++) {
+			Fp8HostExpert hg, hu, hd;
+			hg.init(K, fused ? (2u * DFF) : DFF, E, PlaneLayout::Tiled2D,
+			        PlaneDtype::E8M0, 1u, 32u, false, rng);
+			if (!fused)
+				hu.init(K, DFF, E, PlaneLayout::Tiled2D, PlaneDtype::E8M0, 1u, 32u,
+				        false, rng);
+			hd.init(DFF, K, E, PlaneLayout::Tiled2D, PlaneDtype::E8M0, 1u, 32u, false,
+			        rng);
+
+			MetalExpertWeight mg = hg.upload_slice(dev, exp_start, exp_end);
+			MetalExpertWeight mu = fused ? MetalExpertWeight{}
+			                             : hu.upload_slice(dev, exp_start, exp_end);
+			MetalExpertWeight md = hd.upload_slice(dev, exp_start, exp_end);
+			CHECK(reg.supports_expert_weight(mg) && reg.supports_expert_weight(md) &&
+			              (fused || reg.supports_expert_weight(mu)),
+			      "E8M0 FP8 experts supported");
+
+			std::memset([act_buf contents], 0, [act_buf length]);
+			std::memset([out_buf contents], 0x55, [out_buf length]);
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+			int rc1 = reg.encode_moe_gate_up(enc, x_buf, mg, mu, fused != 0, eid_buf,
+			                                 act_buf, n_tokens, top_k, K, DFF,
+			                                 exp_start, exp_end);
+			int rc2 = reg.encode_moe_down(enc, act_buf, md, eid_buf, ew_buf, out_buf,
+			                              n_tokens, top_k, DFF, K, exp_start, exp_end);
+			[enc endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+			CHECK(rc1 == 0 && rc2 == 0 &&
+			              [cb status] == MTLCommandBufferStatusCompleted,
+			      "E8M0 FP8 MoE gate_up + down completed");
+
+			const float *got_act = static_cast<const float *>([act_buf contents]);
+			const float *got_out = static_cast<const float *>([out_buf contents]);
+			std::vector<float> ref_act(n_tokens * top_k * DFF, 0.0f);
+			for (uint32_t tk = 0u; tk < n_tokens * top_k; tk++) {
+				const int eid = expert_ids[tk];
+				if (eid < static_cast<int>(exp_start) ||
+				    eid >= static_cast<int>(exp_end))
+					continue;
+				const uint32_t t = tk / top_k;
+				TensorView g2d{}, u2d{};
+				CHECK(slice_weight_expert_2d(hg.tv, static_cast<uint32_t>(eid), 0u,
+				                             DFF, g2d) == 0 &&
+				              slice_weight_expert_2d(fused ? hg.tv : hu.tv,
+				                                     static_cast<uint32_t>(eid),
+				                                     fused ? DFF : 0u, DFF,
+				                                     u2d) == 0,
+				      "slice E8M0 gate/up expert");
+				const float *xt = x_host.data() + t * K;
+				for (uint32_t r = 0u; r < DFF; r++) {
+					const float rv =
+						silu(dot_weight_row(g2d.bundle, r, xt, K)) *
+						dot_weight_row(u2d.bundle, r, xt, K);
+					ref_act[tk * DFF + r] = rv;
+					const float diff = std::fabs(got_act[tk * DFF + r] - rv);
+					worst_moe_gu = std::max(worst_moe_gu, diff);
+					CHECK(diff < 1e-4f, "E8M0 moe_gate_up parity mismatch");
+				}
+			}
+			for (uint32_t t = 0u; t < n_tokens; t++) {
+				for (uint32_t r = 0u; r < K; r++) {
+					float acc = 0.0f;
+					for (uint32_t s = 0u; s < top_k; s++) {
+						const uint32_t tk = t * top_k + s;
+						const int eid = expert_ids[tk];
+						if (eid < static_cast<int>(exp_start) ||
+						    eid >= static_cast<int>(exp_end))
+							continue;
+						TensorView d2d{};
+						CHECK(slice_weight_expert_2d(
+							      hd.tv, static_cast<uint32_t>(eid), 0u,
+							      K, d2d) == 0,
+						      "slice E8M0 down expert");
+						acc += dot_weight_row(d2d.bundle, r,
+						                      ref_act.data() + tk * DFF,
+						                      DFF) *
+						       expert_wts[tk];
+					}
+					const float diff = std::fabs(got_out[t * K + r] - acc);
+					worst_moe_dn = std::max(worst_moe_dn, diff);
+					CHECK(diff < 1e-4f, "E8M0 moe_down parity mismatch");
+				}
+			}
+			mg.release();
+			mu.release();
+			md.release();
+		}
+
+		[x_buf release];
+		[eid_buf release];
+		[ew_buf release];
+		[act_buf release];
+		[out_buf release];
+	}
+
+	std::printf("[PASS] fp8_e8m0_metal_parity (embed=%.3e, scalar=%.3e, mc_rel=%.3e%s, "
+	            "moe_gu=%.3e, moe_dn=%.3e)\n",
+	            worst_emb, worst_scalar, worst_mc_rel, have_mpp ? ", mpp=ok" : "", worst_moe_gu,
+	            worst_moe_dn);
+}
+
 /* -------------------------------------------------------------------------- */
 /* End-to-end MetalBackend vs CpuRefBackend synthetic FP8 checkpoint helpers  */
 /* -------------------------------------------------------------------------- */
@@ -1460,11 +1870,14 @@ int main()
 			[dev release];
 			return 1;
 		}
+		id<MTLLibrary> lib4 = load_metal4_library(dev);
+		const bool have_mpp = (lib4 != nil);
 
 		test_registry_and_validation(dev, lib);
 
-		MetalQuantRegistry reg;
-		if (reg.init_pipelines(dev, lib) != 0) {
+		MetalQuantRegistry reg, reg_no_mpp;
+		if (reg.init_pipelines(dev, lib, lib4) != 0 ||
+		    reg_no_mpp.init_pipelines(dev, lib) != 0) {
 			std::fprintf(stderr, "test_engine_fp8_metal: init_pipelines failed\n");
 			g_fails++;
 		} else {
@@ -1472,11 +1885,14 @@ int main()
 			test_matmul_gemv_gemm_parity(dev, queue, reg);
 			test_unaligned_split_row_parity(dev, queue, reg);
 			test_moe_kernels_parity(dev, queue, reg);
+			test_fp8_e8m0_metal_parity(dev, queue, reg, reg_no_mpp, have_mpp);
 		}
 
 		test_e2e_metal_vs_cpu_dense();
 		test_e2e_metal_vs_cpu_qwen35_moe();
 
+		if (lib4 != nil)
+			[lib4 release];
 		[lib release];
 		[queue release];
 		[dev release];

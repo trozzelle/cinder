@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -33,6 +34,7 @@
 #include <vector>
 
 using namespace cinder;
+namespace fs = std::filesystem;
 
 namespace
 {
@@ -838,6 +840,274 @@ void test_gguf_hf_cpu_equivalence()
 	::rmdir(dir.c_str());
 }
 
+void test_phi4_model_fit_and_dual_gpu_integration()
+{
+	/* 1. model_fit sizing for Phi-4 14B (full attention after sentinel SWA clamp)
+	 *    and Phi-3.5 / Phi-4-mini (real sliding_window < max_seq_len). */
+	class EmptyStore : public ModelStore
+	{
+	public:
+		bool is_open() const override
+		{
+			return true;
+		}
+		size_t file_size() const override
+		{
+			return 0u;
+		}
+		size_t shard_count() const override
+		{
+			return 1u;
+		}
+		int parse_model_config(ModelConfig &, std::string *) const override
+		{
+			return -ENOTSUP;
+		}
+		int load_tokenizer(Tokenizer &, std::string *) const override
+		{
+			return -ENOTSUP;
+		}
+		const TensorView *find_tensor(const std::string &) const override
+		{
+			return nullptr;
+		}
+		void for_each_tensor(const std::function<void(const std::string &,
+		                                              const TensorView &)> &) const override
+		{
+		}
+		int materialize_tensor(const TensorView &, std::vector<uint8_t> &, const uint8_t **,
+		                       size_t *, std::string *) const override
+		{
+			return -ENOTSUP;
+		}
+	};
+	EmptyStore empty_store;
+
+	{
+		ModelConfig p4{};
+		p4.arch = ArchKind::Phi3;
+		p4.n_layers = 40u;
+		p4.d_model = 5120u;
+		p4.d_ff = 17920u;
+		p4.n_heads = 40u;
+		p4.n_kv_heads = 10u;
+		p4.head_dim = 128u;
+		p4.rotary_dim = 128u;
+		p4.max_seq_len = 16384u;
+		p4.sliding_window = 0u;
+
+		ModelFootprint fp{};
+		CHECK(inspect_model_footprint_store(empty_store, p4, KvCacheType::F16,
+		                                    KvCacheType::F16, fp) == 0,
+		      "model_fit Phi-4 14B footprint succeeds");
+		const uint64_t row_bytes = 10ull * (256ull + 256ull);
+		CHECK(fp.kv_bytes_per_token == 40ull * row_bytes,
+		      "Phi-4 14B charges kv_bytes_per_token across all 40 full-attention layers");
+		CHECK(fp.recurrent_state_per_slot == 0u,
+		      "Phi-4 14B has zero SWA ring recurrent_state_per_slot");
+	}
+
+	{
+		ModelConfig p3_swa{};
+		p3_swa.arch = ArchKind::Phi3;
+		p3_swa.n_layers = 32u;
+		p3_swa.d_model = 3072u;
+		p3_swa.d_ff = 8192u;
+		p3_swa.n_heads = 32u;
+		p3_swa.n_kv_heads = 8u;
+		p3_swa.head_dim = 96u;
+		p3_swa.rotary_dim = 96u;
+		p3_swa.max_seq_len = 131072u;
+		p3_swa.sliding_window = 2048u;
+		p3_swa.layer_sliding_windows.assign(32u, 2048u);
+
+		ModelFootprint fp{};
+		CHECK(inspect_model_footprint_store(empty_store, p3_swa, KvCacheType::F16,
+		                                    KvCacheType::F16, fp) == 0,
+		      "model_fit Phi-3 SWA footprint succeeds");
+		const uint64_t row_bytes = 8ull * (192ull + 192ull);
+		const uint64_t exp_rblks = KvBlockPool::swa_ring_blocks_for(2048u, 131072u, 512u);
+		CHECK(fp.kv_bytes_per_token == 0u,
+		      "Phi-3 pure SWA charges zero full-attention kv_bytes_per_token");
+		CHECK(fp.recurrent_state_per_slot == 32ull * exp_rblks * kKvBlockSize * row_bytes,
+		      "Phi-3 SWA bounds all 32 layers in recurrent_state_per_slot");
+	}
+
+	/* 2. DualGpuEngine multi-mode integration (SingleCpu, LayerSplit, PrefillDecode,
+	 *    PrefillAccel) and RAM + .cpx SSD PrefixCache with LongRoPE regime isolation. */
+	const fs::path tmp_dir =
+		fs::temp_directory_path() / ("cinder_phi4_int_" + std::to_string(::getpid()));
+	std::error_code ec;
+	fs::remove_all(tmp_dir, ec);
+	fs::create_directories(tmp_dir, ec);
+	const fs::path gguf_path = tmp_dir / "phi4_fused.gguf";
+	const fs::path cache_dir = tmp_dir / "cpx_cache";
+
+	SyntheticPhiWeights w;
+	w.orig_ctx = 32u;
+	w.max_seq = 128u;
+	/* Keep EOG rows (1=<|endoftext|>, 2=<|end|>) neutral so greedy decode runs all 6 steps. */
+	for (uint32_t eos_id : {1u, 2u}) {
+		std::fill(w.lm_head.begin() + static_cast<size_t>(eos_id) * w.d_model,
+		          w.lm_head.begin() + static_cast<size_t>(eos_id + 1u) * w.d_model, 0.0f);
+	}
+	CHECK(w.write_gguf(gguf_path.string(), /*fused=*/true), "write phi4 integration GGUF");
+
+	/* 16-token shared prefix + three distinct 8-token suffixes (24 tokens <= orig_ctx=32). */
+	std::vector<int32_t> p1(24u), p2(24u), p3(24u);
+	for (size_t i = 0u; i < 16u; i++) {
+		const int32_t tok = static_cast<int32_t>(3u + (i * 5u) % (w.vocab - 3u));
+		p1[i] = tok;
+		p2[i] = tok;
+		p3[i] = tok;
+	}
+	for (size_t i = 16u; i < 24u; i++) {
+		p1[i] = static_cast<int32_t>(3u + (i * 3u + 1u) % (w.vocab - 3u));
+		p2[i] = static_cast<int32_t>(3u + (i * 7u + 2u) % (w.vocab - 3u));
+		p3[i] = static_cast<int32_t>(3u + (i * 11u + 4u) % (w.vocab - 3u));
+	}
+
+	EngineOptions base{};
+	base.model_path = gguf_path.string();
+	base.mode = ExecMode::SingleCpu;
+	base.context_len = 64u; /* > orig_ctx=32 -> LongRoPE long regime */
+	base.prefill_chunk = 16u;
+	base.prefix_cache_slots = 0u;
+	base.temperature = 0.0f;
+	base.matmul_path = MatmulPath::Scalar;
+
+	std::string err;
+	RunStats ref_long, ref_long_p3, ref_short_p3;
+	{
+		DualGpuEngine eng;
+		CHECK(eng.init(base, &err) == 0 &&
+		              eng.generate(p2, 6u, ref_long, nullptr, &err) == 0,
+		      "phi4 DualGpuEngine SingleCpu long baseline");
+		CHECK(ref_long.generated_ids.size() == 6u,
+		      "phi4 SingleCpu long generated 6 tokens");
+		CHECK(eng.generate(p3, 6u, ref_long_p3, nullptr, &err) == 0,
+		      "phi4 DualGpuEngine SingleCpu long p3 baseline");
+		CHECK(ref_long_p3.generated_ids.size() == 6u,
+		      "phi4 SingleCpu long p3 generated 6 tokens");
+	}
+	{
+		EngineOptions short_o = base;
+		short_o.context_len = 32u; /* <= orig_ctx=32 -> LongRoPE short regime */
+		DualGpuEngine eng;
+		CHECK(eng.init(short_o, &err) == 0 &&
+		              eng.generate(p3, 6u, ref_short_p3, nullptr, &err) == 0,
+		      "phi4 DualGpuEngine SingleCpu short baseline");
+		CHECK(ref_short_p3.generated_ids.size() == 6u,
+		      "phi4 SingleCpu short generated 6 tokens");
+	}
+
+	/* LayerSplit (Cpu + Cpu, split_layer=1) */
+	{
+		EngineOptions ls = base;
+		ls.mode = ExecMode::LayerSplit;
+		ls.first_gpu = GpuChoice::Cpu;
+		ls.second_gpu = GpuChoice::Cpu;
+		ls.split_layer = 1u;
+		DualGpuEngine eng;
+		RunStats st;
+		CHECK(eng.init(ls, &err) == 0 && eng.generate(p2, 6u, st, nullptr, &err) == 0,
+		      "phi4 LayerSplit Cpu+Cpu generate");
+		CHECK(st.generated_ids == ref_long.generated_ids,
+		      "phi4 LayerSplit matches SingleCpu greedy tokens");
+	}
+
+	/* PrefillDecode (Cpu -> Cpu) */
+	{
+		EngineOptions pd = base;
+		pd.mode = ExecMode::PrefillDecode;
+		pd.prefill_gpu = GpuChoice::Cpu;
+		pd.decode_gpu = GpuChoice::Cpu;
+		pd.pd_min_prompt_tokens = 0u;
+		DualGpuEngine eng;
+		RunStats st;
+		CHECK(eng.init(pd, &err) == 0 && eng.generate(p2, 6u, st, nullptr, &err) == 0,
+		      "phi4 PrefillDecode Cpu->Cpu generate");
+		CHECK(st.generated_ids == ref_long.generated_ids,
+		      "phi4 PrefillDecode matches SingleCpu greedy tokens");
+	}
+
+	/* PrefillAccel (Cpu -> Cpu, split_layer=1) */
+	{
+		EngineOptions pa = base;
+		pa.mode = ExecMode::PrefillAccel;
+		pa.prefill_gpu = GpuChoice::Cpu;
+		pa.decode_gpu = GpuChoice::Cpu;
+		pa.split_layer = 1u;
+		pa.pd_min_prompt_tokens = 0u;
+		DualGpuEngine eng;
+		RunStats st;
+		CHECK(eng.init(pa, &err) == 0 && eng.generate(p2, 6u, st, nullptr, &err) == 0,
+		      "phi4 PrefillAccel Cpu->Cpu generate");
+		CHECK(st.generated_ids == ref_long.generated_ids,
+		      "phi4 PrefillAccel matches SingleCpu greedy tokens");
+	}
+
+	/* Host-RAM + .cpx SSD PrefixCache + LongRoPE short/long namespace isolation */
+	EngineOptions cached = base;
+	cached.prefix_cache_slots = 4u;
+	cached.prefix_cache_disk_mb = 32u;
+	cached.prefix_cache_dir = cache_dir.string();
+
+	{
+		DualGpuEngine eng1;
+		CHECK(eng1.init(cached, &err) == 0, "phi4 prefix-cache eng1 init");
+		CHECK(eng1.prefix_cache_stats().disk_enabled,
+		      "phi4 SingleCpu enables PrefixDiskStore");
+		GenerateRequest req1{};
+		req1.prompt_ids = p1;
+		req1.max_tokens = 2u;
+		req1.prefix_checkpoint_pos = 16u;
+		RunStats st1;
+		CHECK(eng1.generate(req1, st1, nullptr, &err) == 0,
+		      "phi4 prefix-cache cold p1 checkpoint");
+
+		RunStats st_ram;
+		CHECK(eng1.generate(p2, 6u, st_ram, nullptr, &err) == 0,
+		      "phi4 prefix-cache RAM hit p2");
+		CHECK(st_ram.prefix_cache_hit && st_ram.cached_prompt_tokens == 16u,
+		      "phi4 CPU RAM prefix cache hits 16-token checkpoint");
+		CHECK(st_ram.generated_ids == ref_long.generated_ids,
+		      "phi4 CPU RAM prefix cache matches SingleCpu greedy tokens");
+		eng1.shutdown();
+	}
+
+	{
+		DualGpuEngine eng2;
+		CHECK(eng2.init(cached, &err) == 0, "phi4 prefix-cache eng2 cold restart init");
+		RunStats st_ssd;
+		CHECK(eng2.generate(p3, 6u, st_ssd, nullptr, &err) == 0,
+		      "phi4 prefix-cache SSD hit p3");
+		CHECK(st_ssd.prefix_cache_hit && st_ssd.cached_prompt_tokens == 16u,
+		      "phi4 CPU .cpx SSD prefix cache hits 16-token checkpoint");
+		CHECK(eng2.prefix_cache_stats().disk_hits > 0u,
+		      "phi4 CPU .cpx SSD prefix cache records disk_hits > 0");
+		CHECK(st_ssd.generated_ids == ref_long_p3.generated_ids,
+		      "phi4 CPU .cpx SSD prefix cache matches SingleCpu greedy tokens");
+	}
+
+	{
+		EngineOptions cached_short = cached;
+		cached_short.context_len = 32u; /* short LongRoPE regime must NOT hit long .cpx */
+		DualGpuEngine eng3;
+		CHECK(eng3.init(cached_short, &err) == 0,
+		      "phi4 prefix-cache eng3 short-regime init");
+		RunStats st_short;
+		CHECK(eng3.generate(p3, 6u, st_short, nullptr, &err) == 0,
+		      "phi4 prefix-cache eng3 short-regime generate");
+		CHECK(!st_short.prefix_cache_hit && st_short.cached_prompt_tokens == 0u,
+		      "phi4 short LongRoPE regime does not reuse long-regime .cpx checkpoint");
+		CHECK(st_short.generated_ids == ref_short_p3.generated_ids,
+		      "phi4 short-regime generate matches short SingleCpu baseline");
+	}
+
+	fs::remove_all(tmp_dir, ec);
+}
+
 } /* namespace */
 
 int main()
@@ -845,6 +1115,7 @@ int main()
 	test_longrope_math();
 	test_hf_phi4_parsing_and_mapping();
 	test_gguf_hf_cpu_equivalence();
+	test_phi4_model_fit_and_dual_gpu_integration();
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_phi4: %d failure(s)\n", g_failures);
 		return 1;

@@ -883,6 +883,17 @@ struct MoeGateUpSituParams {
 /* block-32 U8 E8M0): quant_fp4.metal / metal4_quant_fp4.metal.               */
 /* -------------------------------------------------------------------------- */
 
+struct MetalFp4EmbedParams {
+	cinder_u32 d_model;
+	cinder_u32 n_tokens;
+	cinder_u32 vocab_size;
+	cinder_u32 is_mxfp4;
+	cinder_u32 has_global_scale;
+	cinder_u32 w_row_bytes;
+	cinder_u32 s_row_bytes;
+	cinder_u32 pad0;
+};
+
 struct MetalFp4MatmulParams {
 	cinder_u32 K;
 	cinder_u32 R;
@@ -1552,6 +1563,8 @@ static_assert(sizeof(MetalMoeGroupedFp8Params) % 16u == 0u, "MetalMoeGroupedFp8P
 static_assert(sizeof(MetalMoeUngroupParams) % 16u == 0u, "MetalMoeUngroupParams must be 16-byte multiple");
 static_assert(sizeof(MetalExl3MoeParams) % 16u == 0u, "MetalExl3MoeParams must be 16-byte multiple");
 static_assert(sizeof(MetalExl3MoeGroupedParams) % 16u == 0u, "MetalExl3MoeGroupedParams must be 16-byte multiple");
+static_assert(sizeof(MetalFp4EmbedParams) % 16u == 0u,
+              "MetalFp4EmbedParams must be 16-byte multiple");
 static_assert(sizeof(MetalFp4MatmulParams) % 16u == 0u, "MetalFp4MatmulParams must be 16-byte multiple");
 static_assert(sizeof(MetalFp4MoeParams) % 16u == 0u, "MetalFp4MoeParams must be 16-byte multiple");
 static_assert(sizeof(MetalMoeGroupedFp4Params) % 16u == 0u, "MetalMoeGroupedFp4Params must be 16-byte multiple");
