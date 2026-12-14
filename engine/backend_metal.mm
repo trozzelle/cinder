@@ -1603,8 +1603,10 @@ public:
 			if (slot_id >= max_slots_ || max_seq_len_ == 0u || pos > max_seq_len_ ||
 			    n_tokens > max_seq_len_ - pos)
 				return -EINVAL;
-			if (scope_disable_lookup_slot())
+			if (scope_disable_lookup_slot()) {
+				gemma4_ple_cur_tokens_ = 0u;
 				return 0;
+			}
 			return compute_gemma4_ple_tokens_metal(token_ids, n_tokens, false);
 		}
 		if (!has_any_ple_)
@@ -1650,8 +1652,10 @@ public:
 					break;
 				}
 			}
-			if (!any_enabled)
+			if (!any_enabled) {
+				gemma4_ple_cur_tokens_ = 0u;
 				return 0;
+			}
 			return compute_gemma4_ple_tokens_metal(token_ids, n_items, true);
 		}
 		if (!has_any_ple_)
@@ -2207,9 +2211,9 @@ public:
 					id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
 					if (enc == nil)
 						return -ENOMEM;
-					encode_ffn_sublayer_impl(
-						enc, lw, static_cast<uint32_t>(idx), spec.n_tokens,
-						scope_ple_all_disabled(spec));
+					encode_ffn_sublayer_impl(enc, lw,
+					                         static_cast<uint32_t>(idx), spec,
+					                         scope_ple_all_disabled(spec));
 					encode_deepstack_for_layer(enc, l, spec.n_tokens);
 					if (!packed_steer.empty())
 						encode_scope_steering(enc, l, spec, packed_steer);
@@ -2241,9 +2245,9 @@ public:
 					if (enc == nil)
 						return -ENOMEM;
 					encode_attention_sublayer_impl(enc, lw, st, spec);
-					encode_ffn_sublayer_impl(
-						enc, lw, static_cast<uint32_t>(idx), spec.n_tokens,
-						scope_ple_all_disabled(spec));
+					encode_ffn_sublayer_impl(enc, lw,
+					                         static_cast<uint32_t>(idx), spec,
+					                         scope_ple_all_disabled(spec));
 					encode_deepstack_for_layer(enc, l, spec.n_tokens);
 					if (!packed_steer.empty())
 						encode_scope_steering(enc, l, spec, packed_steer);
@@ -3371,7 +3375,7 @@ public:
 			if (lw.has_gemma4_ple && !scope_ple_all_disabled(split_spec))
 				encode_gemma4_ple_layer(enc,
 				                        static_cast<uint32_t>(layer - layer_start_),
-				                        lw, n_tokens);
+				                        lw, split_spec);
 			if (lw.layer_output_scale != 1.0f)
 				encode_vec_scale(enc, hidden_buf_, n_tokens * cfg_.residual_dim(),
 				                 lw.layer_output_scale);
@@ -9618,31 +9622,68 @@ private:
 	}
 
 	void encode_gemma4_ple_layer(id<MTLComputeCommandEncoder> enc, uint32_t local_idx,
-	                             const MetalLayerWeights &lw, uint32_t n_tokens) const
+	                             const MetalLayerWeights &lw, const SlotBatchSpec &spec) const
 	{
+		if (scope_ple_all_disabled(spec))
+			return;
 		if (!lw.has_gemma4_ple || gemma4_ple_cur_buf_ == nil ||
 		    gemma4_ple_gate_buf_ == nil) {
 			pending_error_ = true;
 			return;
 		}
+		const uint32_t n_tokens = spec.n_tokens;
 		const uint32_t d = cfg_.d_model;
 		const uint32_t ple_d = cfg_.gemma4_ple_dim;
 		const NSUInteger layer_byte_off = static_cast<NSUInteger>(local_idx) *
 		                                  scratch_tokens_ * ple_d * sizeof(float);
-		encode_matmul(enc, hidden_buf_, n_tokens, lw.gemma4_ple_inp_gate, nil,
-		              gemma4_ple_gate_buf_);
-		ElemParams ep{n_tokens * ple_d};
-		[enc setComputePipelineState:pso_geglu_mul_];
-		[enc setBuffer:gemma4_ple_gate_buf_ offset:0 atIndex:0];
-		[enc setBuffer:gemma4_ple_cur_buf_ offset:layer_byte_off atIndex:1];
-		[enc setBuffer:gemma4_ple_gate_buf_ offset:0 atIndex:2];
-		[enc setBytes:&ep length:sizeof(ep) atIndex:3];
-		dispatch_1d(enc, pso_geglu_mul_, n_tokens * ple_d);
-		encode_matmul(enc, gemma4_ple_gate_buf_, n_tokens, lw.gemma4_ple_proj, nil,
-		              proj_buf_);
-		encode_rmsnorm(enc, proj_buf_, 0u, lw.gemma4_ple_post_norm_w, proj_buf_, n_tokens,
-		               d, cfg_.rms_eps);
-		encode_add_residual(enc, hidden_buf_, proj_buf_, n_tokens * d);
+		bool has_disabled_item = false;
+		if (spec.is_batched()) {
+			for (uint32_t t = 0u; t < n_tokens; t++) {
+				if (scope_disable_lookup_item(t)) {
+					has_disabled_item = true;
+					break;
+				}
+			}
+		}
+		if (!has_disabled_item) {
+			encode_matmul(enc, hidden_buf_, n_tokens, lw.gemma4_ple_inp_gate, nil,
+			              gemma4_ple_gate_buf_);
+			ElemParams ep{n_tokens * ple_d};
+			[enc setComputePipelineState:pso_geglu_mul_];
+			[enc setBuffer:gemma4_ple_gate_buf_ offset:0 atIndex:0];
+			[enc setBuffer:gemma4_ple_cur_buf_ offset:layer_byte_off atIndex:1];
+			[enc setBuffer:gemma4_ple_gate_buf_ offset:0 atIndex:2];
+			[enc setBytes:&ep length:sizeof(ep) atIndex:3];
+			dispatch_1d(enc, pso_geglu_mul_, n_tokens * ple_d);
+			encode_matmul(enc, gemma4_ple_gate_buf_, n_tokens, lw.gemma4_ple_proj, nil,
+			              proj_buf_);
+			encode_rmsnorm(enc, proj_buf_, 0u, lw.gemma4_ple_post_norm_w, proj_buf_,
+			               n_tokens, d, cfg_.rms_eps);
+			encode_add_residual(enc, hidden_buf_, proj_buf_, n_tokens * d);
+			return;
+		}
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			if (scope_disable_lookup_item(t))
+				continue;
+			const size_t h_off = static_cast<size_t>(t) * d * sizeof(float);
+			const NSUInteger cur_off =
+				layer_byte_off + static_cast<NSUInteger>(t) * ple_d * sizeof(float);
+			encode_matmul(enc, hidden_buf_, 1u, lw.gemma4_ple_inp_gate, nil,
+			              gemma4_ple_gate_buf_, h_off);
+			ElemParams ep{ple_d};
+			[enc setComputePipelineState:pso_geglu_mul_];
+			[enc setBuffer:gemma4_ple_gate_buf_ offset:0 atIndex:0];
+			[enc setBuffer:gemma4_ple_cur_buf_ offset:cur_off atIndex:1];
+			[enc setBuffer:gemma4_ple_gate_buf_ offset:0 atIndex:2];
+			[enc setBytes:&ep length:sizeof(ep) atIndex:3];
+			dispatch_1d(enc, pso_geglu_mul_, ple_d);
+			encode_matmul(enc, gemma4_ple_gate_buf_, 1u, lw.gemma4_ple_proj, nil,
+			              proj_buf_);
+			encode_rmsnorm(enc, proj_buf_, 0u, lw.gemma4_ple_post_norm_w, proj_buf_, 1u,
+			               d, cfg_.rms_eps);
+			encode_add_residual(enc, hidden_buf_, proj_buf_, d,
+			                    static_cast<NSUInteger>(h_off));
+		}
 	}
 
 	void encode_full_layer(id<MTLComputeCommandEncoder> enc,
@@ -9657,9 +9698,10 @@ private:
 	}
 
 	void encode_ffn_sublayer_impl(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights &lw,
-	                              uint32_t local_idx, uint32_t n_tokens,
+	                              uint32_t local_idx, const SlotBatchSpec &spec,
 	                              bool skip_gemma4_ple = false) const
 	{
+		const uint32_t n_tokens = spec.n_tokens;
 		if (cfg_.moe_parallel_dense && lw.is_moe) {
 			if (cfg_.moe_router_rms_scale) {
 				encode_moe_route(enc, lw, n_tokens);
@@ -9702,7 +9744,7 @@ private:
 		}
 
 		if (lw.has_gemma4_ple && !skip_gemma4_ple)
-			encode_gemma4_ple_layer(enc, local_idx, lw, n_tokens);
+			encode_gemma4_ple_layer(enc, local_idx, lw, spec);
 		if (lw.layer_output_scale != 1.0f)
 			encode_vec_scale(enc, hidden_buf_, n_tokens * cfg_.residual_dim(),
 			                 lw.layer_output_scale);
@@ -9715,7 +9757,7 @@ private:
 		if (lw.has_ple)
 			encode_ple_block_impl(enc, lw, st, spec);
 		encode_attention_sublayer_impl(enc, lw, st, spec);
-		encode_ffn_sublayer_impl(enc, lw, local_idx, spec.n_tokens, skip_gemma4_ple);
+		encode_ffn_sublayer_impl(enc, lw, local_idx, spec, skip_gemma4_ple);
 	}
 
 	/* ------------------------------------------------------------------ */
