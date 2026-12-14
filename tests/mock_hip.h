@@ -175,6 +175,8 @@ struct mock_hip_state {
 	 */
 	int fail_memset_after;
 	int launch_split_qkv;
+	int launch_gpt_oss_swiglu;
+	int launch_gpt_oss_swiglu_fused;
 };
 
 struct mock_hip_state *mock_hip_get_state(void);

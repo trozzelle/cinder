@@ -466,6 +466,10 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn,
 			g_st.launch_logit_softcap++;
 		else if (strcmp(nm, "split_qkv_rows") == 0)
 			g_st.launch_split_qkv++;
+		else if (strcmp(nm, "gpt_oss_swiglu") == 0)
+			g_st.launch_gpt_oss_swiglu++;
+		else if (strcmp(nm, "gpt_oss_swiglu_fused") == 0)
+			g_st.launch_gpt_oss_swiglu_fused++;
 		else if (strcmp(nm, "scope_steer_apply_row") == 0 && params != NULL) {
 			float       *hidden       = *(float **)params[0];
 			const float *remove_basis = *(const float **)params[1];
