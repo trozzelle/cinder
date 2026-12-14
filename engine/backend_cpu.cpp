@@ -2898,7 +2898,7 @@ private:
 		clear_dflash2();
 		lora_adapters_.clear();
 		active_lora_bindings_.clear();
-		active_lora_by_key_.clear();
+		active_lora_by_weight_.clear();
 		token_embd_ = TensorView{};
 		position_embd_ = TensorView{};
 		token_type_embd_ = TensorView{};
@@ -3270,9 +3270,16 @@ private:
 	int load_lora_adapter(uint32_t adapter_id, const LoraAdapter &adapter,
 	                      std::string *err = nullptr) override
 	{
+		if (layers_.empty() && !has_lm_head_ && !has_embed_) {
+			if (err)
+				*err = "cannot load LoRA adapter before loading a base model";
+			return -EINVAL;
+		}
 		CpuLoraAdapter loaded;
 		loaded.targets.reserve(adapter.tensors.size());
 		for (const LoraTensor &t : adapter.tensors) {
+			if (experts_only_)
+				continue;
 			if (t.key.target == LoraTarget::LmHead) {
 				if (!has_head_ || !has_lm_head_)
 					continue;
@@ -3322,6 +3329,7 @@ private:
 			}
 
 			CpuLoraTarget ct;
+			ct.base_weight = base;
 			ct.base_key = resolved.base_key;
 			ct.in_dim = t.in_dim;
 			ct.out_dim = resolved.out_dim;
@@ -3384,7 +3392,9 @@ private:
 			layers_[static_cast<size_t>(key.layer_idx) - layer_start_];
 		switch (key.target) {
 		case LoraTarget::AttnQ:
-			return lw.attn_q.ndims >= 2u ? &lw.attn_q : nullptr;
+			if (lw.attn_q.ndims >= 2u)
+				return &lw.attn_q;
+			return lw.mla_q.ndims >= 2u ? &lw.mla_q : nullptr;
 		case LoraTarget::AttnK:
 			return lw.attn_k.ndims >= 2u ? &lw.attn_k : nullptr;
 		case LoraTarget::AttnV:
@@ -3423,7 +3433,7 @@ private:
 
 	void rebuild_active_lora_map()
 	{
-		active_lora_by_key_.clear();
+		active_lora_by_weight_.clear();
 		for (const ActiveLoraBinding &b : active_lora_bindings_) {
 			if (b.scale == 0.0f)
 				continue;
@@ -3432,9 +3442,9 @@ private:
 				continue;
 			for (const CpuLoraTarget &ct : it->second.targets) {
 				const float eff = ct.base_scale * b.scale;
-				if (eff == 0.0f)
+				if (eff == 0.0f || !ct.base_weight)
 					continue;
-				active_lora_by_key_[ct.base_key].push_back({&ct, eff});
+				active_lora_by_weight_[ct.base_weight].push_back({&ct, eff});
 			}
 		}
 	}
@@ -3462,21 +3472,15 @@ private:
 			}
 		});
 
-		if (!active_lora_by_key_.empty()) {
-			const LoraSlotKey key = (&w == &lm_head_)
-			                                ? LoraSlotKey{-1, LoraTarget::LmHead}
-			                                : lora_slot_key_from_canonical(w.name);
-			if (key.valid()) {
-				auto it = active_lora_by_key_.find(key);
-				if (it != active_lora_by_key_.end()) {
-					for (const ActiveCpuLoraEntry &e : it->second) {
-						lora_add_residual_cpu(
-							x, n_tokens, static_cast<uint32_t>(K),
-							e.target->a_f32.data(),
-							e.target->b_f32.data(), e.target->rank,
-							e.target->out_dim, R, e.target->out_offset,
-							e.eff_scale, y);
-					}
+		if (!active_lora_by_weight_.empty()) {
+			auto it = active_lora_by_weight_.find(&w);
+			if (it != active_lora_by_weight_.end()) {
+				for (const ActiveCpuLoraEntry &e : it->second) {
+					lora_add_residual_cpu(x, n_tokens, static_cast<uint32_t>(K),
+					                      e.target->a_f32.data(),
+					                      e.target->b_f32.data(),
+					                      e.target->rank, e.target->out_dim, R,
+					                      e.target->out_offset, e.eff_scale, y);
 				}
 			}
 		}
@@ -6708,6 +6712,7 @@ private:
 
 	/* Runtime LoRA adapters (format-agnostic over base weights) */
 	struct CpuLoraTarget {
+		const TensorView *base_weight = nullptr;
 		LoraSlotKey base_key{};
 		uint32_t in_dim = 0u;
 		uint32_t out_dim = 0u;
@@ -6726,8 +6731,8 @@ private:
 	};
 	std::unordered_map<uint32_t, CpuLoraAdapter> lora_adapters_;
 	std::vector<ActiveLoraBinding> active_lora_bindings_;
-	std::unordered_map<LoraSlotKey, std::vector<ActiveCpuLoraEntry>, LoraSlotKeyHash>
-		active_lora_by_key_;
+	std::unordered_map<const TensorView *, std::vector<ActiveCpuLoraEntry>>
+		active_lora_by_weight_;
 	uint64_t              dflash2_origin_   = 0u;        /* absolute position of the runner's context row 0 */
 	uint64_t              dflash2_next_pos_ = 0u;        /* absolute position of the next row to commit */
 

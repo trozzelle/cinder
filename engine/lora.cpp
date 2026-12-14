@@ -59,20 +59,6 @@ bool is_valid_adapter_name(std::string_view name)
 	return true;
 }
 
-bool parse_strict_finite_float(std::string_view sv, float &out)
-{
-	if (sv.empty())
-		return false;
-	std::string s(sv);
-	char *end = nullptr;
-	errno = 0;
-	const float v = std::strtof(s.c_str(), &end);
-	if (errno != 0 || end == s.c_str() || *end != '\0' || !std::isfinite(v))
-		return false;
-	out = v;
-	return true;
-}
-
 std::string strip_peft_prefixes(std::string s)
 {
 	static constexpr const char *kPrefixes[] = {
@@ -246,19 +232,22 @@ void compute_adapter_fingerprint(LoraAdapter &adapter)
 	std::memcpy(adapter.content_fingerprint.data(), digest, adapter.content_fingerprint.size());
 }
 
-/* Match pattern map entries (PEFT rank_pattern / alpha_pattern) by exact key or suffix match. */
+/* Match pattern map entries (PEFT rank_pattern / alpha_pattern) on exact key or '.' boundary. */
 bool lookup_peft_pattern(const JsonValue *pat_obj, const std::string &stem, double &out_val)
 {
 	if (!pat_obj || !pat_obj->is_object())
 		return false;
-	/* Exact match first, then longest matching suffix (matching PEFT's key matching semantics). */
+	/* Match exact key or longest dotted module suffix matching PEFT's `(.*\.)?<key>$` rule. */
 	size_t best_len = 0u;
 	bool found = false;
 	for (const auto &kv : pat_obj->as_object()) {
-		if (!kv.second.is_number())
+		if (!kv.second.is_number() || kv.first.empty())
 			continue;
 		const std::string &pat = kv.first;
-		if (stem == pat || ends_with(stem, pat)) {
+		const bool match = (stem == pat) || (stem.size() > pat.size() &&
+		                                     stem[stem.size() - pat.size() - 1u] == '.' &&
+		                                     ends_with(stem, pat));
+		if (match) {
 			if (!found || pat.size() > best_len) {
 				best_len = pat.size();
 				out_val = kv.second.as_double();
@@ -303,13 +292,20 @@ int load_gguf_lora_adapter(const std::string &path, const ModelConfig *cfg, Lora
 		const TensorView *b = nullptr;
 	};
 	std::map<std::string, GgufPair> pairs;
+	std::string unknown_gguf_tensor;
 	gf.for_each_tensor([&](const std::string &name, const TensorView &tv) {
 		if (ends_with(name, ".lora_a")) {
 			pairs[name.substr(0u, name.size() - 7u)].a = &tv;
 		} else if (ends_with(name, ".lora_b")) {
 			pairs[name.substr(0u, name.size() - 7u)].b = &tv;
+		} else if (unknown_gguf_tensor.empty()) {
+			unknown_gguf_tensor = name;
 		}
 	});
+	if (!unknown_gguf_tensor.empty()) {
+		set_err(err, "unsupported GGUF LoRA tensor entry '" + unknown_gguf_tensor + "'");
+		return -ENOTSUP;
+	}
 	if (pairs.empty()) {
 		set_err(err, "GGUF LoRA adapter contains no *.lora_a / *.lora_b tensors");
 		return -EINVAL;
@@ -407,7 +403,7 @@ int load_gguf_lora_adapter(const std::string &path, const ModelConfig *cfg, Lora
 int load_safetensors_lora_adapter(const std::string &path, const ModelConfig *cfg, LoraAdapter &out,
                                   std::string *err)
 {
-	struct stat st{};
+	struct stat st = {};
 	if (::stat(path.c_str(), &st) != 0) {
 		set_err(err, "cannot stat LoRA adapter path: " + path);
 		return -errno;
@@ -435,7 +431,7 @@ int load_safetensors_lora_adapter(const std::string &path, const ModelConfig *cf
 	if (is_dir) {
 		const std::string peft_file = hf_join_path(dir, "adapter_model.safetensors");
 		const std::string mlx_file = hf_join_path(dir, "adapters.safetensors");
-		struct stat fst{};
+		struct stat fst = {};
 		if (::stat(peft_file.c_str(), &fst) == 0 && S_ISREG(fst.st_mode))
 			st_target = peft_file;
 		else if (::stat(mlx_file.c_str(), &fst) == 0 && S_ISREG(fst.st_mode))
@@ -447,17 +443,68 @@ int load_safetensors_lora_adapter(const std::string &path, const ModelConfig *cf
 	if (rc != 0)
 		return rc;
 
-	/* Detect MLX-LM vs HF PEFT. */
-	bool is_mlx_lm = false;
-	if (has_acfg && acfg.find("lora_parameters") && acfg.find("lora_parameters")->is_object())
+	/* Scan tensor entries first so MLX-LM vs HF PEFT format detection is exact before config parsing. */
+	struct StPair {
+		const SafetensorsRawTensor *a = nullptr;
+		const SafetensorsRawTensor *b = nullptr;
+	};
+	std::map<std::string, StPair> pairs;
+	bool saw_peft_suffix = false;
+	bool saw_mlx_suffix = false;
+
+	for (const auto &[raw_name, rt] : archive.raw_tensors()) {
+		if (ends_with(raw_name, ".lora_A.weight")) {
+			pairs[raw_name.substr(0u, raw_name.size() - 14u)].a = &rt;
+			saw_peft_suffix = true;
+		} else if (ends_with(raw_name, ".lora_B.weight")) {
+			pairs[raw_name.substr(0u, raw_name.size() - 14u)].b = &rt;
+			saw_peft_suffix = true;
+		} else if (ends_with(raw_name, ".lora_A.default.weight")) {
+			pairs[raw_name.substr(0u, raw_name.size() - 22u)].a = &rt;
+			saw_peft_suffix = true;
+		} else if (ends_with(raw_name, ".lora_B.default.weight")) {
+			pairs[raw_name.substr(0u, raw_name.size() - 22u)].b = &rt;
+			saw_peft_suffix = true;
+		} else if (ends_with(raw_name, ".lora_a")) {
+			pairs[raw_name.substr(0u, raw_name.size() - 7u)].a = &rt;
+			saw_mlx_suffix = true;
+		} else if (ends_with(raw_name, ".lora_b")) {
+			pairs[raw_name.substr(0u, raw_name.size() - 7u)].b = &rt;
+			saw_mlx_suffix = true;
+		} else if (ends_with(raw_name, ".lora_a.weight")) {
+			pairs[raw_name.substr(0u, raw_name.size() - 14u)].a = &rt;
+			saw_mlx_suffix = true;
+		} else if (ends_with(raw_name, ".lora_b.weight")) {
+			pairs[raw_name.substr(0u, raw_name.size() - 14u)].b = &rt;
+			saw_mlx_suffix = true;
+		} else {
+			set_err(err, "unsupported LoRA safetensors entry '" + raw_name + "'");
+			return -ENOTSUP;
+		}
+	}
+
+	if (pairs.empty()) {
+		set_err(err, "LoRA safetensors archive contains no LoRA A/B pairs");
+		return -EINVAL;
+	}
+	if (saw_peft_suffix && saw_mlx_suffix) {
+		set_err(err, "LoRA safetensors archive mixes HF PEFT (.lora_A/.lora_B) and MLX-LM "
+		             "(.lora_a/.lora_b) tensor conventions");
+		return -EINVAL;
+	}
+
+	/* Detect MLX-LM vs HF PEFT after inspecting tensor conventions. */
+	bool is_mlx_lm = saw_mlx_suffix;
+	if (!saw_peft_suffix && has_acfg && acfg.find("lora_parameters") &&
+	    acfg.find("lora_parameters")->is_object()) {
 		is_mlx_lm = true;
-	else if (ends_with(st_target, "adapters.safetensors"))
+	} else if (!saw_peft_suffix && ends_with(st_target, "adapters.safetensors")) {
 		is_mlx_lm = true;
+	}
 
 	double peft_r = 0.0;
 	double peft_alpha = 0.0;
 	bool peft_rslora = false;
-	bool peft_fan_in_fan_out = false;
 	const JsonValue *rank_pattern = nullptr;
 	const JsonValue *alpha_pattern = nullptr;
 	double mlx_scale = 1.0;
@@ -490,8 +537,6 @@ int load_safetensors_lora_adapter(const std::string &path, const ModelConfig *cf
 			peft_alpha = av->as_double();
 		if (const JsonValue *rs = acfg.find("use_rslora"); rs && rs->is_bool())
 			peft_rslora = rs->as_bool();
-		if (const JsonValue *ff = acfg.find("fan_in_fan_out"); ff && ff->is_bool())
-			peft_fan_in_fan_out = ff->as_bool();
 		rank_pattern = acfg.find("rank_pattern");
 		alpha_pattern = acfg.find("alpha_pattern");
 		if (peft_r < 0.0 || !std::isfinite(peft_r) || peft_alpha < 0.0 ||
@@ -500,51 +545,6 @@ int load_safetensors_lora_adapter(const std::string &path, const ModelConfig *cf
 			return -EINVAL;
 		}
 	}
-
-	struct StPair {
-		const SafetensorsRawTensor *a = nullptr;
-		const SafetensorsRawTensor *b = nullptr;
-		bool mlx_style_suffix = false;
-	};
-	std::map<std::string, StPair> pairs;
-
-	for (const auto &[raw_name, rt] : archive.raw_tensors()) {
-		if (ends_with(raw_name, ".lora_A.weight")) {
-			pairs[raw_name.substr(0u, raw_name.size() - 14u)].a = &rt;
-		} else if (ends_with(raw_name, ".lora_B.weight")) {
-			pairs[raw_name.substr(0u, raw_name.size() - 14u)].b = &rt;
-		} else if (ends_with(raw_name, ".lora_A.default.weight")) {
-			pairs[raw_name.substr(0u, raw_name.size() - 22u)].a = &rt;
-		} else if (ends_with(raw_name, ".lora_B.default.weight")) {
-			pairs[raw_name.substr(0u, raw_name.size() - 22u)].b = &rt;
-		} else if (ends_with(raw_name, ".lora_a")) {
-			auto &p = pairs[raw_name.substr(0u, raw_name.size() - 7u)];
-			p.a = &rt;
-			p.mlx_style_suffix = true;
-		} else if (ends_with(raw_name, ".lora_b")) {
-			auto &p = pairs[raw_name.substr(0u, raw_name.size() - 7u)];
-			p.b = &rt;
-			p.mlx_style_suffix = true;
-		} else if (ends_with(raw_name, ".lora_a.weight")) {
-			auto &p = pairs[raw_name.substr(0u, raw_name.size() - 14u)];
-			p.a = &rt;
-			p.mlx_style_suffix = true;
-		} else if (ends_with(raw_name, ".lora_b.weight")) {
-			auto &p = pairs[raw_name.substr(0u, raw_name.size() - 14u)];
-			p.b = &rt;
-			p.mlx_style_suffix = true;
-		} else {
-			set_err(err, "unsupported LoRA safetensors entry '" + raw_name + "'");
-			return -ENOTSUP;
-		}
-	}
-
-	if (pairs.empty()) {
-		set_err(err, "LoRA safetensors archive contains no LoRA A/B pairs");
-		return -EINVAL;
-	}
-	if (!is_mlx_lm && pairs.begin()->second.mlx_style_suffix)
-		is_mlx_lm = true;
 
 	out = LoraAdapter{};
 	out.path = path;
@@ -574,9 +574,10 @@ int load_safetensors_lora_adapter(const std::string &path, const ModelConfig *cf
 		 *   A: [rank, in_dim]
 		 *   B: [out_dim, rank]
 		 * MLX-LM stores lora_a [in_dim, rank] and lora_b [rank, out_dim], so transpose both.
-		 * HF PEFT stores lora_A [rank, in_dim] and lora_B [out_dim, rank] (when fan_in_fan_out
-		 * is true on Conv1D-style weights, transpose(B @ A) = A^T @ B^T, which swaps A<->B roles
-		 * with transposes; standard Linear layers have fan_in_fan_out=false).
+		 * HF PEFT nn.Linear layers always store lora_A as [rank, in_dim] and lora_B as
+		 * [out_dim, rank], with forward delta (x @ A^T) @ B^T * scaling regardless of
+		 * fan_in_fan_out (which only transposes B @ A when folding into transposed Conv1D
+		 * base weights; all Cinder base projections use standard [out_dim, in_dim] layout).
 		 */
 		std::vector<float> af32, bf32;
 		uint32_t a_rows = 0u, a_cols = 0u, b_rows = 0u, b_cols = 0u;
@@ -586,16 +587,6 @@ int load_safetensors_lora_adapter(const std::string &path, const ModelConfig *cf
 			if (rc != 0)
 				return rc;
 			rc = decode_st_matrix_f32(*pair.b, /*transpose=*/true, bf32, b_rows, b_cols,
-			                          err);
-			if (rc != 0)
-				return rc;
-		} else if (peft_fan_in_fan_out) {
-			/* Delta in standard [out, in] is (B @ A)^T = A^T @ B^T => canonical A' = B^T [r, in], B' = A^T [out, r]. */
-			rc = decode_st_matrix_f32(*pair.b, /*transpose=*/true, af32, a_rows, a_cols,
-			                          err);
-			if (rc != 0)
-				return rc;
-			rc = decode_st_matrix_f32(*pair.a, /*transpose=*/true, bf32, b_rows, b_cols,
 			                          err);
 			if (rc != 0)
 				return rc;
@@ -828,15 +819,34 @@ bool parse_lora_spec(std::string_view s, LoraSpec &out, std::string *err)
 		return false;
 	}
 
-	/* Optional trailing ":<scale>" when the suffix after the last ':' is a valid finite float. */
+	/*
+	 * Optional trailing ":<scale>". When the suffix after the last ':' parses as a
+	 * numeric / floating-point literal, require it to be finite and within float range
+	 * (rejecting ":nan", ":inf", ":1e99" rather than treating them as part of the path).
+	 */
 	out.scale = 1.0f;
 	if (const size_t colon = rest.rfind(':');
 	    colon != std::string_view::npos && colon > 0u && colon + 1u < rest.size()) {
 		const std::string_view tail = rest.substr(colon + 1u);
-		if (tail.find('/') == std::string_view::npos) {
-			float parsed_scale = 1.0f;
-			if (parse_strict_finite_float(tail, parsed_scale)) {
-				out.scale = parsed_scale;
+		if (tail.find('/') == std::string_view::npos &&
+		    !std::isspace(static_cast<unsigned char>(tail[0]))) {
+			const std::string tail_str(tail);
+			char *end = nullptr;
+			errno = 0;
+			const double dv = std::strtod(tail_str.c_str(), &end);
+			const bool parsed_entire_token =
+				(end != tail_str.c_str() &&
+			         end == tail_str.c_str() + tail_str.size());
+			if (parsed_entire_token) {
+				if ((errno == ERANGE && std::fabs(dv) > 1.0) ||
+				    !std::isfinite(dv) ||
+				    std::fabs(dv) > static_cast<double>(
+							    std::numeric_limits<float>::max())) {
+					set_err(err, "LoRA scale must be a finite float: '" +
+					                     tail_str + "'");
+					return false;
+				}
+				out.scale = static_cast<float>(dv);
 				rest = rest.substr(0u, colon);
 			}
 		}
@@ -920,7 +930,7 @@ int load_lora_adapter(const std::string &path, const ModelConfig *cfg, LoraAdapt
 		set_err(err, "empty LoRA adapter path");
 		return -EINVAL;
 	}
-	struct stat st{};
+	struct stat st = {};
 	if (::stat(path.c_str(), &st) != 0) {
 		set_err(err,
 		        "cannot access LoRA adapter path '" + path + "': " + std::strerror(errno));

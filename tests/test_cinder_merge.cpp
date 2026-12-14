@@ -18,6 +18,7 @@
 #include "lora.h"
 #include "model_store.h"
 #include "quant_isq.h"
+#include "safetensors_hf.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -303,6 +304,35 @@ void test_streaming_merge_and_multi_shard_equivalence()
 	CHECK(merge_lora_to_safetensors(mopts, nullptr, &err) == -EEXIST,
 	      "non-empty output dir without --overwrite must return -EEXIST");
 
+	/* Refusing in-place overwrite of base_model_path (prevents SIGBUS / base corruption) */
+	{
+		MergeOptions inplace = mopts;
+		inplace.output_dir = base_dir.path.string();
+		inplace.overwrite = true;
+		CHECK(merge_lora_to_safetensors(inplace, nullptr, &err) == -EINVAL,
+		      "in-place output_dir == base_model_path must return -EINVAL");
+	}
+
+	/* Overwriting a multi-shard dir with a single-shard merge removes stale index.json & old shards */
+	{
+		TempDir ow_dir("overwrite_cleanup");
+		MergeOptions ow = mopts;
+		ow.output_dir = ow_dir.path.string();
+		ow.overwrite = true;
+		ow.max_shard_gb = 0.0001;
+		CHECK(merge_lora_to_safetensors(ow, nullptr, &err) == 0, err.c_str());
+		CHECK(fs::exists(ow_dir.path / "model.safetensors.index.json"),
+		      "initial multi-shard creates index.json");
+		ow.max_shard_gb = 4.5;
+		MergeStats ow_st{};
+		CHECK(merge_lora_to_safetensors(ow, &ow_st, &err) == 0, err.c_str());
+		CHECK(ow_st.shards_written == 1u, "second merge writes single shard");
+		CHECK(fs::exists(ow_dir.path / "model.safetensors"),
+		      "single-shard model.safetensors exists");
+		CHECK(!fs::exists(ow_dir.path / "model.safetensors.index.json"),
+		      "stale model.safetensors.index.json must be removed on --overwrite");
+	}
+
 	/* 2. Exact CpuRefBackend equivalence: merged sharded checkpoint == base + 3 runtime LoRAs */
 	std::unique_ptr<ModelStore> st_base, st_merged;
 	CHECK(open_model_store(base_dir.path.string(), st_base, &err) == 0, err.c_str());
@@ -426,6 +456,8 @@ void test_dequantize_mlx4_merge()
 	add_mlx4("model.layers.0.mlp.gate_proj", FF, D);
 	add_mlx4("model.layers.0.mlp.up_proj", FF, D);
 	add_mlx4("model.layers.0.mlp.down_proj", D, FF);
+	/* Include a regular .bias tensor to verify --dequantize NEVER deletes .bias tensors */
+	add_f32_st(ts, "model.layers.0.self_attn.q_proj.bias", {NH * HD}, rvec(NH * HD));
 	write_safetensors_file(qdir.path / "model.safetensors", ts);
 
 	write_text(ldir.path / "adapter_config.json",
@@ -491,6 +523,16 @@ void test_dequantize_mlx4_merge()
 	for (uint32_t i = 0u; i < V; i++)
 		max_diff = std::max<double>(max_diff, std::fabs(q_out[i] - m_out[i]));
 	CHECK(max_diff < 1e-4, "dequantized+merged MLX4 must match MLX4+runtime LoRA within 1e-4");
+
+	/* Verify regular .bias tensor was preserved in the dequantized output archive */
+	{
+		SafetensorsHfArchive out_arch;
+		CHECK(out_arch.open(odir.path.string(), &err) == 0, err.c_str());
+		CHECK(out_arch.raw_tensors().count("model.layers.0.self_attn.q_proj.bias") == 1u,
+		      "--dequantize must preserve regular .bias tensors");
+		CHECK(out_arch.raw_tensors().count("model.layers.0.self_attn.q_proj.scales") == 0u,
+		      "--dequantize must drop .scales companion tensors");
+	}
 
 	std::printf("[PASS] dequantize_mlx4_merge (max_diff=%.2e)\n", max_diff);
 }

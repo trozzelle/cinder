@@ -346,6 +346,126 @@ void test_three_format_loaders_equivalence()
 	CHECK(std::fabs(ad_rs.tensors[0].base_scale - 3.0f) < 1e-6f,
 	      "rsLoRA + pattern scale == 3.0");
 
+	/* PEFT dotted boundary check: "0.self_attn.q_proj" must NOT match layer 10 */
+	{
+		ModelConfig cfg12 = cfg;
+		cfg12.n_layers = 12u;
+		TempDir pat_dir("pat_bound");
+		write_text(
+			pat_dir.path / "adapter_config.json",
+			R"({"peft_type":"LORA","r":4,"lora_alpha":8,"alpha_pattern":{"0.self_attn.q_proj":32}})");
+		std::vector<SfTensor> pts;
+		add_f32_st(pts, "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight",
+		           {R, D}, A);
+		add_f32_st(pts, "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight",
+		           {QOUT, R}, B);
+		add_f32_st(pts, "base_model.model.model.layers.10.self_attn.q_proj.lora_A.weight",
+		           {R, D}, A);
+		add_f32_st(pts, "base_model.model.model.layers.10.self_attn.q_proj.lora_B.weight",
+		           {QOUT, R}, B);
+		write_safetensors_file(pat_dir.path / "adapter_model.safetensors", pts);
+		LoraAdapter ad_pat;
+		CHECK(load_lora_adapter(pat_dir.path.string(), &cfg12, ad_pat, &err) == 0,
+		      err.c_str());
+		CHECK(ad_pat.tensors.size() == 2u, "pattern boundary adapter has 2 tensors");
+		float s0 = 0.0f, s10 = 0.0f;
+		for (const LoraTensor &t : ad_pat.tensors) {
+			if (t.key.layer_idx == 0)
+				s0 = t.base_scale;
+			else if (t.key.layer_idx == 10)
+				s10 = t.base_scale;
+		}
+		CHECK(std::fabs(s0 - 8.0f) < 1e-6f, "layer 0 uses alpha_pattern 32/4 = 8.0");
+		CHECK(std::fabs(s10 - 2.0f) < 1e-6f,
+		      "layer 10 must NOT match 0.self_attn.q_proj (uses default 8/4 = 2.0)");
+	}
+
+	/* PEFT fan_in_fan_out=true keeps standard [r, in] / [out, r] on non-square projections */
+	{
+		TempDir fifo_dir("fifo");
+		write_text(fifo_dir.path / "adapter_config.json",
+		           R"({"peft_type":"LORA","r":4,"lora_alpha":8,"fan_in_fan_out":true})");
+		write_safetensors_file(fifo_dir.path / "adapter_model.safetensors", peft_ts);
+		LoraAdapter ad_fifo;
+		CHECK(load_lora_adapter(fifo_dir.path.string(), &cfg, ad_fifo, &err) == 0,
+		      err.c_str());
+		CHECK(ad_fifo.tensors.size() == 1u && ad_fifo.tensors[0].in_dim == D &&
+		              ad_fifo.tensors[0].out_dim == QOUT &&
+		              ad_fifo.tensors[0].a_f16 == tp.a_f16 &&
+		              ad_fifo.tensors[0].b_f16 == tp.b_f16,
+		      "fan_in_fan_out=true preserves [r, in] and [out, r] weights");
+	}
+
+	/* Renamed MLX-LM safetensors with top-level "scale" in adapter_config.json + mixed-suffix rejection */
+	{
+		TempDir mlx_ren("mlx_renamed");
+		write_text(mlx_ren.path / "adapter_config.json", R"({"scale":2.0})");
+		const fs::path renamed = mlx_ren.path / "custom_mlx.safetensors";
+		write_safetensors_file(renamed, mlx_ts);
+		LoraAdapter ad_ren;
+		CHECK(load_lora_adapter(renamed.string(), &cfg, ad_ren, &err) == 0, err.c_str());
+		CHECK(ad_ren.format == LoraFormat::MlxLm &&
+		              std::fabs(ad_ren.tensors[0].base_scale - 2.0f) < 1e-6f,
+		      "renamed MLX-LM file reads top-level scale after suffix detection");
+
+		TempDir mix_dir("mixed_suffix");
+		std::vector<SfTensor> mix_ts;
+		add_f32_st(mix_ts, "model.layers.0.self_attn.q_proj.lora_A.weight", {R, D}, A);
+		add_f32_st(mix_ts, "model.layers.0.self_attn.q_proj.lora_b", {R, QOUT},
+		           transpose_2d(B, QOUT, R));
+		write_safetensors_file(mix_dir.path / "adapter_model.safetensors", mix_ts);
+		LoraAdapter ad_mix;
+		CHECK(load_lora_adapter(mix_dir.path.string(), &cfg, ad_mix, &err) == -EINVAL,
+		      "mixed PEFT/MLX suffixes must fail with -EINVAL");
+	}
+
+	/* GGUF LoRA rejects unrecognized non-lora_a/lora_b tensors with -ENOTSUP */
+	{
+		TempDir bad_gguf("bad_gguf");
+		const fs::path p = bad_gguf.path / "extra.gguf";
+		std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+		auto w32 = [&](uint32_t v) { ofs.write(reinterpret_cast<const char *>(&v), 4); };
+		auto w64 = [&](uint64_t v) { ofs.write(reinterpret_cast<const char *>(&v), 8); };
+		auto wstr = [&](const std::string &s) {
+			w64(s.size());
+			ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
+		};
+		ofs.write("GGUF", 4);
+		w32(3u);
+		w64(1u); /* 1 unrecognized tensor */
+		w64(2u); /* 2 KV pairs */
+		wstr("general.type");
+		w32(8u);
+		wstr("adapter");
+		wstr("adapter.type");
+		w32(8u);
+		wstr("lora");
+		wstr("blk.0.attn_q.weight.dora_scale");
+		w32(1u);
+		w64(4u);
+		w32(0u);
+		w64(0u);
+		while ((static_cast<uint64_t>(ofs.tellp()) % 32u) != 0u) {
+			char z = 0;
+			ofs.write(&z, 1);
+		}
+		float dummy[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+		ofs.write(reinterpret_cast<const char *>(dummy), sizeof(dummy));
+		ofs.close();
+		LoraAdapter ad_u;
+		CHECK(load_lora_adapter(p.string(), &cfg, ad_u, &err) == -ENOTSUP,
+		      "unrecognized GGUF LoRA tensor must fail with -ENOTSUP");
+	}
+
+	/* parse_lora_spec rejects non-finite or overflowed scale tokens */
+	{
+		LoraSpec sp{};
+		CHECK(!parse_lora_spec("/tmp/a.gguf:nan", sp, &err), ":nan scale must fail");
+		CHECK(!parse_lora_spec("/tmp/a.gguf:inf", sp, &err), ":inf scale must fail");
+		CHECK(!parse_lora_spec("/tmp/a.gguf:-inf", sp, &err), ":-inf scale must fail");
+		CHECK(!parse_lora_spec("/tmp/a.gguf:1e99", sp, &err), ":1e99 scale must fail");
+	}
+
 	/* Reject NaN payload */
 	TempDir nan_dir("nan");
 	write_text(nan_dir.path / "adapter_config.json",
@@ -582,6 +702,13 @@ void test_cpu_runtime_lora_matches_explicit_folded_weights()
 	cpu_lora->unload_lora_adapter(1u);
 	CHECK(cpu_lora->set_active_loras(stack, 2u) == -ENOENT,
 	      "unloaded adapter ID must fail with -ENOENT");
+
+	/* Unloaded backend rejects load_lora_adapter with -EINVAL */
+	{
+		auto cpu_empty = create_cpu_backend();
+		CHECK(cpu_empty->load_lora_adapter(1u, ad1, &err) == -EINVAL,
+		      "load_lora_adapter before load_model must fail with -EINVAL");
+	}
 
 	/* Quantized base (ISQ Q8_0) + runtime LoRA works format-agnostically */
 	std::unique_ptr<ModelStore> st_q8_raw;

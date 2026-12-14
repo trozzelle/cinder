@@ -110,6 +110,103 @@ bool is_float_plane_dtype(PlaneDtype dt)
 	return dt == PlaneDtype::F32 || dt == PlaneDtype::F16 || dt == PlaneDtype::BF16;
 }
 
+bool str_starts_with(const std::string &s, const char *pref)
+{
+	const size_t n = std::strlen(pref);
+	return s.size() >= n && s.compare(0u, n, pref) == 0;
+}
+
+bool str_ends_with(const std::string &s, const char *suf)
+{
+	const size_t n = std::strlen(suf);
+	return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+}
+
+/*
+ * Identify safetensors quantization companion tensors across all supported formats
+ * (MLX, FP8, AWQ, GPTQ, Compressed-Tensors, FP4, EXL3) while explicitly keeping
+ * regular `.bias` parameters untouched.
+ */
+bool split_quant_companion_suffix(
+	const std::string &raw_name,
+	const std::unordered_map<std::string, SafetensorsRawTensor> &raw_tensors,
+	std::string &stem_out)
+{
+	static constexpr const char *kDotCompanions[] = {
+		".weight_global_scale",
+		".input_global_scale",
+		".weight_zero_point",
+		".input_zero_point",
+		".activation_scale",
+		".weight_scale_inv",
+		".weight_scale_2",
+		".weight_scale",
+		".weight_g_idx",
+		".weight_shape",
+		".input_scale",
+		".scales",
+		".biases",
+		".qzeros",
+		".g_idx",
+		".suh",
+		".svh",
+		".su",
+		".sv",
+		".mcg",
+		".mul1",
+	};
+	for (const char *suf : kDotCompanions) {
+		const size_t n = std::strlen(suf);
+		if (raw_name.size() > n && raw_name.compare(raw_name.size() - n, n, suf) == 0) {
+			stem_out = raw_name.substr(0u, raw_name.size() - n);
+			return true;
+		}
+	}
+	if (raw_name.size() > 7u && raw_name.compare(raw_name.size() - 7u, 7u, "_scales") == 0) {
+		const std::string candidate = raw_name.substr(0u, raw_name.size() - 7u);
+		if (raw_tensors.count(candidate + "_blocks") != 0u) {
+			stem_out = candidate;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool split_quant_primary_suffix(const std::string &raw_name, std::string &stem_out,
+                                bool &is_explicit_quant_primary)
+{
+	static constexpr const char *kExplicitPrimaries[] = {
+		".weight_packed", ".qweight", ".trellis", ".blocks", "_blocks",
+	};
+	for (const char *suf : kExplicitPrimaries) {
+		const size_t n = std::strlen(suf);
+		if (raw_name.size() > n && raw_name.compare(raw_name.size() - n, n, suf) == 0) {
+			stem_out = raw_name.substr(0u, raw_name.size() - n);
+			is_explicit_quant_primary = true;
+			return true;
+		}
+	}
+	if (raw_name.size() > 7u && raw_name.compare(raw_name.size() - 7u, 7u, ".weight") == 0) {
+		stem_out = raw_name.substr(0u, raw_name.size() - 7u);
+		is_explicit_quant_primary = false;
+		return true;
+	}
+	return false;
+}
+
+void strip_quant_config_keys(JsonValue &cfg_obj)
+{
+	if (!cfg_obj.is_object())
+		return;
+	auto &obj = cfg_obj.as_object();
+	obj.erase("quantization");
+	obj.erase("quantization_config");
+	if (auto it = obj.find("text_config"); it != obj.end() && it->second.is_object())
+		strip_quant_config_keys(it->second);
+	if (auto it = obj.find("vision_config"); it != obj.end() && it->second.is_object())
+		strip_quant_config_keys(it->second);
+}
+
 PlaneDtype resolve_out_dtype(MergeDtype req, PlaneDtype src_dt)
 {
 	if (req == MergeDtype::Bf16)
@@ -335,6 +432,16 @@ int merge_lora_to_safetensors(const MergeOptions &opts, MergeStats *stats, std::
 		return rc;
 	const ModelConfig &cfg = archive.config();
 
+	/* Refuse in-place overwrite of the active mmap'd base checkpoint directory (prevents SIGBUS / data loss). */
+	if (fs::exists(out_dir, ec)) {
+		std::error_code eq_ec;
+		if (fs::equivalent(fs::path(archive.dir_path()), out_dir, eq_ec) && !eq_ec) {
+			set_err(err, "output directory must differ from base model directory: " +
+			                     opts.output_dir);
+			return -EINVAL;
+		}
+	}
+
 	/* Optional format-agnostic ModelStore when --dequantize is requested. */
 	std::unique_ptr<ModelStore> base_store;
 	if (opts.dequantize) {
@@ -381,11 +488,11 @@ int merge_lora_to_safetensors(const MergeOptions &opts, MergeStats *stats, std::
 	std::unordered_map<LoraSlotKey, size_t, LoraSlotKeyHash> key_to_plan_idx;
 	std::vector<OutputTensorPlan> plans;
 
-	/* First pass: identify stems that have quantization companions (scales/biases/qzeros/g_idx/scale_inv). */
+	/* First pass: identify stems with quantization companions (never treating `.bias` as a companion). */
 	std::set<std::string> quantized_stems;
 	for (const SafetensorsRawTensor *rt : sorted_raw) {
-		std::string stem, suffix;
-		if (hf_split_quant_suffix(rt->raw_name, stem, suffix) && suffix != "weight") {
+		std::string stem;
+		if (split_quant_companion_suffix(rt->raw_name, archive.raw_tensors(), stem)) {
 			quantized_stems.insert(stem);
 			if (opts.dequantize)
 				skip_raw_companions.insert(rt->raw_name);
@@ -397,10 +504,13 @@ int merge_lora_to_safetensors(const MergeOptions &opts, MergeStats *stats, std::
 		if (skip_raw_companions.count(rt->raw_name) != 0u)
 			continue;
 
-		std::string stem, suffix;
-		const bool has_split = hf_split_quant_suffix(rt->raw_name, stem, suffix);
-		const bool is_quant_parent = has_split && (quantized_stems.count(stem) != 0u ||
-		                                           !is_float_plane_dtype(rt->dtype));
+		std::string stem;
+		bool explicit_quant_primary = false;
+		const bool has_split =
+			split_quant_primary_suffix(rt->raw_name, stem, explicit_quant_primary);
+		const bool is_quant_parent =
+			has_split && (explicit_quant_primary || quantized_stems.count(stem) != 0u ||
+		                      !is_float_plane_dtype(rt->dtype));
 
 		/* Map raw tensor name to canonical Cinder name when possible. */
 		std::string canon;
@@ -419,19 +529,26 @@ int merge_lora_to_safetensors(const MergeOptions &opts, MergeStats *stats, std::
 		p.raw = rt;
 		p.src_dtype = rt->dtype;
 
-		if (is_quant_parent && opts.dequantize && !canon.empty()) {
-			const TensorView *tv = base_store->find_tensor(canon);
-			if (tv && tv->ndims == 2u) {
-				p.deq_tv = tv;
+		if (is_quant_parent && opts.dequantize) {
+			const TensorView *tv =
+				canon.empty() ? nullptr : base_store->find_tensor(canon);
+			if (!tv || (tv->ndims != 2u && tv->ndims != 3u)) {
+				set_err(err,
+				        "--dequantize cannot dequantize unmapped or unsupported "
+				        "quantized tensor '" +
+				                rt->raw_name + "'");
+				return -ENOTSUP;
+			}
+			p.deq_tv = tv;
+			p.out_dtype = resolve_out_dtype(opts.dtype, PlaneDtype::BF16);
+			if (tv->ndims == 2u) {
 				p.shape = {tv->dims[1], tv->dims[0]};
-				p.out_dtype = resolve_out_dtype(opts.dtype, PlaneDtype::BF16);
 				p.out_nbytes = tv->dims[1] * tv->dims[0] *
 				               plane_dtype_elem_bytes(p.out_dtype);
 			} else {
-				/* Keep non-2D or unmapped tensor raw if ModelStore doesn't expose it as 2D. */
-				p.shape = rt->shape;
-				p.out_dtype = rt->dtype;
-				p.out_nbytes = rt->nbytes;
+				p.shape = {tv->dims[2], tv->dims[1], tv->dims[0]};
+				p.out_nbytes = tv->dims[2] * tv->dims[1] * tv->dims[0] *
+				               plane_dtype_elem_bytes(p.out_dtype);
 			}
 		} else {
 			p.shape = rt->shape;
@@ -527,12 +644,33 @@ int merge_lora_to_safetensors(const MergeOptions &opts, MergeStats *stats, std::
 		return -EINVAL;
 	}
 
-	/* 7. Create output directory and stream each shard directly to disk. */
+	/* 7. Create output directory, clean stale shard artifacts on --overwrite, and stream shards. */
 	fs::create_directories(out_dir, ec);
 	if (ec) {
 		set_err(err, "failed to create output directory '" + opts.output_dir +
 		                     "': " + ec.message());
 		return -EIO;
+	}
+	if (opts.overwrite) {
+		std::error_code rm_ec;
+		for (const auto &entry : fs::directory_iterator(out_dir, rm_ec)) {
+			if (rm_ec)
+				break;
+			if (!entry.is_regular_file(rm_ec))
+				continue;
+			const std::string fname = entry.path().filename().string();
+			const bool stale_shard = fname == "model.safetensors" ||
+			                         fname == "model.safetensors.index.json" ||
+			                         (str_starts_with(fname, "model-") &&
+			                          str_ends_with(fname, ".safetensors"));
+			const bool stale_qcfg =
+				opts.dequantize && (fname == "quantization_config.json" ||
+			                            fname == "quantize_config.json");
+			if (stale_shard || stale_qcfg) {
+				std::error_code del_ec;
+				fs::remove(entry.path(), del_ec);
+			}
+		}
 	}
 
 	MergeStats st{};
@@ -585,7 +723,7 @@ int merge_lora_to_safetensors(const MergeOptions &opts, MergeStats *stats, std::
 		for (size_t pi : shards[si]) {
 			const OutputTensorPlan &p = plans[pi];
 			if (p.deq_tv != nullptr) {
-				/* Dequantize quantized base matrix via format-agnostic ModelStore + QuantCpuOps. */
+				/* Dequantize quantized base tensor via format-agnostic ModelStore + QuantCpuOps. */
 				std::vector<std::vector<uint8_t>> psc;
 				WeightBundle wb{};
 				rc = base_store->materialize_bundle(*p.deq_tv, psc, wb, err);
@@ -597,34 +735,86 @@ int merge_lora_to_safetensors(const MergeOptions &opts, MergeStats *stats, std::
 					                     p.out_name);
 					return -ENOTSUP;
 				}
-				const uint32_t R = static_cast<uint32_t>(p.shape[0]);
-				const uint32_t K = static_cast<uint32_t>(p.shape[1]);
-				std::vector<float> base_f32(static_cast<size_t>(R) * K);
-				for (uint32_t r = 0u; r < R; r++)
-					qops->dequant_row(wb, r, K,
-					                  base_f32.data() +
-					                          static_cast<size_t>(r) * K);
 				st.dequantized_tensors++;
-				std::vector<uint8_t> out_buf;
-				if (!p.deltas.empty()) {
+				if (p.deq_tv->ndims == 3u) {
+					if (!qops->slice_expert) {
+						set_err(err, "no CPU 3D expert slicer for base "
+						             "tensor: " +
+						                     p.out_name);
+						return -ENOTSUP;
+					}
+					TensorView tv_mat = *p.deq_tv;
+					tv_mat.bundle = wb;
+					tv_mat.data = wb.planes[0].data;
+					tv_mat.nbytes = wb.planes[0].nbytes;
+					const uint32_t E = static_cast<uint32_t>(p.shape[0]);
+					const uint32_t R = static_cast<uint32_t>(p.shape[1]);
+					const uint32_t K = static_cast<uint32_t>(p.shape[2]);
+					const size_t rb = static_cast<size_t>(K) *
+					                  plane_dtype_elem_bytes(p.out_dtype);
+					std::vector<float> row_f32(K);
+					std::vector<uint8_t> row_out(rb);
+					for (uint32_t e = 0u; e < E; e++) {
+						TensorView exp_tv{};
+						rc = qops->slice_expert(tv_mat, e, 0u, R, exp_tv);
+						if (rc != 0) {
+							set_err(err, "failed to slice quantized 3D "
+							             "expert tensor: " +
+							                     p.out_name);
+							return rc;
+						}
+						const WeightBundle exp_wb =
+							weight_bundle_from_tensor_view(exp_tv);
+						for (uint32_t r = 0u; r < R; r++) {
+							qops->dequant_row(exp_wb, r, K,
+							                  row_f32.data());
+							encode_float_row(row_f32.data(), K,
+							                 p.out_dtype,
+							                 row_out.data());
+							ofs.write(reinterpret_cast<const char *>(
+									  row_out.data()),
+							          static_cast<std::streamsize>(
+									  row_out.size()));
+							if (!ofs.good())
+								break;
+						}
+						if (!ofs.good())
+							break;
+					}
+				} else if (!p.deltas.empty()) {
+					const uint32_t R = static_cast<uint32_t>(p.shape[0]);
+					const uint32_t K = static_cast<uint32_t>(p.shape[1]);
+					std::vector<float> base_f32(static_cast<size_t>(R) * K);
+					for (uint32_t r = 0u; r < R; r++)
+						qops->dequant_row(wb, r, K,
+						                  base_f32.data() +
+						                          static_cast<size_t>(r) *
+						                                  K);
+					std::vector<uint8_t> out_buf;
 					compute_merged_matrix_bytes(base_f32.data(), R, K, p.deltas,
 					                            p.out_dtype, out_buf);
 					st.merged_tensors++;
+					ofs.write(reinterpret_cast<const char *>(out_buf.data()),
+					          static_cast<std::streamsize>(out_buf.size()));
 				} else {
+					const uint32_t R = static_cast<uint32_t>(p.shape[0]);
+					const uint32_t K = static_cast<uint32_t>(p.shape[1]);
 					const size_t rb = static_cast<size_t>(K) *
 					                  plane_dtype_elem_bytes(p.out_dtype);
-					out_buf.resize(static_cast<size_t>(R) * rb);
+					std::vector<float> row_f32(K);
+					std::vector<uint8_t> row_out(rb);
 					for (uint32_t r = 0u; r < R; r++) {
-						encode_float_row(base_f32.data() +
-						                         static_cast<size_t>(r) * K,
-						                 K, p.out_dtype,
-						                 out_buf.data() +
-						                         static_cast<size_t>(r) *
-						                                 rb);
+						qops->dequant_row(wb, r, K, row_f32.data());
+						encode_float_row(row_f32.data(), K, p.out_dtype,
+						                 row_out.data());
+						ofs.write(reinterpret_cast<const char *>(
+								  row_out.data()),
+						          static_cast<std::streamsize>(
+								  row_out.size()));
+						if (!ofs.good())
+							break;
 					}
 				}
-				ofs.write(reinterpret_cast<const char *>(out_buf.data()),
-				          static_cast<std::streamsize>(out_buf.size()));
 			} else if (!p.deltas.empty()) {
 				const uint32_t R = static_cast<uint32_t>(p.shape[0]);
 				const uint32_t K = static_cast<uint32_t>(p.shape[1]);
@@ -648,14 +838,27 @@ int merge_lora_to_safetensors(const MergeOptions &opts, MergeStats *stats, std::
 				uint64_t nelem = 1u;
 				for (uint64_t d : p.shape)
 					nelem *= d;
-				std::vector<float> tmp(static_cast<size_t>(nelem));
-				decode_float_row(p.raw->data, p.src_dtype,
-				                 static_cast<uint32_t>(nelem), tmp.data());
-				std::vector<uint8_t> out_buf(static_cast<size_t>(p.out_nbytes));
-				encode_float_row(tmp.data(), static_cast<uint32_t>(nelem),
-				                 p.out_dtype, out_buf.data());
-				ofs.write(reinterpret_cast<const char *>(out_buf.data()),
-				          static_cast<std::streamsize>(out_buf.size()));
+				constexpr uint64_t kChunkElems = 1u << 20;
+				const size_t src_eb = plane_dtype_elem_bytes(p.src_dtype);
+				const size_t dst_eb = plane_dtype_elem_bytes(p.out_dtype);
+				std::vector<float> tmp;
+				std::vector<uint8_t> out_buf;
+				uint64_t done = 0u;
+				while (done < nelem) {
+					const uint32_t chunk = static_cast<uint32_t>(
+						std::min<uint64_t>(kChunkElems, nelem - done));
+					tmp.resize(chunk);
+					out_buf.resize(static_cast<size_t>(chunk) * dst_eb);
+					decode_float_row(p.raw->data + done * src_eb, p.src_dtype,
+					                 chunk, tmp.data());
+					encode_float_row(tmp.data(), chunk, p.out_dtype,
+					                 out_buf.data());
+					ofs.write(reinterpret_cast<const char *>(out_buf.data()),
+					          static_cast<std::streamsize>(out_buf.size()));
+					if (!ofs.good())
+						break;
+					done += chunk;
+				}
 			} else {
 				ofs.write(reinterpret_cast<const char *>(p.raw->data),
 				          static_cast<std::streamsize>(p.raw->nbytes));
@@ -667,6 +870,11 @@ int merge_lora_to_safetensors(const MergeOptions &opts, MergeStats *stats, std::
 				return -EIO;
 			}
 			st.total_bytes_written += p.out_nbytes;
+		}
+		ofs.flush();
+		if (!ofs.good()) {
+			set_err(err, "I/O error flushing output shard: " + shard_path.string());
+			return -EIO;
 		}
 	}
 
@@ -691,11 +899,8 @@ int merge_lora_to_safetensors(const MergeOptions &opts, MergeStats *stats, std::
 	{
 		JsonValue out_cfg = archive.config_json();
 		if (out_cfg.is_object()) {
-			auto &obj = out_cfg.as_object();
-			if (opts.dequantize) {
-				obj.erase("quantization");
-				obj.erase("quantization_config");
-			}
+			if (opts.dequantize)
+				strip_quant_config_keys(out_cfg);
 			if (opts.dtype == MergeDtype::Bf16)
 				out_cfg["torch_dtype"] = "bfloat16";
 			else if (opts.dtype == MergeDtype::F16)
