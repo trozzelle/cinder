@@ -689,6 +689,13 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore &store, const Model
 	std::unique_ptr<ModelStore> draft_store;
 	ModelConfig                 draft_cfg;
 	switch (o.draft_mode) {
+	case DraftMode::Ngram: {
+		if (!o.draft_tokens_explicit)
+			o.draft_tokens = 8u;
+		req.spec_draft_sized       = true;
+		req.spec_draft_fixed_bytes = 0u;
+		return 0;
+	}
 	case DraftMode::DFlash2: {
 		if (o.dflash2_model_path.empty())
 			return 0; /* init refuses the launch */
@@ -1527,6 +1534,8 @@ int build_engine_fit_request(const EngineOptions &opts,
 		first  = o.prefill_gpu;
 		second = o.decode_gpu;
 	} else if (o.mode == ExecMode::Speculative) {
+		if (o.draft_mode == DraftMode::Ngram)
+			o.draft_gpu = o.target_gpu;
 		first  = o.target_gpu;
 		second = o.draft_gpu;
 	}

@@ -1708,6 +1708,72 @@ struct MetalMoeGroupedAwqGptqParams {
 	cinder_u32 pad2;
 };
 
+struct HeadScreen4bParams {
+	cinder_u32 V;
+	cinder_u32 K;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct HeadScreenMarkParams {
+	cinder_u32 B;
+	cinder_u32 H;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct HeadScreenRefineParams {
+	cinder_u32 V;
+	cinder_u32 K;
+	cinder_u32 B;
+	cinder_u32 H;
+	cinder_u32 top_k;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+struct HeadScreenGatherParams {
+	cinder_u32 V;
+	cinder_u32 B;
+	cinder_u32 H;
+	cinder_u32 top_k;
+};
+
+struct HeadScreenDraft2bParams {
+	cinder_u32 V;
+	cinder_u32 K;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct MatmulBlocksParams {
+	cinder_u32 n_tokens;
+	cinder_u32 K;
+	cinder_u32 R;
+	cinder_u32 y_stride_floats;
+	cinder_u32 n_blocks;
+	cinder_u32 max_hot_blocks;
+	cinder_u32 use_ids;
+	cinder_u32 w_row_bytes;
+	cinder_u32 s_row_bytes;
+	cinder_u32 b_row_bytes;
+	cinder_u32 qtype;
+	cinder_u32 bits;
+	cinder_u32 group_size;
+	cinder_u32 scale_dtype;
+	cinder_u32 bias_dtype;
+	cinder_u32 scale_layout;
+	cinder_u32 tile_r;
+	cinder_u32 tile_k;
+	cinder_u32 scale_row_elems;
+	cinder_u32 tile_row_phase;
+	cinder_u32 flags;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(MetalMoeTileDesc) == 16u, "MetalMoeTileDesc must stay layout-identical to MoeGroupTileDesc");
 static_assert(sizeof(MetalMoeIndirectArgs) == 32u, "MetalMoeIndirectArgs holds two 16-byte dispatch records");
@@ -1807,6 +1873,18 @@ static_assert(sizeof(MetalAwqGptqMoeParams) % 16u == 0u,
               "MetalAwqGptqMoeParams must be 16-byte multiple");
 static_assert(sizeof(MetalMoeGroupedAwqGptqParams) % 16u == 0u,
               "MetalMoeGroupedAwqGptqParams must be 16-byte multiple");
+static_assert(sizeof(HeadScreen4bParams) % 16u == 0u,
+              "HeadScreen4bParams must be 16-byte multiple");
+static_assert(sizeof(HeadScreenMarkParams) % 16u == 0u,
+              "HeadScreenMarkParams must be 16-byte multiple");
+static_assert(sizeof(HeadScreenRefineParams) % 16u == 0u,
+              "HeadScreenRefineParams must be 16-byte multiple");
+static_assert(sizeof(HeadScreenGatherParams) % 16u == 0u,
+              "HeadScreenGatherParams must be 16-byte multiple");
+static_assert(sizeof(HeadScreenDraft2bParams) % 16u == 0u,
+              "HeadScreenDraft2bParams must be 16-byte multiple");
+static_assert(sizeof(MatmulBlocksParams) % 16u == 0u,
+              "MatmulBlocksParams must be 16-byte multiple");
 #endif
 
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */

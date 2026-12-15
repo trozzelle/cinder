@@ -16,6 +16,7 @@
 #include "backend_state_coordinator.h"
 #include "cpu_parallel.h"
 #include "dflash2_model.h"
+#include "eagle3_model.h"
 #include "encoder_model.h"
 #include "ggml_dequant.h"
 #include "glm5_model.h"
@@ -1083,6 +1084,25 @@ public:
 				    const BatchItem *items,
 				    uint32_t n_items) override
 	{
+		return run_layer_range_batched_impl(layer_start, layer_end, items, n_items,
+						    /*allow_verify_runs=*/false);
+	}
+
+	int run_layer_range_verify_batched(uint32_t layer_start,
+					   uint32_t layer_end,
+					   const BatchItem *items,
+					   uint32_t n_items) override
+	{
+		return run_layer_range_batched_impl(layer_start, layer_end, items, n_items,
+						    /*allow_verify_runs=*/true);
+	}
+
+	int run_layer_range_batched_impl(uint32_t layer_start,
+					 uint32_t layer_end,
+					 const BatchItem *items,
+					 uint32_t n_items,
+					 bool allow_verify_runs)
+	{
 		pending_mrope_pos_.clear();
 		pending_deepstack_.clear();
 		if (n_items == 0u)
@@ -1092,9 +1112,15 @@ public:
 		if (layer_start < layer_start_ || layer_end > layer_end_ ||
 		    layer_start > layer_end)
 			return -EINVAL;
-		int vrc = validate_batch_items(items, n_items, max_slots(), max_seq_len_, true);
+		bool has_repeated = false;
+		int vrc = allow_verify_runs
+				  ? validate_verify_batch_items(items, n_items, max_slots(), max_seq_len_,
+								&has_repeated)
+				  : validate_batch_items(items, n_items, max_slots(), max_seq_len_, true);
 		if (vrc != 0)
 			return vrc;
+		if (has_repeated && !model_supports_verify_batched(cfg_))
+			return -ENOTSUP;
 		for (uint32_t i = 0u; i < n_items; i++) {
 			if (slot_states_[items[i].slot_id].size() != layers_.size())
 				return -EINVAL;
@@ -1117,6 +1143,11 @@ public:
 			                                                 cfg_.gemma4_ple_dim)
 				return -EINVAL;
 		}
+
+		const uint32_t max_slot_run = verify_batch_max_slot_run(items, n_items);
+		if (int swa_rc = validate_swa_ring_chunk(layer_start, layer_end, max_slot_run);
+		    swa_rc != 0)
+			return swa_rc;
 
 		if (range_has_full_attn(layer_start, layer_end)) {
 			int erc = state_coord_.ensure_writable_batch_blocks(items, n_items);
@@ -1344,6 +1375,8 @@ public:
 		};
 		if (experts_only_ || layers_.empty())
 			return fail(-EINVAL, "DFlash2 needs a backend that owns the target trunk layers");
+		if (eagle3_runner_.is_initialized())
+			return fail(-EBUSY, "cannot load DFlash2 while an EAGLE-3 drafter is loaded");
 
 		DFlash2ModelStore store;
 		std::string       sub_err;
@@ -1413,6 +1446,8 @@ public:
 		if (int src = tap_layers_supported(layer_ids); src != 0)
 			return src;
 		if (dflash2_runner_.is_initialized() && layer_ids != dflash2_runner_.config().target_layer_ids)
+			return -EINVAL;
+		if (eagle3_runner_.is_initialized() && layer_ids != eagle3_runner_.config().target_layer_ids)
 			return -EINVAL;
 		tap_layer_ids_ = layer_ids;
 		return 0;
@@ -1561,6 +1596,214 @@ public:
 		return dflash2_runner_.is_initialized() ? dflash2_runner_.config().block_size : 0u;
 	}
 
+	/* ------------------------------------------------------------------ */
+	/* EAGLE-3 multi-layer feature-fusion drafter (slot 0)                */
+	/* ------------------------------------------------------------------ */
+
+	int load_eagle3_drafter(const std::string &dir, std::string *err) override
+	{
+		auto fail = [&](int rc, const std::string &msg) {
+			if (err)
+				*err = msg;
+			return rc;
+		};
+		if (experts_only_ || layers_.empty())
+			return fail(-EINVAL, "EAGLE-3 needs a backend that owns the target trunk layers");
+		if (dflash2_runner_.is_initialized())
+			return fail(-EBUSY, "cannot load EAGLE-3 while a DFlash2 drafter is loaded");
+
+		Eagle3ModelStore store;
+		std::string      sub_err;
+		int rc = store.open(dir, cfg_.n_layers, &sub_err);
+		if (rc != 0)
+			return fail(rc, "EAGLE-3 checkpoint '" + dir + "': " + sub_err);
+		const Eagle3Config  &ec = store.config();
+		const Eagle3Weights &ew = store.weights();
+		if (ew.target_hidden_size != cfg_.d_model) {
+			return fail(-EINVAL, "EAGLE-3 target_hidden_size " + std::to_string(ew.target_hidden_size) +
+						     " != target d_model " + std::to_string(cfg_.d_model));
+		}
+		if (ec.target_layer_ids.size() != ew.n_taps) {
+			return fail(-EINVAL, "EAGLE-3 target_layer_ids count does not match fc.weight tap count");
+		}
+		for (uint32_t id : ec.target_layer_ids) {
+			if (id < layer_start_ || id >= layer_end_) {
+				return fail(-EINVAL, "EAGLE-3 target layer " + std::to_string(id) +
+							     " is not an owned trunk layer");
+			}
+		}
+		if (std::string why; tap_layers_supported(ec.target_layer_ids, &why) != 0)
+			return fail(-ENOTSUP, "EAGLE-3 target_layer_ids: " + why);
+
+		const bool same_width       = (ec.hidden_size == cfg_.d_model);
+		const bool use_target_embed = ew.embed_tokens_w.empty();
+		const bool use_target_head  = ew.lm_head_w.empty();
+		if (use_target_embed && !(has_embed_ && same_width))
+			return fail(-EINVAL, "EAGLE-3 checkpoint has no embed_tokens and no target embedding of its width");
+		if (use_target_head && !(has_head_ && same_width && lm_head_.dims[0] == ec.hidden_size))
+			return fail(-EINVAL, "EAGLE-3 checkpoint has no lm_head and no target lm_head of its width");
+
+		Eagle3CpuRunner runner;
+		rc = runner.init(store, &sub_err, cfg_.vocab_size);
+		if (rc != 0)
+			return fail(rc, "EAGLE-3 init: " + sub_err);
+		if (runner.config().vocab_size != cfg_.vocab_size) {
+			return fail(-EINVAL, "EAGLE-3 vocab_size " + std::to_string(runner.config().vocab_size) +
+						     " != target vocab_size " + std::to_string(cfg_.vocab_size));
+		}
+		if (use_target_head &&
+		    (runner.config().effective_draft_vocab() != cfg_.vocab_size ||
+		     lm_head_.dims[1] != cfg_.vocab_size)) {
+			return fail(-EINVAL, "EAGLE-3 checkpoint omits lm_head.weight but draft_vocab_size (" +
+						     std::to_string(runner.config().effective_draft_vocab()) +
+						     ") != target vocab_size (" + std::to_string(cfg_.vocab_size) + ")");
+		}
+
+		eagle3_runner_       = std::move(runner);
+		eagle3_target_embed_ = use_target_embed;
+		eagle3_target_head_  = use_target_head;
+		eagle3_origin_       = 0u;
+		eagle3_next_pos_     = 0u;
+		tap_layer_ids_       = eagle3_runner_.config().target_layer_ids;
+		tap_stage_rows_      = 0u;
+		eagle3_runner_.reset();
+		return 0;
+	}
+
+	int commit_eagle3_taps(const int32_t *accepted_tokens, uint32_t n_accepted_tokens) override
+	{
+		if (n_accepted_tokens > tap_stage_rows_)
+			return -EINVAL;
+		if (n_accepted_tokens == 0u) {
+			tap_stage_rows_ = 0u;
+			return 0;
+		}
+		if (!eagle3_runner_.is_initialized())
+			return -ENOTSUP;
+		if (!accepted_tokens)
+			return -EINVAL;
+		for (uint32_t i = 0u; i < n_accepted_tokens; i++) {
+			if (accepted_tokens[i] < 0 ||
+			    static_cast<uint32_t>(accepted_tokens[i]) >= cfg_.vocab_size) {
+				return -EINVAL;
+			}
+		}
+
+		const uint64_t first_pos = tap_stage_pos_;
+		if (first_pos != eagle3_next_pos_) {
+			eagle3_runner_.reset();
+			eagle3_origin_   = first_pos;
+			eagle3_next_pos_ = first_pos;
+		}
+
+		Eagle3CpuRunner::EmbedFn emb_fn;
+		if (eagle3_target_embed_) {
+			emb_fn = [this](const int32_t *toks, size_t count, float *out_h) {
+				const WeightBundle emb_b = weight_bundle_from_tensor_view(token_embd_);
+				const uint32_t     d     = cfg_.d_model;
+				for (size_t i = 0u; i < count; i++) {
+					const int32_t t = toks[i];
+					if (t >= 0 && static_cast<uint32_t>(t) < cfg_.vocab_size) {
+						dequant_weight_row(emb_b, static_cast<uint64_t>(t), d,
+								   out_h + i * d);
+					} else {
+						std::memset(out_h + i * d, 0, d * sizeof(float));
+					}
+				}
+			};
+		}
+		int rc = eagle3_runner_.commit_target_taps(accepted_tokens, tap_stage_.data(),
+							   n_accepted_tokens, tap_stage_pos_, emb_fn);
+		tap_stage_rows_ = 0u;
+		if (rc == 0)
+			eagle3_next_pos_ = first_pos + n_accepted_tokens;
+		return rc;
+	}
+
+	int run_eagle3_draft_chain(int32_t anchor_token,
+				   uint32_t pos,
+				   uint32_t n_steps,
+				   std::vector<int32_t> &out_tokens,
+				   std::vector<float> *out_logits,
+				   std::string *err) override
+	{
+		out_tokens.clear();
+		if (out_logits)
+			out_logits->clear();
+		if (!eagle3_runner_.is_initialized()) {
+			if (err)
+				*err = "no EAGLE-3 drafter is loaded";
+			return -ENOTSUP;
+		}
+		if (n_steps == 0u)
+			return 0;
+		if (pos != eagle3_next_pos_) {
+			eagle3_runner_.reset();
+			eagle3_origin_   = pos;
+			eagle3_next_pos_ = pos;
+			if (err)
+				*err = "EAGLE-3 draft position does not match committed tap context";
+			return -EINVAL;
+		}
+
+		Eagle3CpuRunner::EmbedFn emb_fn;
+		if (eagle3_target_embed_) {
+			emb_fn = [this](const int32_t *toks, size_t count, float *out_h) {
+				const WeightBundle emb_b = weight_bundle_from_tensor_view(token_embd_);
+				const uint32_t     d     = cfg_.d_model;
+				for (size_t i = 0u; i < count; i++) {
+					const int32_t t = toks[i];
+					if (t >= 0 && static_cast<uint32_t>(t) < cfg_.vocab_size) {
+						dequant_weight_row(emb_b, static_cast<uint64_t>(t), d,
+								   out_h + i * d);
+					} else {
+						std::memset(out_h + i * d, 0, d * sizeof(float));
+					}
+				}
+			};
+		}
+		Eagle3CpuRunner::HeadFn head_fn;
+		if (eagle3_target_head_) {
+			head_fn = [this](const float *hid_rows, size_t n_rows, float *out_l) {
+				matmul(hid_rows, static_cast<uint32_t>(n_rows), lm_head_, nullptr, out_l);
+			};
+		}
+		return eagle3_runner_.draft_chain(anchor_token, pos, n_steps, emb_fn, head_fn,
+						  out_tokens, out_logits, err);
+	}
+
+	int rollback_eagle3_kv(size_t new_kv_len, std::string *err) override
+	{
+		tap_stage_rows_ = 0u;
+		if (!eagle3_runner_.is_initialized())
+			return 0;
+		const size_t old_kv_len = eagle3_runner_.kv_len();
+		const int    rc         = eagle3_runner_.rollback_kv(new_kv_len, err);
+		if (rc == 0) {
+			if (new_kv_len == 0u) {
+				eagle3_origin_   = 0u;
+				eagle3_next_pos_ = 0u;
+			} else if (new_kv_len < old_kv_len) {
+				eagle3_next_pos_ = eagle3_origin_ + new_kv_len;
+			}
+		}
+		return rc;
+	}
+
+	int reset_eagle3_state() override
+	{
+		tap_stage_rows_ = 0u;
+		eagle3_origin_   = 0u;
+		eagle3_next_pos_ = 0u;
+		eagle3_runner_.reset();
+		return 0;
+	}
+
+	bool has_eagle3_drafter() const override
+	{
+		return eagle3_runner_.is_initialized();
+	}
+
 	/* Stage the tap rows of a slot-0 forward; only a call that spans every tap layer can produce a complete row. */
 	bool tap_stage_begin(uint32_t layer_start,
 			     uint32_t layer_end,
@@ -1660,6 +1903,19 @@ public:
 		tap_pending_rows_ = 0u;
 		dflash2_origin_   = 0u;
 		dflash2_next_pos_ = 0u;
+	}
+
+	void clear_eagle3()
+	{
+		eagle3_runner_       = Eagle3CpuRunner{};
+		eagle3_target_embed_ = false;
+		eagle3_target_head_  = false;
+		eagle3_origin_       = 0u;
+		eagle3_next_pos_     = 0u;
+		tap_layer_ids_.clear();
+		std::vector<float>().swap(tap_stage_);
+		tap_stage_rows_ = 0u;
+		tap_stage_pos_  = 0u;
 	}
 
 	int write_hidden_to_shared(macrdna_metal_buf_t *shared,
@@ -3282,6 +3538,7 @@ private:
 	void clear_weights()
 	{
 		clear_dflash2();
+		clear_eagle3();
 		lora_adapters_.clear();
 		active_lora_bindings_.clear();
 		active_lora_by_weight_.clear();
@@ -7306,6 +7563,13 @@ private:
 		active_lora_by_weight_;
 	uint64_t              dflash2_origin_   = 0u;        /* absolute position of the runner's context row 0 */
 	uint64_t              dflash2_next_pos_ = 0u;        /* absolute position of the next row to commit */
+
+	/* EAGLE-3 multi-layer feature-fusion drafter */
+	Eagle3CpuRunner       eagle3_runner_;
+	bool                  eagle3_target_embed_ = false;
+	bool                  eagle3_target_head_  = false;
+	uint64_t              eagle3_origin_       = 0u;
+	uint64_t              eagle3_next_pos_     = 0u;
 
 	std::unique_ptr<SimplePool> pool_;
 
