@@ -510,6 +510,9 @@ uint32_t        auto_prefill_chunk_ceiling(AutoChunkDevice device,
 void            apply_calibration_overrides_to_options(const CalibratedEngineOverrides &ov,
                                                        const CalibrationExplicitFlags &explicit_flags,
                                                        EngineOptions &opts);
+void            maybe_load_engine_calibration(const ModelStore &store,
+                                              const ModelConfig &cfg,
+                                              EngineOptions &opts);
 uint32_t        fit_auto_prefill_chunk(uint32_t ceiling,
 				       uint64_t headroom_bytes,
 				       const std::function<uint64_t(uint32_t)> &scratch_bytes);

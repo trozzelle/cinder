@@ -128,6 +128,7 @@ struct CalibrationMatchResult {
 
 /* Explicit-flag bitset recorded by CLI / router so explicit user flags always override calibration. */
 struct CalibrationExplicitFlags {
+	bool cli_parsed               = false; /* true once cli::finalize_engine_options() populated these flags */
 	bool matmul_path_set          = false;
 	bool force_staged_set         = false;
 	bool pd_min_prompt_tokens_set = false;

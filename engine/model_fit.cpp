@@ -229,17 +229,43 @@ bool try_expert_split(const ModelFootprint &fp,
 	} else {
 		raw_ratio = std::min(1.0, static_cast<double>(second_room) /
 						  static_cast<double>(fp.routed_expert_bytes));
+		const bool is_metal_hip_pair =
+			(first_gpu == FitGpuChoice::Hip && second_gpu == FitGpuChoice::Metal) ||
+			(first_gpu == FitGpuChoice::Metal && second_gpu == FitGpuChoice::Hip);
 		if (std::isfinite(req.calibrated_hip_split_ratio) &&
-		    req.calibrated_hip_split_ratio > 0.0f && first_gpu != second_gpu) {
+		    req.calibrated_hip_split_ratio > 0.0f && is_metal_hip_pair) {
 			const double cal_hip = std::clamp(
 				static_cast<double>(req.calibrated_hip_split_ratio), 0.15, 0.85);
-			if (second_gpu == FitGpuChoice::Hip) {
-				raw_ratio = std::min(raw_ratio, cal_hip);
-			} else if (first_gpu == FitGpuChoice::Hip) {
-				const double cal_worker = 1.0 - cal_hip;
-				if (raw_ratio >= cal_worker)
-					raw_ratio = std::min(raw_ratio, std::max(cal_worker, 1.0 - static_cast<double>(avail_first) / static_cast<double>(fp.routed_expert_bytes)));
+			const double cal_worker =
+				(second_gpu == FitGpuChoice::Hip) ? cal_hip : (1.0 - cal_hip);
+			/* Never reduce worker offload below what first_gpu needs for trunk + states + target context KV. */
+			const uint32_t target_ctx =
+				(req.requested_context_len > 0u)
+					? req.requested_context_len
+					: std::min<uint32_t>(std::max<uint32_t>(fp.max_model_context, 2048u), 32768u);
+			const uint64_t kv_need =
+				static_cast<uint64_t>(target_ctx) * static_cast<uint64_t>(slots) *
+				fp.kv_bytes_per_token;
+			const uint64_t first_non_exp =
+				fp.shared_trunk_bytes +
+				(static_cast<uint64_t>(slots) + 1ull) * fp.recurrent_state_per_slot +
+				fp.runtime_overhead_bytes + kv_need;
+			const uint64_t first_exp_cap = sat_sub(avail_first, first_non_exp);
+			const uint64_t must_offload = sat_sub(fp.routed_expert_bytes, first_exp_cap);
+			double min_offload = static_cast<double>(must_offload) /
+			                     static_cast<double>(fp.routed_expert_bytes);
+			if (fp.n_experts >= 2u && must_offload > 0u) {
+				/* Round required offload UP to whole-expert granularity so floor(raw_ratio * n_experts) never under-offloads. */
+				const uint64_t min_exps =
+					(must_offload * static_cast<uint64_t>(fp.n_experts) +
+					 fp.routed_expert_bytes - 1ull) /
+					fp.routed_expert_bytes;
+				min_offload =
+					(static_cast<double>(std::min<uint64_t>(min_exps, fp.n_experts - 1u)) + 1e-6) /
+					static_cast<double>(fp.n_experts);
 			}
+			const double desired = std::max(cal_worker, min_offload);
+			raw_ratio = std::min(raw_ratio, desired);
 		}
 		if (raw_ratio < 0.10)
 			return false;
@@ -371,10 +397,12 @@ bool try_layer_split(const ModelFootprint &fp,
 		/* Prefer the largest context; break ties by calibrated bandwidth share when available, else maximize first GPU layers. */
 		bool better = (ctx > best_ctx);
 		if (!better && ctx == best_ctx && best_split > 0u) {
+			const bool is_metal_hip_pair =
+				(first_gpu == FitGpuChoice::Hip && second_gpu == FitGpuChoice::Metal) ||
+				(first_gpu == FitGpuChoice::Metal && second_gpu == FitGpuChoice::Hip);
 			if (fixed_split == 0u &&
 			    std::isfinite(req.calibrated_hip_split_ratio) &&
-			    req.calibrated_hip_split_ratio > 0.0f &&
-			    (first_gpu == FitGpuChoice::Hip) != (second_gpu == FitGpuChoice::Hip)) {
+			    req.calibrated_hip_split_ratio > 0.0f && is_metal_hip_pair) {
 				const double cal_hip = std::clamp(
 					static_cast<double>(req.calibrated_hip_split_ratio), 0.15, 0.85);
 				const double target_first =

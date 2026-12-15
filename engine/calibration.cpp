@@ -63,11 +63,39 @@ uint32_t clamp_u32_nonzero(uint32_t v, uint32_t lo, uint32_t hi)
 	return std::clamp(v, lo, hi);
 }
 
+float clamp_split_ratio_double(double r)
+{
+	if (!std::isfinite(r) || r <= 0.0)
+		return 0.0f;
+	return static_cast<float>(
+		std::clamp(r, static_cast<double>(kCalMinSplitRatio),
+		           static_cast<double>(kCalMaxSplitRatio)));
+}
+
 float clamp_split_ratio(float r)
 {
-	if (!std::isfinite(r) || r <= 0.0f)
+	return clamp_split_ratio_double(static_cast<double>(r));
+}
+
+float clamp_hold_cost_ms(double ms)
+{
+	constexpr double kMinHoldMs = 1.0e-4;
+	constexpr double kMaxHoldMs = 1.0e6;
+	if (!std::isfinite(ms) || ms <= 0.0)
 		return 0.0f;
-	return std::clamp(r, kCalMinSplitRatio, kCalMaxSplitRatio);
+	return static_cast<float>(std::clamp(ms, kMinHoldMs, kMaxHoldMs));
+}
+
+bool tb5_should_prefer_staged(const CalibrationTb5Measurements &tb5)
+{
+	if (!tb5.measured)
+		return false;
+	if (!tb5.zero_copy_supported)
+		return true;
+	const double zc_bw = std::min(tb5.zero_copy_h2d_gbps, tb5.zero_copy_d2h_gbps);
+	const double st_bw = std::min(tb5.staged_h2d_gbps, tb5.staged_d2h_gbps);
+	return std::isfinite(zc_bw) && zc_bw > 0.0 &&
+	       std::isfinite(st_bw) && st_bw >= 1.15 * zc_bw;
 }
 
 uint32_t round_up_mult64(double v)
@@ -152,12 +180,11 @@ int mkdir_p_mode(const std::string &dir, mode_t leaf_mode)
 	if (dir.empty() || dir == ".")
 		return 0;
 	struct stat st{};
-	if (::stat(dir.c_str(), &st) == 0) {
-		if (S_ISDIR(st.st_mode)) {
-			(void)::chmod(dir.c_str(), leaf_mode);
-			return 0;
-		}
-		return -ENOTDIR;
+	if (::lstat(dir.c_str(), &st) == 0) {
+		if (S_ISLNK(st.st_mode))
+			return -ELOOP;
+		/* Pre-existing directory: never mutate its permissions. */
+		return S_ISDIR(st.st_mode) ? 0 : -ENOTDIR;
 	}
 	std::string cur;
 	size_t pos = 0u;
@@ -174,17 +201,23 @@ int mkdir_p_mode(const std::string &dir, mode_t leaf_mode)
 				cur.push_back('/');
 			cur += part;
 			struct stat cst{};
-			if (::stat(cur.c_str(), &cst) != 0) {
-				const mode_t mode = (next == std::string::npos) ? leaf_mode : 0755;
+			if (::lstat(cur.c_str(), &cst) != 0) {
+				const bool is_leaf = (next == std::string::npos);
+				const mode_t mode  = is_leaf ? leaf_mode : 0755;
 				if (::mkdir(cur.c_str(), mode) != 0 && errno != EEXIST)
 					return -errno;
+				if (is_leaf)
+					(void)::chmod(cur.c_str(), leaf_mode);
+			} else if (S_ISLNK(cst.st_mode) && next == std::string::npos) {
+				return -ELOOP;
+			} else if (!S_ISDIR(cst.st_mode) && !S_ISLNK(cst.st_mode)) {
+				return -ENOTDIR;
 			}
 		}
 		if (next == std::string::npos)
 			break;
 		pos = next + 1u;
 	}
-	(void)::chmod(dir.c_str(), leaf_mode);
 	return 0;
 }
 
@@ -300,8 +333,15 @@ uint64_t json_u64(const JsonValue &obj, const std::string &key, uint64_t def = 0
 
 uint32_t json_u32(const JsonValue &obj, const std::string &key, uint32_t def = 0u)
 {
-	const uint64_t v = json_u64(obj, key, def);
-	return (v <= 0xFFFFFFFFull) ? static_cast<uint32_t>(v) : def;
+	const JsonValue *v = obj.find(key);
+	if (!v || !v->is_number())
+		return def;
+	const int64_t i = v->as_int(-1);
+	if (i < 0)
+		return def;
+	if (static_cast<uint64_t>(i) > 0xFFFFFFFFull)
+		return 0xFFFFFFFFu;
+	return static_cast<uint32_t>(i);
 }
 
 double json_pos_double(const JsonValue &obj, const std::string &key, double def = 0.0)
@@ -403,7 +443,7 @@ CalibrationMatchResult match_calibration_hardware(const CalibrationHostFingerpri
 		res.reason = "host memory changed";
 		return res;
 	}
-	if (live.metal_probed) {
+	if (live.metal_probed && saved.metal_probed) {
 		if (!saved.metal_device.empty() && !live.metal_device.empty() &&
 		    saved.metal_device != live.metal_device) {
 			res.reason = "Metal device changed (saved='" + saved.metal_device +
@@ -509,18 +549,7 @@ CalibrationHostDefaults derive_host_calibration(const CalibrationHostMeasurement
 	}
 
 	/* 4. TB5 direct vs staged preference. */
-	if (m.tb5.measured) {
-		if (!m.tb5.zero_copy_supported) {
-			d.prefer_staged_tb5 = true;
-		} else {
-			const double zc_bw = std::min(m.tb5.zero_copy_h2d_gbps, m.tb5.zero_copy_d2h_gbps);
-			const double st_bw = std::min(m.tb5.staged_h2d_gbps, m.tb5.staged_d2h_gbps);
-			if (std::isfinite(zc_bw) && zc_bw > 0.0 &&
-			    std::isfinite(st_bw) && st_bw >= 1.15 * zc_bw) {
-				d.prefer_staged_tb5 = true;
-			}
-		}
-	}
+	d.prefer_staged_tb5 = tb5_should_prefer_staged(m.tb5);
 
 	/* 5. Bandwidth-weighted HIP split ratio. */
 	if (m.has_hip &&
@@ -654,7 +683,11 @@ CalibrationModelEntry derive_model_calibration(const CalibrationModelProbeRaw &r
 					}
 				}
 			}
-			e.hold_costs_ms[m - 1u] = static_cast<float>(val);
+			e.hold_costs_ms[m - 1u] = clamp_hold_cost_ms(val);
+		}
+		for (uint32_t i = 1u; i < kCalHoldCostsLen; ++i) {
+			if (e.hold_costs_ms[i] < e.hold_costs_ms[i - 1u])
+				e.hold_costs_ms[i] = e.hold_costs_ms[i - 1u];
 		}
 
 		const float t1 = e.hold_costs_ms[0];
@@ -708,13 +741,15 @@ CalibrationModelEntry derive_model_calibration(const CalibrationModelProbeRaw &r
 		for (const auto &s : raw.hip_chunk_samples)
 			if (std::isfinite(s.prefill_tps))
 				best_hip_tps = std::max(best_hip_tps, s.prefill_tps);
-		const double d2h_gbps = host_meas->tb5.zero_copy_supported
-		                                ? host_meas->tb5.zero_copy_d2h_gbps
-		                                : host_meas->tb5.staged_d2h_gbps;
-		const double rtt_us   = host_meas->tb5.zero_copy_supported
-		                                ? host_meas->tb5.zero_copy_rtt_us
-		                                : host_meas->tb5.staged_rtt_us;
-		if (best_metal_tps > 0.0 && best_hip_tps > 0.0 && d2h_gbps > 0.0 && rtt_us > 0.0) {
+		const bool prefer_staged = tb5_should_prefer_staged(host_meas->tb5);
+		const double d2h_gbps    = prefer_staged ? host_meas->tb5.staged_d2h_gbps
+		                                         : host_meas->tb5.zero_copy_d2h_gbps;
+		const double rtt_us      = prefer_staged ? host_meas->tb5.staged_rtt_us
+		                                         : host_meas->tb5.zero_copy_rtt_us;
+		if (std::isfinite(best_metal_tps) && best_metal_tps > 0.0 &&
+		    std::isfinite(best_hip_tps) && best_hip_tps > 0.0 &&
+		    std::isfinite(d2h_gbps) && d2h_gbps > 0.0 &&
+		    std::isfinite(rtt_us) && rtt_us > 0.0) {
 			const double dt_saved = (1.0 / best_metal_tps) -
 			                        ((1.0 / best_hip_tps) +
 			                         static_cast<double>(raw.kv_bytes_per_token) /
@@ -988,8 +1023,8 @@ int calibration_profile_from_json(const JsonValue &root,
 		const std::string mp = json_str(*jdefs, "metal_matmul_path");
 		if (is_valid_matmul_path_str(mp))
 			p.defaults.metal_matmul_path = mp;
-		p.defaults.hip_split_ratio = clamp_split_ratio(
-			static_cast<float>(json_pos_double(*jdefs, "hip_split_ratio")));
+		p.defaults.hip_split_ratio = clamp_split_ratio_double(
+			json_pos_double(*jdefs, "hip_split_ratio"));
 		p.defaults.pd_min_prompt_tokens = clamp_u32_nonzero(
 			json_u32(*jdefs, "pd_min_prompt_tokens"),
 			kCalMinPdPromptTokens, kCalMaxPdPromptTokens);
@@ -1034,10 +1069,15 @@ int calibration_profile_from_json(const JsonValue &root,
 						ok = false;
 						break;
 					}
-					hc[i] = static_cast<float>(d);
+					hc[i] = clamp_hold_cost_ms(d);
 				}
-				if (ok)
+				if (ok) {
+					for (uint32_t i = 1u; i < kCalHoldCostsLen; ++i) {
+						if (hc[i] < hc[i - 1u])
+							hc[i] = hc[i - 1u];
+					}
 					me.hold_costs_ms = hc;
+				}
 			}
 			p.models[key] = std::move(me);
 		}
@@ -1051,25 +1091,61 @@ int load_calibration_profile(const std::string &path,
                              CalibrationProfile &out,
                              std::string *err)
 {
+	constexpr size_t kMaxCalFileBytes = 4u * 1024u * 1024u;
 	if (path.empty()) {
 		set_err(err, "empty calibration path");
 		return -EINVAL;
 	}
-	std::ifstream ifs(path, std::ios::binary);
-	if (!ifs.is_open()) {
+	const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
 		const int e = errno ? errno : ENOENT;
 		set_err(err, "failed to open calibration file '" + path + "': " + std::strerror(e));
 		return -e;
 	}
-	std::ostringstream ss;
-	ss << ifs.rdbuf();
-	if (ifs.bad()) {
-		set_err(err, "failed to read calibration file '" + path + "'");
-		return -EIO;
+	struct stat st{};
+	if (::fstat(fd, &st) != 0) {
+		const int e = errno ? errno : EIO;
+		::close(fd);
+		set_err(err, "failed to stat calibration file '" + path + "': " + std::strerror(e));
+		return -e;
 	}
+	if (!S_ISREG(st.st_mode)) {
+		::close(fd);
+		set_err(err, "calibration path '" + path + "' is not a regular file");
+		return -EINVAL;
+	}
+	if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > kMaxCalFileBytes) {
+		::close(fd);
+		set_err(err, "calibration file '" + path + "' exceeds maximum allowed size");
+		return -EFBIG;
+	}
+	std::string raw;
+	raw.reserve(static_cast<size_t>(st.st_size));
+	char buf[8192];
+	for (;;) {
+		const ssize_t n = ::read(fd, buf, sizeof(buf));
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			const int e = errno ? errno : EIO;
+			::close(fd);
+			set_err(err, "failed to read calibration file '" + path + "': " + std::strerror(e));
+			return -e;
+		}
+		if (n == 0)
+			break;
+		if (raw.size() + static_cast<size_t>(n) > kMaxCalFileBytes) {
+			::close(fd);
+			set_err(err, "calibration file '" + path + "' exceeds maximum allowed size");
+			return -EFBIG;
+		}
+		raw.append(buf, static_cast<size_t>(n));
+	}
+	::close(fd);
+
 	JsonValue root;
 	std::string jerr;
-	const int prc = json_parse(ss.str(), root, &jerr);
+	const int prc = json_parse(raw, root, &jerr);
 	if (prc != 0) {
 		set_err(err, "invalid JSON in calibration file '" + path + "': " + jerr);
 		return -EINVAL;
@@ -1084,6 +1160,17 @@ int save_calibration_profile(const std::string &path,
 	if (path.empty()) {
 		set_err(err, "empty calibration path");
 		return -EINVAL;
+	}
+	struct stat dst_st{};
+	if (::lstat(path.c_str(), &dst_st) == 0) {
+		if (S_ISLNK(dst_st.st_mode)) {
+			set_err(err, "refusing to overwrite symlink calibration path '" + path + "'");
+			return -ELOOP;
+		}
+		if (!S_ISREG(dst_st.st_mode)) {
+			set_err(err, "calibration path '" + path + "' is not a regular file");
+			return -EISDIR;
+		}
 	}
 	const std::string dir = parent_dir_of(path);
 	const int drc = mkdir_p_mode(dir, 0700);
@@ -1102,12 +1189,13 @@ int save_calibration_profile(const std::string &path,
 	const std::string tmp =
 		path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(seq);
 
-	const int fd = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+	const int fd = ::open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (fd < 0) {
 		const int e = errno;
 		set_err(err, "failed to create temp file '" + tmp + "': " + std::strerror(e));
 		return -e;
 	}
+	(void)::fchmod(fd, 0600);
 
 	size_t off = 0u;
 	while (off < payload.size()) {

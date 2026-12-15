@@ -453,7 +453,9 @@ void test_cli_flags_precedence_and_scheduler_integration()
 	const CalibratedEngineOverrides ov_partial =
 		resolve_calibrated_overrides(prof, match, "mkey", no_explicit);
 	apply_calibration_overrides_to_options(ov_partial, no_explicit, opts2);
-	CHECK(opts2.matmul_path == MatmulPath::Mpp);
+	/* Calibrated Metal matmul_path stays scoped to opts2.calibrated so HIP/CPU backends stay Auto */
+	CHECK(opts2.matmul_path == MatmulPath::Auto);
+	CHECK(opts2.calibrated.has_matmul_path && opts2.calibrated.matmul_path == "mpp");
 	CHECK(opts2.force_staged == false);
 	CHECK_NEAR(opts2.calibrated.hip_split_ratio, 0.0f, 1e-6);
 	CHECK(auto_prefill_chunk_ceiling(AutoChunkDevice::Hip, dense_cfg, opts2.calibrated) == 512u);
@@ -509,6 +511,115 @@ void test_model_fit_calibrated_split_tiebreak()
 	CHECK(cal65.split_layer == 26u);
 }
 
+void test_round1_hardening_and_edge_cases()
+{
+	/* 1. Pre-existing parent dir permissions are never mutated, and symlinks are rejected on load/save */
+	const std::string dir = make_temp_dir();
+	CHECK(::chmod(dir.c_str(), 0755) == 0);
+	const std::string file = dir + "/calibration.json";
+	const std::string link = dir + "/sym.json";
+
+	CalibrationProfile p;
+	p.host.apple_chip     = "Apple M5 Max";
+	p.host.host_ram_bytes = 64ull << 30;
+	CHECK(save_calibration_profile(file, p) == 0);
+
+	struct stat dir_st{};
+	CHECK(::stat(dir.c_str(), &dir_st) == 0);
+	CHECK((dir_st.st_mode & 0777) == 0755); /* pre-existing dir mode untouched */
+
+	CHECK(::symlink(file.c_str(), link.c_str()) == 0);
+	CalibrationProfile tmp;
+	CHECK(load_calibration_profile(link, tmp) == -ELOOP);
+	CHECK(save_calibration_profile(link, p) == -ELOOP);
+
+	/* 2. Huge (> FLT_MAX / > UINT32_MAX) and non-monotone JSON inputs clamp cleanly without UBSan overflow */
+	const std::string huge = dir + "/huge.json";
+	{
+		std::ofstream ofs(huge);
+		ofs << R"({
+			"schema_version": 1,
+			"host": {"apple_chip": "Apple M5 Max", "host_ram_bytes": 68719476736},
+			"defaults": {
+				"metal_prefill_chunk_dense": 999999999999,
+				"hip_split_ratio": 1e100,
+				"pd_min_prompt_tokens": 999999999999
+			},
+			"models": {
+				"m1": {
+					"device": "metal",
+					"hold_costs_ms": [1e100, 5.0, 4.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0, 6.0]
+				}
+			}
+		})";
+	}
+	CalibrationProfile loaded_huge;
+	CHECK(load_calibration_profile(huge, loaded_huge) == 0);
+	CHECK(loaded_huge.defaults.metal_prefill_chunk_dense == kCalMaxMetalDenseChunk);
+	CHECK_NEAR(loaded_huge.defaults.hip_split_ratio, kCalMaxSplitRatio, 1e-5);
+	CHECK(loaded_huge.defaults.pd_min_prompt_tokens == kCalMaxPdPromptTokens);
+	CHECK(loaded_huge.models.count("m1") == 1u);
+	const auto &hc = loaded_huge.models.at("m1").hold_costs_ms;
+	CHECK(std::isfinite(hc[0]) && hc[0] > 0.0f);
+	for (uint32_t i = 1u; i < kCalHoldCostsLen; ++i)
+		CHECK(hc[i] >= hc[i - 1u]);
+
+	/* 3. --split-layer 0 and --expert-ratio 0 keep calibrated split active (0 = auto) */
+	EngineOptions opts;
+	cli::EngineCliState st;
+	const char *argv[] = {"cinder-infer", "--split-layer", "0", "--expert-ratio", "0"};
+	int argc = 5;
+	for (int i = 1; i < argc; ++i)
+		CHECK(cli::try_parse_engine_flag(argc, const_cast<char **>(argv), i, opts, st) == 1);
+	cli::finalize_engine_options(opts, st);
+	CHECK(opts.explicit_flags.cli_parsed);
+	CHECK(!opts.explicit_flags.split_layer_set);
+	CHECK(!opts.explicit_flags.expert_ratio_set);
+
+	/* 4. try_expert_split calibrated clamping never fails a constrained first_gpu that fits uncalibrated */
+	ModelFootprint moe;
+	moe.arch                   = ArchKind::Qwen35Moe;
+	moe.is_moe                 = true;
+	moe.n_layers               = 32u;
+	moe.d_model                = 2048u;
+	moe.n_experts              = 64u;
+	moe.max_model_context      = 8192u;
+	moe.shared_trunk_bytes     = 8ull << 30;
+	moe.routed_expert_bytes    = 40ull << 30;
+	moe.total_weight_bytes     = 48ull << 30;
+	moe.kv_bytes_per_token     = 128ull * 1024ull;
+	moe.runtime_overhead_bytes = 512ull << 20;
+
+	HardwareProfile hw;
+	hw.host_ram_bytes          = 64ull << 30;
+	hw.metal_working_set_bytes = 36ull << 30; /* 90% = 32.4 GiB: trunk+overhead+KV ~9 GiB, max ~23 GiB experts on Metal -> needs >= 43% offload to HIP */
+	hw.hip_available           = true;
+	hw.hip_vram_total_bytes    = 32ull << 30;
+	hw.hip_vram_free_bytes     = 31ull << 30;
+
+	FitRequest mreq;
+	mreq.mode_explicit         = true;
+	mreq.explicit_mode         = FitExecMode::ExpertSplit;
+	mreq.has_first_gpu         = true;
+	mreq.first_gpu             = FitGpuChoice::Metal;
+	mreq.has_second_gpu        = true;
+	mreq.second_gpu            = FitGpuChoice::Hip;
+	mreq.requested_context_len = 4096u;
+	mreq.max_batch_size        = 1u;
+
+	const FitPlan uncal_moe = plan_model_fit(moe, hw, mreq);
+	CHECK(uncal_moe.fits);
+	mreq.calibrated_hip_split_ratio = 0.25f; /* lower than needed 43% offload -> must still fit! */
+	const FitPlan cal_moe = plan_model_fit(moe, hw, mreq);
+	CHECK(cal_moe.fits);
+	CHECK(cal_moe.resolved_context_len == uncal_moe.resolved_context_len);
+
+	rm_rf_simple(huge);
+	rm_rf_simple(link);
+	rm_rf_simple(file);
+	rm_rf_simple(dir);
+}
+
 } /* namespace */
 
 int main()
@@ -520,6 +631,7 @@ int main()
 	test_derive_model_calibration_hold_costs_and_concurrency();
 	test_cli_flags_precedence_and_scheduler_integration();
 	test_model_fit_calibrated_split_tiebreak();
+	test_round1_hardening_and_edge_cases();
 
 	if (g_failures != 0) {
 		std::fprintf(stderr, "test_engine_calibration: %d failure(s)\n", g_failures);

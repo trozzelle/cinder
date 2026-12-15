@@ -377,7 +377,7 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			std::fprintf(stderr, "Error: invalid --split-layer\n");
 			return -1;
 		}
-		state.split_layer_set = true;
+		state.split_layer_set = (opts.split_layer > 0u);
 		return 1;
 	}
 	if (arg == "--hip-vram-budget-gb") {
@@ -411,7 +411,7 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 			std::fprintf(stderr, "Error: invalid --expert-ratio (must be in [0.0, 1.0])\n");
 			return -1;
 		}
-		state.expert_ratio_set = true;
+		state.expert_ratio_set = (opts.expert_ratio > 0.0f);
 		return 1;
 	}
 	if (arg == "--draft-mode") {
@@ -1018,6 +1018,7 @@ inline void finalize_engine_options(EngineOptions &opts, const EngineCliState &s
 		opts.hybrid_draft.enable_prompt_copy = false;
 	if (!state.pd_min_prompt_tokens_set)
 		opts.pd_min_prompt_tokens = kDefaultPdMinPromptTokens;
+	opts.explicit_flags.cli_parsed               = true;
 	opts.explicit_flags.matmul_path_set          = state.matmul_path_set;
 	opts.explicit_flags.force_staged_set         = state.force_staged_set;
 	opts.explicit_flags.pd_min_prompt_tokens_set = state.pd_min_prompt_tokens_set;

@@ -413,6 +413,8 @@ int main(int argc, char **argv)
 		    sopts.engine.vision_gpu != VisionGpuChoice::Disabled)
 			frc = inspect_mmproj_vision_bytes(sopts.engine.mmproj_path,
 			                                  extra_vision_bytes, &ferr);
+		if (frc == 0)
+			maybe_load_engine_calibration(*store, cfg, sopts.engine);
 		FitRequest freq;
 		if (frc == 0)
 			frc = build_engine_fit_request(sopts.engine, *store, cfg, freq, &ferr);
