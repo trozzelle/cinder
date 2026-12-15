@@ -6,6 +6,7 @@
  * numerical contract of CpuRefBackend (engine/backend_cpu.cpp run_bidir_layer_cpu):
  *
  *   layernorm_rows_f32       per-row LayerNorm (mean / variance, optional weight and bias), in-place safe
+ *   layernorm_heads_2d_f32   per-head no-bias LayerNorm with 2D [n_heads, head_dim] weight, in-place safe
  *   gelu_rows_f32            elementwise GELU (mode 0: exact erff, 1: tanh approximation, 2: SiLU)
  *   geglu_mul_rows_f32       act(gate) * up for split [gate | up] buffers or the fused [N, 2 * d_ff] gate_up layout
  *   add_pos_type_embed_f32   h = h * embed_scale + pos_embd[pos_offset + t] + token_type_embd[type_id]
@@ -103,6 +104,45 @@ extern "C" __global__ __launch_bounds__(256) void layernorm_rows_f32(const float
 			y += bias[i];
 		yr[i] = y;
 	}
+}
+
+/* -------------------------------------------------------------------------- */
+/* layernorm_heads_2d_f32                                                     */
+/*   In-place per-head no-bias LayerNorm with 2D [n_heads, head_dim] weight.  */
+/*   Grid: (n_tokens * n_heads, 1, 1), Block: (256, 1, 1).                    */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(256) void layernorm_heads_2d_f32(float       *x,
+									 const float *w,
+									 uint32_t     n_tokens,
+									 uint32_t     n_heads,
+									 uint32_t     head_dim,
+									 float        eps)
+{
+	const uint32_t row        = blockIdx.x;
+	const uint64_t total_rows = static_cast<uint64_t>(n_tokens) * static_cast<uint64_t>(n_heads);
+	if (static_cast<uint64_t>(row) >= total_rows || n_heads == 0u || head_dim == 0u)
+		return;
+
+	const uint32_t h  = row % n_heads;
+	__shared__ float sh[32];
+	float       *xr = x + static_cast<uint64_t>(row) * static_cast<uint64_t>(head_dim);
+	const float *wh = w + static_cast<uint64_t>(h) * static_cast<uint64_t>(head_dim);
+
+	float s = 0.0f;
+	for (uint32_t i = threadIdx.x; i < head_dim; i += blockDim.x)
+		s += xr[i];
+	const float mean = enc_block_sum_all(s, sh) / static_cast<float>(head_dim);
+
+	float q = 0.0f;
+	for (uint32_t i = threadIdx.x; i < head_dim; i += blockDim.x) {
+		const float d = xr[i] - mean;
+		q             = fmaf(d, d, q);
+	}
+	const float inv = rsqrtf(enc_block_sum_all(q, sh) / static_cast<float>(head_dim) + eps);
+
+	for (uint32_t i = threadIdx.x; i < head_dim; i += blockDim.x)
+		xr[i] = (xr[i] - mean) * inv * wh[i];
 }
 
 /* -------------------------------------------------------------------------- */

@@ -628,12 +628,21 @@ constexpr size_t kMlaPrefillScratchBytes = size_t{192} << 20;
 /* 0, or -ENOTSUP when the MLA / GLM-5.3 kernels cannot serve the model; checked before any device state changes. */
 int validate_mla_support(const ModelConfig &cfg, const ModelWeightManifest &manifest)
 {
-	if (!cfg.uses_mla())
-		return 0;
 	const auto reject = [](const char *what, uint32_t value, uint32_t limit) {
-		std::fprintf(stderr, "HipBackend: MLA %s=%u exceeds the kernel limit %u\n", what, value, limit);
+		std::fprintf(stderr, "HipBackend: MLA/noaux_tc %s=%u exceeds the kernel limit %u\n",
+		             what, value, limit);
 		return -ENOTSUP;
 	};
+	if (!manifest.experts_only && manifest.has_any_moe && cfg.uses_noaux_tc_router()) {
+		if (cfg.n_experts > kMlaRouterMaxExperts)
+			return reject("n_experts", cfg.n_experts, kMlaRouterMaxExperts);
+		if (cfg.n_experts_used > kMlaRouterMaxTopK)
+			return reject("n_experts_used", cfg.n_experts_used, kMlaRouterMaxTopK);
+		if (cfg.n_group > kMlaRouterMaxGroups)
+			return reject("n_group", cfg.n_group, kMlaRouterMaxGroups);
+	}
+	if (!cfg.uses_mla())
+		return 0;
 	if (!manifest.experts_only) {
 		const MlaParams &p = cfg.mla;
 		if (p.kv_lora_rank > kMlaMaxKvLora)
@@ -642,14 +651,6 @@ int validate_mla_support(const ModelConfig &cfg, const ModelWeightManifest &mani
 			return reject("qk_rope_head_dim", p.rope_dim(), kMlaMaxRope);
 		if (p.qk_nope_head_dim > kMlaMaxNope)
 			return reject("qk_nope_head_dim", p.qk_nope_head_dim, kMlaMaxNope);
-		if (manifest.has_any_moe) {
-			if (cfg.n_experts > kMlaRouterMaxExperts)
-				return reject("n_experts", cfg.n_experts, kMlaRouterMaxExperts);
-			if (cfg.n_experts_used > kMlaRouterMaxTopK)
-				return reject("n_experts_used", cfg.n_experts_used, kMlaRouterMaxTopK);
-			if (cfg.n_group > kMlaRouterMaxGroups)
-				return reject("n_group", cfg.n_group, kMlaRouterMaxGroups);
-		}
 		if (cfg.is_glm5()) {
 			if (cfg.hc_mult == 0u || cfg.hc_mult > kGlm5MaxHc)
 				return reject("hc_mult", cfg.hc_mult, kGlm5MaxHc);
@@ -1597,8 +1598,9 @@ public:
 				(mtp_.loaded && mtp_.layer.kind == LayerKind::FullAttention));
 			const bool need_linear_lds = has_any_linear_ ||
 				(mtp_.loaded && mtp_.layer.kind == LayerKind::LinearAttention);
-			const bool need_moe_router_lds = !cfg_.uses_mla() && (has_any_moe_ ||
-				(mtp_.loaded && mtp_.layer.is_moe));
+			const bool need_moe_router_lds =
+				!cfg_.uses_noaux_tc_router() &&
+				(has_any_moe_ || (mtp_.loaded && mtp_.layer.is_moe));
 			const bool need_qsa_lds = has_any_qsa_ ||
 				(mtp_.loaded && mtp_.layer.has_qsa);
 
@@ -2663,17 +2665,15 @@ public:
 			if (rc != 0)
 				return rc;
 		} else if (h_nextn_buf_) {
-			rc = launch_rmsnorm(hidden_buf_, 0u, output_norm_w_, h_nextn_buf_,
-					    n_tokens, cfg_.d_model, cfg_.rms_eps);
+			rc = launch_output_norm(hidden_buf_, 0u, h_nextn_buf_, n_tokens);
 			if (rc != 0)
 				return rc;
 			h_nextn_tokens_ = n_tokens;
 			out_lm_in = ptr_add_bytes(h_nextn_buf_,
 						  static_cast<size_t>(first_t) * cfg_.d_model * sizeof(float));
 		} else {
-			rc = launch_rmsnorm(hidden_buf_, first_t * cfg_.d_model,
-					    output_norm_w_, x_norm_buf_,
-					    out_tokens, cfg_.d_model, cfg_.rms_eps);
+			rc = launch_output_norm(hidden_buf_, first_t * cfg_.d_model, x_norm_buf_,
+			                        out_tokens);
 			if (rc != 0)
 				return rc;
 		}
@@ -2703,6 +2703,13 @@ public:
 		rc = launch_matmul(lm_in, out_tokens, lm_head_, nullptr, logits_buf_);
 		if (rc != 0)
 			return rc;
+		if (cfg_.has_logit_scale()) {
+			rc = launch_vec_scale(logits_buf_,
+			                      static_cast<uint64_t>(out_tokens) * cfg_.vocab_size,
+			                      cfg_.logit_scale);
+			if (rc != 0)
+				return rc;
+		}
 		rc = launch_final_logit_softcap(logits_buf_, static_cast<uint64_t>(out_tokens) *
 		                                                     cfg_.vocab_size);
 		if (rc != 0)
@@ -2820,7 +2827,15 @@ public:
 		rc = sync();
 		if (rc != 0)
 			return rc;
-		/* tanh is monotonic, so the screen's top-k order is unchanged: cap only the gathered logits. */
+		/* Positive logit_scale and tanh are monotonic, so the screen's top-k order is unchanged. */
+		if (cfg_.has_logit_scale()) {
+			const float sc = cfg_.logit_scale;
+			for (uint32_t row = 0u; row < out_tokens; row++) {
+				CompactLogitRow &r = out_rows[row];
+				for (uint32_t i = 0u; i < r.count && i < kCompactLogitMaxK; i++)
+					r.logits[i] *= sc;
+			}
+		}
 		if (cfg_.final_logit_softcap > 0.0f) {
 			const float cap = cfg_.final_logit_softcap;
 			for (uint32_t row = 0u; row < out_tokens; row++) {
@@ -2854,8 +2869,7 @@ public:
 		} else {
 			rc = cfg_.is_bidirectional()
 			             ? run_enc_final_norm(n_tokens)
-			             : launch_rmsnorm(hidden_buf_, 0u, output_norm_w_, x_norm_buf_,
-			                              n_tokens, cfg_.d_model, cfg_.rms_eps);
+			             : launch_output_norm(hidden_buf_, 0u, x_norm_buf_, n_tokens);
 		}
 		if (rc != 0)
 			return rc;
@@ -2912,6 +2926,32 @@ public:
 		const float eps = cfg_.rms_eps;
 		return launch(fn_enc_layernorm_, n_rows, 1u, 256u, 0u, x, w, bias, out, n_rows, dim,
 		              eps);
+	}
+
+	/* In-place per-head no-bias LayerNorm with 2D [n_heads, head_dim] weight. */
+	int launch_layernorm_heads_2d(void *x, void *w, uint32_t n_tokens, uint32_t n_heads,
+	                              uint32_t head_dim) const
+	{
+		const uint64_t total_rows = static_cast<uint64_t>(n_tokens) * n_heads;
+		if (total_rows == 0u || head_dim == 0u)
+			return 0;
+		if (total_rows > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+		return launch(fn_enc_layernorm_heads_2d_, static_cast<unsigned int>(total_rows), 1u,
+		              256u, 0u, x, w, n_tokens, n_heads, head_dim, cfg_.rms_eps);
+	}
+
+	/* Output norm: no-bias / optional-bias LayerNorm when use_layer_norm, else RMSNorm. */
+	int launch_output_norm(void *x, uint32_t x_elem_offset, void *out, uint32_t n_rows) const
+	{
+		if (cfg_.use_layer_norm || cfg_.encoder.use_layer_norm) {
+			return launch_layernorm(
+				ptr_add_bytes(x,
+			                      static_cast<size_t>(x_elem_offset) * sizeof(float)),
+				output_norm_w_, output_norm_b_, out, n_rows, cfg_.d_model);
+		}
+		return launch_rmsnorm(x, x_elem_offset, output_norm_w_, out, n_rows, cfg_.d_model,
+		                      cfg_.rms_eps);
 	}
 
 	/* Encoder pre-norm: LayerNorm (+ optional bias) or RMSNorm, per the model's norm family. */
@@ -3287,8 +3327,7 @@ public:
 			}
 			void *lm_in = proj_buf_;
 			if (!direct_hc) {
-				rc = launch_rmsnorm(proj_buf_, 0u, output_norm_w_, x_norm_buf_,
-						    chunk, d, cfg_.rms_eps);
+				rc = launch_output_norm(proj_buf_, 0u, x_norm_buf_, chunk);
 				if (rc != 0) {
 					(void)sync();
 					return rc;
@@ -3296,6 +3335,11 @@ public:
 				lm_in = x_norm_buf_;
 			}
 			rc = launch_matmul(lm_in, chunk, lm_head_, nullptr, logits_buf_);
+			if (rc == 0 && cfg_.has_logit_scale()) {
+				rc = launch_vec_scale(logits_buf_,
+				                      static_cast<uint64_t>(chunk) * vocab,
+				                      cfg_.logit_scale);
+			}
 			if (rc == 0)
 				rc = launch_final_logit_softcap(
 					logits_buf_, static_cast<uint64_t>(chunk) * vocab);
@@ -3602,6 +3646,20 @@ public:
 			                    n_tokens, cfg_.d_model, cfg_.rms_eps);
 			if (rc != 0)
 				return rc;
+		} else if (cfg_.parallel_attn_ffn) {
+			if (!lw.is_moe)
+				return 0;
+			if (!par_norm_buf_)
+				return -EINVAL;
+			rc = run_moe_router_logits_and_topk(lw, par_norm_buf_, n_tokens, proj_buf_);
+			if (rc != 0)
+				return rc;
+			rc = memcpy_async(x_norm_buf_, par_norm_buf_,
+			                  static_cast<size_t>(n_tokens) * cfg_.d_model *
+			                          sizeof(float),
+			                  kHipMemcpyDeviceToDevice);
+			if (rc != 0)
+				return rc;
 		} else {
 			rc = run_pre_ffn_norm(lw, n_tokens);
 			if (rc != 0)
@@ -3686,7 +3744,8 @@ public:
 				rc = run_shared_expert_add(lw, n_tokens, proj_buf_);
 			return rc;
 		}
-		int rc = run_dense_swiglu_body(lw, n_tokens, proj_buf_);
+		void *ffn_in = cfg_.parallel_attn_ffn ? par_norm_buf_ : x_norm_buf_;
+		int rc = run_dense_swiglu_body(lw, n_tokens, proj_buf_, ffn_in);
 		if (rc == 0 && lw.ffn_post_norm_w)
 			rc = launch_rmsnorm(proj_buf_, 0u, lw.ffn_post_norm_w, proj_buf_, n_tokens,
 			                    cfg_.d_model, cfg_.rms_eps);
@@ -3991,9 +4050,8 @@ public:
 			} else if (!cfg_.has_mhc()) {
 				if (!output_norm_w_)
 					return -EINVAL;
-				int rc = launch_rmsnorm(hidden_buf_, row_off * cfg_.d_model,
-							output_norm_w_, x_norm_buf_,
-							n_tokens, cfg_.d_model, cfg_.rms_eps);
+				int rc = launch_output_norm(hidden_buf_, row_off * cfg_.d_model,
+				                            x_norm_buf_, n_tokens);
 				if (rc != 0)
 					return rc;
 				src_buf      = x_norm_buf_;
@@ -5445,6 +5503,7 @@ private:
 	{
 		static const KernelSpec kEncSpecs[] = {
 			{"layernorm_rows_f32", &HipBackend::fn_enc_layernorm_},
+			{"layernorm_heads_2d_f32", &HipBackend::fn_enc_layernorm_heads_2d_},
 			{"gelu_rows_f32", &HipBackend::fn_enc_gelu_},
 			{"geglu_mul_rows_f32", &HipBackend::fn_enc_geglu_},
 			{"add_pos_type_embed_f32", &HipBackend::fn_enc_pos_type_},
@@ -6074,8 +6133,9 @@ private:
 
 	void *next_layer_fused_norm_w(uint32_t l, uint32_t layer_end, const HipLayerWeights &lw) const
 	{
-		if (l + 1u >= layer_end || lw.glm5_hc_ffn.valid || lw.hc_ffn.valid ||
-		    lw.has_gemma4_ple || lw.layer_output_scale != 1.0f)
+		if (cfg_.use_layer_norm || cfg_.parallel_attn_ffn || l + 1u >= layer_end ||
+		    lw.glm5_hc_ffn.valid || lw.hc_ffn.valid || lw.has_gemma4_ple ||
+		    lw.layer_output_scale != 1.0f)
 			return nullptr;
 		const HipLayerWeights &nlw = layers_[(l + 1u) - layer_start_];
 		if (nlw.has_ple || nlw.glm5_hc_attn.valid || nlw.hc_attn.valid || !nlw.attn_norm_w)
@@ -7430,6 +7490,7 @@ private:
 		free_dev(gemma4_ple_buf_);
 		free_dev(gemma4_ple_gate_buf_);
 		free_dev(parallel_dense_buf_);
+		free_dev(par_norm_buf_);
 		gemma4_ple_tokens_ = 0u;
 		gemma4_ple_pending_ = false;
 		free_dev(mtp_e_buf_);
@@ -7598,7 +7659,9 @@ private:
 		    (gemma4_ple_buf_ != nullptr ||
 		     !(!experts_only_ && has_gemma4_ple_ && !layers_.empty())) &&
 		    (parallel_dense_buf_ != nullptr ||
-		     !(!experts_only_ && cfg_.moe_parallel_dense && has_any_moe_)))
+		     !(!experts_only_ && cfg_.moe_parallel_dense && has_any_moe_)) &&
+		    (par_norm_buf_ != nullptr || !(!experts_only_ && cfg_.parallel_attn_ffn &&
+		                                   (!layers_.empty() || mtp_.loaded))))
 			return ensure_lora_tmp_buf(need_lora_bytes);
 
 		int rc = sync();
@@ -7957,6 +8020,12 @@ private:
 			parallel_dense_buf_ =
 				alloc_dev(static_cast<size_t>(cap) * d * sizeof(float));
 			if (!parallel_dense_buf_)
+				goto oom;
+		}
+
+		if (!experts_only_ && cfg_.parallel_attn_ffn && (!layers_.empty() || mtp_.loaded)) {
+			par_norm_buf_ = alloc_dev(static_cast<size_t>(cap) * d * sizeof(float));
+			if (!par_norm_buf_)
 				goto oom;
 		}
 
@@ -8535,12 +8604,20 @@ private:
 			if (m.full_attn.output_bias &&
 			    (rc = upload_f32_tensor(m.full_attn.output_bias, cfg_.d_model, lw.attn_output_bias)) != 0)
 				return rc;
+			const size_t q_norm_elems =
+				(cfg_.qk_norm_full_dim || cfg_.qk_norm_per_head_layernorm)
+					? (static_cast<size_t>(cfg_.n_heads) * layer_hd)
+					: layer_hd;
+			const size_t k_norm_elems =
+				(cfg_.qk_norm_full_dim || cfg_.qk_norm_per_head_layernorm)
+					? (static_cast<size_t>(layer_nkvh) * layer_hd)
+					: layer_hd;
 			if (m.full_attn.q_norm &&
-			    (rc = upload_f32_tensor(m.full_attn.q_norm, layer_hd,
+			    (rc = upload_f32_tensor(m.full_attn.q_norm, q_norm_elems,
 			                            lw.attn_q_norm_w)) != 0)
 				return rc;
 			if (m.full_attn.k_norm &&
-			    (rc = upload_f32_tensor(m.full_attn.k_norm, layer_hd,
+			    (rc = upload_f32_tensor(m.full_attn.k_norm, k_norm_elems,
 			                            lw.attn_k_norm_w)) != 0)
 				return rc;
 			if (m.full_attn.sinks &&
@@ -9090,10 +9167,10 @@ private:
 			      lw.idx_k_norm_w ? 1u : 0u, cfg_.rms_eps, cfg_.rope_theta);
 	}
 
-	int run_full_attention_qkv_prep(const HipLayerWeights &lw,
-					uint32_t n_tokens,
-					void **out_q_active) const
+	int run_full_attention_qkv_prep(const HipLayerWeights &lw, uint32_t n_tokens,
+	                                void **out_q_active, void *norm_in = nullptr) const
 	{
+		void *attn_in = norm_in ? norm_in : x_norm_buf_;
 		const uint32_t nh = cfg_.n_heads;
 		const uint32_t nkvh = (lw.n_kv_heads > 0u) ? lw.n_kv_heads : cfg_.n_kv_heads;
 		const uint32_t hd = (lw.head_dim > 0u) ? lw.head_dim : cfg_.head_dim;
@@ -9105,8 +9182,8 @@ private:
 				return -EINVAL;
 			const uint32_t q_dim = nh * hd;
 			const uint32_t kv_dim = nkvh * hd;
-			rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_qkv_full,
-			                   lw.attn_qkv_bias, fused_qkv_buf_);
+			rc = launch_matmul(attn_in, n_tokens, lw.attn_qkv_full, lw.attn_qkv_bias,
+			                   fused_qkv_buf_);
 			if (rc != 0)
 				return rc;
 			const uint64_t total = static_cast<uint64_t>(n_tokens) *
@@ -9121,12 +9198,12 @@ private:
 					return rc;
 			}
 		} else {
-			rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_q, lw.attn_q_bias,
+			rc = launch_matmul(attn_in, n_tokens, lw.attn_q, lw.attn_q_bias,
 			                   q_raw_buf_);
 			if (rc != 0)
 				return rc;
 			if (owns_kv) {
-				rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_k, lw.attn_k_bias,
+				rc = launch_matmul(attn_in, n_tokens, lw.attn_k, lw.attn_k_bias,
 				                   k_buf_);
 				if (rc != 0)
 					return rc;
@@ -9140,7 +9217,7 @@ private:
 							return rc;
 					}
 				} else {
-					rc = launch_matmul(x_norm_buf_, n_tokens, lw.attn_v,
+					rc = launch_matmul(attn_in, n_tokens, lw.attn_v,
 					                   lw.attn_v_bias, v_buf_);
 					if (rc != 0)
 						return rc;
@@ -9160,17 +9237,45 @@ private:
 			q_active = q_buf_;
 		}
 
-		if (lw.attn_q_norm_w) {
-			rc = launch_rmsnorm(q_active, 0u, lw.attn_q_norm_w, q_active,
-					    n_tokens * nh, hd, cfg_.rms_eps);
-			if (rc != 0)
-				return rc;
-		}
-		if (owns_kv && lw.attn_k_norm_w) {
-			rc = launch_rmsnorm(k_buf_, 0u, lw.attn_k_norm_w, k_buf_,
-					    n_tokens * nkvh, hd, cfg_.rms_eps);
-			if (rc != 0)
-				return rc;
+		if (cfg_.qk_norm_full_dim) {
+			if (lw.attn_q_norm_w) {
+				rc = launch_rmsnorm(q_active, 0u, lw.attn_q_norm_w, q_active,
+				                    n_tokens, nh * hd, cfg_.rms_eps);
+				if (rc != 0)
+					return rc;
+			}
+			if (owns_kv && lw.attn_k_norm_w) {
+				rc = launch_rmsnorm(k_buf_, 0u, lw.attn_k_norm_w, k_buf_, n_tokens,
+				                    nkvh * hd, cfg_.rms_eps);
+				if (rc != 0)
+					return rc;
+			}
+		} else if (cfg_.qk_norm_per_head_layernorm) {
+			if (lw.attn_q_norm_w) {
+				rc = launch_layernorm_heads_2d(q_active, lw.attn_q_norm_w, n_tokens,
+				                               nh, hd);
+				if (rc != 0)
+					return rc;
+			}
+			if (owns_kv && lw.attn_k_norm_w) {
+				rc = launch_layernorm_heads_2d(k_buf_, lw.attn_k_norm_w, n_tokens,
+				                               nkvh, hd);
+				if (rc != 0)
+					return rc;
+			}
+		} else {
+			if (lw.attn_q_norm_w) {
+				rc = launch_rmsnorm(q_active, 0u, lw.attn_q_norm_w, q_active,
+				                    n_tokens * nh, hd, cfg_.rms_eps);
+				if (rc != 0)
+					return rc;
+			}
+			if (owns_kv && lw.attn_k_norm_w) {
+				rc = launch_rmsnorm(k_buf_, 0u, lw.attn_k_norm_w, k_buf_,
+				                    n_tokens * nkvh, hd, cfg_.rms_eps);
+				if (rc != 0)
+					return rc;
+			}
 		}
 		*out_q_active = q_active;
 		return 0;
@@ -9448,14 +9553,11 @@ private:
 		              kv_tv, sinks_p, has_sinks);
 	}
 
-	int run_full_attention(const HipLayerWeights &lw,
-			       HipLayerState &st,
-			       uint32_t pos,
-			       uint32_t n_tokens,
-			       uint32_t slot_id = 0u,
-			       bool is_mtp = false,
-			       const GraphDecodeStep *ind = nullptr) const
+	int run_full_attention(const HipLayerWeights &lw, HipLayerState &st, uint32_t pos,
+	                       uint32_t n_tokens, uint32_t slot_id = 0u, bool is_mtp = false,
+	                       const GraphDecodeStep *ind = nullptr, void *norm_in = nullptr) const
 	{
+		void *attn_in = norm_in ? norm_in : x_norm_buf_;
 		const uint32_t nh = cfg_.n_heads;
 		const uint32_t nkvh = (lw.n_kv_heads > 0u) ? lw.n_kv_heads : cfg_.n_kv_heads;
 		const uint32_t hd = (lw.head_dim > 0u) ? lw.head_dim : cfg_.head_dim;
@@ -9473,7 +9575,7 @@ private:
 		const HipLayerState &kv_st = *kv_st_ptr;
 
 		void *q_active = nullptr;
-		int rc = run_full_attention_qkv_prep(lw, n_tokens, &q_active);
+		int rc = run_full_attention_qkv_prep(lw, n_tokens, &q_active, attn_in);
 		if (rc != 0)
 			return rc;
 
@@ -9571,7 +9673,7 @@ private:
 			void *idx_raw_slot  = slot_ptr(st.idx_k_raw, slot_id, st.idx_k_raw_bytes);
 			void *idx_pool_slot = slot_ptr(st.idx_k_pool, slot_id, st.idx_k_pool_bytes);
 
-			rc = launch_matmul(x_norm_buf_, n_tokens, lw.idx_k, nullptr, qsa_k_buf_);
+			rc = launch_matmul(attn_in, n_tokens, lw.idx_k, nullptr, qsa_k_buf_);
 			if (rc != 0)
 				return rc;
 			{
@@ -9614,7 +9716,8 @@ private:
 
 			if (should_run_qsa_sparse(lw, pos + n_tokens)) {
 				run_sparse = true;
-				rc = launch_matmul(x_norm_buf_, n_tokens, lw.idx_q, nullptr, qsa_q_buf_);
+				rc = launch_matmul(attn_in, n_tokens, lw.idx_q, nullptr,
+				                   qsa_q_buf_);
 				if (rc != 0)
 					return rc;
 				if (lw.idx_q_norm_w) {
@@ -9678,12 +9781,11 @@ private:
 		return launch_matmul(attn_out_buf_, n_tokens, lw.attn_output, lw.attn_output_bias, proj_buf_);
 	}
 
-	int run_full_attention_batched(const HipLayerWeights &lw,
-				       HipLayerState &st,
-				       const uint32_t *slot_ids,
-				       const uint32_t *positions,
-				       uint32_t n_items) const
+	int run_full_attention_batched(const HipLayerWeights &lw, HipLayerState &st,
+	                               const uint32_t *slot_ids, const uint32_t *positions,
+	                               uint32_t n_items, void *norm_in = nullptr) const
 	{
+		void *attn_in = norm_in ? norm_in : x_norm_buf_;
 		const uint32_t nh = cfg_.n_heads;
 		const uint32_t nkvh = (lw.n_kv_heads > 0u) ? lw.n_kv_heads : cfg_.n_kv_heads;
 		const uint32_t hd = (lw.head_dim > 0u) ? lw.head_dim : cfg_.head_dim;
@@ -9701,7 +9803,7 @@ private:
 		const HipLayerState &kv_st = *kv_st_ptr;
 
 		void *q_active = nullptr;
-		int rc = run_full_attention_qkv_prep(lw, n_items, &q_active);
+		int rc = run_full_attention_qkv_prep(lw, n_items, &q_active, attn_in);
 		if (rc != 0)
 			return rc;
 
@@ -9768,7 +9870,7 @@ private:
 			const uint32_t idx_nh = cfg_.indexer_n_heads;
 			const uint32_t idx_hd = cfg_.indexer_head_dim;
 
-			rc = launch_matmul(x_norm_buf_, n_items, lw.idx_k, nullptr, qsa_k_buf_);
+			rc = launch_matmul(attn_in, n_items, lw.idx_k, nullptr, qsa_k_buf_);
 			if (rc != 0)
 				return rc;
 			for (uint32_t i = 0u; i < n_items; i++) {
@@ -9795,7 +9897,7 @@ private:
 			}
 
 			if (any_sparse) {
-				rc = launch_matmul(x_norm_buf_, n_items, lw.idx_q, nullptr, qsa_q_buf_);
+				rc = launch_matmul(attn_in, n_items, lw.idx_q, nullptr, qsa_q_buf_);
 				if (rc != 0)
 					return rc;
 				if (lw.idx_q_norm_w) {
@@ -10753,6 +10855,9 @@ private:
 					bool defer_post_residual = false) const
 	{
 		int rc = 0;
+		if (cfg_.parallel_attn_ffn && !par_norm_buf_)
+			return -EINVAL;
+		void *attn_in = cfg_.parallel_attn_ffn ? par_norm_buf_ : x_norm_buf_;
 		if (lw.glm5_hc_attn.valid) {
 			rc = run_glm5_hc_pre(lw.glm5_hc_attn, lw.attn_norm_w, n_tokens);
 		} else if (lw.hc_attn.valid) {
@@ -10761,8 +10866,20 @@ private:
 			if (rc == 0 && d2_tap_mixed_live_)
 				rc = d2_capture_mixed_taps(d2_tap_run_layer_, n_tokens);
 		} else if (!pre_attn_norm_done) {
-			rc = launch_rmsnorm(hidden_buf_, 0u, lw.attn_norm_w, x_norm_buf_,
-					    n_tokens, cfg_.d_model, cfg_.rms_eps);
+			if (cfg_.use_layer_norm) {
+				rc = launch_layernorm(hidden_buf_, lw.attn_norm_w, lw.attn_norm_b,
+				                      attn_in, n_tokens, cfg_.d_model);
+			} else {
+				rc = launch_rmsnorm(hidden_buf_, 0u, lw.attn_norm_w, attn_in,
+				                    n_tokens, cfg_.d_model, cfg_.rms_eps);
+			}
+			if (rc == 0 && cfg_.parallel_attn_ffn &&
+			    (lw.is_mla || lw.has_dsa || lw.kind != LayerKind::FullAttention)) {
+				rc = memcpy_async(x_norm_buf_, par_norm_buf_,
+				                  static_cast<size_t>(n_tokens) * cfg_.d_model *
+				                          sizeof(float),
+				                  kHipMemcpyDeviceToDevice);
+			}
 		}
 		if (rc != 0)
 			return rc;
@@ -10780,7 +10897,8 @@ private:
 			else if (lw.is_mla)
 				rc = run_mla_attention_batched(lw, st, batch_positions, n_tokens);
 			else if (lw.kind == LayerKind::FullAttention)
-				rc = run_full_attention_batched(lw, st, batch_slots, batch_positions, n_tokens);
+				rc = run_full_attention_batched(lw, st, batch_slots,
+				                                batch_positions, n_tokens, attn_in);
 			else
 				rc = run_linear_attention_batched(lw, st, n_tokens);
 		} else {
@@ -10791,7 +10909,8 @@ private:
 			else if (lw.is_mla)
 				rc = run_mla_attention(lw, st, pos, n_tokens, slot_id, is_mtp);
 			else if (lw.kind == LayerKind::FullAttention)
-				rc = run_full_attention(lw, st, pos, n_tokens, slot_id, is_mtp, ind);
+				rc = run_full_attention(lw, st, pos, n_tokens, slot_id, is_mtp, ind,
+				                        attn_in);
 			else
 				rc = run_linear_attention(lw, st, n_tokens, slot_id);
 		}
@@ -10822,6 +10941,10 @@ private:
 			return run_mhc_pre_mix(hidden_buf_, 0u, lw.hc_ffn,
 					       n_tokens, x_norm_buf_, mhc_inject_buf_);
 		}
+		if (cfg_.use_layer_norm) {
+			return launch_layernorm(hidden_buf_, lw.ffn_norm_w, lw.ffn_norm_b,
+			                        x_norm_buf_, n_tokens, cfg_.d_model);
+		}
 		return launch_rmsnorm(hidden_buf_, 0u, lw.ffn_norm_w, x_norm_buf_,
 				      n_tokens, cfg_.d_model, cfg_.rms_eps);
 	}
@@ -10835,8 +10958,10 @@ private:
 		return launch_add_residual(hidden_buf_, ffn_out, n_tokens * cfg_.d_model);
 	}
 
-	int run_dense_swiglu_body(const HipLayerWeights &lw, uint32_t n_tokens, void *out_buf) const
+	int run_dense_swiglu_body(const HipLayerWeights &lw, uint32_t n_tokens, void *out_buf,
+	                          void *x_in = nullptr) const
 	{
+		void *ffn_in = x_in ? x_in : x_norm_buf_;
 		const uint32_t d_ff =
 			lw.ffn_gate_up.valid() ? (lw.ffn_gate_up.R / 2u) : lw.ffn_gate.R;
 		const uint64_t n_ff64 = static_cast<uint64_t>(n_tokens) * d_ff;
@@ -10844,7 +10969,7 @@ private:
 		if (lw.ffn_gate_up.valid()) {
 			if (!enc_gu_buf_)
 				return -EINVAL;
-			int rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_gate_up,
+			int rc = launch_matmul(ffn_in, n_tokens, lw.ffn_gate_up,
 			                       lw.ffn_gate_up_bias, enc_gu_buf_);
 			if (rc != 0)
 				return rc;
@@ -10918,15 +11043,16 @@ private:
 		                                 has_active_lora_for_weight(&lw.ffn_up);
 		if (cfg_.swiglu_limit <= 0.0f && n_ff > 0u && !geglu_tanh && !geglu_exact &&
 		    !gptoss_act && !lw.ffn_gate_bias && !lw.ffn_up_bias && !has_gate_or_up_lora) {
-			rc = quant_registry_.launch_gate_up_swiglu(
-				quant_launch_ctx(), x_norm_buf_, n_tokens, lw.ffn_gate, lw.ffn_up, ffn_gate_buf_);
+			rc = quant_registry_.launch_gate_up_swiglu(quant_launch_ctx(), ffn_in,
+			                                           n_tokens, lw.ffn_gate, lw.ffn_up,
+			                                           ffn_gate_buf_);
 		}
 		if (rc == -ENOTSUP) {
-			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_gate, lw.ffn_gate_bias,
+			rc = launch_matmul(ffn_in, n_tokens, lw.ffn_gate, lw.ffn_gate_bias,
 			                   ffn_gate_buf_);
 			if (rc != 0)
 				return rc;
-			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_up, lw.ffn_up_bias,
+			rc = launch_matmul(ffn_in, n_tokens, lw.ffn_up, lw.ffn_up_bias,
 			                   ffn_up_buf_);
 			if (rc != 0)
 				return rc;
@@ -10968,8 +11094,8 @@ private:
 
 	int launch_moe_router_topk(const HipLayerWeights &lw, uint32_t n_tokens) const
 	{
-		if (cfg_.uses_mla()) {
-			/* DeepSeek noaux_tc (sigmoid + score-correction bias + group limit) or V2 softmax group-limited greedy */
+		if (cfg_.uses_noaux_tc_router()) {
+			/* DeepSeek / MiniMax-M2 noaux_tc (sigmoid + score-correction bias + group limit) or V2 softmax group-limited greedy */
 			return launch(fn_moe_router_noaux_, n_tokens, 1u, 128u, 0u,
 				      moe_logits_buf_, lw.moe_router_bias ? lw.moe_router_bias : dummy_buf_,
 				      moe_exp_ids_buf_, moe_exp_weights_buf_,
@@ -11025,13 +11151,15 @@ private:
 		return launch_moe_router_topk(lw, n_tokens);
 	}
 
-	int run_moe_local_experts(const HipLayerWeights &lw, uint32_t n_tokens, void *out_buf) const
+	int run_moe_local_experts(const HipLayerWeights &lw, uint32_t n_tokens, void *out_buf,
+	                          void *x_in = nullptr) const
 	{
+		void *moe_in = x_in ? x_in : x_norm_buf_;
 		if (lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid())
 			return launch_zero_f32(out_buf, n_tokens * cfg_.d_model);
 
 		if (moe_layer_uses_limited_path(lw))
-			return run_moe_limited_experts(lw, n_tokens, out_buf);
+			return run_moe_limited_experts(lw, n_tokens, out_buf, moe_in);
 
 		const HipQuantLaunchCtx lc = quant_launch_ctx();
 		const HipExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
@@ -11041,7 +11169,8 @@ private:
 		 * per-layer veto runs before any sort / gather launch, so a layer the grouped kernels cannot
 		 * serve (e.g. mixed gate / up types) goes straight to the per-token kernels below. */
 		if (use_grouped_moe(lw, n_tokens)) {
-			const int grc = run_moe_grouped_experts(lw, n_tokens, out_buf, gate_w, up_w);
+			const int grc = run_moe_grouped_experts(lw, n_tokens, out_buf, gate_w, up_w,
+			                                        moe_in);
 			if (grc != -ENOTSUP)
 				return grc;
 		}
@@ -11057,9 +11186,9 @@ private:
 			for (uint32_t t0 = 0u; t0 < n_tokens; t0 += tok_chunk) {
 				const uint32_t tc = std::min(tok_chunk, n_tokens - t0);
 				const uint32_t n_slots = tc * top_k;
-				void *x_p = ptr_add_bytes(x_norm_buf_, static_cast<size_t>(t0) *
-				                                               cfg_.d_model *
-				                                               sizeof(float));
+				void *x_p =
+					ptr_add_bytes(moe_in, static_cast<size_t>(t0) *
+				                                      cfg_.d_model * sizeof(float));
 				void *ids_p = ptr_add_bytes(moe_exp_ids_buf_,
 				                            static_cast<size_t>(t0) * top_k *
 				                                    sizeof(int32_t));
@@ -11114,9 +11243,9 @@ private:
 
 		/* 1. Fused gate + up + SwiGLU for active local experts */
 		int rc = quant_registry_.launch_moe_gate_up(
-			lc, x_norm_buf_, gate_w, up_w, lw.moe_fused_gate_up,
-			moe_exp_ids_buf_, moe_act_buf_, n_tokens, cfg_.d_model,
-			cfg_.d_ff_expert, cfg_.n_experts_used, lw.exp_start, lw.exp_end);
+			lc, moe_in, gate_w, up_w, lw.moe_fused_gate_up, moe_exp_ids_buf_,
+			moe_act_buf_, n_tokens, cfg_.d_model, cfg_.d_ff_expert, cfg_.n_experts_used,
+			lw.exp_start, lw.exp_end);
 		if (rc != 0)
 			return rc;
 
@@ -11166,8 +11295,10 @@ private:
 	 * active expert runs gather -> gate / up matmuls -> clamped activation -> down matmul -> weighted scatter-add through the
 	 * registry's matmul on per-expert weight views: any weight format, no extra VRAM, one stream drain per MoE layer.
 	 */
-	int run_moe_limited_experts(const HipLayerWeights &lw, uint32_t n_tokens, void *out_buf) const
+	int run_moe_limited_experts(const HipLayerWeights &lw, uint32_t n_tokens, void *out_buf,
+	                            void *x_in = nullptr) const
 	{
+		void *moe_in = x_in ? x_in : x_norm_buf_;
 		const uint32_t top_k   = cfg_.n_experts_used;
 		const uint32_t d       = cfg_.d_model;
 		const uint32_t d_ff =
@@ -11282,7 +11413,7 @@ private:
 				void *rows = ptr_add_bytes(moe_lim_rows_buf_, (static_cast<size_t>(o) + r0) * sizeof(uint32_t));
 				void *wts  = ptr_add_bytes(moe_lim_w_buf_, (static_cast<size_t>(o) + r0) * sizeof(float));
 				rc = launch(fn_glm5_moe_gather_, (d + 255u) / 256u, cc, 256u, 0u,
-					    x_norm_buf_, rows, moe_lim_x_buf_, cc, d);
+				            moe_in, rows, moe_lim_x_buf_, cc, d);
 				if (rc == 0 && cfg_.moe_scale_input) {
 					const uint64_t sc_tot = static_cast<uint64_t>(cc) *
 					                        static_cast<uint64_t>(d);
@@ -11443,12 +11574,11 @@ private:
 	 * tile_count exit immediately. Callers gate on use_grouped_moe(), which includes the per-layer
 	 * veto, so no launch happens for a layer the grouped kernels cannot serve.
 	 */
-	int run_moe_grouped_experts(const HipLayerWeights &lw,
-				    uint32_t               n_tokens,
-				    void                  *out_buf,
-				    const HipExpertWeight &gate_w,
-				    const HipExpertWeight &up_w) const
+	int run_moe_grouped_experts(const HipLayerWeights &lw, uint32_t n_tokens, void *out_buf,
+	                            const HipExpertWeight &gate_w, const HipExpertWeight &up_w,
+	                            void *x_in = nullptr) const
 	{
+		void *moe_in = x_in ? x_in : x_norm_buf_;
 		HipQuantLaunchCtx lc = quant_launch_ctx();
 		lc.forward_tokens    = n_tokens; /* the grouped launchers see routed rows; --fast-prefill gates on token rows */
 		uint32_t top_k     = cfg_.n_experts_used;
@@ -11478,7 +11608,7 @@ private:
 
 		/* 2. Gather activations into expert order (row count read on device) */
 		{
-			void *x       = x_norm_buf_;
+			void *x = moe_in;
 			void *sorted  = moe_sorted_tok_idx_buf_;
 			void *offsets = moe_expert_offsets_buf_;
 			void *sorted_x = moe_sorted_x_buf_;
@@ -11606,26 +11736,27 @@ private:
 				     256u, 1u, 1u, 0u, params);
 	}
 
-	int run_shared_expert_add(const HipLayerWeights &lw,
-				  uint32_t n_tokens,
-				  void *moe_out,
-				  bool fuse_hidden_residual = false,
-				  void *next_norm_w = nullptr) const
+	int run_shared_expert_add(const HipLayerWeights &lw, uint32_t n_tokens, void *moe_out,
+	                          bool fuse_hidden_residual = false, void *next_norm_w = nullptr,
+	                          void *x_in = nullptr) const
 	{
+		void *shexp_in = x_in ? x_in : x_norm_buf_;
 		const uint32_t d_sh = lw.ffn_gate_shexp.R;
 		const uint32_t n_sh = n_tokens * d_sh;
 
 		int rc = -ENOTSUP;
 		if (cfg_.swiglu_limit <= 0.0f && n_sh > 0u) {
 			rc = quant_registry_.launch_gate_up_swiglu(
-				quant_launch_ctx(), x_norm_buf_, n_tokens, lw.ffn_gate_shexp, lw.ffn_up_shexp,
-				shexp_gate_buf_);
+				quant_launch_ctx(), shexp_in, n_tokens, lw.ffn_gate_shexp,
+				lw.ffn_up_shexp, shexp_gate_buf_);
 		}
 		if (rc == -ENOTSUP) {
-			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_gate_shexp, nullptr, shexp_gate_buf_);
+			rc = launch_matmul(shexp_in, n_tokens, lw.ffn_gate_shexp, nullptr,
+			                   shexp_gate_buf_);
 			if (rc != 0)
 				return rc;
-			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_up_shexp, nullptr, shexp_up_buf_);
+			rc = launch_matmul(shexp_in, n_tokens, lw.ffn_up_shexp, nullptr,
+			                   shexp_up_buf_);
 			if (rc != 0)
 				return rc;
 			if (n_sh > 0u) {
@@ -11652,7 +11783,7 @@ private:
 		if (rc != 0)
 			return rc;
 
-		void    *xn   = x_norm_buf_;
+		void *xn = shexp_in;
 		void    *gw   = lw.ffn_gate_inp_shexp ? lw.ffn_gate_inp_shexp : dummy_buf_;
 		void    *so   = shexp_out_buf_;
 		uint32_t dm   = cfg_.d_model;
@@ -11691,9 +11822,10 @@ private:
 			if (rc != 0)
 				return rc;
 		}
-		const bool fuse_pre_ffn = !lw.glm5_hc_attn.valid && !lw.hc_attn.valid &&
-					  !lw.glm5_hc_ffn.valid && !lw.hc_ffn.valid &&
-					  lw.ffn_norm_w != nullptr && fn_add_res_rmsnorm_ != nullptr;
+		const bool fuse_pre_ffn =
+			!cfg_.use_layer_norm && !cfg_.parallel_attn_ffn && !lw.glm5_hc_attn.valid &&
+			!lw.hc_attn.valid && !lw.glm5_hc_ffn.valid && !lw.hc_ffn.valid &&
+			lw.ffn_norm_w != nullptr && fn_add_res_rmsnorm_ != nullptr;
 		rc = run_attention_sublayer_impl(lw, st, pos, n_tokens, slot_id,
 						 batch_slots, batch_positions, is_mtp, ind, scope_ctx,
 						 pre_attn_norm_done, fuse_pre_ffn);
@@ -11702,11 +11834,12 @@ private:
 		if (fuse_pre_ffn) {
 			rc = launch_add_residual_rmsnorm(hidden_buf_, proj_buf_, lw.ffn_norm_w, x_norm_buf_,
 							 n_tokens, cfg_.d_model, cfg_.rms_eps);
-		} else {
+		} else if (!cfg_.parallel_attn_ffn) {
 			rc = run_pre_ffn_norm(lw, n_tokens);
 		}
 		if (rc != 0)
 			return rc;
+		void *ffn_in = cfg_.parallel_attn_ffn ? par_norm_buf_ : x_norm_buf_;
 
 		bool post_ffn_done = false;
 		if (cfg_.moe_parallel_dense && lw.is_moe) {
@@ -11756,7 +11889,7 @@ private:
 					return rc;
 			}
 		} else if (lw.is_moe) {
-			rc = run_moe_router_logits_and_topk(lw, x_norm_buf_, n_tokens, proj_buf_);
+			rc = run_moe_router_logits_and_topk(lw, ffn_in, n_tokens, proj_buf_);
 			if (rc != 0)
 				return rc;
 			if (scope_ctx && scope_ctx->want_routing && !is_mtp) {
@@ -11765,18 +11898,20 @@ private:
 				if (rc != 0)
 					return rc;
 			}
-			rc = run_moe_local_experts(lw, n_tokens, proj_buf_);
+			rc = run_moe_local_experts(lw, n_tokens, proj_buf_, ffn_in);
 			if (rc != 0)
 				return rc;
 			if (lw.has_shared_expert) {
 				const bool can_fuse_shexp =
+					!cfg_.use_layer_norm && !cfg_.parallel_attn_ffn &&
 					!lw.glm5_hc_ffn.valid && !lw.hc_ffn.valid &&
 					!lw.ffn_post_norm_w &&
 					(fn_shexp_gate_add_res_ != nullptr ||
 				         (next_norm_w &&
 				          fn_shexp_gate_add_res_rmsnorm_ != nullptr));
 				rc = run_shared_expert_add(lw, n_tokens, proj_buf_, can_fuse_shexp,
-							   can_fuse_shexp ? next_norm_w : nullptr);
+				                           can_fuse_shexp ? next_norm_w : nullptr,
+				                           ffn_in);
 				if (rc != 0)
 					return rc;
 				post_ffn_done = can_fuse_shexp;
@@ -11788,7 +11923,7 @@ private:
 					return rc;
 			}
 		} else {
-			rc = run_dense_swiglu_body(lw, n_tokens, proj_buf_);
+			rc = run_dense_swiglu_body(lw, n_tokens, proj_buf_, ffn_in);
 			if (rc != 0)
 				return rc;
 			if (lw.ffn_post_norm_w) {
@@ -11800,8 +11935,8 @@ private:
 		}
 
 		if (!post_ffn_done) {
-			if (next_norm_w && !lw.glm5_hc_ffn.valid && !lw.hc_ffn.valid &&
-			    fn_add_res_rmsnorm_) {
+			if (next_norm_w && !cfg_.use_layer_norm && !cfg_.parallel_attn_ffn &&
+			    !lw.glm5_hc_ffn.valid && !lw.hc_ffn.valid && fn_add_res_rmsnorm_) {
 				rc = launch_add_residual_rmsnorm(hidden_buf_, proj_buf_,
 				                                 next_norm_w, x_norm_buf_, n_tokens,
 				                                 cfg_.d_model, cfg_.rms_eps);
@@ -12591,6 +12726,7 @@ private:
 	hipFunction_t fn_rmsnorm_unit_scale_ = nullptr;
 	hipFunction_t fn_gelu_tanh_mul_ = nullptr;
 	hipFunction_t fn_enc_layernorm_ = nullptr;
+	hipFunction_t fn_enc_layernorm_heads_2d_ = nullptr;
 	hipFunction_t fn_enc_gelu_ = nullptr;
 	hipFunction_t fn_enc_geglu_ = nullptr;
 	hipFunction_t fn_enc_pos_type_ = nullptr;
@@ -13195,6 +13331,7 @@ private:
 	void *gemma4_ple_buf_ = nullptr;
 	void *gemma4_ple_gate_buf_ = nullptr;
 	void *parallel_dense_buf_ = nullptr;
+	void *par_norm_buf_ = nullptr;
 	void *mtp_e_buf_           = nullptr;
 	void *mtp_h_buf_           = nullptr;
 	void *mtp_h_norm_buf_      = nullptr;
