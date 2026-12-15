@@ -655,7 +655,9 @@ void GgufFile::close()
 	version_ = 0;
 	alignment_ = 32;
 	meta_.clear();
+	meta_order_.clear();
 	tensors_.clear();
+	raw_tensors_.clear();
 	tensor_index_.clear();
 	scale_companion_index_.clear();
 	has_vision_weights_ = false;
@@ -748,7 +750,9 @@ int GgufFile::open_single_shard(const std::string &path,
 
 	size_t shard_align = 32;
 	if (load_metadata) {
-		meta_.reserve(static_cast<size_t>(std::min<uint64_t>(n_kv, 65536ull)));
+		const size_t cap = static_cast<size_t>(std::min<uint64_t>(n_kv, 65536ull));
+		meta_.reserve(cap);
+		meta_order_.reserve(cap);
 	}
 	for (uint64_t i = 0; i < n_kv; i++) {
 		std::string key;
@@ -783,7 +787,13 @@ int GgufFile::open_single_shard(const std::string &path,
 				shard_align = static_cast<size_t>(align_u32);
 			}
 			if (load_metadata) {
-				meta_[std::move(key)] = std::move(entry);
+				auto it = meta_.find(key);
+				if (it == meta_.end()) {
+					meta_order_.push_back(key);
+					meta_.emplace(std::move(key), std::move(entry));
+				} else {
+					it->second = std::move(entry);
+				}
 			}
 		} else {
 			int rc = skip_value(r, vt, 0, err);
@@ -802,7 +812,8 @@ int GgufFile::open_single_shard(const std::string &path,
 
 	struct PendingTensor {
 		TensorView view;
-		uint64_t   rel_offset = 0;
+		GgufRawTensorDesc raw;
+		uint64_t rel_offset = 0;
 	};
 	std::vector<PendingTensor> pending;
 	pending.reserve(static_cast<size_t>(std::min<uint64_t>(n_tensors, 65536ull)));
@@ -820,8 +831,11 @@ int GgufFile::open_single_shard(const std::string &path,
 			return -EINVAL;
 		}
 		pt.view.ndims = ndims;
-		for (uint32_t d = 0; d < 4; d++)
+		pt.raw.raw_ndims = ndims;
+		for (uint32_t d = 0; d < 4; d++) {
 			pt.view.dims[d] = 1;
+			pt.raw.raw_dims[d] = 1;
+		}
 		for (uint32_t d = 0; d < ndims; d++) {
 			if (!r.read_pod(pt.view.dims[d])) {
 				set_err(err, "truncated GGUF tensor dims for '" + pt.view.name + "'");
@@ -831,6 +845,7 @@ int GgufFile::open_single_shard(const std::string &path,
 				set_err(err, "zero tensor dimension in '" + pt.view.name + "'");
 				return -EINVAL;
 			}
+			pt.raw.raw_dims[d] = pt.view.dims[d];
 		}
 
 		uint32_t raw_type = 0;
@@ -838,6 +853,7 @@ int GgufFile::open_single_shard(const std::string &path,
 			set_err(err, "truncated GGUF tensor type/offset for '" + pt.view.name + "'");
 			return -EOVERFLOW;
 		}
+		pt.raw.raw_type = raw_type;
 		pt.view.type = decode_ggml_type(raw_type);
 
 		size_t row_bytes = 0;
@@ -881,6 +897,7 @@ int GgufFile::open_single_shard(const std::string &path,
 	}
 
 	tensors_.reserve(tensors_.size() + pending.size());
+	raw_tensors_.reserve(raw_tensors_.size() + pending.size());
 	tensor_index_.reserve(tensor_index_.size() + pending.size());
 
 	for (size_t i = 0; i < pending.size(); i++) {
@@ -905,6 +922,7 @@ int GgufFile::open_single_shard(const std::string &path,
 			set_err(err, "duplicate GGUF tensor name '" + pt.view.name + "'");
 			return -EINVAL;
 		}
+		raw_tensors_.push_back(pt.raw);
 		tensors_.push_back(std::move(pt.view));
 	}
 
@@ -1161,6 +1179,18 @@ const GgufMetaEntry *GgufFile::find_meta(const std::string &key) const
 	return it != meta_.end() ? &it->second : nullptr;
 }
 
+void GgufFile::for_each_meta(
+	const std::function<void(const std::string &, const GgufMetaEntry &)> &fn) const
+{
+	if (!fn)
+		return;
+	for (const std::string &key : meta_order_) {
+		auto it = meta_.find(key);
+		if (it != meta_.end())
+			fn(it->first, it->second);
+	}
+}
+
 bool GgufFile::get_string(const std::string &key, std::string &out) const
 {
 	const GgufMetaEntry *e = find_meta(key);
@@ -1396,6 +1426,11 @@ void GgufFile::for_each_tensor(
 		return;
 	for (const TensorView &tv : tensors_)
 		fn(tv.name, tv);
+}
+
+const GgufRawTensorDesc *GgufFile::raw_tensor_desc(size_t idx) const
+{
+	return (idx < raw_tensors_.size()) ? &raw_tensors_[idx] : nullptr;
 }
 
 /*

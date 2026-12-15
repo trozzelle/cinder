@@ -49,6 +49,12 @@ struct GgufMetaEntry {
 	std::vector<double>      f64_arr;
 };
 
+struct GgufRawTensorDesc {
+	uint32_t raw_type = 0u;
+	uint32_t raw_ndims = 0u;
+	uint64_t raw_dims[4] = {1u, 1u, 1u, 1u};
+};
+
 class GgufFile : public ModelStore {
 public:
 	GgufFile() = default;
@@ -67,12 +73,18 @@ public:
 
 	bool     is_open() const override { return !shards_.empty(); }
 	uint32_t version() const { return version_; }
+	size_t alignment() const
+	{
+		return alignment_;
+	}
 	size_t   file_size() const override { return total_file_size_; }
 	size_t   shard_count() const override { return shards_.size(); }
 	bool     is_multi_shard() const { return shards_.size() > 1u; }
 	size_t   tensor_count() const { return tensors_.size(); }
 
 	const GgufMetaEntry *find_meta(const std::string &key) const;
+	void for_each_meta(
+		const std::function<void(const std::string &, const GgufMetaEntry &)> &fn) const;
 	bool get_string(const std::string &key, std::string &out) const;
 	bool get_u32(const std::string &key, uint32_t &out) const;
 	bool get_i32(const std::string &key, int32_t &out) const;
@@ -88,6 +100,7 @@ public:
 	void for_each_tensor(
 		const std::function<void(const std::string &, const TensorView &)> &fn) const override;
 	const std::vector<TensorView> &tensors() const { return tensors_; }
+	const GgufRawTensorDesc *raw_tensor_desc(size_t idx) const;
 
 	/* Populate ModelConfig from GGUF metadata + tensor shape inspection. */
 	int parse_model_config(ModelConfig &out, std::string *err = nullptr) const override;
@@ -120,7 +133,9 @@ private:
 	size_t                                         alignment_       = 32;
 
 	std::unordered_map<std::string, GgufMetaEntry> meta_;
+	std::vector<std::string> meta_order_;
 	std::vector<TensorView>                        tensors_;
+	std::vector<GgufRawTensorDesc> raw_tensors_;
 	std::unordered_map<std::string, size_t>        tensor_index_;
 	std::unordered_map<std::string, size_t>        scale_companion_index_;
 
