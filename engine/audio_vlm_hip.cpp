@@ -58,7 +58,7 @@ void set_err(std::string *err, const std::string &msg)
 
 uint16_t f32_to_f16_bits(float v)
 {
-	return std::bit_cast<uint16_t>(static_cast<_Float16>(v));
+	return std::bit_cast<uint16_t>(static_cast<_Float16>(std::clamp(v, -65504.0f, 65504.0f)));
 }
 
 inline float softplus_f32(float x)
@@ -1035,9 +1035,10 @@ private:
 		out.n_tokens = t2;
 		out.d_model = cfg_.out_hidden_size;
 		out.embeddings.resize(static_cast<size_t>(t2) * cfg_.out_hidden_size);
-		if (api_.hipMemcpyAsync(out.embeddings.data(), d_out, out_bytes,
-		                        kHipMemcpyDeviceToHost, stream_) != kHipSuccess ||
-		    sync() != 0) {
+		const hipError_t d2h_rc = api_.hipMemcpyAsync(
+			out.embeddings.data(), d_out, out_bytes, kHipMemcpyDeviceToHost, stream_);
+		const int sync_rc = sync();
+		if (d2h_rc != kHipSuccess || sync_rc != 0) {
 			out = AudioVlmOutput();
 			set_err(err, "HipAudioVlmBackend: Gemma 4 D2H / sync failed");
 			return -EIO;
@@ -1178,9 +1179,10 @@ private:
 		out.n_tokens = T3;
 		out.d_model = cfg_.out_hidden_size;
 		out.embeddings.resize(static_cast<size_t>(T3) * cfg_.out_hidden_size);
-		if (api_.hipMemcpyAsync(out.embeddings.data(), d_out, out_bytes,
-		                        kHipMemcpyDeviceToHost, stream_) != kHipSuccess ||
-		    sync() != 0) {
+		const hipError_t d2h_rc = api_.hipMemcpyAsync(
+			out.embeddings.data(), d_out, out_bytes, kHipMemcpyDeviceToHost, stream_);
+		const int sync_rc = sync();
+		if (d2h_rc != kHipSuccess || sync_rc != 0) {
 			out = AudioVlmOutput();
 			set_err(err, "HipAudioVlmBackend: Omni D2H / sync failed");
 			return -EIO;
