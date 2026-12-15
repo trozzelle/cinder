@@ -50,11 +50,34 @@ constexpr unsigned int kHipEventDisableTiming = 2u;
 constexpr uint32_t kTtsMaxHeadDim = 256u; /* TTS_ATTN_MAX_HEAD_DIM of tts_ops.hip */
 constexpr uint32_t kCodePredictorMaxTokens = 64u;
 constexpr uint32_t kInitialTalkerKvCap = 1024u;
+constexpr uint32_t kMaxKernelElems = std::numeric_limits<uint32_t>::max() - 255u;
 
 void set_err(std::string *err, const std::string &msg)
 {
 	if (err)
 		*err = msg;
+}
+
+bool checked_mul_u32_bound(uint32_t a, uint32_t b, uint32_t max_val, uint32_t &out)
+{
+	uint32_t prod = 0u;
+	if (__builtin_mul_overflow(a, b, &prod) || prod > max_val)
+		return false;
+	out = prod;
+	return true;
+}
+
+bool checked_bytes(size_t elems, size_t elem_size, size_t &out)
+{
+	return !__builtin_mul_overflow(elems, elem_size, &out);
+}
+
+bool checked_elem_bytes(uint32_t a, uint32_t b, size_t elem_size, size_t &out_bytes,
+                        uint32_t max_elems = kMaxKernelElems)
+{
+	uint32_t elems = 0u;
+	return checked_mul_u32_bound(a, b, max_elems, elems) &&
+	       checked_bytes(static_cast<size_t>(elems), elem_size, out_bytes);
 }
 
 uint16_t f32_to_f16_bits(float v)
@@ -381,12 +404,14 @@ public:
 		const uint32_t G = cfg_.num_code_groups;
 		uint64_t total_codes = 0u;
 		uint64_t total_pcm = 0u;
-		if (__builtin_mul_overflow(static_cast<uint64_t>(n_frames),
+		if (n_frames > kMaxKernelElems ||
+		    __builtin_mul_overflow(static_cast<uint64_t>(n_frames),
 		                           static_cast<uint64_t>(G), &total_codes) ||
+		    total_codes > std::numeric_limits<size_t>::max() / sizeof(int32_t) ||
 		    __builtin_mul_overflow(static_cast<uint64_t>(n_frames),
 		                           static_cast<uint64_t>(cfg_.decode_upsample_rate),
 		                           &total_pcm) ||
-		    total_pcm > std::numeric_limits<size_t>::max()) {
+		    total_pcm > kMaxKernelElems) {
 			set_err(err, "HipTtsBackend::decode_audio_codes length overflow");
 			return -EINVAL;
 		}
@@ -1220,7 +1245,11 @@ private:
 
 	int ensure_talker_kv(uint32_t needed_len, std::string *err)
 	{
-		const uint32_t kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
+		uint32_t kv_dim = 0u;
+		if (__builtin_mul_overflow(cfg_.num_key_value_heads, cfg_.head_dim, &kv_dim)) {
+			set_err(err, "HipTtsBackend: Talker KV cache size overflow");
+			return -EINVAL;
+		}
 		if (needed_len > talker_kv_cap_) {
 			uint32_t new_cap = std::max<uint32_t>(needed_len, 64u);
 			if (talker_kv_cap_ > 0u &&
@@ -1228,14 +1257,26 @@ private:
 				new_cap = std::max<uint32_t>(new_cap, talker_kv_cap_ * 2u);
 			}
 			new_cap = std::min<uint32_t>(new_cap, cfg_.max_position_embeddings);
-			const size_t new_bytes =
-				static_cast<size_t>(new_cap) * kv_dim * sizeof(float);
-			const size_t copy_bytes =
-				static_cast<size_t>(talker_kv_len_) * kv_dim * sizeof(float);
+			size_t new_elems = 0u;
+			size_t new_bytes = 0u;
+			size_t copy_elems = 0u;
+			size_t copy_bytes = 0u;
+			if (__builtin_mul_overflow(static_cast<size_t>(new_cap),
+			                           static_cast<size_t>(kv_dim), &new_elems) ||
+			    __builtin_mul_overflow(new_elems, sizeof(float), &new_bytes) ||
+			    __builtin_mul_overflow(static_cast<size_t>(talker_kv_len_),
+			                           static_cast<size_t>(kv_dim), &copy_elems) ||
+			    __builtin_mul_overflow(copy_elems, sizeof(float), &copy_bytes)) {
+				set_err(err, "HipTtsBackend: Talker KV cache size overflow");
+				return -EINVAL;
+			}
 			if (copy_bytes > 0u) {
 				const int src = sync();
-				if (src != 0)
+				if (src != 0) {
+					set_err(err, "HipTtsBackend: Talker KV cache pre-grow "
+					             "sync failed");
 					return src;
+				}
 			}
 			for (uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
 				void *nk = alloc_dev(new_bytes);
@@ -1251,6 +1292,8 @@ private:
 					(void)sync();
 					free_dev(nk);
 					free_dev(nv);
+					set_err(err,
+					        "HipTtsBackend: Talker KV cache zeroing failed");
 					return -EIO;
 				}
 				if (copy_bytes > 0u) {
@@ -1263,13 +1306,18 @@ private:
 						(void)sync();
 						free_dev(nk);
 						free_dev(nv);
+						set_err(err, "HipTtsBackend: Talker KV cache D2D "
+						             "copy failed");
 						return -EIO;
 					}
 				}
 				const int src = sync();
 				if (src != 0) {
+					(void)sync();
 					free_dev(nk);
 					free_dev(nv);
+					set_err(err, "HipTtsBackend: Talker KV cache post-copy "
+					             "sync failed");
 					return src;
 				}
 				free_dev(talker_k_[l].p);
@@ -1345,9 +1393,9 @@ private:
 	int run_qwen3_layer_f16(const DevQwen3LayerF16 &lw, uint32_t n_tokens, uint32_t start_pos,
 	                        uint32_t hidden, uint32_t n_heads, uint32_t n_kv_heads,
 	                        uint32_t head_dim, uint32_t inter, float rms_eps,
-	                        const DevVec &inv_freq, bool rope_interleaved, void *h,
-	                        void *k_cache, void *v_cache, void *norm_buf, void *q_buf,
-	                        void *k_buf, void *attn_buf, void *gate_buf, void *up_buf)
+	                        const DevVec &inv_freq, void *h, void *k_cache, void *v_cache,
+	                        void *norm_buf, void *q_buf, void *k_buf, void *attn_buf,
+	                        void *gate_buf, void *up_buf)
 	{
 		const uint32_t kv_dim = n_kv_heads * head_dim;
 		const uint32_t kv_len = start_pos + n_tokens;
@@ -1362,13 +1410,13 @@ private:
 		if (rc == 0)
 			rc = linear_f16(norm_buf, n_tokens, lw.v_proj, v_dst);
 		if (rc == 0) {
-			const uint32_t inter_u32 = rope_interleaved ? 1u : 0u;
+			/* Talker & CodePredictor 1D RoPE both use NeoX half-split rotate_half. */
 			rc = launch(fn_.qk_norm_rope, n_tokens, n_heads + n_kv_heads, 256u, q_buf,
 			            static_cast<const void *>(k_buf), k_cache,
 			            static_cast<const void *>(lw.q_norm.p),
 			            static_cast<const void *>(lw.k_norm.p),
 			            static_cast<const void *>(inv_freq.p), n_tokens, start_pos,
-			            n_heads, n_kv_heads, head_dim, rms_eps, inter_u32);
+			            n_heads, n_kv_heads, head_dim, rms_eps, 0u);
 		}
 		if (rc == 0) {
 			rc = launch(fn_.gqa_attn, n_tokens, n_heads, 256u,
@@ -1472,14 +1520,24 @@ private:
 
 	int reserve_talker(uint32_t n_tokens, std::string *err)
 	{
-		const size_t h_bytes =
-			static_cast<size_t>(n_tokens) * cfg_.hidden_size * sizeof(float);
-		const size_t q_bytes = static_cast<size_t>(n_tokens) * cfg_.num_attention_heads *
-		                       cfg_.head_dim * sizeof(float);
-		const size_t kv_bytes = static_cast<size_t>(n_tokens) * cfg_.num_key_value_heads *
-		                        cfg_.head_dim * sizeof(float);
-		const size_t inter_bytes =
-			static_cast<size_t>(n_tokens) * cfg_.intermediate_size * sizeof(float);
+		uint32_t q_dim = 0u;
+		uint32_t kv_dim = 0u;
+		size_t h_bytes = 0u;
+		size_t q_bytes = 0u;
+		size_t kv_bytes = 0u;
+		size_t inter_bytes = 0u;
+		if (!checked_mul_u32_bound(cfg_.num_attention_heads, cfg_.head_dim, kMaxKernelElems,
+		                           q_dim) ||
+		    !checked_mul_u32_bound(cfg_.num_key_value_heads, cfg_.head_dim, kMaxKernelElems,
+		                           kv_dim) ||
+		    !checked_elem_bytes(n_tokens, cfg_.hidden_size, sizeof(float), h_bytes) ||
+		    !checked_elem_bytes(n_tokens, q_dim, sizeof(float), q_bytes) ||
+		    !checked_elem_bytes(n_tokens, kv_dim, sizeof(float), kv_bytes) ||
+		    !checked_elem_bytes(n_tokens, cfg_.intermediate_size, sizeof(float),
+		                        inter_bytes)) {
+			set_err(err, "HipTtsBackend: Talker scratch size overflow");
+			return -EINVAL;
+		}
 
 		int rc = reserve(tk_h_, h_bytes);
 		if (rc == 0)
@@ -1540,8 +1598,8 @@ private:
 				talker_layers_[l], n_tokens, start_pos, cfg_.hidden_size,
 				cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
 				cfg_.intermediate_size, cfg_.rms_norm_eps, talker_inv_freq_,
-				cfg_.mrope_interleaved, tk_h_.p, talker_k_[l].p, talker_v_[l].p,
-				tk_norm_.p, tk_q_.p, tk_k_.p, tk_attn_.p, tk_gate_.p, tk_up_.p);
+				tk_h_.p, talker_k_[l].p, talker_v_[l].p, tk_norm_.p, tk_q_.p,
+				tk_k_.p, tk_attn_.p, tk_gate_.p, tk_up_.p);
 		}
 		if (rc == 0) {
 			const void *last_h = static_cast<const uint8_t *>(tk_h_.p) +
@@ -1635,13 +1693,12 @@ private:
 		}
 
 		for (uint32_t l = 0u; rc == 0 && l < cfg_.cp_num_hidden_layers; ++l) {
-			rc = run_qwen3_layer_f16(cp_layers_[l], n_tokens, start_pos,
-			                         cfg_.cp_hidden_size, cfg_.cp_num_attention_heads,
-			                         cfg_.cp_num_key_value_heads, cfg_.cp_head_dim,
-			                         cfg_.cp_intermediate_size, cfg_.cp_rms_norm_eps,
-			                         cp_inv_freq_, false, cp_h_.p, cp_k_[l].p,
-			                         cp_v_[l].p, cp_norm_buf_.p, cp_q_.p, cp_k_buf_.p,
-			                         cp_attn_.p, cp_gate_.p, cp_up_.p);
+			rc = run_qwen3_layer_f16(
+				cp_layers_[l], n_tokens, start_pos, cfg_.cp_hidden_size,
+				cfg_.cp_num_attention_heads, cfg_.cp_num_key_value_heads,
+				cfg_.cp_head_dim, cfg_.cp_intermediate_size, cfg_.cp_rms_norm_eps,
+				cp_inv_freq_, cp_h_.p, cp_k_[l].p, cp_v_[l].p, cp_norm_buf_.p,
+				cp_q_.p, cp_k_buf_.p, cp_attn_.p, cp_gate_.p, cp_up_.p);
 		}
 		if (rc == 0) {
 			const void *last_h = static_cast<const uint8_t *>(cp_h_.p) +
@@ -1674,70 +1731,122 @@ private:
 		const uint32_t cb_dim = cfg_.dec_codebook_dim;
 		const uint32_t lat = cfg_.dec_latent_dim;
 		const uint32_t pt_h = cfg_.dec_hidden_size;
-		const uint32_t pt_q = cfg_.dec_num_attention_heads * cfg_.dec_head_dim;
-		const uint32_t pt_kv = cfg_.dec_num_key_value_heads * cfg_.dec_head_dim;
 		const uint32_t pt_inter = cfg_.dec_intermediate_size;
 
-		size_t max_feat_elems = static_cast<size_t>(lat) * T;
-		uint32_t cur_T = T;
-		for (size_t i = 0u; i < dec_.upsample.size(); ++i) {
-			cur_T *= dec_.upsample[i].conv_t.stride;
-			max_feat_elems =
-				std::max(max_feat_elems, static_cast<size_t>(4u) * lat * cur_T);
-		}
-		uint32_t cur_C = cfg_.dec_decoder_dim;
-		max_feat_elems = std::max(max_feat_elems, static_cast<size_t>(cur_C) * cur_T);
-		for (size_t b = 0u; b < dec_.dec_blocks.size(); ++b) {
-			const auto &blk = dec_.dec_blocks[b];
-			cur_T *= blk.conv_t.stride;
-			cur_C = blk.conv_t.out_ch;
-			max_feat_elems =
-				std::max(max_feat_elems, static_cast<size_t>(cur_C) * cur_T);
+		uint32_t pt_q = 0u;
+		uint32_t pt_kv = 0u;
+		uint32_t max_feat_elems = 0u;
+		if (T > kMaxKernelElems || total_pcm > kMaxKernelElems ||
+		    !checked_mul_u32_bound(cfg_.dec_num_attention_heads, cfg_.dec_head_dim,
+		                           kMaxKernelElems, pt_q) ||
+		    !checked_mul_u32_bound(cfg_.dec_num_key_value_heads, cfg_.dec_head_dim,
+		                           kMaxKernelElems, pt_kv) ||
+		    !checked_mul_u32_bound(lat, T, kMaxKernelElems, max_feat_elems)) {
+			set_err(err, "HipTtsBackend: 12 Hz Decoder buffer size overflow");
+			return -EINVAL;
 		}
 
-		const size_t pt_ab_elems = static_cast<size_t>(T) * std::max(lat, pt_h);
-		int rc = reserve(dec_codes_, static_cast<size_t>(T) * G * sizeof(int32_t));
+		uint32_t cur_T = T;
+		for (size_t i = 0u; i < dec_.upsample.size(); ++i) {
+			uint32_t four_lat = 0u;
+			uint32_t stage_elems = 0u;
+			if (!checked_mul_u32_bound(cur_T, dec_.upsample[i].conv_t.stride,
+			                           kMaxKernelElems, cur_T) ||
+			    !checked_mul_u32_bound(4u, lat, kMaxKernelElems, four_lat) ||
+			    !checked_mul_u32_bound(four_lat, cur_T, kMaxKernelElems, stage_elems)) {
+				set_err(err, "HipTtsBackend: 12 Hz Decoder upsample size overflow");
+				return -EINVAL;
+			}
+			max_feat_elems = std::max(max_feat_elems, stage_elems);
+		}
+
+		uint32_t cur_C = cfg_.dec_decoder_dim;
+		uint32_t feat_elems = 0u;
+		if (!checked_mul_u32_bound(cur_C, cur_T, kMaxKernelElems, feat_elems)) {
+			set_err(err, "HipTtsBackend: 12 Hz Decoder feature size overflow");
+			return -EINVAL;
+		}
+		max_feat_elems = std::max(max_feat_elems, feat_elems);
+
+		for (size_t b = 0u; b < dec_.dec_blocks.size(); ++b) {
+			const auto &blk = dec_.dec_blocks[b];
+			if (!checked_mul_u32_bound(cur_T, blk.conv_t.stride, kMaxKernelElems,
+			                           cur_T)) {
+				set_err(err, "HipTtsBackend: 12 Hz Decoder upsample size overflow");
+				return -EINVAL;
+			}
+			cur_C = blk.conv_t.out_ch;
+			if (!checked_mul_u32_bound(cur_C, cur_T, kMaxKernelElems, feat_elems)) {
+				set_err(err, "HipTtsBackend: 12 Hz Decoder feature size overflow");
+				return -EINVAL;
+			}
+			max_feat_elems = std::max(max_feat_elems, feat_elems);
+		}
+
+		size_t codes_bytes = 0u;
+		size_t vq_bytes = 0u;
+		size_t cb_bytes = 0u;
+		size_t pt_ab_bytes = 0u;
+		size_t pt_h_bytes = 0u;
+		size_t pt_q_bytes = 0u;
+		size_t pt_kv_bytes = 0u;
+		size_t pt_inter_bytes = 0u;
+		size_t feat_bytes = 0u;
+		size_t pcm_bytes = 0u;
+		if (!checked_elem_bytes(T, G, sizeof(int32_t), codes_bytes) ||
+		    !checked_elem_bytes(T, vq_dim, sizeof(float), vq_bytes) ||
+		    !checked_elem_bytes(T, cb_dim, sizeof(float), cb_bytes) ||
+		    !checked_elem_bytes(T, std::max(lat, pt_h), sizeof(float), pt_ab_bytes) ||
+		    !checked_elem_bytes(T, pt_h, sizeof(float), pt_h_bytes) ||
+		    !checked_elem_bytes(T, pt_q, sizeof(float), pt_q_bytes) ||
+		    !checked_elem_bytes(T, pt_kv, sizeof(float), pt_kv_bytes) ||
+		    !checked_elem_bytes(T, pt_inter, sizeof(float), pt_inter_bytes) ||
+		    !checked_bytes(static_cast<size_t>(max_feat_elems), sizeof(float),
+		                   feat_bytes) ||
+		    !checked_bytes(static_cast<size_t>(total_pcm), sizeof(float), pcm_bytes)) {
+			set_err(err, "HipTtsBackend: 12 Hz Decoder buffer size overflow");
+			return -EINVAL;
+		}
+
+		int rc = reserve(dec_codes_, codes_bytes);
 		if (rc == 0)
-			rc = reserve(dec_vq_a_, static_cast<size_t>(T) * vq_dim * sizeof(float));
+			rc = reserve(dec_vq_a_, vq_bytes);
 		if (rc == 0)
-			rc = reserve(dec_vq_b_, static_cast<size_t>(T) * vq_dim * sizeof(float));
+			rc = reserve(dec_vq_b_, vq_bytes);
 		if (rc == 0)
-			rc = reserve(dec_cb_tc_, static_cast<size_t>(T) * cb_dim * sizeof(float));
+			rc = reserve(dec_cb_tc_, cb_bytes);
 		if (rc == 0)
-			rc = reserve(dec_cb_ct_, static_cast<size_t>(cb_dim) * T * sizeof(float));
+			rc = reserve(dec_cb_ct_, cb_bytes);
 		if (rc == 0)
-			rc = reserve(dec_pt_a_, pt_ab_elems * sizeof(float));
+			rc = reserve(dec_pt_a_, pt_ab_bytes);
 		if (rc == 0)
-			rc = reserve(dec_pt_b_, pt_ab_elems * sizeof(float));
+			rc = reserve(dec_pt_b_, pt_ab_bytes);
 		if (rc == 0)
-			rc = reserve(dec_pt_norm_, static_cast<size_t>(T) * pt_h * sizeof(float));
+			rc = reserve(dec_pt_norm_, pt_h_bytes);
 		if (rc == 0)
-			rc = reserve(dec_pt_q_, static_cast<size_t>(T) * pt_q * sizeof(float));
+			rc = reserve(dec_pt_q_, pt_q_bytes);
 		if (rc == 0)
-			rc = reserve(dec_pt_k_tmp_, static_cast<size_t>(T) * pt_kv * sizeof(float));
+			rc = reserve(dec_pt_k_tmp_, pt_kv_bytes);
 		if (rc == 0)
-			rc = reserve(dec_pt_k_cache_,
-			             static_cast<size_t>(T) * pt_kv * sizeof(float));
+			rc = reserve(dec_pt_k_cache_, pt_kv_bytes);
 		if (rc == 0)
-			rc = reserve(dec_pt_v_cache_,
-			             static_cast<size_t>(T) * pt_kv * sizeof(float));
+			rc = reserve(dec_pt_v_cache_, pt_kv_bytes);
 		if (rc == 0)
-			rc = reserve(dec_pt_attn_, static_cast<size_t>(T) * pt_q * sizeof(float));
+			rc = reserve(dec_pt_attn_, pt_q_bytes);
 		if (rc == 0)
-			rc = reserve(dec_pt_proj_, static_cast<size_t>(T) * pt_h * sizeof(float));
+			rc = reserve(dec_pt_proj_, pt_h_bytes);
 		if (rc == 0)
-			rc = reserve(dec_pt_gate_,
-			             static_cast<size_t>(T) * pt_inter * sizeof(float));
+			rc = reserve(dec_pt_gate_, pt_inter_bytes);
 		if (rc == 0)
-			rc = reserve(dec_pt_up_, static_cast<size_t>(T) * pt_inter * sizeof(float));
+			rc = reserve(dec_pt_up_, pt_inter_bytes);
 		if (rc == 0)
-			rc = reserve(dec_feat_a_, max_feat_elems * sizeof(float));
+			rc = reserve(dec_feat_a_, feat_bytes);
 		if (rc == 0)
-			rc = reserve(dec_feat_b_, max_feat_elems * sizeof(float));
+			rc = reserve(dec_feat_b_, feat_bytes);
 		if (rc == 0)
-			rc = reserve(dec_feat_c_, max_feat_elems * sizeof(float));
+			rc = reserve(dec_feat_c_, feat_bytes);
 		if (rc == 0)
-			rc = reserve(dec_pcm_, static_cast<size_t>(total_pcm) * sizeof(float));
+			rc = reserve(dec_pcm_, pcm_bytes);
 		if (rc != 0)
 			set_err(err, "HipTtsBackend: 12 Hz Decoder scratch allocation failed");
 		return rc;

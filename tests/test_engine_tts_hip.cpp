@@ -799,7 +799,7 @@ void run_mock_case(const MockCtx &mc, TtsCase &c, bool expect_mtp)
 		CHECK_EQ(tk_rope[l]->args[8], c.mc.tts.num_attention_heads);
 		CHECK_EQ(tk_rope[l]->args[9], c.mc.tts.num_key_value_heads);
 		CHECK_EQ(tk_rope[l]->args[10], c.mc.tts.head_dim);
-		CHECK_EQ(tk_rope[l]->args[12], c.mc.tts.mrope_interleaved ? 1u : 0u);
+		CHECK_EQ(tk_rope[l]->args[12], 0u); /* NeoX half-split RoPE */
 
 		CHECK_EQ(tk_gqa[l]->n_args, 11);
 		tk_k_ptrs[l] = tk_gqa[l]->args[1];
@@ -982,6 +982,23 @@ void run_mock_case(const MockCtx &mc, TtsCase &c, bool expect_mtp)
 	/* Invalid decode_audio_codes inputs */
 	CHECK_EQ(be->decode_audio_codes(nullptr, 1u, pcm, &err), -EINVAL);
 	CHECK_EQ(be->decode_audio_codes(c.codes.data(), 0u, pcm, &err), -EINVAL);
+	err.clear();
+	CHECK_EQ(be->decode_audio_codes(
+			 c.codes.data(),
+			 std::numeric_limits<uint32_t>::max() / c.mc.tts.decode_upsample_rate + 1u,
+			 pcm, &err),
+	         -EINVAL);
+	CHECK(!err.empty());
+	CHECK(pcm.empty());
+	err.clear();
+	CHECK_EQ(be->decode_audio_codes(c.codes.data(),
+	                                (std::numeric_limits<uint32_t>::max() - 255u) /
+	                                                c.mc.tts.decode_upsample_rate +
+	                                        1u,
+	                                pcm, &err),
+	         -EINVAL);
+	CHECK(!err.empty());
+	CHECK(pcm.empty());
 	std::vector<int32_t> bad_codes = c.codes;
 	bad_codes[0] = -1;
 	CHECK_EQ(be->decode_audio_codes(bad_codes.data(), c.dec_frames, pcm, &err), -EINVAL);
@@ -1176,6 +1193,112 @@ void run_mock_error_rollback(const MockCtx &mc, TtsCase &c)
 	}
 }
 
+void run_mock_talker_kv_grow(const MockCtx &mc)
+{
+	std::printf("[mock] HipTtsBackend: Talker KV cache grow & fault injection\n");
+	SyntheticTtsSpec sp;
+	sp.mode_str = "custom_voice";
+	sp.model_size = "0b6";
+	sp.bf16 = true;
+	sp.max_pos = 2048u;
+	auto c = make_tts_case("kv_grow", sp);
+
+	mock_hip_state *s = mc.get_state();
+	std::string err;
+
+	/* Normal KV grow (> kInitialTalkerKvCap = 1024) preserves prefix via D2D copy */
+	{
+		mc.reset_state();
+		auto be = create_hip_tts_backend();
+		REQUIRE(be->init(*c->store, c->mc.tts, &err) == 0);
+
+		std::vector<float> tk_h;
+		std::vector<float> tk_logits;
+		s->launch_log_count = 0;
+		REQUIRE(be->talker_forward(c->talker_embeds.data(), c->talker_prefill_len, 0u, tk_h,
+		                           tk_logits, &err) == 0);
+		const auto pre_gqa = find_launches(s, "tts_gqa_attn_f32");
+		REQUIRE(pre_gqa.size() == c->mc.tts.num_hidden_layers);
+		std::vector<unsigned long long> pre_k(c->mc.tts.num_hidden_layers);
+		std::vector<unsigned long long> pre_v(c->mc.tts.num_hidden_layers);
+		for (uint32_t l = 0u; l < c->mc.tts.num_hidden_layers; ++l) {
+			pre_k[l] = pre_gqa[l]->args[1];
+			pre_v[l] = pre_gqa[l]->args[2];
+		}
+
+		s->copy_log_count = 0;
+		s->launch_log_count = 0;
+		REQUIRE(be->talker_forward(c->talker_step.data(), 1u, 1024u, tk_h, tk_logits,
+		                           &err) == 0);
+
+		int d2d_copies = 0;
+		const size_t expected_copy_bytes = static_cast<size_t>(c->talker_prefill_len) *
+		                                   c->mc.tts.num_key_value_heads *
+		                                   c->mc.tts.head_dim * sizeof(float);
+		for (int i = 0; i < s->copy_log_count; ++i) {
+			if (s->copy_log[i].kind == MOCK_HIP_COPY_D2D) {
+				CHECK_EQ(s->copy_log[i].bytes, expected_copy_bytes);
+				d2d_copies++;
+			}
+		}
+		CHECK_EQ(d2d_copies, static_cast<int>(c->mc.tts.num_hidden_layers * 2u));
+		CHECK_EQ(s->free_while_async_pending, 0);
+		CHECK_EQ(s->pending_async_ops, 0);
+
+		const auto grow_gqa = find_launches(s, "tts_gqa_attn_f32");
+		REQUIRE(grow_gqa.size() == c->mc.tts.num_hidden_layers);
+		for (uint32_t l = 0u; l < c->mc.tts.num_hidden_layers; ++l) {
+			CHECK(grow_gqa[l]->args[1] != pre_k[l]);
+			CHECK(grow_gqa[l]->args[2] != pre_v[l]);
+			CHECK_EQ(grow_gqa[l]->args[6], 1025u);
+		}
+
+		be.reset();
+		CHECK_EQ(s->active_allocs, 0);
+		CHECK_EQ(s->pending_async_ops, 0);
+		CHECK_EQ(s->free_while_async_pending, 0);
+	}
+
+	/* Mid-grow fault injection: hipMalloc, hipMemcpyAsync, hipMemsetAsync, and sync() */
+	auto run_grow_fault = [&](auto configure_fault) {
+		mc.reset_state();
+		auto be = create_hip_tts_backend();
+		REQUIRE(be->init(*c->store, c->mc.tts, &err) == 0);
+
+		std::vector<float> tk_h;
+		std::vector<float> tk_logits;
+		REQUIRE(be->talker_forward(c->talker_embeds.data(), c->talker_prefill_len, 0u, tk_h,
+		                           tk_logits, &err) == 0);
+
+		err.clear();
+		configure_fault();
+		const int rc =
+			be->talker_forward(c->talker_step.data(), 1u, 1024u, tk_h, tk_logits, &err);
+		s->fail_malloc_after = -1;
+		s->fail_memcpy_after = -1;
+		s->fail_memset_after = -1;
+		s->fail_event_sync_after = -1;
+		CHECK(rc != 0);
+		CHECK(!err.empty());
+		CHECK(tk_h.empty() && tk_logits.empty());
+		CHECK_EQ(s->pending_async_ops, 0);
+		CHECK_EQ(s->free_while_async_pending, 0);
+
+		be.reset();
+		CHECK_EQ(s->active_allocs, 0);
+		CHECK_EQ(s->pending_async_ops, 0);
+		CHECK_EQ(s->free_while_async_pending, 0);
+	};
+
+	for (int fail_at : {0, 1, 2})
+		run_grow_fault([&]() { s->fail_malloc_after = fail_at; });
+	for (int fail_at : {0, 1})
+		run_grow_fault([&]() { s->fail_memcpy_after = fail_at; });
+	run_grow_fault([&]() { s->fail_memset_after = 0; });
+	for (int fail_at : {0, 1})
+		run_grow_fault([&]() { s->fail_event_sync_after = fail_at; });
+}
+
 void test_mock(const std::string &mock_path)
 {
 	MockCtx mc;
@@ -1213,6 +1336,7 @@ void test_mock(const std::string &mock_path)
 	run_mock_case(mc, *c17, true);
 
 	run_mock_error_rollback(mc, *c06);
+	run_mock_talker_kv_grow(mc);
 }
 
 void check_parity(const char *label, const std::vector<float> &got, const std::vector<float> &ref,
