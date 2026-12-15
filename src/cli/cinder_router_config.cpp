@@ -11,6 +11,7 @@
 #include "cli/cinder_models.h"
 #include "cli/cinder_toml.h"
 #include "lora.h"
+#include "tts_config.h"
 #include "vision_config.h"
 
 #include <algorithm>
@@ -594,6 +595,8 @@ constexpr ReservedFlag kReservedFlags[] = {
 	{"--max-video-bytes", "max_video_bytes"},
 	{"--max-audio-bytes", "max_audio_bytes"},
 	{"--max-audio-seconds", "max_audio_seconds"},
+	{"--max-tts-chars", "max_tts_chars"},
+	{"--max-tts-seconds", "max_tts_seconds"},
 	{"--dflash2-model", nullptr},
 };
 
@@ -786,6 +789,8 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 	                                  "max_video_bytes",
 	                                  "max_audio_bytes",
 	                                  "max_audio_seconds",
+	                                  "max_tts_chars",
+	                                  "max_tts_seconds",
 	                                  "draft_mode",
 	                                  "draft_tokens",
 	                                  "matmul_path",
@@ -848,33 +853,10 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			m.auto_policy = pol;
 	}
 	{
-		auto parse_role = [](const std::string &s, RouterModelRole &out_role) -> bool {
-			if (s == "auto") {
-				out_role = RouterModelRole::Auto;
-				return true;
-			}
-			if (s == "chat") {
-				out_role = RouterModelRole::Chat;
-				return true;
-			}
-			if (s == "embed") {
-				out_role = RouterModelRole::Embed;
-				return true;
-			}
-			if (s == "rerank") {
-				out_role = RouterModelRole::Rerank;
-				return true;
-			}
-			if (s == "stt" || s == "audio") {
-				out_role = RouterModelRole::Stt;
-				return true;
-			}
-			return false;
-		};
 		RouterModelRole role = RouterModelRole::Auto;
 		bool has = false;
-		if (int rc = get_enum(d, t, "role", "auto, chat, embed, rerank or stt", parse_role,
-		                      role, has))
+		if (int rc = get_enum(d, t, "role", "auto, chat, embed, rerank, stt or tts",
+		                      parse_router_role, role, has))
 			return rc;
 		if (has)
 			m.role = role;
@@ -1048,6 +1030,16 @@ int parse_model_entry(const Diag &d, const TomlTable &t, const LoadCtx &ctx, Rou
 			return rc;
 		if (present)
 			m.max_audio_seconds = pu;
+		if (int rc = get_uint(d, t, "max_tts_chars", kMinMaxTtsChars, kMaxMaxTtsChars, pu,
+		                      present))
+			return rc;
+		if (present)
+			m.max_tts_chars = pu;
+		if (int rc = get_uint(d, t, "max_tts_seconds", kMinMaxTtsSec, kMaxMaxTtsSec, pu,
+		                      present))
+			return rc;
+		if (present)
+			m.max_tts_seconds = pu;
 		if (const TomlValue *vv = t.find("vision_gpu")) {
 			VisionGpuChoice choice{};
 			if (!vv->is_string() || !parse_vision_gpu(vv->str, choice))
@@ -1485,6 +1477,54 @@ void apply_ollama_overlay(const RouterProfile &profile, bool is_generate, JsonVa
 } /* namespace */
 
 /* ---- public API ------------------------------------------------------------------------------ */
+
+bool parse_router_role(std::string_view s, RouterModelRole &out_role)
+{
+	if (s == "auto") {
+		out_role = RouterModelRole::Auto;
+		return true;
+	}
+	if (s == "chat") {
+		out_role = RouterModelRole::Chat;
+		return true;
+	}
+	if (s == "embed") {
+		out_role = RouterModelRole::Embed;
+		return true;
+	}
+	if (s == "rerank") {
+		out_role = RouterModelRole::Rerank;
+		return true;
+	}
+	if (s == "stt" || s == "audio") {
+		out_role = RouterModelRole::Stt;
+		return true;
+	}
+	if (s == "tts") {
+		out_role = RouterModelRole::Tts;
+		return true;
+	}
+	return false;
+}
+
+const char *router_role_name(RouterModelRole role)
+{
+	switch (role) {
+	case RouterModelRole::Auto:
+		return "auto";
+	case RouterModelRole::Chat:
+		return "chat";
+	case RouterModelRole::Embed:
+		return "embed";
+	case RouterModelRole::Rerank:
+		return "rerank";
+	case RouterModelRole::Stt:
+		return "stt";
+	case RouterModelRole::Tts:
+		return "tts";
+	}
+	return "auto";
+}
 
 bool parse_duration_sec(std::string_view s, uint32_t &out_sec)
 {

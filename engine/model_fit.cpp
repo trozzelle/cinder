@@ -13,6 +13,7 @@
 #include "inkling2_model.h"
 #include "mla_model.h"
 #include "quant_format.h"
+#include "safetensors_hf.h"
 #include "scheduler.h" /* EngineOptions and its inline helpers only */
 
 #include <algorithm>
@@ -23,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <sstream>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 
 namespace cinder {
@@ -558,6 +560,39 @@ void set_fit_err(std::string *err, std::string msg)
 /* Allocator slack plus activation scratch of one backend holding a model of `cfg`. */
 uint64_t runtime_overhead_bytes(const ModelConfig &cfg)
 {
+	if (cfg.is_tts()) {
+		const Qwen3TtsConfig &tc = cfg.tts;
+		const uint64_t talker_cap = std::min<uint64_t>(
+			std::max<uint32_t>(tc.max_position_embeddings, 1024u), 4096ull);
+		const uint64_t talker_kv = 2ull * static_cast<uint64_t>(tc.num_hidden_layers) *
+		                           talker_cap *
+		                           static_cast<uint64_t>(tc.num_key_value_heads) *
+		                           static_cast<uint64_t>(tc.head_dim) * sizeof(float);
+		const uint64_t cp_kv = 2ull * static_cast<uint64_t>(tc.cp_num_hidden_layers) *
+		                       64ull * static_cast<uint64_t>(tc.cp_num_key_value_heads) *
+		                       static_cast<uint64_t>(tc.cp_head_dim) * sizeof(float);
+		/* Peak 12 Hz Speech Tokenizer Decoder scratch for 152 frames (128 chunk + 24 ctx). */
+		uint64_t cur_t = 152ull;
+		uint64_t peak_elems = cur_t * static_cast<uint64_t>(tc.dec_latent_dim) * 4ull;
+		for (uint32_t r : tc.dec_upsampling_ratios) {
+			cur_t *= std::max<uint32_t>(r, 1u);
+			const uint64_t e = cur_t * static_cast<uint64_t>(tc.dec_latent_dim) * 4ull;
+			if (e > peak_elems)
+				peak_elems = e;
+		}
+		uint64_t cur_c = tc.dec_decoder_dim;
+		if (cur_t * cur_c > peak_elems)
+			peak_elems = cur_t * cur_c;
+		for (uint32_t r : tc.dec_upsample_rates) {
+			cur_t *= std::max<uint32_t>(r, 1u);
+			cur_c = std::max<uint64_t>(1ull, cur_c / 2ull);
+			const uint64_t e = cur_t * cur_c;
+			if (e > peak_elems)
+				peak_elems = e;
+		}
+		const uint64_t dec_scratch = 3ull * peak_elems * sizeof(float);
+		return 128ull * kMiB + talker_kv + cp_kv + dec_scratch;
+	}
 	if (cfg.is_whisper()) {
 		const WhisperConfig &wc = cfg.whisper;
 		const uint64_t cross_kv = 2ull * static_cast<uint64_t>(wc.decoder_layers) *
@@ -904,8 +939,9 @@ int inspect_model_footprint_store(const ModelStore &store,
 		/* Gemma 4 token PLE table stays host-mmap and is never uploaded to GPU VRAM. */
 		if (name == "per_layer_token_embd.weight")
 			return;
-		const uint64_t tb = cfg.is_whisper() ? (tv.nelements() * (tv.ndims >= 2u ? 2u : 4u))
-		                                     : tv.total_nbytes();
+		const uint64_t tb = (cfg.is_whisper() || cfg.is_tts())
+		                            ? (tv.nelements() * (tv.ndims >= 2u ? 2u : 4u))
+		                            : tv.total_nbytes();
 		total_bytes += tb;
 		const WeightBundle wb = weight_bundle_from_tensor_view(tv);
 		const QuantCpuOps *ops = find_quant_cpu_ops(wb.format);
@@ -932,6 +968,25 @@ int inspect_model_footprint_store(const ModelStore &store,
 		out.weight_format_label +=
 			std::string(" (ISQ ") + isq_scheme_name(isq_store->scheme()) + ")";
 	}
+	if (cfg.is_tts() && !cfg.tts.speech_tokenizer_dir.empty()) {
+		SafetensorsHfArchive dec_arch;
+		if (dec_arch.open_weights_only(cfg.tts.speech_tokenizer_dir) == 0) {
+			for (const auto &kv : dec_arch.raw_tensors()) {
+				uint64_t elems = 1u;
+				for (uint64_t d : kv.second.shape)
+					elems *= d;
+				total_bytes += elems * sizeof(float);
+			}
+		} else {
+			const std::string dec_path =
+				cfg.tts.speech_tokenizer_dir + "/model.safetensors";
+			struct stat st;
+			std::memset(&st, 0, sizeof(st));
+			if (::stat(dec_path.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+			    st.st_size > 0)
+				total_bytes += static_cast<uint64_t>(st.st_size);
+		}
+	}
 	out.total_weight_bytes  = total_bytes;
 	out.routed_expert_bytes = routed_bytes;
 	out.shared_trunk_bytes  = sat_sub(total_bytes, routed_bytes);
@@ -949,8 +1004,14 @@ int inspect_model_footprint_store(const ModelStore &store,
 		out.n_layers = wc.encoder_layers + wc.decoder_layers;
 		out.max_model_context =
 			wc.max_target_positions > 0u ? wc.max_target_positions : 448u;
+	} else if (cfg.is_tts()) {
+		const Qwen3TtsConfig &tc = cfg.tts;
+		out.n_layers = tc.num_hidden_layers;
+		out.max_model_context =
+			tc.max_position_embeddings > 0u ? tc.max_position_embeddings : 32768u;
 	}
-	for (uint32_t l = 0u; !cfg.is_bidirectional() && !cfg.is_whisper() && l < cfg.n_layers;
+	for (uint32_t l = 0u;
+	     !cfg.is_bidirectional() && !cfg.is_whisper() && !cfg.is_tts() && l < cfg.n_layers;
 	     ++l) {
 		const LayerKind kind = cfg.layer_kind(l);
 		if (cfg.is_inkling2()) {

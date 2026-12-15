@@ -198,6 +198,9 @@ struct EngineOptions {
 	/* Speech-to-text audio upload/decode caps (Whisper) */
 	size_t max_audio_bytes = kDefaultMaxAudioBytes;   /* --max-audio-bytes [1 MiB, 256 MiB] */
 	uint32_t max_audio_seconds = kDefaultMaxAudioSec; /* --max-audio-seconds [1, 28800] */
+	/* Text-to-speech synthesis caps (Qwen3-TTS) */
+	uint32_t max_tts_chars = kDefaultMaxTtsChars;     /* --max-tts-chars [64, 32768] */
+	uint32_t max_tts_seconds = kDefaultMaxTtsSec;     /* --max-tts-seconds [1, 1800] */
 	uint32_t    cache_history_spacing        = 512u;  /* min token gap to keep superseded checkpoints on SSD (0 = keep all) */
 	/* Stage 2b.3b Continuous batching options */
 	uint32_t    max_batch_size     = 1u;    /* 1 = single-request FIFO; 2..kMaxBatchSlots = continuous batching */

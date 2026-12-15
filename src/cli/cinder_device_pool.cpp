@@ -144,7 +144,7 @@ FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp
 			m.role == RouterModelRole::Auto && fp.task != ModelTask::Generation;
 		if (m.role == RouterModelRole::Embed || m.role == RouterModelRole::Rerank)
 			is_aux_role = true;
-		if (m.role == RouterModelRole::Stt)
+		if (m.role == RouterModelRole::Stt || m.role == RouterModelRole::Tts)
 			is_aux_role = true;
 		if (is_aux_role)
 			eff_policy = AutoPolicy::MetalFirst;
@@ -1261,6 +1261,10 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m,
 		add("--max-audio-bytes", std::to_string(*m.max_audio_bytes));
 	if (m.max_audio_seconds)
 		add("--max-audio-seconds", std::to_string(*m.max_audio_seconds));
+	if (m.max_tts_chars)
+		add("--max-tts-chars", std::to_string(*m.max_tts_chars));
+	if (m.max_tts_seconds)
+		add("--max-tts-seconds", std::to_string(*m.max_tts_seconds));
 	if (!m.draft_mode.empty())
 		add("--draft-mode", m.draft_mode);
 	if (m.draft_tokens)

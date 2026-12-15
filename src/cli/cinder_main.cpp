@@ -17,6 +17,7 @@
 #include "cli/cinder_router.h"
 #include "cli/cinder_scope.h"
 #include "cli/cinder_service.h"
+#include "cli/cinder_speak.h"
 #include "cli/cinder_transcribe.h"
 #include "json.h"
 
@@ -45,6 +46,8 @@ void print_usage()
 	            "--url)\n"
 	            "  infer   [MODEL] [flags...]    Run single-shot / parity CLI inference\n"
 	            "  transcribe <FILE> [flags...]  Transcribe or translate audio via Whisper "
+	            "(local or --server)\n"
+	            "  speak   [TEXT] [flags...]     Synthesize speech via Qwen3-TTS "
 	            "(local or --server)\n"
 	            "  bench   <MODEL|--url U> ...   Benchmark prefill/decode throughput across "
 	            "modes & lengths\n"
@@ -338,6 +341,8 @@ int main(int argc, char **argv)
 		return cmd_engine_passthrough(paths, "cinder-infer", sub_args);
 	if (cmd == "transcribe")
 		return cmd_transcribe(paths, sub_args);
+	if (cmd == "speak")
+		return cmd_speak(paths, sub_args);
 	if (cmd == "bench")
 		return cmd_bench(paths, sub_args);
 	if (cmd == "launch")

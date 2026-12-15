@@ -237,6 +237,15 @@ int audio_encode_bytes(const float *pcm, size_t n_samples, uint32_t sample_rate,
 			file_type = kAudioFileFLACType;
 			out_asbd.mFormatID = kAudioFormatFLAC;
 			out_asbd.mFormatFlags = kAppleLosslessFormatFlag_16BitSourceData;
+			/* macOS AudioToolbox defaults FLAC to 4608-sample blocks and drops audio
+			 * if total frames < mFramesPerPacket; pick a smaller standard block size
+			 * for short utterances (>= 192 samples / 8 ms @ 24 kHz). */
+			if (n_samples < 576u)
+				out_asbd.mFramesPerPacket = 192u;
+			else if (n_samples < 1152u)
+				out_asbd.mFramesPerPacket = 576u;
+			else if (n_samples < 4608u)
+				out_asbd.mFramesPerPacket = 1152u;
 		} else {
 			file_type = kAudioFileM4AType;
 			out_asbd.mFormatID = kAudioFormatMPEG4AAC;

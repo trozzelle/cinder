@@ -80,6 +80,7 @@ cinder infer /path/to/qwen3vl-model --video clip.mp4 --video-fps 1.0 --max-video
 | ModernBERT | `modern-bert`, `modernbert` | `modernbert` | Bidirectional global + local SWA, RoPE, GeGLU/SiLU embeddings & cross-encoder reranking |
 | EmbeddingGemma | `gemma-embedding` | `gemma3`, `gemma3_text` (`use_bidirectional_attention`) | Bidirectional 4-norm Gemma 3 backbone, QK-norm, dual-theta RoPE, SentenceTransformers `Dense` projection stacks |
 | Whisper (v1/v2/v3/turbo/distil) | — | `whisper` (HF & `mlx-community`) | Dedicated encoder-decoder speech-to-text (80/128-bin Slaney Mel, CPU / Metal 4 / R9700 HIP 7, `/v1/audio/{transcriptions,translations}`) |
+| Qwen3-TTS (12 Hz 0.6B/1.7B) | — | `qwen3_tts` (HF & `mlx-community`) | Dedicated speech synthesis (28-layer Talker + 5-layer 16-codebook CodePredictor + 12 Hz Speech Tokenizer Decoder, CPU / Metal 4 / R9700 HIP 7, `/v1/audio/speech`) |
 
 Supported checkpoint formats across model families: single/multi-shard GGUF (26 `GgmlType` codecs including `MXFP4` / `NVFP4`), MLX safetensors (Affine 2–8-bit + non-affine `mxfp4`/`nvfp4`/`mxfp8`), HF FP8 (`fp8` / `fbgemm_fp8`), `compressed-tensors` FP8 & NVFP4, native NVFP4 / MXFP4 safetensors, AutoAWQ (`gemm`/`gemv`) & AutoGPTQ/GPTQModel (`gptq`/`gptq_v2`), ExLlamaV3 (`EXL3`), native FITQ v1.0 (`.fitq`), plus load-time in-situ quantization (`--weights`) for unquantized `F32`/`F16`/`BF16` checkpoints.
 
@@ -143,6 +144,42 @@ cinder transcribe lecture.wav --model mlx-community/whisper-large-v3-turbo --tra
 ```
 
 Key flags: `--model <path|ref>`, `--server <url>`, `--api-key <key>` (or `$CINDER_API_KEY`), `--language <code>`, `--translate`, `--prompt <text>`, `--format <text|json|verbose_json|srt|vtt>`, `--temperature <0.0..1.0>`, `--stream` (`--server` mode with `--format text`), `--output <path>`, `--mode <auto|single-metal|single-hip|single-cpu>`, `--max-audio-bytes <N>`, `--max-audio-seconds <N>`, and `--no-pull`.
+
+## Text-to-Speech Synthesis (`speak`)
+
+`cinder speak [text]` synthesizes speech from text (positional argument or `--input-file <path|->`) either directly against a local Qwen3-TTS checkpoint (`--model`, delegating to `cinder-infer --tts`) or via `POST /v1/audio/speech` on a running `cinder serve` / `--router` instance (`--server`):
+
+```sh
+# Remote synthesis via cinder serve or --router (WAV, FLAC, or AAC)
+cinder speak "Thunderbolt 5 delivers 80 gigabits per second." \
+  --server http://127.0.0.1:18080 --model qwen3-tts --voice alloy --format flac -o tb5.flac
+cinder speak "Saved as AAC audio." \
+  --server http://127.0.0.1:18080 --model qwen3-tts --voice nova --format aac -o note.m4a
+
+# Remote chunked streaming PCM piped to stdout (24 kHz mono S16LE)
+cinder speak "Streaming low-latency speech." \
+  --server http://127.0.0.1:18080 --model qwen3-tts --voice vivian --format pcm --stream --stdout \
+  > speech.pcm
+
+# Local Metal 4 synthesis with CustomVoice style instructions
+cinder speak "Welcome to Cinder." \
+  --model Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice \
+  --voice ryan --instructions "Warm, energetic studio announcer." \
+  --language en --mode single-metal -o welcome.wav
+
+# Local Metal 4 VoiceDesign synthesis from a persona prompt
+cinder speak --input-file script.txt \
+  --model Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign \
+  --instructions "Calm, deep documentary narrator with crisp diction." \
+  --language en --speed 0.95 --mode single-metal -o narration.wav
+
+# Direct cinder-infer invocation
+cinder-infer --model /path/to/Qwen3-TTS-12Hz-0.6B-CustomVoice --mode single-metal \
+  --tts "Hello from cinder-infer." --voice alloy --tts-format wav --output out.wav
+```
+
+- **Key flags (`cinder speak`):** `--server <url>`, `--model <path|ref>`, `--voice <name>` (default `alloy`; accepts native `CustomVoice` speakers or OpenAI voice aliases), `--instructions <text>`, `--language <lang>` (default `auto`), `--format <wav|pcm|flac|aac>` (default `wav`), `--speed <0.25..4.0>` (default `1.0`), `--stream` (`--server` mode with `wav` or `pcm`), `--seed <u64>`, `-o` / `--output <path>`, `--stdout` (required when writing raw audio to a terminal), `--input-file <path|->`, `--mode <auto|single-metal|single-hip|single-cpu>`, `--api-key <key>` (or `$CINDER_API_KEY`), `--max-tts-chars <N>` (`64..32768`, default `4096`), `--max-tts-seconds <N>` (`1..1800`, default `300`), and `--no-pull`.
+- **Direct `cinder-infer` flags:** `--tts <text>` (or `--tts-file <path|->`), `--model <path>`, `--voice <name>`, `--instructions <text>`, `--language <lang>`, `--tts-format <wav|pcm|flac|aac>`, `--speed <float>`, `--output <path>`, `--stdout`, `--seed <u64>`, `--mode <auto|single-metal|single-hip|single-cpu>`, `--max-tts-chars <N>`, and `--max-tts-seconds <N>`.
 
 ## Benchmarking (`bench`)
 

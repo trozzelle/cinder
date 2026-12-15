@@ -946,6 +946,14 @@ public:
 	}
 
 	bool done() const { return state_ == State::Done || state_ == State::Error; }
+	bool finished_cleanly() const
+	{
+		return state_ == State::Done;
+	}
+	bool failed() const
+	{
+		return state_ == State::Error;
+	}
 
 private:
 	State       state_     = State::SizeLine;
@@ -979,11 +987,11 @@ bool is_forwarded_inference_path(std::string_view path)
 {
 	return path == "/v1/chat/completions" || path == "/v1/completions" ||
 	       path == "/v1/embeddings" || path == "/v1/rerank" || path == "/rerank" ||
-	       is_audio_multipart_path(path) || path == "/v1/messages" ||
-	       path == "/v1/messages/count_tokens" || path == "/v1/responses" ||
-	       path == "/tokenize" || path == "/detokenize" || path == "/api/chat" ||
-	       path == "/api/generate" || path == "/api/embed" || path == "/api/embeddings" ||
-	       path == "/api/show";
+	       is_audio_multipart_path(path) || path == "/v1/audio/speech" ||
+	       path == "/v1/messages" || path == "/v1/messages/count_tokens" ||
+	       path == "/v1/responses" || path == "/tokenize" || path == "/detokenize" ||
+	       path == "/api/chat" || path == "/api/generate" || path == "/api/embed" ||
+	       path == "/api/embeddings" || path == "/api/show";
 }
 
 bool is_profile_overlay_path(std::string_view path)
@@ -2413,12 +2421,32 @@ void CinderRouterServer::handle_connection(int client_fd)
 		return;
 	}
 	if ((req.path == "/v1/embeddings" || req.path == "/v1/rerank" || req.path == "/rerank" ||
-	     req.path == "/api/embed" || req.path == "/api/embeddings") &&
+	     req.path == "/api/embed" || req.path == "/api/embeddings" ||
+	     req.path == "/v1/audio/speech") &&
 	    (!selected_lora.empty() || req_json.find("lora") != nullptr ||
 	     req_json.find("adapters") != nullptr)) {
 		send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
 		                    "unsupported_lora_selection", "invalid_request_error",
 		                    "per-request LoRA selection is not supported on " + req.path,
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+	if (req.path == "/v1/audio/speech" && m_ptr->role != RouterModelRole::Auto &&
+	    m_ptr->role != RouterModelRole::Tts) {
+		send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
+		                    "invalid_model_role", "invalid_request_error",
+		                    "model '" + m_ptr->id + "' has role '" +
+		                            router_role_name(m_ptr->role) +
+		                            "' and does not serve /v1/audio/speech",
+		                    cors.allow_origin, cors.vary);
+		return;
+	}
+	if (req.path != "/v1/audio/speech" && req.path != "/api/show" && req.path != "/tokenize" &&
+	    req.path != "/detokenize" && m_ptr->role == RouterModelRole::Tts) {
+		send_error_envelope(client_fd, 400, err_env, "invalid_request_error",
+		                    "invalid_model_role", "invalid_request_error",
+		                    "model '" + m_ptr->id +
+		                            "' has role 'tts' and only serves /v1/audio/speech",
 		                    cors.allow_origin, cors.vary);
 		return;
 	}
@@ -2727,9 +2755,10 @@ void CinderRouterServer::handle_connection(int client_fd)
 	const bool is_sse        = ct_low.find("text/event-stream") != std::string::npos;
 	const bool is_ndjson = ct_low.find("application/x-ndjson") != std::string::npos;
 	const bool is_json       = ct_low.find("application/json") != std::string::npos;
+	const bool is_audio = ct_low.rfind("audio/", 0u) == 0u;
 
-	/* Path A: Streaming SSE / NDJSON relay */
-	if (is_sse || is_ndjson) {
+	/* Path A: Streaming SSE / NDJSON / chunked audio relay */
+	if (is_sse || is_ndjson || (is_audio && (up_chunked || !up_content_len.has_value()))) {
 		std::ostringstream resp_hdr;
 		resp_hdr << "HTTP/1.1 " << up_status << " " << http_status_text(up_status) << "\r\n";
 		for (const auto &kv : up_headers) {
@@ -2747,6 +2776,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 			return;
 		}
 
+		const bool rewrite_lines = need_model_rewrite && (is_sse || is_ndjson);
 		auto rewrite_stream_line = [&](std::string_view one_line) -> std::string {
 			return is_sse ? rewrite_sse_line_model(one_line, requested_model)
 			              : rewrite_ndjson_line_model(one_line, requested_model);
@@ -2757,7 +2787,7 @@ void CinderRouterServer::handle_connection(int client_fd)
 		auto emit_payload = [&](std::string_view decoded) -> bool {
 			if (decoded.empty())
 				return true;
-			if (!need_model_rewrite)
+			if (!rewrite_lines)
 				return send_chunk(client_fd, decoded);
 			stream_pending.append(decoded.data(), decoded.size());
 			std::string out_chunk;
@@ -2780,12 +2810,15 @@ void CinderRouterServer::handle_connection(int client_fd)
 				return emit_payload(raw_bytes);
 			std::string decoded;
 			decoder.feed(raw_bytes, decoded);
+			if (decoder.failed())
+				return false;
 			return emit_payload(decoded);
 		};
 
 		bool ok = process_bytes(initial_body);
 		while (ok && !(up_chunked && decoder.done())) {
-			pollfd pfds[2]{};
+			struct pollfd pfds[2];
+			std::memset(pfds, 0, sizeof(pfds));
 			pfds[0].fd     = upstream_fd;
 			pfds[0].events = POLLIN;
 			pfds[1].fd     = client_fd;
@@ -2814,9 +2847,70 @@ void CinderRouterServer::handle_connection(int client_fd)
 		}
 		if (ok && !stream_pending.empty())
 			ok = send_chunk(client_fd, rewrite_stream_line(stream_pending));
-		if (ok)
+		if (ok && (!up_chunked || decoder.finished_cleanly()))
 			(void)send_all(client_fd, "0\r\n\r\n", 5u);
 
+		unregister_upstream_fd(upstream_fd);
+		::close(upstream_fd);
+		return;
+	}
+
+	/* Path A2: Fixed-Content-Length binary audio relay (stream without buffering) */
+	if (is_audio && !up_chunked && up_content_len.has_value()) {
+		const size_t total_len = *up_content_len;
+		std::ostringstream resp_hdr;
+		resp_hdr << "HTTP/1.1 " << up_status << " " << http_status_text(up_status)
+			 << "\r\n";
+		for (const auto &kv : up_headers) {
+			if (lower_ascii(kv.first) == "content-length")
+				continue;
+			resp_hdr << kv.first << ": " << kv.second << "\r\n";
+		}
+		resp_hdr << "Content-Length: " << total_len << "\r\n";
+		append_cors_headers(resp_hdr, cors.allow_origin, cors.vary);
+		resp_hdr << "Connection: close\r\n\r\n";
+		const std::string hdr_str = resp_hdr.str();
+		bool ok = send_all(client_fd, hdr_str.data(), hdr_str.size());
+		size_t sent_bytes = 0u;
+		if (ok && !initial_body.empty()) {
+			const size_t take = std::min(initial_body.size(), total_len);
+			if (take > 0u)
+				ok = send_all(client_fd, initial_body.data(), take);
+			sent_bytes += take;
+		}
+		while (ok && sent_bytes < total_len) {
+			struct pollfd pfds[2];
+			std::memset(pfds, 0, sizeof(pfds));
+			pfds[0].fd = upstream_fd;
+			pfds[0].events = POLLIN;
+			pfds[1].fd = client_fd;
+			pfds[1].events = POLLIN | POLLHUP | POLLERR;
+
+			int pr = ::poll(pfds, 2, 250);
+			if (pr < 0) {
+				if (errno == EINTR)
+					continue;
+				break;
+			}
+			if (pr == 0)
+				continue;
+			if (client_disconnected(client_fd, pfds[1].revents)) {
+				ok = false;
+				break;
+			}
+			if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+				ssize_t n = ::recv(upstream_fd, buf, sizeof(buf), 0);
+				if (n < 0 && errno == EINTR)
+					continue;
+				if (n <= 0)
+					break;
+				const size_t take =
+					std::min(static_cast<size_t>(n), total_len - sent_bytes);
+				if (take > 0u)
+					ok = send_all(client_fd, buf, take);
+				sent_bytes += take;
+			}
+		}
 		unregister_upstream_fd(upstream_fd);
 		::close(upstream_fd);
 		return;
