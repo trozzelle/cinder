@@ -285,7 +285,9 @@ inline void flash_attn_mpp_core(device const float                     *q,
 	uint s_blk_end   = n_blk;
 	if constexpr (IS_SPLITK) {
 		const uint total_blks     = (n_blk > b_first) ? (n_blk - b_first) : 0u;
-		const uint blks_per_split = (total_blks + p.n_splits - 1u) / p.n_splits;
+		const uint raw_bps        = (total_blks + p.n_splits - 1u) / p.n_splits;
+		/* Align interior split boundaries to FA4_BC (2 KV blocks) to avoid wasted half-tiles. */
+		const uint blks_per_split = (raw_bps + 1u) & ~1u;
 		s_blk_start               = b_first + tgid.z * blks_per_split;
 		s_blk_end                 = min(n_blk, s_blk_start + blks_per_split);
 		if (s_blk_start >= s_blk_end) {

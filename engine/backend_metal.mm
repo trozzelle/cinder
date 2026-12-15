@@ -4145,7 +4145,8 @@ private:
 		return kTable;
 	}
 
-	id<MTLComputePipelineState> make_pso_from(id<MTLLibrary> lib, const char *fn_name, bool quiet = false)
+	id<MTLComputePipelineState> make_pso_from(id<MTLLibrary> lib, const char *fn_name,
+	                                          bool quiet = false)
 	{
 		if (lib == nil)
 			return nil;
@@ -4153,7 +4154,9 @@ private:
 		id<MTLFunction> fn = [lib newFunctionWithName:name];
 		if (fn == nil) {
 			if (!quiet)
-				std::fprintf(stderr, "MetalBackend: kernel function '%s' not found\n", fn_name);
+				std::fprintf(stderr,
+				             "MetalBackend: kernel function '%s' not found\n",
+				             fn_name);
 			return nil;
 		}
 		NSError *err = nil;
@@ -4176,14 +4179,22 @@ private:
 	static const std::vector<PsoSpec> &metal4_flash_pso_table()
 	{
 		static const std::vector<PsoSpec> kTable = {
-			{"gqa_attention_paged_flash_mpp_d64", &MetalBackend::pso_gqa_paged_flash_mpp_d64_},
-			{"gqa_attention_paged_flash_mpp_d128", &MetalBackend::pso_gqa_paged_flash_mpp_d128_},
-			{"gqa_attention_paged_flash_mpp_d256", &MetalBackend::pso_gqa_paged_flash_mpp_d256_},
-			{"gqa_attention_paged_flash_mpp_br64_d64", &MetalBackend::pso_gqa_paged_flash_mpp_br64_d64_},
-			{"gqa_attention_paged_flash_mpp_br64_d128", &MetalBackend::pso_gqa_paged_flash_mpp_br64_d128_},
-			{"gqa_attention_paged_flash_mpp_splitk_d64", &MetalBackend::pso_gqa_paged_flash_mpp_splitk_d64_},
-			{"gqa_attention_paged_flash_mpp_splitk_d128", &MetalBackend::pso_gqa_paged_flash_mpp_splitk_d128_},
-			{"gqa_attention_paged_flash_mpp_splitk_d256", &MetalBackend::pso_gqa_paged_flash_mpp_splitk_d256_},
+			{"gqa_attention_paged_flash_mpp_d64",
+		         &MetalBackend::pso_gqa_paged_flash_mpp_d64_},
+			{"gqa_attention_paged_flash_mpp_d128",
+		         &MetalBackend::pso_gqa_paged_flash_mpp_d128_},
+			{"gqa_attention_paged_flash_mpp_d256",
+		         &MetalBackend::pso_gqa_paged_flash_mpp_d256_},
+			{"gqa_attention_paged_flash_mpp_br64_d64",
+		         &MetalBackend::pso_gqa_paged_flash_mpp_br64_d64_},
+			{"gqa_attention_paged_flash_mpp_br64_d128",
+		         &MetalBackend::pso_gqa_paged_flash_mpp_br64_d128_},
+			{"gqa_attention_paged_flash_mpp_splitk_d64",
+		         &MetalBackend::pso_gqa_paged_flash_mpp_splitk_d64_},
+			{"gqa_attention_paged_flash_mpp_splitk_d128",
+		         &MetalBackend::pso_gqa_paged_flash_mpp_splitk_d128_},
+			{"gqa_attention_paged_flash_mpp_splitk_d256",
+		         &MetalBackend::pso_gqa_paged_flash_mpp_splitk_d256_},
 		};
 		return kTable;
 	}
@@ -4201,7 +4212,8 @@ private:
 		if (metal4_library_ == nil)
 			return false;
 		for (const auto &spec : metal4_flash_pso_table()) {
-			id<MTLComputePipelineState> pso = make_pso_from(metal4_library_, spec.name, true);
+			id<MTLComputePipelineState> pso =
+				make_pso_from(metal4_library_, spec.name, true);
 			if (pso == nil) {
 				release_metal4_flash_pipelines();
 				return false;
@@ -5260,6 +5272,7 @@ private:
 		release_buf(flash_splitk_o_buf_);
 		release_buf(flash_splitk_ml_buf_);
 		flash_splitk_cap_item_splits_ = 0u;
+		flash_splitk_head_dim_ = 0u;
 		release_buf(gemma4_ple_inp_buf_);
 		release_buf(gemma4_ple_cur_buf_);
 		release_buf(gemma4_ple_gate_buf_);
@@ -5746,6 +5759,9 @@ private:
 			if (lw.head_dim == 64u || lw.head_dim == 128u || lw.head_dim == 256u)
 				best = std::max(best, lw.head_dim);
 		}
+		if (mtp_.loaded && (mtp_.layer.head_dim == 64u || mtp_.layer.head_dim == 128u ||
+		                    mtp_.layer.head_dim == 256u))
+			best = std::max(best, mtp_.layer.head_dim);
 		return best;
 	}
 
@@ -5762,14 +5778,16 @@ private:
 			const uint64_t base_wg = static_cast<uint64_t>(cfg_.n_heads) * q_tiles;
 			if (base_wg >= kMetalTargetWg)
 				return 0u;
-			const uint32_t want = static_cast<uint32_t>((kMetalTargetWg + base_wg - 1ull) / base_wg);
+			const uint32_t want =
+				static_cast<uint32_t>((kMetalTargetWg + base_wg - 1ull) / base_wg);
 			const uint32_t cap_splits = flash_splitk_max_splits_for_bytes(
 				kMaxFlashSplitKBytes, n, cfg_.n_heads, fsk_hd, kMaxSplitK);
 			const uint32_t splits = std::min(want, cap_splits);
 			if (splits < 2u)
 				return 0u;
 			uint64_t prod = 0u;
-			if (__builtin_mul_overflow(static_cast<uint64_t>(n), static_cast<uint64_t>(splits), &prod) ||
+			if (__builtin_mul_overflow(static_cast<uint64_t>(n),
+			                           static_cast<uint64_t>(splits), &prod) ||
 			    prod > std::numeric_limits<uint32_t>::max())
 				return 0u;
 			return static_cast<uint32_t>(prod);
@@ -5787,6 +5805,7 @@ private:
 	{
 		const uint32_t cap_preview = std::max<uint32_t>(128u, n_tokens);
 		const uint32_t need_fsk = flash_splitk_wanted_item_splits(cap_preview);
+		const uint32_t need_fsk_hd = (need_fsk > 0u) ? flash_splitk_head_dim() : 0u;
 		const size_t qsa_kpool = (min_qsa_kpool_ > 0u) ? min_qsa_kpool_ : cfg_.indexer_kpool;
 		const size_t need_qsa_blk = (has_any_qsa_ && qsa_kpool > 0u)
 					    ? std::max<size_t>(1u, std::max<size_t>(max_seq_len_, cfg_.max_seq_len) / qsa_kpool)
@@ -5808,7 +5827,8 @@ private:
 		    (!dn_chunk_scratch_wanted() || dn_q_norm_buf_ != nil) &&
 		    (!has_gemma4_ple_ || experts_only_ || gemma4_ple_cur_buf_ != nil) &&
 		    (!cfg_.moe_parallel_dense || experts_only_ || ffn_parallel_buf_ != nil) &&
-		    (need_fsk == 0u || flash_splitk_cap_item_splits_ >= need_fsk)) {
+		    (need_fsk == 0u || (flash_splitk_cap_item_splits_ >= need_fsk &&
+		                        flash_splitk_head_dim_ >= need_fsk_hd))) {
 			if (!active_lora_by_key_.empty())
 				return ensure_lora_tmp_buf(n_tokens);
 			return 0;
@@ -6111,10 +6131,10 @@ private:
 					goto oom;
 			}
 
-			if (need_fsk > 0u) {
-				const size_t fsk_hd = static_cast<size_t>(flash_splitk_head_dim());
-				const size_t fsk_head_slots =
-					static_cast<size_t>(need_fsk) * static_cast<size_t>(cfg_.n_heads);
+			if (need_fsk > 0u && need_fsk_hd > 0u) {
+				const size_t fsk_hd = static_cast<size_t>(need_fsk_hd);
+				const size_t fsk_head_slots = static_cast<size_t>(need_fsk) *
+				                              static_cast<size_t>(cfg_.n_heads);
 				const size_t fsk_o_bytes = fsk_head_slots * fsk_hd * sizeof(float);
 				const size_t fsk_ml_bytes = fsk_head_slots * 2u * sizeof(float);
 				flash_splitk_o_buf_ = alloc_zero_buf(fsk_o_bytes);
@@ -6122,6 +6142,7 @@ private:
 				if (!flash_splitk_o_buf_ || !flash_splitk_ml_buf_)
 					goto oom;
 				flash_splitk_cap_item_splits_ = need_fsk;
+				flash_splitk_head_dim_ = need_fsk_hd;
 			}
 
 			if (mtp_.loaded) {
@@ -8024,36 +8045,51 @@ private:
 		/* Tiled paged FlashAttention (Metal 4 MPP on Apple10 or Metal 3.1 MMA) for single-sequence
 		 * prefill. Static threadgroup memory only: no setThreadgroupMemoryLength. */
 		if (matmul_path_ != MatmulPath::Scalar && flash_attn_prefill_eligible(n_items, hd, batched)) {
-			const bool use_mpp = has_metal4_flash_attn_ &&
-					     (matmul_path_ == MatmulPath::Mpp || matmul_path_ == MatmulPath::Auto);
+			const bool use_mpp =
+				has_metal4_flash_attn_ && (matmul_path_ == MatmulPath::Mpp ||
+			                                   matmul_path_ == MatmulPath::Auto);
 			if (use_mpp) {
 				id<MTLBuffer> sk_o = nil;
 				id<MTLBuffer> sk_ml = nil;
-				uint32_t sk_cap_item_splits = 0u;
-				const uint32_t decode_cap =
+				uint64_t sk_cap_item_splits = 0u;
+				const uint64_t decode_cap =
 					(splitk_o_buf_ != nil && splitk_ml_buf_ != nil)
-						? (splitk_cap_items_ * kMaxSplitK)
-						: 0u;
-				if (flash_splitk_o_buf_ != nil && flash_splitk_ml_buf_ != nil &&
-				    flash_splitk_cap_item_splits_ >= decode_cap) {
+						? (static_cast<uint64_t>(splitk_cap_items_) *
+				                   static_cast<uint64_t>(kMaxSplitK))
+						: 0ull;
+				const uint64_t flash_cap =
+					(flash_splitk_o_buf_ != nil &&
+				         flash_splitk_ml_buf_ != nil &&
+				         flash_splitk_head_dim_ >= hd)
+						? static_cast<uint64_t>(
+							  flash_splitk_cap_item_splits_)
+						: 0ull;
+				if (flash_cap > 0ull && flash_cap >= decode_cap) {
 					sk_o = flash_splitk_o_buf_;
 					sk_ml = flash_splitk_ml_buf_;
-					sk_cap_item_splits = flash_splitk_cap_item_splits_;
-				} else if (decode_cap > 0u) {
+					sk_cap_item_splits = flash_cap;
+				} else if (decode_cap > 0ull) {
 					sk_o = splitk_o_buf_;
 					sk_ml = splitk_ml_buf_;
 					sk_cap_item_splits = decode_cap;
 				}
 				const uint32_t max_splits_by_buf =
-					(sk_o != nil && sk_ml != nil) ? (sk_cap_item_splits / n_items) : 0u;
+					(sk_o != nil && sk_ml != nil && n_items > 0u)
+						? static_cast<uint32_t>(std::min<uint64_t>(
+							  sk_cap_item_splits /
+								  static_cast<uint64_t>(n_items),
+							  static_cast<uint64_t>(kMaxSplitK)))
+						: 0u;
 				const uint32_t flash_splits = choose_flash_split_k(
-					eff_seq, nh, n_items, 32u, kMetalTargetWg, max_splits_by_buf, kMaxSplitK);
+					eff_seq, nh, n_items, 32u, kMetalTargetWg,
+					max_splits_by_buf, kMaxSplitK);
 				if (flash_splits >= 2u) {
 					ap.n_splits = flash_splits;
 					id<MTLComputePipelineState> splitk_pso =
-						(hd == 64u) ? pso_gqa_paged_flash_mpp_splitk_d64_ :
-						(hd == 128u) ? pso_gqa_paged_flash_mpp_splitk_d128_ :
-							       pso_gqa_paged_flash_mpp_splitk_d256_;
+						(hd == 64u) ? pso_gqa_paged_flash_mpp_splitk_d64_
+						: (hd == 128u)
+							? pso_gqa_paged_flash_mpp_splitk_d128_
+							: pso_gqa_paged_flash_mpp_splitk_d256_;
 					[enc setComputePipelineState:splitk_pso];
 					[enc setBuffer:q_active offset:q_off atIndex:0];
 					[enc setBuffer:st.k_pool offset:0 atIndex:1];
@@ -8062,51 +8098,58 @@ private:
 					[enc setBuffer:sk_o offset:0 atIndex:4];
 					[enc setBuffer:sk_ml offset:0 atIndex:5];
 					[enc setBytes:&ap length:sizeof(ap) atIndex:6];
-					[enc dispatchThreadgroups:MTLSizeMake(nh, (n_items + 31u) / 32u, flash_splits)
-					    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+					[enc dispatchThreadgroups:MTLSizeMake(nh,
+					                                      (n_items + 31u) / 32u,
+					                                      flash_splits)
+						threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 
 					AttnSplitKReduceParams rp{};
-					rp.n_items         = n_items;
-					rp.n_heads         = nh;
-					rp.head_dim        = hd;
-					rp.n_splits        = flash_splits;
+					rp.n_items = n_items;
+					rp.n_heads = nh;
+					rp.head_dim = hd;
+					rp.n_splits = flash_splits;
 					rp.has_output_gate = lw.has_output_gate ? 1u : 0u;
-					rp.kv_type_v       = static_cast<uint32_t>(state_coord_.kv_type_v());
-					rp.has_attn_sinks  = (lw.attn_sinks != nil) ? 1u : 0u;
+					rp.kv_type_v =
+						static_cast<uint32_t>(state_coord_.kv_type_v());
+					rp.has_attn_sinks = (lw.attn_sinks != nil) ? 1u : 0u;
 
 					[enc setComputePipelineState:pso_gqa_splitk_reduce_];
 					[enc setBuffer:sk_o offset:0 atIndex:0];
 					[enc setBuffer:sk_ml offset:0 atIndex:1];
 					[enc setBuffer:(lw.has_output_gate ? gate_buf_ : dummy_buf_)
-						offset:(lw.has_output_gate ? q_off : 0u) atIndex:2];
+						offset:(lw.has_output_gate ? q_off : 0u)atIndex:2];
 					[enc setBuffer:attn_out_buf_ offset:q_off atIndex:3];
 					[enc setBytes:&rp length:sizeof(rp) atIndex:4];
 					[enc setBuffer:sinks_buf offset:0 atIndex:5];
 					[enc dispatchThreadgroups:MTLSizeMake(nh, n_items, 1u)
-					    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+						threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 					return;
 				}
 
 				const bool use_br64 = flash_attn_mpp_use_br64(hd, nh, n_items);
 				const uint32_t tile_br = use_br64 ? 64u : 32u;
 				id<MTLComputePipelineState> flash_pso =
-					use_br64 ? ((hd == 64u) ? pso_gqa_paged_flash_mpp_br64_d64_
-								: pso_gqa_paged_flash_mpp_br64_d128_)
-						 : ((hd == 64u) ? pso_gqa_paged_flash_mpp_d64_ :
-						    (hd == 128u) ? pso_gqa_paged_flash_mpp_d128_ :
-								   pso_gqa_paged_flash_mpp_d256_);
+					use_br64
+						? ((hd == 64u) ? pso_gqa_paged_flash_mpp_br64_d64_
+				                               : pso_gqa_paged_flash_mpp_br64_d128_)
+						: ((hd == 64u)    ? pso_gqa_paged_flash_mpp_d64_
+				                   : (hd == 128u) ? pso_gqa_paged_flash_mpp_d128_
+				                                  : pso_gqa_paged_flash_mpp_d256_);
 				[enc setComputePipelineState:flash_pso];
 				[enc setBuffer:q_active offset:q_off atIndex:0];
 				[enc setBuffer:st.k_pool offset:0 atIndex:1];
 				[enc setBuffer:st.v_pool offset:0 atIndex:2];
 				[enc setBuffer:(lw.has_output_gate ? gate_buf_ : dummy_buf_)
-					offset:(lw.has_output_gate ? q_off : 0u) atIndex:3];
+					offset:(lw.has_output_gate ? q_off : 0u)atIndex:3];
 				[enc setBuffer:attn_out_buf_ offset:q_off atIndex:4];
 				[enc setBuffer:bt_buf() offset:0 atIndex:5];
 				[enc setBytes:&ap length:sizeof(ap) atIndex:6];
 				[enc setBuffer:sinks_buf offset:0 atIndex:7];
-				[enc dispatchThreadgroups:MTLSizeMake(nh, (n_items + tile_br - 1u) / tile_br, 1u)
-				    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+				[enc dispatchThreadgroups:MTLSizeMake(nh,
+				                                      (n_items + tile_br - 1u) /
+				                                              tile_br,
+				                                      1u)
+					threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 				return;
 			}
 
@@ -11739,15 +11782,15 @@ private:
 	id<MTLComputePipelineState> pso_gqa_paged_flash_d128_ = nil;
 	id<MTLComputePipelineState> pso_gqa_paged_flash_d256_ = nil;
 	/* Metal 4 MPP companion FlashAttention pipelines (single-pass + 2-pass Split-K) */
-	id<MTLComputePipelineState> pso_gqa_paged_flash_mpp_d64_        = nil;
-	id<MTLComputePipelineState> pso_gqa_paged_flash_mpp_d128_       = nil;
-	id<MTLComputePipelineState> pso_gqa_paged_flash_mpp_d256_       = nil;
-	id<MTLComputePipelineState> pso_gqa_paged_flash_mpp_br64_d64_   = nil;
-	id<MTLComputePipelineState> pso_gqa_paged_flash_mpp_br64_d128_  = nil;
+	id<MTLComputePipelineState> pso_gqa_paged_flash_mpp_d64_ = nil;
+	id<MTLComputePipelineState> pso_gqa_paged_flash_mpp_d128_ = nil;
+	id<MTLComputePipelineState> pso_gqa_paged_flash_mpp_d256_ = nil;
+	id<MTLComputePipelineState> pso_gqa_paged_flash_mpp_br64_d64_ = nil;
+	id<MTLComputePipelineState> pso_gqa_paged_flash_mpp_br64_d128_ = nil;
 	id<MTLComputePipelineState> pso_gqa_paged_flash_mpp_splitk_d64_ = nil;
 	id<MTLComputePipelineState> pso_gqa_paged_flash_mpp_splitk_d128_ = nil;
 	id<MTLComputePipelineState> pso_gqa_paged_flash_mpp_splitk_d256_ = nil;
-	bool                        has_metal4_flash_attn_              = false;
+	bool has_metal4_flash_attn_ = false;
 	id<MTLComputePipelineState> pso_dn_chunk_wy_prep_        = nil;
 	id<MTLComputePipelineState> pso_dn_chunk_state_out_k64_  = nil;
 	id<MTLComputePipelineState> pso_dn_chunk_state_out_k128_ = nil;
@@ -11822,9 +11865,10 @@ private:
 	id<MTLBuffer> splitk_o_buf_     = nil;
 	id<MTLBuffer> splitk_ml_buf_    = nil;
 	uint32_t      splitk_cap_items_ = 0u;
-	id<MTLBuffer> flash_splitk_o_buf_           = nil;
-	id<MTLBuffer> flash_splitk_ml_buf_          = nil;
-	uint32_t      flash_splitk_cap_item_splits_ = 0u;
+	id<MTLBuffer> flash_splitk_o_buf_ = nil;
+	id<MTLBuffer> flash_splitk_ml_buf_ = nil;
+	uint32_t flash_splitk_cap_item_splits_ = 0u;
+	uint32_t flash_splitk_head_dim_ = 0u;
 
 	/* Model metadata, slice & feature flags */
 	ModelConfig cfg_;
