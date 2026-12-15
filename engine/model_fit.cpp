@@ -8,6 +8,7 @@
 #include "model_fit.h"
 
 #include "dflash2_model.h"
+#include "eagle3_model.h"
 #include "encoder_model.h"
 #include "json.h"
 #include "inkling2_model.h"
@@ -710,6 +711,23 @@ int describe_spec_drafter(EngineOptions &o, const ModelStore &store, const Model
 			o.draft_tokens = d2_cfg.block_size - 1u;
 		req.spec_draft_sized       = true;
 		req.spec_draft_fixed_bytes = estimate_dflash2_drafter_bytes(d2_cfg, cfg, o, o.dflash2_model_path);
+		return 0;
+	}
+	case DraftMode::Eagle3: {
+		if (o.eagle3_model_path.empty())
+			return 0; /* init refuses the launch */
+		Eagle3Config e3_cfg;
+		std::string e;
+		if (int rc = parse_eagle3_config(o.eagle3_model_path, e3_cfg, &e); rc != 0) {
+			set_fit_err(err, "EAGLE-3 checkpoint '" + o.eagle3_model_path + "': " + e);
+			return rc;
+		}
+		req.spec_draft_sized = true;
+		req.spec_draft_fixed_bytes =
+			estimate_eagle3_drafter_bytes(e3_cfg, cfg, o, o.eagle3_model_path);
+		if (o.context_len == 0u)
+			req.spec_draft_kv_bytes_per_token =
+				estimate_eagle3_kv_bytes_per_token(e3_cfg);
 		return 0;
 	}
 	case DraftMode::Mtp:
@@ -1606,6 +1624,63 @@ uint64_t estimate_dflash2_drafter_bytes(const DFlash2Config &d2_cfg,
 	bytes += chunk * nt * th * 4ull;                             /* tap staging buffer (F32) */
 	bytes += (B > 1u ? (B - 1u) : 1ull) * V * 4ull;              /* draft logits scratch (F32) */
 	bytes += 128ull * (H + 2ull * kvd) * 4ull;                   /* ingest chunk scratch (F32) */
+	return bytes;
+}
+
+uint64_t estimate_eagle3_kv_bytes_per_token(const Eagle3Config &e3_cfg)
+{
+	const uint64_t L = std::max<uint64_t>(e3_cfg.num_hidden_layers, 1ull);
+	const uint64_t kvd = static_cast<uint64_t>(e3_cfg.num_kv_heads) * e3_cfg.head_dim;
+	return L * 2ull * kvd * 4ull;
+}
+
+uint64_t estimate_eagle3_drafter_bytes(const Eagle3Config &e3_cfg, const ModelConfig &target_cfg,
+                                       const EngineOptions &opts, const std::string &eagle3_dir)
+{
+	const uint64_t H = e3_cfg.hidden_size;
+	const uint64_t I = e3_cfg.intermediate_size;
+	const uint64_t L = std::max<uint64_t>(e3_cfg.num_hidden_layers, 1ull);
+	const uint64_t qd = static_cast<uint64_t>(e3_cfg.num_attn_heads) * e3_cfg.head_dim;
+	const uint64_t kvd = static_cast<uint64_t>(e3_cfg.num_kv_heads) * e3_cfg.head_dim;
+	const uint64_t th =
+		(e3_cfg.target_hidden_size != 0u) ? e3_cfg.target_hidden_size : target_cfg.d_model;
+	const std::vector<uint32_t> taps = resolve_eagle3_tap_layers(e3_cfg, target_cfg.n_layers);
+	const uint64_t nt = std::max<uint64_t>(taps.size(), 1ull);
+	const uint64_t V = (e3_cfg.vocab_size != 0u) ? e3_cfg.vocab_size : target_cfg.vocab_size;
+	const uint64_t DV =
+		(e3_cfg.effective_draft_vocab() != 0u) ? e3_cfg.effective_draft_vocab() : V;
+	const uint64_t max_pos =
+		(e3_cfg.max_position_embeddings != 0u) ? e3_cfg.max_position_embeddings : 32768ull;
+	const uint64_t draft_cap = std::max<uint64_t>(opts.draft_tokens, 16ull);
+	/* When context_len == 0 (auto), only reserve the in-flight draft tail here; callers add
+	 * estimate_eagle3_kv_bytes_per_token() to size_context_for_headroom(). */
+	const uint64_t kv_tokens =
+		(opts.context_len != 0u)
+			? std::min<uint64_t>(static_cast<uint64_t>(opts.context_len) + draft_cap,
+	                                     max_pos)
+			: std::min<uint64_t>(draft_cap, max_pos);
+	const uint64_t chunk = std::max<uint64_t>(opts.prefill_chunk, spec_max_verify_rows(opts));
+
+	uint64_t bytes = 0u;
+	bytes += H * (nt * th) * 2ull; /* fc (F16) */
+	/* Layer 0 takes concatenated [embed ; hidden] of width 2 * H; subsequent layers take H. */
+	bytes += (qd * (2ull * H) + 2ull * kvd * (2ull * H) + qd * H + 3ull * I * H) * 2ull;
+	if (L > 1ull)
+		bytes += (L - 1ull) * (qd * H + 2ull * kvd * H + qd * H + 3ull * I * H) * 2ull;
+	bool has_embed = false, has_head = false;
+	eagle3_probe_own_tables(eagle3_dir, has_embed, has_head);
+	if (has_embed)
+		bytes += V * H * 2ull;
+	if (has_head)
+		bytes += DV * H * 2ull;
+	if (DV < V)
+		bytes += DV * 4ull; /* d2t target ID table (int32) */
+	bytes +=
+		kv_tokens * estimate_eagle3_kv_bytes_per_token(e3_cfg); /* EAGLE-3 KV cache (F32) */
+	bytes += chunk * nt * th * 4ull;         /* tap staging buffer (F32) */
+	bytes += (draft_cap + 1ull) * DV * 4ull; /* logits_steps + logits_step */
+	bytes += 128ull * (8ull * H + 2ull * qd + 2ull * kvd + 2ull * I) * 4ull +
+	         2ull * H * 4ull; /* chunk/step scratch + seed_hidden/seed_bak (F32) */
 	return bytes;
 }
 

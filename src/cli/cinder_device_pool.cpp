@@ -9,6 +9,7 @@
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_paths.h"
 #include "dflash2_model.h"
+#include "eagle3_model.h"
 #include "lora.h"
 
 #include <algorithm>
@@ -296,6 +297,111 @@ int inspect_dflash2_drafter(const RouterModelConfig &m, bool require_on_disk, bo
 	return 0;
 }
 
+/* Mirrors engine/model_fit.cpp estimate_eagle3_drafter_bytes() without pulling GPU headers into CLI. */
+uint64_t estimate_router_eagle3_bytes(const Eagle3Config &e3_cfg, const ModelConfig &target_cfg,
+                                      uint32_t context_len, uint32_t draft_tokens,
+                                      uint32_t prefill_chunk, uint32_t max_verify_rows,
+                                      const std::string &eagle3_dir,
+                                      uint64_t &out_kv_bytes_per_token)
+{
+	const uint64_t H = e3_cfg.hidden_size;
+	const uint64_t I = e3_cfg.intermediate_size;
+	const uint64_t L = std::max<uint64_t>(e3_cfg.num_hidden_layers, 1ull);
+	const uint64_t qd = static_cast<uint64_t>(e3_cfg.num_attn_heads) * e3_cfg.head_dim;
+	const uint64_t kvd = static_cast<uint64_t>(e3_cfg.num_kv_heads) * e3_cfg.head_dim;
+	const uint64_t th =
+		(e3_cfg.target_hidden_size != 0u) ? e3_cfg.target_hidden_size : target_cfg.d_model;
+	const std::vector<uint32_t> taps = resolve_eagle3_tap_layers(e3_cfg, target_cfg.n_layers);
+	const uint64_t nt = std::max<uint64_t>(taps.size(), 1ull);
+	const uint64_t V = (e3_cfg.vocab_size != 0u) ? e3_cfg.vocab_size : target_cfg.vocab_size;
+	const uint64_t DV =
+		(e3_cfg.effective_draft_vocab() != 0u) ? e3_cfg.effective_draft_vocab() : V;
+	const uint64_t max_pos =
+		(e3_cfg.max_position_embeddings != 0u) ? e3_cfg.max_position_embeddings : 32768ull;
+	const uint64_t draft_cap = std::max<uint64_t>(draft_tokens, 16ull);
+	const uint64_t kv_per_tok = L * 2ull * kvd * 4ull;
+	const uint64_t kv_tokens =
+		(context_len != 0u)
+			? std::min<uint64_t>(static_cast<uint64_t>(context_len) + draft_cap,
+	                                     max_pos)
+			: std::min<uint64_t>(draft_cap, max_pos);
+	const uint64_t chunk = std::max<uint64_t>(prefill_chunk, max_verify_rows);
+
+	uint64_t bytes = 0u;
+	bytes += H * (nt * th) * 2ull;
+	bytes += (qd * (2ull * H) + 2ull * kvd * (2ull * H) + qd * H + 3ull * I * H) * 2ull;
+	if (L > 1ull)
+		bytes += (L - 1ull) * (qd * H + 2ull * kvd * H + qd * H + 3ull * I * H) * 2ull;
+	bool has_embed = false, has_head = false;
+	eagle3_probe_own_tables(eagle3_dir, has_embed, has_head);
+	if (has_embed)
+		bytes += V * H * 2ull;
+	if (has_head)
+		bytes += DV * H * 2ull;
+	if (DV < V)
+		bytes += DV * 4ull;
+	bytes += kv_tokens * kv_per_tok;
+	bytes += chunk * nt * th * 4ull;
+	bytes += (draft_cap + 1ull) * DV * 4ull;
+	bytes += 128ull * (8ull * H + 2ull * qd + 2ull * kvd + 2ull * I) * 4ull + 2ull * H * 4ull;
+	out_kv_bytes_per_token = (context_len == 0u) ? kv_per_tok : 0u;
+	return bytes;
+}
+
+int inspect_eagle3_drafter(const RouterModelConfig &m, bool require_on_disk, bool &out_sized,
+                           uint64_t &out_bytes, uint64_t &out_kv_bytes_per_token, std::string *err)
+{
+	out_sized = false;
+	out_bytes = 0u;
+	out_kv_bytes_per_token = 0u;
+	if (m.eagle3_model_path.empty())
+		return 0;
+
+	struct stat st = {};
+	if (::stat(m.eagle3_model_path.c_str(), &st) != 0) {
+		if (!require_on_disk)
+			return 0;
+		if (err)
+			*err = "EAGLE-3 checkpoint '" + m.eagle3_model_path +
+			       "': " + std::strerror(errno);
+		return -errno;
+	}
+
+	Eagle3Config e3_cfg;
+	std::string e3_err;
+	const int rc = parse_eagle3_config(m.eagle3_model_path, e3_cfg, &e3_err);
+	if (rc != 0) {
+		if (err)
+			*err = "EAGLE-3 checkpoint '" + m.eagle3_model_path + "': " + e3_err;
+		return rc;
+	}
+
+	ModelConfig target_cfg;
+	if (!m.model_path.empty()) {
+		std::unique_ptr<ModelStore> store;
+		std::string serr;
+		if (open_model_store(m.model_path, store, &serr, ModelStoreOpenMode::Metadata) ==
+		            0 &&
+		    store)
+			(void)store->parse_model_config(target_cfg, &serr);
+	}
+
+	bool unused_ht = false, unused_hd = false, prompt_copy = true;
+	FitGpuChoice unused_tg{}, unused_dg{};
+	uint32_t prefill_chunk = kRouterDefaultPrefillChunk;
+	parse_speculative_extra_args(m.extra_args, unused_ht, unused_tg, unused_hd, unused_dg,
+	                             prefill_chunk, prompt_copy);
+
+	const uint32_t draft_tokens = m.draft_tokens.value_or(4u);
+	const uint32_t max_verify_rows =
+		std::max<uint32_t>(draft_tokens, prompt_copy ? kRouterMaxVerifyWindow : 0u) + 1u;
+	out_sized = true;
+	out_bytes = estimate_router_eagle3_bytes(e3_cfg, target_cfg, m.context_len, draft_tokens,
+	                                         prefill_chunk, max_verify_rows,
+	                                         m.eagle3_model_path, out_kv_bytes_per_token);
+	return 0;
+}
+
 /* The planner input for one model: pinned reservations are locked so placement works around them. */
 FitRequest make_fit_request(const RouterModelConfig &m, const ModelFootprint &fp,
                             AutoPolicy router_policy, uint64_t locked_metal, uint64_t locked_hip,
@@ -483,6 +589,7 @@ struct DevicePoolManager::Slot {
 	uint64_t inspected_pinned_hip = 0u;
 	bool spec_draft_sized = false;
 	uint64_t spec_draft_fixed_bytes = 0u;
+	uint64_t spec_draft_kv_bytes = 0u;
 	bool              footprint_valid  = false;
 	bool              inspecting       = false;
 	uint64_t          footprint_epoch  = 0u; /* bumped when the config makes a cached footprint stale */
@@ -544,7 +651,8 @@ FitRequest DevicePoolManager::make_fit_request_locked(const Slot &slot) const
 	uint64_t pinned_hip   = 0u;
 	pinned_locked(pinned_metal, pinned_hip);
 	return make_fit_request(slot.cfg, slot.footprint, policy_, pinned_metal, pinned_hip,
-	                        slot.spec_draft_sized, slot.spec_draft_fixed_bytes);
+	                        slot.spec_draft_sized, slot.spec_draft_fixed_bytes,
+	                        slot.spec_draft_kv_bytes);
 }
 
 uint32_t DevicePoolManager::idle_ttl_locked(const Slot &slot) const
@@ -623,11 +731,14 @@ void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const Hardw
 			    old.loras != m.loras || old.mmproj_path != m.mmproj_path ||
 			    old.vision_gpu != m.vision_gpu ||
 			    old.dflash2_model_path != m.dflash2_model_path ||
+			    old.eagle3_model_path != m.eagle3_model_path ||
 			    old.draft_mode != m.draft_mode || old.draft_tokens != m.draft_tokens ||
-			    old.extra_args != m.extra_args || m.weights == "auto") {
+			    old.context_len != m.context_len || old.extra_args != m.extra_args ||
+			    m.weights == "auto") {
 				slot->footprint_valid = false;
 				slot->spec_draft_sized = false;
 				slot->spec_draft_fixed_bytes = 0u;
+				slot->spec_draft_kv_bytes = 0u;
 				slot->resolved_weights.clear();
 				slot->inspected_pinned_metal = 0u;
 				slot->inspected_pinned_hip = 0u;
@@ -736,16 +847,25 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 		}
 		bool d2_sized = false;
 		uint64_t d2_bytes = 0u;
+		uint64_t d2_kv_bytes = 0u;
 		if (!m->dflash2_model_path.empty()) {
 			const int drc = inspect_dflash2_drafter(
 				*m, ops_.inspect_model_isq != nullptr, d2_sized, d2_bytes, &ierr);
 			if (drc != 0)
 				return fail(drc, "cannot inspect dflash2 of pinned model '" +
 				                         m->id + "': " + ierr);
+		} else if (!m->eagle3_model_path.empty()) {
+			const int erc =
+				inspect_eagle3_drafter(*m, ops_.inspect_model_isq != nullptr,
+			                               d2_sized, d2_bytes, d2_kv_bytes, &ierr);
+			if (erc != 0)
+				return fail(erc, "cannot inspect eagle3 of pinned model '" + m->id +
+				                         "': " + ierr);
 		}
 
-		const FitRequest req = make_fit_request(*m, fp, cfg.auto_policy, locked_metal,
-		                                        locked_hip, d2_sized, d2_bytes);
+		const FitRequest req =
+			make_fit_request(*m, fp, cfg.auto_policy, locked_metal, locked_hip,
+		                         d2_sized, d2_bytes, d2_kv_bytes);
 		const FitPlan    plan = plan_model_fit(fp, hw, req);
 		if (plan.fits) {
 			locked_metal += plan.metal_bytes;
@@ -755,9 +875,10 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 		}
 
 		/* Would it fit alone? That separates "too big for this machine" from "pins collide". */
-		const FitPlan alone = plan_model_fit(
-			fp, hw,
-			make_fit_request(*m, fp, cfg.auto_policy, 0u, 0u, d2_sized, d2_bytes));
+		const FitPlan alone =
+			plan_model_fit(fp, hw,
+		                       make_fit_request(*m, fp, cfg.auto_policy, 0u, 0u, d2_sized,
+		                                        d2_bytes, d2_kv_bytes));
 		if (!alone.fits) {
 			return fail(-ENOMEM, "pinned model '" + m->id + "' cannot be placed on this hardware: " + alone.reason);
 		}
@@ -878,9 +999,13 @@ int DevicePoolManager::inspect_footprint_locked(std::unique_lock<std::mutex> &lk
 		rc = apply_loras_footprint(m.loras, fp, &ierr);
 	bool d2_sized = false;
 	uint64_t d2_bytes = 0u;
+	uint64_t d2_kv_bytes = 0u;
 	if (rc == 0 && !m.dflash2_model_path.empty()) {
 		rc = inspect_dflash2_drafter(m, ops_.inspect_model_isq != nullptr, d2_sized,
 		                             d2_bytes, &ierr);
+	} else if (rc == 0 && !m.eagle3_model_path.empty()) {
+		rc = inspect_eagle3_drafter(m, ops_.inspect_model_isq != nullptr, d2_sized,
+		                            d2_bytes, d2_kv_bytes, &ierr);
 	}
 	lk.lock();
 	slot.inspecting = false;
@@ -888,6 +1013,7 @@ int DevicePoolManager::inspect_footprint_locked(std::unique_lock<std::mutex> &lk
 		slot.footprint = std::move(fp);
 		slot.spec_draft_sized = d2_sized;
 		slot.spec_draft_fixed_bytes = d2_bytes;
+		slot.spec_draft_kv_bytes = d2_kv_bytes;
 		slot.resolved_weights = std::move(resolved_w);
 		slot.inspected_pinned_metal = pinned_metal;
 		slot.inspected_pinned_hip = pinned_hip;
@@ -1463,6 +1589,8 @@ std::vector<std::string> build_child_serve_args(const RouterModelConfig &m,
 		add("--mtp-model", m.mtp_model_path);
 	if (!m.dflash2_model_path.empty())
 		add("--dflash2-model", m.dflash2_model_path);
+	if (!m.eagle3_model_path.empty())
+		add("--eagle3-model", m.eagle3_model_path);
 	if (!m.mmproj_path.empty())
 		add("--mmproj", m.mmproj_path);
 	if (m.vision_gpu == "disabled")
@@ -1983,14 +2111,20 @@ ChildProcessOps make_posix_child_ops(const InstallPaths &paths,
 		}
 		bool d2_sized = false;
 		uint64_t d2_bytes = 0u;
+		uint64_t d2_kv_bytes = 0u;
 		if (!m.dflash2_model_path.empty()) {
 			rc = inspect_dflash2_drafter(m, true, d2_sized, d2_bytes, err);
 			if (rc != 0)
 				return rc;
+		} else if (!m.eagle3_model_path.empty()) {
+			rc = inspect_eagle3_drafter(m, true, d2_sized, d2_bytes, d2_kv_bytes, err);
+			if (rc != 0)
+				return rc;
 		}
 		if (m.loras.empty()) {
-			const FitRequest req = make_fit_request(m, raw_fp, policy, locked_metal,
-			                                        locked_hip, d2_sized, d2_bytes);
+			const FitRequest req =
+				make_fit_request(m, raw_fp, policy, locked_metal, locked_hip,
+			                         d2_sized, d2_bytes, d2_kv_bytes);
 			IsqScheme resolved = IsqScheme::None;
 			rc = resolve_auto_isq_scheme(*store, cfg, hw, req, isq, resolved, nullptr,
 			                             RecurrentStateFormat::Fp32,
@@ -2028,7 +2162,7 @@ ChildProcessOps make_posix_child_ops(const InstallPaths &paths,
 		append_extras(test_none);
 		if (plan_model_fit(test_none, hw,
 		                   make_fit_request(m, test_none, policy, locked_metal, locked_hip,
-		                                    d2_sized, d2_bytes))
+		                                    d2_sized, d2_bytes, d2_kv_bytes))
 		            .fits) {
 			out_resolved_weights = isq_scheme_name(IsqScheme::None);
 			out = std::move(raw_fp);
@@ -2068,7 +2202,8 @@ ChildProcessOps make_posix_child_ops(const InstallPaths &paths,
 			chosen_fp = std::move(cand_fp);
 			if (plan_model_fit(test_fp, hw,
 			                   make_fit_request(m, test_fp, policy, locked_metal,
-			                                    locked_hip, d2_sized, d2_bytes))
+			                                    locked_hip, d2_sized, d2_bytes,
+			                                    d2_kv_bytes))
 			            .fits)
 				break;
 		}

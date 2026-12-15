@@ -163,7 +163,7 @@ Choose single-GPU or dual-GPU execution with `--mode`:
 | `expert-split` | Metal + R9700 | MoE models with shared trunk on Metal and routed experts on R9700 |
 | `prefill-decode` | Metal + R9700 | Disaggregated prompt prefill and token decode across both GPUs |
 | `prefill-accel` | Metal + R9700 | Partial-layer `[0, K)` prefill acceleration on R9700 with full-model decode on Apple Silicon UMA |
-| `speculative` | Metal + R9700 | Zero-replay drafting with an external drafter or native MTP head |
+| `speculative` | Metal + R9700 / single-GPU | Zero-replay drafting with an external drafter, native MTP head, DFlash2, EAGLE-3, or standalone n-gram |
 | `single-cpu` | CPU | Reference parity checks and headless testing |
 
 ```sh

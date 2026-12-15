@@ -127,7 +127,9 @@ struct RouterModelConfig {
 	std::string                 mtp_model_path;
 	std::string dflash2_model;      /* as written; DFlash2DraftModel directory */
 	std::string dflash2_model_path; /* resolved; empty when unset or pending_pull */
-	std::string draft_mode;         /* "" | "external" | "mtp" | "dflash2" */
+	std::string eagle3_model;       /* as written; EAGLE-3 checkpoint directory */
+	std::string eagle3_model_path;  /* resolved; empty when unset or pending_pull */
+	std::string draft_mode;         /* "" | "external" | "mtp" | "dflash2" | "eagle3" */
 	std::optional<uint32_t>     draft_tokens;
 	std::string weights; /* "" | none | auto | q8_0 | fp8 | q4_0 | mlx8 | mlx4 | mxfp4 */
 	std::string                 matmul_path;      /* "" | auto | scalar | wmma | mpp */

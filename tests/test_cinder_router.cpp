@@ -2088,7 +2088,7 @@ bool test_dflash2_router_profiles_and_fit()
 		return false;
 	if (!expect_bad(
 		    "[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndraft_mode = \"bogus\"\n",
-		    -EINVAL, "external, mtp or dflash2"))
+		    -EINVAL, "external, mtp, dflash2 or eagle3"))
 		return false;
 
 	/* 3. Mismatched draft_mode and conflicting drafter key rejections */
@@ -2317,6 +2317,261 @@ bool test_dflash2_router_profiles_and_fit()
 	return true;
 }
 
+bool test_eagle3_router_profiles_and_fit()
+{
+	const std::string base = make_temp_dir("cinder_router_e3");
+	const std::string conf_dir = base + "/conf";
+	const std::string models_dir = base + "/models";
+	const std::string e3_dir = conf_dir + "/eagle3_ckpt";
+	std::filesystem::create_directories(e3_dir);
+	std::filesystem::create_directories(models_dir);
+	write_file_str(conf_dir + "/target.gguf", "stub-target");
+	write_file_str(conf_dir + "/draft.gguf", "stub-draft");
+	write_file_str(conf_dir + "/mtp.gguf", "stub-mtp");
+	write_file_str(conf_dir + "/dflash2_ckpt/config.json", "{}");
+
+	auto make_e3_config = [](uint32_t H, uint32_t I, uint32_t L, uint32_t V, uint32_t DV) {
+		return std::string("{\n") + "  \"hidden_size\": " + std::to_string(H) + ",\n" +
+		       "  \"intermediate_size\": " + std::to_string(I) + ",\n" +
+		       "  \"num_hidden_layers\": " + std::to_string(L) + ",\n" +
+		       "  \"num_attention_heads\": 32,\n" + "  \"num_key_value_heads\": 8,\n" +
+		       "  \"vocab_size\": " + std::to_string(V) + ",\n" +
+		       "  \"draft_vocab_size\": " + std::to_string(DV) + ",\n" +
+		       "  \"rms_norm_eps\": 1e-6,\n" + "  \"rope_theta\": 10000.0,\n" +
+		       "  \"eagle_config\": {\"aux_hidden_state_layer_ids\": [1, 16, 29]}\n" +
+		       "}\n";
+	};
+	write_file_str(e3_dir + "/config.json", make_e3_config(2048u, 6144u, 1u, 32000u, 8192u));
+
+	const std::string toml_path = conf_dir + "/router.toml";
+
+	/* 1. Valid draft_mode = "eagle3" + eagle3_model config + child CLI forwarding. */
+	{
+		write_file_str(
+			toml_path,
+			"[router]\ndiscover_cache = false\n\n"
+			"[[models]]\n"
+			"id = \"e3-metal\"\n"
+			"model = \"./target.gguf\"\n"
+			"mode = \"speculative\"\n"
+			"draft_mode = \"eagle3\"\n"
+			"eagle3_model = \"./eagle3_ckpt\"\n"
+			"draft_tokens = 5\n"
+			"extra_args = [\"--target-gpu\", \"metal\", \"--draft-gpu\", \"metal\"]\n");
+		RouterConfig cfg;
+		std::string err;
+		CHECK(load_router_config(toml_path, models_dir, false, cfg, &err) == 0,
+		      ("valid eagle3 config failed: " + err).c_str());
+		CHECK(cfg.models.size() == 1u && cfg.models[0].draft_mode == "eagle3" &&
+		              cfg.models[0].eagle3_model == "./eagle3_ckpt" &&
+		              !cfg.models[0].eagle3_model_path.empty() &&
+		              !cfg.models[0].pending_pull,
+		      "eagle3 config parsed and resolved local checkpoint");
+
+		std::vector<std::string> argv =
+			build_child_serve_args(cfg.models[0], FitPlan{}, "/tmp/port");
+		auto has_pair = [&](const char *flag, const std::string &val) {
+			for (size_t i = 0u; i + 1u < argv.size(); ++i) {
+				if (argv[i] == flag && argv[i + 1u] == val)
+					return true;
+			}
+			return false;
+		};
+		CHECK(has_pair("--draft-mode", "eagle3"), "child argv has --draft-mode eagle3");
+		CHECK(has_pair("--eagle3-model", cfg.models[0].eagle3_model_path),
+		      "child argv has resolved --eagle3-model");
+		CHECK(has_pair("--draft-tokens", "5"), "child argv has --draft-tokens 5");
+	}
+
+	/* 2. Validation rejections: missing eagle3_model, empty, non-speculative, mismatched GPUs,
+	 * conflicting drafter keys, and --eagle3-model in extra_args. */
+	auto expect_bad = [&](const std::string &body, int want_rc, const char *needle,
+	                      bool auto_pull = false) -> bool {
+		write_file_str(toml_path, "[router]\ndiscover_cache = false\n\n" + body);
+		RouterConfig cfg;
+		std::string err;
+		const int rc = load_router_config(toml_path, models_dir, auto_pull, cfg, &err);
+		CHECK(rc == want_rc, ("expected rc=" + std::to_string(want_rc) + " got " +
+		                      std::to_string(rc) + " err=" + err)
+		                             .c_str());
+		CHECK(err.find(needle) != std::string::npos,
+		      ("expected error containing '" + std::string(needle) + "' got: " + err)
+		              .c_str());
+		return true;
+	};
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = "
+	                "\"speculative\"\ndraft_mode = \"eagle3\"\n",
+	                -EINVAL, "draft_mode = \"eagle3\" requires 'eagle3_model'"))
+		return false;
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = "
+	                "\"speculative\"\ndraft_mode = \"eagle3\"\neagle3_model = \"\"\n",
+	                -EINVAL, "'eagle3_model' must not be empty"))
+		return false;
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\ndraft_mode = "
+	                "\"eagle3\"\neagle3_model = \"./eagle3_ckpt\"\n",
+	                -EINVAL, "draft_mode = \"eagle3\" requires mode = \"speculative\""))
+		return false;
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = "
+	                "\"speculative\"\ndraft_mode = \"eagle3\"\neagle3_model = "
+	                "\"./eagle3_ckpt\"\nextra_args = [\"--target-gpu\", \"metal\", "
+	                "\"--draft-gpu\", \"hip\"]\n",
+	                -EINVAL, "requires matching --target-gpu and --draft-gpu"))
+		return false;
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\neagle3_model = "
+	                "\"./eagle3_ckpt\"\n",
+	                -EINVAL, "'eagle3_model' requires draft_mode = \"eagle3\""))
+		return false;
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = "
+	                "\"speculative\"\ndraft_mode = \"eagle3\"\neagle3_model = "
+	                "\"./eagle3_ckpt\"\ndraft_model = \"./draft.gguf\"\n",
+	                -EINVAL, "'draft_model' cannot be used with draft_mode = \"eagle3\""))
+		return false;
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nmode = "
+	                "\"speculative\"\ndraft_mode = \"eagle3\"\neagle3_model = "
+	                "\"./eagle3_ckpt\"\nmtp_model = \"./mtp.gguf\"\n",
+	                -EINVAL, "'mtp_model' cannot be used with draft_mode = \"eagle3\""))
+		return false;
+	if (!expect_bad("[[models]]\nid = \"a\"\nmodel = \"./target.gguf\"\nextra_args = "
+	                "[\"--eagle3-model\", \"./eagle3_ckpt\"]\n",
+	                -EINVAL, "set it with the 'eagle3_model' key instead"))
+		return false;
+
+	/* 3. pending_pull handling for uncached HF eagle3_model reference. */
+	const std::string uncached_body =
+		"[[models]]\n"
+		"id = \"e3-pull\"\n"
+		"model = \"./target.gguf\"\n"
+		"mode = \"speculative\"\n"
+		"draft_mode = \"eagle3\"\n"
+		"eagle3_model = \"owner/uncached-eagle3\"\n"
+		"extra_args = [\"--target-gpu\", \"hip\", \"--draft-gpu\", \"hip\"]\n";
+	if (!expect_bad(uncached_body, -ENOENT, "cinder pull owner/uncached-eagle3", false))
+		return false;
+	{
+		write_file_str(toml_path, "[router]\ndiscover_cache = false\n\n" + uncached_body);
+		RouterConfig pend_cfg;
+		std::string err;
+		CHECK(load_router_config(toml_path, models_dir, true, pend_cfg, &err) == 0,
+		      ("auto-pull eagle3 config must load: " + err).c_str());
+		CHECK(pend_cfg.models.size() == 1u && pend_cfg.models[0].pending_pull &&
+		              pend_cfg.models[0].eagle3_model_path.empty(),
+		      "uncached eagle3_model marks pending_pull = true");
+
+		pend_cfg.port = 0u;
+		MockCluster cluster;
+		RouterServerOptions opts;
+		opts.config = pend_cfg;
+		opts.allow_auto_pull = true;
+		opts.enable_daemon_telemetry = false;
+		CinderRouterServer srv(InstallPaths{}, opts, cluster.make_ops());
+		CHECK(srv.start(&err) == 0,
+		      ("pending_pull eagle3 router start failed: " + err).c_str());
+
+		const std::string pulled_dir = models_dir + "/owner--uncached-eagle3";
+		std::filesystem::create_directories(pulled_dir);
+		write_file_str(pulled_dir + "/config.json",
+		               make_e3_config(2048u, 6144u, 1u, 32000u, 8192u));
+		write_file_str(
+			pulled_dir + "/cinder-model.json",
+			"{\"id\":\"owner/uncached-eagle3\",\"format\":\"mlx\",\"entry\":\".\","
+			"\"revision\":\"main\",\"total_bytes\":2048,\"files\":[\"config.json\"]}"
+			"\n");
+
+		auto r = http_request(srv.bound_port(), "POST", "/v1/chat/completions",
+		                      "{\"model\":\"e3-pull\",\"messages\":[{\"role\":\"user\","
+		                      "\"content\":\"hi\"}]}");
+		CHECK(r.status == 200, "request resolves pending eagle3_model and succeeds");
+		srv.stop();
+	}
+
+	/* 4. DevicePoolManager VRAM reservation accounts for EAGLE-3 drafter bytes. */
+	{
+		const std::string large_e3_dir = conf_dir + "/eagle3_large";
+		std::filesystem::create_directories(large_e3_dir);
+		write_file_str(large_e3_dir + "/config.json",
+		               make_e3_config(8192u, 28672u, 2u, 128000u, 32000u));
+
+		MockCluster cluster;
+		cluster.weight_bytes_by_path["/mock/target-18g.gguf"] = 18ull * kGiB;
+
+		auto make_spec_pool = [&](const std::string &eagle3_path, double hip_budget_gb) {
+			RouterConfig pcfg;
+			pcfg.models_dir = models_dir;
+			RouterModelConfig m;
+			m.id = "spec-e3";
+			m.model = "/mock/target-18g.gguf";
+			m.model_path = "/mock/target-18g.gguf";
+			m.mode_auto = false;
+			m.mode = FitExecMode::Speculative;
+			m.context_len = 4096u;
+			m.max_batch_size = 1u;
+			m.hip_vram_budget_gb = hip_budget_gb;
+			m.extra_args = {"--target-gpu", "hip", "--draft-gpu", "hip"};
+			if (!eagle3_path.empty()) {
+				m.draft_mode = "eagle3";
+				m.eagle3_model = eagle3_path;
+				m.eagle3_model_path = eagle3_path;
+			}
+			pcfg.models.push_back(m);
+			return pcfg;
+		};
+
+		std::string perr;
+		DevicePoolManager pool_base(cluster.make_ops());
+		CHECK(pool_base.init(make_spec_pool("", 28.0), &perr) == 0, perr.c_str());
+		AcquireResult r_base = pool_base.acquire("spec-e3", 1000u);
+		CHECK(r_base.ok(), "baseline speculative acquires");
+		r_base.lease.release();
+
+		DevicePoolManager pool_e3(cluster.make_ops());
+		CHECK(pool_e3.init(make_spec_pool(large_e3_dir, 28.0), &perr) == 0, perr.c_str());
+		AcquireResult r_e3 = pool_e3.acquire("spec-e3", 1000u);
+		CHECK(r_e3.ok(), ("eagle3 speculative acquire failed: " + r_e3.message).c_str());
+		CHECK(r_e3.plan.hip_bytes > r_base.plan.hip_bytes + 1ull * kGiB &&
+		              r_e3.plan.metal_bytes == 0u,
+		      "eagle3_model_path drafter bytes added to same-GPU HIP reservation");
+		r_e3.lease.release();
+
+		DevicePoolManager pool_tight_e3(cluster.make_ops());
+		CHECK(pool_tight_e3.init(make_spec_pool(large_e3_dir, 22.0), &perr) == 0,
+		      perr.c_str());
+		AcquireResult r_te = pool_tight_e3.acquire("spec-e3", 1000u);
+		CHECK(r_te.error == AcquireError::ModelTooLarge,
+		      "target + eagle3 drafter exceeding tight HIP budget returns ModelTooLarge");
+
+		/* Auto context_len (0) charges EAGLE-3 per-token KV across resolved context length. */
+		{
+			RouterConfig auto_cfg = make_spec_pool(large_e3_dir, 28.0);
+			auto_cfg.models[0].context_len = 0u;
+			DevicePoolManager pool_auto(cluster.make_ops());
+			CHECK(pool_auto.init(auto_cfg, &perr) == 0, perr.c_str());
+			AcquireResult r_auto = pool_auto.acquire("spec-e3", 1000u);
+			CHECK(r_auto.ok(),
+			      ("auto-context eagle3 acquire failed: " + r_auto.message).c_str());
+			CHECK(r_auto.plan.resolved_context_len > 4096u,
+			      "auto-context eagle3 resolves > 4096 tokens when headroom allows");
+			CHECK(r_auto.plan.hip_bytes > r_e3.plan.hip_bytes,
+			      "auto-context eagle3 reserves more HIP bytes at larger resolved "
+			      "context");
+			r_auto.lease.release();
+
+			RouterConfig auto_base_cfg = make_spec_pool("", 28.0);
+			auto_base_cfg.models[0].context_len = 0u;
+			DevicePoolManager pool_auto_base(cluster.make_ops());
+			CHECK(pool_auto_base.init(auto_base_cfg, &perr) == 0, perr.c_str());
+			AcquireResult r_ab = pool_auto_base.acquire("spec-e3", 1000u);
+			CHECK(r_ab.ok(), "auto-context baseline acquires");
+			CHECK(r_auto.plan.resolved_context_len < r_ab.plan.resolved_context_len,
+			      "auto-context eagle3 shrinks resolved_context_len relative to "
+			      "baseline");
+			r_ab.lease.release();
+		}
+	}
+
+	std::printf("[PASS] test_eagle3_router_profiles_and_fit\n");
+	return true;
+}
+
 } /* namespace */
 
 int main()
@@ -2334,6 +2589,7 @@ int main()
 	(void)test_round1_security_and_hardening();
 	(void)test_extended_routes_ollama_and_profiles();
 	(void)test_dflash2_router_profiles_and_fit();
+	(void)test_eagle3_router_profiles_and_fit();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_cinder_router: %d failure(s)\n", g_failures);
