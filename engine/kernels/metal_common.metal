@@ -651,4 +651,13 @@ inline uint cinder_tg_excl_scan(uint v, threadgroup uint *tot, uint sg, uint lan
 	return ex + off;
 }
 
+inline uint swa_min_key_pos_metal(uint q_pos, uint window, uint is_chunked)
+{
+	if (window == 0u)
+		return 0u;
+	if (is_chunked != 0u)
+		return (q_pos / window) * window;
+	return (q_pos >= window) ? (q_pos + 1u - window) : 0u;
+}
+
 #endif /* CINDER_ENGINE_METAL_COMMON_METAL */
