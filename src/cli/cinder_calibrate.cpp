@@ -1070,16 +1070,18 @@ int cmd_calibrate_run(const InstallPaths &paths,
 			existing_prof.host.hip_present &&
 			existing_prof.measurements.has_hip &&
 			existing_prof.measurements.hip.vram_bw_gbps > 0.0;
+		const bool has_tb5_data = existing_prof.measurements.tb5.measured;
 		if (device == "metal") {
 			skip_host_probe = m.metal_matches && has_metal_data;
 		} else if (device == "hip") {
 			skip_host_probe = m.metal_matches && m.hip_matches && has_hip_data;
 		} else if (device == "both") {
 			skip_host_probe = m.metal_matches && has_metal_data &&
-			                  m.hip_matches && has_hip_data;
+			                  m.hip_matches && has_hip_data && has_tb5_data;
 		} else {
 			skip_host_probe = m.metal_matches && has_metal_data &&
-			                  (!live_fp.hip_present || (m.hip_matches && has_hip_data));
+			                  (!live_fp.hip_present ||
+			                   (m.hip_matches && has_hip_data && has_tb5_data));
 		}
 	}
 
@@ -1177,14 +1179,19 @@ int cmd_calibrate_run(const InstallPaths &paths,
 				probed_host.measurements.has_hip      = existing_prof.measurements.has_hip;
 				probed_host.measurements.hip          = existing_prof.measurements.hip;
 				probed_host.measurements.tb5          = existing_prof.measurements.tb5;
-			} else if (hm.metal_matches && single_hip_probe &&
-			           (existing_prof.host.metal_probed ||
-			            existing_prof.measurements.metal.mem_bw_gbps > 0.0)) {
-				probed_host.host.metal_probed    = existing_prof.host.metal_probed;
-				probed_host.host.metal_device    = existing_prof.host.metal_device;
-				probed_host.host.metal_ws_bytes  = existing_prof.host.metal_ws_bytes;
-				probed_host.host.supports_metal4 = existing_prof.host.supports_metal4;
-				probed_host.measurements.metal   = existing_prof.measurements.metal;
+			} else if (hm.metal_matches && single_hip_probe) {
+				if (existing_prof.host.metal_probed ||
+				    existing_prof.measurements.metal.mem_bw_gbps > 0.0) {
+					probed_host.host.metal_probed    = existing_prof.host.metal_probed;
+					probed_host.host.metal_device    = existing_prof.host.metal_device;
+					probed_host.host.metal_ws_bytes  = existing_prof.host.metal_ws_bytes;
+					probed_host.host.supports_metal4 = existing_prof.host.supports_metal4;
+					probed_host.measurements.metal   = existing_prof.measurements.metal;
+				}
+				if (hm.hip_matches && !probed_host.measurements.tb5.measured &&
+				    existing_prof.measurements.tb5.measured) {
+					probed_host.measurements.tb5 = existing_prof.measurements.tb5;
+				}
 			}
 
 			if (host_changed) {

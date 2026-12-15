@@ -382,7 +382,7 @@ void test_single_backend_merge_skip_probe_show_partial_and_hf_reset()
 	InstallPaths paths;
 	paths.root = dir;
 
-	/* 1. Start with a HIP-only host calibration (metal_probed=false, metal mem_bw=0). */
+	/* 1. Start with a HIP-only host calibration (metal_probed=false, metal mem_bw=0, no TB5). */
 	auto hip_only_runner = [&](const std::vector<std::string> &,
 	                           std::string &stdout_out,
 	                           std::string &stderr_out) -> int {
@@ -394,6 +394,7 @@ void test_single_backend_merge_skip_probe_show_partial_and_hf_reset()
 		root["host"]["metal_ws_bytes"]  = 0;
 		root["host"]["supports_metal4"] = false;
 		root["measurements"]["metal"]   = JsonValue::make_object();
+		root["measurements"].as_object().erase("tb5");
 		stdout_out = json_stringify(root);
 		return 0;
 	};
@@ -436,7 +437,36 @@ void test_single_backend_merge_skip_probe_show_partial_and_hf_reset()
 	CHECK(saved.measurements.has_hip);      /* preserved from prior HIP probe */
 	CHECK(saved.defaults.hip_split_ratio > 0.0f); /* derived from merged Metal + HIP */
 	CHECK(saved.defaults.metal_matmul_path == "mpp");
+	CHECK(!saved.measurements.tb5.measured); /* neither single-backend probe measured TB5 */
 	CHECK(saved.models.size() == 1u);
+
+	/* 2b. With Metal + HIP present but TB5 unmeasured, --device auto (with eGPU) and
+	 *     --device both model runs must NOT skip host probe. */
+	bool saw_skip_tb5 = true;
+	auto both_tb5_runner = [&](const std::vector<std::string> &argv,
+	                           std::string &stdout_out,
+	                           std::string &stderr_out) -> int {
+		stderr_out.clear();
+		saw_skip_tb5 = std::find(argv.begin(), argv.end(), "--skip-host-probe") != argv.end();
+		stdout_out   = make_host_probe_json(
+			live, true, true,
+			"qwen3|mlx_affine|36|4096|4500000000|mlx-community--Qwen3-8B-4bit",
+			"mlx-community--Qwen3-8B-4bit");
+		return 0;
+	};
+	CHECK(run_calibrate_command(
+		      paths, {dummy_m, "--device", "auto", "--dry-run", "--output", cal_file, "--no-pull"},
+		      both_tb5_runner, hip_attached) == 0);
+	CHECK(!saw_skip_tb5);
+
+	saw_skip_tb5 = true;
+	CHECK(run_calibrate_command(paths,
+	                            {dummy_m, "--device", "both", "--output", cal_file, "--no-pull"},
+	                            both_tb5_runner, hip_attached) == 0);
+	CHECK(!saw_skip_tb5);
+	CHECK(load_calibration_profile(cal_file, saved) == 0);
+	CHECK(saved.measurements.tb5.measured);
+	CHECK(saved.defaults.pd_min_prompt_tokens > 0u);
 
 	/* 3. Now run --device hip host+model sweep for the SAME model:
 	 *    must preserve Metal host fields AND Metal model fields, promoting device="both". */
@@ -455,6 +485,7 @@ void test_single_backend_merge_skip_probe_show_partial_and_hf_reset()
 		root["host"]["metal_ws_bytes"]  = 0;
 		root["host"]["supports_metal4"] = false;
 		root["measurements"]["metal"]   = JsonValue::make_object();
+		root["measurements"].as_object().erase("tb5");
 		root["model"]["device"]         = "hip";
 		root["model"]["matmul_path"]    = "";
 		root["model"]["metal_chunk_samples"] = JsonValue::make_array();
@@ -482,6 +513,8 @@ void test_single_backend_merge_skip_probe_show_partial_and_hf_reset()
 	CHECK(saved.host.metal_probed);
 	CHECK(saved.host.supports_metal4);
 	CHECK(saved.measurements.metal.mem_bw_gbps > 0.0);
+	CHECK(saved.measurements.tb5.measured);
+	CHECK(saved.defaults.pd_min_prompt_tokens > 0u);
 	CHECK(saved.models.size() == 1u);
 
 	/* Run model sweep on HIP for same model (skip_host_probe=true now since HIP data exists). */
