@@ -229,6 +229,18 @@ bool try_expert_split(const ModelFootprint &fp,
 	} else {
 		raw_ratio = std::min(1.0, static_cast<double>(second_room) /
 						  static_cast<double>(fp.routed_expert_bytes));
+		if (std::isfinite(req.calibrated_hip_split_ratio) &&
+		    req.calibrated_hip_split_ratio > 0.0f && first_gpu != second_gpu) {
+			const double cal_hip = std::clamp(
+				static_cast<double>(req.calibrated_hip_split_ratio), 0.15, 0.85);
+			if (second_gpu == FitGpuChoice::Hip) {
+				raw_ratio = std::min(raw_ratio, cal_hip);
+			} else if (first_gpu == FitGpuChoice::Hip) {
+				const double cal_worker = 1.0 - cal_hip;
+				if (raw_ratio >= cal_worker)
+					raw_ratio = std::min(raw_ratio, std::max(cal_worker, 1.0 - static_cast<double>(avail_first) / static_cast<double>(fp.routed_expert_bytes)));
+			}
+		}
 		if (raw_ratio < 0.10)
 			return false;
 	}
@@ -356,8 +368,27 @@ bool try_layer_split(const ModelFootprint &fp,
 		const uint64_t adj_1 = fixed_first + static_cast<uint64_t>(ctx) * eff_slots * kv_per_tok_first;
 		const uint64_t adj_2 = fixed_second + static_cast<uint64_t>(ctx) * eff_slots * kv_per_tok_second;
 
-		/* Prefer the largest context, then maximize layers placed on the first GPU. */
-		if (ctx > best_ctx || (ctx == best_ctx && s > best_split)) {
+		/* Prefer the largest context; break ties by calibrated bandwidth share when available, else maximize first GPU layers. */
+		bool better = (ctx > best_ctx);
+		if (!better && ctx == best_ctx && best_split > 0u) {
+			if (fixed_split == 0u &&
+			    std::isfinite(req.calibrated_hip_split_ratio) &&
+			    req.calibrated_hip_split_ratio > 0.0f &&
+			    (first_gpu == FitGpuChoice::Hip) != (second_gpu == FitGpuChoice::Hip)) {
+				const double cal_hip = std::clamp(
+					static_cast<double>(req.calibrated_hip_split_ratio), 0.15, 0.85);
+				const double target_first =
+					(first_gpu == FitGpuChoice::Hip) ? cal_hip : (1.0 - cal_hip);
+				const double cur_dist = std::fabs(frac_first - target_first);
+				const double best_dist = std::fabs(
+					static_cast<double>(best_split) / static_cast<double>(fp.n_layers) -
+					target_first);
+				better = (cur_dist + 1e-9 < best_dist);
+			} else {
+				better = (s > best_split);
+			}
+		}
+		if (better) {
 			best_ctx    = ctx;
 			best_split  = s;
 			best_first  = adj_1;
@@ -953,6 +984,7 @@ int inspect_model_footprint_store(const ModelStore &store,
 	out.arch              = cfg.arch;
 	out.is_moe            = cfg.n_experts > 0u;
 	out.n_layers          = cfg.n_layers;
+	out.d_model           = cfg.d_model;
 	if (cfg.has_kv_sharing())
 		out.max_split_layer = cfg.first_kv_producer_layer();
 	out.n_experts         = cfg.n_experts;
@@ -1540,9 +1572,10 @@ int build_engine_fit_request(const EngineOptions &opts,
 	out.max_batch_size = std::clamp(o.max_batch_size, 1u, kMaxBatchSlots);
 	out.kv_type_k             = o.kv_type_k;
 	out.kv_type_v             = o.kv_type_v;
-	out.hip_vram_budget_gb    = o.hip_vram_budget_gb;
-	out.metal_vram_budget_gb  = o.metal_vram_budget_gb;
-	out.vision_gpu            = o.vision_gpu;
+	out.hip_vram_budget_gb         = o.hip_vram_budget_gb;
+	out.metal_vram_budget_gb       = o.metal_vram_budget_gb;
+	out.vision_gpu                 = o.vision_gpu;
+	out.calibrated_hip_split_ratio = o.calibrated.hip_split_ratio;
 	if (o.auto_mode)
 		return 0;
 

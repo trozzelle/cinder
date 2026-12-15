@@ -10,6 +10,7 @@
 #define CINDER_ENGINE_SCHEDULER_H
 
 #include "backend.h"
+#include "calibration.h"
 #include "lora.h"
 #include <macrdna/metal.h>
 #include <macrdna/metal_ring.h>
@@ -275,6 +276,12 @@ struct EngineOptions {
 	std::string chat_template_file;
 	/* Startup runtime LoRA adapters (--lora [<name>=]<path>[:<scale>]). */
 	std::vector<LoraSpec> loras;
+
+	/* Per-host / per-model calibration (--calibration / --no-calibration). */
+	std::string               calibration_path;
+	bool                      no_calibration = false;
+	CalibrationExplicitFlags  explicit_flags{};
+	CalibratedEngineOverrides calibrated{};
 };
 
 struct LoraRequestItem {
@@ -497,6 +504,12 @@ enum class AutoChunkDevice : uint32_t { None = 0, Hip, Metal };
 
 AutoChunkDevice auto_prefill_chunk_device(const EngineOptions &opts);
 uint32_t        auto_prefill_chunk_ceiling(AutoChunkDevice device, const ModelConfig &cfg);
+uint32_t        auto_prefill_chunk_ceiling(AutoChunkDevice device,
+                                           const ModelConfig &cfg,
+                                           const CalibratedEngineOverrides &cal);
+void            apply_calibration_overrides_to_options(const CalibratedEngineOverrides &ov,
+                                                       const CalibrationExplicitFlags &explicit_flags,
+                                                       EngineOptions &opts);
 uint32_t        fit_auto_prefill_chunk(uint32_t ceiling,
 				       uint64_t headroom_bytes,
 				       const std::function<uint64_t(uint32_t)> &scratch_bytes);
