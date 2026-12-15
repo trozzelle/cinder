@@ -8,6 +8,7 @@
 #include "quant_isq.h"
 #include "ggml_dequant.h"
 #include "model_fit.h"
+#include "quant_encode.h"
 #include "quant_format.h"
 #include "quant_fp4.h"
 
@@ -40,12 +41,6 @@ bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t &out)
 	return !__builtin_mul_overflow(a, b, &out);
 }
 
-bool starts_with(const std::string &s, const char *pre)
-{
-	const size_t plen = std::strlen(pre);
-	return s.size() >= plen && s.compare(0u, plen, pre) == 0;
-}
-
 std::string to_lower_ascii(std::string_view s)
 {
 	std::string out(s);
@@ -54,87 +49,18 @@ std::string to_lower_ascii(std::string_view s)
 	return out;
 }
 
-/* Explicit allowlist of quantizable canonical projection suffixes under blk.<L>. */
-bool is_quantizable_blk_projection(const std::string &sub)
-{
-	static constexpr const char *kAllowed[] = {
-		"attn_q.weight",         "attn_k.weight",
-		"attn_v.weight",         "attn_qkv.weight",
-		"attn_gate.weight",      "attn_output.weight",
-		"attn_q_a.weight",       "attn_q_b.weight",
-		"attn_kv_a_mqa.weight",  "attn_kv_b.weight",
-		"attn_qkvz.weight",      "ssm_out.weight",
-		"ssm_alpha.weight",      "ssm_beta.weight",
-		"ssm_ba.weight",         "kda_f_a.weight",
-		"kda_f_b.weight",        "kda_g_a.weight",
-		"kda_g_b.weight",        "kda_b.weight",
-		"ffn_gate.weight",       "ffn_up.weight",
-		"ffn_down.weight",       "ffn_gate_up.weight",
-		"ffn_gate_shexp.weight", "ffn_up_shexp.weight",
-		"ffn_down_shexp.weight", "ffn_gate_up_shexp.weight",
-		"ffn_gate_exps.weight",  "ffn_up_exps.weight",
-		"ffn_down_exps.weight",  "ffn_gate_up_exps.weight",
-		"nextn.eh_proj.weight",
-	};
-	for (const char *a : kAllowed) {
-		if (sub == a)
-			return true;
-	}
-	if (starts_with(sub, "nextn.")) {
-		const std::string tail = sub.substr(6u);
-		for (const char *a : kAllowed) {
-			if (tail == a)
-				return true;
-		}
-	}
-	return false;
-}
-
 bool is_unquantized_float_type(GgmlType t)
 {
 	return t == GgmlType::F32 || t == GgmlType::F16 || t == GgmlType::BF16;
 }
 
-/* Convert one unquantized row of K elements (F32 / F16 / BF16) to FP32. */
 void decode_unquantized_row_f32(const uint8_t *row_ptr, GgmlType src_type, uint32_t K, float *dst)
 {
-	if (src_type == GgmlType::F32) {
-		std::memcpy(dst, row_ptr, static_cast<size_t>(K) * sizeof(float));
-		return;
-	}
-	if (src_type == GgmlType::F16) {
-		for (uint32_t k = 0u; k < K; k++)
-			dst[k] = f16_to_f32(read_u16_le(row_ptr + static_cast<size_t>(k) * 2u));
-		return;
-	}
-	/* BF16 */
-	for (uint32_t k = 0u; k < K; k++)
-		dst[k] = bf16_to_f32(read_u16_le(row_ptr + static_cast<size_t>(k) * 2u));
-}
-
-/* Nearest OCP FP4 E2M1 nibble for scaled value v (exact midpoints of {0,0.5,1,1.5,2,3,4,6}). */
-inline uint8_t f32_to_fp4_e2m1_nibble(float v)
-{
-	const uint8_t sign = (v < 0.0f) ? 0x08u : 0x00u;
-	const float a = std::fabs(v);
-	uint8_t mag = 0u;
-	if (a < 0.25f)
-		mag = 0u;
-	else if (a < 0.75f)
-		mag = 1u;
-	else if (a < 1.25f)
-		mag = 2u;
-	else if (a < 1.75f)
-		mag = 3u;
-	else if (a < 2.5f)
-		mag = 4u;
-	else if (a < 3.5f)
-		mag = 5u;
-	else if (a < 5.0f)
-		mag = 6u;
-	else
-		mag = 7u;
-	return static_cast<uint8_t>(sign | mag);
+	const PlaneDtype dt =
+		(src_type == GgmlType::F32)
+			? PlaneDtype::F32
+			: ((src_type == GgmlType::F16) ? PlaneDtype::F16 : PlaneDtype::BF16);
+	quant_decode_float_row(row_ptr, dt, K, dst);
 }
 
 /*
@@ -360,16 +286,7 @@ bool isq_tensor_eligible(const std::string &canon_name, const TensorView &tv,
 	if (canon_name == "output.weight")
 		return opts.quantize_output && tv.ndims == 2u;
 
-	if (!starts_with(canon_name, "blk."))
-		return false;
-	const size_t dot = canon_name.find('.', 4u);
-	if (dot == std::string::npos || dot <= 4u)
-		return false;
-	for (size_t i = 4u; i < dot; i++) {
-		if (canon_name[i] < '0' || canon_name[i] > '9')
-			return false;
-	}
-	return is_quantizable_blk_projection(canon_name.substr(dot + 1u));
+	return is_quantizable_canonical_projection(canon_name);
 }
 
 int isq_transform_tensor_view(const std::string &canon_name, const TensorView &src,
@@ -591,232 +508,38 @@ int isq_transform_tensor_view(const std::string &canon_name, const TensorView &s
 	return 0;
 }
 
-static constexpr float kFp16MaxFinite = 65504.0f;
-
 void isq_quantize_row_q8_0(const float *src, uint32_t K, uint8_t *dst_blk)
 {
-	const uint32_t nb = K / 32u;
-	for (uint32_t b = 0u; b < nb; b++) {
-		const float *x = src + static_cast<size_t>(b) * 32u;
-		uint8_t *blk = dst_blk + static_cast<size_t>(b) * 34u;
-		float amax = 0.0f;
-		for (uint32_t i = 0u; i < 32u; i++) {
-			if (!std::isfinite(x[i]))
-				continue;
-			const float a = std::fabs(x[i]);
-			if (a > amax)
-				amax = a;
-		}
-		const float d_clamped = std::clamp(amax / 127.0f, 0.0f, kFp16MaxFinite);
-		const uint16_t d16 = f32_to_f16(d_clamped);
-		const float d_eff = f16_to_f32(d16);
-		const float inv = (d_eff > 0.0f && std::isfinite(d_eff)) ? (1.0f / d_eff) : 0.0f;
-		write_u16_le(blk, d16);
-		auto *qs = reinterpret_cast<int8_t *>(blk + 2u);
-		for (uint32_t i = 0u; i < 32u; i++) {
-			const float s = std::isfinite(x[i])
-			                        ? std::clamp(x[i] * inv, -127.0f, 127.0f)
-			                        : 0.0f;
-			qs[i] = static_cast<int8_t>(std::lrintf(s));
-		}
-	}
+	(void)quant_encode_row_ggml(GgmlType::Q8_0, src, K, dst_blk);
 }
 
 void isq_quantize_row_q4_0(const float *src, uint32_t K, uint8_t *dst_blk)
 {
-	const uint32_t nb = K / 32u;
-	for (uint32_t b = 0u; b < nb; b++) {
-		const float *x = src + static_cast<size_t>(b) * 32u;
-		uint8_t *blk = dst_blk + static_cast<size_t>(b) * 18u;
-		float amax = 0.0f;
-		float maxv = 0.0f;
-		for (uint32_t i = 0u; i < 32u; i++) {
-			if (!std::isfinite(x[i]))
-				continue;
-			const float a = std::fabs(x[i]);
-			if (a > amax) {
-				amax = a;
-				maxv = x[i];
-			}
-		}
-		const float d_clamped = std::clamp(maxv / -8.0f, -kFp16MaxFinite, kFp16MaxFinite);
-		const uint16_t d16 = f32_to_f16(d_clamped);
-		const float d_eff = f16_to_f32(d16);
-		const float inv = (d_eff != 0.0f && std::isfinite(d_eff)) ? (1.0f / d_eff) : 0.0f;
-		write_u16_le(blk, d16);
-		uint8_t *qs = blk + 2u;
-		for (uint32_t l = 0u; l < 16u; l++) {
-			const float s0 = std::isfinite(x[l])
-			                         ? std::clamp(x[l] * inv + 8.5f, 0.0f, 15.0f)
-			                         : 8.0f;
-			const float s1 = std::isfinite(x[l + 16u])
-			                         ? std::clamp(x[l + 16u] * inv + 8.5f, 0.0f, 15.0f)
-			                         : 8.0f;
-			const int q0 = static_cast<int>(std::floor(s0));
-			const int q1 = static_cast<int>(std::floor(s1));
-			qs[l] = static_cast<uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
-		}
-	}
+	(void)quant_encode_row_ggml(GgmlType::Q4_0, src, K, dst_blk);
 }
 
 void isq_quantize_row_fp8(const float *src, uint32_t K, uint8_t *dst_fp8, float *dst_scale)
 {
-	float amax = 0.0f;
-	for (uint32_t k = 0u; k < K; k++) {
-		const float a = std::fabs(src[k]);
-		if (std::isfinite(a) && a > amax)
-			amax = a;
-	}
-	/* FP8 E4M3FN finite max is 448.0f; keep scale positive finite and avoid 1/scale overflow. */
-	const float scale = (amax > 1e-28f) ? (amax / 448.0f) : 1.0f;
-	const float inv = (amax > 1e-28f) ? (1.0f / scale) : 0.0f;
-	*dst_scale = scale;
-	for (uint32_t k = 0u; k < K; k++) {
-		const float v =
-			std::isfinite(src[k]) ? std::clamp(src[k] * inv, -448.0f, 448.0f) : 0.0f;
-		dst_fp8[k] = f32_to_fp8_e4m3fn(v);
-	}
+	quant_encode_row_fp8(src, K, dst_fp8, dst_scale);
 }
 
 void isq_quantize_row_mlx8(const float *src, uint32_t K, uint8_t *dst_words,
                            uint8_t *dst_scales_f16, uint8_t *dst_biases_f16)
 {
-	const uint32_t ng = K / kMlxIsqGroupSize;
-	for (uint32_t g = 0u; g < ng; g++) {
-		const float *x = src + static_cast<size_t>(g) * kMlxIsqGroupSize;
-		float lo = 0.0f;
-		float hi = 0.0f;
-		bool has_finite = false;
-		for (uint32_t j = 0u; j < kMlxIsqGroupSize; j++) {
-			if (!std::isfinite(x[j]))
-				continue;
-			if (!has_finite) {
-				lo = hi = x[j];
-				has_finite = true;
-			} else {
-				if (x[j] < lo)
-					lo = x[j];
-				if (x[j] > hi)
-					hi = x[j];
-			}
-		}
-		const uint16_t b16 = f32_to_f16(std::clamp(lo, -kFp16MaxFinite, kFp16MaxFinite));
-		const float b_eff = f16_to_f32(b16);
-		const double span =
-			std::max(static_cast<double>(hi) - static_cast<double>(b_eff), 0.0);
-		const float s_clamped = static_cast<float>(
-			std::clamp(span / 255.0, 0.0, static_cast<double>(kFp16MaxFinite)));
-		const uint16_t s16 = f32_to_f16(s_clamped);
-		const float s_eff = f16_to_f32(s16);
-		const double inv = (s_eff > 0.0f && std::isfinite(s_eff))
-		                           ? (1.0 / static_cast<double>(s_eff))
-		                           : 0.0;
-
-		write_u16_le(dst_scales_f16 + static_cast<size_t>(g) * 2u, s16);
-		write_u16_le(dst_biases_f16 + static_cast<size_t>(g) * 2u, b16);
-
-		uint8_t *wg = dst_words + static_cast<size_t>(g) * kMlxIsqGroupSize;
-		for (uint32_t j = 0u; j < kMlxIsqGroupSize; j++) {
-			const double v = std::isfinite(x[j]) ? static_cast<double>(x[j]) : 0.0;
-			const double s =
-				(inv > 0.0) ? std::clamp((v - static_cast<double>(b_eff)) * inv,
-			                                 0.0, 255.0)
-					    : 0.0;
-			wg[j] = static_cast<uint8_t>(std::lrint(s));
-		}
-	}
+	quant_encode_row_mlx_affine(src, K, 8u, kMlxIsqGroupSize, dst_words, dst_scales_f16,
+	                            dst_biases_f16);
 }
 
 void isq_quantize_row_mlx4(const float *src, uint32_t K, uint8_t *dst_words,
                            uint8_t *dst_scales_f16, uint8_t *dst_biases_f16)
 {
-	const uint32_t ng = K / kMlxIsqGroupSize;
-	for (uint32_t g = 0u; g < ng; g++) {
-		const float *x = src + static_cast<size_t>(g) * kMlxIsqGroupSize;
-		float lo = 0.0f;
-		float hi = 0.0f;
-		bool has_finite = false;
-		for (uint32_t j = 0u; j < kMlxIsqGroupSize; j++) {
-			if (!std::isfinite(x[j]))
-				continue;
-			if (!has_finite) {
-				lo = hi = x[j];
-				has_finite = true;
-			} else {
-				if (x[j] < lo)
-					lo = x[j];
-				if (x[j] > hi)
-					hi = x[j];
-			}
-		}
-		const uint16_t b16 = f32_to_f16(std::clamp(lo, -kFp16MaxFinite, kFp16MaxFinite));
-		const float b_eff = f16_to_f32(b16);
-		const double span =
-			std::max(static_cast<double>(hi) - static_cast<double>(b_eff), 0.0);
-		const float s_clamped = static_cast<float>(
-			std::clamp(span / 15.0, 0.0, static_cast<double>(kFp16MaxFinite)));
-		const uint16_t s16 = f32_to_f16(s_clamped);
-		const float s_eff = f16_to_f32(s16);
-		const double inv = (s_eff > 0.0f && std::isfinite(s_eff))
-		                           ? (1.0 / static_cast<double>(s_eff))
-		                           : 0.0;
-
-		write_u16_le(dst_scales_f16 + static_cast<size_t>(g) * 2u, s16);
-		write_u16_le(dst_biases_f16 + static_cast<size_t>(g) * 2u, b16);
-
-		/* 64 x 4-bit = 32 bytes = 8 little-endian uint32_t words (2 nibbles/byte). */
-		uint8_t *wg = dst_words + static_cast<size_t>(g) * (kMlxIsqGroupSize / 2u);
-		for (uint32_t j = 0u; j < kMlxIsqGroupSize; j += 2u) {
-			const double v0 = std::isfinite(x[j]) ? static_cast<double>(x[j]) : 0.0;
-			const double v1 =
-				std::isfinite(x[j + 1u]) ? static_cast<double>(x[j + 1u]) : 0.0;
-			const double s0 =
-				(inv > 0.0) ? std::clamp((v0 - static_cast<double>(b_eff)) * inv,
-			                                 0.0, 15.0)
-					    : 0.0;
-			const double s1 =
-				(inv > 0.0) ? std::clamp((v1 - static_cast<double>(b_eff)) * inv,
-			                                 0.0, 15.0)
-					    : 0.0;
-			const int q0 = static_cast<int>(std::lrint(s0));
-			const int q1 = static_cast<int>(std::lrint(s1));
-			wg[j >> 1] = static_cast<uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
-		}
-	}
+	quant_encode_row_mlx_affine(src, K, 4u, kMlxIsqGroupSize, dst_words, dst_scales_f16,
+	                            dst_biases_f16);
 }
 
 void isq_quantize_row_mxfp4(const float *src, uint32_t K, uint8_t *dst_nibbles, uint8_t *dst_e8m0)
 {
-	const uint32_t nb = K / kFp4Mxfp4GroupSize;
-	for (uint32_t b = 0u; b < nb; b++) {
-		const float *x = src + static_cast<size_t>(b) * kFp4Mxfp4GroupSize;
-		float amax = 0.0f;
-		for (uint32_t j = 0u; j < kFp4Mxfp4GroupSize; j++) {
-			const float a = std::fabs(x[j]);
-			if (std::isfinite(a) && a > amax)
-				amax = a;
-		}
-		uint8_t e8m0 = 127u; /* 2^0 = 1.0f for all-zero blocks */
-		if (amax > 0.0f) {
-			/* Choose smallest power-of-two scale >= amax / 6.0 (in double to prevent subnormal underflow),
-			 * clamped to [0, 254] (never 0xFF NaN). */
-			const int exp_unbiased = static_cast<int>(
-				std::ceil(std::log2(static_cast<double>(amax) / 6.0)));
-			e8m0 = static_cast<uint8_t>(std::clamp(exp_unbiased + 127, 0, 254));
-		}
-		dst_e8m0[b] = e8m0;
-		const float scale = e8m0_to_f32(e8m0);
-		const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
-
-		uint8_t *wb = dst_nibbles + static_cast<size_t>(b) * (kFp4Mxfp4GroupSize / 2u);
-		for (uint32_t j = 0u; j < kFp4Mxfp4GroupSize; j += 2u) {
-			const float v0 = std::isfinite(x[j]) ? (x[j] * inv) : 0.0f;
-			const float v1 = std::isfinite(x[j + 1u]) ? (x[j + 1u] * inv) : 0.0f;
-			const uint8_t n0 = f32_to_fp4_e2m1_nibble(v0);
-			const uint8_t n1 = f32_to_fp4_e2m1_nibble(v1);
-			wb[j >> 1] = static_cast<uint8_t>((n0 & 0x0Fu) | ((n1 & 0x0Fu) << 4));
-		}
-	}
+	quant_encode_row_mxfp4_packed(src, K, dst_nibbles, dst_e8m0);
 }
 
 IsqModelStore::IsqModelStore(std::unique_ptr<ModelStore> inner, const IsqOptions &opts)
