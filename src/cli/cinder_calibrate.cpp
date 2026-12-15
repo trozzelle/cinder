@@ -159,6 +159,45 @@ std::string key_basename(const std::string &model_key)
 	return model_key.substr(bar + 1u);
 }
 
+std::string canonicalize_existing_path(const std::string &path)
+{
+	if (path.empty())
+		return {};
+	char *rp = ::realpath(path.c_str(), nullptr);
+	if (!rp)
+		return path;
+	std::string out(rp);
+	std::free(rp);
+	return out;
+}
+
+/* Convert an HF repo spec like "mlx-community/Qwen3-8B-4bit" into its cache slug "mlx-community--Qwen3-8B-4bit". */
+std::string hf_repo_slug(const std::string &spec)
+{
+	if (spec.empty())
+		return {};
+	size_t end = spec.size();
+	while (end > 0u && spec[end - 1u] == '/')
+		--end;
+	if (end == 0u)
+		return {};
+	std::string s = spec.substr(0u, end);
+	const size_t slash = s.find('/');
+	if (slash == std::string::npos || slash == 0u || slash + 1u >= s.size())
+		return {};
+	if (s.find('/', slash + 1u) != std::string::npos)
+		return {};
+	return s.substr(0u, slash) + "--" + s.substr(slash + 1u);
+}
+
+std::string repo_suffix_after_double_dash(const std::string &name)
+{
+	const size_t pos = name.find("--");
+	if (pos == std::string::npos || pos + 2u >= name.size())
+		return {};
+	return name.substr(pos + 2u);
+}
+
 CalibrationHostFingerprint detect_live_host_fingerprint(const CalibrateHipStatusFn &hip_status_override)
 {
 	bool hip_present = false;
@@ -660,7 +699,7 @@ int cmd_calibrate_show(const std::vector<std::string> &args,
 	const char *status_str = nullptr;
 	if (!match.metal_matches)
 		status_str = "STALE";
-	else if (match.hip_matches || !prof.host.hip_present)
+	else if (match.hip_matches || (!prof.host.hip_present && !live_fp.hip_present))
 		status_str = "ACTIVE";
 	else
 		status_str = "PARTIAL";
@@ -781,22 +820,35 @@ int cmd_calibrate_reset(const std::vector<std::string> &args)
 		return 1;
 	}
 
-	const std::string norm_filter = normalize_basename(model_filter);
+	const std::string canon_filter  = canonicalize_existing_path(model_filter);
+	const std::string norm_filter   = normalize_basename(canon_filter);
+	const std::string filter_slug   = hf_repo_slug(model_filter);
+	const bool bare_repo_filter     =
+		model_filter.find('/') == std::string::npos &&
+		model_filter.find("--") == std::string::npos;
 	const std::string resolved_cached = resolve_model_arg(model_filter, default_models_dir());
 	const std::string norm_resolved =
-		resolved_cached.empty() ? std::string{} : normalize_basename(resolved_cached);
+		resolved_cached.empty()
+			? std::string{}
+			: normalize_basename(canonicalize_existing_path(resolved_cached));
 
 	size_t removed = 0u;
 	for (auto it = prof.models.begin(); it != prof.models.end();) {
-		const std::string &key = it->first;
-		const std::string &dn  = it->second.display_name;
-		const std::string kbase = key_basename(key);
-		const std::string dbase = normalize_basename(dn);
+		const std::string &key   = it->first;
+		const std::string &dn    = it->second.display_name;
+		const std::string kbase  = key_basename(key);
+		const std::string dbase  = normalize_basename(dn);
+		const std::string krepo  = repo_suffix_after_double_dash(kbase);
+		const std::string drepo  = repo_suffix_after_double_dash(dbase);
 		const bool match =
 			(key == model_filter) ||
 			(!dn.empty() && dn == model_filter) ||
 			(!norm_filter.empty() &&
 			 (kbase == norm_filter || dbase == norm_filter || dn == norm_filter)) ||
+			(!filter_slug.empty() &&
+			 (kbase == filter_slug || dbase == filter_slug || dn == filter_slug)) ||
+			(bare_repo_filter && !norm_filter.empty() &&
+			 (krepo == norm_filter || drepo == norm_filter)) ||
 			(!norm_resolved.empty() &&
 			 (kbase == norm_resolved || dbase == norm_resolved || dn == norm_resolved));
 		if (match) {
@@ -988,6 +1040,7 @@ int cmd_calibrate_run(const InstallPaths &paths,
 			}
 			return 1;
 		}
+		resolved_model = canonicalize_existing_path(resolved_model);
 	}
 
 	CalibrationProfile existing_prof;
@@ -1010,14 +1063,23 @@ int cmd_calibrate_run(const InstallPaths &paths,
 	if (has_model_arg && has_existing) {
 		const CalibrationMatchResult m =
 			match_calibration_hardware(existing_prof.host, live_fp);
+		const bool has_metal_data =
+			existing_prof.host.metal_probed &&
+			existing_prof.measurements.metal.mem_bw_gbps > 0.0;
+		const bool has_hip_data =
+			existing_prof.host.hip_present &&
+			existing_prof.measurements.has_hip &&
+			existing_prof.measurements.hip.vram_bw_gbps > 0.0;
 		if (device == "metal") {
-			skip_host_probe = m.metal_matches;
-		} else if (device == "hip" || device == "both") {
-			skip_host_probe = m.metal_matches && m.hip_matches;
+			skip_host_probe = m.metal_matches && has_metal_data;
+		} else if (device == "hip") {
+			skip_host_probe = m.metal_matches && m.hip_matches && has_hip_data;
+		} else if (device == "both") {
+			skip_host_probe = m.metal_matches && has_metal_data &&
+			                  m.hip_matches && has_hip_data;
 		} else {
-			skip_host_probe = m.metal_matches &&
-			                  (live_fp.hip_present ? m.hip_matches
-			                                       : !existing_prof.host.hip_present);
+			skip_host_probe = m.metal_matches && has_metal_data &&
+			                  (!live_fp.hip_present || (m.hip_matches && has_hip_data));
 		}
 	}
 
@@ -1096,13 +1158,35 @@ int cmd_calibrate_run(const InstallPaths &paths,
 			             herr.c_str());
 			return 1;
 		}
-		probed_host.defaults = derive_host_calibration(probed_host.measurements, probed_host.host);
-
 		if (has_existing) {
 			const CalibrationMatchResult hm =
 				match_calibration_hardware(existing_prof.host, probed_host.host);
+			const bool single_metal_probe = (device == "metal");
+			const bool single_hip_probe   = (device == "hip");
 			const bool host_changed =
-				!hm.metal_matches || (existing_prof.host.hip_present && !hm.hip_matches);
+				!hm.metal_matches ||
+				(!single_metal_probe && existing_prof.host.hip_present && !hm.hip_matches);
+
+			/* Single-backend sweeps preserve the unprobed backend on the same Apple host. */
+			if (hm.metal_matches && single_metal_probe && existing_prof.host.hip_present) {
+				probed_host.host.hip_present          = existing_prof.host.hip_present;
+				probed_host.host.hip_device_name      = existing_prof.host.hip_device_name;
+				probed_host.host.hip_vram_total_bytes = existing_prof.host.hip_vram_total_bytes;
+				probed_host.host.hip_dart_pool_bytes  = existing_prof.host.hip_dart_pool_bytes;
+				probed_host.host.macrdna_version      = existing_prof.host.macrdna_version;
+				probed_host.measurements.has_hip      = existing_prof.measurements.has_hip;
+				probed_host.measurements.hip          = existing_prof.measurements.hip;
+				probed_host.measurements.tb5          = existing_prof.measurements.tb5;
+			} else if (hm.metal_matches && single_hip_probe &&
+			           (existing_prof.host.metal_probed ||
+			            existing_prof.measurements.metal.mem_bw_gbps > 0.0)) {
+				probed_host.host.metal_probed    = existing_prof.host.metal_probed;
+				probed_host.host.metal_device    = existing_prof.host.metal_device;
+				probed_host.host.metal_ws_bytes  = existing_prof.host.metal_ws_bytes;
+				probed_host.host.supports_metal4 = existing_prof.host.supports_metal4;
+				probed_host.measurements.metal   = existing_prof.measurements.metal;
+			}
+
 			if (host_changed) {
 				if (!existing_prof.models.empty()) {
 					std::fprintf(stderr,
@@ -1116,6 +1200,7 @@ int cmd_calibrate_run(const InstallPaths &paths,
 			}
 		}
 
+		probed_host.defaults = derive_host_calibration(probed_host.measurements, probed_host.host);
 		profile.host         = std::move(probed_host.host);
 		profile.measurements = std::move(probed_host.measurements);
 		profile.defaults     = std::move(probed_host.defaults);
@@ -1139,8 +1224,31 @@ int cmd_calibrate_run(const InstallPaths &paths,
 			return 1;
 		}
 		calibrated_model_key = raw.model_key;
-		profile.models[calibrated_model_key] =
+		CalibrationModelEntry derived =
 			derive_model_calibration(raw, &profile.measurements);
+		if (auto it = profile.models.find(calibrated_model_key); it != profile.models.end()) {
+			const CalibrationModelEntry &prev = it->second;
+			const bool swept_metal = derived.prefill_chunk_metal > 0u;
+			if (!swept_metal && prev.prefill_chunk_metal > 0u)
+				derived.prefill_chunk_metal = prev.prefill_chunk_metal;
+			if (derived.prefill_chunk_hip == 0u && prev.prefill_chunk_hip > 0u)
+				derived.prefill_chunk_hip = prev.prefill_chunk_hip;
+			if (!swept_metal && derived.matmul_path.empty() && !prev.matmul_path.empty())
+				derived.matmul_path = prev.matmul_path;
+			if (derived.pd_min_prompt_tokens == 0u && prev.pd_min_prompt_tokens > 0u)
+				derived.pd_min_prompt_tokens = prev.pd_min_prompt_tokens;
+			if (derived.hold_costs_ms[0] <= 0.0f && prev.hold_costs_ms[0] > 0.0f) {
+				derived.hold_costs_ms        = prev.hold_costs_ms;
+				derived.max_spec_concurrency = prev.max_spec_concurrency;
+			} else if (derived.max_spec_concurrency == 0u && prev.max_spec_concurrency > 0u) {
+				derived.max_spec_concurrency = prev.max_spec_concurrency;
+			}
+			if (derived.prefill_chunk_metal > 0u && derived.prefill_chunk_hip > 0u)
+				derived.device = "both";
+			else if (derived.device.empty())
+				derived.device = prev.device;
+		}
+		profile.models[calibrated_model_key] = std::move(derived);
 	}
 
 	profile.schema_version = kCalibrationSchemaVersion;

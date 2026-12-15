@@ -404,8 +404,14 @@ int inspect_eagle3_drafter(const RouterModelConfig &m, bool require_on_disk, boo
 
 float resolve_router_calibrated_split_ratio(const RouterConfig &cfg, const HardwareProfile &hw)
 {
-	if (cfg.no_calibration)
+	if (!hw.hip_available || cfg.no_calibration)
 		return 0.0f;
+	if (cfg.calibration_path.empty()) {
+		if (const char *env_nc = std::getenv("CINDER_NO_CALIBRATION");
+		    env_nc && (std::strcmp(env_nc, "1") == 0 || std::strcmp(env_nc, "true") == 0)) {
+			return 0.0f;
+		}
+	}
 	const std::string cal_path = cfg.calibration_path.empty()
 	                                     ? default_calibration_path()
 	                                     : cfg.calibration_path;
@@ -414,8 +420,9 @@ float resolve_router_calibrated_split_ratio(const RouterConfig &cfg, const Hardw
 	CalibrationProfile prof;
 	if (load_calibration_profile(cal_path, prof, nullptr) != 0)
 		return 0.0f;
-	const CalibrationHostFingerprint live_fp = detect_local_host_fingerprint(
+	CalibrationHostFingerprint live_fp = detect_local_host_fingerprint(
 		hw.hip_available, "", hw.hip_vram_total_bytes, hw.hip_dart_pool_bytes);
+	live_fp.host_ram_bytes = hw.host_ram_bytes;
 	const CalibrationMatchResult match = match_calibration_hardware(prof.host, live_fp);
 	if (!match.hip_matches)
 		return 0.0f;
@@ -733,11 +740,13 @@ void DevicePoolManager::erase_drained_locked()
 
 void DevicePoolManager::apply_config_locked(const RouterConfig &cfg, const HardwareProfile &hw)
 {
-	hw_                   = hw;
+	hw_                         = hw;
 	policy_                     = cfg.auto_policy;
 	max_loaded_                 = cfg.max_loaded;
 	default_idle_ttl_sec_       = cfg.idle_ttl_sec;
 	calibrated_hip_split_ratio_ = resolve_router_calibrated_split_ratio(cfg, hw);
+	if (ops_.update_calibration_options)
+		ops_.update_calibration_options(cfg.calibration_path, cfg.no_calibration);
 
 	std::vector<std::unique_ptr<Slot>> next;
 	next.reserve(cfg.models.size() + slots_.size());
@@ -838,6 +847,7 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 		locked_metal += p.metal;
 		locked_hip += p.hip;
 	}
+	const float cal_split = resolve_router_calibrated_split_ratio(cfg, hw);
 	for (const RouterModelConfig *m : pinned) {
 		if (std::any_of(live.begin(), live.end(), [&](const PinReservation &p) { return p.id == m->id; }))
 			continue;
@@ -886,7 +896,6 @@ int DevicePoolManager::validate_pins(const RouterConfig &cfg, const HardwareProf
 				                         "': " + ierr);
 		}
 
-		const float cal_split = resolve_router_calibrated_split_ratio(cfg, hw);
 		const FitRequest req =
 			make_fit_request(*m, fp, cfg.auto_policy, locked_metal, locked_hip,
 		                         d2_sized, d2_bytes, d2_kv_bytes, cal_split);
@@ -1942,9 +1951,15 @@ int posix_spawn_child(PosixState &st, const RouterModelConfig &m, const FitPlan 
 	}
 
 	/* Everything the child needs is built before fork(): only async-signal-safe calls follow it. */
+	std::string cal_path;
+	bool        no_cal = false;
+	{
+		std::lock_guard<std::mutex> lk(st.mu);
+		cal_path = st.opts.calibration_path;
+		no_cal   = st.opts.no_calibration;
+	}
 	std::vector<std::string> argv_s{bin};
-	for (auto &a : build_child_serve_args(m, plan, port_file,
-	                                      st.opts.calibration_path, st.opts.no_calibration))
+	for (auto &a : build_child_serve_args(m, plan, port_file, cal_path, no_cal))
 		argv_s.push_back(std::move(a));
 	std::vector<char *> argv;
 	for (auto &s : argv_s)
@@ -2246,6 +2261,11 @@ ChildProcessOps make_posix_child_ops(const InstallPaths &paths,
 	};
 	ops.now_ms         = steady_now_ms;
 	ops.cancel_spawns  = [st]() { st->cancelled.store(true); };
+	ops.update_calibration_options = [st](const std::string &cal_path, bool no_cal) {
+		std::lock_guard<std::mutex> lk(st->mu);
+		st->opts.calibration_path = cal_path;
+		st->opts.no_calibration   = no_cal;
+	};
 	return ops;
 }
 

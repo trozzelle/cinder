@@ -1209,6 +1209,10 @@ int parse_router_cli_args(const std::vector<std::string> &args,
 			out.models_dir = v;
 		} else if (a == "--calibration" || split_eq("--calibration", v)) {
 			if (!need_val("--calibration", v)) return -EINVAL;
+			if (v.empty()) {
+				err = "--calibration requires a non-empty value";
+				return -EINVAL;
+			}
 			out.calibration_path = v;
 			out.no_calibration   = false;
 		} else if (a == "--no-calibration") {
@@ -1509,8 +1513,12 @@ int CinderRouterServer::reload_config(std::string *err)
 	int rc = load_router_config(cur.config_path, models_dir, opts_.allow_auto_pull, next, err);
 	if (rc != 0)
 		return rc;
-	if (opts_.cli_overrides.has_value())
+	if (opts_.cli_overrides.has_value()) {
 		apply_cli_overrides_to_config(next, *opts_.cli_overrides);
+	} else {
+		next.calibration_path = cur.calibration_path;
+		next.no_calibration   = cur.no_calibration;
+	}
 	next.host = cur.host;
 	next.port = cur.port;
 	if (!pool_) {

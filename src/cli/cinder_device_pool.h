@@ -99,6 +99,12 @@ struct ChildProcessOps {
 	 * waiting for a child abort promptly (returning -ECANCELED) instead of for minutes.
 	 */
 	std::function<void()> cancel_spawns;
+	/*
+	 * Optional: keeps production PosixChildOptions calibration forwarding synchronized across
+	 * DevicePoolManager::init() and reload_config().
+	 */
+	std::function<void(const std::string &calibration_path, bool no_calibration)>
+		update_calibration_options;
 };
 
 struct PosixChildOptions {

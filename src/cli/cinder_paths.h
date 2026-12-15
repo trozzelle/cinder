@@ -68,7 +68,6 @@ std::string read_cinder_version(const InstallPaths &p);
 std::string cinder_build_id();
 std::string default_socket_path();
 std::string default_models_dir();
-std::string default_calibration_path();
 /* Read/write install.json. Returns 0 on success or negated errno. */
 int load_install_manifest(const std::string &path, InstallManifest &out, std::string *err = nullptr);
 int save_install_manifest(const std::string &path, const InstallManifest &m, std::string *err = nullptr);

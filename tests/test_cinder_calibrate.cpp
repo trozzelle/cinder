@@ -299,6 +299,287 @@ void test_router_calibration_flags_and_child_forwarding()
 	const auto args_nocal = build_child_serve_args(m, plan, "/tmp/m1.port", "/tmp/my-cal.json", true);
 	CHECK(std::find(args_nocal.begin(), args_nocal.end(), "--no-calibration") != args_nocal.end());
 	CHECK(std::find(args_nocal.begin(), args_nocal.end(), "--calibration") == args_nocal.end());
+
+	/* Reject space-separated empty --calibration "". */
+	RouterCliOverrides ov_empty;
+	std::string empty_err;
+	CHECK(parse_router_cli_args({"--router", "--calibration", ""}, ov_empty, empty_err) == -EINVAL);
+	CHECK(parse_router_cli_args({"--router", "--calibration="}, ov_empty, empty_err) == -EINVAL);
+
+	/* DevicePoolManager updates child calibration options on init() and reload_config(),
+	 * and stays hermetic with synthetic HardwareProfile::host_ram_bytes. */
+	std::string observed_cal;
+	bool        observed_nocal = false;
+	int         update_calls   = 0;
+	ChildProcessOps ops;
+	ops.spawn_and_wait_ready = [](const RouterModelConfig &, const FitPlan &, const std::string &,
+	                              uint16_t &port, pid_t &pid, std::string &) {
+		port = 19999u;
+		pid  = 4242;
+		return 0;
+	};
+	ops.stop_and_reap  = [](pid_t) {};
+	ops.is_alive       = [](pid_t) { return true; };
+	ops.probe_hardware = []() {
+		HardwareProfile hw;
+		hw.host_ram_bytes          = 64ull << 30;
+		hw.metal_working_set_bytes = 48ull << 30;
+		hw.hip_available           = true;
+		hw.hip_vram_total_bytes    = 32ull << 30;
+		hw.hip_vram_free_bytes     = 32ull << 30;
+		return hw;
+	};
+	ops.inspect_model = [](const std::string &, KvCacheType, KvCacheType, ModelFootprint &fp,
+	                       std::string *) {
+		fp.n_layers           = 16u;
+		fp.d_model            = 2048u;
+		fp.total_weight_bytes = 1ull << 30;
+		fp.per_layer_bytes.assign(16u, (1ull << 30) / 16u);
+		return 0;
+	};
+	ops.update_calibration_options = [&](const std::string &p, bool nc) {
+		observed_cal   = p;
+		observed_nocal = nc;
+		++update_calls;
+	};
+
+	DevicePoolManager pool(ops);
+	RouterConfig rcfg;
+	rcfg.calibration_path = "/tmp/cal-v1.json";
+	rcfg.no_calibration   = false;
+	CHECK(pool.init(rcfg, &err) == 0);
+	CHECK(update_calls == 1);
+	CHECK(observed_cal == "/tmp/cal-v1.json");
+	CHECK(!observed_nocal);
+
+	RouterConfig rcfg2;
+	rcfg2.no_calibration = true;
+	CHECK(pool.reload_config(rcfg2, &err) == 0);
+	CHECK(update_calls == 2);
+	CHECK(observed_cal.empty());
+	CHECK(observed_nocal);
+	pool.shutdown_all();
+}
+
+void test_single_backend_merge_skip_probe_show_partial_and_hf_reset()
+{
+	const std::string dir      = make_temp_dir();
+	const std::string cal_file = dir + "/calibration.json";
+	const std::string dummy_m  = dir + "/qwen3-8b.gguf";
+	{
+		std::ofstream ofs(dummy_m);
+		ofs << "dummy";
+	}
+
+	const CalibrationHostFingerprint live = detect_local_host_fingerprint(
+		true, "AMD Radeon AI PRO R9700", 32ull << 30, 2047ull << 20);
+	auto hip_attached = [](std::string &name, uint64_t &vram) -> bool {
+		name = "AMD Radeon AI PRO R9700";
+		vram = 32ull << 30;
+		return true;
+	};
+
+	InstallPaths paths;
+	paths.root = dir;
+
+	/* 1. Start with a HIP-only host calibration (metal_probed=false, metal mem_bw=0). */
+	auto hip_only_runner = [&](const std::vector<std::string> &,
+	                           std::string &stdout_out,
+	                           std::string &stderr_out) -> int {
+		stderr_out.clear();
+		JsonValue root;
+		if (json_parse(make_host_probe_json(live, true, false), root) != 0)
+			return -EINVAL;
+		root["host"]["metal_device"]    = "";
+		root["host"]["metal_ws_bytes"]  = 0;
+		root["host"]["supports_metal4"] = false;
+		root["measurements"]["metal"]   = JsonValue::make_object();
+		stdout_out = json_stringify(root);
+		return 0;
+	};
+	CHECK(run_calibrate_command(paths, {"--device", "hip", "--output", cal_file},
+	                            hip_only_runner, hip_attached) == 0);
+	CalibrationProfile saved;
+	CHECK(load_calibration_profile(cal_file, saved) == 0);
+	CHECK(!saved.host.metal_probed);
+	CHECK(saved.host.hip_present);
+	CHECK(saved.measurements.has_hip);
+
+	/* 2. Now run model calibration with --device metal: must NOT pass --skip-host-probe
+	 *    because Metal was never probed, AND must preserve existing HIP host data! */
+	bool saw_skip = true;
+	std::string seen_model_arg;
+	auto metal_model_runner = [&](const std::vector<std::string> &argv,
+	                              std::string &stdout_out,
+	                              std::string &stderr_out) -> int {
+		stderr_out.clear();
+		saw_skip = std::find(argv.begin(), argv.end(), "--skip-host-probe") != argv.end();
+		for (size_t i = 0u; i + 1u < argv.size(); ++i) {
+			if (argv[i] == "--model")
+				seen_model_arg = argv[i + 1u];
+		}
+		stdout_out = make_host_probe_json(
+			live, false, true,
+			"qwen3|mlx_affine|36|4096|4500000000|mlx-community--Qwen3-8B-4bit",
+			"mlx-community--Qwen3-8B-4bit");
+		return 0;
+	};
+	CHECK(run_calibrate_command(paths,
+	                            {dummy_m, "--device", "metal", "--output", cal_file, "--no-pull"},
+	                            metal_model_runner, hip_attached) == 0);
+	CHECK(!saw_skip);
+	CHECK(!seen_model_arg.empty() && seen_model_arg[0] == '/');
+	CHECK(load_calibration_profile(cal_file, saved) == 0);
+	CHECK(saved.host.metal_probed);
+	CHECK(saved.host.supports_metal4);
+	CHECK(saved.host.hip_present);          /* preserved from prior HIP probe */
+	CHECK(saved.measurements.has_hip);      /* preserved from prior HIP probe */
+	CHECK(saved.defaults.hip_split_ratio > 0.0f); /* derived from merged Metal + HIP */
+	CHECK(saved.defaults.metal_matmul_path == "mpp");
+	CHECK(saved.models.size() == 1u);
+
+	/* 3. Now run --device hip host+model sweep for the SAME model:
+	 *    must preserve Metal host fields AND Metal model fields, promoting device="both". */
+	auto hip_model_runner = [&](const std::vector<std::string> &,
+	                            std::string &stdout_out,
+	                            std::string &stderr_out) -> int {
+		stderr_out.clear();
+		JsonValue root;
+		if (json_parse(make_host_probe_json(
+			               live, true, true,
+			               "qwen3|mlx_affine|36|4096|4500000000|mlx-community--Qwen3-8B-4bit",
+			               "mlx-community--Qwen3-8B-4bit"),
+			       root) != 0)
+			return -EINVAL;
+		root["host"]["metal_device"]    = "";
+		root["host"]["metal_ws_bytes"]  = 0;
+		root["host"]["supports_metal4"] = false;
+		root["measurements"]["metal"]   = JsonValue::make_object();
+		root["model"]["device"]         = "hip";
+		root["model"]["matmul_path"]    = "";
+		root["model"]["metal_chunk_samples"] = JsonValue::make_array();
+		JsonValue hchunks = JsonValue::make_array();
+		{
+			JsonValue s = JsonValue::make_object();
+			s["chunk_size"]  = 1024u;
+			s["prefill_tps"] = 4200.0;
+			hchunks.push_back(std::move(s));
+		}
+		root["model"]["hip_chunk_samples"] = std::move(hchunks);
+		stdout_out = json_stringify(root);
+		return 0;
+	};
+	/* Run host-only --device hip first: must preserve Metal host data AND saved models. */
+	auto hip_host_only = [&](const std::vector<std::string> &argv,
+	                         std::string &stdout_out,
+	                         std::string &stderr_out) -> int {
+		int rc = hip_only_runner(argv, stdout_out, stderr_out);
+		return rc;
+	};
+	CHECK(run_calibrate_command(paths, {"--device", "hip", "--output", cal_file},
+	                            hip_host_only, hip_attached) == 0);
+	CHECK(load_calibration_profile(cal_file, saved) == 0);
+	CHECK(saved.host.metal_probed);
+	CHECK(saved.host.supports_metal4);
+	CHECK(saved.measurements.metal.mem_bw_gbps > 0.0);
+	CHECK(saved.models.size() == 1u);
+
+	/* Run model sweep on HIP for same model (skip_host_probe=true now since HIP data exists). */
+	auto hip_model_skip_runner = [&](const std::vector<std::string> &argv,
+	                                 std::string &stdout_out,
+	                                 std::string &stderr_out) -> int {
+		saw_skip = std::find(argv.begin(), argv.end(), "--skip-host-probe") != argv.end();
+		int rc = hip_model_runner(argv, stdout_out, stderr_out);
+		if (rc != 0)
+			return rc;
+		JsonValue root;
+		if (json_parse(stdout_out, root) != 0)
+			return -EINVAL;
+		if (saw_skip)
+			root["has_host"] = false;
+		stdout_out = json_stringify(root);
+		return 0;
+	};
+	CHECK(run_calibrate_command(paths,
+	                            {dummy_m, "--device", "hip", "--output", cal_file, "--no-pull"},
+	                            hip_model_skip_runner, hip_attached) == 0);
+	CHECK(saw_skip);
+	CHECK(load_calibration_profile(cal_file, saved) == 0);
+	const CalibrationModelEntry me =
+		saved.models.at("qwen3|mlx_affine|36|4096|4500000000|mlx-community--Qwen3-8B-4bit");
+	CHECK(me.prefill_chunk_metal > 0u);
+	CHECK(me.prefill_chunk_hip == 1024u);
+	CHECK(me.device == "both");
+
+	/* 4. Re-running host-only --device metal preserves HIP measurements AND saved models. */
+	auto metal_only_runner = [&](const std::vector<std::string> &,
+	                             std::string &stdout_out,
+	                             std::string &stderr_out) -> int {
+		stderr_out.clear();
+		stdout_out = make_host_probe_json(live, false, false);
+		return 0;
+	};
+	CHECK(run_calibrate_command(paths, {"--device", "metal", "--output", cal_file},
+	                            metal_only_runner, hip_attached) == 0);
+	CHECK(load_calibration_profile(cal_file, saved) == 0);
+	CHECK(saved.host.hip_present);
+	CHECK(saved.measurements.has_hip);
+	CHECK(saved.models.size() == 1u);
+
+	/* 5. reset --model handles uncached owner/repo and bare repo suffix without cross-org delete. */
+	CalibrationModelEntry other_org = me;
+	other_org.display_name          = "other-org--Qwen3-8B-4bit";
+	saved.models["qwen3|mlx_affine|36|4096|4500000000|other-org--Qwen3-8B-4bit"] = other_org;
+	CHECK(save_calibration_profile(cal_file, saved) == 0);
+
+	CHECK(run_calibrate_command(paths,
+	                            {"reset", "--model", "mlx-community/Qwen3-8B-4bit",
+	                             "--calibration", cal_file},
+	                            metal_only_runner, hip_attached) == 0);
+	CHECK(load_calibration_profile(cal_file, saved) == 0);
+	CHECK(saved.models.size() == 1u);
+	CHECK(saved.models.count("qwen3|mlx_affine|36|4096|4500000000|other-org--Qwen3-8B-4bit") == 1u);
+
+	CHECK(run_calibrate_command(paths,
+	                            {"reset", "--model", "Qwen3-8B-4bit", "--calibration", cal_file},
+	                            metal_only_runner, hip_attached) == 0);
+	CHECK(load_calibration_profile(cal_file, saved) == 0);
+	CHECK(saved.models.empty());
+
+	/* 6. show --json reports PARTIAL when a Metal-only profile sees a newly attached eGPU. */
+	saved.host.hip_present     = false;
+	saved.host.hip_device_name.clear();
+	saved.host.hip_vram_total_bytes = 0u;
+	saved.measurements.has_hip = false;
+	CHECK(save_calibration_profile(cal_file, saved) == 0);
+
+	int pipefd[2]{-1, -1};
+	CHECK(::pipe(pipefd) == 0);
+	std::fflush(stdout);
+	const int saved_stdout = ::dup(STDOUT_FILENO);
+	CHECK(saved_stdout >= 0);
+	CHECK(::dup2(pipefd[1], STDOUT_FILENO) >= 0);
+	::close(pipefd[1]);
+	const int show_rc = run_calibrate_command(
+		paths, {"show", "--calibration", cal_file, "--json"}, metal_only_runner, hip_attached);
+	std::fflush(stdout);
+	::dup2(saved_stdout, STDOUT_FILENO);
+	::close(saved_stdout);
+	std::string show_out;
+	char buf[1024];
+	ssize_t n = 0;
+	while ((n = ::read(pipefd[0], buf, sizeof(buf))) > 0)
+		show_out.append(buf, static_cast<size_t>(n));
+	::close(pipefd[0]);
+	CHECK(show_rc == 0);
+	JsonValue show_json;
+	CHECK(json_parse(show_out, show_json) == 0);
+	CHECK(show_json.is_object());
+	CHECK(show_json.find("status") && show_json.find("status")->as_string() == "PARTIAL");
+
+	(void)::unlink(cal_file.c_str());
+	(void)::unlink(dummy_m.c_str());
+	(void)::rmdir(dir.c_str());
 }
 
 } /* namespace */
@@ -307,6 +588,7 @@ int main()
 {
 	test_host_dry_run_save_merge_show_and_reset();
 	test_router_calibration_flags_and_child_forwarding();
+	test_single_backend_merge_skip_probe_show_partial_and_hf_reset();
 
 	if (g_failures != 0) {
 		std::fprintf(stderr, "test_cinder_calibrate: %d failure(s)\n", g_failures);
