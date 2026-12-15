@@ -399,10 +399,49 @@ bool hf_map_whisper_tensor_name(const std::string &raw, std::string &out_canon)
 	return false;
 }
 
+bool hf_map_qwen3_tts_tensor_name(const std::string &raw, std::string &out_canon)
+{
+	std::string s = raw;
+	if (starts_with(s, "model."))
+		s = s.substr(6u);
+	if (starts_with(s, "talker.") || starts_with(s, "speaker_encoder.")) {
+		out_canon = s;
+		return true;
+	}
+	return false;
+}
+
 uint64_t hf_expected_in_dim_for_canonical(const std::string &canon, const ModelConfig &cfg)
 {
 	if (starts_with(canon, "vision."))
 		return 0u; /* ViT widths are unrelated to the text decoder's d_model */
+	if (starts_with(canon, "talker.")) {
+		if (canon == "talker.model.text_embedding.weight" ||
+		    canon == "talker.text_projection.linear_fc1.weight" ||
+		    canon == "talker.text_projection.linear_fc2.weight")
+			return cfg.tts.text_hidden_size;
+		if (starts_with(canon, "talker.code_predictor.")) {
+			if (canon == "talker.code_predictor.small_to_mtp_projection.weight" ||
+			    starts_with(canon, "talker.code_predictor.model.codec_embedding."))
+				return cfg.tts.hidden_size;
+			if (ends_with(canon, ".self_attn.o_proj.weight"))
+				return static_cast<uint64_t>(cfg.tts.cp_num_attention_heads) *
+				       cfg.tts.cp_head_dim;
+			if (ends_with(canon, ".mlp.down_proj.weight"))
+				return cfg.tts.cp_intermediate_size;
+			if (ends_with(canon, ".weight"))
+				return cfg.tts.cp_hidden_size;
+			return 0u;
+		}
+		if (ends_with(canon, ".self_attn.o_proj.weight"))
+			return static_cast<uint64_t>(cfg.tts.num_attention_heads) *
+			       cfg.tts.head_dim;
+		if (ends_with(canon, ".mlp.down_proj.weight"))
+			return cfg.tts.intermediate_size;
+		if (ends_with(canon, ".weight"))
+			return cfg.tts.hidden_size;
+		return 0u;
+	}
 	if (starts_with(canon, "whisper.")) {
 		if (ends_with(canon, ".fc2.weight")) {
 			return starts_with(canon, "whisper.encoder.") ? cfg.whisper.encoder_ffn_dim
@@ -1457,6 +1496,127 @@ int hf_parse_model_config_json(const JsonValue &config_json,
 		out_cfg.d_ff = w.decoder_ffn_dim;
 		out_cfg.max_seq_len = w.max_target_positions;
 		out_cfg.tied_embeddings = w.tied_embeddings;
+		return 0;
+	}
+
+	if (mtype == "qwen3_tts") {
+		out_cfg.arch = ArchKind::Qwen3Tts;
+		out_cfg.arch_name = "qwen3_tts";
+		out_cfg.encoder.task = ModelTask::TextToSpeech;
+		Qwen3TtsConfig &t = out_cfg.tts;
+		t = Qwen3TtsConfig{};
+
+		if (const JsonValue *ms = rt->find("tts_model_size"); ms && ms->is_string())
+			t.model_size = ms->as_string();
+		if (const JsonValue *mt = rt->find("tts_model_type"); mt && mt->is_string()) {
+			const std::string mts = tts_ascii_lower(mt->as_string());
+			if (mts == "voice_design")
+				t.mode = Qwen3TtsMode::VoiceDesign;
+			else if (mts == "base")
+				t.mode = Qwen3TtsMode::Base;
+			else
+				t.mode = Qwen3TtsMode::CustomVoice;
+		}
+		json_i32_any(rt, rt, "im_start_token_id", t.im_start_token_id);
+		json_i32_any(rt, rt, "im_end_token_id", t.im_end_token_id);
+		json_i32_any(rt, rt, "assistant_token_id", t.assistant_token_id);
+		json_i32_any(rt, rt, "tts_bos_token_id", t.tts_bos_token_id);
+		json_i32_any(rt, rt, "tts_eos_token_id", t.tts_eos_token_id);
+		json_i32_any(rt, rt, "tts_pad_token_id", t.tts_pad_token_id);
+
+		const JsonValue *tk = rt->find("talker_config");
+		if (!tk || !tk->is_object()) {
+			set_err(err, "missing talker_config in qwen3_tts config.json");
+			return -EINVAL;
+		}
+		get_u32_any(tk, tk, "hidden_size", t.hidden_size);
+		get_u32_any(tk, tk, "text_hidden_size", t.text_hidden_size);
+		get_u32_any(tk, tk, "intermediate_size", t.intermediate_size);
+		get_u32_any(tk, tk, "num_hidden_layers", t.num_hidden_layers);
+		get_u32_any(tk, tk, "num_attention_heads", t.num_attention_heads);
+		get_u32_any(tk, tk, "num_key_value_heads", t.num_key_value_heads);
+		get_u32_any(tk, tk, "head_dim", t.head_dim);
+		get_u32_any(tk, tk, "vocab_size", t.vocab_size);
+		get_u32_any(tk, tk, "text_vocab_size", t.text_vocab_size);
+		get_u32_any(tk, tk, "max_position_embeddings", t.max_position_embeddings);
+		get_u32_any(tk, tk, "num_code_groups", t.num_code_groups);
+		get_f32_any(tk, tk, "rms_norm_eps", t.rms_norm_eps);
+		get_f32_any(tk, tk, "rope_theta", t.rope_theta);
+
+		if (const JsonValue *rs = tk->find("rope_scaling"); rs && rs->is_object()) {
+			if (const JsonValue *iv = rs->find("interleaved"); iv && iv->is_bool())
+				t.mrope_interleaved = iv->as_bool();
+			if (const JsonValue *ms = rs->find("mrope_section");
+			    ms && ms->is_array() && ms->as_array().size() == 3u) {
+				for (size_t i = 0u; i < 3u; ++i) {
+					if (ms->as_array()[i].is_number())
+						t.mrope_section[i] = static_cast<uint32_t>(
+							ms->as_array()[i].as_int(0));
+				}
+			}
+		}
+
+		json_i32_any(tk, tk, "codec_pad_id", t.codec_pad_id);
+		json_i32_any(tk, tk, "codec_bos_id", t.codec_bos_id);
+		json_i32_any(tk, tk, "codec_eos_token_id", t.codec_eos_token_id);
+		json_i32_any(tk, tk, "codec_think_id", t.codec_think_id);
+		json_i32_any(tk, tk, "codec_nothink_id", t.codec_nothink_id);
+		json_i32_any(tk, tk, "codec_think_bos_id", t.codec_think_bos_id);
+		json_i32_any(tk, tk, "codec_think_eos_id", t.codec_think_eos_id);
+
+		if (const JsonValue *sp = tk->find("spk_id"); sp && sp->is_object()) {
+			for (const auto &kv : sp->as_object()) {
+				if (kv.second.is_number()) {
+					t.spk_id[tts_ascii_lower(kv.first)] =
+						static_cast<int32_t>(kv.second.as_int(-1));
+				}
+			}
+		}
+		if (const JsonValue *sd = tk->find("spk_is_dialect"); sd && sd->is_object()) {
+			for (const auto &kv : sd->as_object()) {
+				if (kv.second.is_string() && !kv.second.as_string().empty()) {
+					t.spk_is_dialect[tts_ascii_lower(kv.first)] =
+						tts_ascii_lower(kv.second.as_string());
+				}
+			}
+		}
+		if (const JsonValue *cl = tk->find("codec_language_id"); cl && cl->is_object()) {
+			for (const auto &kv : cl->as_object()) {
+				if (kv.second.is_number()) {
+					t.codec_language_id[tts_ascii_lower(kv.first)] =
+						static_cast<int32_t>(kv.second.as_int(-1));
+				}
+			}
+		}
+
+		if (const JsonValue *cp = tk->find("code_predictor_config");
+		    cp && cp->is_object()) {
+			get_u32_any(cp, cp, "hidden_size", t.cp_hidden_size);
+			get_u32_any(cp, cp, "intermediate_size", t.cp_intermediate_size);
+			get_u32_any(cp, cp, "num_hidden_layers", t.cp_num_hidden_layers);
+			get_u32_any(cp, cp, "num_attention_heads", t.cp_num_attention_heads);
+			get_u32_any(cp, cp, "num_key_value_heads", t.cp_num_key_value_heads);
+			get_u32_any(cp, cp, "head_dim", t.cp_head_dim);
+			get_u32_any(cp, cp, "vocab_size", t.cp_vocab_size);
+			get_u32_any(cp, cp, "num_code_groups", t.num_code_groups);
+			get_f32_any(cp, cp, "rms_norm_eps", t.cp_rms_norm_eps);
+			get_f32_any(cp, cp, "rope_theta", t.cp_rope_theta);
+		}
+		t.has_small_to_mtp_projection = (t.hidden_size != t.cp_hidden_size);
+
+		if (!t.valid()) {
+			set_err(err, "incomplete or invalid qwen3_tts config.json");
+			return -EINVAL;
+		}
+		out_cfg.vocab_size = t.vocab_size;
+		out_cfg.d_model = t.hidden_size;
+		out_cfg.n_layers = t.num_hidden_layers;
+		out_cfg.n_heads = t.num_attention_heads;
+		out_cfg.n_kv_heads = t.num_key_value_heads;
+		out_cfg.head_dim = t.head_dim;
+		out_cfg.d_ff = t.intermediate_size;
+		out_cfg.max_seq_len = t.max_position_embeddings;
+		out_cfg.tied_embeddings = false;
 		return 0;
 	}
 
@@ -3218,6 +3378,91 @@ int hf_parse_whisper_sidecars(const std::string &dir_path, WhisperConfig &out_cf
 	return 0;
 }
 
+int hf_parse_qwen3_tts_sidecars(const std::string &dir_path, Qwen3TtsConfig &out_cfg,
+                                std::string *err)
+{
+	if (dir_path.empty())
+		return 0;
+	/* Optional generation_config.json */
+	{
+		std::string raw;
+		if (hf_read_file_string(hf_join_path(dir_path, "generation_config.json"), raw)) {
+			JsonValue gc;
+			if (json_parse(raw, gc, err) != 0 || !gc.is_object()) {
+				if (err && err->empty())
+					*err = "invalid Qwen3-TTS generation_config.json";
+				return -EINVAL;
+			}
+			get_f32_any(&gc, &gc, "temperature", out_cfg.default_temperature);
+			get_f32_any(&gc, &gc, "top_p", out_cfg.default_top_p);
+			json_i32_any(&gc, &gc, "top_k", out_cfg.default_top_k);
+			get_f32_any(&gc, &gc, "repetition_penalty",
+			            out_cfg.default_repetition_penalty);
+			get_f32_any(&gc, &gc, "subtalker_temperature",
+			            out_cfg.subtalker_temperature);
+			get_f32_any(&gc, &gc, "subtalker_top_p", out_cfg.subtalker_top_p);
+			json_i32_any(&gc, &gc, "subtalker_top_k", out_cfg.subtalker_top_k);
+			get_u32_any(&gc, &gc, "max_new_tokens", out_cfg.default_max_new_tokens);
+		}
+	}
+	/* Speech tokenizer config: <dir>/speech_tokenizer/config.json */
+	const std::string st_dir = hf_join_path(dir_path, "speech_tokenizer");
+	out_cfg.speech_tokenizer_dir = st_dir;
+	{
+		std::string raw;
+		if (hf_read_file_string(hf_join_path(st_dir, "config.json"), raw)) {
+			JsonValue sc;
+			if (json_parse(raw, sc, err) != 0 || !sc.is_object()) {
+				if (err && err->empty())
+					*err = "invalid speech_tokenizer/config.json";
+				return -EINVAL;
+			}
+			get_u32_any(&sc, &sc, "output_sample_rate", out_cfg.output_sample_rate);
+			get_u32_any(&sc, &sc, "decode_upsample_rate", out_cfg.decode_upsample_rate);
+			if (const JsonValue *dc = sc.find("decoder_config");
+			    dc && dc->is_object()) {
+				get_u32_any(dc, dc, "codebook_dim", out_cfg.dec_codebook_dim);
+				get_u32_any(dc, dc, "codebook_size", out_cfg.dec_codebook_size);
+				get_u32_any(dc, dc, "latent_dim", out_cfg.dec_latent_dim);
+				get_u32_any(dc, dc, "decoder_dim", out_cfg.dec_decoder_dim);
+				get_u32_any(dc, dc, "hidden_size", out_cfg.dec_hidden_size);
+				get_u32_any(dc, dc, "intermediate_size",
+				            out_cfg.dec_intermediate_size);
+				get_u32_any(dc, dc, "num_hidden_layers",
+				            out_cfg.dec_num_hidden_layers);
+				get_u32_any(dc, dc, "num_attention_heads",
+				            out_cfg.dec_num_attention_heads);
+				get_u32_any(dc, dc, "num_key_value_heads",
+				            out_cfg.dec_num_key_value_heads);
+				get_u32_any(dc, dc, "head_dim", out_cfg.dec_head_dim);
+				get_u32_any(dc, dc, "sliding_window", out_cfg.dec_sliding_window);
+				get_f32_any(dc, dc, "rms_norm_eps", out_cfg.dec_rms_norm_eps);
+				get_f32_any(dc, dc, "rope_theta", out_cfg.dec_rope_theta);
+				auto parse_u32_arr = [](const JsonValue *a,
+				                        std::vector<uint32_t> &dst) {
+					if (!a || !a->is_array())
+						return;
+					dst.clear();
+					for (const JsonValue &v : a->as_array()) {
+						if (v.is_number() && v.as_int(0) > 0)
+							dst.push_back(
+								static_cast<uint32_t>(v.as_int(0)));
+					}
+				};
+				parse_u32_arr(dc->find("upsampling_ratios"),
+				              out_cfg.dec_upsampling_ratios);
+				parse_u32_arr(dc->find("upsample_rates"),
+				              out_cfg.dec_upsample_rates);
+			}
+		}
+	}
+	if (!out_cfg.valid()) {
+		set_err(err, "invalid Qwen3-TTS sidecar configuration");
+		return -EINVAL;
+	}
+	return 0;
+}
+
 void hf_reconcile_model_config(
 	const std::function<const TensorView *(const std::string &)> &find_tensor,
 	ModelConfig &cfg)
@@ -3227,6 +3472,12 @@ void hf_reconcile_model_config(
 	if (cfg.arch == ArchKind::Whisper) {
 		cfg.whisper.tied_embeddings = (find_tensor("whisper.proj_out.weight") == nullptr);
 		cfg.tied_embeddings = cfg.whisper.tied_embeddings;
+		return;
+	}
+	if (cfg.arch == ArchKind::Qwen3Tts) {
+		const auto *proj_t =
+			find_tensor("talker.code_predictor.small_to_mtp_projection.weight");
+		cfg.tts.has_small_to_mtp_projection = (proj_t != nullptr);
 		return;
 	}
 	const bool has_output_weight = (find_tensor("output.weight") != nullptr);

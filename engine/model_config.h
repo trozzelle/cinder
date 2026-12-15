@@ -12,6 +12,7 @@
 #define CINDER_ENGINE_MODEL_CONFIG_H
 
 #include "audio_config.h"
+#include "tts_config.h"
 
 #include <cmath>
 #include <cstddef>
@@ -45,6 +46,7 @@ enum class ArchKind : uint32_t {
 	Llama4 = 17,  /* Meta Llama 4 (iRoPE, chunked attn, temp tuning, weightless QK-norm, MoE) */
 	Gemma4 =
 		18, /* Google Gemma 4 text (heterogeneous head_dim, k_eq_v, KV sharing, PLE, parallel MoE) */
+	Qwen3Tts = 19, /* Qwen3-TTS 12 Hz dual-track talker + speech tokenizer decoder */
 };
 
 enum class FfnActivation : uint8_t {
@@ -538,6 +540,7 @@ enum class ModelTask : uint8_t {
 	CrossEncoderRerank = 2, /* Bidirectional cross-encoder with sequence classification head */
 	CausalRerank = 3,       /* Causal LM configured as yes/no reranker (e.g. Qwen3-Reranker) */
 	SpeechToText = 4,       /* Dedicated Whisper speech-to-text model */
+	TextToSpeech = 5,       /* Dedicated Qwen3-TTS text-to-speech model */
 };
 
 /* How embed_sequence() pools the per-token final hidden states into one vector. */
@@ -711,6 +714,8 @@ struct ModelConfig {
 	EncoderParams encoder;
 	/* Dedicated Whisper speech-to-text parameters (arch == ArchKind::Whisper) */
 	WhisperConfig whisper;
+	/* Dedicated Qwen3-TTS text-to-speech parameters (arch == ArchKind::Qwen3Tts) */
+	Qwen3TtsConfig tts;
 
 	/*
 	 * DeepSeek-family MoE routing (noaux_tc / group_limited_greedy) and expert
@@ -940,6 +945,10 @@ struct ModelConfig {
 	bool is_whisper() const
 	{
 		return arch == ArchKind::Whisper;
+	}
+	bool is_tts() const
+	{
+		return arch == ArchKind::Qwen3Tts;
 	}
 	bool is_bidirectional() const
 	{

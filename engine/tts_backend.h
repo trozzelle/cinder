@@ -1,0 +1,220 @@
+/*
+ * Cinder: engine/tts_backend.h
+ *
+ * Format-agnostic TtsBackend interface and shared Qwen3-TTS host weight loader
+ * (materializing talker.* via ModelStore::materialize_bundle() +
+ * dequant_weight_row() for full ADR 0002 compliance, and loading
+ * speech_tokenizer/model.safetensors decoder.* via SafetensorsHfArchive).
+ */
+#ifndef CINDER_ENGINE_TTS_BACKEND_H
+#define CINDER_ENGINE_TTS_BACKEND_H
+
+#include "model_store.h"
+#include "tts_config.h"
+
+#include <cerrno>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace cinder
+{
+
+struct TtsLinearF32 {
+	uint32_t out_dim = 0u;
+	uint32_t in_dim = 0u;
+	std::vector<float> weight; /* [out_dim, in_dim] row-major */
+	std::vector<float> bias;   /* [out_dim] or empty */
+};
+
+struct TtsConv1dF32 {
+	uint32_t out_channels = 0u;
+	uint32_t in_channels = 0u; /* per-group in_channels when groups > 1 */
+	uint32_t kernel_size = 0u;
+	uint32_t stride = 1u;
+	uint32_t dilation = 1u;
+	uint32_t groups = 1u;
+	std::vector<float> weight; /* [out_channels, in_channels, kernel_size] */
+	std::vector<float> bias;   /* [out_channels] */
+};
+
+struct TtsConvTranspose1dF32 {
+	uint32_t in_channels = 0u;
+	uint32_t out_channels = 0u;
+	uint32_t kernel_size = 0u;
+	uint32_t stride = 1u;
+	std::vector<float> weight; /* [in_channels, out_channels, kernel_size] */
+	std::vector<float> bias;   /* [out_channels] */
+};
+
+struct TtsSnakeBetaF32 {
+	std::vector<float> alpha; /* [channels], raw log-frequency (applied as exp(alpha)) */
+	std::vector<float> beta;  /* [channels], raw log-magnitude (applied as exp(beta)) */
+};
+
+struct TtsQwen3LayerWeights {
+	std::vector<float> input_ln;     /* [hidden] */
+	std::vector<float> post_attn_ln; /* [hidden] */
+	std::vector<float> q_norm;       /* [head_dim] (empty if absent, e.g. pre_transformer) */
+	std::vector<float> k_norm;       /* [head_dim] (empty if absent) */
+	std::vector<float> attn_scale;   /* [hidden] LayerScale (pre_transformer only; empty else) */
+	std::vector<float> mlp_scale;    /* [hidden] LayerScale (pre_transformer only; empty else) */
+	TtsLinearF32 q_proj;
+	TtsLinearF32 k_proj;
+	TtsLinearF32 v_proj;
+	TtsLinearF32 o_proj;
+	TtsLinearF32 gate_proj;
+	TtsLinearF32 up_proj;
+	TtsLinearF32 down_proj;
+};
+
+struct TtsConvNeXtWeights {
+	TtsConv1dF32 dwconv;            /* depthwise causal k=7, groups=dim */
+	std::vector<float> norm_w;      /* [dim] */
+	std::vector<float> norm_b;      /* [dim] */
+	TtsLinearF32 pwconv1;           /* [4*dim, dim] + bias */
+	TtsLinearF32 pwconv2;           /* [dim, 4*dim] + bias */
+	std::vector<float> gamma;       /* [dim] */
+};
+
+struct TtsUpsampleStageWeights {
+	TtsConvTranspose1dF32 conv_t; /* [latent, latent, factor], stride=factor */
+	TtsConvNeXtWeights convnext;
+};
+
+struct TtsDecoderResUnitWeights {
+	TtsSnakeBetaF32 act1;
+	TtsConv1dF32 conv1; /* causal k=7, dilation in {1, 3, 9} */
+	TtsSnakeBetaF32 act2;
+	TtsConv1dF32 conv2; /* k=1 */
+};
+
+struct TtsDecoderBlockWeights {
+	TtsSnakeBetaF32 snake;
+	TtsConvTranspose1dF32 conv_t; /* k = 2*rate, stride = rate */
+	TtsDecoderResUnitWeights res_units[3];
+};
+
+struct TtsSpeechDecoderWeights {
+	/* Pre-normalized RVQ codebooks: embedding_sum / max(cluster_usage, 1e-5) */
+	uint32_t vq_dim = 256u;
+	std::vector<float> rvq_first_codebook;      /* [codebook_size, vq_dim] */
+	TtsLinearF32 rvq_first_out_proj;            /* [codebook_dim, vq_dim] */
+	std::vector<std::vector<float>> rvq_rest_codebooks; /* [num_code_groups - 1][codebook_size * vq_dim] */
+	TtsLinearF32 rvq_rest_out_proj;             /* [codebook_dim, vq_dim] */
+
+	TtsConv1dF32 pre_conv; /* causal [latent_dim, codebook_dim, 3] */
+
+	TtsLinearF32 pre_tf_in_proj; /* [dec_hidden, latent_dim] + bias */
+	std::vector<TtsQwen3LayerWeights> pre_tf_layers;
+	std::vector<float> pre_tf_norm; /* [dec_hidden] */
+	TtsLinearF32 pre_tf_out_proj;   /* [latent_dim, dec_hidden] + bias */
+
+	std::vector<TtsUpsampleStageWeights> upsample;
+	TtsConv1dF32 dec_in_conv; /* causal [decoder_dim, latent_dim, 7] */
+	std::vector<TtsDecoderBlockWeights> dec_blocks;
+	TtsSnakeBetaF32 dec_out_snake;
+	TtsConv1dF32 dec_out_conv; /* causal [1, out_dim, 7] */
+};
+
+struct TtsHostWeights {
+	/* Text embedding & 2-layer SiLU projection (used on host for prompt & step inputs) */
+	std::vector<float> text_embedding; /* [text_vocab_size, text_hidden_size] */
+	TtsLinearF32 text_proj_fc1;        /* [text_hidden_size, text_hidden_size] + bias */
+	TtsLinearF32 text_proj_fc2;        /* [hidden_size, text_hidden_size] + bias */
+
+	/* Talker */
+	std::vector<float> talker_codec_embedding; /* [vocab_size, hidden_size] */
+	std::vector<TtsQwen3LayerWeights> talker_layers;
+	std::vector<float> talker_norm; /* [hidden_size] */
+	TtsLinearF32 talker_codec_head; /* [vocab_size, hidden_size] */
+
+	/* CodePredictor */
+	bool has_small_to_mtp = false;
+	TtsLinearF32 small_to_mtp_proj; /* [cp_hidden_size, hidden_size] + bias (1.7B) */
+	std::vector<std::vector<float>> cp_codec_embeddings; /* [num_code_groups - 1][cp_vocab_size * hidden_size] */
+	std::vector<TtsQwen3LayerWeights> cp_layers;
+	std::vector<float> cp_norm; /* [cp_hidden_size] */
+	std::vector<TtsLinearF32> cp_lm_heads; /* [num_code_groups - 1][cp_vocab_size, cp_hidden_size] */
+
+	/* 12 Hz Speech Tokenizer Decoder */
+	TtsSpeechDecoderWeights decoder;
+};
+
+/*
+ * Materialize and dequantize all Qwen3-TTS `talker.*` tensors from `store` via
+ * ModelStore::materialize_bundle() + dequant_weight_row(), and load the 12 Hz
+ * speech tokenizer decoder from `<cfg.speech_tokenizer_dir>/model.safetensors`
+ * via SafetensorsHfArchive.
+ */
+int tts_load_host_weights(const ModelStore &store, const Qwen3TtsConfig &cfg, TtsHostWeights &out,
+                          std::string *err = nullptr);
+
+/*
+ * Load only the lightweight host-side embedding & projection tables needed by
+ * Qwen3TtsEngine for prompt construction and step embedding synthesis
+ * (`text_embedding`, `text_proj_fc{1,2}`, `talker_codec_embedding`, `cp_codec_embeddings`).
+ */
+int tts_load_embedding_tables(const ModelStore &store, const Qwen3TtsConfig &cfg,
+                              TtsHostWeights &out, std::string *err = nullptr);
+
+/* Symmetric compute backend for Qwen3-TTS Talker, CodePredictor & 12 Hz Decoder. */
+class TtsBackend
+{
+public:
+	virtual ~TtsBackend() = default;
+
+	virtual const char *name() const = 0;
+
+	/* Load weights and allocate reusable KV caches and scratch buffers. */
+	virtual int init(const ModelStore &store, const Qwen3TtsConfig &cfg,
+	                 std::string *err = nullptr) = 0;
+
+	/* Reset the 28-layer Talker KV cache between utterances. */
+	virtual void reset_talker_kv() = 0;
+
+	/* Reset the 5-layer CodePredictor 17-token KV cache between 12.5 Hz frames. */
+	virtual void reset_code_predictor_kv() = 0;
+
+	/*
+	 * Run 28-layer Talker forward for `n_tokens` continuous input embeddings
+	 * (`inputs_embeds`: `[n_tokens, hidden_size]` FP32) placed at `[start_pos, start_pos + n_tokens)`.
+	 * Returns:
+	 *   - `out_last_hidden`: `[hidden_size]` post-norm hidden state of the final token
+	 *   - `out_logits`: `[vocab_size]` codec-0 logits for the final token
+	 */
+	virtual int talker_forward(const float *inputs_embeds, uint32_t n_tokens,
+	                           uint32_t start_pos, std::vector<float> &out_last_hidden,
+	                           std::vector<float> &out_logits,
+	                           std::string *err = nullptr) = 0;
+
+	/*
+	 * Run 5-layer CodePredictor forward for `n_tokens` embeddings in Talker space
+	 * (`inputs_embeds`: `[n_tokens, hidden_size]` FP32 — projected internally via
+	 * `small_to_mtp_projection` when `hidden_size != cp_hidden_size`) placed at
+	 * `[start_pos, start_pos + n_tokens)`, returning `[cp_vocab_size]` logits from
+	 * `cp_lm_heads[group_idx]` (`group_idx` in `0 .. num_code_groups - 2`).
+	 */
+	virtual int code_predictor_step(const float *inputs_embeds, uint32_t n_tokens,
+	                                uint32_t start_pos, uint32_t group_idx,
+	                                std::vector<float> &out_logits,
+	                                std::string *err = nullptr) = 0;
+
+	/*
+	 * Decode `[n_frames, num_code_groups]` discrete codec IDs (row-major: frame `t`,
+	 * group `g` at `codes[t * num_code_groups + g]`) into `n_frames * decode_upsample_rate`
+	 * mono FP32 samples in `[-1.0, 1.0]` at `output_sample_rate` (24 kHz).
+	 */
+	virtual int decode_audio_codes(const int32_t *codes, uint32_t n_frames,
+	                               std::vector<float> &out_pcm_24k,
+	                               std::string *err = nullptr) = 0;
+};
+
+std::unique_ptr<TtsBackend> create_cpu_tts_backend();
+std::unique_ptr<TtsBackend> create_metal_tts_backend();
+std::unique_ptr<TtsBackend> create_hip_tts_backend();
+
+} /* namespace cinder */
+
+#endif /* CINDER_ENGINE_TTS_BACKEND_H */

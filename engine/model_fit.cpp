@@ -793,6 +793,8 @@ const char *fit_arch_name(ArchKind a)
 		return "llama4";
 	case ArchKind::Gemma4:
 		return "gemma4";
+	case ArchKind::Qwen3Tts:
+		return "qwen3_tts";
 	}
 
 	return "unknown";

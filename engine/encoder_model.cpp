@@ -261,6 +261,8 @@ const char *model_task_name(ModelTask t)
 		return "rerank";
 	case ModelTask::SpeechToText:
 		return "audio_transcription";
+	case ModelTask::TextToSpeech:
+		return "audio_speech";
 	}
 	return "generation";
 }
