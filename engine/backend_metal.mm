@@ -1594,8 +1594,7 @@ public:
 				}
 
 				[enc endEncoding];
-				[cb commit];
-				track_cb(cb);
+				commit_cb(cb);
 			}
 		}
 		gemma4_ple_cur_tokens_ = n_tokens;
@@ -1772,9 +1771,11 @@ public:
 			return -EINVAL;
 		int rc = 0;
 		@autoreleasepool {
-			id<MTLBuffer> rb = upload_raw_buf(row_indices, static_cast<size_t>(n_rows) * sizeof(uint32_t));
-			id<MTLBuffer> eb = upload_raw_buf(embeddings,
-							  static_cast<size_t>(n_rows) * cfg_.d_model * sizeof(float));
+			id<MTLBuffer> rb = upload_transient_buf(
+				row_indices, static_cast<size_t>(n_rows) * sizeof(uint32_t));
+			id<MTLBuffer> eb = upload_transient_buf(
+				embeddings,
+				static_cast<size_t>(n_rows) * cfg_.d_model * sizeof(float));
 			if (rb == nil || eb == nil) {
 				rc = -ENOMEM;
 			} else {
@@ -1785,12 +1786,11 @@ public:
 				} else {
 					encode_rows_kernel(enc, pso_inject_rows_, n_tokens, rb, eb, n_rows);
 					[enc endEncoding];
-					[cb commit];
-					track_cb(cb);
+					commit_cb(cb);
 				}
 			}
-			release_buf(rb);
-			release_buf(eb);
+			cinder::release_buf(rb);
+			cinder::release_buf(eb);
 		}
 		return rc;
 	}
@@ -1803,8 +1803,8 @@ public:
 	{
 		auto it = pending_deepstack_.find(layer);
 		if (it != pending_deepstack_.end()) {
-			release_buf(it->second.rows);
-			release_buf(it->second.emb);
+			cinder::release_buf(it->second.rows);
+			cinder::release_buf(it->second.emb);
 			pending_deepstack_.erase(it);
 		}
 		if (n_rows == 0u)
@@ -1814,11 +1814,13 @@ public:
 		if (!rows_valid_unique(row_indices, n_rows, n_tokens))
 			return -EINVAL;
 		PendingDeepStack e;
-		e.rows = upload_raw_buf(row_indices, static_cast<size_t>(n_rows) * sizeof(uint32_t));
-		e.emb  = upload_raw_buf(embeddings, static_cast<size_t>(n_rows) * cfg_.d_model * sizeof(float));
+		e.rows = upload_transient_buf(row_indices,
+		                              static_cast<size_t>(n_rows) * sizeof(uint32_t));
+		e.emb = upload_transient_buf(embeddings, static_cast<size_t>(n_rows) *
+		                                                 cfg_.d_model * sizeof(float));
 		if (e.rows == nil || e.emb == nil) {
-			release_buf(e.rows);
-			release_buf(e.emb);
+			cinder::release_buf(e.rows);
+			cinder::release_buf(e.emb);
 			return -ENOMEM;
 		}
 		e.n_rows                = n_rows;
@@ -1828,13 +1830,14 @@ public:
 
 	int set_mrope_positions(const int32_t *pos_3d, uint32_t n_tokens) override
 	{
-		release_buf(pending_mrope_buf_);
+		cinder::release_buf(pending_mrope_buf_);
 		pending_mrope_tokens_ = 0u;
 		if (n_tokens == 0u)
 			return 0;
 		if (!pos_3d || !cfg_.has_mrope() || mrope_axis_lut_buf_ == nil || pso_rope_mrope_ == nil)
 			return -EINVAL;
-		pending_mrope_buf_ = upload_raw_buf(pos_3d, static_cast<size_t>(n_tokens) * 3u * sizeof(int32_t));
+		pending_mrope_buf_ = upload_transient_buf(pos_3d, static_cast<size_t>(n_tokens) *
+		                                                          3u * sizeof(int32_t));
 		if (pending_mrope_buf_ == nil)
 			return -ENOMEM;
 		pending_mrope_tokens_ = n_tokens;
@@ -1863,11 +1866,11 @@ public:
 	void clear_pending_multimodal()
 	{
 		for (auto &kv : pending_deepstack_) {
-			release_buf(kv.second.rows);
-			release_buf(kv.second.emb);
+			cinder::release_buf(kv.second.rows);
+			cinder::release_buf(kv.second.emb);
 		}
 		pending_deepstack_.clear();
-		release_buf(pending_mrope_buf_);
+		cinder::release_buf(pending_mrope_buf_);
 		pending_mrope_tokens_ = 0u;
 	}
 
@@ -2173,8 +2176,7 @@ public:
 				}
 
 				[enc endEncoding];
-				[cb commit];
-				track_cb(cb);
+				commit_cb(cb);
 			}
 
 			h_nextn_tokens_ = 0u;
@@ -3657,8 +3659,7 @@ public:
 							     static_cast<const float *>([hidden_buf_ contents]),
 							     n_tokens, split_batched_);
 			} else {
-				[cb commit];
-				track_cb(cb);
+				commit_cb(cb);
 			}
 		}
 		split_pre_hidden_.clear();
@@ -3826,8 +3827,7 @@ public:
 					return -ENOMEM;
 				encode_glm5_head_norm(enc, last_hidden_tokens_ - n_tokens, n_tokens, x_norm_buf_);
 				[enc endEncoding];
-				[cb commit];
-				track_cb(cb);
+				commit_cb(cb);
 			}
 			/* x_norm_buf_ now holds exactly these rows, so they are the window any narrower export is served from. */
 			h_nextn_first_t_ = last_hidden_tokens_ - n_tokens;
@@ -4706,13 +4706,19 @@ private:
 		return b;
 	}
 
-	id<MTLBuffer> upload_raw_buf(const void *data, size_t bytes)
+	/* Single-command-buffer staging upload; retained by command encoders rather than MTLResidencySet. */
+	id<MTLBuffer> upload_transient_buf(const void *data, size_t bytes)
 	{
 		if (!data || bytes == 0u)
 			return nil;
-		id<MTLBuffer> buf = [device_ newBufferWithBytes:data
-						       length:static_cast<NSUInteger>(bytes)
-						      options:MTLResourceStorageModeShared];
+		return [device_ newBufferWithBytes:data
+					    length:static_cast<NSUInteger>(bytes)
+					   options:MTLResourceStorageModeShared];
+	}
+
+	id<MTLBuffer> upload_raw_buf(const void *data, size_t bytes)
+	{
+		id<MTLBuffer> buf = upload_transient_buf(data, bytes);
 		if (buf != nil)
 			residency_.track(buf);
 		return buf;
