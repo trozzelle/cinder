@@ -92,6 +92,14 @@ void test_flash_splitk_policy()
 	CHECK(choose_flash_split_k(4096u, 4u, 0u, 32u, 160u, 32u) == 1u, "zero items -> 1");
 	CHECK(choose_flash_split_k(4096u, 4u, 16u, 0u, 160u, 32u) == 1u, "zero tile_br -> 1");
 	CHECK(choose_flash_split_k(4096u, 4u, 16u, 32u, 0u, 32u) == 1u, "zero target_wg -> 1");
+
+	/* Br = 64 promotion policy for single-pass Metal 4 MPP FlashAttention. */
+	CHECK(!flash_attn_mpp_use_br64(64u, 16u, 63u), "n_items < 64 stays Br=32");
+	CHECK(!flash_attn_mpp_use_br64(64u, 16u, 128u), "16 * 2 = 32 TGs < 64 stays Br=32");
+	CHECK(flash_attn_mpp_use_br64(64u, 16u, 256u), "hd=64 16 * 4 = 64 TGs uses Br=64");
+	CHECK(flash_attn_mpp_use_br64(128u, 16u, 257u), "hd=128 16 * 5 = 80 TGs uses Br=64");
+	CHECK(!flash_attn_mpp_use_br64(256u, 32u, 512u), "hd=256 always stays Br=32");
+	CHECK(!flash_attn_mpp_use_br64(128u, 0u, 512u), "zero heads stays Br=32");
 }
 
 void test_deltanet_eligible()

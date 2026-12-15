@@ -40,6 +40,23 @@ inline bool flash_attn_prefill_eligible(uint32_t n_tokens, uint32_t head_dim, bo
 
 inline constexpr uint32_t kFlashSplitKMinBlocksPerSplit = 16u; /* 256 KV tokens per split */
 inline constexpr uint64_t kMaxFlashSplitKBytes          = 32ull * 1024ull * 1024ull;
+inline constexpr uint64_t kFlashMppBr64MinThreadgroups  = 64ull;
+
+/*
+ * True when single-pass Metal 4 MPP FlashAttention should promote from Br = 32 to Br = 64:
+ * supported on head_dim in {64, 128} once the Br = 64 grid produces enough threadgroups to
+ * keep Apple10 GPU cores busy while halving K/V global memory traffic.
+ */
+inline bool flash_attn_mpp_use_br64(uint32_t head_dim, uint32_t n_heads, uint32_t n_items)
+{
+	if ((head_dim != 64u && head_dim != 128u) || n_heads == 0u || n_items < 64u)
+		return false;
+	const uint64_t q_tiles = (static_cast<uint64_t>(n_items) + 63ull) / 64ull;
+	uint64_t wg            = 0u;
+	if (__builtin_mul_overflow(static_cast<uint64_t>(n_heads), q_tiles, &wg))
+		return true;
+	return wg >= kFlashMppBr64MinThreadgroups;
+}
 
 /*
  * Maximum Split-K splits whose partial O ([n_items, n_heads, n_splits, head_dim] FP32) and

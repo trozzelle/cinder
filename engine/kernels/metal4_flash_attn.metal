@@ -108,18 +108,25 @@ inline void flash_attn_mpp_stage_q(threadgroup half        *sh_Q,
 			sh_Q[slice * (BR * D_TILE) + r * D_TILE + d_loc] = half(v);
 		}
 	} else {
-		constexpr uint ELEMS = (BR * D) / FA4_THREADS;
+		constexpr uint VECS_PER_ROW = D / 4u;
+		constexpr uint TOTAL_VECS   = (BR * D) / 4u;
+		constexpr uint ITERS        = TOTAL_VECS / FA4_THREADS;
+		device const float4 *q4     = (device const float4 *)q;
+		threadgroup half4   *sh_q4  = (threadgroup half4 *)sh_Q;
+		const ulong q4_row_stride   = q_row_stride >> 2;
+		const ulong head_off4       = head_off >> 2;
+		constexpr uint D_TILE4      = D_TILE / 4u;
 		#pragma unroll
-		for (uint i = 0u; i < ELEMS; i++) {
-			const uint idx   = tid + i * FA4_THREADS;
-			const uint r     = idx / D;
-			const uint d     = idx % D;
-			float v = 0.0f;
+		for (uint i = 0u; i < ITERS; i++) {
+			const uint vidx = tid + i * FA4_THREADS;
+			const uint r    = vidx / VECS_PER_ROW;
+			const uint dv   = vidx % VECS_PER_ROW;
+			half4 hv        = half4(0.0h);
 			if (q0 + r < n_items)
-				v = q[ulong(q0 + r) * q_row_stride + head_off + ulong(d)];
-			const uint slice = d / D_TILE;
-			const uint d_loc = d % D_TILE;
-			sh_Q[slice * (BR * D_TILE) + r * D_TILE + d_loc] = half(v);
+				hv = half4(q4[ulong(q0 + r) * q4_row_stride + head_off4 + ulong(dv)]);
+			const uint slice = dv / D_TILE4;
+			const uint d_loc = dv % D_TILE4;
+			sh_q4[slice * (BR * D_TILE4) + r * D_TILE4 + d_loc] = hv;
 		}
 	}
 }
@@ -145,6 +152,52 @@ inline void flash_attn_mpp_stage_kv_pair(threadgroup half   *sh_KV,
 					 uint                d_off,
 					 uint                tid)
 {
+	const bool full_valid = has_b1 && (kv_start >= tile_min_pos) &&
+				(kv_start + (FA4_BC - 1u) <= q_max);
+	if (kv_type == KV_TYPE_F16) {
+		constexpr uint D_TILE4   = D_TILE / 4u;
+		constexpr uint ITERS     = (FA4_BC * D_TILE4) / FA4_THREADS;
+		const ulong    blk0_base = kv_pool_row_offset(phys0, kvh, 0u, n_kv_heads, row_bytes) +
+					   ulong(d_off) * sizeof(half);
+		const ulong    blk1_base = has_b1
+						   ? (kv_pool_row_offset(phys1, kvh, 0u, n_kv_heads, row_bytes) +
+						      ulong(d_off) * sizeof(half))
+						   : 0ul;
+		threadgroup half4 *sh_kv4 = (threadgroup half4 *)sh_KV;
+		if (full_valid) {
+			#pragma unroll
+			for (uint i = 0u; i < ITERS; i++) {
+				const uint vidx   = tid + i * FA4_THREADS;
+				const uint j      = vidx / D_TILE4;
+				const uint dc4    = vidx % D_TILE4;
+				const ulong base  = (j < KV_BLOCK_SIZE) ? blk0_base : blk1_base;
+				const uint  j_in  = j & (KV_BLOCK_SIZE - 1u);
+				device const half4 *src =
+					(device const half4 *)(pool + base + ulong(j_in) * ulong(row_bytes));
+				sh_kv4[vidx] = src[dc4];
+			}
+		} else {
+			#pragma unroll
+			for (uint i = 0u; i < ITERS; i++) {
+				const uint vidx   = tid + i * FA4_THREADS;
+				const uint j      = vidx / D_TILE4;
+				const uint dc4    = vidx % D_TILE4;
+				const bool second = (j >= KV_BLOCK_SIZE);
+				const uint kv_pos = kv_start + j;
+				half4 hv          = half4(0.0h);
+				if ((!second || has_b1) && kv_pos >= tile_min_pos && kv_pos <= q_max) {
+					const ulong base = second ? blk1_base : blk0_base;
+					const uint  j_in = j & (KV_BLOCK_SIZE - 1u);
+					device const half4 *src =
+						(device const half4 *)(pool + base + ulong(j_in) * ulong(row_bytes));
+					hv = src[dc4];
+				}
+				sh_kv4[vidx] = hv;
+			}
+		}
+		return;
+	}
+
 	constexpr uint ELEMS = (FA4_BC * D_TILE) / FA4_THREADS;
 	#pragma unroll
 	for (uint i = 0u; i < ELEMS; i++) {
@@ -154,7 +207,7 @@ inline void flash_attn_mpp_stage_kv_pair(threadgroup half   *sh_KV,
 		const bool second = (j >= KV_BLOCK_SIZE);
 		const uint kv_pos = kv_start + j;
 		float v = 0.0f;
-		if ((!second || has_b1) && kv_pos >= tile_min_pos && kv_pos <= q_max) {
+		if (full_valid || ((!second || has_b1) && kv_pos >= tile_min_pos && kv_pos <= q_max)) {
 			const uint phys = second ? phys1 : phys0;
 			const uint j_in = j & (KV_BLOCK_SIZE - 1u);
 			device const uchar *row =
@@ -321,13 +374,9 @@ inline void flash_attn_mpp_core(device const float                     *q,
 
 		/* 2. K in sh_KV is now dead: publish cS into aliased sh_S. */
 		threadgroup_barrier(mem_flags::mem_threadgroup);
-		#pragma unroll
-		for (uint16_t i = 0; i < cS.get_capacity(); ++i) {
-			if (cS.is_valid_element(i)) {
-				const auto idx = cS.get_multidimensional_index(i);
-				tg.sh_S[uint(idx[1]) * FA4_BC + uint(idx[0])] = cS[i];
-			}
-		}
+		tensor<threadgroup float, extents<int32_t, int32_t(FA4_BC), int32_t(BR)>, tensor_inline> tS(
+			tg.sh_S, extents<int32_t, int32_t(FA4_BC), int32_t(BR)>());
+		cS.store(tS);
 		threadgroup_barrier(mem_flags::mem_threadgroup);
 
 		/* 3. 1-warp-per-row FP32 online softmax (Bc == 32 == simd_width). */
