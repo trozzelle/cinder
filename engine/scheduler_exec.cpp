@@ -1060,8 +1060,8 @@ struct DualGpuEngine::ExecState {
 	std::atomic<uint32_t> pending_slots_{0u};
 	std::atomic<bool>     spec_mode_active_{false};
 	std::atomic<uint64_t> kv_preemptions_total_{0u};
-	bool                  force_verify_batched_enotsup_ = false;
-	bool                  verify_batched_unsupported_   = false;
+	bool force_verify_batched_enotsup_ = false;
+	bool verify_batched_unsupported_ = false;
 
 	/* Reusable scratch buffers for batched decode & speculative verify */
 	std::vector<float>              batch_logits_;
@@ -1511,12 +1511,12 @@ struct DualGpuEngine::ExecState::PreemptedSlot {
 	bool                 checkpoint_saved = false;
 	SteadyClock::time_point prefill_t0{};
 	SteadyClock::time_point decode_t0{};
-	bool                    prefill_timing   = false;
-	bool                    decode_timing    = false;
-	PromptCopyMatcher       copy_matcher;
+	bool prefill_timing = false;
+	bool decode_timing = false;
+	PromptCopyMatcher copy_matcher;
 	AdaptiveDraftController adaptive_ctrl;
-	StateSnapshot           primary_snap;
-	StateSnapshot           secondary_snap;
+	StateSnapshot primary_snap;
+	StateSnapshot secondary_snap;
 };
 
 DualGpuEngine::ExecState::ExecState(DualGpuEngine &engine, uint32_t max_slots)
@@ -2517,7 +2517,8 @@ bool DualGpuEngine::ExecState::hybrid_copy_enabled(const SlotCtx &slot) const
 	if (eng_.opts_.draft_mode == DraftMode::Ngram)
 		return true;
 	return slot.speculative_eligible && slot.id == 0u &&
-	       eng_.opts_.draft_mode != DraftMode::External && eng_.opts_.hybrid_draft.enable_prompt_copy;
+	       eng_.opts_.draft_mode != DraftMode::External &&
+	       eng_.opts_.hybrid_draft.enable_prompt_copy;
 }
 
 void DualGpuEngine::ExecState::feed_copy_history(SlotCtx &slot, const int32_t *tokens, size_t count)
@@ -3203,8 +3204,8 @@ int DualGpuEngine::ExecState::preempt_victim_slot(uint32_t victim_id, std::strin
 	pre->decode_t0        = v.decode_t0;
 	pre->prefill_timing   = v.prefill_timing;
 	pre->decode_timing    = v.decode_timing;
-	pre->copy_matcher     = std::move(v.copy_matcher);
-	pre->adaptive_ctrl    = v.adaptive_ctrl;
+	pre->copy_matcher = std::move(v.copy_matcher);
+	pre->adaptive_ctrl = v.adaptive_ctrl;
 
 	v.clear();
 	preempted_.push_front(std::move(pre));
@@ -3448,8 +3449,8 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 	slot.decode_t0            = resumed->decode_t0;
 	slot.prefill_timing       = resumed->prefill_timing;
 	slot.decode_timing        = resumed->decode_timing;
-	slot.copy_matcher         = std::move(resumed->copy_matcher);
-	slot.adaptive_ctrl        = resumed->adaptive_ctrl;
+	slot.copy_matcher = std::move(resumed->copy_matcher);
+	slot.adaptive_ctrl = resumed->adaptive_ctrl;
 	slot.speculative_eligible = false;
 	return true;
 }
@@ -5326,16 +5327,14 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 
 bool DualGpuEngine::ExecState::is_slot_multislot_spec_eligible(const SlotCtx &sl) const
 {
-	return sl.state == SlotState::Decoding &&
-	       !sl.item.req.include_logprobs && !sl.item.on_scope_token &&
-	       sl.item.req.scope_plan == nullptr && !sl.samp.penalties_active &&
-	       !sampling_filters_from_options(sl.eff_opts).has_xtc();
+	return sl.state == SlotState::Decoding && !sl.item.req.include_logprobs &&
+	       !sl.item.on_scope_token && sl.item.req.scope_plan == nullptr &&
+	       !sl.samp.penalties_active && !sampling_filters_from_options(sl.eff_opts).has_xtc();
 }
 
 bool DualGpuEngine::ExecState::has_multislot_spec_active() const
 {
-	if (eng_.opts_.mode != ExecMode::Speculative ||
-	    eng_.opts_.draft_mode != DraftMode::Ngram ||
+	if (eng_.opts_.mode != ExecMode::Speculative || eng_.opts_.draft_mode != DraftMode::Ngram ||
 	    !model_supports_verify_batched(eng_.cfg_) || eng_.opts_.dump_logits ||
 	    verify_batched_unsupported_) {
 		return false;
@@ -5351,7 +5350,8 @@ bool DualGpuEngine::ExecState::has_multislot_spec_active() const
 		bool group_ok = true;
 		for (const auto &other : slots_) {
 			if (other->state == SlotState::Decoding &&
-			    lora_bindings_equal(s->item.resolved_loras, other->item.resolved_loras) &&
+			    lora_bindings_equal(s->item.resolved_loras,
+			                        other->item.resolved_loras) &&
 			    !is_slot_multislot_spec_eligible(*other)) {
 				group_ok = false;
 				break;
@@ -5363,9 +5363,8 @@ bool DualGpuEngine::ExecState::has_multislot_spec_active() const
 	return false;
 }
 
-bool DualGpuEngine::ExecState::debug_slot_hold_curve(uint32_t slot_id,
-						       SpecHoldCostCurve &out_curve,
-						       uint32_t *out_current_k) const
+bool DualGpuEngine::ExecState::debug_slot_hold_curve(uint32_t slot_id, SpecHoldCostCurve &out_curve,
+                                                     uint32_t *out_current_k) const
 {
 	if (slot_id >= slots_.size())
 		return false;
@@ -5401,52 +5400,52 @@ bool DualGpuEngine::ExecState::can_multislot_spec(const std::vector<uint32_t> &g
 }
 
 int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<uint32_t> &group,
-							    std::string *err)
+                                                            std::string *err)
 {
-	const uint32_t B           = static_cast<uint32_t>(group.size());
-	const uint32_t V           = eng_.cfg_.vocab_size;
+	const uint32_t B = static_cast<uint32_t>(group.size());
+	const uint32_t V = eng_.cfg_.vocab_size;
 	const uint32_t eff_ctx_len = eng_.effective_kv_seq_limit();
-	const uint32_t act_slots   = count_active_slots();
+	const uint32_t act_slots = count_active_slots();
 
 	struct SlotDraftPlan {
-		uint32_t                        sid                 = 0u;
-		uint32_t                        K                   = 0u;
-		uint32_t                        row_offset          = 0u;
-		uint32_t                        remaining           = 0u;
-		bool                            stochastic          = false;
-		bool                            adaptive_backed_off = false;
-		bool                            ngram_miss          = false;
-		std::vector<int32_t>            verify_tokens;
+		uint32_t sid = 0u;
+		uint32_t K = 0u;
+		uint32_t row_offset = 0u;
+		uint32_t remaining = 0u;
+		bool stochastic = false;
+		bool adaptive_backed_off = false;
+		bool ngram_miss = false;
+		std::vector<int32_t> verify_tokens;
 		std::vector<std::vector<float>> draft_probs;
 	};
 
 	std::vector<SlotDraftPlan> plans(B);
-	std::vector<BatchItem>     items;
-	std::vector<int32_t>       all_tokens;
+	std::vector<BatchItem> items;
+	std::vector<int32_t> all_tokens;
 	items.reserve(B * 4u);
 	all_tokens.reserve(B * 4u);
 
 	uint32_t total_drafted = 0u;
 	for (uint32_t bi = 0u; bi < B; bi++) {
-		const uint32_t sid  = group[bi];
-		auto          &slot = *slots_[sid];
-		auto          &pl   = plans[bi];
-		pl.sid              = sid;
-		pl.row_offset       = static_cast<uint32_t>(items.size());
-		pl.stochastic       = is_stochastic_temperature(slot.eff_opts.temperature);
-		pl.remaining        = (slot.item.req.max_tokens > slot.stats.generated_tokens)
-					      ? (slot.item.req.max_tokens - slot.stats.generated_tokens)
-					      : 0u;
+		const uint32_t sid = group[bi];
+		auto &slot = *slots_[sid];
+		auto &pl = plans[bi];
+		pl.sid = sid;
+		pl.row_offset = static_cast<uint32_t>(items.size());
+		pl.stochastic = is_stochastic_temperature(slot.eff_opts.temperature);
+		pl.remaining = (slot.item.req.max_tokens > slot.stats.generated_tokens)
+		                       ? (slot.item.req.max_tokens - slot.stats.generated_tokens)
+		                       : 0u;
 		const uint32_t ctx_left = (eff_ctx_len > slot.pos) ? (eff_ctx_len - slot.pos) : 0u;
 		const uint32_t slots_left = B - bi;
 		const uint32_t budget_items =
 			(kMaxVerifyBatchItems > items.size() + slots_left)
-				? static_cast<uint32_t>(kMaxVerifyBatchItems - items.size() - slots_left)
+				? static_cast<uint32_t>(kMaxVerifyBatchItems - items.size() -
+		                                        slots_left)
 				: 0u;
-		uint32_t K = std::min<uint32_t>({eng_.opts_.draft_tokens,
-						 pl.remaining,
-						 ctx_left > 1u ? (ctx_left - 1u) : 0u,
-						 budget_items});
+		uint32_t K =
+			std::min<uint32_t>({eng_.opts_.draft_tokens, pl.remaining,
+		                            ctx_left > 1u ? (ctx_left - 1u) : 0u, budget_items});
 		if (eng_.opts_.adaptive_draft.enabled && K > 0u) {
 			const uint32_t ak = slot.adaptive_ctrl.current_k(
 				act_slots, eng_.opts_.hybrid_draft.max_spec_concurrency);
@@ -5470,7 +5469,7 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 		if (pl.stochastic)
 			pl.draft_probs.resize(K);
 		for (uint32_t i = 0u; i < K; i++) {
-			const int32_t d        = hybrid_drafts_[i];
+			const int32_t d = hybrid_drafts_[i];
 			pl.verify_tokens[i + 1u] = d;
 			if (pl.stochastic) {
 				pl.draft_probs[i].assign(V, 0.0f);
@@ -5501,7 +5500,8 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 			for (const auto &pl : plans) {
 				if (pl.adaptive_backed_off &&
 				    slots_[pl.sid]->state == SlotState::Decoding) {
-					slots_[pl.sid]->adaptive_ctrl.observe_round(0u, 0u, 0.0, 0.0);
+					slots_[pl.sid]->adaptive_ctrl.observe_round(0u, 0u, 0.0,
+					                                            0.0);
 				}
 			}
 		}
@@ -5515,7 +5515,8 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 	if (rc == -ENOSPC)
 		return run_decode_batch(group, err);
 	if (rc != 0) {
-		set_err(err, "multi-slot spec reserve_batch_kv_blocks failed (" + std::to_string(rc) + ")");
+		set_err(err, "multi-slot spec reserve_batch_kv_blocks failed (" +
+		                     std::to_string(rc) + ")");
 		return rc;
 	}
 
@@ -5524,7 +5525,8 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 			for (const auto &pl : plans) {
 				if (pl.K > 0u) {
 					eng_.primary_->truncate_slot_kv_blocks(
-						pl.sid, KvBlockPool::blocks_for_tokens(slots_[pl.sid]->pos));
+						pl.sid, KvBlockPool::blocks_for_tokens(
+								slots_[pl.sid]->pos));
 				}
 			}
 		}
@@ -5543,8 +5545,9 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 		bool all_ok = true;
 		for (uint32_t bi = 0u; bi < B; bi++) {
 			const auto &sl = *slots_[group[bi]];
-			const uint32_t need_k = compact_topk_needed(
-				sl.item.req, sl.samp, sl.eff_opts, eng_.opts_.head_screen, eng_.opts_.dump_logits);
+			const uint32_t need_k =
+				compact_topk_needed(sl.item.req, sl.samp, sl.eff_opts,
+			                            eng_.opts_.head_screen, eng_.opts_.dump_logits);
 			if (need_k == 0u) {
 				all_ok = false;
 				break;
@@ -5559,13 +5562,14 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 	const auto t_verify_0 = SteadyClock::now();
 	rc = eng_.primary_->bind_thread();
 	if (rc == 0 && eng_.cfg_.needs_ple_tokens())
-		rc = eng_.primary_->set_ple_tokens_batched(items.data(), all_tokens.data(), total_items);
+		rc = eng_.primary_->set_ple_tokens_batched(items.data(), all_tokens.data(),
+		                                           total_items);
 	if (rc == 0)
 		rc = eng_.primary_->embed_tokens(all_tokens.data(), total_items);
 	if (rc == 0) {
 		rc = force_verify_batched_enotsup_
-			     ? -ENOTSUP
-			     : eng_.primary_->run_layer_range_verify_batched(
+		             ? -ENOTSUP
+		             : eng_.primary_->run_layer_range_verify_batched(
 				       0u, eng_.cfg_.n_layers, items.data(), total_items);
 	}
 	if (rc == -ENOTSUP) {
@@ -5576,8 +5580,8 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 	}
 	if (rc == 0)
 		rc = call_lm_head(eng_.primary_.get(), total_items, false, batch_compact_topk,
-				  verify_logits_, static_cast<size_t>(total_items) * V,
-				  verify_compact_rows_, used_compact);
+		                  verify_logits_, static_cast<size_t>(total_items) * V,
+		                  verify_compact_rows_, used_compact);
 	if (rc == 0)
 		rc = eng_.primary_->sync();
 	if (rc != 0) {
@@ -5585,53 +5589,58 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 		set_err(err, "multi-slot speculative verify failed (" + std::to_string(rc) + ")");
 		return rc;
 	}
-	const auto   t_verify_1 = SteadyClock::now();
-	const double verify_ms  = std::chrono::duration<double, std::milli>(t_verify_1 - t_verify_0).count();
+	const auto t_verify_1 = SteadyClock::now();
+	const double verify_ms =
+		std::chrono::duration<double, std::milli>(t_verify_1 - t_verify_0).count();
 	const double single_slot_verify_ms = (B == 1u) ? verify_ms : 0.0;
 
 	spec_mode_active_.store(true, std::memory_order_relaxed);
 	eng_.refresh_kv_pool_stats();
 
 	for (uint32_t bi = 0u; bi < B; bi++) {
-		auto &pl   = plans[bi];
+		auto &pl = plans[bi];
 		auto &slot = *slots_[pl.sid];
 		TokenConstraint *constraint = slot.item.req.constraint.get();
 
 		uint32_t n_accepted = 0u;
-		int32_t  bonus_tok  = 0;
+		int32_t bonus_tok = 0;
 		if (constraint) {
-			float *slot_logits = verify_logits_.data() + static_cast<size_t>(pl.row_offset) * V;
-			verify_constrained_drafts(*constraint, eng_.tok_, slot_logits, V,
-						  pl.verify_tokens.data(), pl.K, pl.remaining,
-						  slot.eff_opts, pl.stochastic, pl.draft_probs, slot.rng,
-						  target_p_, residual_p_, n_accepted, bonus_tok);
+			float *slot_logits =
+				verify_logits_.data() + static_cast<size_t>(pl.row_offset) * V;
+			verify_constrained_drafts(
+				*constraint, eng_.tok_, slot_logits, V, pl.verify_tokens.data(),
+				pl.K, pl.remaining, slot.eff_opts, pl.stochastic, pl.draft_probs,
+				slot.rng, target_p_, residual_p_, n_accepted, bonus_tok);
 		} else if (used_compact) {
-			verify_compact_speculative_drafts(verify_compact_rows_.data() + pl.row_offset, V,
-							  pl.verify_tokens.data(), pl.K, slot.eff_opts,
-							  pl.stochastic, pl.draft_probs, slot.rng,
-							  n_accepted, bonus_tok);
+			verify_compact_speculative_drafts(
+				verify_compact_rows_.data() + pl.row_offset, V,
+				pl.verify_tokens.data(), pl.K, slot.eff_opts, pl.stochastic,
+				pl.draft_probs, slot.rng, n_accepted, bonus_tok);
 		} else {
-			float *slot_logits = verify_logits_.data() + static_cast<size_t>(pl.row_offset) * V;
+			float *slot_logits =
+				verify_logits_.data() + static_cast<size_t>(pl.row_offset) * V;
 			verify_speculative_drafts(slot_logits, V, pl.verify_tokens.data(), pl.K,
-						  slot.eff_opts, pl.stochastic, pl.draft_probs, slot.rng,
-						  target_p_, residual_p_, n_accepted, bonus_tok);
+			                          slot.eff_opts, pl.stochastic, pl.draft_probs,
+			                          slot.rng, target_p_, residual_p_, n_accepted,
+			                          bonus_tok);
 		}
 
 		if (pl.K > 0u) {
 			slot.stats.spec_rounds++;
-			slot.stats.spec_drafted  += pl.K;
+			slot.stats.spec_drafted += pl.K;
 			slot.stats.spec_accepted += n_accepted;
 		}
 		if (pl.K > 0u || pl.adaptive_backed_off)
-			slot.adaptive_ctrl.observe_round(pl.K, n_accepted, 0.0, single_slot_verify_ms);
+			slot.adaptive_ctrl.observe_round(pl.K, n_accepted, 0.0,
+			                                 single_slot_verify_ms);
 		else if (pl.ngram_miss && single_slot_verify_ms > 0.0)
 			slot.adaptive_ctrl.observe_round(0u, 0u, 0.0, single_slot_verify_ms);
 
-		bool     done           = false;
+		bool done = false;
 		uint32_t last_logit_idx = n_accepted;
 		for (uint32_t i = 0u; i < n_accepted; i++) {
 			const int32_t tok = pl.verify_tokens[i + 1u];
-			last_logit_idx    = i;
+			last_logit_idx = i;
 			emit_token(slot, tok);
 			if (should_stop_slot(slot, tok, /*check_context=*/false)) {
 				if (is_req_cancelled(slot.item.req))
@@ -5650,17 +5659,19 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 			}
 		}
 
-		const uint32_t commit_idx          = done ? last_logit_idx : n_accepted;
+		const uint32_t commit_idx = done ? last_logit_idx : n_accepted;
 		const uint32_t accepted_prefix_len = commit_idx + 1u;
-		const uint32_t prev_pos            = slot.pos;
+		const uint32_t prev_pos = slot.pos;
 		for (uint32_t j = 0u; j < accepted_prefix_len; j++)
-			slot.processed.push_back(lora_prefix_key(slot.item.lora_sig, pl.verify_tokens[j]));
+			slot.processed.push_back(
+				lora_prefix_key(slot.item.lora_sig, pl.verify_tokens[j]));
 		slot.pos += accepted_prefix_len;
 		slot.cur_tok = bonus_tok;
 
 		if (!done && hybrid_copy_enabled(slot)) {
 			if (commit_idx > 0u)
-				slot.copy_matcher.append_tokens(pl.verify_tokens.data() + 1u, commit_idx);
+				slot.copy_matcher.append_tokens(pl.verify_tokens.data() + 1u,
+				                                commit_idx);
 			slot.copy_matcher.append_tokens(&bonus_tok, 1u);
 		}
 
@@ -5668,7 +5679,8 @@ int DualGpuEngine::ExecState::run_speculative_round_batched(const std::vector<ui
 			const uint32_t keep_blks = KvBlockPool::blocks_for_tokens(slot.pos);
 			if (commit_idx < pl.K && eng_.primary_->bind_thread() == 0)
 				eng_.primary_->truncate_slot_kv_blocks(pl.sid, keep_blks);
-			commit_slot_kv_blocks(pl.sid, slot.processed.data(), prev_pos, accepted_prefix_len, false);
+			commit_slot_kv_blocks(pl.sid, slot.processed.data(), prev_pos,
+			                      accepted_prefix_len, false);
 		}
 
 		if (done || slot.pos >= eff_ctx_len) {

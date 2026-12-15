@@ -25,17 +25,17 @@
 #include <unistd.h>
 #include <vector>
 
-namespace {
+namespace
+{
 
 int g_failures = 0;
 
-#define CHECK(cond, msg)                                                                   \
-	do {                                                                               \
-		if (!(cond)) {                                                             \
-			std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__,     \
-				     (msg));                                               \
-			g_failures++;                                                      \
-		}                                                                          \
+#define CHECK(cond, msg)                                                                           \
+	do {                                                                                       \
+		if (!(cond)) {                                                                     \
+			std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));     \
+			g_failures++;                                                              \
+		}                                                                                  \
 	} while (0)
 
 std::vector<float> rvec(std::mt19937 &rng, size_t n, float scale)
@@ -98,16 +98,15 @@ std::string write_cyclic_llama_gguf(uint32_t seed, uint32_t cycle_len)
 		w.add_f32_tensor(p + "ffn_up.weight", {D, DFF}, rvec(rng, D * DFF, s));
 		w.add_f32_tensor(p + "ffn_down.weight", {DFF, D}, rvec(rng, DFF * D, s));
 	}
-	const std::string path =
-		"/tmp/cinder_mspec_llama_" + std::to_string(seed) + "_" + std::to_string(getpid()) + ".gguf";
+	const std::string path = "/tmp/cinder_mspec_llama_" + std::to_string(seed) + "_" +
+	                         std::to_string(getpid()) + ".gguf";
 	if (!w.write(path))
 		std::abort();
 	return path;
 }
 
-void run_multislot_suite(const std::string &model_path,
-			 cinder::GpuChoice target_gpu,
-			 const char *label)
+void run_multislot_suite(const std::string &model_path, cinder::GpuChoice target_gpu,
+                         const char *label)
 {
 	const std::vector<std::vector<int32_t>> prompts = {
 		{5, 6, 7, 8, 9, 10, 5, 6, 7, 8, 9, 10},
@@ -120,11 +119,11 @@ void run_multislot_suite(const std::string &model_path,
 	std::vector<std::vector<int32_t>> ref_ids(prompts.size());
 	{
 		cinder::EngineOptions ropts;
-		ropts.mode               = cinder::ExecMode::SingleCpu;
-		ropts.model_path         = model_path;
-		ropts.context_len        = 64u;
-		ropts.max_tokens         = kGen;
-		ropts.temperature        = 0.0f;
+		ropts.mode = cinder::ExecMode::SingleCpu;
+		ropts.model_path = model_path;
+		ropts.context_len = 64u;
+		ropts.max_tokens = kGen;
+		ropts.temperature = 0.0f;
 		ropts.prefix_cache_slots = 0u;
 		cinder::DualGpuEngine reng;
 		std::string err;
@@ -141,42 +140,42 @@ void run_multislot_suite(const std::string &model_path,
 
 	/* Concurrent 3-slot multi-slot n-gram speculative execution */
 	cinder::EngineOptions sopts;
-	sopts.mode                              = cinder::ExecMode::Speculative;
-	sopts.draft_mode                        = cinder::DraftMode::Ngram;
-	sopts.target_gpu                        = target_gpu;
-	sopts.draft_gpu                         = target_gpu;
-	sopts.model_path                        = model_path;
-	sopts.context_len                       = 64u;
-	sopts.max_batch_size                    = 4u;
-	sopts.max_tokens                        = kGen;
-	sopts.temperature                       = 0.0f;
-	sopts.draft_tokens                      = 4u;
-	sopts.draft_tokens_explicit             = true;
-	sopts.ngram_min_match                   = 4u;
+	sopts.mode = cinder::ExecMode::Speculative;
+	sopts.draft_mode = cinder::DraftMode::Ngram;
+	sopts.target_gpu = target_gpu;
+	sopts.draft_gpu = target_gpu;
+	sopts.model_path = model_path;
+	sopts.context_len = 64u;
+	sopts.max_batch_size = 4u;
+	sopts.max_tokens = kGen;
+	sopts.temperature = 0.0f;
+	sopts.draft_tokens = 4u;
+	sopts.draft_tokens_explicit = true;
+	sopts.ngram_min_match = 4u;
 	sopts.hybrid_draft.max_spec_concurrency = 4u;
-	sopts.prefix_cache_slots                = 0u;
+	sopts.prefix_cache_slots = 0u;
 
 	cinder::DualGpuEngine eng;
 	std::string err;
 	CHECK(eng.init(sopts, &err) == 0, (std::string(label) + " init failed: " + err).c_str());
 
 	std::vector<cinder::RunStats> stats(prompts.size());
-	std::vector<int>              rcs(prompts.size(), -1);
-	std::vector<bool>             done(prompts.size(), false);
+	std::vector<int> rcs(prompts.size(), -1);
+	std::vector<bool> done(prompts.size(), false);
 	for (size_t i = 0u; i < prompts.size(); i++) {
 		cinder::BatchSubmitItem item{};
 		item.req.prompt_ids = prompts[i];
 		item.req.max_tokens = kGen;
 		item.on_done = [&, i](int rc, const cinder::RunStats &st, const std::string &) {
-			rcs[i]   = rc;
+			rcs[i] = rc;
 			stats[i] = st;
-			done[i]  = true;
+			done[i] = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(item)) == 0,
 		      (std::string(label) + ": submit batch item").c_str());
 	}
 	uint32_t guard = 0u;
-	bool     saw_multislot_spec_active = false;
+	bool saw_multislot_spec_active = false;
 	while (eng.step_batch(&err) && guard++ < 512u) {
 		const auto bs = eng.batch_status();
 		if (bs.active_slots >= 2u && bs.decoding_slots >= 1u && bs.spec_mode_active)
@@ -184,33 +183,39 @@ void run_multislot_suite(const std::string &model_path,
 	}
 	CHECK(guard < 512u, (std::string(label) + ": 3-slot batch loop terminated").c_str());
 	CHECK(saw_multislot_spec_active,
-	      (std::string(label) + ": status gauge reports spec_mode_active during multi-slot speculation").c_str());
+	      (std::string(label) +
+	       ": status gauge reports spec_mode_active during multi-slot speculation")
+	              .c_str());
 	CHECK(!eng.batch_status().spec_mode_active,
 	      (std::string(label) + ": status gauge clears spec_mode_active when idle").c_str());
 
 	uint32_t slots_with_spec = 0u;
 	for (size_t i = 0u; i < prompts.size(); i++) {
-		CHECK(done[i] && rcs[i] == 0, (std::string(label) + ": concurrent request succeeded").c_str());
+		CHECK(done[i] && rcs[i] == 0,
+		      (std::string(label) + ": concurrent request succeeded").c_str());
 		CHECK(stats[i].generated_ids == ref_ids[i],
-		      (std::string(label) + ": multi-slot ngram output matches SingleCpu token-for-token").c_str());
+		      (std::string(label) +
+		       ": multi-slot ngram output matches SingleCpu token-for-token")
+		              .c_str());
 		if (stats[i].spec_rounds > 0u && stats[i].spec_accepted > 0u)
 			slots_with_spec++;
 	}
 	CHECK(slots_with_spec == prompts.size(),
-	      (std::string(label) + ": all 3 concurrent slots speculated and accepted drafts").c_str());
+	      (std::string(label) + ": all 3 concurrent slots speculated and accepted drafts")
+	              .c_str());
 
 	/* Concurrency cutoff: submit 4 concurrent requests == max_spec_concurrency -> exact parity */
 	std::vector<cinder::RunStats> cut_stats(4u);
-	std::vector<int>              cut_rcs(4u, -1);
-	std::vector<bool>             cut_done(4u, false);
+	std::vector<int> cut_rcs(4u, -1);
+	std::vector<bool> cut_done(4u, false);
 	for (size_t i = 0u; i < 4u; i++) {
 		cinder::BatchSubmitItem item{};
 		item.req.prompt_ids = prompts[i % prompts.size()];
 		item.req.max_tokens = 12u;
 		item.on_done = [&, i](int rc, const cinder::RunStats &st, const std::string &) {
-			cut_rcs[i]   = rc;
+			cut_rcs[i] = rc;
 			cut_stats[i] = st;
-			cut_done[i]  = true;
+			cut_done[i] = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(item)) == 0,
 		      (std::string(label) + ": submit cutoff batch item").c_str());
@@ -221,7 +226,9 @@ void run_multislot_suite(const std::string &model_path,
 		const auto bs = eng.batch_status();
 		if (bs.active_slots == 4u) {
 			CHECK(!bs.spec_mode_active,
-			      (std::string(label) + ": spec_mode_active must be false at concurrency cutoff").c_str());
+			      (std::string(label) +
+			       ": spec_mode_active must be false at concurrency cutoff")
+			              .c_str());
 			saw_cutoff_inactive = true;
 		}
 	}
@@ -232,7 +239,7 @@ void run_multislot_suite(const std::string &model_path,
 		CHECK(cut_done[i] && cut_rcs[i] == 0,
 		      (std::string(label) + ": concurrency-cutoff request succeeded").c_str());
 		std::vector<int32_t> exp12(ref_ids[i % prompts.size()].begin(),
-					   ref_ids[i % prompts.size()].begin() + 12);
+		                           ref_ids[i % prompts.size()].begin() + 12);
 		CHECK(cut_stats[i].generated_ids == exp12,
 		      (std::string(label) + ": concurrency-cutoff output exact").c_str());
 	}
@@ -245,15 +252,15 @@ void test_recurrent_multislot_fallback()
 	const std::vector<int32_t> p = {5, 6, 7, 8, 9, 10, 5, 6, 7, 8, 9, 10};
 
 	cinder::EngineOptions sopts;
-	sopts.mode               = cinder::ExecMode::Speculative;
-	sopts.draft_mode         = cinder::DraftMode::Ngram;
-	sopts.target_gpu         = cinder::GpuChoice::Cpu;
-	sopts.draft_gpu          = cinder::GpuChoice::Cpu;
-	sopts.model_path         = rec_path;
-	sopts.context_len        = 64u;
-	sopts.max_batch_size     = 2u;
-	sopts.max_tokens         = 12u;
-	sopts.temperature        = 0.0f;
+	sopts.mode = cinder::ExecMode::Speculative;
+	sopts.draft_mode = cinder::DraftMode::Ngram;
+	sopts.target_gpu = cinder::GpuChoice::Cpu;
+	sopts.draft_gpu = cinder::GpuChoice::Cpu;
+	sopts.model_path = rec_path;
+	sopts.context_len = 64u;
+	sopts.max_batch_size = 2u;
+	sopts.max_tokens = 12u;
+	sopts.temperature = 0.0f;
 	sopts.prefix_cache_slots = 0u;
 
 	cinder::DualGpuEngine eng;
@@ -261,15 +268,15 @@ void test_recurrent_multislot_fallback()
 	CHECK(eng.init(sopts, &err) == 0, ("rec init failed: " + err).c_str());
 
 	cinder::RunStats s[2];
-	int              rc[2]   = {-1, -1};
-	bool             done[2] = {false, false};
+	int rc[2] = {-1, -1};
+	bool done[2] = {false, false};
 	for (size_t i = 0u; i < 2u; i++) {
 		cinder::BatchSubmitItem item{};
 		item.req.prompt_ids = p;
 		item.req.max_tokens = 12u;
 		item.on_done = [&, i](int r, const cinder::RunStats &st, const std::string &) {
-			rc[i]   = r;
-			s[i]    = st;
+			rc[i] = r;
+			s[i] = st;
 			done[i] = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(item)) == 0, "submit recurrent item");
@@ -294,39 +301,39 @@ void test_xtc_excluded_from_multislot_spec(const std::string &model_path)
 	cinder::RunStats ref_xtc;
 	{
 		cinder::EngineOptions ropts;
-		ropts.mode               = cinder::ExecMode::SingleCpu;
-		ropts.model_path         = model_path;
-		ropts.context_len        = 64u;
-		ropts.max_tokens         = kGen;
+		ropts.mode = cinder::ExecMode::SingleCpu;
+		ropts.model_path = model_path;
+		ropts.context_len = 64u;
+		ropts.max_tokens = kGen;
 		ropts.prefix_cache_slots = 0u;
 		cinder::DualGpuEngine reng;
 		std::string err;
 		CHECK(reng.init(ropts, &err) == 0, ("xtc ref init failed: " + err).c_str());
 		cinder::GenerateRequest req;
-		req.prompt_ids      = p_xtc;
-		req.max_tokens      = kGen;
-		req.temperature     = 2.0f;
+		req.prompt_ids = p_xtc;
+		req.max_tokens = kGen;
+		req.temperature = 2.0f;
 		req.xtc_probability = 1.0f;
-		req.xtc_threshold   = 0.001f;
-		req.seed            = 42u;
-		req.has_seed        = true;
+		req.xtc_threshold = 0.001f;
+		req.seed = 42u;
+		req.has_seed = true;
 		CHECK(reng.generate(req, ref_xtc, nullptr, &err) == 0, "xtc ref generate");
 	}
 
 	cinder::EngineOptions sopts;
-	sopts.mode                              = cinder::ExecMode::Speculative;
-	sopts.draft_mode                        = cinder::DraftMode::Ngram;
-	sopts.target_gpu                        = cinder::GpuChoice::Cpu;
-	sopts.draft_gpu                         = cinder::GpuChoice::Cpu;
-	sopts.model_path                        = model_path;
-	sopts.context_len                       = 64u;
-	sopts.max_batch_size                    = 4u;
-	sopts.max_tokens                        = kGen;
-	sopts.draft_tokens                      = 4u;
-	sopts.draft_tokens_explicit             = true;
-	sopts.ngram_min_match                   = 4u;
+	sopts.mode = cinder::ExecMode::Speculative;
+	sopts.draft_mode = cinder::DraftMode::Ngram;
+	sopts.target_gpu = cinder::GpuChoice::Cpu;
+	sopts.draft_gpu = cinder::GpuChoice::Cpu;
+	sopts.model_path = model_path;
+	sopts.context_len = 64u;
+	sopts.max_batch_size = 4u;
+	sopts.max_tokens = kGen;
+	sopts.draft_tokens = 4u;
+	sopts.draft_tokens_explicit = true;
+	sopts.ngram_min_match = 4u;
 	sopts.hybrid_draft.max_spec_concurrency = 4u;
-	sopts.prefix_cache_slots                = 0u;
+	sopts.prefix_cache_slots = 0u;
 
 	cinder::DualGpuEngine eng;
 	std::string err;
@@ -334,16 +341,16 @@ void test_xtc_excluded_from_multislot_spec(const std::string &model_path)
 
 	auto make_xtc_req = [&](cinder::RunStats &out, int &rc_out, bool &done_out) {
 		cinder::BatchSubmitItem item{};
-		item.req.prompt_ids      = p_xtc;
-		item.req.max_tokens      = kGen;
-		item.req.temperature     = 2.0f;
+		item.req.prompt_ids = p_xtc;
+		item.req.max_tokens = kGen;
+		item.req.temperature = 2.0f;
 		item.req.xtc_probability = 1.0f;
-		item.req.xtc_threshold   = 0.001f;
-		item.req.seed            = 42u;
-		item.req.has_seed        = true;
+		item.req.xtc_threshold = 0.001f;
+		item.req.seed = 42u;
+		item.req.has_seed = true;
 		item.on_done = [&](int rc, const cinder::RunStats &st, const std::string &) {
-			rc_out   = rc;
-			out      = st;
+			rc_out = rc;
+			out = st;
 			done_out = true;
 		};
 		return item;
@@ -375,12 +382,12 @@ void test_xtc_excluded_from_multislot_spec(const std::string &model_path)
 		CHECK(eng.submit_batch_request(make_xtc_req(st_xtc, rc_xtc, done_xtc)) == 0,
 		      "submit concurrent xtc");
 		cinder::BatchSubmitItem reg{};
-		reg.req.prompt_ids  = p_reg;
-		reg.req.max_tokens  = kGen;
+		reg.req.prompt_ids = p_reg;
+		reg.req.max_tokens = kGen;
 		reg.req.temperature = 0.0f;
 		reg.on_done = [&](int rc, const cinder::RunStats &st, const std::string &) {
-			rc_reg   = rc;
-			st_reg   = st;
+			rc_reg = rc;
+			st_reg = st;
 			done_reg = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(reg)) == 0, "submit concurrent non-xtc");
@@ -410,24 +417,20 @@ void test_preemption_preserves_copy_and_adaptive(const std::string &model_path)
 	/* p0 uses 2 blocks (30 tokens) + grows to 4 blocks (54 tokens); p1 uses 1 block (16 tokens)
 	 * + grows to 3 blocks (42 tokens). Under a 5-block (80-token) pool, both fit at admission
 	 * (2 + 1 + 2 headroom = 5), then concurrent growth past 5 blocks forces req1 preemption. */
-	const std::vector<int32_t> p0 = {
-		5, 6, 7, 8, 9, 10, 5, 6, 7, 8, 9, 10, 5, 6, 7,
-		8, 9, 10, 5, 6, 7, 8, 9, 10, 5, 6, 7, 8, 9, 10
-	};
-	const std::vector<int32_t> p1 = {
-		6, 7, 8, 9, 10, 5, 6, 7, 8, 9, 10, 5, 6, 7, 8, 9
-	};
+	const std::vector<int32_t> p0 = {5, 6, 7,  8, 9, 10, 5, 6, 7,  8, 9, 10, 5, 6, 7,
+	                                 8, 9, 10, 5, 6, 7,  8, 9, 10, 5, 6, 7,  8, 9, 10};
+	const std::vector<int32_t> p1 = {6, 7, 8, 9, 10, 5, 6, 7, 8, 9, 10, 5, 6, 7, 8, 9};
 	constexpr uint32_t kGen0 = 24u;
 	constexpr uint32_t kGen1 = 26u;
 
 	std::vector<int32_t> ref0, ref1;
 	{
 		cinder::EngineOptions ropts;
-		ropts.mode               = cinder::ExecMode::SingleCpu;
-		ropts.model_path         = model_path;
-		ropts.context_len        = 64u;
-		ropts.prefill_chunk      = 32u;
-		ropts.temperature        = 0.0f;
+		ropts.mode = cinder::ExecMode::SingleCpu;
+		ropts.model_path = model_path;
+		ropts.context_len = 64u;
+		ropts.prefill_chunk = 32u;
+		ropts.temperature = 0.0f;
 		ropts.prefix_cache_slots = 0u;
 		cinder::DualGpuEngine reng;
 		std::string err;
@@ -440,23 +443,23 @@ void test_preemption_preserves_copy_and_adaptive(const std::string &model_path)
 	}
 
 	cinder::EngineOptions sopts;
-	sopts.mode                              = cinder::ExecMode::Speculative;
-	sopts.draft_mode                        = cinder::DraftMode::Ngram;
-	sopts.target_gpu                        = cinder::GpuChoice::Cpu;
-	sopts.draft_gpu                         = cinder::GpuChoice::Cpu;
-	sopts.model_path                        = model_path;
-	sopts.context_len                       = 64u;
-	sopts.prefill_chunk                     = 32u;
-	sopts.max_batch_size                    = 2u;
-	sopts.kv_pool_tokens                    = 80u; /* 5 blocks total */
-	sopts.temperature                       = 0.0f;
-	sopts.draft_tokens                      = 4u;
-	sopts.draft_tokens_explicit             = true;
-	sopts.ngram_min_match                   = 6u;
-	sopts.adaptive_draft.enabled            = true;
-	sopts.adaptive_draft.probe_interval     = 16u;
+	sopts.mode = cinder::ExecMode::Speculative;
+	sopts.draft_mode = cinder::DraftMode::Ngram;
+	sopts.target_gpu = cinder::GpuChoice::Cpu;
+	sopts.draft_gpu = cinder::GpuChoice::Cpu;
+	sopts.model_path = model_path;
+	sopts.context_len = 64u;
+	sopts.prefill_chunk = 32u;
+	sopts.max_batch_size = 2u;
+	sopts.kv_pool_tokens = 80u; /* 5 blocks total */
+	sopts.temperature = 0.0f;
+	sopts.draft_tokens = 4u;
+	sopts.draft_tokens_explicit = true;
+	sopts.ngram_min_match = 6u;
+	sopts.adaptive_draft.enabled = true;
+	sopts.adaptive_draft.probe_interval = 16u;
 	sopts.hybrid_draft.max_spec_concurrency = 4u;
-	sopts.prefix_cache_slots                = 0u;
+	sopts.prefix_cache_slots = 0u;
 
 	cinder::DualGpuEngine eng;
 	std::string err;
@@ -473,8 +476,8 @@ void test_preemption_preserves_copy_and_adaptive(const std::string &model_path)
 		item0.req.prompt_ids = p0;
 		item0.req.max_tokens = kGen0;
 		item0.on_done = [&](int rc, const cinder::RunStats &st, const std::string &) {
-			rc0   = rc;
-			st0   = st;
+			rc0 = rc;
+			st0 = st;
 			done0 = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(item0)) == 0, "submit preempt req0");
@@ -483,12 +486,10 @@ void test_preemption_preserves_copy_and_adaptive(const std::string &model_path)
 		cinder::BatchSubmitItem item1{};
 		item1.req.prompt_ids = p1;
 		item1.req.max_tokens = kGen1;
-		item1.on_token = [&](int32_t, const std::string &) {
-			step_toks_p1++;
-		};
+		item1.on_token = [&](int32_t, const std::string &) { step_toks_p1++; };
 		item1.on_done = [&](int rc, const cinder::RunStats &st, const std::string &) {
-			rc1   = rc;
-			st1   = st;
+			rc1 = rc;
+			st1 = st;
 			done1 = true;
 		};
 		CHECK(eng.submit_batch_request(std::move(item1)) == 0, "submit preempt req1");
@@ -496,7 +497,7 @@ void test_preemption_preserves_copy_and_adaptive(const std::string &model_path)
 
 	uint32_t guard = 0u;
 	uint32_t resumed_k = 0u;
-	bool     saw_resumed_k = false;
+	bool saw_resumed_k = false;
 	while (guard++ < 512u) {
 		step_toks_p1 = 0u;
 		const bool more = eng.step_batch(&err);
@@ -539,10 +540,10 @@ void test_multislot_verify_timing_no_pollute_v1(const std::string &model_path)
 		cinder::SpecHoldCostCurve clean_curve;
 		clean_curve.record_verify_ms(9u, 2.0);
 		cinder::AdaptiveDraftConfig cfg;
-		cfg.enabled           = true;
-		cfg.min_k             = 0u;
-		cfg.max_k             = 8u;
-		cfg.ema_beta          = 1.0;
+		cfg.enabled = true;
+		cfg.min_k = 0u;
+		cfg.max_k = 8u;
+		cfg.ema_beta = 1.0;
 		cfg.hysteresis_rounds = 1u;
 		cinder::AdaptiveDraftController ctrl(cfg);
 		ctrl.set_cost_curve(clean_curve);
@@ -559,26 +560,26 @@ void test_multislot_verify_timing_no_pollute_v1(const std::string &model_path)
 	/* 2. End-to-end multi-slot batch: slot 1 has ngram_miss while slot 0 drafts K=4 ->
 	 *    slot 1's verify_ms[1] and slot 0's verify_ms[5] remain 0.0 (unpolluted by batch time). */
 	const std::vector<int32_t> p_match = {5, 6, 7, 8, 9, 10, 5, 6, 7, 8, 9, 10};
-	const std::vector<int32_t> p_miss  = {20, 21, 22, 23, 24, 25};
+	const std::vector<int32_t> p_miss = {20, 21, 22, 23, 24, 25};
 
 	cinder::EngineOptions sopts;
-	sopts.mode                              = cinder::ExecMode::Speculative;
-	sopts.draft_mode                        = cinder::DraftMode::Ngram;
-	sopts.target_gpu                        = cinder::GpuChoice::Cpu;
-	sopts.draft_gpu                         = cinder::GpuChoice::Cpu;
-	sopts.model_path                        = model_path;
-	sopts.context_len                       = 64u;
-	sopts.prefill_chunk                     = 32u;
-	sopts.max_batch_size                    = 2u;
-	sopts.temperature                       = 0.0f;
-	sopts.draft_tokens                      = 4u;
-	sopts.draft_tokens_explicit             = true;
-	sopts.ngram_min_match                   = 6u;
-	sopts.adaptive_draft.enabled            = true;
-	sopts.adaptive_draft.hysteresis_rounds  = 1u;
-	sopts.adaptive_draft.ema_beta           = 1.0;
+	sopts.mode = cinder::ExecMode::Speculative;
+	sopts.draft_mode = cinder::DraftMode::Ngram;
+	sopts.target_gpu = cinder::GpuChoice::Cpu;
+	sopts.draft_gpu = cinder::GpuChoice::Cpu;
+	sopts.model_path = model_path;
+	sopts.context_len = 64u;
+	sopts.prefill_chunk = 32u;
+	sopts.max_batch_size = 2u;
+	sopts.temperature = 0.0f;
+	sopts.draft_tokens = 4u;
+	sopts.draft_tokens_explicit = true;
+	sopts.ngram_min_match = 6u;
+	sopts.adaptive_draft.enabled = true;
+	sopts.adaptive_draft.hysteresis_rounds = 1u;
+	sopts.adaptive_draft.ema_beta = 1.0;
 	sopts.hybrid_draft.max_spec_concurrency = 4u;
-	sopts.prefix_cache_slots                = 0u;
+	sopts.prefix_cache_slots = 0u;
 
 	cinder::DualGpuEngine eng;
 	std::string err;
@@ -591,12 +592,16 @@ void test_multislot_verify_timing_no_pollute_v1(const std::string &model_path)
 	item0.req.prompt_ids = p_match;
 	item0.req.max_tokens = 12u;
 	item0.on_done = [&](int rc, const cinder::RunStats &st, const std::string &) {
-		rc0 = rc; st0 = st; done0 = true;
+		rc0 = rc;
+		st0 = st;
+		done0 = true;
 	};
 	item1.req.prompt_ids = p_miss;
 	item1.req.max_tokens = 8u;
 	item1.on_done = [&](int rc, const cinder::RunStats &st, const std::string &) {
-		rc1 = rc; st1 = st; done1 = true;
+		rc1 = rc;
+		st1 = st;
+		done1 = true;
 	};
 	CHECK(eng.submit_batch_request(std::move(item0)) == 0, "submit timing slot 0");
 	CHECK(eng.submit_batch_request(std::move(item1)) == 0, "submit timing slot 1");
@@ -619,10 +624,13 @@ void test_multislot_verify_timing_no_pollute_v1(const std::string &model_path)
 			/* Run one more multi-slot (B=2) round and verify c0.verify_ms[5] is unchanged */
 			if (eng.step_batch(&err) && !done0 && !done1) {
 				cinder::SpecHoldCostCurve c0_after{}, c1_after{};
-				CHECK(eng.debug_slot_hold_curve(0u, c0_after), "read slot 0 hold curve after B=2");
-				CHECK(eng.debug_slot_hold_curve(1u, c1_after), "read slot 1 hold curve after B=2");
+				CHECK(eng.debug_slot_hold_curve(0u, c0_after),
+				      "read slot 0 hold curve after B=2");
+				CHECK(eng.debug_slot_hold_curve(1u, c1_after),
+				      "read slot 1 hold curve after B=2");
 				CHECK(c0_after.verify_ms[5] == prev_v5,
-				      "multi-slot batch (B=2) did not update single-slot verify_ms[5]");
+				      "multi-slot batch (B=2) did not update single-slot "
+				      "verify_ms[5]");
 				CHECK(c1_after.verify_ms[1] == 0.0,
 				      "multi-slot batch (B=2) kept slot 1 verify_ms[1] at 0.0");
 			}
@@ -638,9 +646,8 @@ void test_multislot_verify_timing_no_pollute_v1(const std::string &model_path)
 	 *    Prompt ends with {15,16,17,18,19} and first generated token is 6, matching the
 	 *    6-token prefix {15,16,17,18,19,6} earlier -> drafts {21,22} while model outputs 7 ->
 	 *    acc=0 -> K=0 backoff. */
-	const std::vector<int32_t> p_false = {
-		15, 16, 17, 18, 19, 6, 21, 22, 23, 24, 15, 16, 17, 18, 19
-	};
+	const std::vector<int32_t> p_false = {15, 16, 17, 18, 19, 6,  21, 22,
+	                                      23, 24, 15, 16, 17, 18, 19};
 	cinder::RunStats st_m, st_f;
 	int rc_m = -1, rc_f = -1;
 	bool done_m = false, done_f = false;
@@ -648,12 +655,16 @@ void test_multislot_verify_timing_no_pollute_v1(const std::string &model_path)
 	im.req.prompt_ids = p_match;
 	im.req.max_tokens = 20u;
 	im.on_done = [&](int rc, const cinder::RunStats &st, const std::string &) {
-		rc_m = rc; st_m = st; done_m = true;
+		rc_m = rc;
+		st_m = st;
+		done_m = true;
 	};
 	ifalse.req.prompt_ids = p_false;
 	ifalse.req.max_tokens = 12u;
 	ifalse.on_done = [&](int rc, const cinder::RunStats &st, const std::string &) {
-		rc_f = rc; st_f = st; done_f = true;
+		rc_f = rc;
+		st_f = st;
+		done_f = true;
 	};
 	CHECK(eng.submit_batch_request(std::move(im)) == 0, "submit match slot");
 	CHECK(eng.submit_batch_request(std::move(ifalse)) == 0, "submit false-ngram slot");
@@ -675,22 +686,18 @@ void test_multislot_verify_timing_no_pollute_v1(const std::string &model_path)
 
 void test_enotsup_fallback_releases_draft_blocks(const std::string &model_path)
 {
-	const std::vector<int32_t> p0 = {
-		5, 6, 7, 8, 9, 10, 5, 6, 7, 8, 9, 10, 5
-	};
-	const std::vector<int32_t> p1 = {
-		6, 7, 8, 9, 10, 5, 6, 7, 8, 9, 10, 5, 6, 7
-	};
+	const std::vector<int32_t> p0 = {5, 6, 7, 8, 9, 10, 5, 6, 7, 8, 9, 10, 5};
+	const std::vector<int32_t> p1 = {6, 7, 8, 9, 10, 5, 6, 7, 8, 9, 10, 5, 6, 7};
 	constexpr uint32_t kGen = 10u;
 
 	std::vector<int32_t> ref0, ref1;
 	{
 		cinder::EngineOptions ropts;
-		ropts.mode               = cinder::ExecMode::SingleCpu;
-		ropts.model_path         = model_path;
-		ropts.context_len        = 64u;
-		ropts.prefill_chunk      = 32u;
-		ropts.temperature        = 0.0f;
+		ropts.mode = cinder::ExecMode::SingleCpu;
+		ropts.model_path = model_path;
+		ropts.context_len = 64u;
+		ropts.prefill_chunk = 32u;
+		ropts.temperature = 0.0f;
 		ropts.prefix_cache_slots = 0u;
 		cinder::DualGpuEngine reng;
 		std::string err;
@@ -703,21 +710,21 @@ void test_enotsup_fallback_releases_draft_blocks(const std::string &model_path)
 	}
 
 	cinder::EngineOptions sopts;
-	sopts.mode                              = cinder::ExecMode::Speculative;
-	sopts.draft_mode                        = cinder::DraftMode::Ngram;
-	sopts.target_gpu                        = cinder::GpuChoice::Cpu;
-	sopts.draft_gpu                         = cinder::GpuChoice::Cpu;
-	sopts.model_path                        = model_path;
-	sopts.context_len                       = 64u;
-	sopts.prefill_chunk                     = 32u;
-	sopts.max_batch_size                    = 2u;
-	sopts.kv_pool_tokens                    = 64u; /* 4 blocks total */
-	sopts.temperature                       = 0.0f;
-	sopts.draft_tokens                      = 4u;
-	sopts.draft_tokens_explicit             = true;
-	sopts.ngram_min_match                   = 4u;
+	sopts.mode = cinder::ExecMode::Speculative;
+	sopts.draft_mode = cinder::DraftMode::Ngram;
+	sopts.target_gpu = cinder::GpuChoice::Cpu;
+	sopts.draft_gpu = cinder::GpuChoice::Cpu;
+	sopts.model_path = model_path;
+	sopts.context_len = 64u;
+	sopts.prefill_chunk = 32u;
+	sopts.max_batch_size = 2u;
+	sopts.kv_pool_tokens = 64u; /* 4 blocks total */
+	sopts.temperature = 0.0f;
+	sopts.draft_tokens = 4u;
+	sopts.draft_tokens_explicit = true;
+	sopts.ngram_min_match = 4u;
 	sopts.hybrid_draft.max_spec_concurrency = 4u;
-	sopts.prefix_cache_slots                = 0u;
+	sopts.prefix_cache_slots = 0u;
 
 	cinder::DualGpuEngine eng;
 	std::string err;
@@ -731,12 +738,16 @@ void test_enotsup_fallback_releases_draft_blocks(const std::string &model_path)
 	item0.req.prompt_ids = p0;
 	item0.req.max_tokens = kGen;
 	item0.on_done = [&](int rc, const cinder::RunStats &st, const std::string &) {
-		rc0 = rc; st0 = st; done0 = true;
+		rc0 = rc;
+		st0 = st;
+		done0 = true;
 	};
 	item1.req.prompt_ids = p1;
 	item1.req.max_tokens = kGen;
 	item1.on_done = [&](int rc, const cinder::RunStats &st, const std::string &) {
-		rc1 = rc; st1 = st; done1 = true;
+		rc1 = rc;
+		st1 = st;
+		done1 = true;
 	};
 	CHECK(eng.submit_batch_request(std::move(item0)) == 0, "submit enotsup req0");
 	CHECK(eng.submit_batch_request(std::move(item1)) == 0, "submit enotsup req1");
@@ -752,8 +763,7 @@ void test_enotsup_fallback_releases_draft_blocks(const std::string &model_path)
 	CHECK(eng.step_batch(&err), "enotsup fallback step 2");
 	CHECK(eng.kv_pool_stats().pool.used_blocks == 2u,
 	      "-ENOTSUP fallback released unhashed draft KV blocks before run_decode_batch");
-	CHECK(!eng.batch_status().spec_mode_active,
-	      "-ENOTSUP fallback clears spec_mode_active");
+	CHECK(!eng.batch_status().spec_mode_active, "-ENOTSUP fallback clears spec_mode_active");
 
 	uint32_t guard = 0u;
 	while (eng.step_batch(&err) && guard++ < 256u) {}
