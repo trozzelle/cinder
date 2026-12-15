@@ -47,6 +47,7 @@ inline bool parse_draft_mode(const std::string &s, DraftMode &out)
 	if (s == "external") { out = DraftMode::External; return true; }
 	if (s == "mtp")      { out = DraftMode::Mtp;      return true; }
 	if (s == "dflash2")  { out = DraftMode::DFlash2;  return true; }
+	if (s == "ngram")    { out = DraftMode::Ngram;    return true; }
 	return false;
 }
 
@@ -292,6 +293,34 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--no-prompt-copy") {
 		opts.hybrid_draft.enable_prompt_copy = false;
+		return 1;
+	}
+	if (arg == "--ngram-min-match") {
+		const char *v = require_arg("--ngram-min-match");
+		if (!v || !parse_u32(v, opts.ngram_min_match) || opts.ngram_min_match == 0u ||
+		    opts.ngram_min_match > 64u) {
+			std::fprintf(stderr,
+				     "Error: invalid --ngram-min-match (expected integer in 1..64)\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--adaptive-draft") {
+		opts.adaptive_draft.enabled  = true;
+		opts.adaptive_draft_explicit = true;
+		return 1;
+	}
+	if (arg == "--no-adaptive-draft") {
+		opts.adaptive_draft.enabled  = false;
+		opts.adaptive_draft_explicit = true;
+		return 1;
+	}
+	if (arg == "--spec-calibrate") {
+		opts.spec_calibrate_hold_costs = true;
+		return 1;
+	}
+	if (arg == "--no-spec-calibrate") {
+		opts.spec_calibrate_hold_costs = false;
 		return 1;
 	}
 	if (arg == "--mode") {
