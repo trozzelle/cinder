@@ -242,6 +242,7 @@ int ggml_variant(GgmlType t)
 struct GgmlMetalState {
 	id<MTLComputePipelineState> pso_embed                          = nil;
 	id<MTLComputePipelineState> pso_moe_gu_generic                 = nil;
+	id<MTLComputePipelineState> pso_matmul_blocks                  = nil;
 	id<MTLComputePipelineState> pso_matmul[kGgmlVariants]          = {};
 	id<MTLComputePipelineState> pso_moe_gu[kGgmlVariants]          = {};
 	id<MTLComputePipelineState> pso_moe_down[kGgmlVariants]        = {};
@@ -263,6 +264,7 @@ void ggml_release_pipelines(void *raw)
 		return;
 	release_pso(st->pso_embed);
 	release_pso(st->pso_moe_gu_generic);
+	release_pso(st->pso_matmul_blocks);
 	for (size_t v = 0u; v < kGgmlVariants; v++) {
 		release_pso(st->pso_matmul[v]);
 		release_pso(st->pso_moe_gu[v]);
@@ -291,7 +293,8 @@ int ggml_init_pipelines(void *raw,
 	ggml_release_pipelines(st);
 	st->pso_embed          = make_pso(device, library, "embed_lookup");
 	st->pso_moe_gu_generic = make_pso(device, library, "moe_gate_up_swiglu_generic");
-	if (st->pso_embed == nil || st->pso_moe_gu_generic == nil) {
+	st->pso_matmul_blocks  = make_pso(device, library, "matmul_ggml_blocks");
+	if (st->pso_embed == nil || st->pso_moe_gu_generic == nil || st->pso_matmul_blocks == nil) {
 		ggml_release_pipelines(st);
 		return -EINVAL;
 	}
@@ -596,6 +599,70 @@ int ggml_encode_matmul(const void *raw,
 	return 0;
 }
 
+int ggml_encode_matmul_blocks(const void *raw,
+			      id<MTLComputeCommandEncoder> enc,
+			      id<MTLBuffer> x,
+			      uint32_t n_tokens,
+			      const MetalWeight &w,
+			      id<MTLBuffer> dummy_buf,
+			      id<MTLBuffer> y,
+			      uint32_t y_stride_floats,
+			      uint32_t n_blocks,
+			      id<MTLBuffer> block_flags,
+			      id<MTLBuffer> block_ids,
+			      id<MTLBuffer> block_counts,
+			      uint32_t max_hot_blocks,
+			      bool use_ids)
+{
+	if (n_tokens == 0u || w.R == 0u || w.K == 0u)
+		return 0;
+	const auto *st = static_cast<const GgmlMetalState *>(raw);
+	if (!st || enc == nil || x == nil || y == nil || dummy_buf == nil)
+		return -EINVAL;
+	if (use_ids && (block_ids == nil || block_counts == nil || max_hot_blocks == 0u))
+		return -EINVAL;
+	if (!use_ids && (block_flags == nil || n_blocks == 0u))
+		return -EINVAL;
+	if (st->pso_matmul_blocks == nil)
+		return -ENOTSUP;
+	if (!ggml_supports_weight(raw, w))
+		return -EINVAL;
+
+	MatmulBlocksParams p{};
+	p.n_tokens        = n_tokens;
+	p.K               = w.K;
+	p.R               = w.R;
+	p.y_stride_floats = y_stride_floats;
+	p.n_blocks        = n_blocks;
+	p.max_hot_blocks  = max_hot_blocks;
+	p.use_ids         = use_ids ? 1u : 0u;
+	p.w_row_bytes     = w.row_bytes[0];
+	p.qtype           = static_cast<uint32_t>(w.type);
+	p.flags           = ggml_has_global_scale(w.format_flags) ? 1u : 0u;
+
+	id<MTLBuffer> flags_buf  = (block_flags != nil) ? block_flags : dummy_buf;
+	id<MTLBuffer> ids_buf    = (block_ids != nil) ? block_ids : dummy_buf;
+	id<MTLBuffer> counts_buf = (block_counts != nil) ? block_counts : dummy_buf;
+	id<MTLBuffer> gs_buf     = (p.flags != 0u)
+				       ? w.bufs[1]
+				       : (st->dummy_one_buf != nil ? st->dummy_one_buf : dummy_buf);
+
+	[enc setComputePipelineState:st->pso_matmul_blocks];
+	[enc setBuffer:x offset:0 atIndex:0];
+	[enc setBuffer:w.bufs[0] offset:0 atIndex:1];
+	[enc setBuffer:y offset:0 atIndex:2];
+	[enc setBuffer:flags_buf offset:0 atIndex:3];
+	[enc setBuffer:ids_buf offset:0 atIndex:4];
+	[enc setBuffer:counts_buf offset:0 atIndex:5];
+	[enc setBuffer:gs_buf offset:0 atIndex:6];
+	[enc setBytes:&p length:sizeof(p) atIndex:7];
+
+	const uint32_t grid_blocks = use_ids ? max_hot_blocks : n_blocks;
+	[enc dispatchThreadgroups:MTLSizeMake(grid_blocks * 32u, n_tokens, 1u)
+	    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+	return 0;
+}
+
 int ggml_encode_moe_gate_up(const void *raw,
 			    id<MTLComputeCommandEncoder> enc,
 			    id<MTLBuffer> x,
@@ -893,6 +960,7 @@ const char *const kMlxVariantNames[kMlxVariants] = {
 struct MlxMetalState {
 	id<MTLComputePipelineState> pso_embed                  = nil;
 	id<MTLComputePipelineState> pso_moe_gu_generic         = nil;
+	id<MTLComputePipelineState> pso_matmul_blocks          = nil;
 	id<MTLComputePipelineState> pso_matmul[kMlxVariants]   = {};
 	id<MTLComputePipelineState> pso_moe_gu[kMlxVariants]   = {};
 	id<MTLComputePipelineState> pso_moe_down[kMlxVariants] = {};
@@ -910,6 +978,7 @@ void mlx_release_pipelines(void *raw)
 		return;
 	release_pso(st->pso_embed);
 	release_pso(st->pso_moe_gu_generic);
+	release_pso(st->pso_matmul_blocks);
 	for (size_t v = 0u; v < kMlxVariants; v++) {
 		release_pso(st->pso_matmul[v]);
 		release_pso(st->pso_moe_gu[v]);
@@ -931,7 +1000,8 @@ int mlx_init_pipelines(void *raw,
 	mlx_release_pipelines(st);
 	st->pso_embed          = make_pso(device, library, "embed_lookup_mlx");
 	st->pso_moe_gu_generic = make_pso(device, library, "moe_gate_up_swiglu_mlx_generic");
-	if (st->pso_embed == nil || st->pso_moe_gu_generic == nil) {
+	st->pso_matmul_blocks  = make_pso(device, library, "matmul_mlx_blocks");
+	if (st->pso_embed == nil || st->pso_moe_gu_generic == nil || st->pso_matmul_blocks == nil) {
 		mlx_release_pipelines(st);
 		return -EINVAL;
 	}
@@ -1188,6 +1258,72 @@ int mlx_encode_matmul(const void *raw,
 	const uint32_t row_tgs = (w.R + 3u) / 4u;
 	const uint32_t tok_tgs = (n_tokens + 3u) / 4u;
 	[enc dispatchThreadgroups:MTLSizeMake(row_tgs, tok_tgs, 1u)
+	    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+	return 0;
+}
+
+int mlx_encode_matmul_blocks(const void *raw,
+			     id<MTLComputeCommandEncoder> enc,
+			     id<MTLBuffer> x,
+			     uint32_t n_tokens,
+			     const MetalWeight &w,
+			     id<MTLBuffer> dummy_buf,
+			     id<MTLBuffer> y,
+			     uint32_t y_stride_floats,
+			     uint32_t n_blocks,
+			     id<MTLBuffer> block_flags,
+			     id<MTLBuffer> block_ids,
+			     id<MTLBuffer> block_counts,
+			     uint32_t max_hot_blocks,
+			     bool use_ids)
+{
+	if (n_tokens == 0u || w.R == 0u || w.K == 0u)
+		return 0;
+	const auto *st = static_cast<const MlxMetalState *>(raw);
+	if (!st || enc == nil || x == nil || y == nil || dummy_buf == nil)
+		return -EINVAL;
+	if (use_ids && (block_ids == nil || block_counts == nil || max_hot_blocks == 0u))
+		return -EINVAL;
+	if (!use_ids && (block_flags == nil || n_blocks == 0u))
+		return -EINVAL;
+	if (st->pso_matmul_blocks == nil)
+		return -ENOTSUP;
+	if (!mlx_supports_weight(raw, w))
+		return -EINVAL;
+
+	MatmulBlocksParams p{};
+	p.n_tokens        = n_tokens;
+	p.K               = w.K;
+	p.R               = w.R;
+	p.y_stride_floats = y_stride_floats;
+	p.n_blocks        = n_blocks;
+	p.max_hot_blocks  = max_hot_blocks;
+	p.use_ids         = use_ids ? 1u : 0u;
+	p.w_row_bytes     = w.row_bytes[0];
+	p.s_row_bytes     = w.row_bytes[1];
+	p.b_row_bytes     = w.row_bytes[2];
+	p.bits            = w.bits;
+	p.group_size      = w.group_size;
+	p.scale_dtype     = static_cast<uint32_t>(w.plane_dtypes[1]);
+	p.bias_dtype      = static_cast<uint32_t>(w.plane_dtypes[2]);
+
+	id<MTLBuffer> flags_buf  = (block_flags != nil) ? block_flags : dummy_buf;
+	id<MTLBuffer> ids_buf    = (block_ids != nil) ? block_ids : dummy_buf;
+	id<MTLBuffer> counts_buf = (block_counts != nil) ? block_counts : dummy_buf;
+
+	[enc setComputePipelineState:st->pso_matmul_blocks];
+	[enc setBuffer:x offset:0 atIndex:0];
+	[enc setBuffer:w.bufs[0] offset:0 atIndex:1];
+	[enc setBuffer:w.bufs[1] offset:0 atIndex:2];
+	[enc setBuffer:w.bufs[2] offset:0 atIndex:3];
+	[enc setBuffer:y offset:0 atIndex:4];
+	[enc setBuffer:flags_buf offset:0 atIndex:5];
+	[enc setBuffer:ids_buf offset:0 atIndex:6];
+	[enc setBuffer:counts_buf offset:0 atIndex:7];
+	[enc setBytes:&p length:sizeof(p) atIndex:8];
+
+	const uint32_t grid_blocks = use_ids ? max_hot_blocks : n_blocks;
+	[enc dispatchThreadgroups:MTLSizeMake(grid_blocks * 32u, n_tokens, 1u)
 	    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 	return 0;
 }
@@ -1674,6 +1810,9 @@ const MetalQuantOps kGgmlMetalOps = {
 	&ggml_encode_moe_grouped_down,
 	&ggml_encode_moe_gate_up_situ,
 	&ggml_encode_moe_grouped_gate_up_situ,
+	nullptr, /* supports_grouped_moe_layer */
+	nullptr, /* max_grouped_moe_rows */
+	&ggml_encode_matmul_blocks,
 };
 
 const MetalQuantOps kMlxMetalOps = {
@@ -1693,6 +1832,8 @@ const MetalQuantOps kMlxMetalOps = {
 	nullptr, /* encode_moe_gate_up_situ */
 	nullptr, /* encode_moe_grouped_gate_up_situ */
 	&mlx_supports_grouped_moe_layer,
+	nullptr, /* max_grouped_moe_rows */
+	&mlx_encode_matmul_blocks,
 };
 
 /* -------------------------------------------------------------------------- */
@@ -1700,11 +1841,12 @@ const MetalQuantOps kMlxMetalOps = {
 /* -------------------------------------------------------------------------- */
 
 struct Fp8MetalState {
-	id<MTLComputePipelineState> pso_embed    = nil;
-	id<MTLComputePipelineState> pso_gemv     = nil;
-	id<MTLComputePipelineState> pso_gemm     = nil;
-	id<MTLComputePipelineState> pso_moe_gu   = nil;
-	id<MTLComputePipelineState> pso_moe_down = nil;
+	id<MTLComputePipelineState> pso_embed         = nil;
+	id<MTLComputePipelineState> pso_gemv          = nil;
+	id<MTLComputePipelineState> pso_gemm          = nil;
+	id<MTLComputePipelineState> pso_matmul_blocks = nil;
+	id<MTLComputePipelineState> pso_moe_gu        = nil;
+	id<MTLComputePipelineState> pso_moe_down      = nil;
 
 	/* Matrix-core kernels: Metal 3.1 simdgroup_matrix and (optional) Metal 4 MPP */
 	MatrixCorePsoSet mma;
@@ -1721,6 +1863,7 @@ const Fp8PsoSpec kFp8PsoSpecs[] = {
 	{"embed_lookup_fp8",             &Fp8MetalState::pso_embed},
 	{"matmul_fp8_gemv",              &Fp8MetalState::pso_gemv},
 	{"matmul_fp8_gemm",              &Fp8MetalState::pso_gemm},
+	{"matmul_fp8_blocks",            &Fp8MetalState::pso_matmul_blocks},
 	{"moe_gate_up_swiglu_fp8",       &Fp8MetalState::pso_moe_gu},
 	{"moe_down_weighted_reduce_fp8", &Fp8MetalState::pso_moe_down},
 };
@@ -2098,6 +2241,80 @@ int fp8_encode_matmul(const void *raw,
 	return 0;
 }
 
+int fp8_encode_matmul_blocks(const void *raw,
+			     id<MTLComputeCommandEncoder> enc,
+			     id<MTLBuffer> x,
+			     uint32_t n_tokens,
+			     const MetalWeight &w,
+			     id<MTLBuffer> dummy_buf,
+			     id<MTLBuffer> y,
+			     uint32_t y_stride_floats,
+			     uint32_t n_blocks,
+			     id<MTLBuffer> block_flags,
+			     id<MTLBuffer> block_ids,
+			     id<MTLBuffer> block_counts,
+			     uint32_t max_hot_blocks,
+			     bool use_ids)
+{
+	if (n_tokens == 0u || w.R == 0u || w.K == 0u)
+		return 0;
+	const auto *st = static_cast<const Fp8MetalState *>(raw);
+	if (!st || enc == nil || x == nil || y == nil || dummy_buf == nil)
+		return -EINVAL;
+	if (use_ids && (block_ids == nil || block_counts == nil || max_hot_blocks == 0u))
+		return -EINVAL;
+	if (!use_ids && (block_flags == nil || n_blocks == 0u))
+		return -EINVAL;
+	if (st->pso_matmul_blocks == nil)
+		return -ENOTSUP;
+	if (!fp8_supports_weight(raw, w))
+		return -EINVAL;
+
+	uint32_t layout_code = 0u, scale_row_elems = 1u;
+	uint64_t min_s = 0u;
+	if (!fp8_scale_plane_metrics(w.plane_dtypes[1], w.plane_layouts[1], w.row_bytes[1],
+				     w.tile_r[1], w.tile_k[1], w.tile_row_phase[1],
+				     w.K, w.R, /*is_expert=*/false,
+				     layout_code, scale_row_elems, min_s))
+		return -EINVAL;
+
+	const bool is_tiled = (w.plane_layouts[1] == PlaneLayout::Tiled2D);
+	MatmulBlocksParams p{};
+	p.n_tokens        = n_tokens;
+	p.K               = w.K;
+	p.R               = w.R;
+	p.y_stride_floats = y_stride_floats;
+	p.n_blocks        = n_blocks;
+	p.max_hot_blocks  = max_hot_blocks;
+	p.use_ids         = use_ids ? 1u : 0u;
+	p.w_row_bytes     = w.row_bytes[0];
+	p.scale_dtype     = static_cast<uint32_t>(w.plane_dtypes[1]);
+	p.scale_layout    = layout_code;
+	p.tile_r          = is_tiled ? w.tile_r[1] : 1u;
+	p.tile_k          = is_tiled ? w.tile_k[1] : 1u;
+	p.scale_row_elems = scale_row_elems;
+	p.tile_row_phase  = is_tiled ? w.tile_row_phase[1] : 0u;
+
+	id<MTLBuffer> flags_buf  = (block_flags != nil) ? block_flags : dummy_buf;
+	id<MTLBuffer> ids_buf    = (block_ids != nil) ? block_ids : dummy_buf;
+	id<MTLBuffer> counts_buf = (block_counts != nil) ? block_counts : dummy_buf;
+
+	[enc setComputePipelineState:st->pso_matmul_blocks];
+	[enc setBuffer:x offset:0 atIndex:0];
+	[enc setBuffer:w.bufs[0] offset:0 atIndex:1];
+	[enc setBuffer:w.bufs[1] offset:0 atIndex:2];
+	[enc setBuffer:y offset:0 atIndex:3];
+	[enc setBuffer:flags_buf offset:0 atIndex:4];
+	[enc setBuffer:ids_buf offset:0 atIndex:5];
+	[enc setBuffer:counts_buf offset:0 atIndex:6];
+	[enc setBytes:&p length:sizeof(p) atIndex:7];
+
+	const uint32_t grid_blocks = use_ids ? max_hot_blocks : n_blocks;
+	[enc dispatchThreadgroups:MTLSizeMake(grid_blocks * 32u, n_tokens, 1u)
+	    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+	return 0;
+}
+
 int fp8_encode_moe_gate_up(const void *raw,
 			   id<MTLComputeCommandEncoder> enc,
 			   id<MTLBuffer> x,
@@ -2427,6 +2644,11 @@ const MetalQuantOps kFp8MetalOps = {
 	&fp8_encode_moe_down,
 	&fp8_encode_moe_grouped_gate_up,
 	&fp8_encode_moe_grouped_down,
+	nullptr, /* encode_moe_gate_up_situ */
+	nullptr, /* encode_moe_grouped_gate_up_situ */
+	nullptr, /* supports_grouped_moe_layer */
+	nullptr, /* max_grouped_moe_rows */
+	&fp8_encode_matmul_blocks,
 };
 
 } /* namespace */
@@ -2635,6 +2857,35 @@ int MetalQuantRegistry::encode_matmul(id<MTLComputeCommandEncoder> enc,
 		return -ENOTSUP;
 	return e->ops.encode_matmul(e->state, enc, x, x_byte_offset, n_tokens, w,
 				    bias, dummy_buf, y, matmul_path);
+}
+
+bool MetalQuantRegistry::supports_matmul_blocks(WeightFormat fmt) const
+{
+	const Entry *e = find_entry(fmt);
+	return e && e->ops.encode_matmul_blocks != nullptr;
+}
+
+int MetalQuantRegistry::encode_matmul_blocks(id<MTLComputeCommandEncoder> enc,
+					     id<MTLBuffer> x,
+					     uint32_t n_tokens,
+					     const MetalWeight &w,
+					     id<MTLBuffer> dummy_buf,
+					     id<MTLBuffer> y,
+					     uint32_t y_stride_floats,
+					     uint32_t n_blocks,
+					     id<MTLBuffer> block_flags,
+					     id<MTLBuffer> block_ids,
+					     id<MTLBuffer> block_counts,
+					     uint32_t max_hot_blocks,
+					     bool use_ids) const
+{
+	const Entry *e = find_entry(w.format);
+	if (!e || !e->ops.encode_matmul_blocks)
+		return -ENOTSUP;
+	return e->ops.encode_matmul_blocks(e->state, enc, x, n_tokens, w, dummy_buf, y,
+					   y_stride_floats, n_blocks, block_flags,
+					   block_ids, block_counts, max_hot_blocks,
+					   use_ids);
 }
 
 int MetalQuantRegistry::encode_moe_gate_up(id<MTLComputeCommandEncoder> enc,
